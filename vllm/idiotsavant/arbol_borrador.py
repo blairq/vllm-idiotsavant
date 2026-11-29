@@ -558,7 +558,7 @@ def compactar_kernel(idx_mapping, camino, nacc, filas_cinta, camino_cinta, ocult
             logging.getLogger("idiotsavant.arbol").warning(
                 "[ARBOL] los buffers de estados ocultos cambian de direccion: %d juegos cacheados", len(_ptrs_cache))
     ptrs, strs = ent[0][:n_oc], ent[0][n_oc:]
-    D = ocultos[0].shape[1]
+    D = ocultos[0].shape[1] if ocultos else 1          # sin ocultos: los grupos de KV que siguen al primero
     _k_comp[(num_reqs, n_oc + kv_addrs.shape[0])](
         idx_mapping, camino, camino.stride(0), nacc, filas_cinta, filas_cinta.stride(0),
         camino_cinta, camino_cinta.stride(0), ptrs, strs, kv_addrs, slot_map, n_oc,

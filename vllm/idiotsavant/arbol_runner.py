@@ -70,7 +70,7 @@ class _Estado:
     aux = None               # estados ocultos auxiliares del paso (los consume el borrador)
     slots_por_capa = None
     capas_kv = None          # [(nombre, tensor KV)] de las capas de atencion del target
-    kv_addrs = None
+    kv_addrs = None          # [(nombre de una capa del grupo, direcciones de KV)] por grupo de KV
     kv_geom = None
     pasos = 0
     pasos_arbol = 0
@@ -376,7 +376,8 @@ def _capas_kv(runner):
 
 def _compactar(runner, hidden_states, input_batch) -> None:
     """Todo lo que el paso dejo indexado por NODO pasa a estar indexado por posicion aceptada, en
-    UN kernel: estados ocultos (los lee el borrador), KV de atencion y filas de cinta. Despues de
+    un kernel por grupo de KV de atencion (el primero lleva tambien los estados ocultos, que lee el
+    borrador, y las filas de cinta). Despues de
     esto el resto de vLLM ve exactamente una cadena de ``nacc`` tokens."""
     from vllm.idiotsavant import gdn_cinta
     R, T = int(input_batch.num_reqs), E.T
@@ -386,13 +387,12 @@ def _compactar(runner, hidden_states, input_batch) -> None:
             cgpu[input_batch.idx_mapping[:R].long() + 1] = E.filas[:R]
         return
     capas = _capas_kv(runner)
-    sm = E.slots_por_capa.get(capas[0][0]) if (capas and E.slots_por_capa) else None
-    if sm is None:
+    if not capas or not E.slots_por_capa:
         return
     if E.kv_addrs is None:
-        # Todas las capas de atencion del target comparten grupo de KV: un solo slot mapping.
-        E.kv_addrs = torch.tensor([kv.data_ptr() for _, kv in capas], dtype=torch.int64,
-                                  device=hidden_states.device)
+        grupo = {n: i for i, g in enumerate(runner.kv_cache_config.kv_cache_groups) for n in g.layer_names}
+        E.kv_addrs = [(nms[0], torch.tensor(ptrs, dtype=torch.int64, device=hidden_states.device))
+                      for nms, ptrs in agrupar_kv(capas, grupo)]
         from vllm.idiotsavant import sk18_attn
         impl = runner.vllm_config.compilation_config.static_forward_context[capas[0][0]].impl
         if sk18_attn.modo(impl) == "int4":
@@ -401,8 +401,28 @@ def _compactar(runner, hidden_states, input_batch) -> None:
     ocultos = [hidden_states] + [h for h in (E.aux or ()) if h.shape[0] == hidden_states.shape[0]]
     if _modo() & 8:
         ocultos = ocultos[:0] or [hidden_states]
-    ab.compactar_kernel(input_batch.idx_mapping[:R], E.camino[:R], E.nacc[:R], E.filas[:R],
-                        cgpu, ocultos, E.kv_addrs, sm, R, T, E.kv_geom)
+    sms = [E.slots_por_capa.get(nm) for nm, _ in E.kv_addrs]
+    if any(sm is None for sm in sms):
+        return
+    for i, ((_, addrs), sm) in enumerate(zip(E.kv_addrs, sms)):
+        ab.compactar_kernel(input_batch.idx_mapping[:R], E.camino[:R], E.nacc[:R], E.filas[:R],
+                            cgpu, ocultos if i == 0 else [], addrs, sm, R, T, E.kv_geom)
+
+
+def agrupar_kv(capas, grupo: dict) -> list:
+    """Las capas de atencion por grupo de KV: ``[(nombres, data_ptrs)]``, en orden de grupo.
+
+    Cada grupo tiene su propio slot mapping (sus bloques), y la capa ``j`` de un grupo comparte memoria
+    con la capa ``j`` de los demas: con PN146 (``group_size=8``) las 16 capas de atencion son dos grupos
+    con las mismas 8 direcciones. Compactar todas con el mapeo del primero dejaba el segundo sin
+    compactar (el KV de los nodos quedaba en orden de arbol) y movia el primero dos veces en paralelo.
+    """
+    por_grupo: dict = {}
+    for nm, kv in capas:
+        por_grupo.setdefault(grupo[nm], ([], []))
+        por_grupo[grupo[nm]][0].append(nm)
+        por_grupo[grupo[nm]][1].append(kv.data_ptr())
+    return [por_grupo[g] for g in sorted(por_grupo)]
 
 
 def _envolver_runner() -> None:
