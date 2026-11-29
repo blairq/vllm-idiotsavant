@@ -837,7 +837,12 @@ class PIDAdmissionController:
             if head is None or not self.is_high_priority(head):
                 return (0, 0, 0)
 
-            victim = self.select_preemption_victim(scheduler.running, head)
+            # Solo elegir víctimas que ya venían corriendo (scheduled_running_reqs):
+            # una request recién admitida/reanudada en este mismo paso está en
+            # scheduled_new_reqs / scheduled_resumed_reqs y quitarla de
+            # scheduler.running sin revertir esas listas dispara AssertionError
+            # en scheduler.py (sum(scheduled_*) <= len(self.running)).
+            victim = self.select_preemption_victim(scheduled_running_reqs, head)
             if victim is None:
                 return (0, 0, 0)
 
