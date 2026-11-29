@@ -8,7 +8,9 @@ por rango (Marlin pide N >= 64). Por eso se suman a in_proj_qkvz como un quinto 
     por rango: [q | k | v | z | b (24) + relleno (40) | a (24) + relleno (40)]  = 8192 + 128 = 65 x 128
 
 (dos trozos de 64 por rango, los shards 4 y 5 del MergedColumnParallelLinear: vLLM solo acepta ids de
-trozo enteros) y el forward separa b y a de la salida. El relleno son pesos cero (nibble 8) con escala 1.
+trozo enteros) y el forward separa b y a de la salida. El relleno son pesos cero (nibble 8) con escala 0:
+Marlin W4A8 guarda las escalas en int16 relativas a la maxima del tensor, y un relleno con escala 1 (las
+reales son ~0,002-0,016) las dejaba con 8-66 niveles en vez de hasta 4096.
 
 Solo con checkpoints que traen in_proj_a/b cuantizadas y lo declaran en su rotacion (ver
 opciones.rotacion). El mapeo de pesos lo fija el __init__ del modelo; si el checkpoint no coincide,
@@ -23,6 +25,7 @@ import torch
 log = logging.getLogger("idiotsavant.pn155")
 TROZO = 64                       # filas por rango de cada trozo (b y a), con su relleno
 RELLENO_POR_RANGO = 2 * TROZO
+ESCALA_RELLENO = 0.0             # no debe superar a las reales (ver arriba); con 1.0, el comportamiento viejo
 _CERO_PACK = -2004318072         # int32 0x88888888: ocho nibbles "8" = ocho pesos cero en uint4b8
 
 
@@ -56,7 +59,7 @@ def preparar(gdn) -> None:
         if nombre == "weight_packed":
             p.data[base:base + RELLENO_POR_RANGO].fill_(_CERO_PACK)
         elif nombre == "weight_scale":
-            p.data[base:base + RELLENO_POR_RANGO].fill_(1.0)
+            p.data[base:base + RELLENO_POR_RANGO].fill_(ESCALA_RELLENO)
         elif nombre == "weight":
             raise RuntimeError("[PN155] in_proj_qkvz no esta cuantizada: este parche es para el idiotSavant actualizado el 28-09")
         cargar0 = p.weight_loader
