@@ -273,6 +273,7 @@ def _thinking_budget_kernel(
     START_LEN: tl.constexpr,
     NATURAL_END_LEN: tl.constexpr,
     END_LEN: tl.constexpr,
+    PATH_LEN: tl.constexpr,  # [arbol: presupuesto por camino]
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
@@ -282,6 +283,10 @@ def _thinking_budget_kernel(
 
     local_pos = tl.load(expanded_local_pos_ptr + token_idx)
     cur_req_first_pos = token_idx - local_pos
+    # [arbol: presupuesto por camino] With tree drafts, row ``token_idx`` of
+    # ``input_ids`` is its own root-to-token path and ``local_pos`` its depth.
+    if PATH_LEN > 0:
+        cur_req_first_pos = token_idx * PATH_LEN
     total_len = tl.load(total_len_ptr + req_state_idx)
     effective_len = total_len + local_pos
 
@@ -384,6 +389,7 @@ def apply_thinking_budget(
     reasoning_start_token_ids: torch.Tensor,
     natural_reasoning_end_token_ids: torch.Tensor,
     reasoning_end_token_ids: torch.Tensor,
+    path_len: int = 0,  # [arbol: presupuesto por camino] 0 = chain
 ) -> None:
     num_tokens = logits.shape[0]
     start_len = reasoning_start_token_ids.shape[0]
@@ -425,4 +431,5 @@ def apply_thinking_budget(
         START_LEN=start_len,
         NATURAL_END_LEN=natural_end_len,
         END_LEN=end_len,
+        PATH_LEN=path_len,
     )

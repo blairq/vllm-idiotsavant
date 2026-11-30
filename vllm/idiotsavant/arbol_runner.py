@@ -345,6 +345,32 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
     return sampled[:, : num_speculative_steps + 1].contiguous(), nacc
 
 
+def _envolver_presupuesto() -> None:
+    """``thinking_token_budget`` (upstream) asume cadena: toma el indice del nodo como profundidad
+    y los nodos anteriores como su prefijo, aunque sean de otra rama. En un paso en arbol, cada
+    nodo recibe su propio camino. En cadena, o si ningun pedido pide presupuesto, no cambia nada.
+
+    Degradado a cadena tampoco hace falta: solo se puede aceptar la primera corrida del preorden,
+    y ahi los anteriores si son los ancestros."""
+    from vllm.v1.worker.gpu.sample import thinking_budget as tb
+    if getattr(tb.apply_thinking_budget, "_isv_arbol", False):
+        return
+    aplicar0 = tb.apply_thinking_budget
+
+    def apply_thinking_budget(logits, req_ids, expanded_idx_mapping, budget, all_token_ids, total_len,
+                              input_ids, expanded_local_pos, *a, **kw):
+        R, T = req_ids.shape[0], E.T
+        if E.uniforme and input_ids.shape[0] == R * T:
+            input_ids, expanded_local_pos = ab.caminos_de_tokens(input_ids.view(R, T),
+                                                                 E.bits_v[req_ids.long()])
+            kw["path_len"] = T
+        return aplicar0(logits, req_ids, expanded_idx_mapping, budget, all_token_ids, total_len,
+                        input_ids, expanded_local_pos, *a, **kw)
+
+    apply_thinking_budget._isv_arbol = True
+    tb.apply_thinking_budget = apply_thinking_budget
+
+
 # ───────────────────────────── 5: despues de aceptar ─────────────────────────────
 
 def _capas_kv(runner):
@@ -537,6 +563,7 @@ def instalar() -> None:
         return
     _envolver_borrador()
     _envolver_runner()
+    _envolver_presupuesto()
     _envolver_conv()
     log.warning("[ARBOL] enganches instalados (borrador, runner v2, conv de GDN)")
 

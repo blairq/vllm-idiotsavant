@@ -140,6 +140,27 @@ def bits_ancestros(padre: torch.Tensor) -> torch.Tensor:
     return (m.long() * w).sum(-1).to(torch.int32)
 
 
+def caminos_de_tokens(tokens: torch.Tensor, bits: torch.Tensor):
+    """El camino ancla -> nodo de cada nodo, para lo que tiene que leer una secuencia por nodo.
+
+    ``tokens`` [R, T] ([ancla] + nodos, en preorden) y ``bits`` [R, T] (``bits_ancestros``).
+    Devuelve ``(caminos [R*T, T], profundidad [R*T] int32)``: la fila de un nodo de profundidad d
+    tiene su camino en las columnas 0 a d y ceros despues. Como un padre va siempre antes que sus
+    hijos, el orden de los indices de una rama es el del camino. Forma fija y sin sincronizar."""
+    R, T = tokens.shape
+    j = torch.arange(1, T, device=tokens.device)
+    en_rama = torch.ones((R, T, T), dtype=torch.bool, device=tokens.device)     # el ancla, en todas
+    en_rama[:, :, 1:] = ((bits[:, :, None].long() >> (j - 1)) & 1).bool()
+    lugar = en_rama.long().cumsum(-1) - 1
+    # la columna T es un descarte: ahi van los que no son de la rama
+    lugar = torch.where(en_rama, lugar, lugar.new_full((), T))
+    caminos = tokens.new_zeros((R, T, T + 1))
+    caminos.scatter_(2, lugar, tokens[:, None, :].expand(R, T, T))
+    prof = (en_rama.sum(-1) - 1).to(torch.int32)
+    # contiguous(): sin la columna de descarte es una vista con paso T + 1, y el kernel usa T
+    return caminos[:, :, :T].reshape(R * T, T).contiguous(), prof.reshape(-1)
+
+
 _k_arbol = None
 
 
