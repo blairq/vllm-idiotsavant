@@ -7,6 +7,7 @@ import torch
 import vllm.envs as envs
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.config.reasoning import ReasoningConfig
+from vllm.idiotsavant import arbol_min_tokens as _g_amt  # [arbol: min_tokens]
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
@@ -222,8 +223,12 @@ class Sampler:
         logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
 
         # Apply logit bias (e.g., allowed_token_ids, min_tokens) in place.
+        # [arbol: min_tokens] Positions are only used to count tokens here.
+        count_pos = pos
+        if np.any(self.logit_bias_state.use_logit_bias[idx_mapping_np]):
+            count_pos = _g_amt.posiciones_para_contar(pos, idx_mapping)
         self.logit_bias_state.apply_logit_bias(
-            logits, expanded_idx_mapping, idx_mapping_np, pos
+            logits, expanded_idx_mapping, idx_mapping_np, count_pos
         )
 
         # Apply penalties in place.
