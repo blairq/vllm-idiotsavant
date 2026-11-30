@@ -30,7 +30,8 @@ Los cinco enganches
 Cuando NO hay arbol (y por que sigue siendo correcto)
 -----------------------------------------------------
 La mascara de ancestros solo existe en el decode uniforme de PN131. Si el lote no es uniforme
-(un prefill mezclado, un pedido con menos borradores, penalidades que asumen cadena) la
+(un prefill mezclado, un pedido con menos borradores, penalidades o una gramatica, que asumen
+cadena) la
 atencion corre causal. En preorden, los nodos 1..m hasta el primer salto de rama SON una cadena
 (el camino goloso), asi que con mascara causal sus logits son exactos; los de despues no, y se
 marcan inalcanzables para la aceptacion. El paso degrada a "cadena de m tokens": nunca a algo
@@ -96,7 +97,7 @@ E = _Estado()
 # Por que un paso no va en arbol. Se vuelca a /dev/shm/arbol_stats_<pid> (una linea JSON) cada 100
 # pasos: sale de arreglos numpy que el runner ya tiene, no sincroniza nada.
 _stats = {"pasos": 0, "arbol": 0, "sin_borradores": 0, "con_prefill": 0, "truncado": 0,
-          "penalidades": 0, "otro": 0, "ped_arbol": 0, "ped_decode_fuera": 0}
+          "penalidades": 0, "gramatica": 0, "otro": 0, "ped_arbol": 0, "ped_decode_fuera": 0}
 
 
 def _contar(motivo: str, pedidos_decode: int) -> None:
@@ -261,7 +262,12 @@ def _antes_del_forward(runner, ms, input_batch) -> None:
     draft_ok = (ndp is None) or bool((ndp[:R] == E.K).all())
     forma = bool((nst == T).all()) and not has_prefill and logits_ok and draft_ok
     pen = forma and _hay_penalidades(runner, input_batch.idx_mapping_np[:R])
-    uniforme = forma and not pen and anc131 is not None and R * T <= anc131.shape[0] \
+    # Salidas estructuradas: el scheduler valida los borradores y arma una mascara por fila como si
+    # fueran UNA cadena, con los nodos en preorden. Una hermana aceptada queda con la mascara de otro
+    # prefijo, o sin mascara, y salen tokens invalidos. Con un solo pedido asi, todo el lote va en
+    # cadena: solo se acepta la primera corrida del preorden, y ahi las mascaras si corresponden.
+    gram = forma and bool(input_batch.has_structured_output_reqs)
+    uniforme = forma and not pen and not gram and anc131 is not None and R * T <= anc131.shape[0] \
         and rope is not None
     gdn_cinta.paso_en_arbol(uniforme)
     E.pasos += 1
@@ -271,6 +277,8 @@ def _antes_del_forward(runner, ms, input_batch) -> None:
         _contar("arbol", n_dec)
     elif pen:
         _contar("penalidades", n_dec)
+    elif gram:
+        _contar("gramatica", n_dec)
     elif con_prefill:
         _contar("con_prefill", n_dec)
     elif bool((nst <= 1).all()):
