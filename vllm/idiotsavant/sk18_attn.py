@@ -644,6 +644,21 @@ class _Sub:
         return getattr(self._md, n)
 
 
+def _paso(md, *tamanos):
+    """Identidad del paso para reusar un plan entre sus capas: ``(objeto, resto)``. El objeto es la
+    metadata del paso (la de un tramo de ``_mixto`` es una vista por capa: vale la original).
+
+    Se guarda el OBJETO y se compara con ``is``, nunca ``id()``: la metadata se libera al terminar el paso
+    y la siguiente puede nacer en la misma direccion. Con los mismos tamanos, el plan viejo se reusaba y el
+    prefill leia las paginas de otro pedido. Guardarlo lo mantiene vivo hasta el proximo plan."""
+    origen, tramo = getattr(md, "isv_origen", None) or (md, None)
+    return origen, (tramo, *tamanos)
+
+
+def _mismo_paso(guardado, paso) -> bool:
+    return guardado is not None and guardado[0] is paso[0] and guardado[1] == paso[1]
+
+
 def _mixto(impl, layer, query, kv_cache, md, output, qsl, qlen, nreq) -> bool:
     L = int(qlen[0])
     if L < 1 or L > _max_tok_decode():
@@ -663,7 +678,7 @@ def _mixto(impl, layer, query, kv_cache, md, output, qsl, qlen, nreq) -> bool:
     mdp = _Sub(md, seq_lens=md.seq_lens[nd:nreq], block_table=md.block_table[nd:nreq],
                query_start_loc=md.query_start_loc[nd:nreq + 1] - q0,
                isv_qsl_cpu=torch.from_numpy(np.ascontiguousarray(qp)),
-               num_actual_tokens=nact - nt, isv_clave=(id(md), "mixto", nd))
+               num_actual_tokens=nact - nt, isv_origen=(md, nd))
     _decode_uniforme(impl, query, kv_cache, mdd, output, nd, L, False)
     _prefill_decuant(impl, layer, query[nt:], kv_cache, mdp, output[nt:])
     if not _mixto_n["aviso"]:
@@ -985,8 +1000,8 @@ def _prefill_flashinfer(impl, layer, query, kv_cache, md, output):
     B = md.query_start_loc.shape[0] - 1
     est = _estado_fi(dev)
     buf = _buffer(est, dev, bs, nh, _pag_query(bs) + 1)
-    clave = (getattr(md, "isv_clave", None) or id(md), md.num_actual_tokens, md.max_seq_len)
-    if est["clave"] != clave:
+    clave = _paso(md, md.num_actual_tokens, md.max_seq_len)
+    if not _mismo_paso(est["clave"], clave):
         tramos = _tramos(impl, md, B, nh, bs, dev, buf.shape[0])
         # Hasta FI_WRAPPERS tramos (lo normal) cada uno queda planeado en su wrapper para las 16 capas.
         # Con mas no se crean wrappers (8 MiB de GPU cada uno, fuera del perfil): se replanean al usarse.
@@ -1193,9 +1208,9 @@ def _prefill_sk30(impl, query, kv_cache, md, output) -> bool:
     L = bf.L
     nreq = md.query_start_loc.shape[0] - 1
     qsl = getattr(md, "isv_qsl_cpu", None)
-    clave = (getattr(md, "isv_clave", None) or id(md), int(md.num_actual_tokens), int(md.max_seq_len),
-             np.asarray(qsl).tobytes() if qsl is not None else None)
-    if bf.clave != clave:
+    clave = _paso(md, int(md.num_actual_tokens), int(md.max_seq_len),
+                  np.asarray(qsl).tobytes() if qsl is not None else None)
+    if not _mismo_paso(bf.clave, clave):
         # misma metadata para las 16 capas del paso: el plan se arma una vez
         bf.plan = _plan_prefill(md, nreq, L, bf, dev)
         if bf.plan is not None:
