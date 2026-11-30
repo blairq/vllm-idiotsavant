@@ -1873,6 +1873,8 @@ class Scheduler(SchedulerInterface):
         kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = model_runner_output.ec_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        # [prompt_logprobs por memoria libre]
+        failed_req_ids = model_runner_output.failed_req_ids
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
@@ -1936,6 +1938,9 @@ class Scheduler(SchedulerInterface):
                     assert request.num_stale_output_tokens >= 0
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # skip failed or rescheduled requests from KV load failure
+                continue
+            if failed_req_ids and req_id in failed_req_ids:
+                # [prompt_logprobs por memoria libre] finished below with an error
                 continue
             if request is None or request.is_finished():
                 # The request is already finished. This can happen if the
@@ -2187,6 +2192,9 @@ class Scheduler(SchedulerInterface):
         self.grammar_compile_error_reqs.clear()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
             error_req_ids.update(failed_kv_load_req_ids)
+        if failed_req_ids:
+            # [prompt_logprobs por memoria libre]
+            error_req_ids.update(failed_req_ids)
 
         if error_req_ids:
             error_reqs = self.finish_requests(

@@ -3488,6 +3488,38 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     ]
 
 
+def test_worker_failed_request_finishes_only_that_request():
+    """[prompt_logprobs por memoria libre] A request in failed_req_ids (prompt
+    logprobs that did not fit in device memory) ends with an error and gets no
+    tokens from that step; the rest of the batch goes on."""
+    scheduler = create_scheduler()
+    requests = create_requests(num_requests=2, prompt_logprobs=5)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    failed, healthy = requests
+
+    engine_core_outputs = scheduler.update_from_output(
+        scheduler_output,
+        ModelRunnerOutput(
+            req_ids=[r.request_id for r in requests],
+            req_id_to_index={r.request_id: i for i, r in enumerate(requests)},
+            sampled_token_ids=[[7], [8]],
+            failed_req_ids={failed.request_id},
+        ),
+    )
+
+    assert failed.status == RequestStatus.FINISHED_ERROR
+    assert failed.request_id not in scheduler.requests
+    assert list(failed.output_token_ids) == []
+    outputs = {o.request_id: o for o in engine_core_outputs[0].outputs}
+    assert outputs[failed.request_id].finish_reason == FinishReason.ERROR
+    assert outputs[failed.request_id].new_token_ids == []
+    assert healthy.status == RequestStatus.RUNNING
+    assert list(healthy.output_token_ids) == [8]
+    assert outputs[healthy.request_id].finish_reason is None
+
+
 def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler = object.__new__(Scheduler)
     sampling_params = SamplingParams(ignore_eos=True, max_tokens=4)

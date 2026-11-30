@@ -384,6 +384,11 @@ class ModelRunnerOutput:
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
 
+    # [prompt_logprobs por memoria libre] Requests the worker could not serve
+    # (prompt logprobs that do not fit in device memory). The scheduler
+    # finishes them with FINISHED_ERROR and drops this step's output for them.
+    failed_req_ids: set[str] | None = None
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,
