@@ -7,6 +7,7 @@ import torch
 
 from vllm.config import SpeculativeConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
+from vllm.idiotsavant import arbol_logprobs as _g_alp  # [arbol: fila de cada logprob]
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
@@ -122,6 +123,10 @@ class RejectionSampler:
             cu_num_logits,
             num_warps=1,
         )
+        # [arbol: fila de cada logprob] None for a chain.
+        filas = _g_alp.filas_que_generaron(num_logits, num_reqs)
+        if filas is not None:
+            flat_sampled = _g_alp.a_su_fila(flat_sampled, filas[0])
         expanded_logits = num_logits != num_reqs
         cu_num_generated_tokens: list[int] | torch.Tensor | None = None
         if expanded_logits:
@@ -132,7 +137,7 @@ class RejectionSampler:
                 cu_num_generated_tokens = cu_num_logits.clone()
             else:
                 cu_num_generated_tokens = cu_num_logits_np.tolist()
-        return compute_topk_scores(
+        out = compute_topk_scores(
             logits,
             max_num_logprobs,
             flat_sampled,
@@ -140,6 +145,14 @@ class RejectionSampler:
             logits_mode=self.sampler.logprobs_mode
             in ("raw_logits", "processed_logits"),
         )
+        if filas is not None:
+            orden = filas[1]
+            out = out._replace(
+                logprob_token_ids=out.logprob_token_ids[orden],
+                logprobs=out.logprobs[orden],
+                selected_token_ranks=out.selected_token_ranks[orden],
+            )
+        return out
 
     def _verify(
         self,
