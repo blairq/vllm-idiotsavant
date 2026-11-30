@@ -47,8 +47,12 @@ namespace MARLIN_NAMESPACE_NAME {
 //
 // El host precalcula (m, s) con  x / d == mulhi(x, m) >> (s - 32)  y aca queda en dos
 // instrucciones enteras. Verificado contra el PTX: desaparecen las MUFU.RCP del prologo.
+//
+// d == 1 no tiene (m, s) con m de 32 bits (2^s / 1 + 1 no entra): el host manda m = 0 y aca
+// x / 1 = x. Sin esto x / 1 daba 0 y con un solo tile de K (K == thread_k, p. ej. K = 128) o de
+// N (N == thread_n, p. ej. N = 256 con M > 16) el kernel se colgaba o devolvia NaN (medido).
 __device__ __forceinline__ uint32_t div_inv(uint32_t x, uint2 ms) {
-  return __umulhi(x, ms.x) >> ms.y;
+  return ms.x ? (__umulhi(x, ms.x) >> ms.y) : x;
 }
 
 __device__ __forceinline__ uint32_t rem_inv(uint32_t x, uint2 ms, uint32_t d) {

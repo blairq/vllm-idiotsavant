@@ -196,7 +196,8 @@ typedef struct {
 // Se busca el s mas chico cuyo m entre en 32 bits; con numeradores de indices de tiles (muy por
 // debajo de 2^24) eso es exacto. Ver div_inv() en marlin_template.h para el por que.
 uint2 magia_de(int d) {
-  if (d <= 0) return make_uint2(0u, 0u);
+  // m = 0 es "dividir por 1" para div_inv(); d <= 0 no es un divisor valido de tiles.
+  if (d <= 1) return make_uint2(0u, 0u);
   for (int s = 32; s < 63; s++) {
     unsigned long long m = ((1ULL << s) / (unsigned)d) + 1ULL;
     if (m >> 32) continue;

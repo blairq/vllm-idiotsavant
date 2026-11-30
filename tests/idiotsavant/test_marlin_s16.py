@@ -5,6 +5,7 @@ El GEMM se llama como en produccion (``rot_down._gemm_int8``): activacion ya cua
 token, escala por token por la global, peso int4 por grupo de 128 con escalas int16 con signo.
 La referencia es el mismo producto en fp32 sobre el peso decuantizado y la activacion cuantizada,
 asi que el error que queda es el de las escalas int16 y el de la acumulacion (deberia ser ~1e-3).
+``test_un_solo_tile`` cubre las formas con un solo tile de K (K = 128, por canal) o de N (N = 256).
 
     pytest -q tests/idiotsavant/test_marlin_s16.py
     python3 tests/idiotsavant/test_marlin_s16.py --medir        # us y GB/s por forma y M
@@ -100,11 +101,107 @@ def test_exactitud(n, k, m):
     assert err < 5e-3, float(err)
 
 
+def error_por_canal_o_un_tile(n, k, m):
+    """Error relativo del GEMM S16 con un solo tile de K o de N.
+
+    Con K = 128 hay un solo grupo: escalas fp16 por canal (como arma vLLM una lineal de
+    un grupo) y k_tiles = 1. Con N = 256 y M > 16, thread_n = 256 y n_tiles = 1. Antes
+    del arreglo de div_inv el primero colgaba el kernel y el segundo daba NaN.
+    """
+    from vllm import _custom_ops as ops
+    from vllm.idiotsavant import marlin_s16
+    from vllm.idiotsavant.lm_head_int4 import G
+    from vllm.model_executor.layers.quantization.utils import marlin_utils as mu
+    from vllm.scalar_type import scalar_types
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w = torch.randn(n, k, generator=g, device="cuda") * 0.02
+    por_canal = k == G
+    grupo = k if por_canal else G
+    s = (w.view(n, k // grupo, grupo).abs().amax(-1) / 7).half()
+    q = (w.view(n, k // grupo, grupo) / s.float()[..., None]).round().clamp(-8, 7)
+    w_ref = (q * s.float()[..., None]).view(n, k).t().contiguous()
+    nib = (q.view(n, k).to(torch.int32) + 8).t().contiguous().view(k // 8, 8, n)
+    qp = (
+        nib << (4 * torch.arange(8, device="cuda", dtype=torch.int32)).view(1, 8, 1)
+    ).sum(1, dtype=torch.int32)
+    vacio = torch.empty(0, dtype=torch.int32, device="cuda")
+    wq = ops.gptq_marlin_repack(qp, vacio, k, n, 4, is_a_8bit=True)
+    em = mu.marlin_permute_scales(
+        s.t().contiguous(),
+        size_k=k,
+        size_n=n,
+        group_size=-1 if por_canal else G,
+        is_a_8bit=True,
+    )
+    igs = torch.ones((), device="cuda")
+    if not por_canal:
+        em, igs = mu.marlin_act_int8_process_scales(em)
+    lin = Lineal.__new__(Lineal)
+    x = torch.randn(m, k, generator=g, device="cuda").half()
+    xq, xs = lin.cuantizar(x)
+    out = marlin_s16.marlin_gemm(
+        xq,
+        None,
+        wq,
+        None,
+        em,
+        (xs * igs).float(),
+        None,
+        vacio,
+        vacio,
+        vacio,
+        mu.marlin_make_workspace_new(torch.device("cuda")),
+        scalar_types.uint4b8,
+        size_m=m,
+        size_n=n,
+        size_k=k,
+        is_k_full=True,
+        use_atomic_add=False,
+        use_fp32_reduce=True,
+        is_zp_float=False,
+    ).float()
+    torch.cuda.synchronize()
+    ref = (xq.float() * xs) @ w_ref
+    return float(((out - ref).norm(dim=-1) / ref.norm(dim=-1)).max())
+
+
+@pytest.mark.parametrize(
+    "n,k,m",
+    [
+        (5120, 128, 1),
+        (5120, 128, 9),
+        (5120, 128, 300),
+        (256, 5120, 2640),
+        (256, 5120, 40),
+    ],
+)
+def test_un_solo_tile(n, k, m):
+    """En un proceso aparte con tope de tiempo: si el kernel se cuelga, falla en vez de
+    colgar la corrida."""
+    import subprocess
+
+    _requiere_s16()
+    p = subprocess.run(
+        [sys.executable, __file__, "--un-tile", str(n), str(k), str(m)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert p.returncode == 0, p.stderr[-2000:]
+    err = float(p.stdout.split()[-1])
+    assert err < 5e-3, err
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--medir", action="store_true")
     ap.add_argument("--m", type=int, nargs="+", default=MS)
+    ap.add_argument("--un-tile", type=int, nargs=3, metavar=("N", "K", "M"))
     args = ap.parse_args()
+    if args.un_tile:
+        print(error_por_canal_o_un_tile(*args.un_tile))
+        return 0
     if not args.medir:
         return pytest.main([__file__, "-q"])
     from atencion_sintetica import medir
