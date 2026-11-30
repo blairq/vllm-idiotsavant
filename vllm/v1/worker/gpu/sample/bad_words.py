@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
+from vllm.idiotsavant import arbol_bad_words as _g_abw  # [arbol: bad_words]
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
@@ -84,6 +85,13 @@ class BadWordsState:
             # No request uses bad words. Skip the kernel launch.
             return
 
+        # [arbol: bad_words] path_len is 0 for a chain.
+        input_ids, expanded_local_pos, path_len = _g_abw.caminos(
+            input_ids,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            idx_mapping_np.shape[0],
+        )
         apply_bad_words(
             logits,
             expanded_idx_mapping,
@@ -96,6 +104,7 @@ class BadWordsState:
             input_ids,
             expanded_local_pos,
             max_num_bad_words,
+            path_len,
         )
 
 
@@ -115,6 +124,7 @@ def _bad_words_kernel(
     total_len_ptr,
     input_ids_ptr,
     expanded_local_pos_ptr,
+    PATH_LEN: tl.constexpr,  # [arbol: bad_words]
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     bw_idx = tl.program_id(1)
@@ -127,6 +137,10 @@ def _bad_words_kernel(
 
     pos = tl.load(expanded_local_pos_ptr + token_idx)
     cur_req_first_pos = token_idx - pos
+    # [arbol: bad_words] With tree drafts, row ``token_idx`` of ``input_ids`` is
+    # its own root-to-token path and ``pos`` its depth.
+    if PATH_LEN > 0:
+        cur_req_first_pos = token_idx * PATH_LEN
 
     prompt_len = tl.load(prompt_len_ptr + req_state_idx)
     total_len = tl.load(total_len_ptr + req_state_idx)
@@ -178,6 +192,7 @@ def apply_bad_words(
     input_ids: torch.Tensor,
     expanded_local_pos: torch.Tensor,
     max_num_bad_words: int,
+    path_len: int = 0,  # [arbol: bad_words] 0 = chain
 ) -> None:
     num_tokens = logits.shape[0]
     _bad_words_kernel[(num_tokens, max_num_bad_words)](
@@ -195,4 +210,5 @@ def apply_bad_words(
         total_len,
         input_ids,
         expanded_local_pos,
+        PATH_LEN=path_len,
     )
