@@ -110,6 +110,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         else:
             self.num_spec = 0
         self.use_spec_decode: bool = self.num_spec > 0
+        # [PN122: decode sin borradores] Only the V2 runner sends draftless decodes
+        # here as 0-draft rows; V1 keeps the upstream behavior.
+        self.draftless_decodes_use_spec: bool = (
+            _g122.activo() and self.use_spec_decode and vllm_config.use_v2_model_runner
+        )
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
 
         self.use_full_cuda_graph: bool = (
@@ -241,9 +246,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         else:
             spec_sequence_masks_cpu = num_decode_draft_tokens_cpu >= 0
             num_spec_decodes = spec_sequence_masks_cpu.sum().item()
-            if (
-                num_spec_decodes == 0
-                or num_decode_draft_tokens_cpu[spec_sequence_masks_cpu].sum().item()
+            # [PN122: decode sin borradores] A batch without drafts still needs the
+            # spec path: see MambaHybridModelState.prepare_attn.
+            if num_spec_decodes == 0 or (
+                not self.draftless_decodes_use_spec
+                and num_decode_draft_tokens_cpu[spec_sequence_masks_cpu].sum().item()
                 == 0
             ):
                 num_spec_decodes = 0

@@ -42,6 +42,8 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     is_prefilling: torch.Tensor
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
+    # [PN122: decode sin borradores] Same, but 0 (not -1) for draftless decodes.
+    gdn_num_decode_draft_tokens_cpu: torch.Tensor | None = None
 
     def get_extra_common_attn_kwargs(
         self,
@@ -65,13 +67,19 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             ),
         ):
             return {}
+        num_decode_draft_tokens_cpu = self.num_decode_draft_tokens_cpu
+        if (
+            isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder)
+            and self.gdn_num_decode_draft_tokens_cpu is not None
+        ):
+            num_decode_draft_tokens_cpu = self.gdn_num_decode_draft_tokens_cpu
         return {
             "num_accepted_tokens": None
             if self.num_accepted_tokens is None
             else self.num_accepted_tokens[:num_reqs],
             "num_decode_draft_tokens_cpu": None
-            if self.num_decode_draft_tokens_cpu is None
-            else self.num_decode_draft_tokens_cpu[:num_reqs],
+            if num_decode_draft_tokens_cpu is None
+            else num_decode_draft_tokens_cpu[:num_reqs],
         }
 
 
@@ -271,6 +279,7 @@ class MambaHybridModelState(DefaultModelState):
         # compute them during actual (non-capture) forward execution.
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
+        gdn_num_decode_draft_tokens_cpu = None
         if not for_capture and self.vllm_config.num_speculative_tokens > 0:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
@@ -292,6 +301,17 @@ class MambaHybridModelState(DefaultModelState):
                     spec_decode_mask, num_draft_tokens_per_req, -1
                 )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
+            if _g122.activo():  # [PN122: decode sin borradores]
+                # A decode without drafts can still owe the tokens accepted in the
+                # previous step: the tape replay and the conv window shift only
+                # happen on the spec path, so it goes there with 0 drafts.
+                draftless_decode = (input_batch.num_scheduled_tokens == 1) & ~(
+                    input_batch.is_prefilling_np
+                )
+                if draftless_decode.any():
+                    gdn_np = num_decode_draft_tokens_np.copy()
+                    gdn_np[: input_batch.num_reqs][draftless_decode] = 0
+                    gdn_num_decode_draft_tokens_cpu = torch.from_numpy(gdn_np)
 
         if self._align_mode:
             mamba_group_ids, _ = self._get_mamba_group_info(kv_cache_config)
@@ -315,6 +335,7 @@ class MambaHybridModelState(DefaultModelState):
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            gdn_num_decode_draft_tokens_cpu=gdn_num_decode_draft_tokens_cpu,
         )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
