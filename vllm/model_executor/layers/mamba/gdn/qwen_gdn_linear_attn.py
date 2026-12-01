@@ -1507,7 +1507,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         ):
             # [PN122: rollback GDN con cinta]
             core_attn_out_spec, last_recurrent_state = _g122.spec_update(
-                self, self.A_log, a, b, self.dt_bias, query_spec, key_spec,
+                self, self.A_log, a_spec, b_spec, self.dt_bias, query_spec, key_spec,
                 value_spec, ssm_state,
                 spec_query_start_loc[: attn_metadata.num_spec_decodes + 1],
                 spec_state_indices_tensor, num_accepted_tokens,
