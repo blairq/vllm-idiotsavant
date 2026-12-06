@@ -524,6 +524,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.gdn_decode_kernel = "CPU"
 
         self.enable_fused_gdn_decode = self.gdn_decode_kernel == "cuda"
+        # The fused MTP verify kernel of this build drifts from the Triton path on
+        # Qwen4: greedy text departs with 2 drafts and falls into loops with 3+.
+        # Single-token decode keeps the fused kernel.
+        self.enable_fused_gdn_mtp_decode = (
+            vllm_config.model_config.hf_config.model_type != "qwen4_exp"
+        )
         logger.info_once("GDN decode kernel: %s", self.gdn_decode_kernel)
 
         compilation_config = get_current_vllm_config().compilation_config
@@ -1883,6 +1889,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_spec_decodes > 0
             and self.kv_cache[1].dtype in FUSED_GDN_STATE_DTYPES
             and self.gdn_decode_kernel == "cuda"
+            and self.enable_fused_gdn_mtp_decode
             and self.num_v_heads % self.num_k_heads == 0
             and self.num_v_heads // self.num_k_heads in (1, 2, 3, 4, 8)
             and state_indices is not None

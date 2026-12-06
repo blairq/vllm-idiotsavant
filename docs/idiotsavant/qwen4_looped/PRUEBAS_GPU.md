@@ -373,3 +373,25 @@ para los tokens propuestos, HC en el MTP recursivo). Hay que encontrarlo antes d
 que propone 7. El pp de 1.6xx en la primera corrida de código se repite en todas las
 mediciones: no se miró.
 
+**Arreglo de MTP con más de un token.** El kernel CUDA fundido de verificación del GDN
+(`fused_gdn_decode_post_conv_mtp`, el de los binarios de v0.29.0) calcula mal en Qwen4.
+Prueba: releer con prefill lo generado y contar tokens que no son el argmax por más de
+0,5 nats (prosa / copia, 600 tokens):
+
+| | sin especular | MTP 2 kernel CUDA | MTP 2 Triton | MTP 3 Triton |
+| --- | --- | --- | --- | --- |
+| no argmax por > 0,5 nats | 27 / 2 | 74 / 5 | 30 / 2 | 28 / 1 |
+
+Con Triton (`VLLM_GDN_DECODE_KERNEL=triton`) MTP 3 deja de caer en bucles (repetición
+de 12-gramas 0,000 contra 0,705). El arreglo apaga solo ese kernel para `qwen4_exp`
+(`enable_fused_gdn_mtp_decode`); el decode de un token sigue con el kernel CUDA.
+
+Velocidad con el arreglo, tabla PLE en RAM, 3 corridas, tope 4.000 tokens (medianas):
+
+| MTP | pp prosa | tg prosa | tg código |
+| --- | --- | --- | --- |
+| 1 | 6.407 | 182,0 | 198,1 |
+| 2 | 6.405 | 178,5 | 215,6 |
+
+MTP 3 y 4 con el arreglo no se midieron (se cortó la tanda por larga).
+
