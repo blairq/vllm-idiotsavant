@@ -141,7 +141,8 @@ def test_sk23bf_contra_simulacion():
     rel = np.abs(esc / np.float32(GSCALE) - e_ref) / e_ref
     assert rel.max() < 1e-5, rel.max()
     ceros = emu23.sk23bf_silu_had_q8(np.zeros((1, 512), np.uint16), GSCALE)
-    assert (ceros[0] == 0).all() and ceros[1][0] > 0
+    # la placa compila con ftz: la escala de una fila nula queda en 0 (q tambien)
+    assert (ceros[0] == 0).all() and ceros[1][0] == 0
 
 
 # ------------------------------------------------------------- pesos reales
@@ -170,7 +171,8 @@ def _tensores(capa: int, nombre: str) -> dict:
     from safetensors import safe_open
 
     with safe_open(str(CK / f"capa_{capa:02d}.safetensors"), "pt") as f:
-        return {k: f.get_tensor(k) for k in f.keys() if k.startswith(nombre + ".")}
+        claves = list(f.keys())
+        return {k: f.get_tensor(k) for k in claves if k.startswith(nombre + ".")}
 
 
 def _lineal(nombre):

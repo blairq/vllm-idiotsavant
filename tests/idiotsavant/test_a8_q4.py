@@ -140,6 +140,8 @@ def test_fila_sola_igual_que_en_lote():
 def test_juntas_en_int8():
     """El torch.cat de los formatos Marlin int8 (gemm_juntas_q4.juntar) da las
     columnas de cada una, con la escala global unificada (a8_q4.unificar_escalas)."""
+    from vllm.idiotsavant import gemm_juntas_q4
+
     sg = _signos()
     grande, chica = _Lin(6144, 4), _Lin(64, 5)
     r = float(chica.input_global_scale) / float(grande.input_global_scale)
@@ -152,7 +154,7 @@ def test_juntas_en_int8():
     x = _x(9, 6)
     sep = torch.cat([grande(x, sg), chica(x, sg)], dim=1)
     junta = _Lin(6144, 4)
-    junta.q = torch.cat([grande.q, chica.q], dim=1)
+    junta.q = gemm_juntas_q4.pegar_columnas([grande.q, chica.q], True)
     junta.s = torch.cat([grande.s, chica.s], dim=1)
     junta.input_global_scale = grande.input_global_scale
     n = (
@@ -161,9 +163,43 @@ def test_juntas_en_int8():
     )
     junta.k.config.partition_weight_shape = (HS, n)
     out = junta(x, sg)
+    ref = _q8(_rotar(x, sg)) @ torch.cat([grande.w_ref, chica.w_ref], 1).double()
+    ng = grande.k.config.partition_weight_shape[1]
+    for nombre, a, b in (
+        ("grande", sep[:, :ng], out[:, :ng]),
+        ("chica", sep[:, ng:], out[:, ng:]),
+    ):
+        r = ref[:, :ng] if nombre == "grande" else ref[:, ng:]
+        es = float((a.double() - r).norm() / r.norm())
+        ej = float((b.double() - r).norm() / r.norm())
+        print(f"juntas int8 {nombre}: separada {es:.2e}, junta {ej:.2e}")
     d = float((out.float() - sep.float()).abs().max())
     print(f"juntas int8: max |junta - separadas| = {d:.2e}")
     assert d <= float(sep.float().abs().max()) * 2**-8
+
+
+def test_repack_int8_como_el_de_python():
+    """La carga usa ops.gptq_marlin_repack(is_a_8bit=True): mismo formato que el
+    marlin_quantize de las pruebas de arriba (y que pegar_columnas supone)."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.quantization.utils.marlin_utils_test import (
+        get_weight_perm,
+        marlin_weights,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        gptq_pack,
+        gptq_quantize_weights,
+    )
+    from vllm.scalar_type import scalar_types
+
+    g = torch.Generator(device=DEV).manual_seed(3)
+    n = 192
+    w = (torch.randn((HS, n), generator=g, device=DEV) * 0.03).bfloat16()
+    _, q_w, _, _, _ = gptq_quantize_weights(w, scalar_types.uint4b8, GRUPO, False)
+    py = marlin_weights(q_w, HS, n, 4, get_weight_perm(4, True), is_a_8bit=True)
+    vacio = torch.empty(0, dtype=torch.int32, device=DEV)
+    cc = ops.gptq_marlin_repack(gptq_pack(q_w, 4, HS, n), vacio, HS, n, 4, True)
+    assert torch.equal(cc, py)
 
 
 class _Moe:
@@ -183,7 +219,7 @@ class _Moe:
             w2 = (torch.randn((HS, N), generator=g, device=DEV) * 0.05).bfloat16()
             a8.append((_cuantizar(w13), _cuantizar(w2)))
             bf.append((_cuantizar(w13, False), _cuantizar(w2, False)))
-        cual = torch.randint(0, distintos, (E + 1,), generator=g).tolist()
+        cual = torch.randint(0, distintos, (E + 1,), generator=g, device=DEV).tolist()
 
         def armar(ps, ocho):
             w13 = torch.stack([ps[i][0][1] for i in cual]).contiguous()

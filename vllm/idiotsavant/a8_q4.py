@@ -266,11 +266,13 @@ _primera: set = set()
 def _avisar(que: str, filas: int) -> None:
     if que not in _primera:
         _primera.add(que)
-        from vllm.distributed import get_tensor_model_parallel_rank
+        from vllm.distributed import parallel_state as ps
 
         log.info(
             "[Q4 A8] rango %d: %s (%d filas)",
-            get_tensor_model_parallel_rank(),
+            ps.get_tensor_model_parallel_rank()
+            if ps.model_parallel_is_initialized()
+            else -1,
             que,
             filas,
         )

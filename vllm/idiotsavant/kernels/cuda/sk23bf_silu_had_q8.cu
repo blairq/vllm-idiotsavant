@@ -18,7 +18,7 @@
 //      127 |h| / hm1 con el medio lejos del cero, en 7 pasos de comparar y restar (como SK-42)
 //   5. esc = ((fp32(hm1) * C) * 2^(Ec - 148)) * gscale, C = 1 / (127 * 16), ya por la escala global
 //      de la entrada de down (a2_gscale de Marlin W4A8)
-// El 2^k de 2 y 5 sale de los bits (Ec >= 32: normales). Fila de ceros: q = 0 y escala diminuta.
+// El 2^k de 2 y 5 sale de los bits (Ec >= 32: normales). Fila de ceros: q = 0 y escala 0 (ftz).
 // FTZ (--use_fast_math): las subnormales de entrada y de y valen 0; la emulacion hace lo mismo.
 //
 // Diferencia con la simulacion, a proposito: alla silu(g) y el producto por u pasan por bf16 (el

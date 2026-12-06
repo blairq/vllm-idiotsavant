@@ -57,5 +57,5 @@ def sk23bf_silu_had_q8(gu_bits, gscale):
     assert np.abs(h).max(initial=0) <= 2**30
     q, hm1 = cuantizar(h)
     p2 = ((Ec - 21) << 23).astype(np.uint32).view(F32)
-    esc = ((hm1.astype(F32) * C) * p2) * F32(gscale)
+    esc = ftz(ftz(ftz(hm1.astype(F32) * C) * p2) * F32(gscale))
     return q, esc
