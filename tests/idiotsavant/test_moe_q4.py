@@ -401,3 +401,129 @@ def test_umbral_de_filas(capa):
     f = moe_q4.FILAS_SK43BF
     if f in t:
         assert t[f][0] < t[f][1], (f, t[f])
+
+
+# Con VLLM_Q4_ROUTER_SK y VLLM_Q4_AR_MOE_I8 juntas: cada placa saca su parte por
+# moe_q4.adelante sin sumar (skip_final_all_reduce, lo pone ar_q4.preparar) y la suma
+# la hace vllm::idiotsavant_q4_ar_moe. Dos procesos, pesos distintos por placa.
+FILAS_AR = [1, 9, 40, 64]  # 1 y 9 por SK-43bf; 64 por la suma int8
+
+
+def _trabajador_ar(rank: int, puerto: int, cola) -> None:
+    try:
+        cola.put((rank, _partes_y_sumas(rank, puerto)))
+    except BaseException:
+        import traceback
+
+        cola.put((rank, traceback.format_exc()))
+        raise
+
+
+def _partes_y_sumas(rank: int, puerto: int) -> list:
+    import types
+
+    import torch.distributed as dist
+
+    from vllm.idiotsavant import ar_q4, moe_q4
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{puerto}", rank=rank, world_size=2
+    )
+    ar_q4.inicializar(rank, 2, dist.group.WORLD, ar_q4._bytes_ranura(64, HS))
+    c = Capa(43 + rank)
+    blk = types.SimpleNamespace(
+        tp_size=2,
+        _q4_capa=f"prueba_ar.{rank}",
+        _q4=types.SimpleNamespace(wr=c.wr, marlin=c.marlin, lb=3),
+        experts=types.SimpleNamespace(
+            moe_config=types.SimpleNamespace(skip_final_all_reduce=True)
+        ),
+    )
+    moe_q4._capas[blk._q4_capa] = blk
+    moe_q4.trabajo(torch.device(DEV))
+    partes = []
+    for filas in FILAS_AR:
+        x = _x(filas, 700 + filas)
+        partes.append((moe_q4.adelante(blk, x), c.nuestro(x)))
+    torch.cuda.synchronize()
+    # La suma P2P espera a la otra placa sin tope: los dos rangos llegan aca con todo
+    # calculado y hacen las mismas llamadas, en el mismo orden.
+    dist.barrier()
+    res = []
+    for parte, directa in partes:
+        suma = torch.ops.vllm.idiotsavant_q4_ar_moe(parte)
+        res.append([t.cpu().view(torch.int16).numpy() for t in (parte, directa, suma)])
+    torch.cuda.synchronize()
+    dist.barrier()
+    dist.destroy_process_group()
+    return res
+
+
+@pytest.fixture(scope="module")
+def salidas_ar():
+    import os
+    import socket
+
+    import torch.multiprocessing as mp
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip("hace falta 2 GPU")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        puerto = s.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    cola = ctx.Queue()
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    procs = [
+        ctx.Process(target=_trabajador_ar, args=(r, puerto, cola), daemon=True)
+        for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    got, falla = {}, None
+    try:
+        for _ in range(2):
+            r, res = cola.get(timeout=120)
+            if isinstance(res, str):
+                falla = f"rango {r}:\n{res}"
+                break
+            got[r] = [
+                [torch.from_numpy(a).view(torch.bfloat16) for a in trio] for trio in res
+            ]
+    except Exception as e:  # queue.Empty: un rango colgado o muerto sin avisar
+        falla = f"sin respuesta de los dos rangos en 120 s ({e!r})"
+    finally:
+        for p in procs:
+            p.join(30 if falla is None else 1)
+            if p.is_alive():  # p. ej. girando en la espera P2P: que suelte la placa
+                p.kill()
+                p.join()
+    assert falla is None, falla
+    assert all(p.exitcode == 0 for p in procs), [p.exitcode for p in procs]
+    return got
+
+
+@pytest.mark.parametrize("i", range(len(FILAS_AR)))
+def test_router_sk_con_ar_moe_i8(salidas_ar, i):
+    """adelante devuelve la parte de la placa sin sumar (moe_nucleo; bit a bit con
+    SK-43bf) y el op de ar_q4 la suma: exacta con menos de 64 filas, int8 desde 64;
+    las dos placas terminan con los mismos bits."""
+    (p0, d0, s0), (p1, d1, s1) = salidas_ar[0][i], salidas_ar[1][i]
+    bits = lambda t: t.view(torch.int16)  # noqa: E731
+    from vllm.idiotsavant import moe_q4
+
+    for p, d in ((p0, d0), (p1, d1)):
+        if FILAS_AR[i] <= moe_q4.FILAS_SK43BF:
+            assert torch.equal(bits(p), bits(d))
+        else:  # router de vLLM: moe_align reparte las filas en orden atomico
+            rel = ((p.float() - d.float()).abs().amax() / d.float().abs().amax()).item()
+            assert rel <= 1e-2, rel
+    assert torch.equal(bits(s0), bits(s1)), "las placas no tienen los mismos bits"
+    if FILAS_AR[i] < 64:
+        assert torch.equal(bits(s0), bits(p0 + p1))
+    else:
+        ref = p0.float() + p1.float()
+        rel = ((s0.float() - ref).norm() / ref.norm()).item()
+        print(f"\nfilas {FILAS_AR[i]} int8: error relativo {rel:.2e}")
+        assert rel < 1e-2, rel

@@ -240,6 +240,8 @@ class _Preparado:
 
 def trabajo(dev: torch.device) -> None:
     """lg y los contadores de SK-43bf por placa, en cero; y el kernel cargado."""
+    if dev.index is None:  # "cuda" a secas: la placa actual (router_sk usa el indice)
+        dev = torch.device("cuda", torch.cuda.current_device())
     if dev.index not in _trabajo:
         _trabajo[dev.index] = (
             torch.zeros(FILAS_MAX * ANCHO_LG, dtype=torch.int32, device=dev),
@@ -348,11 +350,19 @@ def _moe_fake(x, capa):
     return x.new_empty((x.shape[0], HS))
 
 
+def suma_afuera(blk: nn.Module) -> bool:
+    """True si la suma entre placas la hace el decoder (VLLM_Q4_AR_MOE_I8:
+    ar_q4.preparar puso ``skip_final_all_reduce`` y el decoder pasa la salida por
+    ``vllm::idiotsavant_q4_ar_moe``); entonces adelante devuelve la parte sin sumar."""
+    cfg = getattr(blk.experts, "moe_config", None)
+    return bool(getattr(cfg, "skip_final_all_reduce", False))
+
+
 def adelante(blk: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     from vllm.distributed import tensor_model_parallel_all_reduce
 
     forma = hidden_states.shape
     y = torch.ops.idiotsavant.q4_moe(hidden_states.view(-1, HS), blk._q4_capa)
-    if blk.tp_size > 1:
+    if blk.tp_size > 1 and not suma_afuera(blk):
         y = tensor_model_parallel_all_reduce(y)
     return y.view(forma)
