@@ -79,6 +79,24 @@ una corrida sin la llave. Modo `MODO+kv_int8`; se puede sumar a las otras llaves
 `ek` de cada capa queda en `~/.cache/vllm/idiotsavant/qsa_kv_int8/` (clave: sha256 de
 `k_norm.weight` y la versión del formato).
 
+**SK-51, la búsqueda de la tabla PLE en un kernel entero** (`VLLM_Q4_PLE_SK=1`,
+`vllm/idiotsavant/ple_q4.py`, ANALISIS §15.12). Pruebas de kernel (segundos, sin
+modelo): `tests/idiotsavant/test_sk51.py` en la placa (bit a bit contra la emulación y
+contra `compute_ngram_ids` del fork, tabla fijada por UVA, grafo CUDA) y
+`tests/idiotsavant/test_sk51_emu.py` en CPU (la emulación contra el fork, también
+sobre `calib.eval.npy`). Tiempos aislados, fork contra SK-51 con 1, 8 y 2048 filas:
+`PATH=/usr/local/cuda/bin:$PATH .venv/bin/python benchmarks/kernels/benchmark_ple_q4.py`
+(segundos más armar 1 GiB de tabla fijada; *estimado*, sin correr). La llave en la
+batería, `pruebas_q4.py MODO --ple-sk --fondo`, **todavía no existe**: la escribe quien
+lleva `pruebas_q4.py`. Tiene que levantar vLLM con `VLLM_Q4_PLE_SK=1` y validar en el
+registro del servidor (fila `llave PLE`) que los dos rangos escribieron
+`[SK-51] PLE <prefijo>.layers.1.ple por sk51: filas A-B de este rango` (el prefijo
+no se miró en un registro real), con los rangos 0-80001792 y 80001792-160003584, y que no hay ningún
+`VLLM_Q4_PLE_SK=1 pero`. Con `mtpN` y `dflash` vale lo mismo (en el código, el MTP y el
+borrador no tienen PLE; no se vio en un registro). Si no, `MAL` y corta. Modo `MODO+ple_sk`; se puede sumar a las otras llaves.
+La salida de la tabla es la misma, bit a bit, que sin la llave: la batería tiene que dar
+la misma coherencia (el texto en greedy ya varía entre corridas sin la llave).
+
 `pruebas_q4.py MODO --router-sk --fondo` levanta vLLM con `VLLM_Q4_ROUTER_SK=1` (el MoE
 con el router SK-43bf y el experto compartido como experto 256 del mismo Marlin MoE,
 PLAN 4.2) y comprueba en el registro del servidor que el modelo lo tomó (fila

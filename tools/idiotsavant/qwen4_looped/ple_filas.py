@@ -31,14 +31,23 @@ import torch
 
 RAIZ = Path(__file__).resolve().parents[3]
 DATOS = RAIZ.parent / "datos"
-PRESUPUESTOS = {"64 MB": 64 << 20, "256 MB": 256 << 20, "1 GB": 1 << 30, "2 GB": 2 << 30}
+PRESUPUESTOS = {
+    "64 MB": 64 << 20,
+    "256 MB": 256 << 20,
+    "1 GB": 1 << 30,
+    "2 GB": 2 << 30,
+}
 BYTES_FILA = 128  # head_dim 128 en F8_E4M3
 
 
 def _tramos(ruta: Path) -> list[dict]:
     t = json.load(gzip.open(ruta))
     ks = sorted(
-        (e for e in t["traceEvents"] if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset")),
+        (
+            e
+            for e in t["traceEvents"]
+            if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset")
+        ),
         key=lambda e: e["ts"],
     )
     filas = []
@@ -59,18 +68,24 @@ def _tramos(ruta: Path) -> list[dict]:
         gi = g - a
         ids, resto = tramo[: gi - 1], tramo[gi + 2 :]
         ar = [x for x in resto[:3] if "AllReduce" in x["name"]]
-        proy = [x for x in resto if "gemm" in x["name"].lower() or "gemv" in x["name"].lower()]
-        filas.append({
-            "kernels de ids": len(ids),
-            "ids": dur(ids),
-            "lectura de la tabla": e["dur"],
-            "máscaras": dur(tramo[gi - 1 : gi + 2]) - e["dur"],
-            "all-reduce int8": dur(ar),
-            "key_proj + value_proj": dur(proy),
-            "resto": dur(resto) - dur(ar) - dur(proy),
-            "total": dur(tramo),
-            "pared": tramo[-1]["ts"] + tramo[-1].get("dur", 0) - tramo[0]["ts"],
-        })
+        proy = [
+            x
+            for x in resto
+            if "gemm" in x["name"].lower() or "gemv" in x["name"].lower()
+        ]
+        filas.append(
+            {
+                "kernels de ids": len(ids),
+                "ids": dur(ids),
+                "lectura de la tabla": e["dur"],
+                "máscaras": dur(tramo[gi - 1 : gi + 2]) - e["dur"],
+                "all-reduce int8": dur(ar),
+                "key_proj + value_proj": dur(proy),
+                "resto": dur(resto) - dur(ar) - dur(proy),
+                "total": dur(tramo),
+                "pared": tramo[-1]["ts"] + tramo[-1].get("dur", 0) - tramo[0]["ts"],
+            }
+        )
     return filas
 
 
@@ -92,10 +107,13 @@ def traza(args) -> None:
 def _ids_secuencia(E, cfg, M, S, O, tok) -> np.ndarray:
     """Ids [T, cabezas] de un pedido que empieza de cero, como compute_ngram_ids."""
     n, h, eos = cfg["ngram_size"], cfg["heads_per_ngram"], cfg["eos_token_id"]
-    ctx = torch.cat([
-        torch.full((1, n - 1), eos, dtype=torch.long),
-        torch.as_tensor(np.asarray(tok, dtype=np.int64)).view(1, -1),
-    ], 1)
+    ctx = torch.cat(
+        [
+            torch.full((1, n - 1), eos, dtype=torch.long),
+            torch.as_tensor(np.asarray(tok, dtype=np.int64)).view(1, -1),
+        ],
+        1,
+    )
     pos, pis = E._shift_precompute(ctx, eos)
     sh = [ctx] + [E._shift_apply(ctx, pos, pis, s, eos) for s in range(1, n)]
     bloques = []
@@ -116,19 +134,26 @@ def filas(args) -> None:
     cfg = json.load(open(DATOS / "q4-fp8" / "config.json"))["text_config"]
     n, h = cfg["ngram_size"], cfg["heads_per_ngram"]
     cabezas = (n - 1) * h
-    M = torch.tensor(E._make_layer_multipliers(
-        ngram_size=n, unigram_vocab_size=cfg["vocab_size"],
-        seed=cfg.get("seed", 1234), ple_dense_layer_id=0,
-    ))
+    M = torch.tensor(
+        E._make_layer_multipliers(
+            ngram_size=n,
+            unigram_vocab_size=cfg["vocab_size"],
+            seed=cfg.get("seed", 1234),
+            ple_dense_layer_id=0,
+        )
+    )
     tam, desp, total = E._make_vocab_layout(
-        ngram_vocab_size_base=cfg["ngram_vocab_size_base"], ngram_heads=cabezas,
+        ngram_vocab_size_base=cfg["ngram_vocab_size_base"],
+        ngram_heads=cabezas,
         ple_dense_layer_id=0,
     )
     S, O = torch.tensor(tam), torch.tensor(desp)
     div = cfg["make_ngram_vocab_size_divisible_by"]
     corte = ((total + div - 1) // div * div) // 2
-    print(f"tabla {total:,} filas; corte TP=2 en la fila {corte:,} "
-          f"(cabeza {max(i for i in range(cabezas) if desp[i] < corte)} partida)")
+    print(
+        f"tabla {total:,} filas; corte TP=2 en la fila {corte:,} "
+        f"(cabeza {max(i for i in range(cabezas) if desp[i] < corte)} partida)"
+    )
 
     def ids(secs):
         return np.concatenate([_ids_secuencia(E, cfg, M, S, O, s) for s in secs], 0)
@@ -141,18 +166,28 @@ def filas(args) -> None:
     import pruebas_q4 as P
 
     tk = AutoTokenizer.from_pretrained(DATOS / "q4-tok-oficial", trust_remote_code=True)
-    bat = ids([P.prompt_ids(tk, P.DOCUMENTO + "\n\n" + v) for v in P.PEDIDOS.values()]
-              + [P.prompt_ids(tk, q) for q, _ in P.COHERENCIA])
-    print(f"tokens: calibración {len(cal):,}, evaluación {len(ev):,}, batería {len(bat):,}")
+    bat = ids(
+        [P.prompt_ids(tk, P.DOCUMENTO + "\n\n" + v) for v in P.PEDIDOS.values()]
+        + [P.prompt_ids(tk, q) for q, _ in P.COHERENCIA]
+    )
+    print(
+        f"tokens: calibración {len(cal):,}, evaluación {len(ev):,}, batería {len(bat):,}"
+    )
     for placa, hs in ((0, list(range(h))), (1, list(range(h, cabezas)))):
         u, c = np.unique(cal[:, hs].ravel(), return_counts=True)
         orden = u[np.argsort(-c, kind="stable")]
-        print(f"\nplaca {placa} ({placa + 2}-gramas): {len(u):,} filas distintas en la calibración")
+        print(
+            f"\nplaca {placa} ({placa + 2}-gramas): {len(u):,} filas distintas en la calibración"
+        )
         for nombre, b in PRESUPUESTOS.items():
             cache = orden[: b // BYTES_FILA]
-            cob = [np.isin(A[:, hs].ravel(), cache).mean() * 100 for A in (cal, ev, bat)]
-            print(f"  {nombre:7s} top {len(cache):>10,}: calibración {cob[0]:5.1f} %  "
-                  f"evaluación {cob[1]:5.1f} %  batería {cob[2]:5.1f} %")
+            cob = [
+                np.isin(A[:, hs].ravel(), cache).mean() * 100 for A in (cal, ev, bat)
+            ]
+            print(
+                f"  {nombre:7s} top {len(cache):>10,}: calibración {cob[0]:5.1f} %  "
+                f"evaluación {cob[1]:5.1f} %  batería {cob[2]:5.1f} %"
+            )
 
 
 def main() -> None:

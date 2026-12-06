@@ -82,6 +82,8 @@ def _produccion():
         ("sk23m_silu_had_q8.cu", "sk23m", [], 1, 0),
         ("sk50_gdn_decode.cu", "sk50_gdn_decode", [], 17, 0),
         ("sk50b_gdn_q8.cu", "sk50b_gdn_q8", [], 8, 0),
+        # Qwen4-35B-A3B: busqueda de la tabla PLE, como en el servidor (VLLM_Q4_PLE_SK=1).
+        ("sk51_ple_ids.cu", "sk51_ple_ids", ["-DESCRIBIR_IDS=0"], 4, 0),
     ]
 
 

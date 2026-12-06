@@ -1278,7 +1278,7 @@ conv corta (`ple_layer.py:1196-1229`).
 **Dónde vive.** `ple_en_ram` (`servir_q4.sh`): cada rango aloja su mitad de filas en RAM
 fijada y la placa la lee por UVA (`ple_layer.py:109-125`), 80.001.792 filas = 9,54 GiB
 por proceso, 19,1 GiB de RAM. El corte TP cae en la fila 80.001.792: la placa 0 tiene
-las cabezas de 2-gramas (y unas 700 filas de la primera de 3-gramas), la 1 las de
+las cabezas de 2-gramas (y las primeras 832 filas de la cabeza 8, de 3-gramas), la 1 las de
 3-gramas. `VocabParallelEmbedding` enmascara, busca (`F.embedding` sobre la vista UVA:
 `vectorized_gather_kernel`), pone a cero las filas ajenas y hace un all-reduce int8
 (`vocab_parallel_embedding.py:519-536`). Los ids salen de una op propia que corta el
@@ -1334,3 +1334,36 @@ placa y paso): en W4 o int8 bajarían ~35-40 µs por paso, con KL a medir; (3) f
 descuantizar, compuerta y normas, ~-25 µs; (4) el all-reduce suma ceros: un all-gather
 de la mitad de los bytes o leer las 16 cabezas en cada placa desde una sola copia en RAM
 compartida le sacaría ~5-9 µs por paso y parte de los ~0,4 ms por trozo.
+
+**SK-51 (hecho del lado CPU, sin correr en la placa).** `VLLM_Q4_PLE_SK=1` reemplaza
+los ids, la máscara, el `F.embedding` y el `masked_fill` por un kernel entero
+(`kernels/cuda/sk51_ple_ids.cu`, `vllm/idiotsavant/ple_q4.py`): un bloque de 128 hilos
+por token (16 cabezas x 8 trozos de 16 B), módulo por los primos con Barrett (cero
+punto flotante en PTX y SASS, `ptx_sin_fp.py --estricto`), 20 registros, sin derrame.
+Sale por la misma op que ya cortaba el grafo (`qwen4_exp_compute_ple_ngram_ids`, cuyo
+`output` pasa a ser la salida [T, 16, 128]): la lista de ops que cortan el grafo y la
+config del 27B no cambian. La emulación es igual al fork bit a bit en CPU
+(`test_sk51_emu.py`). Ganancia *estimada*: ~65-70 µs por paso de decode, ~0,13 ms
+por trozo de prefill (la lectura de la tabla ya no lee la fila 0 de las búsquedas
+ajenas). Pendiente en la placa: `test_sk51.py` y `benchmarks/kernels/benchmark_ple_q4.py`.
+
+Lo que queda descrito y no se hizo:
+
+- **El all-reduce int8 de [T,16,128]**: la mitad de los bytes son ceros. Un all-gather
+  exacto no sale directo porque el corte cae dentro de la cabeza 8 (832 filas en la
+  placa 0). Sale exacto y simétrico si las dos placas leen las 16 cabezas de una sola
+  copia de la tabla en memoria compartida del host (`/dev/shm` registrada con
+  `cudaHostRegister` en los dos procesos, 20,5 GB en vez de 2 x 9,54 GiB). Así no hay
+  comunicación (-9 µs por paso de decode, -0,4 ms por trozo), pero cada placa lee el
+  doble de filas (prefill +~0,4 ms por trozo, *estimado*) y el cargador cambia (un
+  rango escribe y el otro espera). No es simple: no se hizo.
+- **Descuantizar + compuerta + normas** (~34 µs por paso de decode, 1,7 ms por trozo):
+  un kernel por token que tome los 2048 bytes F8 ya sumados, los escale (escala global),
+  y después de las dos GEMM haga las normas agrupadas de key y query, la compuerta
+  `sigmoid(sign·sqrt|k·q|/sqrt(2048))` y la norma de la conv. Cae a 2-3 kernels si las
+  GEMM quedan afuera.
+- **`key_proj` (2048→8192) y `value_proj` (2048→2048)**: bf16 replicadas, 40 MB por
+  placa y paso (55 µs). Juntas son una sola GEMM de 2048→10240 sobre la misma entrada.
+  En W4 (Marlin, como el resto) o en int8 bajarían a ~10-15 µs. Es del checkpoint (hoy
+  están en el `ignore` de `cuantizar_q4.py`) y pide medir la KL.
+

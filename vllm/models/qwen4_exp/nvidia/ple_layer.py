@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -373,6 +374,28 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             ),
             persistent=False,
         )
+        # [SK-51 qwen4] Con VLLM_Q4_PLE_SK=1, ids + filas propias + lectura de la
+        # tabla en un kernel entero (vllm/idiotsavant/ple_q4.py). Apagado: el fork.
+        self.sk51 = False
+        self.sk51_consts: tuple | None = None
+        if envs.VLLM_Q4_PLE_SK:
+            from vllm.idiotsavant import ple_q4
+            from vllm.logger import init_logger
+
+            motivo = ple_q4.acepta(self)
+            si = self.ngram_embedding.shard_indices
+            if motivo is None:
+                self.sk51 = True
+                init_logger(__name__).info(
+                    "[SK-51] PLE %s por sk51: filas %d-%d de este rango",
+                    layer_name,
+                    si.org_vocab_start_index,
+                    si.org_vocab_end_index,
+                )
+            else:
+                init_logger(__name__).warning(
+                    "VLLM_Q4_PLE_SK=1 pero %s va por el fork: %s", layer_name, motivo
+                )
 
     @staticmethod
     def _shift_precompute(
@@ -481,6 +504,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
     ) -> torch.Tensor:
+        if self.sk51:
+            from vllm.idiotsavant import ple_q4
+
+            return ple_q4.buscar(self, input_ids, query_start_loc, ngram_context)
         ngram_ids = input_ids.new_empty(
             (input_ids.shape[0], self.ngram_heads),
             dtype=torch.long,
@@ -1238,6 +1265,14 @@ def qwen4_exp_compute_ple_ngram_ids(
 ) -> None:
     """Compute request-dependent PLE n-gram IDs outside piecewise graphs."""
     layer = get_forward_context().no_compile_layers[layer_name]
+    if layer.ple_embedding.sk51:
+        # [SK-51 qwen4] output es la salida [T, 16, 128] int8 de la tabla, no los ids.
+        from vllm.idiotsavant import ple_q4
+
+        ple_q4.sk51_capa(
+            layer.ple_embedding, input_ids, query_start_loc, ngram_context, output
+        )
+        return
     ngram_ids = layer.ple_embedding.compute_ngram_ids(
         input_ids,
         query_start_loc,
