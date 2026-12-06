@@ -18,7 +18,8 @@ Que garantiza
   SiLU*up: < 3e-2 relativo en las filas que eligen los mismos 8 (el error del int8
   por token y por fila). Tambien en grafo CUDA, 5 repeticiones bit a bit iguales.
 
-ESTADO: escrito en una sesion sin GPU; NO corrio.
+ESTADO: corrio en la placa el 06-12 (ver ESTADO.md, W4A8). test_tiempos_una_fila
+imprime los tiempos con una fila (los recoge tiempos_q4.py).
 
     PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --noconftest \
         -p no:cacheprovider tests/idiotsavant/test_a8_q4.py
@@ -323,3 +324,143 @@ def test_moe_en_grafo():
         torch.cuda.synchronize()
         salidas.append(y.clone())
     assert all(torch.equal(salidas[0], s) for s in salidas[1:])
+
+
+# --------------------------------------------------------------------- tiempos
+
+COPIAS = 16  # pesos distintos por llamada: que no queden en la L2 (como en el decode)
+FORMAS_DENSAS = {"gdn juntas": 6272, "qsa juntas": 5248, "o_proj/out_proj": HS}
+
+
+def _us(llamadas, veces=20) -> float:
+    """us por llamada: un grafo CUDA con las llamadas en fila, repetido."""
+    for f in llamadas:
+        f()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        for f in llamadas:
+            f()
+    g.replay()
+    torch.cuda.synchronize()
+    a = torch.cuda.Event(enable_timing=True)
+    b = torch.cuda.Event(enable_timing=True)
+    a.record()
+    for _ in range(veces):
+        g.replay()
+    b.record()
+    torch.cuda.synchronize()
+    return a.elapsed_time(b) * 1e3 / (veces * len(llamadas))
+
+
+def _fila(kernel, config, us, ref, us_ref):
+    print(f"A8 tiempo T=1: {kernel} | {config} | us {us:.2f} | {ref} us {us_ref:.2f}")
+
+
+def test_tiempos_una_fila():
+    """Los kernels del A8 con una fila (el decode), cada uno contra lo que reemplaza.
+    Lineas ``A8 tiempo T=1: kernel | config | us X | referencia us Y`` (las lee
+    tiempos_q4.py)."""
+    from vllm import _custom_ops as ops
+    from vllm.idiotsavant import a8_q4, moe_q4
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.quantization.utils.int8_utils import (
+        per_token_quant_int8,
+    )
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        marlin_make_workspace_new,
+    )
+    from vllm.scalar_type import scalar_types
+
+    g = torch.Generator(device=DEV).manual_seed(5)
+    sg = _signos()
+    gs = torch.tensor([0.0123], dtype=torch.float32, device=DEV)
+    xs = [_x(1, 200 + i) for i in range(COPIAS)]
+    gu = [(torch.randn((9, 2 * N), generator=g, device=DEV)).bfloat16() for _ in xs]
+
+    def silu(v):
+        out = v.new_empty((v.shape[0], N))
+        torch.ops._C.silu_and_mul(out, v)
+        return out
+
+    us = _us([lambda x=x: a8_q4.q8_cuda(x, sg, gs) for x in xs])
+    ref = _us([lambda x=x: per_token_quant_int8(x) for x in xs])
+    _fila("sk42bf", "1 fila", us, "per_token_quant_int8 sin rotar", ref)
+    us_r = _us([lambda x=x: a8_q4.q8r_cuda(x, sg, gs) for x in xs])
+    _fila("sk42bfr", "1 fila (+ bf16 rotada)", us_r, "sk42bf", us)
+    us = _us([lambda v=v: a8_q4.silu_q8_cuda(v, gs) for v in gu])
+    ref = _us([lambda v=v: per_token_quant_int8(silu(v)) for v in gu])
+    _fila("sk23bf", "9 filas x 512", us, "silu_and_mul + per_token_quant_int8", ref)
+
+    vacio = torch.empty(0, dtype=torch.int32, device=DEV)
+    ws = marlin_make_workspace_new(torch.device(DEV), 4)
+    for nombre, n in FORMAS_DENSAS.items():
+        llamadas = {True: [], False: []}
+        for ocho in (True, False):
+            for x in xs:
+                wq = torch.randint(
+                    -(2**31),
+                    2**31 - 1,
+                    (HS // 16, 2 * n),
+                    dtype=torch.int32,
+                    generator=g,
+                    device=DEV,
+                )
+                if ocho:
+                    s = torch.randint(
+                        1,
+                        4097,
+                        (HS // GRUPO, n),
+                        dtype=torch.int16,
+                        generator=g,
+                        device=DEV,
+                    ).view(torch.bfloat16)
+                    a, esc = a8_q4.q8_cuda(x, sg, gs)
+                else:
+                    s = torch.rand((HS // GRUPO, n), generator=g, device=DEV) * 0.01
+                    s = (s + 1e-3).bfloat16()
+                    a, esc = x, None
+                llamadas[ocho].append(
+                    lambda a=a, wq=wq, s=s, esc=esc, n=n: ops.marlin_gemm(
+                        a,
+                        None,
+                        wq,
+                        None,
+                        s,
+                        esc,
+                        None,
+                        vacio,
+                        vacio,
+                        vacio,
+                        ws,
+                        scalar_types.uint4b8,
+                        size_m=1,
+                        size_n=n,
+                        size_k=HS,
+                        is_k_full=True,
+                        use_atomic_add=False,
+                        use_fp32_reduce=True,
+                        is_zp_float=False,
+                    )
+                )
+        _fila(
+            "marlin w4a8",
+            f"{nombre} {HS}x{n}",
+            _us(llamadas[True]),
+            "marlin w4a16",
+            _us(llamadas[False]),
+        )
+
+    moe = _Moe(13)
+    moe_q4.trabajo(torch.device(DEV))
+    bf = dict(
+        moe.bf,
+        activation=MoEActivation.SILU,
+        activation_func=None,
+        input_global_scale1=None,
+        input_global_scale2=None,
+        input_dtype=None,
+    )
+    us = _us([lambda x=x: moe.nuestro(x, sg) for x in xs])
+    ref = _us([lambda x=x: moe_q4.moe_nucleo(x, moe.wr, bf, 3) for x in xs])
+    _fila("moe a8", "capa entera (sin all-reduce)", us, "moe_q4 bf16", ref)
