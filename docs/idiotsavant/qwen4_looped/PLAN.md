@@ -50,6 +50,41 @@ Detalle y números en `PRUEBAS_GPU.md` (Resultados) y en ESTADO ("Cómo vamos").
 | 5.2 | en curso | Destrabada la guarda de método y el runner; falta la primera corrida |
 | 5.10 | parcial | MTP BF16 (no int4): tg 182–216 con 1–2 tokens; con 3+ arreglado el GDN de verificación (pasa a Triton), sin medir velocidad |
 
+## Cómo se prueba (vale para todas las fases)
+
+Una sola forma de probar el modelo servido, con dos herramientas:
+
+- `tools/idiotsavant/qwen4_looped/servir_q4.sh MODO` levanta vLLM (`base`, `mtpN`,
+  `dflash`): TP=2, un pedido por vez, tabla PLE en RAM, 131.072 tokens de contexto.
+- `tools/idiotsavant/qwen4_looped/pruebas_q4.py MODO` lo levanta con ese guion, espera
+  a que responda y corre la batería; al terminar lo baja (`--dejar-arriba` lo deja,
+  `--ya-arriba` usa uno que ya está).
+
+Tiempos:
+
+- **Arranque: tope de 5 min.** El script mira `/health`; si vLLM muere al cargar,
+  muestra el final del registro; si no respondió en 5 min, lo da por colgado, lo baja y
+  avisa. El registro queda en `datos/t/servidor_MODO.log`.
+- **Batería: tope de 30 s, contados desde que vLLM respondió.** Lo que no entra se
+  corta (el pedido en curso se mide con lo que llegó).
+
+La batería, en ese orden: coherencia (3 preguntas con respuesta conocida), velocidad
+(prompt de ~1.500 tokens, prosa y código: pp y tg del stream), consistencia (relee 300
+tokens de la prosa con prefill y cuenta los que no son el argmax por más de 0,5 nats:
+sin especular da ~2 de 100; un decode o una verificación rotos dan varias veces más) y,
+si hay especulación, aceptación por posición. Cada corrida suma una fila a
+`datos/t/pruebas.tsv`; los números que van a PRUEBAS_GPU salen de ahí.
+
+Cachés: torch.compile y los grafos de vLLM (`~/.cache/vllm`), los kernels Triton
+(`~/.triton/cache`) y el JIT de FlashInfer (`~/.cache/flashinfer`) quedan en el disco
+entre arranques; el guion los fija. Con la misma config y el mismo código, el segundo
+arranque no recompila. Cambiar un archivo que entra en el grafo compilado (modelo,
+capas) invalida solo esa compilación. Si un día se sirve en contenedor, se montan esos
+mismos directorios.
+
+Reglas: una corrida por cambio; no encadenar arranques sin avisar; los kernels se
+prueban aparte, con un test corto en la GPU. Nada de suites grandes.
+
 ## Máquina
 
 2× RTX 3090 (24 GiB), 300 GB de disco. Anotar acá antes de empezar, porque cambia la fase 3:

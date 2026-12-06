@@ -33,7 +33,7 @@ PTX sin punto flotante) a Qwen4-35B-A3B y servirlo con este fork en 2× RTX 3090
 
 Ya sirve, con texto coherente: `datos/q4-w4`, W4A16 **sin rotar ni A8** (un primer
 checkpoint para llegar a servir; la receta de la simulación, C, no se hizo), TP=2,
-bf16, CUDA graphs. Un pedido por vez, prompt de 1.500 tokens (`velocidad.py`):
+bf16, CUDA graphs. Un pedido por vez, prompt de 1.500 tokens (medido con el `velocidad.py` de entonces, hoy `pruebas_q4.py`):
 
 | Modo | pp (tok/s) | tg (tok/s) | KV |
 | --- | --- | --- | --- |
@@ -78,8 +78,8 @@ Ninguno de los propios (`sk*`) está enchufado todavía.
 
 ## Qué hacer ahora
 
-Seguir `PRUEBAS_GPU.md` y el PLAN. Pruebas cortas: una corrida, ~30 s de generación; la
-carga del modelo tarda ~3 min, así que no encadenar cargas sin avisar.
+Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: PLAN, "Cómo se prueba" (arranque de
+hasta 5 min, batería de hasta 30 s).
 
 ## Al arrancar en la máquina
 

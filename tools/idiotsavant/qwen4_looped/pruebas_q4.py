@@ -1,0 +1,400 @@
+"""Bateria corta contra el Qwen4 servido (PLAN: "Como se prueba"). ~30-40 s.
+
+Un pedido por vez:
+
+1. Coherencia: tres preguntas con respuesta conocida (Paris, 391, una funcion que
+   compila).
+2. Velocidad: un documento de diseno de un RPG (~1.500 tokens de prompt) con dos
+   pedidos, prosa y codigo, cortados en ``--max-tokens``. pp = tokens del prompt /
+   tiempo al primer token; tg = (tokens - 1) / (ultimo - primero), del stream.
+3. Consistencia: relee con prefill la prosa generada y cuenta los tokens que no son el
+   argmax del modelo por mas de 0,5 nats. Sin especular da ~2 cada 100; un camino de
+   decode o de verificacion roto da varias veces mas.
+4. Especulacion: aceptacion por posicion, de ``/metrics`` (antes y despues).
+
+Levanta el servidor (``servir_q4.sh MODO``) y espera ``/health`` hasta ``--carga``
+(5 min): si vLLM muere o se cuelga, corta y muestra el registro. Recien con el
+servidor arriba corre el reloj de ``--segundos`` (30 s) para toda la bateria; lo que no
+entra se corta. Agrega una fila a ``datos/t/pruebas.tsv``.
+
+    python tools/idiotsavant/qwen4_looped/pruebas_q4.py mtp2
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import time
+import urllib.request
+
+FIN_RAZONAMIENTO = 248069
+FIN = [248044, 248046]
+
+DOCUMENTO = """\
+# Las Brasas de Velmora — documento de diseño
+
+## Premisa
+
+Velmora es un pueblo minero construido sobre una grieta que respira calor. Hace cuarenta
+años la Compañía del Hierro Gris selló las galerías profundas después de que una
+cuadrilla entera desapareció en el nivel siete. Ahora las brasas del fondo volvieron a
+encenderse: de noche, los pozos ventilan un humo naranja y los perros del pueblo no
+paran de ladrar. El jugador es Ilse Carrán, hija de una de las mineras desaparecidas,
+que vuelve al pueblo con una lámpara de aceite, una pica vieja y la libreta de su madre.
+
+## Tono
+
+Melancólico pero no desesperado. El pueblo está cansado, no muerto: hay un almacén que
+fía, una cantina donde todavía se canta los viernes y un cura que sabe más de geología
+que de teología. El peligro es real, pero el juego premia la curiosidad y la paciencia
+más que la fuerza.
+
+## Personajes
+
+- **Ilse Carrán** (jugadora): 28 años, cartógrafa. Empieza con 30 puntos de vida, 6 de
+  ataque, 3 de defensa y 2 de suerte. Sabe leer los mapas viejos de la Compañía.
+- **Tobías Lenz**: dueño del almacén. Vende vendas (curan 8), aceite para la lámpara y
+  una pica reforzada (+3 de ataque) por 40 monedas. Le debe un favor a la madre de Ilse.
+- **La hermana Odila**: monja y ex ingeniera de minas. Si Ilse le lleva tres muestras de
+  mineral distintas, le explica qué hay en el nivel siete y le da un amuleto de cuarzo
+  (+2 de defensa).
+- **Ramiro "el Sordo"**: único sobreviviente de la cuadrilla. No habla; dibuja. Si Ilse
+  le muestra la libreta, dibuja el camino a la cámara sellada.
+- **El Capataz de Ceniza**: lo que quedó del capataz de la cuadrilla. Jefe final, en el
+  nivel siete. 60 puntos de vida, 11 de ataque, 5 de defensa. Cada tres turnos respira
+  brasas: 6 de daño que ignora la defensa, salvo que la lámpara esté apagada ese turno.
+
+## Mapa
+
+El juego tiene cinco lugares conectados así:
+
+1. **Plaza de Velmora** → almacén, capilla, boca de la mina.
+2. **Almacén de Lenz** → plaza.
+3. **Capilla** → plaza.
+4. **Galerías altas (niveles 1 a 3)** → boca de la mina, galerías bajas.
+5. **Galerías bajas (niveles 4 a 7)** → galerías altas; la cámara sellada del nivel 7
+   solo se abre con el dibujo de Ramiro.
+
+Ramiro está en la plaza, sentado al lado del pozo seco.
+
+## Enemigos
+
+| Enemigo | Dónde | Vida | Ataque | Defensa | Monedas | Suelta |
+| --- | --- | --- | --- | --- | --- | --- |
+| Rata de hollín | galerías altas | 8 | 3 | 0 | 2 | — |
+| Murciélago de brasa | galerías altas | 10 | 4 | 1 | 3 | muestra de azufre |
+| Minero hueco | galerías bajas | 18 | 6 | 2 | 6 | muestra de pirita |
+| Escarabajo de magma | galerías bajas | 22 | 7 | 4 | 8 | muestra de obsidiana |
+
+En cada paso por una galería hay 60 % de probabilidad de encuentro. En las altas salen
+ratas y murciélagos con la misma probabilidad; en las bajas, mineros huecos y
+escarabajos.
+
+## Combate
+
+Por turnos. En su turno Ilse elige: atacar, usar una venda, apagar o encender la
+lámpara, o huir.
+
+- **Atacar**: daño = ataque + un dado de 1 a 4 − defensa del enemigo, mínimo 1. Con
+  probabilidad igual a suerte × 5 %, el golpe es crítico y hace el doble.
+- **Venda**: cura 8 sin pasar de la vida máxima. Gasta el turno.
+- **Lámpara**: apagarla hace que los enemigos tengan 30 % de errar, pero Ilse también
+  pega con −2. Encenderla de nuevo gasta el turno.
+- **Huir**: 50 % de éxito; no se puede huir del Capataz.
+
+El enemigo ataca con la misma fórmula. Si Ilse llega a 0, el juego termina con un
+epílogo corto que dice hasta qué nivel llegó.
+
+## Progresión
+
+Cada enemigo da experiencia igual a su vida inicial. Cada 30 de experiencia Ilse sube de
+nivel: +5 de vida máxima, +1 de ataque y se cura entera. El nivel máximo es 5.
+
+## Objetivo y finales
+
+Para ganar hay que juntar las tres muestras (azufre, pirita y obsidiana), llevarlas a la
+hermana Odila, mostrarle la libreta a Ramiro y vencer al Capataz en la cámara sellada.
+
+- **Final bueno**: si Ilse le habló a Ramiro antes de bajar, al vencer al Capataz
+  encuentra la placa de identificación de su madre y una carta. El pueblo vuelve a
+  cantar.
+- **Final amargo**: si no le habló, vence igual, pero la cámara se derrumba y no
+  recupera nada.
+
+## Interfaz
+
+Texto en la terminal, en castellano. Cada pantalla muestra el lugar, la vida, las
+monedas, el nivel y las opciones numeradas. Los diálogos son cortos, de dos o tres
+líneas, y cada personaje tiene una muletilla propia. Nada de colores ni dependencias
+fuera de la biblioteca estándar. Tiene que poder jugarse entero en 15 o 20 minutos.
+"""
+
+PEDIDOS = {
+    "prosa": (
+        "Con este documento, escribí en prosa el prólogo del juego: la noche en que "
+        "Ilse vuelve a Velmora, desde que baja del tren hasta que ve el humo naranja "
+        "salir de la boca de la mina. Unas 700 palabras, en castellano rioplatense, "
+        "con los personajes y el tono del documento. Solo el relato, sin títulos ni "
+        "notas."
+    ),
+    "codigo": (
+        "Implementá el juego completo que describe este documento, en un solo archivo"
+        " de Python 3 que se juegue en la terminal: mapa, personajes con sus "
+        "diálogos, tienda, enemigos, combate con la lámpara, experiencia y niveles, "
+        "el Capataz y los dos finales. Respetá los números del documento. Usá solo la"
+        " biblioteca estándar. Devolvé únicamente el código en un bloque ```python."
+    ),
+}
+
+
+COHERENCIA = [
+    ("¿Cuál es la capital de Francia? Respondé en una oración.", r"Par[ií]s"),
+    ("¿Cuánto es 17 por 23? Respondé solo el número.", r"\b391\b"),
+    (
+        "Escribí una función de Python que devuelva el n-ésimo número de Fibonacci. "
+        "Solo el código en un bloque ```python.",
+        None,
+    ),
+]
+
+
+def prompt_ids(tk, pedido: str) -> list[int]:
+    ids = tk.apply_chat_template(
+        [{"role": "user", "content": pedido}],
+        add_generation_prompt=True,
+        tokenize=True,
+        reasoning_effort="low",
+    )
+    if hasattr(ids, "keys"):
+        ids = ids["input_ids"]
+    return list(ids[0] if ids and isinstance(ids[0], list) else ids)
+
+
+def compila(texto: str) -> bool | None:
+    bloques = re.findall(r"```python\n(.*?)```", texto, re.S)
+    if not bloques:
+        return None
+    try:
+        compile(max(bloques, key=len), "juego.py", "exec")
+        return True
+    except SyntaxError:
+        return False
+
+
+class Servidor:
+    def __init__(self, url: str) -> None:
+        self.url = url.rstrip("/")
+
+    def _post(self, ruta: str, cuerpo: dict, timeout: float, stream: bool = False):
+        pedido = urllib.request.Request(
+            self.url + ruta,
+            data=json.dumps(cuerpo).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        r = urllib.request.urlopen(pedido, timeout=timeout)
+        return r if stream else json.loads(r.read())
+
+    def arriba(self) -> bool:
+        try:
+            urllib.request.urlopen(self.url + "/health", timeout=3)
+            return True
+        except OSError:
+            return False
+
+    def metricas(self) -> dict[str, list[float]]:
+        r = urllib.request.urlopen(self.url + "/metrics", timeout=10)
+        texto = r.read().decode()
+        out: dict[str, list[float]] = {}
+        patron = r"(vllm:spec_decode_[a-z_]+?)(?:_total)?(\{.*\})? (\S+)$"
+        for linea in texto.splitlines():
+            m = re.match(patron, linea)
+            if m:
+                out.setdefault(m.group(1), []).append(float(m.group(3)))
+        return out
+
+    def generar(self, ids: list[int], max_tokens: int, limite: float) -> dict:
+        """Greedy por stream; corta al llegar a ``limite`` (reloj perf_counter)."""
+        cuerpo = {
+            "model": "q4",
+            "prompt": ids,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "stop_token_ids": FIN,
+            "skip_special_tokens": False,
+            "return_token_ids": True,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        t0 = time.perf_counter()
+        primero = ultimo = None
+        texto: list[str] = []
+        gen: list[int] = []
+        cortado = False
+        r = self._post("/v1/completions", cuerpo, max(1.0, limite - t0), stream=True)
+        with r:
+            for linea in r:
+                if time.perf_counter() > limite:
+                    cortado = True
+                    break
+                linea = linea.decode().strip()
+                if not linea.startswith("data: ") or linea == "data: [DONE]":
+                    continue
+                for c in json.loads(linea[6:]).get("choices", []):
+                    nuevos = c.get("token_ids") or []
+                    if nuevos or c.get("text"):
+                        ahora = time.perf_counter()
+                        primero = primero or ahora
+                        ultimo = ahora
+                        texto.append(c.get("text") or "")
+                        gen.extend(nuevos)
+        n = len(gen)
+        return {
+            "texto": "".join(texto),
+            "ids": gen,
+            "prompt": len(ids),
+            "generados": n,
+            "cortado": cortado,
+            "pp": len(ids) / (primero - t0) if primero else None,
+            "tg": (n - 1) / (ultimo - primero) if n > 1 and ultimo > primero else None,
+        }
+
+    def no_argmax(self, prompt: list[int], gen: list[int], limite: float) -> int:
+        r = self._post(
+            "/v1/completions",
+            {
+                "model": "q4",
+                "prompt": prompt + gen,
+                "max_tokens": 1,
+                "prompt_logprobs": 1,
+            },
+            max(1.0, limite - time.perf_counter()),
+        )
+        plp = r["choices"][0]["prompt_logprobs"]
+        malos = 0
+        for i, t in enumerate(gen):
+            d = plp[len(prompt) + i]
+            top = max(d.values(), key=lambda x: x["logprob"])["logprob"]
+            if top - d[str(t)]["logprob"] > 0.5:
+                malos += 1
+        return malos
+
+
+def levantar(modo: str, log: pathlib.Path, s: Servidor, tope: float):
+    """Arranca servir_q4.sh y espera /health; falla si muere o tarda mas de ``tope``."""
+    guion = pathlib.Path(__file__).with_name("servir_q4.sh")
+    f = log.open("w")
+    proc = subprocess.Popen([str(guion), modo], stdout=f, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    t0 = time.time()
+    while not s.arriba():
+        if proc.poll() is not None:
+            cola = log.read_text().splitlines()[-25:]
+            raise SystemExit("vLLM murio al arrancar:\n" + "\n".join(cola))
+        if time.time() - t0 > tope:
+            bajar(proc)
+            raise SystemExit(f"vLLM no levanto en {tope:.0f} s (colgado): ver {log}")
+        time.sleep(2)
+    print(f"vLLM arriba en {time.time() - t0:.0f} s ({modo}, registro {log})")
+    return proc
+
+
+def bajar(proc) -> None:
+    os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(60)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def bateria(s: Servidor, tk, a, fila: dict) -> None:
+    limite = time.perf_counter() + a.segundos
+    antes = s.metricas()
+    bien = 0
+    for pregunta, patron in COHERENCIA:
+        r = s.generar(prompt_ids(tk, pregunta), 400, limite)
+        resp = r["texto"].split("</think>")[-1]
+        ok = compila(resp) if patron is None else bool(re.search(patron, resp))
+        bien += bool(ok)
+        print(f"coherencia  {'ok ' if ok else 'MAL'} {pregunta[:40]!r} "
+              f"-> {resp.strip()[:60]!r}")
+    fila["coherencia"] = f"{bien}/{len(COHERENCIA)}"
+
+    for tipo, pedido in PEDIDOS.items():
+        ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + pedido)
+        r = s.generar(ids, a.max_tokens, limite)
+        if r["pp"] is None:
+            print(f"velocidad   {tipo}: sin tiempo")
+            continue
+        fila[f"pp_{tipo}"] = round(r["pp"])
+        fila[f"tg_{tipo}"] = round(r["tg"], 1) if r["tg"] else ""
+        print(f"velocidad   {tipo:6s} prompt {r['prompt']}  pp {r['pp']:7.0f} tok/s  "
+              f"gen {r['generados']}{' (cortado)' if r['cortado'] else ''}  "
+              f"tg {r['tg'] or 0:6.1f} tok/s")
+        if tipo == "prosa" and r["ids"]:
+            gen = r["ids"][:300]
+            fila["no_argmax_300"] = s.no_argmax(ids, gen, limite + 10)
+            malos = fila["no_argmax_300"]
+            print(f"consistencia prosa: {malos} de {len(gen)} tokens no "
+                  "son el argmax por > 0,5 nats")
+
+    despues = s.metricas()
+    if despues.get("vllm:spec_decode_num_drafts"):
+        d = {k: [x - y for x, y in zip(v, antes.get(k, [0.0] * len(v)))]
+             for k, v in despues.items()}
+        borradores = d["vllm:spec_decode_num_drafts"][0] or 1
+        pos = d.get("vllm:spec_decode_num_accepted_tokens_per_pos", [])
+        fila["aceptacion_pos"] = ",".join(f"{x / borradores:.2f}" for x in pos)
+        fila["tokens_por_paso"] = round(
+            1 + d["vllm:spec_decode_num_accepted_tokens"][0] / borradores, 2
+        )
+        print(f"especulacion aceptacion por posicion {fila['aceptacion_pos']}  "
+              f"tokens por paso {fila['tokens_por_paso']}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("modo", help="base | mtpN | dflash: como se levanta el servidor")
+    ap.add_argument("--url", default="http://localhost:8010")
+    ap.add_argument("--ya-arriba", action="store_true",
+                    help="no levantar: usar el servidor que ya esta en --url")
+    ap.add_argument("--dejar-arriba", action="store_true")
+    ap.add_argument("--carga", type=float, default=300, help="tope para levantar (s)")
+    ap.add_argument("--segundos", type=float, default=30, help="tope de la bateria (s)")
+    ap.add_argument("--max-tokens", type=int, default=1200)
+    a = ap.parse_args()
+
+    from transformers import AutoTokenizer
+
+    datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
+    (datos / "t").mkdir(exist_ok=True)
+    tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
+    s = Servidor(a.url)
+    proc = None
+    if not a.ya_arriba:
+        if s.arriba():
+            raise SystemExit(f"ya hay un servidor en {a.url}: --ya-arriba o bajarlo")
+        proc = levantar(a.modo, datos / "t" / f"servidor_{a.modo}.log", s, a.carga)
+    fila = {"fecha": time.strftime("%F %T"), "modo": a.modo}
+    t0 = time.time()
+    try:
+        bateria(s, tk, a, fila)
+    finally:
+        print(f"bateria {time.time() - t0:.0f} s")
+        if proc is not None and not a.dejar_arriba:
+            bajar(proc)
+
+    registro = datos / "t" / "pruebas.tsv"
+    columnas = ["fecha", "modo", "coherencia", "pp_prosa", "tg_prosa", "pp_codigo",
+                "tg_codigo", "no_argmax_300", "tokens_por_paso", "aceptacion_pos"]
+    nuevo = not registro.exists()
+    with registro.open("a") as f:
+        if nuevo:
+            f.write("\t".join(columnas) + "\n")
+        f.write("\t".join(str(fila.get(c, "")) for c in columnas) + "\n")
+
+
+if __name__ == "__main__":
+    main()

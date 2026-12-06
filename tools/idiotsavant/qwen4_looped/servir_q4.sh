@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Levanta el Qwen4 servido para las pruebas (PLAN: "Cómo se prueba").
+#
+#   servir_q4.sh [base | mtp1..mtp9 | dflash] [argumentos extra de vllm serve]
+#
+# Un pedido por vez, TP=2, tabla PLE en RAM fijada, 131.072 tokens de contexto.
+# Las cachés de compilación (~/.cache/vllm, ~/.triton, ~/.cache/flashinfer) quedan en
+# el disco entre arranques: el segundo arranque con la misma config no recompila.
+set -euo pipefail
+R=$(cd "$(dirname "$0")/../../.." && pwd)
+D=${DATOS:-$(dirname "$R")/datos}
+modo=${1:-base}
+[ $# -gt 0 ] && shift
+modelo=$D/q4-w4
+spec=()
+case $modo in
+  base) ;;
+  mtp[1-9])
+    modelo=$D/q4-w4-mtp
+    spec=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${modo#mtp}}")
+    ;;
+  dflash)
+    spec=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$D/q4-dflash2\",\"num_speculative_tokens\":7,\"rejection_sample_method\":\"block\"}")
+    ;;
+  *) echo "modo: base | mtpN | dflash" >&2; exit 2 ;;
+esac
+export PATH=$R/.venv/bin:/usr/local/cuda-12.8/bin:$PATH
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+# Cachés fijas en el disco (si algún día va en contenedor, se montan estas mismas):
+# torch.compile y grafos de vLLM, kernels Triton, JIT de FlashInfer.
+export VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-$HOME/.cache/vllm}
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$HOME/.triton/cache}
+exec vllm serve "$modelo" --tokenizer "$D/q4-tok-oficial" --trust-remote-code \
+  --served-model-name q4 --port "${PUERTO:-8010}" --tensor-parallel-size 2 \
+  --max-model-len 131072 --max-num-batched-tokens 2048 --max-num-seqs 1 \
+  --gpu-memory-utilization 0.96 --no-enable-prefix-caching \
+  --hf-overrides '{"text_config":{"ple_en_ram":true}}' "${spec[@]}" "$@"

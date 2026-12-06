@@ -336,7 +336,7 @@ Abierto:
 
 ### Velocidad — 2026-12-06
 
-`tools/idiotsavant/qwen4_looped/velocidad.py`: documento de diseño de un RPG (1.502
+`tools/idiotsavant/qwen4_looped/velocidad.py` (hoy `pruebas_q4.py`): documento de diseño de un RPG (1.502
 tokens de prompt) con dos pedidos, prosa y el juego en Python; un pedido por vez, 3
 corridas, sin caché de prefijos, greedy, `reasoning_effort=low`. Checkpoint
 `datos/q4-w4` (W4A16 sin rotar, T=1, **sin loop ni DFlash2**), TP=2, bf16, CUDA graphs.
@@ -395,3 +395,19 @@ Velocidad con el arreglo, tabla PLE en RAM, 3 corridas, tope 4.000 tokens (media
 
 MTP 3 y 4 con el arreglo no se midieron (se cortó la tanda por larga).
 
+
+### DFlash2, primera corrida — 2026-12-06
+
+`pruebas_q4.py dflash` (borrador de ejemplo, 7 tokens, rechazo por bloque, tap "media"),
+una corrida. Arranque 256 s (pesos 57 s, torch.compile ~34 s); batería 30 s.
+
+| Coherencia | pp prosa | tg prosa | pp código | tg código | No argmax (de 300) | Tokens por paso |
+| --- | --- | --- | --- | --- | --- | --- |
+| 3/3 | 150 | 127,1 | 1.669 | 168,9 | 17 | 1,79 |
+
+Aceptación por posición: 0,46 0,18 0,08 0,04 0,02 0,01 0,01. Carga y genera texto
+coherente, pero acepta poco (1,79 tokens por paso, menos que MTP) y la prosa sale más
+lenta que sin especular (127 contra ~141). Los 17 de 300 que no son el argmax son más que
+lo visto sin especular (~2 de 100, medido con otro prompt): no está comparado en igualdad
+de condiciones. El pp del primer pedido largo (150) es bajo en todas las corridas; no se
+investigó. Sigue: el tap (G4) y una corrida `base` con la misma batería como referencia.
