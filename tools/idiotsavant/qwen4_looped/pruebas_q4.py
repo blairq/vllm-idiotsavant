@@ -22,6 +22,7 @@ entra se corta. Agrega una fila a ``datos/t/pruebas.tsv``.
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -379,6 +380,8 @@ def main() -> None:
     ap.add_argument("--segundos", type=float, default=30, help="tope de la bateria (s)")
     ap.add_argument("--max-tokens", type=int, default=1200)
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
+    ap.add_argument("--hc-sk", action="store_true",
+                    help="servir con VLLM_Q4_HC_SK=1 (HC por SK-40bbf + SK-41bf)")
     a = ap.parse_args()
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
@@ -391,7 +394,12 @@ def main() -> None:
     tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
     s = Servidor(a.url, panel)
     proc = None
-    fila = {"fecha": time.strftime("%F %T"), "modo": a.modo}
+    modo = a.modo + ("+hc_sk" if a.hc_sk else "")
+    fila = {"fecha": time.strftime("%F %T"), "modo": modo}
+    if a.hc_sk:
+        if a.ya_arriba:
+            raise SystemExit("--hc-sk levanta el servidor: no va con --ya-arriba")
+        os.environ["VLLM_Q4_HC_SK"] = "1"
     try:
         if a.ya_arriba:
             panel.vllm = f"ya arriba en {a.url}"
@@ -400,7 +408,14 @@ def main() -> None:
                 raise SystemExit(
                     f"ya hay un servidor en {a.url}: --ya-arriba o bajarlo"
                 )
-            proc = levantar(a.modo, datos / "t" / f"servidor_{a.modo}.log", s, a.carga)
+            log = datos / "t" / f"servidor_{a.modo}.log"
+            proc = levantar(a.modo, log, s, a.carga)
+            if a.hc_sk:
+                ok = "[PLAN 4.1] HC por SK-40bbf" in log.read_text(errors="replace")
+                panel.anotar(f"llave HC     {'ok ' if ok else 'MAL'} VLLM_Q4_HC_SK=1: "
+                             f"{'el servidor' if ok else 'NO'} usa SK-40bbf + SK-41bf")
+                if not ok:
+                    raise SystemExit(f"VLLM_Q4_HC_SK=1 no llego al modelo: ver {log}")
         bateria(s, tk, a, fila)
     finally:
         if proc is not None and not a.dejar_arriba:

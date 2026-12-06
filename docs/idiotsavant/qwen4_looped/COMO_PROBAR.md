@@ -36,6 +36,11 @@ un pedido por vez, tabla PLE en RAM, 131.072 tokens de contexto); sirve para usa
 servidor a mano, no para medir. `pruebas_q4.py` acepta `--ya-arriba` (usar un servidor
 que ya está) y `--dejar-arriba` (no bajarlo al terminar).
 
+Llaves del servidor: `pruebas_q4.py MODO --hc-sk --fondo` levanta vLLM con
+`VLLM_Q4_HC_SK=1` (la hyper-connection por SK-40bbf + SK-41bf, PLAN 4.1) y comprueba en
+el registro del servidor que el modelo la tomó (fila `llave HC`; si dice `MAL`, corta).
+La fila de `pruebas.tsv` sale con modo `MODO+hc_sk`. Sin la llave, el camino de siempre.
+
 ## Cómo se sigue
 
 - **`/testspane`** (extensión `testspane` del CLI): una pestaña por prueba (teclas 1 a 9)
