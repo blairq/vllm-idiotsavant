@@ -320,6 +320,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             persistent=False,
         )
 
+        # [PLAN 4.3 qwen4] Con VLLM_Q4_GEMM_JUNTAS=1, (columnas de qkv, de index_qk)
+        # cuando index_qk_proj va dentro del Marlin de qkv_proj (gemm_juntas_q4.py).
+        self._q4_juntas: tuple[int, int] | None = None
+
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
@@ -399,6 +403,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        entrada_indexador = hidden_states
+        if self._q4_juntas is not None:  # [PLAN 4.3 qwen4: GEMM juntas]
+            n0, nqk = self._q4_juntas
+            qkv, entrada_indexador = qkv[..., :n0], qkv[..., n0 : n0 + nqk]
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         num_tokens = hidden_states.shape[0]
         query = q.view(num_tokens, self.num_heads, self.head_dim)
@@ -408,7 +416,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         encoded_layer_name = _encode_layer_name(self.layer_name)
         if current_platform.opaque_attention_op():
             torch.ops.vllm.qwen4_exp_qsa_with_output(
-                hidden_states,
+                entrada_indexador,
                 positions,
                 query,
                 key,
@@ -418,7 +426,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
         else:
             qwen4_exp_qsa_with_output(
-                hidden_states,
+                entrada_indexador,
                 positions,
                 query,
                 key,

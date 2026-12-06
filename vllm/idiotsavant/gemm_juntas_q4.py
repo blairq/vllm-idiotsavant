@@ -8,6 +8,7 @@ MISMA entrada (in_proj_qkvz, 6144 columnas; qkv_proj, 4608) lee megabytes en el 
 tiempo. Con ``VLLM_Q4_GEMM_JUNTAS=1`` cada par queda en un solo Marlin:
 
     GDN   in_proj_qkvz | in_proj_ba (b, a, relleno)    6144 + 64 (+ 64 ceros) = 6272
+    QSA   qkv_proj     | index_qk_proj                 4608 + 640             = 5248
 
 La union se hace una vez, al terminar la carga (``process_weights_after_loading`` del
 modelo, despues del repack de Marlin de cada lineal): es un torch.cat de los tensores
@@ -23,10 +24,10 @@ mas filas Marlin reparte distinto el trabajo para el ancho nuevo y algunos eleme
 cambian en un ulp de bf16 (orden de la suma en fp32; cifras en el test).
 
 En grafo CUDA con 1 fila (RTX 3090, test_tiempos_una_fila): GDN 12,5 + 14,5 = 27,4 us
-separados contra 12,8 juntos. El ancho se redondea
+separados contra 12,8 juntos; QSA 10,4 + 9,2 = 20,2 contra 11,1. El ancho se redondea
 a multiplo de 128 con columnas de peso y escala cero (GDN: 6208 -> 6272): con 6208
-el GEMM juntado tardaba 13,2 us. La lineal chica queda cargada como estaba (65 KB por
-capa) y no se llama.
+el GEMM juntado tardaba 13,2 us. La lineal chica queda cargada como estaba (65 KB y
+640 KB por capa) y no se llama.
 
 Solo para lineales Marlin WNA16 simetricas, sin act-order, sin bias y sin relleno de
 K ni de N en la grande; si algo no da, la capa sigue por el camino de siempre y queda
@@ -131,6 +132,7 @@ def juntar_modelo(modelo: nn.Module) -> None:
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
     )
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
 
     gdn = qsa = 0
     for m in modelo.modules():
@@ -142,6 +144,12 @@ def juntar_modelo(modelo: nn.Module) -> None:
             if r is not None:
                 m._q4_juntas = r
                 gdn += 1
+        elif isinstance(m, Qwen4ExpQSAAttention):
+            r = juntar(m.qkv_proj, m.indexer.index_qk_proj)
+            if r is not None:
+                m._q4_juntas = r
+                m.indexer.qk_proyectado = True
+                qsa += 1
     log.info(
         "[PLAN 4.3] GEMM juntas (VLLM_Q4_GEMM_JUNTAS=1): GDN %d capas, QSA %d capas",
         gdn,

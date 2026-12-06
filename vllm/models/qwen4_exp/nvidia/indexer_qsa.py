@@ -130,6 +130,9 @@ class QSAIndexer(nn.Module):
         # MTP step 0 selects the target-aligned rows; later steps reuse them
         # while continuing to update the QSA side cache.
         self.skip_topk = False
+        # [PLAN 4.3 qwen4] Con VLLM_Q4_GEMM_JUNTAS=1 la entrada ya es la salida de
+        # index_qk_proj, calculada dentro del Marlin de qkv_proj (gemm_juntas_q4.py).
+        self.qk_proyectado = False
 
         self.index_qk_proj = ReplicatedLinear(
             int(config.hidden_size),
@@ -227,7 +230,10 @@ class QSAIndexer(nn.Module):
         positions = positions[..., :num_tokens]
 
         # Q/K projection
-        projected_qk, _ = self.index_qk_proj(hidden_states)
+        if self.qk_proyectado:  # [PLAN 4.3 qwen4: GEMM juntas]
+            projected_qk = hidden_states
+        else:
+            projected_qk, _ = self.index_qk_proj(hidden_states)
         projected_q, raw_keys = projected_qk.split(
             (
                 self.index_n_heads * self.index_head_dim,

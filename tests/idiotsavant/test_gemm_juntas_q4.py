@@ -17,6 +17,7 @@ Que garantiza
   FILAS_EXACTAS filas se pide eso (2**-7 del maximo) y se imprime cuantos difieren.
 * Formas por rango con TP=2 del Qwen4-35B-A3B (hidden 2048):
     GDN  in_proj_qkvz 6144 + in_proj_ba 32 (64 en Marlin) -> 6272 (relleno a 128)
+    QSA  qkv_proj 4608 + index_qk_proj 640 (replicada)    -> 5248
 * Los tiempos (grafo CUDA, 1 fila) de los dos GEMM separados contra el juntado se
   imprimen con ``-s``. Cada llamada usa los pesos de otra de ``CAPAS`` copias, asi
   los pesos no quedan en la L2 de una llamada a la siguiente (como en el decode, donde
@@ -36,8 +37,8 @@ DEV = "cuda"
 K = 2048
 GRUPO = 128
 CAPAS = 8
-FORMAS = {"gdn": (6144, 32)}
-ANCHO = {"gdn": 6272}
+FORMAS = {"gdn": (6144, 32), "qsa": (4608, 640)}
+ANCHO = {"gdn": 6272, "qsa": 5248}
 FILAS = [1, 2, 4, 8, 16, 32, 64]
 # Medido: bit a bit con 1 y 2 filas (ver la cabecera).
 FILAS_EXACTAS = 2
