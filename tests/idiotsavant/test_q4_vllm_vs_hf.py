@@ -36,13 +36,27 @@ import torch.nn.functional as F  # noqa: E402
 
 q4_hf = pytest.importorskip("transformers.models.qwen4_moe")
 
-from vllm.config import VllmConfig, set_current_vllm_config  # noqa: E402
+# nvidia.model va antes que nvidia.qsa: se importan en circulo y al reves falla
+import vllm.models.qwen4_exp.nvidia.model as q4  # noqa: E402
+from vllm.config import (  # noqa: E402
+    CompilationMode,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed import parallel_state  # noqa: E402
 from vllm.forward_context import get_forward_context, set_forward_context  # noqa: E402
 from vllm.idiotsavant import opciones  # noqa: E402
 from vllm.model_executor.layers.mamba.ops.cpu import gdn_attention  # noqa: E402
-from vllm.models.qwen4_exp.config import Qwen4ExpTextConfig  # noqa: E402
-from vllm.models.qwen4_exp.nvidia import model as q4  # noqa: E402
+from vllm.model_executor.model_loader.default_loader import (  # noqa: E402
+    DefaultModelLoader,
+)
+from vllm.model_executor.model_loader.utils import (  # noqa: E402
+    process_weights_after_loading,
+)
+from vllm.models.qwen4_exp.config import (  # noqa: E402
+    Qwen4ExpConfig,
+    Qwen4ExpTextConfig,
+)
 from vllm.models.qwen4_exp.nvidia import hyperconnection, qsa  # noqa: E402
 
 HC = 4
@@ -222,6 +236,18 @@ def silu_and_mul(salida, x, *_):
     salida.copy_(F.silu(x[..., :d]) * x[..., d:])
 
 
+def moe_preparar(peso, salida, isa):
+    salida.copy_(peso)
+
+
+def moe_expertos(salida, x, w13, w2, b13, b2, pesos, ids, sin_pesar, act, isa):
+    """Los expertos elegidos de cada token; el ruteo lo hace el fork antes."""
+    assert b13 is None and b2 is None and act == "silu"
+    compuerta, arriba = torch.einsum("tkoh,th->tko", w13[ids], x).chunk(2, dim=-1)
+    y = torch.einsum("tkho,tko->tkh", w2[ids], F.silu(compuerta) * arriba)
+    salida.copy_(y.sum(1) if sin_pesar else (y * pesos[..., None]).sum(1))
+
+
 def gdn_nucleo(mixed_qkv, b, a, core_attn_out, layer_name):
     """Conv causal y regla delta con compuerta, token por token, de una secuencia."""
     capa = get_forward_context().no_compile_layers[qsa._resolve_layer_name(layer_name)]
@@ -294,6 +320,10 @@ def sustituir(mp: pytest.MonkeyPatch) -> None:
         ),
     )
     mp.setattr(torch.ops._C, "silu_and_mul", silu_and_mul, raising=False)
+    mp.setattr(torch.ops._C, "prepack_moe_weight", moe_preparar, raising=False)
+    mp.setattr(torch.ops._C, "cpu_fused_moe", moe_expertos, raising=False)
+    # sin vllm._C no hay conv ni GEMM de C++: que el fork no los elija
+    mp.setattr(torch.cpu, "_is_avx512_bf16_supported", lambda: False)
     # el op tiene que estar registrado antes de taparlo en torch.ops
     gdn_attention.register_cpu_gdn_attention_ops()
     mp.setattr(torch.ops.vllm, "cpu_gdn_attention_core", gdn_nucleo)
@@ -309,23 +339,33 @@ def sustituir(mp: pytest.MonkeyPatch) -> None:
 # --- los dos modelos -----------------------------------------------------------------
 
 
-def armar_fork(clase=None, **cambios):
-    """El modelo de texto del fork en fp32. Antes hay que llamar a ``sustituir``."""
+def armar_fork(envuelto: bool = False, **cambios):
+    """El modelo de texto del fork en fp32. Antes hay que llamar a ``sustituir``.
+
+    Con ``envuelto`` arma ``Qwen4ExpForConditionalGeneration``, la clase que carga el
+    checkpoint entero, sin la torre de vision.
+    """
     vc = VllmConfig()
+    vc.compilation_config.mode = CompilationMode.NONE
     vc.scheduler_config.max_num_batched_tokens = 4096
     vc.scheduler_config.max_num_seqs = 4
     texto = Qwen4ExpTextConfig(**(config_chica() | cambios))
     # QSA exige BF16 al construirse; despues todo el modelo pasa a fp32
+    mm = types.SimpleNamespace(language_model_only=True, mm_encoder_only=False)
     vc.model_config = types.SimpleNamespace(
         hf_text_config=texto,
-        hf_config=texto,
+        hf_config=Qwen4ExpConfig(text_config=texto) if envuelto else texto,
         dtype=torch.bfloat16,
         head_dtype=torch.float32,
-        multimodal_config=None,
+        multimodal_config=mm if envuelto else None,
+        get_multimodal_config=lambda: mm,
         uses_mrope=False,
+        quantization=None,
+        word_embeddings_untied_by_checkpoint=False,
     )
+    clase = q4.Qwen4ExpForConditionalGeneration if envuelto else q4.Qwen4ExpForCausalLM
     with set_current_vllm_config(vc):
-        modelo = (clase or q4.Qwen4ExpForCausalLM)(vllm_config=vc)
+        modelo = clase(vllm_config=vc)
     return modelo.float().eval(), vc
 
 
@@ -343,6 +383,13 @@ def armar_oraculo(semilla: int = 0, **cambios):
             else:
                 p.normal_(0.0, 0.5, generator=g)
     return oraculo
+
+
+# donde queda el decoder en cada una de las dos clases del fork
+DECODER = {
+    q4.Qwen4ExpForCausalLM: "model",
+    q4.Qwen4ExpForConditionalGeneration: "language_model.model",
+}
 
 
 def pesos_como_checkpoint(oraculo):
@@ -368,11 +415,11 @@ def correr_fork(fork, vc, ids: torch.Tensor):
     salidas = []
     ganchos = [
         capa.register_forward_hook(lambda m, e, s: salidas.append(s))
-        for capa in fork.model.layers
+        for capa in fork.get_submodule(DECODER[type(fork)]).layers
     ]
     try:
         with torch.no_grad(), set_forward_context(None, vc):
-            final = fork.model(
+            final = fork(
                 input_ids=ids,
                 positions=torch.arange(ids.numel()),
                 query_start_loc=torch.tensor([0, ids.numel()]),
@@ -386,9 +433,20 @@ def correr_fork(fork, vc, ids: torch.Tensor):
 
 
 def correr_oraculo(oraculo, ids: torch.Tensor):
-    with torch.no_grad():
-        r = oraculo.model(input_ids=ids[None], output_hidden_states=True)
-    return r.last_hidden_state[0], [h[0] for h in r.hidden_states]
+    """Lo mismo que ``correr_fork``. ``hidden_states`` de transformers trae las
+    entradas de las capas y el estado final, no la salida de la ultima capa."""
+    salidas = []
+    ganchos = [
+        capa.register_forward_hook(lambda m, e, s: salidas.append(s[0]))
+        for capa in oraculo.model.layers
+    ]
+    try:
+        with torch.no_grad():
+            final = oraculo.model(input_ids=ids[None]).last_hidden_state[0]
+    finally:
+        for gancho in ganchos:
+            gancho.remove()
+    return final, salidas
 
 
 def diferencia(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float]:
@@ -409,8 +467,16 @@ def par():
                 p.fill_(float("nan"))
         nombres = [n for n, _ in pesos_como_checkpoint(oraculo)]
         cargados = fork.load_weights(pesos_como_checkpoint(oraculo))
+        # PN77 comprime lm_head a FP8 despues de la carga: se guarda como llego
+        cabeza = fork.lm_head.weight.detach().clone()
+        process_weights_after_loading(fork, vc.model_config, torch.device("cpu"))
         yield types.SimpleNamespace(
-            fork=fork, vc=vc, oraculo=oraculo, nombres=nombres, cargados=cargados
+            fork=fork,
+            vc=vc,
+            oraculo=oraculo,
+            nombres=nombres,
+            cargados=cargados,
+            cabeza=cabeza,
         )
 
 
@@ -434,15 +500,19 @@ def test_la_carga_llena_todos_los_parametros(par):
     for nombre in sin_llenar:
         peso = par.fork.get_parameter(nombre)
         assert not peso[: 8 + HC].isnan().any() and peso[8 + HC :].isnan().all()
-    sin_cargar = {n for n, _ in par.fork.named_parameters()} - par.cargados
-    assert not sin_cargar
+    # el control que hace el cargador de vLLM despues de load_weights
+    DefaultModelLoader.track_weights_loading(None, par.fork, set(par.cargados))
 
 
 def test_tablas_del_ple_iguales(par):
     """El fork calcula los multiplicadores y los primos del PLE igual que el oraculo."""
     f = par.fork.model.layers[1].ple.ple_embedding
     o = par.oraculo.model.layers[1].ple.ple_embedding
-    for nombre in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):
+    for nombre in (
+        "layer_multipliers",
+        "ngram_heads_vocab_sizes",
+        "ngram_heads_offsets",
+    ):
         assert torch.equal(getattr(f, nombre), getattr(o, nombre)), nombre
     assert f.ngram_embedding.weight.shape[0] >= o.ngram_embedding.weight.shape[0]
 
@@ -450,7 +520,9 @@ def test_tablas_del_ple_iguales(par):
 @pytest.mark.parametrize("tokens", [1, 7, 48])
 def test_estados_iguales(par, tokens):
     """Residuo despues de cada capa, estado final y logits, contra el oraculo."""
-    ids = torch.randint(0, EOS, (tokens,), generator=torch.Generator().manual_seed(tokens))
+    ids = torch.randint(
+        0, EOS, (tokens,), generator=torch.Generator().manual_seed(tokens)
+    )
     final, residuos = correr_fork(par.fork, par.vc, ids)
     final_o, residuos_o = correr_oraculo(par.oraculo, ids)
     assert len(residuos) == len(residuos_o) == 8
@@ -461,10 +533,37 @@ def test_estados_iguales(par, tokens):
     absoluta, relativa = diferencia(final, final_o)
     print(f"T={tokens} final: abs {absoluta:.3e} rel {relativa:.3e}")
     assert relativa < 1e-4
-    logits = par.fork.compute_logits(final)[:, : par.oraculo.config.vocab_size]
-    absoluta, relativa = diferencia(logits, par.oraculo.lm_head(final_o))
+    # con lm_head como lo cargo el fork; compute_logits pasa por PN77 (FP8)
+    assert torch.equal(par.cabeza[:97], par.oraculo.lm_head.weight)
+    absoluta, relativa = diferencia(
+        final @ par.cabeza[:97].t(), par.oraculo.lm_head(final_o)
+    )
     print(f"T={tokens} logits: abs {absoluta:.3e} rel {relativa:.3e}")
     assert relativa < 1e-4
+
+
+def test_el_envoltorio_carga_el_checkpoint_entero(par):
+    """``Qwen4ExpForConditionalGeneration`` sin vision: mismos nombres, mismo estado.
+
+    Es la clase que le toca al checkpoint real. Lo que no es texto (``mtp.`` y, sin la
+    torre, ``model.visual.``) lo descarta por nombre.
+    """
+    envuelto, vc = armar_fork(envuelto=True)
+    with torch.no_grad():
+        for p in envuelto.parameters():
+            p.fill_(float("nan"))
+    ajenos = ["mtp.fc_hidden.weight", "mtp.layers.0.mlp.experts.down_proj"]
+    ajenos += ["model.visual.pos_embed.weight", "model.visual.blocks.0.norm1.bias"]
+    cargados = envuelto.load_weights(
+        [*pesos_como_checkpoint(par.oraculo), *((n, torch.zeros(1)) for n in ajenos)]
+    )
+    assert {"language_model." + n for n in par.cargados} == set(cargados)
+    process_weights_after_loading(envuelto, vc.model_config, torch.device("cpu"))
+    ids = torch.randint(0, EOS, (24,), generator=torch.Generator().manual_seed(9))
+    final, residuos = correr_fork(envuelto, vc, ids)
+    final_t, residuos_t = correr_fork(par.fork, par.vc, ids)
+    assert torch.equal(final, final_t)
+    assert all(torch.equal(r, r_t) for r, r_t in zip(residuos, residuos_t))
 
 
 def test_con_eos_en_el_medio(par):

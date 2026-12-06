@@ -31,6 +31,25 @@ def rotacion(config: Any) -> dict:
     return {}
 
 
+# [PN179] Que tensor del target lee el borrador en cada capa de tap cuando el target
+# tiene hiperconexion (Qwen4, 4 streams): los candidatos de PLAN 5.1 de qwen4_looped.
+# Cual es el bueno lo decide el gate G4; hasta entonces vale el primero.
+TAPS_HC = ("media", "stream0", "stream1", "stream2", "stream3")
+TAPS_HC += ("entrada", "bloque", "mezclador")
+
+
+def tap_hc(config: Any) -> str:
+    """El ``tap_hc`` que declara el config de un borrador, suelto o junto a sus taps."""
+    for bloque in (None, "dflash_config", "eagle_config"):
+        c = config if bloque is None else getattr(config, bloque, None)
+        tap = c.get("tap_hc") if isinstance(c, dict) else getattr(c, "tap_hc", None)
+        if tap is not None:
+            if tap not in TAPS_HC:
+                raise ValueError(f"tap_hc={tap!r} en el borrador: no es de {TAPS_HC}")
+            return tap
+    return TAPS_HC[0]
+
+
 @dataclass(frozen=True)
 class Opciones:
     tree_drafting: bool
@@ -45,6 +64,8 @@ class Opciones:
     rot_down_block: int = 0
     had_entrada: dict = field(default_factory=dict)
     gdn_gates_in_qkvz: bool = False
+    # Del checkpoint del borrador (ver tap_hc()).
+    tap_hc: str = TAPS_HC[0]
 
 
 _actual: Opciones | None = None
@@ -73,6 +94,9 @@ def configurar(vllm_config: VllmConfig) -> None:
         had_entrada=dict(rc.get("had_entrada") or {}),
         # El checkpoint del 28-09 lo declara en "requiere"; uno nuevo puede usar la clave propia.
         gdn_gates_in_qkvz=bool(rc.get("gdn_gates_in_qkvz")) or "PN155" in str(rc.get("requiere", "")),
+        tap_hc=tap_hc(
+            getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
+        ),
     )
     _al_configurar()
 

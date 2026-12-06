@@ -11,6 +11,7 @@ from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.idiotsavant import opciones as _g179  # [PN179: taps del borrador]
 from vllm.model_executor.layers.fused_moe.utils import (
     is_model_fused_shared_expert_compatible,
 )
@@ -31,10 +32,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,  # [PN179: taps del borrador]
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
     MultiModalEmbeddings,
+    SupportsEagle3,  # [PN179: taps del borrador]
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
@@ -281,6 +284,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
+        tap: list[torch.Tensor] | None = None,  # [PN179: taps del borrador]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         attn_hc = self.attn_hyper_connection
         if self.ple is not None:
@@ -294,6 +298,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
             if input_ids is None or query_start_loc is None or ngram_context is None:
                 raise RuntimeError("PLE inputs were not prepared")
+            if tap is not None:  # [PN179: el residuo de antes de sumarle el PLE]
+                tap.append(hidden_states)
             hidden_states = hidden_states + self.ple(
                 hidden_states,
                 input_ids,
@@ -308,6 +314,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+        if tap is not None:  # [PN179: el residuo que llega y lo que lee esta capa]
+            if not tap:
+                tap.append(hidden_states)
+            tap.append(block_input)
 
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
@@ -388,7 +398,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
         "deepstack_input_embeds": 0,
     }
 )
-class Qwen4ExpModel(nn.Module):
+class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _HC_WEIGHTS_MAPPER
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -399,6 +409,13 @@ class Qwen4ExpModel(nn.Module):
             vllm_config.parallel_config.eplb_config.num_redundant_experts
         )
         self.vocab_size = config.vocab_size
+        # [PN179: taps del borrador] Cual de los candidatos es el tap lo decide el
+        # gate G4 de qwen4_looped; hasta entonces vale el primero, "media".
+        self.tap_hc = _g179.actual().tap_hc
+        if self.tap_hc.startswith("stream") and (
+            int(self.tap_hc[6:]) >= config.hc_count
+        ):
+            raise ValueError(f"tap_hc={self.tap_hc!r} con hc_count={config.hc_count}")
         self._qsa_layer_ids = frozenset(
             layer_idx
             for layer_idx, layer_type in enumerate(config.layer_types)
@@ -469,6 +486,39 @@ class Qwen4ExpModel(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _tap_hc(  # [PN179: taps del borrador]
+        self,
+        residuo: torch.Tensor,
+        entrada: torch.Tensor,
+        bloque: torch.Tensor | None,
+        mezcla: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """El tap de un id: de las senales de esa frontera, la que pide ``tap_hc``.
+
+        Args:
+            residuo: residuo de ``hc_count`` streams que deja la capa ``id - 1``
+                (para el id 0, los embeddings repetidos).
+            entrada: lo que lee la subcapa siguiente (la lectura de la HC de atencion
+                de la capa ``id``; despues de la ultima capa, el mezclador final).
+            bloque: salida del bloque MoE de la capa ``id - 1``; ``None`` en el id 0.
+            mezcla: el mezclador final sobre ``residuo``, si ya esta calculado.
+        """
+        hidden_size = self.config.hidden_size
+        if self.tap_hc == "media":
+            streams = residuo.float().unflatten(-1, (-1, hidden_size))
+            return streams.mean(-2).to(residuo.dtype)
+        if self.tap_hc == "entrada":
+            return entrada
+        if self.tap_hc == "bloque":
+            return residuo[:, :hidden_size].clone() if bloque is None else bloque
+        if self.tap_hc == "mezclador":
+            if mezcla is None:
+                assert self.hyper_connection_mixer is not None
+                _, mezcla, _ = self.hyper_connection_mixer.mix(residuo)
+            return mezcla
+        stream = int(self.tap_hc[6:])
+        return residuo[:, stream * hidden_size : (stream + 1) * hidden_size].clone()
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -478,7 +528,7 @@ class Qwen4ExpModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -495,10 +545,16 @@ class Qwen4ExpModel(nn.Module):
         block_output = None
         injection = None
         last_layer = None
+        # [PN179: taps del borrador] El id i es la salida de la capa i - 1 (el 0, los
+        # embeddings). El residuo no se materializa de mas: lo muestra la capa i, que
+        # lo lee igual. Sin taps pedidos no se hace nada.
+        aux_hidden_states: list[torch.Tensor] = []
+        bloque = None
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
             last_layer = layer
+            tap = [] if layer_idx in self.aux_hidden_state_layers else None  # [PN179]
             hidden_states, block_output, injection = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
@@ -507,7 +563,11 @@ class Qwen4ExpModel(nn.Module):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                tap=tap,  # [PN179]
             )
+            if tap is not None:  # [PN179]
+                aux_hidden_states.append(self._tap_hc(tap[0], tap[1], bloque))
+            bloque = block_output  # [PN179]
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
             ):
@@ -554,6 +614,16 @@ class Qwen4ExpModel(nn.Module):
             # this tensor is needed by the final mixer regardless).
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        # [PN179: taps del borrador] Despues de la ultima capa la subcapa siguiente es
+        # el mezclador final, que ya esta calculado.
+        if len(self.layers) in self.aux_hidden_state_layers:
+            aux_hidden_states.append(
+                self._tap_hc(
+                    multi_hidden, sample_hidden_states, bloque, sample_hidden_states
+                )
+            )
+        if aux_hidden_states:
+            return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -603,6 +673,7 @@ class Qwen4ExpModel(nn.Module):
 class Qwen4ExpForCausalLM(
     nn.Module,
     HasInnerState,
+    SupportsEagle3,  # [PN179: taps del borrador]
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
@@ -666,7 +737,7 @@ class Qwen4ExpForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
         # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
         return self.model(
@@ -987,7 +1058,7 @@ class Qwen4ExpForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if intermediate_tensors is not None:
             inputs_embeds = None
         if inputs_embeds is not None and get_pp_group().is_first_rank:

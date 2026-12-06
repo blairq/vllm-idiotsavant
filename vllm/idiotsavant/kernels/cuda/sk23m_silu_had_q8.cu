@@ -35,15 +35,21 @@
 // conversion satura), igual que en el camino de referencia; no hay accesos fuera de rango.
 //
 // Punto flotante pactado (medido con tools/idiotsavant/ptx_sin_fp.py; f64 = 0):
-//   PTX  aritmetica  16 x (neg, mul por log2 e, ex2, add, div, mul por u) de la SiLU, 16 x mul por
-//                    2^(20-E) (exacta), y la escala: 1 div.rn, 1 mul.rn (rq) y 3 mul.rn (esc)
-//        conversion  32 x fp16 -> fp32 (g, u), 16 x fp32 -> s32 (v), 1 x s32 -> fp32 (hm1),
+//   PTX  aritmetica  101 = 16 x (mul por -log2 e, ex2, add 1, div, mul por u) de la SiLU, 16 x mul
+//                    por 2^(20-E) (exacta), y la escala de la fila: div y mul (rq) y 3 mul (esc)
+//        conversion  50 = 32 x fp16 -> fp32 (g, u), 16 x fp32 -> s32 (v), 1 x s32 -> fp32 (hm1),
 //                    1 x fp32 -> s32 (rq)
-//        movimiento  la carga de gscale, la escritura de esc y las constantes
-//   SASS lo mismo ya ensamblado: la division exacta de la escala sale como MUFU.RCP + correccion.
-//   comparacion, tensor y division (entera): 0.
-// PTX-FP sk23m: aritmetica=117 conversion=50 movimiento=3
-// SASS-FP sk23m: aritmetica=131 conversion=50
+//        movimiento  3 = la carga de gscale, la escritura de esc y una constante
+//   SASS aritmetica  150 = 32 HADD2.F32 (la conversion fp16 -> fp32, que el SASS cuenta aca),
+//                    16 MUFU.EX2, 17 MUFU.RCP (las divisiones salen como reciproco por producto),
+//                    16 FADD y 69 FMUL
+//        conversion  18 = 17 F2I (v, rq) y 1 I2F (hm1)
+//   comparacion, tensor y division (entera): 0. La Hadamard, los maximos y el redondeo a int8 no
+//   tienen punto flotante. Las divisiones son las aproximadas de --use_fast_math: la exactitud bit
+//   a bit contra la emulacion ya la limita ex2 de la SiLU, y el criterio es "a un paso de int8".
+// Control: un solo salto, el del hilo 0 que escribe la escala. Ninguno depende de los datos.
+// PTX-FP sk23m: aritmetica=101 conversion=50 movimiento=3
+// SASS-FP sk23m: aritmetica=150 conversion=18
 #include <cuda_fp16.h>
 #include <stdint.h>
 

@@ -1,14 +1,14 @@
 """Cuantizacion W4A8 de Qwen4-35B-A3B: funciones puras sobre tensores.
 
-Es la receta del idiotSavant del 27B (rotacion, GPTQ int4, activaciones int8 por token y
-KV int8) llevada a Qwen4. Aca no hay modelo: entra un peso con su Hessiana y sale el peso
-cuantizado. Lo usan el simulador W4A8 y el script final, modulo por modulo, en CPU o en
-GPU (donde esten los tensores).
+Es la receta del idiotSavant del 27B (rotacion, GPTQ int4, activaciones int8 por token
+y KV int8) llevada a Qwen4. Aca no hay modelo: entra un peso con su Hessiana y sale el
+peso cuantizado. Lo usan el simulador W4A8 y el script final, modulo por modulo, en CPU
+o en GPU (donde esten los tensores).
 
 Convencion de filas, como torch (y = x @ W.T). La `R` de ANALISIS.md 7 (W' = W R,
-x' = R^T x, H' = R^T H R) es la `Rt = diag(signos) @ Hb` del 27B: los signos van ANTES de
-la Hadamard. En Qwen4 el residuo no se rota, asi que el bloque de la rotacion de entrada
-es el ancho entero (2048) y el peso de la norma no se pliega.
+x' = R^T x, H' = R^T H R) es la `Rt = diag(signos) @ Hb` del 27B: los signos van ANTES
+de la Hadamard. En Qwen4 el residuo no se rota, asi que el bloque de la rotacion de
+entrada es el ancho entero (2048) y el peso de la norma no se pliega.
 
 De donde sale cada funcion (repo genesis-vllm-patches, entrenamiento/):
 
@@ -331,7 +331,7 @@ def hadamard(n: int, dev="cpu", dt: torch.dtype = torch.float32) -> torch.Tensor
 
 
 def signos(n: int, semilla: int = SEMILLA) -> torch.Tensor:
-    """Los n signos +-1 (int8) de la rotacion de entrada. Siempre con generador de CPU."""
+    """Los n signos +-1 (int8) de la rotacion de entrada, con generador de CPU."""
     g = torch.Generator().manual_seed(semilla)
     return (torch.randint(0, 2, (n,), generator=g) * 2 - 1).to(torch.int8)
 
@@ -423,7 +423,7 @@ def int8_por_token(x: torch.Tensor, partes: int = 1, nucleo: bool = False):
         nucleo: usar la cuenta exacta de los kernels.
 
     Returns:
-        (q int8 en [-127, 127] como x, e [..., partes]) con x ~ q * e.
+        (q int8 en [-127, 127] como x, e [..., partes]). Con partes=1, x ~ q * e.
     """
     xs = _f(x).reshape(*x.shape[:-1], partes, -1)
     amax = xs.abs().amax(-1, keepdim=True)

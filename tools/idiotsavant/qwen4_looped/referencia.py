@@ -8,7 +8,7 @@ filas con mmap; la PLE puede venir del repo FP8 oficial (--ple).
 
     python3 tools/idiotsavant/qwen4_looped/referencia.py --modelo /datos/q4-bf16 \
         --ple /datos/q4-fp8 --ventanas eval.npy --trabajo /datos/ref --salida ref.npz
-    python3 tools/idiotsavant/qwen4_looped/referencia.py ... --ref ref.npz  # KL contra ref
+    python3 tools/idiotsavant/qwen4_looped/referencia.py ... --ref ref.npz  # con KL
 
 --ventanas es un .npy int [N, L] (el de calibracion.py). Sale un .npz con, para cada
 ventana y posicion p (predice el token p+1): top_ids [N, L-1, K] int32, top_lp
@@ -75,13 +75,15 @@ FAMILIAS = {
     "mlp.shared_expert_gate": "moe",
     "mlp.experts.down_proj": "down_proj",
     "mlp.shared_expert.down_proj": "down_proj_comp",
+    "ple.key_proj": "ple",
+    "ple.value_proj": "ple",
     "hyper_connection_mixer.input_mix_weight_down": "xn_final",
     "hyper_connection_mixer.input_mix_weight_up": "up_final",
     "lm_head": "lm_head",
 }
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _cabecera(ruta: str) -> tuple[dict, int]:
     """Cabecera de un safetensors y el desplazamiento donde empiezan los datos."""
     with open(ruta, "rb") as f:
@@ -158,7 +160,11 @@ class Pesos:
             self.mapa = {
                 k: "model.safetensors" for k in _cabecera(unico)[0] if k[:2] != "__"
             }
-        emb = [k for k in self.mapa if re.fullmatch(r"model\.(.+\.)?embed_tokens\.weight", k)]
+        emb = [
+            k
+            for k in self.mapa
+            if re.fullmatch(r"model\.(.+\.)?embed_tokens\.weight", k)
+        ]
         if len(emb) != 1:
             raise KeyError(f"{self.d}: no encuentro embed_tokens.weight ({emb})")
         self.pref = emb[0][: -len("embed_tokens.weight")]
@@ -170,7 +176,7 @@ class Pesos:
         return ruta
 
     def get(self, k: str, dev="cpu", dtype=None) -> torch.Tensor:
-        """dtype solo se aplica a los tensores flotantes; los enteros quedan como son."""
+        """dtype solo se aplica a los tensores flotantes; los enteros no cambian."""
         with safe_open(self.ruta(k), "pt", device="cpu") as f:
             t = f.get_tensor(k)
         if dtype is None or not t.is_floating_point():
@@ -367,9 +373,14 @@ class Modelo:
         if capa.ple is not None:
             emb = capa.ple.ple_embedding
             tabla = self.tabla_ple(i)
-            forma = (emb.ngram_embedding.num_embeddings, emb.ngram_embedding.embedding_dim)
+            forma = (
+                emb.ngram_embedding.num_embeddings,
+                emb.ngram_embedding.embedding_dim,
+            )
             if (tabla.filas_total, tabla.dim) != forma:
-                raise ValueError(f"tabla PLE {tabla.filas_total}x{tabla.dim} != {forma}")
+                raise ValueError(
+                    f"tabla PLE {tabla.filas_total}x{tabla.dim} != {forma}"
+                )
             emb.ngram_embedding = EmbeddingPerezosa(tabla, self.dtype)
         return self._cargar(capa, f"{self.P.pref}layers.{i}.", ".ngram_embedding.")
 
@@ -378,7 +389,9 @@ class Modelo:
             fin = Final(self.cfg)
         mezcla = f"{self.P.pref}hyper_connection_mixer."
         sd = {
-            "hyper_connection_mixer." + k[len(mezcla) :]: self.P.get(k, self.dev, self.dtype)
+            "hyper_connection_mixer." + k[len(mezcla) :]: self.P.get(
+                k, self.dev, self.dtype
+            )
             for k in self.P.claves(mezcla)
         }
         cabeza = "lm_head.weight"
@@ -397,7 +410,7 @@ class Modelo:
         return e.repeat(1, 1, self.cfg.hc_count)
 
     def contexto(self, ids: np.ndarray) -> dict:
-        """Lo que `Qwen4MoeTextModel.forward` le pasa a cada capa, sin cache ni relleno."""
+        """Lo que `Qwen4MoeTextModel.forward` le pasa a cada capa (sin cache)."""
         B, L = ids.shape
         pos = torch.arange(L, device=self.dev).view(1, 1, -1).expand(3, B, -1)
         vacio = torch.empty(B, L, 0, device=self.dev, dtype=self.dtype)
@@ -435,12 +448,19 @@ class Corrida:
         self.obs, self.micro = list(observadores), micro
         self.extra, self.conservar = extra or {}, set(conservar)
         self._fin = None
+        self.paso_final = Paso(
+            "final", "final", modelo.cfg.num_hidden_layers, self.pasos[-1].pasada
+        )
         firma = {
             "etiqueta": etiqueta,
             "modelo": modelo.dir,
             "ple": modelo.dir_ple,
             "dtype": modelo.nombre_dtype,
-            "ventanas": [self.N, self.L, hashlib.sha256(self.ids.tobytes()).hexdigest()],
+            "ventanas": [
+                self.N,
+                self.L,
+                hashlib.sha256(self.ids.tobytes()).hexdigest(),
+            ],
             "pasos": [p.nombre for p in self.pasos],
             "conservar": sorted(self.conservar),
         }
@@ -459,7 +479,9 @@ class Corrida:
     def _anotar(self, nombre: str) -> None:
         self.hechos.append(nombre)
         tmp = self._json.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"firma": self.firma, "hechos": self.hechos}, indent=1))
+        tmp.write_text(
+            json.dumps({"firma": self.firma, "hechos": self.hechos}, indent=1)
+        )
         os.replace(tmp, self._json)
 
     def estado(self, nombre: str) -> np.ndarray:
@@ -470,7 +492,7 @@ class Corrida:
         return np.load(ruta, mmap_mode="r")
 
     def a_torch(self, x: np.ndarray) -> torch.Tensor:
-        t = torch.from_numpy(np.ascontiguousarray(x))
+        t = torch.from_numpy(np.array(x))
         if self.mod.nombre_dtype == "bf16":
             t = t.view(torch.bfloat16)
         return t.to(self.mod.dev)
@@ -482,7 +504,7 @@ class Corrida:
         return y.cpu().numpy()
 
     def _escribir(self, nombre: str, ancho: int, lotes) -> None:
-        """Escribe <nombre>.npy lote por lote y recien al final lo deja con su nombre."""
+        """Escribe <nombre>.npy lote por lote; recien al final le pone su nombre."""
         tmp = self.dir / f"{nombre}.tmp.npy"
         forma = (self.N, self.L, ancho)
         mm = np.lib.format.open_memmap(tmp, "w+", self.mod.np_dtype, forma)
@@ -525,7 +547,7 @@ class Corrida:
         self._escribir(paso.nombre, self.mod.ancho, lotes)
         for a in asas:
             a.remove()
-        del modulo
+        modulo = None
         if str(self.mod.dev).startswith("cuda"):
             torch.cuda.empty_cache()
         for o in self.obs:
@@ -562,24 +584,24 @@ class Corrida:
             self._limpiar(k)
         return self
 
-    def _final(self) -> Final:
+    def modulo_final(self) -> Final:
+        """Mezclador final + lm_head, con los observadores puestos (paso "final")."""
         if self._fin is None:
-            paso = Paso("final", "final", self.mod.cfg.num_hidden_layers, 0)
             self._fin = self.mod.final()
             for o in self.obs:
-                o.al_cargar(paso, self._fin)
-            enganchar(self._fin, paso, self.obs)
+                o.al_cargar(self.paso_final, self._fin)
+            enganchar(self._fin, self.paso_final, self.obs)
         return self._fin
 
     @torch.no_grad()
     def logprobs(self, s: int, p0: int = 0, p1: int | None = None) -> torch.Tensor:
-        """log p(siguiente) de la ventana s en las posiciones p0..p1-1: [p1-p0, V] fp32."""
+        """log p(siguiente) de la ventana s, posiciones p0..p1-1: [p1-p0, V] fp32."""
         h = self.a_torch(self.estado(self.pasos[-1].nombre)[s, p0:p1])
-        return self._final()(h).float().log_softmax(-1)
+        return self.modulo_final()(h).float().log_softmax(-1)
 
     @torch.no_grad()
     def final(self, k: int = 20, trozo: int = 512) -> dict:
-        """Top-K, logprob del token real y argmax en cada posicion (formato del .npz)."""
+        """Top-K, logprob del token real y argmax por posicion (formato del .npz)."""
         ruta = self.dir / "final.npz"
         if ruta.exists():
             previo = dict(np.load(ruta))
@@ -604,6 +626,8 @@ class Corrida:
                 r["top_lp"][s, p0:q1] = v[: q1 - p0].half().cpu().numpy()
                 real = lp[: q1 - p0].gather(-1, ids[s, p0 + 1 : q1 + 1, None])
                 r["lp_real"][s, p0:q1] = real.squeeze(-1).cpu().numpy()
+        for o in self.obs:
+            o.fin_paso(self.paso_final)
         np.savez(ruta.with_suffix(".tmp.npz"), **r)
         os.replace(ruta.with_suffix(".tmp.npz"), ruta)
         return r
@@ -665,6 +689,28 @@ def resumen(r: dict, ids: np.ndarray, mascara=None) -> dict:
     }
 
 
+def escribir_tsv(ruta, columnas: list[str], filas: list[dict]) -> None:
+    """TSV con cabecera; los flotantes con 6 cifras. Queda entero o no queda."""
+    tmp = f"{ruta}.tmp"
+    with open(tmp, "w") as f:
+        f.write("\t".join(columnas) + "\n")
+        for fila in filas:
+            celdas = (fila.get(c, "") for c in columnas)
+            f.write(
+                "\t".join(
+                    f"{x:.6g}" if isinstance(x, float) else str(x) for x in celdas
+                )
+                + "\n"
+            )
+    os.replace(tmp, ruta)
+
+
+def leer_tsv(ruta) -> list[dict]:
+    with open(ruta) as f:
+        columnas = f.readline().rstrip("\n").split("\t")
+        return [dict(zip(columnas, x.rstrip("\n").split("\t"))) for x in f]
+
+
 def argumentos(descripcion: str) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=descripcion)
     ap.add_argument("--modelo", required=True, help="Qwen/Qwen4-35B-A3B (BF16)")
@@ -713,10 +759,12 @@ def informar(c: Corrida, a, resp) -> dict:
         )
         if a.ref:
             acuerdo = (r["top_ids"][..., 0] == ref["top_ids"][..., 0])[m].mean()
-            linea += f"  KL(ref||esta) {r['kl'][m].mean():.5f}  top-1 acuerdo {acuerdo:.4f}"
+            linea += (
+                f"  KL(ref||esta) {r['kl'][m].mean():.5f}  top-1 acuerdo {acuerdo:.4f}"
+            )
         print(linea, flush=True)
     if a.greedy:
-        igual = r["siguiente"][:, a.greedy - 1 : -1] == c.ids[:, a.greedy:]
+        igual = r["siguiente"][:, a.greedy - 1 : -1] == c.ids[:, a.greedy :]
         print(f"greedy desde {a.greedy}: {int(igual.sum())}/{igual.size} iguales")
     if a.salida:
         np.savez(a.salida, **r)

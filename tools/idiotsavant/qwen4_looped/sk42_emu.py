@@ -14,7 +14,7 @@ consumidora lleva W' = W R^T con R = H diag(s) / sqrt(2048).
 Todo el camino es entero salvo la escala, y exacto:
 
     1. cada fp16 se pasa a punto fijo Q24 en int64 desde sus bits (todo fp16 finito es
-       multiplo de 2^-24; inf y nan saturan a 65504)
+       multiplo de 2^-24; inf y nan se toman con exponente 30: quedan en [32768, 65504])
     2. el signo del fp16 y el de s se aplican juntos (xor)
     3. u = H (s * x) * 2^24 con mariposas en int64; |u| < 2^51, sin desborde. Al ser
        entera, la transformada no depende del orden de las etapas
@@ -50,8 +50,8 @@ def fwht(v):
     paso = 1
     while paso < n:
         w = v.reshape(*v.shape[:-1], n // (2 * paso), 2, paso)
-        v = np.concatenate([w[..., 0, :] + w[..., 1, :], w[..., 0, :] - w[..., 1, :]], -1)
-        v = v.reshape(*v.shape[:-2], n)
+        a, b = w[..., 0, :], w[..., 1, :]
+        v = np.concatenate([a + b, a - b], -1).reshape(v.shape)
         paso *= 2
     return v
 
