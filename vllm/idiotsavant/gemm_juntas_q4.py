@@ -139,6 +139,8 @@ def juntar_modelo(modelo: nn.Module) -> None:
 
     gdn = qsa = 0
     for m in modelo.modules():
+        if getattr(m, "_q4_juntas", None) is not None:
+            raise RuntimeError(f"[PLAN 4.3] {type(m).__name__} ya estaba juntada")
         if isinstance(m, QwenGatedDeltaNetAttention):
             # Solo la subclase del Qwen4 sabe leer la salida juntada.
             if (

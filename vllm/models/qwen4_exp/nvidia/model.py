@@ -971,6 +971,13 @@ class Qwen4ExpForConditionalGeneration(
 
         return Qwen4ExpModelState
 
+    def process_weights_after_loading(self) -> None:
+        # [PLAN 4.3 qwen4] El cargador llama el hook solo en el modelo de arriba
+        # (model_loader/utils.py): se lo pasa al Qwen4ExpForCausalLM de adentro.
+        language_model = getattr(self, "language_model", None)
+        if isinstance(language_model, Qwen4ExpForCausalLM):
+            language_model.process_weights_after_loading()
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         nn.Module.__init__(self)
         config: Qwen4ExpConfig = vllm_config.model_config.hf_config

@@ -218,3 +218,56 @@ def test_tiempos_una_fila(tp1, nombre):
         f"juntar: {t_union:.2f} ms por capa"
     )
     assert t_junto < t_separados
+
+
+def test_hook_del_cargador(tp1, monkeypatch):
+    """El camino de la carga de punta a punta, con formas chicas de verdad: la clase
+    que sirve vLLM (Qwen4ExpForConditionalGeneration, con el Qwen4ExpForCausalLM
+    adentro) pasa por el process_weights_after_loading del cargador y quedan juntados
+    el GDN y la QSA. El 06-12 el hook estaba solo en Qwen4ExpForCausalLM y el cargador
+    lo llama en el modelo de arriba: la corrida del modelo no junto nada."""
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.qwen4_exp.nvidia.gdn_juntas import Qwen4GDNJuntas
+    from vllm.models.qwen4_exp.nvidia.model import (
+        Qwen4ExpForCausalLM,
+        Qwen4ExpForConditionalGeneration,
+    )
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
+
+    def vacio(cls):
+        m = cls.__new__(cls)
+        nn.Module.__init__(m)
+        return m
+
+    g = torch.Generator(device=DEV).manual_seed(3)
+    gdn = vacio(Qwen4GDNJuntas)
+    gdn.in_proj_qkvz, gdn.in_proj_ba = _par("gdn", g)
+    gdn.gqa_interleaved_layout = gdn.disable_tp_for_ba_proj = False
+    gdn.prefix = "model.layers.0.linear_attn"
+    qsa = vacio(Qwen4ExpQSAAttention)
+    qsa.qkv_proj, qk = _par("qsa", g)
+    qsa.indexer = nn.Module()
+    qsa.indexer.index_qk_proj = qk
+    qsa.indexer.qk_proyectado = False
+    qsa._q4_juntas = None
+    lm = vacio(Qwen4ExpForCausalLM)
+    lm.gdn, lm.qsa = gdn, qsa
+    arriba = vacio(Qwen4ExpForConditionalGeneration)
+    arriba.language_model = lm
+
+    x = torch.randn((1, K), generator=g, device=DEV).bfloat16()
+    ref = (_aplicar(gdn.in_proj_qkvz, x), _aplicar(gdn.in_proj_ba, x))
+    cfg = SimpleNamespace(
+        word_embeddings_untied_by_checkpoint=False,
+        quantization="compressed-tensors",
+        dtype=torch.bfloat16,
+    )
+    monkeypatch.setenv("VLLM_Q4_GEMM_JUNTAS", "1")
+    process_weights_after_loading(arriba, cfg, torch.device(DEV))
+
+    assert gdn._q4_juntas == FORMAS["gdn"]
+    assert qsa._q4_juntas == FORMAS["qsa"] and qsa.indexer.qk_proyectado
+    y = _aplicar(gdn.in_proj_qkvz, x)
+    assert torch.equal(y[:, :6144], ref[0]) and torch.equal(y[:, 6144:6176], ref[1])
+    with pytest.raises(RuntimeError, match="ya estaba juntada"):
+        lm.process_weights_after_loading()
