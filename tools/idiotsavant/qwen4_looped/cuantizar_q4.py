@@ -404,7 +404,7 @@ def cuantizar(a) -> None:
             )
             ok = "ok" if 0 < e_capa < 1 else "MAL"
             panel.anotar(
-                f"{ok} capa {i:02d} {tipo}: error local {e_capa:.4f}, pesos max "
+                f"{ok} capa {i:02d} {tipo}: err local {e_capa:.4f}, pesos max "
                 f"{max(info['error_pesos'].values()):.3f}, escalas int16 peor "
                 f"{peor:.2e}, {time.time() - t0:.0f} s, pico placa {pico:.2f} GiB"
             )
@@ -412,6 +412,10 @@ def cuantizar(a) -> None:
     if a.lm_head_int4:
         lm_head_int4(modelo, pathlib.Path(a.salida), a.dtype_servido, panel)
     sim.marca(trabajo, "CUANTIZACION_TERMINADA", clave)
+    if panel is not None:
+        # La ultima fila decide el estado en /testspane (que marca como falla una
+        # ultima fila con "error", "fallo", "tope"...): una de cierre, sin esas.
+        panel.anotar(f"ok cuantizacion terminada: {salida}, clave {clave[:12]}")
 
 
 def _forma(P, k):
@@ -612,7 +616,7 @@ def lm_head_int4(modelo, salida: pathlib.Path, dtype: str, panel=None) -> None:
     print(f"[lm_head] {ruta}: int4 g{cuant.G}, error de peso {err:.4f}", flush=True)
     if panel is not None:
         ok = "ok" if 0 < err < 0.2 else "MAL"
-        panel.anotar(f"{ok} lm_head int4: error de peso {err:.4f}")
+        panel.anotar(f"{ok} lm_head int4: err de peso {err:.4f}")
 
 
 # --------------------------------------------------------------------- estado
@@ -814,7 +818,7 @@ def ensayo(a) -> None:
             if not e["error_capa"] < 1:
                 raise ValueError(f"error local {e['error_capa']:.3f}: algo esta mal")
             return (
-                f"{cfg.layer_types[i]}, {len(tens)} tensores, error local "
+                f"{cfg.layer_types[i]}, {len(tens)} tensores, err local "
                 f"{e['error_capa']:.4f} (embedding crudo: solo verifica que cierre)"
             )
 

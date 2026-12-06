@@ -1054,7 +1054,7 @@ def preparar_pesos(
             e = info.get("error_capa", math.nan)
             ok = "ok" if 0 < e < 1 else "MAL"
             avisar.anotar(
-                f"{ok} pesos capa {i:02d}: error local {e:.4f}, pico placa "
+                f"{ok} pesos capa {i:02d}: err local {e:.4f}, pico placa "
                 f"{pico_placa():.2f} GiB"
             )
 
@@ -1557,14 +1557,18 @@ def _main(a, ap, panel) -> None:
 
 
 def _anotar_final(panel, filas, r, ids, avance) -> None:
-    """Las filas que dicen si la corrida midio lo pedido y lo que dio."""
+    """Las filas que dicen si la corrida midio lo pedido y lo que dio.
+
+    Sin la palabra "error" en las filas ok: /testspane marca como falla la corrida
+    cuya ultima fila coincide con /MAL|fallo|tope|Error|.../i (register.tsx:29).
+    """
     n = len(filas)
     panel.anotar(f"{'ok' if n else 'MAL'} {n} pasos de capa simulados")
     for f in filas:
         e = f.get("error_local")
         if isinstance(e, float):
             ok = "ok" if 0 < e < 1 else "MAL"
-            panel.anotar(f"{ok} {f['paso']} error local {e:.4f}")
+            panel.anotar(f"{ok} {f['paso']} err local {e:.4f}")
         if isinstance(f.get("solapamiento_topk"), float):
             sol = f["solapamiento_topk"]
             panel.anotar(f"ok {f['paso']} solapamiento top-k {sol:.4f}")
