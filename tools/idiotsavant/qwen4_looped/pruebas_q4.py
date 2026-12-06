@@ -11,11 +11,18 @@ Un pedido por vez:
    argmax del modelo por mas de 0,5 nats. Sin especular da ~2 cada 100; un camino de
    decode o de verificacion roto da varias veces mas.
 4. Especulacion: aceptacion por posicion, de ``/metrics`` (antes y despues).
+5. Velocidad con contexto largo: el documento 7 veces (~9.900 tokens, unos 5 trozos de
+   2048) y el pedido de prosa. Primero un pedido de calentamiento del mismo largo que
+   no se mide (el primer pedido largo despues de arrancar sale lento y erratico),
+   despues el medido: pp sobre el prompt entero y tg de ``TOKENS_LARGO`` tokens. Tope
+   propio, ``--segundos-largo`` (60 s), despues del de la bateria.
 
 Levanta el servidor (``servir_q4.sh MODO``) y espera ``/health`` hasta ``--carga``
 (5 min): si vLLM muere o se cuelga, corta y muestra el registro. Recien con el
-servidor arriba corre el reloj de ``--segundos`` (30 s) para toda la bateria; lo que no
-entra se corta. Agrega una fila a ``datos/t/pruebas.tsv``.
+servidor arriba corre el reloj de ``--segundos`` (30 s) para los puntos 1 a 4; lo que
+no entra se corta. Agrega una fila a ``datos/t/pruebas.tsv``. Si algo falla (vLLM muere
+al arrancar, una llave no llega, el servidor se cae) la ultima fila del panel es
+``fallo MAL`` con la ultima linea de error del registro del servidor.
 
     python tools/idiotsavant/qwen4_looped/pruebas_q4.py mtp2
 """
@@ -33,6 +40,10 @@ from panel_q4 import Panel, al_fondo, bajar, mmss, plano, ultima_linea
 
 FIN_RAZONAMIENTO = 248069
 FIN = [248044, 248046]
+# Velocidad con contexto largo (punto 5 de la cabecera).
+COPIAS_LARGO = 7
+MINIMO_LARGO = 9_500
+TOKENS_LARGO = 256
 
 DOCUMENTO = """\
 # Las Brasas de Velmora — documento de diseño
@@ -172,6 +183,14 @@ def prompt_ids(tk, pedido: str) -> list[int]:
     if hasattr(ids, "keys"):
         ids = ids["input_ids"]
     return list(ids[0] if ids and isinstance(ids[0], list) else ids)
+
+
+def prompt_largo(tk, etiqueta: str) -> list[int]:
+    """El documento COPIAS_LARGO veces y el pedido de prosa, como el largo de
+    perfil_q4.py. ``etiqueta`` al principio: el calentamiento y el medido son prompts
+    distintos desde el primer token."""
+    texto = "\n\n".join([DOCUMENTO] * COPIAS_LARGO)
+    return prompt_ids(tk, f"({etiqueta})\n\n{texto}\n---\n\n{PEDIDOS['prosa']}")
 
 
 def compila(texto: str) -> bool | None:
@@ -369,6 +388,45 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
     p.prueba = "terminada"
 
 
+def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
+    """Punto 5 de la cabecera: calentamiento sin medir y despues el pedido medido."""
+    p = s.panel
+    p.etapa("velocidad 10k", a.segundos_largo)
+    limite = time.perf_counter() + a.segundos_largo
+    t0 = time.perf_counter()
+    r0 = s.generar("velocidad 10k: calentamiento", calentar, 1, limite)
+    t_cal = time.perf_counter() - t0
+    if r0["pp"] is None:
+        p.anotar(f"velocidad 10k MAL el calentamiento no termino en {t_cal:.0f} s")
+        return
+    r = s.generar("velocidad 10k", ids, TOKENS_LARGO, limite)
+    if r["pp"] is None:
+        p.anotar("velocidad 10k MAL sin tiempo para el pedido medido")
+        return
+    ok = (r["prompt"] >= MINIMO_LARGO and not r["cortado"]
+          and r["generados"] >= 0.9 * TOKENS_LARGO and r["tg"] is not None)
+    fila["pp_10k"] = round(r["pp"])
+    fila["tg_10k"] = round(r["tg"], 1) if r["tg"] else ""
+    p.anotar(f"velocidad 10k {'ok ' if ok else 'MAL'} prompt {r['prompt']} "
+             f"(min {MINIMO_LARGO})  pp {r['pp']:6.0f} tok/s  gen {r['generados']} "
+             f"de {TOKENS_LARGO}{' (cortado)' if r['cortado'] else ''}  "
+             f"tg {r['tg'] or 0:6.1f} tok/s  (antes, calentamiento de "
+             f"{len(calentar)} tokens sin medir: {t_cal:.1f} s)")
+    p.prueba = "terminada"
+
+
+def ultimo_error(log: pathlib.Path) -> str:
+    """La ultima linea de error del registro del servidor (o la ultima, si no hay)."""
+    try:
+        lineas = log.read_text(errors="replace").splitlines()
+    except OSError:
+        return "sin registro del servidor"
+    for linea in reversed(lineas):
+        if re.search(r"Error|Exception|Traceback|error:", linea):
+            return plano(linea)[-200:]
+    return ultima_linea(log)[-200:]
+
+
 def revisar_router_sk(log: pathlib.Path, panel: Panel) -> None:
     """Fila ``llave MoE``: el modelo tomo VLLM_Q4_ROUTER_SK=1 (PLAN 4.2)."""
     texto = log.read_text(errors="replace")
@@ -442,6 +500,8 @@ def main() -> None:
     ap.add_argument("--carga", type=float, default=300, help="tope para levantar (s)")
     ap.add_argument("--segundos", type=float, default=30, help="tope de la bateria (s)")
     ap.add_argument("--max-tokens", type=int, default=1200)
+    ap.add_argument("--segundos-largo", type=float, default=60,
+                    help="tope de la velocidad con ~10k de prompt (s)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
     ap.add_argument("--hc-sk", action="store_true",
                     help="servir con VLLM_Q4_HC_SK=1 (HC por SK-40bbf + SK-41bf)")
@@ -464,6 +524,14 @@ def main() -> None:
     from transformers import AutoTokenizer
 
     tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
+    largos = prompt_largo(tk, "calentamiento"), prompt_largo(tk, "medida")
+    if min(map(len, largos)) < MINIMO_LARGO:
+        panel.anotar(f"prompt largo MAL {[len(x) for x in largos]} tokens, minimo "
+                     f"{MINIMO_LARGO}")
+        panel.cerrar()
+        raise SystemExit("el prompt largo salio corto: ver COPIAS_LARGO")
+    panel.anotar(f"prompt largo ok  {len(largos[1])} tokens (min {MINIMO_LARGO}), "
+                 f"calentamiento {len(largos[0])}")
     s = Servidor(a.url, panel)
     proc = None
     modo = a.modo + ("+hc_sk" if a.hc_sk else "")
@@ -489,6 +557,8 @@ def main() -> None:
         if a.router_sk:
             raise SystemExit("--ar-moe-i8 no va con --router-sk: moe_q4 suma adentro")
         os.environ["VLLM_Q4_AR_MOE_I8"] = "1"
+    log = datos / "t" / f"servidor_{a.modo}.log"
+    falla: BaseException | None = None
     try:
         if a.ya_arriba:
             panel.vllm = f"ya arriba en {a.url}"
@@ -497,7 +567,6 @@ def main() -> None:
                 raise SystemExit(
                     f"ya hay un servidor en {a.url}: --ya-arriba o bajarlo"
                 )
-            log = datos / "t" / f"servidor_{a.modo}.log"
             proc = levantar(a.modo, log, s, a.carga)
             if a.hc_sk:
                 ok = "[PLAN 4.1] HC por SK-40bbf" in log.read_text(errors="replace")
@@ -512,7 +581,15 @@ def main() -> None:
             if a.ar_moe_i8:
                 revisar_ar_moe_i8(log, panel, datos)
         bateria(s, tk, a, fila)
+        velocidad_larga(s, a, fila, *largos)
+    except BaseException as e:
+        falla = e
+        raise
     finally:
+        if falla is not None:
+            motivo = (str(falla).strip().splitlines() or [type(falla).__name__])[0]
+            panel.anotar(f"fallo        MAL {motivo[:120]} | servidor: "
+                         f"{ultimo_error(log) if not a.ya_arriba else '-'}")
         if proc is not None and not a.dejar_arriba:
             panel.etapa("bajando vLLM", 60)
             bajar(proc)
@@ -520,11 +597,17 @@ def main() -> None:
 
     registro = datos / "t" / "pruebas.tsv"
     columnas = ["fecha", "modo", "coherencia", "pp_prosa", "tg_prosa", "pp_codigo",
-                "tg_codigo", "no_argmax_300", "tokens_por_paso", "aceptacion_pos"]
-    nuevo = not registro.exists()
+                "tg_codigo", "no_argmax_300", "tokens_por_paso", "aceptacion_pos",
+                "pp_10k", "tg_10k"]
+    cabecera = "\t".join(columnas)
+    viejo = registro.read_text() if registro.exists() else ""
+    primera, _, resto = viejo.partition("\n")
+    if not viejo:
+        registro.write_text(cabecera + "\n")
+    elif primera != cabecera and cabecera.startswith(primera):
+        # Columnas nuevas al final: las filas viejas quedan con menos campos.
+        registro.write_text(cabecera + "\n" + resto)
     with registro.open("a") as f:
-        if nuevo:
-            f.write("\t".join(columnas) + "\n")
         f.write("\t".join(str(fila.get(c, "")) for c in columnas) + "\n")
     print(f"fila agregada a {registro}")
 

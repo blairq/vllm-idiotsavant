@@ -19,12 +19,14 @@ sea que trabaje en el proyecto, persona o asistente.
 
 | Qué mide | Comando | Cuánto tarda |
 | --- | --- | --- |
-| El modelo servido: coherencia, pp y tg, consistencia, aceptación | `pruebas_q4.py MODO --fondo` | arranque hasta 5 min + batería hasta 30 s |
+| El modelo servido: coherencia, pp y tg, consistencia, aceptación, y pp y tg con ~10k de prompt | `pruebas_q4.py MODO --fondo` | arranque hasta 5 min + batería hasta 30 s + velocidad 10k hasta 60 s (*estimado* ~5–15 s: el perfil del 06-12 dio pp 5.866 tok/s con 30.839 tokens; sin medir con 10k) |
 | Capa por capa: base, W4, bf16 y vLLM | `capas_q4.py todo --fondo` | ~10 min si falta todo; salta lo hecho |
 | Estudio A8 con activaciones reales (ver `ESTUDIO_A8.md`): recalcula en CPU las capas 3, 4, 19, 20, 37 y 39 desde los residuos de `capas/base32` (valida contra la salida guardada) y mide int8 por token, Hadamard, recorte, SmoothQuant y la KV int8 rotada (logits, P·V, sk44 entero). `extra`: análisis sobre las capturas ya hechas (H por placa, cresta de K y V, escala de V de sk44) | `estudio_a8.py todo --fondo` · `estudio_a8.py extra` | 4 min 26 s (medido el 2026-12-06) · `extra` sin correr, estimado ~2 min |
 | Checkpoint W4 rotado (ESTUDIO_A8 §3): `calibrar` (Hessianas, una placa) y `cuantizar` (GPTQ sobre W·R con la Hessiana rotada, router como gate·R, `residual_rotation` con cada R, lm_head int4 aparte) a la par en la otra; `ensayo` valida todo sin escribir. Cada capa lleva su clave: retomar saltea lo hecho y rehace lo de otra receta. Filas por capa: error local, escalas int16 de Marlin W4A8 y pico de la placa | `cuantizar_q4.py ensayo … --fondo` · `cuantizar_q4.py calibrar … --dispositivo cuda:0 --fondo` y `cuantizar_q4.py cuantizar … --dispositivo cuda:1 --fondo` (comandos enteros en el docstring del script) | `ensayo` 100 s (B2) · `calibrar` 64 secuencias 1.539 s (D1, sin rotar) y `cuantizar` a la par, ~25 s por capa en D1; rotado *estimado* 35–45 min en total, sin medir |
 | Simulación W4A8 de punta a punta (KL contra `--ref`): pesos del checkpoint (`--pesos-de`) o GPTQ propio, A8 por token con la rotación por familia, `o_proj`/`out_proj` por placa, KV int8 con K y V rotadas (`--kv-rot`), HC int8 rotada (`--hc int8`). Filas: entradas validadas, pico de la placa por paso, error local, top-k del indexer y KL | `simular_w4a8.py … --pesos-de DIR --tabla c2.tsv --fondo` (comandos enteros en el docstring del script) | con `--pesos-de`: *estimado* 15–30 min (la referencia B5 son 583 s); con GPTQ propio, más la calibración y ~96 GB de Hessianas |
 | Perfil de kernels, un pedido por traza: prefill de ~31 mil tokens con 64 de decode detrás, y 64 de decode sin contexto. Por kernel: tiempo, grid, registros, ocupación, quién lo lanza y con qué formas, tipos y bucles de los Triton; capas por paso; memoria por placa | `perfil_q4.py MODO --fondo` | arranque hasta 5 min + ~2 min |
+| KV int8 de la QSA (sk45/sk47, `FORMATO_KV.md`): de dónde sale el error de la ruta entera de sk44 y cuánto paga cada decisión de sk45, sobre las capturas del estudio A8 (capas 3, 19 y 39; análisis en CPU, sin GPU ni modelo) | `sk45_estudio.py` | ~40 s (medido el 2026-12-06) |
+| Tiempo de sk45 contra sk44 (y de sk47) aislados en un grafo CUDA: T = 1, lista de 2051 índices, KV en L2 y fuera de L2; anota el estado de las placas antes y después | `sk45_tiempo.py --fondo` | segundos |
 
 `MODO` es `base`, `mtp1` … `mtp9` o `dflash`. Los dos están en
 `tools/idiotsavant/qwen4_looped/` y se corren desde la raíz del repo con
@@ -51,6 +53,9 @@ capas (fila `llave GEMM`: GDN y QSA contra `layer_types` del config, ningún "no
 juntan"; si dice `MAL`, corta). Modo `MODO+gemm_juntas`; se puede sumar a `--hc-sk`.
 La prueba de kernel (segundos, sin modelo) es
 `tests/idiotsavant/test_gemm_juntas_q4.py`.
+
+Las pruebas de kernel de la KV int8 (segundos, sin modelo) son
+`tests/idiotsavant/test_sk47.py` y `tests/idiotsavant/test_sk45.py`.
 
 `pruebas_q4.py MODO --router-sk --fondo` levanta vLLM con `VLLM_Q4_ROUTER_SK=1` (el MoE
 con el router SK-43bf y el experto compartido como experto 256 del mismo Marlin MoE,
@@ -90,6 +95,11 @@ las capturas de `capas_q4` (CPU), `tools/idiotsavant/qwen4_looped/error_ar_moe.p
   colgado, lo baja y avisa.
 - **Batería: 30 s, contados desde que vLLM respondió.** Lo que no entra se corta y el
   pedido en curso se mide con lo que llegó.
+- **Velocidad 10k: 60 s** (`--segundos-largo`), después de la batería.
+- **Si algo falla** (vLLM muere al arrancar, una llave no llega, el servidor se cae a
+  mitad), la última fila es `fallo MAL` con el motivo y la última línea de error de
+  `datos/t/servidor_MODO.log`: `/testspane` la marca ✗ y no se escribe fila en
+  `pruebas.tsv`.
 - **Capa por capa:** 8 min la captura en vLLM, 10 min cada referencia, 5 min la
   comparación.
 
@@ -99,8 +109,18 @@ La batería, en ese orden: coherencia (3 preguntas con respuesta conocida), velo
 (prompt de ~1.500 tokens, prosa y código: pp y tg del stream), consistencia (relee 300
 tokens de la prosa con prefill y cuenta los que no son el argmax por más de 0,5 nats:
 sin especular da ~2 de 100; un decode o una verificación rotos dan varias veces más) y,
-si hay especulación, aceptación por posición. Cada corrida suma una fila a
-`datos/t/pruebas.tsv`; los números que van a PRUEBAS_GPU salen de ahí.
+si hay especulación, aceptación por posición. Después, la velocidad con contexto
+largo: el documento 7 veces y el pedido de prosa (~9.900 tokens, unos 5 trozos de
+2048; el largo se valida contra 9.500 antes de levantar vLLM y si no da, corta). Va
+primero un pedido de calentamiento del mismo largo que no se mide (el primer pedido
+largo después de arrancar sale lento y errático; la fila dice cuánto tardó) y después
+el medido: pp sobre el prompt entero y tg de 256 tokens con ese contexto (fila
+`velocidad 10k`: tokens de prompt y generados con ok/MAL). Va al final para no tocar
+las métricas de especulación ni las filas de siempre. El pp de ~1.500 tokens queda
+por historia pero no sirve para comparar (salió entre 1.693 y 4.771 el 06-12); el
+prefill se compara con `pp_10k`. Cada corrida suma una fila a `datos/t/pruebas.tsv`
+(columnas `pp_10k` y `tg_10k` al final desde el 06-12; las filas anteriores no las
+tienen); los números que van a PRUEBAS_GPU salen de ahí.
 
 ## Cachés
 
