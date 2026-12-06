@@ -306,7 +306,7 @@ def main():
     ap.add_argument("--ref", default="", help=".npz de referencia: KL(ref || esta)")
     ap.add_argument("--greedy", type=int, default=0, help="ver referencia.py")
     a = ap.parse_args()
-    modelo = referencia.Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype)
+    modelo = referencia.modelo_de(a)
     ids, resp = referencia.ventanas(a)
     pasos, extra, etiqueta = preparar(a, modelo)
     print(

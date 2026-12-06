@@ -132,7 +132,7 @@ def main():
     )
     a = ap.parse_args()
     capas = [int(x) for x in a.capas.split(",")]
-    modelo = referencia.Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype)
+    modelo = referencia.modelo_de(a)
     if modelo.cfg.hc_count != 4:
         raise SystemExit(f"hc_count = {modelo.cfg.hc_count}: los candidatos son de 4")
     ids, _ = referencia.ventanas(a)

@@ -310,7 +310,7 @@ def main():
         help="down_proj solo agregado, sin una fila por experto",
     )
     a = ap.parse_args()
-    modelo = referencia.Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype)
+    modelo = referencia.modelo_de(a)
     ids, _ = referencia.ventanas(a)
     pasos, extra, etiqueta = loop.preparar(a, modelo)
     obs = Cresta(modelo.cfg, a.trabajo, not a.sin_expertos)

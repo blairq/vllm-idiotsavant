@@ -131,7 +131,7 @@ def listo(a, i: int) -> bool:
 def calibrar(a, obs=()) -> None:
     trabajo = pathlib.Path(a.trabajo)
     trabajo.mkdir(parents=True, exist_ok=True)
-    modelo = referencia.Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype)
+    modelo = referencia.modelo_de(a)
     ids = calib_de(a)
     pasos, extra, etiqueta = loop.preparar(a, modelo)
     r = receta(a, sim.nucleo_de(pasos))
@@ -145,6 +145,8 @@ def calibrar(a, obs=()) -> None:
         "apartar": a.apartar,
         "hess_pasadas": r.hess_pasadas,
     }
+    if modelo.edicion is not None:
+        plan["edicion"] = modelo.edicion.sha256
     previo = leer_plan(trabajo)
     if previo is not None and previo != plan:
         raise SystemExit(f"{trabajo}/plan.json es de otra calibracion: otro --trabajo")
@@ -196,7 +198,10 @@ def resto_capa(modelo, i: int, cuantizadas) -> dict:
         rel = k[len(base) :]
         if rel in planas or _EXPERTO.fullmatch(rel) or NGRAM in rel:
             continue
-        out[f"{sim.PREF}layers.{i}.{rel}"] = P.get(k).contiguous()
+        t = P.get(k)
+        if modelo.edicion is not None:
+            t = modelo.edicion.aplicar(i, rel, t)
+        out[f"{sim.PREF}layers.{i}.{rel}"] = t.contiguous()
     return out
 
 
@@ -210,7 +215,9 @@ def cuantizar(a) -> None:
     if a.n0 is None:
         raise SystemExit("--n0 es obligatorio (sin valor por defecto: barrerlo)")
     salida.mkdir(parents=True, exist_ok=True)
-    modelo = referencia.Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype)
+    modelo = referencia.modelo_de(a)
+    if plan.get("edicion") != (modelo.edicion and modelo.edicion.sha256):
+        raise SystemExit(f"--edicion distinta de la de calibrar ({plan})")
     r = receta(a, plan["nucleo"])
     if r.hess_pasadas != plan["hess_pasadas"]:
         raise SystemExit(f"--hess-pasadas distinto del de calibrar ({plan})")
@@ -466,7 +473,7 @@ def ensayo(a) -> None:
             fallas.append(nombre)
             print(f"[ensayo] FALLA {nombre}: {type(e).__name__}: {e}", flush=True)
 
-    modelo = referencia.Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype)
+    modelo = referencia.modelo_de(a)
     cfg = modelo.cfg
 
     def c_checkpoint():
@@ -604,6 +611,7 @@ def argumentos() -> argparse.ArgumentParser:
     ap.add_argument("etapa", choices=["calibrar", "cuantizar", "estado", "ensayo"])
     ap.add_argument("--modelo", help="Qwen/Qwen4-35B-A3B (BF16)")
     ap.add_argument("--ple", default="", help="dir con la tabla PLE FP8 oficial")
+    ap.add_argument("--edicion", default="", help=referencia.AYUDA_EDICION)
     ap.add_argument("--calib", help=".npy int [N, L] de calibracion")
     ap.add_argument("--trabajo", required=True, help="Hessianas, marcas, informes")
     ap.add_argument("--salida", default="", help="dir del checkpoint")

@@ -39,6 +39,7 @@ import os
 import pathlib
 import re
 import struct
+import sys
 import time
 
 import numpy as np
@@ -48,6 +49,9 @@ from safetensors import safe_open
 from torch import nn
 from transformers.masking_utils import create_compression_mask
 from transformers.models.qwen4_moe import modeling_qwen4_moe as q4
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from edicion import Edicion  # noqa: E402
 
 _topk_de_transformers = q4.select_topk_indices
 
@@ -346,8 +350,9 @@ def enganchar(modulo: nn.Module, paso: Paso, obs) -> list:
 class Modelo:
     """Un checkpoint Qwen4 en disco: config, pesos perezosos y armado de cada capa."""
 
-    def __init__(self, d, ple=None, dispositivo="cuda", dtype="bf16"):
+    def __init__(self, d, ple=None, dispositivo="cuda", dtype="bf16", edicion=None):
         self.dir, self.dir_ple = str(d), str(ple or d)
+        self.edicion = Edicion(edicion) if edicion else None
         self.dev, self.nombre_dtype = dispositivo, dtype
         self.dtype, self.np_dtype = DTYPES[dtype]
         with open(os.path.join(self.dir, "config.json")) as f:
@@ -360,13 +365,21 @@ class Modelo:
         self._rot = q4.Qwen4MoeTextRotaryEmbedding(self.cfg).to(self.dev)
         self._emb = None
 
-    def _cargar(self, modulo: nn.Module, pref: str, saltar: str = "") -> nn.Module:
+    def _cargar(self, modulo: nn.Module, pref: str, saltar: str, capa: int):
+        """Con --edicion, los pesos de las capas que toca se editan como estan en
+        disco y recien despues pasan al dtype de la corrida."""
+        editar = self.edicion is not None and capa in self.edicion.capas
         sd = {
-            k[len(pref) :]: self.P.get(k, self.dev, self.dtype)
+            k[len(pref) :]: self.P.get(k, self.dev, None if editar else self.dtype)
             for k in self.P.claves(pref)
             if not (saltar and saltar in k)
         }
-        modulo.load_state_dict(_fundir_expertos(sd), assign=True, strict=True)
+        sd = _fundir_expertos(sd)
+        if editar:
+            for k, v in sd.items():
+                if v.is_floating_point():
+                    sd[k] = self.edicion.aplicar(capa, k, v).to(self.dtype)
+        modulo.load_state_dict(sd, assign=True, strict=True)
         return modulo.eval()
 
     def tabla_ple(self, i: int) -> Tabla:
@@ -402,7 +415,7 @@ class Modelo:
                     f"tabla PLE {tabla.filas_total}x{tabla.dim} != {forma}"
                 )
             emb.ngram_embedding = EmbeddingPerezosa(tabla, self.dtype)
-        return self._cargar(capa, f"{self.P.pref}layers.{i}.", ".ngram_embedding.")
+        return self._cargar(capa, f"{self.P.pref}layers.{i}.", ".ngram_embedding.", i)
 
     def final(self) -> Final:
         with torch.device("meta"):
@@ -484,6 +497,8 @@ class Corrida:
             "pasos": [p.nombre for p in self.pasos],
             "conservar": sorted(self.conservar),
         }
+        if modelo.edicion is not None:
+            firma["edicion"] = modelo.edicion.sha256
         self._json = self.dir / "estado.json"
         self.hechos: list[str] = []
         if self._json.exists():
@@ -731,10 +746,23 @@ def leer_tsv(ruta) -> list[dict]:
         return [dict(zip(columnas, x.rstrip("\n").split("\t"))) for x in f]
 
 
+AYUDA_EDICION = "safetensors con una edicion de los pesos (ver edicion.py)"
+
+
+def modelo_de(a) -> Modelo:
+    """El modelo de --modelo, --ple, --edicion, --dispositivo y --dtype."""
+    edicion = getattr(a, "edicion", "") or None
+    modelo = Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype, edicion)
+    if modelo.edicion is not None:
+        print("\n".join(modelo.edicion.resumen()), flush=True)
+    return modelo
+
+
 def argumentos(descripcion: str) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=descripcion)
     ap.add_argument("--modelo", required=True, help="Qwen/Qwen4-35B-A3B (BF16)")
     ap.add_argument("--ple", default="", help="dir con la tabla PLE (el repo FP8)")
+    ap.add_argument("--edicion", default="", help=AYUDA_EDICION)
     ap.add_argument("--ventanas", required=True, help=".npy int [N, L] de tokens")
     ap.add_argument("--trabajo", required=True, help="estados y estado.json")
     ap.add_argument("--dtype", default="bf16", choices=list(DTYPES))
@@ -807,7 +835,7 @@ def main():
         "posicion: cuenta cuantos argmax coinciden",
     )
     a = ap.parse_args()
-    modelo = Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype)
+    modelo = modelo_de(a)
     ids, resp = ventanas(a)
     n = a.capas or modelo.cfg.num_hidden_layers
     print(f"{ids.shape[0]} x {ids.shape[1]} tokens, {n} capas, {a.dispositivo}")

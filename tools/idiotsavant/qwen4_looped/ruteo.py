@@ -138,7 +138,7 @@ def main():
     ap = loop.argumentos(__doc__.splitlines()[0])
     ap.add_argument("--salida", required=True, help="ruteo.tsv")
     a = ap.parse_args()
-    modelo = referencia.Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype)
+    modelo = referencia.modelo_de(a)
     ids, _ = referencia.ventanas(a)
     pasos, extra, etiqueta = loop.preparar(a, modelo)
     obs = Ruteo(modelo.cfg, a.trabajo)

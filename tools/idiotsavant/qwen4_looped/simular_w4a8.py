@@ -1015,7 +1015,7 @@ def main():
     agregar_receta(ap)
     a = ap.parse_args()
     a.greedy = 0
-    modelo = referencia.Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype)
+    modelo = referencia.modelo_de(a)
     ids, resp = referencia.ventanas(a)
     pasos, extra, etiqueta = loop.preparar(a, modelo)
     try:
