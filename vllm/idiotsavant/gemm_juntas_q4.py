@@ -27,7 +27,9 @@ En grafo CUDA con 1 fila (RTX 3090, test_tiempos_una_fila): GDN 12,5 + 14,5 = 27
 separados contra 12,8 juntos; QSA 10,4 + 9,2 = 20,2 contra 11,1. El ancho se redondea
 a multiplo de 128 con columnas de peso y escala cero (GDN: 6208 -> 6272): con 6208
 el GEMM juntado tardaba 13,2 us. La lineal chica queda cargada como estaba (65 KB y
-640 KB por capa) y no se llama.
+640 KB por capa) y no se llama. El GDN lee la salida juntada en su propia subclase,
+vllm/models/qwen4_exp/nvidia/gdn_juntas.py: el archivo del GDN que usa la 27B no se
+toca.
 
 Solo para lineales Marlin WNA16 simetricas, sin act-order, sin bias y sin relleno de
 K ni de N en la grande; si algo no da, la capa sigue por el camino de siempre y queda
@@ -132,13 +134,20 @@ def juntar_modelo(modelo: nn.Module) -> None:
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
     )
+    from vllm.models.qwen4_exp.nvidia.gdn_juntas import Qwen4GDNJuntas
     from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
 
     gdn = qsa = 0
     for m in modelo.modules():
-        if isinstance(m, QwenGatedDeltaNetAttention) and m.in_proj_ba is not None:
-            if m.gqa_interleaved_layout or m.disable_tp_for_ba_proj:
-                log.warning("[PLAN 4.3] GEMM juntas: GDN con in_proj_ba no local")
+        if isinstance(m, QwenGatedDeltaNetAttention):
+            # Solo la subclase del Qwen4 sabe leer la salida juntada.
+            if (
+                not isinstance(m, Qwen4GDNJuntas)
+                or m.in_proj_ba is None
+                or m.gqa_interleaved_layout
+                or m.disable_tp_for_ba_proj
+            ):
+                log.warning("[PLAN 4.3] GEMM juntas: no se juntan (GDN %s)", m.prefix)
                 continue
             r = juntar(m.in_proj_qkvz, m.in_proj_ba)
             if r is not None:

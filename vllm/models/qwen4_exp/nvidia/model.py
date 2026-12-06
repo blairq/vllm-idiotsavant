@@ -211,7 +211,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
 
         if layer_type == "linear_attention":
-            self.linear_attn = QwenGatedDeltaNetAttention(
+            # [PLAN 4.3 qwen4] Con VLLM_Q4_GEMM_JUNTAS=1, la subclase que lee
+            # in_proj_ba dentro del Marlin de in_proj_qkvz (gdn_juntas.py).
+            from vllm import envs
+
+            gdn_cls = QwenGatedDeltaNetAttention
+            if envs.VLLM_Q4_GEMM_JUNTAS:
+                from .gdn_juntas import Qwen4GDNJuntas
+
+                gdn_cls = Qwen4GDNJuntas
+            self.linear_attn = gdn_cls(
                 config,
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
