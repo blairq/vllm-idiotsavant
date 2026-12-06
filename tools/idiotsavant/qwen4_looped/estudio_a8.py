@@ -681,7 +681,7 @@ def todo(panel) -> None:
     panel.prueba = f"terminado: {SALIDA}"
 
 
-def extra() -> None:
+def extra(panel) -> None:
     """Sobre las capturas ya hechas (cap_cXX.pt), sin recalcular capas: H por placa
     en o_proj/out_proj, cresta real de K y V y una escala de V de sk44 mas fina."""
     import cuant
@@ -697,7 +697,12 @@ def extra() -> None:
                           rotado(q_token, b, 2048, sg)], -1)
 
     for i in CAPAS:
-        cap = torch.load(SALIDA / f"cap_c{i:02d}.pt", weights_only=False)
+        ruta = SALIDA / f"cap_c{i:02d}.pt"
+        if not ruta.exists():
+            raise SystemExit(f"falta {ruta}: correr antes estudio_a8.py todo")
+        panel.etapa(f"extra capa {i}", 5 * 60)
+        n0 = len(filas)
+        cap = torch.load(ruta, weights_only=False)
         lineal = cap["tipo"] == "linear_attention"
         fam, nom = (("out_proj", "linear_attn.out_proj") if lineal
                     else ("o_proj", "self_attn.o_proj"))
@@ -741,10 +746,11 @@ def extra() -> None:
         o1 = _atencion(q, k, (v / sv_).round().clamp(-127, 127) * sv_, vis)[2]
         filas.append({"capa": i, "que": "P.V con V th, escala exacta",
                       "valor": f"err {float((o1 - o0).norm() / o0.norm()):.3e}"})
-        print(f"extra c{i} listo", flush=True)
-    escribir(SALIDA / "extra.tsv", filas)
-    for f in filas:
-        print(f"c{f['capa']}\t{f['que']}\t{f['valor']}")
+        for f in filas[n0:]:
+            ok = "nan" not in f["valor"] and "inf" not in f["valor"]
+            panel.anotar(f"{'ok' if ok else 'MAL'} c{i} {f['que']}: {f['valor']}")
+        escribir(SALIDA / "extra.tsv", filas)
+    panel.prueba = f"terminado: {SALIDA / 'extra.tsv'}"
 
 
 def main() -> None:
@@ -753,9 +759,16 @@ def main() -> None:
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
     a = ap.parse_args()
     if a.que == "extra":
-        os.environ["CUDA_VISIBLE_DEVICES"] = "1"
+        from panel_q4 import Panel, al_fondo
+
+        os.environ["CUDA_VISIBLE_DEVICES"] = "1"  # la placa 0 es de otros trabajos
+        al_fondo(SALIDA / "extra.log")
         torch.set_num_threads(max(1, (os.cpu_count() or 2) - 2))
-        extra()
+        panel = Panel("estudio_a8_extra", SALIDA / "extra.log")
+        try:
+            extra(panel)
+        finally:
+            panel.cerrar()
         return
     from panel_q4 import Panel, al_fondo
 
