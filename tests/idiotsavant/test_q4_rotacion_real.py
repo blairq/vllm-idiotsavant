@@ -83,8 +83,8 @@ ESPERADO = {
     "mlp.shared_expert_gate": (2048, True),
     "self_attn.o_proj": (2048, True),
     "linear_attn.out_proj": (2048, True),
-    "mlp.experts.down_proj": (512, False),
-    "mlp.shared_expert.down_proj": (512, False),
+    "mlp.experts.down_proj": (256, False),
+    "mlp.shared_expert.down_proj": (256, False),
     "attn_hyper_connection.input_mix_weight_down": (8192, True),
     "attn_hyper_connection.block_inject_weight": (8192, True),
     "attn_hyper_connection.input_mix_weight_up": (256, True),
@@ -209,9 +209,10 @@ def test_kv_rotada_vuelve_a_su_base():
 
 
 def test_aviso_de_down_con_tp2(real):
-    """La H512 de down_proj cruza placas con la MoE partida por TP=2; con
-    --bloque-down 256 o TP=1, no."""
+    """La receta (H256) cabe en la placa con TP=2; la H512 de cuant.rotacion_de
+    cruza placas con la MoE partida, salvo con TP=1."""
     cfg, _, _ = real
-    assert "cruza placas" in sim.aviso_tp(sim.Receta(n0=64.0), cfg)
-    assert sim.aviso_tp(sim.Receta(n0=64.0, bloque_down=256), cfg) == ""
-    assert sim.aviso_tp(sim.Receta(n0=64.0, tp=1), cfg) == ""
+    assert sim.Receta(n0=64.0).bloque_down == 256
+    assert sim.aviso_tp(sim.Receta(n0=64.0), cfg) == ""
+    assert "cruza placas" in sim.aviso_tp(sim.Receta(n0=64.0, bloque_down=512), cfg)
+    assert sim.aviso_tp(sim.Receta(n0=64.0, bloque_down=512, tp=1), cfg) == ""

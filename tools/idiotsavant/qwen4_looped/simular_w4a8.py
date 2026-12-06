@@ -143,6 +143,11 @@ ATENCION = "sim_w4a8"
 VERSION = 2
 FILA = ("o_proj", "out_proj", "down_proj", "down_proj_comp")
 TROZO_ATENCION = 512
+# down_proj: H256, no la H512 de cuant.rotacion_de. Con TP=2 la MoE parte la
+# intermedia (512) entre las placas y cada una ve 256 (ver `aviso_tp`); decision del
+# duenio del 2026-12-06. ESTUDIO_A8 (lineales.tsv): H256 da 0,08-0,12 dB menos de
+# SQNR que H512 en la entrada de down_proj.
+BLOQUE_DOWN = 256
 
 
 @dataclasses.dataclass(frozen=True)
@@ -164,7 +169,7 @@ class Receta:
     damp: float = cuant.DAMP
     rot_fila: str = "placa"
     tp: int = 2
-    bloque_down: int = cuant.BLOQUE_DOWN
+    bloque_down: int = BLOQUE_DOWN
     kv_rot: str = "kv"
     hc_rot: bool = True
     router_rot: bool = True
@@ -244,8 +249,9 @@ def rotaciones_receta(r: Receta, cfg) -> dict[str, tuple]:
       (entrada / tp; 4096 / 2 = 2048 en el 35B) con los signos de ese ancho
       repetidos en cada placa, como `por_placa` de estudio_a8.py. Con "cabeza",
       la de `cuant.rotacion_de` (256 y 128, sin signos).
-    - down_proj (expertos y compartido): Hadamard de --bloque-down, sin signos, como
-      `cuant.rotacion_de` (512); con una intermedia menor (pruebas), la intermedia.
+    - down_proj (expertos y compartido): Hadamard de --bloque-down (256: cabe en
+      la placa con TP=2), sin signos; con una intermedia menor (pruebas), la
+      intermedia.
     - HC (solo si va en int8 y --hc-rot): xn con la H de su ancho entero (hc_count
       * hidden, 8192) y up con la de hc_lowrank (256), las dos con signos.
     """
@@ -1311,7 +1317,7 @@ def agregar_receta(ap) -> None:
     ap.add_argument("--lote-expertos", type=int, default=16)
     ap.add_argument("--rot-fila", default="placa", choices=["placa", "cabeza"])
     ap.add_argument("--tp", type=int, default=2, help="placas al servir")
-    ap.add_argument("--bloque-down", type=int, default=cuant.BLOQUE_DOWN)
+    ap.add_argument("--bloque-down", type=int, default=BLOQUE_DOWN)
     ap.add_argument("--kv-rot", default="kv", choices=["no", "k", "kv"])
     ap.add_argument("--hc-rot", default="si", choices=["si", "no"])
     ap.add_argument("--router-rot", default="si", choices=["si", "no"])
