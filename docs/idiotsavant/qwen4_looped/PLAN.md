@@ -60,6 +60,14 @@ Una sola forma de probar el modelo servido, con dos herramientas:
   a que responda y corre la batería; al terminar lo baja (`--dejar-arriba` lo deja,
   `--ya-arriba` usa uno que ya está).
 
+Mientras corre muestra tres líneas que se van redibujando: arriba el estado (tiempo
+total, fase, tope de la fase y cuánto queda), después lo último que escribió vLLM al
+arrancar y abajo la prueba en curso con la cola del texto que va generando. Los
+resultados quedan escritos arriba del panel. Fuera de una terminal imprime el estado cada
+15 s. Se corre solo, sin `timeout` ni tuberías alrededor:
+
+    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py base
+
 Tiempos:
 
 - **Arranque: tope de 5 min.** El script mira `/health`; si vLLM muere al cargar,
@@ -78,7 +86,8 @@ si hay especulación, aceptación por posición. Cada corrida suma una fila a
 Cachés: torch.compile y los grafos de vLLM (`~/.cache/vllm`), los kernels Triton
 (`~/.triton/cache`) y el JIT de FlashInfer (`~/.cache/flashinfer`) quedan en el disco
 entre arranques; el guion los fija. Con la misma config y el mismo código, el segundo
-arranque no recompila. Cambiar un archivo que entra en el grafo compilado (modelo,
+arranque no recompila; si el código cambió, el registro dice "Source code has changed"
+y recompila una vez (~20 s). Cambiar un archivo que entra en el grafo compilado (modelo,
 capas) invalida solo esa compilación. Si un día se sirve en contenedor, se montan esos
 mismos directorios.
 

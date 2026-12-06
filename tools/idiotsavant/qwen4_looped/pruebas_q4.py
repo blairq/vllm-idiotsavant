@@ -25,8 +25,11 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import signal
 import subprocess
+import sys
+import threading
 import time
 import urllib.request
 
@@ -184,9 +187,88 @@ def compila(texto: str) -> bool | None:
         return False
 
 
+def mmss(seg: float) -> str:
+    seg = int(max(0, seg))
+    return f"{seg // 60}:{seg % 60:02d}"
+
+
+class Panel:
+    """Tres lineas que se redibujan: estado general, arranque de vLLM y bateria.
+
+    Fuera de una terminal (redirigido, o corrido por un agente) no redibuja: imprime el
+    estado cada 15 s y los resultados a medida que salen.
+    """
+
+    def __init__(self, modo: str) -> None:
+        self.modo = modo
+        self.tty = sys.stdout.isatty()
+        self.t0 = self.fase_t0 = time.time()
+        self.fase, self.tope = "preparando", None
+        self.vllm = "-"
+        self.prueba = "-"
+        self._dibujado = False
+        self._ultimo_plano = 0.0
+        self._lock = threading.Lock()
+        self._fin = threading.Event()
+        threading.Thread(target=self._latir, daemon=True).start()
+
+    def _latir(self) -> None:
+        while not self._fin.wait(0.5):
+            self.dibujar()
+
+    def etapa(self, fase: str, tope: float | None) -> None:
+        with self._lock:
+            self.fase, self.fase_t0, self.tope = fase, time.time(), tope
+        self.dibujar(forzar=True)
+
+    def estado(self) -> str:
+        ahora = time.time()
+        e = ahora - self.fase_t0
+        linea = f"[{self.modo}] total {mmss(ahora - self.t0)} | {self.fase} {mmss(e)}"
+        if self.tope:
+            linea += f" | tope {mmss(self.tope)}, quedan {mmss(self.tope - e)}"
+        return linea
+
+    def dibujar(self, forzar: bool = False) -> None:
+        with self._lock:
+            if self.tty:
+                ancho = shutil.get_terminal_size().columns - 1
+                lineas = [self.estado(), "vLLM   " + self.vllm, "prueba " + self.prueba]
+                salida = "\x1b[3F" if self._dibujado else ""
+                salida += "".join("\x1b[2K" + x[:ancho] + "\n" for x in lineas)
+                sys.stdout.write(salida)
+                sys.stdout.flush()
+                self._dibujado = True
+            elif forzar or time.time() - self._ultimo_plano >= 15:
+                detalle = self.vllm if self.prueba == "-" else self.prueba
+                print(f"{self.estado()} | {detalle[:100]}", flush=True)
+                self._ultimo_plano = time.time()
+
+    def anotar(self, mensaje: str) -> None:
+        """Resultado que queda escrito arriba del panel."""
+        with self._lock:
+            if self.tty and self._dibujado:
+                sys.stdout.write("\x1b[3F\x1b[J")
+                self._dibujado = False
+            print(mensaje, flush=True)
+        if self.tty:
+            self.dibujar()
+
+    def cerrar(self) -> None:
+        self._fin.set()
+        with self._lock:
+            self.fase, self.fase_t0, self.tope = "fin", time.time(), None
+        self.dibujar(forzar=True)
+
+
+def plano(texto: str) -> str:
+    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", texto).split())
+
+
 class Servidor:
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, panel: Panel) -> None:
         self.url = url.rstrip("/")
+        self.panel = panel
 
     def _post(self, ruta: str, cuerpo: dict, timeout: float, stream: bool = False):
         pedido = urllib.request.Request(
@@ -215,7 +297,7 @@ class Servidor:
                 out.setdefault(m.group(1), []).append(float(m.group(3)))
         return out
 
-    def generar(self, ids: list[int], max_tokens: int, limite: float) -> dict:
+    def generar(self, nombre: str, ids: list[int], max_tokens: int, limite: float):
         """Greedy por stream; corta al llegar a ``limite`` (reloj perf_counter)."""
         cuerpo = {
             "model": "q4",
@@ -228,6 +310,7 @@ class Servidor:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        self.panel.prueba = f"{nombre}: prefill de {len(ids)} tokens"
         t0 = time.perf_counter()
         primero = ultimo = None
         texto: list[str] = []
@@ -250,6 +333,8 @@ class Servidor:
                         ultimo = ahora
                         texto.append(c.get("text") or "")
                         gen.extend(nuevos)
+                        cola = plano("".join(texto[-40:]))[-120:]
+                        self.panel.prueba = f"{nombre}: {len(gen)} tokens | {cola}"
         n = len(gen)
         return {
             "texto": "".join(texto),
@@ -262,6 +347,7 @@ class Servidor:
         }
 
     def no_argmax(self, prompt: list[int], gen: list[int], limite: float) -> int:
+        self.panel.prueba = f"consistencia: releyendo {len(gen)} tokens con prefill"
         r = self._post(
             "/v1/completions",
             {
@@ -282,26 +368,53 @@ class Servidor:
         return malos
 
 
+def ultima_linea(log: pathlib.Path) -> str:
+    try:
+        with log.open("rb") as f:
+            f.seek(max(0, log.stat().st_size - 8192))
+            lineas = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return ""
+    for linea in reversed(lineas):
+        linea = plano(linea)
+        if linea:
+            return linea.split("] ", 1)[-1] if "] " in linea else linea
+    return ""
+
+
 def levantar(modo: str, log: pathlib.Path, s: Servidor, tope: float):
-    """Arranca servir_q4.sh y espera /health; falla si muere o tarda mas de ``tope``."""
+    """Arranca servir_q4.sh y espera /health; corta si muere o tarda mas de ``tope``."""
     guion = pathlib.Path(__file__).with_name("servir_q4.sh")
-    f = log.open("w")
-    proc = subprocess.Popen([str(guion), modo], stdout=f, stderr=subprocess.STDOUT,
-                            start_new_session=True)
+    s.panel.etapa("arrancando vLLM", tope)
+    proc = subprocess.Popen(
+        [str(guion), modo],
+        stdout=log.open("w"),
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
     t0 = time.time()
-    while not s.arriba():
-        if proc.poll() is not None:
-            cola = log.read_text().splitlines()[-25:]
-            raise SystemExit("vLLM murio al arrancar:\n" + "\n".join(cola))
-        if time.time() - t0 > tope:
-            bajar(proc)
-            raise SystemExit(f"vLLM no levanto en {tope:.0f} s (colgado): ver {log}")
-        time.sleep(2)
-    print(f"vLLM arriba en {time.time() - t0:.0f} s ({modo}, registro {log})")
+    try:
+        while not s.arriba():
+            s.panel.vllm = ultima_linea(log)
+            if proc.poll() is not None:
+                cola = log.read_text(errors="replace").splitlines()[-25:]
+                raise SystemExit("vLLM murio al arrancar:\n" + "\n".join(cola))
+            if time.time() - t0 > tope:
+                raise SystemExit(
+                    f"vLLM no levanto en {mmss(tope)} (colgado): ver {log}"
+                )
+            time.sleep(1)
+    except BaseException:
+        bajar(proc)
+        raise
+    s.panel.vllm = f"arriba en {time.time() - t0:.0f} s (registro {log})"
+    s.panel.anotar(f"vLLM arriba en {time.time() - t0:.0f} s ({modo})")
     return proc
 
 
 def bajar(proc) -> None:
+    if proc.poll() is not None:
+        return
     os.killpg(proc.pid, signal.SIGTERM)
     try:
         proc.wait(60)
@@ -310,35 +423,36 @@ def bajar(proc) -> None:
 
 
 def bateria(s: Servidor, tk, a, fila: dict) -> None:
+    p = s.panel
+    p.etapa("bateria", a.segundos)
     limite = time.perf_counter() + a.segundos
     antes = s.metricas()
     bien = 0
-    for pregunta, patron in COHERENCIA:
-        r = s.generar(prompt_ids(tk, pregunta), 400, limite)
+    for k, (pregunta, patron) in enumerate(COHERENCIA, 1):
+        r = s.generar(f"coherencia {k}/3", prompt_ids(tk, pregunta), 400, limite)
         resp = r["texto"].split("</think>")[-1]
         ok = compila(resp) if patron is None else bool(re.search(patron, resp))
         bien += bool(ok)
-        print(f"coherencia  {'ok ' if ok else 'MAL'} {pregunta[:40]!r} "
-              f"-> {resp.strip()[:60]!r}")
+        p.anotar(f"coherencia   {'ok ' if ok else 'MAL'} {pregunta[:40]!r} "
+                 f"-> {plano(resp)[:60]!r}")
     fila["coherencia"] = f"{bien}/{len(COHERENCIA)}"
 
     for tipo, pedido in PEDIDOS.items():
         ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + pedido)
-        r = s.generar(ids, a.max_tokens, limite)
+        r = s.generar(f"velocidad {tipo}", ids, a.max_tokens, limite)
         if r["pp"] is None:
-            print(f"velocidad   {tipo}: sin tiempo")
+            p.anotar(f"velocidad    {tipo}: sin tiempo")
             continue
         fila[f"pp_{tipo}"] = round(r["pp"])
         fila[f"tg_{tipo}"] = round(r["tg"], 1) if r["tg"] else ""
-        print(f"velocidad   {tipo:6s} prompt {r['prompt']}  pp {r['pp']:7.0f} tok/s  "
-              f"gen {r['generados']}{' (cortado)' if r['cortado'] else ''}  "
-              f"tg {r['tg'] or 0:6.1f} tok/s")
+        p.anotar(f"velocidad    {tipo:6s} prompt {r['prompt']}  pp {r['pp']:6.0f} tok/s"
+                 f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}"
+                 f"  tg {r['tg'] or 0:6.1f} tok/s")
         if tipo == "prosa" and r["ids"]:
             gen = r["ids"][:300]
-            fila["no_argmax_300"] = s.no_argmax(ids, gen, limite + 10)
-            malos = fila["no_argmax_300"]
-            print(f"consistencia prosa: {malos} de {len(gen)} tokens no "
-                  "son el argmax por > 0,5 nats")
+            malos = fila["no_argmax_300"] = s.no_argmax(ids, gen, limite + 10)
+            p.anotar(f"consistencia {malos} de {len(gen)} tokens no son el argmax "
+                     "por > 0,5 nats")
 
     despues = s.metricas()
     if despues.get("vllm:spec_decode_num_drafts"):
@@ -350,8 +464,9 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
         fila["tokens_por_paso"] = round(
             1 + d["vllm:spec_decode_num_accepted_tokens"][0] / borradores, 2
         )
-        print(f"especulacion aceptacion por posicion {fila['aceptacion_pos']}  "
-              f"tokens por paso {fila['tokens_por_paso']}")
+        p.anotar(f"especulacion aceptacion por posicion {fila['aceptacion_pos']}  "
+                 f"tokens por paso {fila['tokens_por_paso']}")
+    p.prueba = "terminada"
 
 
 def main() -> None:
@@ -366,25 +481,31 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=1200)
     a = ap.parse_args()
 
+    panel = Panel(a.modo)
+    panel.etapa("cargando el tokenizer", None)
     from transformers import AutoTokenizer
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
     (datos / "t").mkdir(exist_ok=True)
     tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
-    s = Servidor(a.url)
+    s = Servidor(a.url, panel)
     proc = None
-    if not a.ya_arriba:
-        if s.arriba():
-            raise SystemExit(f"ya hay un servidor en {a.url}: --ya-arriba o bajarlo")
-        proc = levantar(a.modo, datos / "t" / f"servidor_{a.modo}.log", s, a.carga)
     fila = {"fecha": time.strftime("%F %T"), "modo": a.modo}
-    t0 = time.time()
     try:
+        if a.ya_arriba:
+            panel.vllm = f"ya arriba en {a.url}"
+        else:
+            if s.arriba():
+                raise SystemExit(
+                    f"ya hay un servidor en {a.url}: --ya-arriba o bajarlo"
+                )
+            proc = levantar(a.modo, datos / "t" / f"servidor_{a.modo}.log", s, a.carga)
         bateria(s, tk, a, fila)
     finally:
-        print(f"bateria {time.time() - t0:.0f} s")
         if proc is not None and not a.dejar_arriba:
+            panel.etapa("bajando vLLM", 60)
             bajar(proc)
+        panel.cerrar()
 
     registro = datos / "t" / "pruebas.tsv"
     columnas = ["fecha", "modo", "coherencia", "pp_prosa", "tg_prosa", "pp_codigo",
@@ -394,6 +515,7 @@ def main() -> None:
         if nuevo:
             f.write("\t".join(columnas) + "\n")
         f.write("\t".join(str(fila.get(c, "")) for c in columnas) + "\n")
+    print(f"fila agregada a {registro}")
 
 
 if __name__ == "__main__":

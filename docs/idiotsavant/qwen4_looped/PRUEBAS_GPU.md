@@ -411,3 +411,15 @@ lenta que sin especular (127 contra ~141). Los 17 de 300 que no son el argmax so
 lo visto sin especular (~2 de 100, medido con otro prompt): no está comparado en igualdad
 de condiciones. El pp del primer pedido largo (150) es bajo en todas las corridas; no se
 investigó. Sigue: el tap (G4) y una corrida `base` con la misma batería como referencia.
+
+Referencia sin especular con la misma batería (`pruebas_q4.py base`, arranque 132 s con
+una recompilación por código cambiado):
+
+| Modo | Coherencia | pp prosa | tg prosa | pp código | tg código | No argmax (de 300) |
+| --- | --- | --- | --- | --- | --- | --- |
+| base | 3/3 | 1.693 | 142,0 | 4.771 | 141,8 | 7 |
+| dflash | 3/3 | 150 | 127,1 | 1.669 | 168,9 | 17 |
+
+DFlash2 con el tap "media" gana en código (+19 %) y pierde en prosa (−10 %); el doble de
+tokens fuera del argmax sugiere que la verificación no es exacta. El pp de los primeros
+pedidos largos es bajo en las dos (el de ~6.300 de antes salía de la tercera corrida).
