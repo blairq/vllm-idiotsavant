@@ -101,8 +101,10 @@ sus ids sirven para una primera pasada (`--desde-npy`), pero la plantilla es otr
 
 - [ ] **2.1 `cuantizar_q4.py`** (hija de `idiotsavant.py`: `calibrar` / `cuantizar` en
   paralelo, reanudable, `estado`, `ensayo`). Las Hessianas se borran al cuantizar la capa.
-- [ ] **2.2 Formato**: compressed-tensors pack-quantized como el 27B. Expertos con los
-  nombres que espera `CompressedTensorsW4A8Int8MoEMethod` / `CompressedTensorsWNA16MoEMethod`.
+- [ ] **2.2 Formato**: compressed-tensors pack-quantized como el 27B. Expertos de a uno
+  (9 tensores por experto), con los nombres que espera `CompressedTensorsWNA16MoEMethod`
+  (Marlin con `VLLM_MARLIN_INPUT_DTYPE=int8`); el método `W4A8Int8MoE` es solo de CPU
+  (ANALISIS §15.3). `cuant.tensores_expertos` ya los escribe así.
 - [ ] **2.3 `config.json`** propio: `model_type: qwen4_exp`, arquitectura registrada en
   este árbol, y bloque de rotación nuevo (`modo: entrada`, semilla, `had_entrada`,
   `bloque_down: 512`) leído por `vllm/idiotsavant/opciones.py`.
@@ -295,8 +297,9 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
 - [ ] Referencia torch capa por capa con loop (0.2), verificada contra el modelo de
   transformers y los módulos del plugin en un config chico con pesos al azar.
 - [ ] `medir_cresta.py` (0.4) y conteo de ruteo (0.5), probados sobre ese config chico.
-- [ ] Simulador W4A8 (1.1): cuantización simulada, GPTQ con Hessianas por experto,
-  rotaciones horneadas con chequeo de exactitud, empaquetado del checkpoint.
+- [x] Biblioteca de cuantización (`cuant.py`): GPTQ, Hessianas por experto, rotaciones,
+  int8 simulado, escalas de Marlin, empaquetado del checkpoint. Probada con sintéticos.
+- [ ] Simulador W4A8 (1.1) y `cuantizar_q4.py` (2.1) sobre la referencia y `cuant.py`.
 - [x] `sk44_qsa_decode`: emulación entera (`sk44_emu.py`), fuente con contrato 0 en PTX
   y SASS, y el fuente corrido en CPU con un emulador de warp (`test_sk44_emu.py`). En la
   placa falta todo: `test_sk44.py` (bit a bit contra la emulación, 50 lanzamientos

@@ -54,7 +54,9 @@ def int8_por_token(x):
 
 def main():
     g = np.random.default_rng(SEMILLA)
-    R = hadamard(HS) * g.choice([-1.0, 1.0], HS)
+    # Signos ANTES de la Hadamard (R^T x = H^T (s * x)), como rot_qk.py y sk_fwht.cu:
+    # despues de la transformada no cambian la cresta.
+    R = g.choice([-1.0, 1.0], HS)[:, None] * hadamard(HS)
     w = 0.3 * g.standard_normal((HC, HS))
     bajar = g.standard_normal((RANGO, HC * HS)) / np.sqrt(HC * HS)
     subir = g.standard_normal((HC * HS, RANGO))

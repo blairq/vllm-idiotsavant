@@ -12,6 +12,7 @@ No levantan vLLM: arman una capa sintética con las formas del modelo (`atencion
 | `tools/idiotsavant/ptx_sin_fp.py` | instrucciones de punto flotante de cada entrada en el PTX y en el SASS (y divisiones enteras, que `ptxas` resuelve en punto flotante), contra los contratos `// PTX-FP` y `// SASS-FP` del fuente (sin GPU) | todos |
 | `test_ptx_sin_fp.py` | el auditor ve las flotantes predicadas, en asm en línea y en funciones llamadas, las divisiones enteras y los opcodes flotantes del SASS (sin GPU ni nvcc) | `ptx_sin_fp.py` |
 | `test_q4_calibracion.py` | la calibración de Qwen4 corta en un turno del asistente, se queda con la cola y aparta la evaluación (sin GPU ni tokenizer) | `qwen4_looped/calibracion_q4.py` |
+| `test_q4_cuant.py` | biblioteca de cuantización de Qwen4: GPTQ y empaquetado iguales a los del 27B, Hessianas por experto, rotación igual a `sk42`, int8, escalas de Marlin, nombres del cargador del MoE (sin GPU) | `qwen4_looped/cuant.py` |
 | `test_q4_vllm_vs_hf.py` | el modelo de texto de Qwen4 del fork contra `Qwen4MoeForCausalLM` de transformers en CPU, capa por capa, con los kernels sustituidos por torch (necesita el entorno CPU del fork) | `vllm/models/qwen4_exp/` |
 | `test_q4_taps.py` | interfaz EAGLE3 de Qwen4: cada candidato de tap contra la misma cantidad calculada con transformers, ids y orden | `[PN179]`, `tap_hc` |
 | `test_sk40_emu.py`, `test_sk41_emu.py`, `test_sk42_emu.py` | emulaciones de los kernels de la HC contra los módulos de transformers y contra float64 (sin GPU) | `qwen4_looped/sk4{0,1,2}_emu.py` |

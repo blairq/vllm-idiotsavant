@@ -230,7 +230,9 @@ Diseño:
 - El residuo (4 streams) queda **sin rotar** en punto flotante.
 - El kernel que lee el residuo calcula `entrada`, aplica `R^T` (Hadamard por bloques con
   signos, FWHT de 2048 en registros) y cuantiza a int8 por token. La lineal lleva `W·R`
-  horneado. Es exacto y cuesta una FWHT por subcapa, no bytes.
+  horneado. Es exacto y cuesta una FWHT por subcapa, no bytes. Los signos van **antes**
+  de la Hadamard (`R^T x = H(s∘x)`, con `R = diag(s)·H`), como en el 27B: puestos
+  después no cambian la cresta (§15.3).
 - Entrada de `out_proj` / `o_proj`: Hadamard por cabeza, igual que hoy (`had_salidas.py`).
 - Entrada de `down_proj` de cada experto: H512, igual que hoy (`rot_down.py`).
 - Para GPTQ no hace falta recalibrar por la rotación: `H' = R^T H R`.
@@ -867,10 +869,47 @@ emulaciones y tests. Compilan, sin derrame, y pasan el auditor con `--estricto`.
 - La compuerta del experto compartido (§11.3, "por verificar") es un noveno término con
   peso `sigmoid(gate)`: así lo hacen `sk40_hc_norma` y la ranura 8 de `sk43_router`.
 - La escala estática con int8 directo (§11.2) no está hecha: `sk41` escribe fp16.
-- **A decidir, convención de signos de la rotación.** §7 y `verificar_rotacion.py` ponen
-  los signos después de la transformada (`R = H·diag(s)`, el kernel aplica `Rᵀ`). Los
-  kernels del fork (`rot_qk.py`, `sk_fwht.cu`) y `sk42` los ponen antes: calculan
-  `H(s∘x)`. Las dos sirven si el horneado de pesos usa la misma; hay que fijar una antes
-  de cuantizar.
+- **Signos de la rotación: van antes de la Hadamard.** §7 y `verificar_rotacion.py` los
+  tenían después de la transformada. Los kernels del fork (`rot_qk.py`, `sk_fwht.cu`),
+  `sk42` y `cuant.py` calculan `H(s∘x)`. No es solo convención: ver §15.3. Corregido en
+  §7 y en `verificar_rotacion.py`.
 - Sin medir: tiempos, el residuo en fp16 (sk40 no satura: es el riesgo de G0b) y FTZ
   (un intermedio fp32 subnormal va a 0 en la placa).
+
+### 15.3 Biblioteca de cuantización (§7, §9; plan 1.1, 1.2 y 2.2)
+
+`tools/idiotsavant/qwen4_looped/cuant.py`: GPTQ, RTN, Hessianas por experto con
+encogimiento, rotaciones, int8 por token y estático, KV int8, escalas W4A8 de Marlin,
+empaquetado compressed-tensors y errores locales. Probada sobre tensores sintéticos
+(41 tests); `gptq`, `empaquetar` y el int8 por token dan los mismos bits que una copia
+literal de las funciones de `genesis-vllm-patches`. No corrió con pesos reales ni en GPU.
+
+- **Los signos después de la Hadamard no sirven.** No cambian ni la cresta ni el error
+  int8: con una entrada de todos unos la cresta es 45,25 sin signos previos y 3,67 con
+  `signos(2048)`. La rotación de la biblioteca reproduce `sk42_had_q8` sin diferencias en
+  1.048.576 valores. El kernel tiene que recibir `cuant.signos(2048)` (semilla 20260924,
+  generador de torch en CPU; son las primeras 2048 entradas de los `signos(5120)` del
+  27B).
+- **Plan 2.2 nombraba mal el método del MoE.** `CompressedTensorsW4A8Int8MoEMethod` es
+  solo para CPU. En GPU el camino es `CompressedTensorsWNA16MoEMethod` con Marlin y
+  `VLLM_MARLIN_INPUT_DTYPE=int8`.
+- **Los expertos cuantizados van de a uno.** El tensor 3D `experts.gate_up_proj` no puede
+  llevar pesos empaquetados: son 9 tensores por experto (`gate_proj`, `up_proj` y
+  `down_proj`, cada uno con `weight_packed`, `weight_scale` y `weight_shape`), 2.304 por
+  capa y 92.160 en total. Los nombres que escribe la biblioteca resuelven contra el mapa
+  del cargador del fork (extraído del fuente); el cargador real no se corrió.
+- **Escalas de Marlin W4A8**: las normaliza a int16 con un solo máximo por tensor, y en
+  el MoE el tensor son los 256 expertos de la capa juntos. Una escala por debajo de
+  máx/8192 queda en 0 y una en máx/3000 se desvía más de 20 %. `escalas_w4a8` lo simula;
+  falta medirlo con escalas reales (entra en el plan 1.1).
+- **Encogimiento de las Hessianas (§9)**: ayuda cuando el experto vio pocos tokens y se
+  parece a la capa (error 0,69 a 0,76 del crudo con 32 tokens y `n0` = 64), y empeora un
+  poco cuando el experto tiene direcciones propias y suficientes tokens. Un experto con
+  cero tokens sin encogimiento queda en cero. `n0` no tiene valor por defecto: sale del
+  barrido de 1.2.
+- **Piso de la escala**: un grupo de 128 columnas muerto da escala 0 en fp16 con el
+  cuantizador del 27B y después 0/0. La biblioteca pone un piso de 2⁻²⁴; es la única
+  diferencia con el del 27B y solo cambia esos grupos.
+- **Costo de GPTQ (§9, 3 a 6 horas)**: parece pesimista. En esta CPU de 4 núcleos, con
+  datos sintéticos, son 0,3 s por matriz [1024, 2048] y 0,1 s por [2048, 512]. Sin medir
+  en GPU.
