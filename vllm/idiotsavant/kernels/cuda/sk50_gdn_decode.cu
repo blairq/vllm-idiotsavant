@@ -90,7 +90,9 @@
 // instrucciones aproximadas ni division. Asi el kernel es igual bit a bit a sk50_emu.py en todo MENOS
 // en lo que sale de una mma: el orden y el redondeo de la suma dentro de una HMMA no estan
 // especificados (la emulacion la modela como suma exacta redondeada una vez), y U y la Gram entran en
-// d~, en o, en el estado y en y. k~, q~, k~.q~, e y beta si son exactos. Salvedad: FTZ.
+// d~, en o, en el estado y en y. k~, q~, k~.q~, e y beta si son exactos. Con claves de un solo
+// elemento cada suma de la mma tiene un producto y todo es exacto (asi lo prueba test_sk50.py). Las
+// operaciones llevan .ftz (un fp32 subnormal vale cero); la emulacion hace lo mismo.
 //
 // Punto flotante del contrato (por clase del PTX):
 //   aritmetica   normas l2 y k.q del prologo; exp_det (con su max y su min), softplus y sigmoide de
