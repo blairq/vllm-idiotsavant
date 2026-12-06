@@ -103,7 +103,7 @@ class Panel:
             "en_fase": ahora - self.fase_t0,
             "tope": self.tope or 0,
             "detalle": plano(self._detalle())[:300],
-            "registro": self._log.name if self._log else "",
+            "registro": str(self._log) if self._log else "",
             "resultados": self._res[-60:],
         }
         try:
