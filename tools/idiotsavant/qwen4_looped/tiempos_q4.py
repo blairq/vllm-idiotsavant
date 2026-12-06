@@ -15,9 +15,10 @@ Fuentes (``FUENTES``):
 - ar: ``benchmarks/kernels/benchmark_ar_q4.py`` (suma entre placas, dos GPU)
 - ple: ``benchmarks/kernels/benchmark_ple_q4.py --gib 1`` (SK-51 contra el fork)
 - sk45: ``sk45_tiempo.py`` (sk44, sk45, sk46 y sk47; lee su ``tiempo.json``)
+- a8: ``test_a8_q4.py::test_tiempos_una_fila`` (SK-42bf, SK-42bfr, SK-23bf, Marlin
+  W4A8 en tres formas y el MoE A8, T = 1, cada uno contra lo que reemplaza)
 
-Los kernels del A8 (SK-42bf, SK-23bf, Marlin W4A8) no tienen medicion de tiempo en sus
-pruebas: no hay fila. Cada proceso corre dentro de ``systemd-run --scope`` con 16 GB de
+Cada proceso corre dentro de ``systemd-run --scope`` con 16 GB de
 tope de memoria. Antes de empezar: fila ``codigo`` (``--exigir-limpio``: arbol sucio
 es MAL y no corre) y ningun proceso de computo en las placas (si hay, MAL y no corre).
 Cada fila: ``ok`` si la fuente termino bien y el numero es positivo; ``MAL`` si la
@@ -142,6 +143,13 @@ def leer_sk45(texto: str) -> list[dict]:
     return filas
 
 
+def leer_a8(texto: str) -> list[dict]:
+    return [{"kernel": m.group(1), "config": m.group(2), "us": m.group(3),
+             "referencia": m.group(4), "us_referencia": m.group(5)}
+            for m in re.finditer(rf"^A8 tiempo T=1: (.+?) \| (.+?) \| us {NUM} \| "
+                                 rf"(.+?) us {NUM}$", texto, re.M)]
+
+
 # nombre: (comando, lector, filas esperadas, archivo con el resultado si no es la
 # salida, tope en s)
 FUENTES = {
@@ -158,6 +166,7 @@ FUENTES = {
             leer_ple, 3, None, 600),
     "sk45": ([sys.executable, str(AQUI / "sk45_tiempo.py")], leer_sk45, 20,
              RAIZ.parent / "datos" / "t" / "sk45" / "tiempo.json", 300),
+    "a8": (_pytest("test_a8_q4.py::test_tiempos_una_fila"), leer_a8, 7, None, 300),
 }
 
 

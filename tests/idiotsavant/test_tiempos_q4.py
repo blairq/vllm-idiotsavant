@@ -47,7 +47,19 @@ SK45 = json.dumps({"commit": "abc1234", "sucio": 0, "placas_antes": "0, 1 MiB",
                                 "sk44 (2 cabezas KV)"]
                       for r in ("caliente", "frio")}})
 
-CASOS = {"hc": HC, "moe": MOE, "gemm": GEMM, "sk43bf": SK43, "ar": AR, "ple": PLE,
+A8 = ("\nA8 tiempo T=1: sk42bf | 1 fila | us 3.10 | per_token_quant_int8 sin rotar "
+      "us 4.20\n"
+      "A8 tiempo T=1: sk42bfr | 1 fila (+ bf16 rotada) | us 3.50 | sk42bf us 3.10\n"
+      "A8 tiempo T=1: sk23bf | 9 filas x 512 | us 2.90 | silu_and_mul + "
+      "per_token_quant_int8 us 5.00\n"
+      + "".join(f"A8 tiempo T=1: marlin w4a8 | {n} 2048x{c} | us 9.00 | "
+                "marlin w4a16 us 10.00\n"
+                for n, c in (("qkvz", 6272), ("o", 2048), ("x", 64)))
+      + "A8 tiempo T=1: moe a8 | capa entera (sin all-reduce) | us 50.00 | moe_q4 "
+        "bf16 us 61.00\n.\n1 passed\n")
+
+CASOS = {"a8": A8, "hc": HC, "moe": MOE, "gemm": GEMM, "sk43bf": SK43, "ar": AR,
+         "ple": PLE,
          "sk45": SK45}
 
 
@@ -78,6 +90,11 @@ def test_valores_leidos():
     assert tq.leer_ple(PLE)[2] == {"kernel": "sk51", "config": "2048 filas",
                                    "us": "52.0", "referencia": "fork",
                                    "us_referencia": "410.2"}
+    a8 = tq.leer_a8(A8)
+    assert a8[0] == {"kernel": "sk42bf", "config": "1 fila", "us": "3.10",
+                     "referencia": "per_token_quant_int8 sin rotar",
+                     "us_referencia": "4.20"}
+    assert a8[-1]["referencia"] == "moe_q4 bf16" and len(a8) == 7
     sk45 = tq.leer_sk45(SK45)
     assert len(sk45) == 22 and {"kernel": "sk45", "config": "KV frio", "us": "10.00",
                                 "nota": "minimo 9.00 us, mediana por lanzamiento"
