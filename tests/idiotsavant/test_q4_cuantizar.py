@@ -77,6 +77,7 @@ def comunes(chico, trabajo=None, salida=None):
     a += ["--calib", str(pruebas.VENTANAS), "--dispositivo", "cpu"]
     a += ["--dtype", "fp32", "--micro", "1", "--apartar", "1", "--n0", N0]
     a += ["--trabajo", str(trabajo or chico.trabajo)]
+    a += ["--adelanto", "99"]
     return a + ["--salida", str(salida or chico.salida), "--cada", "0.01"]
 
 

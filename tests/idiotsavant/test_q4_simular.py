@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Simulacion W4A8 de Qwen4 sobre la referencia capa por capa (PLAN fase 1).
 
-``tools/idiotsavant/qwen4_looped/simular_w4a8.py`` con un modelo chico de pesos al
-azar (la estructura del de ``test_q4_referencia.py`` con anchos multiplos de 128, que
-es el grupo de GPTQ). Garantiza:
+``tools/idiotsavant/qwen4_looped/simular_w4a8.py`` sobre el modelo chico fijo
+(``tests/idiotsavant/datos/q4_chico``: 8 capas, anchos de 128, el grupo de GPTQ), sus
+ventanas guardadas y el sidecar de ``test_q4_loop.py`` (nucleo 2:6). La unica
+excepcion es sk44, que necesita la QSA con la geometria literal de su kernel: se
+deriva aparte del config fijo (``modelo_sk44``). Garantiza:
 
 - con todo apagado la simulacion es la referencia, bit a bit; con solo la rotacion,
   la misma cuenta (la rotacion es exacta), tambien con el loop;
