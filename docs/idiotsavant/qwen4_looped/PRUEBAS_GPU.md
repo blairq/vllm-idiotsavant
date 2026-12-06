@@ -356,3 +356,20 @@ En código, con 12.000 tokens de tope, el modelo razona entre 3.200 y 12.000 tok
 de escribir; de 6 corridas, una sola cerró el juego, y compila. Con temperatura 0 los
 largos cambian entre corridas (la prosa, de 1.221 a 1.923 tokens): no es determinista.
 
+**MTP** (`--mtp N`, checkpoint `datos/q4-w4-mtp`: el de `q4-w4` más los 31 tensores de
+la cabeza MTP de la base en BF16, 1,6 GiB, con `re:.*mtp.*` en el `ignore`). Tabla PLE
+en RAM; la KV baja a 693.248 tokens con N=3.
+
+| N | Corridas | pp prosa | pp código | tg prosa | tg código | Texto |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1 (tope 3.000) | 6.505 | 1.652 | 188,2 | 211,1 | coherente; la prosa cierra en 1.319 tokens, como sin MTP |
+| 3 | 3 | 6.405 | 6.306 | 279,8 | 269,6 | **degenera en bucles**: no vale el número |
+
+Con N=3 el texto se repite ("El tren llega a las once y veinte…" una y otra vez), y un
+bucle es fácil de predecir: por eso sube tg. En greedy la especulación no tendría que
+cambiar el texto, así que con más de un token propuesto hay un error en el camino
+especulativo de Qwen4 (sospechosos: retroceso del estado GDN, ids de 3-grama de la PLE
+para los tokens propuestos, HC en el MTP recursivo). Hay que encontrarlo antes de DFlash2,
+que propone 7. El pp de 1.6xx en la primera corrida de código se repite en todas las
+mediciones: no se miró.
+

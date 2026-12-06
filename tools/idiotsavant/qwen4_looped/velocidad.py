@@ -15,7 +15,8 @@ esconde) y cuenta los dos; de la respuesta de codigo extrae el bloque ``python``
 mira si compila. Guarda los textos y un ``velocidad.json`` en ``--salida``.
 
 La tabla PLE (19 GiB en FP8) va en RAM fijada y se lee por UVA (``ple_en_ram``), para
-dejar la VRAM a la KV; ``--ple-vram`` la deja en las placas.
+dejar la VRAM a la KV; ``--ple-vram`` la deja en las placas. ``--mtp N`` especula con
+la cabeza MTP del checkpoint, N tokens por paso (el checkpoint tiene que traerla).
 
     python tools/idiotsavant/qwen4_looped/velocidad.py \\
         --modelo datos/q4-w4 --tokenizer datos/q4-tok-oficial --salida datos/t/velocidad
@@ -206,6 +207,7 @@ def main() -> None:
     ap.add_argument("--memoria", type=float, default=0.96)
     ap.add_argument("--eager", action="store_true", help="sin CUDA graphs ni compilar")
     ap.add_argument("--ple-vram", action="store_true", help="tabla PLE en las placas")
+    ap.add_argument("--mtp", type=int, default=0, help="tokens por paso del MTP")
     a = ap.parse_args()
 
     from transformers import AutoTokenizer
@@ -229,6 +231,9 @@ def main() -> None:
         enable_prefix_caching=False,
         disable_log_stats=False,
         hf_overrides={"text_config": {"ple_en_ram": not a.ple_vram}},
+        speculative_config=(
+            {"method": "mtp", "num_speculative_tokens": a.mtp} if a.mtp else None
+        ),
     )
     carga = time.time() - t0
     sp = SamplingParams(
