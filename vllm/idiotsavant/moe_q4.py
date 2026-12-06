@@ -67,19 +67,58 @@ def pedido() -> bool:
     return envs.VLLM_Q4_ROUTER_SK
 
 
-def aplica(vllm_config, config) -> bool:
-    """Si este MoE va por SK-43bf. Solo mira la config: estatico al construir."""
-    motivo = no_cabe(vllm_config, config)
+def aplica(vllm_config, config, prefix: str) -> bool:
+    """Si el MoE ``prefix`` va por SK-43bf. Mira la config y la cuantizacion que vLLM
+    resuelve para sus expertos: estatico al construir."""
+    motivo = no_cabe(vllm_config, config, prefix)
     if motivo is not None:
         log.warning(
-            "[PLAN 4.2] VLLM_Q4_ROUTER_SK=1 pero el MoE no tiene la forma de SK-43bf "
-            "(%s): camino del fork",
+            "[PLAN 4.2] VLLM_Q4_ROUTER_SK=1 pero %s no va por SK-43bf (%s): camino "
+            "del fork",
+            prefix,
             motivo,
         )
     return motivo is None
 
 
-def no_cabe(vllm_config, config) -> str | None:
+def sin_marlin_int4(quant_config, prefix: str) -> str | None:
+    """Por que los expertos de ``prefix`` no van a quedar en Marlin int4, o None.
+
+    Lo mismo que decide CompressedTensorsMoEMethod.get_moe_method para
+    ``{prefix}.experts``: si el ``ignore`` del checkpoint los saca (el MTP de
+    q4-w4-mtp: ``re:.*mtp.*``) quedan en bf16 con UnquantizedFusedMoEMethod.
+    """
+    if quant_config is None:
+        return "expertos sin cuantizar"
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsConfig,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+        should_ignore_layer,
+    )
+
+    if not isinstance(quant_config, CompressedTensorsConfig):
+        return f"cuantizacion {quant_config.get_name()}, no compressed-tensors"
+    nombres = [f"{prefix}.experts.0.{n}" for n in ("gate_proj", "up_proj", "down_proj")]
+    if any(
+        should_ignore_layer(
+            n,
+            ignore=quant_config.ignore,
+            fused_mapping=quant_config.packed_modules_mapping,
+        )
+        for n in nombres
+    ):
+        return "expertos en el ignore de la cuantizacion (bf16)"
+    pesos = [e.get("weights") for e in quant_config.target_scheme_map.values()]
+    if not pesos or any(
+        w is None or w.num_bits != 4 or getattr(w.type, "value", w.type) != "int"
+        for w in pesos
+    ):
+        return "expertos no int4"
+    return None
+
+
+def no_cabe(vllm_config, config, prefix: str) -> str | None:
     """Por que este MoE no va por SK-43bf, o None si va."""
     from vllm.idiotsavant import rot_down
 
@@ -101,6 +140,9 @@ def no_cabe(vllm_config, config) -> str | None:
         "PN148 rota el down del compartido": rot_down.activo(),
     }
     malos = [k for k, v in motivos.items() if v]
+    cuant = sin_marlin_int4(vllm_config.quant_config, prefix)
+    if cuant is not None:
+        malos.append(cuant)
     return ", ".join(malos) if malos else None
 
 

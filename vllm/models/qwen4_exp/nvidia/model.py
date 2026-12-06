@@ -174,7 +174,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         # SK-43bf y el compartido como experto 256 (vllm/idiotsavant/moe_q4.py).
         from vllm.idiotsavant import moe_q4
 
-        q4_moe = moe_q4.pedido() and moe_q4.aplica(vllm_config, config)
+        q4_moe = moe_q4.pedido() and moe_q4.aplica(vllm_config, config, prefix)
         if q4_moe:
             nn.Module.__init__(self)
             moe_q4.construir(self, vllm_config, prefix)

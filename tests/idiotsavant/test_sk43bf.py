@@ -14,6 +14,8 @@ Que garantiza
   expertos): mismo npp, mismo experto por bloque y las mismas filas por experto.
 * Contra el camino del fork (F.linear bf16 de cuBLAS + topk_softmax): los mismos 8
   expertos salvo casi-empates del logit bf16, y los pesos cerca.
+* Una fila da los mismos bits sola que dentro de un lote de 2 a 16 filas
+  (``test_fila_igual_sola_o_en_lote``).
 * Empates al indice menor; una fila de ceros elige 0..7 con peso 1/8.
 * ptxas no derrama registros.
 * ``test_tiempo_por_fase`` imprime cuanto cuesta cada fase (-DFASES=1, 2, 3).
@@ -124,6 +126,27 @@ def test_bit_a_bit(m, lb):
     for semilla in (0, 1, 2):
         x, w = _datos(100 * m + semilla, m)
         comparar(lanzar(x, w, lb)[0], emu.sk43bf_router(x, w, lb))
+
+
+def test_fila_igual_sola_o_en_lote():
+    """El logit, los 8 y topk_w de una fila no dependen de cuantas filas lleva la
+    llamada ni de su lugar en el grupo de 4: la verificacion especulativa (2 a 9
+    filas) tiene que ver lo mismo que el decode (1 fila). El router de cuBLAS no lo
+    cumple (ver test_cerca_del_camino_del_fork)."""
+    x, w = _datos(77, 16)
+    lotes = {m: lanzar(x[:m], w)[0] for m in (2, 3, 5, 9, 16)}
+    for f in range(16):
+        sola = lanzar(x[f : f + 1], w)[0]
+        for m, lote in lotes.items():
+            if f >= m:
+                continue
+            assert np.array_equal(
+                sola["lg"][0, : emu.EXPERTOS + 1], lote["lg"][f, : emu.EXPERTOS + 1]
+            ), (f, m, "logits")
+            assert np.array_equal(sola["topk_ids"][0], lote["topk_ids"][f]), (f, m)
+            assert np.array_equal(
+                sola["topk_w"][0].view(np.uint32), lote["topk_w"][f].view(np.uint32)
+            ), (f, m, "topk_w")
 
 
 def test_lanzamientos_repetidos():
