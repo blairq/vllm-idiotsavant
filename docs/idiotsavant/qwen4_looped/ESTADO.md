@@ -114,6 +114,22 @@ Pendiente en la placa, en orden:
     PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --noconftest -p no:cacheprovider tests/idiotsavant/test_a8_q4.py
     .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py base --hc-sk --gemm-juntas --router-sk --a8 --fondo
 
+### Simulación de `q4-w4r` contra `q4-w4` (2026-12-06, `simular_w4a8.py`)
+
+Las dos contra `datos/t/ref_ed.npz` (bf16 editado, 16 x 4095 pos, top-20), sobre
+`q4-base`. c2r = `q4-w4r` (W4 rotado + A8 + KV int8 rotado); d1 = `q4-w4` (W4 sin
+rotar, activaciones y KV bf16). Tabla: `datos/t/sim/comparacion_c2r_d1.tsv`.
+
+| | KL todo | top-1 acuerdo | NLL | ppl | top-1 = real |
+| --- | --- | --- | --- | --- | --- |
+| c2r | 0,425 | 0,876 | 3,704 | 40,6 | 0,595 |
+| d1 | 0,488 | 0,863 | 3,636 | 37,9 | 0,598 |
+
+La NLL de la referencia es 3,706. Solapamiento del indexador: c2r 0,989–0,993, d1
+0,980–0,991. KL de d1 por posición: mediana 0,012, p90 1,13, p99 8,7; el 10,9 % de
+las posiciones con KL > 1 lleva el 83 % de la media. No es la G1 (sin máscara de
+asistente). Varios factores cambian a la vez; c2r no guardó KL por posición.
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.
