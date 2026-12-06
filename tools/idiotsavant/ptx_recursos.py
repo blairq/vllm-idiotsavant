@@ -69,6 +69,10 @@ def _produccion():
         ("sk41bf_hc_compuerta.cu", "sk41bf_hc_compuerta", [], 4, 0),
         ("sk40bbf_hc_norma_at.cu", "sk40bbf_hc_norma_at", [], 8, 0),
         ("sk42_had_q8.cu", "sk42_had_q8", [], 8, 0),
+        # Qwen4-35B-A3B W4A8 (VLLM_Q4_A8, a8_q4.py): entrada rotada e int8 de las int4.
+        ("sk42bf_had_q8.cu", "sk42bf_had_q8", [], 8, 0),
+        ("sk42bfr_had_q8.cu", "sk42bfr_had_q8", [], 8, 0),
+        ("sk23bf_silu_had_q8.cu", "sk23bf", [], 1, 0),
         # Qwen4-35B-A3B: MoE.
         ("sk43_router.cu", "sk43_router", [], 8, 0),
         # Qwen4-35B-A3B: suma entre placas de la salida del MoE (ar_q4.py).
