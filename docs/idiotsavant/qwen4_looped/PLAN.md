@@ -22,6 +22,34 @@ Criterios de éxito, en orden:
 4. **Especulación**: borrador DFlash2 propio, reajustado contra el modelo servido, con
    ≥ 1,3× de tok/s sobre servir sin borrador (fase 5).
 
+## Avance (2026-12-06)
+
+Detalle y números en `PRUEBAS_GPU.md` (Resultados) y en ESTADO ("Cómo vamos").
+
+| Punto | Estado | Qué se hizo |
+| --- | --- | --- |
+| 0.1 | hecho | Descargas en `~/proyectos/vllm-IdiotSavant/datos` |
+| 0.2 | hecho | Referencia corrida (B5) |
+| 0.3 | parcial | (a) pospuesta (B4); la referencia coincide con transformers en el modelo chico |
+| 0.4, 0.5 | hecho | Cresta y ruteo (B7): G0a rotar todo, G0b fp16 |
+| 0.6 | no | — |
+| 0.7 | hecho | Base = checkpoint de yanauto (B1) |
+| G0c | hecho | T=1: el loop no gana sobre la base (B6) |
+| 1.1–1.4 | no | La simulación C2 se quedó sin memoria; se saltó para llegar a servir |
+| 2.1, 2.2 | parcial | `cuantizar_q4.py` armó un W4A16 **sin rotar ni A8**, 64 secuencias, `n0` 64 |
+| 2.3, 2.4, 2.5 | hecho | Config propio, PLE FP8 copiada (marca `ple_fp8`), error local mediano 0,1625 |
+| 3.1 | hecho | Sirve con texto coherente, TP=2 (no TP=1) |
+| 3.2 | no | La QSA del fork sigue exigiendo bf16 |
+| 3.3 | hecho, distinto | PLE en RAM fijada con UVA (`ple_en_ram`), no en la placa 1: KV de 91 mil a 851 mil tokens |
+| 3.4 | parcial | Marlin WNA16 con entrada bf16 (no fp16, no int8) |
+| 3.5 | no aplica | T=1 |
+| 3.6 | no | Sin KL servida |
+| 3.7 | no | Sin perfil por kernel; pp ~6.300 y tg ~141 tok/s de punta a punta |
+| Fase 4 | no | Ningún `sk*` enchufado al servir |
+| 5.0 | parcial | Borrador bajado; licencia sin aclarar |
+| 5.2 | en curso | Destrabada la guarda de método y el runner; falta la primera corrida |
+| 5.10 | parcial | MTP BF16 (no int4): tg 182–216 con 1–2 tokens; con 3+ arreglado el GDN de verificación (pasa a Triton), sin medir velocidad |
+
 ## Máquina
 
 2× RTX 3090 (24 GiB), 300 GB de disco. Anotar acá antes de empezar, porque cambia la fase 3:
@@ -60,8 +88,8 @@ Fase 7  publicar                           ┘
 
 Todo en torch, capa por capa, una placa. Sin vLLM.
 
-- [ ] **0.1 Descargas** (~100 GB). Ver "Primer día".
-- [ ] **0.2 `tools/idiotsavant/qwen4_looped/referencia.py`** (escrita; falta correrla
+- [x] **0.1 Descargas** (~100 GB). Ver "Primer día".
+- [x] **0.2 `tools/idiotsavant/qwen4_looped/referencia.py`** (escrita; falta correrla
   con los pesos): pasada BF16 capa por capa
   (misma mecánica que `calibrar` de `reproducir/idiotsavant.py`: una capa en GPU, estados
   en disco). Oráculo: `modeling_qwen4_moe.py` de transformers. Incluye PLE (capa 1, tabla
@@ -73,11 +101,11 @@ Todo en torch, capa por capa, una placa. Sin vLLM.
   misma tabla PLE que la referencia); (b) NLL(T=2) < NLL(T=1) sobre texto apartado, del
   orden publicado (0,162 → 0,155), con `loop.py --ref`. (b) también valida el supuesto
   `1 + w` de las normas del sidecar (ANALISIS §15.6).
-- [ ] **0.4 `medir_cresta.py`** → `cresta.tsv`. Por capa y por familia: entrada de
+- [x] **0.4 `medir_cresta.py`** → `cresta.tsv`. Por capa y por familia: entrada de
   `in_proj_qkvz`, de `qkv_proj`, del MoE, de `out_proj`, de `o_proj`, de `down_proj` (por
   experto), `xn` (entrada de la HC), entrada de `up`, entrada del indexer. Columnas: cresta
   p50/p99/máx sin rotar y con Hadamard, curtosis, máximo absoluto.
-- [ ] **0.5 Conteo de ruteo**: tokens por experto y por capa (dimensiona el encogimiento
+- [x] **0.5 Conteo de ruteo**: tokens por experto y por capa (dimensiona el encogimiento
   de las Hessianas) y expertos distintos por capa con 1, 2, 4, 8 y 9 filas consecutivas
   (es el D de ANALISIS §12.7: dimensiona el costo de verificar un bloque o un árbol de
   borradores).
@@ -88,7 +116,7 @@ Todo en torch, capa por capa, una placa. Sin vLLM.
   corrida: consultas que eligen entre más grupos que el presupuesto y cuántas empatan
   en el corte.
 
-- [ ] **0.7 Base editada (ANALISIS §15.11)**. La base es la de yanauto. Con su
+- [x] **0.7 Base editada (ANALISIS §15.11)**. La base es la de yanauto. Con su
   archivo de edición: (a) `edicion.py <archivo> --oficial /datos/q4-bf16 --editado
   <dir> --capas 8` con el índice y los shards de esa capa del checkpoint publicado: lo
   rehecho tiene que dar sus mismos bytes; (b) `referencia.py --edicion <archivo> --ref
@@ -129,25 +157,25 @@ sus ids sirven para una primera pasada (`--desde-npy`), pero la plantilla es otr
   (9 tensores por experto), con los nombres que espera `CompressedTensorsWNA16MoEMethod`
   (Marlin con `VLLM_MARLIN_INPUT_DTYPE=int8`); el método `W4A8Int8MoE` es solo de CPU
   (ANALISIS §15.3). `cuant.tensores_expertos` ya los escribe así.
-- [ ] **2.3 `config.json`** propio: `model_type: qwen4_exp`, arquitectura registrada en
+- [x] **2.3 `config.json`** propio: `model_type: qwen4_exp`, arquitectura registrada en
   este árbol, y bloque de rotación nuevo (`modo: entrada`, semilla, `had_entrada`,
   `bloque_down: 512`) leído por `vllm/idiotsavant/opciones.py`.
-- [ ] **2.4** PLE: copiar los trozos FP8 oficiales. Embedding, visión, HC: BF16. El
+- [x] **2.4** PLE: copiar los trozos FP8 oficiales. Embedding, visión, HC: BF16. El
   cuantizador ya los copia, pero el cargador del fork solo toma la PLE FP8 con
   `Fp8Config`: hay que cambiarlo (ANALISIS §15.8).
-- [ ] **2.5 `error_local`** por capa y por experto, como en el 27B.
+- [x] **2.5 `error_local`** por capa y por experto, como en el 27B.
 
 ## Fase 3 — Servir sin kernels nuevos
 
 Primero correcto, después rápido. TP=1, activaciones fp16 o BF16 según G0b, KV sin
 cuantizar, HC en BF16, kernels Triton de upstream.
 
-- [ ] **3.1** Cargar el checkpoint en `Qwen4ExpForConditionalGeneration` (T=1). Resolver
+- [x] **3.1** Cargar el checkpoint en `Qwen4ExpForConditionalGeneration` (T=1). Resolver
   nombres de pesos y config, y con qué tokenizer se sirve (ANALISIS §3): el oficial pide
   `trust_remote_code`; `tokenizer-compat/` es jinja.
 - [ ] **3.2** dtype: si G0b da fp16, levantar las exigencias de BF16 de `qsa.py` e
   `indexer_qsa.py` y probar los kernels Triton de QSA en fp16.
-- [ ] **3.3** PLE en la placa 1: mover `Qwen4ExpNGramEmbedding` y hacer la búsqueda fuera
+- [x] **3.3** PLE en la placa 1: mover `Qwen4ExpNGramEmbedding` y hacer la búsqueda fuera
   del grafo (los ids ya se calculan fuera, `qwen4_exp_compute_ple_ngram_ids`). Visión en
   la placa 1.
 - [ ] **3.4** MoE con Marlin en sm86 (`moe_wna16_marlin_gemm`, entrada fp16).

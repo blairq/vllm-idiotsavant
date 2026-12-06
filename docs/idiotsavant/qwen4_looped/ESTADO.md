@@ -15,38 +15,71 @@ PTX sin punto flotante) a Qwen4-35B-A3B y servirlo con este fork en 2× RTX 3090
   `edit_basis.safetensors` (`--edicion` en todas las herramientas; ANALISIS §15.11). La
   referencia, las Hessianas y G1 van contra el BF16 editado. El repo trae también un
   `edit_basis_v2.safetensors` que la ficha no explica: no se usa.
-- **Loop: en duda.** Un tercero midió ~0 de ganancia sobre el Qwen4 original. Lo decide
-  la puerta G0c en la placa; `sk48` y `sk49` no se escriben antes.
+- **Loop: T=1 (G0c, 2026-12-06).** Sobre la base el loop pierde 0,00075 nats; `sk48` y
+  `sk49` no se escriben.
+- **Rotación: todas las familias (G0a). Activaciones: fp16 (G0b).** Hoy se sirve en
+  bf16 porque la QSA del fork solo acepta bf16 (PLAN 3.2).
+- **Tokenizer: el oficial** (B3). No trae plantilla Jinja: los prompts se arman con su
+  `apply_chat_template`.
+- **Tabla PLE en RAM fijada**, leída por la placa con UVA (`ple_en_ram`): libera ~9,5 GiB
+  por placa para KV. Usa 19 GiB de RAM.
 - **KL: la vara es el 27B, 0,00134** con la última versión del fork. Los topes G1
   (0,03) y G-HC (0,003) son anteriores a ese número y se vuelven a fijar con la curva
   de la simulación.
 - **Un solo modelo chico para los tests**, fijo en `tests/idiotsavant/datos/q4_chico`.
 - **Rival**: Mix-33G de orcarouter (llama.cpp) en la misma placa.
 
-## Qué hay y qué no
+## Cómo vamos (2026-12-06)
 
-Nada corrió en una placa ni con los pesos reales. Todo lo de abajo está probado solo en
-CPU, sobre el modelo chico o con sintéticos.
+Ya sirve, con texto coherente: `datos/q4-w4`, W4A16 **sin rotar ni A8** (un primer
+checkpoint para llegar a servir; la receta de la simulación, C, no se hizo), TP=2,
+bf16, CUDA graphs. Un pedido por vez, prompt de 1.500 tokens (`velocidad.py`):
 
-- Referencia capa por capa, loop, cresta, ruteo, taps, empates del indexador.
-- Biblioteca de cuantización, simulador W4A8 y `cuantizar_q4.py`.
-- Ediciones de pesos (`edicion.py`): leídos los archivos reales de yanauto y
-  OpenUncensored; falta comprobar que lo rehecho dé los bytes del checkpoint publicado.
-- Kernels `sk40`, `sk40b`, `sk41`, `sk42`, `sk43`, `sk23m`, `sk44`, `sk50`, `sk50b`:
-  compilan, pasan la auditoría de PTX y SASS y tienen emulación verificada en CPU.
-  `sk50_gdn_decode` ni siquiera se lanzó.
-- Borrador DFlash2: referencia en torch y evaluación de taps.
+| Modo | pp (tok/s) | tg (tok/s) | KV |
+| --- | --- | --- | --- |
+| Sin especular | ~6.300 | ~141 | 851 mil tokens (131 mil por pedido) |
+| MTP 1 | ~6.400 | 182 prosa / 198 código | |
+| MTP 2 | ~6.400 | 178 prosa / 216 código | |
 
-No está escrito: kernels de escritura de la QSA (`sk47`, `sk51`, `sk52`), del loop
-(`sk48`, `sk49`) y del borrador (`sk45`, `sk46`); los cambios del fork para servir el
-checkpoint (lista en PRUEBAS_GPU, D2). Esperan mediciones de la placa.
+MTP usa la cabeza BF16 de la base (`datos/q4-w4-mtp`). La aceptación es baja (68 %, 30 %,
+9 % por posición con 3): la cabeza se entrenó sobre el original, no sobre la base
+editada ni sobre W4. Más tokens no pagan hasta reajustarla.
+
+**En curso: DFlash2** con el borrador de ejemplo. Arreglados al cargar: la guarda que
+solo dejaba MTP y n-gramas, y el runner pedía los estados de MTP aunque el método fuera
+`dflash`. Falta la primera corrida y elegir el tap (G4).
+
+### Kernels que se usan hoy al servir
+
+Ninguno de los propios (`sk*`) está enchufado todavía.
+
+| Pieza | Kernel | De dónde |
+| --- | --- | --- |
+| Lineales W4A16 | Marlin (`MarlinLinearKernel`) | binarios de v0.29.0 |
+| Expertos del MoE W4A16 | Marlin MoE (`MarlinExperts`) | binarios de v0.29.0 |
+| MoE de la cabeza MTP (BF16) | Triton (`TritonExperts`) | vLLM |
+| GDN, prefill | Triton/FLA | vLLM |
+| GDN, decode de un token | CUDA fundido (`fused_gdn_decode`) | binarios de v0.29.0 |
+| GDN, verificación especulativa | **Triton/FLA**: el CUDA fundido (`fused_gdn_decode_post_conv_mtp`) calcula mal en Qwen4 y se apaga solo para `qwen4_exp` | vLLM |
+| QSA e indexador | Triton del fork (`nvidia/ops/qsa.py`) | fork |
+| Hiperconexión (HC) | Triton del fork (`nvidia/ops/hc.py`) | fork |
+| PLE | `F.embedding` sobre FP8 en RAM fijada (UVA) | torch |
+| Visión | FlashAttention 2 | vLLM |
+| Muestreo | FlashInfer top-k/top-p (JIT, pide `ninja`) | flashinfer |
+
+### Qué falta
+
+- Simulación W4A8 (C) y el checkpoint rotado con A8; QSA en fp16; KL servida (D3).
+- DFlash2: primera corrida, tap (G4), después reajustarlo contra el modelo servido.
+- Kernels propios: `sk40`–`sk44`, `sk23m`, `sk50` compilan y pasan la auditoría y la
+  emulación en CPU, pero no se enchufaron ni se midieron en la placa.
+- El camino de n-gramas especulativo no prepara las entradas de la PLE (no arranca).
+- Un test de A1 falla por tolerancia de redondeo fp32: decide el dueño.
 
 ## Qué hacer ahora
 
-`PRUEBAS_GPU.md`, en orden: bloque A (sin el modelo), después B. Cada bloque dice qué
-correr, cuándo pasa y qué decide. Los resultados se anotan ahí mismo, con el número
-medido y el tiempo que tardó. En cada puerta (G0a, G0b, G0c, G1, …) se para y se avisa
-antes de seguir.
+Seguir `PRUEBAS_GPU.md` y el PLAN. Pruebas cortas: una corrida, ~30 s de generación; la
+carga del modelo tarda ~3 min, así que no encadenar cargas sin avisar.
 
 ## Al arrancar en la máquina
 
