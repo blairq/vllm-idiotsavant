@@ -255,19 +255,25 @@ TP = ⌈33/P0⌉, P = ⌈33/TP⌉ (con 82 SMs):
 - La shared deja un bloque por SM, así que tantas piezas como SMs.
 - El resultado de una fila no depende de P ni de cuántas filas trae el lote
   (verificación de la especulación).
-- **No está medido** si TP = 1 le gana a TP = 2 o 3 a T = 1: con un tile por pieza, el
-  doble búfer de cp.async no solapa nada. `sk45_tiempo.py --fondo` mide TP = 1, 2, 3, 4 y
-  33 a T = 1 y T = 9; la regla se ajusta con eso.
+**Medido** (`sk45_tiempo.py --fondo`, 2026-12-06; grafo de 64, mediana de 20, 2051
+índices; las dos fases juntas; cada configuración dio antes los bits de sk45_emu y dejó
+las sumas en cero):
 
-**Estimación sin medir, µs por capa QSA a T = 1** (sale de los 99,9 µs de sk45 = 66
-pasadas de tile en serie, ~1,5 µs por tile y pasada, más ~3 µs de arranque por
-lanzamiento):
+| T | TP | P | KV en L2 | 24 KV distintas |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 33 | 12,85 µs | **13,26 µs** |
+| 1 | 2 | 17 | 14,74 µs | 15,12 µs |
+| 1 | 3 | 11 | 18,11 µs | 18,39 µs |
+| 1 | 4 | 9 | 20,77 µs | 21,06 µs |
+| 1 | 33 | 1 | 101,26 µs | 101,86 µs |
+| 9 | 4 | 9 | 27,08 µs | **29,25 µs** |
+| 9 | 33 | 1 | 101,96 µs | 102,18 µs |
 
-- fase 0 con un tile: ~4–5 µs;
-- fase 1 con un tile, unión y epílogo: ~7–9 µs;
-- sk47: 4,4 µs (medido).
-- **Total: ~15–19 µs por capa**, contra los ~41 µs por capa (0,41 ms / 10) del camino bf16
-  de hoy según el coordinador. **Es una estimación.**
+- A T = 1 gana la regla (TP = 1, P = 33): 7,7× más rápido que sk45 (100,6 µs).
+- Con sk47 (4,38 µs) son **~17,6 µs por capa QSA a T = 1**, contra los ~41 µs por capa
+  (0,41 ms / 10) del camino bf16 según el coordinador. La estimación previa era 15–19 µs.
+- A T = 9, 29,25 µs más sk47 con T = 9, que no está medido.
+- No se midió TP < 4 con T = 9 (más bloques que SMs).
 
 **Pruebas** (`tests/idiotsavant/test_sk46.py`):
 

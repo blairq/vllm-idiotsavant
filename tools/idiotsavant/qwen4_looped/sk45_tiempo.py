@@ -29,6 +29,7 @@ import ctypes
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -83,6 +84,9 @@ def main() -> None:
 
     al_fondo(SALIDA / "tiempo.log")
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    # ptx_lab ensambla con nvcc y ptxas (como servir_q4.sh, que agrega el toolkit).
+    if not shutil.which("ptxas"):
+        os.environ["PATH"] = "/usr/local/cuda/bin:" + os.environ["PATH"]
     import torch
 
     import sk44_emu as E44
