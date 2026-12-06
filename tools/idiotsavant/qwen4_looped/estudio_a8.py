@@ -52,7 +52,7 @@ CAPAS = (3, 4, 19, 20, 37, 39)  # QSA 3, 19, 39; GDN 4, 20, 37 (37: |x| de 13 mi
 CAL, EVAL = 0, 1
 # Error relativo de la salida recalculada (CPU) contra base32 (placa, fp32): sobre
 # TOPE_VALIDACION la fila dice MAL; sobre TOPE_CORTE la captura no vale y se corta.
-TOPE_VALIDACION, TOPE_CORTE = 1e-3, 5e-2
+TOPE_VALIDACION, TOPE_CORTE = 1e-4, 5e-2
 FILAS_LM = 256  # filas de la ventana 1 para el lm_head (248 mil salidas por fila)
 CONSULTAS_SK44 = 64  # consultas por capa en la emulacion entera (0,17 s cada una)
 
@@ -60,9 +60,9 @@ sys.path.insert(0, str(AQUI))
 
 
 def dispositivo() -> torch.device:
-    """cuda:1 para las multiplicaciones del error de salida si esta libre."""
-    if torch.cuda.is_available() and torch.cuda.device_count() > 1:
-        return torch.device("cuda:1")
+    """La placa 1 (main deja visible solo esa) para las multiplicaciones del error."""
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "1" and torch.cuda.is_available():
+        return torch.device("cuda:0")
     return torch.device("cpu")
 
 
@@ -167,7 +167,8 @@ def capturar(i: int, panel=None) -> dict:
         malo = max(errores) > TOPE_VALIDACION
         panel.anotar(
             f"{'MAL' if malo else 'ok'} capa {i} ({capa.layer_type}) recalculada: "
-            f"error contra base32 {max(errores):.2e} (tope {TOPE_VALIDACION:g}), "
+            f"error contra base32 v0 {errores[0]:.2e} v1 {errores[-1]:.2e} "
+            f"(tope {TOPE_VALIDACION:g}), "
             f"{cap['segundos']:.0f} s"
         )
     if max(errores) > TOPE_CORTE:
@@ -617,7 +618,8 @@ def comparar_kv(i, q, k, v, vis, qc, kc, salida_qproj, Wo, filas_kv, panel=None)
         "err_subcapa": f"(float mismo esquema y filas: {efl:.3e})",
         "escalas_sk44": (f"skf p1/p50 {np.percentile(skf, 1):.0f}/"
                          f"{np.percentile(skf, 50):.0f}, svf p1/p50 "
-                         f"{np.percentile(svf44, 1):.0f}/{np.percentile(svf44, 50):.0f}"),
+                         f"{np.percentile(svf44, 1):.0f}/"
+                         f"{np.percentile(svf44, 50):.0f}"),
     })
     if panel is not None:
         ok = dif == 0 and math.isfinite(e44)
@@ -686,6 +688,7 @@ def main() -> None:
     ap.parse_args()
     from panel_q4 import Panel, al_fondo
 
+    os.environ["CUDA_VISIBLE_DEVICES"] = "1"  # la placa 0 es de otros trabajos
     al_fondo(SALIDA / "avance.log")
     torch.set_num_threads(max(1, (os.cpu_count() or 2) - 2))
     panel = Panel("estudio_a8", SALIDA / "avance.log")
