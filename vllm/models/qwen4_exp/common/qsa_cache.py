@@ -681,6 +681,20 @@ class QSAStateBackend(AttentionBackend):
         # QSA pages are packed beside the main KV pages within each block.
         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
 
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        # [PLAN 4.3 qwen4: KV int8] Este backend es el primero que no es SSM en el
+        # modelo, asi que la alineacion de la hibrida le pasa el spec de un token de la
+        # KV principal: con VLLM_Q4_KV_INT8=1 lo da en int8 (516 B) para que el bloque
+        # salga de esa pagina. Los specs propios de estos caches no cambian.
+        from vllm import envs
+
+        if envs.VLLM_Q4_KV_INT8:
+            from vllm.idiotsavant.qsa_kv_int8_q4 import spec_int8
+
+            return spec_int8(spec)
+        return spec
+
 
 class _QSAStateCache(nn.Module, AttentionLayerBase):
     supports_dcp = False

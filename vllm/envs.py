@@ -160,6 +160,7 @@ if TYPE_CHECKING:
     VLLM_Q4_ROUTER_SK: bool = False
     VLLM_Q4_GEMM_JUNTAS: bool = False
     VLLM_Q4_AR_MOE_I8: bool = False
+    VLLM_Q4_KV_INT8: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
     Q_SCALE_CONSTANT: int = 200
@@ -1414,6 +1415,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # por P2P en int8 por grupo de 64 desde 64 filas y bf16 exacta abajo (SK-24bf,
     # vllm/idiotsavant/ar_q4.py). Apagado: el camino del fork, sin cambios.
     "VLLM_Q4_AR_MOE_I8": lambda: os.getenv("VLLM_Q4_AR_MOE_I8", "0") == "1",
+    # Qwen4 (qwen4_exp): la KV de las capas QSA (tambien la del MTP) en int8 con K y V
+    # rotadas, 516 B por token y cabeza; escribe sk47 y atiende sk46
+    # (vllm/models/qwen4_exp/nvidia/qsa_kv_int8.py, FORMATO_KV.md). Cambia el tamano
+    # del bloque de la hibrida. Apagado: el camino del fork, sin cambios.
+    "VLLM_Q4_KV_INT8": lambda: os.getenv("VLLM_Q4_KV_INT8", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),

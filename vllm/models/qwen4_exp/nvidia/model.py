@@ -258,7 +258,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     prefix=f"{prefix}.self_attn",
                 )
             else:
-                self.self_attn = Qwen4ExpQSAAttention(
+                # [PLAN 4.3 qwen4] Con VLLM_Q4_KV_INT8=1, la subclase con la KV int8
+                # (qsa_kv_int8.py); tambien en la capa del MTP, que usa este decoder.
+                from vllm import envs
+
+                qsa_cls = Qwen4ExpQSAAttention
+                if envs.VLLM_Q4_KV_INT8:
+                    from .qsa_kv_int8 import Qwen4QSAKVInt8
+
+                    qsa_cls = Qwen4QSAKVInt8
+                self.self_attn = qsa_cls(
                     vllm_config=vllm_config,
                     config=config,
                     layer_id=self.layer_idx,
