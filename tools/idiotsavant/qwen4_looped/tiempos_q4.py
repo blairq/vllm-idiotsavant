@@ -1,0 +1,261 @@
+"""Tiempos aislados de los kernels del Qwen4, con el commit con que se midieron.
+
+    tiempos_q4.py [--solo FUENTE ...] [--exigir-limpio] [--fondo]
+
+Corre, uno por vez y con su tope, las mediciones que ya existen (pruebas de la placa
+con ``-s`` y benchmarks), lee de su salida los numeros y deja una fila por kernel y
+configuracion en ``datos/t/tiempos/tiempos.tsv`` (columnas ``commit`` y ``sucio``).
+Fuentes (``FUENTES``):
+
+- hc: ``test_hc_q4.py::test_umbral_de_filas`` (SK-41bf y SK-40bbf contra el fork, 1 a
+  2048 filas)
+- moe: ``test_moe_q4.py::test_lanzamientos_y_us`` (router y capa MoE, T = 1)
+- gemm: ``test_gemm_juntas_q4.py::test_tiempos_una_fila`` (GDN y QSA juntas, 1 fila)
+- sk43bf: ``test_sk43bf.py::test_tiempo_por_fase`` (M = 1, 9 y 36)
+- ar: ``benchmarks/kernels/benchmark_ar_q4.py`` (suma entre placas, dos GPU)
+- ple: ``benchmarks/kernels/benchmark_ple_q4.py --gib 1`` (SK-51 contra el fork)
+- sk45: ``sk45_tiempo.py`` (sk44, sk45, sk46 y sk47; lee su ``tiempo.json``)
+
+Los kernels del A8 (SK-42bf, SK-23bf, Marlin W4A8) no tienen medicion de tiempo en sus
+pruebas: no hay fila. Cada proceso corre dentro de ``systemd-run --scope`` con 16 GB de
+tope de memoria. Antes de empezar: fila ``codigo`` (``--exigir-limpio``: arbol sucio
+es MAL y no corre) y ningun proceso de computo en las placas (si hay, MAL y no corre).
+Cada fila: ``ok`` si la fuente termino bien y el numero es positivo; ``MAL`` si la
+fuente fallo (por ejemplo una asercion de la prueba) o dio menos filas de las
+esperadas. Las salidas crudas quedan en ``datos/t/tiempos/salida_FUENTE.log``.
+"""
+
+import argparse
+import json
+import math
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+import llaves_q4
+from panel_q4 import Panel, al_fondo, bajar, mmss, ultima_linea
+
+AQUI = pathlib.Path(__file__).resolve().parent
+RAIZ = AQUI.parents[2]
+SALIDA = RAIZ.parent / "datos" / "t" / "tiempos"
+TOPE = 600
+CAJA = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G",
+        "-p", "MemorySwapMax=0"]
+COLUMNAS = ["fecha", "commit", "sucio", "fuente", "kernel", "config", "us",
+            "referencia", "us_referencia", "estado", "nota"]
+NUM = r"([\d.]+)"
+
+
+def _pytest(nodo: str) -> list[str]:
+    return [sys.executable, "-m", "pytest", "-q", "-s", "--noconftest",
+            "-p", "no:cacheprovider", f"tests/idiotsavant/{nodo}"]
+
+
+def leer_hc(texto: str) -> list[dict]:
+    filas = []
+    for m in re.finditer(rf"filas\s+(\d+)\s+sk41bf\s+{NUM} us\s+silu\+up\+mix\s+{NUM} "
+                         rf"us\s+\|\s+sk40bbf\s+{NUM} us\s+combine_norm\s+{NUM} us",
+                         texto):
+        n = m.group(1)
+        filas.append({"kernel": "sk41bf", "config": f"{n} filas", "us": m.group(2),
+                      "referencia": "fork silu+up+mix", "us_referencia": m.group(3)})
+        filas.append({"kernel": "sk40bbf", "config": f"{n} filas", "us": m.group(4),
+                      "referencia": "fork combine_norm", "us_referencia": m.group(5)})
+    return filas
+
+
+def leer_moe(texto: str) -> list[dict]:
+    return [{"kernel": f"moe_q4 {m.group(1).strip()}", "config": "T=1",
+             "us": m.group(5), "referencia": "fork", "us_referencia": m.group(3),
+             "nota": f"lanzamientos {m.group(4)} (fork {m.group(2)})"}
+            for m in re.finditer(rf"^(\S.*?)\s+fork\s+(\d+) lanzamientos\s+{NUM} us \| "
+                                 rf"moe_q4\s+(\d+) lanzamientos\s+{NUM} us", texto,
+                                 re.M)]
+
+
+def leer_gemm(texto: str) -> list[dict]:
+    return [{"kernel": f"gemm juntas {m.group(1)}", "config": "1 fila",
+             "us": m.group(5), "referencia": "las dos separadas",
+             "us_referencia": m.group(4),
+             "nota": f"grande {m.group(2)}, chica {m.group(3)}, juntar "
+                     f"{m.group(6)} ms por capa"}
+            for m in re.finditer(rf"^(\w+), 1 fila, us por paso: grande {NUM}, chica "
+                                 rf"{NUM}, las dos {NUM}, juntas {NUM}; juntar: {NUM} "
+                                 r"ms por capa", texto, re.M)]
+
+
+def leer_sk43bf(texto: str) -> list[dict]:
+    return [{"kernel": "sk43bf", "config": f"M={m.group(1)}", "us": m.group(4),
+             "nota": f"fase 1 {m.group(2)} us, hasta 2 {m.group(3)} us"}
+            for m in re.finditer(rf"M\s+(\d+): fase 1\s+{NUM} us, hasta 2\s+{NUM}, "
+                                 rf"completo\s+{NUM}", texto)]
+
+
+def leer_ar(texto: str) -> list[dict]:
+    lineas = texto.splitlines()
+    cab = next((ln.split() for ln in lineas if ln.split()[:2] == ["filas", "modo"]),
+               None)
+    if cab is None:
+        return []
+    cols = cab[2:cab.index("(us")] if "(us" in cab else cab[2:]
+    filas = []
+    for ln in lineas:
+        p = ln.split()
+        if len(p) != 2 + len(cols) or not p[0].isdigit() or p[1] not in ("grafo",
+                                                                          "eager"):
+            continue
+        valores = dict(zip(cols, p[2:]))
+        for c, v in valores.items():
+            if v == "-":
+                continue
+            filas.append({"kernel": c, "config": f"{p[0]} filas x 2048 {p[1]}",
+                          "us": v, "referencia": "nccl_ar" if c != "nccl_ar" else "",
+                          "us_referencia": valores.get("nccl_ar", "")
+                          if c != "nccl_ar" else ""})
+    return filas
+
+
+def leer_ple(texto: str) -> list[dict]:
+    if not re.search(r"filas\s+fork µs\s+sk51 µs", texto):
+        return []
+    return [{"kernel": "sk51", "config": f"{m.group(1)} filas", "us": m.group(3),
+             "referencia": "fork", "us_referencia": m.group(2)}
+            for m in re.finditer(rf"^\s*(\d+)\s+{NUM}\s+{NUM}\s*$", texto, re.M)]
+
+
+def leer_sk45(texto: str) -> list[dict]:
+    try:
+        res = json.loads(texto)
+    except ValueError:
+        return []
+    filas = []
+    for clave, v in res.items():
+        if not isinstance(v, dict) or "us_mediana" not in v:
+            continue
+        nombre, _, regimen = clave.rpartition(" ")
+        filas.append({"kernel": nombre, "config": f"KV {regimen}",
+                      "us": f"{v['us_mediana']:.2f}",
+                      "nota": f"minimo {v['us_min']:.2f} us, mediana por lanzamiento"})
+    return filas
+
+
+# nombre: (comando, lector, filas esperadas, archivo con el resultado si no es la
+# salida, tope en s)
+FUENTES = {
+    "hc": (_pytest("test_hc_q4.py::test_umbral_de_filas"), leer_hc, 14, None, 300),
+    "moe": (_pytest("test_moe_q4.py::test_lanzamientos_y_us"), leer_moe, 2, None,
+            300),
+    "gemm": (_pytest("test_gemm_juntas_q4.py::test_tiempos_una_fila"), leer_gemm, 2,
+             None, 300),
+    "sk43bf": (_pytest("test_sk43bf.py::test_tiempo_por_fase"), leer_sk43bf, 3, None,
+               300),
+    "ar": ([sys.executable, "benchmarks/kernels/benchmark_ar_q4.py"], leer_ar, 7 * 3,
+           None, 600),
+    "ple": ([sys.executable, "benchmarks/kernels/benchmark_ple_q4.py", "--gib", "1"],
+            leer_ple, 3, None, 600),
+    "sk45": ([sys.executable, str(AQUI / "sk45_tiempo.py")], leer_sk45, 20,
+             RAIZ.parent / "datos" / "t" / "sk45" / "tiempo.json", 300),
+}
+
+
+def validar(filas: list[dict], esperadas: int, codigo_salida: int) -> list[dict]:
+    """estado ok/MAL por fila: la fuente salio bien, hay al menos ``esperadas`` filas
+    y el numero es finito y positivo."""
+    for f in filas:
+        try:
+            us = float(f["us"])
+        except (TypeError, ValueError):
+            us = math.nan
+        bien = codigo_salida == 0 and len(filas) >= esperadas and 0 < us < math.inf
+        f["estado"] = "ok" if bien else "MAL"
+    return filas
+
+
+def correr(panel: Panel, nombre: str, comando: list[str], tope: float,
+           log: pathlib.Path) -> int:
+    """Corre una fuente con su tope (desde la raiz del fork, PATH con nvcc); devuelve
+    el codigo de salida (124 si paso el tope)."""
+    panel.etapa(f"{nombre}", tope)
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "0,1" if nombre == "ar" else "0",
+           "PATH": "/usr/local/cuda/bin:" + os.environ["PATH"]}
+    with log.open("w") as f:
+        proc = subprocess.Popen([*CAJA, *comando], cwd=RAIZ, stdout=f,
+                                stderr=subprocess.STDOUT, env=env,
+                                start_new_session=True)
+    t0 = time.time()
+    try:
+        while proc.poll() is None:
+            panel.vllm = ultima_linea(log)
+            if time.time() - t0 > tope:
+                bajar(proc)
+                return 124
+            time.sleep(1)
+    except BaseException:
+        bajar(proc)
+        raise
+    return proc.returncode
+
+
+def placas_ocupadas() -> list[int]:
+    import pynvml
+
+    pynvml.nvmlInit()
+    return [len(pynvml.nvmlDeviceGetComputeRunningProcesses(
+        pynvml.nvmlDeviceGetHandleByIndex(i)))
+        for i in range(pynvml.nvmlDeviceGetCount())]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--solo", nargs="+", choices=sorted(FUENTES),
+                    help="correr solo estas fuentes")
+    ap.add_argument("--exigir-limpio", action="store_true",
+                    help="con cambios sin commitear en el fork: MAL y no se corre")
+    ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
+    a = ap.parse_args()
+    SALIDA.mkdir(parents=True, exist_ok=True)
+    al_fondo(SALIDA / "avance.log")
+    panel = Panel("tiempos", SALIDA / "avance.log")
+    codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+    ocupadas = placas_ocupadas()
+    panel.anotar(f"placas       {'ok ' if not any(ocupadas) else 'MAL'} procesos de "
+                 f"computo por placa {ocupadas}")
+    if any(ocupadas):
+        panel.cerrar()
+        raise SystemExit(f"placas ocupadas {ocupadas}: no se mide")
+    fecha = time.strftime("%F %T")
+    t0 = time.time()
+    try:
+        for nombre in a.solo or FUENTES:
+            comando, lector, esperadas, archivo, tope = FUENTES[nombre]
+            log = SALIDA / f"salida_{nombre}.log"
+            if archivo is not None and archivo.exists():
+                archivo.unlink()
+            salida = correr(panel, nombre, comando, tope, log)
+            texto = (archivo if archivo is not None else log)
+            texto = texto.read_text(errors="replace") if texto.exists() else ""
+            filas = validar(lector(texto), esperadas, salida)
+            bien = salida == 0 and len(filas) >= esperadas
+            motivo = ("" if salida == 0 else
+                      " (paso el tope)" if salida == 124 else f" (salida {salida})")
+            panel.anotar(f"{nombre:12s} {'ok ' if bien else 'MAL'} {len(filas)} filas "
+                         f"(min {esperadas}){motivo}: " + ", ".join(
+                             f"{f['kernel']} {f['config']} {f['us']} us"
+                             for f in filas[:4]) + (" ..." if len(filas) > 4 else ""))
+            if not filas:
+                filas = [{"kernel": "-", "config": "-", "us": "", "estado": "MAL",
+                          "nota": f"sin numeros{motivo}: ver {log}"}]
+            for f in filas:
+                llaves_q4.agregar_fila(SALIDA / "tiempos.tsv", COLUMNAS, {
+                    "fecha": fecha, "commit": codigo["commit"],
+                    "sucio": codigo["sucio"], "fuente": nombre, **f})
+        panel.anotar(f"tiempos en {SALIDA / 'tiempos.tsv'} ({mmss(time.time() - t0)})")
+    finally:
+        panel.cerrar()
+
+
+if __name__ == "__main__":
+    main()

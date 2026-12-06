@@ -96,7 +96,10 @@ def main() -> None:
 
     SALIDA.mkdir(parents=True, exist_ok=True)
     panel = Panel("sk45_tiempo", SALIDA / "tiempo.log")
-    res = {}
+    import llaves_q4
+
+    codigo = llaves_q4.revisar_codigo(panel, "--exigir-limpio" in sys.argv)
+    res = {"commit": codigo["commit"], "sucio": codigo["sucio"]}
     try:
         panel.etapa("preparar", 60)
         estado = placas()
