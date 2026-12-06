@@ -631,12 +631,23 @@ def test_real_el_verificador_no_encuentra_nada(capsys):
     assert "archivo: 81 tensores, 395158784 parametros, dtype ['BF16']" in salida
 
 
+def _alterar(kv, filas):
+    """Los K/V del contexto con esas posiciones cambiadas en todas las capas."""
+    salida = []
+    for k, v in kv:
+        k, v = k.clone(), v.clone()
+        k[filas], v[filas] = -k[filas], v[filas] + 1.0
+        salida.append((k, v))
+    return salida
+
+
 @real
 def test_real_el_bloque_es_finito_causal_y_no_lee_fuera_de_la_ventana(ejemplo):
     """Taps, embedding y lm_head al azar: se comprueba la estructura, no la calidad.
 
     El embedding y el lm_head traen 4096 filas del vocabulario con sus ids globales:
-    los codigos del selector, que son del checkpoint, se indexan por esos ids.
+    los codigos del selector, que son del checkpoint, se indexan por esos ids. Por fc
+    pasan 96 taps distintos, repartidos al azar entre las 2100 posiciones.
     """
     m, c, _ = ejemplo
     g = torch.Generator().manual_seed(0)
@@ -646,9 +657,8 @@ def test_real_el_bloque_es_finito_causal_y_no_lee_fuera_de_la_ventana(ejemplo):
     m.embed = 0.02 * torch.randn(filas.numel(), 2048, generator=g)
     m.lm_head = 0.02 * torch.randn(filas.numel(), 2048, generator=g)
     m.ids_embed = m.ids_lm_head = filas
-    taps = torch.randn(a, 5, 2048, generator=g)
+    taps = torch.randn(96, 5, 2048, generator=g)
     pos = torch.arange(a)
-    feat = m.proyectar(taps)
     anclas = torch.tensor([a, a - 37])
     b_pos = anclas[:, None] + torch.arange(T)
     ids = torch.full_like(b_pos, m.mask_id)
@@ -657,32 +667,32 @@ def test_real_el_bloque_es_finito_causal_y_no_lee_fuera_de_la_ventana(ejemplo):
     idx[idx >= anclas[:, None]] = -1
 
     with torch.no_grad():
-        h = m(ids, b_pos, feat, pos, idx)
+        feat = m.proyectar(taps)[torch.randint(0, 96, (a,), generator=g)]
+        kv = m.kv_contexto(feat, pos)
+        h = m(ids, b_pos, None, pos, idx, kv=kv)
         p = m.proponer(h[:, 1:], ids[:, 0])
         assert h.shape == (2, T, 2048) and torch.isfinite(h).all()
         assert p.tabla.shape == (2, T - 1, 16, 16) and torch.isfinite(p.tabla).all()
         assert torch.isfinite(p.unario).all()
         assert torch.isin(p.cand, filas).all() and torch.isin(p.camino, filas).all()
 
-        for j in (1, 4, 7):
-            otro = ids.clone()
-            otro[:, j] = filas[30]
-            h2 = m(otro, b_pos, feat, pos, idx)
-            _igual(h2[:, :j], h[:, :j])
-            assert (h2[:, j] - h[:, j]).abs().max() > 1e-2
-
         # un ancla con las posiciones 0..a-2048 (no las ve) y a-2047 (la ultima)
-        uno = (ids[:1], b_pos[:1])
+        uno = (ids[:1], b_pos[:1], None, pos)
         ultima = a - ventana + 1
         hasta = torch.arange(ultima + 1)[None]
-        h1 = m(*uno, feat, pos, hasta)
-        lejos = feat.clone()
-        lejos[:ultima] = -feat[:ultima]
-        _igual(m(*uno, lejos, pos, hasta), h1)
-        _igual(m(*uno, feat, pos, torch.tensor([[ultima]])), h1)
-        borde = feat.clone()
-        borde[ultima] = -feat[ultima]
-        assert (m(*uno, borde, pos, hasta) - h1)[:, 0].abs().max() > 1e-2
+        h1 = m(*uno, hasta, kv=kv)
+        lejos = _alterar(kv, torch.arange(ultima))
+        _igual(m(*uno, hasta, kv=lejos), h1)
+        _igual(m(*uno, torch.tensor([[ultima]]), kv=kv), h1)
+        borde = _alterar(kv, torch.tensor([ultima]))
+        assert (m(*uno, hasta, kv=borde) - h1)[:, 0].abs().max() > 1e-2
+
+        for j in (1, 4, 7):
+            otro = ids[:1].clone()
+            otro[:, j] = filas[30]
+            h2 = m(otro, *uno[1:], hasta, kv=kv)
+            _igual(h2[:, :j], h1[:, :j])
+            assert (h2[:, j] - h1[:, j]).abs().max() > 1e-2
 
         capa = m.layers[0]
         x = torch.randn(2, T, 2048, generator=g)
