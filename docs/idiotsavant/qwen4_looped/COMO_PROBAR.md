@@ -60,8 +60,9 @@ Las pruebas de kernel de la KV int8 (segundos, sin modelo) son
 `pruebas_q4.py MODO --router-sk --fondo` levanta vLLM con `VLLM_Q4_ROUTER_SK=1` (el MoE
 con el router SK-43bf y el experto compartido como experto 256 del mismo Marlin MoE,
 PLAN 4.2) y comprueba en el registro del servidor que el modelo lo tomó (fila
-`llave MoE`: el aviso `[PLAN 4.2] MoE por SK-43bf` y ningún "VLLM_Q4_ROUTER_SK=1 pero";
-si dice `MAL`, corta). Modo `MODO+router_sk`; se puede sumar a las otras llaves. Las
+`llave MoE`: el aviso `[PLAN 4.2] MoE por SK-43bf` y ningún "VLLM_Q4_ROUTER_SK=1 pero"
+de una capa del tronco; con `mtpN`, la capa del MTP en el fork en los dos rangos, porque
+sus expertos son bf16; si dice `MAL`, corta). Modo `MODO+router_sk`; se puede sumar a las otras llaves. Las
 pruebas de kernel (segundos, sin modelo) son `tests/idiotsavant/test_sk43bf.py` y
 `tests/idiotsavant/test_moe_q4.py`.
 

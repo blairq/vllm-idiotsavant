@@ -427,16 +427,34 @@ def ultimo_error(log: pathlib.Path) -> str:
     return ultima_linea(log)[-200:]
 
 
-def revisar_router_sk(log: pathlib.Path, panel: Panel) -> None:
-    """Fila ``llave MoE``: el modelo tomo VLLM_Q4_ROUTER_SK=1 (PLAN 4.2)."""
+def revisar_router_sk(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
+                      modo: str) -> None:
+    """Fila ``llave MoE``: el modelo tomo VLLM_Q4_ROUTER_SK=1 (PLAN 4.2): el aviso de
+    SK-43bf esta y ninguna capa del tronco lo rechazo. Con mtpN, cada rango deja en
+    el fork las capas del MTP (sus expertos son bf16, ``re:.*mtp.*`` en el ignore de
+    q4-w4-mtp): un rechazo por capa del MTP y por rango, ni mas ni menos."""
+    tp = 2
     texto = log.read_text(errors="replace")
-    ok = ("[PLAN 4.2] MoE por SK-43bf" in texto
-          and "VLLM_Q4_ROUTER_SK=1 pero" not in texto)
+    tomo = "[PLAN 4.2] MoE por SK-43bf" in texto
+    rechazos = [ln for ln in texto.splitlines() if "VLLM_Q4_ROUTER_SK=1 pero" in ln]
+    mtp_por_rango = {str(r): 0 for r in range(tp)}
+    tronco = 0
+    for ln in rechazos:
+        m = re.search(r"Worker_TP(\d+).*VLLM_Q4_ROUTER_SK=1 pero (\S+) no va por", ln)
+        if m and re.search(r"(^|\.)mtp\.", m.group(2)) and m.group(1) in mtp_por_rango:
+            mtp_por_rango[m.group(1)] += 1
+        else:
+            tronco += 1
+    mtp = 0
+    if modo.startswith("mtp"):
+        cm = json.loads((datos / "q4-w4-mtp" / "config.json").read_text())
+        mtp = cm.get("text_config", cm).get("mtp_num_hidden_layers") or 1
+    ok = tomo and tronco == 0 and all(n == mtp for n in mtp_por_rango.values())
     panel.anotar(f"llave MoE    {'ok ' if ok else 'MAL'} VLLM_Q4_ROUTER_SK=1: "
-                 f"{'el servidor' if ok else 'NO'} usa SK-43bf y el compartido "
-                 "como experto 256")
+                 f"SK-43bf {'si' if tomo else 'NO'}, {tronco} capas del tronco en el "
+                 f"fork, MTP en el fork {sum(mtp_por_rango.values())} de {tp * mtp}")
     if not ok:
-        raise SystemExit(f"VLLM_Q4_ROUTER_SK=1 no llego al modelo: ver {log}")
+        raise SystemExit(f"VLLM_Q4_ROUTER_SK=1 no llego entero al modelo: ver {log}")
 
 
 def revisar_gemm_juntas(log: pathlib.Path, panel: Panel, datos: pathlib.Path) -> None:
@@ -586,7 +604,7 @@ def main() -> None:
             if a.gemm_juntas:
                 revisar_gemm_juntas(log, panel, datos)
             if a.router_sk:
-                revisar_router_sk(log, panel)
+                revisar_router_sk(log, panel, datos, a.modo)
             if a.ar_moe_i8:
                 revisar_ar_moe_i8(log, panel, datos, a.modo)
         bateria(s, tk, a, fila)
