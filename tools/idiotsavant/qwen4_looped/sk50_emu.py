@@ -66,7 +66,7 @@ Precisiones
   mismo que cada uno de sus caminos corrido como cadena.
 * El kernel corre con FTZ: un operando o un resultado fp32 subnormal vale cero con su
   signo. Aca lo hacen ``mul``, ``suma`` y ``fma`` con el resultado y ``ftz`` con lo que
-  se lee en fp32 (pasa cuando se multiplican varias ``e`` chicas: ``e`` llega a 1.8e-35).
+  se lee en fp32 (pasa al multiplicar varias ``e`` chicas: ``e`` llega a 1.8e-35).
 
 Reproducir el camino aceptado en otro kernel (materializar un estado) es aplicar, en
 orden, ``S <- e S + d~ k~^T`` con las filas de la cinta: sin productos con el estado.

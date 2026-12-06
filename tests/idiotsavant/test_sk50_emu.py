@@ -527,7 +527,9 @@ static inline unsigned min(unsigned a, unsigned b) { return a < b ? a : b; }
 static inline unsigned max(unsigned a, unsigned b) { return a > b ? a : b; }
 template <class T> static inline T __ldg(const T* p) { return *p; }
 // .ftz: un operando o un resultado subnormal vale cero con su signo
-static inline float ftz(float x) { return fabsf(x) < 0x1p-126f ? copysignf(0.f, x) : x; }
+static inline float ftz(float x) {
+    return fabsf(x) < 0x1p-126f ? copysignf(0.f, x) : x;
+}
 static inline float __fmaf_rn(float a, float b, float c) {
     return ftz(fmaf(ftz(a), ftz(b), ftz(c)));
 }
