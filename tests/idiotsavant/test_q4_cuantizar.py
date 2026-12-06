@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """La tuberia del checkpoint W4 de Qwen4 (PLAN fase 2).
 
-``tools/idiotsavant/qwen4_looped/cuantizar_q4.py`` sobre el modelo chico de
-``test_q4_simular.py`` con la disposicion del checkpoint publicado (prefijo
-``model.language_model.``, expertos fundidos, vision y MTP) y la tabla PLE en FP8 en
-otro directorio. Garantiza:
+``tools/idiotsavant/qwen4_looped/cuantizar_q4.py`` sobre el modelo chico fijo
+(``tests/idiotsavant/datos/q4_chico``, 8 capas) escrito en tmp con la disposicion del
+checkpoint publicado (``base.publicar``: prefijo ``model.language_model.``, expertos
+fundidos, vision y MTP) y la tabla PLE en FP8 en otro directorio. Garantiza:
 
 - lo que escribe se vuelve a leer con ``cuant.leer_lineal`` y ``cuant.leer_expertos``
   y da los pesos decuantizados que se midieron al cuantizar (el error de cada lineal
@@ -12,8 +12,9 @@ otro directorio. Garantiza:
   peso original con ese error; son los mismos bits que deja el simulador con la misma
   calibracion (las dos herramientas cuantizan con el mismo codigo);
 - el resto va como en el BF16 (la PLE, los bytes FP8 con su escala), sin MTP, y el
-  config.json es qwen4_exp con compressed-tensors (lo no cuantizado en ``ignore``) y
-  el bloque de rotacion de entrada;
+  config.json es qwen4_exp con compressed-tensors (lo no cuantizado en ``ignore``),
+  ``layer_types`` con ``full_attention`` (el nombre que conoce el fork) y el bloque de
+  rotacion de entrada;
 - cortar calibrar o cuantizar a mitad y relanzar da los mismos archivos que correr de
   corrido, y las Hessianas se borran al cuantizar cada capa;
 - ``estado`` y ``ensayo`` no escriben nada, y ``ensayo`` falla con codigo 2 si algo
@@ -46,6 +47,7 @@ referencia = base.referencia
 q4c = base.herramienta("cuantizar_q4")
 
 N0 = "16"
+CAPAS = pruebas.CAPAS_TOTAL
 PREF = "model.language_model."
 
 
@@ -60,10 +62,9 @@ def _un_hilo():
 @pytest.fixture(scope="module")
 def chico(tmp_path_factory):
     d = tmp_path_factory.mktemp("q4_cuant")
-    modelo = pruebas.modelo_q4()
+    modelo = base.modelo_chico()
     base.publicar(modelo, d / "bf16", d / "fp8")
     (d / "bf16" / "tokenizer.json").write_text("{}")
-    np.save(d / "calib.npy", base.ventanas(4, 32))
     r = types.SimpleNamespace(dir=d, modelo=modelo)
     r.trabajo, r.salida = d / "trabajo", d / "salida"
     correr(r, "calibrar")
@@ -73,8 +74,8 @@ def chico(tmp_path_factory):
 
 def comunes(chico, trabajo=None, salida=None):
     a = ["--modelo", str(chico.dir / "bf16"), "--ple", str(chico.dir / "fp8")]
-    a += ["--calib", str(chico.dir / "calib.npy"), "--dispositivo", "cpu"]
-    a += ["--dtype", "fp32", "--micro", "2", "--apartar", "2", "--n0", N0]
+    a += ["--calib", str(pruebas.VENTANAS), "--dispositivo", "cpu"]
+    a += ["--dtype", "fp32", "--micro", "1", "--apartar", "1", "--n0", N0]
     a += ["--trabajo", str(trabajo or chico.trabajo)]
     return a + ["--salida", str(salida or chico.salida), "--cada", "0.01"]
 
@@ -144,8 +145,8 @@ def test_mismos_bits_que_el_simulador(chico, tmp_path):
     """Con la misma calibracion, el simulador deja los mismos tensores W4."""
     mod = referencia.Modelo(chico.dir / "bf16", chico.dir / "fp8", "cpu", "fp32")
     r = sim.Receta(n0=float(N0))
-    datos = sim.preparar_pesos(mod, chico.trabajo, tmp_path, r, range(4))
-    for i in range(4):
+    datos = sim.preparar_pesos(mod, chico.trabajo, tmp_path, r, range(CAPAS))
+    for i in range(CAPAS):
         propio, _ = datos(i)
         t = leer(chico.salida / f"capa_{i:02d}.safetensors")
         assert len(propio) >= 3 * 5 + 3 * 3 + 9 * 8
@@ -183,6 +184,11 @@ def test_resto_y_config(chico):
     assert cfg["model_type"] == "qwen4_exp"
     assert cfg["architectures"] == ["Qwen4ExpForConditionalGeneration"]
     assert cfg["text_config"]["model_type"] == "qwen4_exp_text"
+    # El origen (guardado por transformers) dice indexed_attention; el fork, no.
+    origen = json.loads((chico.dir / "bf16" / "config.json").read_text())
+    assert "indexed_attention" in origen["text_config"]["layer_types"]
+    fijo = json.loads((base.DATOS / "config.json").read_text())
+    assert cfg["text_config"]["layer_types"] == fijo["layer_types"]
     qc = cfg["quantization_config"]
     assert qc["quant_method"] == "compressed-tensors"
     ign = set(qc["ignore"])
@@ -205,7 +211,7 @@ def test_resto_y_config(chico):
     }
     assert (salida / "tokenizer.json").exists()
     informe = json.loads((salida / "informe_q4.json").read_text())
-    assert sorted(informe) == ["0", "1", "2", "3"]
+    assert sorted(informe, key=int) == [str(i) for i in range(CAPAS)]
 
 
 class Corta(referencia.Observador):
@@ -267,10 +273,10 @@ def test_retomar_da_lo_mismo(chico, tmp_path, monkeypatch):
 def test_estado_y_ensayo_no_escriben(chico, tmp_path, capsys):
     antes = {d: _arbol(d) for d in (chico.trabajo, chico.salida, chico.dir / "bf16")}
     q4c.main(["estado", "--trabajo", str(chico.trabajo), "--salida", str(chico.salida)])
-    assert "cuantizadas 4/4" in capsys.readouterr().out
+    assert f"cuantizadas {CAPAS}/{CAPAS}" in capsys.readouterr().out
     q4c.main(["estado", "--json", "--trabajo", str(chico.trabajo)])
     e = json.loads(capsys.readouterr().out)
-    assert e["calibradas"] == 4 and e["marcas"]["CALIBRACION_TERMINADA"]
+    assert e["calibradas"] == CAPAS and e["marcas"]["CALIBRACION_TERMINADA"]
     correr(chico, "ensayo")
     texto = capsys.readouterr().out
     assert "[ensayo] todo ok" in texto and "FALLA" not in texto
@@ -281,7 +287,7 @@ def test_estado_y_ensayo_no_escriben(chico, tmp_path, capsys):
     nuevo_t, nuevo_s = tmp_path / "no" / "t", tmp_path / "no" / "s"
     q4c.main(["estado", "--trabajo", str(nuevo_t), "--salida", str(nuevo_s)])
     malo = tmp_path / "malo.npy"
-    np.save(malo, np.full((4, 32), 10**6))
+    np.save(malo, np.full((3, 40), 10**6))
     argv = ["ensayo", *comunes(chico, nuevo_t, nuevo_s), "--calib", str(malo)]
     with pytest.raises(SystemExit) as fin:
         q4c.main(argv)
