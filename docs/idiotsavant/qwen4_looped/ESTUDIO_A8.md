@@ -3,182 +3,278 @@
 Pregunta: con activaciones int8 y KV int8, ¿sirve Hadamard + int8 por token (por
 token-cabeza en la KV)? ¿Hay algo mejor que entre en los kernels enteros de sm86?
 
-**Estado de los datos.** No hay capturas reales de las entradas de cada subcapa ni de la
-K/V de la QSA: `capas_q4.py` guarda solo el residuo de 4 streams y las salidas de la
-atención y del MoE (`datos/t/capas/base32/`). La captura real está escrita y **sin
-correr** (pide aprobación, abajo). Lo que sigue sale de:
+**Respuesta.** Sí: con datos reales, la Hadamard baja el error int8 entre 1,25× y 4,5×
+según la familia (salvo `o_proj` de la capa 19, donde la H por cabeza no gana nada), y ningún otro esquema que entre en los kernels le gana. Recorte,
+SmoothQuant, μ-law y escala estática quedan todos atrás. Dos correcciones al plan:
 
-- **real, Qwen4**: la cresta de B7 (`datos/t/cresta.tsv`) llevada a SQNR con
-  `SQNR = 52,9 − 20·log10(cresta)` (int8 simétrico por fila, ruido de redondeo
-  uniforme). Archivo: `datos/t/estudio_a8/analitico.tsv`.
-- **sintético con pesos reales**: pesos W4 servidos (`datos/q4-w4`, capas 3, 19, 37 y
-  39) y activaciones gaussianas con 4 outliers por fila ajustados a la cresta medida de
-  esa capa y familia, en dos modelos (`canal`: canales fijos; `token`: al azar).
-  Archivos: `sint_lineales.tsv`, `sint_kv.tsv` (mismo directorio). La fórmula vale por
-  fila; el SQNR de todo el tensor lo mandan las filas de cresta alta: con la cresta
-  mediana la fórmula queda a 0,2–0,5 dB del sintético donde p50 y p99 están cerca
-  (`in_proj_qkvz`, `moe`, `out_proj` de la capa 37) y sobreestima 1,4–5,7 dB donde no
-  (`qkv_proj` c3: 37,6 contra 31,9). Por eso las tablas usan la p99.
-- **real, otro modelo (27B, Qwen3.8)**: la tabla de KV de
-  `genesis-vllm-patches/README.md` §"What each KV format actually costs" (volcados
-  reales, capas 3 y 35, 8.204 tokens).
+- `o_proj` y `out_proj` piden una H más ancha que la de una cabeza.
+- En la KV conviene rotar K y también V.
 
-Scripts: `tools/idiotsavant/qwen4_looped/estudio_a8_sint.py` (lo de hoy, solo pesos, ~2
-min en CPU) y `estudio_a8.py` (la captura real, sin correr).
+La ruta entera de `sk44` tiene un problema de resolución en la escala de V que hay que
+arreglar antes de fijar el formato.
 
-## 1. Lo que concluyó G0a y lo que agrega este estudio
+## Datos
 
-B7 (PRUEBAS_GPU.md, `cresta.tsv`): cresta p99 sin rotar 14–38 en todas las familias; con
-la rotación del plan 3,2–4,8, salvo `o_proj` 8,9 y `out_proj` 36,8 → "se rotan todas".
-En SQNR int8 por token (`analitico.tsv`, mediana sobre capas de la cresta p99 de filas;
-"peor" = peor capa):
+**Reales** (`estudio_a8.py todo`, corrida del 2026-12-06, 4 min 26 s, registro
+`datos/t/estudio_a8/avance.log`):
 
-| Familia | dim / bloque del plan | sin rotar p99 (peor) | con plan p99 (peor) |
+- Se recalcularon en CPU las capas 3, 4, 19, 20, 37 y 39 desde los residuos de
+  `datos/t/capas/base32`: 2 ventanas × 2048 tokens de `calib.eval.npy`, pesos BF16
+  editados.
+- La ventana 0 calibra (escala estática, recorte, SmoothQuant) y todo se mide en la
+  ventana 1.
+- El error de salida se mide con los pesos W4 servidos (`datos/q4-w4`); la HC y el
+  lm_head usan sus pesos BF16.
+- Resultados: `lineales.tsv`, `kv.tsv`, `validacion.tsv` (todo en `datos/t/estudio_a8/`).
+
+**Validación** (`validacion.tsv`): error relativo de la capa recalculada contra la
+guardada en base32, ventanas v0 / v1, con tope 1e-4.
+
+| Capa | v0 | v1 | Resultado |
 | --- | --- | --- | --- |
-| `in_proj_qkvz` | 2048 / 2048 s | 31,1 (24,1) dB | 39,7 (39,3) dB |
-| `qkv_proj`, `indexer` | 2048 / 2048 s | 30,3 (22,1) | 39,7 (39,7) |
-| `moe` (gate_up, router) | 2048 / 2048 s | 33,4 (26,6) | 39,7 (39,5) |
-| `down_proj` (expertos) | 512 / 512 | 28,3 (26,0) | 40,6 (40,5) |
-| `down_proj_comp` | 512 / 512 | 29,4 (27,1) | 40,6 (40,3) |
-| `o_proj` | 4096 / **256 por cabeza** | 30,4 (24,4) | **36,6 (33,9)** |
-| `out_proj` (GDN) | 4096 / **128 por cabeza** | 25,3 (21,2) | **33,2 (21,6)** |
-| `lm_head` (hoy sin rotar) | 2048 / — | 25,6 | 39,8 si se rotara |
-| bf16 (hoy, referencia) | — | ~55 dB (sintético, `sint_lineales.tsv`) | |
+| 3 | 3,3e-7 | 3,6e-7 | ok |
+| 4 | 3,4e-7 | 3,5e-7 | ok |
+| 19 | **1,1e-3** | **1,3e-3** | MAL |
+| 20 | 2,5e-5 | 2,5e-5 | ok |
+| 37 | **3,2e-4** | 2,2e-7 | MAL |
+| 39 | **2,4e-4** | 5,0e-7 | MAL |
 
-40 dB ≈ 1,0 % de error relativo; 33 dB ≈ 2,2 %; 21,6 dB ≈ 8,3 %. bf16 da 0,15–0,19 % en la
-salida de la lineal (`sint_lineales.tsv`, filas `bf16 (hoy)`).
+- **Capas 37 y 39**: la ventana de evaluación (v1) coincide a 1e-7, así que sus cifras
+  son de las mismas activaciones que base32.
+- **Capa 19**: CPU y placa difieren en un 0,1 % de la salida en las dos ventanas. La
+  causa no está verificada; puede ser un empate en el top-k del router que cambia un
+  experto en algún token.
+- **Qué vale de la capa 19**: sus activaciones son un forward real del modelo sobre la
+  misma entrada, y los errores que se miden (0,3–3 %) son 3 a 30 veces mayores que esa
+  diferencia. Sirven para comparar esquemas, pero no son bit a bit las de base32.
+- **Formas**: 2048 filas por familia (16.384 en `down_proj`, que son 8 expertos por
+  token).
+- **Máscara de la QSA**: causal en las 3 capas (0 entradas distintas). El indexador elige
+  todo con 2048 tokens.
 
-**Lo nuevo:** la rotación por cabeza de `o_proj` y `out_proj` deja la diferencia de
-magnitud *entre* cabezas (cresta rotada p99 9,6 y hasta 36,8 en `out_proj`). Una Hadamard
-del ancho entero de la fila (por placa: con TP=2 cada placa ve 8 o 16 cabezas = 2048)
-la reparte; con Hadamard de cualquier vector las coordenadas salen casi gaussianas, así que
-se espera cresta ~4–4,5 y ~40 dB. *Esto es un supuesto*: el sintético no modela la
-disparidad entre cabezas (ahí H128 y H4096 empatan) y hay que confirmarlo con la captura.
+**Sintéticos** (cresta de B7 + pesos reales; ver Anexo): quedan solo como contraste. Lo
+real los reemplaza.
 
-## 2. Esquemas comparados (sintético, pesos reales; `sint_lineales.tsv`)
+## 1. Lineales: error relativo de la salida, datos reales
 
-Error relativo de la salida de la lineal, capa 3 `qkv_proj` / capa 37 `out_proj`,
-modelo `canal` (el `token` da lo mismo salvo donde se indica):
+Columnas:
 
-| Esquema | qkv_proj c3 | out_proj c37 | Comentario |
-| --- | --- | --- | --- |
-| bf16 (hoy) | 0,18 % | 0,18 % | |
-| tensor, escala estática (calibrada en otra ventana) | 13,5 % | 9,3 % | descartado |
-| por token | 2,55 % | 6,6 % | |
-| por token, 2 escalas (mitades) | 2,55 % | 6,6 % | ≈ por token |
-| por token + H del plan | **0,80 %** | **0,86 %** (H128) | |
-| por token + H completa | 0,80 % | 0,71 % (H4096) | |
-| por token + H completa, 2 escalas | 0,74 % | 0,56 % | gratis con TP=2 fila |
-| recorte óptimo en MSE (con o sin H) | r = 1,0 siempre | r = 1,0 | no paga |
-| SmoothQuant α=0,5 + token | 1,24 % (`token`: 5,3 %) | 1,28 % (`token`: 19 %) | peor que H; pide GPTQ nuevo |
-| μ-law 8 bits | 1,12 % | 0,64 % | no entra en `mma` s8 |
-| int16 por token | 0,01 % | 0,03 % | Marlin no tiene camino int16 |
+- **bf16**: la activación en bf16, que es como se sirve hoy.
+- **token**: int8 por token, sin rotar.
+- **plan**: int8 por token con la rotación de `cuant.rotacion_de`.
+- **mejor H**: Hadamard del ancho entero de la fila.
 
-Con H, el error de salida ≈ el de la activación (40–42 dB → 0,7–0,9 %), ~4–5× el piso de
-bf16. Recorte, SmoothQuant y μ-law no le ganan a la Hadamard en ningún caso medido; el
-SmoothQuant además empeora mucho si los outliers no caen siempre en los mismos canales.
+Rangos sobre las capas medidas. Fuente: `lineales.tsv`.
 
-## 3. KV de la QSA (prioridad del dueño)
+| Familia (capas) | bf16 | token | plan | mejor H | plan / bf16 |
+| --- | --- | --- | --- | --- | --- |
+| `qkv_proj` (3, 19, 39) | 0,05–0,09 % | 0,57–0,93 % | **0,25–0,42 %** | = plan (H2048 s) | 4,5–4,8× |
+| `indexer` (3, 19, 39) | 0,09–0,10 % | 0,82–0,97 % | 0,38–0,46 % | = plan | 4,0–4,6× |
+| `in_proj_qkvz` (4, 20, 37) | 0,07–0,09 % | 0,55–0,74 % | 0,28–0,38 % | = plan | 4,2–4,8× |
+| `moe` (todas) | 0,11–0,13 % | 0,84–1,15 % | 0,50–0,67 % | = plan | 4,7–5,0× |
+| `down_proj` (todas) | 0,16–0,19 % | 2,15–2,85 % | 0,63–0,83 % | = plan (H512) | 4,0–4,5× |
+| `down_proj_comp` (todas) | 0,13–0,20 % | 1,60–2,69 % | 0,56–0,87 % | = plan | 3,9–4,4× |
+| `o_proj` c3 / c19 / c39 | 0,19 / 0,63 / 0,28 % | 2,28 / 3,53 / 3,26 % | **1,13 / 3,50 / 1,69 %** (H256) | 0,91 / 2,99 / 1,39 % (H4096) | 5,6–6,0× (plan), 4,8–4,9× (H4096) |
+| `out_proj` c4 / c20 / c37 | 0,12 / 0,24 / 0,20 % | 2,04 / 2,83 / 7,47 % | **1,07 / 1,88 / 2,03 %** (H128) | 0,61 / 1,16 / 1,04 % (H4096) | 7,9–10× (plan), 4,9–5,2× (H4096) |
+| `xn_attn`, `xn_mlp` (HC, 8192) | 0,05–0,08 % | 0,59–1,49 % | sin plan | 0,28–0,58 % (H8192) | ~5–7× |
+| `up_attn`, `up_mlp` (HC, 256) | 0,08–0,13 % | 0,63–2,29 % | sin plan | 0,21–0,57 % (H256) | 1,6–4,7× |
+| `xn_final` / `lm_head` | 0,06 / 0,18 % | 2,04 / 3,95 % | sin plan | 0,41 / 0,80 % (H8192 / H2048) | 6,8 / 4,4× |
 
-Esquemas: `th` = int8 por (token, cabeza) sin rotar; `thH` = lo mismo con signos +
-Hadamard 256 dentro de la cabeza (lo que hacen `sk18h_escribir2` y `sk44_emu`). Error
-relativo de logits q·k, KL de la atención, error de P·V y de la subcapa entera
-(compuerta + o_proj W4).
+**Lo que dicen los datos reales:**
 
-**Sintético** (`sint_kv.tsv`; entrada sintética por q/k/v_proj W4, q_norm/k_norm y RoPE
-reales; la K sale casi gaussiana, cresta p50/p99 ≈ 3,2/4,5, y la atención es casi
-uniforme, lo que infla el error relativo de P·V):
+- **La ganancia de rotar** es de 1,7–2,3× en `qkv_proj`/`in_proj`, 1,25–2,2× en `moe`,
+  2,7–4,5× en `down_proj` y 1,5–3,7× en `out_proj`. Es menor que en lo sintético, pero real en
+  todas las familias.
+- **Con H, el error int8 queda en ~4–5× el de bf16** en casi todo.
+- **Las únicas familias que pasan del 1 % con la rotación del plan** son `o_proj` y
+  `out_proj`:
+  - Su rotación por cabeza (H256 y H128) no iguala las cabezas entre sí.
+  - La H del ancho entero (4096) baja el error un 14–19 % en `o_proj` y un 38–49 % en
+    `out_proj`, y deja la relación con bf16
+    igual que en el resto de las familias (~5×).
+  - En `o_proj` c19 hasta bf16 da 0,63 %: la salida de esa capa se cancela y cualquier
+    ruido pesa más. Ahí el 3 % es amplificación de los pesos, no una falla del int8.
+- **La variante por placa** (TP=2: cada placa rota sus 2048 con su escala) **no está
+  medida**: el análisis `extra` sobre las capturas no se pudo correr (ver §5).
+  - H4096 es su cota de ganancia.
+  - "token + H4096 con 2 escalas" (`lineales.tsv`) da 0,87 / 2,89 / 1,34 % en `o_proj` y
+    0,58 / 1,11 / 0,99 % en `out_proj`.
+- **Recorte óptimo**: sale r = 1,0 en todo salvo `xn` (r = 0,95, gana ~1 %). No paga.
+- **SmoothQuant α = 0,5**: peor que el plan en todas las filas y a menudo peor que sin
+  rotar (`down_proj` 2,5–3,3 % contra 0,6–0,8 %). Además pide GPTQ nuevo. Descartado.
+- **Escala estática por tensor**: 1,5–27 %. Descartada.
+- **μ-law** (0,4–4,8 %): siempre peor que H y no entra en `mma` s8.
+- **int16**: < 0,015 %, pero Marlin no tiene camino int16.
+- **Dos escalas por token con H**: 4–6 % menos de error, y salen gratis en las lineales
+  de fila con TP=2 (`o_proj`, `out_proj`, `down_proj`).
+- **HC**: `xn` (8192) y `up` (256) no tienen rotación en el plan porque hoy van en BF16.
+  Si la HC se cuantiza a int8 (G-HC), sin rotar daría 0,6–2,3 % y con H 0,2–0,6 %. O
+  sea: **la HC en int8 necesita rotar sus entradas**:
+  - una FWHT de 8192 (o de 2048 por stream: H512 por bloques da 0,36–0,39 % en c3 y c4,
+    contra 0,28–0,32 % con H8192);
+  - una FWHT de 256 dentro de `sk41`.
 
-| Capa | K bf16 \| V bf16 (P·V) | K th \| V th | K thH \| V th | K thH \| V thH | + q int8 | sk44 entero (64 consultas) / float igual |
-| --- | --- | --- | --- | --- | --- | --- |
-| 3 | 0,11 % | 0,49 % | 0,49 % | 0,47 % | 0,55 % | 0,99 % / 0,46 % |
-| 19 | 0,26 % | 1,12 % | 1,09 % | 1,09 % | 1,36 % | 1,82 % / 1,32 % |
-| 39 | 0,22 % | 0,96 % | 0,93 % | 0,88 % | 1,08 % | 2,14 % / 1,06 % |
+## 2. KV de la QSA, datos reales (`kv.tsv`)
 
-- Solo K: logits th 5,3e-3 → thH 5,0e-3 (capa 3), 6,6e-3 → 6,1e-3 (capa 39): la rotación
-  gana 4–7 % sobre una K que ya es casi gaussiana. Por token (una escala para las 2
-  cabezas) es ~7 % peor que por token-cabeza. La equalización por canal de K (plegable en
-  q_norm/k_norm, costo 0) no agrega nada sobre thH.
-- Solo V: th → thH 4,2e-3 → 4,0e-3 (capa 3), 7,1e-3 → 6,5e-3 (capa 39).
-- **27B real** (otro modelo, misma forma de cabeza): error de la salida de atención th
-  0,31 % / 0,79 % → thH **0,22 % / 0,39 %** (capas 3 / 35). Ahí la K real tiene outliers
-  de canal y la rotación la parte a la mitad.
-- **Hallazgo en sk44:** la emulación entera da 1,4–2,1× el error del mismo esquema en
-  float, en las mismas consultas. Parte sale de la escala de V: `svf` es de 11 bits
-  relativa a `2^ev` con margen 64 (`sk44_emu.MARGEN`, `VSH = 11`); su mediana es 69 en
-  la capa 3 y 55 en la 39 (columna `escalas_sk44`), un escalón de ~1,6 % en la escala de
-  cada token-cabeza. Aislado en float (fila `escala svf de sk44`): +11 % de error en P·V
-  en la capa 3 y +13 % en la 39; en la 19, con mediana 278, +0,5 %. La K (`skf` ~1.000, 64 bits) no tiene ese problema. El resto
-  de la diferencia (softmax en Q8, pesos Q15, planos hi/lo) está sin separar.
+Esquemas:
 
-### Recomendación para la KV
+- **th**: int8 por (token, cabeza).
+- **thH**: lo mismo, con signos + Hadamard 256 dentro de la cabeza.
+- **subcapa**: atención + compuerta + o_proj, que es lo que llega al residuo.
 
-**Adoptar como predeterminado: int8 por token-cabeza, K rotada (signos + H256 dentro de
-la cabeza), V sin rotar.** Es el formato que ya escribe `sk18h_escribir2` (ROTV=0) y que
-lee `sk44_qsa_decode`. Costo en los kernels:
+Capas 3 / 19 / 39.
 
-- **Escritura** (`sk18h_escribir2`, o el `sk47` de Qwen4): la FWHT de 256 se hace en
-  registros (`fwht_lanes`: 3 etapas por lane + 5 de shuffle) en el mismo lanzamiento que
-  ya busca el máximo. Cero lanzamientos extra.
-- **Lectura en decode** (`sk44_qsa_decode`): costo 0 en K. La q se rota con los mismos
-  signos y la misma H (`sk18h_prep2` / `sk44_emu.preparar_q`, una FWHT 256 por cabeza Q
-  en el kernel que ya cuantiza q). La rotación **no** se puede plegar en los pesos de
-  q_proj: va después de q_norm y de RoPE, que dependen de la posición.
-- **Prefill**: se decuantizan los bloques tocados a fp16 (la K queda rotada) y se rota q
-  con la FWHT entera, como `_rotar_q_prefill` del 27B (`sk18_attn.py:189`). En el 27B
-  esto costó −1,4 % de prefill a 10 mil tokens (README de genesis). El indexador usa su
-  propia clave (`index_qk_proj`, 128) y no se entera.
-- **V rotada** solo si la captura real muestra ganancia: obliga a des-rotar O antes de
-  la compuerta sigmoide (elemento a elemento, no conmuta), una FWHT 256 en el epílogo de
-  `sk44` (como `sk18i_salida`). En lo sintético gana 4–8 %.
-- `kv_formato.FORMATO` sube con cualquier cambio de formato; la capa MTP (atención
-  completa) tiene que usar el mismo.
-
-**Qué me haría no recomendarlo:** (1) que en la K real de Qwen4 la cresta por
-token-cabeza ya sea baja (≤ ~5) y thH gane < 10 % sobre th: entonces la FWHT de q en
-prefill no se paga; (2) que el KL de punta a punta con KV int8 (rotada o no) supere el
-tope de G1 en alguna capa: ahí va bf16 en esa capa, no otra rotación; (3) que el error
-lo domine el formato de `sk44` (escala `svf` de 11 bits y softmax entero) y no el int8:
-rotar no arregla eso. Antes de fijar el formato conviene darle a V una escala con más
-resolución (p. ej. exponente propio por token-cabeza + mantisa de 11 bits, o el producto
-de 64 bits que ya usa K): es una propuesta, sin medir.
-
-## 4. Tabla de recomendación por familia
-
-Costos: "FWHT" = una transformada entera fundida en el kernel que ya cuantiza (como
-`sk42_had_q8` para 2048 o `sk23m` para 512); "nuevo ckpt" = repetir GPTQ con los pesos
-rotados (`cuant.rotar_hessiana`, sin recalibrar).
-
-| Familia | Esquema | Error esperado vs bf16 (0,15–0,19 %) | Costo por paso | ¿Checkpoint? |
+| Esquema | Logits | KL atención | P·V | Subcapa |
 | --- | --- | --- | --- | --- |
-| `in_proj_qkvz`, `qkv_proj`, `indexer`, `moe` | token + H2048 con signos (plan) | ~1,0 % (39,7 dB p99) | 1 FWHT 2048 por subcapa (`sk42`), fundida con el int8 | nuevo (W·R) |
-| `down_proj`, `down_proj_comp` | token + H512 (plan) | ~0,9 % (40,6 dB) | dentro de `sk23m` (SiLU·mul + H512 + int8) | nuevo |
-| `o_proj` | token + **H del ancho por placa (2048)** en vez de H256 por cabeza | ~1,5 % hoy (36,6 dB) → ~1 % *estimado* | FWHT 2048 en vez de 8×256: mismo lanzamiento, 3 etapas más | nuevo (rotación distinta del plan) |
-| `out_proj` | token + **H2048 por placa** en vez de H128 por cabeza | ~2,2 % hoy, 8,3 % en la peor capa → ~1 % *estimado* | ídem | nuevo |
-| `lm_head` | bf16 (como hoy); si va W4A8: token + H2048 | 0,2 % / ~1 % | FWHT 2048 | nuevo si se cuantiza |
-| HC (`xn`, `up`) | fuera de este estudio (G-HC, otro trabajo); con H por bloques 2048: 37,6 dB p99 | | | |
-| KV QSA | int8 token-cabeza, K rotada H256, V sin rotar | logits ~4× bf16 (sintético); 27B real 0,22–0,39 % | 0 lanzamientos; FWHT en escritura y en q | no (no toca pesos) |
+| K bf16, V bf16 (hoy) | 0,080 / 0,066 / 0,092 % | 3,7 / 6,2 / 4,5e-6 | 0,13 / 0,08 / 0,12 % | 0,14 / 0,24 / 0,17 % |
+| K th, V th | 0,34 / 0,29 / 0,40 % | 6,4 / 11,9 / 8,7e-5 | 0,63 / 0,39 / 0,62 % | 0,67 / 1,03 / 0,92 % |
+| K thH, V th | 0,33 / 0,25 / 0,38 % | 5,3 / 7,5 / 5,8e-5 | 0,61 / 0,34 / 0,57 % | 0,65 / 0,94 / 0,90 % |
+| **K thH, V thH** | 0,33 / 0,25 / 0,38 % | 5,3 / 7,5 / 5,8e-5 | **0,50 / 0,30 / 0,48 %** | **0,55 / 0,90 / 0,73 %** |
+| K thH, V th + q int8 (lo que emula `sk44` en float) | 0,47 / 0,35 / 0,53 % | 8,6 / 11,2 / 9,5e-5 | 0,66 / 0,38 / 0,61 % | 0,72 / 1,14 / 0,95 % |
+| Una escala por token para las 2 cabezas (K y V) | 0,37 / 0,31 / 0,43 % | | 0,70 / 0,43 / 0,73 % | 0,74 / 1,13 / 1,04 % |
 
-Lo que no recomiendo: escala estática por tensor (9–14 % sintético), recorte calibrado
-(el óptimo dio r = 1,0 en todo), SmoothQuant (peor que H y pide GPTQ nuevo), μ-law (no
-entra en `mma` s8), int16 (Marlin no lo tiene; solo tendría sentido en GEMV propias).
-Dos escalas por token: +0,3–2 dB con H, y con TP=2 en las lineales de fila (`o_proj`,
-`out_proj`, `down_proj`) salen gratis porque cada placa cuantiza su mitad.
+**Por separado** (la otra mitad en fp32):
 
-## 5. Lo que falta correr (pide aprobación)
+- **Rotar K baja**:
+  - el error de logits un 3 / 15 / 6 %;
+  - el KL de la atención un **16 / 37 / 34 %**;
+  - el P·V que se debe a K un **11 / 28 / 31 %**;
+  - el peor logit de la capa 19, de 0,21 a 0,09.
+- **Rotar V** baja su P·V un **24 / 18 / 19 %**.
+- **Equalizar K por canal** no agrega nada sobre la H.
 
-1. **Captura real** (CPU; `cuda:1` solo para las multiplicaciones del error), anotada en
-   COMO_PROBAR:
+Por el criterio que dejé escrito (no adoptar si la ganancia es < 10 %), **la rotación
+paga para K y también para V**.
 
-       .venv/bin/python tools/idiotsavant/qwen4_looped/estudio_a8.py todo --fondo
+**Lo que no se midió:** la cresta real de K y V por token-cabeza, que es parte del
+análisis `extra` no corrido. La ganancia medida ya decide la cuestión sin ella.
 
-   Recalcula las capas 3, 4, 19, 20, 37 y 39 desde `capas/base32` (no carga el modelo
-   entero ni levanta vLLM), valida contra la salida guardada (fila `ok`/`MAL`) y deja
-   `lineales.tsv`, `kv.tsv`, `validacion.tsv` y `cap_cXX.pt` en `datos/t/estudio_a8/`.
-   Duración **sin medir**: estimado 20–40 min. Decide: la K real, si thH le gana a th y
-   por cuánto, y si `o_proj`/`out_proj` piden H del ancho entero.
-2. **KL de punta a punta** con KV int8: `simular_w4a8.py --pesos fp --sin-a8
-   --sin-rotar todas --kv int8` (y `--kv sk44`). Hoy `--kv int8` no rota la K y `--kv
-   sk44` emula todo entero a ~0,17 s por posición (horas): para comparar th y thH haría
-   falta una opción `thH` en float en `simular_w4a8.py` y envolverlo con `panel_q4.py`.
-   No lo toqué.
+**`sk44` entero contra el mismo esquema en float** (64 consultas de la segunda mitad,
+mismas filas):
+
+| Capa | sk44 entero | float | Relación | Mediana de `svf` |
+| --- | --- | --- | --- | --- |
+| 3 | 1,04 % | 0,63 % | 1,6× | 131 |
+| 19 | 1,88 % | 0,33 % | **5,7×** | **24** |
+| 39 | 1,03 % | 0,63 % | 1,6× | 121 |
+
+- **Qué es `svf`**: la escala de V en 11 bits relativa a 2^ev, con margen 64
+  (`sk44_emu.py:47`, `:53`, `:244`).
+- **Efecto aislado en float** (fila `escala svf de sk44`): redondear la escala de V a esa
+  grilla suma **+49 % en la capa 19** (P·V de 0,34 a 0,51 %) y +2 % en las capas 3 y 39.
+- **El efecto en la ruta entera es mayor**:
+  - el peso del softmax (Q15) se multiplica por `svf` y se baja 11 bits
+    (`wp = (w·svf + 2^10) >> 11`, `sk44_emu.py:133`, `sk44_qsa_decode.cu:338`);
+  - con `svf` ≈ 24 el producto queda con ~9 bits y los pesos chicos se van a 0.
+- **Lo separado y lo no separado**: aislada en float, la escala de V explica ~1/9 del
+  exceso de la capa 19 (+0,17 puntos de 1,55). El resto es la pérdida de esa multiplicación más el softmax en Q8
+  y q int8, y no está separado.
+- **Causa**: en la capa 19 algún token (sumidero o activación masiva, sin verificar) pone
+  el máximo de V de la capa ~10–20× por encima de la V típica de un token-cabeza.
+
+**Arreglo propuesto (sin medir):** subir `VSH` de 11 a 15.
+
+- Qué cambia, en `sk44_emu.py:47` y `sk44_qsa_decode.cu:85`:
+  - `svf` ocupa sus 15 bits, `≤ 32767`, guardado igual en int16;
+  - en la escritura, el desplazamiento pasa de `>> (32 + ev)` a `>> (28 + ev)`
+    (`sk44_emu.py:244`; en el escritor de Qwen4, que hoy es `sk18h_escribir2.cu:102-105`
+    y será `sk47`);
+  - el recorte pasa a `1 << 15` (`sk44_emu.py:132`, `sk44_qsa_decode.cu:329`);
+  - el exponente del epílogo pasa de `ev + 11` a `ev + 15`.
+- Rangos: `w·svf` ≤ 32639 · 32767 < 2^30 entra en int32, y `wp` sigue ≤ 32639, que
+  cabe en los planos hi/lo s8.
+- Resolución: la escala de V pasa de ~9 a ~13 bits en la capa 19.
+- **No tocar el `sk18h_escribir2` del 27B en producción**: el cambio va en el camino de
+  Qwen4.
+
+## 3. Recomendación
+
+### KV (prioridad del dueño)
+
+**Predeterminado: int8 por token-cabeza con K rotada (signos + H256).** Es el formato que
+ya escriben `sk18h_escribir2` y `sk44_emu` y que lee `sk44_qsa_decode`.
+
+- **V también rotada.** Sobre K rotada gana 5–19 % en la subcapa; cuesta una FWHT 256
+  en el epílogo de `sk44` antes de la compuerta, como `sk18i_salida` con `ROTV=1` en el
+  27B.
+- **Error esperado**: subcapa 0,55–0,90 % contra 0,14–0,24 % de bf16, unas 4× (en
+  float, sin las pérdidas de la ruta entera).
+
+Costo de la rotación:
+
+| Dónde | Costo |
+| --- | --- |
+| Escritura | FWHT en registros dentro del mismo kernel; cero lanzamientos |
+| Lectura de K en decode | 0 en `sk44`: la q se rota en el kernel que ya la cuantiza (`sk18h_prep2` / `preparar_q`). No se puede plegar en q_proj: va después de q_norm y de RoPE |
+| Prefill | decuantizar a fp16 (K queda rotada) y rotar q, como `_rotar_q_prefill` (`sk18_attn.py:189`); en el 27B, −1,4 % de prefill a 10 mil tokens |
+| Indexador | no cambia |
+| Formato | subir `kv_formato.FORMATO`; la capa MTP usa el mismo formato |
+
+**Condición previa: el arreglo de `svf`.** Sin él, la ruta entera da 1,6–5,7× el error
+del mismo esquema en float, y eso borra la ganancia de rotar.
+
+**Qué me haría no recomendarlo:** que el KL de punta a punta con la KV int8 supere el
+tope de G1 aun con K y V rotadas y `svf` arreglado. En ese caso esa capa va en bf16.
+
+### Por familia
+
+| Familia | Esquema | Error real | ¿≤ 1 %? | Costo | Checkpoint |
+| --- | --- | --- | --- | --- | --- |
+| `qkv_proj`, `indexer`, `in_proj_qkvz`, `moe` (+ router con gate·R) | token + H2048 con signos | 0,25–0,67 % | sí | 1 FWHT 2048 por subcapa (`sk42_had_q8`) | GPTQ con W·R |
+| `down_proj`, `down_proj_comp` | token + H512 | 0,56–0,87 % | sí | dentro de `sk23m` | GPTQ con W·R |
+| `o_proj` | token + **H2048 por placa** (en lugar de H256 por cabeza), 2 escalas | con H4096: 0,87–2,89 % (c19: 4,6× su bf16) | no en c19 y c39 | FWHT 2048 en vez de 8×256, mismo lanzamiento | GPTQ con la rotación nueva |
+| `out_proj` | token + **H2048 por placa** (en lugar de H128 por cabeza), 2 escalas | con H4096: 0,58–1,11 % | casi | ídem | GPTQ con la rotación nueva |
+| HC `xn`, `up` | si G-HC la cuantiza: H8192 (o H2048 por stream) y H256 | 0,2–0,6 % | sí | FWHT 8192 + 256 (`sk42`, `sk41`) | pesos HC rotados |
+| `lm_head` | entrada en bf16, como hoy | 0,18 % | — | — | — |
+| KV QSA | th, K y V rotadas (V sujeta al epílogo) | subcapa 0,55–0,90 % | sí | 0 lanzamientos | no toca pesos |
+
+**Qué tiene que llevar el checkpoint nuevo:**
+
+1. GPTQ con la Hessiana rotada (`cuant.rotar_hessiana`, sin recalibrar) para todas las
+   lineales W4, con estas rotaciones de entrada:
+   - H2048 con signos para `in_proj_qkv/z/a/b`, `q/k/v_proj`, `index_qk_proj`, `gate_up`
+     de los expertos y del compartido, y `shared_expert_gate`; el router en fp16, con
+     `gate·R`;
+   - H512 para los `down_proj`;
+   - **H2048 por placa para `o_proj` y `out_proj`**, que cambia el plan.
+2. **Sin calibración de A8**: la escala es dinámica por token, sin recorte ni estática.
+3. HC en BF16, salvo que G-HC decida otra cosa: es otro trabajo. Si se cuantiza, rotar
+   como se dijo arriba.
+4. `lm_head`: este estudio solo mide la activación. Guardarlo en int4 es una cuestión de
+   pesos que no medí.
+5. El bloque `residual_rotation` (modo `entrada`, semilla, bloque por familia) que
+   `opciones.py` todavía no lee (ANALISIS §15).
+
+## 4. Lo que falta para decidir
+
+1. **KL de punta a punta.**
+   - La herramienta existe: `simular_w4a8.py`, con las opciones `--kv int8|sk44`, A8 y
+     rotación (PLAN, bloque C):
+
+         python tools/idiotsavant/qwen4_looped/simular_w4a8.py --modelo datos/q4-bf16 \
+           --ple datos/q4-fp8 --edicion ... --ventanas eval.npy --ref datos/t/ref_ed.npz \
+           --pesos fp --sin-a8 --sin-rotar todas --kv int8 --indexer fp16 --tabla c3.tsv
+
+   - **Faltas**: no tiene una opción `thH` de K/V en float, ni H por placa para
+     `o_proj`/`out_proj`; no está envuelta en `panel_q4.py` ni anotada en COMO_PROBAR; y
+     C2 se quedó sin memoria en la placa.
+   - Hay que agregarle esas opciones y su fila antes de correrla.
+2. **`estudio_a8.py extra`**: análisis sobre las capturas ya hechas, sin recalcular capas
+   (~2 min estimados en CPU y `cuda:1`). Da tres cosas:
+   - H2048 por placa con 2 escalas en `o_proj`/`out_proj`;
+   - la cresta real de K y V por token-cabeza;
+   - P·V con `VSH = 15` contra 11, en float.
+
+   Está escrito y no corrido: el permiso se denegó.
+
+## Anexo: estimación previa sin datos reales
+
+`analitico.tsv` (cresta de B7 → SQNR) y `sint_lineales.tsv` / `sint_kv.tsv` (activaciones
+sintéticas) se hicieron antes de la captura. Su ordenamiento de esquemas coincide con lo
+real; sus magnitudes no:
+
+- lo sintético daba ganancias de H de ~3× en `qkv_proj` (lo real, 1,8–2,3×);
+- no veía la diferencia entre cabezas de `o_proj`/`out_proj`;
+- daba la K casi gaussiana (ganancia de rotar de 4–7 %, contra 16–37 % en el KL real).
+
+Lo real de este documento reemplaza esas estimaciones.

@@ -21,7 +21,7 @@ sea que trabaje en el proyecto, persona o asistente.
 | --- | --- | --- |
 | El modelo servido: coherencia, pp y tg, consistencia, aceptación | `pruebas_q4.py MODO --fondo` | arranque hasta 5 min + batería hasta 30 s |
 | Capa por capa: base, W4, bf16 y vLLM | `capas_q4.py todo --fondo` | ~10 min si falta todo; salta lo hecho |
-| Estudio A8 con activaciones reales (ver `ESTUDIO_A8.md`): recalcula en CPU las capas 3, 4, 19, 20, 37 y 39 desde los residuos de `capas/base32` (valida contra la salida guardada) y mide int8 por token, Hadamard, recorte, SmoothQuant y la KV int8 rotada (logits, P·V, sk44 entero) | `estudio_a8.py todo --fondo` | sin medir; estimado 20–40 min (tope 15 min por captura de capa) |
+| Estudio A8 con activaciones reales (ver `ESTUDIO_A8.md`): recalcula en CPU las capas 3, 4, 19, 20, 37 y 39 desde los residuos de `capas/base32` (valida contra la salida guardada) y mide int8 por token, Hadamard, recorte, SmoothQuant y la KV int8 rotada (logits, P·V, sk44 entero). `extra`: análisis sobre las capturas ya hechas (H por placa, cresta de K y V, escala de V de sk44) | `estudio_a8.py todo --fondo` · `estudio_a8.py extra` | 4 min 26 s (medido el 2026-12-06) · `extra` sin correr, estimado ~2 min |
 | Perfil de kernels, un pedido por traza: prefill de ~31 mil tokens con 64 de decode detrás, y 64 de decode sin contexto. Por kernel: tiempo, grid, registros, ocupación, quién lo lanza y con qué formas, tipos y bucles de los Triton; capas por paso; memoria por placa | `perfil_q4.py MODO --fondo` | arranque hasta 5 min + ~2 min |
 
 `MODO` es `base`, `mtp1` … `mtp9` o `dflash`. Los dos están en

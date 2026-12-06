@@ -681,11 +681,82 @@ def todo(panel) -> None:
     panel.prueba = f"terminado: {SALIDA}"
 
 
+def extra() -> None:
+    """Sobre las capturas ya hechas (cap_cXX.pt), sin recalcular capas: H por placa
+    en o_proj/out_proj, cresta real de K y V y una escala de V de sk44 mas fina."""
+    import cuant
+    import sk44_emu as E
+
+    dev = dispositivo()
+    filas = []
+    sg = cuant.signos(2048)
+
+    def por_placa(x):  # TP=2: cada placa rota su mitad (2048) y tiene su escala
+        a, b = x.chunk(2, -1)
+        return torch.cat([rotado(q_token, a, 2048, sg),
+                          rotado(q_token, b, 2048, sg)], -1)
+
+    for i in CAPAS:
+        cap = torch.load(SALIDA / f"cap_c{i:02d}.pt", weights_only=False)
+        lineal = cap["tipo"] == "linear_attention"
+        fam, nom = (("out_proj", "linear_attn.out_proj") if lineal
+                    else ("o_proj", "self_attn.o_proj"))
+        W = pesos_w4(i, cap["tipo"])[nom]
+        xe = cap["fam"][fam][EVAL]
+        for nombre, fn in (("token+H2048 por placa (2 escalas)", por_placa),
+                           ("token por placa sin H (2 escalas)",
+                            lambda x: q_token(x, partes=2))):
+            xq = fn(xe)
+            err = err_salida(dev, xe, xq, [(slice(None), W)])
+            filas.append({"capa": i, "que": f"{fam} {nombre}",
+                          "valor": f"sqnr {sqnr(xe, xq):.2f} dB, err salida {err:.3e}"})
+        if lineal:
+            continue
+        att = {w: (q, k, v) for w, q, k, v, _ in cap["att"]}
+        q, k, v = att[EVAL]
+        sgk = torch.from_numpy(E.signos_defecto()).to(torch.int8)
+        for nombre, t in (("K", k), ("V", v)):
+            for rot in (False, True):
+                y = cuant.rotar(t, 256, sgk) if rot else t
+                c = (y.abs().amax(-1) / y.square().mean(-1).sqrt()).flatten()
+                filas.append({"capa": i, "que": f"cresta {nombre}"
+                              f"{' rotada H256' if rot else ''} por token-cabeza",
+                              "valor": f"p50 {c.median():.2f} p99 "
+                                       f"{c.quantile(0.99):.2f} max {c.max():.2f}"})
+        # Escala de V de sk44 hoy (VSH=11) y con 4 bits mas (VSH=15, svf <= 32767).
+        vis = torch.ones(q.shape[2], q.shape[2], dtype=torch.bool).tril()
+        o0 = _atencion(q, k, v, vis)[2]
+        sv_ = (v.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-12)
+        ev = math.ceil(math.log2(float(v.abs().max()) / 127 * E.MARGEN))
+        for vsh in (11, 15):
+            svf = (sv_ * 32767 * 2.0 ** (vsh - 11) / 2.0**ev).round()
+            svf = svf.clamp(0, min(2**vsh, 32767))
+            vq = ((v / sv_).round().clamp(-127, 127) * svf * 2.0**ev
+                  / 32767 / 2.0 ** (vsh - 11))
+            o1 = _atencion(q, k, vq, vis)[2]
+            filas.append({"capa": i, "que": f"P.V con V th y escala svf VSH={vsh}",
+                          "valor": f"err {float((o1 - o0).norm() / o0.norm()):.3e}, "
+                                   f"svf p1/p50 {svf.quantile(0.01):.0f}/"
+                                   f"{svf.median():.0f}"})
+        o1 = _atencion(q, k, (v / sv_).round().clamp(-127, 127) * sv_, vis)[2]
+        filas.append({"capa": i, "que": "P.V con V th, escala exacta",
+                      "valor": f"err {float((o1 - o0).norm() / o0.norm()):.3e}"})
+        print(f"extra c{i} listo", flush=True)
+    escribir(SALIDA / "extra.tsv", filas)
+    for f in filas:
+        print(f"c{f['capa']}\t{f['que']}\t{f['valor']}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("que", choices=["todo"])
+    ap.add_argument("que", choices=["todo", "extra"])
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
-    ap.parse_args()
+    a = ap.parse_args()
+    if a.que == "extra":
+        os.environ["CUDA_VISIBLE_DEVICES"] = "1"
+        torch.set_num_threads(max(1, (os.cpu_count() or 2) - 2))
+        extra()
+        return
     from panel_q4 import Panel, al_fondo
 
     os.environ["CUDA_VISIBLE_DEVICES"] = "1"  # la placa 0 es de otros trabajos
