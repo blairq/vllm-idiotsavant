@@ -79,7 +79,9 @@ Todo en torch, capa por capa, una placa. Sin vLLM.
 - [ ] **0.6 Empates del indexador** (ANALISIS §15.9): con ventanas de 4096, contar por
   consulta cuántos grupos tienen puntaje positivo y cuántas listas se completan con
   grupos empatados en cero. Si pasa, el fork tiene que desempatar como la referencia
-  (gana el índice menor) antes de medir G2.
+  (gana el índice menor) antes de medir G2. `referencia.py` lo informa al final de la
+  corrida: consultas que eligen entre más grupos que el presupuesto y cuántas empatan
+  en el corte.
 
 - [ ] **0.7 Base editada (opcional; ANALISIS §15.11)**. Con el archivo de edición de
   una base sin censura: (a) `edicion.py <archivo> --oficial /datos/q4-bf16 --editado
@@ -87,7 +89,8 @@ Todo en torch, capa por capa, una placa. Sin vLLM.
   rehecho tiene que dar sus mismos bytes; (b) `referencia.py --edicion <archivo> --ref
   ref.npz`: KL(original ‖ editada) sobre las ventanas apartadas; (c) 0.3b con
   `--edicion`: si el loop gana algo sobre la base editada. Recién con eso se decide
-  cuantizarla. La receta, las Hessianas y G1 se rehacen contra el BF16 editado.
+  cuantizarla. La receta, las Hessianas y G1 se rehacen contra el BF16 editado; contra
+  el original, lo servido no baja del KL de la edición.
 
 Calibración: el mismo tráfico agéntico del 27B (256 × 4096), vuelto a encuadrar con la
 plantilla de Qwen4, y 16 secuencias apartadas para evaluar:
@@ -359,6 +362,8 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
   registros y derrame con `ptxas`. Correrlos y medirlos, solo en la placa.
 
 ## Primer día en la PC
+
+El orden de las pruebas en la placa, con sus comandos, está en `PRUEBAS_GPU.md`.
 
 Bajar la rama y correr el chequeo de la rotación (CPU, segundos):
 

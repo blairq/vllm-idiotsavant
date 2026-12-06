@@ -214,6 +214,29 @@ def test_capa_por_capa_igual_al_modelo_entero(chico, tmp_path):
     comparar(c1, chico.estados, chico.lp, 2e-4)
 
 
+def test_cuenta_los_empates_del_indexador(chico, tmp_path):
+    """Un empate cuenta solo si esta en el corte: el ultimo grupo elegido y el primero
+    que queda afuera con el mismo puntaje (PLAN 0.6)."""
+    inf = float("-inf")
+    puntajes = torch.tensor(
+        [
+            [3.0, 1.0, 0.0, 0.0, inf],
+            [3.0, 2.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, inf, inf, inf],
+        ]
+    )
+    antes = dict(referencia.EMPATES)
+    elegidos = q4.select_topk_indices(puntajes, 3)
+    assert elegidos.tolist() == [[0, 1, 2], [0, 1, 2], [0, 1, -1]]
+    cuenta = {k: referencia.EMPATES[k] - antes[k] for k in antes}
+    assert cuenta == {"consultas": 3, "eligen": 2, "empatan": 1}
+    antes = dict(referencia.EMPATES)
+    q4.select_topk_indices(puntajes[:, :3], 3)
+    assert referencia.EMPATES["eligen"] == antes["eligen"]
+    correr(chico, tmp_path).correr()
+    assert referencia.EMPATES["empatan"] > antes["empatan"], "el modelo chico empata"
+
+
 def test_sin_conservar_solo_queda_el_ultimo_estado(chico, tmp_path):
     c = correr(chico, tmp_path).correr()
     assert sorted(p.name for p in tmp_path.glob("*.npy")) == ["c07p0.npy"]

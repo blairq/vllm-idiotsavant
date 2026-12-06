@@ -54,12 +54,23 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from edicion import Edicion  # noqa: E402
 
 _topk_de_transformers = q4.select_topk_indices
+# Consultas del indexador en este proceso: cuantas tuvieron mas grupos que presupuesto
+# (eligen) y en cuantas de esas el ultimo elegido empata con el primero que no entra.
+EMPATES = {"consultas": 0, "eligen": 0, "empatan": 0}
 
 
 def _topk_estable(scores, budget, deterministic=False):
     """El puntaje del indexador pasa por una ReLU y empata en cero; ``topk`` rompe el
     empate distinto segun la forma del tensor (secuencia entera o token por token).
     La referencia lo fija: gana el grupo de indice menor."""
+    k = min(budget, scores.shape[-1])
+    EMPATES["consultas"] += scores[..., 0].numel()
+    if scores.shape[-1] > k:
+        orden = scores.sort(dim=-1, descending=True).values
+        afuera = orden[..., k]
+        elige = afuera > float("-inf")
+        EMPATES["eligen"] += int(elige.sum())
+        EMPATES["empatan"] += int((elige & (orden[..., k - 1] == afuera)).sum())
     return _topk_de_transformers(scores, budget, True)
 
 
@@ -813,6 +824,14 @@ def informar(c: Corrida, a, resp) -> dict:
                 f"  KL(ref||esta) {r['kl'][m].mean():.5f}  top-1 acuerdo {acuerdo:.4f}"
             )
         print(linea, flush=True)
+    if EMPATES["eligen"]:
+        e = EMPATES
+        print(
+            f"indexador: {e['eligen']} de {e['consultas']} consultas eligen entre mas "
+            f"grupos que el presupuesto; {e['empatan']} "
+            f"({e['empatan'] / e['eligen']:.2%}) con empate en el corte (pasos "
+            "corridos en este proceso)"
+        )
     if a.greedy:
         igual = r["siguiente"][:, a.greedy - 1 : -1] == c.ids[:, a.greedy :]
         print(f"greedy desde {a.greedy}: {int(igual.sum())}/{igual.size} iguales")
