@@ -96,6 +96,13 @@ antes de seguir.
 
 ## Orden en la máquina
 
+**Binarios del fork**: no usar `VLLM_USE_PRECOMPILED=1` tal cual: baja los `.so` de un
+nightly más nuevo que la base, que no coinciden con el fuente (por ejemplo
+`gptq_marlin_repack` con otra firma). La base es v0.29.0 sin cambios en `csrc`: los `.so`
+y `vllm/vllm_flash_attn/` salen de la imagen `vllm/vllm-openai:v0.29.0` con
+`docker create` + `docker cp`, sin arrancarla. Copia en `archivo/so-v0290/`. El entorno
+necesita además `ninja` (flashinfer compila el muestreo al vuelo).
+
 Desde el 2026-12-06 la máquina está en modo desarrollo: el contenedor de producción que
 usaba las dos placas está bajado y no se levanta hasta que lo diga el dueño.
 
