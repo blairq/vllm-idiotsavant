@@ -54,8 +54,9 @@ borrador_ref = _herramienta("borrador_ref")
 evaluar_taps = _herramienta("evaluar_taps")
 borrador_config = _herramienta("borrador_config")
 
-DESLIZANTE = "sliding_attention"
+DESLIZANTE, COMPLETA = "sliding_attention", "full_attention"
 W, K = 6, 3
+_SOLO_ABAJO = ("attention_value_scale", "swa_window_size", "use_swa", "causal")
 
 
 def _config(**cambios):
@@ -90,7 +91,7 @@ def _config(**cambios):
         },
     }
     for clave, valor in cambios.items():
-        if clave in c["dflash_config"] or clave == "attention_value_scale":
+        if clave in c["dflash_config"] or clave in _SOLO_ABAJO:
             c["dflash_config"][clave] = valor
         else:
             c[clave] = valor
@@ -501,6 +502,29 @@ def test_el_verificador_y_la_referencia_arman_los_mismos_tensores():
         "  architectures -> DFlash2DraftModel -> qwen3_dflash2.DFlash2Qwen3ForCausalLM"
         in lineas
     )
+
+
+@pytest.mark.parametrize(
+    ("cambio", "capas"),
+    [
+        ({}, [(W, True), (W, True)]),
+        ({"layer_types": None, "max_window_layers": 1}, [(None, True), (W, True)]),
+        ({"use_sliding_window": False, "swa_window_size": 9}, [(9, True), (9, True)]),
+        ({"layer_types": [COMPLETA] * 2, "use_swa": True}, [(W, True), (W, True)]),
+        (
+            {"layer_types": [COMPLETA, DESLIZANTE], "is_causal": None},
+            [(None, False), (W, True)],
+        ),
+        ({"is_causal": None, "causal": False}, [(W, False), (W, False)]),
+    ],
+)
+def test_la_atencion_por_capa_sale_igual_del_json_y_del_config_normalizado(
+    cambio, capas
+):
+    c = _config(**cambio)
+    cfg, _ = borrador_config.normalizar(c)
+    assert borrador_ref.atencion_de_capas(c) == capas
+    assert borrador_config.atencion_de_capas(cfg) == capas
 
 
 def _quitar(clave):

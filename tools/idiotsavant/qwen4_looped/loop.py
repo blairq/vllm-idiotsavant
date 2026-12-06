@@ -79,7 +79,7 @@ class Entrada(_Fp32):
     def forward(self, ancla: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
         a, s = self._streams(ancla), self._streams(s_prev)
         ra = rms(a)
-        ns, na = s / rms(s) * self.w_a, a / ra * self.w_s
+        ns, na = s / rms(s) * self.w_s, a / ra * self.w_a
         junto = torch.cat([ns.flatten(-2), na.flatten(-2)], -1)
         delta = self._streams(junto @ self.a_t @ self.b_t)
         delta = delta * (ra / rms(delta))
@@ -105,7 +105,7 @@ class Mezclador(_Fp32):
         xs, m = self._streams(x), self._streams(m_prev)
         u = m / rms(m) * self.w
         delta = self._streams(u.flatten(-2) @ self.a_t @ self.b_t)
-        delta = delta * (rms(xs) / rms(delta))
+        delta = delta * (rms(m) / rms(delta))
         y = self.kappa * xs + self.gamma * delta
         return y.flatten(-2).to(x.dtype)
 
