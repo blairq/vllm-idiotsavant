@@ -450,7 +450,9 @@ def int8_estatico(x: torch.Tensor, escala) -> torch.Tensor:
 
 def q8_estatico(x: torch.Tensor, escala) -> torch.Tensor:
     """x despues de pasar por int8 de escala fija y volver."""
-    return int8_estatico(x, escala) * torch.as_tensor(escala, device=x.device)
+    xf = _f(x)
+    escala = torch.as_tensor(escala, dtype=xf.dtype, device=x.device)
+    return int8_estatico(xf, escala) * escala
 
 
 def kv_int8(x: torch.Tensor):

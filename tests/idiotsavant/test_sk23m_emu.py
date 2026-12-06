@@ -9,14 +9,14 @@ Que garantiza
   funcion misma).
 * Contra la referencia en float64 (silu(g) * u, producto explicito por H / sqrt(512),
   int8 por fila como ``per_token_quant_int8``) el int8 difiere a lo sumo en UN paso,
-  en menos de FRACCION de los elementos, y la escala en menos de TOL_ESC relativo.
-  Por que puede diferir: la emulacion (como el kernel) redondea silu*mul a un entero
-  de 21 bits relativo al maximo de la fila antes de rotar, y hace la SiLU en fp32;
-  eso mueve h * 127 / hm en ~1e-4 de paso, y cambia el redondeo solo donde cae a esa
-  distancia de un medio. Medido en 5 distribuciones x 324 filas: peor fraccion
-  3.6e-4, escala 3.4e-6.
+  en menos de FRACCION de los elementos, y la escala en menos de TOL_ESC_REF
+  relativo. Por que puede diferir: la emulacion (como el kernel) hace la SiLU en
+  fp32 y redondea silu*mul a un entero de 21 bits relativo al maximo de la fila
+  antes de rotar; eso mueve h * 127 / hm en ~1e-3 de paso o menos, y cambia el
+  redondeo solo donde cae a esa distancia de un medio. Medido en 5 distribuciones
+  de 324 filas: peor fraccion 1.7e-4, peor escala 1.1e-5.
 * Descuantizado, q * esc queda a menos de medio paso + HOLGURA de la referencia
-  (medido: 0.5002 pasos).
+  (medido: 0.5007 pasos; la cota del peor caso es 0.5 + 256 * 127 / 2^20).
 * El redondeo a int8 es entero y al mas cercano con el medio alejado del cero
   (exacto cuando el maximo de la fila es potencia de 2; a un paso si no).
 * Fila de ceros -> q = 0 y escala 0; la escala global solo multiplica la escala;
@@ -25,18 +25,19 @@ Que garantiza
   expertos (gate_up) se calculan en punto flotante y se redondean a fp16, sk23m_emu
   rota y cuantiza, y ``down`` se aplica sobre el int8 descuantizado con W H
   horneada. Contra ``Qwen4MoeTextSparseMoeBlock`` (transformers, fp32) el error
-  relativo por fila queda debajo de TOL_CADENA; es el del int8 de la entrada de
-  down (el mismo que da la referencia en float64 cuantizada) y sin cuantizar la
-  cadena queda debajo de TOL_SIN_CUANT. Medido con 24 filas: 1.21e-2 de maximo
-  (1.13e-2 de media) con int8, 1.21e-2 con la referencia cuantizada y 9.4e-5 sin
-  cuantizar.
+  relativo por fila queda debajo de TOL_CADENA. Medido con 12 filas (108 filas de
+  experto), maximo y media por fila:
+      con sk23m_emu                     8.25e-3   7.13e-3
+      con la referencia float64 + int8  8.25e-3   7.13e-3   (el error es del int8)
+      sin cuantizar (gate_up en fp16)   3.5e-4    3.2e-4    (el fp16 de gate_up)
+      sin cuantizar ni fp16             5.4e-7    4.3e-7    (ruteo, pesos y W H)
 
 Que NO garantiza: que el kernel CUDA haga lo que hace la emulacion. Eso es
 tests/idiotsavant/test_sk23m.py, que necesita GPU.
 
     pytest -q --noconftest -p no:cacheprovider tests/idiotsavant/test_sk23m_emu.py
 
-La prueba de la cadena arma el bloque MoE real (3.2 GB en fp32) y tarda ~1 minuto.
+La prueba de la cadena arma el bloque MoE real (3.2 GB en fp32) y tarda ~30 s.
 """
 
 import importlib.util

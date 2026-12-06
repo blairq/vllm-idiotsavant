@@ -29,7 +29,8 @@
 //     roundf por elemento). Aca el punto flotante queda en la SiLU, en el paso a entero y en la escala.
 //   - y NO se redondea a fp16 antes de rotar (SK-23 lo hace para calcar al SiluAndMul de vLLM): se
 //     pasa directo a un entero de 21 bits relativo al maximo de la fila, que es mas fino que fp16.
-//   - Fila de ceros: q = 0 y la escala sale de hm1 = 1 (no del piso 1e-10 de per_token_quant_int8).
+//   - Fila de ceros (o toda menor que 2^-107): escala 0, no el piso 1e-10 / 127 de
+//     per_token_quant_int8. La fila de ceros sale con q = 0.
 //   - Sin strides ni N por parametro: son literales.
 // Con inf o NaN a la entrada (desborde de fp16 en gate_up) la fila sale con basura acotada (la
 // conversion satura), igual que en el camino de referencia; no hay accesos fuera de rango.

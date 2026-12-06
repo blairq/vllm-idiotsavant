@@ -110,7 +110,9 @@ def par():
         fork, vc = arnes.armar_fork()
         fork.load_weights(arnes.pesos_como_checkpoint(oraculo))
         process_weights_after_loading(fork, vc.model_config, torch.device("cpu"))
-        ids = torch.randint(0, arnes.EOS, (24,), generator=torch.Generator())
+        ids = torch.randint(
+            0, arnes.EOS, (24,), generator=torch.Generator().manual_seed(3)
+        )
         final, senales = fronteras_del_oraculo(oraculo, ids)
         par = types.SimpleNamespace(
             fork=fork, vc=vc, oraculo=oraculo, ids=ids, final=final, senales=senales
@@ -121,7 +123,8 @@ def par():
 
 def test_los_candidatos_son_los_del_plan():
     assert opciones.TAPS_HC == CANDIDATOS
-    assert dataclasses.fields(opciones.Opciones)[-1].default == "media"
+    por_defecto = {f.name: f.default for f in dataclasses.fields(opciones.Opciones)}
+    assert por_defecto["tap_hc"] == "media"
 
 
 def test_sin_taps_no_cambia_nada(par):
@@ -153,6 +156,10 @@ def test_cada_candidato_contra_el_oraculo(par, candidato):
                 lejos = arnes.diferencia(tap, senales[vecino])[1]
                 assert lejos > 1e-2, f"{candidato}: el id {i} es igual al {vecino}"
     print(f"{candidato}: peor diferencia relativa de los 9 ids {peor:.3e}")
+    # ni es otro candidato: de cada uno de los demas se separa en algun id
+    for otro in set(CANDIDATOS) - {candidato}:
+        pares = zip(taps, par.senales[otro])
+        assert max(arnes.diferencia(t, e)[1] for t, e in pares) > 1e-2, otro
 
 
 def test_el_id_0_son_los_embeddings(par):
@@ -174,13 +181,14 @@ def test_el_id_i_es_la_salida_de_la_capa_i_menos_1(par):
 def test_se_piden_sueltos_y_salen_en_orden_de_capa(par):
     """Un subconjunto da los mismos tensores, en orden de capa aunque se pida al reves.
 
-    El 2 cae en la capa con PLE (el tap es de antes de sumarlo) y el 8 despues de la
-    ultima capa.
+    El 1 se lee en la capa que tiene PLE (el residuo es el de antes de sumarlo) y el 8
+    despues de la ultima capa.
     """
+    assert par.fork.model.layers[1].ple is not None
     for candidato in ("media", "entrada", "mezclador"):
-        _, sueltos = correr(par, par.ids, (8, 5, 2), candidato)
+        _, sueltos = correr(par, par.ids, (8, 5, 1), candidato)
         assert len(sueltos) == 3
-        for tap, i in zip(sueltos, (2, 5, 8)):
+        for tap, i in zip(sueltos, (1, 5, 8)):
             assert torch.equal(tap, par.todos[candidato][1][i]), f"{candidato}, id {i}"
 
 
@@ -214,6 +222,29 @@ def test_el_candidato_sale_del_config_del_borrador():
     assert opciones.tap_hc(borrador(eagle_config={"tap_hc": "entrada"})) == "entrada"
     with pytest.raises(ValueError, match="promedio"):
         opciones.tap_hc(borrador(dflash_config={"tap_hc": "promedio"}))
+    # del --speculative-config a la opcion: configurar() lee el config del borrador
+    vc = types.SimpleNamespace(
+        speculative_config=types.SimpleNamespace(
+            tree_drafting=False,
+            draft_vocab_size=0,
+            draft_residual_scale=0,
+            draft_model_config=borrador(
+                hf_config=borrador(dflash_config={"tap_hc": "bloque"})
+            ),
+        ),
+        model_config=borrador(hf_config=None, max_model_len=4096),
+        scheduler_config=borrador(max_num_seqs=4, max_num_batched_tokens=4096),
+        cache_config=borrador(prefix_cache_retention_interval=0),
+        kv_transfer_config=None,
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(opciones, "_al_configurar", lambda: None)
+        mp.setattr(opciones, "_actual", None)
+        opciones.configurar(vc)
+        assert opciones.actual().tap_hc == "bloque"
+        vc.speculative_config = None
+        opciones.configurar(vc)
+        assert opciones.actual().tap_hc == "media"
     # de la opcion al modelo, y un flujo que el target no tiene se rechaza al armarlo
     con_stream3 = dataclasses.replace(opciones.actual(), tap_hc="stream3")
     with pytest.MonkeyPatch.context() as mp:

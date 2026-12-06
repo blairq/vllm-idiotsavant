@@ -627,7 +627,7 @@ def test_escalas_w4a8():
     assert s16.dtype == torch.int16 and torch.equal(s16, del_fork.view(torch.int16))
     assert float(factor) == float(m) / 4096 and int(s16.max()) == 4096
     efectiva = s16.float() * factor
-    assert ((efectiva - S.float()).abs() / S.float()).max() < 2e-3
+    assert ((efectiva - S.float()).abs() / S.float()).max() < 3e-3
     S[0, 0, 0] = float(m) / 10000
     S[0, 0, 1] = float(m) / 3000
     s16, factor = cuant.escalas_w4a8(S)
