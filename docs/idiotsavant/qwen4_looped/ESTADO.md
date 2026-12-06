@@ -76,6 +76,44 @@ Ninguno de los propios (`sk*`) está enchufado todavía.
 - El camino de n-gramas especulativo no prepara las entradas de la PLE (no arranca).
 - Un test de A1 falla por tolerancia de redondeo fp32: decide el dueño.
 
+### W4A8 (`VLLM_Q4_A8`, 2026-12-06, sin correr en la placa)
+
+Qué sirve cada llave: sin llaves, `datos/q4-w4` (W4A16 sin rotar); `VLLM_Q4_HC_SK`,
+`VLLM_Q4_GEMM_JUNTAS`, `VLLM_Q4_ROUTER_SK` y `VLLM_Q4_AR_MOE_I8` cambian kernels del
+mismo checkpoint; `VLLM_Q4_A8=1` (con `VLLM_Q4_ROUTER_SK=1`) sirve `datos/q4-w4r`, el
+rotado, con int8 en todas las int4 del tronco (`vllm/idiotsavant/a8_q4.py`; diseño y
+cuentas en su cabecera). `q4-w4r` con la llave apagada se rechaza al cargar (sus pesos
+son W·R).
+
+| Familia | Quién rota e int8 | Escala |
+| --- | --- | --- |
+| in_proj_qkvz (+ba), qkv_proj (+index_qk), o_proj, out_proj | SK-42bf, lanzado por la lineal (`MarlinA8Q4Kernel`) | por token (por placa en o/out) |
+| MoE gate_up de los 257 | SK-42bfr, que da también el bf16 rotado del router (gate·R) | por token |
+| MoE down de los 257 | SK-23bf (SiLU·mul + H256 + int8) en vez de act_and_mul | por fila y placa |
+
+Lanzamientos de lineales y MoE por capa en decode, con HC_SK + ROUTER_SK +
+GEMM_JUNTAS: 7 → 10 (+2 en el GDN o la QSA, +1 en el MoE; +120 por paso). El int8 de
+vLLM (sin rotar) serían +8 por capa. Lo que sigue, en
+orden: (1) correr las pruebas de kernel y la batería (comandos abajo); (2) la rotación
+de la entrada de cada subcapa dentro de SK-41bf (patrón "último bloque": 64 bloques
+por fila, el último hace la H2048) y SK-42bfr fundido igual del lado MLP: −2; (3)
+o_proj y out_proj: la norma con compuerta del GDN y el sigmoide de la QSA que escriban
+el int8 rotado por placa (como SK-25 en la 27B): −2; (4) lm_head int4
+(`q4-w4r/lm_head_int4.safetensors`, no lo lee nadie todavía); (5) `q4-w4r-mtp` para
+mtpN; (6) prefill: medir Marlin W4A8 contra W4A16 con 2048 filas.
+
+Enganche en la batería (lo escribe quien lleva `pruebas_q4.py`/`servir_q4.sh`,
+que se están rehaciendo en `llaves_q4.py`): una fila de `LLAVES` con `--a8`,
+`VLLM_Q4_A8`, sufijo `a8` y la revisión `llave_a8_q4.revisar_a8` (args log, panel,
+datos, modo); y en `servir_q4.sh`, `modelo=${MODELO:-$D/q4-w4}` con `--a8` exportando
+`MODELO=$D/q4-w4r` (y prendiendo `--router-sk`).
+
+Pendiente en la placa, en orden:
+
+    PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q --noconftest -p no:cacheprovider tests/idiotsavant/test_sk42bf.py
+    PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --noconftest -p no:cacheprovider tests/idiotsavant/test_a8_q4.py
+    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py base --hc-sk --gemm-juntas --router-sk --a8 --fondo
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.

@@ -130,6 +130,25 @@ placas, segundos, sin modelo) es `tests/idiotsavant/test_ar_q4.py`; los tiempos
 aislados, `benchmarks/kernels/benchmark_ar_q4.py`; el error contra la atención sobre
 las capturas de `capas_q4` (CPU), `tools/idiotsavant/qwen4_looped/error_ar_moe.py`.
 
+**W4A8 del checkpoint rotado** (`VLLM_Q4_A8=1`, `vllm/idiotsavant/a8_q4.py`, ESTADO
+"W4A8"): sirve `datos/q4-w4r` con la entrada de cada lineal int4 y de los expertos
+rotada e int8 por token (SK-42bf, SK-42bfr, SK-23bf; Marlin W4A8). Pide
+`VLLM_Q4_ROUTER_SK=1`; con `VLLM_Q4_GEMM_JUNTAS=1` la capa 0 queda sin juntar (su
+in_proj_ba no comparte escala global con qkvz). Pruebas de kernel (segundos, sin
+modelo), en este orden: `tests/idiotsavant/test_sk42bf.py` (bit a bit contra la
+emulación, grafo CUDA) y `tests/idiotsavant/test_a8_q4.py` (lineal densa, GEMM juntas
+en int8 y MoE A8 contra la cuenta en float; imprime los errores con `-s`). En CPU:
+`test_sk42bf_emu.py` (emulación contra la simulación y contra los pesos reales de
+q4-w4r), `test_a8_q4_cpu.py` (validación del config, a quién le toca int8, el gancho
+de `marlin_utils.py` igual al de siempre con la llave apagada) y
+`test_llave_a8_q4.py`. La llave en la batería, `pruebas_q4.py base --router-sk
+--gemm-juntas --a8 --fondo`, **todavía no está enganchada**: la revisión ya existe
+(`tools/idiotsavant/qwen4_looped/llave_a8_q4.py`, fila `llave A8`: q4-w4r servido,
+validado en los dos rangos, lineales por familia contra `layer_types` —30 GDN, 10 QSA,
+40 MoE—, el int8 y el MoE A8 corrieron en los dos; si no, `MAL` y corta) y faltan dos
+líneas que escribe quien lleva `pruebas_q4.py` y `servir_q4.sh` (ESTADO, "W4A8"). Modo
+`MODO+a8`. Con `mtpN` falta un `q4-w4r-mtp` (el tronco rotado y la cabeza MTP bf16).
+
 ## Cómo se sigue
 
 - **`/testspane`** (extensión `testspane` del CLI): una pestaña por prueba (teclas 1 a 9)

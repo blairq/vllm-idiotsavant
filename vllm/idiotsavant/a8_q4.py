@@ -50,8 +50,8 @@ la atencion ni la HC, que no cambian):
     MoE  antes: SK-43bf, Marlin, act_and_mul, Marlin, moe_sum           5
          ahora: SK-42bfr, SK-43bf, Marlin, SK-23bf, Marlin, moe_sum     6
 
-Es decir +3 por capa (+120 por paso). Con la llave de vLLM
-(VLLM_MARLIN_INPUT_DTYPE=int8, sin rotar) serian +2 por cada Marlin (+12 por capa).
+Es decir 7 -> 10 por capa (+120 por paso). Con la llave de vLLM
+(VLLM_MARLIN_INPUT_DTYPE=int8, sin rotar) serian +2 por cada Marlin (+8 por capa).
 Lo que sigue para bajarlo (ver ESTADO.md, "W4A8"): la rotacion de la entrada de cada
 subcapa dentro de SK-41bf (-2), la de o_proj y out_proj dentro de la norma con
 compuerta / el sigmoide de la QSA (-2), y el router leyendo el int8 (-0, pero un bf16
@@ -269,7 +269,7 @@ def _avisar(que: str, filas: int) -> None:
         from vllm.distributed import get_tensor_model_parallel_rank
 
         log.info(
-            "[Q4 A8] rango %d: primera %s (%d filas)",
+            "[Q4 A8] rango %d: %s (%d filas)",
             get_tensor_model_parallel_rank(),
             que,
             filas,
@@ -283,7 +283,7 @@ def q8_cuda(x: torch.Tensor, signos: torch.Tensor, gscale: torch.Tensor):
     q = torch.empty((T, HS), dtype=torch.int8, device=x.device)
     esc = torch.empty((T, 1), dtype=torch.float32, device=x.device)
     if T:
-        _avisar("entrada int8 rotada (SK-42bf)", T)
+        _avisar("primera entrada int8 rotada (SK-42bf)", T)
         _kernel("sk42bf_had_q8.cu", "sk42bf_had_q8", 8).lanzar(
             (T, 1), [x, signos, q, esc, gscale, x.stride(0)]
         )
@@ -567,7 +567,7 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2) -> torch.Tensor:
     y = x.new_empty((T, HS))
     if T == 0:
         return y
-    _avisar("MoE A8 (SK-42bfr + SK-23bf)", T)
+    _avisar("primer MoE A8 (SK-42bfr + SK-23bf)", T)
     xr, q1, e1 = q8r_cuda(x, signos, g1)
     bloque = moe_q4.bloque_marlin(T, LB_INT8)
     if T <= moe_q4.FILAS_SK43BF:
