@@ -169,7 +169,13 @@ rotada e int8 por token (SK-42bf, SK-42bfr, SK-23bf; Marlin W4A8). Pide
 in_proj_ba no comparte escala global con qkvz). Pruebas de kernel (segundos, sin
 modelo), en este orden: `tests/idiotsavant/test_sk42bf.py` (bit a bit contra la
 emulación, grafo CUDA) y `tests/idiotsavant/test_a8_q4.py` (lineal densa, GEMM juntas
-en int8 y MoE A8 contra la cuenta en float; imprime los errores con `-s`). En CPU:
+en int8 y MoE A8 contra la cuenta en float; imprime los errores con `-s`). Antes de
+cada arranque del modelo que cambie la carga: `tests/idiotsavant/test_a8_q4_carga.py`
+(las dos placas, ~30 s): carga de vLLM de punta a punta (config de servir_q4.sh con 4
+capas y sin PLE, `initialize_model`, `load_weights` de capa_00..03, el
+`process_weights_after_loading` con al_cargar y las GEMM juntas) y cada lineal int8 y
+el MoE de las 4 capas contra el checkpoint; no cubre embeddings, lm_head, HC,
+atención, GDN, PLE, MTP ni la captura de grafos. En CPU:
 `test_sk42bf_emu.py` (emulación contra la simulación y contra los pesos reales de
 q4-w4r), `test_a8_q4_cpu.py` (validación del config, a quién le toca int8, el gancho
 de `marlin_utils.py` igual al de siempre con la llave apagada) y

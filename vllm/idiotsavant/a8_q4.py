@@ -235,6 +235,23 @@ def tipo_entrada(prefix: str | None) -> torch.dtype | None:
     return torch.int8 if _estado() is not None else None
 
 
+def preparar_moe(blk: nn.Module, prefix: str) -> None:
+    """Desde el __init__ del MoE del Qwen4, con los expertos ya creados y antes de la
+    carga. vLLM arma CompressedTensorsWNA16MoEMethod sin layer_name, asi que su
+    get_marlin_input_dtype no ve el prefijo y deja input_dtype en None: el repack
+    seria para entrada bf16 y sin escala global int8. Aca se lo pone en int8 para
+    los expertos del tronco del checkpoint rotado (el MTP queda como esta)."""
+    if tipo_entrada(f"{prefix}.experts") is None:
+        return
+    qm = blk.experts.routed_experts.quant_method
+    if not getattr(qm, "is_marlin", False) or not hasattr(qm, "input_dtype"):
+        raise RuntimeError(
+            f"[Q4 A8] {prefix}: los expertos no van en Marlin MoE "
+            f"({type(qm).__name__}); no se pueden pasar a entrada int8"
+        )
+    qm.input_dtype = torch.int8
+
+
 # ------------------------------------------------------------------ kernels
 
 _k: dict = {}

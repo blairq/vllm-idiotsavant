@@ -178,6 +178,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         if q4_moe:
             nn.Module.__init__(self)
             moe_q4.construir(self, vllm_config, prefix)
+            # [Q4 A8] los expertos del tronco se reempaquetan para entrada int8
+            from vllm.idiotsavant import a8_q4
+
+            a8_q4.preparar_moe(self, prefix)
         else:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.q4_moe = q4_moe
