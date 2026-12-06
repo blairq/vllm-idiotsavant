@@ -76,7 +76,7 @@ Ninguno de los propios (`sk*`) está enchufado todavía.
 - El camino de n-gramas especulativo no prepara las entradas de la PLE (no arranca).
 - Un test de A1 falla por tolerancia de redondeo fp32: decide el dueño.
 
-### W4A8 (`VLLM_Q4_A8`, 2026-12-06, sin correr en la placa)
+### W4A8 (`VLLM_Q4_A8`, 2026-12-06, kernels probados en la placa, modelo sin correr)
 
 Qué sirve cada llave: sin llaves, `datos/q4-w4` (W4A16 sin rotar); `VLLM_Q4_HC_SK`,
 `VLLM_Q4_GEMM_JUNTAS`, `VLLM_Q4_ROUTER_SK` y `VLLM_Q4_AR_MOE_I8` cambian kernels del
@@ -108,10 +108,18 @@ que se están rehaciendo en `llaves_q4.py`): una fila de `LLAVES` con `--a8`,
 datos, modo); y en `servir_q4.sh`, `modelo=${MODELO:-$D/q4-w4}` con `--a8` exportando
 `MODELO=$D/q4-w4r` (y prendiendo `--router-sk`).
 
-Pendiente en la placa, en orden:
+En la placa (06-12): `test_sk42bf.py` (SK-42bf, SK-42bfr y SK-23bf bit a bit con
+la emulación, en grafo, sin spill) y `test_a8_q4.py` pasan. El Marlin del binario
+corre s8 x uint4b8 con salida bf16, denso (error 2,7e-3 contra la simulación) y MoE
+(1,5e-2 a 1,7e-2 contra el MoE bf16 rotado). Salieron dos fallas: la escala de una
+fila nula de SK-23bf sale 0 por ftz (la emulación daba un subnormal; arreglada la
+emulación) y las GEMM juntas con int8 daban error 1.0: con `is_a_8bit` el tile es de
+32 filas de K y ocupa dos filas empaquetadas, `gemm_juntas_q4.pegar_columnas` pega
+por bloque de 32 (juntas = separadas, 7,8e-3 de bf16). `gptq_marlin_repack(is_a_8bit)`
+da el mismo formato que `marlin_quantize`.
 
-    PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q --noconftest -p no:cacheprovider tests/idiotsavant/test_sk42bf.py
-    PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --noconftest -p no:cacheprovider tests/idiotsavant/test_a8_q4.py
+Pendiente: el modelo,
+
     .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py base --hc-sk --gemm-juntas --router-sk --a8 --fondo
 
 ### Simulación de `q4-w4r` contra `q4-w4` (2026-12-06, `simular_w4a8.py`)
