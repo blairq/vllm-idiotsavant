@@ -913,6 +913,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ba = None
             else:
                 mixed_qkvz, ba = _g155.separar(self, mixed_qkvz)
+        elif getattr(self, "_q4_juntas", None) is not None:  # [PLAN 4.3 qwen4: GEMM juntas]
+            n0, nba = self._q4_juntas
+            mixed_qkvz, ba = mixed_qkvz[..., :n0], mixed_qkvz[..., n0:n0 + nba]
         else:
             ba, _ = self.in_proj_ba(hidden_states)
 

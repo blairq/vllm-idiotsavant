@@ -724,6 +724,15 @@ class Qwen4ExpForCausalLM(
         self.set_moe_parameters(self.model.layers)
         enable_qwen4_exp_low_latency_gemm(self, self.model_config.dtype)
 
+    def process_weights_after_loading(self) -> None:
+        # [PLAN 4.3 qwen4] GEMM juntas, una vez, despues del repack de Marlin.
+        from vllm import envs
+
+        if envs.VLLM_Q4_GEMM_JUNTAS:
+            from vllm.idiotsavant import gemm_juntas_q4
+
+            gemm_juntas_q4.juntar_modelo(self)
+
     @staticmethod
     def get_model_state_cls():
         from .model_state import Qwen4ExpModelState

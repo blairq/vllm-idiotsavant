@@ -157,6 +157,7 @@ if TYPE_CHECKING:
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_Q4_HC_SK: bool = False
+    VLLM_Q4_GEMM_JUNTAS: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
     Q_SCALE_CONSTANT: int = 200
@@ -1399,6 +1400,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (vllm/idiotsavant/hc_q4.py). Apagado: el camino del fork, sin cambios. Entra en
     # la clave de la cache de compilacion como toda variable de esta tabla.
     "VLLM_Q4_HC_SK": lambda: os.getenv("VLLM_Q4_HC_SK", "0") == "1",
+    # Qwen4 (qwen4_exp): los GEMM chicos dentro del Marlin del vecino con la misma
+    # entrada, in_proj_ba en in_proj_qkvz e index_qk_proj en qkv_proj
+    # (vllm/idiotsavant/gemm_juntas_q4.py). Apagado: el camino del fork, sin cambios.
+    "VLLM_Q4_GEMM_JUNTAS": lambda: os.getenv("VLLM_Q4_GEMM_JUNTAS", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),
