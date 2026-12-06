@@ -12,11 +12,16 @@ nombres del checkpoint real. Garantiza:
 - el residuo de 4 flujos despues de cada capa, el estado final y los logits coinciden.
 
 **No prueba los kernels.** En CPU no hay Triton ni ``vllm._C``, y el arnes reemplaza,
-solo aca: los cinco kernels de ``nvidia/ops/hc.py`` (``norma_grupos``, ``hc_*``), el
-nucleo del GDN (``gdn_nucleo``), la transaccion de QSA (``qsa_densa``: atencion causal
-densa, que es lo que da QSA mientras la secuencia entra en ``indexer_budget``; el
-indexador no corre) y ``silu_and_mul``. El PLE corre con el codigo del fork por su
-camino sin metadata (``_short_conv_fallback``).
+solo aca (``sustituir``): los cinco kernels de ``nvidia/ops/hc.py`` (``norma_grupos``,
+``hc_*``), el nucleo del GDN (``gdn_nucleo``), la transaccion de QSA (``qsa_densa``:
+atencion causal densa, que es lo que da QSA mientras la secuencia entra en
+``indexer_budget``; el indexador no corre), los expertos del MoE (``moe_expertos``; el
+ruteo es del fork) y ``silu_and_mul``. Ademas: grupos de un solo rank, las opciones del
+fork puestas a mano, sin ``torch.compile``, AVX512-BF16 declarado ausente (para que el
+fork no elija los GEMM de C++) y el modelo pasado a fp32. El PLE corre con el codigo del
+fork por su camino sin metadata (``_short_conv_fallback``). Los logits se comparan con
+``lm_head`` como lo dejo la carga: ``compute_logits`` pasa por PN77 (FP8) y en CPU no
+corre.
 
     VLLM_TARGET_DEVICE=cpu python -m pytest -q --noconftest -p no:cacheprovider \
         tests/idiotsavant/test_q4_vllm_vs_hf.py
