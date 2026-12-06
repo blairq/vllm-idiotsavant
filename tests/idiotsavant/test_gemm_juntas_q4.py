@@ -252,6 +252,10 @@ def test_hook_del_cargador(tp1, monkeypatch):
     qsa._q4_juntas = None
     lm = vacio(Qwen4ExpForCausalLM)
     lm.gdn, lm.qsa = gdn, qsa
+    lm.vllm_config = SimpleNamespace(  # lo lee a8_q4.al_cargar (sin rotacion: nada)
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
     arriba = vacio(Qwen4ExpForConditionalGeneration)
     arriba.language_model = lm
 

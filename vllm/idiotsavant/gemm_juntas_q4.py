@@ -106,6 +106,19 @@ def _motivo(grande: nn.Module, chica: nn.Module) -> str | None:
     return None
 
 
+def pegar_columnas(wq: list[torch.Tensor], a8: bool) -> torch.Tensor:
+    """torch.cat por columnas de pesos Marlin ya empaquetados.
+
+    Con entrada int8 (``is_a_8bit``) el tile de Marlin es de 32 filas de K y ocupa dos
+    filas empaquetadas: la fila 2i lleva la primera mitad de los tiles de N del bloque
+    i y la 2i+1 la segunda. Se pega por bloque de 32 (vista de la mitad de filas).
+    """
+    if not a8:
+        return torch.cat(wq, dim=1)
+    filas = wq[0].shape[0]
+    return torch.cat([w.reshape(filas // 2, -1) for w in wq], dim=1).reshape(filas, -1)
+
+
 def juntar(grande: nn.Module, chica: nn.Module) -> tuple[int, int] | None:
     """Pega las columnas Marlin de ``chica`` a la derecha de las de ``grande``.
 
@@ -131,7 +144,7 @@ def juntar(grande: nn.Module, chica: nn.Module) -> tuple[int, int] | None:
     if extra:
         wq.append(wq_c.data.new_zeros(wq_c.shape[0], extra * por_col))
         ws.append(ws_c.data.new_zeros(ws_c.shape[0], extra))
-    wq_g.data = torch.cat(wq, dim=1)
+    wq_g.data = pegar_columnas(wq, type(kg).__name__ == "MarlinA8Q4Kernel")
     ws_g.data = torch.cat(ws, dim=1)
     k = kg.config.partition_weight_shape[0]
     kg.config = dataclasses.replace(
