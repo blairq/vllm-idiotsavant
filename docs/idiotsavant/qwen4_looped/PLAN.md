@@ -396,8 +396,13 @@ PLE:
 
 ```bash
 hf download Qwen/Qwen4-35B-A3B --local-dir /datos/q4-bf16 \
-  --exclude "model-0000[1-9]-of-00033.safetensors" "model-00010-of-00033.safetensors"
+  $(for i in $(seq 11 33); do printf "model-%05d-of-00033.safetensors " $i; done) \
+  "*.json" "tokenizer-compat/*"
 ```
+
+Con `hf` 2.6 no sirve `--exclude` con dos patrones: el segundo se toma como nombre de
+archivo, la exclusión se ignora y baja solo ese archivo (el shard 10, que es de PLE).
+Por eso se nombran los shards 11 a 33: el 1 al 10 son solo PLE y el 11 es mixto.
 
 Índice del FP8, para ver qué archivos traen la PLE:
 

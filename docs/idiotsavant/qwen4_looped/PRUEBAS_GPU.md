@@ -84,7 +84,7 @@ Antes: descargas del "Primer día" (~100 GB, con la edición de yanauto y dos sh
 su checkpoint) y `calibracion_q4.py` (256 × 4096 de calibración, `calib.npy`, y 16
 apartadas, `eval.npy`).
 
-- [ ] **B1. La base se rehace bien.** Qué trae la edición, y lo rehecho contra los dos
+- [x] **B1. La base se rehace bien.** Qué trae la edición, y lo rehecho contra los dos
   shards bajados: tiene que decir 0 tensores con diferencias. Si no, se anota cuántos
   elementos y cuánto difieren, y la base pasa a ser su checkpoint: un directorio con
   sus 17 shards tocados (~55 GB) y enlaces a los del oficial, usado como `--modelo` sin
@@ -94,7 +94,7 @@ apartadas, `eval.npy`).
   python $Q/edicion.py $ED --oficial /datos/q4-bf16 --editado /datos/q4-heretic --capas 8
   ```
 
-- [ ] **B2. Ensayo.** Valida checkpoint, tabla PLE, calibración, adaptador, cuentas y
+- [x] **B2. Ensayo.** Valida checkpoint, tabla PLE, calibración, adaptador, cuentas y
   una capa de cada tipo de punta a punta, sin escribir. Si falla acá, no se sigue.
 
   ```bash
@@ -102,12 +102,12 @@ apartadas, `eval.npy`).
     --trabajo /datos/q4w --salida /datos/q4-w4
   ```
 
-- [ ] **B3. Tokenizer.** Las mismas conversaciones con `tokenizer-compat/` y con el
+- [x] **B3. Tokenizer.** Las mismas conversaciones con `tokenizer-compat/` y con el
   oficial (`--remoto`): mismos ids. Si no, se sirve con el oficial.
-- [ ] **B4. La referencia es transformers (0.3a)**, sobre el Qwen4 original: continuación
+- [ ] **B4 (pospuesta). La referencia es transformers (0.3a)**, sobre el Qwen4 original: continuación
   greedy corta de transformers con el modelo entero descargado a disco, y
   `referencia.py --greedy P` sobre esa ventana: todos los tokens iguales.
-- [ ] **B5. Las dos referencias, T=1.** La del original (`ref.npz`) y la de la base
+- [x] **B5. Las dos referencias, T=1.** La del original (`ref.npz`) y la de la base
   (`ref_ed.npz`), que con `--ref` de la primera da el KL de la edición. Cada una
   informa los empates del indexador (0.6): cuántas consultas eligen entre más grupos
   que el presupuesto y cuántas empatan en el corte.
@@ -119,7 +119,7 @@ apartadas, `eval.npy`).
     --trabajo /datos/t/ref_ed --ref /datos/t/ref.npz --salida /datos/t/ref_ed.npz
   ```
 
-- [ ] **B6. G0c: ¿el loop gana algo?** T=2 y T=3 sobre la base (cada T con su sidecar:
+- [x] **B6. G0c: ¿el loop gana algo?** T=2 y T=3 sobre la base (cada T con su sidecar:
   `default_t2`, `default_t3`). Un tercero midió ~0 sobre el original (ANALISIS §15.11).
   Si la ganancia no llega a la mitad de la publicada (0,0075 nats), todo lo que sigue
   va con T=1 y los bloques marcados "loop" se saltean. La misma corrida sin `--edicion`
@@ -133,7 +133,7 @@ apartadas, `eval.npy`).
     --ref /datos/t/ref_ed.npz
   ```
 
-- [ ] **B7. G0a y G0b: cresta y máximos** (`medir_cresta.py` → `cresta.tsv`), y el
+- [x] **B7. G0a y G0b: cresta y máximos** (`medir_cresta.py` → `cresta.tsv`), y el
   conteo de ruteo (`ruteo.py` → `ruteo.tsv`), los dos con `--edicion $ED`. Decide qué
   familias se rotan y si el residuo entra en fp16.
 
@@ -231,3 +231,58 @@ adaptador `mlx_t3`, índice y config del modelo real, `Q4_DFLASH2_TORCH`).
 
 **A2, empates del indexador** (modelo chico, 240 consultas): 174 eligen entre más grupos
 que el presupuesto; con empate en el corte, 4 (2,30 %) en fp32 y fp16, 3 (1,72 %) en bf16.
+
+### Bloque B — 2026-12-06
+
+La noche del 06/12 el dueño pidió seguir sin parar con el mejor criterio, al pie del plan,
+y después: no perfeccionar el KL, que compile y tire cosas coherentes. Las decisiones de
+las puertas de abajo son mías, con el criterio escrito en el plan.
+
+Datos en `~/proyectos/vllm-IdiotSavant/datos/`: BF16 oficial sin PLE (71 GB, 66 min),
+PLE FP8 (20 GB, 21 min), 17 shards de yanauto (~50 GB), adaptador del loop, borrador
+DFlash2 y la edición. `q4-base/` es la base: enlaces a los 17 shards de yanauto y a los 6
+oficiales sin tocar (11-14, 29, 30), con la PLE de `q4-fp8/`.
+
+Calibración: `calib.npy` 256 × 4096 y `calib.eval.npy` 16 × 4096 desde
+`nebius/SWE-rebench-openhands-trajectories`, con el tokenizer **oficial** (ver B3). Sin
+descartes. La versión con `tokenizer-compat` quedó en `archivo/`.
+
+| Prueba | Resultado | Tiempo | Decisión |
+| --- | --- | --- | --- |
+| B1 capa 8 | `out_proj` 2.589 de 8,4 M distintos (2.573 a 1 ULP), `down_proj` 94.819 de 268 M (94.004 a 1 ULP); el resto son valores ≤ 3,6e-6 | 5 s | no da 0 |
+| B1 todas | 52 tensores, 2.597.538 de 7.197 M elementos distintos (0,036 %), dif máx 1,95e-3 | 96 s | **base = checkpoint de yanauto**, como dice el plan |
+| B2 | todo ok: 40 capas y 1.466 tensores, PLE 160.003.584 × 128 F8, GPTQ int4 0,119, una capa de cada tipo | 100 s | se sigue |
+| B3 | 19 de 20 conversaciones con ids distintos | 5 s | **se sirve con el tokenizer oficial** |
+| B4 | no corrida | — | pospuesta (abajo) |
+| B5 original | NLL 3,680, top-1 0,601; indexador: 327.200 de 655.360 consultas eligen, 41 (0,01 %) empatan | 218 s | `ref.npz` |
+| B5 base | NLL 3,706, top-1 0,596, KL de la edición 0,317 (mediana 0,0072), acuerdo 0,888; 38 empatan | 583 s | `ref_ed.npz` |
+| B6 base T=2 | NLL 3,70703: el loop pierde 0,00075 nats; KL 0,135 | 530 s | **G0c: T=1** |
+| B6 original T=2 | NLL 3,67592: gana 0,00367 nats (menos de la mitad de 0,0075) | 812 s | la cuenta del loop hace algo; sobre la base no |
+| B6 base T=3 | se queda sin memoria (24 GB), también con `expandable_segments` | — | no hace falta para la puerta |
+| B7 ruteo | expertos distintos con 9 filas seguidas: media 51,0, p99 64 (de 72) | 305 s | `ruteo.tsv` |
+| B7 cresta (4 ventanas) | cresta p99 sin rotar entre 14 y 38 en todas las familias; con Hadamard ~3,2 a 4,8, salvo `o_proj` 8,9 y `out_proj` 36,8 | 136 s | **G0a: se rotan todas** |
+| B7 máximos | entrada de `down_proj` 13.248 (c37), residuo e intermedios 2.144 | — | **G0b: fp16** |
+
+**B3**: la diferencia es real, no un corrimiento. `tokenizer-compat` junta `"\t\n\n"` en
+un token (15334) y el oficial lo parte en `"\t\n"` + `"\n"`. El código del tokenizer
+oficial (`tokenization_qwen4.py`, `encoding_qwen4.py`) se leyó antes de correrlo: solo
+importa tiktoken, tokenizers, transformers y xgrammar.
+
+**B4 pospuesta**: el oráculo de transformers pide el modelo entero con la PLE en BF16
+(~100 GB contra 48 de VRAM y 40 de RAM libres) y no hay herramienta que lo arme con la PLE
+FP8. En su lugar: (a) la tabla PLE FP8 descuantizada contra la BF16 oficial (2.000 filas
+del shard 0): correlación 0,99964, error relativo por fila mediana 3,4 %, máx 6,1 %;
+(b) la referencia contra transformers en el modelo chico con 1.300 tokens: dif máx 3,3e-6;
+(c) greedy con la referencia sobre el original, prompt "¿Cuál es la capital de Francia?
+Respondé en una oración.": "The user asks in Spanish (with a Argentine/Uruguayan
+"Respondé" voseo imperative). Answer in one sentence" (26 tokens, ~50 s cada uno).
+
+**Por qué el NLL de B5 es alto**: en estas trayectorias, después de cada
+`</tool_call><|im_end|>\n` el modelo predice `<|endoftext|>` con NLL de 10 a 32 para el
+`<|im_start|>` real, y le cuesta recuperarse (ventana 15: NLL ~9 desde la posición 540).
+Se descartó: fuga de causalidad (el indexador no da índices futuros y las consultas
+tempranas ven todo su pasado), precisión (la capa 36 da lo mismo en fp32), la GDN y la PLE.
+Los |h| de miles en las capas 36-39 son activaciones masivas de 5 tokens, iguales en fp32.
+Queda abierto si es comportamiento aprendido (en SFT el turno del asistente suele cerrar
+la conversación) o algo del encuadre. No cambia el KL: referencia y cuantizado ven el
+mismo texto.
