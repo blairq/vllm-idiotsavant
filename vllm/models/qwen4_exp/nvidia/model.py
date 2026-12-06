@@ -457,6 +457,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
             int(self.tap_hc[6:]) >= config.hc_count
         ):
             raise ValueError(f"tap_hc={self.tap_hc!r} con hc_count={config.hc_count}")
+        from vllm.logger import init_logger
+
+        # [PN179] Una linea por rango: la fila "llave tap" de pruebas_q4.py la lee.
+        init_logger(__name__).info("[PN179] tap_hc=%s", self.tap_hc)
         self._qsa_layer_ids = frozenset(
             layer_idx
             for layer_idx, layer_type in enumerate(config.layer_types)

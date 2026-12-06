@@ -42,9 +42,13 @@ import pathlib
 import re
 import subprocess
 import time
+import types
 import urllib.request
 
 from panel_q4 import Panel, al_fondo, bajar, mmss, plano, ultima_linea
+
+from vllm.idiotsavant.opciones import TAPS_HC
+from vllm.idiotsavant.opciones import tap_hc as tap_del_config
 
 FIN_RAZONAMIENTO = 248069
 FIN = [248044, 248046]
@@ -532,6 +536,61 @@ def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
         raise SystemExit(f"VLLM_Q4_HC_SK=1 no llego entero al modelo: ver {log}")
 
 
+def borrador_con_tap(datos: pathlib.Path, tap: str) -> pathlib.Path:
+    """``datos/t/q4-dflash2-<tap>/``: el borrador DFlash2 tal cual (enlaces a sus
+    archivos) con ``dflash_config.tap_hc = tap`` en el config.json. ``q4-dflash2`` no
+    se toca. Se rehace solo si falta o si cambio el config de origen (clave: sha1 del
+    config de origen y el tap, en ``.fuente``)."""
+    if tap not in TAPS_HC:
+        raise SystemExit(f"--tap-hc {tap}: no es de {TAPS_HC}")
+    origen = datos / "q4-dflash2"
+    destino = datos / "t" / f"q4-dflash2-{tap}"
+    crudo = (origen / "config.json").read_bytes()
+    clave = hashlib.sha1(crudo + tap.encode()).hexdigest()
+    enlaces = [x for x in ("model.safetensors", "README.md") if (origen / x).exists()]
+    marca = destino / ".fuente"
+    if (marca.exists() and marca.read_text() == clave
+            and (destino / "config.json").exists()
+            and all((destino / x).resolve() == (origen / x).resolve()
+                    for x in enlaces)):
+        return destino
+    destino.mkdir(parents=True, exist_ok=True)
+    cfg = json.loads(crudo)
+    cfg.setdefault("dflash_config", {})["tap_hc"] = tap
+    # Como lo lee vLLM: el config de HF es un objeto y dflash_config un atributo.
+    leido = tap_del_config(types.SimpleNamespace(**cfg))
+    if leido != tap:
+        raise SystemExit(f"el config armado declara tap_hc={leido!r}")
+    tmp = destino / "config.json.tmp"
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, destino / "config.json")
+    for x in enlaces:
+        enlace = destino / x
+        if enlace.is_symlink() or enlace.exists():
+            enlace.unlink()
+        enlace.symlink_to(origen / x)
+    marca.write_text(clave)
+    return destino
+
+
+def revisar_tap_hc(log: pathlib.Path, panel: Panel, tap: str,
+                   borrador: pathlib.Path) -> None:
+    """Fila ``llave tap``: en los dos rangos de TP el Qwen4ExpModel resolvio el
+    ``tap_hc`` pedido (linea ``[PN179] tap_hc=`` de model.py) y el servidor cargo el
+    borrador de ``borrador``."""
+    tp = 2
+    texto = log.read_text(errors="replace")
+    vistos = dict(re.findall(r"Worker_TP(\d+).*\[PN179\] tap_hc=(\S+)", texto))
+    ruta = str(borrador) in texto
+    ok = ruta and sorted(vistos) == [str(r) for r in range(tp)] and all(
+        v == tap for v in vistos.values())
+    panel.anotar(f"llave tap    {'ok ' if ok else 'MAL'} tap_hc pedido {tap}: por "
+                 f"rango {vistos or '-'}, borrador {borrador.name} "
+                 f"{'en' if ruta else 'NO en'} el registro")
+    if not ok:
+        raise SystemExit(f"tap_hc={tap} no llego entero al modelo: ver {log}")
+
+
 def revisar_router_sk(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
                       modo: str) -> None:
     """Fila ``llave MoE``: el modelo tomo VLLM_Q4_ROUTER_SK=1 (PLAN 4.2): el aviso de
@@ -648,6 +707,9 @@ def main() -> None:
     ap.add_argument("--ar-moe-i8", action="store_true",
                     help="servir con VLLM_Q4_AR_MOE_I8=1 (suma entre placas del MoE "
                     "por P2P SK-24bf, int8 desde 64 filas)")
+    ap.add_argument("--tap-hc", choices=TAPS_HC,
+                    help="solo dflash: el borrador con dflash_config.tap_hc=TAP, "
+                    "armado en datos/t/q4-dflash2-TAP (el original no se toca)")
     a = ap.parse_args()
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
@@ -672,6 +734,7 @@ def main() -> None:
     modo += "+gemm_juntas" if a.gemm_juntas else ""
     modo += "+router_sk" if a.router_sk else ""
     modo += "+ar_moe_i8" if a.ar_moe_i8 else ""
+    modo += f"+tap_{a.tap_hc}" if a.tap_hc else ""
     fila = {"fecha": time.strftime("%F %T"), "modo": modo}
     if a.hc_sk:
         if a.ya_arriba:
@@ -689,6 +752,13 @@ def main() -> None:
         if a.ya_arriba:
             raise SystemExit("--ar-moe-i8 levanta el servidor: no va con --ya-arriba")
         os.environ["VLLM_Q4_AR_MOE_I8"] = "1"
+    borrador = None
+    if a.tap_hc:
+        if a.modo != "dflash" or a.ya_arriba:
+            raise SystemExit("--tap-hc va solo con dflash y levanta el servidor")
+        borrador = borrador_con_tap(datos, a.tap_hc)
+        os.environ["BORRADOR"] = str(borrador)
+        panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc})")
     log = datos / "t" / f"servidor_{a.modo}.log"
     falla: BaseException | None = None
     try:
@@ -708,6 +778,8 @@ def main() -> None:
                 revisar_router_sk(log, panel, datos, a.modo)
             if a.ar_moe_i8:
                 revisar_ar_moe_i8(log, panel, datos, a.modo)
+            if borrador is not None:
+                revisar_tap_hc(log, panel, a.tap_hc, borrador)
         bateria(s, tk, a, fila)
         velocidad_larga(s, a, fila, *largos)
     except BaseException as e:

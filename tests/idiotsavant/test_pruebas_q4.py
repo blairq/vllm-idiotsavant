@@ -15,6 +15,7 @@ Que garantiza
 
 import pathlib
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -140,4 +141,71 @@ def test_revisar_hc_sk(tmp_path, modo, texto, ok):
     else:
         with pytest.raises(SystemExit):
             pq.revisar_hc_sk(log, panel, modo)
+        assert "MAL" in panel.filas[-1]
+
+
+def _datos_falsos(tmp_path):
+    origen = tmp_path / "q4-dflash2"
+    origen.mkdir()
+    (origen / "config.json").write_text('{"dflash_config": {"block_size": 8}}')
+    (origen / "model.safetensors").write_bytes(b"pesos")
+    (origen / "README.md").write_text("leeme")
+    (tmp_path / "t").mkdir()
+    return tmp_path, origen
+
+
+def test_borrador_con_tap(tmp_path):
+    import json
+
+    datos, origen = _datos_falsos(tmp_path)
+    d = pq.borrador_con_tap(datos, "entrada")
+    assert d == datos / "t" / "q4-dflash2-entrada"
+    cfg = json.loads((d / "config.json").read_text())
+    assert cfg["dflash_config"] == {"block_size": 8, "tap_hc": "entrada"}
+    assert pq.tap_del_config(SimpleNamespace(**cfg)) == "entrada"
+    for x in ("model.safetensors", "README.md"):
+        assert (d / x).is_symlink() and (d / x).resolve() == (origen / x).resolve()
+    assert json.loads((origen / "config.json").read_text()) == {
+        "dflash_config": {"block_size": 8}
+    }
+    # Sin cambios no se rehace; con el config de origen cambiado, si.
+    antes = (d / "config.json").stat().st_mtime_ns
+    assert pq.borrador_con_tap(datos, "entrada") == d
+    assert (d / "config.json").stat().st_mtime_ns == antes
+    (origen / "config.json").write_text('{"dflash_config": {"block_size": 16}}')
+    pq.borrador_con_tap(datos, "entrada")
+    assert json.loads((d / "config.json").read_text())["dflash_config"] == {
+        "block_size": 16,
+        "tap_hc": "entrada",
+    }
+    with pytest.raises(SystemExit):
+        pq.borrador_con_tap(datos, "nada")
+
+
+TAP = "(Worker_TP{r} pid=9) INFO 12-06 17:30:00 [model.py:463] [PN179] tap_hc={t}\n"
+RUTA = "(EngineCore pid=8) INFO speculative_config=SpeculativeConfig(model='{b}')\n"
+
+
+@pytest.mark.parametrize(
+    "rangos, ruta, ok",
+    [
+        ({"0": "entrada", "1": "entrada"}, True, True),
+        ({"0": "entrada"}, True, False),
+        ({"0": "entrada", "1": "media"}, True, False),
+        ({"0": "entrada", "1": "entrada"}, False, False),
+    ],
+)
+def test_revisar_tap_hc(tmp_path, rangos, ruta, ok):
+    borrador = tmp_path / "t" / "q4-dflash2-entrada"
+    texto = "".join(TAP.format(r=r, t=t) for r, t in rangos.items())
+    texto += RUTA.format(b=borrador if ruta else tmp_path / "q4-dflash2")
+    log = tmp_path / "s.log"
+    log.write_text(texto)
+    panel = PanelFalso()
+    if ok:
+        pq.revisar_tap_hc(log, panel, "entrada", borrador)
+        assert panel.filas[-1].startswith("llave tap    ok ")
+    else:
+        with pytest.raises(SystemExit):
+            pq.revisar_tap_hc(log, panel, "entrada", borrador)
         assert "MAL" in panel.filas[-1]

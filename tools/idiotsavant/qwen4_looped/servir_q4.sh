@@ -20,7 +20,7 @@ case $modo in
     spec=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${modo#mtp}}")
     ;;
   dflash)
-    spec=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$D/q4-dflash2\",\"num_speculative_tokens\":7,\"rejection_sample_method\":\"block\"}")
+    spec=(--speculative-config "{\"method\":\"dflash\",\"model\":\"${BORRADOR:-$D/q4-dflash2}\",\"num_speculative_tokens\":7,\"rejection_sample_method\":\"block\"}")
     ;;
   *) echo "modo: base | mtpN | dflash" >&2; exit 2 ;;
 esac

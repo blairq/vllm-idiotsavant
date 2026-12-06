@@ -69,6 +69,17 @@ sus expertos son bf16; si dice `MAL`, corta). Modo `MODO+router_sk`; se puede su
 pruebas de kernel (segundos, sin modelo) son `tests/idiotsavant/test_sk43bf.py` y
 `tests/idiotsavant/test_moe_q4.py`.
 
+`pruebas_q4.py dflash --tap-hc TAP --fondo` (solo con `dflash`; TAP es uno de
+`TAPS_HC` de `vllm/idiotsavant/opciones.py`) sirve DFlash2 sin reentrenar pero con
+`dflash_config.tap_hc = TAP`: arma `datos/t/q4-dflash2-TAP/` (el `config.json` del
+original con esa clave y enlaces a `model.safetensors` y `README.md`; se rehace solo si
+falta o si cambió el config de origen, clave en `.fuente`; `datos/q4-dflash2` no se
+toca) y se lo pasa a `servir_q4.sh` por `BORRADOR`. La fila `llave tap` comprueba en el
+registro del servidor que los dos rangos resolvieron ese tap (línea `[PN179] tap_hc=` de
+`Qwen4ExpModel`) y que se cargó ese borrador; si no, `MAL` y corta. Modo
+`dflash+tap_TAP`. Sin la llave el tap es el que declare el borrador (hoy ninguno:
+`media`). Se puede sumar a las otras llaves.
+
 `pruebas_q4.py MODO --ar-moe-i8 --fondo` levanta vLLM con `VLLM_Q4_AR_MOE_I8=1` (la
 suma entre placas de la salida del MoE fuera del runner, por P2P con SK-24bf: int8 por
 grupo de 64 desde 64 filas, bf16 exacta abajo; `vllm/idiotsavant/ar_q4.py`) y comprueba
