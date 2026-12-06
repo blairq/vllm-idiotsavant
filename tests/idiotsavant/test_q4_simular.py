@@ -107,7 +107,7 @@ def estado(c, nombre):
 def test_todo_apagado_es_la_referencia_y_la_rotacion_es_exacta(chico, tmp_path):
     receta = sim.Receta(**APAGADO)
     c, _ = simular(chico, tmp_path / "a", receta)
-    np.testing.assert_array_equal(estado(c, "c03p0"), estado(chico.ref, "c03p0"))
+    np.testing.assert_array_equal(estado(c, ULTIMA), estado(chico.ref, ULTIMA))
     np.testing.assert_array_equal(
         c.final(k=5)["top_lp"], chico.ref.final(k=5)["top_lp"]
     )
@@ -115,8 +115,10 @@ def test_todo_apagado_es_la_referencia_y_la_rotacion_es_exacta(chico, tmp_path):
     # Rotar todas las familias (pesos W R, entradas R^T x) no cambia la cuenta.
     rotada = sim.Receta(**{**APAGADO, "rotar": sim.ROTABLES})
     c, _ = simular(chico, tmp_path / "r", rotada)
-    delta = np.abs(estado(c, "c03p0") - estado(chico.ref, "c03p0")).max()
-    assert 0 < delta < 2e-4
+    for paso in chico.todos:
+        ref = estado(chico.ref, paso)
+        delta = np.abs(estado(c, paso) - ref).max() / np.abs(ref).max()
+        assert 0 < delta < 1e-4, paso
 
 
 def _nombres(cfg, i):
@@ -132,7 +134,7 @@ def _nombres(cfg, i):
     return out
 
 
-CAPAS = (0, 1, 3)
+CAPAS = (0, 1, 3, 7)
 SALIDA_HC = {
     *sim.LINEALES["linear_attention"][:4],
     *sim.LINEALES["full_attention"][:3],
@@ -223,7 +225,7 @@ def test_int8_por_token_estatico_y_nucleo_fp16(chico):
     r = sim.Receta(pesos="fp", kv="fp", core_fp16=True, nucleo=NUCLEO)
     s = sim.Simulador(r, cfg)
     rot = s.plan.rotacion("linear_attn.in_proj_qkv")
-    adentro = s.transformar(1, "linear_attn.in_proj_qkv", x)
+    adentro = s.transformar(NUCLEO[0], "linear_attn.in_proj_qkv", x)
     assert torch.allclose(adentro, cuant.rotar(x, *rot))
     afuera = s.transformar(0, "linear_attn.in_proj_qkv", x)
     assert torch.allclose(afuera, cuant.q8(cuant.rotar(x, *rot), nucleo=True))
@@ -252,14 +254,35 @@ def test_solapamiento():
     assert sim.solapamiento(ref, ref, 6) == (5, 5)
 
 
+def modelo_sk44(d):
+    """La QSA del modelo fijo con la geometria literal del kernel sk44 (16 cabezas,
+    2 de KV, dim 256), que el fijo no tiene: unico modelo aparte, derivado de su
+    config en 4 capas (3 GDN + 1 QSA) con pesos al azar y escrito en tmp."""
+    d_cfg = base.config_chica().to_dict()
+    d_cfg.update(
+        num_hidden_layers=4,
+        layer_types=d_cfg["layer_types"][:4],
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_head_dim=64,
+    )
+    modelo = q4.Qwen4MoeForCausalLM(q4.Qwen4MoeTextConfig(**d_cfg)).eval()
+    fijo = base.modelo_chico().state_dict()
+    g = torch.Generator().manual_seed(1)
+    with torch.no_grad():
+        for nombre, p in modelo.named_parameters():
+            if nombre in fijo and fijo[nombre].shape == p.shape:
+                p.copy_(fijo[nombre])
+            else:
+                p.copy_(torch.randn(p.shape, generator=g) / p.shape[-1] ** 0.5)
+    modelo.save_pretrained(d)
+    return referencia.Modelo(d, None, "cpu", "fp32")
+
+
 def test_sk44_contra_float(tmp_path):
     """La QSA con la geometria real y la atencion entera emulada de sk44."""
-    cfg = config_q4(
-        num_attention_heads=16, num_key_value_heads=2, head_dim=256, indexer_head_dim=64
-    )
-    d = tmp_path / "m"
-    modelo_q4(cfg).save_pretrained(d)
-    mod = referencia.Modelo(d, None, "cpu", "fp32")
+    mod = modelo_sk44(tmp_path / "m")
     ids = base.ventanas(1, 24)
     pasos = referencia.plan_base(4)
     receta = sim.Receta(**{**APAGADO, "kv": "sk44"})
@@ -282,14 +305,14 @@ def _calibrar(chico, base_dir, receta, pasos=None, extra=None, etiqueta="T1"):
         base_dir,
         receta,
         MICRO,
-        2,
+        APARTAR,
     )
 
 
 def test_receta_entera_por_linea_de_comandos(chico, tmp_path, monkeypatch, capsys):
     ref = tmp_path / "ref.npz"
     argv = ["simular_w4a8.py", "--modelo", str(chico.mod.dir), "--dispositivo", "cpu"]
-    argv += ["--ventanas", str(chico.dir / "ventanas.npy"), "--dtype", "fp32"]
+    argv += ["--ventanas", str(VENTANAS), "--dtype", "fp32"]
     argv += ["--micro", str(MICRO), "--k", "10"]
     monkeypatch.setattr(
         sys, "argv", ["referencia.py", *argv[1:], "--trabajo", str(tmp_path / "r")]
@@ -297,7 +320,8 @@ def test_receta_entera_por_linea_de_comandos(chico, tmp_path, monkeypatch, capsy
     sys.argv += ["--salida", str(ref)]
     referencia.main()
     tabla = tmp_path / "capas.tsv"
-    argv += ["--calib", str(chico.dir / "ventanas.npy"), "--trabajo", str(tmp_path)]
+    argv += ["--calib", str(VENTANAS), "--trabajo", str(tmp_path)]
+    argv += ["--apartar", str(APARTAR)]
     argv += ["--ref", str(ref), "--tabla", str(tabla), "--n0", "16"]
     argv += ["--hc", "w4a8", "--escala-hc", "estatica", "--salida"]
     argv += [str(tmp_path / "sim.npz")]
@@ -328,7 +352,7 @@ def test_receta_entera_por_linea_de_comandos(chico, tmp_path, monkeypatch, capsy
 
 
 def test_hessianas_del_nucleo_con_loop(chico, tmp_path):
-    ad = sidecar(tmp_path / "ad", 2)
+    ad = con_loop.sidecar(tmp_path / "ad", 2)
     a = types.SimpleNamespace(adaptador=str(ad), pasadas=0)
     pasos, extra, etiqueta = loop.preparar(a, chico.mod)
     assert sim.nucleo_de(pasos) == NUCLEO
@@ -338,18 +362,18 @@ def test_hessianas_del_nucleo_con_loop(chico, tmp_path):
         _calibrar(chico, tmp_path / modo, r, pasos, extra, etiqueta)
         acs[modo] = {
             i: sim.Acumulador.cargar(sim.dir_capa(tmp_path / modo, i) / "hess.pt", cfg)
-            for i in range(4)
+            for i in range(CAPAS_TOTAL)
         }
-    for i in range(4):
+    for i in range(CAPAS_TOTAL):
         h0, ht = acs["0"][i], acs["todas"][i]
         en_nucleo = NUCLEO[0] <= i < NUCLEO[1]
         assert ht.pasos == ([f"c{i:02d}p0", f"c{i:02d}p1"] if en_nucleo else h0.pasos)
         n0, nt = h0.planas["moe"].n, ht.planas["moe"].n
         assert nt == (2 * n0 if en_nucleo else n0)
         assert torch.equal(h0.planas["moe"].H, ht.planas["moe"].H) != en_nucleo
-        assert h0.apartada["x"].shape == (2, L, 4 * 128)
+        assert h0.apartada["x"].shape == (APARTAR, L, 4 * 128)
     # La coda calibra con la ultima pasada (la unica que la corre).
-    assert acs["0"][3].pasos == ["c03p1"]
+    assert acs["0"][7].pasos == ["c07p1"]
 
     # Con loop y todo apagado, la simulacion es la corrida de loop.py.
     ref = referencia.Corrida(
@@ -358,4 +382,4 @@ def test_hessianas_del_nucleo_con_loop(chico, tmp_path):
     c, _ = simular(
         chico, tmp_path / "sim", sim.Receta(**APAGADO), pasos=pasos, extra=extra
     )
-    np.testing.assert_array_equal(estado(c, "c03p1"), estado(ref, "c03p1"))
+    np.testing.assert_array_equal(estado(c, "c07p1"), estado(ref, "c07p1"))
