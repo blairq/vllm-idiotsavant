@@ -1335,7 +1335,7 @@ descuantizar, compuerta y normas, ~-25 µs; (4) el all-reduce suma ceros: un all
 de la mitad de los bytes o leer las 16 cabezas en cada placa desde una sola copia en RAM
 compartida le sacaría ~5-9 µs por paso y parte de los ~0,4 ms por trozo.
 
-**SK-51 (hecho del lado CPU, sin correr en la placa).** `VLLM_Q4_PLE_SK=1` reemplaza
+**SK-51.** `VLLM_Q4_PLE_SK=1` reemplaza
 los ids, la máscara, el `F.embedding` y el `masked_fill` por un kernel entero
 (`kernels/cuda/sk51_ple_ids.cu`, `vllm/idiotsavant/ple_q4.py`): un bloque de 128 hilos
 por token (16 cabezas x 8 trozos de 16 B), módulo por los primos con Barrett (cero
@@ -1345,7 +1345,18 @@ Sale por la misma op que ya cortaba el grafo (`qwen4_exp_compute_ple_ngram_ids`,
 config del 27B no cambian. La emulación es igual al fork bit a bit en CPU
 (`test_sk51_emu.py`). Ganancia *estimada*: ~65-70 µs por paso de decode, ~0,13 ms
 por trozo de prefill (la lectura de la tabla ya no lee la fila 0 de las búsquedas
-ajenas). Pendiente en la placa: `test_sk51.py` y `benchmarks/kernels/benchmark_ple_q4.py`.
+ajenas). En la placa (2026-12-06): `test_sk51.py` pasa entero (25 casos: bit a bit contra la
+emulación y contra `compute_ngram_ids` del fork en la placa, tabla fijada leída por UVA,
+grafo CUDA reproducido con otros tokens y otro `qsl`). Aislado, en grafo CUDA, con 1 GiB
+de tabla fijada y constantes escaladas (`benchmark_ple_q4.py --gib 1`, una corrida):
+
+| Filas | Fork (ids + máscara + búsqueda + `masked_fill`) | SK-51 |
+| --- | --- | --- |
+| 1 | 88,2 µs | 4,3 µs |
+| 8 | 84,5 µs | 5,3 µs |
+| 2048 | 450,4 µs | 207,8 µs |
+
+Sin medir todavía dentro del modelo servido (`pruebas_q4.py base --ple-sk`).
 
 Lo que queda descrito y no se hizo:
 

@@ -108,12 +108,12 @@ contra `compute_ngram_ids` del fork, tabla fijada por UVA, grafo CUDA) y
 `tests/idiotsavant/test_sk51_emu.py` en CPU (la emulación contra el fork, también
 sobre `calib.eval.npy`). Tiempos aislados, fork contra SK-51 con 1, 8 y 2048 filas:
 `PATH=/usr/local/cuda/bin:$PATH .venv/bin/python benchmarks/kernels/benchmark_ple_q4.py`
-(segundos más armar 1 GiB de tabla fijada; *estimado*, sin correr). La llave en la
-batería, `pruebas_q4.py MODO --ple-sk --fondo` (escrita, sin correr: antes va la prueba
-de kernel en la placa), levanta vLLM con `VLLM_Q4_PLE_SK=1` y valida en el
+(11 s con 1 GiB de tabla fijada y 3,5 GB de RAM, medido el 2026-12-06; los dos pasaron
+en la placa). La llave en la batería, `pruebas_q4.py MODO --ple-sk --fondo` (escrita,
+sin correr con el modelo), levanta vLLM con `VLLM_Q4_PLE_SK=1` y valida en el
 registro del servidor (fila `llave PLE`) que los dos rangos escribieron
 `[SK-51] PLE <prefijo>.layers.1.ple por sk51: filas A-B de este rango` (el prefijo
-no se miró en un registro real), con los rangos 0-80001792 y 80001792-160003584, y que no hay ningún
+no se miró en un registro real; los rangos salen de `_get_indices` de vLLM), con los rangos 0-80001792 y 80001792-160003584, y que no hay ningún
 `VLLM_Q4_PLE_SK=1 pero`. Con `mtpN` y `dflash` vale lo mismo (en el código, el MTP y el
 borrador no tienen PLE; no se vio en un registro). Si no, `MAL` y corta. Modo `MODO+ple_sk`; se puede sumar a las otras llaves.
 La salida de la tabla es la misma, bit a bit, que sin la llave: la batería tiene que dar
