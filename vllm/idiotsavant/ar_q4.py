@@ -80,10 +80,29 @@ def motivo_no(mlp, tp_size: int) -> str | None:
     return None
 
 
-def preparar(mlp, vllm_config, prefix: str) -> bool:
-    """Saca la suma del runner del MoE de esta capa si se puede. True si la saco."""
-    from vllm.distributed import get_tensor_model_parallel_world_size
+def es_mtp(prefix: str, num_hidden_layers: int) -> bool:
+    """La capa del MTP es un Qwen4ExpDecoderLayer con indice num_hidden_layers + i
+    (mtp.py, ``mtp_start_layer_idx``)."""
+    from vllm.model_executor.models.utils import extract_layer_index
 
+    return extract_layer_index(prefix) >= num_hidden_layers
+
+
+def preparar(mlp, vllm_config, prefix: str) -> bool:
+    """Saca la suma del runner del MoE de esta capa si se puede. True si la saco.
+
+    La capa del MTP queda afuera a proposito: corre en los pasos del borrador (grafos
+    PIECEWISE propios, una pasada de 1+K filas y K-1 de 1), que la bateria no ejercita
+    con la llave; su suma sigue en el runner como sin la llave."""
+    from vllm.distributed import (
+        get_tensor_model_parallel_rank,
+        get_tensor_model_parallel_world_size,
+    )
+
+    if es_mtp(prefix, vllm_config.model_config.hf_text_config.num_hidden_layers):
+        log.info("[Q4 AR MoE] %s: capa del MTP excluida (rank %d), sigue la suma "
+                 "del runner", prefix, get_tensor_model_parallel_rank())
+        return False
     motivo = motivo_no(mlp, get_tensor_model_parallel_world_size())
     if motivo is not None:
         log.warning("[Q4 AR MoE] %s: no se puede (%s), sigue la suma del runner",
@@ -200,13 +219,26 @@ def asegurar_inicializado(ancho: int) -> bool:
         return False
 
 
+# Tope de la espera de la bandera, en segundos (0 = sin tope, el kernel validado). Con
+# tope, el kernel hace __trap() si la otra placa no llega: el proceso cae con un error
+# de CUDA en vez de colgarse. Sin probar en GPU todavia: queda en 0.
+_TOPE_ESPERA_S = 0
+
+
+def _defs() -> list[str]:
+    d = [f"-DHILOS={_HILOS}"]
+    if _TOPE_ESPERA_S > 0:
+        d.append(f"-DTOPE_ESPERA_NS={int(_TOPE_ESPERA_S * 1e9)}ULL")
+    return d
+
+
 def _kernel(clave: str, entrada: str):
     k = _estado[clave]
     if k is None:
         from vllm.idiotsavant.kernels.ptx_lab import Kernel
 
         k = _estado[clave] = Kernel("sk24bf_ar_p2p.cu", entrada,
-                                    defs=[f"-DHILOS={_HILOS}"], warps=_HILOS // 32)
+                                    defs=_defs(), warps=_HILOS // 32)
     return k
 
 

@@ -461,11 +461,13 @@ def revisar_gemm_juntas(log: pathlib.Path, panel: Panel, datos: pathlib.Path) ->
         raise SystemExit(f"VLLM_Q4_GEMM_JUNTAS=1 no llego entero al modelo: ver {log}")
 
 
-def revisar_ar_moe_i8(log: pathlib.Path, panel: Panel, datos: pathlib.Path) -> None:
+def revisar_ar_moe_i8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
+                      modo: str) -> None:
     """Fila ``llave AR MoE``: en los dos rangos de TP las capas MoE del config de q4-w4
     sacaron la suma del runner, el P2P de SK-24bf quedo armado y la primera suma del
     perfilado de memoria (2048 filas) fue int8; ningun 'no se puede' ni
-    'desactivado'."""
+    'desactivado'. Con mtpN, ademas, cada rango excluyo las capas del MTP
+    (mtp_num_hidden_layers del config de q4-w4-mtp), que no cuentan en las 40."""
     tp = 2
     texto = log.read_text(errors="replace")
     cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
@@ -478,14 +480,23 @@ def revisar_ar_moe_i8(log: pathlib.Path, panel: Panel, datos: pathlib.Path) -> N
     listos = re.findall(r"\[Q4 AR MoE\] P2P listo \(rank (\d), (\d+) capas", texto)
     i8 = set(re.findall(r"\[Q4 AR MoE\] primera suma int8 por P2P \(rank (\d)",
                         texto))
+    mtp = 0
+    if modo.startswith("mtp"):
+        cm = json.loads((datos / "q4-w4-mtp" / "config.json").read_text())
+        mtp = cm.get("text_config", cm).get("mtp_num_hidden_layers") or 1
+    excl = re.findall(r"\[Q4 AR MoE\] \S+: capa del MTP excluida \(rank (\d)\)",
+                      texto)
+    excl_ok = (len(excl) == tp * mtp
+               and all(excl.count(str(r)) == mtp for r in range(tp)))
     fallas = texto.count("[Q4 AR MoE] P2P desactivado") + len(
         re.findall(r"\[Q4 AR MoE\] \S+: no se puede", texto))
     ok = (sorted(r for r, _ in listos) == ["0", "1"]
           and all(int(c) == moe for _, c in listos)
-          and i8 == {"0", "1"} and fallas == 0)
+          and i8 == {"0", "1"} and fallas == 0 and excl_ok)
     panel.anotar(f"llave AR MoE {'ok ' if ok else 'MAL'} VLLM_Q4_AR_MOE_I8=1: P2P "
                  f"en {len(listos)} de {tp} rangos, capas {[int(c) for _, c in listos]}"
-                 f" de {moe}, int8 en {len(i8)} rangos, {fallas} fallas")
+                 f" de {moe}, int8 en {len(i8)} rangos, MTP excluida {len(excl)} de "
+                 f"{tp * mtp}, {fallas} fallas")
     if not ok:
         raise SystemExit(f"VLLM_Q4_AR_MOE_I8=1 no llego entero al modelo: ver {log}")
 
@@ -577,7 +588,7 @@ def main() -> None:
             if a.router_sk:
                 revisar_router_sk(log, panel)
             if a.ar_moe_i8:
-                revisar_ar_moe_i8(log, panel, datos)
+                revisar_ar_moe_i8(log, panel, datos, a.modo)
         bateria(s, tk, a, fila)
         velocidad_larga(s, a, fila, *largos)
     except BaseException as e:

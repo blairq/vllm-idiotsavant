@@ -52,6 +52,23 @@
 __device__ __forceinline__ int ld_vol(const int* p) { int v; asm volatile("ld.volatile.global.s32 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
 __device__ __forceinline__ void st_vol(int* p, int v) { asm volatile("st.volatile.global.s32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
 
+// Espera la bandera de la otra placa. Con -DTOPE_ESPERA_NS=N (variante, apagada por defecto) la espera
+// tiene tope: pasados N ns del reloj global sin bandera, __trap() y el proceso cae con un error de CUDA
+// en vez de quedar colgado (p. ej. si los dos rangos no hacen la misma cantidad de sumas). Sin la
+// definicion el PTX es el mismo de antes, bit a bit; la cuenta es entera, no toca el punto flotante.
+__device__ __forceinline__ void esperar_bandera(const int* f, int v) {
+#ifdef TOPE_ESPERA_NS
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    while (ld_vol(f) != v) {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        if (t - t0 > (unsigned long long)(TOPE_ESPERA_NS)) __trap();
+    }
+#else
+    while (ld_vol(f) != v) { }
+#endif
+}
+
 __device__ __forceinline__ uint4 sumar8(uint4 a, uint4 b) {
     uint4 r;
     const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&a);
@@ -86,7 +103,7 @@ sk24bf_ar(const uint4* __restrict__ x, uint4* __restrict__ out, int n16,
             __threadfence_system();
             st_vol(flag_peer + slot, e + 1);
         }
-        while (ld_vol(flag_local + slot) != e + 1) { }
+        esperar_bandera(flag_local + slot, e + 1);
     }
     __syncthreads();
     __threadfence();
@@ -176,7 +193,7 @@ sk24bf_ar_i8(const uint4* __restrict__ x, uint4* __restrict__ out, int ngrupos, 
             __threadfence_system();
             st_vol(flag_peer + slot, e + 1);
         }
-        while (ld_vol(flag_local + slot) != e + 1) { }
+        esperar_bandera(flag_local + slot, e + 1);
     }
     __syncthreads();
     __threadfence();

@@ -70,7 +70,8 @@ suma entre placas de la salida del MoE fuera del runner, por P2P con SK-24bf: in
 grupo de 64 desde 64 filas, bf16 exacta abajo; `vllm/idiotsavant/ar_q4.py`) y comprueba
 en el registro del servidor que los dos rangos la tomaron (fila `llave AR MoE`: el P2P
 armado en los dos rangos con todas las capas MoE del config, la primera suma int8 en
-los dos, ningún "no se puede" ni "desactivado"; si dice `MAL`, corta). Modo
+los dos, ningún "no se puede" ni "desactivado" y, con `mtpN`, la capa del MTP
+excluida en los dos rangos: su suma sigue en el runner; si dice `MAL`, corta). Modo
 `MODO+ar_moe_i8`; se puede sumar a `--router-sk` (moe_q4 deja la suma al decoder). El prefill que mide es
 el `pp` de la batería (documento + pedido, ~1.500 tokens). La prueba de kernel (dos
 placas, segundos, sin modelo) es `tests/idiotsavant/test_ar_q4.py`; los tiempos
