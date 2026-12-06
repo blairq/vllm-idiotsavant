@@ -31,7 +31,8 @@ import pytest
 import torch
 
 sys.path.insert(
-    0, str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped")
+    0,
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
 )
 
 import sk41_emu as emu  # noqa: E402

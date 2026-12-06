@@ -747,7 +747,7 @@ def _unpack_and_dequant_int4_gptq(w_int32, scale):
 def test_expertos_con_los_nombres_del_cargador_moe(tmp_path):
     """Los expertos van de a uno, con gate y up separadas: asi los lee el cargador MoE
     del fork. Lo que el cargador arma y decuantiza es lo que se cuantizo."""
-    E, inter, H = 5, 128, 256
+    E, inter, H = 12, 128, 256
     Qgu, Sgu = _cuantizada(22, E, 2 * inter, H)
     Qd, Sd = _cuantizada(23, E, H, inter)
     capa = "model.language_model.layers.7.mlp"

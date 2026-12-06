@@ -94,7 +94,8 @@ def _escala(amax: torch.Tensor) -> torch.Tensor:
     """Escala fp16 de un grupo: max|w| / 7,5, la grilla [-8, 7] cubre +-7,5 escalas.
 
     El piso 1e-10 del 27B se va a cero al pasar a fp16 y un grupo de ceros daba 0/0.
-    Aca el piso es el menor fp16 positivo: no cambia nada si max|w| >= 7,5 * 2^-25.
+    Aca el piso es el menor fp16 positivo: solo cambia los grupos cuya escala fp16 era
+    0 (max|w| <= 7,5 * 2^-25).
     """
     return (amax / 7.5).half().clamp_min(ESC_MIN)
 
@@ -414,7 +415,8 @@ def int8_por_token(x: torch.Tensor, partes: int = 1, nucleo: bool = False):
 
     Con nucleo=False es la cuenta de `q8` del 27B, la que mide el error A8. Con
     nucleo=True es la de los kernels (`per_token_quant_int8`, SK-25): piso 1e-10,
-    x * (127 / max) y roundf. Solo difieren en los empates y en las filas de ceros.
+    x * (127 / max) y roundf. Solo difieren junto a los empates y en las filas de
+    ceros.
 
     Args:
         x: [..., K]. Se cuenta en fp32, como los kernels (fp64 si x es fp64).

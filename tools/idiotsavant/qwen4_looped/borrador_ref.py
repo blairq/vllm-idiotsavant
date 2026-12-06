@@ -75,10 +75,14 @@ Donde difieren el fork, SGLang y dflash2_torch
 Lo que hubo que elegir
 ----------------------
 * El config se lee del JSON crudo, como dflash2_torch. El fork lo lee a traves de
-  ``Qwen3Config`` de transformers, que completa defectos (``head_dim`` 128,
-  ``sliding_window`` nulo sin ``use_sliding_window``, ``layer_types`` generado). Esa
-  diferencia la modela borrador_config.py; aca ``head_dim`` y
-  ``rope_parameters.rope_theta`` son obligatorios.
+  ``Qwen3Config`` de transformers, que completa defectos y cambia valores. Lo que
+  toca a la atencion se hace igual aca (``sliding_window`` nulo sin
+  ``use_sliding_window``, ``layer_types`` generado si falta); dflash2_torch usa
+  ``sliding_window`` siempre. Las dimensiones, ``head_dim`` y
+  ``rope_parameters.rope_theta`` son obligatorios en vez de tomar el defecto de
+  transformers, y ``rope_scaling`` (que en transformers reemplaza a
+  ``rope_parameters``) tiene que ser igual o no estar. Todo eso lo detalla
+  borrador_config.py.
 * Empates del top-k: ``torch.topk``. El fork usa el radix top-k de flashinfer en CUDA.
 * La tabla del selector se calcula en fp32 (como selector.py); el fork multiplica los
   codigos en el dtype del modelo y suma el unario en fp32.
@@ -178,20 +182,30 @@ def mascara(bloque_pos, pos_ctx, valido, ventana, causal):
 
 
 def atencion_de_capas(c):
-    """(ventana, causal) de cada capa, como el fork lo resuelve del config."""
+    """(ventana, causal) de cada capa, como el fork lo resuelve del config.
+
+    El fork lee un ``Qwen3Config`` de transformers, que antes anula ``sliding_window``
+    si no esta ``use_sliding_window`` y genera ``layer_types`` si falta; despues
+    aplica ``_resolve_layer_attention`` y ``_dflash_layer_causal``.
+    """
     dc = c.get("dflash_config") or {}
+    capas_n = c["num_hidden_layers"]
+    de_tf = c.get("sliding_window", 4096) if c.get("use_sliding_window") else None
     tipos = c.get("layer_types")
+    if tipos is None:
+        desde = c.get("max_window_layers", 28)
+        tipos = [
+            DESLIZANTE if de_tf is not None and i >= desde else "full_attention"
+            for i in range(capas_n)
+        ]
     usa_swa = dc.get("use_swa", False)
-    alguna = bool(tipos) and any(t == DESLIZANTE for t in tipos)
+    alguna = any(t == DESLIZANTE for t in tipos)
     capas = []
-    for i in range(c["num_hidden_layers"]):
-        if tipos is None or (usa_swa and not alguna):
-            desliza = bool(usa_swa)
-        else:
-            desliza = tipos[i] == DESLIZANTE
+    for i in range(capas_n):
+        desliza = bool(usa_swa) if usa_swa and not alguna else tipos[i] == DESLIZANTE
         ventana = None
         if desliza:
-            ventana = dc.get("swa_window_size", c.get("sliding_window"))
+            ventana = dc.get("swa_window_size", de_tf)
             if ventana is None:
                 raise ValueError("capa con ventana deslizante y sin tamano de ventana")
         if c.get("is_causal") is not None:
@@ -199,7 +213,7 @@ def atencion_de_capas(c):
         elif dc.get("causal") is not None:
             causal = bool(dc["causal"])
         else:
-            causal = bool(tipos) and tipos[i] == DESLIZANTE
+            causal = tipos[i] == DESLIZANTE
         capas.append((ventana, causal))
     return capas
 
@@ -208,8 +222,10 @@ def validar_config(c):
     """Rechaza lo que esta referencia no calcula igual que el fork."""
     dc = c.get("dflash_config") or {}
     rp = c.get("rope_parameters") or {}
+    rs = c.get("rope_scaling")
     vocab = c["vocab_size"]
     malas = [
+        ("rope_scaling distinto de rope_parameters", bool(rs) and rs != rp),
         ("hidden_act", c.get("hidden_act", "silu") != "silu"),
         ("attention_bias", bool(c.get("attention_bias"))),
         ("use_gemma_norm (solo SGLang)", bool(c.get("use_gemma_norm"))),

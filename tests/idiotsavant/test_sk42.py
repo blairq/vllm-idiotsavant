@@ -27,7 +27,8 @@ import pytest
 import torch
 
 sys.path.insert(
-    0, str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped")
+    0,
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
 )
 
 import sk42_emu as emu  # noqa: E402
@@ -56,7 +57,13 @@ def _comparar(x, signos):
     q = torch.zeros((filas, HS), dtype=torch.int8, device=DEV)
     esc = torch.zeros(filas, dtype=torch.float32, device=DEV)
     gscale = torch.tensor([GSCALE], dtype=torch.float32, device=DEV)
-    args = [torch.from_numpy(x).to(DEV), torch.from_numpy(signos).to(DEV), q, esc, gscale]
+    args = [
+        torch.from_numpy(x).to(DEV),
+        torch.from_numpy(signos).to(DEV),
+        q,
+        esc,
+        gscale,
+    ]
     _kernel().lanzar((filas, 1), args, sync=True)
     q, esc = q.cpu().numpy(), esc.cpu().numpy()
     distintos = int((q != q_ref).sum())
