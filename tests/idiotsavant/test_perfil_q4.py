@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: Apache-2.0
+"""El analisis del perfil (perfil_analisis_q4.py) y las llaves comunes (llaves_q4.py),
+en CPU.
+
+Que garantiza
+-------------
+* Los kernels propios del fork (SK-40bbf/41bf del HC, SK-43bf del router, SK-24bf del
+  all-reduce, SK-46/47 de la KV int8, SK-42/23 del A8, SK-50/51) y el Marlin de las
+  GEMM juntas caen en su categoria y no en el resto.
+* Los pasos salen de la anotacion ``execute_context_..._generation_...`` (union de
+  streams): fase decode / verificacion / prefill, forward hasta el 40.o ``moe_sum``,
+  lo de despues (lm_head, borrador) aparte, y las capas MoE del MTP se cuentan.
+* Sobre la traza real del perfil base del 06-12 (si esta en el disco): 40 capas en
+  cada paso de decode y nada sin categoria.
+* La memoria se lee del registro real del servidor y de /metrics.
+* ``llaves_q4``: nombre de la configuracion, variables de entorno, revision con los
+  argumentos de cada funcion, RAM minima del host; y pruebas_q4.py ya no prende
+  llaves por su cuenta.
+"""
+
+import argparse
+import gzip
+import json
+import pathlib
+import sys
+
+import pytest
+
+RAIZ = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+import llaves_q4  # noqa: E402
+import perfil_analisis_q4 as an  # noqa: E402
+
+PERFIL = RAIZ.parent / "datos" / "t" / "perfil"
+MARLIN_W4 = ("void marlin::Marlin<1125899906909960l, 1125899907892224l, "
+             "1125899906909960l, 1125899906909960l, 128, 1, 4, 8, true, 4, 8, false>"
+             "(int4 const*)")
+MARLIN_A8 = ("void marlin::Marlin<1125899906909952l, 1125899907892224l, "
+             "1125899906909960l, 1125899906909960l, 128, 1, 4, 8, true>(int4 const*)")
+
+
+@pytest.mark.parametrize("nombre,cat", [
+    ("sk40bbf_hc_norma_at", "HC (Triton del fork, SK-40/41)"),
+    ("sk41bf_hc_compuerta", "HC (Triton del fork, SK-40/41)"),
+    ("_hc_combine_norm_kernel", "HC (Triton del fork, SK-40/41)"),
+    ("sk43bf_router", "Router y orden de expertos (topk, SK-43)"),
+    ("sk24bf_ar", "All-reduce TP (NCCL, SK-24)"),
+    ("sk24bf_ar_i8", "All-reduce TP (NCCL, SK-24)"),
+    ("sk46_qsa_partes", "QSA e indexador (SK-44..47)"),
+    ("sk47_qsa_escribir", "QSA e indexador (SK-44..47)"),
+    ("sk42bf_had_q8", "A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)"),
+    ("sk23bf", "A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)"),
+    ("sk50b_gdn_q8", "GDN (SK-50)"),
+    ("sk51_ple_ids", "PLE (n-gramas, SK-51)"),
+    (MARLIN_W4, "Lineales W4 (Marlin)"),
+    (MARLIN_A8, "Lineales W4A8 (Marlin, activacion int8)"),
+    ("ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_tn",
+     "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
+    ("merge_16x16_to_64x64_inverse_kernel", "GDN (SK-50)"),
+    ("kernel_que_no_existe", an.RESTO),
+])
+def test_categorias_de_los_kernels_nuevos(nombre, cat):
+    assert an.categoria(nombre) == cat
+
+
+def _k(nombre, ts, dur=1.0, corr=None):
+    return {"cat": "kernel", "name": nombre, "ts": ts, "dur": dur,
+            "args": {"correlation": corr}}
+
+
+def _paso(ts0, nombre, eid, capas_mtp=0, n_capas=40):
+    """Un paso: anotacion en dos streams, n_capas capas con moe_sum (en un grafo) y
+    despues lm_head y las capas del MTP."""
+    ev = [{"cat": "gpu_user_annotation", "name": nombre, "ts": ts0, "dur": 500,
+           "args": {"External id": eid}, "tid": 1},
+          {"cat": "gpu_user_annotation", "name": nombre, "ts": ts0 + 10, "dur": 600,
+           "args": {"External id": eid}, "tid": 2},
+          {"cat": "user_annotation", "name": nombre, "ts": ts0 - 50, "dur": 40,
+           "args": {"External id": eid}},
+          {"cat": "cuda_runtime", "name": "cudaGraphLaunch", "ts": ts0 - 20,
+           "dur": 5, "args": {"correlation": eid}}]
+    t = ts0 + 1
+    for i in range(n_capas):
+        ev.append(_k("sk40bbf_hc_norma_at", t, corr=eid))
+        ev.append(_k("_qsa_sparse_x" if i % 4 == 3 else "fused_recurrent_gated_delta",
+                     t + 2, corr=eid))
+        ev.append(_k("moe_sum_vec", t + 4, corr=eid))
+        t += 12
+    ev.append(_k(MARLIN_A8, ts0 + 650, 5.0))
+    for j in range(capas_mtp):
+        ev.append(_k("marlin_moe_wna16::Marlin", ts0 + 700 + 10 * j))
+        ev.append(_k("moe_sum_vec", ts0 + 705 + 10 * j))
+    return ev
+
+
+def _traza(ev):
+    return {"traceEvents": ev}
+
+
+def test_pasos_decode_y_verificacion():
+    ev = (_paso(1000, "execute_context_0(0)_generation_1(1)", 1)
+          + _paso(3000, "execute_context_0(0)_generation_1(3)", 2, capas_mtp=2)
+          + _paso(5000, "execute_context_1(2048)_generation_0(0)", 3))
+    pasos, control = an.pasos_de_traza(_traza(ev))
+    assert control["pasos"] == 3 and control["antes_del_primer_paso"] == 0
+    assert [p["fase"] for p in pasos] == ["decode", "verificacion", "prefill"]
+    assert all(len(p["adentro"]) == 120 and p["corte"] == "moe_sum" for p in pasos)
+    assert [p["capas_borrador"] for p in pasos] == [0, 2, 0]
+    assert pasos[0]["periodo"] == 2000 and pasos[0]["grafos"] == 1
+    assert pasos[0]["cpu_execute"] == 40
+    tipos = an.tipos_capas({"layer_types": (["linear_attention"] * 3
+                                            + ["full_attention"]) * 10})
+    r = an.resumir_fase(pasos[1:2], tipos)
+    assert r["pasos_con_40_capas"] == 1 and r["capas_con_tipo_distinto"] == 0
+    assert r["capas_borrador_por_paso"] == 2
+    cats = r["categorias"]
+    assert cats["HC (Triton del fork, SK-40/41)"]["llamadas_por_paso"] == 40
+    assert an.FUERA + "Expertos MoE (Marlin MoE)" in cats
+    assert an.FUERA + "Lineales W4A8 (Marlin, activacion int8)" in cats
+
+
+def test_paso_con_menos_de_40_capas_corta_por_la_anotacion():
+    ev = _paso(1000, "execute_context_0(0)_generation_1(1)", 1, n_capas=39)
+    pasos, _ = an.pasos_de_traza(_traza(ev))
+    assert pasos[0]["corte"] == "anotacion"
+    r = an.resumir_fase(pasos, an.tipos_capas(None))
+    assert r["pasos_con_40_capas"] == 0 and r["capas_por_paso"] == {39: 1}
+
+
+def test_ocupado_une_streams():
+    assert an.ocupado([(0, 10), (5, 15), (20, 30)]) == 25
+
+
+def test_anotacion_larga_de_vllm():
+    assert an.leer_anotacion("execute_context_1(sq2048sk2048sqsq1sqsk1)_generation_"
+                             "0(sq0sk0sqsq0sqsk0)") == (1, 2048, 0, 0)
+
+
+def test_analizar_traza_real(tmp_path):
+    trazas = sorted((PERFIL / "trazas_base").glob("corto__*rank0*.json.gz"))
+    if not trazas:
+        pytest.skip("sin la traza del perfil base del 06-12")
+    cfg = json.loads((RAIZ.parent / "datos/q4-w4/config.json").read_text())
+    r = an.analizar_traza(trazas[0], cfg)
+    d = r["fases"]["decode"]
+    assert d["pasos"] == 62 and d["pasos_con_40_capas"] == 62
+    assert d["capas_con_tipo_distinto"] == 0
+    assert d["categorias"].get(an.RESTO, {}).get("pct", 0.0) < 0.5
+    assert 7000 < d["us_kernels_por_paso"] < 9000
+    assert r["memoria_torch"]["reservado_max"] > 20 * 2**30
+
+
+def test_memoria_del_registro_real():
+    log = PERFIL / "servidor_base.log"
+    if not log.exists():
+        pytest.skip("sin el registro del perfil base del 06-12")
+    m = an.memoria_del_registro(log.read_text(errors="replace"))
+    assert m["pesos_gib"] == 10.49 and m["kv_gib"] == 9.05
+    assert m["kv_tokens"] == 851968 and m["bloque_atencion"] == 1056
+    assert m["no_torch_gib"] == 1.38 and m["ple_en_ram"] is True
+
+
+def test_cache_de_metrics_y_bytes_por_token():
+    metricas = ('# HELP x\nvllm:cache_config_info{block_size="1056",cache_dtype='
+                '"auto",engine="0",mamba_page_size_padded="2162688",'
+                'num_gpu_blocks="4400"} 1.0\n')
+    c = an.info_cache(metricas)
+    assert c["num_gpu_blocks"] == "4400" and c["block_size"] == "1056"
+    b = an.bytes_por_token({"bloque_atencion": 1056, "kv_gib": 9.0,
+                            "kv_tokens": 851968, "relleno_mamba_pct": 0.76}, c)
+    assert b["qsa_bytes_por_token_y_capa"] == 2162688 / 1056
+    assert b["bloques"] == 4400
+    assert abs(b["gdn_estado_bytes_por_secuencia_y_capa"] - 2162688 / 1.0076) < 1
+    assert an.bytes_por_token({}, {}) == {}
+
+
+def test_muestras_por_ventana():
+    ms = [{"t": t / 10, "placa": p, "uso": 50 + p, "uso_mem": 20, "potencia_w": 300,
+           "reloj_sm": 1800, "usada_mib": 22000 + t} for t in range(20) for p in (0, 1)]
+    r = an.resumir_muestras(ms, {"decode": (0.5, 1.4), "nada": (5, 6)})
+    assert r["decode"]["0"]["muestras"] == 10
+    assert r["decode"]["1"]["uso_gpu_medio"] == 51
+    assert r["decode"]["0"]["memoria_usada_max_mib"] == 22014
+    assert r["nada"] == {}
+
+
+def _args(**kw):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("modo")
+    llaves_q4.agregar(ap)
+    return ap.parse_args([kw.pop("modo")] + [f"--{k.replace('_', '-')}"
+                                             for k, v in kw.items() if v is True]
+                         + [x for k, v in kw.items() if v not in (True, None)
+                            for x in (f"--{k.replace('_', '-')}", v)])
+
+
+def test_configuracion_y_entorno(monkeypatch):
+    for ll in llaves_q4.LLAVES:
+        monkeypatch.delenv(ll.variable, raising=False)
+    a = _args(modo="dflash", ar_moe_i8=True, hc_sk=True, tap_hc="entrada")
+    assert llaves_q4.configuracion(a) == "dflash+hc_sk+ar_moe_i8+tap_entrada"
+    llaves_q4.prender(a, ya_arriba=False)
+    import os
+    assert os.environ["VLLM_Q4_HC_SK"] == "1" and "VLLM_Q4_ROUTER_SK" not in os.environ
+    with pytest.raises(SystemExit):
+        llaves_q4.prender(a, ya_arriba=True)
+    with pytest.raises(SystemExit):
+        llaves_q4.prender(_args(modo="base", tap_hc="entrada"), ya_arriba=False)
+
+
+def test_revisar_pasa_los_argumentos_de_cada_funcion(tmp_path):
+    a = _args(modo="mtp2", hc_sk=True, gemm_juntas=True, kv_int8=True)
+    llamadas = []
+    funciones = {ll.revisar: (lambda *x, n=ll.revisar: llamadas.append((n, x)))
+                 for ll in llaves_q4.LLAVES}
+    llaves_q4.revisar(a, funciones, tmp_path / "log", "panel", tmp_path)
+    assert llamadas == [
+        ("revisar_hc_sk", (tmp_path / "log", "panel", "mtp2")),
+        ("revisar_gemm_juntas", (tmp_path / "log", "panel", tmp_path)),
+        ("revisar_kv_int8", (tmp_path / "log", "panel", tmp_path, "mtp2"))]
+
+
+def test_las_funciones_de_revision_existen_en_pruebas_q4():
+    import pruebas_q4
+
+    import importlib
+
+    for ll in llaves_q4.LLAVES:
+        modulo, _, nombre = ll.revisar.rpartition(".")
+        dueno = importlib.import_module(modulo) if modulo else pruebas_q4
+        assert callable(getattr(dueno, nombre)), ll.revisar
+    fuente = (RAIZ / "tools/idiotsavant/qwen4_looped/pruebas_q4.py").read_text()
+    assert 'os.environ["VLLM_Q4_' not in fuente
+
+
+class _Panel:
+    def __init__(self):
+        self.filas = []
+
+    def anotar(self, f):
+        self.filas.append(f)
+
+
+def test_ram_minima(tmp_path):
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 64000000 kB\nMemAvailable: 31457280 kB\n")
+    p = _Panel()
+    assert llaves_q4.revisar_ram(p, meminfo=meminfo) == 30.0
+    assert p.filas[0].startswith("RAM host     ok ")
+    meminfo.write_text("MemAvailable: 10485760 kB\n")
+    with pytest.raises(SystemExit):
+        llaves_q4.revisar_ram(p, meminfo=meminfo)
+    assert "MAL 10.0 GiB" in p.filas[1]
+
+
+def test_traza_comprimida_se_lee(tmp_path):
+    ruta = tmp_path / "corto__rank0.pt.trace.json.gz"
+    with gzip.open(ruta, "wt") as f:
+        json.dump(_traza(_paso(0, "execute_context_0(0)_generation_1(1)", 1)), f)
+    r = an.analizar_traza(ruta, None)
+    assert r["fases"]["decode"]["pasos"] == 1
+
+
+def test_a8_prende_router_y_el_modelo_rotado(monkeypatch, tmp_path):
+    for ll in llaves_q4.LLAVES:
+        monkeypatch.delenv(ll.variable, raising=False)
+    monkeypatch.delenv("MODELO", raising=False)
+    a = _args(modo="base", gemm_juntas=True, a8=True)
+    assert llaves_q4.configuracion(a) == "base+gemm_juntas+router_sk+a8"
+    llaves_q4.prender(a, ya_arriba=False, datos=tmp_path)
+    import os
+    assert os.environ["VLLM_Q4_A8"] == "1" and os.environ["VLLM_Q4_ROUTER_SK"] == "1"
+    assert os.environ["MODELO"] == f"{tmp_path}/q4-w4r"
+    for modo in ("mtp2", "dflash"):
+        with pytest.raises(SystemExit):
+            llaves_q4.prender(_args(modo=modo, a8=True), ya_arriba=False,
+                              datos=tmp_path)
+
+
+def test_revisar_a8_va_a_su_modulo(monkeypatch, tmp_path):
+    import llave_a8_q4
+
+    vistas = []
+    monkeypatch.setattr(llave_a8_q4, "revisar_a8", lambda *x: vistas.append(x))
+    funciones = {"revisar_router_sk": lambda *x: vistas.append(("router",) + x)}
+    llaves_q4.revisar(_args(modo="base", a8=True), funciones, tmp_path / "log", "p",
+                      tmp_path)
+    assert vistas == [("router", tmp_path / "log", "p", tmp_path, "base"),
+                      (tmp_path / "log", "p", tmp_path, "base")]

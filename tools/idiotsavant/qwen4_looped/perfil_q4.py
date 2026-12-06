@@ -1,199 +1,174 @@
-"""Perfil de kernels del Qwen4 servido: prefill largo, decode con y sin contexto.
+"""Perfil del Qwen4 servido: tiempos por categoria, VRAM, uso de la GPU y host.
 
-    perfil_q4.py [base | mtpN | dflash] [--fondo]
+    perfil_q4.py [base | mtpN | dflash] [llaves de pruebas_q4] [--fondo]
+    perfil_q4.py analizar --trazas DIR [--servidor LOG] --nombre NOMBRE
 
-Levanta vLLM con el profiler de torch (servir_q4.sh, tope de 5 min) y graba dos trazas,
-cada una de un solo pedido:
+Una configuracion por corrida: el modo y las mismas llaves que pruebas_q4.py
+(``--hc-sk --gemm-juntas --router-sk --ar-moe-i8 --kv-int8``, ``--tap-hc`` con
+dflash; ver llaves_q4.py). Todo queda en ``datos/t/perfil/CONFIG/`` (CONFIG = modo y
+llaves, como la columna ``modo`` de pruebas.tsv): ``perfil.json``, ``tablas.md``, las
+trazas crudas en ``trazas/``, el registro del servidor y el avance.
 
-- largo: ~32 mil tokens de prompt y 64 de decode. Da el prefill por trozos
-  (--max-num-batched-tokens 2048) y el decode con contexto largo.
-- corto: 64 tokens de decode con un prompt corto (decode sin contexto).
+Con el servidor arriba (profiler de torch, tope ``--carga``):
 
-De cada traza deja, por paso del motor y por capa, qué kernel corrió (nombre entero,
-grid, block, registros, memoria compartida, ocupación, si fue dentro de un grafo CUDA),
-quién lo lanzó, con qué formas y cuántos bytes de entrada (fuera de los grafos), la
-memoria que reservó cada op, y la configuración de los kernels Triton (warps, etapas,
-tipos de argumentos y bucles internos de su IR) leída de su caché. Cuenta las capas
-que recorre cada paso: con el loop en T=1 son 40. Anota la memoria de cada placa
-(registro del servidor y nvidia-smi).
-Resultado: ``datos/t/perfil/perfil_MODO.json``; las trazas crudas en
-``datos/t/perfil/trazas_MODO/``. Se sigue con /testspane.
+1. VRAM tras la carga y tras el calentamiento (NVML por placa) y lo que dice el
+   registro: pesos, KV reservada (GiB, tokens, bloque de atencion, pagina por capa),
+   grafos CUDA, memoria fuera de torch, pico de activaciones; de /metrics los bloques.
+2. Uso de la GPU sin profiler: un pedido de ~31 mil tokens de prompt y ``TOKENS_USO``
+   de decode, con NVML muestreado cada ``PERIODO_NVML`` s por un hilo del script (uso
+   de SM, uso del controlador de memoria como proxy del ancho de banda, potencia,
+   reloj y memoria) en ventanas de reposo, prefill y decode.
+3. Dos trazas del profiler, de un pedido cada una: largo (~31 mil de prompt, 64 de
+   decode: trozos de prefill de 2048 y decode con contexto) y corto (64 de decode).
+   Por paso del motor: kernels, us por categoria, lanzamientos desde el host, periodo,
+   GPU ocupada y hueco (tiempo del host sin kernels); por capa; con especulacion el
+   paso de verificacion y lo de afuera del forward (borrador). Memoria del asignador
+   de torch durante cada traza. Analisis en perfil_analisis_q4.py.
+
+``analizar`` rehace las tablas de trazas ya grabadas (solo lee archivos), p. ej. las
+del perfil base del 06-12 en ``datos/t/perfil/trazas_base``.
 """
 
 import argparse
-import gzip
 import json
-import math
 import os
 import pathlib
 import re
 import shutil
-import subprocess
+import threading
 import time
 import urllib.request
 from collections import defaultdict
 
+import llaves_q4
+import perfil_analisis_q4 as an
 from panel_q4 import Panel, al_fondo, bajar
-from pruebas_q4 import DOCUMENTO, PEDIDOS, Servidor, levantar, prompt_ids
+from pruebas_q4 import (DOCUMENTO, PEDIDOS, Servidor, levantar, prompt_ids,
+                        ultimo_error)
 
 TOKENS_DECODE = 64
+TOKENS_USO = 512
+MINIMO_USO = 256
 COPIAS_DOCUMENTO = 22
 MINIMO_LARGO = 28_000
-CAPAS = 40
-FASE_GDN = {"chunk_gated_delta": "prefill", "fused_recurrent_gated_delta": "decode"}
-MEMORIA = re.compile(
-    r"Model loading took .*|Available KV cache memory.*|GPU KV cache size.*"
-)
-BYTES = {"c10::BFloat16": 2, "c10::Half": 2, "float": 4, "double": 8, "int": 4,
-         "long int": 8, "unsigned char": 1, "signed char": 1, "bool": 1,
-         "c10::Float8_e4m3fn": 1, "short int": 2}
+PERIODO_NVML = 0.1
+MINIMO_MUESTRAS = 5
+REPOSO = 3.0
+RESTO_MAXIMO_PCT = 2.0
+RANGOS = 2
 
 
 def ordenar(s: Servidor, ruta: str, timeout: float) -> None:
-    """POST sin cuerpo a /start_profile o /stop_profile (responden vacío)."""
+    """POST sin cuerpo a /start_profile o /stop_profile (responden vacio)."""
     pedido = urllib.request.Request(s.url + ruta, data=b"", method="POST")
     urllib.request.urlopen(pedido, timeout=timeout).read()
 
 
-def leer_traza(ruta: pathlib.Path) -> list[dict]:
-    with gzip.open(ruta, "rt") as f:
-        return json.load(f).get("traceEvents", [])
+class Muestreo:
+    """Hilo que lee NVML de cada placa cada ``periodo`` s (reloj perf_counter)."""
+
+    def __init__(self, periodo: float = PERIODO_NVML) -> None:
+        import pynvml
+
+        self.nv = pynvml
+        pynvml.nvmlInit()
+        self.placas = [pynvml.nvmlDeviceGetHandleByIndex(i)
+                       for i in range(pynvml.nvmlDeviceGetCount())]
+        self.periodo = periodo
+        self.muestras: list[dict] = []
+        self._fin = threading.Event()
+        self._hilo = threading.Thread(target=self._correr, daemon=True)
+
+    def _potencia(self, h) -> float | None:
+        try:
+            return self.nv.nvmlDeviceGetPowerUsage(h) / 1000
+        except self.nv.NVMLError:
+            return None
+
+    def leer(self) -> list[dict]:
+        nv, out = self.nv, []
+        t = time.perf_counter()
+        for i, h in enumerate(self.placas):
+            u = nv.nvmlDeviceGetUtilizationRates(h)
+            m = nv.nvmlDeviceGetMemoryInfo(h)
+            out.append({"t": t, "placa": i, "uso": u.gpu, "uso_mem": u.memory,
+                        "potencia_w": self._potencia(h),
+                        "reloj_sm": nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_SM),
+                        "usada_mib": m.used // 2**20, "total_mib": m.total // 2**20})
+        return out
+
+    def procesos(self) -> list[int]:
+        return [len(self.nv.nvmlDeviceGetComputeRunningProcesses(h))
+                for h in self.placas]
+
+    def punto(self) -> list[dict]:
+        return [{"placa": m["placa"], "usada_mib": m["usada_mib"],
+                 "total_mib": m["total_mib"]} for m in self.leer()]
+
+    def _correr(self) -> None:
+        while not self._fin.is_set():
+            try:
+                self.muestras.extend(self.leer())
+            except self.nv.NVMLError:
+                pass
+            self._fin.wait(self.periodo)
+
+    def empezar(self) -> None:
+        self._hilo.start()
+
+    def parar(self) -> None:
+        self._fin.set()
+        self._hilo.join(timeout=5)
 
 
-def es_gpu(ev: dict) -> bool:
-    return ev.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset") and "dur" in ev
+def esperar_trazas(dir_trazas: pathlib.Path, antes: set, nombre: str) -> list:
+    t0 = time.time()
+    nuevas: list[pathlib.Path] = []
+    while time.time() - t0 < 300:
+        nuevas = sorted(p for p in dir_trazas.rglob("*rank*.json*")
+                        if p.is_file() and p not in antes)
+        if len(nuevas) >= RANGOS:
+            time.sleep(5)
+            break
+        time.sleep(1)
+    if not nuevas:
+        raise SystemExit(f"no aparecieron trazas de {nombre} en {dir_trazas}")
+    destinos = []
+    for p in nuevas:
+        destino = p.with_name(f"{nombre}__{p.name}")
+        p.rename(destino)
+        destinos.append(destino)
+    return destinos
 
 
-def bytes_entradas(formas, tipos) -> int | None:
-    if not formas or not tipos:
-        return None
-    total = 0
-    for forma, tipo in zip(formas, tipos):
-        if isinstance(forma, list) and forma and tipo in BYTES:
-            total += math.prod(forma) * BYTES[tipo]
-    return total
+def rango_de(ruta: pathlib.Path) -> str:
+    m = re.search(r"rank(\d+)", ruta.name)
+    return f"rango{m.group(1)}" if m else ruta.name
 
 
-def lanzadores(eventos: list[dict]) -> dict[int, dict]:
-    """correlation de un kernel -> op de CPU que lo lanzó, con formas y bytes."""
-    ops = {e["args"]["External id"]: e for e in eventos
-           if e.get("cat") == "cpu_op" and "External id" in e.get("args", {})}
-    out = {}
-    for e in eventos:
-        a = e.get("args", {})
-        if e.get("cat") == "cuda_runtime" and "correlation" in a:
-            op = ops.get(a.get("External id"))
-            if op is not None:
-                formas = op["args"].get("Input Dims")
-                tipos = op["args"].get("Input type")
-                out[a["correlation"]] = {"op": op["name"], "formas": formas,
-                                         "tipos": tipos,
-                                         "bytes": bytes_entradas(formas, tipos)}
-    return out
-
-
-def memoria_ops(eventos: list[dict]) -> dict:
-    """Reservas de memoria de GPU durante la traza (eventos [memory])."""
-    mem = [e for e in eventos if e.get("name") == "[memory]"
-           and e.get("args", {}).get("Device Type") == 1]
-    if not mem:
-        return {}
-    reservas = [e["args"].get("Bytes", 0) for e in mem]
-    return {"eventos": len(mem),
-            "reservado_bytes": sum(b for b in reservas if b > 0),
-            "pico_total_bytes": max(e["args"].get("Total Allocated", 0) for e in mem)}
-
-
-def ficha_kernel(ev: dict, lanza: dict[int, dict]) -> dict:
-    a = ev.get("args", {})
-    occ = a.get("occupancy", {})
-    return {
-        "grid": a.get("grid"), "block": a.get("block"),
-        "registros": a.get("registers per thread"),
-        "memoria_compartida": a.get("shared memory"),
-        "ocupacion_estimada": a.get("est. achieved occupancy %"),
-        "limita": occ.get("limitingFactors"),
-        "grafo": bool(a.get("graph id")),
-        "lanzado_por": lanza.get(a.get("correlation")),
-    }
-
-
-def pasos_y_capas(gpu: list[dict]):
-    """Corta la secuencia en capas (fin del MoE) y las agrupa de a 40 en pasos."""
-    capas, actual = [], []
-    for e in gpu:
-        actual.append(e)
-        if "moe_sum" in e["name"]:
-            capas.append(actual)
-            actual = []
-    pasos = []
-    for j in range(0, len(capas) - len(capas) % CAPAS, CAPAS):
-        bloque = capas[j:j + CAPAS]
-        fase = "?"
-        for seg in bloque:
-            for e in seg:
-                for clave, f in FASE_GDN.items():
-                    if clave in e["name"]:
-                        fase = f
-        pasos.append({"fase": fase, "capas": bloque})
-    return pasos, len(capas)
-
-
-def tipo_capa(seg: list[dict]) -> str:
-    nombres = " ".join(e["name"] for e in seg)
-    if "_qsa_sparse" in nombres:
-        return "QSA"
-    if "gated_delta" in nombres:
-        return "GDN"
-    return "?"
-
-
-def resumir(eventos: list[dict], tokens: int) -> dict:
-    gpu = sorted((e for e in eventos if es_gpu(e)), key=lambda e: e["ts"])
-    lanza = lanzadores(eventos)
-    pasos, n_capas = pasos_y_capas(gpu)
-    kernels: dict[str, dict] = {}
-    for e in gpu:
-        k = kernels.setdefault(e["name"], {"llamadas": 0, "us": 0.0, "variantes": {}})
+def kernels_de(ruta: pathlib.Path) -> dict:
+    """Por kernel: llamadas, us y la ficha de la primera llamada (grid, block,
+    registros, memoria compartida, ocupacion)."""
+    out: dict[str, dict] = {}
+    for e in an.leer_traza(ruta).get("traceEvents", []):
+        if not an.es_gpu(e):
+            continue
+        k = out.get(e["name"])
+        if k is None:
+            a = e.get("args", {})
+            k = out[e["name"]] = {
+                "categoria": an.categoria(e["name"]), "llamadas": 0, "us": 0.0,
+                "grid": a.get("grid"), "block": a.get("block"),
+                "registros": a.get("registers per thread"),
+                "memoria_compartida": a.get("shared memory"),
+                "ocupacion_estimada": a.get("est. achieved occupancy %")}
         k["llamadas"] += 1
         k["us"] += float(e["dur"])
-        f = ficha_kernel(e, lanza)
-        clave = json.dumps([f["grid"], f["block"], f["grafo"]])
-        v = k["variantes"].setdefault(clave, {**f, "llamadas": 0, "us": 0.0})
-        v["llamadas"] += 1
-        v["us"] += float(e["dur"])
-    por_fase: dict[str, dict] = defaultdict(lambda: {"pasos": 0, "us": 0.0,
-                                                     "capas": [0.0] * CAPAS})
-    secuencias: dict[str, list] = {}
-    for p in pasos:
-        f = por_fase[p["fase"]]
-        f["pasos"] += 1
-        for i, seg in enumerate(p["capas"]):
-            us = sum(float(e["dur"]) for e in seg)
-            f["us"] += us
-            f["capas"][i] += us
-            clave = f"{p['fase']} {tipo_capa(seg)}"
-            if clave not in secuencias:
-                secuencias[clave] = [{"kernel": e["name"], "us": e["dur"],
-                                      **ficha_kernel(e, lanza)} for e in seg]
-    for f in por_fase.values():
-        f["capas"] = [c / max(1, f["pasos"]) for c in f["capas"]]
-    return {
-        "tokens": tokens,
-        "us_gpu": sum(float(e["dur"]) for e in gpu),
-        "capas_cortadas": n_capas,
-        "pasos": len(pasos),
-        "capas_por_paso_ok": n_capas % CAPAS == 0,
-        "tipos": [tipo_capa(s) for s in pasos[0]["capas"]] if pasos else [],
-        "por_fase": dict(por_fase),
-        "secuencias": secuencias,
-        "memoria_ops": memoria_ops(eventos),
-        "kernels": dict(sorted(kernels.items(), key=lambda kv: -kv[1]["us"])),
-    }
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]["us"]))
 
 
 def config_triton(nombres: set[str]) -> dict[str, list]:
-    """warps, etapas y constantes de los kernels Triton que aparecen en la traza."""
+    """warps, etapas y memoria compartida de los kernels Triton de la traza."""
     raiz = pathlib.Path(os.environ.get("TRITON_CACHE_DIR",
                                        pathlib.Path.home() / ".triton" / "cache"))
     out: dict[str, list] = defaultdict(list)
@@ -205,89 +180,163 @@ def config_triton(nombres: set[str]) -> dict[str, list]:
         except (OSError, ValueError):
             continue
         if m.get("name") in nombres:
-            ficha = {k: m.get(k) for k in ("num_warps", "num_stages", "shared")}
-            ficha.update(ir_triton(meta.with_suffix(".ttir")))
-            out[m["name"]].append(ficha)
+            out[m["name"]].append({k: m.get(k)
+                                   for k in ("num_warps", "num_stages", "shared")})
     return dict(out)
 
 
-def ir_triton(ttir: pathlib.Path) -> dict:
-    """Tipos de los argumentos y bucles (scf.for) del IR de un kernel Triton."""
-    try:
-        ir = ttir.read_text()
-    except OSError:
-        return {}
-    firma = re.search(r"tt\.func public @\w+\((.*?)\) attributes", ir, re.S)
-    patron = r"%(\w+): (!tt\.ptr<\w+>|[if]\d+)"
-    args = re.findall(patron, firma.group(1)) if firma else []
-    bucles = [re.sub(r"\s+", " ", b).strip()[:120]
-              for b in re.findall(r"scf\.for [^{]*", ir)]
-    return {"argumentos": [f"{n}: {t}" for n, t in args], "bucles": bucles}
+def analizar_trazas(dir_trazas: pathlib.Path, config_modelo: dict | None,
+                    panel: Panel | None = None) -> dict:
+    """Analiza las trazas ``largo__*`` y ``corto__*`` de cada rango y valida."""
+    salida: dict = {}
+    for nombre in ("largo", "corto"):
+        archivos = sorted(dir_trazas.glob(f"{nombre}__*rank*.json*"))
+        if not archivos:
+            continue
+        salida[nombre] = {}
+        for ruta in archivos:
+            r = an.analizar_traza(ruta, config_modelo)
+            r["kernels"] = kernels_de(ruta)
+            salida[nombre][rango_de(ruta)] = r
+            if panel is not None:
+                panel.anotar(fila_traza(nombre, rango_de(ruta), r, len(archivos)))
+    return salida
 
 
-def grabar(s: Servidor, panel: Panel, dir_trazas: pathlib.Path, nombre: str,
-           ids: list[int]) -> dict:
-    """Un solo pedido con el profiler prendido; resume la traza de cada rango."""
-    antes = {p for p in dir_trazas.rglob("*") if p.is_file()}
-    panel.etapa(f"perfil {nombre}", 180)
-    ordenar(s, "/start_profile", 60)
-    r = s.generar(nombre, ids, TOKENS_DECODE, time.perf_counter() + 150)
-    ordenar(s, "/stop_profile", 300)
-    panel.etapa(f"esperando las trazas de {nombre}", 300)
-    t0 = time.time()
-    nuevas: list[pathlib.Path] = []
-    while time.time() - t0 < 300:
-        nuevas = sorted(p for p in dir_trazas.rglob("*rank*.json*")
-                        if p.is_file() and p not in antes)
-        if len(nuevas) >= 2:
-            time.sleep(5)
-            break
-        time.sleep(1)
-    if not nuevas:
-        raise SystemExit(f"no aparecieron trazas de {nombre} en {dir_trazas}")
-    panel.etapa(f"analizando {nombre}", 300)
-    rangos = {}
-    for p in nuevas:
-        destino = p.with_name(f"{nombre}__{p.name}")
-        p.rename(destino)
-        rangos[destino.name] = resumir(leer_traza(destino), r["generados"])
-    for rango, res in rangos.items():
-        fases = ", ".join(f"{f} {v['pasos']} pasos {v['us'] / 1000:.0f} ms"
-                          for f, v in res["por_fase"].items())
-        bien = (res["capas_por_paso_ok"] and r["generados"] >= TOKENS_DECODE
-                and len(rangos) == 2)
-        por_paso = res["capas_cortadas"] / max(1, res["pasos"])
-        panel.anotar(f"{nombre} {rango.split('__')[1][:22]}: {'ok ' if bien else 'MAL'}"
-                     f" {res['capas_cortadas']} capas en {res['pasos']} pasos"
-                     f" ({por_paso:.0f} por paso), {fases}")
-    panel.anotar(f"{nombre}: {r['prompt']} de prompt, {r['generados']} generados, "
-                 f"pp {r['pp'] or 0:.0f} tok/s, tg {r['tg'] or 0:.1f} tok/s")
-    return {"prompt": r["prompt"], "generados": r["generados"], "pp": r["pp"],
-            "tg": r["tg"], "rangos": rangos}
+def fila_traza(nombre: str, rango: str, r: dict, rangos: int) -> str:
+    """Fila del panel de una traza: pasos por fase, 40 capas por paso, resto."""
+    partes, bien = [], rangos == RANGOS and r["control"]["pasos"] > 0
+    for f, v in r["fases"].items():
+        con40 = v["pasos_con_40_capas"]
+        resto = v["categorias"].get(an.RESTO, {}).get("pct", 0.0)
+        bien = bien and con40 == v["pasos"] and resto <= RESTO_MAXIMO_PCT
+        partes.append(f"{f} {v['pasos']} pasos de {v['tokens_por_paso']:.0f} tok, "
+                      f"40 capas en {con40}/{v['pasos']}, "
+                      f"{v['us_kernels_por_paso'] / 1000:.2f} ms, resto {resto:.1f}%")
+    return (f"{nombre} {rango}: {'ok ' if bien else 'MAL'} " + "; ".join(partes)
+            + f" ({rangos} rangos)")
 
 
-def memoria(registro: pathlib.Path) -> dict:
-    lineas = sorted({m.group(0) for m in MEMORIA.finditer(registro.read_text())})
-    smi = subprocess.run(
-        ["nvidia-smi", "--query-gpu=index,memory.used,memory.total",
-         "--format=csv,noheader"], capture_output=True, text=True).stdout
-    return {"registro": lineas, "nvidia_smi": smi.strip().splitlines()}
+def tablas(salida: dict) -> str:
+    """tablas.md: decode/verificacion, prefill, VRAM, uso de la GPU."""
+    partes = [f"# Perfil {salida.get('configuracion', '?')} ({salida.get('fecha')})\n"]
+    trazas = salida.get("trazas", {})
+    titulos = (("corto", "sin contexto"), ("largo", "con ~31 mil de contexto"))
+    for nombre, titulo in titulos:
+        rangos = trazas.get(nombre, {})
+        if not rangos:
+            continue
+        r0 = rangos[sorted(rangos)[0]]
+        for fase in ("decode", "verificacion", "mixto", "prefill"):
+            if fase not in r0["fases"] or (fase == "prefill" and nombre == "corto"):
+                continue
+            otros = {k: v["fases"][fase] for k, v in sorted(rangos.items())[1:]
+                     if fase in v["fases"]}
+            etiqueta = "trozo de prefill" if fase == "prefill" else f"paso de {fase}"
+            partes.append(an.tabla_fase(f"{etiqueta.capitalize()} {titulo} "
+                                        f"({sorted(rangos)[0]})", r0["fases"][fase],
+                                        otros))
+    if "memoria" in salida:
+        partes.append(an.tabla_memoria(salida["memoria"]))
+    if salida.get("uso"):
+        partes.append(an.tabla_uso(salida["uso"]))
+    return "\n".join(partes)
+
+
+def analizar(a: argparse.Namespace, datos: pathlib.Path) -> None:
+    """Rehace perfil.json y tablas.md de trazas ya grabadas (sin GPU)."""
+    dir_trazas = pathlib.Path(a.trazas)
+    destino = datos / "t" / "perfil" / a.nombre
+    if (destino / "perfil.json").exists() and not a.pisar:
+        raise SystemExit(f"{destino}/perfil.json ya existe: --pisar para rehacerlo")
+    destino.mkdir(parents=True, exist_ok=True)
+    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
+    salida: dict = {"fecha": time.strftime("%F %T"), "configuracion": a.nombre,
+                    "trazas_de": str(dir_trazas)}
+    salida["trazas"] = analizar_trazas(dir_trazas, cfg)
+    for nombre, rangos in salida["trazas"].items():
+        for rango, r in rangos.items():
+            print(fila_traza(nombre, rango, r, len(rangos)))
+    if a.servidor:
+        texto = pathlib.Path(a.servidor).read_text(errors="replace")
+        reg = an.memoria_del_registro(texto)
+        salida["memoria"] = {"registro": reg,
+                             "bytes_por_token": an.bytes_por_token(reg, {}),
+                             "torch": {f"{n} {k}": v["memoria_torch"]
+                                       for n, rs in salida["trazas"].items()
+                                       for k, v in rs.items()}}
+    (destino / "perfil.json").write_text(json.dumps(salida, ensure_ascii=False,
+                                                    indent=1))
+    (destino / "tablas.md").write_text(tablas(salida))
+    print(f"tablas en {destino / 'tablas.md'}")
+
+
+def revisar_memoria(panel: Panel, reg: dict, cache: dict, puntos: list) -> None:
+    claves = ("pesos_gib", "kv_gib", "kv_tokens", "bloque_atencion")
+    faltan = [k for k in claves if k not in reg]
+    bien = not faltan and len(puntos) == RANGOS
+    placas = " | ".join(f"{p['placa']}: {p['usada_mib']}/{p['total_mib']} MiB"
+                        for p in puntos)
+    panel.anotar(f"memoria      {'ok ' if bien else 'MAL'} tras la carga {placas}; "
+                 f"pesos {reg.get('pesos_gib', '?')} GiB, KV {reg.get('kv_gib', '?')}"
+                 f" GiB = {reg.get('kv_tokens', '?')} tokens, bloque "
+                 f"{reg.get('bloque_atencion', '?')}, grafos "
+                 f"{reg.get('grafos_real_gib', '?')} GiB, fuera de torch "
+                 f"{reg.get('no_torch_gib', '?')} GiB"
+                 + (f"; faltan {faltan}" if faltan else ""))
+    panel.anotar(f"cache        {'ok ' if cache.get('num_gpu_blocks') else 'MAL'} "
+                 f"/metrics: {cache.get('num_gpu_blocks', '?')} bloques de "
+                 f"{cache.get('block_size', '?')}, pagina "
+                 f"{cache.get('mamba_page_size_padded', '?')} B, KV "
+                 f"{cache.get('cache_dtype', '?')}")
+
+
+def medir_uso(s: Servidor, panel: Panel, ids: list[int]) -> tuple:
+    """Pedido largo sin profiler; ventanas de prefill y decode para NVML."""
+    panel.etapa("uso de la GPU: reposo", 30)
+    t_reposo = time.perf_counter()
+    time.sleep(REPOSO)
+    ventanas = {"reposo": (t_reposo, time.perf_counter())}
+    panel.etapa("uso de la GPU: pedido largo", 120)
+    t0 = time.perf_counter()
+    r = s.generar("uso", ids, TOKENS_USO, t0 + 110)
+    t1 = time.perf_counter()
+    if not r["pp"] or not r["tg"]:
+        raise SystemExit("el pedido de uso no dio pp ni tg")
+    t_primero = t0 + r["prompt"] / r["pp"]
+    ventanas["prefill"] = (t0, t_primero)
+    ventanas["decode"] = (t_primero, t1)
+    return r, ventanas
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("modo", nargs="?", default="base")
+    ap.add_argument("modo", nargs="?", default="base",
+                    help="base | mtpN | dflash, o analizar (trazas ya grabadas)")
     ap.add_argument("--url", default="http://localhost:8010")
-    ap.add_argument("--carga", type=float, default=300, help="tope para levantar (s)")
+    ap.add_argument("--carga", type=float, default=420, help="tope para levantar (s)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
+    ap.add_argument("--trazas", help="analizar: carpeta con largo__* y corto__*")
+    ap.add_argument("--servidor", help="analizar: registro del servidor de esas trazas")
+    ap.add_argument("--nombre", help="analizar: carpeta de salida en datos/t/perfil")
+    ap.add_argument("--pisar", action="store_true", help="analizar: rehacer")
+    llaves_q4.agregar(ap)
     a = ap.parse_args()
-
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
-    trabajo = datos / "t" / "perfil"
+    if a.modo == "analizar":
+        if not a.trazas or not a.nombre:
+            raise SystemExit("analizar pide --trazas y --nombre")
+        analizar(a, datos)
+        return
+
+    config = llaves_q4.configuracion(a)
+    trabajo = datos / "t" / "perfil" / config
     trabajo.mkdir(parents=True, exist_ok=True)
-    al_fondo(trabajo / f"avance_{a.modo}.log")
-    panel = Panel(f"perfil-{a.modo}", trabajo / f"avance_{a.modo}.log")
-    dir_trazas = trabajo / f"trazas_{a.modo}"
+    avance = trabajo / f"avance_{config}.log"
+    al_fondo(avance)
+    panel = Panel(f"perfil-{config}", avance)
+    llaves_q4.prender(a, ya_arriba=False, datos=datos)
+    dir_trazas = trabajo / "trazas"
     shutil.rmtree(dir_trazas, ignore_errors=True)
     dir_trazas.mkdir()
     panel.etapa("cargando el tokenizer", None)
@@ -296,39 +345,139 @@ def main() -> None:
     tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
     texto = "\n\n".join([DOCUMENTO] * COPIAS_DOCUMENTO)
     largo = prompt_ids(tk, texto + "\n---\n\n" + PEDIDOS["prosa"])
+    uso = prompt_ids(tk, texto + "\n---\n\n" + PEDIDOS["codigo"])
     corto = prompt_ids(tk, "Contá en una frase qué es un tren.")
-    if len(largo) < MINIMO_LARGO:
-        raise SystemExit(f"prompt largo de {len(largo)} tokens: "
-                         f"se pide al menos {MINIMO_LARGO}")
-    panel.anotar(f"prompts: largo {len(largo)} tokens (ok), corto {len(corto)}")
+    if min(len(largo), len(uso)) < MINIMO_LARGO:
+        panel.anotar(f"prompts      MAL largo {len(largo)}, uso {len(uso)} tokens "
+                     f"(min {MINIMO_LARGO})")
+        panel.cerrar()
+        raise SystemExit("prompt largo corto: ver COPIAS_DOCUMENTO")
+    panel.anotar(f"prompts      ok  largo {len(largo)}, uso {len(uso)} tokens "
+                 f"(min {MINIMO_LARGO}), corto {len(corto)}")
+    if a.tap_hc:
+        from pruebas_q4 import borrador_con_tap
+
+        borrador = borrador_con_tap(datos, a.tap_hc)
+        os.environ["BORRADOR"] = str(borrador)
+        panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc})")
 
     s = Servidor(a.url, panel)
     if s.arriba():
         raise SystemExit(f"ya hay un servidor en {a.url}: bajarlo antes de perfilar")
+    mu = Muestreo()
+    ocupadas = mu.procesos()
+    panel.anotar(f"placas       {'ok ' if not any(ocupadas) else 'MAL'} procesos de "
+                 f"computo por placa {ocupadas}")
+    if any(ocupadas):
+        panel.cerrar()
+        raise SystemExit(f"placas ocupadas {ocupadas}: no se arranca")
+    llaves_q4.revisar_ram(panel)
     perfil = json.dumps({"profiler": "torch", "torch_profiler_dir": str(dir_trazas),
                          "torch_profiler_with_stack": False,
                          "torch_profiler_record_shapes": True,
                          "torch_profiler_with_memory": True})
-    registro = trabajo / f"servidor_{a.modo}.log"
-    proc = levantar(a.modo, registro, s, a.carga, ("--profiler-config", perfil))
-    salida: dict = {"fecha": time.strftime("%F %T"), "modo": a.modo}
+    registro = trabajo / "servidor.log"
+    salida: dict = {"fecha": time.strftime("%F %T"), "configuracion": config,
+                    "modo": a.modo, "llaves": [ll.variable for ll in
+                                               llaves_q4.prendidas(a)],
+                    "tap_hc": a.tap_hc}
+    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
+    mu.empezar()
+    t_arranque = time.perf_counter()
+    proc = None
     try:
-        salida["memoria"] = memoria(registro)
-        panel.anotar("memoria: " + " | ".join(salida["memoria"]["nvidia_smi"]))
-        panel.etapa("calentando", 60)
+        proc = levantar(a.modo, registro, s, a.carga, ("--profiler-config", perfil))
+        ventanas = {"arranque": (t_arranque, time.perf_counter())}
+        import pruebas_q4
+
+        llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos)
+        texto_reg = registro.read_text(errors="replace")
+        reg = an.memoria_del_registro(texto_reg)
+        base = datos / "t" / "perfil" / config.replace(
+            a.modo, "base", 1).split("+tap_")[0] / "perfil.json"
+        if a.modo != "base" and base.exists() and "pesos_gib" in reg:
+            pesos_base = json.loads(base.read_text()).get("memoria", {}).get(
+                "registro", {}).get("pesos_gib")
+            if pesos_base:
+                reg["borrador_gib"] = round(reg["pesos_gib"] - pesos_base, 2)
+        metricas = urllib.request.urlopen(s.url + "/metrics", timeout=10)
+        cache = an.info_cache(metricas.read().decode())
+        puntos = {"tras la carga": mu.punto()}
+        revisar_memoria(panel, reg, cache, puntos["tras la carga"])
+        panel.etapa("calentando", 120)
         s.generar("calentamiento", corto, 16, time.perf_counter() + 60)
-        salida["largo"] = grabar(s, panel, dir_trazas, "largo", largo)
-        salida["corto"] = grabar(s, panel, dir_trazas, "corto", corto)
-        nombres = {k for t in ("largo", "corto")
-                   for r in salida[t]["rangos"].values() for k in r["kernels"]}
+        s.generar("calentamiento largo", largo, 8, time.perf_counter() + 100)
+        puntos["tras el calentamiento"] = mu.punto()
+        r_uso, v_uso = medir_uso(s, panel, uso)
+        ventanas.update(v_uso)
+        resumen_uso = an.resumir_muestras(mu.muestras, ventanas)
+        n_min = min((v["muestras"] for w in ("prefill", "decode")
+                     for v in resumen_uso.get(w, {}).values()), default=0)
+        placas_uso = min(len(resumen_uso.get(w, {})) for w in ("prefill", "decode"))
+        bien = (r_uso["generados"] >= MINIMO_USO and n_min >= MINIMO_MUESTRAS
+                and placas_uso == RANGOS)
+        dec = resumen_uso.get("decode", {})
+        panel.anotar(
+            f"uso GPU      {'ok ' if bien else 'MAL'} {r_uso['prompt']} de prompt, "
+            f"{r_uso['generados']} generados (min {MINIMO_USO}), pp "
+            f"{r_uso['pp']:.0f} tok/s, tg {r_uso['tg']:.1f} tok/s; min {n_min} "
+            f"muestras por ventana; decode uso "
+            + " / ".join(f"{v['uso_gpu_medio']:.0f}% mem {v['uso_memoria_medio']:.0f}%"
+                         f" {v['potencia_media_w'] or 0:.0f} W"
+                         for v in dec.values()))
+        salida["pedido_uso"] = {k: r_uso[k] for k in ("prompt", "generados", "pp",
+                                                      "tg")}
+        for nombre, ids in (("largo", largo), ("corto", corto)):
+            antes = {p for p in dir_trazas.rglob("*") if p.is_file()}
+            panel.etapa(f"perfil {nombre}", 180)
+            t0 = time.perf_counter()
+            ordenar(s, "/start_profile", 60)
+            r = s.generar(nombre, ids, TOKENS_DECODE, time.perf_counter() + 150)
+            ordenar(s, "/stop_profile", 300)
+            ventanas[f"traza {nombre}"] = (t0, time.perf_counter())
+            panel.anotar(f"{nombre}: {r['prompt']} de prompt, {r['generados']} "
+                         f"generados (min {TOKENS_DECODE}), pp {r['pp'] or 0:.0f} "
+                         f"tok/s, tg {r['tg'] or 0:.1f} tok/s (con profiler)")
+            if r["generados"] < TOKENS_DECODE:
+                panel.anotar(f"{nombre}       MAL generados {r['generados']} de "
+                             f"{TOKENS_DECODE}")
+            panel.etapa(f"esperando las trazas de {nombre}", 300)
+            esperar_trazas(dir_trazas, antes, nombre)
+            salida[f"pedido_{nombre}"] = {k: r[k] for k in ("prompt", "generados",
+                                                            "pp", "tg")}
+        puntos["al terminar"] = mu.punto()
+        mu.parar()
+        salida["uso"] = an.resumir_muestras(mu.muestras, ventanas)
+        for w in ("prefill", "decode"):
+            for placa, v in salida["uso"].get(w, {}).items():
+                puntos.setdefault(f"max en {w}", []).append(
+                    {"placa": int(placa), "usada_mib": v["memoria_usada_max_mib"],
+                     "total_mib": puntos["tras la carga"][int(placa)]["total_mib"]})
+        panel.etapa("analizando las trazas", 600)
+        salida["trazas"] = analizar_trazas(dir_trazas, cfg, panel)
+        salida["memoria"] = {
+            "puntos": puntos, "registro": reg, "cache": cache,
+            "bytes_por_token": an.bytes_por_token(reg, cache),
+            "torch": {f"{n} {k}": v["memoria_torch"]
+                      for n, rs in salida["trazas"].items() for k, v in rs.items()}}
+        nombres = {k for rs in salida["trazas"].values() for r in rs.values()
+                   for k in r["kernels"]}
         salida["triton"] = config_triton(nombres)
-        panel.anotar(f"configuración Triton de {len(salida['triton'])} kernels")
+    except BaseException as e:
+        motivo = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        panel.anotar(f"fallo        MAL {motivo[:120]} | servidor: "
+                     f"{ultimo_error(registro)}")
+        raise
     finally:
-        panel.etapa("bajando vLLM", 60)
-        bajar(proc)
-        destino = trabajo / f"perfil_{a.modo}.json"
-        destino.write_text(json.dumps(salida, ensure_ascii=False, indent=1))
-        panel.anotar(f"resumen en {destino}")
+        mu.parar()
+        if proc is not None:
+            panel.etapa("bajando vLLM", 60)
+            bajar(proc)
+        (trabajo / "perfil.json").write_text(json.dumps(salida, ensure_ascii=False,
+                                                        indent=1))
+        if "trazas" in salida:
+            (trabajo / "tablas.md").write_text(tablas(salida))
+        panel.anotar(f"resumen en {trabajo / 'perfil.json'} y tablas.md")
         panel.cerrar()
 
 
