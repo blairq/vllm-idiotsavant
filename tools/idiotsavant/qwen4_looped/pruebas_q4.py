@@ -513,7 +513,7 @@ def main() -> None:
                     "compartido como experto 256, PLAN 4.2)")
     ap.add_argument("--ar-moe-i8", action="store_true",
                     help="servir con VLLM_Q4_AR_MOE_I8=1 (suma entre placas del MoE "
-                    "por P2P SK-24bf, int8 desde 64 filas; no va con --router-sk)")
+                    "por P2P SK-24bf, int8 desde 64 filas)")
     a = ap.parse_args()
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
@@ -554,8 +554,6 @@ def main() -> None:
     if a.ar_moe_i8:
         if a.ya_arriba:
             raise SystemExit("--ar-moe-i8 levanta el servidor: no va con --ya-arriba")
-        if a.router_sk:
-            raise SystemExit("--ar-moe-i8 no va con --router-sk: moe_q4 suma adentro")
         os.environ["VLLM_Q4_AR_MOE_I8"] = "1"
     log = datos / "t" / f"servidor_{a.modo}.log"
     falla: BaseException | None = None

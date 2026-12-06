@@ -63,11 +63,12 @@ def pedido() -> bool:
 
 
 def motivo_no(mlp, tp_size: int) -> str | None:
-    """Por que la capa no puede llevar la suma del MoE afuera del runner."""
+    """Por que la capa no puede llevar la suma del MoE afuera del runner.
+
+    Con VLLM_Q4_ROUTER_SK el MoE va por moe_q4.adelante, que tambien mira
+    ``skip_final_all_reduce`` y entonces devuelve la parte sin sumar."""
     if tp_size != 2:
         return f"TP={tp_size} (solo TP=2)"
-    if getattr(mlp, "q4_moe", False):
-        return "MoE por moe_q4 (VLLM_Q4_ROUTER_SK): suma en moe_q4.adelante"
     experts = getattr(mlp, "experts", None)
     cfg = getattr(experts, "moe_config", None)
     if cfg is None or not hasattr(cfg, "skip_final_all_reduce"):

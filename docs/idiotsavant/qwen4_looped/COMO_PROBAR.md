@@ -71,7 +71,7 @@ grupo de 64 desde 64 filas, bf16 exacta abajo; `vllm/idiotsavant/ar_q4.py`) y co
 en el registro del servidor que los dos rangos la tomaron (fila `llave AR MoE`: el P2P
 armado en los dos rangos con todas las capas MoE del config, la primera suma int8 en
 los dos, ningún "no se puede" ni "desactivado"; si dice `MAL`, corta). Modo
-`MODO+ar_moe_i8`; no va con `--router-sk` (moe_q4 suma adentro). El prefill que mide es
+`MODO+ar_moe_i8`; se puede sumar a `--router-sk` (moe_q4 deja la suma al decoder). El prefill que mide es
 el `pp` de la batería (documento + pedido, ~1.500 tokens). La prueba de kernel (dos
 placas, segundos, sin modelo) es `tests/idiotsavant/test_ar_q4.py`; los tiempos
 aislados, `benchmarks/kernels/benchmark_ar_q4.py`; el error contra la atención sobre
