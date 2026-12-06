@@ -4,9 +4,12 @@
 ``medir_cresta.py``, ``ruteo.py`` y ``taps.py`` (en tools/idiotsavant/qwen4_looped)
 son observadores de la referencia capa por capa. Garantiza:
 
-- la Hadamard rapida es la matriz de ``verificar_rotacion.py`` y ``rotar`` es su
-  ``R^T x`` (misma semilla); cresta y curtosis dan lo sabido en vectores armados a mano
-  (un canal masivo: sqrt(d) sin rotar y 1 rotado);
+- la cresta rotada es la de la rotacion de ``cuant.py`` (la del 27B y de los kernels):
+  signos ANTES de la Hadamard, con el bloque y los signos que da
+  ``cuant.rotacion_de`` para cada familia (2048 con signos en las entradas de
+  subcapa; 256, 128 y 512 sin signos en o_proj, out_proj y down_proj); cresta y
+  curtosis dan lo sabido en vectores armados a mano (un canal masivo: sqrt(d) sin
+  rotar y 1 rotado);
 - ``cresta.tsv`` del modelo chico: las familias de cada capa, las filas de cada una
   (tokens; en ``down_proj``, token por experto), y la cresta y el maximo que salen de
   mirar las mismas entradas en el modelo entero de transformers;
@@ -53,7 +56,7 @@ loop = base.herramienta("loop")
 cresta = base.herramienta("medir_cresta")
 ruteo = base.herramienta("ruteo")
 taps = base.herramienta("taps")
-rotacion = base.herramienta("verificar_rotacion")
+cuant = cresta.cuant
 
 N, L, K, EXPERTOS = 3, 40, 2, 8
 # Las ventanas pasan de a MICRO: lo que se anota por lote tiene que caer en su lugar.
@@ -116,36 +119,110 @@ def mirar(modelo, ids, que):
 # --- cresta ---------------------------------------------------------------------
 
 
-def test_fwht_es_la_hadamard_de_verificar_rotacion():
-    g = torch.Generator().manual_seed(0)
-    for n in (1, 2, 8, 64, 512):
-        x = torch.randn(3, n, generator=g, dtype=torch.float64)
-        h = torch.from_numpy(rotacion.hadamard(n))
-        assert torch.allclose(cresta.fwht(x), x @ h, atol=1e-12)
-        assert torch.allclose(cresta.fwht(x).norm(dim=-1), x.norm(dim=-1))
-    with pytest.raises(ValueError):
-        cresta.fwht(torch.zeros(2, 12))
+def _hadamard(n: int) -> torch.Tensor:
+    h = np.ones((1, 1))
+    while len(h) < n:
+        h = np.kron(h, [[1.0, 1.0], [1.0, -1.0]])
+    return torch.from_numpy(h / math.sqrt(n))
 
 
-def test_rotar_es_la_R_de_verificar_rotacion():
-    n = rotacion.HS
-    g = np.random.default_rng(rotacion.SEMILLA)
-    R = rotacion.hadamard(n) * g.choice([-1.0, 1.0], n)
-    assert cresta.SEMILLA == rotacion.SEMILLA
-    x = np.random.default_rng(1).standard_normal((5, n))
-    mio = cresta.rotar(torch.from_numpy(x), n)
-    np.testing.assert_allclose(mio, x @ R, atol=1e-12)
-    np.testing.assert_allclose(mio[2], R.T @ x[2], atol=1e-12)
+def _rotada(x, bloque, sg):
+    """La rotacion hecha a mano: y = (s * x) H / sqrt(n) en cada bloque."""
+    xb = x.double().unflatten(-1, (-1, bloque))
+    if sg is not None:
+        xb = xb * sg.double()
+    return (xb @ _hadamard(bloque)).flatten(-2)
 
-    # Por bloques: cada bloque con su Hadamard, los signos sobre el ancho entero.
-    ancho, bloque = 64, 16
-    x = torch.randn(4, ancho, dtype=torch.float64)
-    h = torch.from_numpy(rotacion.hadamard(bloque))
-    esperado = torch.cat(
-        [x[:, i : i + bloque] @ h for i in range(0, ancho, bloque)], -1
+
+def _cresta(x):
+    return (x.abs().amax(-1) / x.square().mean(-1).sqrt()).numpy()
+
+
+def test_rotaciones_son_las_de_cuant(monkeypatch):
+    # La geometria del 35B: lo que dice cuant.rotacion_de, tal cual.
+    real = types.SimpleNamespace(
+        hidden_size=2048,
+        head_dim=256,
+        linear_value_head_dim=128,
+        moe_intermediate_size=512,
+        shared_expert_intermediate_size=512,
+        hc_lowrank=256,
+        ple_embed_dim=2048,
     )
-    assert torch.allclose(cresta.rotar(x, bloque).abs(), esperado.abs(), atol=1e-12)
-    assert torch.allclose(cresta.rotar(x, bloque), esperado * cresta.signos(ancho))
+    rot = cresta.rotaciones(real)
+    assert set(rot) == set(cresta.REPRESENTANTE) | {"residuo"}
+    de_cuant = {f: (b, sg is not None) for f, (b, sg, o) in rot.items() if o == "cuant"}
+    assert de_cuant == {
+        **dict.fromkeys(("in_proj_qkvz", "qkv_proj", "indexer", "moe"), (2048, True)),
+        "o_proj": (256, False),
+        "out_proj": (128, False),
+        "down_proj": (512, False),
+        "down_proj_comp": (512, False),
+    }
+    for familia, nombre in cresta.REPRESENTANTE.items():
+        bloque, sg, origen = rot[familia]
+        suya = cuant.rotacion_de(nombre)
+        assert (origen == "cuant") == (suya is not None), familia
+        if suya is None:
+            # Nadie la rota: la rotacion de entrada, declarada como supuesta.
+            assert origen == "supuesta" and torch.equal(sg, cuant.signos(bloque))
+            continue
+        assert bloque == suya[0], familia
+        assert (sg is None) == (suya[1] is None), familia
+        assert sg is None or torch.equal(sg, suya[1])
+    assert rot["xn_attn"][0] == rot["lm_head"][0] == rot["residuo"][0] == 2048
+    assert rot["up_mlp"][0] == 256 and rot["residuo"][2] == "supuesta"
+    assert torch.equal(rot["residuo"][1], cuant.signos(2048))
+
+    # Otra geometria (el modelo chico): la misma clase de rotacion, con sus anchos.
+    chica = cresta.rotaciones(base.config_chica())
+    assert {f: o for f, (_, _, o) in chica.items()} == {
+        f: o for f, (_, _, o) in rot.items()
+    }
+    for familia in ("in_proj_qkvz", "qkv_proj", "indexer", "moe"):
+        assert chica[familia][0] == 64
+        assert torch.equal(chica[familia][1], cuant.signos(64))
+    assert [chica[f][:2] for f in ("o_proj", "out_proj", "down_proj")] == [
+        (16, None),
+        (8, None),
+        (32, None),
+    ]
+
+    # Con la geometria del 35B manda cuant: si cambia su tabla, cambia la medida.
+    monkeypatch.setattr(cuant, "rotacion_de", lambda nombre: (1024, None))
+    otra = cresta.rotaciones(real)
+    assert all(r == (1024, None, "cuant") for f, r in otra.items() if f != "residuo")
+
+
+def test_rotar_es_signos_y_despues_hadamard():
+    n = 64
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(5, n, generator=g, dtype=torch.float64)
+    sg, h = cuant.signos(n), _hadamard(n)
+    mio = cresta.rotar(x, n, sg)
+    assert torch.allclose(mio, (x * sg) @ h, atol=1e-12)
+    assert torch.allclose(mio, x @ cuant.matriz_rotacion(n, n, sg, dt=x.dtype))
+    assert torch.allclose(mio.norm(dim=-1), x.norm(dim=-1))
+    # Los signos despues de la Hadamard no cambian la cresta; antes, si.
+    pelada = _cresta(x @ h)
+    np.testing.assert_allclose(_cresta((x @ h) * sg), pelada)
+    assert np.abs(_cresta(mio) - pelada).min() > 1e-3
+    # El vector de los signos queda parejo con signos y Hadamard: un canal masivo.
+    assert float(cresta.cresta(cresta.rotar(sg.double(), n, sg))) == pytest.approx(8.0)
+    assert float(cresta.cresta(cresta.rotar(sg.double(), n))) < 8.0
+
+    # Por bloques: cada uno con su Hadamard y, si hay signos, los mismos en todos.
+    bloque = 16
+    esperado = torch.cat(
+        [x[:, i : i + bloque] @ _hadamard(bloque) for i in range(0, n, bloque)], -1
+    )
+    assert torch.allclose(cresta.rotar(x, bloque), esperado, atol=1e-12)
+    assert torch.allclose(cresta.rotar(x, bloque), cuant.rotar(x, bloque))
+    s16 = cuant.signos(bloque)
+    assert torch.allclose(cresta.rotar(x, bloque, s16), _rotada(x, bloque, s16))
+    assert torch.allclose(
+        cresta.rotar(x, bloque, s16), cuant.rotar(x, bloque, s16.repeat(n // bloque))
+    )
 
 
 def test_cresta_y_curtosis_de_vectores_conocidos():
@@ -192,6 +269,21 @@ def test_acumulador():
     assert f["had_max"] == pytest.approx(8.0)
     crestas = np.array([8.0] * 10 + [1.0] * 89)
     assert f["cresta_p99"] == pytest.approx(np.percentile(crestas, 99))
+    assert (f["signos"], f["rotacion"]) == (0, "")
+
+    # Con signos: van antes de la Hadamard. Una fila igual a los signos queda masiva.
+    sg = cuant.signos(d)
+    otras = torch.randn(50, d, generator=torch.Generator().manual_seed(3))
+    otras[7] = sg.float()
+    ac = cresta.Acumulador(d, sg, "cuant")
+    ac.agregar(otras)
+    f = ac.fila()
+    assert (f["bloque"], f["signos"], f["rotacion"]) == (d, 1, "cuant")
+    assert f["had_max"] == pytest.approx(8.0)
+    rotada = _cresta(_rotada(otras, d, sg))
+    assert f["had_p50"] == pytest.approx(np.percentile(rotada, 50), rel=1e-5)
+    assert f["had_p99"] == pytest.approx(np.percentile(rotada, 99), rel=1e-5)
+    assert _cresta(_rotada(otras, d, None)).max() < 7.0
 
     # Un bloque que no es potencia de 2 (o no divide al ancho) no se rota.
     for bloque in (0, 24, 128):
@@ -214,9 +306,7 @@ def test_cresta_tsv_del_modelo_chico(chico, tmp_path, monkeypatch, capsys):
     tabla, filas = _tabla(salida)
     assert list(filas[0]) == cresta.COLUMNAS
     cfg = chico.modelo.config
-    bloques = cresta.bloques(cfg)
-    assert (bloques["out_proj"], bloques["o_proj"], bloques["down_proj"]) == (8, 16, 32)
-    assert bloques["xn_attn"] == bloques["moe"] == 64 and bloques["up_mlp"] == 8
+    rot = cresta.rotaciones(cfg)
 
     comunes = {"xn_attn", "up_attn", "xn_mlp", "up_mlp", "moe", "down_proj"}
     comunes |= {"down_proj_comp", "residuo", "intermedios"}
@@ -229,7 +319,9 @@ def test_cresta_tsv_del_modelo_chico(chico, tmp_path, monkeypatch, capsys):
         assert familias == comunes | propias | ({"ple"} if i == 1 else set()), paso
         for familia in familias - {"intermedios", "down_proj"}:
             f = tabla[paso, familia, "-"]
-            assert int(f["filas"]) == N * L and int(f["bloque"]) == bloques[familia]
+            bloque, sg, origen = rot[familia]
+            assert int(f["filas"]) == N * L and int(f["bloque"]) == bloque
+            assert (int(f["signos"]), f["rotacion"]) == (int(sg is not None), origen)
             assert float(f["cresta_p50"]) <= float(f["cresta_p99"])
             assert float(f["cresta_p99"]) <= float(f["cresta_max"])
             assert 1.0 <= float(f["had_p50"]) <= math.sqrt(int(f["dim"]))
@@ -256,7 +348,10 @@ def test_cresta_tsv_del_modelo_chico(chico, tmp_path, monkeypatch, capsys):
         "up_attn": "attn_hyper_connection.input_mix_weight_up",
         "down_proj_comp": "mlp.shared_expert.down_proj",
     }
+    con_signos = {f for f in lineales if rot[f][1] is not None}
+    assert con_signos == {"moe", "in_proj_qkvz", "indexer", "xn_mlp", "up_attn"}
     visto = mirar(chico.modelo, chico.ids, lineales.values())
+    aparta = []
     for (i, nombre), (x, _) in visto.items():
         familia = next(f for f, n in lineales.items() if n == nombre)
         f = tabla[f"c{i:02d}p0", familia, "-"]
@@ -266,13 +361,20 @@ def test_cresta_tsv_del_modelo_chico(chico, tmp_path, monkeypatch, capsys):
             assert float(f[columna]) == pytest.approx(np.percentile(c, q), rel=1e-3)
         assert float(f["max_abs"]) == pytest.approx(float(x.abs().max()), rel=1e-4)
         assert int(f["dim"]) == x.shape[-1]
-        h = torch.from_numpy(rotacion.hadamard(bloques[familia]))
-        xr = (x.unflatten(-1, (-1, len(h))) @ h).flatten(-2)
-        cr = (xr.abs().amax(-1) / xr.square().mean(-1).sqrt()).numpy()
-        assert float(f["had_p99"]) == pytest.approx(np.percentile(cr, 99), rel=1e-3)
+        # La cresta rotada: signos (si los lleva) y despues Hadamard, a mano.
+        bloque, sg, _ = rot[familia]
+        cr = _cresta(_rotada(x, bloque, sg))
+        for columna, q in (("had_p50", 50), ("had_p99", 99), ("had_max", 100)):
+            assert float(f[columna]) == pytest.approx(np.percentile(cr, q), rel=1e-3)
+        if sg is not None:
+            pelada = np.percentile(_cresta(_rotada(x, bloque, None)), 50)
+            aparta.append(abs(float(f["had_p50"]) / pelada - 1))
         centrado = x - x.mean(-1, keepdim=True)
         k = centrado.pow(4).mean(-1) / centrado.square().mean(-1).square()
         assert float(f["curtosis"]) == pytest.approx(np.median(k.numpy()), rel=1e-3)
+
+    # Sin los signos (o con los signos despues) la cuenta daria otra cresta.
+    assert len(aparta) >= 20 and np.median(aparta) > 5e-3
 
     # El paso final: mezclador de la HC y lm_head.
     assert {f for p, f, _ in tabla if p == "final"} == {

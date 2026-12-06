@@ -55,14 +55,18 @@ Fase 7  publicar                           ┘
 Todo en torch, capa por capa, una placa. Sin vLLM.
 
 - [ ] **0.1 Descargas** (~100 GB). Ver "Primer día".
-- [ ] **0.2 `tools/idiotsavant/qwen4_looped/referencia.py`**: pasada BF16 capa por capa
+- [ ] **0.2 `tools/idiotsavant/qwen4_looped/referencia.py`** (escrita; falta correrla
+  con los pesos): pasada BF16 capa por capa
   (misma mecánica que `calibrar` de `reproducir/idiotsavant.py`: una capa en GPU, estados
   en disco). Oráculo: `modeling_qwen4_moe.py` de transformers. Incluye PLE (capa 1, tabla
   FP8 en la placa 1 o por mmap) y el loop (`HCWorkspaceEntry` y mezcladores, cuenta del
   plugin en fp32).
 - [ ] **0.3 Validar la referencia**: (a) continuación greedy de una secuencia corta igual a
-  la de transformers con el modelo entero descargado a disco; (b) NLL(T=2) < NLL(T=1) sobre
-  texto apartado, del orden publicado (0,162 → 0,155).
+  la de transformers con el modelo entero descargado a disco (`referencia.py --greedy`;
+  el oráculo se arma con `from_pretrained(dtype=...)`, no con `.to(bfloat16)`, y con la
+  misma tabla PLE que la referencia); (b) NLL(T=2) < NLL(T=1) sobre texto apartado, del
+  orden publicado (0,162 → 0,155), con `loop.py --ref`. (b) también valida el supuesto
+  `1 + w` de las normas del sidecar (ANALISIS §15.6).
 - [ ] **0.4 `medir_cresta.py`** → `cresta.tsv`. Por capa y por familia: entrada de
   `in_proj_qkvz`, de `qkv_proj`, del MoE, de `out_proj`, de `o_proj`, de `down_proj` (por
   experto), `xn` (entrada de la HC), entrada de `up`, entrada del indexer. Columnas: cresta
@@ -294,9 +298,11 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
   `tests/idiotsavant/test_ptx_sin_fp.py`.
 - [x] Calibración de Qwen4 con secuencias apartadas: `calibracion_q4.py`, probada con
   el tokenizer `tokenizer-compat/` real sobre conversaciones sintéticas.
-- [ ] Referencia torch capa por capa con loop (0.2), verificada contra el modelo de
-  transformers y los módulos del plugin en un config chico con pesos al azar.
-- [ ] `medir_cresta.py` (0.4) y conteo de ruteo (0.5), probados sobre ese config chico.
+- [x] Referencia torch capa por capa con loop (0.2): `referencia.py` y `loop.py`,
+  verificadas contra el modelo de transformers en un config chico con pesos al azar, y
+  el loop contra la cuenta escrita aparte en numpy y el sidecar real de T=3.
+- [x] `medir_cresta.py` (0.4), `ruteo.py` (0.5) y `taps.py` (5.1b), probados sobre ese
+  config chico contra ganchos puestos en el modelo entero.
 - [x] Biblioteca de cuantización (`cuant.py`): GPTQ, Hessianas por experto, rotaciones,
   int8 simulado, escalas de Marlin, empaquetado del checkpoint. Probada con sintéticos.
 - [ ] Simulador W4A8 (1.1) y `cuantizar_q4.py` (2.1) sobre la referencia y `cuant.py`.

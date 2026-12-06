@@ -4,12 +4,18 @@ Corre la referencia (con loop si se da --adaptador) y, por paso y por familia de
 entrada (`referencia.FAMILIAS`), mira cada fila (token; en los expertos, token que le
 toco al experto):
 
-  cresta    max|x| / rms(x), p50 / p99 / max sobre las filas, sin rotar y despues de
-            R^T x con la R de verificar_rotacion.py (Hadamard con signos, semilla
-            20260924) por bloques: el ancho oculto en lo que lee el residuo, la cabeza
-            en lo que entra a out_proj / o_proj y la intermedia (512) en down_proj.
+  cresta    max|x| / rms(x), p50 / p99 / max sobre las filas, sin rotar (cresta_*) y
+            rotada (had_*) con `cuant.rotar`: signos y DESPUES Hadamard / raiz(n) por
+            bloques, que es la cuenta del 27B y de los kernels.
   curtosis  mediana sobre las filas de E[(x - m)^4] / var^2 (3 en una normal).
   max_abs   maximo absoluto de la entrada.
+
+La rotacion de cada familia (columnas bloque, signos y rotacion) es la de
+`cuant.rotacion_de`: 2048 con `cuant.signos` en lo que lee la entrada de la subcapa
+(in_proj_qkvz, qkv_proj, indexer, moe), por cabeza y sin signos en out_proj (128) y
+o_proj (256), 512 sin signos en down_proj. Esas dicen `cuant`. Las que ningun kernel
+rota (xn y up de la HC, ple, lm_head, residuo) dicen `supuesta`: se mide lo que daria
+la rotacion de entrada (signos y Hadamard) sobre cada bloque, por si hiciera falta.
 
 Mas dos familias para G0b: `residuo` (el estado de 4 streams que deja el paso) e
 `intermedios` (el mayor |valor| a la salida de cualquier modulo del paso; `donde` dice
@@ -31,10 +37,10 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cuant  # noqa: E402
 import loop  # noqa: E402
 import referencia  # noqa: E402
 
-SEMILLA = 20260924
 COLUMNAS = [
     "paso",
     "capa",
@@ -45,6 +51,8 @@ COLUMNAS = [
     "filas",
     "dim",
     "bloque",
+    "signos",
+    "rotacion",
     "cresta_p50",
     "cresta_p99",
     "cresta_max",
@@ -77,27 +85,10 @@ REPRESENTANTE = {
 }
 
 
-def fwht(x: torch.Tensor) -> torch.Tensor:
-    """x H sobre la ultima dimension (potencia de 2), con H de Sylvester / sqrt(n)."""
-    forma, n, h = x.shape, x.shape[-1], 1
-    if n & (n - 1):
-        raise ValueError(f"Hadamard de {n}: no es potencia de 2")
-    while h < n:
-        x = x.reshape(*forma[:-1], n // (2 * h), 2, h)
-        x = torch.stack([x[..., 0, :] + x[..., 1, :], x[..., 0, :] - x[..., 1, :]], -2)
-        h *= 2
-    return x.reshape(forma) / math.sqrt(n)
-
-
-def signos(n: int) -> torch.Tensor:
-    """Los signos de la R de verificar_rotacion.py para un ancho n."""
-    return torch.from_numpy(np.random.default_rng(SEMILLA).choice([-1.0, 1.0], n))
-
-
-def rotar(x: torch.Tensor, bloque: int) -> torch.Tensor:
-    """R^T x con R = Hadamard por bloques de `bloque` y signos, sobre [..., d]."""
-    y = fwht(x.unflatten(-1, (-1, bloque))).flatten(-2)
-    return y * signos(x.shape[-1]).to(y)
+def rotar(x: torch.Tensor, bloque: int, sg: torch.Tensor | None = None):
+    """`cuant.rotar` de cada bloque de [..., d]: signos (los mismos `bloque` en todos
+    los bloques) y despues Hadamard."""
+    return cuant.rotar(x.unflatten(-1, (-1, bloque)), bloque, sg).flatten(-2)
 
 
 def cresta(x: torch.Tensor) -> torch.Tensor:
@@ -111,26 +102,45 @@ def curtosis(x: torch.Tensor) -> torch.Tensor:
     return c.pow(4).mean(-1) / c.square().mean(-1).square()
 
 
-def bloques(cfg) -> dict[str, int]:
-    """Bloque de la rotacion de entrada de cada familia."""
-    h, bajo = cfg.hidden_size, cfg.hc_lowrank
-    return {
-        **dict.fromkeys(("xn_attn", "xn_mlp", "xn_final", "residuo"), h),
-        **dict.fromkeys(("up_attn", "up_mlp", "up_final"), bajo),
-        **dict.fromkeys(("in_proj_qkvz", "qkv_proj", "indexer", "moe", "lm_head"), h),
+def rotaciones(cfg) -> dict[str, tuple]:
+    """(bloque, signos o None, origen) de la rotacion con que se mide cada familia.
+
+    `cuant`: lo que da `cuant.rotacion_de` para su lineal, tal cual. Sus bloques son
+    los del 35B; con otro ancho oculto (las pruebas) va el que le toca en `cfg`.
+    `supuesta`: cuant no la rota; signos y Hadamard sobre cada bloque de la entrada.
+    """
+    h = cfg.hidden_size
+    propio = {
         "out_proj": cfg.linear_value_head_dim,
         "o_proj": cfg.head_dim,
         "down_proj": cfg.moe_intermediate_size,
         "down_proj_comp": cfg.shared_expert_intermediate_size,
+    }
+    supuesto = {
+        **dict.fromkeys(("up_attn", "up_mlp", "up_final"), cfg.hc_lowrank),
         "ple": cfg.ple_embed_dim,
     }
+    out = {"residuo": (h, cuant.signos(h), "supuesta")}
+    for familia, nombre in REPRESENTANTE.items():
+        de_cuant = cuant.rotacion_de(nombre)
+        if de_cuant is None:
+            bloque = supuesto.get(familia, h)
+            out[familia] = (bloque, cuant.signos(bloque), "supuesta")
+            continue
+        bloque, sg = de_cuant
+        if h != cuant.ANCHO:
+            bloque = propio.get(familia, h)
+            sg = None if sg is None else cuant.signos(bloque)
+        out[familia] = (bloque, sg, "cuant")
+    return out
 
 
 class Acumulador:
     """Junta las filas de una familia en un paso y las resume."""
 
-    def __init__(self, bloque: int):
-        self.bloque, self.dim, self.max_abs = bloque, 0, 0.0
+    def __init__(self, bloque: int, signos=None, origen: str = ""):
+        self.bloque, self.signos, self.origen = bloque, signos, origen
+        self.dim, self.max_abs = 0, 0.0
         self.partes: list[torch.Tensor] = []
 
     def agregar(self, x: torch.Tensor) -> None:
@@ -142,7 +152,7 @@ class Acumulador:
         nada = torch.full_like(x[:, 0], torch.nan)
         rota = self.bloque > 0 and not self.bloque & (self.bloque - 1)
         rota = rota and self.dim % self.bloque == 0
-        xr = rotar(x, self.bloque) if rota else None
+        xr = rotar(x, self.bloque, self.signos) if rota else None
         columnas = [
             cresta(x),
             cresta(xr) if rota else nada,
@@ -162,6 +172,8 @@ class Acumulador:
             "filas": len(t),
             "dim": self.dim,
             "bloque": self.bloque,
+            "signos": int(self.signos is not None),
+            "rotacion": self.origen,
             "cresta_p50": cuantil(0, 50),
             "cresta_p99": cuantil(0, 99),
             "cresta_max": cuantil(0, 100),
@@ -187,11 +199,8 @@ class Cresta(referencia.Observador):
     """Observador que deja <trabajo>/cresta_<paso>.tsv al terminar cada paso."""
 
     def __init__(self, cfg, trabajo, por_experto: bool = True):
-        self.bloques, self.dir, self.por_experto = (
-            bloques(cfg),
-            str(trabajo),
-            por_experto,
-        )
+        self.rot, self.dir = rotaciones(cfg), str(trabajo)
+        self.por_experto = por_experto
         self.ac: dict = {}
         self.pico, self.asas = (0.0, ""), []
 
@@ -201,7 +210,7 @@ class Cresta(referencia.Observador):
     def _de(self, familia: str, experto=None) -> Acumulador:
         clave = (familia, experto)
         if clave not in self.ac:
-            self.ac[clave] = Acumulador(self.bloques.get(familia, 0))
+            self.ac[clave] = Acumulador(*self.rot[familia])
         return self.ac[clave]
 
     def al_cargar(self, paso, modulo) -> None:
@@ -277,14 +286,18 @@ def resumen(filas: list[dict]) -> None:
         v = [float(f[columna]) for f in suyas if f[columna] not in ("", "nan")]
         return max(v, default=math.nan)
 
-    print(f"{'familia':15s} {'cresta_p99':>10s} {'had_p99':>8s} {'max_abs':>10s}  en")
+    print(
+        f"{'familia':15s} {'cresta_p99':>10s} {'had_p99':>8s} {'rotacion':>9s} "
+        f"{'max_abs':>10s}  en"
+    )
     for familia in sorted({f["familia"] for f in filas}):
         suyas = [f for f in filas if f["familia"] == familia and f["experto"] == "-"]
         tope = max(suyas, key=lambda f: float(f["max_abs"]))
         donde = f"{tope['paso']} {tope['donde']}".strip()
         print(
             f"{familia:15s} {peor(suyas, 'cresta_p99'):10.2f} "
-            f"{peor(suyas, 'had_p99'):8.2f} {float(tope['max_abs']):10.1f}  {donde}"
+            f"{peor(suyas, 'had_p99'):8.2f} {tope['rotacion']:>9s} "
+            f"{float(tope['max_abs']):10.1f}  {donde}"
         )
 
 

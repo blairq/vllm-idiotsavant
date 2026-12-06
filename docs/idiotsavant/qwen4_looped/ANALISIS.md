@@ -11,7 +11,7 @@ o *por medir*. Nada de este documento se corrió en GPU.
 ## 1. Resumen
 
 - **Se puede**, pero no es un port: es un modelo distinto (MoE, residuo de 4 streams,
-  atención dispersa, tabla PLE de 20 GB) con un adaptador de loop encima. El grueso del
+  atención dispersa, tabla PLE de 20 GB en FP8) con un adaptador de loop encima. El grueso del
   trabajo y del valor es **Qwen4-35B-A3B base en sm86**; el loop suma 22,8 MB de pesos y
   entre 1,4× (T=2) y 1,8× (T=3) de costo por token.
 - **La rotación horneada en el residuo no se traslada.** La hyper-connection de Qwen4 mete
@@ -142,10 +142,12 @@ sensibles.
 - Todos los LoRA tienen `B = 0`: no hay LoRA efectivo. Lo único entrenado:
     - `HCWorkspaceEntry` (rango 128): arma la entrada de la pasada `p ≥ 1` a partir del
       ancla (salida del prelude) y de la salida del core de la pasada anterior;
-    - 4 `HCCrossPassMixer` (L15, 19, 23, 27): mensaje de bajo rango entre pasadas.
+    - 4 `HCCrossPassMixer`: mensaje de bajo rango entre pasadas. Se aplica a la
+      **entrada** de las capas 15, 19, 23 y 27 en las pasadas `p ≥ 1`, y no es
+      solo aditivo: `x ← κ·x + γ·δ`, con `κ` entre 0,9969 y 1,0033 (sidecar T=3).
 - Cuenta de la entrada (plugin, `HCPreFoldedWorkspaceEntry.forward`), en fp32:
   `x = a + gs·(ŝ − a) + gm·δ`, con `gs`, `gm` **por (stream, canal)**.
-- Magnitudes: `|gs| ≤ 0,035` (desvío ~0,017), `gm` ~0,002–0,005, mezcladores ~0,001–0,003.
+- Magnitudes: `|gs| ≤ 0,036` (máximo 0,03555 en el sidecar T=3; desvío ~0,017), `gm` ~0,002–0,005, mezcladores ~0,001–0,003.
   La pasada extra entra al core con el ancla más una perturbación de a lo sumo ~3,5 %.
 - Validación publicada: NLL 0,16205 (base) → 0,15474 (T=2) → 0,15450 (T=3). **T=2 se lleva
   el 97 % de la ganancia** con 56 capas-pasada en vez de 72.
@@ -575,8 +577,10 @@ Los del 27B son para 8 cabezas K y 24 V por placa. Para Qwen4 se escriben kernel
 ### 11.6 Loop (prioridad 5)
 
 El plugin hace decenas de ops de torch por paso (2 entradas y 8 mezcladores en T=3, en
-fp32). Meta: un kernel por entrada y uno por mezclador (bajo rango 8192 → 128 → 8192, pesos
-en fp16). El mezclador se puede fundir con `sk40_hc_norma` de la capa donde entra.
+fp32). Meta: un kernel por entrada y uno por mezclador, con pesos en fp16. El mezclador es
+de bajo rango 8192 → 128 → 8192; la entrada es **16384 → 128 → 8192**, porque lee el
+estado anterior y el ancla, los dos normalizados y concatenados. El mezclador se puede
+fundir con `sk40_hc_norma` de la capa donde entra.
 
 ### 11.7 Qué no conviene pasar a PTX
 
@@ -684,7 +688,7 @@ y 35 están en la coda. Con T pasadas hay T versiones de los tres primeros: se t
 T=1.
 
 El borrador se entrenó contra un target sin loop. Las entradas del loop mueven poco el
-estado (|gs| ≤ 0,035), pero las etiquetas cambian: el target con T=2 predice distinto.
+estado (|gs| ≤ 0,036), pero las etiquetas cambian: el target con T=2 predice distinto.
 Cuánto baja la aceptación está *por medir*. La salida es la misma que pide la
 cuantización: reajustar el borrador contra el modelo servido.
 
@@ -984,3 +988,46 @@ tests. Compilan, sin derrame, y pasan el auditor con `--estricto`.
 - Sin probar: el relevo entre fases con bloques realmente concurrentes (`__threadfence`
   y contador atómico), las tolerancias de las funciones aproximadas de la GPU, y Marlin
   consumiendo estos índices con E = 257.
+
+### 15.6 Referencia capa por capa, loop y mediciones de la fase 0 (§4, §11.6; plan 0.2, 0.4, 0.5 y 5.1b)
+
+Escritos `referencia.py`, `loop.py`, `medir_cresta.py`, `ruteo.py` y `taps.py`. Todo lo
+verificado es sobre un config chico con pesos al azar, en CPU. **Nada corrió con los
+pesos reales ni en la placa**: 0.3a, 0.3b y los números de G0 siguen abiertos.
+
+- **Referencia contra el modelo entero de transformers** (config chico): diferencia 0
+  en fp32 cuando el micro-lote es el del oráculo y hasta 2,6·10⁻⁵ si no; bit a bit en
+  BF16 y fp16. Lee los dos formatos de checkpoint (el de `save_pretrained`, con una
+  clave por experto, y el publicado, con claves 3D) y la tabla PLE desde otro
+  directorio, también en FP8. Reanuda, y expone ganchos por subcapa que usan las otras
+  herramientas.
+- **Nombres del checkpoint real**: todas las claves de texto del índice real las
+  consumen módulos armados con el config real. El formato de la tabla PLE en FP8 sale
+  solo de los metadatos públicos del encabezado; sin probar con datos.
+- **El oráculo de 0.3a se arma con `from_pretrained(dtype=...)`**, no con
+  `model.to(torch.bfloat16)`: lo segundo también pasa a BF16 el buffer `inv_freq` del
+  RoPE y en el modelo chico movió 0,047 un log-prob.
+- **Loop**, reescrito desde la cuenta (el plugin no declara licencia): T=1 es igual a
+  no tener adaptador, un adaptador neutro es igual a T=1, y la corrida capa por capa
+  coincide con una composición en memoria para T=2 y T=3. El sidecar real de T=3 carga
+  entero (54 de 54 tensores) en módulos con la geometría real.
+- **Supuestos del loop que la placa confirma o tira**:
+    - los pesos de las normas del sidecar se usan como `1 + w` (vienen centrados en
+      cero, desvío 1,4·10⁻⁴ a 4,8·10⁻⁴; el `.json` no lo dice). Si está mal, 0.3b lo
+      muestra enseguida;
+    - `--pasadas` solo puede confirmar el T del sidecar o valer 1: las compuertas
+      vienen plegadas por T, y T=2 y T=3 son archivos distintos;
+    - solo se acepta `loop_cd_omega == 0`, que se trata como identidad;
+    - el sidecar real de T=2 no se bajó ni se probó.
+- **`medir_cresta.py`** rota con `cuant.rotar` y toma bloque y signos de
+  `cuant.rotacion_de`. Para lo que `cuant.py` no rota (`xn` y `up` de la HC, PLE,
+  `lm_head`, residuo) igual escribe la columna con Hadamard, con la misma convención, y
+  la marca `supuesta` en la columna `rotacion` para que no se confunda con una rotación
+  que algún kernel aplique.
+- **`taps.py`** escribe un `taps_<i>.safetensors` por ventana, que es lo que lee
+  `evaluar_taps.py`. El tap `mezclador` es la entrada de `lm_head`: entre el mezclador
+  final de la HC y `lm_head` no hay norma.
+- Correcciones a secciones anteriores que salieron de leer el sidecar y el índice,
+  ya aplicadas arriba: la entrada del loop es 16384 → 128 → 8192 (§11.6); el mezclador
+  entra **antes** de las capas 15, 19, 23 y 27 y lleva un `κ` (§4); el máximo de `|gs|`
+  es 0,03555 (§4); la tabla PLE pesa 40,96 GB en BF16 y 20 GB en FP8 (§1).
