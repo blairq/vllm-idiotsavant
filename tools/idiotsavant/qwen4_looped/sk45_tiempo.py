@@ -11,6 +11,12 @@ sk44 tiene la forma de TP=1 (2 cabezas KV, grilla y = 2); se mide con y = 1 (una
 KV, el mismo trabajo que sk45 por placa con TP=2) y con y = 2 (como esta escrito).
 sk47 se mide con T = 1 (un token de decode: K, V y 8 q).
 
+sk46 (sk45 partido en P piezas por token, el de VLLM_Q4_KV_INT8): con T = 1 y TP = 1,
+2, 3, 4 y 33 (P = 33, 17, 11, 9 y 1), y con T = 9 (verificacion de mtp8) con el TP de
+``qsa_kv_int8_q4.elegir_piezas`` y con TP = 33; cada medida cuenta los dos lanzamientos
+(maximos y pasada B) cuando P > 1. Antes de medir, cada configuracion tiene que dar los
+bits de sk45_emu.
+
 Antes de medir mira la memoria y el uso de las placas con nvidia-smi y lo anota: si hay
 otro proceso usando la placa, la medida tiene ruido.
 
@@ -155,6 +161,53 @@ def main() -> None:
             k47.lanzar((1, 1), [tq, tk, tv, sl, pools45[i], q8o, mqo, 2048, 256, 256, 0,
                                 bs, ctypes.c_uint64(W.magia64(bs)), blk45])
 
+        # sk46: los mismos pools; T = 1 y T = 9 (q y listas al azar por token).
+        from vllm.idiotsavant import qsa_kv_int8_q4 as Q
+
+        sms = torch.cuda.get_device_properties(dev).multi_processor_count
+        k46 = Kernel("sk46_qsa_partes.cu", "sk46_qsa_partes", defs=[], warps=4)
+        q9 = W.a_bf16(rng.standard_normal((9, 8, 256)))
+        q8_9, mqb9 = W.sk47_emu(q9, k[:0], v[:0], np.zeros(0, np.int64), 0, pool, bs,
+                                blk45)
+        idx9n = np.stack([rng.permutation(seq).astype(np.int32) for _ in range(9)])
+        casos46 = {
+            1: (q8g, mqbg, idx, t2r, q8, mqb, idx.cpu().numpy()),
+            9: (torch.from_numpy(q8_9).to(dev), torch.from_numpy(mqb9).to(dev),
+                torch.from_numpy(idx9n).to(dev),
+                torch.zeros(9, dtype=torch.int32, device=dev), q8_9, mqb9, idx9n),
+        }
+        esp46 = (torch.empty((9, 33, 16), dtype=torch.int32, device=dev),
+                 torch.zeros((9, 8 * 256 + 8), dtype=torch.int64, device=dev),
+                 torch.zeros(9, dtype=torch.int32, device=dev))
+        out46 = torch.empty((9, 8, 256), dtype=torch.int16, device=dev)
+
+        def l46(tokens, tp):
+            q8x, mqx, idxx, t2rx = casos46[tokens][:4]
+            P = -(-33 // tp)
+
+            def f(i):
+                a = [q8x, mqx, pools45[i], idxx, t2rx, bt, out46, *esp46, *ent45, tp, P]
+                if P > 1:
+                    k46.lanzar((tokens, P), [*a, 0], shared=73744)
+                k46.lanzar((tokens, P), [*a, 1], shared=73744)
+            return f
+
+        medidas46 = [(1, tp) for tp in (1, 2, 3, 4, 33)]
+        medidas46 += [(9, Q.elegir_piezas(9, sms)[0]), (9, 33)]
+        for tokens, tp in medidas46:
+            l46(tokens, tp)(0)
+            torch.cuda.synchronize()
+            _, _, _, _, q8n, mqn, idxn = casos46[tokens]
+            esperado = R.sk45_emu(q8n, mqn, pool, idxn, np.zeros(tokens, np.int32),
+                                  np.arange(npag, dtype=np.int32)[None], bs, blk45)
+            bits = out46[:tokens].cpu().numpy().view(np.uint16)
+            ok = (np.array_equal(bits, esperado) and not esp46[1].any()
+                  and not esp46[2].any())
+            panel.anotar(f"{'ok' if ok else 'MAL'} sk46 T={tokens} TP={tp} da los bits "
+                         f"de sk45_emu y deja las sumas en cero")
+            if not ok:
+                raise SystemExit("sk46 no coincide con sk45_emu: no se mide")
+
         l45(0)
         torch.cuda.synchronize()
         bits = out45.cpu().numpy().view(np.uint16)
@@ -170,7 +223,9 @@ def main() -> None:
         panel.etapa("medir", 120)
         for nombre, f in (("sk44 (1 cabeza KV)", l44(1)),
                           ("sk44 (2 cabezas KV)", l44(2)),
-                          ("sk45", l45), ("sk47 (T=1)", l47)):
+                          ("sk45", l45), ("sk47 (T=1)", l47),
+                          *((f"sk46 T={tk} TP={tp} P={-(-33 // tp)}", l46(tk, tp))
+                            for tk, tp in medidas46)):
             for regimen, n in (("caliente", 1), ("frio", POOLS_FRIOS)):
                 med, mn = medir(f, n)
                 res[f"{nombre} {regimen}"] = {"us_mediana": med, "us_min": mn}

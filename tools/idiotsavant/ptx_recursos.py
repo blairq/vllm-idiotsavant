@@ -60,6 +60,8 @@ def _produccion():
         # Qwen4-35B-A3B: KV int8 con K y V rotadas (FORMATO_KV.md): lector y escritor.
         ("sk45_qsa_decode.cu", "sk45_qsa_decode", [], 4, 73744),
         ("sk47_qsa_escribir.cu", "sk47_qsa_escribir", [], 10, 0),
+        # sk45 partido en P piezas por token, el que usa VLLM_Q4_KV_INT8=1.
+        ("sk46_qsa_partes.cu", "sk46_qsa_partes", [], 4, 73744),
         # Qwen4-35B-A3B: hyper-connection.
         ("sk40_hc_norma.cu", "sk40_hc_norma", [], 8, 0),
         ("sk40b_hc_norma_at.cu", "sk40b_hc_norma_at", [], 8, 0),
