@@ -105,7 +105,7 @@ class Mezclador(_Fp32):
         xs, m = self._streams(x), self._streams(m_prev)
         u = m / rms(m) * self.w
         delta = self._streams(u.flatten(-2) @ self.a_t @ self.b_t)
-        delta = delta * (rms(m) / rms(delta))
+        delta = delta * (rms(xs) / rms(delta))
         y = self.kappa * xs + self.gamma * delta
         return y.flatten(-2).to(x.dtype)
 
@@ -204,7 +204,7 @@ class Adaptador:
         w = self._canal(clave)
         delta = bool(abs(float(w.mean())) < 0.35 and float(w.max()) < 0.75)
         self.norma_delta[clave] = delta
-        return 1.0 + w if delta else w
+        return w
 
     def _tanh(self, clave: str, centro: float = 0.0) -> torch.Tensor:
         """La compuerta ya pasada por tanh, comprobada contra la cruda."""
