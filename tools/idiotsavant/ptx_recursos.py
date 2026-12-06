@@ -55,6 +55,8 @@ def _produccion():
         ("sk24_ar_p2p.cu", "sk24_ar", ["-DHILOS=256"], 8, 0),
         ("sk24_ar_p2p.cu", "sk24_ar_i8", ["-DHILOS=256"], 8, 0),
         ("sk_fwht.cu", "sk_fwht128_f16", [], 4, 0),
+        # Qwen4-35B-A3B: atencion QSA de decode, entera (shared = SK44_SHARED del fuente).
+        ("sk44_qsa_decode.cu", "sk44_qsa_decode", [], 4, 71936),
     ]
 
 

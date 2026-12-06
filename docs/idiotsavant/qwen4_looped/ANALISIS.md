@@ -511,21 +511,52 @@ una son 400–860 lanzamientos, además de un tercio de los bytes.
    KV, en un lanzamiento en vez de split-K + merge. **Entero de punta a punta** (decidido):
    contratos `// PTX-FP sk44_qsa_decode: 0` y `// SASS-FP sk44_qsa_decode: 0`.
    - `Q·K` con `mma` s8 → s32, como SK-18h y SK-30.
-   - Softmax entero como `sk18h_batch2`: exponente en base 2 en punto fijo, pesos enteros
-     y acumuladores int64. No se usa el softmax en línea de SK-30, que es fp32 (346
-     instrucciones flotantes en su PTX, §11.1).
+   - Softmax entero como `sk18h_batch2`: exponente en base 2 en punto fijo y pesos
+     enteros. Los acumuladores entran en int32 (cotas en la cabecera del fuente); los 64
+     bits quedan para el producto por la escala y la normalización. No se usa el softmax
+     en línea de SK-30, que es fp32 (346 instrucciones flotantes en su PTX, §11.1).
    - `P·V` con `mma` entera. La de SK-30 es f16 → f32: tampoco sirve.
    - Normalización final con recíproco entero **sin dividir en el kernel**: una división
      entera por la suma de pesos sale en punto flotante en el SASS (§11.1). El recíproco
      en double de `sk18h_salida` (26 instrucciones f64) tampoco entra en un contrato 0.
+     Se hace con `clz` y tres pasos de Newton en 32 × 32 → 64 bits (error relativo medido
+     < 10⁻⁹), y los bits fp16 de la salida se arman con desplazamientos. La página y el
+     offset de cada clave salen de multiplicar por `2^32 / BS + 1`, que calcula el host.
    - El softmax entero necesita el máximo exacto antes de pesar. SK-18h lo paga leyendo K
      dos veces, y SK-30 nació para evitarlo a 62 mil tokens. Acá K son ≤ 2051 tokens
      (~0,5 MB por cabeza KV): la segunda lectura cuesta poco. Alternativa también
      entera: una pasada reescalando el acumulado por tile como `sk18h_union4`
      (`(O·sc + 2^14) >> 15`). Se empieza por las dos lecturas, que dan un resultado que no
      depende del orden de los tiles y una emulación bit a bit más simple.
-   - Dimensionado para 72 filas por cabeza KV (9 tokens × 8 Q): el tope de 64 de SK-30 no
-     alcanza para el árbol de borradores (§12).
+   - **La lista de claves es por token, no por secuencia** (`topk_indices_buffer`
+     [tokens][2051], `nvidia/qsa.py:313`; la fila de la grilla del kernel de upstream es
+     el token, `nvidia/ops/qsa.py:229`). Solo las 8 cabezas Q de un (token, cabeza KV)
+     comparten claves: un tile de K sirve a 8 filas, no a 72. Las 72 filas de un paso con
+     borradores son 9 bloques de la grilla, cada uno con su lista.
+   - **La V va por token**, `[BS][NH][256]`, y no traspuesta como en PN131
+     (`[NH][256][BS]`). Las claves se juntan de a una por la lista, y un token de una V
+     traspuesta son 256 bytes sueltos a paso `BS`. El bloque queda
+     `K [BS][NH][256] | V [BS][NH][256] | escalas int16 [BS][NH][2]`, dentro de los mismos
+     520 B por token-cabeza. La trasposición para el `mma` se hace al leer de shared. El
+     kernel de escritura (`sk47`) y `kv_formato.py` tienen que seguir este formato.
+   - Sin máscara causal ni longitud: lo visible es la lista (relleno `-1`). Una fila sin
+     claves da 0. Verificar un árbol de borradores pide que el indexer arme la lista de
+     cada nodo con sus ancestros; el kernel no cambia.
+   - La compuerta de salida (`sigmoid(gate)`, `qsa.py:430`) queda fuera del kernel.
+
+   Estado: `sk44_qsa_decode.cu` y su emulación `sk44_emu.py` están escritos. El fuente
+   compila, da 0 en el PTX y en el SASS, usa 96 registros sin derrame y 71.936 B de
+   shared (1 bloque por SM, limitado por shared; para 2 hay que bajar de ~50 KB, con
+   tiles de 32 claves por ejemplo). En CPU, el mismo fuente compilado con `g++` y con las
+   instrucciones PTX reemplazadas por un emulador de warp da los mismos bits que la
+   emulación en 7 escenarios. **No corrió en GPU.** Recorre siempre los 33 tiles, dos
+   veces sobre la K; el costo está sin medir.
+
+   Error de la emulación contra la atención en float64 sobre la misma K/V decuantizada
+   (L2 relativo por fila, 2 tokens × 16 filas): máximo 3,3·10⁻³ a 4,1·10⁻³ con logits de
+   desvío ≤ 0,8 nats, y 1,5·10⁻² con desvío 3,2. El piso de ~3·10⁻³ es la cuadrática de
+   SK-18h para `2^-f` (hasta 0,75 % por peso): con una tabla exacta baja a ~1·10⁻³, pero
+   cambia constantes compartidas con el 27B. El caso ancho lo limita el peso de 16 bits.
 6. Salida de la atención → Hadamard por cabeza → int8 → Marlin `o_proj`. Hoy es `sk25`
    modo 1, en flotante. Con la atención entera, la salida puede escribirse directo en
    int8 sin pasar por fp16 (*por diseñar*; ahorra un lanzamiento).

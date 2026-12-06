@@ -10,22 +10,24 @@ pasadas (el maximo de la fila se conoce antes de pesar).
 
 Paso de la emulacion                 Parte del .cu
 -----------------------------------  ------------------------------------------------
-`_direcciones`                       SK44_CARGA: posicion logica -> pagina y offset con
+`_direcciones`                       `cargar_k`: posicion logica -> pagina y offset con
                                      la multiplicacion magica (`magia_bs`), tabla de
                                      bloques, validez por aritmetica
-`_juntar`                            cp.async de K, V y escalas de las keys validas (las
-                                     demas quedan en cero)
-`acc = Q @ K^T`, `z = acc*skf >> 13`  SK44_QK: mma s8 -> s32 y escala de la key
+`_juntar`                            `cargar_k`, `cargar_kv`: cp.async de K, V y escalas
+                                     de las keys validas (las demas quedan en cero)
+`acc = Q @ K^T`                      `qk`: ldmatrix + mma s8 -> s32
+`z = acc*skf >> 13`                  `sk44_z`: escala de la key, MINIT si no vale
 `m = max(z)`                         pasada A (maximo exacto por fila, entre warps)
-`pot2neg_q15`, `w`, `S`, `wp`        pasada B, pesos: exponente en base 2 en Q8, peso
-                                     Q15, planos hi/lo de `wp = w * svf >> 11`
+`pot2neg_q15`, `w`, `S`, `wp`        pasada B, pesos: `sk44_pot2neg`, exponente en base
+                                     2 en Q8, peso Q15, planos hi/lo de `wp`
 `oh = hi @ V`, `ol = lo @ V`         pasada B, P.V: mma s8 -> s32 por plano
-`reciproco_q30`, `q_a_fp16`          epilogo: 1/S con Newton entero (sin division) y
-                                     bits fp16 con clz y desplazamientos
+`reciproco_q30`, `q_a_fp16`          epilogo: `sk44_reciproco` (Newton entero, sin
+                                     dividir) y `sk44_fp16` (clz y desplazamientos)
 
-Las ayudas `preparar_q`, `escribir_kv` y `referencias` arman las entradas enteras desde
-q/k/v en float con las convenciones de sk18h_prep2 y sk18h_escribir2 (misma cuenta,
-entera, sobre los bits fp16). No son el kernel fundido de escritura, que es otro.
+Las ayudas `preparar_q`, `escribir_kv`, `referencias` y `caso_sintetico` arman las
+entradas enteras desde q/k/v en float con las convenciones de sk18h_prep2 y
+sk18h_escribir2 (misma cuenta, entera, sobre los bits fp16). No son el kernel fundido
+de escritura, que es otro.
 El softmax entero y sus formatos salen de sk18h_batch2.cu y de su emulador offline
 (tests/proto/pn131_batch2.py del repo de prototipos).
 
@@ -49,7 +51,8 @@ MINIT = -(1 << 30)
 REC_C1, REC_C2 = 3031741621, 2021161081
 MQ, MESC = 1561327149, 16908804
 MARGEN_K, MARGEN = 16.0, 64.0
-POS_MAX = 1 << 22
+POS_MAX = 1 << 20
+BYTES_TOKEN_CABEZA = 520
 _POT = np.uint64(1) << np.arange(64, dtype=np.uint64)
 
 
@@ -99,7 +102,8 @@ def _direcciones(tok, pedido, bt, bs, blk, nb, mbs):
     off = toks - pag * bs
     pb = bt[min(max(int(pedido), 0), nreq - 1), np.minimum(pag, bts - 1)]
     pb = pb.astype(np.int64)
-    val = (tok >= 0) & (0 <= pedido < nreq) & (pag < bts) & (pb >= 0) & (pb < nb)
+    val = (tok >= 0) & (0 <= pedido < nreq) & (pag < bts) & (off >= 0) & (off < bs)
+    val &= (pb >= 0) & (pb < nb)
     return val, np.where(val, pb * blk, 0), np.where(val, off, 0)
 
 
@@ -303,3 +307,49 @@ def decuantizar(q8, mqb, pool, idx, t2r, bt, refs, bs, blk):
             vf = v * (svf[:, None] * 2.0 ** refs[1] / 32767)
             res.append((logits, vf, val))
     return res
+
+
+def caso_sintetico(semilla, tokens=2, seq=300, bs=16, temp=1.0, keys=None):
+    """Caso de prueba: KV al azar en un pool desordenado y listas de keys al azar.
+
+    Args:
+        semilla: semilla del generador.
+        tokens: tokens de query (bloques en x).
+        seq: tokens escritos en la KV del pedido.
+        bs: tokens por bloque.
+        temp: desvio de q (el de los logits en nats es 0.8 * temp).
+        keys: keys validas por token (por defecto, todas las que entran).
+
+    Returns:
+        dict con q, k, v en float, `args` (los argumentos de `sk44_emu`, en orden) y
+        `blk`, `nb`.
+    """
+    rng = np.random.default_rng(semilla)
+    blk = bs * NH * BYTES_TOKEN_CABEZA
+    npag = -(-seq // bs)
+    nb = npag + 3
+    k = rng.standard_normal((seq, NH, QD)) * 0.8
+    v = rng.standard_normal((seq, NH, QD)) * 1.5
+    q = rng.standard_normal((tokens, HQ, QD)) * temp
+    refs = referencias(k, v)
+    pool = np.zeros(nb * blk, np.int8)
+    fisico = rng.permutation(nb)[:npag]
+    escribir_kv(
+        pool,
+        k,
+        v,
+        fisico[np.arange(seq) // bs] * bs + np.arange(seq) % bs,
+        refs,
+        bs,
+        blk,
+    )
+    q8, mqb, dcap = preparar_q(q, refs[0])
+    n = min(seq, NIDX) if keys is None else keys
+    idx = np.full((tokens, NIDX), -1, np.int32)
+    for t in range(tokens):
+        idx[t, rng.choice(NIDX, n, replace=False)] = rng.choice(seq, n, replace=False)
+    bt = np.full((2, npag + 1), -1, np.int32)
+    bt[1, :npag] = fisico
+    t2r = np.ones(tokens, np.int32)
+    args = (q8, mqb, dcap, pool, idx, t2r, bt, np.array(refs, np.int32), bs, blk)
+    return {"q": q, "k": k, "v": v, "args": args, "blk": blk, "nb": nb}

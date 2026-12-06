@@ -160,8 +160,11 @@ Reglas (ANALISIS §11.1), sin excepciones:
   experto compartido fundido; la suma pasa a `sk40_hc_norma`.
 - [ ] **4.3 QSA con KV int8**: `index_qk_proj` empaquetado en el Marlin de `qkv_proj`;
   `sk18h_escribir2` + `prep2` fundidos (dim 256); `sk44_qsa_decode` (lista de ≤ 2051
-  índices, 8 Q por KV, 72 filas); prefill decuantizando las páginas que toca; levantar
-  la restricción de KV en `qsa.py`; subir `FORMATO` en `kv_formato.py`. Una KV por pasada.
+  índices por token, 8 Q por KV; un bloque de la grilla por token y cabeza KV); prefill
+  decuantizando las páginas que toca; levantar la restricción de KV en `qsa.py`; subir
+  `FORMATO` en `kv_formato.py`. Una KV por pasada. El bloque de KV lleva la V por token
+  (`K | V | escalas`, ANALISIS §11.4), no traspuesta como en PN131: el kernel de escritura
+  y el de decuantizar para el prefill son propios.
   **`sk44_qsa_decode` es entero de punta a punta** (decidido): `// PTX-FP
   sk44_qsa_decode: 0` y `// SASS-FP sk44_qsa_decode: 0`. Softmax entero como `sk18h_batch2`, `P·V` con `mma` entera y
   recíproco entero; nada del softmax fp32 de SK-30 ni del recíproco en double de
@@ -293,8 +296,12 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
 - [ ] `medir_cresta.py` (0.4) y conteo de ruteo (0.5), probados sobre ese config chico.
 - [ ] Simulador W4A8 (1.1): cuantización simulada, GPTQ con Hessianas por experto,
   rotaciones horneadas con chequeo de exactitud, empaquetado del checkpoint.
-- [ ] Emulación entera de cada kernel nuevo (la especificación bit a bit contra la que
-  se prueba el PTX en la placa). La primera: el softmax entero de `sk44_qsa_decode`.
+- [x] `sk44_qsa_decode`: emulación entera (`sk44_emu.py`), fuente con contrato 0 en PTX
+  y SASS, y el fuente corrido en CPU con un emulador de warp (`test_sk44_emu.py`). En la
+  placa falta todo: `test_sk44.py` (bit a bit contra la emulación, 50 lanzamientos
+  repetidos para buscar carreras) y el tiempo.
+- [ ] Emulación entera del resto de los kernels nuevos (la especificación bit a bit
+  contra la que se prueba el PTX en la placa).
 - [ ] `borrador_ref.py` (5.1a): el borrador DFlash2 en torch puro, probado contra las
   formas del checkpoint de ejemplo. Con el embedding y el lm_head del target corre en CPU.
 - [ ] Interfaz de taps en `vllm/models/qwen4_exp/` (5.1e) con los candidatos de tap detrás
