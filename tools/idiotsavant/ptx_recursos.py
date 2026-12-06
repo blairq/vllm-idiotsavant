@@ -57,6 +57,9 @@ def _produccion():
         ("sk_fwht.cu", "sk_fwht128_f16", [], 4, 0),
         # Qwen4-35B-A3B: atencion QSA de decode, entera (shared = SK44_SHARED del fuente).
         ("sk44_qsa_decode.cu", "sk44_qsa_decode", [], 4, 71936),
+        # Qwen4-35B-A3B: KV int8 con K y V rotadas (FORMATO_KV.md): lector y escritor.
+        ("sk45_qsa_decode.cu", "sk45_qsa_decode", [], 4, 73744),
+        ("sk47_qsa_escribir.cu", "sk47_qsa_escribir", [], 10, 0),
         # Qwen4-35B-A3B: hyper-connection.
         ("sk40_hc_norma.cu", "sk40_hc_norma", [], 8, 0),
         ("sk40b_hc_norma_at.cu", "sk40b_hc_norma_at", [], 8, 0),
