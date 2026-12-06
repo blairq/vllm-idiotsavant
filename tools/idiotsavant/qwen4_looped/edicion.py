@@ -181,7 +181,8 @@ class Edicion:
 
 def comparar(edicion: Edicion, oficial, editado, capas=None) -> list[dict]:
     """Rehace cada tensor editado desde `oficial` y lo compara con el de `editado`
-    (dos `referencia.Pesos`). Una fila por tensor."""
+    (dos `referencia.Pesos`). Una fila por tensor; si el archivo que lo trae no se
+    bajo, la fila solo dice cual falta."""
     filas = []
     for capa, clase in sorted(edicion.cambios):
         if capas and capa not in capas:
@@ -190,14 +191,18 @@ def comparar(edicion: Edicion, oficial, editado, capas=None) -> list[dict]:
         for nombre in (n for n, c in CLASE.items() if c == clase):
             if base + nombre not in oficial.mapa:
                 continue
-            w = oficial.get(base + nombre)
+            fila = {"capa": capa, "tensor": nombre}
+            clave = f"{editado.pref}layers.{capa}.{nombre}"
+            try:
+                w, suyo = oficial.get(base + nombre), editado.get(clave)
+            except FileNotFoundError as e:
+                filas.append(fila | {"falta": str(e)})
+                continue
             mio = edicion.aplicar(capa, nombre, w)
-            suyo = editado.get(f"{editado.pref}layers.{capa}.{nombre}")
             dif = (mio.float() - suyo.float()).abs()
             filas.append(
-                {
-                    "capa": capa,
-                    "tensor": nombre,
+                fila
+                | {
                     "distintos": int((mio != suyo).sum()),
                     "de": mio.numel(),
                     "dif_max": float(dif.max()),
@@ -225,14 +230,18 @@ def main() -> int:
         edicion, referencia.Pesos(a.oficial), referencia.Pesos(a.editado), capas
     )
     for f in filas:
+        if "falta" in f:
+            print(f"capa {f['capa']:2d} {f['tensor']:36s} sin comparar: {f['falta']}")
+            continue
         print(
             f"capa {f['capa']:2d} {f['tensor']:36s} distintos {f['distintos']} de "
             f"{f['de']}  dif max {f['dif_max']:.3e}  (la edicion mueve hasta "
             f"{f['cambio_max']:.3e})"
         )
-    mal = sum(1 for f in filas if f["distintos"])
-    print(f"{len(filas)} tensores comparados, {mal} con diferencias")
-    return 1 if mal or not filas else 0
+    hechas = [f for f in filas if "falta" not in f]
+    mal = sum(1 for f in hechas if f["distintos"])
+    print(f"{len(hechas)} tensores comparados, {mal} con diferencias")
+    return 1 if mal or not hechas else 0
 
 
 if __name__ == "__main__":

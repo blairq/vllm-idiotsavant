@@ -43,6 +43,7 @@ Fase 7  publicar                           ┘
 | --- | --- | --- |
 | **G0a** | Cresta (máx/rms) de cada entrada de subcapa, con y sin Hadamard | ≤ ~4 sin rotar: esa familia va sin rotación de entrada. Si no, con rotación |
 | **G0b** | Máximo absoluto del residuo y de los intermedios | < ~3·10⁴: modelo en fp16. Si no, residuo en BF16/fp32 dentro de los kernels de la HC |
+| **G0c** | NLL en BF16 con T=1, 2 y 3 sobre las ventanas apartadas (0.3b) | Ganancia de al menos la mitad de la publicada (0,0075 nats) y mayor que la dispersión entre ventanas: el loop sigue en el plan. Si no, se sirve T=1 y no se escriben `sk48` ni `sk49`. Un tercero midió ~0 (ANALISIS §15.11) |
 | **G1** | NLL y KL en T=1, 2, 3 con W4A8 simulado | KL(T=1) ≤ 0,03 para seguir. Loop: si retiene ≥ 50 % de la ganancia BF16 se sirve con loop y se elige T; si no, T=1 y se evalúa reentrenar el adaptador |
 | **G-HC** | KL extra al cuantizar la HC | ≤ 0,003 nats: se cuantiza. Si no, queda en BF16 |
 | **G2** | Servido contra simulación | KL servida dentro de +10 % de la simulada y mismo texto greedy en la batería |
@@ -79,6 +80,14 @@ Todo en torch, capa por capa, una placa. Sin vLLM.
   consulta cuántos grupos tienen puntaje positivo y cuántas listas se completan con
   grupos empatados en cero. Si pasa, el fork tiene que desempatar como la referencia
   (gana el índice menor) antes de medir G2.
+
+- [ ] **0.7 Base editada (opcional; ANALISIS §15.11)**. Con el archivo de edición de
+  una base sin censura: (a) `edicion.py <archivo> --oficial /datos/q4-bf16 --editado
+  <dir> --capas 8` con el índice y los shards de esa capa del checkpoint publicado: lo
+  rehecho tiene que dar sus mismos bytes; (b) `referencia.py --edicion <archivo> --ref
+  ref.npz`: KL(original ‖ editada) sobre las ventanas apartadas; (c) 0.3b con
+  `--edicion`: si el loop gana algo sobre la base editada. Recién con eso se decide
+  cuantizarla. La receta, las Hessianas y G1 se rehacen contra el BF16 editado.
 
 Calibración: el mismo tráfico agéntico del 27B (256 × 4096), vuelto a encuadrar con la
 plantilla de Qwen4, y 16 secuencias apartadas para evaluar:
@@ -319,6 +328,9 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
   `opciones.py` y cargar la PLE FP8 de un checkpoint compressed-tensors (ANALISIS §15.8).
 - [x] Modelo chico fijo y único para los tests (`tests/idiotsavant/datos/q4_chico`,
   `modelo_chico.py`), con las salidas de transformers guardadas (ANALISIS §15.9).
+- [x] Ediciones publicadas de los pesos (`edicion.py`, `--edicion` en las herramientas):
+  los dos formatos, probados sobre el modelo chico con ediciones sintéticas y leídos
+  los dos archivos reales. Con los pesos: 0.7.
 - [x] `sk44_qsa_decode`: emulación entera (`sk44_emu.py`), fuente con contrato 0 en PTX
   y SASS, y el fuente corrido en CPU con un emulador de warp (`test_sk44_emu.py`). En la
   placa falta todo: `test_sk44.py` (bit a bit contra la emulación, 50 lanzamientos
@@ -403,6 +415,27 @@ Borrador DFlash2 de ejemplo (0,79 GB):
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir /datos/q4-dflash2
+```
+
+Ediciones de las bases sin censura (opcional, 0.7; menos de 2 MB cada una):
+
+```bash
+hf download OpenUncensored/Qwen4-35B-A3B-Uncensored edit.safetensors \
+  --local-dir /datos/q4-ediciones/openuncensored
+```
+
+```bash
+hf download yanauto/Qwen4-35B-A3B-Heretic edit_basis.safetensors \
+  --local-dir /datos/q4-ediciones/yanauto
+```
+
+Para 0.7a con la de yanauto alcanzan el índice y dos shards de su checkpoint (5 GB): el
+33 trae la salida de atención de la capa 8 y el 15 sus expertos.
+
+```bash
+hf download yanauto/Qwen4-35B-A3B-Heretic model.safetensors.index.json config.json \
+  model-00015-of-00033.safetensors model-00033-of-00033.safetensors \
+  --local-dir /datos/q4-heretic
 ```
 
 Después: fase 0.2 en adelante. Lo primero que hay que tener es `cresta.tsv`.

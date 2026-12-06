@@ -782,6 +782,7 @@ target y solo si el perfil lo pide.
 | Riesgo | Cómo se detecta | Salida |
 | --- | --- | --- |
 | El residuo no entra en fp16 (BF16 tiene más rango) | G0: máximo absoluto del residuo y de los intermedios | Residuo en BF16/fp32 dentro de los kernels de la HC; las lineales siguen en int8 |
+| La ganancia del loop no aparece ni en BF16: un tercero midió ~0 sobre el Qwen4 original (§15.11) | G0c: NLL con T=1, 2 y 3 sobre las ventanas apartadas (plan 0.3b) | Servir T=1; el resto del trabajo no depende del loop |
 | La ganancia del loop se pierde con W4A8 | G1 en simulación torch | Activaciones fp16 en el core, o reentrenar las compuertas del adaptador sobre la base cuantizada, o servir T=1 |
 | La HC no tolera cuantización | G-HC | Queda en BF16 (cuesta ~0,5 GB por paso en T=1) |
 | El int8 cambia el top-k del indexer | Solapamiento de índices contra BF16 | Indexer en BF16 (64 B/token) |
@@ -1187,3 +1188,67 @@ cuantizado para llama.cpp con precisión mixta e imatrix, tabla PLE en IQ4_NL
 - Una base abliterada que sí entra en la tubería tiene que ser BF16 en safetensors.
   El adaptador del loop se entrenó sobre el Qwen4 original: sobre otra base hay que
   volver a medir si sigue ganando.
+
+### 15.11 Bases sin censura y el loop medido por un tercero
+
+Tres repos publican el Qwen4-35B-A3B con una ablación de direcciones, en BF16 y
+safetensors con la disposición del oficial, Apache-2.0 y sin login. Se leyeron las
+fichas y los archivos chicos; los pesos no se bajaron.
+
+| | `cryptobandit/…-Uncensored` | `OpenUncensored/…-Uncensored` | `yanauto/…-Heretic` |
+| --- | --- | --- | --- |
+| Capas | 19–38 | 8–33 | 8–33 |
+| Qué toca | salida de atención y experto compartido | salida de atención, compartido y los 256 ruteados | salida de atención y los 256 ruteados; compartido intacto |
+| Edición | Heretic, rango 50 | proyección de rango 2, fuerza 1,5 | proyección de rango 3 que conserva la norma de cada columna; atención 1,31–1,60, una fuerza por experto de 0,16 a 3,60 (media 1,47) |
+| Archivo de edición | no | `edit.safetensors` (1,3 MB) | `edit_basis.safetensors` (0,67 MB) y su script |
+| KL que declara | 0,031 en los prompts de la búsqueda; 0,115 en el primer token (85 % de coincidencia) | ninguno | 0,068 de media contra el original sobre WikiText (mediana 0,026, p90 0,157, 89,2 % de coincidencia), los dos en NVFP4 |
+
+- **Entran en la tubería sin otra descarga.** `edicion.py` lee los dos formatos
+  publicados y rehace los pesos desde el BF16 oficial al cargarlos (cuenta en fp32,
+  redondeo a BF16). `--edicion` está en la referencia, el loop, las mediciones, el
+  simulador y el cuantizador. Que dé bit a bit el checkpoint publicado no está
+  comprobado: `edicion.py --oficial --editado` lo compara tensor por tensor (plan 0.7).
+- **La de OpenUncensored se puede aplicar al servir.** Usa la misma base y la misma
+  fuerza en los tres escritores de la capa (mirado en las capas 8, 11, 20 y 33), así
+  que editar los pesos es restarle a la salida de cada bloque su parte en la base,
+  `y' = y − 1,5·B·(Bᵀy)`: dos productos punto de 2048 por bloque (probado en el modelo
+  chico). Queda exacta después de cuantizar y un mismo checkpoint int4 sirve las dos
+  variantes. Su ficha avisa que cuantizar los expertos a 4 bits puede debilitar la
+  edición horneada; no lo midieron.
+- **La de yanauto hay que hornearla antes de GPTQ.** Conservar la norma reescala cada
+  columna de entrada: deja de ser una proyección de la salida.
+- Los dos subespacios se parecen sin ser el mismo: cosenos principales 0,94–0,96 y
+  0,60–0,90 entre la base de rango 3 y la de rango 2 (capas 8, 12, 20, 27 y 33).
+- **Los KL de las fichas no son G1.** G1 se mide contra el BF16 de la misma base. El
+  0,068 de yanauto dice cuánto se aleja la base editada del original en texto común:
+  más del doble del presupuesto de cuantización. Acá se mide con
+  `referencia.py --edicion … --ref` sobre las ventanas apartadas.
+- **Capacidad**, según la medición de yanauto (BF16): MMLU 77,2 % → 71,0 %
+  (OpenUncensored) y 72,0 % (la suya) en 400 preguntas; MMLU-Pro 50,7 → 44,6 / 49,3;
+  C-Eval 78,0 → 73,7 / 76,7; HumanEval 92,1 → 92,1 / 94,5. La ficha de OpenUncensored
+  no ve cambio en MMLU con su muestra. Con 400 preguntas el error estándar es de ~2
+  puntos: indicio, no prueba.
+- Las tres tocan capas del núcleo del loop (12–27), y el adaptador se entrenó sobre el
+  original.
+
+**El loop medido por un tercero.** El repo de yanauto trae
+`benchmarks/exp_w2_04_looped_report.json`: el adaptador de
+`sliderforthewin/Looped-Qwen4-35B-A3B` sobre el Qwen4 original en BF16, con una
+implementación propia (núcleo 12–27, mezcladores en 15, 19, 23 y 27; T=1 igual al modelo
+sin ganchos; el script no se leyó).
+
+| Texto | Tokens | NLL T=1 | T=2 | T=3 |
+| --- | --- | --- | --- | --- |
+| WikiText-2 | 16 368 | 1,9114 | 1,9123 | 1,9147 |
+| Chat con razonamiento | 3 296 | 0,8622 | 0,8684 | 0,8617 |
+| Razonamiento generado por el modelo | 1 499 | 0,0904 | 0,0882 | 0,0879 |
+
+La ganancia de T=3 es −0,003, +0,0005 y +0,002 nats; la ficha del adaptador declara
+0,0075 (0,162 → 0,155). Solo aparece algo, y menos, en el texto que generó el propio
+modelo, y las muestras son chicas. Sobre su variante editada T52 tampoco ganó, y
+MMLU-Pro bajó de 42,9 % a 35,7 % con T=3 (56 preguntas).
+
+Consecuencia: la ganancia del loop en BF16 sobre nuestro tráfico pasa a ser una puerta
+propia (G0c, plan 0.3b) antes de escribir nada más del loop. `sk48` y `sk49` siguen sin
+escribirse. Lo demás (rotación, GPTQ, W4A8, KV int8, kernels, borrador) no depende del
+loop.

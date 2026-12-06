@@ -352,6 +352,10 @@ def test_comparar_con_el_checkpoint_editado(por_capa, tmp_path):
     assert all(f["distintos"] == 0 and f["cambio_max"] > 0 for f in filas)
     filas = edicion.comparar(ed, original, original, {3})
     assert len(filas) == 2 and all(f["distintos"] > 0 for f in filas)
+    (tmp_path / "editado" / "model-3.safetensors").unlink()
+    filas = edicion.comparar(ed, original, referencia.Pesos(tmp_path / "editado"))
+    assert sorted(f["capa"] for f in filas if "falta" in f) == [3, 3]
+    assert sum(1 for f in filas if f.get("distintos") == 0) == 6
 
 
 def test_el_resto_del_cuantizador_sale_editado(por_tensor):

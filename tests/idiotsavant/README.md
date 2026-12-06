@@ -7,7 +7,7 @@ qwen3.8_27b_idiotSavant_sm_86 en 2× RTX 3090. Corren **en la placa**, dentro de
 No levantan vLLM: arman una capa sintética con las formas del modelo (`atencion_sintetica.py`).
 
 | Archivo | Qué prueba | Cambio que valida |
-|---|---|---|
+| --- | --- | --- |
 | `tools/idiotsavant/ptx_recursos.py` | registros, derrame, shared y bloques por SM de cada kernel PTX (sin GPU) | todos |
 | `tools/idiotsavant/ptx_sin_fp.py` | instrucciones de punto flotante de cada entrada en el PTX y en el SASS (y divisiones enteras, que `ptxas` resuelve en punto flotante), contra los contratos `// PTX-FP` y `// SASS-FP` del fuente (sin GPU) | todos |
 | `test_ptx_sin_fp.py` | el auditor ve las flotantes predicadas, en asm en línea y en funciones llamadas, las divisiones enteras y los opcodes flotantes del SASS (sin GPU ni nvcc) | `ptx_sin_fp.py` |
@@ -20,6 +20,7 @@ No levantan vLLM: arman una capa sintética con las formas del modelo (`atencion
 | `tools/idiotsavant/qwen4_looped/modelo_chico.py` | el modelo chico de Qwen4 que usan todos los tests de modelo entero (`datos/q4_chico`, 15 MB): revisa las sumas, compara lo que da transformers con las salidas guardadas (`--salidas`) y dice si esta máquina lo rehace con los mismos bytes (`--rehacer DIR`) | todos los `test_q4_*` |
 | `test_q4_simular.py` | simulación W4A8 sobre la referencia: con todo apagado es la referencia bit a bit, cada interruptor cambia solo las lineales que dice, KV int8, atención entera de `sk44` emulada, Hessianas con y sin las pasadas del loop, línea de comandos completa (sin GPU) | `qwen4_looped/simular_w4a8.py` |
 | `test_q4_cuantizar.py` | tubería de cuantización: el checkpoint se relee y da los pesos medidos, cortar y retomar deja los mismos archivos, `estado` y `ensayo` no escriben, config de salida con el bloque de rotación (sin GPU) | `qwen4_looped/cuantizar_q4.py` |
+| `test_q4_edicion.py` | ediciones publicadas de los pesos (bases sin censura) aplicadas al cargar: los dos formatos contra transformers con los pesos editados a mano, equivalencia con proyectar la salida del bloque, comparación con un checkpoint editado, lo que copia el cuantizador (sin GPU) | `qwen4_looped/edicion.py` |
 | `test_q4_vllm_vs_hf.py` | el modelo de texto de Qwen4 del fork contra `Qwen4MoeForCausalLM` de transformers en CPU, capa por capa, con los kernels sustituidos por torch (necesita el entorno CPU del fork) | `vllm/models/qwen4_exp/` |
 | `test_q4_taps.py` | interfaz EAGLE3 de Qwen4: cada candidato de tap contra la misma cantidad calculada con transformers, ids y orden | `[PN179]`, `tap_hc` |
 | `test_sk40_emu.py`, `test_sk41_emu.py`, `test_sk42_emu.py` | emulaciones de los kernels de la HC contra los módulos de transformers y contra float64 (sin GPU) | `qwen4_looped/sk4{0,1,2}_emu.py` |
