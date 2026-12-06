@@ -286,6 +286,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
             )
+        # [Q4 AR MoE] Con VLLM_Q4_AR_MOE_I8=1 la suma entre placas del MoE sale del
+        # runner y va por SK-24bf (vllm/idiotsavant/ar_q4.py).
+        from vllm import envs as _envs
+
+        self.q4_ar_moe = False
+        if is_moe_layer and _envs.VLLM_Q4_AR_MOE_I8:
+            from vllm.idiotsavant import ar_q4
+
+            self.q4_ar_moe = ar_q4.preparar(self.mlp, vllm_config, prefix)
 
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
@@ -364,6 +373,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             hidden_states, attn_out, injection
         )
         mlp_out = self.mlp(block_input)
+        if self.q4_ar_moe:
+            mlp_out = torch.ops.vllm.idiotsavant_q4_ar_moe(mlp_out)
         return hidden_states, mlp_out, injection
 
 

@@ -66,6 +66,9 @@ def _produccion():
         ("sk42_had_q8.cu", "sk42_had_q8", [], 8, 0),
         # Qwen4-35B-A3B: MoE.
         ("sk43_router.cu", "sk43_router", [], 8, 0),
+        # Qwen4-35B-A3B: suma entre placas de la salida del MoE (ar_q4.py).
+        ("sk24bf_ar_p2p.cu", "sk24bf_ar", ["-DHILOS=256"], 8, 0),
+        ("sk24bf_ar_p2p.cu", "sk24bf_ar_i8", ["-DHILOS=256"], 8, 0),
         ("sk43bf_router.cu", "sk43bf_router", [], 8, 0),
         ("sk23m_silu_had_q8.cu", "sk23m", [], 1, 0),
         ("sk50_gdn_decode.cu", "sk50_gdn_decode", [], 17, 0),
