@@ -18,8 +18,12 @@ las posiciones 0..a-1. La mascara de a+j propone el token de a+j y se compara co
 ``siguiente[a+j-1]``. Eso es lo que el target verificaria solo si la secuencia sigue
 su propio camino greedy entre a+1 y a+K-1 (``tokens[t+1] == siguiente[t]``), asi que
 solo se usan las anclas donde pasa ("exactas"). En un volcado generado por el target
-en greedy son todas las de la parte generada; con texto ajeno quedan pocas, y se
-informa cuantas.
+en greedy son todas las de la parte generada. En uno de texto ajeno con el target
+forzado (los de taps.py) quedan las de los tramos que el target ya predecia bien: son
+menos, se informa cuantas, y el AL sale mas alto que el que se veria sirviendo. Alcanza
+para comparar candidatos, no para citar el numero. ``--mascaras 1`` mide la primera
+posicion en todas las anclas, sin ese sesgo (con capas causales las primeras
+posiciones no dependen de cuantas mascaras siguen).
 
 Por posicion j = 1..K, sobre los bloques medidos:
 
@@ -112,6 +116,14 @@ def leer_ids(ruta, n_taps, ancho, vocab):
                     f"{ancho}] y es {tipo} {forma}"
                 )
     return tokens, siguiente, candidatos
+
+
+def capas_del_volcado(ruta):
+    """Las capas del target que declara el volcado en sus metadatos, o None."""
+    from safetensors import safe_open
+
+    with safe_open(ruta, "pt", device="cpu") as f:
+        return (f.metadata() or {}).get("capas")
 
 
 def leer_tap(ruta, candidato):
@@ -358,6 +370,11 @@ def main(argv=None):
     if not candidatos:
         raise ValueError(f"{rutas[0]} no trae ningun tap.<candidato>")
 
+    print(
+        f"{len(rutas)} volcados de las capas {capas_del_volcado(rutas[0])}; el "
+        f"borrador espera {c['dflash_config']['target_layer_ids']}; K = {K}",
+        flush=True,
+    )
     os.makedirs(a.salida, exist_ok=True)
     filas, pasa = [], False
     for candidato in candidatos:

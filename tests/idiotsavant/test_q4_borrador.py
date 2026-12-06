@@ -374,7 +374,7 @@ def test_la_caminata_salta_aceptados_mas_uno():
 def _volcado(ruta, tokens, siguiente, **taps):
     datos = {"tokens": tokens, "siguiente": siguiente}
     datos.update({f"tap.{k}": v for k, v in taps.items()})
-    save_file(datos, str(ruta))
+    save_file(datos, str(ruta), metadata={"capas": "1,3,5"})
 
 
 @pytest.mark.parametrize(
@@ -457,9 +457,12 @@ def test_el_evaluador_encuentra_el_tap(tmp_path, capsys):
     )
     assert codigo == 0
     lineas = capsys.readouterr().out.splitlines()
-    assert lineas[0].startswith(f"bueno: AL {K + 1:.3f} en 18 pasos")
-    assert lineas[0].endswith("-> PASA (umbral 3)")
-    assert lineas[1].startswith("malo:") and lineas[1].endswith("-> NO PASA (umbral 3)")
+    assert lineas[0] == (
+        "2 volcados de las capas 1,3,5; el borrador espera [1, 3, 5]; K = 3"
+    )
+    assert lineas[1].startswith(f"bueno: AL {K + 1:.3f} en 18 pasos")
+    assert lineas[1].endswith("-> PASA (umbral 3)")
+    assert lineas[2].startswith("malo:") and lineas[2].endswith("-> NO PASA (umbral 3)")
     resumen = (salida / "resumen.tsv").read_text().splitlines()
     assert resumen[0].split("\t")[:4] == [
         "candidato",

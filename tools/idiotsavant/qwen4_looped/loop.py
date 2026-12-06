@@ -137,7 +137,7 @@ def plan(n_capas: int, T: int, ini: int, fin: int, capas_mezclador=()) -> list[P
             agregar(f"e{p}", "entrada", ini, p, (ancla, previo))
         for i in range(ini, fin):
             if p and i in capas_mezclador:
-                agregar(f"m{i:02d}p{p}", "mezclador", i, p, (antes, previo))
+                agregar(f"m{i:02d}p{p}", "mezclador", i, p, (antes, ancla))
             agregar(f"c{i:02d}p{p}", "capa", i, p, (antes,))
     for i in range(fin, n_capas):
         agregar(f"c{i:02d}p{T - 1}", "capa", i, T - 1, (antes,))
