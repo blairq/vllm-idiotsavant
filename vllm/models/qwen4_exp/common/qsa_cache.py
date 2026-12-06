@@ -730,6 +730,34 @@ class _QSAStateCache(nn.Module, AttentionLayerBase):
         return QSAStateBackend
 
 
+def qsa_ring_capacity(
+    compress_ratio: int, num_speculative_tokens: int, block_size: int
+) -> int:
+    """Rows of the raw-key ring: the open group plus the speculative lookahead,
+    in whole groups, and a divisor of the attention block size.
+
+    The smallest whole-group span is used when it divides ``block_size`` (as
+    before). Otherwise it grows a group at a time to the next one that does
+    (``block_size`` is a multiple of ``compress_ratio``, so ``block_size`` itself
+    always qualifies). [qwen4: mtp5 / mtp8] With 4-token groups the span is 12
+    for 5..8 draft tokens and the hybrid block size (16 * ceil(mamba page /
+    16 tokens of attention page)) is 1088 for 4..5, so mtp5 needs 16. Spare rows
+    are harmless: the ring is addressed by ``logical_position % capacity`` (slot
+    mapping and ``qsa_pre_indexer``'s ``STATE_SIZE``) and never reset, so they
+    only keep older keys around.
+    """
+    span = compress_ratio + num_speculative_tokens
+    capacity = compress_ratio * cdiv(span, compress_ratio)
+    while block_size % capacity:
+        capacity += compress_ratio
+        if capacity > block_size:
+            raise ValueError(
+                f"no QSA ring capacity >= {span} in groups of {compress_ratio} "
+                f"divides the attention block size {block_size}"
+            )
+    return capacity
+
+
 class QSAKeyStateCache(_QSAStateCache):
     """Raw BF16 key, optionally followed by exact int64 MRoPE positions."""
 
@@ -766,11 +794,10 @@ class QSAKeyStateCache(_QSAStateCache):
         # the ring divides the attention block size (it joins the LCM that sets
         # the scheduler block size). Anything narrower lets a rejected draft row
         # overwrite a committed key the next step needs to close the group.
-        span = self.compress_ratio + vllm_config.num_speculative_tokens
-        capacity = self.compress_ratio * cdiv(span, self.compress_ratio)
-        assert self.cache_config.block_size % capacity == 0, (
-            f"QSA ring capacity {capacity} must divide the attention block "
-            f"size {self.cache_config.block_size}"
+        capacity = qsa_ring_capacity(
+            self.compress_ratio,
+            vllm_config.num_speculative_tokens,
+            self.cache_config.block_size,
         )
         return CircularBufferSpec(
             block_size=capacity,
@@ -799,6 +826,7 @@ __all__ = [
     "QSACompressedKeyCache",
     "QSAForwardMetadata",
     "QSAKeyStateCache",
+    "qsa_ring_capacity",
     "QSAMetadataBuilder",
     "QSAStateBackend",
     "canonical_qsa_rope_positions",
