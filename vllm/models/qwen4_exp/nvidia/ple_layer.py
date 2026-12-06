@@ -32,11 +32,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader
-from vllm.model_executor.parameter import PerTensorScaleParameter
+from vllm.model_executor.parameter import ModelWeightParameter, PerTensorScaleParameter
 from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import (
+    direct_register_custom_op,
+    get_accelerator_view_from_cpu_tensor,
+)
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
@@ -81,7 +84,15 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
 
 
 class Qwen4ExpPLEFp8EmbeddingMethod(QuantizeMethodBase):
-    """FP8 PLE embedding with one global checkpoint scale."""
+    """FP8 PLE embedding with one global checkpoint scale.
+
+    With ``en_ram`` the table is allocated in pinned host memory and the lookup reads it
+    through a UVA view: it frees the table's share of VRAM for KV and stays capturable
+    in CUDA graphs.
+    """
+
+    def __init__(self, en_ram: bool = False) -> None:
+        self.en_ram = en_ram
 
     def create_weights(
         self,
@@ -95,9 +106,27 @@ class Qwen4ExpPLEFp8EmbeddingMethod(QuantizeMethodBase):
     ) -> None:
         del input_size, output_size, params_dtype
         weight_loader = extra_weight_attrs.get("weight_loader")
-        weight = create_fp8_weight_parameter(
-            sum(output_partition_sizes), input_size_per_partition, weight_loader
-        )
+        if self.en_ram:
+            # The parameter is a CUDA view from the start: the loader writes straight
+            # into host memory and device_loading_context leaves it alone.
+            layer.ple_en_ram = torch.empty(
+                sum(output_partition_sizes),
+                input_size_per_partition,
+                dtype=torch.float8_e4m3fn,
+                device="cpu",
+                pin_memory=True,
+            )
+            weight = ModelWeightParameter(
+                data=get_accelerator_view_from_cpu_tensor(layer.ple_en_ram),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=weight_loader,
+            )
+            weight._vllm_is_uva_offloaded = True
+        else:
+            weight = create_fp8_weight_parameter(
+                sum(output_partition_sizes), input_size_per_partition, weight_loader
+            )
         layer.register_parameter("weight", weight)
 
         weight_scale = create_fp8_scale_parameter(
@@ -126,15 +155,17 @@ def _get_ple_embedding_quant_method(
     quant_config: QuantizationConfig | None,
     prefix: str,
     ple_fp8: bool = False,
+    en_ram: bool = False,
 ) -> QuantizeMethodBase | None:
     """Select global-scale FP8 only for quantized PLE checkpoint shards.
 
     ``ple_fp8`` (text config) marks a checkpoint whose PLE table is FP8 with a global
-    scale while the rest uses another scheme, e.g. compressed-tensors W4.
+    scale while the rest uses another scheme, e.g. compressed-tensors W4. ``en_ram``
+    (``ple_en_ram``, e.g. through ``--hf-overrides``) keeps that table in pinned RAM.
     """
 
     if ple_fp8:
-        return Qwen4ExpPLEFp8EmbeddingMethod()
+        return Qwen4ExpPLEFp8EmbeddingMethod(en_ram)
     if not isinstance(quant_config, Fp8Config):
         return None
     if not quant_config.is_checkpoint_fp8_serialized:
@@ -152,7 +183,7 @@ def _get_ple_embedding_quant_method(
     shard_prefix = f"{prefix}.shard_"
     if any(name.startswith(shard_prefix) for name in ignored_layers):
         return None
-    return Qwen4ExpPLEFp8EmbeddingMethod()
+    return Qwen4ExpPLEFp8EmbeddingMethod(en_ram)
 
 
 class Qwen4ExpNGramEmbedding(nn.Module):
@@ -325,6 +356,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 quant_config,
                 f"{prefix}.ngram_embedding",
                 bool(getattr(config, "ple_fp8", False)),
+                bool(getattr(config, "ple_en_ram", False)),
             ),
         )
         self.register_buffer(

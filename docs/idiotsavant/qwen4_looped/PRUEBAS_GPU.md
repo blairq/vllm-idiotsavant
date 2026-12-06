@@ -334,3 +334,25 @@ Abierto:
   placa).
 - Falta la rotación, A8 y la KL servida (D3).
 
+### Velocidad — 2026-12-06
+
+`tools/idiotsavant/qwen4_looped/velocidad.py`: documento de diseño de un RPG (1.502
+tokens de prompt) con dos pedidos, prosa y el juego en Python; un pedido por vez, 3
+corridas, sin caché de prefijos, greedy, `reasoning_effort=low`. Checkpoint
+`datos/q4-w4` (W4A16 sin rotar, T=1, **sin loop ni DFlash2**), TP=2, bf16, CUDA graphs.
+
+| Tabla PLE | Contexto / lote | Pesos por placa | KV | pp prosa | pp código | tg prosa | tg código |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| En VRAM, sin visión | 16.384 / 1.024 | 19,88 GiB | 91.282 tokens | 5.911 | 5.920 | 131,4 | 130,6 |
+| En RAM fijada (UVA), con visión | 131.072 / 2.048 | 10,49 GiB | 850.959 tokens | 6.341 | 6.284 | 141,1 | 140,0 |
+
+Medianas en tok/s. Las corridas varían menos del 1 %, salvo la primera de código con la
+tabla en RAM (pp 1.673; las otras dos, ~6.290). La tabla PLE en RAM es `ple_en_ram` en
+el `text_config` (`--hf-overrides '{"text_config": {"ple_en_ram": true}}'`): el
+parámetro nace como vista UVA de memoria fijada, así `device_loading_context` no lo
+mueve. Usa 19 GiB de RAM entre los dos procesos.
+
+En código, con 12.000 tokens de tope, el modelo razona entre 3.200 y 12.000 tokens antes
+de escribir; de 6 corridas, una sola cerró el juego, y compila. Con temperatura 0 los
+largos cambian entre corridas (la prosa, de 1.221 a 1.923 tokens): no es determinista.
+
