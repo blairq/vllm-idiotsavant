@@ -177,7 +177,10 @@ Reglas (ANALISIS §11.1), sin excepciones:
   `sk18h_salida` (ANALISIS §11.4). Primero la emulación entera y su error contra la
   atención en float (entra en 1.1); después el fuente.
 - [ ] **4.4 GDN**: kernels propios para 16 cabezas K y 32 V (no se tocan los del 27B),
-  ya con `pn122_cinta` y la parte de norma + Hadamard de SK-25 dentro; PN155.
+  ya con `pn122_cinta` y la parte de norma + Hadamard de SK-25 dentro; PN155. Fuente
+  escrito (`sk50_gdn_decode`, `sk50b_gdn_q8`). Falta: probarlo en la placa, el
+  materializador de la cinta nueva, levantar la guarda `H <= 8` de `gdn_cinta.py`,
+  el enganche con compuerta sigmoide y fijar el estado en fp16 (ANALISIS §15.7).
 - [ ] **4.5 Indexer int8** (clave comprimida), solo si 1.3 dio solapamiento suficiente.
 - [ ] **4.6 lm_head int4** (PN139): es Marlin y no depende de la forma; comprobar que el
   enganche toma el `lm_head` de `qwen4_exp` con N=248320, K=2048 (ANALISIS §15.1).
@@ -322,6 +325,9 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
   (`test_q4_vllm_vs_hf.py`): carga de pesos y recorrido de capas.
 - [x] Kernels de la HC (`sk40`, `sk40b`, `sk41`, `sk42`): fuente, emulación y tests. En
   la placa: `test_sk40.py`, `test_sk41.py`, `test_sk42.py` y los tiempos.
+- [x] Kernels de la GDN (`sk50_gdn_decode`, `sk50b_gdn_q8`): fuente, emulación y tests,
+  con el fuente corrido en CPU contra la emulación. En la placa: `test_sk50.py` (lo
+  primero, que lance) y los tiempos.
 - [x] Kernels del MoE (`sk43_router`, `sk23m`): fuente, emulación y tests. En la placa:
   `test_sk43.py`, `test_sk23m.py`, los tiempos, y habilitar la fusión del experto
   compartido en CUDA (ANALISIS §15.5).

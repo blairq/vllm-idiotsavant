@@ -284,8 +284,8 @@ todas las secuencias). En Qwen4 la KV int8 es una cuestión de **capacidad**, no
 banda: la atención lee como mucho 2051 tokens por capa (4,2 MB en BF16), poco al lado de
 los pesos.
 
-Estado GDN por secuencia: 32 × 128 × 128 × 4 B ≈ 2,1 MB por capa-pasada → 63 MB (T=1),
-88 MB (T=2), 113 MB (T=3).
+Estado GDN por secuencia: 32 × 128 × 128 × 2 B (fp16, lo que exige el fork y lo que lee
+`sk50`) ≈ 1,05 MB por capa-pasada → 31 MB (T=1), 44 MB (T=2), 57 MB (T=3).
 
 ### 8.2 Bytes de pesos por token, lote 1 (*estimado*)
 
@@ -1031,3 +1031,57 @@ pesos reales ni en la placa**: 0.3a, 0.3b y los números de G0 siguen abiertos.
   ya aplicadas arriba: la entrada del loop es 16384 → 128 → 8192 (§11.6); el mezclador
   entra **antes** de las capas 15, 19, 23 y 27 y lleva un `κ` (§4); el máximo de `|gs|`
   es 0,03555 (§4); la tabla PLE pesa 40,96 GB en BF16 y 20 GB en FP8 (§1).
+
+### 15.7 Kernel de la GDN (§11.5; plan 4.4)
+
+Escritos `sk50_gdn_decode` y `sk50b_gdn_q8`, con emulación (`sk50_emu.py`) y tests.
+Compilan, sin derrame, y pasan el auditor con `--estricto`. **No corrieron en la placa:
+ni siquiera está probado que `sk50_gdn_decode` lance** (544 hilos × 96 registros, 43 KB
+de memoria compartida).
+
+| Entrada | PTX arit / cvt / mma | SASS arit / cvt / mma | Registros | Bloques por SM |
+| --- | --- | --- | --- | --- |
+| `sk50_gdn_decode` | 2027 / 296 / 24 | 2401 / 103 / 24 | 96 | 1 |
+| `sk50b_gdn_q8` | 71 / 16 / 0 | 55 / 16 / 0 | 35 | 6 |
+
+- **Qué funde `sk50_gdn_decode`**: la recurrencia sobre el árbol en forma cerrada (el
+  árbol entra solo por coeficientes: no hay ramas que dependan de los datos ni estado
+  por nodo), las filas de la cinta, la actualización del estado con el token 0 y la
+  reproducción de las filas aceptadas del paso anterior, la norma con compuerta y la
+  Hadamard 128 por cabeza. Salida en fp32. Grilla (16, N): un bloque por (cabeza K,
+  pedido), dueño de 2 cabezas V; 17 warps, 24 `mma` de fp16 cada uno.
+- **No es entero**: la GDN es flotante por naturaleza (estado fp16, productos en
+  núcleos tensoriales). El punto flotante está declarado; toda la aritmética fuera del
+  `mma` va con operaciones IEEE de redondeo fijo y funciones propias (exp, softplus,
+  sigmoide, recíproco, raíz inversa), sin instrucciones aproximadas ni división.
+- **El int8 queda en un segundo lanzamiento chico** (`sk50b_gdn_q8`): el máximo por
+  token abarca las 32 cabezas V, que viven en 16 bloques distintos. La convolución
+  causal (`arbol_conv`) tampoco se fundió: su estado vive en la página de mamba de
+  upstream. La capa queda en 5 lanzamientos (Marlin, `arbol_conv`, `sk50`, `sk50b`,
+  Marlin), que es la meta de §11.
+- **La compuerta de salida de Qwen4 es sigmoide, no SiLU** (`output_gate_type:
+  sigmoid` en el config real; el 27B trae `swish`). `had_salidas.py` solo toma el
+  camino de SK-25 cuando la activación es `silu`: para Qwen4 no engancharía. `sk50`
+  ya lleva la sigmoide.
+- **La cinta tiene otro formato que la de `pn122_cinta`**: `[ranuras][8][6208]` uint16
+  con k̃ (fp16), d̃ (fp16) y e (fp32); reproducir es `S ← e·S + d̃·k̃ᵀ`, sin productos
+  contra el estado. El materializador del 27B no la lee: **falta escribir el de
+  Qwen4**.
+- **El estado tiene que ser fp16.** El fork ya lo exige (`gdn_cinta.py`), pero el
+  defecto de vLLM (`mamba_ssm_cache_dtype: auto`) sigue al dtype de la conv; hay que
+  fijarlo al servir. Con 2 B por elemento el estado pesa la mitad de lo que decía §8.
+- **Guarda de forma**: `gdn_cinta.py` solo acepta `H <= 8`; con TP=1 Qwen4 pone 16
+  cabezas K en una placa. Es parte de la integración (no se tocó).
+- Error de la emulación contra transformers (`torch_recurrent_gated_delta_rule` y
+  `Qwen4MoeTextGatedDeltaNet`, geometría real, pesos al azar): 3,6·10⁻⁴ en salida y
+  estado por paso, sin crecer en 300 tokens; 6,9·10⁻⁴ en la capa entera; 1,6·10⁻² ya
+  decuantizado de int8. Árbol contra cada camino corrido como cadena: bit a bit.
+- Los dos fuentes corren en CPU en los tests (`g++` con un emulador de warp por
+  fibras, memoria compartida envenenada y tres órdenes de planificación): estado,
+  cinta, salida, int8 y escalas bit a bit contra la emulación.
+- Sin probar: el redondeo y el orden de suma del `mma` real (la emulación supone una
+  suma exacta redondeada una vez; d̃, estado y salida dependen de eso), la disposición
+  de fragmentos en el hardware, carreras con concurrencia real, y los tiempos. Las
+  tolerancias de `test_sk50.py` no son mediciones de GPU.
+- `ptxas` limita a 96 registros un bloque de 544 hilos e ignora `-maxrregcount`; el
+  kernel entra justo, sin derrame.

@@ -23,6 +23,8 @@ No levantan vLLM: arman una capa sintética con las formas del modelo (`atencion
 | `test_sk40.py`, `test_sk41.py`, `test_sk42.py` | kernels de la HC contra su emulación bit a bit en la placa | `sk40_hc_norma.cu`, `sk40b_hc_norma_at.cu`, `sk41_hc_compuerta.cu`, `sk42_had_q8.cu` |
 | `test_sk43_emu.py`, `test_sk23m_emu.py` | emulaciones del router y de SiLU·mul + Hadamard 512 + int8 del MoE contra los módulos de transformers y el formato de índices que lee Marlin (sin GPU) | `qwen4_looped/sk43_emu.py`, `sk23m_emu.py` |
 | `test_sk43.py`, `test_sk23m.py` | kernels del MoE contra su emulación en la placa | `sk43_router.cu`, `sk23m_silu_had_q8.cu` |
+| `test_sk50_emu.py` | emulación del kernel de la GDN contra `torch_recurrent_gated_delta_rule` y `Qwen4MoeTextGatedDeltaNet` de transformers (cadena, árbol, cinta), y los fuentes `.cu` compilados con g++ con un emulador de warp, bit a bit contra la emulación (sin GPU; necesita g++) | `sk50_gdn_decode.cu`, `sk50b_gdn_q8.cu`, `qwen4_looped/sk50_emu.py` |
+| `test_sk50.py` | contratos PTX y SASS (sin GPU) y kernels de la GDN contra la emulación en la placa | `sk50_gdn_decode.cu`, `sk50b_gdn_q8.cu` |
 | `test_sk44_emu.py` | emulación entera de `sk44_qsa_decode` contra la atención en float, y el fuente `.cu` compilado con g++ con un emulador de warp, bit a bit contra la emulación (sin GPU; necesita g++) | `sk44_qsa_decode.cu`, `qwen4_looped/sk44_emu.py` |
 | `test_sk44.py` | contratos PTX y SASS en 0 (sin GPU) y kernel contra la emulación bit a bit en la placa, con lanzamientos repetidos | `sk44_qsa_decode.cu` |
 | `test_sk30.py` | variantes de SK-30 bit a bit iguales, error contra fp32, tiempos | `SK30_VCG`, `SK30_PING`, `SK30_PHL`, `SK30_NQ`, unroll 1 |
