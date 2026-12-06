@@ -94,11 +94,22 @@ Rangos sobre las capas medidas. Fuente: `lineales.tsv`.
     igual que en el resto de las familias (~5×).
   - En `o_proj` c19 hasta bf16 da 0,63 %: la salida de esa capa se cancela y cualquier
     ruido pesa más. Ahí el 3 % es amplificación de los pesos, no una falla del int8.
-- **La variante por placa** (TP=2: cada placa rota sus 2048 con su escala) **no está
-  medida**: el análisis `extra` sobre las capturas no se pudo correr (ver §5).
-  - H4096 es su cota de ganancia.
-  - "token + H4096 con 2 escalas" (`lineales.tsv`) da 0,87 / 2,89 / 1,34 % en `o_proj` y
-    0,58 / 1,11 / 0,99 % en `out_proj`.
+- **H2048 por placa** (TP=2: cada placa rota sus 2048 con signos y tiene su escala;
+  `estudio_a8.py extra`, `datos/t/estudio_a8/extra.tsv`, corrida de 17 s): **iguala o
+  mejora la cota H4096** en las seis capas.
+
+  | Capa | plan (H por cabeza) | H4096 | H4096, 2 escalas | **H2048 por placa, 2 escalas** | sin H, 2 escalas | bf16 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | `o_proj` c3 | 1,13 % | 0,91 % | 0,87 % | **0,87 %** | 1,93 % | 0,19 % |
+  | `o_proj` c19 | 3,50 % | 2,99 % | 2,89 % | **2,91 %** | 3,02 % | 0,63 % |
+  | `o_proj` c39 | 1,69 % | 1,39 % | 1,34 % | **1,29 %** | 2,83 % | 0,28 % |
+  | `out_proj` c4 | 1,07 % | 0,61 % | 0,58 % | **0,57 %** | 1,70 % | 0,12 % |
+  | `out_proj` c20 | 1,88 % | 1,16 % | 1,11 % | **1,11 %** | 2,51 % | 0,24 % |
+  | `out_proj` c37 | 2,03 % | 1,04 % | 0,99 % | **0,96 %** | 5,59 % | 0,20 % |
+
+  Con H2048 por placa, `o_proj` y `out_proj` quedan en 4,6–4,9× su bf16, como las demás
+  familias (SQNR de la activación 41,7–42,3 dB). Frente al plan, el error baja un 17–24 %
+  en `o_proj` y un 41–53 % en `out_proj`.
 - **Recorte óptimo**: sale r = 1,0 en todo salvo `xn` (r = 0,95, gana ~1 %). No paga.
 - **SmoothQuant α = 0,5**: peor que el plan en todas las filas y a menudo peor que sin
   rotar (`down_proj` 2,5–3,3 % contra 0,6–0,8 %). Además pide GPTQ nuevo. Descartado.
@@ -146,8 +157,22 @@ Capas 3 / 19 / 39.
 Por el criterio que dejé escrito (no adoptar si la ganancia es < 10 %), **la rotación
 paga para K y también para V**.
 
-**Lo que no se midió:** la cresta real de K y V por token-cabeza, que es parte del
-análisis `extra` no corrido. La ganancia medida ya decide la cuestión sin ella.
+**Cresta real por token-cabeza** (`extra.tsv`, ventana 1), p99 sin rotar → con H256:
+
+| Capa | K | V |
+| --- | --- | --- |
+| 3 | 4,45 → 4,00 (máx 5,27 → 4,77) | 6,05 → 3,98 (máx 8,02 → 4,74) |
+| 19 | **9,03** → 3,92 (máx 10,5 → 4,6) | **11,66** → 3,89 (máx 13,7 → 4,4) |
+| 39 | 4,62 → 4,10 (máx 7,30 → 4,68) | 7,92 → 3,95 (máx 9,48 → 4,62) |
+
+Por el criterio (no rotar solo si la cresta es ≤ ~5 **y** la ganancia < 10 %):
+
+- **K en las capas 3 y 39**: cresta ≤ 5, pero el KL de la atención baja 16 % y 34 %.
+  Rotar paga, aunque menos.
+- **K en la capa 19**: cresta 9, paga claramente.
+- **V**: cresta 6–11,7 en las tres capas, y la H la deja en ~3,9. Paga.
+
+La V real tiene más outliers que la K: a la K la contiene `k_norm`; la V no tiene norma.
 
 **`sk44` entero contra el mismo esquema en float** (64 consultas de la segunda mitad,
 mismas filas):
@@ -167,12 +192,39 @@ mismas filas):
     (`wp = (w·svf + 2^10) >> 11`, `sk44_emu.py:133`, `sk44_qsa_decode.cu:338`);
   - con `svf` ≈ 24 el producto queda con ~9 bits y los pesos chicos se van a 0.
 - **Lo separado y lo no separado**: aislada en float, la escala de V explica ~1/9 del
-  exceso de la capa 19 (+0,17 puntos de 1,55). El resto es la pérdida de esa multiplicación más el softmax en Q8
-  y q int8, y no está separado.
+  exceso de la capa 19 (+0,17 puntos de 1,55). El resto, ~1,4 puntos, es la pérdida de
+  la multiplicación `w·svf >> 11` más el softmax en Q8 y q int8, y no está separado.
 - **Causa**: en la capa 19 algún token (sumidero o activación masiva, sin verificar) pone
   el máximo de V de la capa ~10–20× por encima de la V típica de un token-cabeza.
 
-**Arreglo propuesto (sin medir):** subir `VSH` de 11 a 15.
+**`VSH = 15` contra 11, en float** (`extra.tsv`; K exacta, V int8 por token-cabeza; el
+error de P·V con la escala exacta es el piso):
+
+| Capa | VSH = 11 | VSH = 15 | escala exacta | mediana de `svf` 11 → 15 |
+| --- | --- | --- | --- | --- |
+| 3 | 0,551 % | 0,538 % | 0,538 % | 131 → 2099 |
+| 19 | **0,474 %** | 0,283 % | 0,282 % | 24 → 385 |
+| 39 | 0,532 % | 0,516 % | 0,516 % | 121 → 1935 |
+
+**Control.** Las filas con escala exacta coinciden con `K fp32 | V th` de `kv.tsv`
+(5,382 / 2,819 / 5,161e-3), y el aumento por VSH = 11 es del mismo orden que la fila
+`escala svf de sk44` de `kv.tsv`:
+
+- en `kv.tsv` +1,7 / +49 / +2,2 %, medido con K rotada;
+- en `extra.tsv` +2,4 / +68 / +3,1 %, medido con K exacta.
+
+Las cifras absolutas difieren porque esa fila de `kv.tsv` lleva también el error de K.
+La simulación de `svf` es coherente.
+
+**En float, 15 bits cierran la parte de la escala**: queda a 0,5 % del piso en la capa 19
+y a 0 % en las capas 3 y 39. Lo que queda del exceso entero de la capa 19 (1,88 % contra
+0,33 %, ~1,4 puntos) no lo explica el redondeo de la escala en sí.
+
+**Sin medir**: si subir `VSH` también arregla el producto entero `w·svf >> 11`. Es la
+hipótesis principal, porque con `svf` ≈ 24 deja ~9 bits por peso. Probarlo pide
+`sk44_emu` con VSH = 15, un archivo de kernels que no es mío.
+
+**Arreglo propuesto (la parte entera sin medir):** subir `VSH` de 11 a 15.
 
 - Qué cambia, en `sk44_emu.py:47` y `sk44_qsa_decode.cu:85`:
   - `svf` ocupa sus 15 bits, `≤ 32767`, guardado igual en int16;
@@ -222,8 +274,8 @@ tope de G1 aun con K y V rotadas y `svf` arreglado. En ese caso esa capa va en b
 | --- | --- | --- | --- | --- | --- |
 | `qkv_proj`, `indexer`, `in_proj_qkvz`, `moe` (+ router con gate·R) | token + H2048 con signos | 0,25–0,67 % | sí | 1 FWHT 2048 por subcapa (`sk42_had_q8`) | GPTQ con W·R |
 | `down_proj`, `down_proj_comp` | token + H512 | 0,56–0,87 % | sí | dentro de `sk23m` | GPTQ con W·R |
-| `o_proj` | token + **H2048 por placa** (en lugar de H256 por cabeza), 2 escalas | con H4096: 0,87–2,89 % (c19: 4,6× su bf16) | no en c19 y c39 | FWHT 2048 en vez de 8×256, mismo lanzamiento | GPTQ con la rotación nueva |
-| `out_proj` | token + **H2048 por placa** (en lugar de H128 por cabeza), 2 escalas | con H4096: 0,58–1,11 % | casi | ídem | GPTQ con la rotación nueva |
+| `o_proj` | token + **H2048 por placa** (en lugar de H256 por cabeza), 2 escalas | 0,87 / 2,91 / 1,29 % (4,6× su bf16) | no en c19 y c39, por la cancelación de la salida (bf16 ya da 0,63 / 0,28 %) | FWHT 2048 en vez de 8×256, mismo lanzamiento | GPTQ con la rotación nueva |
+| `out_proj` | token + **H2048 por placa** (en lugar de H128 por cabeza), 2 escalas | 0,57 / 1,11 / 0,96 % (4,7–4,9× su bf16) | casi (c20 1,11 %) | ídem | GPTQ con la rotación nueva |
 | HC `xn`, `up` | si G-HC la cuantiza: H8192 (o H2048 por stream) y H256 | 0,2–0,6 % | sí | FWHT 8192 + 256 (`sk42`, `sk41`) | pesos HC rotados |
 | `lm_head` | entrada en bf16, como hoy | 0,18 % | — | — | — |
 | KV QSA | th, K y V rotadas (V sujeta al epílogo) | subcapa 0,55–0,90 % | sí | 0 lanzamientos | no toca pesos |
@@ -259,13 +311,9 @@ tope de G1 aun con K y V rotadas y `svf` arreglado. En ese caso esa capa va en b
      `o_proj`/`out_proj`; no está envuelta en `panel_q4.py` ni anotada en COMO_PROBAR; y
      C2 se quedó sin memoria en la placa.
    - Hay que agregarle esas opciones y su fila antes de correrla.
-2. **`estudio_a8.py extra`**: análisis sobre las capturas ya hechas, sin recalcular capas
-   (~2 min estimados en CPU y `cuda:1`). Da tres cosas:
-   - H2048 por placa con 2 escalas en `o_proj`/`out_proj`;
-   - la cresta real de K y V por token-cabeza;
-   - P·V con `VSH = 15` contra 11, en float.
-
-   Está escrito y no corrido: el permiso se denegó.
+2. **`sk44_emu` con `VSH = 15`**, sobre las mismas 64 consultas de las capas 3, 19 y
+   39: si el exceso entero de la capa 19 baja de 1,88 % hacia 0,33 %. Pide tocar
+   `sk44_emu.py` y `sk44_qsa_decode.cu`, que son de otro trabajo.
 
 ## Anexo: estimación previa sin datos reales
 

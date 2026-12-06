@@ -715,42 +715,48 @@ def extra(panel) -> None:
             err = err_salida(dev, xe, xq, [(slice(None), W)])
             filas.append({"capa": i, "que": f"{fam} {nombre}",
                           "valor": f"sqnr {sqnr(xe, xq):.2f} dB, err salida {err:.3e}"})
-        if lineal:
-            continue
-        att = {w: (q, k, v) for w, q, k, v, _ in cap["att"]}
-        q, k, v = att[EVAL]
-        sgk = torch.from_numpy(E.signos_defecto()).to(torch.int8)
-        for nombre, t in (("K", k), ("V", v)):
-            for rot in (False, True):
-                y = cuant.rotar(t, 256, sgk) if rot else t
-                c = (y.abs().amax(-1) / y.square().mean(-1).sqrt()).flatten()
-                filas.append({"capa": i, "que": f"cresta {nombre}"
-                              f"{' rotada H256' if rot else ''} por token-cabeza",
-                              "valor": f"p50 {c.median():.2f} p99 "
-                                       f"{c.quantile(0.99):.2f} max {c.max():.2f}"})
-        # Escala de V de sk44 hoy (VSH=11) y con 4 bits mas (VSH=15, svf <= 32767).
-        vis = torch.ones(q.shape[2], q.shape[2], dtype=torch.bool).tril()
-        o0 = _atencion(q, k, v, vis)[2]
-        sv_ = (v.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-12)
-        ev = math.ceil(math.log2(float(v.abs().max()) / 127 * E.MARGEN))
-        for vsh in (11, 15):
-            svf = (sv_ * 32767 * 2.0 ** (vsh - 11) / 2.0**ev).round()
-            svf = svf.clamp(0, min(2**vsh, 32767))
-            vq = ((v / sv_).round().clamp(-127, 127) * svf * 2.0**ev
-                  / 32767 / 2.0 ** (vsh - 11))
-            o1 = _atencion(q, k, vq, vis)[2]
-            filas.append({"capa": i, "que": f"P.V con V th y escala svf VSH={vsh}",
-                          "valor": f"err {float((o1 - o0).norm() / o0.norm()):.3e}, "
-                                   f"svf p1/p50 {svf.quantile(0.01):.0f}/"
-                                   f"{svf.median():.0f}"})
-        o1 = _atencion(q, k, (v / sv_).round().clamp(-127, 127) * sv_, vis)[2]
-        filas.append({"capa": i, "que": "P.V con V th, escala exacta",
-                      "valor": f"err {float((o1 - o0).norm() / o0.norm()):.3e}"})
+        if not lineal:
+            filas += _extra_kv(i, cap, E, cuant)
         for f in filas[n0:]:
             ok = "nan" not in f["valor"] and "inf" not in f["valor"]
             panel.anotar(f"{'ok' if ok else 'MAL'} c{i} {f['que']}: {f['valor']}")
         escribir(SALIDA / "extra.tsv", filas)
     panel.prueba = f"terminado: {SALIDA / 'extra.tsv'}"
+
+
+def _extra_kv(i, cap, E, cuant) -> list[dict]:
+    """Cresta real de K y V y la escala de V de sk44 con VSH 11 y 15 (K exacta)."""
+    filas = []
+    att = {w: (q, k, v) for w, q, k, v, _ in cap["att"]}
+    q, k, v = att[EVAL]
+    sgk = torch.from_numpy(E.signos_defecto()).to(torch.int8)
+    for nombre, t in (("K", k), ("V", v)):
+        for rot in (False, True):
+            y = cuant.rotar(t, 256, sgk) if rot else t
+            c = (y.abs().amax(-1) / y.square().mean(-1).sqrt()).flatten()
+            filas.append({"capa": i, "que": f"cresta {nombre}"
+                          f"{' rotada H256' if rot else ''} por token-cabeza",
+                          "valor": f"p50 {c.median():.2f} p99 "
+                                   f"{c.quantile(0.99):.2f} max {c.max():.2f}"})
+    # Escala de V de sk44 hoy (VSH=11) y con 4 bits mas (VSH=15, svf <= 32767).
+    vis = torch.ones(q.shape[2], q.shape[2], dtype=torch.bool).tril()
+    o0 = _atencion(q, k, v, vis)[2]
+    sv_ = (v.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-12)
+    ev = math.ceil(math.log2(float(v.abs().max()) / 127 * E.MARGEN))
+    for vsh in (11, 15):
+        svf = (sv_ * 32767 * 2.0 ** (vsh - 11) / 2.0**ev).round()
+        svf = svf.clamp(0, min(2**vsh, 32767))
+        vq = ((v / sv_).round().clamp(-127, 127) * svf * 2.0**ev
+              / 32767 / 2.0 ** (vsh - 11))
+        o1 = _atencion(q, k, vq, vis)[2]
+        filas.append({"capa": i, "que": f"P.V con V th y escala svf VSH={vsh}",
+                      "valor": f"err {float((o1 - o0).norm() / o0.norm()):.3e}, "
+                               f"svf p1/p50 {svf.quantile(0.01):.0f}/"
+                               f"{svf.median():.0f}"})
+    o1 = _atencion(q, k, (v / sv_).round().clamp(-127, 127) * sv_, vis)[2]
+    filas.append({"capa": i, "que": "P.V con V th, escala exacta",
+                  "valor": f"err {float((o1 - o0).norm() / o0.norm()):.3e}"})
+    return filas
 
 
 def main() -> None:
