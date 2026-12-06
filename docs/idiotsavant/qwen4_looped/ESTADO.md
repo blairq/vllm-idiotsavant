@@ -94,6 +94,27 @@ antes de seguir.
 - **Trabajo local que esta rama no tiene**: si el repo de la máquina trae commits o
   cambios que no están acá, no se mezclan sin avisar: se listan y se pregunta.
 
+## Orden en la máquina
+
+Desde el 2026-12-06 la máquina está en modo desarrollo: el contenedor de producción que
+usaba las dos placas está bajado y no se levanta hasta que lo diga el dueño.
+
+```
+~/proyectos/vllm-IdiotSavant/
+├── vllm-idiotsavant/   el repo, siempre en esta rama
+├── wt/                 worktrees temporales; nunca sueltos al lado del repo
+├── archivo/            bundles y resultados viejos, con fecha
+└── /datos              pesos y salidas, fuera del repo (se fija antes del bloque B)
+```
+
+- **Una sola rama viva**: esta. Una prueba que pida rama propia va en `wt/`, se integra
+  o se descarta el mismo día y se borra con su carpeta. Lo que quede abierto al cerrar
+  la sesión se anota abajo, en "Abierto".
+- **Resultados fuera de git van a `/datos`**, nunca a carpetas ignoradas dentro del
+  árbol. Los números que importan se anotan en "Resultados" de `PRUEBAS_GPU.md`.
+- **Push**: solo de esta rama, de a una y revisando antes estas reglas. El repo es
+  público: no se suben ramas de experimentos ni en bloque.
+
 ## Abierto
 
 - El 0,00134 del 27B es la última medida del dueño y no está anotado cómo se midió.
