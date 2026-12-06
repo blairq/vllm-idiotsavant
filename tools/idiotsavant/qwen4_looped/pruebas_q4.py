@@ -369,6 +369,28 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
     p.prueba = "terminada"
 
 
+def revisar_gemm_juntas(log: pathlib.Path, panel: Panel, datos: pathlib.Path) -> None:
+    """Que cada rango del servidor haya juntado los GEMM de todas sus capas: GDN y QSA
+    segun layer_types del config de q4-w4 (el de q4-w4-mtp tiene el mismo tronco), en
+    los dos rangos de TP de servir_q4.sh, y ningun 'no se juntan'."""
+    tp = 2
+    texto = log.read_text(errors="replace")
+    tipos = json.loads((datos / "q4-w4" / "config.json").read_text())
+    tipos = tipos.get("text_config", tipos)["layer_types"]
+    gdn, qsa = tipos.count("linear_attention"), tipos.count("full_attention")
+    hechas = re.findall(r"\[PLAN 4\.3\] GEMM juntas \(VLLM_Q4_GEMM_JUNTAS=1\): "
+                        r"GDN (\d+) capas, QSA (\d+) capas", texto)
+    fallas = texto.count("[PLAN 4.3] GEMM juntas: no se juntan")
+    ok = (len(hechas) == tp and fallas == 0
+          and all((int(g), int(q)) == (gdn, qsa) for g, q in hechas))
+    panel.anotar(f"llave GEMM   {'ok ' if ok else 'MAL'} VLLM_Q4_GEMM_JUNTAS=1: "
+                 f"{len(hechas)} de {tp} rangos, (GDN, QSA) "
+                 f"{[(int(g), int(q)) for g, q in hechas]} de ({gdn}, {qsa}), "
+                 f"{fallas} sin juntar")
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_GEMM_JUNTAS=1 no llego entero al modelo: ver {log}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", help="base | mtpN | dflash: como se levanta el servidor")
@@ -382,6 +404,9 @@ def main() -> None:
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
     ap.add_argument("--hc-sk", action="store_true",
                     help="servir con VLLM_Q4_HC_SK=1 (HC por SK-40bbf + SK-41bf)")
+    ap.add_argument("--gemm-juntas", action="store_true",
+                    help="servir con VLLM_Q4_GEMM_JUNTAS=1 (in_proj_ba e index_qk "
+                    "dentro del Marlin vecino, PLAN 4.3)")
     a = ap.parse_args()
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
@@ -395,11 +420,16 @@ def main() -> None:
     s = Servidor(a.url, panel)
     proc = None
     modo = a.modo + ("+hc_sk" if a.hc_sk else "")
+    modo += "+gemm_juntas" if a.gemm_juntas else ""
     fila = {"fecha": time.strftime("%F %T"), "modo": modo}
     if a.hc_sk:
         if a.ya_arriba:
             raise SystemExit("--hc-sk levanta el servidor: no va con --ya-arriba")
         os.environ["VLLM_Q4_HC_SK"] = "1"
+    if a.gemm_juntas:
+        if a.ya_arriba:
+            raise SystemExit("--gemm-juntas levanta el servidor: no va con --ya-arriba")
+        os.environ["VLLM_Q4_GEMM_JUNTAS"] = "1"
     try:
         if a.ya_arriba:
             panel.vllm = f"ya arriba en {a.url}"
@@ -416,6 +446,8 @@ def main() -> None:
                              f"{'el servidor' if ok else 'NO'} usa SK-40bbf + SK-41bf")
                 if not ok:
                     raise SystemExit(f"VLLM_Q4_HC_SK=1 no llego al modelo: ver {log}")
+            if a.gemm_juntas:
+                revisar_gemm_juntas(log, panel, datos)
         bateria(s, tk, a, fila)
     finally:
         if proc is not None and not a.dejar_arriba:

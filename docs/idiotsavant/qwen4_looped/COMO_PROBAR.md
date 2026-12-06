@@ -42,6 +42,14 @@ Llaves del servidor: `pruebas_q4.py MODO --hc-sk --fondo` levanta vLLM con
 el registro del servidor que el modelo la tomó (fila `llave HC`; si dice `MAL`, corta).
 La fila de `pruebas.tsv` sale con modo `MODO+hc_sk`. Sin la llave, el camino de siempre.
 
+`pruebas_q4.py MODO --gemm-juntas --fondo` levanta vLLM con `VLLM_Q4_GEMM_JUNTAS=1`
+(in_proj_ba dentro del Marlin de in_proj_qkvz e index_qk_proj dentro del de qkv_proj,
+PLAN 4.3) y comprueba en el registro del servidor que los dos rangos juntaron todas las
+capas (fila `llave GEMM`: GDN y QSA contra `layer_types` del config, ningún "no se
+juntan"; si dice `MAL`, corta). Modo `MODO+gemm_juntas`; se puede sumar a `--hc-sk`.
+La prueba de kernel (segundos, sin modelo) es
+`tests/idiotsavant/test_gemm_juntas_q4.py`.
+
 ## Cómo se sigue
 
 - **`/testspane`** (extensión `testspane` del CLI): una pestaña por prueba (teclas 1 a 9)
