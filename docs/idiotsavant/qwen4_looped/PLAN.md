@@ -46,7 +46,7 @@ Fase 7  publicar                           ┘
 | **G1** | NLL y KL en T=1, 2, 3 con W4A8 simulado | KL(T=1) ≤ 0,03 para seguir. Loop: si retiene ≥ 50 % de la ganancia BF16 se sirve con loop y se elige T; si no, T=1 y se evalúa reentrenar el adaptador |
 | **G-HC** | KL extra al cuantizar la HC | ≤ 0,003 nats: se cuantiza. Si no, queda en BF16 |
 | **G2** | Servido contra simulación | KL servida dentro de +10 % de la simulada y mismo texto greedy en la batería |
-| **G3** | Cada kernel nuevo, en este orden: contrato `PTX-FP` (`ptx_sin_fp.py`), registros y derrame (`ptx_recursos.py`), emulación entera | Sin punto flotante fuera del contrato, sin derrame y bit a bit igual; recién después se mide velocidad |
+| **G3** | Cada kernel nuevo, en este orden: contratos `PTX-FP` y `SASS-FP` (`ptx_sin_fp.py`), registros y derrame (`ptx_recursos.py`), emulación entera | Sin punto flotante fuera del contrato, sin derrame y bit a bit igual; recién después se mide velocidad |
 | **G4** | Taps del borrador: acierto por posición del borrador BF16 sobre la referencia BF16, con cada candidato de tap | Un candidato da un largo aceptado ≥ ~3: ese es el tap. Ninguno: falta la definición; se sigue con MTP hasta tenerla |
 | **G5** | Servido: tok/s con borrador contra sin borrador, mismo T, y que el texto greedy no cambie | ≥ 1,3×: queda. Si no: bloque más corto; si tampoco, sin especulación |
 
@@ -138,9 +138,11 @@ Reglas (ANALISIS §11.1), sin excepciones:
 - **Un kernel, una forma, un fuente.** Dimensiones literales de Qwen4, sin `-D`, sin `#if`
   de variantes y sin condicionales adentro. Se reescribe; no se generaliza ni se toca el
   kernel del 27B. Lo que cambia con el modo lo decide el lanzador eligiendo otro kernel.
-- **El PTX se audita antes que nada.** Cada fuente lleva su contrato `// PTX-FP nombre: 0`
-  (o el máximo por clase si es de frontera) y `ptx_sin_fp.py --estricto` tiene que pasar.
-  Si aparece una instrucción flotante que no estaba pactada, se arregla el fuente
+- **El PTX y el SASS se auditan antes que nada.** Cada fuente lleva sus contratos
+  `// PTX-FP nombre: 0` y `// SASS-FP nombre: 0` (o el máximo por clase si es de
+  frontera) y `ptx_sin_fp.py --estricto` tiene que pasar. Sin `/` ni `%` por un valor que
+  no sea literal: `ptxas` los resuelve en punto flotante aunque el PTX se vea entero. Si
+  aparece una instrucción flotante que no estaba pactada, se arregla el fuente
   (`--detalle` dice la línea) antes de medir nada.
 - Después: `ptx_recursos.py` (registros, derrame 0), test bit a bit contra la emulación
   entera en `tests/idiotsavant/`, y recién ahí la velocidad.
@@ -156,7 +158,7 @@ Reglas (ANALISIS §11.1), sin excepciones:
   índices, 8 Q por KV, 72 filas); prefill decuantizando las páginas que toca; levantar
   la restricción de KV en `qsa.py`; subir `FORMATO` en `kv_formato.py`. Una KV por pasada.
   **`sk44_qsa_decode` es entero de punta a punta** (decidido): `// PTX-FP
-  sk44_qsa_decode: 0`. Softmax entero como `sk18h_batch2`, `P·V` con `mma` entera y
+  sk44_qsa_decode: 0` y `// SASS-FP sk44_qsa_decode: 0`. Softmax entero como `sk18h_batch2`, `P·V` con `mma` entera y
   recíproco entero; nada del softmax fp32 de SK-30 ni del recíproco en double de
   `sk18h_salida` (ANALISIS §11.4). Primero la emulación entera y su error contra la
   atención en float (entra en 1.1); después el fuente.
@@ -277,7 +279,7 @@ del ejemplo lo permite (5.0). Si no, se publica `dflash2_q4.sh` y quien lo quier
 
 Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la placa:
 
-- [x] Auditor de PTX y su test: `tools/idiotsavant/ptx_sin_fp.py`,
+- [x] Auditor de PTX y SASS y su test: `tools/idiotsavant/ptx_sin_fp.py`,
   `tests/idiotsavant/test_ptx_sin_fp.py`.
 - [ ] Referencia torch capa por capa con loop (0.2), verificada contra el modelo de
   transformers y los módulos del plugin en un config chico con pesos al azar.
@@ -312,7 +314,8 @@ git checkout claude/qwen4-looped-sm86
 uv run --no-project --with numpy python tools/idiotsavant/qwen4_looped/verificar_rotacion.py
 ```
 
-Auditoría del PTX de los kernels actuales (dentro de la imagen del fork, sin GPU):
+Auditoría del PTX y del SASS de los kernels actuales (dentro de la imagen del fork, sin
+GPU; necesita `nvcc`, `ptxas` y `cuobjdump` en el PATH):
 
 ```bash
 python3 tools/idiotsavant/ptx_sin_fp.py

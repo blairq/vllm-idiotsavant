@@ -31,8 +31,8 @@ o *por medir*. Nada de este documento se corrió en GPU.
   dispersa entera, HC fundida, PLE en la segunda placa, kernels propios para las formas de
   GDN/SK-30, y el pipeline de cuantización con Hessianas por experto.
 - **Kernels**: especializados para las formas de Qwen4, sin condicionales, y con el PTX
-  auditado para comprobar que no quedó punto flotante donde el diseño es entero (§11.1).
-  El auditor ya está: `tools/idiotsavant/ptx_sin_fp.py`.
+  y el SASS auditados para comprobar que no quedó punto flotante donde el diseño es
+  entero (§11.1). El auditor ya está: `tools/idiotsavant/ptx_sin_fp.py`.
 - **Especulación**: borrador DFlash2. Hay un ejemplo para este target
   (`RadixArk/Qwen4-35B-A3B-Dflash2`) y el fork ya trae el cargador, el especulador y la
   receta para reajustarlo. Falta sacar los taps del target, que Qwen4 no tiene en este
@@ -348,7 +348,7 @@ all-reduce por paso.
 ## 11. Kernels: qué fundir y pasar a PTX
 
 Las reglas de cómo se escriben están en 11.1: especializados, sin condicionales y con el
-PTX auditado para comprobar que no hay punto flotante donde no debe.
+PTX y el SASS auditados para comprobar que no hay punto flotante donde no debe.
 
 Conteo de lanzamientos de decode por subcapa, **leído del código de este árbol, no
 perfilado** (el perfil real sale de la fase 3). "Hoy" es el camino de upstream para Qwen4
@@ -401,34 +401,53 @@ documento.
 - Si Qwen4 necesita lo que hoy hace un kernel del 27B con otra forma, se **reescribe** un
   kernel propio. No se toca ni se parametriza el del 27B.
 
-**El PTX es el artefacto, y se audita.** Los kernels se compilan a PTX antes de cargarlos
-justamente para poder comprobar qué instrucciones quedaron. El compilador mete punto
-flotante donde el fuente parece entero (una división, un cast, una constante, un helper de
-`cuda_fp16.h`), y una sola de esas rompe el diseño entero sin dar ningún error. Mirar el
-fuente no alcanza: hay que mirar el PTX.
+**El PTX es el artefacto, y se audita junto con el SASS.** Los kernels se compilan a PTX
+antes de cargarlos justamente para poder comprobar qué instrucciones quedaron. El punto
+flotante entra en dos lugares, y ninguno da error:
 
-- Cada kernel declara en su fuente cuántas instrucciones flotantes admite:
-  `// PTX-FP sk44_qsa_decode: 0` para un kernel entero, o un máximo por clase para uno de
-  frontera (`aritmetica=24 conversion=16`).
-- `tools/idiotsavant/ptx_sin_fp.py` compila igual que `ptx_lab`, cuenta en el PTX las
-  instrucciones con tipo flotante de cada entrada (aritmética, `cvt`, comparaciones, `mma`
-  con f16/f32, movimientos, y aparte las de f64) y falla si una entrada supera su
+- `nvcc`, al generar el PTX: un cast, una constante, un helper de `cuda_fp16.h`.
+- `ptxas`, al ensamblar: una **división o resto entero por un valor que no es literal**
+  (`div.u32`, `div.u64`, `rem`) sale en el SASS como recíproco flotante (`I2F`,
+  `MUFU.RCP`, `F2I`). En el PTX se ve entera. Comprobado con un kernel de una línea.
+
+Mirar el fuente no alcanza, y mirar solo el PTX tampoco: lo que corre es el SASS.
+
+- Sin `/` ni `%` por un valor que no sea literal. Con las dimensiones literales el
+  compilador los resuelve con desplazamientos o multiplicación entera; lo que dependa de
+  datos lleva el recíproco entero calculado en el host.
+- Cada kernel declara en su fuente cuánto admite, con dos líneas:
+  `// PTX-FP sk44_qsa_decode: 0` y `// SASS-FP sk44_qsa_decode: 0` para un kernel entero,
+  o un máximo por clase para uno de frontera (`aritmetica=24 conversion=16`).
+- `tools/idiotsavant/ptx_sin_fp.py` compila y ensambla igual que `ptx_lab` y cuenta por
+  entrada. En el PTX: instrucciones con tipo flotante (aritmética, `cvt`, comparaciones,
+  `mma` con f16/f32, movimientos, las de f64) y las divisiones enteras. En el SASS
+  (`cuobjdump`): aritmética y comparaciones (`FADD`, `FFMA`, `MUFU`, `FSET`, las `H*` y
+  `D*`), conversiones (`I2F`, `F2I`, `F2F`) y `HMMA`. Falla si una entrada supera un
   contrato. Con `--detalle` dice de qué línea del fuente salió cada una. No necesita GPU.
-- Un kernel nuevo sin contrato no entra (`--estricto`).
+  Las familias del SASS son las de `tests/proto/auditar_fp.py` de `genesis-vllm-patches`.
+- Un kernel nuevo sin los dos contratos no entra (`--estricto`).
 - Esto va **antes** de medir bit a bit o velocidad: es la primera condición de G3.
 
-Estado de los kernels del 27B, medido con ese script (nvcc 13.0.88, mismos flags que
-`ptx_lab`, defines por defecto salvo donde se indica):
+Estado de los kernels del 27B, medido con ese script (nvcc y ptxas 13.0.88, cuobjdump
+13.0.85, mismos flags que `ptx_lab`, defines por defecto salvo donde se indica):
 
 | Resultado | Entradas |
 | --- | --- |
-| 0 instrucciones flotantes | `sk18h_batch2`, `sk18h_decuant`, `sk18h_decuant_tile`, `sk18h_escribir2`, `sk18h_prep2`, `sk18h_union4`, las 6 de `sk18i_*`, `lab_mma_s8`, `lab_mma_s4` |
-| Solo f64, a propósito (recíproco en double documentado en el fuente) | `sk18h_salida`: 26 |
-| `mma` entera y softmax en fp32 (así lo documenta su cabecera) | `sk30_decode` con `-DNQ=2 -DPV8=1 -DPHL=1 -DVCG=1 -DPING=0`: 0 `mma` flotantes, 346 aritméticas |
-| El mismo fuente sin los defines de producción | `sk30_decode`: 32 `mma` en f16 |
+| 0 en el PTX y 0 en el SASS | `sk18h_decuant`, `sk18i_decuant`, `lab_mma_s8`, `lab_mma_s4` |
+| 0 flotantes en el PTX, pero con divisiones enteras que el SASS resuelve en punto flotante (entre paréntesis, divisiones del PTX e instrucciones flotantes del SASS) | `sk18h_batch2` (3, 9), `sk18h_decuant_tile` (4, 12), `sk18h_escribir2` (4, 12), `sk18h_prep2` (5, 12), `sk18h_union4` (2, 6), `sk18i_batch` (4, 12), `sk18i_escribir` (10, 21), `sk18i_lado` (6, 15), `sk18i_prep` (5, 12), `sk18i_salida` (20, 36) |
+| f64 a propósito (recíproco en double documentado en el fuente) | `sk18h_salida`: 26 de f64 en el PTX; 36 aritméticas y 21 conversiones en el SASS |
+| `mma` entera y softmax en fp32 (así lo documenta su cabecera) | `sk30_decode` con `-DNQ=2 -DPV8=1 -DPHL=1 -DVCG=1 -DPING=0`: 0 `mma` flotantes y 346 aritméticas en el PTX; 0 `HMMA`, 387 aritméticas y 155 conversiones en el SASS |
+| El mismo fuente sin los defines de producción | `sk30_decode`: 32 `mma` en f16, que son 32 `HMMA` |
 | Con punto flotante (normas, SiLU, estado GDN, cuantización) | `sk23`, `sk25`, `sk26`, `gdn_arbol`, `pn122_cinta`, `arbol_conv`, `sk24_ar_i8` |
 
-La cuarta fila es el argumento contra los `#if`: el mismo archivo da un kernel con `mma`
+La segunda fila es lo que el PTX solo no deja ver. En `sk18h_batch2` las tres divisiones
+son los índices de la grilla contra parámetros del kernel (`blockIdx.y / (NH * SUB)`,
+`(blockIdx.y / SUB) % NH`, líneas 165 y 167): corren una vez por hilo, fuera del bucle de
+claves. En el resto no revisé línea por línea dónde cae cada una. Es el argumento contra
+los parámetros: con `NH`, `SUB` y el tamaño de bloque literales, esas divisiones
+desaparecen y el contrato puede ser 0 en serio.
+
+La quinta fila es el argumento contra los `#if`: el mismo archivo da un kernel con `mma`
 entera o flotante según cómo se lo compile. Con un fuente por kernel, lo auditado es lo
 que corre.
 
@@ -471,14 +490,15 @@ una son 400–860 lanzamientos, además de un tercio de los bytes.
    fundir puntaje y expansión alrededor del top-k solo si el perfil lo pide.
 5. `sk44_qsa_decode` (PTX nuevo): atención sobre la lista de ≤ 2051 índices con 8 Q por
    KV, en un lanzamiento en vez de split-K + merge. **Entero de punta a punta** (decidido):
-   contrato `// PTX-FP sk44_qsa_decode: 0`.
+   contratos `// PTX-FP sk44_qsa_decode: 0` y `// SASS-FP sk44_qsa_decode: 0`.
    - `Q·K` con `mma` s8 → s32, como SK-18h y SK-30.
    - Softmax entero como `sk18h_batch2`: exponente en base 2 en punto fijo, pesos enteros
      y acumuladores int64. No se usa el softmax en línea de SK-30, que es fp32 (346
      instrucciones flotantes en su PTX, §11.1).
    - `P·V` con `mma` entera. La de SK-30 es f16 → f32: tampoco sirve.
-   - Normalización final con recíproco entero. El recíproco en double de `sk18h_salida`
-     (26 instrucciones f64) no entra en un contrato 0.
+   - Normalización final con recíproco entero **sin dividir en el kernel**: una división
+     entera por la suma de pesos sale en punto flotante en el SASS (§11.1). El recíproco
+     en double de `sk18h_salida` (26 instrucciones f64) tampoco entra en un contrato 0.
    - El softmax entero necesita el máximo exacto antes de pesar. SK-18h lo paga leyendo K
      dos veces, y SK-30 nació para evitarlo a 62 mil tokens. Acá K son ≤ 2051 tokens
      (~0,5 MB por cabeza KV): la segunda lectura cuesta poco. Alternativa también

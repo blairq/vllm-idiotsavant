@@ -73,6 +73,55 @@ def test_cuenta_predicadas_asm_en_linea_y_funciones_llamadas():
     assert r["comparacion"] == 1 and r["tensor"] == 1 and r["movimiento"] == 1
 
 
+SASS = """
+Fatbin elf code:
+================
+arch = sm_86
+
+		Function : entero
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM86"
+        /*0000*/         MOV R1, c[0x0][0x28] ; /* 0x00000a0000017a02 */
+        /*0010*/         IMMA.16832.S8.S8.SAT R4, R8.reuse.ROW, R2.COL, R4 ;
+        /*0020*/         @!P0 IADD3 R0, R0, 0x1, RZ ; /* 0x0000000100008810 */
+        /*0030*/         EXIT ; /* 0x000000000000794d */
+		Function : divide
+        /*0000*/         I2F.U32.RP R0, R5 ; /* 0x0000000500007306 */
+        /*0010*/         MUFU.RCP R0, R0 ; /* 0x0000000000007308 */
+        /*0020*/         @P0 F2I.FTZ.U32.TRUNC.NTZ R3, R0 ; /* 0x000000000003b305 */
+        /*0030*/         HMMA.16816.F32 R8, R4.reuse.ROW, R2.COL, R8 ;
+        /*0040*/         FFMA R2, R3, R4, R2 ; /* 0x0000000403027223 */
+        /*0050*/         IMAD.HI.U32 R2, R3, R5, R2 ; /* 0x0000000503027c27 */
+"""
+
+
+def test_division_entera_del_ptx_se_cuenta_aparte():
+    ptx = PTX.replace("add.s32 %r2, %r1, 1;", "div.u32 %r2, %r1, %r3;")
+    r = ptx_sin_fp.auditar(ptx)["entero"]
+    assert r["division"] == 1 and r["f64"] == 0
+    assert ptx_sin_fp.clase("rem.s64") == "division"
+    assert ptx_sin_fp.clase("div.approx.ftz.f32") == "aritmetica"
+
+
+def test_sass_cuenta_por_funcion_y_no_confunde_enteros():
+    r = ptx_sin_fp.auditar_sass(SASS)
+    assert [r["entero"][c] for c in ptx_sin_fp.CLASES_SASS] == [0, 0, 0]
+    assert [r["divide"][c] for c in ptx_sin_fp.CLASES_SASS] == [2, 2, 1]
+    assert r["divide"]["ops"]["F2I.FTZ.U32.TRUNC.NTZ"] == 1  # con predicado delante
+
+
+def test_contrato_sass_tiene_sus_clases():
+    texto = "// SASS-FP divide: aritmetica=2 conversion=1\n// PTX-FP divide: 0\n"
+    c = ptx_sin_fp.contratos(texto, "SASS-FP", ptx_sin_fp.CLASES_SASS)["divide"]
+    r = ptx_sin_fp.auditar_sass(SASS)["divide"]
+    assert ptx_sin_fp.veredicto(r, c, ptx_sin_fp.CLASES_SASS, True) == (
+        "SUPERA conversion,tensor",
+        True,
+    )
+    assert ptx_sin_fp.veredicto(r, None, ptx_sin_fp.CLASES_SASS, True)[1]
+    assert not ptx_sin_fp.veredicto(r, None, ptx_sin_fp.CLASES_SASS, False)[1]
+    assert "divide" in ptx_sin_fp.contratos(texto)
+
+
 def test_contrato_es_un_maximo_por_clase():
     c = ptx_sin_fp.contratos("// PTX-FP entero: 0\n// PTX-FP mezcla: aritmetica=3\n")
     assert all(n == 0 for n in c["entero"].values())
