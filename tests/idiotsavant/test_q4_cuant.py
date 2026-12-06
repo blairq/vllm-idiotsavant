@@ -372,18 +372,25 @@ def test_experto_sin_tokens():
 
 LINEALES = [
     ("self_attn.q_proj", 2048),
-    ("self_attn.k_proj", 2048),
-    ("self_attn.indexer.index_qk_proj", 2048),
-    ("linear_attn.in_proj_qkv", 2048),
-    ("linear_attn.in_proj_b", 2048),
-    ("mlp.experts.gate_up_proj", 2048),
-    ("mlp.shared_expert.up_proj", 2048),
-    ("mlp.gate", 2048),
     ("self_attn.o_proj", 4096),
     ("linear_attn.out_proj", 4096),
     ("mlp.experts.down_proj", 512),
-    ("mlp.shared_expert.down_proj", 512),
 ]
+LEEN_LA_ENTRADA = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.indexer.index_qk_proj",
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",
+    "linear_attn.in_proj_a",
+    "linear_attn.in_proj_b",
+    "mlp.gate",
+    "mlp.experts.gate_up_proj",
+    "mlp.shared_expert.gate_proj",
+    "mlp.shared_expert.up_proj",
+    "mlp.shared_expert_gate",
+)
 
 
 def test_signos_y_hadamard_del_27b():
@@ -396,16 +403,20 @@ def test_signos_y_hadamard_del_27b():
     Hd = cuant.hadamard(512, dt=F64)
     assert torch.equal(Hd, Hd.T) and set((Hd * 512**0.5).flatten().tolist()) == {-1, 1}
     assert torch.allclose(Hd @ Hd, torch.eye(512, dtype=F64), atol=1e-13)
-    Rt = cuant.matriz_rotacion(2048, 1024, sg, dt=F64)
-    Hb = torch.block_diag(*[cuant.hadamard(1024, dt=F64)] * 2)
+    sg = cuant.signos(512)
+    Rt = cuant.matriz_rotacion(512, 256, sg, dt=F64)
+    Hb = torch.block_diag(*[cuant.hadamard(256, dt=F64)] * 2)
     assert torch.equal(Rt, sg.to(F64)[:, None] * Hb)
-    x = torch.randn(7, 2048, dtype=F64, generator=_gen(12))
-    assert torch.allclose(cuant.rotar(x, 1024, sg), x @ Rt, atol=1e-13)
-    assert torch.allclose(cuant.desrotar(x, 1024, sg), x @ Rt.T, atol=1e-13)
+    assert torch.allclose(Rt @ Rt.T, torch.eye(512, dtype=F64), atol=1e-13)
+    x = torch.randn(40, 512, dtype=F64, generator=_gen(12))
+    assert torch.allclose(cuant.rotar(x, 256, sg), x @ Rt, atol=1e-13)
+    assert torch.allclose(cuant.desrotar(x, 256, sg), x @ Rt.T, atol=1e-13)
+    H = x.T @ x
+    assert torch.allclose(cuant.rotar_hessiana(H, 256, sg), Rt.T @ H @ Rt, atol=1e-11)
 
 
 def test_que_rotacion_lleva_cada_lineal():
-    for nombre in ("self_attn.q_proj", "mlp.experts.gate_up_proj", "mlp.gate"):
+    for nombre in LEEN_LA_ENTRADA:
         bloque, sg = cuant.rotacion_de(nombre)
         assert bloque == 2048 and torch.equal(sg, cuant.signos(2048))
     assert cuant.rotacion_de("self_attn.o_proj") == (256, None)
@@ -433,8 +444,6 @@ def test_rotacion_exacta(nombre, ancho):
     H = x.T @ x
     Hr = cuant.rotar_hessiana(H, bloque, sg)
     assert (Hr - xr.T @ xr).norm() / Hr.norm() < 1e-13
-    Rt = cuant.matriz_rotacion(ancho, bloque, sg, dt=F64)
-    assert (Hr - Rt.T @ H @ Rt).norm() / Hr.norm() < 1e-13
 
 
 def test_gptq_en_la_base_rotada():
@@ -452,9 +461,7 @@ def test_gptq_en_la_base_rotada():
     assert rotado < 0.9 * cuant.error_salida(Wr, cuant.decuant(*cuant.rtn(Wr)), Hr)
 
 
-@pytest.mark.parametrize(
-    "nombre,ancho", [LINEALES[1], LINEALES[8], LINEALES[9], LINEALES[10]]
-)
+@pytest.mark.parametrize("nombre,ancho", LINEALES)
 def test_rotar_baja_la_cresta_y_el_error_int8(nombre, ancho):
     """Con unos pocos canales enormes el int8 por token aplasta a los demas. Rotada,
     la entrada tiene cresta de ruido y la salida de la lineal pierde 5 veces menos."""

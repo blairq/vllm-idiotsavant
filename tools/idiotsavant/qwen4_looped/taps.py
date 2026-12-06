@@ -67,7 +67,7 @@ class Taps(referencia.Observador):
             self.abiertos[candidato, capa] = (tmp, mm)
 
             def gancho(_m, _args, sal, mm=mm):
-                y = sal[1][..., :64] if isinstance(sal, tuple) else sal
+                y = sal[0] if isinstance(sal, tuple) else sal
                 mm[self.tramo[0] : self.tramo[1]] = a_fp16(y)
 
             self.asas.append(getattr(modulo, sub).register_forward_hook(gancho))
