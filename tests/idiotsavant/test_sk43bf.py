@@ -8,7 +8,7 @@ Que garantiza
   y compuerta, con exp_det / rec_det), sorted_ids, expert_ids y npp. Con 1, 9 y 36
   filas y bloque de Marlin 8 (entrada bf16) y 16 (entrada int8).
 * El paso de fase con contadores atomicos con bloques de verdad en paralelo (36
-  filas = 1188 bloques): 50 lanzamientos seguidos dan lo mismo y dejan los
+  filas = 33 x 9 bloques): 50 lanzamientos seguidos dan lo mismo y dejan los
   contadores en cero.
 * Los indices son los de ``moe_align_block_size`` de vLLM (el op real, con 257
   expertos): mismo npp, mismo experto por bloque y las mismas filas por experto.
@@ -16,6 +16,7 @@ Que garantiza
   expertos salvo casi-empates del logit bf16, y los pesos cerca.
 * Empates al indice menor; una fila de ceros elige 0..7 con peso 1/8.
 * ptxas no derrama registros.
+* ``test_tiempo_por_fase`` imprime cuanto cuesta cada fase (-DFASES=1, 2, 3).
 
     pytest -q tests/idiotsavant/test_sk43bf.py        # en la placa, con nvcc en el PATH
 """
@@ -80,8 +81,8 @@ def lanzar(x, w, lb=3, veces=1):
         orden = torch.full((emu.CAP_ORDEN,), CENTINELA, dtype=torch.int32, device=DEV)
         eid = torch.full((emu.CAP_EID,), CENTINELA, dtype=torch.int32, device=DEV)
         npp = torch.full((1,), CENTINELA, dtype=torch.int32, device=DEV)
-        args = [xt, emu.ANCHO, wt, lg, cuenta, ids, pesos, orden, eid, npp, lb]
-        _kernel().lanzar((33, m), args, sync=True)
+        args = [xt, emu.ANCHO, wt, lg, cuenta, ids, pesos, orden, eid, npp, lb, m]
+        _kernel().lanzar((33, (m + 3) // 4), args, sync=True)
         n = int(npp.item())
         salidas.append(
             dict(
@@ -228,6 +229,59 @@ def test_cerca_del_camino_del_fork():
     )
     assert casi_empates <= total // 20
     assert peor < 2e-2
+
+
+def _us(f, reps=20):
+    """Tiempo de placa por llamada (us), reps llamadas en un grafo CUDA."""
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(3):
+            f()
+    torch.cuda.current_stream().wait_stream(s)
+    grafo = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(grafo):
+        for _ in range(reps):
+            f()
+    grafo.replay()
+    a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    a.record()
+    for _ in range(5):
+        grafo.replay()
+    b.record()
+    torch.cuda.synchronize()
+    return a.elapsed_time(b) * 1e3 / (5 * reps)
+
+
+def test_tiempo_por_fase():
+    """Cuanto cuesta cada fase: el kernel compilado con -DFASES=1, 2 y 3 (completo)."""
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    ks = {
+        f: Kernel("sk43bf_router.cu", "sk43bf_router", [f"-DFASES={f}"], warps=8)
+        for f in (1, 2, 3)
+    }
+    lg = torch.zeros(emu.FILAS_MAX * emu.ANCHO_LG, dtype=torch.int32, device=DEV)
+    cuenta = torch.zeros(emu.FILAS_MAX + 1, dtype=torch.int32, device=DEV)
+    print()
+    for m in (1, 9, 36):
+        x, w = _datos(m, m)
+        xt, wt = _t(x), _t(w)
+        ids = torch.empty((m, 9), dtype=torch.int32, device=DEV)
+        pesos = torch.empty((m, 9), dtype=torch.float32, device=DEV)
+        orden = torch.empty(emu.CAP_ORDEN, dtype=torch.int32, device=DEV)
+        eid = torch.empty(emu.CAP_EID, dtype=torch.int32, device=DEV)
+        npp = torch.empty(1, dtype=torch.int32, device=DEV)
+        args = [xt, emu.ANCHO, wt, lg, cuenta, ids, pesos, orden, eid, npp, 3, m]
+        g = (m + 3) // 4
+        t = {
+            f: _us(lambda k=k, g=g, a=args: k.lanzar((33, g), a)) for f, k in ks.items()
+        }
+        print(
+            f"M {m:2d}: fase 1 {t[1]:5.1f} us, hasta 2 {t[2]:5.1f}, "
+            f"completo {t[3]:5.1f}"
+        )
+    assert not cuenta.any()
 
 
 def test_sin_derrame():
