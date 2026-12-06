@@ -11,7 +11,9 @@ Lee el sidecar mlx/default_tT/loop_adapter_mlx.safetensors (+ .json) del repo. T
 compuertas de cada pasada ya plegadas para ESE T: T=2 y T=3 son archivos distintos y
 --pasadas solo puede confirmar el del sidecar (o valer 1: sin adaptador, que es la
 corrida de referencia.py). Las LoRA del checkpoint publicado tienen B = 0 y el sidecar
-no las trae; un sidecar con otras claves se rechaza.
+no las trae; un sidecar con otras claves, con LoopCD (omega != 0) o sin
+delta_rms_match se rechaza. Los pesos de las normas del sidecar vienen centrados en
+cero y se usan como 1 + w (ver `Adaptador._escala`).
 
     python3 tools/idiotsavant/qwen4_looped/loop.py --modelo /datos/q4-bf16 \
         --ple /datos/q4-fp8 --adaptador /datos/loop/mlx/default_t3 \
@@ -199,8 +201,10 @@ class Adaptador:
         return self._t(clave, (self.hc, self.hidden))
 
     def _escala(self, clave: str) -> torch.Tensor:
-        """Peso de una norma. El sidecar lo guarda centrado en cero (la escala es
-        1 + w, como las normas de Qwen4); uno centrado en uno se usa tal cual."""
+        """Peso de una norma. El sidecar publicado lo guarda centrado en cero (media
+        ~0, desvio ~2e-4): la escala es 1 + w, como en las normas de Qwen4, y asi
+        `ns rms(a)` es el estado anterior llevado al rms del ancla. El .json no lo
+        dice; uno centrado en uno se usa tal cual."""
         w = self._canal(clave)
         delta = bool(abs(float(w.mean())) < 0.35 and float(w.max()) < 0.75)
         self.norma_delta[clave] = delta

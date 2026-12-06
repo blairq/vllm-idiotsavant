@@ -32,7 +32,7 @@
 //   (logit como entero con el orden de fp32, con +0 = -0) << 8 | (255 - experto); rango = cuantas
 //   claves son mayores (256 comparaciones u64 contra shared); los de rango < 8 se anotan en su slot.
 //   La decision usa solo los logits: exp() no entra, y los empates van al indice menor.
-//   Pesos, en el warp 0: e_k = exp(l_k - l_0), suma en arbol de los 8, w_k = e_k / suma. Es el softmax
+//   Pesos, en los hilos 0-7: e_k = exp(l_k - l_0), suma en arbol de los 8, w_k = e_k / suma. Es el softmax
 //   de 256 renormalizado sobre los 8 (el denominador de 256 se cancela). Compuerta: 1 / (1 + exp(-z)).
 //   Escribe topk_ids y topk_w de la fila, y con el mismo patron (cuenta[36]) el ultimo de estos
 //   bloques pasa a la fase 3.
@@ -42,13 +42,17 @@
 //      de cada hilo, cuantos pares anteriores van al mismo experto (su lugar dentro del experto)
 //   c. inicio del experto = suma de los rellenos de los expertos menores (256 sumas con mascara)
 //   d. sorted e expert_ids se arman en shared (relleno, barrera, dispersion con posicion de descarte
-//      para lo invalido) y se copian: cada elemento global se escribe una vez
+//      para lo invalido) y se copian. Dos hilos escriben una misma posicion solo si es un descarte o
+//      si escriben el mismo valor (los recortes con min y los bloques del compartido)
 //   El compartido es el experto 256: M filas (fila*9 + 8) despues de todos los ruteados.
 //
 // El lanzador: 1 <= M <= 36; cuenta [37] int32 en CERO antes del primer lanzamiento (el kernel la
 // deja en cero); lg [36*264] uint32 de trabajo; x y w alineados a 16 bytes. Con M > 36 es otro kernel.
 // NaN en x o w: los expertos siguen saliendo distintos y los indices validos (la clave lleva el
 // indice); los pesos salen NaN. No se pone en 0 como hace topk_softmax de vLLM.
+//
+// Estado: compila, ensambla para sm_86 y pasa la auditoria. El fuente, corrido en CPU con un hilo
+// por hilo del bloque, da lo mismo que la emulacion. NO corrio en GPU: tests/idiotsavant/test_sk43.py.
 //
 // Punto flotante pactado (medido con tools/idiotsavant/ptx_sin_fp.py; f64 = 0):
 //   PTX  aritmetica  87 = GEMV 76 (8 mul.rn + 56 fma.rn + 7 add.rn del arbol + 5 add.rn del warp)

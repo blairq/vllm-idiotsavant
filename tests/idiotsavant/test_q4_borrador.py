@@ -10,7 +10,8 @@ Que garantizan:
 * evaluar_taps rechaza un volcado fuera de contrato y, con un volcado armado para que
   un candidato sea el tap, le da el largo aceptado maximo a ese y no al otro.
 * borrador_config modela lo que transformers le hace al config y encuentra el tensor
-  que falta, el que sobra, la forma distinta y la clave que el fork no lee.
+  que falta, el que sobra, la forma distinta y la clave que el fork no lee; el tap de
+  un target con hiperconexion le sale igual que a ``opciones.tap_hc`` del fork.
 
 Las pruebas ``real`` usan el checkpoint de ejemplo (no esta en el repo) y se saltean
 si no esta. El cruce con el DFlash2 en torch del 27B se corre solo si se pide:
@@ -25,12 +26,14 @@ import json
 import os
 import pathlib
 import sys
+import types
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
-_DIR = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"
+_REPO = pathlib.Path(__file__).resolve().parents[2]
+_DIR = _REPO / "tools/idiotsavant/qwen4_looped"
 CKPT = pathlib.Path(
     os.environ.get(
         "Q4_BORRADOR_CKPT", "/tmp/claude-0/s/377669440716/scratchpad/w_borrador/ckpt"
@@ -47,6 +50,20 @@ def _herramienta(nombre):
     modulo = importlib.util.module_from_spec(spec)
     sys.modules[nombre] = modulo
     spec.loader.exec_module(modulo)
+    return modulo
+
+
+def _suelto(nombre, ruta):
+    """Un modulo que solo define, cargado desde su ruta sin escribir a su lado."""
+    spec = importlib.util.spec_from_file_location(nombre, ruta)
+    modulo = importlib.util.module_from_spec(spec)
+    sys.modules[nombre] = modulo
+    antes = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(modulo)
+    finally:
+        sys.dont_write_bytecode = antes
     return modulo
 
 
@@ -616,6 +633,39 @@ def test_otro_bloque_solo_es_un_error_si_alguna_capa_no_es_causal():
 
 
 @pytest.mark.parametrize(
+    ("arriba", "abajo", "eagle", "tap"),
+    [
+        (None, None, None, "media"),
+        ("stream2", None, None, "stream2"),
+        (None, "bloque", None, "bloque"),
+        (None, None, "entrada", "entrada"),
+        ("stream1", "bloque", "entrada", "stream1"),
+        (None, "mezclador", "entrada", "mezclador"),
+    ],
+)
+def test_el_tap_del_target_sale_como_en_el_fork(arriba, abajo, eagle, tap):
+    """``opciones.py`` del fork solo define: se carga suelto, sin instalar vLLM."""
+    opciones = _suelto("q4_opciones", _REPO / "vllm/idiotsavant/opciones.py")
+    c = _config(eagle_config={})
+    partes = ((c, arriba), (c["dflash_config"], abajo), (c["eagle_config"], eagle))
+    for donde, valor in partes:
+        if valor is not None:
+            donde["tap_hc"] = valor
+    assert borrador_config.TAPS_HC == opciones.TAPS_HC
+    assert opciones.tap_hc(types.SimpleNamespace(**c)) == tap
+    assert borrador_config.tap_del_target(c)[0] == tap
+    lineas, errores = borrador_config.revisar(c, _cabecera(c))
+    assert errores == []
+    assert any(f'se lee el tap "{tap}"' in x for x in lineas)
+
+
+def test_un_tap_que_el_fork_no_conoce_es_un_error():
+    c = _config(tap_hc="stream4")
+    _, errores = borrador_config.revisar(c, _cabecera(c))
+    assert any('tap_hc="stream4": opciones.tap_hc solo acepta' in e for e in errores)
+
+
+@pytest.mark.parametrize(
     "cambio",
     [
         {},
@@ -751,22 +801,9 @@ def test_real_el_bloque_es_finito_causal_y_no_lee_fuera_de_la_ventana(ejemplo):
 # --------------------- cruce con dflash2_torch.py del 27B ---------------------
 
 
-def _del_dueno():
-    """dflash2_torch.py cargado desde su ruta, sin tocar sys.path ni escribir alli."""
-    spec = importlib.util.spec_from_file_location("dflash2_torch_27b", DUENO)
-    modulo = importlib.util.module_from_spec(spec)
-    antes = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(modulo)
-    finally:
-        sys.dont_write_bytecode = antes
-    return modulo
-
-
 def _cruzar(carpeta, n, anclas, T, tol):
     """El oculto y los logits de las dos implementaciones con los mismos pesos."""
-    dueno = _del_dueno()
+    dueno = _suelto("dflash2_torch_27b", DUENO)
     m, c, _ = borrador_ref.cargar_borrador(carpeta, dtype=torch.float32, device="cpu")
     o, _, _ = dueno.cargar_borrador(carpeta, dtype=torch.float32, device="cpu")
     g = torch.Generator().manual_seed(11)

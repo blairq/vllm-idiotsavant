@@ -8,7 +8,8 @@ con el cargador del fork, modelado leyendo su codigo:
 * cada clave que se lee, con su valor y de donde sale;
 * las claves necesarias que faltan y las presentes que el fork ignora;
 * los tensores que el modelo arma con ese config contra los del archivo;
-* las capas del target que el runner pide (``target_layer_ids + 1``).
+* las capas del target que el runner pide (``target_layer_ids + 1``) y, si el target
+  tiene hiperconexion, cual de sus senales se lee en cada una (``tap_hc``).
 
 Por que mirar antes de cargar: la carga del borrador en el fork no es estricta.
 ``DFlashQwen3ForCausalLM.load_weights`` no devuelve los nombres que cargo y
@@ -101,6 +102,11 @@ _MODELO2 = "qwen3_dflash2.py DFlash2Qwen3Model"
 _LM2 = "qwen3_dflash2.py DFlash2Qwen3ForCausalLM"
 _TF = "transformers Qwen3Config"
 _DCOCO = "idiotsavant/dcoco.py config_de (PN178)"
+_TAP = "idiotsavant/opciones.py tap_hc (PN179)"
+
+# Los candidatos de tap de un target con hiperconexion (opciones.py TAPS_HC).
+TAPS_HC = ("media", "stream0", "stream1", "stream2", "stream3")
+TAPS_HC += ("entrada", "bloque", "mezclador")
 
 # (clave, defecto del fork o _SIN si la lee sin defecto, quien la lee)
 ARRIBA = [
@@ -136,6 +142,7 @@ ARRIBA = [
     ("residual_rotation", None, "idiotsavant/opciones.py rotacion (PN149)"),
     ("genesis_rotacion", None, "idiotsavant/opciones.py rotacion (PN149)"),
     ("quantization_config", None, "models/utils.py get_draft_quant_config"),
+    ("tap_hc", None, _TAP),
 ]
 # Las consume transformers antes de que el fork vea el config.
 DE_TRANSFORMERS = [
@@ -168,6 +175,7 @@ ABAJO = [
     ("dcoco_candidate_topk", "selector_top_k", _DCOCO),
     ("dcoco_escala_arbol", None, _DCOCO),
     ("dcoco_estado", "pares", "idiotsavant/dcoco.py crear (PN178)"),
+    ("tap_hc", "eagle_config.tap_hc", _TAP),
 ]
 SOLO_DFLASH2 = (
     "conv_kernel_size",
@@ -334,6 +342,15 @@ def id_mascara(cfg):
         if cfg.get(clave) is not None:
             return cfg[clave], clave
     return None, None
+
+
+def tap_del_target(cfg):
+    """tap_hc del fork: (candidato, clave de la que sale). Sin clave vale el primero."""
+    for bloque in (None, "dflash_config", "eagle_config"):
+        c = cfg if bloque is None else cfg.get(bloque)
+        if isinstance(c, dict) and c.get("tap_hc") is not None:
+            return c["tap_hc"], f"{bloque}.tap_hc" if bloque else "tap_hc"
+    return TAPS_HC[0], "defecto del fork: ningun tap_hc en el config"
 
 
 def entrada_fc(cfg):
@@ -584,6 +601,9 @@ def revisar(crudo, cabecera=None, n_espec=None, capas_target=None, oculto_target
         error("conv_group_size no divide a hidden_size")
     if "dcoco_emb_dim" in dc and dc.get("dcoco_estado", "pares") != "pares":
         error('dcoco_estado distinto de "pares": solo se sirve con "dcoco": false')
+    tap, de_tap = tap_del_target(cfg)
+    if tap not in TAPS_HC:
+        error(f"{de_tap}={json.dumps(tap)}: opciones.tap_hc solo acepta {TAPS_HC}")
     for nombre, valor in ignoradas(crudo):
         neutro, que = SOLO_SGLANG.get(nombre, (valor, ""))
         if valor != neutro:
@@ -647,6 +667,10 @@ def revisar(crudo, cabecera=None, n_espec=None, capas_target=None, oculto_target
     )
     if usa_aux(cfg):
         lineas.append(f"  fc espera {entrada_fc(cfg)} de entrada")
+    lineas.append(
+        f"  de un target con hiperconexion (Qwen4) se lee el tap {json.dumps(tap)}"
+        f"  <- {de_tap}"
+    )
     lineas.append(
         "  el target tiene que implementar la interfaz EAGLE3 "
         "(set_aux_hidden_state_layers); si no, el runner corta con "

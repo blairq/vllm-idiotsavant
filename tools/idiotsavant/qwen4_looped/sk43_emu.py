@@ -52,6 +52,7 @@ LOG2E = np.uint32(0x3FB8AA3B).view(np.float32)
 UNO = np.float32(1)
 MIN_NORMAL = np.float32(2.0**-126)
 # Cota del desacuerdo kernel-emulacion en topk_w (pesos <= 1): ex2 y rcp aproximadas.
+# Estimada, no medida en GPU: el fuente corrido en CPU (otra libm) queda a 6e-8.
 TOL_PESO = 2e-6
 
 

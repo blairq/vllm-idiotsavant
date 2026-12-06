@@ -134,7 +134,8 @@ def test_empates_y_fila_de_ceros():
     comparar(sal, emu.sk43_router(x, w))
     assert (sal["topk_ids"][:4, :3] == [5, 17, 200]).all()
     assert sal["topk_ids"][4].tolist() == [0, 1, 2, 3, 4, 5, 6, 7, 256]
-    assert sal["topk_w"][4].tolist() == [0.125] * 8 + [0.5]
+    uniforme = np.array([0.125] * 8 + [0.5], dtype=np.float32)
+    assert np.abs(sal["topk_w"][4] - uniforme).max() <= emu.TOL_PESO
 
 
 def test_lanzamientos_repetidos():

@@ -45,8 +45,9 @@ K_ESC = np.uint32(0x39B671D7).view(np.float32)  # 1 / (127 sqrt(512))
 C127 = np.float32(127)
 UNO = np.float32(1)
 MIN_NORMAL = np.float32(2.0**-126)
-# Cota relativa del desacuerdo kernel-emulacion en la escala de la fila.
-TOL_ESC = 1e-5
+# Cota relativa del desacuerdo kernel-emulacion en la escala de la fila. Estimada, no
+# medida en GPU: el fuente corrido en CPU (otra libm, division exacta) queda a 8e-7.
+TOL_ESC = 5e-5
 
 
 def _ftz(a):

@@ -34,8 +34,9 @@ Que cambia contra dflash2_torch.py (27B: no causal, 9 queries, oculto 5120)
    dflash2_torch los recalcula en cada llamada, que es lo que hace falta al entrenar.
 4. La atencion agrupa las queries por cabeza KV en vez de repetir K y V con
    ``repeat_interleave``: misma cuenta, 8 veces menos memoria con contexto de 2048.
-5. ``input_embedding_scale`` de ``dflash_config`` (lo lee el fork, dflash2_torch no).
-   Falta en el ejemplo y en el 27B: vale 1.
+5. ``input_embedding_scale`` de ``dflash_config``: lo lee el fork
+   (qwen3_dflash2.py:255) y no dflash2_torch ni el dflash.py de SGLang. Falta en el
+   ejemplo: vale 1.
 6. ``ids_lm_head`` e ``ids_embed``: filas del target de un vocabulario recortado con
    sus ids globales (como PN159). Los codigos del selector se indexan siempre por id
    global.
@@ -54,7 +55,13 @@ Donde difieren el fork, SGLang y dflash2_torch
   fork daria otra cuenta sin avisar: ``validar_config`` lo rechaza.
 * RoPE: el fork lee ``is_neox_style`` y ``rope_parameters`` (qwen3_dflash.py:215 y
   307); SGLang, ``rope_is_neox_style`` y despues ``is_neox_style`` (dflash.py:443). El
-  fork guarda cos y sin en el dtype del modelo; aca se calculan en fp32.
+  fork guarda cos y sin en el dtype del modelo, en una tabla de
+  ``max_position_embeddings`` filas (qwen3_dflash.py:312; 2**20 en el ejemplo); aca
+  se calculan al vuelo en fp32.
+* Sesgo de sumidero: el fork lee ``dflash_config.attention_sink_bias`` y, si falta,
+  ``add_swa_attention_sink_bias`` de arriba (qwen3_dflash.py:293); SGLang, el de
+  ``dflash_config`` y, solo para Nemotron, ``attention_sink_bias`` de arriba
+  (dflash.py:474 y 491). El ejemplo trae false en los dos y aca no se implementa.
 * Ventana: en el fork una capa causal con ventana W ve las claves a distancia < W,
   o sea W contando la propia (flash_attn.py:862, triton_unified_attention.py:584);
   dflash2_torch hace lo mismo. En SGLang el valor sale de

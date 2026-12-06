@@ -257,7 +257,6 @@ class Cresta(referencia.Observador):
             }
         )
         referencia.escribir_tsv(self.ruta(paso), COLUMNAS, filas)
-        self.ac, self.asas = {}, []
 
 
 def juntar(obs: Cresta, pasos) -> list[dict]:

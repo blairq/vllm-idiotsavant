@@ -56,6 +56,9 @@ taps = base.herramienta("taps")
 rotacion = base.herramienta("verificar_rotacion")
 
 N, L, K, EXPERTOS = 3, 40, 2, 8
+# Las ventanas pasan de a MICRO: lo que se anota por lote tiene que caer en su lugar.
+# Contra el modelo entero (un lote de N) cambia el orden de las sumas, no la cuenta.
+MICRO = 2
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -83,7 +86,7 @@ def chico(tmp_path_factory):
 def cli(modulo, chico, monkeypatch, *extra):
     argv = [f"{modulo.__name__}.py", "--modelo", str(chico.dir)]
     argv += ["--ventanas", str(chico.dir / "ventanas.npy"), "--dispositivo", "cpu"]
-    argv += ["--dtype", "fp32", "--micro", str(N), *map(str, extra)]
+    argv += ["--dtype", "fp32", "--micro", str(MICRO), *map(str, extra)]
     monkeypatch.setattr(sys, "argv", argv)
     modulo.main()
 
@@ -237,10 +240,9 @@ def test_cresta_tsv_del_modelo_chico(chico, tmp_path, monkeypatch, capsys):
         # G0b: el maximo del residuo es el del estado del modelo entero, y ningun
         # intermedio que se ve queda por debajo.
         tope = float(chico.estados[i].abs().max())
-        assert float(tabla[paso, "residuo", "-"]["max_abs"]) == pytest.approx(
-            tope, 1e-5
-        )
-        assert float(tabla[paso, "intermedios", "-"]["max_abs"]) >= tope * (1 - 1e-5)
+        residuo = float(tabla[paso, "residuo", "-"]["max_abs"])
+        assert residuo == pytest.approx(tope, rel=1e-4)
+        assert float(tabla[paso, "intermedios", "-"]["max_abs"]) >= residuo
         assert tabla[paso, "intermedios", "-"]["donde"]
 
     # Las mismas entradas, miradas en el modelo entero.
@@ -261,16 +263,16 @@ def test_cresta_tsv_del_modelo_chico(chico, tmp_path, monkeypatch, capsys):
         x = x.reshape(-1, x.shape[-1]).double()
         c = (x.abs().amax(-1) / x.square().mean(-1).sqrt()).numpy()
         for columna, q in (("cresta_p50", 50), ("cresta_p99", 99), ("cresta_max", 100)):
-            assert float(f[columna]) == pytest.approx(np.percentile(c, q), rel=1e-4)
-        assert float(f["max_abs"]) == pytest.approx(float(x.abs().max()), rel=1e-5)
+            assert float(f[columna]) == pytest.approx(np.percentile(c, q), rel=1e-3)
+        assert float(f["max_abs"]) == pytest.approx(float(x.abs().max()), rel=1e-4)
         assert int(f["dim"]) == x.shape[-1]
         h = torch.from_numpy(rotacion.hadamard(bloques[familia]))
         xr = (x.unflatten(-1, (-1, len(h))) @ h).flatten(-2)
         cr = (xr.abs().amax(-1) / xr.square().mean(-1).sqrt()).numpy()
-        assert float(f["had_p99"]) == pytest.approx(np.percentile(cr, 99), rel=1e-4)
+        assert float(f["had_p99"]) == pytest.approx(np.percentile(cr, 99), rel=1e-3)
         centrado = x - x.mean(-1, keepdim=True)
         k = centrado.pow(4).mean(-1) / centrado.square().mean(-1).square()
-        assert float(f["curtosis"]) == pytest.approx(np.median(k.numpy()), rel=1e-4)
+        assert float(f["curtosis"]) == pytest.approx(np.median(k.numpy()), rel=1e-3)
 
     # El paso final: mezclador de la HC y lm_head.
     assert {f for p, f, _ in tabla if p == "final"} == {
@@ -395,6 +397,8 @@ def test_ruteo_tsv_del_modelo_chico(chico, tmp_path, monkeypatch, capsys):
     visto = mirar(chico.modelo, chico.ids, ["mlp.gate"])
     for i in range(2):
         indices = visto[i, "mlp.gate"][1][2].reshape(N, L, K).numpy()
+        anotado = np.load(tmp_path / "t" / f"ruteo_c{i:02d}p0.npz")["indices"]
+        np.testing.assert_array_equal(anotado, indices)
         cuenta = np.bincount(indices.reshape(-1), minlength=EXPERTOS)
         mios = [int(f["tokens"]) for f in expertos if f["paso"] == f"c{i:02d}p0"]
         assert mios == cuenta.tolist() and sum(mios) == N * L * K
@@ -501,7 +505,7 @@ def test_taps_con_loop_son_de_la_ultima_pasada(chico, tmp_path, monkeypatch):
         chico.ids,
         tmp_path / "ref",
         pasos,
-        micro=N,
+        micro=MICRO,
         extra=extra,
         conservar=[p.nombre for p in pasos],
     ).correr()

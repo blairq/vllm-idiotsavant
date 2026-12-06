@@ -1,16 +1,19 @@
 """Referencia de Qwen4-35B-A3B capa por capa: una capa en la placa, estados en disco.
 
-El BF16 (75 GB sin la tabla PLE) no entra en 2x24 GiB. Se carga UNA capa por vez (tensor
-por tensor, del safetensors a la placa), se pasan todas las ventanas y se descarta. La
-cuenta no se reescribe: son los modulos de transformers (`models/qwen4_moe`) llamados en
-el orden de `Qwen4MoeTextModel.forward`. El embedding y la tabla PLE (20 GB) se leen por
-filas con mmap; la PLE puede venir del repo FP8 oficial (--ple).
+El BF16 (114 GB, 41 de ellos la tabla PLE) no entra en 2x24 GiB. Se carga UNA capa por
+vez (tensor por tensor, del safetensors a la placa), se pasan todas las ventanas y se
+descarta. La cuenta no se reescribe: son los modulos de transformers
+(`models/qwen4_moe`) llamados en el orden de `Qwen4MoeTextModel.forward`, con los pesos
+en el dtype de --dtype como los deja `from_pretrained(dtype=...)`. El embedding y la
+tabla PLE se leen por filas con mmap y nunca enteros; la tabla puede venir del repo FP8
+oficial (--ple: 20 GB en F8_E4M3 con su escala, la que usa el modelo servido), y
+entonces los shards BF16 de la tabla no hace falta bajarlos.
 
     python3 tools/idiotsavant/qwen4_looped/referencia.py --modelo /datos/q4-bf16 \
         --ple /datos/q4-fp8 --ventanas eval.npy --trabajo /datos/ref --salida ref.npz
     python3 tools/idiotsavant/qwen4_looped/referencia.py ... --ref ref.npz  # con KL
 
---ventanas es un .npy int [N, L] (el de calibracion.py). Sale un .npz con, para cada
+--ventanas es un .npy int [N, L] (el de calibracion_q4.py). Sale un .npz con, para cada
 ventana y posicion p (predice el token p+1): top_ids [N, L-1, K] int32, top_lp
 [N, L-1, K] float16, lp_real [N, L-1] float32 y siguiente [N, L] (argmax). Si existe
 <ventanas>_resp.npy (tokens de respuesta al final de cada ventana), informa tambien
@@ -18,6 +21,10 @@ solo sobre esas posiciones.
 
 Retomable: <trabajo>/estado.json lista los pasos hechos; cada paso deja su estado en
 <trabajo>/<paso>.npy hasta que ningun paso posterior lo necesita.
+
+PLAN 0.3a: generar con transformers (modelo entero, descargado a disco) la continuacion
+greedy de un prompt de P tokens, guardar prompt + continuacion como ventana [1, L] y
+pasarla con --greedy P: cuenta en cuantas posiciones el argmax de aca es ese token.
 
 Para mirar o cambiar lo que entra a cada lineal (cresta, ruteo, simulador W4A8) estan
 los observadores: ver `Observador` y `FAMILIAS`.
@@ -750,8 +757,10 @@ def informar(c: Corrida, a, resp) -> dict:
         ref = np.load(a.ref)
         r["kl"] = np.zeros((c.N, c.L - 1), np.float32)
         for s in range(c.N):
-            lp = c.logprobs(s, 0, c.L - 1)
-            r["kl"][s] = kl_topk(ref["top_ids"][s], ref["top_lp"][s], lp).cpu().numpy()
+            for p0 in range(0, c.L - 1, 512):
+                p1 = min(c.L - 1, p0 + 512)
+                ri, rl = ref["top_ids"][s, p0:p1], ref["top_lp"][s, p0:p1]
+                r["kl"][s, p0:p1] = kl_topk(ri, rl, c.logprobs(s, p0, p1)).cpu().numpy()
     for nombre, m in mascaras.items():
         x = resumen(r, c.ids, m)
         linea = (

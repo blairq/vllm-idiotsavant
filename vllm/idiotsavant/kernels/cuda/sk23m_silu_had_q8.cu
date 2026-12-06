@@ -35,6 +35,9 @@
 // Con inf o NaN a la entrada (desborde de fp16 en gate_up) la fila sale con basura acotada (la
 // conversion satura), igual que en el camino de referencia; no hay accesos fuera de rango.
 //
+// Estado: compila, ensambla para sm_86 y pasa la auditoria. El fuente, corrido en CPU con un hilo
+// por lane, queda a un paso de int8 de la emulacion. NO corrio en GPU: tests/idiotsavant/test_sk23m.py.
+//
 // Punto flotante pactado (medido con tools/idiotsavant/ptx_sin_fp.py; f64 = 0):
 //   PTX  aritmetica  101 = 16 x (mul por -log2 e, ex2, add 1, div, mul por u) de la SiLU, 16 x mul
 //                    por 2^(20-E) (exacta), y la escala de la fila: div y mul (rq) y 3 mul (esc)
