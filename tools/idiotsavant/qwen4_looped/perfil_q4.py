@@ -219,7 +219,10 @@ def fila_traza(nombre: str, rango: str, r: dict, rangos: int) -> str:
 
 def tablas(salida: dict) -> str:
     """tablas.md: decode/verificacion, prefill, VRAM, uso de la GPU."""
-    partes = [f"# Perfil {salida.get('configuracion', '?')} ({salida.get('fecha')})\n"]
+    partes = [f"# Perfil {salida.get('configuracion', '?')} ({salida.get('fecha')})\n",
+              f"Commit {salida.get('commit') or '?'}, sucio "
+              f"{salida.get('sucio', '?')} (1 = arbol con cambios sin commitear: no "
+              "cuenta como medido)\n"]
     trazas = salida.get("trazas", {})
     titulos = (("corto", "sin contexto"), ("largo", "con ~31 mil de contexto"))
     for nombre, titulo in titulos:
@@ -335,6 +338,7 @@ def main() -> None:
     avance = trabajo / f"avance_{config}.log"
     al_fondo(avance)
     panel = Panel(f"perfil-{config}", avance)
+    codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     llaves_q4.prender(a, ya_arriba=False, datos=datos)
     dir_trazas = trabajo / "trazas"
     shutil.rmtree(dir_trazas, ignore_errors=True)
@@ -378,6 +382,8 @@ def main() -> None:
                          "torch_profiler_with_memory": True})
     registro = trabajo / "servidor.log"
     salida: dict = {"fecha": time.strftime("%F %T"), "configuracion": config,
+                    "commit": codigo["commit"], "sucio": codigo["sucio"],
+                    "cambios_sin_commitear": codigo["cambios"],
                     "modo": a.modo, "llaves": [ll.variable for ll in
                                                llaves_q4.prendidas(a)],
                     "tap_hc": a.tap_hc}

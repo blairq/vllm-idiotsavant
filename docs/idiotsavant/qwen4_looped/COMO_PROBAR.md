@@ -49,6 +49,15 @@ llave nueva se agrega ahí. Antes de arrancar el servidor los dos anotan la fila
 `RAM host` (MemAvailable de `/proc/meminfo`) y no arrancan con menos de 20 GiB libres:
 la tabla PLE sola fija ~19 GB de RAM al servir.
 
+Lo primero que anotan los dos es la fila `codigo`: `ok commit <hash> arbol limpio`, o
+`AVISO commit <hash> con cambios sin commitear: <archivos>` (archivos seguidos del fork,
+`git status --porcelain --untracked-files=no`). Una medida con el árbol sucio cuenta
+como no medida. Con `--exigir-limpio` el árbol sucio es `MAL` y no se corre (lo usa la
+tanda de la página de resultados). El commit y `sucio` (0/1) van en las columnas
+`commit` y `sucio` de `pruebas.tsv` (las filas viejas quedan vacías; columnas nuevas
+siempre al final, filas cortas rellenadas al leer: `llaves_q4.leer_filas`) y en
+`perfil.json` y `tablas.md` del perfil.
+
 El perfil (`perfil_q4.py`) valida sus entradas y resultados en el panel: `prompts`
 (~31 mil tokens, mínimo 28 mil), `placas` (ningún proceso de cómputo en NVML antes de
 arrancar; si hay, no arranca), `RAM host`, las filas `llave ...` de cada llave,

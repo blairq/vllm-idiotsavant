@@ -816,6 +816,7 @@ def main() -> None:
     (datos / "t").mkdir(exist_ok=True)
     al_fondo(datos / "t" / f"avance_{a.modo}.log")
     panel = Panel(a.modo, datos / "t" / f"avance_{a.modo}.log")
+    codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     panel.etapa("cargando el tokenizer", None)
     from transformers import AutoTokenizer
 
@@ -831,7 +832,8 @@ def main() -> None:
     s = Servidor(a.url, panel)
     proc = None
     modo = llaves_q4.configuracion(a)
-    fila = {"fecha": time.strftime("%F %T"), "modo": modo}
+    fila = {"fecha": time.strftime("%F %T"), "modo": modo,
+            "commit": codigo["commit"], "sucio": codigo["sucio"]}
     llaves_q4.prender(a, a.ya_arriba, datos)
     borrador = None
     if a.tap_hc:
@@ -876,17 +878,8 @@ def main() -> None:
                 "tg_codigo", "no_argmax_300", "tokens_por_paso", "aceptacion_pos",
                 "pp_10k", "tg_10k", "tpp_prosa", "ms_paso_prosa", "tpp_codigo",
                 "ms_paso_codigo", "tpp_10k", "ms_paso_10k", "hash_prosa",
-                "hash_codigo", "kv_tokens", "bloque_atencion"]
-    cabecera = "\t".join(columnas)
-    viejo = registro.read_text() if registro.exists() else ""
-    primera, _, resto = viejo.partition("\n")
-    if not viejo:
-        registro.write_text(cabecera + "\n")
-    elif primera != cabecera and cabecera.startswith(primera):
-        # Columnas nuevas al final: las filas viejas quedan con menos campos.
-        registro.write_text(cabecera + "\n" + resto)
-    with registro.open("a") as f:
-        f.write("\t".join(str(fila.get(c, "")) for c in columnas) + "\n")
+                "hash_codigo", "kv_tokens", "bloque_atencion", "commit", "sucio"]
+    llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 
 

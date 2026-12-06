@@ -287,3 +287,65 @@ def test_revisar_a8_va_a_su_modulo(monkeypatch, tmp_path):
                       tmp_path)
     assert vistas == [("router", tmp_path / "log", "p", tmp_path, "base"),
                       (tmp_path / "log", "p", tmp_path, "base")]
+
+
+def _repo(tmp_path):
+    import subprocess
+
+    def git(*a):
+        subprocess.run(["git", "-C", str(tmp_path), *a], check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "a.py").write_text("x = 1\n")
+    git("add", "a.py")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a")
+    return tmp_path
+
+
+class _PanelCierra(_Panel):
+    cerrado = False
+
+    def cerrar(self):
+        self.cerrado = True
+
+
+def test_codigo_limpio_sucio_y_exigido(tmp_path):
+    """Fila codigo: ok limpio (lo no seguido no cuenta), AVISO con un archivo seguido
+    cambiado, MAL y corta con --exigir-limpio."""
+    raiz = _repo(tmp_path)
+    (raiz / "nuevo.py").write_text("sin seguir\n")
+    p = _PanelCierra()
+    c = llaves_q4.revisar_codigo(p, exigir=True, raiz=raiz)
+    assert c["sucio"] == 0 and len(c["commit"]) >= 7
+    assert p.filas[-1] == f"codigo       ok  commit {c['commit']} arbol limpio"
+    (raiz / "a.py").write_text("x = 2\n")
+    c = llaves_q4.revisar_codigo(p, exigir=False, raiz=raiz)
+    assert c == {"commit": c["commit"], "sucio": 1, "cambios": ["a.py"]}
+    assert p.filas[-1].startswith("codigo       AVISO commit ")
+    assert p.filas[-1].endswith("con cambios sin commitear: a.py")
+    with pytest.raises(SystemExit):
+        llaves_q4.revisar_codigo(p, exigir=True, raiz=raiz)
+    assert p.filas[-1].startswith("codigo       MAL ") and p.cerrado
+    assert _args(modo="base", exigir_limpio=True).exigir_limpio
+
+
+def test_tsv_columnas_nuevas_y_filas_cortas(tmp_path):
+    """Cabecera vieja: se cambia solo la cabecera y las filas viejas no se tocan; una
+    corrida vieja que escribe despues deja una fila corta; al leer se rellena."""
+    reg = tmp_path / "pruebas.tsv"
+    reg.write_text("fecha\tmodo\ttg\nf1\tbase\t140.1\n")
+    nuevas = ["fecha", "modo", "tg", "commit", "sucio"]
+    llaves_q4.agregar_fila(reg, nuevas, {"fecha": "f2", "modo": "base", "tg": 150,
+                                         "commit": "abc1234", "sucio": 0})
+    with reg.open("a") as f:  # lo que hace el pruebas_q4 viejo
+        f.write("f3\tdflash\t160.2\n")
+    lineas = reg.read_text().splitlines()
+    assert lineas == ["fecha\tmodo\ttg\tcommit\tsucio", "f1\tbase\t140.1",
+                      "f2\tbase\t150\tabc1234\t0", "f3\tdflash\t160.2"]
+    filas = llaves_q4.leer_filas(reg)
+    assert [f["commit"] for f in filas] == ["", "abc1234", ""]
+    assert filas[0]["tg"] == "140.1" and filas[2]["sucio"] == ""
+    # Un script viejo con menos columnas que el archivo escribe con las del archivo.
+    llaves_q4.agregar_fila(reg, ["fecha", "modo", "tg"], {"fecha": "f4", "tg": 1})
+    assert reg.read_text().splitlines()[-1] == "f4\t\t1\t\t"

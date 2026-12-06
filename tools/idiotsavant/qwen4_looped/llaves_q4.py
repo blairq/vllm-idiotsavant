@@ -6,19 +6,24 @@ entorno que prende en el servidor, el sufijo que suma al nombre de la configurac
 que, con el servidor arriba, revisa en su registro que la llave llego entera (fila
 ``llave ...`` del panel). Una llave nueva se agrega aca y la toman los dos scripts.
 
-Tambien la RAM del host: el servidor fija ~19 GB de RAM con la tabla PLE; con menos de
-``RAM_MINIMA_GIB`` libres no se arranca.
+Tambien el codigo con que se mide (fila ``codigo``: commit y si el arbol del fork tiene
+cambios sin commitear; con ``--exigir-limpio`` un arbol sucio es MAL y no se corre),
+la tabla de resultados ``pruebas.tsv`` (columnas nuevas al final, filas cortas
+rellenadas al leer) y la RAM del host: el servidor fija ~19 GB de RAM con la tabla
+PLE; con menos de ``RAM_MINIMA_GIB`` libres no se arranca.
 """
 
 import argparse
 import importlib
 import os
 import pathlib
+import subprocess
 from dataclasses import dataclass
 
 from vllm.idiotsavant.opciones import TAPS_HC
 
 RAM_MINIMA_GIB = 20.0
+RAIZ_FORK = pathlib.Path(__file__).resolve().parents[3]
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,8 @@ def agregar(ap: argparse.ArgumentParser) -> None:
     """Suma las opciones de las llaves y ``--tap-hc`` al parser."""
     for ll in LLAVES:
         ap.add_argument(ll.opcion, action="store_true", help=ll.ayuda)
+    ap.add_argument("--exigir-limpio", action="store_true",
+                    help="con cambios sin commitear en el fork: MAL y no se corre")
     ap.add_argument("--tap-hc", choices=TAPS_HC,
                     help="solo dflash: el borrador con dflash_config.tap_hc=TAP, "
                     "armado en datos/t/q4-dflash2-TAP (el original no se toca)")
@@ -147,3 +154,70 @@ def revisar_ram(panel, minimo: float = RAM_MINIMA_GIB,
         raise SystemExit(f"RAM del host: {libre:.1f} GiB libres, se piden "
                          f"{minimo:.0f}; no se arranca el servidor")
     return libre
+
+
+def estado_codigo(raiz: pathlib.Path = RAIZ_FORK) -> dict:
+    """Commit corto de HEAD y archivos seguidos con cambios sin commitear del fork."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(raiz), *args], capture_output=True,
+                              text=True, check=True).stdout
+
+    cambios = [ln[3:] for ln in git("status", "--porcelain",
+                                    "--untracked-files=no").splitlines() if ln.strip()]
+    return {"commit": git("rev-parse", "--short", "HEAD").strip(),
+            "sucio": int(bool(cambios)), "cambios": cambios}
+
+
+def revisar_codigo(panel, exigir: bool, raiz: pathlib.Path = RAIZ_FORK) -> dict:
+    """Fila ``codigo``: ok con el arbol limpio, AVISO con cambios sin commitear (una
+    medida asi cuenta como no medida); con ``exigir``, MAL y corta."""
+    c = estado_codigo(raiz)
+    if not c["sucio"]:
+        panel.anotar(f"codigo       ok  commit {c['commit']} arbol limpio")
+        return c
+    archivos = " ".join(c["cambios"][:8]) + (" ..." if len(c["cambios"]) > 8 else "")
+    marca = "MAL" if exigir else "AVISO"
+    panel.anotar(f"codigo       {marca} commit {c['commit']} con cambios sin "
+                 f"commitear: {archivos}")
+    if exigir:
+        panel.cerrar()
+        raise SystemExit(f"--exigir-limpio: {len(c['cambios'])} archivos con cambios "
+                         "sin commitear en el fork")
+    return c
+
+
+def agregar_fila(registro: pathlib.Path, columnas: list[str], fila: dict) -> None:
+    """Agrega una fila a un TSV de resultados. Si la cabecera del archivo es un prefijo
+    de ``columnas`` (columnas nuevas al final) se cambia solo la cabecera; las filas
+    viejas no se tocan y quedan cortas. Si la cabecera del archivo tiene mas columnas
+    (otro script mas nuevo) se escribe con las de ella."""
+    cabecera = "\t".join(columnas)
+    viejo = registro.read_text() if registro.exists() else ""
+    primera, _, resto = viejo.partition("\n")
+    if not viejo:
+        registro.write_text(cabecera + "\n")
+    elif primera != cabecera and cabecera.startswith(primera):
+        tmp = registro.with_name(f".{registro.name}.tmp")
+        tmp.write_text(cabecera + "\n" + resto)
+        os.replace(tmp, registro)
+    elif primera != cabecera and primera.startswith(cabecera):
+        columnas = primera.split("\t")
+    with registro.open("a") as f:
+        f.write("\t".join(str(fila.get(c, "")) for c in columnas) + "\n")
+
+
+def leer_filas(registro: pathlib.Path) -> list[dict]:
+    """Filas de un TSV de resultados como dict; las cortas (de antes de una columna
+    nueva, o de una corrida vieja que escribio despues del cambio) van con ''."""
+    lineas = registro.read_text().splitlines()
+    if not lineas:
+        return []
+    columnas = lineas[0].split("\t")
+    filas = []
+    for ln in lineas[1:]:
+        if not ln.strip():
+            continue
+        campos = ln.split("\t")
+        campos += [""] * (len(columnas) - len(campos))
+        filas.append(dict(zip(columnas, campos)))
+    return filas
