@@ -32,7 +32,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="necesita 
 
 DEV = "cuda"
 HS, HC, RANGO, PASO_Z = 2048, 4, 256, 272
-BLOQUES_POR_FILA = 16
+BLOQUES_POR_FILA = 64
 FILAS = (1, 9, 36)
 
 

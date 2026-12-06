@@ -98,13 +98,13 @@ def test_bit_a_bit(filas):
     ho, xn = torch.zeros_like(t["h"]), torch.zeros_like(t["h"])
     iny_t = t["z"][0, COL_INY:]
     k = _kernel()
-    k.lanzar((filas, 1), [t["h"], ho, xn, t["y"], iny_t, t["w"], HS, PASO_Z, EPS],
+    k.lanzar((filas, HC), [t["h"], ho, xn, t["y"], iny_t, t["w"], HS, PASO_Z, EPS],
              sync=True)
     _bit_a_bit(ho, ho_ref, "ho")
     _bit_a_bit(xn, xn_ref, "xn")
 
     xn.zero_()
-    k.lanzar((filas, 1),
+    k.lanzar((filas, HC),
              [t["h"], t["h"], xn, t["y"], iny_t, t["w"], HS, PASO_Z, EPS], sync=True)
     _bit_a_bit(t["h"], ho_ref, "ho en sitio")
     _bit_a_bit(xn, xn_ref, "xn en sitio")
@@ -120,7 +120,7 @@ def test_sin_pendiente_no_toca_el_residuo():
     ho, xn = torch.zeros_like(t["h"]), torch.zeros_like(t["h"])
     cero = torch.zeros(HS, dtype=torch.bfloat16, device=DEV)
     args = [t["h"], ho, xn, cero, cero, t["w"], 0, 0, EPS]
-    _kernel().lanzar((filas, 1), args, sync=True)
+    _kernel().lanzar((filas, HC), args, sync=True)
     _bit_a_bit(ho, d["h"], "ho sin pendiente")
     _bit_a_bit(xn, xn_ref, "xn sin pendiente")
 
@@ -137,7 +137,7 @@ def test_cerca_del_camino_del_fork():
     ho_f, xn_f = hc_combine_norm(t["h"], t["y"], iny, t["w"], EPS, HC)
     ho, xn = torch.empty_like(t["h"]), torch.empty_like(t["h"])
     args = [t["h"], ho, xn, t["y"], iny, t["w"], HS, PASO_Z, EPS]
-    _kernel().lanzar((filas, 1), args, sync=True)
+    _kernel().lanzar((filas, HC), args, sync=True)
     du = _ulps(ho, ho_f)
     assert du.max().item() <= 1
     # Donde ho ya difiere en 1 ulp, xn hereda esa diferencia y suma la suya: 2.
@@ -148,7 +148,7 @@ def test_cerca_del_camino_del_fork():
     xn_f = grouped_gemma_rmsnorm(t["h"], t["w"], EPS, HC)
     cero = torch.zeros(HS, dtype=torch.bfloat16, device=DEV)
     args = [t["h"], ho, xn, cero, cero, t["w"], 0, 0, EPS]
-    _kernel().lanzar((filas, 1), args, sync=True)
+    _kernel().lanzar((filas, HC), args, sync=True)
     assert _ulps(xn, xn_f).max().item() <= 1
 
 

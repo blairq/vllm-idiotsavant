@@ -7,24 +7,30 @@
 //
 // Reemplaza hc_combine_norm del fork (o grouped_gemma_rmsnorm si no hay nada pendiente: el
 // lanzador pasa una fila de ceros con sy = 0 y si = 0, y h + 0 * 1 = h exacto salvo el signo de un
-// cero). Misma organizacion, mismo orden de cuentas y mismas exp_det / rec_det / rsq_det que
-// SK-40b (ver su cabecera); lo unico que cambia es el tipo de h, ho, xn, y, iny y w: bf16 en vez
-// de fp16. bf16 -> fp32 es exacto (los 16 bits altos); fp32 -> bf16 redondea al par mas cercano.
-// El kernel es bit a bit igual a su emulacion (tools/idiotsavant/qwen4_looped/sk40bbf_emu.py).
-// Unica salvedad: FTZ.
+// cero). Mismo orden de cuentas y mismas exp_det / rec_det / rsq_det que SK-40b (ver su cabecera);
+// cambia el tipo de h, ho, xn, y, iny y w (bf16 en vez de fp16) y el reparto:
+//
+// Organizacion: grilla (filas de token, 4), un bloque por stream, 256 hilos; el hilo i lleva los
+// canales 8i..8i+7 de SU stream (SK-40b: un bloque por fila con los 4 streams). La salida pendiente
+// se lee 4 veces (una por bloque) en vez de una. La suma de cuadrados de un stream se reduce con
+// el mismo arbol (mariposas xor en el warp, shared y xor entre los 8 warps), asi que cada valor
+// sale con las mismas cuentas en el mismo orden. Medido en grafo CUDA con 1 fila: 3,1 us con un
+// bloque por fila contra 2,0 us de hc_combine_norm; con un bloque por stream, 1,8 us
+// (tests/idiotsavant/test_hc_q4.py). El kernel es bit a bit igual a su emulacion
+// (tools/idiotsavant/qwen4_looped/sk40bbf_emu.py). Unica salvedad: FTZ.
 //
 // Peso de la norma: uno por elemento de la capa HC*H (hc_per_branch_norm, [8192]); el stream s usa
 // w[s*2048 .. s*2048+2047]. El peso compartido [2048] que el fork tambien admite no es esta forma.
 //
-// Punto flotante del contrato: el de SK-40b menos las conversiones de entrada. bf16 -> fp32 es un
-// corrimiento de 16 bits (entero en el PTX y en el SASS): salen de la cuenta las de y, iny, h, w y
-// la relectura de ho, que en SK-40b son cvt (PTX) y HADD2.F32 (SASS). Quedan las fp32 -> bf16 de
-// ho y de xn y las de exp_det. Cuenta: PTX cvt 72 = 32 de ho + 32 de xn + 8 de exp_det (180 de
-// SK-40b menos 8 de y, 4 de iny, 32 de h, 32 de w y 32 de ho releido); SASS aritmetica 296 = 404 de
-// SK-40b menos esos 108 HADD2.F32; SASS conversion 56 = 32 de ho + 16 F2FP de pares de xn + 8.
+// Punto flotante del contrato: el de SK-40b dividido por stream y sin las conversiones de entrada.
+// bf16 -> fp32 es un corrimiento de 16 bits (entero en el PTX y en el SASS): no hay cvt ni
+// HADD2.F32 de y, iny, h, w ni de la relectura de ho. Por bloque: una compuerta (exp_det +
+// rec_det), 8 fma de la inyeccion, 8 fma de cuadrados, las sumas de las reducciones, una rsq_det,
+// 8 mul + 8 fma de xn. Conversiones: PTX 18 = 8 de ho + 8 de xn + 2 de exp_det; SASS 14 = 8 de ho
+// + 4 F2FP de pares de xn + 2.
 //
-// PTX-FP sk40bbf_hc_norma_at: aritmetica=316 conversion=72 movimiento=25
-// SASS-FP sk40bbf_hc_norma_at: aritmetica=296 conversion=56
+// PTX-FP sk40bbf_hc_norma_at: aritmetica=79 conversion=18 movimiento=19
+// SASS-FP sk40bbf_hc_norma_at: aritmetica=74 conversion=14
 #include <cuda_bf16.h>
 #include <stdint.h>
 
@@ -63,7 +69,7 @@ __device__ __forceinline__ float rsq_det(float x) {
     return y;
 }
 
-// h: residuo [T, 8192]; ho: residuo actualizado (puede ser h: cada hilo lee sus 32 valores antes de
+// h: residuo [T, 8192]; ho: residuo actualizado (puede ser h: cada hilo lee sus 8 valores antes de
 // escribirlos, por eso van sin __restrict__); xn: [T, 8192]; y: salida pendiente, 2048 por fila con
 // paso sy; iny: 4 logits por fila con paso si (pasos en elementos); w: peso de la norma [8192].
 // Las filas de h, ho, xn, y y w alineadas a 16 bytes.
@@ -72,70 +78,55 @@ sk40bbf_hc_norma_at(const __nv_bfloat16* h, __nv_bfloat16* ho, __nv_bfloat16* __
                     const __nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ iny,
                     const __nv_bfloat16* __restrict__ w, int sy, int si, float eps)
 {
-    __shared__ float sm[4][8];
-    const unsigned t = blockIdx.x, lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    __shared__ float sm[8];
+    const unsigned t = blockIdx.x, s = blockIdx.y, lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
     const unsigned c0 = threadIdx.x * 8;
-    const size_t fila = (size_t)t * 8192;
+    const size_t fila = (size_t)t * 8192 + s * 2048;
 
-    // 1. salida pendiente: 8 canales, comunes a los 4 streams
+    // 1. salida pendiente: 8 canales
     const uint4 uy = *reinterpret_cast<const uint4*>(y + (size_t)t * (unsigned)sy + c0);
     const __nv_bfloat16* hy = reinterpret_cast<const __nv_bfloat16*>(&uy);
-    float o[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) o[j] = __bfloat162float(hy[j]);
 
-    float v[4][8], ss[4];
+    // 2. compuerta de inyeccion del stream
+    const float q = __fmul_rn(__bfloat162float(iny[(size_t)t * (unsigned)si + s]), 0.25f);
+    const float r = rec_det(__fadd_rn(1.f, exp_det(-q)));
+    const float g = __fadd_rn(r, r);
+
+    // 3. residuo actualizado, redondeado a bf16
+    const uint4 uh = *reinterpret_cast<const uint4*>(h + fila + c0);
+    const __nv_bfloat16* hh = reinterpret_cast<const __nv_bfloat16*>(&uh);
+    uint4 un;
+    __nv_bfloat16* hn = reinterpret_cast<__nv_bfloat16*>(&un);
+    float v[8], ss = 0.f;
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        // 2. compuerta de inyeccion del stream
-        const float q = __fmul_rn(__bfloat162float(iny[(size_t)t * (unsigned)si + s]), 0.25f);
-        const float r = rec_det(__fadd_rn(1.f, exp_det(-q)));
-        const float g = __fadd_rn(r, r);
-        // 3. residuo actualizado, redondeado a bf16
-        const uint4 uh = *reinterpret_cast<const uint4*>(h + fila + s * 2048 + c0);
-        const __nv_bfloat16* hh = reinterpret_cast<const __nv_bfloat16*>(&uh);
-        uint4 un;
-        __nv_bfloat16* hn = reinterpret_cast<__nv_bfloat16*>(&un);
-        ss[s] = 0.f;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            hn[j] = __float2bfloat16_rn(__fmaf_rn(o[j], g, __bfloat162float(hh[j])));
-            v[s][j] = __bfloat162float(hn[j]);
-            // 4. suma de cuadrados del hilo
-            ss[s] = __fmaf_rn(v[s][j], v[s][j], ss[s]);
-        }
-        *reinterpret_cast<uint4*>(ho + fila + s * 2048 + c0) = un;
+    for (int j = 0; j < 8; ++j) {
+        hn[j] = __float2bfloat16_rn(__fmaf_rn(__bfloat162float(hy[j]), g, __bfloat162float(hh[j])));
+        v[j] = __bfloat162float(hn[j]);
+        // 4. suma de cuadrados del hilo
+        ss = __fmaf_rn(v[j], v[j], ss);
     }
+    *reinterpret_cast<uint4*>(ho + fila + c0) = un;
 
     // 4. reduccion en el warp y entre warps; todos los lanes escriben lo mismo (sin rama)
 #pragma unroll
-    for (int m = 16; m; m >>= 1)
-#pragma unroll
-        for (int s = 0; s < 4; ++s) ss[s] = __fadd_rn(ss[s], __shfl_xor_sync(0xffffffffu, ss[s], m));
-#pragma unroll
-    for (int s = 0; s < 4; ++s) sm[s][wp] = ss[s];
+    for (int m = 16; m; m >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, m));
+    sm[wp] = ss;
     __syncthreads();
+    ss = sm[lane & 7];
 #pragma unroll
-    for (int s = 0; s < 4; ++s) ss[s] = sm[s][lane & 7];
-#pragma unroll
-    for (int m = 4; m; m >>= 1)
-#pragma unroll
-        for (int s = 0; s < 4; ++s) ss[s] = __fadd_rn(ss[s], __shfl_xor_sync(0xffffffffu, ss[s], m));
+    for (int m = 4; m; m >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, m));
 
+    // 5. norma del stream
+    const float rs = rsq_det(__fadd_rn(__fmul_rn(ss, 1.f / 2048.f), eps));
+    // 6. xn = ho * rs * (1 + w) = t + t * w
+    const uint4 uw = *reinterpret_cast<const uint4*>(w + s * 2048 + c0);
+    const __nv_bfloat16* hw = reinterpret_cast<const __nv_bfloat16*>(&uw);
+    uint4 ux;
+    __nv_bfloat16* hx = reinterpret_cast<__nv_bfloat16*>(&ux);
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        // 5. norma del stream
-        const float rs = rsq_det(__fadd_rn(__fmul_rn(ss[s], 1.f / 2048.f), eps));
-        // 6. xn = ho * rs * (1 + w) = t + t * w
-        const uint4 uw = *reinterpret_cast<const uint4*>(w + s * 2048 + c0);
-        const __nv_bfloat16* hw = reinterpret_cast<const __nv_bfloat16*>(&uw);
-        uint4 ux;
-        __nv_bfloat16* hx = reinterpret_cast<__nv_bfloat16*>(&ux);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const float tt = __fmul_rn(v[s][j], rs);
-            hx[j] = __float2bfloat16_rn(__fmaf_rn(tt, __bfloat162float(hw[j]), tt));
-        }
-        *reinterpret_cast<uint4*>(xn + fila + s * 2048 + c0) = ux;
+    for (int j = 0; j < 8; ++j) {
+        const float tt = __fmul_rn(v[j], rs);
+        hx[j] = __float2bfloat16_rn(__fmaf_rn(tt, __bfloat162float(hw[j]), tt));
     }
+    *reinterpret_cast<uint4*>(xn + fila + c0) = ux;
 }
