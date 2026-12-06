@@ -348,7 +348,9 @@ borrador se hace cuando los estados de calibración ya se borraron.
   0, así que se calibra el core con la pasada 0 y se verifica en una capa que agregar las
   pasadas 1–2 no cambia el error. El ruido de W4A8 pega igual en T=1 y en T=3 (mismos
   pesos, entradas casi iguales); lo que hay que medir es si la **diferencia** sobrevive:
-  0,0075 nats de ganancia contra una KL de cuantización que en el 27B fue 0,0178.
+  0,0075 nats de ganancia contra una KL de cuantización que en el 27B es 0,00134 con
+  la última versión del fork (antes 0,0178): si la de Qwen4 queda en ese orden, el
+  ruido de cuantizar es varias veces menor que la ganancia declarada.
 - **PLE**: se usa la FP8 oficial. No se rota ni se recuantiza.
 - **Embedding, visión**: sin tocar (no hay rotación de residuo que absorber).
 
@@ -1221,7 +1223,8 @@ fichas y los archivos chicos; los pesos no se bajaron.
   0,60–0,90 entre la base de rango 3 y la de rango 2 (capas 8, 12, 20, 27 y 33).
 - **Los KL de las fichas no son G1.** G1 se mide contra el BF16 de la misma base. El
   0,068 de yanauto dice cuánto se aleja la base editada del original en texto común:
-  más del doble del presupuesto de cuantización. Acá se mide con
+  más del doble del tope de cuantización (0,03) y unas 50 veces lo que da el 27B
+  (0,00134). Acá se mide con
   `referencia.py --edicion … --ref` sobre las ventanas apartadas.
 - **Capacidad**, según la medición de yanauto (BF16): MMLU 77,2 % → 71,0 %
   (OpenUncensored) y 72,0 % (la suya) en 400 preguntas; MMLU-Pro 50,7 → 44,6 / 49,3;

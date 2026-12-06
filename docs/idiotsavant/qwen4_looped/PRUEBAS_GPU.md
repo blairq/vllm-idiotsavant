@@ -16,13 +16,14 @@ Son tres números distintos y no se mezclan:
 
 | KL | Contra qué | Meta | Dónde se mide |
 | --- | --- | --- | --- |
-| Cuantización | BF16 de la misma base | G1: ≤ 0,03 en T=1 (el 27B dio 0,0178) | Bloque C |
+| Cuantización | BF16 de la misma base | tope G1: ≤ 0,03 en T=1. Vara: el 27B, 0,00134 con la última versión del fork | Bloque C |
 | Edición de la base | Qwen4 original en BF16 | no hay meta: es el precio de la base. yanauto declara 0,068 de media sobre WikiText | B7 |
-| Total servido | Qwen4 original en BF16 | con base editada no baja del de la edición: del orden de 0,1 si las dos partes se suman | B7 + C |
+| Total servido | Qwen4 original en BF16 | con base editada lo domina la edición: ~0,07 si la cuantización queda en el orden del 27B | B7 + C |
 
-G1 queda en 0,03 hasta ver la curva del bloque C: ahí sale cuánto KL cuesta cada cosa
-que se cuantiza (HC, KV, indexador, router) y se elige el punto con los números a la
-vista. Si hay que aflojar, se afloja ahí, sabiendo qué se compra.
+Los topes G1 (0,03) y G-HC (0,003 extra) se pusieron cuando el número del 27B era
+0,0178. Con 0,00134 quedan flojos: el de la HC sola es más del doble de todo el KL del
+27B. Se vuelven a fijar con la curva del bloque C, que dice cuánto KL cuesta cada cosa
+que se cuantiza (HC, KV, indexador, router).
 
 ## A. Sin el modelo (primera hora)
 

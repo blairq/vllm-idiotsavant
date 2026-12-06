@@ -10,8 +10,9 @@ Servir `Qwen/Qwen4-35B-A3B` con el adaptador `sliderforthewin/Looped-Qwen4-35B-A
 
 Criterios de éxito, en orden:
 
-1. **Calidad**: KL(BF16‖servido) sobre posiciones de asistente ≤ 0,03 nats en T=1 (el 27B
-   quedó en 0,0178), y NLL servido en T=2 menor que en T=1.
+1. **Calidad**: KL(BF16‖servido) sobre posiciones de asistente ≤ 0,03 nats en T=1 como
+   tope para seguir. La vara es el 27B, que con la última versión del fork da 0,00134
+   (antes 0,0178). NLL servido en T=2 menor que en T=1.
 2. **Capacidad**: ≥ 150 mil tokens de contexto total con T=2.
 3. **Velocidad**: paso de decode ≤ 2× el piso por bytes (ANALISIS §8.2).
 4. **Especulación**: borrador DFlash2 propio, reajustado contra el modelo servido, con
@@ -44,7 +45,7 @@ Fase 7  publicar                           ┘
 | **G0a** | Cresta (máx/rms) de cada entrada de subcapa, con y sin Hadamard | ≤ ~4 sin rotar: esa familia va sin rotación de entrada. Si no, con rotación |
 | **G0b** | Máximo absoluto del residuo y de los intermedios | < ~3·10⁴: modelo en fp16. Si no, residuo en BF16/fp32 dentro de los kernels de la HC |
 | **G0c** | NLL en BF16 con T=1, 2 y 3 sobre las ventanas apartadas (0.3b) | Ganancia de al menos la mitad de la publicada (0,0075 nats) y mayor que la dispersión entre ventanas: el loop sigue en el plan. Si no, se sirve T=1 y no se escriben `sk48` ni `sk49`. Un tercero midió ~0 (ANALISIS §15.11) |
-| **G1** | NLL y KL en T=1, 2, 3 con W4A8 simulado | KL(T=1) ≤ 0,03 para seguir. Loop: si retiene ≥ 50 % de la ganancia BF16 se sirve con loop y se elige T; si no, T=1 y se evalúa reentrenar el adaptador |
+| **G1** | NLL y KL en T=1, 2, 3 con W4A8 simulado | KL(T=1) ≤ 0,03 para seguir (tope; la vara es el 27B, 0,00134). Loop: si retiene ≥ 50 % de la ganancia BF16 se sirve con loop y se elige T; si no, T=1 y se evalúa reentrenar el adaptador |
 | **G-HC** | KL extra al cuantizar la HC | ≤ 0,003 nats: se cuantiza. Si no, queda en BF16 |
 | **G2** | Servido contra simulación | KL servida dentro de +10 % de la simulada y mismo texto greedy en la batería |
 | **G3** | Cada kernel nuevo, en este orden: contratos `PTX-FP` y `SASS-FP` (`ptx_sin_fp.py`), registros y derrame (`ptx_recursos.py`), emulación entera | Sin punto flotante fuera del contrato, sin derrame y bit a bit igual; recién después se mide velocidad |
