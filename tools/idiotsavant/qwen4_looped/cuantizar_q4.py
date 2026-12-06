@@ -322,6 +322,12 @@ def config_salida(modelo, pl) -> dict:
         cfg = {"text_config": cfg}
     texto = dict(cfg["text_config"])
     texto["model_type"] = "qwen4_exp_text"
+    # transformers 5.26 guarda indexed_attention; el fork solo conoce full_attention.
+    if "layer_types" in texto:
+        texto["layer_types"] = [
+            "full_attention" if t == "indexed_attention" else t
+            for t in texto["layer_types"]
+        ]
     cfg["text_config"] = texto
     cfg["model_type"] = "qwen4_exp"
     cfg["architectures"] = [ARQUITECTURA]

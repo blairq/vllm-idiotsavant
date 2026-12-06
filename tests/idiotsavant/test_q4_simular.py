@@ -52,51 +52,11 @@ sim = base.herramienta("simular_w4a8")
 loop = base.herramienta("loop")
 cuant = sim.cuant
 
-N, L, MICRO = 4, 32, 2
-NUCLEO, MEZCLA = (1, 3), (2,)
-
-
-def config_q4(**cambios):
-    """La chica de la referencia, en 4 capas (3 GDN + 1 QSA) y anchos de 128."""
-    d = base.config_chica().to_dict()
-    d.update(
-        hidden_size=128,
-        num_hidden_layers=4,
-        layer_types=["linear_attention"] * 3 + ["full_attention"],
-        head_dim=32,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
-        moe_intermediate_size=128,
-        shared_expert_intermediate_size=128,
-        hc_lowrank=128,
-        indexer_head_dim=32,
-    )
-    d.update(cambios)
-    return q4.Qwen4MoeTextConfig(**d)
-
-
-def modelo_q4(cfg=None, semilla: int = 1):
-    modelo = q4.Qwen4MoeForCausalLM(cfg or config_q4()).eval()
-    g = torch.Generator().manual_seed(semilla)
-    with torch.no_grad():
-        for nombre, p in modelo.named_parameters():
-            if nombre.endswith("A_log"):
-                p.copy_(torch.empty(p.shape).uniform_(0.01, 16, generator=g).log())
-            elif nombre.endswith("dt_bias"):
-                p.copy_(1 + 0.5 * torch.randn(p.shape, generator=g))
-            elif p.ndim == 1:
-                p.add_(0.3 * torch.randn(p.shape, generator=g))
-            else:
-                p.copy_(torch.randn(p.shape, generator=g) / p.shape[-1] ** 0.5)
-    return modelo
-
-
-def sidecar(d, T: int = 2):
-    """El sidecar chico de test_q4_loop.py con la geometria de este modelo."""
-    for k, v in dict(OCULTO=128, ANCHO=512, INI=NUCLEO[0], FIN=NUCLEO[1]).items():
-        setattr(con_loop, k, v)
-    con_loop.MEZCLA = MEZCLA
-    return con_loop.sidecar(d, T)
+N, L, MICRO, APARTAR = 3, 40, 1, 1
+NUCLEO, MEZCLA = (con_loop.INI, con_loop.FIN), con_loop.MEZCLA
+CAPAS_TOTAL = 8
+ULTIMA = f"c{CAPAS_TOTAL - 1:02d}p0"
+VENTANAS = base.DATOS / "ventanas.npy"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -110,11 +70,9 @@ def _un_hilo():
 @pytest.fixture(scope="module")
 def chico(tmp_path_factory):
     d = tmp_path_factory.mktemp("q4_sim")
-    modelo_q4().save_pretrained(d / "m")
-    ids = base.ventanas(N, L)
-    np.save(d / "ventanas.npy", ids)
-    mod = referencia.Modelo(d / "m", None, "cpu", "fp32")
-    pasos = referencia.plan_base(4)
+    ids = base.ventanas()
+    mod = referencia.Modelo(base.DATOS, None, "cpu", "fp32")
+    pasos = referencia.plan_base(CAPAS_TOTAL)
     todos = [p.nombre for p in pasos]
     ref = referencia.Corrida(mod, ids, d / "ref", pasos, micro=MICRO, conservar=todos)
     return types.SimpleNamespace(
