@@ -307,3 +307,45 @@ def test_revisar_gemm_juntas_registro_real():
     panel = PanelFalso()
     pq.revisar_gemm_juntas(log, panel, log.parents[1])
     assert panel.filas[-1].startswith("llave GEMM   ok ")
+
+
+def _traceback(rango, mensaje="Expected a 'cuda' device type for generator but "
+               "found 'cpu'", linea=131):
+    p = (f"(Worker_TP{rango} pid=1{rango}) ERROR 12-06 20:21:03 "
+         "[multiproc_executor.py:7]")
+    return [
+        f"{p} WorkerProc failed to start.",
+        f"{p} Traceback (most recent call last):",
+        f'{p}   File "/r/vllm-idiotsavant/vllm/v1/executor/multiproc_executor.py", '
+        "line 700, in worker_main",
+        f"{p}     worker = WorkerProc(*args, **kwargs)",
+        f'{p}   File "/r/vllm-idiotsavant/vllm/idiotsavant/a8_q4.py", line {linea}, '
+        "in signos",
+        f"{p}     g = torch.Generator()",
+        f'{p}   File "/r/.venv/lib/python3.12/site-packages/torch/random.py", line 9, '
+        "in manual_seed",
+        f"{p} RuntimeError: {mensaje}",
+    ]
+
+
+ENVOLTURA = ["(EngineCore pid=9) ERROR 12-06 20:21:04 [core.py:1] Exception: "
+             "WorkerProc initialization failed due to an exception in a background "
+             "process. See stack trace for root cause.",
+             "(APIServer pid=8) ERROR RuntimeError: Engine core initialization failed"]
+RUIDO = ["(APIServer pid=8) ERROR 12-06 20:20:00 [repo_utils.py:119] Error parsing "
+         "config for /d/q4-w4r/../q4-tok-oficial: Unrecognized model in /d"]
+
+
+def test_ultimo_error_va_a_la_causa_en_el_worker(tmp_path):
+    """La causa del worker, no la envoltura de EngineCore; una vez si los dos rangos
+    dan lo mismo, con el ultimo marco de vllm/ antes de la excepcion."""
+    log = tmp_path / "s.log"
+    log.write_text("\n".join(RUIDO + _traceback(0) + _traceback(1) + ENVOLTURA))
+    assert pq.ultimo_error(log) == (
+        "Worker_TP0: vllm/idiotsavant/a8_q4.py:131 signos -> RuntimeError: Expected "
+        "a 'cuda' device type for generator but found 'cpu' (rangos 0,1)")
+    log.write_text("\n".join(_traceback(1) + _traceback(0, "otra", 99) + ENVOLTURA))
+    assert pq.ultimo_error(log) == ("Worker_TP0: vllm/idiotsavant/a8_q4.py:99 signos "
+                                    "-> RuntimeError: otra")
+    log.write_text("\n".join(RUIDO + ENVOLTURA[:1] + ["INFO fin"]))
+    assert "WorkerProc initialization failed" in pq.ultimo_error(log)

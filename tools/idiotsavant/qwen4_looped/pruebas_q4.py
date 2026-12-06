@@ -479,16 +479,62 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
 
 # Lineas de error que salen en todo arranque y no dicen nada: el tokenizer oficial no
 # trae model_type y transformers reintenta.
-BENIGNAS = re.compile(r"Unrecognized model in|Error parsing config for|q4-tok-oficial")
+BENIGNAS = re.compile(r"Unrecognized model in|Error parsing config for|q4-tok-oficial"
+                      r"|repo_utils")
+_WORKER = re.compile(r"^\((Worker_TP(\d+))[^)]*\) ?(.*)$")
+_CABEZA = re.compile(r"^(?:ERROR|WARNING|INFO|DEBUG)(?: \d\S* \S+)?(?: \[[^\]]*\])? ?")
+_MARCO = re.compile(r'File "([^"]*/(vllm/[^"]+\.py))", line (\d+), in (\S+)')
+_EXCEPCION = re.compile(r"^(\w+(?:Error|Exception)): ")
+
+
+def error_de_worker(lineas: list[str]) -> str | None:
+    """La causa en los procesos del modelo: por rango, el primer bloque de error
+    (Traceback o linea ERROR), en el la primera ``Tipo: mensaje`` y el ultimo marco
+    ``vllm/...py, line N, in fn`` antes de ella. ``Worker_TPn: archivo:linea fn ->
+    Tipo: mensaje``, una vez con ``(rangos 0,1)`` si los dos rangos dan lo mismo."""
+    por_rango: dict[str, tuple[str, str]] = {}
+    estado: dict[str, dict] = {}
+    for ln in lineas:
+        m = _WORKER.match(plano(ln))
+        if not m or BENIGNAS.search(ln):
+            continue
+        rango, cuerpo = m.group(2), m.group(3)
+        if rango in por_rango:
+            continue
+        cuerpo = _CABEZA.sub("", cuerpo).strip()
+        e = estado.setdefault(rango, {"abierto": False, "marco": ""})
+        abre = "Traceback" in cuerpo or m.group(3).startswith("ERROR ")
+        if not e["abierto"] and abre:
+            e["abierto"] = True
+        if not e["abierto"]:
+            continue
+        marco = _MARCO.search(cuerpo)
+        if marco:
+            e["marco"] = f"{marco.group(2)}:{marco.group(3)} {marco.group(4)}"
+            continue
+        if _EXCEPCION.match(cuerpo):
+            por_rango[rango] = (e["marco"], cuerpo)
+    if not por_rango:
+        return None
+    orden = sorted(por_rango)
+    marco, exc = por_rango[orden[0]]
+    iguales = [r for r in orden if por_rango[r] == (marco, exc)]
+    donde = f"{marco} -> " if marco else ""
+    rangos = f" (rangos {','.join(iguales)})" if len(iguales) > 1 else ""
+    return f"Worker_TP{orden[0]}: {donde}{exc}{rangos}"
 
 
 def ultimo_error(log: pathlib.Path) -> str:
-    """La ultima linea de error del registro del servidor, primero las de los procesos
-    del modelo (Worker, EngineCore), sin las benignas; si no hay, la ultima linea."""
+    """La causa del fallo en el registro del servidor: primero la excepcion de un
+    proceso del modelo (``error_de_worker``); si no hay, la ultima linea de error de
+    Worker/EngineCore y despues cualquiera, sin las benignas; si no, la ultima."""
     try:
         lineas = log.read_text(errors="replace").splitlines()
     except OSError:
         return "sin registro del servidor"
+    causa = error_de_worker(lineas)
+    if causa is not None:
+        return causa[-240:]
     errores = [ln for ln in lineas
                if re.search(r"Error|Exception|Traceback|error:", ln)
                and not BENIGNAS.search(ln)]
