@@ -913,3 +913,36 @@ literal de las funciones de `genesis-vllm-patches`. No corrió con pesos reales 
 - **Costo de GPTQ (§9, 3 a 6 horas)**: parece pesimista. En esta CPU de 4 núcleos, con
   datos sintéticos, son 0,3 s por matriz [1024, 2048] y 0,1 s por [2048, 512]. Sin medir
   en GPU.
+
+### 15.4 Borrador DFlash2 (§12; plan 5.1a–c y 5.2)
+
+- `borrador_ref.py` es el borrador en torch puro. **Carga estricta el checkpoint de
+  ejemplo**: 81 de 81 tensores, 395.158.784 parámetros, nombres y formas iguales a los
+  que arma el cargador del fork (por lectura del código; la carga real en vLLM no se
+  hizo). Una pasada en CPU con los pesos reales da todo finito. Con la configuración no
+  causal da los mismos números que `dflash2_torch.py` de `genesis-vllm-patches`
+  (diferencia 0,0); la máscara causal, `fc` y el selector no tienen contra qué cruzarse.
+- `borrador_config.py` revisa un `config.json` de borrador contra lo que lee el fork.
+  Para el ejemplo: ninguna clave necesaria falta, ningún valor que el fork no sirva, y
+  los 81 tensores coinciden.
+- `evaluar_taps.py` es el evaluador de G4 sobre los volcados de `taps.py`. **La
+  aceptación no se midió**: no hay taps del target en esta máquina. Encuentra el tap
+  plantado en datos sintéticos. Su largo aceptado sale de anclas donde la continuación
+  real coincide con el greedy del target, así que está sesgado hacia arriba: sirve para
+  ordenar candidatos, no para citarlo como aceptación servida.
+- **Hay que servir con `num_speculative_tokens: 7`.** El fork arma la conv con
+  `1 + num_speculative_tokens` e ignora el `block_size: 8` del config; SGLang lo lee del
+  config.
+- **Memoria al cargar (falta en §12.6)**: la tabla de RoPE del borrador ocupa 256 MiB en
+  BF16 (`max_position_embeddings` 1.048.576 × 128), y el fork arma un `embed_tokens` y un
+  `lm_head` propios de ~970 MiB cada uno antes de cambiarlos por los del target.
+- **La carga del fork no es estricta**: un tensor que falte queda sin inicializar y no
+  avisa (`qwen3_dflash.py:837`); uno de más corta.
+- Sin resolver por falta de fuentes de SGLang: si la ventana es `W` o `W + 1` tokens y
+  si la captura de capas tiene un corrimiento de uno. G4 tiene que probar también los
+  conjuntos de capas ±1.
+- Claves del ejemplo que el fork ignora y SGLang lee: `rope_is_neox_style`,
+  `attention_value_scale`, `use_gemma_norm`, `projector_type`. En el ejemplo valen lo
+  mismo que el defecto del fork.
+- Los archivos del borrador de RadixArk no están en el repo: los tests leen el
+  checkpoint de la ruta de `Q4_BORRADOR_CKPT` y se saltean si no está.

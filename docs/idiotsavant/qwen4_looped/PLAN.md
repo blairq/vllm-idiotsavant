@@ -306,8 +306,9 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
   repetidos para buscar carreras) y el tiempo.
 - [ ] Emulación entera del resto de los kernels nuevos (la especificación bit a bit
   contra la que se prueba el PTX en la placa).
-- [ ] `borrador_ref.py` (5.1a): el borrador DFlash2 en torch puro, probado contra las
-  formas del checkpoint de ejemplo. Con el embedding y el lm_head del target corre en CPU.
+- [x] `borrador_ref.py` (5.1a): el borrador DFlash2 en torch puro; carga estricta el
+  checkpoint de ejemplo (81 de 81 tensores). `evaluar_taps.py` (5.1c) listo para los
+  volcados de `taps.py`; la aceptación se mide en la placa.
 - [x] Interfaz de taps en `vllm/models/qwen4_exp/` (5.1e) con los candidatos de tap detrás
   de la clave `tap_hc` del config del borrador, probada sobre el config chico contra
   transformers. Cuál es el correcto lo decide G4 en la placa.
@@ -315,8 +316,8 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
   (`test_q4_vllm_vs_hf.py`): carga de pesos y recorrido de capas.
 - [x] Kernels de la HC (`sk40`, `sk40b`, `sk41`, `sk42`): fuente, emulación y tests. En
   la placa: `test_sk40.py`, `test_sk41.py`, `test_sk42.py` y los tiempos.
-- [ ] Revisar qué claves del `config.json` del ejemplo (formato SGLang) lee
-  `qwen3_dflash2` y cuáles le faltan (5.2).
+- [x] `borrador_config.py`: qué claves del `config.json` del ejemplo (formato SGLang)
+  lee `qwen3_dflash2` y cuáles le faltan (5.2). Para el ejemplo no falta ninguna.
 - [ ] Fuentes `.cu` de los kernels nuevos: acá se compilan a PTX, se auditan y se miran
   registros y derrame con `ptxas`. Correrlos y medirlos, solo en la placa.
 
