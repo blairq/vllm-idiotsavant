@@ -13,7 +13,7 @@ kernels = vllm contra w4_32. Si los kernels quedan cerca del piso, la cuenta ser
 es tan precisa como torch en bf16; si quedan muy arriba, algo pierde precision.
 
     python capas_q4.py todo       # los pasos que falten, con el panel de avance
-    python capas_q4.py todo --fondo   # lo mismo, desprendido: se sigue con /avance
+    python capas_q4.py todo --fondo   # lo mismo, desprendido: se sigue con /testspane
     python capas_q4.py limpiar    # borra los estados (~30 GB)
 
 ``todo`` corre cada paso (captura en vLLM, las tres referencias, comparar) con el panel

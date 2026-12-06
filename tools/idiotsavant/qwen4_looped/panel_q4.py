@@ -20,7 +20,7 @@ import threading
 import json
 import time
 
-# Lo lee la extension del CLI (`avance-q4`): un archivo por prueba, con su linea de
+# Lo lee la extension del CLI (`testspane`): un archivo por prueba, con su linea de
 # estado y sus ultimos resultados; el panel muestra una pestana por archivo.
 ESTADOS = pathlib.Path(__file__).resolve().parents[4] / "datos" / "t" / "estado"
 
@@ -29,7 +29,7 @@ def al_fondo(registro: pathlib.Path) -> None:
     """Con ``--fondo`` en la linea de comandos: se relanza desprendido y sale.
 
     La salida del proceso va a ``registro`` con ``.salida``; el avance se ve en el
-    registro y en la extension del CLI (``/avance``).
+    registro y en la extension del CLI (``/testspane``).
     """
     if "--fondo" not in sys.argv:
         return

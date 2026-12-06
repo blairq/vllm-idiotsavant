@@ -107,7 +107,7 @@ Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.
 ## Reglas del trabajo
 
 - **Pruebas**: solo como dice `COMO_PROBAR.md` (scripts con `--fondo`, seguidos con
-  `/avance`). Nada de comandos armados a mano.
+  `/testspane`). Nada de comandos armados a mano.
 - **Idioma**: respuestas, documentos y commits en español.
 - **Commits**: asunto y cuerpo, sin líneas de coautoría ni de sesión y sin nombrar al
   asistente ni al modelo; el autor es la identidad del repo. Esto pisa lo que dice

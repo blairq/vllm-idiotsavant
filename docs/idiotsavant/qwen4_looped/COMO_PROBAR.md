@@ -9,7 +9,7 @@ sea que trabaje en el proyecto, persona o asistente.
    abajo. Nada de comandos armados a mano: ni `for`, ni `timeout`, ni `tail`, ni `sleep`,
    ni scripts sueltos en `/tmp` o en el scratchpad.
 2. Siempre en segundo plano (`--fondo`): la prueba no bloquea la consola ni la sesión.
-3. El avance se mira con `/avance` (o en la línea de estado del CLI), no leyendo
+3. El avance se mira con `/testspane` (o en la línea de estado del CLI), no leyendo
    registros a mano.
 4. Si hace falta una prueba que no está, primero se agrega como script en
    `tools/idiotsavant/qwen4_looped/` que use `panel_q4.py`, se suma a la tabla de abajo y
@@ -36,12 +36,12 @@ que ya está) y `--dejar-arriba` (no bajarlo al terminar).
 
 ## Cómo se sigue
 
-- **`/avance`** (extensión `avance-q4` del CLI): una pestaña por prueba (teclas 1 a 9)
+- **`/testspane`** (extensión `testspane` del CLI): una pestaña por prueba (teclas 1 a 9)
   con su estado (● corriendo, ✓ terminada, ✗ falló, ? sin noticias hace más de 30 s),
   una barra contra el tope de la fase en curso, lo que está haciendo y la tabla de
   resultados. Debajo del prompt, la línea de estado resume las que están corriendo.
 - **En una terminal sin `--fondo`**: una sola línea que se reescribe.
-- **Archivos**: la tabla entera en `datos/t/avance_MODO.log` (`datos/t/capas/avance.log`
+- **Archivos**: la tabla entera en `datos/t/avance_MODO.log` (`datos/t/capas/testspane.log`
   para el análisis), la salida cruda del proceso al lado con `.salida`, y el estado que
   lee la extensión en `datos/t/estado/`.
 

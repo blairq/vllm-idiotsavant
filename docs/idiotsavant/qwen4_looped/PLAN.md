@@ -53,7 +53,7 @@ Detalle y números en `PRUEBAS_GPU.md` (Resultados) y en ESTADO ("Cómo vamos").
 ## Cómo se prueba (vale para todas las fases)
 
 Hay una sola forma, escrita en **`COMO_PROBAR.md`**: los scripts `pruebas_q4.py MODO
---fondo` y `capas_q4.py todo --fondo`, seguidos con `/avance`. Nada de comandos a mano.
+--fondo` y `capas_q4.py todo --fondo`, seguidos con `/testspane`. Nada de comandos a mano.
 Una prueba nueva se agrega primero como script con `panel_q4.py` y se anota allá.
 
 ## Máquina
