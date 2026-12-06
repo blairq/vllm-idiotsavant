@@ -21,13 +21,15 @@
 // productos llevan redondeo IEEE al mas cercano: bit a bit igual a gdn_q8 de sk50_emu.py.
 //
 // Punto flotante del contrato (por clase del PTX):
-//   aritmetica   |y| de los 16 valores, el reciproco (8 fma), 127 * rec, los 16 productos y la escala
+//   aritmetica   |y| de los 16 valores y los maximos (15 del hilo, 5 de la mariposa, 7 de los
+//                parciales y el piso 1e-10), el reciproco (8 fma), 127 * rec, los 16 productos y la
+//                escala
 //   conversion   fp32 -> entero con redondeo al par de los 16 valores
-//   comparacion  los maximos (15 del hilo, 5 de la mariposa, 7 de los parciales y el piso 1e-10)
-//   movimiento   constantes y el paso de bits de la mariposa y de la semilla
+//   movimiento   constantes y cargas y guardas de fp32 (y, gscale, los parciales, esc)
+// En el SASS los |y| se funden en los maximos (FMNMX con valor absoluto).
 //
-// PTX-FP sk50b_gdn_q8: aritmetica=0 conversion=0 comparacion=0 movimiento=0
-// SASS-FP sk50b_gdn_q8: aritmetica=0 conversion=0
+// PTX-FP sk50b_gdn_q8: aritmetica=71 conversion=16 movimiento=13
+// SASS-FP sk50b_gdn_q8: aritmetica=55 conversion=16
 
 #define D 4096                  // 32 cabezas V x 128
 

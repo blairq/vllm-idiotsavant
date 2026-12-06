@@ -47,20 +47,22 @@
 // adentro solo hay cargas, cuentas y guardas.
 //
 // Etapas (los numeros son los de sk50_emu.py) y barreras:
-//   [0] control, cargas del estado, de v, z y la cinta; [1] prologo: el warp min(w, 8) normaliza k y q
-//       de su token -> XB; [2] warp 16: e, beta, rho, [4] caminos MX                     -- barrera 1
-//   [3] 24 mma por warp (3 tiles de 8 columnas de X, 4 trozos de 32 de k, 2 pasos); los de estado
-//       dejan U en shared; el warp 16 multiplica la Gram por los caminos -> CO; cinta: k~ y e
-//                                                                                        -- barrera 2
+//   [0] control y carga del estado; [1] prologo: el warp min(w, 8) normaliza k y q de su token -> XB;
+//       warp 16: k~ de la cinta (operandos de la Gram y KF), [2] e, beta, rho y [4] caminos MX
+//                                                                                        -- barrera 1
+//   [8] cinta: k~ y e de los tokens; [3] 24 mma por warp (3 tiles de 8 columnas de X, 4 trozos de 32
+//       de k, 2 pasos): los de estado dejan U en shared y el warp 16 multiplica la Gram por los
+//       caminos -> CO; cargas de la fila: d~ de la cinta, v y z                          -- barrera 2
 //   [5] sistema triangular por fila, [8] d~ a la cinta, [6] compuerta, Hadamard dentro del warp
 //       (4 mariposas) y suma de cuadrados; [7] estado nuevo y su guarda                  -- barrera 3
 //   [6] Hadamard entre los 8 warps de la cabeza (suma con signo de 8), norma, guarda de y.
 //
 // Quien lee y quien escribe (sin duplicar nada por paridad): cada elemento del estado y de la cinta
 // tiene UN bloque que lo lee y lo escribe (k~ es de la cabeza K, d~ y e de sus dos cabezas V). Dentro
-// del bloque toda la cinta se LEE antes de la barrera 1 y se ESCRIBE despues: la carrera que anotaba
-// el informe al fundir pn122 dentro de gdn_arbol (leer las filas del paso anterior mientras se escriben
-// las de este en el mismo slot) no puede darse.
+// del bloque cada campo de la cinta se LEE antes de una barrera y se ESCRIBE despues de ella: k~ y e
+// con la barrera 1, d~ con la 2 (lo leen los dos carriles de la fila y lo escribe uno). La carrera que
+// anotaba el informe al fundir pn122 dentro de gdn_arbol (leer las filas del paso anterior mientras se
+// escriben las de este en el mismo slot) no puede darse. Dos pedidos del lote no comparten slot.
 //
 // Formas (todo literal):
 //   h      estado fp16 [bloques][32][128 v][128 k], paso entre bloques sh (elementos, multiplo de 8)
@@ -74,10 +76,12 @@
 //   Un pedido con sidx <= 0 o sin tokens hace la cuenta con indices acotados y no escribe nada.
 //
 // Shared: 43.104 bytes (XB 4.608, KF 4.608, CO 2.592, MX 864, RH 64, W3 96, UU 20.480, HP 9.216,
-// SS 576). Registros: lo que mas ocupa son los 32 del estado (viven hasta la guarda del estado) y las
-// 26 mitades crudas de v, z y la cinta; por eso U se relee de shared de a dos valores por token, el
-// estado nuevo se hace apenas esta d_0 y las cuentas van de a 4 columnas. Medido con ptxas: ver
-// tools/idiotsavant/ptx_recursos.py.
+// SS 576). Registros: a un bloque de 544 hilos ptxas le da 96 como mucho (el tope sale de .maxntid:
+// 255 hasta 256 hilos, 128 hasta 512, 96 hasta 640; -maxrregcount no lo mueve) y el kernel entra en
+// esos 96 sin spill. Mandan los 32 del estado, que viven desde la carga hasta la guarda del estado
+// nuevo; por eso d~ de la cinta, v y z se cargan despues de las mma (v y z un token por delante), U y
+// los coeficientes se releen de shared, la Gram se reparte dentro del lazo de las mma y k~ y e van a
+// la cinta apenas pasa la barrera 1. Medido con ptxas: ver tools/idiotsavant/ptx_recursos.py.
 //
 // Numerica: k~, q~ y d~ son CANONICOS en fp16 (se redondean una vez; esa version entra en todas las
 // cuentas y va a la cinta). Todo lo demas es fp32 con intrinsecos de redondeo IEEE al mas cercano
@@ -89,18 +93,21 @@
 // d~, en o, en el estado y en y. k~, q~, k~.q~, e y beta si son exactos. Salvedad: FTZ.
 //
 // Punto flotante del contrato (por clase del PTX):
-//   aritmetica   normas l2 y k.q del prologo; exp_det, softplus y sigmoide de e y beta; rho, caminos
-//                y coeficientes; el sistema triangular (fma); la compuerta (9 sigmoides por carril);
-//                las mariposas de la Hadamard y la suma de cuadrados; el estado nuevo (fma); 1/sqrt
+//   aritmetica   normas l2 y k.q del prologo; exp_det (con su max y su min), softplus y sigmoide de
+//                e y beta; rho, caminos y coeficientes; el sistema triangular (fma); la compuerta (9
+//                sigmoides por carril); las mariposas de la Hadamard y la suma de cuadrados; el estado
+//                nuevo (fma); 1/sqrt
 //   conversion   fp16 -> fp32 de q, k, v, z, a, b, el estado y la cinta; fp32 -> fp16 de k~, q~, d~ y
 //                el estado; el redondeo y el entero de exp_det
-//   comparacion  max y min de exp_det y softplus
+//   comparacion  selp de valores fp32: e de las filas que no se reproducen, el recorrido del camino
+//                (e y acumulado del nodo) y el reparto de pesos entre las dos filas del carril
 //   tensor       las 24 mma m16n8k16 f16 del lazo (cuentan una vez por sitio del fuente)
-//   movimiento   constantes, selp de mascaras y el paso de bits entre registros enteros y flotantes
-// En el SASS cada conversion fp16 -> fp32 es un HADD2.F32 (cuenta como aritmetica).
+//   movimiento   constantes y cargas y guardas de fp32 (shared, parametros, e de la cinta, y)
+// En el SASS cada fp16 -> fp32 es un HADD2.F32 y cada selp un FSEL (cuentan como aritmetica), y las
+// fp32 -> fp16 salen de a pares (F2FP.PACK_AB).
 //
-// PTX-FP sk50_gdn_decode: aritmetica=0 conversion=0 comparacion=0 tensor=0 movimiento=0
-// SASS-FP sk50_gdn_decode: aritmetica=0 conversion=0 tensor=0
+// PTX-FP sk50_gdn_decode: aritmetica=2027 conversion=296 comparacion=222 tensor=24 movimiento=450
+// SASS-FP sk50_gdn_decode: aritmetica=2401 conversion=103 tensor=24
 
 #define H 16
 #define HV 32
@@ -416,7 +423,7 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
                   & (unsigned)((int)(l & 15u) < T),
               reinterpret_cast<float*>(cs + (size_t)(max(l & 15u, 1u) - 1u) * FILA + OFF_E + 2u * (2u * ih + (l >> 4))),
               e_mio);
-    // [8] k~ de mi token a la cinta (la cinta ya se leyo entera antes de la barrera)
+    // [8] k~ de mi token a la cinta (k~ y e de la cinta ya se leyeron antes de la barrera)
     st_si_u32x2(ok & (unsigned)(w >= 1u) & (unsigned)(w <= 8u) & (unsigned)((int)w < T),
                 cs + (size_t)(max(tok, 1u) - 1u) * FILA + ih * KD + 4u * l, kp0, kp1);
 

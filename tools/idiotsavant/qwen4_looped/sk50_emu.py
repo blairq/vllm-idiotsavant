@@ -1,4 +1,4 @@
-"""Emulacion (numpy) de sk50_gdn_decode y sk50b_gdn_q8: la especificacion de los kernels.
+"""Emulacion (numpy) de sk50_gdn_decode y sk50b_gdn_q8: especificacion de los kernels.
 
 GDN de Qwen4 en decode: 16 cabezas K, 32 cabezas V, dimension 128, TP=1, de 1 a 9 tokens
 nuevos por pedido (el aceptado mas hasta 8 de borrador) en cadena o en arbol. Hace las
@@ -7,17 +7,17 @@ con las mismas operaciones y en el mismo orden. No necesita GPU ni torch.
 
 Que calcula
 -----------
-La recurrencia del oraculo (transformers, torch_recurrent_gated_delta_rule), por cabeza V
-``hv`` y con la cabeza K ``hv // 2``::
+La recurrencia del oraculo (transformers, torch_recurrent_gated_delta_rule), por cabeza
+V ``hv`` y con la cabeza K ``hv // 2``::
 
     S <- e S ;  d = (v - S k) beta ;  S <- S + d k^T ;  o = S q
 
 con ``k``, ``q`` normalizadas (l2, eps 1e-6), ``q`` por 128^-0.5,
-``e = exp(-exp(A_log) softplus(a + dt_bias))`` y ``beta = sigmoid(b)``. El estado de cada
-token sale del de SU padre (``padre[t]``, -1 = el estado del paso; la cadena es
-``padre[t] = t - 1``). No se guarda un estado por nodo ni se rehacen ancestros: se usa la
-forma cerrada del arbol (la del prototipo del dueno, tests/proto/gdn_forma_cerrada.py),
-donde el arbol entra solo como coeficientes::
+``e = exp(-exp(A_log) softplus(a + dt_bias))`` y ``beta = sigmoid(b)``. El estado de
+cada token sale del de SU padre (``padre[t]``, -1 = el estado del paso; la cadena es
+``padre[t] = t - 1``). No se guarda un estado por nodo ni se rehacen ancestros: se usa
+la forma cerrada del arbol (la del prototipo del dueno,
+tests/proto/gdn_forma_cerrada.py), donde el arbol entra solo como coeficientes::
 
     d_t = beta_t (v_t - A_t (S k_t) - sum_j CRk[t,j] dr_j - sum_{i<t} CTk[t,i] d_i)
     o_t = A_t (S q_t) + sum_j CRq[t,j] dr_j + sum_{i<t} CTq[t,i] d_i + (k_t.q_t) d_t
@@ -29,24 +29,27 @@ ancestros por los productos entre claves (matriz de Gram), cero si ``i`` no es a
 Pasos (los mismos numeros que en el .cu)
 ----------------------------------------
 [0] control: fila de cada token acotada con min/max, validez del pedido como mascara.
-[1] prologo: ``k~ = fp16(k rsqrt(|k|^2 + 1e-6))``, ``q~`` igual por 128^-0.5 y ``k~.q~``.
+[1] prologo: ``k~ = fp16(k rsqrt(|k|^2 + 1e-6))``, ``q~`` igual por 128^-0.5, ``k~.q~``.
 [2] escalares por cabeza V: ``e_t``, ``beta_t``; de la cinta, ``e`` de cada fila a
     reproducir, ``rho_j`` (producto de las ``e`` posteriores) y ``E_R``.
 [3] tensor cores (m16n8k16, fp16 x fp16 -> fp32): ``U = S X^T`` por tile de 16 filas del
     estado y ``G = K X^T`` (Gram: 8 filas de cinta y los tokens 0..7), con ``X`` las 18
     columnas ``k~_0..8, q~_0..8``.
-[4] caminos del arbol (``MX``: se sube por ``padre`` multiplicando ``e``) y coeficientes.
+[4] caminos del arbol (``MX``: se sube por ``padre`` multiplicando ``e``), coeficientes.
 [5] sistema triangular por fila del estado: ``d~_t = fp16(d_t)`` y ``o_t``.
 [6] salida (SK-25 modo 0 con la compuerta de Qwen4): ``x = o (peso sigmoid(z))``,
     Hadamard de 128 por cabeza y norma RMS de ``o``. Escribe ``y`` en fp32.
-[7] estado tras el token 0: ``S <- e_0 E_R S + sum_j e_0 rho_j dr_j kr_j^T + d~_0 k~_0^T``.
+[7] estado tras el token 0:
+    ``S <- e_0 E_R S + sum_j e_0 rho_j dr_j kr_j^T + d~_0 k~_0^T``.
 [8] cinta: fila ``t - 1`` = token ``t`` (1 <= t < T): ``k~_t``, ``d~_t`` y ``e_t``.
 sk50b: maximo absoluto de la fila de 4096, int8 por token y su escala.
 
 Precisiones
 -----------
-* fp16 en memoria: q, k, v, a, b, z (entradas), el estado, y en la cinta ``k~`` y ``d~``.
-* fp32 en memoria: A_log, dt_bias, peso de la norma, ``e`` de la cinta y la salida ``y``.
+* fp16 en memoria: q, k, v, a, b, z (entradas), el estado y, en la cinta, ``k~`` y
+  ``d~``.
+* fp32 en memoria: A_log, dt_bias, peso de la norma, ``e`` de la cinta y la salida
+  ``y``.
 * fp32 en registros: todo lo demas, con redondeo IEEE al mas cercano operacion por
   operacion (``fma`` es una sola operacion). ``k~``, ``q~`` y ``d~`` son CANONICOS en
   fp16: se redondean una vez y esa version entra en todas las cuentas (son los operandos
@@ -61,7 +64,9 @@ Precisiones
 * El termino propio ``k~_t.q~_t`` sale siempre del prologo, nunca de la Gram: asi la
   cuenta de un token no depende de su posicion en el paso, y un arbol da bit a bit lo
   mismo que cada uno de sus caminos corrido como cadena.
-* El kernel corre con FTZ (un resultado subnormal va a cero); numpy no.
+* El kernel corre con FTZ: un operando o un resultado fp32 subnormal vale cero con su
+  signo. Aca lo hacen ``mul``, ``suma`` y ``fma`` con el resultado y ``ftz`` con lo que
+  se lee en fp32 (pasa cuando se multiplican varias ``e`` chicas: ``e`` llega a 1.8e-35).
 
 Reproducir el camino aceptado en otro kernel (materializar un estado) es aplicar, en
 orden, ``S <- e S + d~ k~^T`` con las filas de la cinta: sin productos con el estado.
@@ -87,9 +92,10 @@ ESCALA_Q = _F(0.08838834764831845)
 ABSMAX_MIN = _F(1e-10)
 INV_127 = _F(1.0 / 127.0)
 _UNO = _F(1.0)
+_MIN_NORMAL = _F(2.0**-126)
 _L32 = np.arange(32)
 _L16 = np.arange(16)
-# fila del tile (de 16) que resuelve cada carril: g + 8 (tq & 1), con g = l >> 2, tq = l & 3
+# fila del tile (de 16) que resuelve el carril l: g + 8 (tq & 1), g = l >> 2, tq = l & 3
 FILA_DE_CARRIL = (_L32 >> 2) + 8 * (_L32 & 1)
 # signo de la Hadamard entre tiles de 16 filas: (-1)^popcount(w & w')
 _SIGNO = np.array(
@@ -104,8 +110,24 @@ def a_f16(x):
         return np.asarray(x, np.float32).astype(np.float16).astype(np.float32)
 
 
+def ftz(x):
+    """Un fp32 subnormal pasa a cero con su signo (lo que hace ``.ftz``)."""
+    x = np.asarray(x, np.float32)
+    return np.where(np.abs(x) < _MIN_NORMAL, np.copysign(_F(0.0), x), x)
+
+
+def mul(a, b):
+    """mul.rn.ftz.f32."""
+    return ftz(np.asarray(a, np.float32) * np.asarray(b, np.float32))
+
+
+def suma(a, b):
+    """add.rn.ftz.f32."""
+    return ftz(np.asarray(a, np.float32) + np.asarray(b, np.float32))
+
+
 def fma(a, b, c):
-    """fma.rn.f32 exacta: producto exacto en fp64, suma redondeada a impar, fp32."""
+    """fma.rn.ftz.f32: producto exacto en fp64, suma redondeada a impar, fp32."""
     p = np.asarray(a, np.float32).astype(np.float64) * np.asarray(b, np.float32)
     c = np.asarray(c, np.float32).astype(np.float64)
     s = np.asarray(p + c)
@@ -114,13 +136,13 @@ def fma(a, b, c):
     par = (s.view(np.int64) & 1) == 0
     lado = np.where(err > 0, np.inf, -np.inf)
     s = np.where((err != 0) & par, np.nextafter(s, lado), s)
-    return s.astype(np.float32)
+    return ftz(s.astype(np.float32))
 
 
 def exp_det(t):
     """exp(t): t = k ln2 + r y Taylor de grado 7 en r (la de sk41). |t| <= 80."""
     t = np.minimum(np.maximum(np.asarray(t, np.float32), _F(-80.0)), _F(80.0))
-    kf = np.rint(t * _F(1.4426950408889634))
+    kf = np.rint(mul(t, _F(1.4426950408889634)))
     r = fma(kf, _F(-0.693145751953125), t)
     r = fma(kf, _F(-1.428606765330187e-06), r)
     p = _UNO / _F(5040.0)
@@ -129,7 +151,7 @@ def exp_det(t):
     p = fma(p, r, _F(0.5))
     p = fma(p, r, _UNO)
     p = fma(p, r, _UNO)
-    return p * np.ldexp(_UNO, kf.astype(np.int32)).astype(np.float32)
+    return mul(p, np.ldexp(_UNO, kf.astype(np.int32)).astype(np.float32))
 
 
 def rec_det(d):
@@ -145,9 +167,9 @@ def rsqrt_det(x):
     """1/sqrt(x) para x > 0 normal: semilla por bits y 3 pasos de Newton."""
     x = np.asarray(x, np.float32)
     y = (np.int32(0x5F3759DF) - (x.view(np.int32) >> 1)).view(np.float32)
-    nhx = x * _F(-0.5)
+    nhx = mul(x, _F(-0.5))
     for _ in range(3):
-        y = y * fma(nhx * y, y, _F(1.5))
+        y = mul(y, fma(mul(nhx, y), y, _F(1.5)))
     return y
 
 
@@ -155,24 +177,24 @@ def softplus_det(x):
     """log(1 + exp(x)) = max(x, 0) + 2 atanh(s), s = u / (2 + u), u = exp(-|x|)."""
     x = np.asarray(x, np.float32)
     u = exp_det(-np.abs(x))
-    s = u * rec_det(u + _F(2.0))
-    w = s * s
+    s = mul(u, rec_det(suma(u, _F(2.0))))
+    w = mul(s, s)
     p = _UNO / _F(15.0)
     for den in (13.0, 11.0, 9.0, 7.0, 5.0, 3.0):
         p = fma(p, w, _UNO / _F(den))
     p = fma(p, w, _UNO)
-    return fma(s * _F(2.0), p, np.maximum(x, _F(0.0)))
+    return fma(mul(s, _F(2.0)), p, np.maximum(x, _F(0.0)))
 
 
 def sigmoide_det(x):
-    return rec_det(exp_det(-np.asarray(x, np.float32)) + _UNO)
+    return rec_det(suma(exp_det(-np.asarray(x, np.float32)), _UNO))
 
 
 def suma_warp(v):
     """Mariposa de shfl_xor 16, 8, 4, 2, 1 sobre los 32 carriles del ultimo eje."""
     v = np.asarray(v, np.float32)
     for m in (16, 8, 4, 2, 1):
-        v = v + v[..., _L32 ^ m]
+        v = suma(v, v[..., _L32 ^ m])
     return v[..., 0]
 
 
@@ -197,21 +219,21 @@ def mma(a, b):
 
 
 def _suma4(p):
-    return ((p[:, 0] + p[:, 1]) + p[:, 2]) + p[:, 3]
+    return suma(suma(suma(p[:, 0], p[:, 1]), p[:, 2]), p[:, 3])
 
 
 def normalizar(x, escala=None):
     """[1] l2 de 128 fp16 (el carril l tiene 4l..4l+3), por ``escala``, a fp16."""
     x = x.astype(np.float32).reshape(32, 4)
-    r = rsqrt_det(suma_warp(_suma4(x * x)) + EPS)
+    r = rsqrt_det(suma(suma_warp(_suma4(mul(x, x))), EPS))
     if escala is not None:
-        r = r * escala
-    return a_f16(x * r).reshape(KD)
+        r = mul(r, escala)
+    return a_f16(mul(x, r)).reshape(KD)
 
 
 def punto(x, y):
     """[1] producto de dos vectores canonicos de 128, con la reduccion del warp."""
-    return suma_warp(_suma4((x * y).reshape(32, 4)))
+    return suma_warp(_suma4(mul(x, y).reshape(32, 4)))
 
 
 def cinta_k(cinta, slot, fila, ih):
@@ -241,7 +263,7 @@ def caminos(ee, pp):
         c, acc = t + 1, _UNO
         for _ in range(TMAX + 1):
             mx[t, c] = acc
-            acc = acc * ee[c]
+            acc = mul(acc, ee[c])
             c = pp[c]
     return mx
 
@@ -251,21 +273,21 @@ def _salida(o, x):
     xw = x.reshape(TMAX, 8, 16)
     for m in (1, 2, 4, 8):
         otro = xw[..., _L16 ^ m]
-        xw = np.where(_L16 & m, otro - xw, otro + xw)
+        xw = suma(otro, np.where(_L16 & m, -xw, xw))
     rot = np.empty_like(xw)
     for w in range(8):
         acc = _SIGNO[w, 0] * xw[:, 0]
         for x_ in range(1, 8):
-            acc = acc + _SIGNO[w, x_] * xw[:, x_]
+            acc = suma(acc, _SIGNO[w, x_] * xw[:, x_])
         rot[:, w] = acc
     # suma de cuadrados: cada fila esta en dos carriles del warp (da el doble)
-    o2 = (o * o).reshape(TMAX, 8, 16)
+    o2 = mul(o, o).reshape(TMAX, 8, 16)
     parcial = suma_warp(o2[..., FILA_DE_CARRIL])
     tot = parcial[:, 0]
     for w in range(1, 8):
-        tot = tot + parcial[:, w]
-    rsn = rsqrt_det(tot * _F(1.0 / 256.0) + EPS) * ESCALA_Q
-    return (rot * rsn[:, None, None]).reshape(TMAX, VD)
+        tot = suma(tot, parcial[:, w])
+    rsn = mul(rsqrt_det(suma(mul(tot, _F(1.0 / 256.0)), EPS)), ESCALA_Q)
+    return mul(rot, rsn[:, None, None]).reshape(TMAX, VD)
 
 
 def gdn_decode(
@@ -289,9 +311,7 @@ def gdn_decode(
         ``o`` [tokens, 32, 128] fp32, la salida de la recurrencia antes de la norma
         (el kernel no la escribe; sirve para comparar con el oraculo).
     """
-    A_log = np.asarray(A_log, np.float32)
-    dt_bias = np.asarray(dt_bias, np.float32)
-    peso = np.asarray(peso, np.float32)
+    A_log, dt_bias, peso = ftz(A_log), ftz(dt_bias), ftz(peso)
     o_dep = np.zeros((a.shape[0], HV, VD), np.float32)
     for n in range(len(cu) - 1):
         # [0] control. El kernel hace la cuenta igual con un pedido invalido (indices
@@ -322,31 +342,31 @@ def gdn_decode(
             for hvl in range(2):
                 hv = 2 * ih + hvl
                 # [2] escalares
-                nea = exp_det(A_log[hv]) * _F(-1.0)
+                nea = mul(exp_det(A_log[hv]), _F(-1.0))
                 av = np.array([a[filas[t], hv] for t in range(TMAX)], np.float32)
-                e = exp_det(nea * softplus_det(av + dt_bias[hv]))
+                e = exp_det(mul(nea, softplus_det(suma(av, dt_bias[hv]))))
                 bv = np.array([b[filas[t], hv] for t in range(TMAX)], np.float32)
                 beta = sigmoide_det(bv)
                 ee = np.concatenate([[_UNO], e]).astype(np.float32)
                 er = np.array(
                     [cinta_e(cinta, slot, jj[j])[hv] for j in range(TM)], np.float32
                 )
-                er = np.where(vale, er, _UNO)
+                er = np.where(vale, ftz(er), _UNO)
                 rho = np.ones(TM, np.float32)
                 for j in range(TM - 2, -1, -1):
-                    rho[j] = rho[j + 1] * er[j + 1]
-                e_r = rho[0] * er[0]
+                    rho[j] = mul(rho[j + 1], er[j + 1])
+                e_r = mul(rho[0], er[0])
                 rho = np.where(vale, rho, _F(0))
                 # [4] caminos y coeficientes
                 mx = caminos(ee, pp)
-                c_a = mx[:, 0] * e_r
-                pr = mx[:, 0][:, None] * rho[None, :]
-                crk = pr * gr[:8, :TMAX].T
-                crq = pr * gr[:8, TMAX:].T
-                ctk = mx[:, 1:9] * gr[8:, :TMAX].T
-                ctq = mx[:, 1:9] * gr[8:, TMAX:].T
-                c0 = ee[1] * e_r
-                w3 = ee[1] * rho
+                c_a = mul(mx[:, 0], e_r)
+                pr = mul(mx[:, 0][:, None], rho[None, :])
+                crk = mul(pr, gr[:8, :TMAX].T)
+                crq = mul(pr, gr[:8, TMAX:].T)
+                ctk = mul(mx[:, 1:9], gr[8:, :TMAX].T)
+                ctq = mul(mx[:, 1:9], gr[8:, TMAX:].T)
+                c0 = mul(ee[1], e_r)
+                w3 = mul(ee[1], rho)
                 # [3] productos con el estado
                 sm = h[s, hv].astype(np.float32)
                 u = mma(sm, xb)
@@ -368,19 +388,19 @@ def gdn_decode(
                         acc = fma(-crk[t, j], dr[j], acc)
                     for i in range(t):
                         acc = fma(-ctk[t, i], dt[i], acc)
-                    dt[t] = a_f16(beta[t] * acc)
-                    acc = c_a[t] * u[:, TMAX + t]
+                    dt[t] = a_f16(mul(beta[t], acc))
+                    acc = mul(c_a[t], u[:, TMAX + t])
                     for j in range(TM):
                         acc = fma(crq[t, j], dr[j], acc)
                     for i in range(t):
                         acc = fma(ctq[t, i], dt[i], acc)
                     o[t] = fma(kq[t], dt[t], acc)
                 # [6] salida
-                yy = _salida(o, o * (peso[None, :] * sigmoide_det(zt)))
+                yy = _salida(o, mul(o, mul(peso[None, :], sigmoide_det(zt))))
                 # [7] estado tras el token 0
-                sn = sm * c0
+                sn = mul(sm, c0)
                 for j in range(TM):
-                    sn = fma((w3[j] * dr[j])[:, None], kr[j][None, :], sn)
+                    sn = fma(mul(w3[j], dr[j])[:, None], kr[j][None, :], sn)
                 sn = fma(dt[0][:, None], kt[0][None, :], sn)
                 with np.errstate(over="ignore"):
                     h[s, hv] = sn.astype(np.float16)
@@ -415,11 +435,11 @@ def gdn_q8(y, gscale):
     Returns:
         (q int8 [tokens, 4096], esc fp32 [tokens]).
     """
-    y = np.asarray(y, np.float32)
+    y = ftz(y)
     absmax = np.maximum(np.abs(y).max(axis=1), ABSMAX_MIN)
-    mult = _F(127.0) * rec_q8(absmax)
-    q8 = np.rint(y * mult[:, None]).astype(np.int32).astype(np.int8)
-    return q8, (absmax * INV_127) * _F(gscale)
+    mult = mul(_F(127.0), rec_q8(absmax))
+    q8 = np.rint(mul(y, mult[:, None])).astype(np.int32).astype(np.int8)
+    return q8, mul(mul(absmax, INV_127), ftz(gscale))
 
 
 def reproducir(s, cinta, slot, filas, hv):
@@ -432,7 +452,7 @@ def reproducir(s, cinta, slot, filas, hv):
         e = cinta_e(cinta, slot, f)[hv]
         d = cinta_d(cinta, slot, f, hv).astype(np.float32)
         kk = cinta_k(cinta, slot, f, hv // 2).astype(np.float32)
-        s = fma(d[:, None], kk[None, :], s * e)
+        s = fma(d[:, None], kk[None, :], mul(s, e))
     return s
 
 

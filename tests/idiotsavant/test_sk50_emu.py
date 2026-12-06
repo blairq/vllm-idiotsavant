@@ -3,8 +3,8 @@
 
 Que garantiza:
 
-- `sk50_emu` (la especificacion de los kernels), token por token, da lo que da el oraculo
-  de transformers: `torch_recurrent_gated_delta_rule` y la capa
+- `sk50_emu` (la especificacion de los kernels), token por token, da lo que da el
+  oraculo de transformers: `torch_recurrent_gated_delta_rule` y la capa
   `Qwen4MoeTextGatedDeltaNet` con la geometria real (16 cabezas K, 32 V, 128, conv 4,
   compuerta sigmoide) y pesos al azar. La cota es el redondeo a fp16 del estado y de los
   vectores canonicos; los errores medidos estan en `COTAS`.
@@ -16,8 +16,8 @@ Que garantiza:
   y el int8 por token queda a medio paso de la escala.
 - Un lote da lo mismo que cada pedido solo; un pedido invalido no escribe nada.
 - El FUENTE de los dos kernels, compilado para CPU con un emulador de warp (fibras; mma,
-  shfl y barreras se resuelven cuando llega el warp o el bloque), escribe los mismos bits
-  que `sk50_emu`, con los hilos y los bloques corridos en tres ordenes distintos (una
+  shfl y barreras se resuelven cuando llega el warp o el bloque), escribe los mismos
+  bits que `sk50_emu`, con los hilos y los bloques corridos en tres ordenes (una
   carrera en shared o en la cinta se veria como diferencia). No prueba el hardware ni el
   codigo que genera nvcc: la mma del emulador es el MODELO de la emulacion (suma exacta
   redondeada una vez), no la HMMA real.
@@ -42,16 +42,17 @@ RAIZ = pathlib.Path(__file__).resolve().parents[2]
 CUDA = RAIZ / "vllm/idiotsavant/kernels/cuda"
 QKV = 8192  # fila de la salida de la conv: q [2048] | k [2048] | v [4096]
 
-# Error relativo (norma) maximo admitido; al lado, lo medido al escribir el test.
+# Error relativo (norma) maximo admitido; al lado, lo medido al escribir el test. En 300
+# tokens de a uno contra el oraculo el error no crece: de 3.6e-4 a 3.9e-4 en o y estado.
 COTAS = {
-    "recurrencia_o": 1e-3,  # 4.3e-4
-    "recurrencia_estado": 1e-3,  # 3.6e-4
-    "capa_norma": 1e-3,  # 4.0e-4
-    "capa_estado": 1e-3,  # 3.4e-4
-    "cadena_o": 5e-4,  # 2.0e-4
-    "cadena_estado": 5e-4,  # 1.7e-4
-    "cinta_estado": 1e-3,  # 4.2e-4
-    "salida": 2e-6,  # 6.3e-7
+    "recurrencia_o": 1e-3,  # 3.6e-4
+    "recurrencia_estado": 1e-3,  # 3.7e-4
+    "capa_norma": 2e-3,  # 6.9e-4 (z, a y b entran redondeados a fp16)
+    "capa_estado": 2e-3,  # 6.0e-4
+    "cadena_o": 5e-4,  # 1.1e-4
+    "cadena_estado": 5e-4,  # 2.4e-4
+    "cinta_estado": 1e-3,  # 2.8e-4
+    "salida": 2e-6,  # 1.2e-7
 }
 
 
@@ -150,9 +151,9 @@ def emular(lz):
     )  # fmt: skip
 
 
-# ---------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # oraculo
-# ---------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 
 
 @pytest.fixture(scope="module")
@@ -172,7 +173,7 @@ def _g_beta(torch, par, ent):
 
 
 def recurrencia_oraculo(oraculo, par, ent, estado_vk):
-    """Los tokens de `ent` en secuencia. Devuelve (o [T, 32, 128], estado [32, v, k])."""
+    """Los tokens de `ent` en secuencia. Devuelve (o [T, 32, 128], estado [32, v, k])"""
     torch, modelo = oraculo
     q, k, v = (torch.from_numpy(x.astype(np.float32))[None] for x in qkv_de(ent))
     g, beta = _g_beta(torch, par, ent)
@@ -192,8 +193,12 @@ def test_un_token_por_paso_contra_la_recurrencia_del_oraculo(oraculo):
     o = np.concatenate([ses.paso(filas(ent, [t]), [0, 1], [-1])[0] for t in range(20)])
     o_ref, s_ref = recurrencia_oraculo(oraculo, par, ent, h0)
     errores = rel(o, o_ref), rel(ses.h[1], s_ref)
-    print(f"\nrecurrencia, 20 tokens de a uno: o {errores[0]:.2e} estado {errores[1]:.2e}")
-    assert errores[0] < COTAS["recurrencia_o"] and errores[1] < COTAS["recurrencia_estado"]
+    print(
+        f"\nrecurrencia, 20 tokens de a uno: o {errores[0]:.2e} estado {errores[1]:.2e}"
+    )
+    assert (
+        errores[0] < COTAS["recurrencia_o"] and errores[1] < COTAS["recurrencia_estado"]
+    )
     por_token = [rel(o[t], o_ref[t]) for t in range(20)]
     assert max(por_token) < 2 * COTAS["recurrencia_o"], por_token
 
@@ -291,9 +296,9 @@ def test_capa_del_oraculo_token_por_token(oraculo, monkeypatch):
     assert max(err_q8) < 0.05
 
 
-# ---------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # cadena, arbol y cinta
-# ---------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 
 
 def test_cadena_en_un_paso_igual_a_token_por_token(oraculo):
@@ -385,7 +390,10 @@ def test_cinta_reproduce_el_prefijo_aceptado(oraculo):
     # ser el que da la regla sobre el estado y la cinta que dejo el paso.
     previos = [int(antes[2][1][j]) for j in range(antes[3][0] - 1)]
     inicio = np.stack(
-        [E.reproducir(antes[0][1][hv], antes[1][1][None], 0, previos, hv) for hv in range(E.HV)]
+        [
+            E.reproducir(antes[0][1][hv], antes[1][1][None], 0, previos, hv)
+            for hv in range(E.HV)
+        ]
     )
     _, s_ref = recurrencia_oraculo(oraculo, par, filas(ent, cam), inicio)
     aceptadas = [t - 1 for t in cam[1:]]
@@ -399,9 +407,9 @@ def test_cinta_reproduce_el_prefijo_aceptado(oraculo):
     assert err < COTAS["cinta_estado"] and err_o < COTAS["recurrencia_o"]
 
 
-# ---------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # salida, lote, funciones propias
-# ---------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 
 
 def test_salida_es_norma_con_compuerta_hadamard_e_int8(oraculo):
@@ -477,14 +485,14 @@ def test_funciones_propias_cerca_de_las_exactas():
     assert E.fma(a, a, np.float32(-(2.0**-60))) == np.float32(1 + 2.0**-11)
 
 
-# ---------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # El fuente de los kernels en CPU. Del .cu se saca el tramo PTX-INICIO..PTX-FIN (asm en
 # linea) y se pone este emulador: cada hilo es una fibra; shfl y mma se resuelven cuando
-# los 32 hilos del warp llegaron a la instruccion y la barrera cuando llego el bloque. La
-# shared arranca envenenada (NaN) en cada bloque, los arreglos van pegados a una pagina
-# sin permisos y el binario se arma con UBSan (cargas desalineadas, desbordes). Los hilos
-# corren en orden creciente, decreciente o al azar, y los bloques tambien.
-# ---------------------------------------------------------------------------------------
+# los 32 hilos del warp llegaron a la instruccion y la barrera cuando llego el bloque.
+# La shared arranca envenenada (NaN) en cada bloque, los arreglos van pegados a una
+# pagina sin permisos y el binario se arma con UBSan (cargas desalineadas, desbordes).
+# Los hilos corren en orden creciente, decreciente o al azar, y los bloques tambien.
+# --------------------------------------------------------------------------------------
 _PRELUDIO = r"""
 #include <sys/mman.h>
 #include <ucontext.h>
@@ -506,21 +514,33 @@ struct alignas(16) uint4 { unsigned x, y, z, w; };
 struct alignas(8) float2 { float x, y; };
 struct alignas(16) float4 { float x, y, z, w; };
 static inline uint2 make_uint2(unsigned x, unsigned y) { return {x, y}; }
-static inline uint4 make_uint4(unsigned x, unsigned y, unsigned z, unsigned w) { return {x, y, z, w}; }
+static inline uint4 make_uint4(unsigned x, unsigned y, unsigned z, unsigned w) {
+    return {x, y, z, w};
+}
 static inline float2 make_float2(float x, float y) { return {x, y}; }
-static inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
+static inline float4 make_float4(float x, float y, float z, float w) {
+    return {x, y, z, w};
+}
 static inline int min(int a, int b) { return a < b ? a : b; }
 static inline int max(int a, int b) { return a > b ? a : b; }
 static inline unsigned min(unsigned a, unsigned b) { return a < b ? a : b; }
 static inline unsigned max(unsigned a, unsigned b) { return a > b ? a : b; }
 template <class T> static inline T __ldg(const T* p) { return *p; }
-static inline float __fmaf_rn(float a, float b, float c) { return fmaf(a, b, c); }
-static inline float __fmul_rn(float a, float b) { return a * b; }
-static inline float __fadd_rn(float a, float b) { return a + b; }
+// .ftz: un operando o un resultado subnormal vale cero con su signo
+static inline float ftz(float x) { return fabsf(x) < 0x1p-126f ? copysignf(0.f, x) : x; }
+static inline float __fmaf_rn(float a, float b, float c) {
+    return ftz(fmaf(ftz(a), ftz(b), ftz(c)));
+}
+static inline float __fmul_rn(float a, float b) { return ftz(ftz(a) * ftz(b)); }
+static inline float __fadd_rn(float a, float b) { return ftz(ftz(a) + ftz(b)); }
 static inline int __float_as_int(float x) { int r; memcpy(&r, &x, 4); return r; }
-static inline unsigned __float_as_uint(float x) { unsigned r; memcpy(&r, &x, 4); return r; }
+static inline unsigned __float_as_uint(float x) {
+    unsigned r; memcpy(&r, &x, 4); return r;
+}
 static inline float __int_as_float(int x) { float r; memcpy(&r, &x, 4); return r; }
-static inline float __uint_as_float(unsigned x) { float r; memcpy(&r, &x, 4); return r; }
+static inline float __uint_as_float(unsigned x) {
+    float r; memcpy(&r, &x, 4); return r;
+}
 static inline int __float2int_rn(float x) { return (int)lrintf(x); }
 static inline int __popc(unsigned x) { return __builtin_popcount(x); }
 struct Dim3 { unsigned x, y, z; };
@@ -548,7 +568,9 @@ static inline unsigned f2h(float x) {
     return b;
 }
 static inline void st_si_f32(unsigned p, float* d, float x) { if (p) *d = x; }
-static inline void st_si_u16(unsigned p, unsigned short* d, unsigned x) { if (p) *d = (unsigned short)x; }
+static inline void st_si_u16(unsigned p, unsigned short* d, unsigned x) {
+    if (p) *d = (unsigned short)x;
+}
 static inline void st_si_u32x2(unsigned p, unsigned short* d, unsigned x, unsigned y) {
     if (p) *reinterpret_cast<uint2*>(d) = make_uint2(x, y);
 }
@@ -579,8 +601,8 @@ static inline float __shfl_xor_sync(unsigned, float v, int m) {
     ceder(EN_SHFL);
     return hilos[actual].x;
 }
-static inline void mma16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                         unsigned b0, unsigned b1) {
+static inline void mma16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2,
+                         unsigned a3, unsigned b0, unsigned b1) {
     Hilo& h = hilos[actual];
     h.a[0] = a0; h.a[1] = a1; h.a[2] = a2; h.a[3] = a3; h.b[0] = b0; h.b[1] = b1;
     h.c = c;
@@ -600,8 +622,8 @@ static void resolver_shfl(Hilo* w) {
 //   A: a0 = fila g, k (2tq, 2tq+1); a1 = fila g+8, mismos k; a2, a3 = idem con k + 8
 //   B: b0 = k (2tq, 2tq+1) de la columna g; b1 = k + 8
 //   C: c0, c1 = fila g, columnas 2tq, 2tq+1; c2, c3 = fila g+8
-// La suma es el modelo de sk50_emu.mma: en fp64, en el orden de las columnas fisicas del
-// llamador (k = 2tq, 2tq+1, 2tq+8, 2tq+9 para tq = 0..3), un redondeo a fp32.
+// La suma es el modelo de sk50_emu.mma: en fp64, en el orden de las columnas fisicas
+// del llamador (k = 2tq, 2tq+1, 2tq+8, 2tq+9 para tq = 0..3), un redondeo a fp32.
 static void resolver_mma(Hilo* w) {
     double A[16][16], B[16][8];
     for (int t = 0; t < 32; ++t) {
@@ -688,16 +710,17 @@ static struct {
     signed char* q8;
 } g;
 static void k50() {
-    sk50_gdn_decode(g.A_log, g.dt_bias, g.peso, g.a, g.b, g.qkv, g.qkv + 2048, g.qkv + 4096,
-                    g.z, 32, 8192, 8192, 8192, 4096, g.h, 32 * 128 * 128, g.cu, g.sidx, g.nacc,
-                    g.slots, g.camino, g.padre, g.cinta, g.y);
+    sk50_gdn_decode(g.A_log, g.dt_bias, g.peso, g.a, g.b, g.qkv, g.qkv + 2048,
+                    g.qkv + 4096, g.z, 32, 8192, 8192, 8192, 4096, g.h, 32 * 128 * 128,
+                    g.cu, g.sidx, g.nacc, g.slots, g.camino, g.padre, g.cinta, g.y);
 }
 static void k50b() { sk50b_gdn_q8(g.y, g.gscale, g.q8, g.esc); }
 // Buffer alineado a 16 bytes y pegado (a menos de 16) a una pagina sin permisos.
 static void* reservar(size_t n) {
     const size_t pag = sysconf(_SC_PAGESIZE), n16 = (n + 15) / 16 * 16;
     const size_t tot = (n16 + pag - 1) / pag * pag;
-    void* m = mmap(nullptr, tot + 2 * pag, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* m = mmap(nullptr, tot + 2 * pag, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) fallo("mmap");
     unsigned char* p = (unsigned char*)m;
     mprotect(p, pag, PROT_NONE);
@@ -740,7 +763,7 @@ int main(int, char** argv) {
     const int nbl = (int)(H * N);
     for (int i = 0; i < nbl; ++i) {
         int bl = orden == 1 ? nbl - 1 - i : i;
-        if (orden == 2) bl = (int)(((size_t)i * 7 + 3) % nbl);      // 7 no divide a 16 N
+        if (orden == 2) bl = (int)(((size_t)i * 7 + 3) % nbl);     // 7 no divide a 16 N
         blockIdx.x = bl % H;
         blockIdx.y = bl / H;
         memset(sm_mem, 0xFF, sizeof sm_mem);
@@ -764,9 +787,10 @@ int main(int, char** argv) {
 }
 """
 
-_ORDEN_ENTRADA = (
-    "A_log dt_bias peso a b qkv z h cu sidx nacc slots camino padre cinta y gscale"
-).split()
+_ORDEN_ENTRADA = [
+    "A_log", "dt_bias", "peso", "a", "b", "qkv", "z", "h", "cu", "sidx", "nacc",
+    "slots", "camino", "padre", "cinta", "y", "gscale",
+]  # fmt: skip
 
 
 def fuente_sin_ptx(nombre):
