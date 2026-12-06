@@ -1076,7 +1076,8 @@ def datos_de_checkpoint(dir_ck, receta: Receta, cfg):
     config = json.loads((dir_ck / "config.json").read_text())
     tiene = config.get("residual_rotation") or {}
     quiere = bloque_rotacion(Plan(receta, cfg))
-    if tiene.get("familias") != quiere["familias"]:
+    # Un checkpoint sin rotar (D1, q4-w4) no trae el bloque: sus familias son {}.
+    if (tiene.get("familias") or {}) != quiere["familias"]:
         raise SystemExit(
             f"{dir_ck}: su residual_rotation no es la de la receta (familias "
             f"{sorted(tiene.get('familias') or {})} contra {sorted(quiere['familias'])}"

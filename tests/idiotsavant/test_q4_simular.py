@@ -413,3 +413,18 @@ def test_soltar_rompe_el_ciclo_de_los_expertos(chico):
         gc.enable()
     gc.collect()
     assert vivos == [True, False]
+
+
+def test_pesos_de_checkpoint_sin_rotar_y_rotado(chico, tmp_path):
+    """--pesos-de acepta un checkpoint sin bloque de rotacion con la receta sin
+    rotar (el servido hoy) y corta si la receta pide rotar."""
+    import json
+
+    cfg = chico.mod.cfg
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {}}))
+    (tmp_path / "informe_q4.json").write_text("{}")
+    sin = sim.Receta(n0=64.0, rotar=(), router_rot=False, kv="fp", a8=False)
+    assert sim.bloque_rotacion(sim.Plan(sin, cfg))["familias"] == {}
+    sim.datos_de_checkpoint(tmp_path, sin, cfg)
+    with pytest.raises(SystemExit, match="residual_rotation"):
+        sim.datos_de_checkpoint(tmp_path, sim.Receta(n0=64.0), cfg)
