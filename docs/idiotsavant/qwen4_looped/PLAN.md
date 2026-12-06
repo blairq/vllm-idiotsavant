@@ -316,6 +316,9 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
   (`test_q4_vllm_vs_hf.py`): carga de pesos y recorrido de capas.
 - [x] Kernels de la HC (`sk40`, `sk40b`, `sk41`, `sk42`): fuente, emulación y tests. En
   la placa: `test_sk40.py`, `test_sk41.py`, `test_sk42.py` y los tiempos.
+- [x] Kernels del MoE (`sk43_router`, `sk23m`): fuente, emulación y tests. En la placa:
+  `test_sk43.py`, `test_sk23m.py`, los tiempos, y habilitar la fusión del experto
+  compartido en CUDA (ANALISIS §15.5).
 - [x] `borrador_config.py`: qué claves del `config.json` del ejemplo (formato SGLang)
   lee `qwen3_dflash2` y cuáles le faltan (5.2). Para el ejemplo no falta ninguna.
 - [ ] Fuentes `.cu` de los kernels nuevos: acá se compilan a PTX, se auditan y se miran

@@ -62,6 +62,9 @@ def _produccion():
         ("sk40b_hc_norma_at.cu", "sk40b_hc_norma_at", [], 8, 0),
         ("sk41_hc_compuerta.cu", "sk41_hc_compuerta", [], 4, 0),
         ("sk42_had_q8.cu", "sk42_had_q8", [], 8, 0),
+        # Qwen4-35B-A3B: MoE.
+        ("sk43_router.cu", "sk43_router", [], 8, 0),
+        ("sk23m_silu_had_q8.cu", "sk23m", [], 1, 0),
     ]
 
 

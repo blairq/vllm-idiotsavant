@@ -946,3 +946,41 @@ literal de las funciones de `genesis-vllm-patches`. No corrió con pesos reales 
   mismo que el defecto del fork.
 - Los archivos del borrador de RadixArk no están en el repo: los tests leen el
   checkpoint de la ruta de `Q4_BORRADOR_CKPT` y se saltean si no está.
+
+### 15.5 Kernels del MoE (§11.3; plan 4.2)
+
+Escritos `sk43_router` y `sk23m` (fuente `sk23m_silu_had_q8.cu`), con emulaciones y
+tests. Compilan, sin derrame, y pasan el auditor con `--estricto`.
+
+| Entrada | PTX arit / cvt | SASS arit / cvt | Registros | Bloques por SM |
+| --- | --- | --- | --- | --- |
+| `sk43_router` | 87 / 128 | 216 / 0 | 78 | 3 |
+| `sk23m` | 101 / 50 | 150 / 18 | 65 | 16 |
+
+- **`sk43_router`**: GEMV 257 × 2048 con acumulador fp32 (los logits salen iguales bit a
+  bit: el producto de dos fp16 es exacto en fp32), top-8 **entero** sobre los bits de los
+  logits (la exponencial no decide; los empates van al índice menor), pesos renormalizados
+  sobre los 8, y los índices que hoy arma `moe_align_block_size`, en el formato que lee
+  Marlin. La ranura 8 es el experto compartido con peso `sigmoid(compuerta)`. Tope duro
+  de 36 filas.
+- **`sk23m`**: SiLU·mul en fp32 y, desde ahí, Hadamard 512, máximos y redondeo a int8
+  **enteros**. Diferencias a propósito con SK-23: no redondea a fp16 antes de rotar y una
+  fila de ceros da escala 0.
+- El punto flotante que queda está declarado: la GEMV del router, las exponenciales del
+  softmax, la sigmoide y la SiLU, y una escala por fila.
+- Contra `Qwen4MoeTextTopKRouter` de transformers: mismo conjunto de expertos en 181 de
+  181 filas; pesos a 5·10⁻⁷. La cadena completa del bloque MoE con `sk23m` da 0,8 % de
+  error por fila, que es el int8 de la entrada de `down`, no la ruta entera del kernel
+  (sin int8, 3·10⁻⁴).
+- Los dos fuentes corrieron en CPU sin modificar, compilados con `g++` (comprobación del
+  agente, fuera del repo): sin accesos fuera de rango, y `sk43` igual a la emulación.
+- **La fusión del experto compartido no está activa en CUDA.** Upstream solo la prende
+  en ROCm (`fused_moe/utils.py:55`). Para el paso 4 de §11.3 el fork tiene que
+  habilitarla (E = 257, top-k 9).
+- Marlin redondea el peso de ruteo a fp16 en el lanzamiento de `down`; la prueba de la
+  cadena no lo modela.
+- `sk43_router` usa 78 registros (3 bloques por SM). Dos variantes de carga dan 64 y 57
+  registros (4 bloques); cuál es más rápida se mide en la placa.
+- Sin probar: el relevo entre fases con bloques realmente concurrentes (`__threadfence`
+  y contador atómico), las tolerancias de las funciones aproximadas de la GPU, y Marlin
+  consumiendo estos índices con E = 257.
