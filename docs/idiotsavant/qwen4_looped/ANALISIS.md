@@ -793,6 +793,7 @@ target y solo si el perfil lo pide.
 | El borrador acepta poco sobre el modelo cuantizado y con loop | Aceptados por paso con T=1 y T=2 (plan 5.3, 5.4) | Reajustarlo contra el modelo servido; destrabar `fc` |
 | La especulación no paga por el costo del MoE por fila | G5: tok/s con y sin borrador | Bloque más corto; si no alcanza, sin especulación |
 | La plantilla jinja de `tokenizer-compat/` no da los mismos ids que el tokenizer oficial en el tráfico de agente | Tokenizar la calibración con los dos y comparar (fase 0) | Servir con el oficial (`trust_remote_code`) o portar el encoding |
+| El top-k del indexador empata en cero y cada implementación desempata distinto (§15.9) | Contar grupos con puntaje > 0 por consulta en contextos largos; comparar los índices del fork con los de la referencia | Mismo desempate en el fork que en la referencia (gana el índice menor) |
 | El softmax entero de la QSA pierde precisión contra el fp32 | Emulación entera contra la atención en float (plan 1.1) | Más bits en el exponente de punto fijo; el contrato sigue en 0 |
 
 Licencias: Qwen4-35B-A3B es Apache-2.0 y el adaptador es MIT (según sus fichas). Falta
@@ -1085,3 +1086,104 @@ de memoria compartida).
   tolerancias de `test_sk50.py` no son mediciones de GPU.
 - `ptxas` limita a 96 registros un bloque de 544 hilos e ignora `-maxrregcount`; el
   kernel entra justo, sin derrame.
+
+### 15.8 Simulador W4A8 y tubería de cuantización (§9; plan fases 1 y 2)
+
+Escritos `simular_w4a8.py` y `cuantizar_q4.py`, verificados en CPU sobre el modelo
+chico. **Nada corrió con los pesos reales, en la placa ni cargado por vLLM.**
+
+- **Simulador**: calibra sobre la referencia sin cuantizar (como el 27B), cuantiza con
+  `cuant.gptq` sobre `W·R` y simula con un observador sobre los ganchos de la
+  referencia. Con todo apagado da la referencia bit a bit, también con el loop; cada
+  interruptor cambia la entrada solo de las lineales que dice. `--n0` (encogimiento de
+  las Hessianas por experto) no tiene valor por defecto: hay que barrerlo.
+- **Cuantizador**: `calibrar` / `cuantizar` / `estado` / `ensayo`, reanudable y con las
+  dos etapas a la par. El checkpoint se relee con `cuant.leer_lineal` y
+  `cuant.leer_expertos` y da los pesos medidos; cortar y retomar deja los mismos
+  archivos. Comparte todo el código común con el simulador.
+- **El cargador del fork no va a tomar la PLE en FP8 de un checkpoint
+  compressed-tensors.** `nvidia/ple_layer.py` solo usa la tabla FP8 con su escala
+  cuando la cuantización del modelo es `Fp8Config`. El punto 2.4 del plan (copiar los
+  trozos FP8 oficiales) necesita ese cambio en el fork. Leído en el fuente, no corrido.
+- **HC y router cuantizados necesitan código del lado del servidor.** Las lineales de
+  la HC se construyen con `quant_config=None` (`nvidia/hyperconnection.py`). La
+  simulación de HC en int8 o W4A8 y de router en int8 se puede medir, pero servirla no
+  es solo cambiar el checkpoint; `cuantizar_q4.py` rechaza esas opciones.
+- **`opciones.py` no lee todavía el bloque de rotación nuevo.** El checkpoint lo
+  escribe bajo `residual_rotation` con `modo: entrada`, `semilla`, `bloque_entrada`,
+  `entrada` (familias), `had_entrada` y `bloque_down`. Hoy se toman `bloque_down` y
+  `had_entrada`; faltan `modo`, `semilla`, `bloque_entrada` y `entrada`, que nada
+  suponga un residuo rotado cuando `modo` es `entrada` (el borrador rotado de PN149
+  pide campos que este bloque no trae), y que `gdn_gates_in_qkvz` quede en falso. Los
+  signos no van en el config: salen de la semilla con `cuant.signos`.
+- **Nombre de la capa de atención.** transformers 5.26 renombra `full_attention` a
+  `indexed_attention` al cargar y así lo guarda; el fork solo conoce `full_attention`,
+  que es lo que dice el config publicado. El config de salida escribe siempre
+  `full_attention`.
+- **La emulación entera de `sk44` es lenta en CPU**: unos 0,17 s por posición. Sirve
+  para medir su error con pocas ventanas cortas, no para la calibración entera.
+- Estimado, sin medir: las Hessianas de una capa ocupan ~2,4 GB en disco, casi todo
+  por las de `gate_up` por experto.
+- Conviene simular en fp32 (`--dtype fp32`): en BF16 el producto del int8 por su
+  escala se redondea y ensucia la medición.
+
+### 15.9 Modelo chico fijo y desempate del indexador
+
+**Modelo.** Los tests que corren un modelo entero usan uno solo, guardado en
+`tests/idiotsavant/datos/q4_chico` (15 MB): 8 capas = 2 × [3 GDN + 1 QSA], ancho 128,
+4 flujos, 8 expertos de a 2 más el compartido, PLE en la capa 1, indexador con
+presupuesto 8, vocabulario 320. Los anchos son múltiplos de 128 (el grupo de GPTQ y
+lo que pide Marlin), así que el mismo modelo se cuantiza con `cuantizar_q4.py` y se
+puede servir. Pesos al azar en BF16, en varios shards y con las claves del config
+publicado. Junto a él van unas ventanas de tokens y lo que transformers da con ellas
+(estado después de cada capa y log p). `modelo_chico.py` lo arma, revisa las sumas y
+dice si una máquina lo rehace con los mismos bytes.
+
+- Con pesos al azar sirve para comprobar que las cuentas coinciden, no para medir
+  calidad: crestas, KL y aceptación del borrador no dicen nada del 35B.
+- Los kernels tienen las dimensiones del 35B escritas: sus tests arman módulos sueltos
+  con la geometría real, no salen de este modelo.
+- El arnés del fork en CPU sube `indexer_budget` en memoria, porque su sustituto de
+  QSA es denso. Los pesos son los mismos.
+
+**Desempate del indexador.** El puntaje de cada grupo de claves es una suma de ReLU:
+vale exactamente cero cuando ninguna cabeza del indexador da positivo, y entonces
+varios grupos empatan. `torch.topk` no fija cuál gana, y eligió distinto con la
+secuencia entera que token por token: en el modelo chico, `generate` y la pasada
+entera de transformers sobre la misma secuencia difirieron hasta 0,5 en los logits
+desde la primera posición con selección rala (29 de 32 tokens greedy iguales). Con
+desempate estable coinciden a 2,5·10⁻⁵.
+
+- `referencia.py` fija el desempate: **gana el grupo de índice menor** (el modo
+  `deterministic` que transformers trae y no usa por defecto). Las salidas guardadas
+  del modelo chico son con esa regla.
+- En el 35B la selección rala empieza pasados los ~2056 tokens de contexto (512
+  grupos de 4 más la cola). Si a una consulta le quedan menos de 512 grupos con
+  puntaje positivo, el resto de la lista se llena con grupos empatados en cero. **Cuán
+  seguido pasa con los pesos reales no se sabe**: hay que contarlo en la placa.
+- El kernel de selección del fork (`qsa_select_paged_tokens`) tiene su propia regla
+  de empate, que no determiné. Si no es la misma, la KL servida contra la referencia
+  en ventanas de 4096 tokens mezcla ese ruido con el de la cuantización (G2), y el
+  solapamiento del top-k con el indexador en int8 (plan 1.3) también.
+- El oráculo de 0.3a (`generate` de transformers) usa el `topk` sin fijar: la
+  comparación greedy tiene que ser con una secuencia que entre en el presupuesto.
+
+### 15.10 Mix-33G de orcarouter: vara de comparación, no base
+
+`orcarouter/Qwen4-35B-A3B-abliterated-GGUF`, archivo `Mix-33G` (33,1 GB). Según su
+ficha (el repo pide login; no se abrió el archivo): Qwen4-35B-A3B abliterado y
+cuantizado para llama.cpp con precisión mixta e imatrix, tabla PLE en IQ4_NL
+(11,5 GB), solo texto, con la cabeza MTP. Contra su BF16 abliterado: KLD 0,080,
+91,5 % de coincidencia del token siguiente. Entra en una placa de 24 GB (22,5 GB con
+32K de contexto, tabla en disco).
+
+- **No sirve de base para cuantizar**: ya gastó 0,080 de KL contra un umbral nuestro
+  de 0,03 (G1); su BF16 abliterado no está publicado, así que no hay referencia para
+  calibrar ni medir; y es GGUF, que ni la referencia ni el fork leen.
+- **Sirve de rival** en la misma placa: velocidad y KL que el sm86 tiene que superar.
+- Datos útiles de su ficha: la tabla PLE a 4,5 bits no les rompió la medición global
+  (vale medir en la fase 1 si se puede bajar de FP8), y su MTP acepta 71–75 % con 2
+  tokens de borrador en un prompt de código.
+- Una base abliterada que sí entra en la tubería tiene que ser BF16 en safetensors.
+  El adaptador del loop se entrenó sobre el Qwen4 original: sobre otra base hay que
+  volver a medir si sigue ganando.

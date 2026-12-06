@@ -75,6 +75,10 @@ Todo en torch, capa por capa, una placa. Sin vLLM.
   de las Hessianas) y expertos distintos por capa con 1, 2, 4, 8 y 9 filas consecutivas
   (es el D de ANALISIS §12.7: dimensiona el costo de verificar un bloque o un árbol de
   borradores).
+- [ ] **0.6 Empates del indexador** (ANALISIS §15.9): con ventanas de 4096, contar por
+  consulta cuántos grupos tienen puntaje positivo y cuántas listas se completan con
+  grupos empatados en cero. Si pasa, el fork tiene que desempatar como la referencia
+  (gana el índice menor) antes de medir G2.
 
 Calibración: el mismo tráfico agéntico del 27B (256 × 4096), vuelto a encuadrar con la
 plantilla de Qwen4, y 16 secuencias apartadas para evaluar:
@@ -112,7 +116,9 @@ sus ids sirven para una primera pasada (`--desde-npy`), pero la plantilla es otr
 - [ ] **2.3 `config.json`** propio: `model_type: qwen4_exp`, arquitectura registrada en
   este árbol, y bloque de rotación nuevo (`modo: entrada`, semilla, `had_entrada`,
   `bloque_down: 512`) leído por `vllm/idiotsavant/opciones.py`.
-- [ ] **2.4** PLE: copiar los trozos FP8 oficiales. Embedding, visión, HC: BF16.
+- [ ] **2.4** PLE: copiar los trozos FP8 oficiales. Embedding, visión, HC: BF16. El
+  cuantizador ya los copia, pero el cargador del fork solo toma la PLE FP8 con
+  `Fp8Config`: hay que cambiarlo (ANALISIS §15.8).
 - [ ] **2.5 `error_local`** por capa y por experto, como en el 27B.
 
 ## Fase 3 — Servir sin kernels nuevos
@@ -308,7 +314,11 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
   config chico contra ganchos puestos en el modelo entero.
 - [x] Biblioteca de cuantización (`cuant.py`): GPTQ, Hessianas por experto, rotaciones,
   int8 simulado, escalas de Marlin, empaquetado del checkpoint. Probada con sintéticos.
-- [ ] Simulador W4A8 (1.1) y `cuantizar_q4.py` (2.1) sobre la referencia y `cuant.py`.
+- [x] Simulador W4A8 (1.1) y `cuantizar_q4.py` (2.1) sobre la referencia y `cuant.py`,
+  probados sobre el modelo chico. Falta en el fork: leer el bloque de rotación nuevo en
+  `opciones.py` y cargar la PLE FP8 de un checkpoint compressed-tensors (ANALISIS §15.8).
+- [x] Modelo chico fijo y único para los tests (`tests/idiotsavant/datos/q4_chico`,
+  `modelo_chico.py`), con las salidas de transformers guardadas (ANALISIS §15.9).
 - [x] `sk44_qsa_decode`: emulación entera (`sk44_emu.py`), fuente con contrato 0 en PTX
   y SASS, y el fuente corrido en CPU con un emulador de warp (`test_sk44_emu.py`). En la
   placa falta todo: `test_sk44.py` (bit a bit contra la emulación, 50 lanzamientos
