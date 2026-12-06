@@ -21,7 +21,7 @@ sea que trabaje en el proyecto, persona o asistente.
 | --- | --- | --- |
 | El modelo servido: coherencia, pp y tg, consistencia, aceptación | `pruebas_q4.py MODO --fondo` | arranque hasta 5 min + batería hasta 30 s |
 | Capa por capa: base, W4, bf16 y vLLM | `capas_q4.py todo --fondo` | ~10 min si falta todo; salta lo hecho |
-| Perfil de kernels: tiempo de GPU por kernel en un prefill de ~1.500 tokens y en 64 tokens de decode | `perfil_q4.py MODO --fondo` | arranque hasta 5 min + ~1 min |
+| Perfil de kernels, un pedido por traza: prefill de ~31 mil tokens con 64 de decode detrás, y 64 de decode sin contexto. Por kernel: tiempo, grid, registros, ocupación, quién lo lanza y con qué formas, tipos y bucles de los Triton; capas por paso; memoria por placa | `perfil_q4.py MODO --fondo` | arranque hasta 5 min + ~2 min |
 
 `MODO` es `base`, `mtp1` … `mtp9` o `dflash`. Los dos están en
 `tools/idiotsavant/qwen4_looped/` y se corren desde la raíz del repo con
