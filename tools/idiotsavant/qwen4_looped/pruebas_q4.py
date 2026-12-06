@@ -369,6 +369,18 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
     p.prueba = "terminada"
 
 
+def revisar_router_sk(log: pathlib.Path, panel: Panel) -> None:
+    """Fila ``llave MoE``: el modelo tomo VLLM_Q4_ROUTER_SK=1 (PLAN 4.2)."""
+    texto = log.read_text(errors="replace")
+    ok = ("[PLAN 4.2] MoE por SK-43bf" in texto
+          and "VLLM_Q4_ROUTER_SK=1 pero" not in texto)
+    panel.anotar(f"llave MoE    {'ok ' if ok else 'MAL'} VLLM_Q4_ROUTER_SK=1: "
+                 f"{'el servidor' if ok else 'NO'} usa SK-43bf y el compartido "
+                 "como experto 256")
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_ROUTER_SK=1 no llego al modelo: ver {log}")
+
+
 def revisar_gemm_juntas(log: pathlib.Path, panel: Panel, datos: pathlib.Path) -> None:
     """Que cada rango del servidor haya juntado los GEMM de todas sus capas: GDN y QSA
     segun layer_types del config de q4-w4 (el de q4-w4-mtp tiene el mismo tronco), en
@@ -407,6 +419,9 @@ def main() -> None:
     ap.add_argument("--gemm-juntas", action="store_true",
                     help="servir con VLLM_Q4_GEMM_JUNTAS=1 (in_proj_ba e index_qk "
                     "dentro del Marlin vecino, PLAN 4.3)")
+    ap.add_argument("--router-sk", action="store_true",
+                    help="servir con VLLM_Q4_ROUTER_SK=1 (router SK-43bf y el "
+                    "compartido como experto 256, PLAN 4.2)")
     a = ap.parse_args()
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
@@ -421,6 +436,7 @@ def main() -> None:
     proc = None
     modo = a.modo + ("+hc_sk" if a.hc_sk else "")
     modo += "+gemm_juntas" if a.gemm_juntas else ""
+    modo += "+router_sk" if a.router_sk else ""
     fila = {"fecha": time.strftime("%F %T"), "modo": modo}
     if a.hc_sk:
         if a.ya_arriba:
@@ -430,6 +446,10 @@ def main() -> None:
         if a.ya_arriba:
             raise SystemExit("--gemm-juntas levanta el servidor: no va con --ya-arriba")
         os.environ["VLLM_Q4_GEMM_JUNTAS"] = "1"
+    if a.router_sk:
+        if a.ya_arriba:
+            raise SystemExit("--router-sk levanta el servidor: no va con --ya-arriba")
+        os.environ["VLLM_Q4_ROUTER_SK"] = "1"
     try:
         if a.ya_arriba:
             panel.vllm = f"ya arriba en {a.url}"
@@ -448,6 +468,8 @@ def main() -> None:
                     raise SystemExit(f"VLLM_Q4_HC_SK=1 no llego al modelo: ver {log}")
             if a.gemm_juntas:
                 revisar_gemm_juntas(log, panel, datos)
+            if a.router_sk:
+                revisar_router_sk(log, panel)
         bateria(s, tk, a, fila)
     finally:
         if proc is not None and not a.dejar_arriba:
