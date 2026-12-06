@@ -165,10 +165,10 @@ python $Q/simular_w4a8.py $M --edicion $ED --calib calib.npy --ventanas eval.npy
 
 ## D. Fase 2 y 3: cuantizar y servir
 
-- [ ] **D1. Cuantizar** con la receta de C y `--edicion $ED`: `calibrar` en una placa y
+- [ ] **D1. Cuantizar** (hecho un primer W4A16 sin rotar, ver Resultados) con la receta de C y `--edicion $ED`: `calibrar` en una placa y
   `cuantizar` en la otra, a la par; `estado` para mirar. Deja el checkpoint en
   `/datos/q4-w4`, con la edición ya puesta en los pesos.
-- [ ] **D2. Cambios del fork para servirlo** (se escriben con la receta ya fija; hoy
+- [ ] **D2. Cambios del fork para servirlo** (hecha la carga de la PLE FP8) (se escriben con la receta ya fija; hoy
   faltan): leer el bloque de rotación nuevo en `opciones.py`, cargar la PLE FP8 de un
   checkpoint compressed-tensors, registrar el modelo, materializador de la cinta de la
   GDN y su guarda `H <= 8`, compuerta sigmoide, estado de la GDN en fp16, fusión del
@@ -286,3 +286,51 @@ Los |h| de miles en las capas 36-39 son activaciones masivas de 5 tokens, iguale
 Queda abierto si es comportamiento aprendido (en SFT el turno del asistente suele cerrar
 la conversación) o algo del encuadre. No cambia el KL: referencia y cuantizado ven el
 mismo texto.
+
+### Bloques C y D — 2026-12-06
+
+Por pedido del dueño esta noche ("hacé que el código compile y tire cosas coherentes,
+después vemos") se saltó la receta fina de C y se fue directo a un checkpoint servible.
+**Esto no cierra C ni G1, G-HC ni G2.**
+
+| Paso | Medido | Tiempo | Decisión |
+| --- | --- | --- | --- |
+| C2 (W4A8, `--n0 64`, 32 muestras de calibración) | OOM en la placa al cargar las Hessianas de la capa 2 (`Acumulador.cargar`, 2 GiB con 1,96 libres) | 2.143 s hasta el fallo | C queda pendiente; las Hessianas de la corrida (96 GB) se borraron por disco |
+| D1 `calibrar` (64 secuencias de `calib.npy`, fp16) | 40 capas | 1.539 s | Con 256 secuencias la capa 4 tardaba 765 s y el disco bajó a 61 GB: se cortó y se relanzó con `--muestras 64` |
+| D1 `cuantizar` (`--n0 64 --sin-rotar todas --sin-a8`) | 94.156 tensores, 41,54 GB, error local mediano 0,1625 | a la par de `calibrar`, ~25 s por capa | Checkpoint W4A16 sin rotar en `datos/q4-w4`, sobre `datos/q4-base` (el de yanauto, ya editado, B1) |
+| Servido (vLLM del fork, TP=2, bf16, eager, `max_num_batched_tokens=1024`) | modelo 20,45 GiB por placa, KV para 28.858 tokens | carga 62 s | Sirve |
+| Greedy, 4 preguntas en paralelo, `reasoning_effort=low` | 918 tokens | 22,7 s | **Texto coherente** (abajo) |
+
+Respuestas (el razonamiento sale pegado porque el detokenizado saca `</think>`):
+
+- "¿Cuál es la capital de Francia? Respondé en una oración." → "La capital de Francia
+  es París."
+- Fibonacci: versión iterativa correcta, recursiva y con `lru_cache`, explicadas en
+  castellano.
+- "Explain in two sentences why the sky is blue." → dos oraciones correctas sobre la
+  dispersión de Rayleigh.
+- "¿Cuánto es 17 por 23?" → 17 × 20 + 17 × 3 = 340 + 51 = 391, con verificación.
+
+Lo que hubo que arreglar para llegar:
+
+- **Binarios del fork**: `VLLM_USE_PRECOMPILED=1` había bajado los `.so` de un nightly
+  más nuevo que la base (con ops que el fuente no tiene y un `gptq_marlin_repack` de 4
+  argumentos contra los 6 de `_custom_ops.py`). La base es v0.29.0 más 3 commits que no
+  tocan `csrc`, así que se pusieron los `.so` y `vllm_flash_attn/` de la imagen
+  `vllm/vllm-openai:v0.29.0` (copiados con `docker create`/`docker cp`, sin arrancarla).
+  Los del nightly quedaron en `archivo/so-nightly-precompilado/`.
+- `ninja` en el entorno: flashinfer compila su muestreo al vuelo.
+- `cuantizar_q4.py` marca `ple_fp8` en el `text_config` cuando la tabla PLE es FP8, y no
+  escribe el bloque de rotación si no hay familias rotadas; `ple_layer.py` usa el método
+  FP8 cuando el config trae esa marca.
+- El tokenizer oficial no trae plantilla Jinja: los prompts se arman con su
+  `apply_chat_template` y se pasan como ids.
+
+Abierto:
+
+- QSA del fork exige bf16 (`NotImplementedError: Qwen4Exp QSA currently requires BF16`),
+  y G0b pidió fp16: está en la lista de D2.
+- Con 8.192 tokens por lote no entra la corrida de perfilado (20,45 GiB de pesos por
+  placa).
+- Falta la rotación, A8 y la KL servida (D3).
+

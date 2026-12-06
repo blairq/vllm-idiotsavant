@@ -125,9 +125,16 @@ class Qwen4ExpPLEFp8EmbeddingMethod(QuantizeMethodBase):
 def _get_ple_embedding_quant_method(
     quant_config: QuantizationConfig | None,
     prefix: str,
+    ple_fp8: bool = False,
 ) -> QuantizeMethodBase | None:
-    """Select global-scale FP8 only for quantized PLE checkpoint shards."""
+    """Select global-scale FP8 only for quantized PLE checkpoint shards.
 
+    ``ple_fp8`` (text config) marks a checkpoint whose PLE table is FP8 with a global
+    scale while the rest uses another scheme, e.g. compressed-tensors W4.
+    """
+
+    if ple_fp8:
+        return Qwen4ExpPLEFp8EmbeddingMethod()
     if not isinstance(quant_config, Fp8Config):
         return None
     if not quant_config.is_checkpoint_fp8_serialized:
@@ -315,7 +322,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             padding_size=divisor,
             prefix=f"{prefix}.ngram_embedding",
             quant_method=_get_ple_embedding_quant_method(
-                quant_config, f"{prefix}.ngram_embedding"
+                quant_config,
+                f"{prefix}.ngram_embedding",
+                bool(getattr(config, "ple_fp8", False)),
             ),
         )
         self.register_buffer(

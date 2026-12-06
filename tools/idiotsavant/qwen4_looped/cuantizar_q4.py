@@ -335,12 +335,20 @@ def config_salida(modelo, pl) -> dict:
             "full_attention" if t == "indexed_attention" else t
             for t in texto["layer_types"]
         ]
+    # La tabla PLE se copia en FP8 con su escala: el fork la carga asi aunque el resto
+    # del checkpoint sea compressed-tensors (ple_layer.py mira esta marca).
+    capas_ple = [i - 1 for i in texto.get("ple_layer_ids") or []]
+    if capas_ple and modelo.tabla_ple(capas_ple[0]).tipo == "F8_E4M3":
+        texto["ple_fp8"] = True
     cfg["text_config"] = texto
     cfg["model_type"] = "qwen4_exp"
     cfg["architectures"] = [ARQUITECTURA]
     cfg["quantization_config"] = cuant.config_cuantizacion(ignorar(modelo, pl))
-    cfg[CLAVE_ROTACION] = bloque_rotacion(pl)
+    # Sin familias rotadas no se declara rotacion: el servidor no tiene nada que hacer.
+    if pl.r.rotar:
+        cfg[CLAVE_ROTACION] = bloque_rotacion(pl)
     return cfg
+
 
 
 def armar(a, modelo, pl, plan) -> None:
