@@ -156,6 +156,7 @@ if TYPE_CHECKING:
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
     VLLM_DISABLE_COMPILE_CACHE: bool = False
+    VLLM_Q4_HC_SK: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
     Q_SCALE_CONSTANT: int = 200
@@ -1394,6 +1395,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_LOG_BATCHSIZE_INTERVAL", "-1")
     ),
     "VLLM_DISABLE_COMPILE_CACHE": disable_compile_cache,
+    # Qwen4 (qwen4_exp): la hyper-connection por los kernels propios SK-40bbf y SK-41bf
+    # (vllm/idiotsavant/hc_q4.py). Apagado: el camino del fork, sin cambios. Entra en
+    # la clave de la cache de compilacion como toda variable de esta tabla.
+    "VLLM_Q4_HC_SK": lambda: os.getenv("VLLM_Q4_HC_SK", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),

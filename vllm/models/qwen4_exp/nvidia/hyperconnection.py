@@ -25,6 +25,7 @@ Typical usage inside a transformer decoder layer::
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -123,10 +124,21 @@ class GatedResidual(nn.Module):
             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
             return_bias=False,
         )
+        # [PLAN 4.1 qwen4] Con VLLM_Q4_HC_SK=1 y la forma de los kernels, mix y
+        # combine_and_mix van por SK-40bbf + SK-41bf (vllm/idiotsavant/hc_q4.py).
+        self.hc_sk = False
+        if envs.VLLM_Q4_HC_SK:
+            from vllm.idiotsavant import hc_q4
+
+            self.hc_sk = hc_q4.aplica(self)
 
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if self.hc_sk:
+            from vllm.idiotsavant import hc_q4
+
+            return hc_q4.lectura(self, hidden_states, None, None)
         xn = grouped_gemma_rmsnorm(
             hidden_states,
             self.hc_norm.weight,
@@ -161,6 +173,10 @@ class GatedResidual(nn.Module):
         block's mix. Its combine with ``block_output`` is fused with this
         module's input RMSNorm.
         """
+        if self.hc_sk:
+            from vllm.idiotsavant import hc_q4
+
+            return hc_q4.lectura(self, hidden_states, prev_block_output, prev_injection)
         hidden_states, xn = hc_combine_norm(
             hidden_states,
             prev_block_output,
