@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """El Qwen4 del fork (``vllm/models/qwen4_exp``) contra el de transformers.
 
-Arma el modelo de texto del fork y ``Qwen4MoeForCausalLM`` con la misma configuracion
-chica (4 flujos, capas GDN, capas QSA con indexador, MoE con experto compartido y una
-capa con PLE) y los mismos pesos al azar, que el fork carga por ``load_weights`` con los
-nombres del checkpoint real. Garantiza:
+Arma el modelo de texto del fork y ``Qwen4MoeForCausalLM`` con el modelo chico guardado
+en ``tests/idiotsavant/datos/q4_chico`` (4 flujos, capas GDN, capas QSA con indexador,
+MoE con experto compartido y una capa con PLE; pesos al azar), que el fork carga por
+``load_weights`` con los nombres del checkpoint real. Garantiza:
 
 - los nombres que escribe transformers son los del indice de ``Qwen/Qwen4-35B-A3B``;
 - ``load_weights`` consume todos los nombres de texto y no deja parametro sin llenar,
@@ -31,7 +31,9 @@ import os
 
 os.environ.setdefault("VLLM_TARGET_DEVICE", "cpu")
 
+import json  # noqa: E402
 import math  # noqa: E402
+import pathlib  # noqa: E402
 import re  # noqa: E402
 import types  # noqa: E402
 
@@ -64,9 +66,11 @@ from vllm.models.qwen4_exp.config import (  # noqa: E402
 )
 from vllm.models.qwen4_exp.nvidia import hyperconnection, qsa  # noqa: E402
 
-HC = 4
-EOS = 96
-TIPOS = ["linear_attention"] * 3 + ["full_attention"]
+# el unico modelo chico de los tests (tools/idiotsavant/qwen4_looped/modelo_chico.py)
+DATOS = pathlib.Path(__file__).resolve().parent / "datos/q4_chico"
+_CONFIG = json.loads((DATOS / "config.json").read_text())
+HC, EOS = _CONFIG["hc_count"], _CONFIG["eos_token_id"]
+VOCAB, BAJO = _CONFIG["vocab_size"], _CONFIG["hc_lowrank"]
 
 # Patrones de nombres de texto del indice real (model.safetensors.index.json de
 # Qwen/Qwen4-35B-A3B), con el numero de capa en N y el de fragmento en K. Faltan los de
@@ -146,55 +150,14 @@ PATRONES_REALES = {
 
 
 def config_chica() -> dict:
-    """La forma del modelo real, achicada. Las claves son las del config.json real."""
-    return dict(
-        vocab_size=97,
-        hidden_size=32,
-        num_hidden_layers=8,
-        layer_types=TIPOS * 2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=16,
-        hidden_act="silu",
-        rms_norm_eps=1e-6,
-        max_position_embeddings=8192,
-        attention_bias=False,
-        linear_conv_kernel_dim=4,
-        linear_key_head_dim=8,
-        linear_value_head_dim=8,
-        linear_num_key_heads=2,
-        linear_num_value_heads=4,
-        moe_intermediate_size=24,
-        shared_expert_intermediate_size=24,
-        num_experts=6,
-        num_experts_per_tok=2,
-        hc_count=HC,
-        hc_lowrank=8,
-        ple_layer_ids=[2],
-        ple_embed_dim=32,
-        ple_conv_kernel_size=4,
-        ngram_size=3,
-        heads_per_ngram=8,
-        ngram_vocab_size_base=1000,
-        make_ngram_vocab_size_divisible_by=16,
-        split_ngram_parts=4,
-        output_gate_type="sigmoid",
-        partial_rotary_factor=0.25,
-        rope_parameters={
-            "mrope_interleaved": True,
-            "mrope_section": [1, 1, 0],
-            "partial_rotary_factor": 0.25,
-            "rope_theta": 10000.0,
-            "rope_type": "default",
-        },
-        indexer_n_heads=2,
-        indexer_kv_heads=1,
-        indexer_head_dim=8,
-        indexer_budget=2048,
-        indexer_compress_ratio=4,
-        eos_token_id=EOS,
-        tie_word_embeddings=False,
-    )
+    """El config del modelo chico guardado, con las claves del config.json real.
+
+    ``indexer_budget`` sube hasta que entre toda la secuencia: el sustituto de QSA de
+    este arnes es denso.
+    """
+    de_transformers = ("architectures", "dtype", "model_type", "transformers_version")
+    propio = {k: v for k, v in _CONFIG.items() if k not in de_transformers}
+    return propio | {"indexer_budget": 2048}
 
 
 # --- lo que el arnes pone en lugar de los kernels ----------------------------------
@@ -374,20 +337,13 @@ def armar_fork(envuelto: bool = False, **cambios):
     return modelo.float().eval(), vc
 
 
-def armar_oraculo(semilla: int = 0, **cambios):
-    """``Qwen4MoeForCausalLM`` con todos los parametros al azar, ninguno en cero."""
+def armar_oraculo(**cambios):
+    """``Qwen4MoeForCausalLM`` con los pesos del modelo chico guardado, en fp32."""
     texto = q4_hf.Qwen4MoeTextConfig(**(config_chica() | cambios))
-    oraculo = q4_hf.Qwen4MoeForCausalLM(texto).float().eval()
-    g = torch.Generator().manual_seed(semilla)
-    with torch.no_grad():
-        for nombre, p in oraculo.named_parameters():
-            if nombre.endswith("A_log"):
-                p.uniform_(-3.0, -0.5, generator=g)
-            elif p.dim() >= 2:
-                p.normal_(0.0, 1.0 / math.sqrt(p.shape[-1]), generator=g)
-            else:
-                p.normal_(0.0, 0.5, generator=g)
-    return oraculo
+    oraculo = q4_hf.Qwen4MoeForCausalLM.from_pretrained(
+        DATOS, config=texto, dtype=torch.float32
+    )
+    return oraculo.eval()
 
 
 # donde queda el decoder en cada una de las dos clases del fork
@@ -504,7 +460,7 @@ def test_la_carga_llena_todos_los_parametros(par):
     # de esos solo falta el relleno: las filas que siguen a hc_lowrank + hc_count
     for nombre in sin_llenar:
         peso = par.fork.get_parameter(nombre)
-        assert not peso[: 8 + HC].isnan().any() and peso[8 + HC :].isnan().all()
+        assert not peso[: BAJO + HC].isnan().any() and peso[BAJO + HC :].isnan().all()
     # el control que hace el cargador de vLLM despues de load_weights
     DefaultModelLoader.track_weights_loading(None, par.fork, set(par.cargados))
 
@@ -539,9 +495,9 @@ def test_estados_iguales(par, tokens):
     print(f"T={tokens} final: abs {absoluta:.3e} rel {relativa:.3e}")
     assert relativa < 1e-4
     # con lm_head como lo cargo el fork; compute_logits pasa por PN77 (FP8)
-    assert torch.equal(par.cabeza[:97], par.oraculo.lm_head.weight)
+    assert torch.equal(par.cabeza[:VOCAB], par.oraculo.lm_head.weight)
     absoluta, relativa = diferencia(
-        final @ par.cabeza[:97].t(), par.oraculo.lm_head(final_o)
+        final @ par.cabeza[:VOCAB].t(), par.oraculo.lm_head(final_o)
     )
     print(f"T={tokens} logits: abs {absoluta:.3e} rel {relativa:.3e}")
     assert relativa < 1e-4

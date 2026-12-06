@@ -49,6 +49,18 @@ from torch import nn
 from transformers.masking_utils import create_compression_mask
 from transformers.models.qwen4_moe import modeling_qwen4_moe as q4
 
+_topk_de_transformers = q4.select_topk_indices
+
+
+def _topk_estable(scores, budget, deterministic=False):
+    """El puntaje del indexador pasa por una ReLU y empata en cero; ``topk`` rompe el
+    empate distinto segun la forma del tensor (secuencia entera o token por token).
+    La referencia lo fija: gana el grupo de indice menor."""
+    return _topk_de_transformers(scores, budget, True)
+
+
+q4.select_topk_indices = _topk_estable
+
 DTYPES = {
     "bf16": (torch.bfloat16, np.int16),
     "fp16": (torch.float16, np.float16),

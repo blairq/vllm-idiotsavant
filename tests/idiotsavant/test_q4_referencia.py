@@ -2,9 +2,11 @@
 """La referencia capa por capa de Qwen4 contra el modelo entero de transformers.
 
 ``tools/idiotsavant/qwen4_looped/referencia.py`` carga una capa por vez desde los
-shards y deja los estados en disco. Con un modelo chico de pesos al azar que conserva
-toda la estructura del 35B (4 streams, 2 x [3 GDN + 1 QSA con indexador y seleccion
-rala], MoE de 8 expertos top-2 con experto compartido, PLE en la capa 1) garantiza:
+shards y deja los estados en disco. Con el modelo chico de pesos al azar guardado en
+``tests/idiotsavant/datos/q4_chico`` (el unico de los tests; lo arma
+``modelo_chico.py``), que conserva toda la estructura del 35B (4 streams, 2 x [3 GDN +
+1 QSA con indexador y seleccion rala], MoE de 8 expertos top-2 con experto
+compartido, PLE en la capa 1), garantiza:
 
 - el estado despues de cada capa y los logits finales son los de
   ``Qwen4MoeForCausalLM.forward`` (fp32), con el checkpoint como lo escribe transformers
@@ -45,7 +47,6 @@ RAIZ = pathlib.Path(__file__).resolve().parents[2]
 DESCARGAS = pathlib.Path(
     os.environ.get("Q4_DESCARGAS", "/tmp/claude-0/s/377669440716/scratchpad/dl")
 )
-EOS = 7
 
 
 def herramienta(nombre: str):
@@ -64,92 +65,24 @@ def herramienta(nombre: str):
 referencia = herramienta("referencia")
 
 
+fijo = herramienta("modelo_chico")
+DATOS, EOS, oraculo = fijo.DIR, fijo.EOS, fijo.oraculo
+
+
 def config_chica():
-    return q4.Qwen4MoeTextConfig(
-        vocab_size=320,
-        hidden_size=64,
-        num_hidden_layers=8,
-        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=16,
-        linear_conv_kernel_dim=4,
-        linear_key_head_dim=8,
-        linear_value_head_dim=8,
-        linear_num_key_heads=4,
-        linear_num_value_heads=8,
-        moe_intermediate_size=32,
-        shared_expert_intermediate_size=32,
-        num_experts=8,
-        num_experts_per_tok=2,
-        hc_count=4,
-        hc_lowrank=8,
-        ple_layer_ids=[2],
-        ple_embed_dim=64,
-        heads_per_ngram=8,
-        ngram_size=3,
-        ngram_vocab_size_base=50,
-        make_ngram_vocab_size_divisible_by=16,
-        split_ngram_parts=4,
-        indexer_n_heads=2,
-        indexer_kv_heads=1,
-        indexer_head_dim=16,
-        indexer_budget=8,
-        indexer_compress_ratio=4,
-        rope_parameters={
-            "rope_type": "default",
-            "rope_theta": 1e7,
-            "partial_rotary_factor": 0.25,
-            "mrope_section": [11, 11, 10],
-            "mrope_interleaved": True,
-        },
-        max_position_embeddings=4096,
-        eos_token_id=EOS,
-        bos_token_id=EOS,
-        output_gate_type="sigmoid",
-    )
+    return q4.Qwen4MoeTextConfig.from_pretrained(DATOS)
 
 
-def modelo_chico(semilla: int = 1):
-    """El oraculo: ``Qwen4MoeForCausalLM`` chico con TODOS los parametros al azar (el
-    inicio de transformers deja en cero las normas y la conv del PLE)."""
-    modelo = q4.Qwen4MoeForCausalLM(config_chica()).eval()
-    g = torch.Generator().manual_seed(semilla)
-    with torch.no_grad():
-        for nombre, p in modelo.named_parameters():
-            if nombre.endswith("A_log"):
-                p.copy_(torch.empty(p.shape).uniform_(0.01, 16, generator=g).log())
-            elif nombre.endswith("dt_bias"):
-                p.copy_(1 + 0.5 * torch.randn(p.shape, generator=g))
-            elif p.ndim == 1:
-                p.add_(0.3 * torch.randn(p.shape, generator=g))
-            else:
-                p.copy_(torch.randn(p.shape, generator=g) / p.shape[-1] ** 0.5)
-    return modelo
+def modelo_chico():
+    """El oraculo: el modelo chico guardado, en fp32."""
+    return fijo.cargar()
 
 
 def ventanas(n: int = 3, largo: int = 40, semilla: int = 5) -> np.ndarray:
-    g = torch.Generator().manual_seed(semilla)
-    ids = torch.randint(0, 320, (n, largo), generator=g)
-    ids[0, 10] = EOS
-    ids[-1, 20:23] = EOS
-    return ids.numpy()
-
-
-@torch.no_grad()
-def oraculo(modelo, ids: np.ndarray):
-    """(estado despues de cada capa, log p del siguiente token) del modelo entero."""
-    estados, asas = {}, []
-    for i, capa in enumerate(modelo.model.layers):
-        asas.append(
-            capa.register_forward_hook(
-                lambda _m, _a, sal, i=i: estados.__setitem__(i, sal.detach().clone())
-            )
-        )
-    logits = modelo(input_ids=torch.from_numpy(ids)).logits
-    for a in asas:
-        a.remove()
-    return estados, logits.float().log_softmax(-1)
+    """Las guardadas junto al modelo; con otra forma, otras al azar."""
+    if (n, largo, semilla) == (3, 40, 5):
+        return np.load(DATOS / "ventanas.npy")
+    return fijo.ventanas(n, largo, semilla)
 
 
 def publicar(modelo, destino, dir_fp8=None) -> None:
@@ -223,14 +156,28 @@ def _un_hilo():
 
 
 @pytest.fixture(scope="module")
-def chico(tmp_path_factory):
+def chico():
     """Oraculo, su checkpoint en varios shards y unas ventanas."""
-    d = tmp_path_factory.mktemp("q4_chico")
     modelo = modelo_chico()
-    modelo.save_pretrained(d, max_shard_size="400KB")
     ids = ventanas()
     estados, lp = oraculo(modelo, ids)
-    return types.SimpleNamespace(dir=d, modelo=modelo, ids=ids, estados=estados, lp=lp)
+    return types.SimpleNamespace(
+        dir=DATOS, modelo=modelo, ids=ids, estados=estados, lp=lp
+    )
+
+
+def test_el_modelo_guardado_no_cambio():
+    """Los archivos son los de SHA256SUMS: todos los tests corren el mismo modelo."""
+    assert fijo.sumas(DATOS) == fijo.anotadas(DATOS)
+
+
+def test_las_salidas_guardadas_son_las_de_transformers(chico):
+    """Lo guardado junto al modelo es lo que transformers da aca, salvo redondeo."""
+    estados, lp = fijo.guardadas()
+    assert set(estados) == set(chico.estados)
+    for i, esperado in estados.items():
+        assert float((chico.estados[i] - esperado).abs().max()) <= fijo.TOLERANCIA
+    assert float((chico.lp - lp).abs().max()) <= fijo.TOLERANCIA
 
 
 def correr(chico, trabajo, **kw):
@@ -463,7 +410,9 @@ def test_los_ganchos_ven_las_entradas_y_el_ruteo_del_modelo(chico, tmp_path):
             filas = (mira.rutas[paso] == e).any(-1)
             sube = mira.entradas[paso, "mlp.experts.gate_up_proj", e][0]
             baja = mira.entradas[paso, "mlp.experts.down_proj", e][0]
-            assert sube.shape == (int(filas.sum()), 64) and baja.shape[1] == 32
+            cfg = chico.modelo.config
+            ancho, medio = cfg.hidden_size, cfg.moe_intermediate_size
+            assert sube.shape == (int(filas.sum()), ancho) and baja.shape[1] == medio
             assert torch.equal(sube.sort(0).values, moe[filas].sort(0).values)
 
     # El paso final tambien pasa por los ganchos.
@@ -562,7 +511,10 @@ def test_nll_kl_y_salida_final(chico, tmp_path):
 
 def test_greedy_igual_a_transformers(chico, tmp_path, monkeypatch, capsys):
     """La continuacion greedy de ``generate`` (con cache, token por token) es el argmax
-    de la referencia sobre la secuencia entera: lo que cuenta --greedy (PLAN 0.3a)."""
+    de la referencia sobre la secuencia entera: lo que cuenta --greedy (PLAN 0.3a).
+
+    Vale porque la referencia fija el desempate del top-k del indexador; con el ``topk``
+    de transformers esta secuencia da 29 de 32."""
     inicio, nuevos = 12, 16
     with torch.no_grad():
         sec = chico.modelo.generate(
@@ -584,9 +536,11 @@ def test_greedy_igual_a_transformers(chico, tmp_path, monkeypatch, capsys):
 def test_bf16_y_fp16(chico, tmp_path):
     """En BF16 y fp16 la cuenta es la de ``from_pretrained(dtype=...)``, y los estados
     BF16 van a disco como int16 y vuelven sin perdida."""
-    for nombre, dtype, en_disco in (
-        ("bf16", torch.bfloat16, np.int16),
-        ("fp16", torch.float16, np.float16),
+    # en fp16 el lm_head de torch en CPU redondea distinto por lote que por muestra:
+    # un ulp del logit (2^-10)
+    for nombre, dtype, en_disco, tol in (
+        ("bf16", torch.bfloat16, np.int16, 1e-5),
+        ("fp16", torch.float16, np.float16, 2e-3),
     ):
         otro = q4.Qwen4MoeForCausalLM.from_pretrained(chico.dir, dtype=dtype).eval()
         ids = chico.ids[:2, :24]
@@ -600,7 +554,7 @@ def test_bf16_y_fp16(chico, tmp_path):
         assert mio.dtype == dtype and torch.equal(mio, estados[7])
         np.testing.assert_array_equal(c.a_numpy(mio), np.array(crudo))
         mio_lp = torch.stack([c.logprobs(s) for s in range(2)])
-        assert float((mio_lp - lp).abs().max()) < 1e-5
+        assert float((mio_lp - lp).abs().max()) < tol
 
 
 def test_cli(chico, tmp_path, monkeypatch, capsys):

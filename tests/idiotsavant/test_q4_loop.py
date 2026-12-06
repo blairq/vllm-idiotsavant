@@ -52,7 +52,7 @@ loop = base.herramienta("loop")
 ADAPTADOR_REAL = pathlib.Path(
     os.environ.get("Q4_ADAPTADOR", base.DESCARGAS / "mlx_t3.safetensors")
 )
-HC, OCULTO, ANCHO = 4, 64, 256
+HC, OCULTO, ANCHO = 4, 128, 512
 INI, FIN, MEZCLA = 2, 6, (3, 5)
 
 
@@ -65,13 +65,13 @@ def _un_hilo():
 
 
 @pytest.fixture(scope="module")
-def chico(tmp_path_factory):
-    d = tmp_path_factory.mktemp("q4_chico")
+def chico():
     modelo = base.modelo_chico()
-    modelo.save_pretrained(d, max_shard_size="400KB")
     ids = base.ventanas()
     estados, lp = base.oraculo(modelo, ids)
-    return types.SimpleNamespace(dir=d, modelo=modelo, ids=ids, estados=estados, lp=lp)
+    return types.SimpleNamespace(
+        dir=base.DATOS, modelo=modelo, ids=ids, estados=estados, lp=lp
+    )
 
 
 def sidecar(d, T: int, neutro: bool = False, semilla: int = 11, rango: int = 8):
@@ -402,8 +402,8 @@ def test_sidecar_mal_formado_se_rechaza(tmp_path):
     assert otro.norma_delta["mixer.3.norm.weight"] is False
     assert torch.allclose(otro.mezcladores[3, 1].w, ad.mezcladores[3, 1].w)
 
-    cfg = types.SimpleNamespace(hc_count=4, hidden_size=128, num_hidden_layers=8)
-    with pytest.raises(ValueError, match="adaptador de 4 x 64"):
+    cfg = types.SimpleNamespace(hc_count=4, hidden_size=256, num_hidden_layers=8)
+    with pytest.raises(ValueError, match="adaptador de 4 x 128"):
         ad.comprobar(cfg)
 
 

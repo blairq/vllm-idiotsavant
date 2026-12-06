@@ -74,15 +74,12 @@ def _un_hilo():
 
 @pytest.fixture(scope="module")
 def chico(tmp_path_factory):
-    d = tmp_path_factory.mktemp("q4_chico")
     modelo = base.modelo_chico()
-    modelo.save_pretrained(d, max_shard_size="400KB")
     ids = base.ventanas()
-    np.save(d / "ventanas.npy", ids)
     estados, lp = base.oraculo(modelo, ids)
-    ad = con_loop.sidecar(d / "adaptador", 2)
+    ad = con_loop.sidecar(tmp_path_factory.mktemp("q4_adaptador"), 2)
     return types.SimpleNamespace(
-        dir=d, modelo=modelo, ids=ids, estados=estados, lp=lp, adaptador=ad
+        dir=base.DATOS, modelo=modelo, ids=ids, estados=estados, lp=lp, adaptador=ad
     )
 
 
@@ -180,12 +177,12 @@ def test_rotaciones_son_las_de_cuant(monkeypatch):
         f: o for f, (_, _, o) in rot.items()
     }
     for familia in ("in_proj_qkvz", "qkv_proj", "indexer", "moe"):
-        assert chica[familia][0] == 64
-        assert torch.equal(chica[familia][1], cuant.signos(64))
+        assert chica[familia][0] == 128
+        assert torch.equal(chica[familia][1], cuant.signos(128))
     assert [chica[f][:2] for f in ("o_proj", "out_proj", "down_proj")] == [
-        (16, None),
-        (8, None),
         (32, None),
+        (16, None),
+        (128, None),
     ]
 
     # Con la geometria del 35B manda cuant: si cambia su tabla, cambia la medida.
@@ -562,9 +559,9 @@ def test_taps_son_los_tensores_del_modelo_entero(chico, tmp_path, monkeypatch):
         assert torch.equal(t["siguiente"], siguiente[s])
         for candidato in taps.CANDIDATOS:
             x = t[f"tap.{candidato}"]
-            assert x.dtype == torch.float16 and x.shape == (L, len(capas), 64)
+            assert x.dtype == torch.float16 and x.shape == (L, len(capas), 128)
         for j, c in enumerate(capas):
-            streams = chico.estados[c][s].unflatten(-1, (4, 64))
+            streams = chico.estados[c][s].unflatten(-1, (4, 128))
             esperado = {
                 "media": streams.mean(-2),
                 **{f"stream{i}": streams[:, i] for i in range(4)},
@@ -627,7 +624,7 @@ def test_taps_con_loop_son_de_la_ultima_pasada(chico, tmp_path, monkeypatch):
         t, meta = _leer_taps(tmp_path / "taps", s)
         assert meta["corrida"].startswith("T2:")
         for j, nombre in enumerate(("c01p0", "c02p1", "c04p1", "c05p1")):
-            media = estado(nombre)[s].unflatten(-1, (4, 64)).mean(-2)
+            media = estado(nombre)[s].unflatten(-1, (4, 128)).mean(-2)
             assert torch.equal(t["tap.media"][:, j], _fp16(media))
         for j, e in ((0, entrada_1), (1, entrada_2), (3, entrada_5)):
             error = (t["tap.entrada"][:, j].float() - _fp16(e[s]).float()).abs().max()
