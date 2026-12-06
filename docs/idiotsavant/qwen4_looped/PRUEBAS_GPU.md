@@ -38,14 +38,14 @@ que se cuantiza (HC, KV, indexador, router).
 
 ## A. Sin el modelo (primera hora)
 
-- [ ] **A1. Rama y suites de CPU.** Todo tiene que pasar igual que acá.
+- [x] **A1. Rama y suites de CPU.** Todo tiene que pasar igual que acá.
 
   ```bash
   python -m pytest -q --noconftest -p no:cacheprovider tests/idiotsavant/test_q4_*.py \
     tests/idiotsavant/test_sk*_emu.py
   ```
 
-- [ ] **A2. El modelo chico en la placa.** La referencia en CPU y en CUDA sobre el modelo
+- [x] **A2. El modelo chico en la placa.** La referencia en CPU y en CUDA sobre el modelo
   fijo del repo; la segunda con `--ref` de la primera. Pasa si en fp32 el KL es ~0 y la
   coincidencia 1,0. Repetir con `--dtype bf16` y `fp16` y anotar el KL: es el piso de
   cada dtype.
@@ -58,7 +58,7 @@ que se cuantiza (HC, KV, indexador, router).
     --dispositivo cuda --trabajo /datos/t/chico_gpu --ref /datos/t/chico.npz
   ```
 
-- [ ] **A3. Auditoría de los kernels** (sin GPU, con `nvcc`, `ptxas` y `cuobjdump`):
+- [x] **A3. Auditoría de los kernels** (sin GPU, con `nvcc`, `ptxas` y `cuobjdump`):
   contratos `PTX-FP` y `SASS-FP`, registros y derrame.
 
   ```bash
@@ -66,7 +66,7 @@ que se cuantiza (HC, KV, indexador, router).
   python tools/idiotsavant/ptx_recursos.py
   ```
 
-- [ ] **A4. Los kernels en la placa, bit a bit contra su emulación.** Primero
+- [x] **A4. Los kernels en la placa, bit a bit contra su emulación.** Primero
   `test_sk50.py`: `sk50_gdn_decode` nunca se lanzó (544 hilos por bloque, 96 registros).
   Después el resto. Es la primera mitad de G3; los tiempos van después de D.
 
@@ -199,3 +199,35 @@ python $Q/simular_w4a8.py $M --edicion $ED --calib calib.npy --ventanas eval.npy
 ## Resultados
 
 Se anotan acá a medida que salen: bloque, fecha, número medido, tiempo y decisión.
+
+### Bloque A — 2026-12-06
+
+Máquina: 2× RTX 3090. Entorno: `.venv` del repo con Python 3.12, torch 2.13.0+cu130,
+transformers 5.26.0 y el fork editable (vllm 0.29.1.dev98, precompilado); `nvcc`,
+`ptxas` y `cuobjdump` de CUDA 12.8. `/datos` es `~/proyectos/vllm-IdiotSavant/datos`.
+
+| Prueba | Resultado | Tiempo | Decisión |
+| --- | --- | --- | --- |
+| A1 | 306 pasan, **1 falla**, 7 saltados | 80 s | ver abajo; se sigue |
+| A2 fp32 | CUDA contra CPU: KL 0,00001, coincidencia 1,0000 | 2,7 s CPU, 3,7 s CUDA | pasa |
+| A2 bf16 | piso: KL 0,00197, coincidencia 0,8547 | 3,8 s | anotado |
+| A2 fp16 | piso: KL 0,00017, coincidencia 0,9744 | 4,0 s | anotado |
+| A3 | `ptx_sin_fp` y `ptx_recursos` salen con 0; los 9 contratos dan `ptx ok, sass ok`; derrame 0 en todos | 17 s y 11 s | pasa |
+| A4 `test_sk50.py` | 8 de 8 en su primer lanzamiento (`sk50` y `sk50b`) | 10,7 s | pasa |
+| A4 resto | 50 de 50 (`sk40`, `sk40b`, `sk41`, `sk42`, `sk43`, `sk23m`, `sk44`) | 10,0 s | pasa |
+
+**A1, el fallo**: `test_q4_referencia.py::test_las_salidas_guardadas_son_las_de_transformers`
+da `assert 0.00014007091522216797 <= 0.0001`. Los pesos del modelo chico están bien
+(`modelo_chico.py --salidas`: "sumas: bien", diferencia máxima 1,386e-04). La diferencia
+contra las salidas guardadas crece con la capa: 2,2e-6 en la 0, 4,5e-5 en la 2, 9,8e-5 en
+la 4, 1,40e-4 en la 6 y 1,54e-4 en la 7, sobre valores de hasta 9,12 (~1,7e-5 relativo).
+Da casi igual con 1 y con 32 hilos. Los logprobs quedan en 6e-5. Lectura: redondeo fp32
+de esta CPU y este torch contra los de la máquina que guardó las salidas, no un error de
+lógica. El test no se tocó; queda para el dueño subir la tolerancia de los estados o
+regenerar las salidas acá.
+
+**A1, los saltados**: piden datos opcionales que no están (checkpoint del borrador,
+adaptador `mlx_t3`, índice y config del modelo real, `Q4_DFLASH2_TORCH`).
+
+**A2, empates del indexador** (modelo chico, 240 consultas): 174 eligen entre más grupos
+que el presupuesto; con empate en el corte, 4 (2,30 %) en fp32 y fp16, 3 (1,72 %) en bf16.

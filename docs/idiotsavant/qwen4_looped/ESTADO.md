@@ -104,13 +104,13 @@ usaba las dos placas está bajado y no se levanta hasta que lo diga el dueño.
 ├── vllm-idiotsavant/   el repo, siempre en esta rama
 ├── wt/                 worktrees temporales; nunca sueltos al lado del repo
 ├── archivo/            bundles y resultados viejos, con fecha
-└── /datos              pesos y salidas, fuera del repo (se fija antes del bloque B)
+└── datos/              pesos y salidas, fuera del repo (es el `/datos` de PRUEBAS_GPU)
 ```
 
 - **Una sola rama viva**: esta. Una prueba que pida rama propia va en `wt/`, se integra
   o se descarta el mismo día y se borra con su carpeta. Lo que quede abierto al cerrar
   la sesión se anota abajo, en "Abierto".
-- **Resultados fuera de git van a `/datos`**, nunca a carpetas ignoradas dentro del
+- **Resultados fuera de git van a `datos/`**, nunca a carpetas ignoradas dentro del
   árbol. Los números que importan se anotan en "Resultados" de `PRUEBAS_GPU.md`.
 - **Push**: solo de esta rama, de a una y revisando antes estas reglas. El repo es
   público: no se suben ramas de experimentos ni en bloque.
