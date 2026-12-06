@@ -65,6 +65,7 @@ def chico(tmp_path_factory):
     modelo = base.modelo_chico()
     base.publicar(modelo, d / "bf16", d / "fp8")
     (d / "bf16" / "tokenizer.json").write_text("{}")
+    servida(d)
     r = types.SimpleNamespace(dir=d, modelo=modelo)
     r.trabajo, r.salida = d / "trabajo", d / "salida"
     correr(r, "calibrar")
@@ -72,8 +73,23 @@ def chico(tmp_path_factory):
     return r
 
 
+def servida(d: pathlib.Path) -> pathlib.Path:
+    """Un checkpoint "servido" como q4-w4: config y pesos propios, un archivo del
+    procesador y el codigo del tokenizer como enlace a otro dir."""
+    (d / "tok").mkdir()
+    (d / "tok" / "tokenization_x.py").write_text("# tokenizer\n")
+    s = d / "servida"
+    s.mkdir()
+    for n in ("config.json", "model.safetensors.index.json", "a.safetensors"):
+        (s / n).write_text("{}")
+    (s / "processor_config.json").write_text('{"p": 1}')
+    (s / "tokenization_x.py").symlink_to(d / "tok" / "tokenization_x.py")
+    return s
+
+
 def comunes(chico, trabajo=None, salida=None):
     a = ["--modelo", str(chico.dir / "bf16"), "--ple", str(chico.dir / "fp8")]
+    a += ["--servida-de", str(chico.dir / "servida")]
     a += ["--calib", str(pruebas.VENTANAS), "--dispositivo", "cpu"]
     a += ["--dtype", "fp32", "--micro", "1", "--apartar", "1", "--n0", N0]
     a += ["--trabajo", str(trabajo or chico.trabajo)]
@@ -379,3 +395,87 @@ def test_hc_w4a8_va_rotada_y_fuera_de_ignore(chico, tmp_path):
     b, sg = sim.rotacion_de_familia(fams["xn_attn"])
     Wd = cuant.desrotar(cuant.decuant(Q, S), b, sg)
     assert 0.02 < float(cuant.error_pesos(W.weight.detach(), Wd)) < 0.3
+
+
+def test_completar_trae_el_tokenizer_y_valida(chico, tmp_path, capsys):
+    """El armado trae los no-pesos del servido (enlace como enlace, archivo copiado,
+    sin pisar config ni pesos); `completar` lo hace sobre un checkpoint ya armado sin
+    tocar pesos, indice ni clave, es idempotente y con un faltante da MAL y corta."""
+    s, srv = chico.salida, chico.dir / "servida"
+    tok = s / "tokenization_x.py"
+    assert tok.is_symlink() and tok.resolve() == (chico.dir / "tok/tokenization_x.py")
+    assert json.loads((s / "processor_config.json").read_text()) == {"p": 1}
+    assert "residual_rotation" in json.loads((s / "config.json").read_text())
+    assert not (s / "a.safetensors").exists()
+    assert q4c.faltan(s, srv) == []
+
+    copia = tmp_path / "s"
+    copia.mkdir()
+    for p in s.iterdir():
+        if p.name not in ("tokenization_x.py", "processor_config.json"):
+            (copia / p.name).symlink_to(p)
+    antes = _arbol(copia)
+    q4c.main(
+        [
+            "completar",
+            "--trabajo",
+            str(chico.trabajo),
+            "--salida",
+            str(copia),
+            "--servida-de",
+            str(srv),
+        ]
+    )
+    assert "traidos ahora: processor_config.json tokenization_x.py" in (
+        capsys.readouterr().out
+    )
+    despues = _arbol(copia)
+    assert {k: despues[k] for k in antes} == antes
+    assert (copia / "tokenization_x.py").read_text() == "# tokenizer\n"
+    q4c.main(
+        [
+            "completar",
+            "--trabajo",
+            str(chico.trabajo),
+            "--salida",
+            str(copia),
+            "--servida-de",
+            str(srv),
+        ]
+    )
+    assert "traidos ahora: ninguno" in capsys.readouterr().out
+    assert _arbol(copia) == despues
+
+    (copia / "processor_config.json").unlink()
+    (copia / "processor_config.json").symlink_to(tmp_path / "no_existe")
+    with pytest.raises(SystemExit, match="processor_config.json"):
+        q4c.main(
+            [
+                "completar",
+                "--trabajo",
+                str(chico.trabajo),
+                "--salida",
+                str(copia),
+                "--servida-de",
+                str(srv),
+            ]
+        )
+    with pytest.raises(SystemExit):
+        q4c.main(["completar", "--trabajo", str(chico.trabajo), "--salida", str(copia)])
+
+
+def test_fila_codigo(monkeypatch, capsys):
+    """Arbol limpio: ok; sucio: AVISO y sigue; sucio con --exigir-limpio: corta."""
+    import llaves_q4
+
+    estado = {"commit": "abc1234", "sucio": 0, "cambios": []}
+    monkeypatch.setattr(llaves_q4, "estado_codigo", lambda: estado)
+    assert sim.revisar_codigo(None, True)["commit"] == "abc1234"
+    assert "ok  commit abc1234 arbol limpio" in capsys.readouterr().out
+    estado.update(sucio=1, cambios=["x.py"])
+    sim.revisar_codigo(None, False)
+    assert "AVISO commit abc1234 con cambios sin commitear: x.py" in (
+        capsys.readouterr().out
+    )
+    with pytest.raises(SystemExit, match="exigir-limpio"):
+        sim.revisar_codigo(None, True)

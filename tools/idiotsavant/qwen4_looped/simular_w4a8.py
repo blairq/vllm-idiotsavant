@@ -1380,6 +1380,29 @@ def fijar_placa(dispositivo: str) -> None:
         torch.cuda.set_device(torch.device(dispositivo))
 
 
+def revisar_codigo(panel, exigir: bool) -> dict:
+    """Fila ``codigo`` de `llaves_q4.revisar_codigo` (ok limpio, AVISO con cambios
+    sin commitear, MAL y corta con `exigir`). No cierra el panel: lo cierra main."""
+    import llaves_q4
+
+    c = llaves_q4.estado_codigo()
+    if not c["sucio"]:
+        texto = f"codigo       ok  commit {c['commit']} arbol limpio"
+    else:
+        cambios = c["cambios"]
+        archivos = " ".join(cambios[:8]) + (" ..." if len(cambios) > 8 else "")
+        marca = "MAL" if exigir else "AVISO"
+        texto = (f"codigo       {marca} commit {c['commit']} con cambios sin "
+                 f"commitear: {archivos}")
+    if panel is not None:
+        panel.anotar(texto)
+    print(f"[codigo] {texto[13:]}", flush=True)
+    if c["sucio"] and exigir:
+        raise SystemExit(f"--exigir-limpio: {len(c['cambios'])} archivos con cambios "
+                         "sin commitear en el fork")
+    return c
+
+
 def pico_placa() -> float:
     """GiB maximos asignados en la placa desde la ultima llamada (0 sin CUDA)."""
     if not torch.cuda.is_available():
@@ -1449,6 +1472,8 @@ def main():
     ap.add_argument("--pesos-de", default="", help="checkpoint de cuantizar_q4.py")
     ap.add_argument("--fondo", action="store_true", help="en segundo plano")
     ap.add_argument("--panel", action="store_true", help="filas en el registro")
+    ap.add_argument("--exigir-limpio", action="store_true",
+                    help="arbol del fork con cambios sin commitear: MAL y no corre")
     agregar_receta(ap)
     a = ap.parse_args()
     nombre = pathlib.Path(a.tabla or a.trabajo).stem
@@ -1469,6 +1494,7 @@ def main():
 
 def _main(a, ap, panel) -> None:
     a.greedy = 0
+    revisar_codigo(panel, a.exigir_limpio)
     fijar_placa(a.dispositivo)
     modelo = referencia.modelo_de(a)
     ids, resp = referencia.ventanas(a)

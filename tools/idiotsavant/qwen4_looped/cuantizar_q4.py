@@ -13,6 +13,13 @@
     ensayo     valida checkpoint, PLE, calibracion, adaptador, cuentas y una capa de
                cada tipo de punta a punta en memoria. No escribe nada; codigo 2 si
                falla.
+    completar  trae a --salida los archivos que no son pesos de --servida-de (el
+               tokenizer y su codigo remoto: enlaces como enlaces, el resto copiado)
+               y valida que no falte ninguno; cuantizar lo hace al final. Sin GPU,
+               no toca pesos, indice ni clave.
+
+Con --panel (o --fondo) la primera fila es `codigo` (commit y arbol limpio o no; con
+--exigir-limpio un arbol sucio es MAL y no corre).
 
 Todo se retoma: lo hecho queda marcado en disco y se saltea. Cada capa cuantizada
 lleva en su marca CUANTIZADA la clave de la corrida (`clave_corrida`: version de esta
@@ -26,7 +33,9 @@ sigue en disco) y la de la misma se saltea.
     C="$C --dtype fp16 --n0 64 --trabajo $D/q4w-rot --salida $D/q4-w4r"
     .venv/bin/python $Q ensayo $C --dispositivo cuda:0 --fondo
     .venv/bin/python $Q calibrar $C --dispositivo cuda:0 --fondo
-    .venv/bin/python $Q cuantizar $C --dispositivo cuda:1 --fondo
+    .venv/bin/python $Q cuantizar $C --servida-de $D/q4-w4 --dispositivo cuda:1 --fondo
+    .venv/bin/python $Q completar --trabajo $D/q4w-rot --salida $D/q4-w4r \
+        --servida-de $D/q4-w4 --fondo
     .venv/bin/python $Q estado --trabajo $D/q4w-rot --salida $D/q4-w4r
 
 Pesos W4 g128 en las lineales de GDN, atencion, indexer y expertos (de a uno, 9 tensores
@@ -411,6 +420,7 @@ def cuantizar(a) -> None:
     armar(a, modelo, pl, plan, clave)
     if a.lm_head_int4:
         lm_head_int4(modelo, pathlib.Path(a.salida), a.dtype_servido, panel)
+    completar_y_revisar(salida, a.servida_de, panel)
     sim.marca(trabajo, "CUANTIZACION_TERMINADA", clave)
     if panel is not None:
         # La ultima fila decide el estado en /testspane (que marca como falla una
@@ -545,6 +555,70 @@ def armar(a, modelo, pl, plan, clave: str = "") -> None:
         f"mediano {mediana:.4f}",
         flush=True,
     )
+
+
+# ------------------------------------------- archivos del checkpoint servido
+
+# Propios de cada checkpoint: no se traen del servido.
+PROPIOS = frozenset(
+    {"config.json", "model.safetensors.index.json", "informe_q4.json", "clave_q4.txt"}
+)
+
+
+def no_pesos(d) -> list[str]:
+    """Archivos de `d` que no son pesos ni `PROPIOS` (tokenizer, su codigo remoto,
+    configs del procesador). Sin directorios ni ocultos; un enlace roto no cuenta."""
+    return sorted(
+        p.name
+        for p in pathlib.Path(d).iterdir()
+        if not p.name.startswith(".")
+        and not p.name.endswith(".safetensors")
+        and p.name not in PROPIOS
+        and p.is_file()
+    )
+
+
+def completar(salida, servida) -> list[str]:
+    """Trae a `salida` los `no_pesos` de `servida` que le falten: un enlace simbolico
+    como enlace al mismo destino resuelto, un archivo copiado. Lo que ya esta no se
+    toca. No cambia pesos, indice ni `clave_q4.txt` (la clave no mira estos archivos).
+    Devuelve los nombres traidos."""
+    salida, servida = pathlib.Path(salida), pathlib.Path(servida)
+    traidos = []
+    for n in no_pesos(servida):
+        origen, destino = servida / n, salida / n
+        if os.path.lexists(destino):
+            continue
+        if origen.is_symlink():
+            os.symlink(origen.resolve(), destino)
+        else:
+            shutil.copy2(origen, destino)
+        traidos.append(n)
+    return traidos
+
+
+def faltan(salida, servida) -> list[str]:
+    """`no_pesos` de `servida` que `salida` no tiene (o tiene como enlace roto)."""
+    return [n for n in no_pesos(servida) if not (pathlib.Path(salida) / n).is_file()]
+
+
+def completar_y_revisar(salida, servida, panel=None) -> None:
+    """`completar` y la fila de validacion; si falta algo, MAL y corta."""
+    traidos = completar(salida, servida)
+    falta = faltan(salida, servida)
+    n = len(no_pesos(servida))
+    if falta:
+        texto = f"MAL archivos: a {salida} le faltan de {servida}: {' '.join(falta)}"
+    else:
+        texto = (
+            f"ok archivos: los {n} no de pesos de {servida} estan en {salida}"
+            f" (traidos ahora: {' '.join(traidos) or 'ninguno'})"
+        )
+    print(f"[completar] {texto}", flush=True)
+    if panel is not None:
+        panel.anotar(texto)
+    if falta:
+        raise SystemExit(f"faltan archivos del checkpoint servido: {' '.join(falta)}")
 
 
 # -------------------------------------------------------------- lm_head int4
@@ -858,7 +932,20 @@ def ensayo(a) -> None:
 
 def argumentos() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("etapa", choices=["calibrar", "cuantizar", "estado", "ensayo"])
+    ap.add_argument(
+        "etapa", choices=["calibrar", "cuantizar", "estado", "ensayo", "completar"]
+    )
+    ap.add_argument(
+        "--servida-de",
+        default="",
+        help="checkpoint que ya sirve (p. ej. q4-w4): la salida trae sus archivos que "
+        "no son pesos (tokenizer y su codigo remoto) y se valida contra el",
+    )
+    ap.add_argument(
+        "--exigir-limpio",
+        action="store_true",
+        help="arbol del fork con cambios sin commitear: MAL y no corre",
+    )
     ap.add_argument("--modelo", help="Qwen/Qwen4-35B-A3B (BF16)")
     ap.add_argument("--ple", default="", help="dir con la tabla PLE FP8 oficial")
     ap.add_argument("--edicion", default="", help=referencia.AYUDA_EDICION)
@@ -923,6 +1010,11 @@ def main(argv=None):
 
 
 def _main(ap, a):
+    sim.revisar_codigo(a._panel, a.exigir_limpio)
+    if a.etapa in ("cuantizar", "completar") and not (a.salida and a.servida_de):
+        ap.error(f"{a.etapa} pide --salida y --servida-de")
+    if a.etapa == "completar":
+        return completar_y_revisar(a.salida, a.servida_de, a._panel)
     sim.fijar_placa(a.dispositivo)
     if not a.modelo:
         ap.error("--modelo es obligatorio salvo en estado")
