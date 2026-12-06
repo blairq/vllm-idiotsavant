@@ -72,8 +72,12 @@ Todo en torch, capa por capa, una placa. Sin vLLM.
   (es el D de ANALISIS §12.7: dimensiona el costo de verificar un bloque o un árbol de
   borradores).
 
-Calibración: el mismo tráfico agéntico del 27B (256 × 4096), retokenizado con la plantilla
-de Qwen4. Apartar 16 secuencias para evaluar.
+Calibración: el mismo tráfico agéntico del 27B (256 × 4096), vuelto a encuadrar con la
+plantilla de Qwen4, y 16 secuencias apartadas para evaluar:
+`tools/idiotsavant/qwen4_looped/calibracion_q4.py`. El vocabulario es el del 27B, así que
+sus ids sirven para una primera pasada (`--desde-npy`), pero la plantilla es otra
+(ANALISIS §3). Antes de calibrar en serio: tokenizar las mismas conversaciones con
+`tokenizer-compat/` y con el tokenizer oficial (`--remoto`) y comparar los ids.
 
 **Salida: G0.** Se anota el resultado en este archivo.
 
@@ -111,7 +115,8 @@ Primero correcto, después rápido. TP=1, activaciones fp16 o BF16 según G0b, K
 cuantizar, HC en BF16, kernels Triton de upstream.
 
 - [ ] **3.1** Cargar el checkpoint en `Qwen4ExpForConditionalGeneration` (T=1). Resolver
-  nombres de pesos y config.
+  nombres de pesos y config, y con qué tokenizer se sirve (ANALISIS §3): el oficial pide
+  `trust_remote_code`; `tokenizer-compat/` es jinja.
 - [ ] **3.2** dtype: si G0b da fp16, levantar las exigencias de BF16 de `qsa.py` e
   `indexer_qsa.py` y probar los kernels Triton de QSA en fp16.
 - [ ] **3.3** PLE en la placa 1: mover `Qwen4ExpNGramEmbedding` y hacer la búsqueda fuera
@@ -281,6 +286,8 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
 
 - [x] Auditor de PTX y SASS y su test: `tools/idiotsavant/ptx_sin_fp.py`,
   `tests/idiotsavant/test_ptx_sin_fp.py`.
+- [x] Calibración de Qwen4 con secuencias apartadas: `calibracion_q4.py`, probada con
+  el tokenizer `tokenizer-compat/` real sobre conversaciones sintéticas.
 - [ ] Referencia torch capa por capa con loop (0.2), verificada contra el modelo de
   transformers y los módulos del plugin en un config chico con pesos al azar.
 - [ ] `medir_cresta.py` (0.4) y conteo de ruteo (0.5), probados sobre ese config chico.

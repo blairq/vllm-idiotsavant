@@ -97,6 +97,25 @@ Tensores por capa de Qwen4 (prefijo `model.language_model.layers.N`):
 La PLE vive en `layers.1.ple` (`ple_layer_ids: [2]`), en los archivos 1 a 10 del repo BF16
 (más una parte del 11).
 
+**Tokenizer.** El vocabulario BPE, los merges y los 33 tokens agregados (248044 a
+248076) son los del 27B: comparé `tokenizer-compat/tokenizer.json` de Qwen4 contra el
+`tokenizer.json` del 27B y son iguales. Cambian dos cosas:
+
+- La plantilla de chat. Abre con una línea de sistema con el esfuerzo de razonamiento
+  (`reasoning_effort`: `xhigh`, `high`, `low`, `off`; por defecto `high`) y conserva el
+  razonamiento de los turnos anteriores (`preserve_thinking`). El normalizador NFC del
+  27B no está.
+- El tokenizer oficial es `Qwen4Tokenizer` (`tokenization_qwen4.py`,
+  `encoding_qwen4.py`, `tiktoken.model`): pide `trust_remote_code` y `tiktoken`.
+  `tokenizer-compat/` trae `tokenizer.json` y la plantilla jinja "solo por
+  compatibilidad"; su cabecera avisa que no reproduce todos los casos del oficial (orden
+  de resultados de tools con medios, texto que parece un token de control).
+
+En este árbol no hay nada específico para ese tokenizer (*leído*, `grep` sin
+resultados). Con cuál se sirve es una decisión de la fase 3: `tokenizer-compat/`, el
+oficial con `trust_remote_code`, o portar el encoding como renderer del fork. Los ids
+de la calibración del 27B son válidos para Qwen4; el encuadre de chat no es el mismo.
+
 ### 3.1 La hyper-connection
 
 De `vllm/models/qwen4_exp/common/hyperconnection.py` (`GatedResidual`), con `h` el residuo
@@ -736,6 +755,7 @@ target y solo si el perfil lo pide.
 | No se sabe qué señal de 2048 es el tap del borrador (§12.3) | G4: acierto por posición con cada candidato | Leer el SGLang de RadixArk si se publica; si ningún candidato da, MTP |
 | El borrador acepta poco sobre el modelo cuantizado y con loop | Aceptados por paso con T=1 y T=2 (plan 5.3, 5.4) | Reajustarlo contra el modelo servido; destrabar `fc` |
 | La especulación no paga por el costo del MoE por fila | G5: tok/s con y sin borrador | Bloque más corto; si no alcanza, sin especulación |
+| La plantilla jinja de `tokenizer-compat/` no da los mismos ids que el tokenizer oficial en el tráfico de agente | Tokenizar la calibración con los dos y comparar (fase 0) | Servir con el oficial (`trust_remote_code`) o portar el encoding |
 | El softmax entero de la QSA pierde precisión contra el fp32 | Emulación entera contra la atención en float (plan 1.1) | Más bits en el exponente de punto fijo; el contrato sigue en 0 |
 
 Licencias: Qwen4-35B-A3B es Apache-2.0 y el adaptador es MIT (según sus fichas). Falta
