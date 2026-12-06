@@ -48,6 +48,18 @@ correr, cuándo pasa y qué decide. Los resultados se anotan ahí mismo, con el 
 medido y el tiempo que tardó. En cada puerta (G0a, G0b, G0c, G1, …) se para y se avisa
 antes de seguir.
 
+## Al arrancar en la máquina
+
+- **Entorno**: el que ya tiene el repo. Hace falta torch con CUDA y un transformers que
+  traiga `qwen4_moe` (se desarrolló con el 5.26.0); para auditar kernels, `nvcc`,
+  `ptxas` y `cuobjdump` en el PATH. Si falta algo, se avisa antes de instalar.
+- **Descargas**: el bloque A no usa ninguna. Las del bloque B (~100 GB) se largan
+  mientras corre A, después de confirmar con el dueño el disco libre y dónde va
+  `/datos`. Ninguna pide login de Hugging Face; solo el rival (Mix-33G), al final.
+- **Dónde es más probable que falle primero**: `test_sk50.py` (ese kernel nunca se
+  lanzó) y la comprobación de que lo rehecho da los bytes del checkpoint de yanauto
+  (B1). Un fallo ahí es un resultado: se anota y se sigue como dice el bloque.
+
 ## Dónde está cada cosa
 
 | Qué | Dónde |
@@ -89,5 +101,6 @@ antes de seguir.
   esa medición, anotar acá contra qué y sobre qué texto se midió; si es otra métrica
   que la de G1 (KL contra BF16 sobre posiciones de asistente), no se comparan directo.
 - Los primeros commits de la rama llevan autor y líneas del asistente; sacarlos pide
-  reescribir la historia y forzar el push. Lo decide el dueño.
+  reescribir la historia y forzar el push. Lo decide el dueño: hasta entonces no se
+  reescribe ni se fuerza nada, y si se hace conviene antes de sumar muchos commits.
 - Con qué tokenizer se sirve (`tokenizer-compat/` u oficial): sale de PRUEBAS_GPU, B3.
