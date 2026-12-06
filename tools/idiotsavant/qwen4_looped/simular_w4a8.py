@@ -1,0 +1,1075 @@
+"""Simulacion W4A8 de Qwen4-35B-A3B sobre la referencia capa por capa (PLAN fase 1).
+
+Tres etapas, cada una retomable y guardada en --trabajo:
+
+1. calibracion: la referencia (sin cuantizar, como el 27B) pasa las ventanas de
+   --calib y junta, por capa, X^T X de cada entrada (`cuant.Hess`), por experto
+   (`cuant.HessMoE`), el maximo de las entradas de subcapa (escala estatica) y la
+   entrada de las --apartar primeras ventanas, que no suman (error local). Con loop, el
+   nucleo suma solo su primera pasada (--hess-pasadas 0) o todas.
+2. pesos: GPTQ int4 de cada lineal con su Hessiana rotada (`cuant.rotar_hessiana`), los
+   expertos con la suya encogida hacia la de la capa (`cuant.HessMoE.encogida`, --n0
+   sin valor por defecto). Quedan con el formato del checkpoint (`cuant.tensores_*`).
+3. simulacion: las ventanas de --ventanas pasan por la referencia con los pesos
+   decuantizados en la base rotada y cada entrada rotada (signos antes de la Hadamard,
+   `cuant.rotacion_de`) y pasada por int8 donde lo hara el kernel; KV int8 por
+   token-cabeza o la atencion entera de sk44 emulada.
+
+Sale KL y NLL contra --ref (el .npz de referencia.py / loop.py --salida), un .npz como
+el de la referencia (--salida) y una tabla por paso (--tabla): error local de la capa
+y de sus expertos, error de los pesos, error de la atencion contra la de float con la
+misma q, y solapamiento del top-k del indexer contra el de float.
+
+    python3 tools/idiotsavant/qwen4_looped/simular_w4a8.py --modelo /datos/q4-bf16 \
+        --ple /datos/q4-fp8 --calib calib.npy --ventanas eval.npy --trabajo /datos/sim \
+        --ref ref.npz --n0 64 --tabla capas.tsv [--adaptador .../default_t2]
+
+Ablaciones (PLAN 1.3): --sin-rotar FAMILIA..., --hc bf16|int8|w4a8, --router
+fp16|int8, --indexer fp16|int8, --core-fp16, --escala-hc token|estatica, --kv
+fp|int8|sk44, --pesos w4|fp, --sin-a8. Todo apagado (--pesos fp --sin-a8 --sin-rotar
+todas --kv fp) es la referencia.
+"""
+
+import copy
+import dataclasses
+import hashlib
+import json
+import math
+import os
+import pathlib
+import sys
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from transformers import AttentionInterface
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cuant  # noqa: E402
+import loop  # noqa: E402
+import medir_cresta  # noqa: E402
+import referencia  # noqa: E402
+import sk44_emu  # noqa: E402
+from referencia import FAMILIAS, Paso  # noqa: E402
+
+PREF = "model.language_model."
+LINEALES = {
+    "linear_attention": (
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.in_proj_a",
+        "linear_attn.in_proj_b",
+        "linear_attn.out_proj",
+    ),
+    "indexed_attention": (
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "self_attn.indexer.index_qk_proj",
+    ),
+}
+LINEALES["full_attention"] = LINEALES["indexed_attention"]
+COMPARTIDO = (
+    "mlp.shared_expert.gate_proj",
+    "mlp.shared_expert.up_proj",
+    "mlp.shared_expert.down_proj",
+)
+EXPERTOS = ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
+ROUTER = ("mlp.gate", "mlp.shared_expert_gate")
+HC = tuple(
+    f"{lado}_hyper_connection.{n}"
+    for lado in ("attn", "mlp")
+    for n in ("input_mix_weight_down", "block_inject_weight", "input_mix_weight_up")
+)
+INDEXER = "self_attn.indexer.index_qk_proj"
+# Familias que se pueden rotar (las que rota `cuant.rotacion_de`); down_proj incluye
+# la del experto compartido.
+ROTABLES = (
+    "in_proj_qkvz",
+    "qkv_proj",
+    "indexer",
+    "moe",
+    "out_proj",
+    "o_proj",
+    "down_proj",
+)
+SALIDA_HC = ("in_proj_qkvz", "qkv_proj", "indexer", "moe")
+FUERA = ("ple", "xn_final", "up_final", "lm_head")
+# Lineal que representa a su familia al juntar X^T X (todas reciben el mismo tensor).
+HESS = {
+    "linear_attn.in_proj_qkv": "in_proj_qkvz",
+    "linear_attn.out_proj": "out_proj",
+    "self_attn.q_proj": "qkv_proj",
+    "self_attn.o_proj": "o_proj",
+    "mlp.gate": "moe",
+    "mlp.shared_expert.down_proj": "down_proj_comp",
+}
+HESS_HC = {
+    "attn_hyper_connection.input_mix_weight_down": "xn_attn",
+    "attn_hyper_connection.input_mix_weight_up": "up_attn",
+    "mlp_hyper_connection.input_mix_weight_down": "xn_mlp",
+    "mlp_hyper_connection.input_mix_weight_up": "up_mlp",
+}
+MOE = {"mlp.experts.gate_up_proj": "moe", "mlp.experts.down_proj": "down_proj"}
+ATENCION = "sim_w4a8"
+
+
+@dataclasses.dataclass(frozen=True)
+class Receta:
+    """Que se cuantiza y como. Los valores por defecto son la receta a servir."""
+
+    pesos: str = "w4"
+    a8: bool = True
+    rotar: tuple[str, ...] = ROTABLES
+    hc: str = "bf16"
+    router: str = "fp16"
+    indexer: str = "int8"
+    core_fp16: bool = False
+    nucleo: tuple[int, int] | None = None
+    escala_hc: str = "token"
+    kv: str = "int8"
+    n0: float | None = None
+    hess_pasadas: str = "0"
+    damp: float = cuant.DAMP
+
+    def __post_init__(self):
+        opciones = {
+            "pesos": ("w4", "fp"),
+            "hc": ("bf16", "int8", "w4a8"),
+            "router": ("fp16", "int8"),
+            "indexer": ("fp16", "int8"),
+            "escala_hc": ("token", "estatica"),
+            "kv": ("fp", "int8", "sk44"),
+            "hess_pasadas": ("0", "todas"),
+        }
+        for campo, validos in opciones.items():
+            if getattr(self, campo) not in validos:
+                raise ValueError(
+                    f"{campo}={getattr(self, campo)!r}: no es de {validos}"
+                )
+        if set(self.rotar) - set(ROTABLES):
+            raise ValueError(f"rotar: {sorted(set(self.rotar) - set(ROTABLES))}")
+        if self.pesos == "w4" and self.n0 is None:
+            raise ValueError("pesos w4 necesita n0 (sin valor por defecto: barrerlo)")
+        if self.core_fp16 and self.nucleo is None:
+            raise ValueError("core_fp16 necesita el nucleo (adaptador o --nucleo)")
+
+    def calibra(self) -> bool:
+        return self.pesos == "w4" or self.escala_hc == "estatica"
+
+    def clave_calib(self) -> dict:
+        return {"hess_pasadas": self.hess_pasadas, "hc": self.hc == "w4a8"}
+
+    def clave_pesos(self) -> dict:
+        d = {"pesos": self.pesos, "rotar": sorted(self.rotar), "n0": self.n0}
+        d.update(self.clave_calib(), hc_modo=self.hc, damp=self.damp)
+        return d
+
+
+def huella(d) -> str:
+    return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()[:10]
+
+
+def familia(nombre: str) -> str | None:
+    return FAMILIAS.get(nombre)
+
+
+def familia_hess(nombre: str) -> str:
+    """La X^T X que usa una lineal: el indexer lee la misma entrada que q/k/v."""
+    f = FAMILIAS[nombre]
+    return "qkv_proj" if f == "indexer" else f
+
+
+class Plan:
+    """Lo que la receta le hace a cada lineal: rotacion, int8 y si va en W4."""
+
+    def __init__(self, receta: Receta, cfg):
+        self.r, self.cfg = receta, cfg
+        self.rot = medir_cresta.rotaciones(cfg)
+        self._entrada: dict = {}
+
+    def rotacion(self, nombre: str):
+        """(bloque, signos o None) de la entrada de la lineal, o None."""
+        fam = familia(nombre)
+        if fam is None or fam in FUERA or nombre in HC:
+            return None
+        if nombre in ROUTER and self.r.router != "int8":
+            return None
+        flag = "down_proj" if fam == "down_proj_comp" else fam
+        bloque, sg, origen = self.rot[fam]
+        if flag not in self.r.rotar or origen != "cuant":
+            return None
+        return bloque, sg
+
+    def cuantizadas(self, tipo: str) -> tuple[str, ...]:
+        """Las lineales (y los expertos) que van en W4 en una capa de ese tipo."""
+        if self.r.pesos != "w4":
+            return ()
+        hc = HC if self.r.hc == "w4a8" else ()
+        return LINEALES[tipo] + COMPARTIDO + EXPERTOS + hc
+
+    def en_nucleo(self, capa: int) -> bool:
+        n = self.r.nucleo
+        return n is not None and n[0] <= capa < n[1]
+
+    def entrada(self, capa: int, nombre: str):
+        """(rotacion, modo int8: None | "token" | "estatica", familia) o None."""
+        clave = (capa, nombre)
+        if clave not in self._entrada:
+            self._entrada[clave] = self._calcular(capa, nombre)
+        return self._entrada[clave]
+
+    def _calcular(self, capa: int, nombre: str):
+        fam = familia(nombre)
+        if fam is None or fam in FUERA:
+            return None
+        r = self.r
+        if nombre in ROUTER:
+            a8 = r.router == "int8"
+        elif nombre in HC:
+            a8 = r.hc != "bf16"
+        elif nombre == INDEXER:
+            a8 = r.indexer == "int8"
+        else:
+            a8 = True
+        if not r.a8 or (r.core_fp16 and self.en_nucleo(capa)):
+            a8 = False
+        modo = None
+        if a8:
+            estatica = r.escala_hc == "estatica" and fam in SALIDA_HC
+            modo = "estatica" if estatica else "token"
+        rot = self.rotacion(nombre)
+        if rot is None and modo is None:
+            return None
+        return rot, modo, fam
+
+
+# ----------------------------------------------------------------- calibracion
+
+
+class Acumulador:
+    """Las Hessianas de una capa, las escalas de entrada y la muestra apartada."""
+
+    def __init__(self, cfg, dev="cpu"):
+        self.cfg, self.dev = cfg, dev
+        self.planas: dict[str, cuant.Hess] = {}
+        self.moe: dict[str, cuant.HessMoE] = {}
+        self.amax_rot: dict[str, float] = {}
+        self.pasos: list[str] = []
+        self.apartada: dict | None = None
+        h = cfg.hidden_size
+        self._rot = (h, cuant.signos(h))
+
+    def sumar(self, fam: str, x: torch.Tensor) -> None:
+        x = x.reshape(-1, x.shape[-1])
+        if fam not in self.planas:
+            self.planas[fam] = cuant.Hess(x.shape[-1], self.dev)
+        self.planas[fam].sumar(x)
+        if fam in SALIDA_HC:
+            xr = cuant.rotar(x.float(), *self._rot)
+            m = float(xr.abs().max()) if len(xr) else 0.0
+            self.amax_rot[fam] = max(self.amax_rot.get(fam, 0.0), m)
+
+    def sumar_experto(self, fam: str, e: int, x: torch.Tensor) -> None:
+        if fam not in self.moe:
+            self.moe[fam] = cuant.HessMoE(self.cfg.num_experts, x.shape[-1], self.dev)
+        self.moe[fam].sumar_experto(e, x)
+
+    def hessiana(self, fam: str) -> torch.Tensor:
+        return self.planas[fam].H
+
+    def escalas(self) -> dict:
+        """{familia: (max|x|, max|x rotada|)} de las entradas de subcapa."""
+        return {
+            f: (float(self.planas[f].amax.max()), self.amax_rot[f])
+            for f in SALIDA_HC
+            if f in self.planas and f in self.amax_rot
+        }
+
+    def guardar(self, ruta) -> None:
+        d = {
+            "pasos": list(self.pasos),
+            "planas": {
+                f: {
+                    "triu": cuant.triu(h.H).cpu(),
+                    "n": h.n,
+                    "amax": h.amax.cpu(),
+                    "sq": h.sq.cpu(),
+                }
+                for f, h in self.planas.items()
+            },
+            "moe": {f: {"T": h.T.cpu(), "n": h.n} for f, h in self.moe.items()},
+            "amax_rot": dict(self.amax_rot),
+            "apartada": self.apartada,
+        }
+        torch.save(d, f"{ruta}.tmp")
+        os.replace(f"{ruta}.tmp", ruta)
+
+    @classmethod
+    def cargar(cls, ruta, cfg, dev="cpu") -> "Acumulador":
+        d = torch.load(ruta, map_location="cpu", weights_only=False)
+        ac = cls(cfg, dev)
+        ac.pasos, ac.amax_rot, ac.apartada = d["pasos"], d["amax_rot"], d["apartada"]
+        for f, v in d["planas"].items():
+            h = cuant.Hess(len(v["amax"]), dev)
+            h.H = cuant.de_triu(v["triu"].to(dev), len(v["amax"]))
+            h.amax, h.sq, h.n = v["amax"].to(dev), v["sq"].to(dev), v["n"]
+            ac.planas[f] = h
+        for f, v in d["moe"].items():
+            n = (math.isqrt(8 * v["T"].shape[-1] + 1) - 1) // 2
+            h = cuant.HessMoE(v["T"].shape[0], n, dev)
+            h.T, h.n = v["T"].to(dev), v["n"]
+            ac.moe[f] = h
+        return ac
+
+
+def pasos_que_suman(pasos, hess_pasadas: str) -> dict[int, list[str]]:
+    """Por capa, los pasos que suman a sus Hessianas: el primero o todos."""
+    out: dict[int, list[str]] = {}
+    for p in pasos:
+        if p.tipo == "capa":
+            suyos = out.setdefault(p.capa, [])
+            if hess_pasadas == "todas" or not suyos:
+                suyos.append(p.nombre)
+    return out
+
+
+def dir_capa(base, i: int) -> pathlib.Path:
+    return pathlib.Path(base) / f"capa_{i:02d}"
+
+
+def calibrada(base, i: int) -> bool:
+    return (dir_capa(base, i) / "CALIBRADA").exists()
+
+
+class Calibrador(referencia.Observador):
+    """Junta las Hessianas de cada capa y las deja en <base>/capa_NN/hess.pt.
+
+    Las ventanas s < apartar no suman: su entrada a la capa (primer paso que suma) se
+    guarda para medir el error local. Cada paso que suma carga lo de los anteriores y
+    lo vuelve a guardar; la capa queda CALIBRADA al terminar su ultimo paso.
+    """
+
+    def __init__(self, cfg, pasos, base, receta, apartar, ids, dev="cpu", antes=None):
+        self.cfg, self.base, self.apartar, self.dev = cfg, base, apartar, dev
+        self.ids, self.antes = ids, antes
+        self.suman = pasos_que_suman(pasos, receta.hess_pasadas)
+        self.de_paso = {n: c for c, ns in self.suman.items() for n in ns}
+        self.hc = receta.hc == "w4a8"
+        self.ac, self.sumar_ahora, self.asas = None, False, []
+
+    def ruta(self, i: int) -> pathlib.Path:
+        return dir_capa(self.base, i) / "hess.pt"
+
+    def al_cargar(self, paso, modulo) -> None:
+        self.ac, self.asas = None, []
+        i = self.de_paso.get(paso.nombre)
+        if i is None or calibrada(self.base, i):
+            return
+        if self.antes is not None and paso.nombre == self.suman[i][0]:
+            self.antes(i)
+        dir_capa(self.base, i).mkdir(parents=True, exist_ok=True)
+        ruta = self.ruta(i)
+        ac = (
+            Acumulador.cargar(ruta, self.cfg, self.dev)
+            if ruta.exists()
+            else Acumulador(self.cfg, self.dev)
+        )
+        if paso.nombre in ac.pasos:
+            return
+        self.ac = ac
+        if not ac.pasos and self.apartar:
+            ac.apartada = {"x": [], "s": list(range(self.apartar))}
+            ac.apartada["ids"] = np.asarray(self.ids[: self.apartar])
+            self.asas.append(modulo.register_forward_pre_hook(self._mirar_entrada))
+
+    def _mirar_entrada(self, _m, args):
+        if self.s0 < self.apartar:
+            n = min(self.s1, self.apartar) - self.s0
+            self.ac.apartada["x"].append(args[0][:n].detach().cpu().clone())
+
+    def lote(self, paso, s0, s1) -> None:
+        if s0 < self.apartar < s1:
+            raise ValueError(f"--micro tiene que dividir --apartar ({self.apartar})")
+        self.s0, self.s1 = s0, s1
+        self.sumar_ahora = s0 >= self.apartar
+
+    def entrada(self, paso, nombre, x, experto=None):
+        if self.ac is None or not self.sumar_ahora:
+            return
+        if experto is not None:
+            if nombre in MOE:
+                self.ac.sumar_experto(MOE[nombre], experto, x)
+        elif nombre in HESS:
+            self.ac.sumar(HESS[nombre], x)
+        elif self.hc and nombre in HESS_HC:
+            self.ac.sumar(HESS_HC[nombre], x)
+
+    def fin_paso(self, paso) -> None:
+        for a in self.asas:
+            a.remove()
+        i = self.de_paso.get(paso.nombre)
+        if i is None or calibrada(self.base, i):
+            return
+        if self.ac is not None:
+            ap = self.ac.apartada
+            if ap is not None and isinstance(ap["x"], list):
+                ap["x"] = torch.cat(ap["x"]) if ap["x"] else None
+            self.ac.pasos.append(paso.nombre)
+            self.ac.guardar(self.ruta(i))
+            self.ac = None
+        if paso.nombre == self.suman[i][-1]:
+            hechos = torch.load(self.ruta(i), weights_only=False, mmap=True)["pasos"]
+            if hechos == self.suman[i]:
+                marca(dir_capa(self.base, i), "CALIBRADA")
+
+
+def marca(d, nombre: str, texto: str = "ok") -> None:
+    d = pathlib.Path(d)
+    (d / f"{nombre}.tmp").write_text(texto)
+    os.replace(d / f"{nombre}.tmp", d / nombre)
+
+
+def calibrar(
+    modelo,
+    ids,
+    pasos,
+    extra,
+    etiqueta,
+    base,
+    receta,
+    micro,
+    apartar,
+    antes=None,
+    obs=(),
+):
+    """Pasada de referencia sobre `ids` que deja calibradas todas las capas."""
+    if apartar >= len(ids):
+        raise ValueError(f"--apartar {apartar} deja sin ventanas a las Hessianas")
+    capas = sorted({p.capa for p in pasos if p.tipo == "capa"})
+    if all(calibrada(base, i) for i in capas):
+        return
+    cal = Calibrador(
+        modelo.cfg, pasos, base, receta, apartar, ids, modelo.dev, antes=antes
+    )
+    clave = huella({"etiqueta": etiqueta, "apartar": apartar, **receta.clave_calib()})
+    referencia.Corrida(
+        modelo,
+        ids,
+        pathlib.Path(base) / "corrida",
+        pasos,
+        [cal, *obs],
+        micro,
+        extra,
+        etiqueta=f"calib:{clave}",
+    ).correr()
+
+
+# --------------------------------------------------------------------- pesos
+
+
+def rtn_int8(W: torch.Tensor) -> torch.Tensor:
+    """W despues de int8 simetrico por fila (la HC int8 de ANALISIS 9)."""
+    Wf = W.float()
+    e = (Wf.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-12)
+    return (Wf / e).round().clamp(-127, 127) * e
+
+
+@torch.no_grad()
+def cuantizar_capa(capa, i: int, ac: Acumulador, plan: Plan, dev, lote: int = 16):
+    """GPTQ de las lineales de la capa i (modulo `capa`) con las Hessianas de `ac`.
+
+    Returns:
+        (tensores con los nombres del checkpoint, informe con el error de pesos y de
+        salida de cada lineal y de cada experto).
+    """
+    tipo = plan.cfg.layer_types[i]
+    pref = f"{PREF}layers.{i}."
+    tens, err_w, err_s = {}, {}, {}
+    for nombre in plan.cuantizadas(tipo):
+        if nombre in EXPERTOS:
+            continue
+        W = capa.get_submodule(nombre).weight.detach().to(dev, torch.float32)
+        H = ac.hessiana(familia_hess(nombre)).to(dev)
+        rot = plan.rotacion(nombre)
+        if rot is not None:
+            W, H = cuant.rotar(W, *rot), cuant.rotar_hessiana(H, *rot)
+        Q, S = cuant.gptq(W, H, plan.r.damp)
+        tens.update(cuant.tensores_lineal(pref + nombre, Q, S))
+        Wd = cuant.decuant(Q, S)
+        err_w[nombre] = float(cuant.error_pesos(W, Wd))
+        err_s[nombre] = float(cuant.error_salida(W, Wd, H))
+    info = {"error_pesos": err_w, "error_salida": err_s}
+    if plan.r.pesos != "w4":
+        return tens, info
+    expertos = capa.mlp.experts
+    QS, info_e = {}, {}
+    for nombre, param in (
+        ("mlp.experts.gate_up_proj", expertos.gate_up_proj),
+        ("mlp.experts.down_proj", expertos.down_proj),
+    ):
+        hm = ac.moe[MOE[nombre]]
+        comun = hm.comun()
+        rot = plan.rotacion(nombre)
+        Qs, Ss, ew, es = [], [], [], []
+        for e0 in range(0, param.shape[0], lote):
+            ee = list(range(e0, min(e0 + lote, param.shape[0])))
+            W = param.detach()[ee].to(dev, torch.float32)
+            H = hm.encogida(ee, plan.r.n0, comun).to(dev)
+            if rot is not None:
+                W, H = cuant.rotar(W, *rot), cuant.rotar_hessiana(H, *rot)
+            Q, S = cuant.gptq(W, H, plan.r.damp)
+            Wd = cuant.decuant(Q, S)
+            Qs.append(Q.cpu())
+            Ss.append(S.cpu())
+            ew += cuant.error_pesos(W, Wd).tolist()
+            es += cuant.error_salida(W, Wd, H).tolist()
+        QS[nombre] = (torch.cat(Qs), torch.cat(Ss))
+        info_e[nombre] = {"error_pesos": ew, "error_salida": es}
+        err_w[nombre] = max(ew)
+        err_s[nombre] = max(es)
+    tens.update(
+        cuant.tensores_expertos(
+            pref + "mlp.experts",
+            *QS["mlp.experts.gate_up_proj"],
+            *QS["mlp.experts.down_proj"],
+        )
+    )
+    info["expertos"] = info_e
+    info["tokens_por_experto"] = ac.moe["moe"].n.tolist()
+    return tens, info
+
+
+def pesos_efectivos(tens: dict, i: int, nombres) -> dict:
+    """Los pesos decuantizados (base rotada) de esas lineales y de los expertos."""
+    pref = f"{PREF}layers.{i}."
+    out = {}
+    if set(EXPERTOS) & set(nombres):
+        Qgu, Sgu, Qd, Sd = cuant.leer_expertos(tens, pref + "mlp.experts")
+        out["mlp.experts.gate_up_proj"] = cuant.decuant(Qgu, Sgu)
+        out["mlp.experts.down_proj"] = cuant.decuant(Qd, Sd)
+    for nombre in nombres:
+        if nombre not in EXPERTOS:
+            out[nombre] = cuant.decuant(*cuant.leer_lineal(tens, pref + nombre))
+    return out
+
+
+# ----------------------------------------------------------------- simulacion
+
+
+def _repetir(x: torch.Tensor, n: int) -> torch.Tensor:
+    return x if n == 1 else x.repeat_interleave(n, dim=1)
+
+
+def atencion_float(q, k, v, mascara, escala) -> torch.Tensor:
+    """softmax(q k^T * escala + mascara) v en fp32; q [B, H, L, D], k/v [B, KV, L, D].
+
+    Devuelve [B, L, H, D] (como las funciones de atencion de transformers).
+    """
+    n = q.shape[1] // k.shape[1]
+    k, v = _repetir(k.float(), n), _repetir(v.float(), n)
+    w = q.float() @ k.mT * escala
+    if mascara is not None:
+        w = w + mascara.float()
+    return (w.softmax(-1) @ v).transpose(1, 2)
+
+
+def atencion_sk44(q, k, v, indices) -> torch.Tensor:
+    """La atencion de decode de sk44 emulada, una consulta por posicion.
+
+    q [B, 16, L, 256], k/v [B, 2, L, 256], indices [B, L, n] (posiciones fisicas de
+    la KV, -1 sin key) -> [B, L, 16, 256] fp32. La KV se escribe con `escribir_kv`
+    (sus propias escalas) en paginas de 16 tokens.
+    """
+    E = sk44_emu
+    B, H, L, D = q.shape
+    if (H, k.shape[1], D) != (E.HQ, E.NH, E.QD):
+        raise ValueError(
+            f"sk44 es de {E.HQ} cabezas, {E.NH} de KV y dim {E.QD}: aca hay "
+            f"{H}, {k.shape[1]} y {D}"
+        )
+    if indices.shape[-1] > E.NIDX:
+        raise ValueError(f"{indices.shape[-1]} keys por consulta > {E.NIDX}")
+    bs = 16
+    blk = bs * E.NH * E.BYTES_TOKEN_CABEZA
+    npag = -(-L // bs)
+    out = torch.empty(B, L, H, D)
+    for b in range(B):
+        qb = q[b].transpose(0, 1).float().cpu().numpy()
+        kb = k[b].transpose(0, 1).float().cpu().numpy()
+        vb = v[b].transpose(0, 1).float().cpu().numpy()
+        refs = E.referencias(kb, vb)
+        pool = np.zeros(npag * blk, np.int8)
+        E.escribir_kv(pool, kb, vb, np.arange(L), refs, bs, blk)
+        q8, mqb, dcap = E.preparar_q(qb, refs[0])
+        idx = np.full((L, E.NIDX), -1, np.int32)
+        idx[:, : indices.shape[-1]] = indices[b].cpu().numpy()
+        bt = np.arange(npag, dtype=np.int32)[None]
+        bits = E.sk44_emu(
+            q8,
+            mqb,
+            dcap,
+            pool,
+            idx,
+            np.zeros(L, np.int32),
+            bt,
+            np.array(refs, np.int32),
+            bs,
+            blk,
+        )
+        out[b] = torch.from_numpy(bits.view(np.float16).astype(np.float32))
+    return out
+
+
+def _atencion_sim(module, query, key, value, attention_mask, scaling=None, **kw):
+    sim = module._simulador
+    return sim.atencion(module, query, key, value, attention_mask, scaling, kw)
+
+
+AttentionInterface.register(ATENCION, _atencion_sim)
+
+
+def solapamiento(sim: torch.Tensor, ref: torch.Tensor, n: int) -> tuple[int, int]:
+    """(keys de `ref` que tambien elige `sim`, keys validas de `ref`); [..., k], -1
+    es sin key y las posiciones van de 0 a n-1."""
+
+    def marcas(ix):
+        m = torch.zeros(*ix.shape[:-1], n + 1, dtype=torch.bool, device=ix.device)
+        return m.scatter_(-1, ix.long().clamp(-1, n - 1) % (n + 1), True)[..., :n]
+
+    ms, mr = marcas(sim), marcas(ref)
+    return int((ms & mr).sum()), int(mr.sum())
+
+
+class Simulador(referencia.Observador):
+    """Pone la receta en cada paso: pesos decuantizados, entradas rotadas e int8,
+    KV int8 o sk44, y mide la atencion y el top-k del indexer contra float.
+
+    `datos(capa)` da (tensores W4 de la capa, escalas de `Acumulador.escalas`); solo
+    se llama si la receta lleva pesos W4 o escala estatica.
+    """
+
+    def __init__(self, receta: Receta, cfg, datos=None):
+        self.r, self.cfg, self.datos = receta, cfg, datos
+        self.plan = Plan(receta, cfg)
+        self.paso, self.escalas, self.crudo = None, {}, False
+        self.tabla: dict[str, dict] = {}
+        self._cache = (None, None)
+
+    def _datos(self, i: int):
+        if self._cache[0] != i:
+            self._cache = (i, self.datos(i))
+        return self._cache[1]
+
+    def al_cargar(self, paso, modulo) -> None:
+        self.paso = paso
+        if paso.tipo != "capa":
+            return
+        i = paso.capa
+        tipo = self.cfg.layer_types[i]
+        fila = {"paso": paso.nombre, "capa": i, "pasada": paso.pasada, "tipo": tipo}
+        self.tabla[paso.nombre] = fila
+        tens = {}
+        if self.r.calibra():
+            tens, self.escalas = self._datos(i)
+        nuevos = pesos_efectivos(tens, i, self.plan.cuantizadas(tipo))
+        for nombre in LINEALES[tipo] + COMPARTIDO + EXPERTOS + ROUTER:
+            rot = self.plan.rotacion(nombre)
+            if nombre not in nuevos and rot is not None:
+                nuevos[nombre] = cuant.rotar(_peso(modulo, nombre).float(), *rot)
+        if self.r.hc == "int8":
+            for nombre in HC:
+                nuevos[nombre] = rtn_int8(_peso(modulo, nombre))
+        if tipo != "linear_attention":
+            self._indexer(modulo, fila)
+        for nombre, W in nuevos.items():
+            p = _peso(modulo, nombre)
+            p.data = W.to(p.device, p.dtype)
+        if tipo != "linear_attention" and self.r.kv != "fp":
+            att = modulo.self_attn
+            att.config = copy.copy(att.config)
+            att.config._attn_implementation = ATENCION
+            att._simulador = self
+
+    def _indexer(self, modulo, fila) -> None:
+        ix = modulo.self_attn.indexer
+        original = ix.index_qk_proj.weight.detach().clone()
+        fila.update(sol_num=0, sol_den=0)
+
+        def gancho(mod, args, kwargs, sal):
+            if self.crudo:
+                return
+            self.crudo = True
+            actual = mod.index_qk_proj.weight.data
+            mod.index_qk_proj.weight.data = original
+            try:
+                ref = mod.forward(*args, **kwargs)
+            finally:
+                mod.index_qk_proj.weight.data = actual
+                self.crudo = False
+            n = kwargs["hidden_states"].shape[1]
+            a, b = solapamiento(sal, ref, n)
+            fila["sol_num"] += a
+            fila["sol_den"] += b
+
+        ix.register_forward_hook(gancho, with_kwargs=True)
+
+    def transformar(self, capa: int, nombre: str, x: torch.Tensor):
+        """La entrada que ve la lineal `nombre` de la capa con esta receta, o None."""
+        if self.crudo:
+            return None
+        hacer = self.plan.entrada(capa, nombre)
+        if hacer is None:
+            return None
+        rot, modo, fam = hacer
+        y = x.float()
+        if rot is not None:
+            y = cuant.rotar(y, *rot)
+        if modo == "token":
+            y = cuant.q8(y, nucleo=True)
+        elif modo == "estatica":
+            amax, amax_rot = self.escalas[familia_hess(nombre)]
+            y = cuant.q8_estatico(y, (amax if rot is None else amax_rot) / 127)
+        return y.to(x.dtype)
+
+    def entrada(self, paso, nombre, x, experto=None):
+        if paso.tipo != "capa":
+            return None
+        return self.transformar(paso.capa, nombre, x)
+
+    def atencion(self, module, q, k, v, mascara, escala, kw):
+        ref = atencion_float(q, k, v, mascara, escala)
+        if self.r.kv == "sk44":
+            out = atencion_sk44(q, k, v, kw["indices"]).to(ref.device)
+        else:
+            k8, ek = cuant.kv_int8(k.transpose(1, 2))
+            v8, ev = cuant.kv_int8(v.transpose(1, 2))
+            kd = cuant.kv_decuant(k8, ek).transpose(1, 2)
+            vd = cuant.kv_decuant(v8, ev).transpose(1, 2)
+            out = atencion_float(q, kd, vd, mascara, escala)
+        fila = self.tabla[self.paso.nombre]
+        fila["att_num"] = fila.get("att_num", 0.0) + float((out - ref).square().sum())
+        fila["att_den"] = fila.get("att_den", 0.0) + float(ref.square().sum())
+        return out.to(q.dtype), None
+
+
+def _peso(modulo, nombre: str) -> torch.nn.Parameter:
+    if nombre in EXPERTOS:
+        return getattr(modulo.mlp.experts, nombre.split(".")[-1])
+    return modulo.get_submodule(nombre).weight
+
+
+# --------------------------------------------------------------- error local
+
+
+def _experto(mod, transformar, x, e):
+    """Un experto sin el peso del router: down(act(gate) * up)."""
+    t = transformar("mlp.experts.gate_up_proj", x)
+    g, u = F.linear(x if t is None else t, mod.gate_up_proj[e]).chunk(2, dim=-1)
+    medio = mod.act_fn(g) * u
+    t = transformar("mlp.experts.down_proj", medio)
+    return F.linear(medio if t is None else t, mod.down_proj[e])
+
+
+class _Expertos(referencia.Observador):
+    def __init__(self):
+        self.x: dict[int, list] = {}
+
+    def entrada(self, paso, nombre, x, experto=None):
+        if experto is not None and nombre == "mlp.experts.gate_up_proj":
+            self.x.setdefault(experto, []).append(x.detach())
+
+
+@torch.no_grad()
+def error_local(modelo, i: int, tens, escalas, receta: Receta, apartada) -> dict:
+    """El error local de la capa i (y de cada experto) con la receta entera, sobre
+    las ventanas apartadas: ||sim - ref|| / ||ref - x||, como el 27B.
+
+    Los expertos se miden con las filas que les tocaron en la referencia, con y sin la
+    receta, sin el peso del router: el error del experto no se mezcla con el ruteo.
+    """
+    x = apartada["x"].to(modelo.dev, modelo.dtype)
+    ctx = modelo.contexto(apartada["ids"])
+    paso = Paso(f"c{i:02d}p0", "capa", i, 0, ())
+    ref, mira = modelo.capa(i), _Expertos()
+    asas = referencia.enganchar(ref, paso, [mira])
+    y = ref(x, **ctx)
+    for a in asas:
+        a.remove()
+    sim_mod = modelo.capa(i)
+    sim = Simulador(receta, modelo.cfg, lambda _i: (tens, escalas))
+    sim.al_cargar(paso, sim_mod)
+    referencia.enganchar(sim_mod, paso, [sim])
+    o = sim_mod(x, **ctx)
+    info = {"error_capa": float(cuant.error_local(o, y, x))}
+    att = sim.tabla[paso.nombre]
+    if att.get("att_den"):
+        info["error_atencion"] = math.sqrt(att["att_num"] / att["att_den"])
+    filas, ref_e, sim_e = [], [], []
+    for e, xs in sorted(mira.x.items()):
+        xe = torch.cat(xs)
+        ref_e.append(_experto(ref.mlp.experts, lambda n, t: None, xe, e))
+        sim_e.append(
+            _experto(
+                sim_mod.mlp.experts,
+                lambda n, t: sim.transformar(i, n, t),
+                xe,
+                e,
+            )
+        )
+        filas.append(torch.full((len(xe),), e, dtype=torch.long))
+    if filas:
+        por = cuant.error_por_experto(
+            torch.cat(sim_e).float(),
+            torch.cat(ref_e).float(),
+            torch.cat(filas).to(x.device),
+            modelo.cfg.num_experts,
+        )
+        info["error_expertos"] = [None if math.isnan(v) else v for v in por.tolist()]
+    return info
+
+
+# -------------------------------------------------------------------- etapas
+
+
+def preparar_pesos(modelo, base_calib, dir_pesos, receta: Receta, capas, lote=16):
+    """GPTQ de cada capa ya calibrada; deja pesos_NN.safetensors e informe_NN.json.
+
+    Returns:
+        datos(i) -> (tensores, escalas), para `Simulador`.
+    """
+    dir_pesos = pathlib.Path(dir_pesos)
+    dir_pesos.mkdir(parents=True, exist_ok=True)
+    plan = Plan(receta, modelo.cfg)
+    for i in capas:
+        ruta = dir_pesos / f"pesos_{i:02d}.safetensors"
+        if ruta.exists():
+            continue
+        if not calibrada(base_calib, i):
+            raise FileNotFoundError(f"la capa {i} no esta calibrada en {base_calib}")
+        ac = Acumulador.cargar(
+            dir_capa(base_calib, i) / "hess.pt", modelo.cfg, modelo.dev
+        )
+        tens, info = cuantizar_capa(modelo.capa(i), i, ac, plan, modelo.dev, lote)
+        info["escalas"] = ac.escalas()
+        if ac.apartada is not None and ac.apartada["x"] is not None:
+            info.update(
+                error_local(modelo, i, tens, info["escalas"], receta, ac.apartada)
+            )
+        escribir_json(dir_pesos / f"informe_{i:02d}.json", info)
+        cuant.guardar(tens or {"vacio": torch.zeros(1)}, str(ruta))
+        print(
+            f"pesos capa {i:02d}: error local {info.get('error_capa', math.nan):.4f}",
+            flush=True,
+        )
+
+    def datos(i):
+        ruta = dir_pesos / f"pesos_{i:02d}.safetensors"
+        info = json.loads((dir_pesos / f"informe_{i:02d}.json").read_text())
+        return cuant.cargar(str(ruta)), info["escalas"]
+
+    return datos
+
+
+def escribir_json(ruta, d) -> None:
+    ruta = pathlib.Path(ruta)
+    ruta.with_suffix(".tmp").write_text(json.dumps(d, indent=1))
+    os.replace(ruta.with_suffix(".tmp"), ruta)
+
+
+def simular(
+    modelo, ids, pasos, extra, etiqueta, receta, trabajo, micro, datos, obs=(), **kw
+):
+    """La corrida simulada sobre `ids`; devuelve (Corrida terminada, Simulador).
+
+    `kw` va a `referencia.Corrida` (por ejemplo, `conservar`)."""
+    sim = Simulador(receta, modelo.cfg, datos)
+    c = referencia.Corrida(
+        modelo,
+        ids,
+        trabajo,
+        pasos,
+        [sim, *obs],
+        micro,
+        extra,
+        etiqueta=f"sim:{huella(dataclasses.asdict(receta))}:{etiqueta}",
+        **kw,
+    ).correr()
+    return c, sim
+
+
+COLUMNAS = [
+    "paso",
+    "capa",
+    "pasada",
+    "tipo",
+    "error_local",
+    "error_atencion_local",
+    "error_pesos_max",
+    "error_salida_max",
+    "expertos_mediana",
+    "expertos_max",
+    "expertos_sin_tokens",
+    "error_atencion",
+    "solapamiento_topk",
+]
+
+
+def tabla(sim: Simulador, dir_pesos=None) -> list[dict]:
+    """Una fila por paso de capa: lo medido al cuantizar y en la corrida."""
+    filas = []
+    for fila in sim.tabla.values():
+        f = {k: fila[k] for k in ("paso", "capa", "pasada", "tipo")}
+        if fila.get("att_den"):
+            f["error_atencion"] = math.sqrt(fila["att_num"] / fila["att_den"])
+        if fila.get("sol_den"):
+            f["solapamiento_topk"] = fila["sol_num"] / fila["sol_den"]
+        ruta = (
+            dir_pesos and pathlib.Path(dir_pesos) / f"informe_{fila['capa']:02d}.json"
+        )
+        if ruta and ruta.exists():
+            info = json.loads(ruta.read_text())
+            f["error_local"] = info.get("error_capa", "")
+            f["error_atencion_local"] = info.get("error_atencion", "")
+            if info["error_pesos"]:
+                f["error_pesos_max"] = max(info["error_pesos"].values())
+                f["error_salida_max"] = max(info["error_salida"].values())
+            por = [v for v in info.get("error_expertos", []) if v is not None]
+            if por:
+                f["expertos_mediana"] = float(np.median(por))
+                f["expertos_max"] = max(por)
+                f["expertos_sin_tokens"] = len(info["error_expertos"]) - len(por)
+        filas.append(f)
+    return filas
+
+
+# ----------------------------------------------------------------------- CLI
+
+
+def agregar_receta(ap) -> None:
+    """Los interruptores de la receta (los comparte cuantizar_q4.py)."""
+    ap.add_argument("--n0", type=float, default=None, help="encogimiento (barrer)")
+    ap.add_argument("--pesos", default="w4", choices=["w4", "fp"])
+    ap.add_argument("--sin-a8", action="store_true", help="activaciones sin int8")
+    ap.add_argument(
+        "--sin-rotar",
+        nargs="*",
+        default=[],
+        choices=[*ROTABLES, "todas"],
+        help="familias cuya entrada no se rota",
+    )
+    ap.add_argument("--hc", default="bf16", choices=["bf16", "int8", "w4a8"])
+    ap.add_argument("--router", default="fp16", choices=["fp16", "int8"])
+    ap.add_argument("--indexer", default="int8", choices=["fp16", "int8"])
+    ap.add_argument("--core-fp16", action="store_true", help="nucleo sin int8")
+    ap.add_argument("--nucleo", default="", help="INI:FIN si no hay adaptador")
+    ap.add_argument("--escala-hc", default="token", choices=["token", "estatica"])
+    ap.add_argument("--kv", default="int8", choices=["fp", "int8", "sk44"])
+    ap.add_argument("--hess-pasadas", default="0", choices=["0", "todas"])
+    ap.add_argument("--apartar", type=int, default=2, help="ventanas para error local")
+    ap.add_argument("--lote-expertos", type=int, default=16)
+
+
+def nucleo_de(pasos) -> tuple[int, int] | None:
+    """[ini, fin) de las capas que corren mas de una vez (el nucleo del loop)."""
+    cuenta: dict[int, int] = {}
+    for p in pasos:
+        if p.tipo == "capa":
+            cuenta[p.capa] = cuenta.get(p.capa, 0) + 1
+    repetidas = [c for c, n in cuenta.items() if n > 1]
+    return (min(repetidas), max(repetidas) + 1) if repetidas else None
+
+
+def receta_de(a, pasos) -> Receta:
+    nucleo = nucleo_de(pasos)
+    if a.nucleo:
+        ini, fin = (int(v) for v in a.nucleo.split(":"))
+        nucleo = (ini, fin)
+    sin = set(a.sin_rotar)
+    rotar = () if "todas" in sin else tuple(f for f in ROTABLES if f not in sin)
+    return Receta(
+        pesos=a.pesos,
+        a8=not a.sin_a8,
+        rotar=rotar,
+        hc=a.hc,
+        router=a.router,
+        indexer=a.indexer,
+        core_fp16=a.core_fp16,
+        nucleo=nucleo,
+        escala_hc=a.escala_hc,
+        kv=a.kv,
+        n0=a.n0,
+        hess_pasadas=a.hess_pasadas,
+    )
+
+
+def main():
+    ap = loop.argumentos(__doc__.splitlines()[0])
+    ap.add_argument("--calib", default="", help=".npy int [N, L] para las Hessianas")
+    ap.add_argument("--calib-muestras", type=int, default=0)
+    ap.add_argument("--ref", default="", help=".npz de referencia: KL(ref || sim)")
+    ap.add_argument("--salida", default="", help=".npz con top-K y logprobs")
+    ap.add_argument("--tabla", default="", help="TSV por paso")
+    ap.add_argument("--k", type=int, default=20)
+    agregar_receta(ap)
+    a = ap.parse_args()
+    a.greedy = 0
+    modelo = referencia.Modelo(a.modelo, a.ple or None, a.dispositivo, a.dtype)
+    ids, resp = referencia.ventanas(a)
+    pasos, extra, etiqueta = loop.preparar(a, modelo)
+    try:
+        receta = receta_de(a, pasos)
+    except ValueError as e:
+        ap.error(str(e))
+    trabajo = pathlib.Path(a.trabajo)
+    datos, dir_pesos = None, None
+    if receta.calibra():
+        if not a.calib:
+            ap.error("--calib: la receta necesita Hessianas o escalas")
+        calib = np.load(a.calib).astype(np.int64)
+        if a.calib_muestras:
+            calib = calib[: a.calib_muestras]
+        if a.largo:
+            calib = calib[:, -a.largo :]
+        clave = {
+            "etiqueta": etiqueta,
+            "apartar": a.apartar,
+            "calib": hashlib.sha256(calib.tobytes()).hexdigest(),
+            **receta.clave_calib(),
+        }
+        base = trabajo / f"calib_{huella(clave)}"
+        print(f"calibracion en {base}", flush=True)
+        calibrar(
+            modelo, calib, pasos, extra, etiqueta, base, receta, a.micro, a.apartar
+        )
+        dir_pesos = (
+            trabajo / f"pesos_{huella({'calib': clave, **receta.clave_pesos()})}"
+        )
+        capas = sorted({p.capa for p in pasos if p.tipo == "capa"})
+        print(f"pesos en {dir_pesos}", flush=True)
+        datos = preparar_pesos(modelo, base, dir_pesos, receta, capas, a.lote_expertos)
+    clave_sim = {
+        "receta": dataclasses.asdict(receta),
+        "pesos": str(dir_pesos),
+        "etiqueta": etiqueta,
+    }
+    dir_sim = trabajo / f"sim_{huella(clave_sim)}"
+    print(f"simulacion en {dir_sim}", flush=True)
+    c, sim = simular(
+        modelo, ids, pasos, extra, etiqueta, receta, dir_sim, a.micro, datos
+    )
+    referencia.informar(c, a, resp)
+    filas = tabla(sim, dir_pesos)
+    if a.tabla:
+        referencia.escribir_tsv(a.tabla, COLUMNAS, filas)
+    for f in filas:
+        partes = [f"{f['paso']:7s}"]
+        for k in ("error_local", "error_atencion", "solapamiento_topk"):
+            if isinstance(f.get(k), float):
+                partes.append(f"{k} {f[k]:.4f}")
+        print("  ".join(partes))
+
+
+if __name__ == "__main__":
+    main()

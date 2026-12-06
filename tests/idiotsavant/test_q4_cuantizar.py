@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: Apache-2.0
+"""La tuberia del checkpoint W4 de Qwen4 (PLAN fase 2).
+
+``tools/idiotsavant/qwen4_looped/cuantizar_q4.py`` sobre el modelo chico de
+``test_q4_simular.py`` con la disposicion del checkpoint publicado (prefijo
+``model.language_model.``, expertos fundidos, vision y MTP) y la tabla PLE en FP8 en
+otro directorio. Garantiza:
+
+- lo que escribe se vuelve a leer con ``cuant.leer_lineal`` y ``cuant.leer_expertos``
+  y da los pesos decuantizados que se midieron al cuantizar (el error de cada lineal
+  y de cada experto del informe), con 9 tensores por experto, y que desrotados son el
+  peso original con ese error; son los mismos bits que deja el simulador con la misma
+  calibracion (las dos herramientas cuantizan con el mismo codigo);
+- el resto va como en el BF16 (la PLE, los bytes FP8 con su escala), sin MTP, y el
+  config.json es qwen4_exp con compressed-tensors (lo no cuantizado en ``ignore``) y
+  el bloque de rotacion de entrada;
+- cortar calibrar o cuantizar a mitad y relanzar da los mismos archivos que correr de
+  corrido, y las Hessianas se borran al cuantizar cada capa;
+- ``estado`` y ``ensayo`` no escriben nada, y ``ensayo`` falla con codigo 2 si algo
+  no esta.
+
+No prueba pesos reales, GPU, ni que vLLM cargue el checkpoint.
+
+    python -m pytest -q --noconftest -p no:cacheprovider \
+        tests/idiotsavant/test_q4_cuantizar.py
+"""
+
+import importlib.util
+import json
+import pathlib
+import types
+
+import numpy as np
+import pytest
+import torch
+from safetensors import safe_open
+
+pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+
+_AQUI = pathlib.Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location("q4_sim", _AQUI / "test_q4_simular.py")
+pruebas = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(pruebas)
+base, sim, cuant = pruebas.base, pruebas.sim, pruebas.cuant
+referencia = base.referencia
+q4c = base.herramienta("cuantizar_q4")
+
+N0 = "16"
+PREF = "model.language_model."
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _un_hilo():
+    hilos = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(hilos)
+
+
+@pytest.fixture(scope="module")
+def chico(tmp_path_factory):
+    d = tmp_path_factory.mktemp("q4_cuant")
+    modelo = pruebas.modelo_q4()
+    base.publicar(modelo, d / "bf16", d / "fp8")
+    (d / "bf16" / "tokenizer.json").write_text("{}")
+    np.save(d / "calib.npy", base.ventanas(4, 32))
+    r = types.SimpleNamespace(dir=d, modelo=modelo)
+    r.trabajo, r.salida = d / "trabajo", d / "salida"
+    correr(r, "calibrar")
+    correr(r, "cuantizar", "--conservar-hessianas")
+    return r
+
+
+def comunes(chico, trabajo=None, salida=None):
+    a = ["--modelo", str(chico.dir / "bf16"), "--ple", str(chico.dir / "fp8")]
+    a += ["--calib", str(chico.dir / "calib.npy"), "--dispositivo", "cpu"]
+    a += ["--dtype", "fp32", "--micro", "2", "--apartar", "2", "--n0", N0]
+    a += ["--trabajo", str(trabajo or chico.trabajo)]
+    return a + ["--salida", str(salida or chico.salida), "--cada", "0.01"]
+
+
+def correr(chico, etapa, *extra, trabajo=None, salida=None):
+    return q4c.main([etapa, *comunes(chico, trabajo, salida), *extra])
+
+
+def leer(ruta) -> dict:
+    with safe_open(ruta, "pt") as f:
+        return {k: f.get_tensor(k) for k in f.keys()}  # noqa: SIM118
+
+
+def test_el_checkpoint_se_relee_y_da_los_pesos_medidos(chico):
+    cfg = chico.modelo.config
+    pl = sim.Plan(sim.Receta(n0=float(N0)), cfg)
+    capas = chico.modelo.model.layers
+    for i, capa in enumerate(capas):
+        t = leer(chico.salida / f"capa_{i:02d}.safetensors")
+        info = json.loads(
+            (chico.trabajo / f"capa_{i:02d}" / "informe.json").read_text()
+        )
+        pref = f"{PREF}layers.{i}."
+        for nombre in pl.cuantizadas(cfg.layer_types[i]):
+            if nombre in sim.EXPERTOS:
+                continue
+            Q, S = cuant.leer_lineal(t, pref + nombre)
+            assert t[pref + nombre + ".weight_packed"].dtype == torch.int32
+            W = capa.get_submodule(nombre).weight.detach()
+            rot = pl.rotacion(nombre)
+            Wr = W if rot is None else cuant.rotar(W, *rot)
+            err = float(cuant.error_pesos(Wr, cuant.decuant(Q, S)))
+            assert err == pytest.approx(info["error_pesos"][nombre], rel=1e-5)
+            assert 0.02 < err < 0.3
+            # Desrotado, el peso cuantizado es el original con el mismo error.
+            Wd = cuant.decuant(Q, S)
+            if rot is not None:
+                Wd = cuant.desrotar(Wd, *rot)
+            assert float(cuant.error_pesos(W, Wd)) == pytest.approx(err, rel=1e-4)
+            assert pref + nombre + ".weight" not in t
+
+        Qgu, Sgu, Qd, Sd = cuant.leer_expertos(t, pref + "mlp.experts")
+        assert Qgu.shape == (8, 256, 128) and Qd.shape == (8, 128, 128)
+        assert sum(".experts.3." in k for k in t) == 9
+        for nombre, (Q, S), W in (
+            ("mlp.experts.gate_up_proj", (Qgu, Sgu), capa.mlp.experts.gate_up_proj),
+            ("mlp.experts.down_proj", (Qd, Sd), capa.mlp.experts.down_proj),
+        ):
+            Wr = cuant.rotar(W.detach(), *pl.rotacion(nombre))
+            err = cuant.error_pesos(Wr, cuant.decuant(Q, S))
+            medido = info["expertos"][nombre]["error_pesos"]
+            np.testing.assert_allclose(err.numpy(), medido, rtol=1e-5)
+        assert len(info["error_expertos"]) == 8
+        assert 0 < info["error_capa"] < 1
+        # Lo que no se cuantiza queda como en el BF16.
+        compartido = capa.mlp.shared_expert_gate.weight.detach()
+        assert torch.equal(t[pref + "mlp.shared_expert_gate.weight"], compartido)
+        hc = capa.attn_hyper_connection.input_mix_weight_up.weight.detach()
+        assert torch.equal(
+            t[pref + "attn_hyper_connection.input_mix_weight_up.weight"], hc
+        )
+        # Con --conservar-hessianas quedan; sin, se borran (ver retomar).
+        assert (chico.trabajo / f"capa_{i:02d}" / "hess.pt").exists()
+
+
+def test_mismos_bits_que_el_simulador(chico, tmp_path):
+    """Con la misma calibracion, el simulador deja los mismos tensores W4."""
+    mod = referencia.Modelo(chico.dir / "bf16", chico.dir / "fp8", "cpu", "fp32")
+    r = sim.Receta(n0=float(N0))
+    datos = sim.preparar_pesos(mod, chico.trabajo, tmp_path, r, range(4))
+    for i in range(4):
+        propio, _ = datos(i)
+        t = leer(chico.salida / f"capa_{i:02d}.safetensors")
+        assert len(propio) >= 3 * 5 + 3 * 3 + 9 * 8
+        for k, v in propio.items():
+            assert torch.equal(t[k], v), k
+
+
+def test_resto_y_config(chico):
+    salida = chico.salida
+    indice = json.loads((salida / "model.safetensors.index.json").read_text())
+    mapa = indice["weight_map"]
+    assert not any(k.startswith("mtp.") for k in mapa)
+    assert "model.visual.patch_embed.proj.weight" in mapa
+    for k, f in mapa.items():
+        assert (salida / f).exists(), k
+    resto = {}
+    for f in set(mapa.values()):
+        if f.startswith("resto-"):
+            resto.update(leer(salida / f))
+    emb = chico.modelo.model.embed_tokens.weight.detach()
+    assert torch.equal(resto[PREF + "embed_tokens.weight"], emb)
+    assert torch.equal(resto["lm_head.weight"], chico.modelo.lm_head.weight.detach())
+    # La PLE son los bytes FP8 oficiales con su escala, tal cual.
+    ple = PREF + "layers.1.ple.ple_embedding.ngram_embedding."
+    fp8 = leer(chico.dir / "fp8" / "ple-0.safetensors")
+    clave = next(iter(fp8))
+    assert resto[PREF + clave[len(PREF) :]].dtype == torch.float8_e4m3fn
+    assert torch.equal(
+        resto[PREF + clave[len(PREF) :]].view(torch.uint8), fp8[clave].view(torch.uint8)
+    )
+    assert ple + "weight_scale" in resto
+    assert sum(k.startswith(ple + "shard_") for k in resto) == 4
+
+    cfg = json.loads((salida / "config.json").read_text())
+    assert cfg["model_type"] == "qwen4_exp"
+    assert cfg["architectures"] == ["Qwen4ExpForConditionalGeneration"]
+    assert cfg["text_config"]["model_type"] == "qwen4_exp_text"
+    qc = cfg["quantization_config"]
+    assert qc["quant_method"] == "compressed-tensors"
+    ign = set(qc["ignore"])
+    assert {
+        "lm_head",
+        PREF + "layers.0.mlp.gate",
+        PREF + "layers.1.ple.key_proj",
+    } <= ign
+    assert PREF + "layers.3.attn_hyper_connection.block_inject_weight" in ign
+    assert "model.visual.patch_embed.proj" in ign
+    assert not any("q_proj" in k or "experts" in k for k in ign)
+    rot = cfg["residual_rotation"]
+    assert rot == {
+        "modo": "entrada",
+        "semilla": cuant.SEMILLA,
+        "bloque_entrada": 128,
+        "entrada": ["in_proj_qkvz", "qkv_proj", "indexer", "moe"],
+        "had_entrada": {"o_proj": 32, "out_proj": 16},
+        "bloque_down": 128,
+    }
+    assert (salida / "tokenizer.json").exists()
+    informe = json.loads((salida / "informe_q4.json").read_text())
+    assert sorted(informe) == ["0", "1", "2", "3"]
+
+
+class Corta(referencia.Observador):
+    def __init__(self, en):
+        self.en = en
+
+    def al_cargar(self, paso, modulo):
+        if paso.nombre == self.en:
+            raise KeyboardInterrupt
+
+
+def _arbol(d: pathlib.Path) -> dict:
+    return {
+        str(p.relative_to(d)): (p.stat().st_size, p.stat().st_mtime_ns)
+        for p in sorted(d.rglob("*"))
+    }
+
+
+def test_retomar_da_lo_mismo(chico, tmp_path, monkeypatch):
+    trabajo, salida = tmp_path / "t", tmp_path / "s"
+    a = q4c.argumentos().parse_args(["calibrar", *comunes(chico, trabajo, salida)])
+    with pytest.raises(KeyboardInterrupt):
+        q4c.calibrar(a, obs=[Corta("c02p0")])
+    assert (trabajo / "ERROR_CALIBRAR").exists()
+    assert sim.calibrada(trabajo, 1) and not sim.calibrada(trabajo, 2)
+    # Cuantizar hace lo calibrado y para: la calibracion fallo.
+    with pytest.raises(SystemExit, match="fallo"):
+        correr(chico, "cuantizar", trabajo=trabajo, salida=salida)
+    assert (trabajo / "capa_01" / "CUANTIZADA").exists()
+    assert not (trabajo / "capa_01" / "hess.pt").exists()
+    correr(chico, "calibrar", trabajo=trabajo, salida=salida)
+    assert not (trabajo / "ERROR_CALIBRAR").exists()
+
+    real = sim.cuantizar_capa
+
+    def falla_en_3(capa, i, *args, **kw):
+        if i == 3:
+            raise RuntimeError("corte")
+        return real(capa, i, *args, **kw)
+
+    monkeypatch.setattr(sim, "cuantizar_capa", falla_en_3)
+    with pytest.raises(RuntimeError, match="corte"):
+        correr(chico, "cuantizar", trabajo=trabajo, salida=salida)
+    monkeypatch.setattr(sim, "cuantizar_capa", real)
+    correr(chico, "cuantizar", trabajo=trabajo, salida=salida)
+
+    nuestros = sorted(p.name for p in salida.iterdir())
+    assert nuestros == sorted(p.name for p in chico.salida.iterdir())
+    for f in nuestros:
+        if f.endswith(".safetensors"):
+            a_, b_ = leer(salida / f), leer(chico.salida / f)
+            assert a_.keys() == b_.keys()
+            assert all(torch.equal(a_[k], b_[k]) for k in a_), f
+        else:
+            assert (salida / f).read_bytes() == (chico.salida / f).read_bytes(), f
+    assert not any(trabajo.glob("capa_*/hess.pt"))
+
+
+def test_estado_y_ensayo_no_escriben(chico, tmp_path, capsys):
+    antes = {d: _arbol(d) for d in (chico.trabajo, chico.salida, chico.dir / "bf16")}
+    q4c.main(["estado", "--trabajo", str(chico.trabajo), "--salida", str(chico.salida)])
+    assert "cuantizadas 4/4" in capsys.readouterr().out
+    q4c.main(["estado", "--json", "--trabajo", str(chico.trabajo)])
+    e = json.loads(capsys.readouterr().out)
+    assert e["calibradas"] == 4 and e["marcas"]["CALIBRACION_TERMINADA"]
+    correr(chico, "ensayo")
+    texto = capsys.readouterr().out
+    assert "[ensayo] todo ok" in texto and "FALLA" not in texto
+    assert texto.count("en memoria") == 2
+    assert {d: _arbol(d) for d in antes} == antes
+
+    # En directorios nuevos: no los crea. Con tokens fuera del vocabulario: codigo 2.
+    nuevo_t, nuevo_s = tmp_path / "no" / "t", tmp_path / "no" / "s"
+    q4c.main(["estado", "--trabajo", str(nuevo_t), "--salida", str(nuevo_s)])
+    malo = tmp_path / "malo.npy"
+    np.save(malo, np.full((4, 32), 10**6))
+    argv = ["ensayo", *comunes(chico, nuevo_t, nuevo_s), "--calib", str(malo)]
+    with pytest.raises(SystemExit) as fin:
+        q4c.main(argv)
+    assert fin.value.code == 2
+    assert "FALLA calibracion" in capsys.readouterr().out
+    assert not (tmp_path / "no").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["malo.npy"]
+
+
+def test_lo_que_no_se_puede_servir_no_arranca(chico, tmp_path):
+    t, s = tmp_path / "t", tmp_path / "s"
+    for extra in (["--hc", "w4a8"], ["--router", "int8"]):
+        with pytest.raises(SystemExit):
+            correr(chico, "calibrar", *extra, trabajo=t, salida=s)
+    argv = [x for x in comunes(chico, chico.trabajo, s) if x not in ("--n0", N0)]
+    with pytest.raises(SystemExit, match="n0"):
+        q4c.main(["cuantizar", *argv])
