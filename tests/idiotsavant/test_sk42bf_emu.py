@@ -81,7 +81,9 @@ def test_sk42bfr_bf16_rotado():
     xb, sg = _x(16, 9), _signos()
     q, esc, yb = emu.sk42bfr_had_q8(xb, sg, GSCALE)
     q2, esc2 = emu.sk42bf_had_q8(xb, sg, GSCALE)
-    assert np.array_equal(q, q2) and np.array_equal(esc.view(np.uint32), esc2.view(np.uint32))
+    assert np.array_equal(q, q2) and np.array_equal(
+        esc.view(np.uint32), esc2.view(np.uint32)
+    )
     _, _, y = _ref_q8(xb, sg)
     yf = emu.bf16_a_f32(yb).astype(np.float64)
     ulp = np.spacing(np.abs(y).astype(np.float32)).astype(np.float64) * 2**16
@@ -154,7 +156,9 @@ def _gemm_entera(q, esc, Q, S):
         torch.from_numpy(q.astype(np.float64)).reshape(T, K // 128, 128),
         Q.double().reshape(Q.shape[0], K // 128, 128),
     )
-    return (acc * S.double()[None]).sum(-1) * torch.from_numpy(esc.astype(np.float64))[:, None]
+    return (acc * S.double()[None]).sum(-1) * torch.from_numpy(esc.astype(np.float64))[
+        :, None
+    ]
 
 
 def _rotacion():
@@ -231,10 +235,15 @@ def test_o_proj_por_placa_w4a8(cap):
     for p in range(2):
         tramo = slice(p * HS, (p + 1) * HS)
         s16, f = cuant.escalas_w4a8(S[:, p * 16 : (p + 1) * 16].bfloat16())
-        q, esc = emu.sk42bf_had_q8(np.ascontiguousarray(xb[:, tramo]), _signos(), float(f))
+        q, esc = emu.sk42bf_had_q8(
+            np.ascontiguousarray(xb[:, tramo]), _signos(), float(f)
+        )
         sal = sal + _gemm_entera(q, esc, Q[:, tramo], s16)
     e = float((sal - ref).norm() / ref.norm())
-    sin = torch.from_numpy(emu.bf16_a_f32(xb).astype(np.float64)) @ cuant.decuant(Q, S).double().T
+    sin = (
+        torch.from_numpy(emu.bf16_a_f32(xb).astype(np.float64))
+        @ cuant.decuant(Q, S).double().T
+    )
     e_sin = float((sin - ref).norm() / ref.norm())
     assert e < 0.08, e
     assert e_sin > 0.5, e_sin
@@ -247,15 +256,20 @@ def test_gemm_entera_igual_que_la_simulacion(cap):
     c4 = DATOS / "t/estudio_a8/cap_c04.pt"
     if not c4.exists():
         pytest.skip("falta cap_c04")
-    x = torch.load(c4, map_location="cpu", weights_only=False)["fam"]["in_proj_qkvz"][0][:64]
+    x = torch.load(c4, map_location="cpu", weights_only=False)["fam"]["in_proj_qkvz"][
+        0
+    ][:64]
     nombre = "model.language_model.layers.4.linear_attn.in_proj_z"
     Q, S = cuant.leer_lineal(_tensores(4, nombre), nombre)
     xb = emu.bits_bf16(x.numpy())
     s16, f = cuant.escalas_w4a8(S.bfloat16())
     q, esc = emu.sk42bf_had_q8(xb, _signos(), float(f))
     sal = _gemm_entera(q, esc, Q, s16)
-    xr = cuant.rotar(torch.from_numpy(emu.bf16_a_f32(xb).astype(np.float64)), HS,
-                     torch.from_numpy(_signos()))
+    xr = cuant.rotar(
+        torch.from_numpy(emu.bf16_a_f32(xb).astype(np.float64)),
+        HS,
+        torch.from_numpy(_signos()),
+    )
     sim = cuant.q8(xr, 1, nucleo=True) @ cuant.decuant(Q, S).double().T
     e = float((sal - sim).norm() / sim.norm())
     assert e < 2e-3, e

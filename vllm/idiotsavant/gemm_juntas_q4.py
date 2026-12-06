@@ -56,7 +56,13 @@ def _marlin(lin: nn.Module):
     )
 
     kernel = getattr(getattr(lin, "scheme", None), "kernel", None)
-    return kernel if type(kernel) is MarlinLinearKernel else None
+    # Con VLLM_Q4_A8 es MarlinA8Q4Kernel (a8_q4.py): la misma GEMM con otra entrada.
+    if type(kernel) is MarlinLinearKernel or (
+        isinstance(kernel, MarlinLinearKernel)
+        and type(kernel).__name__ == "MarlinA8Q4Kernel"
+    ):
+        return kernel
+    return None
 
 
 def _motivo(grande: nn.Module, chica: nn.Module) -> str | None:
@@ -83,8 +89,13 @@ def _motivo(grande: nn.Module, chica: nn.Module) -> str | None:
     for lin in (grande, chica):
         if getattr(lin, "bias", None) is not None:
             return "tiene bias"
-        if getattr(lin, "input_global_scale", None) is not None:
-            return "tiene input_global_scale"
+    # Marlin W4A8 (VLLM_Q4_A8): la escala global va en la del int8 de la entrada,
+    # que es una para las dos; a8_q4.unificar_escalas las deja iguales.
+    gg, gc = (getattr(lin, "input_global_scale", None) for lin in (grande, chica))
+    if (gg is None) != (gc is None) or (gg is not None and not torch.equal(gg, gc)):
+        return "input_global_scale distinto"
+    if type(kg) is not type(kc):
+        return "kernels de clase distinta"
     bits = cg.weight_type.size_bits
     ng, kpg = marlin_repacked_nk(getattr(grande, kg.w_q_name), bits)
     nc, kpc = marlin_repacked_nk(getattr(chica, kc.w_q_name), bits)

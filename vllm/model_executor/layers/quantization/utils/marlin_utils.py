@@ -667,6 +667,12 @@ def get__quant_fp8_method() -> QuantFP8:
 
 
 def get_marlin_input_dtype(prefix: str | None = None):
+    if envs.VLLM_Q4_A8:  # [Q4 A8: int8 rotado en el checkpoint entrada_q4]
+        from vllm.idiotsavant import a8_q4
+
+        q4_a8 = a8_q4.tipo_entrada(prefix)
+        if q4_a8 is not None:
+            return q4_a8
     if envs.VLLM_MARLIN_INPUT_DTYPE is None:
         return
     elif envs.VLLM_MARLIN_INPUT_DTYPE.lower() == "int8":

@@ -181,6 +181,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         else:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.q4_moe = q4_moe
+        self.q4_a8 = False  # [Q4 A8] lo prende a8_q4.instalar al cargar
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
 
     def forward(
@@ -188,6 +189,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         hidden_states: torch.Tensor,
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
+        if self.q4_a8:  # [Q4 A8] entrada int8 rotada (vllm/idiotsavant/a8_q4.py)
+            from vllm.idiotsavant import a8_q4
+
+            return a8_q4.moe_adelante(self, hidden_states)
         if self.q4_moe:
             from vllm.idiotsavant import moe_q4
 
@@ -782,6 +787,14 @@ class Qwen4ExpForCausalLM(
         # [PLAN 4.3 qwen4] GEMM juntas, una vez, despues del repack de Marlin.
         from vllm import envs
 
+        # [Q4 A8] checkpoint entrada_q4: kernels y escalas, antes de juntar.
+        from vllm.idiotsavant import a8_q4
+
+        a8_q4.al_cargar(
+            self,
+            self.vllm_config.model_config.hf_config,
+            self.vllm_config.parallel_config.tensor_parallel_size,
+        )
         if envs.VLLM_Q4_GEMM_JUNTAS:
             from vllm.idiotsavant import gemm_juntas_q4
 
