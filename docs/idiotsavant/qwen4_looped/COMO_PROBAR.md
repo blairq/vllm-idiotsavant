@@ -44,6 +44,9 @@ que ya está) y `--dejar-arriba` (no bajarlo al terminar).
 Llaves del servidor: `pruebas_q4.py MODO --hc-sk --fondo` levanta vLLM con
 `VLLM_Q4_HC_SK=1` (la hyper-connection por SK-40bbf + SK-41bf, PLAN 4.1) y comprueba en
 el registro del servidor que el modelo la tomó (fila `llave HC`; si dice `MAL`, corta).
+El rechazo de un GatedResidual (`VLLM_Q4_HC_SK=1 pero ...`) nombra la clase, no la
+capa, y la cabeza MTP también tiene 3 por rango: sin MTP un rechazo es `MAL`; con mtpN
+es `MAL` si un rango tiene más de 3 y si no, `ok` con un aviso (no se sabe de quién).
 La fila de `pruebas.tsv` sale con modo `MODO+hc_sk`. Sin la llave, el camino de siempre.
 
 `pruebas_q4.py MODO --gemm-juntas --fondo` levanta vLLM con `VLLM_Q4_GEMM_JUNTAS=1`
@@ -123,6 +126,20 @@ por historia pero no sirve para comparar (salió entre 1.693 y 4.771 el 06-12); 
 prefill se compara con `pp_10k`. Cada corrida suma una fila a `datos/t/pruebas.tsv`
 (columnas `pp_10k` y `tg_10k` al final desde el 06-12; las filas anteriores no las
 tienen); los números que van a PRUEBAS_GPU salen de ahí.
+
+**Por pedido medido** (prosa, código y 10k) se lee `/metrics` antes y después de ese
+pedido solo: la fila dice sus tokens por paso (1 sin especular), su aceptación por
+posición y `ms/paso` = 1000 · tokens por paso / tg, lo que tarda un paso del modelo.
+Con especulación el tg depende de cuánto se acepta, y eso cambia con el texto: el
+decode es greedy pero cualquier cambio numérico da vuelta un empate (las tres mtp2
+del 06-12 aceptaron 0,72, 0,69 y 0,81). Para comparar llaves con mtpN o dflash se
+usa `ms_paso`, no `tg`. `hash_prosa` y `hash_codigo` (sha1 de los primeros 300 ids
+generados) dicen si dos corridas generaron el mismo texto: con el mismo hash, la
+aceptación tiene que ser la misma. Columnas nuevas al final de `pruebas.tsv`:
+`tpp_prosa ms_paso_prosa tpp_codigo ms_paso_codigo tpp_10k ms_paso_10k hash_prosa
+hash_codigo`; las de toda la batería (`tokens_por_paso`, `aceptacion_pos`) siguen
+igual. La 10k quedaba fuera de la ventana de especulación de la batería; ahora tiene
+la suya. Las cuentas se prueban en CPU con `tests/idiotsavant/test_pruebas_q4.py`.
 
 ## Cachés
 

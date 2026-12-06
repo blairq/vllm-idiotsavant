@@ -10,7 +10,14 @@ Un pedido por vez:
 3. Consistencia: relee con prefill la prosa generada y cuenta los tokens que no son el
    argmax del modelo por mas de 0,5 nats. Sin especular da ~2 cada 100; un camino de
    decode o de verificacion roto da varias veces mas.
-4. Especulacion: aceptacion por posicion, de ``/metrics`` (antes y despues).
+4. Especulacion: aceptacion por posicion, de ``/metrics`` (antes y despues), de toda
+   la bateria (columnas de siempre) y ademas de cada pedido medido por separado
+   (prosa, codigo, 10k): sus tokens por paso (1 sin especular) y ``ms_paso`` =
+   1000 * tokens_por_paso / tg, el costo de un paso del modelo, que no depende de
+   cuanto se acepto. Con especulacion el tg cambia con el texto (una cuenta que
+   cambia en la ultima cifra da vuelta un empate y el texto sigue por otro lado):
+   para comparar llaves, ms_paso. ``hash_prosa``/``hash_codigo`` (sha1 de los 300
+   primeros ids generados) dicen si dos corridas generaron el mismo texto.
 5. Velocidad con contexto largo: el documento 7 veces (~9.900 tokens, unos 5 trozos de
    2048) y el pedido de prosa. Primero un pedido de calentamiento del mismo largo que
    no se mide (el primer pedido largo despues de arrancar sale lento y erratico),
@@ -28,6 +35,7 @@ al arrancar, una llave no llega, el servidor se cae) la ultima fila del panel es
 """
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -191,6 +199,49 @@ def prompt_largo(tk, etiqueta: str) -> list[int]:
     distintos desde el primer token."""
     texto = "\n\n".join([DOCUMENTO] * COPIAS_LARGO)
     return prompt_ids(tk, f"({etiqueta})\n\n{texto}\n---\n\n{PEDIDOS['prosa']}")
+
+
+def especulacion(antes: dict, despues: dict) -> tuple[float, list[float]] | None:
+    """(tokens por paso, aceptacion por posicion) entre dos lecturas de /metrics, o
+    None si no hubo borradores (sin especular)."""
+    if not despues.get("vllm:spec_decode_num_drafts"):
+        return None
+    d = {k: [x - y for x, y in zip(v, antes.get(k, [0.0] * len(v)))]
+         for k, v in despues.items()}
+    borradores = d["vllm:spec_decode_num_drafts"][0]
+    if borradores <= 0:
+        return None
+    pos = d.get("vllm:spec_decode_num_accepted_tokens_per_pos", [])
+    tpp = 1 + d["vllm:spec_decode_num_accepted_tokens"][0] / borradores
+    return tpp, [x / borradores for x in pos]
+
+
+def ms_paso(tpp: float, tg: float | None) -> float | None:
+    """Milisegundos por paso del modelo: cada paso entrega ``tpp`` tokens."""
+    return 1000 * tpp / tg if tg else None
+
+
+def huella(ids: list[int], n: int = 300) -> str:
+    """sha1 corto de los primeros ``n`` ids generados."""
+    return hashlib.sha1(",".join(map(str, ids[:n])).encode()).hexdigest()[:10]
+
+
+def medido(s, nombre: str, ids: list[int], max_tokens: int, limite: float) -> dict:
+    """``generar`` con su propia lectura de /metrics antes y despues: agrega ``tpp``
+    (tokens por paso de este pedido, 1 sin especular), ``acep`` y ``ms_paso``."""
+    antes = s.metricas()
+    r = s.generar(nombre, ids, max_tokens, limite)
+    e = especulacion(antes, s.metricas())
+    r["tpp"], r["acep"] = e if e else (1.0, [])
+    r["ms_paso"] = ms_paso(r["tpp"], r["tg"])
+    return r
+
+
+def texto_paso(r: dict) -> str:
+    """El pedazo de fila con tokens por paso, aceptacion y ms por paso."""
+    acep = ",".join(f"{x:.2f}" for x in r["acep"]) or "-"
+    ms = f"{r['ms_paso']:.2f}" if r["ms_paso"] else "-"
+    return f"tok/paso {r['tpp']:.2f} (acep {acep})  ms/paso {ms}"
 
 
 def compila(texto: str) -> bool | None:
@@ -358,15 +409,19 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
 
     for tipo, pedido in PEDIDOS.items():
         ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + pedido)
-        r = s.generar(f"velocidad {tipo}", ids, a.max_tokens, limite)
+        r = medido(s, f"velocidad {tipo}", ids, a.max_tokens, limite)
         if r["pp"] is None:
             p.anotar(f"velocidad    {tipo}: sin tiempo")
             continue
         fila[f"pp_{tipo}"] = round(r["pp"])
         fila[f"tg_{tipo}"] = round(r["tg"], 1) if r["tg"] else ""
+        fila[f"tpp_{tipo}"] = round(r["tpp"], 2)
+        fila[f"ms_paso_{tipo}"] = round(r["ms_paso"], 2) if r["ms_paso"] else ""
+        fila[f"hash_{tipo}"] = huella(r["ids"])
         p.anotar(f"velocidad    {tipo:6s} prompt {r['prompt']}  pp {r['pp']:6.0f} tok/s"
                  f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}"
-                 f"  tg {r['tg'] or 0:6.1f} tok/s")
+                 f"  tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  "
+                 f"hash {fila[f'hash_{tipo}']}")
         if tipo == "prosa" and r["ids"]:
             gen = r["ids"][:300]
             malos = fila["no_argmax_300"] = s.no_argmax(ids, gen, limite + 10)
@@ -399,7 +454,7 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
     if r0["pp"] is None:
         p.anotar(f"velocidad 10k MAL el calentamiento no termino en {t_cal:.0f} s")
         return
-    r = s.generar("velocidad 10k", ids, TOKENS_LARGO, limite)
+    r = medido(s, "velocidad 10k", ids, TOKENS_LARGO, limite)
     if r["pp"] is None:
         p.anotar("velocidad 10k MAL sin tiempo para el pedido medido")
         return
@@ -407,24 +462,74 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
           and r["generados"] >= 0.9 * TOKENS_LARGO and r["tg"] is not None)
     fila["pp_10k"] = round(r["pp"])
     fila["tg_10k"] = round(r["tg"], 1) if r["tg"] else ""
+    fila["tpp_10k"] = round(r["tpp"], 2)
+    fila["ms_paso_10k"] = round(r["ms_paso"], 2) if r["ms_paso"] else ""
     p.anotar(f"velocidad 10k {'ok ' if ok else 'MAL'} prompt {r['prompt']} "
              f"(min {MINIMO_LARGO})  pp {r['pp']:6.0f} tok/s  gen {r['generados']} "
              f"de {TOKENS_LARGO}{' (cortado)' if r['cortado'] else ''}  "
-             f"tg {r['tg'] or 0:6.1f} tok/s  (antes, calentamiento de "
+             f"tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  (antes, calentamiento de "
              f"{len(calentar)} tokens sin medir: {t_cal:.1f} s)")
     p.prueba = "terminada"
 
 
+# Lineas de error que salen en todo arranque y no dicen nada: el tokenizer oficial no
+# trae model_type y transformers reintenta.
+BENIGNAS = re.compile(r"Unrecognized model in|Error parsing config for|q4-tok-oficial")
+
+
 def ultimo_error(log: pathlib.Path) -> str:
-    """La ultima linea de error del registro del servidor (o la ultima, si no hay)."""
+    """La ultima linea de error del registro del servidor, primero las de los procesos
+    del modelo (Worker, EngineCore), sin las benignas; si no hay, la ultima linea."""
     try:
         lineas = log.read_text(errors="replace").splitlines()
     except OSError:
         return "sin registro del servidor"
-    for linea in reversed(lineas):
-        if re.search(r"Error|Exception|Traceback|error:", linea):
-            return plano(linea)[-200:]
+    errores = [ln for ln in lineas
+               if re.search(r"Error|Exception|Traceback|error:", ln)
+               and not BENIGNAS.search(ln)]
+    del_modelo = [ln for ln in errores if re.search(r"Worker|EngineCore", ln)]
+    for grupo in (del_modelo, errores):
+        if grupo:
+            return plano(grupo[-1])[-200:]
     return ultima_linea(log)[-200:]
+
+
+def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
+    """Fila ``llave HC``: el modelo tomo VLLM_Q4_HC_SK=1 (PLAN 4.1) y ningun
+    GatedResidual del tronco la rechazo.
+
+    El rechazo de hc_q4.aplica nombra la clase (``GatedResidual``), no la capa: no se
+    distingue uno del tronco (2 por capa + el mezclador final, 81 por rango) de uno de
+    la cabeza MTP (2 por capa del MTP + su mezclador: 3 por rango con
+    mtp_num_hidden_layers=1). DFlash no tiene GatedResidual. Entonces: sin MTP, un
+    solo rechazo es MAL; con mtpN, MAL si algun rango tiene mas rechazos que
+    GatedResidual tiene la cabeza MTP (alguno es del tronco a la fuerza), y si tiene
+    menos o igual la fila dice ok con un aviso de que no se puede saber de quien son.
+    Hoy (servidor_mtp2.log del 06-12) la cabeza MTP la toma: 0 rechazos."""
+    tp, mtp_hc = 2, 3
+    texto = log.read_text(errors="replace")
+    tomo = "[PLAN 4.1] HC por SK-40bbf" in texto
+    por_rango = {str(r): 0 for r in range(tp)}
+    otros = 0
+    for ln in texto.splitlines():
+        if "VLLM_Q4_HC_SK=1 pero" in ln:
+            m = re.search(r"Worker_TP(\d+)", ln)
+            if m and m.group(1) in por_rango:
+                por_rango[m.group(1)] += 1
+            else:
+                otros += 1
+    tope = mtp_hc if modo.startswith("mtp") else 0
+    n = sum(por_rango.values()) + otros
+    ok = tomo and otros == 0 and all(x <= tope for x in por_rango.values())
+    aviso = ""
+    if ok and n:
+        aviso = (f"; aviso: {n} rechazos, pueden ser de la cabeza MTP ({mtp_hc} por "
+                 "rango) o del tronco: el registro no lo distingue")
+    panel.anotar(f"llave HC     {'ok ' if ok else 'MAL'} VLLM_Q4_HC_SK=1: SK-40bbf + "
+                 f"SK-41bf {'si' if tomo else 'NO'}, rechazos por rango "
+                 f"{list(por_rango.values())} (tope {tope}){aviso}")
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_HC_SK=1 no llego entero al modelo: ver {log}")
 
 
 def revisar_router_sk(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
@@ -596,11 +701,7 @@ def main() -> None:
                 )
             proc = levantar(a.modo, log, s, a.carga)
             if a.hc_sk:
-                ok = "[PLAN 4.1] HC por SK-40bbf" in log.read_text(errors="replace")
-                panel.anotar(f"llave HC     {'ok ' if ok else 'MAL'} VLLM_Q4_HC_SK=1: "
-                             f"{'el servidor' if ok else 'NO'} usa SK-40bbf + SK-41bf")
-                if not ok:
-                    raise SystemExit(f"VLLM_Q4_HC_SK=1 no llego al modelo: ver {log}")
+                revisar_hc_sk(log, panel, a.modo)
             if a.gemm_juntas:
                 revisar_gemm_juntas(log, panel, datos)
             if a.router_sk:
@@ -625,7 +726,9 @@ def main() -> None:
     registro = datos / "t" / "pruebas.tsv"
     columnas = ["fecha", "modo", "coherencia", "pp_prosa", "tg_prosa", "pp_codigo",
                 "tg_codigo", "no_argmax_300", "tokens_por_paso", "aceptacion_pos",
-                "pp_10k", "tg_10k"]
+                "pp_10k", "tg_10k", "tpp_prosa", "ms_paso_prosa", "tpp_codigo",
+                "ms_paso_codigo", "tpp_10k", "ms_paso_10k", "hash_prosa",
+                "hash_codigo"]
     cabecera = "\t".join(columnas)
     viejo = registro.read_text() if registro.exists() else ""
     primera, _, resto = viejo.partition("\n")
