@@ -84,8 +84,10 @@ antes de seguir.
 
 ## Abierto
 
-- Confirmar que el 0,00134 del 27B es la métrica de G1 (KL contra BF16 sobre posiciones
-  de asistente).
+- El 0,00134 del 27B es la última medida del dueño y no está anotado cómo se midió.
+  Sirve de vara orientativa. Si en el repo de la máquina está el script o el log de
+  esa medición, anotar acá contra qué y sobre qué texto se midió; si es otra métrica
+  que la de G1 (KL contra BF16 sobre posiciones de asistente), no se comparan directo.
 - Los primeros commits de la rama llevan autor y líneas del asistente; sacarlos pide
   reescribir la historia y forzar el push. Lo decide el dueño.
 - Con qué tokenizer se sirve (`tokenizer-compat/` u oficial): sale de PRUEBAS_GPU, B3.

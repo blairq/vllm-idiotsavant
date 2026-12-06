@@ -27,7 +27,7 @@ Son tres números distintos y no se mezclan:
 
 | KL | Contra qué | Meta | Dónde se mide |
 | --- | --- | --- | --- |
-| Cuantización | BF16 de la base (el editado) | tope G1: ≤ 0,03 en T=1. Vara: el 27B, 0,00134 con la última versión del fork | Bloque C |
+| Cuantización | BF16 de la base (el editado) | tope G1: ≤ 0,03 en T=1. Vara orientativa: el 27B, 0,00134 con la última versión del fork (no está anotado cómo se midió) | Bloque C |
 | Edición de la base | Qwen4 original en BF16 | no hay meta: es el precio de la base. yanauto declara 0,068 de media sobre WikiText | B5 |
 | Total servido | Qwen4 original en BF16 | lo domina la edición: ~0,07 si la cuantización queda en el orden del 27B | B5 + C |
 
