@@ -26,7 +26,7 @@ sea que trabaje en el proyecto, persona o asistente.
 | Simulación W4A8 de punta a punta (KL contra `--ref`): pesos del checkpoint (`--pesos-de`) o GPTQ propio, A8 por token con la rotación por familia, `o_proj`/`out_proj` por placa, `down_proj` con H256, KV int8 con K y V rotadas (`--kv-rot`), HC int8 rotada (`--hc int8`). Filas: entradas validadas, pico de la placa por paso, error local, top-k del indexer y KL | `simular_w4a8.py … --pesos-de DIR --tabla c2.tsv --fondo` (comandos enteros en el docstring del script) | con `--pesos-de`: *estimado* 15–30 min (la referencia B5 son 583 s); con GPTQ propio, más la calibración y ~96 GB de Hessianas |
 | Perfil de kernels, un pedido por traza: prefill de ~31 mil tokens con 64 de decode detrás, y 64 de decode sin contexto. Por kernel: tiempo, grid, registros, ocupación, quién lo lanza y con qué formas, tipos y bucles de los Triton; capas por paso; memoria por placa | `perfil_q4.py MODO --fondo` | arranque hasta 5 min + ~2 min |
 | KV int8 de la QSA (sk45/sk47, `FORMATO_KV.md`): de dónde sale el error de la ruta entera de sk44 y cuánto paga cada decisión de sk45, sobre las capturas del estudio A8 (capas 3, 19 y 39; análisis en CPU, sin GPU ni modelo) | `sk45_estudio.py` | ~40 s (medido el 2026-12-06) |
-| Tiempo de sk45 contra sk44 (y de sk47) aislados en un grafo CUDA: T = 1, lista de 2051 índices, KV en L2 y fuera de L2; anota el estado de las placas antes y después | `sk45_tiempo.py --fondo` | segundos |
+| Tiempo de sk45 contra sk44 (y de sk47 y de sk46, el partido en piezas: T = 1 con P = 33, 17, 11, 9 y 1, y T = 9) aislados en un grafo CUDA: lista de 2051 índices, KV en L2 y fuera de L2; antes de medir, cada configuración de sk46 tiene que dar los bits de sk45_emu; anota el estado de las placas antes y después | `sk45_tiempo.py --fondo` | segundos |
 
 `MODO` es `base`, `mtp1` … `mtp9` o `dflash`. Los dos están en
 `tools/idiotsavant/qwen4_looped/` y se corren desde la raíz del repo con
@@ -58,7 +58,26 @@ La prueba de kernel (segundos, sin modelo) es
 `tests/idiotsavant/test_gemm_juntas_q4.py`.
 
 Las pruebas de kernel de la KV int8 (segundos, sin modelo) son
-`tests/idiotsavant/test_sk47.py` y `tests/idiotsavant/test_sk45.py`.
+`tests/idiotsavant/test_sk47.py`, `tests/idiotsavant/test_sk45.py` y
+`tests/idiotsavant/test_sk46.py` (sk45 partido en piezas: en CPU la emulación por piezas
+contra sk45_emu; en la placa, los bits con cada TP). La conexión (en CPU, sin placa:
+`CUDA_VISIBLE_DEVICES=`) es `tests/idiotsavant/test_kv_int8_q4_cpu.py`: piezas, `ek`
+desde `k_norm` y su caché en disco, el spec de 516 B, las vistas de la híbrida y la fila
+`llave KV int8` sobre registros armados.
+
+`pruebas_q4.py MODO --kv-int8 --fondo` levanta vLLM con `VLLM_Q4_KV_INT8=1` (la KV de
+las capas QSA en int8 con K y V rotadas, 516 B por token y cabeza; escribe sk47 y
+atiende sk46; `vllm/models/qwen4_exp/nvidia/qsa_kv_int8.py`, `FORMATO_KV.md`) y
+comprueba en el registro del servidor que los dos rangos la tomaron (fila
+`llave KV int8`: cada rango ligó la KV int8 y fijó su `ek` en las 10 capas
+`full_attention` del config, el mismo `ek` por capa en los dos rangos, ninguna
+`QSA int8:`; con `mtpN`, también la capa del MTP, que lleva el mismo formato con su
+propio `ek`; si dice `MAL`, corta). La fila `memoria KV` dice los tokens de KV que
+reservó vLLM y el bloque de atención; las dos van a `pruebas.tsv` en toda corrida
+(`kv_tokens`, `bloque_atencion`), así que la KV int8 se compara con lo medido contra
+una corrida sin la llave. Modo `MODO+kv_int8`; se puede sumar a las otras llaves. El
+`ek` de cada capa queda en `~/.cache/vllm/idiotsavant/qsa_kv_int8/` (clave: sha256 de
+`k_norm.weight` y la versión del formato).
 
 `pruebas_q4.py MODO --router-sk --fondo` levanta vLLM con `VLLM_Q4_ROUTER_SK=1` (el MoE
 con el router SK-43bf y el experto compartido como experto 256 del mismo Marlin MoE,

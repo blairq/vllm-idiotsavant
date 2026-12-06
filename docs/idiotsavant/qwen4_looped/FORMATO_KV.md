@@ -207,7 +207,115 @@ en la RTX 3090):
     cuenta de `sk18h_union4`.
   - Con T ≥ ~80 (prefill o lotes grandes) la grilla ya llena la placa.
 
-## 4. Plan de conexión (no hecho)
+### 3b. sk46: sk45 partido en piezas (el que se enchufa)
+
+`sk46_qsa_partes` es una copia de sk45 (sk45 y sk44 no se tocaron) con grilla (T, P): la
+pieza p recorre los tiles [p·TP, min(p·TP + TP, 33)) de la lista. TP y P = ⌈33/TP⌉ los
+pone el host; en el kernel no hay divisiones. Contrato PTX-FP 0 / SASS-FP 0; 126
+registros, sin derrame, 73.744 B de shared (los de sk45), 1 bloque por SM
+(`ptx_recursos.py`).
+
+**Unión exacta: mismos bits que sk45 para cualquier P.** Los pesos de sk45 dependen de
+m (máximo de z de la fila) y de XM sobre la lista **entera**, y
+t = ((m − z)·mqb + 2^15) >> 16 no se separa por piezas con redondeo. Una unión con el
+máximo de cada pieza y renormalización entera (como `sk18h_union4`) cambia bits, así que
+se eligieron dos fases:
+
+- **fase 0** (solo si P > 1): cada pieza hace la pasada A sobre sus tiles y escribe sus
+  8 máximos y su XM en `mx [T][P][16]` int32.
+- **fase 1**: cada pieza junta m y XM de las P piezas (máximo) y hace la pasada B sobre
+  sus tiles. Suma O (int64 [8][256]) y S (int64 [8]) con `red.add` en
+  `acc [T][8·256 + 8]` (17 `RED.E.ADD.64` en el SASS). El último bloque del token
+  (contador `cont [T]`, `ATOMG`) lee `acc` con `ld.cg`, lo deja en cero, pone `cont` en 0
+  y hace el epílogo de sk45.
+- La suma entera es asociativa: el orden de llegada no cambia un bit, y `acc` y `cont`
+  quedan en cero para el lanzamiento siguiente (y para los grafos CUDA).
+- Con **P = 1** la fase 1 hace la pasada A adentro y no toca `mx`, `acc` ni `cont`: es
+  sk45 tal cual, en un lanzamiento.
+
+**Por qué no un solo lanzamiento.** Una barrera entre bloques necesita los T·P bloques
+residentes a la vez. Sin lanzamiento cooperativo no hay garantía, y el all-reduce entre
+placas (SK-24bf) también espera activo en la placa. El costo es un lanzamiento corto más
+(fase 0) solo cuando P > 1.
+
+**S (piezas por token)**, `qsa_kv_int8_q4.elegir_piezas`: P0 = clamp(sms // T, 1, 33),
+TP = ⌈33/P0⌉, P = ⌈33/TP⌉ (con 82 SMs):
+
+| T | TP | P | bloques | lanzamientos |
+| --- | --- | --- | --- | --- |
+| 1 (decode) | 1 | 33 | 33 | 2 |
+| 2 | 1 | 33 | 66 | 2 |
+| 3–4 | 2 | 17 | 51–68 | 2 |
+| 5 | 3 | 11 | 55 | 2 |
+| 9 (verificación de mtp8) | 4 | 9 | 81 | 2 |
+| 16 | 7 | 5 | 80 | 2 |
+| 41 | 17 | 2 | 82 | 2 |
+| ≥ 42 (prefill) | 33 | 1 | T | 1 |
+
+- La shared deja un bloque por SM, así que tantas piezas como SMs.
+- El resultado de una fila no depende de P ni de cuántas filas trae el lote
+  (verificación de la especulación).
+- **No está medido** si TP = 1 le gana a TP = 2 o 3 a T = 1: con un tile por pieza, el
+  doble búfer de cp.async no solapa nada. `sk45_tiempo.py --fondo` mide TP = 1, 2, 3, 4 y
+  33 a T = 1 y T = 9; la regla se ajusta con eso.
+
+**Estimación sin medir, µs por capa QSA a T = 1** (sale de los 99,9 µs de sk45 = 66
+pasadas de tile en serie, ~1,5 µs por tile y pasada, más ~3 µs de arranque por
+lanzamiento):
+
+- fase 0 con un tile: ~4–5 µs;
+- fase 1 con un tile, unión y epílogo: ~7–9 µs;
+- sk47: 4,4 µs (medido).
+- **Total: ~15–19 µs por capa**, contra los ~41 µs por capa (0,41 ms / 10) del camino bf16
+  de hoy según el coordinador. **Es una estimación.**
+
+**Pruebas** (`tests/idiotsavant/test_sk46.py`):
+
+- En CPU (pasan): `sk46_emu` hace la cuenta pieza por pieza y da los bits de `sk45_emu`
+  con TP = 1, 2, 3, 4, 5, 11, 17 y 33, en los casos de test_sk45. Además:
+  - la suma de las S de las piezas es la de la lista entera;
+  - las macros, la tabla y los signos son los de sk45;
+  - el contrato FP (con el toolkit).
+- En la placa (**pendiente**, sin GPU por ahora):
+  - bits de sk45_emu y de sk45 con cada TP en los 9 casos de test_sk45;
+  - `acc` y `cont` en cero después de cada lanzamiento;
+  - 20 repeticiones;
+  - T = 1, 9 y 64.
+
+## 4. Conexión (hecha en el código, sin correr en la placa)
+
+**Hecho detrás de `VLLM_Q4_KV_INT8=1`** (apagada, el camino de siempre):
+
+- `vllm/models/qwen4_exp/nvidia/qsa_kv_int8.py`: `Qwen4QSAKVInt8`, subclase de
+  `Qwen4ExpQSAAttention`. `model.py` la elige con la llave, también para la capa del MTP.
+  - `get_kv_cache_spec`: `FullAttentionSpec` int8 con `state_content_bytes = 516` (página
+    BS·516).
+  - `bind_kv_cache`: comprueba el bloque y fija `ek` y los multiplicadores de BS.
+  - `_run_qsa`: el indexador igual, sk47 y sk46 (`vllm/idiotsavant/qsa_kv_int8_q4.py`).
+    Lanzamientos por capa: sk47 + sk46 (2 a T ≥ 42; 3 a T ≤ 41), contra 4 de hoy.
+- **Bloque de la híbrida.** `QSAStateBackend.customize_spec` (`common/qsa_cache.py`) da
+  el spec de un token en int8 con la llave: ese backend es el primero que no es SSM y la
+  alineación de vLLM saca de él la página de atención por token. Con 516 B el bloque es
+  16·⌈página GDN / (16·516)⌉: 2080 con K = 0 y 2096–2224 con K = 1..9, lo que prueba
+  `test_qsa_ring.py`. Los specs propios de esos cachés no cambian.
+- **`ek`** = ⌈log2(16·max|1+γ_k|/127·(1 + 2^-6))⌉, de `k_norm.weight` al ligar el caché.
+  - Queda en `~/.cache/vllm/idiotsavant/qsa_kv_int8/ek-<clave>.json`, con clave = sha256
+    del formato (`sk47-v1`), el dtype y los bytes de los pesos.
+  - Al releerlo se valida la clave, el formato y que el `ek` guardado sea el de la cuenta.
+    Si no valida, se reescribe y se avisa.
+  - En el paso no se calcula nada.
+- **Indexador**: sin cambios, bf16.
+- **MTP**: la misma subclase, con su propio `ek`.
+- **Especulación**: filas independientes del lote (§3b).
+- **Prefill**: opción (a) de abajo, sk46 con P = 1 (un lanzamiento por capa).
+- **Memoria**: `pruebas_q4.py --kv-int8` anota los tokens de KV que reserva vLLM y el
+  bloque, y `pruebas.tsv` los guarda en toda corrida.
+- **No se tocó** `kv_formato.py`, porque lo usa el 27B. `FORMATO` no subió, así que un
+  caché en disco de PN81 no distingue la KV int8. El camino int8 no usa ese caché.
+
+El plan original sigue abajo como referencia.
+
+### Plan original
 
 Archivos de `vllm/models/qwen4_exp/nvidia/` (no son del 27B):
 
@@ -278,10 +386,10 @@ indexador y la compuerta no cambian:
 
 ## 5. Atajos y lo que falta
 
-- **El enchufe no está hecho.** Además, sk45 a T = 1 es lento por diseño (§3): hace falta
-  una versión partida antes de usarlo en el decode.
+- **El enchufe está escrito pero no corrió en la placa**: ni sk46 en la GPU, ni el
+  servidor con `--kv-int8` (§4). Los tiempos de sk46 son estimados.
 - **La cota de `ek` desde `k_norm` no está medida** con los pesos reales: el estudio usó la
-  calibración.
+  calibración. La prueba en CPU comprueba que no satura en el peor caso.
 - **La q en int8 es lo que queda del exceso** (1,24× en la subcapa de la capa 19). Con q en
   dos planos bajaría a ~1,02×: no está hecho.
 - **Lo enterizado, verificado en la placa**: sk44, sk45 y sk47, bit a bit contra sus

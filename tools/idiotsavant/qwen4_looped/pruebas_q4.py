@@ -683,6 +683,64 @@ def revisar_ar_moe_i8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
         raise SystemExit(f"VLLM_Q4_AR_MOE_I8=1 no llego entero al modelo: ver {log}")
 
 
+def kv_del_registro(log: pathlib.Path) -> tuple[int | None, int | None]:
+    """(tokens de KV que reservo vLLM, tokens por bloque de atencion) del registro del
+    servidor; None si no estan. Van a pruebas.tsv en toda corrida que levanta el
+    servidor, para comparar la KV int8 contra bf16 con lo medido."""
+    texto = log.read_text(errors="replace") if log.exists() else ""
+    tokens = re.findall(r"GPU KV cache size: ([\d,]+) tokens", texto)
+    bloque = re.findall(r"Setting attention block size to (\d+) tokens", texto)
+    return (int(tokens[-1].replace(",", "")) if tokens else None,
+            int(bloque[-1]) if bloque else None)
+
+
+def revisar_kv_int8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
+                    modo: str) -> None:
+    """Fila ``llave KV int8``: en los dos rangos de TP las 10 capas QSA del config de
+    q4-w4 (full_attention) ligaron la KV int8 (516 B por token y cabeza) y fijaron su
+    ek; con mtpN, ademas, las capas del MTP (mtp_num_hidden_layers del config de
+    q4-w4-mtp; su QSA lleva el mismo formato con su propio ek). Ninguna 'QSA int8:'
+    (error del camino). Anota tambien la KV que reservo vLLM y el bloque de atencion."""
+    tp = 2
+    texto = log.read_text(errors="replace")
+    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
+    qsa = cfg.get("text_config", cfg)["layer_types"].count("full_attention")
+    mtp = 0
+    if modo.startswith("mtp"):
+        cm = json.loads((datos / "q4-w4-mtp" / "config.json").read_text())
+        mtp = cm.get("text_config", cm).get("mtp_num_hidden_layers") or 1
+    ek: dict[str, dict[str, int]] = {str(r): {} for r in range(tp)}
+    for capa, r, e in re.findall(
+            r"\[Q4 KV int8\] (\S+) rank (\d+): ek=(-?\d+)", texto):
+        if r in ek:
+            ek[r][capa] = int(e)
+    ligadas: dict[str, set[str]] = {str(r): set() for r in range(tp)}
+    for capa, r, b in re.findall(
+            r"\[Q4 KV int8\] (\S+) rank (\d+): KV int8 (\d+) B por token", texto):
+        if r in ligadas and b == "516":
+            ligadas[r].add(capa)
+    es_mtp = re.compile(r"(^|\.)mtp\.")
+    cuentas = {}
+    for r in ek:
+        nm = sum(1 for c in ek[r] if es_mtp.search(c))
+        cuentas[r] = (len(ek[r]) - nm, nm)
+    fallas = texto.count("QSA int8:")
+    tokens, bloque = kv_del_registro(log)
+    ok = (all(cuentas[r] == (qsa, mtp) for r in cuentas)
+          and all(ligadas[r] == set(ek[r]) for r in ek)
+          and ek["0"] == ek["1"] and fallas == 0)
+    eks = sorted(set(ek["0"].values()))
+    panel.anotar(f"llave KV int8 {'ok ' if ok else 'MAL'} VLLM_Q4_KV_INT8=1: (QSA, MTP)"
+                 f" por rango {[cuentas[r] for r in sorted(cuentas)]} de "
+                 f"({qsa}, {mtp}),"
+                 f" ek {eks}, {fallas} fallas")
+    panel.anotar(f"memoria KV   {tokens if tokens is not None else '?'} tokens "
+                 f"reservados, bloque {bloque if bloque is not None else '?'}, "
+                 f"KV QSA {qsa + mtp} capas x 516 B por token y placa")
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_KV_INT8=1 no llego entero al modelo: ver {log}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", help="base | mtpN | dflash: como se levanta el servidor")
@@ -707,6 +765,9 @@ def main() -> None:
     ap.add_argument("--ar-moe-i8", action="store_true",
                     help="servir con VLLM_Q4_AR_MOE_I8=1 (suma entre placas del MoE "
                     "por P2P SK-24bf, int8 desde 64 filas)")
+    ap.add_argument("--kv-int8", action="store_true",
+                    help="servir con VLLM_Q4_KV_INT8=1 (KV de la QSA en int8, sk47 y "
+                    "sk46; FORMATO_KV.md)")
     ap.add_argument("--tap-hc", choices=TAPS_HC,
                     help="solo dflash: el borrador con dflash_config.tap_hc=TAP, "
                     "armado en datos/t/q4-dflash2-TAP (el original no se toca)")
@@ -734,6 +795,7 @@ def main() -> None:
     modo += "+gemm_juntas" if a.gemm_juntas else ""
     modo += "+router_sk" if a.router_sk else ""
     modo += "+ar_moe_i8" if a.ar_moe_i8 else ""
+    modo += "+kv_int8" if a.kv_int8 else ""
     modo += f"+tap_{a.tap_hc}" if a.tap_hc else ""
     fila = {"fecha": time.strftime("%F %T"), "modo": modo}
     if a.hc_sk:
@@ -752,6 +814,10 @@ def main() -> None:
         if a.ya_arriba:
             raise SystemExit("--ar-moe-i8 levanta el servidor: no va con --ya-arriba")
         os.environ["VLLM_Q4_AR_MOE_I8"] = "1"
+    if a.kv_int8:
+        if a.ya_arriba:
+            raise SystemExit("--kv-int8 levanta el servidor: no va con --ya-arriba")
+        os.environ["VLLM_Q4_KV_INT8"] = "1"
     borrador = None
     if a.tap_hc:
         if a.modo != "dflash" or a.ya_arriba:
@@ -778,6 +844,11 @@ def main() -> None:
                 revisar_router_sk(log, panel, datos, a.modo)
             if a.ar_moe_i8:
                 revisar_ar_moe_i8(log, panel, datos, a.modo)
+            if a.kv_int8:
+                revisar_kv_int8(log, panel, datos, a.modo)
+            kv_tokens, bloque_atencion = kv_del_registro(log)
+            fila["kv_tokens"] = "" if kv_tokens is None else kv_tokens
+            fila["bloque_atencion"] = "" if bloque_atencion is None else bloque_atencion
             if borrador is not None:
                 revisar_tap_hc(log, panel, a.tap_hc, borrador)
         bateria(s, tk, a, fila)
@@ -800,7 +871,7 @@ def main() -> None:
                 "tg_codigo", "no_argmax_300", "tokens_por_paso", "aceptacion_pos",
                 "pp_10k", "tg_10k", "tpp_prosa", "ms_paso_prosa", "tpp_codigo",
                 "ms_paso_codigo", "tpp_10k", "ms_paso_10k", "hash_prosa",
-                "hash_codigo"]
+                "hash_codigo", "kv_tokens", "bloque_atencion"]
     cabecera = "\t".join(columnas)
     viejo = registro.read_text() if registro.exists() else ""
     primera, _, resto = viejo.partition("\n")
