@@ -21,6 +21,7 @@ sea que trabaje en el proyecto, persona o asistente.
 | --- | --- | --- |
 | El modelo servido: coherencia, pp y tg, consistencia, aceptación | `pruebas_q4.py MODO --fondo` | arranque hasta 5 min + batería hasta 30 s |
 | Capa por capa: base, W4, bf16 y vLLM | `capas_q4.py todo --fondo` | ~10 min si falta todo; salta lo hecho |
+| Perfil de kernels: tiempo de GPU por kernel en un prefill de ~1.500 tokens y en 64 tokens de decode | `perfil_q4.py MODO --fondo` | arranque hasta 5 min + ~1 min |
 
 `MODO` es `base`, `mtp1` … `mtp9` o `dflash`. Los dos están en
 `tools/idiotsavant/qwen4_looped/` y se corren desde la raíz del repo con
@@ -28,6 +29,7 @@ sea que trabaje en el proyecto, persona o asistente.
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py mtp2 --fondo
     .venv/bin/python tools/idiotsavant/qwen4_looped/capas_q4.py todo --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/perfil_q4.py base --fondo
 
 `servir_q4.sh MODO` levanta vLLM con la misma configuración que usan las pruebas (TP=2,
 un pedido por vez, tabla PLE en RAM, 131.072 tokens de contexto); sirve para usar el

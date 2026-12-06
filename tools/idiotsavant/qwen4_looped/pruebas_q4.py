@@ -287,12 +287,16 @@ class Servidor:
         return malos
 
 
-def levantar(modo: str, log: pathlib.Path, s: Servidor, tope: float):
-    """Arranca servir_q4.sh y espera /health; corta si muere o tarda mas de ``tope``."""
+def levantar(modo: str, log: pathlib.Path, s: Servidor, tope: float,
+             extra: tuple[str, ...] = ()):
+    """Arranca servir_q4.sh y espera /health; corta si muere o tarda mas de ``tope``.
+
+    ``extra`` son argumentos adicionales de ``vllm serve``.
+    """
     guion = pathlib.Path(__file__).with_name("servir_q4.sh")
     s.panel.etapa("arrancando vLLM", tope)
     proc = subprocess.Popen(
-        [str(guion), modo],
+        [str(guion), modo, *extra],
         stdout=log.open("w"),
         stderr=subprocess.STDOUT,
         start_new_session=True,
