@@ -572,6 +572,26 @@ def test_int8_por_token_como_el_kernel():
     assert not q.any() and bool((e > 0).all())
 
 
+_SK42 = _RUTA.with_name("sk42_emu.py")
+
+
+@pytest.mark.skipif(not _SK42.exists(), reason="falta la emulacion de sk42_had_q8")
+def test_rotar_y_cuantizar_es_lo_que_hace_el_kernel_sk42():
+    """La lineal lleva W R horneado y el kernel que lee la entrada tiene que aplicar la
+    misma R antes del int8. Contra la especificacion entera de sk42_had_q8, con los
+    signos de `signos(2048)`: los mismos enteros y la misma escala."""
+    spec = importlib.util.spec_from_file_location("sk42_emu", _SK42)
+    sk42 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sk42)
+    x = _activacion(27, filas=64, ancho=2048).half()
+    x[:, [3, 700]] *= 30
+    sg = cuant.signos(2048)
+    q_k, e_k = sk42.sk42_had_q8(x.numpy(), sg.numpy().astype(np.int32), 1.0)
+    q, e = cuant.int8_por_token(cuant.rotar(x.double(), 2048, sg), nucleo=True)
+    assert np.array_equal(q.numpy(), q_k)
+    assert np.allclose(e.numpy()[:, 0], e_k, rtol=1e-6)
+
+
 def test_int8_estatico():
     """Escala fija: lo que pasa de 127 escalas satura; con la escala de cada token es
     el int8 por token."""

@@ -204,7 +204,7 @@ class Adaptador:
         w = self._canal(clave)
         delta = bool(abs(float(w.mean())) < 0.35 and float(w.max()) < 0.75)
         self.norma_delta[clave] = delta
-        return w
+        return 1.0 + w if delta else w
 
     def _tanh(self, clave: str, centro: float = 0.0) -> torch.Tensor:
         """La compuerta ya pasada por tanh, comprobada contra la cruda."""
