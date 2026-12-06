@@ -1259,3 +1259,78 @@ Consecuencia de la medición del loop: la ganancia en BF16 sobre nuestro tráfic
 ser una puerta propia (G0c, plan 0.3b) antes de escribir nada más del loop. `sk48` y
 `sk49` siguen sin escribirse. Lo demás (rotación, GPTQ, W4A8, KV int8, kernels,
 borrador) no depende del loop.
+
+### 15.12 Tabla PLE de n-gramas: cuánto cuesta y si conviene una caché en la placa
+
+Pregunta: ¿medir el ancho de banda de los n-gramas y cachear parte de la tabla en VRAM?
+Todo en CPU, con las trazas del perfil base (`datos/t/perfil/trazas_base`, W4A16, T=1,
+sin especular) y `tools/idiotsavant/qwen4_looped/ple_filas.py` (`traza` y `filas`).
+
+**Qué es.** Una sola capa (`ple_layer_ids: [2]`, `layers.1.ple`). Por token, 16
+búsquedas: 8 cabezas de 2-gramas y 8 de 3-gramas (`ngram_size` 3, `heads_per_ngram` 8).
+El id es `(t·m0 ⊕ t₋₁·m1 [⊕ t₋₂·m2]) mod pₕ + offₕ`, con pₕ el primo h-ésimo después de
+10⁷ (`ple_layer.py:412-476`); las 8 cabezas de un orden buscan el mismo n-grama con otro
+módulo. Tabla 160.003.584 × 128 F8_E4M3 con una escala global bf16 (0,005127), 20,5 GB.
+Las 16 filas de 128 se concatenan (2048), se descuantizan y pasan por `key_proj`
+(2048→8192) y `value_proj` (2048→2048), bf16 y replicadas, más compuerta, normas y una
+conv corta (`ple_layer.py:1196-1229`).
+
+**Dónde vive.** `ple_en_ram` (`servir_q4.sh`): cada rango aloja su mitad de filas en RAM
+fijada y la placa la lee por UVA (`ple_layer.py:109-125`), 80.001.792 filas = 9,54 GiB
+por proceso, 19,1 GiB de RAM. El corte TP cae en la fila 80.001.792: la placa 0 tiene
+las cabezas de 2-gramas (y unas 700 filas de la primera de 3-gramas), la 1 las de
+3-gramas. `VocabParallelEmbedding` enmascara, busca (`F.embedding` sobre la vista UVA:
+`vectorized_gather_kernel`), pone a cero las filas ajenas y hace un all-reduce int8
+(`vocab_parallel_embedding.py:519-536`). Los ids salen de una op propia que corta el
+grafo por partes (`compilation.py:771`); en decode todo va en el grafo completo.
+
+**Costo medido** (mediana por paso, µs de kernel, las dos placas dan lo mismo salvo la
+lectura en prefill):
+
+| Tramo | Decode (T=1) | Prefill, trozo de 2048 |
+| --- | --- | --- |
+| Ids (53 kernels elementales de torch) | 70 | 125 |
+| Lectura de la tabla por UVA | 3,0 | 368 (placa 0) / 485 (placa 1) |
+| Máscaras | 2,2 | 10-12 |
+| All-reduce int8 de [T,16,128] | 8,6-9,3 | 486 / 376 (espera a la otra placa) |
+| `key_proj` + `value_proj` bf16 (40 MB) | 55 | 1.488 |
+| Resto (descuantizar, compuerta, normas, conv) | 34 | 1.683 |
+| **Total del camino PLE** | **173 (2,2 % de 8.023)** | **4.160 (1,45 % de 286.000)** |
+
+La lectura de la tabla en sí: 3 µs por paso de decode (8 filas propias de 128 B, más 8
+lecturas de la fila 0 por las máscaras: manda la latencia del PCIe, no los bytes) y
+0,37-0,49 ms por trozo de 2048 (16.384 filas propias, 2 MB: 4,3-5,7 GB/s efectivos
+sobre un enlace PCIe 4.0 x8 en las dos placas). El perfil por categorías no tiene una
+categoría para esto: el camino cae en la capa 1 (369 µs contra 180 de una GDN), las
+GEMM en "Proyecciones HC" y los ids en "Resto".
+
+**Filas calientes** (`ple_filas.py filas`; top N de la calibración, 1,05 M tokens;
+fracción de búsquedas de la placa servidas desde la caché):
+
+| Por placa | Filas | 2-gramas: eval / batería | 3-gramas: eval / batería |
+| --- | --- | --- | --- |
+| 64 MB | 524.288 | 65,2 % / 17,6 % | 46,9 % / 8,2 % |
+| 256 MB | 2,1 M | 69,1 % / 19,9 % | 52,5 % / 11,2 % |
+| 1 GB y 2 GB | 8,4 M / 16,8 M | 69,1 % / 19,9 % (techo) | 52,8 % / 11,3 % (techo) |
+
+Con 1 M tokens de calibración solo aparecen 1,2 M filas de 2-gramas y 2,2 M de
+3-gramas: arriba de 256 MB la caché no se llena y el techo sube ~5 puntos por cada vez
+que se duplica el texto. Sobre los prompts de la batería (castellano) cubre muy poco.
+Dentro de un mismo pedido de 4096, el 58-69 % de los n-gramas ya apareció antes.
+
+**Conclusión: no conviene cachear la tabla en VRAM.** Aunque acertara siempre, ahorra a
+lo sumo ~1,5 µs por paso de decode (0,02 %; además, con 8 búsquedas por placa basta un
+fallo para pagar la latencia del PCIe) y ~0,2-0,4 ms por trozo de prefill (≤ 0,15 %),
+y cada GiB que use le quita ~94 mil tokens a la KV (9,0 GiB = 846.926 tokens). La
+tabla entera en la placa ya se midió: 9,4 GiB menos de KV y no fue más rápida
+(PRUEBAS_GPU "Velocidad"). Pasar las filas FP8 a int8 no cambia los bytes (1 por
+elemento) y agrega error: 0,65 % de L2 relativo por fila con escala por fila (p99
+0,88 %), 1,06 % con escala global (60.000 filas reales de tres trozos).
+
+**Lo que sí pesa en el mismo camino** (estimado, sin medir): (1) fundir el cálculo de
+ids en un kernel Triton, ~-65 µs por paso de decode (~0,8 % de tg) y ~-0,1 ms por trozo;
+(2) `key_proj`/`value_proj` están en el `ignore` y van en bf16 replicadas (40 MB por
+placa y paso): en W4 o int8 bajarían ~35-40 µs por paso, con KL a medir; (3) fundir
+descuantizar, compuerta y normas, ~-25 µs; (4) el all-reduce suma ceros: un all-gather
+de la mitad de los bytes o leer las 16 cabezas en cada placa desde una sola copia en RAM
+compartida le sacaría ~5-9 µs por paso y parte de los ~0,4 ms por trozo.
