@@ -58,6 +58,18 @@ si dice `MAL`, corta). Modo `MODO+router_sk`; se puede sumar a las otras llaves.
 pruebas de kernel (segundos, sin modelo) son `tests/idiotsavant/test_sk43bf.py` y
 `tests/idiotsavant/test_moe_q4.py`.
 
+`pruebas_q4.py MODO --ar-moe-i8 --fondo` levanta vLLM con `VLLM_Q4_AR_MOE_I8=1` (la
+suma entre placas de la salida del MoE fuera del runner, por P2P con SK-24bf: int8 por
+grupo de 64 desde 64 filas, bf16 exacta abajo; `vllm/idiotsavant/ar_q4.py`) y comprueba
+en el registro del servidor que los dos rangos la tomaron (fila `llave AR MoE`: el P2P
+armado en los dos rangos con todas las capas MoE del config, la primera suma int8 en
+los dos, ningún "no se puede" ni "desactivado"; si dice `MAL`, corta). Modo
+`MODO+ar_moe_i8`; no va con `--router-sk` (moe_q4 suma adentro). El prefill que mide es
+el `pp` de la batería (documento + pedido, ~1.500 tokens). La prueba de kernel (dos
+placas, segundos, sin modelo) es `tests/idiotsavant/test_ar_q4.py`; los tiempos
+aislados, `benchmarks/kernels/benchmark_ar_q4.py`; el error contra la atención sobre
+las capturas de `capas_q4` (CPU), `tools/idiotsavant/qwen4_looped/error_ar_moe.py`.
+
 ## Cómo se sigue
 
 - **`/testspane`** (extensión `testspane` del CLI): una pestaña por prueba (teclas 1 a 9)

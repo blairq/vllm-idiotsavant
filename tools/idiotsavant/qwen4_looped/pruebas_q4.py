@@ -403,6 +403,35 @@ def revisar_gemm_juntas(log: pathlib.Path, panel: Panel, datos: pathlib.Path) ->
         raise SystemExit(f"VLLM_Q4_GEMM_JUNTAS=1 no llego entero al modelo: ver {log}")
 
 
+def revisar_ar_moe_i8(log: pathlib.Path, panel: Panel, datos: pathlib.Path) -> None:
+    """Fila ``llave AR MoE``: en los dos rangos de TP las capas MoE del config de q4-w4
+    sacaron la suma del runner, el P2P de SK-24bf quedo armado y la primera suma del
+    perfilado de memoria (2048 filas) fue int8; ningun 'no se puede' ni
+    'desactivado'."""
+    tp = 2
+    texto = log.read_text(errors="replace")
+    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
+    cfg = cfg.get("text_config", cfg)
+    solo_mlp = set(cfg.get("mlp_only_layers") or [])
+    paso = cfg.get("decoder_sparse_step") or 1
+    moe = sum(1 for i in range(cfg["num_hidden_layers"])
+              if i not in solo_mlp and cfg.get("num_experts", 0) > 0
+              and (i + 1) % paso == 0)
+    listos = re.findall(r"\[Q4 AR MoE\] P2P listo \(rank (\d), (\d+) capas", texto)
+    i8 = set(re.findall(r"\[Q4 AR MoE\] primera suma int8 por P2P \(rank (\d)",
+                        texto))
+    fallas = texto.count("[Q4 AR MoE] P2P desactivado") + len(
+        re.findall(r"\[Q4 AR MoE\] \S+: no se puede", texto))
+    ok = (sorted(r for r, _ in listos) == ["0", "1"]
+          and all(int(c) == moe for _, c in listos)
+          and i8 == {"0", "1"} and fallas == 0)
+    panel.anotar(f"llave AR MoE {'ok ' if ok else 'MAL'} VLLM_Q4_AR_MOE_I8=1: P2P "
+                 f"en {len(listos)} de {tp} rangos, capas {[int(c) for _, c in listos]}"
+                 f" de {moe}, int8 en {len(i8)} rangos, {fallas} fallas")
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_AR_MOE_I8=1 no llego entero al modelo: ver {log}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", help="base | mtpN | dflash: como se levanta el servidor")
@@ -422,6 +451,9 @@ def main() -> None:
     ap.add_argument("--router-sk", action="store_true",
                     help="servir con VLLM_Q4_ROUTER_SK=1 (router SK-43bf y el "
                     "compartido como experto 256, PLAN 4.2)")
+    ap.add_argument("--ar-moe-i8", action="store_true",
+                    help="servir con VLLM_Q4_AR_MOE_I8=1 (suma entre placas del MoE "
+                    "por P2P SK-24bf, int8 desde 64 filas; no va con --router-sk)")
     a = ap.parse_args()
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
@@ -437,6 +469,7 @@ def main() -> None:
     modo = a.modo + ("+hc_sk" if a.hc_sk else "")
     modo += "+gemm_juntas" if a.gemm_juntas else ""
     modo += "+router_sk" if a.router_sk else ""
+    modo += "+ar_moe_i8" if a.ar_moe_i8 else ""
     fila = {"fecha": time.strftime("%F %T"), "modo": modo}
     if a.hc_sk:
         if a.ya_arriba:
@@ -450,6 +483,12 @@ def main() -> None:
         if a.ya_arriba:
             raise SystemExit("--router-sk levanta el servidor: no va con --ya-arriba")
         os.environ["VLLM_Q4_ROUTER_SK"] = "1"
+    if a.ar_moe_i8:
+        if a.ya_arriba:
+            raise SystemExit("--ar-moe-i8 levanta el servidor: no va con --ya-arriba")
+        if a.router_sk:
+            raise SystemExit("--ar-moe-i8 no va con --router-sk: moe_q4 suma adentro")
+        os.environ["VLLM_Q4_AR_MOE_I8"] = "1"
     try:
         if a.ya_arriba:
             panel.vllm = f"ya arriba en {a.url}"
@@ -470,6 +509,8 @@ def main() -> None:
                 revisar_gemm_juntas(log, panel, datos)
             if a.router_sk:
                 revisar_router_sk(log, panel)
+            if a.ar_moe_i8:
+                revisar_ar_moe_i8(log, panel, datos)
         bateria(s, tk, a, fila)
     finally:
         if proc is not None and not a.dejar_arriba:
