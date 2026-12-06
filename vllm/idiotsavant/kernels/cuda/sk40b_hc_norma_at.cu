@@ -35,8 +35,8 @@
 //   conversion   fp16 -> fp32 de y, iny, h, w y de ho releido; fp32 -> fp16 de ho y xn; el
 //                redondeo y el entero de k en exp_det
 //   movimiento   constantes, eps, y la suma de cuadrados que pasa por shared
-// En el SASS cada conversion fp16 -> fp32 es un HADD2.F32 (cuenta como aritmetica) y las dos
-// fp32 -> fp16 de un par salen en un F2FP.
+// En el SASS cada conversion fp16 -> fp32 es un HADD2.F32 (cuenta como aritmetica) y las
+// fp32 -> fp16 son F2FP: una por valor de ho (se relee) y una por par de xn.
 //
 // PTX-FP sk40b_hc_norma_at: aritmetica=316 conversion=180 movimiento=25
 // SASS-FP sk40b_hc_norma_at: aritmetica=404 conversion=56

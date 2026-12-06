@@ -793,3 +793,84 @@ Licencias: Qwen4-35B-A3B es Apache-2.0 y el adaptador es MIT (según sus fichas)
 mirar la licencia del plugin antes de copiar código suyo a este árbol. El borrador de
 RadixArk **no declara licencia** en su ficha (su target NVFP4 es Apache-2.0): hay que
 aclararla antes de publicar un borrador derivado.
+
+## 15. Lo que cambió al escribir el código
+
+Correcciones y precisiones que salieron al programar cada pieza. Mandan sobre el texto de
+las secciones que citan. Nada de esto corrió en GPU.
+
+### 15.1 Modelo del fork en CPU y taps (§12.2, §12.3; plan 3.1 y 5.1e)
+
+- El modelo de texto del fork (`Qwen4ExpForCausalLM` y el envoltorio
+  `Qwen4ExpForConditionalGeneration`) corre en CPU con un config chico y da lo mismo que
+  `Qwen4MoeForCausalLM` de transformers en cada capa, en el estado final y en los logits
+  (diferencia relativa ~10⁻⁶, `tests/idiotsavant/test_q4_vllm_vs_hf.py`). Los kernels
+  (HC, GDN, MoE, QSA) van sustituidos por torch: lo que se comprueba es el armado del
+  modelo, la carga de pesos y el recorrido de capas, no los kernels. El indexer de la
+  QSA no se ejercita.
+- **Nombres de pesos**: el `load_weights` del fork consume todos los nombres de texto del
+  índice real sin renombres nuevos. Para cargar el checkpoint tal cual falta registrar
+  `model_type: qwen4_moe` y `Qwen4MoeForConditionalGeneration` (el fork solo conoce
+  `qwen4_exp` y `Qwen4Exp*`), o usar un `config.json` propio.
+- **Taps**: implementados en `vllm/models/qwen4_exp/nvidia/model.py` con la interfaz
+  EAGLE3 (marca `[PN179]`). El id `i` es la salida de la capa `i − 1`; probado también en
+  la frontera de la PLE. Los 8 candidatos están detrás de la clave `tap_hc` del
+  `config.json` del borrador (por defecto `media`); cada uno coincide con la misma
+  cantidad calculada con transformers (`tests/idiotsavant/test_q4_taps.py`).
+- §12.3 decía que capturar el tap cuesta un `combine` por capa. No: la capa siguiente ya
+  materializa ese residuo. Solo `mezclador` cuesta una pasada del mezclador por tap.
+- Sin cubrir: el camino con `torch.compile` y grafos CUDA con la tupla de retorno, la
+  integración con el runner, el paralelismo de pipeline, la variante AMD y el plugin del
+  loop (recorre las capas por su cuenta y hoy no entrega taps: plan 5.1f).
+- **`lm_head`**: en el servido el fork lo pasa a FP8 (PN77) o a int4 (PN139, Marlin, no
+  depende de la forma). Los logits del fork no son los de transformers bit a bit por
+  construcción. El plan 4.6 pedía un "kernel propio" para el `lm_head`: no hace falta,
+  falta comprobar en la placa que el enganche lo toma con K=2048.
+- **Tokenizer** (§3): sin nada específico, el fork carga con `AutoTokenizer` y renderiza
+  con jinja. Con `--tokenizer <dir>/tokenizer-compat` funciona sin `trust_remote_code`,
+  pero no es el encoding oficial: el texto del usuario o de una tool que parezca un token
+  de control se tokeniza como token de control. Servir el oficial sin
+  `trust_remote_code` pide portar `encoding_qwen4.py` como renderer del fork (patrón de
+  `vllm/renderers/inkling.py`) y mirar antes su licencia.
+- Hay un import circular previo entre `nvidia/qsa.py` y `nvidia/model.py`: importar
+  `qsa` primero falla.
+
+### 15.2 Kernels de la HC (§3.1, §11.2; plan 4.1)
+
+Escritos `sk40_hc_norma` (lectura con 9 filas de expertos pendientes), `sk40b_hc_norma_at`
+(una fila pendiente: atención o GDN), `sk41_hc_compuerta` y `sk42_had_q8`, con sus
+emulaciones y tests. Compilan, sin derrame, y pasan el auditor con `--estricto`.
+
+| Entrada | PTX arit / cvt | SASS arit / cvt | Registros | Bloques por SM |
+| --- | --- | --- | --- | --- |
+| `sk40_hc_norma` | 388 / 244 | 540 / 56 | 62 | 4 |
+| `sk40b_hc_norma_at` | 316 / 180 | 404 / 56 | 60 | 4 |
+| `sk41_hc_compuerta` | 337 / 69 | 357 / 25 | 40 | 12 |
+| `sk42_had_q8` | 2 / 1 | 2 / 1 | 48 | 5 |
+
+- **sk40, sk40b y sk41 llevan punto flotante de verdad**, declarado en los contratos: la
+  norma es una raíz inversa de una suma de cuadrados y las compuertas piden una
+  exponencial. Para que la prueba en la placa pueda exigir igualdad de bits y no una
+  tolerancia, todas las operaciones son IEEE con redondeo al más cercano, y la
+  exponencial, el recíproco y la raíz inversa son propias (sin `MUFU` ni llamadas). El
+  `mma` flotante no se usa porque su orden de acumulación no está especificado.
+- **sk42 es entero** salvo la escala por fila (1 conversión, 2 multiplicaciones): FWHT
+  exacta en punto fijo y redondeo sin dividir.
+- Los fuentes, compilados con `g++` y un simulador de bloque, dan los mismos bits que las
+  emulaciones (comprobación del agente, fuera del repo). No comprueba el PTX ni el SASS.
+- Error de la cadena de tres lecturas contra `Qwen4MoeTextGatedResidual` de transformers:
+  2·10⁻⁴ a 5·10⁻⁴ por fila, que son los redondeos a fp16 del residuo.
+- §11.2 decía "un lanzamiento por lectura". **No siempre**: en la capa de la PLE el
+  modelo materializa la escritura pendiente, suma la PLE y recién ahí norma
+  (`nvidia/model.py:290`). Ese sitio pide dos lanzamientos o un kernel de solo escritura.
+- La GEMM `down` + `inject` saca 272 columnas, no 260: el fork rellena a múltiplo de 16.
+- La compuerta del experto compartido (§11.3, "por verificar") es un noveno término con
+  peso `sigmoid(gate)`: así lo hacen `sk40_hc_norma` y la ranura 8 de `sk43_router`.
+- La escala estática con int8 directo (§11.2) no está hecha: `sk41` escribe fp16.
+- **A decidir, convención de signos de la rotación.** §7 y `verificar_rotacion.py` ponen
+  los signos después de la transformada (`R = H·diag(s)`, el kernel aplica `Rᵀ`). Los
+  kernels del fork (`rot_qk.py`, `sk_fwht.cu`) y `sk42` los ponen antes: calculan
+  `H(s∘x)`. Las dos sirven si el horneado de pesos usa la misma; hay que fijar una antes
+  de cuantizar.
+- Sin medir: tiempos, el residuo en fp16 (sk40 no satura: es el riesgo de G0b) y FTZ
+  (un intermedio fp32 subnormal va a 0 en la placa).

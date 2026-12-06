@@ -173,7 +173,8 @@ Reglas (ANALISIS §11.1), sin excepciones:
 - [ ] **4.4 GDN**: kernels propios para 16 cabezas K y 32 V (no se tocan los del 27B),
   ya con `pn122_cinta` y la parte de norma + Hadamard de SK-25 dentro; PN155.
 - [ ] **4.5 Indexer int8** (clave comprimida), solo si 1.3 dio solapamiento suficiente.
-- [ ] **4.6 lm_head int4** (PN139): kernel propio para N=248320, K=2048.
+- [ ] **4.6 lm_head int4** (PN139): es Marlin y no depende de la forma; comprobar que el
+  enganche toma el `lm_head` de `qwen4_exp` con N=248320, K=2048 (ANALISIS §15.1).
 - [ ] **4.7 Loop**: entrada y mezcladores como un kernel cada uno; portarlos a
   `vllm/idiotsavant/` (mirar antes la licencia del plugin).
 - [ ] **4.8 Grafo CUDA** completo para el decode uniforme con loop.
@@ -304,9 +305,13 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
   contra la que se prueba el PTX en la placa).
 - [ ] `borrador_ref.py` (5.1a): el borrador DFlash2 en torch puro, probado contra las
   formas del checkpoint de ejemplo. Con el embedding y el lm_head del target corre en CPU.
-- [ ] Interfaz de taps en `vllm/models/qwen4_exp/` (5.1e) con los candidatos de tap detrás
-  de una opción, probada sobre el config chico. Cuál es el correcto lo decide G4 en la
-  placa.
+- [x] Interfaz de taps en `vllm/models/qwen4_exp/` (5.1e) con los candidatos de tap detrás
+  de la clave `tap_hc` del config del borrador, probada sobre el config chico contra
+  transformers. Cuál es el correcto lo decide G4 en la placa.
+- [x] Modelo del fork contra transformers en CPU, con los kernels sustituidos por torch
+  (`test_q4_vllm_vs_hf.py`): carga de pesos y recorrido de capas.
+- [x] Kernels de la HC (`sk40`, `sk40b`, `sk41`, `sk42`): fuente, emulación y tests. En
+  la placa: `test_sk40.py`, `test_sk41.py`, `test_sk42.py` y los tiempos.
 - [ ] Revisar qué claves del `config.json` del ejemplo (formato SGLang) lee
   `qwen3_dflash2` y cuáles le faltan (5.2).
 - [ ] Fuentes `.cu` de los kernels nuevos: acá se compilan a PTX, se auditan y se miran

@@ -12,8 +12,8 @@ Que garantiza
 * ptxas no derrama registros.
 
 Unica diferencia admitida entre kernel y emulacion: FTZ (el kernel lleva a cero un
-intermedio fp32 subnormal). Estos datos no producen ninguno; si aparece una diferencia
-el test falla y dice cuantos elementos y por cuanto.
+intermedio fp32 subnormal). Con estos datos no se espera ninguno; si aparece una
+diferencia el test falla y dice cuantos elementos y por cuanto.
 
 ESTADO: este test NO se corrio. Se escribio en una sesion sin GPU. Ahi se comprobo que
 los fuentes compilan, ensamblan y pasan ``ptx_sin_fp.py --estricto``, y que la emulacion
