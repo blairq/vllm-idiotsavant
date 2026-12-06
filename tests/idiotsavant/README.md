@@ -9,6 +9,8 @@ No levantan vLLM: arman una capa sintética con las formas del modelo (`atencion
 | Archivo | Qué prueba | Cambio que valida |
 |---|---|---|
 | `tools/idiotsavant/ptx_recursos.py` | registros, derrame, shared y bloques por SM de cada kernel PTX (sin GPU) | todos |
+| `tools/idiotsavant/ptx_sin_fp.py` | instrucciones de punto flotante de cada entrada en el PTX, contra el contrato `// PTX-FP` del fuente (sin GPU) | todos |
+| `test_ptx_sin_fp.py` | el auditor ve las flotantes predicadas, en asm en línea y en funciones llamadas (sin GPU ni nvcc) | `ptx_sin_fp.py` |
 | `test_sk30.py` | variantes de SK-30 bit a bit iguales, error contra fp32, tiempos | `SK30_VCG`, `SK30_PING`, `SK30_PHL`, `SK30_NQ`, unroll 1 |
 | `test_decuant.py` | `sk18h_decuant_tile` bit a bit igual al kernel viejo, GB/s | `DECUANT_TT` |
 | `test_marlin_s16.py` | exactitud del GEMM W4A8 y GB/s del peso por forma y M | `MARLIN_L2_HINT`, `MARLIN_SHARED_JUSTA` |

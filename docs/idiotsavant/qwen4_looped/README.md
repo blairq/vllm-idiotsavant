@@ -10,5 +10,8 @@ KV int8, kernels PTX) a `sliderforthewin/Looped-Qwen4-35B-A3B` y servirlo con es
 - `tools/idiotsavant/qwen4_looped/verificar_rotacion.py`: chequeo en CPU de que la
   rotación va en la entrada de la subcapa y no en el residuo.
 
+- `tools/idiotsavant/ptx_sin_fp.py`: audita el PTX de cada kernel y falla si hay punto
+  flotante fuera de lo que el fuente declara.
+
 Estado: análisis y plan. Todavía no hay código de modelo ni kernels nuevos, y nada se
 midió en GPU.

@@ -28,8 +28,11 @@ o *por medir*. Nada de este documento se corrió en GPU.
   `vllm/models/qwen4_exp/`, reusa las capas GDN/atención/MoE de Qwen3-Next (donde ya están
   los ganchos PN/SK), y el MoE con Marlin ya acepta activaciones int8.
 - **Lo que falta** para sm86: KV int8 en QSA (hoy es BF16 obligatorio), kernel de atención
-  dispersa entera, HC fundida, PLE en la segunda placa, generalizar formas de los kernels
+  dispersa entera, HC fundida, PLE en la segunda placa, kernels propios para las formas de
   GDN/SK-30, y el pipeline de cuantización con Hessianas por experto.
+- **Kernels**: especializados para las formas de Qwen4, sin condicionales, y con el PTX
+  auditado para comprobar que no quedó punto flotante donde el diseño es entero (§11.1).
+  El auditor ya está: `tools/idiotsavant/ptx_sin_fp.py`.
 - **Tres incógnitas deciden el diseño** y se miden primero (fase 0 y 1 del plan): el factor
   de cresta de las entradas de subcapa (¿hace falta rotar?), si el residuo entra en fp16, y
   si la ganancia del loop (0,0075 nats) sobrevive a W4A8.
@@ -172,7 +175,7 @@ sensibles.
 | Norma que escribe int8 (SK-26) | Reemplazo | Lo hace el kernel de lectura de la HC |
 | KV `int8_per_token_head` + atención entera (SK-18/30) | Formato sí, kernel nuevo | La QSA lee una lista de índices, no todas las páginas |
 | FWHT entera de q/k (PN126) | Sí | dim 256 |
-| lm_head int4 W4A8 (PN139) | Sí | Generalizar a N=248320, K=2048 |
+| lm_head int4 W4A8 (PN139) | Sí | Kernel propio para N=248320, K=2048 |
 | All-reduce int8 P2P (SK-24) | Solo con TP=2 | Con TP=1 no hay all-reduce |
 | Árbol de borradores (DFlash2 / MTP) | Sí, con costo | En MoE cada fila suma expertos distintos (§8.2) |
 | Offload de KV a L2/L3 | No por ahora | La QSA no tiene connector |
@@ -322,7 +325,7 @@ Entra con margen. Con 128 muestras en vez de 256 los estados bajan a la mitad.
 | Bytes por placa (T=3, HC BF16) | 3,81 GB | ~2,5 GB (la HC replicada no se divide) |
 | PLE | Placa 1 entera; hace falta el gather entre placas | Partida por vocabulario, 9,5 GiB por placa; ya soportado |
 | Memoria por placa | 18,5 / 20 GiB | ~19,9 GiB cada una; la KV queda partida en dos |
-| Kernels GDN (`H ≤ 8`) | Hay que generalizar a 16 | Entra tal cual (8 por placa) |
+| Kernels GDN (los del 27B son `H ≤ 8`) | Kernel propio para 16 K / 32 V | Kernel propio para 8 K / 16 V |
 | SK-30 (Q por KV) | 8 | 8 |
 
 TP=1 primero: es lo que el plugin soporta, no tiene all-reduce y deja la KV junta. TP=2
@@ -330,6 +333,9 @@ queda como fase posterior, a decidir con mediciones: gana en bytes por placa y p
 all-reduce por paso.
 
 ## 11. Kernels: qué fundir y pasar a PTX
+
+Las reglas de cómo se escriben están en 11.1: especializados, sin condicionales y con el
+PTX auditado para comprobar que no hay punto flotante donde no debe.
 
 Conteo de lanzamientos de decode por subcapa, **leído del código de este árbol, no
 perfilado** (el perfil real sale de la fase 3). "Hoy" es el camino de upstream para Qwen4
@@ -367,7 +373,53 @@ Dos restricciones mandan en qué se puede fundir:
   Upstream ya lo usa en `cooperative_topk`; con el cargador PTX del fork y dentro de un
   grafo CUDA está *por probar*.
 
-### 11.1 HC (prioridad 1)
+### 11.1 Reglas de los kernels
+
+Valen para todo kernel nuevo de Qwen4 y mandan sobre cualquier otra consideración de este
+documento.
+
+**Un kernel, una forma, un fuente.** Nada de kernels generales:
+
+- Las dimensiones son literales del modelo (2048, 8192, 256 expertos, 16/32 cabezas, 512),
+  no parámetros ni `-D`. Los bucles tienen cotas constantes.
+- Sin `#if` de variantes y sin condicionales adentro. Lo que dependa de la forma o del
+  modo se decide **en el lanzador**, que elige otro kernel. Lo que dependa de datos se
+  resuelve con aritmética (máscaras, `min`/`max`), no con ramas.
+- Si Qwen4 necesita lo que hoy hace un kernel del 27B con otra forma, se **reescribe** un
+  kernel propio. No se toca ni se parametriza el del 27B.
+
+**El PTX es el artefacto, y se audita.** Los kernels se compilan a PTX antes de cargarlos
+justamente para poder comprobar qué instrucciones quedaron. El compilador mete punto
+flotante donde el fuente parece entero (una división, un cast, una constante, un helper de
+`cuda_fp16.h`), y una sola de esas rompe el diseño entero sin dar ningún error. Mirar el
+fuente no alcanza: hay que mirar el PTX.
+
+- Cada kernel declara en su fuente cuántas instrucciones flotantes admite:
+  `// PTX-FP sk31_qsa_decode: 0` para un kernel entero, o un máximo por clase para uno de
+  frontera (`aritmetica=24 conversion=16`).
+- `tools/idiotsavant/ptx_sin_fp.py` compila igual que `ptx_lab`, cuenta en el PTX las
+  instrucciones con tipo flotante de cada entrada (aritmética, `cvt`, comparaciones, `mma`
+  con f16/f32, movimientos, y aparte las de f64) y falla si una entrada supera su
+  contrato. Con `--detalle` dice de qué línea del fuente salió cada una. No necesita GPU.
+- Un kernel nuevo sin contrato no entra (`--estricto`).
+- Esto va **antes** de medir bit a bit o velocidad: es la primera condición de G3.
+
+Estado de los kernels del 27B, medido con ese script (nvcc 13.0.88, mismos flags que
+`ptx_lab`, defines por defecto salvo donde se indica):
+
+| Resultado | Entradas |
+| --- | --- |
+| 0 instrucciones flotantes | `sk18h_batch2`, `sk18h_decuant`, `sk18h_decuant_tile`, `sk18h_escribir2`, `sk18h_prep2`, `sk18h_union4`, las 6 de `sk18i_*`, `lab_mma_s8`, `lab_mma_s4` |
+| Solo f64, a propósito (recíproco en double documentado en el fuente) | `sk18h_salida`: 26 |
+| `mma` entera y softmax en fp32 (así lo documenta su cabecera) | `sk30_decode` con `-DNQ=2 -DPV8=1 -DPHL=1 -DVCG=1 -DPING=0`: 0 `mma` flotantes, 346 aritméticas |
+| El mismo fuente sin los defines de producción | `sk30_decode`: 32 `mma` en f16 |
+| Con punto flotante (normas, SiLU, estado GDN, cuantización) | `sk23`, `sk25`, `sk26`, `gdn_arbol`, `pn122_cinta`, `arbol_conv`, `sk24_ar_i8` |
+
+La cuarta fila es el argumento contra los `#if`: el mismo archivo da un kernel con `mma`
+entera o flotante según cómo se lo compile. Con un fuente por kernel, lo auditado es lo
+que corre.
+
+### 11.2 HC (prioridad 1)
 
 Es el grupo más grande: 80 lecturas por paso en T=1 y 144 en T=3, a 5–6 lanzamientos cada
 una son 400–860 lanzamientos, además de un tercio de los bytes.
@@ -382,7 +434,7 @@ una son 400–860 lanzamientos, además de un tercio de los bytes.
 4. Solo con rotación de entrada o escala dinámica: `sk42_had_q8` (FWHT de 2048 + máximo +
    int8; es SK-26 sin la norma).
 
-### 11.2 MoE (prioridad 2)
+### 11.3 MoE (prioridad 2)
 
 1. `sk43_router` (PTX): GEMV 256 × 2048 con acumulador fp32 (`kernels/router_softmax.py`
    ya documenta que el top-k en bf16 no es determinista), softmax, top-8, compuerta del
@@ -395,7 +447,7 @@ una son 400–860 lanzamientos, además de un tercio de los bytes.
    (`maybe_fuse_shared_experts`; cómo entra su compuerta está *por verificar*). La suma la
    hace `sk40_hc_norma` de la subcapa siguiente.
 
-### 11.3 QSA (prioridad 3, obligatorio para la KV int8)
+### 11.4 QSA (prioridad 3, obligatorio para la KV int8)
 
 1. Marlin `qkv_proj` con `index_qk_proj` empaquetado, como PN155 hace con `a/b`.
 2. `sk18h_escribir2` + `prep2` fundidos (ya recomendado en `informe_kernels_sm86.md`):
@@ -408,29 +460,23 @@ una son 400–860 lanzamientos, además de un tercio de los bytes.
    Son ~1 MB de K y ~1 MB de V por fila en int8: un lanzamiento en vez de split-K + merge.
 6. `sk25` modo 1 → Marlin `o_proj`.
 
-### 11.4 GDN (prioridad 4)
+### 11.5 GDN (prioridad 4)
 
-Ya es PTX. Falta generalizar formas (16 cabezas K, 32 V) y aplicar las dos fusiones que el
-informe ya anotó: `pn122_cinta` dentro de `gdn_arbol`, y la norma con compuerta + Hadamard
-por cabeza de SK-25 dentro de `gdn_arbol`.
+Los del 27B son para 8 cabezas K y 24 V por placa. Para Qwen4 se escriben kernels propios
+(16 K, 32 V, TP=1), ya con las dos fusiones que el informe anotó: `pn122_cinta` dentro de
+`gdn_arbol`, y la norma con compuerta + Hadamard por cabeza de SK-25 dentro de `gdn_arbol`.
 
-### 11.5 Loop (prioridad 5)
+### 11.6 Loop (prioridad 5)
 
 El plugin hace decenas de ops de torch por paso (2 entradas y 8 mezcladores en T=3, en
 fp32). Meta: un kernel por entrada y uno por mezclador (bajo rango 8192 → 128 → 8192, pesos
 en fp16). El mezclador se puede fundir con `sk40_hc_norma` de la capa donde entra.
 
-### 11.6 Qué no conviene pasar a PTX
+### 11.7 Qué no conviene pasar a PTX
 
 - Prefill (m ≥ 512): decuantizar y usar Triton/FlashInfer, como en el 27B.
 - PLE (una sola capa), visión y MTP: upstream.
 - `cooperative_topk` y `qsa_pre_indexer`: ya están fundidos.
-
-### 11.7 Fuentes compartidas con el 27B
-
-Los `.cu` de SK-18/23/25/30 y GDN se parametrizan con `-D` (dim de cabeza, Q por KV,
-cabezas K/V, bloque) en vez de copiarse: los dos modelos comparten dim 256, cabezas GDN de
-128 y bloque 512.
 
 ## 12. Correcciones a lo que dije en el chat
 
@@ -444,6 +490,9 @@ cabezas K/V, bloque) en vez de copiarse: los dos modelos comparten dim 256, cabe
    de QSA y sus cachés de indexer hay que construirlas.
 5. Dije que con TP=2 la PLE no entraba por estar replicada. **Se reparte por vocabulario**
    (`PLEVocabParallelEmbedding`): con TP=2 son 9,5 GiB por placa.
+6. Propuse generalizar los kernels del 27B y compartir fuentes por `-D`. **Descartado**:
+   kernels especializados, un fuente por forma, sin condicionales, y el PTX auditado
+   (§11.1).
 
 ## 13. Riesgos
 

@@ -44,7 +44,7 @@ Fase 7  publicar                           ┘
 | **G1** | NLL y KL en T=1, 2, 3 con W4A8 simulado | KL(T=1) ≤ 0,03 para seguir. Loop: si retiene ≥ 50 % de la ganancia BF16 se sirve con loop y se elige T; si no, T=1 y se evalúa reentrenar el adaptador |
 | **G-HC** | KL extra al cuantizar la HC | ≤ 0,003 nats: se cuantiza. Si no, queda en BF16 |
 | **G2** | Servido contra simulación | KL servida dentro de +10 % de la simulada y mismo texto greedy en la batería |
-| **G3** | Cada kernel nuevo contra su emulación entera | Bit a bit igual; recién después se mide velocidad |
+| **G3** | Cada kernel nuevo, en este orden: contrato `PTX-FP` (`ptx_sin_fp.py`), registros y derrame (`ptx_recursos.py`), emulación entera | Sin punto flotante fuera del contrato, sin derrame y bit a bit igual; recién después se mide velocidad |
 
 ## Fase 0 — Referencia y mediciones
 
@@ -124,8 +124,19 @@ cuantizar, HC en BF16, kernels Triton de upstream.
 ## Fase 4 — Kernels int8 sm86
 
 Orden según ANALISIS §11 (lanzamientos y bytes por paso); se confirma con el perfil de
-3.7. Cada kernel con su test en `tests/idiotsavant/` contra la emulación entera, como
-`test_sk30.py`, y las fuentes compartidas con el 27B por `-D`.
+3.7.
+
+Reglas (ANALISIS §11.1), sin excepciones:
+
+- **Un kernel, una forma, un fuente.** Dimensiones literales de Qwen4, sin `-D`, sin `#if`
+  de variantes y sin condicionales adentro. Se reescribe; no se generaliza ni se toca el
+  kernel del 27B. Lo que cambia con el modo lo decide el lanzador eligiendo otro kernel.
+- **El PTX se audita antes que nada.** Cada fuente lleva su contrato `// PTX-FP nombre: 0`
+  (o el máximo por clase si es de frontera) y `ptx_sin_fp.py --estricto` tiene que pasar.
+  Si aparece una instrucción flotante que no estaba pactada, se arregla el fuente
+  (`--detalle` dice la línea) antes de medir nada.
+- Después: `ptx_recursos.py` (registros, derrame 0), test bit a bit contra la emulación
+  entera en `tests/idiotsavant/`, y recién ahí la velocidad.
 
 - [ ] **4.1 HC** (400–860 lanzamientos por paso hoy): `sk40_hc_norma`, `sk41_hc_compuerta`
   y, si hay rotación o escala dinámica, `sk42_had_q8`. Si G-HC pasó: `down`/`up` en
@@ -137,10 +148,10 @@ Orden según ANALISIS §11 (lanzamientos y bytes por paso); se confirma con el p
   `sk18h_escribir2` + `prep2` fundidos (dim 256); `sk31_qsa_decode` (lista de ≤ 2051
   índices, 8 Q por KV); prefill decuantizando las páginas que toca; levantar la
   restricción de KV en `qsa.py`; subir `FORMATO` en `kv_formato.py`. Una KV por pasada.
-- [ ] **4.4 GDN**: `gdn_arbol` y `pn122_cinta` con 16 cabezas K y 32 V; PN155; fundir
-  `pn122_cinta` y la parte de norma + Hadamard de SK-25 dentro de `gdn_arbol`.
+- [ ] **4.4 GDN**: kernels propios para 16 cabezas K y 32 V (no se tocan los del 27B),
+  ya con `pn122_cinta` y la parte de norma + Hadamard de SK-25 dentro; PN155.
 - [ ] **4.5 Indexer int8** (clave comprimida), solo si 1.3 dio solapamiento suficiente.
-- [ ] **4.6 lm_head int4** (PN139) con N=248320, K=2048.
+- [ ] **4.6 lm_head int4** (PN139): kernel propio para N=248320, K=2048.
 - [ ] **4.7 Loop**: entrada y mezcladores como un kernel cada uno; portarlos a
   `vllm/idiotsavant/` (mirar antes la licencia del plugin).
 - [ ] **4.8 Grafo CUDA** completo para el decode uniforme con loop.
@@ -165,6 +176,22 @@ HC replicada (cuantizarla pasa a ser casi obligatorio).
 Repo en HF con `reproducir/`, ficha con las mediciones, imagen del fork, entradas en
 `docs/idiotsavant/INVENTARIO.md`, `CAMBIOS_SM86.md` y `variables.tsv`.
 
+## Sin GPU: lo que se puede programar ya
+
+Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la placa:
+
+- [x] Auditor de PTX y su test: `tools/idiotsavant/ptx_sin_fp.py`,
+  `tests/idiotsavant/test_ptx_sin_fp.py`.
+- [ ] Referencia torch capa por capa con loop (0.2), verificada contra el modelo de
+  transformers y los módulos del plugin en un config chico con pesos al azar.
+- [ ] `medir_cresta.py` (0.4) y conteo de ruteo (0.5), probados sobre ese config chico.
+- [ ] Simulador W4A8 (1.1): cuantización simulada, GPTQ con Hessianas por experto,
+  rotaciones horneadas con chequeo de exactitud, empaquetado del checkpoint.
+- [ ] Emulación entera de cada kernel nuevo (la especificación bit a bit contra la que
+  se prueba el PTX en la placa).
+- [ ] Fuentes `.cu` de los kernels nuevos: acá se compilan a PTX, se auditan y se miran
+  registros y derrame con `ptxas`. Correrlos y medirlos, solo en la placa.
+
 ## Primer día en la PC
 
 Bajar la rama y correr el chequeo de la rotación (CPU, segundos):
@@ -179,6 +206,12 @@ git checkout claude/qwen4-looped-sm86
 
 ```bash
 uv run --no-project --with numpy python tools/idiotsavant/qwen4_looped/verificar_rotacion.py
+```
+
+Auditoría del PTX de los kernels actuales (dentro de la imagen del fork, sin GPU):
+
+```bash
+python3 tools/idiotsavant/ptx_sin_fp.py
 ```
 
 Descargas (cambiar `/datos` por la ruta de trabajo). BF16 sin los 10 archivos que son solo
