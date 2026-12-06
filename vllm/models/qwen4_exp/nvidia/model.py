@@ -169,9 +169,30 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             raise NotImplementedError(
                 "Qwen4Exp HC does not support sequence-parallel MoE"
             )
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
         config = vllm_config.model_config.hf_text_config
+        # [PLAN 4.2 qwen4] Con VLLM_Q4_ROUTER_SK=1 y la forma del kernel: router
+        # SK-43bf y el compartido como experto 256 (vllm/idiotsavant/moe_q4.py).
+        from vllm.idiotsavant import moe_q4
+
+        q4_moe = moe_q4.pedido() and moe_q4.aplica(vllm_config, config)
+        if q4_moe:
+            nn.Module.__init__(self)
+            moe_q4.construir(self, vllm_config, prefix)
+        else:
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.q4_moe = q4_moe
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        already_sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        if self.q4_moe:
+            from vllm.idiotsavant import moe_q4
+
+            return moe_q4.adelante(self, hidden_states)
+        return super().forward(hidden_states, already_sequence_parallel)
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
