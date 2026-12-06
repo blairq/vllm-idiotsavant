@@ -110,6 +110,25 @@ def test_rechaza(cambio, motivo):
         a8_q4.validar(rc, 2)
 
 
+def test_valida_bajo_el_dispositivo_por_defecto_de_la_carga():
+    """vLLM arma el modelo con un dispositivo por defecto (cuda): validar y los signos
+    no pueden depender de el. El 06-12 torch.randint sin device fue a cuda con un
+    generador de CPU y la carga murio en los dos rangos. Con meta, cualquier fabrica
+    sin device explicito da tensores sin datos y .numpy() falla aca, sin placa."""
+    import sys
+
+    raiz = pathlib.Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(raiz / "tools" / "idiotsavant" / "qwen4_looped"))
+    import cuant
+
+    plano = a8_q4.validar(_rc(), 2)
+    with torch.device("meta"):
+        bajo = a8_q4.validar(_rc(), 2)
+        sg = a8_q4.signos_semilla(4096, 20260924)
+    assert all(np.array_equal(plano.signos[k], bajo.signos[k]) for k in plano.signos)
+    assert np.array_equal(sg, cuant.signos(4096, 20260924).numpy().astype(np.int32))
+
+
 def test_rechaza_tp_servido():
     with pytest.raises(ValueError, match="TP"):
         a8_q4.validar(_rc(), 1)

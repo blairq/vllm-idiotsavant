@@ -127,8 +127,9 @@ def es_entrada_q4(hf_config) -> bool:
 
 def signos_semilla(n: int, semilla: int) -> np.ndarray:
     """Los de cuant.signos (tools/idiotsavant/qwen4_looped/cuant.py)."""
-    g = torch.Generator().manual_seed(int(semilla))
-    return (torch.randint(0, 2, (n,), generator=g) * 2 - 1).numpy().astype(np.int32)
+    g = torch.Generator(device="cpu").manual_seed(int(semilla))
+    s = torch.randint(0, 2, (n,), generator=g, device="cpu")  # vLLM carga en cuda
+    return (s * 2 - 1).numpy().astype(np.int32)
 
 
 def signos_de_hex(texto: str, n: int) -> np.ndarray:
