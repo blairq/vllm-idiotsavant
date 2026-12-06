@@ -52,48 +52,9 @@ Detalle y números en `PRUEBAS_GPU.md` (Resultados) y en ESTADO ("Cómo vamos").
 
 ## Cómo se prueba (vale para todas las fases)
 
-Una sola forma de probar el modelo servido, con dos herramientas:
-
-- `tools/idiotsavant/qwen4_looped/servir_q4.sh MODO` levanta vLLM (`base`, `mtpN`,
-  `dflash`): TP=2, un pedido por vez, tabla PLE en RAM, 131.072 tokens de contexto.
-- `tools/idiotsavant/qwen4_looped/pruebas_q4.py MODO` lo levanta con ese guion, espera
-  a que responda y corre la batería; al terminar lo baja (`--dejar-arriba` lo deja,
-  `--ya-arriba` usa uno que ya está).
-
-El avance lo muestra `panel_q4.py`, común a todos los scripts de prueba: en una
-terminal, una sola línea que se reescribe (tiempo total, fase, tiempo en la fase contra su
-tope, lo último que pasó); fuera de una terminal, solo los resultados. Siempre deja la
-tabla entera en un registro (`datos/t/avance_MODO.log`, `datos/t/capas/avance.log`) y
-publica la línea en `datos/t/estado_q4.json`, que lee la extensión `avance-q4` del CLI
-(línea de estado y el panel `/avance`). Se corre solo, sin `timeout` ni tuberías:
-
-    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py base
-
-Tiempos:
-
-- **Arranque: tope de 5 min.** El script mira `/health`; si vLLM muere al cargar,
-  muestra el final del registro; si no respondió en 5 min, lo da por colgado, lo baja y
-  avisa. El registro queda en `datos/t/servidor_MODO.log`.
-- **Batería: tope de 30 s, contados desde que vLLM respondió.** Lo que no entra se
-  corta (el pedido en curso se mide con lo que llegó).
-
-La batería, en ese orden: coherencia (3 preguntas con respuesta conocida), velocidad
-(prompt de ~1.500 tokens, prosa y código: pp y tg del stream), consistencia (relee 300
-tokens de la prosa con prefill y cuenta los que no son el argmax por más de 0,5 nats:
-sin especular da ~2 de 100; un decode o una verificación rotos dan varias veces más) y,
-si hay especulación, aceptación por posición. Cada corrida suma una fila a
-`datos/t/pruebas.tsv`; los números que van a PRUEBAS_GPU salen de ahí.
-
-Cachés: torch.compile y los grafos de vLLM (`~/.cache/vllm`), los kernels Triton
-(`~/.triton/cache`) y el JIT de FlashInfer (`~/.cache/flashinfer`) quedan en el disco
-entre arranques; el guion los fija. Con la misma config y el mismo código, el segundo
-arranque no recompila; si el código cambió, el registro dice "Source code has changed"
-y recompila una vez (~20 s). Cambiar un archivo que entra en el grafo compilado (modelo,
-capas) invalida solo esa compilación. Si un día se sirve en contenedor, se montan esos
-mismos directorios.
-
-Reglas: una corrida por cambio; no encadenar arranques sin avisar; los kernels se
-prueban aparte, con un test corto en la GPU. Nada de suites grandes.
+Hay una sola forma, escrita en **`COMO_PROBAR.md`**: los scripts `pruebas_q4.py MODO
+--fondo` y `capas_q4.py todo --fondo`, seguidos con `/avance`. Nada de comandos a mano.
+Una prueba nueva se agrega primero como script con `panel_q4.py` y se anota allá.
 
 ## Máquina
 

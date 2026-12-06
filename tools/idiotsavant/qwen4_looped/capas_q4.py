@@ -13,6 +13,7 @@ kernels = vllm contra w4_32. Si los kernels quedan cerca del piso, la cuenta ser
 es tan precisa como torch en bf16; si quedan muy arriba, algo pierde precision.
 
     python capas_q4.py todo       # los pasos que falten, con el panel de avance
+    python capas_q4.py todo --fondo   # lo mismo, desprendido: se sigue con /avance
     python capas_q4.py limpiar    # borra los estados (~30 GB)
 
 ``todo`` corre cada paso (captura en vLLM, las tres referencias, comparar) con el panel
@@ -370,8 +371,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("que", choices=["todo", "ref", "vllm", "comparar", "limpiar"])
     ap.add_argument("nombre", nargs="?", choices=list(REFS))
+    ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
     a = ap.parse_args()
     if a.que == "todo":
+        from panel_q4 import al_fondo
+
+        al_fondo(TRABAJO / "avance.log")
         todo()
     elif a.que == "ref":
         if not a.nombre:

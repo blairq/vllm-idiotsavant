@@ -28,7 +28,7 @@ import subprocess
 import time
 import urllib.request
 
-from panel_q4 import Panel, bajar, mmss, plano, ultima_linea
+from panel_q4 import Panel, al_fondo, bajar, mmss, plano, ultima_linea
 
 FIN_RAZONAMIENTO = 248069
 FIN = [248044, 248046]
@@ -374,10 +374,12 @@ def main() -> None:
     ap.add_argument("--carga", type=float, default=300, help="tope para levantar (s)")
     ap.add_argument("--segundos", type=float, default=30, help="tope de la bateria (s)")
     ap.add_argument("--max-tokens", type=int, default=1200)
+    ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
     a = ap.parse_args()
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
     (datos / "t").mkdir(exist_ok=True)
+    al_fondo(datos / "t" / f"avance_{a.modo}.log")
     panel = Panel(a.modo, datos / "t" / f"avance_{a.modo}.log")
     panel.etapa("cargando el tokenizer", None)
     from transformers import AutoTokenizer

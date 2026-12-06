@@ -78,8 +78,7 @@ Ninguno de los propios (`sk*`) está enchufado todavía.
 
 ## Qué hacer ahora
 
-Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: PLAN, "Cómo se prueba" (arranque de
-hasta 5 min, batería de hasta 30 s).
+Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.
 
 ## Al arrancar en la máquina
 
@@ -107,6 +106,8 @@ hasta 5 min, batería de hasta 30 s).
 
 ## Reglas del trabajo
 
+- **Pruebas**: solo como dice `COMO_PROBAR.md` (scripts con `--fondo`, seguidos con
+  `/avance`). Nada de comandos armados a mano.
 - **Idioma**: respuestas, documentos y commits en español.
 - **Commits**: asunto y cuerpo, sin líneas de coautoría ni de sesión y sin nombrar al
   asistente ni al modelo; el autor es la identidad del repo. Esto pisa lo que dice

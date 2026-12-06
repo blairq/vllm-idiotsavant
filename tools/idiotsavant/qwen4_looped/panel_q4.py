@@ -20,20 +20,32 @@ import threading
 import json
 import time
 
-# Lo lee la extension del CLI (`avance-q4`): la linea de estado y el registro actual.
-ESTADO = pathlib.Path(__file__).resolve().parents[3] / "datos" / "t" / "estado_q4.json"
+# Lo lee la extension del CLI (`avance-q4`): un archivo por prueba, con su linea de
+# estado y sus ultimos resultados; el panel muestra una pestana por archivo.
+ESTADOS = pathlib.Path(__file__).resolve().parents[4] / "datos" / "t" / "estado"
 
 
-def _publicar(linea: str, registro: str, activo: bool) -> None:
-    tmp = ESTADO.with_suffix(".tmp")
-    try:
-        tmp.write_text(json.dumps({
-            "linea": linea, "registro": registro, "activo": activo,
-            "t": time.time(), "pid": os.getpid(),
-        }))
-        os.replace(tmp, ESTADO)
-    except OSError:
-        pass
+def al_fondo(registro: pathlib.Path) -> None:
+    """Con ``--fondo`` en la linea de comandos: se relanza desprendido y sale.
+
+    La salida del proceso va a ``registro`` con ``.salida``; el avance se ve en el
+    registro y en la extension del CLI (``/avance``).
+    """
+    if "--fondo" not in sys.argv:
+        return
+    args = [x for x in sys.argv if x != "--fondo"]
+    salida = registro.with_suffix(".salida")
+    salida.parent.mkdir(parents=True, exist_ok=True)
+    with salida.open("w") as f:
+        proc = subprocess.Popen(
+            [sys.executable, *args],
+            stdout=f,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    print(f"en segundo plano: pid {proc.pid}, salida {salida}, registro {registro}")
+    sys.exit(0)
 
 
 def mmss(seg: float) -> str:
@@ -62,10 +74,13 @@ class Panel:
         self.prueba = "-"
         self.ultimo = ""
         self.resultados: list[str] = []
+        self._res: list[dict] = []
         self._ultimo_estado = 0.0
         self._lock = threading.Lock()
         self._fin = threading.Event()
         self._log = None
+        self._id = f"{modo}-{os.getpid()}"
+        self._inicio = time.time()
         if registro is not None:
             registro.parent.mkdir(parents=True, exist_ok=True)
             self._log = registro.open("a")
@@ -74,6 +89,30 @@ class Panel:
                 f"{'total':>6} | {'fase':<24} | {'en fase / tope':>14} |   detalle"
             )
         threading.Thread(target=self._latir, daemon=True).start()
+
+    def _publicar(self, linea: str, activo: bool) -> None:
+        ahora = time.time()
+        estado = {
+            "id": self._id,
+            "modo": self.modo,
+            "linea": linea,
+            "activo": activo,
+            "inicio": self._inicio,
+            "t": ahora,
+            "fase": self.fase,
+            "en_fase": ahora - self.fase_t0,
+            "tope": self.tope or 0,
+            "detalle": plano(self._detalle())[:300],
+            "registro": self._log.name if self._log else "",
+            "resultados": self._res[-60:],
+        }
+        try:
+            ESTADOS.mkdir(parents=True, exist_ok=True)
+            tmp = ESTADOS / f".{self._id}.tmp"
+            tmp.write_text(json.dumps(estado))
+            os.replace(tmp, ESTADOS / f"{self._id}.json")
+        except OSError as e:
+            print(f"no pude publicar el estado: {e}", file=sys.stderr)
 
     def _escribir(self, linea: str) -> None:
         if self._log is not None:
@@ -116,7 +155,7 @@ class Panel:
             linea = f"[{self.modo}] " + self._fila("·", self._detalle())
             if self.ultimo:
                 linea += f"  (ultimo: {plano(self.ultimo)[:80]})"
-            _publicar(linea, self._log.name if self._log else "", True)
+            self._publicar(linea, True)
             if forzar or time.time() - self._ultimo_estado >= 20:
                 self._escribir(self._fila("·", self._detalle()))
                 self._ultimo_estado = time.time()
@@ -128,6 +167,11 @@ class Panel:
             self._escribir(fila)
             self.ultimo = mensaje
             self.resultados.append(mensaje)
+            self._res.append({
+                "t": round(time.time() - self.t0),
+                "fase": self.fase,
+                "texto": plano(mensaje)[:300],
+            })
             if not self.tty:
                 print(fila, flush=True)
         self.dibujar()
@@ -138,8 +182,7 @@ class Panel:
             self.fase, self.fase_t0, self.tope = "fin", time.time(), None
             fin = self._fila("·", f"total {mmss(time.time() - self.t0)}")
             self._escribir(fin)
-            _publicar(f"[{self.modo}] terminado{fin[6:]}", self._log.name if self._log
-                      else "", False)
+            self._publicar(f"[{self.modo}] terminado{fin[6:]}", False)
             if self.tty:
                 sys.stdout.write("\r\x1b[2K")
                 print("\n".join(self.resultados), flush=True)

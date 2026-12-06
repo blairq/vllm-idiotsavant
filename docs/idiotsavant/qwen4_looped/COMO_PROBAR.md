@@ -1,0 +1,83 @@
+# Cómo se prueba el Qwen4
+
+Esta es la **única** forma de correr pruebas con la GPU o con el modelo. Vale para quien
+sea que trabaje en el proyecto, persona o asistente.
+
+## La regla
+
+1. Toda prueba con la GPU o con el modelo se corre con uno de los scripts de la tabla de
+   abajo. Nada de comandos armados a mano: ni `for`, ni `timeout`, ni `tail`, ni `sleep`,
+   ni scripts sueltos en `/tmp` o en el scratchpad.
+2. Siempre en segundo plano (`--fondo`): la prueba no bloquea la consola ni la sesión.
+3. El avance se mira con `/avance` (o en la línea de estado del CLI), no leyendo
+   registros a mano.
+4. Si hace falta una prueba que no está, primero se agrega como script en
+   `tools/idiotsavant/qwen4_looped/` que use `panel_q4.py`, se suma a la tabla de abajo y
+   recién después se corre.
+
+## Los scripts
+
+| Qué mide | Comando | Cuánto tarda |
+| --- | --- | --- |
+| El modelo servido: coherencia, pp y tg, consistencia, aceptación | `pruebas_q4.py MODO --fondo` | arranque hasta 5 min + batería hasta 30 s |
+| Capa por capa: base, W4, bf16 y vLLM | `capas_q4.py todo --fondo` | ~10 min si falta todo; salta lo hecho |
+
+`MODO` es `base`, `mtp1` … `mtp9` o `dflash`. Los dos están en
+`tools/idiotsavant/qwen4_looped/` y se corren desde la raíz del repo con
+`.venv/bin/python`:
+
+    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py mtp2 --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/capas_q4.py todo --fondo
+
+`servir_q4.sh MODO` levanta vLLM con la misma configuración que usan las pruebas (TP=2,
+un pedido por vez, tabla PLE en RAM, 131.072 tokens de contexto); sirve para usar el
+servidor a mano, no para medir. `pruebas_q4.py` acepta `--ya-arriba` (usar un servidor
+que ya está) y `--dejar-arriba` (no bajarlo al terminar).
+
+## Cómo se sigue
+
+- **`/avance`** (extensión `avance-q4` del CLI): una pestaña por prueba (teclas 1 a 9)
+  con su estado (● corriendo, ✓ terminada, ✗ falló, ? sin noticias hace más de 30 s),
+  una barra contra el tope de la fase en curso, lo que está haciendo y la tabla de
+  resultados. Debajo del prompt, la línea de estado resume las que están corriendo.
+- **En una terminal sin `--fondo`**: una sola línea que se reescribe.
+- **Archivos**: la tabla entera en `datos/t/avance_MODO.log` (`datos/t/capas/avance.log`
+  para el análisis), la salida cruda del proceso al lado con `.salida`, y el estado que
+  lee la extensión en `datos/t/estado/`.
+
+## Topes
+
+- **Arranque de vLLM: 5 min.** Si vLLM muere al cargar, la prueba termina mostrando el
+  final de su registro (`datos/t/servidor_MODO.log`); si no respondió en 5 min, lo da por
+  colgado, lo baja y avisa.
+- **Batería: 30 s, contados desde que vLLM respondió.** Lo que no entra se corta y el
+  pedido en curso se mide con lo que llegó.
+- **Capa por capa:** 8 min la captura en vLLM, 10 min cada referencia, 5 min la
+  comparación.
+
+## Qué mide la batería
+
+La batería, en ese orden: coherencia (3 preguntas con respuesta conocida), velocidad
+(prompt de ~1.500 tokens, prosa y código: pp y tg del stream), consistencia (relee 300
+tokens de la prosa con prefill y cuenta los que no son el argmax por más de 0,5 nats:
+sin especular da ~2 de 100; un decode o una verificación rotos dan varias veces más) y,
+si hay especulación, aceptación por posición. Cada corrida suma una fila a
+`datos/t/pruebas.tsv`; los números que van a PRUEBAS_GPU salen de ahí.
+
+## Cachés
+
+Cachés: torch.compile y los grafos de vLLM (`~/.cache/vllm`), los kernels Triton
+(`~/.triton/cache`) y el JIT de FlashInfer (`~/.cache/flashinfer`) quedan en el disco
+entre arranques; el guion los fija. Con la misma config y el mismo código, el segundo
+arranque no recompila; si el código cambió, el registro dice "Source code has changed"
+y recompila una vez (~20 s). Cambiar un archivo que entra en el grafo compilado (modelo,
+capas) invalida solo esa compilación. Si un día se sirve en contenedor, se montan esos
+mismos directorios.
+
+## Reglas de uso
+
+- Una corrida por cambio. No encadenar arranques del modelo sin avisarle al dueño.
+- Los números que se anotan en `PRUEBAS_GPU.md` salen de `datos/t/pruebas.tsv` o de
+  `datos/t/capas/capas.json`, con lo medido y nada más. Una falla se copia tal cual sale.
+- Los tests de kernels (pytest de `tests/idiotsavant/`) son la única excepción: duran
+  segundos, no levantan el modelo y se corren con `.venv/bin/python -m pytest`.
