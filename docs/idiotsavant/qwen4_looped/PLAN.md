@@ -60,11 +60,12 @@ Una sola forma de probar el modelo servido, con dos herramientas:
   a que responda y corre la batería; al terminar lo baja (`--dejar-arriba` lo deja,
   `--ya-arriba` usa uno que ya está).
 
-Mientras corre muestra tres líneas que se van redibujando: arriba el estado (tiempo
-total, fase, tope de la fase y cuánto queda), después lo último que escribió vLLM al
-arrancar y abajo la prueba en curso con la cola del texto que va generando. Los
-resultados quedan escritos arriba del panel. Fuera de una terminal imprime el estado cada
-15 s. Se corre solo, sin `timeout` ni tuberías alrededor:
+El avance lo muestra `panel_q4.py`, común a todos los scripts de prueba: en una
+terminal, una sola línea que se reescribe (tiempo total, fase, tiempo en la fase contra su
+tope, lo último que pasó); fuera de una terminal, solo los resultados. Siempre deja la
+tabla entera en un registro (`datos/t/avance_MODO.log`, `datos/t/capas/avance.log`) y
+publica la línea en `datos/t/estado_q4.json`, que lee la extensión `avance-q4` del CLI
+(línea de estado y el panel `/avance`). Se corre solo, sin `timeout` ni tuberías:
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py base
 

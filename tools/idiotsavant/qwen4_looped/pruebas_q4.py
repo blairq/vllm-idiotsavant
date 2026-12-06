@@ -22,16 +22,13 @@ entra se corta. Agrega una fila a ``datos/t/pruebas.tsv``.
 
 import argparse
 import json
-import os
 import pathlib
 import re
-import shutil
-import signal
 import subprocess
-import sys
-import threading
 import time
 import urllib.request
+
+from panel_q4 import Panel, bajar, mmss, plano, ultima_linea
 
 FIN_RAZONAMIENTO = 248069
 FIN = [248044, 248046]
@@ -187,84 +184,6 @@ def compila(texto: str) -> bool | None:
         return False
 
 
-def mmss(seg: float) -> str:
-    seg = int(max(0, seg))
-    return f"{seg // 60}:{seg % 60:02d}"
-
-
-class Panel:
-    """Tres lineas que se redibujan: estado general, arranque de vLLM y bateria.
-
-    Fuera de una terminal (redirigido, o corrido por un agente) no redibuja: imprime el
-    estado cada 15 s y los resultados a medida que salen.
-    """
-
-    def __init__(self, modo: str) -> None:
-        self.modo = modo
-        self.tty = sys.stdout.isatty()
-        self.t0 = self.fase_t0 = time.time()
-        self.fase, self.tope = "preparando", None
-        self.vllm = "-"
-        self.prueba = "-"
-        self._dibujado = False
-        self._ultimo_plano = 0.0
-        self._lock = threading.Lock()
-        self._fin = threading.Event()
-        threading.Thread(target=self._latir, daemon=True).start()
-
-    def _latir(self) -> None:
-        while not self._fin.wait(0.5):
-            self.dibujar()
-
-    def etapa(self, fase: str, tope: float | None) -> None:
-        with self._lock:
-            self.fase, self.fase_t0, self.tope = fase, time.time(), tope
-        self.dibujar(forzar=True)
-
-    def estado(self) -> str:
-        ahora = time.time()
-        e = ahora - self.fase_t0
-        linea = f"[{self.modo}] total {mmss(ahora - self.t0)} | {self.fase} {mmss(e)}"
-        if self.tope:
-            linea += f" | tope {mmss(self.tope)}, quedan {mmss(self.tope - e)}"
-        return linea
-
-    def dibujar(self, forzar: bool = False) -> None:
-        with self._lock:
-            if self.tty:
-                ancho = shutil.get_terminal_size().columns - 1
-                lineas = [self.estado(), "vLLM   " + self.vllm, "prueba " + self.prueba]
-                salida = "\x1b[3F" if self._dibujado else ""
-                salida += "".join("\x1b[2K" + x[:ancho] + "\n" for x in lineas)
-                sys.stdout.write(salida)
-                sys.stdout.flush()
-                self._dibujado = True
-            elif forzar or time.time() - self._ultimo_plano >= 15:
-                detalle = self.vllm if self.prueba == "-" else self.prueba
-                print(f"{self.estado()} | {detalle[:100]}", flush=True)
-                self._ultimo_plano = time.time()
-
-    def anotar(self, mensaje: str) -> None:
-        """Resultado que queda escrito arriba del panel."""
-        with self._lock:
-            if self.tty and self._dibujado:
-                sys.stdout.write("\x1b[3F\x1b[J")
-                self._dibujado = False
-            print(mensaje, flush=True)
-        if self.tty:
-            self.dibujar()
-
-    def cerrar(self) -> None:
-        self._fin.set()
-        with self._lock:
-            self.fase, self.fase_t0, self.tope = "fin", time.time(), None
-        self.dibujar(forzar=True)
-
-
-def plano(texto: str) -> str:
-    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", texto).split())
-
-
 class Servidor:
     def __init__(self, url: str, panel: Panel) -> None:
         self.url = url.rstrip("/")
@@ -368,20 +287,6 @@ class Servidor:
         return malos
 
 
-def ultima_linea(log: pathlib.Path) -> str:
-    try:
-        with log.open("rb") as f:
-            f.seek(max(0, log.stat().st_size - 8192))
-            lineas = f.read().decode(errors="replace").splitlines()
-    except OSError:
-        return ""
-    for linea in reversed(lineas):
-        linea = plano(linea)
-        if linea:
-            return linea.split("] ", 1)[-1] if "] " in linea else linea
-    return ""
-
-
 def levantar(modo: str, log: pathlib.Path, s: Servidor, tope: float):
     """Arranca servir_q4.sh y espera /health; corta si muere o tarda mas de ``tope``."""
     guion = pathlib.Path(__file__).with_name("servir_q4.sh")
@@ -410,16 +315,6 @@ def levantar(modo: str, log: pathlib.Path, s: Servidor, tope: float):
     s.panel.vllm = f"arriba en {time.time() - t0:.0f} s (registro {log})"
     s.panel.anotar(f"vLLM arriba en {time.time() - t0:.0f} s ({modo})")
     return proc
-
-
-def bajar(proc) -> None:
-    if proc.poll() is not None:
-        return
-    os.killpg(proc.pid, signal.SIGTERM)
-    try:
-        proc.wait(60)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
 
 
 def bateria(s: Servidor, tk, a, fila: dict) -> None:
@@ -481,12 +376,12 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=1200)
     a = ap.parse_args()
 
-    panel = Panel(a.modo)
+    datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
+    (datos / "t").mkdir(exist_ok=True)
+    panel = Panel(a.modo, datos / "t" / f"avance_{a.modo}.log")
     panel.etapa("cargando el tokenizer", None)
     from transformers import AutoTokenizer
 
-    datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
-    (datos / "t").mkdir(exist_ok=True)
     tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
     s = Servidor(a.url, panel)
     proc = None

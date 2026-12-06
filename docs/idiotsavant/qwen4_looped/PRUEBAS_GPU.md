@@ -423,3 +423,22 @@ una recompilación por código cambiado):
 DFlash2 con el tap "media" gana en código (+19 %) y pierde en prosa (−10 %); el doble de
 tokens fuera del argmax sugiere que la verificación no es exacta. El pp de los primeros
 pedidos largos es bajo en las dos (el de ~6.300 de antes salía de la tercera corrida).
+
+### Capa por capa: kernels, bf16 y cuantización — 2026-12-06
+
+`capas_q4.py todo`: dos ventanas de 2.048 tokens (prefill) en cuatro versiones (base fp32,
+W4 fp32, W4 bf16 de torch, W4 servido por vLLM). Detalle y gráficos en la página
+"Qwen4 capa por capa".
+
+| Comparación | KL final | Mismo token top |
+| --- | --- | --- |
+| Kernels: vLLM contra W4 fp32 | 0,230 | 93,2 % |
+| Piso: torch bf16 contra W4 fp32 | 0,226 | 93,0 % |
+| Cuantización: W4 contra base, fp32 | 0,319 | 90,4 % |
+| Total: vLLM contra base fp32 | 0,338 | 90,2 % |
+| Base bf16 (B5) contra base fp32, top-20 | 0,158 | 93,5 % |
+
+Error del residuo, kernels sobre piso: 0,999 de media en las 40 capas (0,986 a 1,056).
+Los kernels del prefill calculan como torch en bf16. Lo que diverge es el bf16: el MoE se
+aparta primero (capa 1: 7,6 % contra 1,1 % de la atención) y el error crece capa a capa
+hasta ~30 % del residuo. Sigue: router en fp32 en la referencia; el decode no está medido.
