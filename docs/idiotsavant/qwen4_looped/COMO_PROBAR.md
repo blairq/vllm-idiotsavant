@@ -41,6 +41,14 @@ un pedido por vez, tabla PLE en RAM, 131.072 tokens de contexto); sirve para usa
 servidor a mano, no para medir. `pruebas_q4.py` acepta `--ya-arriba` (usar un servidor
 que ya está) y `--dejar-arriba` (no bajarlo al terminar).
 
+Las llaves (`--hc-sk`, `--gemm-juntas`, `--router-sk`, `--ar-moe-i8`, `--kv-int8`,
+`--ple-sk`, `--a8`, y `--tap-hc` con dflash) están en una sola tabla,
+`tools/idiotsavant/qwen4_looped/llaves_q4.py`, que leen `pruebas_q4.py` y `perfil_q4.py`:
+opción, variable de entorno, sufijo del modo y la revisión de su fila `llave ...`. Una
+llave nueva se agrega ahí. Antes de arrancar el servidor los dos anotan la fila
+`RAM host` (MemAvailable de `/proc/meminfo`) y no arrancan con menos de 20 GiB libres:
+la tabla PLE sola fija ~19 GB de RAM al servir.
+
 Llaves del servidor: `pruebas_q4.py MODO --hc-sk --fondo` levanta vLLM con
 `VLLM_Q4_HC_SK=1` (la hyper-connection por SK-40bbf + SK-41bf, PLAN 4.1) y comprueba en
 el registro del servidor que el modelo la tomó (fila `llave HC`; si dice `MAL`, corta).
@@ -52,8 +60,11 @@ La fila de `pruebas.tsv` sale con modo `MODO+hc_sk`. Sin la llave, el camino de 
 `pruebas_q4.py MODO --gemm-juntas --fondo` levanta vLLM con `VLLM_Q4_GEMM_JUNTAS=1`
 (in_proj_ba dentro del Marlin de in_proj_qkvz e index_qk_proj dentro del de qkv_proj,
 PLAN 4.3) y comprueba en el registro del servidor que los dos rangos juntaron todas las
-capas (fila `llave GEMM`: GDN y QSA contra `layer_types` del config, ningún "no se
-juntan"; si dice `MAL`, corta). Modo `MODO+gemm_juntas`; se puede sumar a `--hc-sk`.
+capas (fila `llave GEMM`: GDN y QSA por rango contra `layer_types` del config, ningún "no se
+juntan"; si dice `MAL`, corta). Con `--a8`, el registro de A8 nombra por rango los pares
+que quedaron sin escala unificada (`sin unificar: N ...`, hoy la capa 0 GDN): la fila
+espera esas capas menos (29 de 30) y un "no se juntan (input_global_scale distinto)"
+por cada una; otro "no se juntan" sigue siendo `MAL`. Modo `MODO+gemm_juntas`; se puede sumar a `--hc-sk`.
 La prueba de kernel (segundos, sin modelo) es
 `tests/idiotsavant/test_gemm_juntas_q4.py`.
 
@@ -87,8 +98,8 @@ contra `compute_ngram_ids` del fork, tabla fijada por UVA, grafo CUDA) y
 sobre `calib.eval.npy`). Tiempos aislados, fork contra SK-51 con 1, 8 y 2048 filas:
 `PATH=/usr/local/cuda/bin:$PATH .venv/bin/python benchmarks/kernels/benchmark_ple_q4.py`
 (segundos más armar 1 GiB de tabla fijada; *estimado*, sin correr). La llave en la
-batería, `pruebas_q4.py MODO --ple-sk --fondo`, **todavía no existe**: la escribe quien
-lleva `pruebas_q4.py`. Tiene que levantar vLLM con `VLLM_Q4_PLE_SK=1` y validar en el
+batería, `pruebas_q4.py MODO --ple-sk --fondo` (escrita, sin correr: antes va la prueba
+de kernel en la placa), levanta vLLM con `VLLM_Q4_PLE_SK=1` y valida en el
 registro del servidor (fila `llave PLE`) que los dos rangos escribieron
 `[SK-51] PLE <prefijo>.layers.1.ple por sk51: filas A-B de este rango` (el prefijo
 no se miró en un registro real), con los rangos 0-80001792 y 80001792-160003584, y que no hay ningún
@@ -141,13 +152,13 @@ en int8 y MoE A8 contra la cuenta en float; imprime los errores con `-s`). En CP
 `test_sk42bf_emu.py` (emulación contra la simulación y contra los pesos reales de
 q4-w4r), `test_a8_q4_cpu.py` (validación del config, a quién le toca int8, el gancho
 de `marlin_utils.py` igual al de siempre con la llave apagada) y
-`test_llave_a8_q4.py`. La llave en la batería, `pruebas_q4.py base --router-sk
---gemm-juntas --a8 --fondo`, **todavía no está enganchada**: la revisión ya existe
-(`tools/idiotsavant/qwen4_looped/llave_a8_q4.py`, fila `llave A8`: q4-w4r servido,
+`test_llave_a8_q4.py`. La llave en la batería es `pruebas_q4.py base --router-sk --gemm-juntas --a8 --fondo`
+(escrita, sin correr): `--a8` pone `MODELO=datos/q4-w4r` (`servir_q4.sh` sirve
+`${MODELO:-datos/q4-w4}`), prende también `--router-sk` y revisa con
+`tools/idiotsavant/qwen4_looped/llave_a8_q4.py` (fila `llave A8`: q4-w4r servido,
 validado en los dos rangos, lineales por familia contra `layer_types` —30 GDN, 10 QSA,
-40 MoE—, el int8 y el MoE A8 corrieron en los dos; si no, `MAL` y corta) y faltan dos
-líneas que escribe quien lleva `pruebas_q4.py` y `servir_q4.sh` (ESTADO, "W4A8"). Modo
-`MODO+a8`. Con `mtpN` falta un `q4-w4r-mtp` (el tronco rotado y la cabeza MTP bf16).
+40 MoE—, el int8 y el MoE A8 corrieron en los dos; si no, `MAL` y corta). Modo
+`MODO+router_sk+a8` (las llaves en el orden de `llaves_q4.py`). Solo con `base`: con `mtpN` falta un `q4-w4r-mtp` (el tronco rotado y la cabeza MTP bf16) y con `dflash` no se probó (el borrador lee el residuo del tronco, que en q4-w4r está rotado).
 
 ## Cómo se sigue
 

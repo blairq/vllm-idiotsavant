@@ -11,7 +11,8 @@ R=$(cd "$(dirname "$0")/../../.." && pwd)
 D=${DATOS:-$(dirname "$R")/datos}
 modo=${1:-base}
 [ $# -gt 0 ] && shift
-modelo=$D/q4-w4
+# MODELO: otro checkpoint para base (pruebas_q4/perfil_q4 --a8 lo ponen en q4-w4r).
+modelo=${MODELO:-$D/q4-w4}
 spec=()
 case $modo in
   base) ;;

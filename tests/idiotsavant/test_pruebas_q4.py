@@ -13,6 +13,7 @@ Que garantiza
   MTP) es ok con aviso, y 4 en un rango es MAL; sin la linea de SK-40bbf, MAL.
 """
 
+import json
 import pathlib
 import sys
 from types import SimpleNamespace
@@ -209,3 +210,100 @@ def test_revisar_tap_hc(tmp_path, rangos, ruta, ok):
         with pytest.raises(SystemExit):
             pq.revisar_tap_hc(log, panel, "entrada", borrador)
         assert "MAL" in panel.filas[-1]
+
+
+PLE_TP0 = ("(Worker_TP0 pid=1) INFO 12-06 20:00:00 [ple_layer.py:389] [SK-51] PLE "
+           "model.language_model.layers.1.ple por sk51: filas 0-80001792 de este rango")
+PLE_TP1 = ("(Worker_TP1 pid=2) INFO 12-06 20:00:00 [ple_layer.py:389] [SK-51] PLE "
+           "model.language_model.layers.1.ple por sk51: filas 80001792-160003584 de "
+           "este rango")
+
+
+@pytest.mark.parametrize("lineas,ok", [
+    ([PLE_TP0, PLE_TP1], True),
+    ([PLE_TP0], False),
+    ([PLE_TP0, PLE_TP1.replace("80001792-", "0-")], False),
+    ([PLE_TP0, PLE_TP1, "(Worker_TP1 pid=2) WARNING VLLM_Q4_PLE_SK=1 pero "
+      "model.layers.1.ple va por el fork: head_dim=64"], False),
+    ([PLE_TP0, PLE_TP1.replace("layers.1.ple", "layers.2.ple")], False),
+])
+def test_revisar_ple_sk(tmp_path, lineas, ok):
+    """llave PLE: los dos rangos con sus filas, la capa 1 y nada por el fork."""
+    log = tmp_path / "servidor.log"
+    log.write_text("\n".join(["(APIServer pid=0) INFO arrancando", *lineas]) + "\n")
+    panel = PanelFalso()
+    if ok:
+        pq.revisar_ple_sk(log, panel)
+    else:
+        with pytest.raises(SystemExit):
+            pq.revisar_ple_sk(log, panel)
+    assert panel.filas[-1].startswith("llave PLE    " + ("ok " if ok else "MAL"))
+
+
+def _gemm_log(tmp_path, por_rango, extra=()):
+    lineas = [f"(Worker_TP{r} pid=1) INFO [gemm_juntas_q4.py:164] [PLAN 4.3] GEMM "
+              f"juntas (VLLM_Q4_GEMM_JUNTAS=1): GDN {g} capas, QSA {q} capas"
+              for r, (g, q) in por_rango.items()]
+    log = tmp_path / "servidor.log"
+    log.write_text("\n".join([*extra, *lineas]) + "\n")
+    return log
+
+
+def _datos(tmp_path):
+    (tmp_path / "q4-w4").mkdir(exist_ok=True)
+    tipos = (["linear_attention"] * 3 + ["full_attention"]) * 10
+    (tmp_path / "q4-w4" / "config.json").write_text(
+        json.dumps({"text_config": {"layer_types": tipos}}))
+    return tmp_path
+
+
+def _a8(r, nombres):
+    return (f"(Worker_TP{r} pid=1) INFO [a8_q4.py:540] [Q4 A8] rango {r}: checkpoint "
+            "entrada_q4 v1 validado (signos de la semilla 7); int8 rotado en "
+            "in_proj_qkvz=30 moe=40; escalas unificadas, cambio maximo 1.00e-03; sin "
+            f"unificar: {len(nombres)} " + " ".join(f"{n} (3.1e-02)" for n in nombres))
+
+
+def _no_se_juntan(r, motivo):
+    return (f"(Worker_TP{r} pid=1) WARNING [gemm_juntas_q4.py:118] [PLAN 4.3] GEMM "
+            f"juntas: no se juntan ({motivo})")
+
+
+GDN0 = "model.language_model.layers.0.linear_attn"
+
+
+@pytest.mark.parametrize("rangos,extra,ok", [
+    ({0: (30, 10), 1: (30, 10)}, [], True),
+    ({0: (30, 10)}, [], False),
+    ({0: (29, 10), 1: (30, 10)}, [], False),
+    # A8: la capa 0 GDN sin escala unificada en los dos rangos -> 29 de 30.
+    ({0: (29, 10), 1: (29, 10)},
+     [_a8(0, [GDN0]), _a8(1, [GDN0]),
+      _no_se_juntan(0, "input_global_scale distinto"),
+      _no_se_juntan(1, "input_global_scale distinto")], True),
+    ({0: (30, 10), 1: (30, 10)}, [_a8(0, [GDN0]), _a8(1, [GDN0])], False),
+    ({0: (29, 10), 1: (29, 10)},
+     [_a8(0, [GDN0]), _a8(1, [GDN0]), _no_se_juntan(0, "K distinto"),
+      _no_se_juntan(1, "input_global_scale distinto")], False),
+    ({0: (30, 10), 1: (30, 10)}, [_a8(0, []), _a8(1, [])], True),
+])
+def test_revisar_gemm_juntas(tmp_path, rangos, extra, ok):
+    """llave GEMM: (30, 10) por rango, menos lo que A8 dejo sin unificar."""
+    log = _gemm_log(tmp_path, rangos, extra)
+    panel = PanelFalso()
+    if ok:
+        pq.revisar_gemm_juntas(log, panel, _datos(tmp_path))
+    else:
+        with pytest.raises(SystemExit):
+            pq.revisar_gemm_juntas(log, panel, _datos(tmp_path))
+    assert panel.filas[-1].startswith("llave GEMM   " + ("ok " if ok else "MAL"))
+
+
+def test_revisar_gemm_juntas_registro_real():
+    log = pathlib.Path(pq.__file__).resolve().parents[4] / "datos/t/servidor_dflash.log"
+    texto = log.read_text(errors="replace") if log.exists() else ""
+    if "GEMM juntas (VLLM_Q4_GEMM_JUNTAS=1)" not in texto:
+        pytest.skip("sin un registro real con --gemm-juntas")
+    panel = PanelFalso()
+    pq.revisar_gemm_juntas(log, panel, log.parents[1])
+    assert panel.filas[-1].startswith("llave GEMM   ok ")

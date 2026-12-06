@@ -45,6 +45,7 @@ import time
 import types
 import urllib.request
 
+import llaves_q4
 from panel_q4 import Panel, al_fondo, bajar, mmss, plano, ultima_linea
 
 from vllm.idiotsavant.opciones import TAPS_HC
@@ -621,24 +622,50 @@ def revisar_router_sk(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
         raise SystemExit(f"VLLM_Q4_ROUTER_SK=1 no llego entero al modelo: ver {log}")
 
 
+def sueltas_a8(texto: str, tipos: list[str]) -> dict[str, tuple[int, int]]:
+    """(GDN, QSA) por rango que VLLM_Q4_A8 dejo sin escala unificada (linea ``[Q4 A8]
+    rango R: ... sin unificar: N nombres``): esos pares no se juntan."""
+    out: dict[str, tuple[int, int]] = {}
+    for r, resto in re.findall(r"\[Q4 A8\] rango (\d+): .*?sin unificar: \d+ ?(.*)",
+                               texto):
+        capas = [int(c) for c in re.findall(r"layers\.(\d+)\.", resto)]
+        out[r] = (sum(tipos[c] == "linear_attention" for c in capas),
+                  sum(tipos[c] == "full_attention" for c in capas))
+    return out
+
+
 def revisar_gemm_juntas(log: pathlib.Path, panel: Panel, datos: pathlib.Path) -> None:
     """Que cada rango del servidor haya juntado los GEMM de todas sus capas: GDN y QSA
-    segun layer_types del config de q4-w4 (el de q4-w4-mtp tiene el mismo tronco), en
-    los dos rangos de TP de servir_q4.sh, y ningun 'no se juntan'."""
+    segun layer_types del config de q4-w4 (el de q4-w4-mtp y el de q4-w4r tienen el
+    mismo tronco), en los dos rangos de TP de servir_q4.sh. Con VLLM_Q4_A8, menos los
+    pares que el A8 dejo sin escala unificada en ese rango (su registro los nombra):
+    esos dan un 'no se juntan (input_global_scale distinto)' cada uno; cualquier otro
+    'no se juntan' es MAL."""
     tp = 2
     texto = log.read_text(errors="replace")
     tipos = json.loads((datos / "q4-w4" / "config.json").read_text())
     tipos = tipos.get("text_config", tipos)["layer_types"]
     gdn, qsa = tipos.count("linear_attention"), tipos.count("full_attention")
-    hechas = re.findall(r"\[PLAN 4\.3\] GEMM juntas \(VLLM_Q4_GEMM_JUNTAS=1\): "
-                        r"GDN (\d+) capas, QSA (\d+) capas", texto)
-    fallas = texto.count("[PLAN 4.3] GEMM juntas: no se juntan")
-    ok = (len(hechas) == tp and fallas == 0
-          and all((int(g), int(q)) == (gdn, qsa) for g, q in hechas))
+    sueltas = sueltas_a8(texto, tipos)
+    hechas: dict[str, tuple[int, int]] = {}
+    for r, g, q in re.findall(r"Worker_TP(\d+).*\[PLAN 4\.3\] GEMM juntas "
+                              r"\(VLLM_Q4_GEMM_JUNTAS=1\): GDN (\d+) capas, QSA "
+                              r"(\d+) capas", texto):
+        hechas[r] = (int(g), int(q))
+    esperadas = {str(r): (gdn - sueltas.get(str(r), (0, 0))[0],
+                          qsa - sueltas.get(str(r), (0, 0))[1]) for r in range(tp)}
+    por_escala = texto.count("[PLAN 4.3] GEMM juntas: no se juntan "
+                             "(input_global_scale distinto)")
+    fallas = texto.count("[PLAN 4.3] GEMM juntas: no se juntan") - por_escala
+    a8 = sum(sum(v) for v in sueltas.values())
+    ok = hechas == esperadas and fallas == 0 and por_escala == a8
     panel.anotar(f"llave GEMM   {'ok ' if ok else 'MAL'} VLLM_Q4_GEMM_JUNTAS=1: "
                  f"{len(hechas)} de {tp} rangos, (GDN, QSA) "
-                 f"{[(int(g), int(q)) for g, q in hechas]} de ({gdn}, {qsa}), "
-                 f"{fallas} sin juntar")
+                 f"{[hechas.get(str(r)) for r in range(tp)]} de "
+                 f"{[esperadas[str(r)] for r in range(tp)]}"
+                 + (f" (A8 sin unificar {a8}, {por_escala} por escala)"
+                    if a8 or por_escala else "")
+                 + f", {fallas} sin juntar")
     if not ok:
         raise SystemExit(f"VLLM_Q4_GEMM_JUNTAS=1 no llego entero al modelo: ver {log}")
 
@@ -741,6 +768,34 @@ def revisar_kv_int8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
         raise SystemExit(f"VLLM_Q4_KV_INT8=1 no llego entero al modelo: ver {log}")
 
 
+# Filas de la tabla PLE de cada rango de TP (COMO_PROBAR, SK-51).
+FILAS_PLE = {0: (0, 80001792), 1: (80001792, 160003584)}
+
+
+def revisar_ple_sk(log: pathlib.Path, panel: Panel) -> None:
+    """Fila ``llave PLE``: los dos rangos escribieron ``[SK-51] PLE <capa>.layers.1.ple
+    por sk51: filas A-B de este rango`` con sus filas de ``FILAS_PLE`` y ninguna
+    ``VLLM_Q4_PLE_SK=1 pero`` (una capa que siguio por el fork)."""
+    texto = log.read_text(errors="replace")
+    vistas: dict[int, set] = {r: set() for r in FILAS_PLE}
+    capas = set()
+    for r, capa, a, b in re.findall(
+            r"Worker_TP(\d+).*?\[SK-51\] PLE (\S+) por sk51: filas (\d+)-(\d+) de "
+            r"este rango", texto):
+        vistas.setdefault(int(r), set()).add((int(a), int(b)))
+        capas.add(capa)
+    fork = texto.count("VLLM_Q4_PLE_SK=1 pero")
+    ok = (all(vistas[r] == {FILAS_PLE[r]} for r in FILAS_PLE)
+          and set(vistas) == set(FILAS_PLE) and fork == 0
+          and all(c.endswith("layers.1.ple") for c in capas))
+    panel.anotar(f"llave PLE    {'ok ' if ok else 'MAL'} VLLM_Q4_PLE_SK=1: filas por "
+                 f"rango {[sorted(vistas[r]) for r in sorted(vistas)]} de "
+                 f"{[FILAS_PLE[r] for r in sorted(FILAS_PLE)]}, capas "
+                 f"{sorted(capas)}, {fork} por el fork")
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_PLE_SK=1 no llego entero al modelo: ver {log}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", help="base | mtpN | dflash: como se levanta el servidor")
@@ -754,23 +809,7 @@ def main() -> None:
     ap.add_argument("--segundos-largo", type=float, default=60,
                     help="tope de la velocidad con ~10k de prompt (s)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
-    ap.add_argument("--hc-sk", action="store_true",
-                    help="servir con VLLM_Q4_HC_SK=1 (HC por SK-40bbf + SK-41bf)")
-    ap.add_argument("--gemm-juntas", action="store_true",
-                    help="servir con VLLM_Q4_GEMM_JUNTAS=1 (in_proj_ba e index_qk "
-                    "dentro del Marlin vecino, PLAN 4.3)")
-    ap.add_argument("--router-sk", action="store_true",
-                    help="servir con VLLM_Q4_ROUTER_SK=1 (router SK-43bf y el "
-                    "compartido como experto 256, PLAN 4.2)")
-    ap.add_argument("--ar-moe-i8", action="store_true",
-                    help="servir con VLLM_Q4_AR_MOE_I8=1 (suma entre placas del MoE "
-                    "por P2P SK-24bf, int8 desde 64 filas)")
-    ap.add_argument("--kv-int8", action="store_true",
-                    help="servir con VLLM_Q4_KV_INT8=1 (KV de la QSA en int8, sk47 y "
-                    "sk46; FORMATO_KV.md)")
-    ap.add_argument("--tap-hc", choices=TAPS_HC,
-                    help="solo dflash: el borrador con dflash_config.tap_hc=TAP, "
-                    "armado en datos/t/q4-dflash2-TAP (el original no se toca)")
+    llaves_q4.agregar(ap)
     a = ap.parse_args()
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
@@ -791,37 +830,11 @@ def main() -> None:
                  f"calentamiento {len(largos[0])}")
     s = Servidor(a.url, panel)
     proc = None
-    modo = a.modo + ("+hc_sk" if a.hc_sk else "")
-    modo += "+gemm_juntas" if a.gemm_juntas else ""
-    modo += "+router_sk" if a.router_sk else ""
-    modo += "+ar_moe_i8" if a.ar_moe_i8 else ""
-    modo += "+kv_int8" if a.kv_int8 else ""
-    modo += f"+tap_{a.tap_hc}" if a.tap_hc else ""
+    modo = llaves_q4.configuracion(a)
     fila = {"fecha": time.strftime("%F %T"), "modo": modo}
-    if a.hc_sk:
-        if a.ya_arriba:
-            raise SystemExit("--hc-sk levanta el servidor: no va con --ya-arriba")
-        os.environ["VLLM_Q4_HC_SK"] = "1"
-    if a.gemm_juntas:
-        if a.ya_arriba:
-            raise SystemExit("--gemm-juntas levanta el servidor: no va con --ya-arriba")
-        os.environ["VLLM_Q4_GEMM_JUNTAS"] = "1"
-    if a.router_sk:
-        if a.ya_arriba:
-            raise SystemExit("--router-sk levanta el servidor: no va con --ya-arriba")
-        os.environ["VLLM_Q4_ROUTER_SK"] = "1"
-    if a.ar_moe_i8:
-        if a.ya_arriba:
-            raise SystemExit("--ar-moe-i8 levanta el servidor: no va con --ya-arriba")
-        os.environ["VLLM_Q4_AR_MOE_I8"] = "1"
-    if a.kv_int8:
-        if a.ya_arriba:
-            raise SystemExit("--kv-int8 levanta el servidor: no va con --ya-arriba")
-        os.environ["VLLM_Q4_KV_INT8"] = "1"
+    llaves_q4.prender(a, a.ya_arriba, datos)
     borrador = None
     if a.tap_hc:
-        if a.modo != "dflash" or a.ya_arriba:
-            raise SystemExit("--tap-hc va solo con dflash y levanta el servidor")
         borrador = borrador_con_tap(datos, a.tap_hc)
         os.environ["BORRADOR"] = str(borrador)
         panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc})")
@@ -835,17 +848,9 @@ def main() -> None:
                 raise SystemExit(
                     f"ya hay un servidor en {a.url}: --ya-arriba o bajarlo"
                 )
+            llaves_q4.revisar_ram(panel)
             proc = levantar(a.modo, log, s, a.carga)
-            if a.hc_sk:
-                revisar_hc_sk(log, panel, a.modo)
-            if a.gemm_juntas:
-                revisar_gemm_juntas(log, panel, datos)
-            if a.router_sk:
-                revisar_router_sk(log, panel, datos, a.modo)
-            if a.ar_moe_i8:
-                revisar_ar_moe_i8(log, panel, datos, a.modo)
-            if a.kv_int8:
-                revisar_kv_int8(log, panel, datos, a.modo)
+            llaves_q4.revisar(a, globals(), log, panel, datos)
             kv_tokens, bloque_atencion = kv_del_registro(log)
             fila["kv_tokens"] = "" if kv_tokens is None else kv_tokens
             fila["bloque_atencion"] = "" if bloque_atencion is None else bloque_atencion

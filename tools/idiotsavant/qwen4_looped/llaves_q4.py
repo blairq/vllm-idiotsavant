@@ -1,0 +1,149 @@
+"""Llaves del Qwen4 servido, comunes a pruebas_q4.py y perfil_q4.py.
+
+Una fila de ``LLAVES`` por llave: la opcion de la linea de comandos, la variable de
+entorno que prende en el servidor, el sufijo que suma al nombre de la configuracion
+(columna ``modo`` de pruebas.tsv, carpeta del perfil) y la funcion de pruebas_q4.py
+que, con el servidor arriba, revisa en su registro que la llave llego entera (fila
+``llave ...`` del panel). Una llave nueva se agrega aca y la toman los dos scripts.
+
+Tambien la RAM del host: el servidor fija ~19 GB de RAM con la tabla PLE; con menos de
+``RAM_MINIMA_GIB`` libres no se arranca.
+"""
+
+import argparse
+import importlib
+import os
+import pathlib
+from dataclasses import dataclass
+
+from vllm.idiotsavant.opciones import TAPS_HC
+
+RAM_MINIMA_GIB = 20.0
+
+
+@dataclass(frozen=True)
+class Llave:
+    opcion: str
+    variable: str
+    sufijo: str
+    ayuda: str
+    # Funcion de revision: nombre en pruebas_q4.py o ``modulo.funcion``.
+    revisar: str
+    # Argumentos de la funcion de revision, en orden, de: log, panel, datos, modo.
+    args: tuple[str, ...]
+    # Sufijos de otras llaves que esta prende sola.
+    pide: tuple[str, ...] = ()
+    # Variables de entorno extra para servir_q4.sh ({datos} es la carpeta datos).
+    entorno: tuple[tuple[str, str], ...] = ()
+    # Modos con los que va (vacio: todos).
+    modos: tuple[str, ...] = ()
+
+
+LLAVES = (
+    Llave("--hc-sk", "VLLM_Q4_HC_SK", "hc_sk",
+          "servir con VLLM_Q4_HC_SK=1 (HC por SK-40bbf + SK-41bf)",
+          "revisar_hc_sk", ("log", "panel", "modo")),
+    Llave("--gemm-juntas", "VLLM_Q4_GEMM_JUNTAS", "gemm_juntas",
+          "servir con VLLM_Q4_GEMM_JUNTAS=1 (in_proj_ba e index_qk dentro del Marlin "
+          "vecino, PLAN 4.3)",
+          "revisar_gemm_juntas", ("log", "panel", "datos")),
+    Llave("--router-sk", "VLLM_Q4_ROUTER_SK", "router_sk",
+          "servir con VLLM_Q4_ROUTER_SK=1 (router SK-43bf y el compartido como "
+          "experto 256, PLAN 4.2)",
+          "revisar_router_sk", ("log", "panel", "datos", "modo")),
+    Llave("--ar-moe-i8", "VLLM_Q4_AR_MOE_I8", "ar_moe_i8",
+          "servir con VLLM_Q4_AR_MOE_I8=1 (suma entre placas del MoE por P2P "
+          "SK-24bf, int8 desde 64 filas)",
+          "revisar_ar_moe_i8", ("log", "panel", "datos", "modo")),
+    Llave("--kv-int8", "VLLM_Q4_KV_INT8", "kv_int8",
+          "servir con VLLM_Q4_KV_INT8=1 (KV de la QSA en int8, sk47 y sk46; "
+          "FORMATO_KV.md)",
+          "revisar_kv_int8", ("log", "panel", "datos", "modo")),
+    Llave("--ple-sk", "VLLM_Q4_PLE_SK", "ple_sk",
+          "servir con VLLM_Q4_PLE_SK=1 (busqueda de la tabla PLE por SK-51)",
+          "revisar_ple_sk", ("log", "panel")),
+    Llave("--a8", "VLLM_Q4_A8", "a8",
+          "servir datos/q4-w4r con VLLM_Q4_A8=1 (int8 rotado en las lineales int4; "
+          "prende --router-sk; solo base: falta q4-w4r-mtp)",
+          "llave_a8_q4.revisar_a8", ("log", "panel", "datos", "modo"),
+          pide=("router_sk",), entorno=(("MODELO", "{datos}/q4-w4r"),),
+          modos=("base",)),
+)
+
+
+def destino(llave: Llave) -> str:
+    return llave.opcion.lstrip("-").replace("-", "_")
+
+
+def agregar(ap: argparse.ArgumentParser) -> None:
+    """Suma las opciones de las llaves y ``--tap-hc`` al parser."""
+    for ll in LLAVES:
+        ap.add_argument(ll.opcion, action="store_true", help=ll.ayuda)
+    ap.add_argument("--tap-hc", choices=TAPS_HC,
+                    help="solo dflash: el borrador con dflash_config.tap_hc=TAP, "
+                    "armado en datos/t/q4-dflash2-TAP (el original no se toca)")
+
+
+def prendidas(a: argparse.Namespace) -> list[Llave]:
+    """Las llaves pedidas y las que esas piden, en el orden de ``LLAVES``."""
+    sufijos = {ll.sufijo for ll in LLAVES if getattr(a, destino(ll), False)}
+    for ll in LLAVES:
+        if ll.sufijo in sufijos:
+            sufijos.update(ll.pide)
+    return [ll for ll in LLAVES if ll.sufijo in sufijos]
+
+
+def configuracion(a: argparse.Namespace) -> str:
+    """Nombre de la configuracion: modo + llaves + tap (p. ej. base+hc_sk)."""
+    nombre = a.modo + "".join(f"+{ll.sufijo}" for ll in prendidas(a))
+    return nombre + (f"+tap_{a.tap_hc}" if getattr(a, "tap_hc", None) else "")
+
+
+def prender(a: argparse.Namespace, ya_arriba: bool,
+            datos: pathlib.Path | None = None) -> None:
+    """Pone en el entorno las variables de las llaves pedidas (las hereda vLLM)."""
+    for ll in prendidas(a):
+        if ya_arriba:
+            raise SystemExit(f"{ll.opcion} levanta el servidor: no va con --ya-arriba")
+        if ll.modos and a.modo not in ll.modos:
+            raise SystemExit(f"{ll.opcion} va solo con {', '.join(ll.modos)}")
+        os.environ[ll.variable] = "1"
+        for var, valor in ll.entorno:
+            if datos is None:
+                raise SystemExit(f"{ll.opcion} necesita la carpeta datos")
+            os.environ[var] = valor.format(datos=datos)
+    if getattr(a, "tap_hc", None) and (a.modo != "dflash" or ya_arriba):
+        raise SystemExit("--tap-hc va solo con dflash y levanta el servidor")
+
+
+def revisar(a: argparse.Namespace, funciones: dict, log: pathlib.Path, panel,
+            datos: pathlib.Path) -> None:
+    """Corre la revision de cada llave prendida (funciones de pruebas_q4.py)."""
+    valores = {"log": log, "panel": panel, "datos": datos, "modo": a.modo}
+    for ll in prendidas(a):
+        if "." in ll.revisar:
+            modulo, nombre = ll.revisar.rsplit(".", 1)
+            funcion = getattr(importlib.import_module(modulo), nombre)
+        else:
+            funcion = funciones[ll.revisar]
+        funcion(*(valores[k] for k in ll.args))
+
+
+def ram_libre_gib(meminfo: pathlib.Path = pathlib.Path("/proc/meminfo")) -> float:
+    for linea in meminfo.read_text().splitlines():
+        if linea.startswith("MemAvailable:"):
+            return int(linea.split()[1]) / 1024 ** 2
+    raise SystemExit(f"sin MemAvailable en {meminfo}")
+
+
+def revisar_ram(panel, minimo: float = RAM_MINIMA_GIB,
+                meminfo: pathlib.Path = pathlib.Path("/proc/meminfo")) -> float:
+    """Fila ``RAM host``: libre al empezar; corta si no llega a ``minimo``."""
+    libre = ram_libre_gib(meminfo)
+    ok = libre >= minimo
+    panel.anotar(f"RAM host     {'ok ' if ok else 'MAL'} {libre:.1f} GiB libres "
+                 f"(min {minimo:.0f}: la tabla PLE fija ~19 GB)")
+    if not ok:
+        raise SystemExit(f"RAM del host: {libre:.1f} GiB libres, se piden "
+                         f"{minimo:.0f}; no se arranca el servidor")
+    return libre
