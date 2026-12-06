@@ -214,7 +214,8 @@ class EmbeddingPerezosa(nn.Module):
         self.register_buffer("weight", torch.empty(0), persistent=False)
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
-        return torch.from_numpy(self.tabla.filas(ids.cpu().numpy())).to(self.dtype)
+        filas = torch.from_numpy(self.tabla.filas(ids.cpu().numpy()))
+        return filas.to(ids.device, self.dtype)
 
 
 class Final(nn.Module):
@@ -337,7 +338,7 @@ class Modelo:
         self.P = Pesos(self.dir)
         self.P_ple = Pesos(ple) if ple else self.P
         self.ancho = self.cfg.hc_count * self.cfg.hidden_size
-        self._rot = q4.Qwen4MoeTextRotaryEmbedding(self.cfg)
+        self._rot = q4.Qwen4MoeTextRotaryEmbedding(self.cfg).to(self.dev)
         self._emb = None
 
     def _cargar(self, modulo: nn.Module, pref: str, saltar: str = "") -> nn.Module:

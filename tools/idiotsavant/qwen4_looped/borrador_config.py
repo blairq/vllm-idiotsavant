@@ -596,10 +596,17 @@ def revisar(crudo, cabecera=None, n_espec=None, capas_target=None, oculto_target
         )
     bloque = dc.get("block_size", crudo.get("block_size"))
     if n_espec is not None and bloque is not None and bloque != 1 + n_espec:
-        error(
+        otro = (
             f"block_size={bloque} y num_speculative_tokens={n_espec}: el fork arma "
             f"la conv con bloque {1 + n_espec}"
         )
+        if capas and all(causal for _, causal in capas):
+            notas.append(
+                f"{otro}; con todas las capas causales las primeras propuestas no "
+                "cambian, y las que pasan de block_size - 1 no se entrenaron"
+            )
+        else:
+            error(otro)
     if capas_target is not None and pedidas and max(pedidas) > capas_target:
         error(f"se pide la capa {max(pedidas)} y el target tiene {capas_target}")
     if oculto_target is not None and usa_aux(cfg):

@@ -187,7 +187,11 @@ class Cresta(referencia.Observador):
     """Observador que deja <trabajo>/cresta_<paso>.tsv al terminar cada paso."""
 
     def __init__(self, cfg, trabajo, por_experto: bool = True):
-        self.bloques, self.dir, self.por_experto = bloques(cfg), str(trabajo), por_experto
+        self.bloques, self.dir, self.por_experto = (
+            bloques(cfg),
+            str(trabajo),
+            por_experto,
+        )
         self.ac: dict = {}
         self.pico, self.asas = (0.0, ""), []
 
@@ -269,20 +273,19 @@ def juntar(obs: Cresta, pasos) -> list[dict]:
 
 def resumen(filas: list[dict]) -> None:
     """Lo que deciden G0a y G0b: lo peor de cada familia sobre todos los pasos."""
+
+    def peor(suyas, columna):
+        v = [float(f[columna]) for f in suyas if f[columna] not in ("", "nan")]
+        return max(v, default=math.nan)
+
     print(f"{'familia':15s} {'cresta_p99':>10s} {'had_p99':>8s} {'max_abs':>10s}  en")
-    familias = sorted({f["familia"] for f in filas})
-    for familia in familias:
+    for familia in sorted({f["familia"] for f in filas}):
         suyas = [f for f in filas if f["familia"] == familia and f["experto"] == "-"]
-
-        def peor(col, suyas=suyas):
-            v = [float(f[col]) for f in suyas if f[col] not in ("", "nan")]
-            return max(v, default=math.nan)
-
         tope = max(suyas, key=lambda f: float(f["max_abs"]))
         donde = f"{tope['paso']} {tope['donde']}".strip()
         print(
-            f"{familia:15s} {peor('cresta_p99'):10.2f} {peor('had_p99'):8.2f} "
-            f"{float(tope['max_abs']):10.1f}  {donde}"
+            f"{familia:15s} {peor(suyas, 'cresta_p99'):10.2f} "
+            f"{peor(suyas, 'had_p99'):8.2f} {float(tope['max_abs']):10.1f}  {donde}"
         )
 
 

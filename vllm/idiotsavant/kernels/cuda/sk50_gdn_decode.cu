@@ -52,9 +52,8 @@
 //   [3] 24 mma por warp (3 tiles de 8 columnas de X, 4 trozos de 32 de k, 2 pasos); los de estado
 //       dejan U en shared; el warp 16 multiplica la Gram por los caminos -> CO; cinta: k~ y e
 //                                                                                        -- barrera 2
-//   [5] sistema triangular por fila (token 0; despues [7] estado nuevo y su guarda; despues tokens
-//       1..8), [8] d~ a la cinta, [6] compuerta, Hadamard dentro del warp (4 mariposas) y suma de
-//       cuadrados                                                                        -- barrera 3
+//   [5] sistema triangular por fila, [8] d~ a la cinta, [6] compuerta, Hadamard dentro del warp
+//       (4 mariposas) y suma de cuadrados; [7] estado nuevo y su guarda                  -- barrera 3
 //   [6] Hadamard entre los 8 warps de la cabeza (suma con signo de 8), norma, guarda de y.
 //
 // Quien lee y quien escribe (sin duplicar nada por paridad): cada elemento del estado y de la cinta
@@ -273,11 +272,10 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
     const int na = __ldg(nacc + n), slot = max(__ldg(slots + n), 0);
     const int T = eos - bos;
     const unsigned ok = (unsigned)(s > 0) & (unsigned)(T > 0);
+    const unsigned okd = ok & dueno;                     // pedido valido y carril que escribe su fila
     const int R = min(max(na - 1, 0), TM);               // filas de cinta a reproducir
-    int fila[TMAX];
-#pragma unroll
-    for (int t = 0; t < TMAX; ++t) fila[t] = max(min(bos + t, eos - 1), 0);
-    const int ftok = max(min(bos + (int)tok, eos - 1), 0);
+    const int ult = eos - 1;                             // fila del token t: max(min(bos + t, ult), 0)
+    const int ftok = max(min(bos + (int)tok, ult), 0);
 
     // estado: filas g y g + 8 del tile, 8 fp16 por carga (quedan en vuelo durante el prologo)
     unsigned short* const hp = h + (size_t)max(s, 0) * sh + (size_t)hv * (VD * KD)
@@ -293,17 +291,6 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
     int jj[TM];
 #pragma unroll
     for (int j = 0; j < TM; ++j) jj[j] = __ldg(cam + j) & (TM - 1);
-
-    // mi fila: v y z de los 9 tokens y d~ de las 8 filas de cinta (cero si no se reproduce)
-    unsigned vr[TMAX], zr[TMAX], dr[TM];
-#pragma unroll
-    for (int t = 0; t < TMAX; ++t) {
-        vr[t] = __ldg(v + (size_t)fila[t] * sv + hv * VD + fr);
-        zr[t] = __ldg(z + (size_t)fila[t] * sz + hv * VD + fr);
-    }
-#pragma unroll
-    for (int j = 0; j < TM; ++j)
-        dr[j] = cs[(size_t)jj[j] * FILA + OFF_D + hv * VD + fr] & (0u - (unsigned)(j < R));
 
     // ---------------- [1] prologo: k~ y q~ del token min(w, 8); el carril l tiene 4l..4l+3 ----------------
     const uint2 kraw = __ldg(reinterpret_cast<const uint2*>(k + (size_t)ftok * sk + ih * KD + 4u * l));
@@ -355,20 +342,13 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
             *reinterpret_cast<float4*>(kf + 4) = make_float4(hi[0], hi[1], hi[2], hi[3]);
         }
         const unsigned hl = l >> 4, lt = l & 15u, tt = min(lt, 8u), hw = 2u * ih + hl;
-        // [2] e de los 9 tokens de mi cabeza V (cada carril los hace todos: el camino los necesita)
+        // [2] filas de cinta: e de cada una (1 si no se reproduce), rho_j = producto de las posteriores
         const float nea = __fmul_rn(exp_det(__ldg(A_log + hw)), -1.f);
         const float db = __ldg(dt_bias + hw);
         float ee[TMAX + 1];
         ee[0] = 1.f;
-#pragma unroll
-        for (int t = 0; t < TMAX; ++t) {
-            const float av = h2f(__ldg(a + (size_t)fila[t] * sab + hw));
-            ee[t + 1] = exp_det(__fmul_rn(nea, softplus_det(__fadd_rn(av, db))));
-            e_mio = (t == (int)tt) ? ee[t + 1] : e_mio;
-        }
-        const int ftt = max(min(bos + (int)tt, eos - 1), 0);
-        const float bet = sigmoide_det(h2f(__ldg(b + (size_t)ftt * sab + hw)));
-        // filas de cinta: e de cada una (1 si no se reproduce), rho_j = producto de las posteriores
+        ee[1] = exp_det(__fmul_rn(nea, softplus_det(__fadd_rn(
+            h2f(__ldg(a + (size_t)max(min(bos, ult), 0) * sab + hw)), db))));
         float rho[TM], er0 = 1.f;
         rho[TM - 1] = 1.f;
 #pragma unroll
@@ -379,21 +359,29 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
             else er0 = er;
         }
         const float ER = __fmul_rn(rho[0], er0);
-#pragma unroll
-        for (int j = 0; j < TM; ++j) rho[j] = (j < R) ? rho[j] : 0.f;
         if (lt == 0u) {
             sm.W3[hl][0] = __fmul_rn(ee[1], ER);
 #pragma unroll
             for (int j = 0; j < TM; ++j) {
-                sm.RH[hl][j] = rho[j];
-                sm.W3[hl][1 + j] = __fmul_rn(ee[1], rho[j]);
+                const float rj = (j < R) ? rho[j] : 0.f;
+                sm.RH[hl][j] = rj;
+                sm.W3[hl][1 + j] = __fmul_rn(ee[1], rj);
             }
         }
+        // e de los otros tokens de mi cabeza V (cada carril los hace todos: el camino los necesita)
+        e_mio = ee[1];
+#pragma unroll
+        for (int t = 1; t < TMAX; ++t) {
+            const float av = h2f(__ldg(a + (size_t)max(min(bos + t, ult), 0) * sab + hw));
+            ee[t + 1] = exp_det(__fmul_rn(nea, softplus_det(__fadd_rn(av, db))));
+            e_mio = (t == (int)tt) ? ee[t + 1] : e_mio;
+        }
+        const float bet = sigmoide_det(h2f(__ldg(b + (size_t)max(min(bos + (int)tt, ult), 0) * sab + hw)));
         // [4] camino del token tt: nodo 0 = raiz, nodo i + 1 = token i; en la raiz se queda
         int pp[TMAX + 1];
         pp[0] = 0;
 #pragma unroll
-        for (int t = 0; t < TMAX; ++t) pp[t + 1] = min(max(__ldg(padre + fila[t]) + 1, 0), t);
+        for (int t = 0; t < TMAX; ++t) pp[t + 1] = min(max(__ldg(padre + max(min(bos + t, ult), 0)) + 1, 0), t);
         float mx[TMAX + 1];
 #pragma unroll
         for (int i = 0; i <= TMAX; ++i) mx[i] = 0.f;
@@ -423,8 +411,16 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
     }
     __syncthreads();
 
+    // [8] e de mi token a la cinta (warp 16; el carril (hl, lt) lleva el token lt de la cabeza hl)
+    st_si_f32(ok & w16 & (unsigned)((l & 15u) >= 1u) & (unsigned)((l & 15u) < (unsigned)TMAX)
+                  & (unsigned)((int)(l & 15u) < T),
+              reinterpret_cast<float*>(cs + (size_t)(max(l & 15u, 1u) - 1u) * FILA + OFF_E + 2u * (2u * ih + (l >> 4))),
+              e_mio);
+    // [8] k~ de mi token a la cinta (la cinta ya se leyo entera antes de la barrera)
+    st_si_u32x2(ok & (unsigned)(w >= 1u) & (unsigned)(w <= 8u) & (unsigned)((int)w < T),
+                cs + (size_t)(max(tok, 1u) - 1u) * FILA + ih * KD + 4u * l, kp0, kp1);
+
     // ---------------- [3] U = S X^T (warp 16: G = K X^T), 24 mma ----------------
-    float C[3][4];
 #pragma unroll
     for (int nt = 0; nt < 3; ++nt) {
         const unsigned xr = min(8u * nt + g, (unsigned)(NVEC - 1));
@@ -438,17 +434,15 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
                 Sg8[cc].z = w16 ? F[cc].z : Sg8[cc].z; Sg8[cc].w = w16 ? F[cc].w : Sg8[cc].w;
             }
         }
-        C[nt][0] = 0.f; C[nt][1] = 0.f; C[nt][2] = 0.f; C[nt][3] = 0.f;
+        float C[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int cc = 0; cc < 4; ++cc) {
-            mma16(C[nt], Sg[cc].x, Sg8[cc].x, Sg[cc].y, Sg8[cc].y, F[cc].x, F[cc].y);
-            mma16(C[nt], Sg[cc].z, Sg8[cc].z, Sg[cc].w, Sg8[cc].w, F[cc].z, F[cc].w);
+            mma16(C, Sg[cc].x, Sg8[cc].x, Sg[cc].y, Sg8[cc].y, F[cc].x, F[cc].y);
+            mma16(C, Sg[cc].z, Sg8[cc].z, Sg[cc].w, Sg8[cc].w, F[cc].z, F[cc].w);
         }
-    }
-    if (w16) {
-        // la Gram por los caminos: el carril tiene las filas g (cinta) y g + 8 (token g) y dos columnas
-#pragma unroll
-        for (int nt = 0; nt < 3; ++nt) {
+        if (w16) {
+            // la Gram por los caminos: el carril tiene las filas g (cinta) y g + 8 (token g) y las
+            // columnas 8 nt + 2 tq + (0, 1) de X
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const unsigned x = 8u * nt + 2u * tq + e;
@@ -458,29 +452,26 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
                     for (int hl = 0; hl < 2; ++hl) {
                         float* const co = sm.CO[hl][t];
                         const float pr = __fmul_rn(sm.MX[hl][t][0], sm.RH[hl][g]);
-                        co[CO_RK + 8u * esq + g] = __fmul_rn(pr, C[nt][e]);
-                        co[CO_TK + 8u * esq + g] = __fmul_rn(sm.MX[hl][t][g + 1u], C[nt][2 + e]);
+                        co[CO_RK + 8u * esq + g] = __fmul_rn(pr, C[e]);
+                        co[CO_TK + 8u * esq + g] = __fmul_rn(sm.MX[hl][t][g + 1u], C[2 + e]);
                     }
                 }
             }
-        }
-        // [8] e de mi token a la cinta
-        const unsigned hl = l >> 4, lt = l & 15u;
-        st_si_f32(ok & (unsigned)(lt >= 1u) & (unsigned)(lt < (unsigned)TMAX) & (unsigned)((int)lt < T),
-                  reinterpret_cast<float*>(cs + (size_t)(max(lt, 1u) - 1u) * FILA + OFF_E + 2u * (2u * ih + hl)),
-                  e_mio);
-    } else {
-#pragma unroll
-        for (int nt = 0; nt < 3; ++nt) {
-            if (nt < 2 || tq < 2u) {
-                *reinterpret_cast<float2*>(&sm.UU[w][g][8 * nt + 2u * tq]) = make_float2(C[nt][0], C[nt][1]);
-                *reinterpret_cast<float2*>(&sm.UU[w][g + 8u][8 * nt + 2u * tq]) = make_float2(C[nt][2], C[nt][3]);
-            }
+        } else if (nt < 2 || tq < 2u) {
+            *reinterpret_cast<float2*>(&sm.UU[w][g][8 * nt + 2u * tq]) = make_float2(C[0], C[1]);
+            *reinterpret_cast<float2*>(&sm.UU[w][g + 8u][8 * nt + 2u * tq]) = make_float2(C[2], C[3]);
         }
     }
-    // [8] k~ de mi token a la cinta (la cinta ya se leyo entera antes de la barrera)
-    st_si_u32x2(ok & (unsigned)(w >= 1u) & (unsigned)(w <= 8u) & (unsigned)((int)w < T),
-                cs + (size_t)(max(tok, 1u) - 1u) * FILA + ih * KD + 4u * l, kp0, kp1);
+    // mi fila: d~ de las 8 filas de cinta (cero si no se reproduce) y v y z del token 0. Van aca y
+    // no antes para no ocupar registros durante las mma; quedan en vuelo durante la barrera. v y z de
+    // cada token se piden un token antes de usarlos. El unico que escribe d~ de esta fila es este
+    // carril, mas abajo.
+    unsigned dr[TM];
+    unsigned vn = __ldg(v + ((size_t)max(min(bos, ult), 0) * sv + (hv * VD + fr)));
+    unsigned zn = __ldg(z + ((size_t)max(min(bos, ult), 0) * sz + (hv * VD + fr)));
+#pragma unroll
+    for (int j = 0; j < TM; ++j)
+        dr[j] = cs[(size_t)(__ldg(cam + j) & (TM - 1)) * FILA + OFF_D + hv * VD + fr] & (0u - (unsigned)(j < R));
     __syncthreads();
 
     // ---------------- [5] sistema triangular de mi fila, [6] salida, [7] estado ----------------
@@ -493,7 +484,13 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
     for (int t = 0; t < TMAX; ++t) {
         const float* const co = sm.CO[hvl][t];
         const float4 esc = *reinterpret_cast<const float4*>(co + CO_A);       // A, beta, k.q
-        float acc = __fmaf_rn(con_signo(esc.x, 0x80000000u), uu[t], h2f(vr[t]));
+        const unsigned vt = vn, zt = zn;
+        if (t + 1 < TMAX) {
+            const size_t f1 = (size_t)max(min(bos + t + 1, ult), 0);
+            vn = __ldg(v + (f1 * sv + (hv * VD + fr)));
+            zn = __ldg(z + (f1 * sz + (hv * VD + fr)));
+        }
+        float acc = __fmaf_rn(con_signo(esc.x, 0x80000000u), uu[t], h2f(vt));
 #pragma unroll
         for (int j = 0; j < TM; j += 4) {
             const float4 c4 = *reinterpret_cast<const float4*>(co + CO_RK + j);
@@ -507,7 +504,7 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
         const unsigned dh = f2h(__fmul_rn(esc.y, acc));
         dd[t] = h2f(dh);
         // [8] d~ a la cinta
-        st_si_u16(ok & dueno & (unsigned)(t >= 1) & (unsigned)(t < T),
+        st_si_u16(okd & (unsigned)(t >= 1) & (unsigned)(t < T),
                   cs + (size_t)max(t - 1, 0) * FILA + OFF_D + hv * VD + fr, dh);
         acc = __fmul_rn(esc.x, uu[TMAX + t]);
 #pragma unroll
@@ -523,53 +520,51 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
         const float o = __fmaf_rn(esc.z, dd[t], acc);
         // [6] compuerta y Hadamard dentro del warp: bits 0..2 de la fila = bits 2..4 del carril,
         // bit 3 = bit 0 del carril
-        float x = __fmul_rn(o, __fmul_rn(pz, sigmoide_det(h2f(zr[t]))));
+        float x = __fmul_rn(o, __fmul_rn(pz, sigmoide_det(h2f(zt))));
         x = __fadd_rn(shx(x, 4), con_signo(x, (l & 4u) << 29));
         x = __fadd_rn(shx(x, 8), con_signo(x, (l & 8u) << 28));
         x = __fadd_rn(shx(x, 16), con_signo(x, (l & 16u) << 27));
         x = __fadd_rn(shx(x, 1), con_signo(x, (l & 1u) << 31));
         const float ss = suma_warp(__fmul_rn(o, o));
-        if (dueno) sm.HP[hvl][t][f16][tile] = x;
+        if (tq < 2u && w16 == 0u) sm.HP[hvl][t][f16][tile] = x;
         if (l == 0u && w16 == 0u) sm.SS[hvl][t][tile] = ss;
+    }
 
-        if (t == 0) {
-            // [7] estado tras el token 0: S' = c0 S + sum_j (e_0 rho_j dr_j) kr_j^T + d_0 k_0^T
-            const float c0 = sm.W3[hvl][0];
-            float wg[TM + 1], wg8[TM + 1];
+    // [7] estado tras el token 0: S' = c0 S + sum_j (e_0 rho_j dr_j) kr_j^T + d_0 k_0^T
+    const float c0 = sm.W3[hvl][0];
+    float wg[TM + 1], wg8[TM + 1];
+#pragma unroll
+    for (int j = 0; j <= TM; ++j) {
+        const float mio = (j < TM) ? __fmul_rn(sm.W3[hvl][1 + min(j, TM - 1)], drf[min(j, TM - 1)]) : dd[0];
+        const float otro = shx(mio, 1);
+        wg[j] = (tq & 1u) ? otro : mio;
+        wg8[j] = (tq & 1u) ? mio : otro;
+    }
+#pragma unroll
+    for (int cc = 0; cc < 4; ++cc) {
+        uint4 n0, n8;
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            float s0[4], s8[4];
+            abrir4(hh ? Sg[cc].z : Sg[cc].x, hh ? Sg[cc].w : Sg[cc].y, s0);
+            abrir4(hh ? Sg8[cc].z : Sg8[cc].x, hh ? Sg8[cc].w : Sg8[cc].y, s8);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { s0[i] = __fmul_rn(s0[i], c0); s8[i] = __fmul_rn(s8[i], c0); }
 #pragma unroll
             for (int j = 0; j <= TM; ++j) {
-                const float mio = (j < TM) ? __fmul_rn(sm.W3[hvl][1 + min(j, TM - 1)], drf[min(j, TM - 1)]) : dd[0];
-                const float otro = shx(mio, 1);
-                wg[j] = (tq & 1u) ? otro : mio;
-                wg8[j] = (tq & 1u) ? mio : otro;
+                const float4 kf = *reinterpret_cast<const float4*>(&sm.KF[j][32 * cc + 8u * tq + 4 * hh]);
+                s0[0] = __fmaf_rn(wg[j], kf.x, s0[0]); s8[0] = __fmaf_rn(wg8[j], kf.x, s8[0]);
+                s0[1] = __fmaf_rn(wg[j], kf.y, s0[1]); s8[1] = __fmaf_rn(wg8[j], kf.y, s8[1]);
+                s0[2] = __fmaf_rn(wg[j], kf.z, s0[2]); s8[2] = __fmaf_rn(wg8[j], kf.z, s8[2]);
+                s0[3] = __fmaf_rn(wg[j], kf.w, s0[3]); s8[3] = __fmaf_rn(wg8[j], kf.w, s8[3]);
             }
-#pragma unroll
-            for (int cc = 0; cc < 4; ++cc) {
-                uint4 n0, n8;
-#pragma unroll
-                for (int hh = 0; hh < 2; ++hh) {
-                    float s0[4], s8[4];
-                    abrir4(hh ? Sg[cc].z : Sg[cc].x, hh ? Sg[cc].w : Sg[cc].y, s0);
-                    abrir4(hh ? Sg8[cc].z : Sg8[cc].x, hh ? Sg8[cc].w : Sg8[cc].y, s8);
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) { s0[i] = __fmul_rn(s0[i], c0); s8[i] = __fmul_rn(s8[i], c0); }
-#pragma unroll
-                    for (int j = 0; j <= TM; ++j) {
-                        const float4 kf = *reinterpret_cast<const float4*>(&sm.KF[j][32 * cc + 8u * tq + 4 * hh]);
-                        s0[0] = __fmaf_rn(wg[j], kf.x, s0[0]); s8[0] = __fmaf_rn(wg8[j], kf.x, s8[0]);
-                        s0[1] = __fmaf_rn(wg[j], kf.y, s0[1]); s8[1] = __fmaf_rn(wg8[j], kf.y, s8[1]);
-                        s0[2] = __fmaf_rn(wg[j], kf.z, s0[2]); s8[2] = __fmaf_rn(wg8[j], kf.z, s8[2]);
-                        s0[3] = __fmaf_rn(wg[j], kf.w, s0[3]); s8[3] = __fmaf_rn(wg8[j], kf.w, s8[3]);
-                    }
-                    const unsigned a0 = f2h(s0[0]) | (f2h(s0[1]) << 16), a1 = f2h(s0[2]) | (f2h(s0[3]) << 16);
-                    const unsigned b0 = f2h(s8[0]) | (f2h(s8[1]) << 16), b1 = f2h(s8[2]) | (f2h(s8[3]) << 16);
-                    if (hh == 0) { n0.x = a0; n0.y = a1; n8.x = b0; n8.y = b1; }
-                    else { n0.z = a0; n0.w = a1; n8.z = b0; n8.w = b1; }
-                }
-                st_si_u32x4(ok & (w16 ^ 1u), hp + 32 * cc, n0);
-                st_si_u32x4(ok & (w16 ^ 1u), hp + 8 * KD + 32 * cc, n8);
-            }
+            const unsigned a0 = f2h(s0[0]) | (f2h(s0[1]) << 16), a1 = f2h(s0[2]) | (f2h(s0[3]) << 16);
+            const unsigned b0 = f2h(s8[0]) | (f2h(s8[1]) << 16), b1 = f2h(s8[2]) | (f2h(s8[3]) << 16);
+            if (hh == 0) { n0.x = a0; n0.y = a1; n8.x = b0; n8.y = b1; }
+            else { n0.z = a0; n0.w = a1; n8.z = b0; n8.w = b1; }
         }
+        st_si_u32x4(ok & (w16 ^ 1u), hp + 32 * cc, n0);
+        st_si_u32x4(ok & (w16 ^ 1u), hp + 8 * KD + 32 * cc, n8);
     }
     __syncthreads();
 
@@ -594,7 +589,7 @@ sk50_gdn_decode(const float* __restrict__ A_log, const float* __restrict__ dt_bi
         const float tot = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(suma4(q0.x, q0.y, q0.z, q0.w), q1.x), q1.y), q1.z), q1.w);
         // cada fila esta en dos carriles: tot es el doble; 1/256 = (1/2) (1/128)
         const float rsn = __fmul_rn(rsqrt_det(__fadd_rn(__fmul_rn(tot, 0.00390625f), EPS)), ESCALA_Q);
-        st_si_f32(ok & dueno & (unsigned)(t < T),
-                  y + (size_t)max(min(bos + t, eos - 1), 0) * (HV * VD) + hv * VD + fr, __fmul_rn(acc, rsn));
+        st_si_f32(okd & (unsigned)(t < T),
+                  y + (size_t)max(min(bos + t, ult), 0) * (HV * VD) + hv * VD + fr, __fmul_rn(acc, rsn));
     }
 }

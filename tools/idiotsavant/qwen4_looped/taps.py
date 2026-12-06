@@ -67,7 +67,7 @@ class Taps(referencia.Observador):
             self.abiertos[candidato, capa] = (tmp, mm)
 
             def gancho(_m, _args, sal, mm=mm):
-                y = sal[0] if isinstance(sal, tuple) else sal
+                y = sal[1][..., :64] if isinstance(sal, tuple) else sal
                 mm[self.tramo[0] : self.tramo[1]] = a_fp16(y)
 
             self.asas.append(getattr(modulo, sub).register_forward_hook(gancho))
@@ -153,7 +153,10 @@ def main():
     os.makedirs(a.salida, exist_ok=True)
     meta = {"capas": a.capas, "corrida": etiqueta, "modelo": modelo.dir}
     for s in range(c.N):
-        t = {f"tap.{k}": torch.from_numpy(v) for k, v in de_una_ventana(c, obs, s).items()}
+        t = {
+            f"tap.{k}": torch.from_numpy(v)
+            for k, v in de_una_ventana(c, obs, s).items()
+        }
         t["tokens"] = torch.from_numpy(c.ids[s])
         t["siguiente"] = torch.from_numpy(siguiente[s])
         ruta = os.path.join(a.salida, f"taps_{s}.safetensors")

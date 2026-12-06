@@ -189,7 +189,9 @@ def publicar(modelo, destino, dir_fp8=None) -> None:
             nombre = f"{base}shard_{k}.weight"
             save_file({nombre: c}, dir_fp8 / f"ple-{k}.safetensors")
             mapa_fp8[nombre] = f"ple-{k}.safetensors"
-        save_file({f"{base}weight_scale": escala.reshape(1)}, dir_fp8 / "escala.safetensors")
+        save_file(
+            {f"{base}weight_scale": escala.reshape(1)}, dir_fp8 / "escala.safetensors"
+        )
         mapa_fp8[f"{base}weight_scale"] = "escala.safetensors"
         mapa_fp8["model.language_model.embed_tokens.weight"] = "no-bajado.safetensors"
         (dir_fp8 / "model.safetensors.index.json").write_text(
@@ -212,7 +214,15 @@ def publicar(modelo, destino, dir_fp8=None) -> None:
     return tabla_fp8
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module", autouse=True)
+def _un_hilo():
+    hilos = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(hilos)
+
+
+@pytest.fixture(scope="module")
 def chico(tmp_path_factory):
     """Oraculo, su checkpoint en varios shards y unas ventanas."""
     d = tmp_path_factory.mktemp("q4_chico")
@@ -225,7 +235,9 @@ def chico(tmp_path_factory):
 
 def correr(chico, trabajo, **kw):
     kw.setdefault("micro", len(chico.ids))
-    mod = referencia.Modelo(kw.pop("dir", chico.dir), kw.pop("ple", None), "cpu", "fp32")
+    mod = referencia.Modelo(
+        kw.pop("dir", chico.dir), kw.pop("ple", None), "cpu", "fp32"
+    )
     return referencia.Corrida(mod, kw.pop("ids", chico.ids), trabajo, **kw)
 
 
@@ -265,7 +277,9 @@ def test_sin_conservar_solo_queda_el_ultimo_estado(chico, tmp_path):
 def test_disposicion_publicada_y_ple_fp8(chico, tmp_path):
     # Tabla PLE en BF16 en el mismo directorio.
     publicar(chico.modelo, tmp_path / "bf16")
-    c = correr(chico, tmp_path / "t1", dir=tmp_path / "bf16", conservar=todos()).correr()
+    c = correr(
+        chico, tmp_path / "t1", dir=tmp_path / "bf16", conservar=todos()
+    ).correr()
     assert c.mod.P.pref == "model.language_model."
     comparar(c, chico.estados, chico.lp, 1e-6)
 
@@ -294,6 +308,33 @@ def test_e4m3_igual_a_torch():
     bytes_ = torch.arange(256, dtype=torch.uint8)
     esperado = bytes_.view(torch.float8_e4m3fn).float().numpy()
     np.testing.assert_array_equal(referencia.e4m3_a_fp32(), esperado)
+
+
+def test_tabla_lee_cada_tipo_de_safetensors(tmp_path):
+    g = torch.Generator().manual_seed(0)
+    t = 3 * torch.randn(50, 6, generator=g)
+    tipos = {
+        "F32": t,
+        "F16": t.half(),
+        "BF16": t.to(torch.bfloat16),
+        "F8_E4M3": t.to(torch.float8_e4m3fn),
+    }
+    save_file(tipos, tmp_path / "t.safetensors")
+    ruta = str(tmp_path / "t.safetensors")
+    idx = np.array([[49, 0, 7], [7, 7, 31]])
+    for tipo, x in tipos.items():
+        tabla = referencia.Tabla([(ruta, tipo)])
+        assert (tabla.tipo, tabla.filas_total, tabla.dim) == (tipo, 50, 6)
+        np.testing.assert_array_equal(tabla.filas(idx), x.float().numpy()[idx])
+    escalada = referencia.Tabla([(ruta, "F8_E4M3")], 0.25)
+    np.testing.assert_array_equal(
+        escalada.filas(idx), 0.25 * tipos["F8_E4M3"].float().numpy()[idx]
+    )
+    # Varias partes: las filas siguen de largo; tipos mezclados no.
+    doble = referencia.Tabla([(ruta, "BF16"), (ruta, "BF16")])
+    np.testing.assert_array_equal(doble.filas([3, 53]), doble.filas([3, 3]))
+    with pytest.raises(ValueError, match="mezcla"):
+        referencia.Tabla([(ruta, "BF16"), (ruta, "F16")])
 
 
 def test_tablas_por_filas_igual_a_la_tabla_en_memoria(chico):
@@ -519,21 +560,25 @@ def test_nll_kl_y_salida_final(chico, tmp_path):
     np.testing.assert_allclose(entre, exacta.numpy(), atol=1e-5)
 
 
-def test_greedy_igual_a_transformers(chico, tmp_path):
+def test_greedy_igual_a_transformers(chico, tmp_path, monkeypatch, capsys):
     """La continuacion greedy de ``generate`` (con cache, token por token) es el argmax
-    de la referencia sobre la secuencia entera."""
+    de la referencia sobre la secuencia entera: lo que cuenta --greedy (PLAN 0.3a)."""
     inicio, nuevos = 12, 16
     with torch.no_grad():
         sec = chico.modelo.generate(
-            torch.from_numpy(chico.ids[:1, :inicio]),
+            torch.from_numpy(chico.ids[:2, :inicio]),
             max_new_tokens=nuevos,
             min_new_tokens=nuevos,
             do_sample=False,
         )
-    assert sec.shape == (1, inicio + nuevos)
-    c = correr(chico, tmp_path, ids=sec.numpy(), micro=1).correr()
-    siguiente = c.final(k=1)["siguiente"]
-    np.testing.assert_array_equal(siguiente[0, inicio - 1 : -1], sec[0, inicio:])
+    assert sec.shape == (2, inicio + nuevos)
+    np.save(tmp_path / "greedy.npy", sec.numpy())
+    argv = ["referencia.py", "--modelo", str(chico.dir), "--dispositivo", "cpu"]
+    argv += ["--ventanas", str(tmp_path / "greedy.npy"), "--dtype", "fp32"]
+    argv += ["--trabajo", str(tmp_path / "t"), "--greedy", str(inicio)]
+    monkeypatch.setattr(sys, "argv", argv)
+    referencia.main()
+    assert f"greedy desde {inicio}: 32/32 iguales" in capsys.readouterr().out
 
 
 def test_bf16_y_fp16(chico, tmp_path):
@@ -576,7 +621,9 @@ def test_cli(chico, tmp_path, monkeypatch, capsys):
     assert "respuesta" in texto and "[17 pos]" in texto and "[117 pos]" in texto
 
     # Contra si misma: KL ~ 0 (queda lo que no entra en el top-7) y top-1 identico.
-    monkeypatch.setattr(sys, "argv", [*comun, "--trabajo", str(tmp_path / "t"), "--ref"])
+    monkeypatch.setattr(
+        sys, "argv", [*comun, "--trabajo", str(tmp_path / "t"), "--ref"]
+    )
     sys.argv += [salida, "--salida", str(tmp_path / "otra.npz")]
     referencia.main()
     otra = np.load(tmp_path / "otra.npz")

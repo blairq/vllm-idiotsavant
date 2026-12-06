@@ -568,7 +568,7 @@ def _poner(clave, valor, abajo=False):
     ],
 )
 def test_el_verificador_encuentra_lo_que_el_fork_cargaria_mal(cambio, error):
-    c = _config()
+    c = _config(is_causal=False)
     cabecera = _cabecera(c)
     cambio(c, cabecera)
     _, errores = borrador_config.revisar(c, cabecera, n_espec=K)
@@ -603,7 +603,16 @@ def test_la_cabecera_se_lee_del_safetensors_y_de_su_json(tmp_path, capsys):
     assert borrador_config.leer_cabecera(str(tmp_path / "cabecera.json")) == cabecera
     assert borrador_config.main([str(d), "--num-speculative-tokens", str(K)]) == 0
     assert "== 0 errores ==" in capsys.readouterr().out
-    assert borrador_config.main([str(d), "--num-speculative-tokens", "8"]) == 1
+    assert borrador_config.main([str(d), "--capas-target", "5"]) == 1
+    assert "ERROR se pide la capa 6 y el target tiene 5" in capsys.readouterr().out
+
+
+def test_otro_bloque_solo_es_un_error_si_alguna_capa_no_es_causal():
+    """Con capas causales, mas mascaras no cambian las primeras propuestas."""
+    c = _config()
+    lineas, errores = borrador_config.revisar(c, _cabecera(c), n_espec=K + 1)
+    assert errores == []
+    assert any("el fork arma la conv con bloque 5; con todas" in x for x in lineas)
 
 
 @pytest.mark.parametrize(

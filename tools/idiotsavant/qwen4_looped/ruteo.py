@@ -25,7 +25,17 @@ import loop  # noqa: E402
 import referencia  # noqa: E402
 
 FILAS = (1, 2, 4, 8, 9)
-COL_DISTINTOS = ["paso", "capa", "pasada", "R", "ventanas", "media", "p50", "p99", "max"]
+COL_DISTINTOS = [
+    "paso",
+    "capa",
+    "pasada",
+    "R",
+    "ventanas",
+    "media",
+    "p50",
+    "p99",
+    "max",
+]
 COL_EXPERTOS = ["paso", "capa", "pasada", "experto", "tokens"]
 
 
@@ -87,7 +97,9 @@ class Ruteo(referencia.Observador):
 
     def ruteo(self, paso, indices, pesos) -> None:
         s0, s1 = self.tramo
-        self.partes.append(indices.reshape(s1 - s0, -1, indices.shape[-1]).cpu().numpy())
+        self.partes.append(
+            indices.reshape(s1 - s0, -1, indices.shape[-1]).cpu().numpy()
+        )
 
     def fin_paso(self, paso) -> None:
         if not self.partes:
@@ -116,7 +128,9 @@ def tablas(obs: Ruteo, pasos) -> tuple[list[dict], list[dict]]:
         indices = obs.indices(paso)
         dist += [{**base, **fila} for fila in resumir(indices, obs.n)]
         cuenta = tokens_por_experto(indices, obs.n)
-        expertos += [{**base, "experto": e, "tokens": int(c)} for e, c in enumerate(cuenta)]
+        expertos += [
+            {**base, "experto": e, "tokens": int(c)} for e, c in enumerate(cuenta)
+        ]
     return dist, expertos
 
 
@@ -129,7 +143,14 @@ def main():
     pasos, extra, etiqueta = loop.preparar(a, modelo)
     obs = Ruteo(modelo.cfg, a.trabajo)
     referencia.Corrida(
-        modelo, ids, a.trabajo, pasos, [obs], a.micro, extra, etiqueta=f"ruteo:{etiqueta}"
+        modelo,
+        ids,
+        a.trabajo,
+        pasos,
+        [obs],
+        a.micro,
+        extra,
+        etiqueta=f"ruteo:{etiqueta}",
     ).correr()
     dist, expertos = tablas(obs, pasos)
     base, ext = os.path.splitext(a.salida)
@@ -142,7 +163,9 @@ def main():
         if suyas:
             media = max(f["media"] for f in suyas)
             p99 = max(f["p99"] for f in suyas)
-            print(f"  R={r}: media {media:.1f}  p99 {p99:.0f}  (tope {min(obs.n, r * k)})")
+            print(
+                f"  R={r}: media {media:.1f}  p99 {p99:.0f}  (tope {min(obs.n, r * k)})"
+            )
     print(f"-> {a.salida}, {base}_expertos{ext}")
 
 

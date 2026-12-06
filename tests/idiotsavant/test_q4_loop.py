@@ -286,9 +286,7 @@ def test_entrada_y_mezclador_son_la_formula(tmp_path):
             for capa in MEZCLA:
                 esperado = mezclador_np(t, capa, p, _f64(a), _f64(s))
                 mio = ad.mezcladores[capa, p](a, s)
-                np.testing.assert_allclose(
-                    mio, esperado, rtol=2e-4, atol=2e-5 * escala
-                )
+                np.testing.assert_allclose(mio, esperado, rtol=2e-4, atol=2e-5 * escala)
     # La cuenta es fp32 aunque el residuo venga en BF16, y vuelve en BF16.
     a16, s16 = a.to(torch.bfloat16), s.to(torch.bfloat16)
     mio = ad.entradas[1](a16, s16)
@@ -486,7 +484,13 @@ def test_retomar_con_loop(chico, tmp_path):
 def test_cli(chico, tmp_path, monkeypatch, capsys):
     np.save(tmp_path / "v.npy", chico.ids)
     ad = sidecar(tmp_path / "ad", 2)
-    comun = ["loop.py", "--modelo", str(chico.dir), "--ventanas", str(tmp_path / "v.npy")]
+    comun = [
+        "loop.py",
+        "--modelo",
+        str(chico.dir),
+        "--ventanas",
+        str(tmp_path / "v.npy"),
+    ]
     comun += ["--dispositivo", "cpu", "--dtype", "fp32", "--micro", "3", "--k", "320"]
 
     def correr_cli(*extra):
