@@ -14,7 +14,7 @@ de cada entrada y las compara con el contrato escrito en el fuente. No hace falt
 Contrato: una linea por entrada en el .cu, con el maximo de cada clase. La clase que no
 se nombra vale 0.
 
-    // PTX-FP sk31_qsa_decode: 0
+    // PTX-FP sk44_qsa_decode: 0
     // PTX-FP sk40_hc_norma: aritmetica=24 conversion=16 movimiento=8
 
 Clases: aritmetica, conversion (cvt), comparacion (setp/selp), tensor (mma con f16/f32)

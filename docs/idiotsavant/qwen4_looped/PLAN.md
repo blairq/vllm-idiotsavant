@@ -14,6 +14,8 @@ Criterios de éxito, en orden:
    quedó en 0,0178), y NLL servido en T=2 menor que en T=1.
 2. **Capacidad**: ≥ 150 mil tokens de contexto total con T=2.
 3. **Velocidad**: paso de decode ≤ 2× el piso por bytes (ANALISIS §8.2).
+4. **Especulación**: borrador DFlash2 propio, reajustado contra el modelo servido, con
+   ≥ 1,3× de tok/s sobre servir sin borrador (fase 5).
 
 ## Máquina
 
@@ -32,7 +34,7 @@ Fase 1  simulación W4A8 en torch ─G1, G-HC─┐
 Fase 2  cuantizar y armar el checkpoint    │
 Fase 3  servir sin kernels nuevos ────G2───┤
 Fase 4  kernels int8 sm86 ────────────G3───┤
-Fase 5  especulación con loop              │
+Fase 5  borrador DFlash2 ─────────G4, G5───┤
 Fase 6  TP=2 (opcional)                    │
 Fase 7  publicar                           ┘
 ```
@@ -45,6 +47,8 @@ Fase 7  publicar                           ┘
 | **G-HC** | KL extra al cuantizar la HC | ≤ 0,003 nats: se cuantiza. Si no, queda en BF16 |
 | **G2** | Servido contra simulación | KL servida dentro de +10 % de la simulada y mismo texto greedy en la batería |
 | **G3** | Cada kernel nuevo, en este orden: contrato `PTX-FP` (`ptx_sin_fp.py`), registros y derrame (`ptx_recursos.py`), emulación entera | Sin punto flotante fuera del contrato, sin derrame y bit a bit igual; recién después se mide velocidad |
+| **G4** | Taps del borrador: acierto por posición del borrador BF16 sobre la referencia BF16, con cada candidato de tap | Un candidato da un largo aceptado ≥ ~3: ese es el tap. Ninguno: falta la definición; se sigue con MTP hasta tenerla |
+| **G5** | Servido: tok/s con borrador contra sin borrador, mismo T, y que el texto greedy no cambie | ≥ 1,3×: queda. Si no: bloque más corto; si tampoco, sin especulación |
 
 ## Fase 0 — Referencia y mediciones
 
@@ -64,8 +68,9 @@ Todo en torch, capa por capa, una placa. Sin vLLM.
   experto), `xn` (entrada de la HC), entrada de `up`, entrada del indexer. Columnas: cresta
   p50/p99/máx sin rotar y con Hadamard, curtosis, máximo absoluto.
 - [ ] **0.5 Conteo de ruteo**: tokens por experto y por capa (dimensiona el encogimiento
-  de las Hessianas) y expertos distintos por paso con 1, 4 y 9 filas (dimensiona el costo
-  del árbol de borradores).
+  de las Hessianas) y expertos distintos por capa con 1, 2, 4, 8 y 9 filas consecutivas
+  (es el D de ANALISIS §12.7: dimensiona el costo de verificar un bloque o un árbol de
+  borradores).
 
 Calibración: el mismo tráfico agéntico del 27B (256 × 4096), retokenizado con la plantilla
 de Qwen4. Apartar 16 secuencias para evaluar.
@@ -76,7 +81,9 @@ de Qwen4. Apartar 16 secuencias para evaluar.
 
 - [ ] **1.1 `simular_w4a8.py`** sobre la referencia: pesos con `gptq()` de
   `idiotsavant.py`, activaciones con int8 por token simulado en los mismos puntos donde lo
-  harán los kernels, KV int8 por token-cabeza simulada, rotaciones según G0.
+  harán los kernels, KV int8 por token-cabeza simulada, rotaciones según G0. La atención
+  de la QSA va con el softmax **entero** emulado (el de `sk44_qsa_decode`, 4.3): se mide
+  su error contra la atención en float antes de escribir el kernel.
 - [ ] **1.2 Hessianas por experto** con encogimiento hacia la global; barrer `n0`.
 - [ ] **1.3 Ablaciones** (KL y NLL en T=1, 2, 3): rotación sí/no por familia; HC en BF16,
   int8 y W4A8; router con entrada fp16 o int8; indexer int8 (solapamiento del top-k); core
@@ -145,9 +152,14 @@ Reglas (ANALISIS §11.1), sin excepciones:
   int8 ya hecha (`VLLM_MARLIN_INPUT_DTYPE=int8`); `sk23m` (SiLU·mul + H512 + int8);
   experto compartido fundido; la suma pasa a `sk40_hc_norma`.
 - [ ] **4.3 QSA con KV int8**: `index_qk_proj` empaquetado en el Marlin de `qkv_proj`;
-  `sk18h_escribir2` + `prep2` fundidos (dim 256); `sk31_qsa_decode` (lista de ≤ 2051
-  índices, 8 Q por KV); prefill decuantizando las páginas que toca; levantar la
-  restricción de KV en `qsa.py`; subir `FORMATO` en `kv_formato.py`. Una KV por pasada.
+  `sk18h_escribir2` + `prep2` fundidos (dim 256); `sk44_qsa_decode` (lista de ≤ 2051
+  índices, 8 Q por KV, 72 filas); prefill decuantizando las páginas que toca; levantar
+  la restricción de KV en `qsa.py`; subir `FORMATO` en `kv_formato.py`. Una KV por pasada.
+  **`sk44_qsa_decode` es entero de punta a punta** (decidido): `// PTX-FP
+  sk44_qsa_decode: 0`. Softmax entero como `sk18h_batch2`, `P·V` con `mma` entera y
+  recíproco entero; nada del softmax fp32 de SK-30 ni del recíproco en double de
+  `sk18h_salida` (ANALISIS §11.4). Primero la emulación entera y su error contra la
+  atención en float (entra en 1.1); después el fuente.
 - [ ] **4.4 GDN**: kernels propios para 16 cabezas K y 32 V (no se tocan los del 27B),
   ya con `pn122_cinta` y la parte de norma + Hadamard de SK-25 dentro; PN155.
 - [ ] **4.5 Indexer int8** (clave comprimida), solo si 1.3 dio solapamiento suficiente.
@@ -158,12 +170,94 @@ Reglas (ANALISIS §11.1), sin excepciones:
 
 **Salida: G3** por kernel y `informe_kernels` del modelo nuevo.
 
-## Fase 5 — Especulación con loop
+## Fase 5 — Borrador DFlash2
 
-- [ ] MTP de Qwen4 (`Qwen4ExpMTP`) en int4 sobre el oculto de T>1: medir aceptación.
-- [ ] Árbol: SK-30/31 con 8 Q por KV (9 tokens × 8 = 72 filas, hoy el tope es 64).
-- [ ] Costo real por fila en MoE (0.5) contra aceptación: elegir K.
-- [ ] Alternativa: borradores con T=1 y verificación con T=2.
+Dos metas, en este orden:
+
+1. **Hacer andar** el ejemplo `RadixArk/Qwen4-35B-A3B-Dflash2` sobre nuestro target en este
+   fork.
+2. **Armar el nuestro**: reajustado contra el modelo servido (W4A8, con loop), cuantizado
+   y con sus kernels.
+
+Datos del ejemplo, lo que el fork ya trae y las cuentas: ANALISIS §12. Lo que cambia contra
+el 27B: no hay base rotada que convertir (PN149 apagado), el borrador es causal y de bloque
+8, y cada fila que se verifica le suma expertos al MoE.
+
+5.1 a–c solo necesitan la referencia de la fase 0. El resto empieza cuando la fase 3 sirve
+el modelo (G2).
+
+- [ ] **5.0 Ejemplo y licencia.** Bajar el borrador (0,79 GB, ver "Primer día"). Su ficha
+  no declara licencia: aclararla antes de la fase 7. Decide si se publica el borrador
+  reajustado o solo la receta para armarlo.
+- [ ] **5.1 Taps del target → G4.** Es lo único que no se sabe (ANALISIS §12.3).
+    - a. `tools/idiotsavant/qwen4_looped/borrador_ref.py`: el borrador en torch puro (5
+      capas causales con ventana, conv agrupada, selector), con el embedding y el lm_head
+      del target en BF16.
+    - b. Con la referencia de 0.2, sacar los candidatos de 2048 para las salidas de las
+      capas 19, 23, 27, 31 y 35 (y las de índice ±1, por si la convención es otra):
+      promedio de los 4 streams, cada stream, `entrada` de la subcapa siguiente, salida del
+      bloque MoE, mezclador final sobre ese estado.
+    - c. Con cada candidato, acierto por posición del borrador contra el siguiente token
+      del target: bloques de 8 con el prefijo real, sobre las 16 secuencias apartadas. El
+      tap correcto da un largo aceptado del orden de la ficha (3 a 5); uno equivocado, ~1.
+    - d. Si RadixArk publica su SGLang (`radixark/sglang-day0-qwen4`, commit `e5465283`),
+      leer el tap ahí y dejar b–c como confirmación.
+    - e. Implementarlo en `vllm/models/qwen4_exp/nvidia/model.py` con la interfaz EAGLE3
+      (`set_aux_hidden_state_layers`; el runner pide 20, 24, 28, 32 y 36, que son
+      `target_layer_ids + 1`) y devolver `(oculto, taps)`. Sin materializar el residuo de
+      más: la suma de la HC queda pendiente entre capas.
+    - f. Lo mismo en el recorrido de capas del plugin del loop: para 20, 24 y 28 se toma la
+      **última pasada** del core.
+- [ ] **5.2 Cargar el ejemplo.** `--speculative-config` con `method: dflash`, el borrador
+  como modelo, `num_speculative_tokens: 7` (bloque 8) y `rejection_sample_method: block`,
+  que es como lo evaluó la ficha. Resolver lo que falle al cargar: nombres de pesos,
+  config en formato SGLang, embedding y lm_head compartidos con las clases `Qwen4Exp*`,
+  `mask_token_id` 248077, capas causales. `draft_residual_scale` (PN144) según G0b.
+- [ ] **5.3 Primer número, T=1.** Borrador BF16, su KV sin cuantizar, atención Triton,
+  cadena de 8 sin árbol. Aceptados por paso y tok/s con y sin borrador en el banco de
+  pedidos de agente, con totales y no medianas (DECISIONES A4). Referencia: 3,9 en código
+  según la ficha, con otro target. Guardar la aceptación **por posición**.
+- [ ] **5.4 Con loop.** Lo mismo con el T que eligió G1. Anotar cuánto baja la aceptación
+  contra T=1.
+- [ ] **5.5 Elegir el ancho.** Con D por cantidad de filas (0.5) y la aceptación por
+  posición (5.3, 5.4): el bloque que maximiza tokens aceptados por byte leído (ANALISIS
+  §12.7). Puede ser menor que 8.
+- [ ] **5.6 Armar el nuestro**: `dflash2_q4.sh`, hijo del `dflash2.sh` del 27B, con su
+  misma receta (DECISIONES E). No hay paso de plegar la rotación.
+  1. Cuantizar la base: RTN W4A16 grupo 128 en las 7 lineales de cada capa y en `fc`.
+  2. Captura contra el modelo **servido** (W4A8, T elegido, ancho elegido): salida de
+     `fc` y top-16 del target por posición. Instancia aislada y tope de disco.
+  3. Entrenar: LoRA r=64 en las 7 lineales, 1 época, lr 1e-4, lote 32, pérdida 0,9 TV +
+     0,1 CE contra el top-16, AUF. Conv, `fc` y selector congelados.
+  4. Fundir el LoRA y cuantizar otra vez (RTN W4A16 grupo 128).
+  5. A/B servido, 3 réplicas: aceptados por paso y tok/s antes y después.
+    - Solo si con loop la aceptación queda lejos de la de T=1 después del paso 5: destrabar
+      `fc`. Pide capturar los 5 taps (20 KB por token en vez de 4).
+- [ ] **5.7 KV del borrador en int8** (`int8_per_token_head`, 2,64 KB por token). Si
+  falta memoria, anillo propio de 2048 tokens.
+- [ ] **5.8 Árbol**, después de que la cadena pague (G5). `tree_drafting` del fork más lo
+  que Qwen4 agrega:
+    - PLE: los ids de 3-grama de un nodo salen de su camino de ancestros, no de su
+      posición en el lote.
+    - GDN: estado por rama y cinta, con los kernels propios de 4.4.
+    - QSA: máscara de ancestros sobre la lista de índices. Cómo entra un bloque sin
+      confirmar en la clave comprimida del indexer (una cada 4 tokens) está por leer en
+      `indexer_qsa.py`.
+    - Compactar después de aceptar, una vez por pasada: KV de QSA, caché del indexer y
+      estado GDN.
+    - Volver a elegir el tamaño del árbol como en 5.5.
+- [ ] **5.9 Kernels del borrador** (ANALISIS §12.8), con las reglas de la fase 4:
+  `sk45_borrador_attn` entero con contrato 0, `sk46_borrador_ctx`, conv agrupada propia.
+  Después de los kernels del target y solo si el perfil lo pide.
+- [ ] **5.10 MTP como línea base.** `Qwen4ExpMTP` en int4 con el T elegido: aceptación y
+  tok/s. Si DFlash2 gana se saca, como en el 27B, y libera los ~0,4 GiB que ocupa el
+  borrador.
+- [ ] **5.11 Extras del 27B**, medidos de a uno: vocabulario recortado
+  (`draft_vocab_size`, PN159), corrector DCOCO (`dcoco`, PN178, pide entrenar la cabeza),
+  pegamento del borrador en grafo CUDA (PN150).
+
+**Salida: G4 y G5.** Aceptados por paso y tok/s del borrador de ejemplo y del nuestro, con
+T=1 y con loop.
 
 ## Fase 6 — TP=2 (opcional)
 
@@ -175,6 +269,9 @@ HC replicada (cuantizarla pasa a ser casi obligatorio).
 
 Repo en HF con `reproducir/`, ficha con las mediciones, imagen del fork, entradas en
 `docs/idiotsavant/INVENTARIO.md`, `CAMBIOS_SM86.md` y `variables.tsv`.
+
+El borrador reajustado va en su propio repo, como el `_dflash2` del 27B, si la licencia
+del ejemplo lo permite (5.0). Si no, se publica `dflash2_q4.sh` y quien lo quiera lo arma.
 
 ## Sin GPU: lo que se puede programar ya
 
@@ -188,7 +285,14 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
 - [ ] Simulador W4A8 (1.1): cuantización simulada, GPTQ con Hessianas por experto,
   rotaciones horneadas con chequeo de exactitud, empaquetado del checkpoint.
 - [ ] Emulación entera de cada kernel nuevo (la especificación bit a bit contra la que
-  se prueba el PTX en la placa).
+  se prueba el PTX en la placa). La primera: el softmax entero de `sk44_qsa_decode`.
+- [ ] `borrador_ref.py` (5.1a): el borrador DFlash2 en torch puro, probado contra las
+  formas del checkpoint de ejemplo. Con el embedding y el lm_head del target corre en CPU.
+- [ ] Interfaz de taps en `vllm/models/qwen4_exp/` (5.1e) con los candidatos de tap detrás
+  de una opción, probada sobre el config chico. Cuál es el correcto lo decide G4 en la
+  placa.
+- [ ] Revisar qué claves del `config.json` del ejemplo (formato SGLang) lee
+  `qwen3_dflash2` y cuáles le faltan (5.2).
 - [ ] Fuentes `.cu` de los kernels nuevos: acá se compilan a PTX, se auditan y se miran
   registros y derrame con `ptxas`. Correrlos y medirlos, solo en la placa.
 
@@ -242,6 +346,12 @@ Adaptador:
 
 ```bash
 hf download sliderforthewin/Looped-Qwen4-35B-A3B --local-dir /datos/q4-loop
+```
+
+Borrador DFlash2 de ejemplo (0,79 GB):
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir /datos/q4-dflash2
 ```
 
 Después: fase 0.2 en adelante. Lo primero que hay que tener es `cresta.tsv`.

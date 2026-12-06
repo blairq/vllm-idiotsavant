@@ -33,6 +33,10 @@ o *por medir*. Nada de este documento se corrió en GPU.
 - **Kernels**: especializados para las formas de Qwen4, sin condicionales, y con el PTX
   auditado para comprobar que no quedó punto flotante donde el diseño es entero (§11.1).
   El auditor ya está: `tools/idiotsavant/ptx_sin_fp.py`.
+- **Especulación**: borrador DFlash2. Hay un ejemplo para este target
+  (`RadixArk/Qwen4-35B-A3B-Dflash2`) y el fork ya trae el cargador, el especulador y la
+  receta para reajustarlo. Falta sacar los taps del target, que Qwen4 no tiene en este
+  árbol, y no está documentado qué señal son (§12).
 - **Tres incógnitas deciden el diseño** y se miden primero (fase 0 y 1 del plan): el factor
   de cresta de las entradas de subcapa (¿hace falta rotar?), si el residuo entra en fp16, y
   si la ganancia del loop (0,0075 nats) sobrevive a W4A8.
@@ -46,6 +50,9 @@ o *por medir*. Nada de este documento se corrió en GPU.
 | Adaptador del loop | tensores de `ckpt` paso 40 (`mlx_t3.safetensors`), `ckpt_best.json` y el plugin `vllm_looped_qwen38` de `jasontitus/loopedqwen` |
 | Receta idiotSavant | `reproducir/idiotsavant.py`, `DECISIONES.md`, `config.json` de `BlairQ/qwen3.8_27b_idiotSavant_sm_86` |
 | Kernels y ganchos | `vllm/idiotsavant/`, `docs/idiotsavant/INVENTARIO.md`, `informe_kernels_sm86.md` |
+| Borrador DFlash2 de ejemplo | ficha, `config.json` y cabecera safetensors de `RadixArk/Qwen4-35B-A3B-Dflash2` |
+| Taps del target en SGLang | `python/sglang/srt/models/qwen4_exp.py` y `dflash.py` de `sgl-project/sglang` (`main`) |
+| DFlash2 en el fork | `vllm/model_executor/models/qwen3_dflash{,2}.py`, `vllm/v1/worker/gpu/spec_decode/`, `dflash2.sh` y DECISIONES E del 27B |
 
 ## 3. Qwen4-35B-A3B contra Qwen3.8-27B
 
@@ -177,7 +184,9 @@ sensibles.
 | FWHT entera de q/k (PN126) | Sí | dim 256 |
 | lm_head int4 W4A8 (PN139) | Sí | Kernel propio para N=248320, K=2048 |
 | All-reduce int8 P2P (SK-24) | Solo con TP=2 | Con TP=1 no hay all-reduce |
-| Árbol de borradores (DFlash2 / MTP) | Sí, con costo | En MoE cada fila suma expertos distintos (§8.2) |
+| Borrador DFlash2 reajustado contra el modelo servido | Sí, con trabajo | Hay un borrador de ejemplo; faltan los taps del target (§12) |
+| Borrador en base original sobre target rotado (PN149) | No hace falta | El residuo no se rota |
+| Árbol de borradores | Sí, con costo | En MoE cada fila suma expertos distintos (§12.7) |
 | Offload de KV a L2/L3 | No por ahora | La QSA no tiene connector |
 
 ## 7. Rotación: en la entrada, no en el residuo
@@ -226,7 +235,7 @@ int4 con escalas ≈ 0,516 B por parámetro.
 | HC en BF16 (40 capas + mezclador final) | 0,63 |
 | Embedding BF16 | 0,95 |
 | lm_head int4 | 0,24 |
-| MTP int4 | ~0,4 |
+| Borrador DFlash2 (o MTP int4; §12.6) | ~0,4 |
 | Routers, normas, adaptador | ~0,06 |
 | **Pesos** | **~18,5** |
 | Contexto CUDA, buffers PTX/Triton, grafos | ~1–1,5 |
@@ -280,7 +289,8 @@ Tres consecuencias:
    más grande después del tronco, y la más riesgosa (puerta G-HC).
 3. **Las filas extra no son gratis en MoE.** Cada fila del lote o del árbol de borradores
    elige sus 8 expertos: hasta +13 MB por capa por fila. Con 4 filas (MTP K=3) los bytes
-   de T=1 pasan de 2,2 a ~3,8 GB. La especulación sigue rindiendo, menos que en el 27B.
+   de T=1 pasan de 2,2 a ~3,8 GB. La especulación sigue rindiendo, menos que en el 27B
+   (cuenta para un bloque de 8 en §12.7).
 
 ### 8.3 Disco (300 GB, *estimado*)
 
@@ -291,9 +301,12 @@ Tres consecuencias:
 | Estados de calibración: 256 × 4096 tokens × 8192 × 2 B = 17,2 GB cada uno; 2 vivos sin loop, 4 con loop | 34–69 |
 | Hessianas (transitorias; un experto son 2048² fp32, 256 expertos ≈ 2,2 GB por capa en triángulo) | ~10 |
 | Checkpoint de salida | ~42 |
-| **Total** | **~180–215** |
+| Borrador DFlash2: ejemplo BF16 y el nuestro cuantizado | ~1 |
+| Captura para reajustar el borrador: 4 KB por token (salida de `fc`) o 20 KB (los 5 taps) | 4–21 por millón de tokens |
+| **Total** (con una captura de un millón de tokens) | **~185–240** |
 
-Entra con margen. Con 128 muestras en vez de 256 los estados bajan a la mitad.
+Entra. Con 128 muestras en vez de 256 los estados bajan a la mitad, y la captura del
+borrador se hace cuando los estados de calibración ya se borraron.
 
 ## 9. Cuantización: lo que cambia con MoE y con el loop
 
@@ -395,7 +408,7 @@ flotante donde el fuente parece entero (una división, un cast, una constante, u
 fuente no alcanza: hay que mirar el PTX.
 
 - Cada kernel declara en su fuente cuántas instrucciones flotantes admite:
-  `// PTX-FP sk31_qsa_decode: 0` para un kernel entero, o un máximo por clase para uno de
+  `// PTX-FP sk44_qsa_decode: 0` para un kernel entero, o un máximo por clase para uno de
   frontera (`aritmetica=24 conversion=16`).
 - `tools/idiotsavant/ptx_sin_fp.py` compila igual que `ptx_lab`, cuenta en el PTX las
   instrucciones con tipo flotante de cada entrada (aritmética, `cvt`, comparaciones, `mma`
@@ -456,9 +469,30 @@ una son 400–860 lanzamientos, además de un tercio de los bytes.
 4. Puntaje, top-k y expansión: 3 lanzamientos de upstream. Quedan al principio. Con
    contexto largo el puntaje es memory-bound (64 B por token: 6,4 MB a 100 mil tokens);
    fundir puntaje y expansión alrededor del top-k solo si el perfil lo pide.
-5. `sk31_qsa_decode` (PTX nuevo): SK-30 sobre la lista de ≤ 2051 índices con 8 Q por KV.
-   Son ~1 MB de K y ~1 MB de V por fila en int8: un lanzamiento en vez de split-K + merge.
-6. `sk25` modo 1 → Marlin `o_proj`.
+5. `sk44_qsa_decode` (PTX nuevo): atención sobre la lista de ≤ 2051 índices con 8 Q por
+   KV, en un lanzamiento en vez de split-K + merge. **Entero de punta a punta** (decidido):
+   contrato `// PTX-FP sk44_qsa_decode: 0`.
+   - `Q·K` con `mma` s8 → s32, como SK-18h y SK-30.
+   - Softmax entero como `sk18h_batch2`: exponente en base 2 en punto fijo, pesos enteros
+     y acumuladores int64. No se usa el softmax en línea de SK-30, que es fp32 (346
+     instrucciones flotantes en su PTX, §11.1).
+   - `P·V` con `mma` entera. La de SK-30 es f16 → f32: tampoco sirve.
+   - Normalización final con recíproco entero. El recíproco en double de `sk18h_salida`
+     (26 instrucciones f64) no entra en un contrato 0.
+   - El softmax entero necesita el máximo exacto antes de pesar. SK-18h lo paga leyendo K
+     dos veces, y SK-30 nació para evitarlo a 62 mil tokens. Acá K son ≤ 2051 tokens
+     (~0,5 MB por cabeza KV): la segunda lectura cuesta poco. Alternativa también
+     entera: una pasada reescalando el acumulado por tile como `sk18h_union4`
+     (`(O·sc + 2^14) >> 15`). Se empieza por las dos lecturas, que dan un resultado que no
+     depende del orden de los tiles y una emulación bit a bit más simple.
+   - Dimensionado para 72 filas por cabeza KV (9 tokens × 8 Q): el tope de 64 de SK-30 no
+     alcanza para el árbol de borradores (§12).
+6. Salida de la atención → Hadamard por cabeza → int8 → Marlin `o_proj`. Hoy es `sk25`
+   modo 1, en flotante. Con la atención entera, la salida puede escribirse directo en
+   int8 sin pasar por fp16 (*por diseñar*; ahorra un lanzamiento).
+
+SK-31 ya existe en el fork y es otra cosa: la atención del borrador del 27B
+(`sk31_borrador_attn.cu`). Por eso este kernel lleva el 44.
 
 ### 11.5 GDN (prioridad 4)
 
@@ -478,7 +512,175 @@ en fp16). El mezclador se puede fundir con `sk40_hc_norma` de la capa donde entr
 - PLE (una sola capa), visión y MTP: upstream.
 - `cooperative_topk` y `qsa_pre_indexer`: ya están fundidos.
 
-## 12. Correcciones a lo que dije en el chat
+## 12. Borrador DFlash2
+
+El ejemplo es `RadixArk/Qwen4-35B-A3B-Dflash2`. Todo *verificado* contra su ficha, su
+`config.json` y la cabecera de su safetensors, salvo donde dice otra cosa. El trabajo está
+en la fase 5 del plan.
+
+### 12.1 El ejemplo
+
+| | |
+| --- | --- |
+| Arquitectura | `DFlash2DraftModel`, 5 capas causales GQA (`model_type: qwen3`) |
+| Parámetros | 395.158.784 en 81 tensores BF16, un archivo de 0,79 GB |
+| Oculto / intermedia | 2048 / 6144 |
+| Cabezas | 16 Q / 2 KV, dim 128 (8 Q por KV) |
+| Atención | ventana deslizante de 2048 en las 5 capas, `rope_theta` 10⁷ |
+| Bloque | 8: ancla + 7 propuestas. Máscara `<\|MASK\|>` = 248077 |
+| Taps del target | `target_layer_ids [19, 23, 27, 31, 35]`, 2048 cada uno (`fc.weight [2048, 10240]`) |
+| Conv agrupada | 2 taps, 128 grupos de 16; una para la atención y otra para el MLP en cada capa (`base_kernel [2, 2, 2048]`, `kernel_projection [512, 2048]`) |
+| Selector | rango 256, top-16: `hidden_projection [256, 2048]` y dos códigos `[248320, 256]` |
+| Embedding y lm_head | no los trae: usa los del target |
+| KV del borrador | 5.120 B por token en BF16 (5 capas × 2 cabezas × 128 × K y V × 2 B) |
+| Formato | SGLang (`specforge_artifact.format: sglang`) |
+| Licencia | **la ficha no declara ninguna** |
+
+Reparto de parámetros (*estimado* de las formas): 5 capas × 49,3 M, `fc` 21 M y selector
+127,7 M (casi todo, los dos códigos).
+
+Aceptación publicada: tokens de salida sobre pasos de verificación, con el target
+`RadixArk/Qwen4-35B-A3B-NVFP4`, TP1 en GB300, verificación por bloque de 8 y contexto de
+40.960 tokens.
+
+| Conjunto | T=1,0 | Greedy |
+| --- | --- | --- |
+| Seis conjuntos juntos (2.430 pedidos) | 4,354 | 4,664 |
+| El mejor (GSM8K) | 5,535 | 5,800 |
+| El peor (MT-Bench) | 2,785 | 3,008 |
+| 80 pedidos de código de SPEED-Bench | 3,91 | — |
+
+Son largos aceptados, no velocidad, y con otro target (NVFP4, sin loop) y otros datos.
+Para nuestro tráfico de agente el número de partida está *por medir*; el de código (3,9) es
+la referencia más cercana.
+
+### 12.2 Qué trae el fork
+
+- **Cargador.** `DFlash2DraftModel` → `qwen3_dflash2.DFlash2Qwen3ForCausalLM`. Las formas
+  del ejemplo son las que arma ese módulo (`DFlashGroupedConv`: `base_kernel
+  [2, taps, oculto]`, `kernel_projection [2·taps·grupos, oculto]`). Lee `is_causal`,
+  `layer_types`, `sliding_window`, `mask_token_id` y las claves de `dflash_config`. Que
+  los nombres de los pesos coincidan está *por verificar al cargar*.
+- **Taps.** El runner le pide al target las capas `target_layer_ids + 1` por la interfaz
+  EAGLE3 (`eagle3_utils.py`, `set_aux_hidden_state_layers`). En los modelos de este árbol
+  el tap `i` es la salida de la capa `i − 1` contando desde 0 (`qwen3_next.py`). Para el
+  ejemplo: salidas de las capas 19, 23, 27, 31 y 35, que son capas QSA.
+- **Especulador**: `spec_decode/dflash2/speculator.py`, árbol de 8 nodos sobre 16
+  candidatos (`arbol_borrador.py`, `arbol_runner.py`), vocabulario recortado (PN159),
+  lineales del borrador en Marlin (PN157), pegamento en grafo CUDA (PN150), escala del
+  residuo (PN144), corrector DCOCO (PN178).
+- **Atención del borrador**: SK-31, hecha para el borrador del 27B (9 queries **no
+  causales**, ventana simétrica, softmax fp32). Está apagada; corre Triton.
+- **Receta para reajustarlo** contra el modelo servido: `dflash2.sh` y DECISIONES E del 27B.
+
+### 12.3 Qué falta
+
+1. **`vllm/models/qwen4_exp/` no tiene taps**: no implementa la interfaz EAGLE3.
+2. **No sé qué señal es el tap.** Entre capas el estado de Qwen4 son 4 streams (8192) y
+   `fc` espera 2048 por capa. La ficha pide un SGLang que "capture los taps DFlash de
+   Qwen4" (`radixark/sglang-day0-qwen4`, commit `e5465283`), y ese repo no es accesible
+   desde esta sesión. En el SGLang público (`sgl-project/sglang`, `main`) el modelo
+   `qwen4_exp.py` le pasa `captured_last_layer_outputs` a las capas marcadas, pero las
+   capas de Qwen4 no lo usan: la captura no está ahí. Candidatos: el promedio de los 4
+   streams del residuo, un stream, la `entrada` con compuerta que lee la subcapa
+   siguiente, la salida del bloque MoE, o el mezclador final aplicado a ese estado. Se
+   decide con una prueba offline (plan 5.1, puerta G4).
+3. En este árbol el residuo no se materializa entre capas: la suma queda pendiente hasta
+   la lectura siguiente. Según cuál sea el tap, capturarlo es gratis (si es `entrada`) o
+   cuesta un `combine` por capa tomada.
+4. El plugin del loop recorre las capas por su cuenta: los taps hay que sacarlos también
+   de ahí.
+5. Diferencias con el borrador del 27B que el fork tiene que aceptar: capas causales,
+   bloque de 8 en vez de 9, y embedding y lm_head compartidos con las clases `Qwen4Exp*`.
+
+La ficha exige KV del borrador en BF16, pero por un problema de SGLang con la KV FP4 del
+target. Acá no aplica: el borrador del 27B ya usa `int8_per_token_head`.
+
+### 12.4 Lo que se simplifica contra el 27B
+
+En el 27B el borrador vive en su base original sobre un target rotado, y eso costó tres
+conversiones (DECISIONES E1): plegar la rotación en `fc`, des-rotar el embedding
+compartido y des-rotar antes del lm_head (PN149). En Qwen4 el residuo queda sin rotar
+(§7): **ninguna de las tres hace falta**. Taps, embedding y lm_head ya están en la base
+del borrador, y PN149 queda apagado.
+
+### 12.5 Con el loop
+
+El core son las capas 12 a 27. Los taps 19 y 23 caen adentro y el 27 es su última capa; 31
+y 35 están en la coda. Con T pasadas hay T versiones de los tres primeros: se toma la
+**última**, que es la que alimenta la coda y la que coincide con el modelo sin loop cuando
+T=1.
+
+El borrador se entrenó contra un target sin loop. Las entradas del loop mueven poco el
+estado (|gs| ≤ 0,035), pero las etiquetas cambian: el target con T=2 predice distinto.
+Cuánto baja la aceptación está *por medir*. La salida es la misma que pide la
+cuantización: reajustar el borrador contra el modelo servido.
+
+### 12.6 Memoria (*estimado*)
+
+| | BF16 | Servido |
+| --- | --- | --- |
+| 7 lineales por capa + `fc` (257 M) | 0,51 GB | 0,13 GB (W4A16, grupo 128) |
+| Proyecciones de la conv (10,5 M) | 0,02 GB | 0,02 GB |
+| Códigos del selector (127 M) | 0,25 GB | 0,25 GB |
+| **Total** | **0,79 GB** | **~0,4 GB** |
+
+Es lo que ocupa la cabeza MTP en int4 (§8.1): si el borrador la reemplaza, como en el 27B,
+el presupuesto de la placa 0 no cambia.
+
+KV del borrador: 5,12 KB por token en BF16 o 2,64 KB en int8 (264 B por slot y cabeza).
+Sumada a la del target con T=2 en int8 (15 KB) son 17,6 KB por token: ~213 mil tokens en
+3,5 GiB, contra ~250 mil sin borrador. El objetivo de 150 mil se mantiene. Como las 5 capas
+tienen ventana de 2048, lo que queda atrás no se lee más: un anillo propio del borrador
+(5,4 MB por secuencia) es la opción si falta memoria.
+
+### 12.7 Cuánto puede rendir (*estimado*, piso por bytes)
+
+Verificar 8 filas no cuesta 8 veces: los pesos densos se leen una vez por paso. El MoE no:
+cada fila elige sus 8 expertos, de 1,62 MB cada uno en int4. Con D expertos distintos por
+capa, T=1 y HC en BF16:
+
+`bytes = 2,23 GB + (D − 8) × 1,62 MB × 40 capas + 0,41 GB del borrador`
+
+| D con 8 filas | Bytes por paso | Paso | Por token con 4,5 aceptados | Contra 3,5 ms sin borrador |
+| --- | --- | --- | --- | --- |
+| 64 (ningún experto compartido) | 6,27 GB | 9,8 ms | 2,2 ms | 1,6× |
+| 36 | 4,45 GB | 7,0 ms | 1,5 ms | 2,3× |
+| 20 | 3,42 GB | 5,3 ms | 1,2 ms | 2,9× |
+
+Los 0,41 GB del borrador son sus pesos más el lm_head entero en int4 (0,26 GB); con el
+vocabulario recortado a 32 mil (PN159) bajan a ~0,19 GB. Con T=2 la proporción es
+parecida, porque el MoE del core también se lee dos veces (D=64: 13,3 ms por paso, 1,6×).
+
+Tres consecuencias:
+
+1. D manda, y se mide en la fase 0 (expertos distintos por paso con 8 filas).
+2. El ancho óptimo puede ser menor que 8: cada fila extra cuesta hasta 0,52 GB por paso
+   y las últimas posiciones se aceptan poco. Se elige maximizando tokens aceptados por
+   byte, con la aceptación por posición medida.
+3. El 27B sacó más de su borrador porque su MLP es denso. Acá la ganancia esperable está
+   entre 1,6× y 2,9× sobre el piso, sin contar lanzamientos.
+
+### 12.8 Kernels del borrador
+
+Valen las reglas de §11.1. SK-31 no se reusa ni se toca (otra forma, no causal, softmax
+fp32). Para este borrador:
+
+- `sk45_borrador_attn` (PTX, entero, contrato 0): 8 queries causales por bloque sobre una
+  ventana contigua de 2048, 2 cabezas KV × 8 Q, dim 128, KV int8. Mismo diseño que
+  `sk44_qsa_decode` con otra forma, así que es otro fuente.
+- `sk46_borrador_ctx`: taps → `fc` → `hidden_norm` → K y V de las 5 capas → int8, sobre el
+  GEMM fundido que ya hace `precompute_and_store_context_kv`. Es de frontera (entra
+  fp16): contrato con máximos explícitos.
+- Conv agrupada propia (128 grupos de 16, 2 taps, bloque 8). `arbol_conv` es del árbol
+  del 27B.
+- Lineales en Marlin W4A16, como el 27B. Selector y camino: Triton de upstream.
+
+No es prioridad. El borrador lee ≤ 2048 tokens × 2 cabezas × 5 capas (5,4 MB en int8),
+nada al lado de los pesos, y en el 27B SK-31 quedó apagado. Va después de los kernels del
+target y solo si el perfil lo pide.
+
+## 13. Correcciones a lo que dije en el chat
 
 1. Dije que el decode "deja de estar acotado por ancho de banda". **Falso con TP=1**: el
    piso por bytes es 3,5 ms (T=1) y 6 ms (T=3).
@@ -493,8 +695,13 @@ en fp16). El mezclador se puede fundir con `sk40_hc_norma` de la capa donde entr
 6. Propuse generalizar los kernels del 27B y compartir fuentes por `-D`. **Descartado**:
    kernels especializados, un fuente por forma, sin condicionales, y el PTX auditado
    (§11.1).
+7. Describí el decode de la QSA como "SK-30 sobre la lista de índices". SK-30 hace el
+   softmax en fp32 y `P·V` con `mma` flotante. **Decidido: sin punto flotante**, softmax
+   entero como SK-18h y contrato 0 (§11.4).
+8. Llamé `sk31_qsa_decode` a ese kernel. **SK-31 ya existe** en el fork (atención del
+   borrador del 27B). Pasa a `sk44_qsa_decode`.
 
-## 13. Riesgos
+## 14. Riesgos
 
 | Riesgo | Cómo se detecta | Salida |
 | --- | --- | --- |
@@ -506,6 +713,12 @@ en fp16). El mezclador se puede fundir con `sk40_hc_norma` de la capa donde entr
 | El modelo no carga en este árbol (`qwen4_moe`, nombres de pesos) | Fase 3, primer arranque | Config propio con `model_type: qwen4_exp` y mapeo de nombres |
 | PLE entre placas dentro de un grafo CUDA | Fase 3 | Buscar la PLE antes del grafo; o PLE en RAM fijada si hay ≥ 48 GB |
 | MTP entrenado sobre el oculto de T=1 | Tasa de aceptación con T>1 | Borradores sin loop o DFlash2 |
+| No se sabe qué señal de 2048 es el tap del borrador (§12.3) | G4: acierto por posición con cada candidato | Leer el SGLang de RadixArk si se publica; si ningún candidato da, MTP |
+| El borrador acepta poco sobre el modelo cuantizado y con loop | Aceptados por paso con T=1 y T=2 (plan 5.3, 5.4) | Reajustarlo contra el modelo servido; destrabar `fc` |
+| La especulación no paga por el costo del MoE por fila | G5: tok/s con y sin borrador | Bloque más corto; si no alcanza, sin especulación |
+| El softmax entero de la QSA pierde precisión contra el fp32 | Emulación entera contra la atención en float (plan 1.1) | Más bits en el exponente de punto fijo; el contrato sigue en 0 |
 
 Licencias: Qwen4-35B-A3B es Apache-2.0 y el adaptador es MIT (según sus fichas). Falta
-mirar la licencia del plugin antes de copiar código suyo a este árbol.
+mirar la licencia del plugin antes de copiar código suyo a este árbol. El borrador de
+RadixArk **no declara licencia** en su ficha (su target NVFP4 es Apache-2.0): hay que
+aclararla antes de publicar un borrador derivado.
