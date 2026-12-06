@@ -28,15 +28,40 @@ Ablaciones (PLAN 1.3): --sin-rotar FAMILIA..., --hc bf16|int8|w4a8, --router
 fp16|int8, --indexer fp16|int8, --core-fp16, --escala-hc token|estatica, --kv
 fp|int8|sk44, --pesos w4|fp, --sin-a8. Todo apagado (--pesos fp --sin-a8 --sin-rotar
 todas --kv fp) es la referencia.
+
+Rotacion (ESTUDIO_A8 §3, `rotaciones_receta`): --rot-fila placa|cabeza (o_proj y
+out_proj con la H del ancho de cada placa o por cabeza), --tp (placas: fija ese
+ancho y las escalas int8 de las lineales de fila), --bloque-down, --kv-rot no|k|kv
+(K y V int8 por token-cabeza rotadas en float), --hc-rot si|no (entradas de la HC
+int8 rotadas), --router-rot si|no (router y shared_expert_gate con gate.R).
+
+--pesos-de DIR usa los W4 de un checkpoint de cuantizar_q4.py (sus capa_NN y su
+informe) en vez de calibrar y cuantizar aca: no hacen falta Hessianas en disco y se
+mide exactamente lo que se va a servir. La rotacion del checkpoint tiene que ser la
+de la receta.
+
+Memoria (C2 se quedo sin placa, PRUEBAS_GPU "Bloques C y D"): una capa por vez en la
+placa; las Hessianas se cargan en CPU y solo el lote de expertos va a la placa; cada
+capa se suelta (`soltar`: el `forward` de los expertos que pone `enganchar` es un
+ciclo de referencias que solo el gc libera) y la atencion en float va por trozos de
+consultas. Cada paso anota el pico de memoria de la placa.
+
+    D=../datos
+    .venv/bin/python tools/idiotsavant/qwen4_looped/simular_w4a8.py \
+        --modelo $D/q4-base --ple $D/q4-fp8 --ventanas $D/calib.eval.npy \
+        --ref $D/t/ref_ed.npz --pesos-de $D/q4-w4r --n0 64 --kv int8 \
+        --trabajo $D/sim/c2r --tabla $D/t/sim/c2r.tsv --dispositivo cuda:0 --fondo
 """
 
 import copy
 import dataclasses
+import gc
 import hashlib
 import json
 import math
 import os
 import pathlib
+import shutil
 import sys
 
 import numpy as np
@@ -48,6 +73,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cuant  # noqa: E402
 import loop  # noqa: E402
 import medir_cresta  # noqa: E402
+import panel_q4  # noqa: E402
 import referencia  # noqa: E402
 import sk44_emu  # noqa: E402
 from referencia import FAMILIAS, Paso  # noqa: E402
@@ -113,6 +139,10 @@ HESS_HC = {
 }
 MOE = {"mlp.experts.gate_up_proj": "moe", "mlp.experts.down_proj": "down_proj"}
 ATENCION = "sim_w4a8"
+# Entra en las huellas de pesos y de simulacion: subirla invalida lo guardado.
+VERSION = 2
+FILA = ("o_proj", "out_proj", "down_proj", "down_proj_comp")
+TROZO_ATENCION = 512
 
 
 @dataclasses.dataclass(frozen=True)
@@ -132,6 +162,12 @@ class Receta:
     n0: float | None = None
     hess_pasadas: str = "0"
     damp: float = cuant.DAMP
+    rot_fila: str = "placa"
+    tp: int = 2
+    bloque_down: int = cuant.BLOQUE_DOWN
+    kv_rot: str = "kv"
+    hc_rot: bool = True
+    router_rot: bool = True
 
     def __post_init__(self):
         opciones = {
@@ -142,6 +178,8 @@ class Receta:
             "escala_hc": ("token", "estatica"),
             "kv": ("fp", "int8", "sk44"),
             "hess_pasadas": ("0", "todas"),
+            "rot_fila": ("placa", "cabeza"),
+            "kv_rot": ("no", "k", "kv"),
         }
         for campo, validos in opciones.items():
             if getattr(self, campo) not in validos:
@@ -154,6 +192,10 @@ class Receta:
             raise ValueError("pesos w4 necesita n0 (sin valor por defecto: barrerlo)")
         if self.core_fp16 and self.nucleo is None:
             raise ValueError("core_fp16 necesita el nucleo (adaptador o --nucleo)")
+        if self.tp < 1 or self.tp & (self.tp - 1):
+            raise ValueError(f"tp={self.tp}: tiene que ser potencia de 2")
+        if self.bloque_down < 1 or self.bloque_down & (self.bloque_down - 1):
+            raise ValueError(f"bloque_down={self.bloque_down}: potencia de 2")
 
     def calibra(self) -> bool:
         return self.pesos == "w4" or self.escala_hc == "estatica"
@@ -164,6 +206,13 @@ class Receta:
     def clave_pesos(self) -> dict:
         d = {"pesos": self.pesos, "rotar": sorted(self.rotar), "n0": self.n0}
         d.update(self.clave_calib(), hc_modo=self.hc, damp=self.damp)
+        d.update(
+            version=VERSION,
+            rot_fila=self.rot_fila,
+            tp=self.tp,
+            bloque_down=self.bloque_down,
+            hc_rot=self.hc_rot,
+        )
         return d
 
 
@@ -181,20 +230,73 @@ def familia_hess(nombre: str) -> str:
     return "qkv_proj" if f == "indexer" else f
 
 
+def _pot2(n: int, que: str) -> int:
+    if n < 1 or n & (n - 1):
+        raise ValueError(f"{que}: bloque {n}, la Hadamard pide potencia de 2")
+    return n
+
+
+def rotaciones_receta(r: Receta, cfg) -> dict[str, tuple]:
+    """(bloque, signos o None, "cuant") de lo que la receta cambia sobre
+    `medir_cresta.rotaciones` (ESTUDIO_A8 §3, "Que tiene que llevar el checkpoint").
+
+    - o_proj y out_proj con --rot-fila placa: Hadamard del ancho de cada placa
+      (entrada / tp; 4096 / 2 = 2048 en el 35B) con los signos de ese ancho
+      repetidos en cada placa, como `por_placa` de estudio_a8.py. Con "cabeza",
+      la de `cuant.rotacion_de` (256 y 128, sin signos).
+    - down_proj (expertos y compartido): Hadamard de --bloque-down, sin signos, como
+      `cuant.rotacion_de` (512); con una intermedia menor (pruebas), la intermedia.
+    - HC (solo si va en int8 y --hc-rot): xn con la H de su ancho entero (hc_count
+      * hidden, 8192) y up con la de hc_lowrank (256), las dos con signos.
+    """
+    out = {}
+    if r.rot_fila == "placa":
+        anchos = {
+            "o_proj": cfg.num_attention_heads * cfg.head_dim,
+            "out_proj": cfg.linear_num_value_heads * cfg.linear_value_head_dim,
+        }
+        for fam, n in anchos.items():
+            if n % r.tp:
+                raise ValueError(f"{fam}: entrada {n} no se parte en {r.tp} placas")
+            b = _pot2(n // r.tp, fam)
+            out[fam] = (b, cuant.signos(b).repeat(r.tp), "cuant")
+    for fam, n in (
+        ("down_proj", cfg.moe_intermediate_size),
+        ("down_proj_comp", cfg.shared_expert_intermediate_size),
+    ):
+        out[fam] = (_pot2(min(r.bloque_down, n), fam), None, "cuant")
+    xn = _pot2(cfg.hc_count * cfg.hidden_size, "xn")
+    up = _pot2(cfg.hc_lowrank, "up")
+    for lado in ("attn", "mlp"):
+        out[f"xn_{lado}"] = (xn, cuant.signos(xn), "cuant")
+        out[f"up_{lado}"] = (up, cuant.signos(up), "cuant")
+    return out
+
+
 class Plan:
     """Lo que la receta le hace a cada lineal: rotacion, int8 y si va en W4."""
 
     def __init__(self, receta: Receta, cfg):
         self.r, self.cfg = receta, cfg
-        self.rot = medir_cresta.rotaciones(cfg)
+        self.rot = dict(medir_cresta.rotaciones(cfg))
+        self.rot.update(rotaciones_receta(receta, cfg))
         self._entrada: dict = {}
 
     def rotacion(self, nombre: str):
-        """(bloque, signos o None) de la entrada de la lineal, o None."""
+        """(bloque, signos o None) de la entrada de la lineal, o None.
+
+        Es la R que `cuantizar_capa` pliega en el peso (W.R) y que el kernel aplica a
+        la entrada (R^T x); nunca se aplica al peso al servir.
+        """
         fam = familia(nombre)
-        if fam is None or fam in FUERA or nombre in HC:
+        if fam is None or fam in FUERA:
             return None
-        if nombre in ROUTER and self.r.router != "int8":
+        if nombre in HC:
+            if self.r.hc == "bf16" or not self.r.hc_rot:
+                return None
+            bloque, sg, _ = self.rot[fam]
+            return bloque, sg
+        if nombre in ROUTER and not (self.r.router_rot or self.r.router == "int8"):
             return None
         flag = "down_proj" if fam == "down_proj_comp" else fam
         bloque, sg, origen = self.rot[fam]
@@ -214,7 +316,12 @@ class Plan:
         return n is not None and n[0] <= capa < n[1]
 
     def entrada(self, capa: int, nombre: str):
-        """(rotacion, modo int8: None | "token" | "estatica", familia) o None."""
+        """(rotacion, modo int8: None | "token" | "estatica", familia, partes) o None.
+
+        partes: escalas int8 por token. Las lineales de fila (o_proj, out_proj,
+        down_proj) ven con TP=tp un trozo de la entrada por placa y cada placa la
+        cuantiza con su escala (ESTUDIO_A8 §1, "dos escalas por token").
+        """
         clave = (capa, nombre)
         if clave not in self._entrada:
             self._entrada[clave] = self._calcular(capa, nombre)
@@ -242,7 +349,8 @@ class Plan:
         rot = self.rotacion(nombre)
         if rot is None and modo is None:
             return None
-        return rot, modo, fam
+        partes = self.r.tp if fam in FILA else 1
+        return rot, modo, fam, partes
 
 
 # ----------------------------------------------------------------- calibracion
@@ -363,7 +471,7 @@ class Calibrador(referencia.Observador):
         return dir_capa(self.base, i) / "hess.pt"
 
     def al_cargar(self, paso, modulo) -> None:
-        self.ac, self.asas = None, []
+        self.ac, self.asas, self.modulo = None, [], modulo
         i = self.de_paso.get(paso.nombre)
         if i is None or calibrada(self.base, i):
             return
@@ -409,6 +517,8 @@ class Calibrador(referencia.Observador):
     def fin_paso(self, paso) -> None:
         for a in self.asas:
             a.remove()
+        m, self.modulo = getattr(self, "modulo", None), None
+        soltar(m)
         i = self.de_paso.get(paso.nombre)
         if i is None or calibrada(self.base, i):
             return
@@ -562,17 +672,50 @@ def _repetir(x: torch.Tensor, n: int) -> torch.Tensor:
     return x if n == 1 else x.repeat_interleave(n, dim=1)
 
 
-def atencion_float(q, k, v, mascara, escala) -> torch.Tensor:
+def atencion_float(q, k, v, mascara, escala, trozo=TROZO_ATENCION) -> torch.Tensor:
     """softmax(q k^T * escala + mascara) v en fp32; q [B, H, L, D], k/v [B, KV, L, D].
+
+    Por trozos de `trozo` consultas: con L = 4096 y 16 cabezas, los pesos de una
+    ventana entera son 1 GiB en fp32 por ventana (y otro tanto el softmax); por
+    trozos de 512, 128 MiB. Cada fila del softmax es la misma cuenta.
 
     Devuelve [B, L, H, D] (como las funciones de atencion de transformers).
     """
     n = q.shape[1] // k.shape[1]
     k, v = _repetir(k.float(), n), _repetir(v.float(), n)
-    w = q.float() @ k.mT * escala
-    if mascara is not None:
-        w = w + mascara.float()
-    return (w.softmax(-1) @ v).transpose(1, 2)
+    out = []
+    for i in range(0, q.shape[2], trozo):
+        w = q[:, :, i : i + trozo].float() @ k.mT * escala
+        if mascara is not None:
+            m = mascara if mascara.shape[-2] == 1 else mascara[..., i : i + trozo, :]
+            w = w + m.float()
+        out.append(w.softmax(-1) @ v)
+        del w
+    return torch.cat(out, 2).transpose(1, 2)
+
+
+def signos_kv(d: int) -> torch.Tensor:
+    """Signos de la rotacion de K y V por cabeza: los de sk44 (`signos_defecto`)
+    con su dim (256); con otra (pruebas), `cuant.signos`."""
+    if d == sk44_emu.QD:
+        return torch.from_numpy(sk44_emu.signos_defecto()).to(torch.int8)
+    return cuant.signos(d)
+
+
+def kv_int8_rotada(x: torch.Tensor, rotar: bool) -> torch.Tensor:
+    """K o V [B, KV, L, D] por int8 por (token, cabeza) y vuelta, en float.
+
+    Con `rotar`, en la base rotada (signos y H de la cabeza) y desrotada: es lo mismo
+    que rotar q (K) o desrotar la salida de P.V (V) en el kernel.
+    """
+    y = x.transpose(1, 2).float()
+    if rotar:
+        sg = signos_kv(y.shape[-1])
+        y = cuant.rotar(y, y.shape[-1], sg)
+    y = cuant.kv_decuant(*cuant.kv_int8(y))
+    if rotar:
+        y = cuant.desrotar(y, y.shape[-1], sg)
+    return y.transpose(1, 2)
 
 
 def atencion_sk44(q, k, v, indices) -> torch.Tensor:
@@ -663,7 +806,7 @@ class Simulador(referencia.Observador):
         return self._cache[1]
 
     def al_cargar(self, paso, modulo) -> None:
-        self.paso = paso
+        self.paso, self.modulo = paso, modulo
         if paso.tipo != "capa":
             return
         i = paso.capa
@@ -680,7 +823,8 @@ class Simulador(referencia.Observador):
                 nuevos[nombre] = cuant.rotar(_peso(modulo, nombre).float(), *rot)
         if self.r.hc == "int8":
             for nombre in HC:
-                nuevos[nombre] = rtn_int8(_peso(modulo, nombre))
+                W, rot = _peso(modulo, nombre).float(), self.plan.rotacion(nombre)
+                nuevos[nombre] = rtn_int8(W if rot is None else cuant.rotar(W, *rot))
         if tipo != "linear_attention":
             self._indexer(modulo, fila)
         for nombre, W in nuevos.items():
@@ -722,12 +866,12 @@ class Simulador(referencia.Observador):
         hacer = self.plan.entrada(capa, nombre)
         if hacer is None:
             return None
-        rot, modo, fam = hacer
+        rot, modo, fam, partes = hacer
         y = x.float()
         if rot is not None:
             y = cuant.rotar(y, *rot)
         if modo == "token":
-            y = cuant.q8(y, nucleo=True)
+            y = cuant.q8(y, partes, nucleo=True)
         elif modo == "estatica":
             amax, amax_rot = self.escalas[familia_hess(nombre)]
             y = cuant.q8_estatico(y, (amax if rot is None else amax_rot) / 127)
@@ -738,20 +882,41 @@ class Simulador(referencia.Observador):
             return None
         return self.transformar(paso.capa, nombre, x)
 
+    def fin_paso(self, paso) -> None:
+        m, self.modulo = getattr(self, "modulo", None), None
+        soltar(m)
+
     def atencion(self, module, q, k, v, mascara, escala, kw):
         ref = atencion_float(q, k, v, mascara, escala)
         if self.r.kv == "sk44":
             out = atencion_sk44(q, k, v, kw["indices"]).to(ref.device)
         else:
-            k8, ek = cuant.kv_int8(k.transpose(1, 2))
-            v8, ev = cuant.kv_int8(v.transpose(1, 2))
-            kd = cuant.kv_decuant(k8, ek).transpose(1, 2)
-            vd = cuant.kv_decuant(v8, ev).transpose(1, 2)
+            kd = kv_int8_rotada(k, self.r.kv_rot in ("k", "kv"))
+            vd = kv_int8_rotada(v, self.r.kv_rot == "kv")
             out = atencion_float(q, kd, vd, mascara, escala)
         fila = self.tabla[self.paso.nombre]
         fila["att_num"] = fila.get("att_num", 0.0) + float((out - ref).square().sum())
         fila["att_den"] = fila.get("att_den", 0.0) + float(ref.square().sum())
         return out.to(q.dtype), None
+
+
+def romper_ciclos(modulo) -> None:
+    """Saca el `forward` de instancia que `enganchar` le pone a los expertos
+    (functools.partial(_expertos, sub, ...): el modulo se apunta a si mismo)."""
+    for sub in modulo.modules():
+        sub.__dict__.pop("forward", None)
+
+
+def soltar(modulo) -> None:
+    """Libera una capa ya usada: le saca el `forward` que le puso `enganchar` a los
+    expertos (un functools.partial que apunta al mismo modulo: ciclo que solo el gc
+    libera, y mientras tanto sus 1,6 GB de expertos siguen en la placa), corre el gc
+    y le devuelve a la placa lo que quedo libre."""
+    if modulo is not None:
+        romper_ciclos(modulo)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _peso(modulo, nombre: str) -> torch.nn.Parameter:
@@ -827,14 +992,29 @@ def error_local(modelo, i: int, tens, escalas, receta: Receta, apartada) -> dict
             modelo.cfg.num_experts,
         )
         info["error_expertos"] = [None if math.isnan(v) else v for v in por.tolist()]
+    soltar(ref)
+    soltar(sim_mod)
     return info
 
 
 # -------------------------------------------------------------------- etapas
 
 
-def preparar_pesos(modelo, base_calib, dir_pesos, receta: Receta, capas, lote=16):
+def preparar_pesos(
+    modelo,
+    base_calib,
+    dir_pesos,
+    receta: Receta,
+    capas,
+    lote=16,
+    dev_hess="cpu",
+    avisar=None,
+):
     """GPTQ de cada capa ya calibrada; deja pesos_NN.safetensors e informe_NN.json.
+
+    Las Hessianas se leen en `dev_hess` (CPU por defecto): las de los expertos son
+    2 GiB por capa y solo el lote de `lote` expertos tiene que estar en la placa.
+    `avisar` (un Panel) recibe una fila por capa con su error y el pico de la placa.
 
     Returns:
         datos(i) -> (tensores, escalas), para `Simulador`.
@@ -848,9 +1028,8 @@ def preparar_pesos(modelo, base_calib, dir_pesos, receta: Receta, capas, lote=16
             continue
         if not calibrada(base_calib, i):
             raise FileNotFoundError(f"la capa {i} no esta calibrada en {base_calib}")
-        ac = Acumulador.cargar(
-            dir_capa(base_calib, i) / "hess.pt", modelo.cfg, modelo.dev
-        )
+        ruta_h = dir_capa(base_calib, i) / "hess.pt"
+        ac = Acumulador.cargar(ruta_h, modelo.cfg, dev_hess)
         tens, info = cuantizar_capa(modelo.capa(i), i, ac, plan, modelo.dev, lote)
         info["escalas"] = ac.escalas()
         if ac.apartada is not None and ac.apartada["x"] is not None:
@@ -863,6 +1042,15 @@ def preparar_pesos(modelo, base_calib, dir_pesos, receta: Receta, capas, lote=16
             f"pesos capa {i:02d}: error local {info.get('error_capa', math.nan):.4f}",
             flush=True,
         )
+        del ac, tens
+        soltar(None)
+        if avisar is not None:
+            e = info.get("error_capa", math.nan)
+            ok = "ok" if 0 < e < 1 else "MAL"
+            avisar.anotar(
+                f"{ok} pesos capa {i:02d}: error local {e:.4f}, pico placa "
+                f"{pico_placa():.2f} GiB"
+            )
 
     def datos(i):
         ruta = dir_pesos / f"pesos_{i:02d}.safetensors"
@@ -870,6 +1058,150 @@ def preparar_pesos(modelo, base_calib, dir_pesos, receta: Receta, capas, lote=16
         return cuant.cargar(str(ruta)), info["escalas"]
 
     return datos
+
+
+def datos_de_checkpoint(dir_ck, receta: Receta, cfg):
+    """datos(i) -> (tensores W4, escalas) de un checkpoint de cuantizar_q4.py.
+
+    Corta si el checkpoint no lleva la rotacion de la receta: con otra R los pesos
+    no se pueden usar con las entradas que rota el simulador.
+    """
+    dir_ck = pathlib.Path(dir_ck)
+    config = json.loads((dir_ck / "config.json").read_text())
+    tiene = config.get("residual_rotation") or {}
+    quiere = bloque_rotacion(Plan(receta, cfg))
+    if tiene.get("familias") != quiere["familias"]:
+        raise SystemExit(
+            f"{dir_ck}: su residual_rotation no es la de la receta (familias "
+            f"{sorted(tiene.get('familias') or {})} contra {sorted(quiere['familias'])}"
+            ", o bloques/signos distintos)"
+        )
+    informes = json.loads((dir_ck / "informe_q4.json").read_text())
+
+    def datos(i):
+        t = cuant.cargar(str(dir_ck / f"capa_{i:02d}.safetensors"))
+        return t, informes[str(i)].get("escalas", {})
+
+    return datos
+
+
+def signos_hex(sg: torch.Tensor) -> str:
+    """Signos +-1 como bits (1 = +1), 8 por byte, el primero en el bit 0, en hex."""
+    bits = (sg.cpu().numpy() > 0).astype(np.uint8)
+    return np.packbits(bits, bitorder="little").tobytes().hex()
+
+
+def signos_de_hex(texto: str, n: int) -> torch.Tensor:
+    """La inversa de `signos_hex`: int8 +-1 [n]."""
+    b = np.frombuffer(bytes.fromhex(texto), np.uint8)
+    bits = np.unpackbits(b, bitorder="little")[:n].astype(np.int8)
+    return torch.from_numpy(bits * 2 - 1)
+
+
+LINEALES_FAMILIA = {
+    "in_proj_qkvz": ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"),
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "indexer": ("index_qk_proj",),
+    "moe": (
+        "experts.gate_up_proj",
+        "shared_expert.gate_proj",
+        "shared_expert.up_proj",
+        "gate (router, sin cuantizar)",
+        "shared_expert_gate (sin cuantizar)",
+    ),
+    "o_proj": ("o_proj",),
+    "out_proj": ("out_proj",),
+    "down_proj": ("experts.down_proj", "shared_expert.down_proj"),
+    "xn": ("input_mix_weight_down", "block_inject_weight"),
+    "up": ("input_mix_weight_up",),
+}
+
+
+def bloque_rotacion(pl: Plan) -> dict:
+    """El bloque `residual_rotation` del config: con el se reconstruye cada R.
+
+    Convencion (`cuant.rotar`): x' = H(s * x) por bloques de `bloque` sobre la
+    entrada, con H la Hadamard de Sylvester normalizada y s los signos (+-1) del
+    ancho entero de la entrada; el peso guardado es W' = W diag(s) H por bloques, ya
+    plegado al cuantizar. `signos` va en hex (`signos_hex`); sin signos, null.
+
+    Las claves `had_entrada` y `bloque_down` del 27B NO se escriben: las leen
+    `had_salidas.py` y `rot_down.py` (camino del 27B) y moe_q4.py le cede el paso a
+    rot_down si aparece `bloque_down`. Este bloque lo leera el camino de Qwen4.
+    """
+    r = pl.r
+    familias = {}
+
+    def poner(fam, nombre, rot, por_placa):
+        bloque, sg = rot
+        familias[fam] = {
+            "lineales": list(LINEALES_FAMILIA[nombre]),
+            "ancho": int(len(sg)) if sg is not None else None,
+            "bloque": int(bloque),
+            "signos": None if sg is None else signos_hex(sg),
+            "por_placa": por_placa,
+        }
+
+    for fam in ("in_proj_qkvz", "qkv_proj", "indexer", "moe", "o_proj", "out_proj"):
+        rep = {"moe": "mlp.experts.gate_up_proj", "indexer": INDEXER}.get(fam)
+        rep = rep or next(n for n, f in FAMILIAS.items() if f == fam)
+        rot = pl.rotacion(rep)
+        if rot is not None:
+            placa = fam in ("o_proj", "out_proj") and r.rot_fila == "placa"
+            poner(fam, fam, rot, placa)
+    rot = pl.rotacion("mlp.experts.down_proj")
+    if rot is not None:
+        poner("down_proj", "down_proj", rot, False)
+    for lado in ("attn", "mlp"):
+        for parte, nombre in (
+            ("xn", "input_mix_weight_down"),
+            ("up", "input_mix_weight_up"),
+        ):
+            rot = pl.rotacion(f"{lado}_hyper_connection.{nombre}")
+            if rot is not None:
+                poner(f"{parte}_{lado}", parte, rot, False)
+    return {
+        "modo": "entrada_q4",
+        "version": VERSION,
+        "semilla": cuant.SEMILLA,
+        "signos_de": "torch.Generator(cpu).manual_seed(semilla); "
+        "randint(0, 2, (n,)) * 2 - 1 (cuant.signos); por placa, los del bloque "
+        "repetidos",
+        "tp": r.tp,
+        "tp_nota": (
+            "o_proj/out_proj por placa: el bloque es entrada/tp; sirve con TP <= tp "
+            "(con menos placas se aplican los mismos bloques), no con mas"
+        ),
+        "a8": "dinamica por token, sin calibrar; lineales de fila con una escala por "
+        "placa",
+        "router": "fp16/bf16 con gate.R" if r.router_rot else "sin rotar",
+        "hc": r.hc,
+        "familias": familias,
+    }
+
+
+def rotacion_de_familia(f: dict):
+    """(bloque, signos o None) de una familia de `bloque_rotacion`, para `cuant.rotar`:
+    lo que necesita el servidor para reproducir R sin este codigo."""
+    sg = None if f["signos"] is None else signos_de_hex(f["signos"], f["ancho"])
+    return f["bloque"], sg
+
+
+def aviso_tp(r: Receta, cfg) -> str:
+    """Lo que la receta pide y el TP no deja hacer sin comunicacion, o "".
+
+    El MoE del fork parte la intermedia de cada experto entre las placas
+    (fused_moe/config.py:1350, intermediate_size // tp_size): con TP=2 cada placa ve
+    256 de las 512 entradas de down_proj y una H de 512 cruza placas.
+    """
+    por_placa = cfg.moe_intermediate_size // r.tp
+    b = min(r.bloque_down, cfg.moe_intermediate_size)
+    if "down_proj" in r.rotar and r.tp > 1 and b > por_placa:
+        return (
+            f"down_proj: H{b} con TP={r.tp} cruza placas (cada una ve {por_placa}); "
+            f"sirve con TP=1 o con --bloque-down {por_placa}"
+        )
+    return ""
 
 
 def escribir_json(ruta, d) -> None:
@@ -916,8 +1248,12 @@ COLUMNAS = [
 ]
 
 
-def tabla(sim: Simulador, dir_pesos=None) -> list[dict]:
-    """Una fila por paso de capa: lo medido al cuantizar y en la corrida."""
+def tabla(sim: Simulador, dir_pesos=None, informes=None) -> list[dict]:
+    """Una fila por paso de capa: lo medido al cuantizar y en la corrida.
+
+    `informes`: {capa: informe} (el informe_q4.json de un checkpoint); si no, los
+    informe_NN.json de `dir_pesos`.
+    """
     filas = []
     for fila in sim.tabla.values():
         f = {k: fila[k] for k in ("paso", "capa", "pasada", "tipo")}
@@ -928,8 +1264,12 @@ def tabla(sim: Simulador, dir_pesos=None) -> list[dict]:
         ruta = (
             dir_pesos and pathlib.Path(dir_pesos) / f"informe_{fila['capa']:02d}.json"
         )
-        if ruta and ruta.exists():
+        info = None
+        if informes is not None:
+            info = informes.get(str(fila["capa"]))
+        elif ruta and ruta.exists():
             info = json.loads(ruta.read_text())
+        if info is not None:
             f["error_local"] = info.get("error_capa", "")
             f["error_atencion_local"] = info.get("error_atencion", "")
             if info["error_pesos"]:
@@ -969,6 +1309,12 @@ def agregar_receta(ap) -> None:
     ap.add_argument("--hess-pasadas", default="0", choices=["0", "todas"])
     ap.add_argument("--apartar", type=int, default=2, help="ventanas para error local")
     ap.add_argument("--lote-expertos", type=int, default=16)
+    ap.add_argument("--rot-fila", default="placa", choices=["placa", "cabeza"])
+    ap.add_argument("--tp", type=int, default=2, help="placas al servir")
+    ap.add_argument("--bloque-down", type=int, default=cuant.BLOQUE_DOWN)
+    ap.add_argument("--kv-rot", default="kv", choices=["no", "k", "kv"])
+    ap.add_argument("--hc-rot", default="si", choices=["si", "no"])
+    ap.add_argument("--router-rot", default="si", choices=["si", "no"])
 
 
 def nucleo_de(pasos) -> tuple[int, int] | None:
@@ -981,14 +1327,15 @@ def nucleo_de(pasos) -> tuple[int, int] | None:
     return (min(repetidas), max(repetidas) + 1) if repetidas else None
 
 
-def receta_de(a, pasos) -> Receta:
+def receta_de(a, pasos, **forzar) -> Receta:
+    """La receta de la linea de comandos; `forzar` pisa campos (cuantizar_q4.py)."""
     nucleo = nucleo_de(pasos)
     if a.nucleo:
         ini, fin = (int(v) for v in a.nucleo.split(":"))
         nucleo = (ini, fin)
     sin = set(a.sin_rotar)
     rotar = () if "todas" in sin else tuple(f for f in ROTABLES if f not in sin)
-    return Receta(
+    campos = dict(
         pesos=a.pesos,
         a8=not a.sin_a8,
         rotar=rotar,
@@ -1001,10 +1348,90 @@ def receta_de(a, pasos) -> Receta:
         kv=a.kv,
         n0=a.n0,
         hess_pasadas=a.hess_pasadas,
+        rot_fila=a.rot_fila,
+        tp=a.tp,
+        bloque_down=a.bloque_down,
+        kv_rot=a.kv_rot,
+        hc_rot=a.hc_rot == "si",
+        router_rot=a.router_rot == "si",
     )
+    campos.update(forzar)
+    return Receta(**campos)
+
+
+# ---------------------------------------------------------------------- panel
+
+RAIZ = pathlib.Path(__file__).resolve().parents[4]
+GIB = 1024**3
+# Hessianas guardadas por capa del 35B (PRUEBAS_GPU, Disco: ~2,4 GB; C2: 96 GB).
+HESS_GB_CAPA = 2.4
+
+
+def fijar_placa(dispositivo: str) -> None:
+    """Con "cuda:N", que N sea la placa actual (la que mide `pico_placa`)."""
+    if str(dispositivo).startswith("cuda:"):
+        torch.cuda.set_device(torch.device(dispositivo))
+
+
+def pico_placa() -> float:
+    """GiB maximos asignados en la placa desde la ultima llamada (0 sin CUDA)."""
+    if not torch.cuda.is_available():
+        return 0.0
+    pico = torch.cuda.max_memory_allocated() / GIB
+    torch.cuda.reset_peak_memory_stats()
+    return pico
+
+
+class Avance(referencia.Observador):
+    """Una fila del panel por paso: el pico de memoria de la placa en ese paso."""
+
+    def __init__(self, panel, etapa: str, tope_gib: float = 23.0):
+        self.panel, self.etapa, self.tope = panel, etapa, tope_gib
+        self.pico = 0.0
+
+    def fin_paso(self, paso) -> None:
+        if self.panel is None:
+            return
+        p = pico_placa()
+        self.pico = max(self.pico, p)
+        ok = "ok" if p < self.tope else "MAL"
+        self.panel.anotar(f"{ok} {self.etapa} {paso.nombre}: pico placa {p:.2f} GiB")
+
+
+def _validar_entradas(a, receta, ids, n_capas, panel) -> None:
+    """Corta antes de cargar nada si falta algo o no coincide (filas ok / MAL)."""
+    malos = []
+
+    def fila(ok: bool, texto: str) -> None:
+        if panel is not None:
+            panel.anotar(f"{'ok' if ok else 'MAL'} {texto}")
+        if not ok:
+            malos.append(texto)
+
+    fila(ids.ndim == 2 and ids.shape[1] > 1, f"ventanas {ids.shape} de {a.ventanas}")
+    if a.ref:
+        top = np.load(a.ref, mmap_mode="r")["top_ids"]
+        fila(
+            top.shape[:2] == (ids.shape[0], ids.shape[1] - 1),
+            f"--ref {top.shape[:2]} para {ids.shape[0]} x {ids.shape[1] - 1}",
+        )
+    if a.pesos_de:
+        d = pathlib.Path(a.pesos_de)
+        faltan = [f for f in ("config.json", "informe_q4.json") if not (d / f).exists()]
+        fila(not faltan, f"--pesos-de {d}: faltan {faltan or 'ninguno'}")
+    elif receta.calibra():
+        fila(bool(a.calib) and os.path.exists(a.calib), f"--calib {a.calib!r}")
+        libre = shutil.disk_usage(pathlib.Path(a.trabajo).resolve().anchor).free / 1e9
+        pide = HESS_GB_CAPA * n_capas
+        fila(libre > pide + 20, f"disco libre {libre:.0f} GB, Hessianas ~{pide:.0f}")
+    if malos:
+        raise SystemExit(f"entradas MAL: {malos}")
 
 
 def main():
+    # Con --fondo se relanza desprendido y con panel (COMO_PROBAR.md).
+    if "--fondo" in sys.argv and "--panel" not in sys.argv:
+        sys.argv.append("--panel")
     ap = loop.argumentos(__doc__.splitlines()[0])
     ap.add_argument("--calib", default="", help=".npy int [N, L] para las Hessianas")
     ap.add_argument("--calib-muestras", type=int, default=0)
@@ -1012,9 +1439,30 @@ def main():
     ap.add_argument("--salida", default="", help=".npz con top-K y logprobs")
     ap.add_argument("--tabla", default="", help="TSV por paso")
     ap.add_argument("--k", type=int, default=20)
+    ap.add_argument("--pesos-de", default="", help="checkpoint de cuantizar_q4.py")
+    ap.add_argument("--fondo", action="store_true", help="en segundo plano")
+    ap.add_argument("--panel", action="store_true", help="filas en el registro")
     agregar_receta(ap)
     a = ap.parse_args()
+    nombre = pathlib.Path(a.tabla or a.trabajo).stem
+    registro = RAIZ / "datos" / "t" / "sim" / f"avance_{nombre}.log"
+    if a.fondo:
+        panel_q4.al_fondo(registro)
+    panel = panel_q4.Panel(f"sim-{nombre}", registro) if a.panel else None
+    try:
+        _main(a, ap, panel)
+    except BaseException as e:
+        if panel is not None:
+            panel.anotar(f"MAL {type(e).__name__}: {e}")
+        raise
+    finally:
+        if panel is not None:
+            panel.cerrar()
+
+
+def _main(a, ap, panel) -> None:
     a.greedy = 0
+    fijar_placa(a.dispositivo)
     modelo = referencia.modelo_de(a)
     ids, resp = referencia.ventanas(a)
     pasos, extra, etiqueta = loop.preparar(a, modelo)
@@ -1022,9 +1470,20 @@ def main():
         receta = receta_de(a, pasos)
     except ValueError as e:
         ap.error(str(e))
+    capas = sorted({p.capa for p in pasos if p.tipo == "capa"})
+    _validar_entradas(a, receta, ids, len(capas), panel)
     trabajo = pathlib.Path(a.trabajo)
-    datos, dir_pesos = None, None
-    if receta.calibra():
+    datos, dir_pesos, informes = None, None, None
+    pico_placa()
+    if a.pesos_de:
+        if receta.pesos != "w4":
+            ap.error("--pesos-de es para --pesos w4")
+        datos = datos_de_checkpoint(a.pesos_de, receta, modelo.cfg)
+        dir_pesos = pathlib.Path(a.pesos_de)
+        informes = json.loads((dir_pesos / "informe_q4.json").read_text())
+        if panel is not None:
+            panel.anotar(f"ok pesos de {dir_pesos}: rotacion igual a la receta")
+    elif receta.calibra():
         if not a.calib:
             ap.error("--calib: la receta necesita Hessianas o escalas")
         calib = np.load(a.calib).astype(np.int64)
@@ -1040,27 +1499,45 @@ def main():
         }
         base = trabajo / f"calib_{huella(clave)}"
         print(f"calibracion en {base}", flush=True)
+        if panel is not None:
+            panel.etapa("calibracion", 60 * 60)
         calibrar(
-            modelo, calib, pasos, extra, etiqueta, base, receta, a.micro, a.apartar
+            modelo,
+            calib,
+            pasos,
+            extra,
+            etiqueta,
+            base,
+            receta,
+            a.micro,
+            a.apartar,
+            obs=[Avance(panel, "calib")],
         )
         dir_pesos = (
             trabajo / f"pesos_{huella({'calib': clave, **receta.clave_pesos()})}"
         )
-        capas = sorted({p.capa for p in pasos if p.tipo == "capa"})
         print(f"pesos en {dir_pesos}", flush=True)
-        datos = preparar_pesos(modelo, base, dir_pesos, receta, capas, a.lote_expertos)
+        if panel is not None:
+            panel.etapa("pesos (GPTQ)", 60 * 60)
+        datos = preparar_pesos(
+            modelo, base, dir_pesos, receta, capas, a.lote_expertos, avisar=panel
+        )
     clave_sim = {
         "receta": dataclasses.asdict(receta),
         "pesos": str(dir_pesos),
         "etiqueta": etiqueta,
+        "version": VERSION,
     }
     dir_sim = trabajo / f"sim_{huella(clave_sim)}"
     print(f"simulacion en {dir_sim}", flush=True)
+    if panel is not None:
+        panel.etapa("simulacion", 60 * 60)
+    avance = Avance(panel, "sim")
     c, sim = simular(
-        modelo, ids, pasos, extra, etiqueta, receta, dir_sim, a.micro, datos
+        modelo, ids, pasos, extra, etiqueta, receta, dir_sim, a.micro, datos, [avance]
     )
-    referencia.informar(c, a, resp)
-    filas = tabla(sim, dir_pesos)
+    r = referencia.informar(c, a, resp)
+    filas = tabla(sim, dir_pesos, informes)
     if a.tabla:
         referencia.escribir_tsv(a.tabla, COLUMNAS, filas)
     for f in filas:
@@ -1069,6 +1546,31 @@ def main():
             if isinstance(f.get(k), float):
                 partes.append(f"{k} {f[k]:.4f}")
         print("  ".join(partes))
+    if panel is not None:
+        _anotar_final(panel, filas, r, ids, avance)
+
+
+def _anotar_final(panel, filas, r, ids, avance) -> None:
+    """Las filas que dicen si la corrida midio lo pedido y lo que dio."""
+    n = len(filas)
+    panel.anotar(f"{'ok' if n else 'MAL'} {n} pasos de capa simulados")
+    for f in filas:
+        e = f.get("error_local")
+        if isinstance(e, float):
+            ok = "ok" if 0 < e < 1 else "MAL"
+            panel.anotar(f"{ok} {f['paso']} error local {e:.4f}")
+        if isinstance(f.get("solapamiento_topk"), float):
+            sol = f["solapamiento_topk"]
+            panel.anotar(f"ok {f['paso']} solapamiento top-k {sol:.4f}")
+    if "kl" in r:
+        kl = float(r["kl"].mean())
+        ok = "ok" if math.isfinite(kl) and kl > 0 else "MAL"
+        panel.anotar(
+            f"{ok} KL(ref||sim) {kl:.5f} sobre {ids.shape[0]} x {ids.shape[1] - 1} pos"
+        )
+    else:
+        panel.anotar("MAL sin --ref: no hay KL")
+    panel.anotar(f"ok pico de la placa en la simulacion {avance.pico:.2f} GiB")
 
 
 if __name__ == "__main__":

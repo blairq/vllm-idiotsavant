@@ -131,9 +131,12 @@ def test_el_checkpoint_se_relee_y_da_los_pesos_medidos(chico):
             np.testing.assert_allclose(err.numpy(), medido, rtol=1e-5)
         assert len(info["error_expertos"]) == 8
         assert 0 < info["error_capa"] < 1
-        # Lo que no se cuantiza queda como en el BF16.
+        # Lo que no se cuantiza queda como en el BF16; el router y la compuerta del
+        # compartido, como gate.R (leen la entrada rotada del MoE).
         compartido = capa.mlp.shared_expert_gate.weight.detach()
-        assert torch.equal(t[pref + "mlp.shared_expert_gate.weight"], compartido)
+        rot = pl.rotacion("mlp.shared_expert_gate")
+        esperado = cuant.rotar(compartido.float(), *rot).to(compartido.dtype)
+        assert torch.equal(t[pref + "mlp.shared_expert_gate.weight"], esperado)
         hc = capa.attn_hyper_connection.input_mix_weight_up.weight.detach()
         assert torch.equal(
             t[pref + "attn_hyper_connection.input_mix_weight_up.weight"], hc
@@ -202,14 +205,25 @@ def test_resto_y_config(chico):
     assert "model.visual.patch_embed.proj" in ign
     assert not any("q_proj" in k or "experts" in k for k in ign)
     rot = cfg["residual_rotation"]
-    assert rot == {
-        "modo": "entrada",
-        "semilla": cuant.SEMILLA,
-        "bloque_entrada": 128,
-        "entrada": ["in_proj_qkvz", "qkv_proj", "indexer", "moe"],
-        "had_entrada": {"o_proj": 32, "out_proj": 16},
-        "bloque_down": 128,
+    assert rot["modo"] == "entrada_q4" and rot["semilla"] == cuant.SEMILLA
+    assert rot["tp"] == 2 and rot["hc"] == "bf16"
+    # Las claves que leen had_salidas.py y rot_down.py (27B) no aparecen.
+    assert "had_entrada" not in rot and "bloque_down" not in rot
+    bloques = {f: v["bloque"] for f, v in rot["familias"].items()}
+    assert bloques == {
+        "in_proj_qkvz": 128,
+        "qkv_proj": 128,
+        "indexer": 128,
+        "moe": 128,
+        "o_proj": 64,
+        "out_proj": 64,
+        "down_proj": 128,
     }
+    pl = sim.Plan(sim.Receta(n0=float(N0)), chico.modelo.config)
+    for fam, nombre in (("o_proj", "self_attn.o_proj"), ("moe", "mlp.gate")):
+        b, sg = sim.rotacion_de_familia(rot["familias"][fam])
+        b2, sg2 = pl.rotacion(nombre)
+        assert b == b2 and torch.equal(sg, sg2)
     assert (salida / "tokenizer.json").exists()
     informe = json.loads((salida / "informe_q4.json").read_text())
     assert sorted(informe, key=int) == [str(i) for i in range(CAPAS)]
@@ -300,9 +314,68 @@ def test_estado_y_ensayo_no_escriben(chico, tmp_path, capsys):
 
 def test_lo_que_no_se_puede_servir_no_arranca(chico, tmp_path):
     t, s = tmp_path / "t", tmp_path / "s"
-    for extra in (["--hc", "w4a8"], ["--router", "int8"]):
+    for extra in (["--hc", "int8"], ["--router", "int8"]):
         with pytest.raises(SystemExit):
             correr(chico, "calibrar", *extra, trabajo=t, salida=s)
     argv = [x for x in comunes(chico, chico.trabajo, s) if x not in ("--n0", N0)]
     with pytest.raises(SystemExit, match="n0"):
         q4c.main(["cuantizar", *argv])
+
+
+def test_la_clave_saltea_lo_hecho_y_rehace_lo_de_otra_receta(chico, tmp_path):
+    """Retomar con la misma clave no reescribe nada; con otra receta (otro bloque de
+    down_proj) rehace las capas, el armado y el config; sin Hessiana, corta."""
+    t, s = tmp_path / "t", tmp_path / "s"
+    correr(chico, "calibrar", trabajo=t, salida=s)
+    correr(chico, "cuantizar", "--conservar-hessianas", trabajo=t, salida=s)
+    clave = (t / "capa_00" / "CUANTIZADA").read_text()
+    assert len(clave) == 64
+    assert all(q4c.estado_capa(t, s, i, clave) == "hecha" for i in range(CAPAS))
+    assert q4c.estado_capa(t, s, 0, "otra") == "rehacer"
+    antes = _arbol(s)
+    correr(chico, "cuantizar", "--conservar-hessianas", trabajo=t, salida=s)
+    assert _arbol(s) == antes
+    lm = safe_open(s / q4c.LM_HEAD, "pt")
+    assert lm.metadata()["clave"] and lm.get_tensor("qweight").dtype == torch.int32
+
+    correr(
+        chico,
+        "cuantizar",
+        "--conservar-hessianas",
+        "--bloque-down",
+        "64",
+        trabajo=t,
+        salida=s,
+    )
+    nueva = (t / "capa_00" / "CUANTIZADA").read_text()
+    assert nueva != clave
+    despues = _arbol(s)
+    for i in range(CAPAS):
+        f = f"capa_{i:02d}.safetensors"
+        assert despues[f] != antes[f], f
+    assert despues[q4c.LM_HEAD] == antes[q4c.LM_HEAD]
+    rot = json.loads((s / "config.json").read_text())["residual_rotation"]
+    assert rot["familias"]["down_proj"]["bloque"] == 64
+
+    (t / "capa_00" / "hess.pt").unlink()
+    with pytest.raises(SystemExit, match="sin Hessiana"):
+        correr(chico, "cuantizar", trabajo=t, salida=s)
+
+
+def test_hc_w4a8_va_rotada_y_fuera_de_ignore(chico, tmp_path):
+    """Con --hc w4a8 (apagado por defecto, G-HC) la HC se cuantiza con su R."""
+    t, s = tmp_path / "t", tmp_path / "s"
+    correr(chico, "calibrar", "--hc", "w4a8", trabajo=t, salida=s)
+    correr(chico, "cuantizar", "--hc", "w4a8", trabajo=t, salida=s)
+    cfg = json.loads((s / "config.json").read_text())
+    ign = set(cfg["quantization_config"]["ignore"])
+    assert not any("hyper_connection." in k for k in ign if ".layers." in k)
+    fams = cfg["residual_rotation"]["familias"]
+    assert fams["xn_attn"]["bloque"] == 512 and fams["up_attn"]["bloque"] == 128
+    t0 = leer(s / "capa_00.safetensors")
+    hc = f"{PREF}layers.0.attn_hyper_connection.input_mix_weight_down"
+    Q, S = cuant.leer_lineal(t0, hc)
+    W = chico.modelo.model.layers[0].attn_hyper_connection.input_mix_weight_down
+    b, sg = sim.rotacion_de_familia(fams["xn_attn"])
+    Wd = cuant.desrotar(cuant.decuant(Q, S), b, sg)
+    assert 0.02 < float(cuant.error_pesos(W.weight.detach(), Wd)) < 0.3

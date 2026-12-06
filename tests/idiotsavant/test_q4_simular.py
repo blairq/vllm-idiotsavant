@@ -156,6 +156,9 @@ SALIDA_HC = {
                 "mlp.experts.gate_up_proj",
                 "mlp.shared_expert.gate_proj",
                 "mlp.shared_expert.up_proj",
+                # El router lee la misma entrada rotada (gate.R, sin int8).
+                "mlp.gate",
+                "mlp.shared_expert_gate",
             },
         ),
         (
@@ -385,3 +388,28 @@ def test_hessianas_del_nucleo_con_loop(chico, tmp_path):
         chico, tmp_path / "sim", sim.Receta(**APAGADO), pasos=pasos, extra=extra
     )
     np.testing.assert_array_equal(estado(c, "c07p1"), estado(ref, "c07p1"))
+
+
+def test_soltar_rompe_el_ciclo_de_los_expertos(chico):
+    """`enganchar` deja a los expertos apuntandose a si mismos (C2 se quedo sin
+    placa): sin `romper_ciclos` solo el gc los libera; con, se van al soltarlos."""
+    import gc
+    import weakref
+
+    paso = referencia.Paso("c00p0", "capa", 0, 0, ())
+    gc.disable()
+    try:
+        vivos = []
+        for romper in (False, True):
+            with torch.device("meta"):
+                capa = q4.Qwen4MoeTextDecoderLayer(chico.mod.cfg, 0)
+            referencia.enganchar(capa, paso, [])
+            ref = weakref.ref(capa.mlp.experts)
+            if romper:
+                sim.romper_ciclos(capa)
+            del capa
+            vivos.append(ref() is not None)
+    finally:
+        gc.enable()
+    gc.collect()
+    assert vivos == [True, False]

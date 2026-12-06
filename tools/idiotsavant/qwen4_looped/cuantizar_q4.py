@@ -14,19 +14,30 @@
                cada tipo de punta a punta en memoria. No escribe nada; codigo 2 si
                falla.
 
-Todo se retoma: lo hecho queda marcado en disco y se saltea.
+Todo se retoma: lo hecho queda marcado en disco y se saltea. Cada capa cuantizada
+lleva en su marca CUANTIZADA la clave de la corrida (`clave_corrida`: version de esta
+herramienta, receta con la rotacion entera, calibracion, edicion y huella del
+checkpoint de entrada); al retomar, la capa con otra clave se rehace (si su Hessiana
+sigue en disco) y la de la misma se saltea.
 
     Q=tools/idiotsavant/qwen4_looped/cuantizar_q4.py
-    python3 $Q ensayo --modelo /datos/q4-bf16 --ple /datos/q4-fp8 \
-        --calib calib.npy --trabajo /datos/q4w --salida /datos/q4-w4
-    python3 $Q calibrar --modelo ... --ple ... --calib ... --trabajo ...
-    python3 $Q cuantizar --modelo ... --ple ... --trabajo ... --salida ... --n0 64
-    python3 $Q estado --trabajo /datos/q4w --salida /datos/q4-w4
+    D=../datos
+    C="--modelo $D/q4-base --ple $D/q4-fp8 --calib $D/calib.npy --muestras 64"
+    C="$C --dtype fp16 --n0 64 --trabajo $D/q4w-rot --salida $D/q4-w4r"
+    .venv/bin/python $Q ensayo $C --dispositivo cuda:0 --fondo
+    .venv/bin/python $Q calibrar $C --dispositivo cuda:0 --fondo
+    .venv/bin/python $Q cuantizar $C --dispositivo cuda:1 --fondo
+    .venv/bin/python $Q estado --trabajo $D/q4w-rot --salida $D/q4-w4r
 
 Pesos W4 g128 en las lineales de GDN, atencion, indexer y expertos (de a uno, 9 tensores
-por experto); router, shared_expert_gate, HC, PLE, embedding, lm_head y vision quedan
-como en el BF16. Los interruptores de la receta son los de simular_w4a8.py; aca la HC
-va en BF16 y el router con entrada fp16 (no hay como servirlos de otro modo).
+por experto), con la rotacion de entrada plegada: GPTQ sobre W.R con la Hessiana
+rotada (R^T H R, sin recalibrar), R por familia de `simular_w4a8.rotaciones_receta`
+(ESTUDIO_A8 §3). La rotacion nunca se aplica al peso al servir: el kernel rota la
+entrada. Router y shared_expert_gate quedan en su dtype pero como gate.R. PLE,
+embedding, lm_head y vision quedan como en el BF16; la HC tambien, salvo --hc w4a8
+(apagado: pendiente de G-HC), que la cuantiza rotada. El lm_head va ademas en int4
+RTN g128 en `lm_head_int4.safetensors`, con la cuenta de lm_head_int4.py (PN139).
+El bloque `residual_rotation` del config.json tiene cada R (bloque, signos en hex).
 """
 
 import argparse
@@ -47,6 +58,7 @@ from safetensors import safe_open
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cuant  # noqa: E402
 import loop  # noqa: E402
+import panel_q4  # noqa: E402
 import referencia  # noqa: E402
 import simular_w4a8 as sim  # noqa: E402
 
@@ -66,6 +78,9 @@ COPIAR = (
 )
 ARQUITECTURA = "Qwen4ExpForConditionalGeneration"
 CLAVE_ROTACION = "residual_rotation"
+# Entra en la clave de cada capa: subirla rehace lo cuantizado.
+VERSION = 2
+LM_HEAD = "lm_head_int4.safetensors"
 _EXPERTO = re.compile(
     r"mlp\.experts\.(gate_up_proj|down_proj|\d+\.(gate|up|down)_proj\.weight)"
 )
@@ -82,27 +97,24 @@ def esperar(cond, que: str, cada: float) -> None:
 
 
 def receta(a, nucleo) -> sim.Receta:
-    if a.hc != "bf16" or a.router != "fp16":
+    if a.hc == "int8" or a.router != "fp16":
         raise SystemExit(
-            "--hc y --router: el checkpoint solo lleva HC BF16 y router fp16"
+            "--hc int8 y --router int8 no se guardan: el checkpoint lleva la HC en "
+            "BF16 (o W4 con --hc w4a8) y el router en su dtype"
         )
     if a.nucleo:
         ini, fin = (int(v) for v in a.nucleo.split(":"))
         nucleo = (ini, fin)
-    sin = set(a.sin_rotar)
-    rotar = () if "todas" in sin else tuple(f for f in sim.ROTABLES if f not in sin)
-    return sim.Receta(
-        pesos="w4",
-        a8=not a.sin_a8,
-        rotar=rotar,
-        indexer=a.indexer,
-        core_fp16=a.core_fp16,
-        nucleo=None if nucleo is None else tuple(nucleo),
-        escala_hc=a.escala_hc,
-        kv=a.kv,
-        n0=a.n0 if a.n0 is not None else 0.0,
-        hess_pasadas=a.hess_pasadas,
-    )
+    try:
+        return sim.receta_de(
+            a,
+            [],
+            pesos="w4",
+            nucleo=None if nucleo is None else tuple(nucleo),
+            n0=a.n0 if a.n0 is not None else 0.0,
+        )
+    except ValueError as e:
+        raise SystemExit(f"receta: {e}") from e
 
 
 def calib_de(a) -> np.ndarray:
@@ -144,6 +156,7 @@ def calibrar(a, obs=()) -> None:
         "calib": hashlib.sha256(ids.tobytes()).hexdigest(),
         "apartar": a.apartar,
         "hess_pasadas": r.hess_pasadas,
+        "hc": r.hc == "w4a8",
     }
     if modelo.edicion is not None:
         plan["edicion"] = modelo.edicion.sha256
@@ -176,7 +189,7 @@ def calibrar(a, obs=()) -> None:
             a.micro,
             a.apartar,
             antes,
-            obs,
+            [*obs, sim.Avance(getattr(a, "_panel", None), "calibrar")],
         )
     except BaseException as e:
         sim.marca(trabajo, "ERROR_CALIBRAR", f"{type(e).__name__}: {e}")
@@ -188,10 +201,15 @@ def calibrar(a, obs=()) -> None:
 # ------------------------------------------------------------------ cuantizar
 
 
-def resto_capa(modelo, i: int, cuantizadas) -> dict:
-    """Los tensores de la capa i que no se cuantizan, con su dtype del BF16."""
+def resto_capa(modelo, i: int, pl) -> dict:
+    """Los tensores de la capa i que no se cuantizan, con su dtype del BF16.
+
+    El router y shared_expert_gate leen la misma entrada rotada que gate_up: se
+    guardan como gate.R (rotados en fp32 y vueltos a su dtype).
+    """
     P = modelo.P
     base = f"{P.pref}layers.{i}."
+    cuantizadas = pl.cuantizadas(modelo.cfg.layer_types[i])
     planas = {n + ".weight" for n in cuantizadas if n not in sim.EXPERTOS}
     out = {}
     for k in P.claves(base):
@@ -201,7 +219,101 @@ def resto_capa(modelo, i: int, cuantizadas) -> dict:
         t = P.get(k)
         if modelo.edicion is not None:
             t = modelo.edicion.aplicar(i, rel, t)
+        nombre = rel[: -len(".weight")] if rel.endswith(".weight") else None
+        rot = pl.rotacion(nombre) if nombre in sim.ROUTER else None
+        if rot is not None:
+            t = cuant.rotar(t.float(), *rot).to(t.dtype)
         out[f"{sim.PREF}layers.{i}.{rel}"] = t.contiguous()
+    return out
+
+
+# ------------------------------------------------------------ claves y cache
+
+
+def _sha(*partes) -> str:
+    h = hashlib.sha256()
+    for p in partes:
+        h.update(p if isinstance(p, bytes) else json.dumps(p, sort_keys=True).encode())
+    return h.hexdigest()
+
+
+def huella_pesos(P) -> str:
+    """Huella de un directorio de safetensors sin leer los pesos: config, indice y,
+    por archivo usado, nombre, tamano y cabecera (formas, dtypes y desplazamientos).
+    Un cambio de contenido que no toque tamano ni cabecera no se ve: para eso esta
+    la huella del contenido de cada capa (`fuente_sha256` del informe)."""
+    partes = []
+    for f in ("config.json", "model.safetensors.index.json"):
+        ruta = pathlib.Path(P.d) / f
+        partes.append(ruta.read_bytes() if ruta.exists() else b"-")
+    for f in sorted(set(P.mapa.values())):
+        ruta = pathlib.Path(P.d) / f
+        if not ruta.exists():
+            partes.append(f"{f}:falta".encode())
+            continue
+        with ruta.open("rb") as fh:
+            n = int.from_bytes(fh.read(8), "little")
+            partes.append(f"{f}:{ruta.stat().st_size}:".encode() + fh.read(n))
+    return _sha(*partes)
+
+
+def clave_corrida(modelo, r: sim.Receta, plan: dict, pl) -> dict:
+    """Lo que tiene que coincidir para que una capa ya cuantizada sirva."""
+    return {
+        "version": VERSION,
+        "receta": r.clave_pesos(),
+        "rotacion": sim.bloque_rotacion(pl),
+        "calib": plan["calib"],
+        "edicion": plan.get("edicion"),
+        "modelo": huella_pesos(modelo.P),
+        "ple": huella_pesos(modelo.P_ple) if modelo.P_ple is not modelo.P else None,
+    }
+
+
+def estado_capa(trabajo, salida, i: int, clave: str) -> str:
+    """Uno de: "hecha" (marca con esta clave y su archivo), "rehacer" (marca con otra
+    clave, o sin archivo) o "pendiente" (sin marca)."""
+    marca = sim.dir_capa(trabajo, i) / "CUANTIZADA"
+    archivo = pathlib.Path(salida) / f"capa_{i:02d}.safetensors"
+    if not marca.exists():
+        return "pendiente"
+    if marca.read_text().strip() == clave and archivo.exists():
+        return "hecha"
+    return "rehacer"
+
+
+def sha_capa(capa) -> str:
+    """sha256 de los pesos de la capa como entran a GPTQ (editados, en su dtype)."""
+    h = hashlib.sha256()
+    for k, v in sorted(capa.state_dict().items()):
+        h.update(k.encode())
+        t = v.detach().contiguous().cpu()
+        h.update(t.view(torch.uint8).numpy().tobytes() if t.numel() else b"")
+    return h.hexdigest()
+
+
+def escalas_w4a8(tens: dict) -> dict:
+    """Lo que pierden las escalas de cada lineal al pasar a int16 sobre 4096 como
+    las deja Marlin W4A8 (`cuant.escalas_w4a8`, un maximo por tensor; los expertos
+    de una capa van juntos, como en int_wna16.py:697-701): fraccion de grupos que
+    quedan en 0 y error relativo del peso efectivo."""
+    out, grupos = {}, {}
+    for k in tens:
+        if k.endswith(".weight_scale"):
+            base = re.sub(r"\.experts\.\d+\.(gate|up)_proj", ".experts.w13", k)
+            base = re.sub(r"\.experts\.\d+\.down_proj", ".experts.w2", base)
+            grupos.setdefault(base, []).append(k)
+    for base, ks in grupos.items():
+        S = torch.cat([tens[k].float().reshape(-1) for k in ks])
+        if bool((S < 0).any()):
+            out[base] = {"negativas": int((S < 0).sum())}
+            continue
+        s16, f = cuant.escalas_w4a8(S)
+        Se = s16.float() * f
+        out[base] = {
+            "ceros": float((s16 == 0).float().mean()),
+            "error_rel": float((Se - S).norm() / S.norm()),
+        }
     return out
 
 
@@ -221,11 +333,27 @@ def cuantizar(a) -> None:
     r = receta(a, plan["nucleo"])
     if r.hess_pasadas != plan["hess_pasadas"]:
         raise SystemExit(f"--hess-pasadas distinto del de calibrar ({plan})")
+    if plan.get("hc", False) != (r.hc == "w4a8"):
+        raise SystemExit(f"--hc distinto del de calibrar ({plan})")
     pl = sim.Plan(r, modelo.cfg)
+    clave_d = clave_corrida(modelo, r, plan, pl)
+    clave = _sha(clave_d)
+    sim.escribir_json(trabajo / f"clave_{clave[:12]}.json", clave_d)
+    panel = getattr(a, "_panel", None)
     for i in range(plan["capas"]):
-        if listo(a, i):
-            continue
         d = sim.dir_capa(trabajo, i)
+        e = estado_capa(trabajo, salida, i, clave)
+        if e == "hecha":
+            continue
+        if e == "rehacer":
+            if not (d / "hess.pt").exists():
+                raise SystemExit(
+                    f"capa {i}: cuantizada con otra clave y sin Hessiana para rehacerla"
+                    f" (borrar {d}/CALIBRADA y volver a calibrar esa capa)"
+                )
+            print(f"[cuantizar] capa {i:02d}: otra clave, se rehace", flush=True)
+            (d / "CUANTIZADA").unlink()
+            (salida / f"capa_{i:02d}.safetensors").unlink(missing_ok=True)
 
         def hay(i=i):
             return sim.calibrada(trabajo, i) or (trabajo / "ERROR_CALIBRAR").exists()
@@ -237,32 +365,53 @@ def cuantizar(a) -> None:
         if not sim.calibrada(trabajo, i):
             raise SystemExit("[cuantizar] la calibracion fallo (ERROR_CALIBRAR)")
         t0 = time.time()
-        ac = sim.Acumulador.cargar(d / "hess.pt", modelo.cfg, modelo.dev)
+        sim.pico_placa()
+        ac = sim.Acumulador.cargar(d / "hess.pt", modelo.cfg, a.hess_en)
         tipo = modelo.cfg.layer_types[i]
-        tens, info = sim.cuantizar_capa(
-            modelo.capa(i), i, ac, pl, modelo.dev, a.lote_expertos
-        )
+        capa = modelo.capa(i)
+        fuente = sha_capa(capa)
+        tens, info = sim.cuantizar_capa(capa, i, ac, pl, modelo.dev, a.lote_expertos)
+        del capa
+        info["fuente_sha256"] = fuente
+        info["clave"] = clave
+        info["escalas_w4a8"] = escalas_w4a8(tens)
         info["escalas"] = ac.escalas()
         if ac.apartada is not None and ac.apartada["x"] is not None:
             info.update(
                 sim.error_local(modelo, i, tens, info["escalas"], r, ac.apartada)
             )
         info["tipo"] = tipo
-        tens.update(resto_capa(modelo, i, pl.cuantizadas(tipo)))
+        tens.update(resto_capa(modelo, i, pl))
         cuant.guardar(tens, str(salida / f"capa_{i:02d}.safetensors"))
         sim.escribir_json(d / "informe.json", info)
         del ac, tens
+        sim.soltar(None)
         if not a.conservar_hessianas:
             (d / "hess.pt").unlink(missing_ok=True)
-        sim.marca(d, "CUANTIZADA")
+        sim.marca(d, "CUANTIZADA", clave)
+        pico = sim.pico_placa()
+        e_capa = info.get("error_capa", float("nan"))
         print(
-            f"[cuantizar] capa {i:02d} {tipo:17s} error local "
-            f"{info.get('error_capa', float('nan')):.4f}  pesos "
-            f"{max(info['error_pesos'].values()):.3f}  {time.time() - t0:5.1f}s",
+            f"[cuantizar] capa {i:02d} {tipo:17s} error local {e_capa:.4f}  pesos "
+            f"{max(info['error_pesos'].values()):.3f}  {time.time() - t0:5.1f}s  "
+            f"pico placa {pico:.2f} GiB",
             flush=True,
         )
-    armar(a, modelo, pl, plan)
-    sim.marca(trabajo, "CUANTIZACION_TERMINADA")
+        if panel is not None:
+            peor = max(
+                (v.get("error_rel", 0.0) for v in info["escalas_w4a8"].values()),
+                default=0.0,
+            )
+            ok = "ok" if 0 < e_capa < 1 else "MAL"
+            panel.anotar(
+                f"{ok} capa {i:02d} {tipo}: error local {e_capa:.4f}, pesos max "
+                f"{max(info['error_pesos'].values()):.3f}, escalas int16 peor "
+                f"{peor:.2e}, {time.time() - t0:.0f} s, pico placa {pico:.2f} GiB"
+            )
+    armar(a, modelo, pl, plan, clave)
+    if a.lm_head_int4:
+        lm_head_int4(modelo, pathlib.Path(a.salida), a.dtype_servido, panel)
+    sim.marca(trabajo, "CUANTIZACION_TERMINADA", clave)
 
 
 def _forma(P, k):
@@ -294,7 +443,8 @@ def ignorar(modelo, pl) -> list[str]:
     cfg, ign = modelo.cfg, []
     for i in range(cfg.num_hidden_layers):
         c = f"{sim.PREF}layers.{i}."
-        ign += [c + n for n in sim.HC + sim.ROUTER]
+        hc = () if pl.r.hc == "w4a8" else sim.HC
+        ign += [c + n for n in hc + sim.ROUTER]
         if i + 1 in cfg.ple_layer_ids:
             ign += [c + "ple.key_proj", c + "ple.value_proj"]
     mezcla = f"{sim.PREF}hyper_connection_mixer."
@@ -305,21 +455,6 @@ def ignorar(modelo, pl) -> list[str]:
             if len(forma) == 2:
                 ign.append(k[: -len(".weight")])
     return ign + ["lm_head"]
-
-
-def bloque_rotacion(pl) -> dict:
-    """Lo que el servidor tiene que saber de la rotacion de entrada (ANALISIS 7)."""
-    r, rot = pl.r, pl.rot
-    entrada = [f for f in sim.SALIDA_HC if f in r.rotar]
-    had = {f: rot[f][0] for f in ("o_proj", "out_proj") if f in r.rotar}
-    return {
-        "modo": "entrada",
-        "semilla": cuant.SEMILLA,
-        "bloque_entrada": rot["moe"][0],
-        "entrada": entrada,
-        "had_entrada": had,
-        "bloque_down": rot["down_proj"][0] if "down_proj" in r.rotar else 0,
-    }
 
 
 def config_salida(modelo, pl) -> dict:
@@ -345,18 +480,22 @@ def config_salida(modelo, pl) -> dict:
     cfg["architectures"] = [ARQUITECTURA]
     cfg["quantization_config"] = cuant.config_cuantizacion(ignorar(modelo, pl))
     # Sin familias rotadas no se declara rotacion: el servidor no tiene nada que hacer.
-    if pl.r.rotar:
-        cfg[CLAVE_ROTACION] = bloque_rotacion(pl)
+    rot = sim.bloque_rotacion(pl)
+    if rot["familias"]:
+        cfg[CLAVE_ROTACION] = rot
     return cfg
 
 
-
-def armar(a, modelo, pl, plan) -> None:
-    """Resto, indice y config. El indice se escribe al final: es la marca de hecho."""
+def armar(a, modelo, pl, plan, clave: str = "") -> None:
+    """Resto, indice y config. El indice se escribe al final: es la marca de hecho,
+    junto con `clave_q4.txt` (la clave de las capas); con otra clave se rearma."""
     salida = pathlib.Path(a.salida)
     indice = salida / "model.safetensors.index.json"
+    marca = salida / "clave_q4.txt"
     if indice.exists():
-        return
+        if marca.exists() and marca.read_text().strip() == clave:
+            return
+        indice.unlink()
     trozos, actual, bytes_ = [], [], 0
     for item in resto(modelo):
         forma, dt = _forma(item[1], item[2])
@@ -393,6 +532,7 @@ def armar(a, modelo, pl, plan) -> None:
         for i in range(plan["capas"])
     }
     sim.escribir_json(salida / "informe_q4.json", informes)
+    marca.write_text(clave)
     sim.escribir_json(indice, {"metadata": {"total_size": total}, "weight_map": mapa})
     e = [v["error_capa"] for v in informes.values() if "error_capa" in v]
     mediana = float(np.median(e)) if e else float("nan")
@@ -401,6 +541,78 @@ def armar(a, modelo, pl, plan) -> None:
         f"mediano {mediana:.4f}",
         flush=True,
     )
+
+
+# -------------------------------------------------------------- lm_head int4
+
+
+def cuantizar_int4_grupo(w: torch.Tensor, G: int = cuant.G):
+    """Copia de `vllm/idiotsavant/lm_head_int4.py::cuantizar_int4_grupo` (PN139, camino
+    del 27B: no se importa ni se toca). w [N, K] en el dtype servido ->
+    (qweight int32 [K/8, N] GPTQ, escalas [K/G, N] en el dtype de w).
+
+    amax / 7 por grupo con piso 1e-8, q en [-8, 7] + 8, empaquetado a lo largo de K.
+    El q sale de la escala en fp32; la escala se guarda en el dtype de w.
+    """
+    n, k = w.shape
+    if k % G:
+        raise ValueError(f"K={k} no es multiplo de {G}")
+    wf = w.float().reshape(n, k // G, G)
+    esc = wf.abs().amax(dim=2).clamp_min(1e-8) / 7.0
+    q = (wf / esc.unsqueeze(2)).round_().clamp_(-8, 7).to(torch.int8) + 8
+    q = q.reshape(n, k).to(torch.int32)
+    qt = q.t().contiguous()
+    qp = torch.zeros((k // 8, n), dtype=torch.int32, device=w.device)
+    for i in range(8):
+        qp |= qt[i::8] << (4 * i)
+    return qp, esc.t().contiguous().to(w.dtype)
+
+
+def clave_lm_head(w: torch.Tensor, dtype: str) -> str:
+    t = w.contiguous().cpu()
+    return _sha(
+        {"version": VERSION, "G": cuant.G, "dtype": dtype, "forma": list(t.shape)},
+        t.view(torch.uint8).numpy().tobytes(),
+    )
+
+
+def lm_head_int4(modelo, salida: pathlib.Path, dtype: str, panel=None) -> None:
+    """`lm_head_int4.safetensors`: el lm_head en int4 RTN g128 tal como lo arma el
+    cargador hoy (PN139), para que el arranque no lo rehaga. Va aparte del indice:
+    el checkpoint sigue sirviendose igual con el lm_head.weight BF16. Metadatos:
+    `clave` (sha256 del peso fuente en `dtype`, G, version) y la forma; si el archivo
+    ya esta con la misma clave, no se rehace. Con TP el cargador cuantiza su trozo de
+    filas: la cuenta es por fila, asi que cada trozo es el trozo de esto."""
+    from safetensors.torch import save_file
+
+    P = modelo.P
+    k = "lm_head.weight"
+    if k not in P.mapa:
+        k = P.pref + "embed_tokens.weight"
+    w = P.get(k).to(referencia.DTYPES[dtype][0])
+    clave = clave_lm_head(w, dtype)
+    ruta = salida / LM_HEAD
+    if ruta.exists():
+        with safe_open(ruta, "pt") as f:
+            if (f.metadata() or {}).get("clave") == clave:
+                print(f"[lm_head] {ruta} ya esta con la misma clave", flush=True)
+                return
+    qp, esc = cuantizar_int4_grupo(w)
+    meta = {"clave": clave, "fuente": k, "G": str(cuant.G), "dtype": dtype}
+    meta["forma"] = json.dumps(list(w.shape))
+    meta["formato"] = "qweight [K/8, N] int32 GPTQ (q+8, 8 por int32 en K), "
+    meta["formato"] += "scales [K/G, N]: la salida de cuantizar_int4_grupo de PN139"
+    tmp = str(ruta) + ".tmp"
+    save_file({"qweight": qp.contiguous(), "scales": esc.contiguous()}, tmp, meta)
+    os.replace(tmp, ruta)
+    Wd = (
+        cuant.desempaquetar(qp.t().contiguous(), (w.shape[0], w.shape[1])).float()
+    ).reshape(w.shape[0], -1, cuant.G) * esc.t().float().unsqueeze(-1)
+    err = float((Wd.reshape(w.shape) - w.float()).norm() / w.float().norm())
+    print(f"[lm_head] {ruta}: int4 g{cuant.G}, error de peso {err:.4f}", flush=True)
+    if panel is not None:
+        ok = "ok" if 0 < err < 0.2 else "MAL"
+        panel.anotar(f"{ok} lm_head int4: error de peso {err:.4f}")
 
 
 # --------------------------------------------------------------------- estado
@@ -473,13 +685,21 @@ def ensayo(a) -> None:
     torch.set_grad_enabled(False)
     fallas = []
 
+    panel = getattr(a, "_panel", None)
+
     def chequeo(nombre, fn):
         t0 = time.time()
         try:
-            print(f"[ensayo] ok    {nombre}: {fn()} ({time.time() - t0:.1f}s)")
+            texto = f"{nombre}: {fn()} ({time.time() - t0:.1f}s)"
+            print(f"[ensayo] ok    {texto}")
+            if panel is not None:
+                panel.anotar(f"ok {texto}")
         except Exception as e:  # noqa: BLE001
             fallas.append(nombre)
-            print(f"[ensayo] FALLA {nombre}: {type(e).__name__}: {e}", flush=True)
+            texto = f"{nombre}: {type(e).__name__}: {e}"
+            print(f"[ensayo] FALLA {texto}", flush=True)
+            if panel is not None:
+                panel.anotar(f"MAL {texto}")
 
     modelo = referencia.modelo_de(a)
     cfg = modelo.cfg
@@ -556,6 +776,23 @@ def ensayo(a) -> None:
             raise ValueError(f"empaquetado {ok}, rotacion {rot:.1e}, int4 {e:.3f}")
         return f"empaquetado exacto, rotacion {rot:.0e}, GPTQ int4 {e:.3f}"
 
+    def c_rotacion():
+        pl = sim.Plan(receta(a, None), cfg)
+        bloque = sim.bloque_rotacion(pl)
+        g = torch.Generator().manual_seed(0)
+        peor = 0.0
+        for f in bloque["familias"].values():
+            b, sg = sim.rotacion_de_familia(f)
+            n = f["ancho"] or b
+            W = torch.randn(8, n, generator=g, dtype=torch.float64)
+            x = torch.randn(16, n, generator=g, dtype=torch.float64)
+            peor = max(peor, cuant.error_rotacion(W, x, b, sg))
+        if peor > 1e-12:
+            raise ValueError(f"rotacion no exacta: {peor:.1e}")
+        aviso = sim.aviso_tp(pl.r, cfg)
+        fams = {k: v["bloque"] for k, v in bloque["familias"].items()}
+        return f"{fams}, exacta ({peor:.0e}); " + (f"AVISO {aviso}" if aviso else "")
+
     def c_capa(i):
         def f():
             ids = np.load(a.calib, mmap_mode="r")
@@ -601,6 +838,7 @@ def ensayo(a) -> None:
     chequeo("calibracion", c_calib)
     chequeo("adaptador y receta", c_adaptador)
     chequeo("cuentas (GPTQ, empaquetado, rotacion)", c_cuentas)
+    chequeo("rotacion del config (R por familia)", c_rotacion)
     tipos = list(cfg.layer_types)
     for t in dict.fromkeys(tipos):
         chequeo(f"capa {tipos.index(t)} ({t}) en memoria", c_capa(tipos.index(t)))
@@ -636,15 +874,52 @@ def argumentos() -> argparse.ArgumentParser:
     ap.add_argument("--conservar-hessianas", action="store_true")
     ap.add_argument("--trozo-gb", type=float, default=4.0, help="tope de cada resto")
     ap.add_argument("--json", action="store_true", help="estado en JSON")
+    ap.add_argument(
+        "--hess-en", default="cpu", help="donde se leen las Hessianas al cuantizar"
+    )
+    ap.add_argument(
+        "--lm-head-int4",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help=f"escribir {LM_HEAD} (PN139 precalculado)",
+    )
+    ap.add_argument(
+        "--dtype-servido",
+        default="bf16",
+        choices=["bf16", "fp16"],
+        help="dtype del lm_head al servir (la escala int4 se guarda en ese dtype)",
+    )
+    ap.add_argument("--fondo", action="store_true", help="en segundo plano")
+    ap.add_argument("--panel", action="store_true", help="filas en el registro")
     sim.agregar_receta(ap)
     return ap
 
 
 def main(argv=None):
+    # Con --fondo se relanza desprendido y con panel (COMO_PROBAR.md).
+    if argv is None and "--fondo" in sys.argv and "--panel" not in sys.argv:
+        sys.argv.append("--panel")
     ap = argumentos()
     a = ap.parse_args(argv)
     if a.etapa == "estado":
         return estado(a)
+    registro = sim.RAIZ / "datos" / "t" / "cuantizar" / f"avance_{a.etapa}.log"
+    if a.fondo and argv is None:
+        panel_q4.al_fondo(registro)
+    a._panel = panel_q4.Panel(f"cuantizar-{a.etapa}", registro) if a.panel else None
+    try:
+        return _main(ap, a)
+    except BaseException as e:
+        if a._panel is not None:
+            a._panel.anotar(f"MAL {type(e).__name__}: {e}")
+        raise
+    finally:
+        if a._panel is not None:
+            a._panel.cerrar()
+
+
+def _main(ap, a):
+    sim.fijar_placa(a.dispositivo)
     if not a.modelo:
         ap.error("--modelo es obligatorio salvo en estado")
     if a.etapa in ("calibrar", "ensayo") and not a.calib:
@@ -653,6 +928,8 @@ def main(argv=None):
         ap.error("--salida es obligatorio")
     if a.etapa == "ensayo":
         return ensayo(a)
+    if a._panel is not None:
+        a._panel.etapa(a.etapa, 90 * 60)
     {"calibrar": calibrar, "cuantizar": cuantizar}[a.etapa](a)
 
 
