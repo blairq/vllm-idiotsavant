@@ -79,7 +79,7 @@ class Entrada(_Fp32):
     def forward(self, ancla: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
         a, s = self._streams(ancla), self._streams(s_prev)
         ra = rms(a)
-        ns, na = s / rms(s) * self.w_s, a / ra * self.w_a
+        ns, na = s / rms(s) * self.w_a, a / ra * self.w_s
         junto = torch.cat([ns.flatten(-2), na.flatten(-2)], -1)
         delta = self._streams(junto @ self.a_t @ self.b_t)
         delta = delta * (ra / rms(delta))
@@ -137,7 +137,7 @@ def plan(n_capas: int, T: int, ini: int, fin: int, capas_mezclador=()) -> list[P
             agregar(f"e{p}", "entrada", ini, p, (ancla, previo))
         for i in range(ini, fin):
             if p and i in capas_mezclador:
-                agregar(f"m{i:02d}p{p}", "mezclador", i, p, (antes, ancla))
+                agregar(f"m{i:02d}p{p}", "mezclador", i, p, (antes, previo))
             agregar(f"c{i:02d}p{p}", "capa", i, p, (antes,))
     for i in range(fin, n_capas):
         agregar(f"c{i:02d}p{T - 1}", "capa", i, T - 1, (antes,))
