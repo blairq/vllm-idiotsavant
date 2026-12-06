@@ -3,12 +3,23 @@
 Orden de trabajo para la PC de 2× RTX 3090 y 300 GB de disco. Es un borrador para
 ajustar: nada de lo que sigue corrió en una placa ni con los pesos reales. Va de lo más
 barato a lo más caro, y primero lo que decide el resto. Las puertas (G0a, G1, …) son
-las de `PLAN.md`; las descargas, las de su sección "Primer día en la PC".
+las de `PLAN.md`; las descargas, las de su sección "Primer día en la PC". El estado
+general y las reglas están en `ESTADO.md`.
 
-No hay tiempos: ninguno está medido. Cada bloque anota el suyo al correr.
+No hay tiempos: ninguno está medido. Cada bloque anota el suyo al correr, junto al
+resultado.
 
 Convenciones: `/datos` es el disco de trabajo, `python` es el del entorno del fork (con
-torch CUDA y un transformers que traiga `qwen4_moe`), `Q=tools/idiotsavant/qwen4_looped`.
+torch CUDA y un transformers que traiga `qwen4_moe`), y
+
+```bash
+Q=tools/idiotsavant/qwen4_looped
+M="--modelo /datos/q4-bf16 --ple /datos/q4-fp8"
+ED=/datos/q4-ediciones/yanauto/edit_basis.safetensors
+```
+
+**La base es `yanauto/Qwen4-35B-A3B-Heretic`**: el BF16 oficial más `--edicion $ED`. Lo
+que no lleva `--edicion` corre sobre el Qwen4 original, a propósito.
 
 ## Presupuesto de KL
 
@@ -16,9 +27,9 @@ Son tres números distintos y no se mezclan:
 
 | KL | Contra qué | Meta | Dónde se mide |
 | --- | --- | --- | --- |
-| Cuantización | BF16 de la misma base | tope G1: ≤ 0,03 en T=1. Vara: el 27B, 0,00134 con la última versión del fork | Bloque C |
-| Edición de la base | Qwen4 original en BF16 | no hay meta: es el precio de la base. yanauto declara 0,068 de media sobre WikiText | B7 |
-| Total servido | Qwen4 original en BF16 | con base editada lo domina la edición: ~0,07 si la cuantización queda en el orden del 27B | B7 + C |
+| Cuantización | BF16 de la base (el editado) | tope G1: ≤ 0,03 en T=1. Vara: el 27B, 0,00134 con la última versión del fork | Bloque C |
+| Edición de la base | Qwen4 original en BF16 | no hay meta: es el precio de la base. yanauto declara 0,068 de media sobre WikiText | B5 |
+| Total servido | Qwen4 original en BF16 | lo domina la edición: ~0,07 si la cuantización queda en el orden del 27B | B5 + C |
 
 Los topes G1 (0,03) y G-HC (0,003 extra) se pusieron cuando el número del 27B era
 0,0178. Con 0,00134 quedan flojos: el de la HC sola es más del doble de todo el KL del
@@ -69,66 +80,70 @@ que se cuantiza (HC, KV, indexador, router).
 
 ## B. Fase 0 con los pesos (decide casi todo)
 
-Antes: descargas del "Primer día" (~95 GB) y `calibracion_q4.py` (256 × 4096 de
-calibración y 16 apartadas). Las de abajo usan las 16 apartadas (`eval.npy`).
+Antes: descargas del "Primer día" (~100 GB, con la edición de yanauto y dos shards de
+su checkpoint) y `calibracion_q4.py` (256 × 4096 de calibración, `calib.npy`, y 16
+apartadas, `eval.npy`).
 
-- [ ] **B1. Ensayo.** Valida checkpoint, tabla PLE, calibración, adaptador, cuentas y
+- [ ] **B1. La base se rehace bien.** Qué trae la edición, y lo rehecho contra los dos
+  shards bajados: tiene que decir 0 tensores con diferencias. Si no, se anota cuántos
+  elementos y cuánto difieren, y la base pasa a ser su checkpoint: un directorio con
+  sus 17 shards tocados (~55 GB) y enlaces a los del oficial, usado como `--modelo` sin
+  `--edicion`.
+
+  ```bash
+  python $Q/edicion.py $ED --oficial /datos/q4-bf16 --editado /datos/q4-heretic --capas 8
+  ```
+
+- [ ] **B2. Ensayo.** Valida checkpoint, tabla PLE, calibración, adaptador, cuentas y
   una capa de cada tipo de punta a punta, sin escribir. Si falla acá, no se sigue.
 
   ```bash
-  python $Q/cuantizar_q4.py ensayo --modelo /datos/q4-bf16 --ple /datos/q4-fp8 \
-    --calib calib.npy --trabajo /datos/q4w --salida /datos/q4-w4
+  python $Q/cuantizar_q4.py ensayo $M --edicion $ED --calib calib.npy \
+    --trabajo /datos/q4w --salida /datos/q4-w4
   ```
 
-- [ ] **B2. Tokenizer.** Las mismas conversaciones con `tokenizer-compat/` y con el
+- [ ] **B3. Tokenizer.** Las mismas conversaciones con `tokenizer-compat/` y con el
   oficial (`--remoto`): mismos ids. Si no, se sirve con el oficial.
-- [ ] **B3. La referencia es transformers (0.3a).** Continuación greedy corta de
-  transformers con el modelo entero descargado a disco, y `referencia.py --greedy P`
-  sobre esa ventana: todos los tokens iguales.
-- [ ] **B4. Referencia BF16, T=1**, sobre `eval.npy` → `ref.npz`. De paso informa los
-  empates del indexador (0.6): cuántas consultas eligen entre más grupos que el
-  presupuesto y cuántas empatan en el corte.
+- [ ] **B4. La referencia es transformers (0.3a)**, sobre el Qwen4 original: continuación
+  greedy corta de transformers con el modelo entero descargado a disco, y
+  `referencia.py --greedy P` sobre esa ventana: todos los tokens iguales.
+- [ ] **B5. Las dos referencias, T=1.** La del original (`ref.npz`) y la de la base
+  (`ref_ed.npz`), que con `--ref` de la primera da el KL de la edición. Cada una
+  informa los empates del indexador (0.6): cuántas consultas eligen entre más grupos
+  que el presupuesto y cuántas empatan en el corte.
 
   ```bash
-  python $Q/referencia.py --modelo /datos/q4-bf16 --ple /datos/q4-fp8 \
-    --ventanas eval.npy --trabajo /datos/t/ref --salida /datos/t/ref.npz
+  python $Q/referencia.py $M --ventanas eval.npy --trabajo /datos/t/ref \
+    --salida /datos/t/ref.npz
+  python $Q/referencia.py $M --edicion $ED --ventanas eval.npy \
+    --trabajo /datos/t/ref_ed --ref /datos/t/ref.npz --salida /datos/t/ref_ed.npz
   ```
 
-- [ ] **B5. G0c: ¿el loop gana algo?** T=2 y T=3 contra `ref.npz` (cada T con su
-  sidecar: `default_t2`, `default_t3`). Un tercero midió ~0 (ANALISIS §15.11). Si la
-  ganancia no llega a la mitad de la publicada (0,0075 nats), todo lo que sigue va con
-  T=1 y los bloques marcados "loop" se saltean.
+- [ ] **B6. G0c: ¿el loop gana algo?** T=2 y T=3 sobre la base (cada T con su sidecar:
+  `default_t2`, `default_t3`). Un tercero midió ~0 sobre el original (ANALISIS §15.11).
+  Si la ganancia no llega a la mitad de la publicada (0,0075 nats), todo lo que sigue
+  va con T=1 y los bloques marcados "loop" se saltean. La misma corrida sin `--edicion`
+  y con `--ref /datos/t/ref.npz` dice si la ganancia publicada aparece sobre el
+  original: si tampoco, puede ser nuestra cuenta del loop (supuesto `1 + w`, ANALISIS
+  §15.6) y hay que mirarla antes de descartarlo.
 
   ```bash
-  python $Q/loop.py --modelo /datos/q4-bf16 --ple /datos/q4-fp8 --ventanas eval.npy \
+  python $Q/loop.py $M --edicion $ED --ventanas eval.npy \
     --adaptador /datos/q4-loop/mlx/default_t2 --trabajo /datos/t/t2 \
-    --ref /datos/t/ref.npz
+    --ref /datos/t/ref_ed.npz
   ```
 
-- [ ] **B6. G0a y G0b: cresta y máximos** (`medir_cresta.py` → `cresta.tsv`), y el
-  conteo de ruteo (`ruteo.py` → `ruteo.tsv`). Decide qué familias se rotan y si el
-  residuo entra en fp16.
-- [ ] **B7. Base editada (opcional, 0.7).** Solo si se va a cuantizar una base sin
-  censura. (a) lo rehecho da los bytes del checkpoint publicado; (b) KL contra el
-  original; (c) B5 con `--edicion`.
+- [ ] **B7. G0a y G0b: cresta y máximos** (`medir_cresta.py` → `cresta.tsv`), y el
+  conteo de ruteo (`ruteo.py` → `ruteo.tsv`), los dos con `--edicion $ED`. Decide qué
+  familias se rotan y si el residuo entra en fp16.
 
-  ```bash
-  python $Q/edicion.py /datos/q4-ediciones/yanauto/edit_basis.safetensors \
-    --oficial /datos/q4-bf16 --editado /datos/q4-heretic --capas 8
-  python $Q/referencia.py --modelo /datos/q4-bf16 --ple /datos/q4-fp8 \
-    --edicion /datos/q4-ediciones/yanauto/edit_basis.safetensors \
-    --ventanas eval.npy --trabajo /datos/t/ref_ed --ref /datos/t/ref.npz \
-    --salida /datos/t/ref_ed.npz
-  ```
-
-**Al terminar B se sabe:** si hay loop, qué se rota, si va fp16, cuánto empata el
-indexador y, si interesa, cuánto cuesta la base editada.
+**Al terminar B se sabe:** que la base es la publicada, cuánto cuesta en KL, si hay
+loop, qué se rota, si va fp16 y cuánto empata el indexador.
 
 ## C. Fase 1: simulación W4A8 (fija la receta)
 
-Con `--ref` del BF16 de la base que se va a cuantizar (`ref.npz`, o `ref_ed.npz` y
-`--edicion` en cada comando). Cada corrida suma un interruptor, para ver cuánto KL
-cuesta cada cosa:
+Todo con `--edicion $ED` y `--ref /datos/t/ref_ed.npz`. Cada corrida suma un
+interruptor, para ver cuánto KL cuesta cada cosa:
 
 | Corrida | Interruptores | Mide |
 | --- | --- | --- |
@@ -136,22 +151,23 @@ cuesta cada cosa:
 | C2 | + activaciones int8 (sin `--sin-a8`) | W4A8 |
 | C3 | + `--kv int8`, después `--kv sk44` | KV int8 y el softmax entero |
 | C4 | `--indexer int8`, `--router int8` | de a uno: solapamiento del top-k, ruteo |
-| C5 | `--hc int8`, `--hc w4a8`, `--escala-hc estatica` | G-HC (≤ 0,003 nats extra) |
+| C5 | `--hc int8`, `--hc w4a8`, `--escala-hc estatica` | G-HC |
 | C6 | `--sin-rotar <familia>` por cada familia que G0a dejó en duda | si la rotación paga |
 | C7 (loop) | C2 con `--adaptador` y T=2, 3; `--core-fp16`; `--hess-pasadas todas` | si la ganancia sobrevive |
 
 ```bash
-python $Q/simular_w4a8.py --modelo /datos/q4-bf16 --ple /datos/q4-fp8 \
-  --calib calib.npy --ventanas eval.npy --trabajo /datos/sim/c1 \
-  --ref /datos/t/ref.npz --n0 64 --pesos w4 --sin-a8 --kv fp --tabla c1.tsv
+python $Q/simular_w4a8.py $M --edicion $ED --calib calib.npy --ventanas eval.npy \
+  --trabajo /datos/sim/c1 --ref /datos/t/ref_ed.npz --n0 64 --pesos w4 --sin-a8 \
+  --kv fp --tabla c1.tsv
 ```
 
-**Salida: G1 y G-HC**, y la tabla de KL por interruptor. Acá se revisa la meta de KL.
+**Salida: G1 y G-HC**, y la tabla de KL por interruptor. Acá se fijan los topes de KL.
 
 ## D. Fase 2 y 3: cuantizar y servir
 
-- [ ] **D1. Cuantizar** con la receta de C: `calibrar` en una placa y `cuantizar` en la
-  otra, a la par; `estado` para mirar. Deja el checkpoint en `/datos/q4-w4`.
+- [ ] **D1. Cuantizar** con la receta de C y `--edicion $ED`: `calibrar` en una placa y
+  `cuantizar` en la otra, a la par; `estado` para mirar. Deja el checkpoint en
+  `/datos/q4-w4`, con la edición ya puesta en los pesos.
 - [ ] **D2. Cambios del fork para servirlo** (se escriben con la receta ya fija; hoy
   faltan): leer el bloque de rotación nuevo en `opciones.py`, cargar la PLE FP8 de un
   checkpoint compressed-tensors, registrar el modelo, materializador de la cinta de la
@@ -166,7 +182,8 @@ python $Q/simular_w4a8.py --modelo /datos/q4-bf16 --ple /datos/q4-fp8 \
 - [ ] **E2. El rival en la misma placa**: Mix-33G con llama.cpp (pide login en
   Hugging Face), mismo prompt y contexto: tok/s y memoria.
 - [ ] **E3. Borrador DFlash2**: `taps.py` + `evaluar_taps.py` (G4), y servido con y sin
-  borrador (G5).
+  borrador (G5). El MTP y el borrador de ejemplo se entrenaron sobre el original: la
+  aceptación se mide sobre la base.
 
 ## Disco (*estimado*)
 
@@ -174,7 +191,11 @@ python $Q/simular_w4a8.py --modelo /datos/q4-bf16 --ple /datos/q4-fp8 \
 | --- | --- |
 | BF16 oficial sin los shards de la tabla PLE | ~73 |
 | Tabla PLE FP8 | ~20 |
+| Dos shards del checkpoint de yanauto, para B1 | 5 |
 | Estados de la calibración (256 × 4096, uno o dos a la vez) | 17 cada uno |
 | Hessianas (se borran al cuantizar cada capa) | ~2,4 por capa |
 | Checkpoint W4 de salida | ~40 |
-| Dos shards de una base editada, para B7a | 5 |
+
+## Resultados
+
+Se anotan acá a medida que salen: bloque, fecha, número medido, tiempo y decisión.

@@ -1251,7 +1251,11 @@ La ganancia de T=3 es −0,003, +0,0005 y +0,002 nats; la ficha del adaptador de
 modelo, y las muestras son chicas. Sobre su variante editada T52 tampoco ganó, y
 MMLU-Pro bajó de 42,9 % a 35,7 % con T=3 (56 preguntas).
 
-Consecuencia: la ganancia del loop en BF16 sobre nuestro tráfico pasa a ser una puerta
-propia (G0c, plan 0.3b) antes de escribir nada más del loop. `sk48` y `sk49` siguen sin
-escribirse. Lo demás (rotación, GPTQ, W4A8, KV int8, kernels, borrador) no depende del
-loop.
+**Base elegida (2026-12-06): la de yanauto.** Publica la edición, deja intacto el
+experto compartido y, en su propia medición, es la que menos capacidad pierde. Se
+hornea antes de GPTQ con `--edicion`.
+
+Consecuencia de la medición del loop: la ganancia en BF16 sobre nuestro tráfico pasa a
+ser una puerta propia (G0c, plan 0.3b) antes de escribir nada más del loop. `sk48` y
+`sk49` siguen sin escribirse. Lo demás (rotación, GPTQ, W4A8, KV int8, kernels,
+borrador) no depende del loop.

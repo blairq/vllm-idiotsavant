@@ -8,6 +8,10 @@ trabajo: fases, entregables, puertas de decisión y comandos.
 Servir `Qwen/Qwen4-35B-A3B` con el adaptador `sliderforthewin/Looped-Qwen4-35B-A3B` en
 2× RTX 3090 con este fork, con pesos int4, activaciones int8 y KV int8.
 
+La base que se cuantiza es `yanauto/Qwen4-35B-A3B-Heretic` (decidido el 2026-12-06): el
+BF16 oficial con su edición aplicada al cargar (0.7, ANALISIS §15.11). La referencia,
+las Hessianas y G1 van contra ese BF16 editado.
+
 Criterios de éxito, en orden:
 
 1. **Calidad**: KL(BF16‖servido) sobre posiciones de asistente ≤ 0,03 nats en T=1 como
@@ -84,13 +88,12 @@ Todo en torch, capa por capa, una placa. Sin vLLM.
   corrida: consultas que eligen entre más grupos que el presupuesto y cuántas empatan
   en el corte.
 
-- [ ] **0.7 Base editada (opcional; ANALISIS §15.11)**. Con el archivo de edición de
-  una base sin censura: (a) `edicion.py <archivo> --oficial /datos/q4-bf16 --editado
+- [ ] **0.7 Base editada (ANALISIS §15.11)**. La base es la de yanauto. Con su
+  archivo de edición: (a) `edicion.py <archivo> --oficial /datos/q4-bf16 --editado
   <dir> --capas 8` con el índice y los shards de esa capa del checkpoint publicado: lo
   rehecho tiene que dar sus mismos bytes; (b) `referencia.py --edicion <archivo> --ref
   ref.npz`: KL(original ‖ editada) sobre las ventanas apartadas; (c) 0.3b con
-  `--edicion`: si el loop gana algo sobre la base editada. Recién con eso se decide
-  cuantizarla. La receta, las Hessianas y G1 se rehacen contra el BF16 editado; contra
+  `--edicion`: si el loop gana algo sobre la base editada. La receta, las Hessianas y G1 se rehacen contra el BF16 editado; contra
   el original, lo servido no baja del KL de la edición.
 
 Calibración: el mismo tráfico agéntico del 27B (256 × 4096), vuelto a encuadrar con la
@@ -364,7 +367,8 @@ Trabajo que se puede escribir y verificar en CPU, antes de tener el modelo en la
 
 ## Primer día en la PC
 
-El orden de las pruebas en la placa, con sus comandos, está en `PRUEBAS_GPU.md`.
+El orden de las pruebas en la placa, con sus comandos, está en `PRUEBAS_GPU.md`; el
+estado del trabajo y las reglas, en `ESTADO.md`.
 
 Bajar la rama y correr el chequeo de la rotación (CPU, segundos):
 
@@ -423,20 +427,15 @@ Borrador DFlash2 de ejemplo (0,79 GB):
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir /datos/q4-dflash2
 ```
 
-Ediciones de las bases sin censura (opcional, 0.7; menos de 2 MB cada una):
-
-```bash
-hf download OpenUncensored/Qwen4-35B-A3B-Uncensored edit.safetensors \
-  --local-dir /datos/q4-ediciones/openuncensored
-```
+La edición de la base (yanauto, 0,67 MB):
 
 ```bash
 hf download yanauto/Qwen4-35B-A3B-Heretic edit_basis.safetensors \
   --local-dir /datos/q4-ediciones/yanauto
 ```
 
-Para 0.7a con la de yanauto alcanzan el índice y dos shards de su checkpoint (5 GB): el
-33 trae la salida de atención de la capa 8 y el 15 sus expertos.
+Para comprobar que lo rehecho es su checkpoint (0.7a) alcanzan el índice y dos shards
+(5 GB): el 33 trae la salida de atención de la capa 8 y el 15 sus expertos.
 
 ```bash
 hf download yanauto/Qwen4-35B-A3B-Heretic model.safetensors.index.json config.json \
