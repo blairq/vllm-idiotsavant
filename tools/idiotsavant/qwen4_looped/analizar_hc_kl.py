@@ -113,6 +113,44 @@ def extra(base, brazo, ids, corte=0.025):
     }
 
 
+def detalle(a, tramos=16, cuantas=12) -> None:
+    """--detalle W: la KL extra de cada par en la ventana W por tramos de
+    posiciones, cuantas posiciones llevan la mitad, y las de mas KL extra con el
+    token real, el top-1 de cada brazo y el texto de antes."""
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(str(pathlib.Path(a.tokenizer) / "tokenizer.json"))
+    w = a.detalle
+    ids = np.load(a.tokens)[w].astype(np.int64)
+    ref = np.load(a.ref)
+    kl_ref_top = ref["top_ids"][w, :, 0]
+    for par in a.pares:
+        b, x = (np.load(pathlib.Path(a.dir) / f"{n}.npz") for n in par.split(":"))
+        kb, kx = b["kl"][w].astype(np.float64), x["kl"][w].astype(np.float64)
+        d = kx - kb
+        L = d.size
+        print(f"\n{par} ventana {w}: KL base {kb.mean():.4f} brazo {kx.mean():.4f} "
+              f"extra {d.mean():+.4f}")
+        bordes = np.linspace(0, L, tramos + 1).astype(int)
+        print("tramo\t" + "\t".join(f"{i}-{j}" for i, j in zip(bordes, bordes[1:])))
+        print("extra\t" + "\t".join(f"{d[i:j].sum() / L:+.4f}"
+                                     for i, j in zip(bordes, bordes[1:])))
+        orden = np.argsort(d)[::-1]
+        acum = np.cumsum(d[orden]) / d.sum() if d.sum() > 0 else np.zeros(L)
+        print(f"posiciones que llevan el 50 % / 90 % de la KL extra: "
+              f"{np.searchsorted(acum, 0.5) + 1} / {np.searchsorted(acum, 0.9) + 1} "
+              f"de {L}; las {cuantas} mayores suman {d[orden[:cuantas]].sum() / L:+.4f}")
+        print("pos\textra\tkl_base\tkl_brazo\treal\tref_top1\tbase_top1\t"
+              "brazo_top1\ttexto antes")
+        for p in orden[:cuantas]:
+            def t(i):
+                return repr(tok.decode([int(i)]))
+            antes = tok.decode([int(i) for i in ids[max(0, p - 12): p + 1]])
+            print(f"{p}\t{d[p]:+.3f}\t{kb[p]:.3f}\t{kx[p]:.3f}\t{t(ids[p + 1])}\t"
+                  f"{t(kl_ref_top[p])}\t{t(b['top_ids'][w, p, 0])}\t"
+                  f"{t(x['top_ids'][w, p, 0])}\t{antes[-60:]!r}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--ref", default=str(DATOS / "t" / "ref_ed.npz"))
@@ -121,7 +159,13 @@ def main() -> None:
     ap.add_argument("--tokens", default=str(DATOS / "calib.eval.npy"),
                     help="las ventanas de la simulacion (token real)")
     ap.add_argument("--ventanas", type=int, default=0, help="solo las primeras N")
+    ap.add_argument("--detalle", type=int, default=-1,
+                    help="ventana W: perfil por posicion de la KL extra de cada par "
+                         "y sus posiciones de mas KL extra con el texto")
+    ap.add_argument("--tokenizer", default=str(DATOS / "q4-base" / "tokenizer-compat"))
     a = ap.parse_args()
+    if a.detalle >= 0:
+        return detalle(a)
     n = a.ventanas or None
     ref_top1 = np.load(a.ref)["top_ids"][:n, :, 0]
     ids = np.load(a.tokens)[:n].astype(np.int64)

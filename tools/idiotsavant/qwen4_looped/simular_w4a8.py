@@ -194,6 +194,9 @@ class Receta:
     # otra corrida. En las dos ultimas la semilla sale del nombre de la lectura.
     # "" = sin ruido.
     hc_ruido: str = ""
+    # .npz {lectura: vector [2048]} de --hc-sesgo-guardar de una corrida en ventanas
+    # de calibracion: se resta de la entrada de cada lectura (correccion de sesgo).
+    hc_correccion: str = ""
 
     def __post_init__(self):
         opciones = {
@@ -225,6 +228,9 @@ class Receta:
             tabla = ruidos_hc(self.hc_ruido)
             if not tabla or not all(v > 0 for v in tabla.values()):
                 raise ValueError(f"hc_ruido={self.hc_ruido!r}")
+        if self.hc_correccion:
+            if not self.hc_lectura or not os.path.exists(self.hc_correccion):
+                raise ValueError(f"hc_correccion={self.hc_correccion!r}")
         if self.hc_lectura_capas:
             ini, fin = (int(v) for v in self.hc_lectura_capas.split(":"))
             if not self.hc_lectura or not 0 <= ini < fin:
@@ -263,9 +269,12 @@ def clave_receta(r: Receta) -> dict:
     """La receta para las huellas: sin hc_lectura cuando esta apagada, asi las
     corridas de antes conservan su carpeta."""
     d = dataclasses.asdict(r)
-    for k in ("hc_lectura", "hc_lectura_capas", "hc_ruido"):
+    for k in ("hc_lectura", "hc_lectura_capas", "hc_ruido", "hc_correccion"):
         if not d[k]:
             del d[k]
+    if r.hc_correccion:
+        d["hc_correccion_sha"] = hashlib.sha256(
+            pathlib.Path(r.hc_correccion).read_bytes()).hexdigest()
     if r.hc_ruido.startswith("archivo:"):
         d["hc_ruido_tabla"] = sorted(ruidos_hc(r.hc_ruido).items())
     return d
@@ -885,6 +894,7 @@ class Simulador(referencia.Observador):
         self._cache = (None, None)
         self.hc_registro: dict[str, dict] = {}
         self._ruidos: dict | None = None
+        self._correccion = None
 
     def _datos(self, i: int):
         if self._cache[0] != i:
@@ -953,8 +963,15 @@ class Simulador(referencia.Observador):
                 if self._ruidos is None:
                     self._ruidos = ruidos_hc(self.r.hc_ruido)
                 ruido, semilla = ruido_de_lectura(self.r.hc_ruido, self._ruidos, clave)
+            corr = None
+            if self.r.hc_correccion:
+                if self._correccion is None:
+                    self._correccion = np.load(self.r.hc_correccion)
+                if clave not in self._correccion.files:
+                    raise KeyError(f"--hc-correccion: falta la lectura {clave}")
+                corr = torch.from_numpy(self._correccion[clave])
             hc.forward = estudio_hc_int8.forward_variante(
-                hc, self.r.hc_lectura, reg, ruido, semilla
+                hc, self.r.hc_lectura, reg, ruido, semilla, corr
             )
 
     def _indexer(self, modulo, fila) -> None:
@@ -1065,6 +1082,9 @@ def informar_hc(sim, receta, a, panel) -> None:
             "g_max": d.get("g_max", float("nan")),
             "ruido": d.get("ruido", 0.0),
             "err_con_ruido": math.sqrt(d.get("err2_total", d["err2"]) / d["ref2"]),
+            # ||media del error por token|| / rms del error (ruido: ~1/sqrt(filas))
+            "sesgo_media": float(d["suma_e"].norm()) / d["filas"]
+            / math.sqrt(d["err2"] / d["filas"]) if d["err2"] else float("nan"),
         })
     if a.tabla:
         ruta = str(pathlib.Path(a.tabla).with_suffix("")) + "_hc.tsv"
@@ -1073,10 +1093,22 @@ def informar_hc(sim, receta, a, panel) -> None:
     llamadas = sum(f["llamadas"] for f in filas)
     texto = (f"HC --hc-lectura {receta.hc_lectura} "
              f"{receta.hc_lectura_capas or 'todas'}"
-             f"{' ruido ' + receta.hc_ruido if receta.hc_ruido else ''}: "
+             f"{' ruido ' + receta.hc_ruido if receta.hc_ruido else ''}"
+             f"{' corregida' if receta.hc_correccion else ''}: "
              f"{len(filas)} lecturas, "
              f"{llamadas} llamadas, entrada contra fp32 mediana "
              f"{np.median(errs):.2e} max {errs.max():.2e}")
+    if getattr(a, "hc_sesgo_guardar", ""):
+        medias = {k: (reg[k]["suma_e"] / reg[k]["filas"]).float().cpu().numpy()
+                  for k in sorted(reg) if reg[k].get("llamadas")}
+        np.savez(a.hc_sesgo_guardar, **medias)
+        texto_s = (f"--hc-sesgo-guardar {a.hc_sesgo_guardar}: {len(medias)} lecturas, "
+                   f"{filas[0]['filas'] if filas else 0} filas por lectura")
+        print(texto_s, flush=True)
+        if panel is not None:
+            panel.anotar(f"ok {texto_s}")
+    sm = np.array([f["sesgo_media"] for f in filas]) if filas else np.zeros(1)
+    texto += f"; sesgo_media mediana {np.nanmedian(sm):.3f}"
     if receta.hc_ruido:
         con = np.array([f["err_con_ruido"] for f in filas if f["ruido"]])
         texto += (f"; con ruido en {con.size}: mediana {np.median(con):.2e} "
@@ -1514,6 +1546,12 @@ def agregar_receta(ap) -> None:
                          "(las 81 lecturas) o archivo:TSV (REL por lectura, "
                          "columna err_entrada o rel, p. ej. el _hc.tsv de otra "
                          "corrida)")
+    ap.add_argument("--hc-correccion", default="",
+                    help=".npz de --hc-sesgo-guardar: se resta de la entrada de "
+                         "cada lectura")
+    ap.add_argument("--hc-sesgo-guardar", default="",
+                    help=".npz: la media por token del error de la entrada de cada "
+                         "lectura (contra fp32), para --hc-correccion")
     ap.add_argument("--hc-lectura-capas", default="",
                     help="INI:FIN: --hc-lectura solo en esas capas (y el final)")
 
@@ -1558,6 +1596,7 @@ def receta_de(a, pasos, **forzar) -> Receta:
         hc_lectura=getattr(a, "hc_lectura", ""),
         hc_lectura_capas=getattr(a, "hc_lectura_capas", ""),
         hc_ruido=getattr(a, "hc_ruido", ""),
+        hc_correccion=getattr(a, "hc_correccion", ""),
     )
     campos.update(forzar)
     return Receta(**campos)

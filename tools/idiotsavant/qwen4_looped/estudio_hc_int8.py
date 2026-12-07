@@ -86,6 +86,8 @@ VARIANTES = {
     "a16h": (None, None, True, None, 16),
     "a8h16": (None, None, True, 8, 16),
     "w8a8h16t": ((8, None), (8, None), True, 8, 16),
+    # El arreglo (b): Wu en BF16 (sin el desplazamiento fijo), lo demas int8
+    "w8a8h16_upbf": ((8, None), None, True, 8, 16),
 }
 # Escalas de xn por token: 1 = una para los 4 streams juntos; por defecto una por
 # stream (HC).
@@ -155,8 +157,10 @@ class Lectura:
         x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
         return x.reshape(h.shape) * (1.0 + self.w)
 
-    def cuenta(self, h, v):
-        """(xn, z [n, 256 (+4)], logits de la compuerta, comp, entrada, g o None)."""
+    def cuenta(self, h, v, correccion=None):
+        """(xn, z [n, 256 (+4)], logits de la compuerta, comp, entrada, g o None).
+        ``correccion`` [HS] se resta de la entrada en fp32, antes de pasarla a bf16
+        (como un sesgo en el epilogo del kernel)."""
         if v == "ref":
             xn = self.norma(h)
             Wd, Wu = self.Wd, self.Wu
@@ -179,6 +183,8 @@ class Lectura:
         lg = a @ Wu.T
         comp = torch.sigmoid(lg)
         ent = (comp.reshape(-1, HC, HS) * xn.reshape(-1, HC, HS)).mean(1)
+        if correccion is not None:
+            ent = ent - correccion.to(ent.device, ent.dtype)
         if v != "ref":
             ent = bf(ent)
         g = 2 * torch.sigmoid(z[:, RANGO : RANGO + HC] / HC) if self.inject else None
@@ -186,7 +192,8 @@ class Lectura:
 
 
 def forward_variante(hc, variante: str, registro: dict | None = None,
-                     ruido: float = 0.0, semilla: int = 0):
+                     ruido: float = 0.0, semilla: int = 0,
+                     correccion: torch.Tensor | None = None):
     """El ``forward`` de una GatedResidual de transformers hecho con
     ``Lectura.cuenta`` en la variante: lo que cuelga ``simular_w4a8.py
     --hc-lectura``. Devuelve lo mismo que el original: la entrada mezclada y, si
@@ -200,13 +207,19 @@ def forward_variante(hc, variante: str, registro: dict | None = None,
     ``semilla``, el mismo en cada llamada de la misma forma) de norma relativa
     ``ruido`` por token: la perturbacion sintetica para medir cuanto amplifica el
     modelo. El registro mide ademas la entrada con el ruido contra fp32
-    (``err2_total``)."""
+    (``err2_total``).
+
+    Con ``correccion`` (un vector [HS]) se lo resta a la entrada de la variante
+    en fp32, antes de pasarla a bf16 y de medirla: la correccion de sesgo (la media del error de la entrada en
+    ventanas de calibracion). El registro suma ademas el error de la entrada por
+    columna (``suma_e``, contra fp32 y antes del ruido): su media por token es el
+    sesgo de la lectura (``--hc-sesgo-guardar``)."""
     lec = Lectura(hc, (variante,))
 
     def forward(hyper_input):
         forma = hyper_input.shape
         h = hyper_input.reshape(-1, forma[-1]).float()
-        _, _, _, _, ent, g = lec.cuenta(h, variante)
+        _, _, _, _, ent, g = lec.cuenta(h, variante, correccion)
         if registro is not None:
             _, _, _, _, ent_r, g_r = lec.cuenta(h, "ref")
             registro["variante"] = variante
@@ -216,6 +229,8 @@ def forward_variante(hc, variante: str, registro: dict | None = None,
                 (ent.double() - ent_r.double()).square().sum())
             registro["ref2"] = registro.get("ref2", 0.0) + float(
                 ent_r.double().square().sum())
+            e = (ent.double() - ent_r.double()).sum(0)
+            registro["suma_e"] = registro["suma_e"] + e if "suma_e" in registro else e
             if g is not None:
                 registro["g_max"] = max(registro.get("g_max", 0.0),
                                         float((g - g_r).abs().max()))

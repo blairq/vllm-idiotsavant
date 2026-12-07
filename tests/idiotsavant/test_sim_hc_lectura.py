@@ -212,3 +212,50 @@ def test_ruido_por_lectura_desde_archivo(modelo, tmp_path):
     r = regs[f"archivo:{tsv}"][f"c{CAPA:02d}_attn"]
     err, total = (r["err2"] / r["ref2"]) ** 0.5, (r["err2_total"] / r["ref2"]) ** 0.5
     assert total == pytest.approx((err**2 + 2e-3**2) ** 0.5, rel=0.05)
+
+
+def test_correccion_de_sesgo_y_guardado(modelo, tmp_path):
+    """--hc-sesgo-guardar guarda por lectura la media por token del error de la
+    entrada contra fp32; --hc-correccion con ese .npz se la resta a la entrada
+    (en bf16), y el sesgo que queda medido en el registro es el de antes menos la
+    correccion. w8a8h16_upbf deja Wu en BF16."""
+    import types
+
+    import estudio_hc_int8 as e
+    import simular_w4a8 as sim
+    from referencia import Paso
+
+    pref = modelo.P.pref
+    nombres = [("attn_hyper_connection",
+                f"{pref}layers.{CAPA}.attn_hyper_connection.", True),
+               ("mlp_hyper_connection",
+                f"{pref}layers.{CAPA}.mlp_hyper_connection.", True)]
+    h = _residuo(f"c{CAPA - 1:02d}p0")[None]
+    npz = tmp_path / "sesgo.npz"
+    corridas = {}
+    for corr in ("", str(npz)):
+        s = sim.Simulador(sim.Receta(pesos="fp", rotar=(), hc_lectura="w8a8h16",
+                                     hc_correccion=corr), modelo.cfg)
+        caja = _modulos(modelo, nombres)
+        s.al_cargar(Paso(f"c{CAPA:02d}p0", "capa", CAPA, 0), caja)
+        with torch.no_grad():
+            corridas[corr] = caja.attn_hyper_connection(h)[0][0]
+            caja.mlp_hyper_connection(h)
+        if not corr:
+            a = types.SimpleNamespace(tabla="", hc_sesgo_guardar=str(npz))
+            sim.informar_hc(s, s.r, a, None)
+            m = np.load(npz)[f"c{CAPA:02d}_attn"]
+            ref = e.Lectura(caja.attn_hyper_connection, ()).cuenta(h[0], "ref")[4]
+            assert np.allclose(m, (corridas[""] - ref).mean(0).numpy(), atol=1e-7)
+        reg = s.hc_registro[f"c{CAPA:02d}_attn"]
+        corridas[corr + "_media"] = reg["suma_e"] / reg["filas"]
+    c = torch.from_numpy(m)
+    lec = e.Lectura(caja.attn_hyper_connection, ("w8a8h16",))
+    assert torch.equal(corridas[str(npz)], lec.cuenta(h[0], "w8a8h16", c)[4])
+    resto = corridas[str(npz) + "_media"].float()
+    print(f"sesgo antes {float(c.norm()):.4g} despues {float(resto.norm()):.4g}")
+    assert float(resto.norm()) < 0.1 * float(c.norm())
+    lec = e.Lectura(_modulos(modelo, nombres).attn_hyper_connection,
+                    ("w8a8h16", "w8a8h16_upbf"))
+    assert torch.equal(lec.pesos["w8a8h16_upbf"][0], lec.pesos["w8a8h16"][0])
+    assert not torch.equal(lec.pesos["w8a8h16_upbf"][1], lec.pesos["w8a8h16"][1])
