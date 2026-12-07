@@ -366,6 +366,14 @@ medir. Las filas de tiempos para la placa: `sk45_tiempo.py` mide sk46 con T = 1,
 cabecera del kernel y COMO_PROBAR. Un lanzamiento en vez de los de torch en decode y
 verificación; el prefill sigue por torch. Ya lleva `padre` y `ventana` para el árbol.
 
+**SK-90: la búsqueda de la tabla PLE en int4g32** (`VLLM_Q4_PLE_I4`, apagada, sin
+conectar). Copia de SK-51 que lee la fila de 72 B de DECISIONES fila 32 y entrega int8
+= (v·m_g + 8) >> 4 y S' por cabeza y token; 40 registros, sin derrames, PTX-FP y SASS-FP
+0. Formato por cabeza como argumento (2 bits; solo 0 = int4g32m tiene kernel). Los
+n-gramas por `padre` (árbol) ya están. Falta: la tabla int4g32 cargada (conversor y
+receta, otro trabajo), la proyección int8 con escala por cabeza (variante de SK-56,
+`wt/cublas`) y conectar las dos en `Qwen4ExpNGramEmbedding.forward`.
+
 **Árbol (segunda etapa), lo que falta.** Interfaz común: por pedido, las filas en orden
 topológico y `padre[fila]` (-1 = la raíz, que cuelga del último aceptado; lista = la
 fila anterior). Posición de cada fila = base + profundidad; slot de KV = base + índice

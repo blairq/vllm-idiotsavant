@@ -191,6 +191,17 @@ formas del estado, decode, árbol, y T filas = T pasos de una). La fila `llave P
 comprueba en los dos rangos la línea `[Q4 PLE conv]` de cada capa con PLE y ningún error
 de sk59. Modo `MODO+ple_conv_sk`.
 
+**SK-90, la búsqueda de la tabla PLE en int4g32** (`VLLM_Q4_PLE_I4=1`, apagada;
+`vllm/idiotsavant/ple_i4_q4.py`; copia de SK-51, que no cambia). Lee filas de 72 B
+(DECISIONES fila 32) y entrega int8 [T, 16, 128] + S' [T, 16]; formato por cabeza como
+argumento del lanzamiento; `padre` para el árbol. Sin conectar al modelo todavía: con
+la llave y sin la tabla int4g32 es error al armar la capa. Pruebas de kernel (segundos,
+sin modelo): `tests/idiotsavant/test_sk90.py` (CPU: la cuenta contra `int4g32m` del
+simulador bit a bit, ids de lista y de árbol, rangos y suma, formato sin kernel,
+constantes, contrato y sin derrames con el toolkit, host, modelo chico con la llave) y
+`tests/idiotsavant/test_sk90_gpu.py` (placa: contra la emulación bit a bit, VRAM y UVA,
+dos rangos, tipos de ids y contexto, padre de lista y de árbol).
+
 **SK-51, la búsqueda de la tabla PLE en un kernel entero** (`VLLM_Q4_PLE_SK=1`,
 `vllm/idiotsavant/ple_q4.py`, ANALISIS §15.12). Pruebas de kernel (segundos, sin
 modelo): `tests/idiotsavant/test_sk51.py` en la placa (bit a bit contra la emulación y

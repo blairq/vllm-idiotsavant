@@ -378,6 +378,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         # tabla en un kernel entero (vllm/idiotsavant/ple_q4.py). Apagado: el fork.
         self.sk51 = False
         self.sk51_consts: tuple | None = None
+        if envs.VLLM_Q4_PLE_I4:  # [SK-90 qwen4] tabla int4g32: error si no llego
+            from vllm.idiotsavant import ple_i4_q4
+
+            ple_i4_q4.exigir(self)
         if envs.VLLM_Q4_PLE_SK:
             from vllm.idiotsavant import ple_q4
             from vllm.logger import init_logger

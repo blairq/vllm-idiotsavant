@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     VLLM_Q4_QSA_PREFILL_SK: bool = False
     VLLM_Q4_PLE_CONV_SK: bool = False
     VLLM_Q4_VERIF_VOLCAR: str = ""
+    VLLM_Q4_PLE_I4: bool = False
     VLLM_Q4_A8: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
@@ -1457,6 +1458,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # runner V2 vuelca el top de logits de cada fila de cada paso con borradores
     # (vllm/idiotsavant/verif_volcado_q4.py). Vacia: apagada, el runner no cambia.
     "VLLM_Q4_VERIF_VOLCAR": lambda: os.getenv("VLLM_Q4_VERIF_VOLCAR", ""),
+    # Qwen4: la tabla PLE en int4g32 (72 B por fila, DECISIONES fila 32) buscada por
+    # SK-90 (vllm/idiotsavant/ple_i4_q4.py), que entrega int8 y una escala por cabeza.
+    # Sin conectar todavia: prendida y sin la tabla int4g32, error al armar la capa.
+    "VLLM_Q4_PLE_I4": lambda: os.getenv("VLLM_Q4_PLE_I4", "0") == "1",
     # Qwen4 (qwen4_exp): el checkpoint rotado (residual_rotation modo entrada_q4,
     # datos/q4-w4r) con activaciones int8 rotadas en las lineales int4 y en los
     # expertos (Marlin W4A8, SK-42bf/SK-42bfr/SK-23bf; vllm/idiotsavant/a8_q4.py).
