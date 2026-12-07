@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     VLLM_Q4_A8: bool = False
     VLLM_Q4_GEMV: bool = False
     VLLM_Q4_AR_ATT: bool = False
+    VLLM_Q4_QSA_SIG: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
@@ -1457,6 +1458,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # vllm/idiotsavant/ar_q4.py) en vez de NCCL, tambien dentro del grafo. Apagado: el
     # camino del fork, sin cambios.
     "VLLM_Q4_AR_ATT": lambda: os.getenv("VLLM_Q4_AR_ATT", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_A8=1, la compuerta sigmoide de la salida de la
+    # QSA, la rotacion H2048 y el int8 de la entrada de o_proj en un lanzamiento
+    # (SK-61bf, vllm/idiotsavant/sig_q4.py) en vez de dos. Apagado: el camino de
+    # VLLM_Q4_A8, sin cambios.
+    "VLLM_Q4_QSA_SIG": lambda: os.getenv("VLLM_Q4_QSA_SIG", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),

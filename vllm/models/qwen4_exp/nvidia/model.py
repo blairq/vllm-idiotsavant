@@ -815,6 +815,11 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import gemv_q4
 
             gemv_q4.al_cargar(self)
+        # [Q4 SIG] compuerta de la QSA + entrada int8 de o_proj por SK-61bf.
+        if envs.VLLM_Q4_QSA_SIG:
+            from vllm.idiotsavant import sig_q4
+
+            sig_q4.al_cargar(self)
         # [Q4 lm_head] lo que dejo el recorrido del cargador (PN139/PN77), mirado en
         # el objeto: pruebas_q4.py lo lee del registro (fila lm_head).
         if hasattr(self.lm_head, "quant_method"):

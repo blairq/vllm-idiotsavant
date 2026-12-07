@@ -227,11 +227,78 @@ Puntos, dueño y estimado (sin medir; ~3–4 us por lanzamiento quitado en el gr
 | entrada de la atención | `attn_hc.mix` / `combine_and_mix` (HC, SK-41bfm; `model.py:367-372`) | in_proj_qkvz (GDN) o qkv_proj (QSA), juntadas | `wt/hc-a8` | 40 |
 | entrada del MoE | `mlp_hc.combine_and_mix` (`model.py:385-387`) → SK-42bfr (int8 y bf16 rotada para el router) | expertos y router | `wt/hc-a8` (la HC) con w4 (SK-42bfr) | 40 |
 | salida del GDN | norma con compuerta (SK-70 en `wt/micro`, `gdn_juntas.py:62`) | out_proj | `wt/micro` | 30 |
-| salida de la QSA | `flat_output * sigmoid(gate)` (Triton fundido, `qsa.py:437-440`) | o_proj | w4: kernel nuevo sigmoide + H2048 + int8 (dos lanzamientos a uno; la exp de la sigmoide entra en su contrato FP) | 10 |
+| salida de la QSA | `flat_output * sigmoid(gate)` (Triton fundido, `qsa.py:437-440`) | o_proj | w4: SK-61bf (escrito, ver abajo) | 10 |
 
 Total: hasta ~120 lanzamientos por paso, ~0,4 ms de 11,5 (estimado). El de la QSA es
 el único dentro de esta rama; los de la HC y el GDN van con su dueño. Sin tocar sus
 archivos desde aquí.
+
+### SK-61bf: compuerta de la QSA + H2048 + int8 (`VLLM_Q4_QSA_SIG`, 2026-12-07, escrito, sin placa)
+
+`kernels/cuda/sk61bf_sig_had_q8.cu`, `vllm/idiotsavant/sig_q4.py`, llave `--qsa-sig`
+(prende `--a8`). Con A8, la salida de la QSA hacía `attn * sigmoid(gate)` (Triton de
+Inductor) y o_proj lanzaba SK-42bf; SK-61bf hace las dos cosas en un lanzamiento y
+o_proj sigue con el mismo Marlin W4A8 y la misma suma entre placas
+(`sig_q4.o_proj`, copia del final de `RowParallelLinear.forward`). Un lanzamiento menos
+por capa QSA (10 por paso), con cualquier cantidad de filas.
+
+- Forma: TP=2, a y gate bf16 [T, 2048] por placa (filas con paso), int8 + escala fp32;
+  cualquier T (un bloque de 256 hilos por fila, como SK-42bf; pensado para 1 a 8); sin
+  estado; sin barreras de grilla.
+- Cuenta: paso 0 `x = bf16_rn(fp32(a) · rec_det(1 + exp_det(−gate)))` (exp_det y
+  rec_det de SK-41bf, solo IEEE, emulables) y después los pasos 1–7 de SK-42bf bit a
+  bit. Emulación `sk61bf_emu.py`. Contra el exacto, x a lo sumo 1 ulp de bf16 (en CPU,
+  0 de 16.376 distintos del redondeo del exacto); con gate < −80 la sigmoide queda en
+  sig(−80) ≈ 1,8e−35 (recorte de exp_det): error absoluto < 2e−35·|a|. Contra Inductor
+  (`test_sk61bf.py::test_contra_inductor`, sin correr) se espera a lo sumo 1 paso de
+  int8 en pocos elementos.
+- ptxas: 48 registros, 8.256 B de shared, sin derrame. Contrato FP (`--estricto` ok):
+  PTX aritmética 187, conversión 25, movimiento 15; SASS 171 / 25.
+- Sin repliegue: una capa QSA del tronco cuyo o_proj no es W4A8, va por SK-60, tiene
+  otro ancho o no tiene compuerta es error de carga; fila `llave QSA sig` MAL. El MTP
+  no se toca (se informa cuántas).
+
+Estimado (sin medir): SK-61bf ≈ SK-42bf (~4 us; el paso 0 son ~23 operaciones FP por
+elemento y una carga más de 4 KB por fila) y se quita el Triton (~2–3 us en grafo):
+~25 us por paso. Pruebas: CPU (`test_sig_q4_cpu.py`, `test_llave_qsa_sig_q4.py`)
+pasan; placa (`test_sk61bf.py`: bit a bit, grafo, contra Inductor, tiempos con 1, 2,
+4 y 8 filas; fuente `sk61` de `tiempos_q4.py`) y la batería
+(`pruebas_q4.py base --router-sk --a8 --qsa-sig --fondo`) sin correr.
+
+### B (MoE en dos lanzamientos): la cuenta dice que no (2026-12-07, sin escribir)
+
+Hoy con A8, por capa MoE y placa (`datos/t/tiempos`, 06-12, T = 1, grafo): SK-42bfr
+4,1 + router SK-43bf 9–10 + Marlin MoE gate_up 12,4 + SK-23bf 2,3 + Marlin MoE down
+8,4 + moe_sum 2,4 ≈ 40,6 us, 6 lanzamientos. Pesos por experto y placa: gate_up
+2048×512 int4 = 512 KB, down 256×2048 = 256 KB; con T = 1, 9 expertos = 6,9 MB (Marlin
+MoE a ~330 GB/s contando su costo fijo).
+
+B haría gate_up + SiLU + H256 + int8 en un lanzamiento (el último bloque de cada
+experto y fila, por contador) y down + la suma de los 9 slots en otro, con mma s8 como
+SK-60. Con lo medido de SK-60 (~400 GB/s en la forma grande, ~300 en 2048×2048; Marlin
+~530 en la grande):
+
+| T | expertos distintos (al azar) | MB por capa | hoy, solo lo que B reemplaza | B a 300–400 GB/s + 2 × ~2 us |
+| --- | --- | --- | --- | --- |
+| 1 | 9 | 6,9 | 25,5 us (Marlin ×2, SK-23bf, moe_sum) | 21–27 us |
+| 8 | ~58 (DFlash2 con borradores parecidos: menos) | ~45 | Marlin MoE con T = 8 sin medir | ~115–150 us |
+
+Con T = 1 empata dentro del error de la cuenta (lo que gana son los 2 lanzamientos que
+quita, ~4,7 us). Con T = 8 (lo de DFlash2) manda el ancho de banda: los bytes crecen
+con los expertos distintos y la mma s8 que logré lee ~25 % más lento que Marlin, así
+que pierde decenas de us por capa si Marlin MoE llega a su ancho de banda denso. No se
+escribe. Lo que sí conviene, sin tocar Marlin MoE:
+
+1. SK-42bfr dentro del productor (la HC, fila "entrada del MoE" del diseño de arriba,
+   `wt/hc-a8`): −1 lanzamiento, ~4 us.
+2. D: la suma de los 9 slots dentro de la suma entre placas (SK-24bf lee c3 [T, 9,
+   2048] y suma slots y placas en un paso): −1 lanzamiento (moe_sum, ~2,4 us). Rama w4
+   (`ar_q4.py`).
+3. El router (SK-43bf, 9–10 us por 1 MB de pesos bf16) es el paso más lento fuera de
+   Marlin: revisar por qué (a 530 GB/s serían ~2 us).
+
+Para cerrar la duda con T > 1 hace falta medir Marlin MoE W4A8 (`a8_q4.moe_nucleo`)
+con 1, 2, 4 y 8 filas y pesos fríos (prueba sin escribir).
 
 ### Suma de la atención del decode por P2P (`VLLM_Q4_AR_ATT`, 2026-12-07, escrito, sin placa)
 

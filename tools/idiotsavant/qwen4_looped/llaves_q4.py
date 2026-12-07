@@ -98,6 +98,11 @@ LLAVES = (
           "por SK-60; prende --a8 y --gemm-juntas)",
           "llave_gemv_q4.revisar_gemv", ("log", "panel", "datos", "modelo"),
           pide=("a8", "router_sk", "gemm_juntas"), modos=("base",)),
+    Llave("--qsa-sig", "VLLM_Q4_QSA_SIG", "qsa_sig",
+          "servir con VLLM_Q4_QSA_SIG=1 (compuerta de la QSA + entrada int8 de "
+          "o_proj en un lanzamiento, SK-61bf; prende --a8)",
+          "llave_qsa_sig_q4.revisar_qsa_sig", ("log", "panel", "datos", "modelo"),
+          pide=("a8", "router_sk"), modos=("base",)),
 )
 
 

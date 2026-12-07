@@ -71,7 +71,10 @@ SK60 = ("".join(f"SK60 tiempo T={t}: {f} 2048x{n} (1.00 MB, 300 GB/s) | us 3.{t}
                 for t in (1, 2, 4, 8, 16) for f, n in _FORMAS60)
         + "1 passed\n")
 
-CASOS = {"sk60": SK60,
+SK61 = ("".join(f"sk61 T={t}: SK-61bf 3.{t}0 us | Inductor + SK-42bf 7.00 us | "
+                f"SK-42bf solo 3.50 us\n" for t in (1, 2, 4, 8)) + "1 passed\n")
+
+CASOS = {"sk60": SK60, "sk61": SK61,
          "a8": A8, "hc": HC, "moe": MOE, "gemm": GEMM, "sk43bf": SK43, "ar": AR,
          "ple": PLE,
          "sk45": SK45}
@@ -118,6 +121,11 @@ def test_valores_leidos():
     assert len(sk60) == 15 and sk60[-1]["kernel"] == "sk60 T=16" and sk60[3] == {
         "kernel": "sk60 T=2", "config": "o 2048x2048 (1.00 MB, 300 GB/s)",
         "us": "3.20", "referencia": "sk42bf + marlin", "us_referencia": "9.50"}
+    sk61 = tq.leer_sk61(SK61)
+    assert len(sk61) == 4 and sk61[3] == {
+        "kernel": "sk61bf T=8", "config": "compuerta + int8 2048", "us": "3.80",
+        "referencia": "inductor sigmoide + sk42bf", "us_referencia": "7.00",
+        "nota": "sk42bf solo 3.50 us"}
     sk45 = tq.leer_sk45(SK45)
     assert len(sk45) == 22 and {"kernel": "sk45", "config": "KV frio", "us": "10.00",
                                 "nota": "minimo 9.00 us, mediana por lanzamiento"

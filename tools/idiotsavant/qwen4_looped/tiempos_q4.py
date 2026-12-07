@@ -22,6 +22,8 @@ Fuentes (``FUENTES``):
   W4A8 en tres formas y el MoE A8, T = 1, cada uno contra lo que reemplaza)
 - sk60: ``test_sk60.py::test_tiempos`` (SK-60 de VLLM_Q4_GEMV contra SK-42bf + Marlin
   W4A8, 1, 2, 4, 8 y 16 filas, tres formas por placa)
+- sk61: ``test_sk61bf.py::test_tiempos`` (SK-61bf de VLLM_Q4_QSA_SIG contra
+  Inductor ``a * sigmoid(g)`` + SK-42bf, 1, 2, 4 y 8 filas)
 
 Cada proceso corre dentro de ``systemd-run --scope`` con 16 GB de
 tope de memoria. Antes de empezar: fila ``codigo`` (``--exigir-limpio``: arbol sucio
@@ -202,6 +204,15 @@ def leer_sk60(texto: str) -> list[dict]:
                                  rf"sk42bf \+ marlin us {NUM}$", texto, re.M)]
 
 
+def leer_sk61(texto: str) -> list[dict]:
+    return [{"kernel": f"sk61bf T={m.group(1)}", "config": "compuerta + int8 2048",
+             "us": m.group(2), "referencia": "inductor sigmoide + sk42bf",
+             "us_referencia": m.group(3), "nota": f"sk42bf solo {m.group(4)} us"}
+            for m in re.finditer(rf"^sk61 T=(\d+): SK-61bf {NUM} us \| Inductor \+ "
+                                 rf"SK-42bf {NUM} us \| SK-42bf solo {NUM} us$",
+                                 texto, re.M)]
+
+
 # nombre: (comando, lector, filas esperadas, archivo con el resultado si no es la
 # salida, tope en s)
 FUENTES = {
@@ -229,6 +240,8 @@ FUENTES = {
     "a8": (_pytest("test_a8_q4.py::test_tiempos_una_fila"), leer_a8, 7, None, 300),
     # SK-60 (VLLM_Q4_GEMV) contra SK-42bf + Marlin: 1, 2, 4, 8 y 16 filas x 3 formas
     "sk60": (_pytest("test_sk60.py::test_tiempos"), leer_sk60, 15, None, 300),
+    # SK-61bf (VLLM_Q4_QSA_SIG) contra Inductor + SK-42bf: 1, 2, 4 y 8 filas
+    "sk61": (_pytest("test_sk61bf.py::test_tiempos"), leer_sk61, 4, None, 300),
 }
 
 

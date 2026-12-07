@@ -323,6 +323,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # [PLAN 4.3 qwen4] Con VLLM_Q4_GEMM_JUNTAS=1, (columnas de qkv, de index_qk)
         # cuando index_qk_proj va dentro del Marlin de qkv_proj (gemm_juntas_q4.py).
         self._q4_juntas: tuple[int, int] | None = None
+        # [Q4 SIG] Con VLLM_Q4_QSA_SIG=1, sig_q4.al_cargar lo pone en True: la
+        # compuerta y la entrada int8 de o_proj por SK-61bf (sig_q4.py).
+        self._q4_sig = False
 
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:
@@ -435,6 +438,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 encoded_layer_name,
             )
         flat_output = attn_output.view(num_tokens, -1)
+        if self._q4_sig:  # [Q4 SIG] compuerta + H2048 + int8 en un lanzamiento
+            from vllm.idiotsavant import sig_q4
+
+            return sig_q4.o_proj(self.o_proj, flat_output, gate)
         if gate is not None:
             flat_output = flat_output * torch.sigmoid(gate)
         output, _ = self.o_proj(flat_output)
