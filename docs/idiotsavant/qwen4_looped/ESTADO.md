@@ -386,7 +386,7 @@ Lectura:
 DATOS/t/ref_base_27b.npz --tokens DATOS/mezcla/eval_27b.npy --mascara
 DATOS/mezcla/eval_27b_resp.npy DATOS/mezcla/eval_27b_resp_texto.npy` contra el brazo
 base `hc_r368_a8kv8_27b.npz` (03:46; tabla FP8; su carpeta `sim_cee320fa29` es la de la
-misma receta). KL extra (variante − base) ± error estándar entre ventanas, y ventanas en
+misma receta; salida entera en `datos/t/sim/pareo_ple_27b.txt`). KL extra (variante − base) ± error estándar entre ventanas, y ventanas en
 que la variante da menos. Respuesta: 14.431 posiciones; todo el texto: 65.264 (entre
 paréntesis, sin el 2,5 % de posiciones de más KL).
 
