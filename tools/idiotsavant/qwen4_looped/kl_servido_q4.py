@@ -68,6 +68,37 @@ def de_respuesta(plp: list, ventana, k: int) -> dict:
     return {"top_ids": top_ids, "top_lp": top_lp, "lp_real": lp_real, "piso": piso}
 
 
+def de_decodificado(choice: dict, ventana, P: int, k: int) -> tuple[dict, list[int]]:
+    """Un pedido de ``--kl-decode`` (prompt ventana[:P], decode forzado al resto, con
+    ``logprobs`` = k y ``return_tokens_as_token_ids``) -> (arreglos, ids generados).
+
+    El paso t genero ventana[P + t] con la distribucion de la posicion P - 1 + t: los
+    arreglos son los de ``de_respuesta`` para las posiciones P-1 .. L-2 ([L-P, ...]).
+    Cada paso trae el token generado y el top-k (k o k + 1 entradas, sin rangos): el
+    top-k es lo mejor de las que vinieron; el real es el generado. Falla si falta un
+    paso o el top no llega a k."""
+    lp = choice.get("logprobs") or {}
+    tops, reales = lp.get("top_logprobs") or [], lp.get("token_logprobs") or []
+    gen = [int(t) for t in choice.get("token_ids") or []]
+    n = len(ventana) - P
+    if len(tops) != n or len(reales) != n:
+        raise ValueError(f"decode con {len(tops)} pasos para {n} tokens")
+    top_ids = np.zeros((n, k), np.int32)
+    top_lp = np.zeros((n, k), np.float32)
+    for t, d in enumerate(tops):
+        if not d or reales[t] is None:
+            raise ValueError(f"paso {t} sin logprobs")
+        filas = sorted(((float(v), int(str(c).rsplit(":", 1)[-1]))
+                        for c, v in d.items()), reverse=True)[:k]
+        if len(filas) < k:
+            raise ValueError(f"paso {t}: {len(filas)} de {k} en el top")
+        top_ids[t] = [i for _, i in filas]
+        top_lp[t] = [v for v, _ in filas]
+    arr = {"top_ids": top_ids, "top_lp": top_lp,
+           "lp_real": np.asarray(reales, np.float32), "piso": top_lp[:, -1].copy()}
+    return arr, gen
+
+
 def _densa(ids, lps, real_ids, lp_real, piso, V):
     import torch
 

@@ -44,6 +44,20 @@ validan antes de levantar; despues, por conjunto, su bateria (con su tope
 la columna ``eval`` = NOMBRE y una fila ``kl resumen`` en el panel (KL sobre todas las
 posiciones). ``--sim`` va solo con un conjunto (el simulador es de unas ventanas).
 
+Con ``--kl-decode`` (va con ``--kl``), en el mismo arranque y despues del prefill de
+cada conjunto, el camino de decode: por ventana un pedido con prompt = los primeros
+``--kl-decode-prompt`` (64) ids y el resto forzado con ``forzar_q4.py`` (procesador de
+logits, ``vllm_xargs={"forzar": ...}``), ``logprobs`` = k: cada posicion desde P-1 es un
+paso de decode y sus logprobs (crudos, antes del forzado) se puntuan igual que los del
+prefill. Primero de a un pedido (cada paso de 1 fila: el camino de SK-55): filas
+``kl decode ventana`` (eco generado = forzado, tok/s con el procesador y los logprobs),
+``eco decode ok N/N`` y ``decode uno por vez`` (de ``vllm:iteration_tokens_total``: un
+paso de prefill por ventana y todos los demas de 1 token). Despues, si
+``--kl-decode-lote`` (por defecto si), las mismas ventanas a la vez (el servidor se
+levanta con ``--max-num-seqs`` = ventanas). Top-20 en ``servido_CONFIG[+NOMBRE]+decode
+.npz`` y ``+decode_lote.npz``, con las posiciones 0..P-2 copiadas del prefill (la clave
+``desde`` dice desde donde es decode); filas en el TSV con ``eval`` = NOMBRE+decode.
+
 Levanta el servidor (``servir_q4.sh MODO``) y espera ``/health`` hasta ``--carga``
 (5 min): si vLLM muere o se cuelga, corta y muestra el registro. Recien con el
 servidor arriba corre el reloj de ``--segundos`` (30 s) para los puntos 1 a 4; lo que
@@ -303,9 +317,11 @@ class Servidor:
         except OSError:
             return False
 
+    def texto_metricas(self) -> str:
+        return urllib.request.urlopen(self.url + "/metrics", timeout=10).read().decode()
+
     def metricas(self) -> dict[str, list[float]]:
-        r = urllib.request.urlopen(self.url + "/metrics", timeout=10)
-        texto = r.read().decode()
+        texto = self.texto_metricas()
         out: dict[str, list[float]] = {}
         patron = r"(vllm:spec_decode_[a-z_]+?)(?:_total)?(\{.*\})? (\S+)$"
         for linea in texto.splitlines():
@@ -863,9 +879,13 @@ def preparar_kl(a, datos: pathlib.Path, panel: Panel) -> list[dict]:
 def bateria_kl(s: "Servidor", a, conjuntos: list[dict], fila: dict,
                datos: pathlib.Path, config: str) -> None:
     """``--kl``: por conjunto, top-K servido de cada posicion de W ventanas, su .npz
-    y su puntaje por tramo."""
+    y su puntaje por tramo; con ``--kl-decode``, despues el camino de decode."""
     for kd in conjuntos:
-        _bateria_kl(s, a, kd, fila, datos, config)
+        servido = _bateria_kl(s, a, kd, fila, datos, config)
+        if getattr(a, "kl_decode", False):
+            bateria_decode(s, a, kd, servido, fila, datos, config, lote=False)
+            if a.kl_decode_lote:
+                bateria_decode(s, a, kd, servido, fila, datos, config, lote=True)
     s.panel.prueba = "terminada"
 
 
@@ -914,6 +934,127 @@ def _bateria_kl(s: "Servidor", a, kd: dict, fila: dict, datos: pathlib.Path,
                           datos / "t" / "kl_servido.tsv")
     p.anotar(f"kl filas en {datos / 't' / 'kl_servido.tsv'}, top-{k} servido en "
              f"{salida}")
+    return servido
+
+
+def pedido_decode(ids: list[int], P: int, k: int) -> dict:
+    """El pedido de una ventana para ``--kl-decode``: prompt ids[:P] y el resto
+    forzado (``forzar_q4.py``), con el top-k crudo de cada paso por id."""
+    return {
+        "model": "q4", "prompt": ids[:P], "max_tokens": len(ids) - P,
+        "temperature": 0, "logprobs": k, "ignore_eos": True,
+        "skip_special_tokens": False, "return_token_ids": True,
+        "return_tokens_as_token_ids": True, "vllm_xargs": {"forzar": ids[P:]},
+    }
+
+
+def pasos_por_tamano(texto: str) -> tuple[float, float, float]:
+    """(pasos de 1 token, pasos en total, tokens en total) de
+    ``vllm:iteration_tokens_total`` en un /metrics (sumados entre motores)."""
+    uno = total = tokens = 0.0
+    for linea in texto.splitlines():
+        m = re.match(r"vllm:iteration_tokens_total_(bucket|count|sum)(\{.*\})? (\S+)$",
+                     linea)
+        if not m:
+            continue
+        v = float(m.group(3))
+        if m.group(1) == "count":
+            total += v
+        elif m.group(1) == "sum":
+            tokens += v
+        elif re.search(r'le="1(\.0)?"', m.group(2) or ""):
+            uno += v
+    return uno, total, tokens
+
+
+def bateria_decode(s: "Servidor", a, kd: dict, prefill: dict, fila: dict,
+                   datos: pathlib.Path, config: str, lote: bool) -> None:
+    """``--kl-decode``: las W ventanas por decode forzado, de a una o todas a la vez
+    (``lote``); el .npz (prefill hasta P-2, decode desde P-1) y su puntaje."""
+    import concurrent.futures
+
+    import numpy as np
+
+    ks = kl_servido_q4
+    p = s.panel
+    nombre = kd["nombre"]
+    ev, W, k, P = kd["ventanas"], kd["W"], a.kl_k, a.kl_decode_prompt
+    que = "decode_lote" if lote else "decode"
+    p.etapa(f"kl {que}" + ("" if kd["solo"] else f" {nombre}"), a.segundos_decode)
+    limite = time.perf_counter() + a.segundos_decode
+    antes = pasos_por_tamano(s.texto_metricas())
+
+    def uno(w):
+        ids = [int(x) for x in ev[w]]
+        t0 = time.perf_counter()
+        r = s._post("/v1/completions", pedido_decode(ids, P, k),
+                    max(1.0, limite - t0))
+        return ids, r["choices"][0], time.perf_counter() - t0
+
+    if lote:
+        p.prueba = f"kl {que}: {W} ventanas a la vez, {ev.shape[1] - P} pasos"
+        with concurrent.futures.ThreadPoolExecutor(W) as ex:
+            res = list(ex.map(uno, range(W)))
+    else:
+        res = []
+        for w in range(W):
+            p.prueba = f"kl {que}: ventana {w + 1}/{W}, {ev.shape[1] - P} pasos"
+            res.append(uno(w))
+    despues = pasos_por_tamano(s.texto_metricas())
+    servido = {c: v.copy() for c, v in prefill.items()}
+    bien_eco, velocidades = 0, []
+    for w, (ids, c, dt) in enumerate(res):
+        try:
+            arr, gen = ks.de_decodificado(c, ids, P, k)
+            error = ""
+        except ValueError as e:
+            arr, gen, error = None, [int(t) for t in c.get("token_ids") or []], f": {e}"
+        iguales = sum(int(x == y) for x, y in zip(gen, ids[P:]))
+        bien = arr is not None and iguales == len(gen) == len(ids) - P
+        bien_eco += bien
+        velocidades.append(len(gen) / dt)
+        p.anotar(f"kl {que} ventana {w + 1}/{W} {'ok ' if bien else 'MAL'} eco "
+                 f"{iguales}/{len(ids) - P} generados = forzados, {len(gen) / dt:.1f} "
+                 f"tok/s ({dt:.1f} s){error}")
+        if not bien:
+            raise SystemExit(
+                f"kl {que}: ventana {w + 1} MAL{error or ': eco distinto'}")
+        for c2 in servido:
+            servido[c2][w, P - 1:] = arr[c2]
+    p.anotar(f"eco decode ok {bien_eco}/{W} ({que}), tok/s por pedido mediana "
+             f"{float(np.median(velocidades)):.1f} (con el procesador y top-{k})")
+    pasos1 = despues[0] - antes[0]
+    pasos = despues[1] - antes[1]
+    tokens = despues[2] - antes[2]
+    N = ev.shape[1] - P
+    if lote:
+        p.anotar(f"decode a la vez: {pasos:.0f} pasos, {tokens / max(pasos, 1):.2f} "
+                 f"tokens por paso, {pasos1:.0f} de 1 token")
+    else:
+        bien = pasos1 == W * (N - 1) and pasos - pasos1 == W
+        p.anotar(f"decode uno por vez {'ok ' if bien else 'MAL'} {pasos1:.0f} pasos "
+                 f"de 1 token (esperados {W * (N - 1)}), {pasos - pasos1:.0f} de mas "
+                 f"de 1 (esperados {W}: el prefill de cada ventana)")
+    sufijo = ("" if kd["solo"] else f"+{nombre}") + f"+{que}"
+    salida = datos / "t" / "kl" / f"servido_{config}{sufijo}.npz"
+    np.savez(salida, **servido, ventanas=ev[:W], desde=P - 1)
+    p.etapa(f"puntaje kl {que}", 300)
+    kl_servido_q4.puntaje(servido, kd, {**fila, "eval": f"{nombre}+{que}"}, k,
+                          p.anotar, datos / "t" / "kl_servido.tsv")
+    p.anotar(f"kl {que}: top-{k} en {salida} (decode desde la posicion {P - 1})")
+
+
+def extra_decode(a, conjuntos: list[dict]) -> tuple[str, ...]:
+    """Argumentos de ``vllm serve`` para ``--kl-decode``: el procesador que fuerza
+    (con este directorio en PYTHONPATH) y, con ``--kl-decode-lote``, lugar para todas
+    las ventanas a la vez (``servir_q4.sh`` pone ``--max-num-seqs 1`` antes)."""
+    aqui = str(pathlib.Path(__file__).resolve().parent)
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        x for x in (aqui, os.environ.get("PYTHONPATH", "")) if x)
+    extra = ("--logits-processors", "forzar_q4:ForzarContinuacion")
+    if a.kl_decode_lote:
+        extra += ("--max-num-seqs", str(max(kd["W"] for kd in conjuntos)))
+    return extra
 
 
 def checkpoint_servido(texto: str) -> pathlib.Path | None:
@@ -1055,17 +1196,27 @@ def main() -> None:
                     help="salidas del simulador (.npz; sin ruta: datos/t/sim/NOMBRE)")
     ap.add_argument("--segundos-kl", type=float, default=300,
                     help="tope de la bateria de KL (s)")
+    ap.add_argument("--kl-decode", action="store_true",
+                    help="con --kl: tambien el camino de decode (decode forzado)")
+    ap.add_argument("--kl-decode-prompt", type=int, default=64,
+                    help="ids de prompt antes del decode forzado")
+    ap.add_argument("--kl-decode-lote", action=argparse.BooleanOptionalAction,
+                    default=True, help="despues, las ventanas a la vez")
+    ap.add_argument("--segundos-decode", type=float, default=1800,
+                    help="tope de cada pasada de decode (s)")
     llaves_q4.agregar(ap)
     a = ap.parse_args()
     if a.kl and a.modo != "base":
         ap.error("--kl solo con base: prompt_logprobs sin especulacion")
+    if a.kl_decode and not a.kl:
+        ap.error("--kl-decode va con --kl")
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
     (datos / "t").mkdir(exist_ok=True)
     # Los registros llevan la configuracion entera (modo, llaves y tap): dos corridas
     # de la tanda con el mismo modo no se pisan.
     config = llaves_q4.configuracion(a)
-    nombre = config + ("+kl" if a.kl else "")
+    nombre = config + ("+kl" if a.kl else "") + ("+decode" if a.kl_decode else "")
     if a.fondo:
         candado_gpu.antes_del_fondo()
     al_fondo(datos / "t" / f"avance_{nombre}.log")
@@ -1113,7 +1264,8 @@ def main() -> None:
                     f"ya hay un servidor en {a.url}: --ya-arriba o bajarlo"
                 )
             llaves_q4.revisar_ram(panel)
-            proc = levantar(a.modo, log, s, a.carga)
+            proc = levantar(a.modo, log, s, a.carga, extra_decode(a, kl_datos)
+                            if a.kl_decode else ())
             candado_gpu.anotar_memoria(panel, "con vLLM arriba")
             soltar_checkpoint(log, panel, borrador)
             llaves_q4.revisar(a, globals(), log, panel, datos)

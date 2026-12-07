@@ -311,3 +311,129 @@ def test_varios_conjuntos_mal_armados_cortan_antes_de_levantar(tmp_path):
             pq.preparar_kl(argparse.Namespace(**{**base, **cambio}), tmp_path, panel)
         assert panel.filas[-2].startswith("kl entradas MAL") and panel.filas[-1] == (
             "cerrado")
+
+
+def _paso_decode(fila, generado, k):
+    """Un paso de ``logprobs`` del endpoint de completions con
+    ``return_tokens_as_token_ids``: el top-k y el generado (aunque este fuera)."""
+    orden = np.argsort(-fila)[:k]
+    d = {f"token_id:{int(t)}": float(fila[t]) for t in orden}
+    d.setdefault(f"token_id:{int(generado)}", float(fila[generado]))
+    return d
+
+
+def _metricas(uno, total, tokens):
+    return (f'vllm:iteration_tokens_total_bucket{{engine="0",le="1.0"}} {uno}\n'
+            f'vllm:iteration_tokens_total_bucket{{engine="0",le="8.0"}} {total}\n'
+            f'vllm:iteration_tokens_total_count{{engine="0"}} {total}\n'
+            f'vllm:iteration_tokens_total_sum{{engine="0"}} {tokens}\n')
+
+
+def test_kl_decode_con_un_servidor_falso(tmp_path):
+    """--kl-decode: por ventana un pedido con prompt ventana[:P] y el resto forzado; el
+    servidor falso contesta los logprobs de la referencia, asi que la KL da ~0; filas de
+    eco, de uno por vez (de /metrics) y el .npz con el prefill antes de P-1. Un
+    generado distinto del forzado corta."""
+    import argparse
+
+    import pruebas_q4 as pq
+
+    k, P = 3, 64
+    ev, lp = _conjunto(tmp_path, "eval_a", 0)
+    W, L = ev.shape
+
+    class Falso:
+        def __init__(self, panel, romper=False):
+            self.panel, self.romper = panel, romper
+            self.pedidos, self.m = [], [0.0, 0.0, 0.0]
+
+        def texto_metricas(self):
+            return _metricas(*self.m)
+
+        def _post(self, ruta, cuerpo, timeout):
+            ids = np.array(cuerpo["prompt"])
+            w = next(i for i in range(W) if (ev[i, :len(ids)] == ids).all())
+            if "prompt_logprobs" in cuerpo:
+                return {"choices": [{"prompt_token_ids": list(cuerpo["prompt"]),
+                                     "prompt_logprobs": _respuesta(lp[w], ev[w], k)}]}
+            self.pedidos.append(cuerpo)
+            forzar = cuerpo["vllm_xargs"]["forzar"]
+            gen = list(forzar)
+            if self.romper:
+                gen[3] += 1
+            pasos = [_paso_decode(lp[w, P - 1 + t], g, k) for t, g in enumerate(gen)]
+            n = len(gen)
+            self.m = [self.m[0] + n - 1, self.m[1] + n, self.m[2] + P + n - 1]
+            return {"choices": [{"token_ids": gen, "logprobs": {
+                "top_logprobs": pasos,
+                "token_logprobs": [float(lp[w, P - 1 + t, g])
+                                   for t, g in enumerate(gen)]}}]}
+
+    a = argparse.Namespace(
+        kl_eval=[str(tmp_path / "eval_a.npy")],
+        kl_ref=[str(tmp_path / "ref_eval_a.npz")],
+        kl_ventanas=W, kl_k=k, sim=[], segundos_kl=600, kl_decode=True,
+        kl_decode_prompt=P, kl_decode_lote=True, segundos_decode=600)
+    panel = _Panel()
+    conjuntos = pq.preparar_kl(a, tmp_path, panel)
+    srv = Falso(panel)
+    fila = {"fecha": "f", "modo": "base", "commit": "c", "sucio": 0}
+    pq.bateria_kl(srv, a, conjuntos, fila, tmp_path, "base")
+    assert len(srv.pedidos) == 2 * W
+    c = srv.pedidos[0]
+    assert c["prompt"] == list(ev[0, :P]) and c["max_tokens"] == L - P
+    assert c["logprobs"] == k and c["ignore_eos"] and c["return_tokens_as_token_ids"]
+    filas = panel.filas
+    assert sum(f.startswith(f"eco decode ok {W}/{W}") for f in filas) == 2
+    assert any(f.startswith(f"decode uno por vez ok  {W * (L - P - 1)} pasos")
+               for f in filas), filas
+    for que in ("decode", "decode_lote"):
+        z = np.load(tmp_path / "t" / "kl" / f"servido_base+{que}.npz")
+        assert int(z["desde"]) == P - 1 and z["top_ids"].shape == (W, L - 1, k)
+        pre = np.load(tmp_path / "t" / "kl" / "servido_base.npz")
+        assert (z["top_ids"][:, : P - 1] == pre["top_ids"][:, : P - 1]).all()
+        assert np.allclose(z["lp_real"], pre["lp_real"], atol=1e-5)
+    resumen = [f for f in filas if f.startswith("kl resumen")]
+    assert [f.split()[2] for f in resumen] == [
+        "eval_a", "eval_a+decode", "eval_a+decode_lote"]
+    assert all(float(f.split("||servido) ")[1].split()[0]) < 1e-3 for f in resumen)
+    with pytest.raises(SystemExit, match="eco distinto"):
+        pq.bateria_kl(Falso(_Panel(), romper=True), a, conjuntos, fila, tmp_path, "b")
+
+
+def test_procesador_que_fuerza_se_carga_y_fuerza():
+    """forzar_q4: vLLM lo carga por nombre; en cada fila con "forzar" el argmax es el
+    id que toca (por cuantos ya genero), las otras filas no cambian, y sigue a las
+    filas que se mueven o se van."""
+    pytest.importorskip("vllm.v1.sample.logits_processor")
+    import torch
+
+    from vllm import SamplingParams
+    from vllm.v1.sample.logits_processor import (
+        BatchUpdate,
+        MoveDirectionality,
+        _load_custom_logitsprocs,
+    )
+
+    (clase,) = _load_custom_logitsprocs(["forzar_q4:ForzarContinuacion"])
+    proc = clase(None, torch.device("cpu"), False)
+    assert not proc.is_argmax_invariant()
+    sale0, sale1 = [], []
+    proc.update_state(BatchUpdate(2, [], [
+        (0, SamplingParams(extra_args={"forzar": [5, 7, 2]}), [1], sale0),
+        (1, SamplingParams(), [1], sale1)], []))
+    logits = torch.randn(2, 10)
+    fila1 = logits[1].clone()
+    out = proc.apply(logits.clone())
+    assert int(out[0].argmax()) == 5 and torch.equal(out[1], fila1)
+    sale0.append(5)
+    assert int(proc.apply(torch.randn(2, 10))[0].argmax()) == 7
+    proc.update_state(BatchUpdate(2, [], [], [(0, 1, MoveDirectionality.SWAP)]))
+    sale0.append(7)
+    out = proc.apply(torch.randn(2, 10))
+    assert int(out[1].argmax()) == 2
+    proc.update_state(BatchUpdate(1, [1], [], []))
+    x = torch.randn(2, 10)
+    assert torch.equal(proc.apply(x.clone()), x)
+    with pytest.raises(ValueError):
+        clase.validate_params(SamplingParams(extra_args={"forzar": ["a"]}))
