@@ -13,7 +13,12 @@ Que garantiza:
 - Dos pedidos alternados (bloques y slots propios) no se tocan; una fila de relleno
   (bloque <= 0) sale en cero y no escribe nada.
 
-No prueba el kernel (todavia no existe) ni el modelo; ver COMO_PROBAR "SK-71".
+- El FUENTE de sk71_gdn_verif.cu, compilado para CPU con el emulador de warp de
+  test_sk50_emu, da los bits de la emulacion (salida, estado, estado de la conv, cinta)
+  en cadena (tres pasos con rechazos, dos pedidos y un relleno, tres ordenes de
+  bloques), con T = 1 y en arbol.
+
+No prueba la placa ni el modelo; ver COMO_PROBAR "SK-71".
 
     .venv/bin/python -m pytest -q --confcutdir=tests/idiotsavant -p no:cacheprovider \
         tests/idiotsavant/test_sk71_emu.py
@@ -21,6 +26,8 @@ No prueba el kernel (todavia no existe) ni el modelo; ver COMO_PROBAR "SK-71".
 
 import importlib.util
 import pathlib
+import shutil
+import subprocess
 
 import numpy as np
 import pytest
@@ -175,3 +182,187 @@ def test_arbol_igual_a_cada_camino_como_cadena(hoja):
     y2 = E.paso(sig, par["cw"], cs, st, cinta, 2, 1, camino[1:], nega, par["dtb"],
                 par["nw"])
     assert np.array_equal(y2[0], una.token(sig[0]))
+
+
+# ───────────── el FUENTE del kernel en CPU (emulador de warp de test_sk50_emu) ─────────────
+
+_MAIN = r"""
+static struct {
+    unsigned short *qkvz, *cw, *cs, *y;
+    float *st, *nega, *dtb, *nw, *o32, *cinta;
+    int *cu, *sidx, *nacc, *camino, *padre, *slots;
+    unsigned* cnt;
+    int sq, L, cin_slot;
+} g;
+static void k71() {
+    sk71_gdn_verif(g.qkvz, g.qkvz + 6144, g.sq, g.cu, g.cw, g.cs, g.L * 4096, g.L, 1, g.st,
+                   16 * 128 * 128, g.sidx, g.nacc, g.camino, g.padre, g.slots, g.cinta,
+                   g.cin_slot, g.nega, g.dtb, g.nw, g.o32, g.cnt, g.y);
+}
+"""
+_MAIN += "// Buffer alineado" + b70.base._PROGRAMA.split("// Buffer alineado", 1)[1].split(
+    "int main", 1)[0]
+_MAIN += r"""
+int main(int, char** argv) {
+    int cab[8];
+    FILE* f = fopen(argv[1], "rb");
+    if (!f || fread(cab, 4, 8, f) != 8) fallo("entrada");
+    const size_t N = cab[0], NBL = cab[1], FIL = cab[3], NSL = cab[5];
+    g.sq = cab[2]; g.L = cab[4]; g.cin_slot = cab[6];
+    const int con_padre = cab[7];
+    orden = atoi(argv[3]);
+    g.qkvz = (unsigned short*)leer(f, 2 * FIL * g.sq);
+    g.cw = (unsigned short*)leer(f, 2 * 4096 * 4);
+    g.cs = (unsigned short*)leer(f, 2 * NBL * 4096 * g.L);
+    g.st = (float*)leer(f, 4 * NBL * 16 * 128 * 128);
+    g.cinta = (float*)leer(f, 4 * NSL * g.cin_slot);
+    g.cu = (int*)leer(f, 4 * (N + 1));
+    g.sidx = (int*)leer(f, 4 * N);
+    g.nacc = (int*)leer(f, 4 * N);
+    g.camino = (int*)leer(f, 4 * N * 8);
+    g.padre = (int*)leer(f, 4 * N * 8);
+    g.slots = (int*)leer(f, 4 * N);
+    g.nega = (float*)leer(f, 4 * 16);
+    g.dtb = (float*)leer(f, 4 * 16);
+    g.nw = (float*)leer(f, 4 * 128);
+    fclose(f);
+    if (!con_padre) g.padre = nullptr;
+    g.o32 = (float*)reservar(4 * FIL * 16 * 128);
+    g.cnt = (unsigned*)reservar(4 * N * 8);
+    memset(g.cnt, 0, 4 * N * 8);
+    g.y = (unsigned short*)reservar(2 * FIL * 16 * 128);
+    memset(g.y, 0xAB, 2 * FIL * 16 * 128);
+    cuerpo = k71;
+    nhilos = 256;
+    const int nbl = (int)(64 * N);
+    for (int i = 0; i < nbl; ++i) {
+        int bl = orden == 1 ? nbl - 1 - i : i;
+        if (orden == 2) bl = (int)(((size_t)i * 37 + 11) % nbl);
+        blockIdx.x = bl % 8;
+        blockIdx.y = (bl / 8) % 8;
+        blockIdx.z = bl / 64;
+        correr_bloque();
+    }
+    f = fopen(argv[2], "wb");
+    fwrite(g.y, 2, FIL * 16 * 128, f);
+    fwrite(g.cs, 2, NBL * 4096 * g.L, f);
+    fwrite(g.st, 4, NBL * 16 * 128 * 128, f);
+    fwrite(g.cinta, 4, NSL * g.cin_slot, f);
+    fwrite(g.cnt, 4, N * 8, f);
+    fclose(f);
+    return 0;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def fuente_en_cpu(tmp_path_factory):
+    if shutil.which("g++") is None:
+        pytest.skip("necesita g++")
+    carpeta = tmp_path_factory.mktemp("sk71_cpu")
+    texto = (b70.base.CUDA / "sk71_gdn_verif.cu").read_text()
+    assert "asm" not in texto and "#include" not in texto
+    partes = [b70.base._PRELUDIO, b70._PROGRAMA, texto, _MAIN]
+    (carpeta / "sk71_cpu.cpp").write_text("\n".join(partes))
+    orden = ["g++", "-std=c++17", "-O1", "-g", "-ffp-contract=off"]
+    orden += ["-fsanitize=undefined", "-fno-sanitize-recover=all"]
+    orden += ["-o", "sk71_cpu", "sk71_cpu.cpp"]
+    r = subprocess.run(orden, cwd=carpeta, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-3000:]
+    return carpeta
+
+
+def correr_fuente(carpeta, par, nega, mundo, pedidos, orden, con_padre):
+    """``pedidos``: lista de (filas qkvz [T, SQ], bloque, slot, camino, padre)."""
+    cs, st, cinta = mundo
+    x = np.concatenate([p[0] for p in pedidos])
+    n, fil, L = len(pedidos), x.shape[0], cs.shape[2]
+    cu = np.cumsum([0] + [p[0].shape[0] for p in pedidos]).astype(np.int32)
+    cam = np.zeros((n, 8), np.int32)
+    pad = np.zeros((n, 8), np.int32)
+    for i, (f, _, _, c, p) in enumerate(pedidos):
+        cam[i, :len(c)] = c
+        pp = list(range(-1, f.shape[0] - 1)) if p is None else p
+        pad[i, :len(pp)] = pp
+    cab = np.array([n, cs.shape[0], b70.SQ, fil, L, cinta.shape[0],
+                    cinta.shape[1] * E.FILA, int(con_padre)], np.int32)
+    datos = [cab, x, par["cw"], cs, st, cinta, cu,
+             np.array([p[1] for p in pedidos], np.int32),
+             np.array([len(p[3]) + 1 for p in pedidos], np.int32), cam, pad,
+             np.array([p[2] for p in pedidos], np.int32), nega,
+             par["dtb"].astype(np.float32), par["nw"].astype(np.float32)]
+    (carpeta / "entrada.bin").write_bytes(
+        b"".join(np.ascontiguousarray(d).tobytes() for d in datos))
+    r = subprocess.run(["./sk71_cpu", "entrada.bin", "salida.bin", str(orden)],
+                       cwd=carpeta, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    crudo = (carpeta / "salida.bin").read_bytes()
+    formas = (("y", np.uint16, (fil, 16, 128)), ("cs", np.uint16, cs.shape),
+              ("st", np.float32, st.shape), ("cinta", np.float32, cinta.shape),
+              ("cnt", np.uint32, (n, 8)))
+    sal, pos = {}, 0
+    for nombre, tipo, forma in formas:
+        cuenta = int(np.prod(forma))
+        sal[nombre] = np.frombuffer(crudo, tipo, cuenta, pos).reshape(forma).copy()
+        pos += cuenta * np.dtype(tipo).itemsize
+    assert pos == len(crudo)
+    return sal
+
+
+def _igual_a_la_emulacion(carpeta, par, nega, mundo, pedidos, orden, con_padre):
+    """Corre el fuente y la emulacion sobre copias del mismo mundo; compara bit a bit y
+    deja en ``mundo`` lo del fuente para el paso siguiente."""
+    sal = correr_fuente(carpeta, par, nega, mundo, pedidos, orden, con_padre)
+    cs, st, cinta = (m.copy() for m in mundo)
+    ys = [E.paso(f, par["cw"], cs, st, cinta, b, sl, c, nega, par["dtb"], par["nw"],
+                 padre=p) for f, b, sl, c, p in pedidos]
+    assert np.array_equal(sal["y"], np.concatenate(ys))
+    assert np.array_equal(sal["cs"], cs)
+    assert np.array_equal(sal["st"].view(np.uint32), st.view(np.uint32))
+    assert np.array_equal(sal["cinta"].view(np.uint32), cinta.view(np.uint32))
+    assert not sal["cnt"].any()
+    for m, nuevo in zip(mundo, (sal["cs"], sal["st"], sal["cinta"])):
+        m[...] = nuevo
+
+
+@pytest.mark.parametrize("orden", [0, 1, 2])
+def test_fuente_cadena_igual_a_la_emulacion(fuente_en_cpu, orden):
+    """T = 8 en cadena, dos pedidos y uno de relleno, tres pasos con 0, 7 y 3
+    borradores aceptados (el camino del paso anterior se reproduce de la cinta)."""
+    rng = np.random.default_rng(60 + orden)
+    par, nega = _par(rng)
+    T = 8
+    cs, st = _estado(rng, T + 2)
+    mundo = (cs, st, rng.normal(0, 0.1, (NSL, T - 1, E.FILA)).astype(np.float32))
+    camino = {1: [], 3: [1, 2, 3]}
+    for a in (0, 7, 3):
+        pedidos = [(b70.fila(rng, T), 1, 2, camino[1], None),
+                   (b70.fila(rng, T), 0, 1, [], None),
+                   (b70.fila(rng, T), 3, 0, camino[3], None)]
+        _igual_a_la_emulacion(fuente_en_cpu, par, nega, mundo, pedidos, orden, False)
+        camino = {1: list(range(1, a + 1)), 3: list(range(1, (a + 2) % T))}
+
+
+def test_fuente_una_fila_es_sk70(fuente_en_cpu):
+    """T = 1 (decode sin especular): los mismos bits que la emulacion de sk70."""
+    rng = np.random.default_rng(70)
+    par, nega = _par(rng)
+    cs, st = _estado(rng, 3)
+    mundo = (cs, st, np.zeros((NSL, 1, E.FILA), np.float32))
+    pedidos = [(b70.fila(rng, 1), b, 0, [], None) for b in (2, 0, 1)]
+    _igual_a_la_emulacion(fuente_en_cpu, par, nega, mundo, pedidos, 0, False)
+
+
+@pytest.mark.parametrize("orden", [0, 2])
+def test_fuente_arbol_igual_a_la_emulacion(fuente_en_cpu, orden):
+    """Etapa 2 (arbol): padres por fila y, al paso siguiente, el camino aceptado."""
+    rng = np.random.default_rng(80 + orden)
+    par, nega = _par(rng)
+    T = len(ARBOL)
+    cs, st = _estado(rng, T + 2)
+    mundo = (cs, st, np.zeros((NSL, T - 1, E.FILA), np.float32))
+    pedidos = [(b70.fila(rng, T), 2, 1, [], ARBOL), (b70.fila(rng, T), 1, 0, [], ARBOL)]
+    _igual_a_la_emulacion(fuente_en_cpu, par, nega, mundo, pedidos, orden, True)
+    pedidos = [(b70.fila(rng, T), 2, 1, _camino_hasta(ARBOL, 7)[1:], ARBOL),
+               (b70.fila(rng, T), 1, 0, _camino_hasta(ARBOL, 6)[1:], ARBOL)]
+    _igual_a_la_emulacion(fuente_en_cpu, par, nega, mundo, pedidos, orden, True)

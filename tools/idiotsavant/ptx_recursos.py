@@ -88,6 +88,8 @@ def _produccion():
         ("sk51_ple_ids.cu", "sk51_ple_ids", ["-DESCRIBIR_IDS=0"], 4, 0),
         # Qwen4-35B-A3B: GDN en decode de un token, TP=2 (VLLM_Q4_GDN_SK70=1).
         ("sk70_gdn_decode1.cu", "sk70_gdn_decode1", [], 8, 0),
+        # Qwen4-35B-A3B: GDN con 1 a 8 filas por pedido (verificacion de DFlash2).
+        ("sk71_gdn_verif.cu", "sk71_gdn_verif", [], 8, 0),
     ]
 
 
