@@ -343,6 +343,17 @@ con `VLLM_Q4_ROUTER_M` (pide `VLLM_Q4_ROUTER_SK`; el kernel se compila al cargar
 no, error), llave `--router-m`, fila `llave router M`. Pruebas CPU pasan;
 `test_sk43bfm.py` sin correr.
 
+### Expertos del MoE A8 con 1 a 8 filas (2026-12-07, prueba escrita, sin placa)
+
+`test_moe_a8_filas.py` (fuente `moe8` de `tiempos_q4.py`): el dato que falta para el
+costo de los expertos en la verificación (1,74 ms por paso en el perfil dflash) y para
+saber si juntar filas que comparten experto ayudaría: con 1, 2, 4 y 8 filas y pesos
+fríos, el MoE A8 entero contra solo los 2 Marlin + SK-23bf, con filas distintas y con
+las T filas iguales (los mismos 9 expertos: lo más que puede dar juntar). Si con 8 filas
+iguales cuesta casi lo de 1, el costo es leer pesos y juntar filas sirve en la medida en
+que los borradores compartan expertos; si cuesta lo de 8 distintas, el Marlin no
+aprovecha el bloque y no. Sin correr.
+
 ### Suma de la atención del decode por P2P (`VLLM_Q4_AR_ATT`, 2026-12-07, bit a bit con NCCL en la placa; modelo sin correr)
 
 Por qué no se graba hoy un kernel propio: la suma de `o_proj`/`out_proj` (y de toda

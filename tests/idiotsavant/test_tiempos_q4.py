@@ -74,7 +74,11 @@ SK60 = ("".join(f"SK60 tiempo T={t}: {f} 2048x{n} (1.00 MB, 300 GB/s) | us 3.{t}
 SK61 = ("".join(f"sk61 T={t}: SK-61bf 3.{t}0 us | Inductor + SK-42bf 7.00 us | "
                 f"SK-42bf solo 3.50 us\n" for t in (1, 2, 4, 8)) + "1 passed\n")
 
-CASOS = {"sk60": SK60, "sk61": SK61,
+MOE8 = ("".join(f"moe8 T={t}: nucleo 40.{t}0 us | marlin 2{t}.00 us ({8 * t + 1} "
+                f"expertos) | marlin filas iguales 21.00 us (9 expertos)\n"
+                for t in (1, 2, 4, 8)) + "1 passed\n")
+
+CASOS = {"sk60": SK60, "sk61": SK61, "moe8": MOE8,
          "a8": A8, "hc": HC, "moe": MOE, "gemm": GEMM, "sk43bf": SK43, "ar": AR,
          "ple": PLE,
          "sk45": SK45}
@@ -126,6 +130,11 @@ def test_valores_leidos():
         "kernel": "sk61bf T=8", "config": "compuerta + int8 2048", "us": "3.80",
         "referencia": "inductor sigmoide + sk42bf", "us_referencia": "7.00",
         "nota": "sk42bf solo 3.50 us"}
+    moe8 = tq.leer_moe8(MOE8)
+    assert len(moe8) == 4 and moe8[3] == {
+        "kernel": "moe8 T=8", "config": "2 marlin moe w4a8 + sk23bf, 65 expertos",
+        "us": "28.00", "referencia": "moe a8 entero", "us_referencia": "40.80",
+        "nota": "filas iguales 21.00 us (9 expertos)"}
     sk45 = tq.leer_sk45(SK45)
     assert len(sk45) == 22 and {"kernel": "sk45", "config": "KV frio", "us": "10.00",
                                 "nota": "minimo 9.00 us, mediana por lanzamiento"

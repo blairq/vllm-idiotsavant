@@ -213,6 +213,17 @@ def leer_sk61(texto: str) -> list[dict]:
                                  texto, re.M)]
 
 
+def leer_moe8(texto: str) -> list[dict]:
+    return [{"kernel": f"moe8 T={m.group(1)}",
+             "config": f"2 marlin moe w4a8 + sk23bf, {m.group(4)} expertos",
+             "us": m.group(3), "referencia": "moe a8 entero",
+             "us_referencia": m.group(2),
+             "nota": f"filas iguales {m.group(5)} us ({m.group(6)} expertos)"}
+            for m in re.finditer(rf"^moe8 T=(\d+): nucleo {NUM} us \| marlin {NUM} us "
+                                 rf"\((\d+) expertos\) \| marlin filas iguales {NUM} us "
+                                 rf"\((\d+) expertos\)$", texto, re.M)]
+
+
 # nombre: (comando, lector, filas esperadas, archivo con el resultado si no es la
 # salida, tope en s)
 FUENTES = {
@@ -242,6 +253,8 @@ FUENTES = {
     "sk60": (_pytest("test_sk60.py::test_tiempos"), leer_sk60, 15, None, 300),
     # SK-61bf (VLLM_Q4_QSA_SIG) contra Inductor + SK-42bf: 1, 2, 4 y 8 filas
     "sk61": (_pytest("test_sk61bf.py::test_tiempos"), leer_sk61, 4, None, 300),
+    # Expertos del MoE A8 (2 Marlin + SK-23bf) con 1, 2, 4 y 8 filas, pesos frios
+    "moe8": (_pytest("test_moe_a8_filas.py::test_tiempos"), leer_moe8, 4, None, 300),
 }
 
 
