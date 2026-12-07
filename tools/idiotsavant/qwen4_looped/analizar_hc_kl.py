@@ -19,6 +19,13 @@ da KL(A || B) con el estimador recortado de kl_servido_q4 (top-K de A, lo que fa
 de B con su piso), por tramo de posicion y sobre la mascara; A y B son brazos, "ref"
 (--ref) o "servido" (--servido, el top-20 guardado del servidor): sirve para poner la
 distancia servidor-simulador al lado de la de dos corridas del simulador entre si.
+El ``--servido`` tiene que ser de las ventanas de ``--tokens`` (las guarda
+``pruebas_q4.py --kl``); si no, corta. Solo con --recortada, --pares puede faltar:
+
+    .venv/bin/python tools/idiotsavant/qwen4_looped/analizar_hc_kl.py \\
+        --ref datos/t/ref_base_27b.npz --tokens datos/mezcla/eval_27b.npy \\
+        --mascara datos/mezcla/eval_27b_resp.npy \\
+        --servido datos/t/kl/servido_CONFIG+eval_27b.npz --recortada ref:servido
 Con --nll-ref-max X se repite cada cifra de KL sobre las posiciones
 "normales", las que la REFERENCIA predice con NLL del token real <= X (se fija una vez
 y es la misma para todos los brazos; en este conjunto hay ~17 % con NLL > 10, como
@@ -175,7 +182,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--ref", default=str(DATOS / "t" / "ref_ed.npz"))
     ap.add_argument("--dir", default=str(DATOS / "t" / "sim"))
-    ap.add_argument("--pares", nargs="+", required=True, help="base:brazo")
+    ap.add_argument("--pares", nargs="*", default=[], help="base:brazo")
     ap.add_argument("--tokens", default=str(DATOS / "calib.eval.npy"),
                     help="las ventanas de la simulacion (token real)")
     ap.add_argument("--ventanas", type=int, default=0, help="solo las primeras N")
@@ -188,6 +195,8 @@ def main() -> None:
     ap.add_argument("--recortada", nargs="*", default=[], help="A:B (ref, servido)")
     ap.add_argument("--servido", default=str(DATOS / "t" / "kl" / "servido_base.npz"))
     a = ap.parse_args()
+    if not a.pares and not a.recortada:
+        ap.error("nada que medir: --pares o --recortada")
     n = a.ventanas or None
     mascaras = {pathlib.Path(r).stem.replace("calib.eval_", ""): np.load(r)[:n]
                 for r in a.mascara}
@@ -198,6 +207,12 @@ def main() -> None:
         print(f"mascara: NLL de la referencia <= {a.nll_ref_max:g}: "
               f"{normal.mean():.4f} de las posiciones son normales\n")
     ids = np.load(a.tokens)[:n].astype(np.int64)
+    if any("servido" in par.split(":") for par in a.recortada):
+        v = np.load(a.servido)["ventanas"]
+        m = min(len(v), len(ids))
+        if v.shape[1] != ids.shape[1] or not (v[:m] == ids[:m]).all():
+            raise SystemExit(f"--servido {a.servido}: sus ventanas no son las de "
+                             f"--tokens {a.tokens}")
     datos, vistos = {}, []
     for par in a.pares:
         for nombre in par.split(":"):
