@@ -65,3 +65,46 @@ def test_la_evaluacion_no_queda_en_la_calibracion():
     assert not set(map(tuple, calib)) & set(map(tuple, evalua))
     with pytest.raises(SystemExit):
         calibracion_q4.partir(arr, 10)
+
+
+_VENTANA_27B = (
+    "mas del resultado\n</tool_response><|im_end|>\n"
+    "<|im_start|>assistant\n<think>\nveo\n</think>\n\nLo miro.\n\n<tool_call>\n"
+    "<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
+    "</tool_call><|im_end|>\n"
+    "<|im_start|>user\n<tool_response>\na.txt\n</tool_response>\n<tool_response>\n"
+    "b.txt\n</tool_response><|im_end|>\n"
+    "<|im_start|>assistant\n<think>\nlisto\n</think>"
+)
+
+
+def test_turnos_del_27b_pasan_a_mensajes_de_qwen4():
+    """Las respuestas en turnos user con <tool_response> pasan a mensajes tool (una
+    por respuesta); razonamiento y tool calls a sus campos; el ultimo turno sin
+    <|im_end|> queda abierto; el pedazo cortado del principio no es un mensaje."""
+    msgs, abierto = calibracion_q4.turnos_27b(_VENTANA_27B)
+    assert abierto
+    assert [m["role"] for m in msgs] == ["assistant", "tool", "tool", "assistant"]
+    a = msgs[0]
+    assert a["reasoning_content"].strip() == "veo"
+    assert a["content"].strip() == "Lo miro."
+    assert a["tool_calls"][0]["function"] == {
+        "name": "bash", "arguments": {"command": "ls"}}
+    assert [m["content"] for m in msgs[1:3]] == ["a.txt", "b.txt"]
+    assert msgs[3]["reasoning_content"].strip() == "listo"
+
+
+def test_cabeza_cortada_del_27b():
+    """El pedazo del principio se rearma segun lo que sigue: cola de herramienta,
+    cola del asistente (cortada dentro de una tool call) o cola del sistema."""
+    cab = calibracion_q4._cabeza_27b
+    h = _VENTANA_27B.split("<|im_start|>")[0]
+    assert cab(h, "assistant") == [
+        ("mas del resultado", False), ("\n<|im_end|>\n", True)]
+    asist = ("ls\n</parameter>\n</function>\n</tool_call><|im_end|>\n")
+    assert cab(asist, "tool") == [
+        ("ls\n</parameter>\n</function>\n", False), ("</tool_call>", True),
+        ("", False), ("<|im_end|>", True), ("\n", True)]
+    sistema = "use <tool_call> y </think> asi<|im_end|>\n"
+    assert cab(sistema, "user") == [
+        ("use <tool_call> y </think> asi", False), ("<|im_end|>\n", True)]
