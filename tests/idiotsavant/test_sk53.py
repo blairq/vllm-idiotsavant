@@ -238,3 +238,61 @@ def test_tiempos():
         print(f"lectura_i8 filas {filas} bytes de pesos {bytes_i8} guardados, "
               f"{bytes_i8_leidos} leidos; {bytes_i8_leidos / f53 / 1e3:.0f} GB/s "
               f"efectivos en frio; piso a 900 GB/s {bytes_i8_leidos / 900e3:.2f} us")
+
+
+def test_ablaciones():
+    """Atribucion del tiempo de SK-53 y SK-54 con 1 fila, por fase: builds de medida
+    (-DABL53 / -DABL54, el kernel servido se compila sin ellos) que cortan fases.
+    Imprime ``ablacion KERNEL NIVEL frio X us tibio Y us``."""
+    from vllm.idiotsavant import hc_int8_q4 as h8
+    from vllm.idiotsavant import hc_q4
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    g = torch.Generator(device=DEV).manual_seed(54)
+    pesos = []
+    for _ in range(NU):
+        wd = (torch.randn((272, HC * HS), generator=g, device=DEV) * 0.01).bfloat16()
+        up = (torch.randn((HC * HS, RANGO), generator=g, device=DEV) * 0.05).bfloat16()
+        c = h8.convertir(wd, up)
+        c["w"] = (torch.randn(HC * HS, generator=g, device=DEV) * 0.05).bfloat16()
+        pesos.append(c)
+    filas = 1
+    h = torch.randn((filas, HC * HS), generator=g, device=DEV).bfloat16()
+    y = torch.randn((filas, HS), generator=g, device=DEV).bfloat16()
+    iny = torch.randn((filas, 272), generator=g, device=DEV).bfloat16()[:, 256:260]
+    ho, xn = torch.empty_like(h), torch.empty_like(h)
+    ent = torch.empty((filas, HS), dtype=torch.bfloat16, device=DEV)
+    zi = torch.empty((filas, HC), dtype=torch.bfloat16, device=DEV)
+    pp = torch.randn((filas, HC, h8.COL_PASO), generator=g, device=DEV)
+    sg_d, sg_u = h8.signos_placa(h.device)
+    paso = HC * h8.COL_PASO
+    niveles53 = ((1, "vacio"), (2, "solo leer pesos"), (3, "pesos + GEMV"),
+                 (4, "+ norma"), (0, "+ Hadamard 2048 (entero)"))
+    niveles54 = ((1, "vacio"), (2, "solo leer pesos"), (3, "pesos + GEMV"),
+                 (4, "+ compuertas y promedio"), (5, "+ SiLU"),
+                 (0, "+ Hadamard 256 (entero)"))
+    print()
+    for nivel, nombre in niveles53:
+        k = Kernel("sk53_hc_norma_down_i8.cu", "sk53_hc_norma_down_i8",
+                   defs=[f"-DABL53={nivel}"] if nivel else [], warps=8)
+        k.cargar()
+
+        def f(p, k=k):
+            k.lanzar((26, HC), [h, ho, xn, y, iny, p["w"], p["qd"], sg_d, pp, HS, 272,
+                                paso, h8.COL_PASO, 260, EPS, filas])
+
+        frio = _us([lambda p=p: f(p) for p in pesos])
+        tibio = _us([lambda: f(pesos[0])] * NU)
+        print(f"ablacion SK-53 {nivel} {nombre}: frio {frio:.2f} us tibio {tibio:.2f} us")
+    for nivel, nombre in niveles54:
+        k = Kernel("sk54_hc_compuerta_i8.cu", "sk54_hc_compuerta_i8",
+                   defs=[f"-DABL54={nivel}"] if nivel else [], warps=4)
+        k.cargar()
+
+        def f(p, k=k):
+            k.lanzar((HS // 8, 1), [pp, p["sd"], p["qu"], p["su"], sg_u, xn, ent, zi,
+                                    paso, h8.COL_PASO, HC, 260, filas])
+
+        frio = _us([lambda p=p: f(p) for p in pesos])
+        tibio = _us([lambda: f(pesos[0])] * NU)
+        print(f"ablacion SK-54 {nivel} {nombre}: frio {frio:.2f} us tibio {tibio:.2f} us")

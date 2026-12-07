@@ -68,6 +68,13 @@ __device__ __forceinline__ float rsq_det(float x) {
 
 #define NC 10
 
+// Ablaciones de medida (solo test_sk53.py::test_ablaciones, nunca en el kernel servido, que se
+// compila sin -DABL53): 1 = vacio (misma grilla), 2 = solo leer los pesos, 3 = pesos + GEMV sobre
+// h sin norma ni rotacion, 4 = + norma (sin Hadamard). 0 = el kernel entero.
+#ifndef ABL53
+#define ABL53 0
+#endif
+
 // h: residuo [T, 8192]; ho, xn: [T, 8192]; y: salida pendiente, 2048 por fila con paso sy; iny: 4
 // logits por fila con paso si (sy = si = 0 con una fila de ceros si no hay nada pendiente); w: peso
 // de la norma [8192]; qd: pesos int8 [>= C, 8192]; sg: signos int8 [8192]; p: parciales fp32,
@@ -87,6 +94,9 @@ sk53_hc_norma_down_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __rest
     const unsigned c0 = threadIdx.x * 8;
     const unsigned s = blockIdx.y;
     const unsigned col0 = blockIdx.x * NC;
+#if ABL53 == 1
+    return;
+#endif
 
     // 1. pesos del hilo: columna col0 + q, k = s * 2048 + c0 .. + 7; y los signos
     uint2 uq[NC];
@@ -99,10 +109,26 @@ sk53_hc_norma_down_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __rest
     const int8_t* hsg = reinterpret_cast<const int8_t*>(&usg);
     const uint4 uw = *reinterpret_cast<const uint4*>(w + s * 2048 + c0);
     const __nv_bfloat16* hw = reinterpret_cast<const __nv_bfloat16*>(&uw);
+#if ABL53 == 2
+    unsigned acc2 = usg.x ^ usg.y ^ uw.x;
+#pragma unroll
+    for (int q = 0; q < NC; ++q) acc2 ^= uq[q].x ^ uq[q].y;
+    if (acc2 == 0x9e3779b9u && T < 0) p[threadIdx.x] = (float)acc2;
+    return;
+#endif
 
 #pragma unroll 1
     for (unsigned t = 0; t < (unsigned)T; ++t) {
         const size_t fila = (size_t)t * 8192 + s * 2048 + c0;
+#if ABL53 == 3
+        float u[8];
+        {
+            const uint4 uh = *reinterpret_cast<const uint4*>(h + fila);
+            const __nv_bfloat16* hh = reinterpret_cast<const __nv_bfloat16*>(&uh);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) u[j] = __bfloat162float(hh[j]);
+        }
+#else
         // 2. norma del stream s, como SK-52bf
         const uint4 uy = *reinterpret_cast<const uint4*>(y + (size_t)t * (unsigned)sy + c0);
         const __nv_bfloat16* hy = reinterpret_cast<const __nv_bfloat16*>(&uy);
@@ -140,6 +166,7 @@ sk53_hc_norma_down_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __rest
             u[j] = hsg[j] < 0 ? -x : x;
         }
         if (blockIdx.x == 0) *reinterpret_cast<uint4*>(xn + fila) = ux;
+#if ABL53 != 4
 
         // 3. Hadamard 2048 (sin normalizar): distancias 1, 2, 4 en registros
 #pragma unroll
@@ -181,6 +208,8 @@ sk53_hc_norma_down_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __rest
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < 8; ++j) u[j] = buf[c0 + j];
+#endif
+#endif
 
         // 4. GEMV de las columnas del bloque
         float dq[NC];

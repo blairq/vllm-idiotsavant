@@ -51,6 +51,14 @@ __device__ __forceinline__ float rec_det(float d) {
 #define INV2048 0.02209708691207961f   // 2^-5.5 redondeado a fp32
 #define FMAX 16                        // filas de token por bloque (las del epilogo)
 
+// Ablaciones de medida (solo test_sk53.py::test_ablaciones, nunca en el kernel servido, que se
+// compila sin -DABL54): 1 = vacio (misma grilla), 2 = solo leer los pesos, 3 = pesos + GEMV sobre
+// la suma de los parciales (sin SiLU ni Hadamard) y la entrada = el logit, 4 = 3 + compuertas y
+// promedio, 5 = 4 + SiLU (sin Hadamard). 0 = el kernel entero.
+#ifndef ABL54
+#define ABL54 0
+#endif
+
 // z de la columna k de la fila t: los 4 parciales en orden fijo, escala de la fila y 2^-5.5
 __device__ __forceinline__ float z_de(const float* __restrict__ p, unsigned t, int sp, int cp,
                                       unsigned k, float sdk) {
@@ -72,6 +80,9 @@ sk54_hc_compuerta_i8(const float* __restrict__ p, const float* __restrict__ sd,
     __shared__ float lg[FMAX][4][8];
     const unsigned th = threadIdx.x, s = th >> 5, lane = th & 31;
     const unsigned c0 = blockIdx.x * 8;
+#if ABL54 == 1
+    return;
+#endif
 
     // 1. cargas
     uint2 uq[8];
@@ -94,6 +105,14 @@ sk54_hc_compuerta_i8(const float* __restrict__ p, const float* __restrict__ sd,
             x[q] = __bfloat162float(xn[(size_t)te * 8192 + q * 2048 + c0 + je]);
     }
 
+#if ABL54 == 2
+    unsigned acc2 = usg.x ^ __float_as_uint(esu[0]) ^ __float_as_uint(esd[0]);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc2 ^= uq[j].x ^ uq[j].y;
+    if (acc2 == 0x9e3779b9u && T < 0) ent[th] = __float2bfloat16_rn((float)acc2);
+    return;
+#endif
+
 #pragma unroll 1
     for (unsigned t = 0; t < (unsigned)T; ++t) {
         // 2. z, SiLU, signos y Hadamard 256
@@ -101,9 +120,14 @@ sk54_hc_compuerta_i8(const float* __restrict__ p, const float* __restrict__ sd,
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const float v = __fmul_rn(z_de(p, t, sp, cp, lane * 8 + i, esd[i]), 0.25f);
+#if ABL54 == 3 || ABL54 == 4
+            const float a = v;
+#else
             const float a = __fmul_rn(v, rec_det(__fadd_rn(1.f, exp_det(-v))));
+#endif
             b[i] = hsg[i] < 0 ? -a : a;
         }
+#if ABL54 == 0
 #pragma unroll
         for (int d = 1; d < 8; d <<= 1)
 #pragma unroll
@@ -122,6 +146,7 @@ sk54_hc_compuerta_i8(const float* __restrict__ p, const float* __restrict__ sd,
             }
 #pragma unroll
         for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(b[i], 0.0625f);
+#endif
 
         // 3. GEMV del stream s: el lane j se queda con el logit del canal c0 + j
         float gs = 0.f;
@@ -141,6 +166,11 @@ sk54_hc_compuerta_i8(const float* __restrict__ p, const float* __restrict__ sd,
                 __float2bfloat16_rn(z_de(p, t, sp, cp, 256 + lane, sd[256 + lane]));
     }
     __syncthreads();
+#if ABL54 == 3
+    if (te < (unsigned)T)
+        ent[(size_t)te * 2048 + c0 + je] = __float2bfloat16_rn(lg[te][0][je] * x[0]);
+    return;
+#endif
 
     // 4. compuertas: (fila, stream, canal) = q / 32, (q / 8) % 4, q % 8
 #pragma unroll
