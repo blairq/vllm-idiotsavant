@@ -751,3 +751,41 @@ def test_cada_capa_se_libera_al_terminar_su_paso(tmp_path, monkeypatch):
         assert vivas and [w() for w in vivas if w() is not None] == []
     finally:
         gc.enable()
+
+
+def test_referencia_con_panel_anota_el_resultado(chico, tmp_path, monkeypatch):
+    """Con --panel la corrida deja sus filas de resultado: todo (y KL con --ref),
+    la salida con su forma y ninguna MAL (antes quedaban solo las de preparando)."""
+    import panel_q4
+
+    filas = []
+
+    class Panel:
+        def __init__(self, *a):
+            pass
+
+        def anotar(self, t):
+            filas.append(t)
+
+        def etapa(self, *a):
+            pass
+
+        def cerrar(self):
+            pass
+
+    monkeypatch.setattr(panel_q4, "Panel", Panel)
+    monkeypatch.setattr("candado_gpu.tomar_en_panel", lambda *a: None, raising=False)
+    salida = tmp_path / "r.npz"
+    base = ["referencia.py", "--modelo", str(chico.mod.dir), "--dispositivo", "cpu",
+            "--ventanas", str(VENTANAS), "--dtype", "fp32", "--micro", str(MICRO),
+            "--k", "10"]
+    monkeypatch.setattr(sys, "argv", base + ["--trabajo", str(tmp_path / "a"),
+                                             "--salida", str(salida)])
+    referencia.main()
+    monkeypatch.setattr(sys, "argv", base + ["--trabajo", str(tmp_path / "b"),
+                                             "--ref", str(salida), "--panel"])
+    referencia.main()
+    res = [f for f in filas if f.startswith(("ok ", "MAL"))]
+    assert not [f for f in res if f.startswith("MAL")], res
+    assert any(f.startswith("ok  todo") and "KL(ref||esta)" in f for f in res), res
+    assert any(f"top-10 ({N}, {L - 1}, 10)" in f for f in res), res

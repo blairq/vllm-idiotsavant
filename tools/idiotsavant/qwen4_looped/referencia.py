@@ -942,8 +942,11 @@ def ventanas(a) -> tuple[np.ndarray, np.ndarray | None]:
     return ids.astype(np.int64), resp
 
 
-def informar(c: Corrida, a, resp) -> dict:
-    """Parte final comun a referencia.py y loop.py: .npz, resumen y KL contra --ref."""
+def informar(c: Corrida, a, resp, anotar=None) -> dict:
+    """Parte final comun a referencia.py y loop.py: .npz, resumen y KL contra --ref.
+    Con ``anotar`` (el del panel) tambien las filas de resultado: una por mascara (ok
+    si cuenta todas sus posiciones y los numeros son finitos), la salida y el pico de
+    la placa."""
     r = c.final(a.k)
     todo = np.ones((c.N, c.L - 1), bool)
     mascaras = {"todo": todo}
@@ -971,7 +974,12 @@ def informar(c: Corrida, a, resp) -> dict:
                 f"  KL(ref||esta) {r['kl'][m].mean():.5f}  top-1 acuerdo {acuerdo:.4f}"
             )
         print(linea, flush=True)
-    if EMPATES["eligen"]:
+        if anotar is not None:
+            esperadas = c.N * (c.L - 1) if nombre == "todo" else int(m.sum())
+            finito = bool(np.isfinite(r["lp_real"][m]).all()) and (
+                not a.ref or bool(np.isfinite(r["kl"][m]).all()))
+            bien = x["posiciones"] == esperadas and finito
+            anotar(f"{'ok ' if bien else 'MAL'} {linea}")
         e = EMPATES
         print(
             f"indexador: {e['eligen']} de {e['consultas']} consultas eligen entre mas "
@@ -984,6 +992,14 @@ def informar(c: Corrida, a, resp) -> dict:
         print(f"greedy desde {a.greedy}: {int(igual.sum())}/{igual.size} iguales")
     if a.salida:
         np.savez(a.salida, **r)
+    if anotar is not None:
+        forma = tuple(r["top_ids"].shape)
+        bien = forma == (c.N, c.L - 1, a.k)
+        anotar(f"{'ok ' if bien else 'MAL'} salida {a.salida or '(sin --salida)'}: "
+               f"top-{a.k} {forma}")
+        pico = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0
+        if pico:
+            anotar(f"ok  pico de la placa {pico / 2**30:.2f} GiB")
     return r
 
 
@@ -1060,7 +1076,7 @@ def _main(a, panel, cuda: bool, nombre: str) -> None:
     if a.capas:
         print("capas recortadas (prueba): sin lm_head")
         return
-    informar(c, a, resp)
+    informar(c, a, resp, None if panel is None else panel.anotar)
 
 
 if __name__ == "__main__":
