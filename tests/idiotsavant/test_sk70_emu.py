@@ -123,6 +123,36 @@ def test_64_pasos_el_error_no_crece():
     assert peor < COTAS["y_64_pasos"] and es < COTAS["estado_64_pasos"]
 
 
+def test_quien_se_aleja_triton_o_sk70():
+    """Los datos de test_sk70.py::test_contra_la_cadena_triton (semilla 11, 32 pasos):
+    la emulacion de SK-70 y la cuenta de Triton (productos de la conv en bf16, el resto
+    como el oraculo) contra el oraculo fp64. En la placa, SK-70 contra Triton dio y
+    7.16e-03 y estado 4.05e-03 (2026-12-07); aca se ve de quien es esa distancia."""
+    rng = np.random.default_rng(11)
+    par, est = parametros(rng), estado(rng)
+    exacto = {k: v.copy() for k, v in est.items()}
+    triton = {k: v.copy() for k, v in est.items()}
+    sidx = np.array([3], np.int32)
+    peor = {"emu": 0.0, "triton": 0.0, "emu_triton": 0.0}
+    for _ in range(32):
+        x = fila(rng, 1)
+        y = E.bf(paso_emu(par, est, x, sidx))
+        yo = paso_oraculo(par, exacto, x, sidx)
+        yt = E.oraculo(x, x[:, 6144:], par["cw"], triton["cs"], triton["st"], sidx,
+                       par["a_log"], par["dtb"], par["nw"], productos_bf16=True)
+        yt = E.bf(E.a_bf(yt.astype(np.float32)))  # Triton deja la salida en bf16
+        peor["emu"] = max(peor["emu"], rel(y, yo))
+        peor["triton"] = max(peor["triton"], rel(yt, yo))
+        peor["emu_triton"] = max(peor["emu_triton"], rel(y, yt))
+    es = {"emu": rel(est["st"][3], exacto["st"][3]),
+          "triton": rel(triton["st"][3], exacto["st"][3]),
+          "emu_triton": rel(est["st"][3], triton["st"][3])}
+    for k in peor:
+        print(f"32 pasos, {k}: y peor {peor[k]:.2e}, estado {es[k]:.2e}")
+    assert peor["emu"] < COTAS["y_64_pasos"] and es["emu"] < COTAS["estado_64_pasos"]
+    assert es["triton"] > 100 * es["emu"]  # la distancia es de Triton
+
+
 def test_relleno_sale_en_cero_y_no_toca_estado():
     rng = np.random.default_rng(3)
     par, est = parametros(rng), estado(rng)

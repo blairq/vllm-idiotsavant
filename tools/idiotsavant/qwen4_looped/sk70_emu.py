@@ -121,10 +121,12 @@ def gdn_decode1(qkvz, ba, cw, cs, st, sidx, nega, dtb, nw):
     return y
 
 
-def oraculo(qkvz, ba, cw, cs, st, sidx, a_log, dtb, nw):
+def oraculo(qkvz, ba, cw, cs, st, sidx, a_log, dtb, nw, productos_bf16=False):
     """La cuenta de la cadena de hoy en fp64, con los redondeos a bf16 que hay entre los
     tres kernels Triton (salida de la conv, o, salida). Mismas formas; st se
-    actualiza."""
+    actualiza. ``productos_bf16``: ademas, como _causal_conv1d_update_kernel
+    (``acc += matrix_x * matrix_w`` con los dos en bf16), cada producto de la conv
+    redondeado a bf16 y sumado en fp32 en orden: la cuenta de Triton."""
     n_tok = qkvz.shape[0]
     y = np.zeros((n_tok, NV, VD), np.float64)
     def f(u):
@@ -138,7 +140,14 @@ def oraculo(qkvz, ba, cw, cs, st, sidx, a_log, dtb, nw):
             continue
         fila = qkvz[n]
         ventana = np.concatenate([f(cs[blq]), f(fila[:DIM])[:, None]], 1)  # [4096, 4]
-        acc = (ventana * f(cw)).sum(1)
+        if productos_bf16:
+            p4 = a_bf((ventana * f(cw)).astype(np.float32))
+            acc = np.zeros(DIM, np.float32)
+            for j in range(4):
+                acc = (acc + bf(p4[:, j])).astype(np.float32)
+            acc = acc.astype(np.float64)
+        else:
+            acc = (ventana * f(cw)).sum(1)
         xc = r_bf(acc / (1.0 + np.exp(-acc)))
         cs[blq] = np.concatenate([cs[blq][:, 1:], fila[:DIM, None]], 1)
         for hv in range(NV):

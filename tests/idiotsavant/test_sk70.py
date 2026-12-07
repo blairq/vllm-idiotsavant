@@ -35,7 +35,12 @@ E = base.E
 DEV = "cuda"
 NB = base.NB
 SQ = base.SQ
-COTAS = {"y": 1e-2, "estado": 1e-4}  # sin medir todavia: se anota lo medido
+# Contra Triton, 32 pasos (semilla 11). Medido en la placa el 2026-12-07: y 7.16e-03,
+# estado 4.05e-03; la misma distancia sale en CPU entre la cuenta de Triton (productos
+# de la conv redondeados a bf16) y la emulacion de SK-70, y contra el oraculo fp64 la
+# emulacion da y 1.84e-03 y estado 1.05e-07 mientras Triton da 7.14e-03 y 4.05e-03
+# (test_sk70_emu.py::test_quien_se_aleja_triton_o_sk70): la distancia es de Triton.
+COTAS = {"y": 1e-2, "estado": 6e-3}
 
 
 def _t(x, dtype=None):
