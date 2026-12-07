@@ -14,8 +14,9 @@ en el orden en que corren los submodulos: la primera que difiere en >= corte con
         --trabajo datos/t/largo_capa --largos 2048 4096 --corte 1024
 
 En CPU usa los caminos torch de transformers (sin fla ni causal_conv1d); en cuda:0
-los que elija transformers en la placa (los de la simulacion). Va por el candado de
-la placa solo si --dispositivo es cuda.
+los que elija transformers en la placa (los de la simulacion). Con --dispositivo cuda
+toma el candado de la placa (si esta ocupado, sale) y va con --fondo --exigir-limpio;
+la tabla queda en --salida (y la salida del proceso en datos/t/sim/avance_largo_capa).
 """
 
 import pathlib
@@ -119,7 +120,22 @@ def main() -> None:
     ap.add_argument("--capas", type=int, default=1)
     ap.add_argument("--largos", type=int, nargs=2, default=[2048, 4096])
     ap.add_argument("--corte", type=int, default=1024)
+    ap.add_argument("--salida", default="", help="la tabla, ademas de stdout")
+    ap.add_argument("--fondo", action="store_true", help="en segundo plano")
+    ap.add_argument("--exigir-limpio", action="store_true")
     a = ap.parse_args()
+    if a.dispositivo.startswith("cuda"):
+        import candado_gpu
+        import panel_q4
+        import simular_w4a8 as sim
+
+        if a.fondo:
+            candado_gpu.antes_del_fondo()
+            panel_q4.al_fondo(sim.RAIZ / "datos" / "t" / "sim"
+                              / "avance_largo_capa.log")
+        sim.revisar_codigo(None, a.exigir_limpio)
+        candado_gpu.tomar("largo_capa_q4")
+        sim.fijar_placa(a.dispositivo)
     corto, largo = sorted(a.largos)
     ids = np.load(a.ventanas)[a.ventana : a.ventana + 1].astype(np.int64)
     modelo = referencia.modelo_de(a)
@@ -129,18 +145,22 @@ def main() -> None:
         g.L = L
         dir_ = pathlib.Path(a.trabajo) / f"L{L}"
         referencia.Corrida(modelo, ids[:, :L], dir_, pasos, [g]).correr()
-    print(f"ventana {a.ventana}, primeros {corto} vs {largo} tokens, corte {a.corte}, "
-          f"{a.dispositivo} {a.dtype}")
-    print("tensor\trel_<corte\trel_>=corte\tmax_<corte\tmax_>=corte\t"
-          "iguales_<corte\tiguales_>=corte\tprimera_pos")
+    lineas = [f"# ventana {a.ventana}, primeros {corto} vs {largo} tokens, corte "
+              f"{a.corte}, {a.dispositivo} {a.dtype}",
+              "tensor\trel_<corte\trel_>=corte\tmax_<corte\tmax_>=corte\t"
+              "iguales_<corte\tiguales_>=corte\tprimera_pos"]
     for k in g.orden:
         f = g.filas.get(k)
         if f is None:
-            print(f"{k}\t(sin par)")
+            lineas.append(f"{k}\t(sin par)")
             continue
-        print(f"{k}\t{f['antes']:.3e}\t{f['despues']:.3e}\t{f['antes_max']:.3e}\t"
-              f"{f['despues_max']:.3e}\t{f['antes_igual']:.4f}\t"
-              f"{f['despues_igual']:.4f}\t{f['primera_pos']}")
+        lineas.append(
+            f"{k}\t{f['antes']:.3e}\t{f['despues']:.3e}\t{f['antes_max']:.3e}\t"
+            f"{f['despues_max']:.3e}\t{f['antes_igual']:.4f}\t"
+            f"{f['despues_igual']:.4f}\t{f['primera_pos']}")
+    print("\n".join(lineas), flush=True)
+    if a.salida:
+        pathlib.Path(a.salida).write_text("\n".join(lineas) + "\n")
 
 
 if __name__ == "__main__":
