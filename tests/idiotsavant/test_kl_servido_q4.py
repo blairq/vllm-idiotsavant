@@ -1,0 +1,198 @@
+"""Puntaje de ``pruebas_q4.py --kl`` (``kl_servido_q4.py``), en CPU, sin servidor.
+
+    .venv/bin/python -m pytest -q --confcutdir=tests/idiotsavant -p no:cacheprovider \\
+        tests/idiotsavant/test_kl_servido_q4.py
+"""
+
+import pathlib
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"
+                       / "idiotsavant" / "qwen4_looped"))
+import kl_servido_q4 as ks  # noqa: E402
+
+DATOS = pathlib.Path(__file__).resolve().parents[3] / "datos"
+REF, SIM = DATOS / "t" / "ref_ed.npz", DATOS / "t" / "sim" / "hc_fp_bf16.npz"
+EVAL = DATOS / "calib.eval.npy"
+
+
+def _lsm(x):
+    x = x - x.max(-1, keepdims=True)
+    return x - np.log(np.exp(x).sum(-1, keepdims=True))
+
+
+def _respuesta(lp_pos, ventana, k):
+    """Lo que devuelve vLLM en prompt_logprobs: None en 0; en p+1 el top-k (rango) y
+    el token real aunque este fuera."""
+    plp = [None]
+    for p, fila in enumerate(lp_pos):
+        orden = np.argsort(-fila)
+        d = {str(int(t)): {"logprob": float(fila[t]), "rank": r + 1}
+             for r, t in enumerate(orden[:k])}
+        real = int(ventana[p + 1])
+        d.setdefault(str(real), {"logprob": float(fila[real]),
+                                 "rank": int(np.where(orden == real)[0][0]) + 1})
+        plp.append(d)
+    return plp
+
+
+def _top(lp, k):
+    ids = np.argsort(-lp, -1)[:, :k]
+    return ids.astype(np.int32), np.take_along_axis(lp, ids, -1)
+
+
+@pytest.fixture
+def caso():
+    rng = np.random.default_rng(0)
+    L, V = 40, 64
+    ventana = rng.integers(0, V, L)
+    ref = _lsm(rng.normal(0, 2, (L - 1, V)))
+    srv = _lsm(ref + rng.normal(0, 0.5, (L - 1, V)))
+    return ventana, ref, srv
+
+
+def test_de_respuesta_ordena_el_top_k_y_saca_real_y_piso(caso):
+    ventana, _, srv = caso
+    a = ks.de_respuesta(_respuesta(srv, ventana, 5), ventana, 5)
+    ids, lp = _top(srv, 5)
+    assert (a["top_ids"] == ids).all() and np.allclose(a["top_lp"], lp, atol=1e-6)
+    assert np.allclose(a["lp_real"], srv[np.arange(len(srv)), ventana[1:]], atol=1e-6)
+    assert np.allclose(a["piso"], lp[:, -1])
+    plp = _respuesta(srv, ventana, 5)
+    plp[7] = None
+    with pytest.raises(ValueError, match="posicion 6 sin logprobs"):
+        ks.de_respuesta(plp, ventana, 5)
+    plp = _respuesta(srv, ventana, 5)
+    plp[3].pop(str(int(ventana[3])))
+    with pytest.raises(ValueError, match="falta el token real"):
+        ks.de_respuesta(plp, ventana, 5)
+
+
+def test_con_cobertura_completa_da_la_kl_de_referencia_py(caso):
+    """Si el servidor devolvio todos los ids del top-K de la referencia, la KL
+    recortada es la de kl_topk con el vocabulario entero; si falta alguno, da de menos
+    y la cobertura lo dice."""
+    import torch
+    from referencia import kl_topk
+
+    ventana, ref, srv = caso
+    ri, rl = _top(ref, 4)
+    exacta = kl_topk(ri, rl.astype(np.float16), torch.from_numpy(srv).float()).numpy()
+    ancho = ks.de_respuesta(_respuesta(srv, ventana, 64), ventana, 64)
+    kl, cob = ks.kl_recortada(ri, rl.astype(np.float16), ancho, ventana[1:])
+    assert np.allclose(kl, exacta, atol=1e-5) and np.allclose(cob, 1)
+    angosto = ks.de_respuesta(_respuesta(srv, ventana, 2), ventana, 2)
+    kl2, cob2 = ks.kl_recortada(ri, rl.astype(np.float16), angosto, ventana[1:])
+    assert (kl2 <= exacta + 1e-5).all() and (cob2 < 1).any() and kl2.mean() < kl.mean()
+
+
+def test_tramos_cuentan_las_posiciones_y_el_top1():
+    W, L1 = 2, 4095
+    servido = {"top_ids": np.zeros((W, L1, 3), np.int32),
+               "top_lp": np.full((W, L1, 3), -1.0, np.float32),
+               "lp_real": np.full((W, L1), -1.0, np.float32),
+               "piso": np.full((W, L1), -1.0, np.float32)}
+    contra = {"top_ids": np.zeros((W, L1, 3), np.int32),
+              "top_lp": np.full((W, L1, 3), -1.0, np.float16),
+              "lp_real": np.full((W, L1), -2.0, np.float32)}
+    contra["top_ids"][:, 2048:, 0] = 1
+    ventanas = np.zeros((W, L1 + 1), np.int64)
+    filas = {f["tramo"]: f for f in ks.puntuar(servido, contra, ventanas, W)}
+    assert [f["tramo"] for f in ks.por_tramo({"x": np.zeros((1, L1))})] == [
+        "0-64", "64-512", "512-1024", "1024-2048", "2048-4095", "448-512", "512-576",
+        "1984-2048", "2048-2112"]
+    assert filas["2048-4095"]["posiciones"] == W * 2047
+    assert filas["1984-2048"]["top1"] == 1 and filas["2048-2112"]["top1"] == 0
+    assert filas["0-64"]["nll_servido"] == 1 and filas["0-64"]["nll_contra"] == 2
+
+
+@pytest.mark.skipif(not (REF.exists() and SIM.exists() and EVAL.exists()),
+                    reason="sin datos/t/ref_ed.npz, el simulador o calib.eval.npy")
+def test_en_los_arreglos_guardados_el_camino_del_servidor_da_lo_del_estimador():
+    """Una ventana del simulador hecha respuesta de vLLM (su top-20 y el real) y
+    puntuada contra ref_ed da lo mismo que el sesgo del estimador, y queda por debajo
+    de la KL exacta que guardo el simulador."""
+    ref, sim = np.load(REF), np.load(SIM)
+    ev = np.load(EVAL).astype(np.int64)
+    ventana = ev[0]
+    lp = np.full((ventana.size - 1, int(sim["top_ids"].max()) + 2), -60.0, np.float32)
+    filas = np.arange(ventana.size - 1)
+    lp[filas, ventana[1:]] = sim["lp_real"][0]
+    lp[filas[:, None], sim["top_ids"][0]] = sim["top_lp"][0].astype(np.float32)
+    servido = ks.de_respuesta(_respuesta(lp, ventana, 20), ventana, 20)
+    iguales = np.sort(servido["top_ids"], -1) == np.sort(sim["top_ids"][0], -1)
+    assert iguales.all(-1).mean() > 0.99
+    pila = {k: v[None] for k, v in servido.items()}
+    res = {f["tramo"]: f for f in ks.puntuar(pila, ref, ev, 1)}
+    sesgo = {f["tramo"]: f for f in ks.sesgo_del_estimador(ref, sim, ev, 1)}
+    for tramo, f in res.items():
+        assert f["kl"] == pytest.approx(sesgo[tramo]["kl_recortada"], rel=2e-3)
+        assert f["kl"] <= sesgo[tramo]["kl_exacta"] + 1e-6
+        assert f["cobertura"] > 0.9
+
+
+class _Panel:
+    def __init__(self):
+        self.filas, self.prueba = [], ""
+
+    def anotar(self, t):
+        self.filas.append(t)
+
+    def etapa(self, *a):
+        pass
+
+    def cerrar(self):
+        self.filas.append("cerrado")
+
+
+@pytest.mark.skipif(not (REF.exists() and SIM.exists() and EVAL.exists()),
+                    reason="sin datos/t/ref_ed.npz, el simulador o calib.eval.npy")
+def test_modo_kl_de_pruebas_q4_con_un_servidor_falso(tmp_path):
+    """preparar_kl + bateria_kl con un servidor que contesta lo del simulador: filas
+    ok (eco, posiciones, cobertura), el TSV y el .npz; un eco distinto corta."""
+    import argparse
+
+    import pruebas_q4 as pq
+
+    sim = np.load(SIM)
+    ev = np.load(EVAL).astype(np.int64)
+
+    class Falso:
+        def __init__(self, panel, romper=False):
+            self.panel, self.romper = panel, romper
+
+        def _post(self, ruta, cuerpo, timeout):
+            ids = cuerpo["prompt"]
+            w = next(i for i in range(len(ev)) if (ev[i] == ids).all())
+            lp = np.full((len(ids) - 1, int(sim["top_ids"].max()) + 2), -60.0,
+                         np.float32)
+            filas = np.arange(len(ids) - 1)
+            lp[filas, ev[w, 1:]] = sim["lp_real"][w]
+            lp[filas[:, None], sim["top_ids"][w]] = sim["top_lp"][w].astype(
+                np.float32)
+            eco = list(ids)
+            if self.romper:
+                eco[5] += 1
+            return {"choices": [{"prompt_token_ids": eco, "prompt_logprobs":
+                                 _respuesta(lp, ev[w], cuerpo["prompt_logprobs"])}]}
+
+    a = argparse.Namespace(kl_ref=str(REF), kl_eval=str(EVAL), kl_ventanas=1, kl_k=20,
+                           sim=[str(SIM)], segundos_kl=600)
+    panel = _Panel()
+    kd = pq.preparar_kl(a, tmp_path, panel)
+    assert panel.filas[0].startswith("kl entradas ok  1 de 16 ventanas de 4096")
+    assert sum("kl estimador hc_fp_bf16" in f for f in panel.filas) == 9
+    fila = {"fecha": "f", "modo": "base", "commit": "c", "sucio": 0}
+    pq.bateria_kl(Falso(panel), a, kd, fila, tmp_path, "base")
+    ventana = [f for f in panel.filas if f.startswith("kl ventana")]
+    assert ventana[0].startswith("kl ventana 1/1 ok  eco 4096/4096 ids iguales, 4095 ")
+    puntos = [f for f in panel.filas if f.startswith(("kl ref", "kl hc_fp_bf16"))]
+    assert len(puntos) == 18 and all(" ok  " in f for f in puntos)
+    tsv = (tmp_path / "t" / "kl_servido.tsv").read_text().splitlines()
+    assert len(tsv) == 19 and tsv[0].split("\t") == pq.COLUMNAS_KL
+    assert (tmp_path / "t" / "kl" / "servido_base.npz").exists()
+    with pytest.raises(SystemExit, match="eco distinto"):
+        pq.bateria_kl(Falso(_Panel(), romper=True), a, kd, fila, tmp_path, "base")

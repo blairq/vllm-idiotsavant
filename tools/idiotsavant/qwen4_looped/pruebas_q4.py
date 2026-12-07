@@ -24,6 +24,19 @@ Un pedido por vez:
    despues el medido: pp sobre el prompt entero y tg de ``TOKENS_LARGO`` tokens. Tope
    propio, ``--segundos-largo`` (60 s), despues del de la bateria.
 
+Con ``--kl`` (solo ``base``, con o sin llaves) corre otra bateria en vez de 1 a 5: las
+primeras ``--kl-ventanas`` (4) ventanas de ``datos/calib.eval.npy`` (4.096 tokens) van
+como prompt de ids con ``prompt_logprobs`` = ``--kl-k`` (20) y ``max_tokens`` 1: el
+servidor devuelve el top-20 de cada posicion (prefill en trozos de 2048) y los ids del
+prompt (``prompt_token_ids``), que tienen que ser los de la ventana. Puntaje en
+``kl_servido_q4.py``: KL(ref || servido) con ``referencia.kl_topk`` contra
+``datos/t/ref_ed.npz``, top-1 igual, cobertura y NLL por tramo de posicion (0-64,
+64-512, 512-1024, 1024-2048, 2048-4095 y 64 posiciones a cada lado de 512 y de 2048), y
+lo mismo contra cada ``--sim`` (un .npz del simulador). Antes de levantar valida las
+entradas y mide en los ``--sim`` el sesgo del estimador (la KL recortada al top-20
+contra la exacta que guardaron). Filas en ``datos/t/kl_servido.tsv``; el top-20 servido
+en ``datos/t/kl/servido_CONFIG.npz``. Registros con ``+kl`` al final de CONFIG.
+
 Levanta el servidor (``servir_q4.sh MODO``) y espera ``/health`` hasta ``--carga``
 (5 min): si vLLM muere o se cuelga, corta y muestra el registro. Recien con el
 servidor arriba corre el reloj de ``--segundos`` (30 s) para los puntos 1 a 4; lo que
@@ -798,6 +811,128 @@ def revisar_ar_moe_i8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
         raise SystemExit(f"VLLM_Q4_AR_MOE_I8=1 no llego entero al modelo: ver {log}")
 
 
+COLUMNAS_KL = ["fecha", "modo", "contra", "tramo", "posiciones", "kl", "top1",
+               "cobertura", "nll_servido", "nll_contra", "kl_ref_contra_exacta",
+               "ventanas", "k", "commit", "sucio"]
+COBERTURA_MINIMA = 0.9
+
+
+def _sim(datos: pathlib.Path, nombre: str) -> pathlib.Path:
+    ruta = pathlib.Path(nombre)
+    if ruta.parent == pathlib.Path("."):
+        ruta = datos / "t" / "sim" / ruta
+    return ruta if ruta.suffix == ".npz" else ruta.with_suffix(".npz")
+
+
+def preparar_kl(a, datos: pathlib.Path, panel: Panel) -> dict:
+    """Entradas de ``--kl`` validadas antes de levantar: las ventanas son las de la
+    referencia (top-1 = token real como en B5, ~0,6), las formas coinciden, y el sesgo
+    del estimador recortado en cada ``--sim``. Corta con SystemExit si algo no da."""
+    import kl_servido_q4 as ks
+    import numpy as np
+
+    panel.etapa("preparando la KL", 300)
+    ref_ruta = pathlib.Path(a.kl_ref or datos / "t" / "ref_ed.npz")
+    ev_ruta = pathlib.Path(a.kl_eval or datos / "calib.eval.npy")
+    sims = [(_sim(datos, n).stem, _sim(datos, n)) for n in a.sim]
+    faltan = [str(r) for r in [ref_ruta, ev_ruta] + [r for _, r in sims]
+              if not r.exists()]
+    if faltan:
+        panel.anotar(f"kl entradas MAL faltan {faltan}")
+        panel.cerrar()
+        raise SystemExit(f"--kl: faltan {faltan}")
+    ref = dict(np.load(ref_ruta))
+    ev = np.load(ev_ruta).astype(np.int64)
+    W, (N, L) = a.kl_ventanas, ev.shape
+    forma = ref["top_ids"].shape
+    top1 = float((ref["top_ids"][:W, :, 0] == ev[:W, 1:]).mean()) if forma[:2] == (
+        N, L - 1) else 0.0
+    bien = forma[:2] == (N, L - 1) and 0 < W <= N and forma[2] >= a.kl_k and top1 > 0.4
+    panel.anotar(f"kl entradas {'ok ' if bien else 'MAL'} {W} de {N} ventanas de {L} "
+                 f"tokens, ref top-{forma[2]} {forma[:2]}, top-1 ref = token real "
+                 f"{top1:.3f} (B5: 0,596)")
+    if not bien:
+        panel.cerrar()
+        raise SystemExit("--kl: las ventanas no son las de la referencia")
+    contra = [("ref", ref, None)]
+    for nom, ruta in sims:
+        z = dict(np.load(ruta))
+        if z["top_ids"].shape[:2] != (N, L - 1):
+            panel.anotar(f"kl sim {nom} MAL forma {z['top_ids'].shape}")
+            panel.cerrar()
+            raise SystemExit(f"--kl: {ruta} no es de estas ventanas")
+        sesgo = ks.sesgo_del_estimador(ref, z, ev, W)
+        for r in sesgo:
+            panel.anotar(f"kl estimador {nom} {r['tramo']:>9s} KL(ref||sim) recortada "
+                         f"{r['kl_recortada']:.4f} exacta {r['kl_exacta']:.4f} "
+                         f"cobertura {r['cobertura']:.3f} ({r['posiciones']} pos)")
+        contra.append((nom, z, {r["tramo"]: r["kl_exacta"] for r in sesgo}))
+    return {"ventanas": ev, "W": W, "contra": contra}
+
+
+def bateria_kl(s: "Servidor", a, kd: dict, fila: dict, datos: pathlib.Path,
+               config: str) -> None:
+    """``--kl``: top-K servido de cada posicion de W ventanas y su puntaje por tramo."""
+    import kl_servido_q4 as ks
+    import numpy as np
+
+    p = s.panel
+    p.etapa("bateria kl", a.segundos_kl)
+    limite = time.perf_counter() + a.segundos_kl
+    ev, W, k = kd["ventanas"], kd["W"], a.kl_k
+    partes = []
+    for w in range(W):
+        ids = [int(x) for x in ev[w]]
+        p.prueba = f"kl: ventana {w + 1}/{W}, {len(ids)} tokens con prompt_logprobs {k}"
+        t0 = time.perf_counter()
+        r = s._post("/v1/completions", {
+            "model": "q4", "prompt": ids, "max_tokens": 1, "temperature": 0,
+            "prompt_logprobs": k, "return_token_ids": True,
+        }, max(1.0, limite - t0))
+        c = r["choices"][0]
+        eco = c.get("prompt_token_ids") or []
+        iguales = sum(int(x == y) for x, y in zip(eco, ids))
+        try:
+            arr, error = ks.de_respuesta(c.get("prompt_logprobs") or [], ids, k), ""
+        except ValueError as e:
+            arr, error = None, f": {e}"
+        bien = iguales == len(eco) == len(ids) and arr is not None
+        n = 0 if arr is None else len(arr["lp_real"])
+        p.anotar(f"kl ventana {w + 1}/{W} {'ok ' if bien else 'MAL'} eco {iguales}/"
+                 f"{len(ids)} ids iguales, {n} posiciones con top-{k} "
+                 f"({time.perf_counter() - t0:.1f} s){error}")
+        if not bien:
+            raise SystemExit(f"kl: ventana {w + 1} MAL{error or ': eco distinto'}")
+        partes.append(arr)
+    servido = {c: np.stack([x[c] for x in partes]) for c in partes[0]}
+    salida = datos / "t" / "kl" / f"servido_{config}.npz"
+    salida.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(salida, **servido, ventanas=ev[:W])
+    p.etapa("puntaje kl", 300)
+    for nom, z, exacta in kd["contra"]:
+        for r in ks.puntuar(servido, z, ev, W):
+            a_, b_ = map(int, r["tramo"].split("-"))
+            esperadas = W * (min(b_, ev.shape[1] - 1) - a_)
+            bien = r["posiciones"] == esperadas and r["cobertura"] >= COBERTURA_MINIMA
+            ex = "" if exacta is None else f"  KL(ref||{nom}) {exacta[r['tramo']]:.4f}"
+            p.anotar(f"kl {nom:10s} {r['tramo']:>9s} {'ok ' if bien else 'MAL'} "
+                     f"{r['posiciones']} pos  KL({nom}||servido) {r['kl']:.4f}  top-1 "
+                     f"igual {r['top1']:.3f}  cobertura {r['cobertura']:.3f}  NLL "
+                     f"servido {r['nll_servido']:.3f} {nom} {r['nll_contra']:.3f}{ex}")
+            llaves_q4.agregar_fila(datos / "t" / "kl_servido.tsv", COLUMNAS_KL, {
+                **fila, "contra": nom, "tramo": r["tramo"],
+                "posiciones": r["posiciones"], "kl": round(r["kl"], 5),
+                "top1": round(r["top1"], 4), "cobertura": round(r["cobertura"], 4),
+                "nll_servido": round(r["nll_servido"], 4),
+                "nll_contra": round(r["nll_contra"], 4),
+                "kl_ref_contra_exacta": "" if exacta is None else round(
+                    exacta[r["tramo"]], 5),
+                "ventanas": W, "k": k})
+    p.anotar(f"kl filas en {datos / 't' / 'kl_servido.tsv'}, top-{k} servido en "
+             f"{salida}")
+    p.prueba = "terminada"
+
+
 def kv_del_registro(log: pathlib.Path) -> tuple[int | None, int | None]:
     """(tokens de KV que reservo vLLM, tokens por bloque de atencion) del registro del
     servidor; None si no estan. Van a pruebas.tsv en toda corrida que levanta el
@@ -897,34 +1032,51 @@ def main() -> None:
     ap.add_argument("--segundos-largo", type=float, default=60,
                     help="tope de la velocidad con ~10k de prompt (s)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
+    ap.add_argument("--kl", action="store_true",
+                    help="bateria de KL contra la referencia (solo base): ver arriba")
+    ap.add_argument("--kl-ventanas", type=int, default=4)
+    ap.add_argument("--kl-k", type=int, default=20, help="prompt_logprobs pedidos")
+    ap.add_argument("--kl-ref", help="por defecto datos/t/ref_ed.npz")
+    ap.add_argument("--kl-eval", help="por defecto datos/calib.eval.npy")
+    ap.add_argument("--sim", nargs="*", default=[],
+                    help="salidas del simulador (.npz; sin ruta: datos/t/sim/NOMBRE)")
+    ap.add_argument("--segundos-kl", type=float, default=300,
+                    help="tope de la bateria de KL (s)")
     llaves_q4.agregar(ap)
     a = ap.parse_args()
+    if a.kl and a.modo != "base":
+        ap.error("--kl solo con base: prompt_logprobs sin especulacion")
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
     (datos / "t").mkdir(exist_ok=True)
     # Los registros llevan la configuracion entera (modo, llaves y tap): dos corridas
     # de la tanda con el mismo modo no se pisan.
     config = llaves_q4.configuracion(a)
+    nombre = config + ("+kl" if a.kl else "")
     if a.fondo:
         candado_gpu.antes_del_fondo()
-    al_fondo(datos / "t" / f"avance_{config}.log")
-    panel = Panel(config, datos / "t" / f"avance_{config}.log")
+    al_fondo(datos / "t" / f"avance_{nombre}.log")
+    panel = Panel(nombre, datos / "t" / f"avance_{nombre}.log")
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
-    candado_gpu.tomar_en_panel(panel, f"pruebas_q4 {config}")
+    candado_gpu.tomar_en_panel(panel, f"pruebas_q4 {nombre}")
     if not a.ya_arriba:
         candado_gpu.revisar_placas(panel)
-    panel.etapa("cargando el tokenizer", None)
-    from transformers import AutoTokenizer
+    if a.kl:
+        kl_datos = preparar_kl(a, datos, panel)
+    else:
+        panel.etapa("cargando el tokenizer", None)
+        from transformers import AutoTokenizer
 
-    tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
-    largos = prompt_largo(tk, "calentamiento"), prompt_largo(tk, "medida")
-    if min(map(len, largos)) < MINIMO_LARGO:
-        panel.anotar(f"prompt largo MAL {[len(x) for x in largos]} tokens, minimo "
-                     f"{MINIMO_LARGO}")
-        panel.cerrar()
-        raise SystemExit("el prompt largo salio corto: ver COPIAS_LARGO")
-    panel.anotar(f"prompt largo ok  {len(largos[1])} tokens (min {MINIMO_LARGO}), "
-                 f"calentamiento {len(largos[0])}")
+        tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial",
+                                           trust_remote_code=True)
+        largos = prompt_largo(tk, "calentamiento"), prompt_largo(tk, "medida")
+        if min(map(len, largos)) < MINIMO_LARGO:
+            panel.anotar(f"prompt largo MAL {[len(x) for x in largos]} tokens, minimo "
+                         f"{MINIMO_LARGO}")
+            panel.cerrar()
+            raise SystemExit("el prompt largo salio corto: ver COPIAS_LARGO")
+        panel.anotar(f"prompt largo ok  {len(largos[1])} tokens (min {MINIMO_LARGO}), "
+                     f"calentamiento {len(largos[0])}")
     s = Servidor(a.url, panel)
     proc = None
     fila = {"fecha": time.strftime("%F %T"), "modo": config,
@@ -935,7 +1087,7 @@ def main() -> None:
         borrador = borrador_con_tap(datos, a.tap_hc)
         os.environ["BORRADOR"] = str(borrador)
         panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc})")
-    log = datos / "t" / f"servidor_{config}.log"
+    log = datos / "t" / f"servidor_{nombre}.log"
     falla: BaseException | None = None
     try:
         if a.ya_arriba:
@@ -953,8 +1105,11 @@ def main() -> None:
             fila["bloque_atencion"] = "" if bloque_atencion is None else bloque_atencion
             if borrador is not None:
                 revisar_tap_hc(log, panel, a.tap_hc, borrador)
-        bateria(s, tk, a, fila)
-        velocidad_larga(s, a, fila, *largos)
+        if a.kl:
+            bateria_kl(s, a, kl_datos, fila, datos, config)
+        else:
+            bateria(s, tk, a, fila)
+            velocidad_larga(s, a, fila, *largos)
     except BaseException as e:
         falla = e
         raise
@@ -968,6 +1123,8 @@ def main() -> None:
             bajar(proc)
         panel.cerrar()
 
+    if a.kl:
+        return
     registro = datos / "t" / "pruebas.tsv"
     columnas = ["fecha", "modo", "coherencia", "pp_prosa", "tg_prosa", "pp_codigo",
                 "tg_codigo", "no_argmax_300", "tokens_por_paso", "aceptacion_pos",
