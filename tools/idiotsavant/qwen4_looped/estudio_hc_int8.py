@@ -64,6 +64,20 @@ HC, HS, RANGO = 4, 2048, 256
 
 sys.path.insert(0, str(AQUI))
 
+
+def _hc8():
+    """vllm/idiotsavant/hc_int8_q4.py de este mismo arbol, por ruta: la aritmetica de
+    la conversion de los pesos es una sola (la del arranque de vLLM)."""
+    import importlib.util
+
+    if "hc_int8_q4" not in sys.modules:
+        ruta = AQUI.parents[2] / "vllm" / "idiotsavant" / "hc_int8_q4.py"
+        spec = importlib.util.spec_from_file_location("hc_int8_q4", ruta)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["hc_int8_q4"] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules["hc_int8_q4"]
+
 # variante: (pesos down, pesos up, rotar, bits de xn, bits de a). Pesos: None = BF16,
 # (bits, grupo o None). Rotar: Hadamard de 2048 con signos en xn y down, de 256 en a y
 # up; los pesos se cuantizan ya rotados.
@@ -99,11 +113,10 @@ def bf(x):
 
 
 def q_pesos(W, bits, grupo=None):
-    """RTN simetrico, escala absmax / qmax por fila (o por fila y grupo de columnas)."""
-    qmax = 2 ** (bits - 1) - 1
-    Wg = W if grupo is None else W.reshape(W.shape[0], -1, grupo)
-    s = Wg.abs().amax(-1, keepdim=True).clamp_min(1e-30) / qmax
-    return (torch.round(Wg / s).clamp(-qmax, qmax) * s).reshape(W.shape)
+    """RTN simetrico, escala absmax / qmax por fila (o por fila y grupo de columnas):
+    hc_int8_q4.rtn_filas."""
+    q, s = _hc8().rtn_filas(W, bits, grupo)
+    return (q * s).reshape(W.shape)
 
 
 def q_act(x, bits=8, partes=1):
@@ -145,7 +158,9 @@ class Lectura:
         qd, qu, rot, _, _ = VARIANTES[v]
         Wd, Wu = self.Wd, self.Wu
         if rot:
-            Wd, Wu = self.rot(Wd, HS, self.sg_d), self.rot(Wu, RANGO, self.sg_u)
+            # La rotacion de los pesos, la de la conversion de vLLM (float64)
+            Wd = _hc8().rotar(Wd, HS, self.sg_d)
+            Wu = _hc8().rotar(Wu, RANGO, self.sg_u)
         if qd is not None:
             Wd = q_pesos(Wd, *qd)
         if qu is not None:

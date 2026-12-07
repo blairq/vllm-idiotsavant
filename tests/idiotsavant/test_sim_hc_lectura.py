@@ -259,3 +259,45 @@ def test_correccion_de_sesgo_y_guardado(modelo, tmp_path):
                     ("w8a8h16", "w8a8h16_upbf"))
     assert torch.equal(lec.pesos["w8a8h16_upbf"][0], lec.pesos["w8a8h16"][0])
     assert not torch.equal(lec.pesos["w8a8h16_upbf"][1], lec.pesos["w8a8h16"][1])
+
+
+def test_emulacion_sk53_igual_que_el_gancho_w8fh(modelo):
+    """La lectura int8 de los kernels (sk53_emu.py, bit a bit SK-53 + SK-54) da la
+    entrada que mide el gancho del simulador con --hc-lectura w8fh (asi la medida de
+    G-HC vale para el kernel): sobre 64 tokens reales de la capa 5, la diferencia
+    entre los dos es chica al lado del error de w8fh contra fp32."""
+    import estudio_hc_int8 as e
+    import sk53_emu
+    from sk41bf_emu import a_bf16
+
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    pref = modelo.P.pref
+    caja = _modulos(modelo, [
+        ("attn_hyper_connection", f"{pref}layers.{CAPA}.attn_hyper_connection.", True)])
+    hc = caja.attn_hyper_connection
+    h = _residuo(f"c{CAPA - 1:02d}p0")[:64].float()
+    lec = e.Lectura(hc, ("w8fh",))
+    with torch.no_grad():
+        _, _, _, _, ent_g, g_g = lec.cuenta(h, "w8fh")
+        _, _, _, _, ent_r, _ = lec.cuenta(h, "ref")
+        wd = torch.cat([hc.input_mix_weight_down.weight,
+                        hc.block_inject_weight.weight]).bfloat16()
+        pw = {k: v.numpy() for k, v in h8.convertir(
+            wd, hc.input_mix_weight_up.weight.bfloat16()).items()}
+    pw["sg_d"], pw["sg_u"] = h8.signos(8192).numpy(), h8.signos(256).numpy()
+    bits = lambda x: a_bf16(x.float().numpy())  # noqa: E731
+    cero = np.zeros((h.shape[0], 2048), np.uint16)
+    _, _, ent_k, z_k = sk53_emu.lectura(
+        bits(h), cero, cero[:, :4], bits(hc.hc_norm.weight.detach()), pw, float(lec.eps))
+    from sk41bf_emu import a_f32
+
+    ent_k = torch.from_numpy(a_f32(ent_k))
+    dif = e.rel(ent_k, ent_g)
+    err = e.rel(ent_g, ent_r)
+    err_k = e.rel(ent_k, ent_r)
+    g_k = 2 * torch.sigmoid(torch.from_numpy(a_f32(z_k[:, 256:260])) / 4)
+    print(f"\nemulacion contra gancho {dif:.2e}; error contra fp32: gancho {err:.3e} "
+          f"emulacion {err_k:.3e}; |g| max {float((g_k - g_g).abs().max()):.2e}")
+    assert dif < 0.1 * err
+    assert err_k == pytest.approx(err, rel=0.05)
