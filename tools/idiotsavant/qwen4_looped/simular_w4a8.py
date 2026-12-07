@@ -136,8 +136,11 @@ MIXTA["densas"] = tuple(
 MIXTA["todas"] = MIXTA["densas"] + EXPERTOS
 # El lm_head: bf16 (como en el checkpoint), int4a8 (como se sirve: PN139, RTN int4
 # g128 de lm_head_int4.py con escalas int16 de Marlin W4A8 y la entrada int8 por
-# token), int4 (RTN g128, W4A16) o int8 (RTN por fila, W8A16).
-LM_HEAD = ("bf16", "int4a8", "int4", "int8")
+# token), int4 (RTN g128, W4A16) o int8 (RTN por fila, W8A16). Con rotacion y
+# Hessiana (cabeza_q4.VARIANTES, pesos de `cabeza_q4.py cuantizar` en --lm-head-pesos):
+# int8r, int8rg, int8g e int4rg.
+CABEZA = ("int8r", "int8rg", "int8g", "int4rg")
+LM_HEAD = ("bf16", "int4a8", "int4", "int8", *CABEZA)
 # Familias que se pueden rotar (las que rota `cuant.rotacion_de`); down_proj incluye
 # la del experto compartido.
 ROTABLES = (
@@ -225,6 +228,8 @@ class Receta:
     int8_grupo: str = "fila"
     pesos_capas: str = ""
     lm_head: str = "bf16"
+    # Carpeta de `cabeza_q4.py cuantizar` (los lm_head de CABEZA).
+    lm_head_pesos: str = ""
     # "INI:FIN": las familias de `rotar` se rotan solo en esas capas ("" = todas).
     rotar_capas: str = ""
     # Como se sirve (para medir cuanto se aleja la simulacion del servido):
@@ -358,6 +363,7 @@ def clave_receta(r: Receta) -> dict:
         if not d[k]:
             del d[k]
     defectos = {"int8_grupo": "fila", "pesos_capas": "", "lm_head": "bf16",
+                "lm_head_pesos": "",
                 "rotar_capas": "", "a8_servido": False, "atencion_bf16": False}
     for k, defecto in defectos.items():
         if d[k] == defecto:
@@ -822,6 +828,25 @@ def lm_head_servido(W: torch.Tensor, modo: str, tp: int) -> torch.Tensor:
     return torch.cat(out)
 
 
+def lm_head_cabeza(peso, variante: str, carpeta: str, tp: int,
+                   fuente: str | None = None) -> "LmHeadServido":
+    """El lm_head de una variante de cabeza_q4 (CABEZA) con la cuenta del kernel
+    (`cabeza_q4.peso_efectivo`): pesos de `carpeta`; con `fuente` (huella del
+    lm_head del checkpoint) corta si son de otro."""
+    import cabeza_q4
+
+    if not carpeta:
+        raise SystemExit(f"--lm-head {variante} necesita --lm-head-pesos")
+    v = cabeza_q4.VARIANTES[variante]
+    t = cabeza_q4.cargar_variante(carpeta, variante, fuente)
+    if tuple(t["q"].shape) != tuple(peso.shape):
+        raise SystemExit(f"lm_head {variante}: {tuple(t['q'].shape)} contra el del "
+                         f"modelo {tuple(peso.shape)}")
+    W = cabeza_q4.peso_efectivo(t, v, tp, peso.dtype).to(peso.device)
+    rot = cabeza_q4.rotacion(peso.shape[-1]) if v.rotar else None
+    return LmHeadServido(W, v.a8, rot)
+
+
 @torch.no_grad()
 def cuantizar_capa(capa, i: int, ac: Acumulador, plan: Plan, dev, lote: int = 16):
     """GPTQ de las lineales de la capa i (modulo `capa`) con las Hessianas de `ac`.
@@ -1188,15 +1213,18 @@ def solapamiento(sim: torch.Tensor, ref: torch.Tensor, n: int) -> tuple[int, int
 
 class LmHeadServido(torch.nn.Module):
     """El lm_head con el peso efectivo de `lm_head_servido` (fp32) y, con a8, la
-    entrada por int8 por token; la salida en el dtype de la entrada."""
+    entrada por int8 por token; con `rot` (bloque, signos) la entrada se rota en fp32
+    antes (el peso ya viene rotado). La salida en el dtype de la entrada."""
 
-    def __init__(self, W: torch.Tensor, a8: bool):
+    def __init__(self, W: torch.Tensor, a8: bool, rot=None):
         super().__init__()
         self.register_buffer("W", W, persistent=False)
-        self.a8 = a8
+        self.a8, self.rot = a8, rot
 
     def forward(self, x):
         xf = x.float()
+        if self.rot is not None:
+            xf = cuant.rotar(xf, *self.rot)
         if self.a8:
             xf = cuant.q8(xf, 1, nucleo=True)
         return F.linear(xf, self.W).to(x.dtype)
@@ -1295,6 +1323,11 @@ class Simulador(referencia.Observador):
         # Un modulo aparte y no un `forward` de instancia: `soltar` (romper_ciclos)
         # saca los `forward` de instancia al terminar el paso final, y la KL contra
         # --ref vuelve a llamar al lm_head despues.
+        if self.r.lm_head in CABEZA:
+            modulo.lm_head = lm_head_cabeza(cabeza.weight, self.r.lm_head,
+                                            self.r.lm_head_pesos, self.r.tp,
+                                            getattr(self, "fuente_lm_head", None))
+            return
         W = lm_head_servido(cabeza.weight.data, self.r.lm_head, self.r.tp)
         modulo.lm_head = LmHeadServido(W, self.r.lm_head == "int4a8")
 
@@ -1901,7 +1934,8 @@ def simular(
 
 @torch.no_grad()
 def variantes_lm_head(modelo, ids, pasos, extra, etiqueta, receta, dir_sim, variantes,
-                      ref=None, k=20, trozo=512, conservar=(), avisar=None) -> dict:
+                      ref=None, k=20, trozo=512, conservar=(), avisar=None,
+                      pesos_cabeza: str = "") -> dict:
     """Solo el final (mezclador de la HC + lm_head) desde el estado de la ultima capa
     que dejo en `dir_sim` la corrida de `receta`, con cada lm_head de `variantes`
     (LM_HEAD); las capas no se vuelven a correr y en `dir_sim` no se escribe nada.
@@ -1921,9 +1955,16 @@ def variantes_lm_head(modelo, ids, pasos, extra, etiqueta, receta, dir_sim, vari
         raise SystemExit(f"--lm-head-variantes: {e} (correr antes el brazo)") from e
     N, L = ids.shape
     real = torch.from_numpy(np.ascontiguousarray(ids, np.int64))
+    fuente = None
+    if any(v in CABEZA for v in variantes):
+        import cabeza_q4
+
+        fuente = cabeza_q4.huella(cabeza_q4.peso_fuente(modelo.dir))
     out = {}
     for v in variantes:
-        sim = Simulador(dataclasses.replace(receta, lm_head=v), modelo.cfg)
+        sim = Simulador(dataclasses.replace(receta, lm_head=v,
+                                            lm_head_pesos=pesos_cabeza), modelo.cfg)
+        sim.fuente_lm_head = fuente
         c = corrida([sim])
         r = {"top_ids": np.zeros((N, L - 1, k), np.int32),
              "top_lp": np.zeros((N, L - 1, k), np.float16),
@@ -2070,6 +2111,9 @@ def agregar_receta(ap) -> None:
                     "--pesos-rotados-de, los pesos rotados solo de esas capas)")
     ap.add_argument("--lm-head", default="bf16", choices=list(LM_HEAD),
                     help="int4a8 = como se sirve (PN139)")
+    ap.add_argument("--lm-head-pesos", default="",
+                    help="carpeta de cabeza_q4.py cuantizar (int8r, int8rg, int8g, "
+                    "int4rg)")
     ap.add_argument("--a8-servido", action="store_true",
                     help="escalas int16 de Marlin W4A8 por placa y cuenta exacta")
     ap.add_argument("--atencion-bf16", action="store_true",
@@ -2122,6 +2166,8 @@ def receta_de(a, pasos, **forzar) -> Receta:
         int8_grupo=getattr(a, "int8_grupo", "fila"),
         pesos_capas=getattr(a, "pesos_capas", ""),
         lm_head=getattr(a, "lm_head", "bf16"),
+        lm_head_pesos=(getattr(a, "lm_head_pesos", "") or ""
+                       if getattr(a, "lm_head", "bf16") in CABEZA else ""),
         rotar_capas=getattr(a, "rotar_capas", ""),
         a8_servido=getattr(a, "a8_servido", False),
         atencion_bf16=getattr(a, "atencion_bf16", False),
@@ -2412,7 +2458,8 @@ def _variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta, receta,
             panel.dibujar()
 
     r = variantes_lm_head(modelo, ids, pasos, extra, etiqueta, receta, dir_sim,
-                          a.lm_head_variantes, ref, a.k, avisar=avisar)
+                          a.lm_head_variantes, ref, a.k, avisar=avisar,
+                          pesos_cabeza=a.lm_head_pesos or "")
     m = None
     if resp is not None:
         m = referencia.mascara_respuesta(ids.shape[0], ids.shape[1], resp)

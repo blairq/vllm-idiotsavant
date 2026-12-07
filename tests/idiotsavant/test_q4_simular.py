@@ -479,7 +479,8 @@ def test_precision_mixta_y_lm_head(chico, tmp_path):
         for k, v in dataclasses.asdict(sim.Receta(n0=64.0)).items()
         if k not in {"hc_lectura", "hc_lectura_capas", "hc_ruido", "hc_correccion",
                      "pesos_bf16", "pesos_int8", "int8_grupo", "pesos_capas",
-                     "lm_head", "rotar_capas", "a8_servido", "atencion_bf16"}
+                     "lm_head", "lm_head_pesos", "rotar_capas", "a8_servido",
+                     "atencion_bf16"}
     }
 
 
@@ -944,3 +945,118 @@ def test_mismo_final_distingue_redondeo_de_otra_cuenta():
     lejos = {k_: v.copy() for k_, v in nuevo.items()}
     lejos["lp_real"][1, 8] += 0.5
     assert not sim.mismo_final(previo, lejos)[0]
+
+
+cabeza = base.herramienta("cabeza_q4")
+
+
+def _x_correlada(n, k, semilla=0):
+    g = torch.Generator().manual_seed(semilla)
+    mezcla = torch.eye(k) + 0.3 * torch.randn(k, k, generator=g)
+    return torch.randn(n, k, generator=g) @ mezcla
+
+
+def test_gptq_fila_baja_el_error_de_salida():
+    """gptq_fila: la misma escala por fila que rtn_fila (fijada sobre W), q en
+    [-qmax, qmax], menos error de salida que RTN con entradas correladas, y lo mismo
+    hecho por trozos de filas."""
+    X = _x_correlada(2048, 128)
+    H = X.T @ X
+    W = 0.05 * torch.randn(64, 128, generator=torch.Generator().manual_seed(1))
+    for qmax in (127, 7):
+        qr, sr = cuant.rtn_fila(W, qmax)
+        qg, sg = cuant.gptq_fila(W, H, qmax)
+        torch.testing.assert_close(sr, sg)
+        assert int(qg.abs().max()) <= qmax
+
+        def err(q, s):
+            return float((X @ (q.float() * s[:, None] - W).T).norm() / (X @ W.T).norm())
+
+        assert err(qg, sg) < err(qr, sr)
+        assert torch.equal(cuant.gptq_fila(W, H, qmax, trozo=10)[0], qg)
+
+
+@pytest.mark.parametrize("nombre", list(cabeza.VARIANTES))
+def test_variantes_de_cabeza_son_la_cuenta_del_kernel(nombre):
+    """Cada variante de cabeza_q4 en el LmHeadServido del simulador da lo que daria el
+    kernel entero (acumulacion entera exacta en fp64, escala de token por escala de
+    fila o, en int4rg, escala int16 de Marlin W4A8 de cada placa), se parece a x W^T,
+    y con GPTQ tiene menos error de salida que con RTN sobre las mismas entradas."""
+    v = cabeza.VARIANTES[nombre]
+    g = torch.Generator().manual_seed(2)
+    W = (0.05 * torch.randn(256, 128, generator=g)).to(torch.bfloat16)
+    X = _x_correlada(1024, 128)
+    H = X.T @ X / X.shape[0]
+    t = cabeza.cuantizar_variante(W, H, v, trozo=100)
+    We = cabeza.peso_efectivo(t, v, 2, W.dtype)
+    rot = cabeza.rotacion(128) if v.rotar else None
+    x = X[:16]
+    y = sim.LmHeadServido(We, v.a8, rot)(x)
+    xr = cuant.rotar(x, *rot) if v.rotar else x
+    if v.a8:
+        qx, ex = cuant.int8_por_token(xr, nucleo=True)
+    if v.bits == 8 and v.a8:
+        esperado = (qx.double() @ t["q"].double().T) * ex.double() * t["s"].double()
+    elif v.bits == 8:
+        Wd = (t["q"].float() * t["s"][:, None]).to(torch.bfloat16).double()
+        esperado = x.double() @ Wd.T
+    else:
+        partes = []
+        for qp, sp in zip(t["q"].chunk(2), t["s"].chunk(2)):
+            s16, f = cuant.escalas_w4a8(sp)
+            wq = qp.double() * s16.double().repeat_interleave(cuant.G, -1)
+            partes.append((qx.double() @ wq.T) * ex.double() * float(f))
+        esperado = torch.cat(partes, -1)
+    torch.testing.assert_close(y.double(), esperado, rtol=1e-5, atol=1e-6)
+    exacto = x @ W.float().T
+    assert float((y - exacto).norm() / exacto.norm()) < (0.03 if v.bits == 8 else 0.2)
+    if v.gptq:
+        otra = dataclasses.replace(v, gptq=False)
+        tr = cabeza.cuantizar_variante(W, H, otra)
+        yr = sim.LmHeadServido(cabeza.peso_efectivo(tr, otra, 2, W.dtype), v.a8,
+                               rot)(X)
+        yg = sim.LmHeadServido(We, v.a8, rot)(X)
+        exacto = X @ W.float().T
+        assert (yg - exacto).norm() < (yr - exacto).norm()
+
+
+def test_hessiana_de_la_entrada_del_lm_head(chico):
+    """cabeza_q4.hessiana: X^T X de la salida del mezclador final sobre el estado de la
+    ultima capa, igual a armarla de una vez; cuenta todas las posiciones."""
+    mezcla = chico.mod.final().hyper_connection_mixer.float()
+    H, n = cabeza.hessiana(chico.ref, mezcla, trozo=7)
+    assert n == N * L
+    est = chico.ref.estado(ULTIMA)
+    x = torch.cat([mezcla(chico.ref.a_torch(est[s]).float()) for s in range(N)])
+    torch.testing.assert_close(H, (x.T @ x).double(), rtol=1e-4, atol=1e-4)
+
+
+def test_lm_head_de_cabeza_desde_el_estado_guardado(chico, tmp_path):
+    """--lm-head-variantes int8rg int4rg con --lm-head-pesos: lo mismo que la
+    simulacion entera con ese --lm-head; los pesos de otro lm_head cortan."""
+    receta = sim.Receta(**APAGADO)
+    dir_b = tmp_path / "b"
+    simular(chico, dir_b, receta)
+    mezcla = chico.mod.final().hyper_connection_mixer.float()
+    H, n = cabeza.hessiana(chico.ref, mezcla)
+    W = cabeza.peso_fuente(chico.mod.dir)
+    fuente = cabeza.huella(W)
+    pesos = tmp_path / "cabeza"
+    pesos.mkdir()
+    for nombre in ("int8rg", "int4rg"):
+        t = cabeza.cuantizar_variante(W, (H / n).float(), cabeza.VARIANTES[nombre])
+        cabeza.guardar_variante(pesos, nombre, t, {"fuente": fuente})
+    r = sim.variantes_lm_head(chico.mod, chico.ids, chico.pasos, {}, "T1", receta,
+                              dir_b, ["int8rg", "int4rg"], k=5, conservar=chico.todos,
+                              pesos_cabeza=str(pesos))
+    for nombre in ("int8rg", "int4rg"):
+        c, _ = simular(chico, tmp_path / nombre,
+                       sim.Receta(**APAGADO, lm_head=nombre, lm_head_pesos=str(pesos)))
+        entero = c.final(k=5)
+        for k in ("top_ids", "top_lp", "lp_real"):
+            np.testing.assert_array_equal(r[nombre][k], entero[k])
+    cabeza.guardar_variante(pesos, "int8rg", t, {"fuente": "0" * 64})
+    with pytest.raises(SystemExit, match="otro lm_head"):
+        sim.variantes_lm_head(chico.mod, chico.ids, chico.pasos, {}, "T1", receta,
+                              dir_b, ["int8rg"], k=5, conservar=chico.todos,
+                              pesos_cabeza=str(pesos))

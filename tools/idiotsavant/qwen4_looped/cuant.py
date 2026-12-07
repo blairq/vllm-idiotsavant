@@ -196,6 +196,65 @@ def _gptq_estatico(W: torch.Tensor, H: torch.Tensor, bloque: int):
     return Q, S
 
 
+def escala_fila(W: torch.Tensor, qmax: int = 127) -> torch.Tensor:
+    """Escala fp32 por fila [..., out]: max|w| / qmax (piso 1e-12), la de un GEMM
+    entero con escala por canal de salida."""
+    return (W.float().abs().amax(-1) / qmax).clamp_min(1e-12)
+
+
+@torch.no_grad()
+def rtn_fila(W: torch.Tensor, qmax: int = 127):
+    """int simetrico por fila: (Q int8 en [-qmax, qmax], S fp32 [..., out])."""
+    S = escala_fila(W, qmax)
+    Q = (W.float() / S.unsqueeze(-1)).round().clamp(-qmax, qmax).to(torch.int8)
+    return Q, S
+
+
+@torch.no_grad()
+def gptq_fila(W: torch.Tensor, H: torch.Tensor, qmax: int = 127, damp: float = DAMP,
+              bloque: int = 128, trozo: int = 16384):
+    """GPTQ con una escala por fila (la de `rtn_fila`, fijada sobre W antes de
+    corregir) y la grilla simetrica [-qmax, qmax]: la version por canal de `gptq`,
+    para un GEMM entero con escala por fila (W8A8 o W8A16 por canal).
+
+    Las filas son independientes (H es la misma para todas): se hacen de a `trozo`
+    para no tener W entera en fp32 dos veces.
+
+    Returns:
+        (Q int8 como W, S fp32 [..., out]).
+    """
+    inn = W.shape[-1]
+    H = H.float().clone()
+    d = H.diagonal()
+    muertos = d == 0
+    d[muertos] = 1
+    d += damp * d.clone().mean()
+    Hinv = torch.linalg.cholesky(
+        torch.cholesky_inverse(torch.linalg.cholesky(H)), upper=True
+    )
+    S = escala_fila(W, qmax)
+    Q = torch.empty(W.shape, dtype=torch.int8, device=W.device)
+    for r0 in range(0, W.shape[0], trozo):
+        r1 = min(r0 + trozo, W.shape[0])
+        Wt = W[r0:r1].float().clone()
+        Wt[:, muertos] = 0
+        sc = S[r0:r1]
+        for i1 in range(0, inn, bloque):
+            i2 = min(i1 + bloque, inn)
+            W1 = Wt[:, i1:i2].clone()
+            E1 = torch.zeros_like(W1)
+            Hi1 = Hinv[i1:i2, i1:i2]
+            for i in range(i2 - i1):
+                w = W1[:, i]
+                q = (w / sc).round().clamp(-qmax, qmax)
+                Q[r0:r1, i1 + i] = q.to(torch.int8)
+                err = (w - q * sc) / Hi1[i, i]
+                W1[:, i:] -= err.unsqueeze(-1) * Hi1[i, None, i:]
+                E1[:, i] = err
+            Wt[:, i2:] -= E1 @ Hinv[i1:i2, i2:]
+    return Q, S
+
+
 @torch.no_grad()
 def rtn(W: torch.Tensor, S: torch.Tensor | None = None):
     """Redondeo al mas cercano sobre la misma grilla que `gptq`: la linea de base.
