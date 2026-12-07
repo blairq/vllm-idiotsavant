@@ -819,7 +819,9 @@ def informar(c: Corrida, a, resp) -> dict:
             f"top-1 = token real {x['top1']:.4f}  [{x['posiciones']} pos]"
         )
         if a.ref:
-            acuerdo = (r["top_ids"][..., 0] == ref["top_ids"][..., 0])[m].mean()
+            # Con --muestras N, las N primeras ventanas de la referencia.
+            ref_top1 = ref["top_ids"][: c.N, :, 0]
+            acuerdo = (r["top_ids"][..., 0] == ref_top1)[m].mean()
             linea += (
                 f"  KL(ref||esta) {r['kl'][m].mean():.5f}  top-1 acuerdo {acuerdo:.4f}"
             )
