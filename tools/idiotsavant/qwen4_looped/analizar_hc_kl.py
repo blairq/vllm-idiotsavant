@@ -113,6 +113,39 @@ def extra(base, brazo, ids, corte=0.025):
     }
 
 
+def sobre_mascara(base, brazo, ids, m, corte=0.025, t95=1.753):
+    """KL extra (brazo - base) sobre las posiciones de la mascara m [N, L]: media
+    por posicion de todas las ventanas juntas, error estandar de esa razon entre
+    ventanas (estimador de conglomerados), cota superior al 95 % de una cola (t con
+    N-1 grados; 1,753 para 16 ventanas), la misma sin el `corte` de mas KL, la
+    KL extra por ventana, y los cambios de top-1 contra el token real ahi."""
+    kb = base["kl"].astype(np.float64)
+    dk = brazo["kl"].astype(np.float64) - kb
+    km = np.maximum(kb, brazo["kl"].astype(np.float64))
+
+    def razon(d, mm):
+        S, M = (d * mm).sum(1), mm.sum(1).astype(np.float64)
+        media = S.sum() / M.sum()
+        n = len(S)
+        ee = np.sqrt(n / (n - 1) * ((S - media * M) ** 2).sum()) / M.sum()
+        return media, ee, media + t95 * ee
+
+    fuera = m & (km < np.quantile(km[m], 1 - corte))
+    real = ids[:, 1:]
+    ok_b = base["top_ids"][..., 0] == real
+    ok_x = brazo["top_ids"][..., 0] == real
+    return {
+        "kl_base": float(kb[m].mean()), "kl_brazo": float(brazo["kl"][m].mean()),
+        "extra": razon(dk, m), "extra_sin_top": razon(dk, fuera),
+        "por_ventana": np.array([dk[i][m[i]].mean() if m[i].any() else np.nan
+                                 for i in range(len(m))]),
+        "gana": int((~ok_b & ok_x & m).sum()), "pierde": int((ok_b & ~ok_x & m).sum()),
+        "cambia_top1": int(((base["top_ids"][..., 0] != brazo["top_ids"][..., 0])
+                            & m).sum()),
+        "posiciones": int(m.sum()),
+    }
+
+
 def detalle(a, tramos=16, cuantas=12) -> None:
     """--detalle W: la KL extra de cada par en la ventana W por tramos de
     posiciones, cuantas posiciones llevan la mitad, y las de mas KL extra con el
@@ -162,6 +195,9 @@ def main() -> None:
     ap.add_argument("--detalle", type=int, default=-1,
                     help="ventana W: perfil por posicion de la KL extra de cada par "
                          "y sus posiciones de mas KL extra con el texto")
+    ap.add_argument("--mascara", nargs="*", default=[],
+                    help="bool [N, L-1] (calib.eval_resp.npy, _texto.npy): KL extra "
+                         "de cada par sobre esas posiciones")
     ap.add_argument("--tokenizer", default=str(DATOS / "q4-base" / "tokenizer-compat"))
     a = ap.parse_args()
     if a.detalle >= 0:
@@ -212,6 +248,24 @@ def main() -> None:
               f"acuerdo top-1 base/brazo {e['acuerdo']:.4f}")
         print(f"{par}\tKL extra por ventana: "
               + " ".join(f"{v:+.4f}" for v in e["por_ventana"]))
+    for ruta in a.mascara:
+        mm = np.load(ruta).astype(bool)
+        print(f"\nmascara {pathlib.Path(ruta).name}: {int(mm[:n].sum())} posiciones")
+        print("par\tKL_base\tKL_brazo\textra\tee\tcota95\textra_sin_2,5%\tee\t"
+              "cota95\tpeor_ventana\ttop1_gana\ttop1_pierde\ttop1_cambia")
+        for par in a.pares:
+            b, x = par.split(":")
+            m = datos[b]["kl"].shape[0]
+            e = sobre_mascara(datos[b], datos[x], ids[:m, : ref_top1.shape[1] + 1],
+                              mm[:m])
+            pv = e["por_ventana"]
+            w = int(np.nanargmax(pv))
+            print(f"{par}\t{e['kl_base']:.5f}\t{e['kl_brazo']:.5f}\t"
+                  f"{e['extra'][0]:+.5f}\t{e['extra'][1]:.5f}\t{e['extra'][2]:+.5f}\t"
+                  f"{e['extra_sin_top'][0]:+.5f}\t{e['extra_sin_top'][1]:.5f}\t"
+                  f"{e['extra_sin_top'][2]:+.5f}\tv{w} {pv[w]:+.4f}\t{e['gana']}\t"
+                  f"{e['pierde']}\t{e['cambia_top1']}")
+            print(f"{par}\tpor ventana: " + " ".join(f"{v:+.4f}" for v in pv))
 
 
 if __name__ == "__main__":
