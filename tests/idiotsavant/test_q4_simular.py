@@ -26,6 +26,7 @@ No prueba pesos reales, GPU ni que los numeros de error sean los del 35B.
 
 import dataclasses
 import importlib.util
+import json
 import pathlib
 import sys
 import types
@@ -1100,12 +1101,16 @@ def test_variantes_de_la_tabla_ple(chico, tmp_path, monkeypatch):
     a = types.SimpleNamespace(salida=str(salida), trabajo=str(tmp_path / "t"),
                               micro=MICRO, k=5, ref="", greedy=0,
                               ple_variantes=variantes, ple_original=str(chico.mod.dir),
-                              ple_codigos=str(codigos))
+                              ple_codigos=str(codigos),
+                              volcar_indexador=str(tmp_path / "vol"), volcar_desde=8)
     receta = sim.Receta(**APAGADO)
     clave = {"receta": sim.clave_receta(receta), "pesos": "None", "etiqueta": "T1"}
     sim._ple_variantes(a, None, None, chico.mod, chico.ids, None, chico.pasos, {},
                        "T1", receta, clave, None)
     assert not any((tmp_path / "t").glob("sim_*"))
+    # --volcar-indexador: solo el primer brazo
+    assert json.loads((tmp_path / "vol" / "sel.json").read_text())["desde"] == 8
+    assert sorted((tmp_path / "vol").glob("sel_c*.npy"))
     finales = {v: np.load(salida.parent / f"brazo+ple_{v}.npz") for v in variantes}
     referencia_lp = chico.ref.final(k=5)["lp_real"]
     for v, r in finales.items():
@@ -1166,6 +1171,42 @@ def test_int4g32m_es_la_cuenta_entera_del_kernel():
     assert int(e.max()) <= 4 and torch.equal(
         q8.int(), q.int() * (2 ** e.int()).repeat_interleave(32, -1))
     assert int(q8.abs().max()) <= 112
+
+
+def test_volcado_del_indexador(chico, tmp_path, monkeypatch):
+    """--volcar-indexador: por capa QSA, las marcas por grupo de 4 de lo que eligio el
+    indexador de referencia en las filas `desde`.., con packbits; union_qsa.py lo lee
+    tal cual (G de sel.json) y da las marcas de la salida del indexador."""
+    import union_qsa
+
+    crudos: dict[int, list] = {}
+    agregar = sim.VolcadoIndexador.agregar
+
+    def espiar(self, capa, sel, n):
+        crudos.setdefault(capa, []).append((sel.detach().cpu().numpy().copy(), n))
+        agregar(self, capa, sel, n)
+
+    monkeypatch.setattr(sim.VolcadoIndexador, "agregar", espiar)
+    vol = sim.VolcadoIndexador(tmp_path / "vol", desde=8)
+    sim.simular(chico.mod, chico.ids, chico.pasos, {}, "T1", sim.Receta(**APAGADO),
+                tmp_path / "t", MICRO, None, (), volcado=vol)
+    sim.informar_volcado(vol, None)
+    meta = json.loads((tmp_path / "vol" / "sel.json").read_text())
+    assert meta["desde"] == 8
+    rutas = sorted((tmp_path / "vol").glob("sel_c*.npy"))
+    assert [int(r.stem[5:]) for r in rutas] == sorted(crudos)
+    V, n = chico.ids.shape
+    for r in rutas:
+        bits = np.load(r)
+        assert bits.dtype == np.uint8
+        assert bits.shape == (V, n - 8, -(-meta["G"] // 8))
+        marcas = np.unpackbits(bits, axis=-1, count=meta["G"]).astype(bool)
+        partes = crudos[int(r.stem[5:])]
+        sel = np.concatenate([s.reshape(-1, m, s.shape[-1]) for s, m in partes])
+        esperado = union_qsa.marcas_grupos(sel[:, 8:], n)
+        np.testing.assert_array_equal(marcas, esperado)
+        assert marcas.any(-1).all()
+        assert union_qsa.resumen(marcas, 4)["bloques"] > 0
 
 
 def test_variantes_de_filas_ple():

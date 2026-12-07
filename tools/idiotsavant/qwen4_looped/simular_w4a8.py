@@ -1270,6 +1270,56 @@ class PleVariante(torch.nn.Module):
         return x.to(ids.device, self.dtype)
 
 
+class VolcadoIndexador:
+    """--volcar-indexador DIR: por capa QSA, la salida del indexador de referencia
+    (tokens elegidos [V, n, k], -1 = ninguno) de las filas ``desde``..n-1 pasada a
+    marcas por grupo de 4 (``union_qsa.marcas_grupos``) y comprimida con
+    ``np.packbits`` en el ultimo eje: ``DIR/sel_cCC.npy`` [V, n - desde, G/8] uint8 y
+    ``DIR/sel.json`` {"G", "desde"}; lo lee ``union_qsa.py DIR`` tal cual."""
+
+    def __init__(self, dir_, desde: int = 2051):
+        self.dir, self.desde = pathlib.Path(dir_), desde
+        self.capas: dict[int, list[np.ndarray]] = {}
+        self.G: int | None = None
+
+    def agregar(self, capa: int, sel: torch.Tensor, n: int) -> None:
+        import union_qsa
+
+        if n <= self.desde:
+            return
+        if sel.shape[-2] != n:
+            raise ValueError(f"indexador: {tuple(sel.shape)} no es [..., {n}, k]")
+        s = sel.detach().cpu().numpy().reshape(-1, n, sel.shape[-1])[:, self.desde:]
+        m = union_qsa.marcas_grupos(s, n)
+        if self.G not in (None, m.shape[-1]):
+            raise ValueError(f"indexador: G {m.shape[-1]} y antes {self.G}")
+        self.G = m.shape[-1]
+        self.capas.setdefault(int(capa), []).append(np.packbits(m, axis=-1))
+
+    def guardar(self) -> list[pathlib.Path]:
+        if not self.capas:
+            raise ValueError("--volcar-indexador: ninguna capa QSA paso por el gancho")
+        self.dir.mkdir(parents=True, exist_ok=True)
+        rutas = []
+        for capa, partes in sorted(self.capas.items()):
+            ruta = self.dir / f"sel_c{capa:02d}.npy"
+            np.save(ruta, np.concatenate(partes))
+            rutas.append(ruta)
+        (self.dir / "sel.json").write_text(
+            json.dumps({"G": self.G, "desde": self.desde}))
+        return rutas
+
+
+def informar_volcado(volcado: VolcadoIndexador, panel) -> None:
+    rutas = volcado.guardar()
+    formas = sorted({tuple(np.load(r, mmap_mode="r").shape) for r in rutas})
+    texto = (f"volcado del indexador: {len(rutas)} capas QSA en {volcado.dir}, "
+             f"formas {formas}, G {volcado.G}, desde la fila {volcado.desde}")
+    print(texto, flush=True)
+    if panel is not None:
+        panel.anotar(f"ok {texto}")
+
+
 class Simulador(referencia.Observador):
     """Pone la receta en cada paso: pesos decuantizados, entradas rotadas e int8,
     KV int8 o sk44, y mide la atencion y el top-k del indexer contra float.
@@ -1293,6 +1343,8 @@ class Simulador(referencia.Observador):
         self.dtype = None
         self._asas: list = []
         self.unificadas: dict[int, list] = {}
+        # --volcar-indexador: las elecciones del indexador de referencia por capa QSA.
+        self.volcado: VolcadoIndexador | None = None
 
     def _datos(self, i: int):
         if self._cache[0] != i:
@@ -1461,6 +1513,8 @@ class Simulador(referencia.Observador):
                 mod.index_qk_proj.weight.data = actual
                 self.crudo = False
             n = kwargs["hidden_states"].shape[1]
+            if self.volcado is not None:
+                self.volcado.agregar(mod.layer_idx, ref, n)
             a, b = solapamiento(sal, ref, n)
             fila["sol_num"] += a
             fila["sol_den"] += b
@@ -1984,12 +2038,15 @@ def escribir_json(ruta, d) -> None:
 
 
 def simular(
-    modelo, ids, pasos, extra, etiqueta, receta, trabajo, micro, datos, obs=(), **kw
+    modelo, ids, pasos, extra, etiqueta, receta, trabajo, micro, datos, obs=(),
+    volcado=None, **kw
 ):
     """La corrida simulada sobre `ids`; devuelve (Corrida terminada, Simulador).
 
+    `volcado` (VolcadoIndexador) junta las elecciones del indexador de referencia;
     `kw` va a `referencia.Corrida` (por ejemplo, `conservar`)."""
     sim = Simulador(receta, modelo.cfg, datos)
+    sim.volcado = volcado
     c = referencia.Corrida(
         modelo,
         ids,
@@ -2368,6 +2425,13 @@ def main():
     ap.add_argument("--salida", default="", help=".npz con top-K y logprobs")
     ap.add_argument("--tabla", default="", help="TSV por paso")
     ap.add_argument("--k", type=int, default=20)
+    ap.add_argument("--volcar-indexador", default="", metavar="DIR",
+                    help="por capa QSA, las elecciones del indexador de referencia de "
+                    "las filas 2051.. en marcas por grupo de 4 con np.packbits: "
+                    "DIR/sel_cCC.npy y DIR/sel.json (lo lee union_qsa.py; con "
+                    "--ple-variantes, solo el primer brazo). Apagado por defecto")
+    ap.add_argument("--volcar-desde", type=int, default=2051,
+                    help="primera fila del volcado del indexador")
     ap.add_argument("--guardar-residuo", default="",
                     help="DIR: residuo de cada capa (4 ventanas, 512 posiciones)")
     ap.add_argument("--pesos-de", default="", help="checkpoint de cuantizar_q4.py")
@@ -2516,9 +2580,14 @@ def _main(a, ap, panel) -> None:
     obs = [avance]
     if a.guardar_residuo:
         obs.append(GuardarResiduo(a.guardar_residuo))
+    volcado = (VolcadoIndexador(a.volcar_indexador, a.volcar_desde)
+               if getattr(a, "volcar_indexador", "") else None)
     c, sim = simular(
-        modelo, ids, pasos, extra, etiqueta, receta, dir_sim, a.micro, datos, obs
+        modelo, ids, pasos, extra, etiqueta, receta, dir_sim, a.micro, datos, obs,
+        volcado=volcado
     )
+    if volcado is not None:
+        informar_volcado(volcado, panel)
     r = referencia.informar(c, a, resp)
     if receta.hc_lectura:
         informar_hc(sim, receta, a, panel)
@@ -2621,8 +2690,15 @@ def _ple_variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta, rece
         if panel is not None:
             panel.etapa(f"ple {v}", 60 * 60)
             panel.anotar(f"ok ple {v}: carpeta {dir_v.name}")
+        # --volcar-indexador: solo en el primer brazo (el indexador de referencia es
+        # el mismo en todos hasta la capa PLE; basta uno).
+        volcado = (VolcadoIndexador(a.volcar_indexador, a.volcar_desde)
+                   if getattr(a, "volcar_indexador", "") and v == a.ple_variantes[0]
+                   else None)
         c, s = simular(modelo, ids, pasos, extra, etiqueta, rv, dir_v, a.micro, datos,
-                       [Avance(panel, f"ple {v}")])
+                       [Avance(panel, f"ple {v}")], volcado=volcado)
+        if volcado is not None:
+            informar_volcado(volcado, panel)
         suma, n = getattr(s, "ple_norma", [0.0, 0])
         o = getattr(s, "ple_original", None)
         if panel is not None and o is not None:

@@ -447,6 +447,14 @@ En cada paso, puntos de control:
   entran por el filtro de `compile_factors`, que tiene que sobrevivir a la unión (un
   conflicto en `envs.py` se resuelve dejándolo); una variable nueva que no empiece con
   `VLLM_Q4_` mueve la huella y hace fallar la prueba.
+- **Al unir qsa-prefill** (DECISIONES fila 37): una sola llave de la tabla int4,
+  `VLLM_Q4_PLE_INT4`; borrar `VLLM_Q4_PLE_I4`; SK-90 detrás de `PLE_INT4` sobre la
+  tabla y la S' de `ple_int4g32m.py`, reemplazando la búsqueda en torch (queda como
+  oráculo en `test_ple_int4_q4.py`, que suma SK-90 contra él en la placa); levantar el
+  error `PLE_INT4` + `PLE_SK`; conciliar sus `exigir` en `Qwen4ExpNGramEmbedding`;
+  `model_runner.py` (bloques de `VLLM_Q4_VERIF_VOLCAR` en `sample`, fuera del grafo) a
+  `FUERA_DE_LA_TRAZA`. Prueba: `test_ple_int4_q4.py`, `test_huella_27b.py` y
+  `test_decisiones_q4.py` en verde.
 - **Fila `vllm`** (DECISIONES fila 33): las herramientas que la rama suma o cambia
   ponen su raíz primera en `sys.path` y llaman a `llaves_q4.revisar_vllm`.
 - **Sin repliegue silencioso** (DECISIONES fila 25): con la llave de la rama prendida,
