@@ -472,3 +472,28 @@ def test_revisar_lm_head(tmp_path, lineas, bf16, ok):
     if bf16 and not ok:
         with pytest.raises(SystemExit):
             pq.revisar_lm_head_bf16(log, panel)
+
+
+S16 = ("(Worker_TP{r} pid=1) INFO 12-07 20:00:00 [model.py:830] [Q4 marlin_s16] "
+       "cargada {v} (/x/kernels/marlin_s16/build)")
+FALTA = ("[PN130] falta la extension compilada en /x/build (se compila en el build de "
+         "la imagen): Marlin W4A8 corre sin escalas int16, unos 11% mas lento en "
+         "prefill")
+
+
+@pytest.mark.parametrize("lineas,ok", [
+    ([S16.format(r=0, v="si"), S16.format(r=1, v="si")], True),
+    ([FALTA, FALTA, FALTA, S16.format(r=0, v="no"), S16.format(r=1, v="no")], False),
+    ([S16.format(r=0, v="si")], False),
+    ([FALTA], False),
+    ([FALTA, S16.format(r=0, v="si"), S16.format(r=1, v="si")], False),
+])
+def test_revisar_marlin_s16(tmp_path, lineas, ok):
+    """fila marlin_s16: cargada en los dos rangos y ningun aviso de que falta (el
+    registro de los quince arranques del 06-07/12: falta=3 y ninguna cargada)."""
+    log = tmp_path / "servidor.log"
+    log.write_text("\n".join(["(APIServer pid=0) INFO arrancando", *lineas]) + "\n")
+    panel = PanelFalso()
+    assert pq.revisar_marlin_s16(log, panel) is ok
+    assert panel.filas[-1].startswith("marlin_s16   " + ("ok " if ok else "MAL"))
+    assert f"falta={sum('falta la extension' in x for x in lineas)}" in panel.filas[-1]

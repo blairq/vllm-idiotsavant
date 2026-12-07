@@ -817,6 +817,13 @@ class Qwen4ExpForCausalLM(
             from vllm.logger import init_logger
 
             init_logger(__name__).info(lm_head_q4.describir(self.lm_head))
+        # [Q4 marlin_s16] si la extension de PN130 (Marlin W4A8 con escalas int16 con
+        # signo) cargo en este proceso: su "cargada" va por un logger sin salida a INFO
+        # y solo la falta se veia. pruebas_q4.py lo lee del registro (fila marlin_s16).
+        from vllm.idiotsavant import lm_head_q4, marlin_s16
+        from vllm.logger import init_logger
+
+        init_logger(__name__).info(lm_head_q4.describir_marlin_s16(marlin_s16))
 
     @staticmethod
     def get_model_state_cls():

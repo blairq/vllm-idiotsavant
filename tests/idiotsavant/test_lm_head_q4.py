@@ -92,3 +92,14 @@ def test_apagada_el_enganche_pone_pn139_como_hoy():
 def test_los_archivos_del_27b_no_nombran_la_llave(archivo):
     texto = (pathlib.Path(lm_head_int4.__file__).parent / archivo).read_text()
     assert "LM_HEAD_BF16" not in texto and "lm_head_q4" not in texto
+
+
+def test_describir_marlin_s16():
+    from types import SimpleNamespace
+
+    si = lm_head_q4.describir_marlin_s16(SimpleNamespace(ACTIVO_Y_CARGADO=True,
+                                                         BUILD="/b"))
+    no = lm_head_q4.describir_marlin_s16(SimpleNamespace(ACTIVO_Y_CARGADO=False,
+                                                         BUILD="/b"))
+    assert si == "[Q4 marlin_s16] cargada si (/b)"
+    assert no == "[Q4 marlin_s16] cargada no (/b)"

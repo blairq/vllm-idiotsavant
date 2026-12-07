@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4: el lm_head en bf16 con ``VLLM_Q4_LM_HEAD_BF16=1`` y lo que quedo al cargar.
+"""Qwen4: el lm_head en bf16 con ``VLLM_Q4_LM_HEAD_BF16=1`` y lo que quedo al cargar
+(tambien si la extension ``marlin_s16`` de PN130 cargo: ``describir_marlin_s16``).
 
 PN139 (``lm_head_int4.py``, RTN int4 g128 con la entrada int8) y PN77 (fp8) se ponen
 desde el recorrido de ``process_weights_after_loading`` del cargador, que reconoce el
@@ -39,3 +40,13 @@ def describir(cabeza) -> str:
             f"{type(cabeza.quant_method).__name__}, peso {list(w.shape)} {w.dtype}, "
             f"PN139 {'si' if pn139 else 'no'}, entrada "
             f"{'int8 por token' if int8 else 'en el dtype del modelo'}")
+
+
+PREFIJO_S16 = "[Q4 marlin_s16]"
+
+
+def describir_marlin_s16(marlin_s16) -> str:
+    """Si la extension de PN130 quedo cargada en este proceso (``ACTIVO_Y_CARGADO``:
+    sin ella el Marlin W4A8 va por el kernel de vLLM) y de donde."""
+    return (f"{PREFIJO_S16} cargada {'si' if marlin_s16.ACTIVO_Y_CARGADO else 'no'} "
+            f"({marlin_s16.BUILD})")

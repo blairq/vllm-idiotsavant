@@ -1203,6 +1203,21 @@ def revisar_lm_head(log: pathlib.Path, panel: Panel, bf16: bool) -> bool:
     return ok
 
 
+def revisar_marlin_s16(log: pathlib.Path, panel: Panel) -> bool:
+    """Fila ``marlin_s16``: si la extension de PN130 cargo en cada rango (``[Q4
+    marlin_s16] cargada si/no`` que escribe el Qwen4 despues de cargar) y cuantas
+    veces aparece el aviso de que falta. Ok: cargada en los dos rangos y ningun aviso.
+    Sin la extension el Marlin W4A8 va por el kernel de vLLM (mas lento en prefill)."""
+    texto = log.read_text(errors="replace")
+    por_rango = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 marlin_s16\] cargada (\w+)",
+                                texto))
+    falta = texto.count("[PN130] falta la extension compilada")
+    ok = por_rango == {"0": "si", "1": "si"} and falta == 0
+    rangos = ", ".join(f"TP{r} {v}" for r, v in sorted(por_rango.items()))
+    panel.anotar(f"marlin_s16   {'ok' if ok else 'MAL'} cargada: "
+                 f"{rangos or 'sin linea'}; falta={falta}")
+    return ok
+
 def revisar_lm_head_bf16(log: pathlib.Path, panel: Panel) -> None:
     if not revisar_lm_head(log, panel, True):
         raise SystemExit(
@@ -1311,6 +1326,7 @@ def main() -> None:
             llaves_q4.revisar(a, globals(), log, panel, datos)
             if not a.lm_head_bf16:
                 revisar_lm_head(log, panel, False)
+            revisar_marlin_s16(log, panel)
             kv_tokens, bloque_atencion = kv_del_registro(log)
             fila["kv_tokens"] = "" if kv_tokens is None else kv_tokens
             fila["bloque_atencion"] = "" if bloque_atencion is None else bloque_atencion
