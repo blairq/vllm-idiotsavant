@@ -481,7 +481,8 @@ def test_precision_mixta_y_lm_head(chico, tmp_path):
         if k not in {"hc_lectura", "hc_lectura_capas", "hc_ruido", "hc_correccion",
                      "pesos_bf16", "pesos_int8", "int8_grupo", "pesos_capas",
                      "lm_head", "lm_head_pesos", "rotar_capas", "a8_servido",
-                     "atencion_bf16", "ple", "ple_original", "ple_codigos"}
+                     "atencion_bf16", "ple", "ple_original", "ple_codigos",
+                     "ple_proy"}
     }
 
 
@@ -1243,3 +1244,89 @@ def test_variantes_de_filas_ple():
     r1 = est.ruido_fijo(np.array([5, 9, 5]), 128)
     np.testing.assert_array_equal(r1[0], r1[2])
     assert abs(float(r1.std()) - 1) < 0.1 and not np.array_equal(r1[0], r1[1])
+
+
+def test_proyecciones_ple_int8(chico, tmp_path):
+    """--ple-proy: key_proj y value_proj con el peso de ple_proy_int8_q4 (W.R int8
+    por fila, las dos juntas). La capa 0 queda igual y la 1 cambia; int8r (entrada
+    int8 por token) se aleja mas que w8r (solo el peso) y las dos poco; el peso
+    rotado queda a menos de medio paso de int8 de W.R y desrotado cerca de W; la escala
+    global doblada solo cambia s; y --ple-proy-variantes deja el .npz de la
+    simulacion entera y borra su carpeta."""
+    from vllm.idiotsavant import ple_proy_int8_q4 as pp
+
+    ple = base.modelo_chico().model.layers[1].ple
+    wk, wv = ple.key_proj.weight.data, ple.value_proj.weight.data
+    d = pp.convertir(wk, wv)
+    K = wk.shape[1]
+    assert d["q"].dtype == torch.int8 and d["q"].shape == (wk.shape[0] + wv.shape[0], K)
+    W0 = torch.cat([wk, wv]).double()
+    Wr = cuant.rotar(W0, K, cuant.signos(K))
+    err = (pp.peso_efectivo(d).double() - Wr).abs().amax(1)
+    assert (err <= 0.5 * d["s"].double() * (1 + 1e-5)).all()
+    W = cuant.desrotar(pp.peso_efectivo(d).double(), K, cuant.signos(K))
+    assert float((W - W0).norm() / W0.norm()) < 0.01
+    d2 = pp.convertir(wk, wv, g=0.37)
+    assert torch.equal(d2["q"], d["q"])
+    assert torch.equal(d2["s"], d["s"] * torch.tensor(0.37, dtype=torch.float32))
+    assert pp.huella(wk, wv, 1.0) != pp.huella(wk, wv, 0.37)
+
+    errores = {}
+    for v in ("w8r", "int8r"):
+        c, _ = simular(chico, tmp_path / v, sim.Receta(**APAGADO, ple_proy=v))
+        np.testing.assert_array_equal(estado(c, "c00p0"), estado(chico.ref, "c00p0"))
+        a, b = estado(c, "c01p0"), estado(chico.ref, "c01p0")
+        assert not np.array_equal(a, b), v
+        errores[v] = float(np.linalg.norm(a - b) / np.linalg.norm(b))
+    print(f"\nerror relativo del estado de la capa 1 contra la referencia: {errores}")
+    assert errores["w8r"] < errores["int8r"] < 0.02, errores
+
+    salida = tmp_path / "s" / "brazo.npz"
+    salida.parent.mkdir()
+    a = types.SimpleNamespace(salida=str(salida), trabajo=str(tmp_path / "t"),
+                              micro=MICRO, k=5, ref="", greedy=0, ple_variantes=[],
+                              ple_proy_variantes=["int8r"])
+    receta = sim.Receta(**APAGADO)
+    clave = {"receta": sim.clave_receta(receta), "pesos": "None", "etiqueta": "T1"}
+    sim._ple_variantes(a, None, None, chico.mod, chico.ids, None, chico.pasos, {},
+                       "T1", receta, clave, None)
+    assert not any((tmp_path / "t").glob("sim_*"))
+    r = np.load(salida.parent / "brazo+pleproy_int8r.npz")
+    c, _ = simular(chico, tmp_path / "e", sim.Receta(**APAGADO, ple_proy="int8r"))
+    entero = c.final(k=5)
+    for k in ("top_ids", "top_lp", "lp_real"):
+        np.testing.assert_array_equal(r[k], entero[k])
+
+
+def test_proyecciones_ple_int8_cuenta_de_la_placa():
+    """La cuenta de la placa (SK-42bf emulada + SK-56 emulado sobre la matriz junta)
+    contra la del simulador (rotacion fp32, int8 por token del nucleo, F.linear con el
+    peso efectivo): la misma que el lm_head int8 (test_lm_head_int8_q4_cpu), aca con
+    la forma de la PLE del 35B y la escala global doblada en s."""
+    import sk42bf_emu
+    from simular_w4a8 import LmHeadServido
+    from vllm.idiotsavant import ple_proy_int8_q4 as pp
+
+    g = torch.Generator().manual_seed(5)
+    wk = (torch.randn(pp.KEY, pp.HS, generator=g) * 0.02).to(torch.bfloat16)
+    wv = (torch.randn(pp.VALUE, pp.HS, generator=g) * 0.02).to(torch.bfloat16)
+    escala = 0.0123
+    d = pp.convertir(wk, wv, escala)
+    assert d["q"].shape == (pp.FILAS, pp.HS)
+    e = (torch.randn(8, pp.HS, generator=g) * 3).to(torch.float8_e4m3fn)
+    x = e.to(torch.bfloat16)
+    assert torch.equal(x.float(), e.float())  # e4m3 -> bf16 exacto
+    xq, sx = sk42bf_emu.sk42bf_had_q8(x.view(torch.int16).numpy().view(np.uint16),
+                                      pp.signos().numpy().astype(np.int32),
+                                      np.float32(1.0))
+    y = pp.emular(torch.from_numpy(xq), torch.from_numpy(sx), d)
+    k, v = pp.partir(y)
+    assert k.shape == (8, pp.KEY) and v.shape == (8, pp.VALUE)
+    d1 = pp.convertir(wk, wv)
+    W = pp.peso_efectivo(d1)
+    ref = LmHeadServido(W, True, (pp.HS, cuant.signos(pp.HS)))(
+        (e.float() * escala).to(torch.bfloat16))
+    rms = ref.float().pow(2).mean(1, keepdim=True).sqrt()
+    dist = float(((y.float() - ref.float()).abs() / rms).max())
+    print(f"\nplaca emulada contra simulador: max |dy| / rms {dist:.4f}")
+    assert dist < 0.05

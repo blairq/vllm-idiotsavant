@@ -1281,9 +1281,15 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 f"{hidden_states.shape[0]}"
             )
         embeddings = self.ple_embedding(input_ids, query_start_loc, ngram_context)
-        embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
-        key, _ = self.key_proj(embeddings)
-        value, _ = self.value_proj(embeddings)
+        if getattr(self, "q4_proy_i8", False):
+            # [Q4 PLE proy int8] VLLM_Q4_PLE_PROY_INT8: la escala FP8 va en los pesos.
+            from vllm.idiotsavant import ple_proy_int8_q4
+
+            key, value = ple_proy_int8_q4.proyectar(self, embeddings)
+        else:
+            embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
+            key, _ = self.key_proj(embeddings)
+            value, _ = self.value_proj(embeddings)
         token_count = hidden_states.shape[0]
         key = key.reshape(token_count, self.hc_count, self.hidden_size)
         query = hidden_states.reshape(token_count, self.hc_count, self.hidden_size)

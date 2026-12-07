@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4: el lm_head en bf16 con ``VLLM_Q4_LM_HEAD_BF16=1`` y lo que quedo al cargar
-(tambien si la extension ``marlin_s16`` de PN130 cargo: ``describir_marlin_s16``).
+"""Qwen4: el lm_head siempre con clase propia (bf16, o int8rg con
+``VLLM_Q4_LM_HEAD_INT8=1``) y lo que quedo al cargar (tambien si la extension
+``marlin_s16`` de PN130 cargo: ``describir_marlin_s16``). PN77/PN139 cerrados para el
+Qwen4 (DECISIONES, «Ganchos»): ``VLLM_Q4_LM_HEAD_BF16`` queda como sinonimo sin efecto.
 
 PN139 (``lm_head_int4.py``, RTN int4 g128 con la entrada int8) y PN77 (fp8) se ponen
 desde el recorrido de ``process_weights_after_loading`` del cargador, que reconoce el
@@ -26,13 +28,30 @@ class ParallelLMHeadQ4Bf16(ParallelLMHead):
     no termina en ``LMHead`` a proposito)."""
 
 
+class ParallelLMHeadQ4Int8(ParallelLMHead):
+    """El lm_head int8rg (``VLLM_Q4_LM_HEAD_INT8``, lm_head_int8_q4.py): carga el bf16
+    como siempre, sin PN139 ni PN77, y al cargar pasa a int8."""
+
+
 def clase() -> type[ParallelLMHead]:
-    return ParallelLMHeadQ4Bf16 if envs.VLLM_Q4_LM_HEAD_BF16 else ParallelLMHead
+    """La clase del lm_head del Qwen4 (y de su cabeza MTP): nunca ``ParallelLMHead``,
+    asi PN77/PN139 no la reconocen por nombre."""
+    if envs.VLLM_Q4_LM_HEAD_BF16 and envs.VLLM_Q4_LM_HEAD_INT8:
+        raise ValueError("VLLM_Q4_LM_HEAD_BF16 y VLLM_Q4_LM_HEAD_INT8 se excluyen")
+    if envs.VLLM_Q4_LM_HEAD_INT8:
+        return ParallelLMHeadQ4Int8
+    return ParallelLMHeadQ4Bf16
 
 
 def describir(cabeza) -> str:
     from vllm.idiotsavant.lm_head_int4 import MARCA
 
+    if getattr(cabeza, "q4_int8", None):
+        q = cabeza.q4i8_q
+        return (f"{PREFIJO} clase {type(cabeza).__name__}, metodo "
+                f"{type(cabeza.quant_method).__name__}, peso {cabeza.q4_int8} "
+                f"{list(q.shape)} {q.dtype} + escala {cabeza.q4i8_s.dtype} por fila, "
+                "PN139 no, entrada int8 rotada por token (SK-42bf + SK-56)")
     w = cabeza.weight
     pn139 = bool(getattr(cabeza, MARCA, False))
     int8 = getattr(cabeza, "pn139_igs", None) is not None

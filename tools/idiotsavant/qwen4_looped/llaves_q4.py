@@ -70,6 +70,8 @@ class Llave:
     entorno: tuple[tuple[str, str], ...] = ()
     # Modos con los que va (vacio: todos).
     modos: tuple[str, ...] = ()
+    # Sufijos de llaves que no van con esta.
+    excluye: tuple[str, ...] = ()
 
 
 LLAVES = (
@@ -111,12 +113,22 @@ LLAVES = (
           "revisar_ple_sk", ("log", "panel")),
     Llave("--ple-int4", "VLLM_Q4_PLE_INT4", "ple_int4",
           "servir con VLLM_Q4_PLE_INT4=1 (tabla PLE int4g32m; --modelo con el "
-          "checkpoint de convertir_ple_q4.py; sin SK-51 todavia)",
+          "checkpoint de convertir_ple_q4.py; la busqueda es SK-90)",
           "revisar_ple_int4", ("log", "panel")),
     Llave("--lm-head-bf16", "VLLM_Q4_LM_HEAD_BF16", "lm_head_bf16",
           "servir con VLLM_Q4_LM_HEAD_BF16=1 (el lm_head en bf16, sin PN139 ni PN77; "
           "vllm/idiotsavant/lm_head_q4.py)",
-          "revisar_lm_head_bf16", ("log", "panel")),
+          "revisar_lm_head_bf16", ("log", "panel"), excluye=("lm_head_int8",)),
+    Llave("--lm-head-int8", "VLLM_Q4_LM_HEAD_INT8", "lm_head_int8",
+          "servir con VLLM_Q4_LM_HEAD_INT8=1 (el lm_head int8rg de <modelo>-cabeza, "
+          "entrada rotada e int8 por token: SK-42bf + SK-56; "
+          "vllm/idiotsavant/lm_head_int8_q4.py)",
+          "revisar_lm_head_int8", ("log", "panel"), excluye=("lm_head_bf16",)),
+    Llave("--ple-proy-int8", "VLLM_Q4_PLE_PROY_INT8", "ple_proy_int8",
+          "servir con VLLM_Q4_PLE_PROY_INT8=1 (key_proj y value_proj de la PLE juntas "
+          "en int8, W R por fila, entrada rotada e int8 por token: SK-42bf + SK-56; "
+          "vllm/idiotsavant/ple_proy_int8_q4.py)",
+          "revisar_ple_proy_int8", ("log", "panel")),
     Llave("--gdn-sin-ceros", "VLLM_Q4_GDN_SIN_CEROS", "gdn_sin_ceros",
           "servir con VLLM_Q4_GDN_SIN_CEROS=1 (GDN en decode sin los dos rellenos de "
           "la salida, bit a bit; prende --gemm-juntas)",
@@ -231,7 +243,11 @@ def configuracion(a: argparse.Namespace) -> str:
 def prender(a: argparse.Namespace, ya_arriba: bool,
             datos: pathlib.Path | None = None) -> None:
     """Pone en el entorno las variables de las llaves pedidas (las hereda vLLM)."""
+    sufijos = {ll.sufijo for ll in prendidas(a)}
     for ll in prendidas(a):
+        if sufijos & set(ll.excluye):
+            raise SystemExit(f"{ll.opcion} no va con "
+                             f"{', '.join(sorted(sufijos & set(ll.excluye)))}")
         if ya_arriba:
             raise SystemExit(f"{ll.opcion} levanta el servidor: no va con --ya-arriba")
         if ll.modos and a.modo not in ll.modos:

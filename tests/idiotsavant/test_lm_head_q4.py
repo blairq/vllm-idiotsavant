@@ -54,8 +54,9 @@ def _cabeza(clase) -> nn.Module:
 
 
 def test_la_llave_elige_la_clase(monkeypatch):
+    # PN77/PN139 cerrados para el Qwen4: con o sin la llave, la clase propia.
     monkeypatch.delenv("VLLM_Q4_LM_HEAD_BF16", raising=False)
-    assert lm_head_q4.clase() is ParallelLMHead
+    assert lm_head_q4.clase() is lm_head_q4.ParallelLMHeadQ4Bf16
     monkeypatch.setenv("VLLM_Q4_LM_HEAD_BF16", "1")
     assert lm_head_q4.clase() is lm_head_q4.ParallelLMHeadQ4Bf16
     assert issubclass(lm_head_q4.ParallelLMHeadQ4Bf16, ParallelLMHead)

@@ -1435,22 +1435,26 @@ def revisar_ple_int4(log: pathlib.Path, panel: Panel) -> None:
         raise SystemExit(f"VLLM_Q4_PLE_INT4=1 no llego entero al modelo: ver {log}")
 
 
-def revisar_lm_head(log: pathlib.Path, panel: Panel, bf16: bool) -> bool:
+def revisar_lm_head(log: pathlib.Path, panel: Panel, bf16: bool,
+                    int8: bool = False) -> bool:
     """Fila ``lm_head``: lo que cada rango escribio de su lm_head ya cargado
     (``[Q4 lm_head]`` de vllm/idiotsavant/lm_head_q4.py: clase, metodo, dtype del peso,
-    PN139 y entrada). Con ``bf16`` (--lm-head-bf16) se espera el peso en bf16 sin
-    PN139; sin la llave, PN139 con la entrada int8 (el camino de siempre)."""
+    PN139 y entrada). Con ``int8`` (--lm-head-int8), int8rg sin PN139 con la entrada
+    int8 rotada; si no (con o sin --lm-head-bf16, que ya no cambia nada), el peso en
+    bf16 sin PN139: PN77/PN139 estan cerrados para el Qwen4 (``bf16`` queda por
+    compatibilidad)."""
     texto = log.read_text(errors="replace")
     por_rango = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 lm_head\] (.*)", texto))
 
     def bien_de(d):
-        if bf16:
-            return "PN139 no" in d and "torch.bfloat16" in d
-        return "PN139 si" in d and "int8 por token" in d
+        if int8:
+            return ("PN139 no" in d and "peso int8rg" in d and "torch.int8" in d
+                    and "entrada int8 rotada por token" in d)
+        return "PN139 no" in d and "torch.bfloat16" in d
 
     bien = [bien_de(d) for d in por_rango.values()]
     ok = set(por_rango) == {"0", "1"} and all(bien)
-    pedido = "bf16 pedido" if bf16 else "PN139 esperado"
+    pedido = "int8rg pedido" if int8 else "bf16 pedido"
     # Una fila por rango y abreviada: el panel corta cada fila a 140 caracteres; el
     # texto entero queda en el registro del servidor.
     for r in ("0", "1"):
@@ -1459,7 +1463,9 @@ def revisar_lm_head(log: pathlib.Path, panel: Panel, bf16: bool) -> bool:
             panel.anotar(f"lm_head      MAL {pedido} TP{r}: sin la linea [Q4 lm_head] "
                          "en el registro")
             continue
-        corto = (d.replace("clase ", "").replace("metodo ", "").replace("torch.", "")
+        corto = (d.replace("clase ", "").replace("ParallelLMHeadQ4Int8, ", "")
+                 .replace("MetodoLmHeadInt8, ", "").replace(" + escala", " +")
+                 .replace(" (SK-42bf + SK-56)", "").replace("metodo ", "").replace("torch.", "")
                  .replace("EmbeddingMethod", "")
                  .replace("entrada en el dtype del modelo", "entrada sin cuantizar"))
         panel.anotar(f"lm_head      {'ok' if bien_de(d) else 'MAL'} {pedido} "
@@ -1486,6 +1492,36 @@ def revisar_lm_head_bf16(log: pathlib.Path, panel: Panel) -> None:
     if not revisar_lm_head(log, panel, True):
         raise SystemExit(
             f"VLLM_Q4_LM_HEAD_BF16=1 no dejo el lm_head en bf16: ver {log}")
+
+
+def revisar_lm_head_int8(log: pathlib.Path, panel: Panel) -> None:
+    """Fila ``lm_head`` con --lm-head-int8 y la linea de carga ``[Q4 lm_head int8]``
+    de cada rango (carpeta, huellas, filas de la placa y MiB)."""
+    texto = log.read_text(errors="replace")
+    cargas = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 lm_head int8\] (.*)", texto))
+    for r in ("0", "1"):
+        d = cargas.get(r)
+        panel.anotar(f"lm_head i8   {'ok' if d else 'MAL'} TP{r}: "
+                     f"{(d or 'sin la linea [Q4 lm_head int8]')[:118]}")
+    if not (revisar_lm_head(log, panel, False, int8=True) and set(cargas) == {"0", "1"}):
+        raise SystemExit(
+            f"VLLM_Q4_LM_HEAD_INT8=1 no dejo el lm_head en int8rg: ver {log}")
+
+
+def revisar_ple_proy_int8(log: pathlib.Path, panel: Panel) -> None:
+    """Fila ``llave PLE proy int8``: la linea de carga ``[Q4 PLE proy int8]`` en los
+    dos rangos, con la capa PLE convertida y la escala de la tabla FP8 doblada."""
+    texto = log.read_text(errors="replace")
+    cargas = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 PLE proy int8\] (.*)", texto))
+    ok = set(cargas) == {"0", "1"} and all(
+        d.startswith("1 capa(s)") and "(tabla FP8)" in d for d in cargas.values())
+    for r in ("0", "1"):
+        d = cargas.get(r)
+        panel.anotar(f"llave PLE proy int8 {'ok ' if ok and d else 'MAL'} TP{r}: "
+                     f"{(d or 'sin la linea [Q4 PLE proy int8]')[:110]}")
+    if not ok:
+        raise SystemExit(
+            f"VLLM_Q4_PLE_PROY_INT8=1 no llego entero al modelo: ver {log}")
 
 
 def main() -> None:
@@ -1596,7 +1632,7 @@ def main() -> None:
             candado_gpu.anotar_memoria(panel, "con vLLM arriba")
             soltar_checkpoint(log, panel, borrador)
             llaves_q4.revisar(a, globals(), log, panel, datos)
-            if not a.lm_head_bf16:
+            if not (a.lm_head_bf16 or a.lm_head_int8):
                 revisar_lm_head(log, panel, False)
             revisar_marlin_s16(log, panel)
             kv_tokens, bloque_atencion = kv_del_registro(log)

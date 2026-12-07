@@ -23,16 +23,28 @@ import gzip
 import json
 import pathlib
 import sys
+from collections import defaultdict
 
 import pytest
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+import candado_gpu  # noqa: E402
 import llaves_q4  # noqa: E402
 import perfil_analisis_q4 as an  # noqa: E402
-import candado_gpu  # noqa: E402
 
 PERFIL = candado_gpu.datos() / "t" / "perfil"
+HC = "HC (Triton del fork, SK-40bbf/41bfm/52bf/53/54/55)"
+GEMM_ANTES = "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"
+ROUTER = "Router y orden de expertos (topk, SK-43)"  # nombre de los perfiles guardados
+COMPUERTA = "Compuerta del experto compartido"
+GEMVX = ("std::enable_if<!(false), void>::type internal::gemvx::kernel<int, int, "
+         "__nv_bfloat16, __nv_bfloat16, __nv_bfloat16, float, false, true, true, "
+         "false, 7, false, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<"
+         "__nv_bfloat16 const>>>")
+REDUCE = ("void reduce_1Block_kernel<float, 128, 7, cublasGemvTensorStridedBatched<"
+          "float>, cublasGemvTensorStridedBatched<__nv_bfloat16>, "
+          "cublasLtEpilogue_t>(float const*, float, int)")
 MARLIN_W4 = ("void marlin::Marlin<1125899906909960l, 1125899907892224l, "
              "1125899906909960l, 1125899906909960l, 128, 1, 4, 8, true, 4, 8, false>"
              "(int4 const*)")
@@ -56,16 +68,41 @@ MARLIN_A8 = ("void marlin::Marlin<1125899906909952l, 1125899907892224l, "
     (MARLIN_W4, "Lineales W4 (Marlin)"),
     (MARLIN_A8, "Lineales W4A8 (Marlin, activacion int8)"),
     ("ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_tn",
-     "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
+     an.GEMM_BF16),
     ("merge_16x16_to_64x64_inverse_kernel", "GDN (Triton de FLA)"),
     ("kernel_que_no_existe", an.RESTO),
+    # HC int8 (SK-52..55), lm_head int8 (SK-56) y la cuBLAS que quedaba en otra
+    # categoria: gemvx (router sin SK-43 y value_proj de la PLE) y las GEMV de cuBLAS.
+    ("sk52bf_hc_norma_down", HC),
+    ("sk53_hc_norma_down_i8", HC),
+    ("sk54_hc_compuerta_i8", HC),
+    ("sk55_hc_lectura_i8", HC),
+    ("sk56_cabeza_i8_m1", "lm_head W8A8 (SK-56)"),
+    ("sk56_cabeza_i8_m2", "lm_head W8A8 (SK-56)"),
+    # Los de las ramas unidas el 07-12 (llaves apagadas): en la categoria de su pieza.
+    ("sk60_gemv_w4a8_bf16", "Lineales W4 (Marlin)"),
+    ("sk59_ple_conv", "PLE y embeddings (n-gramas SK-51, tabla de vocabulario)"),
+    ("sk90_ple_i4", "PLE y embeddings (n-gramas SK-51, tabla de vocabulario)"),
+    ("sk81_hc_lectura_a8_filas", HC),
+    ("sk57_qsa_causal", "QSA e indexador (SK-46/47)"),
+    ("sk70_gdn_decode1", "GDN (Triton de FLA)"),
+    ("sk43bfm_router", "Router y orden de expertos (topk, SK-43bf)"),
+    ("sk24bfs_ar_slots", "All-reduce TP (NCCL, SK-24bf)"),
+    ("sk51_ple_ids", "PLE y embeddings (n-gramas SK-51, tabla de vocabulario)"),
+    (GEMVX, an.GEMM_BF16),
+    ("void gemv2N_kernel<int, int, __nv_bfloat16, __nv_bfloat16, float, 128, 32>",
+     an.GEMM_BF16),
+    ("void gemvNSP_kernel<__nv_bfloat16, __nv_bfloat16, float, 1, 32, 4, 1024>",
+     an.GEMM_BF16),
+    ("void gemmSN_TN_kernel<float, 128, 16, 2, 4, 4, 4, true>", an.GEMM_BF16),
+    (REDUCE, COMPUERTA),
     # Los que quedaban en el resto en la tanda del 06-12 (prefill y verificacion).
     ("void cutlass::Kernel2<cutlass_75_tensorop_bf16_s1688gemm_bf16_128x256_tn_align1>",
-     "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
+     an.GEMM_BF16),
     ("void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_64x64_64x6_tn_align8>",
-     "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
+     an.GEMM_BF16),
     ("ampere_s16816gemm_bf16_64x64_ldg8_stages_64x5_tn",
-     "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
+     an.GEMM_BF16),
     ("_k_spec", "GDN (Triton de FLA)"),
     ("_k_escribir_par", "GDN (Triton de FLA)"),
     ("_k_meta_spec", "GDN (Triton de FLA)"),
@@ -136,8 +173,7 @@ def test_pasos_decode_y_verificacion():
     assert r["pasos_con_40_capas"] == 1 and r["capas_con_tipo_distinto"] == 0
     assert r["capas_borrador_por_paso"] == 2
     cats = r["categorias"]
-    hc = "HC (Triton del fork, SK-40bbf/41bfm/52bf/53/54/55)"
-    assert cats[hc]["llamadas_por_paso"] == 40
+    assert cats[HC]["llamadas_por_paso"] == 40
     assert an.FUERA + "Expertos MoE (Marlin MoE; MTP: Triton fused_moe)" in cats
     assert an.FUERA + "Lineales W4A8 (Marlin, activacion int8)" in cats
 
@@ -460,3 +496,124 @@ def test_tsv_columnas_nuevas_y_filas_cortas(tmp_path):
     # Un script viejo con menos columnas que el archivo escribe con las del archivo.
     llaves_q4.agregar_fila(reg, ["fecha", "modo", "tg"], {"fecha": "f4", "tg": 1})
     assert reg.read_text().splitlines()[-1] == "f4\t\t1\t\t"
+
+
+# ------------------------------------------------ perfiles viejos con las categorias
+
+def _tsv(ruta):
+    import csv
+    with ruta.open() as f:
+        return list(csv.DictReader(f, delimiter="\t"))
+
+
+# Lo que cambia de categoria de un kernel.tsv viejo al analizar de nuevo: nada mas
+# que los nombres y la cuBLAS que estaba en otra categoria.
+CAMBIOS_ESPERADOS = {
+    (GEMM_ANTES, an.GEMM_BF16), ("HC (Triton del fork, SK-40/41)", HC),
+    (ROUTER, an.GEMM_BF16),  # gemvx
+    (GEMM_ANTES, COMPUERTA),  # reduce_1Block
+    # Los nombres de la principal del 07-12 (los SK por su nombre de archivo).
+    (ROUTER, "Router y orden de expertos (topk, SK-43bf)"),
+    ("A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)",
+     "A8: Hadamard y cuantizacion int8 (SK-23bf/42bf/42bfr)"),
+    ("All-reduce TP (NCCL, SK-24)", "All-reduce TP (NCCL, SK-24bf)"),
+    ("GDN (SK-50)", "GDN (Triton de FLA)"),
+    ("QSA e indexador (SK-44..47)", "QSA e indexador (SK-46/47)"),
+}
+
+
+@pytest.mark.parametrize("carpeta", sorted(
+    p.parent.name for p in PERFIL.glob("*/kernels.tsv")) or ["(ninguno)"])
+def test_perfiles_viejos_suman_lo_mismo(carpeta):
+    """Cada kernels.tsv guardado (solo lectura), recategorizado: todos los kernels
+    caen en una categoria, las sumas por traza, rango y fase no cambian, y solo se
+    mueven gemvx, reduce_1Block y los nombres nuevos."""
+    ruta = PERFIL / carpeta / "kernels.tsv"
+    if not ruta.exists():
+        pytest.skip("sin perfiles en datos/t/perfil")
+    filas = _tsv(ruta)
+    antes, ahora = defaultdict(float), defaultdict(float)
+    movidos = set()
+    for f in filas:
+        clave = (f["traza"], f["rango"], f["fase"])
+        us = float(f["us_por_paso"])
+        nueva = an.categoria(f["kernel"])
+        antes[clave] += us
+        ahora[clave] += us
+        assert nueva in {c for c, _ in an.CATEGORIAS} | {an.RESTO}
+        if nueva != f["categoria"]:
+            movidos.add((f["categoria"], nueva))
+            if (f["categoria"], nueva) == (ROUTER, an.GEMM_BF16):
+                assert "gemvx" in f["kernel"]
+            if nueva == COMPUERTA:
+                assert "reduce_1Block" in f["kernel"]
+    assert movidos <= CAMBIOS_ESPERADOS, movidos - CAMBIOS_ESPERADOS
+    for clave in antes:
+        assert ahora[clave] == pytest.approx(antes[clave])
+    # Las categorias recalculadas suman el total de cada fase.
+    por_cat = defaultdict(float)
+    for f in filas:
+        por_cat[(f["traza"], f["rango"], f["fase"], an.categoria(f["kernel"]))] += \
+            float(f["us_por_paso"])
+    for clave, total in antes.items():
+        suma = sum(v for k, v in por_cat.items() if k[:3] == clave)
+        assert suma == pytest.approx(total)
+
+
+def test_perfil_base_gemm_bf16_del_decode():
+    """El perfil base del 06-12 (q4-w4 sin llaves): la GEMM bf16 del decode largo es
+    la de antes mas la gemvx (router y value_proj) menos reduce_1Block."""
+    ruta = PERFIL / "base" / "kernels.tsv"
+    if not ruta.exists():
+        pytest.skip("sin el perfil base")
+    filas = [f for f in _tsv(ruta) if f["traza"] == "largo" and f["rango"] == "rango0"
+             and f["fase"] == "decode"]
+    assert filas
+
+    def us(pred):
+        return sum(float(f["us_por_paso"]) for f in filas if pred(f))
+    antes = us(lambda f: f["categoria"] == GEMM_ANTES)
+    gemvx = us(lambda f: "gemvx" in f["kernel"])
+    reduce = us(lambda f: "reduce_1Block" in f["kernel"])
+    ahora = us(lambda f: an.categoria(f["kernel"]) == an.GEMM_BF16)
+    assert gemvx > 0 and reduce > 0
+    assert ahora == pytest.approx(antes + gemvx - reduce)
+
+
+def _paso_prefill(ts0, eid, tokens):
+    ev = _paso(ts0, f"execute_context_1({tokens})_generation_0(0)", eid)
+    return ev
+
+
+def test_trozos_de_prefill_por_categoria():
+    """Cada trozo de prefill trae sus categorias, que suman sus kernels, y la tabla
+    por trozo sale con una fila por trozo."""
+    ev = _paso_prefill(0, 1, 2048) + _paso_prefill(2000, 2, 2048) \
+        + _paso_prefill(4000, 3, 300)
+    pasos, _ = an.pasos_de_traza(_traza(ev))
+    trozos = [an.desglose_trozo(p) for p in pasos if p["fase"] == "prefill"]
+    assert [t["tokens"] for t in trozos] == [2048, 2048, 300]
+    for t in trozos:
+        assert sum(t["categorias"].values()) == pytest.approx(t["us_kernels"])
+        assert t["categorias"][HC] == pytest.approx(40.0)
+    tabla = an.tabla_trozos("Prefill", trozos)
+    filas = [ln for ln in tabla.splitlines() if ln.startswith("| ") and
+             ln.split("|")[1].strip().isdigit()]
+    assert len(filas) == 3
+    assert an.tabla_trozos("Prefill", []) == ""
+
+
+def test_trozos_de_la_traza_real():
+    """La traza larga del perfil base (si esta): por cada trozo, las categorias suman
+    los kernels; los trozos llenos son de 2048 tokens."""
+    trazas = sorted((PERFIL / "trazas_base").glob("largo__*rank0*.json.gz"))
+    if not trazas:
+        pytest.skip("sin la traza larga del perfil base del 06-12")
+    cfg = json.loads((RAIZ.parent / "datos/q4-w4/config.json").read_text())
+    r = an.analizar_traza(trazas[0], cfg)
+    trozos = r["fases"]["prefill"]["trozos"]
+    assert len(trozos) >= 10
+    assert max(t["tokens"] for t in trozos) == 2048
+    for t in trozos:
+        assert sum(t["categorias"].values()) == pytest.approx(t["us_kernels"])
+    assert "| 1 | 2048 |" in an.tabla_trozos("Prefill", trozos)

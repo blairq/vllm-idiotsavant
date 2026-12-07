@@ -24,6 +24,8 @@ import statistics
 from collections import defaultdict
 
 CAPAS = 40
+GEMM_BF16 = ("GEMM bf16 de cuBLAS (HC de varias filas, PLE key/value, lm_head bf16, "
+             "router sin SK-43bf)")
 
 # (categoria, patron sobre el nombre del kernel). Gana la primera que coincide; el
 # orden importa (lm_head W4A8 antes que los Marlin W4; los SK del fork antes que los
@@ -31,29 +33,38 @@ CAPAS = 40
 CATEGORIAS: list[tuple[str, str]] = [
     ("Lineales W4A8 (Marlin, activacion int8)",
      r"^void marlin::Marlin<1125899906909952|_per_token_quant_int8"),
-    ("Lineales W4 (Marlin)", r"^void marlin::Marlin<"),
+    ("Lineales W4 (Marlin)", r"^void marlin::Marlin<|^sk60"),
     # fused_moe_kernel: el MoE de la cabeza MTP, que va por el Triton de vLLM.
     ("Expertos MoE (Marlin MoE; MTP: Triton fused_moe)",
      r"marlin_moe_wna16|^fused_moe_kernel$"),
     ("All-reduce TP (NCCL, SK-24bf)",
      r"(?i)nccl|cross_device_reduce|all_gather|allgather|^sk24"),
+    # La GEMV bf16 de cuBLAS (gemvx) no va aca: sin SK-43 es la del router, pero
+    # tambien es value_proj de la PLE; va con las GEMM bf16 de cuBLAS.
     ("Router y orden de expertos (topk, SK-43bf)",
-     r"topkGating|moe_align|count_and_sort|moe_sum|gemvx|^sk43"),
+     r"topkGating|moe_align|count_and_sort|moe_sum|^sk43"),
     ("HC (Triton del fork, SK-40bbf/41bfm/52bf/53/54/55)",
-     r"^_hc_|^sk40|^sk41|^sk5[2-5]"),
+     r"^_hc_|^sk40|^sk41|^sk5[2-5]|^sk8[01]"),
+    ("lm_head W8A8 (SK-56)", r"^sk56"),
     ("A8: Hadamard y cuantizacion int8 (SK-23bf/42bf/42bfr)",
      r"^sk2[356]|^sk42|had_q8|_quant_int8|abs_amax_clamp|^sk_fwht"),
-    ("GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)",
+    # Compuerta del experto compartido sin SK-43: dot_kernel y su reduce_1Block (la
+    # firma de reduce_1Block lleva cublasLt, por eso va antes de las GEMM bf16).
+    ("Compuerta del experto compartido",
+     r"dot_kernel|reduce_1Block|sigmoid_kernel_cuda|^triton_poi_fused_mul_sigmoid_view"),
+    # Lo que queda en cuBLAS/cutlass en bf16: la HC con mas de 1 fila (o sin la HC
+    # int8), key_proj y value_proj de la PLE, el lm_head con --lm-head-bf16 y el
+    # router sin SK-43. Antes se llamaba "GEMM bf16 (cuBLAS/cutlass: proyecciones
+    # HC, PLE)" y la gemvx iba en el router.
+    (GEMM_BF16,
      r"cutlass_80_wmma|cutlass_80_tensorop_(bf16|s16816gemm_bf16)"
      r"|cutlass_75_tensorop_bf16|splitKreduce|ampere_bf16_s\d+gemm|ampere_s\d+gemm_bf16"
-     r"|sm80_xmma_gemm|cublasLt|gemv2T|gemmk1"),
+     r"|sm80_xmma_gemm|cublasLt|gemv2T|gemv2N|gemvNSP|gemmSN|gemvx|gemmk1"),
     # Compuerta de salida de la atencion QSA (sigmoide fusionada con el Marlin):
     # una por capa QSA, va con la QSA y no con la compuerta del compartido.
     ("QSA e indexador (SK-46/47)",
      r"qsa|persistent_topk|qk_rmsnorm_rope|reshape_and_cache|^sk4[4-7]"
      r"|marlin_gemm_mul_sigmoid|q4_a8_q8_sigmoid|^memset32$"),
-    ("Compuerta del experto compartido",
-     r"dot_kernel|reduce_1Block|sigmoid_kernel_cuda|^triton_poi_fused_mul_sigmoid_view"),
     ("SiLU·mul", r"act_and_mul|silu_kernel"),
     ("GDN (Triton de FLA)",
      r"gated_delta|causal_conv1d|layer_norm_fwd|gdn|chunk_|solve_tril|recompute_w_u"
@@ -62,7 +73,7 @@ CATEGORIAS: list[tuple[str, str]] = [
     ("Atencion densa (flash-attn y RoPE: borrador DFlash)",
      r"flash_fwd|rotary_embedding"),
     ("PLE y embeddings (n-gramas SK-51, tabla de vocabulario)",
-     r"conv_depthwise|^sk51|vocab_parallel_embedding"),
+     r"conv_depthwise|^sk51|^sk59|^sk90|vocab_parallel_embedding"),
     ("Normas (RMSNorm)", r"rmsnorm|rms_norm|mean_mul_pow_rsqrt"),
     ("Armado del paso y muestreo (vLLM)",
      r"^_[a-z_]+_kernel$|ArgMax|flashinfer|sampl|Memcpy (DtoH|HtoD)|memcpy32_post"
@@ -358,6 +369,52 @@ def resumir_fase(pasos: list[dict], tipos: list[str]) -> dict:
     }
 
 
+def desglose_trozo(p: dict) -> dict:
+    """Un trozo de prefill: tokens, us de kernels, periodo y us por categoria (con el
+    prefijo ``fuera:`` para lo de despues de la capa 40). La suma de las categorias
+    es ``us_kernels``. Los trozos de un prefill largo no cuestan lo mismo: la QSA
+    crece con el contexto ya escrito."""
+    cats: dict[str, float] = defaultdict(float)
+    for _, campo, prefijo in LADOS:
+        for e in p.get(campo, []):
+            cats[prefijo + categoria(e["name"])] += float(e["dur"])
+    return {"tokens": p["ctx"][1],
+            "us_kernels": sum(float(e["dur"]) for e in _todos(p)),
+            "periodo_us": p["periodo"], "kernels": len(_todos(p)),
+            "categorias": dict(sorted(cats.items(), key=lambda kv: -kv[1]))}
+
+
+COLUMNAS_TROZOS = 7
+
+
+def tabla_trozos(titulo: str, trozos: list[dict]) -> str:
+    """Tabla markdown por trozo de prefill: las ``COLUMNAS_TROZOS`` categorias de mas
+    tiempo sumando todos los trozos y el resto en "otras" (ms por trozo)."""
+    if not trozos or not any("categorias" in t for t in trozos):
+        return ""
+    tot: dict[str, float] = defaultdict(float)
+    for t in trozos:
+        for k, v in t.get("categorias", {}).items():
+            tot[k] += v
+    cols = [k for k, _ in sorted(tot.items(), key=lambda kv: -kv[1])][:COLUMNAS_TROZOS]
+    lineas = [f"### {titulo}", "",
+              "ms de kernels por trozo, en orden; las columnas son las categorias de "
+              "mas tiempo en el prefill entero (nombre corto).", "",
+              "| Trozo | Tokens | Periodo | Suma de kernels | "
+              + " | ".join(k.split(" (")[0] for k in cols)
+              + " | otras |",
+              "| ---: | ---: | ---: | ---: | " + " | ".join("---:" for _ in cols)
+              + " | ---: |"]
+    for i, t in enumerate(trozos):
+        c = t.get("categorias", {})
+        otras = t["us_kernels"] - sum(c.get(k, 0.0) for k in cols)
+        lineas.append(
+            f"| {i + 1} | {t['tokens']} | {_ms(t.get('periodo_us'))} | "
+            f"{_ms(t['us_kernels'])} | "
+            + " | ".join(_ms(c.get(k, 0.0)) for k in cols) + f" | {_ms(otras)} |")
+    return "\n".join(lineas) + "\n"
+
+
 def memoria_torch(traza: dict) -> dict:
     """Asignado y reservado por el asignador de torch durante la traza (GPU)."""
     mem = [e["args"] for e in traza.get("traceEvents", [])
@@ -385,10 +442,7 @@ def analizar_traza(ruta: pathlib.Path, config: dict | None,
             mayor = max(p["ctx"][1] for p in ps)
             llenos = [p for p in ps if p["ctx"][1] == mayor]
             salida["fases"]["prefill"] = resumir_fase(llenos, tipos)
-            salida["fases"]["prefill"]["trozos"] = [
-                {"tokens": p["ctx"][1], "us_kernels": sum(
-                    float(e["dur"]) for e in _todos(p)),
-                 "periodo_us": p["periodo"]} for p in ps]
+            salida["fases"]["prefill"]["trozos"] = [desglose_trozo(p) for p in ps]
         elif f in ("decode", "verificacion", "mixto"):
             # El primer paso de decode despues del prefill sale lento (lo arma el
             # host): fuera del promedio si hay mas de uno.

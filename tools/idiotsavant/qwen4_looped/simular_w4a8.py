@@ -146,6 +146,11 @@ MIXTA["todas"] = MIXTA["densas"] + EXPERTOS
 # int8r, int8rg, int8g e int4rg.
 CABEZA = ("int8r", "int8rg", "int8g", "int4rg")
 LM_HEAD = ("bf16", "int4a8", "int4", "int8", *CABEZA)
+# key_proj y value_proj de la PLE (las dos de la tabla de n-gramas, juntas [10240,
+# 2048]): bf16 (como hoy, cuBLAS), int8r (como las serviria VLLM_Q4_PLE_PROY_INT8:
+# W.R int8 por fila de ple_proy_int8_q4.convertir y la entrada rotada H2048 en int8
+# por token, SK-42bf + SK-56) o w8r (solo el peso: la entrada rotada en fp32).
+PLE_PROY = ("bf16", "int8r", "w8r")
 # Familias que se pueden rotar (las que rota `cuant.rotacion_de`); down_proj incluye
 # la del experto compartido.
 ROTABLES = (
@@ -243,6 +248,8 @@ class Receta:
     ple_original: str = ""
     # Los codebooks de estudio_ple (--codigos) para pq1 y pq2.
     ple_codigos: str = ""
+    # key_proj y value_proj de la PLE (PLE_PROY).
+    ple_proy: str = "bf16"
     # Como se sirve (para medir cuanto se aleja la simulacion del servido):
     # a8_servido: las lineales W4 con A8 con las escalas de `escalas_a8_servidas` y la
     # cuenta exacta del kernel (peso fp32, entrada int8 sin redondear a bf16, salida en
@@ -265,6 +272,7 @@ class Receta:
             "int8_grupo": ("fila", "128"),
             "lm_head": LM_HEAD,
             "ple": estudio_ple.VARIANTES_PLE,
+            "ple_proy": PLE_PROY,
         }
         for campo, validos in opciones.items():
             if getattr(self, campo) not in validos:
@@ -382,7 +390,8 @@ def clave_receta(r: Receta) -> dict:
     defectos = {"int8_grupo": "fila", "pesos_capas": "", "lm_head": "bf16",
                 "lm_head_pesos": "",
                 "rotar_capas": "", "a8_servido": False, "atencion_bf16": False,
-                "ple": "fp8", "ple_original": "", "ple_codigos": ""}
+                "ple": "fp8", "ple_original": "", "ple_codigos": "",
+                "ple_proy": "bf16"}
     for k, defecto in defectos.items():
         if d[k] == defecto:
             del d[k]
@@ -1359,6 +1368,7 @@ class Simulador(referencia.Observador):
             return
         i = paso.capa
         self._ple(modulo)
+        self._ple_proy(modulo)
         tipo = self.cfg.layer_types[i]
         fila = {"paso": paso.nombre, "capa": i, "pasada": paso.pasada, "tipo": tipo}
         self.tabla[paso.nombre] = fila
@@ -1428,6 +1438,24 @@ class Simulador(referencia.Observador):
                                           original)
         self.ple_original = original
         self._asas.append(ple.register_forward_hook(self._ple_norma))
+
+    def _ple_proy(self, modulo) -> None:
+        """--ple-proy: key_proj y value_proj con el peso de ple_proy_int8_q4 (las dos
+        juntas, como en la placa) y, en int8r, la entrada por int8 por token. La
+        referencia ya escala las filas FP8 (g = 1 aca; servido, g va en s)."""
+        ple = getattr(modulo, "ple", None)
+        if ple is None or self.r.ple_proy == "bf16":
+            return
+        from vllm.idiotsavant import ple_proy_int8_q4 as pp
+
+        d = pp.convertir(ple.key_proj.weight.data.cpu(),
+                         ple.value_proj.weight.data.cpu())
+        W = pp.peso_efectivo(d).to(ple.key_proj.weight.device)
+        nk, K = ple.key_proj.weight.shape
+        rot = (K, cuant.signos(K))
+        a8 = self.r.ple_proy == "int8r"
+        ple.key_proj = LmHeadServido(W[:nk], a8, rot)
+        ple.value_proj = LmHeadServido(W[nk:], a8, rot)
 
     def _ple_norma(self, _m, args, y) -> None:
         """Cuanto suma la PLE al flujo: |salida| / |h| por token (h = la entrada de
@@ -2251,6 +2279,9 @@ def agregar_receta(ap) -> None:
     ap.add_argument("--ple-original", default="",
                     help="checkpoint con la tabla original en disco "
                     "(bf16c15, int8c15o)")
+    ap.add_argument("--ple-proy", default="bf16", choices=list(PLE_PROY),
+                    help="key_proj y value_proj de la PLE: int8r = como las serviria "
+                    "VLLM_Q4_PLE_PROY_INT8 (SK-42bf + SK-56)")
     ap.add_argument("--a8-servido", action="store_true",
                     help="escalas int16 de Marlin W4A8 por placa y cuenta exacta")
     ap.add_argument("--atencion-bf16", action="store_true",
@@ -2312,6 +2343,7 @@ def receta_de(a, pasos, **forzar) -> Receta:
                       else ""),
         ple_codigos=(getattr(a, "ple_codigos", "") or ""
                      if getattr(a, "ple_variante", "fp8") in estudio_ple.PQ else ""),
+        ple_proy=getattr(a, "ple_proy", "bf16"),
         a8_servido=getattr(a, "a8_servido", False),
         atencion_bf16=getattr(a, "atencion_bf16", False),
     )
@@ -2451,14 +2483,18 @@ def main():
                     help="el brazo de la receta otra vez con cada variante de la tabla "
                     "de n-gramas, una tras otra en este proceso; SALIDA+ple_V.npz por "
                     "variante y la carpeta de cada una se borra al terminarla")
+    ap.add_argument("--ple-proy-variantes", nargs="+", default=[],
+                    choices=[v for v in PLE_PROY if v != "bf16"],
+                    help="como --ple-variantes, con cada variante de key_proj y "
+                    "value_proj de la PLE; SALIDA+pleproy_V.npz por variante")
     agregar_receta(ap)
     a = ap.parse_args()
     nombre = pathlib.Path(a.tabla or a.trabajo).stem
-    if a.lm_head_variantes and a.ple_variantes:
+    if a.lm_head_variantes and (a.ple_variantes or a.ple_proy_variantes):
         ap.error("--lm-head-variantes y --ple-variantes van por separado")
     if a.lm_head_variantes:
         nombre += "+lm"
-    if a.ple_variantes:
+    if a.ple_variantes or a.ple_proy_variantes:
         nombre += "+ple"
     registro = candado_gpu.datos() / "t" / "sim" / f"avance_{nombre}.log"
     if a.fondo:
@@ -2571,7 +2607,7 @@ def _main(a, ap, panel) -> None:
     if a.lm_head_variantes:
         return _variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta,
                           receta, dir_sim)
-    if a.ple_variantes:
+    if a.ple_variantes or a.ple_proy_variantes:
         return _ple_variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta,
                               receta, clave_sim, datos)
     if panel is not None:
@@ -2669,12 +2705,19 @@ def _ple_variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta, rece
     """--ple-variantes: el brazo entero con cada variante de la tabla de n-gramas (la
     PLE entra en la capa 1: las capas siguientes cambian). Cada una en su carpeta
     sim_<huella> (la receta lleva la variante), su .npz en SALIDA+ple_V.npz y la
-    carpeta se borra al terminar (el estado final pesa ~1 GiB)."""
+    carpeta se borra al terminar (el estado final pesa ~1 GiB). Despues, igual, cada
+    variante de --ple-proy-variantes (key_proj y value_proj) en SALIDA+pleproy_V.npz."""
     if not a.salida:
         ap.error("--ple-variantes necesita --salida (nombre de los .npz)")
     if receta.ple != "fp8":
         ap.error("--ple-variantes parte de la receta con --ple-variante fp8")
+    if receta.ple_proy != "bf16":
+        ap.error("--ple-proy-variantes parte de la receta con --ple-proy bf16")
     salida = pathlib.Path(a.salida)
+    for v in getattr(a, "ple_proy_variantes", []):
+        _ple_proy_variante(a, panel, modelo, ids, resp, pasos, extra, etiqueta,
+                           dataclasses.replace(receta, ple_proy=v), clave_sim, datos,
+                           salida)
     for v in a.ple_variantes:
         orig = getattr(a, "ple_original", "") or ""
         if v in estudio_ple.CON_ORIGINAL and not orig:
@@ -2723,6 +2766,35 @@ def _ple_variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta, rece
         if panel is not None:
             panel.anotar(f"ok {texto}")
     texto = f"RAM del host: pico del proceso {pico_ram():.1f} GiB (ru_maxrss)"
+    print(texto, flush=True)
+    if panel is not None:
+        panel.anotar(f"ok {texto}")
+
+
+def _ple_proy_variante(a, panel, modelo, ids, resp, pasos, extra, etiqueta, rv,
+                       clave_sim, datos, salida) -> None:
+    """Una variante de --ple-proy-variantes: el brazo entero en su carpeta, su .npz y
+    la carpeta borrada (como cada una de --ple-variantes)."""
+    v = f"proy {rv.ple_proy}"
+    dir_v = pathlib.Path(a.trabajo) / (
+        f"sim_{huella(clave_sim | {'receta': clave_receta(rv)})}")
+    if panel is not None:
+        panel.etapa(f"ple {v}", 60 * 60)
+        panel.anotar(f"ok ple {v}: carpeta {dir_v.name}")
+    c, _ = simular(modelo, ids, pasos, extra, etiqueta, rv, dir_v, a.micro, datos,
+                   [Avance(panel, f"ple {v}")])
+    av = argparse.Namespace(**vars(a))
+    av.salida = str(salida.with_name(f"{salida.stem}+pleproy_{rv.ple_proy}.npz"))
+    anotar = None
+    if panel is not None:
+        def anotar(texto):
+            panel.anotar(texto[:4] + f"ple {v}: " + texto[4:])
+    referencia.informar(c, av, resp, anotar)
+    del c
+    gc.collect()
+    ocupa = sum(f.stat().st_size for f in dir_v.rglob("*") if f.is_file())
+    shutil.rmtree(dir_v)
+    texto = f"ple {v}: borrada {dir_v.name} ({ocupa / 2**30:.2f} GiB)"
     print(texto, flush=True)
     if panel is not None:
         panel.anotar(f"ok {texto}")

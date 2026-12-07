@@ -592,6 +592,22 @@ router):
 **Todo `pp_prosa` / `pp_codigo` de `pruebas.tsv` anterior al 07-12 12:48 no vale**: se
 midió en frío, con el primer prefill largo de la sesión y sus compilaciones adentro.
 
+### lm_head int8rg servido (`--lm-head-int8`)
+
+`VLLM_Q4_LM_HEAD_INT8=1` (`lm_head_int8_q4.py`) sirve `q4-w4r368-cabeza/lm_head_int8rg`
+(W R con la H2048 de A8, GPTQ int8 con escala fp32 por fila; en simulación a la par de
+bf16) con camino entero: SK-42bf (la misma de A8: bf16 → H2048 con signos → int8 por
+token) y SK-56 (kernel nuevo, `sk56_cabeza_i8.cu`: mma.sync m16n8k32 s8, acumulador
+s32; flotante solo el epílogo: s32 → fp32, dos productos y bf16, con contrato
+`PTX-FP`/`SASS-FP`). En este árbol no había W8A8: Marlin solo lleva entrada int8 con
+pesos de 4 bits, `marlin_s16` es W4A8 y `cutlass_scaled_mm` no está compilado. Peso por
+placa 242,5 MiB + 0,5 de escalas; el bf16 se libera al cargar. Contra el simulador: la
+salida de SK-56 es la de su cuenta, bit a bit con la emulación; el int8 de la entrada
+(punto fijo de SK-42bf) difiere del fp32 del simulador en 1 en ~1 de cada 10⁴ elementos
+(`test_lm_head_int8_q4_cpu.py`, `test_sk56.py`). Pendiente: fundir la rotación y el
+int8 en el mezclador final de la HC (SK-55 con C = 256) para ahorrar el lanzamiento de
+SK-42bf; las corridas de velocidad y de calidad.
+
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.
 
@@ -1183,6 +1199,66 @@ modelo:
 con la misma semilla, servir en modo `dflash` con SK-71 y comparar los logits de cada
 token aceptado contra servir sin especular (mismo prompt, greedy): debería dar
 idénticos en la GDN, y la diferencia que quede es de QSA/MoE con otro número de filas.
+### Lo que queda en cuBLAS bf16 (2026-12-07, rama `claude/qwen4-cublas`)
+
+El 19,7 % de «Proyecciones HC (cuBLAS bf16)» de la página es del perfil base del 06-12
+20:44 (`q4-w4` sin llaves, `ec4c8a42c0`) y le sumaba `key_proj` de la PLE (las HC solas
+son 19,2 %). Con la candidata, en decode, la HC de 1 fila va por SK-55 y el router y la
+compuerta del compartido por SK-43bf; quedan tres GEMV bf16 de cuBLAS por placa:
+lm_head (~0,55–0,68 ms, *estimado*: no hay perfil de la candidata), `ple.key_proj`
+(41,5 µs) y `ple.value_proj` (13,1 µs), medidos en los perfiles con llaves del 06-12.
+
+- **Análisis del perfil** (`perfil_analisis_q4.py`): SK-52..55 van con la HC; SK-56 en
+  «lm_head W8A8 (SK-56)»; la categoría de la cuBLAS se llama ahora «GEMM bf16 de cuBLAS
+  (HC de varias filas, PLE key/value, lm_head bf16, router sin SK-43)» y junta gemvx
+  (antes en el router: es la GEMV del router sin SK-43 y también `value_proj`),
+  gemv2N, gemvNSP y gemmSN; reduce_1Block va con la compuerta del compartido (su firma
+  lleva `cublasLt` y caía en la GEMM). En el base, la GEMM bf16 del decode largo pasa a
+  1.744 µs por paso (21,7 %). `tablas.md` suma una tabla del prefill trozo por trozo
+  (ms por categoría; la QSA crece de 39 a 71 ms del trozo 1 al 15 en el base) y
+  `perfil.json` trae `categorias` y `kernels` en cada trozo. Los perfiles guardados no
+  se reanalizaron (`analizar --pisar` reescribe la carpeta); el test los recategoriza
+  en memoria.
+
+- **Proyecciones de la PLE en int8** (`--ple-proy-int8`, `VLLM_Q4_PLE_PROY_INT8`,
+  apagada por defecto; `ple_proy_int8_q4.py`): `key_proj` + `value_proj` juntas en
+  [10.240, 2.048], W·R (H2048 con los signos del proyecto) int8 por fila, convertidas al
+  cargar con cache por huella; la escala global de la tabla FP8 va doblada en s (la
+  búsqueda FP8 pasa a bf16 sin multiplicar: exacto); SK-42bf + SK-56 (los del lm_head
+  int8, sin cambios). 20,0 MiB por placa en lugar de 40 de bf16. Sin correr en la placa:
+  ni tiempo ni KL servida. *Estimado*: 21 MB a ~850–936 GB/s más SK-42bf, ~25–30 µs por
+  paso contra 54,6 medidos (41,5 + 13,1); el prefill (2.048 filas) por SK-56 m2, sin
+  medir contra cuBLAS. Con la llave apagada el forward de `ple_layer.py` es el de antes
+  (un `getattr` y las mismas líneas). En el simulador `--ple-proy int8r` /
+  `--ple-proy-variantes int8r w8r` (sin correr con el 35B; en el modelo chico el estado
+  de la capa 1 se mueve 1,4 % con `int8r` y 0,8 % con `w8r`). La cuenta de la placa
+  emulada (SK-42bf de `sk42bf_emu` + SK-56) contra la del simulador: max |dy|/rms 0,030
+  con pesos al azar (incluye que la referencia redondea a bf16 la fila ya escalada).
+- **La tabla PLE en int8 por fila** (decisión del dueño), *sin implementar*: cada token
+  lee 16 filas de 128 (una por cabeza de n-grama), cada una con su escala. Lo que haría
+  falta para que esa entrada llegue entera a las proyecciones: (1) rotar por bloques de
+  128 (H128 con signos por cabeza, W·R con R diagonal por bloques) en vez de H2048, y
+  guardar la tabla ya rotada al convertirla: así SK-42bf y el paso a bf16 sobran; (2) en
+  SK-56, escala de entrada por bloque de K: hoy hay una `sx` por token y el acumulador
+  s32 cubre todo K; harían falta 16 acumuladores s32 (uno por bloque de 128, dos vueltas
+  del lazo de 64) sumados en fp32 con su `sx[t, bloque]` antes del epílogo — 16
+  productos y sumas fp32 más por salida, que cambian el contrato `PTX-FP`/`SASS-FP` del
+  kernel y piden leer 16 escalas por token; (3) SK-51 tendría que dar también las
+  escalas (sumadas entre placas como hoy los bytes: cada fila tiene un solo dueño).
+  Alternativa sin tocar SK-56: SK-51 desescala a bf16 y sigue SK-42bf (dos
+  cuantizaciones seguidas). SK-56 es del worktree `wt/hc-fusion`: no se tocó.
+- **La HC con más de una fila** (*no implementado*): `hc_int8_q4.py:336` manda 2–4 filas
+  a SK-40bbf + GEMM down/inject de cuBLAS + SK-41bfm, y `hc_q4.py:259` con más de 4
+  filas (`FILAS_SK41M`) vuelve al silu + F.linear (cuBLAS) + gate_mix del fork. En la
+  verificación de DFlash2 (8 filas), con lecturas medidas aparte: SK-40bbf 1,8 µs, la
+  GEMM down ~11,1 µs, silu + up + mezcla del fork 8,2 µs: ~21–23 µs por lectura, ~1,7–1,9
+  ms por paso de verificación (81 lecturas), *estimado*. Lo que haría falta: SK-55 con
+  T ≤ 16 filas (los pesos int8 de una lectura, 4,26 MB, se leen una vez para todas las
+  filas; el mma s8 m16 ya cubre 16 filas; norma, compuerta y escala por fila; la misma
+  barrera de grilla) y su emulación y test bit a bit con 1–16 filas como el de 1. Piso
+  *estimado* ~5–8 µs por lectura con 8 filas: ~0,4–0,65 ms por paso de verificación,
+  ~1,1–1,4 ms menos. El prefill (2.048 filas) se queda en cuBLAS: ahí manda la cuenta,
+  no los pesos.
 
 ## Qué hacer ahora
 

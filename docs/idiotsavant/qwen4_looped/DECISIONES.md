@@ -152,7 +152,7 @@ sk44 | principal | ?/? | si | ? | ? | no | no | no | no | reemplazado por sk46/s
 sk45 | principal | ?/? | si | ? | ? | no | no | no | no | reemplazado por sk46 (su emulacion es la especificacion de sk46), 07-12
 sk50 | principal | ?/? | si | si | ? | no | no | no | no | descartado: TP=1, arbol especulativo y estado fp16; lo rehace SK-70, 07-12
 sk50b | principal | ?/? | si | si | ? | no | no | no | no | descartado: como sk50; lo rehace SK-70, 07-12
-sk56 | claude/qwen4-hc-fusion | ?/- | si | ? | ? | si | no | no | no | en evaluacion (--lm-head-int8), 07-12
+sk56 | principal | */- | si | ? | ? | si | no | no | no | en evaluacion (--lm-head-int8; tambien --ple-proy-int8): lm_head int8rg x int8 (mma s8, acumulador s32), bit a bit contra su emulacion en la placa segun su rama (cublas/hc-fusion, ESTADO), unido apagado 07-12
 sk57 | principal | */? | si | si | si | si | no | no | no | en evaluacion (--qsa-prefill-sk): bit a bit en la placa; aislado gana en lista causal (T=2048, KV 4096: 835 us contra sk46 2.637), sk45_tiempo eaa1e0e403; tramo mixto T=2048 frio sk57+sk58 2.370 contra sk46 3.483 us, 0 filas distintas (datos/t/sk45/tiempo.log, 5e62d8c0a8), 07-12
 sk58 | principal | */? | si | si | si | si | no | no | no | en evaluacion (--qsa-prefill-sk): bit a bit en la placa; aislado gana en lista elegida (3.211 contra sk46 3.698 us), pierde en la verificacion T=8 (100,4 contra 26,9: queda sk46); tramo mixto T=2048 frio sk58 sola 2.865 contra sk46 3.483 us (sk57+sk58 2.370), 0 filas distintas, 07-12
 sk59 | principal | 1-8/? | si | si | si | si | no | no | no | en evaluacion (--ple-conv-sk): bit a bit en la placa; aislado gana (D=8192, tibio: T=1/2/4/8 4,05/4,57/5,30/5,61 us contra 30,26/88,23/76,55/76,89 del torch de decode), 07-12
@@ -202,6 +202,7 @@ llave_sin_entrada VLLM_Q4_HC_FUSION | 2026-12-07 | archivar sk52bf con VLLM_Q4_H
 llave_sin_entrada VLLM_Q4_QSA_PREFILL_CORTE | 2026-12-07 | parametro de --qsa-prefill-sk (corte 228, medido), no una llave: sale si se vuelve opcion de pruebas_q4
 llave_sin_entrada VLLM_Q4_VERIF_VOLCAR | 2026-12-07 | carpeta de volcado de verif_exacta_q4.py (la pone la herramienta), no una llave de servir: sale si pasa a la tabla de llaves
 llave_sin_entrada VLLM_Q4_GDN_SK71_Q8 | 2026-12-07 | rotacion fundida de SK-71 (paso [5]): medida, pierde con varias filas, apagada; sale si se archiva o si gana y pasa a la tabla de llaves
+llave_sin_entrada VLLM_Q4_LM_HEAD_INT8_DIR | 2026-12-07 | carpeta de la cabeza int8rg de --lm-head-int8 (por defecto <modelo>-cabeza), no una llave: sale si pasa a opcion de pruebas_q4
 sin_ptx_fp sk53 | 2026-12-07 | el contrato esta en claude/qwen4-hc-a8 (25a5f418b5): se cierra al unirla
 sin_ptx_fp sk54 | 2026-12-07 | el contrato esta en claude/qwen4-hc-a8 (25a5f418b5): se cierra al unirla
 sin_ptx_fp sk55 | 2026-12-07 | el contrato esta en claude/qwen4-hc-a8 (25a5f418b5): se cierra al unirla
@@ -233,7 +234,7 @@ por `*LMHead`). `test_decisiones_q4.py` falla si aparece uno que no esté en est
 `PNNN` del resto de `vllm/`).
 
 ```ganchos
-vllm/idiotsavant/kernels_legacy/lm_head_fp8_method.py  PN77 y PN139: `_is_lm_head` por `*LMHead`, sin llave (`_is_enabled` da True), desde el recorrido de `process_weights_after_loading` (model_loader/utils.py)
+vllm/idiotsavant/kernels_legacy/lm_head_fp8_method.py  PN77 y PN139: `_is_lm_head` por `*LMHead`, sin llave (`_is_enabled` da True), desde el recorrido de `process_weights_after_loading` (model_loader/utils.py) (el Qwen4 ya no le llega: clase propia siempre, 07-12)
 vllm/idiotsavant/norma_q8.py  PN156: `GemmaRMSNorm`; el Qwen4 no llama a `norma_q8.norma` (gdn_juntas recibe `_q156=None`)
 vllm/idiotsavant/gemm_juntas_q4.py  propio del Qwen4: `MarlinA8Q4Kernel`, detrás de VLLM_Q4_GEMM_JUNTAS
 vllm/idiotsavant/kv_sparse_gdn.py  G95: `MambaSpec`, solo con offload de KV (el Qwen4 no lo usa)
@@ -247,12 +248,13 @@ vllm/idiotsavant/suma_slots_q4.py  propio del Qwen4: `Qwen4ExpDecoderLayer`, det
 
 Estado:
 
-- **PN77/PN139: riesgo abierto, se cierra en el paso 1b del plan de unión** (ESTADO,
-  «Plan de unión»; decisión del dueño 07-12, autorizado tocar `lm_head_q4.py` y el modelo
-  en ese paso): el Qwen4 usa siempre su clase propia (bf16, o int8rg con
-  `--lm-head-int8`), `--lm-head-bf16` queda sin efecto, PN139 no se alcanza desde el
-  Qwen4 y una prueba fija que el 27B sigue igual. Hasta entonces lo frenan la llave
-  (en la candidata), la fila `receta` y la fila `lm_head` de pruebas_q4.
+- **PN77/PN139: cerrados para el Qwen4 al unir `claude/qwen4-cublas` (07-12, paso 1b)**:
+  `lm_head_q4.clase()` da siempre una clase propia (`ParallelLMHeadQ4Bf16`, o
+  `ParallelLMHeadQ4Int8` con `--lm-head-int8`), también la cabeza MTP (`nvidia/mtp.py`);
+  `--lm-head-bf16` queda como sinónimo sin efecto; la fila `lm_head` espera bf16 sin
+  PN139 con o sin la llave. Los dos archivos compartidos con el 27B no cambian y el 27B
+  sigue en `ParallelLMHead`: lo fija `test_pn77_y_pn139_cerrados_para_el_qwen4`. La
+  rama amd del Qwen4 no se tocó (sigue con `ParallelLMHead`).
 - PN156, G95, G98 y el árbol: no alcanzan al Qwen4 con su configuración de hoy
   (leído en el código; sin prueba que lo fije).
 - `gemm_juntas_q4`: es del Qwen4 y va con su llave.

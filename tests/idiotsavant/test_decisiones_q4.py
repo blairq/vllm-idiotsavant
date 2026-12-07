@@ -213,17 +213,26 @@ def test_ganchos_por_nombre_de_clase_anotados_en_decisiones():
     assert _ganchos_por_nombre() == anotados
 
 
-def test_el_lm_head_del_qwen4_con_la_llave_escapa_de_pn77_y_pn139():
-    """PN77 (y por el PN139) elige por nombre: ``*LMHead``. Con --lm-head-bf16 el
-    Qwen4 usa una clase cuyo nombre no termina asi; sin la llave usa ParallelLMHead y
-    el recorrido del cargador le pone PN139 (riesgo anotado en DECISIONES.md)."""
+@pytest.mark.parametrize("llaves", [{}, {"VLLM_Q4_LM_HEAD_BF16": "1"},
+                                    {"VLLM_Q4_LM_HEAD_INT8": "1"}])
+def test_pn77_y_pn139_cerrados_para_el_qwen4(monkeypatch, llaves):
+    """PN77 (y por el PN139) elige por nombre: ``*LMHead``. El Qwen4 usa siempre una
+    clase propia que no termina asi, con o sin llaves (paso 1b del plan de union), y
+    su cabeza MTP tambien; el 27B (``ParallelLMHead``) la sigue tomando como antes."""
+    import inspect
+
     from vllm.idiotsavant import lm_head_q4
     from vllm.idiotsavant.kernels_legacy.lm_head_fp8_method import _is_lm_head
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+    from vllm.models.qwen4_exp.nvidia import mtp
 
-    propia = object.__new__(lm_head_q4.ParallelLMHeadQ4Bf16)
-    assert not _is_lm_head(propia)
+    for k, v in llaves.items():
+        monkeypatch.setenv(k, v)
+    clase = lm_head_q4.clase()
+    assert clase is not ParallelLMHead and issubclass(clase, ParallelLMHead)
+    assert not _is_lm_head(object.__new__(clase))
     assert _is_lm_head(object.__new__(ParallelLMHead))
+    assert "ParallelLMHeadQ4Bf16(" in inspect.getsource(mtp)
 
 
 # --- Embudo de kernels (DECISIONES.md, «Embudo de kernels») ---
