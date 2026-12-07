@@ -101,12 +101,16 @@ def _escala(amax: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def gptq(W: torch.Tensor, H: torch.Tensor, damp: float = DAMP, bloque: int = 128):
+def gptq(W: torch.Tensor, H: torch.Tensor, damp: float = DAMP, bloque: int = 128,
+         orden: str = "ninguno"):
     """GPTQ (Frantar et al., 2022) W4 simetrico por grupo de 128, escalas fp16.
 
-    La escala de cada grupo se fija al entrar al grupo, sobre los pesos ya corregidos.
-    Sin reordenar columnas (actorder): no hace falta g_idx y Marlin lee los grupos
-    contiguos. Una columna con diag(H) == 0 es una entrada muerta: su peso va a cero.
+    orden "ninguno": columnas en su orden; la escala de cada grupo se fija al entrar
+    al grupo, sobre los pesos ya corregidos. orden "estatico" (actorder static de
+    llm-compressor): las escalas de cada grupo contiguo se fijan antes, sobre W, y las
+    columnas se cuantizan en orden de diag(H) descendente. En los dos los grupos son
+    los contiguos: sin g_idx, Marlin los lee igual. Una columna con diag(H) == 0 es
+    una entrada muerta: su peso va a cero.
 
     Args:
         W: [..., out, in], cualquier dtype. Con dimensiones de lote cuantiza varias
@@ -114,6 +118,7 @@ def gptq(W: torch.Tensor, H: torch.Tensor, damp: float = DAMP, bloque: int = 128
         H: [..., in, in], X^T X de las entradas de la lineal. Da igual su escala.
         damp: fraccion de la media de diag(H) que se suma a la diagonal.
         bloque: columnas que se corrigen antes de propagar el error al resto.
+        orden: "ninguno" o "estatico".
 
     Returns:
         (Q int8 en [-8, 7] como W, S fp16 [..., out, in / 128]).
@@ -127,6 +132,10 @@ def gptq(W: torch.Tensor, H: torch.Tensor, damp: float = DAMP, bloque: int = 128
     d[muertos] = 1
     W.masked_fill_(muertos.unsqueeze(-2), 0)
     d += damp * d.clone().mean(-1, keepdim=True)
+    if orden == "estatico":
+        return _gptq_estatico(W, H, bloque)
+    if orden != "ninguno":
+        raise ValueError(f"orden {orden!r}")
     Hinv = torch.linalg.cholesky(
         torch.cholesky_inverse(torch.linalg.cholesky(H)), upper=True
     )
@@ -150,6 +159,40 @@ def gptq(W: torch.Tensor, H: torch.Tensor, damp: float = DAMP, bloque: int = 128
             W1[..., i:] -= err.unsqueeze(-1) * Hi1[..., i, None, i:]
             E1[..., i] = err
         W[..., i2:] -= E1 @ Hinv[..., i1:i2, i2:]
+    return Q, S
+
+
+def _gptq_estatico(W: torch.Tensor, H: torch.Tensor, bloque: int):
+    """GPTQ con escalas fijas por grupo contiguo (de W ya sin las muertas) y columnas
+    en orden de diag(H) descendente; H ya amortiguada. Q y S en el orden original."""
+    inn = W.shape[-1]
+    S = _escala(W.unflatten(-1, (-1, G)).abs().amax(-1))  # [..., out, in/G]
+    perm = torch.argsort(H.diagonal(dim1=-2, dim2=-1), dim=-1, descending=True,
+                         stable=True)
+    Wp = W.gather(-1, perm.unsqueeze(-2).expand(W.shape))
+    idx = perm.unsqueeze(-1).expand(*perm.shape, inn)
+    Hp = H.gather(-2, idx).gather(-1, perm.unsqueeze(-2).expand(H.shape))
+    Hinv = torch.linalg.cholesky(
+        torch.cholesky_inverse(torch.linalg.cholesky(Hp)), upper=True
+    )
+    grupo = (perm // G).unsqueeze(-2).expand(W.shape)  # grupo original de cada col
+    Sp = S.float().gather(-1, grupo)  # escala de cada columna permutada
+    Qp = torch.zeros(W.shape, dtype=torch.int8, device=W.device)
+    for i1 in range(0, inn, bloque):
+        i2 = min(i1 + bloque, inn)
+        W1 = Wp[..., i1:i2].clone()
+        E1 = torch.zeros_like(W1)
+        Hi1 = Hinv[..., i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            sc = Sp[..., i1 + i]
+            w = W1[..., i]
+            q = (w / sc).round().clamp(-8, 7)
+            Qp[..., i1 + i] = q.to(torch.int8)
+            err = (w - q * sc) / Hi1[..., i, i, None]
+            W1[..., i:] -= err.unsqueeze(-1) * Hi1[..., i, None, i:]
+            E1[..., i] = err
+        Wp[..., i2:] -= E1 @ Hinv[..., i1:i2, i2:]
+    Q = torch.empty_like(Qp).scatter_(-1, perm.unsqueeze(-2).expand(W.shape), Qp)
     return Q, S
 
 
@@ -631,10 +674,24 @@ def guardar(tensores: dict, ruta: str) -> None:
 
 
 def cargar(ruta: str, dev="cpu") -> dict:
-    """Lee todos los tensores de un safetensors."""
-    from safetensors.torch import load_file
+    """Lee todos los tensores de un safetensors y saca el archivo de la cache de
+    paginas (ya esta copiado: en un scope con MemoryMax la cache cuenta)."""
+    from safetensors.torch import load
 
-    return load_file(ruta, device=str(dev))
+    # load_file deja los tensores sobre el mmap del archivo (paginas mapeadas, que no
+    # salen de la cache): se leen los bytes y se copian.
+    with open(ruta, "rb") as f:
+        t = load(f.read())
+    if str(dev) != "cpu":
+        t = {k: v.to(dev) for k, v in t.items()}
+    if hasattr(os, "posix_fadvise"):
+        fd = os.open(ruta, os.O_RDONLY)
+        try:
+            os.fdatasync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    return t
 
 
 # ------------------------------------------------------------------------ metricas

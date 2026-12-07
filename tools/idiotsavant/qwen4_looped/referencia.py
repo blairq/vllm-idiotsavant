@@ -33,8 +33,10 @@ los observadores: ver `Observador` y `FAMILIAS`.
 import argparse
 import dataclasses
 import functools
+import gc
 import hashlib
 import json
+import mmap as _mmap
 import os
 import pathlib
 import re
@@ -117,6 +119,58 @@ FAMILIAS = {
 }
 
 
+def soltar_paginas(ruta) -> None:
+    """Saca de la cache de paginas un archivo ya escrito (y bajado) o ya leido: en un
+    scope con MemoryMax la cache de los estados cuenta contra el limite."""
+    if not hasattr(os, "posix_fadvise") or not os.path.exists(ruta):
+        return
+    fd = os.open(ruta, os.O_RDONLY)
+    try:
+        os.fdatasync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+
+
+def soltar_filas(mm: np.memmap, s0: int, s1: int, escrito: bool = False) -> None:
+    """Saca de la cache (y del mapeo del proceso) las filas s0..s1-1 del primer eje
+    de un memmap: con estados de 17 GB (256 ventanas) la cache de un paso solo ya
+    llenaba un scope de 16G. Con `escrito`, primero las baja al disco."""
+    import mmap as _mmap
+
+    m = getattr(mm, "_mmap", None)
+    if m is None or s1 <= s0 or not hasattr(os, "posix_fadvise"):
+        return
+    fila = int(np.prod(mm.shape[1:])) * mm.dtype.itemsize
+    gran = _mmap.ALLOCATIONGRANULARITY
+    inicio = mm.offset - mm.offset % gran
+    delta = mm.offset - inicio
+    a = delta + s0 * fila
+    b = delta + s1 * fila
+    pag = _mmap.PAGESIZE
+    a0 = a - a % pag
+    b0 = min(len(m), -(-b // pag) * pag)
+    if escrito:
+        m.flush(a0, b0 - a0)
+    m.madvise(_mmap.MADV_DONTNEED, a0, b0 - a0)
+    fd = os.open(mm.filename, os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, inicio + a0, b0 - a0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+
+
+_LEIDOS: set[str] = set()
+
+
+def soltar_leidos() -> None:
+    """Saca de la cache los shards de pesos y de la tabla PLE leidos hasta aca: en un
+    scope con MemoryMax son la mayor parte de la cache (la tabla PLE, ~14 GB)."""
+    for ruta in sorted(_LEIDOS):
+        soltar_paginas(ruta)
+    _LEIDOS.clear()
+
+
 @functools.cache
 def _cabecera(ruta: str) -> tuple[dict, int]:
     """Cabecera de un safetensors y el desplazamiento donde empiezan los datos."""
@@ -134,10 +188,54 @@ def e4m3_a_fp32() -> np.ndarray:
     return (np.where(b & 0x80, -v, v)).astype(np.float32)
 
 
+def determinismo(dev: str = "cpu", hilos: int = 8) -> dict:
+    """Nivel 1 (misma maquina, mismos bits): algoritmos deterministas de torch,
+    cuBLAS con espacio de trabajo fijo, sin TF32, cuSOLVER para Cholesky y un numero
+    fijo de hilos en CPU. Hay que llamarla antes de tocar la placa. Devuelve lo que
+    hay que anotar en la ficha de la corrida (versiones y placa)."""
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_num_threads(hilos)
+    ficha = {"torch": torch.__version__, "hilos": hilos,
+             "cublas_workspace": os.environ["CUBLAS_WORKSPACE_CONFIG"]}
+    if str(dev).startswith("cuda") and torch.cuda.is_available():
+        torch.backends.cuda.preferred_linalg_library("cusolver")
+        ficha |= {"cuda": torch.version.cuda, "placa": torch.cuda.get_device_name(dev),
+                  "linalg": "cusolver"}
+    return ficha
+
+
+def _pedir_filas(ruta, ini: int, forma, filas: np.ndarray, tipo) -> None:
+    """POSIX_FADV_WILLNEED de cada fila (ordenadas, contiguas juntas): el disco las
+    lee en paralelo antes de copiarlas. Sin esto, la tabla de n-gramas (filas de
+    ~1 pagina, ~1 M distintas por capa a 256 ventanas) se leia de a un fallo de
+    pagina por vez (~6000 IOPS: minutos por capa)."""
+    if not len(filas):
+        return
+    b = forma[1] * np.dtype(tipo).itemsize
+    corte = np.nonzero(np.diff(filas) != 1)[0] + 1
+    desde = filas[np.r_[0, corte]]
+    hasta = filas[np.r_[corte - 1, len(filas) - 1]] + 1
+    fd = os.open(ruta, os.O_RDONLY)
+    try:
+        for a, z in zip((ini + desde * b).tolist(), ((hasta - desde) * b).tolist(),
+                        strict=True):
+            os.posix_fadvise(fd, a, z, os.POSIX_FADV_WILLNEED)
+    finally:
+        os.close(fd)
+
+
 class Tabla:
     """Filas de una matriz [n, d] guardada en uno o mas tensores safetensors, por mmap.
 
     Nunca se carga entera. Acepta F32, F16, BF16 y F8_E4M3 (con su escala global).
+    El mmap se abre en cada `filas` con MADV_RANDOM: sin lectura anticipada, la cache
+    es solo de las filas tocadas (con readahead la tabla PLE de 20 GB llenaba un scope
+    de 16G en un paso). Las paginas salen al terminar el paso (`soltar_leidos`).
     """
 
     def __init__(self, partes: list[tuple[str, str]], escala: float = 1.0):
@@ -149,11 +247,10 @@ class Tabla:
                 raise ValueError(f"{clave}: mezcla de tipos {self.tipo} y {t['dtype']}")
             self.tipo = t["dtype"]
             ini = base + t["data_offsets"][0]
-            self.mm.append(
-                np.memmap(ruta, _NUMPY[self.tipo], "r", ini, tuple(t["shape"]))
-            )
-        self.ini = np.cumsum([0] + [len(m) for m in self.mm])
-        self.filas_total, self.dim = int(self.ini[-1]), self.mm[0].shape[1]
+            self.mm.append((ruta, _NUMPY[self.tipo], ini, tuple(t["shape"])))
+        self.rutas = [m[0] for m in self.mm]
+        self.ini = np.cumsum([0] + [m[3][0] for m in self.mm])
+        self.filas_total, self.dim = int(self.ini[-1]), self.mm[0][3][1]
         self._e4m3 = e4m3_a_fp32() if self.tipo == "F8_E4M3" else None
 
     def _fp32(self, x: np.ndarray) -> np.ndarray:
@@ -174,7 +271,13 @@ class Tabla:
         for p in np.unique(parte):
             sel = np.nonzero(parte == p)[0]
             sel = sel[np.argsort(plano[sel], kind="stable")]
-            out[sel] = self._fp32(self.mm[p][plano[sel] - self.ini[p]])
+            ruta, tipo, ini, forma = self.mm[p]
+            _pedir_filas(ruta, ini, forma, np.unique(plano[sel] - self.ini[p]), tipo)
+            mm = np.memmap(ruta, tipo, "r", ini, forma)
+            mm._mmap.madvise(_mmap.MADV_RANDOM)
+            out[sel] = self._fp32(mm[plano[sel] - self.ini[p]])
+            del mm
+        _LEIDOS.update(self.rutas)
         if self.escala != 1.0:
             out *= self.escala
         return out.reshape(*idx.shape, self.dim)
@@ -211,8 +314,10 @@ class Pesos:
 
     def get(self, k: str, dev="cpu", dtype=None) -> torch.Tensor:
         """dtype solo se aplica a los tensores flotantes; los enteros no cambian."""
-        with safe_open(self.ruta(k), "pt", device="cpu") as f:
+        ruta = self.ruta(k)
+        with safe_open(ruta, "pt", device="cpu") as f:
             t = f.get_tensor(k)
+        _LEIDOS.add(ruta)
         if dtype is None or not t.is_floating_point():
             return t.to(dev)
         return t.to(dev, dtype)
@@ -554,12 +659,18 @@ class Corrida:
         tmp = self.dir / f"{nombre}.tmp.npy"
         forma = (self.N, self.L, ancho)
         mm = np.lib.format.open_memmap(tmp, "w+", self.mod.np_dtype, forma)
+        h = hashlib.sha256()
         for s0 in range(0, self.N, self.micro):
             s1 = min(self.N, s0 + self.micro)
             mm[s0:s1] = self.a_numpy(lotes(s0, s1))
+            h.update(np.ascontiguousarray(mm[s0:s1]).tobytes())
+            soltar_filas(mm, s0, s1, escrito=True)
         mm.flush()
         del mm
+        soltar_paginas(tmp)
         os.replace(tmp, self.dir / f"{nombre}.npy")
+        with open(self.dir / "huellas.tsv", "a") as f:
+            f.write(f"{nombre}\t{h.hexdigest()}\n")
 
     def _modulo(self, paso: Paso) -> nn.Module:
         if paso.tipo == "capa":
@@ -579,6 +690,8 @@ class Corrida:
             for o in self.obs:
                 o.lote(paso, s0, s1)
             xs = [self.a_torch(mm[s0:s1]) for mm in lee]
+            for mm in lee:
+                soltar_filas(mm, s0, s1)
             if paso.tipo == "capa":
                 y = modulo(xs[0], **self.mod.contexto(self.ids[s0:s1]))
             else:
@@ -591,9 +704,16 @@ class Corrida:
             return y
 
         self._escribir(paso.nombre, self.mod.ancho, lotes)
+        lee = None
+        for n in paso.lee:
+            soltar_paginas(self.dir / f"{n}.npy")
+        soltar_leidos()
         for a in asas:
             a.remove()
+        for sub in modulo.modules():  # el forward de `enganchar`: ciclo con el modulo
+            sub.__dict__.pop("forward", None)
         modulo = None
+        gc.collect()
         if str(self.mod.dev).startswith("cuda"):
             torch.cuda.empty_cache()
         for o in self.obs:
@@ -624,6 +744,7 @@ class Corrida:
                 "emb", self.mod.ancho, lambda s0, s1: self.mod.embeber(self.ids[s0:s1])
             )
             self._anotar("emb")
+            soltar_leidos()
         for k, paso in enumerate(self.pasos):
             if paso.nombre not in self.hechos:
                 self._paso(paso)
@@ -672,6 +793,7 @@ class Corrida:
                 r["top_lp"][s, p0:q1] = v[: q1 - p0].half().cpu().numpy()
                 real = lp[: q1 - p0].gather(-1, ids[s, p0 + 1 : q1 + 1, None])
                 r["lp_real"][s, p0:q1] = real.squeeze(-1).cpu().numpy()
+        soltar_paginas(self.dir / f"{self.pasos[-1].nombre}.npy")
         for o in self.obs:
             o.fin_paso(self.paso_final)
         np.savez(ruta.with_suffix(".tmp.npz"), **r)
@@ -786,7 +908,11 @@ def argumentos(descripcion: str) -> argparse.ArgumentParser:
     ap.add_argument("--dispositivo", default="cuda", help="cpu solo para pruebas")
     ap.add_argument("--micro", type=int, default=1, help="ventanas por micro-lote")
     ap.add_argument("--muestras", type=int, default=0, help="solo las primeras N")
-    ap.add_argument("--largo", type=int, default=0, help="recortar cada ventana")
+    ap.add_argument("--largo", type=int, default=0,
+                    help="recortar cada ventana: sus ultimos N tokens")
+    ap.add_argument("--largo-inicio", type=int, default=0,
+                    help="recortar cada ventana: sus primeros N tokens (las "
+                    "posiciones de --ref quedan alineadas)")
     return ap
 
 
@@ -798,16 +924,29 @@ def ventanas(a) -> tuple[np.ndarray, np.ndarray | None]:
     if a.muestras:
         ids = ids[: a.muestras]
         resp = None if resp is None else resp[: a.muestras]
+    inicio = getattr(a, "largo_inicio", 0)
+    if a.largo and inicio:
+        raise SystemExit("--largo y --largo-inicio no van juntos")
+    if a.largo and getattr(a, "ref", ""):
+        # --largo deja los ultimos tokens: otro contexto que el de --ref, y la KL
+        # compararia posiciones corridas. Con --largo-inicio quedan alineadas.
+        raise SystemExit("--largo con --ref no compara lo mismo: usar --largo-inicio")
     plana = resp is not None and resp.ndim == 2
     if a.largo:
         ids = ids[:, -a.largo :]
         if plana:
             resp = resp[:, -(a.largo - 1) :]
+    if inicio:
+        ids = ids[:, :inicio]
+        resp = resp[:, : inicio - 1] if plana else None
     return ids.astype(np.int64), resp
 
 
-def informar(c: Corrida, a, resp) -> dict:
-    """Parte final comun a referencia.py y loop.py: .npz, resumen y KL contra --ref."""
+def informar(c: Corrida, a, resp, anotar=None) -> dict:
+    """Parte final comun a referencia.py y loop.py: .npz, resumen y KL contra --ref.
+    Con ``anotar`` (el del panel) tambien las filas de resultado: una por mascara (ok
+    si cuenta todas sus posiciones y los numeros son finitos), la salida y el pico de
+    la placa."""
     r = c.final(a.k)
     todo = np.ones((c.N, c.L - 1), bool)
     mascaras = {"todo": todo}
@@ -835,7 +974,12 @@ def informar(c: Corrida, a, resp) -> dict:
                 f"  KL(ref||esta) {r['kl'][m].mean():.5f}  top-1 acuerdo {acuerdo:.4f}"
             )
         print(linea, flush=True)
-    if EMPATES["eligen"]:
+        if anotar is not None:
+            esperadas = c.N * (c.L - 1) if nombre == "todo" else int(m.sum())
+            finito = bool(np.isfinite(r["lp_real"][m]).all()) and (
+                not a.ref or bool(np.isfinite(r["kl"][m]).all()))
+            bien = x["posiciones"] == esperadas and finito
+            anotar(f"{'ok ' if bien else 'MAL'} {linea}")
         e = EMPATES
         print(
             f"indexador: {e['eligen']} de {e['consultas']} consultas eligen entre mas "
@@ -848,6 +992,14 @@ def informar(c: Corrida, a, resp) -> dict:
         print(f"greedy desde {a.greedy}: {int(igual.sum())}/{igual.size} iguales")
     if a.salida:
         np.savez(a.salida, **r)
+    if anotar is not None:
+        forma = tuple(r["top_ids"].shape)
+        bien = forma == (c.N, c.L - 1, a.k)
+        anotar(f"{'ok ' if bien else 'MAL'} salida {a.salida or '(sin --salida)'}: "
+               f"top-{a.k} {forma}")
+        pico = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0
+        if pico:
+            anotar(f"ok  pico de la placa {pico / 2**30:.2f} GiB")
     return r
 
 
@@ -864,7 +1016,58 @@ def main():
         help="las ventanas son prompt + continuacion greedy de transformers desde esta "
         "posicion: cuenta cuantos argmax coinciden",
     )
+    ap.add_argument("--fondo", action="store_true", help="en segundo plano")
+    ap.add_argument("--panel", action="store_true", help="filas en el registro")
+    ap.add_argument("--exigir-limpio", action="store_true",
+                    help="arbol del fork con cambios sin commitear: MAL y no corre")
+    if "--fondo" in sys.argv and "--panel" not in sys.argv:
+        sys.argv.append("--panel")
     a = ap.parse_args()
+    import panel_q4
+
+    nombre = pathlib.Path(a.trabajo).stem
+    raiz = pathlib.Path(__file__).resolve().parents[4]
+    registro = raiz / "datos" / "t" / "ref" / f"avance_{nombre}.log"
+    cuda = str(a.dispositivo).startswith("cuda")
+    if a.fondo:
+        if cuda:
+            import candado_gpu
+
+            candado_gpu.antes_del_fondo()
+        panel_q4.al_fondo(registro)
+    panel = panel_q4.Panel(f"ref-{nombre}", registro) if a.panel else None
+    try:
+        _main(a, panel, cuda, nombre)
+    except BaseException as e:
+        if panel is not None:
+            panel.anotar(f"MAL {type(e).__name__}: {e}")
+        raise
+    finally:
+        if panel is not None:
+            panel.cerrar()
+
+
+def _main(a, panel, cuda: bool, nombre: str) -> None:
+    """La corrida de `main`: fila de codigo y candado de la GPU como el simulador."""
+    import llaves_q4
+
+    c = llaves_q4.estado_codigo()
+    texto = (f"codigo       {'MAL' if c['sucio'] and a.exigir_limpio else 'ok'} "
+             f"commit {c['commit']} {'con cambios' if c['sucio'] else 'arbol limpio'}")
+    if panel is not None:
+        panel.anotar(texto)
+    print(f"[codigo] {texto[13:]}", flush=True)
+    if c["sucio"] and a.exigir_limpio:
+        raise SystemExit("--exigir-limpio: hay cambios sin commitear en el fork")
+    if cuda:
+        import candado_gpu
+
+        if panel is not None:
+            candado_gpu.tomar_en_panel(panel, f"referencia {nombre}")
+        else:
+            candado_gpu.tomar(f"referencia {nombre}")
+    if panel is not None:
+        panel.etapa("referencia", 60 * 60)
     modelo = modelo_de(a)
     ids, resp = ventanas(a)
     n = a.capas or modelo.cfg.num_hidden_layers
@@ -873,7 +1076,7 @@ def main():
     if a.capas:
         print("capas recortadas (prueba): sin lm_head")
         return
-    informar(c, a, resp)
+    informar(c, a, resp, None if panel is None else panel.anotar)
 
 
 if __name__ == "__main__":

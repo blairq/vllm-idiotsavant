@@ -31,14 +31,17 @@ Deja calib_q4.npy, calib_q4.eval.npy y calib_q4.json con lo que se uso para arma
 
 import argparse
 import contextlib
+import hashlib
 import json
 import pathlib
 import random
+import re
 import sys
 
 import numpy as np
 
 DATASET = "nebius/SWE-rebench-openhands-trajectories"
+REVISION = "35455389ab51bf5e2306bfd436ef72d0f98bf882"  # la de datos/calib.npy
 
 
 def normalizar(mensajes: list[dict]) -> list[dict]:
@@ -79,12 +82,25 @@ def _sin_nulos(o):
     return {k: v for k, v in o.items() if v is not None}
 
 
-def desde_hf(largo: int, semilla: int):
-    """Una trayectoria por repo, cortada despues de un turno del asistente."""
-    import pyarrow.parquet as pq
+def parquet_nebius(revision: str = REVISION, cache_dir: str | None = None) -> str:
+    """El parquet del dataset en esa revision (commit de HF), sin telemetria."""
+    import os
+
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     from huggingface_hub import hf_hub_download
 
-    ruta = hf_hub_download(DATASET, "trajectories.parquet", repo_type="dataset")
+    return hf_hub_download(DATASET, "trajectories.parquet", repo_type="dataset",
+                           revision=revision, cache_dir=cache_dir)
+
+
+def desde_hf(largo: int, semilla: int, ruta: str | None = None,
+             ids: list | None = None):
+    """Una trayectoria por repo, cortada despues de un turno del asistente.
+
+    `ids`, si se pasa, junta (grupo de filas, fila dentro del grupo, repo) de cada
+    trayectoria entregada, en orden."""
+    import pyarrow.parquet as pq
+    ruta = ruta or parquet_nebius()
     rng = random.Random(semilla)
     pf = pq.ParquetFile(ruta)
     grupos = list(range(pf.metadata.num_row_groups))
@@ -92,10 +108,12 @@ def desde_hf(largo: int, semilla: int):
     vistos = set()
     columnas = ["repo", "trajectory", "tools"]
     for g in grupos:
+        base = 0
         for lote in pf.iter_batches(batch_size=32, row_groups=[g], columns=columnas):
-            filas = lote.to_pylist()
+            filas = list(enumerate(lote.to_pylist(), base))
+            base += len(filas)
             rng.shuffle(filas)
-            for f in filas:
+            for fila, f in filas:
                 if f["repo"] in vistos:
                     continue
                 recorte = recortar(f["trajectory"], 3 * largo, rng)
@@ -116,6 +134,8 @@ def desde_hf(largo: int, semilla: int):
                     for x in (f["tools"] or [])
                 ]
                 vistos.add(f["repo"])
+                if ids is not None:
+                    ids.append((g, fila, f["repo"]))
                 yield recorte, tools
 
 
@@ -153,10 +173,136 @@ def recortar(msgs: list[dict], min_caracteres: int, rng) -> list[dict] | None:
     return limpios
 
 
+IM_START, IM_END = "<|im_start|>", "<|im_end|>"
+_TC = re.compile(r"<tool_call>\n<function=(.*?)>\n(.*?)</function>\n</tool_call>", re.S)
+_PARAM = re.compile(r"<parameter=(.*?)>\n(.*?)\n</parameter>\n", re.S)
+_RESP = re.compile(r"<tool_response>\n(.*?)\n</tool_response>", re.S)
+
+
+def sha256(ruta) -> str:
+    h = hashlib.sha256()
+    with open(ruta, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def turnos_27b(texto: str) -> tuple[list[dict], bool]:
+    """Los turnos completos de una ventana del 27B (plantilla de Qwen3.x) como mensajes.
+
+    Se descarta el pedazo cortado del principio. Las respuestas de herramientas, que
+    alla van en un turno user con <tool_response>, pasan a mensajes tool; el
+    razonamiento y las tool calls (el mismo XML que Qwen4) a reasoning_content y
+    tool_calls. Devuelve tambien si el ultimo turno del asistente quedo abierto (la
+    ventana termina antes de su <|im_end|>).
+    """
+    msgs, abierto, k = [], False, 0
+    for s in texto.split(IM_START)[1:]:
+        rol, _, cuerpo = s.partition("\n")
+        cerrado = IM_END in cuerpo
+        cuerpo = cuerpo.split(IM_END)[0]
+        if rol == "user" and cuerpo.startswith("<tool_response>"):
+            for r in _RESP.findall(cuerpo):
+                msgs.append({"role": "tool", "tool_call_id": f"c{k}", "content": r})
+                k += 1
+            continue
+        if rol != "assistant":
+            msgs.append({"role": rol, "content": cuerpo})
+            continue
+        m = {"role": "assistant"}
+        if cuerpo.startswith("<think>"):
+            razon, sep, cuerpo = cuerpo[len("<think>") :].partition("</think>")
+            if not sep:
+                raise ValueError("ventana cortada dentro del razonamiento")
+            m["reasoning_content"] = razon
+        m["content"] = cuerpo.split("<tool_call>")[0]
+        llamadas = [
+            {"id": f"c{k + j}", "type": "function",
+             "function": {"name": nombre, "arguments": dict(_PARAM.findall(params))}}
+            for j, (nombre, params) in enumerate(_TC.findall(cuerpo))
+        ]
+        if llamadas:
+            m["tool_calls"] = llamadas
+        msgs.append(m)
+        if not cerrado:
+            abierto = True
+            break
+    return msgs, abierto
+
+
+def _cabeza_27b(cabeza: str, siguiente: str) -> list[tuple[str, bool]]:
+    """El pedazo cortado del principio de una ventana del 27B, en segmentos (texto,
+    especial) como los arma la plantilla de Qwen4: datos sin especiales, andamiaje
+    con. `siguiente` es el rol del primer turno completo: antes de un user (el primer
+    mensaje de la trayectoria) va el sistema; antes de un tool, el asistente; antes
+    de un assistant, una respuesta de herramienta o el texto del usuario."""
+    segs: list[tuple[str, bool]] = []
+    if not cabeza:
+        return segs
+    resto, _, _ = cabeza.rpartition(IM_END)
+    if "</tool_response>" in cabeza:  # cola de un turno de herramientas
+        primera, _, cola = resto.partition("\n</tool_response>")
+        segs += [(primera, False), (f"\n{IM_END}\n", True)]
+        for r in _RESP.findall(cola):
+            segs += [(f"{IM_START}tool\n", True), (r, False), (f"\n{IM_END}\n", True)]
+        return segs
+    if siguiente == "user":  # cola del sistema (con las tools de Qwen3.x), tal cual
+        return [(resto, False), (f"{IM_END}\n", True)]
+    if siguiente == "assistant" and "<tool_call>" not in cabeza and "</think>" not in (
+        cabeza
+    ):  # cola del texto de un usuario
+        return [(resto, False), (f"{IM_END}\n", True)]
+    # cola de un turno del asistente: razonamiento, contenido, tool calls
+    if "</think>" in resto:
+        razon, _, resto = resto.partition("</think>")
+        segs += [(razon.strip(), False), ("</think>", True)]
+    primera, cierre = resto.find("<tool_call>"), resto.find("</tool_call>")
+    if cierre >= 0 and (primera < 0 or cierre < primera):  # cortada en una tool call
+        cuerpo, _, resto = resto.partition("</tool_call>")
+        segs += [(cuerpo, False), ("</tool_call>", True)]
+    contenido = resto.split("<tool_call>")[0].strip()
+    segs.append((contenido, False))
+    for nombre, params in _TC.findall(resto):
+        cuerpo = f"<function={nombre}>\n{params}</function>\n"
+        segs += [("<tool_call>\n", True), (cuerpo, False), ("</tool_call>", True)]
+    return segs + [(IM_END, True), ("\n", True)]
+
+
+def de_27b(tok, ventana, extra: dict) -> list[int]:
+    """Una ventana del 27B re-renderizada con la plantilla de Qwen4.
+
+    Los turnos completos pasan por el codificador de la plantilla (sin la linea de
+    sistema: la ventana empieza cortada, como en el 27B); el pedazo cortado del
+    principio se rearma con las mismas reglas. Cada segmento se tokeniza aparte, con
+    especiales solo en el andamiaje, como `apply_chat_template(tokenize=True)`.
+    """
+    texto = tok.decode(list(map(int, ventana)))
+    cabeza, _, _ = texto.partition(IM_START)
+    msgs, abierto = turnos_27b(texto)
+    siguiente = msgs[0]["role"] if msgs else ""
+    segs = _cabeza_27b(cabeza, siguiente)
+    if msgs:
+        import importlib
+
+        cod = importlib.import_module(type(tok).__module__).Qwen4ChatEncoder(tok)
+        turnos = [
+            (x.text, x.allow_special)
+            for x in cod.encode(msgs, add_generation_prompt=False, **extra)
+            if not x.tag.startswith("sys/")
+        ]
+        if abierto:
+            if [t for t, _ in turnos[-2:]] != [IM_END, "\n"]:
+                raise ValueError("turno abierto que no termina en </think>")
+            turnos = turnos[:-2]
+        segs += turnos
+    return [i for t, e in segs if t for i in tok.tokenize_segment(t, allow_special=e)]
+
+
 def juntar(fuente, tok, extra: dict, n: int, largo: int) -> tuple[np.ndarray, dict]:
-    """Los ultimos `largo` tokens de las primeras n conversaciones que llegan."""
-    out, cortas, malas = [], 0, 0
-    for mensajes, tools in fuente:
+    """Los ultimos `largo` tokens de las primeras n conversaciones que llegan; en
+    `usadas`, el orden (desde 0) de cada una entre las que entrego la fuente."""
+    out, cortas, malas, usadas = [], 0, 0, []
+    for k, (mensajes, tools) in enumerate(fuente):
         if len(out) >= n:
             break
         try:
@@ -169,9 +315,10 @@ def juntar(fuente, tok, extra: dict, n: int, largo: int) -> tuple[np.ndarray, di
             cortas += 1
             continue
         out.append(np.asarray(ids[-largo:], np.int32))
+        usadas.append(k)
     forma = (0, largo)
     return (np.stack(out) if out else np.zeros(forma, np.int32)), dict(
-        cortas=cortas, con_error=malas
+        cortas=cortas, con_error=malas, usadas=usadas
     )
 
 
@@ -201,6 +348,8 @@ def main():
     ap.add_argument("--largo", type=int, default=4096, help="tokens por secuencia")
     ap.add_argument("--apartar", type=int, default=16, help="secuencias de evaluacion")
     ap.add_argument("--semilla", type=int, default=1234)
+    ap.add_argument("--revision", default=REVISION,
+                    help=f"commit de {DATASET} en HF (fijo: reproducible)")
     ap.add_argument(
         "--esfuerzo",
         default="",
@@ -231,12 +380,16 @@ def main():
         from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(a.tokenizer, trust_remote_code=a.remoto)
-        fuente_it = (
-            desde_hf(a.largo, a.semilla)
-            if a.desde_hf
-            else desde_jsonl(a.conversaciones)
-        )
+        filas: list = []
+        if a.desde_hf:
+            parquet = parquet_nebius(a.revision)
+            fuente_it = desde_hf(a.largo, a.semilla, parquet, filas)
+        else:
+            fuente_it = desde_jsonl(a.conversaciones)
         arr, descartes = juntar(fuente_it, tok, extra, a.n + a.apartar, a.largo)
+        if a.desde_hf:
+            descartes["parquet_sha256"] = sha256(parquet)
+            descartes["filas"] = [filas[k] for k in descartes.pop("usadas")]
 
     calib, evalua = partir(arr, a.apartar)
     if not len(calib):
@@ -245,7 +398,8 @@ def main():
     np.save(salida, calib)
     np.save(salida.with_suffix(".eval.npy"), evalua)
     ficha = dict(
-        vars(a), calibracion=len(calib), evaluacion=len(evalua), plantilla=extra
+        vars(a), calibracion=len(calib), evaluacion=len(evalua), plantilla=extra,
+        sha256={p.name: sha256(p) for p in (salida, salida.with_suffix(".eval.npy"))},
     )
     salida.with_suffix(".json").write_text(json.dumps(ficha | descartes, indent=1))
     print(

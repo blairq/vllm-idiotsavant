@@ -29,6 +29,7 @@ No prueba pesos reales, GPU, ni que vLLM cargue el checkpoint.
 import importlib.util
 import json
 import pathlib
+import sys
 import types
 
 import numpy as np
@@ -479,3 +480,98 @@ def test_fila_codigo(monkeypatch, capsys):
     )
     with pytest.raises(SystemExit, match="exigir-limpio"):
         sim.revisar_codigo(None, True)
+
+
+def test_calibrar_hasta_una_capa_guarda_entradas_y_tiempos(chico, tmp_path):
+    """--capas-hasta calibra solo las primeras capas sin esperar a cuantizar;
+    --guardar-entradas deja la entrada del MLP y el ruteo de las capas pedidas, y la
+    entrada es la que ve el router (sus top-k salen de ella); tiempos.tsv tiene una
+    fila por capa con la cuenta y la espera."""
+    t = tmp_path / "t"
+    correr(chico, "calibrar", "--capas-hasta", "2", "--guardar-entradas", "1:2",
+           trabajo=t, salida=tmp_path / "s")
+    assert (t / "capa_01" / "CALIBRADA").exists()
+    assert not (t / "capa_01" / "hess.pt").exists()
+    cuentas = json.loads((t / "capa_01" / "tokens_por_experto.json").read_text())
+    assert sum(next(iter(cuentas.values()))) > 0
+    assert not (t / "capa_02").exists()
+    x = np.load(t / "entradas" / "c01_mlp.npy")
+    idx = np.load(t / "entradas" / "c01_indices.npy")
+    w = np.load(t / "entradas" / "c01_pesos.npy")
+    cfg = chico.modelo.config.get_text_config()
+    N, L = np.load(pruebas.VENTANAS).shape
+    assert x.shape == (2, L, cfg.hidden_size) and np.isfinite(x).all()
+    assert idx.shape == w.shape == (2, L, cfg.num_experts_per_tok)
+    assert idx.min() >= 0 and idx.max() < cfg.num_experts
+    gate = chico.modelo.model.layers[1].mlp.gate
+    logits = torch.from_numpy(x.astype(np.float32)).reshape(-1, x.shape[-1]) @ \
+        gate.weight.float().T
+    top = logits.topk(cfg.num_experts_per_tok, -1).indices.sort(-1).values
+    igual = (top.numpy() == np.sort(idx.reshape(-1, idx.shape[-1]), -1)).all(-1)
+    assert igual.mean() > 0.9
+    filas = (t / "tiempos.tsv").read_text().splitlines()
+    assert filas[0].startswith("paso\t") and [f.split("\t")[0] for f in filas[1:]] == [
+        "c00p0", "c01p0"]
+
+
+def test_capa_expertos_con_entradas_guardadas(chico, tmp_path, capsys, monkeypatch):
+    """capa_expertos_q4 sobre las entradas que deja calibrar --guardar-entradas:
+    una fila por variante y grupo, errores en (0, 1), y rotar cambia el resultado."""
+    t = tmp_path / "t"
+    correr(chico, "calibrar", "--capas-hasta", "2", "--guardar-entradas", "1:3",
+           trabajo=t, salida=tmp_path / "s")
+    ce = base.herramienta("capa_expertos_q4")
+    tsv = tmp_path / "c01.tsv"
+    monkeypatch.setattr(sys, "argv", [
+        "capa_expertos_q4", "--modelo", str(chico.dir / "bf16"),
+        "--entradas", str(t / "entradas"), "--capa", "1", "--eval", "1",
+        "--calib", "2", "--flacos", "2", "--al-azar", "2", "--tokens-todos", "40",
+        "--variantes", "w4", "w4_est", "w4_propia", "r", "--salida", str(tsv)])
+    ce.main()
+    filas = referencia.leer_tsv(tsv)
+    assert [(f["variante"], f["grupo"]) for f in filas] == [
+        (v, g) for v in ("w4", "w4_est", "w4_propia", "r") for g in ("todos", "flacos")]
+    for f in filas:
+        for c in ("gate_up", "down", "bloque"):
+            assert 0 < float(f[c]) < 1, f
+    assert filas[0]["gate_up"] != filas[-2]["gate_up"]
+
+
+def test_calibrar_dos_veces_da_los_mismos_bits(chico, tmp_path):
+    """Nivel 1 de determinismo: dos calibraciones iguales dejan las mismas huellas
+    de los estados de cada paso y de las Hessianas de cada capa."""
+    huellas = []
+    for k in range(2):
+        t = tmp_path / f"t{k}"
+        correr(chico, "calibrar", "--capas-hasta", "2", trabajo=t,
+               salida=tmp_path / f"s{k}")
+        hess = [(t / f"capa_{i:02d}" / "hess.sha256").read_text() for i in range(2)]
+        estados = (t / "corrida" / "huellas.tsv").read_text()
+        assert estados.count("\n") >= 3
+        plan = json.loads((t / "plan.json").read_text())
+        assert plan["determinismo"]["hilos"] == 8
+        huellas.append((hess, estados))
+    assert huellas[0] == huellas[1]
+
+
+def test_calibrar_y_cuantizar_a_la_vez_dan_lo_mismo(chico, tmp_path):
+    """El camino de la corrida completa: calibrar y cuantizar al mismo tiempo (la
+    calibracion espera con --adelanto 1 a que se cuantice), con los ajustes de
+    determinismo, dan los mismos tensores que uno despues del otro."""
+    import threading
+
+    t, s = tmp_path / "t", tmp_path / "s"
+    args = [*comunes(chico, t, s)]
+    args[args.index("--adelanto") + 1] = "1"
+    hilo = threading.Thread(target=q4c.main, args=(["calibrar", *args],))
+    hilo.start()
+    q4c.main(["cuantizar", *args])
+    hilo.join()
+    for i in range(CAPAS):
+        a = leer(s / f"capa_{i:02d}.safetensors")
+        b = leer(chico.salida / f"capa_{i:02d}.safetensors")
+        assert a.keys() == b.keys()
+        for k in a:
+            assert torch.equal(a[k], b[k]), (i, k)
+        assert not (t / f"capa_{i:02d}" / "hess.pt").exists()
+        assert (t / f"capa_{i:02d}" / "hess.sha256").exists()

@@ -439,3 +439,457 @@ def test_mascara_de_respuesta_plana_pasa_tal_cual():
     assert referencia.mascara_respuesta(2, 8, np.array([2, 0]))[0, 5:].all()
     with pytest.raises(ValueError):
         referencia.mascara_respuesta(2, 9, m)
+
+
+def test_precision_mixta_y_lm_head(chico, tmp_path):
+    """--pesos-bf16 todas con W4 en el resto (aca ninguno) es la referencia; int8
+    toca los pesos y nada mas; --lm-head cambia solo los logits; las huellas de las
+    recetas de antes no cambian."""
+    vacio = lambda i: ({}, {})  # noqa: E731
+    mixta = dict(APAGADO, pesos="w4", n0=16.0)
+    r = sim.Receta(**mixta, pesos_bf16=("todas",))
+    c, _ = simular(chico, tmp_path / "b", r, datos=vacio)
+    np.testing.assert_array_equal(estado(c, ULTIMA), estado(chico.ref, ULTIMA))
+
+    r = sim.Receta(**mixta, pesos_int8=("todas",))
+    c, _ = simular(chico, tmp_path / "i", r, datos=vacio)
+    # El modelo chico (pesos al azar) amplifica: 0,65 % de error de peso da ~30 %.
+    ref = estado(chico.ref, ULTIMA)
+    delta = np.linalg.norm(estado(c, ULTIMA) - ref) / np.linalg.norm(ref)
+    assert 0 < delta < 0.6
+    W = chico.mod.capa(0).mlp.experts.gate_up_proj.data
+    fila = float((sim.rtn_int8_grupo(W, "fila") - W).norm() / W.norm())
+    g128 = float((sim.rtn_int8_grupo(W, "128") - W).norm() / W.norm())
+    assert 0 < g128 <= fila < 0.01
+    with pytest.raises(ValueError):
+        sim.Receta(**mixta, pesos_bf16=("qkv",), pesos_int8=("densas",))
+    r = sim.Receta(**mixta, pesos_bf16=("o_proj",), pesos_capas="3:4")
+    assert r.mixta_en(3) == ({"self_attn.o_proj"}, set())
+    assert r.mixta_en(7) == (set(), set())
+
+    r = sim.Receta(**APAGADO, lm_head="int4a8")
+    c, _ = simular(chico, tmp_path / "l", r)
+    np.testing.assert_array_equal(estado(c, ULTIMA), estado(chico.ref, ULTIMA))
+    a, b = c.final(k=5)["top_lp"], chico.ref.final(k=5)["top_lp"]
+    assert not np.array_equal(a, b)
+    assert np.abs(a.astype(np.float32) - b).max() < 1.0
+
+    assert sim.clave_receta(sim.Receta(n0=64.0)) == {
+        k: v
+        for k, v in dataclasses.asdict(sim.Receta(n0=64.0)).items()
+        if k not in {"hc_lectura", "hc_lectura_capas", "hc_ruido", "hc_correccion",
+                     "pesos_bf16", "pesos_int8", "int8_grupo", "pesos_capas",
+                     "lm_head", "rotar_capas", "a8_servido", "atencion_bf16"}
+    }
+
+
+def test_lm_head_servido():
+    """La cuenta de lm_head_int4.py: q = round(w / (amax/7)) en [-8, 7] por grupo de
+    128; int4a8 lleva la escala a int16 contra el maximo de cada placa."""
+    g = torch.Generator().manual_seed(0)
+    W = (torch.randn(512, 256, generator=g) * 0.02).to(torch.bfloat16)
+    w4 = sim.lm_head_servido(W, "int4", 2)
+    wf = W.float().reshape(512, 2, 128)
+    e = wf.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 7
+    q = (wf / e).round().clamp(-8, 7)
+    esperado = (q * e.to(torch.bfloat16).float()).reshape(512, 256)
+    torch.testing.assert_close(w4, esperado, rtol=1e-2, atol=1e-6)
+    a8 = sim.lm_head_servido(W, "int4a8", 2)
+    for p in range(2):
+        filas = slice(256 * p, 256 * (p + 1))
+        emax = e[filas].to(torch.bfloat16).float().max()
+        tope = 8 * emax / 4096 + w4[filas].abs() * 2**-7
+        assert bool(((a8[filas] - w4[filas]).abs() <= tope).all())
+    assert not torch.equal(a8, w4)
+    w8 = sim.lm_head_servido(W, "int8", 2)
+    assert float((w8 - W.float()).norm() / W.float().norm()) < 0.01
+
+
+def test_pesos_rotados_de_por_familia(chico, tmp_path):
+    """Cada tensor W4 va a su familia de rotacion; la mezcla pide un --pesos-de sin
+    rotar y un rotado con la misma R de cada familia que rota la receta."""
+    import json
+
+    p = "model.language_model.layers.3."
+    casos = {
+        "linear_attn.in_proj_b.weight_packed": "in_proj_qkvz",
+        "self_attn.k_proj.weight_scale": "qkv_proj",
+        "self_attn.indexer.index_qk_proj.weight_packed": "indexer",
+        "self_attn.o_proj.weight_packed": "o_proj",
+        "linear_attn.out_proj.weight_scale": "out_proj",
+        "mlp.experts.17.up_proj.weight_packed": "moe",
+        "mlp.shared_expert.gate_proj.weight_packed": "moe",
+        "mlp.experts.0.down_proj.weight_scale": "down_proj",
+        "mlp.shared_expert.down_proj.weight_packed": "down_proj",
+        "mlp.gate.weight": None,
+        "attn_hyper_connection.input_mix_weight_up.weight": None,
+    }
+    for k, fam in casos.items():
+        assert sim.familia_de_tensor(p + k) == fam, k
+    cfg = chico.mod.cfg
+    r = sim.Receta(n0=64.0, rotar=("o_proj",), kv="fp", a8=False)
+    bloque = sim.bloque_rotacion(sim.Plan(r, cfg))
+    sin, rot = tmp_path / "sin", tmp_path / "rot"
+    for d, b in ((sin, {}), (rot, bloque)):
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps({"residual_rotation": b}))
+    sim.datos_mixtos(sin, rot, r, cfg)
+    with pytest.raises(SystemExit, match="sin rotar"):
+        sim.datos_mixtos(rot, rot, r, cfg)
+    otra = sim.Receta(n0=64.0, rotar=("qkv_proj",), kv="fp", a8=False)
+    with pytest.raises(SystemExit, match="qkv_proj"):
+        sim.datos_mixtos(sin, rot, otra, cfg)
+
+
+@pytest.mark.parametrize("lm_head", ["int4a8", "int8"])
+def test_lm_head_de_punta_a_punta(chico, tmp_path, monkeypatch, capsys, lm_head):
+    """La corrida entera por linea de comandos con --lm-head: la etapa final, la KL
+    contra --ref (vuelve a llamar al lm_head despues del paso final) y el .npz."""
+    ref = tmp_path / "ref.npz"
+    argv = ["simular_w4a8.py", "--modelo", str(chico.mod.dir), "--dispositivo", "cpu"]
+    argv += ["--ventanas", str(VENTANAS), "--dtype", "fp32"]
+    argv += ["--micro", str(MICRO), "--k", "10"]
+    monkeypatch.setattr(
+        sys, "argv", ["referencia.py", *argv[1:], "--trabajo", str(tmp_path / "r")]
+    )
+    sys.argv += ["--salida", str(ref)]
+    referencia.main()
+    argv += ["--trabajo", str(tmp_path), "--ref", str(ref), "--pesos", "fp"]
+    argv += ["--sin-a8", "--sin-rotar", "todas", "--kv", "fp", "--lm-head", lm_head]
+    argv += ["--salida", str(tmp_path / "sim.npz")]
+    monkeypatch.setattr(sys, "argv", argv)
+    sim.main()
+    texto = capsys.readouterr().out
+    # El lm_head del modelo chico es chico (KL ~1e-5 o menos): que cambie los
+    # logits, no cuanto.
+    kl = float(texto.split("KL(ref||esta) ")[1].split()[0])
+    assert abs(kl) < 0.5
+    z, r = np.load(tmp_path / "sim.npz"), np.load(ref)
+    assert z["kl"].shape == (N, L - 1) and np.isfinite(z["kl"]).all()
+    assert not np.array_equal(z["top_lp"], r["top_lp"])
+
+
+def test_rotar_capas(chico):
+    """--rotar-capas: la entrada se rota solo en esas capas; la huella de las
+    recetas sin rango no cambia."""
+    cfg = chico.mod.cfg
+    r = sim.Receta(pesos="fp", kv="fp", a8=False, rotar=("moe",), rotar_capas="3:4")
+    s = sim.Simulador(r, cfg)
+    x = torch.randn(4, cfg.hidden_size)
+    assert s.transformar(3, "mlp.experts.gate_up_proj", x) is not None
+    assert s.transformar(7, "mlp.experts.gate_up_proj", x) is None
+    assert s.plan.rotacion("mlp.gate", 3) is not None
+    assert s.plan.rotacion("mlp.gate", 7) is None
+    assert "rotar_capas" not in sim.clave_receta(sim.Receta(n0=64.0))
+    with pytest.raises(ValueError):
+        sim.Receta(pesos="fp", rotar=(), rotar_capas="3:4")
+
+
+def test_largo_inicio_toma_los_primeros_tokens():
+    """--largo recorta al final de la ventana, --largo-inicio al principio (las
+    posiciones quedan alineadas con un --ref de la ventana entera); no van juntos."""
+    todo = np.load(VENTANAS)
+    a = types.SimpleNamespace(ventanas=str(VENTANAS), muestras=2, largo=0,
+                              largo_inicio=16)
+    ids, _ = referencia.ventanas(a)
+    np.testing.assert_array_equal(ids, todo[:2, :16])
+    a.largo_inicio, a.largo = 0, 16
+    np.testing.assert_array_equal(referencia.ventanas(a)[0], todo[:2, -16:])
+    a.largo_inicio = 16
+    with pytest.raises(SystemExit):
+        referencia.ventanas(a)
+    a.largo_inicio, a.ref = 0, "ref.npz"
+    with pytest.raises(SystemExit, match="largo-inicio"):
+        referencia.ventanas(a)
+    a.largo_inicio, a.largo = 16, 0
+    np.testing.assert_array_equal(referencia.ventanas(a)[0], todo[:2, :16])
+
+
+@pytest.mark.parametrize("n", [8, 20])
+def test_las_primeras_posiciones_no_dependen_del_largo(chico, tmp_path, n):
+    """Causalidad: los estados de las primeras posiciones son los mismos con
+    ventanas dentro del presupuesto del indexador (8) o de 20 y con 40 tokens
+    (fp32, CPU), en cada capa."""
+    corto = chico.ids[:, :n]
+    c = referencia.Corrida(chico.mod, corto, tmp_path / "c", chico.pasos, micro=MICRO,
+                           conservar=chico.todos).correr()
+    peor = {}
+    for paso in chico.todos:
+        a = estado(c, paso)
+        b = estado(chico.ref, paso)[:, :n]
+        peor[paso] = float(np.abs(a - b).max() / np.abs(b).max())
+    assert max(peor.values()) < 1e-5, peor
+
+
+def _paginas_en_cache(ruta) -> int:
+    """Paginas del archivo que estan en la cache (mincore sobre un mmap)."""
+    import ctypes
+    import mmap
+
+    n = ruta.stat().st_size
+    pag = mmap.PAGESIZE
+    with open(ruta, "rb") as f:
+        m = mmap.mmap(f.fileno(), n, access=mmap.ACCESS_COPY)
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+            buf = ctypes.create_string_buffer((n + pag - 1) // pag)
+            base = ctypes.c_char.from_buffer(m)
+            assert libc.mincore(ctypes.addressof(base), n, buf) == 0
+            del base
+            return sum(b & 1 for b in buf.raw)
+        finally:
+            m.close()
+
+
+def test_soltar_paginas_saca_el_archivo_de_la_cache(tmp_path):
+    """Un estado escrito y bajado deja de ocupar cache de paginas (lo que cuenta
+    contra MemoryMax del scope); un archivo que no existe no es error."""
+    ruta = tmp_path / "e.npy"
+    mm = np.lib.format.open_memmap(ruta, "w+", np.float32, (64, 4096))
+    mm[:] = 1.0
+    mm.flush()
+    del mm
+    assert _paginas_en_cache(ruta) > 0
+    referencia.soltar_paginas(ruta)
+    assert _paginas_en_cache(ruta) == 0
+    assert np.load(ruta)[3, 7] == 1.0
+    referencia.soltar_paginas(tmp_path / "no_esta.npy")
+
+
+def test_mascara_de_respuesta_del_asistente():
+    """Turnos ChatML: cuenta el texto y las tool calls del asistente con su
+    <|im_end|>, no la cabecera, el <think></think> vacio, el \\n de despues ni los
+    turnos de tool; el turno cortado del principio no cuenta. La mascara 2-D pasa
+    tal cual por referencia.mascara_respuesta."""
+    masc = base.herramienta("mascara_respuesta_q4")
+    t = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4,
+         "<tool_call>": 5, "</tool_call>": 6, "assistant": 7, "tool": 8, "\n": 9}
+    #        cortado     tool         asistente: think, texto, llamada, fin
+    fila = [50, 51, 2, 9, 1, 8, 9, 60, 2, 9, 1, 7, 9, 3, 4, 70, 71, 5, 80, 6, 2, 9]
+    incl, texto, cortado = masc.de_respuesta(np.array(fila), t)
+    assert np.flatnonzero(incl).tolist() == [15, 16, 17, 18, 19, 20]
+    assert np.flatnonzero(texto).tolist() == [15, 16, 20]
+    assert cortado == 3
+    m, _, _ = masc.mascaras(np.array([fila]), t)
+    assert m.shape == (1, len(fila) - 1) and m[0, 14] and not m[0, 13]
+    assert (referencia.mascara_respuesta(1, len(fila), m) == m).all()
+
+
+def test_largo_capa_compara_cada_submodulo(chico, tmp_path, capsys, monkeypatch):
+    """largo_capa_q4 pasa la ventana con dos largos y da una fila por tensor de la
+    capa con su diferencia antes y despues del corte: en el modelo chico (CPU, fp32)
+    todo queda en redondeo y el ruteo es el mismo."""
+    lc = base.herramienta("largo_capa_q4")
+    monkeypatch.setattr(sys, "argv", [
+        "largo_capa_q4", "--modelo", str(_AQUI / "datos" / "q4_chico"),
+        "--ventanas", str(_AQUI / "datos" / "q4_chico" / "ventanas.npy"),
+        "--dispositivo", "cpu", "--dtype", "fp32", "--trabajo", str(tmp_path),
+        "--largos", "20", "40", "--corte", "10", "--capas", "1"])
+    lc.main()
+    filas = [x.split("\t") for x in capsys.readouterr().out.splitlines() if "\t" in x]
+    datos = {f[0]: f for f in filas[1:]}
+    assert "c00p0.linear_attn.in_proj_qkv:lineal" in datos
+    assert "c00p0.<capa>:salida" in datos
+    assert float(datos["c00p0.router:indices"][2]) == 0
+    assert max(float(f[1]) for f in datos.values() if len(f) > 2) < 1e-5
+
+
+def test_soltar_leidos_saca_shards_y_tabla_de_la_cache():
+    """Las filas de una Tabla (lectura sin readahead) y los shards leidos por
+    Pesos.get quedan anotados y soltar_leidos los saca de la cache."""
+    P = referencia.Pesos(_AQUI / "datos" / "q4_chico")
+    clave = next(k for k in P.mapa if k.endswith("embed_tokens.weight"))
+    ruta = pathlib.Path(P.ruta(clave))
+    tabla = referencia.Tabla([(str(ruta), clave)])
+    filas = tabla.filas(np.arange(4))
+    assert np.isfinite(filas).all() and str(ruta) in referencia._LEIDOS
+    P.get(clave)
+    assert str(ruta) in referencia._LEIDOS and _paginas_en_cache(ruta) > 0
+    referencia.soltar_leidos()
+    assert _paginas_en_cache(ruta) == 0 and not referencia._LEIDOS
+
+
+def test_cargar_saca_el_checkpoint_de_la_cache(tmp_path):
+    """cuant.cargar (las capas de --pesos-de) deja los tensores en memoria y el
+    archivo fuera de la cache de paginas."""
+    ruta = tmp_path / "capa.safetensors"
+    cuant.guardar({"w": torch.ones(256, 1024)}, str(ruta))
+    np.fromfile(ruta, np.uint8).sum()
+    assert _paginas_en_cache(ruta) > 0
+    t = cuant.cargar(str(ruta))
+    assert _paginas_en_cache(ruta) == 0 and float(t["w"].sum()) == 256 * 1024
+
+
+def test_soltar_filas_de_un_memmap(tmp_path):
+    """Filas escritas de un estado (open_memmap con cabecera) salen del mapeo y de la
+    cache al soltarlas, y las leidas tambien; los datos quedan en el disco."""
+    ruta = tmp_path / "e.npy"
+    mm = np.lib.format.open_memmap(ruta, "w+", np.float32, (8, 64, 1024))
+    for s in range(0, 8, 2):
+        mm[s : s + 2] = s + 1.0
+        referencia.soltar_filas(mm, s, s + 2, escrito=True)
+    del mm
+    assert _paginas_en_cache(ruta) <= 1
+    lee = np.load(ruta, mmap_mode="r")
+    assert float(lee[6, 3, 5]) == 7.0
+    referencia.soltar_filas(lee, 0, 8)
+    assert _paginas_en_cache(ruta) <= 1
+
+
+def test_cada_capa_se_libera_al_terminar_su_paso(tmp_path, monkeypatch):
+    """`enganchar` le pone a los expertos un forward que apunta al mismo modulo: sin
+    romper ese ciclo, la capa (1,6 GB de expertos en la placa) quedaba viva hasta que
+    corriera el gc, y la referencia de 16 ventanas se quedo sin placa en el lm_head.
+    Terminado cada paso, ninguna capa sigue viva."""
+    import gc
+    import weakref
+
+    gc.disable()  # el ciclo no lo puede romper el gc por su cuenta
+    try:
+        mod = referencia.Modelo(base.DATOS, None, "cpu", "fp32")
+        vivas = []
+        original = mod.capa
+
+        def capa(i):
+            c = original(i)
+            vivas.extend(weakref.ref(m) for m in c.modules())
+            return c
+
+        monkeypatch.setattr(mod, "capa", capa)
+        ids = base.ventanas(n=1, largo=12)
+        referencia.Corrida(mod, ids, tmp_path / "r", referencia.plan_base(2),
+                           micro=1).correr()
+        assert vivas and [w() for w in vivas if w() is not None] == []
+    finally:
+        gc.enable()
+
+
+def test_referencia_con_panel_anota_el_resultado(chico, tmp_path, monkeypatch):
+    """Con --panel la corrida deja sus filas de resultado: todo (y KL con --ref),
+    la salida con su forma y ninguna MAL (antes quedaban solo las de preparando)."""
+    import panel_q4
+
+    filas = []
+
+    class Panel:
+        def __init__(self, *a):
+            pass
+
+        def anotar(self, t):
+            filas.append(t)
+
+        def etapa(self, *a):
+            pass
+
+        def cerrar(self):
+            pass
+
+    monkeypatch.setattr(panel_q4, "Panel", Panel)
+    monkeypatch.setattr("candado_gpu.tomar_en_panel", lambda *a: None, raising=False)
+    salida = tmp_path / "r.npz"
+    base = ["referencia.py", "--modelo", str(chico.mod.dir), "--dispositivo", "cpu",
+            "--ventanas", str(VENTANAS), "--dtype", "fp32", "--micro", str(MICRO),
+            "--k", "10"]
+    monkeypatch.setattr(sys, "argv", base + ["--trabajo", str(tmp_path / "a"),
+                                             "--salida", str(salida)])
+    referencia.main()
+    monkeypatch.setattr(sys, "argv", base + ["--trabajo", str(tmp_path / "b"),
+                                             "--ref", str(salida), "--panel"])
+    referencia.main()
+    res = [f for f in filas if f.startswith(("ok ", "MAL"))]
+    assert not [f for f in res if f.startswith("MAL")], res
+    assert any(f.startswith("ok  todo") and "KL(ref||esta)" in f for f in res), res
+    assert any(f"top-10 ({N}, {L - 1}, 10)" in f for f in res), res
+
+
+def test_escalas_a8_servidas():
+    """--a8-servido: las escalas de Marlin W4A8 al servir. Int16 contra el maximo de
+    cada placa (la cuenta en bf16), out_proj partida por grupos, el compartido junto
+    con los expertos, y los pares unificados salvo que una escala vaya a cero."""
+    g = torch.Generator().manual_seed(0)
+
+    def al_azar(*forma, k=1.0):
+        return (torch.rand(*forma, generator=g) * 0.9 + 0.1) * k
+
+    S = {
+        "linear_attn.in_proj_qkv": al_azar(16, 4),  # q 4, k 4, v 8
+        "linear_attn.in_proj_z": al_azar(8, 4),
+        "linear_attn.in_proj_b": al_azar(4, 4, k=0.5),
+        "linear_attn.in_proj_a": al_azar(4, 4, k=0.5),
+        "linear_attn.out_proj": torch.cat([al_azar(8, 1), al_azar(8, 1, k=10)], 1),
+        "mlp.experts.gate_up_proj": al_azar(3, 8, 4),
+        "mlp.experts.down_proj": al_azar(3, 4, 2),
+        "mlp.shared_expert.gate_proj": al_azar(4, 4, k=100),
+        "mlp.shared_expert.up_proj": al_azar(4, 4),
+        "mlp.shared_expert.down_proj": al_azar(4, 2),
+    }
+    S = {n: s.half() for n, s in S.items()}
+    ef, informe = sim.escalas_a8_servidas(S, 2)
+    assert set(ef) == set(S)
+
+    # out_proj: cada placa con su maximo; el de cada mitad queda exacto (bf16).
+    o = "linear_attn.out_proj"
+    for cols in (slice(0, 1), slice(1, 2)):
+        sb = S[o][:, cols].to(torch.bfloat16)
+        m = sb.max()
+        esperado = (sb / m * 4096).round().to(torch.int16).float() * float(m) / 4096
+        torch.testing.assert_close(ef[o][:, cols], esperado, rtol=0, atol=0)
+
+    # Expertos y compartido en el mismo tensor por placa: el maximo es el del
+    # compartido (x100) y las escalas de los expertos quedan en su grilla gruesa.
+    gu = ef["mlp.experts.gate_up_proj"]
+    paso = float(S["mlp.shared_expert.gate_proj"][:2].to(torch.bfloat16).max()) / 4096
+    filas = torch.cat([torch.arange(0, 2), torch.arange(4, 6)])
+    q = gu[:, filas] / paso
+    torch.testing.assert_close(q, q.round(), rtol=0, atol=1e-3)
+
+    # Unificados: qkvz y ba con la misma escala global, el cambio chico.
+    for fila in informe:
+        hecho, peor = fila["qkvz+ba"]
+        assert hecho and 0 < peor <= sim.TOPE_UNIFICAR
+    rel = (ef["linear_attn.in_proj_b"] - S["linear_attn.in_proj_b"].float()).abs()
+    assert float((rel / S["linear_attn.in_proj_b"].float()).max()) < 2**-5
+
+    # Con ba diminuta (sus escalas irian a cero) el par queda suelto y exacto. b y a
+    # son un solo tensor al servir (in_proj_ba): las dos chicas.
+    for n in ("linear_attn.in_proj_b", "linear_attn.in_proj_a"):
+        S[n] = (al_azar(4, 4) * 1e-4).half()
+    ef, informe = sim.escalas_a8_servidas(S, 2)
+    assert not any(f["qkvz+ba"][0] for f in informe)
+    b = S["linear_attn.in_proj_b"].to(torch.bfloat16).float()
+    assert float(((ef["linear_attn.in_proj_b"] - b).abs() / b).max()) < 2**-7
+
+
+@pytest.mark.parametrize("interruptor", ["--a8-servido", "--atencion-bf16"])
+def test_como_se_sirve_de_punta_a_punta(
+    chico, tmp_path_factory, monkeypatch, capsys, interruptor
+):
+    """La corrida entera W4A8 + KV int8 por linea de comandos, con y sin cada
+    interruptor (mismos pesos): el interruptor cambia la salida y no la rompe."""
+    d = tmp_path_factory.getbasetemp() / "como_se_sirve"
+    ref = d / "ref.npz"
+    argv = ["simular_w4a8.py", "--modelo", str(chico.mod.dir), "--dispositivo", "cpu"]
+    argv += ["--ventanas", str(VENTANAS), "--dtype", "bf16"]
+    argv += ["--micro", str(MICRO), "--k", "10"]
+    if not ref.exists():
+        monkeypatch.setattr(
+            sys, "argv", ["referencia.py", *argv[1:], "--trabajo", str(d / "r")]
+        )
+        sys.argv += ["--salida", str(ref)]
+        referencia.main()
+    argv += ["--calib", str(VENTANAS), "--trabajo", str(d / "t")]
+    argv += ["--apartar", str(APARTAR), "--ref", str(ref), "--n0", "16"]
+    salidas = {}
+    for extra in ([], [interruptor]):
+        npz = d / f"sim{len(extra)}{interruptor}.npz"
+        monkeypatch.setattr(sys, "argv", argv + extra + ["--salida", str(npz)])
+        sim.main()
+        texto = capsys.readouterr().out
+        kl = float(texto.split("KL(ref||esta) ")[1].split()[0])
+        assert 0 <= kl < 2.0
+        salidas[bool(extra)] = np.load(npz)["top_lp"]
+    assert np.isfinite(salidas[True]).all()
+    assert not np.array_equal(salidas[True], salidas[False])
+    if interruptor == "--a8-servido":
+        assert "a8-servido: 8 capas" in texto

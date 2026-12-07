@@ -142,6 +142,34 @@ La NLL de la referencia es 3,706. Solapamiento del indexador: c2r 0,989–0,993,
 las posiciones con KL > 1 lleva el 83 % de la media. No es la G1 (sin máscara de
 asistente). Varios factores cambian a la vez; c2r no guardó KL por posición.
 
+### Simulación contra servido (2026-12-07, `q4-w4r368`, calib.eval 16 ventanas)
+
+KL recortada (top-20) contra `ref_ed32` (referencia fp32), pareada por ventana con el
+servido de K1 (`servido_base+router_sk+kv_int8+a8+q4-w4r368+calib.eval.npz`); tablas
+en `datos/t/sim/kl_ref_ed32_servido_r368_srv.txt` y `kl_ref_ed_servido_r368_srv.txt`.
+
+| brazo | respuesta | solo texto | todas |
+| --- | --- | --- | --- |
+| servido (K1) | 0,0380 | 0,0560 | 0,343 |
+| simulación r368 | 0,0288 | 0,0357 | 0,330 |
+| simulación r368 `--a8-servido --atencion-bf16` | 0,0279 | 0,0349 | 0,325 |
+| simulación como se sirve − servido | −0,0101 ± 0,0012 (16/16) | −0,0210 ± 0,0015 (16/16) | −0,018 ± 0,004 |
+
+Contra `ref_ed` (bf16) da lo mismo (respuesta −0,0104 ± 0,0012). Lo que queda:
+
+- El servido es tan preciso como torch bf16 con los mismos W4, capa por capa
+  (`capas_q4`: vllm ≈ w4_16 en cada capa y en los logits).
+- La simulación es ~0,01 optimista en respuesta contra el servido (~0,02 en solo texto).
+- Ni las escalas int16 de Marlin W4A8 por placa (`--a8-servido`) ni la atención en bf16
+  (`--atencion-bf16`) lo explican: el brazo como se sirve queda igual o mejor.
+- Sin emular: la atención entera de sk46 (KV int8), el kernel FLA del GDN y los kernels
+  servidos de la HC y del PLE.
+- Con A8 algunas escalas de `in_proj_a` de las capas 0 y 1 quedan en cero (b y a son un
+  solo tensor al servir y las de a son diminutas contra el máximo de b); están en el
+  brazo como se sirve y no se ve que cuesten.
+
+Se cierra esta línea: la causa no está aislada.
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.

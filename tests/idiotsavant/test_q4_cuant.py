@@ -875,3 +875,31 @@ def test_error_por_experto():
         directo = (salida[f] - ref[f]).norm() / ref[f].norm()
         assert torch.allclose(e[i].float(), directo, rtol=1e-4)
     assert e[0] < e[1] < e[2] < e[4]
+
+
+def test_gptq_orden_estatico():
+    """actorder static: escalas de RTN sobre los grupos contiguos (sin g_idx), columnas
+    en orden de diag(H); con H diagonal es RTN; con entradas correlacionadas y canales
+    de energia muy distinta le gana a RTN en la salida; por lotes da lo mismo que por
+    matriz; una columna muerta va a cero."""
+    W, X, M, g = _lineal(5, 64, 512, 4096)
+    X = X * torch.linspace(0.2, 5.0, 512)[torch.randperm(512, generator=g)]
+    H = X.T @ X
+    Q, S = cuant.gptq(W, H, orden="estatico")
+    assert torch.equal(S, cuant.rtn(W)[1])
+    Hd = torch.diag(torch.rand(512, generator=g) + 0.5)
+    assert torch.equal(cuant.gptq(W, Hd, orden="estatico")[0], cuant.rtn(W)[0])
+    Ws, Wr = cuant.decuant(Q, S), cuant.decuant(*cuant.rtn(W))
+    assert cuant.error_salida(W, Ws, H) < 0.75 * cuant.error_salida(W, Wr, H)
+    Wl = torch.randn(3, 16, 256, generator=g) * 0.05
+    Xl = torch.randn(3, 500, 256, generator=g) @ _correlada(g, 256)
+    Hl = Xl.mT @ Xl
+    Ql, Sl = cuant.gptq(Wl, Hl, orden="estatico")
+    uno = [cuant.gptq(Wl[e], Hl[e], orden="estatico") for e in range(3)]
+    assert torch.eq(Ql, torch.stack([u[0] for u in uno])).float().mean() > 0.999
+    H2 = H.clone()
+    H2[7, :] = 0
+    H2[:, 7] = 0
+    assert not cuant.gptq(W, H2, orden="estatico")[0][:, 7].any()
+    with pytest.raises(ValueError):
+        cuant.gptq(W, H, orden="otro")

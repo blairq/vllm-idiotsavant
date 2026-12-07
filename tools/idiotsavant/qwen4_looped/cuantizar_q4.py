@@ -149,12 +149,122 @@ def listo(a, i: int) -> bool:
 # ------------------------------------------------------------------- calibrar
 
 
+class GuardarEntradas(referencia.Observador):
+    """La entrada del MLP (la del router) y el ruteo de las capas pedidas, en las
+    primeras `n` ventanas (incluidas las apartadas): <dir>/cXX_mlp.npy [n, L, H] fp16,
+    cXX_indices.npy [n, L, k] int16 y cXX_pesos.npy [n, L, k] fp32. Para probar en
+    CPU una capa con sus entradas reales (act-order, n0, escalas)."""
+
+    def __init__(self, dir_, capas, n: int, L: int):
+        self.dir, self.capas, self.n, self.L = pathlib.Path(dir_), set(capas), n, L
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.mm: dict = {}
+
+    def _mm(self, nombre, dtype, ancho):
+        if nombre not in self.mm:
+            self.mm[nombre] = np.lib.format.open_memmap(
+                self.dir / f"{nombre}.npy", "w+", dtype, (self.n, self.L, ancho))
+        return self.mm[nombre]
+
+    def _toca(self, paso):
+        return paso.tipo == "capa" and paso.pasada == 0 and paso.capa in self.capas
+
+    def lote(self, paso, s0, s1) -> None:
+        self.s0, self.s1 = s0, min(s1, self.n)
+
+    def entrada(self, paso, nombre, x, experto=None):
+        toca = experto is None and nombre == "mlp.gate" and self._toca(paso)
+        if toca and self.s0 < self.n:
+            y = x.detach().reshape(-1, self.L, x.shape[-1])[: self.s1 - self.s0]
+            mm = self._mm(f"c{paso.capa:02d}_mlp", np.float16, x.shape[-1])
+            mm[self.s0 : self.s1] = y.to(torch.float16).cpu().numpy()
+
+    def ruteo(self, paso, indices, pesos) -> None:
+        if self._toca(paso) and self.s0 < self.n:
+            k, m = indices.shape[-1], self.s1 - self.s0
+            i = indices.reshape(-1, self.L, k)[:m].to(torch.int16).cpu().numpy()
+            w = pesos.reshape(-1, self.L, k)[:m].float().cpu().numpy()
+            self._mm(f"c{paso.capa:02d}_indices", np.int16, k)[self.s0 : self.s1] = i
+            self._mm(f"c{paso.capa:02d}_pesos", np.float32, k)[self.s0 : self.s1] = w
+
+    def fin_paso(self, paso) -> None:
+        if self._toca(paso):
+            for nombre in [k for k in self.mm if k.startswith(f"c{paso.capa:02d}_")]:
+                self.mm.pop(nombre).flush()
+                referencia.soltar_paginas(self.dir / f"{nombre}.npy")
+
+
+class HuellaHessiana(referencia.Observador):
+    """Deja capa_NN/hess.sha256 al terminar de calibrar cada capa (nivel 1 de
+    determinismo: dos corridas en la misma maquina dan las mismas Hessianas)."""
+
+    def __init__(self, trabajo):
+        self.trabajo = trabajo
+
+    def fin_paso(self, paso) -> None:
+        if paso.tipo == "capa":
+            d = sim.dir_capa(self.trabajo, paso.capa)
+            ruta = d / "hess.pt"
+            if (d / "CALIBRADA").exists() and ruta.exists():
+                h = hashlib.sha256()
+                with open(ruta, "rb") as f:
+                    for b in iter(lambda: f.read(1 << 24), b""):
+                        h.update(b)
+                (d / "hess.sha256").write_text(h.hexdigest() + "\n")
+                referencia.soltar_paginas(ruta)
+
+
+class SinHessianas(referencia.Observador):
+    """Con --capas-hasta (corrida de medida): borra el hess.pt de cada capa recien
+    calibrada (2,4 GB por capa); las pruebas de una capa usan las entradas guardadas.
+    Antes deja los tokens de cada experto en tokens_por_experto.json."""
+
+    def __init__(self, trabajo):
+        self.trabajo = trabajo
+
+    def fin_paso(self, paso) -> None:
+        if paso.tipo == "capa":
+            d = sim.dir_capa(self.trabajo, paso.capa)
+            ruta = d / "hess.pt"
+            if (d / "CALIBRADA").exists() and ruta.exists():
+                h = torch.load(ruta, weights_only=False, mmap=True)
+                cuentas = {f: v["n"].tolist() for f, v in h.get("moe", {}).items()}
+                del h
+                sim.escribir_json(d / "tokens_por_experto.json", cuentas)
+                ruta.unlink()
+
+
+class Cronometro(referencia.Observador):
+    """Tiempo de pared por paso: de cargar la capa a terminarla (la cuenta) y lo que
+    se espero antes por --adelanto; en <trabajo>/tiempos.tsv."""
+
+    def __init__(self, ruta, tipos):
+        self.ruta, self.tipos, self.espera = pathlib.Path(ruta), tipos, {}
+        if not self.ruta.exists():
+            self.ruta.write_text("paso\ttipo\tcuenta_s\tespera_s\n")
+
+    def al_cargar(self, paso, modulo) -> None:
+        self.t0 = time.time()
+
+    def fin_paso(self, paso) -> None:
+        if paso.tipo != "capa":
+            return
+        dt, w = time.time() - self.t0, self.espera.pop(paso.capa, 0.0)
+        with self.ruta.open("a") as f:
+            f.write(f"{paso.nombre}\t{self.tipos[paso.capa]}\t{dt:.1f}\t{w:.1f}\n")
+        print(f"[tiempo] {paso.nombre} cuenta {dt:.1f} s, espera {w:.1f} s", flush=True)
+
+
 def calibrar(a, obs=()) -> None:
     trabajo = pathlib.Path(a.trabajo)
     trabajo.mkdir(parents=True, exist_ok=True)
+    det = referencia.determinismo(a.dispositivo, a.hilos)
     modelo = referencia.modelo_de(a)
     ids = calib_de(a)
     pasos, extra, etiqueta = loop.preparar(a, modelo)
+    hasta = getattr(a, "capas_hasta", 0)
+    if hasta:
+        pasos = [p for p in pasos if p.tipo != "capa" or p.capa < hasta]
     r = receta(a, sim.nucleo_de(pasos))
     plan = {
         "capas": modelo.cfg.num_hidden_layers,
@@ -166,7 +276,10 @@ def calibrar(a, obs=()) -> None:
         "apartar": a.apartar,
         "hess_pasadas": r.hess_pasadas,
         "hc": r.hc == "w4a8",
+        "determinismo": det,
     }
+    if hasta:
+        plan["capas_hasta"] = hasta
     if modelo.edicion is not None:
         plan["edicion"] = modelo.edicion.sha256
     previo = leer_plan(trabajo)
@@ -178,12 +291,25 @@ def calibrar(a, obs=()) -> None:
     def pendientes(i):
         return sum(1 for j in range(i) if not listo(a, j))
 
+    crono = Cronometro(trabajo / "tiempos.tsv", list(modelo.cfg.layer_types))
+
     def antes(i):
+        t0 = time.time()
         esperar(
             lambda: pendientes(i) <= a.adelanto,
             f"capa {i}: la cuantizacion va {a.adelanto}+ capas atras",
             a.cada,
         )
+        crono.espera[i] = crono.espera.get(i, 0.0) + time.time() - t0
+
+    extra_obs = [crono, HuellaHessiana(trabajo)]
+    if hasta and not a.conservar_hessianas:
+        extra_obs.append(SinHessianas(trabajo))
+    if getattr(a, "guardar_entradas", ""):
+        capas_e, n_e = a.guardar_entradas.split(":")
+        capas_e = [int(c) for c in capas_e.split(",")]
+        extra_obs.append(GuardarEntradas(trabajo / "entradas", capas_e,
+                                         min(int(n_e), ids.shape[0]), ids.shape[1]))
 
     print(f"[calibrar] {ids.shape[0]} x {ids.shape[1]} tokens, {len(pasos)} pasos")
     try:
@@ -197,8 +323,8 @@ def calibrar(a, obs=()) -> None:
             r,
             a.micro,
             a.apartar,
-            antes,
-            [*obs, sim.Avance(getattr(a, "_panel", None), "calibrar")],
+            None if hasta else antes,
+            [*obs, *extra_obs, sim.Avance(getattr(a, "_panel", None), "calibrar")],
         )
     except BaseException as e:
         sim.marca(trabajo, "ERROR_CALIBRAR", f"{type(e).__name__}: {e}")
@@ -336,6 +462,7 @@ def cuantizar(a) -> None:
     if a.n0 is None:
         raise SystemExit("--n0 es obligatorio (sin valor por defecto: barrerlo)")
     salida.mkdir(parents=True, exist_ok=True)
+    referencia.determinismo(a.dispositivo, a.hilos)
     modelo = referencia.modelo_de(a)
     if plan.get("edicion") != (modelo.edicion and modelo.edicion.sha256):
         raise SystemExit(f"--edicion distinta de la de calibrar ({plan})")
@@ -963,7 +1090,15 @@ def argumentos() -> argparse.ArgumentParser:
     ap.add_argument("--cada", type=float, default=30.0, help="segundos entre miradas")
     ap.add_argument("--sin-esperar", action="store_true", help="no esperar a calibrar")
     ap.add_argument("--conservar-hessianas", action="store_true")
+    ap.add_argument("--capas-hasta", type=int, default=0,
+                    help="calibrar solo las capas < N, sin esperar a cuantizar y sin "
+                    "dejar hess.pt (salvo --conservar-hessianas)")
+    ap.add_argument("--guardar-entradas", default="",
+                    help="CAPAS:N, p. ej. 21,23:256: entrada del MLP y ruteo de esas "
+                    "capas en las primeras N ventanas, en <trabajo>/entradas")
     ap.add_argument("--trozo-gb", type=float, default=4.0, help="tope de cada resto")
+    ap.add_argument("--hilos", type=int, default=8,
+                    help="hilos de torch en CPU (fijos: mismos bits)")
     ap.add_argument("--json", action="store_true", help="estado en JSON")
     ap.add_argument(
         "--hess-en", default="cpu", help="donde se leen las Hessianas al cuantizar"
@@ -996,6 +1131,10 @@ def main(argv=None):
         return estado(a)
     registro = sim.RAIZ / "datos" / "t" / "cuantizar" / f"avance_{a.etapa}.log"
     if a.fondo and argv is None:
+        if a.etapa == "calibrar" and (a.dispositivo or "").startswith("cuda"):
+            import candado_gpu
+
+            candado_gpu.antes_del_fondo()
         panel_q4.al_fondo(registro)
     a._panel = panel_q4.Panel(f"cuantizar-{a.etapa}", registro) if a.panel else None
     try:
@@ -1024,6 +1163,14 @@ def _main(ap, a):
         ap.error("--salida es obligatorio")
     if a.etapa == "ensayo":
         return ensayo(a)
+    if a.etapa == "calibrar" and a.dispositivo.startswith("cuda"):
+        import candado_gpu
+
+        nombre = f"cuantizar_q4 calibrar {pathlib.Path(a.trabajo).name}"
+        if a._panel is not None:
+            candado_gpu.tomar_en_panel(a._panel, nombre)
+        else:
+            candado_gpu.tomar(nombre)
     if a._panel is not None:
         a._panel.etapa(a.etapa, 90 * 60)
     {"calibrar": calibrar, "cuantizar": cuantizar}[a.etapa](a)
