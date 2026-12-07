@@ -202,7 +202,7 @@ def test_corte_por_filas_causales(monkeypatch):
     pos[-4:] = -1
     out = torch.ones(t, 8, 256, dtype=torch.bfloat16)
     esp = {"q8": None, "mqb": None}
-    assert q4.corte_causales() == 164
+    assert q4.corte_causales() == 228
     q4.atender_prefill(t, None, idx, t2r, bt, pos, out, esp, 3, causales=3)
     assert lanzados == [("prefill", (t, 1), -1)]
     assert not out[-4:].any() and out[:-4].eq(1).all()
@@ -212,7 +212,7 @@ def test_corte_por_filas_causales(monkeypatch):
     assert [x[0] for x in lanzados] == ["causal", "prefill"]
     lanzados.clear()
     q4.atender_prefill(t, None, idx, t2r, bt, pos, out, esp, 3, lista=False,
-                       causales=0, corte=164)
+                       causales=0, corte=228)
     assert [x[0] for x in lanzados] == ["causal"]
 
 

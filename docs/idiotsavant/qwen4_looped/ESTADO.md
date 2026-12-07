@@ -341,6 +341,24 @@ sobre una KV de 4096, aislado en un grafo).** Lista causal: sk46 2.637 µs, sk57
 (3,2×). Lista elegida: sk46 3.698, sk58 3.211 (−13 %), sk57 + sk58 3.371. Verificación
 T = 8: sk46 26,9, sk58 100,4 (queda sk46).
 
+- Corte fijado (07-12, `sk45_tiempo.py --fondo` desde `wt/qsa-prefill`, commit
+  5e62d8c0a8, árbol limpio, fila `vllm` de la rama, 79 filas sin MAL; copia en
+  `datos/t/kernels/sk57/sk45_tiempo_5e62d8c0a8.{log,json}`). T = 2048 en frío:
+
+  | tramo (filas causales) | sk46 | sk57 + sk58 | sk58 sola | sk57 sola |
+  | --- | --- | --- | --- | --- |
+  | causal, pos 0..2047 (2.048) | 2.685 | | | 848 |
+  | mixto, pos 1024..3071 (1.027) | 3.483 | **2.370** | 2.865 | |
+  | elegido, pos 2048..4095 (3) | 3.761 | 3.394 | **3.255** | |
+
+  sk57 + sk58 contra sk58 sola: −139 µs con 3 causales, +495 µs con 1.027. Cruce lineal
+  entre los dos: 3 + 139 · 1.024 / 634 ≈ 228 filas: `VLLM_Q4_QSA_PREFILL_CORTE` = 228
+  (antes 164 sin medir). Con dos puntos el cruce tiene margen: entre 164 y 256 la
+  diferencia es ≤ ~40 µs por capa y por trozo. Con trozos de 2.048 alineados (un pedido,
+  sin caché de prefijos) solo aparecen los casos 2.048 (trozo 0: sk57 sola, sin lista)
+  y 3 (trozo 1: sk58 sola): el corte decide de verdad solo con comienzos no alineados
+  (caché de prefijos, otro `max_num_batched_tokens`). "sk57 + sk58 siempre que haya
+  causales" pierde 139 µs por capa QSA en el trozo 1 de todo prompt largo: no.
 - Qué tiene que hacer el interruptor: filas causales → sk57; trozo de lista elegida →
   sk58 solo. En el trozo "elegida" (pos 2048..4095) solo 3 filas son causales: sk57 se
   lanza igual (un bloque lento con listas de ~2050 y 509 que salen) y va en serie antes

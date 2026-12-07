@@ -307,8 +307,8 @@ def causales_al_menos(t: int, max_seq_len: int) -> int:
 
 def corte_causales() -> int:
     """VLLM_Q4_QSA_PREFILL_CORTE: con menos filas causales que esto (y lista), sk58
-    atiende todas y sk57 no se lanza. 164 = una ola de sk58 (82 SMs x 2 bloques),
-    *sin medir*: el tramo mixto de sk45_tiempo.py lo mide."""
+    atiende todas y sk57 no se lanza. 228 por defecto: el cruce lineal entre los dos
+    tramos medidos (3 causales: sk58 sola -139 us; 1.027: sk57 + sk58 -495 us)."""
     import vllm.envs as envs
 
     return envs.VLLM_Q4_QSA_PREFILL_CORTE
@@ -322,8 +322,9 @@ def atender_prefill(t, kv_cache, idx, t2r, bt, pos, out, esp, mbs, lista=True,
     indexador no eligio nada e ``idx`` no se lee. Con ``lista`` y ``causales`` (cota de
     abajo, ``causales_al_menos``) menor que ``corte`` (``corte_causales``), sk58
     atiende todas las filas con su lista (``causal_max`` = -1; la del indexador en una
-    fila causal es 0..pos) y las de pos < 0 quedan en cero como con sk57: en el trozo
-    elegido medido (3 causales) sk57 sumaba 160 us en serie. Mismos bits que
+    fila causal es 0..pos) y las de pos < 0 quedan en cero como con sk57. Medido (T =
+    2048, frio): con 3 causales sk58 sola gana 139 us; con 1.027, sk57 + sk58 gana
+    495 us; el cruce lineal es ~228 (ESTADO). Mismos bits que
     ``atender`` en los dos caminos.
     """
     if t == 0:
