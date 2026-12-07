@@ -113,11 +113,12 @@ class TokenizerFalso:
         return [ord(c) for c in mensajes[0]["content"]]
 
 
-def test_bateria_calienta_cada_pedido_de_velocidad_con_el_mismo_prompt():
+def test_bateria_calienta_cada_pedido_de_velocidad_con_otro_prompt_del_mismo_largo():
     """El pp de 1,5k medido en frio salia ~3.000 o ~5.500 segun la corrida: antes de
-    cada pedido medido va uno sin medir con los mismos ids (el servidor no usa cache
-    de prefijos), su tiempo queda en la fila del panel (dentro de los 140 caracteres
-    que muestra) y en la columna nueva calentamiento_1k5."""
+    cada pedido medido va uno sin medir del mismo largo en tokens y con otro contenido
+    (con el mismo prompt podia esconder un costo que dependa de haber visto esos ids).
+    Su tiempo queda en la fila del panel (dentro de los 140 caracteres que muestra) y
+    en calentamiento_1k5; su pp, en pp_calentamiento."""
     s, fila = ServidorDeBateria(), {}
     pq.bateria(s, TokenizerFalso(), SimpleNamespace(segundos=60, max_tokens=8), fila)
     velocidad = [p for p in s.pedidos if p[0].startswith("velocidad")]
@@ -125,17 +126,61 @@ def test_bateria_calienta_cada_pedido_de_velocidad_con_el_mismo_prompt():
         "velocidad prosa: calentamiento", "velocidad prosa",
         "velocidad codigo: calentamiento", "velocidad codigo"]
     for cal, med in zip(velocidad[::2], velocidad[1::2]):
-        assert cal[1] == med[1] and cal[2] == 1 and med[2] == 8
+        assert len(cal[1]) == len(med[1]) and cal[1] != med[1]
+        assert cal[2] == 1 and med[2] == 8
     assert fila["pp_prosa"] == 3000 and fila["pp_codigo"] == 3000
     assert len(fila["calentamiento_1k5"].split("/")) == 2
+    assert fila["pp_calentamiento"] == "3000/3000"
     filas = [f for f in s.panel.filas if f.startswith("velocidad")]
     assert len(filas) == 2
     assert all("(calentamiento " in f[:140] for f in filas)
 
 
+def test_velocidad_larga_suma_el_pp_de_su_calentamiento():
+    s, fila = ServidorDeBateria(), {"pp_calentamiento": "3000/3000"}
+    a = SimpleNamespace(segundos_largo=60)
+    pq.velocidad_larga(s, a, fila, [7] * 9600, [8] * 9600)
+    assert [p[2] for p in s.pedidos] == [1, pq.TOKENS_LARGO]
+    assert fila["pp_calentamiento"] == "3000/3000/3000"
+    assert "calentamiento " in s.panel.filas[-1][:140]
+
+
+def test_mismo_largo_deja_el_principio_y_la_cola():
+    assert pq.mismo_largo(list(range(20)), 12, cola=3) == list(range(9)) + [17, 18, 19]
+    with pytest.raises(SystemExit, match="DOCUMENTO_CALENTAR"):
+        pq.mismo_largo(list(range(5)), 12)
+
+
+TOKENIZER = pathlib.Path(pq.__file__).resolve().parents[4] / "datos/q4-tok-oficial"
+
+
+@pytest.mark.skipif(not TOKENIZER.exists(), reason="sin datos/q4-tok-oficial")
+def test_el_calentamiento_tiene_otro_contenido_y_el_mismo_largo():
+    """Con el tokenizer de verdad: DOCUMENTO_CALENTAR alcanza para los tres pedidos y
+    comparte con el medido menos de un tercio de los 2-gramas (las filas de la PLE son
+    de 2 y 3-gramas; lo comun es castellano, markdown y la plantilla). El 07-12 dio
+    0,23 de 2-gramas y 0,14 de 3-gramas a 1,5k y 0,27 / 0,17 a 10k."""
+    from transformers import AutoTokenizer
+
+    tk = AutoTokenizer.from_pretrained(TOKENIZER, trust_remote_code=True)
+
+    def comunes(a, b, n):
+        g = lambda x: {tuple(x[i:i + n]) for i in range(len(x) - n + 1)}  # noqa: E731
+        return len(g(a) & g(b)) / len(g(b))
+
+    medidos = [pq.prompt_ids(tk, pq.DOCUMENTO + "\n---\n\n" + p)
+               for p in pq.PEDIDOS.values()]
+    pares = [(pq.prompt_calentar(tk, m), m) for m in medidos]
+    largo = pq.prompt_largo(tk, "medida")
+    pares.append((pq.prompt_calentar(tk, largo, largo=True), largo))
+    for cal, med in pares:
+        assert len(cal) == len(med)
+        assert comunes(cal, med, 2) < 1 / 3 and comunes(cal, med, 3) < 1 / 4
+
+
 def test_el_servidor_va_sin_cache_de_prefijos():
-    """El calentamiento de la bateria repite el prompt medido: con cache de prefijos el
-    pp medido no haria el prefill."""
+    """La KL servida y los pedidos de velocidad cuentan con que el medido hace el
+    prefill entero: con cache de prefijos no lo haria."""
     sh = pathlib.Path(pq.__file__).with_name("servir_q4.sh").read_text()
     assert "--no-enable-prefix-caching" in sh
 

@@ -325,15 +325,23 @@ las métricas de especulación ni las filas de siempre. Cada corrida suma una fi
 anteriores no las tienen); los números que van a PRUEBAS_GPU salen de ahí.
 
 **El pp de ~1.500 tokens** (prosa y código) también va calentado desde el 07-12: antes
-de cada pedido medido, el mismo prompt con `max_tokens` 1 sin medir (el servidor va con
-`--no-enable-prefix-caching`, así que el medido hace el prefill entero; lo cuida
-`test_el_servidor_va_sin_cache_de_prefijos`). La fila de velocidad dice cuánto tardó
-(`(calentamiento X s)`, antes del pp: el panel corta a 140 caracteres) y la columna
-`calentamiento_1k5` (al final, prosa/código en segundos) lo guarda. **Las filas
+de cada pedido medido, uno sin medir con `max_tokens` 1 y **otro contenido del mismo
+largo exacto en tokens** (`DOCUMENTO_CALENTAR`, otro documento de diseño en
+castellano, recortado por `mismo_largo`; para el de 10k, ese documento 7 veces). Así el
+medido no hereda nada de haber visto sus propios ids (las filas de la tabla PLE en la
+RAM del host son por 2 y 3-grama; comparte con el medido ~23 % de los 2-gramas y ~14 %
+de los 3-gramas a 1,5k, ~27 / 17 % a 10k: castellano, markdown y plantilla). El
+servidor va con `--no-enable-prefix-caching` (lo cuida
+`test_el_servidor_va_sin_cache_de_prefijos`). La fila de velocidad dice cuánto tardó el
+calentamiento (antes del pp: el panel corta a 140 caracteres), `calentamiento_1k5`
+guarda esos segundos (prosa/código) y `pp_calentamiento` el pp del calentamiento
+(prosa/código/10k): el primer pedido de cada largo, con contenido nuevo. Del 07-12 hubo
+una corrida (2899245fbe) que calentaba con el mismo prompt: su `pp_calentamiento` está
+vacío. **Las filas
 anteriores (columna vacía) se midieron en frío y su `pp_prosa`/`pp_codigo` no sirven
 para comparar**: con la misma configuración salió ~2.800–3.400 en unas corridas y
 ~4.300–6.000 en otras (06-12 21:00 contra 21:45; 07-12 12:29 contra 12:35), mientras
-`pp_10k` no se movió. Prueba CPU: `test_bateria_calienta_cada_pedido_de_velocidad_con_el_mismo_prompt`
+`pp_10k` no se movió. Pruebas CPU: `test_bateria_calienta_cada_pedido_de_velocidad_con_otro_prompt_del_mismo_largo`, `test_velocidad_larga_suma_el_pp_de_su_calentamiento` y `test_el_calentamiento_tiene_otro_contenido_y_el_mismo_largo` (este con el tokenizer de `datos/`)
 en `tests/idiotsavant/test_pruebas_q4.py`.
 
 **Por pedido medido** (prosa, código y 10k) se lee `/metrics` antes y después de ese

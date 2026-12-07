@@ -233,8 +233,12 @@ para comparar**: se medía en frío, sin calentamiento, y con la misma configura
 ~2.800–3.400 en unas corridas y ~4.300–6.000 en otras (06-12 21:00 2757 contra 21:45
 5111, sin `--a8` ni `marlin_s16`; 07-12 12:29 2816 contra 12:35 5727) mientras `pp_10k`
 (calentado) no se movió. El ×2 de la corrida con `marlin_s16` no es de la extensión.
-Desde ahora la batería calienta cada pedido de 1,5k con el mismo prompt (columna
-`calentamiento_1k5`).
+La primera versión del arreglo calentaba con el mismo prompt (2899245fbe): prosa
+calentamiento 0,26 s y pp 8577, código 0,25 s y 8550, 10k 8610. Ese 8.5k puede esconder
+un costo que depende del contenido (filas PLE por n-grama en la RAM del host, leídas
+por UVA: TLB de la GPU e IOMMU, L2), así que desde ahora el calentamiento de las tres
+filas es otro documento del mismo tipo y del mismo largo en tokens, y
+`pp_calentamiento` guarda su pp (primer pedido de cada largo).
 
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.

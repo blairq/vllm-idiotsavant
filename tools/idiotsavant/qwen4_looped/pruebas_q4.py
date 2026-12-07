@@ -7,10 +7,12 @@ Un pedido por vez:
 2. Velocidad: un documento de diseno de un RPG (~1.500 tokens de prompt) con dos
    pedidos, prosa y codigo, cortados en ``--max-tokens``. pp = tokens del prompt /
    tiempo al primer token; tg = (tokens - 1) / (ultimo - primero), del stream. Antes
-   de cada uno, el mismo prompt con ``max_tokens`` 1 sin medir (calentamiento; el
-   servidor va sin cache de prefijos): medido en frio el pp salia ~3.000 o ~5.500
-   segun la corrida. Su tiempo va en la fila y en ``calentamiento_1k5`` (prosa/codigo,
-   s; vacia en las filas de antes del 07-12, que se midieron en frio).
+   de cada uno, un calentamiento sin medir con ``max_tokens`` 1: otro documento del
+   mismo tipo (DOCUMENTO_CALENTAR) recortado al largo exacto en tokens del medido,
+   para que el medido no herede nada de haber visto sus ids (filas PLE en la RAM del
+   host). Medido en frio el pp salia ~3.000 o ~5.500 segun la corrida. Su tiempo va en
+   la fila y en ``calentamiento_1k5`` (prosa/codigo, s; vacia en las filas de antes del
+   07-12, que se midieron en frio); su pp, en ``pp_calentamiento``.
 3. Consistencia: relee con prefill la prosa generada y cuenta los tokens que no son el
    argmax del modelo por mas de 0,5 nats. Sin especular da ~2 cada 100; un camino de
    decode o de verificacion roto da varias veces mas.
@@ -24,7 +26,9 @@ Un pedido por vez:
    primeros ids generados) dicen si dos corridas generaron el mismo texto.
 5. Velocidad con contexto largo: el documento 7 veces (~9.900 tokens, unos 5 trozos de
    2048) y el pedido de prosa. Primero un pedido de calentamiento del mismo largo que
-   no se mide (el primer pedido largo despues de arrancar sale lento y erratico),
+   no se mide (el primer pedido largo despues de arrancar sale lento y erratico;
+   DOCUMENTO_CALENTAR 7 veces, recortado al largo del medido; su pp va tercero en
+   ``pp_calentamiento``),
    despues el medido: pp sobre el prompt entero y tg de ``TOKENS_LARGO`` tokens. Tope
    propio, ``--segundos-largo`` (60 s), despues del de la bateria.
 
@@ -200,6 +204,124 @@ líneas, y cada personaje tiene una muletilla propia. Nada de colores ni depende
 fuera de la biblioteca estándar. Tiene que poder jugarse entero en 15 o 20 minutos.
 """
 
+# Calentamiento de las filas de velocidad: un documento del mismo tipo con otro
+# contenido (otros n-gramas, otras filas de la tabla PLE en la RAM del host), recortado
+# al largo exacto del pedido medido (``mismo_largo``). Tiene que tener mas tokens que
+# DOCUMENTO: lo revisa test_el_calentamiento_tiene_otro_contenido_y_el_mismo_largo.
+DOCUMENTO_CALENTAR = """\
+# El Faro de Quillén — documento de diseño
+
+## Premisa
+
+Quillén es una isla de pescadores al sur del golfo, unida al continente por una
+balsa que cruza dos veces por semana. El faro del cabo lleva once inviernos apagado
+desde que el guardián Abelardo Sosa se perdió en el temporal del ochenta y nueve. Esta
+primavera la luz volvió a girar sola, siempre a las tres y cuarto de la madrugada, y
+las redes salen del agua llenas de algas blancas que nadie había visto. La jugadora es
+Marisa Ocampo, sobrina del guardián, buzo de la marina retirada, que llega con un
+farol a querosén, un cuchillo de mariscador y el cuaderno de bitácora de su tío.
+
+## Tono
+
+Húmedo, lento y un poco irónico. La isla vive del bacalao seco, del chisme y de la
+radio a pilas del bar El Ancla. La gente desconfía de los de afuera pero comparte el
+mate. El misterio pesa más que la amenaza: el juego premia escuchar a los vecinos y
+anotar los horarios de la marea antes que pelear.
+
+## Personajes
+
+- **Marisa Ocampo** (jugadora): 34 años, buzo. Empieza con 34 puntos de aliento, 5 de
+  fuerza, 4 de temple y 3 de intuición. Puede bucear dos turnos sin perder aliento.
+- **Doña Fermina Ruiz**: dueña del bar El Ancla. Vende caldo de pescado (devuelve 10 de
+  aliento), mechas para el farol y un arpón de acero (+4 de fuerza) por 55 conchas.
+  Fue novia de Abelardo hace treinta años y todavía guarda sus cartas.
+- **El maestro Gaspar Ibarra**: único docente de la escuela rural y aficionado a la
+  astronomía. Si Marisa le trae cuatro algas de colores distintos, le explica la
+  corriente fría que entra por la gruta y le presta un sextante (+2 de temple).
+- **Nahuel, el chico de los botes**: once años, no le teme a nada. Conoce cada roca del
+  arrecife y, si Marisa le enseña a leer la bitácora, la guía hasta la escalera
+  sumergida del faro.
+- **La Sirena de Sal**: una figura hecha de espuma y redes podridas que habita la sala
+  de la lente. Jefa final. 70 de aliento, 12 de fuerza, 6 de temple. Cada cuatro turnos
+  canta: 7 de daño que ignora el temple, salvo que el farol esté tapado ese turno.
+
+## Mapa
+
+La isla tiene seis lugares:
+
+1. **Muelle viejo** → bar El Ancla, escuela, sendero del cabo.
+2. **Bar El Ancla** → muelle viejo.
+3. **Escuela rural** → muelle viejo.
+4. **Sendero del cabo** → muelle viejo, playa de los naufragios, base del faro.
+5. **Playa de los naufragios** → sendero del cabo; tiene la gruta de la corriente fría.
+6. **Base del faro** → sendero del cabo; la escalera sumergida lleva a la sala de la
+   lente y solo se encuentra con la guía de Nahuel.
+
+Nahuel pasa el día en el muelle viejo, arreglando un bote que nunca termina.
+
+## Criaturas
+
+| Criatura | Dónde | Aliento | Fuerza | Temple | Conchas | Deja |
+| --- | --- | --- | --- | --- | --- | --- |
+| Cangrejo ermitaño gris | sendero del cabo | 9 | 3 | 1 | 2 | — |
+| Gaviota ciega | sendero del cabo | 7 | 4 | 0 | 2 | alga roja |
+| Pulpo de grieta | playa de los naufragios | 16 | 5 | 2 | 5 | alga verde |
+| Ahogado de sal | gruta de la corriente | 24 | 8 | 3 | 9 | alga negra |
+| Medusa farolera | escalera sumergida | 20 | 6 | 5 | 7 | alga dorada |
+
+Cada vez que Marisa recorre un lugar con criaturas hay 55 % de probabilidad de
+cruzarse con una. En el sendero salen cangrejos y gaviotas por igual; en la playa,
+pulpos; en la gruta, ahogados; en la escalera, medusas.
+
+## Enfrentamiento
+
+Por turnos. En el suyo Marisa elige: golpear, tomar caldo, tapar o destapar el farol,
+contener la respiración o retirarse.
+
+- **Golpear**: daño = fuerza + un dado de 1 a 6 − temple de la criatura, mínimo 1. Con
+  probabilidad igual a intuición × 4 %, el golpe encuentra un punto débil y hace el
+  triple.
+- **Caldo**: devuelve 10 de aliento sin pasar del máximo. Gasta el turno.
+- **Farol**: taparlo hace que las criaturas fallen 25 % de las veces, pero Marisa
+  golpea con −3. Destaparlo gasta el turno.
+- **Contener la respiración**: el próximo daño recibido se reduce a la mitad; solo una
+  vez por enfrentamiento.
+- **Retirarse**: 45 % de éxito; no hay retirada posible frente a la Sirena.
+
+La criatura responde con la misma fórmula. Si el aliento de Marisa llega a 0, la marea
+la devuelve al muelle con la mitad de las conchas y un día perdido.
+
+## Progresión
+
+Cada criatura da experiencia igual a su aliento inicial más su fuerza. Con 40 de
+experiencia Marisa sube de rango: +6 de aliento máximo, +1 de fuerza, +1 de temple
+cada dos rangos, y recupera todo el aliento. El rango máximo es 6.
+
+## Objetivo y finales
+
+Para ganar hay que juntar las cuatro algas (roja, verde, negra y dorada), llevarlas al
+maestro Gaspar, enseñarle la bitácora a Nahuel, bajar por la escalera sumergida y
+vencer a la Sirena de Sal en la sala de la lente antes de la tercera luna llena.
+
+- **Final del regreso**: si Marisa leyó las cartas de doña Fermina antes de subir,
+  encuentra a Abelardo dormido dentro de la lente, flaco pero vivo, y la isla vuelve a
+  tener guardián.
+- **Final de la marea**: si no las leyó, vence igual, pero el faro se apaga para siempre
+  y solo queda el sombrero del tío flotando en el agua.
+- **Final perdido**: si pasa la tercera luna llena, la luz gira sola para siempre y la
+  balsa deja de cruzar.
+
+## Interfaz
+
+Texto en la terminal, en castellano. Cada pantalla muestra el lugar, el aliento, las
+conchas, el rango, la fase de la luna y las opciones numeradas. Los diálogos son de una
+a tres líneas y cada vecino repite un refrán propio del mar. Sin colores ni
+dependencias fuera de la biblioteca estándar. Una partida completa dura entre 20 y 25
+minutos.
+"""
+
+PEDIDO_CALENTAR = "Resumí este documento en diez líneas, una por sección."
+
 PEDIDOS = {
     "prosa": (
         "Con este documento, escribí en prosa el prólogo del juego: la noche en que "
@@ -241,12 +363,36 @@ def prompt_ids(tk, pedido: str) -> list[int]:
     return list(ids[0] if ids and isinstance(ids[0], list) else ids)
 
 
-def prompt_largo(tk, etiqueta: str) -> list[int]:
+def prompt_largo(tk, etiqueta: str, documento: str = DOCUMENTO,
+                 pedido: str = PEDIDOS["prosa"]) -> list[int]:
     """El documento COPIAS_LARGO veces y el pedido de prosa, como el largo de
-    perfil_q4.py. ``etiqueta`` al principio: el calentamiento y el medido son prompts
-    distintos desde el primer token."""
-    texto = "\n\n".join([DOCUMENTO] * COPIAS_LARGO)
-    return prompt_ids(tk, f"({etiqueta})\n\n{texto}\n---\n\n{PEDIDOS['prosa']}")
+    perfil_q4.py, con ``etiqueta`` al principio."""
+    texto = "\n\n".join([documento] * COPIAS_LARGO)
+    return prompt_ids(tk, f"({etiqueta})\n\n{texto}\n---\n\n{pedido}")
+
+
+COLA_CALENTAR = 8
+
+
+def mismo_largo(ids: list[int], n: int, cola: int = COLA_CALENTAR) -> list[int]:
+    """``n`` tokens de ``ids``: los primeros ``n - cola`` y los ultimos ``cola`` (el fin
+    del pedido y el comienzo del turno del asistente)."""
+    if len(ids) < n:
+        raise SystemExit(f"calentamiento: {len(ids)} tokens, hacen falta {n} "
+                         "(DOCUMENTO_CALENTAR quedo corto)")
+    return ids[:n - cola] + ids[len(ids) - cola:]
+
+
+def prompt_calentar(tk, medido: list[int], largo: bool = False) -> list[int]:
+    """El calentamiento de un pedido de velocidad: DOCUMENTO_CALENTAR (una vez, o
+    COPIAS_LARGO veces para el de 10k) con PEDIDO_CALENTAR, recortado al largo exacto
+    de ``medido``. Mismo tipo de texto y mismo largo, otro contenido: un costo que
+    dependa de haber visto esos mismos ids no se esconde."""
+    if largo:
+        ids = prompt_largo(tk, "calentamiento", DOCUMENTO_CALENTAR, PEDIDO_CALENTAR)
+    else:
+        ids = prompt_ids(tk, DOCUMENTO_CALENTAR + "\n---\n\n" + PEDIDO_CALENTAR)
+    return mismo_largo(ids, len(medido))
 
 
 def especulacion(antes: dict, despues: dict) -> tuple[float, list[float]] | None:
@@ -458,19 +604,23 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
     fila["coherencia"] = f"{bien}/{len(COHERENCIA)}"
 
     calentados: dict[str, float] = {}
+    pp_cal: dict[str, float] = {}
     for tipo, pedido in PEDIDOS.items():
         ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + pedido)
-        # Calentamiento sin medir con el mismo prompt (mismo largo exacto; el servidor
-        # va con --no-enable-prefix-caching, asi que el medido hace el prefill entero).
-        # Sin el, el pp de 1,5k medido en frio salia ~3.000 o ~5.500 segun la corrida.
+        # Calentamiento sin medir: otro documento del mismo tipo recortado al largo
+        # exacto del medido (prompt_calentar). Sin el, el pp de 1,5k medido en frio
+        # salia ~3.000 o ~5.500 segun la corrida; con el mismo prompt podia esconder un
+        # costo que dependa de haber visto esos ids (filas PLE en la RAM del host).
         t0 = time.perf_counter()
-        r0 = s.generar(f"velocidad {tipo}: calentamiento", ids, 1, limite)
+        r0 = s.generar(f"velocidad {tipo}: calentamiento", prompt_calentar(tk, ids), 1,
+                       limite)
         t_cal = time.perf_counter() - t0
         if r0["pp"] is None:
             p.anotar(f"velocidad    {tipo}: MAL el calentamiento no termino en "
                      f"{t_cal:.0f} s")
             continue
         calentados[tipo] = t_cal
+        pp_cal[tipo] = r0["pp"]
         r = medido(s, f"velocidad {tipo}", ids, a.max_tokens, limite)
         if r["pp"] is None:
             p.anotar(f"velocidad    {tipo}: sin tiempo")
@@ -495,6 +645,10 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
     # el pp de 1,5k en frio.
     fila["calentamiento_1k5"] = "/".join(
         f"{calentados[t]:.2f}" if t in calentados else "-" for t in PEDIDOS)
+    # pp del calentamiento (primer pedido de ese largo, contenido nuevo): prosa/codigo
+    # aca, velocidad_larga suma el de 10k.
+    fila["pp_calentamiento"] = "/".join(
+        f"{pp_cal[t]:.0f}" if t in pp_cal else "-" for t in PEDIDOS)
 
     despues = s.metricas()
     if despues.get("vllm:spec_decode_num_drafts"):
@@ -529,6 +683,7 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
     ok = (r["prompt"] >= MINIMO_LARGO and not r["cortado"]
           and r["generados"] >= 0.9 * TOKENS_LARGO and r["tg"] is not None)
     fila["pp_10k"] = round(r["pp"])
+    fila["pp_calentamiento"] = f"{fila.get('pp_calentamiento', '-/-')}/{r0['pp']:.0f}"
     fila["tg_10k"] = round(r["tg"], 1) if r["tg"] else ""
     fila["tpp_10k"] = round(r["tpp"], 2)
     fila["ms_paso_10k"] = round(r["ms_paso"], 2) if r["ms_paso"] else ""
@@ -1311,7 +1466,8 @@ def main() -> None:
 
         tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial",
                                            trust_remote_code=True)
-        largos = prompt_largo(tk, "calentamiento"), prompt_largo(tk, "medida")
+        medida = prompt_largo(tk, "medida")
+        largos = prompt_calentar(tk, medida, largo=True), medida
         if min(map(len, largos)) < MINIMO_LARGO:
             panel.anotar(f"prompt largo MAL {[len(x) for x in largos]} tokens, minimo "
                          f"{MINIMO_LARGO}")
@@ -1383,7 +1539,7 @@ def main() -> None:
                 "pp_10k", "tg_10k", "tpp_prosa", "ms_paso_prosa", "tpp_codigo",
                 "ms_paso_codigo", "tpp_10k", "ms_paso_10k", "hash_prosa",
                 "hash_codigo", "kv_tokens", "bloque_atencion", "commit", "sucio",
-                "calentamiento_1k5"]
+                "calentamiento_1k5", "pp_calentamiento"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 
