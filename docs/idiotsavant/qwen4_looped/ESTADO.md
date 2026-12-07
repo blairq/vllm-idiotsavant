@@ -126,7 +126,7 @@ Pendiente: el modelo,
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py base --hc-sk --gemm-juntas --router-sk --a8 --fondo
 
-### SK-60: GEMV W4A8 de 1 a 16 filas (`VLLM_Q4_GEMV`, 2026-12-07, escrito, sin placa)
+### SK-60: GEMV W4A8 de 1 a 16 filas (`VLLM_Q4_GEMV`, 2026-12-07, etapa: aislado: pierde)
 
 Las lineales del tronco con 1 a 16 filas (decode y la verificación de DFlash2, lista y
 después árbol: hasta 8; sin estado entre filas, el árbol no cambia nada aquí) van por
@@ -159,7 +159,7 @@ que prende `--a8`); con más filas, SK-42bf + Marlin W4A8 como antes.
   sirve (escala negativa, forma con relleno) es error de carga; la fila `llave GEMV`
   da MAL. Las chicas juntadas (in_proj_ba, index_qk_proj) no se miran.
 
-ptxas (sm_86, sin placa), registros / shared estática / bloques por SM: m1 112 /
+ptxas (sm_86), registros / shared estática / bloques por SM: m1 112 /
 24.800 B / 2; m2 128 / 24.800 / 2; q8 98 / 16.544 / 2; q16 112 / 33.088 / 2; sin
 derrame. Contrato FP (`ptx_sin_fp.py --estricto` ok): por fila 1 cvt + 3 mul en m1/m2
 (escala de SK-42bf) y por salida s64→f32, 1 mul y f32→bf16.
@@ -180,41 +180,30 @@ rotación dentro de cada bloque (m2) cuesta ~5–6 us de más por fila (mucho m�
 lo estimado). Causa del ancho de banda bajo sin diagnosticar. Contra el exacto:
 SK-60 a medio ulp de bf16 siempre; Marlin difiere en 0 a 7 elementos de hasta
 100.352, uno a 6 ulp por cancelación (exacto 0,00217, L1 2,4e5), dentro de su cota.
-Decisión propuesta: SK-60 apagado (`--gemv` queda como experimento) y la rotación +
-int8 en el productor (diseño abajo).
+Decisión (coordinador, 07-12): SK-60 apagado, etapa "aislado: pierde"; `--gemv` queda
+como experimento, no para servir. Lo que sigue es la rotación + int8 en el productor
+(diseño abajo).
 
-**Cuánto gana, por la cuenta (anterior a la medida; quedó mal: el GEMV medido es
-mucho más lento que lo supuesto).** Supuestos: SK-60 a 830 GB/s (lo que dio
-Marlin en el lm_head) más ~1,5 us fijos (lanzamiento, cola, volcado) y el prólogo; el
-cómputo (16 mma y ~100 instrucciones enteras por unidad de 2 KB, con cualquier T)
-queda muy debajo de la memoria; Marlin con T filas igual que con
-1 (perfil del 06-12: GDN juntas 8,4 us, QSA juntas 7,3, o_proj 3,4) y SK-42bf 4,27 us
-con cualquier T. Hoy = SK-42bf + Marlin.
+Qué haría falta para que SK-60 valga la pena (sin hacerlo): las dos cosas juntas.
+1. Que su GEMV lea los pesos al menos tan rápido como Marlin (~530 GB/s medidos; hoy
+   ~400). Antes, diagnosticar por qué no llega (Nsight Compute: cargas en vuelo con 2
+   bloques por SM, costo de las atomicAdd int64 y del volcado del último bloque por
+   tramo, cola del reparto en 164 bloques).
+2. Que la entrada llegue ya rotada en int8 del productor (sin SK-42bf ni rotación
+   adentro). Pero con eso Marlin también se ahorra SK-42bf, así que SK-60 solo gana si
+   su GEMV solo le gana a Marlin solo (7,0 / 10,8 / 12,2 us en las tres formas,
+   iguales con 1 y 8 filas). Hoy pierde por 3–4 us en las tres formas.
+Si las dos no se dan, no hay caso en que convenga.
 
-| forma | T = 1 | T = 2 | T = 3 a 16 |
-| --- | --- | --- | --- |
-| GDN juntas 2048×6272 | 9,8 contra 12,7 us | 10,4 / 12,7 | 13,5 / 12,7 |
-| QSA juntas 2048×5248 | 8,6 / 11,5 | 9,2 / 11,5 | 12,2 / 11,5 |
-| o_proj/out_proj 2048×2048 | 4,6 / 7,7 | 5,2 / 7,7 | 8,3 / 7,7 |
-
-Gana ~3 us por lineal con 1 o 2 filas (≈80 lineales: ~0,25 ms por paso de 6 ms) y
-**con 3 a 16 filas no gana** (si Marlin con 8 filas tarda lo mismo que con 1, que no está medido): queda dentro de ±1 us de Marlin, que con T filas reparte
-su costo fijo. Lo que se gana con T = 1 es casi todo el lanzamiento de SK-42bf. Para
-DFlash2 (T ≈ 8) lo que conviene es otra cosa: sacar el lanzamiento de SK-42bf fundiendo
-la rotación en quien produce la entrada (norma/HC antes de qkvz y qkv, la salida del
-GDN de SK-70 antes de out_proj, la sigmoide de la QSA antes de o_proj), ~80 × ~4 us
-por paso, y dejar Marlin. Se decide con `tiempos_q4.py --solo sk60` (T = 1, 2, 4, 8,
-16), que mide las dos cosas con los mismos pesos.
-
-Pruebas: CPU (`test_gemv_q4_cpu.py`, `test_llave_gemv_q4.py`) pasan; las de la placa
-(`test_sk60.py`, `tiempos_q4.py --solo sk60`) y la batería con `--gemv` sin correr. El
-estimado anterior de esta nota (3–4 us en las juntas con 1 fila) estaba mal: el piso
-de memoria de 6,4 MB es ~7,7 us.
+Pruebas: CPU (`test_gemv_q4_cpu.py`, `test_llave_gemv_q4.py`) y placa (`test_sk60.py`)
+pasan; la batería con `--gemv` sin correr (no hace falta: queda apagado). La cuenta
+previa a la medida (SK-60 a 830 GB/s, ganando ~3 us con 1 o 2 filas) quedó mal y se
+borró de esta nota; está en el commit `05815247e9`.
 
 ### Diseño: rotación + int8 en el productor (para DFlash2, 2026-12-07, sin escribir)
 
-Si la medida de `test_sk60.py::test_tiempos_frio_tibio` confirma que con 3 a 8 filas
-SK-60 no gana, la pieza para DFlash2 es quitar los lanzamientos de SK-42bf (y de
+La medida de `test_sk60.py::test_tiempos_frio_tibio` dio que SK-60 no gana con
+ninguna T; la pieza para DFlash2 es quitar los lanzamientos de SK-42bf (y de
 SK-42bfr) por paso haciendo la rotación H2048 + int8 por token en el kernel que ya
 produce esa entrada, y dejar Marlin W4A8. Contrato común a los tres puntos:
 
