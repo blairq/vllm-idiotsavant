@@ -176,10 +176,17 @@ def _compilados():
     return _cuantizar_c, _sumar_c
 
 
-def _ar_att_q4() -> bool:
-    from vllm import envs
+_AR_ATT: list = []
 
-    return envs.VLLM_Q4_AR_ATT
+
+def _ar_att_q4() -> bool:
+    """VLLM_Q4_AR_ATT leida UNA vez por proceso: el 27B (que pasa por este _impl)
+    solo ve una comparacion con un bool ya calculado, sin os.getenv por llamada."""
+    if not _AR_ATT:
+        from vllm import envs
+
+        _AR_ATT.append(bool(envs.VLLM_Q4_AR_ATT))
+    return _AR_ATT[0]
 
 
 _visto_att: list = []
