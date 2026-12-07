@@ -100,10 +100,12 @@ class ServidorDeBateria:
     def metricas(self):
         return {}
 
-    def generar(self, nombre, ids, max_tokens, limite):
+    def generar(self, nombre, ids, max_tokens, limite, logprobs=None):
         self.pedidos.append((nombre, list(ids), max_tokens))
+        top = [{5: -0.1, 6: -3.0}] * max_tokens if logprobs else []
         return {"texto": "", "ids": [5] * max_tokens, "prompt": len(ids),
-                "generados": max_tokens, "cortado": False, "pp": 3000.0, "tg": 150.0}
+                "generados": max_tokens, "cortado": False, "pp": 3000.0, "tg": 150.0,
+                "top": top}
 
     def no_argmax(self, prompt, gen, limite):
         return 0
@@ -125,9 +127,9 @@ def test_bateria_calienta_cada_pedido_de_velocidad_con_otro_prompt_del_mismo_lar
                SimpleNamespace(segundos=60, max_tokens=8, segundos_largo=60), fila)
     velocidad = [p for p in s.pedidos if p[0].startswith("velocidad")]
     # despues de los dos de velocidad, el de prosa otra vez (fila repite)
-    rep = [p for p in s.pedidos if p[0] == "repite prosa"]
+    rep = [p for p in s.pedidos if p[0].startswith("repite prosa")]
     med = next(p for p in s.pedidos if p[0] == "velocidad prosa")
-    assert len(rep) == 1 and rep[0][1] == med[1] and rep[0][2] == 300
+    assert len(rep) == 2 and all(x[1] == med[1] and x[2] == 300 for x in rep)
     assert s.pedidos.index(rep[0]) > s.pedidos.index(
         next(p for p in s.pedidos if p[0] == "velocidad codigo"))
     assert [p[0] for p in velocidad] == [
@@ -887,41 +889,93 @@ def test_fila_autotune_huella_y_adjunto(tmp_path):
 
 
 class _Repetidor:
-    def __init__(self, ids, generados=300, cortado=False):
-        self.r = {"ids": ids, "generados": generados, "cortado": cortado,
-                  "texto": ""}
+    """Devuelve una pasada por pedido, en orden."""
+
+    def __init__(self, *pasadas):
+        self.pasadas = list(pasadas)
         self.pedidos = []
 
-    def generar(self, nombre, ids, max_tokens, limite):
-        self.pedidos.append((nombre, list(ids), max_tokens))
-        return self.r
+    def generar(self, nombre, ids, max_tokens, limite, logprobs=None):
+        self.pedidos.append((nombre, list(ids), max_tokens, logprobs))
+        return self.pasadas.pop(0)
 
 
-def test_repite_compara_el_hash_del_mismo_pedido():
+def _pasada(ids, top=None, generados=300, cortado=False):
+    top = top if top is not None else [{t: -0.1, t + 1: -2.5} for t in ids]
+    return {"ids": ids, "generados": generados, "cortado": cortado, "texto": "",
+            "top": top}
+
+
+def test_repite_dos_pasadas_con_logprobs(tmp_path):
     ids = list(range(300))
-    a = SimpleNamespace(segundos_largo=60)
+    a = SimpleNamespace(segundos_largo=60, sello="S", adjuntos=tmp_path)
     p = PanelFalso()
-    fila = {"hash_prosa": pq.huella(ids)}
-    s = _Repetidor(ids)
+    fila = {"hash_prosa": pq.huella(ids), "_ids_prosa": ids}
+    s = _Repetidor(_pasada(ids), _pasada(ids))
     pq.repetir_prosa(s, a, fila, [1, 2, 3], p)
-    assert s.pedidos == [("repite prosa", [1, 2, 3], 300)]
-    assert p.filas[-1].startswith("repite       ok ")
+    assert [x[2:] for x in s.pedidos] == [(300, 20), (300, 20)]
+    assert p.filas[-2].startswith("repite       ok ")
+    assert p.filas[-1].startswith("repite lp    ok ")
+    assert "1.er token igual;" in p.filas[-1]
     assert fila["hash_prosa_repite"] == fila["hash_prosa"]
-    pq.repetir_prosa(_Repetidor(ids[:-1] + [7]), a, fila, [1], p)
-    assert p.filas[-1].startswith("repite       MAL")
-    fila["_ids_prosa"] = ids
-    pq.repetir_prosa(_Repetidor(ids[:42] + [7] + ids[43:]), a, fila, [1], p)
-    assert p.filas[-1].endswith("primer token distinto: 42")
-    pq.repetir_prosa(_Repetidor(ids[:100], 100), a, fila, [1], p)
-    assert p.filas[-1].startswith("repite       MAL")
-    assert "cortado en 100" in p.filas[-1]
+    guardado = json.loads((tmp_path / "S_prosa_repite.txt").read_text())
+    assert guardado["pasadas"][1]["ids"] == ids
+    # el decode se separa en 15: casi empate ahi
+    otro = ids[:15] + [7] + ids[16:]
+    tb = [dict(d) for d in _pasada(ids)["top"]]
+    tb[3] = {3: -0.1 + 1e-3, 4: -2.5}
+    tb[15] = {7: -0.7, 15: -0.71}
+    p = PanelFalso()
+    pq.repetir_prosa(_Repetidor(_pasada(ids), _pasada(otro, tb)), a, fila, [1], p)
+    assert p.filas[-2].startswith("repite       MAL")
+    lp = p.filas[-1]
+    assert lp.startswith("repite lp    MAL decode: 1.er token igual;")
+    assert "1.o distinto 15" in lp and "dif max 0.001 (pos 3)" in lp
+    assert lp.endswith("margen 1-2 ahi 2.4/0.01")
+    assert fila["repite_lp"].startswith("decode|0|15|0.001|")
+    # el primer token ya difiere: es el prefill
+    tb2 = [dict(d) for d in _pasada(ids)["top"]]
+    tb2[0] = {0: -0.1000001, 1: -2.5}
+    p = PanelFalso()
+    pq.repetir_prosa(_Repetidor(_pasada(ids), _pasada(ids, tb2)), a, fila, [1], p)
+    assert p.filas[-1].startswith("repite lp    MAL prefill: 1.er token dif 1e-07")
+    # cortado y sin logprobs
+    p = PanelFalso()
+    cortas = (_pasada(ids[:100], [], 100), _pasada(ids[:100], [], 100))
+    pq.repetir_prosa(_Repetidor(*cortas), a, fila, [1], p)
+    assert "cortado" in p.filas[-2] and p.filas[-1].startswith("repite lp    MAL el")
     # sin hash de prosa (sin tiempo): no hay fila
-    n = len(p.filas)
-    pq.repetir_prosa(_Repetidor(ids), a, {}, [1], p)
-    assert len(p.filas) == n
+    p = PanelFalso()
+    pq.repetir_prosa(_Repetidor(), a, {}, [1], p)
+    assert p.filas == []
 
 
 def test_adjunto_con_sello(tmp_path):
     a = SimpleNamespace(sello="S", adjuntos=tmp_path / "adj")
     assert pq.adjunto(a, "coherencia3", "texto").read_text() == "texto"
     assert pq.adjunto(SimpleNamespace(), "x", "y") is None
+
+
+def test_generar_lee_los_logprobs_del_stream():
+    """Con logprobs pide return_tokens_as_token_ids y arma {id: logprob} por token."""
+    import io
+
+    s = pq.Servidor("http://x", PanelFalso())
+    vistos = {}
+    trozos = [{"choices": [{"text": "a", "token_ids": [7],
+                            "logprobs": {"top_logprobs": [{"token_id:7": -0.1,
+                                                           "token_id:9": -2.0}]}}]},
+              {"choices": [{"text": "b", "token_ids": [9],
+                            "logprobs": {"top_logprobs": [{"token_id:9": -0.3}]}}]}]
+
+    def post(ruta, cuerpo, timeout, stream=False):
+        vistos.update(cuerpo)
+        lineas = [f"data: {json.dumps(t)}\n".encode() for t in trozos]
+        return io.BytesIO(b"".join(lineas + [b"data: [DONE]\n"]))
+
+    s._post = post
+    r = s.generar("x", [1, 2], 2, 1e18, logprobs=20)
+    assert vistos["logprobs"] == 20 and vistos["return_tokens_as_token_ids"]
+    assert r["ids"] == [7, 9] and r["top"] == [{7: -0.1, 9: -2.0}, {9: -0.3}]
+    r = s.generar("x", [1, 2], 2, 1e18)
+    assert r["top"] == []

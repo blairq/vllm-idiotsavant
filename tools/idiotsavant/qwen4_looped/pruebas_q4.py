@@ -521,25 +521,82 @@ def revisar_autotune(log: pathlib.Path, panel, a, fila: dict) -> None:
                  f"{ruta.name if ruta else '-'}")
 
 
+def comparar_pasadas(ra: dict, rb: dict) -> dict:
+    """Dos pasadas del mismo pedido con logprobs: si el top del primer token generado
+    (sale solo del prefill) es igual bit a bit, la diferencia maxima de logprob hasta
+    el primer token distinto y el margen 1.o - 2.o en esa posicion en cada pasada."""
+    def dif(x: dict, y: dict) -> float:
+        if set(x) != set(y):
+            return float("inf")
+        return max((abs(x[k] - y[k]) for k in x), default=0.0)
+
+    def margen(d: dict) -> float | None:
+        v = sorted(d.values(), reverse=True)
+        return v[0] - v[1] if len(v) > 1 else None
+
+    ta, tb = ra.get("top") or [], rb.get("top") or []
+    pos = next((i for i, (x, y) in enumerate(zip(ra["ids"], rb["ids"])) if x != y),
+               None)
+    hasta = len(ta) if pos is None else pos
+    difs = [dif(ta[i], tb[i]) for i in range(min(hasta, len(ta), len(tb)))]
+    return {
+        "con_top": bool(ta and tb),
+        "primero_igual": bool(ta and tb) and ta[0] == tb[0],
+        "dif_primero": dif(ta[0], tb[0]) if ta and tb else None,
+        "pos": pos,
+        "dif_max": max(difs, default=0.0),
+        "pos_dif_max": difs.index(max(difs)) if difs else None,
+        "margen": (None if pos is None or pos >= min(len(ta), len(tb))
+                   else (margen(ta[pos]), margen(tb[pos]))),
+    }
+
+
+def _g(x) -> str:
+    return "-" if x is None else f"{x:.3g}"
+
+
 def repetir_prosa(s, a, fila: dict, ids: list[int], panel) -> None:
-    """Fila ``repite``: el mismo pedido de prosa medido otra vez en este arranque (300
-    tokens, los de la huella); MAL si el hash difiere del primero."""
+    """Filas ``repite``: el mismo pedido de prosa medido dos veces mas en este arranque
+    (300 tokens, los de la huella, con el top-20 de logprobs). ``repite``: los tres
+    hashes iguales (el medido y las dos pasadas). ``repite lp``: separa prefill de
+    decode entre las dos pasadas: el top del primer token generado (solo prefill)
+    igual bit a bit o su diferencia maxima, la diferencia maxima de logprob hasta el
+    primer token distinto y el margen 1.o - 2.o ahi. Las dos pasadas, en un adjunto."""
     primero = fila.get("hash_prosa")
     if not primero:
         return
     limite = time.perf_counter() + a.segundos_largo
-    r = s.generar("repite prosa", ids, 300, limite)
-    h = fila["hash_prosa_repite"] = huella(r["ids"])
-    adjunto(a, "prosa_repite", json.dumps({"ids": r["ids"], "texto": r["texto"]}))
-    cortado = r["cortado"] or r["generados"] < 300
-    ok = h == primero and not cortado
+    ra = s.generar("repite prosa 1/2", ids, 300, limite, logprobs=20)
+    rb = s.generar("repite prosa 2/2", ids, 300, limite, logprobs=20)
+    ha, hb = huella(ra["ids"]), huella(rb["ids"])
+    h = fila["hash_prosa_repite"] = ha if ha == hb else f"{ha}/{hb}"
+    adjunto(a, "prosa_repite", json.dumps(
+        {"pasadas": [{"ids": r["ids"], "texto": r["texto"],
+                      "top": [{str(k): v for k, v in d.items()} for d in r["top"]]}
+                     for r in (ra, rb)]}))
+    cortado = any(r["cortado"] or r["generados"] < 300 for r in (ra, rb))
+    ok = ha == hb == primero and not cortado
     antes = fila.get("_ids_prosa") or []
-    dif = next((i for i, (x, y) in enumerate(zip(antes, r["ids"])) if x != y), None)
-    corte = f", cortado en {r['generados']} tokens" if cortado else ""
+    dif = next((i for i, (x, y) in enumerate(zip(antes, ra["ids"])) if x != y), None)
+    corte = ", cortado" if cortado else ""
     marca = "ok " if ok else "MAL"
-    panel.anotar(f"repite       {marca} el pedido de prosa otra vez en "
-                 f"este arranque: hash {h} (primero {primero}){corte}"
-                 f"{'' if dif is None else f', primer token distinto: {dif}'}")
+    panel.anotar(f"repite       {marca} prosa 2 veces mas: hash {h} (medido {primero})"
+                 f"{corte}{'' if dif is None else f', 1.o distinto del medido: {dif}'}")
+    c = comparar_pasadas(ra, rb)
+    if not c["con_top"]:
+        panel.anotar("repite lp    MAL el servidor no devolvio logprobs")
+        return
+    lugar = ("prefill" if not c["primero_igual"] else
+             "decode" if c["pos"] is not None or c["dif_max"] else "-")
+    m = c["margen"]
+    margen = "-" if m is None else "/".join(map(_g, m))
+    fila["repite_lp"] = (f"{lugar}|{_g(c['dif_primero'])}|{c['pos']}|"
+                         f"{_g(c['dif_max'])}|{margen}")
+    panel.anotar(
+        f"repite lp    {'ok ' if lugar == '-' else 'MAL'} {lugar}: 1.er token "
+        f"{'igual' if c['primero_igual'] else 'dif ' + _g(c['dif_primero'])}"
+        f"; 1.o distinto {c['pos']}; dif max {_g(c['dif_max'])} "
+        f"(pos {c['pos_dif_max']}); margen 1-2 ahi {margen}")
 
 
 def por_que_no_compila(texto: str) -> str:
@@ -589,8 +646,10 @@ class Servidor:
                 out.setdefault(m.group(1), []).append(float(m.group(3)))
         return out
 
-    def generar(self, nombre: str, ids: list[int], max_tokens: int, limite: float):
-        """Greedy por stream; corta al llegar a ``limite`` (reloj perf_counter)."""
+    def generar(self, nombre: str, ids: list[int], max_tokens: int, limite: float,
+                logprobs: int | None = None):
+        """Greedy por stream; corta al llegar a ``limite`` (reloj perf_counter). Con
+        ``logprobs``, el top de cada token generado en ``r["top"]`` ({id: logprob})."""
         cuerpo = {
             "model": "q4",
             "prompt": ids,
@@ -602,6 +661,10 @@ class Servidor:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if logprobs:
+            cuerpo["logprobs"] = logprobs
+            cuerpo["return_tokens_as_token_ids"] = True
+        top: list[dict[int, float]] = []
         self.panel.prueba = f"{nombre}: prefill de {len(ids)} tokens"
         t0 = time.perf_counter()
         primero = ultimo = None
@@ -625,6 +688,10 @@ class Servidor:
                         ultimo = ahora
                         texto.append(c.get("text") or "")
                         gen.extend(nuevos)
+                        lp = (c.get("logprobs") or {}) if logprobs else {}
+                        for d in lp.get("top_logprobs") or []:
+                            top.append({int(k.rsplit(":", 1)[-1]): v
+                                        for k, v in (d or {}).items()})
                         cola = plano("".join(texto[-40:]))[-120:]
                         self.panel.prueba = f"{nombre}: {len(gen)} tokens | {cola}"
         n = len(gen)
@@ -634,6 +701,7 @@ class Servidor:
             "prompt": len(ids),
             "generados": n,
             "cortado": cortado,
+            "top": top,
             "pp": len(ids) / (primero - t0) if primero else None,
             "tg": (n - 1) / (ultimo - primero) if n > 1 and ultimo > primero else None,
         }
@@ -1879,7 +1947,8 @@ def main() -> None:
                 "ms_paso_codigo", "tpp_10k", "ms_paso_10k", "hash_prosa",
                 "hash_codigo", "kv_tokens", "bloque_atencion", "commit", "sucio",
                 "calentamiento_1k5", "pp_calentamiento",
-                "pp_largos_nuevos", "hash_prosa_repite", "huella_autotune"]
+                "pp_largos_nuevos", "hash_prosa_repite", "huella_autotune",
+                "repite_lp"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 
