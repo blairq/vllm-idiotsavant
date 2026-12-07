@@ -194,6 +194,20 @@ class GuardarEntradas(referencia.Observador):
                 referencia.soltar_paginas(self.dir / f"{nombre}.npy")
 
 
+class SinHessianas(referencia.Observador):
+    """Con --capas-hasta (corrida de medida): borra el hess.pt de cada capa recien
+    calibrada (2,4 GB por capa); las pruebas de una capa usan las entradas guardadas."""
+
+    def __init__(self, trabajo):
+        self.trabajo = trabajo
+
+    def fin_paso(self, paso) -> None:
+        if paso.tipo == "capa":
+            d = sim.dir_capa(self.trabajo, paso.capa)
+            if (d / "CALIBRADA").exists():
+                (d / "hess.pt").unlink(missing_ok=True)
+
+
 class Cronometro(referencia.Observador):
     """Tiempo de pared por paso: de cargar la capa a terminarla (la cuenta) y lo que
     se espero antes por --adelanto; en <trabajo>/tiempos.tsv."""
@@ -261,6 +275,8 @@ def calibrar(a, obs=()) -> None:
         crono.espera[i] = crono.espera.get(i, 0.0) + time.time() - t0
 
     extra_obs = [crono]
+    if hasta and not a.conservar_hessianas:
+        extra_obs.append(SinHessianas(trabajo))
     if getattr(a, "guardar_entradas", ""):
         capas_e, n_e = a.guardar_entradas.split(":")
         capas_e = [int(c) for c in capas_e.split(",")]
@@ -1046,7 +1062,8 @@ def argumentos() -> argparse.ArgumentParser:
     ap.add_argument("--sin-esperar", action="store_true", help="no esperar a calibrar")
     ap.add_argument("--conservar-hessianas", action="store_true")
     ap.add_argument("--capas-hasta", type=int, default=0,
-                    help="calibrar solo las capas < N (sin esperar a cuantizar)")
+                    help="calibrar solo las capas < N, sin esperar a cuantizar y sin "
+                    "dejar hess.pt (salvo --conservar-hessianas)")
     ap.add_argument("--guardar-entradas", default="",
                     help="CAPAS:N, p. ej. 21,23:256: entrada del MLP y ruteo de esas "
                     "capas en las primeras N ventanas, en <trabajo>/entradas")

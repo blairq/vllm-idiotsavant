@@ -708,3 +708,19 @@ def test_cargar_saca_el_checkpoint_de_la_cache(tmp_path):
     assert _paginas_en_cache(ruta) > 0
     t = cuant.cargar(str(ruta))
     assert _paginas_en_cache(ruta) == 0 and float(t["w"].sum()) == 256 * 1024
+
+
+def test_soltar_filas_de_un_memmap(tmp_path):
+    """Filas escritas de un estado (open_memmap con cabecera) salen del mapeo y de la
+    cache al soltarlas, y las leidas tambien; los datos quedan en el disco."""
+    ruta = tmp_path / "e.npy"
+    mm = np.lib.format.open_memmap(ruta, "w+", np.float32, (8, 64, 1024))
+    for s in range(0, 8, 2):
+        mm[s : s + 2] = s + 1.0
+        referencia.soltar_filas(mm, s, s + 2, escrito=True)
+    del mm
+    assert _paginas_en_cache(ruta) <= 1
+    lee = np.load(ruta, mmap_mode="r")
+    assert float(lee[6, 3, 5]) == 7.0
+    referencia.soltar_filas(lee, 0, 8)
+    assert _paginas_en_cache(ruta) <= 1

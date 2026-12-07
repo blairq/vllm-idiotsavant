@@ -130,6 +130,34 @@ def soltar_paginas(ruta) -> None:
         os.close(fd)
 
 
+def soltar_filas(mm: np.memmap, s0: int, s1: int, escrito: bool = False) -> None:
+    """Saca de la cache (y del mapeo del proceso) las filas s0..s1-1 del primer eje
+    de un memmap: con estados de 17 GB (256 ventanas) la cache de un paso solo ya
+    llenaba un scope de 16G. Con `escrito`, primero las baja al disco."""
+    import mmap as _mmap
+
+    m = getattr(mm, "_mmap", None)
+    if m is None or s1 <= s0 or not hasattr(os, "posix_fadvise"):
+        return
+    fila = int(np.prod(mm.shape[1:])) * mm.dtype.itemsize
+    gran = _mmap.ALLOCATIONGRANULARITY
+    inicio = mm.offset - mm.offset % gran
+    delta = mm.offset - inicio
+    a = delta + s0 * fila
+    b = delta + s1 * fila
+    pag = _mmap.PAGESIZE
+    a0 = a - a % pag
+    b0 = min(len(m), -(-b // pag) * pag)
+    if escrito:
+        m.flush(a0, b0 - a0)
+    m.madvise(_mmap.MADV_DONTNEED, a0, b0 - a0)
+    fd = os.open(mm.filename, os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, inicio + a0, b0 - a0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+
+
 _LEIDOS: set[str] = set()
 
 
@@ -588,6 +616,7 @@ class Corrida:
         for s0 in range(0, self.N, self.micro):
             s1 = min(self.N, s0 + self.micro)
             mm[s0:s1] = self.a_numpy(lotes(s0, s1))
+            soltar_filas(mm, s0, s1, escrito=True)
         mm.flush()
         del mm
         soltar_paginas(tmp)
@@ -611,6 +640,8 @@ class Corrida:
             for o in self.obs:
                 o.lote(paso, s0, s1)
             xs = [self.a_torch(mm[s0:s1]) for mm in lee]
+            for mm in lee:
+                soltar_filas(mm, s0, s1)
             if paso.tipo == "capa":
                 y = modulo(xs[0], **self.mod.contexto(self.ids[s0:s1]))
             else:

@@ -490,6 +490,7 @@ def test_calibrar_hasta_una_capa_guarda_entradas_y_tiempos(chico, tmp_path):
     correr(chico, "calibrar", "--capas-hasta", "2", "--guardar-entradas", "1:2",
            trabajo=t, salida=tmp_path / "s")
     assert (t / "capa_01" / "CALIBRADA").exists()
+    assert not (t / "capa_01" / "hess.pt").exists()
     assert not (t / "capa_02").exists()
     x = np.load(t / "entradas" / "c01_mlp.npy")
     idx = np.load(t / "entradas" / "c01_indices.npy")
