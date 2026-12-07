@@ -1171,6 +1171,32 @@ def revisar_ple_sk(log: pathlib.Path, panel: Panel) -> None:
         raise SystemExit(f"VLLM_Q4_PLE_SK=1 no llego entero al modelo: ver {log}")
 
 
+def revisar_lm_head(log: pathlib.Path, panel: Panel, bf16: bool) -> bool:
+    """Fila ``lm_head``: lo que cada rango escribio de su lm_head ya cargado
+    (``[Q4 lm_head]`` de vllm/idiotsavant/lm_head_q4.py: clase, metodo, dtype del peso,
+    PN139 y entrada). Con ``bf16`` (--lm-head-bf16) se espera el peso en bf16 sin
+    PN139; sin la llave, PN139 con la entrada int8 (el camino de siempre)."""
+    texto = log.read_text(errors="replace")
+    por_rango = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 lm_head\] (.*)", texto))
+    if bf16:
+        bien = [("PN139 no" in d and "torch.bfloat16" in d) for d in por_rango.values()]
+    else:
+        bien = [("PN139 si" in d and "int8 por token" in d)
+                for d in por_rango.values()]
+    ok = set(por_rango) == {"0", "1"} and all(bien)
+    detalle = "; ".join(f"TP{r}: {d}" for r, d in sorted(por_rango.items()))
+    panel.anotar(f"lm_head      {'ok ' if ok else 'MAL'} "
+                 f"{'bf16 pedido' if bf16 else 'PN139 esperado'}: "
+                 f"{detalle or 'sin la linea [Q4 lm_head] en el registro'}")
+    return ok
+
+
+def revisar_lm_head_bf16(log: pathlib.Path, panel: Panel) -> None:
+    if not revisar_lm_head(log, panel, True):
+        raise SystemExit(
+            f"VLLM_Q4_LM_HEAD_BF16=1 no dejo el lm_head en bf16: ver {log}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", help="base | mtpN | dflash: como se levanta el servidor")
@@ -1271,6 +1297,8 @@ def main() -> None:
             candado_gpu.anotar_memoria(panel, "con vLLM arriba")
             soltar_checkpoint(log, panel, borrador)
             llaves_q4.revisar(a, globals(), log, panel, datos)
+            if not a.lm_head_bf16:
+                revisar_lm_head(log, panel, False)
             kv_tokens, bloque_atencion = kv_del_registro(log)
             fila["kv_tokens"] = "" if kv_tokens is None else kv_tokens
             fila["bloque_atencion"] = "" if bloque_atencion is None else bloque_atencion

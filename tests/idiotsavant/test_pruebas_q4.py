@@ -440,3 +440,32 @@ def test_soltar_checkpoint_con_vllm_arriba(tmp_path, monkeypatch):
     panel = PanelFalso()
     pq.soltar_checkpoint(log, panel)
     assert len(vistas) == 1 and panel.filas[0].startswith("cache        -   ")
+
+
+LM_PN139 = ("(Worker_TP{r} pid=1) INFO 12-07 20:00:00 [model.py:820] [Q4 lm_head] "
+            "clase ParallelLMHead, metodo INT4LMHeadEmbeddingMethod, peso [7760, 2048] "
+            "torch.int32, PN139 si, entrada int8 por token")
+LM_BF16 = ("(Worker_TP{r} pid=1) INFO 12-07 20:00:00 [model.py:820] [Q4 lm_head] "
+           "clase ParallelLMHeadQ4Bf16, metodo UnquantizedEmbeddingMethod, peso "
+           "[124160, 2048] torch.bfloat16, PN139 no, entrada en el dtype del modelo")
+
+
+@pytest.mark.parametrize("lineas,bf16,ok", [
+    ([LM_PN139.format(r=0), LM_PN139.format(r=1)], False, True),
+    ([LM_BF16.format(r=0), LM_BF16.format(r=1)], True, True),
+    ([LM_PN139.format(r=0), LM_PN139.format(r=1)], True, False),
+    ([LM_BF16.format(r=0), LM_BF16.format(r=1)], False, False),
+    ([LM_BF16.format(r=0)], True, False),
+    ([], False, False),
+])
+def test_revisar_lm_head(tmp_path, lineas, bf16, ok):
+    """fila lm_head: los dos rangos escribieron lo que quedo y es lo pedido; con la
+    llave, una cabeza que no quedo en bf16 corta."""
+    log = tmp_path / "servidor.log"
+    log.write_text("\n".join(["(APIServer pid=0) INFO arrancando", *lineas]) + "\n")
+    panel = PanelFalso()
+    assert pq.revisar_lm_head(log, panel, bf16) is ok
+    assert panel.filas[-1].startswith("lm_head      " + ("ok " if ok else "MAL"))
+    if bf16 and not ok:
+        with pytest.raises(SystemExit):
+            pq.revisar_lm_head_bf16(log, panel)

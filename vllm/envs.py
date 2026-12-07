@@ -165,6 +165,7 @@ if TYPE_CHECKING:
     VLLM_Q4_PLE_SK: bool = False
     VLLM_Q4_KV_INT8: bool = False
     VLLM_Q4_A8: bool = False
+    VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
     Q_SCALE_CONSTANT: int = 200
@@ -1430,6 +1431,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # propias y lectura) en un kernel entero, SK-51 (vllm/idiotsavant/ple_q4.py).
     # Misma salida bit a bit. Apagado: el camino del fork, sin cambios.
     "VLLM_Q4_PLE_SK": lambda: os.getenv("VLLM_Q4_PLE_SK", "0") == "1",
+    # Qwen4 (qwen4_exp): el lm_head en bf16, sin PN139 (int4 g128 con entrada int8)
+    # ni PN77 (vllm/idiotsavant/lm_head_q4.py). Apagado: el camino de siempre.
+    "VLLM_Q4_LM_HEAD_BF16": lambda: os.getenv("VLLM_Q4_LM_HEAD_BF16", "0") == "1",
     # Qwen4 (qwen4_exp): la KV de las capas QSA (tambien la del MTP) en int8 con K y V
     # rotadas, 516 B por token y cabeza; escribe sk47 y atiende sk46
     # (vllm/models/qwen4_exp/nvidia/qsa_kv_int8.py, FORMATO_KV.md). Cambia el tamano

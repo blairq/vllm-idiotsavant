@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4: el lm_head en bf16 con ``VLLM_Q4_LM_HEAD_BF16=1`` y lo que quedo al cargar.
+
+PN139 (``lm_head_int4.py``, RTN int4 g128 con la entrada int8) y PN77 (fp8) se ponen
+desde el recorrido de ``process_weights_after_loading`` del cargador, que reconoce el
+lm_head por el nombre de su clase (``kernels_legacy/lm_head_fp8_method._is_lm_head``:
+``ParallelLMHead`` o un nombre que termina en ``LMHead``). Con la llave, el Qwen4 arma
+su lm_head con ``ParallelLMHeadQ4Bf16``, que no cumple ninguna de las dos: el
+recorrido lo deja con ``UnquantizedEmbeddingMethod`` y el peso queda en el dtype del
+modelo. Los dos archivos compartidos con el 27B no cambian y el 27B no usa esta clase.
+
+``describir`` mira el objeto ya cargado (clase, metodo, dtype del peso, si PN139 lo
+preparo y si la entrada va en int8); el Qwen4 lo escribe en el registro despues del
+recorrido y ``pruebas_q4.py`` lo pasa a la fila ``lm_head`` del panel.
+"""
+
+from vllm import envs
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+PREFIJO = "[Q4 lm_head]"
+
+
+class ParallelLMHeadQ4Bf16(ParallelLMHead):
+    """El lm_head del Qwen4 sin PN139 ni PN77 (ver el docstring del modulo: el nombre
+    no termina en ``LMHead`` a proposito)."""
+
+
+def clase() -> type[ParallelLMHead]:
+    return ParallelLMHeadQ4Bf16 if envs.VLLM_Q4_LM_HEAD_BF16 else ParallelLMHead
+
+
+def describir(cabeza) -> str:
+    from vllm.idiotsavant.lm_head_int4 import MARCA
+
+    w = cabeza.weight
+    pn139 = bool(getattr(cabeza, MARCA, False))
+    int8 = getattr(cabeza, "pn139_igs", None) is not None
+    return (f"{PREFIJO} clase {type(cabeza).__name__}, metodo "
+            f"{type(cabeza.quant_method).__name__}, peso {list(w.shape)} {w.dtype}, "
+            f"PN139 {'si' if pn139 else 'no'}, entrada "
+            f"{'int8 por token' if int8 else 'en el dtype del modelo'}")

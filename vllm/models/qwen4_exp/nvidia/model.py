@@ -28,7 +28,6 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
-    ParallelLMHead,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
@@ -775,7 +774,10 @@ class Qwen4ExpForCausalLM(
         self.model = Qwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        self.lm_head = ParallelLMHead(
+        # [Q4 lm_head] VLLM_Q4_LM_HEAD_BF16: una clase que PN139/PN77 no tocan.
+        from vllm.idiotsavant import lm_head_q4
+
+        self.lm_head = lm_head_q4.clase()(
             config.vocab_size,
             config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
@@ -808,6 +810,13 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import hc_int8_q4
 
             hc_int8_q4.al_cargar(self)
+        # [Q4 lm_head] lo que dejo el recorrido del cargador (PN139/PN77), mirado en
+        # el objeto: pruebas_q4.py lo lee del registro (fila lm_head).
+        if hasattr(self.lm_head, "quant_method"):
+            from vllm.idiotsavant import lm_head_q4
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info(lm_head_q4.describir(self.lm_head))
 
     @staticmethod
     def get_model_state_cls():

@@ -78,6 +78,10 @@ LLAVES = (
     Llave("--ple-sk", "VLLM_Q4_PLE_SK", "ple_sk",
           "servir con VLLM_Q4_PLE_SK=1 (busqueda de la tabla PLE por SK-51)",
           "revisar_ple_sk", ("log", "panel")),
+    Llave("--lm-head-bf16", "VLLM_Q4_LM_HEAD_BF16", "lm_head_bf16",
+          "servir con VLLM_Q4_LM_HEAD_BF16=1 (el lm_head en bf16, sin PN139 ni PN77; "
+          "vllm/idiotsavant/lm_head_q4.py)",
+          "revisar_lm_head_bf16", ("log", "panel")),
     Llave("--a8", "VLLM_Q4_A8", "a8",
           "servir datos/q4-w4r (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
           "rotado en las lineales int4; prende --router-sk; solo base: falta "
