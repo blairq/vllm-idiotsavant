@@ -115,6 +115,30 @@ LLAVES = (
           "llave_a8_q4.revisar_a8", ("log", "panel", "datos", "modo", "modelo"),
           pide=("router_sk",), entorno=(("MODELO", "{datos}/q4-w4r368"),),
           modos=("base",)),
+    Llave("--ar-att", "VLLM_Q4_AR_ATT", "ar_att",
+          "servir con VLLM_Q4_AR_ATT=1 (la suma entre placas de o_proj / out_proj en "
+          "el decoder del Qwen4: menos de 64 filas por P2P SK-24bf en vez de NCCL)",
+          "llave_ar_att_q4.revisar_ar_att", ("log", "panel", "datos", "modelo")),
+    Llave("--gemv", "VLLM_Q4_GEMV", "gemv",
+          "servir con VLLM_Q4_GEMV=1 (lineales W4A8 de 1 o 2 filas en un lanzamiento "
+          "por SK-60; prende --a8 y --gemm-juntas)",
+          "llave_gemv_q4.revisar_gemv", ("log", "panel", "datos", "modelo"),
+          pide=("a8", "router_sk", "gemm_juntas"), modos=("base",)),
+    Llave("--qsa-sig", "VLLM_Q4_QSA_SIG", "qsa_sig",
+          "servir con VLLM_Q4_QSA_SIG=1 (compuerta de la QSA + entrada int8 de "
+          "o_proj en un lanzamiento, SK-61bf; prende --a8)",
+          "llave_qsa_sig_q4.revisar_qsa_sig", ("log", "panel", "datos", "modelo"),
+          pide=("a8", "router_sk"), modos=("base",)),
+    Llave("--suma-slots", "VLLM_Q4_SUMA_SLOTS", "suma_slots",
+          "servir con VLLM_Q4_SUMA_SLOTS=1 (suma de los 9 slots del MoE y entre "
+          "placas en un lanzamiento, SK-24bfs; prende --a8 y --ar-moe-i8)",
+          "llave_suma_slots_q4.revisar_suma_slots", ("log", "panel", "datos", "modelo"),
+          pide=("a8", "router_sk", "ar_moe_i8"), modos=("base",)),
+    Llave("--router-m", "VLLM_Q4_ROUTER_M", "router_m",
+          "servir con VLLM_Q4_ROUTER_M=1 (router de 1 a 8 filas por SK-43bfm, "
+          "mismas salidas que SK-43bf; prende --router-sk)",
+          "llave_router_m_q4.revisar_router_m", ("log", "panel"),
+          pide=("router_sk",)),
 )
 
 

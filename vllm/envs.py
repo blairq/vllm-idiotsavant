@@ -166,6 +166,11 @@ if TYPE_CHECKING:
     VLLM_Q4_PLE_INT4: bool = False
     VLLM_Q4_KV_INT8: bool = False
     VLLM_Q4_A8: bool = False
+    VLLM_Q4_GEMV: bool = False
+    VLLM_Q4_AR_ATT: bool = False
+    VLLM_Q4_QSA_SIG: bool = False
+    VLLM_Q4_SUMA_SLOTS: bool = False
+    VLLM_Q4_ROUTER_M: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
@@ -1450,6 +1455,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pide VLLM_Q4_ROUTER_SK=1. Apagado: el camino del fork, sin cambios (y un
     # checkpoint entrada_q4 se rechaza al cargar).
     "VLLM_Q4_A8": lambda: os.getenv("VLLM_Q4_A8", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_A8=1, las lineales W4A8 del tronco con 1 o 2
+    # filas en un lanzamiento: SK-42bf y un GEMV entero sobre los pesos de Marlin
+    # (SK-60, vllm/idiotsavant/gemv_q4.py). Con mas filas, SK-42bf + Marlin. Apagado:
+    # el camino de VLLM_Q4_A8, sin cambios.
+    "VLLM_Q4_GEMV": lambda: os.getenv("VLLM_Q4_GEMV", "0") == "1",
+    # Qwen4 (qwen4_exp): la suma entre las 2 placas de o_proj / out_proj la hace el
+    # decoder del Qwen4 (vllm/idiotsavant/placas_q4.py): con menos de 64 filas bf16
+    # por P2P exacta (SK-24bf) en vez de NCCL, tambien dentro del grafo. Si el P2P no
+    # se arma al cargar, error. Apagado: el camino del fork, sin cambios.
+    "VLLM_Q4_AR_ATT": lambda: os.getenv("VLLM_Q4_AR_ATT", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_A8=1, la compuerta sigmoide de la salida de la
+    # QSA, la rotacion H2048 y el int8 de la entrada de o_proj en un lanzamiento
+    # (SK-61bf, vllm/idiotsavant/sig_q4.py) en vez de dos. Apagado: el camino de
+    # VLLM_Q4_A8, sin cambios.
+    "VLLM_Q4_QSA_SIG": lambda: os.getenv("VLLM_Q4_QSA_SIG", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_A8=1 y VLLM_Q4_AR_MOE_I8=1, la suma de los 9
+    # slots del MoE (moe_sum) y la suma entre placas en un lanzamiento con menos de
+    # 64 filas (SK-24bfs, vllm/idiotsavant/suma_slots_q4.py), los mismos bits.
+    # Apagado: moe_sum y despues SK-24bf, sin cambios.
+    "VLLM_Q4_SUMA_SLOTS": lambda: os.getenv("VLLM_Q4_SUMA_SLOTS", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_ROUTER_SK=1, el router de 1 a 8 filas por
+    # SK-43bfm (un grupo, top-8 por warp, sin el segundo paso por contador; mismas
+    # salidas bit a bit que SK-43bf). Apagado: SK-43bf como siempre.
+    "VLLM_Q4_ROUTER_M": lambda: os.getenv("VLLM_Q4_ROUTER_M", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),

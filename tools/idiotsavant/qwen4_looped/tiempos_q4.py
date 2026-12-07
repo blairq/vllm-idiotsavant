@@ -20,6 +20,10 @@ Fuentes (``FUENTES``):
 - sk45: ``sk45_tiempo.py`` (sk44, sk45, sk46 y sk47; lee su ``tiempo.json``)
 - a8: ``test_a8_q4.py::test_tiempos_una_fila`` (SK-42bf, SK-42bfr, SK-23bf, Marlin
   W4A8 en tres formas y el MoE A8, T = 1, cada uno contra lo que reemplaza)
+- sk60: ``test_sk60.py::test_tiempos`` (SK-60 de VLLM_Q4_GEMV contra SK-42bf + Marlin
+  W4A8, 1, 2, 4, 8 y 16 filas, tres formas por placa)
+- sk61: ``test_sk61bf.py::test_tiempos`` (SK-61bf de VLLM_Q4_QSA_SIG contra
+  Inductor ``a * sigmoid(g)`` + SK-42bf, 1, 2, 4 y 8 filas)
 
 Cada proceso corre dentro de ``systemd-run --scope`` con 16 GB de
 tope de memoria. Antes de empezar: fila ``codigo`` (``--exigir-limpio``: arbol sucio
@@ -196,6 +200,33 @@ def leer_a8(texto: str) -> list[dict]:
                                  rf"(.+?) us {NUM}$", texto, re.M)]
 
 
+def leer_sk60(texto: str) -> list[dict]:
+    return [{"kernel": f"sk60 T={m.group(1)}", "config": m.group(2), "us": m.group(3),
+             "referencia": "sk42bf + marlin", "us_referencia": m.group(4)}
+            for m in re.finditer(rf"^SK60 tiempo T=(\d+): (.+?) \| us {NUM} \| "
+                                 rf"sk42bf \+ marlin us {NUM}$", texto, re.M)]
+
+
+def leer_sk61(texto: str) -> list[dict]:
+    return [{"kernel": f"sk61bf T={m.group(1)}", "config": "compuerta + int8 2048",
+             "us": m.group(2), "referencia": "inductor sigmoide + sk42bf",
+             "us_referencia": m.group(3), "nota": f"sk42bf solo {m.group(4)} us"}
+            for m in re.finditer(rf"^sk61 T=(\d+): SK-61bf {NUM} us \| Inductor \+ "
+                                 rf"SK-42bf {NUM} us \| SK-42bf solo {NUM} us$",
+                                 texto, re.M)]
+
+
+def leer_moe8(texto: str) -> list[dict]:
+    return [{"kernel": f"moe8 T={m.group(1)}",
+             "config": f"2 marlin moe w4a8 + sk23bf, {m.group(4)} expertos",
+             "us": m.group(3), "referencia": "moe a8 entero",
+             "us_referencia": m.group(2),
+             "nota": f"filas iguales {m.group(5)} us ({m.group(6)} expertos)"}
+            for m in re.finditer(rf"^moe8 T=(\d+): nucleo {NUM} us \| marlin {NUM} us "
+                                 rf"\((\d+) expertos\) \| marlin filas iguales {NUM} us "
+                                 rf"\((\d+) expertos\)$", texto, re.M)]
+
+
 # nombre: (comando, lector, filas esperadas, archivo con el resultado si no es la
 # salida, tope en s)
 FUENTES = {
@@ -221,6 +252,12 @@ FUENTES = {
     "sk45": ([sys.executable, str(AQUI / "sk45_tiempo.py")], leer_sk45, 20,
              candado_gpu.datos() / "t" / "sk45" / "tiempo.json", 300),
     "a8": (_pytest("test_a8_q4.py::test_tiempos_una_fila"), leer_a8, 7, None, 300),
+    # SK-60 (VLLM_Q4_GEMV) contra SK-42bf + Marlin: 1, 2, 4, 8 y 16 filas x 3 formas
+    "sk60": (_pytest("test_sk60.py::test_tiempos"), leer_sk60, 15, None, 300),
+    # SK-61bf (VLLM_Q4_QSA_SIG) contra Inductor + SK-42bf: 1, 2, 4 y 8 filas
+    "sk61": (_pytest("test_sk61bf.py::test_tiempos"), leer_sk61, 4, None, 300),
+    # Expertos del MoE A8 (2 Marlin + SK-23bf) con 1, 2, 4 y 8 filas, pesos frios
+    "moe8": (_pytest("test_moe_a8_filas.py::test_tiempos"), leer_moe8, 4, None, 300),
 }
 
 

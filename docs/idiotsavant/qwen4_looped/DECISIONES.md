@@ -156,10 +156,10 @@ sk56 | claude/qwen4-hc-fusion | ?/- | si | ? | ? | si | no | no | no | en evalua
 sk57 | claude/qwen4-qsa-prefill | */? | si | si | si | si | no | no | no | en evaluacion (--qsa-prefill-sk): bit a bit en la placa; aislado gana en lista causal (T=2048, KV 4096: 835 us contra sk46 2.637), sk45_tiempo eaa1e0e403; tramo mixto T=2048 frio sk57+sk58 2.370 contra sk46 3.483 us, 0 filas distintas (datos/t/sk45/tiempo.log, 5e62d8c0a8), 07-12
 sk58 | claude/qwen4-qsa-prefill | */? | si | si | si | si | no | no | no | en evaluacion (--qsa-prefill-sk): bit a bit en la placa; aislado gana en lista elegida (3.211 contra sk46 3.698 us), pierde en la verificacion T=8 (100,4 contra 26,9: queda sk46); tramo mixto T=2048 frio sk58 sola 2.865 contra sk46 3.483 us (sk57+sk58 2.370), 0 filas distintas, 07-12
 sk59 | claude/qwen4-qsa-prefill | 1-8/? | si | si | si | si | no | no | no | en evaluacion (--ple-conv-sk): bit a bit en la placa; aislado gana (D=8192, tibio: T=1/2/4/8 4,05/4,57/5,30/5,61 us contra 30,26/88,23/76,55/76,89 del torch de decode), 07-12
-sk60 | claude/qwen4-w4 | 1-16/- | si | si | si | si | no | no | no | aislado: pierde, apagado (1 fila empata o gana por 0,0-0,5 us; 2-8 filas pierde 0,4-5,5 us contra SK-42bf+Marlin, tabla del ESTADO de w4; test_sk60 test_tiempos_frio_tibio); --gemv solo experimento, 07-12
-sk43bfm | claude/qwen4-w4 | 1-8/- | si | si | si | si | no | no | no | en evaluacion (VLLM_Q4_ROUTER_M, 9d978c8506): bit a bit con SK-43bf (16 pasan); aislado gana, frio us M=1/2/4/8 7,88/8,40/9,73/12,70 contra SK-43bf 9,36/12,96/20,35/21,29 (datos/t/kernels/sk60/placa_sk43bfm_2026-12-07.log), 07-12
-sk24bfs | claude/qwen4-w4 | 1-63/- | si | si | si | si | no | no | no | en evaluacion: 0 distintos de hoy en T=1/2/4/8/63, rangos 0 y 1 (7 pasan); aislado gana, T=1/2/4/8 7,67/8,22/9,02/11,29 contra hoy 8,95/9,32/10,32/12,34 us (datos/t/kernels/sk60/placa_suma_slots_2026-12-07.log), 07-12
-sk61bf | claude/qwen4-w4 | 1-8/- | si | si | si | si | no | no | no | en evaluacion: 0 distintos (9 pasan); aislado gana, T=1 4,53 contra Inductor + SK-42bf 5,29 us (T=8 4,56 contra 5,38; SK-42bf solo 4,15) (datos/t/kernels/sk60/placa_sk61bf_2026-12-07.log), 07-12
+sk60 | principal | 1-16/- | si | si | si | si | no | no | no | aislado: pierde, apagado (1 fila empata o gana por 0,0-0,5 us; 2-8 filas pierde 0,4-5,5 us contra SK-42bf+Marlin, tabla del ESTADO de w4; test_sk60 test_tiempos_frio_tibio); --gemv solo experimento, 07-12
+sk43bfm | principal | 1-8/- | si | si | si | si | no | no | no | en evaluacion (VLLM_Q4_ROUTER_M, 9d978c8506): bit a bit con SK-43bf (16 pasan); aislado gana, frio us M=1/2/4/8 7,88/8,40/9,73/12,70 contra SK-43bf 9,36/12,96/20,35/21,29 (datos/t/kernels/sk60/placa_sk43bfm_2026-12-07.log), 07-12
+sk24bfs | principal | 1-63/- | si | si | si | si | no | no | no | en evaluacion: 0 distintos de hoy en T=1/2/4/8/63, rangos 0 y 1 (7 pasan); aislado gana, T=1/2/4/8 7,67/8,22/9,02/11,29 contra hoy 8,95/9,32/10,32/12,34 us (datos/t/kernels/sk60/placa_suma_slots_2026-12-07.log), 07-12
+sk61bf | principal | 1-8/- | si | si | si | si | no | no | no | en evaluacion: 0 distintos (9 pasan); aislado gana, T=1 4,53 contra Inductor + SK-42bf 5,29 us (T=8 4,56 contra 5,38; SK-42bf solo 4,15) (datos/t/kernels/sk60/placa_sk61bf_2026-12-07.log), 07-12
 sk70 | claude/qwen4-micro | 1/? | si | ? | ? | si | no | no | no | en evaluacion (--gdn-sk70): no aplica con DFlash2 (solo 1 fila; extension pedida a su dueno), 07-12
 sk71 | claude/qwen4-micro | 1-8/? | si | si | si | si | no | no | no | en evaluacion (--gdn-sk71): bit a bit en la placa con rechazos y arbol, despacho unificado con SK-70 (8fe0b2c5a4; sk70 3/3, sk71 6/6, datos/t/kernels/sk71/2026-12-07b_test_sk7{0,1}.out); aislado gana (tibio us por capa T=1/2/4/8 7,24/9,78/14,28/23,68 contra hoy 10,99/25,06/30,76/41,76); la rotacion fundida (paso [5], VLLM_Q4_GDN_SK71_Q8): medida, pierde con varias filas, apagada (T=8 52,01 contra 21,72 + 4,68 de SK-42bf por separado), 07-12
 sk80 | claude/qwen4-hc-a8 | 1/- | si | si | si | si | no | no | no | reemplazado por SK-81, borrado 07-12 (T=1: 16,38/15,17 us frio/tibio contra SK-81 15,74/13,16; lo borra el dueño de hc-a8; fila 38), 07-12
@@ -235,6 +235,10 @@ vllm/idiotsavant/gemm_juntas_q4.py  propio del Qwen4: `MarlinA8Q4Kernel`, detrá
 vllm/idiotsavant/kv_sparse_gdn.py  G95: `MambaSpec`, solo con offload de KV (el Qwen4 no lo usa)
 vllm/idiotsavant/arbol_runner.py  árbol de borradores: `FullAttentionSpec`, solo con tree_drafting (apagado en el Qwen4)
 vllm/v1/kv_offload/tiering/spec.py  G98: `Mamba*`, solo con KV en niveles (el Qwen4 no lo usa)
+vllm/idiotsavant/gemv_q4.py  propio del Qwen4: `MarlinA8Q4Kernel`, detrás de VLLM_Q4_GEMV (SK-60)
+vllm/idiotsavant/placas_q4.py  propio del Qwen4: `Qwen4ExpDecoderLayer`, detrás de VLLM_Q4_AR_ATT (la suma entre placas de la atención)
+vllm/idiotsavant/sig_q4.py  propio del Qwen4: `Qwen4ExpQSAAttention` y `MarlinA8Q4Kernel`, detrás de VLLM_Q4_QSA_SIG (SK-61bf)
+vllm/idiotsavant/suma_slots_q4.py  propio del Qwen4: `Qwen4ExpDecoderLayer`, detrás de VLLM_Q4_SUMA_SLOTS (SK-24bfs)
 ```
 
 Estado:

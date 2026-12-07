@@ -117,6 +117,308 @@ Pendiente: el modelo,
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py base --hc-sk --gemm-juntas --router-sk --a8 --fondo
 
+### SK-60: GEMV W4A8 de 1 a 16 filas (`VLLM_Q4_GEMV`, 2026-12-07, etapa: aislado: pierde)
+
+Las lineales del tronco con 1 a 16 filas (decode y la verificación de DFlash2, lista y
+después árbol: hasta 8; sin estado entre filas, el árbol no cambia nada aquí) van por
+SK-60 (`kernels/cuda/sk60_gemv_w4a8.cu`, `vllm/idiotsavant/gemv_q4.py`, llave `--gemv`
+que prende `--a8`); con más filas, SK-42bf + Marlin W4A8 como antes.
+
+- `mma.sync.m16n8k32.s8` con las FILAS como lado M (relleno en cero): el formato
+  `is_a_8bit` de Marlin (por bloque de 32 de K y tramo de 32 columnas, 512 B seguidos,
+  un uint4 por lane) es justo el fragmento B de esa mma: cada palabra de pesos, con el
+  nibble pasado a int8 con el −8 (`(v + 0x78787878) ^ 0x80808080`), sirve a todas las
+  filas en una mma; el costo por unidad no crece con T (hasta 8 filas, la mitad de
+  arriba del mosaico; 9 a 16, también la de abajo, misma mma). Advertencia de la HC
+  (dp4a con reducción por fila: crece lineal con T y perdió con cuBLAS) tenida en
+  cuenta: la primera versión de SK-60 de 1 a 16 filas (commit `64e24b8419`) era así y
+  quedó reemplazada.
+- Fragmento A de shared con paso de fila 2048 + 16 B (sin conflictos de banco). Las
+  escalas de las dos columnas de salida del lane (8b + 2t, 8b + 2t + 1) son un uint4
+  por grupo.
+- Suma entera: int32 por grupo en la mma (cota 128·127·8), por la escala en producto
+  ancho a int64 (cualquier int16), int64 entre grupos, warps y bloques con atomicAdd;
+  el último de cada tramo de 32 columnas convierte una vez (`bf16(fp32(acc) · esc)`)
+  y deja el espacio de trabajo en cero (va en el grafo). Determinista; contra Marlin,
+  a lo sumo 1 ulp de bf16 (Marlin suma en fp32 los parciales de sus bloques).
+- Prólogo: con 1 o 2 filas (m1, m2) cada bloque repite la rotación de SK-42bf (bit a
+  bit) mientras vienen los pesos: un lanzamiento en vez de dos. Con 3 a 16 (q8, q16)
+  SK-42bf va antes (otro lanzamiento) y el GEMV copia el int8: rotar adentro cuesta
+  ~0,6–0,9 us de SM por fila (≈750 instrucciones por hilo, estimado) en CADA uno de
+  los 164 bloques; con 8 filas, ~5 us, más que el lanzamiento que ahorra.
+- Con la llave no hay repliegue: una lineal del tronco que se llama y que SK-60 no
+  sirve (escala negativa, forma con relleno) es error de carga; la fila `llave GEMV`
+  da MAL. Las chicas juntadas (in_proj_ba, index_qk_proj) no se miran.
+
+ptxas (sm_86), registros / shared estática / bloques por SM: m1 112 /
+24.800 B / 2; m2 128 / 24.800 / 2; q8 98 / 16.544 / 2; q16 112 / 33.088 / 2; sin
+derrame. Contrato FP (`ptx_sin_fp.py --estricto` ok): por fila 1 cvt + 3 mul en m1/m2
+(escala de SK-42bf) y por salida s64→f32, 1 mul y f32→bf16.
+
+**Medido en la placa (2026-12-07, commit `ff98ae6cbb`, `test_sk60.py::test_tiempos_frio_tibio`,
+us por llamada en frío, 16 juegos de pesos; salida en
+`datos/t/kernels/sk60/placa_sk60_2026-12-07.log`): SK-60 no gana.** Pruebas: 49 pasaron (bit a bit
+contra la emulación con 1 a 16 filas, contra el exacto, grafo, AR att).
+
+| forma | T | SK-60 | SK-42bf + Marlin | Marlin solo |
+| --- | --- | --- | --- | --- |
+| o_proj/out_proj 2048×2048 | 1 / 2 / 4 / 8 | 10,18 / 15,32 / 11,10 / 13,58 | 10,73 / 10,52 / 10,69 / 10,53 | 7,00 (T=1) / 6,84 (T=8) |
+| QSA juntas 2048×5248 | 1 / 2 / 4 / 8 | 14,42 / 20,29 / 16,23 / 19,87 | 14,43 / 14,80 / 14,91 / 14,91 | 10,76 / 10,99 |
+| GDN juntas 2048×6272 | 1 / 2 / 4 / 8 | 15,95 / 21,74 / 18,73 / 21,57 | 16,20 / 16,33 / 16,55 / 16,36 | 12,15 / 12,18 |
+
+Marlin no depende de T (1 contra 8 filas: igual). SK-42bf cuesta ~3,7–4,2 us por
+lineal. El GEMV de SK-60 va a ~400 GB/s (Marlin ~530): pierde contra Marlin; la
+rotación dentro de cada bloque (m2) cuesta ~5–6 us de más por fila (mucho más que
+lo estimado). Causa del ancho de banda bajo sin diagnosticar. Contra el exacto:
+SK-60 a medio ulp de bf16 siempre; Marlin difiere en 0 a 7 elementos de hasta
+100.352, uno a 6 ulp por cancelación (exacto 0,00217, L1 2,4e5), dentro de su cota.
+Decisión (coordinador, 07-12): SK-60 apagado, etapa "aislado: pierde"; `--gemv` queda
+como experimento, no para servir. Lo que sigue es la rotación + int8 en el productor
+(diseño abajo).
+
+Qué haría falta para que SK-60 valga la pena (sin hacerlo): las dos cosas juntas.
+1. Que su GEMV lea los pesos al menos tan rápido como Marlin (~530 GB/s medidos; hoy
+   ~400). Antes, diagnosticar por qué no llega (Nsight Compute: cargas en vuelo con 2
+   bloques por SM, costo de las atomicAdd int64 y del volcado del último bloque por
+   tramo, cola del reparto en 164 bloques).
+2. Que la entrada llegue ya rotada en int8 del productor (sin SK-42bf ni rotación
+   adentro). Pero con eso Marlin también se ahorra SK-42bf, así que SK-60 solo gana si
+   su GEMV solo le gana a Marlin solo (7,0 / 10,8 / 12,2 us en las tres formas,
+   iguales con 1 y 8 filas). Hoy pierde por 3–4 us en las tres formas.
+Si las dos no se dan, no hay caso en que convenga.
+
+Pruebas: CPU (`test_gemv_q4_cpu.py`, `test_llave_gemv_q4.py`) y placa (`test_sk60.py`)
+pasan; la batería con `--gemv` sin correr (no hace falta: queda apagado). La cuenta
+previa a la medida (SK-60 a 830 GB/s, ganando ~3 us con 1 o 2 filas) quedó mal y se
+borró de esta nota; está en el commit `05815247e9`.
+
+### Diseño: rotación + int8 en el productor (para DFlash2, 2026-12-07, sin escribir)
+
+La medida de `test_sk60.py::test_tiempos_frio_tibio` dio que SK-60 no gana con
+ninguna T; la pieza para DFlash2 es quitar los lanzamientos de SK-42bf (y de
+SK-42bfr) por paso haciendo la rotación H2048 + int8 por token en el kernel que ya
+produce esa entrada, y dejar Marlin W4A8. Contrato común a los tres puntos:
+
+- El productor escribe, además (o en vez) de su salida bf16, `q` int8 [T, 2048] y
+  `esc` fp32 [T] con la cuenta de SK-42bf bit a bit (pasos 1–7 de
+  `sk42bf_had_q8.cu`, enteros), con los signos y el `input_global_scale` de la lineal
+  que consume. Hace falta la fila ENTERA de 2048 de la placa en un bloque, o un
+  segundo paso: el último bloque que termina la fila (contador, como el volcado de
+  SK-60) hace la rotación; la suma de la H2048 es entera, el orden no cambia nada.
+- La lineal consume `(q, esc)` ya hechos: `MarlinA8Q4Kernel.apply_weights` con una
+  entrada int8 adjunta (op nueva `idiotsavant::q4_a8_lineal_q8(q, esc, clave)`, que
+  llama a `a8_q4.gemm_int8`); la marca va por capa al cargar, como `_q4_gemv`, y el
+  modelo pasa `(q, esc)` en vez de la bf16 donde el productor los da. Apagado: nada.
+- Emulación: la de `sk42bf_emu` sobre la salida bf16 del productor, bit a bit; la
+  prueba es "productor fundido = productor + SK-42bf" en bits.
+
+Puntos, dueño y estimado (sin medir; ~3–4 us por lanzamiento quitado en el grafo):
+
+| punto | productor hoy | lineal | dueño | lanzamientos por paso |
+| --- | --- | --- | --- | --- |
+| entrada de la atención | `attn_hc.mix` / `combine_and_mix` (HC, SK-41bfm; `model.py:367-372`) | in_proj_qkvz (GDN) o qkv_proj (QSA), juntadas | `wt/hc-a8` | 40 |
+| entrada del MoE | `mlp_hc.combine_and_mix` (`model.py:385-387`) → SK-42bfr (int8 y bf16 rotada para el router) | expertos y router | `wt/hc-a8` (la HC) con w4 (SK-42bfr) | 40 |
+| salida del GDN | norma con compuerta (SK-70 en `wt/micro`, `gdn_juntas.py:62`) | out_proj | `wt/micro` | 30 |
+| salida de la QSA | `flat_output * sigmoid(gate)` (Triton fundido, `qsa.py:437-440`) | o_proj | w4: SK-61bf (escrito, ver abajo) | 10 |
+
+Total: hasta ~120 lanzamientos por paso, ~0,4 ms de 11,5 (estimado). El de la QSA es
+el único dentro de esta rama; los de la HC y el GDN van con su dueño. Sin tocar sus
+archivos desde aquí.
+
+### SK-61bf: compuerta de la QSA + H2048 + int8 (`VLLM_Q4_QSA_SIG`, 2026-12-07, kernel medido en la placa, modelo sin correr)
+
+`kernels/cuda/sk61bf_sig_had_q8.cu`, `vllm/idiotsavant/sig_q4.py`, llave `--qsa-sig`
+(prende `--a8`). Con A8, la salida de la QSA hacía `attn * sigmoid(gate)` (Triton de
+Inductor) y o_proj lanzaba SK-42bf; SK-61bf hace las dos cosas en un lanzamiento y
+o_proj sigue con el mismo Marlin W4A8 y la misma suma entre placas
+(`sig_q4.o_proj`, copia del final de `RowParallelLinear.forward`). Un lanzamiento menos
+por capa QSA (10 por paso), con cualquier cantidad de filas.
+
+- Forma: TP=2, a y gate bf16 [T, 2048] por placa (filas con paso), int8 + escala fp32;
+  cualquier T (un bloque de 256 hilos por fila, como SK-42bf; pensado para 1 a 8); sin
+  estado; sin barreras de grilla.
+- Cuenta: paso 0 `x = bf16_rn(fp32(a) · rec_det(1 + exp_det(−gate)))` (exp_det y
+  rec_det de SK-41bf, solo IEEE, emulables) y después los pasos 1–7 de SK-42bf bit a
+  bit. Emulación `sk61bf_emu.py`. Contra el exacto, x a lo sumo 1 ulp de bf16 (en CPU,
+  0 de 16.376 distintos del redondeo del exacto); con gate < −80 la sigmoide queda en
+  sig(−80) ≈ 1,8e−35 (recorte de exp_det): error absoluto < 2e−35·|a|. Contra Inductor
+  (`test_sk61bf.py::test_contra_inductor`, sin correr) se espera a lo sumo 1 paso de
+  int8 en pocos elementos.
+- ptxas: 48 registros, 8.256 B de shared, sin derrame. Contrato FP (`--estricto` ok):
+  PTX aritmética 187, conversión 25, movimiento 15; SASS 171 / 25.
+- Sin repliegue: una capa QSA del tronco cuyo o_proj no es W4A8, va por SK-60, tiene
+  otro ancho o no tiene compuerta es error de carga; fila `llave QSA sig` MAL. El MTP
+  no se toca (se informa cuántas).
+
+Estimado (sin medir): SK-61bf ≈ SK-42bf (~4 us; el paso 0 son ~23 operaciones FP por
+elemento y una carga más de 4 KB por fila) y se quita el Triton (~2–3 us en grafo):
+~25 us por paso. Pruebas: CPU (`test_sig_q4_cpu.py`, `test_llave_qsa_sig_q4.py`)
+pasan; placa (`test_sk61bf.py`: bit a bit, grafo, contra Inductor, tiempos con 1, 2,
+4 y 8 filas; fuente `sk61` de `tiempos_q4.py`) corrió; la batería
+(`pruebas_q4.py base --router-sk --a8 --qsa-sig --fondo`) sin correr.
+
+**Medido en la placa (07-12)** (commit `3f94f33b5d`, las dos 3090, `PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider tests/idiotsavant/test_sk61bf.py`, salida `datos/t/kernels/sk60/placa_sk61bf_2026-12-07.log`):
+9 pasan; contra Inductor con 1, 8 y 300 filas, 0 distintos en x, en int8 y en la
+escala (mejor que el paso de int8 que se esperaba). En grafo, us: 1 fila SK-61bf 4,53 |
+Inductor + SK-42bf 5,29 | SK-42bf solo 4,15; 8 filas 4,56 | 5,38 | 4,19. Ahorra ~0,8 us
+por capa QSA (~8 us por paso con 10 capas), no los ~25 estimados: el Triton de la
+compuerta costaba ~1,1 us en grafo, no 2–3.
+
+### B (MoE en dos lanzamientos): la cuenta dice que no (2026-12-07, sin escribir)
+
+Hoy con A8, por capa MoE y placa (`datos/t/tiempos`, 06-12, T = 1, grafo): SK-42bfr
+4,1 + router SK-43bf 9–10 + Marlin MoE gate_up 12,4 + SK-23bf 2,3 + Marlin MoE down
+8,4 + moe_sum 2,4 ≈ 40,6 us, 6 lanzamientos. Pesos por experto y placa: gate_up
+2048×512 int4 = 512 KB, down 256×2048 = 256 KB; con T = 1, 9 expertos = 6,9 MB (Marlin
+MoE a ~330 GB/s contando su costo fijo).
+
+B haría gate_up + SiLU + H256 + int8 en un lanzamiento (el último bloque de cada
+experto y fila, por contador) y down + la suma de los 9 slots en otro, con mma s8 como
+SK-60. Con lo medido de SK-60 (~400 GB/s en la forma grande, ~300 en 2048×2048; Marlin
+~530 en la grande):
+
+| T | expertos distintos (al azar) | MB por capa | hoy, solo lo que B reemplaza | B a 300–400 GB/s + 2 × ~2 us |
+| --- | --- | --- | --- | --- |
+| 1 | 9 | 6,9 | 25,5 us (Marlin ×2, SK-23bf, moe_sum) | 21–27 us |
+| 8 | ~58 (DFlash2 con borradores parecidos: menos) | ~45 | Marlin MoE con T = 8 sin medir | ~115–150 us |
+
+Con T = 1 empata dentro del error de la cuenta (lo que gana son los 2 lanzamientos que
+quita, ~4,7 us). Con T = 8 (lo de DFlash2) manda el ancho de banda: los bytes crecen
+con los expertos distintos y la mma s8 que logré lee ~25 % más lento que Marlin, así
+que pierde decenas de us por capa si Marlin MoE llega a su ancho de banda denso. No se
+escribe. Lo que sí conviene, sin tocar Marlin MoE:
+
+1. SK-42bfr dentro del productor (la HC, fila "entrada del MoE" del diseño de arriba,
+   `wt/hc-a8`): −1 lanzamiento, ~4 us.
+2. D: la suma de los 9 slots dentro de la suma entre placas (SK-24bf lee c3 [T, 9,
+   2048] y suma slots y placas en un paso): −1 lanzamiento (moe_sum, ~2,4 us). Rama w4
+   (`ar_q4.py`).
+3. El router (SK-43bf, 9–10 us por 1 MB de pesos bf16) es el paso más lento fuera de
+   Marlin: revisar por qué (a 530 GB/s serían ~2 us).
+
+Para cerrar la duda con T > 1 hace falta medir Marlin MoE W4A8 (`a8_q4.moe_nucleo`)
+con 1, 2, 4 y 8 filas y pesos fríos (prueba sin escribir).
+
+### D: suma de los 9 slots dentro de la suma entre placas (`VLLM_Q4_SUMA_SLOTS`, 2026-12-07, kernel medido en la placa, modelo sin correr)
+
+SK-24bfs (`kernels/cuda/sk24bfs_ar_slots.cu`, `vllm/idiotsavant/suma_slots_q4.py`,
+llave `--suma-slots`, pide A8 y `--ar-moe-i8`): con menos de 64 filas, la op del MoE
+A8 (`idiotsavant::q4_a8_moe_ar`) deja los 9 slots sin sumar (`moe_nucleo(...,
+sumar=False)`) y SK-24bfs los suma (fp32 en orden desde 0, `add.rn.f32` sin FTZ, como
+`moe_sum` compilado sin fast-math) y suma entre placas con el protocolo de SK-24bf
+(mismas ranuras y época de `ar_q4`): un lanzamiento menos por capa MoE (`moe_sum`,
+~2,4 us en el perfil del 06-12; 40 por paso, ~0,1 ms, estimado). Los mismos bits que
+hoy (emulación `sk24bfs_emu.py`; la prueba de la placa compara contra `moe_sum` +
+SK-24bf). Con 64 filas o más, moe_sum + SK-24bf/i8 como sin la llave. El decoder pierde
+`q4_ar_moe` en esas capas (la suma ya va adentro). Sin P2P: error (no hay repliegue).
+FP: 72 add + 4 cvt + 4 sumas bf16x2 por vuelta, `--estricto` ok, 46 registros.
+Pruebas CPU pasan.
+
+**Medido en la placa (07-12)** (commit `3f94f33b5d`, las dos 3090, `PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider tests/idiotsavant/test_suma_slots_q4.py`, salida `datos/t/kernels/sk60/placa_suma_slots_2026-12-07.log`):
+7 pasan; 0 distintos de hoy (moe_sum + SK-24bf) con 1, 2, 4, 8 y 63 filas en los dos
+rangos, también en grafo. us por capa en grafo (rango 0; el 1 igual a 0,02): 1 fila
+hoy 8,95 / SK-24bfs 7,67; 2 filas 9,32 / 8,22; 4 filas 10,32 / 9,02; 8 filas 12,34 /
+11,29. Ahorra 1,0–1,3 us por capa MoE (~0,05 ms por paso en 40 capas; se estimaban
+~2,4 us).
+
+### Router de 1 a 8 filas: SK-43bfm (`VLLM_Q4_ROUTER_M`, 2026-12-07, kernel medido en la placa, modelo sin correr)
+
+**Dónde se va el tiempo de SK-43bf** (medido el 06-12 por fases, us con 1 / 9 / 36
+filas: fase 1 3,9 / 10,3 / 26,7; fase 2 +3,0 / +11,1 / +15,9; fase 3 +1,9 / +2,6 / +9,2;
+total 8,8 / 24,0 / 51,8). Piso: 1,05 MB de pesos del router a ~700 GB/s ≈ 1,5 us más
+el lanzamiento (~2 us). Con 8 filas la grilla es (33, 2): los pesos se leen 2 veces y
+cada uno de los 264 warps relee de la L2 las filas de x de su grupo (~8 MB de lecturas
+de L2 con 8 filas); la fase 2 hace las filas de su grupo una tras otra, cada una con
+el top-8 por conteo de rangos (64 LDS.128 por hilo, ~256 KB de shared por fila,
+~1,2 us), 3 barreras y la cadena exp/rec; y hay un segundo traspaso por contador a la
+fase 3.
+
+**SK-43bfm** (`kernels/cuda/sk43bfm_router.cu`, copia aparte; SK-43bf no se toca):
+grilla (33, 1), hasta 8 filas. Fase 1: las filas de x una vez a shared (`s_x[8][288]`
+con relleno), los pesos una vez, el mismo orden de sumas que SK-43bf; un solo contador.
+Fase 2: una fila por warp (256 claves, 8 por hilo), top-8 en 8 vueltas de máximo por
+warp (`shfl_xor` + ballot, el menor índice en empates como SK-43bf), y las mismas
+cuentas de pesos y compuerta. Fase 3 en el mismo bloque (copia de la de SK-43bf).
+Mismas salidas bit a bit por construcción (claves únicas → el mismo orden de los 8);
+falta verlo en la placa. FP: `aritmetica=654 conversion=4 movimiento=13` (PTX y SASS),
+`--estricto` ok, 94 registros, 46.932 B de shared, sin derrame. **Estimado**, sin
+medir: ~7-8 us con 8 filas (hoy 22,8 por capa en el perfil dflash) y ~6 con 1 (hoy
+8,8): ~15 us x 40 capas ≈ 0,6 ms por paso de verificación. Cableado: `moe_q4.router_sk`
+con `VLLM_Q4_ROUTER_M` (pide `VLLM_Q4_ROUTER_SK`; el kernel se compila al cargar, si
+no, error), llave `--router-m`, fila `llave router M`. Pruebas CPU pasan;
+`test_sk43bfm.py` corrió.
+
+**Medido en la placa (07-12)** (commit `3f94f33b5d`, las dos 3090, `PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider tests/idiotsavant/test_sk43bfm.py`, salida `datos/t/kernels/sk60/placa_sk43bfm_2026-12-07.log`):
+16 pasan: bit a bit con la emulación de SK-43bf (1, 2, 3, 5 y 8 filas, bloque 8 y 16),
+con empates y la fila de ceros, igual a SK-43bf con las mismas entradas, 50 lanzamientos
+y grafo. us por llamada en grafo con 16 routers fríos, SK-43bfm / SK-43bf: 1 fila
+7,88 / 9,36; 2 filas 8,40 / 12,96; 4 filas 9,73 / 20,35; 8 filas 12,70 / 21,29. Peor que
+lo estimado (7–8 us con 8 filas): ahorra 8,6 us por capa con 8 filas (~0,34 ms por paso
+de verificación en 40 capas) y 1,5 us con 1.
+
+### Expertos del MoE A8 con 1 a 8 filas (2026-12-07, medido en la placa)
+
+`test_moe_a8_filas.py` (fuente `moe8` de `tiempos_q4.py`): el dato que falta para el
+costo de los expertos en la verificación (1,74 ms por paso en el perfil dflash) y para
+saber si juntar filas que comparten experto ayudaría: con 1, 2, 4 y 8 filas y pesos
+fríos, el MoE A8 entero contra solo los 2 Marlin + SK-23bf, con filas distintas y con
+las T filas iguales (los mismos 9 expertos: lo más que puede dar juntar). Si con 8 filas
+iguales cuesta casi lo de 1, el costo es leer pesos y juntar filas sirve en la medida en
+que los borradores compartan expertos; si cuesta lo de 8 distintas, el Marlin no
+aprovecha el bloque y no.
+
+**Medido en la placa (07-12)** (commit `3f94f33b5d`, las dos 3090, `PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider tests/idiotsavant/test_moe_a8_filas.py`, salida `datos/t/kernels/sk60/placa_moe8_2026-12-07.log`),
+us por llamada en grafo, 4 capas frías:
+
+| T | MoE A8 entero | 2 Marlin + SK-23bf, filas distintas | ídem, filas iguales |
+|---|---|---|---|
+| 1 | 40,60 | 24,33 (9 expertos) | 24,37 (9) |
+| 2 | 50,33 | 30,43 (17) | 25,88 (9) |
+| 4 | 72,27 | 44,60 (32) | 28,92 (9) |
+| 8 | 97,79 | 69,45 (59) | 30,91 (9) |
+
+El costo es leer pesos: ~0,9 us por experto distinto de más ((69,45 − 24,33) / 50), y
+con 8 filas iguales cuesta casi lo de 1 (+6,6 us). Juntar filas que comparten experto
+ya lo hace el Marlin (el bloque); lo que se puede ganar depende de cuántos expertos
+compartan de verdad los borradores de la verificación, no del kernel.
+
+### Suma de la atención del decode por P2P (`VLLM_Q4_AR_ATT`, 2026-12-07, bit a bit con NCCL en la placa; modelo sin correr)
+
+Por qué no se graba hoy un kernel propio: la suma de `o_proj`/`out_proj` (y de toda
+`RowParallelLinear`) entra por PN120 (`linear.py:1768-1777` → `ar_int8._impl`); con
+menos de 512 filas prueba PN152 (`ar_p2p`), que solo sirve fp16
+(`ar_p2p.py:112-115`): el Qwen4 es bf16 y cae a `tensor_model_parallel_all_reduce`,
+donde el custom AR de vLLM se saltea durante la captura por el parche B3
+(`custom_all_reduce.py:411-414`). Queda NCCL (~11 us por suma en el perfil).
+
+Con la llave (`--ar-att`), desde el 07-12 del lado del Qwen4 (`vllm/idiotsavant/placas_q4.py`;
+`ar_int8.py`, que usa el 27B, volvió a ser el de la base): al cargar, `placas_q4.al_cargar`
+arma el P2P de `ar_q4` (si no se arma: error de carga y fila MAL, sin repliegue a
+NCCL), pone `reduce_results = False` en o_proj y out_proj de cada capa del tronco (el MTP
+no) y marca el decoder (`q4_ar_att`); el decoder suma la salida de la atención con el op
+`vllm::idiotsavant_q4_ar_att`: menos de 64 filas bf16 por `ar_q4.all_reduce_exacto`
+(SK-24bf, la suma bf16 exacta del MoE; 6,6 us en el perfil), y si no, el camino de
+RowParallelLinear (PN120 o NCCL). Apagada: `q4_ar_att` en False, la rama no se traza
+(misma lista de ops) y nada toca la lista ni la huella de la compilación
+(`test_ar_att_q4_cpu.py`). El P2P es el mismo de `--ar-moe-i8` (mismo protocolo de
+época: las dos placas llaman en el mismo orden).
+
+Para la unión: **una sola función del Qwen4 para sumar entre placas**,
+`placas_q4.sumar(lin, y)` (el final de `RowParallelLinear.forward`: PN120 o NCCL, nada
+si `reduce_results` es False). La usan `sig_q4.o_proj` (SK-61bf) y la tiene que usar
+`gdn_sk70_q4.out_proj_q8` de `wt/micro` en vez de su copia de la reducción; con
+`--ar-att` las dos devuelven la parte sin sumar y suma el decoder. Con 2 placas la suma es un solo redondeo de a+b
+(conmutativo): tiene que dar los mismos bits que NCCL. **Medido en la placa (07-12, las
+dos 3090, commit `ff98ae6cbb`, el kernel; el gancho de entonces estaba en `ar_int8`; vuelta a correr el 07-12 con el commit `3f94f33b5d`, ya con la suma en `placas_q4`: 6 pasan, salida `datos/t/kernels/sk60/placa_ar_att_2026-12-07b.log`):** `test_ar_att_q4.py` da 0 elementos distintos de NCCL
+y de la suma de torch en los dos rangos con 1, 2, 7 y 63 filas de 2048 y 5 de 192, y
+lo mismo grabado en un grafo CUDA y repetido 3 veces (corrida junto con
+`test_sk60.py`: 49 pasaron en 13 s). Comando: `PATH=/usr/local/cuda/bin:$PATH
+.venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider
+tests/idiotsavant/test_sk60.py tests/idiotsavant/test_ar_att_q4.py`; salida en
+`datos/t/kernels/sk60/placa_sk60_2026-12-07.log`. Afecta solo a o_proj y out_proj del tronco (antes: a toda RowParallel con menos de 64
+filas, también el MTP y el 27B pasaba por el gancho). Apagada: `ar_int8._impl` como siempre (el 27B no
+pone la variable). Estimado (sin medir): ~4,5 us × 40 sumas ≈ 0,18 ms por paso.
+
 ### Simulación de `q4-w4r` contra `q4-w4` (2026-12-06, `simular_w4a8.py`)
 
 Las dos contra `datos/t/ref_ed.npz` (bf16 editado, 16 x 4095 pos, top-20), sobre

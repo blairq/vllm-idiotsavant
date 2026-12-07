@@ -65,7 +65,21 @@ A8 = ("\nA8 tiempo T=1: sk42bf | 1 fila | us 3.10 | per_token_quant_int8 sin rot
       + "A8 tiempo T=1: moe a8 | capa entera (sin all-reduce) | us 50.00 | moe_q4 "
         "bf16 us 61.00\n.\n1 passed\n")
 
-CASOS = {"a8": A8, "hc": HC, "moe": MOE, "gemm": GEMM, "sk43bf": SK43, "ar": AR,
+_FORMAS60 = (("o", 2048), ("qsa", 5248), ("gdn", 6272))
+SK60 = ("".join(f"SK60 tiempo T={t}: {f} 2048x{n} (1.00 MB, 300 GB/s) | us 3.{t}0 | "
+                f"sk42bf + marlin us 9.50\n"
+                for t in (1, 2, 4, 8, 16) for f, n in _FORMAS60)
+        + "1 passed\n")
+
+SK61 = ("".join(f"sk61 T={t}: SK-61bf 3.{t}0 us | Inductor + SK-42bf 7.00 us | "
+                f"SK-42bf solo 3.50 us\n" for t in (1, 2, 4, 8)) + "1 passed\n")
+
+MOE8 = ("".join(f"moe8 T={t}: nucleo 40.{t}0 us | marlin 2{t}.00 us ({8 * t + 1} "
+                f"expertos) | marlin filas iguales 21.00 us (9 expertos)\n"
+                for t in (1, 2, 4, 8)) + "1 passed\n")
+
+CASOS = {"sk60": SK60, "sk61": SK61, "moe8": MOE8,
+         "a8": A8, "hc": HC, "moe": MOE, "gemm": GEMM, "sk43bf": SK43, "ar": AR,
          "ple": PLE,
          "sk45": SK45}
 
@@ -107,6 +121,20 @@ def test_valores_leidos():
                      "referencia": "per_token_quant_int8 sin rotar",
                      "us_referencia": "4.20"}
     assert a8[-1]["referencia"] == "moe_q4 bf16" and len(a8) == 7
+    sk60 = tq.leer_sk60(SK60)
+    assert len(sk60) == 15 and sk60[-1]["kernel"] == "sk60 T=16" and sk60[3] == {
+        "kernel": "sk60 T=2", "config": "o 2048x2048 (1.00 MB, 300 GB/s)",
+        "us": "3.20", "referencia": "sk42bf + marlin", "us_referencia": "9.50"}
+    sk61 = tq.leer_sk61(SK61)
+    assert len(sk61) == 4 and sk61[3] == {
+        "kernel": "sk61bf T=8", "config": "compuerta + int8 2048", "us": "3.80",
+        "referencia": "inductor sigmoide + sk42bf", "us_referencia": "7.00",
+        "nota": "sk42bf solo 3.50 us"}
+    moe8 = tq.leer_moe8(MOE8)
+    assert len(moe8) == 4 and moe8[3] == {
+        "kernel": "moe8 T=8", "config": "2 marlin moe w4a8 + sk23bf, 65 expertos",
+        "us": "28.00", "referencia": "moe a8 entero", "us_referencia": "40.80",
+        "nota": "filas iguales 21.00 us (9 expertos)"}
     sk45 = tq.leer_sk45(SK45)
     assert len(sk45) == 22 and {"kernel": "sk45", "config": "KV frio", "us": "10.00",
                                 "nota": "minimo 9.00 us, mediana por lanzamiento"
