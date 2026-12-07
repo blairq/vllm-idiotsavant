@@ -1,4 +1,4 @@
-"""``analizar_hc_kl.py --recortada ref:servido --mascara``, en CPU y con datos chicos.
+"""``analizar_hc_kl.py``: --recortada, --pares con --mascara y --detalle, en CPU.
 
 Garantiza: el top-20 servido (el .npz de ``pruebas_q4.py --kl``) se puntua contra la
 referencia sobre la mascara de respuesta sin --pares; si el servidor contesta lo de la
@@ -124,3 +124,81 @@ def test_dos_servidos_pareados(datos, monkeypatch, capsys):
         "--recortada", "ref:servido_b"])
     with pytest.raises(SystemExit, match="no son las de"):
         an.main()
+
+
+def _brazos(d, deltas, fuera=5.0):
+    """base y brazo en --dir: el brazo tiene la KL de la base + deltas[w] en la
+    mascara de la ventana w y + `fuera` antes (lo que la mascara tiene que dejar)."""
+    r = {k: v for k, v in np.load(d / "ref.npz").items()}
+    kb = np.full((N, L - 1), 0.5, np.float32)
+    kx = kb + fuera
+    kx[:, 20:] = kb[:, 20:] + np.asarray(deltas, np.float32)[:, None]
+    np.savez(d / "base.npz", **r, kl=kb)
+    np.savez(d / "brazo.npz", **r, kl=kx)
+    return kb, kx
+
+
+def test_pares_sobre_la_mascara(datos, monkeypatch, capsys):
+    """--pares con --mascara: la KL extra del par es la de las posiciones de la
+    mascara (no la de afuera; media por posicion), con el error estandar entre las
+    medias por ventana, el de conglomerados y cuantas ventanas dan menos."""
+    deltas = [0.3, -0.1, 0.2]
+    _brazos(datos, deltas)
+    # Ventanas con distinto numero de posiciones: asi el error estandar entre
+    # medias por ventana y el de conglomerados no coinciden.
+    m = np.load(datos / "eval_resp.npy")
+    m[2, :35] = False
+    np.save(datos / "eval_desigual.npy", m)
+    monkeypatch.setattr(sys, "argv", [
+        "analizar_hc_kl.py", "--ref", str(datos / "ref.npz"), "--tokens",
+        str(datos / "eval.npy"), "--dir", str(datos), "--pares", "base:brazo",
+        "--mascara", str(datos / "eval_desigual.npy"), "--hasta", "30"])
+    an.main()
+    lineas = capsys.readouterr().out.splitlines()
+    cab = next(x for x in lineas if x.startswith("par\tKL_base")).split("\t")
+    fila = dict(zip(cab, next(x for x in lineas
+                              if x.startswith("base:brazo\t0.")).split("\t")))
+    pos = np.array([19, 19, 4])
+    media = (pos * deltas).sum() / pos.sum()
+    assert float(fila["extra"]) == pytest.approx(media, abs=1e-5)
+    ee = np.std(deltas, ddof=1) / np.sqrt(N)
+    assert float(fila["ee_ventanas"]) == pytest.approx(ee, abs=1e-5)
+    assert float(fila["ee_razon"]) > 0
+    assert abs(float(fila["ee_razon"]) - ee) > 1e-3
+    # En las primeras 30 la ventana 2 no tiene posiciones.
+    assert float(fila["extra<30"]) == pytest.approx(0.1, abs=1e-5)
+    assert len(cab) == len(set(cab))
+    assert fila["ventanas_con_menos"] == f"1/{N}"
+    assert fila["peor_ventana"].startswith("v0 ")
+    por = next(x for x in lineas if x.startswith("base:brazo\tpor ventana: "))
+    assert [float(v) for v in por.split(": ")[1].split()] == pytest.approx(
+        deltas, abs=1e-4)
+
+
+def test_detalle_de_una_ventana(datos, monkeypatch, capsys):
+    """--detalle W: el perfil de la KL extra de la ventana W por tramos suma la
+    extra media, y la posicion de mas KL extra sale primera con su texto."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    vocab = {f"t{i}": i for i in range(V)} | {"[UNK]": V}
+    tok_dir = datos / "tok"
+    tok_dir.mkdir()
+    tok = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    tok.save(str(tok_dir / "tokenizer.json"))
+    kb, kx = _brazos(datos, [0.0, 0.0, 0.0], fuera=0.0)
+    kx[1, 33] = kb[1, 33] + 2.0
+    np.savez(datos / "brazo.npz", **{k: v for k, v in np.load(
+        datos / "brazo.npz").items() if k != "kl"}, kl=kx)
+    monkeypatch.setattr(sys, "argv", [
+        "analizar_hc_kl.py", "--ref", str(datos / "ref.npz"), "--tokens",
+        str(datos / "eval.npy"), "--dir", str(datos), "--pares", "base:brazo",
+        "--detalle", "1", "--tokenizer", str(tok_dir)])
+    an.main()
+    lineas = capsys.readouterr().out.splitlines()
+    cab = next(x for x in lineas if x.startswith("base:brazo ventana 1:"))
+    assert f"extra {2.0 / (L - 1):+.4f}" in cab
+    tramos = next(x for x in lineas if x.startswith("extra\t")).split("\t")[1:]
+    assert sum(float(t) for t in tramos) == pytest.approx(2.0 / (L - 1), abs=1e-3)
+    i = next(i for i, x in enumerate(lineas) if x.startswith("pos\textra"))
+    assert lineas[i + 1].split("\t")[:2] == ["33", "+2.000"]

@@ -339,9 +339,12 @@ def main() -> None:
             print(f"{nombre}\t{r1[0]:.5f}\t{r1[1]:.5f}\t{r1[2]}\t{r1[3]}\t"
                   f"{r2[0]:.5f}\t{r2[1]:.5f}\t{r2[2]}\t{r2[3]}\t"
                   f"{kl[:, : a.hasta].mean():.5f}")
-        print(f"par\tKL_base\tKL_brazo\textra\tee\tcota95\textra_sin_2,5%\tee\t"
-              f"cota95\textra<{a.hasta}\tee\tpeor_ventana\ttop1_gana\t"
-              f"top1_pierde\ttop1_cambia")
+        # ee_ventanas: error estandar entre las medias por ventana (como la
+        # --recortada); ee_razon y cota95: el de conglomerados de sobre_mascara.
+        print(f"par\tKL_base\tKL_brazo\textra\tee_ventanas\tee_razon\tcota95\t"
+              f"extra_sin_2,5%\tee_razon_sin\tcota95_sin\textra<{a.hasta}\t"
+              f"ee_ventanas<{a.hasta}\tventanas_con_menos\tpeor_ventana\t"
+              f"top1_gana\ttop1_pierde\ttop1_cambia")
         for par in a.pares:
             b, x = par.split(":")
             if b == x:
@@ -349,13 +352,17 @@ def main() -> None:
             m = min(datos[b]["kl"].shape[0], datos[x]["kl"].shape[0])
             real = ids[:m, : ref_top1.shape[1] + 1]
             e = sobre_mascara(datos[b], datos[x], real, mk[:m])
-            c = sobre_mascara(datos[b], datos[x], real, cerca[:m])["extra"]
+            dk = (datos[x]["kl"][:m].astype(np.float64)
+                  - datos[b]["kl"][:m].astype(np.float64))
+            r1, r2 = por_ventana(dk, mk[:m]), por_ventana(dk, cerca[:m])
             pv = e["por_ventana"]
             w = int(np.nanargmax(pv))
+            menos = int((pv[~np.isnan(pv)] < 0).sum())
             print(f"{par}\t{e['kl_base']:.5f}\t{e['kl_brazo']:.5f}\t"
-                  f"{e['extra'][0]:+.5f}\t{e['extra'][1]:.5f}\t{e['extra'][2]:+.5f}\t"
-                  f"{e['extra_sin_top'][0]:+.5f}\t{e['extra_sin_top'][1]:.5f}\t"
-                  f"{e['extra_sin_top'][2]:+.5f}\t{c[0]:+.5f}\t{c[1]:.5f}\t"
+                  f"{e['extra'][0]:+.5f}\t{r1[1]:.5f}\t{e['extra'][1]:.5f}\t"
+                  f"{e['extra'][2]:+.5f}\t{e['extra_sin_top'][0]:+.5f}\t"
+                  f"{e['extra_sin_top'][1]:.5f}\t{e['extra_sin_top'][2]:+.5f}\t"
+                  f"{r2[0]:+.5f}\t{r2[1]:.5f}\t{menos}/{r1[2]}\t"
                   f"v{w} {pv[w]:+.4f}\t{e['gana']}\t{e['pierde']}\t"
                   f"{e['cambia_top1']}")
             print(f"{par}\tpor ventana: " + " ".join(f"{v:+.4f}" for v in pv))
