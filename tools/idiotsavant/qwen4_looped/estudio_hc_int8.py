@@ -1,0 +1,343 @@
+"""Estudio HC int8 (PLAN 4.1, antes de C3): ¿la HC tiene que ir en BF16?
+
+Las 81 lecturas de la HC (attn y mlp de las 40 capas y el mezclador final) sobre
+activaciones reales, en CPU y sin la placa. Se arma la entrada de cada lectura desde
+los residuos de la referencia base en fp32 (`datos/t/capas/base32`): la de attn de la
+capa i es c(i-1) (la embedding en la capa 0) mas la PLE de la capa, la de mlp suma la
+salida de la atencion guardada (`sub_cXX.npz`) por las compuertas de inject; c(i) se
+rearma igual y se compara con el guardado (fila `validacion`: tiene que dar ~1e-6).
+
+Por lectura y variante, contra la cuenta fp32 (R, la de base32) y con los pesos BF16
+del checkpoint:
+
+  bf16      el camino servido: residuo, xn y z redondeados a bf16
+  w8f       pesos down/inject y up int8 RTN con una escala por fila; activaciones bf16
+  w8g       pesos int8 RTN g128
+  w8f_down  w8f solo en down/inject (up en BF16); w8f_up al reves
+  w8fh      w8f con los pesos rotados (Hadamard, como abajo) y activaciones bf16
+  w4g       pesos int4 RTN g128 (simetrico, [-7, 7])
+  w4gh      w4g con los pesos rotados
+  w8a8      w8f + xn int8 (una escala por token y stream) + a int8 (por token)
+  w8a8h     igual con Hadamard de 2048 (signos) en xn y en down, y de 256 en a y up
+  w8a8h16   w8a8h con a en int16 (la compuerta de sk41i: up int8, a int16)
+
+Columnas: error relativo de z (down) y de los logits de inject, cambio de la compuerta
+comp (max y medio), de las compuertas de inject g = 2 sigma(iny/4) (max), error de la
+entrada a la subcapa, error de la escritura al residuo out * g (relativo al aporte y
+al residuo) y error de los pesos ||Wq - W|| / ||W|| (lo que informe_q4.json llama
+error_pesos). En `rangos.tsv`: rangos de pesos, xn, z, a, logits de la compuerta.
+
+    .venv/bin/python tools/idiotsavant/qwen4_looped/estudio_hc_int8.py todo --fondo
+
+Salida en datos/t/estudio_hc_int8/: lecturas.tsv, rangos.tsv, avance.log.
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import sys
+import time
+
+import numpy as np
+import torch
+
+AQUI = pathlib.Path(__file__).resolve().parent
+DATOS = AQUI.parents[3] / "datos"
+BASE32 = DATOS / "t" / "capas" / "base32"
+SALIDA = DATOS / "t" / "estudio_hc_int8"
+EDICION = DATOS / "q4-ediciones" / "yanauto" / "edit_basis.safetensors"
+VENTANA = 1
+PASO_TOKENS = 4  # 512 de los 2048 tokens de la ventana
+HC, HS, RANGO = 4, 2048, 256
+
+sys.path.insert(0, str(AQUI))
+
+# variante: (pesos down, pesos up, rotar, bits de xn, bits de a). Pesos: None = BF16,
+# (bits, grupo o None). Rotar: Hadamard de 2048 con signos en xn y down, de 256 en a y
+# up; los pesos se cuantizan ya rotados.
+VARIANTES = {
+    "bf16": (None, None, False, None, None),
+    "w8f": ((8, None), (8, None), False, None, None),
+    "w8f_down": ((8, None), None, False, None, None),
+    "w8f_up": (None, (8, None), False, None, None),
+    "w8g": ((8, 128), (8, 128), False, None, None),
+    "w8fh": ((8, None), (8, None), True, None, None),
+    "w4g": ((4, 128), (4, 128), False, None, None),
+    "w4gh": ((4, 128), (4, 128), True, None, None),
+    "w8a8": ((8, None), (8, None), False, 8, 8),
+    "w8a8h": ((8, None), (8, None), True, 8, 8),
+    "w8a8h16": ((8, None), (8, None), True, 8, 16),
+}
+
+
+def bf(x):
+    return x.bfloat16().float()
+
+
+def q_pesos(W, bits, grupo=None):
+    """RTN simetrico, escala absmax / qmax por fila (o por fila y grupo de columnas)."""
+    qmax = 2 ** (bits - 1) - 1
+    Wg = W if grupo is None else W.reshape(W.shape[0], -1, grupo)
+    s = Wg.abs().amax(-1, keepdim=True).clamp_min(1e-30) / qmax
+    return (torch.round(Wg / s).clamp(-qmax, qmax) * s).reshape(W.shape)
+
+
+def q_act(x, bits=8, partes=1):
+    """Una escala por token (y por parte de la fila), absmax / qmax, RTN."""
+    qmax = 2 ** (bits - 1) - 1
+    xg = x.reshape(x.shape[0], partes, -1)
+    s = xg.abs().amax(-1, keepdim=True).clamp_min(1e-30) / qmax
+    return (torch.round(xg / s).clamp(-qmax, qmax) * s).reshape(x.shape)
+
+
+def rel(a, b):
+    a, b = a.double(), b.double()
+    return float((a - b).norm() / b.norm().clamp_min(1e-300))
+
+
+class Lectura:
+    """Pesos de una GatedResidual en fp32 (valores BF16) y su cuenta por variante."""
+
+    def __init__(self, hc):
+        self.w = hc.hc_norm.weight.detach().float()
+        self.eps = hc.hc_norm.eps
+        Wd = hc.input_mix_weight_down.weight.detach().float()
+        self.inject = hc.block_inject_weight is not None
+        if self.inject:
+            Wd = torch.cat([Wd, hc.block_inject_weight.weight.detach().float()])
+        self.Wd = Wd
+        self.Wu = hc.input_mix_weight_up.weight.detach().float()
+        import cuant
+
+        self.sg_d = cuant.signos(HC * HS)
+        self.sg_u = cuant.signos(RANGO)
+        self.rot = cuant.rotar
+        self.pesos = {}
+        for v in VARIANTES:
+            self.pesos[v] = self._pesos(v)
+
+    def _pesos(self, v):
+        """Pesos de la variante; rotados (W' = W R) si la variante rota."""
+        qd, qu, rot, _, _ = VARIANTES[v]
+        Wd, Wu = self.Wd, self.Wu
+        if rot:
+            Wd, Wu = self.rot(Wd, HS, self.sg_d), self.rot(Wu, RANGO, self.sg_u)
+        if qd is not None:
+            Wd = q_pesos(Wd, *qd)
+        if qu is not None:
+            Wu = q_pesos(Wu, *qu)
+        return Wd, Wu
+
+    def norma(self, h):
+        x = h.reshape(h.shape[0], HC, HS)
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return x.reshape(h.shape) * (1.0 + self.w)
+
+    def cuenta(self, h, v):
+        """(xn, z [n, 256 (+4)], logits de la compuerta, comp, entrada, g o None)."""
+        if v == "ref":
+            xn = self.norma(h)
+            Wd, Wu = self.Wd, self.Wu
+            rot = bx = ba = None
+        else:
+            xn = bf(self.norma(bf(h)))
+            Wd, Wu = self.pesos[v]
+            _, _, rot, bx, ba = VARIANTES[v]
+        xd = self.rot(xn, HS, self.sg_d) if rot else xn
+        if bx:
+            xd = q_act(xd, bx, HC)
+        z = xd @ Wd.T
+        if v != "ref":
+            z = bf(z)
+        a = torch.nn.functional.silu(z[:, :RANGO] / HC)
+        if rot:
+            a = self.rot(a, RANGO, self.sg_u)
+        if ba:
+            a = q_act(a, ba)
+        lg = a @ Wu.T
+        comp = torch.sigmoid(lg)
+        ent = (comp.reshape(-1, HC, HS) * xn.reshape(-1, HC, HS)).mean(1)
+        if v != "ref":
+            ent = bf(ent)
+        g = 2 * torch.sigmoid(z[:, RANGO : RANGO + HC] / HC) if self.inject else None
+        return xn, z, lg, comp, ent, g
+
+
+def medir(nombre, lec, h, sal, panel, filas, rangos):
+    r = lec.cuenta(h, "ref")
+    xn, z, lg, comp, ent, g = r
+    a = torch.nn.functional.silu(z[:, :RANGO] / HC)
+    tok = xn.reshape(-1, HC, HS)
+    crest = (tok.abs().amax(-1) / tok.pow(2).mean(-1).sqrt()).max()
+    canal = xn.abs().amax(0)
+
+    def cresta_filas(W):
+        return float((W.abs().amax(1) / W.pow(2).mean(1).sqrt()).max())
+
+    col = lec.Wd[:RANGO].norm(dim=0)
+    rangos.append({
+        "lectura": nombre,
+        "xn_absmax": f"{xn.abs().max():.3g}",
+        "xn_rms": f"{xn.pow(2).mean().sqrt():.3g}",
+        "xn_cresta_token_stream_max": f"{crest:.3g}",
+        "xn_canal_max/mediana": f"{canal.max() / canal.median():.3g}",
+        "z_absmax": f"{z[:, :RANGO].abs().max():.3g}",
+        "z_rms": f"{z[:, :RANGO].pow(2).mean().sqrt():.3g}",
+        "iny_min": f"{z[:, RANGO:].min():.3g}" if lec.inject else "-",
+        "iny_max": f"{z[:, RANGO:].max():.3g}" if lec.inject else "-",
+        "a_absmax": f"{a.abs().max():.3g}",
+        "logit_min": f"{lg.min():.3g}",
+        "logit_max": f"{lg.max():.3g}",
+        "comp<0.05": f"{(comp < 0.05).float().mean():.3f}",
+        "comp>0.95": f"{(comp > 0.95).float().mean():.3f}",
+        "g_min": f"{g.min():.3g}" if g is not None else "-",
+        "g_max": f"{g.max():.3g}" if g is not None else "-",
+        "Wd_absmax": f"{lec.Wd.abs().max():.3g}",
+        "Wd_cresta_fila_max": f"{cresta_filas(lec.Wd):.3g}",
+        "Wd_col_max/mediana": f"{col.max() / col.median():.3g}",
+        "Wu_absmax": f"{lec.Wu.abs().max():.3g}",
+        "Wu_cresta_fila_max": f"{cresta_filas(lec.Wu):.3g}",
+    })
+    escr = None if g is None else sal[:, None, :] * g[:, :, None]
+    for v in VARIANTES:
+        xn2, z2, lg2, comp2, ent2, g2 = lec.cuenta(h, v)
+        Wd, Wu = lec.pesos[v]
+        if VARIANTES[v][2]:
+            import cuant
+
+            Wd = cuant.desrotar(Wd, HS, lec.sg_d)
+            Wu = cuant.desrotar(Wu, RANGO, lec.sg_u)
+        f = {
+            "lectura": nombre, "variante": v,
+            "err_z": f"{rel(z2[:, :RANGO], z[:, :RANGO]):.3e}",
+            "err_iny": f"{rel(z2[:, RANGO:], z[:, RANGO:]):.3e}" if lec.inject else "-",
+            "comp_max": f"{(comp2 - comp).abs().max():.3e}",
+            "comp_medio": f"{(comp2 - comp).abs().mean():.3e}",
+            "comp_>0.05": f"{((comp2 - comp).abs() > 0.05).float().mean():.2e}",
+            "g_max": f"{(g2 - g).abs().max():.3e}" if g is not None else "-",
+            "err_entrada": f"{rel(ent2, ent):.3e}",
+            "err_escritura": "-", "err_residuo": "-",
+            "err_pesos_down": f"{rel(Wd, lec.Wd):.3e}",
+            "err_pesos_up": f"{rel(Wu, lec.Wu):.3e}",
+        }
+        if g is not None:
+            d = sal[:, None, :] * (g2 - g)[:, :, None]
+            f["err_escritura"] = f"{float(d.norm() / escr.norm()):.3e}"
+            hn = h.reshape(-1, HC, HS) + escr
+            f["err_residuo"] = f"{float(d.norm() / hn.norm()):.3e}"
+        filas.append(f)
+    fila = {f["variante"]: f for f in filas if f["lectura"] == nombre}
+    panel.anotar(
+        f"ok {nombre}: entrada bf16 {fila['bf16']['err_entrada']} w8f "
+        f"{fila['w8f']['err_entrada']} w8fh {fila['w8fh']['err_entrada']} w4g "
+        f"{fila['w4g']['err_entrada']} w8a8h16 {fila['w8a8h16']['err_entrada']}"
+    )
+    return r
+
+
+def escribir(ruta, filas):
+    if not filas:
+        return
+    cols = list(filas[0])
+    with open(ruta, "w") as f:
+        f.write("\t".join(cols) + "\n")
+        for x in filas:
+            f.write("\t".join(str(x[c]) for c in cols) + "\n")
+
+
+def todo(panel):
+    import capas_q4
+    import referencia as ref
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4
+
+    ids = capas_q4.ids_de_prueba()
+    firma = json.loads((BASE32 / "estado.json").read_text())["firma"]
+    if firma["dtype"] != "fp32" or firma["ventanas"][:2] != list(ids.shape):
+        raise SystemExit("base32 no es de estas ventanas o no esta en fp32")
+    modelo = ref.Modelo(DATOS / "q4-bf16", DATOS / "q4-fp8", "cpu", "fp32", EDICION)
+    cfg = modelo.cfg
+    pref = modelo.P.pref
+    w = VENTANA
+    sel = slice(0, ids.shape[1], PASO_TOKENS)
+    ctx = modelo.contexto(ids[w : w + 1])
+    filas, rangos, val = [], [], []
+    SALIDA.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+
+    def gr(nombre, combinar=True):
+        with torch.device("meta"):
+            m = q4.Qwen4MoeTextGatedResidual(cfg, combinar)
+        return modelo._cargar(m, nombre, "", -1)  # la edicion no toca la HC
+
+    h = modelo.embeber(ids[w : w + 1]).float()
+    with torch.no_grad():
+        for i in range(cfg.num_hidden_layers):
+            with torch.device("meta"):
+                capa = q4.Qwen4MoeTextDecoderLayer(cfg, i)
+            if capa.ple is not None:
+                emb = capa.ple.ple_embedding
+                emb.ngram_embedding = ref.EmbeddingPerezosa(
+                    modelo.tabla_ple(i), modelo.dtype
+                )
+                ple = modelo._cargar(
+                    capa.ple, f"{pref}layers.{i}.ple.", ".ngram_embedding.", -1
+                )
+                h = h + ple(h, ctx["ple_input_ids"], None, conv_mask=None)
+            sub = np.load(BASE32 / f"sub_c{i:02d}.npz")
+            for lado in ("attn", "mlp"):
+                hc = gr(f"{pref}layers.{i}.{lado}_hyper_connection.")
+                lec = Lectura(hc)
+                out = torch.from_numpy(np.array(sub[lado][w]))
+                hs = h[0, sel]
+                medir(f"c{i:02d}_{lado}", lec, hs, out[sel], panel, filas, rangos)
+                # El paso entero (todos los tokens) para seguir: la cuenta de HF.
+                _, _, inyw = hc(h[0])
+                h = h + (out[:, None, :] * inyw[:, :, None]).reshape(1, -1, HC * HS)
+            guardada = torch.from_numpy(np.array(np.load(
+                BASE32 / f"c{i:02d}p0.npy", mmap_mode="r")[w]))
+            e = rel(h[0], guardada)
+            val.append({"capa": i, "err_rearmado_vs_base32": f"{e:.3e}"})
+            panel.anotar(f"{'ok' if e < 1e-4 else 'MAL'} c{i:02d} rearmada contra "
+                         f"base32 {e:.2e} ({time.time() - t0:.0f} s)")
+            # Seguir desde el guardado: el error del rearmado no se acumula.
+            h = guardada[None].float()
+            escribir(SALIDA / "lecturas.tsv", filas)
+            escribir(SALIDA / "rangos.tsv", rangos)
+            escribir(SALIDA / "validacion.tsv", val)
+        hc = gr(f"{pref}hyper_connection_mixer.", False)
+        medir("final", Lectura(hc), h[0, sel], None, panel, filas, rangos)
+    escribir(SALIDA / "lecturas.tsv", filas)
+    escribir(SALIDA / "rangos.tsv", rangos)
+    resumen(filas, panel)
+
+
+def resumen(filas, panel):
+    for v in VARIANTES:
+        fs = [f for f in filas if f["variante"] == v]
+        for c in ("err_entrada", "comp_max", "comp_>0.05", "g_max", "err_escritura",
+                  "err_residuo", "err_z", "err_pesos_down", "err_pesos_up"):
+            x = np.array([float(f[c]) for f in fs if f[c] != "-"])
+            panel.anotar(f"resumen {v:8s} {c:14s} mediana {np.median(x):.2e} "
+                         f"max {x.max():.2e} ({len(x)} lecturas)")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("que", choices=["todo"])
+    ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
+    ap.parse_args()
+    from panel_q4 import Panel, al_fondo
+
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""  # solo CPU: las placas son de otros
+    al_fondo(SALIDA / "avance.log")
+    torch.set_num_threads(max(1, (os.cpu_count() or 2) - 2))
+    panel = Panel("estudio_hc_int8", SALIDA / "avance.log")
+    try:
+        todo(panel)
+    finally:
+        panel.cerrar()
+
+
+if __name__ == "__main__":
+    main()

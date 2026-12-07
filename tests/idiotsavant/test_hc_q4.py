@@ -120,6 +120,31 @@ def test_llave_prendida_igual_que_apagada(tp1, filas, use_combine):
     _comparar(*_ambos(m, "combine_and_mix", h, y, iny), use_combine)
 
 
+
+@pytest.mark.parametrize("filas", [1, 2])
+@pytest.mark.parametrize("use_combine", [True, False])
+def test_fusion_igual_que_sin_fusion(tp1, filas, use_combine):
+    """VLLM_Q4_HC_FUSION (SK-52bf) contra VLLM_Q4_HC_SK solo: el residuo es el mismo
+    bit a bit; z cambia en el orden de las sumas (cuBLAS contra SK-52bf), y con el las
+    salidas, dentro de las mismas cotas. Con 2 filas va por el camino de siempre."""
+    from vllm.idiotsavant import hc_q4
+
+    m = _hc(use_combine)
+    assert hc_q4.aplica_fusion(m)
+    g = torch.Generator(device=DEV).manual_seed(100 + filas)
+    h = (torch.randn((filas, HC * HS), generator=g, device=DEV) * 2).bfloat16()
+    y = torch.randn((filas, HS), generator=g, device=DEV).bfloat16()
+    z = (torch.randn((filas, 272), generator=g, device=DEV) * 3).bfloat16()
+    iny = z[:, RANGO : RANGO + HC]
+    for metodo, args in (("mix", (h,)), ("combine_and_mix", (h, y, iny))):
+        m.hc_sk, m.hc_fusion = True, False
+        sin = getattr(m, metodo)(*args)
+        m.hc_fusion = True
+        con = getattr(m, metodo)(*args)
+        torch.cuda.synchronize()
+        assert _ulps(con[0], sin[0]) == 0
+        _comparar(sin, con, use_combine)
+
 NU = 100  # matrices up distintas para medir en frio: 100 x 4 MB, mucho mas que la L2
 
 
@@ -214,9 +239,9 @@ def test_umbral_de_filas():
 
 
 def test_prefetch_l2():
-    """Experimento (no se sirve): una lectura de la HC con 1 fila en frio, norma (SK-40bbf)
-    + GEMM down/inject (F.linear) + compuerta (SK-41bfm), con y sin bloques de mas en la
-    norma que piden a la L2 los pesos de un kernel siguiente
+    """Experimento (no se sirve): una lectura de la HC con 1 fila en frio, norma
+    (SK-40bbf) + GEMM down/inject (F.linear) + compuerta (SK-41bfm), con y sin bloques
+    de mas en la norma que piden a la L2 los pesos de un kernel siguiente
     (kernels/cuda/lab_hc_l2_prefetch.cu). Imprime el tiempo por lectura."""
     from vllm.idiotsavant import hc_q4
     from vllm.idiotsavant.kernels.ptx_lab import Kernel
@@ -242,7 +267,8 @@ def test_prefetch_l2():
         if pf is None:
             k40.lanzar((1, HC), [*base, ws[i], HS, 272, EPS])
         else:
-            lab.lanzar((1, HC + p), [*base, ws[i], HS, 272, EPS, pf, pf.numel() * 2 // 128])
+            n128 = pf.numel() * 2 // 128
+            lab.lanzar((1, HC + p), [*base, ws[i], HS, 272, EPS, pf, n128])
         z = torch.nn.functional.linear(xo, downs[i])
         hc_q4.compuerta_sk41bfm(z, xo, ups[i], ent)
 
@@ -276,3 +302,144 @@ def test_prefetch_l2():
     for nombre, f in casos.items():
         frio = _us([lambda i=i, f=f: f(i) for i in range(NU)])
         print(f"prefetch_l2  {nombre:34s} frio {frio:7.1f} us por lectura")
+
+
+def test_tiempos_lectura():
+    """Una lectura entera de la HC en frio y en tibio: norma + down/inject (+ compuerta)
+    por el camino de la llave HC (SK-40bbf + cuBLAS + SK-41bfm) y fundidas (SK-52bf +
+    SK-41bfm). Imprime una fila por caso y cantidad de filas."""
+    from vllm.idiotsavant import hc_q4
+
+    g = torch.Generator(device=DEV).manual_seed(13)
+    pesos = [
+        dict(
+            up=(torch.randn((HC * HS, RANGO), generator=g, device=DEV) * 0.05)
+            .bfloat16(),
+            wd=(torch.randn((272, HC * HS), generator=g, device=DEV) * 0.01).bfloat16(),
+            w=(torch.randn(HC * HS, generator=g, device=DEV) * 0.05).bfloat16(),
+        )
+        for _ in range(NU)
+    ]
+    print()
+    for filas in (1, 2, 3, 4, 8, 16):
+        h = torch.randn((filas, HC * HS), generator=g, device=DEV).bfloat16()
+        y = torch.randn((filas, HS), generator=g, device=DEV).bfloat16()
+        z0 = torch.randn((filas, 272), generator=g, device=DEV).bfloat16()
+        iny = z0[:, RANGO : RANGO + HC]
+        ho, xn = torch.empty_like(h), torch.empty_like(h)
+        z = torch.empty((filas, 272), dtype=torch.bfloat16, device=DEV)
+        ent = torch.empty((filas, HS), dtype=torch.bfloat16, device=DEV)
+        k40 = hc_q4._kernel("sk40bbf_hc_norma_at.cu", "sk40bbf_hc_norma_at", 8)
+
+        def fork_nd(p):
+            k40.lanzar((filas, HC), [h, ho, xn, y, iny, p["w"], HS, 272, EPS])
+            torch.nn.functional.linear(xn, p["wd"])
+
+        def sk52(p):
+            hc_q4.norma_down_sk52bf(h, y, iny, HS, 272, p["w"], p["wd"], ho, xn, z, EPS)
+
+        def fork_lectura(p):
+            k40.lanzar((filas, HC), [h, ho, xn, y, iny, p["w"], HS, 272, EPS])
+            zz = torch.nn.functional.linear(xn, p["wd"])
+            hc_q4.compuerta_sk41bfm(zz, xn, p["up"], ent)
+
+        def c1_lectura(p):
+            sk52(p)
+            hc_q4.compuerta_sk41bfm(z, xn, p["up"], ent)
+
+        for nombre, f in (("norma+down: SK-40bbf + cuBLAS", fork_nd),
+                          ("norma+down: SK-52bf", sk52),
+                          ("lectura: SK-40bbf + cuBLAS + SK-41bfm", fork_lectura),
+                          ("lectura: SK-52bf + SK-41bfm", c1_lectura)):
+            frio, tibio = _frio_tibio(f, pesos)
+            print(f"lectura filas {filas:3d}  {nombre:40s} frio {frio:7.1f} us  "
+                  f"tibio {tibio:7.1f} us")
+
+
+def _marlin(K, N, tipo, grupo, a8=False):
+    """Pesos Marlin RTN (aleatorios: solo para tiempos) [K, N] y la llamada
+    f(x, pesos) -> [T, N]. Con a8, x se pasa a int8 por token (un lanzamiento mas) y
+    la escala fija del truco de W4A8 de Marlin se pliega al preparar."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.quantization.utils.int8_utils import (
+        per_token_quant_int8,
+    )
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        marlin_make_workspace_new,
+    )
+    from vllm.model_executor.layers.quantization.utils.marlin_utils_test import (
+        marlin_quantize,
+    )
+
+    w = (torch.randn((K, N), device=DEV) * 0.02).bfloat16()
+    ref, qw, s, g_idx, orden, _ = marlin_quantize(
+        w, tipo, grupo, False, input_dtype=torch.int8 if a8 else None
+    )
+    c = 1.0
+    if a8 and grupo != -1:
+        c = float(s.float().max()) / 4096
+        s = (s.float() / s.float().max() * 4096).round().to(torch.int16)
+        s = s.view(torch.bfloat16)
+    ws = marlin_make_workspace_new(w.device)
+
+    def f(x, p):
+        qw_, s_ = p
+        a_s = None
+        if a8:
+            x, a_s = per_token_quant_int8(x)
+            if grupo != -1:
+                a_s = a_s * c
+        return ops.marlin_gemm(
+            x, None, qw_, None, s_, a_s, None, None, g_idx, orden, ws, tipo,
+            x.shape[0], N, K, is_k_full=True, use_atomic_add=False,
+            use_fp32_reduce=True, is_zp_float=False,
+        )
+
+    return (qw, s), ref, f
+
+
+def test_tiempos_marlin():
+    """GEMM down/inject [272 -> 320 para Marlin, 8192] y GEMM up [8192, 256] de una
+    lectura con 1, 3 y 8 filas, en frio y en tibio: cuBLAS bf16 contra Marlin tal cual
+    W8A16 (por canal), W4A16 g128 y W4A8 g128 (activaciones int8 por token, cuenta el
+    lanzamiento de la cuantizacion). Pesos RTN aleatorios: solo tiempos; la salida de
+    Marlin se compara con su peso de referencia para no medir algo roto."""
+    from vllm.scalar_type import scalar_types
+
+    rutas = {
+        "W8A16 canal": (scalar_types.uint8b128, -1, False),
+        "W4A16 g128": (scalar_types.uint4b8, 128, False),
+        "W4A8 g128": (scalar_types.uint4b8, 128, True),
+    }
+    g = torch.Generator(device=DEV).manual_seed(17)
+    wd = [(torch.randn((272, HC * HS), generator=g, device=DEV) * 0.01).bfloat16()
+          for _ in range(NU)]
+    wu = [(torch.randn((HC * HS, RANGO), generator=g, device=DEV) * 0.05).bfloat16()
+          for _ in range(NU)]
+    print()
+    for filas in (1, 3, 8):
+        xd = torch.randn((filas, HC * HS), generator=g, device=DEV).bfloat16()
+        xu = torch.randn((filas, RANGO), generator=g, device=DEV).bfloat16()
+        for nombre, (pd, pu) in (
+            ("down", (wd, None)), ("up", (None, wu)),
+        ):
+            pesos, x = (pd, xd) if pd is not None else (pu, xu)
+            frio, tibio = _frio_tibio(
+                lambda w: torch.nn.functional.linear(x, w), pesos
+            )
+            print(f"marlin filas {filas}  {nombre:4s} cuBLAS bf16          frio "
+                  f"{frio:6.1f} us  tibio {tibio:6.1f} us")
+        for ruta, (tipo, grupo, a8) in rutas.items():
+            for nombre, K, N, x in (("down", HC * HS, 320, xd),
+                                    ("up", RANGO, HC * HS, xu)):
+                p, ref, f = _marlin(K, N, tipo, grupo, a8)
+                y = f(x, p).float()
+                yr = (x.float() @ ref.float())
+                err = float((y - yr).norm() / yr.norm())
+                assert err < (3e-2 if a8 else 1e-2), (ruta, nombre, err)
+                pesos = [p] + [tuple(t.clone() for t in p) for _ in range(NU - 1)]
+                frio, tibio = _frio_tibio(lambda q: f(x, q), pesos)
+                print(f"marlin filas {filas}  {nombre:4s} {ruta:20s} frio "
+                      f"{frio:6.1f} us  tibio {tibio:6.1f} us  (err contra su "
+                      f"referencia {err:.1e})")
+                del pesos
