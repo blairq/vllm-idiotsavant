@@ -72,7 +72,7 @@ Las llaves (`--hc-sk`, `--gemm-juntas`, `--router-sk`, `--ar-moe-i8`, `--kv-int8
 `--ple-sk`, `--a8`, `--gemv`, y `--tap-hc` con dflash) están en una sola tabla,
 `tools/idiotsavant/qwen4_looped/llaves_q4.py`, que leen `pruebas_q4.py` y `perfil_q4.py`:
 opción, variable de entorno, sufijo del modo y la revisión de su fila `llave ...`. Una
-llave nueva se agrega ahí. `--modelo DIR` sirve otro checkpoint: pisa el de la llave (`--a8` pone `datos/q4-w4r`) y el de `servir_q4.sh` (`datos/q4-w4`), suma `+NOMBRE` (el de la carpeta) al modo, anota la fila `modelo` y la fila `llave A8` busca ese checkpoint en el registro del servidor; no va con `mtpN` ni con `--ya-arriba`. Antes de arrancar el servidor los dos anotan la fila
+llave nueva se agrega ahí. `--modelo DIR` sirve otro checkpoint: pisa el de la llave (`--a8` pone `datos/q4-w4r368`; `q4-w4r` se borró) y el de `servir_q4.sh` (`datos/q4-w4`), suma `+NOMBRE` (el de la carpeta) al modo, anota la fila `modelo` y la fila `llave A8` busca ese checkpoint en el registro del servidor; no va con `mtpN` ni con `--ya-arriba`. Antes de arrancar el servidor los dos anotan la fila
 `RAM host` (MemAvailable de `/proc/meminfo`) y no arrancan con menos de 20 GiB libres:
 la tabla PLE sola fija ~19 GB de RAM al servir.
 
@@ -227,7 +227,7 @@ atención, GDN, PLE, MTP ni la captura de grafos. En CPU:
 q4-w4r), `test_a8_q4_cpu.py` (validación del config, a quién le toca int8, el gancho
 de `marlin_utils.py` igual al de siempre con la llave apagada) y
 `test_llave_a8_q4.py`. La llave en la batería es `pruebas_q4.py base --router-sk --gemm-juntas --a8 --fondo`
-(escrita, sin correr): `--a8` pone `MODELO=datos/q4-w4r` (`servir_q4.sh` sirve
+(escrita, sin correr): `--a8` pone `MODELO=datos/q4-w4r368` (`servir_q4.sh` sirve
 `${MODELO:-datos/q4-w4}`), prende también `--router-sk` y revisa con
 `tools/idiotsavant/qwen4_looped/llave_a8_q4.py` (fila `llave A8`: q4-w4r servido,
 validado en los dos rangos, lineales por familia contra `layer_types` —30 GDN, 10 QSA,

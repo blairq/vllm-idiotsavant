@@ -4,7 +4,7 @@ Con el servidor arriba, lee su registro y comprueba EN LOS DOS RANGOS de TP la l
 ``[Q4 GEMV] rango R: SK-60 en N lineales (...; hoja=n ...); ...`` de
 vllm/idiotsavant/gemv_q4.py: las cuatro lineales grandes del tronco (in_proj_qkvz,
 out_proj, qkv_proj, o_proj) por SK-60 en todas sus capas segun layer_types del config
-del modelo servido (q4-w4r, o el de --modelo), y que corrio el primer SK-60 de 1 fila.
+del modelo servido (q4-w4r368, o el de --modelo), y que corrio el primer SK-60 de 1 fila.
 in_proj_ba e index_qk_proj pueden quedar fuera (con GEMM juntas no se llaman; sin
 ellas siguen por SK-42bf + Marlin): solo se informan.
 """
@@ -56,7 +56,7 @@ def revisar_texto(texto: str, cfg: dict) -> tuple[bool, str]:
 def revisar_gemv(log: pathlib.Path, panel, datos: pathlib.Path,
                  modelo: pathlib.Path | None) -> None:
     """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL."""
-    carpeta = modelo if modelo is not None else datos / "q4-w4r"
+    carpeta = modelo if modelo is not None else datos / "q4-w4r368"
     cfg = json.loads((carpeta / "config.json").read_text())
     ok, fila = revisar_texto(log.read_text(errors="replace"), cfg)
     panel.anotar(fila)

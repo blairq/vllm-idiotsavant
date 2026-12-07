@@ -348,7 +348,7 @@ def test_a8_prende_router_y_el_modelo_rotado(monkeypatch, tmp_path):
     llaves_q4.prender(a, ya_arriba=False, datos=tmp_path)
     import os
     assert os.environ["VLLM_Q4_A8"] == "1" and os.environ["VLLM_Q4_ROUTER_SK"] == "1"
-    assert os.environ["MODELO"] == f"{tmp_path}/q4-w4r"
+    assert os.environ["MODELO"] == f"{tmp_path}/q4-w4r368"
     for modo in ("mtp2", "dflash"):
         with pytest.raises(SystemExit):
             llaves_q4.prender(_args(modo=modo, a8=True), ya_arriba=False,
@@ -373,7 +373,7 @@ def test_revisar_a8_va_a_su_modulo(monkeypatch, tmp_path):
 
 
 def test_modelo_pisa_el_de_la_llave(monkeypatch, tmp_path):
-    """--modelo: MODELO es esa carpeta (aun con --a8, que pone q4-w4r), la
+    """--modelo: MODELO es esa carpeta (aun con --a8, que pone q4-w4r368), la
     configuracion lleva +NOMBRE; sin config.json, con mtpN o --ya-arriba no va."""
     import os
 

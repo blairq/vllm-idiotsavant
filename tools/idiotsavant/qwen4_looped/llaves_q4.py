@@ -12,7 +12,7 @@ la tabla de resultados ``pruebas.tsv`` (columnas nuevas al final, filas cortas
 rellenadas al leer) y la RAM del host: el servidor fija ~19 GB de RAM con la tabla
 PLE; con menos de ``RAM_MINIMA_GIB`` libres no se arranca.
 
-``--modelo DIR`` sirve otro checkpoint: pisa el de la llave (``--a8``: datos/q4-w4r) y
+``--modelo DIR`` sirve otro checkpoint: pisa el de la llave (``--a8``: datos/q4-w4r368) y
 el de servir_q4.sh (datos/q4-w4), suma ``+NOMBRE`` (el de la carpeta) a la
 configuracion y llega a las revisiones como ``modelo`` (la de ``--a8`` busca ese
 checkpoint en el registro del servidor). No va con mtpN (servir_q4.sh usa q4-w4-mtp).
@@ -83,11 +83,11 @@ LLAVES = (
           "vllm/idiotsavant/lm_head_q4.py)",
           "revisar_lm_head_bf16", ("log", "panel")),
     Llave("--a8", "VLLM_Q4_A8", "a8",
-          "servir datos/q4-w4r (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
+          "servir datos/q4-w4r368 (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
           "rotado en las lineales int4; prende --router-sk; solo base: falta "
           "q4-w4r-mtp)",
           "llave_a8_q4.revisar_a8", ("log", "panel", "datos", "modo", "modelo"),
-          pide=("router_sk",), entorno=(("MODELO", "{datos}/q4-w4r"),),
+          pide=("router_sk",), entorno=(("MODELO", "{datos}/q4-w4r368"),),
           modos=("base",)),
     Llave("--gemv", "VLLM_Q4_GEMV", "gemv",
           "servir con VLLM_Q4_GEMV=1 (lineales W4A8 de 1 o 2 filas en un lanzamiento "
@@ -106,7 +106,7 @@ def agregar(ap: argparse.ArgumentParser) -> None:
     for ll in LLAVES:
         ap.add_argument(ll.opcion, action="store_true", help=ll.ayuda)
     ap.add_argument("--modelo", metavar="DIR",
-                    help="checkpoint a servir: pisa el de la llave (--a8: q4-w4r) y el "
+                    help="checkpoint a servir: pisa el de la llave (--a8: q4-w4r368) y el "
                     "de servir_q4.sh (q4-w4); suma +NOMBRE a la configuracion; no va "
                     "con mtpN")
     ap.add_argument("--exigir-limpio", action="store_true",
