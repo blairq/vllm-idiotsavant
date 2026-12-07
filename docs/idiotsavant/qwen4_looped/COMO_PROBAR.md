@@ -187,7 +187,9 @@ emulación `sk59_emu.py` contra el camino de torch de `ple_layer.py` en decode y
 verificación, aceptar 0, 1, k y todas igual a pasos de una fila, árbol por camino,
 contrato y sin derrames con el toolkit, errores del host, la fila del panel) y
 `tests/idiotsavant/test_sk59_gpu.py` (placa: contra la emulación con D = 8192 en las dos
-formas del estado, decode, árbol, y T filas = T pasos de una). La fila `llave PLE conv`
+formas del estado, decode, árbol, y T filas = T pasos de una; con `-s`, `test_tiempos`
+imprime una fila por T = 1, 2, 4, 8: µs por llamada de sk59 y del torch de hoy en un
+grafo, un pedido, tibio). La fila `llave PLE conv`
 comprueba en los dos rangos la línea `[Q4 PLE conv]` de cada capa con PLE y ningún error
 de sk59. Modo `MODO+ple_conv_sk`.
 

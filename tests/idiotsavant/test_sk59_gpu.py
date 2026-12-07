@@ -6,6 +6,7 @@ bf16 (exp y division de fast-math), en verificacion (1 a 8 filas, vuelta atras, 
 nulo), en decode (sin estado inicial, bloque nulo en cero) y en arbol (``padre`` y
 ``ventana``), con D = 8192 y el estado en las dos formas ([D][CAP] y [CAP][D]); y en la
 placa, verificar T filas da los mismos bits que T pasos de una fila (aceptar todas).
+``test_tiempos`` imprime sk59 contra el torch de hoy con T = 1, 2, 4 y 8 (``-s``).
 
     PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q \\
         --confcutdir=tests/idiotsavant -p no:cacheprovider \\
@@ -132,3 +133,81 @@ def test_t_filas_igual_a_t_pasos_de_una(kernel):
         o, est = _lanzar(kernel, x[i:i + 1], est, w, [1],
                          qsl=np.array([0, 1], np.int32), nacc=[1])
         assert np.array_equal(o[0], out[i]), i
+
+
+def _us(llamadas, vueltas=5):
+    """us por llamada: las llamadas en un grafo CUDA, la mejor de varias vueltas."""
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        for f in llamadas[:3]:
+            f()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        for f in llamadas:
+            f()
+    g.replay()
+    torch.cuda.synchronize()
+    mejor = float("inf")
+    for _ in range(vueltas):
+        a = torch.cuda.Event(enable_timing=True)
+        b = torch.cuda.Event(enable_timing=True)
+        a.record()
+        g.replay()
+        b.record()
+        torch.cuda.synchronize()
+        mejor = min(mejor, a.elapsed_time(b) * 1000 / len(llamadas))
+    return mejor
+
+
+@gpu
+@pytest.mark.parametrize("T", [1, 2, 4, 8])
+def test_tiempos(kernel, T):
+    """Un pedido con T filas, D = 8192, en un grafo (tibio: el estado entra en la L2):
+    sk59 contra el camino de torch de hoy (T = 1: decode,
+    ``_short_conv_dilated_decode_batched``; T > 1: verificacion,
+    ``_short_conv_dilated_spec_batched``). Antes de medir, las dos salidas a 2 ulp
+    (torch en la placa suma la conv en otro orden; la exactitud la dan las otras)."""
+    import types
+
+    from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpPLELayer as P
+
+    rng = np.random.default_rng(10 + T)
+    falso = types.SimpleNamespace(conv_state_len=E.VEN, short_conv_dilation=E.DIL)
+    xb, wb = _azar(rng, (T, D)), _azar(rng, (D, 4), 0.5)
+    eb = _azar(rng, (2, D, CAP))
+    x = _g(xb).view(torch.bfloat16)
+    w = _g(wb).view(torch.bfloat16)
+    est_t = _g(eb).view(torch.bfloat16)
+    est_k = est_t.clone()
+    sidx = torch.tensor([1], dtype=torch.int32, device="cuda")
+    qsl = torch.tensor([0, T], dtype=torch.int32, device="cuda")
+    nacc = torch.tensor([1], dtype=torch.int32, device="cuda")
+    ini = torch.ones(1, dtype=torch.bool, device="cuda")
+    out = torch.empty_like(x)
+    i32 = ctypes.c_int64
+    args = [x, i32(D), out, i32(D), est_k, i32(est_k.stride(0)), i32(est_k.stride(1)),
+            i32(est_k.stride(2)), w, qsl if T > 1 else NULO, sidx, 1,
+            nacc if T > 1 else NULO, NULO, NULO,
+            NULO if T > 1 else ini.view(torch.uint8), 1, D, MAXL]
+
+    def sk59():
+        kernel.lanzar((D // 128, 1), args)
+
+    def hoy():
+        if T == 1:
+            return P._short_conv_dilated_decode_batched(falso, x, est_t, w, sidx, ini)
+        return P._short_conv_dilated_spec_batched(falso, x, est_t, w, sidx, qsl, nacc,
+                                                 MAXL)
+
+    sk59()
+    ref = hoy()
+    torch.cuda.synchronize()
+    a = out.view(torch.int16).cpu().numpy().view(np.uint16)
+    b = ref.contiguous().view(torch.int16).cpu().numpy().view(np.uint16)
+    assert _ulp(a, b) <= 2.0
+    us59 = _us([sk59] * 200)
+    us_hoy = _us([hoy] * 200)
+    print(f"\nsk59 T={T}: {us59:.2f} us por llamada; torch de hoy "
+          f"({'decode' if T == 1 else 'verificacion'}): {us_hoy:.2f} us "
+          f"({us_hoy / us59:.1f} veces)")
