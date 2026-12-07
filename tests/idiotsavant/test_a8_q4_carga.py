@@ -39,10 +39,11 @@ import traceback
 
 import pytest
 import torch
+import candado_gpu  # noqa: E402
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-CK = RAIZ.parent / "datos" / "q4-w4r"
-TOK = RAIZ.parent / "datos" / "q4-tok-oficial"
+CK = candado_gpu.datos() / "q4-w4r"
+TOK = candado_gpu.datos() / "q4-tok-oficial"
 CAPAS = 4
 HS = 2048
 # Peor columna. Las que se juntan llevan la escala int16 de la chica reescalada por

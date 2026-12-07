@@ -23,7 +23,8 @@ import pathlib
 import numpy as np
 
 AQUI = pathlib.Path(__file__).resolve().parent
-DATOS = AQUI.parents[3] / "datos"
+import candado_gpu  # noqa: E402
+DATOS = candado_gpu.datos()
 BASE32 = DATOS / "t" / "capas" / "base32"
 PASO, LARGO = 4, 2048
 TRAMOS = ((0, 64), (64, 512), (512, 1024), (1024, 2048))

@@ -43,7 +43,8 @@ import numpy as np
 import torch
 
 AQUI = pathlib.Path(__file__).resolve().parent
-DATOS = AQUI.parents[3] / "datos"
+import candado_gpu  # noqa: E402
+DATOS = candado_gpu.datos()
 BASE32 = DATOS / "t" / "capas" / "base32"
 SALIDA = DATOS / "t" / "estudio_a8"
 EDICION = DATOS / "q4-ediciones" / "yanauto" / "edit_basis.safetensors"

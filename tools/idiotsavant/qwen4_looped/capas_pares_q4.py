@@ -31,7 +31,8 @@ import sys
 import numpy as np
 
 AQUI = pathlib.Path(__file__).resolve().parent
-DATOS = AQUI.parents[3] / "datos"
+import candado_gpu  # noqa: E402
+DATOS = candado_gpu.datos()
 TRABAJO = DATOS / "t" / "capas"
 NOMBRES = ("base32", "w4_32", "w4_16", "vllm")
 BLOQUE = 256

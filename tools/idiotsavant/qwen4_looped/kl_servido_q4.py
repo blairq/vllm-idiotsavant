@@ -311,7 +311,8 @@ def main() -> None:
     import sys
     import time
 
-    datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
+    import candado_gpu
+    datos = candado_gpu.datos()
     ap = argparse.ArgumentParser(description=main.__doc__.splitlines()[0])
     ap.add_argument("servido", help="datos/t/kl/servido_CONFIG.npz")
     ap.add_argument("--modo", required=True, help="CONFIG de la corrida (columna modo)")

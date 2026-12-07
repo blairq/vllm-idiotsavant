@@ -21,6 +21,7 @@ sys.path.insert(
 )
 
 import llave_a8_q4 as ll  # noqa: E402
+import candado_gpu  # noqa: E402
 
 TIPOS = (["linear_attention"] * 3 + ["full_attention"]) * 10
 CFG = {"text_config": {"layer_types": TIPOS, "num_experts": 256}}
@@ -92,7 +93,7 @@ def test_mal():
 
 
 def test_real_si_esta():
-    cfg = pathlib.Path(__file__).resolve().parents[3] / "datos/q4-w4r368/config.json"
+    cfg = candado_gpu.datos() / "q4-w4r368/config.json"
     if cfg.exists():
         import json
 

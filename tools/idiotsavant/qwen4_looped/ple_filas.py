@@ -30,7 +30,8 @@ import numpy as np
 import torch
 
 RAIZ = Path(__file__).resolve().parents[3]
-DATOS = RAIZ.parent / "datos"
+import candado_gpu  # noqa: E402
+DATOS = candado_gpu.datos()
 PRESUPUESTOS = {
     "64 MB": 64 << 20,
     "256 MB": 256 << 20,

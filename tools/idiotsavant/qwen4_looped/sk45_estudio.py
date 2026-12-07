@@ -33,7 +33,8 @@ import numpy as np
 import torch
 
 AQUI = pathlib.Path(__file__).resolve().parent
-DATOS = AQUI.parents[3] / "datos"
+import candado_gpu  # noqa: E402
+DATOS = candado_gpu.datos()
 CAPTURAS = DATOS / "t" / "estudio_a8"
 SALIDA = DATOS / "t" / "sk45"
 CAPAS = (3, 19, 39)

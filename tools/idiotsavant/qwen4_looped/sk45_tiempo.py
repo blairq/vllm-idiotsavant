@@ -36,7 +36,8 @@ import sys
 import numpy as np
 
 AQUI = pathlib.Path(__file__).resolve().parent
-SALIDA = AQUI.parents[3] / "datos" / "t" / "sk45"
+import candado_gpu  # noqa: E402
+SALIDA = candado_gpu.datos() / "t" / "sk45"
 sys.path.insert(0, str(AQUI))
 
 LANZAMIENTOS = 64

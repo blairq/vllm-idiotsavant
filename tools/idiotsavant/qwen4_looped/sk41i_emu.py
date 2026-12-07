@@ -309,7 +309,8 @@ def _sinteticos(filas, semilla):
     )
 
 
-DATOS = "/home/usuario/proyectos/vllm-IdiotSavant/datos"
+import candado_gpu  # noqa: E402
+DATOS = str(candado_gpu.datos())
 CAPAS_REALES = (4, 12, 20, 36)
 
 

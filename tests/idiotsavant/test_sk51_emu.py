@@ -32,9 +32,10 @@ RAIZ = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
 
 import sk51_emu as emu  # noqa: E402
+import candado_gpu  # noqa: E402
 
 K = emu.Constantes.qwen4()
-EVAL = RAIZ.parent / "datos" / "calib.eval.npy"
+EVAL = candado_gpu.datos() / "calib.eval.npy"
 VOCAB = 248320
 
 

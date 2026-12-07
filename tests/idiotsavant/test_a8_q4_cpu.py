@@ -31,8 +31,9 @@ import torch
 from torch import nn
 
 from vllm.idiotsavant import a8_q4
+import candado_gpu  # noqa: E402
 
-CK = pathlib.Path(__file__).resolve().parents[3] / "datos/q4-w4r/config.json"
+CK = candado_gpu.datos() / "q4-w4r/config.json"
 
 
 def _hex(sg):

@@ -1027,7 +1027,8 @@ def main():
 
     nombre = pathlib.Path(a.trabajo).stem
     raiz = pathlib.Path(__file__).resolve().parents[4]
-    registro = raiz / "datos" / "t" / "ref" / f"avance_{nombre}.log"
+    import candado_gpu
+    registro = candado_gpu.datos() / "t" / "ref" / f"avance_{nombre}.log"
     cuda = str(a.dispositivo).startswith("cuda")
     if a.fondo:
         if cuda:

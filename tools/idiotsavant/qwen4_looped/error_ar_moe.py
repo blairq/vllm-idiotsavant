@@ -23,7 +23,6 @@ Cuentas:
 """
 
 import argparse
-import pathlib
 
 import numpy as np
 import torch
@@ -64,7 +63,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--ref", default="w4_16")
     a = ap.parse_args()
-    raiz = pathlib.Path(__file__).resolve().parents[4] / "datos" / "t" / "capas"
+    import candado_gpu
+    raiz = candado_gpu.datos() / "t" / "capas"
     d = raiz / a.ref
     capas = sorted(d.glob("sub_c*.npz"))
     if len(capas) != 40:

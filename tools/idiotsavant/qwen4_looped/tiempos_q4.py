@@ -45,7 +45,7 @@ from panel_q4 import Panel, al_fondo, bajar, mmss, ultima_linea
 
 AQUI = pathlib.Path(__file__).resolve().parent
 RAIZ = AQUI.parents[2]
-SALIDA = RAIZ.parent / "datos" / "t" / "tiempos"
+SALIDA = candado_gpu.datos() / "t" / "tiempos"
 TOPE = 600
 CAJA = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G",
         "-p", "MemorySwapMax=0"]
@@ -216,7 +216,7 @@ FUENTES = {
     "ple": ([sys.executable, "benchmarks/kernels/benchmark_ple_q4.py", "--gib", "1"],
             leer_ple, 3, None, 600),
     "sk45": ([sys.executable, str(AQUI / "sk45_tiempo.py")], leer_sk45, 20,
-             RAIZ.parent / "datos" / "t" / "sk45" / "tiempo.json", 300),
+             candado_gpu.datos() / "t" / "sk45" / "tiempo.json", 300),
     "a8": (_pytest("test_a8_q4.py::test_tiempos_una_fila"), leer_a8, 7, None, 300),
 }
 

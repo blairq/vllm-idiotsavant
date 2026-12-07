@@ -25,6 +25,7 @@ sys.path.insert(
     str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
 )
 import pruebas_q4 as pq  # noqa: E402
+import candado_gpu  # noqa: E402
 
 D = "vllm:spec_decode_num_drafts"
 A = "vllm:spec_decode_num_accepted_tokens"
@@ -151,7 +152,7 @@ def test_mismo_largo_deja_el_principio_y_la_cola():
         pq.mismo_largo(list(range(5)), 12)
 
 
-TOKENIZER = pathlib.Path(pq.__file__).resolve().parents[4] / "datos/q4-tok-oficial"
+TOKENIZER = candado_gpu.datos() / "q4-tok-oficial"
 
 
 @pytest.mark.skipif(not TOKENIZER.exists(), reason="sin datos/q4-tok-oficial")
@@ -439,7 +440,7 @@ def test_revisar_gemm_juntas(tmp_path, rangos, extra, ok):
 
 
 def test_revisar_gemm_juntas_registro_real():
-    log = pathlib.Path(pq.__file__).resolve().parents[4] / "datos/t/servidor_dflash.log"
+    log = candado_gpu.datos() / "t/servidor_dflash.log"
     texto = log.read_text(errors="replace") if log.exists() else ""
     if "GEMM juntas (VLLM_Q4_GEMM_JUNTAS=1)" not in texto:
         pytest.skip("sin un registro real con --gemm-juntas")

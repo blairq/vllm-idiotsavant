@@ -381,7 +381,7 @@ def main() -> None:
     llaves_q4.agregar(ap)
     a = ap.parse_args()
     llaves_q4.aplicar_candidata(a)
-    datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
+    datos = candado_gpu.datos()
     if a.modo in ("analizar", "kernels"):
         if not a.nombre:
             raise SystemExit(f"{a.modo} pide --nombre")

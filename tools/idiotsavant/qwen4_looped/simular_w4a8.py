@@ -2393,7 +2393,7 @@ def main():
         nombre += "+lm"
     if a.ple_variantes:
         nombre += "+ple"
-    registro = RAIZ / "datos" / "t" / "sim" / f"avance_{nombre}.log"
+    registro = candado_gpu.datos() / "t" / "sim" / f"avance_{nombre}.log"
     if a.fondo:
         if a.dispositivo.startswith("cuda"):
             candado_gpu.antes_del_fondo()

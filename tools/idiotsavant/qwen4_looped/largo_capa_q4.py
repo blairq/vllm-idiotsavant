@@ -131,7 +131,7 @@ def main() -> None:
 
         if a.fondo:
             candado_gpu.antes_del_fondo()
-            panel_q4.al_fondo(sim.RAIZ / "datos" / "t" / "sim"
+            panel_q4.al_fondo(candado_gpu.datos() / "t" / "sim"
                               / "avance_largo_capa.log")
         sim.revisar_codigo(None, a.exigir_limpio)
         candado_gpu.tomar("largo_capa_q4")

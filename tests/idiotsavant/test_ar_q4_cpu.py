@@ -13,9 +13,10 @@ from types import SimpleNamespace
 import pytest
 
 from vllm.idiotsavant import ar_q4
+import candado_gpu  # noqa: E402
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-DATOS = RAIZ.parent / "datos"
+DATOS = candado_gpu.datos()
 
 
 def test_es_mtp():

@@ -1129,7 +1129,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.etapa == "estado":
         return estado(a)
-    registro = sim.RAIZ / "datos" / "t" / "cuantizar" / f"avance_{a.etapa}.log"
+    import candado_gpu
+    registro = candado_gpu.datos() / "t" / "cuantizar" / f"avance_{a.etapa}.log"
     if a.fondo and argv is None:
         if a.etapa == "calibrar" and (a.dispositivo or "").startswith("cuda"):
             import candado_gpu

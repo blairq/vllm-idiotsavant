@@ -19,11 +19,12 @@ import sys
 import numpy as np
 import pytest
 import torch
+import candado_gpu  # noqa: E402
 
 QL = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"
 sys.path.insert(0, str(QL))
 
-DATOS = QL.parents[3] / "datos"
+DATOS = candado_gpu.datos()
 BASE32 = DATOS / "t" / "capas" / "base32"
 TSV = DATOS / "t" / "estudio_hc_int8" / "lecturas.tsv"
 EDICION = DATOS / "q4-ediciones" / "yanauto" / "edit_basis.safetensors"

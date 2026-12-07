@@ -40,9 +40,10 @@ sys.path.insert(0, str(_RAIZ / "tools/idiotsavant/qwen4_looped"))
 import cuant  # noqa: E402
 import sk23bf_emu as emu23  # noqa: E402
 import sk42bf_emu as emu  # noqa: E402
+import candado_gpu  # noqa: E402
 
 HS, GSCALE = 2048, 0.0123
-DATOS = _RAIZ.parent / "datos"
+DATOS = candado_gpu.datos()
 CK = DATOS / "q4-w4r"
 CAP = DATOS / "t/estudio_a8/cap_c03.pt"
 PREF = "model.language_model.layers.3."

@@ -89,6 +89,41 @@ def test_tomado_queda_el_dueno_y_se_suelta(candado):
     assert os.environ[candado_gpu.HEREDADO] == str(os.getpid())
     candado_gpu.soltar()
     assert candado_gpu.quien() is None
+    # al soltarlo no queda el texto del ultimo dueno
+    assert candado.read_text().startswith(f"{candado_gpu.LIBRE} (lo solto el pid ")
+
+
+def test_datos_es_la_misma_desde_el_arbol_y_desde_un_worktree(tmp_path):
+    """La carpeta de datos sale del directorio comun de git: igual desde el fork y
+    desde wt/hc (antes, parents[N] / "datos" daba wt/datos desde un worktree). Si
+    junto al worktree hay otra carpeta datos, son dos candidatos: error."""
+    fork = tmp_path / "proyecto" / "fork"
+    (fork / ".git" / "worktrees" / "hc").mkdir(parents=True)
+    (fork / "tools").mkdir()
+    arbol = tmp_path / "proyecto" / "wt" / "hc"
+    (arbol / "tools").mkdir(parents=True)
+    (arbol / ".git").write_text(f"gitdir: {fork / '.git' / 'worktrees' / 'hc'}\n")
+    datos = tmp_path / "proyecto" / "datos"
+    assert candado_gpu.datos(arbol / "tools" / "x.py") == datos
+    assert candado_gpu.datos(fork / "tools" / "x.py") == datos
+    (tmp_path / "proyecto" / "wt" / "datos").mkdir()
+    with pytest.raises(RuntimeError, match="dos carpetas de datos"):
+        candado_gpu.datos(arbol / "tools" / "x.py")
+    assert candado_gpu.datos(fork / "tools" / "x.py") == datos
+
+
+def test_ninguna_herramienta_arma_datos_desde_su_ruta():
+    """Toda herramienta toma la carpeta de datos de candado_gpu.datos(); armarla con
+    parents[N] o RAIZ / "datos" desde el archivo es lo que en un worktree escribia en
+    wt/datos y tomaba otro candado."""
+    import re
+
+    mal = re.compile(r'(parents\[\d\]|RAIZ(_FORK)?(\.parent)?|\braiz|/home/\S*)'
+                     r'\s*/\s*"datos"|"/home/[^"]*/datos"')
+    hallados = [f"{f.name}:{i}" for f in sorted(HERRAMIENTAS.rglob("*.py"))
+                for i, linea in enumerate(f.read_text().splitlines(), 1)
+                if mal.search(linea)]
+    assert hallados == []
 
 
 def test_la_ruta_es_la_misma_desde_un_worktree(tmp_path, monkeypatch):

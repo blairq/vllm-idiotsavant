@@ -22,7 +22,8 @@ import time
 
 # Lo lee la extension del CLI (`testspane`): un archivo por prueba, con su linea de
 # estado y sus ultimos resultados; el panel muestra una pestana por archivo.
-ESTADOS = pathlib.Path(__file__).resolve().parents[4] / "datos" / "t" / "estado"
+import candado_gpu  # noqa: E402
+ESTADOS = candado_gpu.datos() / "t" / "estado"
 
 
 def unidad_de(registro: pathlib.Path) -> str:

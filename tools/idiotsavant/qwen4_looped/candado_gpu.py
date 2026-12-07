@@ -53,10 +53,35 @@ def proyecto(desde: pathlib.Path | None = None) -> pathlib.Path:
     raise RuntimeError(f"sin arbol de git sobre {desde}: dar la ruta en {VARIABLE}")
 
 
+def _arbol(desde: pathlib.Path) -> pathlib.Path:
+    """La raiz del arbol de git (principal o worktree) que contiene ``desde``."""
+    for d in [desde, *desde.parents]:
+        if (d / ".git").exists():
+            return d
+    raise RuntimeError(f"sin arbol de git sobre {desde}")
+
+
+def datos(desde: pathlib.Path | None = None) -> pathlib.Path:
+    """La carpeta ``datos`` del proyecto, la misma desde el arbol principal y desde
+    cualquier ``wt/*``: la que esta junto al arbol principal (``proyecto()``, por el
+    directorio comun de git). Antes cada herramienta hacia ``parents[N] / "datos"``
+    desde su archivo, que en un worktree daba ``wt/datos``. Si junto al arbol desde
+    donde se corre hay OTRA carpeta ``datos`` (la que daba esa cuenta), hay dos
+    candidatos y se corta: hay que pasar lo que tenga a la verdadera y sacarla."""
+    desde = (desde or pathlib.Path(__file__)).resolve()
+    propia = proyecto(desde) / "datos"
+    vecina = _arbol(desde).parent / "datos"
+    if vecina.resolve() != propia.resolve() and vecina.is_dir():
+        raise RuntimeError(
+            f"dos carpetas de datos: {propia} (la del proyecto) y {vecina} (junto a "
+            f"este worktree): pasar lo de {vecina} a {propia} y sacarla")
+    return propia
+
+
 def ruta() -> pathlib.Path:
     if os.environ.get(VARIABLE):
         return pathlib.Path(os.environ[VARIABLE])
-    return proyecto() / "datos" / "t" / "gpu.lock"
+    return datos() / "t" / "gpu.lock"
 
 
 def _leer(fd: int) -> str:
@@ -90,13 +115,28 @@ def tomar(nombre: str) -> pathlib.Path:
              .encode())
     _tomado = fd
     os.environ[HEREDADO] = str(os.getpid())
+    import atexit
+
+    atexit.register(soltar)
     return r
 
 
+LIBRE = "libre"
+
+
 def soltar() -> None:
+    """Lo suelta y deja escrito ``libre`` (con quien lo solto y cuando) en vez del
+    ultimo dueno."""
     global _tomado
     if _tomado is None:
         return
+    try:
+        os.ftruncate(_tomado, 0)
+        os.lseek(_tomado, 0, os.SEEK_SET)
+        os.write(_tomado, f"{LIBRE} (lo solto el pid {os.getpid()} el "
+                 f"{time.strftime('%F %T')})\n".encode())
+    except OSError:
+        pass
     os.close(_tomado)
     _tomado = None
     os.environ.pop(HEREDADO, None)

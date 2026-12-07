@@ -142,7 +142,8 @@ def aplicar_candidata(a: argparse.Namespace,
     for sufijo in CANDIDATA["llaves"]:
         ll = next(x for x in LLAVES if x.sufijo == sufijo)
         setattr(a, destino(ll), True)
-    datos = datos or RAIZ_FORK.parent / "datos"
+    import candado_gpu
+    datos = datos or candado_gpu.datos()
     propio = datos / CANDIDATA["modelo"]
     if getattr(a, "modelo", None) and pathlib.Path(a.modelo).resolve() != propio:
         raise SystemExit(f"--candidata sirve {propio}: no va con --modelo {a.modelo}")

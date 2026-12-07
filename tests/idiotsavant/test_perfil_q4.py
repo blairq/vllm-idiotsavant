@@ -30,8 +30,9 @@ RAIZ = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
 import llaves_q4  # noqa: E402
 import perfil_analisis_q4 as an  # noqa: E402
+import candado_gpu  # noqa: E402
 
-PERFIL = RAIZ.parent / "datos" / "t" / "perfil"
+PERFIL = candado_gpu.datos() / "t" / "perfil"
 MARLIN_W4 = ("void marlin::Marlin<1125899906909960l, 1125899907892224l, "
              "1125899906909960l, 1125899906909960l, 128, 1, 4, 8, true, 4, 8, false>"
              "(int4 const*)")
@@ -201,7 +202,7 @@ def test_analizar_traza_real(tmp_path):
     trazas = sorted((PERFIL / "trazas_base").glob("corto__*rank0*.json.gz"))
     if not trazas:
         pytest.skip("sin la traza del perfil base del 06-12")
-    cfg = json.loads((RAIZ.parent / "datos/q4-w4/config.json").read_text())
+    cfg = json.loads((candado_gpu.datos() / "q4-w4/config.json").read_text())
     r = an.analizar_traza(trazas[0], cfg)
     d = r["fases"]["decode"]
     assert d["pasos"] == 62 and d["pasos_con_40_capas"] == 62

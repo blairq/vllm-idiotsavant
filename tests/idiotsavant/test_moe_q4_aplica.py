@@ -14,6 +14,7 @@ del fork; el tronco sigue con el nuestro.
 import types
 
 import pytest
+import candado_gpu  # noqa: E402
 
 
 def _ct(num_bits=4, ignore=("re:.*mtp.*",)):
@@ -104,7 +105,7 @@ def test_motivo_del_mtp():
 # ------------------------------------------------- fila "llave MoE" de pruebas_q4
 
 RAIZ = __import__("pathlib").Path(__file__).resolve().parents[2]
-DATOS = RAIZ.parent / "datos"
+DATOS = candado_gpu.datos()
 SK = (
     "(Worker_TP0 pid=1) INFO [moe_q4.py:197] [PLAN 4.2] MoE por SK-43bf con el "
     "compartido como experto 256 (VLLM_Q4_ROUTER_SK=1)"

@@ -22,6 +22,7 @@ import pathlib
 
 import pytest
 import torch
+import candado_gpu  # noqa: E402
 
 pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
 
@@ -35,7 +36,7 @@ referencia = base.referencia
 sim = base.herramienta("simular_w4a8")
 cuant = sim.cuant
 
-MODELO = _AQUI.parents[2] / "datos" / "q4-base"
+MODELO = candado_gpu.datos() / "q4-base"
 pytestmark = pytest.mark.skipif(
     not (MODELO / "config.json").exists(), reason=f"faltan los pesos en {MODELO}"
 )

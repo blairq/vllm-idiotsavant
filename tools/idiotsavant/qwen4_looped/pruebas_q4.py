@@ -1503,7 +1503,7 @@ def main() -> None:
     if a.kl_decode and not a.kl:
         ap.error("--kl-decode va con --kl")
 
-    datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
+    datos = candado_gpu.datos()
     (datos / "t").mkdir(exist_ok=True)
     # Los registros llevan la configuracion entera (modo, llaves y tap): dos corridas
     # de la tanda con el mismo modo no se pisan.

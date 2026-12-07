@@ -36,10 +36,11 @@ import sys
 import numpy as np
 import pytest
 import torch
+import candado_gpu  # noqa: E402
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 FUENTE = RAIZ / "vllm/idiotsavant/kernels/cuda/sk45_qsa_decode.cu"
-CAPTURA = RAIZ.parent / "datos/t/estudio_a8/cap_c19.pt"
+CAPTURA = candado_gpu.datos() / "t/estudio_a8/cap_c19.pt"
 SHARED = 73744
 CENTINELA = 0x5A5A
 
