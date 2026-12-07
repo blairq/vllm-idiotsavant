@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen4Exp model."""
 
+import os
 from collections.abc import Iterable
 from itertools import islice
 
@@ -12,6 +13,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.idiotsavant import opciones as _g179  # [PN179: taps del borrador]
+from vllm.idiotsavant import volcado_capas_q4 as _volcado  # [Q4 volcado]
 from vllm.model_executor.layers.fused_moe.utils import (
     is_model_fused_shared_expert_compatible,
 )
@@ -335,6 +337,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             hc_config,
             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
         )
+        _volcado.preparar(self)  # [Q4 volcado]
 
     def forward(
         self,
@@ -362,12 +365,14 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 raise RuntimeError("PLE inputs were not prepared")
             if tap is not None:  # [PN179: el residuo de antes de sumarle el PLE]
                 tap.append(hidden_states)
-            hidden_states = hidden_states + self.ple(
+            ple_out = self.ple(
                 hidden_states,
                 input_ids,
                 query_start_loc,
                 ngram_context,
             )
+            _volcado.marcar(self, self.layer_idx, "ple", ple_out)
+            hidden_states = hidden_states + ple_out
 
         # Fuse a pending combine with this HC module's mix when possible.
         if prev_block_output is not None and prev_injection is not None:
@@ -380,6 +385,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             if not tap:
                 tap.append(hidden_states)
             tap.append(block_input)
+        _volcado.marcar(self, self.layer_idx, "lect_att", block_input)
 
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
@@ -394,14 +400,18 @@ class Qwen4ExpDecoderLayer(nn.Module):
             from vllm.idiotsavant import placas_q4
 
             attn_out = placas_q4.suma_att(attn_out)
+        _volcado.marcar(self, self.layer_idx, "att", attn_out)
 
         mlp_hc = self.mlp_hyper_connection
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
+        _volcado.marcar(self, self.layer_idx, "lect_moe", block_input)
         mlp_out = self.mlp(block_input)
         if self.q4_ar_moe:
+            _volcado.marcar(self, self.layer_idx, "moe_pre", mlp_out)
             mlp_out = torch.ops.vllm.idiotsavant_q4_ar_moe(mlp_out)
+        _volcado.marcar(self, self.layer_idx, "moe", mlp_out)
         return hidden_states, mlp_out, injection
 
 
@@ -473,20 +483,14 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
         self.config = config
-        from vllm import envs as _envs
-
-        # [Q4 volcado] diagnostico (VLLM_Q4_VOLCADO_CAPAS): el op lo muta y no se cae
-        self._q4_volcado = bool(_envs.VLLM_Q4_VOLCADO_CAPAS)
-        if self._q4_volcado:
-            # registra el op
-            from vllm.idiotsavant import volcado_capas_q4  # noqa: F401
-
+        # [Q4 volcado] diagnostico (VLLM_Q4_VOLCADO_CAPAS, volcado_capas_q4.py)
+        if _volcado.ACTIVO:
             from vllm.logger import init_logger
 
-            self.register_buffer("q4_testigo", torch.zeros(1), persistent=False)
+            _volcado.preparar(self)
             init_logger(__name__).info(
-                "[Q4 volcado] por capa, ultimo token de cada prefill, en %s",
-                _envs.VLLM_Q4_VOLCADO_CAPAS)
+                "[Q4 volcado] por capa y etapa, cada prefill, en %s",
+                os.environ.get("VLLM_Q4_VOLCADO_CAPAS"))
         self.num_redundant_experts = (
             vllm_config.parallel_config.eplb_config.num_redundant_experts
         )
@@ -655,10 +659,8 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
             )
             if tap is not None:  # [PN179]
                 aux_hidden_states.append(self._tap_hc(tap[0], tap[1], bloque))
-            if self._q4_volcado:
-                torch.ops.vllm.q4_volcado_capa(hidden_states, block_output,
-                                               query_start_loc, layer_idx,
-                                               self.q4_testigo)
+            _volcado.marcar(self, layer_idx, "salida_h", hidden_states)
+            _volcado.marcar(self, layer_idx, "salida_b", block_output)
             bloque = block_output  # [PN179]
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
@@ -695,9 +697,6 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
 
         # The final mixer consumes the last pending combine and returns both
         # the sampled single stream and the materialized multi-stream state.
-        if self._q4_volcado:
-            torch.ops.vllm.q4_volcado_capa(hidden_states, block_output,
-                                           query_start_loc, -1, self.q4_testigo)
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None
         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
@@ -920,13 +919,18 @@ class Qwen4ExpForCausalLM(
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
         # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
-        return self.model(
+        if _volcado.ACTIVO:  # [Q4 volcado] fuera del tronco compilado
+            _volcado.abrir(kwargs.get("query_start_loc"), positions.shape[-1])
+        salida = self.model(
             input_ids,
             positions,
             intermediate_tensors,
             inputs_embeds,
             **kwargs,
         )
+        if _volcado.ACTIVO:
+            _volcado.cerrar()
+        return salida
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1255,6 +1259,8 @@ class Qwen4ExpForConditionalGeneration(
         else:
             deepstack_input_embeds = None
 
+        if _volcado.ACTIVO:  # [Q4 volcado] fuera del tronco compilado
+            _volcado.abrir(kwargs.get("query_start_loc"), positions.shape[-1])
         hidden_states = self.language_model.model(
             input_ids=input_ids,
             positions=positions,
@@ -1264,6 +1270,8 @@ class Qwen4ExpForConditionalGeneration(
             ngram_context=kwargs.get("ngram_context"),
             deepstack_input_embeds=deepstack_input_embeds,
         )
+        if _volcado.ACTIVO:
+            _volcado.cerrar()
         if inputs_embeds is not None and get_pp_group().is_first_rank:
             self._clear_deepstack_input_embeds(inputs_embeds.size(0))
         return hidden_states

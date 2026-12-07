@@ -11,6 +11,7 @@ from torch import nn
 
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.idiotsavant import volcado_capas_q4 as _volcado
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -351,7 +352,7 @@ class QSAIndexer(nn.Module):
             return out
 
         # Score compressed keys, select blocks, then expand them to token indices.
-        return qsa_select_paged_tokens(
+        elegidos = qsa_select_paged_tokens(
             q,
             compressed_key_cache,
             compressed_metadata.block_table,
@@ -362,6 +363,9 @@ class QSAIndexer(nn.Module):
             self.compress_ratio,
             out,
         )
+        if _volcado.ACTIVO:  # [Q4 volcado] corre dentro del op opaco de QSA
+            _volcado.registrar(self.layer_id, "qsa_ids", elegidos)
+        return elegidos
 
 
 __all__ = ["QSAIndexer", "apply_qsa_rope"]

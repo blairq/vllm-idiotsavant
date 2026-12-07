@@ -603,6 +603,11 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
         ids, pesos, orden, eids, npp = moe_q4.router_sk(xr, wr, LB_INT8)
     else:
         ids, pesos, orden, eids, npp = moe_q4.router_fork(xr, wr, bloque)
+    from vllm.idiotsavant import volcado_capas_q4 as _volcado
+
+    if _volcado.ACTIVO:  # [Q4 volcado] dentro del op opaco del MoE
+        _volcado.registrar(_volcado.capa_moe(), "router_ids", ids)
+        _volcado.registrar(_volcado.capa_moe(), "router_pesos", pesos)
     m = marlin
     w1, w2 = m["w1"], m["w2"]
     N = marlin_moe_intermediate_size(w1, w2)
@@ -669,6 +674,9 @@ def moe_cuda(x: torch.Tensor, capa: str, sumar: bool = True) -> torch.Tensor:
     from vllm.idiotsavant import moe_q4
 
     blk = moe_q4._capas[capa]
+    from vllm.idiotsavant import volcado_capas_q4 as _volcado
+
+    _volcado.fijar_capa_moe(capa)
     if blk._q4 is None:
         blk._q4 = moe_q4._Preparado(blk)
     re_ = blk.experts.routed_experts

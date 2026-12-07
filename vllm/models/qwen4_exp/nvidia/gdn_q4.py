@@ -10,11 +10,18 @@ traza el 27B y su contenido entra en la huella de la compilacion (DECISIONES fil
 
 from __future__ import annotations
 
+from vllm.idiotsavant import volcado_capas_q4 as _volcado
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
 
 
 class Qwen4GDN(QwenGatedDeltaNetAttention):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # [Q4 volcado] la etapa att_ent la marca gdn_juntas.py
+        self._q4_capa = _volcado.capa_de(kwargs.get("prefix", ""))
+        _volcado.preparar(self)
+
     def _can_use_fused_gdn_mtp_decode(self, attn_metadata) -> bool:
         return False

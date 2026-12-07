@@ -199,9 +199,10 @@ LLAVES = (
           "autotune de Triton toma su primera config valida, sin medir)",
           "llave_determinismo_q4.revisar_triton_fijo", ("log", "panel")),
     Llave("--volcado-capas", "VLLM_Q4_VOLCADO_CAPAS", "volcado_capas",
-          "servir con VLLM_Q4_VOLCADO_CAPAS=DIR (diagnostico: el estado del ultimo "
-          "token de cada prefill por capa; la fila volcado compara las pasadas de "
-          "prosa; DIR = datos/t/adj/SELLO_volcado)",
+          "servir con VLLM_Q4_VOLCADO_CAPAS=DIR (diagnostico: por capa y etapa de "
+          "cada prefill, el ultimo token y una huella de todas las filas; la fila "
+          "volcado dice donde se separan las pasadas de prosa; DIR = "
+          "datos/t/adj/SELLO_volcado)",
           "llave_determinismo_q4.revisar_volcado", ("log", "panel"),
           modos=("base",)),
 )

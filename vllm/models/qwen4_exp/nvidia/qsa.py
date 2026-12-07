@@ -13,6 +13,7 @@ from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
+from vllm.idiotsavant import volcado_capas_q4 as _volcado
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
@@ -246,6 +247,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        self._q4_capa = int(layer_id)  # [Q4 volcado]
+        _volcado.preparar(self)
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
             max_position=config.max_position_embeddings,
@@ -438,6 +441,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 encoded_layer_name,
             )
         flat_output = attn_output.view(num_tokens, -1)
+        _volcado.marcar(self, self._q4_capa, "att_ent", flat_output)
         if self._q4_sig:  # [Q4 SIG] compuerta + H2048 + int8 en un lanzamiento
             from vllm.idiotsavant import sig_q4
 

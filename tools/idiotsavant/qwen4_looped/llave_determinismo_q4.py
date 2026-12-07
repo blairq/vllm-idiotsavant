@@ -56,8 +56,12 @@ def revisar_triton_fijo(log: pathlib.Path, panel) -> None:
 
 
 # ───────────── VLLM_Q4_VOLCADO_CAPAS ─────────────
-_VOLCADO = re.compile(r"Worker_TP(\d+).*?\[Q4 volcado\] por capa, ultimo token de "
-                      r"cada prefill, en (\S+)")
+_VOLCADO = re.compile(r"Worker_TP(\d+).*?\[Q4 volcado\] por capa y etapa, cada "
+                      r"prefill, en (\S+)")
+# el orden en que corren las etapas dentro de una capa (volcado_capas_q4.ETAPAS)
+ETAPAS = ("ple", "lect_att", "qsa_ids", "att_ent", "att", "lect_moe", "router_ids",
+          "router_pesos", "moe_pre", "moe", "salida_h", "salida_b")
+ENTERAS = ("qsa_ids", "router_ids")
 
 
 def revisar_texto_volcado(texto: str) -> tuple[bool, str]:
@@ -75,43 +79,100 @@ def revisar_volcado(log: pathlib.Path, panel) -> None:
         raise SystemExit(f"VLLM_Q4_VOLCADO_CAPAS no llego a los dos rangos: ver {log}")
 
 
-def comparar_volcados(carpeta: pathlib.Path, t: int, panel, n: int = 3) -> list[str]:
-    """Despues de la bateria: los ultimos ``n`` volcados de prefill con ``t`` filas
-    de cada rango (el pedido de prosa medido y sus dos repeticiones), cada uno contra
-    el primero: en que capa se separa el estado del ultimo token. Una fila por
-    rango; devuelve las filas."""
+def _orden(clave: tuple[int, str]) -> tuple[int, int]:
+    capa, etapa = clave
+    return capa, ETAPAS.index(etapa) if etapa in ETAPAS else len(ETAPAS)
+
+
+def leer_volcado(ruta: pathlib.Path) -> dict:
+    """{(capa, etapa): {"fila", "suma", "norma"}} de un archivo de volcado."""
     import numpy as np
 
-    filas = []
+    salida: dict = {}
+    with np.load(ruta) as z:
+        for k in z.files:
+            if k == "T":
+                continue
+            capa, etapa, campo = k.split("|")
+            salida.setdefault((int(capa), etapa), {})[campo] = z[k]
+    return salida
+
+
+def diferencias(a: dict, b: dict) -> list[dict]:
+    """Las etapas que difieren entre dos volcados, en el orden en que corren: capa,
+    etapa, si es de enteros, |max| en la fila del ultimo token (o cuantos enteros
+    cambian), la primera posicion cuya huella difiere y cuantas posiciones."""
+    import numpy as np
+
+    salida = []
+    for clave in sorted(set(a) & set(b), key=_orden):
+        x, y = a[clave], b[clave]
+        filas = np.flatnonzero((x["suma"] != y["suma"]) | (x["norma"] != y["norma"]))
+        ultima = not np.array_equal(x["fila"], y["fila"])
+        if not ultima and not filas.size:
+            continue
+        entera = clave[1] in ENTERAS
+        if entera:
+            mag = float(np.count_nonzero(x["fila"] != y["fila"]))
+        else:
+            mag = float(np.max(np.abs(x["fila"].astype(np.float64)
+                                      - y["fila"].astype(np.float64))))
+        salida.append({"capa": clave[0], "etapa": clave[1], "entera": entera,
+                       "ultima": ultima, "mag": mag,
+                       "pos": int(filas[0]) if filas.size else None,
+                       "n_pos": int(filas.size), "T": int(x["suma"].shape[0])})
+    return salida
+
+
+def describir(d: dict | None) -> str:
+    if d is None:
+        return "sin diferencia"
+    ult = ((f"{int(d['mag'])} ids distintos" if d["entera"] else f"{d['mag']:.3g}")
+           if d["ultima"] else "igual")
+    pos = "-" if d["pos"] is None else f"{d['pos']}/{d['T']} ({d['n_pos']} pos)"
+    return (f"capa {d['capa']} {d['etapa']}{' (ids)' if d['entera'] else ''}: "
+            f"ultimo token {ult}, nace en pos {pos}")
+
+
+def comparar_volcados(carpeta: pathlib.Path, t: int, panel, n: int = 3,
+                      adjunto=None) -> list[str]:
+    """Despues de la bateria: los ultimos ``n`` volcados de prefill con ``t`` filas
+    de cada rango (el pedido de prosa medido y sus dos repeticiones), cada uno contra
+    el primero. Una fila por rango y comparacion con la primera etapa que difiere
+    (capa, etapa, si son ids, magnitud en el ultimo token y la posicion donde nace) y
+    una fila de resumen con el rango donde aparece antes. ``adjunto(sufijo, texto)``
+    guarda las primeras 40 diferencias de cada comparacion."""
+    filas, primeras, detalle = [], [], []
     for r in range(TP):
         rutas = sorted(carpeta.glob(f"r{r}_*_T{t}.npz"))[-n:]
         if len(rutas) < 2:
             fila = (f"volcado      MAL r{r}: {len(rutas)} prefills de {t} filas en "
                     f"{carpeta}")
-        else:
-            datos = []
-            for ruta in rutas:
-                with np.load(ruta) as z:
-                    datos.append({k: z[k] for k in z.files})
-            partes = []
-            for i, d in enumerate(datos[1:], 1):
-                capa, dif, cual = _primera_distinta(datos[0], d)
-                partes.append(f"{i} vs 0: " + ("iguales" if capa is None else
-                                               f"capa {capa} ({cual}, {dif:.3g})"))
-            igual = all(p.endswith("iguales") for p in partes)
-            fila = (f"volcado      {'ok ' if igual else 'MAL'} r{r} {len(rutas)} "
-                    f"prefills de {t}: " + "; ".join(partes))
+            panel.anotar(fila)
+            filas.append(fila)
+            continue
+        datos = [leer_volcado(ruta) for ruta in rutas]
+        for i, d in enumerate(datos[1:], 1):
+            difs = diferencias(datos[0], d)
+            primera = difs[0] if difs else None
+            if primera is not None:
+                primeras.append((_orden((primera["capa"], primera["etapa"])), r, i,
+                                 primera))
+            detalle.append(f"r{r} {i} vs 0 ({rutas[0].name} / {rutas[i].name}), "
+                           f"{len(datos[0])} etapas, {len(difs)} distintas:")
+            detalle += ["  " + describir(x) for x in difs[:40]]
+            fila = (f"volcado      {'ok ' if primera is None else 'MAL'} r{r} {i}v0: "
+                    + describir(primera))
+            panel.anotar(fila)
+            filas.append(fila)
+    if primeras:
+        _, r, i, p = min(primeras, key=lambda x: x[0])
+        fila = (f"volcado      primera: r{r} {i}v0 capa {p['capa']} {p['etapa']}"
+                f"{' (ids)' if p['entera'] else ''}")
         panel.anotar(fila)
         filas.append(fila)
+    if adjunto is not None and detalle:
+        ruta = adjunto("volcado", "\n".join(detalle) + "\n")
+        if ruta is not None:
+            panel.anotar(f"volcado      detalle en {ruta.name}")
     return filas
-
-
-def _primera_distinta(a: dict, b: dict) -> tuple[int | None, float, str]:
-    import numpy as np
-
-    for i, c in enumerate(a["capas"]):
-        for nombre in ("h", "b"):
-            x, y = a[nombre][i], b[nombre][i]
-            if not np.array_equal(x, y):
-                return int(c), float(np.max(np.abs(x - y))), nombre
-    return None, 0.0, "-"

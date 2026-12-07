@@ -20,6 +20,7 @@ from vllm.idiotsavant import gdn_salida as _g163
 from vllm.idiotsavant import gdn_sk70_q4  # noqa: F401  registra qwen4_gdn_decode
 from vllm.idiotsavant import gdn_vistas as _g164
 from vllm.idiotsavant import norma_q8 as _g156
+from vllm.idiotsavant import volcado_capas_q4 as _volcado
 from vllm.utils.torch_utils import _encode_layer_name
 
 from .gdn_q4 import Qwen4GDN
@@ -83,6 +84,7 @@ class Qwen4GDNJuntas(Qwen4GDN):
                 core_attn_out,
                 layer_name=_encode_layer_name(self.prefix),
             )
+            _volcado.marcar(self, self._q4_capa, "att_ent", core_attn_out)
             output, _ = self.out_proj(core_attn_out.flatten(-2))
             return output
 
@@ -126,5 +128,6 @@ class Qwen4GDNJuntas(Qwen4GDN):
             layer_name=_encode_layer_name(self.prefix),
         )
 
-        # Part 3: Output Projection
+        # Part 3: Output Projection (att_ent: la salida del nucleo antes de la norma)
+        _volcado.marcar(self, self._q4_capa, "att_ent", core_attn_out)
         return self._output_projection(core_attn_out, z)

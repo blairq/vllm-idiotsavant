@@ -1,36 +1,57 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Volcado por capa del estado del ULTIMO token de cada prefill
-(``VLLM_Q4_VOLCADO_CAPAS=DIR``), diagnostico de la fila 17 del TODO: el mismo pedido
-en el mismo arranque da otro prefill; comparando los volcados de dos pasadas se ve en
-que capa se separan.
+"""Volcado por capa y por etapa de cada prefill (``VLLM_Q4_VOLCADO_CAPAS=DIR``),
+diagnostico de la fila 17 del TODO: el mismo pedido en el mismo arranque da otro
+prefill; comparando los volcados de dos pasadas se ve en que capa, en que etapa y en
+que posicion se separan.
 
-``Qwen4ExpModel.forward`` llama al op ``vllm::q4_volcado_capa`` despues de cada capa
-del tronco (``capa`` = indice) y una vez mas al final (``capa`` = -1). El op es opaco
-para torch.compile (muta ``testigo``, asi no se elimina) y su cuerpo corre en Python en
-cada forward que no es la reproduccion de un grafo CUDA: el prefill largo. Con una sola
-fila (decode) no hace nada.
+Etapas, en el orden en que corren dentro de la capa ``capa``:
 
-Por forward con T > 1 filas reales (``query_start_loc[-1]``) guarda, de la fila T - 1:
-``h`` [capas, ancho] el estado de varias corrientes de la HC que sale de cada capa y
-``b`` [capas, 2048] la salida del bloque pendiente (ceros si no hay), en fp32; al final
-escribe ``DIR/r{rango}_{n:05d}_T{T}.npz``. Tope ``TOPE`` archivos por rango y despues
-corta con error, no sigue callado.
+    ple          lo que el PLE le suma al estado (capas con PLE)
+    lect_att     la lectura HC de la atencion (entrada de GDN o QSA)
+    qsa_ids      los indices de tokens que eligio el indexador QSA (enteros)
+    att_ent      la entrada de o_proj / out_proj: la atencion de ESTA placa, antes de
+                 la suma entre placas
+    att          la salida de la atencion despues de la suma entre placas
+    lect_moe     la lectura HC del MoE
+    router_ids   los expertos elegidos (enteros) y router_pesos sus pesos
+    moe_pre      la salida del MoE de esta placa, antes de la suma entre placas
+    moe          la salida del MoE despues de la suma
+    salida_h     el estado de varias corrientes que deja la capa
+    salida_b     el bloque pendiente que deja la capa
 
-Apagada (variable vacia) el forward no llama al op y la traza no cambia.
+Por etapa se guarda la fila del ULTIMO token real (fp32, o int64 para los enteros) y
+una huella de TODAS las filas reales (suma y norma por fila; para enteros, suma y suma
+de cuadrados): si la diferencia nace en otra posicion y llega al ultimo token por la
+atencion, la huella dice en que posicion nace.
+
+Como corre: el forward eager del modelo (``Qwen4ExpForCausalLM.forward`` y el de la
+clase envuelta) llama a ``abrir(query_start_loc)`` antes del tronco compilado y a
+``cerrar()`` despues. Las etapas del tronco compilado pasan por el op opaco
+``vllm::q4_volcado`` (muta un testigo, asi torch.compile no lo saca); las que viven
+dentro de ops opacos (router, QSA) llaman a ``registrar`` directo. Nada sincroniza
+durante una captura de grafo CUDA ni con una sola fila (decode): ahi no se hace nada.
+``cerrar`` escribe ``DIR/r{rango}_{n:05d}_T{T}.npz``; tope ``TOPE`` archivos por rango
+y despues error, no sigue callado.
+
+Apagada (variable vacia) no se registra el op, no se crean testigos y la traza no
+cambia.
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
+import re
 
 import numpy as np
 import torch
 
-from vllm.utils.torch_utils import direct_register_custom_op
-
+ACTIVO = bool(os.environ.get("VLLM_Q4_VOLCADO_CAPAS", ""))
 TOPE = 400
-_filas: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-_n = [0]
+ETAPAS = ("ple", "lect_att", "qsa_ids", "att_ent", "att", "lect_moe", "router_ids",
+          "router_pesos", "moe_pre", "moe", "salida_h", "salida_b")
+_estado: dict = {"T": None, "n": 0, "destino": ""}
+_reg: dict[tuple[int, str], dict[str, np.ndarray]] = {}
 
 
 def _rango() -> int:
@@ -42,55 +63,104 @@ def _rango() -> int:
         return 0
 
 
-def _reales(h: torch.Tensor, qsl: torch.Tensor | None) -> int:
-    return int(qsl[-1].item()) if qsl is not None and qsl.numel() else h.shape[0]
+def _capturando() -> bool:
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
-def volcar(h: torch.Tensor, b: torch.Tensor | None, qsl: torch.Tensor | None,
-           capa: int, testigo: torch.Tensor, destino: str) -> pathlib.Path | None:
-    """El cuerpo del op, sin el registro (las pruebas lo llaman directo)."""
-    t = _reales(h, qsl)
-    if t <= 1:
+def capa_de(prefijo: str) -> int:
+    m = re.search(r"layers\.(\d+)\.", prefijo + ".")
+    return int(m.group(1)) if m else -1
+
+
+def fijar_capa_moe(prefijo: str) -> None:
+    """``moe_cuda`` (dentro del op opaco) dice de que capa es el router que sigue."""
+    _estado["capa_moe"] = capa_de(prefijo)
+
+
+def capa_moe() -> int:
+    return _estado.get("capa_moe", -1)
+
+
+def abrir(qsl: torch.Tensor | None, filas: int, destino: str | None = None) -> None:
+    """Antes del tronco: T = filas reales del paso, o nada (captura, decode)."""
+    _reg.clear()
+    _estado["T"] = None
+    _estado["destino"] = destino or os.environ.get("VLLM_Q4_VOLCADO_CAPAS", "")
+    if _capturando():
+        return
+    t = int(qsl[-1].item()) if qsl is not None and qsl.numel() else filas
+    _estado["T"] = t if t > 1 else None
+
+
+def registrar(capa: int, etapa: str, x: torch.Tensor) -> None:
+    t = _estado["T"]
+    if t is None or _capturando() or x.shape[0] == 0:
+        return
+    t = min(t, x.shape[0])
+    xs = x[:t].reshape(t, -1)
+    if xs.dtype.is_floating_point:
+        f = xs.float()
+        _reg[(capa, etapa)] = {"fila": f[t - 1].cpu().numpy(),
+                               "suma": f.sum(1).cpu().numpy(),
+                               "norma": f.norm(dim=1).cpu().numpy()}
+    else:
+        e = xs.long()
+        _reg[(capa, etapa)] = {"fila": e[t - 1].cpu().numpy(),
+                               "suma": e.sum(1).cpu().numpy(),
+                               "norma": (e * e).sum(1).cpu().numpy()}
+
+
+def cerrar() -> pathlib.Path | None:
+    """Despues del tronco: escribe lo registrado en este paso."""
+    t = _estado["T"]
+    _estado["T"] = None
+    if t is None or not _reg:
+        _reg.clear()
         return None
-    if capa >= 0:
-        # sin bloque pendiente: vacio, se rellena con ceros al ancho de los otros
-        fila_b = (np.zeros(0, np.float32) if b is None
-                  else b[t - 1].float().cpu().numpy())
-        _filas[capa] = (h[t - 1].float().cpu().numpy(), fila_b)
-        return None
-    if not _filas:
-        return None
-    if _n[0] >= TOPE:
+    if _estado["n"] >= TOPE:
         raise RuntimeError(f"VLLM_Q4_VOLCADO_CAPAS: mas de {TOPE} prefills volcados")
-    capas = sorted(_filas)
-    carpeta = pathlib.Path(destino)
+    carpeta = pathlib.Path(_estado["destino"])
     carpeta.mkdir(parents=True, exist_ok=True)
-    ruta = carpeta / f"r{_rango()}_{_n[0]:05d}_T{t}.npz"
-    anchos = {_filas[c][1].shape[0] for c in capas}
-    ancho_b = max(anchos)
-    np.savez(ruta, capas=np.array(capas, np.int32), T=np.int64(t),
-             h=np.stack([_filas[c][0] for c in capas]),
-             b=np.stack([np.pad(_filas[c][1], (0, ancho_b - _filas[c][1].shape[0]))
-                         for c in capas]))
-    _filas.clear()
-    _n[0] += 1
+    ruta = carpeta / f"r{_rango()}_{_estado['n']:05d}_T{t}.npz"
+    datos = {f"{c}|{e}|{k}": v for (c, e), d in _reg.items() for k, v in d.items()}
+    np.savez(ruta, T=np.int64(t), **datos)
+    _reg.clear()
+    _estado["n"] += 1
     return ruta
 
 
-def _op(h: torch.Tensor, b: torch.Tensor | None, qsl: torch.Tensor | None, capa: int,
-        testigo: torch.Tensor) -> None:
-    from vllm import envs
+def preparar(modulo: torch.nn.Module) -> None:
+    """El testigo que el op muta (uno por modulo que llama al op) y el op."""
+    if not ACTIVO:
+        return
+    _registrar_op()
+    if not hasattr(modulo, "q4_testigo"):
+        modulo.register_buffer("q4_testigo", torch.zeros(1), persistent=False)
 
-    volcar(h, b, qsl, capa, testigo, envs.VLLM_Q4_VOLCADO_CAPAS)
+
+def _op(x: torch.Tensor, capa: int, etapa: str, testigo: torch.Tensor) -> None:
+    registrar(capa, etapa, x)
 
 
-def _op_fake(h, b, qsl, capa, testigo) -> None:
+def _op_fake(x, capa, etapa, testigo) -> None:
     return None
 
 
-direct_register_custom_op(
-    op_name="q4_volcado_capa",
-    op_func=_op,
-    mutates_args=["testigo"],
-    fake_impl=_op_fake,
-)
+def _registrar_op() -> None:
+    if _estado.get("op"):
+        return
+    from vllm.utils.torch_utils import direct_register_custom_op
+
+    direct_register_custom_op(
+        op_name="q4_volcado",
+        op_func=_op,
+        mutates_args=["testigo"],
+        fake_impl=_op_fake,
+    )
+    _estado["op"] = True
+
+
+def marcar(modulo: torch.nn.Module, capa: int, etapa: str, x) -> None:
+    """Desde el codigo compilado: una etapa por el op opaco (apagada, nada)."""
+    if ACTIVO and x is not None:
+        torch.ops.vllm.q4_volcado(x, capa, etapa, modulo.q4_testigo)

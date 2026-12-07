@@ -105,55 +105,125 @@ def test_llaves_registradas_y_fuera_de_la_candidata():
 
 
 # ───────────── volcado por capa (VLLM_Q4_VOLCADO_CAPAS) ─────────────
-def _prefill(vc, dest, t, semilla, capas=3, tocar=None):
-    """Un prefill de ``t`` filas: ``capas`` llamadas y el cierre; ``tocar`` = capa
-    desde la que el estado cambia."""
+@pytest.fixture
+def vc(monkeypatch, tmp_path):
+    from vllm.idiotsavant import volcado_capas_q4 as m
+
+    monkeypatch.setattr(m, "_estado", {"T": None, "n": 0, "destino": ""})
+    monkeypatch.setattr(m, "_reg", {})
+    monkeypatch.setenv("VLLM_Q4_VOLCADO_CAPAS", str(tmp_path))
+    return m
+
+
+def _paso(vc, t, semilla, tocar=None, filas_relleno=2):
+    """Un paso de ``t`` filas con dos capas y tres etapas; ``tocar`` = (capa, etapa,
+    fila) donde se suma 0,5."""
     g = torch.Generator().manual_seed(semilla)
-    h = torch.randn(t + 2, 8, generator=g).bfloat16()  # 2 filas de relleno
-    qsl = torch.tensor([0, t])
-    testigo = torch.zeros(1)
-    for c in range(capas):
-        hc = h.clone()
-        if tocar is not None and c >= tocar:
-            hc[t - 1, 0] += 0.5
-        vc.volcar(hc, None if c == 0 else hc[:, :4], qsl, c, testigo, str(dest))
-    return vc.volcar(h, None, qsl, -1, testigo, str(dest))
+    vc.abrir(torch.tensor([0, t]), t + filas_relleno)
+    for capa in range(2):
+        for etapa in ("lect_att", "router_ids", "moe"):
+            if etapa == "router_ids":
+                x = torch.randint(0, 9, (t + filas_relleno, 3), generator=g)
+            else:
+                x = torch.randn(t + filas_relleno, 8, generator=g).bfloat16()
+            if tocar is not None and tocar[:2] == (capa, etapa):
+                x = x.clone()
+                x[tocar[2]] += 1 if etapa == "router_ids" else 0.5
+            vc.registrar(capa, etapa, x)
+    return vc.cerrar()
 
 
-def test_volcado_guarda_la_ultima_fila_real_por_capa(tmp_path, monkeypatch):
-    from vllm.idiotsavant import volcado_capas_q4 as vc
-
-    monkeypatch.setattr(vc, "_n", [0])
-    monkeypatch.setattr(vc, "_filas", {})
-    ruta = _prefill(vc, tmp_path, 5, 0)
+def test_volcado_guarda_etapas_huella_y_ultima_fila(vc, tmp_path, monkeypatch):
+    ruta = _paso(vc, 5, 0)
     assert ruta.name == "r0_00000_T5.npz"
-    with np.load(ruta) as z:
-        assert z["capas"].tolist() == [0, 1, 2] and int(z["T"]) == 5
-        assert z["h"].shape == (3, 8) and z["b"].shape == (3, 4)
-        assert not z["b"][0].any()  # capa 0 sin bloque pendiente: ceros
-    # decode (una fila): no hace nada
-    h1 = torch.zeros(1, 8)
-    assert vc.volcar(h1, None, torch.tensor([0, 1]), 0, torch.zeros(1), "x") is None
-    assert vc.volcar(h1, None, torch.tensor([0, 1]), -1, torch.zeros(1), "x") is None
-    monkeypatch.setattr(vc, "_n", [vc.TOPE])
+    d = ld.leer_volcado(ruta)
+    assert set(d) == {(c, e) for c in range(2) for e in ("lect_att", "router_ids",
+                                                          "moe")}
+    assert d[(0, "moe")]["fila"].shape == (8,) and d[(0, "moe")]["suma"].shape == (5,)
+    assert d[(1, "router_ids")]["fila"].dtype == np.int64
+    # decode (una fila): nada
+    vc.abrir(torch.tensor([0, 1]), 1)
+    vc.registrar(0, "moe", torch.zeros(1, 8))
+    assert vc.cerrar() is None
+    # en una captura de grafo CUDA: nada, sin tocar la placa
+    monkeypatch.setattr(vc, "_capturando", lambda: True)
+    vc.abrir(torch.tensor([0, 5]), 5)
+    vc.registrar(0, "moe", torch.zeros(5, 8))
+    assert vc.cerrar() is None
+    monkeypatch.setattr(vc, "_capturando", lambda: False)
+    vc._estado["n"] = vc.TOPE
     with pytest.raises(RuntimeError, match="mas de"):
-        _prefill(vc, tmp_path, 5, 0)
+        _paso(vc, 5, 0)
 
 
-def test_comparar_volcados_dice_la_capa(tmp_path, monkeypatch):
-    from vllm.idiotsavant import volcado_capas_q4 as vc
-
-    monkeypatch.setattr(vc, "_n", [0])
-    monkeypatch.setattr(vc, "_filas", {})
-    _prefill(vc, tmp_path, 7, 1)            # otro largo: no cuenta
-    for semilla, tocar in ((0, None), (0, None), (0, 2)):
-        _prefill(vc, tmp_path, 5, semilla, tocar=tocar)
-    # el rango 1 sin volcados
+def test_comparar_dice_capa_etapa_y_posicion(vc, tmp_path):
+    _paso(vc, 7, 1)                                  # otro largo: no cuenta
+    _paso(vc, 5, 0)
+    _paso(vc, 5, 0)
+    _paso(vc, 5, 0, tocar=(1, "lect_att", 2))        # nace en la fila 2, no la ultima
     p = PanelFalso()
-    filas = ld.comparar_volcados(tmp_path, 5, p)
-    assert filas[0].startswith("volcado      MAL r0 3 prefills de 5: 1 vs 0: iguales; "
-                               "2 vs 0: capa 2 (h, 0.5)")
-    assert filas[1].startswith("volcado      MAL r1: 0 prefills")
+    textos = {}
+    filas = ld.comparar_volcados(tmp_path, 5, p,
+                                 adjunto=lambda s, x: textos.setdefault(s, x) and None)
+    assert filas[0] == "volcado      ok  r0 1v0: sin diferencia"
+    assert filas[1] == ("volcado      MAL r0 2v0: capa 1 lect_att: ultimo token igual, "
+                        "nace en pos 2/5 (1 pos)")
+    assert filas[2].startswith("volcado      MAL r1: 0 prefills")
+    assert filas[3] == "volcado      primera: r0 2v0 capa 1 lect_att"
+    assert "capa 1 lect_att" in textos["volcado"]
+
+
+def test_comparar_dice_si_son_ids(vc, tmp_path):
+    _paso(vc, 5, 0)
+    _paso(vc, 5, 0, tocar=(0, "router_ids", 4))
+    p = PanelFalso()
+    filas = ld.comparar_volcados(tmp_path, 5, p, n=2)
+    assert filas[0] == ("volcado      MAL r0 1v0: capa 0 router_ids (ids): ultimo "
+                        "token 3 ids distintos, nace en pos 4/5 (1 pos)")
+
+
+def _correr_chico(hf, fork, vc_, ids):
+    with torch.no_grad(), hf.set_forward_context(None, vc_):
+        fork(input_ids=ids, positions=torch.arange(ids.numel()),
+             query_start_loc=torch.tensor([0, ids.numel()]),
+             ngram_context=torch.full((1, 2), hf.EOS))
+
+
+def test_modelo_chico_dos_pasadas_y_una_perturbacion(vc, tmp_path, monkeypatch):
+    """El modelo chico con la llave: dos pasadas iguales no difieren; sumar algo en la
+    fila 3 de la salida del MoE de la capa 1 se ubica ahi (capa 1, moe, pos 3), con
+    todo lo anterior igual."""
+    import test_q4_vllm_vs_hf as hf
+
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    monkeypatch.setattr(vc, "ACTIVO", True)
+    with pytest.MonkeyPatch.context() as mp:
+        hf.sustituir(mp)
+        oraculo = hf.armar_oraculo()
+        fork, vc_ = hf.armar_fork()
+        fork.load_weights(hf.pesos_como_checkpoint(oraculo))
+        process_weights_after_loading(fork, vc_.model_config, torch.device("cpu"))
+        ids = torch.randint(0, 200, (9,), generator=torch.Generator().manual_seed(0))
+        _correr_chico(hf, fork, vc_, ids)
+        _correr_chico(hf, fork, vc_, ids)
+        mlp = fork.model.layers[1].mlp
+        original = mlp.forward
+
+        def tocado(x, *a, **k):
+            y = original(x, *a, **k).clone()
+            y[3] += 1e-3
+            return y
+
+        mp.setattr(mlp, "forward", tocado)
+        _correr_chico(hf, fork, vc_, ids)
+    a, b, c = (ld.leer_volcado(r) for r in sorted(tmp_path.glob("r0_*_T9.npz")))
+    etapas = {e for _, e in a}
+    assert {"lect_att", "att", "lect_moe", "moe", "salida_h", "salida_b"} <= etapas
+    assert ld.diferencias(a, b) == []
+    d = ld.diferencias(a, c)
+    assert (d[0]["capa"], d[0]["etapa"], d[0]["pos"]) == (1, "moe", 3)
+    assert not d[0]["ultima"]
 
 
 def test_volcado_en_el_modelo_y_fila_de_carga():
@@ -161,12 +231,12 @@ def test_volcado_en_el_modelo_y_fila_de_carga():
 
     from vllm.models.qwen4_exp.nvidia import model as M
 
-    fuente = inspect.getsource(M.Qwen4ExpModel.forward)
-    assert fuente.count("torch.ops.vllm.q4_volcado_capa(") == 2
-    assert fuente.count("if self._q4_volcado:") == 2
-    log = "".join(f"(Worker_TP{r} pid=1) INFO [model.py:490] [Q4 volcado] por capa, "
-                  "ultimo token de cada prefill, en /d/t/adj/S_volcado\n"
-                  for r in (0, 1))
+    capa = inspect.getsource(M.Qwen4ExpDecoderLayer.forward)
+    for etapa in ("ple", "lect_att", "att", "lect_moe", "moe_pre", "moe"):
+        assert f'"{etapa}"' in capa, etapa
+    assert inspect.getsource(M.Qwen4ExpForCausalLM.forward).count("_volcado.") == 4
+    log = "".join(f"(Worker_TP{r} pid=1) INFO [model.py:490] [Q4 volcado] por capa y "
+                  "etapa, cada prefill, en /d/t/adj/S_volcado\n" for r in (0, 1))
     ok, fila = ld.revisar_texto_volcado(log)
     assert ok and "rangos [0, 1] en /d/t/adj/S_volcado" in fila
     assert not ld.revisar_texto_volcado(log.splitlines()[0])[0]
