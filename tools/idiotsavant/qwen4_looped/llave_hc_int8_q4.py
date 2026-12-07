@@ -51,11 +51,12 @@ def revisar_hc_int8(log: pathlib.Path, panel, modo: str) -> None:
 
 def revisar_texto_a8(texto: str) -> tuple[bool, str]:
     """Fila ``llave HC a8``: en los dos rangos, la lectura de 1 fila por SK-81 (entrada
-    int8, receta w8a8h16, sin barreras), sin aviso de que SK-80 no entra ni de barrera al
-    tope, y dicho por donde van varias filas (SK-81 o bf16)."""
+    int8, receta w8a8h16, sin barreras) y dicho por donde van varias filas (SK-81 o bf16).
+    Con ``_sk81_sirve`` apagado va SK-80, que si tiene barrera: su aviso de que no entra o
+    de tope da MAL igual."""
     rangos = {int(m.group(1)): m.group(6) for m in _CARGA.finditer(texto)}
     no_entra = "SK-80 no entra en la placa" in texto
-    tope = "la barrera de SK-80/81 llego al tope" in texto
+    tope = "la barrera de SK-80 llego al tope" in texto
     rep = "el repeat de los embeddings va dentro" in texto
     m = re.search(r"\[HC a8\] varias filas por (SK-81|bf16)", texto)
     ok = (sorted(rangos) == list(range(TP)) and not no_entra and not tope and m is not None

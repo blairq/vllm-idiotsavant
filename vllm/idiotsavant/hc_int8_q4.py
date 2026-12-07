@@ -341,7 +341,7 @@ def mirar_aviso(placa, aviso: torch.Tensor) -> bool:
         from vllm.logger import init_logger
 
         init_logger(__name__).warning(
-            "hc_int8_q4: la barrera de SK-80/81 llego al tope en la placa %s; desde ahora la "
+            "hc_int8_q4: la barrera de SK-80 llego al tope en la placa %s; desde ahora la "
             "lectura sigue por su camino sin barrera (misma receta, mas lento). La corrida "
             "no vale como medida de velocidad", placa)
     return True

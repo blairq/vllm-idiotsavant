@@ -324,42 +324,91 @@ cada bloque cuantiza su stream sin esperar a los otros.
   sale igual que antes.
 - Falta: la KL de punta a punta con `--hc-lectura w8a8h16` sobre `hc_r368_a8kv8` y una
   corrida servida con `--hc-a8`.
-- Varias filas (2 a 16, la verificación de DFlash2): SK-81
-  (`sk81_hc_lectura_a8_filas.cu`), la misma cuenta fila por fila.
-  - Primera versión: un solo lanzamiento persistente de 128 bloques, con 3 barreras de
-    grilla y mma entero (m16n8k32) en down y en up (commit 34f3aa4778). En la placa
-    (2026-12-07) dio bit a bit con T = 1, 2, 3, 8, 9 y 16, pero perdió contra
-    SK-40bbf + cuBLAS. Frío, en us:
+- Varias filas (1 a 16; la verificación de DFlash2 lee 8): SK-81
+  (`sk81_hc_lectura_a8_filas.cu`), la misma cuenta fila por fila
+  (`sk80_emu.sk80` con T filas). Hubo tres versiones; todas dieron bit a bit.
+  - Medidas en la placa el 2026-12-07, desde `wt/hc-a8`, con el candado de la placa:
 
-    | T | SK-81 persistente | SK-40bbf + cuBLAS |
+        PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s \
+          --confcutdir=tests/idiotsavant -p no:cacheprovider \
+          tests/idiotsavant/test_sk80.py -k "sk81 and not tiempos"        # corrección
+        ... -k "ablacion or sk81_tiempos"                                  # tiempos y fases
+
+    La primera versión se midió con `tiempos_q4.py --solo hc_a8`. Las salidas están
+    copiadas en `datos/t/kernels/sk81/`.
+  - **v1, cuatro lanzamientos con dp4a/dp2a** (commit 5a688b340d): norma más int8; down
+    con dp4a y los pesos en registros; z, silu y a int16; up con dp2a y los pesos en
+    shared. Daba bit a bit (22 filas de la prueba), pero perdía. Salida:
+    `v1_cuatro_lanzamientos_tiempos.log`. La de corrección y la ablación por fase de
+    esta versión no se guardaron.
+
+    | T | v1 frío / tibio | SK-40bbf + cuBLAS frío / tibio |
     |---|---|---|
-    | 2 | 33,1 | 20,3 |
-    | 4 | 33,4 | 22,0 |
-    | 8 | 36,3 | 23,1 |
-    | 16 | 45,7 | 24,5 |
+    | 2 | 24,30 / 21,83 | 20,30 / 20,44 |
+    | 4 | 29,27 / 26,73 | 22,04 / 21,91 |
+    | 8 | 41,62 / 39,48 | 23,20 / 23,42 |
+    | 16 | 60,94 / 60,90 | 24,19 / 24,16 |
 
-    Con T=1 tardó 28,6, contra 17,1 de SK-80. Según la ablación, las 3 barreras y la
-    grilla se llevaban unos 13 us y B (up) unos 8.
-  - Versión actual: tres lanzamientos comunes, sin barreras ni persistencia:
+  - **v2, un lanzamiento persistente con 3 barreras de grilla y mma entero** (commit
+    34f3aa4778). Corrección: 28 passed (bit a bit con T = 1, 2, 3, 8, 9 y 16; tope
+    forzado; `rep`). 128 registros, 45.128 B de shared, 164 lugares para los 128
+    bloques. Salidas: `v2_persistente_correccion.txt` y `v2_persistente_tiempos.txt`.
+    Perdía:
+
+    | T | v2 frío / tibio | Referencia frío / tibio |
+    |---|---|---|
+    | 1 | 28,61 / 28,52 | SK-55 14,11 / 12,43 |
+    | 2 | 33,09 / 33,18 | cuBLAS 20,29 / 20,32 |
+    | 4 | 33,38 / 33,36 | cuBLAS 22,02 / 22,06 |
+    | 8 | 36,27 / 36,49 | cuBLAS 23,14 / 23,22 |
+    | 16 | 45,72 / 46,45 | cuBLAS 24,51 / 24,22 |
+
+    Por fase (builds `-DABL81=N`, frío, us):
+
+    | T | entero | solo 3 barreras | grilla vacía | sin B | sin A1 | sin A2 | sin B0 |
+    |---|---|---|---|---|---|---|---|
+    | 1 | 28,63 | 13,38 | 3,88 | 20,50 | 27,48 | 29,54 | 28,59 |
+    | 2 | 35,95 | 13,80 | 4,06 | 20,75 | 30,22 | 32,04 | 31,32 |
+    | 8 | 35,98 | 13,43 | 3,91 | 20,34 | 33,21 | 34,51 | 34,59 |
+    | 16 | 45,83 | 13,43 | 3,90 | 22,87 | 41,77 | 43,08 | 44,02 |
+
+    El piso: lanzamiento vacío 0,80; leer los 4,3 MB de pesos, 6,45 (164 bloques) y
+    6,17 (328). Las barreras y la grilla se llevaban unos 13 us.
+  - **v3, tres lanzamientos comunes, sin barreras ni persistencia** (commit
+    16c59cab72):
     - `sk81_norma`, con 4T bloques;
     - `sk81_down`, con 68 bloques y los pesos y xq a shared por cp.async;
-    - `sk81_up`, con 128 bloques y los pesos a shared por cp.async. Mientras llegan, cada
-      warp hace z, silu y a int16 de una fila.
+    - `sk81_up`, con 128 bloques y los pesos a shared por cp.async. Mientras llegan,
+      cada warp hace z, silu y a int16 de una fila.
 
-    La emulación es la misma. En la placa (2026-12-07) da bit a bit con T = 1, 2, 3, 8,
-    9 y 16. Frío/tibio, en us:
+    Corrección: 26 passed (bit a bit con T = 1, 2, 3, 8, 9 y 16, con y sin pendiente,
+    272 y 256 filas, y `rep`), sin derrame. Salidas:
+    `v3_tres_lanzamientos_correccion.txt` y `v3_tres_lanzamientos_tiempos.txt`. Gana
+    hasta 8 filas:
 
-    | T | SK-81 | Referencia |
+    | T | v3 frío / tibio | Referencia frío / tibio |
     |---|---|---|
-    | 1 | 15,7 / 13,2 | SK-80 16,4 / 15,2; SK-55 14,0 / 12,4 |
-    | 2 | 16,7 / 14,1 | cuBLAS 20,2 / 20,3 |
-    | 4 | 17,4 / 15,2 | cuBLAS 22,1 / 22,1 |
-    | 8 | 21,5 / 19,6 | cuBLAS 23,1 / 23,2 |
-    | 16 | 28,2 / 29,0 | cuBLAS 24,5 / 24,4 |
+    | 1 | 15,74 / 13,16 | SK-80 16,38 / 15,17; SK-55 14,03 / 12,36 |
+    | 2 | 16,70 / 14,06 | cuBLAS 20,21 / 20,29 |
+    | 4 | 17,41 / 15,18 | cuBLAS 22,12 / 22,14 |
+    | 8 | 21,45 / 19,57 | cuBLAS 23,13 / 23,20 |
+    | 16 | 28,22 / 29,02 | cuBLAS 24,49 / 24,35 |
 
-    Por lanzamiento (frío, T = 1 / 8 / 16): norma 4,2 / 4,4 / 4,7; down 4,6 / 4,7 / 5,1;
-    up 7,0 / 12,6 / 19,2. Lo que crece con T es up, porque cada bloque rehace a int16 de
-    las T filas.
+    Por lanzamiento (cada uno solo, frío / tibio, us):
+
+    | T | entero | norma | down | up (con a int16) |
+    |---|---|---|---|---|
+    | 1 | 15,78 / 13,49 | 4,15 / 4,15 | 4,62 / 3,05 | 7,03 / 6,12 |
+    | 2 | 16,79 / 14,77 | 4,14 / 4,14 | 4,61 / 3,04 | 8,01 / 7,62 |
+    | 4 | 17,35 / 15,08 | 4,14 / 4,23 | 4,65 / 3,12 | 8,68 / 8,00 |
+    | 8 | 21,40 / 19,38 | 4,35 / 4,31 | 4,65 / 3,16 | 12,62 / 11,88 |
+    | 16 | 28,50 / 28,58 | 4,66 / 4,66 | 5,12 / 3,70 | 19,24 / 18,61 |
+
+    Lo que crece con T es up. Cada bloque necesita las T filas enteras de a int16, porque
+    la Hadamard 256 y el máximo son de toda la fila y la K de up es 256. Por eso los 128
+    bloques rehacían la cuenta. En el commit 9f812bd9ca `sk81_a16` (T bloques) la hace
+    una vez por fila y `sk81_up_aq` la lee, con más de `FILAS_PRO` filas. Todavía no se
+    midió.
 - Con `--hc-a8`, las lecturas de 1 a 8 filas van por SK-81 (`_sk81_sirve` y
   `FILAS_SK81 = 8` en `hc_int8_q4.py`); las de 9 o más, por el camino bf16 de hoy. El
   registro y la fila `llave HC a8` dicen "1 fila por SK-81" y "varias filas por SK-81
@@ -368,6 +417,23 @@ cada bloque cuantiza su stream sin esperar a los otros.
   receta `w8a8h16` tiene un solo kernel. SK-80 sale del despacho; solo queda si se apaga
   `_sk81_sirve`. El archivo queda hasta que el dueño apruebe borrarlo. Como SK-81 no usa
   barreras de grilla, `--hc-a8` ya no es error con DBO.
+- Rotación más int8 de la salida de la HC hacia qkvz/qkv y hacia el MoE (quitar
+  SK-42bf/SK-42bfr; diseño en el ESTADO de `wt/w4`, commit 7f0fa4b204): analizado, por
+  ahora no conviene.
+  - Por qué: SK-42bf necesita la fila entera de 2048. El máximo exponente E se fija antes
+    de la transformada y el máximo de |u| después, y cada bloque de `sk81_up` tiene solo
+    16 canales de cada fila. Hay tres formas de hacerlo y ninguna conviene:
+    - (a) Los últimos bloques de up que terminan rotan la fila. Vuelve a meter fence,
+      atómicos y una espera; ganaría 1–2 us por punto (estimado).
+    - (b) El último bloque hace todas las filas: en serie, T veces la latencia.
+    - (c) Rotar en el prólogo del consumidor: ya se midió que es caro.
+  - Alternativa evaluada solo en la cuenta: fundir SK-42bf con otro lanzamiento por fila
+    que ya exista. Da 0 us, porque no hay ninguno entre `sk81_up` y la lineal que consume:
+    - `sk81_norma` de la lectura siguiente corre después de la atención (o del MoE), que
+      ya necesitó el int8;
+    - `sk81_a16` corre antes de que exista la salida.
+
+    Sin barreras, no aparece nada que dé 3 us o más por punto.
   Lo despacha un op propio (`idiotsavant::q4_hc_lectura_a8`). El op de `--hc-int8` sin
   `--hc-a8` no cambió.
 - El repeat de los embeddings va dentro de la primera lectura (`hc_rep` del modelo).
