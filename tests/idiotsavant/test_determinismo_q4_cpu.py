@@ -102,3 +102,79 @@ def test_llaves_registradas_y_fuera_de_la_candidata():
     assert sufijos["qsa_topk_estable"].variable == "VLLM_Q4_QSA_TOPK_ESTABLE"
     assert sufijos["triton_fijo"].variable == "VLLM_TRITON_FORCE_FIRST_CONFIG"
     assert not {"qsa_topk_estable", "triton_fijo"} & set(llaves_q4.CANDIDATA["llaves"])
+
+
+# ───────────── volcado por capa (VLLM_Q4_VOLCADO_CAPAS) ─────────────
+def _prefill(vc, dest, t, semilla, capas=3, tocar=None):
+    """Un prefill de ``t`` filas: ``capas`` llamadas y el cierre; ``tocar`` = capa
+    desde la que el estado cambia."""
+    g = torch.Generator().manual_seed(semilla)
+    h = torch.randn(t + 2, 8, generator=g).bfloat16()  # 2 filas de relleno
+    qsl = torch.tensor([0, t])
+    testigo = torch.zeros(1)
+    for c in range(capas):
+        hc = h.clone()
+        if tocar is not None and c >= tocar:
+            hc[t - 1, 0] += 0.5
+        vc.volcar(hc, None if c == 0 else hc[:, :4], qsl, c, testigo, str(dest))
+    return vc.volcar(h, None, qsl, -1, testigo, str(dest))
+
+
+def test_volcado_guarda_la_ultima_fila_real_por_capa(tmp_path, monkeypatch):
+    from vllm.idiotsavant import volcado_capas_q4 as vc
+
+    monkeypatch.setattr(vc, "_n", [0])
+    monkeypatch.setattr(vc, "_filas", {})
+    ruta = _prefill(vc, tmp_path, 5, 0)
+    assert ruta.name == "r0_00000_T5.npz"
+    with np.load(ruta) as z:
+        assert z["capas"].tolist() == [0, 1, 2] and int(z["T"]) == 5
+        assert z["h"].shape == (3, 8) and z["b"].shape == (3, 4)
+        assert not z["b"][0].any()  # capa 0 sin bloque pendiente: ceros
+    # decode (una fila): no hace nada
+    h1 = torch.zeros(1, 8)
+    assert vc.volcar(h1, None, torch.tensor([0, 1]), 0, torch.zeros(1), "x") is None
+    assert vc.volcar(h1, None, torch.tensor([0, 1]), -1, torch.zeros(1), "x") is None
+    monkeypatch.setattr(vc, "_n", [vc.TOPE])
+    with pytest.raises(RuntimeError, match="mas de"):
+        _prefill(vc, tmp_path, 5, 0)
+
+
+def test_comparar_volcados_dice_la_capa(tmp_path, monkeypatch):
+    from vllm.idiotsavant import volcado_capas_q4 as vc
+
+    monkeypatch.setattr(vc, "_n", [0])
+    monkeypatch.setattr(vc, "_filas", {})
+    _prefill(vc, tmp_path, 7, 1)            # otro largo: no cuenta
+    for semilla, tocar in ((0, None), (0, None), (0, 2)):
+        _prefill(vc, tmp_path, 5, semilla, tocar=tocar)
+    # el rango 1 sin volcados
+    p = PanelFalso()
+    filas = ld.comparar_volcados(tmp_path, 5, p)
+    assert filas[0].startswith("volcado      MAL r0 3 prefills de 5: 1 vs 0: iguales; "
+                               "2 vs 0: capa 2 (h, 0.5)")
+    assert filas[1].startswith("volcado      MAL r1: 0 prefills")
+
+
+def test_volcado_en_el_modelo_y_fila_de_carga():
+    import inspect
+
+    from vllm.models.qwen4_exp.nvidia import model as M
+
+    fuente = inspect.getsource(M.Qwen4ExpModel.forward)
+    assert fuente.count("torch.ops.vllm.q4_volcado_capa(") == 2
+    assert fuente.count("if self._q4_volcado:") == 2
+    log = "".join(f"(Worker_TP{r} pid=1) INFO [model.py:490] [Q4 volcado] por capa, "
+                  "ultimo token de cada prefill, en /d/t/adj/S_volcado\n"
+                  for r in (0, 1))
+    ok, fila = ld.revisar_texto_volcado(log)
+    assert ok and "rangos [0, 1] en /d/t/adj/S_volcado" in fila
+    assert not ld.revisar_texto_volcado(log.splitlines()[0])[0]
+
+
+class PanelFalso:
+    def __init__(self):
+        self.filas = []
+
+    def anotar(self, texto):
+        self.filas.append(texto)

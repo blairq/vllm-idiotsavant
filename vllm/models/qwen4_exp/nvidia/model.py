@@ -473,6 +473,20 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
         self.config = config
+        from vllm import envs as _envs
+
+        # [Q4 volcado] diagnostico (VLLM_Q4_VOLCADO_CAPAS): el op lo muta y no se cae
+        self._q4_volcado = bool(_envs.VLLM_Q4_VOLCADO_CAPAS)
+        if self._q4_volcado:
+            # registra el op
+            from vllm.idiotsavant import volcado_capas_q4  # noqa: F401
+
+            from vllm.logger import init_logger
+
+            self.register_buffer("q4_testigo", torch.zeros(1), persistent=False)
+            init_logger(__name__).info(
+                "[Q4 volcado] por capa, ultimo token de cada prefill, en %s",
+                _envs.VLLM_Q4_VOLCADO_CAPAS)
         self.num_redundant_experts = (
             vllm_config.parallel_config.eplb_config.num_redundant_experts
         )
@@ -641,6 +655,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
             )
             if tap is not None:  # [PN179]
                 aux_hidden_states.append(self._tap_hc(tap[0], tap[1], bloque))
+            if self._q4_volcado:
+                torch.ops.vllm.q4_volcado_capa(hidden_states, block_output,
+                                               query_start_loc, layer_idx,
+                                               self.q4_testigo)
             bloque = block_output  # [PN179]
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
@@ -677,6 +695,9 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
 
         # The final mixer consumes the last pending combine and returns both
         # the sampled single stream and the materialized multi-stream state.
+        if self._q4_volcado:
+            torch.ops.vllm.q4_volcado_capa(hidden_states, block_output,
+                                           query_start_loc, -1, self.q4_testigo)
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None
         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(

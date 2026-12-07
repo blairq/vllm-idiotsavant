@@ -169,6 +169,7 @@ if TYPE_CHECKING:
     VLLM_Q4_QSA_PREFILL_SK: bool = False
     VLLM_Q4_PLE_CONV_SK: bool = False
     VLLM_Q4_VERIF_VOLCAR: str = ""
+    VLLM_Q4_VOLCADO_CAPAS: str = ""
     VLLM_Q4_QSA_PREFILL_CORTE: int = 228
     VLLM_Q4_A8: bool = False
     VLLM_Q4_GEMV: bool = False
@@ -1494,6 +1495,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # runner V2 vuelca el top de logits de cada fila de cada paso con borradores
     # (vllm/idiotsavant/verif_volcado_q4.py). Vacia: apagada, el runner no cambia.
     "VLLM_Q4_VERIF_VOLCAR": lambda: os.getenv("VLLM_Q4_VERIF_VOLCAR", ""),
+    # Qwen4 (qwen4_exp), diagnostico: carpeta donde vllm/idiotsavant/volcado_capas_q4.py
+    # vuelca por capa el estado del ultimo token de cada prefill. Vacia: apagada.
+    "VLLM_Q4_VOLCADO_CAPAS": lambda: os.getenv("VLLM_Q4_VOLCADO_CAPAS", ""),
     # Con VLLM_Q4_QSA_PREFILL_SK: menos filas causales (pos <= 2050) que esto en un
     # trozo de prefill y sk58 atiende todas sin lanzar sk57. 228: el cruce medido
     # (ESTADO, "QSA del prefill", 07-12).

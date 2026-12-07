@@ -53,3 +53,65 @@ def revisar_triton_fijo(log: pathlib.Path, panel) -> None:
     if not ok:
         raise SystemExit(f"VLLM_TRITON_FORCE_FIRST_CONFIG=1 sin efecto en los dos "
                          f"rangos: ver {log}")
+
+
+# ───────────── VLLM_Q4_VOLCADO_CAPAS ─────────────
+_VOLCADO = re.compile(r"Worker_TP(\d+).*?\[Q4 volcado\] por capa, ultimo token de "
+                      r"cada prefill, en (\S+)")
+
+
+def revisar_texto_volcado(texto: str) -> tuple[bool, str]:
+    vistos = dict(_VOLCADO.findall(texto))
+    ok = sorted(int(r) for r in vistos) == list(range(TP))
+    destino = next(iter(vistos.values()), "-")
+    return ok, (f"llave volcado {'ok ' if ok else 'MAL'} VLLM_Q4_VOLCADO_CAPAS: "
+                f"rangos {sorted(int(r) for r in vistos)} en {destino}")
+
+
+def revisar_volcado(log: pathlib.Path, panel) -> None:
+    ok, fila = revisar_texto_volcado(log.read_text(errors="replace"))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_VOLCADO_CAPAS no llego a los dos rangos: ver {log}")
+
+
+def comparar_volcados(carpeta: pathlib.Path, t: int, panel, n: int = 3) -> list[str]:
+    """Despues de la bateria: los ultimos ``n`` volcados de prefill con ``t`` filas
+    de cada rango (el pedido de prosa medido y sus dos repeticiones), cada uno contra
+    el primero: en que capa se separa el estado del ultimo token. Una fila por
+    rango; devuelve las filas."""
+    import numpy as np
+
+    filas = []
+    for r in range(TP):
+        rutas = sorted(carpeta.glob(f"r{r}_*_T{t}.npz"))[-n:]
+        if len(rutas) < 2:
+            fila = (f"volcado      MAL r{r}: {len(rutas)} prefills de {t} filas en "
+                    f"{carpeta}")
+        else:
+            datos = []
+            for ruta in rutas:
+                with np.load(ruta) as z:
+                    datos.append({k: z[k] for k in z.files})
+            partes = []
+            for i, d in enumerate(datos[1:], 1):
+                capa, dif, cual = _primera_distinta(datos[0], d)
+                partes.append(f"{i} vs 0: " + ("iguales" if capa is None else
+                                               f"capa {capa} ({cual}, {dif:.3g})"))
+            igual = all(p.endswith("iguales") for p in partes)
+            fila = (f"volcado      {'ok ' if igual else 'MAL'} r{r} {len(rutas)} "
+                    f"prefills de {t}: " + "; ".join(partes))
+        panel.anotar(fila)
+        filas.append(fila)
+    return filas
+
+
+def _primera_distinta(a: dict, b: dict) -> tuple[int | None, float, str]:
+    import numpy as np
+
+    for i, c in enumerate(a["capas"]):
+        for nombre in ("h", "b"):
+            x, y = a[nombre][i], b[nombre][i]
+            if not np.array_equal(x, y):
+                return int(c), float(np.max(np.abs(x - y))), nombre
+    return None, 0.0, "-"

@@ -840,6 +840,11 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
                      "por > 0,5 nats")
     prosa = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + PEDIDOS["prosa"])
     repetir_prosa(s, a, fila, prosa, p)
+    if getattr(a, "volcado_capas", False) and fila.get("hash_prosa"):
+        import llave_determinismo_q4
+
+        llave_determinismo_q4.comparar_volcados(
+            a.adjuntos / f"{a.sello}_volcado", len(prosa), p)
     # Columna nueva al final de pruebas.tsv: vacia en las filas de antes, que median
     # el pp de 1,5k en frio.
     fila["calentamiento_1k5"] = "/".join(
@@ -1878,6 +1883,9 @@ def main() -> None:
     fila = {"fecha": time.strftime("%F %T"), "modo": config,
             "commit": codigo["commit"], "sucio": codigo["sucio"]}
     llaves_q4.prender(a, a.ya_arriba, datos)
+    if getattr(a, "volcado_capas", False):
+        # la carpeta va con el sello de la corrida (la llave pone "1")
+        os.environ["VLLM_Q4_VOLCADO_CAPAS"] = str(a.adjuntos / f"{a.sello}_volcado")
     if a.modelo:
         panel.anotar(f"modelo       {os.environ['MODELO']} (--modelo)")
     borrador = None
