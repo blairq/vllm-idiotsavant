@@ -215,6 +215,21 @@ def estado_codigo(raiz: pathlib.Path = RAIZ_FORK) -> dict:
             "sucio": int(bool(cambios)), "cambios": cambios}
 
 
+def revisar_vllm(panel, raiz: pathlib.Path = RAIZ_FORK) -> pathlib.Path:
+    """Fila ``vllm``: de donde se importo vllm; MAL y corta si no es el arbol desde el
+    que se lanzo la herramienta (el .venv instala el arbol principal: desde un
+    worktree, la herramienta tiene que poner su raiz primera en sys.path)."""
+    import vllm
+
+    ruta = pathlib.Path(vllm.__file__).resolve()
+    ok = ruta.is_relative_to((raiz / "vllm").resolve())
+    panel.anotar(f"vllm         {'ok ' if ok else 'MAL'} {ruta.parent} (lanzado desde "
+                 f"{raiz})")
+    if not ok:
+        raise SystemExit(f"vllm de {ruta.parent}, no del arbol {raiz}: no se mide")
+    return ruta
+
+
 def revisar_codigo(panel, exigir: bool, raiz: pathlib.Path = RAIZ_FORK) -> dict:
     """Fila ``codigo``: ok con el arbol limpio, AVISO con cambios sin commitear (una
     medida asi cuenta como no medida); con ``exigir``, MAL y corta."""

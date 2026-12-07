@@ -54,6 +54,9 @@ import numpy as np
 AQUI = pathlib.Path(__file__).resolve().parent
 SALIDA = AQUI.parents[3] / "datos" / "t" / "sk45"
 sys.path.insert(0, str(AQUI))
+# El vllm medido es el del arbol desde el que se lanza (no el de la instalacion del
+# .venv, que es el arbol principal): llaves_q4.revisar_vllm lo comprueba en una fila.
+sys.path.insert(0, str(AQUI.parents[2]))
 
 LANZAMIENTOS = 64
 REPETICIONES = 20
@@ -114,7 +117,12 @@ def main() -> None:
     panel = Panel("sk45_tiempo", SALIDA / "tiempo.log")
     import llaves_q4
 
-    codigo = llaves_q4.revisar_codigo(panel, "--exigir-limpio" in sys.argv)
+    try:
+        llaves_q4.revisar_vllm(panel)
+        codigo = llaves_q4.revisar_codigo(panel, "--exigir-limpio" in sys.argv)
+    except BaseException:
+        panel.cerrar()
+        raise
     res = {"commit": codigo["commit"], "sucio": codigo["sucio"]}
     try:
         panel.etapa("preparar", 60)
@@ -199,10 +207,11 @@ def main() -> None:
                 torch.from_numpy(idx9n).to(dev),
                 torch.zeros(9, dtype=torch.int32, device=dev), q8_9, mqb9, idx9n),
         }
-        for tv in (2, 4, 8):           # verificacion (DFlash2: hasta 8 filas)
+        # verificacion (DFlash2: hasta 8 filas). Otro nombre que ``tv``: l47 lee
+        # ``tv`` (el v de sk47) cuando se mide, y un entero ahi es el puntero 8.
+        for filas in (2, 4, 8):
             a = casos46[9]
-            casos46[tv] = (a[0][:tv], a[1][:tv], a[2][:tv], a[3][:tv], a[4][:tv],
-                           a[5][:tv], a[6][:tv])
+            casos46[filas] = tuple(x[:filas] for x in a[:7])
         esp46 = (torch.empty((9, 33, 16), dtype=torch.int32, device=dev),
                  torch.zeros((9, 8 * 256 + 8), dtype=torch.int64, device=dev),
                  torch.zeros(9, dtype=torch.int32, device=dev))
@@ -221,7 +230,7 @@ def main() -> None:
 
         medidas46 = [(1, tp) for tp in (1, 2, 3, 4, 33)]
         medidas46 += [(9, Q.elegir_piezas(9, sms)[0]), (9, 33)]
-        medidas46 += [(tv, Q.elegir_piezas(tv, sms)[0]) for tv in (2, 4, 8)]
+        medidas46 += [(f, Q.elegir_piezas(f, sms)[0]) for f in (2, 4, 8)]
 
         # sk58 (un bloque por fila, dos por SM) con T = 1, 2, 4, 8 y las listas de sk46:
         # la otra opcion para la verificacion (causal_max = -1: todas las filas).
@@ -387,6 +396,12 @@ def main() -> None:
         panel.anotar(f"ok placas despues de medir: {estado}")
         (SALIDA / "tiempo.json").write_text(json.dumps(res, indent=1))
         panel.prueba = f"terminado: {SALIDA / 'tiempo.json'}"
+    except BaseException as e:
+        # toda salida por excepcion deja su fila MAL (una SystemExit ya anoto la suya)
+        if not isinstance(e, SystemExit):
+            motivo = (str(e).strip().splitlines() or [""])[0][:160]
+            panel.anotar(f"MAL excepcion {type(e).__name__}: {motivo}")
+        raise
     finally:
         panel.cerrar()
 
