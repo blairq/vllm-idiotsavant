@@ -196,7 +196,8 @@ class GuardarEntradas(referencia.Observador):
 
 class SinHessianas(referencia.Observador):
     """Con --capas-hasta (corrida de medida): borra el hess.pt de cada capa recien
-    calibrada (2,4 GB por capa); las pruebas de una capa usan las entradas guardadas."""
+    calibrada (2,4 GB por capa); las pruebas de una capa usan las entradas guardadas.
+    Antes deja los tokens de cada experto en tokens_por_experto.json."""
 
     def __init__(self, trabajo):
         self.trabajo = trabajo
@@ -204,8 +205,13 @@ class SinHessianas(referencia.Observador):
     def fin_paso(self, paso) -> None:
         if paso.tipo == "capa":
             d = sim.dir_capa(self.trabajo, paso.capa)
-            if (d / "CALIBRADA").exists():
-                (d / "hess.pt").unlink(missing_ok=True)
+            ruta = d / "hess.pt"
+            if (d / "CALIBRADA").exists() and ruta.exists():
+                h = torch.load(ruta, weights_only=False, mmap=True)
+                cuentas = {f: v["n"].tolist() for f, v in h.get("moe", {}).items()}
+                del h
+                sim.escribir_json(d / "tokens_por_experto.json", cuentas)
+                ruta.unlink()
 
 
 class Cronometro(referencia.Observador):

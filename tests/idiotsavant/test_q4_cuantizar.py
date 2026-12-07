@@ -29,6 +29,7 @@ No prueba pesos reales, GPU, ni que vLLM cargue el checkpoint.
 import importlib.util
 import json
 import pathlib
+import sys
 import types
 
 import numpy as np
@@ -491,6 +492,8 @@ def test_calibrar_hasta_una_capa_guarda_entradas_y_tiempos(chico, tmp_path):
            trabajo=t, salida=tmp_path / "s")
     assert (t / "capa_01" / "CALIBRADA").exists()
     assert not (t / "capa_01" / "hess.pt").exists()
+    cuentas = json.loads((t / "capa_01" / "tokens_por_experto.json").read_text())
+    assert sum(next(iter(cuentas.values()))) > 0
     assert not (t / "capa_02").exists()
     x = np.load(t / "entradas" / "c01_mlp.npy")
     idx = np.load(t / "entradas" / "c01_indices.npy")
@@ -509,3 +512,26 @@ def test_calibrar_hasta_una_capa_guarda_entradas_y_tiempos(chico, tmp_path):
     filas = (t / "tiempos.tsv").read_text().splitlines()
     assert filas[0].startswith("paso\t") and [f.split("\t")[0] for f in filas[1:]] == [
         "c00p0", "c01p0"]
+
+
+def test_capa_expertos_con_entradas_guardadas(chico, tmp_path, capsys, monkeypatch):
+    """capa_expertos_q4 sobre las entradas que deja calibrar --guardar-entradas:
+    una fila por variante y grupo, errores en (0, 1), y rotar cambia el resultado."""
+    t = tmp_path / "t"
+    correr(chico, "calibrar", "--capas-hasta", "2", "--guardar-entradas", "1:3",
+           trabajo=t, salida=tmp_path / "s")
+    ce = base.herramienta("capa_expertos_q4")
+    tsv = tmp_path / "c01.tsv"
+    monkeypatch.setattr(sys, "argv", [
+        "capa_expertos_q4", "--modelo", str(chico.dir / "bf16"),
+        "--entradas", str(t / "entradas"), "--capa", "1", "--eval", "1",
+        "--calib", "2", "--flacos", "2", "--al-azar", "2", "--tokens-todos", "40",
+        "--variantes", "w4", "w4_est", "w4_propia", "r", "--salida", str(tsv)])
+    ce.main()
+    filas = referencia.leer_tsv(tsv)
+    assert [(f["variante"], f["grupo"]) for f in filas] == [
+        (v, g) for v in ("w4", "w4_est", "w4_propia", "r") for g in ("todos", "flacos")]
+    for f in filas:
+        for c in ("gate_up", "down", "bloque"):
+            assert 0 < float(f[c]) < 1, f
+    assert filas[0]["gate_up"] != filas[-2]["gate_up"]
