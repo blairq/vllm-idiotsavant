@@ -598,7 +598,9 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
                 if input_ids is None:
                     raise ValueError("input_ids or inputs_embeds is required")
                 hidden_states = self.embed_input_ids(input_ids)
-            hidden_states = hidden_states.repeat(1, self.config.hc_count)
+            # [HC a8] con VLLM_Q4_HC_A8=1 el repeat lo hace la primera lectura (SK-80/81)
+            if not getattr(self, "hc_rep", False):
+                hidden_states = hidden_states.repeat(1, self.config.hc_count)
         else:
             if intermediate_tensors is None:
                 raise ValueError("pipeline stage requires intermediate tensors")

@@ -322,12 +322,23 @@ cada bloque cuantiza su stream sin esperar a los otros.
   receta del estudio da el mismo error contra fp32 (pruebas de CPU).
 - SK-53/54/55 tienen ahora su contrato PTX-FP/SASS-FP declarado en el comentario. El PTX
   sale igual que antes.
-- Falta: las pruebas en la placa (`test_sk80.py`), la KL de punta a punta con
+- Falta: las pruebas en la placa (`test_sk80.py`, SK-80 y SK-81), la KL de punta a punta con
   `--hc-lectura w8a8h16` sobre `hc_r368_a8kv8` y una corrida servida con `--hc-a8`.
-- Varias filas (T ≤ 16, verificación de DFlash2): solo diseñado, sin código. Los pesos
-  se leen una vez para las T filas: down con IMMA m16n8k32 s8 (M = filas), xn int8 por
-  token y stream en la fase A. a int16 por token en shared (16 × 256 × 2 B), up con dp2a
-  o IMMA s8 partiendo a int16 en dos bytes.
+- Varias filas (2 a 16, la verificación de DFlash2): SK-81
+  (`sk81_hc_lectura_a8_filas.cu`), la misma cuenta fila por fila, en cuatro lanzamientos
+  sin cuBLAS:
+  - norma más int8 por token y stream;
+  - down con dp4a, con los pesos en registros leídos una vez para las T filas;
+  - z, silu y a int16;
+  - up con dp2a, con los pesos en shared una vez.
+
+  Down va con dp4a y no con IMMA como estaba anotado; IMMA queda como mejora a medir. Con
+  `--hc-a8` ninguna lectura de 2 a 16 filas pasa por cuBLAS; con 17 o más (prefill), el
+  camino bf16 de hoy. Lo despacha un op propio (`idiotsavant::q4_hc_lectura_a8`). El op
+  de `--hc-int8` sin `--hc-a8` no cambió.
+- El repeat de los embeddings va dentro de la primera lectura (`hc_rep` del modelo).
+  `al_cargar` lo prende solo si la capa 0 lee por la HC int8 y no tiene PLE; la fila
+  `llave HC a8` dice "repeat adentro" o "repeat afuera".
 
 ### Cabeza de salida con rotación y Hessiana (2026-12-07, simulación en CPU)
 

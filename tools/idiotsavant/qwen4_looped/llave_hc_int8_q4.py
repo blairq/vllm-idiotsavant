@@ -53,13 +53,15 @@ def revisar_texto_a8(texto: str) -> tuple[bool, str]:
     """Fila ``llave HC a8``: en los dos rangos, la lectura de 1 fila por SK-80 (entrada
     int8, receta w8a8h16), sin aviso de que no entra ni de barrera al tope."""
     rangos = {int(m.group(1)): m.group(6) for m in _CARGA.finditer(texto)}
-    no_entra = "SK-80 no entra en la placa" in texto or "SK-80 no se usa" in texto
+    no_entra = "SK-80 no entra en la placa" in texto
     tope = "la barrera de SK-80 llego al tope" in texto
+    rep = "el repeat de los embeddings va dentro" in texto
     ok = (sorted(rangos) == list(range(TP)) and not no_entra and not tope
           and all(k == "SK-80" for k in rangos.values()))
     partes = [f"r{r} {k}" for r, k in sorted(rangos.items())]
     fila = (f"llave HC a8   {'ok ' if ok else 'MAL'} VLLM_Q4_HC_A8=1 (w8a8h16): "
             + ("; ".join(partes) if partes else "sin linea de carga")
+            + ("; repeat adentro" if rep else "; repeat afuera")
             + ("; SK-80 NO ENTRA" if no_entra else "")
             + ("; BARRERA AL TOPE" if tope else ""))
     return ok, fila

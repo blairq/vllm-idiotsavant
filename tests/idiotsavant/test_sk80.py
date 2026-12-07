@@ -11,6 +11,10 @@ Que garantiza
 * Con la barrera inalcanzable (-DMETA80=1) no se cuelga: marca el error, avisa por la
   palabra fijada del host y da lo mismo por el camino sin barrera.
 * ptxas no derrama y los 128 bloques entran a la vez.
+* SK-81 (2 a 16 filas, la verificacion de DFlash2): bit a bit contra la misma emulacion
+  con T filas, con y sin pendiente, 272 y 256 filas de down, y con rep; sin derrame.
+  ``test_sk81_tiempos``: frio/tibio de SK-81 contra el camino bf16 de hoy (SK-40bbf +
+  cuBLAS + SK-41bfm/compuerta), 2, 4, 8 y 16 filas.
 * ``test_sk80_tiempos``: us por lectura en frio y en tibio de SK-80 contra SK-55 y
   SK-53 + SK-54. Imprime ``lectura_i8 filas 1 KERNEL frio X us tibio Y us``.
 
@@ -176,3 +180,82 @@ def test_sk80_tiempos():
         print(f"lectura_i8 filas 1 {nombre} frio {frio:.2f} us tibio {tibio:.2f} us")
     torch.cuda.synchronize()
     assert int(e55.item()) == 0 and int(e80.item()) == 0
+
+
+def _datos_t(T, filas_wd, semilla, pendiente):
+    d = base._datos(T, filas_wd, semilla)
+    if not pendiente:
+        d["y"] = np.zeros_like(d["y"])
+        d["iny"] = np.zeros_like(d["iny"])
+    return d
+
+
+@pytest.mark.parametrize("filas_wd", [272, 256])
+@pytest.mark.parametrize("pendiente", [True, False])
+@pytest.mark.parametrize("T", [2, 3, 8, 16])
+def test_sk81_bit_a_bit(T, pendiente, filas_wd):
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    d = _datos_t(T, filas_wd, 8100 + T + filas_wd + pendiente, pendiente)
+    pw = base._convertir(d)
+    t = {k: base._t(v) for k, v in d.items()}
+    sal = h8.lectura_cuda81(
+        t["h"], t["y"] if pendiente else None, t["iny"] if pendiente else None,
+        t["w"], pw["qd"], pw["sd"], pw["qu"], pw["su"], EPS)
+    torch.cuda.synchronize()
+    _comparar(sal, d, pw, filas_wd)
+
+
+def test_sk81_rep():
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    d = _datos_t(8, 272, 8181, True)
+    d["h"] = np.tile(d["h"][:, :HS], (1, HC))
+    pw = base._convertir(d)
+    t = {k: base._t(v) for k, v in d.items()}
+    sal = h8.lectura_cuda81(t["h"][:, :HS].contiguous(), t["y"], t["iny"], t["w"],
+                            pw["qd"], pw["sd"], pw["qu"], pw["su"], EPS, rep=True)
+    torch.cuda.synchronize()
+    _comparar(sal, d, pw, 272)
+
+
+@pytest.mark.parametrize("entrada", ["sk81_norma_q8", "sk81_down", "sk81_a16", "sk81_up"])
+def test_sk81_sin_derrame(entrada):
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    r = Kernel("sk81_hc_lectura_a8_filas.cu", entrada, warps=8).recursos()
+    print(f"\n{entrada}: {r}")
+    assert r["derrame_st"] == 0 and r["derrame_ld"] == 0 and r["stack"] == 0, r
+
+
+def test_sk81_tiempos():
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    g = torch.Generator(device=DEV).manual_seed(81)
+    pesos = []
+    for _ in range(base.NU):
+        wd = (torch.randn((272, HC * HS), generator=g, device=DEV) * 0.01).bfloat16()
+        up = (torch.randn((HC * HS, RANGO), generator=g, device=DEV) * 0.05).bfloat16()
+        c = h8.convertir(wd, up)
+        c.update(wd=wd, up=up,
+                 w=(torch.randn(HC * HS, generator=g, device=DEV) * 0.05).bfloat16())
+        pesos.append(c)
+    dev = torch.device(DEV, torch.cuda.current_device())
+    h8.signos_placa(dev)
+    print()
+    for T in (2, 4, 8, 16):
+        h = torch.randn((T, HC * HS), generator=g, device=DEV).bfloat16()
+        y = torch.randn((T, HS), generator=g, device=DEV).bfloat16()
+        iny = torch.randn((T, HC), generator=g, device=DEV).bfloat16()
+
+        def sk81(p):
+            h8.lectura_cuda81(h, y, iny, p["w"], p["qd"], p["sd"], p["qu"], p["su"], EPS)
+
+        def hoy(p):
+            h8.lectura_op_cuda(h, y, iny, p["w"], p["wd"], p["up"], p["qd"], p["sd"],
+                               p["qu"], p["su"], EPS)
+
+        for nombre, f in (("SK-81", sk81), ("bf16-SK-40bbf+cuBLAS", hoy)):
+            frio = base._us([lambda p=p, f=f: f(p) for p in pesos])
+            tibio = base._us([lambda f=f: f(pesos[0])] * base.NU)
+            print(f"lectura_i8 filas {T} {nombre} frio {frio:.2f} us tibio {tibio:.2f} us")

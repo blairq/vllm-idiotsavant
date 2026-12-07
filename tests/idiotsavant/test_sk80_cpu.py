@@ -136,14 +136,33 @@ def test_contra_la_receta_del_estudio(R):
         assert float((zi_k - zi_rec).abs().max()) <= 0.05 * float(zi_rec.abs().max())
 
 
+def test_varias_filas_es_fila_por_fila():
+    """La especificacion de SK-81 (sk80_emu con T filas) es la de SK-80 fila por fila:
+    con pendiente y con rep, las T filas juntas dan bit a bit lo mismo que de a una."""
+    T = 5
+    h, w, wd, wu = _datos(T, 260, 9)
+    g = np.random.default_rng(10)
+    y = a_bf16((2 * g.standard_normal((T, HS))).astype(np.float32))
+    iny = a_bf16((3 * g.standard_normal((T, HC))).astype(np.float32))
+    p = _pesos(wd, wu)
+    for rep, hh in ((False, h), (True, h[:, :HS])):
+        juntas = emu.lectura(hh, y, iny, w, p, EPS, rep=rep)
+        for t in range(T):
+            una = emu.lectura(hh[t : t + 1], y[t : t + 1], iny[t : t + 1], w, p, EPS,
+                              rep=rep)
+            for a, b in zip(juntas, una):
+                assert np.array_equal(a[t : t + 1], b)
+
+
 NVCC = pathlib.Path("/usr/local/cuda/bin/nvcc")
 CONTRATO = ("sk80_hc_lectura_a8", "sk55_hc_lectura_i8", "sk53_hc_norma_down_i8",
             "sk54_hc_compuerta_i8")
+CONTRATO81 = ("sk81_norma_q8", "sk81_down", "sk81_a16", "sk81_up")
 
 
 @pytest.mark.skipif(not NVCC.exists(), reason="necesita nvcc (no la placa)")
 def test_contrato_de_punto_flotante():
-    """SK-80 y SK-53/54/55 (contrato declarado despues, sin tocar su codigo) cumplen su
+    """SK-80, SK-81 y SK-53/54/55 (contrato declarado despues, sin tocar su codigo) cumplen su
     PTX-FP y SASS-FP, sin division ni f64; SK-80 sin conversiones en las GEMV: menos de
     un tercio de la aritmetica y las conversiones de SK-55."""
     import os
@@ -151,13 +170,16 @@ def test_contrato_de_punto_flotante():
 
     orden = [sys.executable, str(RAIZ / "tools/idiotsavant/ptx_sin_fp.py")]
     orden += [str(RAIZ / "vllm/idiotsavant/kernels/cuda" / f"{x}.cu") for x in CONTRATO]
+    orden += [str(RAIZ / "vllm/idiotsavant/kernels/cuda/sk81_hc_lectura_a8_filas.cu")]
     entorno = dict(os.environ, PATH=f"{NVCC.parent}:{os.environ.get('PATH', '')}")
     r = subprocess.run(orden + ["--estricto"], capture_output=True, text=True, cwd=RAIZ,
                        env=entorno)
     assert r.returncode == 0, r.stdout + r.stderr
     filas = {x.split()[0]: x.split() for x in r.stdout.splitlines()
              if x.split() and x.split()[0] in CONTRATO}
-    for nombre in CONTRATO:
+    filas.update({x.split()[0]: x.split() for x in r.stdout.splitlines()
+                  if x.split() and x.split()[0] in CONTRATO81})
+    for nombre in CONTRATO + CONTRATO81:
         assert "ptx ok, sass ok" in " ".join(filas[nombre]), filas[nombre]
         assert filas[nombre][6:8] == ["0", "0"], filas[nombre]
     a80, c80 = int(filas[CONTRATO[0]][1]), int(filas[CONTRATO[0]][2])

@@ -213,27 +213,38 @@ def test_lectura_cableada(cableado, tmp_path, use_combine):
                 assert zi3 is None
 
 
+def _emu_a8(cuenta):
+    """SK-80/SK-81 por sk80_emu (T filas, con rep), contando llamadas."""
+    import sk80_emu
+
+    def f(h, y, iny, w, qd, sd, qu, su, eps, rep=False, **_):
+        cuenta[0] += 1
+        T = h.shape[0]
+        pe = {"qd": qd.numpy(), "sd": sd.numpy(), "qu": qu.numpy(), "su": su.numpy(),
+              "sg_d": h8.signos(HC * HS).numpy(), "sg_u": h8.signos(RANGO).numpy()}
+        cy = np.zeros((T, HS), np.uint16) if y is None else _bits(y)
+        ci = np.zeros((T, HC), np.uint16) if iny is None else _bits(iny)
+        ho, xn, ent, z = sk80_emu.lectura(_bits(h), cy, ci, _bits(w), pe, eps, rep=rep)
+        zi = _bf(z[:, RANGO : RANGO + HC]) if qd.shape[0] > RANGO else None
+        return _bf(ho), _bf(xn), _bf(ent), zi
+
+    return f
+
+
 @pytest.mark.parametrize("a8", [False, True])
 def test_hc_a8_elige_sk80(cableado, monkeypatch, tmp_path, a8):
-    """Con VLLM_Q4_HC_A8=1 la lectura de 1 fila va por SK-80 (aca sk80_emu, bit a bit) y no
-    por SK-55; sin la llave, por SK-55 como siempre. Mas de 1 fila: el camino bf16."""
+    """Con VLLM_Q4_HC_A8=1 la lectura de 1 fila va por SK-80 y la de 2 a 16 por SK-81 (aca
+    sk80_emu, bit a bit), sin SK-55 ni cuBLAS; 17 filas por el camino bf16. Sin la llave,
+    1 fila por SK-55 y mas por el camino bf16, como siempre."""
     import sk80_emu
 
     monkeypatch.setattr(h8, "_a8", [False])
     monkeypatch.setenv("VLLM_Q4_HC_A8", "1" if a8 else "0")
     n80 = [0]
 
-    def sk80(h, y, iny, w, qd, sd, qu, su, eps):
-        n80[0] += 1
-        pe = {"qd": qd.numpy(), "sd": sd.numpy(), "qu": qu.numpy(), "su": su.numpy(),
-              "sg_d": h8.signos(HC * HS).numpy(), "sg_u": h8.signos(RANGO).numpy()}
-        cy = np.zeros((1, HS), np.uint16) if y is None else _bits(y)
-        ci = np.zeros((1, HC), np.uint16) if iny is None else _bits(iny)
-        ho, xn, ent, z = sk80_emu.lectura(_bits(h), cy, ci, _bits(w), pe, eps)
-        zi = _bf(z[:, RANGO : RANGO + HC]) if qd.shape[0] > RANGO else None
-        return _bf(ho), _bf(xn), _bf(ent), zi
-
+    sk80, sk81 = _emu_a8(n80), _emu_a8(n81 := [0])
     monkeypatch.setattr(h8, "lectura_cuda80", sk80)
+    monkeypatch.setattr(h8, "lectura_cuda81", sk81)
     m = _gated(True)
     caja = torch.nn.Module()
     caja.hc = m
@@ -247,7 +258,9 @@ def test_hc_a8_elige_sk80(cableado, monkeypatch, tmp_path, a8):
         ho, ent, zi = m.combine_and_mix(h, y, iny)
         assert (n80[0], cableado["sk55"]) == ((1, 0) if a8 else (0, 1))
         m.combine_and_mix(*(a.expand(3, -1).contiguous() for a in (h, y, iny)))
-        assert cableado["bf16"] == 1 and n80[0] == int(a8)
+        assert n80[0] == int(a8) and n81[0] == int(a8) and cableado["bf16"] == int(not a8)
+        m.combine_and_mix(*(a.expand(17, -1).contiguous() for a in (h, y, iny)))
+        assert n81[0] == int(a8) and cableado["bf16"] == 1 + int(not a8)
     if a8:
         pe = {k: getattr(m, f"hc_i8_{k}").numpy() for k in ("qd", "sd", "qu", "su")}
         pe["sg_d"] = h8.signos(HC * HS).numpy()
@@ -308,3 +321,25 @@ def test_sk80_no_cae_a_otra_receta(monkeypatch, caplog):
     aviso[0] = 1
     assert h8.mirar_aviso(7, aviso) and h8.mirar_aviso(7, aviso)
     assert h8._avisado == {7}
+
+
+def test_rep_adentro(cableado, monkeypatch, tmp_path):
+    """La primera lectura con h [T, 2048] (el repeat adentro) da lo mismo que con h
+    repetida, con 1, 3 y 17 filas, y ho sale [T, 8192] con las 4 copias."""
+    monkeypatch.setattr(h8, "_a8", [False])
+    monkeypatch.setenv("VLLM_Q4_HC_A8", "1")
+    monkeypatch.setattr(h8, "lectura_cuda80", _emu_a8([0]))
+    monkeypatch.setattr(h8, "lectura_cuda81", _emu_a8([0]))
+    m = _gated(False)
+    caja = torch.nn.Module()
+    caja.hc = m
+    h8.al_cargar(caja, carpeta=tmp_path)
+    g = torch.Generator().manual_seed(5)
+    with torch.no_grad():
+        for T in (1, 3, 17):
+            h1 = (torch.randn((T, HS), generator=g) * 2).bfloat16()
+            hr = h1.repeat(1, HC)
+            ho_a, ent_a, _ = m.mix(h1)
+            ho_b, ent_b, _ = m.mix(hr)
+            assert ho_a.shape == (T, HC * HS) and torch.equal(ho_a, hr), T
+            assert torch.equal(ent_a, ent_b), T
