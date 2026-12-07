@@ -552,3 +552,26 @@ def test_calibrar_dos_veces_da_los_mismos_bits(chico, tmp_path):
         assert plan["determinismo"]["hilos"] == 8
         huellas.append((hess, estados))
     assert huellas[0] == huellas[1]
+
+
+def test_calibrar_y_cuantizar_a_la_vez_dan_lo_mismo(chico, tmp_path):
+    """El camino de la corrida completa: calibrar y cuantizar al mismo tiempo (la
+    calibracion espera con --adelanto 1 a que se cuantice), con los ajustes de
+    determinismo, dan los mismos tensores que uno despues del otro."""
+    import threading
+
+    t, s = tmp_path / "t", tmp_path / "s"
+    args = [*comunes(chico, t, s)]
+    args[args.index("--adelanto") + 1] = "1"
+    hilo = threading.Thread(target=q4c.main, args=(["calibrar", *args],))
+    hilo.start()
+    q4c.main(["cuantizar", *args])
+    hilo.join()
+    for i in range(CAPAS):
+        a = leer(s / f"capa_{i:02d}.safetensors")
+        b = leer(chico.salida / f"capa_{i:02d}.safetensors")
+        assert a.keys() == b.keys()
+        for k in a:
+            assert torch.equal(a[k], b[k]), (i, k)
+        assert not (t / f"capa_{i:02d}" / "hess.pt").exists()
+        assert (t / f"capa_{i:02d}" / "hess.sha256").exists()
