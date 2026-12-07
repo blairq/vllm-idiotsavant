@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0
+"""``simular_w4a8.py --hc-lectura`` da lo mismo que ``estudio_hc_int8.py``.
+
+Que garantiza
+-------------
+El gancho del simulador (``Simulador.al_cargar`` con ``Receta(hc_lectura=...)``)
+cambia el ``forward`` de las GatedResidual de la capa y del mezclador final, y con
+eso, sobre las mismas lecturas reales (residuos de ``datos/t/capas/base32``, ventana
+1, un token de cada 4), el error de la entrada contra fp32 y el cambio maximo de las
+compuertas de inject son los de ``datos/t/estudio_hc_int8/lecturas.tsv``. Lecturas:
+attn de la capa 5 (GDN, sin PLE: su entrada es c04 tal cual) y el mezclador final
+(c39). Solo CPU; se saltea sin los datos.
+"""
+
+import csv
+import pathlib
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+QL = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"
+sys.path.insert(0, str(QL))
+
+DATOS = QL.parents[3] / "datos"
+BASE32 = DATOS / "t" / "capas" / "base32"
+TSV = DATOS / "t" / "estudio_hc_int8" / "lecturas.tsv"
+EDICION = DATOS / "q4-ediciones" / "yanauto" / "edit_basis.safetensors"
+CAPA = 5
+
+pytestmark = pytest.mark.skipif(
+    not (TSV.exists() and BASE32.exists() and (DATOS / "q4-bf16").exists()),
+    reason="faltan base32, q4-bf16 o lecturas.tsv del estudio",
+)
+
+
+@pytest.fixture(scope="module")
+def modelo():
+    import referencia as ref
+
+    return ref.Modelo(DATOS / "q4-bf16", DATOS / "q4-fp8", "cpu", "fp32", EDICION)
+
+
+def _estudio():
+    filas = list(csv.DictReader(open(TSV), delimiter="\t"))
+    return {(f["lectura"], f["variante"]): f for f in filas}
+
+
+def _residuo(paso):
+    import estudio_hc_int8 as e
+
+    h = np.load(BASE32 / f"{paso}.npy", mmap_mode="r")[e.VENTANA]
+    return torch.from_numpy(np.array(h[:: e.PASO_TOKENS]))
+
+
+def _modulos(modelo, combinar_y_nombres):
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4
+
+    caja = torch.nn.Module()
+    for nombre, pref, combinar in combinar_y_nombres:
+        with torch.device("meta"):
+            m = q4.Qwen4MoeTextGatedResidual(modelo.cfg, combinar)
+        setattr(caja, nombre, modelo._cargar(m, pref, "", -1))
+    return caja
+
+
+@pytest.mark.parametrize("variante", ["bf16", "w8fh", "w8a8h16", "w8a8h"])
+def test_igual_que_el_estudio(modelo, variante):
+    import estudio_hc_int8 as e
+    import simular_w4a8 as sim
+    from referencia import Paso
+
+    assert modelo.cfg.layer_types[CAPA] == "linear_attention"
+    assert CAPA + 1 not in modelo.cfg.ple_layer_ids
+    pref = modelo.P.pref
+    estudio = _estudio()
+    receta = sim.Receta(pesos="fp", rotar=(), hc_lectura=variante)
+    s = sim.Simulador(receta, modelo.cfg)
+    casos = (
+        (Paso(f"c{CAPA:02d}p0", "capa", CAPA, 0), f"c{CAPA - 1:02d}p0",
+         [("attn_hyper_connection", f"{pref}layers.{CAPA}.attn_hyper_connection.",
+           True),
+          ("mlp_hyper_connection", f"{pref}layers.{CAPA}.mlp_hyper_connection.",
+           True)],
+         "attn_hyper_connection", f"c{CAPA:02d}_attn"),
+        (Paso("final", "final", 40), "c39p0",
+         [("hyper_connection_mixer", f"{pref}hyper_connection_mixer.", False)],
+         "hyper_connection_mixer", "final"),
+    )
+    with torch.no_grad():
+        for paso, entrada, nombres, cual, lectura in casos:
+            caja = _modulos(modelo, nombres)
+            hc = getattr(caja, cual)
+            ref = e.Lectura(hc, ()).cuenta(_residuo(entrada), "ref")
+            s.al_cargar(paso, caja)
+            sal = hc(_residuo(entrada)[None])
+            ent = sal[0] if isinstance(sal, tuple) else sal
+            fila = estudio[(lectura, variante)]
+            err = e.rel(ent[0], ref[4])
+            assert err == pytest.approx(float(fila["err_entrada"]), rel=1e-3), lectura
+            if isinstance(sal, tuple):
+                dg = float((sal[2][0] - ref[5]).abs().max())
+                assert dg == pytest.approx(float(fila["g_max"]), rel=1e-3), lectura
+                assert sal[1] is not None

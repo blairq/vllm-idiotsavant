@@ -99,7 +99,7 @@ def rel(a, b):
 class Lectura:
     """Pesos de una GatedResidual en fp32 (valores BF16) y su cuenta por variante."""
 
-    def __init__(self, hc):
+    def __init__(self, hc, variantes=tuple(VARIANTES)):
         self.w = hc.hc_norm.weight.detach().float()
         self.eps = hc.hc_norm.eps
         Wd = hc.input_mix_weight_down.weight.detach().float()
@@ -114,7 +114,7 @@ class Lectura:
         self.sg_u = cuant.signos(RANGO)
         self.rot = cuant.rotar
         self.pesos = {}
-        for v in VARIANTES:
+        for v in variantes:
             self.pesos[v] = self._pesos(v)
 
     def _pesos(self, v):
@@ -162,6 +162,26 @@ class Lectura:
             ent = bf(ent)
         g = 2 * torch.sigmoid(z[:, RANGO : RANGO + HC] / HC) if self.inject else None
         return xn, z, lg, comp, ent, g
+
+
+def forward_variante(hc, variante: str):
+    """El ``forward`` de una GatedResidual de transformers hecho con
+    ``Lectura.cuenta`` en la variante: lo que cuelga ``simular_w4a8.py
+    --hc-lectura``. Devuelve lo mismo que el original: la entrada mezclada y, si
+    combina, (entrada, residuo, compuertas de inject)."""
+    lec = Lectura(hc, (variante,))
+
+    def forward(hyper_input):
+        forma = hyper_input.shape
+        h = hyper_input.reshape(-1, forma[-1]).float()
+        _, _, _, _, ent, g = lec.cuenta(h, variante)
+        ent = ent.reshape(*forma[:-1], HS).to(hyper_input.dtype)
+        if g is None:
+            return ent
+        g = g.reshape(*forma[:-1], HC).to(hyper_input.dtype)
+        return ent, hyper_input, g
+
+    return forward
 
 
 def medir(nombre, lec, h, sal, panel, filas, rangos):

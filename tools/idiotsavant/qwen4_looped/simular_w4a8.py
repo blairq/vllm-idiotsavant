@@ -29,6 +29,11 @@ fp16|int8, --indexer fp16|int8, --core-fp16, --escala-hc token|estatica, --kv
 fp|int8|sk44, --pesos w4|fp, --sin-a8. Todo apagado (--pesos fp --sin-a8 --sin-rotar
 todas --kv fp) es la referencia.
 
+--hc-lectura VARIANTE: las 81 lecturas de la HC (mezclador final incluido) con
+`Lectura.cuenta` de estudio_hc_int8.py (bf16 como se sirve, w8fh, w8a8h16, w8a8h, ...;
+Hadamard de 2048 por stream, escala por stream, `a` en int16 en las *16). Va con
+--hc bf16. Con --dispositivo cuda toma el candado de la GPU (candado_gpu.py).
+
 Rotacion (ESTUDIO_A8 §3, `rotaciones_receta`): --rot-fila placa|cabeza (o_proj y
 out_proj con la H del ancho de cada placa o por cabeza), --tp (placas: fija ese
 ancho y las escalas int8 de las lineales de fila), --bloque-down, --kv-rot no|k|kv
@@ -70,6 +75,7 @@ import torch.nn.functional as F
 from transformers import AttentionInterface
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import candado_gpu  # noqa: E402
 import cuant  # noqa: E402
 import loop  # noqa: E402
 import medir_cresta  # noqa: E402
@@ -173,6 +179,9 @@ class Receta:
     kv_rot: str = "kv"
     hc_rot: bool = True
     router_rot: bool = True
+    # Las 81 lecturas de la HC (mezclador final incluido) por Lectura.cuenta de
+    # estudio_hc_int8.py en esa variante ("" = la GatedResidual de transformers).
+    hc_lectura: str = ""
 
     def __post_init__(self):
         opciones = {
@@ -191,6 +200,13 @@ class Receta:
                 raise ValueError(
                     f"{campo}={getattr(self, campo)!r}: no es de {validos}"
                 )
+        if self.hc_lectura:
+            import estudio_hc_int8
+
+            if self.hc_lectura not in estudio_hc_int8.VARIANTES:
+                raise ValueError(f"hc_lectura={self.hc_lectura!r}")
+            if self.hc != "bf16":
+                raise ValueError("hc_lectura va con hc bf16 (cuantiza ella)")
         if set(self.rotar) - set(ROTABLES):
             raise ValueError(f"rotar: {sorted(set(self.rotar) - set(ROTABLES))}")
         if self.pesos == "w4" and self.n0 is None:
@@ -219,6 +235,15 @@ class Receta:
             hc_rot=self.hc_rot,
         )
         return d
+
+
+def clave_receta(r: Receta) -> dict:
+    """La receta para las huellas: sin hc_lectura cuando esta apagada, asi las
+    corridas de antes conservan su carpeta."""
+    d = dataclasses.asdict(r)
+    if not d["hc_lectura"]:
+        del d["hc_lectura"]
+    return d
 
 
 def huella(d) -> str:
@@ -813,6 +838,7 @@ class Simulador(referencia.Observador):
 
     def al_cargar(self, paso, modulo) -> None:
         self.paso, self.modulo = paso, modulo
+        self._hc_lectura(paso, modulo)
         if paso.tipo != "capa":
             return
         i = paso.capa
@@ -841,6 +867,21 @@ class Simulador(referencia.Observador):
             att.config = copy.copy(att.config)
             att.config._attn_implementation = ATENCION
             att._simulador = self
+
+    def _hc_lectura(self, paso, modulo) -> None:
+        """Con --hc-lectura: cada GatedResidual del paso (attn y mlp de la capa, o el
+        mezclador final) calcula con Lectura.cuenta de estudio_hc_int8.py."""
+        if not self.r.hc_lectura:
+            return
+        import estudio_hc_int8
+
+        if paso.tipo == "capa":
+            nombres = ("attn_hyper_connection", "mlp_hyper_connection")
+        else:
+            nombres = ("hyper_connection_mixer",)
+        for n in nombres:
+            hc = getattr(modulo, n)
+            hc.forward = estudio_hc_int8.forward_variante(hc, self.r.hc_lectura)
 
     def _indexer(self, modulo, fila) -> None:
         ix = modulo.self_attn.indexer
@@ -1232,7 +1273,7 @@ def simular(
         [sim, *obs],
         micro,
         extra,
-        etiqueta=f"sim:{huella(dataclasses.asdict(receta))}:{etiqueta}",
+        etiqueta=f"sim:{huella(clave_receta(receta))}:{etiqueta}",
         **kw,
     ).correr()
     return c, sim
@@ -1322,6 +1363,12 @@ def agregar_receta(ap) -> None:
     ap.add_argument("--kv-rot", default="kv", choices=["no", "k", "kv"])
     ap.add_argument("--hc-rot", default="si", choices=["si", "no"])
     ap.add_argument("--router-rot", default="si", choices=["si", "no"])
+    ap.add_argument(
+        "--hc-lectura",
+        default="",
+        help="variante de estudio_hc_int8.py para las 81 lecturas de la HC "
+        "(bf16, w8fh, w8a8h16, w8a8h, ...); vacio: la de transformers",
+    )
 
 
 def nucleo_de(pasos) -> tuple[int, int] | None:
@@ -1361,6 +1408,7 @@ def receta_de(a, pasos, **forzar) -> Receta:
         kv_rot=a.kv_rot,
         hc_rot=a.hc_rot == "si",
         router_rot=a.router_rot == "si",
+        hc_lectura=getattr(a, "hc_lectura", ""),
     )
     campos.update(forzar)
     return Receta(**campos)
@@ -1479,6 +1527,8 @@ def main():
     nombre = pathlib.Path(a.tabla or a.trabajo).stem
     registro = RAIZ / "datos" / "t" / "sim" / f"avance_{nombre}.log"
     if a.fondo:
+        if a.dispositivo.startswith("cuda"):
+            candado_gpu.antes_del_fondo()
         panel_q4.al_fondo(registro)
     panel = panel_q4.Panel(f"sim-{nombre}", registro) if a.panel else None
     try:
@@ -1495,6 +1545,13 @@ def main():
 def _main(a, ap, panel) -> None:
     a.greedy = 0
     revisar_codigo(panel, a.exigir_limpio)
+    if a.dispositivo.startswith("cuda"):
+        nombre = f"simular_w4a8 {pathlib.Path(a.tabla or a.trabajo).stem}"
+        if panel is not None:
+            candado_gpu.tomar_en_panel(panel, nombre)
+            candado_gpu.revisar_placas(panel)
+        else:
+            candado_gpu.tomar(nombre)
     fijar_placa(a.dispositivo)
     modelo = referencia.modelo_de(a)
     ids, resp = referencia.ventanas(a)
@@ -1556,7 +1613,7 @@ def _main(a, ap, panel) -> None:
             modelo, base, dir_pesos, receta, capas, a.lote_expertos, avisar=panel
         )
     clave_sim = {
-        "receta": dataclasses.asdict(receta),
+        "receta": clave_receta(receta),
         "pesos": str(dir_pesos),
         "etiqueta": etiqueta,
         "version": VERSION,
