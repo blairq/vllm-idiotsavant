@@ -586,3 +586,8 @@ def test_largo_inicio_toma_los_primeros_tokens():
     a.largo_inicio = 16
     with pytest.raises(SystemExit):
         referencia.ventanas(a)
+    a.largo_inicio, a.ref = 0, "ref.npz"
+    with pytest.raises(SystemExit, match="largo-inicio"):
+        referencia.ventanas(a)
+    a.largo_inicio, a.largo = 16, 0
+    np.testing.assert_array_equal(referencia.ventanas(a)[0], todo[:2, :16])

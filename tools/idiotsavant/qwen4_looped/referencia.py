@@ -799,6 +799,10 @@ def ventanas(a) -> tuple[np.ndarray, np.ndarray | None]:
     inicio = getattr(a, "largo_inicio", 0)
     if a.largo and inicio:
         raise SystemExit("--largo y --largo-inicio no van juntos")
+    if a.largo and getattr(a, "ref", ""):
+        # --largo deja los ultimos tokens: otro contexto que el de --ref, y la KL
+        # compararia posiciones corridas. Con --largo-inicio quedan alineadas.
+        raise SystemExit("--largo con --ref no compara lo mismo: usar --largo-inicio")
     if a.largo:
         ids = ids[:, -a.largo :]
     if inicio:
