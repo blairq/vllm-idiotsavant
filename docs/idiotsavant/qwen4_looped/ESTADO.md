@@ -325,13 +325,28 @@ cada bloque cuantiza su stream sin esperar a los otros.
 - Falta: la KL de punta a punta con `--hc-lectura w8a8h16` sobre `hc_r368_a8kv8` y una
   corrida servida con `--hc-a8`.
 - Varias filas (2 a 16, la verificación de DFlash2): SK-81
-  (`sk81_hc_lectura_a8_filas.cu`), la misma cuenta fila por fila. Es un solo lanzamiento
-  persistente de 128 bloques con 3 barreras de grilla y mma entero (m16n8k32) en down y
-  en up; los pesos se piden al entrar. En la placa (2026-12-07) da bit a bit con
-  T = 1, 2, 3, 8, 9 y 16, pero pierde contra SK-40bbf + cuBLAS. Frío, en us:
-  T=2 33,1 contra 20,3; T=4 33,4 contra 22,0; T=8 36,3 contra 23,1; T=16 45,7 contra
-  24,5. Con T=1 tarda 28,6, contra 17,1 de SK-80. Según la ablación, las 3 barreras y la
-  grilla se llevan unos 13 us; B (up) unos 8.
+  (`sk81_hc_lectura_a8_filas.cu`), la misma cuenta fila por fila.
+  - Primera versión: un solo lanzamiento persistente de 128 bloques, con 3 barreras de
+    grilla y mma entero (m16n8k32) en down y en up (commit 34f3aa4778). En la placa
+    (2026-12-07) dio bit a bit con T = 1, 2, 3, 8, 9 y 16, pero perdió contra
+    SK-40bbf + cuBLAS. Frío, en us:
+
+    | T | SK-81 persistente | SK-40bbf + cuBLAS |
+    |---|---|---|
+    | 2 | 33,1 | 20,3 |
+    | 4 | 33,4 | 22,0 |
+    | 8 | 36,3 | 23,1 |
+    | 16 | 45,7 | 24,5 |
+
+    Con T=1 tardó 28,6, contra 17,1 de SK-80. Según la ablación, las 3 barreras y la
+    grilla se llevaban unos 13 us y B (up) unos 8.
+  - Versión actual: tres lanzamientos comunes, sin barreras ni persistencia:
+    - `sk81_norma`, con 4T bloques;
+    - `sk81_down`, con 68 bloques y los pesos y xq a shared por cp.async;
+    - `sk81_up`, con 128 bloques y los pesos a shared por cp.async. Mientras llegan, cada
+      warp hace z, silu y a int16 de una fila.
+
+    La emulación es la misma. Todavía no se midió en la placa.
 - Por eso, con `--hc-a8` las lecturas de 2 o más filas van por el camino bf16 de hoy
   (`_sk81_sirve` en `hc_int8_q4.py`). No pasa en silencio: el registro dice "varias filas
   por bf16" y la fila `llave HC a8` también. Lo despacha un op propio

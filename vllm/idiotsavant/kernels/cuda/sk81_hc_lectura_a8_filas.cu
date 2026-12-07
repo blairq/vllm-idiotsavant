@@ -1,33 +1,32 @@
 // SK-81: la lectura de la HC de Qwen4 con ENTRADA ENTERA (receta w8a8h16, la de SK-80) para 1 a 16
-// filas de token (el decode y la verificacion de DFlash2) en UN lanzamiento persistente, sin
-// cuBLAS. Especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk80_emu.py (sk80 con T filas).
-//
-// Grilla de NB = 128 bloques de 256 hilos, todos residentes (2 por SM). Lo que no depende de nada
-// se pide al entrar: los pesos de up a registros (fragmentos B de mma, 16 por hilo) y los de down
-// a shared por cp.async (32 KB por bloque de down), en vuelo mientras corre la norma.
-//   A1. bloques b < 4 T, (t, s) = (b / 4, b % 4): la norma de SK-55/SK-80 (ho, xn bit a bit) y
+// filas de token (la verificacion de DFlash2) en TRES lanzamientos comunes, sin barreras de grilla,
+// sin persistencia y sin cuBLAS. Especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk80_emu.py
+// (sk80 con T filas).
+//   sk81_norma (4 T bloques), (t, s) = (b / 4, b % 4): la norma de SK-55/SK-80 (ho, xn bit a bit) y
 //       xn_s -> int8 con la cuenta entera de SK-42bf; escribe xq [T][8192] y ex [T][4].
-//   barrera 1
-//   A2. bloques 60..127, tarea (s, par de columnas de 8): down con mma.sync m16n8k32 s8 x s8 ->
-//       s32 (M = filas de token, N = 8 columnas, cada warp un cuarto de la K del stream); la
-//       suma de los 4 cuartos una vez por bloque en shared (entera: el orden no cambia nada);
-//       escribe acc [T][4][272].
-//   barrera 2
-//   B0. bloques b < T: z de la fila b (4 conversiones por la escala del stream, en orden, * sd,
-//       bf16), silu, a -> int16 con Hadamard 256 entera; aq [T][256], ea [T], zi [T][4].
-//   barrera 3
-//   B.  cada bloque, 16 canales x 4 streams (un warp por stream y 8 canales): up con mma
-//       u8/s8 x s8 (a int16 = 256 hi + lo, hi s8 y lo u8: dos mma, exacto), lg = (f(acc) ea) su,
-//       sigmoide de cada elemento en paralelo y promedio de streams (cadena de fma por s).
+//   sk81_down (68 bloques, tarea (s, par de columnas de 8), 69.632 B de shared dinamica): los
+//       pesos de down y xq a shared por cp.async, todo pedido antes de esperar; down con mma.sync m16n8k32 s8 x s8 -> s32 (M = filas de token, N = 8
+//       columnas, cada warp un cuarto de la K del stream); la suma de los 4 cuartos una vez por
+//       bloque en shared (entera: el orden no cambia nada); escribe acc [T][4][272].
+//   sk81_up (128 bloques, 16 canales x 4 streams, un warp por stream y 8 canales): los pesos de up
+//       a shared por cp.async al entrar; mientras llegan, cada warp hace z, silu y a -> int16
+//       (Hadamard 256 entera) de una fila (todas las filas en cada bloque: es poco y se tapa con la
+//       carga; el bloque 0 escribe zi); up con mma u8/s8 x s8 (a int16 = 256 hi + lo, hi s8 y lo
+//       u8: dos mma, exacto), lg = (f(acc) ea) su, sigmoide de cada elemento y promedio de streams
+//       (cadena de fma por s).
 // La K de cada mma va con la misma permutacion en A y en B (cada hilo 8 bytes seguidos), como
 // SK-56: los pesos quedan como en la conversion de hc_int8_q4.
-// Barreras: las de SK-55 (contador de 64 bits por ranura, tope, error pegajoso, aviso en memoria
-// fijada del host). Un bloque que llega al tope (o que entra con el error marcado) hace TODO solo
-// (A1, A2 y B0 de todas las filas, con los pesos desde la global, escribiendo lo mismo que los
-// demas) antes de sumar los boletos que le faltan, y despues su B: misma cuenta, mas lento.
+// La version persistente de un lanzamiento con 3 barreras (commit 34f3aa4778) daba lo mismo pero
+// perdia contra cuBLAS: las barreras y la grilla se llevaban ~13 us.
 //
-// PTX-FP sk81_hc_lectura_a8: aritmetica=224 conversion=46 movimiento=85
-// SASS-FP sk81_hc_lectura_a8: aritmetica=244 conversion=54
+// PTX-FP sk81_norma: aritmetica=81 conversion=19 movimiento=21
+// SASS-FP sk81_norma: aritmetica=76 conversion=19
+// PTX-FP sk81_down: 0
+// SASS-FP sk81_down: 0
+// PTX-FP sk81_up: aritmetica=367 conversion=76 movimiento=97
+// SASS-FP sk81_up: aritmetica=343 conversion=76
+// (sk81_up repite 8 veces en el codigo, desenrollada, la cuenta de z y silu de cada canal del
+// hilo: es el mismo trabajo en ejecucion que antes, no mas.)
 // PTX-FP sk81_piso: 0
 // SASS-FP sk81_piso: 0
 #include <cuda_bf16.h>
@@ -64,11 +63,6 @@ __device__ __forceinline__ float rsq_det(float x) {
     return y;
 }
 
-__device__ __forceinline__ void cp16(void* dst, const void* src) {
-    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
-}
-
 #define COLP 272
 #define C16 0x1.0002p-19f  // fp32(1 / (16 * 32767))
 
@@ -85,26 +79,8 @@ __device__ __forceinline__ float z_de(const int* q, const float* ex, unsigned k,
     return __bfloat162float(__float2bfloat16_rn(__fmul_rn(zc, sdk)));
 }
 
-#define NB 128
 #define DOWN0 60       // primer bloque de A2 (68 tareas: 4 streams x 17 pares de columnas de 8)
 #define TAREAS_DOWN 68
-#ifndef TOPE81_NS
-#define TOPE81_NS 2000000ull
-#endif
-#ifndef META81
-#define META81 0
-#endif
-// Medida (solo la prueba de kernel; el servido va sin defines): ABL81 = 1 solo las 3 barreras,
-// 2 la grilla vacia, 3 sin B, 4 sin A1, 5 sin A2, 6 sin B0. Con ABL81 != 0 el resultado no vale.
-#ifndef ABL81
-#define ABL81 0
-#endif
-
-__device__ __forceinline__ unsigned long long reloj_ns() {
-    unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-}
 
 __device__ __forceinline__ void cp8(void* dst, const void* src) {
     const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
@@ -153,17 +129,29 @@ struct Arg {
     float eps;
 };
 
-struct Compartida {
+struct CNorma {
     float sm[8];
     unsigned sem[8];
     int buf[2048];
+};
+
+struct CDown {                   // dinamica: 69.632 B
+    uint2 wd[8][16][32];         // fragmentos B de down: [warp][paso de k][lane]
+    uint2 xa[2][4][16][32];      // fragmentos A (xq): [filas 0-7 / 8-15][cuarto de K][paso][lane]
     int red[2][4][16][8];
-    uint2 wd[8][16][32];  // fragmentos B de down del bloque: [warp][paso de k][lane]
-    unsigned sc;
+};
+
+#define AQP 264  // paso de fila de aq en shared (en int16): sin conflictos de banco en up
+
+struct CUp {
+    uint2 wu[8][8][32];   // fragmentos B de up del bloque: [warp][paso de k][lane]
+    short aq[16][AQP];
+    float ea[16];
+    float cs[16][4][16];  // sigmoides: [fila][stream][canal]
 };
 
 // A1 de la fila t, stream s (la norma y el int8 de SK-80).
-__device__ __noinline__ void norma_q8(const Arg& A, unsigned t, unsigned s, Compartida& S)
+__device__ __forceinline__ void norma_q8(const Arg& A, unsigned t, unsigned s, CNorma& S)
 {
     const __nv_bfloat16* __restrict__ h = A.h;
     __nv_bfloat16* __restrict__ ho = A.ho;
@@ -317,119 +305,128 @@ __device__ __noinline__ void norma_q8(const Arg& A, unsigned t, unsigned s, Comp
     }
 }
 
-// B0 de la fila t: z, silu y a -> int16 (la de SK-80); zi de inject.
-__device__ __noinline__ void a16(const Arg& A, unsigned t, Compartida& S)
+// z, silu y a -> int16 (la cuenta de SK-80) de la fila t, en UN warp: el hilo lane tiene los canales
+// c = 32 j + lane (j = 0..7). La Hadamard 256 (Sylvester) va por shuffles en los bits 0-4 y en
+// registros en los bits 5-7; todo entero, exacto en cualquier orden. Escribe aq de la fila y ea en
+// shared; con zi_aqui, zi de inject en la global.
+__device__ __forceinline__ void a16_warp(const Arg& A, unsigned t, short* aqs, float* eas,
+                                         bool zi_aqui)
 {
-    const int* __restrict__ acc = A.acc;
-    const float* __restrict__ ex = A.ex;
-    const float* __restrict__ sd = A.sd;
-    const int8_t* __restrict__ sg_u = A.sg_u;
-    short* __restrict__ aq = A.aq;
-    float* __restrict__ ea = A.ea;
-    __nv_bfloat16* __restrict__ zi = A.zi;
-    const int C = A.C;
-    unsigned* sem = S.sem;
-    int* buf = S.buf;
-    __syncthreads();
-    const unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
-    const int* q = acc + (size_t)t * 4 * COLP;
-    const float* e4 = ex + t * 4;
-    const float zk = z_de<true>(q, e4, tid, sd[tid]);
-    if (tid < 4 && C > 256)
-        zi[t * 4 + tid] = __float2bfloat16_rn(z_de<true>(q, e4, 256 + tid, sd[256 + tid]));
-    const float vv = __fmul_rn(zk, 0.25f);
-    const float a = __fmul_rn(vv, rec_det(__fadd_rn(1.f, exp_det(-vv))));
-    const unsigned ba = __float_as_uint(a);
-    const unsigned e = min((ba >> 23) & 255u, 254u);
-    const unsigned mag = (((e + 255u) >> 8) << 23) | (ba & 0x7FFFFFu);
-    const unsigned eea = max(e, 1u);
-    unsigned em = eea;
+    const unsigned lane = threadIdx.x & 31;
+    const int* q = A.acc + (size_t)t * 4 * COLP;
+    const float* e4 = A.ex + t * 4;
+    if (zi_aqui && lane < 4 && A.C > 256)
+        A.zi[t * 4 + lane] = __float2bfloat16_rn(z_de<true>(q, e4, 256 + lane, A.sd[256 + lane]));
+    unsigned ba[8], mag[8], eea[8], em = 1;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned c = j * 32 + lane;
+        const float vv = __fmul_rn(z_de<true>(q, e4, c, A.sd[c]), 0.25f);
+        const float a = __fmul_rn(vv, rec_det(__fadd_rn(1.f, exp_det(-vv))));
+        ba[j] = __float_as_uint(a);
+        const unsigned e = min((ba[j] >> 23) & 255u, 254u);
+        mag[j] = (((e + 255u) >> 8) << 23) | (ba[j] & 0x7FFFFFu);
+        eea[j] = max(e, 1u);
+        em = max(em, eea[j]);
+    }
 #pragma unroll
     for (int m = 16; m; m >>= 1) em = max(em, __shfl_xor_sync(0xffffffffu, em, m));
-    if (lane == 0) sem[wp] = em;
-    __syncthreads();
-    unsigned Ea = 64;
+    const unsigned Ea = max(em, 64u);
+    int va[8];
 #pragma unroll
-    for (int w2 = 0; w2 < 8; ++w2) Ea = max(Ea, sem[w2]);
-    const unsigned k = min(Ea - eea + 2u, 31u);
-    const unsigned mm = (mag + (1u << (k - 1))) >> k;
-    const unsigned nega = (ba >> 31) ^ (((unsigned)(int)sg_u[tid] >> 31) & 1u);
-    int va = (int)((mm ^ (0u - nega)) + nega);
+    for (int j = 0; j < 8; ++j) {
+        const unsigned c = j * 32 + lane;
+        const unsigned k = min(Ea - eea[j] + 2u, 31u);
+        const unsigned mm = (mag[j] + (1u << (k - 1))) >> k;
+        const unsigned nega = (ba[j] >> 31) ^ (((unsigned)(int)A.sg_u[c] >> 31) & 1u);
+        va[j] = (int)((mm ^ (0u - nega)) + nega);
+    }
 #pragma unroll
     for (int kk = 0; kk < 5; ++kk) {
         const int n = -(int)((lane >> kk) & 1u);
-        const int o = __shfl_xor_sync(0xffffffffu, va, 1 << kk);
-        va = o + ((va ^ n) - n);
-    }
-    buf[wp * 32 + lane] = va;
-    __syncthreads();
-    int ua = 0;
 #pragma unroll
-    for (unsigned w2 = 0; w2 < 8; ++w2) {
-        const int n = -(int)(__popc(wp & w2) & 1);
-        ua += (buf[w2 * 32 + lane] ^ n) - n;
+        for (int j = 0; j < 8; ++j) {
+            const int o = __shfl_xor_sync(0xffffffffu, va[j], 1 << kk);
+            va[j] = o + ((va[j] ^ n) - n);
+        }
     }
-    const int na = ua >> 31;
-    const unsigned aua = (unsigned)((ua ^ na) - na);
-    unsigned mx = aua;
+#pragma unroll
+    for (int d = 1; d < 8; d <<= 1)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (!(j & d)) {
+                const int a = va[j], b = va[j + d];
+                va[j] = a + b;
+                va[j + d] = a - b;
+            }
+    unsigned aua[8], mx = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int na = va[j] >> 31;
+        aua[j] = (unsigned)((va[j] ^ na) - na);
+        mx = max(mx, aua[j]);
+    }
 #pragma unroll
     for (int m = 16; m; m >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, m));
-    __syncthreads();
-    if (lane == 0) sem[wp] = mx;
-    __syncthreads();
-    unsigned umax = 1;
+    const unsigned umax = max(mx, 1u);
 #pragma unroll
-    for (int w2 = 0; w2 < 8; ++w2) umax = max(umax, sem[w2]);
-    unsigned long long resto = 65534ull * aua + umax;
-    unsigned qq = 0;
+    for (int j = 0; j < 8; ++j) {
+        unsigned long long resto = 65534ull * aua[j] + umax;
+        unsigned qq = 0;
 #pragma unroll
-    for (int bit = 14; bit >= 0; --bit) {
-        const unsigned long long d = (unsigned long long)umax << (bit + 1);
-        const unsigned long long cabe = resto >= d;
-        resto -= d & (0ull - cabe);
-        qq |= (unsigned)cabe << bit;
+        for (int bit = 14; bit >= 0; --bit) {
+            const unsigned long long d = (unsigned long long)umax << (bit + 1);
+            const unsigned long long cabe = resto >= d;
+            resto -= d & (0ull - cabe);
+            qq |= (unsigned)cabe << bit;
+        }
+        const unsigned neg = (unsigned)va[j] >> 31;
+        aqs[j * 32 + lane] = (short)((qq ^ (0u - neg)) + neg);
     }
-    const unsigned neg = (unsigned)ua >> 31;
-    aq[t * 256 + tid] = (short)((qq ^ (0u - neg)) + neg);
-    if (tid == 0)
-        ea[t] = __fmul_rn(__fmul_rn((float)umax, C16), __int_as_float((int)(Ea - 21u) << 23));
+    if (lane == 0)
+        *eas = __fmul_rn(__fmul_rn((float)umax, C16), __int_as_float((int)(Ea - 21u) << 23));
 }
 
-// Pide a shared los fragmentos B de down de la tarea d (los 16 pasos de k del cuarto del warp).
-__device__ __forceinline__ void pedir_down(const Arg& A, unsigned d, Compartida& S)
+// Down de la tarea d (un bloque): los fragmentos B (pesos) y A (xq de las T filas; los warps
+// 0-3 piden los de su cuarto de K, que comparten con los 4-7) a shared por cp.async, todo pedido
+// antes de esperar nada; mma, suma de los 4 cuartos de K en shared; acc de las T filas.
+extern "C" __global__ void __launch_bounds__(256)
+sk81_down(Arg A)
 {
-    const unsigned lane = threadIdx.x & 31, wp = threadIdx.x >> 5, g = lane >> 2, tg = lane & 3;
-    const unsigned s = d / 17, j = 2 * (d % 17) + (wp >> 2), kq = wp & 3;
-    const unsigned n = j * 8 + g;
-    const int8_t* src = A.qd + (size_t)min(n, (unsigned)A.R - 1) * 8192 + s * 2048 + kq * 512 + tg * 8;
-#pragma unroll
-    for (int kk = 0; kk < 16; ++kk) cp8(&S.wd[wp][kk][lane], src + kk * 32);
-}
-
-// A2 de la tarea d: B de shared (desde_s) o de la global; acc de las T filas.
-template <bool DESDE_S>
-__device__ __forceinline__ void down(const Arg& A, unsigned d, Compartida& S)
-{
+    extern __shared__ __align__(16) unsigned char dyn[];
+    CDown& S = *reinterpret_cast<CDown*>(dyn);
+    const unsigned d = blockIdx.x;
     const unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, tg = lane & 3;
-    const unsigned s = d / 17, j = 2 * (d % 17) + (wp >> 2), kq = wp & 3;
-    const unsigned n = j * 8 + g;
+    const unsigned s = d / 17, kq = wp & 3;
     const int T = A.T;
     const unsigned m0 = g < (unsigned)T ? 0xffffffffu : 0u, m1 = g + 8 < (unsigned)T ? 0xffffffffu : 0u;
+    const unsigned n = (2 * (d % 17) + (wp >> 2)) * 8 + g;
     const unsigned mn = n < (unsigned)A.R ? 0xffffffffu : 0u;
     const size_t base = (size_t)s * 2048 + kq * 512 + tg * 8;
-    const int8_t* x0 = A.xq + (size_t)min(g, (unsigned)T - 1) * 8192 + base;
-    const int8_t* x1 = A.xq + (size_t)min(g + 8, (unsigned)T - 1) * 8192 + base;
     const int8_t* wq = A.qd + (size_t)min(n, (unsigned)A.R - 1) * 8192 + base;
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) cp8(&S.wd[wp][kk][lane], wq + kk * 32);
+    if (wp < 4) {
+        const int8_t* x0 = A.xq + (size_t)min(g, (unsigned)T - 1) * 8192 + base;
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) cp8(&S.xa[0][kq][kk][lane], x0 + kk * 32);
+        if (T > 8) {
+            const int8_t* x1 = A.xq + (size_t)min(g + 8, (unsigned)T - 1) * 8192 + base;
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) cp8(&S.xa[1][kq][kk][lane], x1 + kk * 32);
+        }
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+    asm volatile("cp.async.wait_all;\n" ::);
+    __syncthreads();
     int c[4] = {0, 0, 0, 0};
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
-        const uint2 a0 = __ldcg(reinterpret_cast<const uint2*>(x0 + kk * 32));
-        uint2 a1 = make_uint2(0u, 0u);
-        if (T > 8) a1 = __ldcg(reinterpret_cast<const uint2*>(x1 + kk * 32));
-        const uint2 b = DESDE_S ? S.wd[wp][kk][lane] : *reinterpret_cast<const uint2*>(wq + kk * 32);
+        const uint2 a0 = S.xa[0][kq][kk][lane];
+        const uint2 a1 = T > 8 ? S.xa[1][kq][kk][lane] : make_uint2(0u, 0u);
+        const uint2 b = S.wd[wp][kk][lane];
         mma_s8(c, a0.x & m0, a1.x & m1, a0.y & m0, a1.y & m1, b.x & mn, b.y & mn);
     }
-    __syncthreads();  // red la uso la tarea anterior
     S.red[wp >> 2][kq][g][tg * 2] = c[0];
     S.red[wp >> 2][kq][g][tg * 2 + 1] = c[1];
     S.red[wp >> 2][kq][g + 8][tg * 2] = c[2];
@@ -442,145 +439,74 @@ __device__ __forceinline__ void down(const Arg& A, unsigned d, Compartida& S)
             ((S.red[u][0][r][cc] + S.red[u][1][r][cc]) + S.red[u][2][r][cc]) + S.red[u][3][r][cc];
 }
 
-// Barrera de grilla con tope (la de SK-55). ya: el bloque ya cayo, solo suma su boleto.
-__device__ __forceinline__ bool barrera(unsigned long long* ctr, unsigned* err, unsigned* aviso,
-                                        bool ya, Compartida& S)
+// T filas (1 a 16). Ver Arg; xq, ex, acc: trabajo [T][8192] int8, [T][4], [T][4][272] int32 (aq y
+// ea no se usan: quedan en shared). y e iny con pasos sy y si (0: la fila de ceros, sin pendiente).
+// R: filas de qd (272 o 256); C: columnas de down/inject (260 o 256).
+extern "C" __global__ void __launch_bounds__(256)
+sk81_norma(Arg A)
 {
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence();
-        const unsigned long long ticket = atomicAdd(ctr, 1ull);
-        const unsigned long long meta = (ticket / NB + 1) * NB + META81;
-        unsigned sc = ya ? 1u : (*(volatile unsigned*)err & 1u);
-        if (!sc) {
-            const unsigned long long t0 = reloj_ns();
-            while (*(volatile unsigned long long*)ctr < meta) {
-                if (reloj_ns() - t0 > TOPE81_NS) {
-                    atomicOr(err, 1u);
-                    *(volatile unsigned*)aviso = 1u;
-                    sc = 1u;
-                    break;
-                }
-            }
-        }
-        __threadfence();
-        S.sc = sc;
-    }
-    __syncthreads();
-    return S.sc != 0;
+    __shared__ __align__(16) CNorma S;
+    norma_q8(A, blockIdx.x >> 2, blockIdx.x & 3, S);
 }
 
-// T filas (1 a 16). Ver Arg; xq, ex, acc, aq, ea: trabajo [T][8192] int8, [T][4], [T][4][272]
-// int32, [T][256] int16, [T]. y e iny con pasos sy y si (0: la fila de ceros, sin pendiente).
-// R: filas de qd (272 o 256); C: columnas de down/inject (260 o 256).
-extern "C" __global__ void __launch_bounds__(256, 2)
-sk81_hc_lectura_a8(Arg A, unsigned long long* ctr, unsigned* err, unsigned* aviso)
+extern "C" __global__ void __launch_bounds__(256)
+sk81_up(Arg A)
 {
-    __shared__ __align__(16) Compartida S;
+    __shared__ __align__(16) CUp S;
     const unsigned b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
     const unsigned g = lane >> 2, tg = lane & 3;
     const int T = A.T;
-    const bool es_down = b >= DOWN0;
-
-    // al entrar: down a shared (cp.async) y up a registros, sin esperar
-    if (es_down) pedir_down(A, b - DOWN0, S);
-    asm volatile("cp.async.commit_group;\n" ::);
+    // al entrar: los pesos de up del bloque a shared, sin esperar
     const unsigned sB = wp & 3, u = wp >> 2, c0 = b * 16;
-    const unsigned fila_w = sB * 2048 + c0 + u * 8 + g;  // la fila de up del fragmento B
-    uint2 bu[8];
+    const int8_t* src = A.qu + (size_t)(sB * 2048 + c0 + u * 8 + g) * 256 + tg * 8;
 #pragma unroll
-    for (int kk = 0; kk < 8; ++kk)
-        bu[kk] = *reinterpret_cast<const uint2*>(A.qu + (size_t)fila_w * 256 + kk * 32 + tg * 8);
+    for (int kk = 0; kk < 8; ++kk) cp8(&S.wu[wp][kk][lane], src + kk * 32);
+    asm volatile("cp.async.commit_group;\n" ::);
     const float2 su2 = *reinterpret_cast<const float2*>(A.su + sB * 2048 + c0 + u * 8 + tg * 2);
-
-    bool caido = false;
-    int hechas = 0;
-#if ABL81 != 2
-#if ABL81 != 4 && ABL81 != 1
-    if (b < 4u * T) norma_q8(A, b >> 2, b & 3, S);
-#endif
-    caido = barrera(ctr, err, aviso, false, S);
-    hechas = 1;
-    if (!caido) {
-#if ABL81 != 5 && ABL81 != 1
-        if (es_down) {
-            asm volatile("cp.async.wait_all;\n" ::);
-            __syncwarp();
-            down<true>(A, b - DOWN0, S);
-        }
-#endif
-        caido = barrera(ctr, err, aviso, false, S);
-        hechas = 2;
-    }
-    if (!caido) {
-#if ABL81 != 6 && ABL81 != 1
-        if (b < (unsigned)T) a16(A, b, S);
-#endif
-        caido = barrera(ctr, err, aviso, false, S);
-        hechas = 3;
-    }
-    if (caido) {
-        asm volatile("cp.async.wait_all;\n" ::);
+    // mientras: a int16 de cada fila, un warp por fila
 #pragma unroll 1
-        for (unsigned q = 0; q < 4u * T; ++q) norma_q8(A, q >> 2, q & 3, S);
-        __syncthreads();
-#pragma unroll 1
-        for (unsigned d = 0; d < TAREAS_DOWN; ++d) down<false>(A, d, S);
-        __syncthreads();
-#pragma unroll 1
-        for (unsigned t = 0; t < (unsigned)T; ++t) a16(A, t, S);
-        for (; hechas < 3; ++hechas) barrera(ctr, err, aviso, true, S);
-    }
-#endif  // ABL81 != 2
-
-#if ABL81 == 0 || ABL81 >= 4
-    // B: up con mma (a int16 = 256 hi + lo), sigmoide y promedio de streams
+    for (unsigned t = wp; t < (unsigned)T; t += 8) a16_warp(A, t, S.aq[t], &S.ea[t], b == 0);
     asm volatile("cp.async.wait_all;\n" ::);
+    __syncthreads();
     int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0};
-    const short* a0p = A.aq + (size_t)min(g, (unsigned)T - 1) * 256 + tg * 8;
-    const short* a1p = A.aq + (size_t)min(g + 8, (unsigned)T - 1) * 256 + tg * 8;
+    const short* a0p = S.aq[min(g, (unsigned)T - 1)] + tg * 8;
+    const short* a1p = S.aq[min(g + 8, (unsigned)T - 1)] + tg * 8;
     const unsigned m0 = g < (unsigned)T ? 0xffffffffu : 0u, m1 = g + 8 < (unsigned)T ? 0xffffffffu : 0u;
 #pragma unroll
     for (int kk = 0; kk < 8; ++kk) {
-        const uint4 v0 = __ldcg(reinterpret_cast<const uint4*>(a0p + kk * 32));
-        uint4 v1 = make_uint4(0u, 0u, 0u, 0u);
-        if (T > 8) v1 = __ldcg(reinterpret_cast<const uint4*>(a1p + kk * 32));
+        const uint4 v0 = *reinterpret_cast<const uint4*>(a0p + kk * 32);
+        const uint4 v1 = *reinterpret_cast<const uint4*>(a1p + kk * 32);
+        const uint2 bw = S.wu[wp][kk][lane];
         // bytes altos (s8) y bajos (u8) de los int16: 4 por registro, en el orden de k
         const unsigned h0 = __byte_perm(v0.x, v0.y, 0x7531) & m0, l0 = __byte_perm(v0.x, v0.y, 0x6420) & m0;
         const unsigned h2 = __byte_perm(v0.z, v0.w, 0x7531) & m0, l2 = __byte_perm(v0.z, v0.w, 0x6420) & m0;
         const unsigned h1 = __byte_perm(v1.x, v1.y, 0x7531) & m1, l1 = __byte_perm(v1.x, v1.y, 0x6420) & m1;
         const unsigned h3 = __byte_perm(v1.z, v1.w, 0x7531) & m1, l3 = __byte_perm(v1.z, v1.w, 0x6420) & m1;
-        mma_s8(ch, h0, h1, h2, h3, bu[kk].x, bu[kk].y);
-        mma_u8(cl, l0, l1, l2, l3, bu[kk].x, bu[kk].y);
+        mma_s8(ch, h0, h1, h2, h3, bw.x, bw.y);
+        mma_u8(cl, l0, l1, l2, l3, bw.x, bw.y);
     }
     // c0, c1: fila de token g, canales 2 tg, 2 tg + 1 del fragmento; c2, c3: fila g + 8
-    float* cs = reinterpret_cast<float*>(S.buf);  // [16 filas][4 streams][16 canales]
-    __syncthreads();
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const unsigned r = g + (e >> 1) * 8;
         if (r < (unsigned)T) {
             const int acc = ch[e] * 256 + cl[e];
             const float sue = (e & 1) ? su2.y : su2.x;
-            const float lg = __fmul_rn(__fmul_rn(__int2float_rn(acc), __ldcg(A.ea + r)), sue);
-            cs[(r * 4 + sB) * 16 + u * 8 + tg * 2 + (e & 1)] = rec_det(__fadd_rn(1.f, exp_det(-lg)));
+            const float lg = __fmul_rn(__fmul_rn(__int2float_rn(acc), S.ea[r]), sue);
+            S.cs[r][sB][u * 8 + tg * 2 + (e & 1)] = rec_det(__fadd_rn(1.f, exp_det(-lg)));
         }
     }
     __syncthreads();
-    {
-        const unsigned r = tid >> 4, cc = tid & 15;
-        if (r < (unsigned)T) {
-            float m = 0.f;
+    const unsigned r = tid >> 4, cc = tid & 15;
+    if (r < (unsigned)T) {
+        float m = 0.f;
 #pragma unroll
-            for (int q = 0; q < 4; ++q)
-                m = __fmaf_rn(cs[(r * 4 + q) * 16 + cc],
-                              __bfloat162float(__ldcg(A.xn + (size_t)r * 8192 + q * 2048 + c0 + cc)), m);
-            A.ent[(size_t)r * 2048 + c0 + cc] = __float2bfloat16_rn(__fmul_rn(m, 0.25f));
-        }
+        for (int q = 0; q < 4; ++q)
+            m = __fmaf_rn(S.cs[r][q][cc],
+                          __bfloat162float(__ldcg(A.xn + (size_t)r * 8192 + q * 2048 + c0 + cc)), m);
+        A.ent[(size_t)r * 2048 + c0 + cc] = __float2bfloat16_rn(__fmul_rn(m, 0.25f));
     }
-#endif
 }
-
 // Solo medida (el piso de la prueba de kernel): lee n16 bloques de 16 bytes una vez, con la
 // grilla que se le de, y escribe un xor por bloque (que no se elimine la lectura). n16 = 0: el
 // costo de un lanzamiento vacio.

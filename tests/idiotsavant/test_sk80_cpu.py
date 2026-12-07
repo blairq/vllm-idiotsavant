@@ -157,7 +157,7 @@ def test_varias_filas_es_fila_por_fila():
 NVCC = pathlib.Path("/usr/local/cuda/bin/nvcc")
 CONTRATO = ("sk80_hc_lectura_a8", "sk55_hc_lectura_i8", "sk53_hc_norma_down_i8",
             "sk54_hc_compuerta_i8")
-CONTRATO81 = ("sk81_hc_lectura_a8", "sk81_piso")
+CONTRATO81 = ("sk81_norma", "sk81_down", "sk81_up", "sk81_piso")
 
 
 @pytest.mark.skipif(not NVCC.exists(), reason="necesita nvcc (no la placa)")
