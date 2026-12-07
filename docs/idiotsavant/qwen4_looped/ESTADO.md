@@ -411,6 +411,10 @@ está en medición (fila 32): en una muestra de 262.144 filas (`ple_int4_q4.py m
 con escalas fp32, frente al 9,83 % de int4g32 contra el FP8 (queda en 9,89 %);
 `int4g32p` (potencias de 2) da 11,71 %. Falta el pareado en los tres textos
 (COMO_PROBAR «Confirmación de la tabla PLE»).
+Con S' = fp16(16 S / 255) guardada (formato fijado, fila 32) da 0,62 % igual; ningún
+grupo con s_g/S < 1/16 en 1.048.576. Escritos el conversor (`convertir_ple_q4.py`) y
+la carga detrás de `VLLM_Q4_PLE_INT4` (`vllm/idiotsavant/ple_int4g32m.py`, búsqueda
+de referencia en torch); la tabla real sin convertir (comando en COMO_PROBAR).
 
 ## Qué hacer ahora
 

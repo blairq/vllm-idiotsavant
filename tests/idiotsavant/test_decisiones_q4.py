@@ -105,7 +105,7 @@ def test_receta_de_la_candidata_de_hoy():
 
 
 def test_receta_con_hc_a8_e_int8_no_avisa():
-    filas = _receta(_registro(hc="SK-80 (entrada int8, w8a8h16)"), ple="int4g32")
+    filas = _receta(_registro(hc="SK-80 (entrada int8, w8a8h16)"), ple="int4g32m")
     assert [m for m, _ in filas] == ["ok "] * 6
 
 
@@ -151,7 +151,12 @@ def test_pendientes_de_la_receta_con_fecha_y_quien_los_cierra():
     for pieza, por_servido in receta_q4.PENDIENTES.items():
         for servido, (desde, cierra, archivo) in por_servido.items():
             assert re.fullmatch(r"\d{4}-\d\d-\d\d", desde) and cierra, (pieza, servido)
-            assert not (archivo and (RAIZ / archivo).exists()), (
+            ruta = RAIZ / archivo
+            if archivo.startswith("datos/"):
+                import candado_gpu
+
+                ruta = candado_gpu.datos().parent / archivo
+            assert not (archivo and ruta.exists()), (
                 f"{archivo} ya esta: {pieza}={servido} deja de ser AVISO (sacarlo de "
                 "receta_q4.PENDIENTES y actualizar DECISIONES.md)")
 

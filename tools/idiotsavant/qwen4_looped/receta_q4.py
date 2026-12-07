@@ -33,16 +33,17 @@ import struct
 
 TP = 2
 # Lo que todavia se sirve distinto de lo decidido, a sabiendas: {pieza: {servido:
-# (desde, lo que lo cierra, archivo que aparece al unirlo o "")}}. Cuando el archivo
-# existe en el arbol, test_decisiones_q4.py falla hasta que se saque de aca: desde ahi
+# (desde, lo que lo cierra, archivo que aparece al unirlo o "")}}. El archivo es del
+# arbol o, si empieza con datos/, de la carpeta de datos (candado_gpu.datos()). Cuando
+# existe, test_decisiones_q4.py falla hasta que se saque de aca: desde ahi
 # lo servido viejo es MAL (y se actualiza DECISIONES.md en el mismo commit).
 PENDIENTES = {
     "hc": {"w8fh": ("2026-12-07", "SK-80 con --hc-a8 (claude/qwen4-hc-a8 25a5f418b5)",
                     "vllm/idiotsavant/kernels/cuda/sk80_hc_lectura_a8.cu")},
     "ple": {"fp8": ("2026-12-07",
-                    "conversor FP8 -> int4g32 (formato en medicion, DECISIONES fila "
-                    "32) y SK-51 int4 de wt/qsa-prefill",
-                    "tools/idiotsavant/qwen4_looped/convertir_ple_q4.py")},
+                    "la tabla convertida a int4g32m (convertir_ple_q4.py, comando en "
+                    "COMO_PROBAR) y SK-51 int4 de wt/qsa-prefill",
+                    "datos/q4-w4r368-ple4/ple_int4g32m.json")},
 }
 
 
@@ -63,8 +64,8 @@ def huella_checkpoint(d: pathlib.Path) -> str:
     return h.hexdigest()[:12]
 
 
-# U8: la fila int4g32 empaquetada (nibbles y escalas en 72 B, DECISIONES fila 32).
-FORMATOS_PLE = {"F8_E4M3": "fp8", "I8": "int8", "BF16": "bf16", "U8": "int4g32"}
+# U8: la fila int4g32m empaquetada (72 B, DECISIONES fila 32; ple_int4g32m.py).
+FORMATOS_PLE = {"F8_E4M3": "fp8", "I8": "int8", "BF16": "bf16", "U8": "int4g32m"}
 
 
 def formato_ple(d: pathlib.Path) -> str:

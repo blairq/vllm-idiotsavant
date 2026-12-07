@@ -1131,20 +1131,23 @@ def test_variantes_de_la_tabla_ple(chico, tmp_path, monkeypatch):
 
 
 def test_int4g32m_es_la_cuenta_entera_del_kernel():
-    """int4g32m: los nibbles son los de int4g32, S en fp16, m_g = round(255 s_g / S) y
-    int8 = (v m_g + 8) >> 4 hecho a mano entero por entero (la cuenta que hara la
-    busqueda, sin punto flotante); la salida es ese int8 por 16 S / 255. int4g32p:
-    int8 = v << e_g con e_g la menor que cubre la escala del grupo."""
+    """int4g32m: los nibbles son los de int4g32, m_g = round(255 s_g / S) con la S
+    exacta, S' = fp16(16 S / 255) guardada e int8 = (v m_g + 8) >> 4 hecho a mano
+    entero por entero (la cuenta de la busqueda, sin punto flotante); la salida es ese
+    int8 por S'. Fila toda cero: m y S' en cero. int4g32p: int8 = v << e_g con e_g la
+    menor que cubre la escala del grupo."""
     est = sim.estudio_ple
     g = torch.Generator().manual_seed(3)
     x = torch.randn(64, 128, generator=g) * torch.rand(64, 1, generator=g)
     x[0, :32] *= 1e-3
     x[1] = 0
-    q, m, S = est.int4g32_partes(x, "int4g32m")
+    q, m, Sp = est.int4g32_partes(x, "int4g32m")
     s = x.reshape(64, 4, 32).abs().amax(-1).clamp_min(1e-30) / 7
+    S = s.amax(-1)
     ref = (x.reshape(64, 4, 32) / s[..., None]).round().clamp(-7, 7)
     assert torch.equal(q.reshape(64, 4, 32).float(), ref)
-    assert S.dtype == torch.float16 and int(m[1].sum()) == 0
+    assert Sp.dtype == torch.float16 and int(m[1].sum()) == 0 and float(Sp[1]) == 0
+    assert torch.equal(Sp[2:], (16 * S[2:] / 255).half())
     q8, esc = est.int4g32_entero(x, "int4g32m")
     for i in (0, 2, 63):
         for j in (0, 31, 64, 127):
@@ -1153,7 +1156,7 @@ def test_int4g32m_es_la_cuenta_entera_del_kernel():
             assert mg == min(255, int(torch.tensor(255 * float(s[i, j // 32])
                                                    / float(S[i])).round()))
     assert int(q8.abs().max()) <= 127
-    torch.testing.assert_close(esc, S.float() * 16 / 255)
+    assert torch.equal(esc, Sp.float())
     y = est.variante_filas(x, "int4g32m")
     assert torch.equal(y, q8.float() * esc[:, None])
     assert float((y - x).norm() / x.norm()) < 1.02 * float(

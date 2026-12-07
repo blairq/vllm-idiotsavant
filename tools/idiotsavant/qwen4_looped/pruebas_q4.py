@@ -1404,6 +1404,24 @@ def revisar_ple_sk(log: pathlib.Path, panel: Panel) -> None:
         raise SystemExit(f"VLLM_Q4_PLE_SK=1 no llego entero al modelo: ver {log}")
 
 
+def revisar_ple_int4(log: pathlib.Path, panel: Panel) -> None:
+    """Fila ``llave PLE4``: los dos rangos cargaron la tabla int4g32m (``[PLE
+    int4g32m] tabla de este rango: N filas de 72 B``) con las filas de ``FILAS_PLE``."""
+    texto = log.read_text(errors="replace")
+    vistas = {int(r): (int(n), int(b), donde) for r, n, b, donde in re.findall(
+        r"Worker_TP(\d+).*?\[PLE int4g32m\] tabla de este rango: (\d+) filas de "
+        r"(\d+) B \(([^)]*)\)", texto)}
+    esperadas = {r: b - a for r, (a, b) in FILAS_PLE.items()}
+    ok = (set(vistas) == set(esperadas)
+          and all(vistas[r][0] >= esperadas[r] and vistas[r][1] == 72
+                  for r in esperadas))
+    panel.anotar(f"llave PLE4   {'ok ' if ok else 'MAL'} VLLM_Q4_PLE_INT4=1: por rango "
+                 f"{[vistas.get(r) for r in sorted(esperadas)]}, filas propias "
+                 f"{[esperadas[r] for r in sorted(esperadas)]}")
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_PLE_INT4=1 no llego entero al modelo: ver {log}")
+
+
 def revisar_lm_head(log: pathlib.Path, panel: Panel, bf16: bool) -> bool:
     """Fila ``lm_head``: lo que cada rango escribio de su lm_head ya cargado
     (``[Q4 lm_head]`` de vllm/idiotsavant/lm_head_q4.py: clase, metodo, dtype del peso,
@@ -1610,4 +1628,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import panel_q4
+
+    panel_q4.principal(main)

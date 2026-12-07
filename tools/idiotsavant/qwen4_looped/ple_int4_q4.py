@@ -42,6 +42,7 @@ def medir_filas(x: torch.Tensor) -> dict:
         }
 
     out = {"filas": int(x.shape[0]), "int4g32_vs_fp8": err(ref, x)}
+    out["grupos"] = grupos(x)
     s = x.reshape(len(x), -1, 32).abs().amax(-1).clamp_min(1e-30) / 7
     q_ref = (x.reshape(len(x), -1, 32) / s[..., None]).round().clamp(-7, 7)
     for v in VARIANTES:
@@ -53,6 +54,30 @@ def medir_filas(x: torch.Tensor) -> dict:
                 torch.equal(q.reshape(q_ref.shape).float(), q_ref)
             )
     return out
+
+
+def grupos(x: torch.Tensor) -> dict:
+    """Distribucion de s_g / S por grupo (S = max de la fila): por debajo de 1/16 el
+    multiplicador m_g < 16 y el corrimiento >> 4 junta niveles de v. Mas las filas
+    cuya S' = fp16(16 S / 255) cae en cero o en subnormal."""
+    s = x.reshape(len(x), -1, 32).abs().amax(-1).clamp_min(1e-30) / 7
+    S = s.amax(-1)
+    r = (s / S[:, None]).reshape(-1).numpy()
+    _, m, Sp = estudio_ple.int4g32_partes(x, "int4g32m")
+    cero = x.abs().amax(-1) == 0
+    sub = (Sp.float().abs() < 2.0**-14) & ~cero
+    return {
+        "n": int(r.size),
+        "bajo_1_16": int((r < 1 / 16).sum()),
+        "bajo_1_8": int((r < 1 / 8).sum()),
+        "bajo_1_4": int((r < 1 / 4).sum()),
+        "cuantiles": {
+            str(q): float(np.quantile(r, q)) for q in (0.0001, 0.001, 0.01, 0.1, 0.5)
+        },
+        "m_bajo_16": int((m.reshape(-1) < 16).sum()),
+        "filas_cero": int(cero.sum()),
+        "filas_sp_cero_o_subnormal": int(sub.sum()),
+    }
 
 
 def medir(fp8: str, n: int, semilla: int) -> dict:

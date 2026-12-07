@@ -157,14 +157,32 @@ def _get_ple_embedding_quant_method(
     prefix: str,
     ple_fp8: bool = False,
     en_ram: bool = False,
+    formato: str = "",
 ) -> QuantizeMethodBase | None:
     """Select global-scale FP8 only for quantized PLE checkpoint shards.
 
     ``ple_fp8`` (text config) marks a checkpoint whose PLE table is FP8 with a global
     scale while the rest uses another scheme, e.g. compressed-tensors W4. ``en_ram``
     (``ple_en_ram``, e.g. through ``--hf-overrides``) keeps that table in pinned RAM.
+    [qwen4] ``formato`` (``ple_formato`` of the text config) ``int4g32m`` goes only
+    with ``VLLM_Q4_PLE_INT4=1`` and the other way round (vllm/idiotsavant/
+    ple_int4g32m.py); a mismatch is a load error.
     """
 
+    if formato or envs.VLLM_Q4_PLE_INT4:
+        from vllm.idiotsavant import ple_int4g32m
+
+        if formato != ple_int4g32m.FORMATO or not envs.VLLM_Q4_PLE_INT4:
+            raise ValueError(
+                f"tabla PLE: el checkpoint dice ple_formato={formato!r} y "
+                f"VLLM_Q4_PLE_INT4={int(envs.VLLM_Q4_PLE_INT4)}; van juntos "
+                f"({ple_int4g32m.FORMATO} con 1, nada con 0)"
+            )
+        if envs.VLLM_Q4_PLE_SK:
+            raise ValueError(
+                "VLLM_Q4_PLE_SK=1 con la tabla int4g32m: SK-51 todavia lee solo FP8"
+            )
+        return ple_int4g32m.Qwen4ExpPLEInt4g32mMethod(en_ram)
     if ple_fp8:
         return Qwen4ExpPLEFp8EmbeddingMethod(en_ram)
     if not isinstance(quant_config, Fp8Config):
@@ -358,6 +376,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 f"{prefix}.ngram_embedding",
                 bool(getattr(config, "ple_fp8", False)),
                 bool(getattr(config, "ple_en_ram", False)),
+                str(getattr(config, "ple_formato", "") or ""),
             ),
         )
         self.register_buffer(
@@ -569,7 +588,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     0,
                     min(shard_size, embedding.org_vocab_size - checkpoint_start),
                 )
-                expected_shape = (expected_rows, embedding.embedding_dim)
+                columnas = embedding.embedding_dim
+                if getattr(embedding.quant_method, "int4g32m", False):
+                    from vllm.idiotsavant.ple_int4g32m import bytes_fila
+
+                    columnas = bytes_fila(columnas)
+                expected_shape = (expected_rows, columnas)
                 if tuple(loaded_weight.shape) != expected_shape:
                     raise ValueError(
                         f"Shape mismatch for PLE embedding shard {shard_index}: "
@@ -684,6 +708,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         """Dequantize PLE lookup output."""
 
         if not is_fp8(embeddings):
+            metodo = getattr(self.ple_embedding.ngram_embedding, "quant_method", None)
+            if getattr(metodo, "int4g32m", False):
+                # [qwen4] la busqueda de referencia int4g32m entrega fp32
+                return embeddings.to(output_dtype)
             return embeddings
         weight_scale = self._get_embedding_weight_scale()
         if weight_scale is None:

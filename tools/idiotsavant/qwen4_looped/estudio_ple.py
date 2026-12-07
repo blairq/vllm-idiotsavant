@@ -174,10 +174,11 @@ def fp8_global(x: torch.Tensor, escala: float) -> torch.Tensor:
 #           disco, otra vez (el error cuadratico se duplica).
 #   cero    la PLE anulada: cota de cuanto pesa la tabla.
 #   int4g32n int4g32 con la norma de la fila restaurada.
-#   int4g32m la cuenta entera del kernel de busqueda propuesto (07-12, en medicion): los
-#           nibbles de int4g32 (misma escala s_g = max/7 del grupo), S = max_g s_g en
-#           fp16, m_g = round(255 s_g / S) en u8 por grupo; el kernel entrega
-#           int8 = (v m_g + 8) >> 4 con una escala por fila 16 S / 255. 72 B por fila.
+#   int4g32m la cuenta entera de la busqueda (DECISIONES fila 32, fijada el 07-12): los
+#           nibbles de int4g32 (misma escala s_g = max/7 del grupo), S = max_g s_g,
+#           m_g = round(255 s_g / S) en u8 por grupo y S' = fp16(16 S / 255) guardada;
+#           el kernel entrega int8 = (v m_g + 8) >> 4 con la escala S'. 72 B por fila
+#           (`int4g32_partes`; el conversor es vllm/idiotsavant/ple_int4_q4.py).
 #   int4g32p alternativa sin redondeo en el kernel: escala del grupo S 2^(e_g - 4) con
 #           e_g en 0..4 (la menor que cubre s_g), los nibbles con esa escala e
 #           int8 = v << e_g, escala por fila S / 16 (S en fp16). 72 B por fila.
@@ -224,19 +225,29 @@ def intn_grupo(x: torch.Tensor, qmax: int, grupo: int) -> torch.Tensor:
 
 def int4g32_partes(x: torch.Tensor, v: str = "int4g32m"):
     """Lo que guarda la fila en int4g32m / int4g32p: (nibbles v int8 [n, d] en
-    [-7, 7], por grupo m_g (u8, int4g32m) o e_g (0..4, int4g32p) [n, G], S fp16 [n]).
-    Grupos de 32 (la fila entera si es mas corta, como `intn_grupo`)."""
+    [-7, 7], por grupo m_g (u8, int4g32m) o e_g (0..4, int4g32p) [n, G], escala fp16
+    [n]). Grupos de 32 (la fila entera si es mas corta, como `intn_grupo`).
+
+    int4g32m (DECISIONES fila 32), en este orden y en fp32: s_g = max(|x_g|, 1e-30)/7,
+    S = max_g s_g, v = round(x / s_g) en [-7, 7], m_g = round(255 s_g / S) en [0, 255],
+    S' = fp16(16 S / 255) (lo que se guarda: la escala de salida). Fila toda cero: m y
+    S' en cero. int4g32p: S en fp16 y la escala del grupo S 2^(e_g - 4)."""
     n, d = x.shape
     gr = min(32, d)
     g = x.reshape(n, d // gr, gr)
-    s = g.abs().amax(-1).clamp_min(1e-30) / 7
+    a = g.abs().amax(-1)
+    s = a.clamp_min(1e-30) / 7
+    if v == "int4g32m":
+        S = s.amax(-1)
+        q = (g / s[..., None]).round().clamp(-7, 7)
+        m = (255 * s / S[:, None]).round().clamp(0, 255)
+        cero = a.amax(-1) == 0
+        m[cero] = 0
+        Sp = (16 * S / 255).half()
+        Sp[cero] = 0
+        return q.reshape(n, d).to(torch.int8), m.to(torch.uint8), Sp
     S = s.amax(-1).half()
     Sf = S.float()
-    if v == "int4g32m":
-        q = (g / s[..., None]).round().clamp(-7, 7)
-        m = torch.where(Sf[:, None] > 0, (255 * s / Sf[:, None]).round(),
-                        torch.zeros_like(s)).clamp(0, 255)
-        return q.reshape(n, d).to(torch.int8), m.to(torch.uint8), S
     e = torch.full_like(s, 4, dtype=torch.int64)
     for k in range(4, -1, -1):
         e = torch.where(s <= Sf[:, None] * 2.0 ** (k - 4), torch.full_like(e, k), e)
@@ -253,7 +264,7 @@ def int4g32_entero(x: torch.Tensor, v: str = "int4g32m"):
     q = q.reshape(n, m.shape[1], -1).to(torch.int32)
     if v == "int4g32m":
         q8 = (q * m.to(torch.int32)[..., None] + 8) >> 4
-        esc = S.float() * 16 / 255
+        esc = S.float()
     else:
         q8 = q << m.to(torch.int32)[..., None]
         esc = S.float() / 16
@@ -801,5 +812,7 @@ def _estudiar(a, panel) -> None:
 
 
 if __name__ == "__main__":
+    import panel_q4
+
     t0 = time.time()
-    main()
+    panel_q4.principal(main)

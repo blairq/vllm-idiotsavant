@@ -43,7 +43,7 @@ CANDIDATA = {
     "lm_head": "bf16",
     "hc": "w8a8h16",
     "kv": "int8",
-    "ple": "int4g32",
+    "ple": "int4g32m",
     "tp": "2",
     "activaciones": "bf16",
 }
@@ -96,6 +96,10 @@ LLAVES = (
     Llave("--ple-sk", "VLLM_Q4_PLE_SK", "ple_sk",
           "servir con VLLM_Q4_PLE_SK=1 (busqueda de la tabla PLE por SK-51)",
           "revisar_ple_sk", ("log", "panel")),
+    Llave("--ple-int4", "VLLM_Q4_PLE_INT4", "ple_int4",
+          "servir con VLLM_Q4_PLE_INT4=1 (tabla PLE int4g32m; --modelo con el "
+          "checkpoint de convertir_ple_q4.py; sin SK-51 todavia)",
+          "revisar_ple_int4", ("log", "panel")),
     Llave("--lm-head-bf16", "VLLM_Q4_LM_HEAD_BF16", "lm_head_bf16",
           "servir con VLLM_Q4_LM_HEAD_BF16=1 (el lm_head en bf16, sin PN139 ni PN77; "
           "vllm/idiotsavant/lm_head_q4.py)",
