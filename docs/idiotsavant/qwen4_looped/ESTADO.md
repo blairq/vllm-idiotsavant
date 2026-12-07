@@ -322,20 +322,20 @@ cada bloque cuantiza su stream sin esperar a los otros.
   receta del estudio da el mismo error contra fp32 (pruebas de CPU).
 - SK-53/54/55 tienen ahora su contrato PTX-FP/SASS-FP declarado en el comentario. El PTX
   sale igual que antes.
-- Falta: las pruebas en la placa (`test_sk80.py`, SK-80 y SK-81), la KL de punta a punta con
-  `--hc-lectura w8a8h16` sobre `hc_r368_a8kv8` y una corrida servida con `--hc-a8`.
+- Falta: la KL de punta a punta con `--hc-lectura w8a8h16` sobre `hc_r368_a8kv8` y una
+  corrida servida con `--hc-a8`.
 - Varias filas (2 a 16, la verificación de DFlash2): SK-81
-  (`sk81_hc_lectura_a8_filas.cu`), la misma cuenta fila por fila, en cuatro lanzamientos
-  sin cuBLAS:
-  - norma más int8 por token y stream;
-  - down con dp4a, con los pesos en registros leídos una vez para las T filas;
-  - z, silu y a int16;
-  - up con dp2a, con los pesos en shared una vez.
-
-  Down va con dp4a y no con IMMA como estaba anotado; IMMA queda como mejora a medir. Con
-  `--hc-a8` ninguna lectura de 2 a 16 filas pasa por cuBLAS; con 17 o más (prefill), el
-  camino bf16 de hoy. Lo despacha un op propio (`idiotsavant::q4_hc_lectura_a8`). El op
-  de `--hc-int8` sin `--hc-a8` no cambió.
+  (`sk81_hc_lectura_a8_filas.cu`), la misma cuenta fila por fila. Es un solo lanzamiento
+  persistente de 128 bloques con 3 barreras de grilla y mma entero (m16n8k32) en down y
+  en up; los pesos se piden al entrar. En la placa (2026-12-07) da bit a bit con
+  T = 1, 2, 3, 8, 9 y 16, pero pierde contra SK-40bbf + cuBLAS. Frío, en us:
+  T=2 33,1 contra 20,3; T=4 33,4 contra 22,0; T=8 36,3 contra 23,1; T=16 45,7 contra
+  24,5. Con T=1 tarda 28,6, contra 17,1 de SK-80. Según la ablación, las 3 barreras y la
+  grilla se llevan unos 13 us; B (up) unos 8.
+- Por eso, con `--hc-a8` las lecturas de 2 o más filas van por el camino bf16 de hoy
+  (`_sk81_sirve` en `hc_int8_q4.py`). No pasa en silencio: el registro dice "varias filas
+  por bf16" y la fila `llave HC a8` también. Lo despacha un op propio
+  (`idiotsavant::q4_hc_lectura_a8`). El op de `--hc-int8` sin `--hc-a8` no cambió.
 - El repeat de los embeddings va dentro de la primera lectura (`hc_rep` del modelo).
   `al_cargar` lo prende solo si la capa 0 lee por la HC int8 y no tiene PLE; la fila
   `llave HC a8` dice "repeat adentro" o "repeat afuera".
@@ -346,11 +346,11 @@ Fuente: el perfil `dflash+hc_sk+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_sk+t
 del 06-12 (sin A8 ni HC int8, checkpoint q4-w4) y `datos/t/pruebas.tsv`.
 
 - Con DFlash2 el objetivo no corre 1 fila en decode: cada paso verifica 8. SK-55 y SK-80
-  no se usan ahí; SK-81 es la lectura que cuenta.
+  no se usan ahí; la lectura que cuenta es la de 8 filas (SK-81, hoy más lento que cuBLAS).
 - Perfil: período de 11,5 ms. La HC por cuBLAS cuesta 1,67 ms (GEMM bf16) más 0,39 ms.
   Tokens por paso 2,41; tg de prosa 168,8 contra 173,0 sin especular; tg de código 262,8.
 - Piezas que van por un camino genérico solo por tener más de una fila:
-  - HC: resuelto con SK-81 bajo `--hc-a8`.
+  - HC: SK-81 bajo `--hc-a8` da bit a bit pero pierde contra cuBLAS; por ahora, bf16.
   - GDN: `_k_spec` (Triton) y la cinta.
   - Conv corta del PLE: en torch, con vuelta atrás.
   - Muestreo: rechazo por bloque en Triton.

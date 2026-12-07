@@ -648,8 +648,12 @@ def _carga_hc(r, uno):
             f"1 fila por {uno}\n")
 
 
+_VARIAS = "[HC a8] varias filas por bf16 (SK-81 no le gana a SK-40bbf + cuBLAS)\n"
+
+
 @pytest.mark.parametrize("uno,extra,ok", [
-    ("SK-80 (entrada int8, w8a8h16)", "", True),
+    ("SK-80 (entrada int8, w8a8h16)", _VARIAS, True),
+    ("SK-80 (entrada int8, w8a8h16)", "", False),
     ("SK-55", "", False),
     ("SK-80 (entrada int8, w8a8h16)", "la barrera de SK-80/81 llego al tope en la placa", False),
     ("SK-53 + SK-54", "VLLM_Q4_HC_A8=1 pero SK-80 no se usa en la placa", False),
@@ -661,6 +665,7 @@ def test_revisar_hc_a8(uno, extra, ok):
     bien, fila = l8.revisar_texto_a8(texto)
     assert bien is ok and fila.startswith(f"llave HC a8   {'ok ' if ok else 'MAL'}")
     assert len(fila) <= 140
+    assert ("varias filas por bf16" in fila) is (extra == _VARIAS)
     # la fila de HC int8 pide SK-80 con --hc-a8 y SK-55 sin ella (el tope de SK-80 lo
     # marca la fila de HC a8)
     carga = _carga_hc(0, uno) + _carga_hc(1, uno)

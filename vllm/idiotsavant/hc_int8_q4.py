@@ -504,8 +504,11 @@ def _lectura_fake(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
 
 
 # SK-81 (VLLM_Q4_HC_A8=1): la misma receta para 2 a FILAS_A8 filas (verificacion de
-# DFlash2), cuatro lanzamientos, cada peso leido una vez para las T filas, sin cuBLAS.
+# DFlash2), cada peso leido una vez para las T filas, sin cuBLAS. _sk81_sirve: mientras
+# SK-81 pierda contra SK-40bbf + cuBLAS (36 contra 23 us a T=8), 2 o mas filas van por el
+# camino bf16 y se anota en el registro ("varias filas por bf16").
 FILAS_A8 = 16
+_sk81_sirve = [False]
 _CU81 = "sk81_hc_lectura_a8_filas.cu"
 
 
@@ -579,7 +582,7 @@ def lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
     rep = h.shape[1] == HS
     if T == 1:
         ho, _, ent, zi = lectura_cuda80(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
-    elif 2 <= T <= FILAS_A8:
+    elif 2 <= T <= FILAS_A8 and _sk81_sirve[0]:
         ho, _, ent, zi = lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
     else:
         if rep:
@@ -603,8 +606,8 @@ def lectura_a8_op(
     su: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """La lectura con VLLM_Q4_HC_A8=1: 1 fila SK-80, 2 a 16 SK-81 (receta w8a8h16), mas
-    el camino bf16 de hoy. h [T, 2048] es el repeat de la primera lectura, adentro: ho
+    """La lectura con VLLM_Q4_HC_A8=1: 1 fila SK-80, 2 a 16 SK-81 si _sk81_sirve (receta
+    w8a8h16), el resto por el camino bf16 de hoy. h [T, 2048] es el repeat de la primera lectura, adentro: ho
     sale [T, 8192]."""
     return lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps)
 
@@ -752,11 +755,14 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
         _sk55_placa(dev)
         if _a8[0]:
             _sk80_placa(dev)
-            _sk80_placa(dev, (), "SK-81")
+            if _sk81_sirve[0]:
+                _sk80_placa(dev, (), "SK-81")
         signos_placa(dev)
         hc_q4._cero(dev)
     if _a8[0]:
         _rep_adentro(modelo, log)
+        log.info("[HC a8] %s", "varias filas por SK-81" if _sk81_sirve[0] else
+                 "varias filas por bf16 (SK-81 no le gana a SK-40bbf + cuBLAS)")
     if n["cache"] + n["convertido"]:
         try:
             from vllm.distributed import get_tensor_model_parallel_rank
