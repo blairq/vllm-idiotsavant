@@ -458,6 +458,17 @@ Bit a bit con SK-42bf (CPU: fuente contra `sk42bf_emu`; placa escrita). Detrás 
 lanza SK-42bf sobre la salida de siempre. Costo: SK-71 pasa de 94 a 120 registros
 (sigue en 2 bloques por SM) y 25,8 KB de shared; sin medir.
 
+*Huella del 27B (DECISIONES fila 35, revisado 2026-12-07)*: esta rama
+(a64792c517^..HEAD) cambia fuera de `qwen4_exp`/`idiotsavant` solo `vllm/envs.py`
+(tres `VLLM_Q4_GDN_*`, apagadas fuera de la huella por el filtro del principal; nada en
+`ignored_factors`) y `vllm/model_executor/models/config.py` (el gancho del op de corte,
+dentro de la clase de config del Qwen4 y solo con una llave prendida); los dos ya están
+en `FUERA_DE_LA_TRAZA`. No toca `qwen_gdn_linear_attn.py`, `gdn_cinta.py`, `gdn_salida.py`
+ni `gdn_meta.py` (los lee o usa sus buffers): SK-70, SK-71, `--gdn-sin-ceros`, el op y el
+`zero_()` viven en `gdn_sk70_q4.py` y `Qwen4GDNJuntas`. Al unir, `Qwen4GDNJuntas` pasa a
+heredar de `Qwen4GDN` (`gdn_q4.py` del principal): conflicto chico esperable en
+`gdn_juntas.py`.
+
 *Lo que falta*: (1) la batería en la placa y `test_sk71.py` de nuevo (prueba de [5],
 alternar SK-70/SK-71). (2) Etapa 2 según
 el diseño de arriba. (3) Guardar `d` en la cinta, después de medir. (4) Prueba a nivel
