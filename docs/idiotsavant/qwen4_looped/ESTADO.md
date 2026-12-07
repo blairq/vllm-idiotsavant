@@ -330,6 +330,39 @@ escribe 1 MiB de estado por placa), ~225 µs por paso (~3,5 %), sin medir. Emula
 fuente en CPU y cableado probados en CPU; la placa y el modelo, pendientes
 (`COMO_PROBAR.md`, "SK-70"). Números de SK desde 70 para este trabajo.
 
+**Lo que sigue en los chicos del decode (diseño, sin código; SK-71 a SK-79 reservados).**
+
+- *QSA, SK-71* (−1 a −2 lanzamientos por capa QSA, *estimado* ~30–50 µs por paso): un
+  kernel propio para T=1 que haga lo de `_fused_qk_rmsnorm_rope_gate_kernel`
+  (`fused_qk_norm_rope.py:17`, compartido: se copia, no se toca; llamado desde
+  `qsa.py:410` en el tramo compilado) y lo de `_qsa_pre_indexer_kernel`
+  (`ops/qsa_pre_indexer.py:91`, llamado en `indexer_qsa.py:253`, dentro del op opaco),
+  que no dependen uno del otro. Para fundirlos el forward de la QSA tiene que pasar el
+  qkv crudo al op (`qsa.py:405-410` y la firma de `qwen4_exp_qsa_with_output`) detrás
+  de una llave. Lo difícil es el pre-indexador: anillo de estado, grupos de 4 que se
+  cierran con su cola de posiciones y MRoPE; la emulación tiene que cubrir los cuatro
+  casos del grupo (abierto, cierra en este token, primer token, relleno). Fuera en el
+  mismo paso: `w + 1` y `w + norm_beta` al cargar (`qsa_pre_indexer.py:69`,
+  `fused_qk_norm_rope.py:70/92`), `/D`, `/head_dim` y `/COMPRESS_RATIO` como producto
+  (`:70`, `:68`, `:268`; el último hoy es `div.full`, aproximado), cos y sin con una
+  carga en vez de tres sumadas en bf16 (`:44/49`). `sk47` no entra: escribe la KV int8
+  con su propia rotación (bit a bit contra su emulación); sumarlo seria −1 más pero
+  obliga a copiarlo entero. Choca con `wt/qsa-prefill` en `indexer_qsa.py` (parámetro
+  `seleccionar=`): el cambio ahí se limita a la llamada de la línea 253.
+- *Sigmoide de la salida de la QSA* (`qsa.py:437-439`, `triton_poi_fused_mul_q4_a8_q8_sigmoid`,
+  10 × 1,28 µs): va en el prólogo del GEMV W4A8 de `wt/w4` (lee la compuerta, la
+  aplica y rota e int8 la fila en el mismo kernel). No se hace acá.
+- *PLE, SK-72* (~15 lanzamientos eager → 1, *estimado* ~20 µs por paso): la conv corta
+  de decode (`ple_layer.py:731-796`, `_short_conv_dilated_decode_batched`, más el
+  `zeros_like` de `:1250`) en un kernel por canal de los 8192: índice del bloque (nulo →
+  salida 0 y no escribe), los 9 de estado y x, conv dilatada de 4 tomas (estado 0, 3,
+  6 y x), SiLU, escribe la salida en `conv_output` (sin `zeros_like`) y corre el estado
+  en su lugar (sin `index_select`/`cat`/`index_copy_`). La suma con `gated_value` puede
+  ir en el mismo kernel. Espera a que `wt/cublas` termine con `ple_layer.py`.
+- *Armado del paso y muestreo* (~15 kernels de una vez por paso, ~45 µs): todo en
+  `vllm/v1/worker/gpu/` (compartido). No se toca; fundirlo en uno o dos daría ~30 µs
+  (*estimado*).
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.
