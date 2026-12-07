@@ -187,6 +187,26 @@ def e4m3_a_fp32() -> np.ndarray:
     return (np.where(b & 0x80, -v, v)).astype(np.float32)
 
 
+def _pedir_filas(ruta, ini: int, forma, filas: np.ndarray, tipo) -> None:
+    """POSIX_FADV_WILLNEED de cada fila (ordenadas, contiguas juntas): el disco las
+    lee en paralelo antes de copiarlas. Sin esto, la tabla de n-gramas (filas de
+    ~1 pagina, ~1 M distintas por capa a 256 ventanas) se leia de a un fallo de
+    pagina por vez (~6000 IOPS: minutos por capa)."""
+    if not len(filas):
+        return
+    b = forma[1] * np.dtype(tipo).itemsize
+    corte = np.nonzero(np.diff(filas) != 1)[0] + 1
+    desde = filas[np.r_[0, corte]]
+    hasta = filas[np.r_[corte - 1, len(filas) - 1]] + 1
+    fd = os.open(ruta, os.O_RDONLY)
+    try:
+        for a, z in zip((ini + desde * b).tolist(), ((hasta - desde) * b).tolist(),
+                        strict=True):
+            os.posix_fadvise(fd, a, z, os.POSIX_FADV_WILLNEED)
+    finally:
+        os.close(fd)
+
+
 class Tabla:
     """Filas de una matriz [n, d] guardada en uno o mas tensores safetensors, por mmap.
 
@@ -230,6 +250,7 @@ class Tabla:
             sel = np.nonzero(parte == p)[0]
             sel = sel[np.argsort(plano[sel], kind="stable")]
             ruta, tipo, ini, forma = self.mm[p]
+            _pedir_filas(ruta, ini, forma, np.unique(plano[sel] - self.ini[p]), tipo)
             mm = np.memmap(ruta, tipo, "r", ini, forma)
             mm._mmap.madvise(_mmap.MADV_RANDOM)
             out[sel] = self._fp32(mm[plano[sel] - self.ini[p]])
