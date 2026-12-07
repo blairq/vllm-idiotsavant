@@ -50,7 +50,12 @@ TANDAS = {
 # B: A + las que cambian numeros, sobre la tabla PLE int4g32m (q4-w4r368-ple4). La
 # cabeza int8 excluye la bf16 de la candidata.
 TANDAS["B"] = (*TANDAS["A"], "hc_a8", "gdn_sk71", "ple_int4", "lm_head_int8")
-SIN = {"B": ("lm_head_bf16",)}
+# C1: lo de A que va con SK-60 (--qsa-sig no: o_proj iria por las dos), mas la HC a8,
+# la cabeza int8 y las tres de C que van juntas sobre la tabla PLE FP8 (q4-w4r368):
+# --ple-proy-int8 (no va con --ple-int4), --gdn-sk70 (no va con SK-71) y --gemv.
+TANDAS["C1"] = (*(x for x in TANDAS["A"] if x != "qsa_sig"), "hc_a8", "lm_head_int8",
+                "ple_proy_int8", "gdn_sk70", "gemv")
+SIN = {"B": ("lm_head_bf16",), "C1": ("lm_head_bf16",)}
 # La atencion QSA con la forma por placa del modelo real (qsa_kv_int8_q4: G, 1, QD).
 FORMA = {"num_attention_heads": 8, "num_key_value_heads": 1, "head_dim": 256,
          "indexer_head_dim": 128, "indexer_n_heads": 2,
@@ -63,11 +68,13 @@ ORDEN = (("a8_q4", "al_cargar", None),
          ("gemm_juntas_q4", "juntar_modelo", "VLLM_Q4_GEMM_JUNTAS"),
          ("gdn_sk70_q4", "al_cargar", "VLLM_Q4_GDN_SIN_CEROS"),
          ("hc_int8_q4", "al_cargar", "VLLM_Q4_HC_INT8"),
+         ("gemv_q4", "al_cargar", "VLLM_Q4_GEMV"),
          ("placas_q4", "al_cargar", "VLLM_Q4_AR_ATT"),
          ("sig_q4", "al_cargar", "VLLM_Q4_QSA_SIG"),
          ("suma_slots_q4", "al_cargar", "VLLM_Q4_SUMA_SLOTS"),
          ("moe_q4", "al_cargar_m", "VLLM_Q4_ROUTER_M"),
-         ("lm_head_int8_q4", "al_cargar", "VLLM_Q4_LM_HEAD_INT8"))
+         ("lm_head_int8_q4", "al_cargar", "VLLM_Q4_LM_HEAD_INT8"),
+         ("ple_proy_int8_q4", "al_cargar", "VLLM_Q4_PLE_PROY_INT8"))
 # Cortes esperados en el modelo chico, por al_cargar: patron del error. El de sig_q4
 # nombra las capas QSA que encontro (con la KV int8 son Qwen4QSAKVInt8): el error del
 # 07-12 era no encontrar ninguna.
@@ -80,6 +87,8 @@ CORTES = {
     "moe_q4": r"No CUDA GPUs are available",
     # la cabeza del modelo chico es de 128: SK-42bf rota 2048
     "lm_head_int8_q4": r"hidden 128: SK-42bf rota 2048",
+    # la PLE del modelo chico es de 128/512: las proyecciones reales son 8192 y 2048
+    "ple_proy_int8_q4": r"se esperan \(8192, 2048\) y \(2048, 2048\)",
 }
 # Donde esta probado con la forma real cada al_cargar que corta aca.
 REAL = {
@@ -88,6 +97,7 @@ REAL = {
     "suma_slots_q4": "test_suma_slots_q4_cpu.py",
     "moe_q4": "test_router_m_q4_cpu.py",
     "lm_head_int8_q4": "test_lm_head_int8_q4_cpu.py",
+    "ple_proy_int8_q4": "test_ple_proy_int8_q4_cpu.py",
 }
 # Lo que el modelo chico no puede tomar al ARMARSE (avisa y sigue por el camino del
 # fork; las filas del panel lo dan MAL en la placa): llave -> (que se mira, prueba con
@@ -233,3 +243,17 @@ def test_forward(tanda, filas):
     final, residuos = hf.correr_fork(fork, vc, ids)
     assert final.shape[0] == filas and torch.isfinite(final).all()
     assert len(residuos) == len(fork.model.layers)
+
+
+def test_c1_sk60_y_sk70_no_toman_nada_del_modelo_chico(tanda):
+    """En C1, gemv_q4 y gdn_sk70_q4 cargan sin error porque el modelo chico no tiene
+    lineales W4A8 ni GDN juntadas: no marcan nada. La forma real la cubren
+    test_gemv_q4_cpu.py y test_gdn_sk70_q4_cpu.py."""
+    nombre, _, fork, _, _ = tanda
+    if nombre != "C1":
+        pytest.skip("solo C1")
+    assert not any(getattr(m, "_q4_gemv", None) for m in fork.modules())
+    assert not any(getattr(m, "_q4_sk70_par", None) is not None
+                   for m in fork.modules())
+    for prueba in ("test_gemv_q4_cpu.py", "test_gdn_sk70_q4_cpu.py"):
+        assert (pathlib.Path(__file__).parent / prueba).is_file(), prueba
