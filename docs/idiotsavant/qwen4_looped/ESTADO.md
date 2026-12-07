@@ -378,6 +378,62 @@ Lectura:
    rotar ni GPTQ. `int8fh` y `int8fn` no le ganan más allá del ruido; `int8fn` es el
    mismo formato con otra escala (gratis al convertir) por si se quiere.
 
+### Tabla PLE: confirmación en eval_27b (2026-12-07, simulación en la placa, pareado en CPU)
+
+`simular_w4a8.py --ple-variantes` sobre eval_27b (16 ventanas de 4.096; 40:15, commit
+001d2f8d62, árbol limpio, 7 variantes, ninguna fila MAL/AVISO; registro
+`datos/t/sim/avance_hc_r368_a8kv8_27b+ple.log`), pareado con `analizar_hc_kl.py --ref
+DATOS/t/ref_base_27b.npz --tokens DATOS/mezcla/eval_27b.npy --mascara
+DATOS/mezcla/eval_27b_resp.npy DATOS/mezcla/eval_27b_resp_texto.npy` contra el brazo
+base `hc_r368_a8kv8_27b.npz` (03:46; tabla FP8; su carpeta `sim_cee320fa29` es la de la
+misma receta). KL extra (variante − base) ± error estándar entre ventanas, y ventanas en
+que la variante da menos. Respuesta: 14.431 posiciones; todo el texto: 65.264 (entre
+paréntesis, sin el 2,5 % de posiciones de más KL).
+
+| variante | KL resp. | extra respuesta | ventanas | todo el texto | (sin 2,5 %) | ventanas |
+| --- | --- | --- | --- | --- | --- | --- |
+| base (FP8) | 0,03090 ± 0,00431 | — | — | — | — | — |
+| ruido2 (vara) | 0,03185 | +0,00095 ± 0,00179 | 7/16 | −0,00166 ± 0,00495 | (−0,00049 ± 0,00252) | 9/16 |
+| int8f | 0,03333 | +0,00243 ± 0,00292 | 6/16 | +0,00088 ± 0,00477 | (+0,00104 ± 0,00227) | 6/16 |
+| int4c2 | 0,03239 | +0,00149 ± 0,00249 | 7/16 | +0,01009 ± 0,00567 | (+0,00460 ± 0,00356) | 4/16 |
+| int4g32m | 0,03252 | +0,00162 ± 0,00147 | 6/16 | +0,01367 ± 0,00728 | (+0,00925 ± 0,00301) | 4/16 |
+| int4g32n | 0,03303 | +0,00213 ± 0,00174 | 6/16 | +0,01694 ± 0,00561 | (+0,00940 ± 0,00320) | 5/16 |
+| int4g32 | 0,03357 | +0,00267 ± 0,00314 | 7/16 | +0,01704 ± 0,00600 | (+0,01308 ± 0,00356) | 2/16 |
+| int4g32p | 0,03451 | +0,00361 ± 0,00210 | 5/16 | +0,02583 ± 0,00627 | (+0,01413 ± 0,00394) | 2/16 |
+
+Respuesta sin el 2,5 % de más KL (error de conglomerados): todas entre +0,00022 (ruido2)
+y +0,00075 (int4g32m), ± 0,0002. Respuesta-texto (`eval_27b_resp_texto`, 5.242
+posiciones): int8f −0,00084 ± 0,00162, ruido2 +0,00061, int4c2 +0,00054, int4g32
++0,00011, int4g32n +0,00020, int4g32m +0,00163 ± 0,00308, int4g32p +0,00227 ± 0,00369.
+La peor ventana en respuesta es v12 en cinco de los siete pares (+0,012 a +0,033).
+
+Lectura:
+
+1. **«Todas por encima del base en respuesta» es lo esperado y no se separa del ruido.**
+   Cada variante es la tabla FP8 del base más un error (recuantizada desde el FP8, o FP8
+   más ruido en `ruido2`): en promedio solo puede sumar KL. Sumado en respuesta va de
+   +0,0010 (ruido2) a +0,0036 (int4g32p), todas a menos de 1,8 errores entre ventanas,
+   con 5 a 7 de 16 ventanas a favor de la variante y llevado por v12. Recortado, todas
+   suben lo mismo que la vara (+0,0002 a +0,0008).
+2. **No indica que el base sea de otra versión** (comprobado de forma indirecta; sin
+   volver a correr el base). Un base corrido distinto daría un corrimiento común a todas
+   las variantes en todo el texto. No lo hay: int8f +0,0009 y ruido2 −0,0017, con signos
+   opuestos y dentro del error. El final del base recalculado desde su estado guardado
+   (`+lm_bf16`, 12:13) da 0,03085 contra 0,03090. `VERSION` del simulador no cambió desde
+   el 06-12, y la receta del base es la carpeta `sim_cee320fa29`. Prueba directa, si hace
+   falta: correr de nuevo el brazo base (~6 min de placa) y compararlo bit a bit.
+3. **En todo el texto, int4 cuesta, y más que en calib.eval.** Las int4 de toda la tabla
+   suben +0,014 a +0,026 (2,3 a 4,1 errores; 2–5/16 ventanas a favor). Recortado,
+   +0,009 a +0,014. En calib.eval eran +0,003 a +0,007. Las int8 (int8f) y la vara no
+   suben. int4c2 (int4 solo en las cabezas de 2-gramas) es la int4 más barata:
+   +0,0101 ± 0,0057, recortado +0,0046 ± 0,0036.
+4. **int4g32m ≈ int4g32**, como se esperaba (0,6 % de error de tabla entre las dos).
+   En todo el texto da +0,0137 contra +0,0170, dentro del error. **int4g32p** es la peor
+   en las tres medidas: confirma el descarte.
+
+Las corridas de eval_charla y calib.eval (int4g32m, int4g32p y el volcado del indexador)
+siguen pendientes.
+
 ### Memoria de la tabla PLE (2026-12-07, cuenta, sin medir)
 
 Hoy se sirve en RAM fijada del host (`ple_en_ram`, lo dice la línea `non-default args`
