@@ -115,6 +115,26 @@ HC = tuple(
     for n in ("input_mix_weight_down", "block_inject_weight", "input_mix_weight_up")
 )
 INDEXER = "self_attn.indexer.index_qk_proj"
+# Familias del estudio de precision mixta (--pesos-bf16, --pesos-int8).
+MIXTA = {
+    "in_proj": LINEALES["linear_attention"][:4],
+    "out_proj": ("linear_attn.out_proj",),
+    "qkv": LINEALES["indexed_attention"][:3],
+    "index_qk": (INDEXER,),
+    "o_proj": ("self_attn.o_proj",),
+    "compartido": COMPARTIDO,
+    "exp_gate_up": (EXPERTOS[0],),
+    "exp_down": (EXPERTOS[1],),
+}
+MIXTA["densas"] = tuple(
+    n for f in ("in_proj", "out_proj", "qkv", "index_qk", "o_proj", "compartido")
+    for n in MIXTA[f]
+)
+MIXTA["todas"] = MIXTA["densas"] + EXPERTOS
+# El lm_head: bf16 (como en el checkpoint), int4a8 (como se sirve: PN139, RTN int4
+# g128 de lm_head_int4.py con escalas int16 de Marlin W4A8 y la entrada int8 por
+# token), int4 (RTN g128, W4A16) o int8 (RTN por fila, W8A16).
+LM_HEAD = ("bf16", "int4a8", "int4", "int8")
 # Familias que se pueden rotar (las que rota `cuant.rotacion_de`); down_proj incluye
 # la del experto compartido.
 ROTABLES = (
@@ -185,6 +205,13 @@ class Receta:
     # "INI:FIN": la variante solo en las capas INI..FIN-1 (el mezclador final si
     # FIN llega a la ultima capa); "" = todas.
     hc_lectura_capas: str = ""
+    # Precision mixta: esas familias de MIXTA con el peso de la referencia o en int8
+    # RTN (por fila o g128) en vez del W4, en las capas INI:FIN ("" = todas).
+    pesos_bf16: tuple[str, ...] = ()
+    pesos_int8: tuple[str, ...] = ()
+    int8_grupo: str = "fila"
+    pesos_capas: str = ""
+    lm_head: str = "bf16"
 
     def __post_init__(self):
         opciones = {
@@ -197,6 +224,8 @@ class Receta:
             "hess_pasadas": ("0", "todas"),
             "rot_fila": ("placa", "cabeza"),
             "kv_rot": ("no", "k", "kv"),
+            "int8_grupo": ("fila", "128"),
+            "lm_head": LM_HEAD,
         }
         for campo, validos in opciones.items():
             if getattr(self, campo) not in validos:
@@ -214,6 +243,19 @@ class Receta:
             ini, fin = (int(v) for v in self.hc_lectura_capas.split(":"))
             if not self.hc_lectura or not 0 <= ini < fin:
                 raise ValueError(f"hc_lectura_capas={self.hc_lectura_capas!r}")
+        for campo in ("pesos_bf16", "pesos_int8"):
+            if set(getattr(self, campo)) - set(MIXTA):
+                raise ValueError(f"{campo}: familias de {sorted(MIXTA)}")
+        if self.pesos_bf16 or self.pesos_int8:
+            if self.pesos != "w4":
+                raise ValueError("pesos_bf16/pesos_int8 van con pesos w4")
+            nb, ni = self.mixta_nombres()
+            if nb & ni:
+                raise ValueError(f"en bf16 y en int8 a la vez: {sorted(nb & ni)}")
+        if self.pesos_capas:
+            ini, fin = (int(v) for v in self.pesos_capas.split(":"))
+            if not (self.pesos_bf16 or self.pesos_int8) or not 0 <= ini < fin:
+                raise ValueError(f"pesos_capas={self.pesos_capas!r}")
         if set(self.rotar) - set(ROTABLES):
             raise ValueError(f"rotar: {sorted(set(self.rotar) - set(ROTABLES))}")
         if self.pesos == "w4" and self.n0 is None:
@@ -224,6 +266,21 @@ class Receta:
             raise ValueError(f"tp={self.tp}: tiene que ser potencia de 2")
         if self.bloque_down < 1 or self.bloque_down & (self.bloque_down - 1):
             raise ValueError(f"bloque_down={self.bloque_down}: potencia de 2")
+
+    def mixta_nombres(self) -> tuple[set, set]:
+        """(lineales en bf16, lineales en int8) de --pesos-bf16 y --pesos-int8."""
+        return (
+            {n for f in self.pesos_bf16 for n in MIXTA[f]},
+            {n for f in self.pesos_int8 for n in MIXTA[f]},
+        )
+
+    def mixta_en(self, capa: int) -> tuple[set, set]:
+        """`mixta_nombres` si la capa esta en pesos_capas (o no hay rango)."""
+        if self.pesos_capas:
+            ini, fin = (int(v) for v in self.pesos_capas.split(":"))
+            if not ini <= capa < fin:
+                return set(), set()
+        return self.mixta_nombres()
 
     def calibra(self) -> bool:
         return self.pesos == "w4" or self.escala_hc == "estatica"
@@ -245,11 +302,15 @@ class Receta:
 
 
 def clave_receta(r: Receta) -> dict:
-    """La receta para las huellas: sin hc_lectura cuando esta apagada, asi las
-    corridas de antes conservan su carpeta."""
+    """La receta para las huellas: sin hc_lectura ni los campos de precision mixta
+    cuando estan apagados, asi las corridas de antes conservan su carpeta."""
     d = dataclasses.asdict(r)
-    for k in ("hc_lectura", "hc_lectura_capas"):
+    for k in ("hc_lectura", "hc_lectura_capas", "pesos_bf16", "pesos_int8"):
         if not d[k]:
+            del d[k]
+    defectos = {"int8_grupo": "fila", "pesos_capas": "", "lm_head": "bf16"}
+    for k, defecto in defectos.items():
+        if d[k] == defecto:
             del d[k]
     return d
 
@@ -625,6 +686,57 @@ def rtn_int8(W: torch.Tensor) -> torch.Tensor:
     return (Wf / e).round().clamp(-127, 127) * e
 
 
+def rtn_int8_grupo(W: torch.Tensor, grupo: str, trozo: int = 16) -> torch.Tensor:
+    """int8 RTN simetrico por fila o por grupos de 128 de la entrada (la ultima
+    dimension), en el dtype de W; los expertos [E, N, K] de a `trozo`."""
+    def una(w):
+        if grupo == "fila":
+            return rtn_int8(w)
+        f = w.reshape(*w.shape[:-1], -1, 128)
+        return rtn_int8(f).reshape(w.shape)
+
+    if W.dim() == 3:
+        return torch.cat([una(W[e : e + trozo]).to(W.dtype)
+                          for e in range(0, W.shape[0], trozo)])
+    return una(W).to(W.dtype)
+
+
+def lm_head_servido(W: torch.Tensor, modo: str, tp: int) -> torch.Tensor:
+    """El peso efectivo del lm_head [V, K] (fp32) como lo usa el kernel en `modo`.
+
+    int4a8 / int4: q y escalas de `vllm/idiotsavant/lm_head_int4.py`
+    (`cuantizar_int4_grupo`, RTN g128, amax/7, escala en el dtype de W). int4a8
+    pasa ademas las escalas por `marlin_act_int8_process_scales` (marlin_utils.py
+    :494-497; PN130 marlin_s16.py:139-145 da lo mismo con escalas >= 0): int16
+    relativo al maximo de cada placa (el lm_head se parte por filas de vocabulario
+    entre las `tp` placas), en el dtype de W. int4 (W4A16) dequantiza en el dtype de
+    W. int8: RTN por fila, W8A16.
+    """
+    from vllm.idiotsavant import lm_head_int4
+
+    if modo == "int8":
+        return rtn_int8(W).to(W.dtype).float()
+    out = []
+    for Wp in W.chunk(tp, dim=0):
+        n, k = Wp.shape
+        qp, esc = lm_head_int4.cuantizar_int4_grupo(Wp)
+        q = torch.empty(k, n, dtype=torch.int32, device=Wp.device)
+        for j in range(8):
+            q[j::8] = (qp >> (4 * j)) & 15
+        q = (q - 8).t()  # [n, k]
+        del qp
+        if modo == "int4a8":
+            m = esc.max()
+            s16 = (esc / m * 4096).round().to(torch.int16)
+            s = s16.float() * (m.float() / 4096)  # [K/G, n]
+            out.append(q.float() * s.t().repeat_interleave(lm_head_int4.G, dim=1))
+        else:
+            s = esc.t().repeat_interleave(lm_head_int4.G, dim=1)  # [n, k] dtype W
+            out.append((q.to(W.dtype) * s).float())
+        del q
+    return torch.cat(out)
+
+
 @torch.no_grad()
 def cuantizar_capa(capa, i: int, ac: Acumulador, plan: Plan, dev, lote: int = 16):
     """GPTQ de las lineales de la capa i (modulo `capa`) con las Hessianas de `ac`.
@@ -696,8 +808,10 @@ def pesos_efectivos(tens: dict, i: int, nombres) -> dict:
     out = {}
     if set(EXPERTOS) & set(nombres):
         Qgu, Sgu, Qd, Sd = cuant.leer_expertos(tens, pref + "mlp.experts")
-        out["mlp.experts.gate_up_proj"] = cuant.decuant(Qgu, Sgu)
-        out["mlp.experts.down_proj"] = cuant.decuant(Qd, Sd)
+        if EXPERTOS[0] in nombres:
+            out[EXPERTOS[0]] = cuant.decuant(Qgu, Sgu)
+        if EXPERTOS[1] in nombres:
+            out[EXPERTOS[1]] = cuant.decuant(Qd, Sd)
     for nombre in nombres:
         if nombre not in EXPERTOS:
             out[nombre] = cuant.decuant(*cuant.leer_lineal(tens, pref + nombre))
@@ -849,6 +963,7 @@ class Simulador(referencia.Observador):
         self.paso, self.modulo = paso, modulo
         self._hc_lectura(paso, modulo)
         if paso.tipo != "capa":
+            self._lm_head(modulo)
             return
         i = paso.capa
         tipo = self.cfg.layer_types[i]
@@ -857,7 +972,15 @@ class Simulador(referencia.Observador):
         tens = {}
         if self.r.calibra():
             tens, self.escalas = self._datos(i)
-        nuevos = pesos_efectivos(tens, i, self.plan.cuantizadas(tipo))
+        en_bf16, en_int8 = self.r.mixta_en(i)
+        w4 = [n for n in self.plan.cuantizadas(tipo) if n not in en_bf16 | en_int8]
+        nuevos = pesos_efectivos(tens, i, w4)
+        for nombre in self.plan.cuantizadas(tipo):
+            if nombre in en_int8:
+                W, rot = _peso(modulo, nombre), self.plan.rotacion(nombre)
+                if rot is not None:
+                    W = cuant.rotar(W.float(), *rot).to(W.dtype)
+                nuevos[nombre] = rtn_int8_grupo(W.data, self.r.int8_grupo)
         for nombre in LINEALES[tipo] + COMPARTIDO + EXPERTOS + ROUTER:
             rot = self.plan.rotacion(nombre)
             if nombre not in nuevos and rot is not None:
@@ -876,6 +999,25 @@ class Simulador(referencia.Observador):
             att.config = copy.copy(att.config)
             att.config._attn_implementation = ATENCION
             att._simulador = self
+
+    def _lm_head(self, modulo) -> None:
+        """--lm-head: el GEMM final con el peso de `lm_head_servido` en fp32 y, en
+        int4a8, la entrada por int8 por token (`per_token_quant_int8`); la salida en
+        el dtype del modelo, como la del kernel."""
+        cabeza = getattr(modulo, "lm_head", None)
+        if cabeza is None or self.r.lm_head == "bf16":
+            return
+        W = lm_head_servido(cabeza.weight.data, self.r.lm_head, self.r.tp)
+        a8 = self.r.lm_head == "int4a8"
+        cabeza.weight.data = cabeza.weight.data[:0]
+
+        def forward(x):
+            xf = x.float()
+            if a8:
+                xf = cuant.q8(xf, 1, nucleo=True)
+            return F.linear(xf, W).to(x.dtype)
+
+        cabeza.forward = forward
 
     def _hc_lectura(self, paso, modulo) -> None:
         """Con --hc-lectura: cada GatedResidual del paso (attn y mlp de la capa, o el
@@ -1449,6 +1591,15 @@ def agregar_receta(ap) -> None:
     )
     ap.add_argument("--hc-lectura-capas", default="",
                     help="INI:FIN: --hc-lectura solo en esas capas (y el final)")
+    ap.add_argument("--pesos-bf16", nargs="*", default=[], choices=list(MIXTA),
+                    help="familias con el peso de la referencia en vez del W4")
+    ap.add_argument("--pesos-int8", nargs="*", default=[], choices=list(MIXTA),
+                    help="familias en int8 RTN (del peso de la referencia)")
+    ap.add_argument("--int8-grupo", default="fila", choices=["fila", "128"])
+    ap.add_argument("--pesos-capas", default="",
+                    help="INI:FIN: --pesos-bf16/--pesos-int8 solo en esas capas")
+    ap.add_argument("--lm-head", default="bf16", choices=list(LM_HEAD),
+                    help="int4a8 = como se sirve (PN139)")
 
 
 def nucleo_de(pasos) -> tuple[int, int] | None:
@@ -1490,6 +1641,11 @@ def receta_de(a, pasos, **forzar) -> Receta:
         router_rot=a.router_rot == "si",
         hc_lectura=getattr(a, "hc_lectura", ""),
         hc_lectura_capas=getattr(a, "hc_lectura_capas", ""),
+        pesos_bf16=tuple(getattr(a, "pesos_bf16", ())),
+        pesos_int8=tuple(getattr(a, "pesos_int8", ())),
+        int8_grupo=getattr(a, "int8_grupo", "fila"),
+        pesos_capas=getattr(a, "pesos_capas", ""),
+        lm_head=getattr(a, "lm_head", "bf16"),
     )
     campos.update(forzar)
     return Receta(**campos)

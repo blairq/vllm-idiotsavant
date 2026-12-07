@@ -428,3 +428,66 @@ def test_pesos_de_checkpoint_sin_rotar_y_rotado(chico, tmp_path):
     sim.datos_de_checkpoint(tmp_path, sin, cfg)
     with pytest.raises(SystemExit, match="residual_rotation"):
         sim.datos_de_checkpoint(tmp_path, sim.Receta(n0=64.0), cfg)
+
+
+def test_precision_mixta_y_lm_head(chico, tmp_path):
+    """--pesos-bf16 todas con W4 en el resto (aca ninguno) es la referencia; int8
+    toca los pesos y nada mas; --lm-head cambia solo los logits; las huellas de las
+    recetas de antes no cambian."""
+    vacio = lambda i: ({}, {})  # noqa: E731
+    mixta = dict(APAGADO, pesos="w4", n0=16.0)
+    r = sim.Receta(**mixta, pesos_bf16=("todas",))
+    c, _ = simular(chico, tmp_path / "b", r, datos=vacio)
+    np.testing.assert_array_equal(estado(c, ULTIMA), estado(chico.ref, ULTIMA))
+
+    r = sim.Receta(**mixta, pesos_int8=("todas",))
+    c, _ = simular(chico, tmp_path / "i", r, datos=vacio)
+    # El modelo chico (pesos al azar) amplifica: 0,65 % de error de peso da ~30 %.
+    ref = estado(chico.ref, ULTIMA)
+    delta = np.linalg.norm(estado(c, ULTIMA) - ref) / np.linalg.norm(ref)
+    assert 0 < delta < 0.6
+    W = chico.mod.capa(0).mlp.experts.gate_up_proj.data
+    fila = float((sim.rtn_int8_grupo(W, "fila") - W).norm() / W.norm())
+    g128 = float((sim.rtn_int8_grupo(W, "128") - W).norm() / W.norm())
+    assert 0 < g128 <= fila < 0.01
+    with pytest.raises(ValueError):
+        sim.Receta(**mixta, pesos_bf16=("qkv",), pesos_int8=("densas",))
+    r = sim.Receta(**mixta, pesos_bf16=("o_proj",), pesos_capas="3:4")
+    assert r.mixta_en(3) == ({"self_attn.o_proj"}, set())
+    assert r.mixta_en(7) == (set(), set())
+
+    r = sim.Receta(**APAGADO, lm_head="int4a8")
+    c, _ = simular(chico, tmp_path / "l", r)
+    np.testing.assert_array_equal(estado(c, ULTIMA), estado(chico.ref, ULTIMA))
+    a, b = c.final(k=5)["top_lp"], chico.ref.final(k=5)["top_lp"]
+    assert not np.array_equal(a, b)
+    assert np.abs(a.astype(np.float32) - b).max() < 1.0
+
+    assert sim.clave_receta(sim.Receta(n0=64.0)) == {
+        k: v
+        for k, v in dataclasses.asdict(sim.Receta(n0=64.0)).items()
+        if k not in {"hc_lectura", "hc_lectura_capas", "pesos_bf16", "pesos_int8",
+                     "int8_grupo", "pesos_capas", "lm_head"}
+    }
+
+
+def test_lm_head_servido():
+    """La cuenta de lm_head_int4.py: q = round(w / (amax/7)) en [-8, 7] por grupo de
+    128; int4a8 lleva la escala a int16 contra el maximo de cada placa."""
+    g = torch.Generator().manual_seed(0)
+    W = (torch.randn(512, 256, generator=g) * 0.02).to(torch.bfloat16)
+    w4 = sim.lm_head_servido(W, "int4", 2)
+    wf = W.float().reshape(512, 2, 128)
+    e = wf.abs().amax(-1, keepdim=True).clamp_min(1e-8) / 7
+    q = (wf / e).round().clamp(-8, 7)
+    esperado = (q * e.to(torch.bfloat16).float()).reshape(512, 256)
+    torch.testing.assert_close(w4, esperado, rtol=1e-2, atol=1e-6)
+    a8 = sim.lm_head_servido(W, "int4a8", 2)
+    for p in range(2):
+        filas = slice(256 * p, 256 * (p + 1))
+        emax = e[filas].to(torch.bfloat16).float().max()
+        tope = 8 * emax / 4096 + w4[filas].abs() * 2**-7
+        assert bool(((a8[filas] - w4[filas]).abs() <= tope).all())
+    assert not torch.equal(a8, w4)
+    w8 = sim.lm_head_servido(W, "int8", 2)
+    assert float((w8 - W.float()).norm() / W.float().norm()) < 0.01
