@@ -108,3 +108,26 @@ def test_cabeza_cortada_del_27b():
     sistema = "use <tool_call> y </think> asi<|im_end|>\n"
     assert cab(sistema, "user") == [
         ("use <tool_call> y </think> asi", False), ("<|im_end|>\n", True)]
+
+
+def _mezcla():
+    ruta = _RUTA.parent / "mezcla_calib_q4.py"
+    spec = importlib.util.spec_from_file_location("mezcla_calib_q4", ruta)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_mezcla_charla_y_sha_de_salida(tmp_path):
+    """Las conversaciones de charla pasan a mensajes solo si terminan en el
+    asistente y no traen roles raros; sha_array es el sha256 del .npy escrito."""
+    m = _mezcla()
+    conv = [{"from": "system", "value": "s"}, {"from": "human", "value": "h"},
+            {"from": "gpt", "value": "g"}]
+    assert [x["role"] for x in m.mensajes_charla(conv)] == [
+        "system", "user", "assistant"]
+    assert m.mensajes_charla(conv[:2]) is None
+    assert m.mensajes_charla([{"from": "tool", "value": "x"}] + conv) is None
+    a = np.arange(12, dtype=np.int32).reshape(3, 4)
+    np.save(tmp_path / "a.npy", a)
+    assert m.sha_array(a) == calibracion_q4.sha256(tmp_path / "a.npy")
