@@ -932,13 +932,24 @@ def test_repite_dos_pasadas_con_logprobs(tmp_path):
     assert lp.startswith("repite lp    MAL decode: 1.er token igual;")
     assert "1.o distinto 15" in lp and "dif max 0.001 (pos 3)" in lp
     assert lp.endswith("margen 1-2 ahi 2.4/0.01")
-    assert fila["repite_lp"].startswith("decode|0|15|0.001|")
+    assert fila["repite_lp"].startswith("decode|0|2/2|15|0.001|")
     # el primer token ya difiere: es el prefill
     tb2 = [dict(d) for d in _pasada(ids)["top"]]
     tb2[0] = {0: -0.1000001, 1: -2.5}
     p = PanelFalso()
     pq.repetir_prosa(_Repetidor(_pasada(ids), _pasada(ids, tb2)), a, fila, [1], p)
-    assert p.filas[-1].startswith("repite lp    MAL prefill: 1.er token dif 1e-07")
+    assert p.filas[-1].startswith(
+        "repite lp    MAL prefill: 1.er token dif 1e-07 en 2/2 comunes")
+    # top distintos en el 1.er token (como C1 del 07-12): se compara en los comunes
+    tb3 = [dict(d) for d in _pasada(ids)["top"]]
+    tb3[0] = {0: -0.066, 1: -3.566, 99: -3.691}
+    p = PanelFalso()
+    pq.repetir_prosa(_Repetidor(_pasada(ids), _pasada(ids, tb3)), a, fila, [1], p)
+    assert "1.er token dif 1.07 en 2/2 comunes" in p.filas[-1]
+    sin_comunes = [dict(d) for d in _pasada(ids)["top"]]
+    sin_comunes[0] = {50: -0.1, 51: -2.0}
+    c = pq.comparar_pasadas(_pasada(ids), _pasada(ids, sin_comunes))
+    assert c["dif_primero"] == float("inf") and c["comunes_primero"] == 0
     # cortado y sin logprobs
     p = PanelFalso()
     cortas = (_pasada(ids[:100], [], 100), _pasada(ids[:100], [], 100))

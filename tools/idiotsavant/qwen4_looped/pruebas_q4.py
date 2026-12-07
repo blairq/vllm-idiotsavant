@@ -526,9 +526,11 @@ def comparar_pasadas(ra: dict, rb: dict) -> dict:
     (sale solo del prefill) es igual bit a bit, la diferencia maxima de logprob hasta
     el primer token distinto y el margen 1.o - 2.o en esa posicion en cada pasada."""
     def dif(x: dict, y: dict) -> float:
-        if set(x) != set(y):
+        """Sobre los tokens que estan en los dos top; inf solo sin ninguno comun."""
+        comunes = set(x) & set(y)
+        if not comunes:
             return float("inf")
-        return max((abs(x[k] - y[k]) for k in x), default=0.0)
+        return max(abs(x[k] - y[k]) for k in comunes)
 
     def margen(d: dict) -> float | None:
         v = sorted(d.values(), reverse=True)
@@ -543,6 +545,8 @@ def comparar_pasadas(ra: dict, rb: dict) -> dict:
         "con_top": bool(ta and tb),
         "primero_igual": bool(ta and tb) and ta[0] == tb[0],
         "dif_primero": dif(ta[0], tb[0]) if ta and tb else None,
+        "comunes_primero": len(set(ta[0]) & set(tb[0])) if ta and tb else None,
+        "top_primero": len(ta[0]) if ta else None,
         "pos": pos,
         "dif_max": max(difs, default=0.0),
         "pos_dif_max": difs.index(max(difs)) if difs else None,
@@ -590,11 +594,14 @@ def repetir_prosa(s, a, fila: dict, ids: list[int], panel) -> None:
              "decode" if c["pos"] is not None or c["dif_max"] else "-")
     m = c["margen"]
     margen = "-" if m is None else "/".join(map(_g, m))
-    fila["repite_lp"] = (f"{lugar}|{_g(c['dif_primero'])}|{c['pos']}|"
+    comunes = f"{c['comunes_primero']}/{c['top_primero']}"
+    fila["repite_lp"] = (f"{lugar}|{_g(c['dif_primero'])}|{comunes}|{c['pos']}|"
                          f"{_g(c['dif_max'])}|{margen}")
+    primero = ("igual" if c["primero_igual"] else
+               f"dif {_g(c['dif_primero'])} en {comunes} comunes")
     panel.anotar(
         f"repite lp    {'ok ' if lugar == '-' else 'MAL'} {lugar}: 1.er token "
-        f"{'igual' if c['primero_igual'] else 'dif ' + _g(c['dif_primero'])}"
+        f"{primero}"
         f"; 1.o distinto {c['pos']}; dif max {_g(c['dif_max'])} "
         f"(pos {c['pos_dif_max']}); margen 1-2 ahi {margen}")
 
