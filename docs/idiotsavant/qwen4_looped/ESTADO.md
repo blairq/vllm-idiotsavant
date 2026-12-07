@@ -325,20 +325,32 @@ menos de 512 filas prueba PN152 (`ar_p2p`), que solo sirve fp16
 donde el custom AR de vLLM se saltea durante la captura por el parche B3
 (`custom_all_reduce.py:411-414`). Queda NCCL (~11 us por suma en el perfil).
 
-Con la llave (`--ar-att`), `ar_int8._impl` manda las sumas de menos de 64 filas bf16
-con 2 placas a `ar_q4.all_reduce_exacto` (SK-24bf, la suma bf16 exacta del MoE, ya
-probada en grafo; 6,6 us en el perfil). El P2P se arma en la primera llamada en eager
-(perfilado), compartido con el de `--ar-moe-i8` (mismo protocolo de época: las dos
-placas llaman en el mismo orden). Con 2 placas la suma es un solo redondeo de a+b
+Con la llave (`--ar-att`), desde el 07-12 del lado del Qwen4 (`vllm/idiotsavant/placas_q4.py`;
+`ar_int8.py`, que usa el 27B, volvió a ser el de la base): al cargar, `placas_q4.al_cargar`
+arma el P2P de `ar_q4` (si no se arma: error de carga y fila MAL, sin repliegue a
+NCCL), pone `reduce_results = False` en o_proj y out_proj de cada capa del tronco (el MTP
+no) y marca el decoder (`q4_ar_att`); el decoder suma la salida de la atención con el op
+`vllm::idiotsavant_q4_ar_att`: menos de 64 filas bf16 por `ar_q4.all_reduce_exacto`
+(SK-24bf, la suma bf16 exacta del MoE; 6,6 us en el perfil), y si no, el camino de
+RowParallelLinear (PN120 o NCCL). Apagada: `q4_ar_att` en False, la rama no se traza
+(misma lista de ops) y nada toca la lista ni la huella de la compilación
+(`test_ar_att_q4_cpu.py`). El P2P es el mismo de `--ar-moe-i8` (mismo protocolo de
+época: las dos placas llaman en el mismo orden).
+
+Para la unión: **una sola función del Qwen4 para sumar entre placas**,
+`placas_q4.sumar(lin, y)` (el final de `RowParallelLinear.forward`: PN120 o NCCL, nada
+si `reduce_results` es False). La usan `sig_q4.o_proj` (SK-61bf) y la tiene que usar
+`gdn_sk70_q4.out_proj_q8` de `wt/micro` en vez de su copia de la reducción; con
+`--ar-att` las dos devuelven la parte sin sumar y suma el decoder. Con 2 placas la suma es un solo redondeo de a+b
 (conmutativo): tiene que dar los mismos bits que NCCL. **Medido en la placa (07-12, las
-dos 3090, commit `ff98ae6cbb`):** `test_ar_att_q4.py` da 0 elementos distintos de NCCL
+dos 3090, commit `ff98ae6cbb`, el kernel; el gancho de entonces estaba en `ar_int8`):** `test_ar_att_q4.py` da 0 elementos distintos de NCCL
 y de la suma de torch en los dos rangos con 1, 2, 7 y 63 filas de 2048 y 5 de 192, y
 lo mismo grabado en un grafo CUDA y repetido 3 veces (corrida junto con
 `test_sk60.py`: 49 pasaron en 13 s). Comando: `PATH=/usr/local/cuda/bin:$PATH
 .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider
 tests/idiotsavant/test_sk60.py tests/idiotsavant/test_ar_att_q4.py`; salida en
-`datos/t/kernels/sk60/placa_sk60_2026-12-07.log`. Afecta a toda RowParallel del Qwen4 con menos de 64 filas, no solo a la
-atención (también la cabeza MTP). Apagada: `ar_int8._impl` como siempre (el 27B no
+`datos/t/kernels/sk60/placa_sk60_2026-12-07.log`. Afecta solo a o_proj y out_proj del tronco (antes: a toda RowParallel con menos de 64
+filas, también el MTP y el 27B pasaba por el gancho). Apagada: `ar_int8._impl` como siempre (el 27B no
 pone la variable). Estimado (sin medir): ~4,5 us × 40 sumas ≈ 0,18 ms por paso.
 
 ### Simulación de `q4-w4r` contra `q4-w4` (2026-12-06, `simular_w4a8.py`)

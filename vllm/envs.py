@@ -1454,10 +1454,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (SK-60, vllm/idiotsavant/gemv_q4.py). Con mas filas, SK-42bf + Marlin. Apagado:
     # el camino de VLLM_Q4_A8, sin cambios.
     "VLLM_Q4_GEMV": lambda: os.getenv("VLLM_Q4_GEMV", "0") == "1",
-    # Qwen4 (qwen4_exp): la suma entre las 2 placas de la atencion y de los GEMM
-    # densos del decode (bf16, menos de 64 filas) por P2P exacta (SK-24bf,
-    # vllm/idiotsavant/ar_q4.py) en vez de NCCL, tambien dentro del grafo. Apagado: el
-    # camino del fork, sin cambios.
+    # Qwen4 (qwen4_exp): la suma entre las 2 placas de o_proj / out_proj la hace el
+    # decoder del Qwen4 (vllm/idiotsavant/placas_q4.py): con menos de 64 filas bf16
+    # por P2P exacta (SK-24bf) en vez de NCCL, tambien dentro del grafo. Si el P2P no
+    # se arma al cargar, error. Apagado: el camino del fork, sin cambios.
     "VLLM_Q4_AR_ATT": lambda: os.getenv("VLLM_Q4_AR_ATT", "0") == "1",
     # Qwen4 (qwen4_exp): con VLLM_Q4_A8=1, la compuerta sigmoide de la salida de la
     # QSA, la rotacion H2048 y el int8 de la entrada de o_proj en un lanzamiento

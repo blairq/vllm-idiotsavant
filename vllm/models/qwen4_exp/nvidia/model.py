@@ -307,6 +307,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # runner y va por SK-24bf (vllm/idiotsavant/ar_q4.py).
         from vllm import envs as _envs
 
+        # [Q4 AR att] lo prende placas_q4.al_cargar: la atencion se suma aca.
+        self.q4_ar_att = False
         self.q4_ar_moe = False
         if is_moe_layer and _envs.VLLM_Q4_AR_MOE_I8:
             from vllm.idiotsavant import ar_q4
@@ -384,6 +386,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         else:
             raise ValueError("Invalid layer_type")
+        if self.q4_ar_att:  # [Q4 AR att] o_proj / out_proj con reduce_results=False
+            from vllm.idiotsavant import placas_q4
+
+            attn_out = placas_q4.suma_att(attn_out)
 
         mlp_hc = self.mlp_hyper_connection
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
@@ -815,6 +821,11 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import gemv_q4
 
             gemv_q4.al_cargar(self)
+        # [Q4 AR att] la suma de la atencion en el decoder (SK-24bf con pocas filas).
+        if envs.VLLM_Q4_AR_ATT:
+            from vllm.idiotsavant import placas_q4
+
+            placas_q4.al_cargar(self)
         # [Q4 SIG] compuerta de la QSA + entrada int8 de o_proj por SK-61bf.
         if envs.VLLM_Q4_QSA_SIG:
             from vllm.idiotsavant import sig_q4

@@ -301,8 +301,8 @@ def test_forward_prendida_va_por_sk61bf(kernels, monkeypatch, T):
 
 
 def test_suma_entre_placas(kernels, monkeypatch):
-    import vllm.distributed as dist
     from vllm.idiotsavant import ar_int8
+    from vllm.model_executor.layers import linear as dist
 
     lin = _o_proj(a8_q4.clase_a8())
     lin.tp_size = 2
