@@ -836,6 +836,11 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import suma_slots_q4
 
             suma_slots_q4.al_cargar(self)
+        # [Q4 ROUTER M] router de 1 a 8 filas por SK-43bfm.
+        if envs.VLLM_Q4_ROUTER_M:
+            from vllm.idiotsavant import moe_q4
+
+            moe_q4.al_cargar_m()
         # [Q4 lm_head] lo que dejo el recorrido del cargador (PN139/PN77), mirado en
         # el objeto: pruebas_q4.py lo lee del registro (fila lm_head).
         if hasattr(self.lm_head, "quant_method"):

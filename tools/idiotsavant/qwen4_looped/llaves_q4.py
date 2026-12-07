@@ -108,6 +108,11 @@ LLAVES = (
           "placas en un lanzamiento, SK-24bfs; prende --a8 y --ar-moe-i8)",
           "llave_suma_slots_q4.revisar_suma_slots", ("log", "panel", "datos", "modelo"),
           pide=("a8", "router_sk", "ar_moe_i8"), modos=("base",)),
+    Llave("--router-m", "VLLM_Q4_ROUTER_M", "router_m",
+          "servir con VLLM_Q4_ROUTER_M=1 (router de 1 a 8 filas por SK-43bfm, "
+          "mismas salidas que SK-43bf; prende --router-sk)",
+          "llave_router_m_q4.revisar_router_m", ("log", "panel"),
+          pide=("router_sk",)),
 )
 
 

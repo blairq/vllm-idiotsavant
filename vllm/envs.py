@@ -169,6 +169,7 @@ if TYPE_CHECKING:
     VLLM_Q4_AR_ATT: bool = False
     VLLM_Q4_QSA_SIG: bool = False
     VLLM_Q4_SUMA_SLOTS: bool = False
+    VLLM_Q4_ROUTER_M: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
@@ -1469,6 +1470,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 64 filas (SK-24bfs, vllm/idiotsavant/suma_slots_q4.py), los mismos bits.
     # Apagado: moe_sum y despues SK-24bf, sin cambios.
     "VLLM_Q4_SUMA_SLOTS": lambda: os.getenv("VLLM_Q4_SUMA_SLOTS", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_ROUTER_SK=1, el router de 1 a 8 filas por
+    # SK-43bfm (un grupo, top-8 por warp, sin el segundo paso por contador; mismas
+    # salidas bit a bit que SK-43bf). Apagado: SK-43bf como siempre.
+    "VLLM_Q4_ROUTER_M": lambda: os.getenv("VLLM_Q4_ROUTER_M", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),

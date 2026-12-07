@@ -57,6 +57,9 @@ FILAS_MAX, ANCHO_LG, CAP_ORDEN, CAP_EID = 36, 264, 4192, 272
 # SK-43bf contra cuBLAS + topk + align: 8,9 / 19,6 us con 1 fila, 24,1 / 53,4 con 9,
 # 31,0 / 55,2 con 16, 40,6 / 29,1 con 24, 51,8 / 29,5 con 36.
 FILAS_SK43BF = 16
+# Con VLLM_Q4_ROUTER_M=1, de 1 a este numero de filas va SK-43bfm (un grupo, top-8
+# por warp, fase 3 en el mismo bloque; mismas salidas bit a bit que SK-43bf).
+FILAS_SK43BFM = 8
 
 _capas: dict[str, nn.Module] = {}
 _trabajo: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -211,6 +214,46 @@ def _kernel():
     return _k[clave]
 
 
+_km: dict = {}
+_ROUTER_M: list = []
+_visto_m: list = []
+
+
+def _router_m() -> bool:
+    if not _ROUTER_M:
+        _ROUTER_M.append(bool(envs.VLLM_Q4_ROUTER_M))
+    return _ROUTER_M[0]
+
+
+def _kernel_m():
+    clave = torch.cuda.current_device()
+    if clave not in _km:
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        k = Kernel("sk43bfm_router.cu", "sk43bfm_router", warps=8)
+        k.cargar()
+        _km[clave] = k
+    return _km[clave]
+
+
+def al_cargar_m() -> None:
+    """VLLM_Q4_ROUTER_M: pide VLLM_Q4_ROUTER_SK y carga SK-43bfm al cargar el modelo
+    (si no compila, la carga falla: no hay repliegue a SK-43bf)."""
+    if not envs.VLLM_Q4_ROUTER_SK:
+        raise ValueError("[Q4 ROUTER M] VLLM_Q4_ROUTER_M=1 pide VLLM_Q4_ROUTER_SK=1")
+    _kernel_m()
+    log.info("[Q4 ROUTER M] rango %d: SK-43bfm para 1 a %d filas (SK-43bf con mas)",
+             _rango(), FILAS_SK43BFM)
+
+
+def _rango() -> int:
+    from vllm.distributed import parallel_state as ps
+
+    if not ps.model_parallel_is_initialized():
+        return -1
+    return ps.get_tensor_model_parallel_rank()
+
+
 class _Preparado:
     """Lo que la op necesita de la capa, armado una vez (la primera llamada, que es
     en vivo: perfilado y calentamiento corren antes de capturar los grafos)."""
@@ -314,6 +357,13 @@ def router_sk(x: torch.Tensor, wr: torch.Tensor, lb: int):
     eids = torch.empty(CAP_EID, dtype=torch.int32, device=x.device)
     npp = torch.empty(1, dtype=torch.int32, device=x.device)
     args = [x, x.stride(0), wr, lg, cuenta, ids, pesos, orden, eids, npp, lb, T]
+    if T <= FILAS_SK43BFM and _router_m():  # [Q4 ROUTER M]
+        _kernel_m().lanzar((33, 1), args)
+        if not _visto_m:
+            _visto_m.append(T)
+            log.info("[Q4 ROUTER M] rango %d: primer router por SK-43bfm (%d filas)",
+                     _rango(), T)
+        return ids, pesos, orden, eids, npp
     _kernel().lanzar((33, (T + 3) // 4), args)
     return ids, pesos, orden, eids, npp
 

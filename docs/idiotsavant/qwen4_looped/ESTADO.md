@@ -316,6 +316,33 @@ SK-24bf). Con 64 filas o más, moe_sum + SK-24bf/i8 como sin la llave. El decode
 FP: 72 add + 4 cvt + 4 sumas bf16x2 por vuelta, `--estricto` ok, 46 registros.
 Pruebas CPU pasan; `test_suma_slots_q4.py` (dos placas) sin correr.
 
+### Router de 1 a 8 filas: SK-43bfm (`VLLM_Q4_ROUTER_M`, 2026-12-07, escrito, sin placa)
+
+**Dónde se va el tiempo de SK-43bf** (medido el 06-12 por fases, us con 1 / 9 / 36
+filas: fase 1 3,9 / 10,3 / 26,7; fase 2 +3,0 / +11,1 / +15,9; fase 3 +1,9 / +2,6 / +9,2;
+total 8,8 / 24,0 / 51,8). Piso: 1,05 MB de pesos del router a ~700 GB/s ≈ 1,5 us más
+el lanzamiento (~2 us). Con 8 filas la grilla es (33, 2): los pesos se leen 2 veces y
+cada uno de los 264 warps relee de la L2 las filas de x de su grupo (~8 MB de lecturas
+de L2 con 8 filas); la fase 2 hace las filas de su grupo una tras otra, cada una con
+el top-8 por conteo de rangos (64 LDS.128 por hilo, ~256 KB de shared por fila,
+~1,2 us), 3 barreras y la cadena exp/rec; y hay un segundo traspaso por contador a la
+fase 3.
+
+**SK-43bfm** (`kernels/cuda/sk43bfm_router.cu`, copia aparte; SK-43bf no se toca):
+grilla (33, 1), hasta 8 filas. Fase 1: las filas de x una vez a shared (`s_x[8][288]`
+con relleno), los pesos una vez, el mismo orden de sumas que SK-43bf; un solo contador.
+Fase 2: una fila por warp (256 claves, 8 por hilo), top-8 en 8 vueltas de máximo por
+warp (`shfl_xor` + ballot, el menor índice en empates como SK-43bf), y las mismas
+cuentas de pesos y compuerta. Fase 3 en el mismo bloque (copia de la de SK-43bf).
+Mismas salidas bit a bit por construcción (claves únicas → el mismo orden de los 8);
+falta verlo en la placa. FP: `aritmetica=654 conversion=4 movimiento=13` (PTX y SASS),
+`--estricto` ok, 94 registros, 46.932 B de shared, sin derrame. **Estimado**, sin
+medir: ~7-8 us con 8 filas (hoy 22,8 por capa en el perfil dflash) y ~6 con 1 (hoy
+8,8): ~15 us x 40 capas ≈ 0,6 ms por paso de verificación. Cableado: `moe_q4.router_sk`
+con `VLLM_Q4_ROUTER_M` (pide `VLLM_Q4_ROUTER_SK`; el kernel se compila al cargar, si
+no, error), llave `--router-m`, fila `llave router M`. Pruebas CPU pasan;
+`test_sk43bfm.py` sin correr.
+
 ### Suma de la atención del decode por P2P (`VLLM_Q4_AR_ATT`, 2026-12-07, bit a bit con NCCL en la placa; modelo sin correr)
 
 Por qué no se graba hoy un kernel propio: la suma de `o_proj`/`out_proj` (y de toda
