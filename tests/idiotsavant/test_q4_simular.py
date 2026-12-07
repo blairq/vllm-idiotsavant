@@ -662,3 +662,22 @@ def test_mascara_de_respuesta_del_asistente():
     m, _, _ = masc.mascaras(np.array([fila]), t)
     assert m.shape == (1, len(fila) - 1) and m[0, 14] and not m[0, 13]
     assert (referencia.mascara_respuesta(1, len(fila), m) == m).all()
+
+
+def test_largo_capa_compara_cada_submodulo(chico, tmp_path, capsys, monkeypatch):
+    """largo_capa_q4 pasa la ventana con dos largos y da una fila por tensor de la
+    capa con su diferencia antes y despues del corte: en el modelo chico (CPU, fp32)
+    todo queda en redondeo y el ruteo es el mismo."""
+    lc = base.herramienta("largo_capa_q4")
+    monkeypatch.setattr(sys, "argv", [
+        "largo_capa_q4", "--modelo", str(_AQUI / "datos" / "q4_chico"),
+        "--ventanas", str(_AQUI / "datos" / "q4_chico" / "ventanas.npy"),
+        "--dispositivo", "cpu", "--dtype", "fp32", "--trabajo", str(tmp_path),
+        "--largos", "20", "40", "--corte", "10", "--capas", "1"])
+    lc.main()
+    filas = [x.split("\t") for x in capsys.readouterr().out.splitlines() if "\t" in x]
+    datos = {f[0]: f for f in filas[1:]}
+    assert "c00p0.linear_attn.in_proj_qkv:lineal" in datos
+    assert "c00p0.<capa>:salida" in datos
+    assert float(datos["c00p0.router:indices"][2]) == 0
+    assert max(float(f[1]) for f in datos.values() if len(f) > 2) < 1e-5
