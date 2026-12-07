@@ -367,15 +367,43 @@ Lectura:
 2. **int4.** En respuesta, defendible (no se mide costo). En todo el texto recortado,
    las cuatro de toda la tabla (`int4fr`, `g32n`, `fn`, `frn`) suben +0,004 a +0,006
    con 2 a 3 errores y 3–6/16 ventanas, y las int8 no: es un costo chico pero del mismo
-   signo en todas. Por mitades (`c2`, `c3`, `mA`, `mB`) no se separa del ruido. Con la
-   decisión del dueño (int8 mínimo) no se usa; si alguna vez hace falta memoria, int4
-   en las cabezas de 2-gramas (`int4c2`) es la candidata.
+   signo en todas. Por mitades (`c2`, `c3`, `mA`, `mB`) no se separa del ruido.
+   **Corregido el mismo 07-12 por el dueño**: int4 es una opción válida por memoria
+   (DECISIONES fila 10); finalistas `int4g32`, `int4g32n` e `int4c2`, a confirmar en
+   eval_27b y eval_charla.
 3. **Original.** `bf16c15` contra `int8c15o` (la misma cabeza exacta o en int8 desde la
    original): +0,0011 ± 0,0009 en respuesta y nada en todo el texto; y `int8c15o` no se
    separa de `int8f`. No justifica bajar los 38,4 GB.
 4. **Formato.** `int8f`: int8 por fila con una escala por fila, RTN desde la FP8, sin
    rotar ni GPTQ. `int8fh` y `int8fn` no le ganan más allá del ruido; `int8fn` es el
    mismo formato con otra escala (gratis al convertir) por si se quiere.
+
+### Memoria de la tabla PLE (2026-12-07, cuenta, sin medir)
+
+Hoy se sirve en RAM fijada del host (`ple_en_ram`, lo dice la línea `non-default args`
+de la corrida de la candidata) y la placa la lee por UVA: cada rango tiene su mitad de
+las filas (rango 0: 0–80.001.792, casi exacto las 8 cabezas de 2-gramas, 80.000.960
+filas; rango 1: el resto, las de 3-gramas). 160.003.584 filas de 128; escalas en fp16
+(la simulación las tuvo en fp32: el redondeo a fp16 no está medido).
+
+| formato | bytes por fila | total | por rango (0 / 1) |
+| --- | --- | --- | --- |
+| FP8 (hoy, escala global) | 128 | 19,07 GiB | 9,54 / 9,54 |
+| int8f (escala por fila) | 130 | 19,37 GiB | 9,69 / 9,69 |
+| int4fn, int4fr (escala por fila) | 66 | 9,83 GiB | 4,92 / 4,92 |
+| int4g32, int4g32n (4 escalas por fila) | 72 | 10,73 GiB | 5,36 / 5,36 |
+| int4c2 (g32n en 2-gramas, int8f en 3-gramas) | 72 / 130 | 15,05 GiB | 5,36 / 9,69 |
+
+Lo que se libera es **RAM del host**, no VRAM: con la tabla en RAM la KV no cambia
+(1.407.599 tokens, 8,33 GiB por placa: ~6.354 B por token y placa). int4g32 baja la RAM
+fijada de 19,07 a 10,73 GiB (−8,3 GiB, la carga del modelo hoy lleva la sesión a ~44
+GiB). Si la tabla fuera a la placa, int4g32 ocuparía 5,36 GiB por placa: ~905.000
+tokens de KV menos que con la tabla en RAM; no conviene. int4c2 solo achica el rango 0
+(−4,2 GiB en total). La búsqueda con int4 lee 72 B por fila por PCIe en vez de 128
+(16 cabezas: 1.152 B por token en vez de 2.048) y desempaqueta nibbles a int8 (un
+corrimiento y un AND por valor) con la escala del grupo: costo de cuenta despreciable,
+sin medir. `int4fr` necesitaría la rotación inversa, que se puede plegar en
+`key_proj`/`value_proj` (lineales) al convertir.
 
 ## Qué hacer ahora
 
