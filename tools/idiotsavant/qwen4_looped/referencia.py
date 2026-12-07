@@ -35,6 +35,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import mmap as _mmap
 import os
 import pathlib
 import re
@@ -190,8 +191,9 @@ class Tabla:
     """Filas de una matriz [n, d] guardada en uno o mas tensores safetensors, por mmap.
 
     Nunca se carga entera. Acepta F32, F16, BF16 y F8_E4M3 (con su escala global).
-    El mmap se abre en cada `filas` y sus paginas salen de la cache al terminar: la
-    tabla PLE (20 GB) leida por filas llenaba la cache de un scope de 16G en un paso.
+    El mmap se abre en cada `filas` con MADV_RANDOM: sin lectura anticipada, la cache
+    es solo de las filas tocadas (con readahead la tabla PLE de 20 GB llenaba un scope
+    de 16G en un paso). Las paginas salen al terminar el paso (`soltar_leidos`).
     """
 
     def __init__(self, partes: list[tuple[str, str]], escala: float = 1.0):
@@ -229,9 +231,10 @@ class Tabla:
             sel = sel[np.argsort(plano[sel], kind="stable")]
             ruta, tipo, ini, forma = self.mm[p]
             mm = np.memmap(ruta, tipo, "r", ini, forma)
+            mm._mmap.madvise(_mmap.MADV_RANDOM)
             out[sel] = self._fp32(mm[plano[sel] - self.ini[p]])
             del mm
-            soltar_paginas(ruta)
+        _LEIDOS.update(self.rutas)
         if self.escala != 1.0:
             out *= self.escala
         return out.reshape(*idx.shape, self.dim)
