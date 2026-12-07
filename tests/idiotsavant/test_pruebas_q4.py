@@ -576,6 +576,59 @@ def test_revisar_lm_head(tmp_path, lineas, bf16, ok):
             pq.revisar_lm_head_bf16(log, panel)
 
 
+LM_I8 = ("(Worker_TP{r} pid=1) INFO 12-07 20:00:00 [model.py:820] [Q4 lm_head] "
+         "clase ParallelLMHeadQ4Int8, metodo MetodoLmHeadInt8, peso int8rg "
+         "[124160, 2048] torch.int8 + escala torch.float32 por fila, PN139 no, entrada "
+         "int8 rotada por token (SK-42bf + SK-56)")
+LM_I8_CARGA = ("(Worker_TP{r} pid=1) INFO 12-07 20:00:00 [model.py:815] [Q4 lm_head "
+               "int8] int8rg de /d/q4-w4r368-cabeza (fuente a29b3d574cd7, hessiana "
+               "fa44025b9616): filas [0, 124160) de 248320, 243.0 MiB por placa, peso "
+               "bf16 liberado (485.0 MiB); entrada SK-42bf (H2048 con signos, int8 por "
+               "token) + SK-56 m1 hasta 16 filas, m2 desde 17")
+
+
+@pytest.mark.parametrize("lineas,ok", [
+    ([LM_I8_CARGA.format(r=r) for r in (0, 1)] + [LM_I8.format(r=r) for r in (0, 1)],
+     True),
+    ([LM_I8.format(r=r) for r in (0, 1)], False),
+    ([LM_I8_CARGA.format(r=r) for r in (0, 1)] + [LM_BF16.format(r=r) for r in (0, 1)],
+     False),
+    ([LM_I8_CARGA.format(r=r) for r in (0, 1)] + [LM_PN139.format(r=r) for r in (0, 1)],
+     False),
+])
+def test_revisar_lm_head_int8(tmp_path, lineas, ok):
+    """con --lm-head-int8 la fila lm_head es ok solo si los dos rangos dicen int8rg
+    con la entrada int8 rotada y escribieron su linea de carga; si no, corta."""
+    log = tmp_path / "servidor.log"
+    log.write_text("\n".join(["(APIServer pid=0) INFO arrancando", *lineas]) + "\n")
+    panel = PanelFalso()
+    assert pq.revisar_lm_head(log, panel, False, int8=True) is (
+        all("int8rg [" in x for x in lineas[-2:]))
+    panel = PanelFalso()
+    if ok:
+        pq.revisar_lm_head_int8(log, panel)
+        assert all(" ok " in f for f in panel.filas) and len(panel.filas) == 4
+    else:
+        with pytest.raises(SystemExit):
+            pq.revisar_lm_head_int8(log, panel)
+    assert all(len(f) <= 140 for f in panel.filas)
+
+
+def test_lm_head_bf16_e_int8_se_excluyen():
+    import argparse
+
+    import llaves_q4
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("modo")
+    llaves_q4.agregar(ap)
+    a = ap.parse_args(["base", "--lm-head-bf16", "--lm-head-int8"])
+    with pytest.raises(SystemExit, match="no va con"):
+        llaves_q4.prender(a, False)
+    a = ap.parse_args(["base", "--lm-head-int8"])
+    assert llaves_q4.configuracion(a) == "base+lm_head_int8"
+
+
 S16 = ("(Worker_TP{r} pid=1) INFO 12-07 20:00:00 [model.py:830] [Q4 marlin_s16] "
        "cargada {v} (/x/kernels/marlin_s16/build)")
 FALTA = ("[PN130] falta la extension compilada en /x/build (se compila en el build de "

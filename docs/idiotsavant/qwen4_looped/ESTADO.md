@@ -283,6 +283,22 @@ router):
 **Todo `pp_prosa` / `pp_codigo` de `pruebas.tsv` anterior al 07-12 12:48 no vale**: se
 midió en frío, con el primer prefill largo de la sesión y sus compilaciones adentro.
 
+### lm_head int8rg servido (`--lm-head-int8`)
+
+`VLLM_Q4_LM_HEAD_INT8=1` (`lm_head_int8_q4.py`) sirve `q4-w4r368-cabeza/lm_head_int8rg`
+(W R con la H2048 de A8, GPTQ int8 con escala fp32 por fila; en simulación a la par de
+bf16) con camino entero: SK-42bf (la misma de A8: bf16 → H2048 con signos → int8 por
+token) y SK-56 (kernel nuevo, `sk56_cabeza_i8.cu`: mma.sync m16n8k32 s8, acumulador
+s32; flotante solo el epílogo: s32 → fp32, dos productos y bf16, con contrato
+`PTX-FP`/`SASS-FP`). En este árbol no había W8A8: Marlin solo lleva entrada int8 con
+pesos de 4 bits, `marlin_s16` es W4A8 y `cutlass_scaled_mm` no está compilado. Peso por
+placa 242,5 MiB + 0,5 de escalas; el bf16 se libera al cargar. Contra el simulador: la
+salida de SK-56 es la de su cuenta, bit a bit con la emulación; el int8 de la entrada
+(punto fijo de SK-42bf) difiere del fp32 del simulador en 1 en ~1 de cada 10⁴ elementos
+(`test_lm_head_int8_q4_cpu.py`, `test_sk56.py`). Pendiente: fundir la rotación y el
+int8 en el mezclador final de la HC (SK-55 con C = 256) para ahorrar el lanzamiento de
+SK-42bf; las corridas de velocidad y de calidad.
+
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.
 

@@ -48,6 +48,8 @@ class Llave:
     entorno: tuple[tuple[str, str], ...] = ()
     # Modos con los que va (vacio: todos).
     modos: tuple[str, ...] = ()
+    # Sufijos de llaves que no van con esta.
+    excluye: tuple[str, ...] = ()
 
 
 LLAVES = (
@@ -81,7 +83,12 @@ LLAVES = (
     Llave("--lm-head-bf16", "VLLM_Q4_LM_HEAD_BF16", "lm_head_bf16",
           "servir con VLLM_Q4_LM_HEAD_BF16=1 (el lm_head en bf16, sin PN139 ni PN77; "
           "vllm/idiotsavant/lm_head_q4.py)",
-          "revisar_lm_head_bf16", ("log", "panel")),
+          "revisar_lm_head_bf16", ("log", "panel"), excluye=("lm_head_int8",)),
+    Llave("--lm-head-int8", "VLLM_Q4_LM_HEAD_INT8", "lm_head_int8",
+          "servir con VLLM_Q4_LM_HEAD_INT8=1 (el lm_head int8rg de <modelo>-cabeza, "
+          "entrada rotada e int8 por token: SK-42bf + SK-56; "
+          "vllm/idiotsavant/lm_head_int8_q4.py)",
+          "revisar_lm_head_int8", ("log", "panel"), excluye=("lm_head_bf16",)),
     Llave("--a8", "VLLM_Q4_A8", "a8",
           "servir datos/q4-w4r (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
           "rotado en las lineales int4; prende --router-sk; solo base: falta "
@@ -131,7 +138,11 @@ def configuracion(a: argparse.Namespace) -> str:
 def prender(a: argparse.Namespace, ya_arriba: bool,
             datos: pathlib.Path | None = None) -> None:
     """Pone en el entorno las variables de las llaves pedidas (las hereda vLLM)."""
+    sufijos = {ll.sufijo for ll in prendidas(a)}
     for ll in prendidas(a):
+        if sufijos & set(ll.excluye):
+            raise SystemExit(f"{ll.opcion} no va con "
+                             f"{', '.join(sorted(sufijos & set(ll.excluye)))}")
         if ya_arriba:
             raise SystemExit(f"{ll.opcion} levanta el servidor: no va con --ya-arriba")
         if ll.modos and a.modo not in ll.modos:

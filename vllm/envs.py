@@ -166,6 +166,8 @@ if TYPE_CHECKING:
     VLLM_Q4_KV_INT8: bool = False
     VLLM_Q4_A8: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
+    VLLM_Q4_LM_HEAD_INT8: bool = False
+    VLLM_Q4_LM_HEAD_INT8_DIR: str = ""
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
     Q_SCALE_CONSTANT: int = 200
@@ -1434,6 +1436,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen4 (qwen4_exp): el lm_head en bf16, sin PN139 (int4 g128 con entrada int8)
     # ni PN77 (vllm/idiotsavant/lm_head_q4.py). Apagado: el camino de siempre.
     "VLLM_Q4_LM_HEAD_BF16": lambda: os.getenv("VLLM_Q4_LM_HEAD_BF16", "0") == "1",
+    # Qwen4: el lm_head int8rg (W R, GPTQ int8 por fila) con la entrada rotada e int8
+    # por token, SK-42bf + SK-56 (vllm/idiotsavant/lm_head_int8_q4.py). Los pesos de
+    # VLLM_Q4_LM_HEAD_INT8_DIR (por defecto <modelo>-cabeza); si no validan, error al
+    # cargar. Excluye VLLM_Q4_LM_HEAD_BF16.
+    "VLLM_Q4_LM_HEAD_INT8": lambda: os.getenv("VLLM_Q4_LM_HEAD_INT8", "0") == "1",
+    "VLLM_Q4_LM_HEAD_INT8_DIR": lambda: os.getenv("VLLM_Q4_LM_HEAD_INT8_DIR", ""),
     # Qwen4 (qwen4_exp): la KV de las capas QSA (tambien la del MTP) en int8 con K y V
     # rotadas, 516 B por token y cabeza; escribe sk47 y atiende sk46
     # (vllm/models/qwen4_exp/nvidia/qsa_kv_int8.py, FORMATO_KV.md). Cambia el tamano
