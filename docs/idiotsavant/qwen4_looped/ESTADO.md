@@ -203,7 +203,11 @@ el lm_head. Costo en memoria (registros): carga del modelo 11,18 GiB por placa c
 10,83 (+0,35 GiB, lo que pesa el bf16 [124160, 2048] contra el int4 g128 con sus
 escalas: 0,474 contra 0,122 GiB); memoria para KV 8,33 GiB contra 9,02 (−0,69: la otra
 mitad sale del pico de la pasada de perfilado, sin aislar) y 1.407.599 tokens contra
-1.523.474 (−115.875, −7,6 %). Velocidad: pendiente (corrida de la batería `base`).
+1.523.474 (−115.875, −7,6 %). Velocidad (batería `base`, mismos interruptores, sin
+`marlin_s16`): prosa 156,5 tok/s y 6,39 ms/paso (prefill 2816 tok/s), código 156,0 /
+6,41 (3293), 10k prefill 8573 tok/s y decode 154,3 / 6,48 ms; sin la llave 170,4 / 5,87
+y 10k 8624 / 168,6: el lm_head bf16 cuesta ~0,5 ms por paso de decode (−8 %) y nada
+medible en prefill.
 
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.
