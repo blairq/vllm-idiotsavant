@@ -51,13 +51,34 @@ MARLIN_A8 = ("void marlin::Marlin<1125899906909952l, 1125899907892224l, "
     ("sk42bf_had_q8", "A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)"),
     ("sk23bf", "A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)"),
     ("sk50b_gdn_q8", "GDN (SK-50)"),
-    ("sk51_ple_ids", "PLE (n-gramas, SK-51)"),
+    ("sk51_ple_ids", "PLE y embeddings (n-gramas SK-51, tabla de vocabulario)"),
     (MARLIN_W4, "Lineales W4 (Marlin)"),
     (MARLIN_A8, "Lineales W4A8 (Marlin, activacion int8)"),
     ("ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_tn",
      "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
     ("merge_16x16_to_64x64_inverse_kernel", "GDN (SK-50)"),
     ("kernel_que_no_existe", an.RESTO),
+    # Los que quedaban en el resto en la tanda del 06-12 (prefill y verificacion).
+    ("void cutlass::Kernel2<cutlass_75_tensorop_bf16_s1688gemm_bf16_128x256_tn_align1>",
+     "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
+    ("void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_64x64_64x6_tn_align8>",
+     "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
+    ("ampere_s16816gemm_bf16_64x64_ldg8_stages_64x5_tn",
+     "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
+    ("_k_spec", "GDN (SK-50)"),
+    ("_k_escribir_par", "GDN (SK-50)"),
+    ("_k_meta_spec", "GDN (SK-50)"),
+    ("memset32", "QSA e indexador (SK-44..47)"),
+    ("triton_poi_fused_marlin_gemm_mul_sigmoid_view_0", "QSA e indexador (SK-44..47)"),
+    ("fused_moe_kernel", "Expertos MoE (Marlin MoE; MTP: Triton fused_moe)"),
+    ("sk_fwht128_bf16", "A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)"),
+    ("void flash::flash_fwd_splitkv_kernel<Flash_fwd_kernel_traits<128, 64, 128>>",
+     "Atencion densa (flash-attn y RoPE: borrador DFlash)"),
+    # Muestreo, no PLE (antes el patron "ple_" de sam-ple_ los llevaba al PLE).
+    ("_gumbel_sample_kernel", "Armado del paso y muestreo (vLLM)"),
+    ("_resample_kernel", "Armado del paso y muestreo (vLLM)"),
+    ("void at::native::vectorized_elementwise_kernel<4, at::native::sigmoid_kernel_cuda"
+     "(at::TensorIteratorBase&)>", "Compuerta del experto compartido"),
 ])
 def test_categorias_de_los_kernels_nuevos(nombre, cat):
     assert an.categoria(nombre) == cat
@@ -115,8 +136,47 @@ def test_pasos_decode_y_verificacion():
     assert r["capas_borrador_por_paso"] == 2
     cats = r["categorias"]
     assert cats["HC (Triton del fork, SK-40/41)"]["llamadas_por_paso"] == 40
-    assert an.FUERA + "Expertos MoE (Marlin MoE)" in cats
+    assert an.FUERA + "Expertos MoE (Marlin MoE; MTP: Triton fused_moe)" in cats
     assert an.FUERA + "Lineales W4A8 (Marlin, activacion int8)" in cats
+
+
+def test_borrador_despues_del_muestreo_del_objetivo():
+    """Con especulacion lo que sigue a _scatter_num_accepted_kernel es del borrador
+    (sus kernels, lanzamientos y grafos aparte); sin ella todo queda en fuera."""
+    ev = _paso(3000, "execute_context_0(0)_generation_1(3)", 2, capas_mtp=2)
+    ev.append(_k(an.FIN_DEL_OBJETIVO, 3660, corr=90))
+    ev += [_k("flash_fwd_splitkv_kernel", 3800 + i, 2.0, corr=91) for i in range(3)]
+    ev.append({"cat": "cuda_runtime", "name": "cudaGraphLaunch", "ts": 3790, "dur": 1,
+               "args": {"correlation": 91}})
+    pasos, _ = an.pasos_de_traza(_traza(ev), especulativo=True)
+    p = pasos[0]
+    assert [e["name"] for e in p["borrador"]].count("flash_fwd_splitkv_kernel") == 3
+    assert p["afuera"][-1]["name"] == an.FIN_DEL_OBJETIVO
+    assert p["capas_borrador"] == 2
+    assert p["lanzamientos_borrador"] == 1 and p["grafos_borrador"] == 1
+    r = an.resumir_fase(pasos, an.tipos_capas(None))
+    # 3 flash del borrador mas las 4 de las 2 capas MTP del _paso (sin correlacion).
+    assert r["us_borrador_por_paso"] == 10.0 and r["kernels_borrador_por_paso"] == 7
+    clave = an.BORRADOR + "Atencion densa (flash-attn y RoPE: borrador DFlash)"
+    assert r["categorias"][clave]["llamadas_por_paso"] == 3
+    k = [x for x in r["kernels"] if x["lado"] == "borrador" and "flash" in x["kernel"]]
+    assert k == [{"lado": "borrador", "categoria": clave[len(an.BORRADOR):],
+                  "kernel": "flash_fwd_splitkv_kernel", "grid": "-",
+                  "llamadas_por_paso": 3.0, "us_por_paso": 6.0, "us_por_llamada": 2.0}]
+    sin, _ = an.pasos_de_traza(_traza(ev))
+    assert sin[0]["borrador"] == [] and len(sin[0]["afuera"]) == len(p["afuera"]) + 7
+
+
+def test_kernels_tsv(tmp_path):
+    ev = _paso(1000, "execute_context_0(0)_generation_1(1)", 1)
+    pasos, _ = an.pasos_de_traza(_traza(ev))
+    r = {"fases": {"decode": an.resumir_fase(pasos, an.tipos_capas(None))}}
+    n = an.escribir_kernels(tmp_path / "k.tsv", {"largo": {"rango0": r}})
+    lineas = (tmp_path / "k.tsv").read_text().splitlines()
+    assert lineas[0].split("\t") == list(an.COLUMNAS_KERNELS) and len(lineas) == n + 1
+    # 40 llamadas de 1 us por paso: el sk40bbf del tronco va primero.
+    assert lineas[1].startswith("largo\trango0\tdecode\ttronco\tHC (Triton")
+    assert any("\tfuera\tLineales W4A8" in ln for ln in lineas)
 
 
 def test_paso_con_menos_de_40_capas_corta_por_la_anotacion():
@@ -169,9 +229,27 @@ def test_cache_de_metrics_y_bytes_por_token():
     b = an.bytes_por_token({"bloque_atencion": 1056, "kv_gib": 9.0,
                             "kv_tokens": 851968, "relleno_mamba_pct": 0.76}, c)
     assert b["qsa_bytes_por_token_y_capa"] == 2162688 / 1056
-    assert b["bloques"] == 4400
+    assert b["bloques"] == 4400 and b["pagina_fuente"] == "/metrics"
     assert abs(b["gdn_estado_bytes_por_secuencia_y_capa"] - 2162688 / 1.0076) < 1
     assert an.bytes_por_token({}, {}) == {}
+
+
+def test_pagina_del_registro_y_aproximada():
+    """La pagina exacta sale de la KV int8 de los workers; sin ella se aproxima con
+    KV / num_gpu_blocks. El block_size de /metrics (el de la API) no se usa."""
+    linea = ("(Worker_TP0 pid=1) INFO [qsa_kv_int8.py:95] [Q4 KV int8] layers.3 "
+             "rank 0: KV int8 516 B por token (BS 2080, BLK 12064000, 1 bloques)\n")
+    m = an.memoria_del_registro(linea * 2 + "Setting attention block size to 2080 "
+                                "tokens to ensure\n")
+    assert m["pagina_bytes"] == 12064000 and m["bloque_atencion"] == 2080
+    cache = {"block_size": "4", "num_gpu_blocks": "800",
+             "mamba_page_size_padded": "None"}
+    b = an.bytes_por_token({**m, "kv_gib": 9.0}, cache)
+    assert b["pagina_fuente"] == "registro de los workers"
+    assert b["qsa_bytes_por_token_y_capa"] == 12064000 / 2080
+    a = an.bytes_por_token({"kv_gib": 9.0, "bloque_atencion": 2080}, cache)
+    assert a["pagina_fuente"] == "aprox"
+    assert abs(a["pagina_bytes"] / 12064000 - 1) < 0.003
 
 
 def test_muestras_por_ventana():

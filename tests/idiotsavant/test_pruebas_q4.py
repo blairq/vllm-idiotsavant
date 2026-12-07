@@ -145,6 +145,36 @@ def test_revisar_hc_sk(tmp_path, modo, texto, ok):
         assert "MAL" in panel.filas[-1]
 
 
+@pytest.mark.parametrize("spec, aviso", [(None, False), (1, False), (2, True),
+                                         (7, True)])
+def test_revisar_hc_sk_avisa_la_verificacion_por_cublas(tmp_path, monkeypatch, spec,
+                                                       aviso):
+    """Con mas filas de verificacion que FILAS_SK41 la compuerta del tronco va por
+    cuBLAS: la fila sigue ok y lo avisa (el modelo no lo escribe en el registro)."""
+    monkeypatch.setattr(pq, "filas_sk41_del_codigo", lambda: 2)
+    texto = OK
+    if spec is not None:
+        texto += ("(APIServer pid=1) INFO args: speculative_config={'method': 'mtp', "
+                  f"'num_speculative_tokens': {spec}}}\n")
+    log = tmp_path / "s.log"
+    log.write_text(texto)
+    panel = PanelFalso()
+    pq.revisar_hc_sk(log, panel, "mtp2" if spec else "base")
+    fila = panel.filas[-1]
+    assert fila.startswith("llave HC     ok ")
+    assert ("cuBLAS" in fila) == aviso
+    if aviso:
+        assert f"verificacion de {spec + 1} filas > FILAS_SK41=2" in fila
+
+
+def test_filas_sk41_se_leen_del_fuente(tmp_path):
+    fuente = tmp_path / "hc_q4.py"
+    fuente.write_text("HS = 2048\n# comentario\nFILAS_SK41 = 5\n")
+    assert pq.filas_sk41_del_codigo(fuente) == 5
+    assert pq.filas_sk41_del_codigo(tmp_path / "no_esta.py") is None
+    assert isinstance(pq.filas_sk41_del_codigo(), int)
+
+
 def _datos_falsos(tmp_path):
     origen = tmp_path / "q4-dflash2"
     origen.mkdir()

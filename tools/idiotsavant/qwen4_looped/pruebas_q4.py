@@ -545,6 +545,18 @@ def ultimo_error(log: pathlib.Path) -> str:
     return ultima_linea(log)[-200:]
 
 
+HC_Q4 = pathlib.Path(__file__).resolve().parents[3] / "vllm/idiotsavant/hc_q4.py"
+
+
+def filas_sk41_del_codigo(ruta: pathlib.Path = HC_Q4) -> int | None:
+    """``FILAS_SK41`` de hc_q4.py, leido del texto (sin importar torch)."""
+    try:
+        m = re.search(r"^FILAS_SK41\s*=\s*(\d+)", ruta.read_text(), re.M)
+    except OSError:
+        return None
+    return int(m.group(1)) if m else None
+
+
 def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
     """Fila ``llave HC``: el modelo tomo VLLM_Q4_HC_SK=1 (PLAN 4.1) y ningun
     GatedResidual del tronco la rechazo.
@@ -556,9 +568,19 @@ def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
     solo rechazo es MAL; con mtpN, MAL si algun rango tiene mas rechazos que
     GatedResidual tiene la cabeza MTP (alguno es del tronco a la fuerza), y si tiene
     menos o igual la fila dice ok con un aviso de que no se puede saber de quien son.
-    Hoy (servidor_mtp2.log del 06-12) la cabeza MTP la toma: 0 rechazos."""
+    Hoy (servidor_mtp2.log del 06-12) la cabeza MTP la toma: 0 rechazos.
+
+    Los rechazos son de forma (hc_q4.aplica, al cargar). Aparte, hc_q4 manda la
+    compuerta por cuBLAS + hc_silu + hc_gate_mix con mas de FILAS_SK41 filas (en cada
+    llamada, sin escribir nada en el registro): la fila lo avisa si la verificacion
+    (num_speculative_tokens + 1 del registro) pasa ese tope. No es MAL: es el camino
+    elegido (con 3 filas SK-41bf ya pierde, ver hc_q4.py); el prefill tambien va por
+    ahi."""
     tp, mtp_hc = 2, 3
     texto = log.read_text(errors="replace")
+    filas_sk41 = filas_sk41_del_codigo()
+    m_spec = re.search(r"num_speculative_tokens['\"]?:\s*(\d+)", texto)
+    filas_verif = int(m_spec.group(1)) + 1 if m_spec else 1
     tomo = "[PLAN 4.1] HC por SK-40bbf" in texto
     por_rango = {str(r): 0 for r in range(tp)}
     otros = 0
@@ -576,6 +598,10 @@ def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
     if ok and n:
         aviso = (f"; aviso: {n} rechazos, pueden ser de la cabeza MTP ({mtp_hc} por "
                  "rango) o del tronco: el registro no lo distingue")
+    if filas_sk41 is not None and filas_verif > filas_sk41:
+        aviso += (f"; aviso: verificacion de {filas_verif} filas > FILAS_SK41="
+                  f"{filas_sk41}: la compuerta del tronco va por cuBLAS + hc_silu + "
+                  "hc_gate_mix (SK-41bf solo con 1 o 2 filas)")
     panel.anotar(f"llave HC     {'ok ' if ok else 'MAL'} VLLM_Q4_HC_SK=1: SK-40bbf + "
                  f"SK-41bf {'si' if tomo else 'NO'}, rechazos por rango "
                  f"{list(por_rango.values())} (tope {tope}){aviso}")
@@ -860,8 +886,11 @@ def main() -> None:
 
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
     (datos / "t").mkdir(exist_ok=True)
-    al_fondo(datos / "t" / f"avance_{a.modo}.log")
-    panel = Panel(a.modo, datos / "t" / f"avance_{a.modo}.log")
+    # Los registros llevan la configuracion entera (modo, llaves y tap): dos corridas
+    # de la tanda con el mismo modo no se pisan.
+    config = llaves_q4.configuracion(a)
+    al_fondo(datos / "t" / f"avance_{config}.log")
+    panel = Panel(config, datos / "t" / f"avance_{config}.log")
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     panel.etapa("cargando el tokenizer", None)
     from transformers import AutoTokenizer
@@ -877,8 +906,7 @@ def main() -> None:
                  f"calentamiento {len(largos[0])}")
     s = Servidor(a.url, panel)
     proc = None
-    modo = llaves_q4.configuracion(a)
-    fila = {"fecha": time.strftime("%F %T"), "modo": modo,
+    fila = {"fecha": time.strftime("%F %T"), "modo": config,
             "commit": codigo["commit"], "sucio": codigo["sucio"]}
     llaves_q4.prender(a, a.ya_arriba, datos)
     borrador = None
@@ -886,7 +914,7 @@ def main() -> None:
         borrador = borrador_con_tap(datos, a.tap_hc)
         os.environ["BORRADOR"] = str(borrador)
         panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc})")
-    log = datos / "t" / f"servidor_{a.modo}.log"
+    log = datos / "t" / f"servidor_{config}.log"
     falla: BaseException | None = None
     try:
         if a.ya_arriba:

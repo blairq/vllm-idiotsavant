@@ -1,7 +1,9 @@
 """Perfil del Qwen4 servido: tiempos por categoria, VRAM, uso de la GPU y host.
 
     perfil_q4.py [base | mtpN | dflash] [llaves de pruebas_q4] [--fondo]
-    perfil_q4.py analizar --trazas DIR [--servidor LOG] --nombre NOMBRE
+    perfil_q4.py analizar --nombre NOMBRE [--trazas DIR] [--servidor LOG] [--pisar]
+    perfil_q4.py kernels --nombre NOMBRE [--traza T] [--rango R] [--fase F]
+                         [--lado tronco|fuera|borrador] [--top N]
 
 Una configuracion por corrida: el modo y las mismas llaves que pruebas_q4.py
 (``--hc-sk --gemm-juntas --router-sk --ar-moe-i8 --kv-int8``, ``--tap-hc`` con
@@ -26,7 +28,10 @@ Con el servidor arriba (profiler de torch, tope ``--carga``):
    de torch durante cada traza. Analisis en perfil_analisis_q4.py.
 
 ``analizar`` rehace las tablas de trazas ya grabadas (solo lee archivos), p. ej. las
-del perfil base del 06-12 en ``datos/t/perfil/trazas_base``.
+del perfil base del 06-12 en ``datos/t/perfil/trazas_base``; sobre una carpeta de
+perfil ya hecha (``--pisar``) conserva el commit de la medida y anota el del analisis
+en ``analisis``. ``kernels`` lista por kernel (lado, nombre, grid, llamadas y us por
+paso) de un perfil ya analizado; la lista entera queda en ``kernels.tsv``.
 """
 
 import argparse
@@ -186,7 +191,7 @@ def config_triton(nombres: set[str]) -> dict[str, list]:
 
 
 def analizar_trazas(dir_trazas: pathlib.Path, config_modelo: dict | None,
-                    panel: Panel | None = None) -> dict:
+                    panel: Panel | None = None, especulativo: bool = False) -> dict:
     """Analiza las trazas ``largo__*`` y ``corto__*`` de cada rango y valida."""
     salida: dict = {}
     for nombre in ("largo", "corto"):
@@ -195,7 +200,7 @@ def analizar_trazas(dir_trazas: pathlib.Path, config_modelo: dict | None,
             continue
         salida[nombre] = {}
         for ruta in archivos:
-            r = an.analizar_traza(ruta, config_modelo)
+            r = an.analizar_traza(ruta, config_modelo, especulativo)
             r["kernels"] = kernels_de(ruta)
             salida[nombre][rango_de(ruta)] = r
             if panel is not None:
@@ -219,10 +224,13 @@ def fila_traza(nombre: str, rango: str, r: dict, rangos: int) -> str:
 
 def tablas(salida: dict) -> str:
     """tablas.md: decode/verificacion, prefill, VRAM, uso de la GPU."""
+    analisis = salida.get("analisis", {})
     partes = [f"# Perfil {salida.get('configuracion', '?')} ({salida.get('fecha')})\n",
-              f"Commit {salida.get('commit') or '?'}, sucio "
+              f"Medido con el commit {salida.get('commit') or '?'}, sucio "
               f"{salida.get('sucio', '?')} (1 = arbol con cambios sin commitear: no "
-              "cuenta como medido)\n"]
+              "cuenta como medido). Analizado con el commit "
+              f"{analisis.get('commit') or '?'} (sucio {analisis.get('sucio', '?')}) "
+              f"el {analisis.get('fecha', '?')}.\n"]
     trazas = salida.get("trazas", {})
     titulos = (("corto", "sin contexto"), ("largo", "con ~31 mil de contexto"))
     for nombre, titulo in titulos:
@@ -246,32 +254,68 @@ def tablas(salida: dict) -> str:
     return "\n".join(partes)
 
 
-def analizar(a: argparse.Namespace, datos: pathlib.Path) -> None:
-    """Rehace perfil.json y tablas.md de trazas ya grabadas (sin GPU)."""
-    dir_trazas = pathlib.Path(a.trazas)
-    destino = datos / "t" / "perfil" / a.nombre
-    if (destino / "perfil.json").exists() and not a.pisar:
-        raise SystemExit(f"{destino}/perfil.json ya existe: --pisar para rehacerlo")
-    destino.mkdir(parents=True, exist_ok=True)
-    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
-    salida: dict = {"fecha": time.strftime("%F %T"), "configuracion": a.nombre,
-                    "trazas_de": str(dir_trazas)}
-    salida["trazas"] = analizar_trazas(dir_trazas, cfg)
-    for nombre, rangos in salida["trazas"].items():
-        for rango, r in rangos.items():
-            print(fila_traza(nombre, rango, r, len(rangos)))
-    if a.servidor:
-        texto = pathlib.Path(a.servidor).read_text(errors="replace")
-        reg = an.memoria_del_registro(texto)
-        salida["memoria"] = {"registro": reg,
-                             "bytes_por_token": an.bytes_por_token(reg, {}),
-                             "torch": {f"{n} {k}": v["memoria_torch"]
-                                       for n, rs in salida["trazas"].items()
-                                       for k, v in rs.items()}}
+def estado_analisis() -> dict:
+    """Commit con el que se analiza (el de la medida queda en ``commit``)."""
+    c = llaves_q4.estado_codigo()
+    return {"fecha": time.strftime("%F %T"), "commit": c["commit"],
+            "sucio": c["sucio"], "script": "perfil_analisis_q4.py"}
+
+
+def escribir(destino: pathlib.Path, salida: dict) -> None:
     (destino / "perfil.json").write_text(json.dumps(salida, ensure_ascii=False,
                                                     indent=1))
     (destino / "tablas.md").write_text(tablas(salida))
-    print(f"tablas en {destino / 'tablas.md'}")
+    n = an.escribir_kernels(destino / "kernels.tsv", salida.get("trazas", {}))
+    print(f"tablas en {destino / 'tablas.md'}, {n} filas en kernels.tsv")
+
+
+def analizar(a: argparse.Namespace, datos: pathlib.Path) -> None:
+    """Rehace perfil.json, tablas.md y kernels.tsv de trazas ya grabadas (sin GPU).
+
+    Si la carpeta ya tiene un perfil.json (``--pisar``), se conserva lo de la corrida
+    (commit y sucio de la medida, pedidos, uso de la GPU, VRAM, /metrics) y se rehace
+    lo que sale de las trazas y del registro; el commit del analisis va aparte."""
+    destino = datos / "t" / "perfil" / a.nombre
+    dir_trazas = pathlib.Path(a.trazas) if a.trazas else destino / "trazas"
+    servidor = pathlib.Path(a.servidor) if a.servidor else destino / "servidor.log"
+    previo = destino / "perfil.json"
+    if previo.exists() and not a.pisar:
+        raise SystemExit(f"{previo} ya existe: --pisar para rehacerlo")
+    destino.mkdir(parents=True, exist_ok=True)
+    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
+    salida: dict = json.loads(previo.read_text()) if previo.exists() else {
+        "fecha": time.strftime("%F %T"), "configuracion": a.nombre,
+        "modo": a.nombre.split("+")[0]}
+    salida["trazas_de"] = str(dir_trazas)
+    salida["analisis"] = estado_analisis()
+    especulativo = salida.get("modo", a.nombre.split("+")[0]) != "base"
+    salida["trazas"] = analizar_trazas(dir_trazas, cfg, especulativo=especulativo)
+    for nombre, rangos in salida["trazas"].items():
+        for rango, r in rangos.items():
+            print(fila_traza(nombre, rango, r, len(rangos)))
+    if servidor.exists():
+        reg = an.memoria_del_registro(servidor.read_text(errors="replace"))
+        mem = salida.setdefault("memoria", {})
+        if "borrador_gib" in mem.get("registro", {}):
+            reg["borrador_gib"] = mem["registro"]["borrador_gib"]
+        mem["registro"] = reg
+        mem["bytes_por_token"] = an.bytes_por_token(reg, mem.get("cache", {}))
+        mem["torch"] = {f"{n} {k}": v["memoria_torch"]
+                        for n, rs in salida["trazas"].items() for k, v in rs.items()}
+    escribir(destino, salida)
+
+
+def kernels(a: argparse.Namespace, datos: pathlib.Path) -> None:
+    """Kernels por paso de un perfil ya analizado (de perfil.json), filtrados."""
+    perfil = json.loads((datos / "t" / "perfil" / a.nombre / "perfil.json").read_text())
+    filas = [f for f in an.filas_kernels(perfil.get("trazas", {}))
+             if (a.traza in (None, f["traza"])) and (a.rango in (None, f["rango"]))
+             and (a.fase in (None, f["fase"])) and (a.lado in (None, f["lado"]))]
+    filas.sort(key=lambda f: -f["us_por_paso"])
+    print("\t".join(an.COLUMNAS_KERNELS))
+    for f in filas[:a.top]:
+        print("\t".join(f"{f[c]:.2f}" if isinstance(f[c], float) else str(f[c])
+                        for c in an.COLUMNAS_KERNELS))
 
 
 def revisar_memoria(panel: Panel, reg: dict, cache: dict, puntos: list) -> None:
@@ -287,10 +331,12 @@ def revisar_memoria(panel: Panel, reg: dict, cache: dict, puntos: list) -> None:
                  f"{reg.get('grafos_real_gib', '?')} GiB, fuera de torch "
                  f"{reg.get('no_torch_gib', '?')} GiB"
                  + (f"; faltan {faltan}" if faltan else ""))
+    b = an.bytes_por_token(reg, cache)
     panel.anotar(f"cache        {'ok ' if cache.get('num_gpu_blocks') else 'MAL'} "
-                 f"/metrics: {cache.get('num_gpu_blocks', '?')} bloques de "
-                 f"{cache.get('block_size', '?')}, pagina "
-                 f"{cache.get('mamba_page_size_padded', '?')} B, KV "
+                 f"/metrics: {cache.get('num_gpu_blocks', '?')} bloques; bloque de "
+                 f"atencion de los workers {reg.get('bloque_atencion', '?')} tokens; "
+                 f"pagina por capa {b.get('pagina_bytes', '?')} B "
+                 f"({b.get('pagina_fuente', 'sin dato')}); KV "
                  f"{cache.get('cache_dtype', '?')}")
 
 
@@ -315,21 +361,29 @@ def medir_uso(s: Servidor, panel: Panel, ids: list[int]) -> tuple:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", nargs="?", default="base",
-                    help="base | mtpN | dflash, o analizar (trazas ya grabadas)")
+                    help="base | mtpN | dflash; analizar (trazas ya grabadas) o "
+                         "kernels (lista por kernel de un perfil ya analizado)")
     ap.add_argument("--url", default="http://localhost:8010")
     ap.add_argument("--carga", type=float, default=420, help="tope para levantar (s)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
-    ap.add_argument("--trazas", help="analizar: carpeta con largo__* y corto__*")
-    ap.add_argument("--servidor", help="analizar: registro del servidor de esas trazas")
-    ap.add_argument("--nombre", help="analizar: carpeta de salida en datos/t/perfil")
+    ap.add_argument("--trazas", help="analizar: carpeta con largo__* y corto__* "
+                                     "(por defecto NOMBRE/trazas)")
+    ap.add_argument("--servidor", help="analizar: registro del servidor de esas trazas "
+                                       "(por defecto NOMBRE/servidor.log)")
+    ap.add_argument("--nombre", help="analizar, kernels: carpeta en datos/t/perfil")
     ap.add_argument("--pisar", action="store_true", help="analizar: rehacer")
+    ap.add_argument("--traza", help="kernels: largo | corto")
+    ap.add_argument("--rango", help="kernels: rango0 | rango1")
+    ap.add_argument("--fase", help="kernels: decode | verificacion | prefill | mixto")
+    ap.add_argument("--lado", help="kernels: tronco | fuera | borrador")
+    ap.add_argument("--top", type=int, default=40, help="kernels: cuantos")
     llaves_q4.agregar(ap)
     a = ap.parse_args()
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
-    if a.modo == "analizar":
-        if not a.trazas or not a.nombre:
-            raise SystemExit("analizar pide --trazas y --nombre")
-        analizar(a, datos)
+    if a.modo in ("analizar", "kernels"):
+        if not a.nombre:
+            raise SystemExit(f"{a.modo} pide --nombre")
+        (analizar if a.modo == "analizar" else kernels)(a, datos)
         return
 
     config = llaves_q4.configuracion(a)
@@ -460,7 +514,9 @@ def main() -> None:
                     {"placa": int(placa), "usada_mib": v["memoria_usada_max_mib"],
                      "total_mib": puntos["tras la carga"][int(placa)]["total_mib"]})
         panel.etapa("analizando las trazas", 600)
-        salida["trazas"] = analizar_trazas(dir_trazas, cfg, panel)
+        salida["analisis"] = estado_analisis()
+        salida["trazas"] = analizar_trazas(dir_trazas, cfg, panel,
+                                           especulativo=a.modo != "base")
         salida["memoria"] = {
             "puntos": puntos, "registro": reg, "cache": cache,
             "bytes_por_token": an.bytes_por_token(reg, cache),
@@ -479,11 +535,12 @@ def main() -> None:
         if proc is not None:
             panel.etapa("bajando vLLM", 60)
             bajar(proc)
-        (trabajo / "perfil.json").write_text(json.dumps(salida, ensure_ascii=False,
-                                                        indent=1))
         if "trazas" in salida:
-            (trabajo / "tablas.md").write_text(tablas(salida))
-        panel.anotar(f"resumen en {trabajo / 'perfil.json'} y tablas.md")
+            escribir(trabajo, salida)
+        else:
+            (trabajo / "perfil.json").write_text(json.dumps(
+                salida, ensure_ascii=False, indent=1))
+        panel.anotar(f"resumen en {trabajo / 'perfil.json'}, tablas.md y kernels.tsv")
         panel.cerrar()
 
 

@@ -32,25 +32,36 @@ CATEGORIAS: list[tuple[str, str]] = [
     ("Lineales W4A8 (Marlin, activacion int8)",
      r"^void marlin::Marlin<1125899906909952|_per_token_quant_int8"),
     ("Lineales W4 (Marlin)", r"^void marlin::Marlin<"),
-    ("Expertos MoE (Marlin MoE)", r"marlin_moe_wna16"),
+    # fused_moe_kernel: el MoE de la cabeza MTP, que va por el Triton de vLLM.
+    ("Expertos MoE (Marlin MoE; MTP: Triton fused_moe)",
+     r"marlin_moe_wna16|^fused_moe_kernel$"),
     ("All-reduce TP (NCCL, SK-24)",
      r"(?i)nccl|cross_device_reduce|all_gather|allgather|^sk24"),
     ("Router y orden de expertos (topk, SK-43)",
      r"topkGating|moe_align|count_and_sort|moe_sum|gemvx|^sk43"),
     ("HC (Triton del fork, SK-40/41)", r"^_hc_|^sk40|^sk41"),
     ("A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)",
-     r"^sk2[356]|^sk42|had_q8|_quant_int8|abs_amax_clamp"),
+     r"^sk2[356]|^sk42|had_q8|_quant_int8|abs_amax_clamp|^sk_fwht"),
     ("GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)",
-     r"cutlass_80_wmma|cutlass_80_tensorop_bf16|splitKreduce|ampere_bf16_s\d+gemm"
+     r"cutlass_80_wmma|cutlass_80_tensorop_(bf16|s16816gemm_bf16)"
+     r"|cutlass_75_tensorop_bf16|splitKreduce|ampere_bf16_s\d+gemm|ampere_s\d+gemm_bf16"
      r"|sm80_xmma_gemm|cublasLt|gemv2T|gemmk1"),
-    ("Compuerta del experto compartido", r"dot_kernel|reduce_1Block|sigmoid"),
+    # Compuerta de salida de la atencion QSA (sigmoide fusionada con el Marlin):
+    # una por capa QSA, va con la QSA y no con la compuerta del compartido.
+    ("QSA e indexador (SK-44..47)",
+     r"qsa|persistent_topk|qk_rmsnorm_rope|reshape_and_cache|^sk4[4-7]"
+     r"|marlin_gemm_mul_sigmoid|q4_a8_q8_sigmoid|^memset32$"),
+    ("Compuerta del experto compartido",
+     r"dot_kernel|reduce_1Block|sigmoid_kernel_cuda|^triton_poi_fused_mul_sigmoid_view"),
     ("SiLU·mul", r"act_and_mul|silu_kernel"),
     ("GDN (SK-50)",
      r"gated_delta|causal_conv1d|layer_norm_fwd|gdn|chunk_|solve_tril|recompute_w_u"
-     r"|fused_post_conv|l2norm|kkt|merge_16x16|^sk50"),
-    ("QSA e indexador (SK-44..47)",
-     r"qsa|persistent_topk|qk_rmsnorm_rope|reshape_and_cache|^sk4[4-7]"),
-    ("PLE (n-gramas, SK-51)", r"(?i)ple_|embedding|conv_depthwise|^sk51"),
+     r"|fused_post_conv|l2norm|kkt|merge_16x16|^sk50|^_k_spec$|^_k_meta_spec$"
+     r"|^_k_escribir_par$"),
+    ("Atencion densa (flash-attn y RoPE: borrador DFlash)",
+     r"flash_fwd|rotary_embedding"),
+    ("PLE y embeddings (n-gramas SK-51, tabla de vocabulario)",
+     r"conv_depthwise|^sk51|vocab_parallel_embedding"),
     ("Normas (RMSNorm)", r"rmsnorm|rms_norm|mean_mul_pow_rsqrt"),
     ("Armado del paso y muestreo (vLLM)",
      r"^_[a-z_]+_kernel$|ArgMax|flashinfer|sampl|Memcpy (DtoH|HtoD)|memcpy32_post"
@@ -61,6 +72,11 @@ CATEGORIAS: list[tuple[str, str]] = [
 ]
 RESTO = "Resto (sin categoria)"
 FUERA = "fuera: "
+BORRADOR = "borrador: "
+# Fin de lo del objetivo despues del forward: el ultimo kernel de postprocess_sampled
+# (model runner v2). Lo que sigue en un modo con especulacion es el borrador
+# (speculator.propose: forward, lm_head y muestreo del borrador).
+FIN_DEL_OBJETIVO = "_scatter_num_accepted_kernel"
 _COMPILADAS = [(c, re.compile(p)) for c, p in CATEGORIAS]
 
 
@@ -127,8 +143,19 @@ def tipo_por_kernels(seg: list[dict]) -> str:
     return "?"
 
 
-def pasos_de_traza(traza: dict) -> tuple[list[dict], dict]:
-    """Corta la traza en pasos del motor; devuelve los pasos y un resumen de control."""
+def partir_borrador(afuera: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Lo de afuera del forward en (objetivo, borrador): el borrador empieza despues
+    del primer ``FIN_DEL_OBJETIVO``; sin el, todo es del objetivo."""
+    for k, e in enumerate(afuera):
+        if e["name"] == FIN_DEL_OBJETIVO:
+            return afuera[:k + 1], afuera[k + 1:]
+    return afuera, []
+
+
+def pasos_de_traza(traza: dict, especulativo: bool = False
+                   ) -> tuple[list[dict], dict]:
+    """Corta la traza en pasos del motor; devuelve los pasos y un resumen de control.
+    Con ``especulativo`` lo de afuera se parte en objetivo y borrador."""
     ev = traza.get("traceEvents", [])
     gpu = sorted((e for e in ev if es_gpu(e)), key=lambda e: e["ts"])
     lanza = {e["args"]["correlation"]: e["name"] for e in ev
@@ -173,12 +200,20 @@ def pasos_de_traza(traza: dict) -> tuple[list[dict], dict]:
             corte = "moe_sum"
         fin_gpu = max((float(e["ts"]) + float(e["dur"]) for e in todos), default=ini)
         corr = [e.get("args", {}).get("correlation") for e in todos]
+        capas_borrador = sum(1 for e in afuera if "moe_sum" in e["name"])
+        borrador: list[dict] = []
+        if especulativo:
+            afuera, borrador = partir_borrador(afuera)
+        corr_b = {e.get("args", {}).get("correlation") for e in borrador} - {None}
         pasos.append({
             "fase": fase_de(ctx), "ctx": ctx, "ini": ini, "fin": fin,
             "periodo": (sig - ini) if sig < math.inf else None,
             "ultimo_kernel": fin_gpu,
-            "adentro": adentro, "afuera": afuera, "corte": corte,
-            "capas_borrador": sum(1 for e in afuera if "moe_sum" in e["name"]),
+            "adentro": adentro, "afuera": afuera, "borrador": borrador,
+            "corte": corte, "capas_borrador": capas_borrador,
+            "lanzamientos_borrador": len(corr_b),
+            "grafos_borrador": sum(1 for c in corr_b
+                                   if lanza.get(c) == "cudaGraphLaunch"),
             "ocupado": ocupado([(float(e["ts"]), float(e["ts"]) + float(e["dur"]))
                                 for e in todos]),
             "lanzamientos": len({c for c in corr if c is not None}),
@@ -211,6 +246,34 @@ def _mediana(xs: list[float]) -> float | None:
     return statistics.median(xs) if xs else None
 
 
+LADOS = (("tronco", "adentro", ""), ("fuera", "afuera", FUERA),
+         ("borrador", "borrador", BORRADOR))
+
+
+def _todos(p: dict) -> list[dict]:
+    return p["adentro"] + p["afuera"] + p.get("borrador", [])
+
+
+def kernels_por_paso(pasos: list[dict]) -> list[dict]:
+    """Por kernel (lado, nombre y grid): llamadas y us por paso, us por llamada.
+    Lado: tronco (forward hasta la capa 40), fuera (lm_head y muestreo del objetivo)
+    o borrador."""
+    n = max(1, len(pasos))
+    k: dict[tuple, list[float]] = defaultdict(lambda: [0.0, 0])
+    for p in pasos:
+        for lado, campo, _ in LADOS:
+            for e in p.get(campo, []):
+                g = (e.get("args") or {}).get("grid")
+                clave = (lado, e["name"], "x".join(map(str, g)) if g else "-")
+                k[clave][0] += float(e["dur"])
+                k[clave][1] += 1
+    return [{"lado": lado, "categoria": categoria(nombre), "kernel": nombre,
+             "grid": grid, "llamadas_por_paso": ll / n, "us_por_paso": us / n,
+             "us_por_llamada": us / ll}
+            for (lado, nombre, grid), (us, ll) in sorted(k.items(),
+                                                         key=lambda kv: -kv[1][0])]
+
+
 def resumir_fase(pasos: list[dict], tipos: list[str]) -> dict:
     """Promedios por paso de una fase: categorias, capas, kernels y lado del host."""
     n = len(pasos)
@@ -221,14 +284,11 @@ def resumir_fase(pasos: list[dict], tipos: list[str]) -> dict:
     tipos_mal = 0
     pasos_con_capas = 0
     for p in pasos:
-        for e in p["adentro"]:
-            c = cats[categoria(e["name"])]
-            c[0] += float(e["dur"])
-            c[1] += 1
-        for e in p["afuera"]:
-            c = cats[FUERA + categoria(e["name"])]
-            c[0] += float(e["dur"])
-            c[1] += 1
+        for _, campo, prefijo in LADOS:
+            for e in p.get(campo, []):
+                c = cats[prefijo + categoria(e["name"])]
+                c[0] += float(e["dur"])
+                c[1] += 1
         segs = capas_del_forward(p["adentro"])
         cortes[len(segs)] += 1
         if len(segs) != CAPAS:
@@ -246,8 +306,9 @@ def resumir_fase(pasos: list[dict], tipos: list[str]) -> dict:
                     k[0] += float(e["dur"])
                     k[1] += 1
     tokens = [p["ctx"][1] + p["ctx"][3] for p in pasos]
-    us = [sum(float(e["dur"]) for e in p["adentro"] + p["afuera"]) for p in pasos]
+    us = [sum(float(e["dur"]) for e in _todos(p)) for p in pasos]
     adentro = [sum(float(e["dur"]) for e in p["adentro"]) for p in pasos]
+    borr = [sum(float(e["dur"]) for e in p.get("borrador", [])) for p in pasos]
     huecos = [p["periodo"] - p["ocupado"] for p in pasos if p["periodo"] is not None]
     ntipo = {t: tipos.count(t) * max(1, pasos_con_capas) for t in kern}
     total = sum(v[0] for v in cats.values()) or 1.0
@@ -256,13 +317,19 @@ def resumir_fase(pasos: list[dict], tipos: list[str]) -> dict:
         "tokens_por_paso": _mediana(tokens),
         "us_kernels_por_paso": sum(us) / max(1, n),
         "us_forward_por_paso": sum(adentro) / max(1, n),
+        "us_borrador_por_paso": sum(borr) / max(1, n),
+        "kernels_borrador_por_paso": sum(len(p.get("borrador", []))
+                                         for p in pasos) / max(1, n),
+        "lanzamientos_borrador_por_paso": sum(p.get("lanzamientos_borrador", 0)
+                                              for p in pasos) / max(1, n),
+        "grafos_borrador_por_paso": sum(p.get("grafos_borrador", 0)
+                                        for p in pasos) / max(1, n),
         "us_ocupado_por_paso": sum(p["ocupado"] for p in pasos) / max(1, n),
         "periodo_mediana_us": _mediana([p["periodo"] for p in pasos]),
         "hueco_mediana_us": _mediana(huecos),
         "hueco_medio_us": sum(huecos) / len(huecos) if huecos else None,
         "cpu_execute_mediana_us": _mediana([p["cpu_execute"] for p in pasos]),
-        "kernels_por_paso": sum(len(p["adentro"]) + len(p["afuera"])
-                                for p in pasos) / max(1, n),
+        "kernels_por_paso": sum(len(_todos(p)) for p in pasos) / max(1, n),
         "kernels_forward_por_paso": sum(len(p["adentro"]) for p in pasos) / max(1, n),
         "lanzamientos_por_paso": sum(p["lanzamientos"] for p in pasos) / max(1, n),
         "grafos_por_paso": sum(p["grafos"] for p in pasos) / max(1, n),
@@ -284,8 +351,9 @@ def resumir_fase(pasos: list[dict], tipos: list[str]) -> dict:
             t: [[k, v[0] / ntipo[t], v[1] / ntipo[t]]
                 for k, v in sorted(d.items(), key=lambda kv: -kv[1][0])[:80]]
             for t, d in kern.items()},
-        "resto": sorted({e["name"][:100] for p in pasos for e in p["adentro"]
-                         + p["afuera"] if categoria(e["name"]) == RESTO})[:20],
+        "resto": sorted({e["name"][:100] for p in pasos for e in _todos(p)
+                         if categoria(e["name"]) == RESTO})[:20],
+        "kernels": kernels_por_paso(pasos),
     }
 
 
@@ -301,9 +369,10 @@ def memoria_torch(traza: dict) -> dict:
             "reservado_max": max(m.get("Total Reserved", 0) for m in mem)}
 
 
-def analizar_traza(ruta: pathlib.Path, config: dict | None) -> dict:
+def analizar_traza(ruta: pathlib.Path, config: dict | None,
+                   especulativo: bool = False) -> dict:
     traza = leer_traza(ruta)
-    pasos, control = pasos_de_traza(traza)
+    pasos, control = pasos_de_traza(traza, especulativo)
     tipos = tipos_capas(config)
     fases: dict[str, list[dict]] = defaultdict(list)
     for p in pasos:
@@ -317,7 +386,7 @@ def analizar_traza(ruta: pathlib.Path, config: dict | None) -> dict:
             salida["fases"]["prefill"] = resumir_fase(llenos, tipos)
             salida["fases"]["prefill"]["trozos"] = [
                 {"tokens": p["ctx"][1], "us_kernels": sum(
-                    float(e["dur"]) for e in p["adentro"] + p["afuera"]),
+                    float(e["dur"]) for e in _todos(p)),
                  "periodo_us": p["periodo"]} for p in ps]
         elif f in ("decode", "verificacion", "mixto"):
             # El primer paso de decode despues del prefill sale lento (lo arma el
@@ -360,6 +429,11 @@ def memoria_del_registro(texto: str) -> dict:
     out["ple_en_ram"] = "'ple_en_ram': True" in texto
     out["kv_int8_b_por_token"] = sorted({int(x) for x in re.findall(
         r"KV int8 (\d+) B por token", texto)})
+    # Pagina por capa y bloque, de los workers (solo la escribe la KV int8 del fork:
+    # "(BS <bloque>, BLK <bytes>, ...)"); vLLM no la escribe y /metrics no la tiene.
+    paginas = sorted({int(x) for x in re.findall(r"\(BS \d+, BLK (\d+)", texto)})
+    if len(paginas) == 1:
+        out["pagina_bytes"] = paginas[0]
     return out
 
 
@@ -377,26 +451,38 @@ def info_cache(metricas: str) -> dict:
 
 def bytes_por_token(mem: dict, cache: dict) -> dict:
     """Pagina por capa y bloque (vLLM iguala la de atencion y la del estado GDN) y lo
-    que eso da por token y capa de atencion y por secuencia y capa GDN. Derivado de lo
-    que reporta el servidor; None si falta un dato."""
+    que eso da por token y capa de atencion y por secuencia y capa GDN.
+
+    La pagina sale del registro de los workers (``pagina_bytes``, exacta; solo con
+    la KV int8) o de /metrics si la trae; si no, se aproxima como KV reservada /
+    ``num_gpu_blocks`` (``pagina_fuente`` = aprox: la KV va en GiB con dos decimales y
+    supone una pagina por bloque, que es lo que dan las corridas con la pagina
+    exacta, a 0,2 %). El bloque de atencion es siempre el del registro de los workers:
+    el ``block_size`` de /metrics es el del proceso de la API (4 u 8), no el que se
+    usa. None si falta un dato."""
     out: dict = {}
-    pagina = cache.get("mamba_page_size_padded")
-    bloque = mem.get("bloque_atencion") or cache.get("block_size")
+    pagina, fuente = mem.get("pagina_bytes"), "registro de los workers"
+    if not pagina:
+        pagina, fuente = cache.get("mamba_page_size_padded"), "/metrics"
+    bloque = mem.get("bloque_atencion")
     try:
         pagina = int(pagina) if pagina not in (None, "None") else None
         bloque = int(bloque) if bloque not in (None, "None") else None
     except ValueError:
         pagina = None
-    if pagina:
-        out["pagina_bytes"] = pagina
-        if bloque:
-            out["qsa_bytes_por_token_y_capa"] = pagina / bloque
-        relleno = mem.get("relleno_mamba_pct") or 0.0
-        out["gdn_estado_bytes_por_secuencia_y_capa"] = pagina / (1 + relleno / 100)
     try:
         bloques = int(cache.get("num_gpu_blocks") or 0)
     except ValueError:
         bloques = 0
+    if not pagina and bloques and mem.get("kv_gib"):
+        pagina, fuente = round(mem["kv_gib"] * _GIB / bloques), "aprox"
+    if pagina:
+        out["pagina_bytes"] = pagina
+        out["pagina_fuente"] = fuente
+        if bloque:
+            out["qsa_bytes_por_token_y_capa"] = pagina / bloque
+        relleno = mem.get("relleno_mamba_pct") or 0.0
+        out["gdn_estado_bytes_por_secuencia_y_capa"] = pagina / (1 + relleno / 100)
     if bloques:
         out["bloques"] = bloques
         if "kv_gib" in mem:
@@ -458,7 +544,13 @@ def tabla_fase(titulo: str, r: dict, otros: dict[str, dict] | None = None) -> st
         f" lanzamientos desde el host {r['lanzamientos_por_paso']:.1f} (grafos "
         f"{r['grafos_por_paso']:.1f}). Capas con MoE del borrador (MTP) por paso "
         f"{r['capas_borrador_por_paso']:.1f}. Lo marcado ``fuera:`` corre despues de "
-        "la capa 40: HC final, lm_head, muestreo y borrador.", "",
+        "la capa 40: HC final, lm_head y muestreo del objetivo; ``borrador:`` es lo "
+        f"que sigue a {FIN_DEL_OBJETIVO} con especulacion (forward, lm_head y "
+        "muestreo del borrador).", "",
+        f"Borrador por paso: {r.get('us_borrador_por_paso', 0):.1f} us, "
+        f"{r.get('kernels_borrador_por_paso', 0):.0f} kernels, "
+        f"{r.get('lanzamientos_borrador_por_paso', 0):.1f} lanzamientos (grafos "
+        f"{r.get('grafos_borrador_por_paso', 0):.1f}).", "",
         "| Categoria | us por paso | % | llamadas por paso | us por token |",
         "| --- | ---: | ---: | ---: | ---: |"]
     for k, v in r["categorias"].items():
@@ -486,7 +578,49 @@ def tabla_fase(titulo: str, r: dict, otros: dict[str, dict] | None = None) -> st
     for nombre, o in (otros or {}).items():
         lineas.append(f"{nombre}: suma de kernels {o['us_kernels_por_paso']:.1f} us "
                       f"por paso, periodo {_ms(o['periodo_mediana_us'])} ms.")
+    lineas.append(tabla_kernels(r.get("kernels", []), KERNELS_EN_TABLA))
     return "\n".join(lineas) + "\n"
+
+
+KERNELS_EN_TABLA = 30
+
+
+def tabla_kernels(kernels: list[dict], n: int) -> str:
+    """Los ``n`` kernels de mas us por paso (la lista entera va en kernels.tsv)."""
+    if not kernels:
+        return ""
+    lineas = ["", f"Kernels de mas tiempo ({min(n, len(kernels))} de {len(kernels)}; "
+              "todos en kernels.tsv):", "",
+              "| Lado | Kernel | Grid | Llamadas por paso | us por paso "
+              "| us por llamada |",
+              "| --- | --- | --- | ---: | ---: | ---: |"]
+    for k in kernels[:n]:
+        lineas.append(f"| {k['lado']} | {k['kernel'][:90]} | {k['grid']} | "
+                      f"{k['llamadas_por_paso']:.1f} | {k['us_por_paso']:.1f} | "
+                      f"{k['us_por_llamada']:.2f} |")
+    return "\n".join(lineas)
+
+
+COLUMNAS_KERNELS = ("traza", "rango", "fase", "lado", "categoria", "kernel", "grid",
+                    "llamadas_por_paso", "us_por_paso", "us_por_llamada")
+
+
+def filas_kernels(trazas: dict) -> list[dict]:
+    """Filas de kernels.tsv: por traza, rango, fase y kernel."""
+    return [{"traza": t, "rango": rango, "fase": fase, **k}
+            for t, rangos in trazas.items() for rango, r in sorted(rangos.items())
+            for fase, v in r["fases"].items() for k in v.get("kernels", [])]
+
+
+def escribir_kernels(ruta: pathlib.Path, trazas: dict) -> int:
+    filas = filas_kernels(trazas)
+    with ruta.open("w") as f:
+        f.write("\t".join(COLUMNAS_KERNELS) + "\n")
+        for fl in filas:
+            f.write("\t".join(
+                f"{fl[c]:.3f}" if isinstance(fl[c], float) else str(fl[c])
+                for c in COLUMNAS_KERNELS) + "\n")
+    return len(filas)
 
 
 def tabla_memoria(mem: dict) -> str:
@@ -511,14 +645,18 @@ def tabla_memoria(mem: dict) -> str:
         ("pico_activaciones_gib", "Pico de activaciones del perfilado (GiB)"),
         ("memoria_placa_gib", "Memoria de la placa (GiB)"),
         ("ple_en_ram", "Tabla PLE en RAM (no en la GPU)"),
-        ("kv_int8_b_por_token", "KV int8: bytes por token y cabeza (registro)")]
+        ("kv_int8_b_por_token", "KV int8: bytes por token y cabeza (registro)"),
+        ("pagina_bytes", "Pagina por capa y bloque (B, registro de la KV int8)")]
     for k, n in nombres:
         v = reg.get(k)
         lineas.append(f"| {n} | {v if v is not None else '?'} |")
     for k, v in mem.get("cache", {}).items():
-        lineas.append(f"| /metrics {k} | {v} |")
+        nota = " (proceso de la API, no el bloque de los workers)" \
+            if k == "block_size" else ""
+        lineas.append(f"| /metrics {k}{nota} | {v} |")
     for k, v in mem.get("bytes_por_token", {}).items():
-        lineas.append(f"| {k} (derivado) | {v:,.0f} |")
+        lineas.append(f"| {k} (derivado) | "
+                      f"{v if isinstance(v, str) else format(v, ',.0f')} |")
     for nombre, t in mem.get("torch", {}).items():
         lineas.append(f"| torch {nombre}: asignado max / reservado max (GiB) | "
                       f"{t.get('asignado_max', 0) / _GIB:.2f} / "

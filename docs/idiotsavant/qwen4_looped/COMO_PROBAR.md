@@ -24,7 +24,7 @@ sea que trabaje en el proyecto, persona o asistente.
 | Estudio A8 con activaciones reales (ver `ESTUDIO_A8.md`): recalcula en CPU las capas 3, 4, 19, 20, 37 y 39 desde los residuos de `capas/base32` (valida contra la salida guardada) y mide int8 por token, Hadamard, recorte, SmoothQuant y la KV int8 rotada (logits, P·V, sk44 entero). `extra`: análisis sobre las capturas ya hechas (H por placa, cresta de K y V, escala de V de sk44) | `estudio_a8.py todo --fondo` · `estudio_a8.py extra` | 4 min 26 s (medido el 2026-12-06) · `extra` sin correr, estimado ~2 min |
 | Checkpoint W4 rotado (ESTUDIO_A8 §3): `calibrar` (Hessianas, una placa) y `cuantizar` (GPTQ sobre W·R con la Hessiana rotada, H256 en `down_proj` para que entre en la placa con TP=2, router como gate·R, `residual_rotation` con cada R, lm_head int4 aparte, trae de `--servida-de` el tokenizer y su código remoto y valida que no falte ningún archivo que no sea de pesos) a la par en la otra; `ensayo` valida todo sin escribir; `completar` hace solo lo del tokenizer, sin GPU y sin tocar pesos ni clave. Cada capa lleva su clave: retomar saltea lo hecho y rehace lo de otra receta. Filas por capa: error local, escalas int16 de Marlin W4A8, pico de la placa y `codigo` (commit; `--exigir-limpio`) | `cuantizar_q4.py ensayo … --fondo` · `cuantizar_q4.py completar --salida DIR --servida-de $D/q4-w4 --fondo` · `cuantizar_q4.py calibrar … --dispositivo cuda:0 --fondo` y `cuantizar_q4.py cuantizar … --dispositivo cuda:1 --fondo` (comandos enteros en el docstring del script) | `ensayo` 100 s (B2) · `calibrar` 64 secuencias 1.539 s (D1, sin rotar) y `cuantizar` a la par, ~25 s por capa en D1; rotado *estimado* 35–45 min en total, sin medir |
 | Simulación W4A8 de punta a punta (KL contra `--ref`): pesos del checkpoint (`--pesos-de`) o GPTQ propio, A8 por token con la rotación por familia, `o_proj`/`out_proj` por placa, `down_proj` con H256, KV int8 con K y V rotadas (`--kv-rot`), HC int8 rotada (`--hc int8`). Filas: `codigo` (commit; `--exigir-limpio`), entradas validadas, pico de la placa por paso, error local, top-k del indexer y KL | `simular_w4a8.py … --pesos-de DIR --tabla c2.tsv --fondo` (comandos enteros en el docstring del script) | con `--pesos-de`: *estimado* 15–30 min (la referencia B5 son 583 s); con GPTQ propio, más la calibración y ~96 GB de Hessianas |
-| Perfil del modelo servido, una configuración por corrida (modo y llaves como `pruebas_q4.py`): tabla por categoría del paso de decode (y del de verificación con mtpN/dflash, con lo de afuera del forward: lm_head, muestreo, borrador) y del trozo de prefill de 2048 (us, %, llamadas, kernels y lanzamientos por paso, periodo, GPU ocupada y hueco del host, capas GDN/QSA); VRAM por placa (NVML tras la carga, tras el calentamiento y máximo en prefill y decode; del registro: pesos, KV en GiB y tokens, bloque, página por capa, grafos, fuera de torch, activaciones; asignador de torch en cada traza); uso de SM, del controlador de memoria, potencia y reloj por placa, muestreado cada 0,1 s por el propio script, en reposo, prefill y decode de un pedido sin profiler. Salida en `datos/t/perfil/CONFIG/` (`perfil.json`, `tablas.md`, `trazas/`); `analizar` rehace las tablas de trazas ya grabadas, sin GPU | `perfil_q4.py MODO [llaves] --fondo` · `perfil_q4.py analizar --trazas DIR --servidor LOG --nombre NOMBRE` | arranque hasta 7 min (`--carga`, 420 s) + *estimado* ~4 min (calentamiento ~15 s, uso ~15 s, dos trazas ~2 min, análisis ~1–2 min); `analizar` del base del 06-12: ~1 min |
+| Perfil del modelo servido, una configuración por corrida (modo y llaves como `pruebas_q4.py`): tabla por categoría del paso de decode (y del de verificación con mtpN/dflash, con lo de afuera del forward: lm_head, muestreo, borrador) y del trozo de prefill de 2048 (us, %, llamadas, kernels y lanzamientos por paso, periodo, GPU ocupada y hueco del host, capas GDN/QSA); VRAM por placa (NVML tras la carga, tras el calentamiento y máximo en prefill y decode; del registro: pesos, KV en GiB y tokens, bloque, página por capa, grafos, fuera de torch, activaciones; asignador de torch en cada traza); uso de SM, del controlador de memoria, potencia y reloj por placa, muestreado cada 0,1 s por el propio script, en reposo, prefill y decode de un pedido sin profiler. Salida en `datos/t/perfil/CONFIG/` (`perfil.json`, `tablas.md`, `kernels.tsv` con cada kernel por traza, rango, fase y lado —tronco, fuera, borrador— con grid, llamadas y us por paso, y `trazas/`); `analizar` rehace las tablas de trazas ya grabadas, sin GPU (sobre una carpeta de perfil ya hecha conserva el commit de la medida y anota el del análisis en `analisis`); `kernels` filtra la lista por kernel de un perfil ya analizado | `perfil_q4.py MODO [llaves] --fondo` · `perfil_q4.py analizar --nombre CONFIG [--trazas DIR] [--servidor LOG] [--pisar]` · `perfil_q4.py kernels --nombre CONFIG [--fase verificacion] [--lado borrador] [--top 40]` | arranque hasta 7 min (`--carga`, 420 s) + *estimado* ~4 min (calentamiento ~15 s, uso ~15 s, dos trazas ~2 min, análisis ~1–2 min); `analizar` del base del 06-12: ~1 min |
 | KV int8 de la QSA (sk45/sk47, `FORMATO_KV.md`): de dónde sale el error de la ruta entera de sk44 y cuánto paga cada decisión de sk45, sobre las capturas del estudio A8 (capas 3, 19 y 39; análisis en CPU, sin GPU ni modelo) | `sk45_estudio.py` | ~40 s (medido el 2026-12-06) |
 | Tiempo de sk45 contra sk44 (y de sk47 y de sk46, el partido en piezas: T = 1 con P = 33, 17, 11, 9 y 1, y T = 9) aislados en un grafo CUDA: lista de 2051 índices, KV en L2 y fuera de L2; antes de medir, cada configuración de sk46 tiene que dar los bits de sk45_emu; anota el estado de las placas antes y después | `sk45_tiempo.py --fondo` | segundos |
 | Tiempos aislados de los kernels con el commit medido (columnas `commit` y `sucio`): HC (SK-41bf, SK-40bbf contra el fork, 1 a 2048 filas), MoE (router y capa, T = 1), GEMM juntas (1 fila), SK-43bf por fase, suma entre placas (SK-24bf y NCCL, dos GPU), SK-51 contra el fork (tabla de 1 GiB) y sk44/45/46/47 (`sk45_tiempo.py`). Corre las pruebas de la placa con `-s` y los benchmarks que ya existen, uno por vez con tope y 16 GB de memoria como máximo, y deja una fila por kernel y configuración en `datos/t/tiempos/tiempos.tsv` (ok si la fuente terminó y dio sus filas; MAL si falló una aserción, pasó el tope o faltan filas). Filas `codigo` y `placas` al empezar: no mide con procesos en las placas; `--exigir-limpio` no mide con el árbol sucio. y los del A8 (SK-42bf, SK-42bfr, SK-23bf, Marlin W4A8 en tres formas y el MoE A8 con una fila, `test_a8_q4.py::test_tiempos_una_fila`) | `tiempos_q4.py [--solo FUENTE ...] [--exigir-limpio] --fondo` | *estimado* 4–8 min, sin correr (hc, moe, gemm y sk43bf ~20–40 s cada una, ar ~1 min, ple ~1–2 min por armar la tabla fijada, sk45 ~30 s, a8 ~30 s) |
@@ -63,12 +63,28 @@ El perfil (`perfil_q4.py`) valida sus entradas y resultados en el panel: `prompt
 (~31 mil tokens, mínimo 28 mil), `placas` (ningún proceso de cómputo en NVML antes de
 arrancar; si hay, no arranca), `RAM host`, las filas `llave ...` de cada llave,
 `memoria` (pesos, KV, tokens y bloque en el registro y las dos placas en NVML), `cache`
-(bloques y página de `/metrics`), `uso GPU` (al menos 256 tokens generados y 5 muestras
+(`num_gpu_blocks` de `/metrics`, el bloque de atención de los workers y la página por
+capa: exacta del registro de la KV int8 —`BLK`—, o aproximada como KV / bloques, a
+0,2 %, sin `--kv-int8`; el `block_size` de `/metrics` es el del proceso de la API, 4 u
+8, y no se usa), `uso GPU` (al menos 256 tokens generados y 5 muestras
 por placa en prefill y en decode) y una fila por traza y rango: pasos por fase, 40 capas
 por paso (corte en el `moe_sum`) y lo sin categoría por debajo del 2 %. Los resultados
 de hoy en `datos/t/perfil/` (`perfil_base.json`, `categorias_base.json`, `trazas_base/`)
 son el "antes": no se pisan; sus tablas con el análisis nuevo están en
 `datos/t/perfil/antes_base/`.
+
+Lados del paso en el perfil: `tronco` es el forward hasta el 40.º `moe_sum`; `fuera:` lo
+que sigue del objetivo (HC final, lm_head, muestreo y aceptación) hasta
+`_scatter_num_accepted_kernel`, el último kernel de `postprocess_sampled`; con mtpN y
+dflash, lo que viene después es `borrador:` (`speculator.propose`: forward, lm_head y
+muestreo del borrador, más las copias de entrada del paso siguiente que caen antes de su
+anotación), con sus us, kernels, lanzamientos y grafos por paso aparte. Categorías que
+conviene saber: el `fused_moe_kernel` de Triton es el MoE de la cabeza MTP (va con los
+expertos); `_k_spec`, `_k_escribir_par` y `_k_meta_spec` son el GDN de la verificación;
+`memset32` va uno por capa QSA y la sigmoide fusionada con el Marlin
+(`marlin_gemm_mul_sigmoid`) es la compuerta de salida de la QSA, no la del compartido;
+`flash_fwd` y `rotary_embedding` son la atención del borrador DFlash; `_gumbel_sample` y
+`_resample` son muestreo (antes caían en el PLE por el patrón `ple_`).
 
 Llaves del servidor: `pruebas_q4.py MODO --hc-sk --fondo` levanta vLLM con
 `VLLM_Q4_HC_SK=1` (la hyper-connection por SK-40bbf + SK-41bf, PLAN 4.1) y comprueba en
@@ -77,6 +93,10 @@ El rechazo de un GatedResidual (`VLLM_Q4_HC_SK=1 pero ...`) nombra la clase, no 
 capa, y la cabeza MTP también tiene 3 por rango: sin MTP un rechazo es `MAL`; con mtpN
 es `MAL` si un rango tiene más de 3 y si no, `ok` con un aviso (no se sabe de quién).
 La fila de `pruebas.tsv` sale con modo `MODO+hc_sk`. Sin la llave, el camino de siempre.
+Con más filas de verificación (`num_speculative_tokens` + 1 del registro) que
+`FILAS_SK41` de `vllm/idiotsavant/hc_q4.py` (2), la fila sigue `ok` y avisa que la
+compuerta del tronco va por cuBLAS + `hc_silu` + `hc_gate_mix` en la verificación (mtp2:
+3 filas, dflash: 8): es el camino elegido, el modelo no lo escribe en el registro.
 
 `pruebas_q4.py MODO --gemm-juntas --fondo` levanta vLLM con `VLLM_Q4_GEMM_JUNTAS=1`
 (in_proj_ba dentro del Marlin de in_proj_qkvz e index_qk_proj dentro del de qkv_proj,
@@ -194,21 +214,23 @@ validado en los dos rangos, lineales por familia contra `layer_types` —30 GDN,
   una barra contra el tope de la fase en curso, lo que está haciendo y la tabla de
   resultados. Debajo del prompt, la línea de estado resume las que están corriendo.
 - **En una terminal sin `--fondo`**: una sola línea que se reescribe.
-- **Archivos**: la tabla entera en `datos/t/avance_MODO.log` (`datos/t/capas/testspane.log`
+- **Archivos**: la tabla entera en `datos/t/avance_CONFIG.log` (CONFIG = modo, llaves y
+  tap, como la columna `modo` de `pruebas.tsv`: dos corridas con el mismo modo y
+  distintas llaves no se pisan) (`datos/t/capas/testspane.log`
   para el análisis), la salida cruda del proceso al lado con `.salida`, y el estado que
   lee la extensión en `datos/t/estado/`.
 
 ## Topes
 
 - **Arranque de vLLM: 5 min.** Si vLLM muere al cargar, la prueba termina mostrando el
-  final de su registro (`datos/t/servidor_MODO.log`); si no respondió en 5 min, lo da por
+  final de su registro (`datos/t/servidor_CONFIG.log`); si no respondió en 5 min, lo da por
   colgado, lo baja y avisa.
 - **Batería: 30 s, contados desde que vLLM respondió.** Lo que no entra se corta y el
   pedido en curso se mide con lo que llegó.
 - **Velocidad 10k: 60 s** (`--segundos-largo`), después de la batería.
 - **Si algo falla** (vLLM muere al arrancar, una llave no llega, el servidor se cae a
   mitad), la última fila es `fallo MAL` con el motivo y la última línea de error de
-  `datos/t/servidor_MODO.log`: `/testspane` la marca ✗ y no se escribe fila en
+  `datos/t/servidor_CONFIG.log`: `/testspane` la marca ✗ y no se escribe fila en
   `pruebas.tsv`.
 - **Capa por capa:** 8 min la captura en vLLM, 10 min cada referencia, 5 min la
   comparación.
