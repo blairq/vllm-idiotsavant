@@ -119,7 +119,10 @@ LLAVES = (
     Llave("--ple-int4", "VLLM_Q4_PLE_INT4", "ple_int4",
           "servir con VLLM_Q4_PLE_INT4=1 (tabla PLE int4g32m; --modelo con el "
           "checkpoint de convertir_ple_q4.py; la busqueda es SK-90)",
-          "revisar_ple_int4", ("log", "panel")),
+          "revisar_ple_int4", ("log", "panel"),
+          # SK-90 entrega fp32 sin escala global y --ple-proy-int8 espera la busqueda
+          # FP8 (o bf16) con la escala de la tabla FP8: no estan adaptadas (07-12).
+          excluye=("ple_proy_int8",)),
     Llave("--lm-head-bf16", "VLLM_Q4_LM_HEAD_BF16", "lm_head_bf16",
           "servir con VLLM_Q4_LM_HEAD_BF16=1 (el lm_head en bf16, sin PN139 ni PN77; "
           "vllm/idiotsavant/lm_head_q4.py)",
@@ -133,7 +136,7 @@ LLAVES = (
           "servir con VLLM_Q4_PLE_PROY_INT8=1 (key_proj y value_proj de la PLE juntas "
           "en int8, W R por fila, entrada rotada e int8 por token: SK-42bf + SK-56; "
           "vllm/idiotsavant/ple_proy_int8_q4.py)",
-          "revisar_ple_proy_int8", ("log", "panel")),
+          "revisar_ple_proy_int8", ("log", "panel"), excluye=("ple_int4",)),
     Llave("--gdn-sin-ceros", "VLLM_Q4_GDN_SIN_CEROS", "gdn_sin_ceros",
           "servir con VLLM_Q4_GDN_SIN_CEROS=1 (GDN en decode sin los dos rellenos de "
           "la salida, bit a bit; prende --gemm-juntas)",

@@ -1394,6 +1394,16 @@ def revisar_ple_sk(log: pathlib.Path, panel: Panel) -> None:
     por sk51: filas A-B de este rango`` con sus filas de ``FILAS_PLE`` y ninguna
     ``VLLM_Q4_PLE_SK=1 pero`` (una capa que siguio por el fork)."""
     texto = log.read_text(errors="replace")
+    if os.environ.get("VLLM_Q4_PLE_INT4") == "1":
+        # Con la tabla int4g32m la busqueda es SK-90 (fila llave PLE4) y SK-51 no entra.
+        sk51 = len(re.findall(r"\[SK-51\] PLE \S+ por sk51", texto))
+        marca = "ok " if not sk51 else "MAL"
+        panel.anotar(f"llave PLE    {marca} VLLM_Q4_PLE_SK=1 con VLLM_Q4_PLE_INT4=1: "
+                     f"busca SK-90 (fila llave PLE4), {sk51} capas por SK-51")
+        if sk51:
+            raise SystemExit(f"VLLM_Q4_PLE_SK=1 con VLLM_Q4_PLE_INT4=1 y SK-51: "
+                             f"ver {log}")
+        return
     vistas: dict[int, set] = {r: set() for r in FILAS_PLE}
     capas = set()
     for r, capa, a, b in re.findall(
@@ -1415,8 +1425,9 @@ def revisar_ple_sk(log: pathlib.Path, panel: Panel) -> None:
 
 def revisar_ple_int4(log: pathlib.Path, panel: Panel) -> None:
     """Fila ``llave PLE4``: los dos rangos cargaron la tabla int4g32m (``[PLE
-    int4g32m] tabla de este rango: N filas de 72 B``) con las filas de ``FILAS_PLE`` y
-    la buscan con SK-90 (``[SK-90] PLE ... por sk90``, DECISIONES fila 37)."""
+    int4g32m] tabla de este rango: N filas de 72 B``, con los GiB) con las filas de
+    ``FILAS_PLE``, la buscan con SK-90 (``[SK-90] PLE ... por sk90``, DECISIONES fila
+    37) y SK-90 hizo su primera busqueda (``[SK-90] PLE ... primera busqueda``)."""
     texto = log.read_text(errors="replace")
     vistas = {int(r): (int(n), int(b), donde) for r, n, b, donde in re.findall(
         r"Worker_TP(\d+).*?\[PLE int4g32m\] tabla de este rango: (\d+) filas de "
@@ -1424,13 +1435,19 @@ def revisar_ple_int4(log: pathlib.Path, panel: Panel) -> None:
     esperadas = {r: b - a for r, (a, b) in FILAS_PLE.items()}
     sk90 = {int(r) for r in re.findall(r"Worker_TP(\d+).*?\[SK-90\] PLE \S+ por sk90",
                                         texto)}
+    primera = {int(r) for r in re.findall(
+        r"Worker_TP(\d+).*?\[SK-90\] PLE \S+ primera busqueda", texto)}
     ok = (set(vistas) == set(esperadas) and sk90 == set(esperadas)
+          and primera == set(esperadas)
           and all(vistas[r][0] >= esperadas[r] and vistas[r][1] == 72
                   for r in esperadas))
+    gib = [round(vistas[r][0] * vistas[r][1] / 2**30, 2) if r in vistas else None
+           for r in sorted(esperadas)]
     panel.anotar(f"llave PLE4   {'ok ' if ok else 'MAL'} VLLM_Q4_PLE_INT4=1: por rango "
-                 f"{[vistas.get(r) for r in sorted(esperadas)]}, filas propias "
-                 f"{[esperadas[r] for r in sorted(esperadas)]}, busqueda por SK-90 en "
-                 f"los rangos {sorted(sk90)}")
+                 f"{[vistas.get(r) for r in sorted(esperadas)]} ({gib} GiB), filas "
+                 f"propias {[esperadas[r] for r in sorted(esperadas)]}, busqueda por "
+                 f"SK-90 en los rangos {sorted(sk90)}, primera busqueda en "
+                 f"{sorted(primera)}")
     if not ok:
         raise SystemExit(f"VLLM_Q4_PLE_INT4=1 no llego entero al modelo: ver {log}")
 

@@ -105,6 +105,13 @@ def sk90_capa(emb, input_ids, query_start_loc, ngram_context, buf) -> None:
               emb.ngram_embedding.weight, salida, esc, emb.sk90_consts,
               si.org_vocab_start_index, si.org_vocab_end_index,
               formatos(["int4g32m"] * NH))
+    if not getattr(emb, "sk90_buscada", False):
+        # La fila ``llave PLE4`` del panel pide esta linea en los dos rangos.
+        emb.sk90_buscada = True
+        from vllm.logger import init_logger
+
+        init_logger(__name__).info("[SK-90] PLE %s primera busqueda: %d filas",
+                                   emb.layer_name, T)
 
 
 def buscar(emb, input_ids, query_start_loc, ngram_context) -> torch.Tensor:

@@ -631,6 +631,21 @@ def test_lm_head_bf16_e_int8_se_excluyen():
     assert llaves_q4.configuracion(a) == "base+lm_head_int8"
 
 
+def test_ple_int4_y_ple_proy_int8_se_excluyen():
+    """SK-90 (tabla int4g32m) entrega fp32 sin escala global; --ple-proy-int8 esta
+    hecha para la busqueda FP8: no van juntas hasta adaptarla."""
+    import argparse
+
+    import llaves_q4
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("modo")
+    llaves_q4.agregar(ap)
+    a = ap.parse_args(["base", "--ple-int4", "--ple-proy-int8"])
+    with pytest.raises(SystemExit, match="no va con"):
+        llaves_q4.prender(a, False)
+
+
 S16 = ("(Worker_TP{r} pid=1) INFO 12-07 20:00:00 [model.py:830] [Q4 marlin_s16] "
        "cargada {v} (/x/kernels/marlin_s16/build)")
 FALTA = ("[PN130] falta la extension compilada en /x/build (se compila en el build de "

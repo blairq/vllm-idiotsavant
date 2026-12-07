@@ -260,6 +260,8 @@ def test_fila_de_la_llave_pide_la_tabla_y_sk90_en_los_dos_rangos(tmp_path):
                      f"tabla de este rango: {b - a + 8} filas de 72 B (RAM fijada)")
         filas.append(f"(Worker_TP{r} pid=1) INFO [ple_layer.py:410] [SK-90] PLE "
                      f"model.layers.1.ple por sk90: filas {a}-{b} de este rango")
+        filas.append(f"(Worker_TP{r} pid=1) INFO [ple_i4_q4.py:110] [SK-90] PLE "
+                     "model.layers.1.ple primera busqueda: 8192 filas")
 
     class Panel:
         def __init__(self):
@@ -272,9 +274,35 @@ def test_fila_de_la_llave_pide_la_tabla_y_sk90_en_los_dos_rangos(tmp_path):
     log.write_text("\n".join(filas))
     p = Panel()
     pruebas_q4.revisar_ple_int4(log, p)
-    assert p.filas[0].startswith("llave PLE4   ok ")
+    assert p.filas[0].startswith("llave PLE4   ok ") and "GiB" in p.filas[0]
     log.write_text("\n".join(filas[:-1]))
     p = Panel()
     with pytest.raises(SystemExit):
         pruebas_q4.revisar_ple_int4(log, p)
+    assert "MAL" in p.filas[0]
+
+
+def test_fila_ple_sk_con_la_tabla_int4_pide_que_no_entre_sk51(tmp_path, monkeypatch):
+    """--ple-sk con --ple-int4: la busqueda es SK-90; la fila ``llave PLE`` es ok sin
+    lineas de SK-51 y MAL si alguna capa fue por SK-51."""
+    import pruebas_q4
+
+    class Panel:
+        def __init__(self):
+            self.filas = []
+
+        def anotar(self, x):
+            self.filas.append(x)
+
+    monkeypatch.setenv("VLLM_Q4_PLE_INT4", "1")
+    log = tmp_path / "s.log"
+    log.write_text("(Worker_TP0 pid=1) INFO [SK-90] PLE model.layers.1.ple por sk90\n")
+    p = Panel()
+    pruebas_q4.revisar_ple_sk(log, p)
+    assert p.filas[0].startswith("llave PLE    ok ") and "SK-90" in p.filas[0]
+    log.write_text("(Worker_TP0 pid=1) INFO [SK-51] PLE model.layers.1.ple por sk51: "
+                   "filas 0-8 de este rango\n")
+    p = Panel()
+    with pytest.raises(SystemExit):
+        pruebas_q4.revisar_ple_sk(log, p)
     assert "MAL" in p.filas[0]
