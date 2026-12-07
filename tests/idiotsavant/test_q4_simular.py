@@ -643,3 +643,22 @@ def test_soltar_paginas_saca_el_archivo_de_la_cache(tmp_path):
     assert _paginas_en_cache(ruta) == 0
     assert np.load(ruta)[3, 7] == 1.0
     referencia.soltar_paginas(tmp_path / "no_esta.npy")
+
+
+def test_mascara_de_respuesta_del_asistente():
+    """Turnos ChatML: cuenta el texto y las tool calls del asistente con su
+    <|im_end|>, no la cabecera, el <think></think> vacio, el \\n de despues ni los
+    turnos de tool; el turno cortado del principio no cuenta. La mascara 2-D pasa
+    tal cual por referencia.mascara_respuesta."""
+    masc = base.herramienta("mascara_respuesta_q4")
+    t = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4,
+         "<tool_call>": 5, "</tool_call>": 6, "assistant": 7, "tool": 8, "\n": 9}
+    #        cortado     tool         asistente: think, texto, llamada, fin
+    fila = [50, 51, 2, 9, 1, 8, 9, 60, 2, 9, 1, 7, 9, 3, 4, 70, 71, 5, 80, 6, 2, 9]
+    incl, texto, cortado = masc.de_respuesta(np.array(fila), t)
+    assert np.flatnonzero(incl).tolist() == [15, 16, 17, 18, 19, 20]
+    assert np.flatnonzero(texto).tolist() == [15, 16, 20]
+    assert cortado == 3
+    m, _, _ = masc.mascaras(np.array([fila]), t)
+    assert m.shape == (1, len(fila) - 1) and m[0, 14] and not m[0, 13]
+    assert (referencia.mascara_respuesta(1, len(fila), m) == m).all()

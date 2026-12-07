@@ -11,8 +11,15 @@ diferencia. Solo CPU; lee unos pocos MB.
         --ref datos/t/ref_ed.npz --pares hc_d1_bf16:hc_d1_w8fh ... \\
         [--dir datos/t/sim] [--ventanas N]
 
-Sin mascara de asistente (falta calib.eval_resp.npy): todo es sobre todas las
-posiciones. Con --nll-ref-max X se repite cada cifra de KL sobre las posiciones
+Con --mascara (calib.eval_resp.npy de mascara_respuesta_q4.py: posiciones que predicen
+un token del asistente) cada brazo tiene ademas su KL sobre esas posiciones, entera y
+en las primeras --hasta posiciones de cada ventana (el largo de las ventanas del 27B),
+con el error estandar entre ventanas, y cada par su KL extra ahi. --recortada A:B ...
+da KL(A || B) con el estimador recortado de kl_servido_q4 (top-K de A, lo que falta
+de B con su piso), por tramo de posicion y sobre la mascara; A y B son brazos, "ref"
+(--ref) o "servido" (--servido, el top-20 guardado del servidor): sirve para poner la
+distancia servidor-simulador al lado de la de dos corridas del simulador entre si.
+Con --nll-ref-max X se repite cada cifra de KL sobre las posiciones
 "normales", las que la REFERENCIA predice con NLL del token real <= X (se fija una vez
 y es la misma para todos los brazos; en este conjunto hay ~17 % con NLL > 10, como
 el `<|endoftext|>` despues de `</tool_call><|im_end|>`), y se dice que parte de la KL
@@ -116,6 +123,54 @@ def extra(base, brazo, ids, corte=0.025):
     }
 
 
+def por_ventana(x, m):
+    """(media sobre las posiciones de m, error estandar entre las ventanas que tienen
+    alguna, ventanas, posiciones)."""
+    filas = [x[i][m[i]] for i in range(x.shape[0]) if m[i].any()]
+    if not filas:
+        return float("nan"), float("nan"), 0, 0
+    v = np.array([f.mean() for f in filas])
+    ee = v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else float("nan")
+    return float(np.concatenate(filas).mean()), float(ee), len(v), int(m.sum())
+
+
+def otro_de(nombre, a, n):
+    """top_ids/top_lp/lp_real/piso [W, L-1, ...] de un brazo, "ref" o "servido"."""
+    import kl_servido_q4 as ks
+
+    if nombre == "servido":
+        z = np.load(a.servido)
+        return {k: z[k] for k in ("top_ids", "top_lp", "lp_real", "piso")}
+    z = np.load(a.ref if nombre == "ref" else pathlib.Path(a.dir) / f"{nombre}.npz")
+    W = z["top_ids"].shape[0] if n is None else min(n, z["top_ids"].shape[0])
+    ws = [ks.del_npz(z, w) for w in range(W)]
+    return {k: np.stack([w[k] for w in ws]) for k in ws[0]}
+
+
+def recortada(par, a, n, ids, mascaras, hasta):
+    """KL(A || B) recortada por posicion [W, L-1] y sus filas por tramo y mascara."""
+    import kl_servido_q4 as ks
+
+    na, nb = par.split(":")
+    A, B = otro_de(na, a, n), otro_de(nb, a, n)
+    W = min(A["top_ids"].shape[0], B["top_ids"].shape[0])
+    kl = np.zeros((W, A["top_ids"].shape[1]), np.float64)
+    cob = np.zeros_like(kl)
+    for w in range(W):
+        kl[w], cob[w] = ks.kl_recortada(
+            A["top_ids"][w], A["top_lp"][w], {k: B[k][w] for k in B}, ids[w, 1:])
+    filas = []
+    for t0, t1 in ks.TRAMOS:
+        m = np.zeros(kl.shape, bool)
+        m[:, t0:t1] = True
+        filas.append((f"{t0}-{t1}", m))
+    for nm, mk in mascaras.items():
+        filas.append((nm, mk[:W]))
+        filas.append((f"{nm}<{hasta}", mk[:W] & (np.arange(kl.shape[1]) < hasta)))
+    return W, [(t, por_ventana(kl, m), cob[m].mean() if m.any() else np.nan)
+               for t, m in filas]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--ref", default=str(DATOS / "t" / "ref_ed.npz"))
@@ -126,8 +181,16 @@ def main() -> None:
     ap.add_argument("--ventanas", type=int, default=0, help="solo las primeras N")
     ap.add_argument("--nll-ref-max", type=float, default=0.0,
                     help="mascara de posiciones normales: NLL de la referencia <= X")
+    ap.add_argument("--mascara", nargs="*", default=[],
+                    help="mascaras [N, L-1] bool (calib.eval_resp.npy ...)")
+    ap.add_argument("--hasta", type=int, default=1024,
+                    help="con --mascara, tambien solo las primeras N posiciones")
+    ap.add_argument("--recortada", nargs="*", default=[], help="A:B (ref, servido)")
+    ap.add_argument("--servido", default=str(DATOS / "t" / "kl" / "servido_base.npz"))
     a = ap.parse_args()
     n = a.ventanas or None
+    mascaras = {pathlib.Path(r).stem.replace("calib.eval_", ""): np.load(r)[:n]
+                for r in a.mascara}
     ref_top1 = np.load(a.ref)["top_ids"][:n, :, 0]
     normal = None
     if a.nll_ref_max:
@@ -159,6 +222,35 @@ def main() -> None:
             top = (d["top_ids"][..., 0] == ref_top1[:m])[msk].mean()
             print(f"{nombre}\t{kl.mean():.5f}\t{kl[msk].mean():.5f}\t"
                   f"{kl[~msk].sum() / kl.sum():.3f}\t{top:.4f}")
+    for nm, mk in mascaras.items():
+        cerca = mk & (np.arange(mk.shape[1]) < a.hasta)
+        print(f"\nmascara {nm}: {mk.sum(1).mean():.1f} posiciones por ventana, "
+              f"{cerca.sum(1).mean():.1f} en las primeras {a.hasta}")
+        print(f"brazo\tKL_{nm}\tee\tventanas\tpos\tKL_{nm}<{a.hasta}\tee\t"
+              f"ventanas\tpos\tKL_todas<{a.hasta}")
+        for nombre in vistos:
+            kl = datos[nombre]["kl"].astype(np.float64)
+            m = kl.shape[0]
+            r1, r2 = por_ventana(kl, mk[:m]), por_ventana(kl, cerca[:m])
+            print(f"{nombre}\t{r1[0]:.5f}\t{r1[1]:.5f}\t{r1[2]}\t{r1[3]}\t"
+                  f"{r2[0]:.5f}\t{r2[1]:.5f}\t{r2[2]}\t{r2[3]}\t"
+                  f"{kl[:, : a.hasta].mean():.5f}")
+        print(f"par\tKL_extra_{nm}\tee\tKL_extra_{nm}<{a.hasta}\tee")
+        for par in a.pares:
+            b, x = par.split(":")
+            if b == x:
+                continue
+            m = min(datos[b]["kl"].shape[0], datos[x]["kl"].shape[0])
+            dk = (datos[x]["kl"][:m].astype(np.float64)
+                  - datos[b]["kl"][:m].astype(np.float64))
+            r1, r2 = por_ventana(dk, mk[:m]), por_ventana(dk, cerca[:m])
+            print(f"{par}\t{r1[0]:+.5f}\t{r1[1]:.5f}\t{r2[0]:+.5f}\t{r2[1]:.5f}")
+    for par in a.recortada:
+        W, filas = recortada(par, a, n, ids, mascaras, a.hasta)
+        print(f"\nKL recortada {par} (KL(A||B), top-K de A), {W} ventanas")
+        print("tramo\tKL\tee_ventanas\tventanas\tposiciones\tcobertura")
+        for t, (kl, ee, v, pos), cob in filas:
+            print(f"{t}\t{kl:.5f}\t{ee:.5f}\t{v}\t{pos}\t{cob:.3f}")
     ref = cargar(a.ref, n)
     m0 = ref["top_ids"].shape[0]
     real = ids[:m0, : ref_top1.shape[1] + 1]
