@@ -67,11 +67,14 @@ def _pareado(d, m=None):
 
 def extra(base, brazo, ids, corte=0.025):
     """Pareado sobre las mismas posiciones: KL extra (todas y sin el `corte` de
-    posiciones con mas KL en la base), NLL extra y cambios del top-1 contra el token
+    posiciones con mas KL en cualquiera de los dos), NLL extra y cambios del top-1 contra el token
     real."""
     kb = base["kl"].astype(np.float64)
     dk = brazo["kl"].astype(np.float64) - kb
-    fuera = kb < np.quantile(kb, 1 - corte)
+    # Las de mas KL por el mayor de los dos brazos: elegirlas solo por la base
+    # sesga (regresion a la media: las duras de la base bajan en el brazo).
+    km = np.maximum(kb, brazo["kl"].astype(np.float64))
+    fuera = km < np.quantile(km, 1 - corte)
     dn = -(brazo["lp_real"].astype(np.float64) - base["lp_real"].astype(np.float64))
     real = ids[:, 1:]
     ok_b = base["top_ids"][..., 0] == real
