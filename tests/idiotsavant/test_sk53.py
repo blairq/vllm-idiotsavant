@@ -427,8 +427,9 @@ def test_sk55_grafo_1e5(ocupada):
 
 
 def test_sk55_tiempos():
-    """1 fila, frio y tibio: SK-55 (pesos de up pedidos al entrar y despues de la
-    barrera), la barrera sola (-DABL55=1) y la grilla vacia (-DABL55=2), contra SK-53 +
+    """1 fila, frio y tibio: SK-55 y sus builds de medida (prefetch de up al entrar,
+    espera con __nanosleep, z leida por cada lane, barrera sola, grilla vacia, cada fase
+    con la barrera), contra SK-53 +
     SK-54 y SK-40bbf + cuBLAS + SK-41bfm. Imprime ``lectura_i8 filas 1 KERNEL frio X us
     tibio Y us``."""
     from vllm.idiotsavant import hc_int8_q4 as h8
@@ -463,13 +464,15 @@ def test_sk55_tiempos():
     def dos(p):
         h8.lectura_cuda(h, y, iny, p["w"], p["qd"], p["sd"], p["qu"], p["su"], EPS)
 
-    variantes = (("SK-55", ()), ("SK-55-sin-prefetch", ("-DPREF55=0",)),
+    variantes = (("SK-55", ()), ("SK-55-con-prefetch", ("-DPREF55=1",)),
+                 ("SK-55-con-nanosleep", ("-DSUENO55=1",)),
+                 ("SK-55-con-nanosleep-y-prefetch", ("-DSUENO55=1", "-DPREF55=1")),
+                 ("SK-55-z-por-lane", ("-DZBLOQUE55=0",)),
                  ("SK-55-solo-barrera", ("-DABL55=1",)),
+                 ("SK-55-solo-barrera-con-nanosleep", ("-DABL55=1", "-DSUENO55=1")),
                  ("SK-55-grilla-vacia", ("-DABL55=2",)),
                  ("SK-55-fase-A+barrera", ("-DABL55=3",)),
-                 ("SK-55-barrera+fase-B", ("-DABL55=4",)),
-                 ("SK-55-sin-nanosleep", ("-DSUENO55=0",)),
-                 ("SK-55-solo-barrera-sin-nanosleep", ("-DABL55=1", "-DSUENO55=0")))
+                 ("SK-55-barrera+fase-B", ("-DABL55=4",)))
     caminos = [("SK-40bbf+cuBLAS+SK-41bfm", hoy), ("SK-53+SK-54", dos)]
     errs = []
     for nombre, defs in variantes:

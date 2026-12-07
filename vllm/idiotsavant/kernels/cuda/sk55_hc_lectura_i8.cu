@@ -7,15 +7,16 @@
 // Grilla persistente de NB = 128 bloques de 256 hilos, todos residentes a la vez (2 por SM con
 // __launch_bounds__(256, 2): 164 lugares en las 82 SM de la 3090; el lanzador lo comprueba con la
 // API de ocupacion antes del primer uso y si no entra no lanza).
-//   0. Entrada: cada bloque pide por cp.async (a shared, sin registros) sus pesos de la fase B (2
-//      unidades de SK-54: 8 filas de up por warp, 16 KB) y sus escalas, que llegan durante la fase A.
 //   A. Bloques 0..103: la unidad (g, s) = (b % 26, b / 26) de SK-53 (pesos down en registros).
 //      Los bloques 104..127 no tienen trabajo en A.
 //   barrera: __syncthreads, __threadfence, atomicAdd de 64 bits sobre un contador que no se
 //      reinicia (meta = (ticket / NB + 1) * NB, sirve igual dentro de un grafo CUDA), espera con
-//      __nanosleep y TOPE de vueltas: si se pasa, marca err (bit 0) y sigue (resultado invalido,
-//      nunca un cuelgue). Despues __threadfence; p y xn se leen con ld.cg (de la L2, no de la L1).
-//   B. Los warps 4u..4u+3 del bloque b hacen la unidad 2b + u de SK-54 (8 canales de los 4 streams).
+//      lecturas volatiles seguidas y TOPE de vueltas: si se pasa, marca err (bit 0) y sigue
+//      (resultado invalido, nunca un cuelgue). Despues __threadfence.
+//   B. Cada bloque pide por cp.async a shared sus pesos de up (2 unidades de SK-54: 8 filas por
+//      warp, 16 KB) y las escalas; arma las 256 z una vez (hilo k = columna k, parciales con
+//      ld.cg, de la L2) en shared; los warps 4u..4u+3 hacen la unidad 2b + u de SK-54 (8 canales
+//      de los 4 streams).
 // Restriccion: dos lecturas no pueden correr a la vez sobre el mismo contador (una por placa, en el
 // stream del modelo).
 #include <cuda_bf16.h>
@@ -63,22 +64,28 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 #define COLP 272       // paso por stream de los parciales
 #define INV2048 0.02209708691207961f
 
-// Medida y prueba (solo los tests; el kernel servido va sin defines): PREF55 = 0 pide los
-// pesos de la fase B despues de la barrera; ABL55 = 1 deja solo la barrera (sin trabajo), 2 ni
-// la barrera, 3 fase A + barrera (sin B), 4 barrera + fase B (sin A); SUENO55 = 0 espera sin
-// __nanosleep (lecturas volatiles seguidas, mismo tope); TOPE55 cambia el tope de vueltas y
+// Medida y prueba (solo los tests; el kernel servido va sin defines): PREF55 = 1 pide los
+// pesos de la fase B al entrar (en vuelo durante la fase A; medido: no gana, compite con las
+// lecturas de la fase A); ABL55 = 1 deja solo la barrera (sin trabajo), 2 ni la barrera, 3 fase
+// A + barrera (sin B), 4 barrera + fase B (sin A); SUENO55 = 1 espera con __nanosleep(32)
+// entre lecturas (medido: mas lento que leer seguido); TOPE55 cambia el tope de vueltas y
 // META55 suma a la meta de la barrera (con META55 = 1 nunca se llega: fuerza el error).
 #ifndef TOPE55
 #define TOPE55 (1u << 22)
 #endif
 #ifndef SUENO55
-#define SUENO55 1
+#define SUENO55 0
 #endif
 #ifndef META55
 #define META55 0
 #endif
+// ZBLOQUE55 = 0: cada lane lee de la L2 los 4 parciales de sus 8 columnas (como SK-54) en vez
+// de tomar la z que el bloque arma una vez en shared (misma cuenta, mismos bits)
+#ifndef ZBLOQUE55
+#define ZBLOQUE55 1
+#endif
 #ifndef PREF55
-#define PREF55 1
+#define PREF55 0
 #endif
 #ifndef ABL55
 #define ABL55 0
@@ -111,6 +118,9 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     __shared__ float buf[2048];
     __shared__ __align__(16) int8_t wq[2][4][8][256];
     __shared__ __align__(16) float ssd[256];
+#if ZBLOQUE55
+    __shared__ __align__(16) float zs[256];
+#endif
     __shared__ __align__(16) float ssu[2][4][8];
     __shared__ float lg[2][4][8];
     const unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
@@ -278,6 +288,12 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     pedir_b();
 #endif
     asm volatile("cp.async.wait_all;\n" ::);
+    __syncthreads();  // ssd y wq los copiaron otros hilos
+#if ZBLOQUE55
+    // z de las 256 columnas una vez por bloque (hilo k = columna k), a shared: los 1024
+    // warps leyendo los mismos 4 KB de parciales de la L2 sin pasar por la L1 eran el cuello
+    zs[tid] = z_de(p, tid, ssd[tid]);
+#endif
     __syncthreads();
 
     // B. unidad 2b + u de SK-54, warp sB = stream
@@ -293,7 +309,11 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     float b[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
+#if ZBLOQUE55
+        const float vv = __fmul_rn(zs[lane * 8 + i], 0.25f);
+#else
         const float vv = __fmul_rn(z_de(p, lane * 8 + i, ssd[lane * 8 + i]), 0.25f);
+#endif
         const float a = __fmul_rn(vv, rec_det(__fadd_rn(1.f, exp_det(-vv))));
         b[i] = hsg[i] < 0 ? -a : a;
     }
