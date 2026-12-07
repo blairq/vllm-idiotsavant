@@ -50,11 +50,11 @@ TANDAS = {
 # B: A + las que cambian numeros, sobre la tabla PLE int4g32m (q4-w4r368-ple4). La
 # cabeza int8 excluye la bf16 de la candidata.
 TANDAS["B"] = (*TANDAS["A"], "hc_a8", "gdn_sk71", "ple_int4", "lm_head_int8")
-# C1: lo de A que va con SK-60 (--qsa-sig no: o_proj iria por las dos), mas la HC a8,
-# la cabeza int8 y las tres de C que van juntas sobre la tabla PLE FP8 (q4-w4r368):
-# --ple-proy-int8 (no va con --ple-int4), --gdn-sk70 (no va con SK-71) y --gemv.
-TANDAS["C1"] = (*(x for x in TANDAS["A"] if x != "qsa_sig"), "hc_a8", "lm_head_int8",
-                "ple_proy_int8", "gdn_sk70", "gemv")
+# C1: A, la HC a8, la cabeza int8 y las de C que van juntas sobre la tabla PLE FP8
+# (q4-w4r368): --ple-proy-int8 (no va con --ple-int4) y --gdn-sk70 (no va con SK-71).
+# --gemv salio (07-12, e2606a33f0): en TP1 corta al cargar por in_proj_ba de la capa 0
+# sin juntar (N=32 con relleno de Marlin); el modelo chico no tiene esa lineal.
+TANDAS["C1"] = (*TANDAS["A"], "hc_a8", "lm_head_int8", "ple_proy_int8", "gdn_sk70")
 SIN = {"B": ("lm_head_bf16",), "C1": ("lm_head_bf16",)}
 # La atencion QSA con la forma por placa del modelo real (qsa_kv_int8_q4: G, 1, QD).
 FORMA = {"num_attention_heads": 8, "num_key_value_heads": 1, "head_dim": 256,
@@ -245,15 +245,13 @@ def test_forward(tanda, filas):
     assert len(residuos) == len(fork.model.layers)
 
 
-def test_c1_sk60_y_sk70_no_toman_nada_del_modelo_chico(tanda):
-    """En C1, gemv_q4 y gdn_sk70_q4 cargan sin error porque el modelo chico no tiene
-    lineales W4A8 ni GDN juntadas: no marcan nada. La forma real la cubren
-    test_gemv_q4_cpu.py y test_gdn_sk70_q4_cpu.py."""
+def test_c1_sk70_no_toma_nada_del_modelo_chico(tanda):
+    """En C1, gdn_sk70_q4 carga sin error porque el modelo chico no tiene GDN
+    juntadas: no marca nada. La forma real la cubre test_gdn_sk70_q4_cpu.py."""
     nombre, _, fork, _, _ = tanda
     if nombre != "C1":
         pytest.skip("solo C1")
-    assert not any(getattr(m, "_q4_gemv", None) for m in fork.modules())
     assert not any(getattr(m, "_q4_sk70_par", None) is not None
                    for m in fork.modules())
-    for prueba in ("test_gemv_q4_cpu.py", "test_gdn_sk70_q4_cpu.py"):
+    for prueba in ("test_gdn_sk70_q4_cpu.py",):
         assert (pathlib.Path(__file__).parent / prueba).is_file(), prueba

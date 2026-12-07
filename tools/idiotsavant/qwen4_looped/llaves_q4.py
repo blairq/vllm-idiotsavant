@@ -183,6 +183,15 @@ LLAVES = (
           "mismas salidas que SK-43bf; prende --router-sk)",
           "llave_router_m_q4.revisar_router_m", ("log", "panel"),
           pide=("router_sk",)),
+    # Diagnostico del determinismo (fila 17 del TODO); no son de la candidata.
+    Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",
+          "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (diagnostico: la seleccion del "
+          "indexador QSA por sort estable de torch, no persistent_topk)",
+          "llave_determinismo_q4.revisar_qsa_topk", ("log", "panel")),
+    Llave("--triton-fijo", "VLLM_TRITON_FORCE_FIRST_CONFIG", "triton_fijo",
+          "servir con VLLM_TRITON_FORCE_FIRST_CONFIG=1 (diagnostico, de vLLM: cada "
+          "autotune de Triton toma su primera config valida, sin medir)",
+          "llave_determinismo_q4.revisar_triton_fijo", ("log", "panel")),
 )
 
 

@@ -740,6 +740,31 @@ def expand_qsa_block_indices_cuda(
     return out
 
 
+_topk_anotado: set[str] = set()
+
+
+def topk_estable(
+    logits: torch.Tensor, lengths: torch.Tensor, k: int, out: torch.Tensor
+) -> None:
+    """La seleccion de ``persistent_topk`` (los ``k`` mayores de las primeras
+    ``lengths[r]`` columnas de cada fila; con ``lengths[r] <= k``, 0..len-1 y -1) pero
+    determinista: sort estable (empates por indice menor) y los indices elegidos en
+    orden creciente, -1 al final. Con VLLM_Q4_QSA_TOPK_ESTABLE (diagnostico)."""
+    rows, cols = logits.shape
+    col = torch.arange(cols, device=logits.device)
+    largo = lengths[:rows].to(torch.int64)
+    x = logits.masked_fill(col[None, :] >= largo[:, None], float("-inf"))
+    kk = min(k, cols)
+    orden = torch.sort(x, dim=1, descending=True, stable=True).indices[:, :kk]
+    # los validos son las primeras min(len, k) posiciones (columnas fuera de largo
+    # quedan en -inf y detras de las validas, por estable)
+    validos = torch.arange(kk, device=logits.device)[None, :] < largo[:, None]
+    elegidos = torch.where(validos, orden, cols).sort(dim=1).values
+    elegidos = torch.where(elegidos == cols, -1, elegidos).to(out.dtype)
+    out.fill_(-1)
+    out[:, :kk].copy_(elegidos)
+
+
 def qsa_select_paged_tokens(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -791,12 +816,29 @@ def qsa_select_paged_tokens(
             and current_platform.has_device_capability(90)
             and not current_platform.is_device_capability_family(120)
         )
-        topk_op = (
-            torch.ops._C.cooperative_topk
-            if use_cooperative_topk
-            else torch.ops._C.persistent_topk
-        )
-        topk_op(logits, visible_blocks, blocks, topk_workspace, block_topk, columns)
+        from vllm import envs
+
+        if envs.VLLM_Q4_QSA_TOPK_ESTABLE:
+            topk_estable(logits, visible_blocks, block_topk, blocks)
+            if "uno" not in _topk_anotado:
+                _topk_anotado.add("uno")
+                from vllm.distributed import parallel_state as ps
+                from vllm.logger import init_logger
+
+                rango = (ps.get_tensor_model_parallel_rank()
+                         if ps.model_parallel_is_initialized() else -1)
+                init_logger(__name__).info(
+                    "[Q4 QSA topk] rango %d: seleccion estable por torch.sort "
+                    "(primera con %d filas, %d columnas, k %d)", rango,
+                    blocks.shape[0], columns, block_topk)
+        else:
+            topk_op = (
+                torch.ops._C.cooperative_topk
+                if use_cooperative_topk
+                else torch.ops._C.persistent_topk
+            )
+            topk_op(logits, visible_blocks, blocks, topk_workspace, block_topk,
+                    columns)
         expand_qsa_block_indices_cuda(
             blocks,
             query_positions[row_slice],
