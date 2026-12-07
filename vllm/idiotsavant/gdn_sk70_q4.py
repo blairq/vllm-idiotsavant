@@ -71,6 +71,12 @@ def _placa(dev: torch.device, sk70: bool, filas: int, pedidos: int = 0) -> dict:
             k = Kernel("sk71_gdn_verif.cu", "sk71_gdn_verif", warps=8)
             k.cargar()
             d["k"], d["pedidos"] = k, pedidos
+            # T = 1 va por el cuerpo de SK-70 (mas rapido; misma cuenta, mismos bits)
+            k70 = Kernel("sk70_gdn_decode1.cu", "sk70_gdn_decode1", warps=8)
+            k70.cargar()
+            d["k70"] = k70
+            d["o32_70"] = torch.zeros(NMAX, NV, VD, dtype=torch.float32, device=dev)
+            d["cnt70"] = torch.zeros(NMAX, H, dtype=torch.int32, device=dev)
             d["o32"] = torch.zeros(pedidos * TMAX, NV, VD, dtype=torch.float32,
                                    device=dev)
             d["cnt"] = torch.zeros(pedidos, H, dtype=torch.int32, device=dev)
@@ -272,7 +278,11 @@ def _mal71(capa, motivo: str) -> RuntimeError:
 
 
 def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool) -> None:
-    """SK-71 sobre los pedidos del paso: decode (T = 1) o verificacion (T = K + 1)."""
+    """La familia SK-71 sobre los pedidos del paso: decode (T = 1, por el cuerpo de
+    SK-70 si son a lo sumo NMAX pedidos) o verificacion (T = K + 1, sk71_gdn_verif).
+    Con T = 1 las dos dejan lo mismo: el estado tras la fila, la conv en las columnas
+    0..2 ([ventana 1, ventana 2, x]) y la cinta sin tocar, que es lo que lee la
+    verificacion siguiente con nacc = 1 (test_sk71_emu.py, alternar)."""
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
     t = capa._q4_sk71
@@ -298,11 +308,13 @@ def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool) -> None:
         sidx = md.non_spec_state_indices_tensor
         nacc = slots = d["unos"]
         cinta, cin_slot = d["o32"], 0  # no se lee: nacc = 1 y T = 1
-    # T = L - 2 para todos: la suma alcanza porque ningun pedido trae mas de t filas
+    # verificacion: T = L - 2 para todos (la suma alcanza porque ningun pedido trae mas
+    # de t filas); decode: 1 fila por pedido y al menos las 3 columnas de la ventana
     tt = t if spec else 1
-    if filas != n * tt or cs.shape[2] != tt + 2:
+    if filas != n * tt or (cs.shape[2] != tt + 2 if spec else cs.shape[2] < 3):
         raise _mal71(capa, f"{n} pedidos con {filas} filas y estado de la conv de "
-                           f"{cs.shape[2]} columnas: SK-71 pide T = {tt} = L - 2")
+                           f"{cs.shape[2]} columnas: SK-71 pide T = {tt}"
+                           + (" = L - 2" if spec else " y L >= 3"))
     if n > d["pedidos"]:
         raise _mal71(capa, f"{n} pedidos en un paso (> {d['pedidos']})")
     if (cu is None or tuple(cs.shape[1:2]) != (DIM,) or cs.dtype != torch.bfloat16
@@ -312,12 +324,21 @@ def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool) -> None:
             or slots.dtype != torch.int32 or juntas.stride(-1) != 1):
         raise _mal71(capa, f"formas {tuple(cs.shape)} {cs.dtype} {tuple(st.shape)} "
                            f"{st.dtype} {sidx.dtype}")
+    por70 = not spec and n <= NMAX and "k70" in d
     if (tt, n) not in _vistos71:
         _vistos71.add((tt, n))
         log.info("[SK-71] paso de %d pedidos con T=%d filas (%s)", n, tt,
-                 "verificacion" if spec else "decode")
+                 "verificacion" if spec else
+                 "decode por sk70_gdn_decode1" if por70 else "decode")
     nega, dtb, nw, cw = capa._q4_sk70_par
     n0 = capa._q4_juntas[0]
+    if por70:
+        d["k70"].lanzar((H, 8, n), [
+            juntas, juntas[:, n0:], juntas.stride(0), cw, cs, cs.stride(0),
+            cs.stride(1), cs.stride(2), st, st.stride(0), sidx, nega, dtb, nw,
+            d["o32_70"], d["cnt70"], core_attn_out,
+        ])
+        return
     d["k"].lanzar((H, 8, n), [
         juntas, juntas[:, n0:], juntas.stride(0), cu, cw, cs, cs.stride(0),
         cs.stride(1), cs.stride(2), st, st.stride(0), sidx, sidx.stride(0), nacc,

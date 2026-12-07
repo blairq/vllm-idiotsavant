@@ -7,6 +7,8 @@ Que garantiza:
   y cinta): T = 8 en cadena, tres pasos con 0, 7 y 3 borradores aceptados, dos pedidos
   y uno de relleno; T = 1; y un paso en arbol mas el siguiente con el camino aceptado.
   El contador queda en cero.
+- Alternando decode de 1 fila por sk70_gdn_decode1 (sobre un estado de la conv de K + 3
+  columnas) y verificacion por SK-71, bit a bit contra la emulacion.
 - Capturado en un grafo CUDA y repetido da lo mismo que suelto.
 - Fila de tiempos (eventos CUDA, 200 repeticiones en grafo, un pedido, una capa): SK-70
   con T = 1 (para retirarlo si SK-71 no pierde) y SK-71 con T = 1, 2, 4, 8 contra lo
@@ -150,6 +152,44 @@ def test_arbol_bit_a_bit_con_la_emulacion():
     p.igual(par, nega, mundo, [(b70.fila(rng, T), 2, 1, [], A)], True)
     p.igual(par, nega, mundo, [(b70.fila(rng, T), 2, 1,
                                 b71._camino_hasta(A, 7)[1:], A)], True)
+
+
+def test_alternar_decode_por_sk70_y_verificacion_por_sk71():
+    """Lo que despacha --gdn-sk71: T = 1 por sk70_gdn_decode1 sobre las columnas 0..2
+    del estado de la conv de K + 3 columnas, T = 8 por sk71_gdn_verif; bit a bit contra
+    la emulacion (decode tras verificacion sin aceptados, como exige el despacho)."""
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    rng = np.random.default_rng(94)
+    par, nega = b71._par(rng)
+    T = 8
+    mundo = _mundo(rng, T)
+    p = Placa(par, nega, mundo)
+    k70 = Kernel("sk70_gdn_decode1.cu", "sk70_gdn_decode1", warps=8)
+    o32 = torch.zeros(16, 16, 128, device=DEV)
+    cnt = torch.zeros(16, 8, dtype=torch.int32, device=DEV)
+    cs_e, st_e, cinta_e = mundo
+    camino = []
+    for a in b71.ALTERNADO:
+        if a is not None:
+            p.igual(par, nega, mundo, [(b70.fila(rng, T), 1, 2, camino, None)], False)
+            camino = list(range(1, 1 + a))
+            continue
+        x_np = b70.fila(rng, 1)
+        x = _t(x_np)
+        cs = p.cs_sd.transpose(-1, -2)
+        k70.lanzar((8, 8, 1), [
+            x, x[:, 6144:], x.stride(0), p.cw, cs, cs.stride(0), cs.stride(1),
+            cs.stride(2), p.st, p.st.stride(0), _t(np.array([1], np.int32)), p.nega,
+            p.dtb, p.nw, o32, cnt, p.y])
+        v = cs_e[:, :, :3].copy()
+        y = E.E.gdn_decode1(x_np, x_np[:, 6144:], par["cw"], v, st_e,
+                            np.array([1], np.int32), nega, par["dtb"], par["nw"])
+        cs_e[:, :, :3] = v
+        torch.cuda.synchronize()
+        assert np.array_equal(_np16(p.y[:1]), y)
+        assert np.array_equal(_np16(p.cs_sd).transpose(0, 2, 1), cs_e)
+        assert np.array_equal(p.st.cpu().numpy().view(np.uint32), st_e.view(np.uint32))
 
 
 def _triton_hoy(par, capa, cs_sd, st, x, cu, sidx, nacc, slots, sal):

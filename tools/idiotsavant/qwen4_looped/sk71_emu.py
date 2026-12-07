@@ -77,7 +77,9 @@ def paso(qkvz, cw, cs, st, cinta, blq, slot, camino, nega, dtb, nw, padre=None):
     """
     T, L = qkvz.shape[0], cs.shape[2]
     padre = list(range(-1, T - 1)) if padre is None else list(padre)
-    assert 1 <= T <= TMAX and T == L - 2 and len(padre) == T and padre[0] == -1
+    # T = L - 2 en la verificacion; T = 1 (decode) sirve con cualquier L >= 3
+    assert 1 <= T <= TMAX and (T == L - 2 or T == 1 <= L - 2)
+    assert len(padre) == T and padre[0] == -1
     assert all(-1 <= padre[t] < t for t in range(T)) and all(padre[t] >= 0
                                                             for t in range(1, T))
     assert all(1 <= c < T for c in camino) and len(camino) <= cinta.shape[1]
@@ -94,9 +96,9 @@ def paso(qkvz, cw, cs, st, cinta, blq, slot, camino, nega, dtb, nw, padre=None):
         w = raiz if padre[t] < 0 else ventana[padre[t]][1:] + [x[padre[t]]]
         ventana[t] = w
         xc[t] = E.conv_silu(cw, w[0], w[1], w[2], x[t])
-    nuevo = np.empty_like(viejo)
+    nuevo = viejo.copy()
     nuevo[:, 0], nuevo[:, 1] = raiz[1], raiz[2]
-    nuevo[:, 2:] = x.T
+    nuevo[:, 2:2 + T] = x.T
     cs[blq] = nuevo
     filas_prev = cinta[slot, [c - 1 for c in camino]].copy()
     for hv in range(NV):

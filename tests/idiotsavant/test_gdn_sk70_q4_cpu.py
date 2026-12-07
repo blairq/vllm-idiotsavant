@@ -175,7 +175,9 @@ class Capa71(Capa):
         self._g122_cinta = torch.zeros(4, max(k, 1), 8 * 128 + 16 * 128 + 32)
         self._q4_gdn_placa = {"k": self, "o32": torch.zeros(8, 16, 128),
                               "cnt": torch.zeros(1, 8, dtype=torch.int32),
-                              "unos": torch.ones(1, dtype=torch.int32), "pedidos": 1}
+                              "unos": torch.ones(1, dtype=torch.int32), "pedidos": 1,
+                              "k70": self, "o32_70": torch.zeros(16, 16, 128),
+                              "cnt70": torch.zeros(16, 8, dtype=torch.int32)}
 
 
 def _md_spec(n=1, k=7, filas=None, prefills=0):
@@ -212,17 +214,30 @@ def test_sk71_verificacion_lanza_con_la_cinta_y_la_columna_0(contexto):
     assert a[-1] is sal and (sal == 7.0).all()
 
 
-def test_sk71_decode_de_una_fila(contexto):
-    capa = Capa71(k=0)
-    _correr(capa, _md_dec(), contexto)
+@pytest.mark.parametrize("k", [0, 7])
+def test_sk71_decode_de_una_fila_va_por_sk70(contexto, k):
+    """T = 1 por el cuerpo de SK-70, sobre las columnas 0..2 del estado de la conv de
+    K + 3 columnas (lo que lee la verificacion siguiente)."""
+    capa = Capa71(k=k)
+    juntas, sal = _correr(capa, _md_dec(), contexto)
     grid, a = capa.llamadas[0][1]
-    assert grid == (8, 8, 1) and a[12] == 1 and a[18] == 0
+    assert grid == (8, 8, 1) and len(a) == 17  # la firma de sk70_gdn_decode1
+    assert tuple(a[5:8]) == ((k + 3) * 4096, 1, 4096)
+    assert a[14] is capa._q4_gdn_placa["o32_70"] and a[-1] is sal
+
+
+def test_sk71_decode_con_muchos_pedidos_va_por_sk71(contexto):
+    capa = Capa71(k=0)
+    n = g70.NMAX + 1
+    capa._q4_gdn_placa["pedidos"] = n
+    _correr(capa, _md_dec(n=n), contexto, n=n)
+    grid, a = capa.llamadas[0][1]
+    assert grid == (8, 8, n) and len(a) == 25 and a[12] == 1 and a[18] == 0
 
 
 @pytest.mark.parametrize("md, motivo", [
     (_md_spec(filas=7), "L - 2"),  # un pedido con menos filas que K + 1
     (_md_spec(prefills=1), "mezcla"),
-    (_md_dec(), "L - 2"),  # decode de 1 fila con el estado de la conv de K + 3
 ])
 def test_sk71_lo_que_no_cubre_es_error_en_el_paso(contexto, md, motivo):
     capa = Capa71(k=7)

@@ -149,6 +149,48 @@ def test_dos_pedidos_alternados_y_relleno():
     assert all(np.array_equal(x, z) for x, z in zip(antes, (cs, st, cinta)))
 
 
+# (borradores aceptados) por paso; None = decode de 1 fila. Un decode solo puede venir
+# tras otro decode o tras una verificacion sin borradores aceptados (nacc = 1): ni el
+# decode de 1 fila de hoy (Triton) ni SK-70 reproducen la cinta ni leen nacc.
+ALTERNADO = [0, None, None, 3, 7, 0, None, 5, 0, None, 2]
+
+
+def test_alternar_decode_de_una_fila_y_verificacion():
+    """Con --gdn-sk71, el decode de 1 fila va por el cuerpo de SK-70 sobre las columnas
+    0..2 del estado de la conv de K + 3 columnas, y la verificacion por SK-71.
+    Alternando, cada token aceptado da lo de 1 fila, y al final estado y ventana son los
+    de 1 fila: SK-70 deja lo que la verificacion siguiente lee con nacc = 1."""
+    rng = np.random.default_rng(33)
+    par, nega = _par(rng)
+    T = 8
+    cs, st = _estado(rng, T + 2)
+    cinta = np.zeros((NSL, T - 1, E.FILA), np.float32)
+    una = Una(par, nega, cs[:, :, :3], st, 1)
+    flujo = b70.fila(rng, 100)
+    p, camino = 0, []
+    for paso, a in enumerate(ALTERNADO):
+        if a is None:
+            assert not camino  # la regla de ALTERNADO
+            x = flujo[p:p + 1]
+            v = cs[:, :, :3].copy()
+            y = E.E.gdn_decode1(x, x[:, 6144:], par["cw"], v, st,
+                                np.array([1], np.int32), nega, par["dtb"], par["nw"])
+            cs[:, :, :3] = v
+            assert np.array_equal(y[0], una.token(flujo[p])), paso
+            p += 1
+            continue
+        filas = np.concatenate([flujo[p:p + 1 + a], b70.fila(rng, T - 1 - a)])
+        y = E.paso(filas, par["cw"], cs, st, cinta, 1, 2, camino, nega, par["dtb"],
+                   par["nw"])
+        for i in range(1 + a):
+            assert np.array_equal(y[i], una.token(flujo[p + i])), (paso, i)
+        p, camino = p + 1 + a, list(range(1, 1 + a))
+    s = _materializar(st, cinta, 1, 2, len(camino) + 1)
+    assert np.array_equal(s.view(np.uint32), una.st[1].view(np.uint32))
+    n = len(camino) + 1
+    assert np.array_equal(cs[1][:, n - 1:n + 2], una.cs[1])
+
+
 # arbol de 8: 0 -> 1 -> 3 -> 6 ; 0 -> 2 -> 4 ; 2 -> 5 -> 7
 ARBOL = [-1, 0, 0, 1, 2, 2, 3, 5]
 
