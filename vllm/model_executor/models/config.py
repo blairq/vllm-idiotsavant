@@ -887,7 +887,7 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             _strip_qwen4_exp_mrope(vllm_config.model_config)
         # [SK-70] con las llaves del GDN, su op corta el grafo por tramos como
         # qwen_gdn_attention_core_fused_norm_packed (gdn_sk70_q4.py). Solo en esta
-        # instancia: apagadas, la lista y la huella de la compilacion son las de siempre.
+        # instancia: apagadas, la lista y la huella de la compilacion no cambian.
         from vllm import envs
 
         if envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70:
