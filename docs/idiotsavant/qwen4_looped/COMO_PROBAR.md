@@ -244,7 +244,14 @@ el dueño: nombre, pid y desde cuándo (`cat datos/t/gpu.lock`).
   capas) relanza dentro de `systemd-run --user --scope --unit=q4-REGISTRO-HHMMSS.scope`
   (mismo pid, mismos registros): si hay presión, oomd mata la prueba y no la sesión que
   la lanzó. `Q4_SIN_SCOPE=1` lo apaga. `pruebas_q4.py` anota la fila `scope` con vLLM
-  arriba y antes de bajarlo: GiB del scope (anon y archivos), pico y presión.
+  arriba y antes de bajarlo: GiB del scope (anon y archivos, y de estos los mapeados y
+  shmem), pico y presión.
+- **Caché del checkpoint**: con vLLM arriba, `pruebas_q4.py` hace
+  `posix_fadvise(DONTNEED)` sobre los `*.safetensors` del checkpoint servido (el
+  `model_tag` del registro de vLLM; y del borrador con `--tap-hc`): fila `cache` y otra
+  fila `scope` "tras soltar la cache". vLLM ya los copió a las placas y a la RAM fijada
+  y no los deja mapeados (`safe_open` por archivo en la carga); suelta solo páginas
+  limpias sin mapear, así que lo que diga `mapeados` queda. Nunca corta.
 - **KL ya guardada**: si una corrida `--kl` muere después de guardar
   `datos/t/kl/servido_CONFIG.npz`, `kl_servido_q4.py datos/t/kl/servido_CONFIG.npz
   --modo CONFIG --commit COMMIT --sim hc_d1_bf16 hc_fp_bf16` la valida (ventanas,

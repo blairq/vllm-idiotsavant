@@ -271,7 +271,8 @@ def revisar_trabajos(panel=None) -> None:
 
 def memoria_del_scope(cgroup: pathlib.Path | None = None) -> dict | None:
     """Memoria del cgroup propio (v2): actual, pico, anon y archivos (cache de pagina,
-    que se puede reclamar) en GiB, y presion (some/full avg10 en %, total en s)."""
+    que se puede reclamar; de eso, mapeados por algun proceso y shmem) en GiB, y
+    presion (some/full avg10 en %, total en s)."""
     try:
         if cgroup is None:
             texto = pathlib.Path("/proc/self/cgroup").read_text().strip()
@@ -289,6 +290,8 @@ def memoria_del_scope(cgroup: pathlib.Path | None = None) -> dict | None:
         return {"scope": cgroup.name, "actual": g(leer("memory.current")),
                 "pico": g(pico.read_text()) if pico.exists() else None,
                 "anon": g(stat["anon"]), "archivos": g(stat["file"]),
+                "mapeados": g(stat.get("file_mapped", 0)),
+                "shmem": g(stat.get("shmem", 0)),
                 "some_avg10": pres["some"][0], "full_avg10": pres["full"][0],
                 "some_total_s": pres["some"][1]}
     except (OSError, KeyError, IndexError, ValueError):
@@ -303,6 +306,25 @@ def anotar_memoria(panel, cuando: str) -> None:
         return
     pico = "" if m["pico"] is None else f", pico {m['pico']:.1f}"
     panel.anotar(f"scope        {m['scope']} {cuando}: {m['actual']:.1f} GiB (anon "
-                 f"{m['anon']:.1f}, archivos {m['archivos']:.1f}{pico}), presion some "
+                 f"{m['anon']:.1f}, archivos {m['archivos']:.1f} [mapeados "
+                 f"{m['mapeados']:.1f}, shmem {m['shmem']:.1f}]{pico}), presion some "
                  f"avg10 {m['some_avg10']:.1f} % full {m['full_avg10']:.1f} %, "
                  f"total {m['some_total_s']:.1f} s")
+
+
+def soltar_cache(carpetas: list[pathlib.Path]) -> tuple[int, float]:
+    """``posix_fadvise(DONTNEED)`` sobre los ``*.safetensors`` de cada carpeta: saca de
+    la cache de pagina (que se carga al scope que los leyo) los checkpoints que vLLM ya
+    copio a las placas y a la RAM fijada. Solo suelta paginas limpias y sin mapear: lo
+    que un proceso tenga mapeado queda. (archivos, GiB que tienen)."""
+    n, total = 0, 0
+    for c in carpetas:
+        for f in sorted(pathlib.Path(c).glob("*.safetensors")):
+            fd = os.open(f, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+            n += 1
+            total += f.stat().st_size
+    return n, total / 2**30

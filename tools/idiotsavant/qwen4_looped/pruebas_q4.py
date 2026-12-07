@@ -916,6 +916,33 @@ def _bateria_kl(s: "Servidor", a, kd: dict, fila: dict, datos: pathlib.Path,
              f"{salida}")
 
 
+def checkpoint_servido(texto: str) -> pathlib.Path | None:
+    """La carpeta que sirve vLLM (``model_tag`` de su linea de argumentos)."""
+    m = re.search(r"non-default args: \{'model_tag': '([^']+)'", texto)
+    return pathlib.Path(m.group(1)) if m else None
+
+
+def soltar_checkpoint(log: pathlib.Path, panel: Panel,
+                      borrador: pathlib.Path | None = None) -> None:
+    """Con vLLM arriba, saca de la cache de pagina los safetensors del checkpoint
+    servido (y del borrador): ya estan en las placas y en la RAM fijada, y su cache
+    (~39 GiB, la mitad la tabla PLE) se carga al scope y sube la presion de memoria.
+    Fila ``cache`` y fila ``scope`` despues; nunca corta."""
+    ck = checkpoint_servido(log.read_text(errors="replace"))
+    if ck is None or not ck.is_dir():
+        panel.anotar(f"cache        -   sin checkpoint servido en {log}")
+        return
+    rutas = [ck] + ([borrador] if borrador is not None else [])
+    try:
+        n, gib = candado_gpu.soltar_cache(rutas)
+    except OSError as e:
+        panel.anotar(f"cache        MAL no se pudo soltar ({e}); se sigue")
+        return
+    panel.anotar(f"cache        ok  DONTNEED sobre {n} safetensors ({gib:.1f} GiB) de "
+                 f"{', '.join(str(r) for r in rutas)}")
+    candado_gpu.anotar_memoria(panel, "tras soltar la cache")
+
+
 def kv_del_registro(log: pathlib.Path) -> tuple[int | None, int | None]:
     """(tokens de KV que reservo vLLM, tokens por bloque de atencion) del registro del
     servidor; None si no estan. Van a pruebas.tsv en toda corrida que levanta el
@@ -1088,6 +1115,7 @@ def main() -> None:
             llaves_q4.revisar_ram(panel)
             proc = levantar(a.modo, log, s, a.carga)
             candado_gpu.anotar_memoria(panel, "con vLLM arriba")
+            soltar_checkpoint(log, panel, borrador)
             llaves_q4.revisar(a, globals(), log, panel, datos)
             kv_tokens, bloque_atencion = kv_del_registro(log)
             fila["kv_tokens"] = "" if kv_tokens is None else kv_tokens

@@ -237,15 +237,57 @@ def test_revisar_trabajos_fila_y_corte(monkeypatch):
 def test_memoria_del_scope_lee_el_cgroup(tmp_path):
     (tmp_path / "memory.current").write_text(str(3 << 30))
     (tmp_path / "memory.peak").write_text(str(5 << 30))
-    (tmp_path / "memory.stat").write_text(f"anon {1 << 30}\nfile {2 << 30}\nshmem 0\n")
+    (tmp_path / "memory.stat").write_text(
+        f"anon {1 << 30}\nfile {2 << 30}\nfile_mapped {1 << 29}\nshmem 0\n")
     (tmp_path / "memory.pressure").write_text(
         "some avg10=12.50 avg60=1.00 avg300=0.10 total=2500000\n"
         "full avg10=3.00 avg60=0.50 avg300=0.00 total=1000000\n")
     m = candado_gpu.memoria_del_scope(tmp_path)
     assert (m["actual"], m["pico"], m["anon"], m["archivos"]) == (3, 5, 1, 2)
+    assert (m["mapeados"], m["shmem"]) == (0.5, 0)
     assert (m["some_avg10"], m["full_avg10"], m["some_total_s"]) == (12.5, 3, 2.5)
     filas = []
     panel = type("P", (), {"anotar": lambda s, t: filas.append(t)})()
     candado_gpu.anotar_memoria(panel, "con vLLM arriba")
     assert filas[0].startswith("scope        ")
     assert candado_gpu.memoria_del_scope(tmp_path / "no") is None
+
+
+def _residentes(ruta: pathlib.Path) -> int:
+    """Paginas del archivo en la cache de pagina (mincore sobre un mmap sin tocar)."""
+    import ctypes
+    import mmap
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
+                             ctypes.POINTER(ctypes.c_ubyte)]
+    tam, pag = ruta.stat().st_size, mmap.PAGESIZE
+    vec = (ctypes.c_ubyte * ((tam + pag - 1) // pag))()
+    with open(ruta, "rb") as f:
+        mm = mmap.mmap(f.fileno(), tam, access=mmap.ACCESS_COPY)  # sin escribir
+        try:
+            puntero = ctypes.c_char.from_buffer(mm)
+            r = libc.mincore(ctypes.addressof(puntero), tam, vec)
+            del puntero
+        finally:
+            mm.close()
+    assert r == 0, ctypes.get_errno()
+    return sum(v & 1 for v in vec)
+
+
+def test_soltar_cache_saca_los_safetensors_de_la_cache(tmp_path):
+    """Leidos quedan en la cache; con soltar_cache salen (los demas archivos no se
+    tocan) y la cuenta es la de los safetensors."""
+    ck = tmp_path / "ck"
+    ck.mkdir()
+    datos = os.urandom(8 << 20)
+    for n in ("a.safetensors", "b.safetensors", "config.json"):
+        (ck / n).write_bytes(datos)
+        os.sync()
+        (ck / n).read_bytes()
+    assert _residentes(ck / "a.safetensors") > 0
+    n, gib = candado_gpu.soltar_cache([ck])
+    assert n == 2 and gib == pytest.approx(16 / 1024)
+    assert _residentes(ck / "a.safetensors") == 0
+    assert _residentes(ck / "b.safetensors") == 0
+    assert _residentes(ck / "config.json") > 0

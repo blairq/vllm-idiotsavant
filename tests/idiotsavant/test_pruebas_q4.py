@@ -412,3 +412,31 @@ def test_ultimo_error_con_el_worker_antes_de_saber_su_rango(tmp_path):
         "Worker_TP0: vllm/v1/worker/utils.py:526 request_memory -> ValueError: Free "
         "memory on device cuda:0 (21.36/23.56 GiB) on startup is less than desired GPU "
         "memory utilization (0.96, 22.62 GiB).")
+
+
+def test_soltar_checkpoint_con_vllm_arriba(tmp_path, monkeypatch):
+    """Toma la carpeta de la linea de argumentos de vLLM, suelta sus safetensors (y
+    los del borrador) y anota fila cache y fila scope; sin checkpoint en el registro
+    no hace nada y no corta."""
+    import candado_gpu
+
+    ck, bo = tmp_path / "q4-w4r368", tmp_path / "borr"
+    for c in (ck, bo):
+        c.mkdir()
+        (c / "x.safetensors").write_bytes(b"\0" * 4096)
+    log = tmp_path / "servidor.log"
+    log.write_text("(APIServer pid=1) INFO [utils.py:1] non-default args: "
+                   f"{{'model_tag': '{ck}', 'tensor_parallel_size': 2}}\n")
+    assert pq.checkpoint_servido(log.read_text()) == ck
+    vistas = []
+    monkeypatch.setattr(candado_gpu, "soltar_cache",
+                        lambda r: (vistas.append(r), (2, 0.5))[1])
+    panel = PanelFalso()
+    pq.soltar_checkpoint(log, panel, bo)
+    assert vistas == [[ck, bo]]
+    assert panel.filas[0].startswith("cache        ok  DONTNEED sobre 2 safetensors")
+    assert panel.filas[1].startswith("scope        ")
+    log.write_text("sin argumentos\n")
+    panel = PanelFalso()
+    pq.soltar_checkpoint(log, panel)
+    assert len(vistas) == 1 and panel.filas[0].startswith("cache        -   ")
