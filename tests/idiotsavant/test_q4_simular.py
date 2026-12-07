@@ -428,3 +428,14 @@ def test_pesos_de_checkpoint_sin_rotar_y_rotado(chico, tmp_path):
     sim.datos_de_checkpoint(tmp_path, sin, cfg)
     with pytest.raises(SystemExit, match="residual_rotation"):
         sim.datos_de_checkpoint(tmp_path, sim.Receta(n0=64.0), cfg)
+
+
+def test_mascara_de_respuesta_plana_pasa_tal_cual():
+    """La mascara 2-D de mascara_respuesta_q4.py (bool [N, L-1]) pasa tal cual; la
+    vieja por conteo sigue igual; una 2-D de otra forma es error."""
+    m = np.zeros((2, 7), bool)
+    m[0, 3:5] = m[1, 6] = True
+    assert (referencia.mascara_respuesta(2, 8, m) == m).all()
+    assert referencia.mascara_respuesta(2, 8, np.array([2, 0]))[0, 5:].all()
+    with pytest.raises(ValueError):
+        referencia.mascara_respuesta(2, 9, m)
