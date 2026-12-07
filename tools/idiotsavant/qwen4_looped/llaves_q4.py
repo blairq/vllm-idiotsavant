@@ -103,6 +103,11 @@ LLAVES = (
           "o_proj en un lanzamiento, SK-61bf; prende --a8)",
           "llave_qsa_sig_q4.revisar_qsa_sig", ("log", "panel", "datos", "modelo"),
           pide=("a8", "router_sk"), modos=("base",)),
+    Llave("--suma-slots", "VLLM_Q4_SUMA_SLOTS", "suma_slots",
+          "servir con VLLM_Q4_SUMA_SLOTS=1 (suma de los 9 slots del MoE y entre "
+          "placas en un lanzamiento, SK-24bfs; prende --a8 y --ar-moe-i8)",
+          "llave_suma_slots_q4.revisar_suma_slots", ("log", "panel", "datos", "modelo"),
+          pide=("a8", "router_sk", "ar_moe_i8"), modos=("base",)),
 )
 
 

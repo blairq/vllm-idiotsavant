@@ -168,6 +168,7 @@ if TYPE_CHECKING:
     VLLM_Q4_GEMV: bool = False
     VLLM_Q4_AR_ATT: bool = False
     VLLM_Q4_QSA_SIG: bool = False
+    VLLM_Q4_SUMA_SLOTS: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
@@ -1463,6 +1464,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (SK-61bf, vllm/idiotsavant/sig_q4.py) en vez de dos. Apagado: el camino de
     # VLLM_Q4_A8, sin cambios.
     "VLLM_Q4_QSA_SIG": lambda: os.getenv("VLLM_Q4_QSA_SIG", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_A8=1 y VLLM_Q4_AR_MOE_I8=1, la suma de los 9
+    # slots del MoE (moe_sum) y la suma entre placas en un lanzamiento con menos de
+    # 64 filas (SK-24bfs, vllm/idiotsavant/suma_slots_q4.py), los mismos bits.
+    # Apagado: moe_sum y despues SK-24bf, sin cambios.
+    "VLLM_Q4_SUMA_SLOTS": lambda: os.getenv("VLLM_Q4_SUMA_SLOTS", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),

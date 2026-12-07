@@ -582,9 +582,10 @@ def instalar(modelo: nn.Module, rot: Rotacion) -> dict:
 # ---------------------------------------------------------------------- MoE
 
 
-def moe_nucleo(x, wr, marlin: dict, signos, g1, g2) -> torch.Tensor:
+def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch.Tensor:
     """SK-42bfr, router (SK-43bf o el de vLLM segun T), Marlin MoE W4A8, SK-23bf,
-    Marlin MoE W4A8 y la suma de los 9 slots."""
+    Marlin MoE W4A8 y la suma de los 9 slots. Con ``sumar=False`` (VLLM_Q4_SUMA_SLOTS,
+    suma_slots_q4.py) devuelve los 9 slots [T, 9, 2048] sin sumar."""
     from vllm import _custom_ops as ops
     from vllm.idiotsavant import moe_q4
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
@@ -658,11 +659,13 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2) -> torch.Tensor:
         size_k=N,
         **comun,
     )
+    if not sumar:
+        return c3.view(T, SLOTS, HS)
     ops.moe_sum(c3.view(T, SLOTS, HS), y)
     return y
 
 
-def moe_cuda(x: torch.Tensor, capa: str) -> torch.Tensor:
+def moe_cuda(x: torch.Tensor, capa: str, sumar: bool = True) -> torch.Tensor:
     from vllm.idiotsavant import moe_q4
 
     blk = moe_q4._capas[capa]
@@ -676,6 +679,7 @@ def moe_cuda(x: torch.Tensor, capa: str) -> torch.Tensor:
         blk._q4a8_signos,
         re_.w13_input_global_scale,
         re_.w2_input_global_scale,
+        sumar,
     )
 
 
@@ -696,6 +700,11 @@ def moe_adelante(blk: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     from vllm.idiotsavant import moe_q4
 
     forma = hidden_states.shape
+    if getattr(blk, "_q4_suma_slots", False):  # [Q4 SUMA SLOTS] slots y placas juntos
+        from vllm.idiotsavant import suma_slots_q4  # noqa: F401 (registra la op)
+
+        y = torch.ops.idiotsavant.q4_a8_moe_ar(hidden_states.view(-1, HS), blk._q4_capa)
+        return y.view(forma)
     y = torch.ops.idiotsavant.q4_a8_moe(hidden_states.view(-1, HS), blk._q4_capa)
     if blk.tp_size > 1 and not moe_q4.suma_afuera(blk):
         y = tensor_model_parallel_all_reduce(y)

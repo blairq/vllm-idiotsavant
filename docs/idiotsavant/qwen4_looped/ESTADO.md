@@ -301,6 +301,21 @@ escribe. Lo que sí conviene, sin tocar Marlin MoE:
 Para cerrar la duda con T > 1 hace falta medir Marlin MoE W4A8 (`a8_q4.moe_nucleo`)
 con 1, 2, 4 y 8 filas y pesos fríos (prueba sin escribir).
 
+### D: suma de los 9 slots dentro de la suma entre placas (`VLLM_Q4_SUMA_SLOTS`, 2026-12-07, escrito, sin placa)
+
+SK-24bfs (`kernels/cuda/sk24bfs_ar_slots.cu`, `vllm/idiotsavant/suma_slots_q4.py`,
+llave `--suma-slots`, pide A8 y `--ar-moe-i8`): con menos de 64 filas, la op del MoE
+A8 (`idiotsavant::q4_a8_moe_ar`) deja los 9 slots sin sumar (`moe_nucleo(...,
+sumar=False)`) y SK-24bfs los suma (fp32 en orden desde 0, `add.rn.f32` sin FTZ, como
+`moe_sum` compilado sin fast-math) y suma entre placas con el protocolo de SK-24bf
+(mismas ranuras y época de `ar_q4`): un lanzamiento menos por capa MoE (`moe_sum`,
+~2,4 us en el perfil del 06-12; 40 por paso, ~0,1 ms, estimado). Los mismos bits que
+hoy (emulación `sk24bfs_emu.py`; la prueba de la placa compara contra `moe_sum` +
+SK-24bf). Con 64 filas o más, moe_sum + SK-24bf/i8 como sin la llave. El decoder pierde
+`q4_ar_moe` en esas capas (la suma ya va adentro). Sin P2P: error (no hay repliegue).
+FP: 72 add + 4 cvt + 4 sumas bf16x2 por vuelta, `--estricto` ok, 46 registros.
+Pruebas CPU pasan; `test_suma_slots_q4.py` (dos placas) sin correr.
+
 ### Suma de la atención del decode por P2P (`VLLM_Q4_AR_ATT`, 2026-12-07, bit a bit con NCCL en la placa; modelo sin correr)
 
 Por qué no se graba hoy un kernel propio: la suma de `o_proj`/`out_proj` (y de toda

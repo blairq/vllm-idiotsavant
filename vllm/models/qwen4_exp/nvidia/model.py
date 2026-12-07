@@ -820,6 +820,11 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import sig_q4
 
             sig_q4.al_cargar(self)
+        # [Q4 SUMA SLOTS] suma de los 9 slots del MoE y entre placas por SK-24bfs.
+        if envs.VLLM_Q4_SUMA_SLOTS:
+            from vllm.idiotsavant import suma_slots_q4
+
+            suma_slots_q4.al_cargar(self)
         # [Q4 lm_head] lo que dejo el recorrido del cargador (PN139/PN77), mirado en
         # el objeto: pruebas_q4.py lo lee del registro (fila lm_head).
         if hasattr(self.lm_head, "quant_method"):
