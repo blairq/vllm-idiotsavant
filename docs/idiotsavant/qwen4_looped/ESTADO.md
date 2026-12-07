@@ -340,6 +340,31 @@ cada bloque cuantiza su stream sin esperar a los otros.
   `al_cargar` lo prende solo si la capa 0 lee por la HC int8 y no tiene PLE; la fila
   `llave HC a8` dice "repeat adentro" o "repeat afuera".
 
+### DFlash2: el paso de verificación con 8 filas (2026-12-07, inventario)
+
+Fuente: el perfil `dflash+hc_sk+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_sk+tap_entrada`
+del 06-12 (sin A8 ni HC int8, checkpoint q4-w4) y `datos/t/pruebas.tsv`.
+
+- Con DFlash2 el objetivo no corre 1 fila en decode: cada paso verifica 8. SK-55 y SK-80
+  no se usan ahí; SK-81 es la lectura que cuenta.
+- Perfil: período de 11,5 ms. La HC por cuBLAS cuesta 1,67 ms (GEMM bf16) más 0,39 ms.
+  Tokens por paso 2,41; tg de prosa 168,8 contra 173,0 sin especular; tg de código 262,8.
+- Piezas que van por un camino genérico solo por tener más de una fila:
+  - HC: resuelto con SK-81 bajo `--hc-a8`.
+  - GDN: `_k_spec` (Triton) y la cinta.
+  - Conv corta del PLE: en torch, con vuelta atrás.
+  - Muestreo: rechazo por bloque en Triton.
+  - El borrador: lineales bf16 por cuBLAS (PN157 no se arma) y atención flash. La
+    atención crece de 57 a 500 us con 31k de contexto aunque el config pide ventana de
+    2048; hay que verificar que la ventana se aplique.
+- PN149 (rotación del borrador) está apagado con el Qwen4: el config del borrador no
+  trae `residual_rotation`. Con un objetivo rotado (q4-w4r368) dflash no se probó.
+- El prefill (17 filas o más) sigue por la HC bf16, también con `--hc-a8`. Los taps que
+  el borrador lee del prefill y los de la verificación salen de cuentas distintas.
+- Los hashes de prosa de la misma configuración cambian entre corridas en `pruebas.tsv`.
+  No sirven para probar que la verificación es exacta: hace falta una prueba con los
+  logits por token.
+
 ### Cabeza de salida con rotación y Hessiana (2026-12-07, simulación en CPU)
 
 `cabeza_q4.py todo` (Hessiana de la entrada del lm_head sobre las 368 ventanas de
