@@ -481,7 +481,10 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
 # trae model_type y transformers reintenta.
 BENIGNAS = re.compile(r"Unrecognized model in|Error parsing config for|q4-tok-oficial"
                       r"|repo_utils")
-_WORKER = re.compile(r"^\((Worker_TP(\d+))[^)]*\) ?(.*)$")
+# "(Worker_TP0 pid=N)" con el modelo armado; "(Worker pid=N)" antes de que el proceso
+# sepa su rango (init_device): el rango sale de su linea "world_size=2 rank=R".
+_WORKER = re.compile(r"^\(Worker(?:_TP(\d+))? pid=(\d+)\) ?(.*)$")
+_RANGO_DEL_PID = re.compile(r"world_size=\d+ rank=(\d+)")
 _CABEZA = re.compile(r"^(?:ERROR|WARNING|INFO|DEBUG)(?: \d\S* \S+)?(?: \[[^\]]*\])? ?")
 _MARCO = re.compile(r'File "([^"]*/(vllm/[^"]+\.py))", line (\d+), in (\S+)')
 _EXCEPCION = re.compile(r"^(\w+(?:Error|Exception)): ")
@@ -494,16 +497,21 @@ def error_de_worker(lineas: list[str]) -> str | None:
     Tipo: mensaje``, una vez con ``(rangos 0,1)`` si los dos rangos dan lo mismo."""
     por_rango: dict[str, tuple[str, str]] = {}
     estado: dict[str, dict] = {}
+    rango_de: dict[str, str] = {}
     for ln in lineas:
         m = _WORKER.match(plano(ln))
         if not m or BENIGNAS.search(ln):
             continue
-        rango, cuerpo = m.group(2), m.group(3)
+        tp, pid, crudo = m.group(1), m.group(2), m.group(3)
+        r = _RANGO_DEL_PID.search(crudo)
+        if tp is None and r:
+            rango_de[pid] = r.group(1)
+        rango = tp if tp is not None else rango_de.get(pid, f"? pid {pid}")
         if rango in por_rango:
             continue
-        cuerpo = _CABEZA.sub("", cuerpo).strip()
+        cuerpo = _CABEZA.sub("", crudo).strip()
         e = estado.setdefault(rango, {"abierto": False, "marco": ""})
-        abre = "Traceback" in cuerpo or m.group(3).startswith("ERROR ")
+        abre = "Traceback" in cuerpo or crudo.startswith("ERROR ")
         if not e["abierto"] and abre:
             e["abierto"] = True
         if not e["abierto"]:
@@ -534,7 +542,7 @@ def ultimo_error(log: pathlib.Path) -> str:
         return "sin registro del servidor"
     causa = error_de_worker(lineas)
     if causa is not None:
-        return causa[-240:]
+        return causa[:300]
     errores = [ln for ln in lineas
                if re.search(r"Error|Exception|Traceback|error:", ln)
                and not BENIGNAS.search(ln)]

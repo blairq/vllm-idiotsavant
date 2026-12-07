@@ -386,3 +386,29 @@ def test_ultimo_error_va_a_la_causa_en_el_worker(tmp_path):
                                     "-> RuntimeError: otra")
     log.write_text("\n".join(RUIDO + ENVOLTURA[:1] + ["INFO fin"]))
     assert "WorkerProc initialization failed" in pq.ultimo_error(log)
+
+
+_W41 = "(Worker pid=41) ERROR 12-06 21:49:55 [multiproc_executor.py:944]"
+ANTES_DEL_RANGO = [
+    "(Worker pid=41) INFO 12-06 21:49:50 [parallel_state.py:1775] world_size=2 rank=0 "
+    "local_rank=0 distributed_init_method=file:///tmp/x backend=nccl",
+    "(Worker pid=42) INFO 12-06 21:49:54 [parallel_state.py:1775] world_size=2 rank=1 "
+    "local_rank=1 distributed_init_method=file:///tmp/x backend=nccl",
+    _W41 + " WorkerProc failed to start.",
+    _W41 + " Traceback (most recent call last):",
+    _W41 + '   File "/r/vllm/v1/worker/utils.py", line 526, in request_memory',
+    _W41 + "     raise ValueError(",
+    _W41 + " ValueError: Free memory on device cuda:0 (21.36/23.56 GiB) on startup is "
+    "less than desired GPU memory utilization (0.96, 22.62 GiB).",
+]
+
+
+def test_ultimo_error_con_el_worker_antes_de_saber_su_rango(tmp_path):
+    """En init_device el proceso todavia se llama "(Worker pid=N)": el rango sale de su
+    linea world_size=2 rank=R, y el corte guarda la cabeza (rango y archivo)."""
+    log = tmp_path / "s.log"
+    log.write_text("\n".join(RUIDO + ANTES_DEL_RANGO + ENVOLTURA))
+    assert pq.ultimo_error(log) == (
+        "Worker_TP0: vllm/v1/worker/utils.py:526 request_memory -> ValueError: Free "
+        "memory on device cuda:0 (21.36/23.56 GiB) on startup is less than desired GPU "
+        "memory utilization (0.96, 22.62 GiB).")
