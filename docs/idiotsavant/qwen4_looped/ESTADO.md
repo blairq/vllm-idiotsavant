@@ -128,50 +128,57 @@ Pendiente: el modelo,
 
 ### SK-60: GEMV W4A8 de 1 a 16 filas (`VLLM_Q4_GEMV`, 2026-12-07, escrito, sin placa)
 
-Las lineales del tronco con 1 a 16 filas (decode y la verificación de DFlash2, T ≈ 8)
-van por SK-60 (`kernels/cuda/sk60_gemv_w4a8.cu`, `vllm/idiotsavant/gemv_q4.py`, llave
-`--gemv` que prende `--a8`); con más filas, SK-42bf + Marlin W4A8 como antes.
+Las lineales del tronco con 1 a 16 filas (decode y la verificación de DFlash2, lista y
+después árbol: hasta 8; sin estado entre filas, el árbol no cambia nada aquí) van por
+SK-60 (`kernels/cuda/sk60_gemv_w4a8.cu`, `vllm/idiotsavant/gemv_q4.py`, llave `--gemv`
+que prende `--a8`); con más filas, SK-42bf + Marlin W4A8 como antes.
 
-- Lee los mismos pesos de Marlin (`is_a_8bit`: por bloque de 32 de K y tramo de 32
-  columnas, 512 B seguidos, un uint4 por lane; palabra b = columna 8b + lane/4, nibbles
-  k = 4t, 16+4t, 4t+1, ...) UNA vez para las T filas, y sus escalas int16 permutadas.
-  Nibble a int8 con el −8 (`(v + 0x78787878) ^ 0x80808080`) una vez por palabra y
-  dp4a.s32.s32.
-- Suma entera: int32 por lane hasta los 16 grupos de un tramo (cota 16·32.512·4.096 <
-  2^31, por eso la carga exige escalas ≤ 4096), int64 entre lanes, warps y bloques
-  con atomicAdd; el último de cada tramo de 32 columnas convierte una vez
-  (`bf16(fp32(acc) · esc)`) y deja el espacio de trabajo en cero (va en el grafo).
-  Determinista; contra Marlin, a lo sumo 1 ulp de bf16 (Marlin suma en fp32 los
-  parciales de sus bloques).
+- `mma.sync.m16n8k32.s8` con las FILAS como lado M (relleno en cero): el formato
+  `is_a_8bit` de Marlin (por bloque de 32 de K y tramo de 32 columnas, 512 B seguidos,
+  un uint4 por lane) es justo el fragmento B de esa mma: cada palabra de pesos, con el
+  nibble pasado a int8 con el −8 (`(v + 0x78787878) ^ 0x80808080`), sirve a todas las
+  filas en una mma; el costo por unidad no crece con T (hasta 8 filas, la mitad de
+  arriba del mosaico; 9 a 16, también la de abajo, misma mma). Advertencia de la HC
+  (dp4a con reducción por fila: crece lineal con T y perdió con cuBLAS) tenida en
+  cuenta: la primera versión de SK-60 de 1 a 16 filas (commit `64e24b8419`) era así y
+  quedó reemplazada.
+- Fragmento A de shared con paso de fila 2048 + 16 B (sin conflictos de banco). Las
+  escalas de las dos columnas de salida del lane (8b + 2t, 8b + 2t + 1) son un uint4
+  por grupo.
+- Suma entera: int32 por grupo en la mma (cota 128·127·8), por la escala en producto
+  ancho a int64 (cualquier int16), int64 entre grupos, warps y bloques con atomicAdd;
+  el último de cada tramo de 32 columnas convierte una vez (`bf16(fp32(acc) · esc)`)
+  y deja el espacio de trabajo en cero (va en el grafo). Determinista; contra Marlin,
+  a lo sumo 1 ulp de bf16 (Marlin suma en fp32 los parciales de sus bloques).
 - Prólogo: con 1 o 2 filas (m1, m2) cada bloque repite la rotación de SK-42bf (bit a
-  bit) mientras vienen los pesos: un lanzamiento en vez de dos. Con 3 a 16 (q4, q8,
-  q16) SK-42bf va antes (otro lanzamiento) y el GEMV copia el int8: rotar adentro
-  cuesta ~0,6–0,9 us de SM por fila (≈750 instrucciones por hilo, estimado) en CADA
-  uno de los 164 bloques; con 8 filas, ~5 us, más que el lanzamiento que ahorra.
+  bit) mientras vienen los pesos: un lanzamiento en vez de dos. Con 3 a 16 (q8, q16)
+  SK-42bf va antes (otro lanzamiento) y el GEMV copia el int8: rotar adentro cuesta
+  ~0,6–0,9 us de SM por fila (≈750 instrucciones por hilo, estimado) en CADA uno de
+  los 164 bloques; con 8 filas, ~5 us, más que el lanzamiento que ahorra.
 - Con la llave no hay repliegue: una lineal del tronco que se llama y que SK-60 no
-  sirve (escala negativa o > 4096, forma con relleno) es error de carga; la fila
-  `llave GEMV` da MAL. Las chicas juntadas (in_proj_ba, index_qk_proj) no se miran.
+  sirve (escala negativa, forma con relleno) es error de carga; la fila `llave GEMV`
+  da MAL. Las chicas juntadas (in_proj_ba, index_qk_proj) no se miran.
 
 ptxas (sm_86, sin placa), registros / shared estática / bloques por SM: m1 112 /
-10.308 B / 2; m2 128 / 12.360 / 2; q4 107 / 8.208 / 2; q8 128 / 16.416 / 2; q16 158 /
-32.832 / 1; sin derrame. Contrato FP (`ptx_sin_fp.py --estricto` ok): por fila 1 cvt +
-3 mul en m1/m2 (escala de SK-42bf) y por salida s64→f32, 1 mul y f32→bf16.
+24.800 B / 2; m2 128 / 24.800 / 2; q8 98 / 16.544 / 2; q16 112 / 33.088 / 2; sin
+derrame. Contrato FP (`ptx_sin_fp.py --estricto` ok): por fila 1 cvt + 3 mul en m1/m2
+(escala de SK-42bf) y por salida s64→f32, 1 mul y f32→bf16.
 
 **Cuánto gana, por la cuenta (sin medir).** Supuestos: SK-60 a 830 GB/s (lo que dio
 Marlin en el lm_head) más ~1,5 us fijos (lanzamiento, cola, volcado) y el prólogo; el
-cómputo, ~(100 + 44·T) instrucciones de warp por unidad de 2 KB, queda debajo de la
-memoria hasta T = 16 (4,5 us contra 7,7 en GDN juntas); Marlin con T filas igual que con
+cómputo (16 mma y ~100 instrucciones enteras por unidad de 2 KB, con cualquier T)
+queda muy debajo de la memoria; Marlin con T filas igual que con
 1 (perfil del 06-12: GDN juntas 8,4 us, QSA juntas 7,3, o_proj 3,4) y SK-42bf 4,27 us
 con cualquier T. Hoy = SK-42bf + Marlin.
 
-| forma | T = 1 | T = 2 | T = 4, 8 o 16 |
+| forma | T = 1 | T = 2 | T = 3 a 16 |
 | --- | --- | --- | --- |
 | GDN juntas 2048×6272 | 9,8 contra 12,7 us | 10,4 / 12,7 | 13,5 / 12,7 |
 | QSA juntas 2048×5248 | 8,6 / 11,5 | 9,2 / 11,5 | 12,2 / 11,5 |
 | o_proj/out_proj 2048×2048 | 4,6 / 7,7 | 5,2 / 7,7 | 8,3 / 7,7 |
 
 Gana ~3 us por lineal con 1 o 2 filas (≈80 lineales: ~0,25 ms por paso de 6 ms) y
-**con 4 a 16 filas no gana**: queda dentro de ±1 us de Marlin, que con T filas reparte
+**con 3 a 16 filas no gana** (si Marlin con 8 filas tarda lo mismo que con 1, que no está medido): queda dentro de ±1 us de Marlin, que con T filas reparte
 su costo fijo. Lo que se gana con T = 1 es casi todo el lanzamiento de SK-42bf. Para
 DFlash2 (T ≈ 8) lo que conviene es otra cosa: sacar el lanzamiento de SK-42bf fundiendo
 la rotación en quien produce la entrada (norma/HC antes de qkvz y qkv, la salida del

@@ -4,13 +4,14 @@
 Que garantiza
 -------------
 * Bit a bit contra la emulacion (tools/idiotsavant/qwen4_looped/sk60_emu.py) con 1,
-  2, 3, 5, 8 y 16 filas (m1, m2 y SK-42bf + q4/q8/q16), en las formas del Qwen4 por
+  2, 3, 5, 8 y 16 filas (m1, m2 y SK-42bf + q8/q16), en las formas del Qwen4 por
   placa (GDN juntas 6272, QSA juntas 5248, o_proj/out_proj 2048) y en una de un solo
   tramo (32), con pesos y escalas al azar, escalas en el tope (4096) y entradas con
   columnas grandes.
 * Contra el camino de hoy (SK-42bf + Marlin W4A8 con los mismos pesos), 1, 2, 8 y 16
   filas: a lo sumo 1 ulp de bf16 por elemento (la unica diferencia es el redondeo de
   la suma fp32 entre bloques de Marlin); imprime cuantos elementos difieren.
+* Escalas int16 hasta 32767, 1, 8 y 16 filas: bit a bit con la emulacion (cota int64).
 * En un grafo CUDA (1 y 8 filas), repetido: siempre los mismos bits (el espacio de
   trabajo vuelve a cero en cada lanzamiento) e iguales a los de fuera del grafo.
 * Tiempos (``test_tiempos``, T = 1, 2, 4, 8, 16): lineas ``SK60 tiempo T=t: forma |
@@ -104,6 +105,19 @@ def test_bit_a_bit(forma, T):
 
 
 _MARLIN: dict = {}
+
+
+@pytest.mark.parametrize("T", [1, 8, 16])
+def test_escalas_de_todo_el_rango(T):
+    """Escalas int16 hasta 32767 (fuera de lo que deja procesar_escalas): el producto
+    ancho y la suma int64 siguen exactos, bit a bit con la emulacion."""
+    from vllm.idiotsavant import gemv_q4
+
+    sg = _signos()
+    wq, ws = _pesos(2048, 50 + T, smax=32767)
+    x = _x(T, 60 + T)
+    y = gemv_q4.gemv_cuda(x, sg, _gs(), wq, ws)
+    np.testing.assert_array_equal(_bits(y), _emu(x, sg, wq, ws))
 
 
 def _marlin(x, sg, wq, ws):

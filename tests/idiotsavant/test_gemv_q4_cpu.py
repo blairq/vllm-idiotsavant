@@ -9,14 +9,14 @@ Que garantiza
   con los mismos indices).
 * La emulacion es la lineal que se quiere: contra la cuenta en float64 sobre el int8
   de SK-42bf, a lo sumo el redondeo de la salida (fp32 y bf16).
-* ``revisar_escalas`` rechaza escalas negativas o de mas de 4096 y cuenta las columnas
+* ``revisar_escalas`` rechaza escalas negativas y cuenta las columnas
   en riesgo de int32 en Marlin; ``reparto`` cubre todas las unidades sin solaparse.
 * El cableado: con la llave, ``al_cargar`` marca las lineales W4A8 del tronco que se
   llaman (no las juntadas ni el MTP) y una que SK-60 no puede servir (escala
-  negativa o > 4096, forma con relleno) es ERROR de carga con su nombre;
+  negativa, forma con relleno) es ERROR de carga con su nombre;
   ``apply_weights`` de MarlinA8Q4Kernel con 1 a 16 filas va por SK-60 (aca su
   emulacion, bit a bit) y con 17 por SK-42bf + Marlin. Sin VLLM_Q4_A8, ``al_cargar``
-  rechaza. ``variante`` elige m1, m2, q4, q8 o q16.
+  rechaza. ``variante`` elige m1, m2, q8 o q16.
 
     VLLM_TARGET_DEVICE=cpu .venv/bin/python -m pytest -q \
         --confcutdir=tests/idiotsavant -p no:cacheprovider \
@@ -113,10 +113,6 @@ def test_revisar_escalas():
     s[:, 7] = 1000
     r = gemv_q4.revisar_escalas(s)
     assert r["max"] == 4096 and r["marlin_riesgo"] == 2
-    s[1, 1] = 4097
-    with pytest.raises(ValueError, match="4097 > 4096"):
-        gemv_q4.revisar_escalas(s)
-    s[1, 1] = 1
     s[0, 0] = -1
     with pytest.raises(ValueError, match="negativas"):
         gemv_q4.revisar_escalas(s)
@@ -248,15 +244,11 @@ def _negativa(lin):
     lin.weight_scale.data.view(torch.int16)[0, 0] = -3
 
 
-def _grande(lin):
-    lin.weight_scale.data.view(torch.int16)[2, 5] = 4097
-
-
 def _relleno(lin):
     lin.scheme.kernel.config.partition_weight_shape = (HS, 48)
 
 
-@pytest.mark.parametrize("malo,motivo", [(_negativa, "negativas"), (_grande, "4097"),
+@pytest.mark.parametrize("malo,motivo", [(_negativa, "negativas"),
                                          (_relleno, "forma 2048 x 48")])
 def test_lineal_que_no_sirve_es_error(cableado, malo, motivo):
     """Con la llave no hay repliegue: la carga falla y dice cual y por que."""
@@ -266,7 +258,7 @@ def test_lineal_que_no_sirve_es_error(cableado, malo, motivo):
 
 def test_variante():
     assert [gemv_q4.variante(t)[0] for t in (1, 2, 3, 4, 5, 8, 9, 16)] == [
-        "m1", "m2", "q4", "q4", "q8", "q8", "q16", "q16"]
+        "m1", "m2", "q8", "q8", "q8", "q8", "q16", "q16"]
     with pytest.raises(AssertionError):
         gemv_q4.variante(17)
 

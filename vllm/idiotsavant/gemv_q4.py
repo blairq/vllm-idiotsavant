@@ -5,22 +5,24 @@ Con ``VLLM_Q4_A8=1`` cada lineal int4 del tronco corre SK-42bf (rotacion H2048 e
 por token, un lanzamiento) y despues Marlin W4A8 (otro). SK-60
 (kernels/cuda/sk60_gemv_w4a8.cu) lee los MISMOS pesos empaquetados de Marlin
 (``gptq_marlin_repack`` con ``is_a_8bit``) y sus escalas int16, una vez para todas las
-filas, y suma en entero (int32 por lane, int64 entre lanes, warps y bloques, con
+filas, y suma en entero (int32 por grupo, int64 entre grupos, warps y bloques, con
 atomicAdd en un espacio de trabajo que el kernel deja en cero); convierte una vez por
 salida.
 
 * 1 o 2 filas (decode sin borrador): m1/m2, la rotacion de SK-42bf adentro de cada
   bloque (bit a bit) mientras ya vienen los pesos: un lanzamiento en vez de dos.
-* 3 a 16 filas (verificacion de DFlash2, T ~ 8): SK-42bf una vez y q4/q8/q16, que
-  copian el int8 a shared (rotar adentro costaria ~0,6 us de SM por fila en cada
-  bloque, estimado).
+* 3 a 16 filas (verificacion de DFlash2, hasta 8): SK-42bf una vez y q8/q16, que
+  copian el int8 a shared (rotar adentro costaria ~0,6-0,9 us de SM por fila en cada
+  bloque, estimado). Las filas son el lado M de una mma.sync entera m16n8k32: el
+  formato de Marlin W4A8 es su fragmento B, cada palabra de pesos sirve a todas las
+  filas y el costo por unidad no crece con T.
 * Mas de 16 filas (prefill): SK-42bf + Marlin, igual que sin la llave.
 
 Apagada la llave no se arma nada: ``MarlinA8Q4Kernel`` no ve ``_q4_gemv`` y sigue su
 camino de siempre. Prendida, una lineal del tronco que se llama y que SK-60 no puede
 servir es ERROR al cargar (no hay repliegue): forma (K = 2048, N multiplo de 32 sin
 relleno de Marlin), tipo (uint4b8, grupo 128, sin act-order ni ceros) y escalas int16
-en 0..4096 (Marlin las lee sin signo; la cota int32 por lane de SK-60 pide <= 4096).
+>= 0 (Marlin las lee sin signo).
 Las chicas que las GEMM juntas metieron en su vecina (in_proj_ba, index_qk_proj) no
 se llaman y no se miran.
 
@@ -46,12 +48,11 @@ log = init_logger(__name__)
 HS, GRUPO, NMAX = 2048, 128, 8192
 GRUPOS = HS // GRUPO
 FILAS_MAX = 16
-ESCALA_MAX = 4096
 # variante por filas: (entrada, filas que lleva, bloques por SM de su __launch_bounds__)
-VARIANTES = {1: ("m1", 1, 2), 2: ("m2", 2, 2), 4: ("q4", 4, 2), 8: ("q8", 8, 2),
-             16: ("q16", 16, 1)}
+VARIANTES = {1: ("m1", 1, 2), 2: ("m2", 2, 2), 8: ("q8", 8, 2), 16: ("q16", 16, 2)}
 BLOQUES_POR_SM = 2
-COTA_LANE = GRUPOS * 32 * 127 * 8 * ESCALA_MAX
+# |sum q (w4 - 8)| de un grupo en el int32 de la mma, y por la escala (producto ancho)
+COTA_GRUPO = 128 * 127 * 8
 COTA_MARLIN = 128 * 127 * 8
 
 _lineales: dict[str, nn.Module] = {}
@@ -159,8 +160,7 @@ def _marlin_a8(lin: nn.Module):
 
 def revisar_escalas(s16: torch.Tensor) -> dict:
     """Las escalas int16 [16, N] de una lineal: error si alguna es negativa (Marlin
-    las lee sin signo), si alguna pasa de 4096 (cota del int32 por lane de SK-60) o
-    si la forma no es la de K = 2048 en grupos de 128. Devuelve
+    las lee sin signo) o si la forma no es la de K = 2048 en grupos de 128. Devuelve
     el maximo y las columnas en que el peor caso del int32 de Marlin pasaria 2^31.
 
     Raises:
@@ -174,11 +174,7 @@ def revisar_escalas(s16: torch.Tensor) -> dict:
             f"{int((s < 0).sum())} escalas int16 negativas: Marlin las lee sin signo"
         )
     mx = int(s.max())
-    if mx > ESCALA_MAX:
-        raise ValueError(
-            f"escala int16 {mx} > {ESCALA_MAX}: el int32 por lane no alcanza"
-        )
-    assert COTA_LANE < 2**31
+    assert COTA_GRUPO < 2**31 and COTA_GRUPO * 32768 < 2**63
     peor = COTA_MARLIN * s.sum(0)
     return {"max": mx, "marlin_riesgo": int((peor >= 2**31).sum()),
             "columnas": int(s.shape[1])}
