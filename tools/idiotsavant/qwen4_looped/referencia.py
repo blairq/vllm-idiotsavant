@@ -996,7 +996,58 @@ def main():
         help="las ventanas son prompt + continuacion greedy de transformers desde esta "
         "posicion: cuenta cuantos argmax coinciden",
     )
+    ap.add_argument("--fondo", action="store_true", help="en segundo plano")
+    ap.add_argument("--panel", action="store_true", help="filas en el registro")
+    ap.add_argument("--exigir-limpio", action="store_true",
+                    help="arbol del fork con cambios sin commitear: MAL y no corre")
+    if "--fondo" in sys.argv and "--panel" not in sys.argv:
+        sys.argv.append("--panel")
     a = ap.parse_args()
+    import panel_q4
+
+    nombre = pathlib.Path(a.trabajo).stem
+    raiz = pathlib.Path(__file__).resolve().parents[4]
+    registro = raiz / "datos" / "t" / "ref" / f"avance_{nombre}.log"
+    cuda = str(a.dispositivo).startswith("cuda")
+    if a.fondo:
+        if cuda:
+            import candado_gpu
+
+            candado_gpu.antes_del_fondo()
+        panel_q4.al_fondo(registro)
+    panel = panel_q4.Panel(f"ref-{nombre}", registro) if a.panel else None
+    try:
+        _main(a, panel, cuda, nombre)
+    except BaseException as e:
+        if panel is not None:
+            panel.anotar(f"MAL {type(e).__name__}: {e}")
+        raise
+    finally:
+        if panel is not None:
+            panel.cerrar()
+
+
+def _main(a, panel, cuda: bool, nombre: str) -> None:
+    """La corrida de `main`: fila de codigo y candado de la GPU como el simulador."""
+    import llaves_q4
+
+    c = llaves_q4.estado_codigo()
+    texto = (f"codigo       {'MAL' if c['sucio'] and a.exigir_limpio else 'ok'} "
+             f"commit {c['commit']} {'con cambios' if c['sucio'] else 'arbol limpio'}")
+    if panel is not None:
+        panel.anotar(texto)
+    print(f"[codigo] {texto[13:]}", flush=True)
+    if c["sucio"] and a.exigir_limpio:
+        raise SystemExit("--exigir-limpio: hay cambios sin commitear en el fork")
+    if cuda:
+        import candado_gpu
+
+        if panel is not None:
+            candado_gpu.tomar_en_panel(panel, f"referencia {nombre}")
+        else:
+            candado_gpu.tomar(f"referencia {nombre}")
+    if panel is not None:
+        panel.etapa("referencia", 60 * 60)
     modelo = modelo_de(a)
     ids, resp = ventanas(a)
     n = a.capas or modelo.cfg.num_hidden_layers
