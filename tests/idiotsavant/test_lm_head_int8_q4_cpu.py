@@ -235,3 +235,16 @@ def test_emular_contra_la_cuenta_del_simulador():
           f"bf16, a lo sumo {float(pasos.max()):.2f} paso; contra LmHeadServido (fp32) "
           f"max |dy|/rms {float(d_sim[iguales].max()):.4f} con el mismo int8, "
           f"{float(d_sim.max()):.4f} en todas")
+
+
+def test_carpeta_de_la_fuente_con_la_tabla_ple_convertida(monkeypatch, tmp_path):
+    """Con el modelo de convertir_ple_q4.py (q4-w4r368-ple4, lm_head enlazado a la
+    fuente) y sin <modelo>-cabeza, la cabeza es la de la fuente; si existe la propia,
+    gana la propia."""
+    monkeypatch.delenv("VLLM_Q4_LM_HEAD_INT8_DIR", raising=False)
+    fuente, ple4 = tmp_path / "q4-w4r368", tmp_path / "q4-w4r368-ple4"
+    ple4.mkdir()
+    (ple4 / "ple_int4g32m.json").write_text(json.dumps({"fuente": str(fuente)}))
+    assert li8.carpeta_de(str(ple4)) == tmp_path / "q4-w4r368-cabeza"
+    (tmp_path / "q4-w4r368-ple4-cabeza").mkdir()
+    assert li8.carpeta_de(str(ple4)) == tmp_path / "q4-w4r368-ple4-cabeza"

@@ -769,3 +769,41 @@ def test_revisar_barreras(tmp_path, texto, ok):
     assert pq.revisar_barreras(log, panel) is ok
     assert panel.filas[0].startswith(f"barreras     {'ok ' if ok else 'MAL'}")
     assert len(panel.filas[0]) <= 140
+
+
+def test_igual_que_elige_una_fila_y_compara_hashes_y_consistencia(tmp_path):
+    """--igual-que: la fila de referencia es la de esa fecha o la unica de ese commit
+    (si no hay una sola, error antes de levantar); la fila igual-que es ok con los
+    mismos hashes y la misma consistencia, MAL si uno difiere."""
+    reg = tmp_path / "pruebas.tsv"
+    cab = ["fecha", "modo", "no_argmax_300", "hash_prosa", "hash_codigo", "commit"]
+    filas = [["2026-12-07 19:47:04", "base+x", "15", "6df5d0ffeb", "bd2f4427fc",
+              "88b0b83131"],
+             ["2026-12-07 13:02:02", "base+x", "8", "c4655acd10", "3437405fb9",
+              "3c12cbc5ef"],
+             ["2026-12-07 13:30:00", "base+x", "8", "aaaa", "bbbb", "3c12cbc5ef"]]
+    reg.write_text("\n".join("\t".join(f) for f in [cab, *filas]) + "\n")
+    ref = pq.fila_de_referencia(reg, "2026-12-07 19:47:04")
+    assert ref["hash_prosa"] == "6df5d0ffeb"
+    assert pq.fila_de_referencia(reg, "88b0b8")["fecha"] == "2026-12-07 19:47:04"
+    with pytest.raises(SystemExit, match="2 filas"):
+        pq.fila_de_referencia(reg, "3c12cbc5ef")
+    with pytest.raises(SystemExit, match="0 filas"):
+        pq.fila_de_referencia(reg, "no-esta")
+    p = PanelFalso()
+    igual = {"hash_prosa": "6df5d0ffeb", "hash_codigo": "bd2f4427fc",
+             "no_argmax_300": 15}
+    assert pq.comparar_respuestas(ref, igual, p)
+    assert p.filas[-1].startswith("igual-que    ok ")
+    assert not pq.comparar_respuestas(ref, igual | {"hash_codigo": "ffff"}, p)
+    assert p.filas[-1].startswith("igual-que    MAL")
+    assert "(ref bd2f4427fc)" in p.filas[-1]
+    assert not pq.comparar_respuestas(ref, igual | {"no_argmax_300": 16}, p)
+
+
+def test_motivo_de_la_coherencia_de_codigo():
+    assert pq.por_que_no_compila("```python\ndef f(): pass\n```") == "compila"
+    assert pq.por_que_no_compila("```python\ndef f(:\n```").startswith(
+        "SyntaxError linea 1")
+    assert pq.por_que_no_compila("```python\ndef f():\n    return 1\n") == (
+        "sin bloque ```python cerrado")

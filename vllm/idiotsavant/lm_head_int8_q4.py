@@ -45,10 +45,24 @@ class ErrorCabeza(RuntimeError):
 
 
 def carpeta_de(modelo: str) -> pathlib.Path:
+    """La carpeta int8rg: VLLM_Q4_LM_HEAD_INT8_DIR, o ``<modelo>-cabeza``; si esa no
+    existe y el modelo es una conversion de la tabla PLE (``ple_int4g32m.json``, con
+    el lm_head enlazado a su fuente), ``<fuente>-cabeza``. validar() comprueba igual
+    que sea la del lm_head servido."""
+    import json
+
     from vllm import envs
 
     d = envs.VLLM_Q4_LM_HEAD_INT8_DIR
-    return pathlib.Path(d) if d else pathlib.Path(str(modelo).rstrip("/") + "-cabeza")
+    if d:
+        return pathlib.Path(d)
+    propia = pathlib.Path(str(modelo).rstrip("/") + "-cabeza")
+    man = pathlib.Path(modelo) / "ple_int4g32m.json"
+    if not propia.exists() and man.is_file():
+        fuente = json.loads(man.read_text()).get("fuente")
+        if fuente:
+            return pathlib.Path(str(fuente).rstrip("/") + "-cabeza")
+    return propia
 
 
 # ----------------------------------------------------------------- validacion

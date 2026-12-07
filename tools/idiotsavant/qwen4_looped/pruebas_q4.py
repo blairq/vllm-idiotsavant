@@ -459,6 +459,19 @@ def compila(texto: str) -> bool | None:
         return False
 
 
+def por_que_no_compila(texto: str) -> str:
+    """El motivo de una fila de coherencia de codigo MAL: sin bloque cerrado o el
+    SyntaxError del bloque mas largo."""
+    bloques = re.findall(r"```python\n(.*?)```", texto, re.S)
+    if not bloques:
+        return "sin bloque ```python cerrado"
+    try:
+        compile(max(bloques, key=len), "juego.py", "exec")
+    except SyntaxError as e:
+        return f"SyntaxError linea {e.lineno}: {e.msg}"
+    return "compila"
+
+
 class Servidor:
     def __init__(self, url: str, panel: Panel) -> None:
         self.url = url.rstrip("/")
@@ -616,6 +629,12 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
         bien += bool(ok)
         p.anotar(f"coherencia   {'ok ' if ok else 'MAL'} {pregunta[:40]!r} "
                  f"-> {plano(resp)[:60]!r}")
+        if not ok:
+            # La respuesta entera y el motivo, para no tener que reproducirla.
+            motivo = por_que_no_compila(resp) if patron is None else "sin el patron"
+            p.anotar(f"coherencia   motivo: {motivo}; {r['generados']} tokens de 400"
+                     f"{', cortada por tiempo' if r['cortado'] else ''}; respuesta "
+                     f"entera: {r['texto']!r}")
     fila["coherencia"] = f"{bien}/{len(COHERENCIA)}"
 
     calentados: dict[str, float] = {}
@@ -1558,6 +1577,42 @@ def revisar_ple_proy_int8(log: pathlib.Path, panel: Panel) -> None:
             f"VLLM_Q4_PLE_PROY_INT8=1 no llego entero al modelo: ver {log}")
 
 
+def fila_de_referencia(registro: pathlib.Path, clave: str) -> dict:
+    """La fila de pruebas.tsv de ``--igual-que``: la de esa ``fecha`` exacta o la unica
+    de ese commit. Error (antes de levantar) si no hay una sola o le faltan hashes."""
+    import csv
+
+    if not registro.exists():
+        raise SystemExit(f"--igual-que {clave}: no existe {registro}")
+    with registro.open() as f:
+        filas = list(csv.DictReader(f, delimiter="\t"))
+    elegidas = [r for r in filas if r.get("fecha") == clave]
+    if not elegidas:
+        elegidas = [r for r in filas
+                    if clave and (r.get("commit") or "").startswith(clave)]
+    if len(elegidas) != 1:
+        raise SystemExit(f"--igual-que {clave}: {len(elegidas)} filas en {registro} "
+                         "(se pide una: la fecha exacta o un commit con una sola fila)")
+    ref = elegidas[0]
+    if not (ref.get("hash_prosa") and ref.get("hash_codigo")):
+        raise SystemExit(f"--igual-que {clave}: la fila no tiene hashes")
+    return ref
+
+
+def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
+    """Fila ``igual-que``: mismos textos generados (hash de prosa y de codigo) y la
+    misma consistencia que la corrida de referencia; MAL si algo difiere."""
+    pares = [(k, str(fila.get(k, "")), str(ref.get(k, "")))
+             for k in ("hash_prosa", "hash_codigo", "no_argmax_300")]
+    ok = all(a == b for _, a, b in pares)
+    marca = "ok " if ok else "MAL"
+    panel.anotar(f"igual-que    {marca} mismas respuestas que la corrida "
+                 f"{ref.get('fecha')} ({ref.get('commit')}): "
+                 + ", ".join(f"{k} {a}{'' if a == b else f' (ref {b})'}"
+                             for k, a, b in pares))
+    return ok
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", help="base | mtpN | dflash: como se levanta el servidor")
@@ -1571,6 +1626,9 @@ def main() -> None:
     ap.add_argument("--segundos-largo", type=float, default=60,
                     help="tope de la velocidad con ~10k de prompt (s)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
+    ap.add_argument("--igual-que", metavar="FECHA|COMMIT",
+                    help="fila igual-que: mismos hashes de prosa y codigo y misma "
+                    "consistencia que esa corrida de pruebas.tsv (llaves bit a bit)")
     ap.add_argument("--jit-detalle", action="store_true",
                     help="vllm serve --jit-monitor-verbose: cada compilacion de kernel "
                     "despues del arranque en el registro, con sus constantes")
@@ -1610,6 +1668,11 @@ def main() -> None:
     # de la tanda con el mismo modo no se pisan.
     config = llaves_q4.configuracion(a)
     nombre = config + ("+kl" if a.kl else "") + ("+decode" if a.kl_decode else "")
+    referencia = None
+    if a.igual_que:
+        if a.kl:
+            ap.error("--igual-que va sin --kl")
+        referencia = fila_de_referencia(datos / "t" / "pruebas.tsv", a.igual_que)
     if a.fondo:
         candado_gpu.antes_del_fondo()
     al_fondo(datos / "t" / f"avance_{nombre}.log")
@@ -1680,6 +1743,8 @@ def main() -> None:
             bateria(s, tk, a, fila)
             velocidad_larga(s, a, fila, *largos)
             largos_nuevos(s, a, fila, tk)
+            if referencia is not None:
+                comparar_respuestas(referencia, fila, panel)
             if not a.ya_arriba:
                 revisar_jit(log, panel, a.jit_detalle)
         if not a.ya_arriba and not revisar_barreras(log, panel):
