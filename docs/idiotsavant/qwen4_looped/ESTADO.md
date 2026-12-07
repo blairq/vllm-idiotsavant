@@ -336,6 +336,37 @@ cadena de cargas dependientes por tile; ~100 µs por token aislado, en L2 o fuer
   tiempos (`sk45_tiempo.py`, filas de T = 2048) y, después del merge, pp y KL con la
   llave.
 
+**Medido en la placa (07-12, `sk45_tiempo.py`, commit eaa1e0e403, 70 filas ok; T = 2048
+sobre una KV de 4096, aislado en un grafo).** Lista causal: sk46 2.637 µs, sk57 835 µs
+(3,2×). Lista elegida: sk46 3.698, sk58 3.211 (−13 %), sk57 + sk58 3.371. Verificación
+T = 8: sk46 26,9, sk58 100,4 (queda sk46).
+
+- Qué tiene que hacer el interruptor: filas causales → sk57; trozo de lista elegida →
+  sk58 solo. En el trozo "elegida" (pos 2048..4095) solo 3 filas son causales: sk57 se
+  lanza igual (un bloque lento con listas de ~2050 y 509 que salen) y va en serie antes
+  de sk58, +160 µs. Hoy `atender_prefill` lanza sk57 siempre que haya filas causales.
+  Cambio propuesto, sin escribir: sk57 solo si el trozo tiene al menos ~164 filas
+  causales (una ola de sk58: 82 SMs × 2 bloques; *estimado*, el corte no está medido) y
+  si no, sk58 con todas (`causal_max = -1`; mismos bits). El trozo mixto con muchas
+  causales (p. ej. pos 1024..3071) no está medido.
+- Por qué la elegida gana solo 13 %: sk58 sacó la cadena de direcciones, pero cada fila
+  sigue leyendo sus 2.051 claves y valores (~1 MB en int8, más K otra vez en la pasada
+  B: ~1,5 MB por fila, ~3,1 GB por trozo). En 3,21 ms son ~1 TB/s, casi todo de la L2
+  (la KV de 4.096 tokens, ~2,1 MB, entra en los 6 MB). Con 164 filas a la vez cada fila
+  tarda ~257 µs (12,5 olas) contra ~100 µs aislada: ya no es la latencia de la cadena
+  sino el tráfico por fila compartiendo la L2. sk57 gana porque lee cada tile una vez
+  para 4 filas y su lista media es la mitad.
+- Diseño que la bajaría de verdad (sin escribir): compartir la lectura entre filas
+  vecinas como sk57, pero con listas elegidas. Por bloque de 16 filas seguidas, la unión
+  U de sus grupos de 4 elegidos (cada una elige 512); se recorre U una vez con una
+  máscara de bits (fila, grupo) y las filas que no eligieron un grupo suman 0. La cuenta
+  es entera (contrato sin punto flotante): una entrada enmascarada no cambia la suma, así
+  que puede dar los bits de sk46. El tráfico baja en 16 · 512 / U. Antes de escribirlo
+  hay que medir U con selecciones reales del indexador (volcar el top-k de un prefill
+  largo, CPU): si U ≈ 1.000 para 16 filas, ~8× menos tráfico; si las selecciones de
+  filas vecinas casi no se pisan (U cerca de 8.192), no sirve. Sin esa medida lo dejamos
+  en sk58.
+
 ### Verificación de DFlash2 con 2 a 8 filas, lista y árbol (2026-12-07, misma rama, sin placa)
 
 **QSA con filas rechazadas (lista).** Sin error. Las escrituras de las filas rechazadas
@@ -361,6 +392,11 @@ cuenta: variante sk46 en un solo lanzamiento cooperativo (T·P ≤ 82 bloques re
 barrera de grilla en lugar del epílogo aparte): *estimado* ~21 → ~15 µs por capa, sin
 medir. Las filas de tiempos para la placa: `sk45_tiempo.py` mide sk46 con T = 1, 2, 4, 8
 (con sus P de `elegir_piezas`) y sk58 con T = 1, 2, 4, 8 (antes, los bits de sk45_emu).
+
+**sk59 en la placa (07-12, `test_sk59_gpu.py -s`, un pedido, D = 8192, grafo, tibio):**
+T = 1 4,05 µs contra 30,26 del torch de decode (7,5×); T = 2 4,57 contra 88,23 (19,3×);
+T = 4 5,30 contra 76,55; T = 8 5,61 contra 76,89 (13,7×). 9 pruebas ok; SK-90 18 ok bit
+a bit.
 
 **PLE: sk59_ple_conv** (`VLLM_Q4_PLE_CONV_SK`, `--ple-conv-sk`, apagada). Ver la
 cabecera del kernel y COMO_PROBAR. Un lanzamiento en vez de los de torch en decode y
