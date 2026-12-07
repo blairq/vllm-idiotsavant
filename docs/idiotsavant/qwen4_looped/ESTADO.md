@@ -164,8 +164,9 @@ ptxas (sm_86), registros / shared estática / bloques por SM: m1 112 /
 derrame. Contrato FP (`ptx_sin_fp.py --estricto` ok): por fila 1 cvt + 3 mul en m1/m2
 (escala de SK-42bf) y por salida s64→f32, 1 mul y f32→bf16.
 
-**Medido en la placa (2026-12-07, `test_sk60.py::test_tiempos_frio_tibio`, us por
-llamada en frío, 16 juegos de pesos): SK-60 no gana.** Pruebas: 49 pasaron (bit a bit
+**Medido en la placa (2026-12-07, commit `ff98ae6cbb`, `test_sk60.py::test_tiempos_frio_tibio`,
+us por llamada en frío, 16 juegos de pesos; salida en
+`datos/t/kernels/sk60/placa_sk60_2026-12-07.log`): SK-60 no gana.** Pruebas: 49 pasaron (bit a bit
 contra la emulación con 1 a 16 filas, contra el exacto, grafo, AR att).
 
 | forma | T | SK-60 | SK-42bf + Marlin | Marlin solo |
@@ -300,7 +301,7 @@ escribe. Lo que sí conviene, sin tocar Marlin MoE:
 Para cerrar la duda con T > 1 hace falta medir Marlin MoE W4A8 (`a8_q4.moe_nucleo`)
 con 1, 2, 4 y 8 filas y pesos fríos (prueba sin escribir).
 
-### Suma de la atención del decode por P2P (`VLLM_Q4_AR_ATT`, 2026-12-07, escrito, sin placa)
+### Suma de la atención del decode por P2P (`VLLM_Q4_AR_ATT`, 2026-12-07, bit a bit con NCCL en la placa; modelo sin correr)
 
 Por qué no se graba hoy un kernel propio: la suma de `o_proj`/`out_proj` (y de toda
 `RowParallelLinear`) entra por PN120 (`linear.py:1768-1777` → `ar_int8._impl`); con
@@ -314,8 +315,14 @@ con 2 placas a `ar_q4.all_reduce_exacto` (SK-24bf, la suma bf16 exacta del MoE, 
 probada en grafo; 6,6 us en el perfil). El P2P se arma en la primera llamada en eager
 (perfilado), compartido con el de `--ar-moe-i8` (mismo protocolo de época: las dos
 placas llaman en el mismo orden). Con 2 placas la suma es un solo redondeo de a+b
-(conmutativo): tiene que dar los mismos bits que NCCL; lo prueba `test_ar_att_q4.py`
-(sin correr). Afecta a toda RowParallel del Qwen4 con menos de 64 filas, no solo a la
+(conmutativo): tiene que dar los mismos bits que NCCL. **Medido en la placa (07-12, las
+dos 3090, commit `ff98ae6cbb`):** `test_ar_att_q4.py` da 0 elementos distintos de NCCL
+y de la suma de torch en los dos rangos con 1, 2, 7 y 63 filas de 2048 y 5 de 192, y
+lo mismo grabado en un grafo CUDA y repetido 3 veces (corrida junto con
+`test_sk60.py`: 49 pasaron en 13 s). Comando: `PATH=/usr/local/cuda/bin:$PATH
+.venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider
+tests/idiotsavant/test_sk60.py tests/idiotsavant/test_ar_att_q4.py`; salida en
+`datos/t/kernels/sk60/placa_sk60_2026-12-07.log`. Afecta a toda RowParallel del Qwen4 con menos de 64 filas, no solo a la
 atención (también la cabeza MTP). Apagada: `ar_int8._impl` como siempre (el 27B no
 pone la variable). Estimado (sin medir): ~4,5 us × 40 sumas ≈ 0,18 ms por paso.
 
