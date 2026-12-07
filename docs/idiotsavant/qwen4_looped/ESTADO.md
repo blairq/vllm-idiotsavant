@@ -11,23 +11,10 @@ PTX sin punto flotante) a Qwen4-35B-A3B y servirlo con este fork en 2× RTX 3090
 
 ## Decisiones tomadas
 
-- **Base: `yanauto/Qwen4-35B-A3B-Heretic`**, rehecha desde el BF16 oficial con su
-  `edit_basis.safetensors` (`--edicion` en todas las herramientas; ANALISIS §15.11). La
-  referencia, las Hessianas y G1 van contra el BF16 editado. El repo trae también un
-  `edit_basis_v2.safetensors` que la ficha no explica: no se usa.
-- **Loop: T=1 (G0c, 2026-12-06).** Sobre la base el loop pierde 0,00075 nats; `sk48` y
-  `sk49` no se escriben.
-- **Rotación: todas las familias (G0a). Activaciones: fp16 (G0b).** Hoy se sirve en
-  bf16 porque la QSA del fork solo acepta bf16 (PLAN 3.2).
-- **Tokenizer: el oficial** (B3). No trae plantilla Jinja: los prompts se arman con su
-  `apply_chat_template`.
-- **Tabla PLE en RAM fijada**, leída por la placa con UVA (`ple_en_ram`): libera ~9,5 GiB
-  por placa para KV. Usa 19 GiB de RAM.
-- **KL: la vara es el 27B, 0,00134** con la última versión del fork. Los topes G1
-  (0,03) y G-HC (0,003) son anteriores a ese número y se vuelven a fijar con la curva
-  de la simulación.
-- **Un solo modelo chico para los tests**, fijo en `tests/idiotsavant/datos/q4_chico`.
-- **Rival**: Mix-33G de orcarouter (llama.cpp) en la misma placa.
+Están en [`DECISIONES.md`](DECISIONES.md), con su evidencia y su guarda (también las
+que estaban acá: base, loop, rotación, tokenizer, tabla en RAM, vara del KL, modelo
+chico de los tests, rival). Este archivo cuenta cómo vamos; no se anotan decisiones
+acá.
 
 ## Cómo vamos (2026-12-06)
 

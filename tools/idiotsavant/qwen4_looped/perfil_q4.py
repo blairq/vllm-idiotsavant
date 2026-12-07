@@ -380,6 +380,7 @@ def main() -> None:
     ap.add_argument("--top", type=int, default=40, help="kernels: cuantos")
     llaves_q4.agregar(ap)
     a = ap.parse_args()
+    llaves_q4.aplicar_candidata(a)
     datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
     if a.modo in ("analizar", "kernels"):
         if not a.nombre:

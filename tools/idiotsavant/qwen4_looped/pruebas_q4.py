@@ -1497,6 +1497,7 @@ def main() -> None:
                     help="tope de cada pasada de decode (s)")
     llaves_q4.agregar(ap)
     a = ap.parse_args()
+    llaves_q4.aplicar_candidata(a)
     if a.kl and a.modo != "base":
         ap.error("--kl solo con base: prompt_logprobs sin especulacion")
     if a.kl_decode and not a.kl:

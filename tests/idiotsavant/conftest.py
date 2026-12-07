@@ -7,6 +7,7 @@ apaga). Usa la GPU un test con la marca ``gpu`` o de un modulo que importa torch
 nombra cuda (``torch.cuda``, ``.cuda(``, ``device="cuda"``, ``"cuda"``).
 """
 
+import os
 import pathlib
 import re
 import sys
@@ -16,6 +17,13 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"
                        / "idiotsavant" / "qwen4_looped"))
 import candado_gpu  # noqa: E402
+
+# Con las placas tapadas (CUDA_VISIBLE_DEVICES=, la suite de CPU) la plataforma de
+# vLLM es la de CPU desde el principio: test_q4_vllm_vs_hf.py la pide al importarse,
+# pero si otro modulo resolvio antes `current_platform` (p. ej. test_perfil_q4.py, que
+# importa pruebas_q4) quedaba la de CUDA y el modelo chico pedia una placa.
+if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
+    os.environ.setdefault("VLLM_TARGET_DEVICE", "cpu")
 
 _CUDA = re.compile(r"torch\.cuda|\.cuda\(|device=[\"']cuda|[\"']cuda[\"']")
 _por_modulo: dict[str, bool] = {}
@@ -40,9 +48,27 @@ def usa_gpu(item) -> bool:
 
 @pytest.fixture(autouse=True)
 def _candado_gpu(request):
-    if usa_gpu(request.node):
+    # Con las placas tapadas ningun test las puede tocar: no hace falta el candado (y
+    # la suite de CPU corre aunque una prueba larga tenga la placa).
+    tapadas = os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+    if usa_gpu(request.node) and not tapadas:
         try:
             candado_gpu.tomar_o_heredar(f"pytest {request.node.path.name}")
         except candado_gpu.Ocupado as e:
             pytest.fail(f"no se corre: {e}", pytrace=False)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _entorno_intacto():
+    """Cada test deja el entorno como lo encontro. ``llaves_q4.prender`` escribe en
+    ``os.environ`` (lo hereda vLLM): sin esto, ``VLLM_Q4_*`` de un test de
+    test_perfil_q4.py seguian prendidas en los siguientes del mismo proceso (p. ej.
+    test_hc_int8_q4_cpu.py armaba el modelo chico por otro camino y fallaba)."""
+    antes = dict(os.environ)
+    yield
+    for k in set(os.environ) - set(antes):
+        del os.environ[k]
+    for k, v in antes.items():
+        if os.environ.get(k) != v:
+            os.environ[k] = v

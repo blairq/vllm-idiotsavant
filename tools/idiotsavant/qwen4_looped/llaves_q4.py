@@ -30,6 +30,22 @@ from vllm.idiotsavant.opciones import TAPS_HC
 RAM_MINIMA_GIB = 20.0
 RAIZ_FORK = pathlib.Path(__file__).resolve().parents[3]
 
+# La candidata: lo decidido, en UN lugar. ``--candidata`` prende estas llaves y sirve
+# este checkpoint; con el servidor arriba la fila ``receta`` (receta_q4.py) compara lo
+# servido contra el resto. Igual al bloque ``candidata`` de
+# docs/idiotsavant/qwen4_looped/DECISIONES.md (tests/idiotsavant/test_decisiones_q4.py
+# falla si difieren): una decision nueva se cambia aca y alla en el mismo commit.
+CANDIDATA = {
+    "llaves": ("a8", "kv_int8", "hc_int8", "gemm_juntas", "ar_moe_i8", "ple_sk",
+               "lm_head_bf16"),
+    "modelo": "q4-w4r368",
+    "huella": "8d9504a6135e",
+    "lm_head": "bf16",
+    "hc": "w8a8h16",
+    "kv": "int8",
+    "ple": "int8",
+}
+
 
 @dataclass(frozen=True)
 class Llave:
@@ -104,11 +120,36 @@ def agregar(ap: argparse.ArgumentParser) -> None:
                     help="checkpoint a servir: pisa el de la llave (--a8: q4-w4r368) y el "
                     "de servir_q4.sh (q4-w4); suma +NOMBRE a la configuracion; no va "
                     "con mtpN")
+    ap.add_argument("--candidata", action="store_true",
+                    help="lo decidido (CANDIDATA, DECISIONES.md): sus llaves y su "
+                    "checkpoint, y la fila receta con el servidor arriba")
     ap.add_argument("--exigir-limpio", action="store_true",
                     help="con cambios sin commitear en el fork: MAL y no se corre")
     ap.add_argument("--tap-hc", choices=TAPS_HC,
                     help="solo dflash: el borrador con dflash_config.tap_hc=TAP, "
                     "armado en datos/t/q4-dflash2-TAP (el original no se toca)")
+
+
+def aplicar_candidata(a: argparse.Namespace,
+                      datos: pathlib.Path | None = None) -> None:
+    """Con ``--candidata``: prende las llaves de CANDIDATA y, sin ``--modelo``, pone su
+    checkpoint (``datos/<modelo>``). Con otro ``--modelo``, corta. Se llama justo
+    despues de ``parse_args``; sin ``--candidata`` no cambia nada."""
+    if not getattr(a, "candidata", False):
+        return
+    for sufijo in CANDIDATA["llaves"]:
+        ll = next(x for x in LLAVES if x.sufijo == sufijo)
+        setattr(a, destino(ll), True)
+    datos = datos or RAIZ_FORK.parent / "datos"
+    propio = datos / CANDIDATA["modelo"]
+    if getattr(a, "modelo", None) and pathlib.Path(a.modelo).resolve() != propio:
+        raise SystemExit(f"--candidata sirve {propio}: no va con --modelo {a.modelo}")
+    a.modelo = str(propio)
+
+
+def esperadas(a: argparse.Namespace) -> set[str]:
+    """Las VLLM_Q4_* que prenden las llaves pedidas (y las que estas piden)."""
+    return {ll.variable for ll in prendidas(a)}
 
 
 def prendidas(a: argparse.Namespace) -> list[Llave]:
@@ -172,6 +213,10 @@ def revisar(a: argparse.Namespace, funciones: dict, log: pathlib.Path, panel,
         else:
             funcion = funciones[ll.revisar]
         funcion(*(valores[k] for k in ll.args))
+    if getattr(a, "candidata", False):
+        import receta_q4
+
+        receta_q4.revisar(log, panel, datos, dict(os.environ), CANDIDATA, esperadas(a))
 
 
 def ram_libre_gib(meminfo: pathlib.Path = pathlib.Path("/proc/meminfo")) -> float:
