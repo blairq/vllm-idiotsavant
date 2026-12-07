@@ -395,15 +395,45 @@ perder lo que el fp32 compra) ni el formato de cinta fp16. **Mejora pendiente** 
 viene de sk50: guardar `d = (v − h·k)·beta` en la cinta en vez de `v` y `beta`; rehacer
 una fila pasa a ser caída + fma, sin la reducción del warp (mismos bits).
 
-*Lo que falta*: (1) cablear: llave `--gdn-sk71` (pide `--gemm-juntas`), op propio en
-`Qwen4GDNJuntas` para el camino spec, cinta propia del Qwen4 (otro formato de fila que
-PN122) y su materialización (copia de `_k_materializar` para el Qwen4: el de PN122
-castea el estado a **fp16**, `gdn_cinta.py:953-954,983`; con el estado fp32 del Qwen4 sería
-un error si ese camino corre — sin verificar si corre con el candidato); error al
-cargar si T > 8 o el estado no es fp32. (2) Árbol en el servidor: el kernel y la
-emulación ya lo hacen (pruebas CPU de árbol pasan); falta el armado de `padre`/`camino`
-desde el árbol de DFlash (como `gdn_arbol*`/`arbol_conv` del 27B, copiado) y la
-ventana de la conv del camino aceptado al materializar. (3) Prueba a nivel modelo:
+*Cableado (etapa 1, cadena)*: `VLLM_Q4_GDN_SK71=1` / `--gdn-sk71` en
+`gdn_sk70_q4.py`, por el mismo op `qwen4_gdn_decode`. Decode de 1 fila y verificación
+pura van por SK-71; prefill por el camino de siempre; lo demás es error (COMO_PROBAR
+"SK-71"). La cinta es el buffer de PN122 de la capa (`_g122_cinta`, misma forma) con la
+fila de SK-71: con la llave PN122 no escribe ni lee esa cinta en las capas juntadas
+(con `--a8` la capa 0 sigue entera por PN122 con su propia cinta). Los slots son los de
+PN122 (`g122_slots`). No hace falta materializar aparte: el estado guardado es el de la
+fila 0 y el kernel reproduce el camino aceptado al empezar el paso siguiente; la
+materialización de PN122 solo existe para la caché de prefijos (modo align), que
+servir_q4.sh apaga y SK-71 rechaza al cargar.
+
+*PN122 con el Qwen4 (verificado leyendo el despacho, 2026-12-07)*: `_k_materializar`
+castea el estado a fp16 (`gdn_cinta.py:953-954,983`), pero solo se lanza en modo align
+(`mamba_hybrid.py:205,409`; `gpu_model_runner.py:4414`) y `servir_q4.sh` sirve con
+`--no-enable-prefix-caching`: **no corre hoy con el Qwen4 y no se pierde nada**. Si
+alguien prende la caché, `_init_meta` corta con `assert ssm.dtype == torch.float16`
+antes de lanzar (error, no pérdida en silencio; prueba en `test_gdn_sk70_q4_cpu.py`).
+Hallazgo aparte, del mismo código compartido: los slots de cinta se asignan solo en modo
+align (`actualizar_slots` dentro de `preprocess_mamba`, `v2_pre`); fuera de align
+`slots_gpu()` queda en cero y **todos los pedidos usan el slot 0**. Con
+`--max-num-seqs 1` no importa; con varios pedidos especulando a la vez la cinta de uno
+pisaría la de otro (sin probar; afectaría a DFlash2 con concurrencia en el Qwen4 y al
+27B si sirve sin caché de prefijos). SK-71 rechaza especular con `--max-num-seqs` > 1.
+
+*Etapa 2 (árbol), diseño*: el 27B ya arma todo lo que SK-71 necesita, en buffers
+estáticos para los grafos: `ancestros3_gpu()` (`[slots·(K+1), 3]`, los 3 ancestros más
+cercanos de cada token con el convenio −1/−2/−3) y `camino_gpu()` (`[slots, TM]`, filas
+de cinta del camino aceptado = nodo − 1, que escribe `arbol_runner.py:418,537` después
+de aceptar). Cambios en SK-71 para leerlos sin copias: `padre` con un paso de fila
+(`anc3[:, 0]`, paso 3) e indexado por fila del lote en vez de `n·8`; `camino` indexado
+por slot (`camino[slot·TM + j]`) y con el convenio de fila de cinta (nodo − 1, hoy el
+kernel espera el nodo). La ventana de la conv ya sale de los padres (no hace falta
+`arbol_conv`). En el despacho: con `gdn_cinta.arbol()` y `paso_arbol_activo()`, pasar
+esos dos punteros; sin árbol, NULL como hoy. Pruebas: las de árbol de `test_sk71_emu.py`
+con los nuevos convenios y una de punta a punta contra `_k_spec_arbol` en la placa.
+
+*Lo que falta*: (1) correr `test_sk71.py` y la batería en la placa. (2) Etapa 2 según
+el diseño de arriba. (3) Guardar `d` en la cinta, después de medir. (4) Prueba a nivel
+modelo:
 con la misma semilla, servir en modo `dflash` con SK-71 y comparar los logits de cada
 token aceptado contra servir sin especular (mismo prompt, greedy): debería dar
 idénticos en la GDN, y la diferencia que quede es de QSA/MoE con otro número de filas.
