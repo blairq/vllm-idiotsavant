@@ -1178,4 +1178,6 @@ def _main(ap, a):
 
 
 if __name__ == "__main__":
-    main()
+    import panel_q4
+
+    panel_q4.principal(main)

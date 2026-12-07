@@ -2706,4 +2706,6 @@ def _anotar_final(panel, filas, r, ids, avance, resp=None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import panel_q4
+
+    panel_q4.principal(main)

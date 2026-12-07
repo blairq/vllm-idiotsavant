@@ -24,6 +24,8 @@ import time
 # estado y sus ultimos resultados; el panel muestra una pestana por archivo.
 import candado_gpu  # noqa: E402
 ESTADOS = candado_gpu.datos() / "t" / "estado"
+# Los paneles de este proceso, para que `principal` anote la excepcion en todos.
+_PANELES: list["Panel"] = []
 
 
 def unidad_de(registro: pathlib.Path) -> str:
@@ -111,6 +113,8 @@ class Panel:
         self._log = None
         self._id = f"{modo}-{os.getpid()}"
         self._inicio = time.time()
+        self._ruta = str(registro) if registro is not None else ""
+        _PANELES.append(self)
         if registro is not None:
             registro.parent.mkdir(parents=True, exist_ok=True)
             self._log = registro.open("a")
@@ -133,7 +137,7 @@ class Panel:
             "en_fase": ahora - self.fase_t0,
             "tope": self.tope or 0,
             "detalle": plano(self._detalle())[:300],
-            "registro": self._log.name if self._log else "",
+            "registro": self._ruta,
             "resultados": self._res[-60:],
         }
         try:
@@ -230,6 +234,57 @@ class Panel:
                 print(f"registro: {self._log.name}", flush=True)
                 self._log.close()
                 self._log = None
+
+
+    def excepcion(self, mensaje: str) -> None:
+        """Una fila MAL por una excepcion, este o no cerrado el panel (muchas
+        herramientas cierran en un ``finally`` y la excepcion sigue despues): cerrado,
+        la fila se agrega al registro y al estado publicado, que queda terminado."""
+        if not self._fin.is_set():
+            self.anotar(mensaje)
+            self.cerrar()
+            return
+        with self._lock:
+            fila = self._fila("»", mensaje)
+            if self._ruta:
+                with open(self._ruta, "a") as f:
+                    f.write(fila + "\n")
+            self.resultados.append(mensaje)
+            self._res.append({"t": round(time.time() - self.t0), "fase": self.fase,
+                              "texto": plano(mensaje)[:300]})
+            self._publicar(f"[{self.modo}] terminado con {plano(mensaje)[:120]}", False)
+            print(fila, flush=True)
+
+
+def motivo_excepcion(e: BaseException) -> str | None:
+    """``MAL excepcion <Tipo>: <primera linea>``; None si es una salida buena
+    (SystemExit con codigo 0 o None)."""
+    if isinstance(e, SystemExit):
+        if e.code in (None, 0):
+            return None
+        texto = e.code if isinstance(e.code, str) else f"codigo {e.code}"
+    else:
+        texto = str(e)
+    primera = (str(texto).strip().splitlines() or [""])[0][:160]
+    return f"MAL excepcion {type(e).__name__}: {primera}"
+
+
+def principal(main) -> None:
+    """Corre ``main`` de una herramienta con panel: si termina por una excepcion,
+    cada panel del proceso anota ``MAL excepcion <Tipo>: <primera linea>`` (el aviso
+    de testspane no queda igual al de una corrida buena) y la excepcion sigue."""
+    try:
+        main()
+    except BaseException as e:
+        motivo = motivo_excepcion(e)
+        if motivo is not None:
+            for p in _PANELES:
+                try:
+                    p.excepcion(motivo)
+                except Exception as otra:  # el panel no tapa la excepcion original
+                    print(f"panel: no pude anotar la excepcion: {otra}",
+                          file=sys.stderr)
+        raise
 
 
 def plano(texto: str) -> str:

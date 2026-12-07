@@ -1081,4 +1081,6 @@ def _main(a, panel, cuda: bool, nombre: str) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import panel_q4
+
+    panel_q4.principal(main)

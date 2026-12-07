@@ -790,4 +790,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import panel_q4
+
+    panel_q4.principal(main)
