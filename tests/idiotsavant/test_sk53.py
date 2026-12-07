@@ -467,7 +467,9 @@ def test_sk55_tiempos():
                  ("SK-55-solo-barrera", ("-DABL55=1",)),
                  ("SK-55-grilla-vacia", ("-DABL55=2",)),
                  ("SK-55-fase-A+barrera", ("-DABL55=3",)),
-                 ("SK-55-barrera+fase-B", ("-DABL55=4",)))
+                 ("SK-55-barrera+fase-B", ("-DABL55=4",)),
+                 ("SK-55-sin-nanosleep", ("-DSUENO55=0",)),
+                 ("SK-55-solo-barrera-sin-nanosleep", ("-DABL55=1", "-DSUENO55=0")))
     caminos = [("SK-40bbf+cuBLAS+SK-41bfm", hoy), ("SK-53+SK-54", dos)]
     errs = []
     for nombre, defs in variantes:
@@ -488,3 +490,29 @@ def test_sk55_tiempos():
         print(f"lectura_i8 filas 1 {nombre} frio {frio:.2f} us tibio {tibio:.2f} us")
     torch.cuda.synchronize()
     assert all(int(e.item()) == 0 for e in errs)
+
+
+def test_sk55_tope_marca_error():
+    """Con la meta de la barrera inalcanzable (-DMETA55=1) y un tope chico, el kernel
+    termina (no se cuelga) y marca el bit 0 de la palabra de error, en cada lanzamiento."""
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    d = _datos(1, 272, 5501)
+    pw = _convertir(d)
+    t = {k: _t(v) for k, v in d.items()}
+    dev = t["h"].device
+    k, ctr, err, _ = h8._sk55_placa(dev, ("-DMETA55=1", "-DTOPE55=1024"))
+    assert k is not None
+    sg_d, sg_u = h8.signos_placa(dev)
+    ho, xn = torch.empty_like(t["h"]), torch.empty_like(t["h"])
+    pp = torch.empty((1, HC, h8.COL_PASO), dtype=torch.float32, device=DEV)
+    ent = torch.empty((1, HS), dtype=torch.bfloat16, device=DEV)
+    zi = torch.empty((1, HC), dtype=torch.bfloat16, device=DEV)
+    for _ in range(3):
+        err.zero_()
+        k.lanzar((h8.BLOQUES_SK55, 1),
+                 [t["h"], ho, xn, t["y"], t["iny"], t["w"], pw["qd"], sg_d, pp, pw["sd"],
+                  pw["qu"], pw["su"], sg_u, ent, zi, ctr, err, 1, 260, EPS])
+        torch.cuda.synchronize()
+        assert int(err.item()) & 1
+    assert int(ctr.item()) == 3 * h8.BLOQUES_SK55

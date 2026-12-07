@@ -62,11 +62,21 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 #define NC 10
 #define COLP 272       // paso por stream de los parciales
 #define INV2048 0.02209708691207961f
-#define TOPE (1u << 22)
 
-// Medida (solo los tests): PREF55 = 0 pide los pesos de la fase B despues de la barrera;
-// ABL55 = 1 deja solo la barrera (sin trabajo), 2 ni la barrera, 3 fase A + barrera (sin B),
-// 4 barrera + fase B (sin A). El kernel servido va sin defines.
+// Medida y prueba (solo los tests; el kernel servido va sin defines): PREF55 = 0 pide los
+// pesos de la fase B despues de la barrera; ABL55 = 1 deja solo la barrera (sin trabajo), 2 ni
+// la barrera, 3 fase A + barrera (sin B), 4 barrera + fase B (sin A); SUENO55 = 0 espera sin
+// __nanosleep (lecturas volatiles seguidas, mismo tope); TOPE55 cambia el tope de vueltas y
+// META55 suma a la meta de la barrera (con META55 = 1 nunca se llega: fuerza el error).
+#ifndef TOPE55
+#define TOPE55 (1u << 22)
+#endif
+#ifndef SUENO55
+#define SUENO55 1
+#endif
+#ifndef META55
+#define META55 0
+#endif
 #ifndef PREF55
 #define PREF55 1
 #endif
@@ -247,14 +257,16 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     if (tid == 0) {
         __threadfence();
         const unsigned long long ticket = atomicAdd(ctr, 1ull);
-        const unsigned long long meta = (ticket / NB + 1) * NB;
+        const unsigned long long meta = (ticket / NB + 1) * NB + META55;
         unsigned vueltas = 0;
         while (*(volatile unsigned long long*)ctr < meta) {
-            if (++vueltas > TOPE) {
+            if (++vueltas > TOPE55) {
                 atomicOr(err, 1u);
                 break;
             }
+#if SUENO55
             __nanosleep(32);
+#endif
         }
         __threadfence();
     }
