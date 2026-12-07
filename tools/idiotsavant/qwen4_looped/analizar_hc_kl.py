@@ -26,7 +26,8 @@ DATOS = AQUI.parents[3] / "datos"
 
 def cargar(ruta, n=None):
     z = np.load(ruta)
-    d = {k: z[k] for k in ("top_ids", "lp_real", "kl")}
+    d = {k: z[k] for k in ("top_ids", "lp_real", "top_lp") if k in z.files}
+    d["kl"] = z["kl"] if "kl" in z.files else None
     if n:
         d = {k: v[:n] for k, v in d.items()}
     return d
@@ -65,9 +66,30 @@ def _pareado(d, m=None):
     return media(slice(0, n)), a, b, abs(a - b), ee
 
 
+def forma(d, ids, ref_ok):
+    """Como es la distribucion: entropia sobre el top-20 con el resto de la masa
+    como un cubo (cota inferior de la entera), probabilidad media del top-1 y del
+    token real, y la NLL partida segun si el top-1 de la referencia acierta."""
+    lp = d["top_lp"].astype(np.float64)
+    p = np.exp(lp)
+    resto = np.clip(1 - p.sum(-1), 1e-12, 1)
+    h = -(p * lp).sum(-1) - resto * np.log(resto)
+    nll = -d["lp_real"].astype(np.float64)
+    return {
+        "entropia_top20": float(h.mean()),
+        "p_top1": float(p[..., 0].mean()),
+        "p_real": float(np.exp(-nll).mean()),
+        "top1_real": float((d["top_ids"][..., 0] == ids[:, 1:]).mean()),
+        "nll_ref_acierta": float(nll[ref_ok].mean()),
+        "nll_ref_falla": float(nll[~ref_ok].mean()),
+        "nll": float(nll.mean()),
+    }
+
+
 def extra(base, brazo, ids, corte=0.025):
     """Pareado sobre las mismas posiciones: KL extra (todas y sin el `corte` de
-    posiciones con mas KL en cualquiera de los dos), NLL extra y cambios del top-1 contra el token
+    posiciones con mas KL en cualquiera de los dos), NLL extra y cambios del
+    top-1 contra el token
     real."""
     kb = base["kl"].astype(np.float64)
     dk = brazo["kl"].astype(np.float64) - kb
@@ -117,6 +139,18 @@ def main() -> None:
               f"{r['p90']:.4f}\t{r['p99']:.3f}\t{r['pos_50']:.4f}\t"
               f"{r['pos_80']:.4f}\t{r['top1_ref']:.4f}\t{r['nll']:.5f}\t"
               f"{r['top1_real']:.4f}")
+    ref = cargar(a.ref, n)
+    m0 = ref["top_ids"].shape[0]
+    real = ids[:m0, : ref_top1.shape[1] + 1]
+    ref_ok = ref["top_ids"][..., 0] == real[:, 1:]
+    print("\nforma\tentropia_top20\tp_top1\tp_real\ttop1_real\tNLL\t"
+          "NLL_ref_acierta\tNLL_ref_falla")
+    for nombre, d in [("referencia", ref)] + [(k, datos[k]) for k in vistos]:
+        m = d["top_ids"].shape[0]
+        f = forma(d, real[:m], ref_ok[:m])
+        print(f"{nombre}\t{f['entropia_top20']:.4f}\t{f['p_top1']:.4f}\t"
+              f"{f['p_real']:.4f}\t{f['top1_real']:.4f}\t{f['nll']:.4f}\t"
+              f"{f['nll_ref_acierta']:.4f}\t{f['nll_ref_falla']:.4f}")
     print("\npar\tmedida\tmedia\tmitad_a\tmitad_b\truido|a-b|\tee_ventanas")
     for par in a.pares:
         b, x = par.split(":")
