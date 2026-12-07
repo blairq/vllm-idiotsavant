@@ -293,3 +293,18 @@ def test_ranuras_por_stream():
     assert h8.ranura_sk55(clave, 0xE, True, n=3) is None
     assert h8.ranura_sk55(clave, 0xB, False, n=3) == 1
     assert h8._ranuras[clave] == {0xA: 0, 0xB: 1, 0xC: 2}
+
+
+def test_sk80_no_cae_a_otra_receta(monkeypatch, caplog):
+    """Con DBO SK-80 es error (no SK-53 + SK-54); el aviso del tope se ve en el registro
+    una vez por placa y en cero no dice nada."""
+    monkeypatch.setattr(h8, "_sin_sk55", [True])
+    h = torch.zeros((1, HC * HS), dtype=torch.bfloat16)
+    with pytest.raises(h8.ErrorHcA8):
+        h8.lectura_cuda80(h, None, None, h[0], None, None, None, None, EPS)
+    monkeypatch.setattr(h8, "_avisado", set())
+    aviso = torch.zeros(1, dtype=torch.int32)
+    assert not h8.mirar_aviso(7, aviso)
+    aviso[0] = 1
+    assert h8.mirar_aviso(7, aviso) and h8.mirar_aviso(7, aviso)
+    assert h8._avisado == {7}

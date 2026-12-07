@@ -8,8 +8,8 @@ Que garantiza
   ``tools/idiotsavant/qwen4_looped/sk80_emu.py``, con y sin escritura pendiente, con
   down/inject de 272 filas (C = 260) y con el mezclador final (256), y sin error.
 * ``rep`` (el repeat de la primera lectura, adentro) da bit a bit lo de h repetida.
-* Con la barrera inalcanzable (-DMETA80=1) no se cuelga: marca el error y da lo mismo
-  por el camino sin barrera.
+* Con la barrera inalcanzable (-DMETA80=1) no se cuelga: marca el error, avisa por la
+  palabra fijada del host y da lo mismo por el camino sin barrera.
 * ptxas no derrama y los 128 bloques entran a la vez.
 * ``test_sk80_tiempos``: us por lectura en frio y en tibio de SK-80 contra SK-55 y
   SK-53 + SK-54. Imprime ``lectura_i8 filas 1 KERNEL frio X us tibio Y us``.
@@ -55,8 +55,7 @@ def _correr(d, pendiente, defs=(), rep=False):
     pw = base._convertir(d)
     t = {k: base._t(v) for k, v in d.items()}
     h = t["h"][:, :HS].contiguous() if rep else t["h"]
-    k, _, err, _ = h8._sk80_placa(t["h"].device, defs)
-    assert k is not None, "SK-80 no entra en la placa"
+    k, _, err, _, _ = h8._sk80_placa(t["h"].device, defs)
     err.zero_()
     sal = h8.lectura_cuda80(
         h, t["y"] if pendiente else None, t["iny"] if pendiente else None,
@@ -103,12 +102,20 @@ def test_sk80_rep():
     _comparar(sal, d, pw, 272)
 
 
-def test_sk80_tope_marca_error():
+def test_sk80_tope_marca_error_y_avisa():
+    """Meta inalcanzable: marca el error, pone el aviso del host en 1 (lo ve
+    mirar_aviso sin sincronizar) y da lo mismo por el camino sin barrera."""
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
     defs = ("-DMETA80=1", "-DTOPE80_NS=20000ull")
     d = _datos(272, 8002, True)
     sal, err, pw = _correr(d, True, defs=defs)
     assert err & 1
     _comparar(sal, d, pw, 272)
+    dev = torch.device(DEV, torch.cuda.current_device())
+    aviso = h8._sk80_placa(dev, defs)[4]
+    assert int(aviso[0]) == 1 and h8.mirar_aviso("prueba", aviso)
+    aviso.zero_()
 
 
 def test_sk80_recursos_y_coresidencia():
@@ -118,9 +125,9 @@ def test_sk80_recursos_y_coresidencia():
     r = Kernel("sk80_hc_lectura_a8.cu", "sk80_hc_lectura_a8", warps=8).recursos()
     assert r["derrame_st"] == 0 and r["derrame_ld"] == 0 and r["stack"] == 0, r
     dev = torch.device(DEV, torch.cuda.current_device())
-    k, _, _, lugares = h8._sk80_placa(dev)
+    _, _, _, lugares, _ = h8._sk80_placa(dev)
     print(f"\nsk80: {r}; {lugares} lugares para {h8.BLOQUES_SK55} bloques")
-    assert k is not None and lugares >= h8.BLOQUES_SK55
+    assert lugares >= h8.BLOQUES_SK55
 
 
 def test_sk80_tiempos():
@@ -147,7 +154,7 @@ def test_sk80_tiempos():
     pp = torch.empty((1, HC, h8.COL_PASO), dtype=torch.float32, device=DEV)
     p80 = torch.empty(HC * h8.COL_PASO + HC, dtype=torch.int32, device=DEV)
     k55, c55, e55, _ = h8._sk55_placa(dev)
-    k80, c80, e80, _ = h8._sk80_placa(dev)
+    k80, c80, e80, _, a80 = h8._sk80_placa(dev)
 
     def dos(p):
         h8.lectura_cuda(h, y, iny, p["w"], p["qd"], p["sd"], p["qu"], p["su"], EPS)
@@ -160,7 +167,7 @@ def test_sk80_tiempos():
     def sk80(p):
         k80.lanzar((h8.BLOQUES_SK55, 1),
                    [h, ho, xn, y, iny, p["w"], p["qd"], sg_d, p80, p["sd"], p["qu"],
-                    p["su"], sg_u, ent, zi, c80, e80, 1, 260, EPS, 0])
+                    p["su"], sg_u, ent, zi, c80, e80, a80, 1, 260, EPS, 0])
 
     print()
     for nombre, f in (("SK-53+SK-54", dos), ("SK-55", sk55), ("SK-80", sk80)):

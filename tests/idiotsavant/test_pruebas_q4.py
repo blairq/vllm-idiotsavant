@@ -680,3 +680,17 @@ def test_hc_a8_prende_hc_int8_y_hc_sk():
     assert llaves_q4.configuracion(a) == "base+hc_sk+hc_int8+hc_a8"
     a = ap.parse_args(["base", "--hc-int8"])
     assert llaves_q4.configuracion(a) == "base+hc_sk+hc_int8"
+
+
+@pytest.mark.parametrize("texto,ok", [
+    ("todo bien\n", True),
+    ("W hc_int8_q4: la barrera de SK-80 llego al tope en la placa 1; desde ahora\n", False),
+    ("W hc_int8_q4: la barrera de SK-55 llego al tope en la placa cuda:0; desde\n", False),
+])
+def test_revisar_barreras(tmp_path, texto, ok):
+    log = tmp_path / "s.log"
+    log.write_text(texto)
+    panel = PanelFalso()
+    assert pq.revisar_barreras(log, panel) is ok
+    assert panel.filas[0].startswith(f"barreras     {'ok ' if ok else 'MAL'}")
+    assert len(panel.filas[0]) <= 140

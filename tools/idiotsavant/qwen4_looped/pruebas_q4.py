@@ -1436,6 +1436,23 @@ def revisar_lm_head(log: pathlib.Path, panel: Panel, bf16: bool) -> bool:
     return ok
 
 
+def revisar_barreras(log: pathlib.Path, panel) -> bool:
+    """Fila ``barreras``, en toda corrida con servidor propio, despues de medir: MAL si
+    algun kernel de grilla persistente (SK-55, SK-80) llego al tope de su barrera (sigue
+    por su camino sin barrera: misma cuenta, mas lento; la medida de velocidad no vale).
+    SK-80 lo avisa tambien desde los grafos (palabra fijada del host)."""
+    import re
+
+    vistos = sorted(set(re.findall(r"la barrera de (SK-\d+) llego al tope en la placa (\S+)",
+                                   log.read_text(errors="replace"))))
+    ok = not vistos
+    panel.anotar(f"barreras     {'ok ' if ok else 'MAL'} "
+                 + ("ningun tope de barrera de grilla" if ok else
+                    "tope en " + ", ".join(f"{k} placa {p.rstrip(';')}" for k, p in vistos)
+                    + ": la velocidad medida no vale"))
+    return ok
+
+
 def revisar_marlin_s16(log: pathlib.Path, panel: Panel) -> bool:
     """Fila ``marlin_s16``: si la extension de PN130 cargo en cada rango (``[Q4
     marlin_s16] cargada si/no`` que escribe el Qwen4 despues de cargar) y cuantas
@@ -1579,6 +1596,8 @@ def main() -> None:
             largos_nuevos(s, a, fila, tk)
             if not a.ya_arriba:
                 revisar_jit(log, panel, a.jit_detalle)
+        if not a.ya_arriba and not revisar_barreras(log, panel):
+            raise SystemExit(f"una barrera de grilla llego al tope: ver {log}")
     except BaseException as e:
         falla = e
         raise

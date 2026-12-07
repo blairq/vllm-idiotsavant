@@ -291,7 +291,9 @@ __device__ __noinline__ void todo_a(
 // Una fila. h [8192] (o [2048] con rep), ho, xn [8192]; y [2048] e iny [4] (o la fila de ceros con
 // pendiente = 0); w [8192]; qd int8 [>= C, 8192]; sg_d int8 [8192]; p: int32 [4 * 272] y fp32 [4]
 // a continuacion (trabajo); sd fp32 [>= C]; qu int8 [8192, 256]; su fp32 [8192]; sg_u int8 [256];
-// ent [2048]; zi [4] (si C > 256); ctr: contador de 64 bits (nunca se reinicia); err: bit 0 tope.
+// ent [2048]; zi [4] (si C > 256); ctr: contador de 64 bits (nunca se reinicia); err: bit 0 tope;
+// aviso: palabra en memoria fijada del host (UVA) que el bloque que llega al tope pone en 1, para
+// que el proceso lo vea sin sincronizar tambien dentro de los grafos.
 extern "C" __global__ void __launch_bounds__(256, 2)
 sk80_hc_lectura_a8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ ho,
                    __nv_bfloat16* __restrict__ xn, const __nv_bfloat16* __restrict__ y,
@@ -301,6 +303,7 @@ sk80_hc_lectura_a8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
                    const int8_t* __restrict__ qu, const float* __restrict__ su,
                    const int8_t* __restrict__ sg_u, __nv_bfloat16* __restrict__ ent,
                    __nv_bfloat16* __restrict__ zi, unsigned long long* ctr, unsigned* err,
+                   unsigned* aviso,
                    int pendiente, int C, float eps, int rep)
 {
     __shared__ float sm[8];
@@ -337,6 +340,7 @@ sk80_hc_lectura_a8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
             while (*(volatile unsigned long long*)ctr < meta) {
                 if (reloj_ns() - t0 > TOPE80_NS) {
                     atomicOr(err, 1u);
+                    *(volatile unsigned*)aviso = 1u;
                     sc = 1u;
                     break;
                 }

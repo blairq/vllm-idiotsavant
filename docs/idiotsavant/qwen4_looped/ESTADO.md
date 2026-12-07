@@ -309,6 +309,15 @@ cada bloque cuantiza su stream sin esperar a los otros.
   primera lectura adentro (probado en la emulación; no está enchufado en el modelo).
 - Apagada no cambia nada: el despacho mira una bandera que fija `al_cargar`. Más de una
   fila sigue por el camino bf16.
+- Nada cae a otra receta. Si SK-80 no entra en la placa, o con DBO, o sin ranuras, es
+  `ErrorHcA8` al cargar o al lanzar. El tope de la barrera no es imposible por
+  construcción: con otros kernels en la placa los 128 bloques pueden no estar todos a la
+  vez. Si pasa, SK-80 sigue por su camino sin barrera (la misma cuenta, más lento) y
+  escribe una palabra en memoria fijada del host. La escribe también dentro de los
+  grafos; un hilo la mira y lo avisa en el registro. La fila `barreras` de
+  `pruebas_q4.py` da MAL en cualquier corrida con un tope de SK-55 o SK-80, y la corrida
+  corta. Para hacerlo imposible por construcción haría falta el lanzamiento cooperativo
+  (`cuLaunchCooperativeKernel`); no está probado dentro de los grafos.
 - Especificación bit a bit: `tools/idiotsavant/qwen4_looped/sk80_emu.py`. Contra la
   receta del estudio da el mismo error contra fp32 (pruebas de CPU).
 - SK-53/54/55 tienen ahora su contrato PTX-FP/SASS-FP declarado en el comentario. El PTX
