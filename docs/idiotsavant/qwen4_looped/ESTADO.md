@@ -828,6 +828,185 @@ grupo con s_g/S < 1/16 en 1.048.576. Escritos el conversor (`convertir_ple_q4.py
 la carga detrás de `VLLM_Q4_PLE_INT4` (`vllm/idiotsavant/ple_int4g32m.py`, búsqueda
 de referencia en torch); la tabla real sin convertir (comando en COMO_PROBAR).
 
+### QSA del prefill: sk57 y sk58 (2026-12-07, rama `claude/qwen4-qsa-prefill`, sin placa)
+
+Llave `--qsa-prefill-sk` (`VLLM_Q4_QSA_PREFILL_SK`, apagada; pide `--kv-int8`). En el
+perfil `kv_int8+a8`, sk46 en el prefill son ~3,7 ms por capa QSA y por trozo de 2048
+(15,5 % del prefill en el trozo 0, 28,1 % a 30k): un bloque de 4 warps por SM y una
+cadena de cargas dependientes por tile; ~100 µs por token aislado, en L2 o fuera.
+
+- sk57_qsa_causal: filas con pos ≤ 2050 (el indexador elige ahí todo lo anterior: top-k
+  trivial con ≤ 512 grupos). 4 tokens por bloque (16 warps, 128 registros sin
+  derrames, 79.968 B de shared, un bloque por SM), cada tile de la KV 0..maxpos cargado
+  una vez para los 4. Sin filas pasado 2050, el indexador no elige (se saltean
+  puntajes, top-k y expansión).
+- sk58_qsa_prefill: sk46 P = 1 con las direcciones de los 2051 índices resueltas en
+  shared antes del primer tile, tiles de 32, cuatro etapas de K en la pasada A, corta
+  en el último tile con una key válida; 148 registros sin derrames, 46.496 B, dos
+  bloques por SM. No se evitó releer K en la pasada B (no entra en shared).
+- Contrato sin punto flotante (PTX y SASS 0), emulación `sk57_emu.py`, pruebas de CPU
+  pasadas. Falta todo lo de la placa: pruebas de kernel (`test_sk57_sk58_gpu.py`),
+  tiempos (`sk45_tiempo.py`, filas de T = 2048) y, después del merge, pp y KL con la
+  llave.
+
+**Medido en la placa (07-12, `sk45_tiempo.py`, commit eaa1e0e403, 70 filas ok; T = 2048
+sobre una KV de 4096, aislado en un grafo).** Lista causal: sk46 2.637 µs, sk57 835 µs
+(3,2×). Lista elegida: sk46 3.698, sk58 3.211 (−13 %), sk57 + sk58 3.371. Verificación
+T = 8: sk46 26,9, sk58 100,4 (queda sk46).
+
+- Corte fijado (07-12, `sk45_tiempo.py --fondo` desde `wt/qsa-prefill`, commit
+  5e62d8c0a8, árbol limpio, fila `vllm` de la rama, 79 filas sin MAL; copia en
+  `datos/t/kernels/sk57/sk45_tiempo_5e62d8c0a8.{log,json}`). T = 2048 en frío:
+
+  | tramo (filas causales) | sk46 | sk57 + sk58 | sk58 sola | sk57 sola |
+  | --- | --- | --- | --- | --- |
+  | causal, pos 0..2047 (2.048) | 2.685 | | | 848 |
+  | mixto, pos 1024..3071 (1.027) | 3.483 | **2.370** | 2.865 | |
+  | elegido, pos 2048..4095 (3) | 3.761 | 3.394 | **3.255** | |
+
+  sk57 + sk58 contra sk58 sola: −139 µs con 3 causales, +495 µs con 1.027. Cruce lineal
+  entre los dos: 3 + 139 · 1.024 / 634 ≈ 228 filas: `VLLM_Q4_QSA_PREFILL_CORTE` = 228
+  (antes 164 sin medir). Con dos puntos el cruce tiene margen: entre 164 y 256 la
+  diferencia es ≤ ~40 µs por capa y por trozo. Con trozos de 2.048 alineados (un pedido,
+  sin caché de prefijos) solo aparecen los casos 2.048 (trozo 0: sk57 sola, sin lista)
+  y 3 (trozo 1: sk58 sola): el corte decide de verdad solo con comienzos no alineados
+  (caché de prefijos, otro `max_num_batched_tokens`). "sk57 + sk58 siempre que haya
+  causales" pierde 139 µs por capa QSA en el trozo 1 de todo prompt largo: no.
+- Qué tiene que hacer el interruptor: filas causales → sk57; trozo de lista elegida →
+  sk58 solo. En el trozo "elegida" (pos 2048..4095) solo 3 filas son causales: sk57 se
+  lanza igual (un bloque lento con listas de ~2050 y 509 que salen) y va en serie antes
+  de sk58, +160 µs. Hoy `atender_prefill` lanza sk57 siempre que haya filas causales.
+  Cambio propuesto, sin escribir: sk57 solo si el trozo tiene al menos ~164 filas
+  causales (una ola de sk58: 82 SMs × 2 bloques; *estimado*, el corte no está medido) y
+  si no, sk58 con todas (`causal_max = -1`; mismos bits). El trozo mixto con muchas
+  causales (p. ej. pos 1024..3071) no está medido.
+- Por qué la elegida gana solo 13 %: sk58 sacó la cadena de direcciones, pero cada fila
+  sigue leyendo sus 2.051 claves y valores (~1 MB en int8, más K otra vez en la pasada
+  B: ~1,5 MB por fila, ~3,1 GB por trozo). En 3,21 ms son ~1 TB/s, casi todo de la L2
+  (la KV de 4.096 tokens, ~2,1 MB, entra en los 6 MB). Con 164 filas a la vez cada fila
+  tarda ~257 µs (12,5 olas) contra ~100 µs aislada: ya no es la latencia de la cadena
+  sino el tráfico por fila compartiendo la L2. sk57 gana porque lee cada tile una vez
+  para 4 filas y su lista media es la mitad.
+- Diseño que la bajaría de verdad (sin escribir): compartir la lectura entre filas
+  vecinas como sk57, pero con listas elegidas. Por bloque de 16 filas seguidas, la unión
+  U de sus grupos de 4 elegidos (cada una elige 512); se recorre U una vez con una
+  máscara de bits (fila, grupo) y las filas que no eligieron un grupo suman 0. La cuenta
+  es entera (contrato sin punto flotante): una entrada enmascarada no cambia la suma, así
+  que puede dar los bits de sk46. El tráfico baja en 16 · 512 / U. Antes de escribirlo
+  hay que medir U con selecciones reales del indexador (volcar el top-k de un prefill
+  largo, CPU): si U ≈ 1.000 para 16 filas, ~8× menos tráfico; si las selecciones de
+  filas vecinas casi no se pisan (U cerca de 8.192), no sirve. Sin esa medida lo dejamos
+  en sk58.
+- U con lo que hay en disco (07-12): no sale. `datos/t/capas/base32` son 2 ventanas de
+  2.048 tokens (toda fila es causal: el indexador elige todo, no hay selección que
+  medir); `datos/sim/*` guardan solo la última capa y `calib.eval` (16 × 4.096) no tiene
+  entradas de capa guardadas; reproducir la selección pide correr las capas hasta la
+  QSA (el simulador lo hace en la placa). Volcado que haría falta, en una corrida ya
+  planeada del simulador (`simular_w4a8.py`, `calib.eval` 16 × 4.096): en el gancho
+  `_indexer`, por capa QSA, la salida del indexador de referencia (tokens elegidos
+  [V, 4096, 2051], -1 = ninguno) de las filas 2.051..4.095 pasada por
+  `union_qsa.marcas_grupos` y `np.packbits`: [16, 2.045, 1.024 grupos / 8] = 4,2 MB por
+  capa, ~42 MB las 10 capas, en `DIR/sel_cCC.npy` con `DIR/sel.json` ({"G": 1024,
+  "desde": 2051}). Después `union_qsa.py DIR` da U por bloque de 8, 16 y 32 filas y el
+  factor de tráfico (sin placa; la herramienta y sus pruebas CPU ya están).
+- La cuenta para decidir con U: hoy el trozo elegido lee ~3,1 GB (1,5 MB por fila); con
+  la unión, 3,1 GB / factor. Si el tiempo sigue al tráfico, 3.211 µs / factor, con un
+  piso de cuenta (16 filas × U grupos × 4 tokens × 8 cabezas × 256 en int8, como sk57)
+  que con factor ≥ 4 ya no es el tráfico. Vale escribir el kernel si el factor con 16
+  filas da ≥ 3 (≥ 2 ms menos por capa QSA y por trozo de 2.048); con factor < 2, no.
+
+### Verificación de DFlash2 con 2 a 8 filas, lista y árbol (2026-12-07, misma rama, sin placa)
+
+**QSA con filas rechazadas (lista).** Sin error. Las escrituras de las filas rechazadas
+en la KV int8 (sk47 escribe todas), en el anillo de claves crudas y en la caché
+comprimida del indexador quedan fuera de lo visible (`visible = min((pos+1)//4,
+seq//4)`, la aceptación es un prefijo) y el paso siguiente las reescribe. El anillo
+necesita C ≥ T + 2 (el primer grupo del trozo puede empezar T + 1 posiciones atrás);
+`qsa_ring_capacity(4, S, block)` da ≥ S + 4, o sea T + 3 con S = T - 1 borradores.
+Prueba CPU con las emulaciones: `tests/idiotsavant/test_qsa_verificacion_cpu.py`
+(`verif_qsa_emu.py`, pasos de 8 filas aceptando 0, 1, k y todas contra los pasos de una
+fila: mismos bits en salida, listas, KV, comprimida y grupo abierto; control negativo
+con C = 8 falla).
+
+**Kernel de la QSA para T = 2..8.** Queda sk46 partido. Cuenta con los tiempos de
+`datos/t/sk45/tiempo.json` (aislados): sk46 T = 1 P = 33 12,85 µs, T = 9 P = 9 26,78 µs;
+sk58 es un bloque por fila sin partir la lista: ~100 µs por fila aunque haya 8 (latencia
+de la cadena de 2051 cargas, la de sk46 P = 1 = 100,7 µs), sirve recién cuando T·P
+pasaría los 82 SMs (prefill). En el perfil `dflash+...+tap_entrada` la QSA de un paso de
+verificación es 474,8 µs = 10 capas × ~47,5 µs: sk46 2 lanzamientos × 10,7 µs (piezas
++ epílogo), indexador mqa 5,9 + topk 1,9 + expand 1,5, pre_indexer 6,2, sk47 5,0, resto
+~6 (rmsnorm/rope/gate, memset, sigmoid). Lo que se puede ganar es de lanzamientos, no de
+cuenta: variante sk46 en un solo lanzamiento cooperativo (T·P ≤ 82 bloques residentes,
+barrera de grilla en lugar del epílogo aparte): *estimado* ~21 → ~15 µs por capa, sin
+medir. Las filas de tiempos para la placa: `sk45_tiempo.py` mide sk46 con T = 1, 2, 4, 8
+(con sus P de `elegir_piezas`) y sk58 con T = 1, 2, 4, 8 (antes, los bits de sk45_emu).
+
+**sk59 en la placa (07-12, `test_sk59_gpu.py -s`, un pedido, D = 8192, grafo, tibio):**
+T = 1 4,05 µs contra 30,26 del torch de decode (7,5×); T = 2 4,57 contra 88,23 (19,3×);
+T = 4 5,30 contra 76,55; T = 8 5,61 contra 76,89 (13,7×). 9 pruebas ok; SK-90 18 ok bit
+a bit.
+
+**PLE: sk59_ple_conv** (`VLLM_Q4_PLE_CONV_SK`, `--ple-conv-sk`, apagada). Ver la
+cabecera del kernel y COMO_PROBAR. Un lanzamiento en vez de los de torch en decode y
+verificación; el prefill sigue por torch. Ya lleva `padre` y `ventana` para el árbol.
+
+**SK-90: la búsqueda de la tabla PLE en int4g32** (`VLLM_Q4_PLE_I4`, apagada, sin
+conectar). Copia de SK-51 que lee la fila de 72 B de DECISIONES fila 32 y entrega int8
+= (v·m_g + 8) >> 4 y S' por cabeza y token; 40 registros, sin derrames, PTX-FP y SASS-FP
+0. Formato por cabeza como argumento (2 bits; solo 0 = int4g32m tiene kernel). Los
+n-gramas por `padre` (árbol) ya están. Falta: la tabla int4g32 cargada (conversor y
+receta, otro trabajo), la proyección int8 con escala por cabeza (variante de SK-56,
+`wt/cublas`) y conectar las dos en `Qwen4ExpNGramEmbedding.forward`.
+
+**Árbol (segunda etapa), lo que falta.** Interfaz común: por pedido, las filas en orden
+topológico y `padre[fila]` (-1 = la raíz, que cuelga del último aceptado; lista = la
+fila anterior). Posición de cada fila = base + profundidad; slot de KV = base + índice
+de la fila (como `arbol_*` del 27B).
+
+- PLE (hecho en kernel y emulación, probado en CPU): las tomas de la conv siguen el
+  camino por `padre`; después de aceptar, `ventana[9]` son las columnas del camino
+  aceptado (`sk59_emu.ventana_siguiente`). Falta que el host arme `padre` y `ventana` y
+  la búsqueda de n-gramas por camino (SK-51 hoy toma t-1 y t-2 del lote: en árbol tiene
+  que tomar padre y abuelo, un `padre` más en sk51; sin escribir).
+- QSA atención (sk46/sk58): la lista de cada fila ya es explícita; con árbol tiene que
+  tener los slots de sus ancestros entre las filas del paso y no los de sus hermanos.
+  sk46 y sk58 no cambian; cambia quién arma la lista (expand). sk57 (causal) no sirve
+  para filas de árbol.
+- Indexador: puntajes y top-k por grupos de 4 ya cerrados (no cambian). Los grupos que
+  se cierran dentro del paso dependen del camino: hace falta una clave comprimida por
+  nodo que cierra grupo (temporal, no en la caché), máscara por ancestros en la
+  expansión y en el pre-indexador (los miembros del grupo son los ancestros, no las
+  posiciones anteriores del lote). Después de aceptar: compactar KV int8 (516 B por
+  token), anillo y comprimida al camino aceptado (como `arbol_runner._compactar`).
+- Sin escribir ni emular: la máscara del indexador y la compactación. Es la parte grande
+  de la etapa 2.
+
+**Prueba de exactitud de la verificación** (escrita: `verif_exacta_q4.py`, volcado `VLLM_Q4_VERIF_VOLCAR`, prueba CPU de punta a punta con el modelo chico; sin correr en la placa; lo que sigue es el diseño). Qué se compara: cada
+fila verificada contra el paso de una fila de su camino.
+
+1. Captura (arranque A, `dflash`): con `VLLM_Q4_VERIF_VOLCAR=DIR` el runner guarda por
+   paso de verificación, por pedido, los tokens de las filas, `padre` (lista: i - 1), la
+   posición de cada fila y el top-20 de logprobs del objetivo de cada fila (antes del
+   rejection sampler, todas las filas, también las rechazadas). Un `.npz` por ventana.
+   Tope: las primeras 64 verificaciones por ventana.
+2. Referencia (arranque B, mismo modo sin dflash): por cada fila, el camino es el prompt
+   + lo aceptado hasta ese paso + los tokens de los ancestros de la fila; se pide con
+   `--kl-decode` (trace replay, pasos de una fila) y se toma el top-20 de la última
+   posición. Las filas de un mismo paso que comparten camino comparten pedido (en lista,
+   un pedido por paso con los T tokens forzados da las T filas).
+3. Comparación: KL(ref ‖ verif) por fila sobre el top-20 (como `--kl`), top-1 igual.
+   Tolerancia propuesta (sin medir el ruido: T filas y una fila usan distinto P en sk46
+   y otro orden de suma): media de KL ≤ 1e-3, top-1 igual en ≥ 99,5 % de las filas y
+   ninguna fila con KL > 0,05; MAL si no. Filas del panel `verif ventana N` (filas,
+   KL media/máx, top-1) y `verif resumen`, separadas aceptadas / rechazadas.
+4. En `pruebas_q4.py`: `--verif-exacta` (pide modo `dflash`), corre A con la captura y
+   después B con `--kl-decode` sobre los caminos capturados, en dos arranques avisados.
+   Árbol: lo mismo con `padre` de verdad; el paso 2 ya va por camino.
+
+Sin verificar: que el trace replay del runner V2 acepte prompts arbitrarios por fila (lo
+usa `--kl-decode` con una sola secuencia por ventana) y dónde exactamente tomar los
+logits de todas las filas antes del rejection sampler.
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.

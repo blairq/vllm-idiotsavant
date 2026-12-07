@@ -215,6 +215,9 @@ def test_el_fork_carga_int4g32m_y_da_lo_de_la_simulacion(fuente, convertido,
     with pytest.MonkeyPatch.context() as mp:
         hf.sustituir(mp)
         mp.setenv("VLLM_Q4_PLE_INT4", "1")
+        # En CPU, la busqueda de referencia en torch es el oraculo de SK-90.
+        from vllm.idiotsavant import ple_i4_q4
+        mp.setattr(ple_i4_q4, "ORACULO", True)
         fork, vc = _armar(mp, destino, ple_formato="int4g32m")
         emb = fork.model.layers[1].ple.ple_embedding.ngram_embedding
         assert emb.weight.dtype == torch.uint8
@@ -234,7 +237,8 @@ def test_el_fork_carga_int4g32m_y_da_lo_de_la_simulacion(fuente, convertido,
     ("int4g32m", {}, "VLLM_Q4_PLE_INT4=0"),
     ("", {"VLLM_Q4_PLE_INT4": "1"}, "ple_formato=''"),
     ("int4g32", {"VLLM_Q4_PLE_INT4": "1"}, "ple_formato='int4g32'"),
-    ("int4g32m", {"VLLM_Q4_PLE_INT4": "1", "VLLM_Q4_PLE_SK": "1"}, "SK-51"),
+    ("int4g32m", {"VLLM_Q4_PLE_INT4": "1"}, "SK-90 no sirve"),
+    ("int4g32m", {"VLLM_Q4_PLE_INT4": "1", "VLLM_Q4_PLE_SK": "1"}, "SK-90 no sirve"),
 ])
 def test_la_llave_y_el_checkpoint_van_juntos(formato, llaves, error):
     with pytest.MonkeyPatch.context() as mp:
@@ -243,3 +247,34 @@ def test_la_llave_y_el_checkpoint_van_juntos(formato, llaves, error):
             mp.setenv(k, v)
         with pytest.raises(ValueError, match=error):
             hf.armar_fork(**({"ple_formato": formato} if formato else {}))
+
+
+def test_fila_de_la_llave_pide_la_tabla_y_sk90_en_los_dos_rangos(tmp_path):
+    """revisar_ple_int4 (pruebas_q4): ok con la tabla de 72 B y la busqueda por SK-90
+    en los dos rangos; MAL y corta si un rango no la busca por SK-90."""
+    import pruebas_q4
+
+    filas = []
+    for r, (a, b) in pruebas_q4.FILAS_PLE.items():
+        filas.append(f"(Worker_TP{r} pid=1) INFO [ple_int4g32m.py:170] [PLE int4g32m] "
+                     f"tabla de este rango: {b - a + 8} filas de 72 B (RAM fijada)")
+        filas.append(f"(Worker_TP{r} pid=1) INFO [ple_layer.py:410] [SK-90] PLE "
+                     f"model.layers.1.ple por sk90: filas {a}-{b} de este rango")
+
+    class Panel:
+        def __init__(self):
+            self.filas = []
+
+        def anotar(self, x):
+            self.filas.append(x)
+
+    log = tmp_path / "s.log"
+    log.write_text("\n".join(filas))
+    p = Panel()
+    pruebas_q4.revisar_ple_int4(log, p)
+    assert p.filas[0].startswith("llave PLE4   ok ")
+    log.write_text("\n".join(filas[:-1]))
+    p = Panel()
+    with pytest.raises(SystemExit):
+        pruebas_q4.revisar_ple_int4(log, p)
+    assert "MAL" in p.filas[0]

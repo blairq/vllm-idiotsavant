@@ -131,7 +131,7 @@ def test_revisar_vllm_servidor(tmp_path):
 
 # Herramientas que miden en la placa o levantan el modelo (DECISIONES fila 33).
 MIDEN = ("tiempos_q4.py", "sk45_tiempo.py", "perfil_q4.py", "pruebas_q4.py",
-         "capas_q4.py", "simular_w4a8.py")
+         "capas_q4.py", "simular_w4a8.py", "verif_exacta_q4.py")
 
 
 @pytest.mark.parametrize("nombre", MIDEN)

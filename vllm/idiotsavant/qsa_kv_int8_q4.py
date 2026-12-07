@@ -8,6 +8,11 @@ Formato y kernels en docs/idiotsavant/qwen4_looped/FORMATO_KV.md. Por capa QSA y
 - ``atender``: sk46_qsa_partes (sk45 partido en P piezas por token; mismos bits para
   cualquier P). Con pocos tokens, dos lanzamientos (maximos por pieza y pasada B con
   la union entera); desde ``sms // 2`` tokens, P = 1 y un solo lanzamiento.
+- ``atender_prefill`` (con ``VLLM_Q4_QSA_PREFILL_SK=1``, solo cuando sk46 iria con
+  P = 1): sk57_qsa_causal en las filas con pos <= 2050 (el indexador elige todo lo
+  anterior: 4 tokens por bloque, cada tile de KV una vez) y sk58_qsa_prefill (sk46 con
+  las direcciones resueltas al principio y dos bloques por SM) en las otras. Mismos bits
+  que ``atender``.
 
 Lo que se calcula una vez y no por paso:
 
@@ -47,6 +52,13 @@ NIDX = 2051
 TK, NT = 64, 33
 SHARED_LECTOR = 73744
 POS_MAX = 1 << 20
+CAUSAL_MAX = NIDX - 1
+"""Hasta esta posicion el indexador elige todo lo anterior (VLLM_Q4_QSA_PREFILL_SK)."""
+NTB_CAUSAL = 4
+SHARED_CAUSAL = 79968
+SHARED_PREFILL = 46496
+BS_MAX_PREFILL = 4096
+NB_MAX_PREFILL = 1 << 19
 MARGEN_EK = 1 + 2.0**-6
 """Holgura de la cota de ek por el redondeo bf16 de la k normalizada."""
 
@@ -63,6 +75,14 @@ def _kernel(nombre: str):
             if nombre == "escritor":
                 _kernels[nombre] = Kernel(
                     "sk47_qsa_escribir.cu", "sk47_qsa_escribir", warps=10
+                )
+            elif nombre == "causal":
+                _kernels[nombre] = Kernel(
+                    "sk57_qsa_causal.cu", "sk57_qsa_causal", warps=4 * NTB_CAUSAL
+                )
+            elif nombre == "prefill":
+                _kernels[nombre] = Kernel(
+                    "sk58_qsa_prefill.cu", "sk58_qsa_prefill", warps=4
                 )
             else:
                 _kernels[nombre] = Kernel(
@@ -270,6 +290,83 @@ def atender(t, kv_cache, idx, t2r, bt, out, esp, mbs):
     if p > 1:
         k.lanzar((t, p), [*args, 0], shared=SHARED_LECTOR)
     k.lanzar((t, p), [*args, 1], shared=SHARED_LECTOR)
+
+
+def usa_prefill(t: int, esp: dict) -> bool:
+    """Con VLLM_Q4_QSA_PREFILL_SK, el prefill (P = 1 en sk46) va por sk57 y sk58; el
+    decode y la verificacion corta (P > 1) siguen por sk46."""
+    return t > tokens_partidos(esp["sms"])
+
+
+def causales_al_menos(t: int, max_seq_len: int) -> int:
+    """Cota de abajo de las filas con pos <= CAUSAL_MAX en un trozo de ``t`` tokens
+    cuyas secuencias terminan a lo sumo en ``max_seq_len`` (exacta con un pedido: el
+    trozo son las posiciones max_seq_len - t .. max_seq_len - 1)."""
+    return max(0, min(t, CAUSAL_MAX + 1 - (max_seq_len - t)))
+
+
+def corte_causales() -> int:
+    """VLLM_Q4_QSA_PREFILL_CORTE: con menos filas causales que esto (y lista), sk58
+    atiende todas y sk57 no se lanza. 228 por defecto: el cruce lineal entre los dos
+    tramos medidos (3 causales: sk58 sola -139 us; 1.027: sk57 + sk58 -495 us)."""
+    import vllm.envs as envs
+
+    return envs.VLLM_Q4_QSA_PREFILL_CORTE
+
+
+def atender_prefill(t, kv_cache, idx, t2r, bt, pos, out, esp, mbs, lista=True,
+                    causales: int | None = None, corte: int | None = None):
+    """sk57 en las filas con pos <= CAUSAL_MAX y, con ``lista``, sk58 en las otras.
+
+    ``lista=False`` solo si ninguna fila pasa CAUSAL_MAX (``max_seq_len`` <= NIDX): el
+    indexador no eligio nada e ``idx`` no se lee. Con ``lista`` y ``causales`` (cota de
+    abajo, ``causales_al_menos``) menor que ``corte`` (``corte_causales``), sk58
+    atiende todas las filas con su lista (``causal_max`` = -1; la del indexador en una
+    fila causal es 0..pos) y las de pos < 0 quedan en cero como con sk57. Medido (T =
+    2048, frio): con 3 causales sk58 sola gana 139 us; con 1.027, sk57 + sk58 gana
+    495 us; el cruce lineal es ~228 (ESTADO). Mismos bits que
+    ``atender`` en los dos caminos.
+    """
+    if t == 0:
+        return
+    if lista and (idx.dtype != torch.int32 or idx.shape[1] != NIDX
+                  or idx.stride() != (NIDX, 1)):
+        raise ValueError("topk int32 [T, 2051]")
+    if t2r.dtype != torch.int32 or bt.dtype != torch.int32:
+        raise ValueError("token_to_req y block_table int32")
+    if pos.dtype != torch.int64 or pos.shape[0] < t or pos.stride(0) != 1:
+        raise ValueError("posiciones int64 [T] contiguas")
+    if bt.stride(1) != 1 or bt.stride(0) != bt.shape[1]:
+        raise ValueError("block_table con filas contiguas")
+    if out.dtype != torch.bfloat16 or not out[:t].is_contiguous():
+        raise ValueError("salida bf16 [T, 8, 256] contigua")
+    bs, blk, nb = bloque(kv_cache)
+    comunes = [bs, mbs, blk, bt.shape[1], bt.shape[0], nb]
+    corte = corte_causales() if corte is None else corte
+    solo58 = lista and causales is not None and causales < corte
+    if solo58:
+        if bs > BS_MAX_PREFILL or nb >= NB_MAX_PREFILL:
+            raise RuntimeError(f"sk58: BS {bs} o {nb} bloques fuera de su tabla")
+        _kernel("prefill").lanzar(
+            (t, 1),
+            [esp["q8"], esp["mqb"], kv_cache, idx, t2r, bt, pos, out, *comunes, -1],
+            shared=SHARED_PREFILL)
+        o = out[:t]
+        o.masked_fill_((pos[:t] < 0).view(-1, 1, 1), 0)
+        return
+    _kernel("causal").lanzar(
+        (-(-t // NTB_CAUSAL), 1),
+        [esp["q8"], esp["mqb"], kv_cache, pos, t2r, bt, out, t, *comunes],
+        shared=SHARED_CAUSAL)
+    if not lista:
+        return
+    if bs > BS_MAX_PREFILL or nb >= NB_MAX_PREFILL:
+        raise RuntimeError(f"sk58: BS {bs} o {nb} bloques fuera de su tabla")
+    _kernel("prefill").lanzar(
+        (t, 1),
+        [esp["q8"], esp["mqb"], kv_cache, idx, t2r, bt, pos, out, *comunes,
+         CAUSAL_MAX],
+        shared=SHARED_PREFILL)
 
 
 def _u64(x: int):

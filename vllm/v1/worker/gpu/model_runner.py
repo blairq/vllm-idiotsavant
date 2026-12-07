@@ -1411,6 +1411,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
+            if envs.VLLM_Q4_VERIF_VOLCAR:
+                raise NotImplementedError(
+                    "VLLM_Q4_VERIF_VOLCAR no va con enable_batch_sharded_sampling")
             # Shard the inputs along the batch dimension to sample in parallel
             # across TP ranks.
             input_batch, sorted_logits_indices, grammar_output, shard_metadata = (
@@ -1426,6 +1429,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model.compute_logits(sample_hidden_states)
+            if envs.VLLM_Q4_VERIF_VOLCAR:  # prueba de exactitud de la verificacion
+                from vllm.idiotsavant import verif_volcado_q4
+
+                verif_volcado_q4.volcar(logits, input_batch, envs.VLLM_Q4_VERIF_VOLCAR)
 
         if grammar_output is not None:
             # Apply grammar bitmask to the logits in-place.

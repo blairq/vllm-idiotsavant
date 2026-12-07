@@ -1415,18 +1415,22 @@ def revisar_ple_sk(log: pathlib.Path, panel: Panel) -> None:
 
 def revisar_ple_int4(log: pathlib.Path, panel: Panel) -> None:
     """Fila ``llave PLE4``: los dos rangos cargaron la tabla int4g32m (``[PLE
-    int4g32m] tabla de este rango: N filas de 72 B``) con las filas de ``FILAS_PLE``."""
+    int4g32m] tabla de este rango: N filas de 72 B``) con las filas de ``FILAS_PLE`` y
+    la buscan con SK-90 (``[SK-90] PLE ... por sk90``, DECISIONES fila 37)."""
     texto = log.read_text(errors="replace")
     vistas = {int(r): (int(n), int(b), donde) for r, n, b, donde in re.findall(
         r"Worker_TP(\d+).*?\[PLE int4g32m\] tabla de este rango: (\d+) filas de "
         r"(\d+) B \(([^)]*)\)", texto)}
     esperadas = {r: b - a for r, (a, b) in FILAS_PLE.items()}
-    ok = (set(vistas) == set(esperadas)
+    sk90 = {int(r) for r in re.findall(r"Worker_TP(\d+).*?\[SK-90\] PLE \S+ por sk90",
+                                        texto)}
+    ok = (set(vistas) == set(esperadas) and sk90 == set(esperadas)
           and all(vistas[r][0] >= esperadas[r] and vistas[r][1] == 72
                   for r in esperadas))
     panel.anotar(f"llave PLE4   {'ok ' if ok else 'MAL'} VLLM_Q4_PLE_INT4=1: por rango "
                  f"{[vistas.get(r) for r in sorted(esperadas)]}, filas propias "
-                 f"{[esperadas[r] for r in sorted(esperadas)]}")
+                 f"{[esperadas[r] for r in sorted(esperadas)]}, busqueda por SK-90 en "
+                 f"los rangos {sorted(sk90)}")
     if not ok:
         raise SystemExit(f"VLLM_Q4_PLE_INT4=1 no llego entero al modelo: ver {log}")
 

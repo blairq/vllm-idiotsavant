@@ -19,6 +19,11 @@ Cambia, contra la clase base:
 - ``_run_qsa``: el indexador igual; la escritura es sk47 (K, V y la q rotada en un
   lanzamiento) y la atencion sk46 (sk45 partido). La salida sale bf16 ya des-rotada: la
   compuerta y ``o_proj`` no cambian.
+- Con ``VLLM_Q4_QSA_PREFILL_SK=1`` (apagada por defecto), solo en el prefill (donde sk46
+  iria con P = 1): sk57 atiende las filas con pos <= 2050 con la lista causal entera y
+  sk58 las otras con la lista del indexador (``atender_prefill``); si ninguna fila pasa
+  2050 (``max_seq_len`` <= 2051) el indexador escribe sus caches pero no elige. En la
+  capa del MTP siempre elige (sus pasos siguientes reusan la seleccion). Mismos bits.
 
 El indexador y sus caches siguen en bf16.
 """
@@ -72,6 +77,10 @@ class Qwen4QSAKVInt8(Qwen4ExpQSAAttention):
         self._q4_max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._q4_ek: int | None = None
         self._q4_magias: tuple[int, int] | None = None
+        from vllm import envs
+
+        self._q4_prefill_sk = envs.VLLM_Q4_QSA_PREFILL_SK
+        self._q4_es_mtp = "mtp" in self.layer_name.split(".")
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
@@ -97,6 +106,18 @@ class Qwen4QSAKVInt8(Qwen4ExpQSAAttention):
             "(BS %d, BLK %d, %d bloques)",
             self.layer_name, rank, _q4.BYTES_TOKEN, bs, blk, nb,
         )
+        if self._q4_prefill_sk:
+            if bs > _q4.BS_MAX_PREFILL or nb >= _q4.NB_MAX_PREFILL:
+                raise NotImplementedError(
+                    f"VLLM_Q4_QSA_PREFILL_SK=1: sk58 pide BS <= {_q4.BS_MAX_PREFILL} y "
+                    f"menos de {_q4.NB_MAX_PREFILL} bloques; hay BS {bs}, {nb} bloques"
+                )
+            logger.info(
+                "[Q4 QSA prefill] %s rank %d: prefill por sk57 (causal, %d tokens por "
+                "bloque) y sk58 (lista)%s",
+                self.layer_name, rank, _q4.NTB_CAUSAL,
+                "; el MTP siempre elige" if self._q4_es_mtp else "",
+            )
 
     def _run_qsa(
         self,
@@ -124,15 +145,24 @@ class Qwen4QSAKVInt8(Qwen4ExpQSAAttention):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
+        esp = _q4.espacio(query.device, self._q4_max_tokens)
+        # Un paso del MTP que reusa la seleccion del paso 0 (skip_topk) no es causal:
+        # sigue por sk46 aunque sea largo.
+        prefill = (self._q4_prefill_sk and _q4.usa_prefill(num_tokens, esp)
+                   and not (self._q4_es_mtp and self.indexer.skip_topk))
+        # max_seq_len es una cota de arriba (exacta en prefill): <= NIDX, ninguna fila
+        # pasa CAUSAL_MAX y la seleccion no se usa.
+        lista = not (prefill and not self._q4_es_mtp
+                     and main_metadata.max_seq_len <= _q4.NIDX)
         selected = self.indexer(
             hidden_states,
             positions,
             self.topk_indices_buffer[:num_tokens],
+            seleccionar=lista,
         )
         if selected.shape != (num_tokens, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
 
-        esp = _q4.espacio(query.device, self._q4_max_tokens)
         slot = main_metadata.slot_mapping
         t_w = slot.shape[0]
         if t_w < num_tokens or t_w > query.shape[0]:
@@ -142,15 +172,31 @@ class Qwen4QSAKVInt8(Qwen4ExpQSAAttention):
             query[:t_w], key[:t_w], value[:t_w], slot, self.kv_cache, self._q4_ek,
             esp, m64,
         )
-        _q4.atender(
-            num_tokens,
-            self.kv_cache,
-            self.topk_indices_buffer[:num_tokens],
-            side_metadata.token_to_req[:num_tokens],
-            main_metadata.block_table,
-            output,
-            esp,
-            mbs,
-        )
+        if prefill:
+            _q4.atender_prefill(
+                num_tokens,
+                self.kv_cache,
+                self.topk_indices_buffer[:num_tokens],
+                side_metadata.token_to_req[:num_tokens],
+                main_metadata.block_table,
+                side_metadata.logical_positions[:num_tokens],
+                output,
+                esp,
+                mbs,
+                lista=lista,
+                causales=_q4.causales_al_menos(num_tokens,
+                                               main_metadata.max_seq_len),
+            )
+        else:
+            _q4.atender(
+                num_tokens,
+                self.kv_cache,
+                self.topk_indices_buffer[:num_tokens],
+                side_metadata.token_to_req[:num_tokens],
+                main_metadata.block_table,
+                output,
+                esp,
+                mbs,
+            )
         if output.shape[0] > num_tokens:
             output[num_tokens:].zero_()

@@ -178,10 +178,6 @@ def _get_ple_embedding_quant_method(
                 f"VLLM_Q4_PLE_INT4={int(envs.VLLM_Q4_PLE_INT4)}; van juntos "
                 f"({ple_int4g32m.FORMATO} con 1, nada con 0)"
             )
-        if envs.VLLM_Q4_PLE_SK:
-            raise ValueError(
-                "VLLM_Q4_PLE_SK=1 con la tabla int4g32m: SK-51 todavia lee solo FP8"
-            )
         return ple_int4g32m.Qwen4ExpPLEInt4g32mMethod(en_ram)
     if ple_fp8:
         return Qwen4ExpPLEFp8EmbeddingMethod(en_ram)
@@ -397,7 +393,25 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         # tabla en un kernel entero (vllm/idiotsavant/ple_q4.py). Apagado: el fork.
         self.sk51 = False
         self.sk51_consts: tuple | None = None
-        if envs.VLLM_Q4_PLE_SK:
+        # [SK-90 qwen4] Con VLLM_Q4_PLE_INT4=1 la busqueda de la tabla int4g32m es
+        # SK-90 (con o sin VLLM_Q4_PLE_SK); si no sirve, error al armar la capa.
+        self.sk90 = False
+        self.sk90_consts: tuple | None = None
+        if envs.VLLM_Q4_PLE_INT4:
+            from vllm.idiotsavant import ple_i4_q4
+
+            self.sk90 = ple_i4_q4.exigir(self)
+            if self.sk90:
+                from vllm.logger import init_logger
+
+                si = self.ngram_embedding.shard_indices
+                init_logger(__name__).info(
+                    "[SK-90] PLE %s por sk90: filas %d-%d de este rango",
+                    layer_name,
+                    si.org_vocab_start_index,
+                    si.org_vocab_end_index,
+                )
+        if envs.VLLM_Q4_PLE_SK and not envs.VLLM_Q4_PLE_INT4:
             from vllm.idiotsavant import ple_q4
             from vllm.logger import init_logger
 
@@ -523,6 +537,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
     ) -> torch.Tensor:
+        if self.sk90:
+            from vllm.idiotsavant import ple_i4_q4
+
+            return ple_i4_q4.buscar(self, input_ids, query_start_loc, ngram_context)
         if self.sk51:
             from vllm.idiotsavant import ple_q4
 
@@ -1293,6 +1311,14 @@ def qwen4_exp_compute_ple_ngram_ids(
 ) -> None:
     """Compute request-dependent PLE n-gram IDs outside piecewise graphs."""
     layer = get_forward_context().no_compile_layers[layer_name]
+    if layer.ple_embedding.sk90:
+        # [SK-90 qwen4] output es el buffer int8 de salida y S' (ple_i4_q4).
+        from vllm.idiotsavant import ple_i4_q4
+
+        ple_i4_q4.sk90_capa(
+            layer.ple_embedding, input_ids, query_start_loc, ngram_context, output
+        )
+        return
     if layer.ple_embedding.sk51:
         # [SK-51 qwen4] output es la salida [T, 16, 128] int8 de la tabla, no los ids.
         from vllm.idiotsavant import ple_q4
@@ -1325,6 +1351,11 @@ def qwen4_exp_ple_short_conv(
     layer_name: str,
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
+    if envs.VLLM_Q4_PLE_CONV_SK:  # [Q4 PLE conv] sk59 en decode y verificacion
+        from vllm.idiotsavant import ple_conv_q4
+
+        if ple_conv_q4.conv(layer, inputs, output):
+            return
     result = layer._short_conv(inputs)
     output[: result.shape[0]].copy_(result)
 

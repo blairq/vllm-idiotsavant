@@ -40,7 +40,9 @@ FUERA_DE_LA_TRAZA = {
         "get_marlin_input_dtype corre al crear los pesos, no en el forward",
     "vllm/model_executor/models/config.py":
         "solo la clase de config del Qwen4; la configuracion del 27B se compara aca",
-    "vllm/v1/worker/gpu/model_runner.py": "el runner no se compila",
+    "vllm/v1/worker/gpu/model_runner.py":
+        "el runner no se compila (los bloques de VLLM_Q4_VERIF_VOLCAR van en sample, "
+        "fuera del grafo)",
     "vllm/entrypoints/openai/completion/protocol.py": "la API, no el modelo",
 }
 # VllmConfig.compute_hash del 27B en CPU (max_model_len 8192, TP 1), 2026-12-07.

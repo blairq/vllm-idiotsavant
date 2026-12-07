@@ -165,6 +165,10 @@ if TYPE_CHECKING:
     VLLM_Q4_PLE_SK: bool = False
     VLLM_Q4_PLE_INT4: bool = False
     VLLM_Q4_KV_INT8: bool = False
+    VLLM_Q4_QSA_PREFILL_SK: bool = False
+    VLLM_Q4_PLE_CONV_SK: bool = False
+    VLLM_Q4_VERIF_VOLCAR: str = ""
+    VLLM_Q4_QSA_PREFILL_CORTE: int = 228
     VLLM_Q4_A8: bool = False
     VLLM_Q4_GEMV: bool = False
     VLLM_Q4_AR_ATT: bool = False
@@ -1439,7 +1443,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_Q4_PLE_SK": lambda: os.getenv("VLLM_Q4_PLE_SK", "0") == "1",
     # Qwen4 (qwen4_exp): la tabla PLE en int4g32m (vllm/idiotsavant/ple_int4g32m.py;
     # checkpoint de tools/idiotsavant/qwen4_looped/convertir_ple_q4.py). Tiene que
-    # coincidir con ple_formato del checkpoint o es error al cargar.
+    # coincidir con ple_formato del checkpoint o es error al cargar. La busqueda es
+    # SK-90 (vllm/idiotsavant/ple_i4_q4.py; con o sin VLLM_Q4_PLE_SK): si no sirve a
+    # la capa, error al armarla.
     "VLLM_Q4_PLE_INT4": lambda: os.getenv("VLLM_Q4_PLE_INT4", "0") == "1",
     # Qwen4 (qwen4_exp): el lm_head en bf16, sin PN139 (int4 g128 con entrada int8)
     # ni PN77 (vllm/idiotsavant/lm_head_q4.py). Apagado: el camino de siempre.
@@ -1449,6 +1455,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (vllm/models/qwen4_exp/nvidia/qsa_kv_int8.py, FORMATO_KV.md). Cambia el tamano
     # del bloque de la hibrida. Apagado: el camino del fork, sin cambios.
     "VLLM_Q4_KV_INT8": lambda: os.getenv("VLLM_Q4_KV_INT8", "0") == "1",
+    # Qwen4 (qwen4_exp), con VLLM_Q4_KV_INT8=1: la atencion del prefill (donde sk46 va
+    # con P = 1) por sk57_qsa_causal (filas con pos <= 2050) y sk58_qsa_prefill (las
+    # otras), mismos bits que sk46; sin filas pasado 2050, el indexador no elige
+    # (vllm/idiotsavant/qsa_kv_int8_q4.py). Apagado: sk46, sin cambios.
+    "VLLM_Q4_QSA_PREFILL_SK": lambda: os.getenv("VLLM_Q4_QSA_PREFILL_SK", "0")
+    == "1",
+    # Qwen4 (qwen4_exp): la conv corta de la PLE en decode y en verificacion (hasta 8
+    # filas por pedido, con la vuelta atras de los rechazos) por sk59_ple_conv, un
+    # lanzamiento (vllm/idiotsavant/ple_conv_q4.py); el prefill sigue por torch. Con mas
+    # de 7 borradores es error al arrancar. Apagado: el camino del fork, sin cambios.
+    "VLLM_Q4_PLE_CONV_SK": lambda: os.getenv("VLLM_Q4_PLE_CONV_SK", "0") == "1",
+    # Prueba de exactitud de la verificacion (verif_exacta_q4.py): carpeta donde el
+    # runner V2 vuelca el top de logits de cada fila de cada paso con borradores
+    # (vllm/idiotsavant/verif_volcado_q4.py). Vacia: apagada, el runner no cambia.
+    "VLLM_Q4_VERIF_VOLCAR": lambda: os.getenv("VLLM_Q4_VERIF_VOLCAR", ""),
+    # Con VLLM_Q4_QSA_PREFILL_SK: menos filas causales (pos <= 2050) que esto en un
+    # trozo de prefill y sk58 atiende todas sin lanzar sk57. 228: el cruce medido
+    # (ESTADO, "QSA del prefill", 07-12).
+    "VLLM_Q4_QSA_PREFILL_CORTE": lambda: int(
+        os.getenv("VLLM_Q4_QSA_PREFILL_CORTE", "228")),
     # Qwen4 (qwen4_exp): el checkpoint rotado (residual_rotation modo entrada_q4,
     # datos/q4-w4r) con activaciones int8 rotadas en las lineales int4 y en los
     # expertos (Marlin W4A8, SK-42bf/SK-42bfr/SK-23bf; vllm/idiotsavant/a8_q4.py).
@@ -2446,8 +2472,9 @@ def compile_factors() -> dict[str, object]:
             )
             continue
 
-        if factor.startswith("VLLM_Q4_") and not raw:
-            # [qwen4] Las llaves del Qwen4 apagadas no entran: la huella de la
+        if factor.startswith("VLLM_Q4_") and (not raw or factor not in os.environ):
+            # [qwen4] Las variables del Qwen4 apagadas o sin definir (las de valor por
+            # defecto, como VLLM_Q4_QSA_PREFILL_CORTE) no entran: la huella de la
             # compilacion del 27B queda la de antes de ellas (DECISIONES fila 35).
             continue
         factors[factor] = normalize_value(raw)
