@@ -286,6 +286,35 @@ midió en frío, con el primer prefill largo de la sesión y sus compilaciones a
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.
 
+### Cabeza de salida con rotación y Hessiana (2026-12-07, simulación en CPU)
+
+`cabeza_q4.py todo` (Hessiana de la entrada del lm_head sobre las 368 ventanas de
+calibración, 1.501.440 tokens) y `simular_w4a8.py --lm-head-variantes` sobre el brazo
+`hc_r368_a8kv8` (16 ventanas por texto). Variantes: `int8r` (W·R, RTN int8 por fila,
+entrada rotada int8 por token), `int8rg` (lo mismo con GPTQ y R H Rᵀ), `int8g` (GPTQ
+int8 por fila sin rotar, W8A16), `int4rg` (W·R, GPTQ g128, escalas int16 de Marlin,
+entrada rotada int8). Pareado por ventana contra `+lm_bf16` (KL extra ± error de las
+ventanas, ventanas en que la variante tiene menos KL); en charla la máscara de
+respuesta y la de solo texto son la misma.
+
+| texto | máscara | int8r | int8rg | int8g | int4rg | int4rg contra int4a8 |
+| --- | --- | --- | --- | --- | --- | --- |
+| calib.eval | respuesta | +0,00005 ± 0,00004, 7/16 | +0,00003 ± 0,00004, 5/16 | +0,00001 ± 0,00004, 10/16 | +0,00257 ± 0,00037, 0/16 | −0,00747 ± 0,00070, 16/16 |
+| calib.eval | solo texto | +0,00016 ± 0,00007, 4/16 | +0,00009 ± 0,00011, 8/16 | +0,00016 ± 0,00009, 7/16 | +0,00568 ± 0,00043, 1/16 | −0,01423 ± 0,00124, 16/16 |
+| eval_27b | respuesta | +0,00009 ± 0,00005, 4/16 | +0,00009 ± 0,00007, 4/16 | +0,00002 ± 0,00016, 6/16 | +0,00274 ± 0,00056, 1/16 | −0,00723 ± 0,00071, 16/16 |
+| eval_27b | solo texto | +0,00010 ± 0,00014, 4/16 | +0,00009 ± 0,00018, 5/16 | +0,00008 ± 0,00032, 6/16 | +0,00384 ± 0,00067, 1/16 | −0,01080 ± 0,00160, 16/16 |
+| eval_charla | respuesta = texto | +0,00013 ± 0,00004, 3/16 | +0,00010 ± 0,00003, 4/16 | +0,00004 ± 0,00003, 6/16 | +0,00591 ± 0,00060, 0/16 | −0,01070 ± 0,00058, 16/16 |
+
+KL de respuesta de base (`+lm_bf16`): 0,03004 / 0,03085 / 0,03426. Las tres int8 quedan a
+≤ 0,00016 del bf16 (del orden del ruido de reinicio, ~0,0007). `int4rg` recupera
+72–74 % de lo que pierde el `int4a8` servido (64 % en charla), pero sigue lejos del bf16
+en todas las ventanas.
+
+**Decisión propuesta**: cabeza en `int8rg` (W·R, GPTQ int8 por fila, entrada rotada
+int8 por token: un GEMM W8A8 por canal, 0,237 GiB por placa). `int4rg` queda como
+opción de velocidad con costo conocido (+0,003 a +0,006 de KL de respuesta, 0,122 GiB).
+El camino servido de `int8rg` lo implementa otro worktree.
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.
