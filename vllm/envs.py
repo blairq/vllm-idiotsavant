@@ -2417,6 +2417,10 @@ def compile_factors() -> dict[str, object]:
             )
             continue
 
+        if factor.startswith("VLLM_Q4_") and not raw:
+            # [qwen4] Las llaves del Qwen4 apagadas no entran: la huella de la
+            # compilacion del 27B queda la de antes de ellas (DECISIONES fila 35).
+            continue
         factors[factor] = normalize_value(raw)
 
     ray_noset_env_vars = [

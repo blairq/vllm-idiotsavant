@@ -440,6 +440,15 @@ la candidata, y recién entonces las llaves de a una.
 
 En cada paso, puntos de control:
 
+- **Huella del 27B** (DECISIONES fila 35): `test_huella_27b.py` en verde después de
+  cada unión. Las ramas declaran llaves nuevas en `envs.py` (`VLLM_Q4_GEMV`, `AR_ATT`,
+  `QSA_SIG`, `GDN_SK70`, `GDN_SK71`, `GDN_SIN_CEROS`, `QSA_PREFILL_SK`, `PLE_CONV_SK`,
+  `PLE_I4`, `HC_A8`, `LM_HEAD_INT8`, `PLE_PROY_INT8`, `VERIF_VOLCAR`): apagadas no
+  entran por el filtro de `compile_factors`, que tiene que sobrevivir a la unión (un
+  conflicto en `envs.py` se resuelve dejándolo); una variable nueva que no empiece con
+  `VLLM_Q4_` mueve la huella y hace fallar la prueba.
+- **Fila `vllm`** (DECISIONES fila 33): las herramientas que la rama suma o cambia
+  ponen su raíz primera en `sys.path` y llaman a `llaves_q4.revisar_vllm`.
 - **Sin repliegue silencioso** (DECISIONES fila 25): con la llave de la rama prendida,
   si su kernel no se puede usar, error al cargar. Se revisa el módulo de la rama antes
   de unir (hc-a8 ya lo trae: 258676a64d).
