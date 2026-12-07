@@ -285,9 +285,15 @@ def _cuantizar(a, panel) -> None:
                 "damp": cuant.DAMP, "error_pesos": err_w, "error_salida": err_s,
                 "segundos": round(time.time() - t0)}
         guardar_variante(salida, nombre, t, meta)
-        anotar(panel, f"ok {nombre}: error de pesos {err_w:.4f}, de salida (por H) "
-                      f"{err_s:.4f}, {meta['segundos']} s")
+        anotar(panel, fila_variante(nombre, err_w, err_s, meta["segundos"]))
         del t, We, Wf
+
+
+def fila_variante(nombre: str, err_w: float, err_s: float, segundos: int) -> str:
+    """La fila de una variante. Sin la palabra "error": el panel de pruebas del CLI
+    (testspane) marca como fallida la prueba cuya ultima fila la tiene."""
+    return (f"ok {nombre}: desvio de pesos {err_w:.4f}, de salida (por H) {err_s:.4f}"
+            f", {segundos} s")
 
 
 def anotar(panel, texto: str) -> None:

@@ -1060,3 +1060,14 @@ def test_lm_head_de_cabeza_desde_el_estado_guardado(chico, tmp_path):
         sim.variantes_lm_head(chico.mod, chico.ids, chico.pasos, {}, "T1", receta,
                               dir_b, ["int8rg"], k=5, conservar=chico.todos,
                               pesos_cabeza=str(pesos))
+
+
+def test_filas_de_cabeza_no_parecen_falla():
+    """El panel de pruebas del CLI marca fallida la prueba cuya ultima fila tiene MAL,
+    Error, Traceback, tope... (sin distinguir mayusculas): `cabeza_q4 todo` termino
+    bien y salio como fallida por "error de pesos" en su ultima fila."""
+    import re
+
+    malo = re.compile(r"\b(MAL|fallo|fall[oó]|murio|muri[oó]|colgado|tope|Error|"
+                      r"Traceback)\b", re.I)
+    assert not malo.search(cabeza.fila_variante("int4rg", 0.1259, 0.0569, 30))
