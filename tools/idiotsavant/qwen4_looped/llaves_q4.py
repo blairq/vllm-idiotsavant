@@ -48,6 +48,11 @@ LLAVES = (
     Llave("--hc-sk", "VLLM_Q4_HC_SK", "hc_sk",
           "servir con VLLM_Q4_HC_SK=1 (HC por SK-40bbf + SK-41bfm)",
           "revisar_hc_sk", ("log", "panel", "modo")),
+    Llave("--hc-int8", "VLLM_Q4_HC_INT8", "hc_int8",
+          "servir con VLLM_Q4_HC_INT8=1 (pesos de la HC en int8 w8fh, 1 fila por SK-55; "
+          "prende --hc-sk)",
+          "llave_hc_int8_q4.revisar_hc_int8", ("log", "panel", "modo"),
+          pide=("hc_sk",)),
     Llave("--gemm-juntas", "VLLM_Q4_GEMM_JUNTAS", "gemm_juntas",
           "servir con VLLM_Q4_GEMM_JUNTAS=1 (in_proj_ba e index_qk dentro del Marlin "
           "vecino, PLAN 4.3)",

@@ -202,9 +202,9 @@ FUENTES = {
                    "test_hc_q4.py::test_prefetch_l2"),
            leer_hc, 8 * 3 * 2 + 7, None, 300),
     # 4 filas x 2 referencias x (frio, tibio) + 4 filas x 2 kernels x (frio, tibio)
-    # + SK-55 (1 fila): 12 caminos x (frio, tibio)
+    # + SK-55 (1 fila): 11 caminos x (frio, tibio)
     "hc_i8": (_pytest("test_sk53.py::test_tiempos", "test_sk53.py::test_sk55_tiempos"),
-              leer_hc_i8, 4 * 2 * 2 + 4 * 2 * 2 + 12 * 2, None, 300),
+              leer_hc_i8, 4 * 2 * 2 + 4 * 2 * 2 + 11 * 2, None, 300),
     "moe": (_pytest("test_moe_q4.py::test_lanzamientos_y_us"), leer_moe, 2, None,
             300),
     "gemm": (_pytest("test_gemm_juntas_q4.py::test_tiempos_una_fila"), leer_gemm, 2,

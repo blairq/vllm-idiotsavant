@@ -428,7 +428,7 @@ def test_sk55_grafo_1e5(ocupada):
 
 def test_sk55_tiempos():
     """1 fila, frio y tibio: SK-55 y sus builds de medida (prefetch de up al entrar,
-    espera con __nanosleep, z leida por cada lane, barrera sola, grilla vacia, cada fase
+    espera con __nanosleep, barrera sola, grilla vacia, cada fase
     con la barrera), contra SK-53 +
     SK-54 y SK-40bbf + cuBLAS + SK-41bfm. Imprime ``lectura_i8 filas 1 KERNEL frio X us
     tibio Y us``."""
@@ -467,7 +467,6 @@ def test_sk55_tiempos():
     variantes = (("SK-55", ()), ("SK-55-con-prefetch", ("-DPREF55=1",)),
                  ("SK-55-con-nanosleep", ("-DSUENO55=1",)),
                  ("SK-55-con-nanosleep-y-prefetch", ("-DSUENO55=1", "-DPREF55=1")),
-                 ("SK-55-z-por-lane", ("-DZBLOQUE55=0",)),
                  ("SK-55-solo-barrera", ("-DABL55=1",)),
                  ("SK-55-solo-barrera-con-nanosleep", ("-DABL55=1", "-DSUENO55=1")),
                  ("SK-55-grilla-vacia", ("-DABL55=2",)),
@@ -496,26 +495,97 @@ def test_sk55_tiempos():
 
 
 def test_sk55_tope_marca_error():
-    """Con la meta de la barrera inalcanzable (-DMETA55=1) y un tope chico, el kernel
-    termina (no se cuelga) y marca el bit 0 de la palabra de error, en cada lanzamiento."""
+    """Con la meta de la barrera inalcanzable (-DMETA55=1) el kernel no se cuelga: al tope
+    de espera marca el bit 0 de la palabra de error y arma solo los parciales; con el
+    error ya marcado, los lanzamientos siguientes van directo por ese camino. En los dos
+    casos la salida es bit a bit la de la emulacion y el contador queda alineado. Con el
+    tope servido (sin -DTOPE55_NS) mide cuanto tarda en rendirse (<= 10 ms) y cuanto
+    cuesta un lanzamiento ya caido."""
     from vllm.idiotsavant import hc_int8_q4 as h8
 
     d = _datos(1, 272, 5501)
     pw = _convertir(d)
     t = {k: _t(v) for k, v in d.items()}
     dev = t["h"].device
-    k, ctr, err, _ = h8._sk55_placa(dev, ("-DMETA55=1", "-DTOPE55=1024"))
-    assert k is not None
+    pe = {k: v.cpu().numpy() for k, v in pw.items()}
+    pe["sg_d"] = h8.signos(HC * HS).numpy()
+    pe["sg_u"] = h8.signos(RANGO).numpy()
+    ref = emu.lectura(d["h"], d["y"], d["iny"], d["w"], pe, EPS)
     sg_d, sg_u = h8.signos_placa(dev)
     ho, xn = torch.empty_like(t["h"]), torch.empty_like(t["h"])
     pp = torch.empty((1, HC, h8.COL_PASO), dtype=torch.float32, device=DEV)
     ent = torch.empty((1, HS), dtype=torch.bfloat16, device=DEV)
     zi = torch.empty((1, HC), dtype=torch.bfloat16, device=DEV)
-    for _ in range(3):
+    print()
+    for defs in (("-DMETA55=1", "-DTOPE55_NS=20000"), ("-DMETA55=1",)):
+        k, ctr, err, _ = h8._sk55_placa(dev, defs)
+        assert k is not None
         err.zero_()
-        k.lanzar((h8.BLOQUES_SK55, 1),
-                 [t["h"], ho, xn, t["y"], t["iny"], t["w"], pw["qd"], sg_d, pp, pw["sd"],
-                  pw["qu"], pw["su"], sg_u, ent, zi, ctr, err, 1, 260, EPS])
-        torch.cuda.synchronize()
-        assert int(err.item()) & 1
-    assert int(ctr.item()) == 3 * h8.BLOQUES_SK55
+        ms = []
+        for _ in range(3):
+            for x in (ho, xn, ent, zi):
+                x.zero_()
+            a = torch.cuda.Event(enable_timing=True)
+            b = torch.cuda.Event(enable_timing=True)
+            a.record()
+            k.lanzar((h8.BLOQUES_SK55, 1),
+                     [t["h"], ho, xn, t["y"], t["iny"], t["w"], pw["qd"], sg_d, pp,
+                      pw["sd"], pw["qu"], pw["su"], sg_u, ent, zi, ctr, err, 1, 260, EPS])
+            b.record()
+            torch.cuda.synchronize()
+            ms.append(a.elapsed_time(b))
+            assert int(err.item()) & 1
+            _bit_a_bit(_np(ho), ref[0], "ho")
+            _bit_a_bit(_np(xn), ref[1], "xn")
+            _bit_a_bit(_np(ent), ref[2], "entrada")
+            _bit_a_bit(_np(zi), ref[3][:, RANGO : RANGO + HC], "z de inject")
+        assert int(ctr.item()) == 3 * h8.BLOQUES_SK55
+        print(f"sk55 caida {' '.join(defs)}: rendirse {ms[0]:.3f} ms, ya caido "
+              f"{ms[1]:.3f} y {ms[2]:.3f} ms por lanzamiento")
+        if defs == ("-DMETA55=1",):
+            assert ms[0] <= 10.0
+
+
+def test_op_lectura_i8_en_grafo():
+    """El op del modelo (idiotsavant::q4_hc_lectura_i8): 1 fila por SK-55 dentro de un
+    grafo CUDA, bit a bit la emulacion; 2 filas por el camino bf16 de hoy (SK-40bbf +
+    cuBLAS + SK-41bfm), bit a bit esas mismas funciones llamadas a mano."""
+    from vllm.idiotsavant import hc_int8_q4 as h8
+    from vllm.idiotsavant import hc_q4
+
+    d = _datos(2, 272, 5577)
+    pw = _convertir(d)
+    t = {k: _t(v) for k, v in d.items()}
+    up = t["wu"].contiguous()
+    wd = t["wd"].contiguous()
+
+    def op(filas):
+        return torch.ops.idiotsavant.q4_hc_lectura_i8(
+            t["h"][:filas], t["y"][:filas], t["iny"][:filas], t["w"], wd, up, pw["qd"],
+            pw["sd"], pw["qu"], pw["su"], EPS)
+
+    op(1)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        sal = op(1)
+    for x in sal:
+        x.zero_()
+    g.replay()
+    torch.cuda.synchronize()
+    pe = {k: v.cpu().numpy() for k, v in pw.items()}
+    pe["sg_d"] = h8.signos(HC * HS).numpy()
+    pe["sg_u"] = h8.signos(RANGO).numpy()
+    ho_r, _, ent_r, z_r = emu.lectura(d["h"][:1], d["y"][:1], d["iny"][:1], d["w"], pe, EPS)
+    _bit_a_bit(_np(sal[0]), ho_r, "ho")
+    _bit_a_bit(_np(sal[1]), ent_r, "entrada")
+    _bit_a_bit(_np(sal[2]), z_r[:, RANGO : RANGO + HC], "z de inject")
+    assert h8.error_sk55(t["h"].device) == 0
+    ho2, ent2, zi2 = op(2)
+    ho_b, xn_b = hc_q4.norma_cuda(t["h"], t["y"], t["iny"], t["w"], EPS)
+    z_b = torch.nn.functional.linear(xn_b, wd)
+    ent_b = hc_q4.compuerta_cuda(z_b, xn_b, up)
+    torch.cuda.synchronize()
+    _bit_a_bit(_np(ho2), _np(ho_b), "ho de 2 filas")
+    _bit_a_bit(_np(ent2), _np(ent_b), "entrada de 2 filas")
+    _bit_a_bit(_np(zi2), _np(z_b[:, RANGO : RANGO + HC].contiguous()), "inject de 2 filas")

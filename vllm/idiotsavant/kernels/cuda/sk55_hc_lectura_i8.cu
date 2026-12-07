@@ -68,21 +68,17 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 // pesos de la fase B al entrar (en vuelo durante la fase A; medido: no gana, compite con las
 // lecturas de la fase A); ABL55 = 1 deja solo la barrera (sin trabajo), 2 ni la barrera, 3 fase
 // A + barrera (sin B), 4 barrera + fase B (sin A); SUENO55 = 1 espera con __nanosleep(32)
-// entre lecturas (medido: mas lento que leer seguido); TOPE55 cambia el tope de vueltas y
-// META55 suma a la meta de la barrera (con META55 = 1 nunca se llega: fuerza el error).
-#ifndef TOPE55
-#define TOPE55 (1u << 22)
+// entre lecturas (medido: mas lento que leer seguido); TOPE55_NS cambia el tope de espera
+// (ns) y META55 suma a la meta de la barrera (con META55 = 1 nunca se llega: fuerza el error y
+// el camino sin barrera).
+#ifndef TOPE55_NS
+#define TOPE55_NS 2000000ull   // 2 ms de espera en la barrera antes de darla por caida
 #endif
 #ifndef SUENO55
 #define SUENO55 0
 #endif
 #ifndef META55
 #define META55 0
-#endif
-// ZBLOQUE55 = 0: cada lane lee de la L2 los 4 parciales de sus 8 columnas (como SK-54) en vez
-// de tomar la z que el bloque arma una vez en shared (misma cuenta, mismos bits)
-#ifndef ZBLOQUE55
-#define ZBLOQUE55 1
 #endif
 #ifndef PREF55
 #define PREF55 0
@@ -91,11 +87,166 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 #define ABL55 0
 #endif
 
+__device__ __forceinline__ float z_ps(const float* ps, unsigned k, float sdk) {
+    const float* q = ps + k;
+    const float zc = __fadd_rn(__fadd_rn(__fadd_rn(q[0], q[COLP]), q[2 * COLP]), q[3 * COLP]);
+    return __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(zc, sdk), INV2048)));
+}
+
+__device__ __forceinline__ unsigned long long reloj_ns() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
 __device__ __forceinline__ float z_de(const float* __restrict__ p, unsigned k, float sdk) {
     const float* q = p + k;
     const float zc = __fadd_rn(__fadd_rn(__fadd_rn(__ldcg(q), __ldcg(q + COLP)),
                                          __ldcg(q + 2 * COLP)), __ldcg(q + 3 * COLP));
     return __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(zc, sdk), INV2048)));
+}
+
+// Una unidad de SK-53 (stream s, columnas 10g..10g+9): norma, rotacion, GEMV y los parciales a
+// dst[s * COLP + columna] (global o shared); con escribe, tambien ho y xn del stream.
+__device__ __forceinline__ void unidad_a(
+    unsigned s, unsigned g, bool escribe, float* dst, const __nv_bfloat16* __restrict__ h,
+    __nv_bfloat16* __restrict__ ho, __nv_bfloat16* __restrict__ xn,
+    const __nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ iny,
+    const __nv_bfloat16* __restrict__ w, const int8_t* __restrict__ qd,
+    const int8_t* __restrict__ sg_d, int pendiente, int C, float eps, float* sm,
+    float (*sr)[8], float* buf)
+{
+    const unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    const unsigned c0 = tid * 8, col0 = g * NC;
+    uint2 uq[NC];
+#pragma unroll
+    for (int q = 0; q < NC; ++q)
+        uq[q] = col0 + q < (unsigned)C
+            ? *reinterpret_cast<const uint2*>(qd + (size_t)(col0 + q) * 8192 + s * 2048 + c0)
+            : make_uint2(0u, 0u);
+    const uint2 usg = *reinterpret_cast<const uint2*>(sg_d + s * 2048 + c0);
+    const int8_t* hsg = reinterpret_cast<const int8_t*>(&usg);
+    const uint4 uw = *reinterpret_cast<const uint4*>(w + s * 2048 + c0);
+    const __nv_bfloat16* hw = reinterpret_cast<const __nv_bfloat16*>(&uw);
+    const unsigned fila = s * 2048 + c0;
+    const uint4 uy = *reinterpret_cast<const uint4*>(y + (pendiente ? c0 : 0u));
+    const __nv_bfloat16* hy = reinterpret_cast<const __nv_bfloat16*>(&uy);
+    const uint4 uh = *reinterpret_cast<const uint4*>(h + fila);
+    const __nv_bfloat16* hh = reinterpret_cast<const __nv_bfloat16*>(&uh);
+    const float qi = __fmul_rn(__bfloat162float(iny[pendiente ? s : 0u]), 0.25f);
+    const float r = rec_det(__fadd_rn(1.f, exp_det(-qi)));
+    const float gg = __fadd_rn(r, r);
+    float v[8], ss = 0.f;
+    uint4 un;
+    __nv_bfloat16* hn = reinterpret_cast<__nv_bfloat16*>(&un);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        hn[j] = __float2bfloat16_rn(__fmaf_rn(__bfloat162float(hy[j]), gg, __bfloat162float(hh[j])));
+        v[j] = __bfloat162float(hn[j]);
+        ss = __fmaf_rn(v[j], v[j], ss);
+    }
+    if (escribe) *reinterpret_cast<uint4*>(ho + fila) = un;
+#pragma unroll
+    for (int m = 16; m; m >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, m));
+    sm[wp] = ss;
+    __syncthreads();
+    ss = sm[lane & 7];
+#pragma unroll
+    for (int m = 4; m; m >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, m));
+    const float rs = rsq_det(__fadd_rn(__fmul_rn(ss, 1.f / 2048.f), eps));
+    uint4 ux;
+    __nv_bfloat16* hx = reinterpret_cast<__nv_bfloat16*>(&ux);
+    float uu[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float tt = __fmul_rn(v[j], rs);
+        hx[j] = __float2bfloat16_rn(__fmaf_rn(tt, __bfloat162float(hw[j]), tt));
+        const float x = __bfloat162float(hx[j]);
+        uu[j] = hsg[j] < 0 ? -x : x;
+    }
+    if (escribe) *reinterpret_cast<uint4*>(xn + fila) = ux;
+#pragma unroll
+    for (int d = 1; d < 8; d <<= 1)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if ((j & d) == 0) {
+                const float a = uu[j], b = uu[j + d];
+                uu[j] = __fadd_rn(a, b);
+                uu[j + d] = __fsub_rn(a, b);
+            }
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float o = __shfl_xor_sync(0xffffffffu, uu[j], m);
+            uu[j] = (lane & m) ? __fsub_rn(o, uu[j]) : __fadd_rn(uu[j], o);
+        }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) buf[c0 + j] = uu[j];
+    __syncthreads();
+    float e[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) e[m] = buf[tid + 256 * m];
+#pragma unroll
+    for (int d = 1; d < 8; d <<= 1)
+#pragma unroll
+        for (int m = 0; m < 8; ++m)
+            if ((m & d) == 0) {
+                const float a = e[m], b = e[m + d];
+                e[m] = __fadd_rn(a, b);
+                e[m + d] = __fsub_rn(a, b);
+            }
+    __syncthreads();
+#pragma unroll
+    for (int m = 0; m < 8; ++m) buf[tid + 256 * m] = e[m];
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 8; ++j) uu[j] = buf[c0 + j];
+    float dq[NC];
+#pragma unroll
+    for (int q = 0; q < NC; ++q) {
+        const int8_t* hq = reinterpret_cast<const int8_t*>(&uq[q]);
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc = __fmaf_rn((float)hq[j], uu[j], acc);
+        dq[q] = acc;
+    }
+#pragma unroll
+    for (int m = 16; m; m >>= 1)
+#pragma unroll
+        for (int q = 0; q < NC; ++q) dq[q] = __fadd_rn(dq[q], __shfl_xor_sync(0xffffffffu, dq[q], m));
+    if (lane == 0) {
+#pragma unroll
+        for (int q = 0; q < NC; ++q) sr[q][wp] = dq[q];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int q = 0; q < NC; ++q) dq[q] = sr[q][lane & 7];
+#pragma unroll
+    for (int m = 4; m; m >>= 1)
+#pragma unroll
+        for (int q = 0; q < NC; ++q) dq[q] = __fadd_rn(dq[q], __shfl_xor_sync(0xffffffffu, dq[q], m));
+    float dz = dq[0];
+#pragma unroll
+    for (int q = 1; q < NC; ++q) dz = tid == (unsigned)q ? dq[q] : dz;
+    if (tid < NC && col0 + tid < (unsigned)C) dst[s * COLP + col0 + tid] = dz;
+}
+
+// Sin barrera: el bloque arma solo todos los parciales (las 104 unidades) en shared. Camino
+// lento pero correcto, para cuando la barrera no se cumple (bloques que no entran a la vez).
+__device__ __noinline__ void todo_a(
+    float* ps, const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ ho,
+    __nv_bfloat16* __restrict__ xn, const __nv_bfloat16* __restrict__ y,
+    const __nv_bfloat16* __restrict__ iny, const __nv_bfloat16* __restrict__ w,
+    const int8_t* __restrict__ qd, const int8_t* __restrict__ sg_d, int pendiente, int C,
+    float eps, float* sm, float (*sr)[8], float* buf)
+{
+#pragma unroll 1
+    for (unsigned k = 0; k < 4 * NG; ++k) {
+        unidad_a(k / NG, k % NG, k % NG == 0, ps, h, ho, xn, y, iny, w, qd, sg_d, pendiente,
+                 C, eps, sm, sr, buf);
+        __syncthreads();
+    }
 }
 
 // Una fila. h, ho, xn [8192]; y [2048] e iny [4] (o la fila de ceros con pendiente = 0); w [8192];
@@ -118,13 +269,18 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     __shared__ float buf[2048];
     __shared__ __align__(16) int8_t wq[2][4][8][256];
     __shared__ __align__(16) float ssd[256];
-#if ZBLOQUE55
     __shared__ __align__(16) float zs[256];
-#endif
     __shared__ __align__(16) float ssu[2][4][8];
     __shared__ float lg[2][4][8];
+    __shared__ __align__(16) float ps[4 * COLP];
+    __shared__ unsigned sc;
     const unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
     const unsigned u = wp >> 2, sB = wp & 3, c0B = (blockIdx.x * 2 + u) * 8;
+    // Error de un lanzamiento anterior (bit 0, pegajoso): sin barrera, el bloque arma solo
+    // todos los parciales (lento, correcto) hasta que el proceso deje de lanzar SK-55.
+    if (tid == 0) sc = *(volatile unsigned*)err & 1u;
+    __syncthreads();
+    bool caido = sc != 0;
 
 #if ABL55 == 0 || ABL55 >= 3
     // 0. pesos de la fase B (y escalas) a shared, en vuelo durante la fase A
@@ -143,144 +299,39 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
 #endif
 
     // A. unidad de SK-53
-    if (ABL55 != 4 && blockIdx.x < 4 * NG) {
-        const unsigned s = blockIdx.x / NG, g = blockIdx.x % NG;
-        const unsigned c0 = tid * 8, col0 = g * NC;
-        uint2 uq[NC];
-#pragma unroll
-        for (int q = 0; q < NC; ++q)
-            uq[q] = col0 + q < (unsigned)C
-                ? *reinterpret_cast<const uint2*>(qd + (size_t)(col0 + q) * 8192 + s * 2048 + c0)
-                : make_uint2(0u, 0u);
-        const uint2 usg = *reinterpret_cast<const uint2*>(sg_d + s * 2048 + c0);
-        const int8_t* hsg = reinterpret_cast<const int8_t*>(&usg);
-        const uint4 uw = *reinterpret_cast<const uint4*>(w + s * 2048 + c0);
-        const __nv_bfloat16* hw = reinterpret_cast<const __nv_bfloat16*>(&uw);
-        const unsigned fila = s * 2048 + c0;
-        const uint4 uy = *reinterpret_cast<const uint4*>(y + (pendiente ? c0 : 0u));
-        const __nv_bfloat16* hy = reinterpret_cast<const __nv_bfloat16*>(&uy);
-        const uint4 uh = *reinterpret_cast<const uint4*>(h + fila);
-        const __nv_bfloat16* hh = reinterpret_cast<const __nv_bfloat16*>(&uh);
-        const float qi = __fmul_rn(__bfloat162float(iny[pendiente ? s : 0u]), 0.25f);
-        const float r = rec_det(__fadd_rn(1.f, exp_det(-qi)));
-        const float gg = __fadd_rn(r, r);
-        float v[8], ss = 0.f;
-        uint4 un;
-        __nv_bfloat16* hn = reinterpret_cast<__nv_bfloat16*>(&un);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            hn[j] = __float2bfloat16_rn(__fmaf_rn(__bfloat162float(hy[j]), gg, __bfloat162float(hh[j])));
-            v[j] = __bfloat162float(hn[j]);
-            ss = __fmaf_rn(v[j], v[j], ss);
-        }
-        if (g == 0) *reinterpret_cast<uint4*>(ho + fila) = un;
-#pragma unroll
-        for (int m = 16; m; m >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, m));
-        sm[wp] = ss;
-        __syncthreads();
-        ss = sm[lane & 7];
-#pragma unroll
-        for (int m = 4; m; m >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, m));
-        const float rs = rsq_det(__fadd_rn(__fmul_rn(ss, 1.f / 2048.f), eps));
-        uint4 ux;
-        __nv_bfloat16* hx = reinterpret_cast<__nv_bfloat16*>(&ux);
-        float uu[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const float tt = __fmul_rn(v[j], rs);
-            hx[j] = __float2bfloat16_rn(__fmaf_rn(tt, __bfloat162float(hw[j]), tt));
-            const float x = __bfloat162float(hx[j]);
-            uu[j] = hsg[j] < 0 ? -x : x;
-        }
-        if (g == 0) *reinterpret_cast<uint4*>(xn + fila) = ux;
-#pragma unroll
-        for (int d = 1; d < 8; d <<= 1)
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-                if ((j & d) == 0) {
-                    const float a = uu[j], b = uu[j + d];
-                    uu[j] = __fadd_rn(a, b);
-                    uu[j + d] = __fsub_rn(a, b);
-                }
-#pragma unroll
-        for (int m = 1; m < 32; m <<= 1)
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float o = __shfl_xor_sync(0xffffffffu, uu[j], m);
-                uu[j] = (lane & m) ? __fsub_rn(o, uu[j]) : __fadd_rn(uu[j], o);
-            }
-#pragma unroll
-        for (int j = 0; j < 8; ++j) buf[c0 + j] = uu[j];
-        __syncthreads();
-        float e[8];
-#pragma unroll
-        for (int m = 0; m < 8; ++m) e[m] = buf[tid + 256 * m];
-#pragma unroll
-        for (int d = 1; d < 8; d <<= 1)
-#pragma unroll
-            for (int m = 0; m < 8; ++m)
-                if ((m & d) == 0) {
-                    const float a = e[m], b = e[m + d];
-                    e[m] = __fadd_rn(a, b);
-                    e[m + d] = __fsub_rn(a, b);
-                }
-        __syncthreads();
-#pragma unroll
-        for (int m = 0; m < 8; ++m) buf[tid + 256 * m] = e[m];
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < 8; ++j) uu[j] = buf[c0 + j];
-        float dq[NC];
-#pragma unroll
-        for (int q = 0; q < NC; ++q) {
-            const int8_t* hq = reinterpret_cast<const int8_t*>(&uq[q]);
-            float acc = 0.f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) acc = __fmaf_rn((float)hq[j], uu[j], acc);
-            dq[q] = acc;
-        }
-#pragma unroll
-        for (int m = 16; m; m >>= 1)
-#pragma unroll
-            for (int q = 0; q < NC; ++q) dq[q] = __fadd_rn(dq[q], __shfl_xor_sync(0xffffffffu, dq[q], m));
-        if (lane == 0) {
-#pragma unroll
-            for (int q = 0; q < NC; ++q) sr[q][wp] = dq[q];
-        }
-        __syncthreads();
-#pragma unroll
-        for (int q = 0; q < NC; ++q) dq[q] = sr[q][lane & 7];
-#pragma unroll
-        for (int m = 4; m; m >>= 1)
-#pragma unroll
-            for (int q = 0; q < NC; ++q) dq[q] = __fadd_rn(dq[q], __shfl_xor_sync(0xffffffffu, dq[q], m));
-        float dz = dq[0];
-#pragma unroll
-        for (int q = 1; q < NC; ++q) dz = tid == (unsigned)q ? dq[q] : dz;
-        if (tid < NC && col0 + tid < (unsigned)C) p[s * COLP + col0 + tid] = dz;
-    }
+    if (ABL55 != 4 && !caido && blockIdx.x < 4 * NG)
+        unidad_a(blockIdx.x / NG, blockIdx.x % NG, blockIdx.x % NG == 0, p, h, ho, xn, y, iny, w,
+                 qd, sg_d, pendiente, C, eps, sm, sr, buf);
 #endif  // ABL55 == 0 || ABL55 >= 3
 
 #if ABL55 != 2
-    // barrera de grilla, con tope
+    // barrera de grilla, con tope de tiempo (reloj global, ns). Todos los bloques suman al
+    // contador (tambien los que ya vienen caidos: el contador queda multiplo de NB).
     __syncthreads();
     if (tid == 0) {
         __threadfence();
         const unsigned long long ticket = atomicAdd(ctr, 1ull);
         const unsigned long long meta = (ticket / NB + 1) * NB + META55;
-        unsigned vueltas = 0;
-        while (*(volatile unsigned long long*)ctr < meta) {
-            if (++vueltas > TOPE55) {
-                atomicOr(err, 1u);
-                break;
-            }
+        if (!caido) {
+            const unsigned long long t0 = reloj_ns();
+            while (*(volatile unsigned long long*)ctr < meta) {
+                if (reloj_ns() - t0 > TOPE55_NS) {
+                    atomicOr(err, 1u);
+                    sc = 1u;
+                    break;
+                }
 #if SUENO55
-            __nanosleep(32);
+                __nanosleep(32);
 #endif
+            }
         }
         __threadfence();
     }
     __syncthreads();
+    caido = sc != 0;
+#endif
+#if ABL55 == 0
+    if (caido) todo_a(ps, h, ho, xn, y, iny, w, qd, sg_d, pendiente, C, eps, sm, sr, buf);
 #endif
 
 #if ABL55 == 0 || ABL55 == 4
@@ -289,11 +340,9 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
 #endif
     asm volatile("cp.async.wait_all;\n" ::);
     __syncthreads();  // ssd y wq los copiaron otros hilos
-#if ZBLOQUE55
     // z de las 256 columnas una vez por bloque (hilo k = columna k), a shared: los 1024
     // warps leyendo los mismos 4 KB de parciales de la L2 sin pasar por la L1 eran el cuello
-    zs[tid] = z_de(p, tid, ssd[tid]);
-#endif
+    zs[tid] = caido ? z_ps(ps, tid, ssd[tid]) : z_de(p, tid, ssd[tid]);
     __syncthreads();
 
     // B. unidad 2b + u de SK-54, warp sB = stream
@@ -309,11 +358,7 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     float b[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-#if ZBLOQUE55
         const float vv = __fmul_rn(zs[lane * 8 + i], 0.25f);
-#else
-        const float vv = __fmul_rn(z_de(p, lane * 8 + i, ssd[lane * 8 + i]), 0.25f);
-#endif
         const float a = __fmul_rn(vv, rec_det(__fadd_rn(1.f, exp_det(-vv))));
         b[i] = hsg[i] < 0 ? -a : a;
     }
@@ -349,7 +394,8 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     }
     if (lane < 8) lg[u][sB][lane] = gs;
     if (blockIdx.x == 0 && wp == 0 && lane < 4 && C > 256)
-        zi[lane] = __float2bfloat16_rn(z_de(p, 256 + lane, sd[256 + lane]));
+        zi[lane] = __float2bfloat16_rn(caido ? z_ps(ps, 256 + lane, sd[256 + lane])
+                                             : z_de(p, 256 + lane, sd[256 + lane]));
     __syncthreads();
     if (th < 32) {
         float* pl = &lg[u][(th / 8) % 4][th % 8];
