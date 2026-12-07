@@ -55,7 +55,10 @@ def atenuacion(capa: int, ini: int, fin: int, a: float) -> float:
 
 
 def proyectar(w: torch.Tensor, B: torch.Tensor, alfa, norma: str = "") -> torch.Tensor:
-    """W' = W - alfa B (B^T W) sobre la dimension de salida, en fp32.
+    """W' = W - alfa B (B^T W) sobre la dimension de salida.
+
+    La cuenta va en CPU y fp64 (con los hilos fijos de `referencia.determinismo`, los
+    mismos bits en cada corrida); sale en fp32 en el dispositivo de `w`.
 
     Args:
         w: [salida, entrada] o [expertos, salida, entrada].
@@ -64,13 +67,14 @@ def proyectar(w: torch.Tensor, B: torch.Tensor, alfa, norma: str = "") -> torch.
         norma: "col" devuelve a cada columna (una direccion de entrada) la norma que
             tenia; "row", a cada fila.
     """
-    x = w.to(torch.float32)
-    B = B.to(x.device, torch.float32)
+    dev = w.device
+    x = w.to("cpu", torch.float64)
+    B = B.to("cpu", torch.float64)
     if x.ndim == 2:
         y = x - float(alfa) * (B @ (B.T @ x))
     else:
         if torch.is_tensor(alfa) and alfa.numel() > 1:
-            alfa = alfa.to(x.device, torch.float32).view(-1, 1, 1)
+            alfa = alfa.to("cpu", torch.float64).view(-1, 1, 1)
         else:
             alfa = float(alfa)
         dentro = torch.einsum("hk,ehi->eki", B, x)
@@ -80,7 +84,7 @@ def proyectar(w: torch.Tensor, B: torch.Tensor, alfa, norma: str = "") -> torch.
         antes = torch.linalg.vector_norm(x, dim=eje, keepdim=True).clamp_min(1e-8)
         ahora = torch.linalg.vector_norm(y, dim=eje, keepdim=True).clamp_min(1e-8)
         y = y * (antes / ahora)
-    return y
+    return y.to(dev, torch.float32)
 
 
 def _nula(alfa) -> bool:

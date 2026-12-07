@@ -194,6 +194,26 @@ class GuardarEntradas(referencia.Observador):
                 referencia.soltar_paginas(self.dir / f"{nombre}.npy")
 
 
+class HuellaHessiana(referencia.Observador):
+    """Deja capa_NN/hess.sha256 al terminar de calibrar cada capa (nivel 1 de
+    determinismo: dos corridas en la misma maquina dan las mismas Hessianas)."""
+
+    def __init__(self, trabajo):
+        self.trabajo = trabajo
+
+    def fin_paso(self, paso) -> None:
+        if paso.tipo == "capa":
+            d = sim.dir_capa(self.trabajo, paso.capa)
+            ruta = d / "hess.pt"
+            if (d / "CALIBRADA").exists() and ruta.exists():
+                h = hashlib.sha256()
+                with open(ruta, "rb") as f:
+                    for b in iter(lambda: f.read(1 << 24), b""):
+                        h.update(b)
+                (d / "hess.sha256").write_text(h.hexdigest() + "\n")
+                referencia.soltar_paginas(ruta)
+
+
 class SinHessianas(referencia.Observador):
     """Con --capas-hasta (corrida de medida): borra el hess.pt de cada capa recien
     calibrada (2,4 GB por capa); las pruebas de una capa usan las entradas guardadas.
@@ -238,6 +258,7 @@ class Cronometro(referencia.Observador):
 def calibrar(a, obs=()) -> None:
     trabajo = pathlib.Path(a.trabajo)
     trabajo.mkdir(parents=True, exist_ok=True)
+    det = referencia.determinismo(a.dispositivo, a.hilos)
     modelo = referencia.modelo_de(a)
     ids = calib_de(a)
     pasos, extra, etiqueta = loop.preparar(a, modelo)
@@ -255,6 +276,7 @@ def calibrar(a, obs=()) -> None:
         "apartar": a.apartar,
         "hess_pasadas": r.hess_pasadas,
         "hc": r.hc == "w4a8",
+        "determinismo": det,
     }
     if hasta:
         plan["capas_hasta"] = hasta
@@ -280,7 +302,7 @@ def calibrar(a, obs=()) -> None:
         )
         crono.espera[i] = crono.espera.get(i, 0.0) + time.time() - t0
 
-    extra_obs = [crono]
+    extra_obs = [crono, HuellaHessiana(trabajo)]
     if hasta and not a.conservar_hessianas:
         extra_obs.append(SinHessianas(trabajo))
     if getattr(a, "guardar_entradas", ""):
@@ -440,6 +462,7 @@ def cuantizar(a) -> None:
     if a.n0 is None:
         raise SystemExit("--n0 es obligatorio (sin valor por defecto: barrerlo)")
     salida.mkdir(parents=True, exist_ok=True)
+    referencia.determinismo(a.dispositivo, a.hilos)
     modelo = referencia.modelo_de(a)
     if plan.get("edicion") != (modelo.edicion and modelo.edicion.sha256):
         raise SystemExit(f"--edicion distinta de la de calibrar ({plan})")
@@ -1074,6 +1097,8 @@ def argumentos() -> argparse.ArgumentParser:
                     help="CAPAS:N, p. ej. 21,23:256: entrada del MLP y ruteo de esas "
                     "capas en las primeras N ventanas, en <trabajo>/entradas")
     ap.add_argument("--trozo-gb", type=float, default=4.0, help="tope de cada resto")
+    ap.add_argument("--hilos", type=int, default=8,
+                    help="hilos de torch en CPU (fijos: mismos bits)")
     ap.add_argument("--json", action="store_true", help="estado en JSON")
     ap.add_argument(
         "--hess-en", default="cpu", help="donde se leen las Hessianas al cuantizar"

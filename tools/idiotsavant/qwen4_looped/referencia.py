@@ -187,6 +187,27 @@ def e4m3_a_fp32() -> np.ndarray:
     return (np.where(b & 0x80, -v, v)).astype(np.float32)
 
 
+def determinismo(dev: str = "cpu", hilos: int = 8) -> dict:
+    """Nivel 1 (misma maquina, mismos bits): algoritmos deterministas de torch,
+    cuBLAS con espacio de trabajo fijo, sin TF32, cuSOLVER para Cholesky y un numero
+    fijo de hilos en CPU. Hay que llamarla antes de tocar la placa. Devuelve lo que
+    hay que anotar en la ficha de la corrida (versiones y placa)."""
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_num_threads(hilos)
+    ficha = {"torch": torch.__version__, "hilos": hilos,
+             "cublas_workspace": os.environ["CUBLAS_WORKSPACE_CONFIG"]}
+    if str(dev).startswith("cuda") and torch.cuda.is_available():
+        torch.backends.cuda.preferred_linalg_library("cusolver")
+        ficha |= {"cuda": torch.version.cuda, "placa": torch.cuda.get_device_name(dev),
+                  "linalg": "cusolver"}
+    return ficha
+
+
 def _pedir_filas(ruta, ini: int, forma, filas: np.ndarray, tipo) -> None:
     """POSIX_FADV_WILLNEED de cada fila (ordenadas, contiguas juntas): el disco las
     lee en paralelo antes de copiarlas. Sin esto, la tabla de n-gramas (filas de
@@ -637,14 +658,18 @@ class Corrida:
         tmp = self.dir / f"{nombre}.tmp.npy"
         forma = (self.N, self.L, ancho)
         mm = np.lib.format.open_memmap(tmp, "w+", self.mod.np_dtype, forma)
+        h = hashlib.sha256()
         for s0 in range(0, self.N, self.micro):
             s1 = min(self.N, s0 + self.micro)
             mm[s0:s1] = self.a_numpy(lotes(s0, s1))
+            h.update(np.ascontiguousarray(mm[s0:s1]).tobytes())
             soltar_filas(mm, s0, s1, escrito=True)
         mm.flush()
         del mm
         soltar_paginas(tmp)
         os.replace(tmp, self.dir / f"{nombre}.npy")
+        with open(self.dir / "huellas.tsv", "a") as f:
+            f.write(f"{nombre}\t{h.hexdigest()}\n")
 
     def _modulo(self, paso: Paso) -> nn.Module:
         if paso.tipo == "capa":

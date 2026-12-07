@@ -535,3 +535,20 @@ def test_capa_expertos_con_entradas_guardadas(chico, tmp_path, capsys, monkeypat
         for c in ("gate_up", "down", "bloque"):
             assert 0 < float(f[c]) < 1, f
     assert filas[0]["gate_up"] != filas[-2]["gate_up"]
+
+
+def test_calibrar_dos_veces_da_los_mismos_bits(chico, tmp_path):
+    """Nivel 1 de determinismo: dos calibraciones iguales dejan las mismas huellas
+    de los estados de cada paso y de las Hessianas de cada capa."""
+    huellas = []
+    for k in range(2):
+        t = tmp_path / f"t{k}"
+        correr(chico, "calibrar", "--capas-hasta", "2", trabajo=t,
+               salida=tmp_path / f"s{k}")
+        hess = [(t / f"capa_{i:02d}" / "hess.sha256").read_text() for i in range(2)]
+        estados = (t / "corrida" / "huellas.tsv").read_text()
+        assert estados.count("\n") >= 3
+        plan = json.loads((t / "plan.json").read_text())
+        assert plan["determinismo"]["hilos"] == 8
+        huellas.append((hess, estados))
+    assert huellas[0] == huellas[1]
