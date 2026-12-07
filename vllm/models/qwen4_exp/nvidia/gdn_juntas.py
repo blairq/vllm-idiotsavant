@@ -32,6 +32,9 @@ class Qwen4GDNJuntas(QwenGatedDeltaNetAttention):
     # [SK-70] buffer de salida persistente (nace en cero); None con las dos llaves
     # apagadas (VLLM_Q4_GDN_SIN_CEROS, VLLM_Q4_GDN_SK70; gdn_sk70_q4.al_cargar).
     _q4_gdn_sal: torch.Tensor | None = None
+    # [SK-71] entrada int8 rotada de out_proj W4A8 (None salvo VLLM_Q4_GDN_SK71 con A8).
+    _q4_gdn_q8: torch.Tensor | None = None
+    _q4_gdn_esc8: torch.Tensor | None = None
 
     def forward_cuda(
         self,
@@ -51,6 +54,16 @@ class Qwen4GDNJuntas(QwenGatedDeltaNetAttention):
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )
+        if use_fused_gdn_decode and self._q4_gdn_q8 is not None:
+            # [SK-71] la norma y la rotacion + int8 de out_proj en el mismo kernel
+            core_attn_out = self._q4_gdn_sal[:num_tokens]
+            q8 = self._q4_gdn_q8[:num_tokens]
+            esc8 = self._q4_gdn_esc8[:num_tokens]
+            torch.ops.vllm.qwen4_gdn_decode_q8(
+                juntas, core_attn_out, q8, esc8,
+                layer_name=_encode_layer_name(self.prefix),
+            )
+            return gdn_sk70_q4.out_proj_q8(self.out_proj, q8, esc8)
         if use_fused_gdn_decode and self._q4_gdn_sal is not None:
             # [SK-70] sin rellenos; en decode, sk70 o los tres Triton de siempre
             core_attn_out = self._q4_gdn_sal[:num_tokens]

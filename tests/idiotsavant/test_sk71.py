@@ -9,6 +9,8 @@ Que garantiza:
   El contador queda en cero.
 - Alternando decode de 1 fila por sk70_gdn_decode1 (sobre un estado de la conv de K + 3
   columnas) y verificacion por SK-71, bit a bit contra la emulacion.
+- Con el paso [5] (out_proj W4A8), la entrada int8 rotada es bit a bit la de
+  sk42bf_had_q8 sobre la salida, y los tiempos de SK-71 con y sin [5] y de SK-42bf.
 - Capturado en un grafo CUDA y repetido da lo mismo que suelto.
 - Fila de tiempos (eventos CUDA, 200 repeticiones en grafo, un pedido, una capa): SK-70
   con T = 1 (para retirarlo si SK-71 no pierde) y SK-71 con T = 1, 2, 4, 8 contra lo
@@ -86,7 +88,8 @@ class Placa:
             pad=_t(pad) if con_padre else ctypes.c_uint64(0),  # NULL: cadena
             slots=_t(np.array([p[2] for p in pedidos], np.int32)))
 
-    def lanzar(self, a):
+    def lanzar(self, a, q8=None):
+        """``q8 = (signos, q, esc, gscale, cnt2)``: con el paso [5]."""
         cs = self.cs_sd.transpose(-1, -2)
         x = a["x"]
         self.k.lanzar((8, 8, a["n"]), [
@@ -94,7 +97,7 @@ class Placa:
             cs.stride(1), cs.stride(2), self.st, self.st.stride(0), a["sidx"], 1,
             a["nacc"], a["cam"], a["pad"], a["slots"], self.cinta,
             self.cinta.stride(0), self.nega, self.dtb, self.nw, self.o32, self.cnt,
-            self.y])
+            self.y, *(q8 if q8 is not None else (ctypes.c_uint64(0),) * 5)])
 
     def igual(self, par, nega, mundo, pedidos, con_padre):
         a = self.preparar(pedidos, con_padre)
@@ -190,6 +193,51 @@ def test_alternar_decode_por_sk70_y_verificacion_por_sk71():
         assert np.array_equal(_np16(p.y[:1]), y)
         assert np.array_equal(_np16(p.cs_sd).transpose(0, 2, 1), cs_e)
         assert np.array_equal(p.st.cpu().numpy().view(np.uint32), st_e.view(np.uint32))
+
+
+def test_q8_igual_a_sk42bf_y_tiempos():
+    """[5]: la entrada int8 de out_proj que escribe SK-71 es bit a bit la de
+    sk42bf_had_q8 lanzado sobre su salida y; tiempos de SK-71 con y sin [5] y de
+    SK-42bf, T = 8 y T = 1."""
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    rng = np.random.default_rng(96)
+    par, nega = b71._par(rng)
+    k42 = Kernel("sk42bf_had_q8.cu", "sk42bf_had_q8", warps=8)
+    signos = _t(rng.choice([-1, 1], 2048).astype(np.int32))
+    gscale = _t(np.array([0.37], np.float32))
+    s = torch.cuda.Stream()
+    lineas = []
+    for T in (1, 8):
+        mundo = _mundo(rng, T)
+        p = Placa(par, nega, mundo)
+        a = p.preparar([(b70.fila(rng, T), 1, 0, [], None)], False)
+        q = torch.zeros(64, 2048, dtype=torch.int8, device=DEV)
+        esc = torch.zeros(64, device=DEV)
+        cnt2 = torch.zeros(8, dtype=torch.int32, device=DEV)
+        extra = (signos, q, esc, gscale, cnt2)
+        p.lanzar(a, extra)
+        q42 = torch.zeros(T, 2048, dtype=torch.int8, device=DEV)
+        e42 = torch.zeros(T, 1, device=DEV)
+        y = p.y[:T].reshape(T, 2048)
+        k42.lanzar((T, 1), [y, signos, q42, e42, gscale, y.stride(0)])
+        torch.cuda.synchronize()
+        assert torch.equal(q[:T], q42) and torch.equal(esc[:T], e42[:, 0])
+        assert not cnt2.any()
+        graficos = {}
+        for nombre, fn in (("sk71", lambda: p.lanzar(a)),
+                           ("sk71+[5]", lambda: p.lanzar(a, extra)),
+                           ("sk42bf", lambda: k42.lanzar(
+                               (T, 1), [y, signos, q42, e42, gscale, y.stride(0)]))):
+            with torch.cuda.stream(s):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=s):
+                    fn()
+            graficos[nombre] = _medir(g)
+        lineas.append(f"  T={T}: " + ", ".join(f"{k} {v:.2f}" for k, v in
+                                               graficos.items()))
+    print("\nus por lanzamiento (grafo, 200 reps):")
+    print("\n".join(lineas))
 
 
 def _triton_hoy(par, capa, cs_sd, st, x, cu, sidx, nacc, slots, sal):

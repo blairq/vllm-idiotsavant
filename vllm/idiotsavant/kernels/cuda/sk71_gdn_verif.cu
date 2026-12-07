@@ -37,16 +37,20 @@
 //   nacc   int32 [N] (>= 1); camino int32 [N][8] o NULL; padre int32 [N][8] o NULL
 //   slots  int32 [N]; cinta fp32 con cin_slot elementos por slot y FILA por fila
 //   o32    fp32 [filas][16][128]; cnt uint32 [N][8] (nace y queda en cero); y bf16 [filas][16][128]
+//   q8     NULL o int8 [filas][2048] y esc8 fp32 [filas]: la entrada de out_proj W4A8 (VLLM_Q4_A8),
+//          con signos int32 [2048] y gscale fp32 [1] de out_proj; cnt2 uint32 [N] (nace y queda en
+//          cero). El ultimo de los 8 bloques de la norma del pedido rota sus T filas (paso [5]).
 //
 // Punto flotante del contrato: el de sk70 por fila (conv y SiLU, l2, softplus, exp, sigmoide,
 // recurrencia, norma), con la recurrencia escrita una sola vez (regla) para el rollback, las filas
-// y el rehacer del arbol. Conversiones: solo las de exp_det. Nada aproximado ni division. Las
+// y el rehacer del arbol. Conversiones: las de exp_det y la de la escala de [5] (umax a fp32, con sus
+// tres productos: el contrato de SK-42bf). Nada aproximado ni division. Las
 // cuentas son del texto del PTX (regla aparece 3 veces inline, conv_silu 2): el doble que sk70 no es
 // mas punto flotante por fila.
-// Recursos (ptxas, sm_86): 94 registros, sin derrame, 17.572 B de shared.
+// Recursos (ptxas, sm_86): 120 registros, sin derrame, 25.828 B de shared (con [5]; 94 y 17.572 sin).
 //
-// PTX-FP sk71_gdn_verif: aritmetica=654 conversion=12 movimiento=194
-// SASS-FP sk71_gdn_verif: aritmetica=691 conversion=12
+// PTX-FP sk71_gdn_verif: aritmetica=657 conversion=13 movimiento=197
+// SASS-FP sk71_gdn_verif: aritmetica=694 conversion=13
 
 #define NV 16                   // cabezas V por placa
 #define KD 128
@@ -157,6 +161,128 @@ __device__ __forceinline__ void regla(float4 (&hh)[4], const float4 k4, const fl
     }
 }
 
+// [5] (opcional) la entrada int8 rotada de out_proj, la cuenta de SK-42bf (sk42bf_had_q8.cu) copiada
+// sin cambios sobre la fila y bf16 de 2048: bit a bit lo que daria SK-42bf despues. Pasos en ese
+// archivo; aca la fila la escribieron los otros bloques del pedido, por eso __ldcg.
+__device__ __forceinline__ void rotar_q8(const unsigned short* __restrict__ x, const int* __restrict__ signos,
+                                         signed char* __restrict__ q, float* __restrict__ esc,
+                                         const float* __restrict__ gscale, int (&su)[8][256],
+                                         unsigned (&sem)[8], unsigned (&smx)[8]) {
+    const unsigned lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const unsigned c0 = threadIdx.x * 8;
+    const uint4 ux = __ldcg(reinterpret_cast<const uint4*>(x + c0));  // lo escribieron otros bloques
+    const unsigned short* hx = reinterpret_cast<const unsigned short*>(&ux);
+    uint4 us[2];
+    us[0] = *reinterpret_cast<const uint4*>(signos + c0);
+    us[1] = *reinterpret_cast<const uint4*>(signos + c0 + 4);
+    const unsigned* sg = reinterpret_cast<const unsigned*>(us);
+
+    // 1. mag y exponente de cada bf16
+    unsigned mg[8], ee[8], em = 1;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const unsigned b = hx[r];
+        const unsigned e = min((b >> 7) & 255u, 254u);
+        mg[r] = (((e + 255u) >> 8) << 7) | (b & 127u);
+        ee[r] = max(e, 1u);
+        em = max(em, ee[r]);
+    }
+    // 2. E de la fila
+#pragma unroll
+    for (int m = 16; m; m >>= 1) em = max(em, __shfl_xor_sync(0xffffffffu, em, m));
+    sem[wp] = em;
+    __syncthreads();
+    unsigned E = 64;
+#pragma unroll
+    for (int w2 = 0; w2 < 8; ++w2) E = max(E, sem[w2]);
+
+    // 3 y 4. punto fijo relativo a E, con el signo del dato y el de s
+    int v[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int s = (int)ee[r] - (int)E + 11;
+        const unsigned izq = mg[r] << max(s, 0);
+        const unsigned k = (unsigned)min(max(-s, 1), 16);
+        const unsigned der = (mg[r] + (1u << (k - 1))) >> k;
+        const unsigned mag = s >= 0 ? izq : der;
+        const unsigned neg = (hx[r] >> 15) ^ (sg[r] >> 31);
+        v[r] = (int)((mag ^ (0u - neg)) + neg);
+    }
+
+    // 5. transformada: bits 0-2 en registros
+#pragma unroll
+    for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (!(i & h)) {
+                const int a = v[i], b = v[i + h];
+                v[i] = a + b;
+                v[i + h] = a - b;
+            }
+    // bits 3-7 entre lanes: el lane con el bit en 0 recibe a + b, el otro a - b
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int n = -(int)((lane >> k) & 1u);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int o = __shfl_xor_sync(0xffffffffu, v[r], 1 << k);
+            v[r] = o + ((v[r] ^ n) - n);
+        }
+    }
+    // bits 8-10 entre warps
+#pragma unroll
+    for (int r = 0; r < 8; ++r) su[wp][lane * 8 + r] = v[r];
+    __syncthreads();
+    int u[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) u[r] = 0;
+#pragma unroll
+    for (unsigned w2 = 0; w2 < 8; ++w2) {
+        const int n = -(int)(__popc(wp & w2) & 1);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) u[r] += (su[w2][lane * 8 + r] ^ n) - n;
+    }
+
+    // 6. maximo de |u| e int8 = redondeo de 127 |u| / umax, bit a bit del cociente
+    unsigned a[8], mx = 0;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int n = u[r] >> 31;
+        a[r] = (unsigned)((u[r] ^ n) - n);
+        mx = max(mx, a[r]);
+    }
+#pragma unroll
+    for (int m = 16; m; m >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, m));
+    smx[wp] = mx;
+    __syncthreads();
+    unsigned umax = 1;
+#pragma unroll
+    for (int w2 = 0; w2 < 8; ++w2) umax = max(umax, smx[w2]);
+
+    unsigned long long pk = 0;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        unsigned long long resto = 254ull * a[r] + umax;
+        unsigned qq = 0;
+#pragma unroll
+        for (int bit = 6; bit >= 0; --bit) {
+            const unsigned long long d = (unsigned long long)umax << (bit + 1);
+            const unsigned long long cabe = resto >= d;
+            resto -= d & (0ull - cabe);
+            qq |= (unsigned)cabe << bit;
+        }
+        const unsigned neg = (unsigned)u[r] >> 31;
+        pk |= (unsigned long long)(((qq ^ (0u - neg)) + neg) & 255u) << (8 * r);
+    }
+    *reinterpret_cast<unsigned long long*>(q + c0) = pk;
+
+    // 7. escala de la fila
+    if (threadIdx.x == 0) {
+        const float p = __int_as_float((int)(E - 18u) << 23);
+        *esc = __fmul_rn(__fmul_rn(__fmul_rn((float)umax, 0x1.6ce3aep-13f), p), gscale[0]);
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256, 1)
 sk71_gdn_verif(const unsigned short* __restrict__ qkvz, const unsigned short* __restrict__ ba, int sq,
                const int* __restrict__ cu, const unsigned short* __restrict__ cw, unsigned short* cs,
@@ -164,7 +290,9 @@ sk71_gdn_verif(const unsigned short* __restrict__ qkvz, const unsigned short* __
                const int* __restrict__ nacc, const int* __restrict__ camino, const int* __restrict__ padre,
                const int* __restrict__ slots, float* cinta, int cin_slot,
                const float* __restrict__ nega, const float* __restrict__ dtb,
-               const float* __restrict__ nw, float* o32, unsigned* cnt, unsigned short* y) {
+               const float* __restrict__ nw, float* o32, unsigned* cnt, unsigned short* y,
+               const int* __restrict__ signos, signed char* q8, float* esc8,
+               const float* __restrict__ gscale, unsigned* cnt2) {
     __shared__ float QK[TM][2 * KD];             // q y k de la cabeza K tras la conv, por fila
     __shared__ __align__(16) float QN[TM][KD];   // q~ (con la escala)
     __shared__ __align__(16) float KN[TM][KD];   // k~
@@ -334,6 +462,23 @@ sk71_gdn_verif(const unsigned short* __restrict__ qkvz, const unsigned short* __
         const unsigned short* xr = qkvz + (size_t)(bos + r) * sq;
         const float yy = __fmul_rn(__fmul_rn(__fmul_rn(o, rstd), nw[rr]), sigmoide_det(bf(xr[OFF_Z + hv * VD + rr])));
         y[i] = (unsigned short)a_bf(yy);
+        __syncthreads();
+    }
+
+    // [5] el ultimo de los 8 bloques que hacen la norma del pedido: rotacion + int8 de sus T filas
+    if (q8 == nullptr) return;
+    __threadfence();
+    __syncthreads();
+    if (t == 0) ULT = (atomicAdd(cnt2 + n, 1u) == NS - 1) ? 1u : 0u;
+    __syncthreads();
+    if (ULT == 0u) return;
+    __threadfence();
+    if (t == 0) cnt2[n] = 0u;
+    __shared__ int su[8][256];
+    __shared__ unsigned sem[8], smx[8];
+    for (int r = 0; r < T; ++r) {
+        const size_t f = (size_t)(bos + r);
+        rotar_q8(y + f * NV * VD, signos, q8 + f * NV * VD, esc8 + f, gscale, su, sem, smx);
         __syncthreads();
     }
 }

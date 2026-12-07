@@ -31,6 +31,12 @@ y solo escriben kernels (el argumento de PN163).
   de 8 filas, arbol, cache de prefijos en modo align, mas de un pedido especulando,
   PN122 apagado; en el paso: mezcla de prefill y especulativo, T != L - 2).
 
+  Si out_proj es W4A8 (``VLLM_Q4_A8``), SK-71 escribe ademas su entrada int8 rotada
+  (la cuenta de SK-42bf, bit a bit, paso [5] del kernel) y out_proj la consume sin
+  lanzar SK-42bf (op ``qwen4_gdn_decode_q8``, ``out_proj_q8``); el decode de 1 fila
+  va entonces por SK-71 (SK-70 no lo hace). Los numeros no cambian: misma salida bf16,
+  misma rotacion. En prefill el op corre SK-42bf sobre la salida de siempre.
+
 Fuera de decode (prefill, mezcla sin especular, sin metadatos) se va por el camino de
 siempre, con su relleno. Lo que se prepara al cargar: -exp(A_log), dt_bias y el peso de
 la norma en fp32, el kernel cargado, el buffer de salida y el intermedio y el contador
@@ -77,6 +83,10 @@ def _placa(dev: torch.device, sk70: bool, filas: int, pedidos: int = 0) -> dict:
             d["k70"] = k70
             d["o32_70"] = torch.zeros(NMAX, NV, VD, dtype=torch.float32, device=dev)
             d["cnt70"] = torch.zeros(NMAX, H, dtype=torch.int32, device=dev)
+            # [5] entrada int8 rotada de out_proj (solo las capas con out_proj A8)
+            d["q8"] = torch.zeros(filas, NV * VD, dtype=torch.int8, device=dev)
+            d["esc8"] = torch.zeros(filas, 1, dtype=torch.float32, device=dev)
+            d["cnt2"] = torch.zeros(pedidos, dtype=torch.int32, device=dev)
             d["o32"] = torch.zeros(pedidos * TMAX, NV, VD, dtype=torch.float32,
                                    device=dev)
             d["cnt"] = torch.zeros(pedidos, H, dtype=torch.int32, device=dev)
@@ -95,6 +105,7 @@ def _placa(dev: torch.device, sk70: bool, filas: int, pedidos: int = 0) -> dict:
 
 
 OP = "vllm::qwen4_gdn_decode"
+OP_Q8 = "vllm::qwen4_gdn_decode_q8"
 
 
 def sumar_op_de_corte(cc) -> None:
@@ -108,10 +119,13 @@ def sumar_op_de_corte(cc) -> None:
     if not (envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70
             or envs.VLLM_Q4_GDN_SK71):
         return
-    if OP not in cc._attention_ops:
-        cc._attention_ops = [*cc._attention_ops, OP]
-    if cc.splitting_ops and OP not in cc.splitting_ops:  # [] = sin cortes: se respeta
-        cc.splitting_ops.append(OP)
+    ops = [OP, OP_Q8] if envs.VLLM_Q4_GDN_SK71 else [OP]
+    nuevos = [o for o in ops if o not in cc._attention_ops]
+    if nuevos:
+        cc._attention_ops = [*cc._attention_ops, *nuevos]
+    for o in ops:
+        if cc.splitting_ops and o not in cc.splitting_ops:  # [] = sin cortes
+            cc.splitting_ops.append(o)
 
 
 def motivo_geometria(capa) -> str | None:
@@ -166,7 +180,7 @@ def al_cargar(modelo: torch.nn.Module) -> None:
         t71, motivo71 = filas_sk71(vc)
         if motivo71 is not None:
             raise ValueError(f"VLLM_Q4_GDN_SK71=1 no se puede usar: {motivo71}")
-    n70 = n71 = 0
+    n70 = n71 = nq8 = 0
     sueltas = [c for c in capas if c._q4_juntas is None]
     capas = [c for c in capas if c._q4_juntas is not None]
     if sueltas:  # sin juntar (pesos sin Marlin): siguen por el camino de siempre
@@ -197,12 +211,21 @@ def al_cargar(modelo: torch.nn.Module) -> None:
                    vc.scheduler_config.max_num_seqs if sk71 else 0)
         c._q4_gdn_sal = d["sal"]
         c._q4_gdn_placa = d
+        if sk71 and getattr(c.out_proj, "_q4a8_signos", None) is not None:
+            if not getattr(c.out_proj, "reduce_results", True) or getattr(
+                    c.out_proj, "bias", None) is not None:
+                raise ValueError(f"VLLM_Q4_GDN_SK71=1 y {c.prefix}.out_proj A8 con "
+                                 "sesgo o sin reduccion: out_proj_q8 no lo cubre")
+            c._q4_gdn_q8, c._q4_gdn_esc8 = d["q8"], d["esc8"]
+            nq8 += 1
     log.info("[SK-70] GDN decode: %d capas sin rellenos, %d por sk70_gdn_decode1, %d "
              "sin juntar por el camino de siempre (buffer de salida de %d filas)",
              len(capas), n70, len(sueltas), filas)
     if sk71:
         log.info("[SK-71] GDN: %d capas por sk71_gdn_verif con %d filas por pedido, %d "
-                 "sin juntar por el camino de siempre", n71, t71, len(sueltas))
+                 "sin juntar por el camino de siempre, %d con la entrada int8 de "
+                 "out_proj",
+                 n71, t71, len(sueltas), nq8)
 
 
 def filas_sk71(vc) -> tuple[int, str | None]:
@@ -277,7 +300,7 @@ def _mal71(capa, motivo: str) -> RuntimeError:
     return RuntimeError(f"VLLM_Q4_GDN_SK71=1 pero {capa.prefix}: {motivo}")
 
 
-def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool) -> None:
+def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool, q8=None) -> None:
     """La familia SK-71 sobre los pedidos del paso: decode (T = 1, por el cuerpo de
     SK-70 si son a lo sumo NMAX pedidos) o verificacion (T = K + 1, sk71_gdn_verif).
     Con T = 1 las dos dejan lo mismo: el estado tras la fila, la conv en las columnas
@@ -324,7 +347,7 @@ def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool) -> None:
             or slots.dtype != torch.int32 or juntas.stride(-1) != 1):
         raise _mal71(capa, f"formas {tuple(cs.shape)} {cs.dtype} {tuple(st.shape)} "
                            f"{st.dtype} {sidx.dtype}")
-    por70 = not spec and n <= NMAX and "k70" in d
+    por70 = not spec and n <= NMAX and "k70" in d and q8 is None
     if (tt, n) not in _vistos71:
         _vistos71.add((tt, n))
         log.info("[SK-71] paso de %d pedidos con T=%d filas (%s)", n, tt,
@@ -344,11 +367,16 @@ def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool) -> None:
         cs.stride(1), cs.stride(2), st, st.stride(0), sidx, sidx.stride(0), nacc,
         ctypes.c_uint64(0), ctypes.c_uint64(0), slots, cinta, cin_slot, nega, dtb, nw,
         d["o32"], d["cnt"], core_attn_out,
+        *((ctypes.c_uint64(0),) * 5 if q8 is None else (
+            capa.out_proj._q4a8_signos, q8[0], q8[1],
+            capa.out_proj.input_global_scale, d["cnt2"])),
     ])
 
 
-def gdn_decode_q4(juntas: torch.Tensor, core_attn_out: torch.Tensor, capa) -> None:
-    """Cuerpo del op: conv + recurrencia + norma de una capa, escribe core_attn_out."""
+def gdn_decode_q4(juntas: torch.Tensor, core_attn_out: torch.Tensor, capa,
+                  q8=None) -> None:
+    """Cuerpo del op: conv + recurrencia + norma de una capa, escribe core_attn_out
+    (y con ``q8 = (q, esc)``, la entrada int8 rotada de out_proj)."""
     from vllm.forward_context import get_forward_context
 
     n0, nba = capa._q4_juntas
@@ -357,7 +385,7 @@ def gdn_decode_q4(juntas: torch.Tensor, core_attn_out: torch.Tensor, capa) -> No
     md = md_raw.get(capa.prefix) if isinstance(md_raw, dict) else None
     if md is not None and getattr(capa, "_q4_sk71", None) is not None:
         if _decode_simple(md) or _spec_puro(md):
-            lanzar_sk71(capa, juntas, md, core_attn_out, _spec_puro(md))
+            lanzar_sk71(capa, juntas, md, core_attn_out, _spec_puro(md), q8)
             return
         if md.num_spec_decodes > 0:
             raise _mal71(capa, "paso que mezcla verificacion con prefill o decode")
@@ -381,6 +409,33 @@ def gdn_decode_q4(juntas: torch.Tensor, core_attn_out: torch.Tensor, capa) -> No
     core_attn_out.zero_()
     capa._forward_core_fused_norm_packed(
         mixed_qkvz=mixed_qkvz, ba=ba, core_attn_out=core_attn_out)
+    if q8 is not None:  # fuera de SK-71: SK-42bf sobre la salida, como haria out_proj
+        _q8_siempre(capa, core_attn_out, q8)
+
+
+def _q8_siempre(capa, core_attn_out, q8) -> None:
+    from vllm.idiotsavant import a8_q4
+
+    n = core_attn_out.shape[0]
+    if n:
+        x = core_attn_out.reshape(n, NV * VD)
+        a8_q4._kernel("sk42bf_had_q8.cu", "sk42bf_had_q8", 8).lanzar(
+            (n, 1), [x, capa.out_proj._q4a8_signos, q8[0], q8[1],
+                     capa.out_proj.input_global_scale, x.stride(0)])
+
+
+def out_proj_q8(lin, q: torch.Tensor, esc: torch.Tensor) -> torch.Tensor:
+    """out_proj (RowParallelLinear W4A8) sobre su entrada int8 ya rotada: lo que hace
+    MarlinA8Q4Kernel.apply_weights sin SK-42bf, y la reduccion de RowParallelLinear."""
+    from vllm.idiotsavant import a8_q4
+    from vllm.model_executor.layers import linear as _lin
+
+    out = a8_q4.gemm_int8(a8_q4._kernel_de(lin), lin, q, esc)
+    if lin.reduce_results and lin.tp_size > 1:
+        if _lin._g120.activo():
+            return _lin._g120.all_reduce_int8(out)
+        return _lin.tensor_model_parallel_all_reduce(out)
+    return out
 
 
 def _op(juntas: torch.Tensor, core_attn_out: torch.Tensor,
@@ -401,4 +456,25 @@ direct_register_custom_op(
     op_func=_op,
     mutates_args=["core_attn_out"],
     fake_impl=_op_fake,
+)
+
+
+def _op_q8(juntas: torch.Tensor, core_attn_out: torch.Tensor, q8: torch.Tensor,
+           esc8: torch.Tensor, layer_name: LayerNameType) -> None:
+    from vllm.forward_context import get_forward_context
+
+    capa = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    gdn_decode_q4(juntas, core_attn_out, capa, (q8, esc8))
+
+
+def _op_q8_fake(juntas: torch.Tensor, core_attn_out: torch.Tensor, q8: torch.Tensor,
+                esc8: torch.Tensor, layer_name: LayerNameType) -> None:
+    return
+
+
+direct_register_custom_op(
+    op_name="qwen4_gdn_decode_q8",
+    op_func=_op_q8,
+    mutates_args=["core_attn_out", "q8", "esc8"],
+    fake_impl=_op_q8_fake,
 )

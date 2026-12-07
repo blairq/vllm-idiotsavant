@@ -232,26 +232,29 @@ _MAIN = r"""
 static struct {
     unsigned short *qkvz, *cw, *cs, *y;
     float *st, *nega, *dtb, *nw, *o32, *cinta;
-    int *cu, *sidx, *nacc, *camino, *padre, *slots;
-    unsigned* cnt;
+    int *cu, *sidx, *nacc, *camino, *padre, *slots, *signos;
+    unsigned *cnt, *cnt2;
+    signed char* q8;
+    float *esc8, *gscale;
     int sq, L, cin_slot;
 } g;
 static void k71() {
     sk71_gdn_verif(g.qkvz, g.qkvz + 6144, g.sq, g.cu, g.cw, g.cs, g.L * 4096, g.L, 1, g.st,
                    16 * 128 * 128, g.sidx, 1, g.nacc, g.camino, g.padre, g.slots, g.cinta,
-                   g.cin_slot, g.nega, g.dtb, g.nw, g.o32, g.cnt, g.y);
+                   g.cin_slot, g.nega, g.dtb, g.nw, g.o32, g.cnt, g.y, g.signos, g.q8,
+                   g.esc8, g.gscale, g.cnt2);
 }
 """
 _MAIN += "// Buffer alineado" + b70.base._PROGRAMA.split("// Buffer alineado", 1)[1].split(
     "int main", 1)[0]
 _MAIN += r"""
 int main(int, char** argv) {
-    int cab[8];
+    int cab[9];
     FILE* f = fopen(argv[1], "rb");
-    if (!f || fread(cab, 4, 8, f) != 8) fallo("entrada");
+    if (!f || fread(cab, 4, 9, f) != 9) fallo("entrada");
     const size_t N = cab[0], NBL = cab[1], FIL = cab[3], NSL = cab[5];
     g.sq = cab[2]; g.L = cab[4]; g.cin_slot = cab[6];
-    const int con_padre = cab[7];
+    const int con_padre = cab[7], con_q8 = cab[8];
     orden = atoi(argv[3]);
     g.qkvz = (unsigned short*)leer(f, 2 * FIL * g.sq);
     g.cw = (unsigned short*)leer(f, 2 * 4096 * 4);
@@ -267,8 +270,14 @@ int main(int, char** argv) {
     g.nega = (float*)leer(f, 4 * 16);
     g.dtb = (float*)leer(f, 4 * 16);
     g.nw = (float*)leer(f, 4 * 128);
+    g.signos = (int*)leer(f, 4 * 2048);
+    g.gscale = (float*)leer(f, 4);
     fclose(f);
     if (!con_padre) g.padre = nullptr;
+    g.q8 = con_q8 ? (signed char*)reservar(FIL * 2048) : nullptr;
+    g.esc8 = (float*)reservar(4 * FIL);
+    g.cnt2 = (unsigned*)reservar(4 * N);
+    memset(g.cnt2, 0, 4 * N);
     g.o32 = (float*)reservar(4 * FIL * 16 * 128);
     g.cnt = (unsigned*)reservar(4 * N * 8);
     memset(g.cnt, 0, 4 * N * 8);
@@ -291,6 +300,11 @@ int main(int, char** argv) {
     fwrite(g.st, 4, NBL * 16 * 128 * 128, f);
     fwrite(g.cinta, 4, NSL * g.cin_slot, f);
     fwrite(g.cnt, 4, N * 8, f);
+    if (con_q8) {
+        fwrite(g.q8, 1, FIL * 2048, f);
+        fwrite(g.esc8, 4, FIL, f);
+        fwrite(g.cnt2, 4, N, f);
+    }
     fclose(f);
     return 0;
 }
@@ -314,7 +328,7 @@ def fuente_en_cpu(tmp_path_factory):
     return carpeta
 
 
-def correr_fuente(carpeta, par, nega, mundo, pedidos, orden, con_padre):
+def correr_fuente(carpeta, par, nega, mundo, pedidos, orden, con_padre, q8=None):
     """``pedidos``: lista de (filas qkvz [T, SQ], bloque, slot, camino, padre)."""
     cs, st, cinta = mundo
     x = np.concatenate([p[0] for p in pedidos])
@@ -327,12 +341,15 @@ def correr_fuente(carpeta, par, nega, mundo, pedidos, orden, con_padre):
         pp = list(range(-1, f.shape[0] - 1)) if p is None else p
         pad[i, :len(pp)] = pp
     cab = np.array([n, cs.shape[0], b70.SQ, fil, L, cinta.shape[0],
-                    cinta.shape[1] * E.FILA, int(con_padre)], np.int32)
+                    cinta.shape[1] * E.FILA, int(con_padre), int(q8 is not None)],
+                   np.int32)
+    signos, gscale = q8 if q8 is not None else (np.ones(2048, np.int32), 1.0)
     datos = [cab, x, par["cw"], cs, st, cinta, cu,
              np.array([p[1] for p in pedidos], np.int32),
              np.array([len(p[3]) + 1 for p in pedidos], np.int32), cam, pad,
              np.array([p[2] for p in pedidos], np.int32), nega,
-             par["dtb"].astype(np.float32), par["nw"].astype(np.float32)]
+             par["dtb"].astype(np.float32), par["nw"].astype(np.float32),
+             signos.astype(np.int32), np.array([gscale], np.float32)]
     (carpeta / "entrada.bin").write_bytes(
         b"".join(np.ascontiguousarray(d).tobytes() for d in datos))
     r = subprocess.run(["./sk71_cpu", "entrada.bin", "salida.bin", str(orden)],
@@ -342,6 +359,9 @@ def correr_fuente(carpeta, par, nega, mundo, pedidos, orden, con_padre):
     formas = (("y", np.uint16, (fil, 16, 128)), ("cs", np.uint16, cs.shape),
               ("st", np.float32, st.shape), ("cinta", np.float32, cinta.shape),
               ("cnt", np.uint32, (n, 8)))
+    if q8 is not None:
+        formas += (("q8", np.int8, (fil, 2048)), ("esc8", np.float32, (fil,)),
+                   ("cnt2", np.uint32, (n,)))
     sal, pos = {}, 0
     for nombre, tipo, forma in formas:
         cuenta = int(np.prod(forma))
@@ -408,3 +428,32 @@ def test_fuente_arbol_igual_a_la_emulacion(fuente_en_cpu, orden):
     pedidos = [(b70.fila(rng, T), 2, 1, _camino_hasta(ARBOL, 7)[1:], ARBOL),
                (b70.fila(rng, T), 1, 0, _camino_hasta(ARBOL, 6)[1:], ARBOL)]
     _igual_a_la_emulacion(fuente_en_cpu, par, nega, mundo, pedidos, orden, True)
+
+
+def test_fuente_con_q8_igual_a_sk42bf_sobre_la_salida(fuente_en_cpu):
+    """[5]: la entrada int8 rotada de out_proj que escribe SK-71 es bit a bit la de
+    sk42bf_emu sobre su salida y bf16 (productor fundido = productor + SK-42bf), con
+    dos pedidos de T = 8 y uno de relleno; la salida y el resto no cambian."""
+    _42 = importlib.util.spec_from_file_location(
+        "sk42bf_emu", RAIZ / "tools/idiotsavant/qwen4_looped/sk42bf_emu.py")
+    q42 = importlib.util.module_from_spec(_42)
+    _42.loader.exec_module(q42)
+    rng = np.random.default_rng(95)
+    par, nega = _par(rng)
+    T = 8
+    cs, st = _estado(rng, T + 2)
+    mundo = (cs, st, rng.normal(0, 0.1, (NSL, T - 1, E.FILA)).astype(np.float32))
+    signos = rng.choice([-1, 1], 2048).astype(np.int32)
+    gscale = np.float32(0.37)
+    pedidos = [(b70.fila(rng, T), 1, 2, [1, 2], None), (b70.fila(rng, T), 0, 1, [], None),
+               (b70.fila(rng, T), 3, 0, [], None)]
+    copia = tuple(m.copy() for m in mundo)
+    sal = correr_fuente(fuente_en_cpu, par, nega, mundo, pedidos, 2, False,
+                        q8=(signos, gscale))
+    _igual_a_la_emulacion(fuente_en_cpu, par, nega, copia, pedidos, 2, False)
+    q, esc = q42.sk42bf_had_q8(sal["y"].reshape(-1, 2048), signos, gscale)
+    vivas = np.r_[0:T, 2 * T:3 * T]  # las filas del pedido de relleno no se rotan
+    assert np.array_equal(sal["q8"][vivas], q[vivas].astype(np.int8))
+    assert np.array_equal(sal["esc8"][vivas].view(np.uint32),
+                          esc[vivas].astype(np.float32).view(np.uint32))
+    assert not sal["cnt2"].any()
