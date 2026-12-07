@@ -191,6 +191,39 @@ Pruebas: CPU (`test_gemv_q4_cpu.py`, `test_llave_gemv_q4.py`) pasan; las de la p
 estimado anterior de esta nota (3–4 us en las juntas con 1 fila) estaba mal: el piso
 de memoria de 6,4 MB es ~7,7 us.
 
+### Diseño: rotación + int8 en el productor (para DFlash2, 2026-12-07, sin escribir)
+
+Si la medida de `test_sk60.py::test_tiempos_frio_tibio` confirma que con 3 a 8 filas
+SK-60 no gana, la pieza para DFlash2 es quitar los lanzamientos de SK-42bf (y de
+SK-42bfr) por paso haciendo la rotación H2048 + int8 por token en el kernel que ya
+produce esa entrada, y dejar Marlin W4A8. Contrato común a los tres puntos:
+
+- El productor escribe, además (o en vez) de su salida bf16, `q` int8 [T, 2048] y
+  `esc` fp32 [T] con la cuenta de SK-42bf bit a bit (pasos 1–7 de
+  `sk42bf_had_q8.cu`, enteros), con los signos y el `input_global_scale` de la lineal
+  que consume. Hace falta la fila ENTERA de 2048 de la placa en un bloque, o un
+  segundo paso: el último bloque que termina la fila (contador, como el volcado de
+  SK-60) hace la rotación; la suma de la H2048 es entera, el orden no cambia nada.
+- La lineal consume `(q, esc)` ya hechos: `MarlinA8Q4Kernel.apply_weights` con una
+  entrada int8 adjunta (op nueva `idiotsavant::q4_a8_lineal_q8(q, esc, clave)`, que
+  llama a `a8_q4.gemm_int8`); la marca va por capa al cargar, como `_q4_gemv`, y el
+  modelo pasa `(q, esc)` en vez de la bf16 donde el productor los da. Apagado: nada.
+- Emulación: la de `sk42bf_emu` sobre la salida bf16 del productor, bit a bit; la
+  prueba es "productor fundido = productor + SK-42bf" en bits.
+
+Puntos, dueño y estimado (sin medir; ~3–4 us por lanzamiento quitado en el grafo):
+
+| punto | productor hoy | lineal | dueño | lanzamientos por paso |
+| --- | --- | --- | --- | --- |
+| entrada de la atención | `attn_hc.mix` / `combine_and_mix` (HC, SK-41bfm; `model.py:367-372`) | in_proj_qkvz (GDN) o qkv_proj (QSA), juntadas | `wt/hc-a8` | 40 |
+| entrada del MoE | `mlp_hc.combine_and_mix` (`model.py:385-387`) → SK-42bfr (int8 y bf16 rotada para el router) | expertos y router | `wt/hc-a8` (la HC) con w4 (SK-42bfr) | 40 |
+| salida del GDN | norma con compuerta (SK-70 en `wt/micro`, `gdn_juntas.py:62`) | out_proj | `wt/micro` | 30 |
+| salida de la QSA | `flat_output * sigmoid(gate)` (Triton fundido, `qsa.py:437-440`) | o_proj | w4: kernel nuevo sigmoide + H2048 + int8 (dos lanzamientos a uno; la exp de la sigmoide entra en su contrato FP) | 10 |
+
+Total: hasta ~120 lanzamientos por paso, ~0,4 ms de 11,5 (estimado). El de la QSA es
+el único dentro de esta rama; los de la HC y el GDN van con su dueño. Sin tocar sus
+archivos desde aquí.
+
 ### Suma de la atención del decode por P2P (`VLLM_Q4_AR_ATT`, 2026-12-07, escrito, sin placa)
 
 Por qué no se graba hoy un kernel propio: la suma de `o_proj`/`out_proj` (y de toda
