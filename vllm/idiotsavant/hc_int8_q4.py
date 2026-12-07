@@ -1,0 +1,487 @@
+# SPDX-License-Identifier: Apache-2.0
+"""HC int8 del Qwen4 (variante w8fh de G-HC): pesos down/inject y up en int8 por fila,
+rotados; activaciones bf16.
+
+La aritmetica de la conversion vive SOLO aca: la usan el arranque de vLLM (cache en
+disco), el estudio y el simulador (tools/idiotsavant/qwen4_looped/estudio_hc_int8.py
+la carga por ruta, sin importar vllm) y las emulaciones de los kernels. Sin imports de
+vllm al nivel del modulo.
+
+    Wd' = Wd . diag(sg_d) . H2048 por bloques   [R, 8192]  R = 272 (260 usadas) o 256
+    Wu' = Wu . diag(sg_u) . H256                 [8192, 256]
+    q, s = RTN simetrico por fila: s = absmax / 127, q = round(W' / s) en [-127, 127]
+
+con sg_d = signos(8192) y sg_u = signos(256) de la semilla del proyecto (los de
+cuant.signos). La rotacion se hace en float64 (el resultado no depende del dispositivo
+ni del orden de las sumas) y se pasa a fp32 antes de cuantizar.
+
+En la lectura, con xn la entrada normada (bf16) y a = silu(z / 4):
+
+    z  = s_d * (q_d @ (H sg_d xn))         la rotacion de xn en fp32, sin redondear
+    lg = s_u * (q_u @ (H sg_u a))
+"""
+
+from __future__ import annotations
+
+import hashlib
+
+import torch
+
+SEMILLA = 20260924
+HS, HC, RANGO = 2048, 4, 256
+QMAX = 127
+VERSION = 1  # de la receta de conversion: entra en la huella de la cache
+
+
+def signos(n: int, semilla: int = SEMILLA) -> torch.Tensor:
+    """Los n signos +-1 (int8) de cuant.signos, con generador de CPU."""
+    g = torch.Generator(device="cpu").manual_seed(int(semilla))
+    return (torch.randint(0, 2, (n,), generator=g, device="cpu") * 2 - 1).to(torch.int8)
+
+
+def _hadamard64(n: int, dev) -> torch.Tensor:
+    h = torch.ones(1, 1, dtype=torch.float64, device=dev)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h / n**0.5
+
+
+def rotar(W: torch.Tensor, bloque: int, sg: torch.Tensor) -> torch.Tensor:
+    """W . diag(sg) . H por bloques sobre la ultima dimension, en float64; fp32."""
+    x = W.double() * sg.to(W.device, torch.float64)
+    H = _hadamard64(bloque, W.device)
+    x = (x.reshape(*x.shape[:-1], -1, bloque) @ H).reshape(x.shape)
+    return x.float()
+
+
+def rtn_filas(W: torch.Tensor, bits: int = 8, grupo: int | None = None):
+    """RTN simetrico, escala absmax / qmax por fila (o por fila y grupo de columnas).
+    (q en fp32 con valores enteros, s fp32 [filas, grupos, 1] o [filas, 1])."""
+    qmax = 2 ** (bits - 1) - 1
+    Wg = W if grupo is None else W.reshape(W.shape[0], -1, grupo)
+    s = Wg.abs().amax(-1, keepdim=True).clamp_min(1e-30) / qmax
+    q = torch.round(Wg / s).clamp(-qmax, qmax)
+    return q, s
+
+
+def convertir(wd: torch.Tensor, wu: torch.Tensor) -> dict:
+    """Pesos de una lectura (wd [R, 8192], wu [8192, 256], bf16) a w8fh:
+    qd int8 [R, 8192], sd fp32 [R], qu int8 [8192, 256], su fp32 [8192]."""
+    assert wd.shape[1] == HC * HS and tuple(wu.shape) == (HC * HS, RANGO)
+    qd, sd = rtn_filas(rotar(wd.float(), HS, signos(HC * HS)))
+    qu, su = rtn_filas(rotar(wu.float(), RANGO, signos(RANGO)))
+    return {
+        "qd": qd.to(torch.int8), "sd": sd.reshape(-1).float(),
+        "qu": qu.to(torch.int8), "su": su.reshape(-1).float(),
+    }
+
+
+def huella(wd: torch.Tensor, wu: torch.Tensor) -> str:
+    """sha256 de los bytes de los pesos fuente y de la receta (VERSION, semilla)."""
+    h = hashlib.sha256(f"hc_int8_q4 v{VERSION} semilla {SEMILLA}".encode())
+    for t in (wd, wu):
+        h.update(str((tuple(t.shape), str(t.dtype))).encode())
+        h.update(t.detach().contiguous().cpu().view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
+
+
+# ------------------------------------------------------------------ kernels (placa)
+
+FILAS_MAX = 4  # hasta cuantas filas de token va la lectura int8 (SK-53 + SK-54)
+COL_PASO = 272  # paso por stream de los parciales de SK-53 (fp32)
+_sg: dict = {}
+
+
+def signos_placa(dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """(sg_d [8192], sg_u [256]) int8 en la placa. Se crean en vivo, no al capturar."""
+    clave = dev.index
+    if clave not in _sg:
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "hc_int8_q4: los signos se crean dentro de una captura de grafo"
+        )
+        _sg[clave] = (signos(HC * HS).to(dev), signos(RANGO).to(dev))
+    return _sg[clave]
+
+
+def lectura_cuda(h, y, iny, w, qd, sd, qu, su, eps):
+    """SK-53 + SK-54 sobre T <= FILAS_MAX filas: (ho, xn, entrada, z de inject o None).
+    qd int8 [272|256, 8192], sd fp32, qu int8 [8192, 256], su fp32 [8192]."""
+    from vllm.idiotsavant import hc_q4
+
+    T = h.shape[0]
+    assert 0 < T <= FILAS_MAX, T
+    assert h.dtype == torch.bfloat16 and h.shape[1] == HC * HS and h.is_contiguous()
+    assert w.dtype == torch.bfloat16 and w.numel() == HC * HS and w.is_contiguous()
+    assert qd.dtype == torch.int8 and qd.shape[1] == HC * HS and qd.is_contiguous()
+    assert qd.shape[0] in (RANGO, 272) and sd.dtype == torch.float32
+    assert qu.dtype == torch.int8 and tuple(qu.shape) == (HC * HS, RANGO)
+    assert qu.is_contiguous() and su.dtype == torch.float32 and su.numel() == HC * HS
+    for t in (h, w, qd, qu):
+        assert t.data_ptr() % 16 == 0
+    C = 260 if qd.shape[0] >= 260 else RANGO
+    if y is None:
+        assert iny is None
+        y = iny = hc_q4._cero(h.device)
+        sy = si = 0
+    else:
+        assert y.dtype == torch.bfloat16 and y.shape == (T, HS) and y.stride(1) == 1
+        assert y.stride(0) % 8 == 0 and y.data_ptr() % 16 == 0
+        assert iny.dtype == torch.bfloat16 and iny.shape == (T, HC)
+        assert iny.stride(1) == 1
+        sy, si = y.stride(0), iny.stride(0)
+    sg_d, sg_u = signos_placa(h.device)
+    ho = torch.empty_like(h)
+    xn = torch.empty_like(h)
+    p = torch.empty((T, HC, COL_PASO), dtype=torch.float32, device=h.device)
+    ent = h.new_empty((T, HS))
+    zi = h.new_empty((T, HC)) if C > RANGO else None
+    k53 = hc_q4._kernel("sk53_hc_norma_down_i8.cu", "sk53_hc_norma_down_i8", 8)
+    k53.lanzar(((C + 9) // 10, HC),
+               [h, ho, xn, y, iny, w, qd, sg_d, p, sy, si, HC * COL_PASO, COL_PASO, C,
+                float(eps), T])
+    k54 = hc_q4._kernel("sk54_hc_compuerta_i8.cu", "sk54_hc_compuerta_i8", 4)
+    k54.lanzar((HS // 8, 1),
+               [p, sd, qu, su, sg_u, xn, ent, zi if zi is not None else ent,
+                HC * COL_PASO, COL_PASO, HC, C, T])
+    return ho, xn, ent, zi
+
+
+# SK-55: la misma lectura en UN lanzamiento persistente, solo para 1 fila de token.
+BLOQUES_SK55 = 128  # = NB del .cu: 104 unidades de SK-53 en la fase A, 2 de SK-54 por bloque en la B
+# placa -> (kernel o None si no entra, contadores u64 [RANURAS_SK55], error int32 [1], lugares)
+_sk55: dict = {}
+# Un contador de barrera por stream (ranura): dos lecturas que se pisen en streams distintos
+# no mezclan sus tickets. Se reservan al cargar; dentro de una captura solo se asigna una
+# ranura (el puntero queda en el grafo), sin reservar memoria.
+RANURAS_SK55 = 16
+_ranuras: dict = {}  # (placa, defs) -> {stream: ranura}
+_lleno: set = set()
+
+
+def _sk55_placa(dev: torch.device, defs=()):
+    """Kernel, contador de la barrera y palabra de error de la placa. Se crean en vivo.
+    El kernel queda en None (y se avisa una vez) si los 128 bloques no entran a la vez."""
+    clave = (dev.index, tuple(defs))
+    if clave not in _sk55:
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "hc_int8_q4: SK-55 se prepara dentro de una captura de grafo"
+        )
+        import ctypes
+
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel, libcuda
+
+        k = Kernel("sk55_hc_lectura_i8.cu", "sk55_hc_lectura_i8", defs=list(defs), warps=8)
+        with torch.cuda.device(dev):
+            k.cargar()
+            n = ctypes.c_int()
+            r = libcuda().cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                ctypes.byref(n), k._fn, ctypes.c_int(256), ctypes.c_size_t(0))
+            sms = torch.cuda.get_device_properties(dev).multi_processor_count
+        lugares = n.value * sms if r == 0 else 0
+        if lugares < BLOQUES_SK55:
+            from vllm.logger import init_logger
+
+            init_logger(__name__).warning(
+                "hc_int8_q4: SK-55 no entra en la placa %s (%d lugares, ocupacion %d por SM, "
+                "error %d); la lectura de 1 fila sigue con SK-53 + SK-54", dev, lugares, n.value, r)
+            k = None
+        ctr = torch.zeros(RANURAS_SK55, dtype=torch.int64, device=dev)
+        err = torch.zeros(1, dtype=torch.int32, device=dev)
+        _sk55[clave] = (k, ctr, err, lugares)
+    return _sk55[clave]
+
+
+def ranura_sk55(clave, stream: int, capturando: bool, n: int = RANURAS_SK55) -> int | None:
+    """La ranura (contador) del stream para la placa y build ``clave``; la primera vez
+    que aparece un stream le da la siguiente libre y lo avisa. None si no quedan: esa
+    lectura va por SK-53 + SK-54 (avisado una vez por clave)."""
+    from vllm.logger import init_logger
+
+    tabla = _ranuras.setdefault(clave, {})
+    if stream in tabla:
+        return tabla[stream]
+    if len(tabla) >= n:
+        if clave not in _lleno:
+            _lleno.add(clave)
+            init_logger(__name__).warning(
+                "[HC int8] placa %s: las %d ranuras de SK-55 estan usadas; las lecturas de "
+                "1 fila de streams nuevos van por SK-53 + SK-54", clave[0], n)
+        return None
+    tabla[stream] = len(tabla)
+    init_logger(__name__).info(
+        "[HC int8] placa %s: SK-55 en un stream nuevo (%#x, ranura %d, %s)", clave[0],
+        stream, tabla[stream], "capturando" if capturando else "en vivo")
+    return tabla[stream]
+
+
+def error_sk55(dev: torch.device) -> int:
+    """Palabra de error de SK-55 en la placa (sincroniza; para pruebas y depuracion).
+    Bit 0: la barrera llego al tope de espera; desde ahi SK-55 arma los parciales sin
+    barrera (lento, correcto) y el proceso deja de lanzarlo fuera de los grafos."""
+    clave = (dev.index, ())
+    return int(_sk55[clave][2].item()) if clave in _sk55 else 0
+
+
+def lectura_cuda1(h, y, iny, w, qd, sd, qu, su, eps, defs=()):
+    """La lectura de 1 fila en un lanzamiento (SK-55); mismas entradas y salidas que
+    lectura_cuda, bit a bit iguales. Sin lugar para los 128 bloques, SK-53 + SK-54."""
+    from vllm.idiotsavant import hc_q4
+
+    assert h.shape[0] == 1, h.shape
+    k, ctr, err, _ = _sk55_placa(h.device, defs)
+    if k is None or _sin_sk55[0] or _vigilar(h.device, err):
+        return lectura_cuda(h, y, iny, w, qd, sd, qu, su, eps)
+    r = ranura_sk55((h.device.index, tuple(defs)),
+                    torch.cuda.current_stream(h.device).cuda_stream,
+                    torch.cuda.is_current_stream_capturing())
+    if r is None:
+        return lectura_cuda(h, y, iny, w, qd, sd, qu, su, eps)
+    assert h.dtype == torch.bfloat16 and h.shape[1] == HC * HS and h.is_contiguous()
+    assert w.dtype == torch.bfloat16 and w.numel() == HC * HS and w.is_contiguous()
+    assert qd.dtype == torch.int8 and qd.shape[1] == HC * HS and qd.is_contiguous()
+    assert qd.shape[0] in (RANGO, 272) and sd.dtype == torch.float32
+    assert sd.numel() >= qd.shape[0] and sd.is_contiguous()
+    assert qu.dtype == torch.int8 and tuple(qu.shape) == (HC * HS, RANGO)
+    assert qu.is_contiguous() and su.dtype == torch.float32 and su.numel() == HC * HS
+    assert su.is_contiguous()
+    for t in (h, w, qd, qu, sd, su):
+        assert t.data_ptr() % 16 == 0
+    C = 260 if qd.shape[0] >= 260 else RANGO
+    if y is None:
+        assert iny is None
+        y = iny = hc_q4._cero(h.device)
+        pendiente = 0
+    else:
+        assert y.dtype == torch.bfloat16 and y.shape == (1, HS) and y.stride(1) == 1
+        assert y.data_ptr() % 16 == 0
+        assert iny.dtype == torch.bfloat16 and iny.shape == (1, HC) and iny.stride(1) == 1
+        pendiente = 1
+    sg_d, sg_u = signos_placa(h.device)
+    ho = torch.empty_like(h)
+    xn = torch.empty_like(h)
+    p = torch.empty((1, HC, COL_PASO), dtype=torch.float32, device=h.device)
+    ent = h.new_empty((1, HS))
+    zi = h.new_empty((1, HC)) if C > RANGO else None
+    k.lanzar((BLOQUES_SK55, 1),
+             [h, ho, xn, y, iny, w, qd, sg_d, p, sd, qu, su, sg_u, ent,
+              zi if zi is not None else ent, ctr[r : r + 1], err, pendiente, C, float(eps)])
+    return ho, xn, ent, zi
+
+
+# Vigilancia de la palabra de error de SK-55 (solo en vivo: dentro de una captura no corre
+# Python en cada paso). Cada VIGILAR_CADA lanzamientos en vivo se copia la palabra a memoria
+# fijada del host sin sincronizar y se mira la copia anterior cuando su evento termino. Con el
+# bit 0 el proceso deja SK-55 por SK-53 + SK-54 en todo lo que lanza en vivo y lo avisa una
+# vez; en los grafos ya capturados SK-55 ve el error al entrar y va por el camino sin barrera.
+VIGILAR_CADA = 64
+_sin_sk55 = [False]  # con dos microlotes en streams propios (DBO), SK-55 no se lanza
+_vig: dict = {}  # placa -> [copia fijada int32 [1], evento o None, cuenta, caido]
+
+
+def _vigilar(dev: torch.device, err: torch.Tensor) -> bool:
+    """True si esta placa ya dejo SK-55 (la barrera llego al tope alguna vez)."""
+    if torch.cuda.is_current_stream_capturing():
+        v = _vig.get(dev.index)
+        return bool(v and v[3])
+    v = _vig.setdefault(dev.index, [torch.zeros(1, dtype=torch.int32).pin_memory(), None,
+                                    0, False])
+    if v[3]:
+        return True
+    if v[1] is not None and v[1].query():
+        v[1] = None
+        if int(v[0][0]) & 1:
+            from vllm.logger import init_logger
+
+            init_logger(__name__).warning(
+                "hc_int8_q4: la barrera de SK-55 llego al tope en la placa %s; desde ahora "
+                "la lectura de 1 fila va por SK-53 + SK-54 (los grafos ya capturados siguen "
+                "con SK-55 por su camino sin barrera, mas lento)", dev)
+            v[3] = True
+            return True
+    v[2] += 1
+    if v[1] is None and v[2] % VIGILAR_CADA == 0:
+        v[0].copy_(err, non_blocking=True)
+        v[1] = torch.cuda.Event()
+        v[1].record()
+    return False
+
+
+# ------------------------------------------------------------------ en el modelo
+
+FILAS_SK55 = 1  # filas que van por la lectura int8; con mas, el camino bf16 de hc_q4
+_aviso_filas = [False]
+
+
+def lectura_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
+    from vllm.idiotsavant import hc_q4
+
+    T = h.shape[0]
+    C = 260 if wd.shape[0] >= 260 else RANGO
+    if T == FILAS_SK55:
+        ho, _, ent, zi = lectura_cuda1(h, y, iny, w, qd, sd, qu, su, eps)
+        return ho, ent, zi if zi is not None else h.new_empty((T, 0))
+    if T and not _aviso_filas[0] and not torch.cuda.is_current_stream_capturing():
+        _aviso_filas[0] = True
+        from vllm.logger import init_logger
+
+        init_logger(__name__).info(
+            "[HC int8] lecturas de %d filas (y toda lectura de mas de %d) por el camino "
+            "bf16 de hoy (SK-40bbf + cuBLAS + SK-41bfm)", T, FILAS_SK55)
+    ho, xn = hc_q4.norma_cuda(h, y, iny, w, eps)
+    z = torch.nn.functional.linear(xn, wd)
+    ent = hc_q4.compuerta_cuda(z, xn, up)
+    zi = z[:, RANGO : RANGO + HC].contiguous() if C > RANGO else h.new_empty((T, 0))
+    return ho, ent, zi
+
+
+@torch.library.custom_op("idiotsavant::q4_hc_lectura_i8", mutates_args=())
+def lectura_op(
+    h: torch.Tensor,
+    y: torch.Tensor | None,
+    iny: torch.Tensor | None,
+    w: torch.Tensor,
+    wd: torch.Tensor,
+    up: torch.Tensor,
+    qd: torch.Tensor,
+    sd: torch.Tensor,
+    qu: torch.Tensor,
+    su: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(residuo, entrada de la subcapa, z de inject [T, 4] o [T, 0]). 1 fila: SK-55 con los
+    pesos int8; mas filas: el camino bf16 con wd y up."""
+    return lectura_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps)
+
+
+@lectura_op.register_fake
+def _lectura_fake(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
+    T = h.shape[0]
+    return (torch.empty_like(h), h.new_empty((T, HS)),
+            h.new_empty((T, HC if wd.shape[0] >= 260 else 0)))
+
+
+def lectura(hc, hidden_states, prev_block_output, prev_injection):
+    """mix / combine_and_mix de un GatedResidual convertido (hc.hc_int8)."""
+    lin = (hc.input_mix_weight_down_block_inject if hc.use_combine
+           else hc.input_mix_weight_down)
+    ho, entrada, zi = torch.ops.idiotsavant.q4_hc_lectura_i8(
+        hidden_states, prev_block_output, prev_injection, hc.hc_norm.weight, lin.weight,
+        hc.input_mix_weight_up.weight, hc.hc_i8_qd, hc.hc_i8_sd, hc.hc_i8_qu,
+        hc.hc_i8_su, float(hc.config.rms_norm_eps))
+    if prev_block_output is None:
+        ho = hidden_states
+    return ho, entrada, zi if hc.use_combine else None
+
+
+# ------------------------------------------------------------------ al cargar
+
+def ruta_cache() -> "pathlib.Path":
+    import pathlib
+
+    from vllm import envs
+
+    return pathlib.Path(envs.VLLM_CACHE_ROOT) / "idiotsavant" / "hc_int8"
+
+
+def _de_cache(ruta, hue: str, wd: torch.Tensor) -> dict | None:
+    """Los pesos convertidos guardados, si el archivo esta entero y es de esta huella y
+    de esta forma; si no, None (y se rehace)."""
+    if not ruta.exists():
+        return None
+    try:
+        d = torch.load(ruta, map_location="cpu", weights_only=True)
+    except Exception:
+        return None
+    R = wd.shape[0]
+    formas = {"qd": ((R, HC * HS), torch.int8), "sd": ((R,), torch.float32),
+              "qu": ((HC * HS, RANGO), torch.int8), "su": ((HC * HS,), torch.float32)}
+    if d.get("huella") != hue or d.get("version") != VERSION:
+        return None
+    for k, (forma, tipo) in formas.items():
+        t = d.get(k)
+        if not isinstance(t, torch.Tensor) or tuple(t.shape) != forma or t.dtype != tipo:
+            return None
+    return {k: d[k] for k in formas}
+
+
+def convertir_con_cache(wd: torch.Tensor, wu: torch.Tensor, carpeta=None):
+    """(pesos w8fh en el dispositivo de wd, 'cache' o 'convertido'). La cache es un
+    archivo por huella (bytes fuente + VERSION + semilla); se escribe a un temporal y se
+    renombra (atomico; dos procesos con el mismo archivo escriben lo mismo)."""
+    import os
+
+    carpeta = ruta_cache() if carpeta is None else carpeta
+    hue = huella(wd, wu)
+    ruta = carpeta / f"{hue}.pt"
+    d = _de_cache(ruta, hue, wd)
+    origen = "cache"
+    if d is None:
+        origen = "convertido"
+        d = {k: v.cpu() for k, v in convertir(wd, wu).items()}
+        carpeta.mkdir(parents=True, exist_ok=True)
+        tmp = ruta.with_name(f"{ruta.name}.{os.getpid()}.tmp")
+        torch.save({**d, "huella": hue, "version": VERSION}, tmp)
+        os.replace(tmp, ruta)
+    return {k: v.to(wd.device).contiguous() for k, v in d.items()}, origen
+
+
+def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
+    """Con VLLM_Q4_HC_INT8=1, despues de cargar: cada GatedResidual que va por los
+    kernels propios (hc_sk) suma sus pesos w8fh como buffers (hc_i8_qd, _sd, _qu, _su)
+    y queda con hc_int8 = True. Los pesos bf16 quedan (las lecturas de mas de 1 fila)."""
+    from vllm.logger import init_logger
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+
+    log = init_logger(__name__)
+    try:
+        from vllm.config import get_current_vllm_config
+
+        dbo = bool(getattr(get_current_vllm_config().parallel_config, "enable_dbo", False))
+    except Exception:
+        dbo = False
+    if dbo:
+        _sin_sk55[0] = True
+        log.warning("[HC int8] con DBO (dos microlotes en streams propios) la lectura de 1 "
+                    "fila va por SK-53 + SK-54: SK-55 pide una lectura a la vez por placa")
+    hcs = [m for m in modelo.modules() if isinstance(m, GatedResidual)]
+    sin = [m for m in hcs if not getattr(m, "hc_sk", False)]
+    if sin:
+        log.warning("[HC int8] VLLM_Q4_HC_INT8=1: %d de %d GatedResidual no van por los "
+                    "kernels propios (falta VLLM_Q4_HC_SK=1 o la forma): quedan en bf16",
+                    len(sin), len(hcs))
+    n = {"cache": 0, "convertido": 0}
+    extra = 0
+    for m in hcs:
+        if not getattr(m, "hc_sk", False):
+            continue
+        lin = (m.input_mix_weight_down_block_inject if m.use_combine
+               else m.input_mix_weight_down)
+        pw, origen = convertir_con_cache(lin.weight.data, m.input_mix_weight_up.weight.data,
+                                         carpeta)
+        n[origen] += 1
+        for k, v in pw.items():
+            m.register_buffer(f"hc_i8_{k}", v, persistent=False)
+            extra += v.numel() * v.element_size()
+        m.hc_int8 = True
+        dev = lin.weight.device
+    if n["cache"] + n["convertido"] and dev.type == "cuda":
+        # en vivo, antes de los grafos: kernel, ocupacion, contador, signos y fila de ceros
+        from vllm.idiotsavant import hc_q4
+
+        _sk55_placa(dev)
+        signos_placa(dev)
+        hc_q4._cero(dev)
+    if n["cache"] + n["convertido"]:
+        try:
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            rango = get_tensor_model_parallel_rank()
+        except Exception:
+            rango = 0
+        k = (_sk55.get((dev.index, ()), (None,))[0]
+             if dev.type == "cuda" and not _sin_sk55[0] else None)
+        log.info("[HC int8] rango %d: %d lecturas con pesos w8fh (%d de la cache %s, %d "
+                 "convertidas); %.1f MiB mas por placa (los bf16 quedan para mas de 1 "
+                 "fila); 1 fila por %s", rango, n["cache"] + n["convertido"], n["cache"],
+                 ruta_cache() if carpeta is None else carpeta, n["convertido"],
+                 extra / 2**20, "SK-55" if k is not None else "SK-53 + SK-54")

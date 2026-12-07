@@ -803,6 +803,11 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import gemm_juntas_q4
 
             gemm_juntas_q4.juntar_modelo(self)
+        # [HC int8] pesos de la HC en int8 w8fh (cache en disco), 1 fila por SK-55.
+        if envs.VLLM_Q4_HC_INT8:
+            from vllm.idiotsavant import hc_int8_q4
+
+            hc_int8_q4.al_cargar(self)
 
     @staticmethod
     def get_model_state_cls():

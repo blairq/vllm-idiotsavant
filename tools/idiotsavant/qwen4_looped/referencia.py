@@ -705,7 +705,13 @@ def kl_topk(top_ids: np.ndarray, top_lp: np.ndarray, lp: torch.Tensor) -> torch.
 
 
 def mascara_respuesta(N: int, L: int, resp) -> np.ndarray:
-    """[N, L-1] bool: posiciones que predicen uno de los ultimos resp[s] tokens."""
+    """[N, L-1] bool: posiciones que predicen uno de los ultimos resp[s] tokens, o
+    resp tal cual si ya es la mascara [N, L-1] (mascara_respuesta_q4.py)."""
+    resp = np.asarray(resp)
+    if resp.ndim == 2:
+        if resp.shape != (N, L - 1):
+            raise ValueError(f"mascara {resp.shape}, se espera {(N, L - 1)}")
+        return resp.astype(bool)
     m = np.zeros((N, L - 1), bool)
     for s in range(N):
         m[s, max(0, L - 1 - int(resp[s])) :] = int(resp[s]) > 0
@@ -792,8 +798,11 @@ def ventanas(a) -> tuple[np.ndarray, np.ndarray | None]:
     if a.muestras:
         ids = ids[: a.muestras]
         resp = None if resp is None else resp[: a.muestras]
+    plana = resp is not None and resp.ndim == 2
     if a.largo:
         ids = ids[:, -a.largo :]
+        if plana:
+            resp = resp[:, -(a.largo - 1) :]
     return ids.astype(np.int64), resp
 
 
@@ -819,7 +828,9 @@ def informar(c: Corrida, a, resp) -> dict:
             f"top-1 = token real {x['top1']:.4f}  [{x['posiciones']} pos]"
         )
         if a.ref:
-            acuerdo = (r["top_ids"][..., 0] == ref["top_ids"][..., 0])[m].mean()
+            # Con --muestras N, las N primeras ventanas de la referencia.
+            ref_top1 = ref["top_ids"][: c.N, :, 0]
+            acuerdo = (r["top_ids"][..., 0] == ref_top1)[m].mean()
             linea += (
                 f"  KL(ref||esta) {r['kl'][m].mean():.5f}  top-1 acuerdo {acuerdo:.4f}"
             )

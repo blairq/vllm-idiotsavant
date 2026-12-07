@@ -29,6 +29,11 @@ fp16|int8, --indexer fp16|int8, --core-fp16, --escala-hc token|estatica, --kv
 fp|int8|sk44, --pesos w4|fp, --sin-a8. Todo apagado (--pesos fp --sin-a8 --sin-rotar
 todas --kv fp) es la referencia.
 
+--hc-lectura VARIANTE: las 81 lecturas de la HC (mezclador final incluido) con
+`Lectura.cuenta` de estudio_hc_int8.py (bf16 como se sirve, w8fh, w8a8h16, w8a8h, ...;
+Hadamard de 2048 por stream, escala por stream, `a` en int16 en las *16). Va con
+--hc bf16. Con --dispositivo cuda toma el candado de la GPU (candado_gpu.py).
+
 Rotacion (ESTUDIO_A8 §3, `rotaciones_receta`): --rot-fila placa|cabeza (o_proj y
 out_proj con la H del ancho de cada placa o por cabeza), --tp (placas: fija ese
 ancho y las escalas int8 de las lineales de fila), --bloque-down, --kv-rot no|k|kv
@@ -54,6 +59,7 @@ consultas. Cada paso anota el pico de memoria de la placa.
 """
 
 import copy
+import csv
 import dataclasses
 import gc
 import hashlib
@@ -63,6 +69,7 @@ import os
 import pathlib
 import shutil
 import sys
+import zlib
 
 import numpy as np
 import torch
@@ -70,6 +77,7 @@ import torch.nn.functional as F
 from transformers import AttentionInterface
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import candado_gpu  # noqa: E402
 import cuant  # noqa: E402
 import loop  # noqa: E402
 import medir_cresta  # noqa: E402
@@ -173,6 +181,22 @@ class Receta:
     kv_rot: str = "kv"
     hc_rot: bool = True
     router_rot: bool = True
+    # Las 81 lecturas de la HC (mezclador final incluido) por Lectura.cuenta de
+    # estudio_hc_int8.py en esa variante ("" = la GatedResidual de transformers).
+    hc_lectura: str = ""
+    # "INI:FIN": la variante solo en las capas INI..FIN-1 (el mezclador final si
+    # FIN llega a la ultima capa); "" = todas.
+    hc_lectura_capas: str = ""
+    # Ruido fijo en la entrada que da la HC (perturbacion sintetica), de norma
+    # relativa REL por token: "CAPA:REL" en la HC de atencion de esa capa (semilla
+    # 0); "todas:REL" en las 81 lecturas; "archivo:RUTA" en cada lectura con la REL
+    # de la columna err_entrada (o rel) de esa fila de un TSV como el _hc.tsv de
+    # otra corrida. En las dos ultimas la semilla sale del nombre de la lectura.
+    # "" = sin ruido.
+    hc_ruido: str = ""
+    # .npz {lectura: vector [2048]} de --hc-sesgo-guardar de una corrida en ventanas
+    # de calibracion: se resta de la entrada de cada lectura (correccion de sesgo).
+    hc_correccion: str = ""
 
     def __post_init__(self):
         opciones = {
@@ -191,6 +215,26 @@ class Receta:
                 raise ValueError(
                     f"{campo}={getattr(self, campo)!r}: no es de {validos}"
                 )
+        if self.hc_lectura:
+            import estudio_hc_int8
+
+            if self.hc_lectura not in estudio_hc_int8.VARIANTES:
+                raise ValueError(f"hc_lectura={self.hc_lectura!r}")
+            if self.hc != "bf16":
+                raise ValueError("hc_lectura va con hc bf16 (cuantiza ella)")
+        if self.hc_ruido:
+            if not self.hc_lectura:
+                raise ValueError("hc_ruido va con hc_lectura")
+            tabla = ruidos_hc(self.hc_ruido)
+            if not tabla or not all(v > 0 for v in tabla.values()):
+                raise ValueError(f"hc_ruido={self.hc_ruido!r}")
+        if self.hc_correccion:
+            if not self.hc_lectura or not os.path.exists(self.hc_correccion):
+                raise ValueError(f"hc_correccion={self.hc_correccion!r}")
+        if self.hc_lectura_capas:
+            ini, fin = (int(v) for v in self.hc_lectura_capas.split(":"))
+            if not self.hc_lectura or not 0 <= ini < fin:
+                raise ValueError(f"hc_lectura_capas={self.hc_lectura_capas!r}")
         if set(self.rotar) - set(ROTABLES):
             raise ValueError(f"rotar: {sorted(set(self.rotar) - set(ROTABLES))}")
         if self.pesos == "w4" and self.n0 is None:
@@ -219,6 +263,49 @@ class Receta:
             hc_rot=self.hc_rot,
         )
         return d
+
+
+def clave_receta(r: Receta) -> dict:
+    """La receta para las huellas: sin hc_lectura cuando esta apagada, asi las
+    corridas de antes conservan su carpeta."""
+    d = dataclasses.asdict(r)
+    for k in ("hc_lectura", "hc_lectura_capas", "hc_ruido", "hc_correccion"):
+        if not d[k]:
+            del d[k]
+    if r.hc_correccion:
+        d["hc_correccion_sha"] = hashlib.sha256(
+            pathlib.Path(r.hc_correccion).read_bytes()).hexdigest()
+    if r.hc_ruido.startswith("archivo:"):
+        d["hc_ruido_tabla"] = sorted(ruidos_hc(r.hc_ruido).items())
+    return d
+
+
+def ruidos_hc(texto: str) -> dict:
+    """La REL de ruido por lectura de --hc-ruido: {"c05_attn": 1e-2} para
+    "5:1e-2", {"*": REL} para "todas:REL", y la tabla del TSV para "archivo:RUTA"."""
+    modo, valor = texto.split(":", 1)
+    if modo == "todas":
+        return {"*": float(valor)}
+    if modo == "archivo":
+        filas = list(csv.DictReader(open(valor), delimiter="\t"))
+        col = "rel" if filas and "rel" in filas[0] else "err_entrada"
+        return {f["lectura"]: float(f[col]) for f in filas}
+    if int(modo) < 0:
+        raise ValueError(f"hc_ruido={texto!r}")
+    return {f"c{int(modo):02d}_attn": float(valor)}
+
+
+def ruido_de_lectura(texto: str, tabla: dict, lectura: str) -> tuple[float, int]:
+    """(REL, semilla) del ruido de una lectura; "CAPA:REL" conserva la semilla 0 de
+    las corridas de antes, los otros modos la sacan del nombre de la lectura."""
+    if texto.split(":", 1)[0] not in ("todas", "archivo"):
+        return tabla.get(lectura, 0.0), 0
+    semilla = zlib.crc32(lectura.encode())
+    if "*" in tabla:
+        return tabla["*"], semilla
+    if lectura not in tabla:
+        raise KeyError(f"--hc-ruido {texto}: falta la lectura {lectura}")
+    return tabla[lectura], semilla
 
 
 def huella(d) -> str:
@@ -805,6 +892,9 @@ class Simulador(referencia.Observador):
         self.paso, self.escalas, self.crudo = None, {}, False
         self.tabla: dict[str, dict] = {}
         self._cache = (None, None)
+        self.hc_registro: dict[str, dict] = {}
+        self._ruidos: dict | None = None
+        self._correccion = None
 
     def _datos(self, i: int):
         if self._cache[0] != i:
@@ -813,6 +903,7 @@ class Simulador(referencia.Observador):
 
     def al_cargar(self, paso, modulo) -> None:
         self.paso, self.modulo = paso, modulo
+        self._hc_lectura(paso, modulo)
         if paso.tipo != "capa":
             return
         i = paso.capa
@@ -841,6 +932,47 @@ class Simulador(referencia.Observador):
             att.config = copy.copy(att.config)
             att.config._attn_implementation = ATENCION
             att._simulador = self
+
+    def _hc_lectura(self, paso, modulo) -> None:
+        """Con --hc-lectura: cada GatedResidual del paso (attn y mlp de la capa, o el
+        mezclador final) calcula con Lectura.cuenta de estudio_hc_int8.py."""
+        if not self.r.hc_lectura:
+            return
+        import estudio_hc_int8
+
+        n_capas = self.cfg.num_hidden_layers
+        ini, fin = 0, n_capas
+        if self.r.hc_lectura_capas:
+            ini, fin = (int(v) for v in self.r.hc_lectura_capas.split(":"))
+        if paso.tipo == "capa":
+            if not ini <= paso.capa < fin:
+                return
+            nombres = ("attn_hyper_connection", "mlp_hyper_connection")
+            pref = f"c{paso.capa:02d}"
+        else:
+            if fin < n_capas:
+                return
+            nombres = ("hyper_connection_mixer",)
+            pref = "final"
+        for n in nombres:
+            hc = getattr(modulo, n)
+            clave = pref if pref == "final" else f"{pref}_{n.split('_')[0]}"
+            reg = self.hc_registro.setdefault(clave, {})
+            ruido, semilla = 0.0, 0
+            if self.r.hc_ruido:
+                if self._ruidos is None:
+                    self._ruidos = ruidos_hc(self.r.hc_ruido)
+                ruido, semilla = ruido_de_lectura(self.r.hc_ruido, self._ruidos, clave)
+            corr = None
+            if self.r.hc_correccion:
+                if self._correccion is None:
+                    self._correccion = np.load(self.r.hc_correccion)
+                if clave not in self._correccion.files:
+                    raise KeyError(f"--hc-correccion: falta la lectura {clave}")
+                corr = torch.from_numpy(self._correccion[clave])
+            hc.forward = estudio_hc_int8.forward_variante(
+                hc, self.r.hc_lectura, reg, ruido, semilla, corr
+            )
 
     def _indexer(self, modulo, fila) -> None:
         ix = modulo.self_attn.indexer
@@ -904,6 +1036,86 @@ class Simulador(referencia.Observador):
         fila["att_num"] = fila.get("att_num", 0.0) + float((out - ref).square().sum())
         fila["att_den"] = fila.get("att_den", 0.0) + float(ref.square().sum())
         return out.to(q.dtype), None
+
+
+class GuardarResiduo(referencia.Observador):
+    """El residuo que deja cada capa en las primeras VENTANAS ventanas, una posicion
+    de cada PASO entre las LARGO primeras (las de capas/base32): bits bf16 en
+    DIR/cXXp0.npy [ventanas, posiciones, ancho]. Para comparar capa por capa dos
+    corridas, o una corrida con la referencia fp32."""
+
+    VENTANAS, LARGO, PASO = 4, 2048, 4
+
+    def __init__(self, dir_):
+        self.dir = pathlib.Path(dir_)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.buf = None
+
+    def salida(self, paso, s0, s1, y) -> None:
+        if paso.tipo != "capa" or s0 >= self.VENTANAS:
+            return
+        if self.buf is None:
+            n = self.LARGO // self.PASO
+            self.buf = np.zeros((self.VENTANAS, n, y.shape[-1]), np.uint16)
+        t = y[: self.VENTANAS - s0, : self.LARGO : self.PASO].to(torch.bfloat16)
+        bits = t.view(torch.int16).cpu().numpy().view(np.uint16)
+        self.buf[s0 : s0 + bits.shape[0]] = bits
+
+    def fin_paso(self, paso) -> None:
+        if paso.tipo == "capa" and self.buf is not None:
+            np.save(self.dir / f"{paso.nombre}.npy", self.buf)
+            self.buf = None
+
+
+def informar_hc(sim, receta, a, panel) -> None:
+    """Fila por lectura de la HC que paso por --hc-lectura: llamadas, filas y error de
+    la entrada contra fp32 sobre la misma h; TSV junto a --tabla (_hc.tsv)."""
+    reg = sim.hc_registro
+    filas = []
+    for k in sorted(reg):
+        d = reg[k]
+        if not d.get("llamadas"):
+            continue
+        filas.append({
+            "lectura": k, "variante": d["variante"], "llamadas": d["llamadas"],
+            "filas": d["filas"], "err_entrada": math.sqrt(d["err2"] / d["ref2"]),
+            "g_max": d.get("g_max", float("nan")),
+            "ruido": d.get("ruido", 0.0),
+            "err_con_ruido": math.sqrt(d.get("err2_total", d["err2"]) / d["ref2"]),
+            # ||media del error por token|| / rms del error (ruido: ~1/sqrt(filas))
+            "sesgo_media": float(d["suma_e"].norm()) / d["filas"]
+            / math.sqrt(d["err2"] / d["filas"]) if d["err2"] else float("nan"),
+        })
+    if a.tabla:
+        ruta = str(pathlib.Path(a.tabla).with_suffix("")) + "_hc.tsv"
+        referencia.escribir_tsv(ruta, list(filas[0]) if filas else ["lectura"], filas)
+    errs = np.array([f["err_entrada"] for f in filas]) if filas else np.zeros(1)
+    llamadas = sum(f["llamadas"] for f in filas)
+    texto = (f"HC --hc-lectura {receta.hc_lectura} "
+             f"{receta.hc_lectura_capas or 'todas'}"
+             f"{' ruido ' + receta.hc_ruido if receta.hc_ruido else ''}"
+             f"{' corregida' if receta.hc_correccion else ''}: "
+             f"{len(filas)} lecturas, "
+             f"{llamadas} llamadas, entrada contra fp32 mediana "
+             f"{np.median(errs):.2e} max {errs.max():.2e}")
+    if getattr(a, "hc_sesgo_guardar", ""):
+        medias = {k: (reg[k]["suma_e"] / reg[k]["filas"]).float().cpu().numpy()
+                  for k in sorted(reg) if reg[k].get("llamadas")}
+        np.savez(a.hc_sesgo_guardar, **medias)
+        texto_s = (f"--hc-sesgo-guardar {a.hc_sesgo_guardar}: {len(medias)} lecturas, "
+                   f"{filas[0]['filas'] if filas else 0} filas por lectura")
+        print(texto_s, flush=True)
+        if panel is not None:
+            panel.anotar(f"ok {texto_s}")
+    sm = np.array([f["sesgo_media"] for f in filas]) if filas else np.zeros(1)
+    texto += f"; sesgo_media mediana {np.nanmedian(sm):.3f}"
+    if receta.hc_ruido:
+        con = np.array([f["err_con_ruido"] for f in filas if f["ruido"]])
+        texto += (f"; con ruido en {con.size}: mediana {np.median(con):.2e} "
+                  f"max {con.max():.2e}" if con.size else "; ruido en ninguna")
+    print(texto, flush=True)
+    if panel is not None:
+        panel.anotar(f"{'ok' if filas else 'MAL'} {texto}")
 
 
 def romper_ciclos(modulo) -> None:
@@ -1232,7 +1444,7 @@ def simular(
         [sim, *obs],
         micro,
         extra,
-        etiqueta=f"sim:{huella(dataclasses.asdict(receta))}:{etiqueta}",
+        etiqueta=f"sim:{huella(clave_receta(receta))}:{etiqueta}",
         **kw,
     ).correr()
     return c, sim
@@ -1322,6 +1534,26 @@ def agregar_receta(ap) -> None:
     ap.add_argument("--kv-rot", default="kv", choices=["no", "k", "kv"])
     ap.add_argument("--hc-rot", default="si", choices=["si", "no"])
     ap.add_argument("--router-rot", default="si", choices=["si", "no"])
+    ap.add_argument(
+        "--hc-lectura",
+        default="",
+        help="variante de estudio_hc_int8.py para las 81 lecturas de la HC "
+        "(bf16, w8fh, w8a8h16, w8a8h, ...); vacio: la de transformers",
+    )
+    ap.add_argument("--hc-ruido", default="",
+                    help="ruido fijo en la entrada de la HC, norma relativa por "
+                         "token: CAPA:REL (HC de atencion de esa capa), todas:REL "
+                         "(las 81 lecturas) o archivo:TSV (REL por lectura, "
+                         "columna err_entrada o rel, p. ej. el _hc.tsv de otra "
+                         "corrida)")
+    ap.add_argument("--hc-correccion", default="",
+                    help=".npz de --hc-sesgo-guardar: se resta de la entrada de "
+                         "cada lectura")
+    ap.add_argument("--hc-sesgo-guardar", default="",
+                    help=".npz: la media por token del error de la entrada de cada "
+                         "lectura (contra fp32), para --hc-correccion")
+    ap.add_argument("--hc-lectura-capas", default="",
+                    help="INI:FIN: --hc-lectura solo en esas capas (y el final)")
 
 
 def nucleo_de(pasos) -> tuple[int, int] | None:
@@ -1361,6 +1593,10 @@ def receta_de(a, pasos, **forzar) -> Receta:
         kv_rot=a.kv_rot,
         hc_rot=a.hc_rot == "si",
         router_rot=a.router_rot == "si",
+        hc_lectura=getattr(a, "hc_lectura", ""),
+        hc_lectura_capas=getattr(a, "hc_lectura_capas", ""),
+        hc_ruido=getattr(a, "hc_ruido", ""),
+        hc_correccion=getattr(a, "hc_correccion", ""),
     )
     campos.update(forzar)
     return Receta(**campos)
@@ -1441,8 +1677,11 @@ def _validar_entradas(a, receta, ids, n_capas, panel) -> None:
     fila(ids.ndim == 2 and ids.shape[1] > 1, f"ventanas {ids.shape} de {a.ventanas}")
     if a.ref:
         top = np.load(a.ref, mmap_mode="r")["top_ids"]
+        # Con --muestras N se usan las N primeras ventanas de --ref (informar las
+        # toma por indice desde 0); el largo tiene que ser el mismo.
         fila(
-            top.shape[:2] == (ids.shape[0], ids.shape[1] - 1),
+            top.shape[0] >= ids.shape[0] and top.shape[1] == ids.shape[1] - 1
+            and (top.shape[0] == ids.shape[0] or a.muestras == ids.shape[0]),
             f"--ref {top.shape[:2]} para {ids.shape[0]} x {ids.shape[1] - 1}",
         )
     if a.pesos_de:
@@ -1469,6 +1708,8 @@ def main():
     ap.add_argument("--salida", default="", help=".npz con top-K y logprobs")
     ap.add_argument("--tabla", default="", help="TSV por paso")
     ap.add_argument("--k", type=int, default=20)
+    ap.add_argument("--guardar-residuo", default="",
+                    help="DIR: residuo de cada capa (4 ventanas, 512 posiciones)")
     ap.add_argument("--pesos-de", default="", help="checkpoint de cuantizar_q4.py")
     ap.add_argument("--fondo", action="store_true", help="en segundo plano")
     ap.add_argument("--panel", action="store_true", help="filas en el registro")
@@ -1479,6 +1720,8 @@ def main():
     nombre = pathlib.Path(a.tabla or a.trabajo).stem
     registro = RAIZ / "datos" / "t" / "sim" / f"avance_{nombre}.log"
     if a.fondo:
+        if a.dispositivo.startswith("cuda"):
+            candado_gpu.antes_del_fondo()
         panel_q4.al_fondo(registro)
     panel = panel_q4.Panel(f"sim-{nombre}", registro) if a.panel else None
     try:
@@ -1495,6 +1738,13 @@ def main():
 def _main(a, ap, panel) -> None:
     a.greedy = 0
     revisar_codigo(panel, a.exigir_limpio)
+    if a.dispositivo.startswith("cuda"):
+        nombre = f"simular_w4a8 {pathlib.Path(a.tabla or a.trabajo).stem}"
+        if panel is not None:
+            candado_gpu.tomar_en_panel(panel, nombre)
+            candado_gpu.revisar_placas(panel)
+        else:
+            candado_gpu.tomar(nombre)
     fijar_placa(a.dispositivo)
     modelo = referencia.modelo_de(a)
     ids, resp = referencia.ventanas(a)
@@ -1556,7 +1806,7 @@ def _main(a, ap, panel) -> None:
             modelo, base, dir_pesos, receta, capas, a.lote_expertos, avisar=panel
         )
     clave_sim = {
-        "receta": dataclasses.asdict(receta),
+        "receta": clave_receta(receta),
         "pesos": str(dir_pesos),
         "etiqueta": etiqueta,
         "version": VERSION,
@@ -1566,10 +1816,15 @@ def _main(a, ap, panel) -> None:
     if panel is not None:
         panel.etapa("simulacion", 60 * 60)
     avance = Avance(panel, "sim")
+    obs = [avance]
+    if a.guardar_residuo:
+        obs.append(GuardarResiduo(a.guardar_residuo))
     c, sim = simular(
-        modelo, ids, pasos, extra, etiqueta, receta, dir_sim, a.micro, datos, [avance]
+        modelo, ids, pasos, extra, etiqueta, receta, dir_sim, a.micro, datos, obs
     )
     r = referencia.informar(c, a, resp)
+    if receta.hc_lectura:
+        informar_hc(sim, receta, a, panel)
     filas = tabla(sim, dir_pesos, informes)
     if a.tabla:
         referencia.escribir_tsv(a.tabla, COLUMNAS, filas)
@@ -1580,10 +1835,10 @@ def _main(a, ap, panel) -> None:
                 partes.append(f"{k} {f[k]:.4f}")
         print("  ".join(partes))
     if panel is not None:
-        _anotar_final(panel, filas, r, ids, avance)
+        _anotar_final(panel, filas, r, ids, avance, resp)
 
 
-def _anotar_final(panel, filas, r, ids, avance) -> None:
+def _anotar_final(panel, filas, r, ids, avance, resp=None) -> None:
     """Las filas que dicen si la corrida midio lo pedido y lo que dio.
 
     Sin la palabra "error" en las filas ok: /testspane marca como falla la corrida
@@ -1604,7 +1859,12 @@ def _anotar_final(panel, filas, r, ids, avance) -> None:
         ok = "ok" if math.isfinite(kl) and kl > 0 else "MAL"
         panel.anotar(
             f"{ok} KL(ref||sim) {kl:.5f} sobre {ids.shape[0]} x {ids.shape[1] - 1} pos"
+            " (todas las posiciones)"
         )
+        if resp is not None:
+            m = referencia.mascara_respuesta(ids.shape[0], ids.shape[1], resp)
+            panel.anotar(f"ok KL(ref||sim) respuesta {float(r['kl'][m].mean()):.5f} "
+                         f"sobre {int(m.sum())} pos (mascara de respuesta)")
     else:
         panel.anotar("MAL sin --ref: no hay KL")
     panel.anotar(f"ok pico de la placa en la simulacion {avance.pico:.2f} GiB")

@@ -157,6 +157,8 @@ if TYPE_CHECKING:
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_Q4_HC_SK: bool = False
+    VLLM_Q4_HC_FUSION: bool = False
+    VLLM_Q4_HC_INT8: bool = False
     VLLM_Q4_ROUTER_SK: bool = False
     VLLM_Q4_GEMM_JUNTAS: bool = False
     VLLM_Q4_AR_MOE_I8: bool = False
@@ -1405,6 +1407,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (vllm/idiotsavant/hc_q4.py). Apagado: el camino del fork, sin cambios. Entra en
     # la clave de la cache de compilacion como toda variable de esta tabla.
     "VLLM_Q4_HC_SK": lambda: os.getenv("VLLM_Q4_HC_SK", "0") == "1",
+    # Qwen4: con VLLM_Q4_HC_SK=1, la norma y el GEMV down/inject de la HC fundidos en un
+    # kernel (SK-52bf, PLAN 4.1 C1). Sin VLLM_Q4_HC_SK no hace nada.
+    "VLLM_Q4_HC_FUSION": lambda: os.getenv("VLLM_Q4_HC_FUSION", "0") == "1",
+    # Qwen4: con VLLM_Q4_HC_SK=1, los pesos de la HC tambien en int8 (w8fh, convertidos al
+    # cargar con cache en disco) y la lectura de 1 fila en un lanzamiento (SK-55); con mas
+    # filas, el camino bf16. Sin VLLM_Q4_HC_SK no hace nada (vllm/idiotsavant/hc_int8_q4.py).
+    "VLLM_Q4_HC_INT8": lambda: os.getenv("VLLM_Q4_HC_INT8", "0") == "1",
     # Qwen4 (qwen4_exp): el MoE con el router SK-43bf y el experto compartido como
     # experto 256 del mismo Marlin MoE (vllm/idiotsavant/moe_q4.py). Apagado: el camino
     # del fork, sin cambios. Cambia como se cargan los pesos del compartido.

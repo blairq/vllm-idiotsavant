@@ -168,6 +168,11 @@ class Panel:
 
     def dibujar(self, forzar: bool = False) -> None:
         with self._lock:
+            # Cerrado: no pisar el estado final. El latido pudo pasar su espera justo
+            # antes de cerrar() y quedar esperando el candado; si publicaba, el estado
+            # quedaba "activo" con el proceso ya terminado.
+            if self._fin.is_set():
+                return
             if self.tty:
                 ancho = shutil.get_terminal_size().columns - 1
                 fila = self._fila("»" if self.ultimo else "·", self.ultimo or "")

@@ -10,6 +10,8 @@ Fuentes (``FUENTES``):
 - hc: ``test_hc_q4.py::test_umbral_de_filas`` (SK-41bf, SK-41bfm y SK-40bbf contra el
   fork, 1 a 2048 filas, en frio y en tibio) y ``test_prefetch_l2`` (experimento de pedir
   a la L2 los pesos del kernel siguiente)
+- hc_i8: ``test_sk53.py::test_tiempos`` (lectura de la HC int8, SK-53 + SK-54, 1 a 4
+  filas, en frio y en tibio, contra el camino de hoy y contra SK-52bf + SK-41bfm)
 - moe: ``test_moe_q4.py::test_lanzamientos_y_us`` (router y capa MoE, T = 1)
 - gemm: ``test_gemm_juntas_q4.py::test_tiempos_una_fila`` (GDN y QSA juntas, 1 fila)
 - sk43bf: ``test_sk43bf.py::test_tiempo_por_fase`` (M = 1, 9 y 36)
@@ -77,6 +79,35 @@ def leer_hc(texto: str) -> list[dict]:
         filas.append({"kernel": "lectura HC 1 fila (lab prefetch L2)",
                       "config": f"{m.group(1)} frio", "us": m.group(2),
                       "nota": "experimento, no se sirve"})
+    return filas
+
+
+def leer_hc_i8(texto: str) -> list[dict]:
+    """test_sk53.py::test_tiempos: la lectura int8 (SK-53 + SK-54) en frio y en tibio
+    contra el camino de hoy y contra SK-52bf + SK-41bfm, por filas
+    (``lectura_i8 filas N SK-53+SK-54 frio X us tibio Y us | REF frio X us tibio Y us``),
+    y cada kernel solo (``lectura_i8 filas N SK-5x solo frio X us tibio Y us``)."""
+    filas = []
+    for m in re.finditer(rf"^lectura_i8 filas (\d+) (\S+) frio {NUM} us tibio {NUM} us"
+                         rf" \| (\S+) frio {NUM} us tibio {NUM} us", texto, re.M):
+        n, kernel, ref = m.group(1), m.group(2), m.group(5)
+        for estado, us, us_ref in (("frio", m.group(3), m.group(6)),
+                                   ("tibio", m.group(4), m.group(7))):
+            filas.append({"kernel": f"lectura HC int8 {kernel}",
+                          "config": f"{n} filas {estado}", "us": us,
+                          "referencia": ref, "us_referencia": us_ref})
+    for m in re.finditer(rf"^lectura_i8 filas (\d+) (\S+) solo frio {NUM} us tibio "
+                         rf"{NUM} us", texto, re.M):
+        for estado, us in (("frio", m.group(3)), ("tibio", m.group(4))):
+            filas.append({"kernel": f"{m.group(2)} solo",
+                          "config": f"{m.group(1)} filas {estado}", "us": us})
+    # test_sk55_tiempos: ``lectura_i8 filas 1 KERNEL frio X us tibio Y us`` (SK-55 y sus
+    # builds de medida, y los dos caminos de referencia)
+    for m in re.finditer(rf"^lectura_i8 filas (\d+) (\S+) frio {NUM} us tibio {NUM} us$",
+                         texto, re.M):
+        for estado, us in (("frio", m.group(3)), ("tibio", m.group(4))):
+            filas.append({"kernel": f"lectura HC int8 {m.group(2)}",
+                          "config": f"{m.group(1)} filas {estado}", "us": us})
     return filas
 
 
@@ -170,6 +201,10 @@ FUENTES = {
     "hc": (_pytest("test_hc_q4.py::test_umbral_de_filas",
                    "test_hc_q4.py::test_prefetch_l2"),
            leer_hc, 8 * 3 * 2 + 7, None, 300),
+    # 4 filas x 2 referencias x (frio, tibio) + 4 filas x 2 kernels x (frio, tibio)
+    # + SK-55 (1 fila): 11 caminos x (frio, tibio)
+    "hc_i8": (_pytest("test_sk53.py::test_tiempos", "test_sk53.py::test_sk55_tiempos"),
+              leer_hc_i8, 4 * 2 * 2 + 4 * 2 * 2 + 11 * 2, None, 300),
     "moe": (_pytest("test_moe_q4.py::test_lanzamientos_y_us"), leer_moe, 2, None,
             300),
     "gemm": (_pytest("test_gemm_juntas_q4.py::test_tiempos_una_fila"), leer_gemm, 2,

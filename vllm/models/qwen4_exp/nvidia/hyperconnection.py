@@ -131,10 +131,23 @@ class GatedResidual(nn.Module):
             from vllm.idiotsavant import hc_q4
 
             self.hc_sk = hc_q4.aplica(self)
+        # [PLAN 4.1 C1] Ademas, con VLLM_Q4_HC_FUSION=1: norma + down/inject en SK-52bf.
+        self.hc_fusion = False
+        if self.hc_sk and envs.VLLM_Q4_HC_FUSION:
+            from vllm.idiotsavant import hc_q4
+
+            self.hc_fusion = hc_q4.aplica_fusion(self)
+        # [HC int8] Con VLLM_Q4_HC_INT8=1, hc_int8_q4.al_cargar lo prende despues de cargar
+        # (pesos w8fh, 1 fila por SK-55).
+        self.hc_int8 = False
 
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if self.hc_int8:
+            from vllm.idiotsavant import hc_int8_q4
+
+            return hc_int8_q4.lectura(self, hidden_states, None, None)
         if self.hc_sk:
             from vllm.idiotsavant import hc_q4
 
@@ -173,6 +186,12 @@ class GatedResidual(nn.Module):
         block's mix. Its combine with ``block_output`` is fused with this
         module's input RMSNorm.
         """
+        if self.hc_int8:
+            from vllm.idiotsavant import hc_int8_q4
+
+            return hc_int8_q4.lectura(
+                self, hidden_states, prev_block_output, prev_injection
+            )
         if self.hc_sk:
             from vllm.idiotsavant import hc_q4
 
