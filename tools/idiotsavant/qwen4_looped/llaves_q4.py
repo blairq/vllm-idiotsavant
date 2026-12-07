@@ -75,6 +75,11 @@ LLAVES = (
           "servir con VLLM_Q4_KV_INT8=1 (KV de la QSA en int8, sk47 y sk46; "
           "FORMATO_KV.md)",
           "revisar_kv_int8", ("log", "panel", "datos", "modo")),
+    Llave("--qsa-prefill-sk", "VLLM_Q4_QSA_PREFILL_SK", "qsa_prefill_sk",
+          "servir con VLLM_Q4_QSA_PREFILL_SK=1 (atencion del prefill por sk57, filas "
+          "con pos <= 2050, y sk58, las otras; mismos bits que sk46; prende --kv-int8)",
+          "llave_qsa_prefill_q4.revisar_qsa_prefill", ("log", "panel", "datos", "modo"),
+          pide=("kv_int8",)),
     Llave("--ple-sk", "VLLM_Q4_PLE_SK", "ple_sk",
           "servir con VLLM_Q4_PLE_SK=1 (busqueda de la tabla PLE por SK-51)",
           "revisar_ple_sk", ("log", "panel")),

@@ -50,7 +50,7 @@ sea que trabaje en el proyecto, persona o asistente.
 | Residuo capa por capa entre dos corridas de la simulación (`--guardar-residuo DIR` de `simular_w4a8.py`: 4 ventanas × 512 posiciones por capa, bf16) y, con `--fp`, de la segunda contra la referencia fp32 de `capas/base32` (ventanas 0 y 1): error relativo por capa y su crecimiento. Solo CPU. `--por-posicion` (con `--fp`): el mismo rel contra base32 por tramo de posición (0–64, 64–512, 512–1024, 1024–2048); lee por rebanadas y saca las páginas de la caché (~0,45 GB de RSS) | `capas_hc_residuo.py --a DIR_A --b DIR_B --fp` | segundos a un minuto |
 | Perfil del modelo servido, una configuración por corrida (modo y llaves como `pruebas_q4.py`): tabla por categoría del paso de decode (y del de verificación con mtpN/dflash, con lo de afuera del forward: lm_head, muestreo, borrador) y del trozo de prefill de 2048 (us, %, llamadas, kernels y lanzamientos por paso, periodo, GPU ocupada y hueco del host, capas GDN/QSA); VRAM por placa (NVML tras la carga, tras el calentamiento y máximo en prefill y decode; del registro: pesos, KV en GiB y tokens, bloque, página por capa, grafos, fuera de torch, activaciones; asignador de torch en cada traza); uso de SM, del controlador de memoria, potencia y reloj por placa, muestreado cada 0,1 s por el propio script, en reposo, prefill y decode de un pedido sin profiler. Salida en `datos/t/perfil/CONFIG/` (`perfil.json`, `tablas.md`, `kernels.tsv` con cada kernel por traza, rango, fase y lado —tronco, fuera, borrador— con grid, llamadas y us por paso, y `trazas/`); `analizar` rehace las tablas de trazas ya grabadas, sin GPU (sobre una carpeta de perfil ya hecha conserva el commit de la medida y anota el del análisis en `analisis`); `kernels` filtra la lista por kernel de un perfil ya analizado | `perfil_q4.py MODO [llaves] --fondo` · `perfil_q4.py analizar --nombre CONFIG [--trazas DIR] [--servidor LOG] [--pisar]` · `perfil_q4.py kernels --nombre CONFIG [--fase verificacion] [--lado borrador] [--top 40]` | arranque hasta 7 min (`--carga`, 420 s) + *estimado* ~4 min (calentamiento ~15 s, uso ~15 s, dos trazas ~2 min, análisis ~1–2 min); `analizar` del base del 06-12: ~1 min |
 | KV int8 de la QSA (sk45/sk47, `FORMATO_KV.md`): de dónde sale el error de la ruta entera de sk44 y cuánto paga cada decisión de sk45, sobre las capturas del estudio A8 (capas 3, 19 y 39; análisis en CPU, sin GPU ni modelo) | `sk45_estudio.py` | ~40 s (medido el 2026-12-06) |
-| Tiempo de sk45 contra sk44 (y de sk47 y de sk46, el partido en piezas: T = 1 con P = 33, 17, 11, 9 y 1, y T = 9) aislados en un grafo CUDA: lista de 2051 índices, KV en L2 y fuera de L2; antes de medir, cada configuración de sk46 tiene que dar los bits de sk45_emu; anota el estado de las placas antes y después | `sk45_tiempo.py --fondo` | segundos |
+| Tiempo de sk45 contra sk44 (y de sk47 y de sk46, el partido en piezas: T = 1 con P = 33, 17, 11, 9 y 1, y T = 9) aislados en un grafo CUDA: lista de 2051 índices, KV en L2 y fuera de L2; antes de medir, cada configuración de sk46 tiene que dar los bits de sk45_emu; anota el estado de las placas antes y después. Prefill de `--qsa-prefill-sk` con T = 2048 sobre una KV de 4096: lista causal (pos 0..2047) sk46 P = 1 contra sk57; lista elegida (pos 2048..4095) sk46 contra sk57 + sk58 y contra sk58 sola; antes de medir, cada uno da los bits de sk46 en las 2048 filas (filas `ok sk57 T=2048 lista causal da los bits de sk46 ...`) y sk46 los de la emulación en una muestra | `sk45_tiempo.py --fondo` | segundos; *estimado* menos de un minuto con las filas de T = 2048 (armar la KV y la emulación de la muestra en CPU) |
 | Tiempos aislados de los kernels con el commit medido (columnas `commit` y `sucio`): HC (SK-41bf, SK-41bfm y SK-40bbf contra el fork, 1 a 2048 filas, en frío y en tibio: 48 filas; más las 7 del experimento `test_prefetch_l2`, que no se sirve), MoE (router y capa, T = 1), GEMM juntas (1 fila), SK-43bf por fase, suma entre placas (SK-24bf y NCCL, dos GPU), SK-51 contra el fork (tabla de 1 GiB) y sk44/45/46/47 (`sk45_tiempo.py`). Corre las pruebas de la placa con `-s` y los benchmarks que ya existen, uno por vez con tope y 16 GB de memoria como máximo, y deja una fila por kernel y configuración en `datos/t/tiempos/tiempos.tsv` (ok si la fuente terminó y dio sus filas; MAL si falló una aserción, pasó el tope o faltan filas). Filas `codigo`, `candado` y `placas` al empezar: no mide con el candado de otro ni con procesos en las placas; `--exigir-limpio` no mide con el árbol sucio. y los del A8 (SK-42bf, SK-42bfr, SK-23bf, Marlin W4A8 en tres formas y el MoE A8 con una fila, `test_a8_q4.py::test_tiempos_una_fila`) | `tiempos_q4.py [--solo FUENTE ...] [--exigir-limpio] --fondo` | *estimado* 4–8 min, sin correr (hc, moe, gemm y sk43bf ~20–40 s cada una, ar ~1 min, ple ~1–2 min por armar la tabla fijada, sk45 ~30 s, a8 ~30 s) |
 
 `MODO` es `base`, `mtp1` … `mtp9` o `dflash`. Los dos están en
@@ -67,7 +67,7 @@ servidor a mano, no para medir. `pruebas_q4.py` acepta `--ya-arriba` (usar un se
 que ya está) y `--dejar-arriba` (no bajarlo al terminar).
 
 Las llaves (`--hc-sk`, `--gemm-juntas`, `--router-sk`, `--ar-moe-i8`, `--kv-int8`,
-`--ple-sk`, `--a8`, y `--tap-hc` con dflash) están en una sola tabla,
+`--qsa-prefill-sk`, `--ple-sk`, `--a8`, y `--tap-hc` con dflash) están en una sola tabla,
 `tools/idiotsavant/qwen4_looped/llaves_q4.py`, que leen `pruebas_q4.py` y `perfil_q4.py`:
 opción, variable de entorno, sufijo del modo y la revisión de su fila `llave ...`. Una
 llave nueva se agrega ahí. `--modelo DIR` sirve otro checkpoint: pisa el de la llave (`--a8` pone `datos/q4-w4r`) y el de `servir_q4.sh` (`datos/q4-w4`), suma `+NOMBRE` (el de la carpeta) al modo, anota la fila `modelo` y la fila `llave A8` busca ese checkpoint en el registro del servidor; no va con `mtpN` ni con `--ya-arriba`. Antes de arrancar el servidor los dos anotan la fila
@@ -155,6 +155,27 @@ reservó vLLM y el bloque de atención; las dos van a `pruebas.tsv` en toda corr
 una corrida sin la llave. Modo `MODO+kv_int8`; se puede sumar a las otras llaves. El
 `ek` de cada capa queda en `~/.cache/vllm/idiotsavant/qsa_kv_int8/` (clave: sha256 de
 `k_norm.weight` y la versión del formato).
+
+**SK-57 y SK-58, la atención QSA del prefill** (`VLLM_Q4_QSA_PREFILL_SK=1`, con la KV
+int8; `atender_prefill` en `vllm/idiotsavant/qsa_kv_int8_q4.py`). Solo cuando sk46 iría
+con P = 1 (T > `tokens_partidos`, 41 con 82 SMs): sk57_qsa_causal atiende las filas con
+pos ≤ 2050 con la lista 0..pos (la que da el indexador ahí; 4 tokens por bloque, cada
+tile de KV una vez) y sk58_qsa_prefill (sk46 con las direcciones resueltas al principio,
+tiles de 32 y dos bloques por SM) las de pos > 2050 con la lista del indexador; si
+`max_seq_len` ≤ 2051 el indexador escribe sus cachés pero no elige (salvo en la capa del
+MTP, que siempre elige; un paso del MTP con `skip_topk` sigue por sk46). Mismos bits que
+sk46. Pruebas de kernel (segundos, sin modelo): `tests/idiotsavant/test_sk57_sk58.py`
+(CPU, sin candado: la selección del indexador portada es 0..pos hasta 2050, la
+emulación `sk57_emu.py` contra sk45_emu, literales de sk46, shared, contrato `PTX-FP 0`
+/ `SASS-FP 0` y sin derrames, con el toolkit) y `tests/idiotsavant/test_sk57_sk58_gpu.py`
+(placa: la selección real del indexador, sk57 + sk58 contra sk46 P = 1 y la emulación en
+un trozo mixto con uno y dos pedidos y filas de relleno, sk58 en los casos de sk45, y
+dos trozos de 2048 tokens). La conexión (CPU) es
+`tests/idiotsavant/test_qsa_prefill_q4_cpu.py`: el ruteo de `_run_qsa`, la llave
+apagada igual que antes, la fila `llave QSA prefill` y el modelo chico.
+`pruebas_q4.py MODO --qsa-prefill-sk --fondo` prende también `--kv-int8`; la fila
+`llave QSA prefill` comprueba en los dos rangos la línea `[Q4 QSA prefill]` de cada capa
+QSA (y la del MTP con `mtpN`). Modo `MODO+kv_int8+qsa_prefill_sk`.
 
 **SK-51, la búsqueda de la tabla PLE en un kernel entero** (`VLLM_Q4_PLE_SK=1`,
 `vllm/idiotsavant/ple_q4.py`, ANALISIS §15.12). Pruebas de kernel (segundos, sin

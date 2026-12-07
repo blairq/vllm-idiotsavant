@@ -199,8 +199,13 @@ class QSAIndexer(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         out: torch.Tensor | None = None,
+        seleccionar: bool = True,
     ) -> torch.Tensor:
-        """Return fixed-width request-relative token indices padded with ``-1``."""
+        """Return fixed-width request-relative token indices padded with ``-1``.
+
+        ``seleccionar=False`` (VLLM_Q4_QSA_PREFILL_SK, filas que ven todo lo anterior):
+        escribe los caches y devuelve ``out`` sin elegir.
+        """
 
         metadata = self._metadata()
         if metadata is None:
@@ -340,7 +345,7 @@ class QSAIndexer(nn.Module):
                     position_rows,
                 )
 
-        if self.skip_topk:
+        if self.skip_topk or not seleccionar:
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out

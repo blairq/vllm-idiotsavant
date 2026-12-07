@@ -164,6 +164,7 @@ if TYPE_CHECKING:
     VLLM_Q4_AR_MOE_I8: bool = False
     VLLM_Q4_PLE_SK: bool = False
     VLLM_Q4_KV_INT8: bool = False
+    VLLM_Q4_QSA_PREFILL_SK: bool = False
     VLLM_Q4_A8: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
@@ -1439,6 +1440,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (vllm/models/qwen4_exp/nvidia/qsa_kv_int8.py, FORMATO_KV.md). Cambia el tamano
     # del bloque de la hibrida. Apagado: el camino del fork, sin cambios.
     "VLLM_Q4_KV_INT8": lambda: os.getenv("VLLM_Q4_KV_INT8", "0") == "1",
+    # Qwen4 (qwen4_exp), con VLLM_Q4_KV_INT8=1: la atencion del prefill (donde sk46 va
+    # con P = 1) por sk57_qsa_causal (filas con pos <= 2050) y sk58_qsa_prefill (las
+    # otras), mismos bits que sk46; sin filas pasado 2050, el indexador no elige
+    # (vllm/idiotsavant/qsa_kv_int8_q4.py). Apagado: sk46, sin cambios.
+    "VLLM_Q4_QSA_PREFILL_SK": lambda: os.getenv("VLLM_Q4_QSA_PREFILL_SK", "0")
+    == "1",
     # Qwen4 (qwen4_exp): el checkpoint rotado (residual_rotation modo entrada_q4,
     # datos/q4-w4r) con activaciones int8 rotadas en las lineales int4 y en los
     # expertos (Marlin W4A8, SK-42bf/SK-42bfr/SK-23bf; vllm/idiotsavant/a8_q4.py).

@@ -315,6 +315,27 @@ int8 por token: un GEMM W8A8 por canal, 0,237 GiB por placa). `int4rg` queda com
 opción de velocidad con costo conocido (+0,003 a +0,006 de KL de respuesta, 0,122 GiB).
 El camino servido de `int8rg` lo implementa otro worktree.
 
+### QSA del prefill: sk57 y sk58 (2026-12-07, rama `claude/qwen4-qsa-prefill`, sin placa)
+
+Llave `--qsa-prefill-sk` (`VLLM_Q4_QSA_PREFILL_SK`, apagada; pide `--kv-int8`). En el
+perfil `kv_int8+a8`, sk46 en el prefill son ~3,7 ms por capa QSA y por trozo de 2048
+(15,5 % del prefill en el trozo 0, 28,1 % a 30k): un bloque de 4 warps por SM y una
+cadena de cargas dependientes por tile; ~100 µs por token aislado, en L2 o fuera.
+
+- sk57_qsa_causal: filas con pos ≤ 2050 (el indexador elige ahí todo lo anterior: top-k
+  trivial con ≤ 512 grupos). 4 tokens por bloque (16 warps, 128 registros sin
+  derrames, 79.968 B de shared, un bloque por SM), cada tile de la KV 0..maxpos cargado
+  una vez para los 4. Sin filas pasado 2050, el indexador no elige (se saltean
+  puntajes, top-k y expansión).
+- sk58_qsa_prefill: sk46 P = 1 con las direcciones de los 2051 índices resueltas en
+  shared antes del primer tile, tiles de 32, cuatro etapas de K en la pasada A, corta
+  en el último tile con una key válida; 148 registros sin derrames, 46.496 B, dos
+  bloques por SM. No se evitó releer K en la pasada B (no entra en shared).
+- Contrato sin punto flotante (PTX y SASS 0), emulación `sk57_emu.py`, pruebas de CPU
+  pasadas. Falta todo lo de la placa: pruebas de kernel (`test_sk57_sk58_gpu.py`),
+  tiempos (`sk45_tiempo.py`, filas de T = 2048) y, después del merge, pp y KL con la
+  llave.
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.

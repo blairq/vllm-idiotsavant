@@ -17,12 +17,24 @@ sk46 (sk45 partido en P piezas por token, el de VLLM_Q4_KV_INT8): con T = 1 y TP
 (maximos y pasada B) cuando P > 1. Antes de medir, cada configuracion tiene que dar los
 bits de sk45_emu.
 
+Prefill con VLLM_Q4_QSA_PREFILL_SK, T = 2048 tokens sobre una KV de 4096 (BS = 16):
+
+- lista causal (pos 0..2047, lo que el indexador elige ahi): sk46 con P = 1 contra
+  sk57_qsa_causal;
+- lista elegida (pos 2048..4095, 2051 posiciones al azar entre 0 y pos; las filas
+  2048..2050 con 0..pos): sk46 con P = 1 contra sk57 + sk58_qsa_prefill (lo que lanza
+  ``atender_prefill``) y contra sk58 sola con causal_max = -1.
+
+Antes de medir, los bits de cada uno son los de sk46 en las 2048 filas y los de
+sk57_emu / sk45_emu en 12 filas (la emulacion entera son minutos de CPU).
+
 Antes de medir mira la memoria y el uso de las placas con nvidia-smi y lo anota: si hay
 otro proceso usando la placa, la medida tiene ruido.
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/sk45_tiempo.py --fondo
 
-Segundos. Registro: datos/t/sk45/tiempo.log; resultado: datos/t/sk45/tiempo.json.
+Menos de un minuto (las filas de T = 2048: unos 20 s de emulacion y de armar la KV).
+Registro: datos/t/sk45/tiempo.log; resultado: datos/t/sk45/tiempo.json.
 """
 
 import ctypes
@@ -215,6 +227,98 @@ def main() -> None:
             if not ok:
                 raise SystemExit("sk46 no coincide con sk45_emu: no se mide")
 
+        # Prefill (VLLM_Q4_QSA_PREFILL_SK): T = 2048 sobre una KV de 4096.
+        import sk57_emu as C
+
+        tp_ = 2048
+        seq_p = 2 * tp_
+        npag_p = seq_p // bs
+        kp = W.a_bf16(rng.standard_normal((seq_p, 256)))
+        vp = W.a_bf16(rng.standard_normal((seq_p, 256)))
+        qp = W.a_bf16(rng.standard_normal((tp_, 8, 256)))
+        pool_p = np.zeros(npag_p * blk45, np.int8)
+        W.sk47_emu(qp[:0], kp, vp, np.arange(seq_p), 0, pool_p, bs, blk45)
+        q8p, mqbp = W.sk47_emu(qp, kp[:0], vp[:0], np.zeros(0, np.int64), 0, pool_p, bs,
+                               blk45)
+        pools_p = [torch.from_numpy(pool_p).to(dev) for _ in range(POOLS_FRIOS)]
+        bt_pn = np.arange(npag_p, dtype=np.int32)[None]
+        bt_p = torch.from_numpy(bt_pn).to(dev)
+        t2r_pn = np.zeros(tp_, np.int32)
+        t2r_p = torch.from_numpy(t2r_pn).to(dev)
+        ent_p = [bs, R.magia_bs(bs), blk45, npag_p, 1, npag_p]
+        listas = {}
+        for nombre_l, desde in (("causal", 0), ("elegida", tp_)):
+            posn = np.arange(desde, desde + tp_, dtype=np.int64)
+            idxn = np.full((tp_, R.NIDX), -1, np.int32)
+            for t, pp in enumerate(posn):
+                if pp <= C.CAUSAL_MAX:
+                    idxn[t] = C.lista_causal(int(pp))
+                else:
+                    idxn[t] = rng.choice(int(pp) + 1, R.NIDX, replace=False)
+            listas[nombre_l] = (posn, idxn, torch.from_numpy(posn).to(dev),
+                                torch.from_numpy(idxn).to(dev))
+        q8pg, mqbpg = torch.from_numpy(q8p).to(dev), torch.from_numpy(mqbp).to(dev)
+        esp_p = (torch.empty((tp_, 33, 16), dtype=torch.int32, device=dev),
+                 torch.zeros((tp_, 8 * 256 + 8), dtype=torch.int64, device=dev),
+                 torch.zeros(tp_, dtype=torch.int32, device=dev))
+        out_p = torch.empty((tp_, 8, 256), dtype=torch.int16, device=dev)
+        k57 = Kernel("sk57_qsa_causal.cu", "sk57_qsa_causal", warps=4 * Q.NTB_CAUSAL)
+        k58 = Kernel("sk58_qsa_prefill.cu", "sk58_qsa_prefill", warps=4)
+
+        def lp(cual, lista):
+            _, _, posg, idxg = listas[lista]
+
+            def f(i):
+                pl = pools_p[i]
+                if cual == "sk46":
+                    k46.lanzar((tp_, 1), [q8pg, mqbpg, pl, idxg, t2r_p, bt_p, out_p,
+                                          *esp_p, *ent_p, 33, 1, 1], shared=73744)
+                if cual in ("sk57", "sk57+sk58"):
+                    k57.lanzar((-(-tp_ // Q.NTB_CAUSAL), 1),
+                               [q8pg, mqbpg, pl, posg, t2r_p, bt_p, out_p, tp_, *ent_p],
+                               shared=Q.SHARED_CAUSAL)
+                if cual in ("sk57+sk58", "sk58"):
+                    cmax = Q.CAUSAL_MAX if cual == "sk57+sk58" else -1
+                    k58.lanzar((tp_, 1), [q8pg, mqbpg, pl, idxg, t2r_p, bt_p, posg,
+                                          out_p, *ent_p, cmax], shared=Q.SHARED_PREFILL)
+            return f
+
+        medidas_p = [("sk46", "causal"), ("sk57", "causal"), ("sk46", "elegida"),
+                     ("sk57+sk58", "elegida"), ("sk58", "elegida")]
+        muestra = np.r_[0:4, 1000, 2045:2048, 2048:2051, 2600]   # muestra para la emulacion
+        for lista in ("causal", "elegida"):
+            posn, idxn = listas[lista][:2]
+            lp("sk46", lista)(0)
+            torch.cuda.synchronize()
+            ref = out_p.cpu().numpy().view(np.uint16).copy()
+            filas = muestra[muestra < tp_]
+            emu = R.sk45_emu(q8p[filas], mqbp[filas], pool_p, idxn[filas],
+                             t2r_pn[filas], bt_pn, bs, blk45)
+            causal = posn[filas] <= C.CAUSAL_MAX
+            emu57 = C.sk57_emu(q8p[filas][causal], mqbp[filas][causal], pool_p,
+                               posn[filas][causal], t2r_pn[filas][causal], bt_pn, bs,
+                               blk45)
+            ok = (np.array_equal(ref[filas], emu)
+                  and np.array_equal(emu57, emu[causal]))
+            panel.anotar(f"{'ok' if ok else 'MAL'} sk46 T={tp_} lista {lista} da los "
+                         f"bits de sk45_emu en {len(filas)} filas ({int(causal.sum())} "
+                         f"causales, iguales en sk57_emu)")
+            if not ok:
+                raise SystemExit("sk46 de prefill no da la emulacion: no se mide")
+            for cual, l2 in medidas_p:
+                if l2 != lista or cual == "sk46":
+                    continue
+                out_p.fill_(0x5A5A)
+                lp(cual, lista)(0)
+                torch.cuda.synchronize()
+                bits = out_p.cpu().numpy().view(np.uint16)
+                ok = np.array_equal(bits, ref)
+                panel.anotar(f"{'ok' if ok else 'MAL'} {cual} T={tp_} lista {lista} da "
+                             f"los bits de sk46 en las {tp_} filas "
+                             f"({int((bits != ref).any(axis=(1, 2)).sum())} distintas)")
+                if not ok:
+                    raise SystemExit(f"{cual} no coincide con sk46: no se mide")
+
         l45(0)
         torch.cuda.synchronize()
         bits = out45.cpu().numpy().view(np.uint16)
@@ -232,7 +336,9 @@ def main() -> None:
                           ("sk44 (2 cabezas KV)", l44(2)),
                           ("sk45", l45), ("sk47 (T=1)", l47),
                           *((f"sk46 T={tk} TP={tp} P={-(-33 // tp)}", l46(tk, tp))
-                            for tk, tp in medidas46)):
+                            for tk, tp in medidas46),
+                          *((f"{c} T={tp_} lista {lista}", lp(c, lista))
+                            for c, lista in medidas_p)):
             for regimen, n in (("caliente", 1), ("frio", POOLS_FRIOS)):
                 med, mn = medir(f, n)
                 res[f"{nombre} {regimen}"] = {"us_mediana": med, "us_min": mn}
