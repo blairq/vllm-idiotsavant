@@ -11,7 +11,8 @@ Que garantiza
   - fuera de decode (sin metadatos, prefill, especulativo) rellena con ceros y sigue por
     ``_forward_core_fused_norm_packed``, como siempre;
   - con SK-70, lanza el kernel con la grilla (8, 8, n), los punteros y los pasos del
-    estado en layout SD, y no llama a Triton; con mas de NMAX tokens vuelve a Triton.
+    estado en layout SD, y no llama a Triton; con mas de NMAX tokens es error (no hay
+    repliegue en silencio con la llave prendida).
 * ``motivo_geometria`` acepta la geometria del Qwen4 por placa con TP=2 y rechaza otra.
 * El modelo chico (``datos/q4_chico``): con las llaves, al_cargar corre al cargar y no
   toca capas sin juntar.
@@ -140,11 +141,27 @@ def test_sk70_lanza_con_los_pasos_del_estado(contexto):
     assert (sal == 7.0).all()
 
 
-def test_sk70_con_muchos_tokens_vuelve_a_triton(contexto):
+def test_sk70_con_muchos_tokens_es_error(contexto):
+    """Regla: con la llave prendida no hay repliegue en silencio."""
     capa = Capa(sk70=True)
     n = g70.NMAX + 1
-    _correr(capa, _md(n=n), contexto, n=n)
-    assert [c[0] for c in capa.llamadas] == ["decode", "norma"]
+    with pytest.raises(RuntimeError, match="VLLM_Q4_GDN_SK70=1 pero"):
+        _correr(capa, _md(n=n), contexto, n=n)
+    assert capa.llamadas == []
+
+
+@pytest.mark.parametrize("spec,seqs", [(object(), 1), (None, g70.NMAX + 1)])
+def test_sk70_lo_que_no_cubre_es_error_al_cargar(monkeypatch, spec, seqs):
+    """Con la llave prendida, especular o mas de NMAX pedidos no se repliegan."""
+    import types
+    monkeypatch.setenv("VLLM_Q4_GEMM_JUNTAS", "1")
+    monkeypatch.setenv("VLLM_Q4_GDN_SK70", "1")
+    sc = types.SimpleNamespace(max_num_batched_tokens=2048, max_num_seqs=seqs)
+    modelo = torch.nn.Module()
+    modelo.vllm_config = types.SimpleNamespace(speculative_config=spec,
+                                               scheduler_config=sc)
+    with pytest.raises(ValueError, match="VLLM_Q4_GDN_SK70=1"):
+        g70.al_cargar(modelo)
 
 
 def test_geometria():

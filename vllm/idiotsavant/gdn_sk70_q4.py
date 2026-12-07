@@ -117,7 +117,16 @@ def al_cargar(modelo: torch.nn.Module) -> None:
         raise ValueError("VLLM_Q4_GDN_SIN_CEROS / VLLM_Q4_GDN_SK70 piden "
                          "VLLM_Q4_GEMM_JUNTAS=1 (viven en Qwen4GDNJuntas)")
     capas = [m for m in modelo.modules() if isinstance(m, Qwen4GDNJuntas)]
-    filas = modelo.vllm_config.scheduler_config.max_num_batched_tokens
+    vc = modelo.vllm_config
+    filas = vc.scheduler_config.max_num_batched_tokens
+    # Regla: con la llave prendida, lo que el kernel no cubre es error al cargar, no
+    # un repliegue en silencio. SK-70 es de 1 fila por pedido y sin especular.
+    if sk70 and getattr(vc, "speculative_config", None) is not None:
+        raise ValueError("VLLM_Q4_GDN_SK70=1 es de 1 fila por pedido: con "
+                         "decodificacion especulativa hace falta SK-71 (sin cablear)")
+    if sk70 and vc.scheduler_config.max_num_seqs > NMAX:
+        raise ValueError(f"VLLM_Q4_GDN_SK70=1 admite hasta {NMAX} pedidos por paso "
+                         f"(--max-num-seqs {vc.scheduler_config.max_num_seqs})")
     n70 = 0
     sueltas = [c for c in capas if c._q4_juntas is None]
     capas = [c for c in capas if c._q4_juntas is not None]
@@ -151,21 +160,12 @@ def _decode_simple(md) -> bool:
             and md.num_decodes > 0)
 
 
-_avisado: set = set()
-
-
-def _avisar(capa, motivo: str) -> None:
-    if motivo not in _avisado:
-        _avisado.add(motivo)
-        log.warning("VLLM_Q4_GDN_SK70=1 pero %s va por Triton: %s", capa.prefix, motivo)
-
-
 def lanzar_sk70(capa, juntas, md, core_attn_out) -> bool:
-    """SK-70 sobre las filas reales. False (sin lanzar) si el paso no le sirve."""
+    """SK-70 sobre las filas reales; error si el paso de decode no le sirve."""
     n = md.num_actual_tokens
     if n > NMAX:
-        _avisar(capa, f"{n} tokens en un paso de decode (> {NMAX})")
-        return False
+        raise RuntimeError(f"VLLM_Q4_GDN_SK70=1 pero {capa.prefix}: {n} tokens en un "
+                           f"paso de decode (> {NMAX})")
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
     cs = capa.kv_cache[0] if is_conv_state_dim_first() else capa.kv_cache[0].transpose(
@@ -176,9 +176,9 @@ def lanzar_sk70(capa, juntas, md, core_attn_out) -> bool:
             or st.dtype != torch.float32 or tuple(st.shape[1:]) != (NV, VD, KD)
             or st.stride()[1:] != (VD * KD, KD, 1) or sidx.dtype != torch.int32
             or juntas.stride(-1) != 1):
-        _avisar(capa, f"formas del estado {tuple(cs.shape)} {cs.dtype} "
-                      f"{tuple(st.shape)} {st.dtype} {sidx.dtype}")
-        return False
+        raise RuntimeError(f"VLLM_Q4_GDN_SK70=1 pero {capa.prefix}: formas del estado "
+                           f"{tuple(cs.shape)} {cs.dtype} {tuple(st.shape)} {st.dtype} "
+                           f"{sidx.dtype}")
     nega, dtb, nw, cw = capa._q4_sk70_par
     d = capa._q4_gdn_placa
     n0 = capa._q4_juntas[0]

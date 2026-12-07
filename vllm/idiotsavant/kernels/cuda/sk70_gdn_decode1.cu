@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
+// FORMA sk70_gdn_decode1: tp=2 dtype=bf16 filas=1 estado=fp32 conv=bf16 cabezas_k=8 cabezas_v=16
+//
 // SK-70: paso de decode del GDN de Qwen4 con UN token por pedido y TP=2 (8 cabezas K, 16 cabezas V,
 // 128 x 128 por placa), en UN lanzamiento: todo lo que hay entre el Marlin de in_proj (qkvz | ba
 // juntos, gdn_juntas.py) y el de out_proj.
