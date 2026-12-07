@@ -1178,16 +1178,28 @@ def revisar_lm_head(log: pathlib.Path, panel: Panel, bf16: bool) -> bool:
     PN139; sin la llave, PN139 con la entrada int8 (el camino de siempre)."""
     texto = log.read_text(errors="replace")
     por_rango = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 lm_head\] (.*)", texto))
-    if bf16:
-        bien = [("PN139 no" in d and "torch.bfloat16" in d) for d in por_rango.values()]
-    else:
-        bien = [("PN139 si" in d and "int8 por token" in d)
-                for d in por_rango.values()]
+
+    def bien_de(d):
+        if bf16:
+            return "PN139 no" in d and "torch.bfloat16" in d
+        return "PN139 si" in d and "int8 por token" in d
+
+    bien = [bien_de(d) for d in por_rango.values()]
     ok = set(por_rango) == {"0", "1"} and all(bien)
-    detalle = "; ".join(f"TP{r}: {d}" for r, d in sorted(por_rango.items()))
-    panel.anotar(f"lm_head      {'ok ' if ok else 'MAL'} "
-                 f"{'bf16 pedido' if bf16 else 'PN139 esperado'}: "
-                 f"{detalle or 'sin la linea [Q4 lm_head] en el registro'}")
+    pedido = "bf16 pedido" if bf16 else "PN139 esperado"
+    # Una fila por rango y abreviada: el panel corta cada fila a 140 caracteres; el
+    # texto entero queda en el registro del servidor.
+    for r in ("0", "1"):
+        d = por_rango.get(r)
+        if d is None:
+            panel.anotar(f"lm_head      MAL {pedido} TP{r}: sin la linea [Q4 lm_head] "
+                         "en el registro")
+            continue
+        corto = (d.replace("clase ", "").replace("metodo ", "").replace("torch.", "")
+                 .replace("EmbeddingMethod", "")
+                 .replace("entrada en el dtype del modelo", "entrada sin cuantizar"))
+        panel.anotar(f"lm_head      {'ok' if bien_de(d) else 'MAL'} {pedido} "
+                     f"TP{r}: {corto}")
     return ok
 
 

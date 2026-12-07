@@ -465,7 +465,10 @@ def test_revisar_lm_head(tmp_path, lineas, bf16, ok):
     log.write_text("\n".join(["(APIServer pid=0) INFO arrancando", *lineas]) + "\n")
     panel = PanelFalso()
     assert pq.revisar_lm_head(log, panel, bf16) is ok
+    assert len(panel.filas) == 2 and all(len(f) <= 140 for f in panel.filas)
     assert panel.filas[-1].startswith("lm_head      " + ("ok " if ok else "MAL"))
+    if ok:
+        assert all(f.startswith("lm_head      ok ") for f in panel.filas)
     if bf16 and not ok:
         with pytest.raises(SystemExit):
             pq.revisar_lm_head_bf16(log, panel)

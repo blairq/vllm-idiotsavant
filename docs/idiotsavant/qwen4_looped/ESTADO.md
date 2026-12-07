@@ -184,9 +184,29 @@ Con el lm_head como se sirve la distancia queda en el ruido: el lm_head explica 
 ~80 % (27B) y ~100 % de ella. Lo que cuesta el lm_head servido (pareado contra bf16, en
 respuesta): +0,0100 ± 0,0010 / +0,0100 ± 0,0010 / +0,0166 ± 0,0011 (0, 1 y 0 ventanas
 de 16 con menos); en solo texto +0,0199 / +0,0146. El lm_head int8 RTN por fila cuesta
-+0,00002 / +0,00004 / +0,00013. Decisión: el lm_head del Qwen4 se sirve en bf16. Falta
-confirmar con el objeto cargado en el servidor que PN139 corre: el registro de vLLM no
-tiene su línea (que la distancia se cierre con int4a8 es indicio, no prueba).
++0,00002 / +0,00004 / +0,00013. Decisión: el lm_head del Qwen4 se sirve en bf16
+(`--lm-head-bf16`, `VLLM_Q4_LM_HEAD_BF16=1`).
+
+Servido con `--lm-head-bf16` (2026-12-07, todos los interruptores, `q4-w4r368`, 16
+ventanas por texto; la fila `lm_head` del panel, leída del objeto cargado en los dos
+rangos: `ParallelLMHeadQ4Bf16`, `UnquantizedEmbeddingMethod`, peso [124160, 2048] bf16,
+PN139 no). KL recortada de respuesta (solo texto) y pareadas por ventana:
+
+| texto | respuesta (texto) | − la misma sin la llave | sim bf16 − servido |
+| --- | --- | --- | --- |
+| calib.eval | 0,0272 (0,0338) | −0,0107 ± 0,0011, 16/16 mejor (texto −0,0212 ± 0,0030) | +0,0015 ± 0,0013 |
+| eval_27b | 0,0313 (0,0288) | −0,0086 ± 0,0016, 15/16 (texto −0,0128 ± 0,0073) | −0,0019 ± 0,0016 |
+| eval_charla | 0,0333 (igual) | −0,0157 ± 0,0012, 16/16 | −0,0000 ± 0,0006 |
+
+La simulación con el lm_head bf16 queda a la par del servido: la distancia de ~0,01 era
+el lm_head. Costo en memoria (registros): carga del modelo 11,18 GiB por placa contra
+10,83 (+0,35 GiB, lo que pesa el bf16 [124160, 2048] contra el int4 g128 con sus
+escalas: 0,474 contra 0,122 GiB); memoria para KV 8,33 GiB contra 9,02 (−0,69: la otra
+mitad sale del pico de la pasada de perfilado, sin aislar) y 1.407.599 tokens contra
+1.523.474 (−115.875, −7,6 %). Velocidad: pendiente (corrida de la batería `base`).
+
+El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
+servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.
 
 ## Qué hacer ahora
 
