@@ -491,3 +491,39 @@ def test_lm_head_servido():
     assert not torch.equal(a8, w4)
     w8 = sim.lm_head_servido(W, "int8", 2)
     assert float((w8 - W.float()).norm() / W.float().norm()) < 0.01
+
+
+def test_pesos_rotados_de_por_familia(chico, tmp_path):
+    """Cada tensor W4 va a su familia de rotacion; la mezcla pide un --pesos-de sin
+    rotar y un rotado con la misma R de cada familia que rota la receta."""
+    import json
+
+    p = "model.language_model.layers.3."
+    casos = {
+        "linear_attn.in_proj_b.weight_packed": "in_proj_qkvz",
+        "self_attn.k_proj.weight_scale": "qkv_proj",
+        "self_attn.indexer.index_qk_proj.weight_packed": "indexer",
+        "self_attn.o_proj.weight_packed": "o_proj",
+        "linear_attn.out_proj.weight_scale": "out_proj",
+        "mlp.experts.17.up_proj.weight_packed": "moe",
+        "mlp.shared_expert.gate_proj.weight_packed": "moe",
+        "mlp.experts.0.down_proj.weight_scale": "down_proj",
+        "mlp.shared_expert.down_proj.weight_packed": "down_proj",
+        "mlp.gate.weight": None,
+        "attn_hyper_connection.input_mix_weight_up.weight": None,
+    }
+    for k, fam in casos.items():
+        assert sim.familia_de_tensor(p + k) == fam, k
+    cfg = chico.mod.cfg
+    r = sim.Receta(n0=64.0, rotar=("o_proj",), kv="fp", a8=False)
+    bloque = sim.bloque_rotacion(sim.Plan(r, cfg))
+    sin, rot = tmp_path / "sin", tmp_path / "rot"
+    for d, b in ((sin, {}), (rot, bloque)):
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps({"residual_rotation": b}))
+    sim.datos_mixtos(sin, rot, r, cfg)
+    with pytest.raises(SystemExit, match="sin rotar"):
+        sim.datos_mixtos(rot, rot, r, cfg)
+    otra = sim.Receta(n0=64.0, rotar=("qkv_proj",), kv="fp", a8=False)
+    with pytest.raises(SystemExit, match="qkv_proj"):
+        sim.datos_mixtos(sin, rot, otra, cfg)

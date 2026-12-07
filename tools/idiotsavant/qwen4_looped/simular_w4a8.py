@@ -66,6 +66,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shutil
 import sys
 
@@ -1353,6 +1354,55 @@ def datos_de_checkpoint(dir_ck, receta: Receta, cfg):
     return datos
 
 
+_FAMILIA_TENSOR = (
+    (re.compile(r"\.in_proj_[a-z]+\."), "in_proj_qkvz"),
+    (re.compile(r"\.self_attn\.[qkv]_proj\."), "qkv_proj"),
+    (re.compile(r"\.index_qk_proj\."), "indexer"),
+    (re.compile(r"\.o_proj\."), "o_proj"),
+    (re.compile(r"\.out_proj\."), "out_proj"),
+    (re.compile(r"\.(experts\.\d+|shared_expert)\.(gate|up)_proj\."), "moe"),
+    (re.compile(r"\.(experts\.\d+|shared_expert)\.down_proj\."), "down_proj"),
+)
+
+
+def familia_de_tensor(clave: str) -> str | None:
+    """La familia de rotacion (ROTABLES) de un tensor W4 del checkpoint, o None."""
+    for patron, fam in _FAMILIA_TENSOR:
+        if patron.search(clave):
+            return fam
+    return None
+
+
+def datos_mixtos(dir_sin, dir_rot, receta: Receta, cfg):
+    """datos(i) del checkpoint sin rotar `dir_sin` con los tensores W4 de las familias
+    que rota la receta tomados del rotado `dir_rot` (cada familia trae su R)."""
+    def bloque(d):
+        c = json.loads((pathlib.Path(d) / "config.json").read_text())
+        return (c.get("residual_rotation") or {}).get("familias") or {}
+
+    quiere = bloque_rotacion(Plan(receta, cfg))["familias"]
+    if bloque(dir_sin):
+        raise SystemExit(f"{dir_sin}: --pesos-de tiene que ser sin rotar")
+    tiene = bloque(dir_rot)
+    distintas = sorted(f for f in quiere if tiene.get(f) != quiere[f])
+    if not quiere or distintas:
+        raise SystemExit(f"{dir_rot}: la receta rota {sorted(quiere)}; con otra R o "
+                         f"sin rotar en el checkpoint: {distintas}")
+
+    def datos(i):
+        nombre = f"capa_{i:02d}.safetensors"
+        t = cuant.cargar(str(pathlib.Path(dir_sin) / nombre))
+        tr = cuant.cargar(str(pathlib.Path(dir_rot) / nombre))
+        for k, v in tr.items():
+            if familia_de_tensor(k) in quiere:
+                if k not in t or t[k].shape != v.shape:
+                    raise SystemExit(f"{k}: no esta igual en {dir_sin}")
+                t[k] = v
+        return t, {}
+
+    return datos
+
+
 def signos_hex(sg: torch.Tensor) -> str:
     """Signos +-1 como bits (1 = +1), 8 por byte, el primero en el bit 0, en hex."""
     bits = (sg.cpu().numpy() > 0).astype(np.uint8)
@@ -1760,6 +1810,9 @@ def main():
     ap.add_argument("--guardar-residuo", default="",
                     help="DIR: residuo de cada capa (4 ventanas, 512 posiciones)")
     ap.add_argument("--pesos-de", default="", help="checkpoint de cuantizar_q4.py")
+    ap.add_argument("--pesos-rotados-de", default="",
+                    help="checkpoint rotado: las familias que rota la receta salen de "
+                    "aca y el resto de --pesos-de (sin rotar)")
     ap.add_argument("--fondo", action="store_true", help="en segundo plano")
     ap.add_argument("--panel", action="store_true", help="filas en el registro")
     ap.add_argument("--exigir-limpio", action="store_true",
@@ -1807,7 +1860,16 @@ def _main(a, ap, panel) -> None:
     trabajo = pathlib.Path(a.trabajo)
     datos, dir_pesos, informes = None, None, None
     pico_placa()
-    if a.pesos_de:
+    if a.pesos_de and a.pesos_rotados_de:
+        if receta.pesos != "w4":
+            ap.error("--pesos-de es para --pesos w4")
+        datos = datos_mixtos(a.pesos_de, a.pesos_rotados_de, receta, modelo.cfg)
+        dir_pesos = pathlib.Path(a.pesos_de)
+        informes = json.loads((dir_pesos / "informe_q4.json").read_text())
+        if panel is not None:
+            panel.anotar(f"ok pesos de {dir_pesos}; las familias que rota la receta, "
+                         f"de {a.pesos_rotados_de} (con su misma R)")
+    elif a.pesos_de:
         if receta.pesos != "w4":
             ap.error("--pesos-de es para --pesos w4")
         datos = datos_de_checkpoint(a.pesos_de, receta, modelo.cfg)
