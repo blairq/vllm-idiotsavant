@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """SK-81 (lectura de la HC con entrada entera, receta w8a8h16, de 1 a 16 filas en
-lanzamientos comunes, sin barreras) en la placa contra su emulacion, sus recursos y sus
+cuatro lanzamientos comunes, sin barreras) en la placa contra su emulacion, sus recursos y sus
 tiempos.
 
 Que garantiza
@@ -8,7 +8,7 @@ Que garantiza
 * ho, xn, la entrada y las 4 columnas de inject de z son bit a bit los de
   ``tools/idiotsavant/qwen4_looped/sk81_emu.py`` con T = 1, 2, 3, 8, 9 y 16 filas, con
   y sin escritura pendiente, con down/inject de 272 filas (C = 260) y con el mezclador
-  final (256), con a int16 en el prologo de up o aparte (sk81_a16).
+  final (256).
 * ``rep`` (el repeat de la primera lectura, adentro) da bit a bit lo de h repetida.
 * ptxas no derrama en ninguna entrada.
 * ``test_sk81_tiempos``: frio/tibio contra SK-55 (T=1, la receta w8fh que sirve hoy) y
@@ -74,9 +74,7 @@ def _datos_t(T, filas_wd, semilla, pendiente):
 @pytest.mark.parametrize("filas_wd", [272, 256])
 @pytest.mark.parametrize("pendiente", [True, False])
 @pytest.mark.parametrize("T", [1, 2, 3, 8, 9, 16])
-@pytest.mark.parametrize("pro", [True, False])
-def test_sk81_bit_a_bit(T, pendiente, filas_wd, pro):
-    """pro: a int16 en el prologo de up (cada bloque) o en sk81_a16 (una vez por fila)."""
+def test_sk81_bit_a_bit(T, pendiente, filas_wd):
     from vllm.idiotsavant import hc_int8_q4 as h8
 
     d = _datos_t(T, filas_wd, 8100 + T + filas_wd + pendiente, pendiente)
@@ -84,7 +82,7 @@ def test_sk81_bit_a_bit(T, pendiente, filas_wd, pro):
     t = {k: base._t(v) for k, v in d.items()}
     sal = h8.lectura_cuda81(
         t["h"], t["y"] if pendiente else None, t["iny"] if pendiente else None,
-        t["w"], pw["qd"], pw["sd"], pw["qu"], pw["su"], EPS, pro=pro)
+        t["w"], pw["qd"], pw["sd"], pw["qu"], pw["su"], EPS)
     torch.cuda.synchronize()
     _comparar(sal, d, pw, filas_wd)
 
@@ -186,18 +184,16 @@ def test_ablacion_por_partes():
         fr, ti = us(f)
         print(f"ablacion {nombre} frio {fr:.2f} us tibio {ti:.2f} us")
 
-    fases81 = {"entero": ((0, 1, 2), None), "entero a16 en up": ((0, 1, 2), True),
-               "entero a16 aparte": ((0, 1, 2), False), "solo norma": ((0,), None),
-               "solo down": ((1,), None), "solo up con a16 en up": ((2,), True),
-               "solo a16 aparte + up": ((2,), False)}
+    fases81 = {"entero": (0, 1, 2), "solo norma": (0,), "solo down": (1,),
+               "solo a16 + up": (2,)}
     for T in (1, 2, 4, 8, 16):
         h = torch.randn((T, HC * HS), generator=g, device=DEV).bfloat16()
         y = torch.randn((T, HS), generator=g, device=DEV).bfloat16()
         iny = torch.randn((T, HC), generator=g, device=DEV).bfloat16()
-        for nombre, (fases, pro) in fases81.items():
-            def f(p, fases=fases, pro=pro):
+        for nombre, fases in fases81.items():
+            def f(p, fases=fases):
                 h8.lectura_cuda81(h, y, iny, p["w"], p["qd"], p["sd"], p["qu"], p["su"],
-                                  EPS, fases=fases, pro=pro)
+                                  EPS, fases=fases)
 
             fr, ti = us(f)
             print(f"ablacion SK-81 T={T} {nombre} frio {fr:.2f} us tibio {ti:.2f} us")

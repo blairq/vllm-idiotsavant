@@ -372,18 +372,15 @@ def _lectura_fake(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
 
 
 # SK-81 (VLLM_Q4_HC_A8=1): la receta w8a8h16 para 1 a FILAS_A8 filas (el decode y la
-# verificacion de DFlash2) en lanzamientos comunes (norma, down, up), cada peso leido una
-# vez para las T filas, sin barreras de grilla ni cuBLAS. Medido 2026-12-07 (frio, us):
-# T=1 15,7 (SK-55: 14,0), T=2 16,7, T=4 17,4, T=8 21,5 contra SK-40bbf + cuBLAS 20,2,
-# 22,1, 23,1; con T=16 pierde (28,2 contra 24,5): SK-81 hasta FILAS_SK81 filas, el resto
-# por el camino bf16 (anotado en el registro: "varias filas por SK-81 (1 a 8; ...)").
-FILAS_A8 = 16
-FILAS_SK81 = 8
+# verificacion de DFlash2) en cuatro lanzamientos comunes (norma, down, a16, up), cada
+# peso leido una vez para las T filas, sin barreras de grilla ni cuBLAS. Medido
+# 2026-12-07 (frio, us): T=1 16,1 (SK-55: 14,2), T=2 16,2, T=4 16,3, T=8 16,9, T=16 20,0
+# contra SK-40bbf + cuBLAS 20,3, 22,1, 23,3, 24,4. Con mas de FILAS_SK81 filas (prefill),
+# el camino bf16; el registro lo dice ("varias filas por SK-81 (1 a 16; mas por bf16)").
+FILAS_A8 = 16  # el M de la mma (dos mitades de 8 filas)
+FILAS_SK81 = FILAS_A8
 _CU81 = "sk81_hc_lectura_a8_filas.cu"
-_ENTRADAS81 = ("sk81_norma", "sk81_down", "sk81_up", "sk81_a16", "sk81_up_aq")
-# Hasta FILAS_PRO filas, a int16 va en el prologo de up (cada bloque la rehace: sin
-# lanzamiento aparte); con mas, sk81_a16 la hace una vez por fila y up la lee.
-FILAS_PRO = 1
+_ENTRADAS81 = ("sk81_norma", "sk81_down", "sk81_a16", "sk81_up_aq")
 TAREAS_DOWN81 = 68
 SHARED_DOWN81 = 69632
 _sk81: dict = {}
@@ -415,20 +412,16 @@ class _Arg81(__import__("ctypes").Structure):
         + [("eps", __import__("ctypes").c_float)])
 
 
-def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=(0, 1, 2),
-                   pro=None):
-    """(ho, xn, entrada, z de inject o None) de 1 a FILAS_A8 filas en tres lanzamientos
-    (norma, down, up con a int16 en el prologo: pro) o cuatro (norma, down, a16, up),
-    SK-81, bit a bit sk81_emu.sk81 con T filas. Con rep, h es [T, 2048] para los 4
-    streams. pro None: hasta FILAS_PRO filas. fases (0 norma, 1 down, 2 up con su a16):
-    solo para medir cada lanzamiento por separado."""
+def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=(0, 1, 2)):
+    """(ho, xn, entrada, z de inject o None) de 1 a FILAS_A8 filas en cuatro lanzamientos
+    (norma, down, a16, up), SK-81, bit a bit sk81_emu.sk81 con T filas. Con rep, h es
+    [T, 2048] para los 4 streams. fases (0 norma, 1 down, 2 a16 y up): solo para medir
+    cada lanzamiento por separado."""
     from vllm.idiotsavant import hc_q4
 
     T = h.shape[0]
     assert 1 <= T <= FILAS_A8, T
-    kn, kd, ku, ka, kua = _sk81_placa(h.device, defs)
-    if pro is None:
-        pro = T <= FILAS_PRO
+    kn, kd, ka, ku = _sk81_placa(h.device, defs)
     assert h.dtype == torch.bfloat16 and h.is_contiguous()
     assert h.shape[1] == (HS if rep else HC * HS)
     assert w.dtype == torch.bfloat16 and w.numel() == HC * HS and w.is_contiguous()
@@ -469,11 +462,9 @@ def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=
         kn.lanzar((HC * T, 1), [arg])
     if 1 in fases:
         kd.lanzar((TAREAS_DOWN81, 1), [arg], shared=SHARED_DOWN81)
-    if 2 in fases and pro:
-        ku.lanzar((BLOQUES_SK55, 1), [arg])
-    elif 2 in fases:
+    if 2 in fases:
         ka.lanzar((T, 1), [arg])
-        kua.lanzar((BLOQUES_SK55, 1), [arg])
+        ku.lanzar((BLOQUES_SK55, 1), [arg])
     return ho, xn, ent, zi
 
 

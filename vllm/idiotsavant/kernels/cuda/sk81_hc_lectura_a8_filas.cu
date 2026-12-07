@@ -1,23 +1,23 @@
-// SK-81: la lectura de la HC de Qwen4 con ENTRADA ENTERA (receta w8a8h16) para 1 a 16
-// filas de token (la verificacion de DFlash2) en TRES lanzamientos comunes, sin barreras de grilla,
-// sin persistencia y sin cuBLAS. Especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk81_emu.py
-// (sk81 con T filas).
+// SK-81: la lectura de la HC de Qwen4 con ENTRADA ENTERA (receta w8a8h16) para 1 a 16 filas de
+// token (el decode y la verificacion de DFlash2) en CUATRO lanzamientos comunes, sin barreras de
+// grilla, sin persistencia y sin cuBLAS. Especificacion bit a bit:
+// tools/idiotsavant/qwen4_looped/sk81_emu.py (sk81 con T filas).
 //   sk81_norma (4 T bloques), (t, s) = (b / 4, b % 4): la norma de SK-55 (ho, xn bit a bit) y
 //       xn_s -> int8 con la cuenta entera de SK-42bf; escribe xq [T][8192] y ex [T][4].
 //   sk81_down (68 bloques, tarea (s, par de columnas de 8), 69.632 B de shared dinamica): los
-//       pesos de down y xq a shared por cp.async, todo pedido antes de esperar; down con mma.sync m16n8k32 s8 x s8 -> s32 (M = filas de token, N = 8
-//       columnas, cada warp un cuarto de la K del stream); la suma de los 4 cuartos una vez por
-//       bloque en shared (entera: el orden no cambia nada); escribe acc [T][4][272].
-//   sk81_up (128 bloques, 16 canales x 4 streams, un warp por stream y 8 canales): los pesos de up
-//       a shared por cp.async al entrar; mientras llegan, cada warp hace z, silu y a -> int16
-//       (Hadamard 256 entera) de una fila (todas las filas en cada bloque: es poco y se tapa con la
-//       carga; el bloque 0 escribe zi); up con mma u8/s8 x s8 (a int16 = 256 hi + lo, hi s8 y lo
-//       u8: dos mma, exacto), lg = (f(acc) ea) su, sigmoide de cada elemento y promedio de streams
-//       (cadena de fma por s).
-//   Con mas de FILAS_PRO filas (hc_int8_q4), a int16 va aparte: sk81_a16 (T bloques, uno por
-//       fila) la escribe una vez en aq/ea y sk81_up_aq la lee, en vez de rehacerla en cada uno de
-//       los 128 bloques de up (cada bloque necesita las filas enteras: la Hadamard 256 y el maximo
-//       son de toda la fila).
+//       pesos de down y xq a shared por cp.async, todo pedido antes de esperar; down con mma.sync
+//       m16n8k32 s8 x s8 -> s32 (M = filas de token, N = 8 columnas, cada warp un cuarto de la K
+//       del stream); la suma de los 4 cuartos una vez por bloque en shared (entera: el orden no
+//       cambia nada); escribe acc [T][4][272].
+//   sk81_a16 (T bloques, uno por fila): z, silu y a -> int16 (Hadamard 256 entera) una vez por
+//       fila; escribe aq [T][256], ea [T] y zi.
+//   sk81_up_aq (128 bloques, 16 canales x 4 streams, un warp por stream y 8 canales): los pesos
+//       de up y aq a shared por cp.async al entrar; up con mma u8/s8 x s8 (a int16 = 256 hi + lo,
+//       hi s8 y lo u8: dos mma, exacto), lg = (f(acc) ea) su, sigmoide de cada elemento y
+//       promedio de streams (cadena de fma por s).
+// a int16 va aparte porque cada bloque de up necesita las T filas enteras (la Hadamard 256 y el
+// maximo son de toda la fila): rehacerla en los 128 bloques (la variante sk81_up, borrada el
+// 2026-12-07) llevaba up de 7,1 a 12,9 us de T=1 a T=8; aparte, de 7,2 a 7,8.
 // La K de cada mma va con la misma permutacion en A y en B (cada hilo 8 bytes seguidos), como
 // SK-56: los pesos quedan como en la conversion de hc_int8_q4.
 // La version persistente de un lanzamiento con 3 barreras (commit 34f3aa4778) daba lo mismo pero
@@ -27,10 +27,6 @@
 // SASS-FP sk81_norma: aritmetica=76 conversion=19
 // PTX-FP sk81_down: 0
 // SASS-FP sk81_down: 0
-// PTX-FP sk81_up: aritmetica=367 conversion=76 movimiento=97
-// SASS-FP sk81_up: aritmetica=343 conversion=76
-// (sk81_up repite 8 veces en el codigo, desenrollada, la cuenta de z y silu de cada canal del
-// hilo: es el mismo trabajo en ejecucion que antes, no mas.)
 // PTX-FP sk81_up_aq: aritmetica=101 conversion=13 movimiento=39
 // SASS-FP sk81_up_aq: aritmetica=93 conversion=13
 // PTX-FP sk81_a16: aritmetica=42 conversion=14 movimiento=25
@@ -318,88 +314,6 @@ __device__ __forceinline__ void norma_q8(const Arg& A, unsigned t, unsigned s, C
     }
 }
 
-// z, silu y a -> int16 (la receta w8a8h16) de la fila t, en UN warp: el hilo lane tiene los canales
-// c = 32 j + lane (j = 0..7). La Hadamard 256 (Sylvester) va por shuffles en los bits 0-4 y en
-// registros en los bits 5-7; todo entero, exacto en cualquier orden. Escribe aq de la fila y ea en
-// shared; con zi_aqui, zi de inject en la global.
-__device__ __forceinline__ void a16_warp(const Arg& A, unsigned t, short* aqs, float* eas,
-                                         bool zi_aqui)
-{
-    const unsigned lane = threadIdx.x & 31;
-    const int* q = A.acc + (size_t)t * 4 * COLP;
-    const float* e4 = A.ex + t * 4;
-    if (zi_aqui && lane < 4 && A.C > 256)
-        A.zi[t * 4 + lane] = __float2bfloat16_rn(z_de<true>(q, e4, 256 + lane, A.sd[256 + lane]));
-    unsigned ba[8], mag[8], eea[8], em = 1;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const unsigned c = j * 32 + lane;
-        const float vv = __fmul_rn(z_de<true>(q, e4, c, A.sd[c]), 0.25f);
-        const float a = __fmul_rn(vv, rec_det(__fadd_rn(1.f, exp_det(-vv))));
-        ba[j] = __float_as_uint(a);
-        const unsigned e = min((ba[j] >> 23) & 255u, 254u);
-        mag[j] = (((e + 255u) >> 8) << 23) | (ba[j] & 0x7FFFFFu);
-        eea[j] = max(e, 1u);
-        em = max(em, eea[j]);
-    }
-#pragma unroll
-    for (int m = 16; m; m >>= 1) em = max(em, __shfl_xor_sync(0xffffffffu, em, m));
-    const unsigned Ea = max(em, 64u);
-    int va[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const unsigned c = j * 32 + lane;
-        const unsigned k = min(Ea - eea[j] + 2u, 31u);
-        const unsigned mm = (mag[j] + (1u << (k - 1))) >> k;
-        const unsigned nega = (ba[j] >> 31) ^ (((unsigned)(int)A.sg_u[c] >> 31) & 1u);
-        va[j] = (int)((mm ^ (0u - nega)) + nega);
-    }
-#pragma unroll
-    for (int kk = 0; kk < 5; ++kk) {
-        const int n = -(int)((lane >> kk) & 1u);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int o = __shfl_xor_sync(0xffffffffu, va[j], 1 << kk);
-            va[j] = o + ((va[j] ^ n) - n);
-        }
-    }
-#pragma unroll
-    for (int d = 1; d < 8; d <<= 1)
-#pragma unroll
-        for (int j = 0; j < 8; ++j)
-            if (!(j & d)) {
-                const int a = va[j], b = va[j + d];
-                va[j] = a + b;
-                va[j + d] = a - b;
-            }
-    unsigned aua[8], mx = 0;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int na = va[j] >> 31;
-        aua[j] = (unsigned)((va[j] ^ na) - na);
-        mx = max(mx, aua[j]);
-    }
-#pragma unroll
-    for (int m = 16; m; m >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, m));
-    const unsigned umax = max(mx, 1u);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        unsigned long long resto = 65534ull * aua[j] + umax;
-        unsigned qq = 0;
-#pragma unroll
-        for (int bit = 14; bit >= 0; --bit) {
-            const unsigned long long d = (unsigned long long)umax << (bit + 1);
-            const unsigned long long cabe = resto >= d;
-            resto -= d & (0ull - cabe);
-            qq |= (unsigned)cabe << bit;
-        }
-        const unsigned neg = (unsigned)va[j] >> 31;
-        aqs[j * 32 + lane] = (short)((qq ^ (0u - neg)) + neg);
-    }
-    if (lane == 0)
-        *eas = __fmul_rn(__fmul_rn((float)umax, C16), __int_as_float((int)(Ea - 21u) << 23));
-}
-
 // Down de la tarea d (un bloque): los fragmentos B (pesos) y A (xq de las T filas; los warps
 // 0-3 piden los de su cuarto de K, que comparten con los 4-7) a shared por cp.async, todo pedido
 // antes de esperar nada; mma, suma de los 4 cuartos de K en shared; acc de las T filas.
@@ -462,11 +376,10 @@ sk81_norma(Arg A)
     norma_q8(A, blockIdx.x >> 2, blockIdx.x & 3, S);
 }
 
-// Con PRO, a int16 de las T filas en el prologo (cada bloque, un warp por fila: sin lanzamiento
-// aparte, pero el trabajo se repite en los 128 bloques); sin PRO, aq y ea de sk81_a16 (global).
-template <bool PRO>
-__device__ __forceinline__ void up_cuerpo(const Arg& A, CUp& S)
+extern "C" __global__ void __launch_bounds__(256)
+sk81_up_aq(Arg A)
 {
+    __shared__ __align__(16) CUp S;
     const unsigned b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
     const unsigned g = lane >> 2, tg = lane & 3;
     const int T = A.T;
@@ -477,17 +390,11 @@ __device__ __forceinline__ void up_cuerpo(const Arg& A, CUp& S)
     for (int kk = 0; kk < 8; ++kk) cp8(&S.wu[wp][kk][lane], src + kk * 32);
     asm volatile("cp.async.commit_group;\n" ::);
     const float2 su2 = *reinterpret_cast<const float2*>(A.su + sB * 2048 + c0 + u * 8 + tg * 2);
-    if (PRO) {
-        // mientras: a int16 de cada fila, un warp por fila
-#pragma unroll 1
-        for (unsigned t = wp; t < (unsigned)T; t += 8) a16_warp(A, t, S.aq[t], &S.ea[t], b == 0);
-    } else {
-        // aq [T][256] int16 de la global (16 bytes por pedido) y ea
-        for (unsigned i = tid; i < (unsigned)T * 32; i += 256)
-            cp16(&S.aq[i >> 5][(i & 31) * 8], A.aq + (size_t)i * 8);
-        if (tid < (unsigned)T) S.ea[tid] = __ldcg(A.ea + tid);
-        asm volatile("cp.async.commit_group;\n" ::);
-    }
+    // aq [T][256] int16 de sk81_a16 (16 bytes por pedido) y ea
+    for (unsigned i = tid; i < (unsigned)T * 32; i += 256)
+        cp16(&S.aq[i >> 5][(i & 31) * 8], A.aq + (size_t)i * 8);
+    if (tid < (unsigned)T) S.ea[tid] = __ldcg(A.ea + tid);
+    asm volatile("cp.async.commit_group;\n" ::);
     asm volatile("cp.async.wait_all;\n" ::);
     __syncthreads();
     int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0};
@@ -530,22 +437,8 @@ __device__ __forceinline__ void up_cuerpo(const Arg& A, CUp& S)
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256)
-sk81_up(Arg A)
-{
-    __shared__ __align__(16) CUp S;
-    up_cuerpo<true>(A, S);
-}
-
-extern "C" __global__ void __launch_bounds__(256)
-sk81_up_aq(Arg A)
-{
-    __shared__ __align__(16) CUp S;
-    up_cuerpo<false>(A, S);
-}
-
-// sk81_a16 (T bloques, uno por fila t; con mas de FILAS_PRO filas): z, silu y a -> int16 de la
-// fila con 256 hilos (la misma cuenta que a16_warp); aq, ea y zi a la global, una vez.
+// sk81_a16 (T bloques, uno por fila t): z, silu y a -> int16 de la fila con 256 hilos; aq, ea y
+// zi a la global, una vez.
 struct CA16 {
     unsigned sem[8];
     int buf[256];

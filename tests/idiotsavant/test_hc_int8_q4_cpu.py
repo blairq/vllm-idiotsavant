@@ -12,8 +12,8 @@ Que garantiza
   de entrada; el inject es None sin combine. Con 3 filas va por el camino bf16 (aca
   referencias en torch de SK-40bbf y SK-41bfm) sin tocar SK-55. La entrada int8 de 1
   fila queda cerca de la bf16 de la misma fila (error de w8fh, no de cableado).
-* Con VLLM_Q4_HC_A8=1 la lectura de 1 a 8 filas va por SK-81 (aca ``sk81_emu``) y no
-  por SK-55 ni cuBLAS; 9 o mas por el camino bf16; sin la llave nada cambia.
+* Con VLLM_Q4_HC_A8=1 la lectura de 1 a 16 filas va por SK-81 (aca ``sk81_emu``) y no
+  por SK-55 ni cuBLAS; 17 o mas (prefill) por el camino bf16; sin la llave nada cambia.
 * Las ranuras de SK-55: un contador por stream, el mismo para el mismo stream, la
   siguiente libre para uno nuevo (tambien capturando), None al agotarse.
 * El modelo chico (``datos/q4_chico``, HC de 128): con la llave, al_cargar corre al
@@ -233,8 +233,8 @@ def _emu_a8(cuenta):
 
 @pytest.mark.parametrize("a8", [False, True])
 def test_hc_a8_elige_sk81(cableado, monkeypatch, tmp_path, a8):
-    """Con VLLM_Q4_HC_A8=1 la lectura de 1 a 8 filas va por SK-81 (aca sk81_emu, bit a
-    bit), sin SK-55 ni cuBLAS; 9 filas por el camino bf16. Sin la llave, 1 fila por SK-55
+    """Con VLLM_Q4_HC_A8=1 la lectura de 1 a 16 filas va por SK-81 (aca sk81_emu, bit a
+    bit), sin SK-55 ni cuBLAS; 17 filas por el camino bf16. Sin la llave, 1 fila por SK-55
     y mas por el camino bf16, como siempre."""
     import sk81_emu
 
@@ -255,8 +255,10 @@ def test_hc_a8_elige_sk81(cableado, monkeypatch, tmp_path, a8):
         assert (n81[0], cableado["sk55"]) == ((1, 0) if a8 else (0, 1))
         m.combine_and_mix(*(a.expand(3, -1).contiguous() for a in (h, y, iny)))
         assert n81[0] == 2 * int(a8) and cableado["bf16"] == int(not a8)
-        m.combine_and_mix(*(a.expand(9, -1).contiguous() for a in (h, y, iny)))
-        assert n81[0] == 2 * int(a8) and cableado["bf16"] == 1 + int(not a8)
+        m.combine_and_mix(*(a.expand(16, -1).contiguous() for a in (h, y, iny)))
+        assert n81[0] == 3 * int(a8) and cableado["bf16"] == 2 * int(not a8)
+        m.combine_and_mix(*(a.expand(17, -1).contiguous() for a in (h, y, iny)))
+        assert n81[0] == 3 * int(a8) and cableado["bf16"] == 1 + 2 * int(not a8)
     if a8:
         pe = {k: getattr(m, f"hc_i8_{k}").numpy() for k in ("qd", "sd", "qu", "su")}
         pe["sg_d"] = h8.signos(HC * HS).numpy()

@@ -299,8 +299,8 @@ en int16 en vez de int8; `t` una sola escala de xn para los 8.192 del token. Se 
 `w8a8h16t` más cambio de compuertas (máx. 0,24 contra 0,13); con una escala por stream
 cada bloque cuantiza su stream sin esperar a los otros.
 
-- Un solo kernel para la receta: SK-81 (`sk81_hc_lectura_a8_filas.cu`), de 1 a 8 filas.
-  Con 9 o más filas va el camino bf16 de hoy, y se anota. Apagada (`--hc-a8` sin
+- Un solo kernel para la receta: SK-81 (`sk81_hc_lectura_a8_filas.cu`), de 1 a 16 filas.
+  Con 17 o más filas (prefill) va el camino bf16 de hoy, y se anota. Apagada (`--hc-a8` sin
   prender) no cambia nada: el despacho mira una bandera que fija `al_cargar`.
 - Historia de SK-80: era la lectura de 1 fila, copia de SK-55, con la grilla
   persistente de 128 bloques y barrera con tope, aviso al host e hilo centinela.
@@ -402,13 +402,35 @@ cada bloque cuantiza su stream sin esperar a los otros.
 
     Lo que crece con T es up. Cada bloque necesita las T filas enteras de a int16, porque
     la Hadamard 256 y el máximo son de toda la fila y la K de up es 256. Por eso los 128
-    bloques rehacían la cuenta. En el commit 9f812bd9ca `sk81_a16` (T bloques) la hace
-    una vez por fila y `sk81_up_aq` la lee, con más de `FILAS_PRO` filas. Todavía no se
-    midió.
-- Con `--hc-a8`, las lecturas de 1 a 8 filas van por SK-81 (`FILAS_SK81 = 8` en
-  `hc_int8_q4.py`); las de 9 o más, por el camino bf16 de hoy. El
-  registro y la fila `llave HC a8` dicen "1 fila por SK-81" y "varias filas por SK-81
-  (1 a 8; más por bf16)".
+    bloques rehacían la cuenta.
+  - **v4, cuatro lanzamientos** (commit 9f812bd9ca, medido en la placa el 2026-12-07 con
+    `test_sk81.py`, los mismos dos comandos). `sk81_a16` (T bloques) hace a int16 una
+    vez por fila y `sk81_up_aq` la lee. Corrección: 51 passed (las dos variantes, a16
+    dentro de up y aparte, con T = 1, 2, 3, 8, 9 y 16, con y sin pendiente, 272/256 y
+    `rep`), sin derrame. Salidas en `datos/t/kernels/sk81/`:
+    `v4_a16_aparte_correccion.txt` y `v4_a16_aparte_tiempos.txt`. Entero, frío / tibio
+    (us):
+
+    | T | a16 dentro de up | a16 aparte | Referencia frío / tibio |
+    |---|---|---|---|
+    | 1 | 16,07 / 13,55 | 16,06 / 12,88 | SK-55 14,15 / 12,50 |
+    | 2 | 16,87 / 14,85 | 16,18 / 13,72 | cuBLAS 20,28 / 20,31 |
+    | 4 | 17,44 / 15,20 | 16,29 / 13,79 | cuBLAS 22,14 / 22,34 |
+    | 8 | 21,33 / 19,89 | 16,91 / 14,73 | cuBLAS 23,32 / 23,40 |
+    | 16 | 29,18 / 28,43 | 20,01 / 18,17 | cuBLAS 24,42 / 24,77 |
+
+    Solo up (frío, T = 1 / 2 / 4 / 8 / 16):
+    - con a16 dentro: 7,06 / 8,06 / 8,68 / 12,87 / 19,35;
+    - `sk81_a16` + `sk81_up_aq`: 7,20 / 7,35 / 7,50 / 7,75 / 9,64.
+
+    Norma y down, igual que en v3. Decisión: queda solo a16 aparte; la variante dentro
+    de up (`sk81_up` y `a16_warp`) se borró. Con T=1 empatan en frío y aparte gana en
+    tibio. El SASS de las cuatro entradas que quedan es idéntico al medido. SK-81 sirve
+    de 1 a 16 filas: con 16 también le gana a cuBLAS.
+- Con `--hc-a8`, las lecturas de 1 a 16 filas van por SK-81 (`FILAS_SK81 = 16` en
+  `hc_int8_q4.py`); las de 17 o más (prefill), por el camino bf16 de hoy. El registro y
+  la fila `llave HC a8` dicen "1 fila por SK-81" y "varias filas por SK-81 (1 a 16; más
+  por bf16)". La fila da MAL si el número no es 16.
 - Consolidación: con T=1, SK-81 le gana a SK-80 (15,7 contra 16,4 us en frío), así que la
   receta `w8a8h16` tiene un solo kernel; SK-80 se borró (ver arriba). Como SK-81 no usa
   barreras de grilla, `--hc-a8` ya no es error con DBO.
@@ -445,7 +467,7 @@ del 06-12 (sin A8 ni HC int8, checkpoint q4-w4) y `datos/t/pruebas.tsv`.
 - Perfil: período de 11,5 ms. La HC por cuBLAS cuesta 1,67 ms (GEMM bf16) más 0,39 ms.
   Tokens por paso 2,41; tg de prosa 168,8 contra 173,0 sin especular; tg de código 262,8.
 - Piezas que van por un camino genérico solo por tener más de una fila:
-  - HC: SK-81 bajo `--hc-a8` (2 a 8 filas). Con T=8, 21,5 us contra 23,1 de cuBLAS.
+  - HC: SK-81 bajo `--hc-a8` (1 a 16 filas). Con T=8, 16,9 us contra 23,3 de cuBLAS.
   - GDN: `_k_spec` (Triton) y la cinta.
   - Conv corta del PLE: en torch, con vuelta atrás.
   - Muestreo: rechazo por bloque en Triton.

@@ -4,7 +4,7 @@ Con el servidor arriba, lee su registro y comprueba EN LOS DOS RANGOS de TP la l
 ``[HC int8] rango R: N lecturas con pesos w8fh ...`` de vllm/idiotsavant/hc_int8_q4.py:
 N = 81 (2 por capa + el mezclador final del tronco; la cabeza MTP no se convierte) y
 la lectura de 1 fila por SK-55. MAL tambien si el registro dice que SK-55 no entra en
-la placa o que su barrera llego al tope. Con ``--hc-a8`` la lectura de 1 a 8 filas va por
+la placa o que su barrera llego al tope. Con ``--hc-a8`` la lectura de 1 a 16 filas va por
 SK-81 (fila ``llave HC a8``, ``revisar_hc_a8``) y la de ``llave HC int8`` pide SK-81 en vez
 de SK-55.
 """
@@ -51,18 +51,18 @@ def revisar_hc_int8(log: pathlib.Path, panel, modo: str) -> None:
 
 def revisar_texto_a8(texto: str) -> tuple[bool, str]:
     """Fila ``llave HC a8``: en los dos rangos, la lectura de 1 fila por SK-81 (entrada
-    int8, receta w8a8h16, sin barreras) y la linea de cuantas filas van por SK-81 (1 a 8;
-    mas por bf16)."""
+    int8, receta w8a8h16, sin barreras) y la linea de cuantas filas van por SK-81 (1 a 16;
+    mas, el prefill, por bf16)."""
     rangos = {int(m.group(1)): m.group(6) for m in _CARGA.finditer(texto)}
     rep = "el repeat de los embeddings va dentro" in texto
-    m = re.search(r"\[HC a8\] varias filas por (SK-81)", texto)
-    ok = (sorted(rangos) == list(range(TP)) and m is not None
+    m = re.search(r"\[HC a8\] varias filas por SK-81 \(1 a (\d+);", texto)
+    ok = (sorted(rangos) == list(range(TP)) and m is not None and m.group(1) == "16"
           and all(k == "SK-81" for k in rangos.values()))
     partes = [f"r{r} {k}" for r, k in sorted(rangos.items())]
     fila = (f"llave HC a8   {'ok ' if ok else 'MAL'} VLLM_Q4_HC_A8=1 (w8a8h16): "
             + ("; ".join(partes) if partes else "sin linea de carga")
             + ("; repeat adentro" if rep else "; repeat afuera")
-            + ("; 1 a 8 filas por SK-81" if m else "; varias filas ?"))
+            + (f"; 1 a {m.group(1)} filas por SK-81" if m else "; varias filas ?"))
     return ok, fila
 
 
