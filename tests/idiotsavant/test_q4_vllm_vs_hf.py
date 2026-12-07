@@ -330,6 +330,8 @@ def armar_fork(envuelto: bool = False, **cambios):
         uses_mrope=False,
         quantization=None,
         word_embeddings_untied_by_checkpoint=False,
+        # el de la KV int8 (qsa_kv_int8.py): el de sustituir
+        max_model_len=4096,
     )
     clase = q4.Qwen4ExpForConditionalGeneration if envuelto else q4.Qwen4ExpForCausalLM
     with set_current_vllm_config(vc):

@@ -43,7 +43,7 @@ filas y que ningún `FUNCIONA` quede sin registro.
 
 | # | pieza | llave | estado | corrida | resultado | notas |
 |---|---|---|---|---|---|---|
-| 0 | línea base: la candidata sola | `--candidata` | pendiente | | | base de tg y pp para comparar |
+| 0 | línea base: la candidata sola | `--candidata` | FUNCIONA | corrida 0: `pruebas_q4.py base --candidata --exigir-limpio --fondo`, commit 88b0b83131, `datos/t/avance_base+hc_sk+hc_int8+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_sk+lm_head_bf16+a8+q4-w4r368.log` | 0 filas MAL, 9 llaves ok en los dos rangos, 2 AVISO de la receta (HC w8fh, PLE fp8). Prosa tg 157,2 tok/s (6,36 ms/paso, pp 8.607); código 156,8 (6,38; pp 8.598); 10k tg 155,0 (pp 8.613); consistencia 15 de 300 fuera del argmax; hash prosa 6df5d0ffeb, código bd2f4427fc | base para comparar; validada por el coordinador |
 | 1 | HC con entrada int8, SK-81, de 1 a 16 filas | `--hc-a8` | pendiente | | | pide `--hc-int8` y `--hc-sk` |
 | 2 | GDN de 1 a 8 filas en un kernel, SK-71 | `--gdn-sk71` | pendiente | | | implica sin ceros; excluye SK-70 |
 | 3 | GDN de decode sin los rellenos | `--gdn-sin-ceros` | pendiente | | | bit a bit |
