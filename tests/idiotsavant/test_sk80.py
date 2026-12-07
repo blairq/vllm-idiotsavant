@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: Apache-2.0
+"""SK-80 (lectura de la HC de 1 fila con entrada entera, receta w8a8h16) en la placa
+contra su emulacion, sus recursos y sus tiempos.
+
+Que garantiza
+-------------
+* ho, xn, la entrada y las 4 columnas de inject de z son bit a bit los de
+  ``tools/idiotsavant/qwen4_looped/sk80_emu.py``, con y sin escritura pendiente, con
+  down/inject de 272 filas (C = 260) y con el mezclador final (256), y sin error.
+* ``rep`` (el repeat de la primera lectura, adentro) da bit a bit lo de h repetida.
+* Con la barrera inalcanzable (-DMETA80=1) no se cuelga: marca el error y da lo mismo
+  por el camino sin barrera.
+* ptxas no derrama y los 128 bloques entran a la vez.
+* ``test_sk80_tiempos``: us por lectura en frio y en tibio de SK-80 contra SK-55 y
+  SK-53 + SK-54. Imprime ``lectura_i8 filas 1 KERNEL frio X us tibio Y us``.
+
+    .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider \\
+        tests/idiotsavant/test_sk80.py
+"""
+
+import pathlib
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(
+    0,
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import sk80_emu as emu  # noqa: E402
+import test_sk53 as base  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="necesita GPU")
+
+DEV = "cuda"
+HS, HC, RANGO, EPS = 2048, 4, 256, 1e-6
+
+
+def _pe(pw):
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    pe = {k: v.cpu().numpy() for k, v in pw.items()}
+    pe["sg_d"] = h8.signos(HC * HS).numpy()
+    pe["sg_u"] = h8.signos(RANGO).numpy()
+    return pe
+
+
+def _correr(d, pendiente, defs=(), rep=False):
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    pw = base._convertir(d)
+    t = {k: base._t(v) for k, v in d.items()}
+    h = t["h"][:, :HS].contiguous() if rep else t["h"]
+    k, _, err, _ = h8._sk80_placa(t["h"].device, defs)
+    assert k is not None, "SK-80 no entra en la placa"
+    err.zero_()
+    sal = h8.lectura_cuda80(
+        h, t["y"] if pendiente else None, t["iny"] if pendiente else None,
+        t["w"], pw["qd"], pw["sd"], pw["qu"], pw["su"], EPS, defs=defs, rep=rep,
+    )
+    torch.cuda.synchronize()
+    return sal, int(err.item()), pw
+
+
+def _comparar(sal, d, pw, filas_wd):
+    ho, xn, ent, zi = sal
+    ho_r, xn_r, ent_r, z_r = emu.lectura(d["h"], d["y"], d["iny"], d["w"], _pe(pw), EPS)
+    base._bit_a_bit(base._np(ho), ho_r, "ho")
+    base._bit_a_bit(base._np(xn), xn_r, "xn")
+    base._bit_a_bit(base._np(ent), ent_r, "entrada")
+    if filas_wd == 272:
+        base._bit_a_bit(base._np(zi), z_r[:, RANGO : RANGO + HC], "z de inject")
+    else:
+        assert zi is None
+
+
+def _datos(filas_wd, semilla, pendiente):
+    d = base._datos(1, filas_wd, semilla)
+    if not pendiente:
+        d["y"] = np.zeros_like(d["y"])
+        d["iny"] = np.zeros_like(d["iny"])
+    return d
+
+
+@pytest.mark.parametrize("filas_wd", [272, 256])
+@pytest.mark.parametrize("pendiente", [True, False])
+def test_sk80_bit_a_bit(pendiente, filas_wd):
+    d = _datos(filas_wd, 8000 + filas_wd + pendiente, pendiente)
+    sal, err, pw = _correr(d, pendiente)
+    assert err == 0
+    _comparar(sal, d, pw, filas_wd)
+
+
+def test_sk80_rep():
+    d = _datos(272, 8001, False)
+    d["h"] = np.tile(d["h"][:, :HS], (1, HC))
+    sal, err, pw = _correr(d, False, rep=True)
+    assert err == 0
+    _comparar(sal, d, pw, 272)
+
+
+def test_sk80_tope_marca_error():
+    defs = ("-DMETA80=1", "-DTOPE80_NS=20000ull")
+    d = _datos(272, 8002, True)
+    sal, err, pw = _correr(d, True, defs=defs)
+    assert err & 1
+    _comparar(sal, d, pw, 272)
+
+
+def test_sk80_recursos_y_coresidencia():
+    from vllm.idiotsavant import hc_int8_q4 as h8
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    r = Kernel("sk80_hc_lectura_a8.cu", "sk80_hc_lectura_a8", warps=8).recursos()
+    assert r["derrame_st"] == 0 and r["derrame_ld"] == 0 and r["stack"] == 0, r
+    dev = torch.device(DEV, torch.cuda.current_device())
+    k, _, _, lugares = h8._sk80_placa(dev)
+    print(f"\nsk80: {r}; {lugares} lugares para {h8.BLOQUES_SK55} bloques")
+    assert k is not None and lugares >= h8.BLOQUES_SK55
+
+
+def test_sk80_tiempos():
+    from vllm.idiotsavant import hc_int8_q4 as h8
+    from vllm.idiotsavant import hc_q4
+
+    g = torch.Generator(device=DEV).manual_seed(80)
+    pesos = []
+    for _ in range(base.NU):
+        wd = (torch.randn((272, HC * HS), generator=g, device=DEV) * 0.01).bfloat16()
+        up = (torch.randn((HC * HS, RANGO), generator=g, device=DEV) * 0.05).bfloat16()
+        c = h8.convertir(wd, up)
+        c["w"] = (torch.randn(HC * HS, generator=g, device=DEV) * 0.05).bfloat16()
+        pesos.append(c)
+    dev = torch.device(DEV, torch.cuda.current_device())
+    sg_d, sg_u = h8.signos_placa(dev)
+    hc_q4._cero(dev)
+    h = torch.randn((1, HC * HS), generator=g, device=DEV).bfloat16()
+    y = torch.randn((1, HS), generator=g, device=DEV).bfloat16()
+    iny = torch.randn((1, 272), generator=g, device=DEV).bfloat16()[:, 256:260]
+    ho, xn = torch.empty_like(h), torch.empty_like(h)
+    ent = torch.empty((1, HS), dtype=torch.bfloat16, device=DEV)
+    zi = torch.empty((1, HC), dtype=torch.bfloat16, device=DEV)
+    pp = torch.empty((1, HC, h8.COL_PASO), dtype=torch.float32, device=DEV)
+    p80 = torch.empty(HC * h8.COL_PASO + HC, dtype=torch.int32, device=DEV)
+    k55, c55, e55, _ = h8._sk55_placa(dev)
+    k80, c80, e80, _ = h8._sk80_placa(dev)
+
+    def dos(p):
+        h8.lectura_cuda(h, y, iny, p["w"], p["qd"], p["sd"], p["qu"], p["su"], EPS)
+
+    def sk55(p):
+        k55.lanzar((h8.BLOQUES_SK55, 1),
+                   [h, ho, xn, y, iny, p["w"], p["qd"], sg_d, pp, p["sd"], p["qu"],
+                    p["su"], sg_u, ent, zi, c55, e55, 1, 260, EPS])
+
+    def sk80(p):
+        k80.lanzar((h8.BLOQUES_SK55, 1),
+                   [h, ho, xn, y, iny, p["w"], p["qd"], sg_d, p80, p["sd"], p["qu"],
+                    p["su"], sg_u, ent, zi, c80, e80, 1, 260, EPS, 0])
+
+    print()
+    for nombre, f in (("SK-53+SK-54", dos), ("SK-55", sk55), ("SK-80", sk80)):
+        frio = base._us([lambda p=p, f=f: f(p) for p in pesos])
+        tibio = base._us([lambda f=f: f(pesos[0])] * base.NU)
+        print(f"lectura_i8 filas 1 {nombre} frio {frio:.2f} us tibio {tibio:.2f} us")
+    torch.cuda.synchronize()
+    assert int(e55.item()) == 0 and int(e80.item()) == 0

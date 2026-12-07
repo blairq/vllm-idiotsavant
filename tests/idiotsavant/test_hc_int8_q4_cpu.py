@@ -12,6 +12,8 @@ Que garantiza
   de entrada; el inject es None sin combine. Con 3 filas va por el camino bf16 (aca
   referencias en torch de SK-40bbf y SK-41bfm) sin tocar SK-55. La entrada int8 de 1
   fila queda cerca de la bf16 de la misma fila (error de w8fh, no de cableado).
+* Con VLLM_Q4_HC_A8=1 la lectura de 1 fila va por SK-80 (aca ``sk80_emu``) y no por
+  SK-55; sin la llave nada cambia.
 * Las ranuras de SK-55: un contador por stream, el mismo para el mismo stream, la
   siguiente libre para uno nuevo (tambien capturando), None al agotarse.
 * El modelo chico (``datos/q4_chico``, HC de 128): con la llave, al_cargar corre al
@@ -209,6 +211,50 @@ def test_lectura_cableada(cableado, tmp_path, use_combine):
                 assert rz < 3e-2, rz
             else:
                 assert zi3 is None
+
+
+@pytest.mark.parametrize("a8", [False, True])
+def test_hc_a8_elige_sk80(cableado, monkeypatch, tmp_path, a8):
+    """Con VLLM_Q4_HC_A8=1 la lectura de 1 fila va por SK-80 (aca sk80_emu, bit a bit) y no
+    por SK-55; sin la llave, por SK-55 como siempre. Mas de 1 fila: el camino bf16."""
+    import sk80_emu
+
+    monkeypatch.setattr(h8, "_a8", [False])
+    monkeypatch.setenv("VLLM_Q4_HC_A8", "1" if a8 else "0")
+    n80 = [0]
+
+    def sk80(h, y, iny, w, qd, sd, qu, su, eps):
+        n80[0] += 1
+        pe = {"qd": qd.numpy(), "sd": sd.numpy(), "qu": qu.numpy(), "su": su.numpy(),
+              "sg_d": h8.signos(HC * HS).numpy(), "sg_u": h8.signos(RANGO).numpy()}
+        cy = np.zeros((1, HS), np.uint16) if y is None else _bits(y)
+        ci = np.zeros((1, HC), np.uint16) if iny is None else _bits(iny)
+        ho, xn, ent, z = sk80_emu.lectura(_bits(h), cy, ci, _bits(w), pe, eps)
+        zi = _bf(z[:, RANGO : RANGO + HC]) if qd.shape[0] > RANGO else None
+        return _bf(ho), _bf(xn), _bf(ent), zi
+
+    monkeypatch.setattr(h8, "lectura_cuda80", sk80)
+    m = _gated(True)
+    caja = torch.nn.Module()
+    caja.hc = m
+    h8.al_cargar(caja, carpeta=tmp_path)
+    assert h8._a8[0] is a8
+    g = torch.Generator().manual_seed(4)
+    h = (torch.randn((1, HC * HS), generator=g) * 2).bfloat16()
+    y = torch.randn((1, HS), generator=g).bfloat16()
+    iny = (torch.randn((1, HC), generator=g) * 3).bfloat16()
+    with torch.no_grad():
+        ho, ent, zi = m.combine_and_mix(h, y, iny)
+        assert (n80[0], cableado["sk55"]) == ((1, 0) if a8 else (0, 1))
+        m.combine_and_mix(*(a.expand(3, -1).contiguous() for a in (h, y, iny)))
+        assert cableado["bf16"] == 1 and n80[0] == int(a8)
+    if a8:
+        pe = {k: getattr(m, f"hc_i8_{k}").numpy() for k in ("qd", "sd", "qu", "su")}
+        pe["sg_d"] = h8.signos(HC * HS).numpy()
+        pe["sg_u"] = h8.signos(RANGO).numpy()
+        _, _, ent_r, _ = sk80_emu.lectura(_bits(h), _bits(y), _bits(iny),
+                                          _bits(m.hc_norm.weight), pe, EPS)
+        assert np.array_equal(_bits(ent), ent_r)
 
 
 def test_modelo_chico_con_la_llave(monkeypatch):

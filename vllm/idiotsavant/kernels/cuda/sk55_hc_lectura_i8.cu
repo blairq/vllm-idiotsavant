@@ -19,6 +19,9 @@
 //      de los 4 streams).
 // Restriccion: dos lecturas no pueden correr a la vez sobre el mismo contador (una por placa, en el
 // stream del modelo).
+// Contrato de punto flotante, el que tiene hoy (declarado despues, sin cambiar el codigo):
+// PTX-FP sk55_hc_lectura_i8: aritmetica=1221 conversion=284 comparacion=42 movimiento=221
+// SASS-FP sk55_hc_lectura_i8: aritmetica=1193 conversion=284
 #include <cuda_bf16.h>
 #include <stdint.h>
 

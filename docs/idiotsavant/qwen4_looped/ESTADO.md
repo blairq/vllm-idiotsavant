@@ -286,6 +286,40 @@ midió en frío, con el primer prefill largo de la sesión y sus compilaciones a
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.
 
+### HC con entrada entera (`--hc-a8`, SK-80, 2026-12-07, sin correr en la placa)
+
+`--hc-int8` sirvió la variante `w8fh` (pesos int8, activación en flotante) por un error
+de elección. La receta prevista es la de activación entera del estudio HC int8:
+`w8a8h16`, que va con `--hc-a8` (`VLLM_Q4_HC_A8=1`, pide `--hc-int8`). Sufijos de las
+variantes del estudio: `w8` pesos int8 por fila; `a8` xn int8 por token (por defecto una
+escala por stream, 4 por token); `h` Hadamard con signos en las dos proyecciones (pesos
+rotados al cargar, la activación al vuelo); `16` la activación de up (`a = silu(z/4)`)
+en int16 en vez de int8; `t` una sola escala de xn para los 8.192 del token. Se toma
+`w8a8h16`: `w8a8h` (a en int8) da más error de entrada (mediana 7,3e-3 contra 5,8e-3) y
+`w8a8h16t` más cambio de compuertas (máx. 0,24 contra 0,13); con una escala por stream
+cada bloque cuantiza su stream sin esperar a los otros.
+
+- SK-80 (`sk80_hc_lectura_a8.cu`, copia de SK-55, que queda igual): la misma grilla
+  persistente (128 bloques de 256 hilos, 2 por SM, 128 registros, 31,4 KB de shared, sin
+  derrame), la misma barrera con tope. Fase A: la norma de SK-55 (ho y xn iguales), xn del
+  stream a int8 con la cuenta entera de SK-42bf y la GEMV down/inject con dp4a. Fase B:
+  z de los 4 acumuladores int32 y sus escalas, silu una vez por bloque (SK-55 la rehacía
+  en cada warp), a a int16 con Hadamard 256 entera y la GEMV de up con dp2a. Contrato:
+  PTX 263 aritméticas y 73 conversiones (SK-55: 1.221 y 284). `rep` hace el repeat de la
+  primera lectura adentro (probado en la emulación; no está enchufado en el modelo).
+- Apagada no cambia nada: el despacho mira una bandera que fija `al_cargar`. Más de una
+  fila sigue por el camino bf16.
+- Especificación bit a bit: `tools/idiotsavant/qwen4_looped/sk80_emu.py`. Contra la
+  receta del estudio da el mismo error contra fp32 (pruebas de CPU).
+- SK-53/54/55 tienen ahora su contrato PTX-FP/SASS-FP declarado en el comentario. El PTX
+  sale igual que antes.
+- Falta: las pruebas en la placa (`test_sk80.py`), la KL de punta a punta con
+  `--hc-lectura w8a8h16` sobre `hc_r368_a8kv8` y una corrida servida con `--hc-a8`.
+- Varias filas (T ≤ 16, verificación de DFlash2): solo diseñado, sin código. Los pesos
+  se leen una vez para las T filas: down con IMMA m16n8k32 s8 (M = filas), xn int8 por
+  token y stream en la fase A. a int16 por token en shared (16 × 256 × 2 B), up con dp2a
+  o IMMA s8 partiendo a int16 en dos bytes.
+
 ### Cabeza de salida con rotación y Hessiana (2026-12-07, simulación en CPU)
 
 `cabeza_q4.py todo` (Hessiana de la entrada del lm_head sobre las 368 ventanas de
