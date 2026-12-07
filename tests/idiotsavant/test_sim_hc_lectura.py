@@ -103,3 +103,31 @@ def test_igual_que_el_estudio(modelo, variante):
                 dg = float((sal[2][0] - ref[5]).abs().max())
                 assert dg == pytest.approx(float(fila["g_max"]), rel=1e-3), lectura
                 assert sal[1] is not None
+            reg = s.hc_registro[lectura]
+            assert reg["llamadas"] == 1 and reg["variante"] == variante
+            assert (reg["err2"] / reg["ref2"]) ** 0.5 == pytest.approx(err, rel=1e-6)
+
+
+def test_capas_fuera_del_rango_no_se_tocan(modelo):
+    """--hc-lectura-capas 0:5 deja la capa 5 y el mezclador final con el forward
+    de transformers."""
+    import simular_w4a8 as sim
+    from referencia import Paso
+
+    pref = modelo.P.pref
+    s = sim.Simulador(
+        sim.Receta(pesos="fp", rotar=(), hc_lectura="w8a8h16", hc_lectura_capas="0:5"),
+        modelo.cfg,
+    )
+    caja = _modulos(modelo, [
+        ("attn_hyper_connection", f"{pref}layers.{CAPA}.attn_hyper_connection.", True),
+        ("mlp_hyper_connection", f"{pref}layers.{CAPA}.mlp_hyper_connection.", True),
+    ])
+    s.al_cargar(Paso(f"c{CAPA:02d}p0", "capa", CAPA, 0), caja)
+    fin = _modulos(modelo, [
+        ("hyper_connection_mixer", f"{pref}hyper_connection_mixer.", False)])
+    s.al_cargar(Paso("final", "final", 40), fin)
+    for m in (caja.attn_hyper_connection, caja.mlp_hyper_connection,
+              fin.hyper_connection_mixer):
+        assert "forward" not in vars(m)
+    assert not s.hc_registro

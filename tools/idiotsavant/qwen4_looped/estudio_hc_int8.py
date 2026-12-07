@@ -164,17 +164,33 @@ class Lectura:
         return xn, z, lg, comp, ent, g
 
 
-def forward_variante(hc, variante: str):
+def forward_variante(hc, variante: str, registro: dict | None = None):
     """El ``forward`` de una GatedResidual de transformers hecho con
     ``Lectura.cuenta`` en la variante: lo que cuelga ``simular_w4a8.py
     --hc-lectura``. Devuelve lo mismo que el original: la entrada mezclada y, si
-    combina, (entrada, residuo, compuertas de inject)."""
+    combina, (entrada, residuo, compuertas de inject).
+
+    Con ``registro`` (un dict) cuenta las llamadas y las filas, y mide en cada una
+    la entrada y las compuertas de inject contra la cuenta fp32 sobre la misma h
+    (sumas de cuadrados del error y de la referencia, y el maximo de |g' - g|)."""
     lec = Lectura(hc, (variante,))
 
     def forward(hyper_input):
         forma = hyper_input.shape
         h = hyper_input.reshape(-1, forma[-1]).float()
         _, _, _, _, ent, g = lec.cuenta(h, variante)
+        if registro is not None:
+            _, _, _, _, ent_r, g_r = lec.cuenta(h, "ref")
+            registro["variante"] = variante
+            registro["llamadas"] = registro.get("llamadas", 0) + 1
+            registro["filas"] = registro.get("filas", 0) + h.shape[0]
+            registro["err2"] = registro.get("err2", 0.0) + float(
+                (ent.double() - ent_r.double()).square().sum())
+            registro["ref2"] = registro.get("ref2", 0.0) + float(
+                ent_r.double().square().sum())
+            if g is not None:
+                registro["g_max"] = max(registro.get("g_max", 0.0),
+                                        float((g - g_r).abs().max()))
         ent = ent.reshape(*forma[:-1], HS).to(hyper_input.dtype)
         if g is None:
             return ent
