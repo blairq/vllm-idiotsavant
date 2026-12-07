@@ -16,9 +16,6 @@ from vllm.model_executor.layers.fused_moe.utils import (
     is_model_fused_shared_expert_compatible,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-    QwenGatedDeltaNetAttention,
-)
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -244,7 +241,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # in_proj_ba dentro del Marlin de in_proj_qkvz (gdn_juntas.py).
             from vllm import envs
 
-            gdn_cls = QwenGatedDeltaNetAttention
+            from .gdn_q4 import Qwen4GDN
+
+            gdn_cls = Qwen4GDN
             if envs.VLLM_Q4_GEMM_JUNTAS:
                 from .gdn_juntas import Qwen4GDNJuntas
 

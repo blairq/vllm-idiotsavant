@@ -1,5 +1,7 @@
-"""La huella de la compilacion del 27B no se mueve con las llaves del Qwen4 (DECISIONES
-fila 35).
+"""La huella de la compilacion del 27B no se mueve con el trabajo del Qwen4 (DECISIONES
+fila 35). La clave de la cache de torch.compile tiene tres partes: el entorno
+(``envs.compile_factors``), la configuracion (``VllmConfig.compute_hash``) y el
+contenido de los archivos que traza el modelo.
 
 ``envs.compile_factors`` entra en la clave de la cache de torch.compile de todos los
 modelos. Cada ``VLLM_Q4_*`` declarada en envs.py entraba aunque estuviera apagada: el
@@ -9,6 +11,13 @@ la tiene que mover (si no, un grafo compilado con la llave se usaria sin ella).
 
 Corre en un proceso con el entorno vacio (solo PATH y HOME): la huella depende de las
 variables del entorno.
+
+La configuracion del 27B se compara contra el arbol de antes del trabajo del Qwen4
+(``ANTES_QWEN4``, exportado con ``git archive``) en la plataforma CPU (sin placa: lo
+que la plataforma CUDA agrega a la configuracion no entra). Los archivos de vllm/
+fuera de qwen4_exp e idiotsavant que difieren de ese arbol tienen que estar en
+``FUERA_DE_LA_TRAZA`` (no los traza ningun modelo): uno que traza el 27B
+(qwen_gdn_linear_attn.py) cambiado movia la huella.
 """
 
 import json
@@ -17,8 +26,25 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
+
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 REFERENCIA = "e7dc66150e^"
+ANTES_QWEN4 = "c7123984b6^"
+MODELO_27B = pathlib.Path(
+    "/home/usuario/Proyectos/models-cache/qwen3.8_27b_idiotSavant_sm_86")
+# Cambiados por el Qwen4 fuera de su codigo, y por que no mueven la huella del 27B.
+FUERA_DE_LA_TRAZA = {
+    "vllm/envs.py": "las VLLM_Q4_* apagadas no entran (compile_factors)",
+    "vllm/model_executor/layers/quantization/utils/marlin_utils.py":
+        "get_marlin_input_dtype corre al crear los pesos, no en el forward",
+    "vllm/model_executor/models/config.py":
+        "solo la clase de config del Qwen4; la configuracion del 27B se compara aca",
+    "vllm/v1/worker/gpu/model_runner.py": "el runner no se compila",
+    "vllm/entrypoints/openai/completion/protocol.py": "la API, no el modelo",
+}
+# VllmConfig.compute_hash del 27B en CPU (max_model_len 8192, TP 1), 2026-12-07.
+CONFIG_27B = "c85e7cd92b"
 # hash_factors(compile_factors()) del envs.py de REFERENCIA con el entorno vacio,
 # calculado el 2026-12-07; el de antes del arreglo con las 11 llaves apagadas era
 # 19573090662c16371bb3557af726204b4470220e675ce2e73d1d943e7f0d201d.
@@ -63,3 +89,53 @@ def test_huella_del_27b_igual_a_la_de_antes_del_qwen4(tmp_path):
     assert h["prendidas"], "no hay llaves VLLM_Q4_ en envs.py"
     quietas = [k for k, v in h["prendidas"].items() if v == HUELLA_27B]
     assert not quietas, f"prendidas y sin mover la huella: {quietas}"
+
+
+_CONFIG = r"""
+import json, sys
+from vllm.engine.arg_utils import EngineArgs
+vc = EngineArgs(model=sys.argv[1], tensor_parallel_size=1,
+                max_model_len=8192).create_engine_config()
+cc = vc.compilation_config
+print("JSON " + json.dumps({
+    "vllm_config": vc.compute_hash(), "model": vc.model_config.compute_hash(),
+    "compilation": cc.compute_hash(), "splitting_ops": sorted(cc.splitting_ops or []),
+    "attention_ops": sorted(getattr(type(cc), "_attention_ops", []) or [])}))
+"""
+
+
+def _config(raiz: pathlib.Path) -> dict:
+    entorno = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/tmp"),
+               "CUDA_VISIBLE_DEVICES": "", "VLLM_TARGET_DEVICE": "cpu",
+               "PYTHONPATH": str(raiz)}
+    r = subprocess.run([sys.executable, "-c", _CONFIG, str(MODELO_27B)], env=entorno,
+                       cwd="/", check=True, capture_output=True, text=True)
+    linea = next(x for x in r.stdout.splitlines() if x.startswith("JSON "))
+    return json.loads(linea[5:])
+
+
+def test_archivos_compartidos_cambiados_fuera_de_la_traza():
+    r = subprocess.run(
+        ["git", "-C", str(RAIZ), "diff", "--name-only", ANTES_QWEN4, "--", "vllm/",
+         ":!vllm/models/qwen4_exp", ":!vllm/idiotsavant"],
+        check=True, capture_output=True, text=True)
+    sin_anotar = sorted(set(r.stdout.split()) - set(FUERA_DE_LA_TRAZA))
+    assert not sin_anotar, (
+        f"cambiados fuera del Qwen4 sin anotar: {sin_anotar}"
+        " (si el 27B los traza, mueven la huella: el cambio va en una subclase del "
+        "Qwen4)")
+
+
+@pytest.mark.skipif(not (MODELO_27B / "config.json").is_file(),
+                    reason="sin el config del 27B")
+def test_configuracion_del_27b_igual_a_la_de_antes_del_qwen4(tmp_path):
+    antes = tmp_path / "antes"
+    antes.mkdir()
+    arch = subprocess.run(["git", "-C", str(RAIZ), "archive", ANTES_QWEN4, "vllm"],
+                          check=True, capture_output=True).stdout
+    subprocess.run(["tar", "-x", "-C", str(antes)], input=arch, check=True)
+    for so in (RAIZ / "vllm").glob("*.so"):
+        (antes / "vllm" / so.name).symlink_to(so)
+    ahora, previa = _config(RAIZ), _config(antes)
+    assert ahora == previa
+    assert ahora["vllm_config"] == CONFIG_27B

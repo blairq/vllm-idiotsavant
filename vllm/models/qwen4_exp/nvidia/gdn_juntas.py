@@ -2,7 +2,7 @@
 """PLAN 4.3 del Qwen4: el GDN con in_proj_ba dentro del Marlin de in_proj_qkvz.
 
 Solo el modelo qwen4_exp la instancia, y solo con ``VLLM_Q4_GEMM_JUNTAS=1``; apagada
-construye ``QwenGatedDeltaNetAttention`` como siempre. Lo que usa la 27B
+construye ``Qwen4GDN`` (gdn_q4.py) como siempre. Lo que usa la 27B
 (qwen_gdn_linear_attn.py) no se toca.
 
 Hasta que ``gemm_juntas_q4.juntar_modelo`` une los pesos (al terminar la carga),
@@ -19,13 +19,12 @@ import torch
 from vllm.idiotsavant import gdn_salida as _g163
 from vllm.idiotsavant import gdn_vistas as _g164
 from vllm.idiotsavant import norma_q8 as _g156
-from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-    QwenGatedDeltaNetAttention,
-)
 from vllm.utils.torch_utils import _encode_layer_name
 
+from .gdn_q4 import Qwen4GDN
 
-class Qwen4GDNJuntas(QwenGatedDeltaNetAttention):
+
+class Qwen4GDNJuntas(Qwen4GDN):
     # (columnas de qkvz, columnas de ba) en la salida del Marlin juntado.
     _q4_juntas: tuple[int, int] | None = None
 
