@@ -504,11 +504,13 @@ def _lectura_fake(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
 
 # SK-81 (VLLM_Q4_HC_A8=1): la misma receta para 2 a FILAS_A8 filas (verificacion de
 # DFlash2) en tres lanzamientos comunes (norma, down, up), cada peso leido una vez para
-# las T filas, sin barreras de grilla ni cuBLAS. _sk81_sirve: mientras SK-81 pierda
-# contra SK-40bbf + cuBLAS, 2 o mas filas van por el camino bf16 y se anota en el
-# registro ("varias filas por bf16").
+# las T filas, sin barreras de grilla ni cuBLAS. _sk81_sirve: con SK-81 apagado, 2 o mas
+# filas van por el camino bf16 y se anota en el registro ("varias filas por bf16").
+# Medido 2026-12-07 (frio, us): T=2 16,7, T=4 17,4, T=8 21,5 contra SK-40bbf + cuBLAS
+# 20,2, 22,1, 23,1; con T=16 pierde (28,2 contra 24,5): SK-81 hasta FILAS_SK81 filas.
 FILAS_A8 = 16
-_sk81_sirve = [False]
+FILAS_SK81 = 8
+_sk81_sirve = [True]
 _CU81 = "sk81_hc_lectura_a8_filas.cu"
 _ENTRADAS81 = ("sk81_norma", "sk81_down", "sk81_up")
 TAREAS_DOWN81 = 68
@@ -599,7 +601,7 @@ def lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
     rep = h.shape[1] == HS
     if T == 1:
         ho, _, ent, zi = lectura_cuda80(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
-    elif 2 <= T <= FILAS_A8 and _sk81_sirve[0]:
+    elif 2 <= T <= FILAS_SK81 and _sk81_sirve[0]:
         ho, _, ent, zi = lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
     else:
         if rep:
@@ -623,8 +625,8 @@ def lectura_a8_op(
     su: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """La lectura con VLLM_Q4_HC_A8=1: 1 fila SK-80, 2 a 16 SK-81 si _sk81_sirve (receta
-    w8a8h16), el resto por el camino bf16 de hoy. h [T, 2048] es el repeat de la primera lectura, adentro: ho
+    """La lectura con VLLM_Q4_HC_A8=1: 1 fila SK-80, 2 a FILAS_SK81 SK-81 si _sk81_sirve
+    (receta w8a8h16), el resto por el camino bf16 de hoy. h [T, 2048] es el repeat de la primera lectura, adentro: ho
     sale [T, 8192]."""
     return lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps)
 
@@ -778,7 +780,8 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
         hc_q4._cero(dev)
     if _a8[0]:
         _rep_adentro(modelo, log)
-        log.info("[HC a8] %s", "varias filas por SK-81" if _sk81_sirve[0] else
+        log.info("[HC a8] %s", f"varias filas por SK-81 (2 a {FILAS_SK81}; mas por bf16)"
+                 if _sk81_sirve[0] else
                  "varias filas por bf16 (SK-81 no le gana a SK-40bbf + cuBLAS)")
     if n["cache"] + n["convertido"]:
         try:

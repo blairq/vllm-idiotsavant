@@ -346,11 +346,25 @@ cada bloque cuantiza su stream sin esperar a los otros.
     - `sk81_up`, con 128 bloques y los pesos a shared por cp.async. Mientras llegan, cada
       warp hace z, silu y a int16 de una fila.
 
-    La emulación es la misma. Todavía no se midió en la placa.
-- Por eso, con `--hc-a8` las lecturas de 2 o más filas van por el camino bf16 de hoy
-  (`_sk81_sirve` en `hc_int8_q4.py`). No pasa en silencio: el registro dice "varias filas
-  por bf16" y la fila `llave HC a8` también. Lo despacha un op propio
-  (`idiotsavant::q4_hc_lectura_a8`). El op de `--hc-int8` sin `--hc-a8` no cambió.
+    La emulación es la misma. En la placa (2026-12-07) da bit a bit con T = 1, 2, 3, 8,
+    9 y 16. Frío/tibio, en us:
+
+    | T | SK-81 | Referencia |
+    |---|---|---|
+    | 1 | 15,7 / 13,2 | SK-80 16,4 / 15,2; SK-55 14,0 / 12,4 |
+    | 2 | 16,7 / 14,1 | cuBLAS 20,2 / 20,3 |
+    | 4 | 17,4 / 15,2 | cuBLAS 22,1 / 22,1 |
+    | 8 | 21,5 / 19,6 | cuBLAS 23,1 / 23,2 |
+    | 16 | 28,2 / 29,0 | cuBLAS 24,5 / 24,4 |
+
+    Por lanzamiento (frío, T = 1 / 8 / 16): norma 4,2 / 4,4 / 4,7; down 4,6 / 4,7 / 5,1;
+    up 7,0 / 12,6 / 19,2. Lo que crece con T es up, porque cada bloque rehace a int16 de
+    las T filas.
+- Con `--hc-a8`, las lecturas de 2 a 8 filas van por SK-81 (`_sk81_sirve` y
+  `FILAS_SK81 = 8` en `hc_int8_q4.py`); las de 9 o más, por el camino bf16 de hoy. El
+  registro y la fila `llave HC a8` dicen "varias filas por SK-81 (2 a 8; más por bf16)".
+  Lo despacha un op propio (`idiotsavant::q4_hc_lectura_a8`). El op de `--hc-int8` sin
+  `--hc-a8` no cambió.
 - El repeat de los embeddings va dentro de la primera lectura (`hc_rep` del modelo).
   `al_cargar` lo prende solo si la capa 0 lee por la HC int8 y no tiene PLE; la fila
   `llave HC a8` dice "repeat adentro" o "repeat afuera".
@@ -361,11 +375,11 @@ Fuente: el perfil `dflash+hc_sk+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_sk+t
 del 06-12 (sin A8 ni HC int8, checkpoint q4-w4) y `datos/t/pruebas.tsv`.
 
 - Con DFlash2 el objetivo no corre 1 fila en decode: cada paso verifica 8. SK-55 y SK-80
-  no se usan ahí; la lectura que cuenta es la de 8 filas (SK-81, hoy más lento que cuBLAS).
+  no se usan ahí; la lectura que cuenta es la de 8 filas (SK-81).
 - Perfil: período de 11,5 ms. La HC por cuBLAS cuesta 1,67 ms (GEMM bf16) más 0,39 ms.
   Tokens por paso 2,41; tg de prosa 168,8 contra 173,0 sin especular; tg de código 262,8.
 - Piezas que van por un camino genérico solo por tener más de una fila:
-  - HC: SK-81 bajo `--hc-a8` da bit a bit pero pierde contra cuBLAS; por ahora, bf16.
+  - HC: SK-81 bajo `--hc-a8` (2 a 8 filas). Con T=8, 21,5 us contra 23,1 de cuBLAS.
   - GDN: `_k_spec` (Triton) y la cinta.
   - Conv corta del PLE: en torch, con vuelta atrás.
   - Muestreo: rechazo por bloque en Triton.
