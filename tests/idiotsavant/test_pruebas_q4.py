@@ -888,7 +888,8 @@ def test_fila_autotune_huella_y_adjunto(tmp_path):
 
 class _Repetidor:
     def __init__(self, ids, generados=300, cortado=False):
-        self.r = {"ids": ids, "generados": generados, "cortado": cortado}
+        self.r = {"ids": ids, "generados": generados, "cortado": cortado,
+                  "texto": ""}
         self.pedidos = []
 
     def generar(self, nombre, ids, max_tokens, limite):
@@ -908,6 +909,9 @@ def test_repite_compara_el_hash_del_mismo_pedido():
     assert fila["hash_prosa_repite"] == fila["hash_prosa"]
     pq.repetir_prosa(_Repetidor(ids[:-1] + [7]), a, fila, [1], p)
     assert p.filas[-1].startswith("repite       MAL")
+    fila["_ids_prosa"] = ids
+    pq.repetir_prosa(_Repetidor(ids[:42] + [7] + ids[43:]), a, fila, [1], p)
+    assert p.filas[-1].endswith("primer token distinto: 42")
     pq.repetir_prosa(_Repetidor(ids[:100], 100), a, fila, [1], p)
     assert p.filas[-1].startswith("repite       MAL")
     assert "cortado en 100" in p.filas[-1]

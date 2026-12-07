@@ -530,12 +530,16 @@ def repetir_prosa(s, a, fila: dict, ids: list[int], panel) -> None:
     limite = time.perf_counter() + a.segundos_largo
     r = s.generar("repite prosa", ids, 300, limite)
     h = fila["hash_prosa_repite"] = huella(r["ids"])
+    adjunto(a, "prosa_repite", json.dumps({"ids": r["ids"], "texto": r["texto"]}))
     cortado = r["cortado"] or r["generados"] < 300
     ok = h == primero and not cortado
+    antes = fila.get("_ids_prosa") or []
+    dif = next((i for i, (x, y) in enumerate(zip(antes, r["ids"])) if x != y), None)
     corte = f", cortado en {r['generados']} tokens" if cortado else ""
     marca = "ok " if ok else "MAL"
     panel.anotar(f"repite       {marca} el pedido de prosa otra vez en "
-                 f"este arranque: hash {h} (primero {primero}){corte}")
+                 f"este arranque: hash {h} (primero {primero}){corte}"
+                 f"{'' if dif is None else f', primer token distinto: {dif}'}")
 
 
 def por_que_no_compila(texto: str) -> str:
@@ -745,6 +749,9 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
         fila[f"tpp_{tipo}"] = round(r["tpp"], 2)
         fila[f"ms_paso_{tipo}"] = round(r["ms_paso"], 2) if r["ms_paso"] else ""
         fila[f"hash_{tipo}"] = huella(r["ids"])
+        if tipo == "prosa":
+            fila["_ids_prosa"] = r["ids"]
+            adjunto(a, "prosa", json.dumps({"ids": r["ids"], "texto": r["texto"]}))
         # El panel corta la fila a 140 caracteres: el calentamiento va adelante.
         p.anotar(f"velocidad    {tipo:6s} prompt {r['prompt']} (calentamiento "
                  f"{t_cal:.2f} s)  pp {r['pp']:6.0f} tok/s"
