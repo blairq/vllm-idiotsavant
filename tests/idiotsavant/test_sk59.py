@@ -223,3 +223,27 @@ def test_host_errores_y_prefill(monkeypatch):
 ])
 def test_fila_del_panel(texto, ok):
     assert llave.revisar_texto(texto, 1)[0] is ok
+
+
+def test_host_rechaza_formas(monkeypatch):
+    """Salida de otro dtype o forma, o pesos de otro D: error, no repliegue."""
+    from vllm import forward_context
+    from vllm.idiotsavant import ple_conv_q4
+    from vllm.model_executor.layers.mamba import mamba_utils
+
+    md = types.SimpleNamespace(num_prefills=0, spec_sequence_masks=None, num_decodes=1)
+    ctx = types.SimpleNamespace(attn_metadata={"model.layers.1.ple": md})
+    monkeypatch.setattr(forward_context, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: True)
+    capa = _capa()
+    capa.conv_state_len = E.VEN
+    capa.kv_cache = [torch.zeros(2, D, CAP, dtype=torch.bfloat16)]
+    capa.conv1d = types.SimpleNamespace(weight=torch.zeros(D, 1, 4,
+                                                           dtype=torch.bfloat16))
+    x = torch.zeros(1, D, dtype=torch.bfloat16)
+    for malo in (x.float(), torch.zeros(2, D, dtype=torch.bfloat16)):
+        with pytest.raises(NotImplementedError, match="salida"):
+            ple_conv_q4.conv(capa, x, malo)
+    capa.conv1d.weight = torch.zeros(D + 1, 1, 4, dtype=torch.bfloat16)
+    with pytest.raises(NotImplementedError, match="pesos"):
+        ple_conv_q4.conv(capa, x, x.clone())

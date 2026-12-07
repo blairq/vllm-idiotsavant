@@ -181,6 +181,11 @@ lanza (mismos bits; las filas de pos < 0 quedan en cero).
 `llave QSA prefill` comprueba en los dos rangos la línea `[Q4 QSA prefill]` de cada capa
 QSA (y la del MTP con `mtpN`). Modo `MODO+kv_int8+qsa_prefill_sk`.
 
+**U de la QSA** (`union_qsa.py DIR`, CPU, sin placa): la unión de los grupos elegidos por
+el indexador por bloque de 8, 16 y 32 filas vecinas y el factor de tráfico de un kernel
+de prefill por unión, desde el volcado `sel_cCC.npy` (que todavía no se escribe; ver
+ESTADO). Pruebas: `tests/idiotsavant/test_union_qsa.py`.
+
 **SK-59, la conv corta de la PLE en decode y verificación** (`VLLM_Q4_PLE_CONV_SK=1`,
 `--ple-conv-sk`, apagada; `vllm/idiotsavant/ple_conv_q4.py`). Un lanzamiento por paso
 para 1 a 8 filas por pedido con la vuelta atrás de los rechazos (`num_accepted_tokens`);

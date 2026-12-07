@@ -366,6 +366,23 @@ T = 8: sk46 26,9, sk58 100,4 (queda sk46).
   largo, CPU): si U ≈ 1.000 para 16 filas, ~8× menos tráfico; si las selecciones de
   filas vecinas casi no se pisan (U cerca de 8.192), no sirve. Sin esa medida lo dejamos
   en sk58.
+- U con lo que hay en disco (07-12): no sale. `datos/t/capas/base32` son 2 ventanas de
+  2.048 tokens (toda fila es causal: el indexador elige todo, no hay selección que
+  medir); `datos/sim/*` guardan solo la última capa y `calib.eval` (16 × 4.096) no tiene
+  entradas de capa guardadas; reproducir la selección pide correr las capas hasta la
+  QSA (el simulador lo hace en la placa). Volcado que haría falta, en una corrida ya
+  planeada del simulador (`simular_w4a8.py`, `calib.eval` 16 × 4.096): en el gancho
+  `_indexer`, por capa QSA, la salida del indexador de referencia (tokens elegidos
+  [V, 4096, 2051], -1 = ninguno) de las filas 2.051..4.095 pasada por
+  `union_qsa.marcas_grupos` y `np.packbits`: [16, 2.045, 1.024 grupos / 8] = 4,2 MB por
+  capa, ~42 MB las 10 capas, en `DIR/sel_cCC.npy` con `DIR/sel.json` ({"G": 1024,
+  "desde": 2051}). Después `union_qsa.py DIR` da U por bloque de 8, 16 y 32 filas y el
+  factor de tráfico (sin placa; la herramienta y sus pruebas CPU ya están).
+- La cuenta para decidir con U: hoy el trozo elegido lee ~3,1 GB (1,5 MB por fila); con
+  la unión, 3,1 GB / factor. Si el tiempo sigue al tráfico, 3.211 µs / factor, con un
+  piso de cuenta (16 filas × U grupos × 4 tokens × 8 cabezas × 256 en int8, como sk57)
+  que con factor ≥ 4 ya no es el tráfico. Vale escribir el kernel si el factor con 16
+  filas da ≥ 3 (≥ 2 ms menos por capa QSA y por trozo de 2.048); con factor < 2, no.
 
 ### Verificación de DFlash2 con 2 a 8 filas, lista y árbol (2026-12-07, misma rama, sin placa)
 

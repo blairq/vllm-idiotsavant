@@ -104,6 +104,12 @@ def conv(layer, inputs: torch.Tensor, output: torch.Tensor) -> bool:
     if w.dtype != torch.bfloat16 or not w.is_contiguous():
         w = w.to(torch.bfloat16).contiguous()
     D = inputs.size(-1)
+    if (output.dtype != torch.bfloat16 or output.stride(-1) != 1
+            or output.shape != inputs.shape or w.shape != (D, 4)
+            or estado.size(1) != D):
+        raise NotImplementedError(
+            f"VLLM_Q4_PLE_CONV_SK=1: salida {output.dtype} {tuple(output.shape)}, "
+            f"pesos {tuple(w.shape)} y estado {tuple(estado.shape)} para D = {D}")
     if spec:
         R = md.num_spec_decodes
         sidx = md.spec_state_indices_tensor[:R]
