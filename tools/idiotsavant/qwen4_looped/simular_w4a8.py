@@ -1968,6 +1968,10 @@ def _main(a, ap, panel) -> None:
     r = referencia.informar(c, a, resp)
     if receta.hc_lectura:
         informar_hc(sim, receta, a, panel)
+    if receta.pesos_bf16 or receta.pesos_int8 or a.pesos_rotados_de:
+        # Los errores del informe son los del checkpoint entero: con pesos mezclados
+        # no son los de esta corrida y no se copian.
+        dir_pesos, informes = None, None
     filas = tabla(sim, dir_pesos, informes)
     if a.tabla:
         referencia.escribir_tsv(a.tabla, COLUMNAS, filas)
@@ -2004,7 +2008,7 @@ def _anotar_final(panel, filas, r, ids, avance) -> None:
             f"{ok} KL(ref||sim) {kl:.5f} sobre {ids.shape[0]} x {ids.shape[1] - 1} pos"
         )
     else:
-        panel.anotar("MAL sin --ref: no hay KL")
+        panel.anotar("ok sin --ref (no se pidio): no hay KL")
     panel.anotar(f"ok pico de la placa en la simulacion {avance.pico:.2f} GiB")
 
 
