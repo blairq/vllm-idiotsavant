@@ -20,6 +20,17 @@ del checkpoint:
   w8a8      w8f + xn int8 (una escala por token y stream) + a int8 (por token)
   w8a8h     igual con Hadamard de 2048 (signos) en xn y en down, y de 256 en a y up
   w8a8h16   w8a8h con a en int16 (la compuerta de sk41i: up int8, a int16)
+  w8fh_down, w8fh_up, x8h (solo xn int8), a16h (solo a int16), a8h16 (xn int8 y a
+            int16, pesos BF16), w8a8h16t (w8a8h16 con una escala de xn por token):
+            las partes de w8a8h16 por separado
+
+Sesgo (columnas sesgo_*, por variante, del error de la entrada e = ent' - ent):
+sesgo_media = ||media sobre tokens de e|| / rms de ||e|| (ruido independiente por
+token: ~1/sqrt(512) = 0.044); sesgo_ganancia = <e, ent> / ||ent||^2 sumado (error de
+escala de la entrada); sesgo_cos = coseno de e con ent; comp_sesgo = media de
+(comp' - comp) / media de |comp' - comp|; g_sesgo = lo mismo para las compuertas de
+inject. La fila "ruido" es la entrada bf16 mas un ruido gaussiano de la norma del
+error de w8a8h16 (lo de --hc-ruido archivo:): el control.
 
 Columnas: error relativo de z (down) y de los logits de inject, cambio de la compuerta
 comp (max y medio), de las compuertas de inject g = 2 sigma(iny/4) (max), error de la
@@ -68,7 +79,17 @@ VARIANTES = {
     "w8a8": ((8, None), (8, None), False, 8, 8),
     "w8a8h": ((8, None), (8, None), True, 8, 8),
     "w8a8h16": ((8, None), (8, None), True, 8, 16),
+    # Las partes de w8a8h16 por separado (pesos BF16 rotados donde no se cuantizan)
+    "w8fh_down": ((8, None), None, True, None, None),
+    "w8fh_up": (None, (8, None), True, None, None),
+    "x8h": (None, None, True, 8, None),
+    "a16h": (None, None, True, None, 16),
+    "a8h16": (None, None, True, 8, 16),
+    "w8a8h16t": ((8, None), (8, None), True, 8, 16),
 }
+# Escalas de xn por token: 1 = una para los 4 streams juntos; por defecto una por
+# stream (HC).
+PARTES_XN = {"w8a8h16t": 1}
 
 
 def bf(x):
@@ -146,7 +167,7 @@ class Lectura:
             _, _, rot, bx, ba = VARIANTES[v]
         xd = self.rot(xn, HS, self.sg_d) if rot else xn
         if bx:
-            xd = q_act(xd, bx, HC)
+            xd = q_act(xd, bx, PARTES_XN.get(v, HC))
         z = xd @ Wd.T
         if v != "ref":
             z = bf(z)
@@ -217,7 +238,24 @@ def forward_variante(hc, variante: str, registro: dict | None = None,
     return forward
 
 
-def medir(nombre, lec, h, sal, panel, filas, rangos):
+def sesgos(ent2, ent, comp2=None, comp=None, g2=None, g=None):
+    """Columnas sesgo_* (ver el docstring del modulo) y la media de e por tokens."""
+    e, ent = (ent2 - ent).double(), ent.double()
+    media = e.mean(0)
+    f = {
+        "sesgo_media": f"{float(media.norm() / e.pow(2).sum(-1).mean().sqrt()):.3e}",
+        "sesgo_ganancia": f"{float((e * ent).sum() / ent.pow(2).sum()):+.3e}",
+        "sesgo_cos": f"{float((e * ent).sum() / (e.norm() * ent.norm())):+.3e}",
+        "comp_sesgo": "-", "g_sesgo": "-",
+    }
+    for col, a, b in (("comp_sesgo", comp2, comp), ("g_sesgo", g2, g)):
+        if a is not None and b is not None:
+            d = (a - b).double()
+            f[col] = f"{float(d.mean() / d.abs().mean().clamp_min(1e-300)):+.3e}"
+    return f, media.float()
+
+
+def medir(nombre, lec, h, sal, panel, filas, rangos, medias=None):
     r = lec.cuenta(h, "ref")
     xn, z, lg, comp, ent, g = r
     a = torch.nn.functional.silu(z[:, :RANGO] / HC)
@@ -279,7 +317,30 @@ def medir(nombre, lec, h, sal, panel, filas, rangos):
             f["err_escritura"] = f"{float(d.norm() / escr.norm()):.3e}"
             hn = h.reshape(-1, HC, HS) + escr
             f["err_residuo"] = f"{float(d.norm() / hn.norm()):.3e}"
+        s, m = sesgos(ent2, ent, comp2, comp, g2, g)
+        f.update(s)
         filas.append(f)
+        if medias is not None:
+            medias[f"{nombre}|{v}"] = m.numpy()
+        if v == "bf16":
+            ent_bf = ent2
+        if v == "w8a8h16":
+            err8 = rel(ent2, ent)
+    # El control: la entrada bf16 mas ruido de la norma del error de w8a8h16,
+    # como lo pone --hc-ruido archivo: (semilla del nombre de la lectura).
+    import zlib
+
+    gen = torch.Generator().manual_seed(zlib.crc32(nombre.encode()))
+    zr = torch.randn(ent_bf.shape, generator=gen)
+    zr = zr / zr.norm(dim=-1, keepdim=True) * ent_bf.norm(dim=-1, keepdim=True)
+    ent_r = bf(ent_bf + err8 * zr)
+    s, m = sesgos(ent_r, ent)
+    f = {k: "-" for k in filas[-1]}
+    f.update(lectura=nombre, variante="ruido", err_entrada=f"{rel(ent_r, ent):.3e}",
+             **s)
+    filas.append(f)
+    if medias is not None:
+        medias[f"{nombre}|ruido"] = m.numpy()
     fila = {f["variante"]: f for f in filas if f["lectura"] == nombre}
     panel.anotar(
         f"ok {nombre}: entrada bf16 {fila['bf16']['err_entrada']} w8f "
@@ -314,7 +375,7 @@ def todo(panel):
     w = VENTANA
     sel = slice(0, ids.shape[1], PASO_TOKENS)
     ctx = modelo.contexto(ids[w : w + 1])
-    filas, rangos, val = [], [], []
+    filas, rangos, val, medias = [], [], [], {}
     SALIDA.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
 
@@ -343,7 +404,8 @@ def todo(panel):
                 lec = Lectura(hc)
                 out = torch.from_numpy(np.array(sub[lado][w]))
                 hs = h[0, sel]
-                medir(f"c{i:02d}_{lado}", lec, hs, out[sel], panel, filas, rangos)
+                medir(f"c{i:02d}_{lado}", lec, hs, out[sel], panel, filas, rangos,
+                      medias)
                 # El paso entero (todos los tokens) para seguir: la cuenta de HF.
                 _, _, inyw = hc(h[0])
                 h = h + (out[:, None, :] * inyw[:, :, None]).reshape(1, -1, HC * HS)
@@ -359,10 +421,12 @@ def todo(panel):
             escribir(SALIDA / "rangos.tsv", rangos)
             escribir(SALIDA / "validacion.tsv", val)
         hc = gr(f"{pref}hyper_connection_mixer.", False)
-        medir("final", Lectura(hc), h[0, sel], None, panel, filas, rangos)
+        medir("final", Lectura(hc), h[0, sel], None, panel, filas, rangos, medias)
     escribir(SALIDA / "lecturas.tsv", filas)
     escribir(SALIDA / "rangos.tsv", rangos)
+    np.savez(SALIDA / "sesgo_medias.npz", **medias)
     resumen(filas, panel)
+    resumen_sesgo(filas, medias, panel)
 
 
 def resumen(filas, panel):
@@ -373,6 +437,25 @@ def resumen(filas, panel):
             x = np.array([float(f[c]) for f in fs if f[c] != "-"])
             panel.anotar(f"resumen {v:8s} {c:14s} mediana {np.median(x):.2e} "
                          f"max {x.max():.2e} ({len(x)} lecturas)")
+
+
+def resumen_sesgo(filas, medias, panel):
+    """Por variante: medianas de las columnas sesgo_* sobre las 81 lecturas y la
+    mediana de |coseno| entre las medias de e de dos lecturas distintas (un sesgo
+    con la misma direccion en todas las lecturas da cerca de 1, el ruido ~0)."""
+    for v in list(VARIANTES) + ["ruido"]:
+        fs = [f for f in filas if f["variante"] == v]
+        partes = []
+        for c in ("sesgo_media", "sesgo_ganancia", "sesgo_cos", "comp_sesgo",
+                  "g_sesgo"):
+            x = np.array([float(f[c]) for f in fs if f[c] != "-"])
+            partes.append(f"{c} {np.median(x):+.2e} [{x.min():+.1e}, {x.max():+.1e}]"
+                          if x.size else f"{c} -")
+        m = np.stack([medias[k] for k in medias if k.endswith(f"|{v}")])
+        m = m / np.linalg.norm(m, axis=1, keepdims=True).clip(1e-30)
+        c = np.abs(m @ m.T)[np.triu_indices(len(m), 1)]
+        panel.anotar(f"sesgo {v:9s} " + "; ".join(partes)
+                     + f"; |cos| entre lecturas mediana {np.median(c):.3f}")
 
 
 def main() -> None:
