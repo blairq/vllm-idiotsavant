@@ -176,6 +176,39 @@ def _compilados():
     return _cuantizar_c, _sumar_c
 
 
+def _ar_att_q4() -> bool:
+    from vllm import envs
+
+    return envs.VLLM_Q4_AR_ATT
+
+
+_visto_att: list = []
+
+
+def _ar_att(plano: torch.Tensor, m: int, h: int) -> torch.Tensor | None:
+    """[Q4 AR att] Con VLLM_Q4_AR_ATT=1 (solo el Qwen4 la pone) y 2 placas: menos de
+    64 filas bf16 por la suma exacta P2P de ar_q4 (SK-24bf), que se graba en el grafo,
+    en vez de NCCL. El P2P se arma en la primera llamada en eager de cualquier tamano
+    (la corrida de perfilado), nunca en una captura. None: sigue el camino de siempre.
+    """
+    from vllm.idiotsavant import ar_q4
+
+    if not ar_q4.asegurar_inicializado(h):
+        return None
+    if m >= ar_q4._FILAS_I8 or not ar_q4.sirve(plano):
+        return None
+    if m * h * 2 > ar_q4._estado["maxbytes"]:
+        return None
+    if not _visto_att:
+        from vllm.logger import init_logger
+
+        _visto_att.append(m)
+        init_logger(__name__).info(
+            "[Q4 AR att] primera suma exacta por P2P (rank %d, %d filas, ancho %d)",
+            ar_q4._estado["rank"], m, h)
+    return ar_q4.all_reduce_exacto(plano)
+
+
 def _impl(x: torch.Tensor) -> torch.Tensor:
     """Cuerpo real del custom op. Corre por forward, no se traza."""
     from vllm.distributed.communication_op import (
@@ -192,6 +225,10 @@ def _impl(x: torch.Tensor) -> torch.Tensor:
 
     plano = x.reshape(-1, x.shape[-1])
     m, h = plano.shape
+    if _ar_att_q4() and w == 2:
+        y = _ar_att(plano, m, h)
+        if y is not None:
+            return y.view(x.shape)
     # PN152: con M chico (decode), all-reduce P2P directo (SK-24) en vez de NCCL. Se inicializa en la
     # primera llamada en EAGER de cualquier tamano (la corrida de perfilado de memoria de vLLM), nunca
     # dentro de una captura; si no aplica, sigue por NCCL. Mismo resultado: con 2 rangos es una suma fp16.

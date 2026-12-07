@@ -154,6 +154,25 @@ mul (escala de SK-42bf) y por salida s64→f32, 1 mul y f32→bf16. Pruebas: CPU
 Estimado (sin medir): 3–4 us en GDN juntas y QSA juntas, ~2 us en o_proj/out_proj,
 contra 12,7 / 11,5 / 7,7 us del perfil (SK-42bf incluido).
 
+### Suma de la atención del decode por P2P (`VLLM_Q4_AR_ATT`, 2026-12-07, escrito, sin placa)
+
+Por qué no se graba hoy un kernel propio: la suma de `o_proj`/`out_proj` (y de toda
+`RowParallelLinear`) entra por PN120 (`linear.py:1768-1777` → `ar_int8._impl`); con
+menos de 512 filas prueba PN152 (`ar_p2p`), que solo sirve fp16
+(`ar_p2p.py:112-115`): el Qwen4 es bf16 y cae a `tensor_model_parallel_all_reduce`,
+donde el custom AR de vLLM se saltea durante la captura por el parche B3
+(`custom_all_reduce.py:411-414`). Queda NCCL (~11 us por suma en el perfil).
+
+Con la llave (`--ar-att`), `ar_int8._impl` manda las sumas de menos de 64 filas bf16
+con 2 placas a `ar_q4.all_reduce_exacto` (SK-24bf, la suma bf16 exacta del MoE, ya
+probada en grafo; 6,6 us en el perfil). El P2P se arma en la primera llamada en eager
+(perfilado), compartido con el de `--ar-moe-i8` (mismo protocolo de época: las dos
+placas llaman en el mismo orden). Con 2 placas la suma es un solo redondeo de a+b
+(conmutativo): tiene que dar los mismos bits que NCCL; lo prueba `test_ar_att_q4.py`
+(sin correr). Afecta a toda RowParallel del Qwen4 con menos de 64 filas, no solo a la
+atención (también la cabeza MTP). Apagada: `ar_int8._impl` como siempre (el 27B no
+pone la variable). Estimado (sin medir): ~4,5 us × 40 sumas ≈ 0,18 ms por paso.
+
 ### Simulación de `q4-w4r` contra `q4-w4` (2026-12-06, `simular_w4a8.py`)
 
 Las dos contra `datos/t/ref_ed.npz` (bf16 editado, 16 x 4095 pos, top-20), sobre

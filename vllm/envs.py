@@ -166,6 +166,7 @@ if TYPE_CHECKING:
     VLLM_Q4_KV_INT8: bool = False
     VLLM_Q4_A8: bool = False
     VLLM_Q4_GEMV: bool = False
+    VLLM_Q4_AR_ATT: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
@@ -1451,6 +1452,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (SK-60, vllm/idiotsavant/gemv_q4.py). Con mas filas, SK-42bf + Marlin. Apagado:
     # el camino de VLLM_Q4_A8, sin cambios.
     "VLLM_Q4_GEMV": lambda: os.getenv("VLLM_Q4_GEMV", "0") == "1",
+    # Qwen4 (qwen4_exp): la suma entre las 2 placas de la atencion y de los GEMM
+    # densos del decode (bf16, menos de 64 filas) por P2P exacta (SK-24bf,
+    # vllm/idiotsavant/ar_q4.py) en vez de NCCL, tambien dentro del grafo. Apagado: el
+    # camino del fork, sin cambios.
+    "VLLM_Q4_AR_ATT": lambda: os.getenv("VLLM_Q4_AR_ATT", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),
