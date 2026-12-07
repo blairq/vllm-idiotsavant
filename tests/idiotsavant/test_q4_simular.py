@@ -723,3 +723,31 @@ def test_soltar_filas_de_un_memmap(tmp_path):
     assert float(lee[6, 3, 5]) == 7.0
     referencia.soltar_filas(lee, 0, 8)
     assert _paginas_en_cache(ruta) <= 1
+
+
+def test_cada_capa_se_libera_al_terminar_su_paso(tmp_path, monkeypatch):
+    """`enganchar` le pone a los expertos un forward que apunta al mismo modulo: sin
+    romper ese ciclo, la capa (1,6 GB de expertos en la placa) quedaba viva hasta que
+    corriera el gc, y la referencia de 16 ventanas se quedo sin placa en el lm_head.
+    Terminado cada paso, ninguna capa sigue viva."""
+    import gc
+    import weakref
+
+    gc.disable()  # el ciclo no lo puede romper el gc por su cuenta
+    try:
+        mod = referencia.Modelo(base.DATOS, None, "cpu", "fp32")
+        vivas = []
+        original = mod.capa
+
+        def capa(i):
+            c = original(i)
+            vivas.extend(weakref.ref(m) for m in c.modules())
+            return c
+
+        monkeypatch.setattr(mod, "capa", capa)
+        ids = base.ventanas(n=1, largo=12)
+        referencia.Corrida(mod, ids, tmp_path / "r", referencia.plan_base(2),
+                           micro=1).correr()
+        assert vivas and [w() for w in vivas if w() is not None] == []
+    finally:
+        gc.enable()

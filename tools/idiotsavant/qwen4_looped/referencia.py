@@ -33,6 +33,7 @@ los observadores: ver `Observador` y `FAMILIAS`.
 import argparse
 import dataclasses
 import functools
+import gc
 import hashlib
 import json
 import mmap as _mmap
@@ -709,7 +710,10 @@ class Corrida:
         soltar_leidos()
         for a in asas:
             a.remove()
+        for sub in modulo.modules():  # el forward de `enganchar`: ciclo con el modulo
+            sub.__dict__.pop("forward", None)
         modulo = None
+        gc.collect()
         if str(self.mod.dev).startswith("cuda"):
             torch.cuda.empty_cache()
         for o in self.obs:
