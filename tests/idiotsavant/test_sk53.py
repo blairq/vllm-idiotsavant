@@ -539,7 +539,7 @@ def test_sk55_tope_marca_error():
             _bit_a_bit(_np(xn), ref[1], "xn")
             _bit_a_bit(_np(ent), ref[2], "entrada")
             _bit_a_bit(_np(zi), ref[3][:, RANGO : RANGO + HC], "z de inject")
-        assert int(ctr.item()) == 3 * h8.BLOQUES_SK55
+        assert int(ctr[0].item()) == 3 * h8.BLOQUES_SK55
         print(f"sk55 caida {' '.join(defs)}: rendirse {ms[0]:.3f} ms, ya caido "
               f"{ms[1]:.3f} y {ms[2]:.3f} ms por lanzamiento")
         if defs == ("-DMETA55=1",):
@@ -589,3 +589,126 @@ def test_op_lectura_i8_en_grafo():
     _bit_a_bit(_np(ho2), _np(ho_b), "ho de 2 filas")
     _bit_a_bit(_np(ent2), _np(ent_b), "entrada de 2 filas")
     _bit_a_bit(_np(zi2), _np(z_b[:, RANGO : RANGO + HC].contiguous()), "inject de 2 filas")
+
+
+
+def _ref_emu(d, filas=1):
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    pw = _convertir(d)
+    pe = {k: v.cpu().numpy() for k, v in pw.items()}
+    pe["sg_d"] = h8.signos(HC * HS).numpy()
+    pe["sg_u"] = h8.signos(RANGO).numpy()
+    ho, _, ent, z = emu.lectura(d["h"][:filas], d["y"][:filas], d["iny"][:filas], d["w"],
+                                pe, EPS)
+    return pw, (ho, ent, z[:, RANGO : RANGO + HC])
+
+
+def test_sk55_grafos_en_streams_laterales():
+    """Como captura vLLM: por cada captura un stream nuevo, con una pasada en vivo y la
+    captura en ese stream; despues los grafos se reproducen en el stream por defecto,
+    intercalados con lecturas en vivo (otra ranura). 200 vueltas: bit a bit la
+    emulacion, error 0, cada contador usado en su valor de reposo (multiplo de 128)."""
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    d = _datos(1, 272, 5588)
+    pw, ref = _ref_emu(d)
+    t = {k: _t(v) for k, v in d.items()}
+    dev = t["h"].device
+    k, ctr, err, _ = h8._sk55_placa(dev)
+    assert k is not None
+    err.zero_()
+    up, wd = t["wu"].contiguous(), t["wd"].contiguous()
+
+    def op():
+        return torch.ops.idiotsavant.q4_hc_lectura_i8(
+            t["h"], t["y"], t["iny"], t["w"], wd, up, pw["qd"], pw["sd"], pw["qu"],
+            pw["su"], EPS)
+
+    grafos = []
+    for _ in range(2):
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            op()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s):
+                sal = op()
+        torch.cuda.synchronize()
+        grafos.append((g, sal))
+    tabla = h8._ranuras[(dev.index, ())]
+    assert len(set(tabla.values())) >= 3  # dos streams de captura y el de defecto
+    for vuelta in range(200):
+        salidas = []
+        for g, sal in grafos:
+            for x in sal:
+                x.zero_()
+            g.replay()
+            salidas.append(sal)
+        salidas.append(op())
+        torch.cuda.synchronize()
+        for sal in salidas:
+            for x, r, nombre in zip(sal, ref, ("ho", "entrada", "z de inject")):
+                _bit_a_bit(_np(x), r, f"{nombre} (vuelta {vuelta})")
+    assert int(err.item()) == 0
+    usados = sorted(set(tabla.values()))
+    valores = [int(ctr[r].item()) for r in usados]
+    print(f"\nranuras {usados}: contadores {valores}")
+    assert all(v % h8.BLOQUES_SK55 == 0 for v in valores)
+
+
+def test_sk55_dos_streams_a_la_vez():
+    """Dos lecturas lanzadas a la vez en dos streams, cada una con su ranura (contador),
+    300 vueltas: las dos salidas bit a bit su emulacion en TODAS las vueltas (con un
+    contador compartido podian mezclar tickets y dar mal sin error). El error se pone en
+    cero en cada vuelta; se cuenta en cuantas se marco (la barrera llego al tope y el
+    bloque armo los parciales solo: lento, correcto)."""
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    defs = ("-DDOS_STREAMS55=1",)  # misma cuenta; su propio juego de contadores y error
+    da, db = _datos(1, 272, 5591), _datos(1, 272, 5592)
+    pa, ra = _ref_emu(da)
+    pb, rb = _ref_emu(db)
+    ta = {k: _t(v) for k, v in da.items()}
+    tb = {k: _t(v) for k, v in db.items()}
+    dev = ta["h"].device
+    k, ctr, err, _ = h8._sk55_placa(dev, defs)
+    assert k is not None
+    sg_d, sg_u = h8.signos_placa(dev)
+
+    def salidas():
+        return [torch.empty_like(ta["h"]), torch.empty_like(ta["h"]),
+                torch.empty((1, HC, h8.COL_PASO), dtype=torch.float32, device=DEV),
+                torch.empty((1, HS), dtype=torch.bfloat16, device=DEV),
+                torch.empty((1, HC), dtype=torch.bfloat16, device=DEV)]
+
+    oa, ob = salidas(), salidas()
+
+    def lanzar(t, pw, o, r):
+        k.lanzar((h8.BLOQUES_SK55, 1),
+                 [t["h"], o[0], o[1], t["y"], t["iny"], t["w"], pw["qd"], sg_d, o[2],
+                  pw["sd"], pw["qu"], pw["su"], sg_u, o[3], o[4], ctr[r : r + 1], err, 1,
+                  260, EPS])
+
+    sa, sb = torch.cuda.Stream(), torch.cuda.Stream()
+    marcadas = 0
+    for vuelta in range(300):
+        err.zero_()
+        for o in (oa, ob):
+            o[0].zero_()
+            o[3].zero_()
+        sa.wait_stream(torch.cuda.current_stream())
+        sb.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(sa):
+            lanzar(ta, pa, oa, 0)
+        with torch.cuda.stream(sb):
+            lanzar(tb, pb, ob, 1)
+        torch.cuda.synchronize()
+        marcadas += int(err.item()) & 1
+        for o, r, nombre in ((oa, ra, "A"), (ob, rb, "B")):
+            _bit_a_bit(_np(o[0]), r[0], f"ho {nombre} (vuelta {vuelta})")
+            _bit_a_bit(_np(o[3]), r[1], f"entrada {nombre} (vuelta {vuelta})")
+            _bit_a_bit(_np(o[4]), r[2], f"z de inject {nombre} (vuelta {vuelta})")
+    print(f"\nsk55 dos streams a la vez: 300 vueltas bit a bit, error marcado en {marcadas}; "
+          f"contadores {int(ctr[0].item())} y {int(ctr[1].item())}")
+    assert int(ctr[0].item()) == int(ctr[1].item()) == 300 * h8.BLOQUES_SK55

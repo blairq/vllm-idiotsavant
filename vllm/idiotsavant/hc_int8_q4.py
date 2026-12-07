@@ -148,7 +148,14 @@ def lectura_cuda(h, y, iny, w, qd, sd, qu, su, eps):
 
 # SK-55: la misma lectura en UN lanzamiento persistente, solo para 1 fila de token.
 BLOQUES_SK55 = 128  # = NB del .cu: 104 unidades de SK-53 en la fase A, 2 de SK-54 por bloque en la B
-_sk55: dict = {}  # placa -> (kernel o None si no entra, contador u64 [1], error int32 [1])
+# placa -> (kernel o None si no entra, contadores u64 [RANURAS_SK55], error int32 [1], lugares)
+_sk55: dict = {}
+# Un contador de barrera por stream (ranura): dos lecturas que se pisen en streams distintos
+# no mezclan sus tickets. Se reservan al cargar; dentro de una captura solo se asigna una
+# ranura (el puntero queda en el grafo), sin reservar memoria.
+RANURAS_SK55 = 16
+_ranuras: dict = {}  # (placa, defs) -> {stream: ranura}
+_lleno: set = set()
 
 
 def _sk55_placa(dev: torch.device, defs=()):
@@ -178,10 +185,33 @@ def _sk55_placa(dev: torch.device, defs=()):
                 "hc_int8_q4: SK-55 no entra en la placa %s (%d lugares, ocupacion %d por SM, "
                 "error %d); la lectura de 1 fila sigue con SK-53 + SK-54", dev, lugares, n.value, r)
             k = None
-        ctr = torch.zeros(1, dtype=torch.int64, device=dev)
+        ctr = torch.zeros(RANURAS_SK55, dtype=torch.int64, device=dev)
         err = torch.zeros(1, dtype=torch.int32, device=dev)
         _sk55[clave] = (k, ctr, err, lugares)
     return _sk55[clave]
+
+
+def ranura_sk55(clave, stream: int, capturando: bool, n: int = RANURAS_SK55) -> int | None:
+    """La ranura (contador) del stream para la placa y build ``clave``; la primera vez
+    que aparece un stream le da la siguiente libre y lo avisa. None si no quedan: esa
+    lectura va por SK-53 + SK-54 (avisado una vez por clave)."""
+    from vllm.logger import init_logger
+
+    tabla = _ranuras.setdefault(clave, {})
+    if stream in tabla:
+        return tabla[stream]
+    if len(tabla) >= n:
+        if clave not in _lleno:
+            _lleno.add(clave)
+            init_logger(__name__).warning(
+                "[HC int8] placa %s: las %d ranuras de SK-55 estan usadas; las lecturas de "
+                "1 fila de streams nuevos van por SK-53 + SK-54", clave[0], n)
+        return None
+    tabla[stream] = len(tabla)
+    init_logger(__name__).info(
+        "[HC int8] placa %s: SK-55 en un stream nuevo (%#x, ranura %d, %s)", clave[0],
+        stream, tabla[stream], "capturando" if capturando else "en vivo")
+    return tabla[stream]
 
 
 def error_sk55(dev: torch.device) -> int:
@@ -200,6 +230,11 @@ def lectura_cuda1(h, y, iny, w, qd, sd, qu, su, eps, defs=()):
     assert h.shape[0] == 1, h.shape
     k, ctr, err, _ = _sk55_placa(h.device, defs)
     if k is None or _sin_sk55[0] or _vigilar(h.device, err):
+        return lectura_cuda(h, y, iny, w, qd, sd, qu, su, eps)
+    r = ranura_sk55((h.device.index, tuple(defs)),
+                    torch.cuda.current_stream(h.device).cuda_stream,
+                    torch.cuda.is_current_stream_capturing())
+    if r is None:
         return lectura_cuda(h, y, iny, w, qd, sd, qu, su, eps)
     assert h.dtype == torch.bfloat16 and h.shape[1] == HC * HS and h.is_contiguous()
     assert w.dtype == torch.bfloat16 and w.numel() == HC * HS and w.is_contiguous()
@@ -229,7 +264,7 @@ def lectura_cuda1(h, y, iny, w, qd, sd, qu, su, eps, defs=()):
     zi = h.new_empty((1, HC)) if C > RANGO else None
     k.lanzar((BLOQUES_SK55, 1),
              [h, ho, xn, y, iny, w, qd, sg_d, p, sd, qu, su, sg_u, ent,
-              zi if zi is not None else ent, ctr, err, pendiente, C, float(eps)])
+              zi if zi is not None else ent, ctr[r : r + 1], err, pendiente, C, float(eps)])
     return ho, xn, ent, zi
 
 
@@ -240,24 +275,18 @@ def lectura_cuda1(h, y, iny, w, qd, sd, qu, su, eps, defs=()):
 # vez; en los grafos ya capturados SK-55 ve el error al entrar y va por el camino sin barrera.
 VIGILAR_CADA = 64
 _sin_sk55 = [False]  # con dos microlotes en streams propios (DBO), SK-55 no se lanza
-_vig: dict = {}  # placa -> [copia fijada int32 [1], evento o None, cuenta, caido, stream]
+_vig: dict = {}  # placa -> [copia fijada int32 [1], evento o None, cuenta, caido]
 
 
 def _vigilar(dev: torch.device, err: torch.Tensor) -> bool:
-    """True si esta placa ya dejo SK-55. Controla tambien que todo lanzamiento en vivo de
-    SK-55 salga del mismo stream (uno por proceso: el contador de la barrera es de la
-    placa y dos lecturas a la vez en streams distintos lo romperian)."""
+    """True si esta placa ya dejo SK-55 (la barrera llego al tope alguna vez)."""
     if torch.cuda.is_current_stream_capturing():
         v = _vig.get(dev.index)
         return bool(v and v[3])
     v = _vig.setdefault(dev.index, [torch.zeros(1, dtype=torch.int32).pin_memory(), None,
-                                    0, False, torch.cuda.current_stream(dev).cuda_stream])
+                                    0, False])
     if v[3]:
         return True
-    actual = torch.cuda.current_stream(dev).cuda_stream
-    assert actual == v[4], (
-        f"hc_int8_q4: SK-55 lanzado desde otro stream ({actual:#x}, antes {v[4]:#x})"
-    )
     if v[1] is not None and v[1].query():
         v[1] = None
         if int(v[0][0]) & 1:

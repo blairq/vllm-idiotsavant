@@ -12,11 +12,13 @@ Que garantiza
   de entrada; el inject es None sin combine. Con 3 filas va por el camino bf16 (aca
   referencias en torch de SK-40bbf y SK-41bfm) sin tocar SK-55. La entrada int8 de 1
   fila queda cerca de la bf16 de la misma fila (error de w8fh, no de cableado).
+* Las ranuras de SK-55: un contador por stream, el mismo para el mismo stream, la
+  siguiente libre para uno nuevo (tambien capturando), None al agotarse.
 * El modelo chico (``datos/q4_chico``, HC de 128): con la llave, al_cargar corre al
   cargar y no convierte nada (la forma no es la de los kernels).
 
-    VLLM_TARGET_DEVICE=cpu python -m pytest -q --noconftest -p no:cacheprovider \
-        tests/idiotsavant/test_hc_int8_q4_cpu.py
+    VLLM_TARGET_DEVICE=cpu .venv/bin/python -m pytest -q --confcutdir=tests/idiotsavant \
+        -p no:cacheprovider tests/idiotsavant/test_hc_int8_q4_cpu.py
 """
 
 import os
@@ -230,3 +232,18 @@ def test_modelo_chico_con_la_llave(monkeypatch):
     assert len(vistos) == 1
     hcs = [m for m in fork.modules() if isinstance(m, GatedResidual)]
     assert hcs and not any(m.hc_int8 for m in hcs)
+
+
+def test_ranuras_por_stream():
+    clave = ("prueba", ())
+    h8._ranuras.pop(clave, None)
+    h8._lleno.discard(clave)
+    assert h8.ranura_sk55(clave, 0xA, False, n=3) == 0
+    assert h8.ranura_sk55(clave, 0xB, True, n=3) == 1
+    assert h8.ranura_sk55(clave, 0xA, True, n=3) == 0
+    assert h8.ranura_sk55(clave, 0xC, False, n=3) == 2
+    assert h8.ranura_sk55(clave, 0xD, False, n=3) is None
+    assert clave in h8._lleno
+    assert h8.ranura_sk55(clave, 0xE, True, n=3) is None
+    assert h8.ranura_sk55(clave, 0xB, False, n=3) == 1
+    assert h8._ranuras[clave] == {0xA: 0, 0xB: 1, 0xC: 2}
