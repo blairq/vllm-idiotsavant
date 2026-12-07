@@ -168,6 +168,7 @@ if TYPE_CHECKING:
     VLLM_Q4_PLE_CONV_SK: bool = False
     VLLM_Q4_VERIF_VOLCAR: str = ""
     VLLM_Q4_PLE_I4: bool = False
+    VLLM_Q4_QSA_PREFILL_CORTE: int = 164
     VLLM_Q4_A8: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
@@ -1462,6 +1463,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SK-90 (vllm/idiotsavant/ple_i4_q4.py), que entrega int8 y una escala por cabeza.
     # Sin conectar todavia: prendida y sin la tabla int4g32, error al armar la capa.
     "VLLM_Q4_PLE_I4": lambda: os.getenv("VLLM_Q4_PLE_I4", "0") == "1",
+    # Con VLLM_Q4_QSA_PREFILL_SK: menos filas causales (pos <= 2050) que esto en un
+    # trozo de prefill y sk58 atiende todas sin lanzar sk57. 164 sin medir.
+    "VLLM_Q4_QSA_PREFILL_CORTE": lambda: int(
+        os.getenv("VLLM_Q4_QSA_PREFILL_CORTE", "164")),
     # Qwen4 (qwen4_exp): el checkpoint rotado (residual_rotation modo entrada_q4,
     # datos/q4-w4r) con activaciones int8 rotadas en las lineales int4 y en los
     # expertos (Marlin W4A8, SK-42bf/SK-42bfr/SK-23bf; vllm/idiotsavant/a8_q4.py).

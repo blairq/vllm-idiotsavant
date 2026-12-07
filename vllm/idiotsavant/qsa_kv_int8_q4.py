@@ -298,11 +298,33 @@ def usa_prefill(t: int, esp: dict) -> bool:
     return t > tokens_partidos(esp["sms"])
 
 
-def atender_prefill(t, kv_cache, idx, t2r, bt, pos, out, esp, mbs, lista=True):
+def causales_al_menos(t: int, max_seq_len: int) -> int:
+    """Cota de abajo de las filas con pos <= CAUSAL_MAX en un trozo de ``t`` tokens
+    cuyas secuencias terminan a lo sumo en ``max_seq_len`` (exacta con un pedido: el
+    trozo son las posiciones max_seq_len - t .. max_seq_len - 1)."""
+    return max(0, min(t, CAUSAL_MAX + 1 - (max_seq_len - t)))
+
+
+def corte_causales() -> int:
+    """VLLM_Q4_QSA_PREFILL_CORTE: con menos filas causales que esto (y lista), sk58
+    atiende todas y sk57 no se lanza. 164 = una ola de sk58 (82 SMs x 2 bloques),
+    *sin medir*: el tramo mixto de sk45_tiempo.py lo mide."""
+    import vllm.envs as envs
+
+    return envs.VLLM_Q4_QSA_PREFILL_CORTE
+
+
+def atender_prefill(t, kv_cache, idx, t2r, bt, pos, out, esp, mbs, lista=True,
+                    causales: int | None = None, corte: int | None = None):
     """sk57 en las filas con pos <= CAUSAL_MAX y, con ``lista``, sk58 en las otras.
 
     ``lista=False`` solo si ninguna fila pasa CAUSAL_MAX (``max_seq_len`` <= NIDX): el
-    indexador no eligio nada e ``idx`` no se lee. Mismos bits que ``atender``.
+    indexador no eligio nada e ``idx`` no se lee. Con ``lista`` y ``causales`` (cota de
+    abajo, ``causales_al_menos``) menor que ``corte`` (``corte_causales``), sk58
+    atiende todas las filas con su lista (``causal_max`` = -1; la del indexador en una
+    fila causal es 0..pos) y las de pos < 0 quedan en cero como con sk57: en el trozo
+    elegido medido (3 causales) sk57 sumaba 160 us en serie. Mismos bits que
+    ``atender`` en los dos caminos.
     """
     if t == 0:
         return
@@ -319,6 +341,18 @@ def atender_prefill(t, kv_cache, idx, t2r, bt, pos, out, esp, mbs, lista=True):
         raise ValueError("salida bf16 [T, 8, 256] contigua")
     bs, blk, nb = bloque(kv_cache)
     comunes = [bs, mbs, blk, bt.shape[1], bt.shape[0], nb]
+    corte = corte_causales() if corte is None else corte
+    solo58 = lista and causales is not None and causales < corte
+    if solo58:
+        if bs > BS_MAX_PREFILL or nb >= NB_MAX_PREFILL:
+            raise RuntimeError(f"sk58: BS {bs} o {nb} bloques fuera de su tabla")
+        _kernel("prefill").lanzar(
+            (t, 1),
+            [esp["q8"], esp["mqb"], kv_cache, idx, t2r, bt, pos, out, *comunes, -1],
+            shared=SHARED_PREFILL)
+        o = out[:t]
+        o.masked_fill_((pos[:t] < 0).view(-1, 1, 1), 0)
+        return
     _kernel("causal").lanzar(
         (-(-t // NTB_CAUSAL), 1),
         [esp["q8"], esp["mqb"], kv_cache, pos, t2r, bt, out, t, *comunes],

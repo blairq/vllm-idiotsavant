@@ -135,7 +135,9 @@ def test_prefill_por_sk57_y_sk58(monkeypatch, max_seq_len, lista):
     t = q4.tokens_partidos(SMS) + 1
     atencion, sel, posiciones = _correr(monkeypatch, llave=True, t=t,
                                         max_seq_len=max_seq_len)
-    assert atencion[0] == "prefill" and atencion[2] == {"lista": lista}
+    assert atencion[0] == "prefill"
+    assert atencion[2] == {"lista": lista,
+                           "causales": q4.causales_al_menos(t, max_seq_len)}
     assert sel == [lista]
     assert atencion[1][0] == t and torch.equal(atencion[1][5], posiciones)
 
@@ -145,7 +147,7 @@ def test_el_mtp_siempre_elige(monkeypatch):
     capa = "mtp.layers.40.self_attn.attn"
     atencion, sel, _ = _correr(monkeypatch, llave=True, t=t, max_seq_len=100,
                                capa=capa)
-    assert atencion[0] == "prefill" and atencion[2] == {"lista": True}
+    assert atencion[0] == "prefill" and atencion[2]["lista"] is True
     assert sel == [True]
     atencion, _, _ = _correr(monkeypatch, llave=True, t=t, max_seq_len=100, capa=capa,
                              skip_topk=True)
@@ -168,6 +170,9 @@ def test_atender_prefill_rechaza_entradas(monkeypatch):
     assert lanzados == [("causal", (13, 1), q4.SHARED_CAUSAL),
                         ("prefill", (t, 1), q4.SHARED_PREFILL)]
     lanzados.clear()
+    q4.atender_prefill(t, None, idx, t2r, bt, pos, out, esp, 3, causales=t, corte=t)
+    assert [x[0] for x in lanzados] == ["causal", "prefill"]
+    lanzados.clear()
     q4.atender_prefill(t, None, idx[:, :5], t2r, bt, pos, out, esp, 3, lista=False)
     assert [x[0] for x in lanzados] == ["causal"]
     for malo in (dict(pos=pos.int()), dict(idx=idx[:, :5]),
@@ -179,6 +184,45 @@ def test_atender_prefill_rechaza_entradas(monkeypatch):
     monkeypatch.setattr(q4, "bloque", lambda kv: (8192, 1 << 20, 5))
     with pytest.raises(RuntimeError, match="sk58"):
         q4.atender_prefill(t, None, idx, t2r, bt, pos, out, esp, 3)
+
+
+def test_corte_por_filas_causales(monkeypatch):
+    """Con menos filas causales que el corte, sk58 sola con causal_max = -1, y las
+    filas de pos < 0 quedan en cero (como las deja sk57); con lista=False, sk57."""
+    lanzados = []
+    monkeypatch.setattr(q4, "_kernel", lambda n: types.SimpleNamespace(
+        lanzar=lambda grid, args, shared: lanzados.append((n, grid, args[-1]))))
+    monkeypatch.setattr(q4, "bloque", lambda kv: (2096, 52323648, 5))
+    monkeypatch.delenv("VLLM_Q4_QSA_PREFILL_CORTE", raising=False)
+    t = 50
+    idx = torch.zeros(t, q4.NIDX, dtype=torch.int32)
+    t2r = torch.zeros(t, dtype=torch.int32)
+    bt = torch.zeros(1, 8, dtype=torch.int32)
+    pos = torch.arange(t, dtype=torch.int64) + 3000
+    pos[-4:] = -1
+    out = torch.ones(t, 8, 256, dtype=torch.bfloat16)
+    esp = {"q8": None, "mqb": None}
+    assert q4.corte_causales() == 164
+    q4.atender_prefill(t, None, idx, t2r, bt, pos, out, esp, 3, causales=3)
+    assert lanzados == [("prefill", (t, 1), -1)]
+    assert not out[-4:].any() and out[:-4].eq(1).all()
+    lanzados.clear()
+    monkeypatch.setenv("VLLM_Q4_QSA_PREFILL_CORTE", "2")
+    q4.atender_prefill(t, None, idx, t2r, bt, pos, out, esp, 3, causales=3)
+    assert [x[0] for x in lanzados] == ["causal", "prefill"]
+    lanzados.clear()
+    q4.atender_prefill(t, None, idx, t2r, bt, pos, out, esp, 3, lista=False,
+                       causales=0, corte=164)
+    assert [x[0] for x in lanzados] == ["causal"]
+
+
+@pytest.mark.parametrize("t, max_seq_len, esperado", [
+    (2048, 2048, 2048), (2048, 4096, 3), (2048, 3072, 1027), (2048, 8192, 0),
+    (100, 2051, 100), (100, 2100, 51)])
+def test_causales_al_menos(t, max_seq_len, esperado):
+    assert q4.causales_al_menos(t, max_seq_len) == esperado
+    pos = torch.arange(max_seq_len - t, max_seq_len)
+    assert esperado == int((pos <= q4.CAUSAL_MAX).sum())
 
 
 # --- la fila del panel ----------------------------------------------------------------

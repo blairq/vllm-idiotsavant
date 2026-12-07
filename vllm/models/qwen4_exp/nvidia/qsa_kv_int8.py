@@ -184,6 +184,8 @@ class Qwen4QSAKVInt8(Qwen4ExpQSAAttention):
                 esp,
                 mbs,
                 lista=lista,
+                causales=_q4.causales_al_menos(num_tokens,
+                                               main_metadata.max_seq_len),
             )
         else:
             _q4.atender(

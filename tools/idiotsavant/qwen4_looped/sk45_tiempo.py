@@ -292,7 +292,9 @@ def main() -> None:
         t2r_p = torch.from_numpy(t2r_pn).to(dev)
         ent_p = [bs, R.magia_bs(bs), blk45, npag_p, 1, npag_p]
         listas = {}
-        for nombre_l, desde in (("causal", 0), ("elegida", tp_)):
+        # mixta: pos 1024..3071, la mitad de las filas causales (el corte de sk57 en
+        # atender_prefill, VLLM_Q4_QSA_PREFILL_CORTE, se mide con este tramo).
+        for nombre_l, desde in (("causal", 0), ("elegida", tp_), ("mixta", tp_ // 2)):
             posn = np.arange(desde, desde + tp_, dtype=np.int64)
             idxn = np.full((tp_, R.NIDX), -1, np.int32)
             for t, pp in enumerate(posn):
@@ -329,9 +331,10 @@ def main() -> None:
             return f
 
         medidas_p = [("sk46", "causal"), ("sk57", "causal"), ("sk46", "elegida"),
-                     ("sk57+sk58", "elegida"), ("sk58", "elegida")]
+                     ("sk57+sk58", "elegida"), ("sk58", "elegida"), ("sk46", "mixta"),
+                     ("sk57+sk58", "mixta"), ("sk58", "mixta")]
         muestra = np.r_[0:4, 1000, 2045:2048, 2048:2051, 2600]
-        for lista in ("causal", "elegida"):
+        for lista in ("causal", "elegida", "mixta"):
             posn, idxn = listas[lista][:2]
             lp("sk46", lista)(0)
             torch.cuda.synchronize()
