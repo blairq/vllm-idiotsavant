@@ -2,7 +2,7 @@
 
 Con el servidor arriba, lee su registro y comprueba, EN LOS DOS RANGOS de TP:
 
-* que el modelo servido es el checkpoint rotado (``datos/q4-w4r``, u otro con
+* que el modelo servido es el checkpoint rotado (``datos/q4-w4r368``, u otro con
   ``--modelo``; el que nombra la linea de argumentos de vLLM) y que su
   ``residual_rotation`` se valido (linea
   ``[Q4 A8] rango R: checkpoint entrada_q4 ...`` de vllm/idiotsavant/a8_q4.py);
@@ -23,7 +23,7 @@ import pathlib
 import re
 
 TP = 2
-MODELO = "q4-w4r"
+MODELO = "q4-w4r368"
 FAMILIAS = (
     "in_proj_qkvz",
     "in_proj_ba",
@@ -81,7 +81,7 @@ def leer(texto: str, modelo: str = MODELO) -> dict:
 
 def revisar(texto: str, cfg: dict, modelo: str = MODELO) -> tuple[bool, str]:
     """(ok, fila del panel) para el registro del servidor y el config del checkpoint
-    ``modelo`` (nombre de su carpeta; por defecto q4-w4r)."""
+    ``modelo`` (nombre de su carpeta; por defecto q4-w4r368)."""
     esp = esperado(cfg)
     d = leer(texto, modelo)
     todos = set(range(TP))
@@ -110,7 +110,7 @@ def revisar(texto: str, cfg: dict, modelo: str = MODELO) -> tuple[bool, str]:
 def revisar_a8(log: pathlib.Path, panel, datos: pathlib.Path, modo: str,
                modelo: pathlib.Path | None = None) -> None:
     """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL.
-    ``modelo``: la carpeta de --modelo (None: datos/q4-w4r)."""
+    ``modelo``: la carpeta de --modelo (None: datos/q4-w4r368)."""
     ruta = modelo or datos / MODELO
     cfg = json.loads((ruta / "config.json").read_text())
     ok, fila = revisar(log.read_text(errors="replace"), cfg, ruta.name)
