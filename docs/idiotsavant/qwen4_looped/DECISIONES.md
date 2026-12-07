@@ -47,7 +47,7 @@ AVISO (w8fh), checkpoint ok, KV ok, PLE AVISO (fp8), llaves ok.
 | 2 | lm_head nunca int4 por redondeo. Hoy bf16 (`--lm-head-bf16`, clase `ParallelLMHeadQ4Bf16`) | 07-12 | dueño + medido | ESTADO "Cabeza de salida con rotación y Hessiana": int4rg cuesta +0,003 a +0,006 de KL, int8r/int8rg/int8g ≤ 0,00016 del bf16 | servido | `receta`: lm_head (MAL con PN139); fila `lm_head` de pruebas_q4 sin la llave; `test_decisiones_q4.py` (la clase escapa de PN77/PN139) |
 | 3 | lm_head en `int8rg` (W·R, GPTQ int8 por fila, entrada rotada int8 por token, SK-56) cuando se mida | 07-12 | medido (CPU) | misma sección de ESTADO; kernel en `claude/qwen4-hc-fusion` 05314b2852 (`--lm-head-int8`) | decidido, en desarrollo | sin guarda en este árbol (la llave no está acá); al aprobarla, `lm_head: int8rg` en el bloque |
 | 4 | Embedding (entrada) en bf16, a lo sumo rotado | 07-12 | dueño | memoria del dueño; no hay medición que pida otra cosa | servido | sin guarda (la receta no mira el embedding) |
-| 5 | HC `w8a8h16`: pesos int8 por fila, entrada int8 con una escala por flujo, Hadamard con signos en down y up, activación intermedia en int16. `w8fh` (entrada fp16) fue un error | 07-12 | dueño + medido | `datos/t/estudio_hc_int8/lecturas.tsv` (familia `w8a8*`; c00_attn err_z w8fh 2,02e-3, w8a8 6,99e-3, w8a8h16 2,28e-3); kernel SK-80 en `claude/qwen4-hc-a8` 25a5f418b5 (`--hc-a8`), sin medir | decidido, en desarrollo; se sirve `w8fh` | `receta`: HC, AVISO hasta que el registro diga `1 fila por SK-80 (… w8a8h16)` |
+| 5 | HC `w8a8h16`: pesos int8 por fila, entrada int8 con una escala por flujo, Hadamard con signos en down y up, activación intermedia en int16. `w8fh` (entrada fp16) fue un error | 07-12 | dueño + medido | `datos/t/estudio_hc_int8/lecturas.tsv` (familia `w8a8*`; c00_attn err_z w8fh 2,02e-3, w8a8 6,99e-3, w8a8h16 2,28e-3); kernel SK-80 en `claude/qwen4-hc-a8` 25a5f418b5 (`--hc-a8`): medido aislado, pierde (1 fila 15,80 µs tibio contra SK-55 12,53), en reescritura; la receta sigue decidida | decidido, en desarrollo; se sirve `w8fh` | `receta`: HC, AVISO hasta que el registro diga `1 fila por SK-80 (… w8a8h16)` |
 | 6 | KV de la QSA en int8 (516 B por token) | 07-12 | medido | ESTADO "Configuración candidata del 07-12" (KL 0,0271 / 0,0329 / 0,0334) | servido | `receta`: KV; `revisar_kv_int8` de pruebas_q4 |
 | 7 | Tabla PLE en int8 por fila (una escala por fila, `int8f`: RTN desde la FP8; kernels enteros puros) | 07-12 | dueño + medido | `estudio_ple.json` (int8 desde la FP8 suma 0,0008 al error relativo); simulación pareada contra el brazo FP8 (ESTADO «Tabla PLE: pareado de las variantes», 07-12): respuesta −0,0006 ± 0,0011 (10/16 ventanas), todo el texto −0,0031 ± 0,0040; vara `ruido2` −0,0004 ± 0,0009 | decidido, en desarrollo; se sirve FP8 | `receta`: PLE, AVISO mientras el checkpoint traiga `F8_E4M3` |
 | 8 | Tabla PLE sin rotar y sin GPTQ: `int8fr` (rotada), `int8fh` (GPTQ con H por cabeza) e `int8fn` (norma restituida) no se separan de `int8f` más allá del ruido | 07-12 | medido | `estudio_ple.json` (int8_fila 0,006465 contra rotada 0,006464); pareado directo contra `int8f`, respuesta: `int8fh` −0,0010 ± 0,0008 (10/16), `int8fn` −0,0003 ± 0,0008 (9/16) | decidido | sin guarda |
@@ -70,7 +70,7 @@ AVISO (w8fh), checkpoint ok, KV ok, PLE AVISO (fp8), llaves ok.
 | 25 | Con una llave prendida, si su kernel no se puede usar es error al cargar: nunca repliegue silencioso a otra receta | 07-12 | dueño | mensaje del dueño 07-12. Hoy no se cumple en todas: p. ej. `hc_int8_q4.py` con `VLLM_Q4_HC_A8=1` y sin SK-80 avisa y sigue por SK-55 (rama hc-a8) | decidido, sin aplicar | `receta` lo ve en la HC (AVISO/MAL); el resto sin guarda |
 | 26 | `--a8` se queda: bajó el decode de 173,0 a 157,2 tok/s y subió el prefill de 10k de 7.075 a 8.614 tok/s | 06-12 | medido | `pruebas.tsv` 06-12 21:00 contra 21:02, commit ec4c8a42c0 (dato de la auditoría del 07-12, no lo releí) | servido | sin guarda |
 | 27 | Un kernel está **hecho** cuando su nombre aparece en `kernels.tsv` de un perfil de la candidata con árbol limpio; cada cambio de la candidata pide un perfil nuevo. Hoy no hay perfil de la candidata: ningún kernel está hecho por esta regla | 07-12 | dueño | auditoría del 07-12 | decidido | columna `perfil` del embudo (a mano) |
-| 28 | Todo kernel del paso de decode se diseña para T de 1 a 16 filas: la verificación de DFlash2 usa T ≈ 8 y con DFlash2 el objetivo nunca corre 1 fila. Uno solo de T=1 (o T ≤ 2) queda «en evaluación» con «no aplica con DFlash2»: hoy SK-55, SK-80, SK-60, SK-70 (extensiones: SK-81 escrito en la rama hc-a8; SK-60 y SK-70 pedidas a sus dueños). Los tok/s importan menos que el soporte de los kernels | 07-12 | dueño | mensaje del dueño 07-12 («el DFlash2 que tenemos ahora es malísimo, hay que entrenarlo») | decidido | `test_decisiones_q4.py`: `FORMA-Q4` contra el modo dflash; excepción `no_aplica_dflash` |
+| 28 | Todo kernel del paso de decode se diseña para DFlash2: **etapa 1**, lista lineal de 1 a 8 filas con rechazos; **etapa 2**, árbol (un padre por fila). Las piezas con estado (GDN, QSA, PLE) traen desde la etapa 1 la interfaz de padres prevista; las sin estado (HC, lineales, expertos, router, cabeza) no cambian con el árbol. Uno solo de T=1 (o T ≤ 2) queda «en evaluación» con «no aplica con DFlash2»: hoy SK-55, SK-80, SK-60, SK-70 (SK-81 escrito en la rama hc-a8; SK-60 y SK-70 pedidas a sus dueños). Los tok/s importan menos que el soporte de los kernels | 07-12 | dueño | mensajes del dueño 07-12 («el DFlash2 que tenemos ahora es malísimo, hay que entrenarlo»; «hacelo compatible varias filas, hasta 8, y luego en tree también») | decidido | `test_decisiones_q4.py`: `FORMA-Q4` y columna `filas` contra el modo dflash (lista 1–8); excepción `no_aplica_dflash`; el árbol, sin guarda hasta la etapa 2 |
 | 29 | `datos/q4-dflash2` se reentrena contra el checkpoint y la receta definitivos (cambian el lm_head compartido y los taps), con captura contra el modelo servido (la herramienta no existe); nada a Hugging Face sin confirmar | 07-12 | dueño | mensaje del dueño 07-12 | pendiente | sin guarda |
 | 30 | Falta una prueba de exactitud de la verificación: logits por token de K filas contra K pasos de 1 fila | 07-12 | dueño | mensaje del dueño 07-12 | pendiente (prueba sin escribir) | sin guarda |
 
@@ -82,7 +82,7 @@ la candidata). Una etapa sin evidencia a mano se escribe con `?`.
 
 ### En evaluación (no entran en la candidata hasta medirse)
 
-| llave | qué | rama | etapa | filas | qué falta |
+| llave | qué | rama | etapa | filas (lista; árbol) | qué falta |
 | --- | --- | --- | --- | --- | --- |
 | `--lm-head-int8` | lm_head int8rg por SK-56 | `claude/qwen4-hc-fusion` | cpu; placa ? | ? | KL y tiempo servidos |
 | `--qsa-prefill-sk` | QSA del prefill por SK-57/58 | `claude/qwen4-qsa-prefill` | cpu; placa ? | * (prefill) | corrida servida |
@@ -91,7 +91,7 @@ la candidata). Una etapa sin evidencia a mano se escribe con `?`.
 | `--gdn-sin-ceros` | GDN de decode sin rellenos | `claude/qwen4-micro` | cpu; placa ? | ? | corrida servida |
 | `--gdn-sk70` | GDN de decode en un kernel (SK-70) | `claude/qwen4-micro` | cpu; placa ? | 1: no aplica con DFlash2 | corrida servida |
 | `--ple-proy-int8` | `key_proj` y `value_proj` de la PLE juntas en int8 | `claude/qwen4-cublas` | cpu | ? | corrida servida |
-| `--hc-a8` | HC con entrada int8 (SK-80, receta `w8a8h16`) | `claude/qwen4-hc-a8` 25a5f418b5 | escrito; cpu ? | 1 (SK-80); 1-16 con SK-81: no aplica con DFlash2 hasta unir SK-81 | pruebas en la placa, corrida |
+| `--hc-a8` | HC con entrada int8 (SK-80, receta `w8a8h16`) | `claude/qwen4-hc-a8` 6e48f0ac1d | aislado: pierde, en reescritura | 1 (SK-80); 2–16 con SK-81 | pruebas en la placa, corrida |
 
 Cuando una se aprueba: se suma a `llaves` del bloque `candidata` y a
 `llaves_q4.CANDIDATA`, se saca de esta tabla y, si cambia una pieza que mira la receta,
@@ -100,7 +100,9 @@ se actualiza `receta_q4.PENDIENTES`. Todo en un commit.
 ## Embudo de kernels
 
 Un renglón por kernel propio del Qwen4 y por extensión. Columnas: `donde` (principal o
-la rama), `filas` (filas de token admitidas: `1`, `a-b`, `*`, `?`), y por etapa `si`, `no` o `?` (sin evidencia a mano): `escrito`, `placa`
+la rama), `filas` (filas de token admitidas, «lista/árbol»: la lista lineal `1`, `a-b`,
+`*` o `?`, y el árbol `si`, `no`, `?` o `-` si la pieza no guarda estado y el árbol no
+la cambia), y por etapa `si`, `no` o `?` (sin evidencia a mano): `escrito`, `placa`
 (probado en la placa), `aislado` (medido aislado), `enchufado` (hay una llamada en
 `vllm/`), `modelo` (medido en el modelo: velocidad y KL), `candidata` (corre con
 `--candidata`), `perfil` (aparece en `kernels.tsv` de un perfil de la candidata con
@@ -112,45 +114,45 @@ verificado acá: los archivos, las llamadas en `vllm/` y los contratos `// PTX-F
 tiene renglón; si un renglón de la principal no tiene `.cu`; si `enchufado` no coincide
 con que haya una llamada en `vllm/`; si uno enchufado no tiene `// PTX-FP`; o si uno con
 `candidata si` no declara `FORMA-Q4` compatible con la candidata **y** con el modo
-dflash (filas 1 a 16; fila 28). Las excepciones que
+dflash (lista de 1 a 8 filas; fila 28). Las excepciones que
 hoy fallarían van en el bloque `excepciones`, con fecha y qué las cierra.
 
 ```embudo
-sk23bf | principal | * | si | si | ? | si | si | si | no | aplicado (A8 del MoE), 06-12
-sk24bf | principal | * | si | si | ? | si | si | si | no | aplicado (--ar-moe-i8), 07-12
-sk40bbf | principal | * | si | si | si | si | si | si | no | aplicado (HC; en la candidata solo en prefill), 07-12
-sk42bf | principal | * | si | si | ? | si | si | si | no | aplicado (A8 de las lineales), 06-12
-sk42bfr | principal | * | si | si | ? | si | si | si | no | aplicado (A8 de la entrada del MoE), 06-12
-sk43bf | principal | * | si | si | ? | si | si | si | no | aplicado (router), 06-12
-sk46 | principal | * | si | si | ? | si | si | si | no | aplicado (QSA decode KV int8), 07-12
-sk47 | principal | * | si | si | ? | si | si | si | no | aplicado (escritura KV int8), 07-12
-sk51 | principal | * | si | si | ? | si | si | si | no | aplicado (busqueda PLE), 07-12
-sk55 | principal | 1 | si | si | ? | si | si | si | no | aplicado en la candidata de hoy; en evaluacion: no aplica con DFlash2 (solo 1 fila; lo extiende SK-81), 07-12
-sk41bfm | principal | 2-4 | si | ? | ? | si | no | no | no | en evaluacion: solo 2-4 filas, nunca se lanza con 1; decidir si se archiva, 07-12
-sk53 | principal | 1 | si | ? | ? | si | no | no | no | respaldo de sk55 (nunca se lanza si sk55 entra), 07-12
-sk54 | principal | 1 | si | ? | ? | si | no | no | no | respaldo de sk55 (nunca se lanza si sk55 entra), 07-12
-sk52bf | principal | ? | si | ? | ? | si | no | no | no | apagado sin llave (VLLM_Q4_HC_FUSION); propuesto archivar, 07-12
-sk23m | principal | ? | si | ? | ? | no | no | no | no | reemplazado por sk23bf (fp16 -> bf16), 07-12
-sk40 | principal | ? | si | ? | ? | no | no | no | no | reemplazado por sk40bbf, 07-12
-sk40b | principal | ? | si | ? | ? | no | no | no | no | reemplazado por sk40bbf, 07-12
-sk41 | principal | ? | si | ? | ? | no | no | no | no | reemplazado por sk41bfm, 07-12
-sk41bf | principal | ? | si | ? | ? | no | no | no | no | reemplazado por sk41bfm, 07-12
-sk41i | principal | ? | si | ? | ? | no | no | no | no | reemplazado (la HC int8 va por sk53/54/55), 07-12
-sk42 | principal | ? | si | ? | ? | no | no | no | no | reemplazado por sk42bf, 07-12
-sk43 | principal | ? | si | ? | ? | no | no | no | no | reemplazado por sk43bf, 07-12
-sk44 | principal | ? | si | ? | ? | no | no | no | no | reemplazado por sk46/sk47, 07-12
-sk45 | principal | ? | si | ? | ? | no | no | no | no | reemplazado por sk46 (su emulacion es la especificacion de sk46), 07-12
-sk50 | principal | ? | si | si | ? | no | no | no | no | descartado: TP=1, arbol especulativo y estado fp16; lo rehace SK-70, 07-12
-sk50b | principal | ? | si | si | ? | no | no | no | no | descartado: como sk50; lo rehace SK-70, 07-12
-sk56 | claude/qwen4-hc-fusion | ? | si | ? | ? | si | no | no | no | en evaluacion (--lm-head-int8), 07-12
-sk57 | claude/qwen4-qsa-prefill | * | si | ? | ? | si | no | no | no | en evaluacion (--qsa-prefill-sk), 07-12
-sk58 | claude/qwen4-qsa-prefill | * | si | ? | ? | si | no | no | no | en evaluacion (--qsa-prefill-sk), 07-12
-sk60 | claude/qwen4-w4 | 1-2 | si | ? | ? | si | no | no | no | en evaluacion (--gemv): no aplica con DFlash2 (T <= 2; extension pedida a su dueno), 07-12
-sk70 | claude/qwen4-micro | 1 | si | ? | ? | si | no | no | no | en evaluacion (--gdn-sk70): no aplica con DFlash2 (solo 1 fila; extension pedida a su dueno), 07-12
-sk80 | claude/qwen4-hc-a8 | 1 | si | ? | ? | si | no | no | no | en evaluacion (--hc-a8, receta w8a8h16): no aplica con DFlash2 (solo 1 fila; SK-81 en la rama), 07-12
-sk81 | claude/qwen4-hc-a8 | 1-16 | si | ? | ? | si | no | no | no | en evaluacion: HC a8 con varias filas (5a688b340d), 07-12
-marlin_s16 | principal | * | si | si | ? | no | no | no | no | extension PN130: se creia aplicada y no corre en el Qwen4 (a8_q4.gemm_int8 llama a ops.marlin_gemm directo), 07-12
-marlin_q4 | principal | ? | si | ? | ? | no | no | no | no | extension Marlin propia, sin llamada en vllm/; propuesto archivar, 07-12
+sk23bf | principal | */- | si | si | ? | si | si | si | no | aplicado (A8 del MoE), 06-12
+sk24bf | principal | */- | si | si | ? | si | si | si | no | aplicado (--ar-moe-i8), 07-12
+sk40bbf | principal | */- | si | si | si | si | si | si | no | aplicado (HC; en la candidata solo en prefill), 07-12
+sk42bf | principal | */- | si | si | ? | si | si | si | no | aplicado (A8 de las lineales), 06-12
+sk42bfr | principal | */- | si | si | ? | si | si | si | no | aplicado (A8 de la entrada del MoE), 06-12
+sk43bf | principal | */- | si | si | ? | si | si | si | no | aplicado (router), 06-12
+sk46 | principal | */? | si | si | ? | si | si | si | no | aplicado (QSA decode KV int8), 07-12
+sk47 | principal | */? | si | si | ? | si | si | si | no | aplicado (escritura KV int8), 07-12
+sk51 | principal | */? | si | si | ? | si | si | si | no | aplicado (busqueda PLE), 07-12
+sk55 | principal | 1/- | si | si | ? | si | si | si | no | aplicado en la candidata de hoy; en evaluacion: no aplica con DFlash2 (solo 1 fila; lo extiende SK-81), 07-12
+sk41bfm | principal | 2-4/- | si | ? | ? | si | no | no | no | en evaluacion: solo 2-4 filas, nunca se lanza con 1; decidir si se archiva, 07-12
+sk53 | principal | 1/- | si | ? | ? | si | no | no | no | respaldo de sk55 (nunca se lanza si sk55 entra), 07-12
+sk54 | principal | 1/- | si | ? | ? | si | no | no | no | respaldo de sk55 (nunca se lanza si sk55 entra), 07-12
+sk52bf | principal | ?/- | si | ? | ? | si | no | no | no | apagado sin llave (VLLM_Q4_HC_FUSION); propuesto archivar, 07-12
+sk23m | principal | ?/- | si | ? | ? | no | no | no | no | reemplazado por sk23bf (fp16 -> bf16), 07-12
+sk40 | principal | ?/- | si | ? | ? | no | no | no | no | reemplazado por sk40bbf, 07-12
+sk40b | principal | ?/- | si | ? | ? | no | no | no | no | reemplazado por sk40bbf, 07-12
+sk41 | principal | ?/- | si | ? | ? | no | no | no | no | reemplazado por sk41bfm, 07-12
+sk41bf | principal | ?/- | si | ? | ? | no | no | no | no | reemplazado por sk41bfm, 07-12
+sk41i | principal | ?/- | si | ? | ? | no | no | no | no | reemplazado (la HC int8 va por sk53/54/55), 07-12
+sk42 | principal | ?/- | si | ? | ? | no | no | no | no | reemplazado por sk42bf, 07-12
+sk43 | principal | ?/- | si | ? | ? | no | no | no | no | reemplazado por sk43bf, 07-12
+sk44 | principal | ?/? | si | ? | ? | no | no | no | no | reemplazado por sk46/sk47, 07-12
+sk45 | principal | ?/? | si | ? | ? | no | no | no | no | reemplazado por sk46 (su emulacion es la especificacion de sk46), 07-12
+sk50 | principal | ?/? | si | si | ? | no | no | no | no | descartado: TP=1, arbol especulativo y estado fp16; lo rehace SK-70, 07-12
+sk50b | principal | ?/? | si | si | ? | no | no | no | no | descartado: como sk50; lo rehace SK-70, 07-12
+sk56 | claude/qwen4-hc-fusion | ?/- | si | ? | ? | si | no | no | no | en evaluacion (--lm-head-int8), 07-12
+sk57 | claude/qwen4-qsa-prefill | */? | si | ? | ? | si | no | no | no | en evaluacion (--qsa-prefill-sk), 07-12
+sk58 | claude/qwen4-qsa-prefill | */? | si | ? | ? | si | no | no | no | en evaluacion (--qsa-prefill-sk), 07-12
+sk60 | claude/qwen4-w4 | 1-2/- | si | ? | ? | si | no | no | no | en evaluacion (--gemv): no aplica con DFlash2 (T <= 2; extension pedida a su dueno), 07-12
+sk70 | claude/qwen4-micro | 1/? | si | ? | ? | si | no | no | no | en evaluacion (--gdn-sk70): no aplica con DFlash2 (solo 1 fila; extension pedida a su dueno), 07-12
+sk80 | claude/qwen4-hc-a8 | 1/- | si | si | si | si | no | no | no | en evaluacion (--hc-a8): aislado pierde, en reescritura (1 fila 15,80 us tibio contra SK-55 12,53); no aplica con DFlash2; la receta w8a8h16 sigue decidida, 07-12
+sk81 | claude/qwen4-hc-a8 | 2-16/- | si | si | si | si | no | no | no | en evaluacion: aislado pierde, en reescritura (2/4/8/16 filas 21,83/26,73/39,48/60,90 us contra SK-40bbf+cuBLAS 20,44/21,91/23,42/24,16), 07-12
+marlin_s16 | principal | */? | si | si | ? | no | no | no | no | extension PN130: se creia aplicada y no corre en el Qwen4 (a8_q4.gemm_int8 llama a ops.marlin_gemm directo), 07-12
+marlin_q4 | principal | ?/? | si | ? | ? | no | no | no | no | extension Marlin propia, sin llamada en vllm/; propuesto archivar, 07-12
 ```
 
 Kernels del 27B (no se tocan; quedan fuera del embudo) y de laboratorio:
@@ -172,7 +174,7 @@ en una línea:
 de lo que lee: `bf16`, `int8`, `ids`) y `estado` (dtype de lo que guarda entre pasos:
 KV, estado del GDN; `-` si nada). La prueba la compara con `tp` y `activaciones` de la
 candidata (1 fila en el decode de hoy) y con el modo dflash (`filas` tiene que cubrir de
-1 a 16). Se aplicó a los 10 que corren hoy (valores leídos de sus cabeceras, no
+1 a 8; el árbol se exige en la etapa 2). Se aplicó a los 10 que corren hoy (valores leídos de sus cabeceras, no
 medidos); los de las ramas la agregan sus dueños al unir.
 
 ### Excepciones conocidas
@@ -186,7 +188,7 @@ llave_sin_entrada VLLM_Q4_HC_FUSION | 2026-12-07 | archivar sk52bf con VLLM_Q4_H
 sin_ptx_fp sk53 | 2026-12-07 | el contrato esta en claude/qwen4-hc-a8 (25a5f418b5): se cierra al unirla
 sin_ptx_fp sk54 | 2026-12-07 | el contrato esta en claude/qwen4-hc-a8 (25a5f418b5): se cierra al unirla
 sin_ptx_fp sk55 | 2026-12-07 | el contrato esta en claude/qwen4-hc-a8 (25a5f418b5): se cierra al unirla
-no_aplica_dflash sk55 | 2026-12-07 | SK-81 (claude/qwen4-hc-a8 5a688b340d): HC de 1 a 16 filas
+no_aplica_dflash sk55 | 2026-12-07 | SK-81 (claude/qwen4-hc-a8 5a688b340d): HC de 1 a 8 filas o mas
 ```
 
 ## Para archivar o borrar (propuesto; lo aprueba el dueño, no se borró nada)

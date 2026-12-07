@@ -233,7 +233,9 @@ def _embudo() -> dict[str, dict]:
         partes = [x.strip() for x in linea.split("|")]
         assert len(partes) == 4 + len(ETAPAS), linea
         nombre, donde, filas_admitidas, *etapas, decision = partes
-        assert re.fullmatch(r"\d+|\d+-\d+|\*|\?", filas_admitidas), linea
+        m = re.fullmatch(r"(\d+|\d+-\d+|\*|\?)/(si|no|\?|-)", filas_admitidas)
+        assert m, linea
+        filas_admitidas = m.group(1)
         assert all(e in ("si", "no", "?") for e in etapas), linea
         assert re.search(r"\d\d-\d\d$", decision), f"decision sin fecha: {linea}"
         filas[nombre] = {"donde": donde, "filas": filas_admitidas,
@@ -265,12 +267,14 @@ def _llamados() -> set[str]:
     return {f.stem for f in CUDA.glob("*.cu") if re.search(rf"\b{f.stem}\b", texto)}
 
 
-DFLASH = (1, 16)  # filas del paso del objetivo con DFlash2 (DECISIONES.md, fila 28)
+DFLASH = (1, 8)  # lista de filas del objetivo con DFlash2 (DECISIONES, fila 28)
 
 
 def _cubre(filas: str, desde: int, hasta: int) -> bool:
     if filas == "*":
         return True
+    if filas == "?":
+        return False
     a, _, b = filas.partition("-")
     return int(a) <= desde and int(b or a) >= hasta
 
