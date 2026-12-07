@@ -2487,6 +2487,17 @@ def _variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta, receta,
         print(texto, flush=True)
         if panel is not None:
             panel.anotar(f"{'ok' if ok else 'MAL'} {texto}")
+    texto = f"RAM del host: pico del proceso {pico_ram():.1f} GiB (ru_maxrss)"
+    print(texto, flush=True)
+    if panel is not None:
+        panel.anotar(f"ok {texto}")
+
+
+def pico_ram() -> float:
+    """GiB maximos residentes de este proceso (ru_maxrss, en KiB en Linux)."""
+    import resource
+
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
 
 
 def mismo_final(previo, nuevo, salto=0.25, raras=0.005) -> tuple[bool, str]:

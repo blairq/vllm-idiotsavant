@@ -1071,3 +1071,11 @@ def test_filas_de_cabeza_no_parecen_falla():
     malo = re.compile(r"\b(MAL|fallo|fall[oó]|murio|muri[oó]|colgado|tope|Error|"
                       r"Traceback)\b", re.I)
     assert not malo.search(cabeza.fila_variante("int4rg", 0.1259, 0.0569, 30))
+
+
+def test_pico_ram_del_proceso():
+    """pico_ram: GiB residentes maximos del proceso; crece al tocar 64 MiB nuevos."""
+    antes = sim.pico_ram()
+    x = np.ones(1 << 27, np.uint8) * 3  # 128 MiB tocados
+    assert int(x[-1]) == 3
+    assert sim.pico_ram() >= max(antes, 0.1)
