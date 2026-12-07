@@ -92,17 +92,21 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import time
 import types
 import urllib.request
 
-import candado_gpu
-import kl_servido_q4
-import llaves_q4
-from panel_q4 import Panel, al_fondo, bajar, mmss, plano, ultima_linea
+# El vllm es el del arbol desde el que se lanza (el .venv instala el principal):
+# llaves_q4.revisar_vllm lo comprueba en la fila vllm.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
+import candado_gpu  # noqa: E402
+import kl_servido_q4  # noqa: E402
+import llaves_q4  # noqa: E402
+from panel_q4 import Panel, al_fondo, bajar, mmss, plano, ultima_linea  # noqa: E402
 
-from vllm.idiotsavant.opciones import TAPS_HC
-from vllm.idiotsavant.opciones import tap_hc as tap_del_config
+from vllm.idiotsavant.opciones import TAPS_HC  # noqa: E402
+from vllm.idiotsavant.opciones import tap_hc as tap_del_config  # noqa: E402
 
 FIN_RAZONAMIENTO = 248069
 FIN = [248044, 248046]
@@ -590,6 +594,11 @@ def levantar(modo: str, log: pathlib.Path, s: Servidor, tope: float,
         bajar(proc)
         raise
     s.panel.vllm = f"arriba en {time.time() - t0:.0f} s (registro {log})"
+    try:
+        llaves_q4.revisar_vllm_servidor(log, s.panel)
+    except BaseException:
+        bajar(proc)
+        raise
     s.panel.anotar(f"vLLM arriba en {time.time() - t0:.0f} s ({modo})")
     return proc
 
@@ -1532,6 +1541,7 @@ def main() -> None:
     al_fondo(datos / "t" / f"avance_{nombre}.log")
     panel = Panel(nombre, datos / "t" / f"avance_{nombre}.log")
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+    llaves_q4.revisar_vllm(panel)
     candado_gpu.tomar_en_panel(panel, f"pruebas_q4 {nombre}")
     if not a.ya_arriba:
         candado_gpu.revisar_placas(panel)

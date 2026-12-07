@@ -33,6 +33,9 @@ import time
 import numpy as np
 
 AQUI = pathlib.Path(__file__).resolve().parent
+# El vllm es el del arbol desde el que se lanza (el .venv instala el principal):
+# llaves_q4.revisar_vllm lo comprueba en la fila vllm.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 import candado_gpu  # noqa: E402
 DATOS = candado_gpu.datos()
 TRABAJO = DATOS / "t" / "capas"
@@ -352,6 +355,9 @@ def todo() -> None:
 
     candado_gpu.tomar_en_panel(panel, "capas_q4 todo")
     candado_gpu.revisar_placas(panel)
+    import llaves_q4
+
+    llaves_q4.revisar_vllm(panel)
     env = {
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "PATH": f"{AQUI.parents[2] / '.venv' / 'bin'}:/usr/local/cuda-12.8/bin:"

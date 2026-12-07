@@ -22,10 +22,14 @@ import argparse
 import importlib
 import os
 import pathlib
+import re
 import subprocess
+import sys
 from dataclasses import dataclass
 
-from vllm.idiotsavant.opciones import TAPS_HC
+# El vllm es el del arbol de esta herramienta (el .venv instala el principal).
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
+from vllm.idiotsavant.opciones import TAPS_HC  # noqa: E402
 
 RAM_MINIMA_GIB = 20.0
 RAIZ_FORK = pathlib.Path(__file__).resolve().parents[3]
@@ -256,6 +260,40 @@ def estado_codigo(raiz: pathlib.Path = RAIZ_FORK) -> dict:
                                     "--untracked-files=no").splitlines() if ln.strip()]
     return {"commit": git("rev-parse", "--short", "HEAD").strip(),
             "sucio": int(bool(cambios)), "cambios": cambios}
+
+
+def revisar_vllm(panel, raiz: pathlib.Path = RAIZ_FORK) -> pathlib.Path:
+    """Fila ``vllm``: de donde se importo vllm; MAL y corta si no es el arbol desde el
+    que se lanzo la herramienta (el .venv instala el arbol principal: desde un
+    worktree, la herramienta tiene que poner su raiz primera en sys.path)."""
+    import vllm
+
+    ruta = pathlib.Path(vllm.__file__).resolve()
+    ok = ruta.is_relative_to((raiz / "vllm").resolve())
+    panel.anotar(f"vllm         {'ok ' if ok else 'MAL'} {ruta.parent} (lanzado desde "
+                 f"{raiz})")
+    if not ok:
+        raise SystemExit(f"vllm de {ruta.parent}, no del arbol {raiz}: no se mide")
+    return ruta
+
+
+SERVIDOR_VLLM = re.compile(r"^servir_q4: vllm de (\S+) \(lanzado desde (\S+)\)",
+                           re.M)
+
+
+def revisar_vllm_servidor(log: pathlib.Path, panel,
+                          raiz: pathlib.Path = RAIZ_FORK) -> None:
+    """Fila ``vllm serv``: el vllm que importo el servidor (la linea que escribe
+    servir_q4.sh antes de levantarlo) es el del arbol desde el que se lanzo; MAL y
+    corta si es de otro o si falta la linea."""
+    m = SERVIDOR_VLLM.search(log.read_text(errors="replace"))
+    ruta = pathlib.Path(m.group(1)).resolve() if m else None
+    ok = ruta is not None and ruta == (raiz / "vllm").resolve()
+    panel.anotar(f"vllm serv    {'ok ' if ok else 'MAL'} "
+                 f"{ruta if m else 'sin la linea de servir_q4.sh'} (lanzado desde "
+                 f"{raiz})")
+    if not ok:
+        raise SystemExit(f"el servidor no cargo el vllm del arbol {raiz}: ver {log}")
 
 
 def revisar_codigo(panel, exigir: bool, raiz: pathlib.Path = RAIZ_FORK) -> dict:

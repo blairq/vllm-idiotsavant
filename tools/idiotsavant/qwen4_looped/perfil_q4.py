@@ -40,17 +40,21 @@ import os
 import pathlib
 import re
 import shutil
+import sys
 import threading
 import time
 import urllib.request
 from collections import defaultdict
 
-import candado_gpu
-import llaves_q4
-import perfil_analisis_q4 as an
-from panel_q4 import Panel, al_fondo, bajar
-from pruebas_q4 import (DOCUMENTO, PEDIDOS, Servidor, levantar, prompt_ids,
-                        ultimo_error)
+# El vllm es el del arbol desde el que se lanza (el .venv instala el principal):
+# llaves_q4.revisar_vllm lo comprueba en la fila vllm.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
+import candado_gpu  # noqa: E402
+import llaves_q4  # noqa: E402
+import perfil_analisis_q4 as an  # noqa: E402
+from panel_q4 import Panel, al_fondo, bajar  # noqa: E402
+from pruebas_q4 import (DOCUMENTO, PEDIDOS, Servidor, levantar,  # noqa: E402
+                        prompt_ids, ultimo_error)
 
 TOKENS_DECODE = 64
 TOKENS_USO = 512
@@ -397,6 +401,7 @@ def main() -> None:
     al_fondo(avance)
     panel = Panel(f"perfil-{config}", avance)
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+    llaves_q4.revisar_vllm(panel)
     candado_gpu.tomar_en_panel(panel, f"perfil_q4 {config}")
     llaves_q4.prender(a, ya_arriba=False, datos=datos)
     dir_trazas = trabajo / "trazas"

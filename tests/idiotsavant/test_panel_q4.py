@@ -1,12 +1,16 @@
-"""panel_q4.principal (DECISIONES fila 34).
+"""panel_q4.principal y la fila ``vllm`` (DECISIONES filas 33 y 34).
 
 - Una herramienta con panel que termina por una excepcion deja ``MAL excepcion
   <Tipo>: <primera linea>`` en el registro y en el estado que lee testspane, cerrado o
   no el panel cuando paso (pasaron dos corridas con el aviso igual al de una buena).
+- Las herramientas miden el ``vllm`` del arbol desde el que se lanzan: ponen su raiz
+  primera en ``sys.path`` y anotan la fila ``vllm`` (MAL y corta si es de otro arbol);
+  ``servir_q4.sh`` le da al servidor el mismo arbol y escribe de donde lo importo.
 """
 
 import json
 import pathlib
+import re
 import sys
 
 import pytest
@@ -15,6 +19,7 @@ RAIZ = pathlib.Path(__file__).resolve().parents[2]
 HERR = RAIZ / "tools/idiotsavant/qwen4_looped"
 sys.path.insert(0, str(HERR))
 
+import llaves_q4  # noqa: E402
 import panel_q4  # noqa: E402
 
 
@@ -87,3 +92,60 @@ def test_toda_herramienta_con_panel_corre_por_principal():
     faltan = [f.name for f in _con_panel()
               if "panel_q4.principal(main)" not in f.read_text()]
     assert not faltan, f"sin panel_q4.principal en __main__: {faltan}"
+
+
+def test_revisar_vllm(monkeypatch):
+    class P:
+        filas: list = []
+
+        def anotar(self, m):
+            self.filas.append(m)
+
+    p = P()
+    llaves_q4.revisar_vllm(p, RAIZ)
+    assert p.filas[-1].startswith("vllm         ok ")
+    with pytest.raises(SystemExit, match="no del arbol"):
+        llaves_q4.revisar_vllm(p, RAIZ / "otro")
+    assert p.filas[-1].startswith("vllm         MAL ")
+
+
+def test_revisar_vllm_servidor(tmp_path):
+    class P:
+        filas: list = []
+
+        def anotar(self, m):
+            self.filas.append(m)
+
+    log = tmp_path / "s.log"
+    linea = f"servir_q4: vllm de {RAIZ / 'vllm'} (lanzado desde {RAIZ})"
+    log.write_text(linea + "\nINFO x\n")
+    llaves_q4.revisar_vllm_servidor(log, P(), RAIZ)
+    assert P.filas[-1].startswith("vllm serv    ok ")
+    log.write_text(f"servir_q4: vllm de /otro/vllm (lanzado desde {RAIZ})\n")
+    with pytest.raises(SystemExit):
+        llaves_q4.revisar_vllm_servidor(log, P(), RAIZ)
+    log.write_text("INFO sin la linea\n")
+    with pytest.raises(SystemExit):
+        llaves_q4.revisar_vllm_servidor(log, P(), RAIZ)
+
+
+# Herramientas que miden en la placa o levantan el modelo (DECISIONES fila 33).
+MIDEN = ("tiempos_q4.py", "sk45_tiempo.py", "perfil_q4.py", "pruebas_q4.py",
+         "capas_q4.py", "simular_w4a8.py")
+
+
+@pytest.mark.parametrize("nombre", MIDEN)
+def test_las_que_miden_ponen_su_arbol_y_anotan_vllm(nombre):
+    texto = (HERR / nombre).read_text()
+    assert "sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))" \
+        in texto, nombre
+    assert re.search(r"revisar_vllm\(", texto), nombre
+
+
+def test_servir_q4_da_al_servidor_su_arbol():
+    guion = (HERR / "servir_q4.sh").read_text()
+    assert 'export PYTHONPATH="$R' in guion
+    assert "servir_q4: vllm de" in guion
+    # perfil_q4 levanta con levantar() de pruebas_q4
+    assert "revisar_vllm_servidor(log, s.panel)" in (HERR / "pruebas_q4.py").read_text()
+    assert "levantar" in (HERR / "perfil_q4.py").read_text()

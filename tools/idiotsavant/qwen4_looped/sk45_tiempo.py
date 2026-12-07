@@ -39,6 +39,9 @@ AQUI = pathlib.Path(__file__).resolve().parent
 import candado_gpu  # noqa: E402
 SALIDA = candado_gpu.datos() / "t" / "sk45"
 sys.path.insert(0, str(AQUI))
+# El vllm es el del arbol desde el que se lanza (el .venv instala el principal):
+# llaves_q4.revisar_vllm lo comprueba en la fila vllm.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 
 LANZAMIENTOS = 64
 REPETICIONES = 20
@@ -100,6 +103,7 @@ def main() -> None:
     import llaves_q4
 
     codigo = llaves_q4.revisar_codigo(panel, "--exigir-limpio" in sys.argv)
+    llaves_q4.revisar_vllm(panel)
     res = {"commit": codigo["commit"], "sucio": codigo["sucio"]}
     try:
         panel.etapa("preparar", 60)

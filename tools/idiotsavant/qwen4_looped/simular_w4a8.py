@@ -79,6 +79,9 @@ import torch.nn.functional as F
 from transformers import AttentionInterface
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# El vllm es el del arbol desde el que se lanza (el .venv instala el principal):
+# llaves_q4.revisar_vllm lo comprueba en la fila vllm.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 import candado_gpu  # noqa: E402
 import cuant  # noqa: E402
 import estudio_ple  # noqa: E402
@@ -2413,6 +2416,10 @@ def main():
 def _main(a, ap, panel) -> None:
     a.greedy = 0
     revisar_codigo(panel, a.exigir_limpio)
+    if panel is not None:
+        import llaves_q4
+
+        llaves_q4.revisar_vllm(panel)
     if a.dispositivo.startswith("cuda"):
         nombre = f"simular_w4a8 {pathlib.Path(a.tabla or a.trabajo).stem}"
         if panel is not None:

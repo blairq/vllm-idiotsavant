@@ -39,9 +39,12 @@ import subprocess
 import sys
 import time
 
-import candado_gpu
-import llaves_q4
-from panel_q4 import Panel, al_fondo, bajar, mmss, ultima_linea
+# El vllm es el del arbol desde el que se lanza (el .venv instala el principal):
+# llaves_q4.revisar_vllm lo comprueba en la fila vllm.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
+import candado_gpu  # noqa: E402
+import llaves_q4  # noqa: E402
+from panel_q4 import Panel, al_fondo, bajar, mmss, ultima_linea  # noqa: E402
 
 AQUI = pathlib.Path(__file__).resolve().parent
 RAIZ = AQUI.parents[2]
@@ -240,7 +243,11 @@ def correr(panel: Panel, nombre: str, comando: list[str], tope: float,
     el codigo de salida (124 si paso el tope)."""
     panel.etapa(f"{nombre}", tope)
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "0,1" if nombre == "ar" else "0",
-           "PATH": "/usr/local/cuda/bin:" + os.environ["PATH"]}
+           "PATH": "/usr/local/cuda/bin:" + os.environ["PATH"],
+           # las fuentes `python archivo.py` tienen su carpeta en sys.path[0], no la
+           # raiz: sin esto importan el vllm del arbol principal
+           "PYTHONPATH": os.pathsep.join(
+               [str(RAIZ), *filter(None, [os.environ.get("PYTHONPATH")])])}
     with log.open("w") as f:
         proc = subprocess.Popen([*CAJA, *comando], cwd=RAIZ, stdout=f,
                                 stderr=subprocess.STDOUT, env=env,
@@ -273,6 +280,7 @@ def main() -> None:
     al_fondo(SALIDA / "avance.log")
     panel = Panel("tiempos", SALIDA / "avance.log")
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+    llaves_q4.revisar_vllm(panel)
     candado_gpu.tomar_en_panel(panel, "tiempos_q4")
     candado_gpu.revisar_placas(panel, "no se mide")
     fecha = time.strftime("%F %T")
