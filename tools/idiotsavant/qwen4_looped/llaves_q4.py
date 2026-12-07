@@ -43,7 +43,7 @@ CANDIDATA = {
     "lm_head": "bf16",
     "hc": "w8a8h16",
     "kv": "int8",
-    "ple": "int8",
+    "ple": "int4g32",
     "tp": "2",
     "activaciones": "bf16",
 }

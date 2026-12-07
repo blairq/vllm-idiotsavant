@@ -405,6 +405,13 @@ corrimiento y un AND por valor) con la escala del grupo: costo de cuenta desprec
 sin medir. `int4fr` necesitaría la rotación inversa, que se puede plegar en
 `key_proj`/`value_proj` (lineales) al convertir.
 
+Decidido el 07-12: **int4g32** (DECISIONES fila 10). La cuenta entera de la búsqueda
+está en medición (fila 32): en una muestra de 262.144 filas (`ple_int4_q4.py medir`)
+`int4g32m` (multiplicador u8 por grupo y `(v m + 8) >> 4`) se aleja 0,62 % de int4g32
+con escalas fp32, frente al 9,83 % de int4g32 contra el FP8 (queda en 9,89 %);
+`int4g32p` (potencias de 2) da 11,71 %. Falta el pareado en los tres textos
+(COMO_PROBAR «Confirmación de la tabla PLE»).
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.

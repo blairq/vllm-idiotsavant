@@ -40,7 +40,9 @@ PENDIENTES = {
     "hc": {"w8fh": ("2026-12-07", "SK-80 con --hc-a8 (claude/qwen4-hc-a8 25a5f418b5)",
                     "vllm/idiotsavant/kernels/cuda/sk80_hc_lectura_a8.cu")},
     "ple": {"fp8": ("2026-12-07",
-                    "tabla int8 por fila: checkpoint y kernel sin escribir", "")},
+                    "conversor FP8 -> int4g32 (formato en medicion, DECISIONES fila "
+                    "32) y SK-51 int4 de wt/qsa-prefill",
+                    "tools/idiotsavant/qwen4_looped/convertir_ple_q4.py")},
 }
 
 
@@ -61,7 +63,8 @@ def huella_checkpoint(d: pathlib.Path) -> str:
     return h.hexdigest()[:12]
 
 
-FORMATOS_PLE = {"F8_E4M3": "fp8", "I8": "int8", "BF16": "bf16"}
+# U8: la fila int4g32 empaquetada (nibbles y escalas en 72 B, DECISIONES fila 32).
+FORMATOS_PLE = {"F8_E4M3": "fp8", "I8": "int8", "BF16": "bf16", "U8": "int4g32"}
 
 
 def formato_ple(d: pathlib.Path) -> str:

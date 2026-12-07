@@ -1112,7 +1112,7 @@ def test_variantes_de_la_tabla_ple(chico, tmp_path, monkeypatch):
         # La "original" del modelo chico es la misma tabla: bf16c15 no cambia nada.
         igual = np.array_equal(r["lp_real"], referencia_lp)
         assert igual == (v == "bf16c15"), v
-    for v in ("int8fh", "ruido2"):
+    for v in ("int8fh", "ruido2", "int4g32m"):
         r = finales[v]
         c, s = simular(chico, tmp_path / v, sim.Receta(**APAGADO, ple=v))
         assert s.ple_norma[1] == chico.ids.size
@@ -1128,6 +1128,41 @@ def test_variantes_de_la_tabla_ple(chico, tmp_path, monkeypatch):
     h = torch.randn(1, chico.ids.shape[1], ple.hc_count * ple.hidden_size)
     out = ple(h, torch.from_numpy(chico.ids[:1].astype(np.int64)), None)
     assert torch.count_nonzero(out) == 0
+
+
+def test_int4g32m_es_la_cuenta_entera_del_kernel():
+    """int4g32m: los nibbles son los de int4g32, S en fp16, m_g = round(255 s_g / S) y
+    int8 = (v m_g + 8) >> 4 hecho a mano entero por entero (la cuenta que hara la
+    busqueda, sin punto flotante); la salida es ese int8 por 16 S / 255. int4g32p:
+    int8 = v << e_g con e_g la menor que cubre la escala del grupo."""
+    est = sim.estudio_ple
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(64, 128, generator=g) * torch.rand(64, 1, generator=g)
+    x[0, :32] *= 1e-3
+    x[1] = 0
+    q, m, S = est.int4g32_partes(x, "int4g32m")
+    s = x.reshape(64, 4, 32).abs().amax(-1).clamp_min(1e-30) / 7
+    ref = (x.reshape(64, 4, 32) / s[..., None]).round().clamp(-7, 7)
+    assert torch.equal(q.reshape(64, 4, 32).float(), ref)
+    assert S.dtype == torch.float16 and int(m[1].sum()) == 0
+    q8, esc = est.int4g32_entero(x, "int4g32m")
+    for i in (0, 2, 63):
+        for j in (0, 31, 64, 127):
+            v, mg = int(q[i, j]), int(m[i, j // 32])
+            assert int(q8[i, j]) == (v * mg + 8) // 16
+            assert mg == min(255, int(torch.tensor(255 * float(s[i, j // 32])
+                                                   / float(S[i])).round()))
+    assert int(q8.abs().max()) <= 127
+    torch.testing.assert_close(esc, S.float() * 16 / 255)
+    y = est.variante_filas(x, "int4g32m")
+    assert torch.equal(y, q8.float() * esc[:, None])
+    assert float((y - x).norm() / x.norm()) < 1.02 * float(
+        (est.variante_filas(x, "int4g32") - x).norm() / x.norm())
+    q, e, S = est.int4g32_partes(x, "int4g32p")
+    q8, esc = est.int4g32_entero(x, "int4g32p")
+    assert int(e.max()) <= 4 and torch.equal(
+        q8.int(), q.int() * (2 ** e.int()).repeat_interleave(32, -1))
+    assert int(q8.abs().max()) <= 112
 
 
 def test_variantes_de_filas_ple():

@@ -174,6 +174,13 @@ def fp8_global(x: torch.Tensor, escala: float) -> torch.Tensor:
 #           disco, otra vez (el error cuadratico se duplica).
 #   cero    la PLE anulada: cota de cuanto pesa la tabla.
 #   int4g32n int4g32 con la norma de la fila restaurada.
+#   int4g32m la cuenta entera del kernel de busqueda propuesto (07-12, en medicion): los
+#           nibbles de int4g32 (misma escala s_g = max/7 del grupo), S = max_g s_g en
+#           fp16, m_g = round(255 s_g / S) en u8 por grupo; el kernel entrega
+#           int8 = (v m_g + 8) >> 4 con una escala por fila 16 S / 255. 72 B por fila.
+#   int4g32p alternativa sin redondeo en el kernel: escala del grupo S 2^(e_g - 4) con
+#           e_g en 0..4 (la menor que cubre s_g), los nibbles con esa escala e
+#           int8 = v << e_g, escala por fila S / 16 (S en fp16). 72 B por fila.
 # Por cabeza (16 cabezas: las 8 primeras leen el 2-grama y las 8 ultimas el 3-grama;
 # todas con los mismos multiplicadores de la capa y cada una con su primo):
 #   int4c2  int4g32n en las cabezas de 2-gramas, int8f en las de 3-gramas.
@@ -190,7 +197,8 @@ def fp8_global(x: torch.Tensor, escala: float) -> torch.Tensor:
 #   pq1     subvectores de 8, 256 codigos por posicion: 1 bit por valor (16 B).
 #   pq2     subvectores de 4, 256 codigos por posicion: 2 bits por valor (32 B).
 VARIANTES_PLE = ("fp8", "int8f", "int8fr", "int4fr", "int4g32", "int4g32n", "int8fn",
-                 "int4fn", "int4frn", "int8fh", "ruido2", "cero", "int4c2", "int4c3",
+                 "int4fn", "int4frn", "int8fh", "int4g32m", "int4g32p", "ruido2",
+                 "cero", "int4c2", "int4c3",
                  "int4mA", "int4mB", "bf16c15", "int8c15o", "pq1", "pq2")
 PQ = {"pq1": 8, "pq2": 4}
 CODIGOS: dict[str, torch.Tensor] = {}
@@ -212,6 +220,44 @@ def intn_grupo(x: torch.Tensor, qmax: int, grupo: int) -> torch.Tensor:
     """`intn_fila` por grupos de `grupo` columnas (la fila entera si es mas corta)."""
     grupo = min(grupo, x.shape[-1])
     return intn_fila(x.reshape(*x.shape[:-1], -1, grupo), qmax).reshape(x.shape)
+
+
+def int4g32_partes(x: torch.Tensor, v: str = "int4g32m"):
+    """Lo que guarda la fila en int4g32m / int4g32p: (nibbles v int8 [n, d] en
+    [-7, 7], por grupo m_g (u8, int4g32m) o e_g (0..4, int4g32p) [n, G], S fp16 [n]).
+    Grupos de 32 (la fila entera si es mas corta, como `intn_grupo`)."""
+    n, d = x.shape
+    gr = min(32, d)
+    g = x.reshape(n, d // gr, gr)
+    s = g.abs().amax(-1).clamp_min(1e-30) / 7
+    S = s.amax(-1).half()
+    Sf = S.float()
+    if v == "int4g32m":
+        q = (g / s[..., None]).round().clamp(-7, 7)
+        m = torch.where(Sf[:, None] > 0, (255 * s / Sf[:, None]).round(),
+                        torch.zeros_like(s)).clamp(0, 255)
+        return q.reshape(n, d).to(torch.int8), m.to(torch.uint8), S
+    e = torch.full_like(s, 4, dtype=torch.int64)
+    for k in range(4, -1, -1):
+        e = torch.where(s <= Sf[:, None] * 2.0 ** (k - 4), torch.full_like(e, k), e)
+    esc = Sf[:, None] * torch.pow(2.0, (e - 4).float())
+    q = torch.where(esc[..., None] > 0, g / esc[..., None].clamp_min(1e-30),
+                    torch.zeros_like(g)).round().clamp(-7, 7)
+    return q.reshape(n, d).to(torch.int8), e.to(torch.uint8), S
+
+
+def int4g32_entero(x: torch.Tensor, v: str = "int4g32m"):
+    """La salida del kernel: (int8 [n, d], escala fp32 por fila [n])."""
+    q, m, S = int4g32_partes(x, v)
+    n, d = q.shape
+    q = q.reshape(n, m.shape[1], -1).to(torch.int32)
+    if v == "int4g32m":
+        q8 = (q * m.to(torch.int32)[..., None] + 8) >> 4
+        esc = S.float() * 16 / 255
+    else:
+        q8 = q << m.to(torch.int32)[..., None]
+        esc = S.float() / 16
+    return q8.reshape(n, d).to(torch.int8), esc
 
 
 def con_norma(q: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
@@ -316,6 +362,9 @@ def variante_filas(x: torch.Tensor, v: str, ids=None, H=None, sg=None) -> torch.
     if v in ("int4g32", "int4g32n"):
         q = intn_grupo(x, 7, 32)
         return q if v == "int4g32" else con_norma(q, x)
+    if v in ("int4g32m", "int4g32p"):
+        q8, esc = int4g32_entero(x, v)
+        return q8.float() * esc[:, None]
     if v in ("int8fr", "int4fr", "int4frn"):
         sg = cuant.signos(x.shape[-1]) if sg is None else sg
         q = intn_fila(cuant.rotar(x, x.shape[-1], sg), 127 if v == "int8fr" else 7)
