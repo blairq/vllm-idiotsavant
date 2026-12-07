@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PLAN 4.1 del Qwen4: la hyper-connection por los kernels propios SK-40bbf y SK-41bf.
+"""PLAN 4.1 del Qwen4: la hyper-connection por los kernels propios SK-40bbf y SK-41bfm.
 
 Cada lectura de la HC (``GatedResidual.mix`` / ``combine_and_mix`` del fork) son hoy
 cinco kernels: hc_combine_norm (o grouped_gemma_rmsnorm), el GEMM down+inject, hc_silu,
@@ -7,20 +7,21 @@ el GEMM de up y hc_gate_mix. Con ``VLLM_Q4_HC_SK=1`` quedan tres:
 
     sk40bbf_hc_norma_at   combine pendiente + norma por stream    (combine_norm / norma)
     GEMM down+inject      el de siempre (la lineal de vLLM)
-    sk41bf_hc_compuerta   silu + GEMV de up + compuerta + promedio (silu, up, gate_mix)
+    sk41bfm_hc_compuerta  silu + GEMV de up + compuerta + promedio (silu, up, gate_mix)
 
 Los dos son custom ops funcionales (salidas nuevas, nada mutado), como PN156
 (norma_q8.py): pasan por torch.compile y por los grafos CUDA. La forma se comprueba
 con assert en cada llamada (en los grafos, al capturar), no se supone.
 
-SK-41bf lee la matriz up entera (4 MB) por cada fila de token: con mas filas pierde
-contra el GEMM de cuBLAS, que la lee una vez. Medido en grafo CUDA
-(tests/idiotsavant/test_hc_q4.py::test_umbral_de_filas), SK-41bf contra hc_silu + GEMM
-+ hc_gate_mix: 5,8 / 7,7 us con 1 fila, 6,9 / 8,0 con 2, 8,3 / 7,9 con 3, 2069 / 276
-con 2048. Con mas de ``FILAS_SK41`` filas la compuerta va por el camino del fork dentro
-de la misma op (la cuenta de filas ahi es concreta, no simbolica como al trazar): el
-prefill y la verificacion de 3 o mas tokens siguen en cuBLAS. SK-40bbf va con toda T
-(1,8 / 2,0 us con 1 fila, 164 / 164 con 2048).
+SK-41bfm lee up (4 MB) una vez por bloque de 16 filas, pero su costo crece con las filas
+(el SiLU se repite en cada bloque y la GEMV lee las activaciones de shared). Medido en
+grafo CUDA y en frio (cada llamada con otra up, como en el modelo;
+tests/idiotsavant/test_hc_q4.py::test_umbral_de_filas), SK-41bfm contra hc_silu + GEMM
++ hc_gate_mix: ver ``FILAS_SK41M``. Con mas filas la compuerta va por el camino del fork
+dentro de la misma op (la cuenta de filas ahi es concreta, no simbolica como al trazar):
+el prefill y la verificacion de DFlash (8 filas) siguen en cuBLAS. SK-41bfm da, fila por
+fila, los mismos bits que SK-41bf (que lo precedio con 1 y 2 filas). SK-40bbf va con
+toda T.
 """
 
 from __future__ import annotations
@@ -33,8 +34,11 @@ from vllm.logger import init_logger
 log = init_logger(__name__)
 
 HS, HC, RANGO = 2048, 4, 256
-# Ver la cabecera: con 3 filas SK-41bf ya pierde.
-FILAS_SK41 = 2
+# Hasta cuantas filas va SK-41bfm. En frio, tres corridas de test_umbral_de_filas
+# (us, SK-41bfm / fork): 1 fila 7,1-7,2 / 10,1; 3 filas 8,2-8,5 / 9,4-10,1; 4 filas
+# 8,4-9,4 / 9,4 (en la ultima, empate); 8 filas 12,3-13,1 / 9,7-9,9 (pierde).
+FILAS_SK41M = 4
+FILAS_BLOQUE = 16  # filas de token por bloque de SK-41bfm (literal del fuente)
 
 _k: dict = {}
 _ceros: dict = {}
@@ -117,6 +121,16 @@ def _norma_fake(h, y, iny, w, eps):
     return torch.empty_like(h), torch.empty_like(h)
 
 
+def compuerta_sk41bfm(
+    z: torch.Tensor, xn: torch.Tensor, up: torch.Tensor, ent: torch.Tensor
+) -> None:
+    """SK-41bfm sobre T filas: up se lee una vez por bloque de 16 filas."""
+    T = z.shape[0]
+    k = _kernel("sk41bfm_hc_compuerta.cu", "sk41bfm_hc_compuerta", 4)
+    grilla = ((T + FILAS_BLOQUE - 1) // FILAS_BLOQUE, HS // 8)
+    k.lanzar(grilla, [z, xn, up, ent, z.stride(0), T])
+
+
 def compuerta_cuda(
     z: torch.Tensor, xn: torch.Tensor, up: torch.Tensor
 ) -> torch.Tensor:
@@ -127,15 +141,14 @@ def compuerta_cuda(
     assert xn.is_contiguous() and _alineado(xn)
     assert up.dtype == torch.bfloat16 and up.shape == (HC * HS, RANGO)
     assert up.is_contiguous() and _alineado(up)
-    if T > FILAS_SK41:
+    if T > FILAS_SK41M:
         from vllm.models.qwen4_exp.nvidia.ops.hc import hc_gate_mix, hc_silu
 
         lora = hc_silu(z[:, :RANGO], HC)
         return hc_gate_mix(xn, F.linear(lora, up), HC)
     ent = xn.new_empty((T, HS))
     if T:
-        k = _kernel("sk41bf_hc_compuerta.cu", "sk41bf_hc_compuerta", 4)
-        k.lanzar((T, HS // 32), [z, xn, up, ent, z.stride(0)])
+        compuerta_sk41bfm(z, xn, up, ent)
     return ent
 
 
@@ -165,7 +178,7 @@ def aplica(hc) -> bool:
         and tuple(up.shape) == (HC * HS, RANGO)
     )
     if si:
-        log.info_once("[PLAN 4.1] HC por SK-40bbf + SK-41bf (VLLM_Q4_HC_SK=1)")
+        log.info_once("[PLAN 4.1] HC por SK-40bbf + SK-41bfm (VLLM_Q4_HC_SK=1)")
     else:
         log.warning(
             "[PLAN 4.1] VLLM_Q4_HC_SK=1 pero %s no tiene la forma de los kernels: "
@@ -182,7 +195,7 @@ def lectura(
     prev_injection: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """``mix`` (sin pendiente) y ``combine_and_mix`` de GatedResidual por SK-40bbf y
-    SK-41bf. Devuelve lo mismo que ellos: (residuo, entrada de la subcapa, logits de
+    SK-41bfm. Devuelve lo mismo que ellos: (residuo, entrada de la subcapa, logits de
     inject o None)."""
     ho, xn = torch.ops.idiotsavant.q4_hc_norma(
         hidden_states,

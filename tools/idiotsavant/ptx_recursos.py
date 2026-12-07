@@ -68,6 +68,7 @@ def _produccion():
         ("sk41_hc_compuerta.cu", "sk41_hc_compuerta", [], 4, 0),
         ("sk41bf_hc_compuerta.cu", "sk41bf_hc_compuerta", [], 4, 0),
         ("sk40bbf_hc_norma_at.cu", "sk40bbf_hc_norma_at", [], 8, 0),
+        ("sk41bfm_hc_compuerta.cu", "sk41bfm_hc_compuerta", [], 4, 0),
         ("sk42_had_q8.cu", "sk42_had_q8", [], 8, 0),
         # Qwen4-35B-A3B W4A8 (VLLM_Q4_A8, a8_q4.py): entrada rotada e int8 de las int4.
         ("sk42bf_had_q8.cu", "sk42bf_had_q8", [], 8, 0),

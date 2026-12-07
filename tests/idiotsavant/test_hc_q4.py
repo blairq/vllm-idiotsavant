@@ -5,16 +5,16 @@ Que garantiza
 -------------
 * Un GatedResidual con pesos bf16 al azar da lo mismo con la llave prendida que
   apagada, dentro del redondeo: ``mix``, ``combine_and_mix`` y el mezclador final
-  (``use_combine=False``), con 1 y 2 filas (SK-41bf) y con 64 y 128 (por encima de
-  FILAS_SK41 la compuerta vuelve al camino del fork dentro de la op). Cotas:
+  (``use_combine=False``), con 1 a 4 filas (SK-41bfm) y con 8 y 64 (por encima de
+  FILAS_SK41M la compuerta vuelve al camino del fork dentro de la op). Cotas:
     residuo         1 ulp de bf16 (la sigmoide de inject es otra cuenta)
     logits inject   2e-2 del maximo (el GEMM down lee una xn a 1-2 ulps)
     entrada         2e-2 del maximo, la cota de test_sk41bf.py (a y la compuerta
                     quedan en fp32 en el kernel; el fork las redondea a bf16)
-* El umbral de filas de SK-41bf (FILAS_SK41) tiene sentido: con 1 fila el kernel le
-  gana a hc_silu + GEMM + hc_gate_mix y con 2048 pierde (lee up entera por fila). Los
-  tiempos (en grafo CUDA, sin el lanzamiento desde Python) se imprimen con ``-s``; de
-  ahi salen el umbral y los numeros de la cabecera de hc_q4.py.
+* Los tiempos que fijan el umbral de filas (FILAS_SK41M): SK-41bf, SK-41bfm y SK-40bbf
+  contra el fork, en grafo CUDA (sin el lanzamiento desde Python), en frio (cada
+  llamada con otra matriz de pesos, como en el modelo) y en tibio (la misma, en la L2).
+  Se imprimen con ``-s``; de ahi salen los numeros de hc_q4.py y de las cabeceras.
 """
 
 import pytest
@@ -106,7 +106,7 @@ def _comparar(fork, nuestro, use_combine):
         assert nuestro[2] is None and fork[2] is None
 
 
-@pytest.mark.parametrize("filas", [1, 2, 64, 128])
+@pytest.mark.parametrize("filas", [1, 2, 3, 4, 8, 64])
 @pytest.mark.parametrize("use_combine", [True, False])
 def test_llave_prendida_igual_que_apagada(tp1, filas, use_combine):
     m = _hc(use_combine)
@@ -120,30 +120,44 @@ def test_llave_prendida_igual_que_apagada(tp1, filas, use_combine):
     _comparar(*_ambos(m, "combine_and_mix", h, y, iny), use_combine)
 
 
-def _us(f, reps=20):
-    """Tiempo de placa por llamada (us): reps llamadas capturadas en un grafo CUDA,
-    como en el decode, asi no cuenta el lanzamiento desde Python."""
+NU = 100  # matrices up distintas para medir en frio: 100 x 4 MB, mucho mas que la L2
+
+
+def _us(fs, vueltas=5):
+    """Tiempo de placa por llamada (us) de la lista de llamadas ``fs``, capturadas en un
+    grafo CUDA como en el decode (no cuenta el lanzamiento desde Python)."""
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s):
-        for _ in range(3):
+        for f in fs[:3]:
             f()
     torch.cuda.current_stream().wait_stream(s)
     grafo = torch.cuda.CUDAGraph()
     with torch.cuda.graph(grafo):
-        for _ in range(reps):
+        for f in fs:
             f()
     grafo.replay()
     a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     a.record()
-    for _ in range(5):
+    for _ in range(vueltas):
         grafo.replay()
     b.record()
     torch.cuda.synchronize()
-    return a.elapsed_time(b) * 1e3 / (5 * reps)
+    return a.elapsed_time(b) * 1e3 / (vueltas * len(fs))
+
+
+def _frio_tibio(llamar, pesos):
+    """(frio, tibio) en us. Frio: cada llamada con otro juego de pesos (NU juegos, no
+    caben en la L2: como en el modelo, donde cada capa tiene los suyos). Tibio: NU
+    llamadas con el mismo juego, que queda en la L2."""
+    frio = _us([lambda p=p: llamar(p) for p in pesos])
+    tibio = _us([lambda: llamar(pesos[0])] * len(pesos))
+    return frio, tibio
 
 
 def test_umbral_de_filas():
+    """Tiempos de la compuerta (SK-41bf, SK-41bfm) y de la norma (SK-40bbf) contra el
+    fork, en frio y en tibio. Imprime una fila por kernel y cantidad de filas."""
     from vllm.idiotsavant import hc_q4
     from vllm.models.qwen4_exp.nvidia.ops.hc import (
         hc_combine_norm,
@@ -152,13 +166,15 @@ def test_umbral_de_filas():
     )
 
     g = torch.Generator(device=DEV).manual_seed(7)
-    up = (torch.randn((HC * HS, RANGO), generator=g, device=DEV) * 0.05).bfloat16()
-    w = (torch.randn(HC * HS, generator=g, device=DEV) * 0.05).bfloat16()
+    ups = [(torch.randn((HC * HS, RANGO), generator=g, device=DEV) * 0.05).bfloat16()
+           for _ in range(NU)]
+    ws = [(torch.randn(HC * HS, generator=g, device=DEV) * 0.05).bfloat16()
+          for _ in range(NU)]
     k41 = hc_q4._kernel("sk41bf_hc_compuerta.cu", "sk41bf_hc_compuerta", 4)
     k40 = hc_q4._kernel("sk40bbf_hc_norma_at.cu", "sk40bbf_hc_norma_at", 8)
     t = {}
     print()
-    for filas in (1, 2, 3, 4, 8, 64, 2048):
+    for filas in (1, 2, 3, 4, 8, 16, 64, 2048):
         z = torch.randn((filas, 272), generator=g, device=DEV).bfloat16()
         xn = torch.randn((filas, HC * HS), generator=g, device=DEV).bfloat16()
         h = torch.randn((filas, HC * HS), generator=g, device=DEV).bfloat16()
@@ -167,22 +183,32 @@ def test_umbral_de_filas():
         ho, xo = torch.empty_like(h), torch.empty_like(h)
         iny = z[:, RANGO : RANGO + HC]
 
-        def sk41(z=z, xn=xn, ent=ent, filas=filas):
+        def sk41(up, z=z, xn=xn, ent=ent, filas=filas):
             k41.lanzar((filas, HS // 32), [z, xn, up, ent, 272])
 
-        def fork41(z=z, xn=xn):
+        def sk41m(up, z=z, xn=xn, ent=ent, filas=filas):
+            hc_q4.compuerta_sk41bfm(z, xn, up, ent)
+
+        def fork41(up, z=z, xn=xn):
             hc_gate_mix(xn, torch.nn.functional.linear(hc_silu(z[:, :RANGO], HC), up),
                         HC)
 
-        def sk40(h=h, y=y, iny=iny, ho=ho, xo=xo, filas=filas):
+        def sk40(w, h=h, y=y, iny=iny, ho=ho, xo=xo, filas=filas):
             k40.lanzar((filas, HC), [h, ho, xo, y, iny, w, HS, 272, EPS])
 
-        def fork40(h=h, y=y, iny=iny):
+        def fork40(w, h=h, y=y, iny=iny):
             hc_combine_norm(h, y, iny, w, EPS, HC)
 
-        t[filas] = (_us(sk41), _us(fork41), _us(sk40), _us(fork40))
-        print(f"filas {filas:5d}  sk41bf {t[filas][0]:7.1f} us  silu+up+mix "
-              f"{t[filas][1]:7.1f} us  |  sk40bbf {t[filas][2]:7.1f} us  "
-              f"combine_norm {t[filas][3]:7.1f} us")
-    assert t[1][0] < t[1][1]
-    assert t[2048][0] > t[2048][1]
+        nps = NU if filas <= 64 else 8  # con 2048 filas el kernel ya no cabe en L2
+        casos = (("sk41bf", sk41, "silu+up+mix", fork41, ups[:nps]),
+                 ("sk41bfm", sk41m, "silu+up+mix", fork41, ups[:nps]),
+                 ("sk40bbf", sk40, "combine_norm", fork40, ws[:nps]))
+        for nombre, f, ref, fr, pesos in casos:
+            a, b = _frio_tibio(f, pesos), _frio_tibio(fr, pesos)
+            t[nombre, filas] = a, b
+            print(f"filas {filas:5d}  {nombre:8s} frio {a[0]:7.1f} us  tibio "
+                  f"{a[1]:7.1f} us  |  {ref:12s} frio {b[0]:7.1f} us  tibio "
+                  f"{b[1]:7.1f} us")
+    assert t["sk41bfm", 1][0][0] < t["sk41bfm", 1][1][0]
+    assert t["sk41bf", 2048][0][0] > t["sk41bf", 2048][1][0]
+
