@@ -54,6 +54,7 @@ VARIANTES.update({"r_" + k[3:] if k != "w4" else "r": (True, *v[1:])
                   for k, v in VARIANTES.items()})
 BLOQUE_GU, BLOQUE_DOWN = 2048, 256
 TROZO = 8192
+LOTE = 16
 
 
 def expertos_de(modelo: str, capa: int):
@@ -135,7 +136,7 @@ def medir(Xe, ide, pe, gu, dn, gq, dq, elegidos):
     for a in range(0, Xe.shape[0], TROZO):
         x = torch.from_numpy(np.array(Xe[a : a + TROZO], np.float32))
         i = torch.from_numpy(np.asarray(ide[a : a + TROZO], np.int64))
-        w = torch.from_numpy(np.asarray(pe[a : a + TROZO], np.float32))
+        w = torch.from_numpy(np.array(pe[a : a + TROZO], np.float32))
         for e, (filas, lugar) in enumerate(_filas_por_experto(i, E)):
             if e not in acc or not len(filas):
                 continue
@@ -199,18 +200,20 @@ def main() -> None:
     for nombre in a.variantes:
         rotada, orden, n0, propia = VARIANTES[nombre]
         t1 = time.time()
-        Hg = torch.stack([cuant.encoger(Hgu[e], n[e], Hall, T, n0) for e in elegidos])
-        Hd = []
-        for e in elegidos:
-            comun, nc = (Hpropia[e], vistos) if propia and e in flacos else (
-                Hdn_comun, int(n.sum()))
-            Hd.append(cuant.encoger(Hdn[e], n[e], comun, nc, n0))
-        Hd = torch.stack(Hd)
         bg, bd = min(BLOQUE_GU, H), min(BLOQUE_DOWN, dn.shape[2])
-        gq = cuantizar(gu[elegidos], Hg.float(), rotada, bg, sg, orden)
-        dq = cuantizar(dn[elegidos], Hd.float(), rotada, bd, None, orden)
-        gq_d = {e: gq[j] for j, e in enumerate(elegidos)}
-        dq_d = {e: dq[j] for j, e in enumerate(elegidos)}
+        gq_d, dq_d = {}, {}
+        for j in range(0, len(elegidos), LOTE):  # de a LOTE expertos: memoria acotada
+            es = elegidos[j : j + LOTE]
+            Hg = torch.stack([cuant.encoger(Hgu[e], n[e], Hall, T, n0) for e in es])
+            Hd = torch.stack([
+                cuant.encoger(Hdn[e], n[e], *((Hpropia[e], vistos)
+                              if propia and e in flacos else (Hdn_comun, int(n.sum()))),
+                              n0) for e in es])
+            gq = cuantizar(gu[es], Hg.float(), rotada, bg, sg, orden)
+            dq = cuantizar(dn[es], Hd.float(), rotada, bd, None, orden)
+            del Hg, Hd
+            gq_d |= {e: gq[k] for k, e in enumerate(es)}
+            dq_d |= {e: dq[k] for k, e in enumerate(es)}
         acc = medir(Xe, ide, pe, gu, dn, gq_d, dq_d, elegidos)
         for grupo, es in (("todos", elegidos), ("flacos", flacos)):
             s = sum(acc[e] for e in es)
