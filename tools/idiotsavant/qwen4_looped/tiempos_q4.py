@@ -211,7 +211,7 @@ FUENTES = {
     # SK-53+SK-54, SK-55 y SK-80 (1 fila) x (frio, tibio) + SK-81 y el camino bf16
     # (2, 4, 8 y 16 filas) x (frio, tibio)
     "hc_a8": (_pytest("test_sk80.py::test_sk80_tiempos", "test_sk80.py::test_sk81_tiempos"),
-              leer_hc_i8, 3 * 2 + 4 * 2 * 2, None, 300),
+              leer_hc_i8, 3 * 2 + 5 * 2 * 2, None, 300),
     "moe": (_pytest("test_moe_q4.py::test_lanzamientos_y_us"), leer_moe, 2, None,
             300),
     "gemm": (_pytest("test_gemm_juntas_q4.py::test_tiempos_una_fila"), leer_gemm, 2,

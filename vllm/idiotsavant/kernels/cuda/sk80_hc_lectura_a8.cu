@@ -79,6 +79,12 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 #ifndef META80
 #define META80 0
 #endif
+// Medida (solo la prueba de kernel; el servido va sin defines): ABL80 = 1 solo la barrera,
+// 2 la grilla vacia, 3 fase A + barrera, 4 barrera + fase B, 5 todo menos la cuenta entera de
+// xn (SK-42bf), 6 todo menos la de a (int16). Con ABL80 != 0 el resultado no vale.
+#ifndef ABL80
+#define ABL80 0
+#endif
 
 __device__ __forceinline__ unsigned long long reloj_ns() {
     unsigned long long t;
@@ -157,6 +163,9 @@ __device__ __forceinline__ void unidad_a(
     }
     if (escribe) *reinterpret_cast<uint4*>(xn + fila) = ux;
 
+#if ABL80 == 5
+    unsigned pk[2] = {ux.x ^ ux.y, ux.z ^ ux.w};
+#else
     // xn_s -> int8: la cuenta entera de SK-42bf (pasos 1-6)
     const unsigned short* bx = reinterpret_cast<const unsigned short*>(&ux);
     unsigned mg[8], ee[8], em = 1;
@@ -251,6 +260,7 @@ __device__ __forceinline__ void unidad_a(
         const float p = __int_as_float((int)(E - 18u) << 23);
         dex[s] = __fmul_rn(__fmul_rn((float)umax, 0x1.6ce3aep-13f), p);
     }
+#endif
 
     // GEMV de down/inject: dp4a, int32
     int dq[NC];
@@ -324,10 +334,13 @@ sk80_hc_lectura_a8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     bool caido = false;
 
     // A
+#if ABL80 == 0 || ABL80 == 3 || ABL80 >= 5
     if (blockIdx.x < 4 * NG)
         unidad_a(blockIdx.x / NG, blockIdx.x % NG, blockIdx.x % NG == 0, p, pex, h, ho, xn, y, iny,
                  w, qd, sg_d, pendiente, C, eps, rep, sm, sr, buf, sem);
+#endif
 
+#if ABL80 != 2
     // barrera de grilla con tope (la de SK-55)
     __syncthreads();
     if (tid == 0) {
@@ -351,6 +364,8 @@ sk80_hc_lectura_a8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     __syncthreads();
     caido = sc != 0;
     if (caido) todo_a(ps, exs, h, ho, xn, y, iny, w, qd, sg_d, pendiente, C, eps, rep, sm, sr, buf, sem);
+#endif
+#if ABL80 == 0 || ABL80 == 4 || ABL80 >= 5
 
     // B. pesos de up y escalas a shared
 #pragma unroll
@@ -368,6 +383,10 @@ sk80_hc_lectura_a8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     const float zk = caido ? z_de<false>(ps, exs, tid, ssd[tid]) : z_de<true>(p, pex, tid, ssd[tid]);
     const float vv = __fmul_rn(zk, 0.25f);
     const float a = __fmul_rn(vv, rec_det(__fadd_rn(1.f, exp_det(-vv))));
+#if ABL80 == 6
+    as16[tid] = (short)__float_as_int(a);
+    const float ea = 1.f;
+#else
     // a -> int16 rotada: punto fijo relativo al mayor exponente del bloque
     const unsigned ba = __float_as_uint(a);
     const unsigned e = min((ba >> 23) & 255u, 254u);
@@ -424,6 +443,7 @@ sk80_hc_lectura_a8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
         as16[tid] = (short)((qq ^ (0u - neg)) + neg);
     }
     const float ea = __fmul_rn(__fmul_rn((float)umax, C16), __int_as_float((int)(Ea - 21u) << 23));
+#endif
     if (blockIdx.x == 0 && tid < 4 && C > 256)
         zi[tid] = __float2bfloat16_rn(caido ? z_de<false>(ps, exs, 256 + tid, sd[256 + tid])
                                             : z_de<true>(p, pex, 256 + tid, sd[256 + tid]));
@@ -463,4 +483,5 @@ sk80_hc_lectura_a8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
         for (int q = 0; q < 4; ++q) m = __fmaf_rn(lg[u][q][je], x[q], m);
         ent[c0B + je] = __float2bfloat16_rn(__fmul_rn(m, 0.25f));
     }
+#endif  // B
 }

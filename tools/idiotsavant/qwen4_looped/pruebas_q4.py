@@ -1443,7 +1443,7 @@ def revisar_barreras(log: pathlib.Path, panel) -> bool:
     SK-80 lo avisa tambien desde los grafos (palabra fijada del host)."""
     import re
 
-    vistos = sorted(set(re.findall(r"la barrera de (SK-\d+) llego al tope en la placa (\S+)",
+    vistos = sorted(set(re.findall(r"la barrera de (SK-[\d/]+) llego al tope en la placa (\S+)",
                                    log.read_text(errors="replace"))))
     ok = not vistos
     panel.anotar(f"barreras     {'ok ' if ok else 'MAL'} "

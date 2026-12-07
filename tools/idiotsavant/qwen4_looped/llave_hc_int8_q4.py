@@ -54,7 +54,7 @@ def revisar_texto_a8(texto: str) -> tuple[bool, str]:
     int8, receta w8a8h16), sin aviso de que no entra ni de barrera al tope."""
     rangos = {int(m.group(1)): m.group(6) for m in _CARGA.finditer(texto)}
     no_entra = "SK-80 no entra en la placa" in texto
-    tope = "la barrera de SK-80 llego al tope" in texto
+    tope = "la barrera de SK-80/81 llego al tope" in texto
     rep = "el repeat de los embeddings va dentro" in texto
     ok = (sorted(rangos) == list(range(TP)) and not no_entra and not tope
           and all(k == "SK-80" for k in rangos.values()))
