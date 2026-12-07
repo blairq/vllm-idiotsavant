@@ -467,7 +467,8 @@ def test_precision_mixta_y_lm_head(chico, tmp_path):
         k: v
         for k, v in dataclasses.asdict(sim.Receta(n0=64.0)).items()
         if k not in {"hc_lectura", "hc_lectura_capas", "pesos_bf16", "pesos_int8",
-                     "int8_grupo", "pesos_capas", "lm_head", "rotar_capas"}
+                     "int8_grupo", "pesos_capas", "lm_head", "rotar_capas",
+                     "a8_servido", "atencion_bf16"}
     }
 
 
@@ -789,3 +790,95 @@ def test_referencia_con_panel_anota_el_resultado(chico, tmp_path, monkeypatch):
     assert not [f for f in res if f.startswith("MAL")], res
     assert any(f.startswith("ok  todo") and "KL(ref||esta)" in f for f in res), res
     assert any(f"top-10 ({N}, {L - 1}, 10)" in f for f in res), res
+
+
+def test_escalas_a8_servidas():
+    """--a8-servido: las escalas de Marlin W4A8 al servir. Int16 contra el maximo de
+    cada placa (la cuenta en bf16), out_proj partida por grupos, el compartido junto
+    con los expertos, y los pares unificados salvo que una escala vaya a cero."""
+    g = torch.Generator().manual_seed(0)
+
+    def al_azar(*forma, k=1.0):
+        return (torch.rand(*forma, generator=g) * 0.9 + 0.1) * k
+
+    S = {
+        "linear_attn.in_proj_qkv": al_azar(16, 4),  # q 4, k 4, v 8
+        "linear_attn.in_proj_z": al_azar(8, 4),
+        "linear_attn.in_proj_b": al_azar(4, 4, k=0.5),
+        "linear_attn.in_proj_a": al_azar(4, 4, k=0.5),
+        "linear_attn.out_proj": torch.cat([al_azar(8, 1), al_azar(8, 1, k=10)], 1),
+        "mlp.experts.gate_up_proj": al_azar(3, 8, 4),
+        "mlp.experts.down_proj": al_azar(3, 4, 2),
+        "mlp.shared_expert.gate_proj": al_azar(4, 4, k=100),
+        "mlp.shared_expert.up_proj": al_azar(4, 4),
+        "mlp.shared_expert.down_proj": al_azar(4, 2),
+    }
+    S = {n: s.half() for n, s in S.items()}
+    ef, informe = sim.escalas_a8_servidas(S, 2)
+    assert set(ef) == set(S)
+
+    # out_proj: cada placa con su maximo; el de cada mitad queda exacto (bf16).
+    o = "linear_attn.out_proj"
+    for cols in (slice(0, 1), slice(1, 2)):
+        sb = S[o][:, cols].to(torch.bfloat16)
+        m = sb.max()
+        esperado = (sb / m * 4096).round().to(torch.int16).float() * float(m) / 4096
+        torch.testing.assert_close(ef[o][:, cols], esperado, rtol=0, atol=0)
+
+    # Expertos y compartido en el mismo tensor por placa: el maximo es el del
+    # compartido (x100) y las escalas de los expertos quedan en su grilla gruesa.
+    gu = ef["mlp.experts.gate_up_proj"]
+    paso = float(S["mlp.shared_expert.gate_proj"][:2].to(torch.bfloat16).max()) / 4096
+    filas = torch.cat([torch.arange(0, 2), torch.arange(4, 6)])
+    q = gu[:, filas] / paso
+    torch.testing.assert_close(q, q.round(), rtol=0, atol=1e-3)
+
+    # Unificados: qkvz y ba con la misma escala global, el cambio chico.
+    for fila in informe:
+        hecho, peor = fila["qkvz+ba"]
+        assert hecho and 0 < peor <= sim.TOPE_UNIFICAR
+    rel = (ef["linear_attn.in_proj_b"] - S["linear_attn.in_proj_b"].float()).abs()
+    assert float((rel / S["linear_attn.in_proj_b"].float()).max()) < 2**-5
+
+    # Con ba diminuta (sus escalas irian a cero) el par queda suelto y exacto. b y a
+    # son un solo tensor al servir (in_proj_ba): las dos chicas.
+    for n in ("linear_attn.in_proj_b", "linear_attn.in_proj_a"):
+        S[n] = (al_azar(4, 4) * 1e-4).half()
+    ef, informe = sim.escalas_a8_servidas(S, 2)
+    assert not any(f["qkvz+ba"][0] for f in informe)
+    b = S["linear_attn.in_proj_b"].to(torch.bfloat16).float()
+    assert float(((ef["linear_attn.in_proj_b"] - b).abs() / b).max()) < 2**-7
+
+
+@pytest.mark.parametrize("interruptor", ["--a8-servido", "--atencion-bf16"])
+def test_como_se_sirve_de_punta_a_punta(
+    chico, tmp_path_factory, monkeypatch, capsys, interruptor
+):
+    """La corrida entera W4A8 + KV int8 por linea de comandos, con y sin cada
+    interruptor (mismos pesos): el interruptor cambia la salida y no la rompe."""
+    d = tmp_path_factory.getbasetemp() / "como_se_sirve"
+    ref = d / "ref.npz"
+    argv = ["simular_w4a8.py", "--modelo", str(chico.mod.dir), "--dispositivo", "cpu"]
+    argv += ["--ventanas", str(VENTANAS), "--dtype", "bf16"]
+    argv += ["--micro", str(MICRO), "--k", "10"]
+    if not ref.exists():
+        monkeypatch.setattr(
+            sys, "argv", ["referencia.py", *argv[1:], "--trabajo", str(d / "r")]
+        )
+        sys.argv += ["--salida", str(ref)]
+        referencia.main()
+    argv += ["--calib", str(VENTANAS), "--trabajo", str(d / "t")]
+    argv += ["--apartar", str(APARTAR), "--ref", str(ref), "--n0", "16"]
+    salidas = {}
+    for extra in ([], [interruptor]):
+        npz = d / f"sim{len(extra)}{interruptor}.npz"
+        monkeypatch.setattr(sys, "argv", argv + extra + ["--salida", str(npz)])
+        sim.main()
+        texto = capsys.readouterr().out
+        kl = float(texto.split("KL(ref||esta) ")[1].split()[0])
+        assert 0 <= kl < 2.0
+        salidas[bool(extra)] = np.load(npz)["top_lp"]
+    assert np.isfinite(salidas[True]).all()
+    assert not np.array_equal(salidas[True], salidas[False])
+    if interruptor == "--a8-servido":
+        assert "a8-servido: 8 capas" in texto

@@ -215,6 +215,13 @@ class Receta:
     lm_head: str = "bf16"
     # "INI:FIN": las familias de `rotar` se rotan solo en esas capas ("" = todas).
     rotar_capas: str = ""
+    # Como se sirve (para medir cuanto se aleja la simulacion del servido):
+    # a8_servido: las lineales W4 con A8 con las escalas de `escalas_a8_servidas` y la
+    # cuenta exacta del kernel (peso fp32, entrada int8 sin redondear a bf16, salida en
+    # el dtype del modelo); atencion_bf16: la atencion con KV int8 con q, K, V y P en
+    # bf16 y acumulacion fp32 (como una atencion flash bf16) en vez de todo en fp32.
+    a8_servido: bool = False
+    atencion_bf16: bool = False
 
     def __post_init__(self):
         opciones = {
@@ -269,6 +276,12 @@ class Receta:
             raise ValueError("pesos w4 necesita n0 (sin valor por defecto: barrerlo)")
         if self.core_fp16 and self.nucleo is None:
             raise ValueError("core_fp16 necesita el nucleo (adaptador o --nucleo)")
+        if self.a8_servido and not (self.pesos == "w4" and self.a8):
+            raise ValueError("a8_servido va con pesos w4 y a8")
+        if self.a8_servido and self.hc == "w4a8":
+            raise ValueError("a8_servido no cubre la HC en w4a8")
+        if self.atencion_bf16 and self.kv != "int8":
+            raise ValueError("atencion_bf16 va con kv int8")
         if self.tp < 1 or self.tp & (self.tp - 1):
             raise ValueError(f"tp={self.tp}: tiene que ser potencia de 2")
         if self.bloque_down < 1 or self.bloque_down & (self.bloque_down - 1):
@@ -323,7 +336,7 @@ def clave_receta(r: Receta) -> dict:
         if not d[k]:
             del d[k]
     defectos = {"int8_grupo": "fila", "pesos_capas": "", "lm_head": "bf16",
-                "rotar_capas": ""}
+                "rotar_capas": "", "a8_servido": False, "atencion_bf16": False}
     for k, defecto in defectos.items():
         if d[k] == defecto:
             del d[k]
@@ -835,6 +848,158 @@ def pesos_efectivos(tens: dict, i: int, nombres) -> dict:
     return out
 
 
+# --a8-servido: las escalas de grupo como las deja el arranque con A8 (a8_q4.py).
+# Marlin W4A8 (marlin_act_int8_process_scales / marlin_s16.procesar_escalas) pasa las
+# escalas, ya en bf16 (params_dtype; el checkpoint las trae en fp16), a int16 contra el
+# maximo de |s| del tensor de cada placa, con la cuenta en bf16; la escala global es
+# ese maximo / 4096. Despues a8_q4.unificar_escalas da la misma escala global a los
+# pares que leen la misma entrada (in_proj_qkvz con in_proj_ba, qkv_proj con
+# index_qk_proj) si ninguna escala cambia mas de TOPE_UNIFICAR ni pasa a cero. El
+# producto int8 x int4 y la suma por grupo son enteros exactos (marlin_template.h):
+# el peso efectivo es q * s16 * global, sin redondeos en bf16.
+TOPE_UNIFICAR = 2.0**-6
+
+
+def _mitades(n: int, tp: int, r: int, ini: int = 0) -> slice:
+    """La parte de la placa r de n filas (o grupos) desde ini; si n no se divide (el
+    modelo chico de las pruebas), todo en la placa 0."""
+    if n % tp:
+        return slice(ini, ini + n) if r == 0 else slice(ini, ini)
+    paso = n // tp
+    return slice(ini + r * paso, ini + (r + 1) * paso)
+
+
+def _placas_a8(S: dict, tp: int) -> list[dict]:
+    """Los tensores de escalas de cada placa: {lineal servida: [(nombre, indice)]}.
+
+    S: escalas por lineal de transformers ([N, grupos]; los expertos [E, N, grupos]).
+    Filas o grupos de cada placa como los parte vLLM con TP=tp: in_proj_qkv por q, k y
+    v; in_proj_z, in_proj_b, in_proj_a, q/k/v_proj, gate y up por filas; out_proj,
+    o_proj y los down por grupos de la entrada; index_qk_proj replicada. El experto
+    compartido va fundido en la MoE (un experto mas: el maximo es de todos).
+    """
+    placas = []
+    for r in range(tp):
+        p: dict[str, list] = {}
+
+        def poner(clave, nombre, indice, p=p):
+            if nombre in S and S[nombre][indice].numel():
+                p.setdefault(clave, []).append((nombre, indice))
+
+        qkv, z = "linear_attn.in_proj_qkv", "linear_attn.in_proj_z"
+        if qkv in S and z in S:
+            nz = S[z].shape[0]
+            kd = (S[qkv].shape[0] - nz) // 2
+            for ini, n in ((0, kd), (kd, kd), (2 * kd, nz)):
+                poner("qkvz", qkv, (_mitades(n, tp, r, ini),))
+            poner("qkvz", z, (_mitades(nz, tp, r),))
+        for n in ("linear_attn.in_proj_b", "linear_attn.in_proj_a"):
+            if n in S:
+                poner("ba", n, (_mitades(S[n].shape[0], tp, r),))
+        for n in LINEALES["indexed_attention"][:3]:
+            if n in S:
+                poner("qkv", n, (_mitades(S[n].shape[0], tp, r),))
+        poner("index_qk", INDEXER, (slice(None),))
+        for n in ("linear_attn.out_proj", "self_attn.o_proj"):
+            if n in S:
+                poner(n, n, (slice(None), _mitades(S[n].shape[1], tp, r)))
+        gu, d = EXPERTOS
+        if gu in S:
+            i2 = S[gu].shape[1] // 2
+            for ini in (0, i2):
+                poner("w13", gu, (slice(None), _mitades(i2, tp, r, ini)))
+        for n in COMPARTIDO[:2]:
+            if n in S:
+                poner("w13", n, (_mitades(S[n].shape[0], tp, r),))
+        if d in S:
+            poner("w2", d, (slice(None), slice(None), _mitades(S[d].shape[2], tp, r)))
+        n = COMPARTIDO[2]
+        if n in S:
+            poner("w2", n, (slice(None), _mitades(S[n].shape[1], tp, r)))
+        placas.append(p)
+    return placas
+
+
+def _int16_marlin(trozos: list[torch.Tensor]) -> tuple[list[torch.Tensor], float]:
+    """marlin_s16.procesar_escalas sobre la concatenacion de `trozos` (en bf16)."""
+    sb = [t.to(torch.bfloat16) for t in trozos]
+    m = torch.stack([t.abs().max() for t in sb]).max()
+    s16 = [(t / m * 4096).round().to(torch.int16) for t in sb]
+    return s16, float(1 / 4096 * m.float())
+
+
+def _unificar(a, b) -> tuple[bool, float]:
+    """a8_q4.unificar_escalas sobre dos lineales servidas: (s16 [lista], g) cada una."""
+    gmax = max(a[1], b[1])
+    peor, cero, nuevos = 0.0, False, []
+    for s16s, g in (a, b):
+        nl = []
+        for s16 in s16s:
+            exacto = s16.float() * (g / gmax)
+            nuevo = exacto.round()
+            nz = s16 != 0
+            if bool(nz.any()):
+                rel = ((nuevo - exacto).abs() / exacto.clamp_min(1e-30))[nz]
+                peor = max(peor, float(rel.max()))
+                cero = cero or bool((nuevo[nz] == 0).any())
+            nl.append(nuevo.to(torch.int16))
+        nuevos.append(nl)
+    if cero or peor > TOPE_UNIFICAR:
+        return False, peor
+    a[0][:], b[0][:] = nuevos
+    a[1] = b[1] = gmax
+    return True, peor
+
+
+def escalas_a8_servidas(S: dict, tp: int) -> tuple[dict, list]:
+    """Las escalas efectivas (fp32, s16 * global) que usa Marlin W4A8 al servir.
+
+    S: {lineal: escalas del checkpoint}. Devuelve las escalas con la forma de S y, por
+    placa, si se unifico cada par y el mayor cambio relativo. index_qk_proj esta
+    replicada y cada placa la unifica con su qkv_proj: queda la de la placa 0.
+    """
+    out = {
+        n: torch.empty(s.shape, dtype=torch.float32, device=s.device)
+        for n, s in S.items()
+    }
+    informe = []
+    for r, placa in enumerate(_placas_a8(S, tp)):
+        hechas = {}
+        for clave, vistas in placa.items():
+            hechas[clave] = list(_int16_marlin([S[n][ix] for n, ix in vistas]))
+        fila = {"placa": r}
+        for x, y in (("qkvz", "ba"), ("qkv", "index_qk")):
+            if x in hechas and y in hechas:
+                fila[f"{x}+{y}"] = _unificar(hechas[x], hechas[y])
+        informe.append(fila)
+        for clave, vistas in placa.items():
+            if clave == "index_qk" and r > 0:
+                continue
+            s16s, g = hechas[clave]
+            for (n, ix), s16 in zip(vistas, s16s, strict=True):
+                out[n][ix] = s16.float() * g
+    return out, informe
+
+
+def pesos_a8_servidos(tens: dict, i: int, nombres, tp: int) -> tuple[dict, list]:
+    """Como `pesos_efectivos` pero con las escalas de `escalas_a8_servidas`."""
+    pref = f"{PREF}layers.{i}."
+    Q, S = {}, {}
+    if set(EXPERTOS) & set(nombres):
+        Qgu, Sgu, Qd, Sd = cuant.leer_expertos(tens, pref + "mlp.experts")
+        Q[EXPERTOS[0]], S[EXPERTOS[0]] = Qgu, Sgu
+        Q[EXPERTOS[1]], S[EXPERTOS[1]] = Qd, Sd
+    for nombre in nombres:
+        if nombre not in EXPERTOS:
+            Q[nombre], S[nombre] = cuant.leer_lineal(tens, pref + nombre)
+    negativas = [n for n, s in S.items() if bool((s < 0).any())]
+    if negativas:
+        raise ValueError(f"--a8-servido: escalas negativas en {negativas}")
+    efectivas, informe = escalas_a8_servidas(S, tp)
+    out = {n: cuant.decuant(Q[n], efectivas[n]) for n in nombres if n in Q}
+    return out, informe
+
+
 # ----------------------------------------------------------------- simulacion
 
 
@@ -842,24 +1007,35 @@ def _repetir(x: torch.Tensor, n: int) -> torch.Tensor:
     return x if n == 1 else x.repeat_interleave(n, dim=1)
 
 
-def atencion_float(q, k, v, mascara, escala, trozo=TROZO_ATENCION) -> torch.Tensor:
+def _bf16(x: torch.Tensor) -> torch.Tensor:
+    return x.to(torch.bfloat16).float()
+
+
+def atencion_float(
+    q, k, v, mascara, escala, trozo=TROZO_ATENCION, bf16=False
+) -> torch.Tensor:
     """softmax(q k^T * escala + mascara) v en fp32; q [B, H, L, D], k/v [B, KV, L, D].
 
     Por trozos de `trozo` consultas: con L = 4096 y 16 cabezas, los pesos de una
     ventana entera son 1 GiB en fp32 por ventana (y otro tanto el softmax); por
     trozos de 512, 128 MiB. Cada fila del softmax es la misma cuenta.
 
+    Con `bf16`, q, k, v y las probabilidades redondeadas a bf16 y las cuentas en fp32
+    (los productos de dos bf16 son exactos en fp32): una atencion flash en bf16.
+
     Devuelve [B, L, H, D] (como las funciones de atencion de transformers).
     """
+    a_float = _bf16 if bf16 else (lambda x: x.float())
     n = q.shape[1] // k.shape[1]
-    k, v = _repetir(k.float(), n), _repetir(v.float(), n)
+    k, v = _repetir(a_float(k), n), _repetir(a_float(v), n)
     out = []
     for i in range(0, q.shape[2], trozo):
-        w = q[:, :, i : i + trozo].float() @ k.mT * escala
+        w = a_float(q[:, :, i : i + trozo]) @ k.mT * escala
         if mascara is not None:
             m = mascara if mascara.shape[-2] == 1 else mascara[..., i : i + trozo, :]
             w = w + m.float()
-        out.append(w.softmax(-1) @ v)
+        p = w.softmax(-1)
+        out.append((_bf16(p) if bf16 else p) @ v)
         del w
     return torch.cat(out, 2).transpose(1, 2)
 
@@ -986,6 +1162,12 @@ class Simulador(referencia.Observador):
         self.tabla: dict[str, dict] = {}
         self._cache = (None, None)
         self.hc_registro: dict[str, dict] = {}
+        # --a8-servido: lineales de la capa cargada con peso fp32 y entrada sin
+        # redondear, el dtype del modelo, los ganchos de salida y lo que se unifico.
+        self.exactas: set[str] = set()
+        self.dtype = None
+        self._asas: list = []
+        self.unificadas: dict[int, list] = {}
 
     def _datos(self, i: int):
         if self._cache[0] != i:
@@ -1007,7 +1189,14 @@ class Simulador(referencia.Observador):
             tens, self.escalas = self._datos(i)
         en_bf16, en_int8 = self.r.mixta_en(i)
         w4 = [n for n in self.plan.cuantizadas(tipo) if n not in en_bf16 | en_int8]
-        nuevos = pesos_efectivos(tens, i, w4)
+        self.exactas = set()
+        if self.r.a8_servido:
+            nuevos, self.unificadas[i] = pesos_a8_servidos(tens, i, w4, self.r.tp)
+            self.exactas = {
+                n for n in w4 if (self.plan.entrada(i, n) or (0, None))[1] == "token"
+            }
+        else:
+            nuevos = pesos_efectivos(tens, i, w4)
         for nombre in self.plan.cuantizadas(tipo):
             if nombre in en_int8:
                 W, rot = _peso(modulo, nombre), self.plan.rotacion(nombre, i)
@@ -1026,7 +1215,13 @@ class Simulador(referencia.Observador):
             self._indexer(modulo, fila)
         for nombre, W in nuevos.items():
             p = _peso(modulo, nombre)
-            p.data = W.to(p.device, p.dtype)
+            if self.dtype is None:
+                self.dtype = p.dtype
+            exacta = nombre in self.exactas
+            p.data = W.to(p.device, torch.float32 if exacta else p.dtype)
+            if exacta and nombre not in EXPERTOS:
+                sub = modulo.get_submodule(nombre)
+                self._asas.append(sub.register_forward_hook(self._salida))
         if tipo != "linear_attention" and self.r.kv != "fp":
             att = modulo.self_attn
             att.config = copy.copy(att.config)
@@ -1104,7 +1299,10 @@ class Simulador(referencia.Observador):
         if hacer is None:
             return None
         rot, modo, fam, partes = hacer
-        y = x.float()
+        exacta = nombre in self.exactas
+        # La entrada de una lineal exacta viene en fp32 si la escribio otra exacta
+        # (gate_up -> down de los expertos): el kernel la deja en el dtype del modelo.
+        y = x.to(self.dtype).float() if exacta else x.float()
         if rot is not None:
             y = cuant.rotar(y, *rot)
         if modo == "token":
@@ -1112,7 +1310,10 @@ class Simulador(referencia.Observador):
         elif modo == "estatica":
             amax, amax_rot = self.escalas[familia_hess(nombre)]
             y = cuant.q8_estatico(y, (amax if rot is None else amax_rot) / 127)
-        return y.to(x.dtype)
+        return y if exacta else y.to(x.dtype)
+
+    def _salida(self, _m, _args, y):
+        return y.to(self.dtype)
 
     def entrada(self, paso, nombre, x, experto=None):
         if paso.tipo != "capa":
@@ -1121,6 +1322,9 @@ class Simulador(referencia.Observador):
 
     def fin_paso(self, paso) -> None:
         m, self.modulo = getattr(self, "modulo", None), None
+        for a in self._asas:
+            a.remove()
+        self._asas = []
         soltar(m)
 
     def atencion(self, module, q, k, v, mascara, escala, kw):
@@ -1130,7 +1334,7 @@ class Simulador(referencia.Observador):
         else:
             kd = kv_int8_rotada(k, self.r.kv_rot in ("k", "kv"))
             vd = kv_int8_rotada(v, self.r.kv_rot == "kv")
-            out = atencion_float(q, kd, vd, mascara, escala)
+            out = atencion_float(q, kd, vd, mascara, escala, bf16=self.r.atencion_bf16)
         fila = self.tabla[self.paso.nombre]
         fila["att_num"] = fila.get("att_num", 0.0) + float((out - ref).square().sum())
         fila["att_den"] = fila.get("att_den", 0.0) + float(ref.square().sum())
@@ -1193,6 +1397,29 @@ def informar_hc(sim, receta, a, panel) -> None:
     print(texto, flush=True)
     if panel is not None:
         panel.anotar(f"{'ok' if filas else 'MAL'} {texto}")
+
+
+def informar_a8(sim, panel) -> str:
+    """Con --a8-servido: los pares que la placa dejo sin unificar y el mayor cambio de
+    una escala al unificar (el log de a8_q4.al_cargar al arrancar)."""
+    sueltas, peor = [], 0.0
+    for capa, placas in sorted(sim.unificadas.items()):
+        for fila in placas:
+            for par, (hecho, p) in _pares(fila):
+                if hecho:
+                    peor = max(peor, p)
+                else:
+                    sueltas.append(f"c{capa:02d} placa {fila['placa']} {par} ({p:.1e})")
+    texto = (f"a8-servido: {len(sim.unificadas)} capas, cambio maximo al unificar "
+             f"{peor:.2e}, sin unificar {len(sueltas)} {' '.join(sueltas)}")
+    print(texto, flush=True)
+    if panel is not None:
+        panel.anotar(f"{'ok' if sim.unificadas else 'MAL'} {texto}")
+    return texto
+
+
+def _pares(fila: dict):
+    return [(k, v) for k, v in fila.items() if k != "placa"]
 
 
 def romper_ciclos(modulo) -> None:
@@ -1682,6 +1909,10 @@ def agregar_receta(ap) -> None:
                     "--pesos-rotados-de, los pesos rotados solo de esas capas)")
     ap.add_argument("--lm-head", default="bf16", choices=list(LM_HEAD),
                     help="int4a8 = como se sirve (PN139)")
+    ap.add_argument("--a8-servido", action="store_true",
+                    help="escalas int16 de Marlin W4A8 por placa y cuenta exacta")
+    ap.add_argument("--atencion-bf16", action="store_true",
+                    help="atencion con KV int8 en bf16 (q, K, V y P)")
 
 
 def nucleo_de(pasos) -> tuple[int, int] | None:
@@ -1729,6 +1960,8 @@ def receta_de(a, pasos, **forzar) -> Receta:
         pesos_capas=getattr(a, "pesos_capas", ""),
         lm_head=getattr(a, "lm_head", "bf16"),
         rotar_capas=getattr(a, "rotar_capas", ""),
+        a8_servido=getattr(a, "a8_servido", False),
+        atencion_bf16=getattr(a, "atencion_bf16", False),
     )
     campos.update(forzar)
     return Receta(**campos)
@@ -1969,6 +2202,8 @@ def _main(a, ap, panel) -> None:
     r = referencia.informar(c, a, resp)
     if receta.hc_lectura:
         informar_hc(sim, receta, a, panel)
+    if receta.a8_servido:
+        informar_a8(sim, panel)
     if receta.pesos_bf16 or receta.pesos_int8 or a.pesos_rotados_de:
         # Los errores del informe son los del checkpoint entero: con pesos mezclados
         # no son los de esta corrida y no se copian.
