@@ -15,6 +15,13 @@ pone las dos al lado, pareadas por posicion:
 Solo CPU, lee los estados con mmap.
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/capas_pares_q4.py
+
+Con ``--top DIR`` (y nada mas): el top-20 de los logits finales de cada estado en
+``DIR/NOMBRE.npz`` (formato de referencia.py: top_ids, top_lp, lp_real), los tokens
+en ``DIR/tokens.npy`` y cada ``--recortar NPZ`` (referencia, simulador o servido de
+calib.eval) cortado a esas ventanas y posiciones en ``DIR/``, para puntuarlos todos
+juntos con ``analizar_hc_kl.py`` (los estados de capas son las primeras posiciones de
+las primeras ventanas de calib.eval: en un modelo causal, las mismas).
 """
 
 import argparse
@@ -94,12 +101,56 @@ def kl_finales(ultimos: dict, logprobs, trozo: int = BLOQUE) -> dict:
     return kl
 
 
+def top_k(lp: np.ndarray, reales: np.ndarray, k: int = 20) -> dict:
+    """top_ids/top_lp [n, k] por logprob descendente y lp_real [n] de lp [n, V]."""
+    ids = np.argsort(-lp, -1, kind="stable")[:, :k]
+    return {"top_ids": ids.astype(np.int32),
+            "top_lp": np.take_along_axis(lp, ids, -1).astype(np.float32),
+            "lp_real": lp[np.arange(len(lp)), reales].astype(np.float32)}
+
+
+def recortar(z: dict, S: int, L1: int) -> dict:
+    """Las primeras S ventanas y L1 posiciones de un .npz de top-K ([N, L-1, ...]);
+    ``ventanas``/``siguiente`` ([N, L]) a L1 + 1."""
+    out = {}
+    for k, v in z.items():
+        if k in ("ventanas", "siguiente"):
+            out[k] = v[:S, : L1 + 1]
+        else:
+            out[k] = v[:S, :L1]
+    return out
+
+
+def escribir_top(ultimos: dict, logprobs, tokens: np.ndarray, dir_: pathlib.Path,
+                 k: int = 20, trozo: int = BLOQUE) -> None:
+    """``DIR/NOMBRE.npz`` con el top-k de cada estado [S, L, ancho]; tokens [S, L+1]."""
+    dir_.mkdir(parents=True, exist_ok=True)
+    np.save(dir_ / "tokens.npy", tokens)
+    for n, h in ultimos.items():
+        S, L = h.shape[:2]
+        partes = {c: [] for c in ("top_ids", "top_lp", "lp_real")}
+        for s in range(S):
+            fila = {c: [] for c in partes}
+            for p0 in range(0, L, trozo):
+                t = top_k(logprobs(h[s, p0 : p0 + trozo]),
+                          tokens[s, p0 + 1 : p0 + trozo + 1], k)
+                for c in partes:
+                    fila[c].append(t[c])
+            for c in partes:
+                partes[c].append(np.concatenate(fila[c]))
+        np.savez(dir_ / f"{n}.npz", **{c: np.stack(v) for c, v in partes.items()})
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--trabajo", default=str(TRABAJO))
     ap.add_argument("--mascara", default=str(DATOS / "calib.eval_resp.npy"))
     ap.add_argument("--despegue", type=float, default=1.05)
     ap.add_argument("--hilos", type=int, default=8)
+    ap.add_argument("--top", default="", help="DIR: top-20 de los estados (ver arriba)")
+    ap.add_argument("--recortar", nargs="*", default=[],
+                    help="con --top: .npz de calib.eval a cortar en DIR")
+    ap.add_argument("--ventanas", default=str(DATOS / "calib.eval.npy"))
     a = ap.parse_args()
     import torch
 
@@ -111,6 +162,26 @@ def main() -> None:
     modelo = ref.Modelo(DATOS / "q4-bf16", DATOS / "q4-fp8", "cpu", "fp32",
                         DATOS / "q4-ediciones" / "yanauto" / "edit_basis.safetensors")
     capas = modelo.cfg.num_hidden_layers
+    if a.top:
+        fin = modelo.final()
+        ultimos = {n: leer(trabajo, n, capas - 1) for n in NOMBRES}
+        S, L = next(iter(ultimos.values())).shape[:2]
+        tokens = np.load(a.ventanas)[:S, : L + 1].astype(np.int64)
+
+        def lp_top(h):
+            with torch.no_grad():
+                return fin(torch.from_numpy(np.ascontiguousarray(h))).float(
+                    ).log_softmax(-1).numpy()
+
+        dir_ = pathlib.Path(a.top)
+        escribir_top(ultimos, lp_top, tokens, dir_)
+        for r in a.recortar:
+            z = recortar(dict(np.load(r)), S, L)
+            if "ventanas" in z and not (z["ventanas"] == tokens).all():
+                raise SystemExit(f"{r}: sus ventanas no son las de capas")
+            np.savez(dir_ / pathlib.Path(r).name, **z)
+        print(f"top-20 de {sorted(ultimos)} y {len(a.recortar)} recortes en {dir_}")
+        return
     print("capa\tres_vllm\tres_w4_16\tres_directa\tattn_vllm\tattn_w4_16\t"
           "attn_directa\tmlp_vllm\tmlp_w4_16\tmlp_directa")
     despega = None

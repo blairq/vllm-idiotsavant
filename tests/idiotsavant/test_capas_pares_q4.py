@@ -75,3 +75,20 @@ def test_diferencia_pareada_en_los_logits(tmp_path):
         else:
             assert abs(media) < 3 * max(ee, 1e-9) + 1e-6
     assert x["vllm"].shape == (S, L, A)
+
+
+def test_top_y_recortes(tmp_path):
+    """El top-k de cada estado sale con el token real de la posicion siguiente y el
+    recorte deja las primeras ventanas y posiciones de un .npz de calib.eval."""
+    x = _estados(tmp_path, 0.03)
+    tokens = np.random.default_rng(1).integers(0, V, (S, L + 1))
+    ultimos = {n: cp.leer(tmp_path, n, 0) for n in cp.NOMBRES}
+    cp.escribir_top(ultimos, _logprobs, tokens, tmp_path / "top", k=4)
+    z = np.load(tmp_path / "top" / "vllm.npz")
+    assert z["top_ids"].shape == (S, L, 4)
+    lp = _logprobs(x["vllm"][1, 7:8])[0]
+    assert z["top_ids"][1, 7, 0] == lp.argmax()
+    assert np.isclose(z["lp_real"][1, 7], lp[tokens[1, 8]], atol=1e-5)
+    grande = {"top_ids": np.zeros((5, 900, 3)), "ventanas": np.zeros((5, 901))}
+    r = cp.recortar(grande, S, 100)
+    assert r["top_ids"].shape == (S, 100, 3) and r["ventanas"].shape == (S, 101)
