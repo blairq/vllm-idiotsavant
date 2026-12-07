@@ -306,6 +306,25 @@ El camino servido de `int8rg` lo implementa otro worktree.
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.
 
+### Plan de unión de las ramas (07-12, escrito, sin hacer)
+
+Simulado con `git merge-tree` sobre `claude/qwen4-looped-sm86` en f393b9c695 (sin
+tocar ramas ni árbol). Cada rama sola contra la principal une sin conflictos salvo
+`cublas`; en cadena, en este orden:
+
+| paso | rama | conflictos (bloques) | cómo | tests de CPU después |
+| --- | --- | --- | --- | --- |
+| 1 | `claude/qwen4-w4` | ninguno (746b8b81f9 ya está igual) | — | `test_llave_a8_q4`, `test_llave_gemv_q4`, `test_gemv_q4_cpu`, `test_ar_att_q4_cpu`, `test_perfil_q4`, `test_tiempos_q4`, `test_decisiones_q4` (**falla a propósito**: `gemv_q4.py` compara `MarlinA8Q4Kernel` por nombre; anotarlo en el bloque `ganchos`) |
+| 2 | `claude/qwen4-qsa-prefill` | `COMO_PROBAR.md` (1) | filas nuevas de las dos ramas | `test_qsa_prefill_q4_cpu`, `test_sk57_sk58`, `test_decisiones_q4` |
+| 3 | `claude/qwen4-micro` | `ESTADO.md` (1), `envs.py` (1) | las dos: variables nuevas una tras otra | `test_gdn_sk70_q4_cpu`, `test_llave_gdn_q4`, `test_sk70_emu`, `test_decisiones_q4` |
+| 4 | `claude/qwen4-cublas` (trae el commit de `hc-fusion`, 05314b2852, y copias de c731dc6019 y cbb020d5a5) | `simular_w4a8.py` (12), `test_q4_simular.py` (2), `COMO_PROBAR.md` (3), `ESTADO.md` (2), `envs.py` (2), `llaves_q4.py` (1), `model.py` (1) | todos son agregados de los dos lados: quedarse con los dos (`ple_proy` junto a `ple`/`ple_original`/`ple_codigos`; en `model.py` el gancho de GEMV y después el de lm_head int8) | `test_lm_head_int8_q4_cpu`, `test_ple_proy_int8_q4_cpu`, `test_q4_simular`, `test_q4_estudio_ple`, `test_pruebas_q4`, `test_perfil_q4`, `test_decisiones_q4` |
+| 5 | `claude/qwen4-hc-fusion` | nada que unir después del paso 4 | — | — |
+| 6 | `claude/qwen4-hc-a8` | sin commits: el trabajo (SK-80, `--hc-a8`) está sin commitear en `wt/hc-a8` | primero el commit allá; tocará `envs.py`, `llaves_q4.py`, `hc_int8_q4.py`, `llave_hc_int8_q4.py`, `test_pruebas_q4.py` | `test_hc_int8_q4_cpu`, `test_sk80_cpu`, `test_pruebas_q4`, `test_decisiones_q4` |
+
+Al final, la suite de CPU entera en un proceso (`CUDA_VISIBLE_DEVICES=` … `pytest
+tests/idiotsavant --confcutdir=tests/idiotsavant -p no:cacheprovider`). Ninguna llave
+nueva entra en la candidata por unirse: eso va por `DECISIONES.md`.
+
 ## Al arrancar en la máquina
 
 - **Entorno**: el que ya tiene el repo. Hace falta torch con CUDA y un transformers que
