@@ -4,7 +4,25 @@ Orden del dueño (07-12): primero una lista; después cada pieza **sola sobre la
 candidata**, de a una corrida, por el panel y con `--fondo`. Al final, todas las que
 funcionaron y ganaron juntas, y después dflash con 8 filas más la fila 16.
 
-Cómo se corre cada fila:
+Ajuste del dueño (07-12, "meté muchas cosas a la vez"): las corridas van en TANDAS, y
+cada fila cita la tanda que la probó.
+
+- Corrida 0: la candidata sola.
+- Tanda A, las que no cambian números (filas 3, 4, 5, 7, 8, 9, 10): candidata +
+  `--router-m --gdn-sin-ceros --ple-conv-sk --ar-att --suma-slots --qsa-sig
+  --qsa-prefill-sk`.
+- Tanda B: A + `--hc-a8 --gdn-sk71 --ple-int4 --lm-head-int8` (filas 1, 2, 6, 11)
+  sobre `q4-w4r368-ple4`.
+- Tanda C, las que no caben en B, juntas donde sean compatibles: `--ple-proy-int8`
+  sobre la tabla FP8, `--gdn-sk70`, `--gemv`; la rotación fundida con `--gdn-sk71`
+  (filas 12 a 15; dos corridas si hace falta).
+- Después dflash con 8 filas y B, más `verif_exacta_q4.py` (fila 16).
+
+Antes de cada tanda va la prueba CPU en el modelo chico con exactamente esas llaves
+juntas, hasta verde. Si una tanda falla en la placa: su fila textual, el arreglo en
+CPU, y se repite la tanda. Solo si no se ve cuál falla, se parte en dos.
+
+Cómo se corre cada fila (antes de las tandas; vale para la herramienta y las llaves):
 
 - Herramienta: `pruebas_q4.py base`, la misma en todas las filas. Da tg y pp con
   ~1.500 tokens de prompt y con ~10k, coherencia y consistencia, en unos minutos
