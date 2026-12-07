@@ -193,7 +193,9 @@ def _datos_t(T, filas_wd, semilla, pendiente):
 @pytest.mark.parametrize("filas_wd", [272, 256])
 @pytest.mark.parametrize("pendiente", [True, False])
 @pytest.mark.parametrize("T", [1, 2, 3, 8, 9, 16])
-def test_sk81_bit_a_bit(T, pendiente, filas_wd):
+@pytest.mark.parametrize("pro", [True, False])
+def test_sk81_bit_a_bit(T, pendiente, filas_wd, pro):
+    """pro: a int16 en el prologo de up (cada bloque) o en sk81_a16 (una vez por fila)."""
     from vllm.idiotsavant import hc_int8_q4 as h8
 
     d = _datos_t(T, filas_wd, 8100 + T + filas_wd + pendiente, pendiente)
@@ -201,7 +203,7 @@ def test_sk81_bit_a_bit(T, pendiente, filas_wd):
     t = {k: base._t(v) for k, v in d.items()}
     sal = h8.lectura_cuda81(
         t["h"], t["y"] if pendiente else None, t["iny"] if pendiente else None,
-        t["w"], pw["qd"], pw["sd"], pw["qu"], pw["su"], EPS)
+        t["w"], pw["qd"], pw["sd"], pw["qu"], pw["su"], EPS, pro=pro)
     torch.cuda.synchronize()
     _comparar(sal, d, pw, filas_wd)
 
@@ -309,16 +311,18 @@ def test_ablacion_por_partes():
         fr, ti = us(f)
         print(f"ablacion {nombre} frio {fr:.2f} us tibio {ti:.2f} us")
 
-    fases81 = {"entero": (0, 1, 2), "solo norma": (0,), "solo down": (1,),
-               "solo up (con a int16)": (2,)}
+    fases81 = {"entero": ((0, 1, 2), None), "entero a16 en up": ((0, 1, 2), True),
+               "entero a16 aparte": ((0, 1, 2), False), "solo norma": ((0,), None),
+               "solo down": ((1,), None), "solo up con a16 en up": ((2,), True),
+               "solo a16 aparte + up": ((2,), False)}
     for T in (1, 2, 4, 8, 16):
         h = torch.randn((T, HC * HS), generator=g, device=DEV).bfloat16()
         y = torch.randn((T, HS), generator=g, device=DEV).bfloat16()
         iny = torch.randn((T, HC), generator=g, device=DEV).bfloat16()
-        for nombre, fases in fases81.items():
-            def f(p, fases=fases):
+        for nombre, (fases, pro) in fases81.items():
+            def f(p, fases=fases, pro=pro):
                 h8.lectura_cuda81(h, y, iny, p["w"], p["qd"], p["sd"], p["qu"], p["su"],
-                                  EPS, fases=fases)
+                                  EPS, fases=fases, pro=pro)
 
             fr, ti = us(f)
             print(f"ablacion SK-81 T={T} {nombre} frio {fr:.2f} us tibio {ti:.2f} us")

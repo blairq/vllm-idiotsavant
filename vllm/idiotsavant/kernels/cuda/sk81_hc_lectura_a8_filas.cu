@@ -14,6 +14,10 @@
 //       carga; el bloque 0 escribe zi); up con mma u8/s8 x s8 (a int16 = 256 hi + lo, hi s8 y lo
 //       u8: dos mma, exacto), lg = (f(acc) ea) su, sigmoide de cada elemento y promedio de streams
 //       (cadena de fma por s).
+//   Con mas de FILAS_PRO filas (hc_int8_q4), a int16 va aparte: sk81_a16 (T bloques, uno por
+//       fila) la escribe una vez en aq/ea y sk81_up_aq la lee, en vez de rehacerla en cada uno de
+//       los 128 bloques de up (cada bloque necesita las filas enteras: la Hadamard 256 y el maximo
+//       son de toda la fila).
 // La K de cada mma va con la misma permutacion en A y en B (cada hilo 8 bytes seguidos), como
 // SK-56: los pesos quedan como en la conversion de hc_int8_q4.
 // La version persistente de un lanzamiento con 3 barreras (commit 34f3aa4778) daba lo mismo pero
@@ -27,6 +31,10 @@
 // SASS-FP sk81_up: aritmetica=343 conversion=76
 // (sk81_up repite 8 veces en el codigo, desenrollada, la cuenta de z y silu de cada canal del
 // hilo: es el mismo trabajo en ejecucion que antes, no mas.)
+// PTX-FP sk81_up_aq: aritmetica=101 conversion=13 movimiento=39
+// SASS-FP sk81_up_aq: aritmetica=93 conversion=13
+// PTX-FP sk81_a16: aritmetica=42 conversion=14 movimiento=25
+// SASS-FP sk81_a16: aritmetica=40 conversion=14
 // PTX-FP sk81_piso: 0
 // SASS-FP sk81_piso: 0
 #include <cuda_bf16.h>
@@ -85,6 +93,11 @@ __device__ __forceinline__ float z_de(const int* q, const float* ex, unsigned k,
 __device__ __forceinline__ void cp8(void* dst, const void* src) {
     const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(d), "l"(src));
+}
+
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
 }
 
 __device__ __forceinline__ void mma_s8(int* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
@@ -449,10 +462,11 @@ sk81_norma(Arg A)
     norma_q8(A, blockIdx.x >> 2, blockIdx.x & 3, S);
 }
 
-extern "C" __global__ void __launch_bounds__(256)
-sk81_up(Arg A)
+// Con PRO, a int16 de las T filas en el prologo (cada bloque, un warp por fila: sin lanzamiento
+// aparte, pero el trabajo se repite en los 128 bloques); sin PRO, aq y ea de sk81_a16 (global).
+template <bool PRO>
+__device__ __forceinline__ void up_cuerpo(const Arg& A, CUp& S)
 {
-    __shared__ __align__(16) CUp S;
     const unsigned b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
     const unsigned g = lane >> 2, tg = lane & 3;
     const int T = A.T;
@@ -463,9 +477,17 @@ sk81_up(Arg A)
     for (int kk = 0; kk < 8; ++kk) cp8(&S.wu[wp][kk][lane], src + kk * 32);
     asm volatile("cp.async.commit_group;\n" ::);
     const float2 su2 = *reinterpret_cast<const float2*>(A.su + sB * 2048 + c0 + u * 8 + tg * 2);
-    // mientras: a int16 de cada fila, un warp por fila
+    if (PRO) {
+        // mientras: a int16 de cada fila, un warp por fila
 #pragma unroll 1
-    for (unsigned t = wp; t < (unsigned)T; t += 8) a16_warp(A, t, S.aq[t], &S.ea[t], b == 0);
+        for (unsigned t = wp; t < (unsigned)T; t += 8) a16_warp(A, t, S.aq[t], &S.ea[t], b == 0);
+    } else {
+        // aq [T][256] int16 de la global (16 bytes por pedido) y ea
+        for (unsigned i = tid; i < (unsigned)T * 32; i += 256)
+            cp16(&S.aq[i >> 5][(i & 31) * 8], A.aq + (size_t)i * 8);
+        if (tid < (unsigned)T) S.ea[tid] = __ldcg(A.ea + tid);
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
     asm volatile("cp.async.wait_all;\n" ::);
     __syncthreads();
     int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0};
@@ -507,6 +529,107 @@ sk81_up(Arg A)
         A.ent[(size_t)r * 2048 + c0 + cc] = __float2bfloat16_rn(__fmul_rn(m, 0.25f));
     }
 }
+
+extern "C" __global__ void __launch_bounds__(256)
+sk81_up(Arg A)
+{
+    __shared__ __align__(16) CUp S;
+    up_cuerpo<true>(A, S);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+sk81_up_aq(Arg A)
+{
+    __shared__ __align__(16) CUp S;
+    up_cuerpo<false>(A, S);
+}
+
+// sk81_a16 (T bloques, uno por fila t; con mas de FILAS_PRO filas): z, silu y a -> int16 de la
+// fila con 256 hilos (la cuenta de SK-80, la misma que a16_warp); aq, ea y zi a la global, una vez.
+struct CA16 {
+    unsigned sem[8];
+    int buf[256];
+};
+
+extern "C" __global__ void __launch_bounds__(256)
+sk81_a16(Arg A)
+{
+    __shared__ CA16 S;
+    const unsigned t = blockIdx.x;
+    const int* __restrict__ acc = A.acc;
+    const float* __restrict__ ex = A.ex;
+    const float* __restrict__ sd = A.sd;
+    const int8_t* __restrict__ sg_u = A.sg_u;
+    short* __restrict__ aq = A.aq;
+    float* __restrict__ ea = A.ea;
+    __nv_bfloat16* __restrict__ zi = A.zi;
+    const int C = A.C;
+    unsigned* sem = S.sem;
+    int* buf = S.buf;
+    const unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    const int* q = acc + (size_t)t * 4 * COLP;
+    const float* e4 = ex + t * 4;
+    const float zk = z_de<true>(q, e4, tid, sd[tid]);
+    if (tid < 4 && C > 256)
+        zi[t * 4 + tid] = __float2bfloat16_rn(z_de<true>(q, e4, 256 + tid, sd[256 + tid]));
+    const float vv = __fmul_rn(zk, 0.25f);
+    const float a = __fmul_rn(vv, rec_det(__fadd_rn(1.f, exp_det(-vv))));
+    const unsigned ba = __float_as_uint(a);
+    const unsigned e = min((ba >> 23) & 255u, 254u);
+    const unsigned mag = (((e + 255u) >> 8) << 23) | (ba & 0x7FFFFFu);
+    const unsigned eea = max(e, 1u);
+    unsigned em = eea;
+#pragma unroll
+    for (int m = 16; m; m >>= 1) em = max(em, __shfl_xor_sync(0xffffffffu, em, m));
+    if (lane == 0) sem[wp] = em;
+    __syncthreads();
+    unsigned Ea = 64;
+#pragma unroll
+    for (int w2 = 0; w2 < 8; ++w2) Ea = max(Ea, sem[w2]);
+    const unsigned k = min(Ea - eea + 2u, 31u);
+    const unsigned mm = (mag + (1u << (k - 1))) >> k;
+    const unsigned nega = (ba >> 31) ^ (((unsigned)(int)sg_u[tid] >> 31) & 1u);
+    int va = (int)((mm ^ (0u - nega)) + nega);
+#pragma unroll
+    for (int kk = 0; kk < 5; ++kk) {
+        const int n = -(int)((lane >> kk) & 1u);
+        const int o = __shfl_xor_sync(0xffffffffu, va, 1 << kk);
+        va = o + ((va ^ n) - n);
+    }
+    buf[wp * 32 + lane] = va;
+    __syncthreads();
+    int ua = 0;
+#pragma unroll
+    for (unsigned w2 = 0; w2 < 8; ++w2) {
+        const int n = -(int)(__popc(wp & w2) & 1);
+        ua += (buf[w2 * 32 + lane] ^ n) - n;
+    }
+    const int na = ua >> 31;
+    const unsigned aua = (unsigned)((ua ^ na) - na);
+    unsigned mx = aua;
+#pragma unroll
+    for (int m = 16; m; m >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, m));
+    __syncthreads();
+    if (lane == 0) sem[wp] = mx;
+    __syncthreads();
+    unsigned umax = 1;
+#pragma unroll
+    for (int w2 = 0; w2 < 8; ++w2) umax = max(umax, sem[w2]);
+    unsigned long long resto = 65534ull * aua + umax;
+    unsigned qq = 0;
+#pragma unroll
+    for (int bit = 14; bit >= 0; --bit) {
+        const unsigned long long d = (unsigned long long)umax << (bit + 1);
+        const unsigned long long cabe = resto >= d;
+        resto -= d & (0ull - cabe);
+        qq |= (unsigned)cabe << bit;
+    }
+    const unsigned neg = (unsigned)ua >> 31;
+    aq[t * 256 + tid] = (short)((qq ^ (0u - neg)) + neg);
+    if (tid == 0)
+        ea[t] = __fmul_rn(__fmul_rn((float)umax, C16), __int_as_float((int)(Ea - 21u) << 23));
+}
+
 // Solo medida (el piso de la prueba de kernel): lee n16 bloques de 16 bytes una vez, con la
 // grilla que se le de, y escribe un xor por bloque (que no se elimine la lectura). n16 = 0: el
 // costo de un lanzamiento vacio.

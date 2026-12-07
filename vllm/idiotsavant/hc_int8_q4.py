@@ -512,7 +512,10 @@ FILAS_A8 = 16
 FILAS_SK81 = 8
 _sk81_sirve = [True]
 _CU81 = "sk81_hc_lectura_a8_filas.cu"
-_ENTRADAS81 = ("sk81_norma", "sk81_down", "sk81_up")
+_ENTRADAS81 = ("sk81_norma", "sk81_down", "sk81_up", "sk81_a16", "sk81_up_aq")
+# Hasta FILAS_PRO filas, a int16 va en el prologo de up (cada bloque la rehace: sin
+# lanzamiento aparte); con mas, sk81_a16 la hace una vez por fila y up la lee.
+FILAS_PRO = 1
 TAREAS_DOWN81 = 68
 SHARED_DOWN81 = 69632
 _sk81: dict = {}
@@ -544,15 +547,20 @@ class _Arg81(__import__("ctypes").Structure):
         + [("eps", __import__("ctypes").c_float)])
 
 
-def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=(0, 1, 2)):
+def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=(0, 1, 2),
+                   pro=None):
     """(ho, xn, entrada, z de inject o None) de 1 a FILAS_A8 filas en tres lanzamientos
-    (SK-81), bit a bit sk80_emu.sk80 con T filas. Con rep, h es [T, 2048] para los 4
-    streams. fases: solo para medir cada lanzamiento por separado."""
+    (norma, down, up con a int16 en el prologo: pro) o cuatro (norma, down, a16, up),
+    SK-81, bit a bit sk80_emu.sk80 con T filas. Con rep, h es [T, 2048] para los 4
+    streams. pro None: hasta FILAS_PRO filas. fases (0 norma, 1 down, 2 up con su a16):
+    solo para medir cada lanzamiento por separado."""
     from vllm.idiotsavant import hc_q4
 
     T = h.shape[0]
     assert 1 <= T <= FILAS_A8, T
-    kn, kd, ku = _sk81_placa(h.device, defs)
+    kn, kd, ku, ka, kua = _sk81_placa(h.device, defs)
+    if pro is None:
+        pro = T <= FILAS_PRO
     assert h.dtype == torch.bfloat16 and h.is_contiguous()
     assert h.shape[1] == (HS if rep else HC * HS)
     assert w.dtype == torch.bfloat16 and w.numel() == HC * HS and w.is_contiguous()
@@ -582,17 +590,22 @@ def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=
     xq = torch.empty((T, HC * HS), dtype=torch.int8, device=dev)
     ex = torch.empty((T, HC), dtype=torch.float32, device=dev)
     acc = torch.empty((T, HC, COL_PASO), dtype=torch.int32, device=dev)
+    aq = torch.empty((T, RANGO), dtype=torch.int16, device=dev)
+    ea = torch.empty(T, dtype=torch.float32, device=dev)
     ent = h.new_empty((T, HS))
     zi = h.new_empty((T, HC)) if C > RANGO else None
     p = [x.data_ptr() for x in (h, ho, xn, y, iny, w, qd, sg_d, xq, ex, acc, sd, qu, su, sg_u,
-                                ent, ent, ent, zi if zi is not None else ent)]
+                                aq, ea, ent, zi if zi is not None else ent)]
     arg = _Arg81(*p, sy, si, qd.shape[0], C, T, int(rep), float(eps))
     if 0 in fases:
         kn.lanzar((HC * T, 1), [arg])
     if 1 in fases:
         kd.lanzar((TAREAS_DOWN81, 1), [arg], shared=SHARED_DOWN81)
-    if 2 in fases:
+    if 2 in fases and pro:
         ku.lanzar((BLOQUES_SK55, 1), [arg])
+    elif 2 in fases:
+        ka.lanzar((T, 1), [arg])
+        kua.lanzar((BLOQUES_SK55, 1), [arg])
     return ho, xn, ent, zi
 
 
