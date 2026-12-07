@@ -14,12 +14,15 @@ Sin placa y sin correr el modelo: solo la tabla y los ids de token.
              q4-bf16/model-00011): error por fila y por elemento del FP8 servido, y el
              de int8 por fila y de int8 por fila rotada (Hadamard 128 con signos) sobre
              las mismas filas, medidos.
+    variantes el error por fila de cada recuantizacion de VARIANTES_PLE (las de fila)
+             contra el FP8 decodificado y, en la ultima cabeza (la que esta en BF16),
+             contra la original.
 
     Q=tools/idiotsavant/qwen4_looped/estudio_ple.py
     D=../datos
     Q4_MEMORIA=8G .venv/bin/python $Q --fp8 $D/q4-fp8 --bf16 $D/q4-bf16 \\
         --ventanas $D/calib.eval.npy $D/mezcla/eval_27b.npy $D/mezcla/eval_charla.npy \\
-        --salida $D/t/estudio_ple.json --fondo
+        --salida $D/t/estudio_ple.json --codigos $D/t/ple_pq.pt --fondo
 """
 
 from __future__ import annotations
@@ -150,6 +153,245 @@ def fp8_global(x: torch.Tensor, escala: float) -> torch.Tensor:
     return (x / escala).to(torch.float8_e4m3fn).float() * escala
 
 
+# Recuantizaciones de la tabla partiendo del FP8 decodificado (no recuperan lo que el
+# FP8 ya perdio: cada una agrega error sobre el FP8). Sirven de prueba de
+# sensibilidad y para ver que formato mas chico aguanta.
+#   fp8     la tabla servida, tal cual.
+#   int8f   int8 por fila (escala max/127).
+#   int8fr  la fila rotada (signos de la semilla del proyecto por Hadamard 128), int8
+#           por fila, y de vuelta.
+#   int4fr  lo mismo con [-7, 7]: la mitad de bytes que el FP8.
+#   int4g32 int4 [-7, 7] con escala por grupo de 32 (sin rotar): 72 B por fila.
+#   int8fn, int4fn, int4frn  int8f, int4 por fila sin rotar e int4fr con la escala de
+#           la fila corregida para que la norma de la fila quede igual a la del FP8
+#           (restauracion de norma; misma memoria).
+#   int8fh  int8 por fila con GPTQ (la escala de int8f) y la H de la cabeza de la fila:
+#           H_h = V_h^T V_h / |V|^2 + K_h^T K_h / |K|^2, con V_h y K_h las columnas de
+#           value_proj y key_proj que lee esa cabeza (heuristica: la compuerta y las
+#           normas despues de key_proj no entran).
+#   ruido2  FP8 mas un ruido fijo por fila (el mismo cada vez que se lee la fila) de
+#           norma RUIDO_FP8 de la fila: el error del FP8 medido contra la BF16 en
+#           disco, otra vez (el error cuadratico se duplica).
+#   cero    la PLE anulada: cota de cuanto pesa la tabla.
+#   int4g32n int4g32 con la norma de la fila restaurada.
+# Por cabeza (16 cabezas: las 8 primeras leen el 2-grama y las 8 ultimas el 3-grama;
+# todas con los mismos multiplicadores de la capa y cada una con su primo):
+#   int4c2  int4g32n en las cabezas de 2-gramas, int8f en las de 3-gramas.
+#   int4c3  al reves: int4g32n en las de 3-gramas.
+#   int4mA  int4g32n en la primera mitad de cada orden (0-3 y 8-11), int8f el resto.
+#   int4mB  int4g32n en la segunda mitad (4-7 y 12-15), int8f el resto.
+# Desde la original (con --ple-original: la BF16 en disco, solo la ultima cabeza; las
+# filas que no estan en disco quedan en FP8):
+#   bf16c15  la ultima cabeza con sus filas BF16, las demas en FP8.
+#   int8c15o la ultima cabeza en int8 por fila hecho desde la BF16, las demas en FP8.
+# Con codebook (product quantization, sin reentrenar; codebooks de k-means sobre filas
+# del FP8 al azar, `ajustar_pq`, en el archivo de --ple-codigos), con la norma de la
+# fila restaurada (2 B mas por fila):
+#   pq1     subvectores de 8, 256 codigos por posicion: 1 bit por valor (16 B).
+#   pq2     subvectores de 4, 256 codigos por posicion: 2 bits por valor (32 B).
+VARIANTES_PLE = ("fp8", "int8f", "int8fr", "int4fr", "int4g32", "int4g32n", "int8fn",
+                 "int4fn", "int4frn", "int8fh", "ruido2", "cero", "int4c2", "int4c3",
+                 "int4mA", "int4mB", "bf16c15", "int8c15o", "pq1", "pq2")
+PQ = {"pq1": 8, "pq2": 4}
+CODIGOS: dict[str, torch.Tensor] = {}
+POR_CABEZA = ("int4c2", "int4c3", "int4mA", "int4mB", "bf16c15", "int8c15o")
+CON_ORIGINAL = ("bf16c15", "int8c15o")
+# Medido con estudio_ple (2026-12-07): FP8 servido contra la BF16 de los trozos
+# 120-127, 1.812.312 filas al azar, error relativo total.
+RUIDO_FP8 = 0.0267
+_SM = (0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB)
+
+
+def intn_fila(x: torch.Tensor, qmax: int) -> torch.Tensor:
+    """RTN simetrico [-qmax, qmax] por fila (escala max/qmax) y de vuelta a fp32."""
+    s = x.abs().amax(-1, keepdim=True).clamp_min(1e-30) / qmax
+    return (x / s).round().clamp(-qmax, qmax) * s
+
+
+def intn_grupo(x: torch.Tensor, qmax: int, grupo: int) -> torch.Tensor:
+    """`intn_fila` por grupos de `grupo` columnas (la fila entera si es mas corta)."""
+    grupo = min(grupo, x.shape[-1])
+    return intn_fila(x.reshape(*x.shape[:-1], -1, grupo), qmax).reshape(x.shape)
+
+
+def con_norma(q: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """q con la escala de cada fila corregida para que |q| = |x|."""
+    nq = q.norm(dim=-1, keepdim=True)
+    f = x.norm(dim=-1, keepdim=True) / nq.clamp_min(1e-30)
+    return torch.where(nq > 0, q * f, q)
+
+
+def ruido_fijo(ids: np.ndarray, d: int, semilla: int = cuant.SEMILLA) -> np.ndarray:
+    """[n, d] uniforme de varianza 1, funcion solo de (id de fila, columna, semilla)
+    (splitmix64): la misma fila recibe siempre el mismo ruido."""
+    k = (np.asarray(ids, np.uint64).reshape(-1, 1) * np.uint64(d)
+         + np.arange(d, dtype=np.uint64)) ^ np.uint64(semilla)
+    with np.errstate(over="ignore"):
+        z = k + np.uint64(_SM[0])
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(_SM[1])
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(_SM[2])
+        z = z ^ (z >> np.uint64(31))
+    u = (z >> np.uint64(11)).astype(np.float64) / 2.0**53
+    return (np.sqrt(3.0) * (2 * u - 1)).astype(np.float32)
+
+
+def kmeans(x: torch.Tensor, k: int = 256, iters: int = 25,
+           semilla: int = cuant.SEMILLA) -> torch.Tensor:
+    """Centros [k, s] de k-means (Lloyd) sobre x [n, s]; inicio en k filas al azar
+    (semilla fija); un centro vacio toma la fila peor representada."""
+    g = torch.Generator().manual_seed(semilla)
+    c = x[torch.randperm(len(x), generator=g)[:k]].clone()
+    for _ in range(iters):
+        idx = asignar(x, c)
+        suma = torch.zeros_like(c).index_add_(0, idx, x)
+        n = torch.bincount(idx, minlength=k).float()
+        vacios = n == 0
+        c = torch.where(vacios[:, None], c, suma / n.clamp_min(1)[:, None])
+        if vacios.any():
+            d = (x - c[idx]).pow(2).sum(-1)
+            c[vacios] = x[d.topk(int(vacios.sum())).indices]
+    return c
+
+
+def asignar(x: torch.Tensor, c: torch.Tensor, trozo: int = 65536) -> torch.Tensor:
+    """El indice del centro mas cercano de cada fila de x."""
+    out = torch.empty(len(x), dtype=torch.long)
+    c2 = c.pow(2).sum(-1)
+    for i in range(0, len(x), trozo):
+        xs = x[i : i + trozo]
+        out[i : i + trozo] = (c2[None] - 2 * xs @ c.T).argmin(-1)
+    return out
+
+
+def ajustar_pq(filas: torch.Tensor, sub: int, k: int = 256, iters: int = 25):
+    """Codebooks [d / sub, k, sub] de product quantization, uno por posicion."""
+    n, d = filas.shape
+    xs = filas.float().reshape(n, d // sub, sub)
+    return torch.stack([kmeans(xs[:, p].contiguous(), k, iters, cuant.SEMILLA + p)
+                        for p in range(d // sub)])
+
+
+def pq(x: torch.Tensor, cb: torch.Tensor) -> torch.Tensor:
+    """Cada subvector de x [n, d] por su codigo mas cercano de `cb` [P, k, sub]."""
+    P, _, sub = cb.shape
+    xs = x.float().reshape(len(x), P, sub)
+    out = torch.empty_like(xs)
+    for p in range(P):
+        out[:, p] = cb[p][asignar(xs[:, p].contiguous(), cb[p])]
+    return out.reshape(x.shape)
+
+
+def cargar_codigos(ruta: str) -> dict:
+    """Los codebooks de `ajustar_pq` guardados por estudio_ple (--codigos)."""
+    if CODIGOS.get("_ruta") != ruta:
+        CODIGOS.clear()
+        CODIGOS.update(torch.load(ruta, weights_only=True))
+        CODIGOS["_ruta"] = ruta
+    return CODIGOS
+
+
+def hessianas_ple(K: torch.Tensor, V: torch.Tensor, cabezas: int) -> torch.Tensor:
+    """[cabezas, d, d]: la H de `int8fh` para cada cabeza (K [hc*hidden, E],
+    V [hidden, E], E = cabezas * d)."""
+    K, V = K.double(), V.double()
+    K, V = K / K.norm(), V / V.norm()
+    d = K.shape[1] // cabezas
+    out = []
+    for h in range(cabezas):
+        k, v = K[:, h * d : (h + 1) * d], V[:, h * d : (h + 1) * d]
+        out.append(k.T @ k + v.T @ v)
+    return torch.stack(out).float()
+
+
+def variante_filas(x: torch.Tensor, v: str, ids=None, H=None, sg=None) -> torch.Tensor:
+    """Las filas `x` [n, d] (FP8 decodificado, fp32) con la variante `v`; `ids` [n]
+    (ruido2), `H` [d, d] de la cabeza de esas filas (int8fh), `sg` signos [d]."""
+    if v == "fp8":
+        return x
+    if v == "cero":
+        return torch.zeros_like(x)
+    if v in ("int8f", "int8fn", "int4fn"):
+        q = intn_fila(x, 7 if v == "int4fn" else 127)
+        return q if v == "int8f" else con_norma(q, x)
+    if v in ("int4g32", "int4g32n"):
+        q = intn_grupo(x, 7, 32)
+        return q if v == "int4g32" else con_norma(q, x)
+    if v in ("int8fr", "int4fr", "int4frn"):
+        sg = cuant.signos(x.shape[-1]) if sg is None else sg
+        q = intn_fila(cuant.rotar(x, x.shape[-1], sg), 127 if v == "int8fr" else 7)
+        q = cuant.desrotar(q, x.shape[-1], sg)
+        return con_norma(q, x) if v == "int4frn" else q
+    if v == "int8fh":
+        Q, S = cuant.gptq_fila(x, H, 127)
+        return Q.float() * S[:, None]
+    if v in PQ:
+        if v not in CODIGOS:
+            raise ValueError(f"{v}: sin codebooks (--ple-codigos)")
+        return con_norma(pq(x, CODIGOS[v]), x)
+    if v == "ruido2":
+        if not RUIDO_FP8 > 0:
+            raise ValueError("ruido2 sin RUIDO_FP8 medido")
+        r = torch.from_numpy(ruido_fijo(ids, x.shape[-1]))
+        return x + RUIDO_FP8 * x.norm(dim=-1, keepdim=True) / x.shape[-1] ** 0.5 * r
+    raise ValueError(f"variante PLE {v!r}: no es de {VARIANTES_PLE}")
+
+
+def de_cabeza(v: str, h: int, C: int) -> tuple[str, bool]:
+    """(variante de fila, desde la original) de la cabeza h de C para la variante v."""
+    mitad = C // 2
+    if v not in POR_CABEZA:
+        return v, False
+    if v in CON_ORIGINAL:
+        if h != C - 1:
+            return "fp8", False
+        return ("fp8" if v == "bf16c15" else "int8f"), True
+    int4 = {"int4c2": h < mitad, "int4c3": h >= mitad,
+            "int4mA": h % mitad < mitad // 2, "int4mB": h % mitad >= mitad // 2}[v]
+    return ("int4g32n" if int4 else "int8f"), False
+
+
+class Original:
+    """Las filas de la tabla original que estan en disco: `tabla` (BF16) empieza en la
+    fila global `ini`."""
+
+    def __init__(self, tabla, ini: int):
+        self.tabla, self.ini = tabla, int(ini)
+        self.fin = self.ini + tabla.filas_total
+        self.leidas = self.faltan = 0
+
+    def poner(self, x: torch.Tensor, ids: np.ndarray) -> torch.Tensor:
+        """x [n, d] con las filas de `ids` que estan en disco reemplazadas."""
+        m = (ids >= self.ini) & (ids < self.fin)
+        self.leidas += int(m.sum())
+        self.faltan += int((~m).sum())
+        if m.any():
+            x = x.clone()
+            x[torch.from_numpy(m)] = torch.from_numpy(
+                self.tabla.filas(ids[m] - self.ini))
+        return x
+
+
+def variante_tabla(x: torch.Tensor, ids: np.ndarray, v: str, hess=None,
+                   sg=None, original: Original | None = None) -> torch.Tensor:
+    """`variante_filas` sobre lo que devuelve la busqueda: x [..., C, d] con ids
+    [..., C] (C cabezas); cada cabeza con su H y, en POR_CABEZA, su variante."""
+    if v in ("fp8", "cero"):
+        return variante_filas(x, v)
+    if v in CON_ORIGINAL and original is None:
+        raise ValueError(f"{v}: hace falta la tabla original (--ple-original)")
+    C, d = x.shape[-2:]
+    xs, ids = x.reshape(-1, C, d), np.asarray(ids).reshape(-1, C)
+    out = torch.empty_like(xs)
+    for h in range(C):
+        vh, orig = de_cabeza(v, h, C)
+        fila = xs[:, h].float()
+        if orig:
+            fila = original.poner(fila, ids[:, h])
+        out[:, h] = variante_filas(fila, vh, ids[:, h],
+                                   None if hess is None else hess[h], sg).to(x.dtype)
+    return out.reshape(x.shape)
+
+
 class Errores:
     """Acumula, por variante, el error relativo por fila y la suma de cuadrados."""
 
@@ -225,6 +467,10 @@ def main() -> None:
     ap.add_argument("--muestra", type=int, default=2_000_000,
                     help="filas al azar de la tabla entera (bytes) y de la parte BF16")
     ap.add_argument("--salida", required=True)
+    ap.add_argument("--codigos", required=True,
+                    help="donde guardar los codebooks de pq1 y pq2 (.pt)")
+    ap.add_argument("--muestra-pq", type=int, default=262_144,
+                    help="filas al azar del FP8 para el k-means de los codebooks")
     ap.add_argument("--fondo", action="store_true")
     ap.add_argument("--exigir-limpio", action="store_true")
     a = ap.parse_args()
@@ -245,6 +491,142 @@ def main() -> None:
         raise
     finally:
         panel.cerrar()
+
+
+def comprimir(datos: bytes) -> dict:
+    """Bytes despues de zstd -19 (el de /usr/bin) y de lzma (preset 9)."""
+    import lzma
+    import subprocess
+
+    z = subprocess.run(["zstd", "-19", "-q", "-c", "-T0"], input=datos,
+                       capture_output=True, check=True).stdout
+    return {"crudo": len(datos), "zstd19": len(z),
+            "lzma9": len(lzma.compress(datos, preset=9))}
+
+
+def estructura(x: torch.Tensor) -> dict:
+    """Filas x [n, d] de una cabeza: energia acumulada de los valores singulares
+    (sin centrar y centrada), dimensiones para 90/99/99,9 %, correlacion media entre
+    columnas, curtosis en exceso de los valores (por fila estandarizados) y normas."""
+    x = x.double()
+    out = {}
+    for nombre, y in (("sin_centrar", x), ("centrada", x - x.mean(0))):
+        ev = torch.linalg.eigvalsh(y.T @ y / len(y)).flip(0).clamp_min(0)
+        acum = (ev.cumsum(0) / ev.sum()).numpy()
+        out[nombre] = {
+            "energia_acumulada": {k: float(acum[k - 1]) for k in (1, 2, 4, 8, 16,
+                                                                  32, 64, 96, 128)
+                                  if k <= len(acum)},
+            "dims_90_99_999": [int(np.searchsorted(acum, q) + 1)
+                               for q in (0.9, 0.99, 0.999)],
+            "mayor_sobre_media": float(ev[0] / ev.mean()),
+        }
+    c = torch.corrcoef(x.T)
+    fuera = c[~torch.eye(len(c), dtype=torch.bool)].abs()
+    z = (x - x.mean(-1, keepdim=True)) / x.std(-1, keepdim=True)
+    n = x.norm(dim=-1).numpy()
+    out |= {
+        "corr_abs_media": float(fuera.mean()), "corr_abs_max": float(fuera.max()),
+        "curtosis_exceso": float((z**4).mean() - 3),
+        "media_columnas_sobre_rms": float(x.mean(0).norm() / x.pow(2).mean(0).sum()
+                                          .sqrt()),
+        "norma": {"p01": float(np.quantile(n, 0.01)), "mediana": float(np.median(n)),
+                  "p99": float(np.quantile(n, 0.99)),
+                  "cv": float(n.std() / n.mean())},
+    }
+    return out
+
+
+def _estructura(a, panel, res, t8, azar: np.ndarray, desde) -> None:
+    """Estructura de las filas por cabeza, compresion sin perdida de los bytes y
+    los codebooks de pq1 y pq2 (k-means sobre filas del FP8 al azar)."""
+    panel.etapa("estructura", None)
+    cab = np.searchsorted(desde, azar, side="right") - 1
+    res["estructura"] = {}
+    for h in range(len(desde)):
+        x = torch.from_numpy(t8.filas(azar[cab == h]))
+        referencia.soltar_leidos()
+        e = estructura(x)
+        res["estructura"][h] = e | {"filas": int(len(x))}
+        sc, ce = e["sin_centrar"], e["centrada"]
+        panel.anotar(f"ok estructura cabeza {h} ({len(x)} filas): dims 90/99/99,9 % "
+                     f"{ce['dims_90_99_999']} (centrada), mayor autovalor / medio "
+                     f"{sc['mayor_sobre_media']:.2f}, corr abs media "
+                     f"{e['corr_abs_media']:.4f}, curtosis {e['curtosis_exceso']:+.3f}"
+                     f", norma cv {e['norma']['cv']:.3f}")
+    g = np.random.default_rng(7)
+    m = np.sort(g.choice(azar, min(100_000, len(azar)), replace=False))
+    f8 = crudos(t8, m)
+    x = torch.from_numpy(t8.filas(m))
+    referencia.soltar_leidos()
+    Q = (x / (x.abs().amax(-1, keepdim=True) / 127)).round().to(torch.int8)
+    S = (x.abs().amax(-1) / 127).half()
+    res["compresion"] = {
+        "filas": int(len(m)),
+        "fp8": comprimir(f8.tobytes()),
+        "int8f_valores": comprimir(Q.numpy().tobytes()),
+        "int8f_escalas": comprimir(S.numpy().tobytes()),
+    }
+    c = res["compresion"]
+    panel.anotar("ok compresion sin perdida de {} filas: FP8 zstd {:.3f} lzma {:.3f};"
+                 " int8 por fila zstd {:.3f} lzma {:.3f} (del tamano crudo)".format(
+                     len(m), c["fp8"]["zstd19"] / c["fp8"]["crudo"],
+                     c["fp8"]["lzma9"] / c["fp8"]["crudo"],
+                     c["int8f_valores"]["zstd19"] / c["int8f_valores"]["crudo"],
+                     c["int8f_valores"]["lzma9"] / c["int8f_valores"]["crudo"]))
+    panel.etapa("codebooks", None)
+    m = np.sort(g.choice(azar, min(a.muestra_pq, len(azar)), replace=False))
+    x = torch.from_numpy(t8.filas(m))
+    referencia.soltar_leidos()
+    t0 = time.time()
+    cb = {v: ajustar_pq(x, sub) for v, sub in PQ.items()}
+    torch.save(cb, a.codigos)
+    cargar_codigos(a.codigos)
+    res["codigos"] = {"ruta": a.codigos, "filas": int(len(m)),
+                      "segundos": round(time.time() - t0, 1),
+                      "formas": {v: list(c.shape) for v, c in cb.items()}}
+    panel.anotar(f"ok codebooks pq1 y pq2 con k-means (25 vueltas) sobre {len(m)} "
+                 f"filas del FP8 al azar en {time.time() - t0:.0f} s: {a.codigos}")
+
+
+def _variantes(a, panel, res, t8, t16, ini16, fin16, todas, desde) -> None:
+    """Error por fila de cada variante de VARIANTES_PLE en las filas de evaluacion:
+    contra el FP8 decodificado (todas) y contra la BF16 (las de la parte en disco)."""
+    global RUIDO_FP8
+    panel.etapa("variantes", None)
+    if not RUIDO_FP8 > 0:
+        RUIDO_FP8 = res["error_evaluacion_bf16"]["fp8_servido"]["rel_total"]
+    res["ruido_fp8"] = RUIDO_FP8
+    P = referencia.Pesos(a.bf16)
+    clave = next(k for k in P.mapa if k.endswith("ple.key_proj.weight"))
+    pref = clave[: -len("key_proj.weight")]
+    hess = hessianas_ple(P.get(pref + "key_proj.weight"),
+                         P.get(pref + "value_proj.weight"), len(desde))
+    sg = cuant.signos(t8.dim)
+    cab = np.searchsorted(desde, todas, side="right") - 1
+    en16 = (todas >= ini16) & (todas < fin16)
+    vs8, vs16 = Errores(), Errores()
+    for h in np.unique(cab):
+        filas = todas[cab == h]
+        for tr in por_tandas(filas):
+            f8 = torch.from_numpy(t8.filas(tr))
+            var = {v: variante_filas(f8, v, tr, hess[h], sg)
+                   for v in VARIANTES_PLE
+                   if v not in ("fp8", "cero") and v not in POR_CABEZA}
+            vs8.agregar(f8, var)
+            m = (tr >= ini16) & (tr < fin16)
+            if m.any():
+                ref = torch.from_numpy(t16.filas(tr[m] - ini16))
+                vs16.agregar(ref, {"fp8": f8[m]} | {v: x[m] for v, x in var.items()})
+            referencia.soltar_leidos()
+        panel.prueba = f"variantes: cabeza {h + 1}/{len(desde)}"
+        panel.dibujar()
+    res["variantes_contra_fp8"] = vs8.resumen()
+    res["variantes_contra_bf16"] = vs16.resumen()
+    res["variantes_filas"] = {"todas": int(len(todas)), "bf16": int(en16.sum())}
+    for nombre, r in (("FP8", vs8.resumen()), ("BF16", vs16.resumen())):
+        txt = ", ".join(f"{k} {v['rel_total']:.4f}" for k, v in r.items())
+        panel.anotar(f"ok variantes contra {nombre} (error relativo total): {txt}")
 
 
 def referencia_ram() -> str:
@@ -341,24 +723,29 @@ def _estudiar(a, panel) -> None:
         ("azar_bf16", np.unique(g.integers(ini16, min(fin16, total), a.muestra))),
         ("evaluacion_bf16", todas[(todas >= ini16) & (todas < fin16)]),
     ):
-        err, igual = Errores(), 0
+        err, igual, igual_e = Errores(), 0, 0
         for tr in por_tandas(filas):
             ref = torch.from_numpy(t16.filas(tr - ini16))
             f8 = torch.from_numpy(t8.filas(tr))
             nuestro = fp8_global(ref, float(t8.escala))
             igual += int((nuestro == f8).all(-1).sum())
+            igual_e += int((nuestro == f8).sum())
             err.agregar(ref, {"fp8_servido": f8, "int8_fila": int8_fila(ref),
                               "int8_fila_rotada": int8_fila_rotada(ref, sg)})
             referencia.soltar_leidos()
         r = err.resumen()
         r["fp8_igual_a_rtn_global"] = igual
+        r["fp8_igual_a_rtn_global_elementos"] = igual_e / (len(filas) * t8.dim)
         res[f"error_{nombre}"] = r
         txt = ", ".join(f"{k} {v['rel_total']:.4f} (fila med "
                         f"{v['rel_fila_mediana']:.4f} max {v['rel_fila_max']:.4f})"
                         for k, v in r.items()
                         if isinstance(v, dict))
         panel.anotar(f"ok error {nombre} ({len(filas)} filas; FP8 = RTN global en "
-                     f"{igual}): {txt}")
+                     f"{igual} filas y {igual_e / (len(filas) * t8.dim):.2%} de los "
+                     f"elementos): {txt}")
+    _estructura(a, panel, res, t8, azar, desde)
+    _variantes(a, panel, res, t8, t16, ini16, fin16, todas, desde)
     panel.anotar(f"ok RAM del host: {referencia_ram()}")
     pathlib.Path(a.salida).write_text(json.dumps(res, indent=1))
     panel.anotar(f"ok guardado {a.salida}")

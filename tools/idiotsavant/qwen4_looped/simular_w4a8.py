@@ -58,6 +58,7 @@ consultas. Cada paso anota el pico de memoria de la placa.
         --trabajo $D/sim/c2r --tabla $D/t/sim/c2r.tsv --dispositivo cuda:0 --fondo
 """
 
+import argparse
 import copy
 import csv
 import dataclasses
@@ -80,6 +81,7 @@ from transformers import AttentionInterface
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import candado_gpu  # noqa: E402
 import cuant  # noqa: E402
+import estudio_ple  # noqa: E402
 import loop  # noqa: E402
 import medir_cresta  # noqa: E402
 import panel_q4  # noqa: E402
@@ -232,6 +234,12 @@ class Receta:
     lm_head_pesos: str = ""
     # "INI:FIN": las familias de `rotar` se rotan solo en esas capas ("" = todas).
     rotar_capas: str = ""
+    # La tabla de n-gramas recuantizada desde el FP8 (estudio_ple.VARIANTES_PLE).
+    ple: str = "fp8"
+    # La tabla original en disco (q4-bf16, trozos 120-127) para bf16c15 e int8c15o.
+    ple_original: str = ""
+    # Los codebooks de estudio_ple (--codigos) para pq1 y pq2.
+    ple_codigos: str = ""
     # Como se sirve (para medir cuanto se aleja la simulacion del servido):
     # a8_servido: las lineales W4 con A8 con las escalas de `escalas_a8_servidas` y la
     # cuenta exacta del kernel (peso fp32, entrada int8 sin redondear a bf16, salida en
@@ -253,6 +261,7 @@ class Receta:
             "kv_rot": ("no", "k", "kv"),
             "int8_grupo": ("fila", "128"),
             "lm_head": LM_HEAD,
+            "ple": estudio_ple.VARIANTES_PLE,
         }
         for campo, validos in opciones.items():
             if getattr(self, campo) not in validos:
@@ -302,6 +311,11 @@ class Receta:
             raise ValueError("pesos w4 necesita n0 (sin valor por defecto: barrerlo)")
         if self.core_fp16 and self.nucleo is None:
             raise ValueError("core_fp16 necesita el nucleo (adaptador o --nucleo)")
+        if (self.ple in estudio_ple.CON_ORIGINAL) != bool(self.ple_original):
+            raise ValueError("ple_original va con (y solo con) "
+                             f"{estudio_ple.CON_ORIGINAL}")
+        if (self.ple in estudio_ple.PQ) != bool(self.ple_codigos):
+            raise ValueError(f"ple_codigos va con (y solo con) {list(estudio_ple.PQ)}")
         if self.a8_servido and not (self.pesos == "w4" and self.a8):
             raise ValueError("a8_servido va con pesos w4 y a8")
         if self.a8_servido and self.hc == "w4a8":
@@ -364,13 +378,17 @@ def clave_receta(r: Receta) -> dict:
             del d[k]
     defectos = {"int8_grupo": "fila", "pesos_capas": "", "lm_head": "bf16",
                 "lm_head_pesos": "",
-                "rotar_capas": "", "a8_servido": False, "atencion_bf16": False}
+                "rotar_capas": "", "a8_servido": False, "atencion_bf16": False,
+                "ple": "fp8", "ple_original": "", "ple_codigos": ""}
     for k, defecto in defectos.items():
         if d[k] == defecto:
             del d[k]
     if r.hc_correccion:
         d["hc_correccion_sha"] = hashlib.sha256(
             pathlib.Path(r.hc_correccion).read_bytes()).hexdigest()
+    if r.ple_codigos:
+        d["ple_codigos_sha"] = hashlib.sha256(
+            pathlib.Path(r.ple_codigos).read_bytes()).hexdigest()
     if r.hc_ruido.startswith("archivo:"):
         d["hc_ruido_tabla"] = sorted(ruidos_hc(r.hc_ruido).items())
     return d
@@ -1230,6 +1248,25 @@ class LmHeadServido(torch.nn.Module):
         return F.linear(xf, self.W).to(x.dtype)
 
 
+class PleVariante(torch.nn.Module):
+    """Ocupa el lugar de la busqueda de la tabla PLE (EmbeddingPerezosa): las filas
+    en fp32 como estan en disco y despues `estudio_ple.variante_tabla`."""
+
+    def __init__(self, base, variante: str, hess=None, original=None):
+        super().__init__()
+        self.tabla, self.dtype = base.tabla, base.dtype
+        self.variante, self.hess, self.original = variante, hess, original
+        self.sg = cuant.signos(base.tabla.dim)
+        self.register_buffer("weight", torch.empty(0), persistent=False)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        idx = ids.cpu().numpy()
+        x = torch.from_numpy(self.tabla.filas(idx))
+        x = estudio_ple.variante_tabla(x, idx, self.variante, self.hess, self.sg,
+                                       self.original)
+        return x.to(ids.device, self.dtype)
+
+
 class Simulador(referencia.Observador):
     """Pone la receta en cada paso: pesos decuantizados, entradas rotadas e int8,
     KV int8 o sk44, y mide la atencion y el top-k del indexer contra float.
@@ -1266,6 +1303,7 @@ class Simulador(referencia.Observador):
             self._lm_head(modulo)
             return
         i = paso.capa
+        self._ple(modulo)
         tipo = self.cfg.layer_types[i]
         fila = {"paso": paso.nombre, "capa": i, "pasada": paso.pasada, "tipo": tipo}
         self.tabla[paso.nombre] = fila
@@ -1312,6 +1350,37 @@ class Simulador(referencia.Observador):
             att.config = copy.copy(att.config)
             att.config._attn_implementation = ATENCION
             att._simulador = self
+
+    def _ple(self, modulo) -> None:
+        """--ple: la busqueda de la tabla de n-gramas con esa variante."""
+        ple = getattr(modulo, "ple", None)
+        if ple is None or self.r.ple == "fp8":
+            return
+        emb = ple.ple_embedding
+        hess = None
+        if self.r.ple == "int8fh":
+            hess = estudio_ple.hessianas_ple(ple.key_proj.weight.data.cpu(),
+                                             ple.value_proj.weight.data.cpu(),
+                                             emb.ngram_heads)
+        if self.r.ple_codigos:
+            estudio_ple.cargar_codigos(self.r.ple_codigos)
+        original = None
+        if self.r.ple_original:
+            tabla, trozos = estudio_ple.tabla(self.r.ple_original)
+            por_trozo = emb.ngram_embedding.tabla.mm[0][3][0]
+            original = estudio_ple.Original(tabla, trozos[0] * por_trozo)
+        emb.ngram_embedding = PleVariante(emb.ngram_embedding, self.r.ple, hess,
+                                          original)
+        self.ple_original = original
+        self._asas.append(ple.register_forward_hook(self._ple_norma))
+
+    def _ple_norma(self, _m, args, y) -> None:
+        """Cuanto suma la PLE al flujo: |salida| / |h| por token (h = la entrada de
+        la capa, los 4 flujos), acumulado en `ple_norma` [suma, tokens]."""
+        h = args[0].float().flatten(0, -2)
+        r = y.float().flatten(0, -2).norm(dim=-1) / h.norm(dim=-1).clamp_min(1e-30)
+        acum = getattr(self, "ple_norma", [0.0, 0])
+        self.ple_norma = [acum[0] + float(r.sum()), acum[1] + r.numel()]
 
     def _lm_head(self, modulo) -> None:
         """--lm-head: el GEMM final con el peso de `lm_head_servido` en fp32 y, en
@@ -2114,6 +2183,14 @@ def agregar_receta(ap) -> None:
     ap.add_argument("--lm-head-pesos", default="",
                     help="carpeta de cabeza_q4.py cuantizar (int8r, int8rg, int8g, "
                     "int4rg)")
+    ap.add_argument("--ple-variante", default="fp8",
+                    choices=list(estudio_ple.VARIANTES_PLE),
+                    help="la tabla de n-gramas recuantizada desde el FP8")
+    ap.add_argument("--ple-codigos", default="",
+                    help="codebooks de estudio_ple.py (pq1, pq2)")
+    ap.add_argument("--ple-original", default="",
+                    help="checkpoint con la tabla original en disco "
+                    "(bf16c15, int8c15o)")
     ap.add_argument("--a8-servido", action="store_true",
                     help="escalas int16 de Marlin W4A8 por placa y cuenta exacta")
     ap.add_argument("--atencion-bf16", action="store_true",
@@ -2169,6 +2246,12 @@ def receta_de(a, pasos, **forzar) -> Receta:
         lm_head_pesos=(getattr(a, "lm_head_pesos", "") or ""
                        if getattr(a, "lm_head", "bf16") in CABEZA else ""),
         rotar_capas=getattr(a, "rotar_capas", ""),
+        ple=getattr(a, "ple_variante", "fp8"),
+        ple_original=(getattr(a, "ple_original", "") or ""
+                      if getattr(a, "ple_variante", "fp8") in estudio_ple.CON_ORIGINAL
+                      else ""),
+        ple_codigos=(getattr(a, "ple_codigos", "") or ""
+                     if getattr(a, "ple_variante", "fp8") in estudio_ple.PQ else ""),
         a8_servido=getattr(a, "a8_servido", False),
         atencion_bf16=getattr(a, "atencion_bf16", False),
     )
@@ -2296,11 +2379,20 @@ def main():
                     choices=list(LM_HEAD),
                     help="sin correr las capas: el final de la corrida ya hecha de la "
                     "receta con cada lm_head; SALIDA+lm_V.npz por variante")
+    ap.add_argument("--ple-variantes", nargs="+", default=[],
+                    choices=[v for v in estudio_ple.VARIANTES_PLE if v != "fp8"],
+                    help="el brazo de la receta otra vez con cada variante de la tabla "
+                    "de n-gramas, una tras otra en este proceso; SALIDA+ple_V.npz por "
+                    "variante y la carpeta de cada una se borra al terminarla")
     agregar_receta(ap)
     a = ap.parse_args()
     nombre = pathlib.Path(a.tabla or a.trabajo).stem
+    if a.lm_head_variantes and a.ple_variantes:
+        ap.error("--lm-head-variantes y --ple-variantes van por separado")
     if a.lm_head_variantes:
         nombre += "+lm"
+    if a.ple_variantes:
+        nombre += "+ple"
     registro = RAIZ / "datos" / "t" / "sim" / f"avance_{nombre}.log"
     if a.fondo:
         if a.dispositivo.startswith("cuda"):
@@ -2408,6 +2500,9 @@ def _main(a, ap, panel) -> None:
     if a.lm_head_variantes:
         return _variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta,
                           receta, dir_sim)
+    if a.ple_variantes:
+        return _ple_variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta,
+                              receta, clave_sim, datos)
     if panel is not None:
         panel.etapa("simulacion", 60 * 60)
     avance = Avance(panel, "sim")
@@ -2487,6 +2582,63 @@ def _variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta, receta,
         print(texto, flush=True)
         if panel is not None:
             panel.anotar(f"{'ok' if ok else 'MAL'} {texto}")
+    texto = f"RAM del host: pico del proceso {pico_ram():.1f} GiB (ru_maxrss)"
+    print(texto, flush=True)
+    if panel is not None:
+        panel.anotar(f"ok {texto}")
+
+
+def _ple_variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta, receta,
+                   clave_sim, datos) -> None:
+    """--ple-variantes: el brazo entero con cada variante de la tabla de n-gramas (la
+    PLE entra en la capa 1: las capas siguientes cambian). Cada una en su carpeta
+    sim_<huella> (la receta lleva la variante), su .npz en SALIDA+ple_V.npz y la
+    carpeta se borra al terminar (el estado final pesa ~1 GiB)."""
+    if not a.salida:
+        ap.error("--ple-variantes necesita --salida (nombre de los .npz)")
+    if receta.ple != "fp8":
+        ap.error("--ple-variantes parte de la receta con --ple-variante fp8")
+    salida = pathlib.Path(a.salida)
+    for v in a.ple_variantes:
+        orig = getattr(a, "ple_original", "") or ""
+        if v in estudio_ple.CON_ORIGINAL and not orig:
+            ap.error(f"--ple-variantes {v} necesita --ple-original")
+        cods = getattr(a, "ple_codigos", "") or ""
+        if v in estudio_ple.PQ and not cods:
+            ap.error(f"--ple-variantes {v} necesita --ple-codigos")
+        rv = dataclasses.replace(
+            receta, ple=v, ple_original=orig if v in estudio_ple.CON_ORIGINAL else "",
+            ple_codigos=cods if v in estudio_ple.PQ else "")
+        dir_v = pathlib.Path(a.trabajo) / (
+            f"sim_{huella(clave_sim | {'receta': clave_receta(rv)})}")
+        if panel is not None:
+            panel.etapa(f"ple {v}", 60 * 60)
+            panel.anotar(f"ok ple {v}: carpeta {dir_v.name}")
+        c, s = simular(modelo, ids, pasos, extra, etiqueta, rv, dir_v, a.micro, datos,
+                       [Avance(panel, f"ple {v}")])
+        suma, n = getattr(s, "ple_norma", [0.0, 0])
+        o = getattr(s, "ple_original", None)
+        if panel is not None and o is not None:
+            panel.anotar(f"ok ple {v}: {o.leidas} busquedas de la ultima cabeza desde "
+                         f"la original, {o.faltan} en FP8 (no estan en disco)")
+        if panel is not None and n:
+            panel.anotar(f"ok ple {v}: |salida de la PLE| / |h| media {suma / n:.4f} "
+                         f"en {n} tokens")
+        av = argparse.Namespace(**vars(a))
+        av.salida = str(salida.with_name(f"{salida.stem}+ple_{v}.npz"))
+        anotar = None
+        if panel is not None:
+            def anotar(texto, v=v):
+                panel.anotar(texto[:4] + f"ple {v}: " + texto[4:])
+        referencia.informar(c, av, resp, anotar)
+        del c
+        gc.collect()
+        ocupa = sum(f.stat().st_size for f in dir_v.rglob("*") if f.is_file())
+        shutil.rmtree(dir_v)
+        texto = f"ple {v}: borrada {dir_v.name} ({ocupa / 2**30:.2f} GiB)"
+        print(texto, flush=True)
+        if panel is not None:
+            panel.anotar(f"ok {texto}")
     texto = f"RAM del host: pico del proceso {pico_ram():.1f} GiB (ru_maxrss)"
     print(texto, flush=True)
     if panel is not None:
