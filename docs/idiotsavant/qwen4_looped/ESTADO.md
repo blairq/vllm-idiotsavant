@@ -239,9 +239,25 @@ medible en prefill.
 
 **`marlin_s16` (PN130) compilado** (no lo estaba en este árbol: `build/` no va a git y
 todos los registros del 06-12 y 07-12 decían `falta=3`; se arma con el comando de
-`COMO_PROBAR.md` en ~32 s). Con la extensión todos los GEMM densos W4A8 (`apply_gptq_marlin_linear`
-con entrada int8 y el down rotado de `rot_down`) van por su kernel, en cualquier
-tamaño de tanda; el MoE fundido no la usa. Mismos interruptores y `--lm-head-bf16`:
+`COMO_PROBAR.md` en ~32 s). **Corrección (07-12, leyendo el código, sin traza):** en el
+Qwen4 el kernel de la extensión NO corre en los GEMM densos W4A8: `a8_q4.gemm_int8`
+llama a `ops.marlin_gemm` de vLLM directo (`vllm/idiotsavant/a8_q4.py:381`) y no pasa
+por `apply_gptq_marlin_linear`, que es donde se elige `_g130.marlin_gemm`
+(`marlin_utils.py:753-755`); el MoE fundido tampoco. Lo único de PN130 que toca el
+camino del Qwen4 es: `procesar_escalas` (`marlin_s16.py:139`, llamado desde
+`marlin_act_int8_process_scales`, `marlin_utils.py:492-493`, que usa
+`MarlinLinearKernel.process_weights_after_loading`, `mixed_precision/marlin.py:167`):
+normaliza por `|s|.max()` y conserva el signo; y `positivizar` (PN125,
+`marlin_w4a8_escalas.py:78-83`), que con la extensión no corrige las escalas negativas.
+Si un checkpoint trajera escalas de grupo negativas, el Marlin de vLLM las leería sin
+signo y daría basura; con escalas positivas (GPTQ propio) todo es igual con o sin la
+extensión, que cuadra con la calidad igual de abajo. El kernel de la extensión sí
+corre en el lm_head servido como PN139 con entrada int8 (`lm_head_int4.py:152`, por
+`apply_gptq_marlin_linear`), no con `--lm-head-bf16`. Falta verificarlo con una traza
+(nombres de kernel en el perfil) y contar escalas negativas en q4-w4r (`gemv_q4.al_cargar`
+las cuenta por rango con `--gemv`). Lo que sigue se escribió creyendo que todos los
+GEMM densos W4A8 iban por su kernel; los números valen, la atribución no.
+ Mismos interruptores y `--lm-head-bf16`:
 decode igual (prosa 156,3 / 6,40 ms, código 156,0 / 6,41, 10k 154,2 / 6,48), 10k
 prefill 8541 (igual). Calidad, pareada por ventana contra la corrida sin la extensión
 (con − sin, KL recortada; ventanas en que da menos):
