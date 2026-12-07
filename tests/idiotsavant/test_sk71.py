@@ -190,7 +190,10 @@ def _medir(grafo, reps=200):
     return a.elapsed_time(b) * 1000 / reps
 
 
-def test_grafo_y_tiempos():
+def test_grafo_y_tiempos(monkeypatch):
+    from vllm.idiotsavant import gdn_cinta
+
+    monkeypatch.setattr(gdn_cinta, "_ARBOL", False)  # sin servidor no hay opciones
     rng = np.random.default_rng(93)
     par, nega = b71._par(rng)
     par["cw_t"] = _t(par["cw"])
