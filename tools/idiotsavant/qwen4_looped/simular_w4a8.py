@@ -1489,8 +1489,11 @@ def _validar_entradas(a, receta, ids, n_capas, panel) -> None:
     fila(ids.ndim == 2 and ids.shape[1] > 1, f"ventanas {ids.shape} de {a.ventanas}")
     if a.ref:
         top = np.load(a.ref, mmap_mode="r")["top_ids"]
+        # Con --muestras N se usan las N primeras ventanas de --ref (informar las
+        # toma por indice desde 0); el largo tiene que ser el mismo.
         fila(
-            top.shape[:2] == (ids.shape[0], ids.shape[1] - 1),
+            top.shape[0] >= ids.shape[0] and top.shape[1] == ids.shape[1] - 1
+            and (top.shape[0] == ids.shape[0] or a.muestras == ids.shape[0]),
             f"--ref {top.shape[:2]} para {ids.shape[0]} x {ids.shape[1] - 1}",
         )
     if a.pesos_de:
