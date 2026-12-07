@@ -33,6 +33,7 @@ pytestmark = pytest.mark.skipif(
 
 FORMAS = [(1, 2048), (2, 2048), (7, 2048), (63, 2048), (5, 192)]
 VUELTAS = 3
+TOPE_S = 90  # tope de toda la espera: la prueba tarda segundos y no retiene el candado
 
 
 def _parte(rank: int, filas: int, ancho: int, i: int) -> torch.Tensor:
@@ -49,7 +50,7 @@ def _parte(rank: int, filas: int, ancho: int, i: int) -> torch.Tensor:
     return x.to(torch.bfloat16)
 
 
-def _trabajador(rank: int, puerto: int, cola) -> None:
+def _trabajador(rank: int, puerto: int, cola, fin) -> None:
     import torch.distributed as dist
 
     from vllm.idiotsavant import ar_q4
@@ -90,9 +91,11 @@ def _trabajador(rank: int, puerto: int, cola) -> None:
         torch.cuda.synchronize()
         grafo.append([(p.cpu().view(torch.int16).numpy(),
                        n.cpu().view(torch.int16).numpy()) for p, n in salidas])
+    torch.cuda.synchronize()
     cola.put((rank, res, grafo))
-    dist.barrier()
-    dist.destroy_process_group()
+    # Sin barrier ni destroy_process_group: con NCCL grabado en un grafo se colgaban
+    # (corrida del 07-12, watchdog de NCCL a los 480 s). El padre termina el proceso.
+    fin.get()
 
 
 @pytest.fixture(scope="module")
@@ -102,18 +105,29 @@ def salidas():
         puerto = s.getsockname()[1]
     ctx = mp.get_context("spawn")
     cola = ctx.Queue()
+    fin = ctx.Queue()
     os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-    procs = [ctx.Process(target=_trabajador, args=(r, puerto, cola))
+    procs = [ctx.Process(target=_trabajador, args=(r, puerto, cola, fin), daemon=True)
              for r in range(2)]
     for p in procs:
         p.start()
     got = {}
-    for _ in range(2):
-        r, res, grafo = cola.get(timeout=300)
-        got[r] = (res, grafo)
-    for p in procs:
-        p.join(60)
-        assert p.exitcode == 0, f"el proceso salio con {p.exitcode}"
+    import time
+
+    hasta = time.monotonic() + TOPE_S
+    try:
+        for _ in range(2):
+            # tope propio: con las placas colgadas la prueba FALLA (queue.Empty)
+            # en vez de quedarse con el candado
+            r, res, grafo = cola.get(timeout=max(1.0, hasta - time.monotonic()))
+            got[r] = (res, grafo)
+    finally:
+        for p in procs:
+            p.terminate()
+        for p in procs:
+            p.join(30)
+            if p.is_alive():
+                p.kill()
     return got
 
 

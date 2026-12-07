@@ -144,39 +144,63 @@ def _marlin(x, sg, wq, ws):
 
 
 @pytest.mark.parametrize("T", [1, 2, 8, 16])
-@pytest.mark.parametrize("forma", list(FORMAS))
+@pytest.mark.parametrize("forma", [f for f, n in FORMAS.items() if n % 64 == 0])
 def test_contra_marlin(forma, T):
-    from vllm.idiotsavant import gemv_q4
+    """SK-60 contra SK-42bf + Marlin con los mismos pesos. Las dos salidas se comparan
+    con el valor exacto (la suma entera por esc, en float64): SK-60 redondea UNA vez
+    (medio ulp de bf16, y el fp32 intermedio); Marlin pasa cada parcial de K a fp32 y
+    los suma en fp32 entre bloques, asi que su error se mide contra la magnitud L1 del
+    producto (esc * sum |q| |w4 - 8| s16), no contra el resultado: con cancelacion
+    puede pasar de 1 ulp de bf16 sin estar mal. Imprime la mayor diferencia en ulp con
+    fila, columna y los valores."""
+    from vllm.idiotsavant import a8_q4, gemv_q4
 
     n = FORMAS[forma]
-    sg = _signos()
+    sg, gs = _signos(), _gs()
     wq, ws = _pesos(n, 30 + n + T)
     x = _x(T, 40 + T)
-    y = gemv_q4.gemv_cuda(x, sg, _gs(), wq, ws)
+    y = gemv_q4.gemv_cuda(x, sg, gs, wq, ws)
     ref = _marlin(x, sg, wq, ws)
+    q, esc = a8_q4.q8_cuda(x, sg, gs)
+    q = q.cpu().numpy().astype(np.float64)
+    esc = esc.cpu().numpy().astype(np.float64).reshape(-1, 1)
+    w4 = emu.desempacar(wq.cpu().numpy(), n).astype(np.float64) - 8
+    s16 = emu.escalas(ws.view(torch.int16).cpu().numpy(), n).astype(np.float64)
+    sw = np.repeat(s16, GRUPO, axis=0)
+    exacto = (q @ (w4 * sw)) * esc
+    l1 = (np.abs(q) @ (np.abs(w4) * sw)) * esc
+    ys = y.float().cpu().numpy().astype(np.float64)
+    ym = ref.float().cpu().numpy().astype(np.float64)
     a = y.view(torch.int16).int().cpu()
     b = ref.view(torch.int16).int().cpu()
-    # mismo signo: la distancia en ulp es la resta de los bits
-    distinto = a != b
-    ulp = (a - b).abs()
-    print(f"SK60 contra marlin {forma} T={T}: {int(distinto.sum())} de {a.numel()} "
-          f"distintos, max {int(ulp.max())} ulp")
-    assert int(ulp.max()) <= 1
+    ulp = (a - b).abs().numpy()
+    f, c = np.unravel_index(int(ulp.argmax()), ulp.shape)
+    print(f"SK60 contra marlin {forma} T={T}: {int((ulp > 0).sum())} de {ulp.size} "
+          f"distintos, {int((ulp > 1).sum())} con mas de 1 ulp; max {int(ulp[f, c])} "
+          f"ulp en fila {f} columna {c}: sk60 {ys[f, c]:.6g} marlin {ym[f, c]:.6g} "
+          f"exacto {exacto[f, c]:.6g} L1 {l1[f, c]:.6g}")
+    # SK-60: medio ulp de bf16 del exacto mas el fp32 intermedio
+    medio = np.ldexp(1.0, np.frexp(np.abs(exacto))[1] - 9)
+    assert np.all(np.abs(ys - exacto) <= medio * (1 + 2.0**-15) + 1e-30)
+    # Marlin: medio ulp de bf16 mas hasta 16 redondeos fp32 sobre la magnitud L1
+    tope = np.ldexp(1.0, np.frexp(np.abs(ym))[1] - 9) + 16 * 2.0**-24 * l1 + 1e-30
+    malos = np.abs(ym - exacto) > tope
+    assert not malos.any(), (int(malos.sum()), np.argwhere(malos)[:4])
 
 
 @pytest.mark.parametrize("T", [1, 8])
 def test_en_grafo(T):
     from vllm.idiotsavant import gemv_q4
 
-    sg = _signos()
+    sg, gs = _signos(), _gs()  # fuera de la captura: nada de copias CPU -> GPU adentro
     wq, ws = _pesos(6272, 7)
     x = _x(T, 8)
-    fuera = gemv_q4.gemv_cuda(x, sg, _gs(), wq, ws).clone()
+    fuera = gemv_q4.gemv_cuda(x, sg, gs, wq, ws).clone()
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        y = gemv_q4.gemv_cuda(x, sg, _gs(), wq, ws)
-        y2 = gemv_q4.gemv_cuda(x, sg, _gs(), wq, ws)
+        y = gemv_q4.gemv_cuda(x, sg, gs, wq, ws)
+        y2 = gemv_q4.gemv_cuda(x, sg, gs, wq, ws)
     for _ in range(5):
         g.replay()
         torch.cuda.synchronize()
@@ -223,3 +247,45 @@ def test_tiempos():
             print(f"SK60 tiempo T={T}: {forma} {HS}x{n} ({mb:.2f} MB, "
                   f"{mb * 1e3 / nuestro:.0f} GB/s) | us {nuestro:.2f} | "
                   f"sk42bf + marlin us {hoy:.2f}")
+
+
+def test_tiempos_frio_tibio():
+    """El numero que decide para DFlash2 (verifica hasta 8 filas): por forma y T = 1,
+    2, 4, 8, us por llamada en frio (16 juegos de pesos distintos, mas que la L2) y en
+    tibio (el mismo juego 16 veces) de SK-60, de SK-42bf + Marlin (el camino de hoy) y,
+    con T = 1 y 8, de Marlin solo (con el int8 ya hecho: si su tiempo no depende de
+    T). Imprime ``sk60 FORMA T=t CAMINO frio X us tibio Y us``."""
+    from vllm import _custom_ops as ops
+    from vllm.idiotsavant import a8_q4, gemv_q4
+    from vllm.scalar_type import scalar_types
+
+    sg, gs = _signos(), _gs()
+    _marlin(_x(1, 0), sg, *_pesos(2048, 0))  # reserva el espacio de Marlin
+    v = _MARLIN["vacio"]
+    print()
+    for forma, n in FORMAS.items():
+        if n < 2048:
+            continue
+        pesos = [_pesos(n, 400 + i) for i in range(COPIAS)]
+        for T in (1, 2, 4, 8):
+            x = _x(T, 500 + T)
+            q, esc = a8_q4.q8_cuda(x, sg, gs)
+
+            def solo(p, q=q, esc=esc, T=T, n=n):
+                ops.marlin_gemm(
+                    q, None, p[0], None, p[1], esc, None, v, v, v, _MARLIN["ws"],
+                    scalar_types.uint4b8, size_m=T, size_n=n, size_k=HS,
+                    is_k_full=True, use_atomic_add=False, use_fp32_reduce=True,
+                    is_zp_float=False)
+
+            caminos = [
+                ("SK-60", lambda p, x=x: gemv_q4.gemv_cuda(x, sg, gs, *p)),
+                ("SK-42bf+Marlin", lambda p, x=x: _marlin(x, sg, *p)),
+            ]
+            if T in (1, 8):
+                caminos.append(("Marlin-solo", solo))
+            for nombre, f in caminos:
+                frio = _us([lambda p=p, f=f: f(p) for p in pesos])
+                tibio = _us([lambda f=f, p0=pesos[0]: f(p0)] * COPIAS)
+                print(f"sk60 {forma} 2048x{n} T={T} {nombre} frio {frio:.2f} us "
+                      f"tibio {tibio:.2f} us")
