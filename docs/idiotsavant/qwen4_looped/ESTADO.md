@@ -363,7 +363,7 @@ fuente en CPU y cableado probados en CPU; la placa y el modelo, pendientes
   `vllm/v1/worker/gpu/` (compartido). No se toca; fundirlo en uno o dos daría ~30 µs
   (*estimado*).
 
-### GDN para la verificación de DFlash2: SK-71 (2026-12-07, sin cablear ni correr en la placa)
+### GDN para la verificación de DFlash2: SK-71 (2026-12-07, cableado con `--gdn-sk71`; kernel medido en la placa, sin modelo)
 
 Decisión del dueño: con DFlash2 el tronco nunca corre 1 fila; verifica T ≈ 8 por paso
 (hasta 8), primero en cadena y después en árbol. SK-70 (1 fila) no aplica en esa
@@ -431,16 +431,23 @@ kernel espera el nodo). La ventana de la conv ya sale de los padres (no hace fal
 esos dos punteros; sin árbol, NULL como hoy. Pruebas: las de árbol de `test_sk71_emu.py`
 con los nuevos convenios y una de punta a punta contra `_k_spec_arbol` en la placa.
 
-*Placa, 2026-12-07* (`test_sk71.py`, `test_sk70.py`, sin modelo): bit a bit contra la
-emulación en cadena con rechazos, T = 1 y árbol; µs por capa y pedido (grafo, 200
-reps): SK-71 7,29 / 9,78 / 14,31 / 23,67 con T = 1 / 2 / 4 / 8, contra 10,98 / 25,03 /
+*Placa, 2026-12-07* (sin modelo; salidas enteras en `datos/t/kernels/sk71/`). Comandos,
+desde `wt/micro`: `.venv/bin/python -m pytest -q --confcutdir=tests/idiotsavant -p
+no:cacheprovider tests/idiotsavant/test_sk71.py -s` sobre el árbol de f566814d83 con el
+arreglo de la referencia que quedó en e65062728e (`2026-12-07_test_sk71_corrida2.out`;
+la primera corrida, que falló en la referencia de Triton al leer las opciones sin
+servidor, en `..._corrida1.out`), y lo mismo con `tests/idiotsavant/test_sk70.py -s`
+sobre f566814d83 (`2026-12-07_test_sk70.out`: falló la cota del estado contra Triton,
+1e-4 sin medir; corregida en 492768e615). Bit a bit contra la emulación en cadena con
+rechazos, T = 1 y árbol; µs por capa y pedido (grafo, 200 reps): SK-71 7,29 / 9,78 / 14,31 / 23,67 con T = 1 / 2 / 4 / 8, contra 10,98 / 25,03 /
 30,77 / 41,76 del camino spec de hoy; SK-70 5,75–5,79 con T = 1 contra 11,26 de los
 tres Triton + 2 rellenos. Por eso, con `--gdn-sk71`, T = 1 va por el cuerpo de SK-70.
 *Calidad contra Triton*: en 32 pasos (semilla 11) SK-70 y Triton se separan y 7,16e-3,
 estado 4,05e-3; en CPU, contra el oráculo fp64, la emulación de SK-70 da y 1,84e-3 y
 estado 1,05e-7 y la cuenta de Triton (cada producto de la conv redondeado a bf16,
 `causal_conv1d.py:1061`) da y 7,14e-3 y estado 4,05e-3: la distancia es de Triton
-(`test_sk70_emu.py::test_quien_se_aleja_triton_o_sk70`).
+(`test_sk70_emu.py::test_quien_se_aleja_triton_o_sk70 -s` en CPU sobre 0e601e0311;
+salida en `datos/t/kernels/sk71/2026-12-07_quien_se_aleja_cpu.out`).
 
 *Rotación + int8 de out_proj fundida* (diseño de `wt/w4` 7f0fa4b204, punto "salida del
 GDN"): paso [5] de SK-71, el cuerpo de SK-42bf copiado sin cambios sobre la fila bf16
