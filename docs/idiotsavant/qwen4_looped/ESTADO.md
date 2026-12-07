@@ -431,8 +431,62 @@ Lectura:
    En todo el texto da +0,0137 contra +0,0170, dentro del error. **int4g32p** es la peor
    en las tres medidas: confirma el descarte.
 
-Las corridas de eval_charla y calib.eval (int4g32m, int4g32p y el volcado del indexador)
-siguen pendientes.
+### Tabla PLE: confirmación en eval_charla (2026-12-07, simulación en la placa, pareado en CPU)
+
+Misma corrida sobre eval_charla (43:49, commit fcc0d4df42, árbol limpio, 7 variantes,
+ninguna fila MAL; registro `datos/t/sim/avance_hc_r368_a8kv8_charla+ple.log`), pareada
+contra `hc_r368_a8kv8_charla.npz` con `analizar_hc_kl.py --ref
+DATOS/t/ref_base_charla.npz --tokens DATOS/mezcla/eval_charla.npy --mascara
+DATOS/mezcla/eval_charla_resp.npy DATOS/mezcla/eval_charla_resp_texto.npy`. La salida
+entera está en `datos/t/sim/pareo_ple_charla.txt`. En este texto las dos máscaras son
+la misma (42.878 posiciones, iguales una a una). Todo el texto: 65.264 posiciones.
+Mismas columnas que eval_27b: KL extra ± error estándar entre ventanas, y ventanas en
+que la variante da menos.
+
+| variante | KL resp. | extra respuesta | ventanas | todo el texto | (sin 2,5 %) | ventanas |
+| --- | --- | --- | --- | --- | --- | --- |
+| base (FP8) | 0,03429 ± 0,00252 | — | — | — | — | — |
+| ruido2 (vara) | 0,03389 | −0,00040 ± 0,00067 | 6/16 | −0,00213 ± 0,00203 | (+0,00063 ± 0,00065) | 11/16 |
+| int8f | 0,03364 | −0,00065 ± 0,00051 | 8/16 | −0,00127 ± 0,00309 | (−0,00110 ± 0,00066) | 10/16 |
+| int4c2 | 0,03412 | −0,00017 ± 0,00050 | 7/16 | −0,00216 ± 0,00365 | (+0,00005 ± 0,00058) | 10/16 |
+| int4g32m | 0,03404 | −0,00025 ± 0,00076 | 7/16 | +0,00191 ± 0,00392 | (+0,00049 ± 0,00068) | 6/16 |
+| int4g32 | 0,03416 | −0,00013 ± 0,00086 | 6/16 | −0,00055 ± 0,00239 | (+0,00111 ± 0,00066) | 5/16 |
+| int4g32n | 0,03485 | +0,00056 ± 0,00063 | 6/16 | +0,00135 ± 0,00261 | (+0,00226 ± 0,00073) | 6/16 |
+| int4g32p | 0,03394 | −0,00035 ± 0,00053 | 8/16 | +0,00745 ± 0,00331 | (+0,00174 ± 0,00052) | 5/16 |
+
+Lectura:
+
+1. **Respuesta:** ninguna variante se separa del base ni de la vara. Todas quedan entre
+   −0,0007 y +0,0006, a menos de 1,3 errores.
+2. **Todo el texto:** aquí no se repite el costo de int4 que dio eval_27b.
+   - int4g32m da +0,0019 ± 0,0039 y, recortado, +0,0005 ± 0,0007.
+   - int4c2 queda igual que la vara.
+   - Solo se separan int4g32p (+0,0075 ± 0,0033; recortado +0,0017 ± 0,0005) e
+     int4g32n recortada (+0,0023 ± 0,0007).
+3. **Los tres textos juntos** (todo el texto, int4 de tabla entera):
+   - calib.eval: +0,003 a +0,007;
+   - eval_27b: +0,014 a +0,026;
+   - eval_charla: −0,001 a +0,002 (int4g32p +0,007).
+
+   El costo de int4 depende del texto y eval_27b es el caso malo. En los tres, int4c2
+   es la int4 más barata e int4g32p la más cara.
+
+Falta la corrida de calib.eval con int4g32m e int4g32p.
+
+**RAM de int4c2** (cuenta, con las filas de la tabla de abajo; GiB = 2³⁰ B):
+160.003.584 filas; las 8 cabezas de 2-gramas tienen 80.000.960 filas y las de 3-gramas
+80.002.624.
+
+| formato | cuenta | total |
+| --- | --- | --- |
+| FP8 | 160.003.584 × 128 B | 19,07 GiB |
+| int4g32m | 160.003.584 × 72 B | 10,73 GiB |
+| int4c2 medida (int4 en 2-gramas, int8f de 130 B en 3-gramas) | 80.000.960 × 72 + 80.002.624 × 130 | 15,05 GiB |
+| int4c2 con las 3-gramas en FP8 | 80.000.960 × 72 + 80.002.624 × 128 | 14,90 GiB |
+
+- int4c2 medida ahorra 4,02 GiB contra FP8 y ocupa 4,32 GiB más que int4g32m.
+- Con las 3-gramas en FP8 ahorraría 4,17 GiB contra FP8 y ocuparía 4,17 más que
+  int4g32m. Esa versión no está medida: en la medición las 3-gramas iban en int8f.
 
 ### Memoria de la tabla PLE (2026-12-07, cuenta, sin medir)
 
