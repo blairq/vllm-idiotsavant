@@ -212,3 +212,67 @@ def test_umbral_de_filas():
     assert t["sk41bfm", 1][0][0] < t["sk41bfm", 1][1][0]
     assert t["sk41bf", 2048][0][0] > t["sk41bf", 2048][1][0]
 
+
+def test_prefetch_l2():
+    """Experimento (no se sirve): una lectura de la HC con 1 fila en frio, norma (SK-40bbf)
+    + GEMM down/inject (F.linear) + compuerta (SK-41bfm), con y sin bloques de mas en la
+    norma que piden a la L2 los pesos de un kernel siguiente
+    (kernels/cuda/lab_hc_l2_prefetch.cu). Imprime el tiempo por lectura."""
+    from vllm.idiotsavant import hc_q4
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    g = torch.Generator(device=DEV).manual_seed(11)
+    ups = [(torch.randn((HC * HS, RANGO), generator=g, device=DEV) * 0.05).bfloat16()
+           for _ in range(NU)]
+    downs = [(torch.randn((272, HC * HS), generator=g, device=DEV) * 0.01).bfloat16()
+             for _ in range(NU)]
+    ws = [(torch.randn(HC * HS, generator=g, device=DEV) * 0.05).bfloat16()
+          for _ in range(NU)]
+    k40 = hc_q4._kernel("sk40bbf_hc_norma_at.cu", "sk40bbf_hc_norma_at", 8)
+    lab = Kernel("lab_hc_l2_prefetch.cu", "lab_hc_l2_prefetch", warps=8)
+    h = torch.randn((1, HC * HS), generator=g, device=DEV).bfloat16()
+    y = torch.randn((1, HS), generator=g, device=DEV).bfloat16()
+    z0 = torch.randn((1, 272), generator=g, device=DEV).bfloat16()
+    ho, xo = torch.empty_like(h), torch.empty_like(h)
+    ent = torch.empty((1, HS), dtype=torch.bfloat16, device=DEV)
+    iny = z0[:, RANGO : RANGO + HC]
+    base = [h, ho, xo, y, iny]
+
+    def lectura(i, pf=None, p=64):
+        if pf is None:
+            k40.lanzar((1, HC), [*base, ws[i], HS, 272, EPS])
+        else:
+            lab.lanzar((1, HC + p), [*base, ws[i], HS, 272, EPS, pf, pf.numel() * 2 // 128])
+        z = torch.nn.functional.linear(xo, downs[i])
+        hc_q4.compuerta_sk41bfm(z, xo, ups[i], ent)
+
+    def norma(i):
+        k40.lanzar((1, HC), [*base, ws[i], HS, 272, EPS])
+
+    def gemm(i):
+        torch.nn.functional.linear(xo, downs[i])
+
+    def compuerta(i):
+        hc_q4.compuerta_sk41bfm(z0, xo, ups[i], ent)
+
+    casos = {
+        "sin prefetch": lambda i: lectura(i),
+        "prefetch up (2 kernels antes)": lambda i: lectura(i, ups[i]),
+        "prefetch down (kernel siguiente)": lambda i: lectura(i, downs[i]),
+        "prefetch up y down en dos tandas": None,
+        "solo norma": norma,
+        "solo GEMM down": gemm,
+        "solo compuerta": compuerta,
+    }
+    casos["prefetch up y down en dos tandas"] = lambda i: (
+        lab.lanzar((1, HC + 64), [*base, ws[i], HS, 272, EPS, downs[i],
+                                  downs[i].numel() * 2 // 128]),
+        lab.lanzar((1, HC + 64), [*base, ws[i], HS, 272, EPS, ups[i],
+                                  ups[i].numel() * 2 // 128]),
+        torch.nn.functional.linear(xo, downs[i]),
+        hc_q4.compuerta_sk41bfm(z0, xo, ups[i], ent),
+    )
+    print()
+    for nombre, f in casos.items():
+        frio = _us([lambda i=i, f=f: f(i) for i in range(NU)])
+        print(f"prefetch_l2  {nombre:34s} frio {frio:7.1f} us por lectura")
