@@ -164,7 +164,8 @@ class Lectura:
         return xn, z, lg, comp, ent, g
 
 
-def forward_variante(hc, variante: str, registro: dict | None = None):
+def forward_variante(hc, variante: str, registro: dict | None = None,
+                     ruido: float = 0.0):
     """El ``forward`` de una GatedResidual de transformers hecho con
     ``Lectura.cuenta`` en la variante: lo que cuelga ``simular_w4a8.py
     --hc-lectura``. Devuelve lo mismo que el original: la entrada mezclada y, si
@@ -172,7 +173,11 @@ def forward_variante(hc, variante: str, registro: dict | None = None):
 
     Con ``registro`` (un dict) cuenta las llamadas y las filas, y mide en cada una
     la entrada y las compuertas de inject contra la cuenta fp32 sobre la misma h
-    (sumas de cuadrados del error y de la referencia, y el maximo de |g' - g|)."""
+    (sumas de cuadrados del error y de la referencia, y el maximo de |g' - g|).
+
+    Con ``ruido`` > 0 le suma a la entrada mezclada un ruido gaussiano fijo (semilla
+    0, el mismo en cada llamada de la misma forma) de norma relativa ``ruido`` por
+    token: la perturbacion sintetica para medir cuanto amplifica el modelo."""
     lec = Lectura(hc, (variante,))
 
     def forward(hyper_input):
@@ -191,6 +196,13 @@ def forward_variante(hc, variante: str, registro: dict | None = None):
             if g is not None:
                 registro["g_max"] = max(registro.get("g_max", 0.0),
                                         float((g - g_r).abs().max()))
+        if ruido:
+            gen = torch.Generator(device=ent.device).manual_seed(0)
+            z = torch.randn(ent.shape, generator=gen, device=ent.device)
+            z = z / z.norm(dim=-1, keepdim=True) * ent.norm(dim=-1, keepdim=True)
+            ent = ent + ruido * z
+            if registro is not None:
+                registro["ruido"] = ruido
         ent = ent.reshape(*forma[:-1], HS).to(hyper_input.dtype)
         if g is None:
             return ent

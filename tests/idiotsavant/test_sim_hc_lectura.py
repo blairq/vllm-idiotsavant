@@ -131,3 +131,33 @@ def test_capas_fuera_del_rango_no_se_tocan(modelo):
               fin.hyper_connection_mixer):
         assert "forward" not in vars(m)
     assert not s.hc_registro
+
+
+def test_ruido_en_la_capa_pedida(modelo):
+    """--hc-ruido 5:1e-3 suma a la entrada de la HC de atencion de la capa 5 un ruido
+    de norma relativa 1e-3 por token, fijo entre llamadas; la de mlp no cambia."""
+    import simular_w4a8 as sim
+    from referencia import Paso
+
+    pref = modelo.P.pref
+    salidas = {}
+    for ruido in ("", f"{CAPA}:1e-3"):
+        s = sim.Simulador(sim.Receta(pesos="fp", rotar=(), hc_lectura="bf16",
+                                     hc_ruido=ruido), modelo.cfg)
+        caja = _modulos(modelo, [
+            ("attn_hyper_connection", f"{pref}layers.{CAPA}.attn_hyper_connection.",
+             True),
+            ("mlp_hyper_connection", f"{pref}layers.{CAPA}.mlp_hyper_connection.",
+             True),
+        ])
+        s.al_cargar(Paso(f"c{CAPA:02d}p0", "capa", CAPA, 0), caja)
+        h = _residuo(f"c{CAPA - 1:02d}p0")[None]
+        with torch.no_grad():
+            salidas[ruido] = (caja.attn_hyper_connection(h)[0],
+                              caja.attn_hyper_connection(h)[0],
+                              caja.mlp_hyper_connection(h)[0])
+    a0, _, m0 = salidas[""]
+    a1, a1b, m1 = salidas[f"{CAPA}:1e-3"]
+    rel = ((a1 - a0).norm(dim=-1) / a0.norm(dim=-1)).mean()
+    assert float(rel) == pytest.approx(1e-3, rel=1e-3)
+    assert torch.equal(a1, a1b) and torch.equal(m0, m1)

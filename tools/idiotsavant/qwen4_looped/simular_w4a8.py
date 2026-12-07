@@ -185,6 +185,9 @@ class Receta:
     # "INI:FIN": la variante solo en las capas INI..FIN-1 (el mezclador final si
     # FIN llega a la ultima capa); "" = todas.
     hc_lectura_capas: str = ""
+    # "CAPA:REL": ruido fijo de norma relativa REL en la entrada que da la HC de
+    # atencion de esa capa (perturbacion sintetica); "" = sin ruido.
+    hc_ruido: str = ""
 
     def __post_init__(self):
         opciones = {
@@ -210,6 +213,10 @@ class Receta:
                 raise ValueError(f"hc_lectura={self.hc_lectura!r}")
             if self.hc != "bf16":
                 raise ValueError("hc_lectura va con hc bf16 (cuantiza ella)")
+        if self.hc_ruido:
+            capa, rel = self.hc_ruido.split(":")
+            if not self.hc_lectura or int(capa) < 0 or not float(rel) > 0:
+                raise ValueError(f"hc_ruido={self.hc_ruido!r}")
         if self.hc_lectura_capas:
             ini, fin = (int(v) for v in self.hc_lectura_capas.split(":"))
             if not self.hc_lectura or not 0 <= ini < fin:
@@ -248,7 +255,7 @@ def clave_receta(r: Receta) -> dict:
     """La receta para las huellas: sin hc_lectura cuando esta apagada, asi las
     corridas de antes conservan su carpeta."""
     d = dataclasses.asdict(r)
-    for k in ("hc_lectura", "hc_lectura_capas"):
+    for k in ("hc_lectura", "hc_lectura_capas", "hc_ruido"):
         if not d[k]:
             del d[k]
     return d
@@ -902,7 +909,13 @@ class Simulador(referencia.Observador):
             hc = getattr(modulo, n)
             clave = pref if pref == "final" else f"{pref}_{n.split('_')[0]}"
             reg = self.hc_registro.setdefault(clave, {})
-            hc.forward = estudio_hc_int8.forward_variante(hc, self.r.hc_lectura, reg)
+            ruido = 0.0
+            if self.r.hc_ruido and n == "attn_hyper_connection":
+                capa, rel = self.r.hc_ruido.split(":")
+                ruido = float(rel) if int(capa) == paso.capa else 0.0
+            hc.forward = estudio_hc_int8.forward_variante(
+                hc, self.r.hc_lectura, reg, ruido
+            )
 
     def _indexer(self, modulo, fila) -> None:
         ix = modulo.self_attn.indexer
@@ -1017,7 +1030,9 @@ def informar_hc(sim, receta, a, panel) -> None:
     errs = np.array([f["err_entrada"] for f in filas]) if filas else np.zeros(1)
     llamadas = sum(f["llamadas"] for f in filas)
     texto = (f"HC --hc-lectura {receta.hc_lectura} "
-             f"{receta.hc_lectura_capas or 'todas'}: {len(filas)} lecturas, "
+             f"{receta.hc_lectura_capas or 'todas'}"
+             f"{' ruido ' + receta.hc_ruido if receta.hc_ruido else ''}: "
+             f"{len(filas)} lecturas, "
              f"{llamadas} llamadas, entrada contra fp32 mediana "
              f"{np.median(errs):.2e} max {errs.max():.2e}")
     print(texto, flush=True)
@@ -1447,6 +1462,8 @@ def agregar_receta(ap) -> None:
         help="variante de estudio_hc_int8.py para las 81 lecturas de la HC "
         "(bf16, w8fh, w8a8h16, w8a8h, ...); vacio: la de transformers",
     )
+    ap.add_argument("--hc-ruido", default="",
+                    help="CAPA:REL: ruido fijo en la entrada de la HC de atencion")
     ap.add_argument("--hc-lectura-capas", default="",
                     help="INI:FIN: --hc-lectura solo en esas capas (y el final)")
 
@@ -1490,6 +1507,7 @@ def receta_de(a, pasos, **forzar) -> Receta:
         router_rot=a.router_rot == "si",
         hc_lectura=getattr(a, "hc_lectura", ""),
         hc_lectura_capas=getattr(a, "hc_lectura_capas", ""),
+        hc_ruido=getattr(a, "hc_ruido", ""),
     )
     campos.update(forzar)
     return Receta(**campos)
