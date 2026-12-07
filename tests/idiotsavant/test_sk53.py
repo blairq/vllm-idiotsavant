@@ -465,7 +465,9 @@ def test_sk55_tiempos():
 
     variantes = (("SK-55", ()), ("SK-55-sin-prefetch", ("-DPREF55=0",)),
                  ("SK-55-solo-barrera", ("-DABL55=1",)),
-                 ("SK-55-grilla-vacia", ("-DABL55=2",)))
+                 ("SK-55-grilla-vacia", ("-DABL55=2",)),
+                 ("SK-55-fase-A+barrera", ("-DABL55=3",)),
+                 ("SK-55-barrera+fase-B", ("-DABL55=4",)))
     caminos = [("SK-40bbf+cuBLAS+SK-41bfm", hoy), ("SK-53+SK-54", dos)]
     errs = []
     for nombre, defs in variantes:

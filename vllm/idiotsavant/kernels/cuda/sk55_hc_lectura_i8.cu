@@ -65,7 +65,8 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 #define TOPE (1u << 22)
 
 // Medida (solo los tests): PREF55 = 0 pide los pesos de la fase B despues de la barrera;
-// ABL55 = 1 deja solo la barrera (sin trabajo), 2 ni la barrera. El kernel servido va sin defines.
+// ABL55 = 1 deja solo la barrera (sin trabajo), 2 ni la barrera, 3 fase A + barrera (sin B),
+// 4 barrera + fase B (sin A). El kernel servido va sin defines.
 #ifndef PREF55
 #define PREF55 1
 #endif
@@ -105,7 +106,7 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     const unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
     const unsigned u = wp >> 2, sB = wp & 3, c0B = (blockIdx.x * 2 + u) * 8;
 
-#if ABL55 == 0
+#if ABL55 == 0 || ABL55 >= 3
     // 0. pesos de la fase B (y escalas) a shared, en vuelo durante la fase A
     auto pedir_b = [&]() {
 #pragma unroll
@@ -122,7 +123,7 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
 #endif
 
     // A. unidad de SK-53
-    if (blockIdx.x < 4 * NG) {
+    if (ABL55 != 4 && blockIdx.x < 4 * NG) {
         const unsigned s = blockIdx.x / NG, g = blockIdx.x % NG;
         const unsigned c0 = tid * 8, col0 = g * NC;
         uint2 uq[NC];
@@ -238,7 +239,7 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
         for (int q = 1; q < NC; ++q) dz = tid == (unsigned)q ? dq[q] : dz;
         if (tid < NC && col0 + tid < (unsigned)C) p[s * COLP + col0 + tid] = dz;
     }
-#endif  // ABL55 == 0
+#endif  // ABL55 == 0 || ABL55 >= 3
 
 #if ABL55 != 2
     // barrera de grilla, con tope
@@ -260,7 +261,7 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     __syncthreads();
 #endif
 
-#if ABL55 == 0
+#if ABL55 == 0 || ABL55 == 4
 #if !PREF55
     pedir_b();
 #endif
@@ -329,5 +330,5 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
         for (int q = 0; q < 4; ++q) m = __fmaf_rn(lg[u][q][je], x[q], m);
         ent[c0B + je] = __float2bfloat16_rn(__fmul_rn(m, 0.25f));
     }
-#endif  // ABL55 == 0
+#endif
 }
