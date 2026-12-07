@@ -27,7 +27,7 @@ sea que trabaje en el proyecto, persona o asistente.
 | Perfil del modelo servido, una configuración por corrida (modo y llaves como `pruebas_q4.py`): tabla por categoría del paso de decode (y del de verificación con mtpN/dflash, con lo de afuera del forward: lm_head, muestreo, borrador) y del trozo de prefill de 2048 (us, %, llamadas, kernels y lanzamientos por paso, periodo, GPU ocupada y hueco del host, capas GDN/QSA); VRAM por placa (NVML tras la carga, tras el calentamiento y máximo en prefill y decode; del registro: pesos, KV en GiB y tokens, bloque, página por capa, grafos, fuera de torch, activaciones; asignador de torch en cada traza); uso de SM, del controlador de memoria, potencia y reloj por placa, muestreado cada 0,1 s por el propio script, en reposo, prefill y decode de un pedido sin profiler. Salida en `datos/t/perfil/CONFIG/` (`perfil.json`, `tablas.md`, `kernels.tsv` con cada kernel por traza, rango, fase y lado —tronco, fuera, borrador— con grid, llamadas y us por paso, y `trazas/`); `analizar` rehace las tablas de trazas ya grabadas, sin GPU (sobre una carpeta de perfil ya hecha conserva el commit de la medida y anota el del análisis en `analisis`); `kernels` filtra la lista por kernel de un perfil ya analizado | `perfil_q4.py MODO [llaves] --fondo` · `perfil_q4.py analizar --nombre CONFIG [--trazas DIR] [--servidor LOG] [--pisar]` · `perfil_q4.py kernels --nombre CONFIG [--fase verificacion] [--lado borrador] [--top 40]` | arranque hasta 7 min (`--carga`, 420 s) + *estimado* ~4 min (calentamiento ~15 s, uso ~15 s, dos trazas ~2 min, análisis ~1–2 min); `analizar` del base del 06-12: ~1 min |
 | KV int8 de la QSA (sk45/sk47, `FORMATO_KV.md`): de dónde sale el error de la ruta entera de sk44 y cuánto paga cada decisión de sk45, sobre las capturas del estudio A8 (capas 3, 19 y 39; análisis en CPU, sin GPU ni modelo) | `sk45_estudio.py` | ~40 s (medido el 2026-12-06) |
 | Tiempo de sk45 contra sk44 (y de sk47 y de sk46, el partido en piezas: T = 1 con P = 33, 17, 11, 9 y 1, y T = 9) aislados en un grafo CUDA: lista de 2051 índices, KV en L2 y fuera de L2; antes de medir, cada configuración de sk46 tiene que dar los bits de sk45_emu; anota el estado de las placas antes y después | `sk45_tiempo.py --fondo` | segundos |
-| Tiempos aislados de los kernels con el commit medido (columnas `commit` y `sucio`): HC (SK-41bf, SK-41bfm y SK-40bbf contra el fork, 1 a 2048 filas, en frío y en tibio: 48 filas; más las 7 del experimento `test_prefetch_l2`, que no se sirve), MoE (router y capa, T = 1), GEMM juntas (1 fila), SK-43bf por fase, suma entre placas (SK-24bf y NCCL, dos GPU), SK-51 contra el fork (tabla de 1 GiB) y sk44/45/46/47 (`sk45_tiempo.py`). Corre las pruebas de la placa con `-s` y los benchmarks que ya existen, uno por vez con tope y 16 GB de memoria como máximo, y deja una fila por kernel y configuración en `datos/t/tiempos/tiempos.tsv` (ok si la fuente terminó y dio sus filas; MAL si falló una aserción, pasó el tope o faltan filas). Filas `codigo` y `placas` al empezar: no mide con procesos en las placas; `--exigir-limpio` no mide con el árbol sucio. y los del A8 (SK-42bf, SK-42bfr, SK-23bf, Marlin W4A8 en tres formas y el MoE A8 con una fila, `test_a8_q4.py::test_tiempos_una_fila`) | `tiempos_q4.py [--solo FUENTE ...] [--exigir-limpio] --fondo` | *estimado* 4–8 min, sin correr (hc, moe, gemm y sk43bf ~20–40 s cada una, ar ~1 min, ple ~1–2 min por armar la tabla fijada, sk45 ~30 s, a8 ~30 s) |
+| Tiempos aislados de los kernels con el commit medido (columnas `commit` y `sucio`): HC (SK-41bf, SK-41bfm y SK-40bbf contra el fork, 1 a 2048 filas, en frío y en tibio: 48 filas; más las 7 del experimento `test_prefetch_l2`, que no se sirve), MoE (router y capa, T = 1), GEMM juntas (1 fila), SK-43bf por fase, suma entre placas (SK-24bf y NCCL, dos GPU), SK-51 contra el fork (tabla de 1 GiB) y sk44/45/46/47 (`sk45_tiempo.py`). Corre las pruebas de la placa con `-s` y los benchmarks que ya existen, uno por vez con tope y 16 GB de memoria como máximo, y deja una fila por kernel y configuración en `datos/t/tiempos/tiempos.tsv` (ok si la fuente terminó y dio sus filas; MAL si falló una aserción, pasó el tope o faltan filas). Filas `codigo`, `candado` y `placas` al empezar: no mide con el candado de otro ni con procesos en las placas; `--exigir-limpio` no mide con el árbol sucio. y los del A8 (SK-42bf, SK-42bfr, SK-23bf, Marlin W4A8 en tres formas y el MoE A8 con una fila, `test_a8_q4.py::test_tiempos_una_fila`) | `tiempos_q4.py [--solo FUENTE ...] [--exigir-limpio] --fondo` | *estimado* 4–8 min, sin correr (hc, moe, gemm y sk43bf ~20–40 s cada una, ar ~1 min, ple ~1–2 min por armar la tabla fijada, sk45 ~30 s, a8 ~30 s) |
 
 `MODO` es `base`, `mtp1` … `mtp9` o `dflash`. Los dos están en
 `tools/idiotsavant/qwen4_looped/` y se corren desde la raíz del repo con
@@ -208,6 +208,33 @@ validado en los dos rangos, lineales por familia contra `layer_types` —30 GDN,
 40 MoE—, el int8 y el MoE A8 corrieron en los dos; si no, `MAL` y corta). Modo
 `MODO+router_sk+a8` (las llaves en el orden de `llaves_q4.py`). Solo con `base`: con `mtpN` falta un `q4-w4r-mtp` (el tronco rotado y la cabeza MTP bf16) y con `dflash` no se probó (el borrador lee el residuo del tronco, que en q4-w4r está rotado).
 
+## Candado de la GPU
+
+Una sola cosa por vez en las placas. `pruebas_q4.py`, `perfil_q4.py` (menos `analizar` y
+`kernels`), `tiempos_q4.py` y `capas_q4.py todo` toman el candado
+(`tools/idiotsavant/qwen4_looped/candado_gpu.py`) antes de mirar las placas y lo tienen
+hasta que termina el proceso, después de bajar vLLM. Es un `flock` sobre
+`datos/t/gpu.lock` del proyecto, el mismo desde el fork y desde cualquier worktree
+(otra ruta con `Q4_GPU_CANDADO`); si el dueño muere, el sistema lo suelta. Adentro queda
+el dueño: nombre, pid y desde cuándo (`cat datos/t/gpu.lock`).
+
+- **Tomado por otro**: con `--fondo` sale al lanzar con `no se arranca: la GPU la tiene
+  …`; sin `--fondo`, fila `candado MAL la GPU la tiene …` y no arranca. Si está libre, fila
+  `candado ok` con la ruta y el pid.
+- **Placas**: sigue la fila `placas` (procesos de cómputo en NVML; ahora también en
+  `pruebas_q4.py`, salvo con `--ya-arriba`, y en `capas_q4.py todo`): el candado no ve
+  un proceso que no lo pidió.
+- **Tests de kernels** (`tests/idiotsavant/conftest.py`): el test de un módulo que
+  importa torch y nombra cuda (o con la marca `gpu`) pide el candado sin esperar; si lo
+  tiene otro, da error enseguida con `no se corre: la GPU la tiene …` y no corre. Los de
+  CPU corren igual. El conftest se carga con **`--confcutdir=tests/idiotsavant`**, no
+  con `--noconftest`: `--noconftest` lo apaga y el test corre sin candado.
+- **Hijos del dueño**: `tiempos_q4.py` corre pytest con el candado tomado; el dueño deja
+  su pid en `Q4_GPU_CANDADO_PID` y el hijo que lo ve en el candado sigue.
+- **Agujero conocido**: vLLM no hereda el candado. Si la batería muere de golpe y deja
+  el servidor huérfano, el candado queda libre con las placas ocupadas; ahí ataja la
+  fila `placas`.
+
 ## Cómo se sigue
 
 - **`/testspane`** (extensión `testspane` del CLI): una pestaña por prueba (teclas 1 a 9)
@@ -285,4 +312,6 @@ mismos directorios.
 - Los números que se anotan en `PRUEBAS_GPU.md` salen de `datos/t/pruebas.tsv` o de
   `datos/t/capas/capas.json`, con lo medido y nada más. Una falla se copia tal cual sale.
 - Los tests de kernels (pytest de `tests/idiotsavant/`) son la única excepción: duran
-  segundos, no levantan el modelo y se corren con `.venv/bin/python -m pytest`.
+  segundos, no levantan el modelo y se corren con `.venv/bin/python -m pytest -q
+  --confcutdir=tests/idiotsavant -p no:cacheprovider tests/idiotsavant/...` (así piden
+  el candado de la GPU; ver "Candado de la GPU").

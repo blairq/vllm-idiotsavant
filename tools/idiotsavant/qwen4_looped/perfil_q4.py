@@ -45,6 +45,7 @@ import time
 import urllib.request
 from collections import defaultdict
 
+import candado_gpu
 import llaves_q4
 import perfil_analisis_q4 as an
 from panel_q4 import Panel, al_fondo, bajar
@@ -390,9 +391,12 @@ def main() -> None:
     trabajo = datos / "t" / "perfil" / config
     trabajo.mkdir(parents=True, exist_ok=True)
     avance = trabajo / f"avance_{config}.log"
+    if a.fondo:
+        candado_gpu.antes_del_fondo()
     al_fondo(avance)
     panel = Panel(f"perfil-{config}", avance)
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+    candado_gpu.tomar_en_panel(panel, f"perfil_q4 {config}")
     llaves_q4.prender(a, ya_arriba=False, datos=datos)
     dir_trazas = trabajo / "trazas"
     shutil.rmtree(dir_trazas, ignore_errors=True)

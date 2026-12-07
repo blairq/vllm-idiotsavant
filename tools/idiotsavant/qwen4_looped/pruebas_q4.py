@@ -45,6 +45,7 @@ import time
 import types
 import urllib.request
 
+import candado_gpu
 import llaves_q4
 from panel_q4 import Panel, al_fondo, bajar, mmss, plano, ultima_linea
 
@@ -904,9 +905,14 @@ def main() -> None:
     # Los registros llevan la configuracion entera (modo, llaves y tap): dos corridas
     # de la tanda con el mismo modo no se pisan.
     config = llaves_q4.configuracion(a)
+    if a.fondo:
+        candado_gpu.antes_del_fondo()
     al_fondo(datos / "t" / f"avance_{config}.log")
     panel = Panel(config, datos / "t" / f"avance_{config}.log")
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+    candado_gpu.tomar_en_panel(panel, f"pruebas_q4 {config}")
+    if not a.ya_arriba:
+        candado_gpu.revisar_placas(panel)
     panel.etapa("cargando el tokenizer", None)
     from transformers import AutoTokenizer
 

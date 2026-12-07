@@ -347,6 +347,10 @@ def todo() -> None:
     ]
     TRABAJO.mkdir(parents=True, exist_ok=True)
     panel = Panel("capas", TRABAJO / "avance.log")
+    import candado_gpu
+
+    candado_gpu.tomar_en_panel(panel, "capas_q4 todo")
+    candado_gpu.revisar_placas(panel)
     env = {
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "PATH": f"{AQUI.parents[2] / '.venv' / 'bin'}:/usr/local/cuda-12.8/bin:"
@@ -374,8 +378,11 @@ def main() -> None:
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
     a = ap.parse_args()
     if a.que == "todo":
+        import candado_gpu
         from panel_q4 import al_fondo
 
+        if a.fondo:
+            candado_gpu.antes_del_fondo()
         al_fondo(TRABAJO / "avance.log")
         todo()
     elif a.que == "ref":

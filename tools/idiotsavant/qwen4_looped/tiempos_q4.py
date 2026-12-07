@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 
+import candado_gpu
 import llaves_q4
 from panel_q4 import Panel, al_fondo, bajar, mmss, ultima_linea
 
@@ -52,7 +53,8 @@ NUM = r"([\d.]+)"
 
 
 def _pytest(*nodos: str) -> list[str]:
-    return [sys.executable, "-m", "pytest", "-q", "-s", "--noconftest",
+    return [sys.executable, "-m", "pytest", "-q", "-s",
+            "--confcutdir=tests/idiotsavant",
             "-p", "no:cacheprovider", *(f"tests/idiotsavant/{n}" for n in nodos)]
 
 
@@ -222,15 +224,6 @@ def correr(panel: Panel, nombre: str, comando: list[str], tope: float,
     return proc.returncode
 
 
-def placas_ocupadas() -> list[int]:
-    import pynvml
-
-    pynvml.nvmlInit()
-    return [len(pynvml.nvmlDeviceGetComputeRunningProcesses(
-        pynvml.nvmlDeviceGetHandleByIndex(i)))
-        for i in range(pynvml.nvmlDeviceGetCount())]
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--solo", nargs="+", choices=sorted(FUENTES),
@@ -240,15 +233,13 @@ def main() -> None:
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
     a = ap.parse_args()
     SALIDA.mkdir(parents=True, exist_ok=True)
+    if a.fondo:
+        candado_gpu.antes_del_fondo()
     al_fondo(SALIDA / "avance.log")
     panel = Panel("tiempos", SALIDA / "avance.log")
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
-    ocupadas = placas_ocupadas()
-    panel.anotar(f"placas       {'ok ' if not any(ocupadas) else 'MAL'} procesos de "
-                 f"computo por placa {ocupadas}")
-    if any(ocupadas):
-        panel.cerrar()
-        raise SystemExit(f"placas ocupadas {ocupadas}: no se mide")
+    candado_gpu.tomar_en_panel(panel, "tiempos_q4")
+    candado_gpu.revisar_placas(panel, "no se mide")
     fecha = time.strftime("%F %T")
     t0 = time.time()
     try:
