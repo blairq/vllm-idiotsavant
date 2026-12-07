@@ -25,8 +25,29 @@ import time
 ESTADOS = pathlib.Path(__file__).resolve().parents[4] / "datos" / "t" / "estado"
 
 
+def unidad_de(registro: pathlib.Path) -> str:
+    """Nombre del scope de systemd de una prueba: ``q4-<registro>-<hora>``, con lo que
+    systemd no acepta en un nombre de unidad cambiado por ``_``."""
+    nombre = re.sub(r"[^A-Za-z0-9_.-]", "_", registro.stem)[:80]
+    return f"q4-{nombre}-{time.strftime('%H%M%S')}.scope"
+
+
+def comando_de_fondo(args: list[str], registro: pathlib.Path) -> list[str]:
+    """El comando del proceso de fondo: dentro de su propio scope de usuario de
+    systemd (``systemd-run --user --scope``, que hace exec: el pid es el mismo), asi
+    systemd-oomd, si hay presion de memoria, mata la prueba y no la sesion que la
+    lanzo (todo lo de una terminal comparte el scope de tmux). Sin systemd-run, o con
+    ``Q4_SIN_SCOPE=1``, como antes."""
+    cmd = [sys.executable, *args]
+    if os.environ.get("Q4_SIN_SCOPE") == "1" or shutil.which("systemd-run") is None:
+        return cmd
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            f"--unit={unidad_de(registro)}", *cmd]
+
+
 def al_fondo(registro: pathlib.Path) -> None:
-    """Con ``--fondo`` en la linea de comandos: se relanza desprendido y sale.
+    """Con ``--fondo`` en la linea de comandos: se relanza desprendido, en su propio
+    scope de systemd (``comando_de_fondo``), y sale.
 
     La salida del proceso va a ``registro`` con ``.salida``; el avance se ve en el
     registro y en la extension del CLI (``/testspane``).
@@ -36,15 +57,18 @@ def al_fondo(registro: pathlib.Path) -> None:
     args = [x for x in sys.argv if x != "--fondo"]
     salida = registro.with_suffix(".salida")
     salida.parent.mkdir(parents=True, exist_ok=True)
+    cmd = comando_de_fondo(args, registro)
     with salida.open("w") as f:
         proc = subprocess.Popen(
-            [sys.executable, *args],
+            cmd,
             stdout=f,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
         )
-    print(f"en segundo plano: pid {proc.pid}, salida {salida}, registro {registro}")
+    scope = f", scope {cmd[5][7:]}" if cmd[0] == "systemd-run" else ""
+    print(f"en segundo plano: pid {proc.pid}{scope}, salida {salida}, registro "
+          f"{registro}")
     sys.exit(0)
 
 

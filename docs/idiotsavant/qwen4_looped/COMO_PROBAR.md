@@ -232,6 +232,22 @@ el dueño: nombre, pid y desde cuándo (`cat datos/t/gpu.lock`).
   con `--noconftest`: `--noconftest` lo apaga y el test corre sin candado.
 - **Hijos del dueño**: `tiempos_q4.py` corre pytest con el candado tomado; el dueño deja
   su pid en `Q4_GPU_CANDADO_PID` y el hijo que lo ve en el candado sigue.
+- **Memoria** (el candado cubre las placas, no la RAM): después de la fila `candado`, la
+  fila `memoria` corta si anda otro trabajo pesado nuestro: un scope de usuario con
+  `MemoryMax` (la convención de los trabajos de CPU: `systemd-run --user --scope -p
+  MemoryMax=16G ...`) o un proceso del usuario con más de 4 GiB residentes. Con `--fondo`
+  sale ya al lanzar. La carga del modelo lleva su cgroup a ~45 GiB (la tabla PLE fijada,
+  ~19 GiB entre los dos rangos, más la caché de página del checkpoint de 39 GB) y el
+  06-12 systemd-oomd mató por presión toda la sesión de tmux con la batería adentro.
+- **Scope propio**: `--fondo` (en `panel_q4.al_fondo`, para pruebas, perfil, tiempos y
+  capas) relanza dentro de `systemd-run --user --scope --unit=q4-REGISTRO-HHMMSS.scope`
+  (mismo pid, mismos registros): si hay presión, oomd mata la prueba y no la sesión que
+  la lanzó. `Q4_SIN_SCOPE=1` lo apaga. `pruebas_q4.py` anota la fila `scope` con vLLM
+  arriba y antes de bajarlo: GiB del scope (anon y archivos), pico y presión.
+- **KL ya guardada**: si una corrida `--kl` muere después de guardar
+  `datos/t/kl/servido_CONFIG.npz`, `kl_servido_q4.py datos/t/kl/servido_CONFIG.npz
+  --modo CONFIG --commit COMMIT --sim hc_d1_bf16 hc_fp_bf16` la valida (ventanas,
+  formas, orden) y escribe las mismas filas en `kl_servido.tsv`, sin GPU.
 - **Agujero conocido**: vLLM no hereda el candado. Si la batería muere de golpe y deja
   el servidor huérfano, el candado queda libre con las placas ocupadas; ahí ataja la
   fila `placas`.

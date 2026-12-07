@@ -134,15 +134,18 @@ def tomar_o_heredar(nombre: str) -> str:
 
 
 def antes_del_fondo() -> None:
-    """Con ``--fondo``, antes de desprenderse: si esta tomado, sale aca mismo con el
-    dueno en vez de dejarlo para la fila del proceso de fondo."""
+    """Con ``--fondo``, antes de desprenderse: si esta tomado, o si hay otro trabajo
+    pesado andando (``revisar_trabajos``), sale aca mismo en vez de dejarlo para la
+    fila del proceso de fondo."""
     dueno = quien()
     if dueno is not None and not heredado(dueno):
         raise SystemExit(f"no se arranca: la GPU la tiene {dueno} (candado {ruta()})")
+    revisar_trabajos()
 
 
 def tomar_en_panel(panel, nombre: str) -> None:
-    """Fila ``candado``: ok con la ruta, o MAL con el dueno y no se arranca."""
+    """Fila ``candado``: ok con la ruta, o MAL con el dueno y no se arranca; despues la
+    fila ``memoria`` (``revisar_trabajos``)."""
     try:
         r = tomar(nombre)
     except Ocupado as e:
@@ -150,6 +153,7 @@ def tomar_en_panel(panel, nombre: str) -> None:
         panel.cerrar()
         raise SystemExit(f"no se arranca: {e}") from None
     panel.anotar(f"candado      ok  {r} ({nombre}, pid {os.getpid()})")
+    revisar_trabajos(panel)
 
 
 def placas_ocupadas() -> list[int]:
@@ -169,3 +173,136 @@ def revisar_placas(panel, que: str = "no se arranca") -> None:
     if any(ocupadas):
         panel.cerrar()
         raise SystemExit(f"placas ocupadas {ocupadas}: {que}")
+
+
+# Memoria: el candado cubre las placas, no la RAM. Un trabajo pesado nuestro es (a) un
+# scope de usuario con tope de memoria (la convencion de los trabajos de CPU pesados:
+# ``systemd-run --user --scope -p MemoryMax=16G ...``) o (b) un proceso nuestro con mas
+# de RSS_PESADO de memoria residente. Con uno andando no se arranca el modelo: la carga
+# lleva la sesion a ~44 GiB y systemd-oomd mata por presion.
+RSS_PESADO = 4 << 30
+
+
+def _scope_propio() -> str:
+    try:
+        texto = pathlib.Path("/proc/self/cgroup").read_text()
+    except OSError:
+        return ""
+    return texto.strip().rsplit("/", 1)[-1]
+
+
+def scopes_con_tope() -> list[str]:
+    """Scopes de usuario andando con MemoryMax (menos el propio): 'unidad (usa X de
+    Y GiB): comando'."""
+    import subprocess
+
+    try:
+        lista = subprocess.run(
+            ["systemctl", "--user", "list-units", "--type=scope", "--state=running",
+             "--no-legend", "--plain"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    propio, out = _scope_propio(), []
+    for linea in lista.stdout.splitlines():
+        partes = linea.split(None, 4)
+        if not partes or partes[0] == propio:
+            continue
+        props = subprocess.run(
+            ["systemctl", "--user", "show", partes[0], "-p", "MemoryMax",
+             "-p", "MemoryCurrent"], capture_output=True, text=True, timeout=10).stdout
+        v = dict(x.split("=", 1) for x in props.split() if "=" in x)
+        if v.get("MemoryMax", "infinity") in ("infinity", ""):
+            continue
+        usa = v.get("MemoryCurrent", "")
+        usa = f"{int(usa) / 2**30:.1f}" if usa.isdigit() else "?"
+        out.append(f"{partes[0]} (usa {usa} de {int(v['MemoryMax']) / 2**30:.0f} "
+                   f"GiB): {(partes[4] if len(partes) > 4 else '')[:120]}")
+    return out
+
+
+def procesos_grandes(umbral: int = RSS_PESADO) -> list[str]:
+    """Procesos del usuario con RSS > umbral, menos este y sus ancestros."""
+    excluir, pid = set(), os.getpid()
+    while pid > 1:
+        excluir.add(pid)
+        try:
+            estado = pathlib.Path(f"/proc/{pid}/status").read_text()
+        except OSError:
+            break
+        pid = int(re.search(r"^PPid:\s+(\d+)", estado, re.M).group(1))
+    uid, out = os.getuid(), []
+    for d in pathlib.Path("/proc").iterdir():
+        if not d.name.isdigit() or int(d.name) in excluir:
+            continue
+        try:
+            estado = (d / "status").read_text()
+            cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode(
+                errors="replace").strip()
+        except OSError:
+            continue
+        m_uid = re.search(r"^Uid:\s+(\d+)", estado, re.M)
+        m_rss = re.search(r"^VmRSS:\s+(\d+) kB", estado, re.M)
+        if not (m_uid and m_rss) or int(m_uid.group(1)) != uid:
+            continue
+        rss = int(m_rss.group(1)) << 10
+        if rss > umbral:
+            out.append(f"pid {d.name} ({rss / 2**30:.1f} GiB): {cmd[:120]}")
+    return out
+
+
+def trabajos_pesados() -> list[str]:
+    return scopes_con_tope() + procesos_grandes()
+
+
+def revisar_trabajos(panel=None) -> None:
+    """Fila ``memoria``: MAL y no se arranca si hay otro trabajo pesado nuestro."""
+    pesados = trabajos_pesados()
+    if panel is not None:
+        panel.anotar(f"memoria      {'ok ' if not pesados else 'MAL'} "
+                     + ("ningun trabajo pesado (scope con MemoryMax o RSS > "
+                        f"{RSS_PESADO >> 30} GiB)" if not pesados
+                        else "trabajos pesados andando: " + " | ".join(pesados)))
+    if pesados:
+        if panel is not None:
+            panel.cerrar()
+        raise SystemExit("no se arranca: trabajos pesados andando (la RAM no la cubre "
+                         "el candado): " + " | ".join(pesados))
+
+
+def memoria_del_scope(cgroup: pathlib.Path | None = None) -> dict | None:
+    """Memoria del cgroup propio (v2): actual, pico, anon y archivos (cache de pagina,
+    que se puede reclamar) en GiB, y presion (some/full avg10 en %, total en s)."""
+    try:
+        if cgroup is None:
+            texto = pathlib.Path("/proc/self/cgroup").read_text().strip()
+            rel = texto.split("::", 1)[1]
+            cgroup = pathlib.Path("/sys/fs/cgroup") / rel.lstrip("/")
+        leer = lambda n: (cgroup / n).read_text()  # noqa: E731
+        stat = dict(x.split() for x in leer("memory.stat").splitlines())
+        pres = {}
+        for linea in leer("memory.pressure").splitlines():
+            tipo, *campos = linea.split()
+            v = dict(c.split("=") for c in campos)
+            pres[tipo] = (float(v["avg10"]), int(v["total"]) / 1e6)
+        g = lambda x: int(x) / 2**30  # noqa: E731
+        pico = (cgroup / "memory.peak")
+        return {"scope": cgroup.name, "actual": g(leer("memory.current")),
+                "pico": g(pico.read_text()) if pico.exists() else None,
+                "anon": g(stat["anon"]), "archivos": g(stat["file"]),
+                "some_avg10": pres["some"][0], "full_avg10": pres["full"][0],
+                "some_total_s": pres["some"][1]}
+    except (OSError, KeyError, IndexError, ValueError):
+        return None
+
+
+def anotar_memoria(panel, cuando: str) -> None:
+    """Fila ``scope``: lo que tiene el scope propio y su presion; nunca corta."""
+    m = memoria_del_scope()
+    if m is None:
+        panel.anotar(f"scope        -   sin datos de memoria del cgroup ({cuando})")
+        return
+    pico = "" if m["pico"] is None else f", pico {m['pico']:.1f}"
+    panel.anotar(f"scope        {m['scope']} {cuando}: {m['actual']:.1f} GiB (anon "
+                 f"{m['anon']:.1f}, archivos {m['archivos']:.1f}{pico}), presion some "
+                 f"avg10 {m['some_avg10']:.1f} % full {m['full_avg10']:.1f} %, "
+                 f"total {m['some_total_s']:.1f} s")

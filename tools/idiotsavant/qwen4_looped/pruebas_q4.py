@@ -59,6 +59,7 @@ import types
 import urllib.request
 
 import candado_gpu
+import kl_servido_q4
 import llaves_q4
 from panel_q4 import Panel, al_fondo, bajar, mmss, plano, ultima_linea
 
@@ -811,71 +812,30 @@ def revisar_ar_moe_i8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
         raise SystemExit(f"VLLM_Q4_AR_MOE_I8=1 no llego entero al modelo: ver {log}")
 
 
-COLUMNAS_KL = ["fecha", "modo", "contra", "tramo", "posiciones", "kl", "top1",
-               "cobertura", "nll_servido", "nll_contra", "kl_ref_contra_exacta",
-               "ventanas", "k", "commit", "sucio"]
-COBERTURA_MINIMA = 0.9
-
-
-def _sim(datos: pathlib.Path, nombre: str) -> pathlib.Path:
-    ruta = pathlib.Path(nombre)
-    if ruta.parent == pathlib.Path("."):
-        ruta = datos / "t" / "sim" / ruta
-    return ruta if ruta.suffix == ".npz" else ruta.with_suffix(".npz")
+COLUMNAS_KL = kl_servido_q4.COLUMNAS_KL
 
 
 def preparar_kl(a, datos: pathlib.Path, panel: Panel) -> dict:
-    """Entradas de ``--kl`` validadas antes de levantar: las ventanas son las de la
-    referencia (top-1 = token real como en B5, ~0,6), las formas coinciden, y el sesgo
-    del estimador recortado en cada ``--sim``. Corta con SystemExit si algo no da."""
-    import kl_servido_q4 as ks
-    import numpy as np
-
+    """Entradas de ``--kl`` validadas antes de levantar
+    (``kl_servido_q4.cargar_contra``); corta con SystemExit si algo no da."""
     panel.etapa("preparando la KL", 300)
-    ref_ruta = pathlib.Path(a.kl_ref or datos / "t" / "ref_ed.npz")
-    ev_ruta = pathlib.Path(a.kl_eval or datos / "calib.eval.npy")
-    sims = [(_sim(datos, n).stem, _sim(datos, n)) for n in a.sim]
-    faltan = [str(r) for r in [ref_ruta, ev_ruta] + [r for _, r in sims]
-              if not r.exists()]
-    if faltan:
-        panel.anotar(f"kl entradas MAL faltan {faltan}")
+    sims = [kl_servido_q4.ruta_sim(datos, n) for n in a.sim]
+    try:
+        return kl_servido_q4.cargar_contra(
+            pathlib.Path(a.kl_ref or datos / "t" / "ref_ed.npz"),
+            pathlib.Path(a.kl_eval or datos / "calib.eval.npy"), sims, a.kl_ventanas,
+            a.kl_k, panel.anotar)
+    except kl_servido_q4.EntradaMal as e:
         panel.cerrar()
-        raise SystemExit(f"--kl: faltan {faltan}")
-    ref = dict(np.load(ref_ruta))
-    ev = np.load(ev_ruta).astype(np.int64)
-    W, (N, L) = a.kl_ventanas, ev.shape
-    forma = ref["top_ids"].shape
-    top1 = float((ref["top_ids"][:W, :, 0] == ev[:W, 1:]).mean()) if forma[:2] == (
-        N, L - 1) else 0.0
-    bien = forma[:2] == (N, L - 1) and 0 < W <= N and forma[2] >= a.kl_k and top1 > 0.4
-    panel.anotar(f"kl entradas {'ok ' if bien else 'MAL'} {W} de {N} ventanas de {L} "
-                 f"tokens, ref top-{forma[2]} {forma[:2]}, top-1 ref = token real "
-                 f"{top1:.3f} (B5: 0,596)")
-    if not bien:
-        panel.cerrar()
-        raise SystemExit("--kl: las ventanas no son las de la referencia")
-    contra = [("ref", ref, None)]
-    for nom, ruta in sims:
-        z = dict(np.load(ruta))
-        if z["top_ids"].shape[:2] != (N, L - 1):
-            panel.anotar(f"kl sim {nom} MAL forma {z['top_ids'].shape}")
-            panel.cerrar()
-            raise SystemExit(f"--kl: {ruta} no es de estas ventanas")
-        sesgo = ks.sesgo_del_estimador(ref, z, ev, W)
-        for r in sesgo:
-            panel.anotar(f"kl estimador {nom} {r['tramo']:>9s} KL(ref||sim) recortada "
-                         f"{r['kl_recortada']:.4f} exacta {r['kl_exacta']:.4f} "
-                         f"cobertura {r['cobertura']:.3f} ({r['posiciones']} pos)")
-        contra.append((nom, z, {r["tramo"]: r["kl_exacta"] for r in sesgo}))
-    return {"ventanas": ev, "W": W, "contra": contra}
+        raise SystemExit(f"--kl: {e}") from None
 
 
 def bateria_kl(s: "Servidor", a, kd: dict, fila: dict, datos: pathlib.Path,
                config: str) -> None:
     """``--kl``: top-K servido de cada posicion de W ventanas y su puntaje por tramo."""
-    import kl_servido_q4 as ks
     import numpy as np
 
+    ks = kl_servido_q4
     p = s.panel
     p.etapa("bateria kl", a.segundos_kl)
     limite = time.perf_counter() + a.segundos_kl
@@ -909,25 +869,8 @@ def bateria_kl(s: "Servidor", a, kd: dict, fila: dict, datos: pathlib.Path,
     salida.parent.mkdir(parents=True, exist_ok=True)
     np.savez(salida, **servido, ventanas=ev[:W])
     p.etapa("puntaje kl", 300)
-    for nom, z, exacta in kd["contra"]:
-        for r in ks.puntuar(servido, z, ev, W):
-            a_, b_ = map(int, r["tramo"].split("-"))
-            esperadas = W * (min(b_, ev.shape[1] - 1) - a_)
-            bien = r["posiciones"] == esperadas and r["cobertura"] >= COBERTURA_MINIMA
-            ex = "" if exacta is None else f"  KL(ref||{nom}) {exacta[r['tramo']]:.4f}"
-            p.anotar(f"kl {nom:10s} {r['tramo']:>9s} {'ok ' if bien else 'MAL'} "
-                     f"{r['posiciones']} pos  KL({nom}||servido) {r['kl']:.4f}  top-1 "
-                     f"igual {r['top1']:.3f}  cobertura {r['cobertura']:.3f}  NLL "
-                     f"servido {r['nll_servido']:.3f} {nom} {r['nll_contra']:.3f}{ex}")
-            llaves_q4.agregar_fila(datos / "t" / "kl_servido.tsv", COLUMNAS_KL, {
-                **fila, "contra": nom, "tramo": r["tramo"],
-                "posiciones": r["posiciones"], "kl": round(r["kl"], 5),
-                "top1": round(r["top1"], 4), "cobertura": round(r["cobertura"], 4),
-                "nll_servido": round(r["nll_servido"], 4),
-                "nll_contra": round(r["nll_contra"], 4),
-                "kl_ref_contra_exacta": "" if exacta is None else round(
-                    exacta[r["tramo"]], 5),
-                "ventanas": W, "k": k})
+    kl_servido_q4.puntaje(servido, kd, fila, k, p.anotar,
+                          datos / "t" / "kl_servido.tsv")
     p.anotar(f"kl filas en {datos / 't' / 'kl_servido.tsv'}, top-{k} servido en "
              f"{salida}")
     p.prueba = "terminada"
@@ -1099,6 +1042,7 @@ def main() -> None:
                 )
             llaves_q4.revisar_ram(panel)
             proc = levantar(a.modo, log, s, a.carga)
+            candado_gpu.anotar_memoria(panel, "con vLLM arriba")
             llaves_q4.revisar(a, globals(), log, panel, datos)
             kv_tokens, bloque_atencion = kv_del_registro(log)
             fila["kv_tokens"] = "" if kv_tokens is None else kv_tokens
@@ -1118,6 +1062,8 @@ def main() -> None:
             motivo = (str(falla).strip().splitlines() or [type(falla).__name__])[0]
             panel.anotar(f"fallo        MAL {motivo[:120]} | servidor: "
                          f"{ultimo_error(log) if not a.ya_arriba else '-'}")
+        if proc is not None:
+            candado_gpu.anotar_memoria(panel, "antes de bajar vLLM")
         if proc is not None and not a.dejar_arriba:
             panel.etapa("bajando vLLM", 60)
             bajar(proc)

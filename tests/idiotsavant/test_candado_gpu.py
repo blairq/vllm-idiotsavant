@@ -30,6 +30,7 @@ time.sleep(60)
 def candado(tmp_path, monkeypatch):
     monkeypatch.setenv(candado_gpu.VARIABLE, str(tmp_path / "gpu.lock"))
     monkeypatch.delenv(candado_gpu.HEREDADO, raising=False)
+    monkeypatch.setattr(candado_gpu, "trabajos_pesados", lambda: [])
     yield tmp_path / "gpu.lock"
     candado_gpu.soltar()
 
@@ -139,3 +140,112 @@ def test_conftest_falla_rapido_los_de_gpu_y_deja_los_de_cpu(otro_dueno, tmp_path
     assert "1 passed, 2 errors" in r.stdout, r.stdout[-2000:]
     assert f"no se corre: la GPU la tiene bateria de prueba pid {otro_dueno.pid}" \
         in r.stdout
+
+
+import shutil  # noqa: E402
+import time  # noqa: E402
+
+import panel_q4  # noqa: E402
+
+HAY_SYSTEMD = shutil.which("systemd-run") is not None and subprocess.run(
+    ["systemctl", "--user", "is-system-running"], capture_output=True).returncode in (
+    0, 1)
+
+
+def _esperar(cond, segundos=20.0):
+    fin = time.time() + segundos
+    while time.time() < fin:
+        if cond():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def test_comando_de_fondo_va_en_su_scope(monkeypatch, tmp_path):
+    registro = tmp_path / "avance_base+hc_sk+kl.log"
+    monkeypatch.delenv("Q4_SIN_SCOPE", raising=False)
+    monkeypatch.setattr(panel_q4.shutil, "which", lambda x: "/usr/bin/systemd-run")
+    cmd = panel_q4.comando_de_fondo(["x.py", "base"], registro)
+    assert cmd[:5] == ["systemd-run", "--user", "--scope", "--quiet", "--collect"]
+    assert cmd[5].startswith("--unit=q4-avance_base_hc_sk_kl-")
+    assert cmd[5].endswith(".scope") and cmd[6:] == [sys.executable, "x.py", "base"]
+    monkeypatch.setenv("Q4_SIN_SCOPE", "1")
+    assert panel_q4.comando_de_fondo(["x.py"], registro) == [sys.executable, "x.py"]
+
+
+@pytest.mark.skipif(not HAY_SYSTEMD, reason="sin systemd de usuario")
+def test_al_fondo_de_verdad_queda_en_otro_scope(tmp_path):
+    """El proceso de fondo corre en un scope q4-...; la salida sigue yendo al
+    .salida y el pid que se imprime es el del proceso (systemd-run hace exec)."""
+    guion = tmp_path / "hijo.py"
+    guion.write_text(
+        "import os, pathlib, sys\n"
+        f"sys.path.insert(0, {str(HERRAMIENTAS)!r})\n"
+        "import panel_q4\n"
+        f"panel_q4.al_fondo(pathlib.Path({str(tmp_path / 'avance_prueba.log')!r}))\n"
+        "print('pid', os.getpid(), open('/proc/self/cgroup').read().strip(), "
+        "flush=True)\n")
+    r = subprocess.run([sys.executable, str(guion), "--fondo"], capture_output=True,
+                       text=True, timeout=30)
+    assert "en segundo plano: pid " in r.stdout and ", scope q4-avance_prueba-" in \
+        r.stdout
+    pid = r.stdout.split("pid ")[1].split(",")[0]
+    salida = tmp_path / "avance_prueba.salida"
+    assert _esperar(lambda: salida.exists() and "pid" in salida.read_text())
+    texto = salida.read_text()
+    assert f"pid {pid} " in texto and "/q4-avance_prueba-" in texto
+    assert "tmux-spawn" not in texto
+
+
+@pytest.mark.skipif(not HAY_SYSTEMD, reason="sin systemd de usuario")
+def test_ve_un_scope_con_tope_y_un_proceso_grande():
+    unidad = f"q4-test-tope-{os.getpid()}.scope"
+    tope = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet",
+                             f"--unit={unidad}", "-p", "MemoryMax=1G", "sleep", "60"])
+    grande = subprocess.Popen([sys.executable, "-c",
+                               "import time; b = bytearray(300 << 20); "
+                               "b[::4096] = b'x' * len(b[::4096]); time.sleep(60)"])
+    try:
+        assert _esperar(lambda: any(s.startswith(unidad)
+                                    for s in candado_gpu.scopes_con_tope()))
+        assert _esperar(lambda: any(f"pid {grande.pid} " in p for p in
+                                    candado_gpu.procesos_grandes(200 << 20)))
+        assert not any(f"pid {os.getpid()} " in p
+                       for p in candado_gpu.procesos_grandes(1))
+    finally:
+        tope.kill()
+        grande.kill()
+        tope.wait()
+        grande.wait()
+
+
+def test_revisar_trabajos_fila_y_corte(monkeypatch):
+    filas = []
+    panel = type("P", (), {"anotar": lambda s, t: filas.append(t),
+                           "cerrar": lambda s: filas.append("cerrado")})()
+    monkeypatch.setattr(candado_gpu, "trabajos_pesados", lambda: [])
+    candado_gpu.revisar_trabajos(panel)
+    assert filas[0].startswith("memoria      ok  ningun trabajo pesado")
+    monkeypatch.setattr(candado_gpu, "trabajos_pesados",
+                        lambda: ["run-x.scope (usa 16.0 de 16 GiB): simular_w4a8.py"])
+    with pytest.raises(SystemExit, match="trabajos pesados andando"):
+        candado_gpu.revisar_trabajos(panel)
+    assert filas[1].startswith("memoria      MAL trabajos pesados andando: run-x")
+    assert filas[2] == "cerrado"
+
+
+def test_memoria_del_scope_lee_el_cgroup(tmp_path):
+    (tmp_path / "memory.current").write_text(str(3 << 30))
+    (tmp_path / "memory.peak").write_text(str(5 << 30))
+    (tmp_path / "memory.stat").write_text(f"anon {1 << 30}\nfile {2 << 30}\nshmem 0\n")
+    (tmp_path / "memory.pressure").write_text(
+        "some avg10=12.50 avg60=1.00 avg300=0.10 total=2500000\n"
+        "full avg10=3.00 avg60=0.50 avg300=0.00 total=1000000\n")
+    m = candado_gpu.memoria_del_scope(tmp_path)
+    assert (m["actual"], m["pico"], m["anon"], m["archivos"]) == (3, 5, 1, 2)
+    assert (m["some_avg10"], m["full_avg10"], m["some_total_s"]) == (12.5, 3, 2.5)
+    filas = []
+    panel = type("P", (), {"anotar": lambda s, t: filas.append(t)})()
+    candado_gpu.anotar_memoria(panel, "con vLLM arriba")
+    assert filas[0].startswith("scope        ")
+    assert candado_gpu.memoria_del_scope(tmp_path / "no") is None

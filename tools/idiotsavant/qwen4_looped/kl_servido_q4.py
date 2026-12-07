@@ -15,7 +15,17 @@ en esa posicion (el ``piso``): el logprob verdadero es <= piso, asi que ese term
 queda por debajo del verdadero. ``cobertura`` es la parte de la masa top-K de la
 referencia cuyos ids si vinieron; ``sesgo_del_estimador`` mide en el simulador (que
 tiene la KL exacta) cuanto da de menos el recorte.
+
+    python tools/idiotsavant/qwen4_looped/kl_servido_q4.py \\
+        datos/t/kl/servido_CONFIG.npz --modo CONFIG --commit COMMIT \\
+        --sim hc_d1_bf16 hc_fp_bf16
+
+puntua un top-K servido ya guardado (si la corrida murio despues de guardarlo): las
+mismas filas, sin GPU.
 """
+
+import functools
+import pathlib
 
 import numpy as np
 
@@ -142,3 +152,158 @@ def puntuar(servido: dict, contra, ventanas, W: int) -> list[dict]:
     return por_tramo({"kl": kl, "top1": top1, "cobertura": cob,
                       "nll_servido": -servido["lp_real"],
                       "nll_contra": -contra["lp_real"][:W].astype(np.float32)})
+
+
+COLUMNAS_KL = ["fecha", "modo", "contra", "tramo", "posiciones", "kl", "top1",
+               "cobertura", "nll_servido", "nll_contra", "kl_ref_contra_exacta",
+               "ventanas", "k", "commit", "sucio"]
+COBERTURA_MINIMA = 0.9
+
+
+class EntradaMal(Exception):
+    """Una entrada de la KL que no da (ya anotada como MAL)."""
+
+
+def ruta_sim(datos: pathlib.Path, nombre: str) -> pathlib.Path:
+    """Un ``--sim``: con ruta tal cual; sin ruta, ``datos/t/sim/NOMBRE.npz``."""
+    ruta = pathlib.Path(nombre)
+    if ruta.parent == pathlib.Path("."):
+        ruta = datos / "t" / "sim" / ruta
+    return ruta if ruta.suffix == ".npz" else ruta.with_suffix(".npz")
+
+
+def cargar_contra(ref_ruta, ev_ruta, sims: list[pathlib.Path], W: int, k: int,
+                  anotar) -> dict:
+    """Las entradas validadas: las ventanas son las de la referencia (top-1 = token
+    real como en B5, ~0,6), las formas coinciden, y el sesgo del estimador recortado
+    en cada simulador. Anota cada fila; si algo no da, MAL y ``EntradaMal``."""
+    faltan = [str(r) for r in [ref_ruta, ev_ruta, *sims]
+              if not pathlib.Path(r).exists()]
+    if faltan:
+        anotar(f"kl entradas MAL faltan {faltan}")
+        raise EntradaMal(f"faltan {faltan}")
+    ref = dict(np.load(ref_ruta))
+    ev = np.load(ev_ruta).astype(np.int64)
+    N, L = ev.shape
+    forma = ref["top_ids"].shape
+    top1 = float((ref["top_ids"][:W, :, 0] == ev[:W, 1:]).mean()) if forma[:2] == (
+        N, L - 1) else 0.0
+    bien = forma[:2] == (N, L - 1) and 0 < W <= N and forma[2] >= k and top1 > 0.4
+    anotar(f"kl entradas {'ok ' if bien else 'MAL'} {W} de {N} ventanas de {L} "
+           f"tokens, ref top-{forma[2]} {forma[:2]}, top-1 ref = token real "
+           f"{top1:.3f} (B5: 0,596)")
+    if not bien:
+        raise EntradaMal("las ventanas no son las de la referencia")
+    contra = [("ref", ref, None)]
+    for ruta in sims:
+        nom, z = pathlib.Path(ruta).stem, dict(np.load(ruta))
+        if z["top_ids"].shape[:2] != (N, L - 1):
+            anotar(f"kl sim {nom} MAL forma {z['top_ids'].shape}")
+            raise EntradaMal(f"{ruta} no es de estas ventanas")
+        sesgo = sesgo_del_estimador(ref, z, ev, W)
+        for r in sesgo:
+            anotar(f"kl estimador {nom} {r['tramo']:>9s} KL(ref||sim) recortada "
+                   f"{r['kl_recortada']:.4f} exacta {r['kl_exacta']:.4f} "
+                   f"cobertura {r['cobertura']:.3f} ({r['posiciones']} pos)")
+        contra.append((nom, z, {r["tramo"]: r["kl_exacta"] for r in sesgo}))
+    return {"ventanas": ev, "W": W, "contra": contra}
+
+
+def puntaje(servido: dict, kd: dict, fila: dict, k: int, anotar, tsv) -> int:
+    """Una fila por comparacion y tramo (al panel y a ``tsv``, si no es None):
+    ok si cuenta W x ancho posiciones y la cobertura llega a COBERTURA_MINIMA.
+    Devuelve cuantas filas dieron MAL."""
+    import llaves_q4
+
+    ev, W = kd["ventanas"], kd["W"]
+    malas = 0
+    for nom, z, exacta in kd["contra"]:
+        for r in puntuar(servido, z, ev, W):
+            a, b = map(int, r["tramo"].split("-"))
+            esperadas = W * (min(b, ev.shape[1] - 1) - a)
+            bien = r["posiciones"] == esperadas and r["cobertura"] >= COBERTURA_MINIMA
+            malas += not bien
+            ex = "" if exacta is None else f"  KL(ref||{nom}) {exacta[r['tramo']]:.4f}"
+            anotar(f"kl {nom:10s} {r['tramo']:>9s} {'ok ' if bien else 'MAL'} "
+                   f"{r['posiciones']} pos  KL({nom}||servido) {r['kl']:.4f}  top-1 "
+                   f"igual {r['top1']:.3f}  cobertura {r['cobertura']:.3f}  NLL "
+                   f"servido {r['nll_servido']:.3f} {nom} {r['nll_contra']:.3f}{ex}")
+            if tsv is not None:
+                llaves_q4.agregar_fila(pathlib.Path(tsv), COLUMNAS_KL, {
+                    **fila, "contra": nom, "tramo": r["tramo"],
+                    "posiciones": r["posiciones"], "kl": round(r["kl"], 5),
+                    "top1": round(r["top1"], 4), "cobertura": round(r["cobertura"], 4),
+                    "nll_servido": round(r["nll_servido"], 4),
+                    "nll_contra": round(r["nll_contra"], 4),
+                    "kl_ref_contra_exacta": "" if exacta is None else round(
+                        exacta[r["tramo"]], 5),
+                    "ventanas": W, "k": k})
+    return malas
+
+
+def leer_servido(ruta, ev: np.ndarray, k: int) -> dict:
+    """Un ``servido_CONFIG.npz`` guardado, validado contra las ventanas: forma
+    [W, L-1, k], ventanas iguales a las primeras W de ``ev``, logprobs finitos, top-k
+    descendente y el piso igual al k-esimo. ``ValueError`` si no."""
+    z = dict(np.load(ruta))
+    W = z["top_ids"].shape[0]
+    L1 = ev.shape[1] - 1
+    problemas = []
+    if z["top_ids"].shape != (W, L1, k) or z["lp_real"].shape != (W, L1):
+        problemas.append(f"forma {z['top_ids'].shape} (pedida ({W}, {L1}, {k}))")
+    elif not (z["ventanas"] == ev[:W]).all():
+        problemas.append("ventanas distintas de las de la referencia")
+    elif not (np.isfinite(z["top_lp"]).all() and np.isfinite(z["lp_real"]).all()):
+        problemas.append("logprobs no finitos")
+    elif (np.diff(z["top_lp"], axis=-1) > 1e-6).any():
+        problemas.append("top-k sin ordenar")
+    elif not np.allclose(z["piso"], z["top_lp"][..., -1]):
+        problemas.append("piso distinto del k-esimo")
+    if problemas:
+        raise ValueError(f"{ruta}: {problemas[0]}")
+    return z
+
+
+def main() -> None:
+    """Puntua un ``servido_CONFIG.npz`` guardado por ``pruebas_q4.py --kl`` (por
+    ejemplo si la corrida murio despues de guardarlo): las mismas filas, sin GPU."""
+    import argparse
+    import sys
+    import time
+
+    datos = pathlib.Path(__file__).resolve().parents[4] / "datos"
+    ap = argparse.ArgumentParser(description=main.__doc__.splitlines()[0])
+    ap.add_argument("servido", help="datos/t/kl/servido_CONFIG.npz")
+    ap.add_argument("--modo", required=True, help="CONFIG de la corrida (columna modo)")
+    ap.add_argument("--commit", required=True, help="commit con el que se midio")
+    ap.add_argument("--sucio", default="0")
+    ap.add_argument("--ref", default=str(datos / "t" / "ref_ed.npz"))
+    ap.add_argument("--eval", default=str(datos / "calib.eval.npy"))
+    ap.add_argument("--sim", nargs="*", default=[])
+    ap.add_argument("--k", type=int, default=20)
+    ap.add_argument("--tsv", default=str(datos / "t" / "kl_servido.tsv"),
+                    help="'-' para no escribir")
+    a = ap.parse_args()
+    anotar = functools.partial(print, flush=True)
+    ev = np.load(a.eval).astype(np.int64)
+    try:
+        servido = leer_servido(a.servido, ev, a.k)
+    except ValueError as e:
+        anotar(f"kl servido MAL {e}")
+        sys.exit(1)
+    W = servido["top_ids"].shape[0]
+    anotar(f"kl servido ok  {a.servido}: {W} ventanas x {ev.shape[1] - 1} posiciones "
+           f"top-{a.k}, ventanas iguales a las de {a.eval}")
+    try:
+        kd = cargar_contra(a.ref, a.eval, [ruta_sim(datos, n) for n in a.sim], W, a.k,
+                           anotar)
+    except EntradaMal as e:
+        sys.exit(f"--kl: {e}")
+    fila = {"fecha": time.strftime("%F %T"), "modo": a.modo, "commit": a.commit,
+            "sucio": a.sucio}
+    malas = puntaje(servido, kd, fila, a.k, anotar, None if a.tsv == "-" else a.tsv)
+    sys.exit(1 if malas else 0)
+
+
+if __name__ == "__main__":
+    main()

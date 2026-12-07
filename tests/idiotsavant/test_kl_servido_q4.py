@@ -196,3 +196,21 @@ def test_modo_kl_de_pruebas_q4_con_un_servidor_falso(tmp_path):
     assert (tmp_path / "t" / "kl" / "servido_base.npz").exists()
     with pytest.raises(SystemExit, match="eco distinto"):
         pq.bateria_kl(Falso(_Panel(), romper=True), a, kd, fila, tmp_path, "base")
+
+
+@pytest.mark.skipif(not EVAL.exists(), reason="sin calib.eval.npy")
+def test_leer_servido_valida_el_npz_guardado(tmp_path):
+    ev = np.load(EVAL).astype(np.int64)
+    W, L1, k = 1, ev.shape[1] - 1, 3
+    lp = np.sort(np.random.default_rng(1).normal(-3, 1, (W, L1, k)), -1)[..., ::-1]
+    z = {"top_ids": np.zeros((W, L1, k), np.int32), "top_lp": lp.astype(np.float32),
+         "lp_real": np.full((W, L1), -2.0, np.float32),
+         "piso": lp[..., -1].astype(np.float32), "ventanas": ev[:W]}
+    np.savez(tmp_path / "s.npz", **z)
+    assert ks.leer_servido(tmp_path / "s.npz", ev, k)["top_ids"].shape == (W, L1, k)
+    np.savez(tmp_path / "m.npz", **{**z, "ventanas": ev[1:2]})
+    with pytest.raises(ValueError, match="ventanas distintas"):
+        ks.leer_servido(tmp_path / "m.npz", ev, k)
+    np.savez(tmp_path / "p.npz", **{**z, "piso": z["piso"] - 1})
+    with pytest.raises(ValueError, match="piso distinto"):
+        ks.leer_servido(tmp_path / "p.npz", ev, k)
