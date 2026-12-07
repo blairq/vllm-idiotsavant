@@ -221,7 +221,7 @@ def aplicar_candidata(a: argparse.Namespace,
     import candado_gpu
     datos = datos or candado_gpu.datos()
     propio = datos / CANDIDATA["modelo"]
-    if getattr(a, "modelo", None) and pathlib.Path(a.modelo).resolve() != propio:
+    if getattr(a, "modelo", None) and modelo_pedido(a, datos) != propio.resolve():
         raise SystemExit(f"--candidata sirve {propio}: no va con --modelo {a.modelo}")
     a.modelo = str(propio)
 
@@ -267,7 +267,7 @@ def prender(a: argparse.Namespace, ya_arriba: bool,
             os.environ[var] = valor.format(datos=datos)
     if getattr(a, "tap_hc", None) and (a.modo != "dflash" or ya_arriba):
         raise SystemExit("--tap-hc va solo con dflash y levanta el servidor")
-    ruta = modelo_pedido(a)
+    ruta = modelo_pedido(a, datos)
     if ruta is not None:
         if ya_arriba:
             raise SystemExit("--modelo levanta el servidor: no va con --ya-arriba")
@@ -278,10 +278,20 @@ def prender(a: argparse.Namespace, ya_arriba: bool,
         os.environ["MODELO"] = str(ruta)
 
 
-def modelo_pedido(a: argparse.Namespace) -> pathlib.Path | None:
-    """La carpeta de ``--modelo`` como ruta absoluta, o None sin ``--modelo``."""
+def modelo_pedido(a: argparse.Namespace,
+                  datos: pathlib.Path | None = None) -> pathlib.Path | None:
+    """La carpeta de ``--modelo`` como ruta absoluta, o None sin ``--modelo``. Un
+    nombre sin barra (``--modelo q4-w4r368``) es una carpeta de datos
+    (candado_gpu.datos()), no del directorio de trabajo."""
     m = getattr(a, "modelo", None)
-    return pathlib.Path(m).resolve() if m else None
+    if not m:
+        return None
+    if "/" not in m:
+        if datos is None:
+            import candado_gpu
+            datos = candado_gpu.datos()
+        return (datos / m).resolve()
+    return pathlib.Path(m).resolve()
 
 
 def revisar(a: argparse.Namespace, funciones: dict, log: pathlib.Path, panel,

@@ -807,3 +807,24 @@ def test_motivo_de_la_coherencia_de_codigo():
         "SyntaxError linea 1")
     assert pq.por_que_no_compila("```python\ndef f():\n    return 1\n") == (
         "sin bloque ```python cerrado")
+
+
+def test_modelo_sin_barra_es_una_carpeta_de_datos(tmp_path, monkeypatch):
+    """--modelo q4-w4r368 es datos/q4-w4r368 (la A1 del 07-12 corto con
+    vllm-idiotsavant/q4-w4r368: no hay config.json); con barra, la ruta tal cual."""
+    import llaves_q4
+
+    (tmp_path / "q4-w4r368").mkdir()
+    (tmp_path / "q4-w4r368" / "config.json").write_text("{}")
+    a = SimpleNamespace(modelo="q4-w4r368", modo="base", tap_hc=None)
+    assert llaves_q4.modelo_pedido(a, tmp_path) == (tmp_path / "q4-w4r368").resolve()
+    monkeypatch.setattr(candado_gpu, "datos", lambda: tmp_path)
+    assert llaves_q4.modelo_pedido(a) == (tmp_path / "q4-w4r368").resolve()
+    monkeypatch.chdir(tmp_path)
+    a.modelo = "./q4-w4r368"
+    assert llaves_q4.modelo_pedido(a, tmp_path / "otra") == (
+        tmp_path / "q4-w4r368").resolve()
+    # --candidata con --modelo por nombre: es la misma carpeta, no corta
+    c = SimpleNamespace(candidata=True, modelo="q4-w4r368")
+    llaves_q4.aplicar_candidata(c, tmp_path)
+    assert pathlib.Path(c.modelo) == tmp_path / "q4-w4r368"
