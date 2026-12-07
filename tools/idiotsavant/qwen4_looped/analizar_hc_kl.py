@@ -19,6 +19,9 @@ da KL(A || B) con el estimador recortado de kl_servido_q4 (top-K de A, lo que fa
 de B con su piso), por tramo de posicion y sobre la mascara; A y B son brazos, "ref"
 (--ref) o "servido" (--servido, el top-20 guardado del servidor): sirve para poner la
 distancia servidor-simulador al lado de la de dos corridas del simulador entre si.
+Con dos o mas --recortada, cada una despues de la primera trae su diferencia pareada
+con la primera (por posicion, media sobre el tramo o la mascara, error estandar entre
+ventanas y cuantas ventanas dan menos): p. ej. ``ref:servido ref:BRAZO``.
 El ``--servido`` tiene que ser de las ventanas de ``--tokens`` (las guarda
 ``pruebas_q4.py --kl``); si no, corta. Solo con --recortada, --pares puede faltar:
 
@@ -166,7 +169,7 @@ def recortada(par, a, n, ids, mascaras, hasta):
     for w in range(W):
         kl[w], cob[w] = ks.kl_recortada(
             A["top_ids"][w], A["top_lp"][w], {k: B[k][w] for k in B}, ids[w, 1:])
-    filas = []
+    filas = [("todas", np.ones(kl.shape, bool))]
     for t0, t1 in ks.TRAMOS:
         m = np.zeros(kl.shape, bool)
         m[:, t0:t1] = True
@@ -175,7 +178,7 @@ def recortada(par, a, n, ids, mascaras, hasta):
         filas.append((nm, mk[:W]))
         filas.append((f"{nm}<{hasta}", mk[:W] & (np.arange(kl.shape[1]) < hasta)))
     return W, [(t, por_ventana(kl, m), cob[m].mean() if m.any() else np.nan)
-               for t, m in filas]
+               for t, m in filas], kl, filas
 
 
 def main() -> None:
@@ -260,12 +263,27 @@ def main() -> None:
                   - datos[b]["kl"][:m].astype(np.float64))
             r1, r2 = por_ventana(dk, mk[:m]), por_ventana(dk, cerca[:m])
             print(f"{par}\t{r1[0]:+.5f}\t{r1[1]:.5f}\t{r2[0]:+.5f}\t{r2[1]:.5f}")
+    primera = None
     for par in a.recortada:
-        W, filas = recortada(par, a, n, ids, mascaras, a.hasta)
+        W, filas, kl_par, tramos = recortada(par, a, n, ids, mascaras, a.hasta)
         print(f"\nKL recortada {par} (KL(A||B), top-K de A), {W} ventanas")
         print("tramo\tKL\tee_ventanas\tventanas\tposiciones\tcobertura")
         for t, (kl, ee, v, pos), cob in filas:
             print(f"{t}\t{kl:.5f}\t{ee:.5f}\t{v}\t{pos}\t{cob:.3f}")
+        if primera is None:
+            primera = (par, kl_par)
+            continue
+        p0, kl0 = primera
+        w = min(len(kl0), len(kl_par))
+        print(f"\ndiferencia pareada {par} - {p0} (mismas ventanas y posiciones), "
+              f"{w} ventanas")
+        print("tramo\tdiferencia\tee_ventanas\tventanas\tposiciones\t"
+              "ventanas_con_menos")
+        for t, m in tramos:
+            d = kl_par[:w] - kl0[:w]
+            r = por_ventana(d, m[:w])
+            menos = sum(int(d[i][m[i]].mean() < 0) for i in range(w) if m[i].any())
+            print(f"{t}\t{r[0]:+.5f}\t{r[1]:.5f}\t{r[2]}\t{r[3]}\t{menos}")
     ref = cargar(a.ref, n)
     m0 = ref["top_ids"].shape[0]
     real = ids[:m0, : ref_top1.shape[1] + 1]

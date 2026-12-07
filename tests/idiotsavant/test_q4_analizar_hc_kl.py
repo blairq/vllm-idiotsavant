@@ -78,6 +78,27 @@ def test_servido_sobre_la_mascara_sin_pares(datos, monkeypatch, capsys):
     assert g["eval_resp"][0] > 0.05
 
 
+def test_diferencia_pareada_contra_la_primera(datos, monkeypatch, capsys):
+    """ref:servido y ref:brazo: el brazo desviado en la mascara da diferencia > 0
+    ahi, con s.e. entre ventanas, y 0 antes (posiciones 0-20 iguales)."""
+    import shutil
+
+    shutil.copy(datos / "desviado.npz", datos / "brazo.npz")
+    monkeypatch.setattr(sys, "argv", [
+        "analizar_hc_kl.py", "--ref", str(datos / "ref.npz"), "--tokens",
+        str(datos / "eval.npy"), "--mascara", str(datos / "eval_resp.npy"),
+        "--servido", str(datos / "igual.npz"), "--dir", str(datos),
+        "--recortada", "ref:servido", "ref:brazo"])
+    an.main()
+    out = capsys.readouterr().out.split("diferencia pareada ref:brazo - ref:servido")
+    assert len(out) == 2
+    filas = {c[0]: c for c in (x.split("\t") for x in out[1].splitlines())
+             if len(c) == 6}
+    assert float(filas["eval_resp"][1]) > 0.05 and filas["eval_resp"][5] == "0"
+    assert float(filas["eval_resp"][2]) > 0 and filas["eval_resp"][3] == str(N)
+    assert float(filas["todas"][1]) > 0
+
+
 def test_servido_de_otras_ventanas_corta(datos, monkeypatch, capsys):
     with pytest.raises(SystemExit, match="no son las de"):
         _correr(monkeypatch, capsys, datos, "ajeno.npz")
