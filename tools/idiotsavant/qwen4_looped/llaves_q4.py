@@ -89,6 +89,11 @@ LLAVES = (
           "entrada rotada e int8 por token: SK-42bf + SK-56; "
           "vllm/idiotsavant/lm_head_int8_q4.py)",
           "revisar_lm_head_int8", ("log", "panel"), excluye=("lm_head_bf16",)),
+    Llave("--ple-proy-int8", "VLLM_Q4_PLE_PROY_INT8", "ple_proy_int8",
+          "servir con VLLM_Q4_PLE_PROY_INT8=1 (key_proj y value_proj de la PLE juntas "
+          "en int8, W R por fila, entrada rotada e int8 por token: SK-42bf + SK-56; "
+          "vllm/idiotsavant/ple_proy_int8_q4.py)",
+          "revisar_ple_proy_int8", ("log", "panel")),
     Llave("--a8", "VLLM_Q4_A8", "a8",
           "servir datos/q4-w4r (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
           "rotado en las lineales int4; prende --router-sk; solo base: falta "

@@ -817,6 +817,14 @@ class Qwen4ExpForCausalLM(
 
             init_logger(__name__).info(lm_head_int8_q4.al_cargar(
                 self.lm_head, self.vllm_config.model_config.model))
+        # [Q4 PLE proy int8] key_proj + value_proj en int8 (SK-42bf + SK-56).
+        if envs.VLLM_Q4_PLE_PROY_INT8:
+            from vllm.idiotsavant import ple_proy_int8_q4
+            from vllm.logger import init_logger
+
+            linea = ple_proy_int8_q4.al_cargar(self)
+            if linea:
+                init_logger(__name__).info(linea)
         # [Q4 lm_head] lo que dejo el recorrido del cargador (PN139/PN77), mirado en
         # el objeto: pruebas_q4.py lo lee del registro (fila lm_head).
         if hasattr(self.lm_head, "quant_method"):

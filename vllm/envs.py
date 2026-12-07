@@ -168,6 +168,7 @@ if TYPE_CHECKING:
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_Q4_LM_HEAD_INT8: bool = False
     VLLM_Q4_LM_HEAD_INT8_DIR: str = ""
+    VLLM_Q4_PLE_PROY_INT8: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
     Q_SCALE_CONSTANT: int = 200
@@ -1442,6 +1443,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cargar. Excluye VLLM_Q4_LM_HEAD_BF16.
     "VLLM_Q4_LM_HEAD_INT8": lambda: os.getenv("VLLM_Q4_LM_HEAD_INT8", "0") == "1",
     "VLLM_Q4_LM_HEAD_INT8_DIR": lambda: os.getenv("VLLM_Q4_LM_HEAD_INT8_DIR", ""),
+    # Qwen4: key_proj y value_proj de la PLE juntas en int8 (W R por fila, convertidas
+    # al cargar con cache en disco, la escala de la tabla FP8 doblada) con la entrada
+    # rotada e int8 por token, SK-42bf + SK-56 (vllm/idiotsavant/ple_proy_int8_q4.py).
+    # Apagado: el camino de siempre (cuBLAS bf16).
+    "VLLM_Q4_PLE_PROY_INT8": lambda: os.getenv("VLLM_Q4_PLE_PROY_INT8", "0") == "1",
     # Qwen4 (qwen4_exp): la KV de las capas QSA (tambien la del MTP) en int8 con K y V
     # rotadas, 516 B por token y cabeza; escribe sk47 y atiende sk46
     # (vllm/models/qwen4_exp/nvidia/qsa_kv_int8.py, FORMATO_KV.md). Cambia el tamano

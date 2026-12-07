@@ -1479,6 +1479,22 @@ def revisar_lm_head_int8(log: pathlib.Path, panel: Panel) -> None:
             f"VLLM_Q4_LM_HEAD_INT8=1 no dejo el lm_head en int8rg: ver {log}")
 
 
+def revisar_ple_proy_int8(log: pathlib.Path, panel: Panel) -> None:
+    """Fila ``llave PLE proy int8``: la linea de carga ``[Q4 PLE proy int8]`` en los
+    dos rangos, con la capa PLE convertida y la escala de la tabla FP8 doblada."""
+    texto = log.read_text(errors="replace")
+    cargas = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 PLE proy int8\] (.*)", texto))
+    ok = set(cargas) == {"0", "1"} and all(
+        d.startswith("1 capa(s)") and "(tabla FP8)" in d for d in cargas.values())
+    for r in ("0", "1"):
+        d = cargas.get(r)
+        panel.anotar(f"llave PLE proy int8 {'ok ' if ok and d else 'MAL'} TP{r}: "
+                     f"{(d or 'sin la linea [Q4 PLE proy int8]')[:110]}")
+    if not ok:
+        raise SystemExit(
+            f"VLLM_Q4_PLE_PROY_INT8=1 no llego entero al modelo: ver {log}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", help="base | mtpN | dflash: como se levanta el servidor")
