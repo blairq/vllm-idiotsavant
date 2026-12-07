@@ -805,6 +805,11 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import gemm_juntas_q4
 
             gemm_juntas_q4.juntar_modelo(self)
+        # [SK-70] el GDN en decode sin rellenos o en un kernel (despues de juntar).
+        if envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70:
+            from vllm.idiotsavant import gdn_sk70_q4
+
+            gdn_sk70_q4.al_cargar(self)
         # [HC int8] pesos de la HC en int8 w8fh (cache en disco), 1 fila por SK-55.
         if envs.VLLM_Q4_HC_INT8:
             from vllm.idiotsavant import hc_int8_q4

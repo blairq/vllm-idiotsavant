@@ -17,6 +17,7 @@ from __future__ import annotations
 import torch
 
 from vllm.idiotsavant import gdn_salida as _g163
+from vllm.idiotsavant import gdn_sk70_q4  # noqa: F401  registra qwen4_gdn_decode
 from vllm.idiotsavant import gdn_vistas as _g164
 from vllm.idiotsavant import norma_q8 as _g156
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -28,6 +29,9 @@ from vllm.utils.torch_utils import _encode_layer_name
 class Qwen4GDNJuntas(QwenGatedDeltaNetAttention):
     # (columnas de qkvz, columnas de ba) en la salida del Marlin juntado.
     _q4_juntas: tuple[int, int] | None = None
+    # [SK-70] buffer de salida persistente (nace en cero); None con las dos llaves
+    # apagadas (VLLM_Q4_GDN_SIN_CEROS, VLLM_Q4_GDN_SK70; gdn_sk70_q4.al_cargar).
+    _q4_gdn_sal: torch.Tensor | None = None
 
     def forward_cuda(
         self,
@@ -47,6 +51,14 @@ class Qwen4GDNJuntas(QwenGatedDeltaNetAttention):
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )
+        if use_fused_gdn_decode and self._q4_gdn_sal is not None:
+            # [SK-70] sin rellenos; en decode, sk70 o los tres Triton de siempre
+            core_attn_out = self._q4_gdn_sal[:num_tokens]
+            torch.ops.vllm.qwen4_gdn_decode(
+                juntas, core_attn_out, layer_name=_encode_layer_name(self.prefix)
+            )
+            output, _ = self.out_proj(core_attn_out.flatten(-2))
+            return output
         if use_fused_gdn_decode:
             core_attn_out = torch.zeros(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),

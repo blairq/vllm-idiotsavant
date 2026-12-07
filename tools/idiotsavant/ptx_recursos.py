@@ -86,6 +86,8 @@ def _produccion():
         ("sk50b_gdn_q8.cu", "sk50b_gdn_q8", [], 8, 0),
         # Qwen4-35B-A3B: busqueda de la tabla PLE, como en el servidor (VLLM_Q4_PLE_SK=1).
         ("sk51_ple_ids.cu", "sk51_ple_ids", ["-DESCRIBIR_IDS=0"], 4, 0),
+        # Qwen4-35B-A3B: GDN en decode de un token, TP=2 (VLLM_Q4_GDN_SK70=1).
+        ("sk70_gdn_decode1.cu", "sk70_gdn_decode1", [], 8, 0),
     ]
 
 

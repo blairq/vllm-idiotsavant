@@ -315,6 +315,21 @@ int8 por token: un GEMM W8A8 por canal, 0,237 GiB por placa). `int4rg` queda com
 opción de velocidad con costo conocido (+0,003 a +0,006 de KL de respuesta, 0,122 GiB).
 El camino servido de `int8rg` lo implementa otro worktree.
 
+### Kernels chicos del decode: GDN en un kernel (SK-70, 2026-12-07, sin correr en la placa)
+
+Rama `claude/qwen4-micro` (worktree `wt/micro`). Por capa GDN y paso de decode corrían
+cinco lanzamientos entre in_proj y out_proj (perfil seis llaves + a8 del 06-12, µs por
+llamada): `triton_poi_fused_zeros` 1,07 + `FillFunctor` 0,98 (dos rellenos que nadie
+necesita) + conv 2,09 + recurrencia 6,18 + norma 1,48 = 11,8 µs. `--gdn-sin-ceros`
+(bit a bit) saca los rellenos: −2 lanzamientos y ~2,0 µs por capa, ~59 µs por paso con
+29 capas juntadas (con `--a8` la capa 0 no se junta). `--gdn-sk70` hace todo en
+`sk70_gdn_decode1.cu` (64 bloques de 256 hilos, el último bloque de cada cabeza K hace
+la norma y el estado de la conv de q y k; 46 registros, sin derrame; contrato PTX-FP
+sin conversiones de bf16): −4 lanzamientos por capa; *estimado* ~4 µs por capa (lee y
+escribe 1 MiB de estado por placa), ~225 µs por paso (~3,5 %), sin medir. Emulación,
+fuente en CPU y cableado probados en CPU; la placa y el modelo, pendientes
+(`COMO_PROBAR.md`, "SK-70"). Números de SK desde 70 para este trabajo.
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.

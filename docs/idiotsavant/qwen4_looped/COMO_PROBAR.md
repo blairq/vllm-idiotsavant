@@ -207,6 +207,32 @@ placas, segundos, sin modelo) es `tests/idiotsavant/test_ar_q4.py`; los tiempos
 aislados, `benchmarks/kernels/benchmark_ar_q4.py`; el error contra la atención sobre
 las capturas de `capas_q4` (CPU), `tools/idiotsavant/qwen4_looped/error_ar_moe.py`.
 
+**SK-70, el GDN en decode sin rellenos y en un kernel** (`VLLM_Q4_GDN_SIN_CEROS=1`,
+`VLLM_Q4_GDN_SK70=1`, `vllm/idiotsavant/gdn_sk70_q4.py`; las dos prenden
+`--gemm-juntas`). Por capa GDN y paso de decode (un token, sin especular) hoy corren
+cinco lanzamientos entre el Marlin de in_proj y el de out_proj: dos rellenos con ceros
+de la salida (el `torch.zeros` del forward y el `zero_` de PN163) y tres Triton (conv,
+recurrencia, norma). `--gdn-sin-ceros` deja los tres Triton con los mismos argumentos y
+saca los rellenos (bit a bit: la batería tiene que dar la misma coherencia);
+`--gdn-sk70` hace los cinco en uno (`sk70_gdn_decode1.cu`; no es bit a bit: otras
+funciones de exp y 1/sqrt, otro orden de sumas y la conv con productos fp32, Triton los
+redondea a bf16). Con `--a8` la capa 0 no se junta y sigue como siempre. Pruebas en
+CPU (segundos): `test_sk70_emu.py` (la emulación contra la cuenta en fp64 de la cadena
+de hoy, 1 y 64 pasos, y el fuente compilado para CPU con el emulador de warp bit a bit
+contra la emulación en tres órdenes de bloques), `test_gdn_sk70_q4_cpu.py` (a qué
+camino va cada paso, las vistas, sin relleno, los pasos del estado SD; el modelo chico
+con las llaves) y `test_llave_gdn_q4.py`. En la placa (segundos, sin modelo; escrita,
+sin correr): `tests/idiotsavant/test_sk70.py -s` (bit a bit contra la emulación, contra
+los tres Triton en 32 pasos con la cota de `COTAS` sin medir todavía, grafo CUDA, y
+microsegundos por capa de SK-70 contra Triton + 2 rellenos). La llave en la batería:
+`pruebas_q4.py base [LLAVES] --gdn-sin-ceros --fondo` o `--gdn-sk70` (escritas, sin
+correr); la fila `llave GDN` (`llave_gdn_q4.py`) pide en los dos rangos
+`[SK-70] GDN decode: N capas sin rellenos, M por sk70_gdn_decode1, S sin juntar` con
+N + S = 30, S <= 1 y M = N con `--gdn-sk70` (0 sin ella), y ningún
+`VLLM_Q4_GDN_SK70=1 pero`; si no, `MAL` y corta. Modos `MODO+gdn_sin_ceros` y
+`MODO+gdn_sk70`. Con `--gdn-sk70` correr también `--kl` contra la corrida sin la llave
+(la cuenta cambia).
+
 **W4A8 del checkpoint rotado** (`VLLM_Q4_A8=1`, `vllm/idiotsavant/a8_q4.py`, ESTADO
 "W4A8"): sirve `datos/q4-w4r` con la entrada de cada lineal int4 y de los expertos
 rotada e int8 por token (SK-42bf, SK-42bfr, SK-23bf; Marlin W4A8). Pide

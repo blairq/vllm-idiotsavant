@@ -166,6 +166,8 @@ if TYPE_CHECKING:
     VLLM_Q4_KV_INT8: bool = False
     VLLM_Q4_A8: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
+    VLLM_Q4_GDN_SIN_CEROS: bool = False
+    VLLM_Q4_GDN_SK70: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
     Q_SCALE_CONSTANT: int = 200
@@ -1445,6 +1447,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pide VLLM_Q4_ROUTER_SK=1. Apagado: el camino del fork, sin cambios (y un
     # checkpoint entrada_q4 se rechaza al cargar).
     "VLLM_Q4_A8": lambda: os.getenv("VLLM_Q4_A8", "0") == "1",
+    # Qwen4 (qwen4_exp, con VLLM_Q4_GEMM_JUNTAS=1): el GDN en decode sin los dos
+    # rellenos con ceros de la salida; los mismos kernels, bit a bit
+    # (vllm/idiotsavant/gdn_sk70_q4.py). Apagado: sin cambios.
+    "VLLM_Q4_GDN_SIN_CEROS": lambda: os.getenv("VLLM_Q4_GDN_SIN_CEROS", "0") == "1",
+    # Qwen4: el GDN en decode (conv + recurrencia + norma con compuerta) en un kernel,
+    # SK-70 (sk70_gdn_decode1.cu); implica VLLM_Q4_GDN_SIN_CEROS. No es bit a bit con
+    # Triton (test_sk70_emu.py). Apagado: sin cambios.
+    "VLLM_Q4_GDN_SK70": lambda: os.getenv("VLLM_Q4_GDN_SK70", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),
