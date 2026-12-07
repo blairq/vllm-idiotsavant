@@ -479,3 +479,32 @@ def test_fila_codigo(monkeypatch, capsys):
     )
     with pytest.raises(SystemExit, match="exigir-limpio"):
         sim.revisar_codigo(None, True)
+
+
+def test_calibrar_hasta_una_capa_guarda_entradas_y_tiempos(chico, tmp_path):
+    """--capas-hasta calibra solo las primeras capas sin esperar a cuantizar;
+    --guardar-entradas deja la entrada del MLP y el ruteo de las capas pedidas, y la
+    entrada es la que ve el router (sus top-k salen de ella); tiempos.tsv tiene una
+    fila por capa con la cuenta y la espera."""
+    t = tmp_path / "t"
+    correr(chico, "calibrar", "--capas-hasta", "2", "--guardar-entradas", "1:2",
+           trabajo=t, salida=tmp_path / "s")
+    assert (t / "capa_01" / "CALIBRADA").exists()
+    assert not (t / "capa_02").exists()
+    x = np.load(t / "entradas" / "c01_mlp.npy")
+    idx = np.load(t / "entradas" / "c01_indices.npy")
+    w = np.load(t / "entradas" / "c01_pesos.npy")
+    cfg = chico.modelo.config.get_text_config()
+    N, L = np.load(pruebas.VENTANAS).shape
+    assert x.shape == (2, L, cfg.hidden_size) and np.isfinite(x).all()
+    assert idx.shape == w.shape == (2, L, cfg.num_experts_per_tok)
+    assert idx.min() >= 0 and idx.max() < cfg.num_experts
+    gate = chico.modelo.model.layers[1].mlp.gate
+    logits = torch.from_numpy(x.astype(np.float32)).reshape(-1, x.shape[-1]) @ \
+        gate.weight.float().T
+    top = logits.topk(cfg.num_experts_per_tok, -1).indices.sort(-1).values
+    igual = (top.numpy() == np.sort(idx.reshape(-1, idx.shape[-1]), -1)).all(-1)
+    assert igual.mean() > 0.9
+    filas = (t / "tiempos.tsv").read_text().splitlines()
+    assert filas[0].startswith("paso\t") and [f.split("\t")[0] for f in filas[1:]] == [
+        "c00p0", "c01p0"]
