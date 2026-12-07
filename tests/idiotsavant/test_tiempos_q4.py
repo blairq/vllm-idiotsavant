@@ -12,10 +12,17 @@ RAIZ = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
 import tiempos_q4 as tq  # noqa: E402
 
-HC = "\n".join(
-    f"filas {n:5d}  sk41bf {3.1 * n:7.1f} us  silu+up+mix {9.5:7.1f} us  |  sk40bbf "
-    f"{4.0:7.1f} us  combine_norm {12.25:7.1f} us"
-    for n in (1, 2, 3, 4, 8, 64, 2048))
+# Con el formato de los print de test_umbral_de_filas y test_prefetch_l2.
+HC = "\n" + "\n".join(
+    f"filas {n:5d}  {k:8s} frio {3.1 * n:7.1f} us  tibio {2.0 * n:7.1f} us  |  "
+    f"{ref:12s} frio {9.5:7.1f} us  tibio {12.25:7.1f} us"
+    for n in (1, 2, 3, 4, 8, 16, 64, 2048)
+    for k, ref in (("sk41bf", "silu+up+mix"), ("sk41bfm", "silu+up+mix"),
+                   ("sk40bbf", "combine_norm"))) + "\n.\n" + "\n".join(
+    f"prefetch_l2  {c:34s} frio {20.5:7.1f} us por lectura"
+    for c in ("sin prefetch", "prefetch up (2 kernels antes)",
+              "prefetch down (kernel siguiente)", "prefetch up y down en dos tandas",
+              "solo norma", "solo GEMM down", "solo compuerta")) + "\n.\n2 passed\n"
 MOE = ("\nrouter    fork  9 lanzamientos   31.2 us | moe_q4  1 lanzamientos    6.1 us\n"
        "   fork:   a, b\n   moe_q4: c\n"
        "capa MoE  fork 14 lanzamientos   98.0 us | moe_q4  5 lanzamientos   61.5 us\n"
@@ -74,9 +81,14 @@ def test_cada_lector_da_sus_filas():
 
 def test_valores_leidos():
     hc = tq.leer_hc(HC)
-    assert hc[0] == {"kernel": "sk41bf", "config": "1 filas", "us": "3.1",
+    assert len(hc) == 8 * 3 * 2 + 7
+    assert hc[0] == {"kernel": "sk41bf", "config": "1 filas frio", "us": "3.1",
                      "referencia": "fork silu+up+mix", "us_referencia": "9.5"}
-    assert hc[-1]["kernel"] == "sk40bbf" and hc[-1]["us_referencia"] == "12.2"
+    assert hc[3] == {"kernel": "sk41bfm", "config": "1 filas tibio", "us": "2.0",
+                     "referencia": "fork silu+up+mix", "us_referencia": "12.2"}
+    assert hc[47]["kernel"] == "sk40bbf" and hc[47]["config"] == "2048 filas tibio"
+    assert hc[-1]["config"] == "solo compuerta frio" and hc[-1]["us"] == "20.5"
+    assert hc[49]["config"] == "prefetch up (2 kernels antes) frio"
     moe = tq.leer_moe(MOE)
     assert [f["kernel"] for f in moe] == ["moe_q4 router", "moe_q4 capa MoE"]
     assert moe[1]["us"] == "61.5" and moe[1]["nota"] == "lanzamientos 5 (fork 14)"
@@ -112,10 +124,10 @@ def test_fuente_que_fallo_o_corta_es_mal():
 
 def test_las_fuentes_existen():
     for nombre, (comando, *_rest) in tq.FUENTES.items():
-        nodo = next((c for c in comando if "::" in c), None)
-        if nodo is not None:
+        nodos = [c for c in comando if "::" in c]
+        for nodo in nodos:
             archivo, prueba = nodo.split("::")
             fuente = (RAIZ / archivo).read_text()
             assert re.search(rf"^def {prueba}\(", fuente, re.M), nombre
-        else:
+        if not nodos:
             assert pathlib.Path(RAIZ / comando[1]).exists(), nombre

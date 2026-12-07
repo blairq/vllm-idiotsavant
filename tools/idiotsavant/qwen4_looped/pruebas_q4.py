@@ -548,13 +548,18 @@ def ultimo_error(log: pathlib.Path) -> str:
 HC_Q4 = pathlib.Path(__file__).resolve().parents[3] / "vllm/idiotsavant/hc_q4.py"
 
 
-def filas_sk41_del_codigo(ruta: pathlib.Path = HC_Q4) -> int | None:
-    """``FILAS_SK41`` de hc_q4.py, leido del texto (sin importar torch)."""
+def filas_sk41_del_codigo(ruta: pathlib.Path = HC_Q4) -> tuple[str, int] | None:
+    """Hasta cuantas filas va la compuerta propia, de hc_q4.py leido como texto (sin
+    importar torch): ``FILAS_SK41M`` (SK-41bfm) o, en un hc_q4 viejo, ``FILAS_SK41``."""
     try:
-        m = re.search(r"^FILAS_SK41\s*=\s*(\d+)", ruta.read_text(), re.M)
+        texto = ruta.read_text()
     except OSError:
         return None
-    return int(m.group(1)) if m else None
+    for nombre in ("FILAS_SK41M", "FILAS_SK41"):
+        m = re.search(rf"^{nombre}\s*=\s*(\d+)", texto, re.M)
+        if m:
+            return nombre, int(m.group(1))
+    return None
 
 
 def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
@@ -571,17 +576,19 @@ def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
     Hoy (servidor_mtp2.log del 06-12) la cabeza MTP la toma: 0 rechazos.
 
     Los rechazos son de forma (hc_q4.aplica, al cargar). Aparte, hc_q4 manda la
-    compuerta por cuBLAS + hc_silu + hc_gate_mix con mas de FILAS_SK41 filas (en cada
+    compuerta por cuBLAS + hc_silu + hc_gate_mix con mas de FILAS_SK41M filas (en cada
     llamada, sin escribir nada en el registro): la fila lo avisa si la verificacion
     (num_speculative_tokens + 1 del registro) pasa ese tope. No es MAL: es el camino
-    elegido (con 3 filas SK-41bf ya pierde, ver hc_q4.py); el prefill tambien va por
-    ahi."""
+    elegido por los tiempos (ver hc_q4.py); el prefill tambien va por ahi. La
+    compuerta que nombra la fila (SK-41bf o SK-41bfm) es la que escribe el modelo."""
     tp, mtp_hc = 2, 3
     texto = log.read_text(errors="replace")
-    filas_sk41 = filas_sk41_del_codigo()
+    umbral = filas_sk41_del_codigo()
     m_spec = re.search(r"num_speculative_tokens['\"]?:\s*(\d+)", texto)
     filas_verif = int(m_spec.group(1)) + 1 if m_spec else 1
     tomo = "[PLAN 4.1] HC por SK-40bbf" in texto
+    m_comp = re.search(r"\[PLAN 4\.1\] HC por SK-40bbf \+ (SK-41\w+)", texto)
+    compuerta = m_comp.group(1) if m_comp else "SK-41bf"
     por_rango = {str(r): 0 for r in range(tp)}
     otros = 0
     for ln in texto.splitlines():
@@ -598,12 +605,12 @@ def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
     if ok and n:
         aviso = (f"; aviso: {n} rechazos, pueden ser de la cabeza MTP ({mtp_hc} por "
                  "rango) o del tronco: el registro no lo distingue")
-    if filas_sk41 is not None and filas_verif > filas_sk41:
-        aviso += (f"; aviso: verificacion de {filas_verif} filas > FILAS_SK41="
-                  f"{filas_sk41}: la compuerta del tronco va por cuBLAS + hc_silu + "
-                  "hc_gate_mix (SK-41bf solo con 1 o 2 filas)")
+    if umbral is not None and filas_verif > umbral[1]:
+        aviso += (f"; aviso: verificacion de {filas_verif} filas > {umbral[0]}="
+                  f"{umbral[1]}: la compuerta del tronco va por cuBLAS + hc_silu + "
+                  f"hc_gate_mix ({compuerta} solo hasta {umbral[1]} filas)")
     panel.anotar(f"llave HC     {'ok ' if ok else 'MAL'} VLLM_Q4_HC_SK=1: SK-40bbf + "
-                 f"SK-41bf {'si' if tomo else 'NO'}, rechazos por rango "
+                 f"{compuerta} {'si' if tomo else 'NO'}, rechazos por rango "
                  f"{list(por_rango.values())} (tope {tope}){aviso}")
     if not ok:
         raise SystemExit(f"VLLM_Q4_HC_SK=1 no llego entero al modelo: ver {log}")

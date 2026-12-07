@@ -46,7 +46,7 @@ class Llave:
 
 LLAVES = (
     Llave("--hc-sk", "VLLM_Q4_HC_SK", "hc_sk",
-          "servir con VLLM_Q4_HC_SK=1 (HC por SK-40bbf + SK-41bf)",
+          "servir con VLLM_Q4_HC_SK=1 (HC por SK-40bbf + SK-41bfm)",
           "revisar_hc_sk", ("log", "panel", "modo")),
     Llave("--gemm-juntas", "VLLM_Q4_GEMM_JUNTAS", "gemm_juntas",
           "servir con VLLM_Q4_GEMM_JUNTAS=1 (in_proj_ba e index_qk dentro del Marlin "

@@ -7,8 +7,9 @@ con ``-s`` y benchmarks), lee de su salida los numeros y deja una fila por kerne
 configuracion en ``datos/t/tiempos/tiempos.tsv`` (columnas ``commit`` y ``sucio``).
 Fuentes (``FUENTES``):
 
-- hc: ``test_hc_q4.py::test_umbral_de_filas`` (SK-41bf y SK-40bbf contra el fork, 1 a
-  2048 filas)
+- hc: ``test_hc_q4.py::test_umbral_de_filas`` (SK-41bf, SK-41bfm y SK-40bbf contra el
+  fork, 1 a 2048 filas, en frio y en tibio) y ``test_prefetch_l2`` (experimento de pedir
+  a la L2 los pesos del kernel siguiente)
 - moe: ``test_moe_q4.py::test_lanzamientos_y_us`` (router y capa MoE, T = 1)
 - gemm: ``test_gemm_juntas_q4.py::test_tiempos_una_fila`` (GDN y QSA juntas, 1 fila)
 - sk43bf: ``test_sk43bf.py::test_tiempo_por_fase`` (M = 1, 9 y 36)
@@ -50,21 +51,30 @@ COLUMNAS = ["fecha", "commit", "sucio", "fuente", "kernel", "config", "us",
 NUM = r"([\d.]+)"
 
 
-def _pytest(nodo: str) -> list[str]:
+def _pytest(*nodos: str) -> list[str]:
     return [sys.executable, "-m", "pytest", "-q", "-s", "--noconftest",
-            "-p", "no:cacheprovider", f"tests/idiotsavant/{nodo}"]
+            "-p", "no:cacheprovider", *(f"tests/idiotsavant/{n}" for n in nodos)]
 
 
 def leer_hc(texto: str) -> list[dict]:
+    """test_umbral_de_filas: una fila por kernel, filas y frio/tibio contra el fork
+    (``filas N KERNEL frio X us tibio Y us | REF frio X us tibio Y us``); y
+    test_prefetch_l2: una fila por caso del experimento
+    (``prefetch_l2 CASO frio X us por lectura``)."""
     filas = []
-    for m in re.finditer(rf"filas\s+(\d+)\s+sk41bf\s+{NUM} us\s+silu\+up\+mix\s+{NUM} "
-                         rf"us\s+\|\s+sk40bbf\s+{NUM} us\s+combine_norm\s+{NUM} us",
-                         texto):
-        n = m.group(1)
-        filas.append({"kernel": "sk41bf", "config": f"{n} filas", "us": m.group(2),
-                      "referencia": "fork silu+up+mix", "us_referencia": m.group(3)})
-        filas.append({"kernel": "sk40bbf", "config": f"{n} filas", "us": m.group(4),
-                      "referencia": "fork combine_norm", "us_referencia": m.group(5)})
+    for m in re.finditer(rf"^filas\s+(\d+)\s+(\S+)\s+frio\s+{NUM} us\s+tibio\s+{NUM} "
+                         rf"us\s+\|\s+(\S+)\s+frio\s+{NUM} us\s+tibio\s+{NUM} us",
+                         texto, re.M):
+        n, kernel, ref = m.group(1), m.group(2), m.group(5)
+        for estado, us, us_ref in (("frio", m.group(3), m.group(6)),
+                                   ("tibio", m.group(4), m.group(7))):
+            filas.append({"kernel": kernel, "config": f"{n} filas {estado}", "us": us,
+                          "referencia": f"fork {ref}", "us_referencia": us_ref})
+    for m in re.finditer(rf"^prefetch_l2\s+(.+?)\s+frio\s+{NUM} us por lectura",
+                         texto, re.M):
+        filas.append({"kernel": "lectura HC 1 fila (lab prefetch L2)",
+                      "config": f"{m.group(1)} frio", "us": m.group(2),
+                      "nota": "experimento, no se sirve"})
     return filas
 
 
@@ -153,7 +163,11 @@ def leer_a8(texto: str) -> list[dict]:
 # nombre: (comando, lector, filas esperadas, archivo con el resultado si no es la
 # salida, tope en s)
 FUENTES = {
-    "hc": (_pytest("test_hc_q4.py::test_umbral_de_filas"), leer_hc, 14, None, 300),
+    # 8 cantidades de filas x (sk41bf, sk41bfm, sk40bbf) x (frio, tibio) + 7 casos del
+    # experimento de prefetch a la L2.
+    "hc": (_pytest("test_hc_q4.py::test_umbral_de_filas",
+                   "test_hc_q4.py::test_prefetch_l2"),
+           leer_hc, 8 * 3 * 2 + 7, None, 300),
     "moe": (_pytest("test_moe_q4.py::test_lanzamientos_y_us"), leer_moe, 2, None,
             300),
     "gemm": (_pytest("test_gemm_juntas_q4.py::test_tiempos_una_fila"), leer_gemm, 2,

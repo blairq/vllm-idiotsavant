@@ -109,6 +109,9 @@ def test_ultimo_error(tmp_path):
 
 
 OK = "(Worker_TP0 pid=1) INFO [hc_q4.py:168] [PLAN 4.1] HC por SK-40bbf + SK-41bf\n"
+# El texto de hoy (hc_q4.py:181): el prefijo que busca la fila no cambio.
+OKM = ("(Worker_TP0 pid=1) INFO [hc_q4.py:181] [PLAN 4.1] HC por SK-40bbf + SK-41bfm "
+       "(VLLM_Q4_HC_SK=1)\n")
 
 
 def _rechazos(tp: int, n: int) -> str:
@@ -145,14 +148,14 @@ def test_revisar_hc_sk(tmp_path, modo, texto, ok):
         assert "MAL" in panel.filas[-1]
 
 
-@pytest.mark.parametrize("spec, aviso", [(None, False), (1, False), (2, True),
-                                         (7, True)])
+@pytest.mark.parametrize("spec, aviso", [(None, False), (1, False), (3, False),
+                                         (4, True), (7, True)])
 def test_revisar_hc_sk_avisa_la_verificacion_por_cublas(tmp_path, monkeypatch, spec,
                                                        aviso):
-    """Con mas filas de verificacion que FILAS_SK41 la compuerta del tronco va por
+    """Con mas filas de verificacion que FILAS_SK41M la compuerta del tronco va por
     cuBLAS: la fila sigue ok y lo avisa (el modelo no lo escribe en el registro)."""
-    monkeypatch.setattr(pq, "filas_sk41_del_codigo", lambda: 2)
-    texto = OK
+    monkeypatch.setattr(pq, "filas_sk41_del_codigo", lambda: ("FILAS_SK41M", 4))
+    texto = OKM
     if spec is not None:
         texto += ("(APIServer pid=1) INFO args: speculative_config={'method': 'mtp', "
                   f"'num_speculative_tokens': {spec}}}\n")
@@ -163,16 +166,20 @@ def test_revisar_hc_sk_avisa_la_verificacion_por_cublas(tmp_path, monkeypatch, s
     fila = panel.filas[-1]
     assert fila.startswith("llave HC     ok ")
     assert ("cuBLAS" in fila) == aviso
+    assert "SK-40bbf + SK-41bfm si" in fila
     if aviso:
-        assert f"verificacion de {spec + 1} filas > FILAS_SK41=2" in fila
+        assert f"verificacion de {spec + 1} filas > FILAS_SK41M=4" in fila
+        assert "SK-41bfm solo hasta 4 filas" in fila
 
 
 def test_filas_sk41_se_leen_del_fuente(tmp_path):
     fuente = tmp_path / "hc_q4.py"
     fuente.write_text("HS = 2048\n# comentario\nFILAS_SK41 = 5\n")
-    assert pq.filas_sk41_del_codigo(fuente) == 5
+    assert pq.filas_sk41_del_codigo(fuente) == ("FILAS_SK41", 5)
+    fuente.write_text("FILAS_SK41M = 4\nFILAS_BLOQUE = 16\n")
+    assert pq.filas_sk41_del_codigo(fuente) == ("FILAS_SK41M", 4)
     assert pq.filas_sk41_del_codigo(tmp_path / "no_esta.py") is None
-    assert isinstance(pq.filas_sk41_del_codigo(), int)
+    assert pq.filas_sk41_del_codigo() == ("FILAS_SK41M", 4)  # el hc_q4.py de hoy
 
 
 def _datos_falsos(tmp_path):
