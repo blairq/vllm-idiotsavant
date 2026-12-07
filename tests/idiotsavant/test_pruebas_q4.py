@@ -121,8 +121,15 @@ def test_bateria_calienta_cada_pedido_de_velocidad_con_otro_prompt_del_mismo_lar
     Su tiempo queda en la fila del panel (dentro de los 140 caracteres que muestra) y
     en calentamiento_1k5; su pp, en pp_calentamiento."""
     s, fila = ServidorDeBateria(), {}
-    pq.bateria(s, TokenizerFalso(), SimpleNamespace(segundos=60, max_tokens=8), fila)
+    pq.bateria(s, TokenizerFalso(),
+               SimpleNamespace(segundos=60, max_tokens=8, segundos_largo=60), fila)
     velocidad = [p for p in s.pedidos if p[0].startswith("velocidad")]
+    # despues de los dos de velocidad, el de prosa otra vez (fila repite)
+    rep = [p for p in s.pedidos if p[0] == "repite prosa"]
+    med = next(p for p in s.pedidos if p[0] == "velocidad prosa")
+    assert len(rep) == 1 and rep[0][1] == med[1] and rep[0][2] == 300
+    assert s.pedidos.index(rep[0]) > s.pedidos.index(
+        next(p for p in s.pedidos if p[0] == "velocidad codigo"))
     assert [p[0] for p in velocidad] == [
         "velocidad prosa: calentamiento", "velocidad prosa",
         "velocidad codigo: calentamiento", "velocidad codigo"]
@@ -828,3 +835,89 @@ def test_modelo_sin_barra_es_una_carpeta_de_datos(tmp_path, monkeypatch):
     c = SimpleNamespace(candidata=True, modelo="q4-w4r368")
     llaves_q4.aplicar_candidata(c, tmp_path)
     assert pathlib.Path(c.modelo) == tmp_path / "q4-w4r368"
+
+
+_AUTOTUNE = """\
+(Worker_TP0 pid=11) INFO 12-07 20:03:05 [model.py:490] otra cosa
+(Worker_TP0 pid=11) Triton autotuning for function chunk_fwd_kernel_o,
+(Worker_TP0 pid=11) with key as (16, 128, 128, 64),
+(Worker_TP1 pid=12) Triton autotuning for function chunk_fwd_kernel_o,
+(Worker_TP0 pid=11) finished after 1.23s,
+(Worker_TP0 pid=11) best config selected: BK: 64, BV: 64, num_warps: 4, num_stages: 2;
+(Worker_TP1 pid=12) with key as (16, 128, 128, 64),
+(Worker_TP1 pid=12) finished after 1.20s,
+(Worker_TP1 pid=12) best config selected: BK: 32, BV: 64, num_warps: 2, num_stages: 3;
+(Worker_TP0 pid=11) Triton autotuning for function l2norm_fwd_kernel,
+with key as (128,),
+finished after 0.10s,
+best config selected: num_warps: 8;
+"""
+
+
+def test_leer_autotune_por_rango_y_con_lineas_sin_prefijo():
+    e = pq.leer_autotune(_AUTOTUNE)
+    assert e == [
+        ("0", "chunk_fwd_kernel_o", "(16, 128, 128, 64)",
+         "BK: 64, BV: 64, num_warps: 4, num_stages: 2"),
+        ("1", "chunk_fwd_kernel_o", "(16, 128, 128, 64)",
+         "BK: 32, BV: 64, num_warps: 2, num_stages: 3"),
+        ("0", "l2norm_fwd_kernel", "(128,)", "num_warps: 8"),
+    ]
+    assert pq.leer_autotune("nada que ver\n") == []
+
+
+def test_fila_autotune_huella_y_adjunto(tmp_path):
+    log = tmp_path / "servidor.log"
+    log.write_text(_AUTOTUNE)
+    a = SimpleNamespace(sello="20261207-200000", adjuntos=tmp_path / "adj")
+    p, fila = PanelFalso(), {}
+    pq.revisar_autotune(log, p, a, fila)
+    assert p.filas[-1].startswith("autotune     ok huella ")
+    assert "r0 2 r1 1 elecciones" in p.filas[-1]
+    adj = tmp_path / "adj" / "20261207-200000_autotune.txt"
+    assert adj.read_text().count("\n") == 3
+    h = fila["huella_autotune"]
+    # otra eleccion en un rango cambia la huella
+    log.write_text(_AUTOTUNE.replace("BK: 32", "BK: 64"))
+    pq.revisar_autotune(log, p, a, fila2 := {})
+    assert fila2["huella_autotune"] != h
+    log.write_text("sin autotune\n")
+    pq.revisar_autotune(log, p, a, {})
+    assert p.filas[-1].startswith("autotune     MAL")
+
+
+class _Repetidor:
+    def __init__(self, ids, generados=300, cortado=False):
+        self.r = {"ids": ids, "generados": generados, "cortado": cortado}
+        self.pedidos = []
+
+    def generar(self, nombre, ids, max_tokens, limite):
+        self.pedidos.append((nombre, list(ids), max_tokens))
+        return self.r
+
+
+def test_repite_compara_el_hash_del_mismo_pedido():
+    ids = list(range(300))
+    a = SimpleNamespace(segundos_largo=60)
+    p = PanelFalso()
+    fila = {"hash_prosa": pq.huella(ids)}
+    s = _Repetidor(ids)
+    pq.repetir_prosa(s, a, fila, [1, 2, 3], p)
+    assert s.pedidos == [("repite prosa", [1, 2, 3], 300)]
+    assert p.filas[-1].startswith("repite       ok ")
+    assert fila["hash_prosa_repite"] == fila["hash_prosa"]
+    pq.repetir_prosa(_Repetidor(ids[:-1] + [7]), a, fila, [1], p)
+    assert p.filas[-1].startswith("repite       MAL")
+    pq.repetir_prosa(_Repetidor(ids[:100], 100), a, fila, [1], p)
+    assert p.filas[-1].startswith("repite       MAL")
+    assert "cortado en 100" in p.filas[-1]
+    # sin hash de prosa (sin tiempo): no hay fila
+    n = len(p.filas)
+    pq.repetir_prosa(_Repetidor(ids), a, {}, [1], p)
+    assert len(p.filas) == n
+
+
+def test_adjunto_con_sello(tmp_path):
+    a = SimpleNamespace(sello="S", adjuntos=tmp_path / "adj")
+    assert pq.adjunto(a, "coherencia3", "texto").read_text() == "texto"
+    assert pq.adjunto(SimpleNamespace(), "x", "y") is None

@@ -459,6 +459,85 @@ def compila(texto: str) -> bool | None:
         return False
 
 
+def adjunto(a, sufijo: str, texto: str) -> pathlib.Path | None:
+    """Texto largo de una fila (el panel corta las filas a 140 caracteres) en
+    ``datos/t/adj/SELLO_SUFIJO.txt``; el sello de la corrida va en la fila ``sello``."""
+    d = getattr(a, "adjuntos", None)
+    if d is None:
+        return None
+    d.mkdir(parents=True, exist_ok=True)
+    ruta = d / f"{a.sello}_{sufijo}.txt"
+    ruta.write_text(texto)
+    return ruta
+
+
+_AUTOTUNE_PREFIJO = re.compile(r"^\((?:\w+_)?(?:Worker_)?TP(\d+)[^)]*\)\s?")
+
+
+def leer_autotune(texto: str) -> list[tuple[str, str, str, str]]:
+    """Las elecciones del autotune de Triton en el registro del servidor (con
+    TRITON_PRINT_AUTOTUNING=1): (rango, kernel, key, config ganadora), en orden. Triton
+    las imprime en cuatro lineas; vLLM antepone ``(Worker_TPn pid=...)`` a las de cada
+    rango (rango "-" sin prefijo)."""
+    abiertos: dict[str, list[str]] = {}
+    salida: list[tuple[str, str, str, str]] = []
+    ultimo = "-"
+    for ln in texto.splitlines():
+        m = _AUTOTUNE_PREFIJO.match(ln)
+        # una continuacion sin prefijo es del ultimo rango que abrio una eleccion
+        rango = m.group(1) if m else ultimo
+        cuerpo = ln[m.end():] if m else ln
+        if cuerpo.startswith("Triton autotuning for function "):
+            abiertos[rango] = [cuerpo[len("Triton autotuning for function "):]
+                               .rstrip(","), "", ""]
+            ultimo = rango
+        elif rango in abiertos and cuerpo.startswith("with key as "):
+            abiertos[rango][1] = cuerpo[len("with key as "):].rstrip(",")
+        elif rango in abiertos and cuerpo.startswith("best config selected: "):
+            fn, key, _ = abiertos.pop(rango)
+            salida.append((rango, fn, key,
+                           cuerpo[len("best config selected: "):].rstrip(";")))
+    return salida
+
+
+def revisar_autotune(log: pathlib.Path, panel, a, fila: dict) -> None:
+    """Fila ``autotune`` (con --autotune): cuantas elecciones hizo Triton por rango y
+    la huella del conjunto (rango, kernel, key, config); el detalle en un adjunto.
+    Dos arranques con la misma huella eligieron lo mismo."""
+    elecciones = leer_autotune(log.read_text(errors="replace"))
+    texto = "".join("\t".join(e) + "\n" for e in elecciones)
+    h = hashlib.sha1(texto.encode()).hexdigest()[:10] if elecciones else ""
+    fila["huella_autotune"] = h
+    if not elecciones:
+        panel.anotar("autotune     MAL ninguna eleccion de Triton en el registro del "
+                     "servidor (TRITON_PRINT_AUTOTUNING=1)")
+        return
+    ruta = adjunto(a, "autotune", texto)
+    por_rango: dict[str, int] = {}
+    for r, *_ in elecciones:
+        por_rango[r] = por_rango.get(r, 0) + 1
+    partes = " ".join(f"r{r} {n}" for r, n in sorted(por_rango.items()))
+    panel.anotar(f"autotune     ok huella {h}: {partes} elecciones; detalle "
+                 f"{ruta.name if ruta else '-'}")
+
+
+def repetir_prosa(s, a, fila: dict, ids: list[int], panel) -> None:
+    """Fila ``repite``: el mismo pedido de prosa medido otra vez en este arranque (300
+    tokens, los de la huella); MAL si el hash difiere del primero."""
+    primero = fila.get("hash_prosa")
+    if not primero:
+        return
+    limite = time.perf_counter() + a.segundos_largo
+    r = s.generar("repite prosa", ids, 300, limite)
+    h = fila["hash_prosa_repite"] = huella(r["ids"])
+    cortado = r["cortado"] or r["generados"] < 300
+    ok = h == primero and not cortado
+    corte = f", cortado en {r['generados']} tokens" if cortado else ""
+    marca = "ok " if ok else "MAL"
+    panel.anotar(f"repite       {marca} el pedido de prosa otra vez en "
+                 f"este arranque: hash {h} (primero {primero}){corte}")
+
+
 def por_que_no_compila(texto: str) -> str:
     """El motivo de una fila de coherencia de codigo MAL: sin bloque cerrado o el
     SyntaxError del bloque mas largo."""
@@ -630,11 +709,13 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
         p.anotar(f"coherencia   {'ok ' if ok else 'MAL'} {pregunta[:40]!r} "
                  f"-> {plano(resp)[:60]!r}")
         if not ok:
-            # La respuesta entera y el motivo, para no tener que reproducirla.
+            # El motivo en la fila y la respuesta entera en un adjunto (la fila se
+            # corta a 140 caracteres), para no tener que reproducirla.
             motivo = por_que_no_compila(resp) if patron is None else "sin el patron"
+            ruta = adjunto(a, f"coherencia{k}", r["texto"])
             p.anotar(f"coherencia   motivo: {motivo}; {r['generados']} tokens de 400"
                      f"{', cortada por tiempo' if r['cortado'] else ''}; respuesta "
-                     f"entera: {r['texto']!r}")
+                     f"{ruta.name if ruta else '-'}")
     fila["coherencia"] = f"{bien}/{len(COHERENCIA)}"
 
     calentados: dict[str, float] = {}
@@ -675,6 +756,8 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
             malos = fila["no_argmax_300"] = s.no_argmax(ids, gen, limite + 10)
             p.anotar(f"consistencia {malos} de {len(gen)} tokens no son el argmax "
                      "por > 0,5 nats")
+    prosa = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + PEDIDOS["prosa"])
+    repetir_prosa(s, a, fila, prosa, p)
     # Columna nueva al final de pruebas.tsv: vacia en las filas de antes, que median
     # el pp de 1,5k en frio.
     fila["calentamiento_1k5"] = "/".join(
@@ -1626,6 +1709,10 @@ def main() -> None:
     ap.add_argument("--segundos-largo", type=float, default=60,
                     help="tope de la velocidad con ~10k de prompt (s)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
+    ap.add_argument("--autotune", action="store_true",
+                    help="TRITON_PRINT_AUTOTUNING=1 en el servidor de esta corrida y "
+                    "fila autotune: la config ganadora por kernel y rango (adjunto) y "
+                    "su huella en pruebas.tsv, para comparar arranques")
     ap.add_argument("--igual-que", metavar="FECHA|COMMIT",
                     help="fila igual-que: mismos hashes de prosa y codigo y misma "
                     "consistencia que esa corrida de pruebas.tsv (llaves bit a bit)")
@@ -1677,6 +1764,11 @@ def main() -> None:
         candado_gpu.antes_del_fondo()
     al_fondo(datos / "t" / f"avance_{nombre}.log")
     panel = Panel(nombre, datos / "t" / f"avance_{nombre}.log")
+    # Sello de la corrida: el registro del servidor y los adjuntos lo llevan, para que
+    # dos corridas de la misma configuracion no se pisen.
+    a.sello, a.adjuntos = time.strftime("%Y%m%d-%H%M%S"), datos / "t" / "adj"
+    if a.autotune and (a.ya_arriba or a.kl):
+        ap.error("--autotune levanta el servidor y va con la bateria (sin --kl)")
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     llaves_q4.revisar_vllm(panel)
     candado_gpu.tomar_en_panel(panel, f"pruebas_q4 {nombre}")
@@ -1711,7 +1803,9 @@ def main() -> None:
         borrador = borrador_con_tap(datos, a.tap_hc)
         os.environ["BORRADOR"] = str(borrador)
         panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc})")
-    log = datos / "t" / f"servidor_{nombre}.log"
+    log = datos / "t" / f"servidor_{nombre}_{a.sello}.log"
+    panel.anotar(f"sello        {a.sello}: servidor {log.name}, adjuntos en "
+                 f"{a.adjuntos}")
     falla: BaseException | None = None
     try:
         if a.ya_arriba:
@@ -1725,6 +1819,9 @@ def main() -> None:
             extra = extra_decode(a, kl_datos) if a.kl_decode else ()
             if a.jit_detalle:
                 extra += ("--jit-monitor-verbose",)
+            if a.autotune:
+                os.environ["TRITON_PRINT_AUTOTUNING"] = "1"
+                os.environ["PYTHONUNBUFFERED"] = "1"
             proc = levantar(a.modo, log, s, a.carga, extra)
             candado_gpu.anotar_memoria(panel, "con vLLM arriba")
             soltar_checkpoint(log, panel, borrador)
@@ -1747,6 +1844,8 @@ def main() -> None:
                 comparar_respuestas(referencia, fila, panel)
             if not a.ya_arriba:
                 revisar_jit(log, panel, a.jit_detalle)
+            if a.autotune:
+                revisar_autotune(log, panel, a, fila)
         if not a.ya_arriba and not revisar_barreras(log, panel):
             raise SystemExit(f"una barrera de grilla llego al tope: ver {log}")
     except BaseException as e:
@@ -1773,7 +1872,7 @@ def main() -> None:
                 "ms_paso_codigo", "tpp_10k", "ms_paso_10k", "hash_prosa",
                 "hash_codigo", "kv_tokens", "bloque_atencion", "commit", "sucio",
                 "calentamiento_1k5", "pp_calentamiento",
-                "pp_largos_nuevos"]
+                "pp_largos_nuevos", "hash_prosa_repite", "huella_autotune"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 
