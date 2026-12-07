@@ -248,6 +248,10 @@ def tablas(salida: dict) -> str:
             partes.append(an.tabla_fase(f"{etiqueta.capitalize()} {titulo} "
                                         f"({sorted(rangos)[0]})", r0["fases"][fase],
                                         otros))
+            if fase == "prefill":
+                partes.append(an.tabla_trozos(
+                    f"Prefill {titulo}, trozo por trozo ({sorted(rangos)[0]})",
+                    r0["fases"][fase].get("trozos", [])))
     if "memoria" in salida:
         partes.append(an.tabla_memoria(salida["memoria"]))
     if salida.get("uso"):

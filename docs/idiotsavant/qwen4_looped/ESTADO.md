@@ -302,6 +302,27 @@ SK-42bf; las corridas de velocidad y de calidad.
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.
 
+### Lo que queda en cuBLAS bf16 (2026-12-07, rama `claude/qwen4-cublas`)
+
+El 19,7 % de «Proyecciones HC (cuBLAS bf16)» de la página es del perfil base del 06-12
+20:44 (`q4-w4` sin llaves, `ec4c8a42c0`) y le sumaba `key_proj` de la PLE (las HC solas
+son 19,2 %). Con la candidata, en decode, la HC de 1 fila va por SK-55 y el router y la
+compuerta del compartido por SK-43bf; quedan tres GEMV bf16 de cuBLAS por placa:
+lm_head (~0,55–0,68 ms, *estimado*: no hay perfil de la candidata), `ple.key_proj`
+(41,5 µs) y `ple.value_proj` (13,1 µs), medidos en los perfiles con llaves del 06-12.
+
+- **Análisis del perfil** (`perfil_analisis_q4.py`): SK-52..55 van con la HC; SK-56 en
+  «lm_head W8A8 (SK-56)»; la categoría de la cuBLAS se llama ahora «GEMM bf16 de cuBLAS
+  (HC de varias filas, PLE key/value, lm_head bf16, router sin SK-43)» y junta gemvx
+  (antes en el router: es la GEMV del router sin SK-43 y también `value_proj`),
+  gemv2N, gemvNSP y gemmSN; reduce_1Block va con la compuerta del compartido (su firma
+  lleva `cublasLt` y caía en la GEMM). En el base, la GEMM bf16 del decode largo pasa a
+  1.744 µs por paso (21,7 %). `tablas.md` suma una tabla del prefill trozo por trozo
+  (ms por categoría; la QSA crece de 39 a 71 ms del trozo 1 al 15 en el base) y
+  `perfil.json` trae `categorias` y `kernels` en cada trozo. Los perfiles guardados no
+  se reanalizaron (`analizar --pisar` reescribe la carpeta); el test los recategoriza
+  en memoria.
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.
