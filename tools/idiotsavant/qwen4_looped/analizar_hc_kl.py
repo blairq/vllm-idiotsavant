@@ -26,13 +26,13 @@ DATOS = AQUI.parents[3] / "datos"
 
 def cargar(ruta, n=None):
     z = np.load(ruta)
-    d = {k: z[k] for k in ("top_ids", "lp_real", "kl", "siguiente")}
+    d = {k: z[k] for k in ("top_ids", "lp_real", "kl")}
     if n:
         d = {k: v[:n] for k, v in d.items()}
     return d
 
 
-def resumen(d, ref_top1):
+def resumen(d, ref_top1, ids):
     kl = d["kl"].astype(np.float64).ravel()
     orden = np.sort(kl)[::-1]
     acum = np.cumsum(orden) / orden.sum()
@@ -45,7 +45,7 @@ def resumen(d, ref_top1):
         "pos_80": float((np.searchsorted(acum, 0.8) + 1) / kl.size),
         "top1_ref": float((d["top_ids"][..., 0] == ref_top1).mean()),
         "nll": float(-d["lp_real"].astype(np.float64).mean()),
-        "top1_real": float((d["top_ids"][..., 0] == d["siguiente"][:, 1:]).mean()),
+        "top1_real": float((d["top_ids"][..., 0] == ids[:, 1:]).mean()),
         "posiciones": kl.size,
     }
 
@@ -68,10 +68,13 @@ def main() -> None:
     ap.add_argument("--ref", default=str(DATOS / "t" / "ref_ed.npz"))
     ap.add_argument("--dir", default=str(DATOS / "t" / "sim"))
     ap.add_argument("--pares", nargs="+", required=True, help="base:brazo")
+    ap.add_argument("--tokens", default=str(DATOS / "calib.eval.npy"),
+                    help="las ventanas de la simulacion (token real)")
     ap.add_argument("--ventanas", type=int, default=0, help="solo las primeras N")
     a = ap.parse_args()
     n = a.ventanas or None
     ref_top1 = np.load(a.ref)["top_ids"][:n, :, 0]
+    ids = np.load(a.tokens)[:n].astype(np.int64)
     datos, vistos = {}, []
     for par in a.pares:
         for nombre in par.split(":"):
@@ -81,7 +84,8 @@ def main() -> None:
     print("brazo\tposiciones\tKL\tmediana\tp90\tp99\tpos_50%KL\tpos_80%KL\t"
           "top1_ref\tNLL\ttop1_real")
     for nombre in vistos:
-        r = resumen(datos[nombre], ref_top1[: datos[nombre]["kl"].shape[0]])
+        m = datos[nombre]["kl"].shape[0]
+        r = resumen(datos[nombre], ref_top1[:m], ids[:m, : ref_top1.shape[1] + 1])
         print(f"{nombre}\t{r['posiciones']}\t{r['kl']:.5f}\t{r['mediana']:.5f}\t"
               f"{r['p90']:.4f}\t{r['p99']:.3f}\t{r['pos_50']:.4f}\t"
               f"{r['pos_80']:.4f}\t{r['top1_ref']:.4f}\t{r['nll']:.5f}\t"
