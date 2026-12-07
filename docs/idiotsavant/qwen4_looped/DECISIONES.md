@@ -240,9 +240,9 @@ vllm/idiotsavant/kv_sparse_gdn.py  G95: `MambaSpec`, solo con offload de KV (el 
 vllm/idiotsavant/arbol_runner.py  árbol de borradores: `FullAttentionSpec`, solo con tree_drafting (apagado en el Qwen4)
 vllm/v1/kv_offload/tiering/spec.py  G98: `Mamba*`, solo con KV en niveles (el Qwen4 no lo usa)
 vllm/idiotsavant/gemv_q4.py  propio del Qwen4: `MarlinA8Q4Kernel`, detrás de VLLM_Q4_GEMV (SK-60)
-vllm/idiotsavant/placas_q4.py  propio del Qwen4: `Qwen4ExpDecoderLayer`, detrás de VLLM_Q4_AR_ATT (la suma entre placas de la atención)
-vllm/idiotsavant/sig_q4.py  propio del Qwen4: `Qwen4ExpQSAAttention` y `MarlinA8Q4Kernel`, detrás de VLLM_Q4_QSA_SIG (SK-61bf)
-vllm/idiotsavant/suma_slots_q4.py  propio del Qwen4: `Qwen4ExpDecoderLayer`, detrás de VLLM_Q4_SUMA_SLOTS (SK-24bfs)
+vllm/idiotsavant/placas_q4.py  propio del Qwen4: `Qwen4ExpDecoderLayer` (o subclase, por el MRO), detrás de VLLM_Q4_AR_ATT (la suma entre placas de la atención)
+vllm/idiotsavant/sig_q4.py  propio del Qwen4: `Qwen4ExpQSAAttention` o subclase, por el MRO (con la KV int8 es `Qwen4QSAKVInt8`; 598b4ab1c9), y `MarlinA8Q4Kernel`, detrás de VLLM_Q4_QSA_SIG (SK-61bf)
+vllm/idiotsavant/suma_slots_q4.py  propio del Qwen4: `Qwen4ExpDecoderLayer` (o subclase, por el MRO), detrás de VLLM_Q4_SUMA_SLOTS (SK-24bfs)
 ```
 
 Estado:

@@ -42,10 +42,10 @@ PENDIENTES = {
     # candidata, que no cambia en la union (test_decisiones_q4 lo vigila).
     "hc": {"w8fh": ("2026-12-07", "--hc-a8 (SK-81, unida 07-12) en llaves_q4.CANDIDATA, "
                     "despues de su medida", "")},
-    "ple": {"fp8": ("2026-12-07",
-                    "la tabla convertida a int4g32m (convertir_ple_q4.py, comando en "
-                    "COMO_PROBAR) y SK-51 int4 de wt/qsa-prefill",
-                    "datos/q4-w4r368-ple4/ple_int4g32m.json")},
+    # La tabla ya esta convertida (datos/q4-w4r368-ple4, 07-12) y SK-90 unido: lo
+    # cierra --ple-int4 en la candidata, que no cambia en la union.
+    "ple": {"fp8": ("2026-12-07", "--ple-int4 (SK-90 sobre datos/q4-w4r368-ple4) en "
+                    "llaves_q4.CANDIDATA, despues de su medida", "")},
 }
 
 

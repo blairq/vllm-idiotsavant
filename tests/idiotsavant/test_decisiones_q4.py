@@ -159,11 +159,14 @@ def test_pendientes_de_la_receta_con_fecha_y_quien_los_cierra():
             assert not (archivo and ruta.exists()), (
                 f"{archivo} ya esta: {pieza}={servido} deja de ser AVISO (sacarlo de "
                 "receta_q4.PENDIENTES y actualizar DECISIONES.md)")
-    # La HC w8fh la cierra --hc-a8 en la candidata (SK-81 ya esta unida, apagada).
-    assert not ("hc_a8" in llaves_q4.CANDIDATA["llaves"]
-                and "w8fh" in receta_q4.PENDIENTES.get("hc", {})), (
-        "--hc-a8 entro en la candidata: hc=w8fh deja de ser AVISO (sacarlo de "
-        "receta_q4.PENDIENTES y actualizar DECISIONES.md)")
+    # La HC w8fh la cierra --hc-a8 en la candidata (SK-81 ya esta unida, apagada) y
+    # la PLE fp8, --ple-int4 (tabla convertida y SK-90 unido).
+    for llave, pieza, servido in (("hc_a8", "hc", "w8fh"), ("ple_int4", "ple", "fp8")):
+        assert not (llave in llaves_q4.CANDIDATA["llaves"]
+                    and servido in receta_q4.PENDIENTES.get(pieza, {})), (
+            f"--{llave.replace('_', '-')} entro en la candidata: {pieza}={servido} "
+            "deja de ser AVISO (sacarlo de receta_q4.PENDIENTES y actualizar "
+            "DECISIONES.md)")
 
 
 def test_huella_cambia_con_la_cabecera(tmp_path):
@@ -195,7 +198,9 @@ def test_huella_cambia_con_la_cabecera(tmp_path):
 # vllm/models/qwen4_exp) o en lineas de parches del fork (_gNN, PNNN) fuera de el.
 _NOMBRE = re.compile(r"(__name__|cls_name|class_name)\s*(==|!=|\bin\b)"
                      r"|__name__\)?\.(endswith|startswith)\("
-                     r"|[\"'][A-Za-z_]+[\"']\s+in\s+type\(")
+                     r"|[\"'][A-Za-z_]+[\"']\s+in\s+type\("
+                     # por la jerarquia: {c.__name__ for c in type(m).__mro__}
+                     r"|\.__name__\s+for\s+\w+\s+in\s+type\(")
 
 
 def _ganchos_por_nombre() -> set[str]:
