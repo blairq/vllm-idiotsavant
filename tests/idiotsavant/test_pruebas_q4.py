@@ -695,3 +695,62 @@ def test_revisar_jit_con_el_formato_detallado(tmp_path):
     pq.revisar_jit(log, panel, True)
     assert panel.filas == ["jit          1 durante la prueba (cada una): "
                            "_expand_qsa_indices_kernel x1"]
+
+
+def _carga_hc(r, uno):
+    return (f"[HC int8] rango {r}: 81 lecturas con pesos w8fh (81 de la cache /c, 0 "
+            f"convertidas); 337.0 MiB mas por placa (los bf16 quedan para mas de 1 fila); "
+            f"1 fila por {uno}\n")
+
+
+_VARIAS = "[HC a8] varias filas por SK-81 (1 a 16; mas por bf16)\n"
+
+
+@pytest.mark.parametrize("uno,extra,ok", [
+    ("SK-81 (entrada int8, w8a8h16)", _VARIAS, True),
+    ("SK-81 (entrada int8, w8a8h16)", "", False),
+    ("SK-81 (entrada int8, w8a8h16)", "[HC a8] varias filas por SK-81 (1 a 8; mas por bf16)\n",
+     False),
+    ("SK-55", _VARIAS, False),
+    ("SK-53 + SK-54", _VARIAS, False),
+])
+def test_revisar_hc_a8(uno, extra, ok):
+    import llave_hc_int8_q4 as l8
+
+    texto = _carga_hc(0, uno) + _carga_hc(1, uno) + extra
+    bien, fila = l8.revisar_texto_a8(texto)
+    assert bien is ok and fila.startswith(f"llave HC a8   {'ok ' if ok else 'MAL'}")
+    assert len(fila) <= 140
+    assert ("1 a 16 filas por SK-81" in fila) is (extra == _VARIAS)
+    # la fila de HC int8 pide SK-81 con --hc-a8 y SK-55 sin ella
+    carga = _carga_hc(0, uno) + _carga_hc(1, uno)
+    assert l8.revisar_texto(carga, a8=True)[0] is uno.startswith("SK-81")
+    assert l8.revisar_texto(carga, a8=False)[0] is (uno == "SK-55")
+
+
+def test_hc_a8_prende_hc_int8_y_hc_sk():
+    import argparse
+
+    import llaves_q4
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("modo")
+    llaves_q4.agregar(ap)
+    a = ap.parse_args(["base", "--hc-a8"])
+    assert llaves_q4.configuracion(a) == "base+hc_sk+hc_int8+hc_a8"
+    a = ap.parse_args(["base", "--hc-int8"])
+    assert llaves_q4.configuracion(a) == "base+hc_sk+hc_int8"
+
+
+@pytest.mark.parametrize("texto,ok", [
+    ("todo bien\n", True),
+    ("W hc_int8_q4: la barrera de SK-55 llego al tope en la placa 1; desde ahora\n", False),
+    ("W hc_int8_q4: la barrera de SK-55 llego al tope en la placa cuda:0; desde\n", False),
+])
+def test_revisar_barreras(tmp_path, texto, ok):
+    log = tmp_path / "s.log"
+    log.write_text(texto)
+    panel = PanelFalso()
+    assert pq.revisar_barreras(log, panel) is ok
+    assert panel.filas[0].startswith(f"barreras     {'ok ' if ok else 'MAL'}")
+    assert len(panel.filas[0]) <= 140

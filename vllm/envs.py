@@ -159,6 +159,7 @@ if TYPE_CHECKING:
     VLLM_Q4_HC_SK: bool = False
     VLLM_Q4_HC_FUSION: bool = False
     VLLM_Q4_HC_INT8: bool = False
+    VLLM_Q4_HC_A8: bool = False
     VLLM_Q4_ROUTER_SK: bool = False
     VLLM_Q4_GEMM_JUNTAS: bool = False
     VLLM_Q4_AR_MOE_I8: bool = False
@@ -1432,6 +1433,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cargar con cache en disco) y la lectura de 1 fila en un lanzamiento (SK-55); con mas
     # filas, el camino bf16. Sin VLLM_Q4_HC_SK no hace nada (vllm/idiotsavant/hc_int8_q4.py).
     "VLLM_Q4_HC_INT8": lambda: os.getenv("VLLM_Q4_HC_INT8", "0") == "1",
+    # Qwen4: con VLLM_Q4_HC_INT8=1, la lectura de 1 a 16 filas con entrada entera (SK-81,
+    # receta w8a8h16: xn int8 rotada por stream, a int16 rotada). Sin VLLM_Q4_HC_INT8 no
+    # hace nada.
+    "VLLM_Q4_HC_A8": lambda: os.getenv("VLLM_Q4_HC_A8", "0") == "1",
     # Qwen4 (qwen4_exp): el MoE con el router SK-43bf y el experto compartido como
     # experto 256 del mismo Marlin MoE (vllm/idiotsavant/moe_q4.py). Apagado: el camino
     # del fork, sin cambios. Cambia como se cargan los pesos del compartido.

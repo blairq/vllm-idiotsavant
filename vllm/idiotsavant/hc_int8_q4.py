@@ -311,6 +311,12 @@ def _vigilar(dev: torch.device, err: torch.Tensor) -> bool:
     return False
 
 
+# VLLM_Q4_HC_A8=1: la lectura con entrada entera (receta w8a8h16) de 1 a FILAS_SK81 filas
+# por SK-81 (mas abajo). SK-80 (1 fila, grilla persistente con barrera) existio y se borro
+# el 2026-12-07: SK-81 le ganaba con T=1 y no tiene barreras.
+_a8 = [False]  # VLLM_Q4_HC_A8, fijado en al_cargar
+
+
 # ------------------------------------------------------------------ en el modelo
 
 FILAS_SK55 = 1  # filas que van por la lectura int8; con mas, el camino bf16 de hc_q4
@@ -365,15 +371,154 @@ def _lectura_fake(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
             h.new_empty((T, HC if wd.shape[0] >= 260 else 0)))
 
 
+# SK-81 (VLLM_Q4_HC_A8=1): la receta w8a8h16 para 1 a FILAS_A8 filas (el decode y la
+# verificacion de DFlash2) en cuatro lanzamientos comunes (norma, down, a16, up), cada
+# peso leido una vez para las T filas, sin barreras de grilla ni cuBLAS. Medido
+# 2026-12-07 (frio, us): T=1 16,1 (SK-55: 14,2), T=2 16,2, T=4 16,3, T=8 16,9, T=16 20,0
+# contra SK-40bbf + cuBLAS 20,3, 22,1, 23,3, 24,4. Con mas de FILAS_SK81 filas (prefill),
+# el camino bf16; el registro lo dice ("varias filas por SK-81 (1 a 16; mas por bf16)").
+FILAS_A8 = 16  # el M de la mma (dos mitades de 8 filas)
+FILAS_SK81 = FILAS_A8
+_CU81 = "sk81_hc_lectura_a8_filas.cu"
+_ENTRADAS81 = ("sk81_norma", "sk81_down", "sk81_a16", "sk81_up_aq")
+TAREAS_DOWN81 = 68
+SHARED_DOWN81 = 69632
+_sk81: dict = {}
+
+
+def _sk81_placa(dev: torch.device, defs=()):
+    """Los tres kernels de SK-81 cargados en la placa (fuera de la captura de grafos)."""
+    clave = (dev.index, tuple(defs))
+    if clave not in _sk81:
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "hc_int8_q4: SK-81 se prepara dentro de una captura de grafo"
+        )
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        ks = [Kernel(_CU81, e, defs=list(defs), warps=8) for e in _ENTRADAS81]
+        with torch.cuda.device(dev):
+            for k in ks:
+                k.cargar()
+        _sk81[clave] = ks
+    return _sk81[clave]
+
+
+class _Arg81(__import__("ctypes").Structure):
+    """Los argumentos de SK-81 (struct Arg del .cu, mismo orden y alineacion)."""
+    _fields_ = ([(n, __import__("ctypes").c_uint64) for n in (
+        "h", "ho", "xn", "y", "iny", "w", "qd", "sg_d", "xq", "ex", "acc", "sd", "qu", "su",
+        "sg_u", "aq", "ea", "ent", "zi")]
+        + [(n, __import__("ctypes").c_int32) for n in ("sy", "si", "R", "C", "T", "rep")]
+        + [("eps", __import__("ctypes").c_float)])
+
+
+def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=(0, 1, 2)):
+    """(ho, xn, entrada, z de inject o None) de 1 a FILAS_A8 filas en cuatro lanzamientos
+    (norma, down, a16, up), SK-81, bit a bit sk81_emu.sk81 con T filas. Con rep, h es
+    [T, 2048] para los 4 streams. fases (0 norma, 1 down, 2 a16 y up): solo para medir
+    cada lanzamiento por separado."""
+    from vllm.idiotsavant import hc_q4
+
+    T = h.shape[0]
+    assert 1 <= T <= FILAS_A8, T
+    kn, kd, ka, ku = _sk81_placa(h.device, defs)
+    assert h.dtype == torch.bfloat16 and h.is_contiguous()
+    assert h.shape[1] == (HS if rep else HC * HS)
+    assert w.dtype == torch.bfloat16 and w.numel() == HC * HS and w.is_contiguous()
+    assert qd.dtype == torch.int8 and qd.shape[1] == HC * HS and qd.is_contiguous()
+    assert qd.shape[0] in (RANGO, 272) and sd.dtype == torch.float32
+    assert sd.numel() >= qd.shape[0] and sd.is_contiguous()
+    assert qu.dtype == torch.int8 and tuple(qu.shape) == (HC * HS, RANGO)
+    assert qu.is_contiguous() and su.dtype == torch.float32 and su.numel() == HC * HS
+    assert su.is_contiguous()
+    for t in (h, w, qd, qu, su, sd):
+        assert t.data_ptr() % 16 == 0
+    C = 260 if qd.shape[0] >= 260 else RANGO
+    if y is None:
+        assert iny is None
+        y = iny = hc_q4._cero(h.device)
+        sy = si = 0
+    else:
+        assert y.dtype == torch.bfloat16 and y.shape == (T, HS) and y.stride(1) == 1
+        assert y.stride(0) % 8 == 0 and y.data_ptr() % 16 == 0
+        assert iny.dtype == torch.bfloat16 and iny.shape == (T, HC) and iny.stride(1) == 1
+        assert iny.stride(0) > 0 or T == 1
+        sy, si = y.stride(0), max(iny.stride(0), 1)
+    sg_d, sg_u = signos_placa(h.device)
+    dev = h.device
+    ho = h.new_empty((T, HC * HS))
+    xn = torch.empty_like(ho)
+    xq = torch.empty((T, HC * HS), dtype=torch.int8, device=dev)
+    ex = torch.empty((T, HC), dtype=torch.float32, device=dev)
+    acc = torch.empty((T, HC, COL_PASO), dtype=torch.int32, device=dev)
+    aq = torch.empty((T, RANGO), dtype=torch.int16, device=dev)
+    ea = torch.empty(T, dtype=torch.float32, device=dev)
+    ent = h.new_empty((T, HS))
+    zi = h.new_empty((T, HC)) if C > RANGO else None
+    p = [x.data_ptr() for x in (h, ho, xn, y, iny, w, qd, sg_d, xq, ex, acc, sd, qu, su, sg_u,
+                                aq, ea, ent, zi if zi is not None else ent)]
+    arg = _Arg81(*p, sy, si, qd.shape[0], C, T, int(rep), float(eps))
+    if 0 in fases:
+        kn.lanzar((HC * T, 1), [arg])
+    if 1 in fases:
+        kd.lanzar((TAREAS_DOWN81, 1), [arg], shared=SHARED_DOWN81)
+    if 2 in fases:
+        ka.lanzar((T, 1), [arg])
+        ku.lanzar((BLOQUES_SK55, 1), [arg])
+    return ho, xn, ent, zi
+
+
+def lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
+    T = h.shape[0]
+    rep = h.shape[1] == HS
+    if T <= FILAS_SK81:
+        ho, _, ent, zi = lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
+    else:
+        if rep:
+            h = h.repeat(1, HC)
+        ho, ent, zi = lectura_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps)
+        return ho, ent, zi
+    return ho, ent, zi if zi is not None else h.new_empty((T, 0))
+
+
+@torch.library.custom_op("idiotsavant::q4_hc_lectura_a8", mutates_args=())
+def lectura_a8_op(
+    h: torch.Tensor,
+    y: torch.Tensor | None,
+    iny: torch.Tensor | None,
+    w: torch.Tensor,
+    wd: torch.Tensor,
+    up: torch.Tensor,
+    qd: torch.Tensor,
+    sd: torch.Tensor,
+    qu: torch.Tensor,
+    su: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """La lectura con VLLM_Q4_HC_A8=1: 1 a FILAS_SK81 filas por SK-81 (receta w8a8h16), el
+    resto por el camino bf16 de hoy. h [T, 2048] es el repeat de la primera lectura, adentro: ho
+    sale [T, 8192]."""
+    return lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps)
+
+
+@lectura_a8_op.register_fake
+def _lectura_a8_fake(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
+    T = h.shape[0]
+    return (h.new_empty((T, HC * HS)), h.new_empty((T, HS)),
+            h.new_empty((T, HC if wd.shape[0] >= 260 else 0)))
+
+
 def lectura(hc, hidden_states, prev_block_output, prev_injection):
     """mix / combine_and_mix de un GatedResidual convertido (hc.hc_int8)."""
     lin = (hc.input_mix_weight_down_block_inject if hc.use_combine
            else hc.input_mix_weight_down)
-    ho, entrada, zi = torch.ops.idiotsavant.q4_hc_lectura_i8(
+    op = (torch.ops.idiotsavant.q4_hc_lectura_a8 if _a8[0]
+          else torch.ops.idiotsavant.q4_hc_lectura_i8)
+    ho, entrada, zi = op(
         hidden_states, prev_block_output, prev_injection, hc.hc_norm.weight, lin.weight,
         hc.input_mix_weight_up.weight, hc.hc_i8_qd, hc.hc_i8_sd, hc.hc_i8_qu,
         hc.hc_i8_su, float(hc.config.rms_norm_eps))
-    if prev_block_output is None:
+    if prev_block_output is None and hidden_states.shape[1] == HC * HS:
         ho = hidden_states
     return ho, entrada, zi if hc.use_combine else None
 
@@ -430,6 +575,23 @@ def convertir_con_cache(wd: torch.Tensor, wu: torch.Tensor, carpeta=None):
     return {k: v.to(wd.device).contiguous() for k, v in d.items()}, origen
 
 
+def _rep_adentro(modelo: torch.nn.Module, log) -> None:
+    """Con VLLM_Q4_HC_A8=1: si la capa 0 lee el residuo con la HC int8 y sin PLE antes,
+    el modelo deja de hacer el repeat de los embeddings (hc_rep) y lo hace la lectura."""
+    for m in modelo.modules():
+        capas = getattr(m, "layers", None)
+        if capas is None or not hasattr(m, "embed_input_ids") or not hasattr(m, "start_layer"):
+            continue
+        c0 = capas[0] if m.start_layer == 0 and len(capas) else None
+        hc = getattr(c0, "attn_hyper_connection", None)
+        if hc is not None and getattr(hc, "hc_int8", False) and getattr(c0, "ple", 1) is None:
+            m.hc_rep = True
+            log.info("[HC a8] el repeat de los embeddings va dentro de la primera lectura")
+        else:
+            log.info("[HC a8] el repeat de los embeddings queda afuera (la capa 0 no lee "
+                     "por la HC int8 o tiene PLE)")
+
+
 def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
     """Con VLLM_Q4_HC_INT8=1, despues de cargar: cada GatedResidual que va por los
     kernels propios (hc_sk) suma sus pesos w8fh como buffers (hc_i8_qd, _sd, _qu, _su)
@@ -444,6 +606,9 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
         dbo = bool(getattr(get_current_vllm_config().parallel_config, "enable_dbo", False))
     except Exception:
         dbo = False
+    from vllm import envs
+
+    _a8[0] = bool(envs.VLLM_Q4_HC_A8)
     if dbo:
         _sin_sk55[0] = True
         log.warning("[HC int8] con DBO (dos microlotes en streams propios) la lectura de 1 "
@@ -474,8 +639,13 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
         from vllm.idiotsavant import hc_q4
 
         _sk55_placa(dev)
+        if _a8[0]:
+            _sk81_placa(dev)
         signos_placa(dev)
         hc_q4._cero(dev)
+    if _a8[0]:
+        _rep_adentro(modelo, log)
+        log.info("[HC a8] varias filas por SK-81 (1 a %d; mas por bf16)", FILAS_SK81)
     if n["cache"] + n["convertido"]:
         try:
             from vllm.distributed import get_tensor_model_parallel_rank
@@ -485,8 +655,10 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
             rango = 0
         k = (_sk55.get((dev.index, ()), (None,))[0]
              if dev.type == "cuda" and not _sin_sk55[0] else None)
+        uno = ("SK-81 (entrada int8, w8a8h16)" if _a8[0]
+               else "SK-55" if k is not None else "SK-53 + SK-54")
         log.info("[HC int8] rango %d: %d lecturas con pesos w8fh (%d de la cache %s, %d "
                  "convertidas); %.1f MiB mas por placa (los bf16 quedan para mas de 1 "
                  "fila); 1 fila por %s", rango, n["cache"] + n["convertido"], n["cache"],
                  ruta_cache() if carpeta is None else carpeta, n["convertido"],
-                 extra / 2**20, "SK-55" if k is not None else "SK-53 + SK-54")
+                 extra / 2**20, uno)

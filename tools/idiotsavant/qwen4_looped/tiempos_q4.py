@@ -12,6 +12,8 @@ Fuentes (``FUENTES``):
   a la L2 los pesos del kernel siguiente)
 - hc_i8: ``test_sk53.py::test_tiempos`` (lectura de la HC int8, SK-53 + SK-54, 1 a 4
   filas, en frio y en tibio, contra el camino de hoy y contra SK-52bf + SK-41bfm)
+- hc_a8: ``test_sk81.py::test_sk81_tiempos`` (lectura con entrada entera, SK-81, con
+  1, 2, 4, 8 y 16 filas contra SK-55 con 1 y el camino bf16 con mas, frio y tibio)
 - moe: ``test_moe_q4.py::test_lanzamientos_y_us`` (router y capa MoE, T = 1)
 - gemm: ``test_gemm_juntas_q4.py::test_tiempos_una_fila`` (GDN y QSA juntas, 1 fila)
 - sk43bf: ``test_sk43bf.py::test_tiempo_por_fase`` (M = 1, 9 y 36)
@@ -239,6 +241,10 @@ FUENTES = {
     # + SK-55 (1 fila): 11 caminos x (frio, tibio)
     "hc_i8": (_pytest("test_sk53.py::test_tiempos", "test_sk53.py::test_sk55_tiempos"),
               leer_hc_i8, 4 * 2 * 2 + 4 * 2 * 2 + 11 * 2, None, 300),
+    # SK-81 y su referencia (SK-55 con 1 fila, el camino bf16 con 2, 4, 8 y 16) x (frio,
+    # tibio)
+    "hc_a8": (_pytest("test_sk81.py::test_sk81_tiempos"), leer_hc_i8, 5 * 2 * 2, None,
+              300),
     "moe": (_pytest("test_moe_q4.py::test_lanzamientos_y_us"), leer_moe, 2, None,
             300),
     "gemm": (_pytest("test_gemm_juntas_q4.py::test_tiempos_una_fila"), leer_gemm, 2,

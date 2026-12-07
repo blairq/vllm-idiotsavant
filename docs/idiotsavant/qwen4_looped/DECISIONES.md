@@ -38,6 +38,8 @@ los safetensors; 12 caracteres). Si se rehace el checkpoint, se cambia acá y en
 La corrida de hoy (07-12, sin `--candidata`, mismas llaves; registro
 `datos/t/servidor_base+hc_sk+…+a8+q4-w4r368.log`) pasada por la receta: lm_head ok, HC
 AVISO (w8fh), checkpoint ok, KV ok, PLE AVISO (fp8), llaves ok.
+Desde la unión del 07-12 SK-81 está en el árbol, apagado: la HC sigue AVISO (w8fh)
+hasta que `--hc-a8` entre en la candidata (lo vigila `test_decisiones_q4`).
 
 ## Registro
 
@@ -164,7 +166,7 @@ sk61bf | principal | 1-8/- | si | si | si | si | no | no | no | en evaluacion: 0
 sk70 | principal | 1/? | si | ? | ? | si | no | no | no | en evaluacion (--gdn-sk70): no aplica con DFlash2 (solo 1 fila; extension pedida a su dueno), 07-12
 sk71 | principal | 1-8/? | si | si | si | si | no | no | no | en evaluacion (--gdn-sk71): bit a bit en la placa con rechazos y arbol, despacho unificado con SK-70 (8fe0b2c5a4; sk70 3/3, sk71 6/6, datos/t/kernels/sk71/2026-12-07b_test_sk7{0,1}.out); aislado gana (tibio us por capa T=1/2/4/8 7,24/9,78/14,28/23,68 contra hoy 10,99/25,06/30,76/41,76); la rotacion fundida (paso [5], VLLM_Q4_GDN_SK71_Q8): medida, pierde con varias filas, apagada (T=8 52,01 contra 21,72 + 4,68 de SK-42bf por separado), 07-12
 sk80 | claude/qwen4-hc-a8 | 1/- | si | si | si | si | no | no | no | reemplazado por SK-81, borrado 07-12 (T=1: 16,38/15,17 us frio/tibio contra SK-81 15,74/13,16; lo borra el dueño de hc-a8; fila 38), 07-12
-sk81 | claude/qwen4-hc-a8 | 1-16/- | si | si | si | si | no | no | no | correcto (51 bit a bit); un solo camino de 1 a 16 filas (sk81_a16 aparte + sk81_up_aq, e6f0fe2a58); aislado frio/tibio us T=1/2/4/8/16 16,06/12,88, 16,18/13,72, 16,29/13,79, 16,91/14,73, 20,01/18,17 contra bf16+cuBLAS frio 20,28/22,14/23,32/24,42 (T=2..16) y SK-55 14,15/12,50 (T=1); la persistente con barreras perdia (T=8 36,3 contra 23,1); unico kernel de la receta w8a8h16 (fila 38), 07-12
+sk81 | principal | 1-16/- | si | si | si | si | no | no | no | correcto (51 bit a bit); un solo camino de 1 a 16 filas (sk81_a16 aparte + sk81_up_aq, e6f0fe2a58); aislado frio/tibio us T=1/2/4/8/16 16,06/12,88, 16,18/13,72, 16,29/13,79, 16,91/14,73, 20,01/18,17 contra bf16+cuBLAS frio 20,28/22,14/23,32/24,42 (T=2..16) y SK-55 14,15/12,50 (T=1); la persistente con barreras perdia (T=8 36,3 contra 23,1); unico kernel de la receta w8a8h16 (fila 38); unido apagado (--hc-a8), 07-12
 marlin_s16 | principal | */? | si | si | ? | no | no | no | no | extension PN130: se creia aplicada y no corre en el Qwen4 (a8_q4.gemm_int8 llama a ops.marlin_gemm directo), 07-12
 marlin_q4 | principal | ?/? | si | ? | ? | no | no | no | no | extension Marlin propia, sin llamada en vllm/; propuesto archivar, 07-12
 ```
@@ -203,9 +205,6 @@ llave_sin_entrada VLLM_Q4_QSA_PREFILL_CORTE | 2026-12-07 | parametro de --qsa-pr
 llave_sin_entrada VLLM_Q4_VERIF_VOLCAR | 2026-12-07 | carpeta de volcado de verif_exacta_q4.py (la pone la herramienta), no una llave de servir: sale si pasa a la tabla de llaves
 llave_sin_entrada VLLM_Q4_GDN_SK71_Q8 | 2026-12-07 | rotacion fundida de SK-71 (paso [5]): medida, pierde con varias filas, apagada; sale si se archiva o si gana y pasa a la tabla de llaves
 llave_sin_entrada VLLM_Q4_LM_HEAD_INT8_DIR | 2026-12-07 | carpeta de la cabeza int8rg de --lm-head-int8 (por defecto <modelo>-cabeza), no una llave: sale si pasa a opcion de pruebas_q4
-sin_ptx_fp sk53 | 2026-12-07 | el contrato esta en claude/qwen4-hc-a8 (25a5f418b5): se cierra al unirla
-sin_ptx_fp sk54 | 2026-12-07 | el contrato esta en claude/qwen4-hc-a8 (25a5f418b5): se cierra al unirla
-sin_ptx_fp sk55 | 2026-12-07 | el contrato esta en claude/qwen4-hc-a8 (25a5f418b5): se cierra al unirla
 no_aplica_dflash sk55 | 2026-12-07 | SK-81 (claude/qwen4-hc-a8 5a688b340d): HC de 1 a 8 filas o mas
 ```
 

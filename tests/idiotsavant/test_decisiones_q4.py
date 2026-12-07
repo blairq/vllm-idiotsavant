@@ -159,6 +159,11 @@ def test_pendientes_de_la_receta_con_fecha_y_quien_los_cierra():
             assert not (archivo and ruta.exists()), (
                 f"{archivo} ya esta: {pieza}={servido} deja de ser AVISO (sacarlo de "
                 "receta_q4.PENDIENTES y actualizar DECISIONES.md)")
+    # La HC w8fh la cierra --hc-a8 en la candidata (SK-81 ya esta unida, apagada).
+    assert not ("hc_a8" in llaves_q4.CANDIDATA["llaves"]
+                and "w8fh" in receta_q4.PENDIENTES.get("hc", {})), (
+        "--hc-a8 entro en la candidata: hc=w8fh deja de ser AVISO (sacarlo de "
+        "receta_q4.PENDIENTES y actualizar DECISIONES.md)")
 
 
 def test_huella_cambia_con_la_cabecera(tmp_path):

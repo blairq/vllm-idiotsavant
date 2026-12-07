@@ -38,8 +38,10 @@ TP = 2
 # existe, test_decisiones_q4.py falla hasta que se saque de aca: desde ahi
 # lo servido viejo es MAL (y se actualiza DECISIONES.md en el mismo commit).
 PENDIENTES = {
-    "hc": {"w8fh": ("2026-12-07", "SK-81 con --hc-a8 (claude/qwen4-hc-a8)",
-                    "vllm/idiotsavant/kernels/cuda/sk81_hc_lectura_a8_filas.cu")},
+    # SK-81 ya esta en el arbol (unida 07-12, apagada): lo cierra --hc-a8 en la
+    # candidata, que no cambia en la union (test_decisiones_q4 lo vigila).
+    "hc": {"w8fh": ("2026-12-07", "--hc-a8 (SK-81, unida 07-12) en llaves_q4.CANDIDATA, "
+                    "despues de su medida", "")},
     "ple": {"fp8": ("2026-12-07",
                     "la tabla convertida a int4g32m (convertir_ple_q4.py, comando en "
                     "COMO_PROBAR) y SK-51 int4 de wt/qsa-prefill",
