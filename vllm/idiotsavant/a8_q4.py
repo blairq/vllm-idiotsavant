@@ -605,9 +605,16 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
         ids, pesos, orden, eids, npp = moe_q4.router_fork(xr, wr, bloque)
     from vllm.idiotsavant import volcado_capas_q4 as _volcado
 
-    if _volcado.ACTIVO:  # [Q4 volcado] dentro del op opaco del MoE
-        _volcado.registrar(_volcado.capa_moe(), "router_ids", ids)
-        _volcado.registrar(_volcado.capa_moe(), "router_pesos", pesos)
+    volcar = _volcado.ACTIVO and _volcado.vivo()  # [Q4 volcado] no en captura
+    vcapa = _volcado.capa_moe() if volcar else -1
+    if volcar:  # dentro del op opaco del MoE
+        _volcado.registrar(vcapa, "router_ids", ids)
+        _volcado.registrar(vcapa, "router_pesos", pesos)
+        _volcado.registrar(vcapa, "moe_q1", q1)
+        _volcado.registrar(vcapa, "moe_e1", e1)
+        # el orden por experto y el experto de cada bloque: una sola "fila"
+        _volcado.registrar(vcapa, "moe_orden", orden[: int(npp.item())].view(1, -1))
+        _volcado.registrar(vcapa, "moe_eids", eids.view(1, -1))
     m = marlin
     w1, w2 = m["w1"], m["w2"]
     N = marlin_moe_intermediate_size(w1, w2)
@@ -644,7 +651,12 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
         size_k=HS,
         **comun,
     )
+    if volcar:  # filas = token * 9 + slot: por token, los 9 slots juntos
+        _volcado.registrar(vcapa, "moe_c1", c1.view(T, -1))
     q2, e2 = silu_q8_cuda(c1, g2)
+    if volcar:
+        _volcado.registrar(vcapa, "moe_q2", q2.view(T, -1))
+        _volcado.registrar(vcapa, "moe_e2", e2.view(T, -1))
     c3 = torch.empty((T * SLOTS, HS), dtype=x.dtype, device=x.device)
     c3 = ops.moe_wna16_marlin_gemm(
         q2,
@@ -664,6 +676,8 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
         size_k=N,
         **comun,
     )
+    if volcar:
+        _volcado.registrar(vcapa, "moe_c3", c3.view(T, -1))
     if not sumar:
         return c3.view(T, SLOTS, HS)
     ops.moe_sum(c3.view(T, SLOTS, HS), y)

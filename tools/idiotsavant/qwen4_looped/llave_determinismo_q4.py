@@ -60,8 +60,9 @@ _VOLCADO = re.compile(r"Worker_TP(\d+).*?\[Q4 volcado\] por capa y etapa, cada "
                       r"prefill, en (\S+)")
 # el orden en que corren las etapas dentro de una capa (volcado_capas_q4.ETAPAS)
 ETAPAS = ("ple", "lect_att", "qsa_ids", "att_ent", "att", "lect_moe", "router_ids",
-          "router_pesos", "moe_pre", "moe", "salida_h", "salida_b")
-ENTERAS = ("qsa_ids", "router_ids")
+          "router_pesos", "moe_q1", "moe_e1", "moe_orden", "moe_eids", "moe_c1",
+          "moe_q2", "moe_e2", "moe_c3", "moe_pre", "moe", "salida_h", "salida_b")
+ENTERAS = ("qsa_ids", "router_ids", "moe_q1", "moe_orden", "moe_eids", "moe_q2")
 
 
 def revisar_texto_volcado(texto: str) -> tuple[bool, str]:
@@ -134,6 +135,37 @@ def describir(d: dict | None) -> str:
             f"ultimo token {ult}, nace en pos {pos}")
 
 
+def bloque_marlin(filas: int) -> int:
+    """moe_q4.bloque_marlin(filas, LB_INT8): 9 slots, 257 expertos, minimo 16."""
+    for b in (8, 16, 32, 48, 64):
+        if filas * 9 / 257 / b < 0.9:
+            break
+    return max(b, 16)
+
+
+def fila_moe(d: dict, capa: int, p: int) -> str:
+    """Los expertos y pesos del token ``p`` en la capa y donde caen sus 9 slots en el
+    orden por experto (bloque y lugar dentro del bloque), si el volcado los trae."""
+    import numpy as np
+
+    ids, pesos = d.get((capa, "router_ids"), {}), d.get((capa, "router_pesos"), {})
+    orden = d.get((capa, "moe_orden"), {})
+    if "todo" not in ids:
+        return f"  token {p} capa {capa}: sin router en el volcado"
+    e = ids["todo"][p].tolist()
+    w = [f"{x:.4g}" for x in pesos["todo"][p]] if "todo" in pesos else []
+    texto = f"  token {p} capa {capa}: expertos {e} pesos {w}"
+    if "fila" in orden:
+        o, bloque = orden["fila"], bloque_marlin(len(ids["suma"]))
+        lugares = []
+        for k in range(len(e)):
+            donde = np.flatnonzero(o == p * len(e) + k)
+            lugares.append("-" if not donde.size else
+                           f"{int(donde[0]) // bloque}:{int(donde[0]) % bloque}")
+        texto += f"; bloque {bloque}, bloque:lugar de cada slot {lugares}"
+    return texto
+
+
 def comparar_volcados(carpeta: pathlib.Path, t: int, panel, n: int = 3,
                       adjunto=None) -> list[str]:
     """Despues de la bateria: los ultimos ``n`` volcados de prefill con ``t`` filas
@@ -161,6 +193,10 @@ def comparar_volcados(carpeta: pathlib.Path, t: int, panel, n: int = 3,
             detalle.append(f"r{r} {i} vs 0 ({rutas[0].name} / {rutas[i].name}), "
                            f"{len(datos[0])} etapas, {len(difs)} distintas:")
             detalle += ["  " + describir(x) for x in difs[:40]]
+            if primera is not None and primera["pos"] is not None:
+                for nombre, dd in (("0", datos[0]), (str(i), d)):
+                    detalle.append(f"  pasada {nombre}:" + fila_moe(
+                        dd, primera["capa"], primera["pos"]))
             fila = (f"volcado      {'ok ' if primera is None else 'MAL'} r{r} {i}v0: "
                     + describir(primera))
             panel.anotar(fila)

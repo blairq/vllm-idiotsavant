@@ -49,7 +49,9 @@ import torch
 ACTIVO = bool(os.environ.get("VLLM_Q4_VOLCADO_CAPAS", ""))
 TOPE = 400
 ETAPAS = ("ple", "lect_att", "qsa_ids", "att_ent", "att", "lect_moe", "router_ids",
-          "router_pesos", "moe_pre", "moe", "salida_h", "salida_b")
+          "router_pesos", "moe_q1", "moe_e1", "moe_orden", "moe_eids", "moe_c1",
+          "moe_q2", "moe_e2", "moe_c3", "moe_pre", "moe", "salida_h", "salida_b")
+TODO_MAX = 65536  # una etapa con hasta tantos valores se guarda entera ("todo")
 _estado: dict = {"T": None, "n": 0, "destino": ""}
 _reg: dict[tuple[int, str], dict[str, np.ndarray]] = {}
 
@@ -92,22 +94,32 @@ def abrir(qsl: torch.Tensor | None, filas: int, destino: str | None = None) -> N
     _estado["T"] = t if t > 1 else None
 
 
+def vivo() -> bool:
+    """Si este paso se vuelca (para no sincronizar antes de ``registrar``)."""
+    return _estado["T"] is not None and not _capturando()
+
+
 def registrar(capa: int, etapa: str, x: torch.Tensor) -> None:
     t = _estado["T"]
     if t is None or _capturando() or x.shape[0] == 0:
         return
     t = min(t, x.shape[0])
     xs = x[:t].reshape(t, -1)
+    if xs.numel() <= TODO_MAX:
+        completo = xs.float() if xs.dtype.is_floating_point else xs.long()
+        todo = {"todo": completo.cpu().numpy()}
+    else:
+        todo = {}
     if xs.dtype.is_floating_point:
         f = xs.float()
         _reg[(capa, etapa)] = {"fila": f[t - 1].cpu().numpy(),
                                "suma": f.sum(1).cpu().numpy(),
-                               "norma": f.norm(dim=1).cpu().numpy()}
+                               "norma": f.norm(dim=1).cpu().numpy(), **todo}
     else:
         e = xs.long()
         _reg[(capa, etapa)] = {"fila": e[t - 1].cpu().numpy(),
                                "suma": e.sum(1).cpu().numpy(),
-                               "norma": (e * e).sum(1).cpu().numpy()}
+                               "norma": (e * e).sum(1).cpu().numpy(), **todo}
 
 
 def cerrar() -> pathlib.Path | None:

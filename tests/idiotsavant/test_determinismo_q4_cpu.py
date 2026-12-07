@@ -173,6 +173,31 @@ def test_comparar_dice_capa_etapa_y_posicion(vc, tmp_path):
     assert "capa 1 lect_att" in textos["volcado"]
 
 
+def test_detalle_con_expertos_y_lugar_en_el_bloque(vc, tmp_path):
+    """El adjunto dice los expertos del token donde nace y en que bloque y lugar del
+    orden por experto cae cada slot."""
+    t = 6
+    ids = torch.tensor([[k % 4, 256] for k in range(t)])        # 2 slots
+    orden = torch.tensor([0, 4, 8, 99, 2, 6, 10, 99, 1, 3, 5, 7, 9, 11, 99, 99])
+    for tocar in (None, 0.5):
+        vc.abrir(torch.tensor([0, t]), t)
+        vc.registrar(0, "router_ids", ids)
+        vc.registrar(0, "router_pesos", torch.full((t, 2), 0.25))
+        vc.registrar(0, "moe_orden", orden.view(1, -1))
+        x = torch.zeros(t, 4)
+        if tocar:
+            x[4, 0] = tocar
+        vc.registrar(0, "moe_c3", x)
+        vc.cerrar()
+    textos = {}
+    ld.comparar_volcados(tmp_path, t, PanelFalso(), n=2,
+                         adjunto=lambda s, x: textos.setdefault(s, x) and None)
+    assert "capa 0 moe_c3: ultimo token igual, nace en pos 4/6" in textos["volcado"]
+    # bloque_marlin(6) = 16: el slot 0 del token 4 (fila 8) esta en el lugar 2
+    assert ("token 4 capa 0: expertos [0, 256] pesos ['0.25', '0.25']; bloque 16, "
+            "bloque:lugar de cada slot ['0:2', '0:12']") in textos["volcado"]
+
+
 def test_comparar_dice_si_son_ids(vc, tmp_path):
     _paso(vc, 5, 0)
     _paso(vc, 5, 0, tocar=(0, "router_ids", 4))
