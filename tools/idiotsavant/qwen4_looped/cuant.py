@@ -631,10 +631,24 @@ def guardar(tensores: dict, ruta: str) -> None:
 
 
 def cargar(ruta: str, dev="cpu") -> dict:
-    """Lee todos los tensores de un safetensors."""
-    from safetensors.torch import load_file
+    """Lee todos los tensores de un safetensors y saca el archivo de la cache de
+    paginas (ya esta copiado: en un scope con MemoryMax la cache cuenta)."""
+    from safetensors.torch import load
 
-    return load_file(ruta, device=str(dev))
+    # load_file deja los tensores sobre el mmap del archivo (paginas mapeadas, que no
+    # salen de la cache): se leen los bytes y se copian.
+    with open(ruta, "rb") as f:
+        t = load(f.read())
+    if str(dev) != "cpu":
+        t = {k: v.to(dev) for k, v in t.items()}
+    if hasattr(os, "posix_fadvise"):
+        fd = os.open(ruta, os.O_RDONLY)
+        try:
+            os.fdatasync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    return t
 
 
 # ------------------------------------------------------------------------ metricas

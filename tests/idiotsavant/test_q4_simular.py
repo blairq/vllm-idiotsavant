@@ -697,3 +697,14 @@ def test_soltar_leidos_saca_shards_y_tabla_de_la_cache():
     assert str(ruta) in referencia._LEIDOS and _paginas_en_cache(ruta) > 0
     referencia.soltar_leidos()
     assert _paginas_en_cache(ruta) == 0 and not referencia._LEIDOS
+
+
+def test_cargar_saca_el_checkpoint_de_la_cache(tmp_path):
+    """cuant.cargar (las capas de --pesos-de) deja los tensores en memoria y el
+    archivo fuera de la cache de paginas."""
+    ruta = tmp_path / "capa.safetensors"
+    cuant.guardar({"w": torch.ones(256, 1024)}, str(ruta))
+    np.fromfile(ruta, np.uint8).sum()
+    assert _paginas_en_cache(ruta) > 0
+    t = cuant.cargar(str(ruta))
+    assert _paginas_en_cache(ruta) == 0 and float(t["w"].sum()) == 256 * 1024
