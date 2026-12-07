@@ -322,6 +322,61 @@ int8 por token: un GEMM W8A8 por canal, 0,237 GiB por placa). `int4rg` queda com
 opción de velocidad con costo conocido (+0,003 a +0,006 de KL de respuesta, 0,122 GiB).
 El camino servido de `int8rg` lo implementa otro worktree.
 
+### Tabla PLE: pareado de las variantes (2026-12-07, simulación en CPU)
+
+`simular_w4a8.py --ple-variantes` sobre `hc_r368_a8kv8` (calib.eval, 16 ventanas de
+4.096; 1:54:37, 19 variantes, ninguna fila MAL), pareado con `analizar_hc_kl.py` contra
+el brazo base (tabla FP8 servida). KL extra (variante − base): en respuesta (máscara
+`calib.eval_resp.npy`, 23.092 posiciones) y en todo el texto (65.520 posiciones; entre
+paréntesis sin el 2,5 % de posiciones de más KL), error estándar entre ventanas y
+ventanas en que la variante da menos.
+
+| variante | respuesta | ventanas | todo el texto | (sin 2,5 %) | ventanas |
+| --- | --- | --- | --- | --- | --- |
+| ruido2 (vara: FP8 + otro ruido del tamaño del de FP8) | −0,00040 ± 0,00092 | 9/16 | +0,00096 ± 0,00484 | (−0,00092 ± 0,00177) | 8/16 |
+| int8f | −0,00059 ± 0,00114 | 10/16 | −0,00309 ± 0,00396 | (−0,00132 ± 0,00240) | 9/16 |
+| int8fr | −0,00186 ± 0,00132 | 11/16 | −0,00053 ± 0,00296 | (+0,00177 ± 0,00184) | 9/16 |
+| int8fn | −0,00089 ± 0,00121 | 11/16 | −0,00767 ± 0,00306 | (−0,00303 ± 0,00214) | 12/16 |
+| int8fh | −0,00162 ± 0,00094 | 12/16 | −0,00306 ± 0,00463 | (−0,00266 ± 0,00299) | 11/16 |
+| bf16c15 | −0,00148 ± 0,00065 | 9/16 | −0,00153 ± 0,00483 | (+0,00101 ± 0,00225) | 7/16 |
+| int8c15o | −0,00037 ± 0,00123 | 7/16 | −0,00113 ± 0,00393 | (−0,00171 ± 0,00236) | 9/16 |
+| int4fr | −0,00011 ± 0,00146 | 8/16 | +0,00675 ± 0,00452 | (+0,00425 ± 0,00217) | 5/16 |
+| int4g32 | +0,00022 ± 0,00069 | 6/16 | +0,00338 ± 0,00451 | (+0,00277 ± 0,00235) | 7/16 |
+| int4g32n | −0,00003 ± 0,00112 | 8/16 | +0,00739 ± 0,00421 | (+0,00490 ± 0,00175) | 3/16 |
+| int4fn | +0,00002 ± 0,00142 | 6/16 | +0,01026 ± 0,00515 | (+0,00431 ± 0,00171) | 6/16 |
+| int4frn | +0,00039 ± 0,00159 | 8/16 | +0,01301 ± 0,00571 | (+0,00616 ± 0,00321) | 3/16 |
+| int4c2 | −0,00058 ± 0,00118 | 8/16 | −0,00018 ± 0,00574 | (+0,00063 ± 0,00279) | 8/16 |
+| int4c3 | +0,00031 ± 0,00119 | 8/16 | −0,00035 ± 0,00328 | (+0,00118 ± 0,00258) | 8/16 |
+| int4mA | −0,00057 ± 0,00097 | 10/16 | +0,00350 ± 0,00525 | (+0,00418 ± 0,00231) | 7/16 |
+| int4mB | −0,00096 ± 0,00100 | 9/16 | +0,00435 ± 0,00500 | (+0,00036 ± 0,00363) | 6/16 |
+| pq2 | +0,00712 ± 0,00267 | 3/16 | +0,05898 ± 0,00937 | (+0,03567 ± 0,00532) | 0/16 |
+| pq1 | +0,02122 ± 0,00361 | 0/16 | +0,16649 ± 0,02453 | (+0,09876 ± 0,01142) | 0/16 |
+| cero | +0,64677 ± 0,05194 | 0/16 | +3,90078 ± 0,52537 | (+3,41818 ± 0,45878) | 0/16 |
+
+Base: KL de respuesta 0,03006 ± 0,00458. Pareados directos: `bf16c15` → `int8c15o`
++0,00111 ± 0,00091 (5/16) en respuesta, +0,00040 ± 0,00488 en todo el texto; `int8f` →
+`int8fh` −0,00102 ± 0,00075 (10/16); `int8f` → `int8fn` −0,00030 ± 0,00075 (9/16).
+`|salida de la PLE| / |h|` = 0,268 en todas (0,267 pq2, 0,265 pq1, 0 cero);
+`bf16c15` e `int8c15o`: 65.535 búsquedas de la cabeza 15 desde la original y 1 en FP8.
+
+Lectura:
+
+1. **Ruido.** Con la vara `ruido2` (±0,0009 en respuesta) ninguna variante int8 ni
+   int4 se separa de la base en respuesta: todas entre −0,0019 y +0,0004, a menos de 2
+   errores. La tabla importa entera (sin ella +0,65) y casi nada su precisión.
+2. **int4.** En respuesta, defendible (no se mide costo). En todo el texto recortado,
+   las cuatro de toda la tabla (`int4fr`, `g32n`, `fn`, `frn`) suben +0,004 a +0,006
+   con 2 a 3 errores y 3–6/16 ventanas, y las int8 no: es un costo chico pero del mismo
+   signo en todas. Por mitades (`c2`, `c3`, `mA`, `mB`) no se separa del ruido. Con la
+   decisión del dueño (int8 mínimo) no se usa; si alguna vez hace falta memoria, int4
+   en las cabezas de 2-gramas (`int4c2`) es la candidata.
+3. **Original.** `bf16c15` contra `int8c15o` (la misma cabeza exacta o en int8 desde la
+   original): +0,0011 ± 0,0009 en respuesta y nada en todo el texto; y `int8c15o` no se
+   separa de `int8f`. No justifica bajar los 38,4 GB.
+4. **Formato.** `int8f`: int8 por fila con una escala por fila, RTN desde la FP8, sin
+   rotar ni GPTQ. `int8fh` y `int8fn` no le ganan más allá del ruido; `int8fn` es el
+   mismo formato con otra escala (gratis al convertir) por si se quiere.
+
 ## Qué hacer ahora
 
 Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.
