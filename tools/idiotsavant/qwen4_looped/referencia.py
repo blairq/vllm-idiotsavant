@@ -780,7 +780,11 @@ def argumentos(descripcion: str) -> argparse.ArgumentParser:
     ap.add_argument("--dispositivo", default="cuda", help="cpu solo para pruebas")
     ap.add_argument("--micro", type=int, default=1, help="ventanas por micro-lote")
     ap.add_argument("--muestras", type=int, default=0, help="solo las primeras N")
-    ap.add_argument("--largo", type=int, default=0, help="recortar cada ventana")
+    ap.add_argument("--largo", type=int, default=0,
+                    help="recortar cada ventana: sus ultimos N tokens")
+    ap.add_argument("--largo-inicio", type=int, default=0,
+                    help="recortar cada ventana: sus primeros N tokens (las "
+                    "posiciones de --ref quedan alineadas)")
     return ap
 
 
@@ -792,8 +796,14 @@ def ventanas(a) -> tuple[np.ndarray, np.ndarray | None]:
     if a.muestras:
         ids = ids[: a.muestras]
         resp = None if resp is None else resp[: a.muestras]
+    inicio = getattr(a, "largo_inicio", 0)
+    if a.largo and inicio:
+        raise SystemExit("--largo y --largo-inicio no van juntos")
     if a.largo:
         ids = ids[:, -a.largo :]
+    if inicio:
+        ids = ids[:, :inicio]
+        resp = None
     return ids.astype(np.int64), resp
 
 

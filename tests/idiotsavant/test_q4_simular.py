@@ -571,3 +571,18 @@ def test_rotar_capas(chico):
     assert "rotar_capas" not in sim.clave_receta(sim.Receta(n0=64.0))
     with pytest.raises(ValueError):
         sim.Receta(pesos="fp", rotar=(), rotar_capas="3:4")
+
+
+def test_largo_inicio_toma_los_primeros_tokens():
+    """--largo recorta al final de la ventana, --largo-inicio al principio (las
+    posiciones quedan alineadas con un --ref de la ventana entera); no van juntos."""
+    todo = np.load(VENTANAS)
+    a = types.SimpleNamespace(ventanas=str(VENTANAS), muestras=2, largo=0,
+                              largo_inicio=16)
+    ids, _ = referencia.ventanas(a)
+    np.testing.assert_array_equal(ids, todo[:2, :16])
+    a.largo_inicio, a.largo = 0, 16
+    np.testing.assert_array_equal(referencia.ventanas(a)[0], todo[:2, -16:])
+    a.largo_inicio = 16
+    with pytest.raises(SystemExit):
+        referencia.ventanas(a)
