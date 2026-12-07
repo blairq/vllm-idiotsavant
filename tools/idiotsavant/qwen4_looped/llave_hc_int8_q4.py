@@ -17,7 +17,7 @@ TP = 2
 LECTURAS = 81
 _CARGA = re.compile(
     r"\[HC int8\] rango (\d+): (\d+) lecturas con pesos w8fh \((\d+) de la cache .*?, "
-    r"(\d+) convertidas\); ([\d.]+) MiB mas por placa .*?; 1 fila por (SK-55|SK-80|SK-81|SK-53 \+ SK-54)"
+    r"(\d+) convertidas\); ([\d.]+) MiB mas por placa .*?; 1 fila por (SK-55|SK-81|SK-53 \+ SK-54)"
 )
 
 
@@ -51,23 +51,18 @@ def revisar_hc_int8(log: pathlib.Path, panel, modo: str) -> None:
 
 def revisar_texto_a8(texto: str) -> tuple[bool, str]:
     """Fila ``llave HC a8``: en los dos rangos, la lectura de 1 fila por SK-81 (entrada
-    int8, receta w8a8h16, sin barreras) y dicho por donde van varias filas (SK-81 o bf16).
-    Con ``_sk81_sirve`` apagado va SK-80, que si tiene barrera: su aviso de que no entra o
-    de tope da MAL igual."""
+    int8, receta w8a8h16, sin barreras) y la linea de cuantas filas van por SK-81 (1 a 8;
+    mas por bf16)."""
     rangos = {int(m.group(1)): m.group(6) for m in _CARGA.finditer(texto)}
-    no_entra = "SK-80 no entra en la placa" in texto
-    tope = "la barrera de SK-80 llego al tope" in texto
     rep = "el repeat de los embeddings va dentro" in texto
-    m = re.search(r"\[HC a8\] varias filas por (SK-81|bf16)", texto)
-    ok = (sorted(rangos) == list(range(TP)) and not no_entra and not tope and m is not None
+    m = re.search(r"\[HC a8\] varias filas por (SK-81)", texto)
+    ok = (sorted(rangos) == list(range(TP)) and m is not None
           and all(k == "SK-81" for k in rangos.values()))
     partes = [f"r{r} {k}" for r, k in sorted(rangos.items())]
     fila = (f"llave HC a8   {'ok ' if ok else 'MAL'} VLLM_Q4_HC_A8=1 (w8a8h16): "
             + ("; ".join(partes) if partes else "sin linea de carga")
             + ("; repeat adentro" if rep else "; repeat afuera")
-            + (f"; varias filas por {m.group(1)}" if m else "; varias filas ?")
-            + ("; SK-80 NO ENTRA" if no_entra else "")
-            + ("; BARRERA AL TOPE" if tope else ""))
+            + ("; 1 a 8 filas por SK-81" if m else "; varias filas ?"))
     return ok, fila
 
 

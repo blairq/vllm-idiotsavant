@@ -1,8 +1,8 @@
-// SK-81: la lectura de la HC de Qwen4 con ENTRADA ENTERA (receta w8a8h16, la de SK-80) para 1 a 16
+// SK-81: la lectura de la HC de Qwen4 con ENTRADA ENTERA (receta w8a8h16) para 1 a 16
 // filas de token (la verificacion de DFlash2) en TRES lanzamientos comunes, sin barreras de grilla,
-// sin persistencia y sin cuBLAS. Especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk80_emu.py
-// (sk80 con T filas).
-//   sk81_norma (4 T bloques), (t, s) = (b / 4, b % 4): la norma de SK-55/SK-80 (ho, xn bit a bit) y
+// sin persistencia y sin cuBLAS. Especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk81_emu.py
+// (sk81 con T filas).
+//   sk81_norma (4 T bloques), (t, s) = (b / 4, b % 4): la norma de SK-55 (ho, xn bit a bit) y
 //       xn_s -> int8 con la cuenta entera de SK-42bf; escribe xq [T][8192] y ex [T][4].
 //   sk81_down (68 bloques, tarea (s, par de columnas de 8), 69.632 B de shared dinamica): los
 //       pesos de down y xq a shared por cp.async, todo pedido antes de esperar; down con mma.sync m16n8k32 s8 x s8 -> s32 (M = filas de token, N = 8
@@ -163,7 +163,7 @@ struct CUp {
     float cs[16][4][16];  // sigmoides: [fila][stream][canal]
 };
 
-// A1 de la fila t, stream s (la norma y el int8 de SK-80).
+// A1 de la fila t, stream s (la norma de SK-55 y el int8 de SK-42bf).
 __device__ __forceinline__ void norma_q8(const Arg& A, unsigned t, unsigned s, CNorma& S)
 {
     const __nv_bfloat16* __restrict__ h = A.h;
@@ -222,7 +222,7 @@ __device__ __forceinline__ void norma_q8(const Arg& A, unsigned t, unsigned s, C
     }
     *reinterpret_cast<uint4*>(xn + fila) = ux;
 
-    // xn_s -> int8: SK-42bf (la misma cuenta que SK-80)
+    // xn_s -> int8: SK-42bf
     const unsigned short* bx = reinterpret_cast<const unsigned short*>(&ux);
     unsigned mg[8], ee[8], em = 1;
 #pragma unroll
@@ -318,7 +318,7 @@ __device__ __forceinline__ void norma_q8(const Arg& A, unsigned t, unsigned s, C
     }
 }
 
-// z, silu y a -> int16 (la cuenta de SK-80) de la fila t, en UN warp: el hilo lane tiene los canales
+// z, silu y a -> int16 (la receta w8a8h16) de la fila t, en UN warp: el hilo lane tiene los canales
 // c = 32 j + lane (j = 0..7). La Hadamard 256 (Sylvester) va por shuffles en los bits 0-4 y en
 // registros en los bits 5-7; todo entero, exacto en cualquier orden. Escribe aq de la fila y ea en
 // shared; con zi_aqui, zi de inject en la global.
@@ -545,7 +545,7 @@ sk81_up_aq(Arg A)
 }
 
 // sk81_a16 (T bloques, uno por fila t; con mas de FILAS_PRO filas): z, silu y a -> int16 de la
-// fila con 256 hilos (la cuenta de SK-80, la misma que a16_warp); aq, ea y zi a la global, una vez.
+// fila con 256 hilos (la misma cuenta que a16_warp); aq, ea y zi a la global, una vez.
 struct CA16 {
     unsigned sem[8];
     int buf[256];

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``tools/idiotsavant/qwen4_looped/sk80_emu.py`` (la lectura de la HC con entrada entera,
-SK-80) en CPU, sin la placa.
+"""``tools/idiotsavant/qwen4_looped/sk81_emu.py`` (la lectura de la HC con entrada entera,
+SK-81, de T filas) en CPU, sin la placa.
 
 Garantiza:
 
@@ -16,7 +16,7 @@ Garantiza:
   las dos es chica contra ese error. Imprime los numeros.
 
     .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider \\
-        tests/idiotsavant/test_sk80_cpu.py
+        tests/idiotsavant/test_sk81_cpu.py
 """
 
 import pathlib
@@ -31,7 +31,7 @@ RAIZ = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
 
 import sk42bf_emu as e42  # noqa: E402
-import sk80_emu as emu  # noqa: E402
+import sk81_emu as emu  # noqa: E402
 from sk41bf_emu import a_bf16, a_f32  # noqa: E402
 
 from vllm.idiotsavant import hc_int8_q4 as h8  # noqa: E402
@@ -127,8 +127,8 @@ def test_contra_la_receta_del_estudio(R):
 
     e_k, e_rec, e_w8 = rel(k, ref), rel(rec, ref), rel(w8fh, ref)
     d = rel(k, rec)
-    print(f"\nR={R}: entrada contra fp32: SK-80 {e_k:.3e}, w8a8h16 del estudio "
-          f"{e_rec:.3e}, w8fh {e_w8:.3e}; SK-80 contra w8a8h16 {d:.3e}")
+    print(f"\nR={R}: entrada contra fp32: SK-81 {e_k:.3e}, w8a8h16 del estudio "
+          f"{e_rec:.3e}, w8fh {e_w8:.3e}; SK-81 contra w8a8h16 {d:.3e}")
     assert e_k < 1.25 * e_rec and d < 0.6 * e_rec
     if R > RANGO:
         zi_rec = lec.cuenta(ht, "w8a8h16")[1][:, RANGO:R]
@@ -137,7 +137,7 @@ def test_contra_la_receta_del_estudio(R):
 
 
 def test_varias_filas_es_fila_por_fila():
-    """La especificacion de SK-81 (sk80_emu con T filas) es la de SK-80 fila por fila:
+    """La especificacion de SK-81 (sk81_emu con T filas) es la de una fila, fila por fila:
     con pendiente y con rep, las T filas juntas dan bit a bit lo mismo que de a una."""
     T = 5
     h, w, wd, wu = _datos(T, 260, 9)
@@ -155,16 +155,16 @@ def test_varias_filas_es_fila_por_fila():
 
 
 NVCC = pathlib.Path("/usr/local/cuda/bin/nvcc")
-CONTRATO = ("sk80_hc_lectura_a8", "sk55_hc_lectura_i8", "sk53_hc_norma_down_i8",
-            "sk54_hc_compuerta_i8")
+CONTRATO = ("sk55_hc_lectura_i8", "sk53_hc_norma_down_i8", "sk54_hc_compuerta_i8")
 CONTRATO81 = ("sk81_norma", "sk81_down", "sk81_up", "sk81_a16", "sk81_up_aq", "sk81_piso")
 
 
 @pytest.mark.skipif(not NVCC.exists(), reason="necesita nvcc (no la placa)")
 def test_contrato_de_punto_flotante():
-    """SK-80, SK-81 y SK-53/54/55 (contrato declarado despues, sin tocar su codigo) cumplen su
-    PTX-FP y SASS-FP, sin division ni f64; SK-80 sin conversiones en las GEMV: menos de
-    un tercio de la aritmetica y las conversiones de SK-55."""
+    """SK-81 y SK-53/54/55 (contrato declarado despues, sin tocar su codigo) cumplen su
+    PTX-FP y SASS-FP, sin division ni f64; SK-81 sin conversiones en las GEMV: lo que
+    corre por fila (norma, a16 y up_aq) tiene menos de un tercio de la aritmetica y las
+    conversiones de SK-55."""
     import os
     import subprocess
 
@@ -182,6 +182,7 @@ def test_contrato_de_punto_flotante():
     for nombre in CONTRATO + CONTRATO81:
         assert "ptx ok, sass ok" in " ".join(filas[nombre]), filas[nombre]
         assert filas[nombre][6:8] == ["0", "0"], filas[nombre]
-    a80, c80 = int(filas[CONTRATO[0]][1]), int(filas[CONTRATO[0]][2])
-    a55, c55 = int(filas[CONTRATO[1]][1]), int(filas[CONTRATO[1]][2])
-    assert 3 * a80 < a55 and 3 * c80 < c55
+    a81 = sum(int(filas[x][1]) for x in ("sk81_norma", "sk81_a16", "sk81_up_aq"))
+    c81 = sum(int(filas[x][2]) for x in ("sk81_norma", "sk81_a16", "sk81_up_aq"))
+    a55, c55 = int(filas["sk55_hc_lectura_i8"][1]), int(filas["sk55_hc_lectura_i8"][2])
+    assert 3 * a81 < a55 and 3 * c81 < c55

@@ -1,6 +1,7 @@
-"""Emulacion (numpy) de SK-80: la lectura de la HC con entrada entera (receta w8a8h16
-del estudio HC int8). Es la especificacion del kernel
-(vllm/idiotsavant/kernels/cuda/sk80_hc_lectura_a8.cu): las partes enteras son exactas y
+"""Emulacion (numpy) de SK-81: la lectura de la HC con entrada entera (receta w8a8h16
+del estudio HC int8) de T filas, cada fila por separado. Es la especificacion del kernel
+(vllm/idiotsavant/kernels/cuda/sk81_hc_lectura_a8_filas.cu; antes, hasta el 2026-12-07,
+tambien de SK-80, la version de 1 fila ya borrada): las partes enteras son exactas y
 las flotantes son operaciones IEEE fp32 al par en el orden del kernel, asi que se
 compara bit a bit.
 
@@ -86,7 +87,7 @@ def a_int16(a, sg_u):
     return q, ea
 
 
-def sk80(h, y, iny, w, qd, sd, qu, su, sg_d, sg_u, eps, C, rep=False):
+def sk81(h, y, iny, w, qd, sd, qu, su, sg_d, sg_u, eps, C, rep=False):
     """h [T, 8192] (o [T, 2048] con rep), y [T, 2048], iny [T, 4], w [8192] bits bf16;
     qd int8 [>= C, 8192], sd fp32, qu int8 [8192, 256], su fp32 [8192], sg_d int8
     [8192], sg_u int8 [256]. Devuelve (ho, xn, entrada, z) en bits bf16 y lo intermedio
@@ -117,9 +118,9 @@ def lectura(h, y, iny, w, pesos, eps, rep=False):
     """(ho, xn, entrada, z) con pesos = hc_int8_q4.convertir(...) en numpy mas sg_d y
     sg_u, como sk53_emu.lectura."""
     C = 260 if pesos["qd"].shape[0] >= 260 else RANGO
-    ho, xn, ent, z, _ = sk80(h, y, iny, w, pesos["qd"], pesos["sd"], pesos["qu"],
+    ho, xn, ent, z, _ = sk81(h, y, iny, w, pesos["qd"], pesos["sd"], pesos["qu"],
                              pesos["su"], pesos["sg_d"], pesos["sg_u"], eps, C, rep)
     return ho, xn, ent, z
 
 
-__all__ = ["a_int16", "lectura", "sk80", "xq_por_stream", "z_de"]
+__all__ = ["a_int16", "lectura", "sk81", "xq_por_stream", "z_de"]

@@ -1438,12 +1438,12 @@ def revisar_lm_head(log: pathlib.Path, panel: Panel, bf16: bool) -> bool:
 
 def revisar_barreras(log: pathlib.Path, panel) -> bool:
     """Fila ``barreras``, en toda corrida con servidor propio, despues de medir: MAL si
-    algun kernel de grilla persistente (SK-55, SK-80) llego al tope de su barrera (sigue
-    por su camino sin barrera: misma cuenta, mas lento; la medida de velocidad no vale).
-    SK-80 lo avisa tambien desde los grafos (palabra fijada del host)."""
+    algun kernel de grilla persistente (hoy SK-55, la lectura w8fh de 1 fila) llego al
+    tope de su barrera (sigue por su camino sin barrera: misma cuenta, mas lento; la medida
+    de velocidad no vale). SK-81 (--hc-a8) no tiene barreras."""
     import re
 
-    vistos = sorted(set(re.findall(r"la barrera de (SK-[\d/]+) llego al tope en la placa (\S+)",
+    vistos = sorted(set(re.findall(r"la barrera de (SK-\d+) llego al tope en la placa (\S+)",
                                    log.read_text(errors="replace"))))
     ok = not vistos
     panel.anotar(f"barreras     {'ok ' if ok else 'MAL'} "

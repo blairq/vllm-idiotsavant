@@ -12,8 +12,8 @@ Que garantiza
   de entrada; el inject es None sin combine. Con 3 filas va por el camino bf16 (aca
   referencias en torch de SK-40bbf y SK-41bfm) sin tocar SK-55. La entrada int8 de 1
   fila queda cerca de la bf16 de la misma fila (error de w8fh, no de cableado).
-* Con VLLM_Q4_HC_A8=1 la lectura de 1 fila va por SK-80 (aca ``sk80_emu``) y no por
-  SK-55; sin la llave nada cambia.
+* Con VLLM_Q4_HC_A8=1 la lectura de 1 a 8 filas va por SK-81 (aca ``sk81_emu``) y no
+  por SK-55 ni cuBLAS; 9 o mas por el camino bf16; sin la llave nada cambia.
 * Las ranuras de SK-55: un contador por stream, el mismo para el mismo stream, la
   siguiente libre para uno nuevo (tambien capturando), None al agotarse.
 * El modelo chico (``datos/q4_chico``, HC de 128): con la llave, al_cargar corre al
@@ -214,8 +214,8 @@ def test_lectura_cableada(cableado, tmp_path, use_combine):
 
 
 def _emu_a8(cuenta):
-    """SK-80/SK-81 por sk80_emu (T filas, con rep), contando llamadas."""
-    import sk80_emu
+    """SK-81 por sk81_emu (T filas, con rep), contando llamadas."""
+    import sk81_emu
 
     def f(h, y, iny, w, qd, sd, qu, su, eps, rep=False, **_):
         cuenta[0] += 1
@@ -224,28 +224,23 @@ def _emu_a8(cuenta):
               "sg_d": h8.signos(HC * HS).numpy(), "sg_u": h8.signos(RANGO).numpy()}
         cy = np.zeros((T, HS), np.uint16) if y is None else _bits(y)
         ci = np.zeros((T, HC), np.uint16) if iny is None else _bits(iny)
-        ho, xn, ent, z = sk80_emu.lectura(_bits(h), cy, ci, _bits(w), pe, eps, rep=rep)
+        ho, xn, ent, z = sk81_emu.lectura(_bits(h), cy, ci, _bits(w), pe, eps, rep=rep)
         zi = _bf(z[:, RANGO : RANGO + HC]) if qd.shape[0] > RANGO else None
         return _bf(ho), _bf(xn), _bf(ent), zi
 
     return f
 
 
-@pytest.mark.parametrize("a8,sirve", [(False, False), (True, False), (True, True)])
-def test_hc_a8_elige_sk80(cableado, monkeypatch, tmp_path, a8, sirve):
-    """Con VLLM_Q4_HC_A8=1 la lectura de 1 a 8 filas va por SK-81 (aca sk80_emu, bit a
-    bit); con _sk81_sirve apagado, 1 fila por SK-80 y 2 a 8 por el camino bf16; 9 filas por
-    el camino bf16. Sin la llave, 1 fila por SK-55 y mas por el camino bf16, como siempre."""
-    import sk80_emu
+@pytest.mark.parametrize("a8", [False, True])
+def test_hc_a8_elige_sk81(cableado, monkeypatch, tmp_path, a8):
+    """Con VLLM_Q4_HC_A8=1 la lectura de 1 a 8 filas va por SK-81 (aca sk81_emu, bit a
+    bit), sin SK-55 ni cuBLAS; 9 filas por el camino bf16. Sin la llave, 1 fila por SK-55
+    y mas por el camino bf16, como siempre."""
+    import sk81_emu
 
     monkeypatch.setattr(h8, "_a8", [False])
-    monkeypatch.setattr(h8, "_sk81_sirve", [sirve])
     monkeypatch.setenv("VLLM_Q4_HC_A8", "1" if a8 else "0")
-    n80 = [0]
-
-    sk80, sk81 = _emu_a8(n80), _emu_a8(n81 := [0])
-    monkeypatch.setattr(h8, "lectura_cuda80", sk80)
-    monkeypatch.setattr(h8, "lectura_cuda81", sk81)
+    monkeypatch.setattr(h8, "lectura_cuda81", _emu_a8(n81 := [0]))
     m = _gated(True)
     caja = torch.nn.Module()
     caja.hc = m
@@ -257,19 +252,16 @@ def test_hc_a8_elige_sk80(cableado, monkeypatch, tmp_path, a8, sirve):
     iny = (torch.randn((1, HC), generator=g) * 3).bfloat16()
     with torch.no_grad():
         ho, ent, zi = m.combine_and_mix(h, y, iny)
-        por81 = int(a8 and sirve)
-        assert (n80[0] + n81[0], n81[0], cableado["sk55"]) == (
-            (1, por81, 0) if a8 else (0, 0, 1))
+        assert (n81[0], cableado["sk55"]) == ((1, 0) if a8 else (0, 1))
         m.combine_and_mix(*(a.expand(3, -1).contiguous() for a in (h, y, iny)))
-        assert n80[0] == int(a8 and not sirve) and n81[0] == 2 * por81
-        assert cableado["bf16"] == 1 - por81
+        assert n81[0] == 2 * int(a8) and cableado["bf16"] == int(not a8)
         m.combine_and_mix(*(a.expand(9, -1).contiguous() for a in (h, y, iny)))
-        assert n81[0] == 2 * por81 and cableado["bf16"] == 2 - por81
+        assert n81[0] == 2 * int(a8) and cableado["bf16"] == 1 + int(not a8)
     if a8:
         pe = {k: getattr(m, f"hc_i8_{k}").numpy() for k in ("qd", "sd", "qu", "su")}
         pe["sg_d"] = h8.signos(HC * HS).numpy()
         pe["sg_u"] = h8.signos(RANGO).numpy()
-        _, _, ent_r, _ = sk80_emu.lectura(_bits(h), _bits(y), _bits(iny),
+        _, _, ent_r, _ = sk81_emu.lectura(_bits(h), _bits(y), _bits(iny),
                                           _bits(m.hc_norm.weight), pe, EPS)
         assert np.array_equal(_bits(ent), ent_r)
 
@@ -312,27 +304,11 @@ def test_ranuras_por_stream():
     assert h8._ranuras[clave] == {0xA: 0, 0xB: 1, 0xC: 2}
 
 
-def test_sk80_no_cae_a_otra_receta(monkeypatch, caplog):
-    """Con DBO SK-80 es error (no SK-53 + SK-54); el aviso del tope se ve en el registro
-    una vez por placa y en cero no dice nada."""
-    monkeypatch.setattr(h8, "_sin_sk55", [True])
-    h = torch.zeros((1, HC * HS), dtype=torch.bfloat16)
-    with pytest.raises(h8.ErrorHcA8):
-        h8.lectura_cuda80(h, None, None, h[0], None, None, None, None, EPS)
-    monkeypatch.setattr(h8, "_avisado", set())
-    aviso = torch.zeros(1, dtype=torch.int32)
-    assert not h8.mirar_aviso(7, aviso)
-    aviso[0] = 1
-    assert h8.mirar_aviso(7, aviso) and h8.mirar_aviso(7, aviso)
-    assert h8._avisado == {7}
-
-
 def test_rep_adentro(cableado, monkeypatch, tmp_path):
     """La primera lectura con h [T, 2048] (el repeat adentro) da lo mismo que con h
     repetida, con 1, 3 y 17 filas, y ho sale [T, 8192] con las 4 copias."""
     monkeypatch.setattr(h8, "_a8", [False])
     monkeypatch.setenv("VLLM_Q4_HC_A8", "1")
-    monkeypatch.setattr(h8, "lectura_cuda80", _emu_a8([0]))
     monkeypatch.setattr(h8, "lectura_cuda81", _emu_a8([0]))
     m = _gated(False)
     caja = torch.nn.Module()

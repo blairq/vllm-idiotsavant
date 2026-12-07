@@ -60,8 +60,8 @@ LLAVES = (
           "llave_hc_int8_q4.revisar_hc_int8", ("log", "panel", "modo"),
           pide=("hc_sk",)),
     Llave("--hc-a8", "VLLM_Q4_HC_A8", "hc_a8",
-          "servir con VLLM_Q4_HC_A8=1 (lectura de 1 fila de la HC con entrada int8, SK-80, "
-          "receta w8a8h16; prende --hc-int8)",
+          "servir con VLLM_Q4_HC_A8=1 (lectura de 1 a 8 filas de la HC con entrada int8, "
+          "SK-81, receta w8a8h16; prende --hc-int8)",
           "llave_hc_int8_q4.revisar_hc_a8", ("log", "panel", "modo"),
           pide=("hc_int8", "hc_sk")),
     Llave("--gemm-juntas", "VLLM_Q4_GEMM_JUNTAS", "gemm_juntas",

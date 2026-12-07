@@ -286,7 +286,7 @@ midió en frío, con el primer prefill largo de la sesión y sus compilaciones a
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.
 
-### HC con entrada entera (`--hc-a8`, SK-80, 2026-12-07, sin correr en la placa)
+### HC con entrada entera (`--hc-a8`, SK-81, 2026-12-07)
 
 `--hc-int8` sirvió la variante `w8fh` (pesos int8, activación en flotante) por un error
 de elección. La receta prevista es la de activación entera del estudio HC int8:
@@ -299,39 +299,35 @@ en int16 en vez de int8; `t` una sola escala de xn para los 8.192 del token. Se 
 `w8a8h16t` más cambio de compuertas (máx. 0,24 contra 0,13); con una escala por stream
 cada bloque cuantiza su stream sin esperar a los otros.
 
-- SK-80 (`sk80_hc_lectura_a8.cu`, copia de SK-55, que queda igual): la misma grilla
-  persistente (128 bloques de 256 hilos, 2 por SM, 128 registros, 31,4 KB de shared, sin
-  derrame), la misma barrera con tope. Fase A: la norma de SK-55 (ho y xn iguales), xn del
-  stream a int8 con la cuenta entera de SK-42bf y la GEMV down/inject con dp4a. Fase B:
-  z de los 4 acumuladores int32 y sus escalas, silu una vez por bloque (SK-55 la rehacía
-  en cada warp), a a int16 con Hadamard 256 entera y la GEMV de up con dp2a. Contrato:
-  PTX 263 aritméticas y 73 conversiones (SK-55: 1.221 y 284). `rep` hace el repeat de la
-  primera lectura adentro (probado en la emulación; no está enchufado en el modelo).
-- Apagada no cambia nada: el despacho mira una bandera que fija `al_cargar`. Más de una
-  fila sigue por el camino bf16.
-- Nada cae a otra receta. Si SK-80 no entra en la placa, o con DBO, o sin ranuras, es
-  `ErrorHcA8` al cargar o al lanzar. El tope de la barrera no es imposible por
-  construcción: con otros kernels en la placa los 128 bloques pueden no estar todos a la
-  vez. Si pasa, SK-80 sigue por su camino sin barrera (la misma cuenta, más lento) y
-  escribe una palabra en memoria fijada del host. La escribe también dentro de los
-  grafos; un hilo la mira y lo avisa en el registro. La fila `barreras` de
-  `pruebas_q4.py` da MAL en cualquier corrida con un tope de SK-55 o SK-80, y la corrida
-  corta. Para hacerlo imposible por construcción haría falta el lanzamiento cooperativo
-  (`cuLaunchCooperativeKernel`); no está probado dentro de los grafos.
-- Especificación bit a bit: `tools/idiotsavant/qwen4_looped/sk80_emu.py`. Contra la
-  receta del estudio da el mismo error contra fp32 (pruebas de CPU).
+- Un solo kernel para la receta: SK-81 (`sk81_hc_lectura_a8_filas.cu`), de 1 a 8 filas.
+  Con 9 o más filas va el camino bf16 de hoy, y se anota. Apagada (`--hc-a8` sin
+  prender) no cambia nada: el despacho mira una bandera que fija `al_cargar`.
+- Historia de SK-80: era la lectura de 1 fila, copia de SK-55, con la grilla
+  persistente de 128 bloques y barrera con tope, aviso al host e hilo centinela.
+  - Medida en la placa: 16,4 / 15,2 us (frío / tibio) con T=1. SK-81 da 15,7 / 13,2 con
+    T=1, sin barreras.
+  - Se borró el 2026-12-07 con aprobación del dueño: archivo, camino en
+    `hc_int8_q4.py`, barrera, aviso, centinela, `ErrorHcA8`, builds de ablación y
+    pruebas. El último commit que lo contiene es e23a65a731.
+  - SK-53/54/55 (receta `w8fh`, la que sirve hoy la candidata) no se tocan. Se retiran
+    cuando SK-81 esté medido en el modelo.
+  - La fila `barreras` de `pruebas_q4.py` queda para SK-55.
+- Especificación bit a bit: `tools/idiotsavant/qwen4_looped/sk81_emu.py` (antes
+  `sk80_emu.py`; la función `sk81` con T filas). Contra la receta del estudio da el mismo
+  error contra fp32 (pruebas de CPU).
 - SK-53/54/55 tienen ahora su contrato PTX-FP/SASS-FP declarado en el comentario. El PTX
   sale igual que antes.
 - Falta: la KL de punta a punta con `--hc-lectura w8a8h16` sobre `hc_r368_a8kv8` y una
   corrida servida con `--hc-a8`.
 - Varias filas (1 a 16; la verificación de DFlash2 lee 8): SK-81
   (`sk81_hc_lectura_a8_filas.cu`), la misma cuenta fila por fila
-  (`sk80_emu.sk80` con T filas). Hubo tres versiones; todas dieron bit a bit.
+  (`sk81_emu.sk81` con T filas). Hubo tres versiones; todas dieron bit a bit.
   - Medidas en la placa el 2026-12-07, desde `wt/hc-a8`, con el candado de la placa:
 
         PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s \
           --confcutdir=tests/idiotsavant -p no:cacheprovider \
           tests/idiotsavant/test_sk80.py -k "sk81 and not tiempos"        # corrección
+                                     # (hoy tests/idiotsavant/test_sk81.py)
         ... -k "ablacion or sk81_tiempos"                                  # tiempos y fases
 
     La primera versión se midió con `tiempos_q4.py --solo hc_a8`. Las salidas están
@@ -409,13 +405,12 @@ cada bloque cuantiza su stream sin esperar a los otros.
     bloques rehacían la cuenta. En el commit 9f812bd9ca `sk81_a16` (T bloques) la hace
     una vez por fila y `sk81_up_aq` la lee, con más de `FILAS_PRO` filas. Todavía no se
     midió.
-- Con `--hc-a8`, las lecturas de 1 a 8 filas van por SK-81 (`_sk81_sirve` y
-  `FILAS_SK81 = 8` en `hc_int8_q4.py`); las de 9 o más, por el camino bf16 de hoy. El
+- Con `--hc-a8`, las lecturas de 1 a 8 filas van por SK-81 (`FILAS_SK81 = 8` en
+  `hc_int8_q4.py`); las de 9 o más, por el camino bf16 de hoy. El
   registro y la fila `llave HC a8` dicen "1 fila por SK-81" y "varias filas por SK-81
   (1 a 8; más por bf16)".
 - Consolidación: con T=1, SK-81 le gana a SK-80 (15,7 contra 16,4 us en frío), así que la
-  receta `w8a8h16` tiene un solo kernel. SK-80 sale del despacho; solo queda si se apaga
-  `_sk81_sirve`. El archivo queda hasta que el dueño apruebe borrarlo. Como SK-81 no usa
+  receta `w8a8h16` tiene un solo kernel; SK-80 se borró (ver arriba). Como SK-81 no usa
   barreras de grilla, `--hc-a8` ya no es error con DBO.
 - Rotación más int8 de la salida de la HC hacia qkvz/qkv y hacia el MoE (quitar
   SK-42bf/SK-42bfr; diseño en el ESTADO de `wt/w4`, commit 7f0fa4b204): analizado, por
@@ -445,8 +440,8 @@ cada bloque cuantiza su stream sin esperar a los otros.
 Fuente: el perfil `dflash+hc_sk+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_sk+tap_entrada`
 del 06-12 (sin A8 ni HC int8, checkpoint q4-w4) y `datos/t/pruebas.tsv`.
 
-- Con DFlash2 el objetivo no corre 1 fila en decode: cada paso verifica 8. SK-55 y SK-80
-  no se usan ahí; la lectura que cuenta es la de 8 filas (SK-81).
+- Con DFlash2 el objetivo no corre 1 fila en decode: cada paso verifica 8. SK-55 no se
+  usa ahí; la lectura que cuenta es la de 8 filas (SK-81).
 - Perfil: período de 11,5 ms. La HC por cuBLAS cuesta 1,67 ms (GEMM bf16) más 0,39 ms.
   Tokens por paso 2,41; tg de prosa 168,8 contra 173,0 sin especular; tg de código 262,8.
 - Piezas que van por un camino genérico solo por tener más de una fila:

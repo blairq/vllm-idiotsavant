@@ -283,14 +283,13 @@ _sin_sk55 = [False]  # con dos microlotes en streams propios (DBO), SK-55 no se 
 _vig: dict = {}  # placa -> [copia fijada int32 [1], evento o None, cuenta, caido]
 
 
-def _vigilar(dev: torch.device, err: torch.Tensor, cual: str = "SK-55") -> bool:
-    """True si esta placa ya dejo SK-55 (o SK-80 con cual) por la barrera en el tope."""
-    clave = dev.index if cual == "SK-55" else (dev.index, cual)
+def _vigilar(dev: torch.device, err: torch.Tensor) -> bool:
+    """True si esta placa ya dejo SK-55 (la barrera llego al tope alguna vez)."""
     if _capturando():
-        v = _vig.get(clave)
+        v = _vig.get(dev.index)
         return bool(v and v[3])
-    v = _vig.setdefault(clave, [torch.zeros(1, dtype=torch.int32).pin_memory(), None,
-                                0, False])
+    v = _vig.setdefault(dev.index, [torch.zeros(1, dtype=torch.int32).pin_memory(), None,
+                                    0, False])
     if v[3]:
         return True
     if v[1] is not None and v[1].query():
@@ -299,9 +298,9 @@ def _vigilar(dev: torch.device, err: torch.Tensor, cual: str = "SK-55") -> bool:
             from vllm.logger import init_logger
 
             init_logger(__name__).warning(
-                "hc_int8_q4: la barrera de %s llego al tope en la placa %s; desde ahora "
+                "hc_int8_q4: la barrera de SK-55 llego al tope en la placa %s; desde ahora "
                 "la lectura de 1 fila va por SK-53 + SK-54 (los grafos ya capturados siguen "
-                "con %s por su camino sin barrera, mas lento)", cual, dev, cual)
+                "con SK-55 por su camino sin barrera, mas lento)", dev)
             v[3] = True
             return True
     v[2] += 1
@@ -312,140 +311,10 @@ def _vigilar(dev: torch.device, err: torch.Tensor, cual: str = "SK-55") -> bool:
     return False
 
 
-# SK-80 (VLLM_Q4_HC_A8=1): la lectura de 1 fila con entrada entera (receta w8a8h16 del
-# estudio: xn int8 rotada con una escala por stream, a int16 rotada por token), los mismos
-# pesos w8fh, la grilla y la barrera de SK-55 con contadores y error propios. Nunca cae a
-# otra receta: si no entra en la placa (o con DBO, o sin ranuras) es ErrorHcA8. Si la
-# barrera llega al tope, el mismo SK-80 sigue por su camino sin barrera (misma receta, mas
-# lento) y lo cuenta: pone en 1 una palabra en memoria fijada del host (UVA), que un hilo
-# del proceso mira y avisa en el registro ("la barrera de SK-80 llego al tope"); la fila
-# "barreras" de pruebas_q4.py da MAL en cualquier corrida que lo tenga.
-_sk80: dict = {}
+# VLLM_Q4_HC_A8=1: la lectura con entrada entera (receta w8a8h16) de 1 a FILAS_SK81 filas
+# por SK-81 (mas abajo). SK-80 (1 fila, grilla persistente con barrera) existio y se borro
+# el 2026-12-07: SK-81 le ganaba con T=1 y no tiene barreras.
 _a8 = [False]  # VLLM_Q4_HC_A8, fijado en al_cargar
-_avisos: dict = {}  # placa -> palabra fijada int32 [1]
-_avisado: set = set()
-MIRAR_CADA_S = 0.5
-
-
-class ErrorHcA8(RuntimeError):
-    pass
-
-
-def mirar_aviso(placa, aviso: torch.Tensor) -> bool:
-    """True (y lo avisa una vez por placa) si SK-80 llego al tope de la barrera en la
-    placa: la palabra la escribe el kernel en memoria fijada, sin sincronizar."""
-    if int(aviso[0]) == 0:
-        return False
-    if placa not in _avisado:
-        _avisado.add(placa)
-        from vllm.logger import init_logger
-
-        init_logger(__name__).warning(
-            "hc_int8_q4: la barrera de SK-80 llego al tope en la placa %s; desde ahora la "
-            "lectura sigue por su camino sin barrera (misma receta, mas lento). La corrida "
-            "no vale como medida de velocidad", placa)
-    return True
-
-
-def _centinela(placa, aviso: torch.Tensor) -> None:
-    import time
-
-    while not mirar_aviso(placa, aviso):
-        time.sleep(MIRAR_CADA_S)
-
-
-_PERSISTENTES = {"SK-80": ("sk80_hc_lectura_a8.cu", "sk80_hc_lectura_a8")}
-
-
-def _sk80_placa(dev: torch.device, defs=(), cual: str = "SK-80"):
-    """(kernel, contadores, error, lugares, aviso) de SK-80. Error al no entrar los 128
-    bloques."""
-    clave = (dev.index, tuple(defs), cual)
-    if clave not in _sk80:
-        assert not torch.cuda.is_current_stream_capturing(), (
-            f"hc_int8_q4: {cual} se prepara dentro de una captura de grafo"
-        )
-        import ctypes
-        import threading
-
-        from vllm.idiotsavant.kernels.ptx_lab import Kernel, libcuda
-
-        cu, entrada = _PERSISTENTES[cual]
-        k = Kernel(cu, entrada, defs=list(defs), warps=8)
-        with torch.cuda.device(dev):
-            k.cargar()
-            n = ctypes.c_int()
-            r = libcuda().cuOccupancyMaxActiveBlocksPerMultiprocessor(
-                ctypes.byref(n), k._fn, ctypes.c_int(256), ctypes.c_size_t(0))
-            sms = torch.cuda.get_device_properties(dev).multi_processor_count
-        lugares = n.value * sms if r == 0 else 0
-        if lugares < BLOQUES_SK55:
-            raise ErrorHcA8(
-                f"VLLM_Q4_HC_A8=1: {cual} no entra en la placa {dev} ({lugares} lugares, "
-                f"ocupacion {n.value} por SM, error {r}; pide {BLOQUES_SK55} bloques a la "
-                f"vez). Sin {cual} no hay receta w8a8h16: apagar --hc-a8")
-        ctr = torch.zeros(RANURAS_SK55, dtype=torch.int64, device=dev)
-        err = torch.zeros(1, dtype=torch.int32, device=dev)
-        if dev.index not in _avisos:
-            _avisos[dev.index] = torch.zeros(1, dtype=torch.int32).pin_memory()
-            threading.Thread(target=_centinela, args=(dev.index, _avisos[dev.index]),
-                             daemon=True, name=f"sk80-aviso-{dev.index}").start()
-        _sk80[clave] = (k, ctr, err, lugares, _avisos[dev.index])
-    return _sk80[clave]
-
-
-def error_sk80(dev: torch.device) -> int:
-    clave = (dev.index, (), "SK-80")
-    return int(_sk80[clave][2].item()) if clave in _sk80 else 0
-
-
-def lectura_cuda80(h, y, iny, w, qd, sd, qu, su, eps, defs=(), rep=False):
-    """La lectura de 1 fila con entrada entera (SK-80): (ho, xn, entrada, z de inject o
-    None), bit a bit la de tools/idiotsavant/qwen4_looped/sk80_emu.py. Con rep, h es
-    [1, 2048] y vale para los 4 streams. Sin otro camino: lo que no se puede es error."""
-    from vllm.idiotsavant import hc_q4
-
-    assert h.shape[0] == 1, h.shape
-    if _sin_sk55[0]:
-        raise ErrorHcA8("VLLM_Q4_HC_A8=1 no va con DBO (una lectura a la vez por placa)")
-    k, ctr, err, _, aviso = _sk80_placa(h.device, defs)
-    r = ranura_sk55((h.device.index, ("sk80",) + tuple(defs)),
-                    torch.cuda.current_stream(h.device).cuda_stream, _capturando())
-    if r is None:
-        raise ErrorHcA8(f"VLLM_Q4_HC_A8=1: sin ranuras de SK-80 en la placa {h.device} "
-                        f"({RANURAS_SK55} streams ya la usan)")
-    assert h.dtype == torch.bfloat16 and h.is_contiguous()
-    assert h.shape[1] == (HS if rep else HC * HS)
-    assert w.dtype == torch.bfloat16 and w.numel() == HC * HS and w.is_contiguous()
-    assert qd.dtype == torch.int8 and qd.shape[1] == HC * HS and qd.is_contiguous()
-    assert qd.shape[0] in (RANGO, 272) and sd.dtype == torch.float32
-    assert sd.numel() >= qd.shape[0] and sd.is_contiguous()
-    assert qu.dtype == torch.int8 and tuple(qu.shape) == (HC * HS, RANGO)
-    assert qu.is_contiguous() and su.dtype == torch.float32 and su.numel() == HC * HS
-    assert su.is_contiguous()
-    for t in (h, w, qd, qu, sd, su):
-        assert t.data_ptr() % 16 == 0
-    C = 260 if qd.shape[0] >= 260 else RANGO
-    if y is None:
-        assert iny is None
-        y = iny = hc_q4._cero(h.device)
-        pendiente = 0
-    else:
-        assert y.dtype == torch.bfloat16 and y.shape == (1, HS) and y.stride(1) == 1
-        assert y.data_ptr() % 16 == 0
-        assert iny.dtype == torch.bfloat16 and iny.shape == (1, HC) and iny.stride(1) == 1
-        pendiente = 1
-    sg_d, sg_u = signos_placa(h.device)
-    ho = h.new_empty((1, HC * HS))
-    xn = torch.empty_like(ho)
-    p = torch.empty(HC * COL_PASO + HC, dtype=torch.int32, device=h.device)
-    ent = h.new_empty((1, HS))
-    zi = h.new_empty((1, HC)) if C > RANGO else None
-    k.lanzar((BLOQUES_SK55, 1),
-             [h, ho, xn, y, iny, w, qd, sg_d, p, sd, qu, su, sg_u, ent,
-              zi if zi is not None else ent, ctr[r : r + 1], err, aviso, pendiente, C,
-              float(eps), int(rep)])
-    return ho, xn, ent, zi
 
 
 # ------------------------------------------------------------------ en el modelo
@@ -502,15 +371,14 @@ def _lectura_fake(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
             h.new_empty((T, HC if wd.shape[0] >= 260 else 0)))
 
 
-# SK-81 (VLLM_Q4_HC_A8=1): la misma receta para 2 a FILAS_A8 filas (verificacion de
-# DFlash2) en tres lanzamientos comunes (norma, down, up), cada peso leido una vez para
-# las T filas, sin barreras de grilla ni cuBLAS. _sk81_sirve: con SK-81 apagado, 2 o mas
-# filas van por el camino bf16 y se anota en el registro ("varias filas por bf16").
-# Medido 2026-12-07 (frio, us): T=2 16,7, T=4 17,4, T=8 21,5 contra SK-40bbf + cuBLAS
-# 20,2, 22,1, 23,1; con T=16 pierde (28,2 contra 24,5): SK-81 hasta FILAS_SK81 filas.
+# SK-81 (VLLM_Q4_HC_A8=1): la receta w8a8h16 para 1 a FILAS_A8 filas (el decode y la
+# verificacion de DFlash2) en lanzamientos comunes (norma, down, up), cada peso leido una
+# vez para las T filas, sin barreras de grilla ni cuBLAS. Medido 2026-12-07 (frio, us):
+# T=1 15,7 (SK-55: 14,0), T=2 16,7, T=4 17,4, T=8 21,5 contra SK-40bbf + cuBLAS 20,2,
+# 22,1, 23,1; con T=16 pierde (28,2 contra 24,5): SK-81 hasta FILAS_SK81 filas, el resto
+# por el camino bf16 (anotado en el registro: "varias filas por SK-81 (1 a 8; ...)").
 FILAS_A8 = 16
 FILAS_SK81 = 8
-_sk81_sirve = [True]
 _CU81 = "sk81_hc_lectura_a8_filas.cu"
 _ENTRADAS81 = ("sk81_norma", "sk81_down", "sk81_up", "sk81_a16", "sk81_up_aq")
 # Hasta FILAS_PRO filas, a int16 va en el prologo de up (cada bloque la rehace: sin
@@ -551,7 +419,7 @@ def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=
                    pro=None):
     """(ho, xn, entrada, z de inject o None) de 1 a FILAS_A8 filas en tres lanzamientos
     (norma, down, up con a int16 en el prologo: pro) o cuatro (norma, down, a16, up),
-    SK-81, bit a bit sk80_emu.sk80 con T filas. Con rep, h es [T, 2048] para los 4
+    SK-81, bit a bit sk81_emu.sk81 con T filas. Con rep, h es [T, 2048] para los 4
     streams. pro None: hasta FILAS_PRO filas. fases (0 norma, 1 down, 2 up con su a16):
     solo para medir cada lanzamiento por separado."""
     from vllm.idiotsavant import hc_q4
@@ -612,10 +480,8 @@ def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=
 def lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
     T = h.shape[0]
     rep = h.shape[1] == HS
-    if 1 <= T <= FILAS_SK81 and _sk81_sirve[0]:
+    if T <= FILAS_SK81:
         ho, _, ent, zi = lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
-    elif T == 1:
-        ho, _, ent, zi = lectura_cuda80(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
     else:
         if rep:
             h = h.repeat(1, HC)
@@ -638,8 +504,8 @@ def lectura_a8_op(
     su: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """La lectura con VLLM_Q4_HC_A8=1: 1 a FILAS_SK81 filas por SK-81 (receta w8a8h16; con
-    _sk81_sirve apagado, 1 fila por SK-80), el resto por el camino bf16 de hoy. h [T, 2048] es el repeat de la primera lectura, adentro: ho
+    """La lectura con VLLM_Q4_HC_A8=1: 1 a FILAS_SK81 filas por SK-81 (receta w8a8h16), el
+    resto por el camino bf16 de hoy. h [T, 2048] es el repeat de la primera lectura, adentro: ho
     sale [T, 8192]."""
     return lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps)
 
@@ -752,9 +618,6 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
     from vllm import envs
 
     _a8[0] = bool(envs.VLLM_Q4_HC_A8)
-    if dbo and _a8[0] and not _sk81_sirve[0]:
-        raise ErrorHcA8("VLLM_Q4_HC_A8=1 no va con DBO: SK-80 pide una lectura a la vez por "
-                        "placa y no hay otro camino con la receta w8a8h16")
     if dbo:
         _sin_sk55[0] = True
         log.warning("[HC int8] con DBO (dos microlotes en streams propios) la lectura de 1 "
@@ -785,17 +648,13 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
         from vllm.idiotsavant import hc_q4
 
         _sk55_placa(dev)
-        if _a8[0] and _sk81_sirve[0]:
+        if _a8[0]:
             _sk81_placa(dev)
-        elif _a8[0]:
-            _sk80_placa(dev)
         signos_placa(dev)
         hc_q4._cero(dev)
     if _a8[0]:
         _rep_adentro(modelo, log)
-        log.info("[HC a8] %s", f"varias filas por SK-81 (1 a {FILAS_SK81}; mas por bf16)"
-                 if _sk81_sirve[0] else
-                 "varias filas por bf16 (SK-81 no le gana a SK-40bbf + cuBLAS)")
+        log.info("[HC a8] varias filas por SK-81 (1 a %d; mas por bf16)", FILAS_SK81)
     if n["cache"] + n["convertido"]:
         try:
             from vllm.distributed import get_tensor_model_parallel_rank
@@ -805,8 +664,7 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
             rango = 0
         k = (_sk55.get((dev.index, ()), (None,))[0]
              if dev.type == "cuda" and not _sin_sk55[0] else None)
-        uno = ("SK-81 (entrada int8, w8a8h16)" if _a8[0] and _sk81_sirve[0]
-               else "SK-80 (entrada int8, w8a8h16)" if _a8[0]
+        uno = ("SK-81 (entrada int8, w8a8h16)" if _a8[0]
                else "SK-55" if k is not None else "SK-53 + SK-54")
         log.info("[HC int8] rango %d: %d lecturas con pesos w8fh (%d de la cache %s, %d "
                  "convertidas); %.1f MiB mas por placa (los bf16 quedan para mas de 1 "
