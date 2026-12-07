@@ -227,11 +227,16 @@ def al_cargar(modelo: nn.Module) -> dict:
     valida cada lineal W4A8 del tronco que se llama y la marca para SK-60.
 
     Raises:
-        ValueError: sin VLLM_Q4_A8, o con una lineal que SK-60 no puede servir (con
+        ValueError: sin VLLM_Q4_A8 o sin VLLM_Q4_GEMM_JUNTAS, o con una lineal que SK-60 no puede servir (con
             todas las que fallan y su motivo).
     """
     if not envs.VLLM_Q4_A8:
         raise ValueError("[Q4 GEMV] VLLM_Q4_GEMV=1 pide VLLM_Q4_A8=1")
+    if not envs.VLLM_Q4_GEMM_JUNTAS:
+        raise ValueError(
+            "[Q4 GEMV] VLLM_Q4_GEMV=1 pide VLLM_Q4_GEMM_JUNTAS=1 (sin juntar, in_proj_ba "
+            "e index_qk_proj se llaman solas y pueden traer relleno de Marlin)"
+        )
     juntadas = _juntadas(modelo)
     cuenta: dict[str, int] = {}
     fallas: list[str] = []

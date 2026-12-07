@@ -6,7 +6,7 @@ Que garantiza: ok solo si los dos rangos pusieron las cuatro lineales grandes de
 las capas (30 GDN, 10 QSA) en SK-60 hasta 16 filas y corrieron el primer SK-60 de 1
 fila; una capa de menos, un rango que falta, sin el primer SK-60, otro tope de filas o
 un 'NO SIRVE' en el registro da MAL. ``--gemv`` prende tambien
---a8 y --router-sk y va solo con base.
+--a8, --router-sk y --gemm-juntas y va solo con base.
 
     pytest -q --confcutdir=tests/idiotsavant -p no:cacheprovider \
         tests/idiotsavant/test_llave_gemv_q4.py
@@ -75,13 +75,14 @@ def test_mal(texto):
     assert not ok and "MAL" in fila
 
 
-def test_llave_prende_a8_y_router():
+def test_llave_prende_a8_router_y_juntas():
     ap = argparse.ArgumentParser()
     ap.add_argument("modo")
     llaves_q4.agregar(ap)
     a = ap.parse_args(["base", "--gemv"])
-    assert [x.sufijo for x in llaves_q4.prendidas(a)] == ["router_sk", "a8", "gemv"]
-    assert llaves_q4.configuracion(a) == "base+router_sk+a8+gemv"
+    assert [x.sufijo for x in llaves_q4.prendidas(a)] == [
+        "gemm_juntas", "router_sk", "a8", "gemv"]
+    assert llaves_q4.configuracion(a) == "base+gemm_juntas+router_sk+a8+gemv"
     with pytest.raises(SystemExit, match="solo con base"):
         a = ap.parse_args(["dflash", "--gemv"])
         llaves_q4.prender(a, False, pathlib.Path("/d"))

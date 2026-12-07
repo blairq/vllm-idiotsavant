@@ -15,8 +15,8 @@ Que garantiza
   llaman (no las juntadas ni el MTP) y una que SK-60 no puede servir (escala
   negativa, forma con relleno) es ERROR de carga con su nombre;
   ``apply_weights`` de MarlinA8Q4Kernel con 1 a 16 filas va por SK-60 (aca su
-  emulacion, bit a bit) y con 17 por SK-42bf + Marlin. Sin VLLM_Q4_A8, ``al_cargar``
-  rechaza. ``variante`` elige m1, m2, q8 o q16.
+  emulacion, bit a bit) y con 17 por SK-42bf + Marlin. Sin VLLM_Q4_A8 o sin
+  VLLM_Q4_GEMM_JUNTAS, ``al_cargar`` rechaza. ``variante`` elige m1, m2, q8 o q16.
 
     VLLM_TARGET_DEVICE=cpu .venv/bin/python -m pytest -q \
         --confcutdir=tests/idiotsavant -p no:cacheprovider \
@@ -189,6 +189,7 @@ def cableado(monkeypatch):
         raising=False,
     )
     monkeypatch.setattr(gemv_q4.envs, "VLLM_Q4_A8", True, raising=False)
+    monkeypatch.setattr(gemv_q4.envs, "VLLM_Q4_GEMM_JUNTAS", True, raising=False)
     return llamadas
 
 
@@ -266,6 +267,12 @@ def test_variante():
 def test_sin_a8_rechaza(cableado, monkeypatch):
     monkeypatch.setattr(gemv_q4.envs, "VLLM_Q4_A8", False, raising=False)
     with pytest.raises(ValueError, match="pide VLLM_Q4_A8"):
+        gemv_q4.al_cargar(_modelo(a8_q4.clase_a8()))
+
+
+def test_sin_juntas_rechaza(cableado, monkeypatch):
+    monkeypatch.setattr(gemv_q4.envs, "VLLM_Q4_GEMM_JUNTAS", False, raising=False)
+    with pytest.raises(ValueError, match="pide VLLM_Q4_GEMM_JUNTAS"):
         gemv_q4.al_cargar(_modelo(a8_q4.clase_a8()))
 
 

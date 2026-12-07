@@ -95,9 +95,9 @@ LLAVES = (
           "llave_ar_att_q4.revisar_ar_att", ("log", "panel")),
     Llave("--gemv", "VLLM_Q4_GEMV", "gemv",
           "servir con VLLM_Q4_GEMV=1 (lineales W4A8 de 1 o 2 filas en un lanzamiento "
-          "por SK-60; prende --a8)",
+          "por SK-60; prende --a8 y --gemm-juntas)",
           "llave_gemv_q4.revisar_gemv", ("log", "panel", "datos", "modelo"),
-          pide=("a8", "router_sk"), modos=("base",)),
+          pide=("a8", "router_sk", "gemm_juntas"), modos=("base",)),
 )
 
 
