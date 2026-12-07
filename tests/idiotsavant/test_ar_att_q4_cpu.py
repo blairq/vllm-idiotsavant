@@ -48,18 +48,46 @@ def test_ar_int8_es_el_de_la_base():
     assert r.returncode == 0, "ar_int8.py difiere de la base (lo usa el 27B)"
 
 
-def test_apagada_lista_y_huella():
+def _cc(monkeypatch, valor):
+    """Una CompilationConfig armada como en el arranque, con la llave en ``valor``
+    (None: sin la variable, como sin el gancho)."""
     from vllm.config import CompilationConfig
     from vllm.config.compilation import CompilationMode
+
+    if valor is None:
+        monkeypatch.delenv("VLLM_Q4_AR_ATT", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_Q4_AR_ATT", valor)
+    cc = CompilationConfig(mode=CompilationMode.VLLM_COMPILE)
+    cc.set_splitting_ops_for_v1(all2all_backend="allgather_reducescatter")
+    return cc
+
+
+def test_apagada_lista_y_huella(monkeypatch):
+    """Apagada: la lista de cortes y las huellas (la de la compilacion y la del
+    entorno) son las de una configuracion sin el gancho; prendida, la compilacion
+    tampoco cambia (la suma va en un op opaco que no corta el grafo)."""
+    from vllm import envs
+    from vllm.config import CompilationConfig
     from vllm.models.qwen4_exp.nvidia import model  # noqa: F401 (orden de import)
     from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpDecoderLayer
 
     op = "vllm::idiotsavant_q4_ar_att"
     assert op not in CompilationConfig._attention_ops
-    cc = CompilationConfig(mode=CompilationMode.VLLM_COMPILE)
-    cc.set_splitting_ops_for_v1(all2all_backend="allgather_reducescatter")
-    assert op not in (cc.splitting_ops or [])
+    base = _cc(monkeypatch, None)
+    h_env = envs.compile_factors()
+    apagada = _cc(monkeypatch, "0")
+    assert "_attention_ops" not in vars(apagada)
+    assert apagada.splitting_ops == base.splitting_ops
+    assert op not in (apagada.splitting_ops or [])
+    assert apagada.compute_hash() == base.compute_hash()
+    assert envs.compile_factors() == h_env
+    prendida = _cc(monkeypatch, "1")
+    assert prendida.splitting_ops == base.splitting_ops
+    assert prendida.compute_hash() == base.compute_hash()
+    assert envs.VLLM_Q4_AR_ATT is True
     texto = pathlib.Path(model.__file__).read_text()
+    assert "        if envs.VLLM_Q4_AR_ATT:\n" in texto
     assert "self.q4_ar_att = False" in texto
     assert "if self.q4_ar_att:" in texto
     assert Qwen4ExpDecoderLayer.forward.__code__.co_name == "forward"
