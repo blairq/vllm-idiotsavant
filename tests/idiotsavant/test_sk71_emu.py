@@ -196,7 +196,7 @@ static struct {
 } g;
 static void k71() {
     sk71_gdn_verif(g.qkvz, g.qkvz + 6144, g.sq, g.cu, g.cw, g.cs, g.L * 4096, g.L, 1, g.st,
-                   16 * 128 * 128, g.sidx, g.nacc, g.camino, g.padre, g.slots, g.cinta,
+                   16 * 128 * 128, g.sidx, 1, g.nacc, g.camino, g.padre, g.slots, g.cinta,
                    g.cin_slot, g.nega, g.dtb, g.nw, g.o32, g.cnt, g.y);
 }
 """

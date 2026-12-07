@@ -32,7 +32,8 @@
 //
 // Formas (elementos):
 //   qkvz, ba, sq, cw, cs (cs_seq, cs_dim, cs_tok), st (st_seq), nega, dtb, nw: como en sk70, por fila
-//   cu     int32 [N + 1]; sidx int32 [N] (<= 0: relleno, salida cero y no escribe nada)
+//   cu     int32 [N + 1]; sidx int32, el del pedido n en sidx[n sidx_paso] (la columna 0 de
+//          spec_state_indices_tensor sin copiarla); <= 0: relleno, salida cero y no escribe nada
 //   nacc   int32 [N] (>= 1); camino int32 [N][8] o NULL; padre int32 [N][8] o NULL
 //   slots  int32 [N]; cinta fp32 con cin_slot elementos por slot y FILA por fila
 //   o32    fp32 [filas][16][128]; cnt uint32 [N][8] (nace y queda en cero); y bf16 [filas][16][128]
@@ -159,7 +160,7 @@ __device__ __forceinline__ void regla(float4 (&hh)[4], const float4 k4, const fl
 extern "C" __global__ void __launch_bounds__(256, 1)
 sk71_gdn_verif(const unsigned short* __restrict__ qkvz, const unsigned short* __restrict__ ba, int sq,
                const int* __restrict__ cu, const unsigned short* __restrict__ cw, unsigned short* cs,
-               int cs_seq, int cs_dim, int cs_tok, float* st, int st_seq, const int* __restrict__ sidx,
+               int cs_seq, int cs_dim, int cs_tok, float* st, int st_seq, const int* __restrict__ sidx, int sidx_paso,
                const int* __restrict__ nacc, const int* __restrict__ camino, const int* __restrict__ padre,
                const int* __restrict__ slots, float* cinta, int cin_slot,
                const float* __restrict__ nega, const float* __restrict__ dtb,
@@ -176,7 +177,7 @@ sk71_gdn_verif(const unsigned short* __restrict__ qkvz, const unsigned short* __
     const int h = blockIdx.x, s = blockIdx.y, n = blockIdx.z;
     const int bos = cu[n], T = cu[n + 1] - bos;
     if (T <= 0 || T > TM) return;
-    const int bloque = sidx[n];
+    const int bloque = sidx[(size_t)n * sidx_paso];
     if (bloque <= 0) {
         if (t < 2 * RS)
             for (int r = 0; r < T; ++r)

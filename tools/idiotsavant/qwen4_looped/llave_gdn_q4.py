@@ -55,3 +55,41 @@ def revisar_gdn_sin_ceros(log: pathlib.Path, panel) -> None:
 
 def revisar_gdn_sk70(log: pathlib.Path, panel) -> None:
     _revisar(log, panel, True)
+
+
+# ───────────── VLLM_Q4_GDN_SK71 ─────────────
+_CARGA71 = re.compile(
+    r"Worker_TP(\d+).*?\[SK-71\] GDN: (\d+) capas por sk71_gdn_verif con (\d+) filas "
+    r"por pedido, (\d+) sin juntar")
+_PASO71 = re.compile(r"Worker_TP(\d+).*?\[SK-71\] paso de (\d+) pedidos con T=(\d+) "
+                     r"filas")
+
+
+def revisar_texto_sk71(texto: str) -> tuple[bool, str]:
+    """Carga en los dos rangos (N + S = 30, S <= 1, las filas por pedido del modo) y al
+    menos un paso por SK-71 en cada rango con esas filas; ningun error de SK-71."""
+    carga = {int(r): (int(n), int(t), int(s)) for r, n, t, s in _CARGA71.findall(texto)}
+    pasos: dict = {}
+    for r, n, t in _PASO71.findall(texto):
+        pasos.setdefault(int(r), set()).add(int(t))
+    errores = texto.count("VLLM_Q4_GDN_SK71=1 pero")
+    ok = (sorted(carga) == list(range(TP)) and errores == 0
+          and all(n + s == CAPAS_GDN and s <= SUELTAS_MAX for n, _, s in carga.values())
+          and all(carga[r][1] in pasos.get(r, set()) for r in carga))
+    partes = [f"r{r}: {n} por sk71 con {t} filas, {s} sin juntar, pasos con T="
+              + (",".join(map(str, sorted(pasos.get(r, set())))) or "ninguno")
+              for r, (n, t, s) in sorted(carga.items())]
+    fila = (f"llave GDN    {'ok ' if ok else 'MAL'} VLLM_Q4_GDN_SK71=1: "
+            + ("; ".join(partes) if partes else "sin linea de carga")
+            + f" (de {CAPAS_GDN}, a lo sumo {SUELTAS_MAX} sin juntar)"
+            + (f"; {errores} errores de SK-71" if errores else ""))
+    return ok, fila
+
+
+def revisar_gdn_sk71(log: pathlib.Path, panel) -> None:
+    """Los pasos se anotan la primera vez que se ven (en la captura de los grafos
+    tambien): dicen que la forma paso por SK-71, no cuantas veces corrio."""
+    ok, fila = revisar_texto_sk71(log.read_text(errors="replace"))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit(f"la llave SK-71 del GDN no llego entera al modelo: ver {log}")

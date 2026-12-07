@@ -22,11 +22,22 @@ y solo escriben kernels (el argumento de PN163).
   conv con productos en fp32; la emulacion y la cota contra la cuenta en fp64 estan en
   tests/idiotsavant/test_sk70_emu.py y la placa en test_sk70.py.
 
-Fuera de decode (prefill, mezcla, especulativo, sin metadatos) se va por el camino de
+- ``SK71`` (implica SIN_CEROS, excluye SK70): sk71_gdn_verif.cu con 1 a 8 filas por
+  pedido: el decode (T = 1) y la verificacion de los K borradores de DFlash2 en cadena
+  (T = K + 1), con el rollback por cinta adentro. La cinta es el buffer de PN122 de la
+  capa (``_g122_cinta``, misma forma) con la fila de SK-71 (k~ | v | e | beta): con la
+  llave, los pasos especulativos de las capas juntadas van todos por SK-71 y PN122 no
+  escribe ni lee esa cinta. Lo que SK-71 no cubre es error (al cargar si se sabe: mas
+  de 8 filas, arbol, cache de prefijos en modo align, mas de un pedido especulando,
+  PN122 apagado; en el paso: mezcla de prefill y especulativo, T != L - 2).
+
+Fuera de decode (prefill, mezcla sin especular, sin metadatos) se va por el camino de
 siempre, con su relleno. Lo que se prepara al cargar: -exp(A_log), dt_bias y el peso de
 la norma en fp32, el kernel cargado, el buffer de salida y el intermedio y el contador
 de SK-70 (que nace en cero y el kernel deja en cero).
 """
+
+import ctypes
 
 import torch
 
@@ -40,6 +51,7 @@ from vllm.utils.torch_utils import (
 log = init_logger(__name__)
 
 NMAX = 16  # tokens por lanzamiento de SK-70 (decode con --max-num-seqs chico)
+TMAX = 8  # filas por pedido de SK-71
 H, NV, KD, VD, ANCHO = 8, 16, 128, 128, 4
 DIM = 2 * H * KD + NV * VD
 EPS = 1e-6
@@ -47,12 +59,24 @@ EPS = 1e-6
 _por_placa: dict = {}
 
 
-def _placa(dev: torch.device, sk70: bool, filas: int) -> dict:
-    """Buffers por placa (los comparten las 30 capas: se usan una tras otra)."""
+def _placa(dev: torch.device, sk70: bool, filas: int, pedidos: int = 0) -> dict:
+    """Buffers por placa (los comparten las 30 capas: se usan una tras otra).
+    ``pedidos`` > 0: los de SK-71 para ese maximo de pedidos por paso."""
     clave = dev.index
     if clave not in _por_placa:
         d = {"sal": torch.zeros(filas, NV, VD, dtype=torch.bfloat16, device=dev)}
-        if sk70:
+        if pedidos:
+            from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+            k = Kernel("sk71_gdn_verif.cu", "sk71_gdn_verif", warps=8)
+            k.cargar()
+            d["k"], d["pedidos"] = k, pedidos
+            d["o32"] = torch.zeros(pedidos * TMAX, NV, VD, dtype=torch.float32,
+                                   device=dev)
+            d["cnt"] = torch.zeros(pedidos, H, dtype=torch.int32, device=dev)
+            # sin especular: nacc = 1 y el slot no se lee (cinta sin filas)
+            d["unos"] = torch.ones(pedidos, dtype=torch.int32, device=dev)
+        elif sk70:
             from vllm.idiotsavant.kernels.ptx_lab import Kernel
 
             k = Kernel("sk70_gdn_decode1.cu", "sk70_gdn_decode1", warps=8)
@@ -75,7 +99,8 @@ def sumar_op_de_corte(cc) -> None:
     Apagadas, no toca nada: ni la lista de la clase ni la huella."""
     from vllm import envs
 
-    if not (envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70):
+    if not (envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70
+            or envs.VLLM_Q4_GDN_SK71):
         return
     if OP not in cc._attention_ops:
         cc._attention_ops = [*cc._attention_ops, OP]
@@ -110,9 +135,12 @@ def al_cargar(modelo: torch.nn.Module) -> None:
     from vllm import envs
     from vllm.models.qwen4_exp.nvidia.gdn_juntas import Qwen4GDNJuntas
 
-    sk70 = envs.VLLM_Q4_GDN_SK70
-    if not (sk70 or envs.VLLM_Q4_GDN_SIN_CEROS):
+    sk70, sk71 = envs.VLLM_Q4_GDN_SK70, envs.VLLM_Q4_GDN_SK71
+    if not (sk70 or sk71 or envs.VLLM_Q4_GDN_SIN_CEROS):
         return
+    if sk70 and sk71:
+        raise ValueError("VLLM_Q4_GDN_SK70=1 y VLLM_Q4_GDN_SK71=1: una sola (SK-71 "
+                         "cubre tambien el decode de 1 fila)")
     if not envs.VLLM_Q4_GEMM_JUNTAS:
         raise ValueError("VLLM_Q4_GDN_SIN_CEROS / VLLM_Q4_GDN_SK70 piden "
                          "VLLM_Q4_GEMM_JUNTAS=1 (viven en Qwen4GDNJuntas)")
@@ -127,7 +155,12 @@ def al_cargar(modelo: torch.nn.Module) -> None:
     if sk70 and vc.scheduler_config.max_num_seqs > NMAX:
         raise ValueError(f"VLLM_Q4_GDN_SK70=1 admite hasta {NMAX} pedidos por paso "
                          f"(--max-num-seqs {vc.scheduler_config.max_num_seqs})")
-    n70 = 0
+    t71 = motivo71 = None
+    if sk71:
+        t71, motivo71 = filas_sk71(vc)
+        if motivo71 is not None:
+            raise ValueError(f"VLLM_Q4_GDN_SK71=1 no se puede usar: {motivo71}")
+    n70 = n71 = 0
     sueltas = [c for c in capas if c._q4_juntas is None]
     capas = [c for c in capas if c._q4_juntas is not None]
     if sueltas:  # sin juntar (pesos sin Marlin): siguen por el camino de siempre
@@ -135,10 +168,13 @@ def al_cargar(modelo: torch.nn.Module) -> None:
                     "el camino de siempre (la primera: %s)", len(sueltas),
                     sueltas[0].prefix)
     for c in capas:
-        if sk70:
+        if sk70 or sk71:
             motivo = motivo_geometria(c)
+            if motivo is None and not c.enable_fused_gdn_decode:
+                motivo = "gdn_decode_kernel no es cuda: el forward no pasa por el op"
             if motivo is not None:
-                raise ValueError(f"VLLM_Q4_GDN_SK70=1 y {c.prefix} no sirve: {motivo}")
+                nombre = "VLLM_Q4_GDN_SK70" if sk70 else "VLLM_Q4_GDN_SK71"
+                raise ValueError(f"{nombre}=1 y {c.prefix} no sirve: {motivo}")
             # preparacion al cargar: nada de esto se hace por token
             c._q4_sk70_par = (
                 (-torch.exp(c.A_log.detach().double())).float().contiguous(),
@@ -146,14 +182,48 @@ def al_cargar(modelo: torch.nn.Module) -> None:
                 c.norm.weight.detach().float().contiguous(),
                 c.conv1d.weight.detach().view(DIM, ANCHO).contiguous(),
             )
-            n70 += 1
-        d = _placa(c.A_log.device, sk70, filas)
+            if sk71:
+                c._q4_sk71 = t71
+                n71 += 1
+            else:
+                n70 += 1
+        d = _placa(c.A_log.device, sk70, filas,
+                   vc.scheduler_config.max_num_seqs if sk71 else 0)
         c._q4_gdn_sal = d["sal"]
         c._q4_gdn_placa = d
     log.info("[SK-70] GDN decode: %d capas sin rellenos, %d por sk70_gdn_decode1, %d "
              "sin juntar por el camino de siempre (buffer de salida de %d filas)",
              len(capas), n70, len(sueltas), filas)
+    if sk71:
+        log.info("[SK-71] GDN: %d capas por sk71_gdn_verif con %d filas por pedido, %d "
+                 "sin juntar por el camino de siempre", n71, t71, len(sueltas))
 
+
+def filas_sk71(vc) -> tuple[int, str | None]:
+    """Filas por pedido de SK-71 en este servidor y, si no se puede usar, por que."""
+    spec = getattr(vc, "speculative_config", None)
+    k = spec.num_speculative_tokens if spec is not None else 0
+    t = k + 1
+    if t > TMAX:
+        return t, f"{t} filas por pedido (num_speculative_tokens {k}; tope {TMAX})"
+    seqs = vc.scheduler_config.max_num_seqs
+    if seqs * t > 64 * 1024:
+        return t, f"--max-num-seqs {seqs}"
+    if spec is None:
+        return t, None
+    from vllm.idiotsavant import gdn_cinta as _g122
+
+    if not _g122.activo() or _g122.sync_bits() & 512:
+        return t, "PN122 apagado (SK-71 usa sus slots y su buffer de cinta)"
+    if _g122.arbol():
+        return t, "borrador en arbol (etapa 2, sin cablear)"
+    if vc.cache_config.mamba_cache_mode == "align":
+        return t, ("cache de prefijos (mamba_cache_mode align): la materializacion "
+                   "de PN122 no lee la cinta de SK-71")
+    if seqs > 1:
+        return t, (f"--max-num-seqs {seqs} con especulacion: un paso podria mezclar "
+                   "prefill y verificacion")
+    return t, None
 
 def _decode_simple(md) -> bool:
     return (md.spec_sequence_masks is None and md.num_prefills == 0
@@ -190,6 +260,72 @@ def lanzar_sk70(capa, juntas, md, core_attn_out) -> bool:
     return True
 
 
+_vistos71: set = set()
+
+
+def _spec_puro(md) -> bool:
+    return (md.num_spec_decodes > 0 and md.num_prefills == 0 and md.num_decodes == 0)
+
+
+def _mal71(capa, motivo: str) -> RuntimeError:
+    return RuntimeError(f"VLLM_Q4_GDN_SK71=1 pero {capa.prefix}: {motivo}")
+
+
+def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool) -> None:
+    """SK-71 sobre los pedidos del paso: decode (T = 1) o verificacion (T = K + 1)."""
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+
+    t = capa._q4_sk71
+    d = capa._q4_gdn_placa
+    cs = capa.kv_cache[0] if is_conv_state_dim_first() else capa.kv_cache[0].transpose(
+        -1, -2)
+    st = capa.kv_cache[1]
+    if spec:
+        n, filas = md.num_spec_decodes, md.num_spec_decode_tokens
+        cu = md.spec_query_start_loc[:n + 1]
+        sidx = md.spec_state_indices_tensor
+        nacc, slots = md.num_accepted_tokens, md.g122_slots
+        cinta = getattr(capa, "_g122_cinta", None)
+        if cinta is None or slots is None or nacc is None:
+            raise _mal71(capa, "paso especulativo sin cinta, slots o aceptados")
+        cin_slot = cinta.stride(0)
+        if tuple(cinta.shape[1:]) != (t - 1, 8 * KD + NV * VD + 2 * NV):
+            raise _mal71(capa, f"cinta {tuple(cinta.shape)}")
+    else:
+        n, filas = md.num_decodes, md.num_decode_tokens
+        cu = md.non_spec_query_start_loc
+        cu = None if cu is None else cu[:n + 1]
+        sidx = md.non_spec_state_indices_tensor
+        nacc = slots = d["unos"]
+        cinta, cin_slot = d["o32"], 0  # no se lee: nacc = 1 y T = 1
+    # T = L - 2 para todos: la suma alcanza porque ningun pedido trae mas de t filas
+    tt = t if spec else 1
+    if filas != n * tt or cs.shape[2] != tt + 2:
+        raise _mal71(capa, f"{n} pedidos con {filas} filas y estado de la conv de "
+                           f"{cs.shape[2]} columnas: SK-71 pide T = {tt} = L - 2")
+    if n > d["pedidos"]:
+        raise _mal71(capa, f"{n} pedidos en un paso (> {d['pedidos']})")
+    if (cu is None or tuple(cs.shape[1:2]) != (DIM,) or cs.dtype != torch.bfloat16
+            or st.dtype != torch.float32 or tuple(st.shape[1:]) != (NV, VD, KD)
+            or st.stride()[1:] != (VD * KD, KD, 1) or sidx.dtype != torch.int32
+            or cu.dtype != torch.int32 or nacc.dtype != torch.int32
+            or slots.dtype != torch.int32 or juntas.stride(-1) != 1):
+        raise _mal71(capa, f"formas {tuple(cs.shape)} {cs.dtype} {tuple(st.shape)} "
+                           f"{st.dtype} {sidx.dtype}")
+    if (tt, n) not in _vistos71:
+        _vistos71.add((tt, n))
+        log.info("[SK-71] paso de %d pedidos con T=%d filas (%s)", n, tt,
+                 "verificacion" if spec else "decode")
+    nega, dtb, nw, cw = capa._q4_sk70_par
+    n0 = capa._q4_juntas[0]
+    d["k"].lanzar((H, 8, n), [
+        juntas, juntas[:, n0:], juntas.stride(0), cu, cw, cs, cs.stride(0),
+        cs.stride(1), cs.stride(2), st, st.stride(0), sidx, sidx.stride(0), nacc,
+        ctypes.c_uint64(0), ctypes.c_uint64(0), slots, cinta, cin_slot, nega, dtb, nw,
+        d["o32"], d["cnt"], core_attn_out,
+    ])
+
+
 def gdn_decode_q4(juntas: torch.Tensor, core_attn_out: torch.Tensor, capa) -> None:
     """Cuerpo del op: conv + recurrencia + norma de una capa, escribe core_attn_out."""
     from vllm.forward_context import get_forward_context
@@ -198,6 +334,12 @@ def gdn_decode_q4(juntas: torch.Tensor, core_attn_out: torch.Tensor, capa) -> No
     mixed_qkvz, ba = juntas[..., :n0], juntas[..., n0:n0 + nba]
     md_raw = get_forward_context().attn_metadata
     md = md_raw.get(capa.prefix) if isinstance(md_raw, dict) else None
+    if md is not None and getattr(capa, "_q4_sk71", None) is not None:
+        if _decode_simple(md) or _spec_puro(md):
+            lanzar_sk71(capa, juntas, md, core_attn_out, _spec_puro(md))
+            return
+        if md.num_spec_decodes > 0:
+            raise _mal71(capa, "paso que mezcla verificacion con prefill o decode")
     if md is not None and _decode_simple(md):
         if getattr(capa, "_q4_sk70_par", None) is not None and lanzar_sk70(
                 capa, juntas, md, core_attn_out):

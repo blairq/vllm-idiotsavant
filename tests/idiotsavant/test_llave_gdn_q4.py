@@ -30,3 +30,26 @@ def _linea(r, n, m, s=0):
 ])
 def test_revisar_texto(texto, sk70, ok):
     assert lg.revisar_texto(texto, sk70)[0] is ok
+
+
+def _carga71(r, n=30, t=8, s=0):
+    return (f"(Worker_TP{r} pid=7) INFO [gdn_sk70_q4.py:200] [SK-71] GDN: {n} capas por "
+            f"sk71_gdn_verif con {t} filas por pedido, {s} sin juntar por el camino de "
+            f"siempre\n")
+
+
+def _paso71(r, t=8):
+    return f"(Worker_TP{r} pid=7) INFO [SK-71] paso de 1 pedidos con T={t} filas (x)\n"
+
+
+@pytest.mark.parametrize("texto, ok", [
+    (_carga71(0) + _carga71(1) + _paso71(0) + _paso71(1), True),
+    (_carga71(0) + _carga71(1) + _paso71(0), False),  # el rango 1 nunca paso
+    (_carga71(0) + _carga71(1) + _paso71(0, 1) + _paso71(1, 1), False),  # otra T
+    (_carga71(0, 29, s=1) + _carga71(1, 29, s=1) + _paso71(0) + _paso71(1), True),
+    (_carga71(0) + _carga71(1) + _paso71(0) + _paso71(1)
+     + "RuntimeError: VLLM_Q4_GDN_SK71=1 pero x: y\n", False),
+    (_carga71(0, t=1) + _carga71(1, t=1) + _paso71(0, 1) + _paso71(1, 1), True),
+])
+def test_revisar_texto_sk71(texto, ok):
+    assert lg.revisar_texto_sk71(texto)[0] is ok

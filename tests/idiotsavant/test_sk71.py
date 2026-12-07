@@ -8,8 +8,9 @@ Que garantiza:
   y uno de relleno; T = 1; y un paso en arbol mas el siguiente con el camino aceptado.
   El contador queda en cero.
 - Capturado en un grafo CUDA y repetido da lo mismo que suelto.
-- Fila de tiempos (eventos CUDA, 200 repeticiones en grafo, un pedido, una capa): SK-71
-  con T = 1, 2, 4, 8 contra lo de hoy con varias filas (conv spec de Triton, PN122:
+- Fila de tiempos (eventos CUDA, 200 repeticiones en grafo, un pedido, una capa): SK-70
+  con T = 1 (para retirarlo si SK-71 no pierde) y SK-71 con T = 1, 2, 4, 8 contra lo
+  de hoy con varias filas (conv spec de Triton, PN122:
   `_k_spec` + cinta, norma de Triton, y el relleno de la salida).
 
 Como correr (con la placa libre; el conftest pide el candado):
@@ -88,7 +89,7 @@ class Placa:
         x = a["x"]
         self.k.lanzar((8, 8, a["n"]), [
             x, x[:, 6144:], x.stride(0), a["cu"], self.cw, cs, cs.stride(0),
-            cs.stride(1), cs.stride(2), self.st, self.st.stride(0), a["sidx"],
+            cs.stride(1), cs.stride(2), self.st, self.st.stride(0), a["sidx"], 1,
             a["nacc"], a["cam"], a["pad"], a["slots"], self.cinta,
             self.cinta.stride(0), self.nega, self.dtb, self.nw, self.o32, self.cnt,
             self.y])
@@ -234,7 +235,30 @@ def test_grafo_y_tiempos():
             with torch.cuda.graph(g2, stream=s):
                 _triton_hoy(*args)
         filas.append((T, t71, _medir(g2)))
+        if T == 1:
+            t70 = _tiempo_sk70(par, nega, p, a, s)
     print("\nus por paso de una capa, un pedido (grafo, 200 reps):")
+    print(f"  T=1: sk70 {t70:.2f} (para decidir si SK-70 se retira)")
     for T, t71, th in filas:
         print(f"  T={T}: sk71 {t71:.2f}  hoy (conv spec + PN122 + norma + relleno) "
               f"{th:.2f}")
+
+
+def _tiempo_sk70(par, nega, p, a, s):
+    """SK-70 sobre el mismo pedido de 1 fila (sus buffers propios)."""
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    k = Kernel("sk70_gdn_decode1.cu", "sk70_gdn_decode1", warps=8)
+    k.cargar()
+    o32 = torch.zeros(16, 16, 128, device=DEV)
+    cnt = torch.zeros(16, 8, dtype=torch.int32, device=DEV)
+    cs = p.cs_sd.transpose(-1, -2)
+    x = a["x"]
+    args = [x, x[:, 6144:], x.stride(0), p.cw, cs, cs.stride(0), cs.stride(1),
+            cs.stride(2), p.st, p.st.stride(0), a["sidx"], p.nega, p.dtb, p.nw, o32,
+            cnt, p.y]
+    with torch.cuda.stream(s):
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            k.lanzar((8, 8, 1), args)
+    return _medir(g)

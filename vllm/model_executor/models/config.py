@@ -890,7 +890,8 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
         # instancia: apagadas, la lista y la huella de la compilacion no cambian.
         from vllm import envs
 
-        if envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70:
+        if (envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70
+                or envs.VLLM_Q4_GDN_SK71):
             from vllm.idiotsavant import gdn_sk70_q4
 
             gdn_sk70_q4.sumar_op_de_corte(vllm_config.compilation_config)

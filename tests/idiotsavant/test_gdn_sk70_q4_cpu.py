@@ -77,7 +77,7 @@ def _md(n=1, decode=True, spec=False):
     return SimpleNamespace(
         spec_sequence_masks=torch.ones(1) if spec else None,
         num_prefills=0 if decode else 1, num_decodes=n if decode else 0,
-        num_actual_tokens=n,
+        num_actual_tokens=n, num_spec_decodes=1 if spec else 0,
         non_spec_state_indices_tensor=torch.arange(1, n + 1, dtype=torch.int32))
 
 
@@ -164,6 +164,128 @@ def test_sk70_lo_que_no_cubre_es_error_al_cargar(monkeypatch, spec, seqs):
         g70.al_cargar(modelo)
 
 
+class Capa71(Capa):
+    """Capa con SK-71 prendida; ``k`` filas de borrador (0 = sin especular)."""
+
+    def __init__(self, k=0):
+        super().__init__(sk70=True)
+        self._q4_sk71 = k + 1
+        self.kv_cache = (torch.zeros(5, k + 3, 4096, dtype=torch.bfloat16),
+                         torch.zeros(5, 16, 128, 128))
+        self._g122_cinta = torch.zeros(4, max(k, 1), 8 * 128 + 16 * 128 + 32)
+        self._q4_gdn_placa = {"k": self, "o32": torch.zeros(8, 16, 128),
+                              "cnt": torch.zeros(1, 8, dtype=torch.int32),
+                              "unos": torch.ones(1, dtype=torch.int32), "pedidos": 1}
+
+
+def _md_spec(n=1, k=7, filas=None, prefills=0):
+    filas = n * (k + 1) if filas is None else filas
+    return SimpleNamespace(
+        spec_sequence_masks=torch.ones(n), num_prefills=prefills, num_decodes=0,
+        num_spec_decodes=n, num_spec_decode_tokens=filas, num_actual_tokens=filas,
+        spec_query_start_loc=torch.arange(0, (n + 1) * (k + 1), k + 1,
+                                          dtype=torch.int32),
+        spec_state_indices_tensor=torch.arange(1, 1 + n * (k + 1), dtype=torch.int32
+                                               ).view(n, k + 1),
+        num_accepted_tokens=torch.ones(n, dtype=torch.int32),
+        g122_slots=torch.ones(n, dtype=torch.int32))
+
+
+def _md_dec(n=1):
+    md = _md(n=n)
+    md.num_spec_decodes, md.num_decode_tokens = 0, n
+    md.non_spec_query_start_loc = torch.arange(n + 1, dtype=torch.int32)
+    return md
+
+
+def test_sk71_verificacion_lanza_con_la_cinta_y_la_columna_0(contexto):
+    capa = Capa71(k=7)
+    juntas, sal = _correr(capa, _md_spec(), contexto, n=8)
+    assert [c[0] for c in capa.llamadas] == ["sk70"]  # el lanzador de mentira
+    grid, a = capa.llamadas[0][1]
+    assert grid == (8, 8, 1)
+    assert a[3].tolist() == [0, 8]  # cu
+    assert tuple(a[6:9]) == (10 * 4096, 1, 4096)  # estado de la conv de L = 10
+    assert a[11].tolist() == [[1, 2, 3, 4, 5, 6, 7, 8]] and a[12] == 8  # columna 0
+    assert a[14].value == 0 and a[15].value == 0  # camino y padre NULL: cadena
+    assert a[17] is capa._g122_cinta and a[18] == capa._g122_cinta.stride(0)
+    assert a[-1] is sal and (sal == 7.0).all()
+
+
+def test_sk71_decode_de_una_fila(contexto):
+    capa = Capa71(k=0)
+    _correr(capa, _md_dec(), contexto)
+    grid, a = capa.llamadas[0][1]
+    assert grid == (8, 8, 1) and a[12] == 1 and a[18] == 0
+
+
+@pytest.mark.parametrize("md, motivo", [
+    (_md_spec(filas=7), "L - 2"),  # un pedido con menos filas que K + 1
+    (_md_spec(prefills=1), "mezcla"),
+    (_md_dec(), "L - 2"),  # decode de 1 fila con el estado de la conv de K + 3
+])
+def test_sk71_lo_que_no_cubre_es_error_en_el_paso(contexto, md, motivo):
+    capa = Capa71(k=7)
+    with pytest.raises(RuntimeError, match=motivo):
+        _correr(capa, md, contexto, n=8)
+    assert capa.llamadas == []
+
+
+def test_sk71_prefill_como_siempre(contexto):
+    capa = Capa71(k=7)
+    _correr(capa, _md(decode=False), contexto)
+    assert [c[0] for c in capa.llamadas] == ["siempre"]
+
+
+def _vc(k=7, seqs=1, modo="none"):
+    spec = None if k is None else SimpleNamespace(num_speculative_tokens=k)
+    return SimpleNamespace(speculative_config=spec,
+                           scheduler_config=SimpleNamespace(max_num_seqs=seqs),
+                           cache_config=SimpleNamespace(mamba_cache_mode=modo))
+
+
+@pytest.mark.parametrize("vc, t, motivo", [
+    (_vc(k=None), 1, None),
+    (_vc(), 8, None),
+    (_vc(k=8), 9, "tope 8"),
+    (_vc(seqs=2), 8, "max-num-seqs 2"),
+    (_vc(modo="align"), 8, "align"),
+])
+def test_sk71_al_cargar_sabe_si_se_puede_usar(monkeypatch, vc, t, motivo):
+    from vllm.idiotsavant import gdn_cinta
+
+    monkeypatch.setattr(gdn_cinta, "arbol", lambda: False)  # opciones del servidor
+    tt, m = g70.filas_sk71(vc)
+    assert tt == t and (m is None if motivo is None else motivo in m)
+
+
+def test_sk70_y_sk71_juntas_es_error(monkeypatch):
+    monkeypatch.setenv("VLLM_Q4_GEMM_JUNTAS", "1")
+    monkeypatch.setenv("VLLM_Q4_GDN_SK70", "1")
+    monkeypatch.setenv("VLLM_Q4_GDN_SK71", "1")
+    with pytest.raises(ValueError, match="una sola"):
+        g70.al_cargar(torch.nn.Module())
+
+
+def test_pn122_materializar_no_corre_con_el_candidato_y_con_fp32_no_es_silencioso():
+    """_k_materializar (gdn_cinta.py) castea el estado a fp16. Con el Qwen4 no corre:
+    solo se lanza en modo align (cache de prefijos) y servir_q4.sh la apaga. Si
+    alguien la prende, _init_meta corta con un AssertionError ante el estado fp32
+    antes de lanzar nada: no hay perdida en silencio."""
+    from vllm.idiotsavant import gdn_cinta
+
+    servir = (pathlib.Path(__file__).resolve().parents[2]
+              / "tools/idiotsavant/qwen4_looped/servir_q4.sh").read_text()
+    assert "--no-enable-prefix-caching" in servir
+    capa = SimpleNamespace(_g122_cinta=torch.zeros(1),
+                           kv_cache=(None, torch.zeros(2, 16, 128, 128)))
+    ctx = SimpleNamespace(mamba_group_ids=[0])
+    kvc = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["l"])])
+    gdn_cinta._meta.ssm_addrs = None
+    with pytest.raises(AssertionError, match="fp16"):
+        gdn_cinta._init_meta(ctx, kvc, {"l": capa})
+
+
 def test_geometria():
     norma = SimpleNamespace(activation="sigmoid", norm_before_gate=True,
                             group_size=None, bias=None, eps=1e-6)
@@ -179,14 +301,15 @@ def test_geometria():
     assert "norma" in g70.motivo_geometria(capa)
 
 
-def test_modelo_chico_con_las_llaves(monkeypatch):
+@pytest.mark.parametrize("llave", ["VLLM_Q4_GDN_SK70", "VLLM_Q4_GDN_SK71"])
+def test_modelo_chico_con_las_llaves(monkeypatch, llave):
     """Con las llaves, el modelo chico llama a al_cargar y no toca capas sin juntar."""
     import test_q4_vllm_vs_hf as hf
 
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
     monkeypatch.setenv("VLLM_Q4_GEMM_JUNTAS", "1")
-    monkeypatch.setenv("VLLM_Q4_GDN_SK70", "1")
+    monkeypatch.setenv(llave, "1")
     vistos = []
     original = g70.al_cargar
     monkeypatch.setattr(g70, "al_cargar", lambda mod: (vistos.append(mod),
@@ -210,14 +333,15 @@ def _cc_despues_del_gancho(monkeypatch, llaves):
     from vllm.config.compilation import CompilationMode
     from vllm.model_executor.models import config as mc
 
-    for v in ("VLLM_Q4_GDN_SIN_CEROS", "VLLM_Q4_GDN_SK70"):
+    for v in ("VLLM_Q4_GDN_SIN_CEROS", "VLLM_Q4_GDN_SK70", "VLLM_Q4_GDN_SK71"):
         monkeypatch.setenv(v, "1" if v in llaves else "0")
     cc = CompilationConfig(mode=CompilationMode.VLLM_COMPILE)
     # solo el tramo del gancho: lo demas de verify_and_update_config pide un modelo
-    if any(v in llaves for v in ("VLLM_Q4_GDN_SIN_CEROS", "VLLM_Q4_GDN_SK70")):
+    if llaves:
         g70.sumar_op_de_corte(cc)
     texto = pathlib.Path(mc.__file__).read_text()
-    assert "if envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70:" in texto
+    assert ("if (envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70\n"
+            "                or envs.VLLM_Q4_GDN_SK71):") in texto
     cc.set_splitting_ops_for_v1(all2all_backend="allgather_reducescatter")
     return cc
 
@@ -237,7 +361,7 @@ def test_apagadas_la_lista_y_la_huella_son_las_de_siempre(monkeypatch):
     assert "_attention_ops" not in vars(cc)
     assert cc.splitting_ops == base.splitting_ops
     assert cc.compute_hash() == base.compute_hash()
-    for llave in ("VLLM_Q4_GDN_SIN_CEROS", "VLLM_Q4_GDN_SK70"):
+    for llave in ("VLLM_Q4_GDN_SIN_CEROS", "VLLM_Q4_GDN_SK70", "VLLM_Q4_GDN_SK71"):
         on = _cc_despues_del_gancho(monkeypatch, (llave,))
         assert g70.OP in on.splitting_ops and on.splitting_ops_contain_attention()
         assert g70.OP not in CompilationConfig._attention_ops

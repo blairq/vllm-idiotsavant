@@ -806,7 +806,8 @@ class Qwen4ExpForCausalLM(
 
             gemm_juntas_q4.juntar_modelo(self)
         # [SK-70] el GDN en decode sin rellenos o en un kernel (despues de juntar).
-        if envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70:
+        if (envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70
+                or envs.VLLM_Q4_GDN_SK71):
             from vllm.idiotsavant import gdn_sk70_q4
 
             gdn_sk70_q4.al_cargar(self)
