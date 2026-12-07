@@ -72,7 +72,8 @@ def al_cargar(modelo: nn.Module) -> int:
         raise ValueError(f"[Q4 AR att] VLLM_Q4_AR_ATT=1 pide TP=2 (TP={tp})")
     capas, fallas = [], []
     for nombre, m in modelo.named_modules():
-        if type(m).__name__ != CLASE_CAPA or "mtp" in nombre:
+        if (CLASE_CAPA not in {c.__name__ for c in type(m).__mro__}
+                or "mtp" in nombre):
             continue
         lin = _linea(m)
         if lin is None or not getattr(lin, "reduce_results", False):

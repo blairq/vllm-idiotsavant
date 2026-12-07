@@ -77,7 +77,9 @@ def al_cargar(modelo: nn.Module) -> int:
         raise ValueError("[Q4 SIG] VLLM_Q4_QSA_SIG=1 pide VLLM_Q4_A8=1")
     marcadas, fallas, mtp = 0, [], 0
     for nombre, m in modelo.named_modules():
-        if type(m).__name__ != CLASE_QSA:
+        # Por la jerarquia, no por la clase exacta: con VLLM_Q4_KV_INT8 la capa es
+        # Qwen4QSAKVInt8, subclase de Qwen4ExpQSAAttention (corrida del 07-12).
+        if CLASE_QSA not in {c.__name__ for c in type(m).__mro__}:
             continue
         if "mtp" in nombre:
             mtp += 1

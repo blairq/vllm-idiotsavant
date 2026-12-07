@@ -68,7 +68,8 @@ def al_cargar(modelo: nn.Module) -> int:
         )
     marcadas, fallas = 0, []
     for nombre, m in modelo.named_modules():
-        if type(m).__name__ != CLASE_CAPA or not hasattr(m.mlp, "experts"):
+        if (CLASE_CAPA not in {c.__name__ for c in type(m).__mro__}
+                or not hasattr(m.mlp, "experts")):
             continue
         if "mtp" in nombre:
             continue

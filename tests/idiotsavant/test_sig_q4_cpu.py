@@ -200,6 +200,23 @@ def test_sin_a8_rechaza(monkeypatch):
         sig_q4.al_cargar(_modelo(a8_q4.clase_a8()))
 
 
+class Qwen4QSAKVInt8(Qwen4ExpQSAAttention):
+    """Doble de la subclase de VLLM_Q4_KV_INT8 (qsa_kv_int8.py)."""
+
+
+def test_con_la_kv_int8_marca_la_subclase(llave):
+    """Con VLLM_Q4_KV_INT8 las capas son Qwen4QSAKVInt8: al_cargar las marca igual
+    (la corrida con todo del 07-12 corto con "sin capas QSA en el tronco")."""
+    md = _modelo(a8_q4.clase_a8())
+    for capa in md.layers:
+        nueva = Qwen4QSAKVInt8()
+        nueva.attn_output_gate, nueva._q4_sig = True, False
+        nueva.o_proj = capa.self_attn.o_proj
+        capa.self_attn = nueva
+    assert sig_q4.al_cargar(md) == 2
+    assert all(c.self_attn._q4_sig for c in md.layers)
+
+
 def test_sin_qsa_rechaza(llave):
     with pytest.raises(ValueError, match="sin capas QSA"):
         sig_q4.al_cargar(nn.Module())
