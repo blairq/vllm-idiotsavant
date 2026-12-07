@@ -17,6 +17,10 @@ sk46 (sk45 partido en P piezas por token, el de VLLM_Q4_KV_INT8): con T = 1 y TP
 (maximos y pasada B) cuando P > 1. Antes de medir, cada configuracion tiene que dar los
 bits de sk45_emu.
 
+Verificacion (DFlash2, hasta 8 filas): sk46 con T = 2, 4 y 8 y el TP de
+``elegir_piezas``, y sk58 (un bloque por fila, causal_max = -1) con T = 1, 2, 4 y 8,
+las mismas listas; los dos dan antes los bits de sk45_emu.
+
 Prefill con VLLM_Q4_QSA_PREFILL_SK, T = 2048 tokens sobre una KV de 4096 (BS = 16):
 
 - lista causal (pos 0..2047, lo que el indexador elige ahi): sk46 con P = 1 contra
@@ -195,6 +199,10 @@ def main() -> None:
                 torch.from_numpy(idx9n).to(dev),
                 torch.zeros(9, dtype=torch.int32, device=dev), q8_9, mqb9, idx9n),
         }
+        for tv in (2, 4, 8):           # verificacion (DFlash2: hasta 8 filas)
+            a = casos46[9]
+            casos46[tv] = (a[0][:tv], a[1][:tv], a[2][:tv], a[3][:tv], a[4][:tv],
+                           a[5][:tv], a[6][:tv])
         esp46 = (torch.empty((9, 33, 16), dtype=torch.int32, device=dev),
                  torch.zeros((9, 8 * 256 + 8), dtype=torch.int64, device=dev),
                  torch.zeros(9, dtype=torch.int32, device=dev))
@@ -213,6 +221,22 @@ def main() -> None:
 
         medidas46 = [(1, tp) for tp in (1, 2, 3, 4, 33)]
         medidas46 += [(9, Q.elegir_piezas(9, sms)[0]), (9, 33)]
+        medidas46 += [(tv, Q.elegir_piezas(tv, sms)[0]) for tv in (2, 4, 8)]
+
+        # sk58 (un bloque por fila, dos por SM) con T = 1, 2, 4, 8 y las listas de sk46:
+        # la otra opcion para la verificacion (causal_max = -1: todas las filas).
+        k58v = Kernel("sk58_qsa_prefill.cu", "sk58_qsa_prefill", warps=4)
+        pos58 = torch.full((9,), 1 << 20, dtype=torch.int64, device=dev)
+
+        def l58(tokens):
+            q8x, mqx, idxx, t2rx = casos46[tokens][:4]
+
+            def f(i):
+                k58v.lanzar((tokens, 1), [q8x, mqx, pools45[i], idxx, t2rx, bt, pos58,
+                                          out46, *ent45, -1], shared=Q.SHARED_PREFILL)
+            return f
+
+        medidas58 = (1, 2, 4, 8)
         for tokens, tp in medidas46:
             l46(tokens, tp)(0)
             torch.cuda.synchronize()
@@ -226,6 +250,18 @@ def main() -> None:
                          f"de sk45_emu y deja las sumas en cero")
             if not ok:
                 raise SystemExit("sk46 no coincide con sk45_emu: no se mide")
+
+        for tokens in medidas58:
+            l58(tokens)(0)
+            torch.cuda.synchronize()
+            _, _, _, _, q8n, mqn, idxn = casos46[tokens]
+            esperado = R.sk45_emu(q8n, mqn, pool, idxn, np.zeros(tokens, np.int32),
+                                  np.arange(npag, dtype=np.int32)[None], bs, blk45)
+            ok = np.array_equal(out46[:tokens].cpu().numpy().view(np.uint16), esperado)
+            panel.anotar(f"{'ok' if ok else 'MAL'} sk58 T={tokens} da los bits de "
+                         f"sk45_emu")
+            if not ok:
+                raise SystemExit("sk58 no coincide con sk45_emu: no se mide")
 
         # Prefill (VLLM_Q4_QSA_PREFILL_SK): T = 2048 sobre una KV de 4096.
         import sk57_emu as C
@@ -285,7 +321,7 @@ def main() -> None:
 
         medidas_p = [("sk46", "causal"), ("sk57", "causal"), ("sk46", "elegida"),
                      ("sk57+sk58", "elegida"), ("sk58", "elegida")]
-        muestra = np.r_[0:4, 1000, 2045:2048, 2048:2051, 2600]   # muestra para la emulacion
+        muestra = np.r_[0:4, 1000, 2045:2048, 2048:2051, 2600]
         for lista in ("causal", "elegida"):
             posn, idxn = listas[lista][:2]
             lp("sk46", lista)(0)
@@ -338,7 +374,9 @@ def main() -> None:
                           *((f"sk46 T={tk} TP={tp} P={-(-33 // tp)}", l46(tk, tp))
                             for tk, tp in medidas46),
                           *((f"{c} T={tp_} lista {lista}", lp(c, lista))
-                            for c, lista in medidas_p)):
+                            for c, lista in medidas_p),
+                          *((f"sk58 T={tk} (un bloque por fila)", l58(tk))
+                            for tk in medidas58)):
             for regimen, n in (("caliente", 1), ("frio", POOLS_FRIOS)):
                 med, mn = medir(f, n)
                 res[f"{nombre} {regimen}"] = {"us_mediana": med, "us_min": mn}
