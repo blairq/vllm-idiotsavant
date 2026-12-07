@@ -1163,6 +1163,7 @@ class GuardarResiduo(referencia.Observador):
     def fin_paso(self, paso) -> None:
         if paso.tipo == "capa" and self.buf is not None:
             np.save(self.dir / f"{paso.nombre}.npy", self.buf)
+            referencia.soltar_paginas(self.dir / f"{paso.nombre}.npy")
             self.buf = None
 
 

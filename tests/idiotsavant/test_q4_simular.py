@@ -591,3 +591,55 @@ def test_largo_inicio_toma_los_primeros_tokens():
         referencia.ventanas(a)
     a.largo_inicio, a.largo = 16, 0
     np.testing.assert_array_equal(referencia.ventanas(a)[0], todo[:2, :16])
+
+
+@pytest.mark.parametrize("n", [8, 20])
+def test_las_primeras_posiciones_no_dependen_del_largo(chico, tmp_path, n):
+    """Causalidad: los estados de las primeras posiciones son los mismos con
+    ventanas dentro del presupuesto del indexador (8) o de 20 y con 40 tokens
+    (fp32, CPU), en cada capa."""
+    corto = chico.ids[:, :n]
+    c = referencia.Corrida(chico.mod, corto, tmp_path / "c", chico.pasos, micro=MICRO,
+                           conservar=chico.todos).correr()
+    peor = {}
+    for paso in chico.todos:
+        a = estado(c, paso)
+        b = estado(chico.ref, paso)[:, :n]
+        peor[paso] = float(np.abs(a - b).max() / np.abs(b).max())
+    assert max(peor.values()) < 1e-5, peor
+
+
+def _paginas_en_cache(ruta) -> int:
+    """Paginas del archivo que estan en la cache (mincore sobre un mmap)."""
+    import ctypes
+    import mmap
+
+    n = ruta.stat().st_size
+    pag = mmap.PAGESIZE
+    with open(ruta, "rb") as f:
+        m = mmap.mmap(f.fileno(), n, access=mmap.ACCESS_COPY)
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+            buf = ctypes.create_string_buffer((n + pag - 1) // pag)
+            base = ctypes.c_char.from_buffer(m)
+            assert libc.mincore(ctypes.addressof(base), n, buf) == 0
+            del base
+            return sum(b & 1 for b in buf.raw)
+        finally:
+            m.close()
+
+
+def test_soltar_paginas_saca_el_archivo_de_la_cache(tmp_path):
+    """Un estado escrito y bajado deja de ocupar cache de paginas (lo que cuenta
+    contra MemoryMax del scope); un archivo que no existe no es error."""
+    ruta = tmp_path / "e.npy"
+    mm = np.lib.format.open_memmap(ruta, "w+", np.float32, (64, 4096))
+    mm[:] = 1.0
+    mm.flush()
+    del mm
+    assert _paginas_en_cache(ruta) > 0
+    referencia.soltar_paginas(ruta)
+    assert _paginas_en_cache(ruta) == 0
+    assert np.load(ruta)[3, 7] == 1.0
+    referencia.soltar_paginas(tmp_path / "no_esta.npy")

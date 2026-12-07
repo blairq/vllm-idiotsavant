@@ -117,6 +117,19 @@ FAMILIAS = {
 }
 
 
+def soltar_paginas(ruta) -> None:
+    """Saca de la cache de paginas un archivo ya escrito (y bajado) o ya leido: en un
+    scope con MemoryMax la cache de los estados cuenta contra el limite."""
+    if not hasattr(os, "posix_fadvise") or not os.path.exists(ruta):
+        return
+    fd = os.open(ruta, os.O_RDONLY)
+    try:
+        os.fdatasync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+
+
 @functools.cache
 def _cabecera(ruta: str) -> tuple[dict, int]:
     """Cabecera de un safetensors y el desplazamiento donde empiezan los datos."""
@@ -559,6 +572,7 @@ class Corrida:
             mm[s0:s1] = self.a_numpy(lotes(s0, s1))
         mm.flush()
         del mm
+        soltar_paginas(tmp)
         os.replace(tmp, self.dir / f"{nombre}.npy")
 
     def _modulo(self, paso: Paso) -> nn.Module:
@@ -591,6 +605,9 @@ class Corrida:
             return y
 
         self._escribir(paso.nombre, self.mod.ancho, lotes)
+        lee = None
+        for n in paso.lee:
+            soltar_paginas(self.dir / f"{n}.npy")
         for a in asas:
             a.remove()
         modulo = None
@@ -672,6 +689,7 @@ class Corrida:
                 r["top_lp"][s, p0:q1] = v[: q1 - p0].half().cpu().numpy()
                 real = lp[: q1 - p0].gather(-1, ids[s, p0 + 1 : q1 + 1, None])
                 r["lp_real"][s, p0:q1] = real.squeeze(-1).cpu().numpy()
+        soltar_paginas(self.dir / f"{self.pasos[-1].nombre}.npy")
         for o in self.obs:
             o.fin_paso(self.paso_final)
         np.savez(ruta.with_suffix(".tmp.npz"), **r)
