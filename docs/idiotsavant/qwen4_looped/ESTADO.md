@@ -234,7 +234,7 @@ Total: hasta ~120 lanzamientos por paso, ~0,4 ms de 11,5 (estimado). El de la QS
 el único dentro de esta rama; los de la HC y el GDN van con su dueño. Sin tocar sus
 archivos desde aquí.
 
-### SK-61bf: compuerta de la QSA + H2048 + int8 (`VLLM_Q4_QSA_SIG`, 2026-12-07, escrito, sin placa)
+### SK-61bf: compuerta de la QSA + H2048 + int8 (`VLLM_Q4_QSA_SIG`, 2026-12-07, kernel medido en la placa, modelo sin correr)
 
 `kernels/cuda/sk61bf_sig_had_q8.cu`, `vllm/idiotsavant/sig_q4.py`, llave `--qsa-sig`
 (prende `--a8`). Con A8, la salida de la QSA hacía `attn * sigmoid(gate)` (Triton de
@@ -263,8 +263,15 @@ Estimado (sin medir): SK-61bf ≈ SK-42bf (~4 us; el paso 0 son ~23 operaciones 
 elemento y una carga más de 4 KB por fila) y se quita el Triton (~2–3 us en grafo):
 ~25 us por paso. Pruebas: CPU (`test_sig_q4_cpu.py`, `test_llave_qsa_sig_q4.py`)
 pasan; placa (`test_sk61bf.py`: bit a bit, grafo, contra Inductor, tiempos con 1, 2,
-4 y 8 filas; fuente `sk61` de `tiempos_q4.py`) y la batería
+4 y 8 filas; fuente `sk61` de `tiempos_q4.py`) corrió; la batería
 (`pruebas_q4.py base --router-sk --a8 --qsa-sig --fondo`) sin correr.
+
+**Medido en la placa (07-12)** (commit `3f94f33b5d`, las dos 3090, `PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider tests/idiotsavant/test_sk61bf.py`, salida `datos/t/kernels/sk60/placa_sk61bf_2026-12-07.log`):
+9 pasan; contra Inductor con 1, 8 y 300 filas, 0 distintos en x, en int8 y en la
+escala (mejor que el paso de int8 que se esperaba). En grafo, us: 1 fila SK-61bf 4,53 |
+Inductor + SK-42bf 5,29 | SK-42bf solo 4,15; 8 filas 4,56 | 5,38 | 4,19. Ahorra ~0,8 us
+por capa QSA (~8 us por paso con 10 capas), no los ~25 estimados: el Triton de la
+compuerta costaba ~1,1 us en grafo, no 2–3.
 
 ### B (MoE en dos lanzamientos): la cuenta dice que no (2026-12-07, sin escribir)
 
@@ -301,7 +308,7 @@ escribe. Lo que sí conviene, sin tocar Marlin MoE:
 Para cerrar la duda con T > 1 hace falta medir Marlin MoE W4A8 (`a8_q4.moe_nucleo`)
 con 1, 2, 4 y 8 filas y pesos fríos (prueba sin escribir).
 
-### D: suma de los 9 slots dentro de la suma entre placas (`VLLM_Q4_SUMA_SLOTS`, 2026-12-07, escrito, sin placa)
+### D: suma de los 9 slots dentro de la suma entre placas (`VLLM_Q4_SUMA_SLOTS`, 2026-12-07, kernel medido en la placa, modelo sin correr)
 
 SK-24bfs (`kernels/cuda/sk24bfs_ar_slots.cu`, `vllm/idiotsavant/suma_slots_q4.py`,
 llave `--suma-slots`, pide A8 y `--ar-moe-i8`): con menos de 64 filas, la op del MoE
@@ -314,9 +321,16 @@ hoy (emulación `sk24bfs_emu.py`; la prueba de la placa compara contra `moe_sum`
 SK-24bf). Con 64 filas o más, moe_sum + SK-24bf/i8 como sin la llave. El decoder pierde
 `q4_ar_moe` en esas capas (la suma ya va adentro). Sin P2P: error (no hay repliegue).
 FP: 72 add + 4 cvt + 4 sumas bf16x2 por vuelta, `--estricto` ok, 46 registros.
-Pruebas CPU pasan; `test_suma_slots_q4.py` (dos placas) sin correr.
+Pruebas CPU pasan.
 
-### Router de 1 a 8 filas: SK-43bfm (`VLLM_Q4_ROUTER_M`, 2026-12-07, escrito, sin placa)
+**Medido en la placa (07-12)** (commit `3f94f33b5d`, las dos 3090, `PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider tests/idiotsavant/test_suma_slots_q4.py`, salida `datos/t/kernels/sk60/placa_suma_slots_2026-12-07.log`):
+7 pasan; 0 distintos de hoy (moe_sum + SK-24bf) con 1, 2, 4, 8 y 63 filas en los dos
+rangos, también en grafo. us por capa en grafo (rango 0; el 1 igual a 0,02): 1 fila
+hoy 8,95 / SK-24bfs 7,67; 2 filas 9,32 / 8,22; 4 filas 10,32 / 9,02; 8 filas 12,34 /
+11,29. Ahorra 1,0–1,3 us por capa MoE (~0,05 ms por paso en 40 capas; se estimaban
+~2,4 us).
+
+### Router de 1 a 8 filas: SK-43bfm (`VLLM_Q4_ROUTER_M`, 2026-12-07, kernel medido en la placa, modelo sin correr)
 
 **Dónde se va el tiempo de SK-43bf** (medido el 06-12 por fases, us con 1 / 9 / 36
 filas: fase 1 3,9 / 10,3 / 26,7; fase 2 +3,0 / +11,1 / +15,9; fase 3 +1,9 / +2,6 / +9,2;
@@ -341,9 +355,17 @@ medir: ~7-8 us con 8 filas (hoy 22,8 por capa en el perfil dflash) y ~6 con 1 (h
 8,8): ~15 us x 40 capas ≈ 0,6 ms por paso de verificación. Cableado: `moe_q4.router_sk`
 con `VLLM_Q4_ROUTER_M` (pide `VLLM_Q4_ROUTER_SK`; el kernel se compila al cargar, si
 no, error), llave `--router-m`, fila `llave router M`. Pruebas CPU pasan;
-`test_sk43bfm.py` sin correr.
+`test_sk43bfm.py` corrió.
 
-### Expertos del MoE A8 con 1 a 8 filas (2026-12-07, prueba escrita, sin placa)
+**Medido en la placa (07-12)** (commit `3f94f33b5d`, las dos 3090, `PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider tests/idiotsavant/test_sk43bfm.py`, salida `datos/t/kernels/sk60/placa_sk43bfm_2026-12-07.log`):
+16 pasan: bit a bit con la emulación de SK-43bf (1, 2, 3, 5 y 8 filas, bloque 8 y 16),
+con empates y la fila de ceros, igual a SK-43bf con las mismas entradas, 50 lanzamientos
+y grafo. us por llamada en grafo con 16 routers fríos, SK-43bfm / SK-43bf: 1 fila
+7,88 / 9,36; 2 filas 8,40 / 12,96; 4 filas 9,73 / 20,35; 8 filas 12,70 / 21,29. Peor que
+lo estimado (7–8 us con 8 filas): ahorra 8,6 us por capa con 8 filas (~0,34 ms por paso
+de verificación en 40 capas) y 1,5 us con 1.
+
+### Expertos del MoE A8 con 1 a 8 filas (2026-12-07, medido en la placa)
 
 `test_moe_a8_filas.py` (fuente `moe8` de `tiempos_q4.py`): el dato que falta para el
 costo de los expertos en la verificación (1,74 ms por paso en el perfil dflash) y para
@@ -352,7 +374,22 @@ fríos, el MoE A8 entero contra solo los 2 Marlin + SK-23bf, con filas distintas
 las T filas iguales (los mismos 9 expertos: lo más que puede dar juntar). Si con 8 filas
 iguales cuesta casi lo de 1, el costo es leer pesos y juntar filas sirve en la medida en
 que los borradores compartan expertos; si cuesta lo de 8 distintas, el Marlin no
-aprovecha el bloque y no. Sin correr.
+aprovecha el bloque y no.
+
+**Medido en la placa (07-12)** (commit `3f94f33b5d`, las dos 3090, `PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant -p no:cacheprovider tests/idiotsavant/test_moe_a8_filas.py`, salida `datos/t/kernels/sk60/placa_moe8_2026-12-07.log`),
+us por llamada en grafo, 4 capas frías:
+
+| T | MoE A8 entero | 2 Marlin + SK-23bf, filas distintas | ídem, filas iguales |
+|---|---|---|---|
+| 1 | 40,60 | 24,33 (9 expertos) | 24,37 (9) |
+| 2 | 50,33 | 30,43 (17) | 25,88 (9) |
+| 4 | 72,27 | 44,60 (32) | 28,92 (9) |
+| 8 | 97,79 | 69,45 (59) | 30,91 (9) |
+
+El costo es leer pesos: ~0,9 us por experto distinto de más ((69,45 − 24,33) / 50), y
+con 8 filas iguales cuesta casi lo de 1 (+6,6 us). Juntar filas que comparten experto
+ya lo hace el Marlin (el bloque); lo que se puede ganar depende de cuántos expertos
+compartan de verdad los borradores de la verificación, no del kernel.
 
 ### Suma de la atención del decode por P2P (`VLLM_Q4_AR_ATT`, 2026-12-07, bit a bit con NCCL en la placa; modelo sin correr)
 
@@ -381,7 +418,7 @@ si `reduce_results` es False). La usan `sig_q4.o_proj` (SK-61bf) y la tiene que 
 `gdn_sk70_q4.out_proj_q8` de `wt/micro` en vez de su copia de la reducción; con
 `--ar-att` las dos devuelven la parte sin sumar y suma el decoder. Con 2 placas la suma es un solo redondeo de a+b
 (conmutativo): tiene que dar los mismos bits que NCCL. **Medido en la placa (07-12, las
-dos 3090, commit `ff98ae6cbb`, el kernel; el gancho de entonces estaba en `ar_int8`):** `test_ar_att_q4.py` da 0 elementos distintos de NCCL
+dos 3090, commit `ff98ae6cbb`, el kernel; el gancho de entonces estaba en `ar_int8`; vuelta a correr el 07-12 con el commit `3f94f33b5d`, ya con la suma en `placas_q4`: 6 pasan, salida `datos/t/kernels/sk60/placa_ar_att_2026-12-07b.log`):** `test_ar_att_q4.py` da 0 elementos distintos de NCCL
 y de la suma de torch en los dos rangos con 1, 2, 7 y 63 filas de 2048 y 5 de 192, y
 lo mismo grabado en un grafo CUDA y repetido 3 veces (corrida junto con
 `test_sk60.py`: 49 pasaron en 13 s). Comando: `PATH=/usr/local/cuda/bin:$PATH
