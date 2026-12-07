@@ -166,6 +166,7 @@ if TYPE_CHECKING:
     VLLM_Q4_KV_INT8: bool = False
     VLLM_Q4_QSA_PREFILL_SK: bool = False
     VLLM_Q4_PLE_CONV_SK: bool = False
+    VLLM_Q4_VERIF_VOLCAR: str = ""
     VLLM_Q4_A8: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
@@ -1452,6 +1453,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # lanzamiento (vllm/idiotsavant/ple_conv_q4.py); el prefill sigue por torch. Con mas
     # de 7 borradores es error al arrancar. Apagado: el camino del fork, sin cambios.
     "VLLM_Q4_PLE_CONV_SK": lambda: os.getenv("VLLM_Q4_PLE_CONV_SK", "0") == "1",
+    # Prueba de exactitud de la verificacion (verif_exacta_q4.py): carpeta donde el
+    # runner V2 vuelca el top de logits de cada fila de cada paso con borradores
+    # (vllm/idiotsavant/verif_volcado_q4.py). Vacia: apagada, el runner no cambia.
+    "VLLM_Q4_VERIF_VOLCAR": lambda: os.getenv("VLLM_Q4_VERIF_VOLCAR", ""),
     # Qwen4 (qwen4_exp): el checkpoint rotado (residual_rotation modo entrada_q4,
     # datos/q4-w4r) con activaciones int8 rotadas en las lineales int4 y en los
     # expertos (Marlin W4A8, SK-42bf/SK-42bfr/SK-23bf; vllm/idiotsavant/a8_q4.py).

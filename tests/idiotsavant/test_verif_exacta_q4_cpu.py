@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: Apache-2.0
+"""La prueba de exactitud de la verificacion (verif_exacta_q4.py) de punta a punta en
+CPU, con el modelo chico (``q4_chico``, por transformers) en lugar de los dos
+servidores.
+
+Que garantiza:
+
+* El volcado de verdad (``verif_volcado_q4.volcar``, el que llama el runner V2) con un
+  lote armado como el de dflash: los archivos que lee el script, en lista y en arbol
+  (``padre_filas``).
+* Arranque A simulado: generacion greedy con borradores (algunos aciertan, otros no),
+  verificacion de todas las filas con el modelo chico, aceptacion por el camino.
+  Arranque B simulado: un servidor de trace replay que responde con el formato de
+  completions (top-k por paso, ``token_ids``) y las metricas de pasos.
+* Con el mismo modelo en los dos lados, todas las filas (aceptadas y rechazadas) dan
+  ok, y ``decode uno por vez`` cuadra; si una fila rechazada del volcado tiene otros
+  logits, la fila de la ventana y el resumen dan MAL.
+* Lo que el script rechaza: raiz que no es el ultimo aceptado, mas de un pedido por
+  paso, fila a otra profundidad que su posicion.
+
+    VLLM_TARGET_DEVICE=cpu CUDA_VISIBLE_DEVICES= .venv/bin/python -m pytest -q \\
+        --confcutdir=tests/idiotsavant -p no:cacheprovider \\
+        tests/idiotsavant/test_verif_exacta_q4_cpu.py
+"""
+
+import pathlib
+import sys
+import types
+
+import numpy as np
+import pytest
+import torch
+
+RAIZ = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+import verif_exacta_q4 as V  # noqa: E402
+
+from vllm.idiotsavant import verif_volcado_q4  # noqa: E402
+
+pytest.importorskip("transformers.models.qwen4_moe")
+ARBOL = [-1, 0, 1, 2, 0, 4, 1, 6]       # dos ramas desde la raiz y una desde la fila 1
+LISTA = [-1, 0, 1, 2, 3, 4, 5, 6]
+
+
+@pytest.fixture(scope="module")
+def modelo():
+    import test_q4_vllm_vs_hf as hf
+
+    oraculo = hf.armar_oraculo()
+
+    def logits(ids):
+        with torch.no_grad():
+            return oraculo(input_ids=torch.tensor([ids])).logits[0, -1].float()
+
+    return logits
+
+
+class Panel:
+    def __init__(self):
+        self.filas, self.prueba = [], ""
+
+    def anotar(self, fila):
+        self.filas.append(fila)
+
+
+class ServidorA:
+    """dflash simulado: borradores en arbol (``padre``), todas las filas
+    verificadas con el modelo y volcadas por ``verif_volcado_q4.volcar``; acepta
+    el camino greedy."""
+
+    def __init__(self, logits, carpeta, padre, semilla=0, arbol=False):
+        self.logits, self.carpeta, self.padre = logits, str(carpeta), padre
+        self.rng = np.random.default_rng(semilla)
+        self.arbol = arbol
+
+    def _paso(self, seq):
+        p0, n = len(seq) - 1, len(self.padre)
+        toks, filas_logits = [seq[-1]], []
+        caminos = [[seq[-1]]]
+        for i in range(1, n):
+            base = caminos[self.padre[i]]
+            greedy = int(self.logits(seq[:-1] + base).argmax())
+            t = greedy if self.rng.random() < 0.6 else int(self.rng.integers(320))
+            toks.append(t)
+            caminos.append(base + [t])
+        filas_logits = torch.stack([self.logits(seq[:-1] + c) for c in caminos])
+        lote = types.SimpleNamespace(
+            num_reqs=1, num_draft_tokens=n - 1, req_ids=["r"],
+            cu_num_logits_np=np.array([0, n]), logits_indices=torch.arange(n),
+            positions=torch.tensor([p0 + len(c) - 1 for c in caminos]),
+            input_ids=torch.tensor(toks))
+        if self.arbol:
+            lote.padre_filas = torch.tensor(self.padre, dtype=torch.int32)
+        verif_volcado_q4.volcar(filas_logits, lote, self.carpeta)
+        # aceptar: desde la raiz, el hijo cuyo token es el greedy de la fila actual
+        actual, gen = 0, []
+        while True:
+            g = int(filas_logits[actual].argmax())
+            gen.append(g)
+            hijos = [i for i in range(n) if self.padre[i] == actual and toks[i] == g]
+            if not hijos:
+                return gen
+            actual = hijos[0]
+
+    def generar(self, nombre, ids, max_tokens, limite):
+        seq = list(ids)
+        while len(seq) - len(ids) < max_tokens:
+            seq += self._paso(seq)
+        gen = seq[len(ids):]
+        return {"ids": gen, "generados": len(gen)}
+
+
+class ServidorB:
+    """Trace replay simulado: cada token forzado es un paso de una fila del modelo."""
+
+    def __init__(self, logits):
+        self.logits = logits
+        self.pasos = self.uno = self.tokens = 0
+
+    def texto_metricas(self):
+        return (f'vllm:iteration_tokens_total_bucket{{le="1.0"}} {self.uno}\n'
+                f"vllm:iteration_tokens_total_count {self.pasos}\n"
+                f"vllm:iteration_tokens_total_sum {self.tokens}\n")
+
+    def _post(self, ruta, cuerpo, timeout):
+        prompt = cuerpo["prompt"]
+        forzado = cuerpo["vllm_xargs"]["trace_decode_token_ids"]
+        k = cuerpo["logprobs"]
+        tops, reales = [], []
+        for t in range(len(forzado)):
+            lp = torch.log_softmax(self.logits(prompt + forzado[:t]), -1)
+            v, i = lp.topk(k)
+            tops.append({f"token_id:{int(a)}": float(b) for a, b in zip(i, v)})
+            reales.append(float(lp[forzado[t]]))
+        self.pasos += len(forzado)
+        self.uno += len(forzado) - 1
+        self.tokens += len(prompt) + len(forzado) - 1
+        return {"choices": [{"token_ids": list(forzado), "logprobs": {
+            "top_logprobs": tops, "token_logprobs": reales}}]}
+
+
+def _correr(modelo, tmp_path, padre, arbol, romper=False):
+    carpeta = tmp_path / "volcado"
+    rng = np.random.default_rng(1)
+    ventanas = [list(map(int, rng.integers(320, size=n))) for n in (24, 31)]
+    panel = Panel()
+    capt = V.generar_con_volcado(ServidorA(modelo, carpeta, padre, arbol=arbol), panel,
+                                 ventanas, carpeta, V.MINIMO_GENERADOS, 60)
+    if romper:   # una fila rechazada con otros logits
+        for cap in capt:
+            filas = V.armar_filas(cap["pasos"], cap["secuencia"])
+            f = next(f for f in filas if not f["aceptada"])
+            cap["pasos"][f["paso"]]["top_ids"][f["fila"]] = np.roll(f["top_ids"], 1)
+    res = V.referencias(ServidorB(modelo), panel, capt, 60)
+    todo = {c: np.concatenate([m[c] for m in res]) for c in res[0]}
+    return panel.filas, todo
+
+
+@pytest.mark.parametrize("padre, arbol", [(LISTA, False), (ARBOL, True)],
+                         ids=["lista", "arbol"])
+def test_mismo_modelo_da_ok(modelo, tmp_path, padre, arbol):
+    filas, todo = _correr(modelo, tmp_path, padre, arbol)
+    assert all(" ok " in f for f in filas), filas
+    assert todo["aceptada"].any() and not todo["aceptada"].all()
+    assert float(todo["kl"].max()) < 1e-6 and todo["top1"].all()
+    assert V.fila_panel("verif resumen", todo)[0]
+
+
+def test_fila_rechazada_distinta_da_mal(modelo, tmp_path):
+    filas, todo = _correr(modelo, tmp_path, LISTA, False, romper=True)
+    assert any(f.startswith("verif ventana 1 MAL") for f in filas), filas
+    ok, fila = V.fila_panel("verif resumen", todo)
+    assert not ok and "MAL" in fila
+
+
+def _paso(pos, tok, padre):
+    return {"pos": np.array(pos), "tok": np.array(tok), "padre": np.array(padre),
+            "top_ids": np.zeros((len(pos), 2), np.int32),
+            "top_lp": np.zeros((len(pos), 2), np.float32)}
+
+
+def test_lo_que_el_script_rechaza(tmp_path):
+    seq = [5, 6, 7, 8]
+    with pytest.raises(V.VolcadoMal, match="ultimo aceptado"):
+        V.armar_filas([_paso([3, 4], [9, 1], [-1, 0])], seq)
+    with pytest.raises(V.VolcadoMal, match="profundidad"):
+        V.armar_filas([_paso([3, 5], [8, 1], [-1, 0])], seq)
+    filas = V.armar_filas([_paso([3, 4, 4, 5], [8, 1, 2, 3], [-1, 0, 0, 2])], seq)
+    pedidos = V.pedidos_referencia(filas, seq)
+    assert sorted(p["filas"] for p in pedidos) == [[0, 1], [0, 2, 3]]
+    np.savez(tmp_path / "r0_000000.npz", req_ids=np.array(["a", "b"]),
+             **{c: v for c, v in _paso([3], [8], [-1]).items()})
+    with pytest.raises(V.VolcadoMal, match="2 pedidos"):
+        V.leer_volcado([tmp_path / "r0_000000.npz"])
+
+
+def test_padres_de_lista():
+    cu = np.array([0, 3, 3, 5])
+    assert verif_volcado_q4.padres_lista(cu).tolist() == [-1, 0, 1, -1, 3]

@@ -389,7 +389,7 @@ de la fila (como `arbol_*` del 27B).
 - Sin escribir ni emular: la máscara del indexador y la compactación. Es la parte grande
   de la etapa 2.
 
-**Prueba de exactitud de la verificación (diseño, sin script).** Qué se compara: cada
+**Prueba de exactitud de la verificación** (escrita: `verif_exacta_q4.py`, volcado `VLLM_Q4_VERIF_VOLCAR`, prueba CPU de punta a punta con el modelo chico; sin correr en la placa; lo que sigue es el diseño). Qué se compara: cada
 fila verificada contra el paso de una fila de su camino.
 
 1. Captura (arranque A, `dflash`): con `VLLM_Q4_VERIF_VOLCAR=DIR` el runner guarda por
