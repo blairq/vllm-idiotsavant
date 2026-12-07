@@ -8,6 +8,7 @@
 //
 // PTX-FP sk47_qsa_escribir: 0
 // SASS-FP sk47_qsa_escribir: 0
+// FORMA-Q4: tp=2 filas=* entrada=bf16 estado=int8
 //
 // Grilla: x = token. 320 hilos = 10 warps, un vector de 256 por warp: warp 0 la K, warp 1
 // la V, warps 2..9 las 8 q. El lane l lleva los elementos 8l..8l+7 (una carga de 16 bytes).

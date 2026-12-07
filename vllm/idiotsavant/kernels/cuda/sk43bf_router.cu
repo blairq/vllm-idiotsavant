@@ -90,6 +90,7 @@
 // un logit.
 // PTX-FP sk43bf_router: aritmetica=350 conversion=4 movimiento=15
 // SASS-FP sk43bf_router: aritmetica=349 conversion=4
+// FORMA-Q4: tp=* filas=* entrada=bf16 estado=-
 #include <stdint.h>
 
 // exp(t) con operaciones IEEE: t = k ln2 + r, 2^k por el polinomio de Taylor de grado 7 en r.

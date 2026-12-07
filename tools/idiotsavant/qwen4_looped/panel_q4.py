@@ -102,6 +102,7 @@ class Panel:
         self.prueba = "-"
         self.ultimo = ""
         self.resultados: list[str] = []
+        self.avisos: list[str] = []
         self._res: list[dict] = []
         self._ultimo_estado = 0.0
         self._lock = threading.Lock()
@@ -210,6 +211,11 @@ class Panel:
         self.dibujar()
 
     def cerrar(self) -> None:
+        # Lo que se sirve distinto de lo decidido a sabiendas (receta_q4): se repite al
+        # final para que no quede perdido entre las filas.
+        for aviso in self.avisos:
+            self.anotar(f"al cierre    {aviso}")
+        self.avisos = []
         self._fin.set()
         with self._lock:
             self.fase, self.fase_t0, self.tope = "fin", time.time(), None

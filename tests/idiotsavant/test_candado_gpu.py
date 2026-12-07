@@ -136,10 +136,30 @@ def test_conftest_falla_rapido_los_de_gpu_y_deja_los_de_cpu(otro_dueno, tmp_path
     (pruebas / "test_solo_cpu.py").write_text(SOLO_CPU)
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                         f"--confcutdir={pruebas}", f"--rootdir={raiz}", str(pruebas)],
-                       capture_output=True, text=True, cwd=raiz, env=os.environ.copy())
+                       capture_output=True, text=True, cwd=raiz,
+                       env={**os.environ, "CUDA_VISIBLE_DEVICES": "0"})
     assert "1 passed, 2 errors" in r.stdout, r.stdout[-2000:]
     assert f"no se corre: la GPU la tiene bateria de prueba pid {otro_dueno.pid}" \
         in r.stdout
+
+
+def test_con_las_placas_tapadas_no_se_pide_el_candado(otro_dueno, tmp_path):
+    """Con CUDA_VISIBLE_DEVICES= (la suite de CPU) ningun test puede tocar la placa:
+    corre aunque otro tenga el candado (el de GPU se salta solo, por no haber CUDA)."""
+    raiz = tmp_path / "arbol"
+    pruebas = raiz / "tests" / "idiotsavant"
+    pruebas.mkdir(parents=True)
+    (raiz / "tools" / "idiotsavant" / "qwen4_looped").mkdir(parents=True)
+    (raiz / "tools" / "idiotsavant" / "qwen4_looped" / "candado_gpu.py").write_text(
+        (HERRAMIENTAS / "candado_gpu.py").read_text())
+    (pruebas / "conftest.py").write_text(
+        (pathlib.Path(__file__).parent / "conftest.py").read_text())
+    (pruebas / "test_solo_cpu.py").write_text(SOLO_CPU)
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                        f"--confcutdir={pruebas}", f"--rootdir={raiz}", str(pruebas)],
+                       capture_output=True, text=True, cwd=raiz,
+                       env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
+    assert "1 passed" in r.stdout and "error" not in r.stdout, r.stdout[-2000:]
 
 
 import shutil  # noqa: E402

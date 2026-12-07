@@ -39,6 +39,7 @@
 //
 // PTX-FP sk42bf_had_q8: aritmetica=3 conversion=1 movimiento=3
 // SASS-FP sk42bf_had_q8: aritmetica=3 conversion=1
+// FORMA-Q4: tp=2 filas=* entrada=bf16 estado=-
 #include <stdint.h>
 
 // x: entrada [T, 2048] bf16 (se leen sus bits), filas de paso sx elementos (multiplo de 8);

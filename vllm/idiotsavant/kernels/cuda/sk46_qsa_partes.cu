@@ -7,6 +7,7 @@
 //
 // PTX-FP sk46_qsa_partes: 0
 // SASS-FP sk46_qsa_partes: 0
+// FORMA-Q4: tp=2 filas=* entrada=bf16 estado=int8
 //
 // Por que: sk45 usa un bloque por token, 1 SM de 82 con T = 1 (99 us por capa). Aca la
 // grilla es (T, P) y la pieza p recorre los tiles [p TP, min(p TP + TP, 33)) de la lista

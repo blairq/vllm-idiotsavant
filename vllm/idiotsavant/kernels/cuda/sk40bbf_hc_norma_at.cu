@@ -31,6 +31,7 @@
 //
 // PTX-FP sk40bbf_hc_norma_at: aritmetica=79 conversion=18 movimiento=19
 // SASS-FP sk40bbf_hc_norma_at: aritmetica=74 conversion=14
+// FORMA-Q4: tp=* filas=* entrada=bf16 estado=-
 #include <cuda_bf16.h>
 #include <stdint.h>
 

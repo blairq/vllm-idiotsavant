@@ -480,7 +480,7 @@ def test_precision_mixta_y_lm_head(chico, tmp_path):
         if k not in {"hc_lectura", "hc_lectura_capas", "hc_ruido", "hc_correccion",
                      "pesos_bf16", "pesos_int8", "int8_grupo", "pesos_capas",
                      "lm_head", "lm_head_pesos", "rotar_capas", "a8_servido",
-                     "atencion_bf16", "ple"}
+                     "atencion_bf16", "ple", "ple_original", "ple_codigos"}
     }
 
 

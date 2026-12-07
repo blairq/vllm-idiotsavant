@@ -44,6 +44,8 @@ CANDIDATA = {
     "hc": "w8a8h16",
     "kv": "int8",
     "ple": "int8",
+    "tp": "2",
+    "activaciones": "bf16",
 }
 
 

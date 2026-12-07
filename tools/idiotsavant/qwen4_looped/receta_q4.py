@@ -32,12 +32,21 @@ import re
 import struct
 
 TP = 2
-# Lo que todavia se sirve distinto de lo decidido, a sabiendas: {pieza: {servido: por
-# que}}. Al llegar el kernel se saca de aca (y se actualiza DECISIONES.md).
+# Lo que todavia se sirve distinto de lo decidido, a sabiendas: {pieza: {servido:
+# (desde, lo que lo cierra, archivo que aparece al unirlo o "")}}. Cuando el archivo
+# existe en el arbol, test_decisiones_q4.py falla hasta que se saque de aca: desde ahi
+# lo servido viejo es MAL (y se actualiza DECISIONES.md en el mismo commit).
 PENDIENTES = {
-    "hc": {"w8fh": "kernel con activacion int8 en desarrollo (wt/hc-a8, --hc-a8)"},
-    "ple": {"fp8": "int8 por fila decidido, sin checkpoint ni kernel todavia"},
+    "hc": {"w8fh": ("2026-12-07", "SK-80 con --hc-a8 (claude/qwen4-hc-a8 25a5f418b5)",
+                    "vllm/idiotsavant/kernels/cuda/sk80_hc_lectura_a8.cu")},
+    "ple": {"fp8": ("2026-12-07",
+                    "tabla int8 por fila: checkpoint y kernel sin escribir", "")},
 }
+
+
+def _pendiente(pieza: str, servido: str) -> str:
+    desde, cierra, _ = PENDIENTES[pieza][servido]
+    return f"pendiente desde {desde}, lo cierra {cierra}"
 
 
 def huella_checkpoint(d: pathlib.Path) -> str:
@@ -103,7 +112,7 @@ def revisar_texto(texto: str, entorno: dict, candidata: dict, esperadas: set[str
     hc = recetas.pop() if len(recetas) == 1 else ("?" if not recetas else "varias")
     m = _marca("hc", hc, candidata["hc"])
     filas.append((m, f"HC {hc}, decidida {candidata['hc']}"
-                  + (f": {PENDIENTES['hc'][hc]}" if m == "AVISO" else "")))
+                  + (f": {_pendiente('hc', hc)}" if m == "AVISO" else "")))
     # checkpoint
     ruta = modelo_servido(texto)
     nombre = pathlib.PurePath(ruta).name if ruta else "?"
@@ -124,7 +133,7 @@ def revisar_texto(texto: str, entorno: dict, candidata: dict, esperadas: set[str
     filas.append((m if sk51 else "MAL",
                   f"PLE {ple or '?'} por sk51 en {sk51} rangos, decidida "
                   f"{candidata['ple']}"
-                  + (f": {PENDIENTES['ple'][ple]}" if m == "AVISO" else "")))
+                  + (f": {_pendiente('ple', ple)}" if m == "AVISO" else "")))
     # llaves
     prendidas = {k for k, v in entorno.items() if k.startswith("VLLM_Q4_") and v == "1"}
     de_mas, faltan = sorted(prendidas - esperadas), sorted(esperadas - prendidas)
@@ -136,7 +145,8 @@ def revisar_texto(texto: str, entorno: dict, candidata: dict, esperadas: set[str
 
 def revisar(log: pathlib.Path, panel, datos: pathlib.Path, entorno: dict,
             candidata: dict, esperadas: set[str]) -> None:
-    """Anota una fila ``receta`` por pieza y corta si alguna es MAL."""
+    """Anota una fila ``receta`` por pieza y corta si alguna es MAL. Los AVISO quedan
+    tambien en ``panel.avisos``: ``Panel.cerrar`` los repite al final de la corrida."""
     texto = log.read_text(errors="replace")
     ruta = modelo_servido(texto)
     d = pathlib.Path(ruta) if ruta else datos / candidata["modelo"]
@@ -145,6 +155,8 @@ def revisar(log: pathlib.Path, panel, datos: pathlib.Path, entorno: dict,
     filas = revisar_texto(texto, entorno, candidata, esperadas, huella, ple)
     for marca, fila in filas:
         panel.anotar(f"receta       {marca} {fila}")
+        if marca == "AVISO" and isinstance(getattr(panel, "avisos", None), list):
+            panel.avisos.append(f"receta       AVISO {fila}")
     malas = [f for m, f in filas if m == "MAL"]
     if malas:
         raise SystemExit("--candidata: lo servido no es lo decidido ("

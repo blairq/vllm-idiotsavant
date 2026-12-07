@@ -35,12 +35,13 @@ CATEGORIAS: list[tuple[str, str]] = [
     # fused_moe_kernel: el MoE de la cabeza MTP, que va por el Triton de vLLM.
     ("Expertos MoE (Marlin MoE; MTP: Triton fused_moe)",
      r"marlin_moe_wna16|^fused_moe_kernel$"),
-    ("All-reduce TP (NCCL, SK-24)",
+    ("All-reduce TP (NCCL, SK-24bf)",
      r"(?i)nccl|cross_device_reduce|all_gather|allgather|^sk24"),
-    ("Router y orden de expertos (topk, SK-43)",
+    ("Router y orden de expertos (topk, SK-43bf)",
      r"topkGating|moe_align|count_and_sort|moe_sum|gemvx|^sk43"),
-    ("HC (Triton del fork, SK-40/41)", r"^_hc_|^sk40|^sk41"),
-    ("A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)",
+    ("HC (Triton del fork, SK-40bbf/41bfm/52bf/53/54/55)",
+     r"^_hc_|^sk40|^sk41|^sk5[2-5]"),
+    ("A8: Hadamard y cuantizacion int8 (SK-23bf/42bf/42bfr)",
      r"^sk2[356]|^sk42|had_q8|_quant_int8|abs_amax_clamp|^sk_fwht"),
     ("GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)",
      r"cutlass_80_wmma|cutlass_80_tensorop_(bf16|s16816gemm_bf16)"
@@ -48,13 +49,13 @@ CATEGORIAS: list[tuple[str, str]] = [
      r"|sm80_xmma_gemm|cublasLt|gemv2T|gemmk1"),
     # Compuerta de salida de la atencion QSA (sigmoide fusionada con el Marlin):
     # una por capa QSA, va con la QSA y no con la compuerta del compartido.
-    ("QSA e indexador (SK-44..47)",
+    ("QSA e indexador (SK-46/47)",
      r"qsa|persistent_topk|qk_rmsnorm_rope|reshape_and_cache|^sk4[4-7]"
      r"|marlin_gemm_mul_sigmoid|q4_a8_q8_sigmoid|^memset32$"),
     ("Compuerta del experto compartido",
      r"dot_kernel|reduce_1Block|sigmoid_kernel_cuda|^triton_poi_fused_mul_sigmoid_view"),
     ("SiLU·mul", r"act_and_mul|silu_kernel"),
-    ("GDN (SK-50)",
+    ("GDN (Triton de FLA)",
      r"gated_delta|causal_conv1d|layer_norm_fwd|gdn|chunk_|solve_tril|recompute_w_u"
      r"|fused_post_conv|l2norm|kkt|merge_16x16|^sk50|^_k_spec$|^_k_meta_spec$"
      r"|^_k_escribir_par$"),

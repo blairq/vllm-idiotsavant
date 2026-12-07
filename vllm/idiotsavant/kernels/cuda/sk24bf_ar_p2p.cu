@@ -42,6 +42,7 @@
 // PTX-FP sk24bf_ar_i8: aritmetica=27 conversion=28 movimiento=4
 // SASS-FP sk24bf_ar_i8: aritmetica=27 conversion=28
 
+// FORMA-Q4: tp=2 filas=* entrada=bf16 estado=-
 #include <cuda_bf16.h>
 #include <stdint.h>
 

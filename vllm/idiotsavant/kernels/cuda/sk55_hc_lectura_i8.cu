@@ -19,6 +19,7 @@
 //      de los 4 streams).
 // Restriccion: dos lecturas no pueden correr a la vez sobre el mismo contador (una por placa, en el
 // stream del modelo).
+// FORMA-Q4: tp=* filas=1 entrada=bf16 estado=-
 #include <cuda_bf16.h>
 #include <stdint.h>
 

@@ -32,6 +32,7 @@
 //
 // PTX-FP sk23bf: aritmetica=203 conversion=25 movimiento=15
 // SASS-FP sk23bf: aritmetica=187 conversion=25
+// FORMA-Q4: tp=2 filas=* entrada=bf16 estado=-
 #include <stdint.h>
 
 __device__ __forceinline__ float exp_det(float t) {

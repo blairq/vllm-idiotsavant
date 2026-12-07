@@ -38,7 +38,11 @@ solo dejaba MTP y n-gramas, y el runner pedía los estados de MTP aunque el mét
 
 ### Kernels que se usan hoy al servir
 
-Ninguno de los propios (`sk*`) está enchufado todavía.
+Sin llaves, ninguno de los propios (`sk*`). Con la candidata corren 10 (sk23bf, sk24bf,
+sk40bbf solo en prefill, sk42bf, sk42bfr, sk43bf, sk46, sk47, sk51, sk55; auditoría del
+07-12, por los registros del servidor: no hay perfil de la candidata). Qué está escrito,
+enchufado, medido o reemplazado: el embudo de [`DECISIONES.md`](DECISIONES.md). La tabla
+de abajo es la del camino sin llaves.
 
 | Pieza | Kernel | De dónde |
 | --- | --- | --- |
@@ -46,7 +50,7 @@ Ninguno de los propios (`sk*`) está enchufado todavía.
 | Expertos del MoE W4A16 | Marlin MoE (`MarlinExperts`) | binarios de v0.29.0 |
 | MoE de la cabeza MTP (BF16) | Triton (`TritonExperts`) | vLLM |
 | GDN, prefill | Triton/FLA | vLLM |
-| GDN, decode de un token | CUDA fundido (`fused_gdn_decode`) | binarios de v0.29.0 |
+| GDN, decode de un token | Triton/FLA (los tres Triton; el CUDA fundido no corre en el Qwen4: auditoría del 07-12, sin perfil) | vLLM |
 | GDN, verificación especulativa | **Triton/FLA**: el CUDA fundido (`fused_gdn_decode_post_conv_mtp`) calcula mal en Qwen4 y se apaga solo para `qwen4_exp` | vLLM |
 | QSA e indexador | Triton del fork (`nvidia/ops/qsa.py`) | fork |
 | Hiperconexión (HC) | Triton del fork (`nvidia/ops/hc.py`) | fork |
@@ -62,8 +66,8 @@ prepared", 2026-12-07); nunca se sirvió con más de un pedido (`--max-num-seqs 
 
 - Simulación W4A8 (C) y el checkpoint rotado con A8; QSA en fp16; KL servida (D3).
 - DFlash2: primera corrida, tap (G4), después reajustarlo contra el modelo servido.
-- Kernels propios: `sk40`–`sk44`, `sk23m`, `sk50` compilan y pasan la auditoría y la
-  emulación en CPU, pero no se enchufaron ni se midieron en la placa.
+- Kernels propios: ver el embudo de `DECISIONES.md` (los de arriba se reemplazaron o
+  quedaron sin enchufar; `sk50`/`sk50b` los rehace SK-70).
 - El camino de n-gramas especulativo no prepara las entradas de la PLE (no arranca).
 - Un test de A1 falla por tolerancia de redondeo fp32: decide el dueño.
 
@@ -198,9 +202,25 @@ medible en prefill.
 
 **`marlin_s16` (PN130) compilado** (no lo estaba en este árbol: `build/` no va a git y
 todos los registros del 06-12 y 07-12 decían `falta=3`; se arma con el comando de
-`COMO_PROBAR.md` en ~32 s). Con la extensión todos los GEMM densos W4A8 (`apply_gptq_marlin_linear`
-con entrada int8 y el down rotado de `rot_down`) van por su kernel, en cualquier
-tamaño de tanda; el MoE fundido no la usa. Mismos interruptores y `--lm-head-bf16`:
+`COMO_PROBAR.md` en ~32 s). **Corrección (07-12, leyendo el código, sin traza):** en el
+Qwen4 el kernel de la extensión NO corre en los GEMM densos W4A8: `a8_q4.gemm_int8`
+llama a `ops.marlin_gemm` de vLLM directo (`vllm/idiotsavant/a8_q4.py:381`) y no pasa
+por `apply_gptq_marlin_linear`, que es donde se elige `_g130.marlin_gemm`
+(`marlin_utils.py:753-755`); el MoE fundido tampoco. Lo único de PN130 que toca el
+camino del Qwen4 es: `procesar_escalas` (`marlin_s16.py:139`, llamado desde
+`marlin_act_int8_process_scales`, `marlin_utils.py:492-493`, que usa
+`MarlinLinearKernel.process_weights_after_loading`, `mixed_precision/marlin.py:167`):
+normaliza por `|s|.max()` y conserva el signo; y `positivizar` (PN125,
+`marlin_w4a8_escalas.py:78-83`), que con la extensión no corrige las escalas negativas.
+Si un checkpoint trajera escalas de grupo negativas, el Marlin de vLLM las leería sin
+signo y daría basura; con escalas positivas (GPTQ propio) todo es igual con o sin la
+extensión, que cuadra con la calidad igual de abajo. El kernel de la extensión sí
+corre en el lm_head servido como PN139 con entrada int8 (`lm_head_int4.py:152`, por
+`apply_gptq_marlin_linear`), no con `--lm-head-bf16`. Falta verificarlo con una traza
+(nombres de kernel en el perfil) y contar escalas negativas en q4-w4r (`gemv_q4.al_cargar`
+las cuenta por rango con `--gemv`). Lo que sigue se escribió creyendo que todos los
+GEMM densos W4A8 iban por su kernel; los números valen, la atribución no.
+ Mismos interruptores y `--lm-head-bf16`:
 decode igual (prosa 156,3 / 6,40 ms, código 156,0 / 6,41, 10k 154,2 / 6,48), 10k
 prefill 8541 (igual). Calidad, pareada por ventana contra la corrida sin la extensión
 (con − sin, KL recortada; ventanas en que da menos):
@@ -308,22 +328,40 @@ Seguir `PRUEBAS_GPU.md` y el PLAN. Para probar: `COMO_PROBAR.md`, y solo así.
 
 ### Plan de unión de las ramas (07-12, escrito, sin hacer)
 
-Simulado con `git merge-tree` sobre `claude/qwen4-looped-sm86` en f393b9c695 (sin
-tocar ramas ni árbol). Cada rama sola contra la principal une sin conflictos salvo
-`cublas`; en cadena, en este orden:
+Simulado con `git merge-tree` (objetos sueltos; sin mover ramas ni el árbol) sobre la
+principal con los cambios del 07-12 (embudo, `FORMA-Q4`, nombres del analizador).
+Orden de la auditoría del 07-12: primero lo que deja medir (el analizador de `cublas`;
+la corrección de `marlin_s16` ya está acá, copiada de 47da4d899b), después el perfil de
+la candidata, y recién entonces las llaves de a una.
 
-| paso | rama | conflictos (bloques) | cómo | tests de CPU después |
-| --- | --- | --- | --- | --- |
-| 1 | `claude/qwen4-w4` | ninguno (746b8b81f9 ya está igual) | — | `test_llave_a8_q4`, `test_llave_gemv_q4`, `test_gemv_q4_cpu`, `test_ar_att_q4_cpu`, `test_perfil_q4`, `test_tiempos_q4`, `test_decisiones_q4` (**falla a propósito**: `gemv_q4.py` compara `MarlinA8Q4Kernel` por nombre; anotarlo en el bloque `ganchos`) |
-| 2 | `claude/qwen4-qsa-prefill` | `COMO_PROBAR.md` (1) | filas nuevas de las dos ramas | `test_qsa_prefill_q4_cpu`, `test_sk57_sk58`, `test_decisiones_q4` |
-| 3 | `claude/qwen4-micro` | `ESTADO.md` (1), `envs.py` (1) | las dos: variables nuevas una tras otra | `test_gdn_sk70_q4_cpu`, `test_llave_gdn_q4`, `test_sk70_emu`, `test_decisiones_q4` |
-| 4 | `claude/qwen4-cublas` (trae el commit de `hc-fusion`, 05314b2852, y copias de c731dc6019 y cbb020d5a5) | `simular_w4a8.py` (12), `test_q4_simular.py` (2), `COMO_PROBAR.md` (3), `ESTADO.md` (2), `envs.py` (2), `llaves_q4.py` (1), `model.py` (1) | todos son agregados de los dos lados: quedarse con los dos (`ple_proy` junto a `ple`/`ple_original`/`ple_codigos`; en `model.py` el gancho de GEMV y después el de lm_head int8) | `test_lm_head_int8_q4_cpu`, `test_ple_proy_int8_q4_cpu`, `test_q4_simular`, `test_q4_estudio_ple`, `test_pruebas_q4`, `test_perfil_q4`, `test_decisiones_q4` |
-| 5 | `claude/qwen4-hc-fusion` | nada que unir después del paso 4 | — | — |
-| 6 | `claude/qwen4-hc-a8` (25a5f418b5, SK-80 y `--hc-a8`) | sola contra la principal, sin conflictos; en cadena tocará `envs.py`, `llaves_q4.py`, `hc_int8_q4.py`, `llave_hc_int8_q4.py`, `test_pruebas_q4.py` | agregados de los dos lados | `test_hc_int8_q4_cpu`, `test_sk80_cpu`, `test_pruebas_q4`, `test_decisiones_q4` |
+| paso | qué | conflictos (bloques) | tests de CPU después |
+| --- | --- | --- | --- |
+| 1 | unir `claude/qwen4-cublas` (trae `hc-fusion` 05314b2852: SK-56 y `--lm-head-int8`; `--ple-proy-int8`; el analizador con SK-52..56) | `simular_w4a8.py` 12, `test_perfil_q4.py` 4, `test_q4_simular.py` 2, `perfil_analisis_q4.py` 1, `COMO_PROBAR.md` 1, `ESTADO.md` 1: todos agregados de los dos lados (en el analizador quedan los nombres nuevos de acá más la categoría de SK-56) | `test_lm_head_int8_q4_cpu`, `test_ple_proy_int8_q4_cpu`, `test_q4_simular`, `test_q4_estudio_ple`, `test_pruebas_q4`, `test_perfil_q4`, `test_decisiones_q4` (SK-56 entra al embudo como principal) |
+| 1b | **cerrar PN77/PN139 sobre el Qwen4**, en el mismo paso (toca `lm_head_q4.py` y `model.py`, como `--lm-head-int8`): el Qwen4 usa siempre su clase propia (bf16 por defecto, int8rg con `--lm-head-int8`), `--lm-head-bf16` queda como sinónimo sin efecto, y PN139 no se alcanza por ningún camino. El 27B igual: prueba de CPU que fije que `_is_lm_head` sigue tomando `ParallelLMHead` (27B) y nunca la clase del Qwen4, y que `lm_head_q4.clase()` da la propia con y sin llaves | — | la prueba nueva; `test_decisiones_q4` (la excepción de PN77/PN139 sale de «Ganchos») |
+| 2 | **perfil de la candidata** (`perfil_q4.py base --candidata`, una corrida en la placa, con aviso al dueño): llena la columna `perfil` del embudo | — | — |
+| 3 | unir `claude/qwen4-micro` (`--gdn-sin-ceros`, SK-70) | `ESTADO.md` 2, `llaves_q4.py` 1, `envs.py` 1 | `test_gdn_sk70_q4_cpu`, `test_llave_gdn_q4`, `test_sk70_emu`, `test_decisiones_q4` |
+| 4 | unir `claude/qwen4-w4` (`--ar-att`, SK-60) | `COMO_PROBAR.md` 2, `envs.py` 2, `model.py` 1 (gancho GEMV junto al de lm_head int8) | `test_llave_gemv_q4`, `test_gemv_q4_cpu`, `test_ar_att_q4_cpu`, `test_perfil_q4`, `test_tiempos_q4`, `test_decisiones_q4` (**falla a propósito**: `gemv_q4.py` compara `MarlinA8Q4Kernel` por nombre; anotarlo en `ganchos`) |
+| 5 | unir `claude/qwen4-qsa-prefill` (SK-57/58) | `COMO_PROBAR.md` 3, `ESTADO.md` 3 | `test_qsa_prefill_q4_cpu`, `test_sk57_sk58`, `test_decisiones_q4` |
+| 6 | unir `claude/qwen4-hc-a8` (6e48f0ac1d: SK-80, SK-81, sin repliegue) | `COMO_PROBAR.md` 4, `sk55_hc_lectura_i8.cu` 1 (su contrato `// PTX-FP` y la `FORMA-Q4` de acá: quedan los dos) | `test_hc_int8_q4_cpu`, `test_sk80_cpu`, `test_pruebas_q4`, `test_decisiones_q4` (salen las excepciones `sin_ptx_fp sk53/54/55`; `receta_q4.PENDIENTES` de la HC pasa a MAL: lo exige la prueba) |
 
-Al final, la suite de CPU entera en un proceso (`CUDA_VISIBLE_DEVICES=` … `pytest
-tests/idiotsavant --confcutdir=tests/idiotsavant -p no:cacheprovider`). Ninguna llave
-nueva entra en la candidata por unirse: eso va por `DECISIONES.md`.
+En cada paso, puntos de control:
+
+- **Sin repliegue silencioso** (DECISIONES fila 25): con la llave de la rama prendida,
+  si su kernel no se puede usar, error al cargar. Se revisa el módulo de la rama antes
+  de unir (hc-a8 ya lo trae: 258676a64d).
+- `test_decisiones_q4` en verde: cada kernel nuevo con renglón en el embudo,
+  `// PTX-FP`, y `FORMA-Q4` con `filas` de 1 a 16 si va al decode (fila 28), o la
+  excepción `no_aplica_dflash` con fecha.
+- La suite de CPU entera en un proceso (`CUDA_VISIBLE_DEVICES=` … `pytest
+  tests/idiotsavant --confcutdir=tests/idiotsavant -p no:cacheprovider`).
+- Ninguna llave entra en la candidata por unirse: eso va por `DECISIONES.md` y un perfil
+  nuevo de la candidata.
+
+Evaluación en la placa, después del perfil (paso 2) y en este orden (auditoría):
+`--gdn-sin-ceros` → `--ar-att` → SK-60 → SK-70 → SK-56 → SK-57/58, `--ple-proy-int8`,
+SK-80/81. **Límite**: no más de dos ramas abiertas con kernels sin probar en la placa;
+una rama nueva con kernels espera a que alguna de esas pase por la placa (propuesta: lo
+fija el dueño).
 
 ## Al arrancar en la máquina
 

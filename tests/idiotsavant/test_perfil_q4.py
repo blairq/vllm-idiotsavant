@@ -40,23 +40,23 @@ MARLIN_A8 = ("void marlin::Marlin<1125899906909952l, 1125899907892224l, "
 
 
 @pytest.mark.parametrize("nombre,cat", [
-    ("sk40bbf_hc_norma_at", "HC (Triton del fork, SK-40/41)"),
-    ("sk41bf_hc_compuerta", "HC (Triton del fork, SK-40/41)"),
-    ("_hc_combine_norm_kernel", "HC (Triton del fork, SK-40/41)"),
-    ("sk43bf_router", "Router y orden de expertos (topk, SK-43)"),
-    ("sk24bf_ar", "All-reduce TP (NCCL, SK-24)"),
-    ("sk24bf_ar_i8", "All-reduce TP (NCCL, SK-24)"),
-    ("sk46_qsa_partes", "QSA e indexador (SK-44..47)"),
-    ("sk47_qsa_escribir", "QSA e indexador (SK-44..47)"),
-    ("sk42bf_had_q8", "A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)"),
-    ("sk23bf", "A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)"),
-    ("sk50b_gdn_q8", "GDN (SK-50)"),
+    ("sk40bbf_hc_norma_at", "HC (Triton del fork, SK-40bbf/41bfm/52bf/53/54/55)"),
+    ("sk41bf_hc_compuerta", "HC (Triton del fork, SK-40bbf/41bfm/52bf/53/54/55)"),
+    ("_hc_combine_norm_kernel", "HC (Triton del fork, SK-40bbf/41bfm/52bf/53/54/55)"),
+    ("sk43bf_router", "Router y orden de expertos (topk, SK-43bf)"),
+    ("sk24bf_ar", "All-reduce TP (NCCL, SK-24bf)"),
+    ("sk24bf_ar_i8", "All-reduce TP (NCCL, SK-24bf)"),
+    ("sk46_qsa_partes", "QSA e indexador (SK-46/47)"),
+    ("sk47_qsa_escribir", "QSA e indexador (SK-46/47)"),
+    ("sk42bf_had_q8", "A8: Hadamard y cuantizacion int8 (SK-23bf/42bf/42bfr)"),
+    ("sk23bf", "A8: Hadamard y cuantizacion int8 (SK-23bf/42bf/42bfr)"),
+    ("sk50b_gdn_q8", "GDN (Triton de FLA)"),
     ("sk51_ple_ids", "PLE y embeddings (n-gramas SK-51, tabla de vocabulario)"),
     (MARLIN_W4, "Lineales W4 (Marlin)"),
     (MARLIN_A8, "Lineales W4A8 (Marlin, activacion int8)"),
     ("ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_tn",
      "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
-    ("merge_16x16_to_64x64_inverse_kernel", "GDN (SK-50)"),
+    ("merge_16x16_to_64x64_inverse_kernel", "GDN (Triton de FLA)"),
     ("kernel_que_no_existe", an.RESTO),
     # Los que quedaban en el resto en la tanda del 06-12 (prefill y verificacion).
     ("void cutlass::Kernel2<cutlass_75_tensorop_bf16_s1688gemm_bf16_128x256_tn_align1>",
@@ -65,13 +65,13 @@ MARLIN_A8 = ("void marlin::Marlin<1125899906909952l, 1125899907892224l, "
      "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
     ("ampere_s16816gemm_bf16_64x64_ldg8_stages_64x5_tn",
      "GEMM bf16 (cuBLAS/cutlass: proyecciones HC, PLE)"),
-    ("_k_spec", "GDN (SK-50)"),
-    ("_k_escribir_par", "GDN (SK-50)"),
-    ("_k_meta_spec", "GDN (SK-50)"),
-    ("memset32", "QSA e indexador (SK-44..47)"),
-    ("triton_poi_fused_marlin_gemm_mul_sigmoid_view_0", "QSA e indexador (SK-44..47)"),
+    ("_k_spec", "GDN (Triton de FLA)"),
+    ("_k_escribir_par", "GDN (Triton de FLA)"),
+    ("_k_meta_spec", "GDN (Triton de FLA)"),
+    ("memset32", "QSA e indexador (SK-46/47)"),
+    ("triton_poi_fused_marlin_gemm_mul_sigmoid_view_0", "QSA e indexador (SK-46/47)"),
     ("fused_moe_kernel", "Expertos MoE (Marlin MoE; MTP: Triton fused_moe)"),
-    ("sk_fwht128_bf16", "A8: Hadamard y cuantizacion int8 (SK-23/25/26/42)"),
+    ("sk_fwht128_bf16", "A8: Hadamard y cuantizacion int8 (SK-23bf/42bf/42bfr)"),
     ("void flash::flash_fwd_splitkv_kernel<Flash_fwd_kernel_traits<128, 64, 128>>",
      "Atencion densa (flash-attn y RoPE: borrador DFlash)"),
     # Muestreo, no PLE (antes el patron "ple_" de sam-ple_ los llevaba al PLE).
@@ -135,7 +135,8 @@ def test_pasos_decode_y_verificacion():
     assert r["pasos_con_40_capas"] == 1 and r["capas_con_tipo_distinto"] == 0
     assert r["capas_borrador_por_paso"] == 2
     cats = r["categorias"]
-    assert cats["HC (Triton del fork, SK-40/41)"]["llamadas_por_paso"] == 40
+    hc = "HC (Triton del fork, SK-40bbf/41bfm/52bf/53/54/55)"
+    assert cats[hc]["llamadas_por_paso"] == 40
     assert an.FUERA + "Expertos MoE (Marlin MoE; MTP: Triton fused_moe)" in cats
     assert an.FUERA + "Lineales W4A8 (Marlin, activacion int8)" in cats
 

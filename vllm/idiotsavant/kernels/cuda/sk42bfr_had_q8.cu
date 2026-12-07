@@ -15,6 +15,7 @@
 //
 // PTX-FP sk42bfr_had_q8: aritmetica=19 conversion=17 movimiento=4
 // SASS-FP sk42bfr_had_q8: aritmetica=19 conversion=13
+// FORMA-Q4: tp=2 filas=* entrada=bf16 estado=-
 #include <cuda_bf16.h>
 #include <stdint.h>
 

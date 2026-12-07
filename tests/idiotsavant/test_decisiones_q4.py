@@ -130,16 +130,30 @@ def test_receta_corta_la_corrida_si_algo_es_mal(tmp_path):
     log = tmp_path / "servidor.log"
     log.write_text(_registro(modelo=str(tmp_path / "otro")))
 
-    class Panel:
-        filas: list = []
+    from panel_q4 import Panel
 
-        def anotar(self, x):
-            self.filas.append(x)
-
-    p = Panel()
+    p = Panel("receta", tmp_path / "avance.log")
     with pytest.raises(SystemExit, match="lo servido no es lo decidido"):
         receta_q4.revisar(log, p, tmp_path, {}, llaves_q4.CANDIDATA, {"VLLM_Q4_A8"})
-    assert len(p.filas) == 6 and all(f.startswith("receta ") for f in p.filas)
+    assert len(p.resultados) == 6
+    assert all(f.startswith("receta ") for f in p.resultados)
+    # los AVISO (HC w8fh, tabla fp8: el checkpoint de tmp_path no tiene tabla, solo HC)
+    # se repiten al cerrar
+    assert p.avisos and all("AVISO" in a for a in p.avisos)
+    p.cerrar()
+    texto = (tmp_path / "avance.log").read_text()
+    assert any("al cierre" in x and "AVISO HC w8fh" in x for x in texto.splitlines())
+
+
+def test_pendientes_de_la_receta_con_fecha_y_quien_los_cierra():
+    """Un pendiente dice desde cuando y que lo cierra; si lo que lo cierra ya esta en
+    el arbol (se unio su rama), lo servido viejo pasa a MAL: hay que sacarlo de aca."""
+    for pieza, por_servido in receta_q4.PENDIENTES.items():
+        for servido, (desde, cierra, archivo) in por_servido.items():
+            assert re.fullmatch(r"\d{4}-\d\d-\d\d", desde) and cierra, (pieza, servido)
+            assert not (archivo and (RAIZ / archivo).exists()), (
+                f"{archivo} ya esta: {pieza}={servido} deja de ser AVISO (sacarlo de "
+                "receta_q4.PENDIENTES y actualizar DECISIONES.md)")
 
 
 def test_huella_cambia_con_la_cabecera(tmp_path):
@@ -205,3 +219,120 @@ def test_el_lm_head_del_qwen4_con_la_llave_escapa_de_pn77_y_pn139():
     propia = object.__new__(lm_head_q4.ParallelLMHeadQ4Bf16)
     assert not _is_lm_head(propia)
     assert _is_lm_head(object.__new__(ParallelLMHead))
+
+
+# --- Embudo de kernels (DECISIONES.md, «Embudo de kernels») ---
+
+CUDA = RAIZ / "vllm" / "idiotsavant" / "kernels" / "cuda"
+ETAPAS = ("escrito", "placa", "aislado", "enchufado", "modelo", "candidata", "perfil")
+
+
+def _embudo() -> dict[str, dict]:
+    filas = {}
+    for linea in _bloque("embudo"):
+        partes = [x.strip() for x in linea.split("|")]
+        assert len(partes) == 4 + len(ETAPAS), linea
+        nombre, donde, filas_admitidas, *etapas, decision = partes
+        assert re.fullmatch(r"\d+|\d+-\d+|\*|\?", filas_admitidas), linea
+        assert all(e in ("si", "no", "?") for e in etapas), linea
+        assert re.search(r"\d\d-\d\d$", decision), f"decision sin fecha: {linea}"
+        filas[nombre] = {"donde": donde, "filas": filas_admitidas,
+                         **dict(zip(ETAPAS, etapas))}
+    return filas
+
+
+def _id(stem: str) -> str:
+    if not stem.startswith("sk") or stem == "sk_fwht":
+        return stem
+    return stem.split("_")[0]
+
+
+def _excepciones() -> set[str]:
+    return {x.split("|")[0].strip() for x in _bloque("excepciones")}
+
+
+def _kernels_q4() -> dict[str, pathlib.Path]:
+    del27b = set(" ".join(_bloque("kernels_27b")).split())
+    return {_id(f.stem): f for f in sorted(CUDA.glob("*.cu"))
+            if f.stem not in del27b and _id(f.stem) not in del27b}
+
+
+def _llamados() -> set[str]:
+    """Stems de .cu nombrados en algun .py de vllm/ (fuera de kernels/cuda)."""
+    texto = "\n".join(f.read_text(errors="replace")
+                      for f in (RAIZ / "vllm").rglob("*.py")
+                      if "third_party" not in f.parts)
+    return {f.stem for f in CUDA.glob("*.cu") if re.search(rf"\b{f.stem}\b", texto)}
+
+
+DFLASH = (1, 16)  # filas del paso del objetivo con DFlash2 (DECISIONES.md, fila 28)
+
+
+def _cubre(filas: str, desde: int, hasta: int) -> bool:
+    if filas == "*":
+        return True
+    a, _, b = filas.partition("-")
+    return int(a) <= desde and int(b or a) >= hasta
+
+
+def _faltas() -> set[str]:
+    """Todo lo que las reglas del embudo marcan hoy, como en el bloque excepciones."""
+    filas, kernels, llamados = _embudo(), _kernels_q4(), _llamados()
+    c = llaves_q4.CANDIDATA
+    faltas = set()
+    principal = {n for n, f in filas.items()
+                 if f["donde"] == "principal" and not n.startswith("marlin_")}
+    for n in set(kernels) - principal:
+        faltas.add(f"sin_renglon {n}")
+    for n in principal - set(kernels):
+        faltas.add(f"sin_archivo {n}")
+    for n in principal & set(kernels):
+        f, cu = filas[n], kernels[n]
+        if (f["enchufado"] == "si") != (cu.stem in llamados):
+            faltas.add(f"enchufado_mal {n}")
+        fuente = cu.read_text(errors="replace")
+        if f["enchufado"] == "si" and "// PTX-FP" not in fuente:
+            faltas.add(f"sin_ptx_fp {n}")
+        if f["candidata"] == "si":
+            m = re.search(r"// FORMA-Q4: tp=(\S+) filas=(\S+) entrada=(\S+) "
+                          r"estado=(\S+)\s*$", fuente, re.M)
+            if (m is None or m.group(1) not in ("*", c["tp"])
+                    or m.group(3) not in (c["activaciones"], "int8", "ids")
+                    or m.group(4) not in ("-", c["kv"])
+                    or not _cubre(m.group(2), 1, 1)):
+                faltas.add(f"forma {n}")
+            elif not _cubre(m.group(2), *DFLASH) or not _cubre(f["filas"], *DFLASH):
+                faltas.add(f"no_aplica_dflash {n}")
+            if m is not None and m.group(2) != f["filas"]:
+                faltas.add(f"filas_distintas {n}")
+    variables = {ll.variable for ll in llaves_q4.LLAVES}
+    envs = set(re.findall(r'"(VLLM_Q4_[A-Z0-9_]+)":', (RAIZ / "vllm" / "envs.py")
+                          .read_text()))
+    for v in envs - variables:
+        faltas.add(f"llave_sin_entrada {v}")
+    import perfil_analisis_q4 as an
+
+    for cat, _ in an.CATEGORIAS:
+        for grupo in re.findall(r"SK-([\w/]+)", cat):
+            for k in grupo.split("/"):
+                f = filas.get(f"sk{k}")
+                if f is None or f["enchufado"] != "si" or f["donde"] != "principal":
+                    faltas.add(f"categoria {cat}: sk{k}")
+    return faltas
+
+
+def test_embudo_sin_faltas_fuera_de_las_excepciones():
+    """Un .cu del Qwen4 sin renglon, un renglon sin .cu, `enchufado` que no coincide
+    con las llamadas de vllm/, uno enchufado sin // PTX-FP, uno de la candidata sin
+    FORMA-Q4 compatible, una VLLM_Q4_* sin llave o una categoria del analizador que
+    nombra un SK no enchufado: falla, salvo que este en el bloque excepciones. Y una
+    excepcion que ya no hace falta tambien falla (hay que borrarla)."""
+    faltas, excepciones = _faltas(), _excepciones()
+    assert faltas - excepciones == set(), "nuevas"
+    assert excepciones - faltas == set(), "excepciones que ya no hacen falta"
+
+
+def test_excepciones_con_fecha_y_quien_las_cierra():
+    for linea in _bloque("excepciones"):
+        _, fecha, cierra = (x.strip() for x in linea.split("|"))
+        assert re.fullmatch(r"\d{4}-\d\d-\d\d", fecha) and cierra, linea

@@ -29,6 +29,7 @@
 //
 // PTX-FP sk51_ple_ids: 0
 // SASS-FP sk51_ple_ids: 0
+// FORMA-Q4: tp=2 filas=* entrada=ids estado=-
 #include <stdint.h>
 
 #ifndef IDS64
