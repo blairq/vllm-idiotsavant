@@ -893,3 +893,31 @@ def test_como_se_sirve_de_punta_a_punta(
     assert not np.array_equal(salidas[True], salidas[False])
     if interruptor == "--a8-servido":
         assert "a8-servido: 8 capas" in texto
+
+
+def test_lm_head_desde_el_estado_guardado(chico, tmp_path):
+    """--lm-head-variantes: desde el estado de la ultima capa de una corrida ya hecha,
+    cada lm_head da lo mismo que correr la simulacion entera con ese --lm-head, sin
+    escribir en la carpeta de la corrida; sin el estado, corta con un mensaje."""
+    receta = sim.Receta(**APAGADO)
+    dir_b = tmp_path / "b"
+    c, _ = simular(chico, dir_b, receta)
+    previo = c.final(k=5)
+    antes = {p.name: p.stat().st_mtime_ns for p in dir_b.iterdir()}
+    ref = chico.ref.final(k=5)
+    todos = [p.nombre for p in chico.pasos]
+    r = sim.variantes_lm_head(chico.mod, chico.ids, chico.pasos, {}, "T1", receta,
+                              dir_b, ["bf16", "int4a8"], ref, k=5, conservar=todos)
+    assert {p.name: p.stat().st_mtime_ns for p in dir_b.iterdir()} == antes
+    for k in ("top_ids", "top_lp", "lp_real"):
+        np.testing.assert_array_equal(r["bf16"][k], previo[k][:, : L - 1])
+    # Igual a la referencia: la KL que queda es la del top-K guardado en fp16.
+    assert np.abs(r["bf16"]["kl"]).max() < 1e-3
+    c4, _ = simular(chico, tmp_path / "q", sim.Receta(**APAGADO, lm_head="int4a8"))
+    entero = c4.final(k=5)
+    for k in ("top_ids", "top_lp", "lp_real"):
+        np.testing.assert_array_equal(r["int4a8"][k], entero[k])
+    assert np.abs(r["int4a8"]["kl"]).mean() > 10 * np.abs(r["bf16"]["kl"]).mean()
+    with pytest.raises(SystemExit, match="correr antes el brazo"):
+        sim.variantes_lm_head(chico.mod, chico.ids, chico.pasos, {}, "T1", receta,
+                              tmp_path / "vacio", ["bf16"], k=5)

@@ -1899,6 +1899,61 @@ def simular(
     return c, sim
 
 
+@torch.no_grad()
+def variantes_lm_head(modelo, ids, pasos, extra, etiqueta, receta, dir_sim, variantes,
+                      ref=None, k=20, trozo=512, conservar=(), avisar=None) -> dict:
+    """Solo el final (mezclador de la HC + lm_head) desde el estado de la ultima capa
+    que dejo en `dir_sim` la corrida de `receta`, con cada lm_head de `variantes`
+    (LM_HEAD); las capas no se vuelven a correr y en `dir_sim` no se escribe nada.
+
+    Returns: {variante: top_ids, top_lp, lp_real (como `Corrida.final`) y, con `ref`
+    (el .npz de la referencia), kl [N, L-1] como `referencia.informar`}.
+    """
+    firma = f"sim:{huella(clave_receta(receta))}:{etiqueta}"
+
+    def corrida(obs):
+        return referencia.Corrida(modelo, ids, dir_sim, pasos, obs, 1, extra,
+                                  conservar=conservar, etiqueta=firma)
+
+    try:
+        corrida([]).estado(pasos[-1].nombre)
+    except FileNotFoundError as e:
+        raise SystemExit(f"--lm-head-variantes: {e} (correr antes el brazo)") from e
+    N, L = ids.shape
+    real = torch.from_numpy(np.ascontiguousarray(ids, np.int64))
+    out = {}
+    for v in variantes:
+        sim = Simulador(dataclasses.replace(receta, lm_head=v), modelo.cfg)
+        c = corrida([sim])
+        r = {"top_ids": np.zeros((N, L - 1, k), np.int32),
+             "top_lp": np.zeros((N, L - 1, k), np.float16),
+             "lp_real": np.zeros((N, L - 1), np.float32)}
+        if ref is not None:
+            r["kl"] = np.zeros((N, L - 1), np.float32)
+        for s in range(N):
+            for p0 in range(0, L - 1, trozo):
+                p1 = min(L - 1, p0 + trozo)
+                lp = c.logprobs(s, p0, p1)
+                val, ix = lp.topk(k, -1)
+                r["top_ids"][s, p0:p1] = ix.cpu().numpy()
+                r["top_lp"][s, p0:p1] = val.half().cpu().numpy()
+                g = lp.gather(-1, real[s, p0 + 1 : p1 + 1, None].to(lp.device))
+                r["lp_real"][s, p0:p1] = g.squeeze(-1).cpu().numpy()
+                if ref is not None:
+                    r["kl"][s, p0:p1] = referencia.kl_topk(
+                        ref["top_ids"][s, p0:p1], ref["top_lp"][s, p0:p1], lp
+                    ).cpu().numpy()
+                del lp
+            if avisar is not None:
+                avisar(v, s + 1, N)
+        sim.fin_paso(c.paso_final)
+        soltar(c._fin)
+        c._fin = None
+        gc.collect()
+        out[v] = r
+    return out
+
+
 COLUMNAS = [
     "paso",
     "capa",
@@ -2191,9 +2246,15 @@ def main():
     ap.add_argument("--panel", action="store_true", help="filas en el registro")
     ap.add_argument("--exigir-limpio", action="store_true",
                     help="arbol del fork con cambios sin commitear: MAL y no corre")
+    ap.add_argument("--lm-head-variantes", nargs="+", default=[],
+                    choices=list(LM_HEAD),
+                    help="sin correr las capas: el final de la corrida ya hecha de la "
+                    "receta con cada lm_head; SALIDA+lm_V.npz por variante")
     agregar_receta(ap)
     a = ap.parse_args()
     nombre = pathlib.Path(a.tabla or a.trabajo).stem
+    if a.lm_head_variantes:
+        nombre += "+lm"
     registro = RAIZ / "datos" / "t" / "sim" / f"avance_{nombre}.log"
     if a.fondo:
         if a.dispositivo.startswith("cuda"):
@@ -2298,6 +2359,9 @@ def _main(a, ap, panel) -> None:
     }
     dir_sim = trabajo / f"sim_{huella(clave_sim)}"
     print(f"simulacion en {dir_sim}", flush=True)
+    if a.lm_head_variantes:
+        return _variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta,
+                          receta, dir_sim)
     if panel is not None:
         panel.etapa("simulacion", 60 * 60)
     avance = Avance(panel, "sim")
@@ -2327,6 +2391,57 @@ def _main(a, ap, panel) -> None:
         print("  ".join(partes))
     if panel is not None:
         _anotar_final(panel, filas, r, ids, avance, resp)
+
+
+def _variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta, receta,
+               dir_sim) -> None:
+    """--lm-head-variantes: el final de la corrida de la receta con cada lm_head.
+    Filas: el lm_head de la receta recalculado contra el final.npz del brazo (top-1
+    igual y la mayor diferencia de lp_real; en otra placa o en CPU no es bit a bit) y
+    la KL de cada variante, todas y en la mascara de respuesta."""
+    if not a.salida:
+        ap.error("--lm-head-variantes necesita --salida (nombre de los .npz)")
+    ref = dict(np.load(a.ref)) if a.ref else None
+    if panel is not None:
+        panel.etapa("lm_head", 60 * 60)
+
+    def avisar(v, s, n):
+        print(f"lm_head {v}: ventana {s}/{n}", flush=True)
+        if panel is not None:
+            panel.prueba = f"lm_head {v}: ventana {s}/{n}"
+            panel.dibujar()
+
+    r = variantes_lm_head(modelo, ids, pasos, extra, etiqueta, receta, dir_sim,
+                          a.lm_head_variantes, ref, a.k, avisar=avisar)
+    m = None
+    if resp is not None:
+        m = referencia.mascara_respuesta(ids.shape[0], ids.shape[1], resp)
+    salida = pathlib.Path(a.salida)
+    for v, x in r.items():
+        ruta = salida.with_name(f"{salida.stem}+lm_{v}.npz")
+        np.savez(ruta, **x)
+        texto = f"lm_head {v}: {ruta.name}"
+        if "kl" in x:
+            kl = float(x["kl"].mean())
+            texto += f", KL(ref||sim) {kl:.5f} todas"
+            if m is not None:
+                texto += f", {float(x['kl'][m].mean()):.5f} respuesta"
+            ok = "ok" if math.isfinite(kl) and kl > 0 else "MAL"
+        else:
+            ok = "ok"
+        print(texto, flush=True)
+        if panel is not None:
+            panel.anotar(f"{ok} {texto}")
+    previo = dir_sim / "final.npz"
+    if receta.lm_head in r and previo.exists():
+        f, x = np.load(previo), r[receta.lm_head]
+        top1 = float((f["top_ids"][..., 0] == x["top_ids"][..., 0]).mean())
+        dif = float(np.abs(f["lp_real"] - x["lp_real"]).max())
+        texto = (f"lm_head {receta.lm_head} recalculado contra el final.npz del brazo: "
+                 f"top-1 igual {top1:.5f}, |dif lp_real| max {dif:.4f}")
+        print(texto, flush=True)
+        if panel is not None:
+            panel.anotar(f"{'ok' if top1 >= 0.995 else 'MAL'} {texto}")
 
 
 def _anotar_final(panel, filas, r, ids, avance, resp=None) -> None:

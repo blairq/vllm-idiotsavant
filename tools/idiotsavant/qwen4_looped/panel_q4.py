@@ -37,12 +37,16 @@ def comando_de_fondo(args: list[str], registro: pathlib.Path) -> list[str]:
     systemd (``systemd-run --user --scope``, que hace exec: el pid es el mismo), asi
     systemd-oomd, si hay presion de memoria, mata la prueba y no la sesion que la
     lanzo (todo lo de una terminal comparte el scope de tmux). Sin systemd-run, o con
-    ``Q4_SIN_SCOPE=1``, como antes."""
+    ``Q4_SIN_SCOPE=1``, como antes. ``Q4_MEMORIA=16G`` le pone ese tope de memoria
+    (sin swap)."""
     cmd = [sys.executable, *args]
     if os.environ.get("Q4_SIN_SCOPE") == "1" or shutil.which("systemd-run") is None:
         return cmd
+    tope = []
+    if os.environ.get("Q4_MEMORIA"):
+        tope = ["-p", f"MemoryMax={os.environ['Q4_MEMORIA']}", "-p", "MemorySwapMax=0"]
     return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-            f"--unit={unidad_de(registro)}", *cmd]
+            f"--unit={unidad_de(registro)}", *tope, *cmd]
 
 
 def al_fondo(registro: pathlib.Path) -> None:

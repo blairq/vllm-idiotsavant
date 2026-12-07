@@ -164,11 +164,16 @@ def _esperar(cond, segundos=20.0):
 def test_comando_de_fondo_va_en_su_scope(monkeypatch, tmp_path):
     registro = tmp_path / "avance_base+hc_sk+kl.log"
     monkeypatch.delenv("Q4_SIN_SCOPE", raising=False)
+    monkeypatch.delenv("Q4_MEMORIA", raising=False)
     monkeypatch.setattr(panel_q4.shutil, "which", lambda x: "/usr/bin/systemd-run")
     cmd = panel_q4.comando_de_fondo(["x.py", "base"], registro)
     assert cmd[:5] == ["systemd-run", "--user", "--scope", "--quiet", "--collect"]
     assert cmd[5].startswith("--unit=q4-avance_base_hc_sk_kl-")
     assert cmd[5].endswith(".scope") and cmd[6:] == [sys.executable, "x.py", "base"]
+    monkeypatch.setenv("Q4_MEMORIA", "16G")
+    cmd = panel_q4.comando_de_fondo(["x.py"], registro)
+    assert cmd[6:10] == ["-p", "MemoryMax=16G", "-p", "MemorySwapMax=0"]
+    assert cmd[10:] == [sys.executable, "x.py"]
     monkeypatch.setenv("Q4_SIN_SCOPE", "1")
     assert panel_q4.comando_de_fondo(["x.py"], registro) == [sys.executable, "x.py"]
 
