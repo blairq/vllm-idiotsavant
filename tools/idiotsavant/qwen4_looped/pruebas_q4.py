@@ -37,6 +37,13 @@ entradas y mide en los ``--sim`` el sesgo del estimador (la KL recortada al top-
 contra la exacta que guardaron). Filas en ``datos/t/kl_servido.tsv``; el top-20 servido
 en ``datos/t/kl/servido_CONFIG.npz``. Registros con ``+kl`` al final de CONFIG.
 
+Varios conjuntos en un solo arranque: ``--kl-eval A B C --kl-ref a b c`` (pares en
+orden, mismos largos; los nombres son los de los archivos de ventanas). Todos se
+validan antes de levantar; despues, por conjunto, su bateria (con su tope
+``--segundos-kl``), su top-20 en ``servido_CONFIG+NOMBRE.npz``, sus filas en el TSV con
+la columna ``eval`` = NOMBRE y una fila ``kl resumen`` en el panel (KL sobre todas las
+posiciones). ``--sim`` va solo con un conjunto (el simulador es de unas ventanas).
+
 Levanta el servidor (``servir_q4.sh MODO``) y espera ``/health`` hasta ``--carga``
 (5 min): si vLLM muere o se cuelga, corta y muestra el registro. Recien con el
 servidor arriba corre el reloj de ``--segundos`` (30 s) para los puntos 1 a 4; lo que
@@ -815,35 +822,68 @@ def revisar_ar_moe_i8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
 COLUMNAS_KL = kl_servido_q4.COLUMNAS_KL
 
 
-def preparar_kl(a, datos: pathlib.Path, panel: Panel) -> dict:
-    """Entradas de ``--kl`` validadas antes de levantar
-    (``kl_servido_q4.cargar_contra``); corta con SystemExit si algo no da."""
+def pares_kl(a, datos: pathlib.Path) -> list[tuple[str, pathlib.Path, pathlib.Path]]:
+    """(nombre, ventanas, referencia) de cada conjunto de ``--kl-eval``/``--kl-ref``;
+    ValueError si no se pueden emparejar."""
+    evs = [pathlib.Path(x) for x in (a.kl_eval or [datos / "calib.eval.npy"])]
+    refs = [pathlib.Path(x) for x in (a.kl_ref or [datos / "t" / "ref_ed.npz"])]
+    if len(evs) != len(refs):
+        raise ValueError(f"{len(evs)} --kl-eval y {len(refs)} --kl-ref: van de a pares")
+    nombres = [e.stem for e in evs]
+    if len(set(nombres)) != len(nombres):
+        raise ValueError(f"conjuntos con el mismo nombre: {nombres}")
+    if a.sim and len(evs) > 1:
+        raise ValueError("--sim va con un solo conjunto")
+    return list(zip(nombres, evs, refs))
+
+
+def preparar_kl(a, datos: pathlib.Path, panel: Panel) -> list[dict]:
+    """Entradas de ``--kl`` validadas antes de levantar, una por conjunto
+    (``kl_servido_q4.cargar_contra``, con ``nombre``); corta con SystemExit si algo
+    no da."""
     panel.etapa("preparando la KL", 300)
     sims = [kl_servido_q4.ruta_sim(datos, n) for n in a.sim]
+    conjuntos = []
     try:
-        return kl_servido_q4.cargar_contra(
-            pathlib.Path(a.kl_ref or datos / "t" / "ref_ed.npz"),
-            pathlib.Path(a.kl_eval or datos / "calib.eval.npy"), sims, a.kl_ventanas,
-            a.kl_k, panel.anotar)
-    except kl_servido_q4.EntradaMal as e:
+        pares = pares_kl(a, datos)
+        for nombre, ev, ref in pares:
+            if len(pares) > 1:
+                panel.anotar(f"kl conjunto  {nombre}: {ev} contra {ref}")
+            kd = kl_servido_q4.cargar_contra(ref, ev, sims, a.kl_ventanas, a.kl_k,
+                                             panel.anotar)
+            conjuntos.append({**kd, "nombre": nombre, "solo": len(pares) == 1})
+    except (kl_servido_q4.EntradaMal, ValueError) as e:
+        if isinstance(e, ValueError):  # las de cargar_contra ya se anotaron
+            panel.anotar(f"kl entradas MAL {e}")
         panel.cerrar()
         raise SystemExit(f"--kl: {e}") from None
+    return conjuntos
 
 
-def bateria_kl(s: "Servidor", a, kd: dict, fila: dict, datos: pathlib.Path,
-               config: str) -> None:
-    """``--kl``: top-K servido de cada posicion de W ventanas y su puntaje por tramo."""
+def bateria_kl(s: "Servidor", a, conjuntos: list[dict], fila: dict,
+               datos: pathlib.Path, config: str) -> None:
+    """``--kl``: por conjunto, top-K servido de cada posicion de W ventanas, su .npz
+    y su puntaje por tramo."""
+    for kd in conjuntos:
+        _bateria_kl(s, a, kd, fila, datos, config)
+    s.panel.prueba = "terminada"
+
+
+def _bateria_kl(s: "Servidor", a, kd: dict, fila: dict, datos: pathlib.Path,
+                config: str) -> None:
     import numpy as np
 
     ks = kl_servido_q4
     p = s.panel
-    p.etapa("bateria kl", a.segundos_kl)
+    nombre = kd["nombre"]
+    p.etapa("bateria kl" if kd["solo"] else f"bateria kl {nombre}", a.segundos_kl)
     limite = time.perf_counter() + a.segundos_kl
     ev, W, k = kd["ventanas"], kd["W"], a.kl_k
     partes = []
     for w in range(W):
         ids = [int(x) for x in ev[w]]
-        p.prueba = f"kl: ventana {w + 1}/{W}, {len(ids)} tokens con prompt_logprobs {k}"
+        p.prueba = (f"kl{'' if kd['solo'] else ' ' + nombre}: ventana {w + 1}/{W}, "
+                    f"{len(ids)} tokens con prompt_logprobs {k}")
         t0 = time.perf_counter()
         r = s._post("/v1/completions", {
             "model": "q4", "prompt": ids, "max_tokens": 1, "temperature": 0,
@@ -865,15 +905,15 @@ def bateria_kl(s: "Servidor", a, kd: dict, fila: dict, datos: pathlib.Path,
             raise SystemExit(f"kl: ventana {w + 1} MAL{error or ': eco distinto'}")
         partes.append(arr)
     servido = {c: np.stack([x[c] for x in partes]) for c in partes[0]}
-    salida = datos / "t" / "kl" / f"servido_{config}.npz"
+    sufijo = "" if kd["solo"] else f"+{nombre}"
+    salida = datos / "t" / "kl" / f"servido_{config}{sufijo}.npz"
     salida.parent.mkdir(parents=True, exist_ok=True)
     np.savez(salida, **servido, ventanas=ev[:W])
-    p.etapa("puntaje kl", 300)
-    kl_servido_q4.puntaje(servido, kd, fila, k, p.anotar,
+    p.etapa("puntaje kl" if kd["solo"] else f"puntaje kl {nombre}", 300)
+    kl_servido_q4.puntaje(servido, kd, {**fila, "eval": nombre}, k, p.anotar,
                           datos / "t" / "kl_servido.tsv")
     p.anotar(f"kl filas en {datos / 't' / 'kl_servido.tsv'}, top-{k} servido en "
              f"{salida}")
-    p.prueba = "terminada"
 
 
 def kv_del_registro(log: pathlib.Path) -> tuple[int | None, int | None]:
@@ -979,8 +1019,11 @@ def main() -> None:
                     help="bateria de KL contra la referencia (solo base): ver arriba")
     ap.add_argument("--kl-ventanas", type=int, default=4)
     ap.add_argument("--kl-k", type=int, default=20, help="prompt_logprobs pedidos")
-    ap.add_argument("--kl-ref", help="por defecto datos/t/ref_ed.npz")
-    ap.add_argument("--kl-eval", help="por defecto datos/calib.eval.npy")
+    ap.add_argument("--kl-ref", nargs="+",
+                    help="por defecto datos/t/ref_ed.npz; una por --kl-eval")
+    ap.add_argument("--kl-eval", nargs="+",
+                    help="por defecto datos/calib.eval.npy; varias: un conjunto cada "
+                    "una, en el mismo arranque")
     ap.add_argument("--sim", nargs="*", default=[],
                     help="salidas del simulador (.npz; sin ruta: datos/t/sim/NOMBRE)")
     ap.add_argument("--segundos-kl", type=float, default=300,
@@ -1025,6 +1068,8 @@ def main() -> None:
     fila = {"fecha": time.strftime("%F %T"), "modo": config,
             "commit": codigo["commit"], "sucio": codigo["sucio"]}
     llaves_q4.prender(a, a.ya_arriba, datos)
+    if a.modelo:
+        panel.anotar(f"modelo       {os.environ['MODELO']} (--modelo)")
     borrador = None
     if a.tap_hc:
         borrador = borrador_con_tap(datos, a.tap_hc)

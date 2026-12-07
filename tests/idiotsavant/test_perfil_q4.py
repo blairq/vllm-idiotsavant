@@ -299,9 +299,9 @@ def test_revisar_pasa_los_argumentos_de_cada_funcion(tmp_path):
 
 
 def test_las_funciones_de_revision_existen_en_pruebas_q4():
-    import pruebas_q4
-
     import importlib
+
+    import pruebas_q4
 
     for ll in llaves_q4.LLAVES:
         modulo, _, nombre = ll.revisar.rpartition(".")
@@ -364,7 +364,38 @@ def test_revisar_a8_va_a_su_modulo(monkeypatch, tmp_path):
     llaves_q4.revisar(_args(modo="base", a8=True), funciones, tmp_path / "log", "p",
                       tmp_path)
     assert vistas == [("router", tmp_path / "log", "p", tmp_path, "base"),
-                      (tmp_path / "log", "p", tmp_path, "base")]
+                      (tmp_path / "log", "p", tmp_path, "base", None)]
+    vistas.clear()
+    (tmp_path / "otro").mkdir()
+    llaves_q4.revisar(_args(modo="base", a8=True, modelo=str(tmp_path / "otro")),
+                      funciones, tmp_path / "log", "p", tmp_path)
+    assert vistas[1] == (tmp_path / "log", "p", tmp_path, "base", tmp_path / "otro")
+
+
+def test_modelo_pisa_el_de_la_llave(monkeypatch, tmp_path):
+    """--modelo: MODELO es esa carpeta (aun con --a8, que pone q4-w4r), la
+    configuracion lleva +NOMBRE; sin config.json, con mtpN o --ya-arriba no va."""
+    import os
+
+    for ll in llaves_q4.LLAVES:
+        monkeypatch.delenv(ll.variable, raising=False)
+    monkeypatch.delenv("MODELO", raising=False)
+    ck = tmp_path / "q4-w4r368"
+    ck.mkdir()
+    a = _args(modo="base", a8=True, kv_int8=True, modelo=str(ck))
+    assert llaves_q4.configuracion(a) == "base+router_sk+kv_int8+a8+q4-w4r368"
+    with pytest.raises(SystemExit, match="config.json"):
+        llaves_q4.prender(a, ya_arriba=False, datos=tmp_path)
+    (ck / "config.json").write_text("{}")
+    llaves_q4.prender(a, ya_arriba=False, datos=tmp_path)
+    assert os.environ["MODELO"] == str(ck) and os.environ["VLLM_Q4_A8"] == "1"
+    monkeypatch.delenv("MODELO")
+    llaves_q4.prender(_args(modo="base"), ya_arriba=False, datos=tmp_path)
+    assert "MODELO" not in os.environ
+    with pytest.raises(SystemExit, match="mtpN"):
+        llaves_q4.prender(_args(modo="mtp2", modelo=str(ck)), ya_arriba=False)
+    with pytest.raises(SystemExit, match="ya-arriba"):
+        llaves_q4.prender(_args(modo="base", modelo=str(ck)), ya_arriba=True)
 
 
 def _repo(tmp_path):

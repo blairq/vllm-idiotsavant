@@ -11,6 +11,11 @@ cambios sin commitear; con ``--exigir-limpio`` un arbol sucio es MAL y no se cor
 la tabla de resultados ``pruebas.tsv`` (columnas nuevas al final, filas cortas
 rellenadas al leer) y la RAM del host: el servidor fija ~19 GB de RAM con la tabla
 PLE; con menos de ``RAM_MINIMA_GIB`` libres no se arranca.
+
+``--modelo DIR`` sirve otro checkpoint: pisa el de la llave (``--a8``: datos/q4-w4r) y
+el de servir_q4.sh (datos/q4-w4), suma ``+NOMBRE`` (el de la carpeta) a la
+configuracion y llega a las revisiones como ``modelo`` (la de ``--a8`` busca ese
+checkpoint en el registro del servidor). No va con mtpN (servir_q4.sh usa q4-w4-mtp).
 """
 
 import argparse
@@ -34,7 +39,8 @@ class Llave:
     ayuda: str
     # Funcion de revision: nombre en pruebas_q4.py o ``modulo.funcion``.
     revisar: str
-    # Argumentos de la funcion de revision, en orden, de: log, panel, datos, modo.
+    # Argumentos de la funcion de revision, en orden, de: log, panel, datos, modo,
+    # modelo (la carpeta de --modelo, o None).
     args: tuple[str, ...]
     # Sufijos de otras llaves que esta prende sola.
     pide: tuple[str, ...] = ()
@@ -68,9 +74,10 @@ LLAVES = (
           "servir con VLLM_Q4_PLE_SK=1 (busqueda de la tabla PLE por SK-51)",
           "revisar_ple_sk", ("log", "panel")),
     Llave("--a8", "VLLM_Q4_A8", "a8",
-          "servir datos/q4-w4r con VLLM_Q4_A8=1 (int8 rotado en las lineales int4; "
-          "prende --router-sk; solo base: falta q4-w4r-mtp)",
-          "llave_a8_q4.revisar_a8", ("log", "panel", "datos", "modo"),
+          "servir datos/q4-w4r (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
+          "rotado en las lineales int4; prende --router-sk; solo base: falta "
+          "q4-w4r-mtp)",
+          "llave_a8_q4.revisar_a8", ("log", "panel", "datos", "modo", "modelo"),
           pide=("router_sk",), entorno=(("MODELO", "{datos}/q4-w4r"),),
           modos=("base",)),
 )
@@ -84,6 +91,10 @@ def agregar(ap: argparse.ArgumentParser) -> None:
     """Suma las opciones de las llaves y ``--tap-hc`` al parser."""
     for ll in LLAVES:
         ap.add_argument(ll.opcion, action="store_true", help=ll.ayuda)
+    ap.add_argument("--modelo", metavar="DIR",
+                    help="checkpoint a servir: pisa el de la llave (--a8: q4-w4r) y el "
+                    "de servir_q4.sh (q4-w4); suma +NOMBRE a la configuracion; no va "
+                    "con mtpN")
     ap.add_argument("--exigir-limpio", action="store_true",
                     help="con cambios sin commitear en el fork: MAL y no se corre")
     ap.add_argument("--tap-hc", choices=TAPS_HC,
@@ -103,6 +114,8 @@ def prendidas(a: argparse.Namespace) -> list[Llave]:
 def configuracion(a: argparse.Namespace) -> str:
     """Nombre de la configuracion: modo + llaves + tap (p. ej. base+hc_sk)."""
     nombre = a.modo + "".join(f"+{ll.sufijo}" for ll in prendidas(a))
+    if getattr(a, "modelo", None):
+        nombre += f"+{pathlib.Path(a.modelo).name}"
     return nombre + (f"+tap_{a.tap_hc}" if getattr(a, "tap_hc", None) else "")
 
 
@@ -121,12 +134,28 @@ def prender(a: argparse.Namespace, ya_arriba: bool,
             os.environ[var] = valor.format(datos=datos)
     if getattr(a, "tap_hc", None) and (a.modo != "dflash" or ya_arriba):
         raise SystemExit("--tap-hc va solo con dflash y levanta el servidor")
+    ruta = modelo_pedido(a)
+    if ruta is not None:
+        if ya_arriba:
+            raise SystemExit("--modelo levanta el servidor: no va con --ya-arriba")
+        if a.modo.startswith("mtp"):
+            raise SystemExit("--modelo no va con mtpN: servir_q4.sh sirve q4-w4-mtp")
+        if not (ruta / "config.json").is_file():
+            raise SystemExit(f"--modelo {ruta}: no hay config.json")
+        os.environ["MODELO"] = str(ruta)
+
+
+def modelo_pedido(a: argparse.Namespace) -> pathlib.Path | None:
+    """La carpeta de ``--modelo`` como ruta absoluta, o None sin ``--modelo``."""
+    m = getattr(a, "modelo", None)
+    return pathlib.Path(m).resolve() if m else None
 
 
 def revisar(a: argparse.Namespace, funciones: dict, log: pathlib.Path, panel,
             datos: pathlib.Path) -> None:
     """Corre la revision de cada llave prendida (funciones de pruebas_q4.py)."""
-    valores = {"log": log, "panel": panel, "datos": datos, "modo": a.modo}
+    valores = {"log": log, "panel": panel, "datos": datos, "modo": a.modo,
+               "modelo": modelo_pedido(a)}
     for ll in prendidas(a):
         if "." in ll.revisar:
             modulo, nombre = ll.revisar.rsplit(".", 1)

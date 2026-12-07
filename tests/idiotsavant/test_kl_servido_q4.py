@@ -179,14 +179,15 @@ def test_modo_kl_de_pruebas_q4_con_un_servidor_falso(tmp_path):
             return {"choices": [{"prompt_token_ids": eco, "prompt_logprobs":
                                  _respuesta(lp, ev[w], cuerpo["prompt_logprobs"])}]}
 
-    a = argparse.Namespace(kl_ref=str(REF), kl_eval=str(EVAL), kl_ventanas=1, kl_k=20,
-                           sim=[str(SIM)], segundos_kl=600)
+    a = argparse.Namespace(kl_ref=[str(REF)], kl_eval=[str(EVAL)], kl_ventanas=1,
+                           kl_k=20, sim=[str(SIM)], segundos_kl=600)
     panel = _Panel()
     kd = pq.preparar_kl(a, tmp_path, panel)
     assert panel.filas[0].startswith("kl entradas ok  1 de 16 ventanas de 4096")
     assert sum("kl estimador hc_fp_bf16" in f for f in panel.filas) == 9
     fila = {"fecha": "f", "modo": "base", "commit": "c", "sucio": 0}
     pq.bateria_kl(Falso(panel), a, kd, fila, tmp_path, "base")
+    assert sum(f.startswith("kl resumen   calib.eval ") for f in panel.filas) == 2
     ventana = [f for f in panel.filas if f.startswith("kl ventana")]
     assert ventana[0].startswith("kl ventana 1/1 ok  eco 4096/4096 ids iguales, 4095 ")
     puntos = [f for f in panel.filas if f.startswith(("kl ref", "kl hc_fp_bf16"))]
@@ -214,3 +215,99 @@ def test_leer_servido_valida_el_npz_guardado(tmp_path):
     np.savez(tmp_path / "p.npz", **{**z, "piso": z["piso"] - 1})
     with pytest.raises(ValueError, match="piso distinto"):
         ks.leer_servido(tmp_path / "p.npz", ev, k)
+
+
+def _conjunto(tmp_path, nombre, semilla, N=2, L=4080, V=64, k=3):
+    """Ventanas [N, L] y una referencia con top-k [N, L-1, k] cuyo top-1 es el token
+    real (como las de verdad: la validacion pide top-1 = real > 0,4)."""
+    rng = np.random.default_rng(semilla)
+    ev = rng.integers(0, V, (N, L))
+    lp = _lsm(rng.normal(0, 2, (N, L - 1, V)))
+    lp[np.arange(N)[:, None], np.arange(L - 1)[None], ev[:, 1:]] += 8
+    lp = _lsm(lp)
+    ids = np.argsort(-lp, -1)[..., :k].astype(np.int32)
+    ref = {"top_ids": ids, "top_lp": np.take_along_axis(lp, ids, -1),
+           "lp_real": np.take_along_axis(lp, ev[:, 1:, None], -1)[..., 0]}
+    np.save(tmp_path / f"{nombre}.npy", ev)
+    np.savez(tmp_path / f"ref_{nombre}.npz", **ref)
+    return ev, lp
+
+
+def test_varios_conjuntos_en_un_arranque(tmp_path):
+    """--kl-eval A B --kl-ref a b: los dos se validan antes de levantar; por conjunto
+    su .npz (servido_CONFIG+NOMBRE), sus filas en el TSV con la columna eval y su fila
+    de resumen; el servidor contesta la referencia, asi que la KL da ~0."""
+    import argparse
+
+    import pruebas_q4 as pq
+
+    k = 3
+    datos = {n: _conjunto(tmp_path, n, i) for i, n in enumerate(("eval_a", "eval_b"))}
+
+    class Falso:
+        def __init__(self, panel):
+            self.panel, self.pedidos = panel, []
+
+        def _post(self, ruta, cuerpo, timeout):
+            ids = np.array(cuerpo["prompt"])
+            for n, (ev, lp) in datos.items():
+                w = [i for i in range(len(ev)) if (ev[i] == ids).all()]
+                if w:
+                    break
+            self.pedidos.append(n)
+            return {"choices": [{"prompt_token_ids": list(cuerpo["prompt"]),
+                                 "prompt_logprobs": _respuesta(lp[w[0]], ev[w[0]], k)}]}
+
+    a = argparse.Namespace(
+        kl_eval=[str(tmp_path / "eval_a.npy"), str(tmp_path / "eval_b.npy")],
+        kl_ref=[str(tmp_path / "ref_eval_a.npz"), str(tmp_path / "ref_eval_b.npz")],
+        kl_ventanas=2, kl_k=k, sim=[], segundos_kl=600)
+    panel = _Panel()
+    conjuntos = pq.preparar_kl(a, tmp_path, panel)
+    assert [c["nombre"] for c in conjuntos] == ["eval_a", "eval_b"]
+    assert sum(f.startswith("kl entradas ok  2 de 2 ventanas de 4080") for f in
+               panel.filas) == 2
+    srv = Falso(panel)
+    fila = {"fecha": "f", "modo": "base+x", "commit": "c", "sucio": 0}
+    pq.bateria_kl(srv, a, conjuntos, fila, tmp_path, "base+x")
+    assert srv.pedidos == ["eval_a"] * 2 + ["eval_b"] * 2
+    for n in datos:
+        z = np.load(tmp_path / "t" / "kl" / f"servido_base+x+{n}.npz")
+        assert (z["ventanas"] == datos[n][0]).all() and z["top_ids"].shape == (
+            2, 4079, k)
+    assert not (tmp_path / "t" / "kl" / "servido_base+x.npz").exists()
+    resumen = [f for f in panel.filas if f.startswith("kl resumen")]
+    assert [f.split()[2] for f in resumen] == ["eval_a", "eval_b"]
+    assert all("en 8158 posiciones" in f for f in resumen), resumen
+    puntos = [f for f in panel.filas if f.startswith("kl ref")]
+    assert len(puntos) == 18 and all(" ok  " in f for f in puntos), puntos
+    assert all(float(f.split("KL(ref||servido) ")[1].split()[0]) < 1e-3
+               for f in puntos)
+    import llaves_q4
+
+    tsv = llaves_q4.leer_filas(tmp_path / "t" / "kl_servido.tsv")
+    assert len(tsv) == 18 and list(tsv[0]) == pq.COLUMNAS_KL
+    assert [r["eval"] for r in tsv] == ["eval_a"] * 9 + ["eval_b"] * 9
+
+
+def test_varios_conjuntos_mal_armados_cortan_antes_de_levantar(tmp_path):
+    import argparse
+
+    import pruebas_q4 as pq
+
+    for n in ("eval_a", "eval_b"):
+        _conjunto(tmp_path, n, 0)
+    base = dict(kl_eval=[str(tmp_path / "eval_a.npy"), str(tmp_path / "eval_b.npy")],
+                kl_ref=[str(tmp_path / "ref_eval_a.npz")], kl_ventanas=2, kl_k=3,
+                sim=[], segundos_kl=600)
+    casos = [({}, "van de a pares"),
+             ({"kl_ref": [str(tmp_path / "ref_eval_a.npz")] * 2,
+               "sim": ["x.npz"]}, "un solo conjunto"),
+             ({"kl_eval": [str(tmp_path / "eval_a.npy")] * 2,
+               "kl_ref": [str(tmp_path / "ref_eval_a.npz")] * 2}, "mismo nombre")]
+    for cambio, motivo in casos:
+        panel = _Panel()
+        with pytest.raises(SystemExit, match=motivo):
+            pq.preparar_kl(argparse.Namespace(**{**base, **cambio}), tmp_path, panel)
+        assert panel.filas[-2].startswith("kl entradas MAL") and panel.filas[-1] == (
+            "cerrado")

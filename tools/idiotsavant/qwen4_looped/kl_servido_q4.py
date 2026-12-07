@@ -156,7 +156,7 @@ def puntuar(servido: dict, contra, ventanas, W: int) -> list[dict]:
 
 COLUMNAS_KL = ["fecha", "modo", "contra", "tramo", "posiciones", "kl", "top1",
                "cobertura", "nll_servido", "nll_contra", "kl_ref_contra_exacta",
-               "ventanas", "k", "commit", "sucio"]
+               "ventanas", "k", "commit", "sucio", "eval"]
 COBERTURA_MINIMA = 0.9
 
 
@@ -217,8 +217,17 @@ def puntaje(servido: dict, kd: dict, fila: dict, k: int, anotar, tsv) -> int:
 
     ev, W = kd["ventanas"], kd["W"]
     malas = 0
+    tramos = {f"{a}-{b}" for a, b in TRAMOS}
     for nom, z, exacta in kd["contra"]:
-        for r in puntuar(servido, z, ev, W):
+        filas = puntuar(servido, z, ev, W)
+        todas = [r for r in filas if r["tramo"] in tramos]
+        pos = sum(r["posiciones"] for r in todas)
+        media = {c: sum(r[c] * r["posiciones"] for r in todas) / pos
+                 for c in ("kl", "top1", "cobertura")}
+        anotar(f"kl resumen   {fila.get('eval') or '-'} {nom}: KL({nom}||servido) "
+               f"{media['kl']:.5f} en {pos} posiciones (todas), top-1 igual "
+               f"{media['top1']:.4f}, cobertura {media['cobertura']:.3f}")
+        for r in filas:
             a, b = map(int, r["tramo"].split("-"))
             esperadas = W * (min(b, ev.shape[1] - 1) - a)
             bien = r["posiciones"] == esperadas and r["cobertura"] >= COBERTURA_MINIMA
@@ -300,7 +309,7 @@ def main() -> None:
     except EntradaMal as e:
         sys.exit(f"--kl: {e}")
     fila = {"fecha": time.strftime("%F %T"), "modo": a.modo, "commit": a.commit,
-            "sucio": a.sucio}
+            "sucio": a.sucio, "eval": pathlib.Path(a.eval).stem}
     malas = puntaje(servido, kd, fila, a.k, anotar, None if a.tsv == "-" else a.tsv)
     sys.exit(1 if malas else 0)
 

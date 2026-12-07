@@ -8,7 +8,8 @@ q4-w4r) y en los dos corrieron la primera entrada int8 y el primer MoE A8. Un ra
 que falta, una familia corta, el modelo sin rotar o el aviso de "no es entrada_q4"
 dan MAL.
 
-    pytest -q --noconftest -p no:cacheprovider tests/idiotsavant/test_llave_a8_q4.py
+    pytest -q --confcutdir=tests/idiotsavant -p no:cacheprovider \
+        tests/idiotsavant/test_llave_a8_q4.py
 """
 
 import pathlib
@@ -97,3 +98,30 @@ def test_real_si_esta():
 
         e = ll.esperado(json.loads(cfg.read_text()))
         assert e["in_proj_qkvz"] == 30 and e["qkv_proj"] == 10 and e["moe"] == 40
+
+
+def test_otro_checkpoint_con_modelo(tmp_path):
+    """Con --modelo la fila busca ESE checkpoint en el registro: q4-w4r368 servido da
+    ok contra q4-w4r368 y MAL contra q4-w4r (y al reves); revisar_a8 lee el config
+    de la carpeta pedida."""
+    import json
+
+    ok, fila = ll.revisar(_log(m="q4-w4r368"), CFG, "q4-w4r368")
+    assert ok and "q4-w4r368 servido" in fila, fila
+    assert not ll.revisar(_log(m="q4-w4r368"), CFG)[0]
+    assert not ll.revisar(_log(), CFG, "q4-w4r368")[0]
+
+    class Panel:
+        filas = []
+
+        def anotar(self, f):
+            self.filas.append(f)
+
+    ck = tmp_path / "q4-w4r368"
+    ck.mkdir()
+    (ck / "config.json").write_text(json.dumps(CFG))
+    log = tmp_path / "servidor.log"
+    log.write_text(_log(m="q4-w4r368"))
+    p = Panel()
+    ll.revisar_a8(log, p, tmp_path / "datos_sin_q4w4r", "base", ck)
+    assert p.filas[-1].startswith("llave A8     ok ")
