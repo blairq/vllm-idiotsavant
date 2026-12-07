@@ -53,3 +53,21 @@ def _paso71(r, t=8):
 ])
 def test_revisar_texto_sk71(texto, ok):
     assert lg.revisar_texto_sk71(texto)[0] is ok
+
+
+def _q8(n0=30, q0=30, n1=29, q1=29):
+    return "".join(
+        f"(Worker_TP{r} pid=1) INFO [gdn_sk70_q4.py:229] [SK-71] GDN: {n} capas por "
+        f"sk71_gdn_verif con 1 filas por pedido, {30 - n} sin juntar, {q} con la "
+        "entrada int8 de out_proj\n"
+        for r, n, q in ((0, n0, q0), (1, n1, q1)))
+
+
+def test_fila_de_la_rotacion_fundida():
+    ok, fila = lg.revisar_texto_sk71_q8(_q8())
+    assert ok and fila.startswith("llave GDN q8 ok ")
+    assert "r1: 29 de 29 capas SK-71" in fila
+    assert not lg.revisar_texto_sk71_q8(_q8(q1=0))[0]
+    assert not lg.revisar_texto_sk71_q8(_q8().splitlines()[0])[0]
+    errores = _q8() + "VLLM_Q4_GDN_SK71=1 pero capa 3: forma\n"
+    assert not lg.revisar_texto_sk71_q8(errores)[0]

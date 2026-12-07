@@ -55,7 +55,10 @@ TANDAS["B"] = (*TANDAS["A"], "hc_a8", "gdn_sk71", "ple_int4", "lm_head_int8")
 # --gemv salio (07-12, e2606a33f0): en TP1 corta al cargar por in_proj_ba de la capa 0
 # sin juntar (N=32 con relleno de Marlin); el modelo chico no tiene esa lineal.
 TANDAS["C1"] = (*TANDAS["A"], "hc_a8", "lm_head_int8", "ple_proy_int8", "gdn_sk70")
-SIN = {"B": ("lm_head_bf16",), "C1": ("lm_head_bf16",)}
+# C2: B con la rotacion fundida de SK-71 (VLLM_Q4_GDN_SK71_Q8; pide SK-71, que no va
+# con la SK-70 de C1).
+TANDAS["C2"] = (*TANDAS["B"], "gdn_sk71_q8")
+SIN = {"B": ("lm_head_bf16",), "C1": ("lm_head_bf16",), "C2": ("lm_head_bf16",)}
 # La atencion QSA con la forma por placa del modelo real (qsa_kv_int8_q4: G, 1, QD).
 FORMA = {"num_attention_heads": 8, "num_key_value_heads": 1, "head_dim": 256,
          "indexer_head_dim": 128, "indexer_n_heads": 2,

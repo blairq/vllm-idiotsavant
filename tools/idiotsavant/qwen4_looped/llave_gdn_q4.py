@@ -93,3 +93,31 @@ def revisar_gdn_sk71(log: pathlib.Path, panel) -> None:
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"la llave SK-71 del GDN no llego entera al modelo: ver {log}")
+
+
+# ───────────── VLLM_Q4_GDN_SK71_Q8 ─────────────
+_CARGA71Q8 = re.compile(
+    r"Worker_TP(\d+).*?\[SK-71\] GDN: (\d+) capas por sk71_gdn_verif con \d+ filas "
+    r"por pedido, \d+ sin juntar, (\d+) con la entrada int8 de out_proj")
+
+
+def revisar_texto_sk71_q8(texto: str) -> tuple[bool, str]:
+    """Rotacion fundida de SK-71: en los dos rangos, todas las capas por SK-71 escriben
+    tambien la entrada int8 de out_proj (Q = N), sin errores de SK-71."""
+    carga = {int(r): (int(n), int(q)) for r, n, q in _CARGA71Q8.findall(texto)}
+    errores = texto.count("VLLM_Q4_GDN_SK71=1 pero")
+    ok = (sorted(carga) == list(range(TP)) and errores == 0
+          and all(q == n > 0 for n, q in carga.values()))
+    partes = [f"r{r}: {q} de {n} capas SK-71 con la entrada int8 de out_proj"
+              for r, (n, q) in sorted(carga.items())]
+    fila = (f"llave GDN q8 {'ok ' if ok else 'MAL'} VLLM_Q4_GDN_SK71_Q8=1: "
+            + ("; ".join(partes) if partes else "sin linea de carga")
+            + (f"; {errores} errores de SK-71" if errores else ""))
+    return ok, fila
+
+
+def revisar_gdn_sk71_q8(log: pathlib.Path, panel) -> None:
+    ok, fila = revisar_texto_sk71_q8(log.read_text(errors="replace"))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_GDN_SK71_Q8=1 no llego entera al modelo: ver {log}")

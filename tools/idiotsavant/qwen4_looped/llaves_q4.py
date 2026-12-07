@@ -152,6 +152,12 @@ LLAVES = (
           "SK-71: decode y verificacion de dflash en cadena; prende --gemm-juntas)",
           "llave_gdn_q4.revisar_gdn_sk71", ("log", "panel"),
           pide=("gemm_juntas",)),
+    Llave("--gdn-sk71-q8", "VLLM_Q4_GDN_SK71_Q8", "gdn_sk71_q8",
+          "servir con VLLM_Q4_GDN_SK71_Q8=1 (rotacion fundida: SK-71 escribe la "
+          "entrada int8 rotada de out_proj W4A8; perdio con varias filas; prende "
+          "--gdn-sk71 y --a8)",
+          "llave_gdn_q4.revisar_gdn_sk71_q8", ("log", "panel"),
+          pide=("gdn_sk71", "a8")),
     Llave("--a8", "VLLM_Q4_A8", "a8",
           "servir datos/q4-w4r368 (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
           "rotado en las lineales int4; prende --router-sk; solo base: falta "

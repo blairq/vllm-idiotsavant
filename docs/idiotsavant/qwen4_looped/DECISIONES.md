@@ -203,7 +203,6 @@ si una excepción ya no hace falta).
 llave_sin_entrada VLLM_Q4_HC_FUSION | 2026-12-07 | archivar sk52bf con VLLM_Q4_HC_FUSION y aplica_fusion (lista de archivo), o darle llave
 llave_sin_entrada VLLM_Q4_QSA_PREFILL_CORTE | 2026-12-07 | parametro de --qsa-prefill-sk (corte 228, medido), no una llave: sale si se vuelve opcion de pruebas_q4
 llave_sin_entrada VLLM_Q4_VERIF_VOLCAR | 2026-12-07 | carpeta de volcado de verif_exacta_q4.py (la pone la herramienta), no una llave de servir: sale si pasa a la tabla de llaves
-llave_sin_entrada VLLM_Q4_GDN_SK71_Q8 | 2026-12-07 | rotacion fundida de SK-71 (paso [5]): medida, pierde con varias filas, apagada; sale si se archiva o si gana y pasa a la tabla de llaves
 llave_sin_entrada VLLM_Q4_LM_HEAD_INT8_DIR | 2026-12-07 | carpeta de la cabeza int8rg de --lm-head-int8 (por defecto <modelo>-cabeza), no una llave: sale si pasa a opcion de pruebas_q4
 no_aplica_dflash sk55 | 2026-12-07 | SK-81 (claude/qwen4-hc-a8 5a688b340d): HC de 1 a 8 filas o mas
 ```
