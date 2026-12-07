@@ -148,8 +148,8 @@ def otro_de(nombre, a, n):
     """top_ids/top_lp/lp_real/piso [W, L-1, ...] de un brazo, "ref" o "servido"."""
     import kl_servido_q4 as ks
 
-    if nombre == "servido":
-        z = np.load(a.servido)
+    if nombre in ("servido", "servido_b"):
+        z = np.load(a.servido if nombre == "servido" else a.servido_b)
         return {k: z[k] for k in ("top_ids", "top_lp", "lp_real", "piso")}
     z = np.load(a.ref if nombre == "ref" else pathlib.Path(a.dir) / f"{nombre}.npz")
     W = z["top_ids"].shape[0] if n is None else min(n, z["top_ids"].shape[0])
@@ -197,6 +197,8 @@ def main() -> None:
                     help="con --mascara, tambien solo las primeras N posiciones")
     ap.add_argument("--recortada", nargs="*", default=[], help="A:B (ref, servido)")
     ap.add_argument("--servido", default=str(DATOS / "t" / "kl" / "servido_base.npz"))
+    ap.add_argument("--servido-b", default="",
+                    help="otro top-20 servido: el brazo servido_b")
     a = ap.parse_args()
     if not a.pares and not a.recortada:
         ap.error("nada que medir: --pares o --recortada")
@@ -210,12 +212,16 @@ def main() -> None:
         print(f"mascara: NLL de la referencia <= {a.nll_ref_max:g}: "
               f"{normal.mean():.4f} de las posiciones son normales\n")
     ids = np.load(a.tokens)[:n].astype(np.int64)
-    if any("servido" in par.split(":") for par in a.recortada):
-        v = np.load(a.servido)["ventanas"]
+    for nombre, ruta in (("servido", a.servido), ("servido_b", a.servido_b)):
+        if not any(nombre in par.split(":") for par in a.recortada):
+            continue
+        if not ruta:
+            raise SystemExit(f"{nombre} en --recortada sin --servido-b")
+        v = np.load(ruta)["ventanas"]
         m = min(len(v), len(ids))
         if v.shape[1] != ids.shape[1] or not (v[:m] == ids[:m]).all():
-            raise SystemExit(f"--servido {a.servido}: sus ventanas no son las de "
-                             f"--tokens {a.tokens}")
+            raise SystemExit(f"--{nombre.replace('_', '-')} {ruta}: sus ventanas no "
+                             f"son las de --tokens {a.tokens}")
     datos, vistos = {}, []
     for par in a.pares:
         for nombre in par.split(":"):

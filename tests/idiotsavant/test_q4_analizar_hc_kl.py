@@ -102,3 +102,25 @@ def test_diferencia_pareada_contra_la_primera(datos, monkeypatch, capsys):
 def test_servido_de_otras_ventanas_corta(datos, monkeypatch, capsys):
     with pytest.raises(SystemExit, match="no son las de"):
         _correr(monkeypatch, capsys, datos, "ajeno.npz")
+
+
+def test_dos_servidos_pareados(datos, monkeypatch, capsys):
+    """--servido-b: dos top-20 servidos en la misma corrida, pareados por ventana."""
+    monkeypatch.setattr(sys, "argv", [
+        "analizar_hc_kl.py", "--ref", str(datos / "ref.npz"), "--tokens",
+        str(datos / "eval.npy"), "--mascara", str(datos / "eval_resp.npy"),
+        "--servido", str(datos / "igual.npz"),
+        "--servido-b", str(datos / "desviado.npz"),
+        "--recortada", "ref:servido", "ref:servido_b"])
+    an.main()
+    texto = capsys.readouterr().out
+    out = texto.split("diferencia pareada ref:servido_b - ref:servido")
+    filas = {c[0]: c for c in (x.split("\t") for x in out[1].splitlines())
+             if len(c) == 6}
+    assert float(filas["eval_resp"][1]) > 0.05
+    monkeypatch.setattr(sys, "argv", [
+        "analizar_hc_kl.py", "--ref", str(datos / "ref.npz"), "--tokens",
+        str(datos / "eval.npy"), "--servido-b", str(datos / "ajeno.npz"),
+        "--recortada", "ref:servido_b"])
+    with pytest.raises(SystemExit, match="no son las de"):
+        an.main()
