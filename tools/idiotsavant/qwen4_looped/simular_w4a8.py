@@ -2434,15 +2434,34 @@ def _variantes(a, ap, panel, modelo, ids, resp, pasos, extra, etiqueta, receta,
             panel.anotar(f"{ok} {texto}")
     previo = dir_sim / "final.npz"
     if receta.lm_head in r and previo.exists():
-        f, x = np.load(previo), r[receta.lm_head]
-        top1 = float((f["top_ids"][..., 0] == x["top_ids"][..., 0]).mean())
-        dif = float(np.abs(f["lp_real"] - x["lp_real"]).max())
-        texto = (f"lm_head {receta.lm_head} recalculado contra el final.npz del brazo: "
-                 f"top-1 igual {top1:.5f}, |dif lp_real| max {dif:.4f}")
+        ok, texto = mismo_final(np.load(previo), r[receta.lm_head])
+        texto = (f"lm_head {receta.lm_head} recalculado contra el final.npz del "
+                 f"brazo: {texto}")
         print(texto, flush=True)
         if panel is not None:
-            panel.anotar(f"{'ok' if top1 >= 0.995 else 'MAL'} {texto}")
+            panel.anotar(f"{'ok' if ok else 'MAL'} {texto}")
 
+
+def mismo_final(previo, nuevo, salto=0.25, raras=0.005) -> tuple[bool, str]:
+    """El mismo final calculado en otra placa o en CPU: no es bit a bit (logits en
+    bf16 con otro orden de suma), pero solo puede diferir por redondeo.
+
+    Cada top-1 distinto tiene que caer en un empate exacto (top-1 = top-2 en alguno de
+    los dos): con otra cuenta el top-1 cambia tambien donde hay brecha. lp_real a lo
+    sumo `salto` (un paso de bf16 de un logit de 32 a 64) y mas de 0,01 en menos de
+    `raras` de las posiciones."""
+    L = nuevo["top_ids"].shape[1]
+    pi, pl = previo["top_ids"][:, :L], previo["top_lp"][:, :L].astype(np.float32)
+    ni, nl = nuevo["top_ids"], nuevo["top_lp"].astype(np.float32)
+    dif = pi[..., 0] != ni[..., 0]
+    empate = (pl[..., 0] == pl[..., 1]) | (nl[..., 0] == nl[..., 1])
+    d = np.abs(previo["lp_real"][:, :L] - nuevo["lp_real"])
+    fuera = int((dif & ~empate).sum())
+    ok = fuera == 0 and d.max() <= salto and (d > 0.01).mean() < raras
+    texto = (f"top-1 igual {1 - dif.mean():.5f} ({int(dif.sum())} distintos, "
+             f"{fuera} fuera de un empate exacto), |dif lp_real| max {d.max():.4f}, "
+             f"> 0,01 en {(d > 0.01).mean():.4%}")
+    return bool(ok), texto
 
 def _anotar_final(panel, filas, r, ids, avance, resp=None) -> None:
     """Las filas que dicen si la corrida midio lo pedido y lo que dio.

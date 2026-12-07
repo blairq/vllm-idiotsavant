@@ -168,7 +168,25 @@ Contra `ref_ed` (bf16) da lo mismo (respuesta −0,0104 ± 0,0012). Lo que queda
   solo tensor al servir y las de a son diminutas contra el máximo de b); están en el
   brazo como se sirve y no se ve que cuesten.
 
-Se cierra esta línea: la causa no está aislada.
+Causa (2026-12-07): el lm_head. Las simulaciones tenían el lm_head en bf16 (`--lm-head`
+por defecto) y el servidor usa PN139 (RTN int4 g128 con entrada int8, `lm_head_int4.py`).
+Con `simular_w4a8.py --lm-head-variantes` (el final recalculado en CPU desde el estado de
+la última capa de `hc_r368_a8kv8*`) y la recortada contra el servido de K1, por ventana,
+error entre ventanas, ventanas con menos de 16:
+
+| texto | sim bf16 − servido, respuesta | sim int4a8 − servido, respuesta | ídem solo texto (bf16 → int4a8) |
+| --- | --- | --- | --- |
+| calib.eval (nebius) | −0,0089 ± 0,0016 (15) | +0,0009 ± 0,0014 (7) | −0,0203 ± 0,0030 → −0,0009 ± 0,0025 |
+| eval_27b | −0,0120 ± 0,0024 (15) | −0,0022 ± 0,0019 (9) | −0,0163 ± 0,0035 → −0,0019 ± 0,0025 |
+| eval_charla | −0,0163 ± 0,0015 (15) | +0,0001 ± 0,0009 (9) | igual (la máscara de texto es la de respuesta) |
+
+Con el lm_head como se sirve la distancia queda en el ruido: el lm_head explica entre
+~80 % (27B) y ~100 % de ella. Lo que cuesta el lm_head servido (pareado contra bf16, en
+respuesta): +0,0100 ± 0,0010 / +0,0100 ± 0,0010 / +0,0166 ± 0,0011 (0, 1 y 0 ventanas
+de 16 con menos); en solo texto +0,0199 / +0,0146. El lm_head int8 RTN por fila cuesta
++0,00002 / +0,00004 / +0,00013. Decisión: el lm_head del Qwen4 se sirve en bf16. Falta
+confirmar con el objeto cargado en el servidor que PN139 corre: el registro de vLLM no
+tiene su línea (que la distancia se cierre con int4a8 es indicio, no prueba).
 
 ## Qué hacer ahora
 

@@ -921,3 +921,26 @@ def test_lm_head_desde_el_estado_guardado(chico, tmp_path):
     with pytest.raises(SystemExit, match="correr antes el brazo"):
         sim.variantes_lm_head(chico.mod, chico.ids, chico.pasos, {}, "T1", receta,
                               tmp_path / "vacio", ["bf16"], k=5)
+
+
+def test_mismo_final_distingue_redondeo_de_otra_cuenta():
+    """mismo_final: un top-1 distinto en un empate exacto y lp_real corrido un paso
+    de bf16 en pocas posiciones es redondeo; un top-1 distinto con brecha no."""
+    rng = np.random.default_rng(0)
+    n, L, k = 2, 400, 3
+    lp = (-np.sort(rng.uniform(0, 5, (n, L, k)), -1)).astype(np.float16)
+    ids = np.tile(np.arange(k, dtype=np.int32), (n, L, 1))
+    real = rng.uniform(-5, 0, (n, L)).astype(np.float32)
+    previo = {"top_ids": ids, "top_lp": lp, "lp_real": real}
+    nuevo = {k_: v.copy() for k_, v in previo.items()}
+    nuevo["top_lp"][0, 5, 1] = nuevo["top_lp"][0, 5, 0]  # empate exacto
+    nuevo["top_ids"][0, 5, :2] = [1, 0]
+    nuevo["lp_real"][1, 7] += 0.125
+    assert sim.mismo_final(previo, nuevo)[0]
+    otro = {k_: v.copy() for k_, v in nuevo.items()}
+    otro["top_ids"][1, 9, :2] = [1, 0]  # sin empate
+    ok, texto = sim.mismo_final(previo, otro)
+    assert not ok and "1 fuera de un empate exacto" in texto
+    lejos = {k_: v.copy() for k_, v in nuevo.items()}
+    lejos["lp_real"][1, 8] += 0.5
+    assert not sim.mismo_final(previo, lejos)[0]
