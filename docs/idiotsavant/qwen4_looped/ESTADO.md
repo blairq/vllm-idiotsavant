@@ -243,7 +243,45 @@ prosa calentamiento 0,29 s y pp 8594, código 0,25 s y 8557, 10k 1,29 s y 8576. 
 contenido no importa; el primer pedido de cada largo sigue costando ~0,1 s más, también
 el de código (1506) después de prosa (1502). Si el costo es por largo exacto, el
 prefill corto de uso real (cada prompt de otro largo) es ~5.500 tok/s y no 8.600: lo
-mide la fila `largos nuevos` (`COMO_PROBAR.md`). Sin decidir hasta esa corrida.
+mide la fila `largos nuevos` (`COMO_PROBAR.md`).
+
+Corrida con esa fila y el registro detallado de compilaciones (3c12cbc5ef,
+`--jit-detalle`): largos nuevos sin calentar 1403 → 7.763 tok/s, 1611 → 8.116, 1789 →
+8.488, y 1403 otra vez 8.056. Los tres primeros caen en una recta de tiempo al primer
+token con un **fijo por pedido de 0,072 s** y 12.800 tok/s marginales (residuos ≤ 1 ms):
+el pp sube con el largo por ese fijo, **no hay costo por largo exacto** (la repetición
+de 1403 sale 7 ms más rápida, ~4 %). Los pedidos medidos de 1,5k (0,175 s) quedan ~14 ms
+debajo de esa recta (un pedido de 1502 de largo nuevo daría ~7.950). Compilaciones
+después del arranque (6 por rango, las mismas en los dos): en la primera pregunta de
+coherencia `layer_norm_fwd_kernel` y `_qsa_mqa_paged_kernel`; en el **calentamiento de
+prosa** (primer prefill largo) `chunk_gated_delta_rule_fwd_kernel_h_blockdim64`,
+`_expand_qsa_indices_kernel` y otra variante de `_qsa_mqa_paged_kernel` (mismas
+constantes; difiere en la especialización de argumentos que el registro corta); en el
+calentamiento de 10k otra de `_qsa_mqa_paged_kernel` (`TILES_PER_PROG=1`). **En el
+calentamiento de código y en los largos nuevos, ninguna.** El extra del primer pedido
+de prosa (0,26 s; pp de calentamiento 5.801) y del de 10k (1,29 s; 7.654) se explica por
+esas compilaciones; el del de código (0,25 s; 5.954, ~0,064 s sobre la recta) no: no
+compila nada y el largo nuevo no cuesta. Lo único distinto antes de ese pedido es la
+relectura de la consistencia (1802 tokens con `prompt_logprobs`); sin verificar.
+
+### Configuración candidata del 07-12
+
+Todos los interruptores de velocidad y `--lm-head-bf16`, con `marlin_s16` compilada
+(`pruebas_q4.py base --a8 --kv-int8 --hc-int8 --gemm-juntas --ar-moe-i8 --ple-sk
+--lm-head-bf16 --modelo DATOS/q4-w4r368`; `--hc-int8` prende `--hc-sk` y `--a8` el
+router):
+
+| medida | valor |
+| --- | --- |
+| KL de respuesta (calib.eval / eval_27b / eval_charla) | 0,0271 / 0,0329 / 0,0334 (sin `marlin_s16` 0,0272 / 0,0313 / 0,0333: diferencia dentro del ruido) |
+| decode | 156,5 tok/s, 6,39 ms por paso (prosa); 10k 154,7 |
+| prefill tibio | ~8.600 tok/s a 1,5k (8.594 / 8.566) y a 10k (8.609) |
+| prefill de largo nuevo, sin calentar | 7.763–8.488 tok/s (1403–1789 tokens): 0,072 s fijo por pedido + 12.800 tok/s |
+| primeros pedidos largos de la sesión | ~0,1 s más (compilaciones de Triton del primer prefill largo y del primero de 10k) |
+| KV | 1.407.599 tokens (8,33 GiB por placa) |
+
+**Todo `pp_prosa` / `pp_codigo` de `pruebas.tsv` anterior al 07-12 12:48 no vale**: se
+midió en frío, con el primer prefill largo de la sesión y sus compilaciones adentro.
 
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.

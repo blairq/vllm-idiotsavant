@@ -626,3 +626,17 @@ def test_revisar_jit_cuenta_por_kernel(tmp_path):
     pq.revisar_jit(log, panel, True)
     assert panel.filas == ["jit          3 durante la prueba (cada una): "
                            "chunk_o_kernel x2, _qsa_mqa_paged_kernel x1"]
+
+
+def test_revisar_jit_con_el_formato_detallado(tmp_path):
+    """Con --jit-detalle el nombre va seguido de " (constexprs=...)": la primera version
+    de la fila no lo contaba y dio "jit 0" con 12 compilaciones en el registro."""
+    log = tmp_path / "servidor.log"
+    log.write_text(
+        "(Worker_TP1 pid=4055341) WARNING 12-07 13:03:58 [jit_monitor.py:138] Triton "
+        "kernel JIT compilation during inference: _expand_qsa_indices_kernel "
+        "(constexprs={BLOCK_TOPK=512, COLUMN_BLOCK=256}; signature={rows='i32'})\n")
+    panel = PanelFalso()
+    pq.revisar_jit(log, panel, True)
+    assert panel.filas == ["jit          1 durante la prueba (cada una): "
+                           "_expand_qsa_indices_kernel x1"]

@@ -731,7 +731,8 @@ def largos_nuevos(s: Servidor, a, fila: dict, tk) -> None:
     p.prueba = "terminada"
 
 
-_JIT = re.compile(r"jit_monitor\.py:\d+\] (.+?) during inference: (\S+?)[.(]")
+# "...: NOMBRE." (una por kernel) o "...: NOMBRE (constexprs=...)" (--jit-detalle).
+_JIT = re.compile(r"jit_monitor\.py:\d+\] (.+?) during inference: ([^\s.(]+)")
 
 
 def revisar_jit(log: pathlib.Path, panel: Panel, detalle: bool) -> None:
