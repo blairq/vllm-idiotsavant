@@ -237,7 +237,10 @@ N + S = 30, S <= 1 y M = N con `--gdn-sk70` (0 sin ella), y ningún
 árbol; T = 1 es el decode de siempre; `sk71_gdn_verif.cu`, especificación
 `tools/idiotsavant/qwen4_looped/sk71_emu.py`; `VLLM_Q4_GDN_SK71=1`, llave
 `--gdn-sk71`, prende `--gemm-juntas`, excluye `--gdn-sk70`). Con la llave, el decode de
-1 fila y los pasos de verificación en cadena de las capas juntadas van todos por SK-71;
+1 fila (hasta 16 pedidos) va por el cuerpo de SK-70 sobre las columnas 0..2 del estado
+de la conv y la verificación en cadena por SK-71; con `--a8`, SK-71 escribe además la
+entrada int8 rotada de out_proj (la cuenta de SK-42bf, bit a bit; out_proj ya no lanza
+SK-42bf y el decode de 1 fila va por SK-71); mismos números;
 lo que no cubre es error, no Triton: al cargar (más de 8 filas por pedido, árbol, caché
 de prefijos en modo align, `--max-num-seqs` > 1 especulando, PN122 apagado,
 `gdn_decode_kernel` no cuda) y en el paso (verificación mezclada con prefill, un pedido

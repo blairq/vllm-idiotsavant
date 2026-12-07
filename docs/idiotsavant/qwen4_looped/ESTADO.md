@@ -431,7 +431,28 @@ kernel espera el nodo). La ventana de la conv ya sale de los padres (no hace fal
 esos dos punteros; sin árbol, NULL como hoy. Pruebas: las de árbol de `test_sk71_emu.py`
 con los nuevos convenios y una de punta a punta contra `_k_spec_arbol` en la placa.
 
-*Lo que falta*: (1) correr `test_sk71.py` y la batería en la placa. (2) Etapa 2 según
+*Placa, 2026-12-07* (`test_sk71.py`, `test_sk70.py`, sin modelo): bit a bit contra la
+emulación en cadena con rechazos, T = 1 y árbol; µs por capa y pedido (grafo, 200
+reps): SK-71 7,29 / 9,78 / 14,31 / 23,67 con T = 1 / 2 / 4 / 8, contra 10,98 / 25,03 /
+30,77 / 41,76 del camino spec de hoy; SK-70 5,75–5,79 con T = 1 contra 11,26 de los
+tres Triton + 2 rellenos. Por eso, con `--gdn-sk71`, T = 1 va por el cuerpo de SK-70.
+*Calidad contra Triton*: en 32 pasos (semilla 11) SK-70 y Triton se separan y 7,16e-3,
+estado 4,05e-3; en CPU, contra el oráculo fp64, la emulación de SK-70 da y 1,84e-3 y
+estado 1,05e-7 y la cuenta de Triton (cada producto de la conv redondeado a bf16,
+`causal_conv1d.py:1061`) da y 7,14e-3 y estado 4,05e-3: la distancia es de Triton
+(`test_sk70_emu.py::test_quien_se_aleja_triton_o_sk70`).
+
+*Rotación + int8 de out_proj fundida* (diseño de `wt/w4` 7f0fa4b204, punto "salida del
+GDN"): paso [5] de SK-71, el cuerpo de SK-42bf copiado sin cambios sobre la fila bf16
+de la salida, en el último de los 8 bloques de la norma del pedido (contador `cnt2`).
+Bit a bit con SK-42bf (CPU: fuente contra `sk42bf_emu`; placa escrita). Detrás de
+`--gdn-sk71` cuando out_proj es W4A8: no cambia números. `out_proj_q8` es
+`gemm_int8` + la reducción de RowParallelLinear (PN120 incluido); en prefill el op
+lanza SK-42bf sobre la salida de siempre. Costo: SK-71 pasa de 94 a 120 registros
+(sigue en 2 bloques por SM) y 25,8 KB de shared; sin medir.
+
+*Lo que falta*: (1) la batería en la placa y `test_sk71.py` de nuevo (prueba de [5],
+alternar SK-70/SK-71). (2) Etapa 2 según
 el diseño de arriba. (3) Guardar `d` en la cinta, después de medir. (4) Prueba a nivel
 modelo:
 con la misma semilla, servir en modo `dflash` con SK-71 y comparar los logits de cada
