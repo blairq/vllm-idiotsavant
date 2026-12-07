@@ -1,0 +1,44 @@
+# TODO: piezas unidas el 07-12, de a una en el modelo
+
+Orden del dueño (07-12): primero una lista; después cada pieza **sola sobre la
+candidata**, de a una corrida, por el panel y con `--fondo`. Al final, todas las que
+funcionaron y ganaron juntas, y después dflash con 8 filas más la fila 16.
+
+Cómo se corre cada fila:
+
+- Herramienta: `pruebas_q4.py base`, la misma en todas las filas. Da tg y pp con
+  ~1.500 tokens de prompt y con ~10k, coherencia y consistencia, en unos minutos
+  contando el arranque. `perfil_q4.py` tarda más (prompt de 31k más trazas) y queda
+  para el final.
+- Fila 0: `--candidata`. Las demás no pueden usar `--candidata`, porque la receta corta
+  con llaves de más. Van las llaves de `llaves_q4.CANDIDATA` escritas a mano, más la
+  de la fila y las que esa pide, con `--modelo DATOS/q4-w4r368`.
+- Antes de cada lanzamiento: la prueba CPU de esa combinación en el modelo chico (carga
+  en el orden del servidor y un forward), y la placa y el candado revisados en un
+  comando aparte.
+- Una fila que falla anota su fila textual, su causa y su arreglo, y se repite antes de
+  pasar a la siguiente.
+
+Estados: `pendiente`, `en la placa`, `FUNCIONA` (en el modelo, con el registro citado
+en la columna corrida) y `FALLA`. `test_decisiones_q4` comprueba que estén las 17
+filas y que ningún `FUNCIONA` quede sin registro.
+
+| # | pieza | llave | estado | corrida | resultado | notas |
+|---|---|---|---|---|---|---|
+| 0 | línea base: la candidata sola | `--candidata` | pendiente | | | base de tg y pp para comparar |
+| 1 | HC con entrada int8, SK-81, de 1 a 16 filas | `--hc-a8` | pendiente | | | pide `--hc-int8` y `--hc-sk` |
+| 2 | GDN de 1 a 8 filas en un kernel, SK-71 | `--gdn-sk71` | pendiente | | | implica sin ceros; excluye SK-70 |
+| 3 | GDN de decode sin los rellenos | `--gdn-sin-ceros` | pendiente | | | bit a bit |
+| 4 | router de 1 a 8 filas, SK-43bfm | `--router-m` | pendiente | | | pide `--router-sk` |
+| 5 | conv corta de la PLE, SK-59 | `--ple-conv-sk` | pendiente | | | |
+| 6 | tabla PLE int4g32m, búsqueda SK-90 | `--ple-int4` | pendiente | | | modelo `q4-w4r368-ple4` (convertido el 07-12, 9,89 % contra FP8 en la muestra) |
+| 7 | suma entre placas de la atención por P2P | `--ar-att` | pendiente | | | |
+| 8 | 9 slots del MoE y suma entre placas en un lanzamiento, SK-24bfs | `--suma-slots` | pendiente | | | pide `--a8` y `--ar-moe-i8` |
+| 9 | compuerta de la QSA + int8 de o_proj, SK-61bf | `--qsa-sig` | pendiente | | | la corrida con todo del 07-12 cortó al cargar: no encontraba la QSA con la KV int8 (arreglado en 598b4ab1c9) |
+| 10 | atención del prefill, SK-57/58 | `--qsa-prefill-sk` | pendiente | | | pide `--kv-int8` |
+| 11 | lm_head int8rg, SK-42bf + SK-56 | `--lm-head-int8` | pendiente | | | excluye `--lm-head-bf16`; artefacto `q4-w4r368-cabeza` (valida en CPU) |
+| 12 | key_proj + value_proj de la PLE en int8 | `--ple-proy-int8` | pendiente | | | sola sobre la tabla FP8: no va con `--ple-int4`. Adaptarla a int4g32m es trabajo aparte |
+| 13 | GDN de decode en un kernel, SK-70 | `--gdn-sk70` | pendiente | | | sola, sin SK-71 |
+| 14 | rotación fundida de SK-71 | `VLLM_Q4_GDN_SK71_Q8` | pendiente | | | perdió aislada: se comprueba que funciona y queda apagada |
+| 15 | GEMV W4A8 de 1 o 2 filas, SK-60 | `--gemv` | pendiente | | | perdió aislada: se comprueba que funciona y queda apagada |
+| 16 | exactitud de la verificación de DFlash2 | `verif_exacta_q4.py dflash` | pendiente | | | herramienta; va al final, con la corrida de dflash |

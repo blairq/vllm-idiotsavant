@@ -359,3 +359,17 @@ def test_excepciones_con_fecha_y_quien_las_cierra():
     for linea in _bloque("excepciones"):
         _, fecha, cierra = (x.strip() for x in linea.split("|"))
         assert re.fullmatch(r"\d{4}-\d\d-\d\d", fecha) and cierra, linea
+
+
+def test_todo_tiene_las_17_filas_y_ningun_funciona_sin_registro():
+    """TODO.md (orden del duenio del 07-12): la fila 0 y las 16 piezas, en orden,
+    con un estado valido; FUNCIONA solo con el registro de la corrida citado."""
+    texto = (RAIZ / "docs/idiotsavant/qwen4_looped/TODO.md").read_text()
+    filas = [[c.strip() for c in ln.strip().strip("|").split("|")]
+             for ln in texto.splitlines() if re.match(r"\|\s*\d+\s*\|", ln)]
+    assert [int(f[0]) for f in filas] == list(range(17))
+    for f in filas:
+        assert len(f) == 7, f
+        assert f[3] in ("pendiente", "en la placa", "FUNCIONA", "FALLA"), f
+        if f[3] == "FUNCIONA":
+            assert re.search(r"datos/t/\S+\.log", f[4]), f"FUNCIONA sin registro: {f}"
