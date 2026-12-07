@@ -176,6 +176,10 @@ if TYPE_CHECKING:
     VLLM_Q4_SUMA_SLOTS: bool = False
     VLLM_Q4_ROUTER_M: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
+    VLLM_Q4_GDN_SIN_CEROS: bool = False
+    VLLM_Q4_GDN_SK70: bool = False
+    VLLM_Q4_GDN_SK71: bool = False
+    VLLM_Q4_GDN_SK71_Q8: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
     Q_SCALE_CONSTANT: int = 200
@@ -1505,6 +1509,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SK-43bfm (un grupo, top-8 por warp, sin el segundo paso por contador; mismas
     # salidas bit a bit que SK-43bf). Apagado: SK-43bf como siempre.
     "VLLM_Q4_ROUTER_M": lambda: os.getenv("VLLM_Q4_ROUTER_M", "0") == "1",
+    # Qwen4 (qwen4_exp, con VLLM_Q4_GEMM_JUNTAS=1): el GDN en decode sin los dos
+    # rellenos con ceros de la salida; los mismos kernels, bit a bit
+    # (vllm/idiotsavant/gdn_sk70_q4.py). Apagado: sin cambios.
+    "VLLM_Q4_GDN_SIN_CEROS": lambda: os.getenv("VLLM_Q4_GDN_SIN_CEROS", "0") == "1",
+    # Qwen4: el GDN en decode (conv + recurrencia + norma con compuerta) en un kernel,
+    # SK-70 (sk70_gdn_decode1.cu); implica VLLM_Q4_GDN_SIN_CEROS. No es bit a bit con
+    # Triton (test_sk70_emu.py). Apagado: sin cambios.
+    "VLLM_Q4_GDN_SK70": lambda: os.getenv("VLLM_Q4_GDN_SK70", "0") == "1",
+    # Qwen4: el GDN con 1 a 8 filas por pedido (decode y verificacion de DFlash2 en
+    # cadena) en un kernel, SK-71 (sk71_gdn_verif.cu); implica VLLM_Q4_GDN_SIN_CEROS,
+    # excluye VLLM_Q4_GDN_SK70. Apagado: sin cambios.
+    "VLLM_Q4_GDN_SK71": lambda: os.getenv("VLLM_Q4_GDN_SK71", "0") == "1",
+    # Qwen4: con VLLM_Q4_GDN_SK71 y out_proj W4A8, SK-71 escribe la entrada int8 rotada
+    # de out_proj (paso [5]). Mismos numeros; apagado porque medido pierde con T = 8.
+    "VLLM_Q4_GDN_SK71_Q8": lambda: os.getenv("VLLM_Q4_GDN_SK71_Q8", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),

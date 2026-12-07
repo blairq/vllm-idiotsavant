@@ -117,6 +117,21 @@ LLAVES = (
           "servir con VLLM_Q4_LM_HEAD_BF16=1 (el lm_head en bf16, sin PN139 ni PN77; "
           "vllm/idiotsavant/lm_head_q4.py)",
           "revisar_lm_head_bf16", ("log", "panel")),
+    Llave("--gdn-sin-ceros", "VLLM_Q4_GDN_SIN_CEROS", "gdn_sin_ceros",
+          "servir con VLLM_Q4_GDN_SIN_CEROS=1 (GDN en decode sin los dos rellenos de "
+          "la salida, bit a bit; prende --gemm-juntas)",
+          "llave_gdn_q4.revisar_gdn_sin_ceros", ("log", "panel"),
+          pide=("gemm_juntas",)),
+    Llave("--gdn-sk70", "VLLM_Q4_GDN_SK70", "gdn_sk70",
+          "servir con VLLM_Q4_GDN_SK70=1 (GDN en decode en un kernel, SK-70: conv, "
+          "recurrencia y norma; no bit a bit; prende --gemm-juntas)",
+          "llave_gdn_q4.revisar_gdn_sk70", ("log", "panel"),
+          pide=("gemm_juntas",)),
+    Llave("--gdn-sk71", "VLLM_Q4_GDN_SK71", "gdn_sk71",
+          "servir con VLLM_Q4_GDN_SK71=1 (GDN de 1 a 8 filas por pedido en un kernel, "
+          "SK-71: decode y verificacion de dflash en cadena; prende --gemm-juntas)",
+          "llave_gdn_q4.revisar_gdn_sk71", ("log", "panel"),
+          pide=("gemm_juntas",)),
     Llave("--a8", "VLLM_Q4_A8", "a8",
           "servir datos/q4-w4r368 (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
           "rotado en las lineales int4; prende --router-sk; solo base: falta "

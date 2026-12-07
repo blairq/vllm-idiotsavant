@@ -285,6 +285,66 @@ placas, segundos, sin modelo) es `tests/idiotsavant/test_ar_q4.py`; los tiempos
 aislados, `benchmarks/kernels/benchmark_ar_q4.py`; el error contra la atención sobre
 las capturas de `capas_q4` (CPU), `tools/idiotsavant/qwen4_looped/error_ar_moe.py`.
 
+**SK-70, el GDN en decode sin rellenos y en un kernel** (`VLLM_Q4_GDN_SIN_CEROS=1`,
+`VLLM_Q4_GDN_SK70=1`, `vllm/idiotsavant/gdn_sk70_q4.py`; las dos prenden
+`--gemm-juntas`). Por capa GDN y paso de decode (un token, sin especular) hoy corren
+cinco lanzamientos entre el Marlin de in_proj y el de out_proj: dos rellenos con ceros
+de la salida (el `torch.zeros` del forward y el `zero_` de PN163) y tres Triton (conv,
+recurrencia, norma). `--gdn-sin-ceros` deja los tres Triton con los mismos argumentos y
+saca los rellenos (bit a bit: la batería tiene que dar la misma coherencia);
+`--gdn-sk70` hace los cinco en uno (`sk70_gdn_decode1.cu`; no es bit a bit: otras
+funciones de exp y 1/sqrt, otro orden de sumas y la conv con productos fp32, Triton los
+redondea a bf16). Con `--a8` la capa 0 no se junta y sigue como siempre. Pruebas en
+CPU (segundos): `test_sk70_emu.py` (la emulación contra la cuenta en fp64 de la cadena
+de hoy, 1 y 64 pasos, y el fuente compilado para CPU con el emulador de warp bit a bit
+contra la emulación en tres órdenes de bloques), `test_gdn_sk70_q4_cpu.py` (a qué
+camino va cada paso, las vistas, sin relleno, los pasos del estado SD; el modelo chico
+con las llaves) y `test_llave_gdn_q4.py`. En la placa (segundos, sin modelo; escrita,
+sin correr): `tests/idiotsavant/test_sk70.py -s` (bit a bit contra la emulación, contra
+los tres Triton en 32 pasos con la cota de `COTAS` sin medir todavía, grafo CUDA, y
+microsegundos por capa de SK-70 contra Triton + 2 rellenos). La llave en la batería:
+`pruebas_q4.py base [LLAVES] --gdn-sin-ceros --fondo` o `--gdn-sk70` (escritas, sin
+correr); la fila `llave GDN` (`llave_gdn_q4.py`) pide en los dos rangos
+`[SK-70] GDN decode: N capas sin rellenos, M por sk70_gdn_decode1, S sin juntar` con
+N + S = 30, S <= 1 y M = N con `--gdn-sk70` (0 sin ella), y ningún
+`VLLM_Q4_GDN_SK70=1 pero`; si no, `MAL` y corta. Modos `MODO+gdn_sin_ceros` y
+`MODO+gdn_sk70`. Con `--gdn-sk70` correr también `--kl` contra la corrida sin la llave
+(la cuenta cambia).
+
+**SK-71, el GDN con 1 a 8 filas por pedido** (verificación de DFlash2 en cadena o en
+árbol; T = 1 es el decode de siempre; `sk71_gdn_verif.cu`, especificación
+`tools/idiotsavant/qwen4_looped/sk71_emu.py`; `VLLM_Q4_GDN_SK71=1`, llave
+`--gdn-sk71`, prende `--gemm-juntas`, excluye `--gdn-sk70`). Con la llave, el decode de
+1 fila (hasta 16 pedidos) va por el cuerpo de SK-70 sobre las columnas 0..2 del estado
+de la conv y la verificación en cadena por SK-71; con `--a8` y además
+`VLLM_Q4_GDN_SK71_Q8=1` (apagada: medido, pierde con T = 8), SK-71 escribe la entrada
+int8 rotada de out_proj (la cuenta de SK-42bf, bit a bit; out_proj ya no lanza SK-42bf
+y el decode de 1 fila va por SK-71); mismos números;
+lo que no cubre es error, no Triton: al cargar (más de 8 filas por pedido, árbol, caché
+de prefijos en modo align, `--max-num-seqs` > 1 especulando, PN122 apagado,
+`gdn_decode_kernel` no cuda) y en el paso (verificación mezclada con prefill, un pedido
+con T distinto de L − 2). Prefill sigue por el camino de siempre. En CPU (~2,5 min por el emulador de warp): `test_sk71_emu.py` (verificar
+T filas da bit a bit lo de T pasos de 1 fila con 0, 1, k y todos aceptados, T = 2, 4,
+8; dos pedidos alternados y relleno; cada camino de un árbol de 8 igual a la cadena; T =
+1 igual a sk70; y el fuente del kernel compilado en CPU bit a bit contra la emulación en
+cadena, T = 1 y árbol) y `test_formas_q4.py` (la línea `// FORMA` de SK-70 y SK-71
+contra el TP de `servir_q4.sh`, el config del candidato y las filas de `base` y
+`dflash`). En la placa (segundos, sin modelo; escrita, sin correr):
+`tests/idiotsavant/test_sk71.py -s` (bit a bit contra la emulación en cadena con
+rechazos, T = 1 y árbol; grafo CUDA; fila de microsegundos por capa con T = 1, 2, 4, 8
+contra lo de hoy: conv spec de Triton + `_k_spec` y cinta de PN122 + norma + relleno, y
+SK-70 con T = 1 al lado para decidir si se retira). El cableado en CPU:
+`test_gdn_sk70_q4_cpu.py` (argumentos del lanzamiento en verificación y en decode, los
+errores del paso y de la carga) y `test_llave_gdn_q4.py`. La llave en la batería
+(escrita, sin correr): `pruebas_q4.py dflash [LLAVES] --gdn-sk71 --fondo` y
+`pruebas_q4.py base [LLAVES] --gdn-sk71 --fondo`; la fila `llave GDN` pide en los dos
+rangos `[SK-71] GDN: N capas por sk71_gdn_verif con T filas por pedido, S sin juntar`
+con N + S = 30 y S <= 1, al menos un `[SK-71] paso de n pedidos con T=T filas` (se
+anota la primera vez que se ve una forma, también al capturar los grafos: dice que la
+forma pasó por SK-71, no cuántas veces corrió) y ningún `VLLM_Q4_GDN_SK71=1 pero`; si
+no, `MAL` y corta. Modo `MODO+gdn_sk71`. Con dflash, el candidato rotado (`--a8`) no se
+probó nunca (ver "W4A8"): correrlo con la configuración del perfil dflash del 06-12.
+
 **W4A8 del checkpoint rotado** (`VLLM_Q4_A8=1`, `vllm/idiotsavant/a8_q4.py`, ESTADO
 "W4A8"): sirve `datos/q4-w4r` con la entrada de cada lineal int4 y de los expertos
 rotada e int8 por token (SK-42bf, SK-42bfr, SK-23bf; Marlin W4A8). Pide

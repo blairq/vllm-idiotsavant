@@ -1006,6 +1006,183 @@ fila verificada contra el paso de una fila de su camino.
 Sin verificar: que el trace replay del runner V2 acepte prompts arbitrarios por fila (lo
 usa `--kl-decode` con una sola secuencia por ventana) y dónde exactamente tomar los
 logits de todas las filas antes del rejection sampler.
+### Kernels chicos del decode: GDN en un kernel (SK-70, 2026-12-07, sin correr en la placa)
+
+Rama `claude/qwen4-micro` (worktree `wt/micro`). Por capa GDN y paso de decode corrían
+cinco lanzamientos entre in_proj y out_proj (perfil seis llaves + a8 del 06-12, µs por
+llamada): `triton_poi_fused_zeros` 1,07 + `FillFunctor` 0,98 (dos rellenos que nadie
+necesita) + conv 2,09 + recurrencia 6,18 + norma 1,48 = 11,8 µs. `--gdn-sin-ceros`
+(bit a bit) saca los rellenos: −2 lanzamientos y ~2,0 µs por capa, ~59 µs por paso con
+29 capas juntadas (con `--a8` la capa 0 no se junta). `--gdn-sk70` hace todo en
+`sk70_gdn_decode1.cu` (64 bloques de 256 hilos, el último bloque de cada cabeza K hace
+la norma y el estado de la conv de q y k; 46 registros, sin derrame; contrato PTX-FP
+sin conversiones de bf16): −4 lanzamientos por capa; *estimado* ~4 µs por capa (lee y
+escribe 1 MiB de estado por placa), ~225 µs por paso (~3,5 %), sin medir. Emulación,
+fuente en CPU y cableado probados en CPU; la placa y el modelo, pendientes
+(`COMO_PROBAR.md`, "SK-70"). Números de SK desde 70 para este trabajo.
+
+**Lo que sigue en los chicos del decode (diseño, sin código; SK-71 es el GDN de varias filas; SK-73 a SK-79 reservados).**
+
+- *QSA, SK-73* (−1 a −2 lanzamientos por capa QSA, *estimado* ~30–50 µs por paso): un
+  kernel propio para T=1 que haga lo de `_fused_qk_rmsnorm_rope_gate_kernel`
+  (`fused_qk_norm_rope.py:17`, compartido: se copia, no se toca; llamado desde
+  `qsa.py:410` en el tramo compilado) y lo de `_qsa_pre_indexer_kernel`
+  (`ops/qsa_pre_indexer.py:91`, llamado en `indexer_qsa.py:253`, dentro del op opaco),
+  que no dependen uno del otro. Para fundirlos el forward de la QSA tiene que pasar el
+  qkv crudo al op (`qsa.py:405-410` y la firma de `qwen4_exp_qsa_with_output`) detrás
+  de una llave. Lo difícil es el pre-indexador: anillo de estado, grupos de 4 que se
+  cierran con su cola de posiciones y MRoPE; la emulación tiene que cubrir los cuatro
+  casos del grupo (abierto, cierra en este token, primer token, relleno). Fuera en el
+  mismo paso: `w + 1` y `w + norm_beta` al cargar (`qsa_pre_indexer.py:69`,
+  `fused_qk_norm_rope.py:70/92`), `/D`, `/head_dim` y `/COMPRESS_RATIO` como producto
+  (`:70`, `:68`, `:268`; el último hoy es `div.full`, aproximado), cos y sin con una
+  carga en vez de tres sumadas en bf16 (`:44/49`). `sk47` no entra: escribe la KV int8
+  con su propia rotación (bit a bit contra su emulación); sumarlo seria −1 más pero
+  obliga a copiarlo entero. Choca con `wt/qsa-prefill` en `indexer_qsa.py` (parámetro
+  `seleccionar=`): el cambio ahí se limita a la llamada de la línea 253.
+- *Sigmoide de la salida de la QSA* (`qsa.py:437-439`, `triton_poi_fused_mul_q4_a8_q8_sigmoid`,
+  10 × 1,28 µs): va en el prólogo del GEMV W4A8 de `wt/w4` (lee la compuerta, la
+  aplica y rota e int8 la fila en el mismo kernel). No se hace acá.
+- *PLE, SK-72* (~15 lanzamientos eager → 1, *estimado* ~20 µs por paso): la conv corta
+  de decode (`ple_layer.py:731-796`, `_short_conv_dilated_decode_batched`, más el
+  `zeros_like` de `:1250`) en un kernel por canal de los 8192: índice del bloque (nulo →
+  salida 0 y no escribe), los 9 de estado y x, conv dilatada de 4 tomas (estado 0, 3,
+  6 y x), SiLU, escribe la salida en `conv_output` (sin `zeros_like`) y corre el estado
+  en su lugar (sin `index_select`/`cat`/`index_copy_`). La suma con `gated_value` puede
+  ir en el mismo kernel. Espera a que `wt/cublas` termine con `ple_layer.py`.
+- *Armado del paso y muestreo* (~15 kernels de una vez por paso, ~45 µs): todo en
+  `vllm/v1/worker/gpu/` (compartido). No se toca; fundirlo en uno o dos daría ~30 µs
+  (*estimado*).
+
+### GDN para la verificación de DFlash2: SK-71 (2026-12-07, cableado con `--gdn-sk71`; kernel medido en la placa, sin modelo)
+
+Decisión del dueño: con DFlash2 el tronco nunca corre 1 fila; verifica T ≈ 8 por paso
+(hasta 8), primero en cadena y después en árbol. SK-70 (1 fila) no aplica en esa
+configuración; SK-71 lo generaliza (T = 1 da los bits de SK-70).
+
+*Cómo es hoy con varias filas* (`qwen_gdn_linear_attn.py`, `gdn_cinta.py` PN122): la
+conv spec de Triton con `num_accepted_tokens` (estado de 3 + K columnas; ventana del
+token 0 en `nacc-1..nacc+1`), `_k_spec` (estado guardado = el de después de la fila 0
+del paso anterior; reproduce `nacc-1` filas de la cinta, procesa las T, guarda el estado
+tras la fila 0), `_k_escribir` (cinta de las filas 1..T-1 en otro lanzamiento: adentro
+se pisaban), la norma de Triton y el relleno: 4–5 lanzamientos por capa. La cinta guarda
+`g` y rehace `exp`.
+
+*SK-71* (`sk71_gdn_verif.cu`, `sk71_emu.py`): todo en un lanzamiento (8, 8, pedidos),
+cuentas por fila de SK-70. Interfaz pensada para el árbol desde ya: `padre[n][8]` (NULL =
+cadena) y `camino[n][8]` aceptado del paso anterior (NULL = 1..nacc-1). Cada fila toma
+ventana de conv y estado de su padre (si el padre no es la fila anterior, rehace desde
+la raíz por el camino: mismas cuentas, mismos bits). La fila de cinta guarda `e = exp(g)`
+y `beta` ya calculados: rehacer una fila son las mismas cuentas que procesarla, y por
+eso verificar T filas da **bit a bit** lo de T pasos de 1 fila (tolerancia 0). El último
+bloque de cada cabeza K escribe lo que leen todos (conv de q y k, k~, e, beta). 94
+registros, 17,5 KB de shared, 2 bloques por SM.
+
+*De sk50 (árbol 1–9, TP=1, estado fp16)*: se reusa el protocolo (estado tras la raíz +
+cinta + camino aceptado), las funciones deterministas (exp, 1/x, 1/√x, softplus,
+sigmoide) y el emulador de warp; no se reusa la forma cerrada del árbol con mma
+m16n8k16 (con estado fp32 y 8 filas no paga: el estado fp32 no entra en mma de fp16 sin
+perder lo que el fp32 compra) ni el formato de cinta fp16. **Mejora pendiente** que sí
+viene de sk50: guardar `d = (v − h·k)·beta` en la cinta en vez de `v` y `beta`; rehacer
+una fila pasa a ser caída + fma, sin la reducción del warp (mismos bits).
+
+*Cableado (etapa 1, cadena)*: `VLLM_Q4_GDN_SK71=1` / `--gdn-sk71` en
+`gdn_sk70_q4.py`, por el mismo op `qwen4_gdn_decode`. Decode de 1 fila y verificación
+pura van por SK-71; prefill por el camino de siempre; lo demás es error (COMO_PROBAR
+"SK-71"). La cinta es el buffer de PN122 de la capa (`_g122_cinta`, misma forma) con la
+fila de SK-71: con la llave PN122 no escribe ni lee esa cinta en las capas juntadas
+(con `--a8` la capa 0 sigue entera por PN122 con su propia cinta). Los slots son los de
+PN122 (`g122_slots`). No hace falta materializar aparte: el estado guardado es el de la
+fila 0 y el kernel reproduce el camino aceptado al empezar el paso siguiente; la
+materialización de PN122 solo existe para la caché de prefijos (modo align), que
+servir_q4.sh apaga y SK-71 rechaza al cargar.
+
+*PN122 con el Qwen4 (verificado leyendo el despacho, 2026-12-07)*: `_k_materializar`
+castea el estado a fp16 (`gdn_cinta.py:953-954,983`), pero solo se lanza en modo align
+(`mamba_hybrid.py:205,409`; `gpu_model_runner.py:4414`) y `servir_q4.sh` sirve con
+`--no-enable-prefix-caching`: **no corre hoy con el Qwen4 y no se pierde nada**. Si
+alguien prende la caché, `_init_meta` corta con `assert ssm.dtype == torch.float16`
+antes de lanzar (error, no pérdida en silencio; prueba en `test_gdn_sk70_q4_cpu.py`).
+Hallazgo aparte, del mismo código compartido: los slots de cinta se asignan solo en modo
+align (`actualizar_slots` dentro de `preprocess_mamba`, `v2_pre`); fuera de align
+`slots_gpu()` queda en cero y **todos los pedidos usan el slot 0**. Con
+`--max-num-seqs 1` no importa; con varios pedidos especulando a la vez la cinta de uno
+pisaría la de otro (sin probar; afectaría a DFlash2 con concurrencia en el Qwen4 y al
+27B si sirve sin caché de prefijos). SK-71 rechaza especular con `--max-num-seqs` > 1.
+
+*Etapa 2 (árbol), diseño*: el 27B ya arma todo lo que SK-71 necesita, en buffers
+estáticos para los grafos: `ancestros3_gpu()` (`[slots·(K+1), 3]`, los 3 ancestros más
+cercanos de cada token con el convenio −1/−2/−3) y `camino_gpu()` (`[slots, TM]`, filas
+de cinta del camino aceptado = nodo − 1, que escribe `arbol_runner.py:418,537` después
+de aceptar). Cambios en SK-71 para leerlos sin copias: `padre` con un paso de fila
+(`anc3[:, 0]`, paso 3) e indexado por fila del lote en vez de `n·8`; `camino` indexado
+por slot (`camino[slot·TM + j]`) y con el convenio de fila de cinta (nodo − 1, hoy el
+kernel espera el nodo). La ventana de la conv ya sale de los padres (no hace falta
+`arbol_conv`). En el despacho: con `gdn_cinta.arbol()` y `paso_arbol_activo()`, pasar
+esos dos punteros; sin árbol, NULL como hoy. Pruebas: las de árbol de `test_sk71_emu.py`
+con los nuevos convenios y una de punta a punta contra `_k_spec_arbol` en la placa.
+
+*Placa, 2026-12-07* (sin modelo; salidas enteras en `datos/t/kernels/sk71/`). Comandos,
+desde `wt/micro`: `.venv/bin/python -m pytest -q --confcutdir=tests/idiotsavant -p
+no:cacheprovider tests/idiotsavant/test_sk71.py -s` sobre el árbol de f566814d83 con el
+arreglo de la referencia que quedó en e65062728e (`2026-12-07_test_sk71_corrida2.out`;
+la primera corrida, que falló en la referencia de Triton al leer las opciones sin
+servidor, en `..._corrida1.out`), y lo mismo con `tests/idiotsavant/test_sk70.py -s`
+sobre f566814d83 (`2026-12-07_test_sk70.out`: falló la cota del estado contra Triton,
+1e-4 sin medir; corregida en 492768e615). Bit a bit contra la emulación en cadena con
+rechazos, T = 1 y árbol; µs por capa y pedido (grafo, 200 reps): SK-71 7,29 / 9,78 / 14,31 / 23,67 con T = 1 / 2 / 4 / 8, contra 10,98 / 25,03 /
+30,77 / 41,76 del camino spec de hoy; SK-70 5,75–5,79 con T = 1 contra 11,26 de los
+tres Triton + 2 rellenos. Por eso, con `--gdn-sk71`, T = 1 va por el cuerpo de SK-70.
+*Calidad contra Triton*: en 32 pasos (semilla 11) SK-70 y Triton se separan y 7,16e-3,
+estado 4,05e-3; en CPU, contra el oráculo fp64, la emulación de SK-70 da y 1,84e-3 y
+estado 1,05e-7 y la cuenta de Triton (cada producto de la conv redondeado a bf16,
+`causal_conv1d.py:1061`) da y 7,14e-3 y estado 4,05e-3: la distancia es de Triton
+(`test_sk70_emu.py::test_quien_se_aleja_triton_o_sk70 -s` en CPU sobre 0e601e0311;
+salida en `datos/t/kernels/sk71/2026-12-07_quien_se_aleja_cpu.out`).
+
+*Rotación + int8 de out_proj fundida* (diseño de `wt/w4` 7f0fa4b204, punto "salida del
+GDN"): paso [5] de SK-71, el cuerpo de SK-42bf copiado sin cambios sobre la fila bf16
+de la salida, en el último de los 8 bloques de la norma del pedido (contador `cnt2`).
+Bit a bit con SK-42bf (CPU: fuente contra `sk42bf_emu`; placa: contra el lanzamiento
+de `sk42bf_had_q8`). **Medido, pierde**: µs por lanzamiento (grafo, 200 reps, tibio)
+T=1: sk71 7,31, sk71+[5] 11,70, sk42bf 4,68; T=8: sk71 21,72, sk71+[5] 52,01, sk42bf
+4,68. Con T = 8 el bloque que rota hace las 8 filas en serie (~3,8 µs cada una, más el
+segundo contador) mientras SK-42bf lanza un bloque por fila en paralelo: 52,0 contra
+21,7 + 4,7 = 26,4. Con T = 1 gana 0,3 µs. Por eso queda detrás de su propia llave
+apagada, `VLLM_Q4_GDN_SK71_Q8` (mismos números). Para que gane hay que repartir las
+filas: que cada uno de los 8 últimos bloques de cabeza rote filas tras una espera de
+grilla (lo que ya salió caro en HC y lineales) o un lanzamiento aparte de T bloques,
+que es SK-42bf. Detrás de `VLLM_Q4_GDN_SK71_Q8=1` con `--gdn-sk71` y out_proj W4A8. `out_proj_q8` es
+`gemm_int8` + la reducción de RowParallelLinear (PN120 incluido); en prefill el op
+lanza SK-42bf sobre la salida de siempre. Costo: SK-71 pasa de 94 a 120 registros
+(sigue en 2 bloques por SM) y 25,8 KB de shared; sin medir.
+
+*Huella del 27B (DECISIONES fila 35, revisado 2026-12-07)*: esta rama
+(a64792c517^..HEAD) cambia fuera de `qwen4_exp`/`idiotsavant` solo `vllm/envs.py`
+(tres `VLLM_Q4_GDN_*`, apagadas fuera de la huella por el filtro del principal; nada en
+`ignored_factors`) y `vllm/model_executor/models/config.py` (el gancho del op de corte,
+dentro de la clase de config del Qwen4 y solo con una llave prendida); los dos ya están
+en `FUERA_DE_LA_TRAZA`. No toca `qwen_gdn_linear_attn.py`, `gdn_cinta.py`, `gdn_salida.py`
+ni `gdn_meta.py` (los lee o usa sus buffers): SK-70, SK-71, `--gdn-sin-ceros`, el op y el
+`zero_()` viven en `gdn_sk70_q4.py` y `Qwen4GDNJuntas`. Al unir, `Qwen4GDNJuntas` pasa a
+heredar de `Qwen4GDN` (`gdn_q4.py` del principal): conflicto chico esperable en
+`gdn_juntas.py`.
+
+*Placa, segunda vuelta 2026-12-07* (sobre d8399f1bdb; salidas en
+`datos/t/kernels/sk71/2026-12-07b_test_sk70.out` y `..._test_sk71.out`; comandos:
+`.venv/bin/python -m pytest -q --confcutdir=tests/idiotsavant -p no:cacheprovider
+tests/idiotsavant/test_sk70.py -s`, ídem `test_sk71.py -s`): las 3 y las 6 pasan. Bit
+a bit: SK-70 y SK-71 contra la emulación, alternancia SK-70/SK-71, [5] contra SK-42bf.
+Contra Triton con la cota medida: y 7,16e-3, estado 4,05e-3. Tiempos (tibios: grafo
+repetido, sin medir en frío): sk70 5,73–5,74 contra 11,30 de hoy (T=1); sk71 7,24 /
+9,78 / 14,28 / 23,68 contra 10,99 / 25,06 / 30,76 / 41,76 (T = 1 / 2 / 4 / 8).
+
+*Lo que falta*: (1) la batería con modelo. (2) Etapa 2 según
+el diseño de arriba. (3) Guardar `d` en la cinta, después de medir. (4) Prueba a nivel
+modelo:
+con la misma semilla, servir en modo `dflash` con SK-71 y comparar los logits de cada
+token aceptado contra servir sin especular (mismo prompt, greedy): debería dar
+idénticos en la GDN, y la diferencia que quede es de QSA/MoE con otro número de filas.
 
 ## Qué hacer ahora
 
