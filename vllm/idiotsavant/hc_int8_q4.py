@@ -191,6 +191,11 @@ def _sk55_placa(dev: torch.device, defs=()):
     return _sk55[clave]
 
 
+def _capturando() -> bool:
+    """Si el stream actual captura un grafo (False sin CUDA: los tests de CPU)."""
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
 def ranura_sk55(clave, stream: int, capturando: bool, n: int = RANURAS_SK55) -> int | None:
     """La ranura (contador) del stream para la placa y build ``clave``; la primera vez
     que aparece un stream le da la siguiente libre y lo avisa. None si no quedan: esa
@@ -233,7 +238,7 @@ def lectura_cuda1(h, y, iny, w, qd, sd, qu, su, eps, defs=()):
         return lectura_cuda(h, y, iny, w, qd, sd, qu, su, eps)
     r = ranura_sk55((h.device.index, tuple(defs)),
                     torch.cuda.current_stream(h.device).cuda_stream,
-                    torch.cuda.is_current_stream_capturing())
+                    _capturando())
     if r is None:
         return lectura_cuda(h, y, iny, w, qd, sd, qu, su, eps)
     assert h.dtype == torch.bfloat16 and h.shape[1] == HC * HS and h.is_contiguous()
@@ -280,7 +285,7 @@ _vig: dict = {}  # placa -> [copia fijada int32 [1], evento o None, cuenta, caid
 
 def _vigilar(dev: torch.device, err: torch.Tensor) -> bool:
     """True si esta placa ya dejo SK-55 (la barrera llego al tope alguna vez)."""
-    if torch.cuda.is_current_stream_capturing():
+    if _capturando():
         v = _vig.get(dev.index)
         return bool(v and v[3])
     v = _vig.setdefault(dev.index, [torch.zeros(1, dtype=torch.int32).pin_memory(), None,
@@ -320,7 +325,7 @@ def lectura_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
     if T == FILAS_SK55:
         ho, _, ent, zi = lectura_cuda1(h, y, iny, w, qd, sd, qu, su, eps)
         return ho, ent, zi if zi is not None else h.new_empty((T, 0))
-    if T and not _aviso_filas[0] and not torch.cuda.is_current_stream_capturing():
+    if T and not _aviso_filas[0] and not _capturando():
         _aviso_filas[0] = True
         from vllm.logger import init_logger
 
