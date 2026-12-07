@@ -1297,6 +1297,11 @@ def qwen4_exp_ple_short_conv(
     layer_name: str,
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
+    if envs.VLLM_Q4_PLE_CONV_SK:  # [Q4 PLE conv] sk59 en decode y verificacion
+        from vllm.idiotsavant import ple_conv_q4
+
+        if ple_conv_q4.conv(layer, inputs, output):
+            return
     result = layer._short_conv(inputs)
     output[: result.shape[0]].copy_(result)
 

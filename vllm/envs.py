@@ -165,6 +165,7 @@ if TYPE_CHECKING:
     VLLM_Q4_PLE_SK: bool = False
     VLLM_Q4_KV_INT8: bool = False
     VLLM_Q4_QSA_PREFILL_SK: bool = False
+    VLLM_Q4_PLE_CONV_SK: bool = False
     VLLM_Q4_A8: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
@@ -1446,6 +1447,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (vllm/idiotsavant/qsa_kv_int8_q4.py). Apagado: sk46, sin cambios.
     "VLLM_Q4_QSA_PREFILL_SK": lambda: os.getenv("VLLM_Q4_QSA_PREFILL_SK", "0")
     == "1",
+    # Qwen4 (qwen4_exp): la conv corta de la PLE en decode y en verificacion (hasta 8
+    # filas por pedido, con la vuelta atras de los rechazos) por sk59_ple_conv, un
+    # lanzamiento (vllm/idiotsavant/ple_conv_q4.py); el prefill sigue por torch. Con mas
+    # de 7 borradores es error al arrancar. Apagado: el camino del fork, sin cambios.
+    "VLLM_Q4_PLE_CONV_SK": lambda: os.getenv("VLLM_Q4_PLE_CONV_SK", "0") == "1",
     # Qwen4 (qwen4_exp): el checkpoint rotado (residual_rotation modo entrada_q4,
     # datos/q4-w4r) con activaciones int8 rotadas en las lineales int4 y en los
     # expertos (Marlin W4A8, SK-42bf/SK-42bfr/SK-23bf; vllm/idiotsavant/a8_q4.py).

@@ -67,7 +67,7 @@ servidor a mano, no para medir. `pruebas_q4.py` acepta `--ya-arriba` (usar un se
 que ya está) y `--dejar-arriba` (no bajarlo al terminar).
 
 Las llaves (`--hc-sk`, `--gemm-juntas`, `--router-sk`, `--ar-moe-i8`, `--kv-int8`,
-`--qsa-prefill-sk`, `--ple-sk`, `--a8`, y `--tap-hc` con dflash) están en una sola tabla,
+`--qsa-prefill-sk`, `--ple-sk`, `--ple-conv-sk`, `--a8`, y `--tap-hc` con dflash) están en una sola tabla,
 `tools/idiotsavant/qwen4_looped/llaves_q4.py`, que leen `pruebas_q4.py` y `perfil_q4.py`:
 opción, variable de entorno, sufijo del modo y la revisión de su fila `llave ...`. Una
 llave nueva se agrega ahí. `--modelo DIR` sirve otro checkpoint: pisa el de la llave (`--a8` pone `datos/q4-w4r`) y el de `servir_q4.sh` (`datos/q4-w4`), suma `+NOMBRE` (el de la carpeta) al modo, anota la fila `modelo` y la fila `llave A8` busca ese checkpoint en el registro del servidor; no va con `mtpN` ni con `--ya-arriba`. Antes de arrancar el servidor los dos anotan la fila
@@ -176,6 +176,19 @@ apagada igual que antes, la fila `llave QSA prefill` y el modelo chico.
 `pruebas_q4.py MODO --qsa-prefill-sk --fondo` prende también `--kv-int8`; la fila
 `llave QSA prefill` comprueba en los dos rangos la línea `[Q4 QSA prefill]` de cada capa
 QSA (y la del MTP con `mtpN`). Modo `MODO+kv_int8+qsa_prefill_sk`.
+
+**SK-59, la conv corta de la PLE en decode y verificación** (`VLLM_Q4_PLE_CONV_SK=1`,
+`--ple-conv-sk`, apagada; `vllm/idiotsavant/ple_conv_q4.py`). Un lanzamiento por paso
+para 1 a 8 filas por pedido con la vuelta atrás de los rechazos (`num_accepted_tokens`);
+el prefill sigue por torch; con más de 7 borradores o un lote mezclado es error.
+Pruebas de kernel (segundos, sin modelo): `tests/idiotsavant/test_sk59.py` (CPU: la
+emulación `sk59_emu.py` contra el camino de torch de `ple_layer.py` en decode y en
+verificación, aceptar 0, 1, k y todas igual a pasos de una fila, árbol por camino,
+contrato y sin derrames con el toolkit, errores del host, la fila del panel) y
+`tests/idiotsavant/test_sk59_gpu.py` (placa: contra la emulación con D = 8192 en las dos
+formas del estado, decode, árbol, y T filas = T pasos de una). La fila `llave PLE conv`
+comprueba en los dos rangos la línea `[Q4 PLE conv]` de cada capa con PLE y ningún error
+de sk59. Modo `MODO+ple_conv_sk`.
 
 **SK-51, la búsqueda de la tabla PLE en un kernel entero** (`VLLM_Q4_PLE_SK=1`,
 `vllm/idiotsavant/ple_q4.py`, ANALISIS §15.12). Pruebas de kernel (segundos, sin
