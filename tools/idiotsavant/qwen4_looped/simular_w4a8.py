@@ -1983,10 +1983,10 @@ def _main(a, ap, panel) -> None:
                 partes.append(f"{k} {f[k]:.4f}")
         print("  ".join(partes))
     if panel is not None:
-        _anotar_final(panel, filas, r, ids, avance)
+        _anotar_final(panel, filas, r, ids, avance, resp)
 
 
-def _anotar_final(panel, filas, r, ids, avance) -> None:
+def _anotar_final(panel, filas, r, ids, avance, resp=None) -> None:
     """Las filas que dicen si la corrida midio lo pedido y lo que dio.
 
     Sin la palabra "error" en las filas ok: /testspane marca como falla la corrida
@@ -2007,7 +2007,12 @@ def _anotar_final(panel, filas, r, ids, avance) -> None:
         ok = "ok" if math.isfinite(kl) and kl > 0 else "MAL"
         panel.anotar(
             f"{ok} KL(ref||sim) {kl:.5f} sobre {ids.shape[0]} x {ids.shape[1] - 1} pos"
+            " (todas las posiciones)"
         )
+        if resp is not None:
+            m = referencia.mascara_respuesta(ids.shape[0], ids.shape[1], resp)
+            panel.anotar(f"ok KL(ref||sim) respuesta {float(r['kl'][m].mean()):.5f} "
+                         f"sobre {int(m.sum())} pos (mascara de respuesta)")
     else:
         panel.anotar("ok sin --ref (no se pidio): no hay KL")
     panel.anotar(f"ok pico de la placa en la simulacion {avance.pico:.2f} GiB")

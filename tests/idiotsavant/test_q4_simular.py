@@ -681,3 +681,18 @@ def test_largo_capa_compara_cada_submodulo(chico, tmp_path, capsys, monkeypatch)
     assert "c00p0.<capa>:salida" in datos
     assert float(datos["c00p0.router:indices"][2]) == 0
     assert max(float(f[1]) for f in datos.values() if len(f) > 2) < 1e-5
+
+
+def test_soltar_leidos_saca_shards_y_tabla_de_la_cache():
+    """Los shards leidos por Pesos.get y las filas de una Tabla quedan anotados y
+    soltar_leidos los saca de la cache (la tabla PLE era la mayor parte de la cache
+    del scope)."""
+    P = referencia.Pesos(_AQUI / "datos" / "q4_chico")
+    clave = next(k for k in P.mapa if k.endswith("embed_tokens.weight"))
+    P.get(clave)
+    tabla = referencia.Tabla([(P.ruta(clave), clave)])
+    tabla.filas(np.arange(4))
+    ruta = pathlib.Path(P.ruta(clave))
+    assert str(ruta) in referencia._LEIDOS and _paginas_en_cache(ruta) > 0
+    referencia.soltar_leidos()
+    assert _paginas_en_cache(ruta) == 0 and not referencia._LEIDOS

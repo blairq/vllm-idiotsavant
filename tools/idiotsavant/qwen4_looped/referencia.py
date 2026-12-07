@@ -130,6 +130,17 @@ def soltar_paginas(ruta) -> None:
         os.close(fd)
 
 
+_LEIDOS: set[str] = set()
+
+
+def soltar_leidos() -> None:
+    """Saca de la cache los shards de pesos y de la tabla PLE leidos hasta aca: en un
+    scope con MemoryMax son la mayor parte de la cache (la tabla PLE, ~14 GB)."""
+    for ruta in sorted(_LEIDOS):
+        soltar_paginas(ruta)
+    _LEIDOS.clear()
+
+
 @functools.cache
 def _cabecera(ruta: str) -> tuple[dict, int]:
     """Cabecera de un safetensors y el desplazamiento donde empiezan los datos."""
@@ -151,6 +162,8 @@ class Tabla:
     """Filas de una matriz [n, d] guardada en uno o mas tensores safetensors, por mmap.
 
     Nunca se carga entera. Acepta F32, F16, BF16 y F8_E4M3 (con su escala global).
+    El mmap se abre en cada `filas` y se cierra al salir: una pagina mapeada no sale
+    de la cache con `soltar_leidos`.
     """
 
     def __init__(self, partes: list[tuple[str, str]], escala: float = 1.0):
@@ -162,11 +175,10 @@ class Tabla:
                 raise ValueError(f"{clave}: mezcla de tipos {self.tipo} y {t['dtype']}")
             self.tipo = t["dtype"]
             ini = base + t["data_offsets"][0]
-            self.mm.append(
-                np.memmap(ruta, _NUMPY[self.tipo], "r", ini, tuple(t["shape"]))
-            )
-        self.ini = np.cumsum([0] + [len(m) for m in self.mm])
-        self.filas_total, self.dim = int(self.ini[-1]), self.mm[0].shape[1]
+            self.mm.append((ruta, _NUMPY[self.tipo], ini, tuple(t["shape"])))
+        self.rutas = [m[0] for m in self.mm]
+        self.ini = np.cumsum([0] + [m[3][0] for m in self.mm])
+        self.filas_total, self.dim = int(self.ini[-1]), self.mm[0][3][1]
         self._e4m3 = e4m3_a_fp32() if self.tipo == "F8_E4M3" else None
 
     def _fp32(self, x: np.ndarray) -> np.ndarray:
@@ -187,9 +199,13 @@ class Tabla:
         for p in np.unique(parte):
             sel = np.nonzero(parte == p)[0]
             sel = sel[np.argsort(plano[sel], kind="stable")]
-            out[sel] = self._fp32(self.mm[p][plano[sel] - self.ini[p]])
+            ruta, tipo, ini, forma = self.mm[p]
+            mm = np.memmap(ruta, tipo, "r", ini, forma)
+            out[sel] = self._fp32(mm[plano[sel] - self.ini[p]])
+            del mm
         if self.escala != 1.0:
             out *= self.escala
+        _LEIDOS.update(self.rutas)
         return out.reshape(*idx.shape, self.dim)
 
 
@@ -224,8 +240,10 @@ class Pesos:
 
     def get(self, k: str, dev="cpu", dtype=None) -> torch.Tensor:
         """dtype solo se aplica a los tensores flotantes; los enteros no cambian."""
-        with safe_open(self.ruta(k), "pt", device="cpu") as f:
+        ruta = self.ruta(k)
+        with safe_open(ruta, "pt", device="cpu") as f:
             t = f.get_tensor(k)
+        _LEIDOS.add(ruta)
         if dtype is None or not t.is_floating_point():
             return t.to(dev)
         return t.to(dev, dtype)
@@ -608,6 +626,7 @@ class Corrida:
         lee = None
         for n in paso.lee:
             soltar_paginas(self.dir / f"{n}.npy")
+        soltar_leidos()
         for a in asas:
             a.remove()
         modulo = None
@@ -641,6 +660,7 @@ class Corrida:
                 "emb", self.mod.ancho, lambda s0, s1: self.mod.embeber(self.ids[s0:s1])
             )
             self._anotar("emb")
+            soltar_leidos()
         for k, paso in enumerate(self.pasos):
             if paso.nombre not in self.hechos:
                 self._paso(paso)
