@@ -233,6 +233,20 @@ N + S = 30, S <= 1 y M = N con `--gdn-sk70` (0 sin ella), y ningún
 `MODO+gdn_sk70`. Con `--gdn-sk70` correr también `--kl` contra la corrida sin la llave
 (la cuenta cambia).
 
+**SK-71, el GDN con 1 a 8 filas por pedido** (verificación de DFlash2 en cadena o en
+árbol; T = 1 es el decode de siempre; `sk71_gdn_verif.cu`, especificación
+`tools/idiotsavant/qwen4_looped/sk71_emu.py`; escrito, **sin cablear**: todavía no hay
+llave ni modo). En CPU (~2,5 min por el emulador de warp): `test_sk71_emu.py` (verificar
+T filas da bit a bit lo de T pasos de 1 fila con 0, 1, k y todos aceptados, T = 2, 4,
+8; dos pedidos alternados y relleno; cada camino de un árbol de 8 igual a la cadena; T =
+1 igual a sk70; y el fuente del kernel compilado en CPU bit a bit contra la emulación en
+cadena, T = 1 y árbol) y `test_formas_q4.py` (la línea `// FORMA` de SK-70 y SK-71
+contra el TP de `servir_q4.sh`, el config del candidato y las filas de `base` y
+`dflash`). En la placa (segundos, sin modelo; escrita, sin correr):
+`tests/idiotsavant/test_sk71.py -s` (bit a bit contra la emulación en cadena con
+rechazos, T = 1 y árbol; grafo CUDA; fila de microsegundos por capa con T = 1, 2, 4, 8
+contra lo de hoy: conv spec de Triton + `_k_spec` y cinta de PN122 + norma + relleno).
+
 **W4A8 del checkpoint rotado** (`VLLM_Q4_A8=1`, `vllm/idiotsavant/a8_q4.py`, ESTADO
 "W4A8"): sirve `datos/q4-w4r` con la entrada de cada lineal int4 y de los expertos
 rotada e int8 por token (SK-42bf, SK-42bfr, SK-23bf; Marlin W4A8). Pide

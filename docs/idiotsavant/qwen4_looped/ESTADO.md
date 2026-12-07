@@ -330,9 +330,9 @@ escribe 1 MiB de estado por placa), ~225 µs por paso (~3,5 %), sin medir. Emula
 fuente en CPU y cableado probados en CPU; la placa y el modelo, pendientes
 (`COMO_PROBAR.md`, "SK-70"). Números de SK desde 70 para este trabajo.
 
-**Lo que sigue en los chicos del decode (diseño, sin código; SK-71 a SK-79 reservados).**
+**Lo que sigue en los chicos del decode (diseño, sin código; SK-71 es el GDN de varias filas; SK-73 a SK-79 reservados).**
 
-- *QSA, SK-71* (−1 a −2 lanzamientos por capa QSA, *estimado* ~30–50 µs por paso): un
+- *QSA, SK-73* (−1 a −2 lanzamientos por capa QSA, *estimado* ~30–50 µs por paso): un
   kernel propio para T=1 que haga lo de `_fused_qk_rmsnorm_rope_gate_kernel`
   (`fused_qk_norm_rope.py:17`, compartido: se copia, no se toca; llamado desde
   `qsa.py:410` en el tramo compilado) y lo de `_qsa_pre_indexer_kernel`
@@ -362,6 +362,51 @@ fuente en CPU y cableado probados en CPU; la placa y el modelo, pendientes
 - *Armado del paso y muestreo* (~15 kernels de una vez por paso, ~45 µs): todo en
   `vllm/v1/worker/gpu/` (compartido). No se toca; fundirlo en uno o dos daría ~30 µs
   (*estimado*).
+
+### GDN para la verificación de DFlash2: SK-71 (2026-12-07, sin cablear ni correr en la placa)
+
+Decisión del dueño: con DFlash2 el tronco nunca corre 1 fila; verifica T ≈ 8 por paso
+(hasta 8), primero en cadena y después en árbol. SK-70 (1 fila) no aplica en esa
+configuración; SK-71 lo generaliza (T = 1 da los bits de SK-70).
+
+*Cómo es hoy con varias filas* (`qwen_gdn_linear_attn.py`, `gdn_cinta.py` PN122): la
+conv spec de Triton con `num_accepted_tokens` (estado de 3 + K columnas; ventana del
+token 0 en `nacc-1..nacc+1`), `_k_spec` (estado guardado = el de después de la fila 0
+del paso anterior; reproduce `nacc-1` filas de la cinta, procesa las T, guarda el estado
+tras la fila 0), `_k_escribir` (cinta de las filas 1..T-1 en otro lanzamiento: adentro
+se pisaban), la norma de Triton y el relleno: 4–5 lanzamientos por capa. La cinta guarda
+`g` y rehace `exp`.
+
+*SK-71* (`sk71_gdn_verif.cu`, `sk71_emu.py`): todo en un lanzamiento (8, 8, pedidos),
+cuentas por fila de SK-70. Interfaz pensada para el árbol desde ya: `padre[n][8]` (NULL =
+cadena) y `camino[n][8]` aceptado del paso anterior (NULL = 1..nacc-1). Cada fila toma
+ventana de conv y estado de su padre (si el padre no es la fila anterior, rehace desde
+la raíz por el camino: mismas cuentas, mismos bits). La fila de cinta guarda `e = exp(g)`
+y `beta` ya calculados: rehacer una fila son las mismas cuentas que procesarla, y por
+eso verificar T filas da **bit a bit** lo de T pasos de 1 fila (tolerancia 0). El último
+bloque de cada cabeza K escribe lo que leen todos (conv de q y k, k~, e, beta). 94
+registros, 17,5 KB de shared, 2 bloques por SM.
+
+*De sk50 (árbol 1–9, TP=1, estado fp16)*: se reusa el protocolo (estado tras la raíz +
+cinta + camino aceptado), las funciones deterministas (exp, 1/x, 1/√x, softplus,
+sigmoide) y el emulador de warp; no se reusa la forma cerrada del árbol con mma
+m16n8k16 (con estado fp32 y 8 filas no paga: el estado fp32 no entra en mma de fp16 sin
+perder lo que el fp32 compra) ni el formato de cinta fp16. **Mejora pendiente** que sí
+viene de sk50: guardar `d = (v − h·k)·beta` en la cinta en vez de `v` y `beta`; rehacer
+una fila pasa a ser caída + fma, sin la reducción del warp (mismos bits).
+
+*Lo que falta*: (1) cablear: llave `--gdn-sk71` (pide `--gemm-juntas`), op propio en
+`Qwen4GDNJuntas` para el camino spec, cinta propia del Qwen4 (otro formato de fila que
+PN122) y su materialización (copia de `_k_materializar` para el Qwen4: el de PN122
+castea el estado a **fp16**, `gdn_cinta.py:953-954,983`; con el estado fp32 del Qwen4 sería
+un error si ese camino corre — sin verificar si corre con el candidato); error al
+cargar si T > 8 o el estado no es fp32. (2) Árbol en el servidor: el kernel y la
+emulación ya lo hacen (pruebas CPU de árbol pasan); falta el armado de `padre`/`camino`
+desde el árbol de DFlash (como `gdn_arbol*`/`arbol_conv` del 27B, copiado) y la
+ventana de la conv del camino aceptado al materializar. (3) Prueba a nivel modelo:
+con la misma semilla, servir en modo `dflash` con SK-71 y comparar los logits de cada
+token aceptado contra servir sin especular (mismo prompt, greedy): debería dar
+idénticos en la GDN, y la diferencia que quede es de QSA/MoE con otro número de filas.
 
 ## Qué hacer ahora
 
