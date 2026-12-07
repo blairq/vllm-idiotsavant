@@ -413,6 +413,14 @@ def _clase_a8():
         def apply_weights(self, layer, x, bias=None):
             assert bias is None
             forma = x.shape
+            clave = getattr(layer, "_q4_gemv", None)
+            if clave is not None:
+                from vllm.idiotsavant import gemv_q4  # noqa: F401 (registra la op)
+
+                out = torch.ops.idiotsavant.q4_gemv_lineal(
+                    x.reshape(-1, forma[-1]), clave
+                )
+                return out.reshape(*forma[:-1], out.shape[-1])
             q, esc = torch.ops.idiotsavant.q4_a8_q8(
                 x.reshape(-1, forma[-1]), layer._q4a8_signos, layer.input_global_scale
             )

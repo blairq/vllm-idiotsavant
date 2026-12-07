@@ -126,6 +126,34 @@ Pendiente: el modelo,
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py base --hc-sk --gemm-juntas --router-sk --a8 --fondo
 
+### SK-60: GEMV W4A8 de decode (`VLLM_Q4_GEMV`, 2026-12-07, escrito, sin placa)
+
+Las lineales del tronco con 1 o 2 filas (decode) pasan de SK-42bf + Marlin W4A8 (dos
+lanzamientos; Marlin paga ~5 us fijos con una fila por el reparto en franjas y la suma
+fp32 entre bloques en serie) a un lanzamiento, SK-60 (`kernels/cuda/sk60_gemv_w4a8.cu`,
+`vllm/idiotsavant/gemv_q4.py`, llave `--gemv` que prende `--a8`):
+
+- cada bloque repite la rotación H2048 y el int8 de SK-42bf (copia de su cuenta, bit a
+  bit) en shared mientras ya vienen sus primeros pesos;
+- lee los mismos pesos de Marlin (`is_a_8bit`: por bloque de 32 de K y tramo de 32
+  columnas, 512 B seguidos, un uint4 por lane; palabra b = columna 8b + lane/4, nibbles
+  k = 4t, 16+4t, 4t+1, ...) y sus escalas int16 permutadas; dp4a.s32.u32 con el -8
+  restado una vez por grupo;
+- suma entera: int32 por grupo y lane (cota 32·127·8), por la escala a int64, entre
+  bloques con atomicAdd int64; el último bloque de cada tramo de 32 columnas convierte
+  una vez (`bf16(fp32(acc) · esc)`) y deja el espacio de trabajo en cero (va en el
+  grafo). Determinista; contra Marlin, a lo sumo 1 ulp de bf16 (Marlin suma en fp32 los
+  parciales de sus bloques).
+
+ptxas (sm_86, sin placa): m1 80 registros, m2 128 (con `__launch_bounds__(256, 2)`;
+sin el tope, 154), 0 derrame, shared estática 10.564 / 12.872 B; 2 bloques por SM
+(164 en las 82 SM). Contrato FP (`ptx_sin_fp.py --estricto` ok): por fila 1 cvt + 3
+mul (escala de SK-42bf) y por salida s64→f32, 1 mul y f32→bf16. Pruebas: CPU
+(`test_gemv_q4_cpu.py`, `test_llave_gemv_q4.py`) pasan; las de la placa
+(`test_sk60.py`, `tiempos_q4.py --solo sk60`) y la batería con `--gemv` sin correr.
+Estimado (sin medir): 3–4 us en GDN juntas y QSA juntas, ~2 us en o_proj/out_proj,
+contra 12,7 / 11,5 / 7,7 us del perfil (SK-42bf incluido).
+
 ### Simulación de `q4-w4r` contra `q4-w4` (2026-12-06, `simular_w4a8.py`)
 
 Las dos contra `datos/t/ref_ed.npz` (bf16 editado, 16 x 4095 pos, top-20), sobre

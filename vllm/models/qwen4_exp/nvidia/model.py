@@ -810,6 +810,11 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import hc_int8_q4
 
             hc_int8_q4.al_cargar(self)
+        # [Q4 GEMV] lineales W4A8 de 1 o 2 filas por SK-60 (despues de juntar).
+        if envs.VLLM_Q4_GEMV:
+            from vllm.idiotsavant import gemv_q4
+
+            gemv_q4.al_cargar(self)
         # [Q4 lm_head] lo que dejo el recorrido del cargador (PN139/PN77), mirado en
         # el objeto: pruebas_q4.py lo lee del registro (fila lm_head).
         if hasattr(self.lm_head, "quant_method"):

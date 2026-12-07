@@ -165,6 +165,7 @@ if TYPE_CHECKING:
     VLLM_Q4_PLE_SK: bool = False
     VLLM_Q4_KV_INT8: bool = False
     VLLM_Q4_A8: bool = False
+    VLLM_Q4_GEMV: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
@@ -1445,6 +1446,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pide VLLM_Q4_ROUTER_SK=1. Apagado: el camino del fork, sin cambios (y un
     # checkpoint entrada_q4 se rechaza al cargar).
     "VLLM_Q4_A8": lambda: os.getenv("VLLM_Q4_A8", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_A8=1, las lineales W4A8 del tronco con 1 o 2
+    # filas en un lanzamiento: SK-42bf y un GEMV entero sobre los pesos de Marlin
+    # (SK-60, vllm/idiotsavant/gemv_q4.py). Con mas filas, SK-42bf + Marlin. Apagado:
+    # el camino de VLLM_Q4_A8, sin cambios.
+    "VLLM_Q4_GEMV": lambda: os.getenv("VLLM_Q4_GEMV", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),

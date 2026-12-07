@@ -89,6 +89,11 @@ LLAVES = (
           "llave_a8_q4.revisar_a8", ("log", "panel", "datos", "modo", "modelo"),
           pide=("router_sk",), entorno=(("MODELO", "{datos}/q4-w4r"),),
           modos=("base",)),
+    Llave("--gemv", "VLLM_Q4_GEMV", "gemv",
+          "servir con VLLM_Q4_GEMV=1 (lineales W4A8 de 1 o 2 filas en un lanzamiento "
+          "por SK-60; prende --a8)",
+          "llave_gemv_q4.revisar_gemv", ("log", "panel", "datos", "modelo"),
+          pide=("a8", "router_sk"), modos=("base",)),
 )
 
 
