@@ -185,3 +185,42 @@ def test_modelo_chico_con_las_llaves(monkeypatch):
 
     capas = [m for m in fork.modules() if isinstance(m, Qwen4GDNJuntas)]
     assert capas and all(m._q4_gdn_sal is None for m in capas)
+
+
+def _cc_despues_del_gancho(monkeypatch, llaves):
+    """Una CompilationConfig por el gancho del Qwen4 y por set_splitting_ops_for_v1."""
+    from vllm.config import CompilationConfig
+    from vllm.config.compilation import CompilationMode
+    from vllm.model_executor.models import config as mc
+
+    for v in ("VLLM_Q4_GDN_SIN_CEROS", "VLLM_Q4_GDN_SK70"):
+        monkeypatch.setenv(v, "1" if v in llaves else "0")
+    cc = CompilationConfig(mode=CompilationMode.VLLM_COMPILE)
+    # solo el tramo del gancho: lo demas de verify_and_update_config pide un modelo
+    if any(v in llaves for v in ("VLLM_Q4_GDN_SIN_CEROS", "VLLM_Q4_GDN_SK70")):
+        g70.sumar_op_de_corte(cc)
+    texto = pathlib.Path(mc.__file__).read_text()
+    assert "if envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70:" in texto
+    cc.set_splitting_ops_for_v1(all2all_backend="allgather_reducescatter")
+    return cc
+
+
+def test_apagadas_la_lista_y_la_huella_son_las_de_siempre(monkeypatch):
+    """Apagadas: la lista de la clase no nombra el op, el gancho no toca la instancia
+    y la huella es la de una CompilationConfig sin gancho. Prendidas: el op corta."""
+    from vllm.config import CompilationConfig
+    from vllm.config.compilation import CompilationMode
+
+    assert g70.OP not in CompilationConfig._attention_ops
+    base = CompilationConfig(mode=CompilationMode.VLLM_COMPILE)
+    base.set_splitting_ops_for_v1(all2all_backend="allgather_reducescatter")
+    cc = _cc_despues_del_gancho(monkeypatch, ())
+    monkeypatch.setenv("VLLM_Q4_GDN_SK70", "0")
+    g70.sumar_op_de_corte(cc)  # apagadas: no hace nada aunque se llame
+    assert "_attention_ops" not in vars(cc)
+    assert cc.splitting_ops == base.splitting_ops
+    assert cc.compute_hash() == base.compute_hash()
+    for llave in ("VLLM_Q4_GDN_SIN_CEROS", "VLLM_Q4_GDN_SK70"):
+        on = _cc_despues_del_gancho(monkeypatch, (llave,))
+        assert g70.OP in on.splitting_ops and on.splitting_ops_contain_attention()
+        assert g70.OP not in CompilationConfig._attention_ops

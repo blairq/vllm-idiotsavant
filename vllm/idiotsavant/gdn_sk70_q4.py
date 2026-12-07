@@ -64,6 +64,25 @@ def _placa(dev: torch.device, sk70: bool, filas: int) -> dict:
     return _por_placa[clave]
 
 
+OP = "vllm::qwen4_gdn_decode"
+
+
+def sumar_op_de_corte(cc) -> None:
+    """Con VLLM_Q4_GDN_SIN_CEROS o VLLM_Q4_GDN_SK70, ``OP`` entra en los ops de
+    atencion de ESTA CompilationConfig (atributo de la instancia que tapa el de la
+    clase; set_splitting_ops_for_v1 lo copia a splitting_ops). El op decide en Python
+    por los metadatos del paso: no puede quedar dentro de un grafo por tramos.
+    Apagadas, no toca nada: ni la lista de la clase ni la huella."""
+    from vllm import envs
+
+    if not (envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70):
+        return
+    if OP not in cc._attention_ops:
+        cc._attention_ops = [*cc._attention_ops, OP]
+    if cc.splitting_ops and OP not in cc.splitting_ops:  # [] = sin cortes: se respeta
+        cc.splitting_ops.append(OP)
+
+
 def motivo_geometria(capa) -> str | None:
     """Por que SK-70 no sirve para esta capa (None si sirve)."""
     tp = capa.tp_size
