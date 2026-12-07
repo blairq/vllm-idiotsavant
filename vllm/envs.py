@@ -169,6 +169,7 @@ if TYPE_CHECKING:
     VLLM_Q4_GDN_SIN_CEROS: bool = False
     VLLM_Q4_GDN_SK70: bool = False
     VLLM_Q4_GDN_SK71: bool = False
+    VLLM_Q4_GDN_SK71_Q8: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
     Q_SCALE_CONSTANT: int = 200
@@ -1460,6 +1461,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cadena) en un kernel, SK-71 (sk71_gdn_verif.cu); implica VLLM_Q4_GDN_SIN_CEROS,
     # excluye VLLM_Q4_GDN_SK70. Apagado: sin cambios.
     "VLLM_Q4_GDN_SK71": lambda: os.getenv("VLLM_Q4_GDN_SK71", "0") == "1",
+    # Qwen4: con VLLM_Q4_GDN_SK71 y out_proj W4A8, SK-71 escribe la entrada int8 rotada
+    # de out_proj (paso [5]). Mismos numeros; apagado porque medido pierde con T = 8.
+    "VLLM_Q4_GDN_SK71_Q8": lambda: os.getenv("VLLM_Q4_GDN_SK71_Q8", "0") == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),

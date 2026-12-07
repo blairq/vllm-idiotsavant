@@ -31,7 +31,9 @@ y solo escriben kernels (el argumento de PN163).
   de 8 filas, arbol, cache de prefijos en modo align, mas de un pedido especulando,
   PN122 apagado; en el paso: mezcla de prefill y especulativo, T != L - 2).
 
-  Si out_proj es W4A8 (``VLLM_Q4_A8``), SK-71 escribe ademas su entrada int8 rotada
+  Con ``VLLM_Q4_GDN_SK71_Q8=1`` (apagada: medido, con T = 8 el paso [5] en un
+  solo bloque cuesta 30 us contra 4,7 de SK-42bf) y out_proj W4A8, SK-71 escribe
+  ademas su entrada int8 rotada
   (la cuenta de SK-42bf, bit a bit, paso [5] del kernel) y out_proj la consume sin
   lanzar SK-42bf (op ``qwen4_gdn_decode_q8``, ``out_proj_q8``); el decode de 1 fila
   va entonces por SK-71 (SK-70 no lo hace). Los numeros no cambian: misma salida bf16,
@@ -119,7 +121,8 @@ def sumar_op_de_corte(cc) -> None:
     if not (envs.VLLM_Q4_GDN_SIN_CEROS or envs.VLLM_Q4_GDN_SK70
             or envs.VLLM_Q4_GDN_SK71):
         return
-    ops = [OP, OP_Q8] if envs.VLLM_Q4_GDN_SK71 else [OP]
+    q8 = envs.VLLM_Q4_GDN_SK71 and envs.VLLM_Q4_GDN_SK71_Q8
+    ops = [OP, OP_Q8] if q8 else [OP]
     nuevos = [o for o in ops if o not in cc._attention_ops]
     if nuevos:
         cc._attention_ops = [*cc._attention_ops, *nuevos]
@@ -211,7 +214,8 @@ def al_cargar(modelo: torch.nn.Module) -> None:
                    vc.scheduler_config.max_num_seqs if sk71 else 0)
         c._q4_gdn_sal = d["sal"]
         c._q4_gdn_placa = d
-        if sk71 and getattr(c.out_proj, "_q4a8_signos", None) is not None:
+        if (sk71 and envs.VLLM_Q4_GDN_SK71_Q8
+                and getattr(c.out_proj, "_q4a8_signos", None) is not None):
             if not getattr(c.out_proj, "reduce_results", True) or getattr(
                     c.out_proj, "bias", None) is not None:
                 raise ValueError(f"VLLM_Q4_GDN_SK71=1 y {c.prefix}.out_proj A8 con "

@@ -452,8 +452,16 @@ salida en `datos/t/kernels/sk71/2026-12-07_quien_se_aleja_cpu.out`).
 *Rotación + int8 de out_proj fundida* (diseño de `wt/w4` 7f0fa4b204, punto "salida del
 GDN"): paso [5] de SK-71, el cuerpo de SK-42bf copiado sin cambios sobre la fila bf16
 de la salida, en el último de los 8 bloques de la norma del pedido (contador `cnt2`).
-Bit a bit con SK-42bf (CPU: fuente contra `sk42bf_emu`; placa escrita). Detrás de
-`--gdn-sk71` cuando out_proj es W4A8: no cambia números. `out_proj_q8` es
+Bit a bit con SK-42bf (CPU: fuente contra `sk42bf_emu`; placa: contra el lanzamiento
+de `sk42bf_had_q8`). **Medido, pierde**: µs por lanzamiento (grafo, 200 reps, tibio)
+T=1: sk71 7,31, sk71+[5] 11,70, sk42bf 4,68; T=8: sk71 21,72, sk71+[5] 52,01, sk42bf
+4,68. Con T = 8 el bloque que rota hace las 8 filas en serie (~3,8 µs cada una, más el
+segundo contador) mientras SK-42bf lanza un bloque por fila en paralelo: 52,0 contra
+21,7 + 4,7 = 26,4. Con T = 1 gana 0,3 µs. Por eso queda detrás de su propia llave
+apagada, `VLLM_Q4_GDN_SK71_Q8` (mismos números). Para que gane hay que repartir las
+filas: que cada uno de los 8 últimos bloques de cabeza rote filas tras una espera de
+grilla (lo que ya salió caro en HC y lineales) o un lanzamiento aparte de T bloques,
+que es SK-42bf. Detrás de `VLLM_Q4_GDN_SK71_Q8=1` con `--gdn-sk71` y out_proj W4A8. `out_proj_q8` es
 `gemm_int8` + la reducción de RowParallelLinear (PN120 incluido); en prefill el op
 lanza SK-42bf sobre la salida de siempre. Costo: SK-71 pasa de 94 a 120 registros
 (sigue en 2 bloques por SM) y 25,8 KB de shared; sin medir.
@@ -469,8 +477,16 @@ ni `gdn_meta.py` (los lee o usa sus buffers): SK-70, SK-71, `--gdn-sin-ceros`, e
 heredar de `Qwen4GDN` (`gdn_q4.py` del principal): conflicto chico esperable en
 `gdn_juntas.py`.
 
-*Lo que falta*: (1) la batería en la placa y `test_sk71.py` de nuevo (prueba de [5],
-alternar SK-70/SK-71). (2) Etapa 2 según
+*Placa, segunda vuelta 2026-12-07* (sobre d8399f1bdb; salidas en
+`datos/t/kernels/sk71/2026-12-07b_test_sk70.out` y `..._test_sk71.out`; comandos:
+`.venv/bin/python -m pytest -q --confcutdir=tests/idiotsavant -p no:cacheprovider
+tests/idiotsavant/test_sk70.py -s`, ídem `test_sk71.py -s`): las 3 y las 6 pasan. Bit
+a bit: SK-70 y SK-71 contra la emulación, alternancia SK-70/SK-71, [5] contra SK-42bf.
+Contra Triton con la cota medida: y 7,16e-3, estado 4,05e-3. Tiempos (tibios: grafo
+repetido, sin medir en frío): sk70 5,73–5,74 contra 11,30 de hoy (T=1); sk71 7,24 /
+9,78 / 14,28 / 23,68 contra 10,99 / 25,06 / 30,76 / 41,76 (T = 1 / 2 / 4 / 8).
+
+*Lo que falta*: (1) la batería con modelo. (2) Etapa 2 según
 el diseño de arriba. (3) Guardar `d` en la cinta, después de medir. (4) Prueba a nivel
 modelo:
 con la misma semilla, servir en modo `dflash` con SK-71 y comparar los logits de cada
