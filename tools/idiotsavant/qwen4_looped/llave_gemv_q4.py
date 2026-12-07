@@ -4,9 +4,10 @@ Con el servidor arriba, lee su registro y comprueba EN LOS DOS RANGOS de TP la l
 ``[Q4 GEMV] rango R: SK-60 en N lineales (...; hoja=n ...); ...`` de
 vllm/idiotsavant/gemv_q4.py: las cuatro lineales grandes del tronco (in_proj_qkvz,
 out_proj, qkv_proj, o_proj) por SK-60 en todas sus capas segun layer_types del config
-del modelo servido (q4-w4r368, o el de --modelo), y que corrio el primer SK-60 de 1 fila.
-in_proj_ba e index_qk_proj pueden quedar fuera (con GEMM juntas no se llaman; sin
-ellas siguen por SK-42bf + Marlin): solo se informan.
+del modelo servido (q4-w4r368, o el de --modelo), hasta 16 filas, y que corrio el
+primer SK-60 de 1 fila. MAL si el registro dice que SK-60 no sirve alguna lineal (la
+carga falla: con la llave no hay repliegue). in_proj_ba e index_qk_proj juntadas no se
+llaman: solo se informa cuantas.
 """
 
 import json
@@ -18,10 +19,13 @@ import llave_a8_q4
 TP = 2
 GRANDES = ("in_proj_qkvz", "out_proj", "qkv_proj", "o_proj")
 _CARGA = re.compile(
-    r"\[Q4 GEMV\] rango (\d+): SK-60 en (\d+) lineales \(T <= 2; ((?:\w+=\d+ ?)*)\); "
+    r"\[Q4 GEMV\] rango (\d+): SK-60 en (\d+) lineales "
+    r"\(T <= (\d+); ((?:\w+=\d+ ?)*)\); "
     r"escalas int16 max (\d+), columnas con peor caso int32 de Marlin >= 2\^31: "
-    r"(\d+) de (\d+); sin SK-60: (\d+)"
+    r"(\d+) de (\d+); juntadas sin llamar: (\d+)"
 )
+_NO_SIRVE = re.compile(r"\[Q4 GEMV\] rango (\d+): SK-60 NO SIRVE (\d+) lineales")
+FILAS = 16
 _PRIMERO = re.compile(r"\[Q4 GEMV\] rango (\d+): primer SK-60 \((\d+) filas")
 
 
@@ -30,23 +34,25 @@ def revisar_texto(texto: str, cfg: dict) -> tuple[bool, str]:
     rangos = {}
     for m in _CARGA.finditer(texto):
         cuentas = dict(
-            (h, int(v)) for h, v in (c.split("=") for c in m.group(3).split())
+            (h, int(v)) for h, v in (c.split("=") for c in m.group(4).split())
         )
-        rangos[int(m.group(1))] = (cuentas, int(m.group(4)), int(m.group(5)),
-                                   int(m.group(6)), int(m.group(7)))
+        rangos[int(m.group(1))] = (cuentas, int(m.group(5)), int(m.group(6)),
+                                   int(m.group(7)), int(m.group(8)), int(m.group(3)))
     filas: dict[int, set] = {}
     for r, t in _PRIMERO.findall(texto):
         filas.setdefault(int(r), set()).add(int(t))
-    ok = sorted(rangos) == list(range(TP)) and all(
+    no_sirve = _NO_SIRVE.findall(texto)
+    ok = not no_sirve and sorted(rangos) == list(range(TP)) and all(
         {h: c.get(h, 0) for h in GRANDES} == quiere and 1 in filas.get(r, set())
-        for r, (c, *_) in rangos.items()
+        and tope == FILAS
+        for r, (c, *_, tope) in rangos.items()
     )
     partes = [
         f"r{r}: {' '.join(f'{h}={c.get(h, 0)}' for h in GRANDES)} "
-        f"(fuera {fuera}; max s16 {smax}; riesgo int32 Marlin {riesgo}/{cols}); "
-        f"filas {sorted(filas.get(r, set()))}"
-        for r, (c, smax, riesgo, cols, fuera) in sorted(rangos.items())
-    ]
+        f"(T <= {tope}; juntadas {fuera}; max s16 {smax}; riesgo int32 Marlin "
+        f"{riesgo}/{cols}); filas {sorted(filas.get(r, set()))}"
+        for r, (c, smax, riesgo, cols, fuera, tope) in sorted(rangos.items())
+    ] + [f"r{r}: NO SIRVE {n} lineales" for r, n in no_sirve]
     fila = (f"llave GEMV   {'ok ' if ok else 'MAL'} VLLM_Q4_GEMV=1 (quiere "
             f"{' '.join(f'{h}={v}' for h, v in quiere.items())}): "
             + ("; ".join(partes) if partes else "sin linea de carga"))

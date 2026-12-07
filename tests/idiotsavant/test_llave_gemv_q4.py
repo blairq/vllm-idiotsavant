@@ -3,8 +3,9 @@
 armados con el formato de gemv_q4.py, y la llave ``--gemv`` en llaves_q4.py.
 
 Que garantiza: ok solo si los dos rangos pusieron las cuatro lineales grandes de todas
-las capas (30 GDN, 10 QSA) en SK-60 y corrieron el primer SK-60 de 1 fila; una capa
-de menos, un rango que falta o sin el primer SK-60 da MAL. ``--gemv`` prende tambien
+las capas (30 GDN, 10 QSA) en SK-60 hasta 16 filas y corrieron el primer SK-60 de 1
+fila; una capa de menos, un rango que falta, sin el primer SK-60, otro tope de filas o
+un 'NO SIRVE' en el registro da MAL. ``--gemv`` prende tambien
 --a8 y --router-sk y va solo con base.
 
     pytest -q --confcutdir=tests/idiotsavant -p no:cacheprovider \
@@ -35,8 +36,8 @@ CUENTAS = (
 def _carga(r, cuentas=CUENTAS):
     return (
         f"(Worker_TP{r} pid=9) INFO 12-07 [gemv_q4.py:240] [Q4 GEMV] rango {r}: SK-60 "
-        f"en 120 lineales (T <= 2; {cuentas}); escalas int16 max 4096, columnas con "
-        f"peor caso int32 de Marlin >= 2^31: 5 de 9000; sin SK-60: 0\n"
+        f"en 120 lineales (T <= 16; {cuentas}); escalas int16 max 4096, columnas con "
+        f"peor caso int32 de Marlin >= 2^31: 5 de 9000; juntadas sin llamar: 40\n"
     )
 
 
@@ -63,6 +64,10 @@ def test_ok():
         + _primero(0) + _primero(1),
         _carga(0) + _carga(1) + _primero(0) + _primero(1, 2),
         "",
+        _carga(0) + _carga(1) + _primero(0) + _primero(1)
+        + "(Worker_TP1 pid=9) ERROR [gemv_q4.py:1] [Q4 GEMV] rango 1: SK-60 NO SIRVE "
+        "1 lineales: model.layers.3.self_attn.o_proj: forma 2048 x 48\n",
+        _carga(0).replace("T <= 16", "T <= 2") + _carga(1) + _primero(0) + _primero(1),
     ],
 )
 def test_mal(texto):

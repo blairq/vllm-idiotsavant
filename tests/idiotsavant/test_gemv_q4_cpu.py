@@ -9,13 +9,14 @@ Que garantiza
   con los mismos indices).
 * La emulacion es la lineal que se quiere: contra la cuenta en float64 sobre el int8
   de SK-42bf, a lo sumo el redondeo de la salida (fp32 y bf16).
-* ``revisar_escalas`` rechaza escalas negativas y cuenta las columnas en riesgo de
-  int32 en Marlin; ``reparto`` cubre todas las unidades sin solaparse.
-* El cableado: con la llave, ``al_cargar`` marca las lineales W4A8 servibles y deja
-  en el camino viejo las que no (con su motivo); ``apply_weights`` de
-  MarlinA8Q4Kernel con 1 o 2 filas va por SK-60 (aca su emulacion) y con 3 por
-  SK-42bf + Marlin; sin la marca (llave apagada) no pasa nunca por SK-60. Sin
-  VLLM_Q4_A8, ``al_cargar`` rechaza.
+* ``revisar_escalas`` rechaza escalas negativas o de mas de 4096 y cuenta las columnas
+  en riesgo de int32 en Marlin; ``reparto`` cubre todas las unidades sin solaparse.
+* El cableado: con la llave, ``al_cargar`` marca las lineales W4A8 del tronco que se
+  llaman (no las juntadas ni el MTP) y una que SK-60 no puede servir (escala
+  negativa o > 4096, forma con relleno) es ERROR de carga con su nombre;
+  ``apply_weights`` de MarlinA8Q4Kernel con 1 a 16 filas va por SK-60 (aca su
+  emulacion, bit a bit) y con 17 por SK-42bf + Marlin. Sin VLLM_Q4_A8, ``al_cargar``
+  rechaza. ``variante`` elige m1, m2, q4, q8 o q16.
 
     VLLM_TARGET_DEVICE=cpu .venv/bin/python -m pytest -q \
         --confcutdir=tests/idiotsavant -p no:cacheprovider \
@@ -112,6 +113,10 @@ def test_revisar_escalas():
     s[:, 7] = 1000
     r = gemv_q4.revisar_escalas(s)
     assert r["max"] == 4096 and r["marlin_riesgo"] == 2
+    s[1, 1] = 4097
+    with pytest.raises(ValueError, match="4097 > 4096"):
+        gemv_q4.revisar_escalas(s)
+    s[1, 1] = 1
     s[0, 0] = -1
     with pytest.raises(ValueError, match="negativas"):
         gemv_q4.revisar_escalas(s)
@@ -191,17 +196,22 @@ def cableado(monkeypatch):
     return llamadas
 
 
-def _modelo(clase):
+def _modelo(clase, malo=None):
+    """Una GDN con in_proj_ba juntada (no se llama: con forma que SK-60 no sirve), una
+    QSA y el MTP. ``malo``: cambio que rompe el qkv_proj de la QSA."""
     md = nn.Module()
     md.layers = nn.ModuleList([nn.Module(), nn.Module()])
-    md.layers[0].linear_attn = nn.Module()
-    md.layers[0].linear_attn.in_proj_qkvz = _lineal(96, 1, clase)
-    md.layers[0].linear_attn.out_proj = _lineal(64, 2, clase)
-    md.layers[1].self_attn = nn.Module()
-    md.layers[1].self_attn.o_proj = _lineal(64, 3, clase)
-    malo = _lineal(64, 4, clase)
-    malo.weight_scale.data.view(torch.int16)[0, 0] = -3
-    md.layers[1].self_attn.qkv_proj = malo
+    gdn = md.layers[0].linear_attn = nn.Module()
+    gdn.in_proj_qkvz = _lineal(96, 1, clase)
+    gdn.in_proj_ba = _lineal(32, 6, clase)
+    gdn.in_proj_ba.scheme.kernel.config.partition_weight_shape = (HS, 16)
+    gdn._q4_juntas = (96, 16)
+    gdn.out_proj = _lineal(64, 2, clase)
+    qsa = md.layers[1].self_attn = nn.Module()
+    qsa.o_proj = _lineal(64, 3, clase)
+    qsa.qkv_proj = _lineal(64, 4, clase)
+    if malo is not None:
+        malo(qsa.qkv_proj)
     md.mtp = nn.Module()
     md.mtp.o_proj = _lineal(32, 5, clase)
     return md
@@ -211,13 +221,13 @@ def test_cableado(cableado):
     clase = a8_q4.clase_a8()
     md = _modelo(clase)
     cuenta = gemv_q4.al_cargar(md)
-    assert cuenta == {"in_proj_qkvz": 1, "out_proj": 1, "o_proj": 1}
-    assert not hasattr(md.layers[1].self_attn.qkv_proj, "_q4_gemv")
+    assert cuenta == {"in_proj_qkvz": 1, "out_proj": 1, "o_proj": 1, "qkv_proj": 1}
+    assert not hasattr(md.layers[0].linear_attn.in_proj_ba, "_q4_gemv")
     assert not hasattr(md.mtp.o_proj, "_q4_gemv")
 
     lin = md.layers[0].linear_attn.in_proj_qkvz
     k = lin.scheme.kernel
-    for T in (1, 2):
+    for T in (1, 2, 3, 8, 16):
         cableado.clear()
         xb = _x(T, seed=30 + T)
         x = torch.from_numpy(xb.view(np.int16)).view(torch.bfloat16)
@@ -230,14 +240,35 @@ def test_cableado(cableado):
             y.reshape(T, 96).view(torch.int16).numpy().view(np.uint16), ref
         )
     cableado.clear()
-    k.apply_weights(lin, torch.zeros((3, HS), dtype=torch.bfloat16))
+    k.apply_weights(lin, torch.zeros((17, HS), dtype=torch.bfloat16))
     assert [c[0] for c in cableado] == ["sk42bf", "marlin"]
 
-    # la lineal que quedo afuera sigue por el camino de VLLM_Q4_A8
-    cableado.clear()
-    malo = md.layers[1].self_attn.qkv_proj
-    malo.scheme.kernel.apply_weights(malo, torch.zeros((1, HS), dtype=torch.bfloat16))
-    assert [c[0] for c in cableado] == ["sk42bf", "marlin"]
+
+def _negativa(lin):
+    lin.weight_scale.data.view(torch.int16)[0, 0] = -3
+
+
+def _grande(lin):
+    lin.weight_scale.data.view(torch.int16)[2, 5] = 4097
+
+
+def _relleno(lin):
+    lin.scheme.kernel.config.partition_weight_shape = (HS, 48)
+
+
+@pytest.mark.parametrize("malo,motivo", [(_negativa, "negativas"), (_grande, "4097"),
+                                         (_relleno, "forma 2048 x 48")])
+def test_lineal_que_no_sirve_es_error(cableado, malo, motivo):
+    """Con la llave no hay repliegue: la carga falla y dice cual y por que."""
+    with pytest.raises(ValueError, match=f"layers.1.self_attn.qkv_proj: .*{motivo}"):
+        gemv_q4.al_cargar(_modelo(a8_q4.clase_a8(), malo))
+
+
+def test_variante():
+    assert [gemv_q4.variante(t)[0] for t in (1, 2, 3, 4, 5, 8, 9, 16)] == [
+        "m1", "m2", "q4", "q4", "q8", "q8", "q16", "q16"]
+    with pytest.raises(AssertionError):
+        gemv_q4.variante(17)
 
 
 def test_sin_a8_rechaza(cableado, monkeypatch):

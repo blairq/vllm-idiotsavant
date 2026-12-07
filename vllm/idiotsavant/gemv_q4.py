@@ -1,36 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 W4A8: las lineales densas del decode (T <= 2) por SK-60 (VLLM_Q4_GEMV).
+"""Qwen4 W4A8: las lineales densas con 1 a 16 filas por SK-60 (VLLM_Q4_GEMV).
 
 Con ``VLLM_Q4_A8=1`` cada lineal int4 del tronco corre SK-42bf (rotacion H2048 e int8
-por token, un lanzamiento) y despues Marlin W4A8 (otro). Con una fila Marlin paga unos
-5 us fijos por llamada (reparto en franjas de 82 bloques con suma fp32 entre bloques
-en serie, perfil del 06-12) y SK-42bf otros ~4,2 us. SK-60
-(kernels/cuda/sk60_gemv_w4a8.cu) hace las dos cosas en UN lanzamiento:
+por token, un lanzamiento) y despues Marlin W4A8 (otro). SK-60
+(kernels/cuda/sk60_gemv_w4a8.cu) lee los MISMOS pesos empaquetados de Marlin
+(``gptq_marlin_repack`` con ``is_a_8bit``) y sus escalas int16, una vez para todas las
+filas, y suma en entero (int32 por lane, int64 entre lanes, warps y bloques, con
+atomicAdd en un espacio de trabajo que el kernel deja en cero); convierte una vez por
+salida.
 
-* cada bloque repite la cuenta de SK-42bf (bit a bit, a shared) mientras ya vienen
-  en camino sus primeros pesos;
-* lee los MISMOS pesos empaquetados de Marlin (``gptq_marlin_repack`` con
-  ``is_a_8bit``) y sus escalas int16: nada se reempaqueta ni se duplica;
-* acumula en entero (int32 por grupo, int64 entre grupos y bloques, atomicAdd en un
-  espacio de trabajo que el kernel deja en cero) y convierte una sola vez por salida.
+* 1 o 2 filas (decode sin borrador): m1/m2, la rotacion de SK-42bf adentro de cada
+  bloque (bit a bit) mientras ya vienen los pesos: un lanzamiento en vez de dos.
+* 3 a 16 filas (verificacion de DFlash2, T ~ 8): SK-42bf una vez y q4/q8/q16, que
+  copian el int8 a shared (rotar adentro costaria ~0,6 us de SM por fila en cada
+  bloque, estimado).
+* Mas de 16 filas (prefill): SK-42bf + Marlin, igual que sin la llave.
 
-Con mas de 2 filas (prefill, verificacion) la op sigue por SK-42bf + Marlin, igual
-que sin la llave. Apagada la llave no se arma nada: ``MarlinA8Q4Kernel`` no ve
-``_q4_gemv`` y sigue su camino de siempre.
+Apagada la llave no se arma nada: ``MarlinA8Q4Kernel`` no ve ``_q4_gemv`` y sigue su
+camino de siempre. Prendida, una lineal del tronco que se llama y que SK-60 no puede
+servir es ERROR al cargar (no hay repliegue): forma (K = 2048, N multiplo de 32 sin
+relleno de Marlin), tipo (uint4b8, grupo 128, sin act-order ni ceros) y escalas int16
+en 0..4096 (Marlin las lee sin signo; la cota int32 por lane de SK-60 pide <= 4096).
+Las chicas que las GEMM juntas metieron en su vecina (in_proj_ba, index_qk_proj) no
+se llaman y no se miran.
 
-Numeros: el int8 de la entrada y su escala son los de SK-42bf bit a bit. La salida
-difiere de Marlin solo en el redondeo de la suma fp32 de los parciales de Marlin
-entre bloques (aca la suma es entera, sin redondeo): a lo sumo unos ulp de bf16 en
-elementos sueltos (tests/idiotsavant/test_sk60.py lo mide). La emulacion bit a bit es
-tools/idiotsavant/qwen4_looped/sk60_emu.py.
-
-Al cargar (``al_cargar``, despues de las GEMM juntas) se valida cada lineal: forma
-(K = 2048, N multiplo de 32 y sin relleno de Marlin), tipo (uint4b8, grupo 128, sin
-act-order ni ceros) y escalas int16 >= 0 (Marlin las lee sin signo; SK-60 con signo:
-asi leen lo mismo). La cota de SK-60 no depende de los datos (por lane y grupo
-32*127*8*32768 < 2^31, el resto en int64); se cuenta, para el registro, en cuantas
-columnas el peor caso del acumulador int32 de Marlin (130048 * suma de las escalas de
-la columna) pasaria 2^31.
+Numeros: el int8 y la escala de la entrada son los de SK-42bf bit a bit. La salida
+difiere de Marlin solo en el redondeo de la suma fp32 de los parciales de Marlin entre
+bloques (aca la suma es entera): a lo sumo 1 ulp de bf16 (tests/idiotsavant/
+test_sk60.py lo mide). La emulacion bit a bit es tools/idiotsavant/qwen4_looped/
+sk60_emu.py.
 """
 
 from __future__ import annotations
@@ -47,10 +45,13 @@ log = init_logger(__name__)
 
 HS, GRUPO, NMAX = 2048, 128, 8192
 GRUPOS = HS // GRUPO
-FILAS_MAX = 2
-# bloques por SM del lanzamiento (m1: 80 registros -> caben 3; m2: 128 -> 2)
+FILAS_MAX = 16
+ESCALA_MAX = 4096
+# variante por filas: (entrada, filas que lleva, bloques por SM de su __launch_bounds__)
+VARIANTES = {1: ("m1", 1, 2), 2: ("m2", 2, 2), 4: ("q4", 4, 2), 8: ("q8", 8, 2),
+             16: ("q16", 16, 1)}
 BLOQUES_POR_SM = 2
-COTA_LANE = 32 * 127 * 8 * 32768
+COTA_LANE = GRUPOS * 32 * 127 * 8 * ESCALA_MAX
 COTA_MARLIN = 128 * 127 * 8
 
 _lineales: dict[str, nn.Module] = {}
@@ -71,12 +72,18 @@ def _rango() -> int:
     return ps.get_tensor_model_parallel_rank()
 
 
-def _kernel(mt: int):
-    clave = (torch.cuda.current_device(), mt)
+def variante(T: int) -> tuple[str, int, int]:
+    """(entrada, filas, bloques por SM) de SK-60 para T filas (1..16)."""
+    assert 1 <= T <= FILAS_MAX
+    return VARIANTES[next(m for m in sorted(VARIANTES) if m >= T)]
+
+
+def _kernel(entrada: str):
+    clave = (torch.cuda.current_device(), entrada)
     if clave not in _k:
         from vllm.idiotsavant.kernels.ptx_lab import Kernel
 
-        k = Kernel("sk60_gemv_w4a8.cu", f"sk60_gemv_w4a8_m{mt}", warps=8)
+        k = Kernel("sk60_gemv_w4a8.cu", f"sk60_gemv_w4a8_{entrada}", warps=8)
         k.cargar()
         _k[clave] = k
     return _k[clave]
@@ -118,24 +125,28 @@ def gemv_cuda(
     gscale: torch.Tensor,
     wq: torch.Tensor,
     ws: torch.Tensor,
-    por_sm: int = BLOQUES_POR_SM,
+    por_sm: int | None = None,
 ) -> torch.Tensor:
-    """SK-60: y [T, N] bf16 de x [T, 2048] bf16 (T = 1 o 2) con los pesos Marlin W4A8
-    ``wq`` [128, 2N] int32 y las escalas ``ws`` [16, N] int16 (o su vista bf16)."""
-    from vllm.idiotsavant.a8_q4 import _fila_lista
+    """SK-60: y [T, N] bf16 de x [T, 2048] bf16 (T = 1..16) con los pesos Marlin W4A8
+    ``wq`` [128, 2N] int32 y las escalas ``ws`` [16, N] int16 (o su vista bf16). Con
+    T >= 3, SK-42bf antes (otro lanzamiento)."""
+    from vllm.idiotsavant.a8_q4 import _fila_lista, q8_cuda
 
     x = _fila_lista(x)
     T, n = x.shape[0], ws.shape[1]
     assert x.dtype == torch.bfloat16 and x.shape[1] == HS and 1 <= T <= FILAS_MAX
     assert wq.dtype == torch.int32 and tuple(wq.shape) == (HS // 16, 2 * n)
     assert ws.shape[0] == GRUPOS and n % 32 == 0 and n <= NMAX
+    entrada, _, bps = variante(T)
     sumas, cuenta = espacio(x.device)
     y = torch.empty((T, n), dtype=torch.bfloat16, device=x.device)
-    g, base, resto = reparto(n, _sms(x.device), por_sm)
-    _kernel(T).lanzar(
-        (g, 1),
-        [x, x.stride(0), signos, gscale, wq, ws, y, n, sumas, cuenta, n, base, resto],
-    )
+    g, base, resto = reparto(n, _sms(x.device), bps if por_sm is None else por_sm)
+    comunes = [wq, ws, y, n, sumas, cuenta, n, base, resto]
+    if T <= 2:
+        _kernel(entrada).lanzar((g, 1), [x, x.stride(0), signos, gscale, *comunes])
+    else:
+        q, esc = q8_cuda(x, signos, gscale)
+        _kernel(entrada).lanzar((g, 1), [q, esc, T, *comunes])
     return y
 
 
@@ -148,7 +159,8 @@ def _marlin_a8(lin: nn.Module):
 
 def revisar_escalas(s16: torch.Tensor) -> dict:
     """Las escalas int16 [16, N] de una lineal: error si alguna es negativa (Marlin
-    las lee sin signo) o si la forma no es la de K = 2048 en grupos de 128. Devuelve
+    las lee sin signo), si alguna pasa de 4096 (cota del int32 por lane de SK-60) o
+    si la forma no es la de K = 2048 en grupos de 128. Devuelve
     el maximo y las columnas en que el peor caso del int32 de Marlin pasaria 2^31.
 
     Raises:
@@ -162,7 +174,11 @@ def revisar_escalas(s16: torch.Tensor) -> dict:
             f"{int((s < 0).sum())} escalas int16 negativas: Marlin las lee sin signo"
         )
     mx = int(s.max())
-    assert 32 * 127 * 8 * mx < 2**31 and COTA_LANE < 2**31
+    if mx > ESCALA_MAX:
+        raise ValueError(
+            f"escala int16 {mx} > {ESCALA_MAX}: el int32 por lane no alcanza"
+        )
+    assert COTA_LANE < 2**31
     peor = COTA_MARLIN * s.sum(0)
     return {"max": mx, "marlin_riesgo": int((peor >= 2**31).sum()),
             "columnas": int(s.shape[1])}
@@ -196,22 +212,39 @@ def motivo_no(lin: nn.Module) -> str | None:
 _HOJA = re.compile(r"(in_proj_qkvz|in_proj_ba|out_proj|qkv_proj|o_proj|index_qk_proj)$")
 
 
+def _juntadas(modelo: nn.Module) -> set[int]:
+    """ids de las lineales chicas que las GEMM juntas pegaron en su vecina (ya no se
+    llaman)."""
+    ids = set()
+    for m in modelo.modules():
+        if getattr(m, "_q4_juntas", None) is None:
+            continue
+        for chica in (getattr(m, "in_proj_ba", None),
+                      getattr(getattr(m, "indexer", None), "index_qk_proj", None)):
+            if chica is not None:
+                ids.add(id(chica))
+    return ids
+
+
 def al_cargar(modelo: nn.Module) -> dict:
     """Desde process_weights_after_loading del Qwen4, despues de las GEMM juntas:
-    valida cada lineal W4A8 del tronco y marca para SK-60 las que puede servir. Las
-    que no (forma con relleno de Marlin, escalas negativas...) siguen por SK-42bf +
-    Marlin y se nombran en el registro con su motivo.
+    valida cada lineal W4A8 del tronco que se llama y la marca para SK-60.
 
     Raises:
-        ValueError: sin VLLM_Q4_A8.
+        ValueError: sin VLLM_Q4_A8, o con una lineal que SK-60 no puede servir (con
+            todas las que fallan y su motivo).
     """
     if not envs.VLLM_Q4_A8:
         raise ValueError("[Q4 GEMV] VLLM_Q4_GEMV=1 pide VLLM_Q4_A8=1")
+    juntadas = _juntadas(modelo)
     cuenta: dict[str, int] = {}
-    sueltas: dict[str, int] = {}
-    smax, riesgo, columnas, dev = 0, 0, 0, None
+    fallas: list[str] = []
+    smax, riesgo, columnas, dev, fuera = 0, 0, 0, None, 0
     for nombre, m in modelo.named_modules():
         if _marlin_a8(m) is None or "mtp" in nombre:
+            continue
+        if id(m) in juntadas:
+            fuera += 1
             continue
         h = _HOJA.search(nombre)
         hoja = h.group(1) if h else "otra"
@@ -224,8 +257,7 @@ def al_cargar(modelo: nn.Module) -> dict:
             except ValueError as e:
                 motivo = str(e)
         if motivo is not None:
-            clave = f"{hoja}: {motivo}"
-            sueltas[clave] = sueltas.get(clave, 0) + 1
+            fallas.append(f"{nombre}: {motivo}")
             continue
         smax = max(smax, r["max"])
         riesgo += r["marlin_riesgo"]
@@ -234,12 +266,18 @@ def al_cargar(modelo: nn.Module) -> dict:
         m._q4_gemv = nombre
         dev = w_s.device
         cuenta[hoja] = cuenta.get(hoja, 0) + 1
+    rango = _rango()
+    if fallas:
+        log.error("[Q4 GEMV] rango %d: SK-60 NO SIRVE %d lineales: %s", rango,
+                  len(fallas), "; ".join(fallas[:8]))
+        raise ValueError(f"[Q4 GEMV] {len(fallas)} lineales que SK-60 no puede "
+                         f"servir (VLLM_Q4_GEMV=1): {fallas[0]}")
     if dev is not None:
         espacio(dev)
-    rango = _rango()
     log.info(
         "[Q4 GEMV] rango %d: SK-60 en %d lineales (T <= %d; %s); escalas int16 max %d, "
-        "columnas con peor caso int32 de Marlin >= 2^31: %d de %d; sin SK-60: %d",
+        "columnas con peor caso int32 de Marlin >= 2^31: %d de %d; juntadas sin "
+        "llamar: %d",
         rango,
         len(_lineales),
         FILAS_MAX,
@@ -247,10 +285,8 @@ def al_cargar(modelo: nn.Module) -> dict:
         smax,
         riesgo,
         columnas,
-        sum(sueltas.values()),
+        fuera,
     )
-    for motivo, n in sorted(sueltas.items()):
-        log.info("[Q4 GEMV] rango %d: sin SK-60 %d x %s", rango, n, motivo)
     return cuenta
 
 

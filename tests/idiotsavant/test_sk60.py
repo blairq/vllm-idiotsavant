@@ -3,18 +3,19 @@
 
 Que garantiza
 -------------
-* Bit a bit contra la emulacion (tools/idiotsavant/qwen4_looped/sk60_emu.py) con 1 y 2
-  filas, en las formas del Qwen4 por placa (GDN juntas 6272, QSA juntas 5248,
-  o_proj/out_proj 2048) y en una de un solo tramo (32), con pesos y escalas al azar,
-  escalas en el tope (4096) y entradas con columnas grandes.
-* Contra el camino de hoy (SK-42bf + Marlin W4A8 con los mismos pesos): a lo sumo 1
-  ulp de bf16 por elemento (la unica diferencia es el redondeo de la suma fp32 entre
-  bloques de Marlin); imprime cuantos elementos difieren.
-* En un grafo CUDA, repetido: siempre los mismos bits (el espacio de trabajo vuelve a
-  cero en cada lanzamiento) e iguales a los de fuera del grafo.
-* Tiempos (``test_tiempos``): lineas ``SK60 tiempo T=t: forma | us X | sk42bf + marlin
-  us Y`` (las lee tiempos_q4.py, fuente ``sk60``), con 16 juegos de pesos distintos por
-  llamada para que no queden en la L2.
+* Bit a bit contra la emulacion (tools/idiotsavant/qwen4_looped/sk60_emu.py) con 1,
+  2, 3, 5, 8 y 16 filas (m1, m2 y SK-42bf + q4/q8/q16), en las formas del Qwen4 por
+  placa (GDN juntas 6272, QSA juntas 5248, o_proj/out_proj 2048) y en una de un solo
+  tramo (32), con pesos y escalas al azar, escalas en el tope (4096) y entradas con
+  columnas grandes.
+* Contra el camino de hoy (SK-42bf + Marlin W4A8 con los mismos pesos), 1, 2, 8 y 16
+  filas: a lo sumo 1 ulp de bf16 por elemento (la unica diferencia es el redondeo de
+  la suma fp32 entre bloques de Marlin); imprime cuantos elementos difieren.
+* En un grafo CUDA (1 y 8 filas), repetido: siempre los mismos bits (el espacio de
+  trabajo vuelve a cero en cada lanzamiento) e iguales a los de fuera del grafo.
+* Tiempos (``test_tiempos``, T = 1, 2, 4, 8, 16): lineas ``SK60 tiempo T=t: forma |
+  us X | sk42bf + marlin us Y`` (las lee tiempos_q4.py, fuente ``sk60``), con 16
+  juegos de pesos distintos por llamada para que no queden en la L2.
 
     .venv/bin/python -m pytest -q -s --confcutdir=tests/idiotsavant \
         -p no:cacheprovider tests/idiotsavant/test_sk60.py
@@ -83,7 +84,7 @@ def _bits(y):
     return y.view(torch.int16).cpu().numpy().view(np.uint16)
 
 
-@pytest.mark.parametrize("T", [1, 2])
+@pytest.mark.parametrize("T", [1, 2, 3, 5, 8, 16])
 @pytest.mark.parametrize("forma", list(FORMAS))
 def test_bit_a_bit(forma, T):
     from vllm.idiotsavant import gemv_q4
@@ -128,7 +129,7 @@ def _marlin(x, sg, wq, ws):
     )
 
 
-@pytest.mark.parametrize("T", [1, 2])
+@pytest.mark.parametrize("T", [1, 2, 8, 16])
 @pytest.mark.parametrize("forma", list(FORMAS))
 def test_contra_marlin(forma, T):
     from vllm.idiotsavant import gemv_q4
@@ -149,12 +150,13 @@ def test_contra_marlin(forma, T):
     assert int(ulp.max()) <= 1
 
 
-def test_en_grafo():
+@pytest.mark.parametrize("T", [1, 8])
+def test_en_grafo(T):
     from vllm.idiotsavant import gemv_q4
 
     sg = _signos()
     wq, ws = _pesos(6272, 7)
-    x = _x(1, 8)
+    x = _x(T, 8)
     fuera = gemv_q4.gemv_cuda(x, sg, _gs(), wq, ws).clone()
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
@@ -189,11 +191,12 @@ def _us(llamadas, veces=20) -> float:
 
 
 def test_tiempos():
-    """SK-60 contra SK-42bf + Marlin W4A8, 1 y 2 filas, formas del Qwen4 por placa."""
+    """SK-60 contra SK-42bf + Marlin W4A8, 1 a 16 filas (DFlash2 verifica ~8), formas
+    del Qwen4 por placa. Con T >= 3 los dos lados incluyen SK-42bf."""
     from vllm.idiotsavant import gemv_q4
 
     sg, gs = _signos(), _gs()
-    for T in (1, 2):
+    for T in (1, 2, 4, 8, 16):
         xs = [_x(T, 200 + i) for i in range(COPIAS)]
         for forma, n in FORMAS.items():
             if n < 2048:
