@@ -360,9 +360,14 @@ cada bloque cuantiza su stream sin esperar a los otros.
     Por lanzamiento (frío, T = 1 / 8 / 16): norma 4,2 / 4,4 / 4,7; down 4,6 / 4,7 / 5,1;
     up 7,0 / 12,6 / 19,2. Lo que crece con T es up, porque cada bloque rehace a int16 de
     las T filas.
-- Con `--hc-a8`, las lecturas de 2 a 8 filas van por SK-81 (`_sk81_sirve` y
+- Con `--hc-a8`, las lecturas de 1 a 8 filas van por SK-81 (`_sk81_sirve` y
   `FILAS_SK81 = 8` en `hc_int8_q4.py`); las de 9 o más, por el camino bf16 de hoy. El
-  registro y la fila `llave HC a8` dicen "varias filas por SK-81 (2 a 8; más por bf16)".
+  registro y la fila `llave HC a8` dicen "1 fila por SK-81" y "varias filas por SK-81
+  (1 a 8; más por bf16)".
+- Consolidación: con T=1, SK-81 le gana a SK-80 (15,7 contra 16,4 us en frío), así que la
+  receta `w8a8h16` tiene un solo kernel. SK-80 sale del despacho; solo queda si se apaga
+  `_sk81_sirve`. El archivo queda hasta que el dueño apruebe borrarlo. Como SK-81 no usa
+  barreras de grilla, `--hc-a8` ya no es error con DBO.
   Lo despacha un op propio (`idiotsavant::q4_hc_lectura_a8`). El op de `--hc-int8` sin
   `--hc-a8` no cambió.
 - El repeat de los embeddings va dentro de la primera lectura (`hc_rep` del modelo).

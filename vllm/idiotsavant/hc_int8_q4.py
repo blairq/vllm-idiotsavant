@@ -599,10 +599,10 @@ def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=
 def lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
     T = h.shape[0]
     rep = h.shape[1] == HS
-    if T == 1:
-        ho, _, ent, zi = lectura_cuda80(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
-    elif 2 <= T <= FILAS_SK81 and _sk81_sirve[0]:
+    if 1 <= T <= FILAS_SK81 and _sk81_sirve[0]:
         ho, _, ent, zi = lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
+    elif T == 1:
+        ho, _, ent, zi = lectura_cuda80(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
     else:
         if rep:
             h = h.repeat(1, HC)
@@ -625,8 +625,8 @@ def lectura_a8_op(
     su: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """La lectura con VLLM_Q4_HC_A8=1: 1 fila SK-80, 2 a FILAS_SK81 SK-81 si _sk81_sirve
-    (receta w8a8h16), el resto por el camino bf16 de hoy. h [T, 2048] es el repeat de la primera lectura, adentro: ho
+    """La lectura con VLLM_Q4_HC_A8=1: 1 a FILAS_SK81 filas por SK-81 (receta w8a8h16; con
+    _sk81_sirve apagado, 1 fila por SK-80), el resto por el camino bf16 de hoy. h [T, 2048] es el repeat de la primera lectura, adentro: ho
     sale [T, 8192]."""
     return lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps)
 
@@ -739,7 +739,7 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
     from vllm import envs
 
     _a8[0] = bool(envs.VLLM_Q4_HC_A8)
-    if dbo and _a8[0]:
+    if dbo and _a8[0] and not _sk81_sirve[0]:
         raise ErrorHcA8("VLLM_Q4_HC_A8=1 no va con DBO: SK-80 pide una lectura a la vez por "
                         "placa y no hay otro camino con la receta w8a8h16")
     if dbo:
@@ -772,15 +772,15 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
         from vllm.idiotsavant import hc_q4
 
         _sk55_placa(dev)
-        if _a8[0]:
+        if _a8[0] and _sk81_sirve[0]:
+            _sk81_placa(dev)
+        elif _a8[0]:
             _sk80_placa(dev)
-            if _sk81_sirve[0]:
-                _sk81_placa(dev)
         signos_placa(dev)
         hc_q4._cero(dev)
     if _a8[0]:
         _rep_adentro(modelo, log)
-        log.info("[HC a8] %s", f"varias filas por SK-81 (2 a {FILAS_SK81}; mas por bf16)"
+        log.info("[HC a8] %s", f"varias filas por SK-81 (1 a {FILAS_SK81}; mas por bf16)"
                  if _sk81_sirve[0] else
                  "varias filas por bf16 (SK-81 no le gana a SK-40bbf + cuBLAS)")
     if n["cache"] + n["convertido"]:
@@ -792,7 +792,8 @@ def al_cargar(modelo: torch.nn.Module, carpeta=None) -> None:
             rango = 0
         k = (_sk55.get((dev.index, ()), (None,))[0]
              if dev.type == "cuda" and not _sin_sk55[0] else None)
-        uno = ("SK-80 (entrada int8, w8a8h16)" if _a8[0]
+        uno = ("SK-81 (entrada int8, w8a8h16)" if _a8[0] and _sk81_sirve[0]
+               else "SK-80 (entrada int8, w8a8h16)" if _a8[0]
                else "SK-55" if k is not None else "SK-53 + SK-54")
         log.info("[HC int8] rango %d: %d lecturas con pesos w8fh (%d de la cache %s, %d "
                  "convertidas); %.1f MiB mas por placa (los bf16 quedan para mas de 1 "

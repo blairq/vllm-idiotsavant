@@ -233,9 +233,9 @@ def _emu_a8(cuenta):
 
 @pytest.mark.parametrize("a8,sirve", [(False, False), (True, False), (True, True)])
 def test_hc_a8_elige_sk80(cableado, monkeypatch, tmp_path, a8, sirve):
-    """Con VLLM_Q4_HC_A8=1 la lectura de 1 fila va por SK-80 y la de 2 a 8 por SK-81 si
-    _sk81_sirve (aca sk80_emu, bit a bit), si no por el camino bf16; 9 filas por el camino
-    bf16. Sin la llave, 1 fila por SK-55 y mas por el camino bf16, como siempre."""
+    """Con VLLM_Q4_HC_A8=1 la lectura de 1 a 8 filas va por SK-81 (aca sk80_emu, bit a
+    bit); con _sk81_sirve apagado, 1 fila por SK-80 y 2 a 8 por el camino bf16; 9 filas por
+    el camino bf16. Sin la llave, 1 fila por SK-55 y mas por el camino bf16, como siempre."""
     import sk80_emu
 
     monkeypatch.setattr(h8, "_a8", [False])
@@ -257,12 +257,14 @@ def test_hc_a8_elige_sk80(cableado, monkeypatch, tmp_path, a8, sirve):
     iny = (torch.randn((1, HC), generator=g) * 3).bfloat16()
     with torch.no_grad():
         ho, ent, zi = m.combine_and_mix(h, y, iny)
-        assert (n80[0], cableado["sk55"]) == ((1, 0) if a8 else (0, 1))
-        m.combine_and_mix(*(a.expand(3, -1).contiguous() for a in (h, y, iny)))
         por81 = int(a8 and sirve)
-        assert n80[0] == int(a8) and n81[0] == por81 and cableado["bf16"] == 1 - por81
+        assert (n80[0] + n81[0], n81[0], cableado["sk55"]) == (
+            (1, por81, 0) if a8 else (0, 0, 1))
+        m.combine_and_mix(*(a.expand(3, -1).contiguous() for a in (h, y, iny)))
+        assert n80[0] == int(a8 and not sirve) and n81[0] == 2 * por81
+        assert cableado["bf16"] == 1 - por81
         m.combine_and_mix(*(a.expand(9, -1).contiguous() for a in (h, y, iny)))
-        assert n81[0] == por81 and cableado["bf16"] == 2 - por81
+        assert n81[0] == 2 * por81 and cableado["bf16"] == 2 - por81
     if a8:
         pe = {k: getattr(m, f"hc_i8_{k}").numpy() for k in ("qd", "sd", "qu", "su")}
         pe["sg_d"] = h8.signos(HC * HS).numpy()
