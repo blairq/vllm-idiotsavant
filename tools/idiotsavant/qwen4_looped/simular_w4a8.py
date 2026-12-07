@@ -213,6 +213,8 @@ class Receta:
     int8_grupo: str = "fila"
     pesos_capas: str = ""
     lm_head: str = "bf16"
+    # "INI:FIN": las familias de `rotar` se rotan solo en esas capas ("" = todas).
+    rotar_capas: str = ""
 
     def __post_init__(self):
         opciones = {
@@ -257,6 +259,10 @@ class Receta:
             ini, fin = (int(v) for v in self.pesos_capas.split(":"))
             if not (self.pesos_bf16 or self.pesos_int8) or not 0 <= ini < fin:
                 raise ValueError(f"pesos_capas={self.pesos_capas!r}")
+        if self.rotar_capas:
+            ini, fin = (int(v) for v in self.rotar_capas.split(":"))
+            if not self.rotar or not 0 <= ini < fin:
+                raise ValueError(f"rotar_capas={self.rotar_capas!r}")
         if set(self.rotar) - set(ROTABLES):
             raise ValueError(f"rotar: {sorted(set(self.rotar) - set(ROTABLES))}")
         if self.pesos == "w4" and self.n0 is None:
@@ -282,6 +288,13 @@ class Receta:
             if not ini <= capa < fin:
                 return set(), set()
         return self.mixta_nombres()
+
+    def rota_capa(self, capa: int | None) -> bool:
+        """Si las familias de `rotar` se rotan en esa capa (None: sin capa)."""
+        if not self.rotar_capas or capa is None:
+            return True
+        ini, fin = (int(v) for v in self.rotar_capas.split(":"))
+        return ini <= capa < fin
 
     def calibra(self) -> bool:
         return self.pesos == "w4" or self.escala_hc == "estatica"
@@ -309,7 +322,8 @@ def clave_receta(r: Receta) -> dict:
     for k in ("hc_lectura", "hc_lectura_capas", "pesos_bf16", "pesos_int8"):
         if not d[k]:
             del d[k]
-    defectos = {"int8_grupo": "fila", "pesos_capas": "", "lm_head": "bf16"}
+    defectos = {"int8_grupo": "fila", "pesos_capas": "", "lm_head": "bf16",
+                "rotar_capas": ""}
     for k, defecto in defectos.items():
         if d[k] == defecto:
             del d[k]
@@ -383,7 +397,7 @@ class Plan:
         self.rot.update(rotaciones_receta(receta, cfg))
         self._entrada: dict = {}
 
-    def rotacion(self, nombre: str):
+    def rotacion(self, nombre: str, capa: int | None = None):
         """(bloque, signos o None) de la entrada de la lineal, o None.
 
         Es la R que `cuantizar_capa` pliega en el peso (W.R) y que el kernel aplica a
@@ -402,6 +416,8 @@ class Plan:
         flag = "down_proj" if fam == "down_proj_comp" else fam
         bloque, sg, origen = self.rot[fam]
         if flag not in self.r.rotar or origen != "cuant":
+            return None
+        if not self.r.rota_capa(capa):
             return None
         return bloque, sg
 
@@ -447,7 +463,7 @@ class Plan:
         if a8:
             estatica = r.escala_hc == "estatica" and fam in SALIDA_HC
             modo = "estatica" if estatica else "token"
-        rot = self.rotacion(nombre)
+        rot = self.rotacion(nombre, capa)
         if rot is None and modo is None:
             return None
         partes = self.r.tp if fam in FILA else 1
@@ -939,6 +955,22 @@ def solapamiento(sim: torch.Tensor, ref: torch.Tensor, n: int) -> tuple[int, int
     return int((ms & mr).sum()), int(mr.sum())
 
 
+class LmHeadServido(torch.nn.Module):
+    """El lm_head con el peso efectivo de `lm_head_servido` (fp32) y, con a8, la
+    entrada por int8 por token; la salida en el dtype de la entrada."""
+
+    def __init__(self, W: torch.Tensor, a8: bool):
+        super().__init__()
+        self.register_buffer("W", W, persistent=False)
+        self.a8 = a8
+
+    def forward(self, x):
+        xf = x.float()
+        if self.a8:
+            xf = cuant.q8(xf, 1, nucleo=True)
+        return F.linear(xf, self.W).to(x.dtype)
+
+
 class Simulador(referencia.Observador):
     """Pone la receta en cada paso: pesos decuantizados, entradas rotadas e int8,
     KV int8 o sk44, y mide la atencion y el top-k del indexer contra float.
@@ -978,17 +1010,17 @@ class Simulador(referencia.Observador):
         nuevos = pesos_efectivos(tens, i, w4)
         for nombre in self.plan.cuantizadas(tipo):
             if nombre in en_int8:
-                W, rot = _peso(modulo, nombre), self.plan.rotacion(nombre)
+                W, rot = _peso(modulo, nombre), self.plan.rotacion(nombre, i)
                 if rot is not None:
                     W = cuant.rotar(W.float(), *rot).to(W.dtype)
                 nuevos[nombre] = rtn_int8_grupo(W.data, self.r.int8_grupo)
         for nombre in LINEALES[tipo] + COMPARTIDO + EXPERTOS + ROUTER:
-            rot = self.plan.rotacion(nombre)
+            rot = self.plan.rotacion(nombre, i)
             if nombre not in nuevos and rot is not None:
                 nuevos[nombre] = cuant.rotar(_peso(modulo, nombre).float(), *rot)
         if self.r.hc == "int8":
             for nombre in HC:
-                W, rot = _peso(modulo, nombre).float(), self.plan.rotacion(nombre)
+                W, rot = _peso(modulo, nombre).float(), self.plan.rotacion(nombre, i)
                 nuevos[nombre] = rtn_int8(W if rot is None else cuant.rotar(W, *rot))
         if tipo != "linear_attention":
             self._indexer(modulo, fila)
@@ -1008,17 +1040,11 @@ class Simulador(referencia.Observador):
         cabeza = getattr(modulo, "lm_head", None)
         if cabeza is None or self.r.lm_head == "bf16":
             return
+        # Un modulo aparte y no un `forward` de instancia: `soltar` (romper_ciclos)
+        # saca los `forward` de instancia al terminar el paso final, y la KL contra
+        # --ref vuelve a llamar al lm_head despues.
         W = lm_head_servido(cabeza.weight.data, self.r.lm_head, self.r.tp)
-        a8 = self.r.lm_head == "int4a8"
-        cabeza.weight.data = cabeza.weight.data[:0]
-
-        def forward(x):
-            xf = x.float()
-            if a8:
-                xf = cuant.q8(xf, 1, nucleo=True)
-            return F.linear(xf, W).to(x.dtype)
-
-        cabeza.forward = forward
+        modulo.lm_head = LmHeadServido(W, self.r.lm_head == "int4a8")
 
     def _hc_lectura(self, paso, modulo) -> None:
         """Con --hc-lectura: cada GatedResidual del paso (attn y mlp de la capa, o el
@@ -1392,6 +1418,8 @@ def datos_mixtos(dir_sin, dir_rot, receta: Receta, cfg):
     def datos(i):
         nombre = f"capa_{i:02d}.safetensors"
         t = cuant.cargar(str(pathlib.Path(dir_sin) / nombre))
+        if not receta.rota_capa(i):
+            return t, {}
         tr = cuant.cargar(str(pathlib.Path(dir_rot) / nombre))
         for k, v in tr.items():
             if familia_de_tensor(k) in quiere:
@@ -1648,6 +1676,9 @@ def agregar_receta(ap) -> None:
     ap.add_argument("--int8-grupo", default="fila", choices=["fila", "128"])
     ap.add_argument("--pesos-capas", default="",
                     help="INI:FIN: --pesos-bf16/--pesos-int8 solo en esas capas")
+    ap.add_argument("--rotar-capas", default="",
+                    help="INI:FIN: la rotacion de la receta solo en esas capas (con "
+                    "--pesos-rotados-de, los pesos rotados solo de esas capas)")
     ap.add_argument("--lm-head", default="bf16", choices=list(LM_HEAD),
                     help="int4a8 = como se sirve (PN139)")
 
@@ -1696,6 +1727,7 @@ def receta_de(a, pasos, **forzar) -> Receta:
         int8_grupo=getattr(a, "int8_grupo", "fila"),
         pesos_capas=getattr(a, "pesos_capas", ""),
         lm_head=getattr(a, "lm_head", "bf16"),
+        rotar_capas=getattr(a, "rotar_capas", ""),
     )
     campos.update(forzar)
     return Receta(**campos)

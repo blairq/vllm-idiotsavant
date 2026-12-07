@@ -467,7 +467,7 @@ def test_precision_mixta_y_lm_head(chico, tmp_path):
         k: v
         for k, v in dataclasses.asdict(sim.Receta(n0=64.0)).items()
         if k not in {"hc_lectura", "hc_lectura_capas", "pesos_bf16", "pesos_int8",
-                     "int8_grupo", "pesos_capas", "lm_head"}
+                     "int8_grupo", "pesos_capas", "lm_head", "rotar_capas"}
     }
 
 
@@ -527,3 +527,47 @@ def test_pesos_rotados_de_por_familia(chico, tmp_path):
     otra = sim.Receta(n0=64.0, rotar=("qkv_proj",), kv="fp", a8=False)
     with pytest.raises(SystemExit, match="qkv_proj"):
         sim.datos_mixtos(sin, rot, otra, cfg)
+
+
+@pytest.mark.parametrize("lm_head", ["int4a8", "int8"])
+def test_lm_head_de_punta_a_punta(chico, tmp_path, monkeypatch, capsys, lm_head):
+    """La corrida entera por linea de comandos con --lm-head: la etapa final, la KL
+    contra --ref (vuelve a llamar al lm_head despues del paso final) y el .npz."""
+    ref = tmp_path / "ref.npz"
+    argv = ["simular_w4a8.py", "--modelo", str(chico.mod.dir), "--dispositivo", "cpu"]
+    argv += ["--ventanas", str(VENTANAS), "--dtype", "fp32"]
+    argv += ["--micro", str(MICRO), "--k", "10"]
+    monkeypatch.setattr(
+        sys, "argv", ["referencia.py", *argv[1:], "--trabajo", str(tmp_path / "r")]
+    )
+    sys.argv += ["--salida", str(ref)]
+    referencia.main()
+    argv += ["--trabajo", str(tmp_path), "--ref", str(ref), "--pesos", "fp"]
+    argv += ["--sin-a8", "--sin-rotar", "todas", "--kv", "fp", "--lm-head", lm_head]
+    argv += ["--salida", str(tmp_path / "sim.npz")]
+    monkeypatch.setattr(sys, "argv", argv)
+    sim.main()
+    texto = capsys.readouterr().out
+    # El lm_head del modelo chico es chico (KL ~1e-5 o menos): que cambie los
+    # logits, no cuanto.
+    kl = float(texto.split("KL(ref||esta) ")[1].split()[0])
+    assert abs(kl) < 0.5
+    z, r = np.load(tmp_path / "sim.npz"), np.load(ref)
+    assert z["kl"].shape == (N, L - 1) and np.isfinite(z["kl"]).all()
+    assert not np.array_equal(z["top_lp"], r["top_lp"])
+
+
+def test_rotar_capas(chico):
+    """--rotar-capas: la entrada se rota solo en esas capas; la huella de las
+    recetas sin rango no cambia."""
+    cfg = chico.mod.cfg
+    r = sim.Receta(pesos="fp", kv="fp", a8=False, rotar=("moe",), rotar_capas="3:4")
+    s = sim.Simulador(r, cfg)
+    x = torch.randn(4, cfg.hidden_size)
+    assert s.transformar(3, "mlp.experts.gate_up_proj", x) is not None
+    assert s.transformar(7, "mlp.experts.gate_up_proj", x) is None
+    assert s.plan.rotacion("mlp.gate", 3) is not None
+    assert s.plan.rotacion("mlp.gate", 7) is None
+    assert "rotar_capas" not in sim.clave_receta(sim.Receta(n0=64.0))
+    with pytest.raises(ValueError):
+        sim.Receta(pesos="fp", rotar=(), rotar_capas="3:4")
