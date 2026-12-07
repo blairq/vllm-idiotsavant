@@ -10,10 +10,12 @@ con el arnes de CPU de ``test_q4_vllm_vs_hf`` (sus mismos reemplazos, ni uno mas
 - el id ``i`` es la salida de la capa ``i - 1`` (el 0, los embeddings), tambien en la
   capa que tiene PLE y despues de la ultima, y la lista sale en orden de capa;
 - cada candidato es la misma cantidad que da ``Qwen4MoeForCausalLM`` de transformers;
-- las tres clases del fork pasan los taps, y el candidato sale del config del borrador.
+- las tres clases del fork pasan los taps, y el candidato sale del config del borrador;
+- ``attn_in_next`` (la toma de SGLang) es ``entrada`` en bf16 aunque la lectura servida
+  sea otra (la HC int8): se relee en bf16 desde el residuo que leyo la capa.
 
-    VLLM_TARGET_DEVICE=cpu python -m pytest -q --noconftest -p no:cacheprovider \
-        tests/idiotsavant/test_q4_taps.py
+    VLLM_TARGET_DEVICE=cpu python -m pytest -q --confcutdir=tests/idiotsavant \
+        -p no:cacheprovider tests/idiotsavant/test_q4_taps.py
 """
 
 import dataclasses
@@ -38,7 +40,9 @@ from vllm.models.qwen4_exp.nvidia import model as q4  # noqa: E402
 CAPAS = 8
 FRONTERAS = tuple(range(CAPAS + 1))
 CANDIDATOS = ("media", "stream0", "stream1", "stream2", "stream3")
-CANDIDATOS += ("entrada", "bloque", "mezclador")
+CANDIDATOS += ("entrada", "bloque", "mezclador", "attn_in_next")
+# attn_in_next es entrada siempre en bf16: sin HC int8 (este arnes) son el mismo tensor
+IGUALES = {"attn_in_next": "entrada", "entrada": "attn_in_next"}
 
 
 def correr(par, ids, taps=(), candidato="media"):
@@ -93,6 +97,7 @@ def fronteras_del_oraculo(oraculo, ids):
         # antes de la primera capa no hay bloque: vale el embedding
         "bloque": [embeddings, *bloques],
         "mezclador": mezclas,
+        "attn_in_next": [*entradas, final],
     }
     for k in range(arnes.HC):
         senales[f"stream{k}"] = [f[:, k] for f in flujos]
@@ -157,7 +162,7 @@ def test_cada_candidato_contra_el_oraculo(par, candidato):
                 assert lejos > 1e-2, f"{candidato}: el id {i} es igual al {vecino}"
     print(f"{candidato}: peor diferencia relativa de los 9 ids {peor:.3e}")
     # ni es otro candidato: de cada uno de los demas se separa en algun id
-    for otro in set(CANDIDATOS) - {candidato}:
+    for otro in set(CANDIDATOS) - {candidato, IGUALES.get(candidato)}:
         pares = zip(taps, par.senales[otro])
         assert max(arnes.diferencia(t, e)[1] for t, e in pares) > 1e-2, otro
 
@@ -252,3 +257,46 @@ def test_el_candidato_sale_del_config_del_borrador():
         assert arnes.armar_fork()[0].model.tap_hc == "stream3"
         with pytest.raises(ValueError, match="stream3"):
             arnes.armar_fork(hc_count=2)
+
+
+@pytest.mark.parametrize("capa", (1, 5))
+def test_attn_in_next_con_la_hc_int8_se_relee_en_bf16(par, capa):
+    """Con la lectura de la HC int8 (aca una falsa que corre la bf16 y corre la entrada)
+    en la capa del tap, ``entrada`` es lo servido y ``attn_in_next`` sigue siendo la
+    entrada en bf16 del oraculo, releida del residuo que leyo la capa (en la 1, con la
+    PLE sumada). El estado final es el de la lectura servida: el tap no lo toca."""
+    from vllm.idiotsavant import hc_int8_q4
+
+    hc = par.fork.model.layers[capa].attn_hyper_connection
+
+    def falsa(hc_, h, y, iny):
+        hc_.hc_int8 = False
+        try:
+            ho, ent, z = hc_.mix(h) if y is None else hc_.combine_and_mix(h, y, iny)
+        finally:
+            hc_.hc_int8 = True
+        return ho, ent * 1.01 + 0.01, z
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(hc_int8_q4, "lectura", falsa)
+        mp.setattr(hc, "hc_int8", True)
+        servido = {c: correr(par, par.ids, (capa,), c) for c in CANDIDATOS[-4:]}
+    final, (tap,) = servido["attn_in_next"]
+    assert not torch.equal(final, par.todos["entrada"][0])
+    assert torch.equal(tap, par.todos["attn_in_next"][1][capa])
+    assert arnes.diferencia(tap, par.senales["attn_in_next"][capa])[1] < 1e-4
+    _, (entrada,) = servido["entrada"]
+    assert arnes.diferencia(entrada, tap)[1] > 5e-3
+    for c, (f, _) in servido.items():
+        assert torch.equal(f, final), c
+
+
+def test_lectura_bf16_es_la_entrada_de_mix(par):
+    """``GatedResidual.lectura_bf16`` sobre el residuo da lo mismo que ``mix``, bit a
+    bit, tambien en el mezclador final (sin inject)."""
+    h = torch.randn(5, arnes.HC * par.fork.model.config.hidden_size,
+                    generator=torch.Generator().manual_seed(4))
+    h = h.to(par.final.dtype)
+    for hc in (par.fork.model.layers[3].attn_hyper_connection,
+               par.fork.model.hyper_connection_mixer):
+        assert torch.equal(hc.lectura_bf16(h), hc.mix(h)[1])

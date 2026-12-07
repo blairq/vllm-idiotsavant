@@ -979,6 +979,26 @@ def revisar_tap_hc(log: pathlib.Path, panel: Panel, tap: str,
                  f"{'en' if ruta else 'NO en'} el registro")
     if not ok:
         raise SystemExit(f"tap_hc={tap} no llego entero al modelo: ver {log}")
+    if tap == "attn_in_next":
+        revisar_attn_in_next(texto, panel, os.environ.get("VLLM_Q4_HC_INT8") == "1",
+                             tp, log)
+
+
+def revisar_attn_in_next(texto: str, panel: Panel, hc_int8: bool, tp: int,
+                         log: pathlib.Path) -> None:
+    """Fila ``toma attn``: por rango, de donde sale la toma ``attn_in_next`` (linea
+    ``[PN179] attn_in_next:`` de model.py). Con la HC int8 se relee en bf16 en todas
+    las lecturas; sin ella es la servida."""
+    vistos = {r: (int(n), int(de)) for r, n, de in re.findall(
+        r"Worker_TP(\d+).*\[PN179\] attn_in_next: HC int8 en (\d+) de (\d+)", texto)}
+    ok = sorted(vistos) == [str(r) for r in range(tp)] and all(
+        (n == de > 0) if hc_int8 else n == 0 for n, de in vistos.values())
+    como = "releida en bf16" if hc_int8 else "la servida (bf16)"
+    panel.anotar(f"toma attn    {'ok ' if ok else 'MAL'} attn_in_next "
+                 f"{'con' if hc_int8 else 'sin'} HC int8, se espera {como}: HC int8 "
+                 f"por rango {vistos or '-'}")
+    if not ok:
+        raise SystemExit(f"la toma attn_in_next no sale como se espera: ver {log}")
 
 
 def revisar_router_sk(log: pathlib.Path, panel: Panel, datos: pathlib.Path,

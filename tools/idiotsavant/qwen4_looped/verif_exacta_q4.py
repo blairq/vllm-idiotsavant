@@ -265,6 +265,7 @@ def main() -> None:
     if a.modo != "dflash":
         raise SystemExit("verif_exacta_q4: el modo es dflash")
     datos = candado_gpu.datos()
+    llaves_q4.aplicar_candidata(a, datos)
     config = llaves_q4.configuracion(a)
     trabajo = datos / "t" / "verif"
     trabajo.mkdir(parents=True, exist_ok=True)
@@ -277,6 +278,13 @@ def main() -> None:
     llaves_q4.revisar_vllm(panel)
     candado_gpu.tomar_en_panel(panel, f"verif_exacta_q4 {config}")
     llaves_q4.prender(a, ya_arriba=False, datos=datos)
+    import pruebas_q4
+
+    borrador = None
+    if a.tap_hc:  # como en pruebas_q4.py: el borrador con dflash_config.tap_hc
+        borrador = pruebas_q4.borrador_con_tap(datos, a.tap_hc)
+        os.environ["BORRADOR"] = str(borrador)
+        panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc})")
     panel.etapa("cargando el tokenizer", None)
     from transformers import AutoTokenizer
 
@@ -302,9 +310,9 @@ def main() -> None:
         panel.anotar("arranque A de 2: dflash con el volcado de la verificacion")
         os.environ["VLLM_Q4_VERIF_VOLCAR"] = str(carpeta)
         proc = levantar("dflash", registro, s, a.carga)
-        import pruebas_q4
-
         llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos)
+        if borrador is not None:
+            pruebas_q4.revisar_tap_hc(registro, panel, a.tap_hc, borrador)
         panel.etapa("generando con volcado", 600)
         capturas = generar_con_volcado(s, panel, ventanas, carpeta, a.tokens, 300)
         panel.etapa("bajando vLLM", 60)

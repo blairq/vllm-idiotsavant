@@ -481,6 +481,8 @@ def test_el_evaluador_encuentra_el_tap(tmp_path, capsys):
     assert lineas[1].startswith(f"bueno: AL {K + 1:.3f} en 18 pasos")
     assert lineas[1].endswith("-> PASA (umbral 3)")
     assert lineas[2].startswith("malo:") and lineas[2].endswith("-> NO PASA (umbral 3)")
+    # la ultima linea ordena los candidatos por AL: el bueno primero
+    assert lineas[3].startswith(f"orden: bueno {K + 1:.4f}, malo ")
     resumen = (salida / "resumen.tsv").read_text().splitlines()
     assert resumen[0].split("\t")[:4] == [
         "candidato",

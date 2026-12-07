@@ -34,8 +34,10 @@ def rotacion(config: Any) -> dict:
 # [PN179] Que tensor del target lee el borrador en cada capa de tap cuando el target
 # tiene hiperconexion (Qwen4, 4 streams): los candidatos de PLAN 5.1 de qwen4_looped.
 # Cual es el bueno lo decide el gate G4; hasta entonces vale el primero.
+# ``attn_in_next`` es ``entrada`` siempre en bf16: con la HC int8 se relee en bf16 (la
+# toma de SGLang, rama qiaolin/qwen4-split-auxcap; ver model.py ``_tap_hc``).
 TAPS_HC = ("media", "stream0", "stream1", "stream2", "stream3")
-TAPS_HC += ("entrada", "bloque", "mezclador")
+TAPS_HC += ("entrada", "bloque", "mezclador", "attn_in_next")
 
 
 def tap_hc(config: Any) -> str:

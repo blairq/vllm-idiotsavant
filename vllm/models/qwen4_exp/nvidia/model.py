@@ -376,10 +376,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
-        if tap is not None:  # [PN179: el residuo que llega y lo que lee esta capa]
+        if tap is not None:  # [PN179: el residuo que llega, lo que lee y lo leido]
             if not tap:
                 tap.append(hidden_states)
-            tap.append(block_input)
+            tap += (block_input, hidden_states)
 
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
@@ -558,12 +558,27 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def describir_attn_in_next(self) -> str:
+        """[PN179] La linea del registro que lee pruebas_q4.py (fila ``llave tap``)."""
+        lecturas = [
+            layer.attn_hyper_connection
+            for layer in self.layers[self.start_layer : self.end_layer]
+        ]
+        int8 = sum(hc.hc_int8 for hc in lecturas)
+        como = "releida en bf16" if int8 else "la servida (bf16)"
+        return (
+            f"[PN179] attn_in_next: HC int8 en {int8} de {len(lecturas)} lecturas de "
+            f"atencion; la toma es {como}"
+        )
+
     def _tap_hc(  # [PN179: taps del borrador]
         self,
         residuo: torch.Tensor,
         entrada: torch.Tensor,
         bloque: torch.Tensor | None,
         mezcla: torch.Tensor | None = None,
+        leido: torch.Tensor | None = None,
+        lectura: GatedResidual | None = None,
     ) -> torch.Tensor:
         """El tap de un id: de las senales de esa frontera, la que pide ``tap_hc``.
 
@@ -574,8 +589,18 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
                 de la capa ``id``; despues de la ultima capa, el mezclador final).
             bloque: salida del bloque MoE de la capa ``id - 1``; ``None`` en el id 0.
             mezcla: el mezclador final sobre ``residuo``, si ya esta calculado.
+            leido: el residuo que leyo ``lectura`` (con la PLE de la capa sumada).
+            lectura: la HC que dio ``entrada``.
         """
         hidden_size = self.config.hidden_size
+        if self.tap_hc == "attn_in_next":
+            # La de SGLang (qwen4_exp.py _prepare_attn_stage, ids + 1): ``entrada``
+            # en bf16. Con la HC int8 se relee en bf16 en toda T, asi el prefill y la
+            # verificacion salen de la misma cuenta.
+            if lectura is not None and lectura.hc_int8:
+                assert leido is not None
+                return lectura.lectura_bf16(leido)
+            return entrada
         if self.tap_hc == "media":
             streams = residuo.float().unflatten(-1, (-1, hidden_size))
             return streams.mean(-2).to(residuo.dtype)
@@ -640,7 +665,16 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
                 tap=tap,  # [PN179]
             )
             if tap is not None:  # [PN179]
-                aux_hidden_states.append(self._tap_hc(tap[0], tap[1], bloque))
+                aux_hidden_states.append(
+                    self._tap_hc(
+                        tap[0],
+                        tap[1],
+                        bloque,
+                        None,
+                        tap[2],
+                        layer.attn_hyper_connection,
+                    )
+                )
             bloque = block_output  # [PN179]
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
@@ -693,7 +727,12 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
         if len(self.layers) in self.aux_hidden_state_layers:
             aux_hidden_states.append(
                 self._tap_hc(
-                    multi_hidden, sample_hidden_states, bloque, sample_hidden_states
+                    multi_hidden,
+                    sample_hidden_states,
+                    bloque,
+                    sample_hidden_states,
+                    multi_hidden,
+                    final_mixer,
                 )
             )
         if aux_hidden_states:
@@ -882,6 +921,9 @@ class Qwen4ExpForCausalLM(
         from vllm.logger import init_logger
 
         init_logger(__name__).info(lm_head_q4.describir_marlin_s16(marlin_s16))
+        # [PN179] con la toma attn_in_next, de donde sale (fila "llave tap").
+        if self.model.tap_hc == "attn_in_next":
+            init_logger(__name__).info(self.model.describir_attn_in_next())
 
     @staticmethod
     def get_model_state_cls():
