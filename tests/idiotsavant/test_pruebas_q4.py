@@ -88,6 +88,58 @@ def test_medido_base_y_mtp():
     assert "tok/paso 2.50 (acep 0.90,0.60)  ms/paso 12.50" in pq.texto_paso(r)
 
 
+class ServidorDeBateria:
+    """Anota cada pedido (nombre, ids, max_tokens) y devuelve un pedido terminado."""
+
+    def __init__(self):
+        self.panel = SimpleNamespace(etapa=lambda *a: None, prueba="", filas=[])
+        self.panel.anotar = self.panel.filas.append
+        self.pedidos = []
+
+    def metricas(self):
+        return {}
+
+    def generar(self, nombre, ids, max_tokens, limite):
+        self.pedidos.append((nombre, list(ids), max_tokens))
+        return {"texto": "", "ids": [5] * max_tokens, "prompt": len(ids),
+                "generados": max_tokens, "cortado": False, "pp": 3000.0, "tg": 150.0}
+
+    def no_argmax(self, prompt, gen, limite):
+        return 0
+
+
+class TokenizerFalso:
+    def apply_chat_template(self, mensajes, **kw):
+        return [ord(c) for c in mensajes[0]["content"]]
+
+
+def test_bateria_calienta_cada_pedido_de_velocidad_con_el_mismo_prompt():
+    """El pp de 1,5k medido en frio salia ~3.000 o ~5.500 segun la corrida: antes de
+    cada pedido medido va uno sin medir con los mismos ids (el servidor no usa cache
+    de prefijos), su tiempo queda en la fila del panel (dentro de los 140 caracteres
+    que muestra) y en la columna nueva calentamiento_1k5."""
+    s, fila = ServidorDeBateria(), {}
+    pq.bateria(s, TokenizerFalso(), SimpleNamespace(segundos=60, max_tokens=8), fila)
+    velocidad = [p for p in s.pedidos if p[0].startswith("velocidad")]
+    assert [p[0] for p in velocidad] == [
+        "velocidad prosa: calentamiento", "velocidad prosa",
+        "velocidad codigo: calentamiento", "velocidad codigo"]
+    for cal, med in zip(velocidad[::2], velocidad[1::2]):
+        assert cal[1] == med[1] and cal[2] == 1 and med[2] == 8
+    assert fila["pp_prosa"] == 3000 and fila["pp_codigo"] == 3000
+    assert len(fila["calentamiento_1k5"].split("/")) == 2
+    filas = [f for f in s.panel.filas if f.startswith("velocidad")]
+    assert len(filas) == 2
+    assert all("(calentamiento " in f[:140] for f in filas)
+
+
+def test_el_servidor_va_sin_cache_de_prefijos():
+    """El calentamiento de la bateria repite el prompt medido: con cache de prefijos el
+    pp medido no haria el prefill."""
+    sh = pathlib.Path(pq.__file__).with_name("servir_q4.sh").read_text()
+    assert "--no-enable-prefix-caching" in sh
+
+
 def test_ultimo_error(tmp_path):
     log = tmp_path / "s.log"
     log.write_text(

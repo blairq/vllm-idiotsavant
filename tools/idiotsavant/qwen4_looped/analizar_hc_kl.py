@@ -50,7 +50,7 @@ def cargar(ruta, n=None):
     d = {k: z[k] for k in ("top_ids", "lp_real", "top_lp") if k in z.files}
     d["kl"] = z["kl"] if "kl" in z.files else None
     if n:
-        d = {k: v[:n] for k, v in d.items()}
+        d = {k: None if v is None else v[:n] for k, v in d.items()}
     return d
 
 

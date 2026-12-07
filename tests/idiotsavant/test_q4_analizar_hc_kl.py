@@ -202,3 +202,17 @@ def test_detalle_de_una_ventana(datos, monkeypatch, capsys):
     assert sum(float(t) for t in tramos) == pytest.approx(2.0 / (L - 1), abs=1e-3)
     i = next(i for i, x in enumerate(lineas) if x.startswith("pos\textra"))
     assert lineas[i + 1].split("\t")[:2] == ["33", "+2.000"]
+
+
+def test_ventanas_con_una_referencia_sin_kl(datos, monkeypatch, capsys):
+    """--ventanas N con una referencia que no guardo la KL exacta (ref_base_27b.npz,
+    ref_base_charla.npz): antes cortaba con TypeError al recortar ``kl`` = None."""
+    monkeypatch.setattr(sys, "argv", [
+        "analizar_hc_kl.py", "--ref", str(datos / "ref.npz"), "--tokens",
+        str(datos / "eval.npy"), "--mascara", str(datos / "eval_resp.npy"),
+        "--ventanas", "2", "--servido", str(datos / "igual.npz"),
+        "--recortada", "ref:servido"])
+    an.main()
+    filas = {c[0]: c for c in (x.split("\t") for x in
+                               capsys.readouterr().out.splitlines()) if len(c) == 6}
+    assert filas["eval_resp"][3] == "2"

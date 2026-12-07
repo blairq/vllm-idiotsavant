@@ -6,7 +6,11 @@ Un pedido por vez:
    compila).
 2. Velocidad: un documento de diseno de un RPG (~1.500 tokens de prompt) con dos
    pedidos, prosa y codigo, cortados en ``--max-tokens``. pp = tokens del prompt /
-   tiempo al primer token; tg = (tokens - 1) / (ultimo - primero), del stream.
+   tiempo al primer token; tg = (tokens - 1) / (ultimo - primero), del stream. Antes
+   de cada uno, el mismo prompt con ``max_tokens`` 1 sin medir (calentamiento; el
+   servidor va sin cache de prefijos): medido en frio el pp salia ~3.000 o ~5.500
+   segun la corrida. Su tiempo va en la fila y en ``calentamiento_1k5`` (prosa/codigo,
+   s; vacia en las filas de antes del 07-12, que se midieron en frio).
 3. Consistencia: relee con prefill la prosa generada y cuenta los tokens que no son el
    argmax del modelo por mas de 0,5 nats. Sin especular da ~2 cada 100; un camino de
    decode o de verificacion roto da varias veces mas.
@@ -453,8 +457,20 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
                  f"-> {plano(resp)[:60]!r}")
     fila["coherencia"] = f"{bien}/{len(COHERENCIA)}"
 
+    calentados: dict[str, float] = {}
     for tipo, pedido in PEDIDOS.items():
         ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + pedido)
+        # Calentamiento sin medir con el mismo prompt (mismo largo exacto; el servidor
+        # va con --no-enable-prefix-caching, asi que el medido hace el prefill entero).
+        # Sin el, el pp de 1,5k medido en frio salia ~3.000 o ~5.500 segun la corrida.
+        t0 = time.perf_counter()
+        r0 = s.generar(f"velocidad {tipo}: calentamiento", ids, 1, limite)
+        t_cal = time.perf_counter() - t0
+        if r0["pp"] is None:
+            p.anotar(f"velocidad    {tipo}: MAL el calentamiento no termino en "
+                     f"{t_cal:.0f} s")
+            continue
+        calentados[tipo] = t_cal
         r = medido(s, f"velocidad {tipo}", ids, a.max_tokens, limite)
         if r["pp"] is None:
             p.anotar(f"velocidad    {tipo}: sin tiempo")
@@ -464,7 +480,9 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
         fila[f"tpp_{tipo}"] = round(r["tpp"], 2)
         fila[f"ms_paso_{tipo}"] = round(r["ms_paso"], 2) if r["ms_paso"] else ""
         fila[f"hash_{tipo}"] = huella(r["ids"])
-        p.anotar(f"velocidad    {tipo:6s} prompt {r['prompt']}  pp {r['pp']:6.0f} tok/s"
+        # El panel corta la fila a 140 caracteres: el calentamiento va adelante.
+        p.anotar(f"velocidad    {tipo:6s} prompt {r['prompt']} (calentamiento "
+                 f"{t_cal:.2f} s)  pp {r['pp']:6.0f} tok/s"
                  f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}"
                  f"  tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  "
                  f"hash {fila[f'hash_{tipo}']}")
@@ -473,6 +491,10 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
             malos = fila["no_argmax_300"] = s.no_argmax(ids, gen, limite + 10)
             p.anotar(f"consistencia {malos} de {len(gen)} tokens no son el argmax "
                      "por > 0,5 nats")
+    # Columna nueva al final de pruebas.tsv: vacia en las filas de antes, que median
+    # el pp de 1,5k en frio.
+    fila["calentamiento_1k5"] = "/".join(
+        f"{calentados[t]:.2f}" if t in calentados else "-" for t in PEDIDOS)
 
     despues = s.metricas()
     if despues.get("vllm:spec_decode_num_drafts"):
@@ -510,11 +532,12 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
     fila["tg_10k"] = round(r["tg"], 1) if r["tg"] else ""
     fila["tpp_10k"] = round(r["tpp"], 2)
     fila["ms_paso_10k"] = round(r["ms_paso"], 2) if r["ms_paso"] else ""
+    # El panel corta la fila a 140 caracteres: el calentamiento va adelante.
     p.anotar(f"velocidad 10k {'ok ' if ok else 'MAL'} prompt {r['prompt']} "
-             f"(min {MINIMO_LARGO})  pp {r['pp']:6.0f} tok/s  gen {r['generados']} "
+             f"(min {MINIMO_LARGO}) calentamiento {t_cal:.2f} s  "
+             f"pp {r['pp']:6.0f} tok/s  gen {r['generados']} "
              f"de {TOKENS_LARGO}{' (cortado)' if r['cortado'] else ''}  "
-             f"tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  (antes, calentamiento de "
-             f"{len(calentar)} tokens sin medir: {t_cal:.1f} s)")
+             f"tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}")
     p.prueba = "terminada"
 
 
@@ -1359,7 +1382,8 @@ def main() -> None:
                 "tg_codigo", "no_argmax_300", "tokens_por_paso", "aceptacion_pos",
                 "pp_10k", "tg_10k", "tpp_prosa", "ms_paso_prosa", "tpp_codigo",
                 "ms_paso_codigo", "tpp_10k", "ms_paso_10k", "hash_prosa",
-                "hash_codigo", "kv_tokens", "bloque_atencion", "commit", "sucio"]
+                "hash_codigo", "kv_tokens", "bloque_atencion", "commit", "sucio",
+                "calentamiento_1k5"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 

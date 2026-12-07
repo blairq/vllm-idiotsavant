@@ -320,11 +320,21 @@ primero un pedido de calentamiento del mismo largo que no se mide (el primer ped
 largo después de arrancar sale lento y errático; la fila dice cuánto tardó) y después
 el medido: pp sobre el prompt entero y tg de 256 tokens con ese contexto (fila
 `velocidad 10k`: tokens de prompt y generados con ok/MAL). Va al final para no tocar
-las métricas de especulación ni las filas de siempre. El pp de ~1.500 tokens queda
-por historia pero no sirve para comparar (salió entre 1.693 y 4.771 el 06-12); el
-prefill se compara con `pp_10k`. Cada corrida suma una fila a `datos/t/pruebas.tsv`
-(columnas `pp_10k` y `tg_10k` al final desde el 06-12; las filas anteriores no las
-tienen); los números que van a PRUEBAS_GPU salen de ahí.
+las métricas de especulación ni las filas de siempre. Cada corrida suma una fila a
+`datos/t/pruebas.tsv` (columnas `pp_10k` y `tg_10k` al final desde el 06-12; las filas
+anteriores no las tienen); los números que van a PRUEBAS_GPU salen de ahí.
+
+**El pp de ~1.500 tokens** (prosa y código) también va calentado desde el 07-12: antes
+de cada pedido medido, el mismo prompt con `max_tokens` 1 sin medir (el servidor va con
+`--no-enable-prefix-caching`, así que el medido hace el prefill entero; lo cuida
+`test_el_servidor_va_sin_cache_de_prefijos`). La fila de velocidad dice cuánto tardó
+(`(calentamiento X s)`, antes del pp: el panel corta a 140 caracteres) y la columna
+`calentamiento_1k5` (al final, prosa/código en segundos) lo guarda. **Las filas
+anteriores (columna vacía) se midieron en frío y su `pp_prosa`/`pp_codigo` no sirven
+para comparar**: con la misma configuración salió ~2.800–3.400 en unas corridas y
+~4.300–6.000 en otras (06-12 21:00 contra 21:45; 07-12 12:29 contra 12:35), mientras
+`pp_10k` no se movió. Prueba CPU: `test_bateria_calienta_cada_pedido_de_velocidad_con_el_mismo_prompt`
+en `tests/idiotsavant/test_pruebas_q4.py`.
 
 **Por pedido medido** (prosa, código y 10k) se lee `/metrics` antes y después de ese
 pedido solo: la fila dice sus tokens por paso (1 sin especular), su aceptación por

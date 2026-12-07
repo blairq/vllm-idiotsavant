@@ -209,6 +209,33 @@ mitad sale del pico de la pasada de perfilado, sin aislar) y 1.407.599 tokens co
 y 10k 8624 / 168,6: el lm_head bf16 cuesta ~0,5 ms por paso de decode (−8 %) y nada
 medible en prefill.
 
+**`marlin_s16` (PN130) compilado** (no lo estaba en este árbol: `build/` no va a git y
+todos los registros del 06-12 y 07-12 decían `falta=3`; se arma con el comando de
+`COMO_PROBAR.md` en ~32 s). Con la extensión todos los GEMM densos W4A8 (`apply_gptq_marlin_linear`
+con entrada int8 y el down rotado de `rot_down`) van por su kernel, en cualquier
+tamaño de tanda; el MoE fundido no la usa. Mismos interruptores y `--lm-head-bf16`:
+decode igual (prosa 156,3 / 6,40 ms, código 156,0 / 6,41, 10k 154,2 / 6,48), 10k
+prefill 8541 (igual). Calidad, pareada por ventana contra la corrida sin la extensión
+(con − sin, KL recortada; ventanas en que da menos):
+
+| texto | respuesta | solo texto | todas las posiciones |
+| --- | --- | --- | --- |
+| calib.eval | −0,0001 ± 0,0008, 9/16 | −0,0007 ± 0,0024, 10/16 | +0,0045 ± 0,0044 |
+| eval_27b | +0,0016 ± 0,0023, 6/16 | +0,0009 ± 0,0043, 5/16 | −0,0060 ± 0,0034 |
+| eval_charla | +0,0000 ± 0,0005, 5/16 | (igual) | +0,0001 ± 0,0022 |
+
+Todo dentro de un error estándar: la extensión no cambia la calidad de forma medible.
+Compilada, se carga sola (no hay interruptor; la fila `marlin_s16` del panel lo dice)
+y con ella `positivizar` no toca los pesos al cargar.
+
+**El pp de ~1.500 tokens de todas las filas de `pruebas.tsv` hasta el 07-12 no sirve
+para comparar**: se medía en frío, sin calentamiento, y con la misma configuración dio
+~2.800–3.400 en unas corridas y ~4.300–6.000 en otras (06-12 21:00 2757 contra 21:45
+5111, sin `--a8` ni `marlin_s16`; 07-12 12:29 2816 contra 12:35 5727) mientras `pp_10k`
+(calentado) no se movió. El ×2 de la corrida con `marlin_s16` no es de la extensión.
+Desde ahora la batería calienta cada pedido de 1,5k con el mismo prompt (columna
+`calentamiento_1k5`).
+
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.
 
