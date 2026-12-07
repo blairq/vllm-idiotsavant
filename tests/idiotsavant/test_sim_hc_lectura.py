@@ -161,3 +161,54 @@ def test_ruido_en_la_capa_pedida(modelo):
     rel = ((a1 - a0).norm(dim=-1) / a0.norm(dim=-1)).mean()
     assert float(rel) == pytest.approx(1e-3, rel=1e-3)
     assert torch.equal(a1, a1b) and torch.equal(m0, m1)
+
+
+def test_ruido_por_lectura_desde_archivo(modelo, tmp_path):
+    """--hc-ruido archivo:TSV pone en cada lectura la REL de su fila (columna
+    err_entrada, como el _hc.tsv de otra corrida), con un ruido distinto por
+    lectura; el registro mide la entrada con el ruido. "todas:REL" usa las mismas
+    semillas, "CAPA:REL" conserva la semilla 0, y una lectura sin fila es error."""
+    import simular_w4a8 as sim
+    from referencia import Paso
+
+    tsv = tmp_path / "rel.tsv"
+    tsv.write_text("lectura\terr_entrada\n"
+                   f"c{CAPA:02d}_attn\t2e-3\nc{CAPA:02d}_mlp\t3e-3\n")
+    assert sim.ruido_de_lectura(f"{CAPA}:1e-3", sim.ruidos_hc(f"{CAPA}:1e-3"),
+                                f"c{CAPA:02d}_attn") == (1e-3, 0)
+    assert (sim.ruido_de_lectura("todas:1e-3", {"*": 1e-3}, f"c{CAPA:02d}_mlp")[1]
+            == sim.ruido_de_lectura(f"archivo:{tsv}", sim.ruidos_hc(f"archivo:{tsv}"),
+                                    f"c{CAPA:02d}_mlp")[1])
+    pref = modelo.P.pref
+    salidas, regs = {}, {}
+    for ruido in ("", f"archivo:{tsv}"):
+        s = sim.Simulador(sim.Receta(pesos="fp", rotar=(), hc_lectura="bf16",
+                                     hc_ruido=ruido), modelo.cfg)
+        caja = _modulos(modelo, [
+            ("attn_hyper_connection", f"{pref}layers.{CAPA}.attn_hyper_connection.",
+             True),
+            ("mlp_hyper_connection", f"{pref}layers.{CAPA}.mlp_hyper_connection.",
+             True),
+        ])
+        s.al_cargar(Paso(f"c{CAPA:02d}p0", "capa", CAPA, 0), caja)
+        h = _residuo(f"c{CAPA - 1:02d}p0")[None]
+        with torch.no_grad():
+            salidas[ruido] = (caja.attn_hyper_connection(h)[0],
+                              caja.mlp_hyper_connection(h)[0])
+        regs[ruido] = s.hc_registro
+        if ruido:
+            fin = _modulos(modelo, [
+                ("hyper_connection_mixer", f"{pref}hyper_connection_mixer.", False)])
+            with pytest.raises(KeyError, match="final"):
+                s.al_cargar(Paso("final", "final", 40), fin)
+    (a0, m0), (a1, m1) = salidas[""], salidas[f"archivo:{tsv}"]
+    da, dm = a1 - a0, m1 - m0
+    for d, x0, rel in ((da, a0, 2e-3), (dm, m0, 3e-3)):
+        assert float((d.norm(dim=-1) / x0.norm(dim=-1)).mean()) == pytest.approx(
+            rel, rel=1e-3)
+    coseno = (da / da.norm(dim=-1, keepdim=True) * dm
+              / dm.norm(dim=-1, keepdim=True)).sum(-1).abs().mean()
+    assert float(coseno) < 0.05
+    r = regs[f"archivo:{tsv}"][f"c{CAPA:02d}_attn"]
+    err, total = (r["err2"] / r["ref2"]) ** 0.5, (r["err2_total"] / r["ref2"]) ** 0.5
+    assert total == pytest.approx((err**2 + 2e-3**2) ** 0.5, rel=0.05)

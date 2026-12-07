@@ -59,6 +59,7 @@ consultas. Cada paso anota el pico de memoria de la placa.
 """
 
 import copy
+import csv
 import dataclasses
 import gc
 import hashlib
@@ -68,6 +69,7 @@ import os
 import pathlib
 import shutil
 import sys
+import zlib
 
 import numpy as np
 import torch
@@ -185,8 +187,12 @@ class Receta:
     # "INI:FIN": la variante solo en las capas INI..FIN-1 (el mezclador final si
     # FIN llega a la ultima capa); "" = todas.
     hc_lectura_capas: str = ""
-    # "CAPA:REL": ruido fijo de norma relativa REL en la entrada que da la HC de
-    # atencion de esa capa (perturbacion sintetica); "" = sin ruido.
+    # Ruido fijo en la entrada que da la HC (perturbacion sintetica), de norma
+    # relativa REL por token: "CAPA:REL" en la HC de atencion de esa capa (semilla
+    # 0); "todas:REL" en las 81 lecturas; "archivo:RUTA" en cada lectura con la REL
+    # de la columna err_entrada (o rel) de esa fila de un TSV como el _hc.tsv de
+    # otra corrida. En las dos ultimas la semilla sale del nombre de la lectura.
+    # "" = sin ruido.
     hc_ruido: str = ""
 
     def __post_init__(self):
@@ -214,8 +220,10 @@ class Receta:
             if self.hc != "bf16":
                 raise ValueError("hc_lectura va con hc bf16 (cuantiza ella)")
         if self.hc_ruido:
-            capa, rel = self.hc_ruido.split(":")
-            if not self.hc_lectura or int(capa) < 0 or not float(rel) > 0:
+            if not self.hc_lectura:
+                raise ValueError("hc_ruido va con hc_lectura")
+            tabla = ruidos_hc(self.hc_ruido)
+            if not tabla or not all(v > 0 for v in tabla.values()):
                 raise ValueError(f"hc_ruido={self.hc_ruido!r}")
         if self.hc_lectura_capas:
             ini, fin = (int(v) for v in self.hc_lectura_capas.split(":"))
@@ -258,7 +266,37 @@ def clave_receta(r: Receta) -> dict:
     for k in ("hc_lectura", "hc_lectura_capas", "hc_ruido"):
         if not d[k]:
             del d[k]
+    if r.hc_ruido.startswith("archivo:"):
+        d["hc_ruido_tabla"] = sorted(ruidos_hc(r.hc_ruido).items())
     return d
+
+
+def ruidos_hc(texto: str) -> dict:
+    """La REL de ruido por lectura de --hc-ruido: {"c05_attn": 1e-2} para
+    "5:1e-2", {"*": REL} para "todas:REL", y la tabla del TSV para "archivo:RUTA"."""
+    modo, valor = texto.split(":", 1)
+    if modo == "todas":
+        return {"*": float(valor)}
+    if modo == "archivo":
+        filas = list(csv.DictReader(open(valor), delimiter="\t"))
+        col = "rel" if filas and "rel" in filas[0] else "err_entrada"
+        return {f["lectura"]: float(f[col]) for f in filas}
+    if int(modo) < 0:
+        raise ValueError(f"hc_ruido={texto!r}")
+    return {f"c{int(modo):02d}_attn": float(valor)}
+
+
+def ruido_de_lectura(texto: str, tabla: dict, lectura: str) -> tuple[float, int]:
+    """(REL, semilla) del ruido de una lectura; "CAPA:REL" conserva la semilla 0 de
+    las corridas de antes, los otros modos la sacan del nombre de la lectura."""
+    if texto.split(":", 1)[0] not in ("todas", "archivo"):
+        return tabla.get(lectura, 0.0), 0
+    semilla = zlib.crc32(lectura.encode())
+    if "*" in tabla:
+        return tabla["*"], semilla
+    if lectura not in tabla:
+        raise KeyError(f"--hc-ruido {texto}: falta la lectura {lectura}")
+    return tabla[lectura], semilla
 
 
 def huella(d) -> str:
@@ -846,6 +884,7 @@ class Simulador(referencia.Observador):
         self.tabla: dict[str, dict] = {}
         self._cache = (None, None)
         self.hc_registro: dict[str, dict] = {}
+        self._ruidos: dict | None = None
 
     def _datos(self, i: int):
         if self._cache[0] != i:
@@ -909,12 +948,13 @@ class Simulador(referencia.Observador):
             hc = getattr(modulo, n)
             clave = pref if pref == "final" else f"{pref}_{n.split('_')[0]}"
             reg = self.hc_registro.setdefault(clave, {})
-            ruido = 0.0
-            if self.r.hc_ruido and n == "attn_hyper_connection":
-                capa, rel = self.r.hc_ruido.split(":")
-                ruido = float(rel) if int(capa) == paso.capa else 0.0
+            ruido, semilla = 0.0, 0
+            if self.r.hc_ruido:
+                if self._ruidos is None:
+                    self._ruidos = ruidos_hc(self.r.hc_ruido)
+                ruido, semilla = ruido_de_lectura(self.r.hc_ruido, self._ruidos, clave)
             hc.forward = estudio_hc_int8.forward_variante(
-                hc, self.r.hc_lectura, reg, ruido
+                hc, self.r.hc_lectura, reg, ruido, semilla
             )
 
     def _indexer(self, modulo, fila) -> None:
@@ -1023,6 +1063,8 @@ def informar_hc(sim, receta, a, panel) -> None:
             "lectura": k, "variante": d["variante"], "llamadas": d["llamadas"],
             "filas": d["filas"], "err_entrada": math.sqrt(d["err2"] / d["ref2"]),
             "g_max": d.get("g_max", float("nan")),
+            "ruido": d.get("ruido", 0.0),
+            "err_con_ruido": math.sqrt(d.get("err2_total", d["err2"]) / d["ref2"]),
         })
     if a.tabla:
         ruta = str(pathlib.Path(a.tabla).with_suffix("")) + "_hc.tsv"
@@ -1035,6 +1077,10 @@ def informar_hc(sim, receta, a, panel) -> None:
              f"{len(filas)} lecturas, "
              f"{llamadas} llamadas, entrada contra fp32 mediana "
              f"{np.median(errs):.2e} max {errs.max():.2e}")
+    if receta.hc_ruido:
+        con = np.array([f["err_con_ruido"] for f in filas if f["ruido"]])
+        texto += (f"; con ruido en {con.size}: mediana {np.median(con):.2e} "
+                  f"max {con.max():.2e}" if con.size else "; ruido en ninguna")
     print(texto, flush=True)
     if panel is not None:
         panel.anotar(f"{'ok' if filas else 'MAL'} {texto}")
@@ -1463,7 +1509,11 @@ def agregar_receta(ap) -> None:
         "(bf16, w8fh, w8a8h16, w8a8h, ...); vacio: la de transformers",
     )
     ap.add_argument("--hc-ruido", default="",
-                    help="CAPA:REL: ruido fijo en la entrada de la HC de atencion")
+                    help="ruido fijo en la entrada de la HC, norma relativa por "
+                         "token: CAPA:REL (HC de atencion de esa capa), todas:REL "
+                         "(las 81 lecturas) o archivo:TSV (REL por lectura, "
+                         "columna err_entrada o rel, p. ej. el _hc.tsv de otra "
+                         "corrida)")
     ap.add_argument("--hc-lectura-capas", default="",
                     help="INI:FIN: --hc-lectura solo en esas capas (y el final)")
 

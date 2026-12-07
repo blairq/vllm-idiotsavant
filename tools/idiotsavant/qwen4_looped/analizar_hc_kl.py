@@ -109,6 +109,7 @@ def extra(base, brazo, ids, corte=0.025):
         "gana": int((~ok_b & ok_x).sum()),
         "pierde": int((ok_b & ~ok_x).sum()),
         "acuerdo": float((brazo["top_ids"][..., 0] == base["top_ids"][..., 0]).mean()),
+        "por_ventana": dk.mean(axis=1),
     }
 
 
@@ -165,6 +166,8 @@ def main() -> None:
         print(f"{par}\tKL extra que cae en el 2,5 % de mas KL: {e['kl_en_top']:.3f}; "
               f"top-1 vs token real: gana {e['gana']}, pierde {e['pierde']}; "
               f"acuerdo top-1 base/brazo {e['acuerdo']:.4f}")
+        print(f"{par}\tKL extra por ventana: "
+              + " ".join(f"{v:+.4f}" for v in e["por_ventana"]))
 
 
 if __name__ == "__main__":
