@@ -105,7 +105,7 @@ def test_receta_de_la_candidata_de_hoy():
 
 
 def test_receta_con_hc_a8_e_int8_no_avisa():
-    filas = _receta(_registro(hc="SK-80 (entrada int8, w8a8h16)"), ple="int4g32m")
+    filas = _receta(_registro(hc="SK-81 (entrada int8, w8a8h16)"), ple="int4g32m")
     assert [m for m, _ in filas] == ["ok "] * 6
 
 

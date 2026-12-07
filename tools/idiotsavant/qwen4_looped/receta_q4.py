@@ -9,7 +9,7 @@ servido y el entorno con que se levanto:
 * lm_head: los dos rangos con la clase del Qwen4 (``ParallelLMHeadQ4Bf16``), peso bf16
   y sin PN139 (``[Q4 lm_head]`` de vllm/idiotsavant/lm_head_q4.py). PN139 o int4: MAL.
 * HC: la receta de la lectura de 1 fila (``[HC int8] rango R: ... 1 fila por X``):
-  ``w8fh`` (pesos int8, entrada en fp16) salvo que diga SK-80 con ``w8a8h16``.
+  ``w8fh`` (pesos int8, entrada en fp16) salvo que diga SK-81 con ``w8a8h16``.
 * checkpoint: el que nombra la linea de argumentos de vLLM y su huella (config.json y
   las cabeceras de los safetensors) contra la anotada.
 * KV: las capas QSA ligaron la KV int8 (``[Q4 KV int8] ... KV int8 N B por token``).
@@ -38,8 +38,8 @@ TP = 2
 # existe, test_decisiones_q4.py falla hasta que se saque de aca: desde ahi
 # lo servido viejo es MAL (y se actualiza DECISIONES.md en el mismo commit).
 PENDIENTES = {
-    "hc": {"w8fh": ("2026-12-07", "SK-80 con --hc-a8 (claude/qwen4-hc-a8 25a5f418b5)",
-                    "vllm/idiotsavant/kernels/cuda/sk80_hc_lectura_a8.cu")},
+    "hc": {"w8fh": ("2026-12-07", "SK-81 con --hc-a8 (claude/qwen4-hc-a8)",
+                    "vllm/idiotsavant/kernels/cuda/sk81_hc_lectura_a8_filas.cu")},
     "ple": {"fp8": ("2026-12-07",
                     "la tabla convertida a int4g32m (convertir_ple_q4.py, comando en "
                     "COMO_PROBAR) y SK-51 int4 de wt/qsa-prefill",
