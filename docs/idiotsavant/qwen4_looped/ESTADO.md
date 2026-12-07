@@ -164,7 +164,27 @@ ptxas (sm_86, sin placa), registros / shared estática / bloques por SM: m1 112 
 derrame. Contrato FP (`ptx_sin_fp.py --estricto` ok): por fila 1 cvt + 3 mul en m1/m2
 (escala de SK-42bf) y por salida s64→f32, 1 mul y f32→bf16.
 
-**Cuánto gana, por la cuenta (sin medir).** Supuestos: SK-60 a 830 GB/s (lo que dio
+**Medido en la placa (2026-12-07, `test_sk60.py::test_tiempos_frio_tibio`, us por
+llamada en frío, 16 juegos de pesos): SK-60 no gana.** Pruebas: 49 pasaron (bit a bit
+contra la emulación con 1 a 16 filas, contra el exacto, grafo, AR att).
+
+| forma | T | SK-60 | SK-42bf + Marlin | Marlin solo |
+| --- | --- | --- | --- | --- |
+| o_proj/out_proj 2048×2048 | 1 / 2 / 4 / 8 | 10,18 / 15,32 / 11,10 / 13,58 | 10,73 / 10,52 / 10,69 / 10,53 | 7,00 (T=1) / 6,84 (T=8) |
+| QSA juntas 2048×5248 | 1 / 2 / 4 / 8 | 14,42 / 20,29 / 16,23 / 19,87 | 14,43 / 14,80 / 14,91 / 14,91 | 10,76 / 10,99 |
+| GDN juntas 2048×6272 | 1 / 2 / 4 / 8 | 15,95 / 21,74 / 18,73 / 21,57 | 16,20 / 16,33 / 16,55 / 16,36 | 12,15 / 12,18 |
+
+Marlin no depende de T (1 contra 8 filas: igual). SK-42bf cuesta ~3,7–4,2 us por
+lineal. El GEMV de SK-60 va a ~400 GB/s (Marlin ~530): pierde contra Marlin; la
+rotación dentro de cada bloque (m2) cuesta ~5–6 us de más por fila (mucho más que
+lo estimado). Causa del ancho de banda bajo sin diagnosticar. Contra el exacto:
+SK-60 a medio ulp de bf16 siempre; Marlin difiere en 0 a 7 elementos de hasta
+100.352, uno a 6 ulp por cancelación (exacto 0,00217, L1 2,4e5), dentro de su cota.
+Decisión propuesta: SK-60 apagado (`--gemv` queda como experimento) y la rotación +
+int8 en el productor (diseño abajo).
+
+**Cuánto gana, por la cuenta (anterior a la medida; quedó mal: el GEMV medido es
+mucho más lento que lo supuesto).** Supuestos: SK-60 a 830 GB/s (lo que dio
 Marlin en el lm_head) más ~1,5 us fijos (lanzamiento, cola, volcado) y el prólogo; el
 cómputo (16 mma y ~100 instrucciones enteras por unidad de 2 KB, con cualquier T)
 queda muy debajo de la memoria; Marlin con T filas igual que con
