@@ -79,3 +79,24 @@ def test_int8_rotada_baja_el_error_con_un_pico_y_fp8_global():
     err.agregar(x, {"a": x, "b": f8})
     r = err.resumen()
     assert r["a"]["rel_total"] == 0 and 0 < r["b"]["rel_total"] < 0.05
+
+
+def test_pq_estructura_y_compresion():
+    """k-means/PQ: con subvectores mas cortos (mas bits) baja el error y los codigos
+    salen de los centros; la estructura ve una fila de rango bajo; zstd y lzma
+    comprimen bytes repetidos."""
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(4096, 16, generator=g)
+    e = {}
+    for sub in (8, 4):
+        cb = est.ajustar_pq(x, sub, k=64, iters=5)
+        assert cb.shape == (16 // sub, 64, sub)
+        y = est.pq(x, cb)
+        assert all(torch.isin(y[:, p * sub], cb[p, :, 0]).all() for p in range(len(cb)))
+        e[sub] = float((y - x).norm() / x.norm())
+    assert e[4] < e[8] < 1
+    bajo = torch.randn(2048, 2, generator=g) @ torch.randn(2, 16, generator=g)
+    r = est.estructura(bajo + 1e-3 * torch.randn(2048, 16, generator=g))
+    assert r["centrada"]["dims_90_99_999"][1] <= 2
+    c = est.comprimir(bytes(10_000))
+    assert c["zstd19"] < 100 and c["lzma9"] < 200

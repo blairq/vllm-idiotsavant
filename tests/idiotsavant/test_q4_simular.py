@@ -480,7 +480,7 @@ def test_precision_mixta_y_lm_head(chico, tmp_path):
         if k not in {"hc_lectura", "hc_lectura_capas", "hc_ruido", "hc_correccion",
                      "pesos_bf16", "pesos_int8", "int8_grupo", "pesos_capas",
                      "lm_head", "lm_head_pesos", "rotar_capas", "a8_servido",
-                     "atencion_bf16"}
+                     "atencion_bf16", "ple"}
     }
 
 
@@ -1079,3 +1079,88 @@ def test_pico_ram_del_proceso():
     x = np.ones(1 << 27, np.uint8) * 3  # 128 MiB tocados
     assert int(x[-1]) == 3
     assert sim.pico_ram() >= max(antes, 0.1)
+
+
+def test_variantes_de_la_tabla_ple(chico, tmp_path, monkeypatch):
+    """--ple-variantes: cada variante de la tabla de n-gramas cambia desde la capa 1
+    (la 0 queda igual), el .npz de cada una es el de la simulacion entera con --ple
+    y su carpeta se borra; con `cero` la salida de la capa PLE es cero."""
+    import types
+
+    est = sim.estudio_ple
+    monkeypatch.setattr(est, "RUIDO_FP8", 0.035)
+    variantes = [v for v in est.VARIANTES_PLE if v != "fp8"]
+    tabla = chico.mod.tabla_ple(1)
+    filas = torch.from_numpy(tabla.filas(np.arange(min(4096, tabla.filas_total))))
+    codigos = tmp_path / "pq.pt"
+    torch.save({v: est.ajustar_pq(filas, min(s, tabla.dim), iters=3)
+                for v, s in est.PQ.items()}, codigos)
+    salida = tmp_path / "s" / "brazo.npz"
+    salida.parent.mkdir()
+    a = types.SimpleNamespace(salida=str(salida), trabajo=str(tmp_path / "t"),
+                              micro=MICRO, k=5, ref="", greedy=0,
+                              ple_variantes=variantes, ple_original=str(chico.mod.dir),
+                              ple_codigos=str(codigos))
+    receta = sim.Receta(**APAGADO)
+    clave = {"receta": sim.clave_receta(receta), "pesos": "None", "etiqueta": "T1"}
+    sim._ple_variantes(a, None, None, chico.mod, chico.ids, None, chico.pasos, {},
+                       "T1", receta, clave, None)
+    assert not any((tmp_path / "t").glob("sim_*"))
+    finales = {v: np.load(salida.parent / f"brazo+ple_{v}.npz") for v in variantes}
+    referencia_lp = chico.ref.final(k=5)["lp_real"]
+    for v, r in finales.items():
+        # La "original" del modelo chico es la misma tabla: bf16c15 no cambia nada.
+        igual = np.array_equal(r["lp_real"], referencia_lp)
+        assert igual == (v == "bf16c15"), v
+    for v in ("int8fh", "ruido2"):
+        r = finales[v]
+        c, s = simular(chico, tmp_path / v, sim.Receta(**APAGADO, ple=v))
+        assert s.ple_norma[1] == chico.ids.size
+        np.testing.assert_array_equal(estado(c, "c00p0"), estado(chico.ref, "c00p0"))
+        assert not np.array_equal(estado(c, "c01p0"), estado(chico.ref, "c01p0")), v
+        entero = c.final(k=5)
+        for k in ("top_ids", "top_lp", "lp_real"):
+            np.testing.assert_array_equal(r[k], entero[k], err_msg=v)
+
+    ple = base.modelo_chico().model.layers[1].ple
+    ple.ple_embedding.ngram_embedding = sim.PleVariante(
+        referencia.EmbeddingPerezosa(chico.mod.tabla_ple(1), torch.float32), "cero")
+    h = torch.randn(1, chico.ids.shape[1], ple.hc_count * ple.hidden_size)
+    out = ple(h, torch.from_numpy(chico.ids[:1].astype(np.int64)), None)
+    assert torch.count_nonzero(out) == 0
+
+
+def test_variantes_de_filas_ple():
+    """Las recuantizaciones de una fila: el error crece con menos bits, la de norma
+    restaurada deja la norma de la fila, int4 por grupo de 32 tiene menos error que
+    por fila y el ruido fijo depende solo del id de la fila."""
+    est = sim.estudio_ple
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(512, 128, generator=g) * torch.rand(512, 1, generator=g)
+    ids = np.arange(512) * 7919
+    e = {}
+    for v in est.VARIANTES_PLE:
+        if v == "int8fh" or v in est.POR_CABEZA or v in est.PQ:
+            continue
+        y = est.variante_filas(x, v, ids) if v != "ruido2" else None
+        if y is not None:
+            e[v] = float((y - x).norm() / x.norm())
+    assert e["fp8"] == 0 and e["cero"] == 1
+    assert e["int8f"] < 0.01 < e["int4g32"] < e["int4fn"]
+    for v in ("int8fn", "int4fn", "int4frn"):
+        y = est.variante_filas(x, v)
+        torch.testing.assert_close(y.norm(dim=-1), x.norm(dim=-1))
+    H = torch.eye(128) + 0.5
+    yh = est.variante_filas(x, "int8fh", H=H)
+    yf = est.variante_filas(x, "int8f")
+    eh = lambda y: float(((y - x) @ torch.linalg.cholesky(H)).norm())  # noqa: E731
+    assert eh(yh) < eh(yf)
+    assert [est.de_cabeza("int4c2", h, 16)[0] for h in (0, 7, 8, 15)] == [
+        "int4g32n", "int4g32n", "int8f", "int8f"]
+    assert [est.de_cabeza("int4mA", h, 16)[0] for h in (0, 3, 4, 8, 11, 12)] == [
+        "int4g32n", "int4g32n", "int8f", "int4g32n", "int4g32n", "int8f"]
+    assert est.de_cabeza("int8c15o", 15, 16) == ("int8f", True)
+    assert est.de_cabeza("bf16c15", 14, 16) == ("fp8", False)
+    r1 = est.ruido_fijo(np.array([5, 9, 5]), 128)
+    np.testing.assert_array_equal(r1[0], r1[2])
+    assert abs(float(r1.std()) - 1) < 0.1 and not np.array_equal(r1[0], r1[1])
