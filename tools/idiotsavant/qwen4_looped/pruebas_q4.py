@@ -46,17 +46,20 @@ posiciones). ``--sim`` va solo con un conjunto (el simulador es de unas ventanas
 
 Con ``--kl-decode`` (va con ``--kl``), en el mismo arranque y despues del prefill de
 cada conjunto, el camino de decode: por ventana un pedido con prompt = los primeros
-``--kl-decode-prompt`` (64) ids y el resto forzado con ``forzar_q4.py`` (procesador de
-logits, ``vllm_xargs={"forzar": ...}``), ``logprobs`` = k: cada posicion desde P-1 es un
-paso de decode y sus logprobs (crudos, antes del forzado) se puntuan igual que los del
-prefill. Primero de a un pedido (cada paso de 1 fila: el camino de SK-55): filas
-``kl decode ventana`` (eco generado = forzado, tok/s con el procesador y los logprobs),
-``eco decode ok N/N`` y ``decode uno por vez`` (de ``vllm:iteration_tokens_total``: un
-paso de prefill por ventana y todos los demas de 1 token). Despues, si
-``--kl-decode-lote`` (por defecto si), las mismas ventanas a la vez (el servidor se
-levanta con ``--max-num-seqs`` = ventanas). Top-20 en ``servido_CONFIG[+NOMBRE]+decode
-.npz`` y ``+decode_lote.npz``, con las posiciones 0..P-2 copiadas del prefill (la clave
-``desde`` dice desde donde es decode); filas en el TSV con ``eval`` = NOMBRE+decode.
+``--kl-decode-prompt`` (64) ids y el resto forzado por el trace replay del runner V2
+(``--enable-trace-replay``; ``vllm_xargs={"trace_decode_token_ids": ...}``, que el
+protocolo de completions pasa a SamplingParams), ``logprobs`` = k: cada posicion desde
+P-1 es un paso de decode y sus logprobs (los de la distribucion real: el sampler pisa el
+token antes de juntarlos) se puntuan igual que los del prefill. Un procesador de logits
+propio no sirve: obliga al runner V1, que no prepara las entradas del PLE. De a un
+pedido (cada paso de 1 fila: el camino de SK-55): filas ``kl decode ventana`` (eco
+generado = forzado, tok/s con los logprobs), ``eco decode ok N/N`` y ``decode uno por
+vez`` (de ``vllm:iteration_tokens_total``: un paso de prefill por ventana y todos los
+demas de 1 token). Con ``--kl-decode-lote`` (apagado: el Qwen4 nunca se sirvio con mas
+de un pedido), despues las mismas ventanas a la vez, con ``--max-num-seqs`` = ventanas.
+Top-20 en ``servido_CONFIG[+NOMBRE]+decode.npz`` y ``+decode_lote.npz``, con las
+posiciones 0..P-2 copiadas del prefill (la clave ``desde`` dice desde donde es
+decode); filas en el TSV con ``eval`` = NOMBRE+decode.
 
 Levanta el servidor (``servir_q4.sh MODO``) y espera ``/health`` hasta ``--carga``
 (5 min): si vLLM muere o se cuelga, corta y muestra el registro. Recien con el
@@ -939,12 +942,13 @@ def _bateria_kl(s: "Servidor", a, kd: dict, fila: dict, datos: pathlib.Path,
 
 def pedido_decode(ids: list[int], P: int, k: int) -> dict:
     """El pedido de una ventana para ``--kl-decode``: prompt ids[:P] y el resto
-    forzado (``forzar_q4.py``), con el top-k crudo de cada paso por id."""
+    forzado por el trace replay, con el top-k de cada paso por id."""
     return {
         "model": "q4", "prompt": ids[:P], "max_tokens": len(ids) - P,
         "temperature": 0, "logprobs": k, "ignore_eos": True,
         "skip_special_tokens": False, "return_token_ids": True,
-        "return_tokens_as_token_ids": True, "vllm_xargs": {"forzar": ids[P:]},
+        "return_tokens_as_token_ids": True,
+        "vllm_xargs": {"trace_decode_token_ids": ids[P:]},
     }
 
 
@@ -1022,7 +1026,7 @@ def bateria_decode(s: "Servidor", a, kd: dict, prefill: dict, fila: dict,
         for c2 in servido:
             servido[c2][w, P - 1:] = arr[c2]
     p.anotar(f"eco decode ok {bien_eco}/{W} ({que}), tok/s por pedido mediana "
-             f"{float(np.median(velocidades)):.1f} (con el procesador y top-{k})")
+             f"{float(np.median(velocidades)):.1f} (trace replay y top-{k})")
     pasos1 = despues[0] - antes[0]
     pasos = despues[1] - antes[1]
     tokens = despues[2] - antes[2]
@@ -1045,13 +1049,10 @@ def bateria_decode(s: "Servidor", a, kd: dict, prefill: dict, fila: dict,
 
 
 def extra_decode(a, conjuntos: list[dict]) -> tuple[str, ...]:
-    """Argumentos de ``vllm serve`` para ``--kl-decode``: el procesador que fuerza
-    (con este directorio en PYTHONPATH) y, con ``--kl-decode-lote``, lugar para todas
-    las ventanas a la vez (``servir_q4.sh`` pone ``--max-num-seqs 1`` antes)."""
-    aqui = str(pathlib.Path(__file__).resolve().parent)
-    os.environ["PYTHONPATH"] = os.pathsep.join(
-        x for x in (aqui, os.environ.get("PYTHONPATH", "")) if x)
-    extra = ("--logits-processors", "forzar_q4:ForzarContinuacion")
+    """Argumentos de ``vllm serve`` para ``--kl-decode``: el trace replay y, con
+    ``--kl-decode-lote``, lugar para todas las ventanas a la vez (``servir_q4.sh`` pone
+    ``--max-num-seqs 1`` antes)."""
+    extra: tuple[str, ...] = ("--enable-trace-replay",)
     if a.kl_decode_lote:
         extra += ("--max-num-seqs", str(max(kd["W"] for kd in conjuntos)))
     return extra
@@ -1201,7 +1202,8 @@ def main() -> None:
     ap.add_argument("--kl-decode-prompt", type=int, default=64,
                     help="ids de prompt antes del decode forzado")
     ap.add_argument("--kl-decode-lote", action=argparse.BooleanOptionalAction,
-                    default=True, help="despues, las ventanas a la vez")
+                    default=False, help="despues, las ventanas a la vez (nunca "
+                    "probado: Qwen4 solo se sirvio de a un pedido)")
     ap.add_argument("--segundos-decode", type=float, default=1800,
                     help="tope de cada pasada de decode (s)")
     llaves_q4.agregar(ap)

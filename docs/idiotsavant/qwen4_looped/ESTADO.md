@@ -67,6 +67,10 @@ Ninguno de los propios (`sk*`) está enchufado todavía.
 | Visión | FlashAttention 2 | vLLM |
 | Muestreo | FlashInfer top-k/top-p (JIT, pide `ninja`) | flashinfer |
 
+Qwen4 solo se sirve con el runner V2: un procesador de logits propio
+(`--logits-processors`) obliga al V1 y el PLE se rompe ("PLE inputs were not
+prepared", 2026-12-07); nunca se sirvió con más de un pedido (`--max-num-seqs 1`).
+
 ### Qué falta
 
 - Simulación W4A8 (C) y el checkpoint rotado con A8; QSA en fp16; KL servida (D3).

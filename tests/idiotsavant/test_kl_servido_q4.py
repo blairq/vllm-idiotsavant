@@ -357,7 +357,7 @@ def test_kl_decode_con_un_servidor_falso(tmp_path):
                 return {"choices": [{"prompt_token_ids": list(cuerpo["prompt"]),
                                      "prompt_logprobs": _respuesta(lp[w], ev[w], k)}]}
             self.pedidos.append(cuerpo)
-            forzar = cuerpo["vllm_xargs"]["forzar"]
+            forzar = cuerpo["vllm_xargs"]["trace_decode_token_ids"]
             gen = list(forzar)
             if self.romper:
                 gen[3] += 1
@@ -401,39 +401,48 @@ def test_kl_decode_con_un_servidor_falso(tmp_path):
         pq.bateria_kl(Falso(_Panel(), romper=True), a, conjuntos, fila, tmp_path, "b")
 
 
-def test_procesador_que_fuerza_se_carga_y_fuerza():
-    """forzar_q4: vLLM lo carga por nombre; en cada fila con "forzar" el argmax es el
-    id que toca (por cuantos ya genero), las otras filas no cambian, y sigue a las
-    filas que se mueven o se van."""
-    pytest.importorskip("vllm.v1.sample.logits_processor")
-    import torch
+def test_trace_replay_por_el_protocolo_de_completions():
+    """vllm_xargs["trace_decode_token_ids"] pasa a SamplingParams y sale de extra_args;
+    un pedido sin la clave da los mismos SamplingParams que antes (sin traza, sus
+    vllm_xargs intactos y sin copiar)."""
+    pytest.importorskip("vllm.entrypoints.openai.completion.protocol")
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 
-    from vllm import SamplingParams
-    from vllm.v1.sample.logits_processor import (
-        BatchUpdate,
-        MoveDirectionality,
-        _load_custom_logitsprocs,
-    )
+    r = CompletionRequest(model="q4", prompt=[1, 2], max_tokens=3,
+                          vllm_xargs={"otra": 1})
+    sp = r.to_sampling_params(3)
+    assert sp.trace_decode_token_ids is None and sp.extra_args == {"otra": 1}
+    assert sp.extra_args is r.vllm_xargs
+    r = CompletionRequest(model="q4", prompt=[1, 2], max_tokens=3, logprobs=20,
+                          vllm_xargs={"trace_decode_token_ids": [5, 6, 7], "otra": 1})
+    sp = r.to_sampling_params(3)
+    assert sp.trace_decode_token_ids == [5, 6, 7] and sp.extra_args == {"otra": 1}
+    assert r.vllm_xargs == {"trace_decode_token_ids": [5, 6, 7], "otra": 1}
+    sp = CompletionRequest(model="q4", prompt=[1], max_tokens=2, vllm_xargs={
+        "trace_decode_token_ids": [5, 6]}).to_sampling_params(2)
+    assert sp.trace_decode_token_ids == [5, 6] and sp.extra_args is None
 
-    (clase,) = _load_custom_logitsprocs(["forzar_q4:ForzarContinuacion"])
-    proc = clase(None, torch.device("cpu"), False)
-    assert not proc.is_argmax_invariant()
-    sale0, sale1 = [], []
-    proc.update_state(BatchUpdate(2, [], [
-        (0, SamplingParams(extra_args={"forzar": [5, 7, 2]}), [1], sale0),
-        (1, SamplingParams(), [1], sale1)], []))
-    logits = torch.randn(2, 10)
-    fila1 = logits[1].clone()
-    out = proc.apply(logits.clone())
-    assert int(out[0].argmax()) == 5 and torch.equal(out[1], fila1)
-    sale0.append(5)
-    assert int(proc.apply(torch.randn(2, 10))[0].argmax()) == 7
-    proc.update_state(BatchUpdate(2, [], [], [(0, 1, MoveDirectionality.SWAP)]))
-    sale0.append(7)
-    out = proc.apply(torch.randn(2, 10))
-    assert int(out[1].argmax()) == 2
-    proc.update_state(BatchUpdate(1, [1], [], []))
-    x = torch.randn(2, 10)
-    assert torch.equal(proc.apply(x.clone()), x)
-    with pytest.raises(ValueError):
-        clase.validate_params(SamplingParams(extra_args={"forzar": ["a"]}))
+
+def test_validacion_del_pedido_de_decode():
+    """El pedido de --kl-decode pasa la validacion de SamplingParams del trace replay
+    (n=1, sin prompt_logprobs, ids del vocabulario); con prompt_logprobs o un id
+    fuera del vocabulario, no."""
+    pytest.importorskip("vllm.sampling_params")
+    from types import SimpleNamespace
+
+    import pruebas_q4 as pq
+
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+
+    mc = SimpleNamespace(get_vocab_size=lambda: 100)
+    cuerpo = pq.pedido_decode(list(range(70)), 64, 20)
+    sp = CompletionRequest(**cuerpo).to_sampling_params(cuerpo["max_tokens"])
+    assert sp.trace_decode_token_ids == list(range(64, 70)) and sp.logprobs == 20
+    sp._validate_trace_replay(mc, None)
+    with pytest.raises(ValueError, match="prompt_logprobs"):
+        CompletionRequest(**{**cuerpo, "prompt_logprobs": 1}).to_sampling_params(
+            6)._validate_trace_replay(mc, None)
+    malo = {**cuerpo, "vllm_xargs": {"trace_decode_token_ids": [1, 200]}}
+    with pytest.raises(Exception, match="out-of-vocab"):
+        CompletionRequest(**malo).to_sampling_params(2)._validate_trace_replay(
+            mc, None)

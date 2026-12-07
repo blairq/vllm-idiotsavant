@@ -42,6 +42,10 @@ _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
 
 
+# vllm_xargs que pasa a SamplingParams.trace_decode_token_ids (IdiotSavant).
+TRAZA = "trace_decode_token_ids"
+
+
 class CompletionRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/completions/create
@@ -360,6 +364,12 @@ class CompletionRequest(OpenAIBaseModel):
         echo_without_generation = self.echo and self.max_tokens == 0
 
         extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}
+        # [IdiotSavant: --kl-decode] trace replay por HTTP: solo si el pedido trae la
+        # clave (el motor lo rechaza sin --enable-trace-replay); sin ella, nada cambia.
+        traza: dict[str, Any] = {}
+        if TRAZA in extra_args:
+            extra_args = dict(extra_args)
+            traza[TRAZA] = extra_args.pop(TRAZA)
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
             extra_args["kv_transfer_params"] = self.kv_transfer_params
@@ -400,6 +410,7 @@ class CompletionRequest(OpenAIBaseModel):
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            **traza,
         )
 
     @model_validator(mode="before")
