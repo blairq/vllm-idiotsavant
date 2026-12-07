@@ -276,11 +276,7 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
     __shared__ unsigned sc;
     const unsigned tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
     const unsigned u = wp >> 2, sB = wp & 3, c0B = (blockIdx.x * 2 + u) * 8;
-    // Error de un lanzamiento anterior (bit 0, pegajoso): sin barrera, el bloque arma solo
-    // todos los parciales (lento, correcto) hasta que el proceso deje de lanzar SK-55.
-    if (tid == 0) sc = *(volatile unsigned*)err & 1u;
-    __syncthreads();
-    bool caido = sc != 0;
+    bool caido = false;
 
 #if ABL55 == 0 || ABL55 >= 3
     // 0. pesos de la fase B (y escalas) a shared, en vuelo durante la fase A
@@ -299,7 +295,7 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
 #endif
 
     // A. unidad de SK-53
-    if (ABL55 != 4 && !caido && blockIdx.x < 4 * NG)
+    if (ABL55 != 4 && blockIdx.x < 4 * NG)
         unidad_a(blockIdx.x / NG, blockIdx.x % NG, blockIdx.x % NG == 0, p, h, ho, xn, y, iny, w,
                  qd, sg_d, pendiente, C, eps, sm, sr, buf);
 #endif  // ABL55 == 0 || ABL55 >= 3
@@ -312,7 +308,10 @@ sk55_hc_lectura_i8(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restric
         __threadfence();
         const unsigned long long ticket = atomicAdd(ctr, 1ull);
         const unsigned long long meta = (ticket / NB + 1) * NB + META55;
-        if (!caido) {
+        // Error de un lanzamiento anterior (bit 0, pegajoso): no se espera; el bloque arma
+        // solo todos los parciales (lento, correcto) hasta que el proceso deje SK-55.
+        sc = *(volatile unsigned*)err & 1u;
+        if (!sc) {
             const unsigned long long t0 = reloj_ns();
             while (*(volatile unsigned long long*)ctr < meta) {
                 if (reloj_ns() - t0 > TOPE55_NS) {
