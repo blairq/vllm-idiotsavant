@@ -54,7 +54,7 @@ def test_juntar_se_queda_con_la_cola_y_saltea_cortas_y_rotas():
     ]
     arr, descartes = calibracion_q4.juntar(fuente, _Tok(), {}, n=8, largo=30)
     assert arr.shape == (2, 30) and arr.dtype == np.int32
-    assert descartes == {"cortas": 1, "con_error": 1}
+    assert descartes == {"cortas": 1, "con_error": 1, "usadas": [2, 3]}
     assert arr[0, -1] == ord("v") and arr[0, 0] == ord("t")
 
 

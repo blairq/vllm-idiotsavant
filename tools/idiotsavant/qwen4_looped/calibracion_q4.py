@@ -41,6 +41,7 @@ import sys
 import numpy as np
 
 DATASET = "nebius/SWE-rebench-openhands-trajectories"
+REVISION = "35455389ab51bf5e2306bfd436ef72d0f98bf882"  # la de datos/calib.npy
 
 
 def normalizar(mensajes: list[dict]) -> list[dict]:
@@ -81,12 +82,25 @@ def _sin_nulos(o):
     return {k: v for k, v in o.items() if v is not None}
 
 
-def desde_hf(largo: int, semilla: int):
-    """Una trayectoria por repo, cortada despues de un turno del asistente."""
-    import pyarrow.parquet as pq
+def parquet_nebius(revision: str = REVISION, cache_dir: str | None = None) -> str:
+    """El parquet del dataset en esa revision (commit de HF), sin telemetria."""
+    import os
+
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     from huggingface_hub import hf_hub_download
 
-    ruta = hf_hub_download(DATASET, "trajectories.parquet", repo_type="dataset")
+    return hf_hub_download(DATASET, "trajectories.parquet", repo_type="dataset",
+                           revision=revision, cache_dir=cache_dir)
+
+
+def desde_hf(largo: int, semilla: int, ruta: str | None = None,
+             ids: list | None = None):
+    """Una trayectoria por repo, cortada despues de un turno del asistente.
+
+    `ids`, si se pasa, junta (grupo de filas, fila dentro del grupo, repo) de cada
+    trayectoria entregada, en orden."""
+    import pyarrow.parquet as pq
+    ruta = ruta or parquet_nebius()
     rng = random.Random(semilla)
     pf = pq.ParquetFile(ruta)
     grupos = list(range(pf.metadata.num_row_groups))
@@ -94,10 +108,12 @@ def desde_hf(largo: int, semilla: int):
     vistos = set()
     columnas = ["repo", "trajectory", "tools"]
     for g in grupos:
+        base = 0
         for lote in pf.iter_batches(batch_size=32, row_groups=[g], columns=columnas):
-            filas = lote.to_pylist()
+            filas = list(enumerate(lote.to_pylist(), base))
+            base += len(filas)
             rng.shuffle(filas)
-            for f in filas:
+            for fila, f in filas:
                 if f["repo"] in vistos:
                     continue
                 recorte = recortar(f["trajectory"], 3 * largo, rng)
@@ -118,6 +134,8 @@ def desde_hf(largo: int, semilla: int):
                     for x in (f["tools"] or [])
                 ]
                 vistos.add(f["repo"])
+                if ids is not None:
+                    ids.append((g, fila, f["repo"]))
                 yield recorte, tools
 
 
@@ -281,9 +299,10 @@ def de_27b(tok, ventana, extra: dict) -> list[int]:
 
 
 def juntar(fuente, tok, extra: dict, n: int, largo: int) -> tuple[np.ndarray, dict]:
-    """Los ultimos `largo` tokens de las primeras n conversaciones que llegan."""
-    out, cortas, malas = [], 0, 0
-    for mensajes, tools in fuente:
+    """Los ultimos `largo` tokens de las primeras n conversaciones que llegan; en
+    `usadas`, el orden (desde 0) de cada una entre las que entrego la fuente."""
+    out, cortas, malas, usadas = [], 0, 0, []
+    for k, (mensajes, tools) in enumerate(fuente):
         if len(out) >= n:
             break
         try:
@@ -296,9 +315,10 @@ def juntar(fuente, tok, extra: dict, n: int, largo: int) -> tuple[np.ndarray, di
             cortas += 1
             continue
         out.append(np.asarray(ids[-largo:], np.int32))
+        usadas.append(k)
     forma = (0, largo)
     return (np.stack(out) if out else np.zeros(forma, np.int32)), dict(
-        cortas=cortas, con_error=malas
+        cortas=cortas, con_error=malas, usadas=usadas
     )
 
 
@@ -328,6 +348,8 @@ def main():
     ap.add_argument("--largo", type=int, default=4096, help="tokens por secuencia")
     ap.add_argument("--apartar", type=int, default=16, help="secuencias de evaluacion")
     ap.add_argument("--semilla", type=int, default=1234)
+    ap.add_argument("--revision", default=REVISION,
+                    help=f"commit de {DATASET} en HF (fijo: reproducible)")
     ap.add_argument(
         "--esfuerzo",
         default="",
@@ -358,12 +380,16 @@ def main():
         from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(a.tokenizer, trust_remote_code=a.remoto)
-        fuente_it = (
-            desde_hf(a.largo, a.semilla)
-            if a.desde_hf
-            else desde_jsonl(a.conversaciones)
-        )
+        filas: list = []
+        if a.desde_hf:
+            parquet = parquet_nebius(a.revision)
+            fuente_it = desde_hf(a.largo, a.semilla, parquet, filas)
+        else:
+            fuente_it = desde_jsonl(a.conversaciones)
         arr, descartes = juntar(fuente_it, tok, extra, a.n + a.apartar, a.largo)
+        if a.desde_hf:
+            descartes["parquet_sha256"] = sha256(parquet)
+            descartes["filas"] = [filas[k] for k in descartes.pop("usadas")]
 
     calib, evalua = partir(arr, a.apartar)
     if not len(calib):
@@ -372,7 +398,8 @@ def main():
     np.save(salida, calib)
     np.save(salida.with_suffix(".eval.npy"), evalua)
     ficha = dict(
-        vars(a), calibracion=len(calib), evaluacion=len(evalua), plantilla=extra
+        vars(a), calibracion=len(calib), evaluacion=len(evalua), plantilla=extra,
+        sha256={p.name: sha256(p) for p in (salida, salida.with_suffix(".eval.npy"))},
     )
     salida.with_suffix(".json").write_text(json.dumps(ficha | descartes, indent=1))
     print(
