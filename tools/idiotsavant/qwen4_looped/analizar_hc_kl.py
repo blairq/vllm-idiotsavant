@@ -50,17 +50,41 @@ def resumen(d, ref_top1, ids):
     }
 
 
-def extra(base, brazo):
-    """KL extra media sobre las mismas posiciones, por mitad de ventanas."""
-    dk = brazo["kl"].astype(np.float64) - base["kl"].astype(np.float64)
-    n = dk.shape[0]
-    a, b = dk[: n // 2].mean(), dk[n // 2 :].mean()
-    por_ventana = dk.mean(1)
-    ee = por_ventana.std(ddof=1) / np.sqrt(n) if n > 1 else float("nan")
-    return {"extra": dk.mean(), "mitad_a": a, "mitad_b": b, "ruido": abs(a - b),
-            "ee_ventanas": ee,
-            "acuerdo_top1_entre": float((brazo["top_ids"][..., 0]
-                                          == base["top_ids"][..., 0]).mean())}
+def _pareado(d, m=None):
+    """(media, mitad a, mitad b, |a - b|, error estandar sobre ventanas) de d [N, L],
+    sobre las posiciones de la mascara m si se da."""
+    m = np.ones(d.shape, bool) if m is None else m
+    n = d.shape[0]
+
+    def media(s):
+        return d[s][m[s]].mean()
+
+    a, b = media(slice(0, n // 2)), media(slice(n // 2, n))
+    v = np.array([d[i][m[i]].mean() for i in range(n)])
+    ee = v.std(ddof=1) / np.sqrt(n) if n > 1 else float("nan")
+    return media(slice(0, n)), a, b, abs(a - b), ee
+
+
+def extra(base, brazo, ids, corte=0.025):
+    """Pareado sobre las mismas posiciones: KL extra (todas y sin el `corte` de
+    posiciones con mas KL en la base), NLL extra y cambios del top-1 contra el token
+    real."""
+    kb = base["kl"].astype(np.float64)
+    dk = brazo["kl"].astype(np.float64) - kb
+    fuera = kb < np.quantile(kb, 1 - corte)
+    dn = -(brazo["lp_real"].astype(np.float64) - base["lp_real"].astype(np.float64))
+    real = ids[:, 1:]
+    ok_b = base["top_ids"][..., 0] == real
+    ok_x = brazo["top_ids"][..., 0] == real
+    return {
+        "kl": _pareado(dk),
+        "kl_sin_top": _pareado(dk, fuera),
+        "kl_en_top": dk[~fuera].sum() / dk.sum() if dk.sum() else float("nan"),
+        "nll": _pareado(dn),
+        "gana": int((~ok_b & ok_x).sum()),
+        "pierde": int((ok_b & ~ok_x).sum()),
+        "acuerdo": float((brazo["top_ids"][..., 0] == base["top_ids"][..., 0]).mean()),
+    }
 
 
 def main() -> None:
@@ -90,14 +114,20 @@ def main() -> None:
               f"{r['p90']:.4f}\t{r['p99']:.3f}\t{r['pos_50']:.4f}\t"
               f"{r['pos_80']:.4f}\t{r['top1_ref']:.4f}\t{r['nll']:.5f}\t"
               f"{r['top1_real']:.4f}")
-    print("\nbase\tbrazo\tKL_extra\tmitad_a\tmitad_b\truido|a-b|\tee_ventanas\t"
-          "acuerdo_top1_base_brazo")
+    print("\npar\tmedida\tmedia\tmitad_a\tmitad_b\truido|a-b|\tee_ventanas")
     for par in a.pares:
         b, x = par.split(":")
-        e = extra(datos[b], datos[x])
-        print(f"{b}\t{x}\t{e['extra']:+.5f}\t{e['mitad_a']:+.5f}\t"
-              f"{e['mitad_b']:+.5f}\t{e['ruido']:.5f}\t{e['ee_ventanas']:.5f}\t"
-              f"{e['acuerdo_top1_entre']:.4f}")
+        m = datos[b]["kl"].shape[0]
+        e = extra(datos[b], datos[x], ids[:m, : ref_top1.shape[1] + 1])
+        for k, nombre in (("kl", "KL extra"),
+                          ("kl_sin_top", "KL extra sin el 2,5 % de mas KL"),
+                          ("nll", "NLL extra")):
+            v = e[k]
+            print(f"{par}\t{nombre}\t{v[0]:+.5f}\t{v[1]:+.5f}\t{v[2]:+.5f}\t"
+                  f"{v[3]:.5f}\t{v[4]:.5f}")
+        print(f"{par}\tKL extra que cae en el 2,5 % de mas KL: {e['kl_en_top']:.3f}; "
+              f"top-1 vs token real: gana {e['gana']}, pierde {e['pierde']}; "
+              f"acuerdo top-1 base/brazo {e['acuerdo']:.4f}")
 
 
 if __name__ == "__main__":
