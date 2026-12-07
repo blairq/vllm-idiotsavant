@@ -7,6 +7,14 @@
 // PTX-FP sk57_qsa_causal: 0
 // SASS-FP sk57_qsa_causal: 0
 //
+// Forma: TP = 2 (por placa 8 cabezas Q, 1 KV, 256 dims; el host lo exige al construir la
+// capa). Entra q int8 rotada [T][8][256] y mqb [T][8] de sk47, KV int8 de sk47 (516 B
+// por token, FORMATO_KV.md), posiciones int64 [T]; sale bf16 [T][8][256] solo en las
+// filas con pos <= 2050 (y ceros en las de pos < 0). Filas: cualquier T >= 1, de
+// cualquier cantidad de pedidos; el host lo usa solo en el prefill (T > 41 con 82 SMs).
+// Lista: la causal 0..pos (no sirve para filas de un arbol: ahi los anteriores de una
+// fila no son 0..pos).
+//
 // Por que: con pos + 1 <= 2051 el indexador elige todos los grupos visibles (el top-k
 // trivial, visibles <= 512) y la expansion da exactamente las posiciones 0..pos. sk46
 // recorre esa lista con un bloque de 4 warps por token (uno por SM: 73.744 B de shared)

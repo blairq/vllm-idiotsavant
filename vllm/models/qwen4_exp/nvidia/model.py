@@ -271,6 +271,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 from vllm import envs
 
                 qsa_cls = Qwen4ExpQSAAttention
+                if envs.VLLM_Q4_QSA_PREFILL_SK and not envs.VLLM_Q4_KV_INT8:
+                    # sk57/sk58 leen la KV int8: sin ella la llave no haria nada.
+                    raise NotImplementedError(
+                        "VLLM_Q4_QSA_PREFILL_SK=1 pide VLLM_Q4_KV_INT8=1"
+                    )
                 if envs.VLLM_Q4_KV_INT8:
                     from .qsa_kv_int8 import Qwen4QSAKVInt8
 

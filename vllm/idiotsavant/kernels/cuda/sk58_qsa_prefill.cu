@@ -6,6 +6,13 @@
 // PTX-FP sk58_qsa_prefill: 0
 // SASS-FP sk58_qsa_prefill: 0
 //
+// Forma: TP = 2 (por placa 8 cabezas Q, 1 KV, 256 dims; el host lo exige). Entra q int8
+// [T][8][256] y mqb [T][8] de sk47, KV int8 de sk47, la lista del indexador int32
+// [T][2051] (-1 = sin key) y posiciones int64 [T]; sale bf16 [T][8][256] en las filas con
+// pos > causal_max. Un bloque por fila: cualquier T >= 1, cualquier lista (tambien la de
+// una fila de arbol: la atencion es por lista). BS <= 4096 y menos de 2^19 bloques: con la
+// llave, si no se cumple es error al ligar la cache (qsa_kv_int8.py), no se cae a sk46.
+//
 // Por que: sk46 con P = 1 tarda ~100 us por token con la KV en L2 o fuera de ella (mismo
 // tiempo: lo limita la latencia). Un bloque de 4 warps por SM (73.744 B de shared), una
 // cadena de tres cargas dependientes por tile (idx -> tabla de bloques -> cp.async) y dos

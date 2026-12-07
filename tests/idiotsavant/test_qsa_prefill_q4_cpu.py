@@ -13,7 +13,7 @@ Que garantiza:
   posiciones que recibe son ``logical_positions``.
 * ``atender_prefill``: rechaza entradas que sk57 / sk58 no leen bien.
 * ``revisar_texto`` de llave_qsa_prefill_q4.py sobre registros armados.
-* El modelo chico (CPU, QSA densa) se arma y da lo mismo con la llave prendida.
+* Con la llave y sin la KV int8, el modelo no se arma (error, no repliegue).
 
     VLLM_TARGET_DEVICE=cpu .venv/bin/python -m pytest -q \\
         --confcutdir=tests/idiotsavant -p no:cacheprovider \\
@@ -254,20 +254,17 @@ def test_revisar_pasa_por_llaves_q4(tmp_path, monkeypatch):
 
 
 def test_modelo_chico_con_la_llave(monkeypatch):
-    """El modelo chico usa la QSA densa (no la int8): la llave sola no cambia nada."""
+    """Sin la KV int8 (el modelo chico no la puede usar: head_dim 32) la llave no se
+    usaria: es error al armar el modelo, no un repliegue callado; apagada, arma."""
     import test_q4_vllm_vs_hf as hf
 
-    from vllm.model_executor.model_loader.utils import process_weights_after_loading
-
-    ids = torch.arange(1, 40)
-    finales = []
+    monkeypatch.delenv("VLLM_Q4_KV_INT8", raising=False)
     for valor in ("0", "1"):
         monkeypatch.setenv("VLLM_Q4_QSA_PREFILL_SK", valor)
         with pytest.MonkeyPatch.context() as mp:
             hf.sustituir(mp)
-            oraculo = hf.armar_oraculo()
-            fork, vc = hf.armar_fork()
-            fork.load_weights(hf.pesos_como_checkpoint(oraculo))
-            process_weights_after_loading(fork, vc.model_config, torch.device("cpu"))
-            finales.append(hf.correr_fork(fork, vc, ids)[0])
-    assert torch.equal(finales[0], finales[1])
+            if valor == "1":
+                with pytest.raises(NotImplementedError, match="VLLM_Q4_KV_INT8"):
+                    hf.armar_fork()
+            else:
+                hf.armar_fork()
