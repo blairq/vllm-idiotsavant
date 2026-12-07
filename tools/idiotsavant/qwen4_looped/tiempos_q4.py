@@ -101,6 +101,13 @@ def leer_hc_i8(texto: str) -> list[dict]:
         for estado, us in (("frio", m.group(3)), ("tibio", m.group(4))):
             filas.append({"kernel": f"{m.group(2)} solo",
                           "config": f"{m.group(1)} filas {estado}", "us": us})
+    # test_sk55_tiempos: ``lectura_i8 filas 1 KERNEL frio X us tibio Y us`` (SK-55 y sus
+    # builds de medida, y los dos caminos de referencia)
+    for m in re.finditer(rf"^lectura_i8 filas (\d+) (\S+) frio {NUM} us tibio {NUM} us$",
+                         texto, re.M):
+        for estado, us in (("frio", m.group(3)), ("tibio", m.group(4))):
+            filas.append({"kernel": f"lectura HC int8 {m.group(2)}",
+                          "config": f"{m.group(1)} filas {estado}", "us": us})
     return filas
 
 
@@ -195,8 +202,9 @@ FUENTES = {
                    "test_hc_q4.py::test_prefetch_l2"),
            leer_hc, 8 * 3 * 2 + 7, None, 300),
     # 4 filas x 2 referencias x (frio, tibio) + 4 filas x 2 kernels x (frio, tibio)
-    "hc_i8": (_pytest("test_sk53.py::test_tiempos"), leer_hc_i8, 4 * 2 * 2 + 4 * 2 * 2,
-              None, 300),
+    # + SK-55 (1 fila): 6 caminos x (frio, tibio)
+    "hc_i8": (_pytest("test_sk53.py::test_tiempos", "test_sk53.py::test_sk55_tiempos"),
+              leer_hc_i8, 4 * 2 * 2 + 4 * 2 * 2 + 6 * 2, None, 300),
     "moe": (_pytest("test_moe_q4.py::test_lanzamientos_y_us"), leer_moe, 2, None,
             300),
     "gemm": (_pytest("test_gemm_juntas_q4.py::test_tiempos_una_fila"), leer_gemm, 2,

@@ -144,3 +144,89 @@ def lectura_cuda(h, y, iny, w, qd, sd, qu, su, eps):
                [p, sd, qu, su, sg_u, xn, ent, zi if zi is not None else ent,
                 HC * COL_PASO, COL_PASO, HC, C, T])
     return ho, xn, ent, zi
+
+
+# SK-55: la misma lectura en UN lanzamiento persistente, solo para 1 fila de token.
+BLOQUES_SK55 = 128  # = NB del .cu: 104 unidades de SK-53 en la fase A, 2 de SK-54 por bloque en la B
+_sk55: dict = {}  # placa -> (kernel o None si no entra, contador u64 [1], error int32 [1])
+
+
+def _sk55_placa(dev: torch.device, defs=()):
+    """Kernel, contador de la barrera y palabra de error de la placa. Se crean en vivo.
+    El kernel queda en None (y se avisa una vez) si los 128 bloques no entran a la vez."""
+    clave = (dev.index, tuple(defs))
+    if clave not in _sk55:
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "hc_int8_q4: SK-55 se prepara dentro de una captura de grafo"
+        )
+        import ctypes
+
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel, libcuda
+
+        k = Kernel("sk55_hc_lectura_i8.cu", "sk55_hc_lectura_i8", defs=list(defs), warps=8)
+        with torch.cuda.device(dev):
+            k.cargar()
+            n = ctypes.c_int()
+            r = libcuda().cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                ctypes.byref(n), k._fn, ctypes.c_int(256), ctypes.c_size_t(0))
+            sms = torch.cuda.get_device_properties(dev).multi_processor_count
+        lugares = n.value * sms if r == 0 else 0
+        if lugares < BLOQUES_SK55:
+            from vllm.logger import init_logger
+
+            init_logger(__name__).warning(
+                "hc_int8_q4: SK-55 no entra en la placa %s (%d lugares, ocupacion %d por SM, "
+                "error %d); la lectura de 1 fila sigue con SK-53 + SK-54", dev, lugares, n.value, r)
+            k = None
+        ctr = torch.zeros(1, dtype=torch.int64, device=dev)
+        err = torch.zeros(1, dtype=torch.int32, device=dev)
+        _sk55[clave] = (k, ctr, err, lugares)
+    return _sk55[clave]
+
+
+def error_sk55(dev: torch.device) -> int:
+    """Palabra de error de SK-55 en la placa (sincroniza; para pruebas y depuracion).
+    Bit 0: la barrera llego al tope de vueltas y esa lectura no vale."""
+    clave = (dev.index, ())
+    return int(_sk55[clave][2].item()) if clave in _sk55 else 0
+
+
+def lectura_cuda1(h, y, iny, w, qd, sd, qu, su, eps, defs=()):
+    """La lectura de 1 fila en un lanzamiento (SK-55); mismas entradas y salidas que
+    lectura_cuda, bit a bit iguales. Sin lugar para los 128 bloques, SK-53 + SK-54."""
+    from vllm.idiotsavant import hc_q4
+
+    assert h.shape[0] == 1, h.shape
+    k, ctr, err, _ = _sk55_placa(h.device, defs)
+    if k is None:
+        return lectura_cuda(h, y, iny, w, qd, sd, qu, su, eps)
+    assert h.dtype == torch.bfloat16 and h.shape[1] == HC * HS and h.is_contiguous()
+    assert w.dtype == torch.bfloat16 and w.numel() == HC * HS and w.is_contiguous()
+    assert qd.dtype == torch.int8 and qd.shape[1] == HC * HS and qd.is_contiguous()
+    assert qd.shape[0] in (RANGO, 272) and sd.dtype == torch.float32
+    assert sd.numel() >= qd.shape[0] and sd.is_contiguous()
+    assert qu.dtype == torch.int8 and tuple(qu.shape) == (HC * HS, RANGO)
+    assert qu.is_contiguous() and su.dtype == torch.float32 and su.numel() == HC * HS
+    assert su.is_contiguous()
+    for t in (h, w, qd, qu, sd, su):
+        assert t.data_ptr() % 16 == 0
+    C = 260 if qd.shape[0] >= 260 else RANGO
+    if y is None:
+        assert iny is None
+        y = iny = hc_q4._cero(h.device)
+        pendiente = 0
+    else:
+        assert y.dtype == torch.bfloat16 and y.shape == (1, HS) and y.stride(1) == 1
+        assert y.data_ptr() % 16 == 0
+        assert iny.dtype == torch.bfloat16 and iny.shape == (1, HC) and iny.stride(1) == 1
+        pendiente = 1
+    sg_d, sg_u = signos_placa(h.device)
+    ho = torch.empty_like(h)
+    xn = torch.empty_like(h)
+    p = torch.empty((1, HC, COL_PASO), dtype=torch.float32, device=h.device)
+    ent = h.new_empty((1, HS))
+    zi = h.new_empty((1, HC)) if C > RANGO else None
+    k.lanzar((BLOQUES_SK55, 1),
+             [h, ho, xn, y, iny, w, qd, sg_d, p, sd, qu, su, sg_u, ent,
+              zi if zi is not None else ent, ctr, err, pendiente, C, float(eps)])
+    return ho, xn, ent, zi

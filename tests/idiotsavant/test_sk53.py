@@ -296,3 +296,193 @@ def test_ablaciones():
         frio = _us([lambda p=p: f(p) for p in pesos])
         tibio = _us([lambda: f(pesos[0])] * NU)
         print(f"ablacion SK-54 {nivel} {nombre}: frio {frio:.2f} us tibio {tibio:.2f} us")
+
+
+# --- SK-55: la misma lectura de 1 fila en un lanzamiento persistente ---------------------
+
+
+@pytest.mark.parametrize("filas_wd", [272, 256])
+@pytest.mark.parametrize("pendiente", [True, False])
+def test_sk55_bit_a_bit(pendiente, filas_wd):
+    """SK-55 da bit a bit lo de la emulacion (la de SK-53 + SK-54) y no marca error."""
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    d = _datos(1, filas_wd, 5500 + filas_wd + pendiente)
+    if not pendiente:
+        d["y"] = np.zeros_like(d["y"])
+        d["iny"] = np.zeros_like(d["iny"])
+    pw = _convertir(d)
+    t = {k: _t(v) for k, v in d.items()}
+    k, _, err, _ = h8._sk55_placa(t["h"].device)
+    assert k is not None, "SK-55 no entra en la placa"
+    err.zero_()
+    ho, xn, ent, zi = h8.lectura_cuda1(
+        t["h"], t["y"] if pendiente else None, t["iny"] if pendiente else None,
+        t["w"], pw["qd"], pw["sd"], pw["qu"], pw["su"], EPS,
+    )
+    torch.cuda.synchronize()
+    assert h8.error_sk55(t["h"].device) == 0
+    pe = {k: v.cpu().numpy() for k, v in pw.items()}
+    pe["sg_d"] = h8.signos(HC * HS).numpy()
+    pe["sg_u"] = h8.signos(RANGO).numpy()
+    ho_r, xn_r, ent_r, z_r = emu.lectura(d["h"], d["y"], d["iny"], d["w"], pe, EPS)
+    _bit_a_bit(_np(ho), ho_r, "ho")
+    _bit_a_bit(_np(xn), xn_r, "xn")
+    _bit_a_bit(_np(ent), ent_r, "entrada")
+    if filas_wd == 272:
+        _bit_a_bit(_np(zi), z_r[:, RANGO : RANGO + HC], "z de inject")
+    else:
+        assert zi is None
+
+
+def test_sk55_recursos_y_coresidencia():
+    """Sin derrame, y los 128 bloques entran a la vez: registros x hilos, shared y
+    bloques por SM contra lo que la API de ocupacion dice de la placa."""
+    from vllm.idiotsavant import hc_int8_q4 as h8
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    r = Kernel("sk55_hc_lectura_i8.cu", "sk55_hc_lectura_i8", warps=8).recursos()
+    assert r["derrame_st"] == 0 and r["derrame_ld"] == 0 and r["stack"] == 0, r
+    dev = torch.device(DEV, torch.cuda.current_device())
+    k, _, _, lugares = h8._sk55_placa(dev)
+    pr = torch.cuda.get_device_properties(dev)
+    regs_warp = -(-r["registros"] * 32 // 256) * 256  # granularidad de 256 por warp
+    por_regs = 65536 // (regs_warp * 8)
+    por_smem = (100 * 1024) // (r["smem"] + 1024)  # 1 KB reservado por bloque en sm_86
+    print(f"\nsk55: {r}; por SM: {por_regs} por registros, {por_smem} por shared, "
+          f"{1536 // 256} por hilos; API {lugares // pr.multi_processor_count} x "
+          f"{pr.multi_processor_count} SM = {lugares} lugares para {h8.BLOQUES_SK55} bloques")
+    assert k is not None and lugares >= h8.BLOQUES_SK55
+    assert min(por_regs, por_smem, 6) * pr.multi_processor_count >= h8.BLOQUES_SK55
+
+
+VUELTAS_55 = 100  # x 1000 lanzamientos por grafo = 10^5
+
+
+@pytest.mark.parametrize("ocupada", [False, True])
+def test_sk55_grafo_1e5(ocupada):
+    """10^5 lanzamientos en un grafo CUDA (1000 por grafo, 100 reproducciones); con
+    ocupada, otro stream de la placa corre GEMM grandes a la vez. Ninguna barrera llega
+    al tope y la salida queda bit a bit igual a la de un lanzamiento suelto."""
+    from vllm.idiotsavant import hc_int8_q4 as h8
+
+    d = _datos(1, 272, 5555)
+    pw = _convertir(d)
+    t = {k: _t(v) for k, v in d.items()}
+    dev = t["h"].device
+    k, ctr, err, _ = h8._sk55_placa(dev)
+    assert k is not None
+    ref = h8.lectura_cuda1(t["h"], t["y"], t["iny"], t["w"], pw["qd"], pw["sd"],
+                           pw["qu"], pw["su"], EPS)
+    torch.cuda.synchronize()
+    ref = [_np(x) for x in ref]
+    sg_d, sg_u = h8.signos_placa(dev)
+    ho, xn = torch.empty_like(t["h"]), torch.empty_like(t["h"])
+    pp = torch.empty((1, HC, h8.COL_PASO), dtype=torch.float32, device=DEV)
+    ent = torch.empty((1, HS), dtype=torch.bfloat16, device=DEV)
+    zi = torch.empty((1, HC), dtype=torch.bfloat16, device=DEV)
+
+    def f():
+        k.lanzar((h8.BLOQUES_SK55, 1),
+                 [t["h"], ho, xn, t["y"], t["iny"], t["w"], pw["qd"], sg_d, pp, pw["sd"],
+                  pw["qu"], pw["su"], sg_u, ent, zi, ctr, err, 1, 260, EPS])
+
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        f()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        for _ in range(1000):
+            f()
+    err.zero_()
+    otro = torch.cuda.Stream()
+    a = torch.randn((4096, 4096), device=DEV).bfloat16()
+    torch.cuda.synchronize()
+    ini = torch.cuda.Event(enable_timing=True)
+    fin = torch.cuda.Event(enable_timing=True)
+    distintas = 0
+    ms = 0.0
+    for _ in range(VUELTAS_55):
+        ho.zero_()
+        ent.zero_()
+        torch.cuda.synchronize()
+        if ocupada:
+            with torch.cuda.stream(otro):
+                for _ in range(40):
+                    a @ a
+        with torch.cuda.stream(s):
+            ini.record()
+            g.replay()
+            fin.record()
+        torch.cuda.synchronize()
+        ms += ini.elapsed_time(fin)
+        sal = [_np(x) for x in (ho, xn, ent, zi)]
+        distintas += sum(int((x != r).any()) for x, r in zip(sal, ref))
+    e = int(err.item())
+    print(f"\nsk55 10^5 lanzamientos ocupada={ocupada}: error {e}, reproducciones con "
+          f"salida distinta {distintas}, {ms * 1000 / (VUELTAS_55 * 1000):.2f} us por "
+          f"lanzamiento (con la otra carga)")
+    assert e == 0 and distintas == 0
+
+
+def test_sk55_tiempos():
+    """1 fila, frio y tibio: SK-55 (pesos de up pedidos al entrar y despues de la
+    barrera), la barrera sola (-DABL55=1) y la grilla vacia (-DABL55=2), contra SK-53 +
+    SK-54 y SK-40bbf + cuBLAS + SK-41bfm. Imprime ``lectura_i8 filas 1 KERNEL frio X us
+    tibio Y us``."""
+    from vllm.idiotsavant import hc_int8_q4 as h8
+    from vllm.idiotsavant import hc_q4
+
+    g = torch.Generator(device=DEV).manual_seed(55)
+    pesos = []
+    for _ in range(NU):
+        wd = (torch.randn((272, HC * HS), generator=g, device=DEV) * 0.01).bfloat16()
+        up = (torch.randn((HC * HS, RANGO), generator=g, device=DEV) * 0.05).bfloat16()
+        c = h8.convertir(wd, up)
+        c.update(wd=wd, up=up,
+                 w=(torch.randn(HC * HS, generator=g, device=DEV) * 0.05).bfloat16())
+        pesos.append(c)
+    dev = torch.device(DEV, torch.cuda.current_device())
+    sg_d, sg_u = h8.signos_placa(dev)
+    hc_q4._cero(dev)
+    h = torch.randn((1, HC * HS), generator=g, device=DEV).bfloat16()
+    y = torch.randn((1, HS), generator=g, device=DEV).bfloat16()
+    iny = torch.randn((1, 272), generator=g, device=DEV).bfloat16()[:, 256:260]
+    ho, xn = torch.empty_like(h), torch.empty_like(h)
+    ent = torch.empty((1, HS), dtype=torch.bfloat16, device=DEV)
+    zi = torch.empty((1, HC), dtype=torch.bfloat16, device=DEV)
+    pp = torch.empty((1, HC, h8.COL_PASO), dtype=torch.float32, device=DEV)
+    k40 = hc_q4._kernel("sk40bbf_hc_norma_at.cu", "sk40bbf_hc_norma_at", 8)
+
+    def hoy(p):
+        k40.lanzar((1, HC), [h, ho, xn, y, iny, p["w"], HS, 272, EPS])
+        zz = torch.nn.functional.linear(xn, p["wd"])
+        hc_q4.compuerta_sk41bfm(zz, xn, p["up"], ent)
+
+    def dos(p):
+        h8.lectura_cuda(h, y, iny, p["w"], p["qd"], p["sd"], p["qu"], p["su"], EPS)
+
+    variantes = (("SK-55", ()), ("SK-55-sin-prefetch", ("-DPREF55=0",)),
+                 ("SK-55-solo-barrera", ("-DABL55=1",)),
+                 ("SK-55-grilla-vacia", ("-DABL55=2",)))
+    caminos = [("SK-40bbf+cuBLAS+SK-41bfm", hoy), ("SK-53+SK-54", dos)]
+    errs = []
+    for nombre, defs in variantes:
+        k, ctr, err, _ = h8._sk55_placa(dev, defs)
+        assert k is not None
+        errs.append(err)
+
+        def f(p, k=k, ctr=ctr, err=err):
+            k.lanzar((h8.BLOQUES_SK55, 1),
+                     [h, ho, xn, y, iny, p["w"], p["qd"], sg_d, pp, p["sd"], p["qu"],
+                      p["su"], sg_u, ent, zi, ctr, err, 1, 260, EPS])
+
+        caminos.append((nombre, f))
+    print()
+    for nombre, f in caminos:
+        frio = _us([lambda p=p, f=f: f(p) for p in pesos])
+        tibio = _us([lambda f=f: f(pesos[0])] * NU)
+        print(f"lectura_i8 filas 1 {nombre} frio {frio:.2f} us tibio {tibio:.2f} us")
+    torch.cuda.synchronize()
+    assert all(int(e.item()) == 0 for e in errs)
