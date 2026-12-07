@@ -131,6 +131,12 @@ class GatedResidual(nn.Module):
             from vllm.idiotsavant import hc_q4
 
             self.hc_sk = hc_q4.aplica(self)
+        # [PLAN 4.1 C1] Ademas, con VLLM_Q4_HC_FUSION=1: norma + down/inject en SK-52bf.
+        self.hc_fusion = False
+        if self.hc_sk and envs.VLLM_Q4_HC_FUSION:
+            from vllm.idiotsavant import hc_q4
+
+            self.hc_fusion = hc_q4.aplica_fusion(self)
 
     def mix(
         self, hidden_states: torch.Tensor
