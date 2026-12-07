@@ -12,7 +12,11 @@ diferencia. Solo CPU; lee unos pocos MB.
         [--dir datos/t/sim] [--ventanas N]
 
 Sin mascara de asistente (falta calib.eval_resp.npy): todo es sobre todas las
-posiciones.
+posiciones. Con --nll-ref-max X se repite cada cifra de KL sobre las posiciones
+"normales", las que la REFERENCIA predice con NLL del token real <= X (se fija una vez
+y es la misma para todos los brazos; en este conjunto hay ~17 % con NLL > 10, como
+el `<|endoftext|>` despues de `</tool_call><|im_end|>`), y se dice que parte de la KL
+de cada brazo cae fuera.
 """
 
 import argparse
@@ -120,9 +124,16 @@ def main() -> None:
     ap.add_argument("--tokens", default=str(DATOS / "calib.eval.npy"),
                     help="las ventanas de la simulacion (token real)")
     ap.add_argument("--ventanas", type=int, default=0, help="solo las primeras N")
+    ap.add_argument("--nll-ref-max", type=float, default=0.0,
+                    help="mascara de posiciones normales: NLL de la referencia <= X")
     a = ap.parse_args()
     n = a.ventanas or None
     ref_top1 = np.load(a.ref)["top_ids"][:n, :, 0]
+    normal = None
+    if a.nll_ref_max:
+        normal = -np.load(a.ref)["lp_real"][:n].astype(np.float64) <= a.nll_ref_max
+        print(f"mascara: NLL de la referencia <= {a.nll_ref_max:g}: "
+              f"{normal.mean():.4f} de las posiciones son normales\n")
     ids = np.load(a.tokens)[:n].astype(np.int64)
     datos, vistos = {}, []
     for par in a.pares:
@@ -139,6 +150,15 @@ def main() -> None:
               f"{r['p90']:.4f}\t{r['p99']:.3f}\t{r['pos_50']:.4f}\t"
               f"{r['pos_80']:.4f}\t{r['top1_ref']:.4f}\t{r['nll']:.5f}\t"
               f"{r['top1_real']:.4f}")
+    if normal is not None:
+        print("\nbrazo\tKL_todas\tKL_normales\tfraccion_KL_fuera\ttop1_ref_normales")
+        for nombre in vistos:
+            d = datos[nombre]
+            m = d["kl"].shape[0]
+            kl, msk = d["kl"].astype(np.float64), normal[:m]
+            top = (d["top_ids"][..., 0] == ref_top1[:m])[msk].mean()
+            print(f"{nombre}\t{kl.mean():.5f}\t{kl[msk].mean():.5f}\t"
+                  f"{kl[~msk].sum() / kl.sum():.3f}\t{top:.4f}")
     ref = cargar(a.ref, n)
     m0 = ref["top_ids"].shape[0]
     real = ids[:m0, : ref_top1.shape[1] + 1]
@@ -156,9 +176,15 @@ def main() -> None:
         b, x = par.split(":")
         m = datos[b]["kl"].shape[0]
         e = extra(datos[b], datos[x], ids[:m, : ref_top1.shape[1] + 1])
+        if normal is not None:
+            dk = datos[x]["kl"].astype(np.float64) - datos[b]["kl"]
+            e["kl_normal"] = _pareado(dk, normal[:m])
         for k, nombre in (("kl", "KL extra"),
+                          ("kl_normal", "KL extra en las normales"),
                           ("kl_sin_top", "KL extra sin el 2,5 % de mas KL"),
                           ("nll", "NLL extra")):
+            if k not in e:
+                continue
             v = e[k]
             print(f"{par}\t{nombre}\t{v[0]:+.5f}\t{v[1]:+.5f}\t{v[2]:+.5f}\t"
                   f"{v[3]:.5f}\t{v[4]:.5f}")
