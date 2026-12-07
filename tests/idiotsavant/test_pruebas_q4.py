@@ -176,6 +176,11 @@ def test_el_calentamiento_tiene_otro_contenido_y_el_mismo_largo():
     for cal, med in pares:
         assert len(cal) == len(med)
         assert comunes(cal, med, 2) < 1 / 3 and comunes(cal, med, 3) < 1 / 4
+    # Los largos nuevos no son ninguno de los que la bateria ya pidio: prosa, codigo,
+    # la relectura de la consistencia (prompt + 300) y los trozos de 2048 del de 10k.
+    vistos = {len(m) for m in medidos} | {len(medidos[0]) + 300, 2048,
+                                         len(largo) % 2048}
+    assert not vistos & set(pq.LARGOS_NUEVOS), vistos
 
 
 def test_el_servidor_va_sin_cache_de_prefijos():
@@ -594,3 +599,30 @@ def test_revisar_marlin_s16(tmp_path, lineas, ok):
     assert pq.revisar_marlin_s16(log, panel) is ok
     assert panel.filas[-1].startswith("marlin_s16   " + ("ok " if ok else "MAL"))
     assert f"falta={sum('falta la extension' in x for x in lineas)}" in panel.filas[-1]
+
+
+def test_largos_nuevos_un_pedido_por_largo_sin_calentar_y_el_primero_otra_vez():
+    """Si el primer pedido de cada largo paga un costo fijo, los tres largos nuevos lo
+    pagan y la repeticion no: un pedido por largo, sin calentamiento, de max_tokens 1,
+    y el primero repetido al final. El pp de cada uno en pp_largos_nuevos."""
+    s, fila = ServidorDeBateria(), {}
+    pq.largos_nuevos(s, SimpleNamespace(segundos_largo=60), fila, TokenizerFalso())
+    largos = [len(p[1]) for p in s.pedidos]
+    assert largos == [*pq.LARGOS_NUEVOS, pq.LARGOS_NUEVOS[0]]
+    assert all(p[2] == 1 for p in s.pedidos)
+    assert not any("calentamiento" in p[0] for p in s.pedidos)
+    assert fila["pp_largos_nuevos"] == "3000/3000/3000/3000"
+    fila_panel = s.panel.filas[-1]
+    assert fila_panel.startswith("largos nuevos ok ") and len(fila_panel) <= 140
+
+
+def test_revisar_jit_cuenta_por_kernel(tmp_path):
+    w = ("(Worker_TP0 pid=1) WARNING 12-07 12:56:30 [jit_monitor.py:141] Triton kernel "
+         "JIT compilation during inference: {}. This causes a latency spike")
+    log = tmp_path / "servidor.log"
+    log.write_text("\n".join([w.format("chunk_o_kernel"), w.format("chunk_o_kernel"),
+                              w.format("_qsa_mqa_paged_kernel"), "otra linea"]))
+    panel = PanelFalso()
+    pq.revisar_jit(log, panel, True)
+    assert panel.filas == ["jit          3 durante la prueba (cada una): "
+                           "chunk_o_kernel x2, _qsa_mqa_paged_kernel x1"]

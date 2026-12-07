@@ -344,6 +344,28 @@ para comparar**: con la misma configuración salió ~2.800–3.400 en unas corri
 `pp_10k` no se movió. Pruebas CPU: `test_bateria_calienta_cada_pedido_de_velocidad_con_otro_prompt_del_mismo_largo`, `test_velocidad_larga_suma_el_pp_de_su_calentamiento` y `test_el_calentamiento_tiene_otro_contenido_y_el_mismo_largo` (este con el tokenizer de `datos/`)
 en `tests/idiotsavant/test_pruebas_q4.py`.
 
+**Largos nuevos** (desde el 07-12, después de la de 10k): con calentamiento de otro
+contenido el primer pedido de cada largo seguía pagando ~0,1 s más (0,29 contra
+0,175 s a 1,5k; también el de código, 1506, después de prosa con 1502). La fila
+`largos nuevos` pide una sola vez y sin calentar un prompt de cada largo de
+`LARGOS_NUEVOS` (1403, 1611 y 1789 tokens, ninguno pedido antes en la sesión: prosa
+1502, código 1506, la relectura de la consistencia 1802, trozos de 10k 2048 y 1697;
+lo cuida el test con el tokenizer) y después el de 1403 otra vez, todos con
+`max_tokens` 1, y da el pp de cada uno; `pp_largos_nuevos` (columna al final) lo guarda
+como `1403/1611/1789/1403 otra vez`. Si los tres primeros salen como el calentamiento y
+la repetición como el medido, el costo es por largo exacto y el prefill corto de uso
+real es el del primer pedido, no el calentado. Pruebas CPU:
+`test_largos_nuevos_un_pedido_por_largo_sin_calentar_y_el_primero_otra_vez`.
+
+**Fila `jit`** (al final de la batería): las compilaciones y autotunes de kernels que
+el monitor de vLLM (`vllm/utils/jit_monitor.py`) vio después del arranque, por kernel.
+Por defecto el monitor avisa **una vez por kernel** (`warning_once`): una
+recompilación del mismo kernel para otro largo no se ve. Con
+`pruebas_q4.py MODO … --jit-detalle --fondo` el servidor va con
+`--jit-monitor-verbose`: avisa cada compilación, con sus constantes y firma, en el
+registro del servidor (`datos/t/servidor_CONFIG.log`), y la fila cuenta cada una. Prueba
+CPU: `test_revisar_jit_cuenta_por_kernel`.
+
 **Por pedido medido** (prosa, código y 10k) se lee `/metrics` antes y después de ese
 pedido solo: la fila dice sus tokens por paso (1 sin especular), su aceptación por
 posición y `ms/paso` = 1000 · tokens por paso / tg, lo que tarda un paso del modelo.

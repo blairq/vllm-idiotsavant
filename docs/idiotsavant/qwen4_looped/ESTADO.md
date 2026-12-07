@@ -238,7 +238,12 @@ calentamiento 0,26 s y pp 8577, código 0,25 s y 8550, 10k 8610. Ese 8.5k puede 
 un costo que depende del contenido (filas PLE por n-grama en la RAM del host, leídas
 por UVA: TLB de la GPU e IOMMU, L2), así que desde ahora el calentamiento de las tres
 filas es otro documento del mismo tipo y del mismo largo en tokens, y
-`pp_calentamiento` guarda su pp (primer pedido de cada largo).
+`pp_calentamiento` guarda su pp (primer pedido de cada largo). Con eso (973e037b47):
+prosa calentamiento 0,29 s y pp 8594, código 0,25 s y 8557, 10k 1,29 s y 8576. El
+contenido no importa; el primer pedido de cada largo sigue costando ~0,1 s más, también
+el de código (1506) después de prosa (1502). Si el costo es por largo exacto, el
+prefill corto de uso real (cada prompt de otro largo) es ~5.500 tok/s y no 8.600: lo
+mide la fila `largos nuevos` (`COMO_PROBAR.md`). Sin decidir hasta esa corrida.
 
 El registro de PN139 (`logging.getLogger("idiotsavant.pn139")`) no aparece en el del
 servidor sin que se sepa por qué; la fila `lm_head` lo reemplaza mirando el objeto.

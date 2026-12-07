@@ -31,6 +31,12 @@ Un pedido por vez:
    ``pp_calentamiento``),
    despues el medido: pp sobre el prompt entero y tg de ``TOKENS_LARGO`` tokens. Tope
    propio, ``--segundos-largo`` (60 s), despues del de la bateria.
+6. Largos nuevos: un pedido de cada largo de ``LARGOS_NUEVOS`` (1403, 1611, 1789, que
+   la bateria no pidio antes), una sola vez y sin calentar, y el de 1403 otra vez; pp
+   de cada uno en ``pp_largos_nuevos``. Dice si el primer pedido de cada largo exacto
+   paga un costo fijo (~0,1 s el 07-12). Despues, la fila ``jit``: las compilaciones de
+   kernels que el monitor de vLLM vio despues del arranque (``--jit-detalle``: cada
+   una, con sus constantes, en el registro del servidor).
 
 Con ``--kl`` (solo ``base``, con o sin llaves) corre otra bateria en vez de 1 a 5: las
 primeras ``--kl-ventanas`` (4) ventanas de ``datos/calib.eval.npy`` (4.096 tokens) van
@@ -694,6 +700,54 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
              f"de {TOKENS_LARGO}{' (cortado)' if r['cortado'] else ''}  "
              f"tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}")
     p.prueba = "terminada"
+
+
+# Largos de prompt que la bateria no usa antes (prosa 1502, codigo 1506, la relectura de
+# la consistencia 1802, los trozos del de 10k 2048 y 1697): el primero de cada largo
+# pagaba ~0,1 s mas aunque el contenido fuera nuevo y el largo parecido.
+LARGOS_NUEVOS = (1403, 1611, 1789)
+
+
+def largos_nuevos(s: Servidor, a, fila: dict, tk) -> None:
+    """Despues de la de 10k: un pedido de cada largo de LARGOS_NUEVOS, una sola vez y
+    sin calentar, y el primero repetido. Si el costo extra es por largo exacto, los
+    tres primeros salen como el calentamiento y la repeticion como el medido."""
+    p = s.panel
+    p.etapa("largos nuevos", a.segundos_largo)
+    limite = time.perf_counter() + a.segundos_largo
+    fuente = prompt_ids(tk, f"{DOCUMENTO_CALENTAR}\n\n{DOCUMENTO}\n---\n\n"
+                            f"{PEDIDO_CALENTAR}")
+    pps: list[float | None] = []
+    for k, n in enumerate((*LARGOS_NUEVOS, LARGOS_NUEVOS[0])):
+        nombre = f"largo nuevo {n}" if k < len(LARGOS_NUEVOS) else f"largo {n} otra vez"
+        pps.append(s.generar(nombre, mismo_largo(fuente, n), 1, limite)["pp"])
+    texto = "/".join("-" if x is None else f"{x:.0f}" for x in pps)
+    fila["pp_largos_nuevos"] = texto
+    ok = None not in pps
+    partes = "  ".join(f"{n} {'-' if x is None else f'{x:.0f}'}"
+                       for n, x in zip(LARGOS_NUEVOS, pps))
+    p.anotar(f"largos nuevos {'ok ' if ok else 'MAL'} pp sin calentar (tok/s) {partes}"
+             f"  {LARGOS_NUEVOS[0]} otra vez {texto.split('/')[-1]}")
+    p.prueba = "terminada"
+
+
+_JIT = re.compile(r"jit_monitor\.py:\d+\] (.+?) during inference: (\S+?)[.(]")
+
+
+def revisar_jit(log: pathlib.Path, panel: Panel, detalle: bool) -> None:
+    """Las compilaciones o autotunes de kernels que el monitor de vLLM ve despues del
+    calentamiento del arranque, por kernel. Sin ``--jit-detalle`` el monitor avisa una
+    vez por kernel (warning_once); con el, cada vez, con sus constantes (en el
+    registro del servidor)."""
+    cuenta: dict[str, int] = {}
+    for ln in log.read_text(errors="replace").splitlines():
+        m = _JIT.search(ln)
+        if m:
+            cuenta[m.group(2)] = cuenta.get(m.group(2), 0) + 1
+    orden = sorted(cuenta.items(), key=lambda x: -x[1])
+    lista = ", ".join(f"{k} x{v}" for k, v in orden)
+    panel.anotar(f"jit          {sum(cuenta.values())} durante la prueba "
+                 f"({'cada una' if detalle else 'una por kernel'}): {lista or '-'}")
 
 
 # Lineas de error que salen en todo arranque y no dicen nada: el tokenizer oficial no
@@ -1415,6 +1469,9 @@ def main() -> None:
     ap.add_argument("--segundos-largo", type=float, default=60,
                     help="tope de la velocidad con ~10k de prompt (s)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
+    ap.add_argument("--jit-detalle", action="store_true",
+                    help="vllm serve --jit-monitor-verbose: cada compilacion de kernel "
+                    "despues del arranque en el registro, con sus constantes")
     ap.add_argument("--kl", action="store_true",
                     help="bateria de KL contra la referencia (solo base): ver arriba")
     ap.add_argument("--kl-ventanas", type=int, default=4)
@@ -1498,8 +1555,10 @@ def main() -> None:
                     f"ya hay un servidor en {a.url}: --ya-arriba o bajarlo"
                 )
             llaves_q4.revisar_ram(panel)
-            proc = levantar(a.modo, log, s, a.carga, extra_decode(a, kl_datos)
-                            if a.kl_decode else ())
+            extra = extra_decode(a, kl_datos) if a.kl_decode else ()
+            if a.jit_detalle:
+                extra += ("--jit-monitor-verbose",)
+            proc = levantar(a.modo, log, s, a.carga, extra)
             candado_gpu.anotar_memoria(panel, "con vLLM arriba")
             soltar_checkpoint(log, panel, borrador)
             llaves_q4.revisar(a, globals(), log, panel, datos)
@@ -1516,6 +1575,9 @@ def main() -> None:
         else:
             bateria(s, tk, a, fila)
             velocidad_larga(s, a, fila, *largos)
+            largos_nuevos(s, a, fila, tk)
+            if not a.ya_arriba:
+                revisar_jit(log, panel, a.jit_detalle)
     except BaseException as e:
         falla = e
         raise
@@ -1539,7 +1601,8 @@ def main() -> None:
                 "pp_10k", "tg_10k", "tpp_prosa", "ms_paso_prosa", "tpp_codigo",
                 "ms_paso_codigo", "tpp_10k", "ms_paso_10k", "hash_prosa",
                 "hash_codigo", "kv_tokens", "bloque_atencion", "commit", "sucio",
-                "calentamiento_1k5", "pp_calentamiento"]
+                "calentamiento_1k5", "pp_calentamiento",
+                "pp_largos_nuevos"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 
