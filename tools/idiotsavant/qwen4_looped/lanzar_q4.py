@@ -40,13 +40,16 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import candado_gpu  # noqa: E402
 import llaves_q4  # noqa: E402
-from panel_q4 import Panel, al_fondo, correr_paso, mmss, principal  # noqa: E402
+import panel_q4  # noqa: E402
+from panel_q4 import Panel, al_fondo, correr_paso, mmss  # noqa: E402
 
 AQUI = pathlib.Path(__file__).resolve().parent
 RAIZ = pathlib.Path(__file__).resolve().parents[3]
 PRUEBAS = RAIZ / "tests" / "idiotsavant"
 SALIDA = candado_gpu.datos() / "t" / "lanzar"
 FONDO = "Q4_LANZAR_FONDO"
+# "fila ..." al principio o pegada a los puntos de pytest; no "1 fila por ..."
+FILAS = r"(?:^|(?<=[.sFExX]))(?P<fila>fila .*)"
 
 # Tandas de CPU: las que se venian corriendo a mano.
 TANDAS: dict[str, tuple[str, ...]] = {
@@ -240,7 +243,7 @@ def correr_pruebas(a: argparse.Namespace) -> None:
             t0, salida = time.time(), 0
             try:
                 correr_paso(panel, f"pytest {prueba.name}", cmd, log, a.tope, env=env,
-                            filas=r"(?P<fila>fila .*)")
+                            filas=FILAS)
             except SystemExit as e:
                 salida = 124 if "paso el tope" in str(e.code) else 1
             texto = log.read_text(errors="replace")
@@ -290,7 +293,7 @@ def correr_herramienta(a: argparse.Namespace) -> None:
         try:
             cmd = con_tope([sys.executable, str(script), *resto], a.memoria, a.nombre)
             correr_paso(panel, a.nombre, cmd, log,
-                        a.tope, env=env, filas=r"(?P<fila>fila .*)")
+                        a.tope, env=env, filas=FILAS)
         except SystemExit as e:
             panel.anotar(f"herramienta {a.nombre} MAL ({mmss(time.time() - t0)}; "
                          f"salida en {log})")
@@ -347,4 +350,4 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
-    principal(main)
+    panel_q4.principal(main)

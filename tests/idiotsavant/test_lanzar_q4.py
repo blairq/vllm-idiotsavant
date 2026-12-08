@@ -96,9 +96,10 @@ def test_filas_pegadas_a_los_puntos_llegan_al_panel(tmp_path, monkeypatch):
     panel = Panel("prueba", tmp_path / "avance.log")
     log = tmp_path / "salida.log"
     log.write_text("")
-    codigo = "print('..fila uno 1'); print('nada'); print('fila dos 2')"
+    codigo = ("print('..fila uno 1'); print('nada'); print('fila dos 2'); "
+              "print('r0: 81 lecturas, 1 fila por SK-55')")
     correr_paso(panel, "paso", [sys.executable, "-c", codigo], log, 30,
-                filas=r"(?P<fila>fila .*)")
+                filas=lz.FILAS)
     panel.cerrar()
     assert [r for r in panel.resultados if r.startswith("fila")] == ["fila uno 1",
                                                                     "fila dos 2"]
