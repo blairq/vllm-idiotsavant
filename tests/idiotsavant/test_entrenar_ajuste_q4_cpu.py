@@ -463,7 +463,7 @@ def test_lazo_cortado_y_retomado_da_lo_mismo(tmp_path, capsys):
         "paso-00001", "paso-00002", "paso-00003"]
     with pytest.raises(SystemExit, match="otra corrida"):
         _correr(datos, tmp_path / "b", "--tasa", "2e-4")
-    with pytest.raises(SystemExit, match="pendiente"):
+    with pytest.raises(SystemExit, match="pide --w4 y --ple4"):
         _correr(datos, tmp_path / "c", "--modo", "repartido")
     print(f"fila ajuste prueba lazo ok 3 pasos; cortada en el 1 y retomada: "
           f"{len(ta)} pares A/B iguales bit a bit; pérdida "

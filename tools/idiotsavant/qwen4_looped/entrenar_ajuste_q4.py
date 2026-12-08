@@ -200,7 +200,14 @@ def perdida_ventana(modelo, v: Ventana, dev: torch.device, tanda: int,
     pos = v.pos.to(dev, non_blocking=True)
     tgt = v.tgt.to(dev, non_blocking=True)
     h = modelo.model(input_ids=ids, use_cache=False)[0][0].index_select(0, pos)
-    w = modelo.lm_head.weight
+    return ce_por_tandas(h, tgt, modelo.lm_head.weight, tanda, con_acierto)
+
+
+def ce_por_tandas(h: torch.Tensor, tgt: torch.Tensor, w: torch.Tensor, tanda: int,
+                  con_acierto: bool = False) -> tuple[torch.Tensor, int]:
+    """(suma de la entropía cruzada de los estados ``h`` [n, H] contra ``tgt``,
+    aciertos del argmax si ``con_acierto``), el lm_head por tandas de filas y, con
+    gradiente, con recálculo de cada tanda."""
     total = h.new_zeros((), dtype=torch.float32)
     aciertos = 0
     for i in range(0, h.shape[0], tanda):
@@ -218,14 +225,21 @@ def perdida_ventana(modelo, v: Ventana, dev: torch.device, tanda: int,
 
 @torch.no_grad()
 def evaluar(modelo, ventanas: list[Ventana], dev, tanda: int) -> dict:
-    modelo.eval()
+    return evaluar_con(lambda v: perdida_ventana(modelo, v, dev, tanda, True),
+                       ventanas, modelo.train)
+
+
+@torch.no_grad()
+def evaluar_con(perdida, ventanas: list[Ventana], modo_entrenar) -> dict:
+    """``perdida(v)`` da (suma, aciertos) de una ventana; ``modo_entrenar(bool)``."""
+    modo_entrenar(False)
     suma = aciertos = n = 0
     for v in ventanas:
-        s, a = perdida_ventana(modelo, v, dev, tanda, con_acierto=True)
+        s, a = perdida(v)
         suma += float(s)
         aciertos += a
         n += v.n
-    modelo.train()
+    modo_entrenar(True)
     return {"perdida": suma / max(n, 1), "acierto": aciertos / max(n, 1), "tokens": n,
             "ventanas": len(ventanas)}
 
@@ -266,25 +280,40 @@ def rss_gib() -> tuple[float, float]:
     return v.get("VmRSS", float("nan")), v.get("VmHWM", float("nan"))
 
 
-def memoria(dev: torch.device) -> dict:
+def memoria(devs) -> dict:
+    """RSS y, por placa, picos de memoria asignada y reservada; ``placa_pico_gib`` y
+    ``placa_reservada_gib`` son el mayor de las placas."""
+    devs = devs if isinstance(devs, list | tuple) else [devs]
     rss, pico = rss_gib()
     m = {"rss_gib": round(rss, 1), "rss_pico_gib": round(pico, 1)}
-    if dev.type == "cuda":
-        m["placa_pico_gib"] = round(torch.cuda.max_memory_allocated(dev) / GIB, 1)
-        m["placa_reservada_gib"] = round(torch.cuda.max_memory_reserved(dev) / GIB, 1)
+    placas = [d for d in dict.fromkeys(devs) if d.type == "cuda"]
+    if placas:
+        asig = [round(torch.cuda.max_memory_allocated(d) / GIB, 1) for d in placas]
+        res = [round(torch.cuda.max_memory_reserved(d) / GIB, 1) for d in placas]
+        m["placa_pico_gib"], m["placa_reservada_gib"] = max(asig), max(res)
+        if len(placas) > 1:
+            m["placas_pico_gib"], m["placas_reservada_gib"] = asig, res
     return m
 
 
 def texto_memoria(m: dict) -> str:
-    placa = (f"placa pico {m['placa_pico_gib']} GiB (reservada "
-             f"{m['placa_reservada_gib']})" if "placa_pico_gib" in m else "placa -")
+    if "placas_pico_gib" in m:
+        placa = "placas pico " + ", ".join(
+            f"{a} ({r})" for a, r in zip(m["placas_pico_gib"],
+                                         m["placas_reservada_gib"], strict=True)) \
+            + " GiB (reservada)"
+    elif "placa_pico_gib" in m:
+        placa = (f"placa pico {m['placa_pico_gib']} GiB (reservada "
+                 f"{m['placa_reservada_gib']})")
+    else:
+        placa = "placa -"
     return f"{placa}; RSS {m['rss_gib']} GiB (pico {m['rss_pico_gib']})"
 
 
 # ------------------------------------------------------------------ estado
 
 
-CLAVES_HUELLA = ("rango", "alfa", "acumulacion", "epocas", "orden", "semilla",
+CLAVES_HUELLA = ("modo", "rango", "alfa", "acumulacion", "epocas", "orden", "semilla",
                  "tasa", "tasa_min_relativa", "calentamiento", "peso_decaimiento",
                  "largo_max", "pasos")
 
@@ -294,13 +323,16 @@ def huella_corrida(a, datos: str, base: str) -> dict:
             **{k: getattr(a, k) for k in CLAVES_HUELLA}}
 
 
-def huella_base(base: pathlib.Path) -> str:
-    """sha256 del config y del índice de la base (los pesos los fija su revisión)."""
+def huella_base(base: pathlib.Path, *otros: pathlib.Path | None) -> str:
+    """sha256 del config y del índice de la base (los pesos los fija su revisión) y,
+    en el modo repartido, de los del W4 y del manifiesto de la tabla int4g32m."""
     h = hashlib.sha256()
-    for n in ("config.json", "model.safetensors.index.json"):
-        p = base / n
-        if p.exists():
-            h.update(f"{n}:{sha_archivo(p)}\n".encode())
+    for d in (base, *[o for o in otros if o is not None]):
+        for n in ("config.json", "model.safetensors.index.json",
+                  "ple_int4g32m.json"):
+            p = d / n
+            if p.exists():
+                h.update(f"{d.name}/{n}:{sha_archivo(p)}\n".encode())
     return h.hexdigest()
 
 
@@ -356,9 +388,10 @@ def argumentos() -> argparse.ArgumentParser:
                     help="checkpoint bf16 de la base editada")
     ap.add_argument("--base-nombre", default=None,
                     help="id@revisión de la base para el adapter_config")
-    ap.add_argument("--datos", type=pathlib.Path, required=True,
-                    help="salida de ajuste_datos_q4.py")
-    ap.add_argument("--salida", type=pathlib.Path, required=True)
+    ap.add_argument("--datos", type=pathlib.Path, default=None,
+                    help="salida de ajuste_datos_q4.py (obligatorio para entrenar)")
+    ap.add_argument("--salida", type=pathlib.Path, default=None,
+                    help="(obligatorio para entrenar)")
     ap.add_argument("--estado", type=pathlib.Path, default=None,
                     help="carpeta del estado para reanudar [SALIDA/estado]")
     ap.add_argument("--dispositivo", default=None, help="[cuda si hay, si no cpu]")
@@ -391,20 +424,51 @@ def argumentos() -> argparse.ArgumentParser:
     ap.add_argument("--tiempo-max-min", type=float, default=0,
                     help="guarda y para después de esto")
     ap.add_argument("--hilos", type=int, default=0, help="hilos de CPU (0: torch)")
+    r = ap.add_argument_group("--modo repartido")
+    r.add_argument("--w4", type=pathlib.Path, default=None,
+                   help="checkpoint W4 servido (capa_NN con los expertos)")
+    r.add_argument("--ple4", type=pathlib.Path, default=None,
+                   help="carpeta con la tabla PLE int4g32m (ple_int4g32m.json)")
+    r.add_argument("--placas", default="cuda:0,cuda:1",
+                   help="dispositivos separados por coma (cpu,cpu para probar)")
+    r.add_argument("--corte", type=int, default=0,
+                   help="primera capa de la segunda placa [capas // 2 + 1]")
+    r.add_argument("--entradas", choices=("cpu", "placa"), default="cpu",
+                   help="dónde se guardan las entradas de cada capa")
+    r.add_argument("--trozo-atencion", type=int, default=512,
+                   help="consultas por trozo de la atención rala")
+    r.add_argument("--solo-cuenta", action="store_true",
+                   help="cuenta de memoria por placa y RAM, sin cargar nada")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     a = argumentos().parse_args(argv)
+    ar = None
+    if a.modo == "repartido":
+        # importa referencia, que al importarse cambia el top-k: antes de instalar
+        import ajuste_repartido_q4 as ar
     # en todos los modos: el desempate del indexador es el del servidor (DECISIONES 56)
     texto_topk = topk_q4.instalar()
     print(f"fila ajuste topk {'ok ' if topk_q4.instalada() else 'MAL'} {texto_topk}",
           flush=True)
     if not topk_q4.instalada():
         raise SystemExit("la selección del indexador no es la del servidor")
-    if a.modo == "repartido":
-        raise SystemExit("--modo repartido (2 o 3 RTX 3090, expertos en 4 bits): "
-                         "pendiente; ver el informe de diseño")
+    if ar is not None:
+        if a.w4 is None or a.ple4 is None:
+            raise SystemExit("--modo repartido pide --w4 y --ple4")
+        texto = ar.instalar_atencion()
+        bien = ar.atencion_instalada()
+        print(f"fila ajuste atencion {'ok ' if bien else 'MAL'} {texto}, trozos de "
+              f"{a.trozo_atencion}", flush=True)
+        if not bien:
+            raise SystemExit("la atención rala no quedó instalada")
+        if a.solo_cuenta:
+            return cuenta(a, ar)
+    elif a.solo_cuenta:
+        raise SystemExit("--solo-cuenta es del modo repartido")
+    if a.datos is None or a.salida is None:
+        raise SystemExit("faltan --datos y --salida")
     if a.acumulacion < 1 or a.epocas < 1 or a.rango < 1:
         raise SystemExit("--acumulacion, --epocas y --rango >= 1")
     for n in ("entrenamiento", "validacion"):
@@ -439,27 +503,69 @@ def main(argv: list[str] | None = None) -> int:
           flush=True)
 
     t0 = time.time()
-    modelo = cargar_modelo(a.base, dev, dtype, a.tabla_ple)
-    loras = ad.poner(modelo, a.rango, a.alfa, a.semilla)
-    recalcular_por_capa(modelo)
+    gdn = "fla" if importlib.util.find_spec("fla") else "torch (sin fla: lento)"
+    if ar is None:
+        modelo = cargar_modelo(a.base, dev, dtype, a.tabla_ple)
+        loras = ad.poner(modelo, a.rango, a.alfa, a.semilla)
+        recalcular_por_capa(modelo)
+        devs = [dev]
+        congelados = sum(p.numel() for p in modelo.parameters() if not p.requires_grad)
+        cfg_texto = getattr(modelo.config, "text_config", modelo.config)
+        descripcion = (f"{type(modelo).__name__} en {dev} ({a.dtype})")
+        detalle = (f"atención {cfg_texto._attn_implementation}, expertos "
+                   f"{getattr(cfg_texto, '_experts_implementation', None)}, GDN {gdn}")
+
+        def paso_ventana(v: Ventana, escala: float) -> float:
+            s, _ = perdida_ventana(modelo, v, dev, a.tanda_perdida)
+            (s * escala).backward()
+            return float(s.detach())
+
+        def evaluar_val() -> dict:
+            return evaluar(modelo, val, dev, a.tanda_perdida)
+
+        modo_entrenar = modelo.train
+    else:
+        placas = [torch.device(p) for p in a.placas.split(",")]
+        cuda = placas[0].type == "cuda"
+        mr = ar.ModeloRepartido(a.base, a.w4, a.ple4, placas, dtype, a.corte or None,
+                                a.entradas, a.trozo_atencion)
+        loras = ad.poner(mr.raiz, a.rango, a.alfa, a.semilla)
+        devs = mr.placas
+        congelados = sum(p.numel() for p in mr.raiz.parameters()
+                         if not p.requires_grad)
+        congelados += sum(p.numel() for p in mr.final.parameters())
+        expertos = sum(b.numel() * b.element_size() for n, b in mr.raiz.named_buffers()
+                       if ".mlp.experts." in n and n.rsplit(".", 1)[-1] in
+                       ("gu_p", "gu_s", "d_p", "d_s"))
+        descripcion = (f"repartido en {', '.join(map(str, placas))} (capas 0-"
+                       f"{mr.corte - 1} | {mr.corte}-{len(mr.capas) - 1}, cabeza en "
+                       f"{mr.dev_final}; {a.dtype})")
+        detalle = (f"expertos W4 de {a.w4.name} ({expertos / GIB:.2f} GiB "
+                   f"empaquetados, rotación moe bloque {mr.rot_moe[0]} y down_proj "
+                   f"bloque {mr.rot_down[0]}), tabla PLE int4g32m de {a.ple4.name} "
+                   f"por mmap, atención {ar.ATENCION}, GDN {gdn}, entradas de capa en "
+                   f"{a.entradas}")
+
+        def paso_ventana(v: Ventana, escala: float) -> float:
+            return mr.perdida_y_gradiente(v, escala, a.tanda_perdida)
+
+        def evaluar_val() -> dict:
+            return evaluar_con(lambda v: mr.perdida(v, a.tanda_perdida, True), val,
+                               mr.train)
+
+        modo_entrenar = mr.train
     params = ad.parametros(loras)
     n_entr = sum(p.numel() for p in params)
-    congelados = sum(p.numel() for p in modelo.parameters() if not p.requires_grad)
-    cfg_texto = getattr(modelo.config, "text_config", modelo.config)
-    print(f"fila ajuste modelo ok  {type(modelo).__name__} en {dev} ({a.dtype}), "
-          f"{len(loras)} lineales con LoRA r{a.rango} a{a.alfa:g}, {n_entr:,} "
-          f"entrenables, {congelados:,} congelados; atención "
-          f"{cfg_texto._attn_implementation}, expertos "
-          f"{getattr(cfg_texto, '_experts_implementation', None)}, GDN "
-          f"{'fla' if importlib.util.find_spec('fla') else 'torch (sin fla: lento)'}"
-          f"; carga "
-          f"{time.time() - t0:.0f} s; {texto_memoria(memoria(dev))}", flush=True)
+    print(f"fila ajuste modelo ok  {descripcion}, {len(loras)} lineales con LoRA "
+          f"r{a.rango} a{a.alfa:g}, {n_entr:,} entrenables, {congelados:,} congelados; "
+          f"{detalle}; carga {time.time() - t0:.0f} s; "
+          f"{texto_memoria(memoria(devs))}", flush=True)
     opt = torch.optim.AdamW(params, lr=a.tasa, betas=(0.9, 0.999),
                             weight_decay=a.peso_decaimiento, fused=cuda)
 
     grupos = grupos_de(entr, a.acumulacion, a.epocas, a.orden, a.semilla)
     total = min(len(grupos), a.pasos) if a.pasos else len(grupos)
-    huella = huella_corrida(a, huella_datos(a.datos), huella_base(a.base))
+    huella = huella_corrida(a, huella_datos(a.datos), huella_base(a.base, a.w4, a.ple4))
     paso = retomar(dir_estado, loras, opt, huella)
     if paso:
         print(f"fila ajuste retoma ok  desde el paso {paso} de {total} "
@@ -467,7 +573,7 @@ def main(argv: list[str] | None = None) -> int:
               flush=True)
     meta = {"versiones": {"torch": torch.__version__,
                           "transformers": __import__("transformers").__version__},
-            "placa": torch.cuda.get_device_name(dev) if cuda else None,
+            "placa": [torch.cuda.get_device_name(d) for d in devs] if cuda else None,
             "pasos_total": total, "huella": huella, "lineales": len(loras),
             "entrenables": n_entr}
     (a.salida / f"meta-paso{paso}.json").write_text(json.dumps(meta, indent=1))
@@ -481,7 +587,7 @@ def main(argv: list[str] | None = None) -> int:
         if not val:
             return
         t = time.time()
-        r = evaluar(modelo, val, dev, a.tanda_perdida)
+        r = evaluar_val()
         r["segundos"] = round(time.time() - t, 1)
         anotar({"validacion": en, **r})
         print(f"fila ajuste validacion paso {en} ok  pérdida {r['perdida']:.4f}, "
@@ -492,19 +598,18 @@ def main(argv: list[str] | None = None) -> int:
         validar(0)
     inicio, hechos, tiempos, tokens_s, perdidas = time.time(), 0, [], [], []
     picos: dict[str, float] = {}
-    modelo.train()
+    modo_entrenar(True)
     while paso < total:
         grupo = [entr[i] for i in grupos[paso]]
         n_tok = sum(v.n for v in grupo)
         if cuda:
-            torch.cuda.reset_peak_memory_stats(dev)
-            torch.cuda.synchronize(dev)
+            for d in devs:
+                torch.cuda.reset_peak_memory_stats(d)
+                torch.cuda.synchronize(d)
         t = time.time()
         suma = 0.0
         for v in grupo:
-            s, _ = perdida_ventana(modelo, v, dev, a.tanda_perdida)
-            (s / n_tok).backward()
-            suma += float(s.detach())
+            suma += paso_ventana(v, 1.0 / n_tok)
         norma = float(torch.nn.utils.clip_grad_norm_(params, a.recorte))
         tasa = tasa_en(paso, total, a)
         for g in opt.param_groups:
@@ -512,15 +617,20 @@ def main(argv: list[str] | None = None) -> int:
         opt.step()
         opt.zero_grad(set_to_none=True)
         if cuda:
-            torch.cuda.synchronize(dev)
+            for d in devs:
+                torch.cuda.synchronize(d)
         dt = time.time() - t
         paso += 1
         hechos += 1
         ent = sum(v.ids.numel() for v in grupo)
-        mem = memoria(dev)
+        mem = memoria(devs)
         for k in ("placa_pico_gib", "placa_reservada_gib"):
             if k in mem:
                 picos[k] = max(picos.get(k, 0.0), mem[k])
+        for k in ("placas_pico_gib", "placas_reservada_gib"):
+            if k in mem:
+                picos[k] = [max(x, y) for x, y in
+                            zip(picos.get(k, mem[k]), mem[k], strict=True)]
         perdida = suma / n_tok
         tiempos.append(dt)
         tokens_s.append(ent / dt)
@@ -557,7 +667,7 @@ def main(argv: list[str] | None = None) -> int:
         validar(paso)
         ad.guardar(a.salida / "adaptador", loras, a.rango, a.alfa, str(a.base_nombre))
     if hechos:
-        mem = memoria(dev) | picos
+        mem = memoria(devs) | picos
         med = sorted(tiempos)[len(tiempos) // 2]
         print(f"fila ajuste resumen {'ok ' if paso == total else '---'} {hechos} pasos "
               f"en esta corrida (hasta el {paso} de {total}); s/paso mediana {med:.1f}"
@@ -568,6 +678,29 @@ def main(argv: list[str] | None = None) -> int:
               + ("; adaptador en " + str(a.salida / "adaptador")
                  if paso == total else ""), flush=True)
     metricas.close()
+    return 0
+
+
+def cuenta(a, ar) -> int:
+    """``--solo-cuenta``: la memoria del modo repartido por placa y en RAM, de las
+    cabeceras (pesos, exactos) y de la fórmula de ``ar.cuenta_memoria``
+    (activaciones, ESTIMADAS), sin cargar pesos."""
+    n = len(a.placas.split(","))
+    c = ar.cuenta_memoria(a.base, a.w4, a.ple4, n, a.corte or None, a.largo_max,
+                          a.rango, a.tanda_perdida, a.entradas)
+    print(f"fila ajuste cuenta ok  ESTIMADA para ventanas de {c['largo']:,} tokens, "
+          f"corte {c['corte']}: expertos W4 {c['expertos_gib']:.2f} GiB, resto de las "
+          f"capas {c['resto_capas_gib']:.2f}, cabeza {c['cabeza_gib']:.2f}; LoRA "
+          f"{c['lora_parametros']:,} parámetros", flush=True)
+    for r, p in enumerate(c["placas"]):
+        print(f"fila ajuste cuenta placa {r} ok  capas {p['capas']}: pesos "
+              f"{p['pesos_gib']:.2f} + LoRA y Adam {p['lora_gib']:.2f} + entradas "
+              f"{p['entradas_gib']:.2f} + activaciones (estimadas) "
+              f"{p['activaciones_gib']:.2f} = {p['total_gib']:.2f} GiB (estimado)",
+              flush=True)
+    print(f"fila ajuste cuenta ram ok  entradas de capa {c['ram']['entradas_gib']:.2f}"
+          f" GiB + tabla PLE por mmap {c['ram']['tabla_ple_mmap_gib']:.2f} GiB (caché "
+          "de páginas, solo las filas leídas) (estimado)", flush=True)
     return 0
 
 

@@ -75,7 +75,8 @@ TANDAS: dict[str, tuple[str, ...]] = {
                 "test_chat_ids_q4.py", "test_pensar_q4.py", "test_huella_27b.py"),
     "opencode": ("test_opencode_q4.py",),
     "dflash2_entrenar": ("test_dflash2_entrenar_cpu.py",),
-    "ajuste": ("test_ajuste_datos_q4_cpu.py", "test_entrenar_ajuste_q4_cpu.py"),
+    "ajuste": ("test_ajuste_datos_q4_cpu.py", "test_entrenar_ajuste_q4_cpu.py",
+               "test_ajuste_repartido_q4_cpu.py"),
     "ple_lugar": ("test_ple_lugar_q4_cpu.py", "test_ple_int4_q4.py",
                   "test_decisiones_q4.py", "test_huella_27b.py"),
 }
@@ -158,7 +159,8 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "ajuste_datos": Herramienta("ajuste_datos_q4.py", False,
                                 "ventanas de agente -> ids y mascara de perdida"),
     "entrenar_ajuste": Herramienta("entrenar_ajuste_q4.py", True,
-                                   "LoRA del ajuste (--modo una-placa)", modelo=True),
+                                   "LoRA del ajuste (--modo una-placa o repartido)",
+                                   modelo=True),
     "fusionar_ajuste": Herramienta("fusionar_ajuste_q4.py", False,
                                    "adaptador LoRA -> base bf16 fusionada"),
 }
