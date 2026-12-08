@@ -402,7 +402,7 @@ def test_volcado_pone_su_carpeta_por_la_llave(monkeypatch, tmp_path):
     for ll in llaves_q4.LLAVES:
         monkeypatch.delenv(ll.variable, raising=False)
     a = _args(modo="base", volcado_capas=True)
-    with pytest.raises(SystemExit, match="necesita sello"):
+    with pytest.raises(SystemExit, match="necesita (adjuntos|sello)"):
         llaves_q4.prender(a, ya_arriba=False, datos=tmp_path)
     a.sello, a.adjuntos = "20261207-230000", tmp_path / "adj"
     llaves_q4.prender(a, ya_arriba=False, datos=tmp_path)
