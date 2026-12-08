@@ -475,11 +475,13 @@ def huella(ids: list[int], n: int = 300) -> str:
     return hashlib.sha1(",".join(map(str, ids[:n])).encode()).hexdigest()[:10]
 
 
-def medido(s, nombre: str, ids: list[int], max_tokens: int, limite: float) -> dict:
+def medido(s, nombre: str, ids: list[int], max_tokens: int, limite: float,
+           muestreo: dict | None = None) -> dict:
     """``generar`` con su propia lectura de /metrics antes y despues: agrega ``tpp``
     (tokens por paso de este pedido, 1 sin especular), ``acep`` y ``ms_paso``."""
     antes = s.metricas()
-    r = s.generar(nombre, ids, max_tokens, limite)
+    extra = {"muestreo": muestreo} if muestreo else {}
+    r = s.generar(nombre, ids, max_tokens, limite, **extra)
     e = especulacion(antes, s.metricas())
     r["tpp"], r["acep"] = e if e else (1.0, [])
     r["ms_paso"] = ms_paso(r["tpp"], r["tg"])
@@ -699,9 +701,10 @@ class Servidor:
         return out
 
     def generar(self, nombre: str, ids: list[int], max_tokens: int, limite: float,
-                logprobs: int | None = None):
+                logprobs: int | None = None, muestreo: dict | None = None):
         """Greedy por stream; corta al llegar a ``limite`` (reloj perf_counter). Con
-        ``logprobs``, el top de cada token generado en ``r["top"]`` ({id: logprob})."""
+        ``logprobs``, el top de cada token generado en ``r["top"]`` ({id: logprob}).
+        ``muestreo`` (temperature, top_p, top_k, seed) reemplaza al greedy."""
         cuerpo = {
             "model": "q4",
             "prompt": ids,
@@ -716,6 +719,7 @@ class Servidor:
         if logprobs:
             cuerpo["logprobs"] = logprobs
             cuerpo["return_tokens_as_token_ids"] = True
+        cuerpo.update(muestreo or {})
         top: list[dict[int, float]] = []
         self.panel.prueba = f"{nombre}: prefill de {len(ids)} tokens"
         t0 = time.perf_counter()
@@ -947,6 +951,44 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
              f"pp {r['pp']:6.0f} tok/s  gen {r['generados']} "
              f"de {TOKENS_LARGO}{' (cortado)' if r['cortado'] else ''}  "
              f"tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}")
+    p.prueba = "terminada"
+
+
+# Muestreo de la ficha oficial del Qwen4 con pensamiento (DECISIONES fila 42): la
+# aceptacion del uso real. La bateria sigue en greedy para que repita; esta fila es
+# aparte (--muestreo ficha), con semilla fija. Los mismos valores y semilla que
+# pensar_q4.FICHA["pensando"] y pensar_q4.SEMILLA.
+FICHA = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+         "presence_penalty": 0.0, "repetition_penalty": 1.0}
+SEMILLA_FICHA = 20261207
+
+
+def muestreo_ficha(s: Servidor, tk, a, fila: dict) -> None:
+    """Los pedidos de velocidad (documento + prosa y codigo, y los sueltos) otra vez,
+    con el muestreo de la ficha: tokens por paso, tg y hash de cada uno."""
+    p = s.panel
+    p.etapa("muestreo ficha", a.segundos)
+    limite = time.perf_counter() + a.segundos
+    muestreo = {**FICHA, "seed": SEMILLA_FICHA}
+    pedidos = {t: DOCUMENTO + "\n---\n\n" + x for t, x in PEDIDOS.items()}
+    pedidos.update(SUELTOS)
+    fila["muestreo"] = (f"ficha T={FICHA['temperature']} top_p={FICHA['top_p']} "
+                        f"top_k={FICHA['top_k']} seed={SEMILLA_FICHA}")
+    p.anotar(f"muestreo     {fila['muestreo']} (la bateria de arriba: greedy)")
+    for tipo, pedido in pedidos.items():
+        ids = prompt_ids(tk, pedido)
+        r = medido(s, f"ficha {tipo}", ids, a.max_tokens, limite, muestreo)
+        if r["pp"] is None:
+            p.anotar(f"ficha        {tipo}: MAL sin tiempo")
+            continue
+        fila[f"tpp_ficha_{tipo}"] = round(r["tpp"], 2)
+        fila[f"tg_ficha_{tipo}"] = round(r["tg"], 1) if r["tg"] else ""
+        fila[f"hash_ficha_{tipo}"] = huella(r["ids"])
+        ok = bool(r["acep"]) and r["generados"] > 1
+        p.anotar(f"ficha        {'ok ' if ok else 'MAL'} {tipo:6s} prompt {r['prompt']}"
+                 f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}"
+                 f"  tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  "
+                 f"hash {fila[f'hash_ficha_{tipo}']}")
     p.prueba = "terminada"
 
 
@@ -1910,10 +1952,16 @@ def main() -> None:
     ap.add_argument("--esfuerzo", choices=("low", "high"),
                     help="reasoning_effort de los pedidos de velocidad (por defecto "
                     "high con dflash, low en los otros; la coherencia va con low)")
+    ap.add_argument("--muestreo", choices=("greedy", "ficha"), default="greedy",
+                    help="ficha: despues de la bateria greedy, los pedidos de "
+                    "velocidad otra vez con el muestreo de la ficha del Qwen4 "
+                    "(T=1.0, top_p 0.95, top_k 20, semilla fija); solo dflash")
     llaves_q4.agregar(ap)
     a = ap.parse_args()
     if a.es and a.modo != "dflash":
         ap.error("--es va con dflash (los otros modos ya van en castellano)")
+    if a.muestreo == "ficha" and (a.modo != "dflash" or a.kl):
+        ap.error("--muestreo ficha va con dflash y sin --kl")
     global ESFUERZO
     ESFUERZO = esfuerzo(a)
     usar_textos(idioma(a))
@@ -1928,7 +1976,8 @@ def main() -> None:
     # Los registros llevan la configuracion entera (modo, llaves y tap): dos corridas
     # de la tanda con el mismo modo no se pisan.
     config = llaves_q4.configuracion(a)
-    nombre = config + ("+kl" if a.kl else "") + ("+decode" if a.kl_decode else "")
+    nombre = (config + ("+kl" if a.kl else "") + ("+decode" if a.kl_decode else "")
+              + ("+ficha" if a.muestreo == "ficha" else ""))
     referencia = None
     if a.igual_que:
         if a.kl:
@@ -2020,6 +2069,8 @@ def main() -> None:
             bateria(s, tk, a, fila)
             velocidad_larga(s, a, fila, *largos)
             largos_nuevos(s, a, fila, tk)
+            if a.muestreo == "ficha":
+                muestreo_ficha(s, tk, a, fila)
             if referencia is not None:
                 comparar_respuestas(referencia, fila, panel)
             if not a.ya_arriba:
@@ -2054,7 +2105,10 @@ def main() -> None:
                 "calentamiento_1k5", "pp_calentamiento",
                 "pp_largos_nuevos", "hash_prosa_repite", "huella_autotune",
                 "repite_lp", "idioma", "esfuerzo", "pp_funcion", "tg_funcion",
-                "tpp_funcion", "ms_paso_funcion", "hash_funcion"]
+                "tpp_funcion", "ms_paso_funcion", "hash_funcion", "muestreo",
+                "tpp_ficha_prosa", "tg_ficha_prosa", "hash_ficha_prosa",
+                "tpp_ficha_codigo", "tg_ficha_codigo", "hash_ficha_codigo",
+                "tpp_ficha_funcion", "tg_ficha_funcion", "hash_ficha_funcion"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 

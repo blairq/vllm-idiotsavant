@@ -1029,6 +1029,62 @@ def test_generar_lee_los_logprobs_del_stream():
     assert r["top"] == []
 
 
+def test_muestreo_ficha_va_en_el_pedido_y_en_la_fila():
+    """--muestreo ficha (DECISIONES fila 42): los pedidos de velocidad otra vez con
+    T=1.0, top_p 0.95, top_k 20 y la semilla fija en el cuerpo del pedido; sin
+    muestreo, el cuerpo sigue en greedy. Tokens por paso, tg y hash por pedido en la
+    fila, y una fila ok por pedido en el panel."""
+    import io
+
+    s = pq.Servidor("http://x", PanelFalso())
+    cuerpos = []
+
+    def post(ruta, cuerpo, timeout, stream=False):
+        cuerpos.append(dict(cuerpo))
+        trozos = [{"choices": [{"text": "a", "token_ids": [7]}]},
+                  {"choices": [{"text": "b", "token_ids": [9]}]}]
+        lineas = [f"data: {json.dumps(t)}\n".encode() for t in trozos]
+        return io.BytesIO(b"".join(lineas + [b"data: [DONE]\n"]))
+
+    s._post = post
+    s.generar("x", [1], 2, 1e18)
+    assert cuerpos[-1]["temperature"] == 0 and "seed" not in cuerpos[-1]
+    s.generar("x", [1], 2, 1e18, muestreo={**pq.FICHA, "seed": pq.SEMILLA_FICHA})
+    c = cuerpos[-1]
+    assert (c["temperature"], c["top_p"], c["top_k"]) == (1.0, 0.95, 20)
+    assert c["seed"] == pq.SEMILLA_FICHA and c["stream"]
+
+    class ConMetricas(ServidorDeBateria):
+        def __init__(self):
+            super().__init__()
+            self.n, self.muestreos = 0, []
+
+        def metricas(self):
+            self.n += 1
+            return {D: [10.0 * self.n], A: [20.0 * self.n], P: [9.0 * self.n]}
+
+        def generar(self, nombre, ids, max_tokens, limite, logprobs=None,
+                    muestreo=None):
+            self.muestreos.append(muestreo)
+            return super().generar(nombre, ids, max_tokens, limite, logprobs)
+
+    falso, fila = ConMetricas(), {}
+    try:
+        pq.usar_textos("en")
+        pq.muestreo_ficha(falso, TokenizerFalso(),
+                          SimpleNamespace(segundos=60, max_tokens=8), fila)
+        tipos = [*pq.PEDIDOS, *pq.SUELTOS]
+    finally:
+        pq.usar_textos("es")
+    assert [p[0] for p in falso.pedidos] == [f"ficha {t}" for t in tipos]
+    assert all(m == {**pq.FICHA, "seed": pq.SEMILLA_FICHA} for m in falso.muestreos)
+    for t in tipos:
+        assert fila[f"tpp_ficha_{t}"] == 3.0 and fila[f"hash_ficha_{t}"]
+    assert "seed=20261207" in fila["muestreo"]
+    filas = [f for f in falso.panel.filas if f.startswith("ficha")]
+    assert len(filas) == len(tipos) and all(f[13:16] == "ok " for f in filas)
+
+
 # ───────────── registro_servidor: prefijos de rango cruzados ─────────────
 def test_registro_servidor_atribuye_los_prefijos_cruzados():
     """Renglones reales de C2 (07-12): el texto va con el primer prefijo y el renglon

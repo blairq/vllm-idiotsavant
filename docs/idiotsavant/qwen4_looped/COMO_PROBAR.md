@@ -355,7 +355,14 @@ aparte y opcional. `--esfuerzo low|high`: por defecto `high` con dflash (en
 codifica con thinking medio y el Qwen4 no tiene medio, así que alto) y `low` en base y
 `mtpN` (los hashes de la candidata); la coherencia va siempre con `low`. La fila
 `textos` dice siempre el nivel. El 2,41 de tokens por paso de ESTADO se midió con
-`low`: no se compara con las corridas `high`. Columnas `idioma` y `esfuerzo` en
+`low`: no se compara con las corridas `high`. La batería va en greedy (para que
+repita); `--muestreo ficha` (solo dflash, opcional) suma después la sección `ficha`:
+los mismos pedidos de velocidad otra vez con el muestreo de la ficha oficial del Qwen4
+con pensamiento (T=1.0, top_p 0,95, top_k 20, los de `pensar_q4.FICHA["pensando"]`) y
+semilla fija 20261207: filas `muestreo` y `ficha` (tokens por paso, tg y hash por
+pedido), columnas `muestreo`, `tpp_ficha_*`, `tg_ficha_*`, `hash_ficha_*`, y registro
+con `+ficha`. Es la aceptación del uso real (en greedy hubo loops literales en el
+pensamiento). Prueba CPU: `test_muestreo_ficha_va_en_el_pedido_y_en_la_fila`. Columnas `idioma` y `esfuerzo` en
 `pruebas.tsv`. Los hashes y números de dflash
 anteriores (castellano) no se comparan con estos. Base y `mtpN` siguen en castellano
 (los hashes de la candidata). Prueba CPU: `test_pruebas_q4.py` (`test_idioma_de_la_bateria`,
