@@ -356,8 +356,9 @@ def todo() -> None:
     panel = Panel("capas", TRABAJO / "avance.log")
     import candado_gpu
 
-    candado_gpu.tomar_en_panel(panel, "capas_q4 todo")
-    candado_gpu.revisar_placas(panel)
+    espera = candado_gpu.espera_de_cola()
+    candado_gpu.tomar_en_panel(panel, "capas_q4 todo", espera)
+    candado_gpu.revisar_placas(panel, espera=min(espera, 120))
     import llaves_q4
 
     llaves_q4.revisar_vllm(panel)
@@ -392,7 +393,7 @@ def main() -> None:
         from panel_q4 import al_fondo
 
         if a.fondo:
-            candado_gpu.antes_del_fondo()
+            candado_gpu.antes_del_fondo(cola=True)
         al_fondo(TRABAJO / "avance.log")
         todo()
     elif a.que == "ref":
