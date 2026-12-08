@@ -131,6 +131,29 @@ Para retomar después de una parada o un corte: el mismo `correr NOMBRE --fondo`
 Retoma en la etapa abierta sin rehacer lo hecho. `--desde ETAPA` rehace desde esa
 etapa; `--hasta ETAPA` para al cerrarla.
 
+## El modelo base no se toca
+
+- El RSI escribe, renombra y borra **solo** dentro de `datos/t/rsi/NOMBRE/` (y en el
+  temporal del `ensayo`). Todas las escrituras pasan por una guarda (`seguro` en
+  `rsi_q4.py`). La guarda resuelve los enlaces y para con `BASE_PROTEGIDA` en tres
+  casos: un destino fuera de la corrida, un enlace que sale de ella, o un archivo que
+  comparte inodo con otro nombre (enlace duro). A las herramientas del fork se les
+  revisa `--salida` y `--trabajo` antes de lanzarlas.
+- Cada vuelta arma su servible en su propia carpeta, con enlaces simbólicos (nunca
+  enlaces duros). Esa carpeta nunca se abre para escribir encima de lo que enlaza.
+  Adoptar solo mueve el puntero `actual`. El modelo anterior y la base quedan
+  intactos y siguen servibles. Antes de mover el puntero se comprueba que el
+  servible esté completo: sin enlaces rotos, con config, con el índice y sus
+  archivos, con `cabeza/` si la trae y con el borrador accesible.
+- Si el engine no queda sano con el modelo nuevo en `tope_subir_min`, el puntero
+  vuelve al anterior, el engine se sube con ese y la corrida para con `SERVIDOR`.
+- Al crear la corrida se guarda `base_huella.json`: tamaño, inodo, mtime y sha256 de
+  las cabeceras y de los archivos chicos de cada modelo de partida, sin leer los
+  pesos. Se vuelve a comprobar antes de cada reinicio del engine y al cerrar cada
+  vuelta. Si algo cambió, la corrida para con `BASE_CAMBIO`. `chequear` y `ensayo`
+  muestran la fila `base intacta`.
+- `limpiar` solo desenlaza dentro de la corrida y nunca sigue un enlace.
+
 ## Cómo leer el resultado
 
 En `datos/t/rsi/NOMBRE/`:
@@ -168,6 +191,8 @@ En `datos/t/rsi/NOMBRE/`:
 | `SIN_OPERADOR` | Hacía falta el operador y el servidor no respondió | Revisar el servidor y retomar |
 | `SERVIDOR` | El servidor no bajó, no volvió sano o falló su comando | Revisar el servidor a mano y retomar |
 | `HUELLA` | Las tareas cambiaron desde que empezó la corrida | Usar otro NOMBRE |
+| `BASE_PROTEGIDA` | Algo quiso escribir o borrar fuera de la corrida | No se escribió nada. Es un error del script: no seguir sin revisarlo |
+| `BASE_CAMBIO` | El modelo base cambió desde que se creó la corrida | El puntero quedó en lo último sano. Restaurar la base o crear otra corrida |
 | `APARTADAS` | Una trayectoria era de una tarea apartada | Es un error del script: no seguir sin revisarlo |
 
 ## Qué está probado y qué no

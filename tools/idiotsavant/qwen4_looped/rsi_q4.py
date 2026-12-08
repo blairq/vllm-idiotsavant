@@ -61,6 +61,7 @@ import re
 import shutil
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -134,6 +135,13 @@ QUE_HACER = {
     "SERVIDOR": "El servidor no hizo lo pedido (no bajó antes de entrenar, no "
                 "volvió a estar sano o falló su comando). Ver el motivo, revisar "
                 "el servidor a mano y volver a lanzar `correr`.",
+    "BASE_PROTEGIDA": "Algo del RSI quiso escribir o borrar fuera de la carpeta "
+                      "de la corrida (el modelo base, datos/q4-*, el engine). "
+                      "No se escribió nada. Es un error del script: no seguir "
+                      "sin revisarlo.",
+    "BASE_CAMBIO": "El modelo base cambió desde que se creó la corrida (el motivo "
+                   "dice qué archivos). El puntero quedó en lo último sano. "
+                   "Restaurar la base o crear una corrida nueva.",
     "HARDWARE": "El hardware declarado en la configuración no es uno que la "
                 "cuenta del entrenador cubra (hoy: 2 placas de 24 GiB), o la "
                 "cuenta no entra. No se empieza.",
@@ -208,11 +216,81 @@ class CorteSimulado(BaseException):
     """Un corte a mitad de etapa en ``--simular`` (como un kill)."""
 
 
+# ------------------------------------------------------------ la guarda
+
+# Las únicas carpetas donde el RSI escribe, renombra o borra: la de la corrida y
+# los temporales propios (``permitir``). Todo lo demás (el modelo base, el repo
+# del modelo, datos/q4-*, la carpeta del engine) es de solo lectura para el RSI.
+_PERMITIDAS: list[str] = []
+
+
+def permitir(raiz: pathlib.Path) -> None:
+    r = os.path.realpath(raiz)
+    if r not in _PERMITIDAS:
+        _PERMITIDAS.append(r)
+
+
+def _adentro(real: str) -> bool:
+    return any(real == r or real.startswith(r + os.sep) for r in _PERMITIDAS)
+
+
+def seguro(ruta: pathlib.Path, borrar: bool = False) -> pathlib.Path:
+    """``ruta`` si se puede escribir (o, con ``borrar``, desenlazar) sin tocar nada
+    fuera de la corrida; si no, ``Parada("BASE_PROTEGIDA")``. Resuelve la carpeta
+    (enlaces incluidos); para escribir, además, ``ruta`` no puede ser un enlace que
+    salga de la corrida ni un archivo con otro nombre (enlace duro): escribirlo
+    cambiaría el original. Borrar un enlace o un enlace duro solo quita el nombre."""
+    ruta = pathlib.Path(ruta)
+    final = os.path.join(os.path.realpath(ruta.parent), ruta.name)
+    if not _adentro(final):
+        raise Parada("BASE_PROTEGIDA", f"{ruta}: queda en {final}, fuera de la "
+                                       f"corrida")
+    if borrar:
+        return ruta
+    if os.path.islink(final) and not _adentro(os.path.realpath(final)):
+        raise Parada("BASE_PROTEGIDA", f"{ruta}: es un enlace a "
+                                       f"{os.path.realpath(final)}; escribirlo "
+                                       f"cambiaría el original")
+    if os.path.isfile(final) and os.stat(final).st_nlink > 1:
+        raise Parada("BASE_PROTEGIDA", f"{ruta}: comparte el archivo físico con "
+                                       f"otro nombre (enlace duro); no se abre para "
+                                       f"escribir")
+    return ruta
+
+
+def crear_dir(ruta: pathlib.Path) -> pathlib.Path:
+    seguro(ruta).mkdir(parents=True, exist_ok=True)
+    return ruta
+
+
+def borrar(ruta: pathlib.Path) -> None:
+    """Desenlaza ``ruta`` (archivo, enlace o carpeta entera): nunca sigue un enlace
+    (``rmtree`` quita los enlaces de adentro sin entrar)."""
+    seguro(ruta, borrar=True)
+    if ruta.is_symlink() or ruta.is_file():
+        ruta.unlink()
+    elif ruta.is_dir():
+        shutil.rmtree(ruta)
+
+
+def enlazar(ruta: pathlib.Path, destino: pathlib.Path) -> None:
+    seguro(ruta).symlink_to(destino)
+
+
+def revisar_salidas(cmd: list[str]) -> None:
+    """Las rutas de salida de una herramienta (``--salida``, ``--trabajo``) quedan
+    adentro de la corrida antes de lanzarla."""
+    for i, x in enumerate(cmd[:-1]):
+        if x in ("--salida", "--trabajo"):
+            seguro(pathlib.Path(cmd[i + 1]))
+
+
 # ------------------------------------------------------------ archivos
 
 def escribir_json(ruta: pathlib.Path, dato) -> None:
-    ruta.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ruta.with_name(ruta.name + ".tmp")
+    crear_dir(ruta.parent)
+    tmp = seguro(ruta.with_name(ruta.name + ".tmp"))
+    seguro(ruta)
     tmp.write_text(json.dumps(dato, indent=1, ensure_ascii=False, sort_keys=True)
                    + "\n", encoding="utf-8")
     os.replace(tmp, ruta)
@@ -225,8 +303,8 @@ def leer_json(ruta: pathlib.Path, defecto=None):
 
 
 def anexar(ruta: pathlib.Path, dato: dict) -> None:
-    ruta.parent.mkdir(parents=True, exist_ok=True)
-    with open(ruta, "a", encoding="utf-8") as f:
+    crear_dir(ruta.parent)
+    with open(seguro(ruta), "a", encoding="utf-8") as f:
         f.write(json.dumps(dato, ensure_ascii=False, sort_keys=True) + "\n")
 
 
@@ -304,9 +382,11 @@ def correr_procesos(cmds: list[list[str]], registro: pathlib.Path, tope_s: float
     pasa ``tope_s``. Levanta ``Parada`` con el motivo. Con ``scope`` cada uno va en
     un scope de usuario con MemoryMax = ``ram_gb`` y sin swap: si se pasa, muere
     él y no la máquina."""
-    registro.parent.mkdir(parents=True, exist_ok=True)
+    crear_dir(registro.parent)
     env = {**os.environ, **(entorno or {})}
-    log = open(registro, "a", encoding="utf-8")  # noqa: SIM115
+    for c in cmds:
+        revisar_salidas(c)
+    log = open(seguro(registro), "a", encoding="utf-8")  # noqa: SIM115
     procs, nombres = [], {}
     try:
         for c in cmds:
@@ -485,7 +565,7 @@ class _ConOpencode(Servidor):
         import fabrica_correr_q4 as FC
 
         carpeta = self.ctx.corrida.raiz / "servidor" / self.modelo["nombre"]
-        carpeta.mkdir(parents=True, exist_ok=True)
+        crear_dir(carpeta)
         c, m = self.pila.enter_context(FC.servidor(
             self.motor.a, self.motor.datos, self.ctx.panel, carpeta))
         self.motor.config, self.motor.modelo_agente = c, m
@@ -545,8 +625,17 @@ class ServidorEngine(_ConOpencode):
         return self.ctx.corrida.raiz / self.conf.get("puntero", "actual")
 
     def cambiar_modelo(self, modelo: dict) -> None:
+        """Antes de mover el puntero: el servible nuevo completo. El anterior
+        queda anotado para volver si el nuevo no levanta."""
+        ok, texto = verificar_servible(pathlib.Path(modelo["servible"]),
+                                       self.conf.get("borrador"))
+        if not ok:
+            raise Parada("SERVIDOR", f"{modelo['nombre']}: servible incompleto, el "
+                                     f"puntero no se mueve: {texto}")
+        p = self.puntero()
+        self.anterior = os.path.realpath(p) if p.is_symlink() else None
         super().cambiar_modelo(modelo)
-        apuntar(self.puntero(), pathlib.Path(modelo["servible"]))
+        apuntar(p, pathlib.Path(modelo["servible"]))
 
     def _comando(self, clave: str) -> None:
         cmd = list(self.conf.get(clave) or [])
@@ -562,28 +651,70 @@ class ServidorEngine(_ConOpencode):
         lo usa; si no, lo baja y lo sube para que lea el puntero."""
         registro = self.ctx.corrida.raiz / "engine.json"
         ultimo = (leer_json(registro, {}) or {}).get("servible")
+        ultimo = os.path.realpath(ultimo) if ultimo else None
+        este = os.path.realpath(self.modelo["servible"])
         if (ultimo is None and self.modelo.get("vuelta") == 0
                 and self.revisar_puntero()[0]):
             # El modelo de partida: el dueño reinició el engine con el puntero
             # (que ya daba este servible al crear la corrida), como pide chequear.
-            ultimo = self.modelo["servible"]
+            ultimo = este
         sano = self.salud()[0]
-        if sano and ultimo != self.modelo["servible"]:
+        if sano and ultimo != este:
+            self._base_o_volver()
             self._comando("bajar")
             sano = False
         if not sano:
-            self._comando("subir")
-            tope = time.time() + 60 * float(self.conf.get("tope_subir_min", 30))
-            while not self.salud()[0]:
-                if time.time() > tope:
-                    raise Parada("SERVIDOR", "el engine no volvió a estar sano en "
-                                             f"{self.conf.get('tope_subir_min', 30)} "
-                                             f"min")
-                time.sleep(10)
-        escribir_json(registro, {"servible": self.modelo["servible"],
+            self._base_o_volver()
+            if not self._reiniciar():
+                self._volver(registro)
+        escribir_json(registro, {"servible": este,
                                  "nombre": self.modelo["nombre"]})
         self.motor.a.ya_arriba = True
         self._entrar()
+
+    def _base_o_volver(self) -> None:
+        """La base intacta antes de reiniciar; si cambió, el puntero vuelve a lo
+        último sano y la corrida para (``BASE_CAMBIO``)."""
+        try:
+            revisar_base(self.ctx)
+        except Parada:
+            anterior = getattr(self, "anterior", None)
+            if anterior:
+                apuntar(self.puntero(), pathlib.Path(anterior))
+            raise
+
+    def _reiniciar(self) -> bool:
+        """``subir`` y esperar salud hasta el tope; False si no quedó sano."""
+        try:
+            self._comando("subir")
+        except Parada:
+            return False
+        tope = time.time() + 60 * float(self.conf.get("tope_subir_min", 30))
+        while not self.salud()[0]:
+            if time.time() > tope:
+                return False
+            time.sleep(10)
+        return True
+
+    def _volver(self, registro: pathlib.Path) -> None:
+        """El modelo nuevo no levantó: el puntero vuelve al anterior, el engine se
+        sube con ese y la corrida para. El dueño no se queda sin servicio."""
+        nombre = self.modelo["nombre"]
+        anterior = getattr(self, "anterior", None)
+        if not anterior or anterior == os.path.realpath(self.modelo["servible"]):
+            raise Parada("SERVIDOR", f"el engine no quedó sano con {nombre} y no hay "
+                                     f"un modelo anterior al que volver")
+        apuntar(self.puntero(), pathlib.Path(anterior))
+        with contextlib.suppress(Parada):
+            self._comando("bajar")
+        ok = self._reiniciar()
+        escribir_json(registro, {"servible": anterior, "nombre": "anterior"}
+                      if ok else {})
+        raise Parada("SERVIDOR", f"el engine no quedó sano con {nombre} en "
+                                 f"{self.conf.get('tope_subir_min', 30)} min: el "
+                                 f"puntero volvió a {anterior} y el engine "
+                                 f"{'está arriba con ese' if ok else
+                                    'TAMPOCO levantó con ese'}")
 
     def bajar(self) -> None:
         self.pila.close()
@@ -650,6 +781,138 @@ def memoria_docker(texto: str) -> tuple[float | None, str]:
     return float(m.group(1)) * _UNIDADES[m.group(2)], "docker stats"
 
 
+# ------------------------------------------------------------ la base intacta
+
+NO_HUELLA = ("README.md", "LICENSE")
+DIRS_HUELLA = ("cabeza", "dflash2")
+SHA_CHICO = 4 * 2**20
+
+
+def archivos_base(d: pathlib.Path) -> list[pathlib.Path]:
+    """Lo que forma un modelo: los archivos de arriba (sin ocultos ni README) y
+    los de ``cabeza/`` y ``dflash2/``; las demás carpetas (código, receta) no."""
+    if d.is_file():
+        return [d]
+    out = []
+    for p in sorted(d.iterdir()):
+        if p.name.startswith(".") or p.name in NO_HUELLA:
+            continue
+        if p.is_file():
+            out.append(p)
+        elif p.is_dir() and p.name in DIRS_HUELLA:
+            out += sorted(x for x in p.rglob("*") if x.is_file())
+    return out
+
+
+def _sha_archivo(f: pathlib.Path) -> str | None:
+    """sha256 de la cabecera de un .safetensors o del archivo entero si es chico;
+    None para los grandes que no son safetensors (se comparan por stat)."""
+    with f.open("rb") as fh:
+        if f.suffix == ".safetensors":
+            n = struct.unpack("<Q", fh.read(8))[0]
+            return hashlib.sha256(fh.read(n)).hexdigest()
+        if f.stat().st_size <= SHA_CHICO:
+            return hashlib.sha256(fh.read()).hexdigest()
+    return None
+
+
+def huella_base(rutas: dict[str, str]) -> dict:
+    """Tamaño, inodo, mtime y sha256 (cabeceras y archivos chicos) de cada
+    archivo de los modelos de partida, sin leer los pesos."""
+    out: dict = {}
+    vistas: set[str] = set()
+    for nombre, r in sorted(rutas.items()):
+        real = os.path.realpath(r)
+        if real in vistas:
+            continue
+        vistas.add(real)
+        d = pathlib.Path(r)
+        if not d.exists():
+            out[nombre] = None
+            continue
+        for f in archivos_base(d):
+            st = f.stat()
+            rel = f.relative_to(d) if d.is_dir() else f.name
+            out[f"{nombre}:{rel}"] = [st.st_size, st.st_ino, st.st_mtime_ns,
+                                      _sha_archivo(f)]
+    return out
+
+
+def rutas_base(conf: dict) -> dict[str, str]:
+    if conf.get("base"):
+        return conf["base"]
+    vig = (conf.get("vigente_inicial") or {}).get("servible")
+    return {**(conf.get("modelos") or {}), **({"vigente_inicial": vig} if vig
+                                                else {})}
+
+
+def diferencias_base(antes: dict, ahora: dict) -> list[str]:
+    out = []
+    for k in sorted(set(antes) | set(ahora)):
+        if antes.get(k) != ahora.get(k):
+            que = ("falta" if k not in ahora else "nuevo" if k not in antes
+                   else "cambió")
+            out.append(f"{k}: {que}")
+    return out
+
+
+def revisar_base(ctx) -> int:
+    """La base como al crear la corrida; si no, ``Parada("BASE_CAMBIO")``.
+    Devuelve cuántos archivos revisó."""
+    guardada = leer_json(ctx.corrida.raiz / "base_huella.json")
+    if guardada is None:
+        return 0
+    ahora = huella_base(rutas_base(ctx.corrida.conf))
+    dif = diferencias_base(guardada, ahora)
+    if dif:
+        raise Parada("BASE_CAMBIO", f"{len(dif)} diferencias con la huella de la "
+                                    f"base: {dif[:3]}")
+    return len(ahora)
+
+
+def fila_base(ctx) -> str:
+    """Fila de ``chequear`` y ``ensayo``: la base igual que al crear."""
+    if not (ctx.corrida.raiz / "base_huella.json").is_file():
+        n = len(huella_base(rutas_base(ctx.corrida.conf)))
+        return (f"ok  base intacta: la corrida no existe todavía; al crearla se "
+                f"guarda la huella de {n} archivos")
+    try:
+        n = revisar_base(ctx)
+    except Parada as p:
+        return f"MAL base intacta: {p.codigo} {p.motivo}"
+    return (f"ok  base intacta: {n} archivos con el mismo tamaño, inodo, mtime y "
+            f"sha256 de cabeceras que al crear la corrida")
+
+
+def verificar_servible(serv: pathlib.Path, borrador: str | None = None
+                       ) -> tuple[bool, str]:
+    """Completo para servir: sin enlaces rotos, config, índice con todos sus
+    archivos, ``cabeza/`` si la trae y el borrador accesible."""
+    if not serv.is_dir():
+        return False, f"no existe {serv}"
+    rotos = [p.name for p in serv.iterdir() if not p.exists()]
+    if rotos:
+        return False, f"enlaces rotos {rotos[:3]}"
+    if not (serv / "config.json").is_file():
+        return False, "sin config.json"
+    try:
+        mapa = json.loads((serv / "model.safetensors.index.json").read_text())[
+            "weight_map"]
+    except (OSError, ValueError, KeyError) as e:
+        return False, f"índice ilegible ({type(e).__name__})"
+    faltan = sorted({f for f in mapa.values() if not (serv / f).is_file()})
+    if faltan:
+        return False, f"el índice nombra archivos que faltan {faltan[:3]}"
+    cab = serv / "cabeza"
+    if cab.exists() and not any(cab.glob("*.safetensors")):
+        return False, "cabeza/ sin pesos"
+    if borrador and not (pathlib.Path(borrador) / "config.json").is_file():
+        return False, f"borrador sin config.json en {borrador}"
+    return True, (f"{len(set(mapa.values()))} archivos del índice, cabeza "
+                  f"{'sí' if cab.exists() else 'no'}, borrador "
+                  f"{'ok' if borrador else 'no configurado'}")
+
+
 def cabeza_de(servible: pathlib.Path) -> pathlib.Path | None:
     """La cabeza int8 (``cabeza/``) que el engine toma de ``<modelo>/cabeza``: la
     del servible vigente pasa al nuevo (el ajuste no toca el lm_head)."""
@@ -659,7 +922,8 @@ def cabeza_de(servible: pathlib.Path) -> pathlib.Path | None:
 
 def apuntar(enlace: pathlib.Path, destino: pathlib.Path) -> None:
     """``enlace`` -> ``destino`` de una vez (enlace nuevo al lado y rename)."""
-    tmp = enlace.with_name(enlace.name + ".nuevo")
+    tmp = seguro(enlace.with_name(enlace.name + ".nuevo"))
+    seguro(enlace, borrar=True)
     if tmp.is_symlink() or tmp.exists():
         tmp.unlink()
     tmp.symlink_to(destino.resolve())
@@ -681,6 +945,7 @@ def placas_libres(tope_mib: int = 1024) -> tuple[bool, str]:
 class Corrida:
     def __init__(self, raiz: pathlib.Path) -> None:
         self.raiz = raiz
+        permitir(raiz)
 
     @property
     def conf(self) -> dict:
@@ -844,10 +1109,7 @@ class Ordenes:
         if usan:
             raise Parada("LIMPIAR", f"{ident} lo usan enlaces de la corrida: "
                                     f"{usan[:3]}")
-        if ruta.is_symlink() or ruta.is_file():
-            ruta.unlink()
-        elif ruta.is_dir():
-            shutil.rmtree(ruta)
+        borrar(ruta)
         anexar(ctx.corrida.raiz / "creados.jsonl",
                {"id": ident, "borrado": True, "gb": lista[ident]["gb"],
                 "t": time.time()})
@@ -1077,15 +1339,16 @@ class MotorSimulado(Motor):
 
     def bajar(self, d: dict) -> str:
         if d["tipo"] == "filas":
-            self.filas().mkdir(parents=True, exist_ok=True)
-            shutil.copy(self.espejo / "filas.jsonl", self.filas() / "filas.jsonl")
+            crear_dir(self.filas())
+            shutil.copy(self.espejo / "filas.jsonl",
+                        seguro(self.filas() / "filas.jsonl"))
             return "filas bajadas"
         img = d["id"].split(":", 1)[1]
         if img not in self.e.get("imagenes_en_espejo", []):
             raise RuntimeError(f"el registro no tiene {img}")
         f = self.ctx.corrida.raiz / "sim" / "docker" / img.replace("/", "__")
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(img)
+        crear_dir(f.parent)
+        seguro(f).write_text(img)
         return f"{img} bajada"
 
     def exportar_imagen(self, d: dict) -> str:
@@ -1113,8 +1376,8 @@ class MotorSimulado(Motor):
             if corte == [n, etapa] and i == len(items) // 2:
                 marca = self.ctx.corrida.raiz / "sim" / "cortado"
                 if not marca.exists():
-                    marca.parent.mkdir(parents=True, exist_ok=True)
-                    marca.write_text("1")
+                    crear_dir(marca.parent)
+                    seguro(marca).write_text("1")
                     raise CorteSimulado(f"corte simulado en {etapa} item {i}")
             escribir_json(ruta, {"item": it})
             self._anotar(etapa, it)
@@ -1162,10 +1425,10 @@ class MotorSimulado(Motor):
             regs.append({"meta": {"tarea": tid, "id": f"{tid}/{i}"},
                          "messages": [{"role": "assistant", "content": "ok",
                                        "reasoning_content": "x" * (100 + 10 * i)}]})
-        tr.parent.mkdir(parents=True, exist_ok=True)
-        tr.write_text("".join(json.dumps(r) + "\n" for r in regs))
+        crear_dir(tr.parent)
+        seguro(tr).write_text("".join(json.dumps(r) + "\n" for r in regs))
         aj = v / "ajuste"
-        aj.mkdir(parents=True, exist_ok=True)
+        crear_dir(aj)
         periodo = np.array([11, 23, 37, 41, 53, 67, 79], np.uint32)
         for nombre, cuantas, corr in (("entrenamiento", len(regs), 0),
                                       ("validacion", 2, 3)):
@@ -1182,7 +1445,7 @@ class MotorSimulado(Motor):
                 mas.append(mk)
             np.save(aj / f"{nombre}.ids.npy", np.concatenate(ids))
             np.save(aj / f"{nombre}.mascara.npy", np.concatenate(mas))
-            (aj / f"{nombre}.ventanas.jsonl").write_text(
+            seguro(aj / f"{nombre}.ventanas.jsonl").write_text(
                 "".join(json.dumps(x) + "\n" for x in vent))
         return {"trayectorias": tr, "ajuste": aj}
 
@@ -1204,7 +1467,7 @@ class MotorSimulado(Motor):
         v = self.ctx.corrida.vdir(n)
         fus = v / "fusion"
         if not (fus / "manifiesto_ajuste.json").is_file():
-            shutil.rmtree(fus, ignore_errors=True)
+            borrar(fus)
             correr_procesos([[
                 sys.executable, str(AQUI / "fusionar_ajuste_q4.py"), "--base",
                 base["bf16"], "--adaptador", str(adaptador), "--salida", str(fus),
@@ -1213,10 +1476,10 @@ class MotorSimulado(Motor):
             self.ctx.corrida.crear(fus, self.e.get("gb_fusion", 2.8), "superada", n)
         serv = v / "servible"
         if not (serv / "cuantizacion_simulada.json").is_file():
-            shutil.rmtree(serv, ignore_errors=True)
-            serv.mkdir(parents=True)
+            borrar(serv)
+            crear_dir(serv)
             for f in sorted(fus.iterdir()):
-                (serv / f.name).symlink_to(f.resolve())
+                enlazar(serv / f.name, f.resolve())
             escribir_json(serv / "cuantizacion_simulada.json",
                           {"desde": str(fus), "nota": "sin cuantizar (--simular)"})
             self.ctx.corrida.crear(serv, self.e.get("gb_servible", 18.2),
@@ -1291,7 +1554,7 @@ class MotorReal(Motor):
             for x in archivos:
                 ruta = pathlib.Path(hf_hub_download(
                     f["repo"], x, repo_type="dataset", revision=info.sha,
-                    local_dir=dest))
+                    local_dir=seguro(dest), cache_dir=seguro(dest / ".cache")))
                 hechos[x] = sha(ruta.read_bytes())
             escribir_json(dest / "hecho.json", {"repo": f["repo"],
                                                 "revision": info.sha,
@@ -1325,7 +1588,7 @@ class MotorReal(Motor):
             trabajo = self.ctx.corrida.raiz / "validar" / t["id"]
             ya = leer_json(trabajo / "validar.json")
             if ya is None:
-                trabajo.mkdir(parents=True, exist_ok=True)
+                crear_dir(trabajo)
                 ya = FJ.validar(t, trabajo, self.ctx.imagenes, self.datos)
                 escribir_json(trabajo / "validar.json", ya)
             out.append(ya)
@@ -1346,7 +1609,7 @@ class MotorReal(Motor):
 
         if (dest / "intento.json").is_file() and (dest / "juicio.json").is_file():
             return bool(leer_json(dest / "juicio.json").get("resuelta"))
-        shutil.rmtree(dest, ignore_errors=True)
+        borrar(dest)
         info = FC.correr_intento(t, dest, self.config, self.a.url,
                                  self._params(arnes, semilla), rep,
                                  self.modelo_agente, self.ctx.imagenes, self.datos,
@@ -1422,10 +1685,10 @@ class MotorReal(Motor):
         if len(val) == len(tareas):
             val = set()
         d = self.ctx.corrida.vdir(n) / "datos"
-        d.mkdir(parents=True, exist_ok=True)
+        crear_dir(d)
         for nombre, sel in (("entrenamiento", lambda r: r["meta"]["tarea"] not in val),
                             ("validacion", lambda r: r["meta"]["tarea"] in val)):
-            (d / f"{nombre}.jsonl").write_text(
+            seguro(d / f"{nombre}.jsonl").write_text(
                 "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in regs
                         if sel(r)), encoding="utf-8")
         aj = self.ctx.corrida.vdir(n) / "ajuste"
@@ -1461,7 +1724,7 @@ class MotorReal(Motor):
         v = self.ctx.corrida.vdir(n)
         fus, trabajo, w4, serv = v / "fusion", v / "trabajo", v / "w4", v / "servible"
         if not (fus / "manifiesto_ajuste.json").is_file():
-            shutil.rmtree(fus, ignore_errors=True)
+            borrar(fus)
             correr_procesos([[
                 sys.executable, str(AQUI / "fusionar_ajuste_q4.py"), "--base",
                 base["bf16"], "--adaptador", str(adaptador), "--salida", str(fus),
@@ -1477,16 +1740,16 @@ class MotorReal(Motor):
             self.ctx.corrida.crear(w4, 32.6, "superada", n)
             self.ctx.corrida.crear(trabajo, 1.0, "superada", n)
         if not (serv / "servible.json").is_file():
-            shutil.rmtree(serv, ignore_errors=True)
-            serv.mkdir(parents=True)
+            borrar(serv)
+            crear_dir(serv)
             ple4 = pathlib.Path(mod["ple4"])
             for f in sorted(ple4.iterdir()):
                 propio = w4 / f.name
                 destino = propio if f.name.startswith("capa_") else f
-                (serv / f.name).symlink_to(destino.resolve())
+                enlazar(serv / f.name, destino.resolve())
             cabeza = cabeza_de(pathlib.Path(base["servible"]))
             if cabeza is not None:
-                (serv / "cabeza").symlink_to(cabeza)
+                enlazar(serv / "cabeza", cabeza)
             escribir_json(serv / "servible.json", {
                 "capas": str(w4), "resto": str(ple4),
                 "cabeza": str(cabeza) if cabeza else None})
@@ -1879,7 +2142,7 @@ def escribir_resumen(c: Corrida) -> dict:
         p = r["parado"]
         lineas += ["", f"## Parada: {p['codigo']}", "", p["motivo"], "",
                    f"Qué hacer: {p['que_hacer']}"]
-    (c.raiz / "resumen.md").write_text("\n".join(lineas) + "\n", encoding="utf-8")
+    seguro(c.raiz / "resumen.md").write_text("\n".join(lineas) + "\n", encoding="utf-8")
     return r
 
 
@@ -1901,7 +2164,7 @@ def informe_q4(ctx: Ctx, n: int) -> None:
                                    MUESTREO_INFORME, ctx.p.semilla + n)
     except (OSError, urllib.error.URLError, ValueError) as e:
         texto = f"(sin informe: {type(e).__name__}: {e})"
-    (ctx.corrida.vdir(n) / "informe_q4.md").write_text(cab + texto.strip() + "\n",
+    seguro(ctx.corrida.vdir(n) / "informe_q4.md").write_text(cab + texto.strip() + "\n",
                                                        encoding="utf-8")
     ctx.fila(f"v{n:02d} informe  ok  opinión del modelo en "
              f"{ctx.corrida.vdir(n) / 'informe_q4.md'}")
@@ -1954,6 +2217,7 @@ def chequear(ctx: Ctx) -> list[str]:
                  f"{libre:.1f} GB; una vuelta escribe hasta {nec:.1f} GB; piso "
                  f"{ctx.p.piso_gb:.0f} GB")
     filas += filas_ram(ctx)
+    filas.append(fila_base(ctx))
     if isinstance(ctx.motor, MotorReal):
         import candado_gpu
 
@@ -2277,6 +2541,7 @@ def cerrar_vuelta(ctx: Ctx, n: int, adoptada: bool) -> None:
     c.guardar_estado(e)
     escribir_resumen(c)
     informe_q4(ctx, n)
+    revisar_base(ctx)
 
 
 def correr(ctx: Ctx, vueltas: int, hasta: str | None = None,
@@ -2311,7 +2576,7 @@ def correr(ctx: Ctx, vueltas: int, hasta: str | None = None,
                     for x in ETAPAS[NUM[desde] - 1:]:
                         r = c.registro(n, x)
                         if r.is_file():
-                            os.replace(r, r.with_suffix(".anterior"))
+                            os.replace(seguro(r), seguro(r.with_suffix(".anterior")))
                     desde = None
                 ctx.vuelta = n
                 for etapa in ETAPAS:
@@ -2478,6 +2743,7 @@ def placas_en_uso() -> list[str]:
 
 def crear_o_cargar(raiz: pathlib.Path, a, datos: pathlib.Path,
                    sim: dict | None) -> Parametros:
+    permitir(raiz)
     conf = leer_json(raiz / "rsi.json")
     if conf is None:
         c = cargar_config(a.config, datos)
@@ -2490,13 +2756,15 @@ def crear_o_cargar(raiz: pathlib.Path, a, datos: pathlib.Path,
                 "bf16": mod["base_bf16"],
                 "w4": mod["w4"], "vuelta": 0})
         conf = {**c, "parametros": dataclasses.asdict(p), "vigente_inicial": vig,
+                "base": ({"vigente_inicial": vig["servible"]} if sim else None),
                 "creada": time.strftime("%F %T"),
                 "herramientas": {n: sha((AQUI / n).read_bytes()) for n in (
                     "rsi_q4.py", "rsi/operador_v1.md", "rsi/informe_v1.md")}}
-        raiz.mkdir(parents=True, exist_ok=True)
+        crear_dir(raiz)
         if a.config:
-            shutil.copy(a.config, raiz / "rsi.toml")
+            shutil.copy(a.config, seguro(raiz / "rsi.toml"))
         escribir_json(raiz / "rsi.json", conf)
+        escribir_json(raiz / "base_huella.json", huella_base(rutas_base(conf)))
         if c["servidor"]["tipo"] == "engine":
             # Antes de que nadie reinicie el engine: el puntero ya da lo que sirve.
             apuntar(raiz / c["servidor"].get("puntero", "actual"),

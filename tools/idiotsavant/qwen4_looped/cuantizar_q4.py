@@ -711,6 +711,10 @@ def armar(a, modelo, pl, plan, clave: str = "") -> None:
     for f in COPIAR:
         origen = pathlib.Path(modelo.dir) / f
         if origen.exists():
+            # Al rearmar, `completar` pudo dejar ahí un enlace a la carpeta servida:
+            # copy2 escribiría a través de él (en el original). Se saca el enlace.
+            if (salida / f).is_symlink():
+                (salida / f).unlink()
             shutil.copy2(origen, salida / f)
     informes = {
         i: json.loads((sim.dir_capa(a.trabajo, i) / "informe.json").read_text())

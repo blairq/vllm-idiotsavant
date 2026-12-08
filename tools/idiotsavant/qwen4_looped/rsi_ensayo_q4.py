@@ -67,6 +67,8 @@ QUE_HACER = {
     "medir_nuevo": "revisar [modelos] ple4 y servible_inicial",
     "engine": "revisar subir, bajar y env_engine en [servidor]",
     "decidir": "revisar margen y min_pares en [parametros]",
+    "base": "PARAR: algo cambió el modelo base; ver la fila y restaurarlo antes de "
+            "correr",
 }
 
 
@@ -370,12 +372,17 @@ class Ensayo:
             (serv / "cabeza").symlink_to(cabeza)
         rotos = [p.name for p in serv.iterdir() if not p.exists()]
         ver = R.verificar_cabeceras(serv, ple4, "capa_*")
-        ok = not rotos and ver["ok"]
+        completo, texto = R.verificar_servible(serv)
+        ok = not rotos and ver["ok"] and completo
         self.fila("medir_nuevo", OK if ok else MAL,
                   f"servible de muestra: {len(list(serv.iterdir()))} enlaces, "
                   f"rotos {rotos or 'ninguno'}, cabeza "
                   f"{'sí' if cabeza else 'no (el engine usaría la de 4 bits)'}; "
-                  f"cabeceras {'ok' if ver['ok'] else ver}")
+                  f"cabeceras {'ok' if ver['ok'] else ver}; completo {texto}")
+
+    def base(self) -> None:
+        f = R.fila_base(self.ctx)
+        self.fila("base", OK if f.startswith("ok") else MAL, f[4:])
 
     def engine(self) -> None:
         s = self.ctx.config().get("servidor") or {}
@@ -408,6 +415,7 @@ class Ensayo:
 def correr(a, datos: pathlib.Path) -> int:
     """El ensayo entero; la corrida de prueba vive en un temporal."""
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="rsi-ensayo-"))
+    R.permitir(tmp)
     print(f"fila rsi ensayo temporal ok {tmp} (todo lo que escribe va ahí y se "
           f"borra al salir)", flush=True)
     real = a.simular is None
@@ -419,11 +427,15 @@ def correr(a, datos: pathlib.Path) -> int:
         if previa.is_file() and a.config is None:
             (b.raiz / a.nombre).mkdir(parents=True)
             shutil.copy(previa, b.raiz / a.nombre / "rsi.json")
+            if previa.with_name("base_huella.json").is_file():
+                shutil.copy(previa.with_name("base_huella.json"),
+                            b.raiz / a.nombre / "base_huella.json")
         ctx = R.armar(b, datos)
         ctx.panel = _Anotador()
         e = Ensayo(ctx, datos, real, tmp / "ensayo")
         e.tmp.mkdir()
-        for etapa in ("servidor", "medir", "descubrir", "planificar", "reejecutar",
+        for etapa in ("base", "servidor", "medir", "descubrir", "planificar",
+                      "reejecutar",
                       "exportar", "entrenar", "cuantizar", "medir_nuevo", "engine",
                       "decidir"):
             e.probar(etapa, getattr(e, etapa))

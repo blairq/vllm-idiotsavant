@@ -17,11 +17,13 @@ cuantización simulada. Garantiza:
 No prueba el modelo, la placa, opencode ni la cuantización real.
 """
 
+import contextlib
 import http.client
 import http.server
 import json
 import os
 import pathlib
+import shutil
 import socket
 import sys
 import threading
@@ -319,6 +321,7 @@ def test_reglas_sueltas(tmp_path, monkeypatch):
     c = rsi.ClienteLocal("http://127.0.0.1:9", "x", clave="secreto")
     assert "secreto" not in repr(c) and "secreto" not in str(vars(c).get("url"))
     raiz_c = tmp_path / "c"
+    rsi.permitir(raiz_c)
     (raiz_c / "vuelta_01" / "fusion").mkdir(parents=True)
     (raiz_c / "vuelta_02" / "fusion").mkdir(parents=True)
     base = tmp_path / "base.bin"
@@ -463,9 +466,10 @@ def test_ensayo_no_escribe_nada_fuera_del_temporal(entorno, monkeypatch, capsys)
     tmp = pathlib.Path(filas[0].split()[2])
     assert not tmp.exists() and filas[-1].startswith("temporal ok ")
     estados = {x.split()[0]: x.split(":")[0].split(" ", 1)[1] for x in filas
-               if x.split()[0] in ("servidor", "medir", "planificar", "entrenar",
+               if x.split()[0] in ("base", "servidor", "medir", "planificar",
+                                   "entrenar",
                                    "cuantizar", "engine", "decidir")}
-    assert estados == {"servidor": "ok", "medir": "NO SE PUDO PROBAR",
+    assert estados == {"base": "ok", "servidor": "ok", "medir": "NO SE PUDO PROBAR",
                        "planificar": "NO SE PUDO PROBAR", "entrenar": "MAL",
                        "cuantizar": "MAL", "engine": "ok", "decidir": "ok"}, filas
     resumen = next(x for x in salida.splitlines() if x.startswith("fila rsi ensayo:"))
@@ -505,3 +509,122 @@ def test_crear_deja_el_puntero_y_las_cuentas_de_chequear(entorno, monkeypatch):
     print("fila rsi prueba crear ok puntero en el servible inicial; RAM del engine "
           "por docker stats, arranque del contenedor, RAM de entrenar de la cuenta "
           f"(24.9 GB), etapa más grande {rsi.ram_mayor(p):.0f} GB")
+
+
+# ------------------------------------------------- la base no se toca nunca
+
+@pytest.fixture
+def base(tmp_path):
+    """Una base como la de casa: archivos de solo lectura que comparten inodo con
+    otra carpeta (``datos/q4-*`` y el repo del modelo). Los permisos vuelven al
+    final para que pytest pueda borrar el temporal."""
+    orig, b = tmp_path / "orig", tmp_path / "base"
+    shutil.copytree(CHICO, orig)
+    b.mkdir()
+    for f in orig.iterdir():
+        os.link(f, b / f.name)
+        os.chmod(b / f.name, 0o444)
+    os.chmod(b, 0o555)
+    yield b
+    os.chmod(b, 0o755)
+    for f in b.iterdir():
+        os.chmod(f, 0o644)
+
+
+def _mtimes(d: pathlib.Path) -> dict:
+    return {f.name: (f.stat().st_mtime_ns, f.stat().st_ino) for f in d.iterdir()}
+
+
+def test_corridas_dejan_la_base_identica_aunque_sea_de_solo_lectura(entorno, base):
+    """Una vuelta adoptada y otra descartada, con la base de solo lectura y con
+    enlaces duros: misma huella, mismos mtime e inodos."""
+    e = entorno
+    huella = rsi.huella_base({"b": str(base)})
+    mt = _mtimes(base)
+    falso = Falso(ARRANQUE)
+    assert correr(e, escenario(e, falso, modelo_chico=str(base))) == 0
+    est = estado(e)
+    assert est["vueltas"] == {"1": "adoptada", "2": "descartada"}
+    assert rsi.huella_base({"b": str(base)}) == huella and _mtimes(base) == mt
+    guardada = json.loads((raiz(e) / "base_huella.json").read_text())
+    assert guardada and all(k.startswith("vigente_inicial:") for k in guardada)
+    print(f"fila rsi prueba base ok adoptada y descartada con la base de solo "
+          f"lectura y enlaces duros: {len(huella)} archivos, misma huella y mtime")
+
+
+def test_la_guarda_rechaza_escribir_en_la_base(tmp_path, base):
+    """Toda escritura del RSI pasa por ``seguro``: fuera de la corrida, por un
+    enlace que sale de ella o sobre un enlace duro, ``BASE_PROTEGIDA``; borrar
+    un enlace o una carpeta con enlaces duros no toca la base."""
+    run = tmp_path / "rsi" / "c"
+    rsi.Corrida(run)
+    huella = rsi.huella_base({"b": str(base)})
+    malos = [lambda: rsi.escribir_json(base / "x.json", {}),
+             lambda: rsi.anexar(base / "x.jsonl", {}),
+             lambda: rsi.revisar_salidas(["herr.py", "--salida", str(base / "w4")]),
+             lambda: rsi.revisar_salidas(["herr.py", "--trabajo", str(tmp_path)])]
+    (run / "v").mkdir(parents=True)
+    (run / "v" / "afuera").symlink_to(base)
+    (run / "v" / "cfg").symlink_to(base / "config.json")
+    malos += [lambda: rsi.escribir_json(run / "v" / "afuera" / "x.json", {}),
+              lambda: rsi.escribir_json(run / "v" / "cfg", {})]
+    os.link(tmp_path / "orig" / "config.json", run / "v" / "duro.json")
+    malos.append(lambda: rsi.anexar(run / "v" / "duro.json", {}))
+    for m in malos:
+        with pytest.raises(rsi.Parada) as p:
+            m()
+        assert p.value.codigo == "BASE_PROTEGIDA", p.value
+    rsi.revisar_salidas(["herr.py", "--salida", str(run / "v" / "w4")])
+    rsi.borrar(run / "v" / "cfg")
+    rsi.borrar(run / "v")
+    assert not (run / "v").exists()
+    assert rsi.huella_base({"b": str(base)}) == huella
+    assert (base / "config.json").stat().st_nlink == 2
+    print(f"fila rsi prueba guarda ok {len(malos)} escrituras hacia la base "
+          f"rechazadas (BASE_PROTEGIDA); limpiar desenlazó la vuelta con enlaces y "
+          f"enlaces duros a la base sin cambiarla")
+
+
+def test_modelo_nuevo_que_no_levanta_vuelve_al_anterior(tmp_path, base):
+    """El engine no queda sano con el servible nuevo: el puntero vuelve al
+    anterior, el engine sube con ese y la corrida para con el motivo."""
+    run = tmp_path / "rsi" / "c"
+    c = rsi.Corrida(run)
+    rsi.escribir_json(run / "rsi.json",
+                      {"base": {"vigente_inicial": str(base)}})
+    rsi.escribir_json(run / "base_huella.json",
+                      rsi.huella_base({"vigente_inicial": str(base)}))
+    rsi.apuntar(run / "actual", base)
+    nuevo = run / "vuelta_01" / "servible"
+    rsi.crear_dir(nuevo)
+    for f in base.iterdir():
+        rsi.enlazar(nuevo / f.name, f)
+    srv = object.__new__(rsi.ServidorEngine)
+    srv.ctx = types.SimpleNamespace(corrida=c)
+    srv.conf = {"tope_subir_min": 0}
+    srv.motor = types.SimpleNamespace(a=types.SimpleNamespace())
+    srv.pila = contextlib.ExitStack()
+    hechos = []
+    srv._comando = hechos.append
+    srv._entrar = lambda: None
+    srv.revisar_puntero = lambda: (True, "")
+    srv.salud = lambda: (hechos[-1:] == ["subir"]
+                         and (run / "actual").resolve() == base.resolve(), "")
+    srv.cambiar_modelo({"nombre": "v01", "servible": str(nuevo), "vuelta": 1})
+    assert (run / "actual").resolve() == nuevo.resolve()
+    with pytest.raises(rsi.Parada) as p:
+        srv.subir()
+    assert p.value.codigo == "SERVIDOR" and "volvió a" in p.value.motivo
+    assert "está arriba con ese" in p.value.motivo
+    assert (run / "actual").resolve() == base.resolve()
+    assert hechos == ["subir", "bajar", "subir"] and srv.salud()[0]
+    roto = run / "vuelta_02" / "servible"
+    rsi.crear_dir(roto)
+    rsi.enlazar(roto / "config.json", base / "config.json")
+    with pytest.raises(rsi.Parada) as q:
+        srv.cambiar_modelo({"nombre": "v02", "servible": str(roto), "vuelta": 2})
+    assert "incompleto" in q.value.motivo
+    assert (run / "actual").resolve() == base.resolve()
+    print(f"fila rsi prueba volver ok el nuevo no levantó: puntero al anterior y "
+          f"engine arriba con ese ({p.value.motivo[:60]}…); un servible "
+          f"incompleto no mueve el puntero")
