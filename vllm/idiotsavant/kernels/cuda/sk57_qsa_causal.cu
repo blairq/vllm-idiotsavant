@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// FORMA-Q4: tp=2 filas=* entrada=int8 estado=int8
 //
 // SK-57 - atencion causal completa de las filas de prefill de la QSA de Qwen4 con
 // pos + 1 <= 2051, sobre la KV int8 de sk47 (FORMATO_KV.md). Archivo nuevo: sk45, sk46 y

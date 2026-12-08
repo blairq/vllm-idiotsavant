@@ -47,6 +47,21 @@ Confirmada con `pruebas_q4.py base --candidata --igual-que 790bbf2c2b` (ed25b382
 tg 170,3 / 169,9 / 167,8, pp 9.432 / 9.337 / 8.877, scope 22,4 GiB. Candidata y paso 3
 (fila 41) cerrados.
 
+### Código congelado (fila 43)
+
+El código de la candidata está congelado: nada bajo `vllm/` cambia (ni comentarios) sin
+orden explícita del dueño; herramientas, pruebas y documentos sí. La huella es el commit
+de abajo, el último con los hashes de la candidata confirmados en la placa (f658c2b5e7:
+`igual-que ok` 4bb720dd19 / e1ec3d5d3c, 07-12). `test_decisiones_q4.py::
+test_el_codigo_de_la_candidata_no_cambio` falla con el nombre de cada archivo de `vllm/`
+que difiere de ese commit (o que no está en él). Cambiar el commit de este bloque pide
+una fila de este registro que lo nombre, con la orden del dueño.
+
+```congelado
+commit: f658c2b5e7
+fila: 43
+```
+
 ## Registro
 
 | # | qué | fecha | quién | evidencia | estado | guarda |
@@ -93,6 +108,7 @@ tg 170,3 / 169,9 / 167,8, pp 9.432 / 9.337 / 8.877, scope 22,4 GiB. Candidata y 
 | 40 | Toda prueba y todo proceso largo van por el panel. El dueño: "todo todo todo test va siempre por el panel"; "y todo proceso largo tambien siempre por el panel". Ningún `pytest` suelto (tampoco de CPU ni de kernel de segundos) ni Python en línea leyendo registros o npz: `lanzar_q4.py pruebas … [--cpu] --fondo` (tandas, fila por archivo y por prueba que falla; en CPU espera el candado), `kernel_q4.py` es su alias; procesos largos con su `--fondo` o `lanzar_q4.py herramienta NOMBRE` | 07-12 | dueño (coordinador) | `COMO_PROBAR.md` regla 0 y sección «Pruebas de CPU y procesos largos» | vigente | `test_decisiones_q4.py::test_toda_prueba_por_el_panel` (ningún `pytest` suelto en `COMO_PROBAR.md`; la regla escrita), `test_lanzar_q4.py` |
 | 41 | SK-91 es el único orden por experto del MoE del Qwen4. El dueño: "no lo uses para qwen4" (por `moe_align_block_size` de vLLM: atomicAdd, el orden dentro de cada experto cambia de una pasada a otra y Marlin MoE depende de la posición, fila 39). Se borran el llamado a `moe_align_block_size` de `moe_q4.router_fork`, `moe_q4.orden_estable` y las llaves `--moe-orden-estable` (`VLLM_Q4_MOE_ORDEN_ESTABLE`) y `--moe-orden-sk` (`VLLM_Q4_MOE_ORDEN_SK`): con el MoE propio (`--router-sk`) SK-91 va siempre. Un MoE del Qwen4 que no va por el propio es error al cargar, con el motivo: (A) `VLLM_Q4_ROUTER_SK` apagado, (B) `no_cabe` (p. ej. expertos del MTP en bf16). Excepción nombrada: `--moe-generico` (`VLLM_Q4_MOE_GENERICO=1`), nunca implícita: ese MoE va por el de vLLM con el aviso "orden por atomicAdd, no determinista" y la fila `llave MoE generico AVISO` en cada corrida que la lleve; `--candidata` la rechaza; la etapa `vllm` de `capas_q4.py` la pone explícita (COMO_PROBAR). Fuera de alcance, anotado: el árbol `vllm/models/qwen4_exp/amd` (no usa el MoE propio; queda con el de vLLM) | 07-12 | dueño (coordinador) | corrida final todo junto (790bbf2c2b: hash prosa 4bb720dd19 y código e1ec3d5d3c, iguales a C2 en otro arranque; repite lp ok dif max 0) | aplicado | `test_determinismo_q4_cpu.py::test_qwen4_no_usa_moe_align_block_size` (AST: ningún `.py` de `vllm/idiotsavant` ni de `vllm/models/qwen4_exp` salvo `amd` lo importa ni lo llama; los comentarios valen) y `::test_sk91_unico_camino_y_moe_generico`; `test_moe_q4_aplica.py` |
 | 42 | Las pruebas de DFlash2 van en inglés. El dueño: "las pruebas de dflash2 hacelas todas en ingles". Con `dflash`, `pruebas_q4.py` y `verif_exacta_q4.py` usan `textos_en_q4.py` (documento, calentamiento, pedidos, coherencia y una función estilo HumanEval/MBPP sin documento, fila `funcion`); castellano solo con `--es`, como fila aparte. `reasoning_effort` explícito (`--esfuerzo`): por defecto `high` con dflash en las dos herramientas (también con `--es`), `low` en base y `mtpN` (los hashes de la candidata); la coherencia siempre `low`; la fila `textos` dice siempre el nivel, y va en `pruebas.tsv`. El dueño: "siempre lo uso con thinking med la verdad , max para planificar, med para codificar ."; al saber que el Qwen4 no tiene medio (solo off/low/high/xhigh: `encoding_qwen4.py` rechaza medium y max): "alto entonces seria." / "high". La batería dflash sigue en greedy para que repita; la ficha oficial pide, con pensamiento, temperature 1.0 / top_p 0.95 / top_k 20 (en greedy hubo loops literales en el pensamiento), así que `--muestreo ficha` suma una sección opcional con esos valores y semilla fija que mide tokens por paso con muestreo, la aceptación del uso real. Los hashes y números de dflash anteriores (castellano, `low`; el 2,41 de tokens por paso) no se comparan con los nuevos | 07-12 | dueño (coordinador) | mensaje del 07-12 | aplicado (rama `claude/qwen4-dflash2-ingles`) | `test_pruebas_q4.py::test_idioma_de_la_bateria`, `::test_usar_textos_y_volver`, `::test_textos_en_largos`, `::test_esfuerzo_por_defecto_high_con_dflash`, `::test_muestreo_ficha_va_en_el_pedido_y_en_la_fila` |
+| 43 | El código de la candidata está congelado: nada bajo `vllm/` (ni comentarios) cambia sin orden explícita del dueño; herramientas, pruebas y documentos sí. El dueño, al ver que se habían agregado líneas `// FORMA-Q4` a seis kernels ya validados (448df59946): "me parece raro que te hayas puesto a cambiar kernels que paso" / "ya teniamos estabilizado el codigo". Esas seis líneas se revirtieron (los `.cu` byte a byte como en f658c2b5e7) y la forma de esos kernels pasó al bloque `formas`. Huella: commit f658c2b5e7 (bloque `congelado`, el último con 4bb720dd19 / e1ec3d5d3c confirmados en la placa); cambiarla pide otra fila que nombre el commit nuevo | 07-12 | dueño (coordinador) | mensaje del 07-12 | aplicado | `test_decisiones_q4.py::test_el_codigo_de_la_candidata_no_cambio`, `::test_embudo_sin_faltas_fuera_de_las_excepciones` (bloque `formas`) |
 
 ### Etapas
 
@@ -128,7 +144,7 @@ verificado acá: los archivos, las llamadas en `vllm/` y los contratos `// PTX-F
 `test_decisiones_q4.py` falla si un `.cu` que no es del 27B (bloque `kernels_27b`) no
 tiene renglón; si un renglón de la principal no tiene `.cu`; si `enchufado` no coincide
 con que haya una llamada en `vllm/`; si uno enchufado no tiene `// PTX-FP`; o si uno con
-`candidata si` no declara `FORMA-Q4` compatible con la candidata **y** con el modo
+`candidata si` no declara `FORMA-Q4` (en su cabecera o en el bloque `formas`) compatible con la candidata **y** con el modo
 dflash (lista de 1 a 8 filas; fila 28). Las excepciones que
 hoy fallarían van en el bloque `excepciones`, con fecha y qué las cierra.
 
@@ -198,6 +214,23 @@ KV, estado del GDN; `-` si nada). La prueba la compara con `tp` y `activaciones`
 candidata (1 fila en el decode de hoy) y con el modo dflash (`filas` tiene que cubrir de
 1 a 8; el árbol se exige en la etapa 2). Se aplicó a los 10 que corren hoy (valores leídos de sus cabeceras, no
 medidos); los de las ramas la agregan sus dueños al unir.
+
+Desde la fila 43 (el código de la candidata no se toca, ni con comentarios) la forma de
+un kernel que no tenía cabecera `FORMA-Q4` va en este bloque, no en el `.cu`: misma
+sintaxis, y de dónde sale el dato. La prueba lee la cabecera si la hay y, si no, este
+bloque; un kernel con las dos, o un renglón sin `.cu`, falla. Los seis de abajo se
+agregaron el 07-12 a las cabeceras (448df59946) y se revirtieron (los `.cu` quedan byte a
+byte como en f658c2b5e7); los valores son los de aquel texto, leídos de las cabeceras y
+de los comentarios de cada kernel, no medidos.
+
+```formas
+sk24bfs | tp=2 filas=1-63 entrada=bf16 estado=- | cabecera de sk24bfs_ar_slots.cu (suma entre placas de 1 a 63 filas), leida 07-12
+sk43bfm | tp=* filas=1-8 entrada=bf16 estado=- | cabecera de sk43bfm_router.cu (router de 1 a 8 filas), leida 07-12
+sk57 | tp=2 filas=* entrada=int8 estado=int8 | cabecera de sk57_qsa_causal.cu (QSA de la placa sobre la KV int8 de sk47), leida 07-12
+sk58 | tp=2 filas=* entrada=int8 estado=int8 | cabecera de sk58_qsa_prefill.cu (QSA de la placa sobre la KV int8 de sk47), leida 07-12
+sk59 | tp=* filas=1-8 entrada=bf16 estado=- | cabecera de sk59_ple_conv.cu (decode y verificacion de hasta 8 filas por pedido), leida 07-12
+sk90 | tp=* filas=* entrada=ids estado=- | cabecera de sk90_ple_i4.cu (busqueda de la tabla int4g32m por id), leida 07-12
+```
 
 ### Excepciones conocidas
 

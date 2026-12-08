@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// FORMA-Q4: tp=* filas=* entrada=ids estado=-
 //
 // SK-90: la busqueda de la tabla PLE del Qwen4 con la tabla en int4g32 (copia de SK-51,
 // que no se toca; VLLM_Q4_PLE_I4). Mismos ids de 2 y 3-gramas (multiplicadores, primos,

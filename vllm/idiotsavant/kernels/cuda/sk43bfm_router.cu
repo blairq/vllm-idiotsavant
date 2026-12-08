@@ -1,5 +1,4 @@
 // SK-43bfm: el router de SK-43bf (sk43bf_router.cu) para 1 a 8 filas (decode y la verificacion de
-// FORMA-Q4: tp=* filas=1-8 entrada=bf16 estado=-
 // DFlash2), con las mismas salidas bit a bit (la especificacion sigue siendo
 // tools/idiotsavant/qwen4_looped/sk43bf_emu.py). SK-43bf queda como esta. Lo usa moe_q4.router_sk con
 // VLLM_Q4_ROUTER_M (vllm/idiotsavant/moe_q4.py).

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// FORMA-Q4: tp=2 filas=1-63 entrada=bf16 estado=-
 //
 // SK-24bfs: la suma de los 9 slots del MoE y la suma entre placas en un lanzamiento (VLLM_Q4_SUMA_SLOTS,
 // vllm/idiotsavant/suma_slots_q4.py). Copia de SK-24bf (sk24bf_ar_p2p.cu, entrada sk24bf_ar) con la

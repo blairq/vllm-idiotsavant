@@ -321,6 +321,20 @@ def _llamados() -> set[str]:
 
 
 DFLASH = (1, 8)  # lista de filas del objetivo con DFlash2 (DECISIONES, fila 28)
+FORMA_Q4 = r"// FORMA-Q4: tp=(\S+) filas=(\S+) entrada=(\S+) estado=(\S+)"
+
+
+def _formas() -> dict[str, re.Match]:
+    """La forma de los kernels sin cabecera FORMA-Q4, del bloque ``formas`` de
+    DECISIONES (fila 43: el codigo de la candidata no se toca, ni comentarios)."""
+    out = {}
+    for linea in _bloque("formas"):
+        nombre, forma, origen = (x.strip() for x in linea.split("|"))
+        m = re.fullmatch(FORMA_Q4.removeprefix("// FORMA-Q4: "), forma)
+        assert m and origen, linea
+        assert nombre not in out, linea
+        out[nombre] = m
+    return out
 
 
 def _cubre(filas: str, desde: int, hasta: int) -> bool:
@@ -335,8 +349,11 @@ def _cubre(filas: str, desde: int, hasta: int) -> bool:
 def _faltas() -> set[str]:
     """Todo lo que las reglas del embudo marcan hoy, como en el bloque excepciones."""
     filas, kernels, llamados = _embudo(), _kernels_q4(), _llamados()
+    registro = _formas()
     c = llaves_q4.CANDIDATA
     faltas = set()
+    for n in set(registro) - set(kernels):
+        faltas.add(f"forma_sin_archivo {n}")
     principal = {n for n, f in filas.items()
                  if f["donde"] == "principal" and not n.startswith("marlin_")}
     for n in set(kernels) - principal:
@@ -350,9 +367,11 @@ def _faltas() -> set[str]:
         fuente = cu.read_text(errors="replace")
         if f["enchufado"] == "si" and "// PTX-FP" not in fuente:
             faltas.add(f"sin_ptx_fp {n}")
+        cabecera = re.search(FORMA_Q4 + r"\s*$", fuente, re.M)
+        if cabecera is not None and n in registro:
+            faltas.add(f"forma_doble {n}")
         if f["candidata"] == "si":
-            m = re.search(r"// FORMA-Q4: tp=(\S+) filas=(\S+) entrada=(\S+) "
-                          r"estado=(\S+)\s*$", fuente, re.M)
+            m = cabecera or registro.get(n)
             if (m is None or m.group(1) not in ("*", c["tp"])
                     or m.group(3) not in (c["activaciones"], "int8", "ids")
                     or m.group(4) not in ("-", c["kv"])
@@ -424,3 +443,31 @@ def test_toda_prueba_por_el_panel():
     assert "lanzar_q4.py pruebas" in como
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 40 |")]
     assert fila and "todo todo todo test va siempre por el panel" in fila[0]
+
+
+# --- Codigo congelado (DECISIONES, fila 43) ---
+
+
+def _git(*args: str) -> str:
+    import subprocess
+
+    return subprocess.run(["git", "-C", str(RAIZ), *args], check=True,
+                          capture_output=True, text=True).stdout
+
+
+def test_el_codigo_de_la_candidata_no_cambio():
+    """Fila 43: nada bajo vllm/ cambia (ni comentarios) sin orden del dueno. Falla con
+    el nombre de cada archivo de vllm/ que difiere del commit del bloque ``congelado``
+    (cambiado, borrado o nuevo sin ignorar), y si ese commit no lo nombra una fila del
+    registro (cambiar la huella pide su fila)."""
+    bloque = dict(x.split(":", 1) for x in _bloque("congelado"))
+    commit, fila = bloque["commit"].strip(), bloque["fila"].strip()
+    filas = [x for x in DECISIONES.read_text().splitlines()
+             if x.startswith(f"| {fila} |")]
+    assert filas and commit in filas[0], f"la fila {fila} no nombra {commit}"
+    _git("cat-file", "-e", f"{commit}^{{commit}}")
+    cambiados = _git("diff", "--name-only", commit, "--", "vllm/").split()
+    nuevos = _git("ls-files", "--others", "--exclude-standard", "--", "vllm/").split()
+    assert not cambiados + nuevos, (
+        f"vllm/ cambio desde {commit} (fila {fila}: sin orden del dueno no se toca): "
+        f"{', '.join(cambiados + nuevos)}")
