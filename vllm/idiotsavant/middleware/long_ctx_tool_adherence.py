@@ -362,6 +362,21 @@ def _build_p69_reminder(tool_names: list[str]) -> str:
     )
 
 
+_QWEN4_ARCHS = frozenset(
+    ("Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"))
+_q4_avisado = False
+
+
+def _es_qwen4(serving_chat: Any) -> bool:
+    """La misma senal con que se elige el render nativo del Qwen4."""
+    mc = getattr(serving_chat, "model_config", None)
+    if mc is None:
+        return False
+    if getattr(mc, "tokenizer_mode", None) == "qwen4":
+        return True
+    return bool(_QWEN4_ARCHS & set(getattr(mc, "architectures", None) or ()))
+
+
 def apply_hook(serving_chat: Any, request: Any) -> dict[str, Any]:
     """Apply P68 + P69 hooks if conditions met.
 
@@ -388,6 +403,16 @@ def apply_hook(serving_chat: Any, request: Any) -> dict[str, Any]:
         "threshold": 0,
         "reason": "",
     }
+
+    # Qwen4 (DECISIONES fila 46): el recordatorio es del 27B; en el Qwen4 entra como
+    # datos y el modelo copia `<tool_call>` deletreado en texto.
+    if _es_qwen4(serving_chat):
+        result["reason"] = "qwen4: sin recordatorio"
+        global _q4_avisado
+        if not _q4_avisado:
+            _q4_avisado = True
+            log.warning("[Q4] P68/P69 no se aplican (tokenizer_mode qwen4)")
+        return result
 
     p68_enabled = False
     p69_enabled = True
