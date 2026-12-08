@@ -215,12 +215,13 @@ LLAVES = (
           pide=("lm_head_int8",),
           entorno=(("VLLM_Q4_DIAG_ESPERA_CICLOS", "255000"),), modos=("dflash",)),
     Llave("--diag-huellas", "VLLM_Q4_DIAG_HUELLAS", "diag_huellas",
-          "servir con VLLM_Q4_DIAG_HUELLAS=DIR (diagnostico: una huella entera por "
-          "paso de puntos del tronco y del borrador, sin cambiar ningun valor; dos "
-          "arranques se comparan con lanzar_q4.py herramienta comparar_huellas; DIR = "
-          "datos/t/adj/SELLO_huellas)",
+          "servir con VLLM_Q4_DIAG_HUELLAS=1 y Q4_DIAG_HUELLAS_DIR=DIR (diagnostico: "
+          "una huella entera por paso de puntos del tronco y del borrador, sin cambiar "
+          "ningun valor; dos arranques se comparan con lanzar_q4.py herramienta "
+          "comparar_huellas; DIR = datos/t/adj/SELLO_huellas, fuera de la clave de "
+          "torch.compile)",
           "llave_rapidas_q4.revisar_diag_huellas", ("log", "panel"),
-          entorno=(("VLLM_Q4_DIAG_HUELLAS", "{adjuntos}/{sello}_huellas"),),
+          entorno=(("Q4_DIAG_HUELLAS_DIR", "{adjuntos}/{sello}_huellas"),),
           modos=("dflash",)),
     # Diagnostico del determinismo (fila 17 del TODO); no son de la candidata.
     Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",
@@ -307,7 +308,7 @@ def esperadas(a: argparse.Namespace) -> set[str]:
 def valores_propios(a: argparse.Namespace,
                     datos: pathlib.Path | None = None) -> dict[str, str]:
     """{variable: valor} de las llaves pedidas que ponen su propia variable en otro
-    valor que "1" (``entorno``; p. ej. VLLM_Q4_DIAG_HUELLAS=DIR), formateado como en
+    valor que "1" (``entorno``; p. ej. VLLM_Q4_VOLCADO_CAPAS=DIR), formateado como en
     ``prender``: la receta exige ese valor exacto."""
     valores = {**vars(a), "datos": datos}
     return {var: valor.format(**valores) for ll in prendidas(a)

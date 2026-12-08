@@ -46,12 +46,14 @@ FUERA_DE_LA_TRAZA = {
     "vllm/model_executor/models/config.py":
         "solo la clase de config del Qwen4; la configuracion del 27B se compara aca",
     "vllm/v1/worker/gpu/spec_decode/dflash/speculator.py":
-        "el proponente de DFlash no se compila; los ganchos de VLLM_Q4_DIAG_HUELLAS "
-        "no hacen nada con la variable vacia",
+        "el proponente de DFlash: ninguna clase con support_torch_compile y ningun "
+        "modelo compilado lo importa; traced_files son el forward compilado y lo que "
+        "Dynamo inlinea (compilation/decorators.py), y este archivo solo llama a "
+        "esos modulos; los ganchos de VLLM_Q4_DIAG_HUELLAS no hacen nada apagada",
     "vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py":
-        "el proponente de DFlash2 no se compila (la cabeza y el selector se llaman, "
-        "no se trazan aca); los ganchos de VLLM_Q4_DIAG_HUELLAS no hacen nada con la "
-        "variable vacia",
+        "el proponente de DFlash2, igual que el de DFlash: llama a la cabeza y al "
+        "CandidateSelector compilados (qwen3_dflash2.py, ese si se traza y no se "
+        "toca), no lo traza nadie; los ganchos no hacen nada apagada",
     "vllm/v1/worker/gpu/model_runner.py":
         "el runner no se compila (los bloques de VLLM_Q4_VERIF_VOLCAR y de "
         "VLLM_Q4_CAPTURA_TAPS van en sample, "

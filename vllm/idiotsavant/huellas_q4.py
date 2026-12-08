@@ -1,7 +1,8 @@
-"""VLLM_Q4_DIAG_HUELLAS=DIR: una huella entera por paso de puntos del tronco y del
-borrador, para decir en que paso y punto se separan dos arranques (diagnostico del
-borrador que no propone lo mismo entre arranques; fila de DECISIONES propuesta en la
-rama claude/carrera-diag).
+"""VLLM_Q4_DIAG_HUELLAS=1 (carpeta en Q4_DIAG_HUELLAS_DIR): una huella entera por paso
+de puntos del tronco y del borrador, para decir en que paso y punto se separan dos
+arranques (diagnostico del borrador que no propone lo mismo entre arranques;
+DECISIONES fila 53). La carpeta va fuera de VLLM_*: cambia con cada corrida y asi no
+entra en la clave de torch.compile; la llave en 1 si entra, como toda VLLM_Q4_*.
 
 Huella de un tensor: sus bytes vistos como palabras enteras (int8/16/32/64 segun el
 ancho del elemento), llevadas a int64, y dos sumas en int64:
@@ -69,10 +70,20 @@ _estado: dict = {"pasos": 0, "copia": None, "visto": False, "stream": None}
 _quien = ["tronco"]
 
 
+CARPETA = "Q4_DIAG_HUELLAS_DIR"
+
+
 def carpeta() -> str:
+    """La carpeta de las huellas con VLLM_Q4_DIAG_HUELLAS=1 (vacia si esta apagada).
+    Prendida sin ``Q4_DIAG_HUELLAS_DIR``: error, no se anota a ciegas."""
     import vllm.envs as envs
 
-    return envs.VLLM_Q4_DIAG_HUELLAS
+    if not envs.VLLM_Q4_DIAG_HUELLAS:
+        return ""
+    d = os.environ.get(CARPETA, "")
+    if not d:
+        raise RuntimeError(f"VLLM_Q4_DIAG_HUELLAS=1 sin {CARPETA}")
+    return d
 
 
 def palabras(t: torch.Tensor) -> torch.Tensor:

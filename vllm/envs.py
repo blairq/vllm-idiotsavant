@@ -183,7 +183,7 @@ if TYPE_CHECKING:
     VLLM_Q4_AR_LL: bool = False
     VLLM_Q4_LM_HEAD_SK56B: bool = False
     VLLM_Q4_DIAG_ESPERA_CICLOS: int = 0
-    VLLM_Q4_DIAG_HUELLAS: str = ""
+    VLLM_Q4_DIAG_HUELLAS: bool = False
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
     VLLM_Q4_MOE_GENERICO: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
@@ -1566,10 +1566,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_Q4_DIAG_ESPERA_CICLOS": lambda: int(
         os.getenv("VLLM_Q4_DIAG_ESPERA_CICLOS", "0")
     ),
-    # Qwen4 (qwen4_exp), diagnostico del borrador entre arranques: con DIR, una huella
+    # Qwen4 (qwen4_exp), diagnostico del borrador entre arranques: con 1, una huella
     # entera por paso de puntos del tronco y del borrador (huellas_q4.py) en
-    # DIR/rango<R>.pt; no cambia ningun numero. Vacia: nada.
-    "VLLM_Q4_DIAG_HUELLAS": lambda: os.getenv("VLLM_Q4_DIAG_HUELLAS", ""),
+    # $Q4_DIAG_HUELLAS_DIR/rango<R>.pt (la carpeta va fuera de VLLM_*: cambia con cada
+    # corrida y no entra en la clave de torch.compile); no cambia ningun numero.
+    "VLLM_Q4_DIAG_HUELLAS": lambda: os.getenv("VLLM_Q4_DIAG_HUELLAS", "0") == "1",
     # Qwen4 (qwen4_exp), diagnostico: la seleccion de bloques del indexador QSA con
     # sort estable de torch (empates por indice menor, salida en orden creciente) en
     # lugar de persistent_topk, que junta con atomicAdd. Apagado: persistent_topk.
@@ -2542,11 +2543,6 @@ def compile_factors() -> dict[str, object]:
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",
-        # [qwen4] Carpeta de las huellas de diagnostico (huellas_q4.py): cambia con cada
-        # corrida (el sello) y sus ganchos corren fuera de lo compilado (el proponente
-        # y el cuerpo del op del lm_head); si entrara, cada corrida con huellas
-        # compilaria de nuevo y no se podrian comparar arranques que cargan de cache.
-        "VLLM_Q4_DIAG_HUELLAS",
     }
 
     from vllm.config.utils import normalize_value

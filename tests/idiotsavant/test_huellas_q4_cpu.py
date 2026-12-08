@@ -63,7 +63,8 @@ def test_huella_no_depende_de_los_tramos(monkeypatch):
 
 @pytest.fixture
 def limpio(monkeypatch, tmp_path):
-    monkeypatch.setenv("VLLM_Q4_DIAG_HUELLAS", str(tmp_path))
+    monkeypatch.setenv("VLLM_Q4_DIAG_HUELLAS", "1")
+    monkeypatch.setenv(hq.CARPETA, str(tmp_path))
     monkeypatch.setattr(hq, "_anillos", {})
     monkeypatch.setattr(hq, "_relojes", {})
     return tmp_path
@@ -142,18 +143,27 @@ def test_fila_y_llave_diag_huellas():
     assert not llave_rapidas_q4.revisar_diag_huellas_texto("")[0]
     ll = next(x for x in llaves_q4.LLAVES if x.sufijo == "diag_huellas")
     assert ll.variable == "VLLM_Q4_DIAG_HUELLAS" and ll.modos == ("dflash",)
-    assert dict(ll.entorno)["VLLM_Q4_DIAG_HUELLAS"] == "{adjuntos}/{sello}_huellas"
+    assert dict(ll.entorno) == {"Q4_DIAG_HUELLAS_DIR": "{adjuntos}/{sello}_huellas"}
 
 
 def test_la_carpeta_no_entra_en_la_clave_de_torch_compile(monkeypatch):
-    """Cada corrida tiene su sello: si la carpeta entrara en compile_factors, cada
-    corrida con huellas compilaria y no habria arranques que cargan de cache."""
+    """Cada corrida tiene su sello: la carpeta va en Q4_DIAG_HUELLAS_DIR (fuera de
+    VLLM_*) y no entra en compile_factors; la llave en 1 si entra, como toda
+    VLLM_Q4_* prendida (test_huella_27b.py)."""
     import vllm.envs as envs
 
-    monkeypatch.setenv("VLLM_Q4_DIAG_HUELLAS", "/d/t/adj/a_huellas")
+    monkeypatch.setenv("VLLM_Q4_DIAG_HUELLAS", "1")
+    monkeypatch.setenv(hq.CARPETA, "/d/t/adj/a_huellas")
     a = envs.compile_factors()
-    monkeypatch.setenv("VLLM_Q4_DIAG_HUELLAS", "/d/t/adj/b_huellas")
-    b = envs.compile_factors()
+    monkeypatch.setenv(hq.CARPETA, "/d/t/adj/b_huellas")
+    assert envs.compile_factors() == a
+    assert "VLLM_Q4_DIAG_HUELLAS" in a and hq.CARPETA not in a
     monkeypatch.delenv("VLLM_Q4_DIAG_HUELLAS")
-    assert a == b == envs.compile_factors()
-    assert "VLLM_Q4_DIAG_HUELLAS" not in a
+    assert "VLLM_Q4_DIAG_HUELLAS" not in envs.compile_factors()
+
+
+def test_prendida_sin_carpeta_es_error(monkeypatch):
+    monkeypatch.setenv("VLLM_Q4_DIAG_HUELLAS", "1")
+    monkeypatch.delenv(hq.CARPETA, raising=False)
+    with pytest.raises(RuntimeError, match="Q4_DIAG_HUELLAS_DIR"):
+        hq.carpeta()

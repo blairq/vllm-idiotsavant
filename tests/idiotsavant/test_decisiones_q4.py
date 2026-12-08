@@ -185,15 +185,15 @@ def test_receta_ve_las_llaves_de_vllm_que_no_son_q4():
 
 
 def test_receta_llave_con_carpeta_exige_el_valor_exacto():
-    """--diag-huellas pone VLLM_Q4_DIAG_HUELLAS=DIR (no "1"): cuenta solo con ese DIR
+    """--volcado-capas pone VLLM_Q4_VOLCADO_CAPAS=DIR (no "1"): cuenta solo con ese DIR
     exacto; con "1" o con otra carpeta falta; una carpeta puesta sin pedir la llave es
     de mas."""
     c = llaves_q4.CANDIDATA
     pedidas = [f"--{s.replace('_', '-')}" for s in c["llaves"]]
-    a = _args(*pedidas, "--diag-huellas")
+    a = _args(*pedidas, "--volcado-capas")
     a.adjuntos, a.sello = pathlib.Path("/d/t/adj"), "20261208-120000"
     valores = llaves_q4.valores_propios(a)
-    assert valores == {"VLLM_Q4_DIAG_HUELLAS": "/d/t/adj/20261208-120000_huellas"}
+    assert valores == {"VLLM_Q4_VOLCADO_CAPAS": "/d/t/adj/20261208-120000_volcado"}
     esperadas = llaves_q4.esperadas(a)
     base = {k: "1" for k in esperadas} | valores
 
@@ -202,13 +202,15 @@ def test_receta_llave_con_carpeta_exige_el_valor_exacto():
                                        "int4g32m", val)[5]
 
     assert llaves(base)[0] == "ok "
-    for otro in ("1", "/d/t/adj/otro_huellas", ""):
-        marca, fila = llaves(base | {"VLLM_Q4_DIAG_HUELLAS": otro})
-        assert marca == "MAL" and "faltan ['VLLM_Q4_DIAG_HUELLAS']" in fila
+    for otro in ("1", "/d/t/adj/otro_volcado", ""):
+        marca, fila = llaves(base | {"VLLM_Q4_VOLCADO_CAPAS": otro})
+        assert marca == "MAL" and "faltan ['VLLM_Q4_VOLCADO_CAPAS']" in fila
     # sin pedirla, la carpeta puesta es de mas
     sin = llaves_q4.esperadas(_args(*pedidas))
     marca, fila = llaves({k: "1" for k in sin} | valores, sin, {})
-    assert marca == "MAL" and "de mas ['VLLM_Q4_DIAG_HUELLAS']" in fila
+    assert marca == "MAL" and "de mas ['VLLM_Q4_VOLCADO_CAPAS']" in fila
+    # --diag-huellas deja su llave en "1" (la carpeta va en Q4_DIAG_HUELLAS_DIR)
+    assert llaves_q4.valores_propios(_args(*pedidas, "--diag-huellas")) == {}
 
 
 def test_receta_corta_la_corrida_si_algo_es_mal(tmp_path):
