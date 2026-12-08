@@ -56,7 +56,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
     "determinismo": ("test_determinismo_q4_cpu.py",),
     "decisiones": ("test_decisiones_q4.py",),
     "pruebas": ("test_pruebas_q4.py", "test_panel_q4.py", "test_candado_gpu.py",
-                "test_lanzar_q4.py"),
+                "test_lanzar_q4.py", "test_perfil_q4.py"),
     "llaves": ("test_todas_las_llaves_q4_cpu.py",),
     "huella27b": ("test_huella_27b.py",),
     "vllm_vs_hf": ("test_q4_vllm_vs_hf.py",),

@@ -68,7 +68,9 @@ class Llave:
     args: tuple[str, ...]
     # Sufijos de otras llaves que esta prende sola.
     pide: tuple[str, ...] = ()
-    # Variables de entorno extra para servir_q4.sh ({datos} es la carpeta datos).
+    # Variables de entorno extra para servir_q4.sh: {datos} es la carpeta datos y
+    # {otro} un atributo de los argumentos (p. ej. {sello} y {adjuntos} de pruebas_q4);
+    # la llave pisa asi su propia variable (VLLM_Q4_VOLCADO_CAPAS=DIR en vez de 1).
     entorno: tuple[tuple[str, str], ...] = ()
     # Modos con los que va (vacio: todos).
     modos: tuple[str, ...] = ()
@@ -162,11 +164,11 @@ LLAVES = (
           pide=("gdn_sk71", "a8")),
     Llave("--a8", "VLLM_Q4_A8", "a8",
           "servir datos/q4-w4r368 (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
-          "rotado en las lineales int4; prende --router-sk; solo base: falta "
-          "q4-w4r-mtp)",
+          "rotado en las lineales int4; prende --router-sk; base y dflash: con "
+          "mtpN falta q4-w4r-mtp)",
           "llave_a8_q4.revisar_a8", ("log", "panel", "datos", "modo", "modelo"),
           pide=("router_sk",), entorno=(("MODELO", "{datos}/q4-w4r368"),),
-          modos=("base",)),
+          modos=("base", "dflash")),
     Llave("--ar-att", "VLLM_Q4_AR_ATT", "ar_att",
           "servir con VLLM_Q4_AR_ATT=1 (la suma entre placas de o_proj / out_proj en "
           "el decoder del Qwen4: menos de 64 filas por P2P SK-24bf en vez de NCCL)",
@@ -180,12 +182,12 @@ LLAVES = (
           "servir con VLLM_Q4_QSA_SIG=1 (compuerta de la QSA + entrada int8 de "
           "o_proj en un lanzamiento, SK-61bf; prende --a8)",
           "llave_qsa_sig_q4.revisar_qsa_sig", ("log", "panel", "datos", "modelo"),
-          pide=("a8", "router_sk"), modos=("base",)),
+          pide=("a8", "router_sk"), modos=("base", "dflash")),
     Llave("--suma-slots", "VLLM_Q4_SUMA_SLOTS", "suma_slots",
           "servir con VLLM_Q4_SUMA_SLOTS=1 (suma de los 9 slots del MoE y entre "
           "placas en un lanzamiento, SK-24bfs; prende --a8 y --ar-moe-i8)",
           "llave_suma_slots_q4.revisar_suma_slots", ("log", "panel", "datos", "modelo"),
-          pide=("a8", "router_sk", "ar_moe_i8"), modos=("base",)),
+          pide=("a8", "router_sk", "ar_moe_i8"), modos=("base", "dflash")),
     Llave("--router-m", "VLLM_Q4_ROUTER_M", "router_m",
           "servir con VLLM_Q4_ROUTER_M=1 (router de 1 a 8 filas por SK-43bfm, "
           "mismas salidas que SK-43bf; prende --router-sk)",
@@ -211,6 +213,7 @@ LLAVES = (
           "volcado dice donde se separan las pasadas de prosa; DIR = "
           "datos/t/adj/SELLO_volcado)",
           "llave_determinismo_q4.revisar_volcado", ("log", "panel"),
+          entorno=(("VLLM_Q4_VOLCADO_CAPAS", "{adjuntos}/{sello}_volcado"),),
           modos=("base",)),
 )
 
@@ -280,9 +283,11 @@ def configuracion(a: argparse.Namespace) -> str:
     return nombre + (f"+tap_{a.tap_hc}" if getattr(a, "tap_hc", None) else "")
 
 
-def prender(a: argparse.Namespace, ya_arriba: bool,
+def validar(a: argparse.Namespace, ya_arriba: bool,
             datos: pathlib.Path | None = None) -> None:
-    """Pone en el entorno las variables de las llaves pedidas (las hereda vLLM)."""
+    """Las combinaciones de llaves, modo, tap y modelo que no se pueden servir: corta
+    con SystemExit sin tocar el entorno. Las herramientas lo llaman justo despues de
+    ``aplicar_candidata``, antes del panel y de la placa (``prender`` lo repite)."""
     sufijos = {ll.sufijo for ll in prendidas(a)}
     for ll in prendidas(a):
         if sufijos & set(ll.excluye):
@@ -292,11 +297,8 @@ def prender(a: argparse.Namespace, ya_arriba: bool,
             raise SystemExit(f"{ll.opcion} levanta el servidor: no va con --ya-arriba")
         if ll.modos and a.modo not in ll.modos:
             raise SystemExit(f"{ll.opcion} va solo con {', '.join(ll.modos)}")
-        os.environ[ll.variable] = "1"
-        for var, valor in ll.entorno:
-            if datos is None:
-                raise SystemExit(f"{ll.opcion} necesita la carpeta datos")
-            os.environ[var] = valor.format(datos=datos)
+        if ll.entorno and datos is None:
+            raise SystemExit(f"{ll.opcion} necesita la carpeta datos")
     if getattr(a, "tap_hc", None) and (a.modo != "dflash" or ya_arriba):
         raise SystemExit("--tap-hc va solo con dflash y levanta el servidor")
     ruta = modelo_pedido(a, datos)
@@ -307,6 +309,24 @@ def prender(a: argparse.Namespace, ya_arriba: bool,
             raise SystemExit("--modelo no va con mtpN: servir_q4.sh sirve q4-w4-mtp")
         if not (ruta / "config.json").is_file():
             raise SystemExit(f"--modelo {ruta}: no hay config.json")
+
+
+def prender(a: argparse.Namespace, ya_arriba: bool,
+            datos: pathlib.Path | None = None) -> None:
+    """Pone en el entorno las variables de las llaves pedidas (las hereda vLLM)."""
+    import string
+
+    validar(a, ya_arriba, datos)
+    valores = {**vars(a), "datos": datos}
+    for ll in prendidas(a):
+        os.environ[ll.variable] = "1"
+        for var, valor in ll.entorno:
+            for _, campo, _, _ in string.Formatter().parse(valor):
+                if campo and valores.get(campo) is None:
+                    raise SystemExit(f"{ll.opcion} necesita {campo} (para {var})")
+            os.environ[var] = valor.format(**valores)
+    ruta = modelo_pedido(a, datos)
+    if ruta is not None:
         os.environ["MODELO"] = str(ruta)
 
 

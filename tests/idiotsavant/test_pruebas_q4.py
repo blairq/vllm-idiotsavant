@@ -1223,7 +1223,73 @@ def test_esfuerzo_por_defecto_high_con_dflash():
     assert pq.esfuerzo(N(modo="dflash", esfuerzo="low")) == "low"
     assert pq.esfuerzo(N(modo="base", esfuerzo=None)) == "low"
     assert pq.esfuerzo(N(modo="mtp3", esfuerzo="high")) == "high"
-    for fuente in (inspect.getsource(pq.main), inspect.getsource(verif_exacta_q4.main)):
-        assert "esfuerzo(a)" in fuente
-        assert '"--esfuerzo", choices=("low", "high"),\n' in fuente
-        assert "reasoning_effort " in fuente
+    for m in (pq, verif_exacta_q4):
+        fuente = inspect.getsource(m.main)
+        assert "esfuerzo(a)" in fuente and "reasoning_effort " in fuente
+        assert m.parser().parse_args(["dflash"]).esfuerzo is None
+
+
+# ───────────── el comando exacto, antes de gastar un lanzamiento ─────────────
+CANDIDATA_SERVIDA = [
+    "base --candidata --igual-que 790bbf2c2b --exigir-limpio --fondo",
+    "base --candidata --exigir-limpio --fondo",
+    "dflash --candidata --tap-hc attn_in_next --muestreo ficha --exigir-limpio --fondo",
+    "dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo",
+    "dflash --candidata --exigir-limpio --fondo",
+    "dflash --candidata --es --esfuerzo low --exigir-limpio --fondo",
+]
+
+
+def _datos_con_la_candidata(tmp_path):
+    import llaves_q4
+
+    (tmp_path / llaves_q4.CANDIDATA["modelo"]).mkdir()
+    (tmp_path / llaves_q4.CANDIDATA["modelo"] / "config.json").write_text("{}")
+    return tmp_path
+
+
+@pytest.mark.parametrize("linea", CANDIDATA_SERVIDA)
+def test_el_comando_con_la_candidata_se_acepta(linea, tmp_path):
+    """El 07-12 la corrida DFlash2 con --candidata corto al segundo (``--a8 va solo
+    con base``) despues de lanzarla: cada linea de comandos de la candidata que se
+    lanza pasa por el parser real y por todo lo que corta por argumentos
+    (``revisar_args``: --candidata y ``llaves_q4.validar``), sin panel ni placa."""
+    import llaves_q4
+
+    datos = _datos_con_la_candidata(tmp_path)
+    ap = pq.parser()
+    a = ap.parse_args(linea.split())
+    pq.revisar_args(ap, a, datos)
+    assert {ll.sufijo for ll in llaves_q4.prendidas(a)} >= set(
+        llaves_q4.CANDIDATA["llaves"])
+
+
+def test_verif_exacta_con_la_candidata_se_acepta(tmp_path):
+    import llaves_q4
+    import verif_exacta_q4
+
+    datos = _datos_con_la_candidata(tmp_path)
+    a = verif_exacta_q4.parser().parse_args(
+        "dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo".split())
+    llaves_q4.aplicar_candidata(a, datos)
+    llaves_q4.validar(a, False, datos)
+
+
+@pytest.mark.parametrize("linea, motivo", [
+    ("mtp3 --candidata --fondo", "solo con base, dflash"),
+    ("base --candidata --tap-hc attn_in_next --fondo", "--tap-hc va solo con dflash"),
+    ("base --candidata --muestreo ficha --fondo", "--muestreo ficha"),
+    ("dflash --candidata --kl --fondo", "--muestreo ficha|--kl solo con base"),
+])
+def test_el_comando_que_no_se_puede_servir_corta_antes(linea, motivo, tmp_path,
+                                                       capsys):
+    """Lo que no se puede servir corta en ``revisar_args``, antes del panel: mtpN con
+    la candidata A8 (falta q4-w4r-mtp), el tap fuera de dflash, la ficha fuera de
+    dflash, --kl con especulacion."""
+    import re
+
+    datos = _datos_con_la_candidata(tmp_path)
+    ap = pq.parser()
+    with pytest.raises(SystemExit) as e:
+        pq.revisar_args(ap, ap.parse_args(linea.split()), datos)
+    assert re.search(motivo, f"{e.value} {capsys.readouterr().err}")

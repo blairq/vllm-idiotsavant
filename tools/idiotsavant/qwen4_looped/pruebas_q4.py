@@ -1902,7 +1902,8 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     return ok
 
 
-def main() -> None:
+def parser() -> argparse.ArgumentParser:
+    """Los argumentos de pruebas_q4.py (la prueba del comando exacto los usa)."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", help="base | mtpN | dflash: como se levanta el servidor")
     ap.add_argument("--url", default="http://localhost:8010")
@@ -1958,19 +1959,35 @@ def main() -> None:
                     "velocidad otra vez con el muestreo de la ficha del Qwen4 "
                     "(T=1.0, top_p 0.95, top_k 20, semilla fija); solo dflash")
     llaves_q4.agregar(ap)
-    a = ap.parse_args()
+    return ap
+
+
+def revisar_args(ap: argparse.ArgumentParser, a: argparse.Namespace,
+                 datos: pathlib.Path | None = None) -> None:
+    """Todo lo que corta por argumentos, antes del panel y de la placa: las
+    combinaciones propias de pruebas_q4.py, ``--candidata`` y ``llaves_q4.validar``
+    (llaves, modo, tap, modelo). Con ``--candidata`` deja las llaves y el modelo."""
     if a.es and a.modo != "dflash":
         ap.error("--es va con dflash (los otros modos ya van en castellano)")
     if a.muestreo == "ficha" and (a.modo != "dflash" or a.kl):
         ap.error("--muestreo ficha va con dflash y sin --kl")
-    global ESFUERZO
-    ESFUERZO = esfuerzo(a)
-    usar_textos(idioma(a))
-    llaves_q4.aplicar_candidata(a)
+    llaves_q4.aplicar_candidata(a, datos)
     if a.kl and a.modo != "base":
         ap.error("--kl solo con base: prompt_logprobs sin especulacion")
     if a.kl_decode and not a.kl:
         ap.error("--kl-decode va con --kl")
+    if a.autotune and (a.ya_arriba or a.kl):
+        ap.error("--autotune levanta el servidor y va con la bateria (sin --kl)")
+    llaves_q4.validar(a, a.ya_arriba, datos or candado_gpu.datos())
+
+
+def main() -> None:
+    ap = parser()
+    a = ap.parse_args()
+    revisar_args(ap, a)
+    global ESFUERZO
+    ESFUERZO = esfuerzo(a)
+    usar_textos(idioma(a))
 
     datos = candado_gpu.datos()
     (datos / "t").mkdir(exist_ok=True)
@@ -1991,8 +2008,6 @@ def main() -> None:
     # Sello de la corrida: el registro del servidor y los adjuntos lo llevan, para que
     # dos corridas de la misma configuracion no se pisen.
     a.sello, a.adjuntos = time.strftime("%Y%m%d-%H%M%S"), datos / "t" / "adj"
-    if a.autotune and (a.ya_arriba or a.kl):
-        ap.error("--autotune levanta el servidor y va con la bateria (sin --kl)")
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     llaves_q4.revisar_vllm(panel)
     candado_gpu.tomar_en_panel(panel, f"pruebas_q4 {nombre}")
@@ -2022,10 +2037,8 @@ def main() -> None:
             "idioma": idioma(a), "esfuerzo": ESFUERZO}
     panel.anotar(f"textos       {fila['idioma']}, reasoning_effort {ESFUERZO} en la "
                  "velocidad (coherencia: low)")
+    # --volcado-capas pone su carpeta con el sello de la corrida (entorno de la llave)
     llaves_q4.prender(a, a.ya_arriba, datos)
-    if getattr(a, "volcado_capas", False):
-        # la carpeta va con el sello de la corrida (la llave pone "1")
-        os.environ["VLLM_Q4_VOLCADO_CAPAS"] = str(a.adjuntos / f"{a.sello}_volcado")
     if a.modelo:
         panel.anotar(f"modelo       {os.environ['MODELO']} (--modelo)")
     borrador = None

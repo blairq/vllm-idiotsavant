@@ -387,10 +387,27 @@ def test_a8_prende_router_y_el_modelo_rotado(monkeypatch, tmp_path):
     import os
     assert os.environ["VLLM_Q4_A8"] == "1" and os.environ["VLLM_Q4_ROUTER_SK"] == "1"
     assert os.environ["MODELO"] == f"{tmp_path}/q4-w4r368"
-    for modo in ("mtp2", "dflash"):
-        with pytest.raises(SystemExit):
-            llaves_q4.prender(_args(modo=modo, a8=True), ya_arriba=False,
-                              datos=tmp_path)
+    # base y dflash (07-12: la verificacion de 8 filas); con mtpN falta q4-w4r-mtp
+    llaves_q4.validar(_args(modo="dflash", a8=True), ya_arriba=False, datos=tmp_path)
+    with pytest.raises(SystemExit, match="solo con base, dflash"):
+        llaves_q4.prender(_args(modo="mtp2", a8=True), ya_arriba=False,
+                          datos=tmp_path)
+
+
+def test_volcado_pone_su_carpeta_por_la_llave(monkeypatch, tmp_path):
+    """--volcado-capas: VLLM_Q4_VOLCADO_CAPAS es la carpeta del sello de la corrida y
+    la pone la llave (entorno), no pruebas_q4.py; sin sello o sin adjuntos, corta."""
+    import os
+
+    for ll in llaves_q4.LLAVES:
+        monkeypatch.delenv(ll.variable, raising=False)
+    a = _args(modo="base", volcado_capas=True)
+    with pytest.raises(SystemExit, match="necesita sello"):
+        llaves_q4.prender(a, ya_arriba=False, datos=tmp_path)
+    a.sello, a.adjuntos = "20261207-230000", tmp_path / "adj"
+    llaves_q4.prender(a, ya_arriba=False, datos=tmp_path)
+    esperado = f"{tmp_path}/adj/20261207-230000_volcado"
+    assert os.environ["VLLM_Q4_VOLCADO_CAPAS"] == esperado
 
 
 def test_revisar_a8_va_a_su_modulo(monkeypatch, tmp_path):

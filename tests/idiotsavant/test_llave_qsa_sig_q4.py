@@ -5,7 +5,7 @@ registros armados con el formato de sig_q4.py, y la llave ``--qsa-sig`` en llave
 Que garantiza: ok solo si los dos rangos marcaron las 10 capas QSA del tronco y
 corrieron la primera compuerta por SK-61bf; una capa de menos, un rango que falta, sin
 la primera llamada o un 'NO SIRVE' en el registro da MAL. ``--qsa-sig`` prende tambien
---a8 y --router-sk y va solo con base.
+--a8 y --router-sk y va con base y dflash (no con mtpN).
 
     pytest -q --confcutdir=tests/idiotsavant -p no:cacheprovider \
         tests/idiotsavant/test_llave_qsa_sig_q4.py
@@ -78,6 +78,8 @@ def test_llave_prende_a8_y_router():
     a = ap.parse_args(["base", "--qsa-sig"])
     assert [x.sufijo for x in llaves_q4.prendidas(a)] == ["router_sk", "a8", "qsa_sig"]
     assert llaves_q4.configuracion(a) == "base+router_sk+a8+qsa_sig"
-    with pytest.raises(SystemExit, match="solo con base"):
-        a = ap.parse_args(["dflash", "--qsa-sig"])
-        llaves_q4.prender(a, False, pathlib.Path("/d"))
+    # base y dflash (la verificacion de 8 filas); con mtpN falta q4-w4r-mtp
+    datos = pathlib.Path("/d")
+    llaves_q4.validar(ap.parse_args(["dflash", "--qsa-sig"]), False, datos)
+    with pytest.raises(SystemExit, match="solo con base, dflash"):
+        llaves_q4.validar(ap.parse_args(["mtp3", "--qsa-sig"]), False, datos)
