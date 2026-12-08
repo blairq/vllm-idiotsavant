@@ -43,6 +43,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]
 import llaves_q4  # noqa: E402
 
 # Las tandas del TODO.md (07-12): la candidata y lo que se le suma.
+# Las tandas del 07-12 se armaron sobre la candidata de ese dia (la de antes de la
+# corrida final); la de hoy es la tanda B (test_la_candidata_es_la_tanda_b).
+CANDIDATA_07_12 = ("a8", "kv_int8", "hc_int8", "gemm_juntas", "ar_moe_i8", "ple_sk",
+                   "lm_head_bf16")
 TANDAS = {
     "A": ("router_m", "gdn_sin_ceros", "ple_conv_sk", "ar_att", "suma_slots",
           "qsa_sig", "qsa_prefill_sk"),
@@ -124,11 +128,22 @@ def variables(tanda: str) -> list[str]:
     llaves_q4.agregar(ap)
     a = ap.parse_args(["base"])
     sin = SIN.get(tanda, ())
-    for s in (*(x for x in llaves_q4.CANDIDATA["llaves"] if x not in sin),
+    for s in (*(x for x in CANDIDATA_07_12 if x not in sin),
               *TANDAS[tanda]):
         setattr(a, llaves_q4.destino(next(ll for ll in llaves_q4.LLAVES
                                           if ll.sufijo == s)), True)
     return sorted(llaves_q4.esperadas(a))
+
+
+def test_la_candidata_es_la_tanda_b():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("modo")
+    llaves_q4.agregar(ap)
+    a = ap.parse_args(["base", "--candidata"])
+    for s in llaves_q4.CANDIDATA["llaves"]:
+        setattr(a, llaves_q4.destino(next(ll for ll in llaves_q4.LLAVES
+                                          if ll.sufijo == s)), True)
+    assert sorted(llaves_q4.esperadas(a)) == variables("B")
 
 
 def test_la_tanda_es_la_candidata_mas_siete():

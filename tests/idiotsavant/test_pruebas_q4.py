@@ -834,9 +834,11 @@ def test_modelo_sin_barra_es_una_carpeta_de_datos(tmp_path, monkeypatch):
     assert llaves_q4.modelo_pedido(a, tmp_path / "otra") == (
         tmp_path / "q4-w4r368").resolve()
     # --candidata con --modelo por nombre: es la misma carpeta, no corta
-    c = SimpleNamespace(candidata=True, modelo="q4-w4r368")
+    propio = llaves_q4.CANDIDATA["modelo"]
+    (tmp_path / propio).mkdir(exist_ok=True)
+    c = SimpleNamespace(candidata=True, modelo=propio)
     llaves_q4.aplicar_candidata(c, tmp_path)
-    assert pathlib.Path(c.modelo) == tmp_path / "q4-w4r368"
+    assert pathlib.Path(c.modelo) == tmp_path / propio
 
 
 _AUTOTUNE = """\
