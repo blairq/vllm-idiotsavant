@@ -467,9 +467,9 @@ def _target_and_draft(penalties):
     return (t1, t2, t3), s, torch.stack([cand0, cand1]), state
 
 
-def _run(probabilistic, penalties, filters, block, sabotage=False):
+def _run(probabilistic, penalties, filters, block, sabotage=False, seed=77):
     (t1, t2, t3), s, cand, state = _target_and_draft(penalties)
-    b = Batch(R=N_S, S=STEPS, K=K_S, V=V_S, seed=77, temperature=T_S,
+    b = Batch(R=N_S, S=STEPS, K=K_S, V=V_S, seed=seed, temperature=T_S,
               scores=s[None], cand=cand[None])
     if penalties:
         b.params[bm.REP] = REP_S
@@ -513,7 +513,7 @@ def _run(probabilistic, penalties, filters, block, sabotage=False):
         b.temp, b.seeds, STEPS, use_block_verification=block)
     # Second token of the sequence: from this step when it got there, otherwise
     # the next step's first token, drawn exactly from the target here.
-    g = torch.Generator().manual_seed(99)
+    g = torch.Generator().manual_seed(seed + 22)
     first = sampled[:, 0]
     second = torch.where(
         num_sampled >= 2, sampled[:, 1],
@@ -531,18 +531,24 @@ def _run(probabilistic, penalties, filters, block, sabotage=False):
     return _p_value(chi1, df1), _p_value(chi2, df2), accepted, toks
 
 
-@pytest.mark.parametrize("probabilistic,penalties,filters,block", [
-    (True, False, False, False),
-    (True, True, True, False),
-    (True, True, True, True),
-    (False, True, False, True),
-    (False, True, False, False),
+@pytest.mark.parametrize("probabilistic,penalties,filters,block,seed", [
+    (True, False, False, False, 77),
+    (True, True, True, False, 77),
+    (True, True, True, True, 77),
+    (False, True, False, True, 77),
+    # A second fixed seed for the greedy block case (p 0.04 with seed 77): a
+    # systematic bias would show again here.
+    (False, True, False, True, 1077),
+    (False, True, False, False, 77),
 ])
-def test_output_follows_the_target(probabilistic, penalties, filters, block):
-    p1, p2, accepted, toks = _run(probabilistic, penalties, filters, block)
+def test_output_follows_the_target(probabilistic, penalties, filters, block, seed):
+    """Fixed seeds: the draw noise and the rejection (``seed``) and the
+    replacement second token (``seed + 22``); the toy case itself, 2026."""
+    p1, p2, accepted, toks = _run(probabilistic, penalties, filters, block,
+                                  seed=seed)
     print(f"fila borrador exacto prob={probabilistic} penal={penalties} "
-          f"filtros={filters} block={block}: p primer {p1:.3g}, p segundo {p2:.3g}, "
-          f"aceptados {accepted:.3f}")
+          f"filtros={filters} block={block} semilla={seed}: p primer {p1:.3g}, "
+          f"p segundo {p2:.3g}, aceptados {accepted:.3f}")
     assert p1 > 1e-3 and p2 > 1e-3
     assert accepted > 0.2, "the draft is hardly accepted: the test would prove little"
 
