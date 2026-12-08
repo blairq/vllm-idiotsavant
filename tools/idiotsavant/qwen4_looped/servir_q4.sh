@@ -65,6 +65,6 @@ export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$HOME/.triton/cache}
 # TOKENIZADOR: otra carpeta con los mismos archivos (el repo HF: su raiz).
 exec vllm serve "$modelo" --tokenizer "${TOKENIZADOR:-$D/q4-tok-oficial}" --trust-remote-code \
   --served-model-name q4 --port "${PUERTO:-8010}" --tensor-parallel-size 2 \
-  --max-model-len 131072 --max-num-batched-tokens 2048 --max-num-seqs 1 \
+  --max-model-len "${MAX_LEN:-131072}" --max-num-batched-tokens 2048 --max-num-seqs 1 \
   --gpu-memory-utilization 0.96 "${cache[@]}" \
   --hf-overrides '{"text_config":{"ple_en_ram":true}}' "${spec[@]}" "${agente[@]}" "$@"

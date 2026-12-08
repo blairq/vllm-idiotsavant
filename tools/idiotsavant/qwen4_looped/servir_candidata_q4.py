@@ -12,6 +12,9 @@ Punteros por entorno (el script del RSI los cambia sin tocar el compose):
   Q4_BORRADOR  borrador DFlash2 en vez de datos/q4-dflash2 (con el tap se arma su copia
                en datos/t; dentro del contenedor datos es de solo lectura: armarla antes).
   Q4_TAP_HC    tap del borrador (por defecto attn_in_next; vacio = el de su config).
+  Q4_SIN       opciones de la candidata a apagar, por sufijo y con coma (p. ej.
+               ple_vram: la tabla de n-gramas int4g32m vuelve a la RAM fijada); corta
+               si otra que queda la pide.
 Con ``<checkpoint>/cabeza`` (la disposicion del repo HF, repo_hf_q4.py) pone
 VLLM_Q4_LM_HEAD_INT8_DIR ahi; TOKENIZADOR pasa tal cual a servir_q4.sh.
 
@@ -32,7 +35,26 @@ import candado_gpu  # noqa: E402
 import llaves_q4  # noqa: E402
 
 PROPIAS = ("MODELO", "BORRADOR", "BORRADOR_MUESTREO", "PREFIJO", "AGENTE", "PUERTO",
-           "SIN_VENV", "DATOS", "TOKENIZADOR")
+           "SIN_VENV", "DATOS", "TOKENIZADOR", "MAX_LEN")
+
+
+def quitar(a: argparse.Namespace, sin: str) -> list[str]:
+    """Apaga las opciones de la candidata nombradas en ``sin`` (sufijos de LLAVES
+    separados por coma). Corta si alguna no es de la candidata o si otra que queda
+    prendida la pide (``pide``): las dependencias las resuelve llaves_q4."""
+    pedidas = [s.strip() for s in sin.split(",") if s.strip()]
+    llaves = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
+    for s in pedidas:
+        if s not in llaves_q4.candidata_para(a.modo):
+            raise SystemExit(f"Q4_SIN={s}: no es una opcion de la candidata en {a.modo}")
+        setattr(a, llaves_q4.destino(llaves[s]), False)
+    quedan = {ll.sufijo: ll for ll in llaves_q4.prendidas(a)}
+    for s in pedidas:
+        if s in quedan:
+            quien = [x for x, ll in quedan.items() if s in ll.pide]
+            raise SystemExit(f"Q4_SIN={s}: la piden {', '.join(quien)}; "
+                             "quitarlas tambien")
+    return pedidas
 
 
 def main() -> None:
@@ -50,6 +72,7 @@ def main() -> None:
     datos = (pathlib.Path(os.environ["DATOS"]) if os.environ.get("DATOS")
              else candado_gpu.datos())
     llaves_q4.aplicar_candidata(a, datos)
+    quitadas = quitar(a, os.environ.get("Q4_SIN", ""))
     if os.environ.get("Q4_MODELO"):
         a.modelo = os.environ["Q4_MODELO"]
     if a.modo == "dflash":
@@ -66,6 +89,8 @@ def main() -> None:
         if borrador is not None:
             os.environ["BORRADOR"] = str(borrador)
     guion = AQUI / "servir_q4.sh"
+    print("servir_candidata: quitadas de la candidata: "
+          f"{', '.join(quitadas) or 'ninguna'}", flush=True)
     if a.imprimir:
         for var in sorted(os.environ):
             if var.startswith("VLLM_Q4_") or var in PROPIAS:
