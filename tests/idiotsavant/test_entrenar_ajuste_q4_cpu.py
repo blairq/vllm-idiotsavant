@@ -85,7 +85,7 @@ def test_lora_en_cero_no_cambia_nada():
         despues = modelo(input_ids=ids).logits
     assert torch.equal(antes, despues)
     tipos = modelo.config.layer_types
-    esperado = sum(4 if t == "full_attention" else 3 for t in tipos) + 3 * len(tipos)
+    esperado = sum(3 if t == "linear_attention" else 4 for t in tipos) + 3 * len(tipos)
     assert len(loras) == esperado == 50
     hojas = {n.split(".", 3)[-1] for n in loras}
     assert hojas == set(ad.MODULOS)
@@ -142,6 +142,8 @@ def _todo_en_doble():
 
 def test_gradiente_contra_diferencias_finitas_en_doble():
     modelo = _modelo()
+    # grouped_mm no acepta fp64: el bucle por experto de transformers (la misma cuenta)
+    modelo.set_experts_implementation("eager")
     loras = ad.poner(modelo, 4, 8, 1)
     modelo.double()
     _azar_b(loras, escala=0.05)
@@ -259,13 +261,26 @@ def test_lazo_cortado_y_retomado_da_lo_mismo(tmp_path, capsys):
 
 
 def _cargar_por_indice(d: pathlib.Path):
+    """Cada tensor del archivo que dice el índice (como ``referencia.Pesos``), con los
+    expertos y la tabla PLE armados como los arma ``referencia``."""
+    import re
+
+    import referencia
     from safetensors import safe_open
 
     mapa = json.loads((d / fa.INDICE).read_text())["weight_map"]
-    sd = {}
+    sd, trozos = {}, {}
     for k, archivo in mapa.items():
         with safe_open(str(d / archivo), "pt") as f:
-            sd[k] = f.get_tensor(k)
+            t = f.get_tensor(k)
+        m = re.fullmatch(r"(.*ngram_embedding)\.shard_(\d+)\.weight", k)
+        if m:
+            trozos.setdefault(m.group(1), {})[int(m.group(2))] = t
+        else:
+            sd[k] = t
+    for pref, partes in trozos.items():
+        sd[pref + ".weight"] = torch.cat([partes[i] for i in sorted(partes)])
+    sd = referencia._fundir_expertos(sd)
     cfg = q4.Qwen4MoeTextConfig.from_pretrained(d)
     with torch.device("meta"):
         m = q4.Qwen4MoeForCausalLM(cfg)

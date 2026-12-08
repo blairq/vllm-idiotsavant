@@ -6,6 +6,8 @@ servidor; las mismas entradas dan los mismos bytes. Corre por el panel:
 ``lanzar_q4.py pruebas test_ajuste_datos_q4_cpu.py --cpu --fondo``.
 """
 
+import contextlib
+import io
 import json
 import pathlib
 import sys
@@ -242,7 +244,9 @@ def test_camino_sin_vllm_da_lo_mismo(tok, tmp_path, capsys):
     assert "fila ajuste igual-que ok  3 de 3 salidas" in out
     assert "servidor --- camino codificador" in out
     otra = _jsonl(tmp_path / "otra.jsonl", [_ventana("v3")])
-    with pytest.raises(SystemExit, match="igual-que"):
+    # las filas MAL de este rechazo esperado no van al panel
+    with pytest.raises(SystemExit, match="igual-que"), \
+            contextlib.redirect_stdout(io.StringIO()):
         ad.main(["--entrenamiento", str(otra), "--salida", str(tmp_path / "x"),
                  "--tokenizer", str(TOK), "--camino", "codificador", "--igual-que",
                  str(ref / "manifiesto.json")])
