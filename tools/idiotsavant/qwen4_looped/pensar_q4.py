@@ -1,0 +1,608 @@
+"""Cuanto piensa y cuanto acierta el Qwen4 servido por ``reasoning_effort``, en codigo.
+
+    .venv/bin/python tools/idiotsavant/qwen4_looped/pensar_q4.py preparar --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/pensar_q4.py medir base \\
+        --candidata [--niveles off,low,high] [--max-tokens 16384] --fondo
+
+``preparar`` (CPU, sin placa): arma ``datos/t/pensar/tareas.jsonl`` (pensar_tareas.py:
+HumanEval+, arreglos con bug inyectado, LiveCodeBench lite, agente, espanol, BFCL) y
+comprueba cada correccion con su respuesta buena; baja BFCL una vez (commit fijo) a
+``datos/t/pensar/fuentes``. Deja ``tareas.json`` con la huella y el conteo.
+
+``medir`` (placa): levanta vLLM como pruebas_q4.py (mismas llaves, ``--candidata``) y,
+por nivel, corre cada tarea de a una, greedy, con el mismo tope de tokens. Niveles de
+la plantilla del Qwen4 (``encoding_qwen4.py``): ``off`` (prellena ``<think></think>``),
+``low``, ``high`` y ``xhigh`` (un system "Reasoning effort is set to X." y ``<think>``
+abierto); sin ``reasoning_effort`` la plantilla usa ``high``. No hay ``medium``.
+
+El pensamiento y la respuesta se separan por ids: lo generado hasta el primer
+``</think>`` (el id que la plantilla pone en ``off``) es pensamiento; lo de despues,
+respuesta. La respuesta se corrige en la caja (pensar_caja.py: proceso aparte, sin red,
+solo lectura salvo su carpeta, tope de memoria y de tiempo); el tiempo de las pruebas
+no cuenta en los segundos de la tarea.
+
+Filas del panel: ``tareas`` (huella y conteo contra el manifiesto), ``caja`` (la sonda
+de aislamiento), ``prompts`` (cada nivel lleva su instruccion: MAL si no), una fila
+``nivel X`` por nivel (acierto sobre las no cortadas, cortadas aparte, tokens de
+pensamiento media/mediana/p90, respuesta, total, s/tarea, tok/s, vueltas del
+pensamiento), una ``  X/grupo`` por grupo y una ``apareado A-B`` por par de niveles
+(mismas tareas sin cortar en ninguno de los dos: gana, pierde, empata y la diferencia
+de acierto con su intervalo del 95 %). Por tarea, ``resultados.jsonl`` y la respuesta
+entera en ``adjuntos/NIVEL/``; una fila por nivel en ``datos/t/pensar/pensar.tsv``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import pathlib
+import re
+import shutil
+import sys
+import time
+import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
+
+import candado_gpu  # noqa: E402
+import pensar_caja  # noqa: E402
+import pensar_tareas as T  # noqa: E402
+from panel_q4 import Panel, al_fondo, bajar  # noqa: E402
+
+NIVELES = ("off", "low", "high", "xhigh")
+POR_DEFECTO = "off,low,high"
+MAX_TOKENS = 16384
+SEG_TAREA = 1800.0
+SEG_PYTHON = 30.0
+VUELTAS = {
+    "wait": r"\bwait\b", "but": r"\bbut\b", "alternatively": r"\balternatively\b",
+    "hmm": r"\bhmm+\b", "actually": r"\bactually\b", "espera": r"\bespera\b",
+    "sin embargo": r"\bsin embargo\b",
+}
+COLUMNAS_TSV = ("fecha", "config", "commit", "huella", "nivel", "tareas", "ok",
+                "evaluadas", "cortadas", "acierto", "pens_media", "pens_mediana",
+                "pens_p90", "resp_media", "total_media", "seg_tarea", "tok_s",
+                "vueltas_media")
+
+
+def carpeta(datos: pathlib.Path) -> pathlib.Path:
+    return datos / "t" / "pensar"
+
+
+# ---------------------------------------------------------------- lectura
+
+def marcas(tk) -> tuple[int, int]:
+    """(id de ``<think>``, id de ``</think>``): los dos ultimos del prompt ``off``."""
+    ids = prompt(tk, [{"role": "user", "content": "x"}], None, "off")
+    return ids[-2], ids[-1]
+
+
+def prompt(tk, mensajes: list[dict], herramientas, nivel: str) -> list[int]:
+    ids = tk.apply_chat_template(mensajes, tools=herramientas,
+                                 add_generation_prompt=True, tokenize=True,
+                                 reasoning_effort=nivel)
+    if hasattr(ids, "keys"):
+        ids = ids["input_ids"]
+    return list(ids[0] if ids and isinstance(ids[0], list) else ids)
+
+
+def revisar_prompt(tk, mensajes, herramientas, nivel: str, ids: list[int],
+                   apertura: int, cierre: int) -> str | None:
+    """None si el prompt es el del nivel; si no, por que."""
+    texto = tk.apply_chat_template(mensajes, tools=herramientas,
+                                   add_generation_prompt=True, tokenize=False,
+                                   reasoning_effort=nivel)
+    if nivel == "off":
+        if ids[-2:] != [apertura, cierre]:
+            return "off sin <think></think> al final"
+        return None
+    if ids[-1] != apertura:
+        return f"{nivel} no termina en <think>"
+    if f"Reasoning effort is set to {nivel}." not in texto:
+        return f"{nivel} sin su instruccion"
+    return None
+
+
+def separar(gen: list[int], cierre: int, nivel: str) -> tuple[list[int], list[int],
+                                                            bool]:
+    """(pensamiento, respuesta, cerro): por ids. En ``off`` todo es respuesta."""
+    if nivel == "off":
+        return [], list(gen), True
+    if cierre in gen:
+        i = gen.index(cierre)
+        return list(gen[:i]), list(gen[i + 1:]), True
+    return list(gen), [], False
+
+
+def vueltas(texto: str) -> dict[str, int]:
+    bajo = texto.lower()
+    return {k: len(re.findall(p, bajo)) for k, p in VUELTAS.items()}
+
+
+# ---------------------------------------------------------------- correccion
+
+def corregir(tarea: dict, respuesta: str, datos: pathlib.Path | None
+             ) -> tuple[str, str, float]:
+    """(resultado, detalle, segundos de la prueba). resultado: ok, fallo, tiempo o
+    sin_codigo."""
+    v = tarea["verif"]
+    if v["tipo"] == "llamadas":
+        ok, detalle = T.corregir_llamadas(respuesta, v)
+        return ("ok" if ok else "fallo"), detalle, 0.0
+    if v["tipo"] == "plan":
+        ok, detalle = T.corregir_plan(respuesta, v)
+        return ("ok" if ok else "fallo"), detalle, 0.0
+    codigo = T.extraer_codigo(respuesta)
+    if codigo is None:
+        return "sin_codigo", "sin bloque de codigo", 0.0
+    if v["tipo"] == "python":
+        c = pensar_caja.correr({"prueba.py": T.programa_python(codigo, v)},
+                               "prueba.py", SEG_PYTHON, datos)
+    elif v["tipo"] == "stdin":
+        c = pensar_caja.correr(
+            {"sol.py": codigo, "casos.json": json.dumps(v["casos"]),
+             "corredor.py": T.CORREDOR_STDIN, "tope.txt": str(T.SEG_CASO)},
+            "corredor.py", T.tope_stdin(v), datos)
+        if c.resultado == "fallo" and "tiempo" in c.salida:
+            return "tiempo", c.salida.strip()[-200:], c.segundos
+    else:
+        raise ValueError(f"verif {v['tipo']}")
+    return c.resultado, c.salida.strip()[-200:], c.segundos
+
+
+# ---------------------------------------------------------------- cuentas
+
+def percentil(xs: list[float], p: float) -> float:
+    """Rango mas cercano (sin interpolar)."""
+    if not xs:
+        return float("nan")
+    s = sorted(xs)
+    return float(s[max(0, math.ceil(p / 100 * len(s)) - 1)])
+
+
+def mediana(xs: list[float]) -> float:
+    if not xs:
+        return float("nan")
+    s, n = sorted(xs), len(xs)
+    return float(s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2)
+
+
+def media(xs: list[float]) -> float:
+    return float(sum(xs) / len(xs)) if xs else float("nan")
+
+
+def resumen(filas: list[dict]) -> dict:
+    """Las cifras de un nivel (o de un grupo de un nivel). El acierto es sobre las
+    tareas que no se cortaron; las cortadas van aparte."""
+    cortadas = [f for f in filas if f["cortada"]]
+    evaluadas = [f for f in filas if not f["cortada"]]
+    ok = sum(f["resultado"] == "ok" for f in evaluadas)
+    seg = sum(f["seg"] for f in filas)
+    gen = sum(f["generados"] for f in filas)
+    return {
+        "tareas": len(filas), "ok": ok, "evaluadas": len(evaluadas),
+        "cortadas": len(cortadas),
+        "acierto": ok / len(evaluadas) if evaluadas else float("nan"),
+        "pens_media": media([f["pens"] for f in filas]),
+        "pens_mediana": mediana([f["pens"] for f in filas]),
+        "pens_p90": percentil([f["pens"] for f in filas], 90),
+        "resp_media": media([f["resp"] for f in filas]),
+        "total_media": media([f["generados"] for f in filas]),
+        "seg_tarea": seg / len(filas) if filas else float("nan"),
+        "tok_s": gen / seg if seg else float("nan"),
+        "vueltas_media": media([sum(f["vueltas"].values()) for f in filas]),
+        "con_vueltas": sum(any(f["vueltas"].values()) for f in filas),
+    }
+
+
+def apareado(a: list[dict], b: list[dict]) -> dict:
+    """A contra B en las mismas tareas, sin las cortadas en alguno de los dos: gana
+    (A ok, B no), pierde, empata y la diferencia de acierto A - B con su intervalo
+    del 95 % (normal sobre las diferencias por tarea)."""
+    pb = {f["id"]: f for f in b}
+    comunes = [(f, pb[f["id"]]) for f in a if f["id"] in pb]
+    fuera = sum(x["cortada"] or y["cortada"] for x, y in comunes)
+    pares = [(x["resultado"] == "ok", y["resultado"] == "ok") for x, y in comunes
+             if not (x["cortada"] or y["cortada"])]
+    d = [int(x) - int(y) for x, y in pares]
+    n = len(d)
+    m = media(d) if n else float("nan")
+    if n > 1:
+        var = sum((x - m) ** 2 for x in d) / (n - 1)
+        medio = 1.96 * math.sqrt(var / n)
+    else:
+        medio = float("nan")
+    return {"n": n, "fuera": fuera, "gana": d.count(1), "pierde": d.count(-1),
+            "empata": d.count(0), "dif": m, "ic": (m - medio, m + medio)}
+
+
+def fila_nivel(nivel: str, r: dict, valido: bool, motivo: str = "") -> str:
+    return (f"nivel {nivel:<6} {'ok ' if valido else 'MAL'} acierto "
+            f"{r['ok']}/{r['evaluadas']} ({r['acierto']:.3f}), cortadas {r['cortadas']}"
+            f" | pens media {r['pens_media']:.0f} mediana {r['pens_mediana']:.0f} p90 "
+            f"{r['pens_p90']:.0f} | resp {r['resp_media']:.0f} | total "
+            f"{r['total_media']:.0f} | {r['seg_tarea']:.1f} s/tarea | "
+            f"{r['tok_s']:.1f} tok/s | vueltas {r['vueltas_media']:.1f} "
+            f"({r['con_vueltas']} con alguna)" + (f" | {motivo}" if motivo else ""))
+
+
+def fila_apareado(a: str, b: str, c: dict) -> str:
+    return (f"apareado {a}-{b}: gana {c['gana']} pierde {c['pierde']} empata "
+            f"{c['empata']} de {c['n']} (fuera por cortadas {c['fuera']}); acierto "
+            f"{a} - {b} = {c['dif']:+.3f} [{c['ic'][0]:+.3f}, {c['ic'][1]:+.3f}]")
+
+
+# ---------------------------------------------------------------- medir
+
+def medir_tarea(s, tk, tarea: dict, nivel: str, ids: list[int], cierre: int,
+                max_tokens: int, seg_tarea: float, datos, adjuntos: pathlib.Path
+                ) -> dict:
+    """Una tarea en un nivel: generar (greedy, de a una), separar, corregir."""
+    t0 = time.perf_counter()
+    r = s.generar(f"{nivel} {tarea['id']}", ids, max_tokens, t0 + seg_tarea)
+    seg = time.perf_counter() - t0
+    gen = r["ids"]
+    pens, resp, cerro = separar(gen, cierre, nivel)
+    texto_pens, texto_resp = tk.decode(pens), tk.decode(resp)
+    cortada = len(gen) >= max_tokens or r["cortado"]
+    if cortada or not cerro:
+        resultado, detalle, seg_prueba = "cortada", "sin terminar", 0.0
+        if not cortada:
+            resultado, detalle = "fallo", "termino sin cerrar el pensamiento"
+    else:
+        resultado, detalle, seg_prueba = corregir(tarea, texto_resp, datos)
+    nombre = tarea["id"].replace("/", "_") + ".txt"
+    (adjuntos / nivel).mkdir(parents=True, exist_ok=True)
+    (adjuntos / nivel / nombre).write_text(
+        f"# {tarea['id']} nivel {nivel}: {resultado} ({detalle})\n"
+        f"# pensamiento {len(pens)} tokens, respuesta {len(resp)} tokens\n\n"
+        f"=== pensamiento\n{texto_pens}\n\n=== respuesta\n{texto_resp}\n")
+    return {
+        "id": tarea["id"], "grupo": tarea["grupo"], "nivel": nivel,
+        "resultado": resultado, "detalle": detalle, "cortada": cortada,
+        "prompt": len(ids), "generados": len(gen), "pens": len(pens),
+        "resp": len(resp), "seg": seg, "seg_prueba": seg_prueba, "tg": r["tg"],
+        "vueltas": vueltas(texto_pens),
+    }
+
+
+def medir_nivel(s, tk, tareas: list[dict], prompts: dict, nivel: str, cierre: int,
+                max_tokens: int, seg_tarea: float, datos, salida: pathlib.Path,
+                panel) -> list[dict]:
+    filas = []
+    with (salida / "resultados.jsonl").open("a") as f:
+        for i, t in enumerate(tareas):
+            panel.prueba = f"{nivel}: tarea {i + 1}/{len(tareas)} {t['id']}"
+            fila = medir_tarea(s, tk, t, nivel, prompts[nivel, t["id"]], cierre,
+                               max_tokens, seg_tarea, datos, salida / "adjuntos")
+            f.write(json.dumps(fila) + "\n")
+            f.flush()
+            filas.append(fila)
+    return filas
+
+
+def anotar_nivel(panel, nivel: str, filas: list[dict]) -> bool:
+    r = resumen(filas)
+    vacias = [f["id"] for f in filas if f["generados"] == 0]
+    valido = not vacias and r["evaluadas"] > 0
+    motivo = f"sin tokens en {vacias[:3]}" if vacias else ""
+    if nivel == "high":
+        motivo = (motivo + "; " if motivo else "") + "high = sin reasoning_effort"
+    panel.anotar(fila_nivel(nivel, r, valido, motivo))
+    for g in sorted({f["grupo"] for f in filas}):
+        rg = resumen([f for f in filas if f["grupo"] == g])
+        panel.anotar(f"  {nivel}/{g:<8} acierto {rg['ok']}/{rg['evaluadas']} "
+                     f"cortadas {rg['cortadas']} | pens mediana "
+                     f"{rg['pens_mediana']:.0f} media {rg['pens_media']:.0f} | "
+                     f"{rg['seg_tarea']:.1f} s/tarea")
+    return valido
+
+
+def escribir_tsv(ruta: pathlib.Path, base: dict, nivel: str, r: dict) -> None:
+    nueva = not ruta.exists()
+    with ruta.open("a") as f:
+        if nueva:
+            f.write("\t".join(COLUMNAS_TSV) + "\n")
+        valores = {**base, **r, "nivel": nivel}
+        f.write("\t".join(
+            f"{valores[c]:.4f}" if isinstance(valores[c], float) else str(valores[c])
+            for c in COLUMNAS_TSV) + "\n")
+
+
+# ---------------------------------------------------------------- preparar
+
+def bajar_bfcl(fuentes: pathlib.Path, panel) -> dict[str, str]:
+    """Baja los 6 archivos de BFCL una vez (commit fijo); devuelve sha256 por
+    archivo. Si ya estan, no baja y compara contra el manifiesto de la carpeta."""
+    import hashlib
+
+    dir_bfcl = fuentes / "bfcl"
+    manifiesto = dir_bfcl / "sha256.json"
+    previo = json.loads(manifiesto.read_text()) if manifiesto.exists() else {}
+    shas = {}
+    for rel, url in T.urls_bfcl().items():
+        destino = dir_bfcl / rel
+        if not destino.exists():
+            destino.parent.mkdir(parents=True, exist_ok=True)
+            panel.prueba = f"bajando {url}"
+            with urllib.request.urlopen(url, timeout=60) as r:
+                datos = r.read()
+            tmp = destino.with_suffix(".tmp")
+            tmp.write_bytes(datos)
+            os.replace(tmp, destino)
+        shas[rel] = hashlib.sha256(destino.read_bytes()).hexdigest()
+        if rel in previo and previo[rel] != shas[rel]:
+            raise SystemExit(f"BFCL {rel}: sha256 distinto del bajado antes")
+    panel.prueba = "-"
+    manifiesto.write_text(json.dumps(shas, indent=1) + "\n")
+    tam = sum((dir_bfcl / r).stat().st_size for r in shas)
+    panel.anotar(f"bfcl         ok  {len(shas)} archivos, {tam / 1e6:.2f} MB, commit "
+                 f"{T.BFCL_COMMIT[:10]} en {dir_bfcl}")
+    return shas
+
+
+def comprobar(panel, grupo: str, tareas: list[dict], datos) -> list[dict]:
+    """Cada tarea con su respuesta buena tiene que dar ok; con una vacia, no."""
+    malas = []
+    for i, t in enumerate(tareas):
+        panel.prueba = f"{grupo}: comprobando {i + 1}/{len(tareas)} {t['id']}"
+        if t.get("ejemplo") is None:
+            continue
+        r, detalle, _ = corregir(t, t["ejemplo"], datos)
+        vacia, _, _ = corregir(t, "", datos)
+        ninguna = t["verif"].get("modo") == "ninguna"
+        if r != "ok" or (vacia == "ok" and not ninguna):
+            malas.append(f"{t['id']}: buena {r} ({detalle[:60]}), vacia {vacia}")
+    con_ejemplo = sum(t.get("ejemplo") is not None for t in tareas)
+    panel.anotar(f"{grupo:<12} {'ok ' if not malas else 'MAL'} {len(tareas)} tareas; "
+                 f"la respuesta buena pasa en {con_ejemplo - len(malas)} de "
+                 f"{con_ejemplo}" + (f": {malas[:2]}" if malas else ""))
+    if malas:
+        raise SystemExit(f"{grupo}: {len(malas)} tareas no se corrigen bien")
+    return tareas
+
+
+def preparar(a, datos: pathlib.Path, panel) -> None:
+    salida = carpeta(datos)
+    fuentes = salida / "fuentes"
+    panel.etapa("caja", 120)
+    ok, detalle = pensar_caja.sondear(datos)
+    panel.anotar(f"caja         {'ok ' if ok else 'MAL'} {detalle}")
+    if not ok:
+        raise SystemExit("la caja no aisla")
+    panel.etapa("fuentes", 300)
+    problemas = T.leer_humaneval()
+    if len(problemas) != 164:
+        raise SystemExit(f"HumanEval+ con {len(problemas)} problemas, no 164")
+    panel.anotar(f"humaneval+   ok  {len(problemas)} problemas de {T.HUMANEVAL}")
+    lcb = T.leer_lcb()
+    panel.anotar(f"lcb          ok  {len(lcb)} problemas (test6.jsonl)")
+    shas = bajar_bfcl(fuentes, panel)
+
+    panel.etapa("funcion", 600)
+    funciones, candidatos = T.elegir_humaneval(problemas)
+    tareas = comprobar(panel, "funcion", [T.de_funcion(p) for p in funciones], datos)
+
+    panel.etapa("arreglo", 1200)
+    arreglos = []
+    for p in candidatos:
+        if len(arreglos) == T.CUANTAS["arreglo"]:
+            break
+        base = T.de_funcion(p)
+        for bug, codigo in T.mutantes(p["canonical_solution"]):
+            con_bug = f"```python\n{p['prompt']}{codigo}```"
+            r, _, _ = corregir(base, con_bug, datos)
+            if r in ("fallo", "tiempo"):
+                arreglos.append(T.de_arreglo(p, bug, codigo))
+                break
+    if len(arreglos) != T.CUANTAS["arreglo"]:
+        raise SystemExit(f"solo {len(arreglos)} arreglos con un bug que rompe")
+    tareas += comprobar(panel, "arreglo", arreglos, datos)
+    panel.anotar(f"arreglo      ok  bugs: {sorted({t['bug'] for t in arreglos})}")
+
+    panel.etapa("lcb", 600)
+    de_lcb, salteadas = [], []
+    for p in T.elegir_lcb(lcb):
+        if len(de_lcb) == T.CUANTAS["lcb"]:
+            break
+        privadas = []
+        crudo = T.privadas_crudas(p)
+        if crudo:
+            c = pensar_caja.correr({"privadas.txt": crudo,
+                                    "des.py": T.DESEMPAQUETAR_LCB}, "des.py", 120,
+                                   datos, leer=("privadas.json",))
+            if c.resultado != "ok" or "privadas.json" not in c.archivos:
+                raise SystemExit(f"lcb {p['question_id']}: no se desempaqueta: "
+                                 f"{c.salida[-200:]}")
+            privadas = json.loads(c.archivos["privadas.json"])
+        casos = T.casos_lcb(p, privadas)
+        if len(casos) < T.MIN_CASOS_LCB:
+            salteadas.append(f"{p['question_id']} ({len(casos)} casos)")
+            continue
+        de_lcb.append(T.de_lcb(p, casos))
+    # Sin solucion de referencia: al menos un programa vacio tiene que fallar.
+    vacias = [t["id"] for t in de_lcb
+              if corregir(t, "```python\n```", datos)[0] == "ok"]
+    casos = [len(t["verif"]["casos"]) for t in de_lcb]
+    bien = not vacias and len(de_lcb) == T.CUANTAS["lcb"]
+    panel.anotar(f"lcb          {'ok ' if bien else 'MAL'} {len(de_lcb)} tareas, casos "
+                 f"{casos}, fechas {de_lcb[-1]['fecha'][:10] if de_lcb else '-'} a "
+                 f"{de_lcb[0]['fecha'][:10] if de_lcb else '-'}; salteadas por menos "
+                 f"de {T.MIN_CASOS_LCB} casos: {salteadas or 'ninguna'}; un programa "
+                 f"vacio falla en {len(de_lcb) - len(vacias)} de {len(de_lcb)}"
+                 + (f" (pasa en {vacias})" if vacias else ""))
+    panel.anotar("lcb          AVISO sin solucion de referencia: la respuesta buena no "
+                 "se comprueba (solo que un programa vacio falla)")
+    if not bien:
+        raise SystemExit(f"lcb: {vacias or len(de_lcb)}")
+    tareas += de_lcb
+
+    panel.etapa("agente", 300)
+    tareas += comprobar(panel, "agente", T.de_agente("agente", T.AGENTE, T.SISTEMA),
+                        datos)
+    tareas += comprobar(panel, "espanol",
+                        T.de_agente("espanol", T.ESPANOL, T.SISTEMA_ES), datos)
+    tareas += comprobar(panel, "bfcl", T.elegir_bfcl(fuentes / "bfcl"), datos)
+
+    conteo = T.conteo(tareas)
+    if conteo != T.CUANTAS:
+        raise SystemExit(f"conteo {conteo} distinto de {T.CUANTAS}")
+    ruta = salida / "tareas.jsonl"
+    huella = T.escribir(tareas, ruta)
+    (salida / "tareas.json").write_text(json.dumps(
+        {"huella": huella, "conteo": conteo, "semilla": T.SEMILLA,
+         "bfcl_commit": T.BFCL_COMMIT, "bfcl_sha256": shas,
+         "fecha": time.strftime("%F %T")}, indent=1) + "\n")
+    panel.anotar(f"tareas       ok  {len(tareas)} {conteo} huella {huella} en {ruta}")
+
+
+# ---------------------------------------------------------------- main
+
+def leer_tareas(salida: pathlib.Path, panel) -> tuple[list[dict], str]:
+    ruta, manif = salida / "tareas.jsonl", salida / "tareas.json"
+    if not ruta.exists() or not manif.exists():
+        raise SystemExit(f"falta {ruta}: correr antes pensar_q4.py preparar --fondo")
+    m = json.loads(manif.read_text())
+    tareas = T.leer(ruta)
+    huella, conteo = T.huella(ruta), T.conteo(tareas)
+    ok = huella == m["huella"] and conteo == T.CUANTAS
+    panel.anotar(f"tareas       {'ok ' if ok else 'MAL'} {len(tareas)} {conteo} huella "
+                 f"{huella} (manifiesto {m['huella']})")
+    if not ok:
+        raise SystemExit("el conjunto de tareas no es el del manifiesto")
+    return tareas, huella
+
+
+def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
+    import llaves_q4
+    from pruebas_q4 import Servidor, levantar, ultimo_error
+    from transformers import AutoTokenizer
+
+    salida = carpeta(datos)
+    tareas, huella = leer_tareas(salida, panel)
+    niveles = a.niveles.split(",")
+    if not niveles or any(n not in NIVELES for n in niveles):
+        raise SystemExit(f"--niveles {a.niveles}: de {NIVELES}")
+    panel.etapa("caja", 120)
+    ok, detalle = pensar_caja.sondear(datos)
+    panel.anotar(f"caja         {'ok ' if ok else 'MAL'} {detalle}")
+    if not ok:
+        raise SystemExit("la caja no aisla")
+    panel.etapa("prompts", 300)
+    tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
+    apertura, cierre = marcas(tk)
+    prompts, malos = {}, []
+    for n in niveles:
+        for t in tareas:
+            ids = prompt(tk, t["mensajes"], t["herramientas"], n)
+            motivo = revisar_prompt(tk, t["mensajes"], t["herramientas"], n, ids,
+                                    apertura, cierre)
+            if motivo:
+                malos.append(f"{t['id']}: {motivo}")
+            prompts[n, t["id"]] = ids
+    largos = [len(v) for v in prompts.values()]
+    panel.anotar(f"prompts      {'ok ' if not malos else 'MAL'} niveles {niveles} "
+                 f"(sin reasoning_effort la plantilla usa high), {len(prompts)} prompts"
+                 f" de {min(largos)} a {max(largos)} tokens; </think> = {cierre}"
+                 + (f": {malos[:2]}" if malos else ""))
+    if malos:
+        raise SystemExit("prompts que no son los del nivel")
+
+    trabajo = salida / config
+    shutil.rmtree(trabajo, ignore_errors=True)
+    trabajo.mkdir(parents=True)
+    s = Servidor(a.url, panel)
+    if s.arriba():
+        raise SystemExit(f"ya hay un servidor en {a.url}: bajarlo antes")
+    llaves_q4.revisar_ram(panel)
+    registro = salida / f"servidor_{config}.log"
+    proc = None
+    try:
+        proc = levantar(a.modo, registro, s, a.carga)
+        import pruebas_q4
+
+        llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos)
+        por_nivel = {}
+        base = {"fecha": time.strftime("%F %T"), "config": config,
+                "commit": codigo.get("commit", ""), "huella": huella}
+        validos = True
+        for n in niveles:
+            panel.etapa(f"nivel {n}", a.seg_tarea * len(tareas))
+            filas = medir_nivel(s, tk, tareas, prompts, n, cierre, a.max_tokens,
+                                a.seg_tarea, datos, trabajo, panel)
+            por_nivel[n] = filas
+            validos = anotar_nivel(panel, n, filas) and validos
+            escribir_tsv(salida / "pensar.tsv", base, n, resumen(filas))
+        for i, x in enumerate(niveles):
+            for y in niveles[i + 1:]:
+                panel.anotar(fila_apareado(x, y, apareado(por_nivel[x], por_nivel[y])))
+        panel.anotar(f"resultados   {trabajo / 'resultados.jsonl'}; respuestas en "
+                     f"{trabajo / 'adjuntos'}; resumen en {salida / 'pensar.tsv'}")
+        if not validos:
+            raise SystemExit("algun nivel MAL")
+    except BaseException as e:
+        motivo = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        panel.anotar(f"fallo        MAL {motivo[:120]} | servidor: "
+                     f"{ultimo_error(registro)}")
+        raise
+    finally:
+        if proc is not None:
+            panel.etapa("bajando vLLM", 60)
+            bajar(proc)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="que", required=True)
+    p = sub.add_parser("preparar", help="arma y comprueba las tareas (CPU)")
+    p.add_argument("--fondo", action="store_true")
+    m = sub.add_parser("medir", help="mide por nivel en el servidor (placa)")
+    m.add_argument("modo", help="base o dflash, como pruebas_q4.py")
+    m.add_argument("--niveles", default=POR_DEFECTO, help=f"de {NIVELES}, con coma")
+    m.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
+    m.add_argument("--seg-tarea", type=float, default=SEG_TAREA,
+                   help="tope por tarea (s); se corta y cuenta como cortada")
+    m.add_argument("--url", default="http://localhost:8010")
+    m.add_argument("--carga", type=float, default=420, help="tope para levantar (s)")
+    m.add_argument("--fondo", action="store_true")
+    import llaves_q4
+
+    llaves_q4.agregar(m)
+    a = ap.parse_args()
+    datos = candado_gpu.datos()
+    salida = carpeta(datos)
+    if a.que == "preparar":
+        registro = salida / "avance_preparar.log"
+        al_fondo(registro)
+        panel = Panel("pensar-preparar", registro)
+        try:
+            preparar(a, datos, panel)
+        finally:
+            panel.cerrar()
+        return
+    if a.modo not in ("base", "dflash"):
+        raise SystemExit("medir: el modo es base o dflash")
+    llaves_q4.aplicar_candidata(a, datos)
+    config = llaves_q4.configuracion(a) + f"+{a.niveles.replace(',', '_')}"
+    registro = salida / f"avance_{config}.log"
+    if a.fondo:
+        candado_gpu.antes_del_fondo()
+    al_fondo(registro)
+    panel = Panel(f"pensar-{config}", registro)
+    try:
+        codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio) or {}
+        llaves_q4.revisar_vllm(panel)
+        candado_gpu.tomar_en_panel(panel, f"pensar_q4 {config}")
+        candado_gpu.revisar_placas(panel)
+        llaves_q4.prender(a, ya_arriba=False, datos=datos)
+        medir(a, datos, panel, config, codigo)
+    finally:
+        panel.cerrar()
+
+
+if __name__ == "__main__":
+    import panel_q4
+
+    panel_q4.principal(main)

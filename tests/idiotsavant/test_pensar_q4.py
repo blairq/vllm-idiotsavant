@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: Apache-2.0
+"""pensar_q4.py de punta a punta en CPU, con un servidor simulado.
+
+Que garantiza
+-------------
+* El pensamiento y la respuesta se separan por el id de ``</think>``, no por el texto:
+  un token comun que se lee "</think>" no corta; en ``off`` todo es respuesta.
+* ``medir_tarea`` con el servidor simulado: acierto, fallo, tiempo agotado de las
+  pruebas y cortada (llega al tope de tokens: no se corrige ni cuenta como fallo).
+* La caja (pensar_caja.py): ok, fallo y tiempo; no escribe fuera, no tiene red.
+* ``apareado`` en un caso armado: gana/pierde/empata, diferencia e intervalo.
+* ``resumen``: media, mediana y p90 de pensamiento; acierto sin las cortadas.
+* Correccion de llamadas (formato del Qwen4) y de las reglas anidadas de BFCL.
+"""
+
+import json
+import math
+import pathlib
+import shutil
+import sys
+
+import pytest
+
+sys.path.insert(
+    0,
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+)
+import pensar_caja  # noqa: E402
+import pensar_q4 as pq  # noqa: E402
+import pensar_tareas as T  # noqa: E402
+
+THINK_O, THINK_C, FALSO_C = 900, 901, 902
+
+caja = pytest.mark.skipif(
+    shutil.which("bwrap") is None or shutil.which("systemd-run") is None,
+    reason="sin bwrap o systemd-run",
+)
+
+
+class Tk:
+    """Un id por palabra; 901 es el ``</think>`` especial y 902 un token comun cuyo
+    texto tambien es "</think>"."""
+
+    def __init__(self):
+        self.vocab = {THINK_O: "<think>", THINK_C: "</think>", FALSO_C: "</think>"}
+
+    def ids(self, texto):
+        out = []
+        for palabra in texto.split(" "):
+            i = 1000 + len(self.vocab)
+            self.vocab[i] = palabra
+            out.append(i)
+        return out
+
+    def decode(self, ids):
+        return " ".join(self.vocab[i] for i in ids)
+
+
+class ServidorFalso:
+    def __init__(self, gen, cortado=False):
+        self.gen, self.cortado = gen, cortado
+
+    def generar(self, nombre, ids, max_tokens, limite):
+        gen = self.gen[:max_tokens]
+        return {"ids": gen, "cortado": self.cortado, "tg": 50.0,
+                "texto": "", "generados": len(gen)}
+
+
+def tarea_python():
+    return {"id": "funcion/suma", "grupo": "funcion",
+            "verif": {"tipo": "python", "entrada": "suma", "encabezado": "",
+                      "pruebas": "def check(f):\n    assert f(2, 3) == 5\n"}}
+
+
+def tarea_llamada():
+    return {"id": "agente/leer", "grupo": "agente",
+            "verif": {"tipo": "llamadas", "modo": "primera", "esperadas": [
+                {"nombre": "read_file", "args": {"path": {"contiene": ["a.py"]}}}]}}
+
+
+def test_separar_por_ids_no_por_texto():
+    tk = Tk()
+    pens = tk.ids("Wait, the tag") + [FALSO_C] + tk.ids("is text")
+    resp = tk.ids("respuesta")
+    p, r, cerro = pq.separar(pens + [THINK_C] + resp, THINK_C, "low")
+    assert (p, r, cerro) == (pens, resp, True)
+    assert "</think>" in tk.decode(p)
+    p, r, cerro = pq.separar(pens, THINK_C, "high")
+    assert (p, r, cerro) == (pens, [], False)
+    p, r, cerro = pq.separar(pens + [THINK_C] + resp, THINK_C, "off")
+    assert p == [] and len(r) == len(pens) + 1 + len(resp) and cerro
+
+
+def correr_tarea(tmp_path, tarea, texto_resp, nivel="low", cortado=False,
+                 max_tokens=1000):
+    tk = Tk()
+    gen = tk.ids("hmm wait but alternatively") + [THINK_C]
+    gen += tk.ids(texto_resp.replace(" ", " "))
+    tk.vocab.update({i: tk.vocab[i].replace(" ", " ") for i in gen[5:]})
+    s = ServidorFalso(gen, cortado)
+    return pq.medir_tarea(s, tk, tarea, nivel, [1, 2, THINK_O], THINK_C, max_tokens,
+                          60.0, None, tmp_path)
+
+
+@caja
+def test_medir_tarea_acierto_fallo_tiempo_cortada(tmp_path, monkeypatch):
+    monkeypatch.setattr(pq, "SEG_PYTHON", 3.0)
+    bien = "```python\ndef suma(a, b):\n    return a + b\n```"
+    mal = "```python\ndef suma(a, b):\n    return a - b\n```"
+    lento = "```python\ndef suma(a, b):\n    while True:\n        pass\n```"
+    f = correr_tarea(tmp_path, tarea_python(), bien)
+    assert f["resultado"] == "ok" and not f["cortada"]
+    assert f["pens"] == 4 and f["resp"] == 1 and f["generados"] == 6
+    assert f["vueltas"]["wait"] == 1 and f["vueltas"]["hmm"] == 1
+    assert f["seg_prueba"] > 0
+    assert correr_tarea(tmp_path, tarea_python(), mal)["resultado"] == "fallo"
+    t = correr_tarea(tmp_path, tarea_python(), lento)
+    assert t["resultado"] == "tiempo" and not t["cortada"]
+    c = correr_tarea(tmp_path, tarea_python(), bien, max_tokens=3)
+    assert c["resultado"] == "cortada" and c["cortada"]
+    c = correr_tarea(tmp_path, tarea_python(), bien, cortado=True)
+    assert c["resultado"] == "cortada"
+    adjunto = tmp_path / "low" / "funcion_suma.txt"
+    assert "=== respuesta" in adjunto.read_text()
+
+
+def test_medir_tarea_llamadas_sin_caja(tmp_path):
+    resp = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/a.py\n" \
+           "</parameter>\n</function>\n</tool_call>"
+    assert correr_tarea(tmp_path, tarea_llamada(), resp)["resultado"] == "ok"
+    otro = resp.replace("read_file", "list_dir")
+    assert correr_tarea(tmp_path, tarea_llamada(), otro)["resultado"] == "fallo"
+
+
+@caja
+def test_caja_aisla():
+    ok, detalle = pensar_caja.sondear(None)
+    assert ok, detalle
+
+
+@caja
+def test_caja_stdin():
+    v = {"tipo": "stdin", "casos": [["1 2\n", "3\n"], ["5 5\n", "10\n"]]}
+    tarea = {"id": "lcb/x", "grupo": "lcb", "verif": v}
+    bien = "```python\na, b = map(int, input().split())\nprint(a + b)\n```"
+    mal = "```python\na, b = map(int, input().split())\nprint(a * b)\n```"
+    r = pq.corregir(tarea, bien, None)
+    assert r[0] == "ok", r
+    r = pq.corregir(tarea, mal, None)
+    assert r[0] == "fallo" and "salida distinta" in r[1], r
+    lento = "```python\nwhile True:\n    pass\n```"
+    v["casos"] = v["casos"][:1]
+    r = pq.corregir(tarea, lento, None)
+    assert r[0] == "tiempo", r
+    assert pq.corregir(tarea, "sin codigo", None)[0] == "sin_codigo"
+
+
+def fila(i, resultado, cortada=False, pens=0):
+    return {"id": f"t{i}", "grupo": "g", "resultado": resultado, "cortada": cortada,
+            "seg": 2.0, "generados": pens + 10, "pens": pens, "resp": 10,
+            "vueltas": {"wait": 1}}
+
+
+def test_apareado_caso_armado():
+    a = [fila(0, "ok"), fila(1, "ok"), fila(2, "fallo"), fila(3, "ok"),
+         fila(4, "cortada", True)]
+    b = [fila(0, "fallo"), fila(1, "ok"), fila(2, "fallo"), fila(3, "fallo"),
+         fila(4, "ok")]
+    c = pq.apareado(a, b)
+    assert (c["n"], c["fuera"], c["gana"], c["pierde"], c["empata"]) == (4, 1, 2, 0,
+                                                                          2)
+    assert c["dif"] == pytest.approx(0.5)
+    medio = 1.96 * math.sqrt((1 / 3) / 4)
+    assert c["ic"] == pytest.approx((0.5 - medio, 0.5 + medio))
+    assert "gana 2 pierde 0" in pq.fila_apareado("low", "off", c)
+
+
+def test_resumen_cortadas_aparte():
+    filas = [fila(i, "ok", pens=p) for i, p in enumerate([10, 20, 30, 40, 50, 60, 70,
+                                                          80, 90])]
+    filas.append(fila(9, "cortada", True, pens=1000))
+    filas.append(fila(10, "fallo", pens=5))
+    r = pq.resumen(filas)
+    assert (r["ok"], r["evaluadas"], r["cortadas"]) == (9, 10, 1)
+    assert r["acierto"] == pytest.approx(0.9)
+    assert r["pens_mediana"] == 50 and r["pens_p90"] == 90
+    assert r["pens_media"] == pytest.approx(sum([10 * k for k in range(1, 10)]
+                                                + [1000, 5]) / 11)
+    assert r["tok_s"] == pytest.approx(sum(f["generados"] for f in filas) / 22)
+
+
+def test_llamadas_y_bfcl_anidado():
+    texto = ("<tool_call>\n<function=f>\n<parameter=n>\n5\n</parameter>\n"
+             "<parameter=d>\n{\"unit\": \"km\"}\n</parameter>\n</function>\n"
+             "</tool_call>")
+    dadas = T.llamadas(texto)
+    assert dadas == [{"nombre": "f", "args": {"n": 5, "d": {"unit": "km"}}}]
+    esperada = {"nombre": "f", "args": {
+        "n": {"en": ["5", 6]}, "d": {"en": [{"unit": ["km", "kilometers"],
+                                             "round": [""]}]},
+        "extra": {"en": [], "opcional": True}}}
+    assert T.cumple(dadas[0], esperada)
+    esperada["args"]["d"]["en"][0]["unit"] = ["miles"]
+    assert not T.cumple(dadas[0], esperada)
+    v = {"modo": "todas", "esperadas": [
+        {"nombre": "f", "args": {"n": {"igual": 5}}},
+        {"nombre": "g", "args": {}}]}
+    dos = texto + "\n<tool_call>\n<function=g>\n</function>\n</tool_call>"
+    assert T.corregir_llamadas(dos, v)[0]
+    assert not T.corregir_llamadas(texto, v)[0]
+    assert T.corregir_llamadas("nada", {"modo": "ninguna", "esperadas": []})[0]
+
+
+def test_plan_y_vueltas():
+    v = {"pasos": ["read_file", "run_tests"], "prohibidas": ["bash"]}
+    plan = json.dumps([{"tool": "read_file"}, {"tool": "edit_file"},
+                       {"tool": "run_tests"}])
+    assert T.corregir_plan("Plan:\n" + plan, v)[0]
+    assert not T.corregir_plan(plan.replace("edit_file", "bash"), v)[0]
+    n = pq.vueltas("Wait. But alternatively... Pero espera, sin embargo hmm wait")
+    assert n["wait"] == 2 and n["but"] == 1 and n["alternatively"] == 1
+    assert n["espera"] == 1 and n["sin embargo"] == 1 and n["hmm"] == 1
+
+
+def test_agente_respuestas_buenas_pasan():
+    for t in (T.de_agente("agente", T.AGENTE, T.SISTEMA)
+              + T.de_agente("espanol", T.ESPANOL, T.SISTEMA_ES)):
+        r, detalle, _ = pq.corregir(t, t["ejemplo"], None)
+        assert r == "ok", (t["id"], detalle)
+    assert len(T.AGENTE) == T.CUANTAS["agente"]
+    assert len(T.ESPANOL) == T.CUANTAS["espanol"]
