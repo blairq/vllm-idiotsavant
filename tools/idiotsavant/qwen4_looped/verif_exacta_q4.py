@@ -251,7 +251,8 @@ def referencias(s, panel: Panel, capturas: list[dict], limite_s: float) -> list[
     return resultados
 
 
-def main() -> None:
+def parser() -> argparse.ArgumentParser:
+    """Los argumentos de verif_exacta_q4.py (la prueba del comando exacto los usa)."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", help="dflash (el unico con verificacion por ahora)")
     ap.add_argument("--url", default="http://localhost:8010")
@@ -264,11 +265,17 @@ def main() -> None:
                     help="reasoning_effort de la plantilla en las ventanas (por "
                     "defecto high: DECISIONES 42)")
     llaves_q4.agregar(ap)
+    return ap
+
+
+def main() -> None:
+    ap = parser()
     a = ap.parse_args()
     if a.modo != "dflash":
         raise SystemExit("verif_exacta_q4: el modo es dflash")
     datos = candado_gpu.datos()
     llaves_q4.aplicar_candidata(a, datos)
+    llaves_q4.validar(a, False, datos)
     config = llaves_q4.configuracion(a)
     trabajo = datos / "t" / "verif"
     trabajo.mkdir(parents=True, exist_ok=True)

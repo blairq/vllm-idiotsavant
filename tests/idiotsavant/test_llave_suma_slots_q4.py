@@ -5,7 +5,7 @@ registros armados con el formato de suma_slots_q4.py, y la llave ``--suma-slots`
 Que garantiza: ok solo si los dos rangos marcaron las 40 capas MoE y corrieron la
 primera suma por SK-24bfs; una capa de menos, un rango que falta, sin la primera suma o
 un 'NO SIRVE' da MAL. ``--suma-slots`` prende --a8, --router-sk y --ar-moe-i8 y va
-solo con base.
+con base y dflash (no con mtpN).
 
     pytest -q --confcutdir=tests/idiotsavant -p no:cacheprovider \
         tests/idiotsavant/test_llave_suma_slots_q4.py
@@ -83,6 +83,8 @@ def test_llave_prende_a8_router_y_ar_moe():
         "suma_slots",
     }
     assert llaves_q4.configuracion(a).endswith("+suma_slots")
-    with pytest.raises(SystemExit, match="solo con base"):
-        a = ap.parse_args(["dflash", "--suma-slots"])
-        llaves_q4.prender(a, False, pathlib.Path("/d"))
+    # base y dflash (la verificacion de 8 filas); con mtpN falta q4-w4r-mtp
+    datos = pathlib.Path("/d")
+    llaves_q4.validar(ap.parse_args(["dflash", "--suma-slots"]), False, datos)
+    with pytest.raises(SystemExit, match="solo con base, dflash"):
+        llaves_q4.validar(ap.parse_args(["mtp3", "--suma-slots"]), False, datos)
