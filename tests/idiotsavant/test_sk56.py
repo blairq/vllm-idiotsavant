@@ -29,8 +29,11 @@ import torch
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 FUENTE = RAIZ / "vllm/idiotsavant/kernels/cuda/sk56_cabeza_i8.cu"
-CABEZA = RAIZ.parents[1] / "datos/q4-w4r368-cabeza"
 sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+import candado_gpu  # noqa: E402
+
+# Antes RAIZ.parents[1] / "datos" (no existe): la ruta entera se salteaba sin aviso.
+CABEZA = candado_gpu.datos() / "q4-w4r368-cabeza"
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="necesita GPU")
 # Como test_sk90: el contrato y los derrames compilan con el toolkit.
 toolkit = pytest.mark.skipif(

@@ -112,22 +112,27 @@ def test_tiempos():
 # con basura alrededor, escalas no finitas fuera de las filas, pesos reales de las dos
 # placas, todos los logits bit a bit y la basura de la salida intacta.
 
-CABEZA = RAIZ.parents[1] / "datos/q4-w4r368-cabeza/lm_head_int8rg.safetensors"
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+import candado_gpu  # noqa: E402
+
+# La primera version usaba RAIZ.parents[1] / "datos" (no existe) y caia en pesos
+# sinteticos sin fallar: la corrida del 08-12 11:42 no probo los pesos reales.
+CABEZA = candado_gpu.datos() / "q4-w4r368-cabeza/lm_head_int8rg.safetensors"
 FILAS_MODELO = [1, 2, 7, 8, 9, 15, 16]
 ANTES, DESPUES = 5, 7
 
 
 def _pesos_placa(rango):
-    """Las filas de vocabulario de la placa ``rango`` (TP=2) del lm_head int8rg real, o
-    sinteticas si el archivo no esta (lo dice el nombre de la prueba en la salida)."""
-    if CABEZA.is_file():
-        from safetensors import safe_open
+    """Las filas de vocabulario de la placa ``rango`` (TP=2) del lm_head int8rg real.
+    Sin el archivo la prueba FALLA (no se reemplaza por pesos sinteticos)."""
+    assert CABEZA.is_file(), f"falta {CABEZA}"
+    from safetensors import safe_open
 
-        with safe_open(str(CABEZA), "pt") as f:
-            sl = slice(rango * N_PLACA, (rango + 1) * N_PLACA)
-            return f.get_slice("q")[sl].to(DEV), f.get_slice("s")[sl].to(DEV), "reales"
-    _, _, q, s = _datos(1, N_PLACA, 900 + rango)
-    return q, s, "sinteticos"
+    with safe_open(str(CABEZA), "pt") as f:
+        sl = slice(rango * N_PLACA, (rango + 1) * N_PLACA)
+        q, s = f.get_slice("q")[sl].to(DEV), f.get_slice("s")[sl].to(DEV)
+    assert q.shape == (N_PLACA, K) and s.shape[0] == N_PLACA, (q.shape, s.shape)
+    return q, s, "reales"
 
 
 def _basura_i8(filas, semilla):
