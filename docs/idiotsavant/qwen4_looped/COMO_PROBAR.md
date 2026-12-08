@@ -58,7 +58,17 @@ Lo decidido (checkpoint, llaves de la candidata, formato de cada pieza) está en
   (minimo 8, sin cargar el modelo); aviso, procesos grandes: …`; con menos, MAL. Lo que
   carga el modelo (`pruebas_q4.py`, `capas_q4.py`, `perfil_q4.py`,
   `prefijo_turnos_q4.py`, `evaluar_taps`, `entrenar_dflash2`, todo lo que levanta vLLM)
-  sigue frenado por ese proceso, como antes (el pico es de ~50 GiB).
+  sigue frenado por ese proceso, como antes (el pico es de ~50 GiB), salvo que la corrida
+  lleve `--ple-disco` o `--ple-vram` (la PLE fuera de la RAM; opciones de la rama
+  `claude/qwen4-ple-vram`: se leen de los argumentos, existan o no) y queden 24 GiB libres
+  (16 con `--soltar-carga`): fila `memoria ok N GiB libres (minimo 24, modelo con
+  --ple-vram); aviso, procesos grandes: …`; con menos, MAL (`candado_gpu.minimo_modelo`).
+- Extensiones (08-12): `lanzar_q4.py` de placa (pruebas sin `--cpu` y herramientas de
+  placa), en `preparando` y antes de tomar la placa, compara el árbol desde el que se
+  lanza con el principal: si le faltan las extensiones compiladas (`vllm/*.so`,
+  `vllm/*/*.so`, `vllm/idiotsavant/kernels/marlin_s16/build`; en un worktree, enlaces al
+  principal), fila `extensiones MAL faltan N (…) en <árbol>; enlazar desde <principal>` y
+  corta. No las crea. Desde el principal, `extensiones ok`.
 - Tandas (`lanzar_q4.py lista`): `determinismo`, `decisiones`, `pruebas`, `llaves`,
   `huella27b`, `vllm_vs_hf`, `moe`, `a8`, `lanzador`, `opencode`, `dflash2_entrenar`.
 - Herramientas: solo las nombradas en `HERRAMIENTAS` (no un shell libre); con el candado

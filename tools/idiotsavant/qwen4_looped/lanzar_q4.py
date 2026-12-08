@@ -268,6 +268,7 @@ def correr_pruebas(a: argparse.Namespace) -> None:
             esperar_candado(panel, a.espera)
             env = {"CUDA_VISIBLE_DEVICES": ""}
         else:
+            candado_gpu.revisar_extensiones(panel, RAIZ)
             if candado_gpu.tomar_en_panel(panel, f"lanzar_q4 {nombre}", a.espera,
                                           liviano=True):
                 llaves_q4.revisar_codigo(panel, a.exigir_limpio)
@@ -319,6 +320,7 @@ def correr_herramienta(a: argparse.Namespace) -> None:
     try:
         llaves_q4.revisar_codigo(panel, a.exigir_limpio)
         if h.placa:
+            candado_gpu.revisar_extensiones(panel, RAIZ)
             if candado_gpu.tomar_en_panel(panel, f"lanzar_q4 {a.nombre}", a.espera,
                                           liviano=not h.modelo):
                 llaves_q4.revisar_codigo(panel, a.exigir_limpio)

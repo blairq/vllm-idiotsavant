@@ -156,6 +156,89 @@ def test_proceso_ajeno_frena_la_corrida_del_modelo(candado, monkeypatch):
     assert not any(f.startswith("espera") for f in filas)
 
 
+@pytest.mark.parametrize("args, libres, ok", [
+    (["dflash", "--ple-vram"], 30, True),
+    (["dflash", "--ple-disco"], 20, False),
+    (["dflash", "--ple-disco", "--soltar-carga"], 20, True),
+    (["dflash", "--ple-vram=1", "--soltar-carga"], 12, False),
+])
+def test_modelo_con_la_ple_fuera_de_la_ram_y_proceso_ajeno(candado, monkeypatch, args,
+                                                          libres, ok):
+    """Con --ple-disco o --ple-vram (se leen de los argumentos, existan o no como
+    opcion) la corrida del modelo carga con un proceso grande ajeno si quedan 24 GiB
+    libres (16 con --soltar-carga); la fila dice los numeros."""
+    monkeypatch.setattr(sys, "argv", ["pruebas_q4.py", *args])
+    monkeypatch.setattr(candado_gpu, "procesos_grandes", lambda: [AJENO])
+    monkeypatch.setattr(candado_gpu, "trabajos_pesados", lambda: [AJENO])
+    monkeypatch.setattr(candado_gpu, "memoria_libre", lambda: libres << 30)
+    minimo = 16 if "--soltar-carga" in args else 24
+    filas = []
+    if ok:
+        candado_gpu.tomar_en_panel(_panel_que_anota(filas), "pruebas_q4 dflash", 30)
+        assert filas[-1].startswith(f"memoria      ok  {libres}.0 GiB libres (minimo "
+                                    f"{minimo}, modelo con --ple-")
+        assert AJENO in filas[-1]
+    else:
+        with pytest.raises(SystemExit, match=f"{libres}.0 GiB libres"):
+            candado_gpu.tomar_en_panel(_panel_que_anota(filas), "pruebas_q4 dflash", 30)
+        assert filas[-2].startswith(f"memoria      MAL {libres}.0 GiB libres (minimo "
+                                    f"{minimo}")
+
+
+def test_minimo_modelo_sin_las_opciones_es_como_antes():
+    assert candado_gpu.minimo_modelo(["dflash", "--candidata"]) is None
+    assert candado_gpu.minimo_modelo(["--soltar-carga"]) is None
+    assert candado_gpu.minimo_modelo(["--ple-vram"])[0] == 24 << 30
+
+
+def _arboles(tmp_path):
+    principal, wt = tmp_path / "fork", tmp_path / "wt" / "x"
+    (principal / ".git").mkdir(parents=True)
+    for rel in ("vllm/_C_stable_libtorch.abi3.so",
+                "vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so"):
+        (principal / rel).parent.mkdir(parents=True, exist_ok=True)
+        (principal / rel).write_bytes(b"so")
+    (principal / candado_gpu.EXTENSIONES_DIRS[0]).mkdir(parents=True)
+    (wt / "vllm" / "vllm_flash_attn").mkdir(parents=True)
+    (wt / ".git").write_text(f"gitdir: {principal}/.git/worktrees/x\n")
+    return principal, wt
+
+
+def test_extensiones_faltan_en_el_worktree_y_se_corta(tmp_path):
+    """Un worktree sin los enlaces a las extensiones del principal: fila MAL con lo que
+    falta y desde donde enlazar, y corte; con los enlaces (y en el principal), ok. Un
+    enlace roto cuenta como faltante. No crea nada."""
+    principal, wt = _arboles(tmp_path)
+    assert candado_gpu.arbol_principal(wt) == principal
+    assert candado_gpu.extensiones_faltan(wt) == [
+        "vllm/_C_stable_libtorch.abi3.so", "vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so",
+        candado_gpu.EXTENSIONES_DIRS[0]]
+    (wt / "vllm" / "_C_stable_libtorch.abi3.so").symlink_to(
+        principal / "vllm" / "_C_stable_libtorch.abi3.so")
+    (wt / "vllm" / "vllm_flash_attn" / "_vllm_fa2_C.abi3.so").symlink_to(
+        tmp_path / "no_existe.so")
+    filas = []
+    with pytest.raises(SystemExit, match="extensiones faltan 2"):
+        candado_gpu.revisar_extensiones(_panel_que_anota(filas), wt)
+    assert filas[0] == (
+        f"extensiones MAL faltan 2 (vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so, "
+        f"{candado_gpu.EXTENSIONES_DIRS[0]}) en {wt}; enlazar desde {principal}")
+    assert filas[1] == "cerrado"
+    assert not (wt / candado_gpu.EXTENSIONES_DIRS[0]).exists()
+    (wt / "vllm" / "vllm_flash_attn" / "_vllm_fa2_C.abi3.so").unlink()
+    (wt / "vllm" / "vllm_flash_attn" / "_vllm_fa2_C.abi3.so").symlink_to(
+        principal / "vllm" / "vllm_flash_attn" / "_vllm_fa2_C.abi3.so")
+    (wt / "vllm" / "idiotsavant" / "kernels" / "marlin_s16").mkdir(parents=True)
+    (wt / candado_gpu.EXTENSIONES_DIRS[0]).symlink_to(
+        principal / candado_gpu.EXTENSIONES_DIRS[0])
+    filas = []
+    candado_gpu.revisar_extensiones(_panel_que_anota(filas), wt)
+    assert filas == [f"extensiones ok  {wt} (las del principal {principal})"]
+    filas = []
+    candado_gpu.revisar_extensiones(_panel_que_anota(filas), principal)
+    assert filas == [f"extensiones ok  {principal}"]
+
+
 def test_en_cola_se_rinde_al_tope(otro_dueno, monkeypatch):
     monkeypatch.setattr(candado_gpu, "PAUSA", 0.05)
     filas = []
