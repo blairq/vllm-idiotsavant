@@ -79,6 +79,10 @@ CAMPO_PENSAMIENTO = "reasoning"
 CAMPOS = ("reasoning", "reasoning_content")
 PAQUETES = ("dueño", "openai-compatible")
 PAQUETE_OPENAI = "@ai-sdk/openai-compatible"
+# Por defecto en la derivada: con @openrouter/ai-sdk-provider opencode 2.4.2 no
+# reenvia el pensamiento en el historial (tanda opencode del 07-12, 88abb4c9da:
+# claves del asistente content/role/tool_calls); con el generico, si (reasoning).
+PAQUETE = "openai-compatible"
 PARSERS = ("qwen4", "qwen3_xml", "qwen3_coder")
 REASONING = ("qwen4", "qwen3")
 MUESTREOS = ("dueño", "dueno", "ficha")
@@ -222,7 +226,7 @@ def secretos(dueno: dict) -> tuple[set[str], set[str]]:
 def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
             xdg_datos: str = f"{CAJA}/xdg/data",
             contexto: int = CONTEXTO, historial: bool = True,
-            campo: str = CAMPO_PENSAMIENTO, paquete: str = "dueño",
+            campo: str = CAMPO_PENSAMIENTO, paquete: str = PAQUETE,
             temperatura: float | None = None) -> tuple[dict, dict]:
     """(config derivada, informe). El informe tiene ``mapeo`` (una entrada por
     proveedor), ``quitados``, ``agentes`` y ``historial``.
@@ -402,7 +406,7 @@ def filas_mapeo(informe: dict) -> list[str]:
 def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
                     servido: str, muestreo: str,
                     xdg_datos: str = f"{CAJA}/xdg/data", historial: bool = True,
-                    campo: str = CAMPO_PENSAMIENTO, paquete: str = "dueño",
+                    campo: str = CAMPO_PENSAMIENTO, paquete: str = PAQUETE,
                     temperatura: float | None = None) -> tuple[str, dict]:
     dueno = leer_jsonc(origen)
     config, informe = derivar(dueno, puerto, servido, muestreo, xdg_datos,
@@ -909,7 +913,7 @@ def main() -> None:
         p.add_argument("--pensamiento-historial", choices=("si", "no"),
                        default="si", help="interleaved en los modelos con "
                        "pensamiento: opencode reenvia el pensamiento previo")
-        p.add_argument("--paquete", choices=PAQUETES, default="dueño",
+        p.add_argument("--paquete", choices=PAQUETES, default=PAQUETE,
                        help="npm de los proveedores de la derivada")
         p.add_argument("--temperatura", type=float,
                        help="pisa solo temperature en los perfiles con "

@@ -220,8 +220,7 @@ def test_history_reasoning_option(tmp_path):
     for nombre in ("p_main", "p_plan", "p_low"):
         assert c["provider"][nombre]["models"]["q4"]["interleaved"] == \
             {"field": "reasoning"}, nombre
-        assert c["provider"][nombre]["npm"] == "@openrouter/ai-sdk-provider" or \
-            nombre == "p_low"
+        assert c["provider"][nombre]["npm"] == oq.PAQUETE_OPENAI
     assert "interleaved" not in c["provider"]["p_nothink"]["models"]["q4"]
     assert "interleaved {field: reasoning} en 3" in oq.fila_config_historial(informe)
     texto, _ = oq.escribir_config(toy_file(tmp_path), tmp_path / "n.jsonc", 8010,
@@ -938,6 +937,8 @@ def test_end_to_end_with_real_opencode(tmp_path, escena):
     assert not os.path.exists(pathlib.Path.home() / ".sonda_opencode_q4")
 
 
+MUESTREO_VISTO = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
+                  "presence_penalty", "max_tokens")
 VARIANTES = {"openrouter+interleaved": "dueño",
              "openai-compatible+interleaved": "openai-compatible"}
 
@@ -968,13 +969,24 @@ def test_history_reasoning_resent_by_real_opencode(tmp_path):
         campos = sorted({c for m in asist for c in J.CAMPOS_PENSAMIENTO
                          if m.get(c)})
         bien = any(m.get(oq.CAMPO_PENSAMIENTO) == PENSAMIENTO for m in asist)
-        ctk = (f.pedidos[0] if f.pedidos else {}).get("chat_template_kwargs")
+        primero = f.pedidos[0] if f.pedidos else {}
+        ctk = primero.get("chat_template_kwargs")
+        puesto = json.loads(oq.sin_comentarios(texto))["provider"]["p_main"][
+            "options"]["extraBody"]
+        claves = [k for k in MUESTREO_VISTO if k in puesto]
+        recibido = {k: primero.get(k) for k in claves}
+        faltan = [k for k in claves if primero.get(k) != puesto[k]]
         print(f"fila historial pensamiento {variante} {'ok' if bien else 'MAL'} "
               f"campo {oq.CAMPO_PENSAMIENTO}: pedidos {len(f.pedidos)}, mensajes "
               f"del asistente {len(asist)}, campos con pensamiento {campos}, "
               f"claves {[sorted(m) for m in asist]}, chat_template_kwargs {ctk}, "
               f"codigo {v['codigo']}, rotas {J.resumen_rotas(v['rotas'])}")
-        if bien and v["codigo"] == 0 and not v["rotas"] and ctk:
+        print(f"fila muestreo recibido {variante} "
+              f"{'ok' if not faltan else 'MAL'}: {recibido}; no llegan o "
+              f"cambian {faltan or 'ninguno'}; claves del pedido "
+              f"{sorted(primero)}")
+        if (bien and v["codigo"] == 0 and not v["rotas"] and ctk == puesto[
+                "chat_template_kwargs"] and not faltan):
             anduvo.append(variante)
     print(f"fila historial pensamiento anduvo: {anduvo or 'ninguna'}")
     assert anduvo, "ninguna forma del proveedor reenvia el pensamiento"
