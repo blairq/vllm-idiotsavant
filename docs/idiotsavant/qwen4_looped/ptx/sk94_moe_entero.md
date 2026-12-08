@@ -1,26 +1,25 @@
 # SK-94: PTX de los expertos del MoE con la suma entera
 
 Lectura línea por línea del PTX de `vllm/idiotsavant/kernels/cuda/sk94_moe_entero.cu`
-(08-12, antes de pedir placa). El PTX está al lado: `sk94_moe_entero_sm86.ptx` (1.554
-líneas), generado por `lanzar_q4.py herramienta ptx_kernel --fondo -- ARCHIVO.cu` con
-las opciones de `ptx_lab` (`nvcc -ptx -arch=sm_86 -O3 --use_fast_math`, CUDA 12.8.93).
+(08-12). El PTX está al lado: `sk94_moe_entero_sm86.ptx` (2.636 líneas), generado por
+`lanzar_q4.py herramienta ptx_kernel --fondo -- sk94_moe_entero.cu` con las opciones de
+`ptx_lab` (`nvcc -ptx -arch=sm_86 -O3 --use_fast_math`, CUDA 12.8.93).
 
-**La copia guardada no es, byte a byte, salida del compilador.** Se generó cuando el
-kernel se llamaba SK-92 (sha256 `73374f2bc61d7a77…`); el número chocaba con otro kernel
-y se renombró a SK-94. Con los lanzamientos en pausa, en la copia se cambió a mano
-`sk92` por `sk94` (46 lugares: nombres de entradas y de parámetros) y nada más. Después
-de generarla también cambió la cabecera de comentarios del `.cu` (los números del
-contrato de punto flotante). Ninguna de las dos cosas debería cambiar una instrucción,
-pero no está comprobado: hay que regenerarlo con la herramienta y mirar con `git diff`
-que no cambie ninguna línea.
+**La copia guardada es la salida de la herramienta, sin tocar** (regenerada el 08-12
+sobre el commit `1cf6917b0c`). Hubo antes una copia con `sk92` cambiado a mano por
+`sk94`; al regenerarla, el cuerpo de `gu` no cambió ninguna línea y el de `down` solo 12
+etiquetas (`$L__BB1_*` pasó a `$L__BB2_*` porque `gu8` quedó en el medio del archivo).
 
-Nada de esto corrió en la placa. Lo que sigue sale de leer el PTX y de `ptxas`.
+**Números de línea.** Las secciones «gate_up, por tramos» y «down» se leyeron sobre la
+copia anterior. En la copia actual `gu` está en 16–768 (cada número de esa sección, +1)
+y `down` en 1851–2636 (cada número de esa sección, +1082). Comprobado en seis líneas
+(41, 250, 637, 1890, 2378, 2385), no en todas.
 
 ## Las dos entradas
 
 | | `sk94_moe_entero_gu` | `sk94_moe_entero_down` |
 | --- | --- | --- |
-| líneas del PTX | 15–767 | 769–1553 |
+| líneas del PTX (copia anterior) | 15–767 | 769–1553 |
 | forma | K=2048, N=512, 9 posiciones por fila | K=256, N=2048, 1 posición por fila |
 | registros (`ptxas -v`) | 128 | 126 |
 | derrame, pila, shared | 0 | 0 |
@@ -131,23 +130,37 @@ siguientes), como el `fma.rn.bf16x2` de Marlin.
   bloque de CUDA), down 9 × 64 = 576. Con 8 filas: hasta 1.040 y 4.160.
 - De las 16 filas de cada `mma`, con una fila por experto 15 son relleno (como en
   Marlin). No se atacó en esta versión.
-- Lo fino: (1) en gate_up, K partida entre los 8 warps del bloque: **escrita**
-  (`sk94_moe_entero_gu8`, abajo), sin compilar; (2) con ≤ 8 filas, usar los pesos como
-  operando A de la `mma` (16 columnas por instrucción en vez de 8), que pide otro
-  empaquetado de los pesos al cargar: sin escribir; (3) bajar registros para que entren
-  más bloques por SM: sin hacer; en `gu8` los warps no llevan acumuladores s64 durante
-  las `mma`, así que puede necesitar menos registros, pero eso lo dice `ptxas` y no se
-  corrió.
+- Lo fino: (1) en gate_up, K partida entre los 8 warps del bloque: hecha
+  (`sk94_moe_entero_gu8`, abajo), gana solo con 1 y 2 filas; (2) con ≤ 8 filas, usar
+  los pesos como operando A de la `mma` (16 columnas por instrucción en vez de 8): **sin
+  escribir**; el formato de Marlin parece servir tal cual (una palabra del `uint4` = 8
+  columnas × 4 k, que es la forma de un registro de A), pero no está demostrado con la
+  emulación; (3) bajar registros para que entren más bloques por SM: sin hacer.
 
-## `sk94_moe_entero_gu8`: K partida entre los 8 warps (SIN COMPILAR, PTX SIN LEER)
+## Medido en la placa (08-12, `test_sk94.py`, 21 pruebas bien, commit `524388115c`)
 
-Escrita el 08-12 con los lanzamientos del panel en pausa: no pasó por `nvcc` ni por
-`ptxas`, no tiene PTX guardado y por lo tanto **no está leída**. Sus líneas de contrato
-de punto flotante son una estimación. El modelo no la usa (solo `expertos_cuda(...,
-fino=True)`, que llama la prueba de placa). Va en un commit aparte: si no compila, la
-tanda de CPU `moe_entero` falla entera (compila el archivo) y alcanza con revertirlo.
+- Bits iguales a la emulación; fila sola, en lote y con otro orden: 0 elementos
+  distintos en 20 repeticiones (con Marlin, entre sola y lote: gate_up 1 de 36.864 y
+  down 10 de 147.456).
+- Contra Marlin, a lo sumo 1 ulp de bf16: gate_up T=1 2 de 4.608, down T=1 1 de 18.432,
+  gate_up T=16 1 de 73.728; con T=2 y T=8, 0. El bloque entero con 8 filas: 0 de 16.384
+  distintos de hoy.
+- us de gate_up + down de una capa (solo los dos kernels; grafo CUDA con 4 capas de
+  pesos distintos, 20 repeticiones entre dos eventos CUDA), SK-94 / Marlin: T=1 16,14 /
+  19,70; T=2 23,54 / 26,12; T=4 35,29 / 40,88; T=8 61,21 / 66,20; T=16 106,23 / 113,47.
+  Las filas son aleatorias: casi no comparten expertos (9, 17, 32, 58 y 103 bloques del
+  MoE), que es el caso más caro.
+- us de gate_up solo, una tarea por warp / K en 8 warps (`gu8`, la versión CON pila):
+  T=1 10,48 / 8,40; T=2 14,66 / 13,73; T=4 21,96 / 22,66; T=8 40,56 / 41,20; T=16 66,91
+  / 67,55.
 
-Qué hace, según el fuente: una tarea (bloque del MoE, tramo de 32 columnas) por bloque
+## `sk94_moe_entero_gu8`: K partida entre los 8 warps
+
+El modelo no la usa (solo `expertos_cuda(..., fino=True)`, que llama la prueba de
+placa). En la placa dio los bits de gate_up con 1, 2, 3, 8 y 16 filas (la versión con
+pila; la de ahora, sin pila, no corrió en la placa todavía).
+
+Qué hace: una tarea (bloque del MoE, tramo de 32 columnas) por bloque
 de CUDA. Cada warp hace 2 de los 16 grupos de K (8 `mma` cada uno) y guarda sus 16
 enteros s32 por hilo y por grupo en memoria compartida (`red[16][32][16]`, 32 KB; cada
 hilo escribe y lee solo la columna de su lane). Una barrera. Después el warp `w` suma,
@@ -157,13 +170,37 @@ siguiente. Es la misma suma entera en otro orden: tiene que dar los bits de gate
 (`test_sk94.py::test_k_partida_en_8_warps_da_los_mismos_bits`). Con 1 fila hay 144
 tareas para 164 bloques: trabajan los 8 warps de casi todos los bloques, en vez de 1.
 
-A leer cuando haya PTX: que las dos barreras queden fuera de toda rama por hilo, que la
-compartida no se lea antes de la primera barrera, los registros, y que el salto del
-experto inválido sea igual para todo el bloque.
+Recursos (`ptxas -v`, filas de `ptx_kernel`): 128 registros (118 la versión con pila),
+pila 0 B, derrame 0 B, 32.768 B de compartida, 845 instrucciones, 32 `mma`, 2
+`bar.sync`; punto flotante del PTX 2 productos, 4 conversiones, 1 carga.
+
+Lectura del PTX (770–1850 de la copia actual). La versión con pila se leyó línea por
+línea de la entrada a la décima `mma`; el resto, y toda la versión de ahora, filtrando
+saltos, barreras, memoria y punto flotante:
+
+- **Saltos (7).** 796 y 807: sin filas o sin tareas, sale (`$L__BB1_12`). 895: experto
+  fuera de 0..256, a `$L__BB1_11`, que saltea las DOS barreras: el experto depende solo
+  de la tarea y la tarea es del bloque, así que saltan los 256 hilos o ninguno. 912 y
+  925: fila del mosaico no válida, por hilo, cerradas (`$L__BB1_6`, `$L__BB1_8`) antes
+  de la primera `mma` (1049). 1564: la fila que le toca al warp no es válida, a
+  `$L__BB1_10`, que ES la segunda barrera (no la saltea). 1844: vuelta a la tarea
+  siguiente.
+- **Barreras.** 1560 y 1838, las dos fuera de toda rama por hilo.
+- **Compartida.** 32 `st.shared` (1273–1559), todos antes de la primera barrera; 32
+  `ld.shared` (1585–1798), todos después. En la versión leída, cada hilo escribe en
+  `red + warp·4096 + lane·64` (y `+2048` el segundo grupo) y lee `red + lane·64 +
+  4·(4·bb + 2·h)` con paso 2.048 por grupo: solo la columna de su lane.
+- **Pila.** Ya no hay `st.local` ni `ld.local` (la versión anterior guardaba `p[2]` y
+  `mk[2]`, 16 B); ahora son dos `selp` después de la barrera (1561–1562).
+- **Punto flotante.** 1810 la escala (`ld.global.nc.f32`), 1820–1829 dos veces
+  `cvt.rn.f32.s64`, `mul.rn.ftz.f32`, `cvt.rn.bf16.f32`; una `st.global.u32` (1835).
 
 ## Sin verificar
 
-- Nada corrió en la placa: ni bits, ni tiempos, ni la cota con los pesos reales.
+- La cota de int32 con los pesos reales y todo lo del modelo (`--moe-entero` en el
+  servidor): no corrió.
+- `gu8` sin pila: compilada y con su tanda de CPU bien; sus bits en la placa, pendiente
+  de la corrida siguiente de `test_sk94.py`.
 - El SASS no se leyó instrucción por instrucción; solo sus cuentas de punto flotante
   (`FMUL.FTZ` 16, `I2F.S64` 16, `F2FP.BF16.PACK_AB` 8 en gate_up; en down además
   `HFMA2.BF16_V2` 8 y 13 `F2FP`).
