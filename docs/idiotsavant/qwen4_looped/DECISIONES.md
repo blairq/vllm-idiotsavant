@@ -265,6 +265,8 @@ llave_sin_entrada VLLM_Q4_HC_FUSION | 2026-12-07 | archivar sk52bf con VLLM_Q4_H
 llave_sin_entrada VLLM_Q4_QSA_PREFILL_CORTE | 2026-12-07 | parametro de --qsa-prefill-sk (corte 228, medido), no una llave: sale si se vuelve opcion de pruebas_q4
 llave_sin_entrada VLLM_Q4_VERIF_VOLCAR | 2026-12-07 | carpeta de volcado de verif_exacta_q4.py (la pone la herramienta), no una llave de servir: sale si pasa a la tabla de llaves
 llave_sin_entrada VLLM_Q4_LM_HEAD_INT8_DIR | 2026-12-07 | carpeta de la cabeza int8rg de --lm-head-int8 (por defecto <modelo>-cabeza), no una llave: sale si pasa a opcion de pruebas_q4
+llave_sin_entrada VLLM_Q4_CAPTURA_TAPS | 2026-12-08 | carpeta de la captura de taps de captura_dflash2_q4.py (la pone la herramienta; fila 49), no una llave de servir: sale si pasa a la tabla de llaves
+llave_sin_entrada VLLM_Q4_CAPTURA_TAPS_CAPAS | 2026-12-08 | capas de la captura de taps (fila 49; por defecto las del borrador), no una llave: sale si pasa a opcion de captura_dflash2_q4
 ```
 
 ## Para archivar o borrar (propuesto; lo aprueba el dueño, no se borró nada)
