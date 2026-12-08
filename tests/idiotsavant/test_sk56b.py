@@ -104,3 +104,100 @@ def test_tiempos():
         print(f"\nsk56b filas {T}: SK-56 {t56:.1f} us ({gbs / (t56 * 1e-6):.0f} GB/s) "
               f"| "
               f"SK-56b {t56b:.1f} us ({gbs / (t56b * 1e-6):.0f} GB/s)")
+
+
+# --- Dentro del modelo (08-12): mismo hash, otra aceptacion del borrador con cada
+# binario de SK-56b. Hipotesis a refutar: el resultado depende de memoria fuera de las
+# T filas reales. Estas pruebas tienen que poder fallar: entradas y salida como vistas
+# con basura alrededor, escalas no finitas fuera de las filas, pesos reales de las dos
+# placas, todos los logits bit a bit y la basura de la salida intacta.
+
+CABEZA = RAIZ.parents[1] / "datos/q4-w4r368-cabeza/lm_head_int8rg.safetensors"
+FILAS_MODELO = [1, 2, 7, 8, 9, 15, 16]
+ANTES, DESPUES = 5, 7
+
+
+def _pesos_placa(rango):
+    """Las filas de vocabulario de la placa ``rango`` (TP=2) del lm_head int8rg real, o
+    sinteticas si el archivo no esta (lo dice el nombre de la prueba en la salida)."""
+    if CABEZA.is_file():
+        from safetensors import safe_open
+
+        with safe_open(str(CABEZA), "pt") as f:
+            sl = slice(rango * N_PLACA, (rango + 1) * N_PLACA)
+            return f.get_slice("q")[sl].to(DEV), f.get_slice("s")[sl].to(DEV), "reales"
+    _, _, q, s = _datos(1, N_PLACA, 900 + rango)
+    return q, s, "sinteticos"
+
+
+def _basura_i8(filas, semilla):
+    t = torch.full((filas, K), 127, dtype=torch.int8, device=DEV)
+    t[:, 1::2] = -128
+    t[(torch.arange(filas, device=DEV) + semilla) % 2 == 1] *= -1
+    return t
+
+
+def _entrada_con_basura(T, semilla):
+    """xq [T, K] y sx [T, 1] como vistas en el medio de buferes con basura."""
+    g = torch.Generator(device=DEV).manual_seed(semilla)
+    xb = _basura_i8(ANTES + T + DESPUES, semilla)
+    xb[ANTES:ANTES + T] = torch.randint(-127, 128, (T, K), generator=g, device=DEV,
+                                        dtype=torch.int8)
+    sb = torch.tensor([float("nan"), float("inf"), -float("inf"), 3e38, -3e38],
+                      device=DEV).repeat((ANTES + T + DESPUES) // 5 + 1)[
+        :ANTES + T + DESPUES].reshape(-1, 1).contiguous()
+    sb[ANTES:ANTES + T, 0] = torch.rand(T, generator=g, device=DEV) * 0.1 + 1e-3
+    xq, sx = xb[ANTES:ANTES + T], sb[ANTES:ANTES + T]
+    assert xq.is_contiguous() and sx.is_contiguous()
+    assert xq.data_ptr() != xb.data_ptr() and sx.data_ptr() != sb.data_ptr()
+    return xq, sx
+
+
+def _bits16(t):
+    return t.contiguous().view(torch.int16)
+
+
+@gpu
+@pytest.mark.parametrize("rango", [0, 1])
+@pytest.mark.parametrize("T", FILAS_MODELO)
+def test_bit_a_bit_con_basura_alrededor(T, rango):
+    li8 = _li8()
+    q, s, origen = _pesos_placa(rango)
+    xq, sx = _entrada_con_basura(T, 31 * T + rango)
+    ref = li8.sk56(xq, sx, q, s)
+    patron = torch.tensor([0x7FC1, -1, 0x7F80, 0x1234], dtype=torch.int16, device=DEV)
+    yb = patron.repeat((ANTES + T + DESPUES) * N_PLACA // 4 + 1)[
+        :(ANTES + T + DESPUES) * N_PLACA].view(torch.bfloat16).reshape(-1, N_PLACA)
+    antes = _bits16(yb).clone()
+    y = yb[ANTES:ANTES + T]
+    li8.sk56b(xq, sx, q, s, y)
+    torch.cuda.synchronize()
+    distintos = int((_bits16(y) != _bits16(ref)).sum())
+    fuera = torch.cat([_bits16(yb[:ANTES]), _bits16(yb[ANTES + T:])])
+    tocados = int((fuera != torch.cat([antes[:ANTES], antes[ANTES + T:]])).sum())
+    print(f"\nsk56b con basura T={T} placa {rango} (pesos {origen}): {distintos} "
+          f"logits distintos de SK-56, {tocados} valores escritos fuera de la salida")
+    assert distintos == 0
+    assert tocados == 0
+    assert torch.equal(ref, li8.emular(xq, sx, q, s))
+
+
+@gpu
+@pytest.mark.parametrize("T", [1, 8, 16])
+def test_repetido_da_lo_mismo(T):
+    """20 lanzamientos con la misma entrada, en dos streams del mismo proceso: todos los
+    logits iguales (una carrera en la compartida o en la suma por warps daria
+    resultados distintos entre lanzamientos)."""
+    li8 = _li8()
+    q, s, _ = _pesos_placa(0)
+    xq, sx = _entrada_con_basura(T, 500 + T)
+    primero = li8.sk56b(xq, sx, q, s)
+    otro = torch.cuda.Stream()
+    distintos = 0
+    for i in range(20):
+        with torch.cuda.stream(otro if i % 2 else torch.cuda.current_stream()):
+            y = li8.sk56b(xq, sx, q, s)
+        torch.cuda.synchronize()
+        distintos += int((_bits16(y) != _bits16(primero)).sum())
+    print(f"\nsk56b repetido T={T}: {distintos} logits distintos en 20 lanzamientos")
+    assert distintos == 0
