@@ -98,6 +98,84 @@ def revisar_diag_espera(log: pathlib.Path, panel) -> None:
     _revisar(revisar_diag_espera_texto, log, panel, "VLLM_Q4_DIAG_ESPERA_CICLOS")
 
 
+_BORRADOR = re.compile(
+    r"\[Q4 BORRADOR MUESTREO\] dispositivo (\d+): recorrido propio instalado; "
+    r"penalizaciones (si|no), filtros (si|no), borrador (\w+), arbol (si|no)")
+_BORRADOR_PRIMER = re.compile(
+    r"\[Q4 BORRADOR MUESTREO\] dispositivo (\d+): primer recorrido propio")
+
+
+def _revisar_borrador_texto(texto: str, cual: str) -> tuple[bool, str]:
+    """``cual``: ``penal`` o ``filtros``. Bien si los dos dispositivos instalaron el
+    recorrido propio con esa opcion (los filtros, con el borrador probabilistico) y
+    lo corrieron al menos una vez."""
+    instalado = {int(d): (pen, fil, met)
+                 for d, pen, fil, met, _ in _BORRADOR.findall(texto)}
+    primer = sorted({int(d) for d in _BORRADOR_PRIMER.findall(texto)})
+    if cual == "penal":
+        bien_d = [d for d, (pen, _, _) in instalado.items() if pen == "si"]
+        variable = "VLLM_Q4_BORRADOR_PENAL"
+    else:
+        bien_d = [d for d, (_, fil, met) in instalado.items()
+                  if fil == "si" and met == "probabilistic"]
+        variable = "VLLM_Q4_BORRADOR_FILTROS"
+    ok = sorted(bien_d) == list(range(TP)) and primer == list(range(TP))
+    partes = [f"d{d}: penalizaciones {p}, filtros {f}, borrador {m}"
+              for d, (p, f, m) in sorted(instalado.items())]
+    return ok, (f"llave borrador {cual} {'ok ' if ok else 'MAL'} {variable}=1: "
+                + ("; ".join(partes) or "sin instalar")
+                + f"; primer recorrido en {primer or 'ninguno'}")
+
+
+def revisar_borrador_penal_texto(texto: str) -> tuple[bool, str]:
+    return _revisar_borrador_texto(texto, "penal")
+
+
+def revisar_borrador_filtros_texto(texto: str) -> tuple[bool, str]:
+    return _revisar_borrador_texto(texto, "filtros")
+
+
+def revisar_borrador_penal(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_borrador_penal_texto, log, panel, "VLLM_Q4_BORRADOR_PENAL")
+
+
+def revisar_borrador_filtros(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_borrador_filtros_texto, log, panel, "VLLM_Q4_BORRADOR_FILTROS")
+
+
+_BORRADOR_CONTADORES = re.compile(
+    r"\[Q4 BORRADOR MUESTREO\] dispositivo (\d+): contadores filas (\d+), "
+    r"penalizaciones cambiaron (\d+), filtros cambiaron (\d+)")
+
+
+def revisar_borrador_contadores_texto(texto: str, penal: bool,
+                                      filtros: bool) -> tuple[bool, str]:
+    """Al final de la prueba del modelo: el ultimo contador de cada dispositivo
+    (filas que recorrio el recorrido propio y en cuantas las penalizaciones o los
+    filtros cambiaron algun puntaje). Bien si los dos dispositivos recorrieron
+    filas y, por cada opcion prendida, cambio al menos una. Los contadores se
+    copian cada 32 pasos: pueden atrasar hasta ~64 pasos."""
+    ultimo: dict[int, tuple[int, int, int]] = {}
+    for d, f, p, fi in _BORRADOR_CONTADORES.findall(texto):
+        ultimo[int(d)] = (int(f), int(p), int(fi))
+    ok = sorted(ultimo) == list(range(TP))
+    for f, p, fi in ultimo.values():
+        ok = ok and f > 0 and (p > 0 or not penal) and (fi > 0 or not filtros)
+    partes = [f"d{d}: filas {f}, penalizaciones cambiaron {p}, filtros cambiaron {fi}"
+              for d, (f, p, fi) in sorted(ultimo.items())]
+    return ok, (f"borrador contadores {'ok ' if ok else 'MAL'} "
+                + ("; ".join(partes) or "sin contadores en el registro"))
+
+
+def revisar_borrador_contadores(log: pathlib.Path, panel, penal: bool,
+                                filtros: bool) -> bool:
+    """Anota la fila; no corta la prueba (se lee al final)."""
+    ok, fila = revisar_borrador_contadores_texto(registro_servidor.leer(log), penal,
+                                                 filtros)
+    panel.anotar(fila)
+    return ok
+
+
 def revisar_diag_huellas_texto(texto: str) -> tuple[bool, str]:
     vistos = {int(d): c for d, c in _HUELLAS.findall(texto)}
     ok = sorted(vistos) == list(range(TP)) and len(set(vistos.values())) == 1

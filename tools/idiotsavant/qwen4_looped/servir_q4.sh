@@ -37,7 +37,12 @@ case $modo in
     spec=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${modo#mtp}}")
     ;;
   dflash)
-    spec=(--speculative-config "{\"method\":\"dflash\",\"model\":\"${BORRADOR:-$D/q4-dflash2}\",\"num_speculative_tokens\":7,\"rejection_sample_method\":\"block\"}")
+    # BORRADOR_MUESTREO=probabilistic: el borrador sortea de su distribucion (y la
+    # verificacion usa sus logits) en vez del argmax; lo pide --borrador-filtros.
+    # Sin la variable, el spec de siempre.
+    muestreo=""
+    [ -n "${BORRADOR_MUESTREO:-}" ] && muestreo=",\"draft_sample_method\":\"$BORRADOR_MUESTREO\""
+    spec=(--speculative-config "{\"method\":\"dflash\",\"model\":\"${BORRADOR:-$D/q4-dflash2}\",\"num_speculative_tokens\":7,\"rejection_sample_method\":\"block\"$muestreo}")
     ;;
   *) echo "modo: base | mtpN | dflash" >&2; exit 2 ;;
 esac

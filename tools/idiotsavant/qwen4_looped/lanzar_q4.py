@@ -77,6 +77,10 @@ TANDAS: dict[str, tuple[str, ...]] = {
     "dflash2_entrenar": ("test_dflash2_entrenar_cpu.py",),
     "ple_lugar": ("test_ple_lugar_q4_cpu.py", "test_ple_int4_q4.py",
                   "test_decisiones_q4.py", "test_huella_27b.py"),
+    "borrador_muestreo": ("test_borrador_muestreo_q4_cpu.py", "test_rapidas_q4_cpu.py",
+                          "test_todas_las_llaves_q4_cpu.py", "test_pruebas_q4.py",
+                          "test_lanzar_q4.py", "test_decisiones_q4.py",
+                          "test_huella_27b.py"),
 }
 
 
@@ -145,6 +149,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "comparar_huellas": Herramienta("comparar_huellas_q4.py", False,
                                     "primer paso y punto donde se separan dos "
                                     "arranques"),
+    "ptx_triton": Herramienta("ptx_triton_q4.py", False,
+                              "PTX de los kernels Triton del borrador "
+                              "(borrador_muestreo_q4) a docs/.../ptx"),
     "ptx_marlin_moe": Herramienta("ptx_marlin_moe.py", False,
                                   "PTX y SASS del Marlin MoE de vLLM (Qwen4)"),
     "ptx_kernel": Herramienta("ptx_kernel_q4.py", False,

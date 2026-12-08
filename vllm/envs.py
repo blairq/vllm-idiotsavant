@@ -193,6 +193,8 @@ if TYPE_CHECKING:
     VLLM_Q4_PLE_VRAM: bool = False
     VLLM_Q4_PLE_DISCO: bool = False
     VLLM_Q4_SOLTAR_CARGA: bool = False
+    VLLM_Q4_BORRADOR_PENAL: bool = False
+    VLLM_Q4_BORRADOR_FILTROS: bool = False
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
     VLLM_Q4_MOE_GENERICO: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
@@ -1624,6 +1626,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoint mientras carga (DECISIONES 62, vllm/idiotsavant/carga_q4.py), para
     # bajar el pico de RAM. Apagado: no hace nada.
     "VLLM_Q4_SOLTAR_CARGA": lambda: os.getenv("VLLM_Q4_SOLTAR_CARGA", "0") == "1",
+    # Qwen4 (qwen4_exp) con DFlash2: el recorrido del borrador con las penalizaciones
+    # repetition, frequency y presence del pedido
+    # (vllm/idiotsavant/borrador_muestreo_q4.py). Apagado: no se instala nada.
+    "VLLM_Q4_BORRADOR_PENAL": lambda: os.getenv("VLLM_Q4_BORRADOR_PENAL", "0") == "1",
+    # Qwen4 (qwen4_exp) con DFlash2 y draft_sample_method probabilistic: min_p, top_k y
+    # top_p del pedido sobre los K candidatos del borrador (borrador_muestreo_q4.py).
+    # Apagado: no se instala nada.
+    "VLLM_Q4_BORRADOR_FILTROS": lambda: os.getenv("VLLM_Q4_BORRADOR_FILTROS", "0")
+    == "1",
     # Qwen4 (qwen4_exp): la seleccion de bloques del indexador QSA estable (empates por
     # indice menor, salida en orden creciente): SK-95 en la placa, sort estable de torch
     # en CPU; en lugar de persistent_topk, que junta con atomicAdd. Apagado:

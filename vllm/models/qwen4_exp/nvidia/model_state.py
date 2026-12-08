@@ -7,6 +7,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -61,6 +62,16 @@ class Qwen4ExpModelState(MambaHybridModelState):
             dtype=torch.int32,
             device=self.device,
         )
+
+    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+        # [Q4 BORRADOR MUESTREO] the DFlash2 draft walk with the request's penalties
+        # and filters; called after the sampler is built and before the draft graphs
+        # are captured. Off: nothing installed.
+        if envs.VLLM_Q4_BORRADOR_PENAL or envs.VLLM_Q4_BORRADOR_FILTROS:
+            from vllm.idiotsavant import borrador_muestreo_q4
+
+            borrador_muestreo_q4.install(sampler, self.vllm_config)
+        return super().custom_sampler(sampler)
 
     def _prepare_ngram_context(
         self,

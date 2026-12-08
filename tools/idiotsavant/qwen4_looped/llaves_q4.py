@@ -242,6 +242,19 @@ LLAVES = (
           "entre placas con menos de 64 filas por SK-96, mismos bits; prende "
           "--ple-int4)",
           "llave_rapidas_q4.revisar_ple_p2p", ("log", "panel"), pide=("ple_int4",)),
+    Llave("--borrador-penal", "VLLM_Q4_BORRADOR_PENAL", "borrador_penal",
+          "servir con VLLM_Q4_BORRADOR_PENAL=1 (el recorrido del borrador DFlash2 con "
+          "las penalizaciones repetition/frequency/presence del pedido, las mismas "
+          "cuentas que la verificacion; vllm/idiotsavant/borrador_muestreo_q4.py)",
+          "llave_rapidas_q4.revisar_borrador_penal", ("log", "panel"),
+          modos=("dflash",)),
+    Llave("--borrador-filtros", "VLLM_Q4_BORRADOR_FILTROS", "borrador_filtros",
+          "servir con VLLM_Q4_BORRADOR_FILTROS=1 y el borrador probabilistico "
+          "(BORRADOR_MUESTREO=probabilistic en servir_q4.sh: draft_sample_method): "
+          "min_p, top_k y top_p del pedido sobre los K candidatos del borrador; "
+          "vllm/idiotsavant/borrador_muestreo_q4.py)",
+          "llave_rapidas_q4.revisar_borrador_filtros", ("log", "panel"),
+          entorno=(("BORRADOR_MUESTREO", "probabilistic"),), modos=("dflash",)),
     Llave("--lm-head-sk56b", "VLLM_Q4_LM_HEAD_SK56B", "lm_head_sk56b",
           "servir con VLLM_Q4_LM_HEAD_SK56B=1 (lm_head int8 de 1 a 16 filas por "
           "SK-56b, mismos bits que SK-56; prende --lm-head-int8)",

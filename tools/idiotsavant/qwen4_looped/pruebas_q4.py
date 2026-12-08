@@ -2310,6 +2310,15 @@ def main() -> None:
                 comparar_respuestas(referencia, fila, panel)
             if not a.ya_arriba:
                 revisar_jit(log, panel, a.jit_detalle)
+            if not a.ya_arriba and (getattr(a, "borrador_penal", False)
+                                    or getattr(a, "borrador_filtros", False)):
+                # Recorrido propio del borrador (DECISIONES 68): filas que recorrio
+                # y en cuantas cambiaron las penalizaciones o los filtros.
+                import llave_rapidas_q4
+
+                llave_rapidas_q4.revisar_borrador_contadores(
+                    log, panel, getattr(a, "borrador_penal", False),
+                    getattr(a, "borrador_filtros", False))
             if a.autotune:
                 revisar_autotune(log, panel, a, fila)
         if not a.ya_arriba and not revisar_barreras(log, panel):
