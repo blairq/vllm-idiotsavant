@@ -48,6 +48,29 @@ from panel_q4 import Panel, al_fondo, correr_paso, mmss  # noqa: E402
 AQUI = pathlib.Path(__file__).resolve().parent
 RAIZ = pathlib.Path(__file__).resolve().parents[3]
 PRUEBAS = RAIZ / "tests" / "idiotsavant"
+# El RSI vive en el repo del modelo (rsi/), no en el fork: sus pruebas y
+# herramientas se nombran "modelo:RUTA" y se buscan en Q4_REPO_MODELO. Corren con
+# este checkout como su fork (RSI_FORK).
+REPO_MODELO = pathlib.Path(os.environ.get(
+    "Q4_REPO_MODELO", "~/Proyectos/hf/qwen4-35b-a3b-idiotsavant")).expanduser()
+MODELO = "modelo:"
+
+
+def ruta_prueba(n: str) -> pathlib.Path:
+    if n.startswith(MODELO):
+        return REPO_MODELO / n[len(MODELO):]
+    return PRUEBAS / pathlib.Path(n).name
+
+
+def ruta_script(s: str) -> pathlib.Path:
+    return (REPO_MODELO / s[len(MODELO):] if s.startswith(MODELO) else AQUI / s
+            ).resolve()
+
+
+def entorno_rsi() -> dict:
+    return {"RSI_FORK": str(RAIZ)}
+
+
 SALIDA = candado_gpu.datos() / "t" / "lanzar"
 FONDO = "Q4_LANZAR_FONDO"
 GRACIA_PLACAS = 120
@@ -75,10 +98,11 @@ TANDAS: dict[str, tuple[str, ...]] = {
                 "test_chat_ids_q4.py", "test_pensar_q4.py", "test_huella_27b.py"),
     "opencode": ("test_opencode_q4.py",),
     "dflash2_entrenar": ("test_dflash2_entrenar_cpu.py",),
-    "fabrica": ("test_fabrica_q4.py",),
-    "rsi": ("test_rsi_q4_cpu.py",),
-    "ajuste": ("test_ajuste_datos_q4_cpu.py", "test_entrenar_ajuste_q4_cpu.py",
-               "test_ajuste_repartido_q4_cpu.py"),
+    "fabrica": ("modelo:rsi/pruebas/test_fabrica.py",),
+    "rsi": ("modelo:rsi/pruebas/test_rsi.py",),
+    "ajuste": ("modelo:rsi/pruebas/test_ajuste_datos.py",
+               "modelo:rsi/pruebas/test_entrenar.py",
+               "modelo:rsi/pruebas/test_ajuste_repartido.py"),
     "ple_lugar": ("test_ple_lugar_q4_cpu.py", "test_ple_int4_q4.py",
                   "test_decisiones_q4.py", "test_huella_27b.py"),
     "borrador_muestreo": ("test_borrador_muestreo_q4_cpu.py", "test_rapidas_q4_cpu.py",
@@ -90,7 +114,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
 
 @dataclass(frozen=True)
 class Herramienta:
-    script: str          # en tools/idiotsavant/qwen4_looped o tools/idiotsavant
+    script: str          # en tools/idiotsavant/qwen4_looped, o "modelo:RUTA"
     placa: bool          # toma el candado de la GPU
     ayuda: str
     modelo: bool = False  # carga el modelo: un proceso grande ajeno la frena
@@ -171,29 +195,29 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "repo_hf": Herramienta("repo_hf_q4.py", False,
                            "carpeta servible del repo HF con enlaces duros a la "
                            "candidata: armar o verificar"),
-    "fabrica_tareas": Herramienta("fabrica_tareas_q4.py", False,
+    "fabrica_tareas": Herramienta("modelo:rsi/fabrica/tareas.py", False,
                                   "fabrica: tareas de juguete o de SWE-smith ya "
                                   "bajadas al formato propio"),
-    "fabrica_juez": Herramienta("fabrica_juez_q4.py", False,
+    "fabrica_juez": Herramienta("modelo:rsi/fabrica/juez.py", False,
                                 "fabrica: validar tareas o juzgar intentos, en caja"),
-    "fabrica_exportar": Herramienta("fabrica_exportar_q4.py", False,
+    "fabrica_exportar": Herramienta("modelo:rsi/fabrica/exportar.py", False,
                                     "fabrica: intentos que pasan a JSONL de ajuste"),
-    "fabrica_imagen": Herramienta("fabrica_correr_q4.py", False,
+    "fabrica_imagen": Herramienta("modelo:rsi/fabrica/correr.py", False,
                                   "fabrica: exporta la raiz de una imagen ya bajada "
                                   "(exportar-imagen; correr va con su --fondo)"),
-    "fabrica_rsr": Herramienta("fabrica_rsr_q4.py", False,
+    "fabrica_rsr": Herramienta("modelo:rsi/fabrica/rsr.py", False,
                                "fabrica RSR: descubrir, exportar y estimar en CPU "
                                "(planificar, revisar y reejecutar van con su "
                                "--fondo)"),
-    "ajuste_datos": Herramienta("ajuste_datos_q4.py", False,
+    "ajuste_datos": Herramienta("modelo:rsi/ajuste/datos.py", False,
                                 "ventanas de agente -> ids y mascara de perdida"),
-    "entrenar_ajuste": Herramienta("entrenar_ajuste_q4.py", True,
+    "entrenar_ajuste": Herramienta("modelo:rsi/ajuste/entrenar.py", True,
                                    "LoRA del ajuste (--modo una-placa o repartido)",
                                    modelo=True),
-    "rsi": Herramienta("rsi_q4.py", False,
+    "rsi": Herramienta("modelo:rsi/rsi.py", False,
                        "RSI: chequear, estimar, estado, resumen, op y correr "
                        "--simular (correr con el modelo va con su --fondo)"),
-    "fusionar_ajuste": Herramienta("fusionar_ajuste_q4.py", False,
+    "fusionar_ajuste": Herramienta("modelo:rsi/ajuste/fusionar.py", False,
                                    "adaptador LoRA -> base bf16 fusionada"),
 }
 
@@ -243,7 +267,7 @@ def archivos(nombres: list[str], tandas: list[str]) -> list[pathlib.Path]:
         raise SystemExit("ningun archivo ni tanda")
     out: list[pathlib.Path] = []
     for n in lista:
-        p = PRUEBAS / pathlib.Path(n).name
+        p = ruta_prueba(n)
         if not p.is_file():
             raise SystemExit(f"no existe {p}")
         if p not in out:
@@ -321,15 +345,18 @@ def correr_pruebas(a: argparse.Namespace) -> None:
             candado_gpu.revisar_placas(panel, "no se prueba", GRACIA_PLACAS)
             env = {"PATH": "/usr/local/cuda/bin:" + os.environ.get("PATH", "")}
         for prueba in lista:
+            afuera = not prueba.is_relative_to(PRUEBAS)
+            corte = prueba.parent if afuera else PRUEBAS
             log = carpeta / f"salida_{prueba.stem}.log"
             log.write_text("")
             cmd = [sys.executable, "-m", "pytest", "-q", "-s", "-rfE",
-                   "-p", "no:cacheprovider", f"--confcutdir={PRUEBAS}", str(prueba)]
+                   "-p", "no:cacheprovider", f"--confcutdir={corte}", str(prueba)]
             cmd += ["-k", a.k] if a.k else []
             cmd = con_tope(cmd, a.memoria, f"pytest-{prueba.stem}")
             t0, salida = time.time(), 0
             try:
-                correr_paso(panel, f"pytest {prueba.name}", cmd, log, a.tope, env=env,
+                correr_paso(panel, f"pytest {prueba.name}", cmd, log, a.tope,
+                            env={**env, **(entorno_rsi() if afuera else {})},
                             filas=FILAS)
             except SystemExit as e:
                 salida = 124 if "paso el tope" in str(e.code) else 1
@@ -354,7 +381,7 @@ def correr_herramienta(a: argparse.Namespace) -> None:
         raise SystemExit(f"herramienta {a.nombre}: no esta en HERRAMIENTAS "
                          f"(hay {', '.join(HERRAMIENTAS)})")
     h = HERRAMIENTAS[a.nombre]
-    script = (AQUI / h.script).resolve()
+    script = ruta_script(h.script)
     if not script.is_file():
         raise SystemExit(f"no existe {script}")
     _guardia(a)
@@ -383,7 +410,7 @@ def correr_herramienta(a: argparse.Namespace) -> None:
         try:
             cmd = con_tope([sys.executable, str(script), *resto], a.memoria, a.nombre)
             correr_paso(panel, a.nombre, cmd, log,
-                        a.tope, env=env, filas=FILAS)
+                        a.tope, env={**(env or {}), **entorno_rsi()}, filas=FILAS)
         except SystemExit as e:
             panel.anotar(f"herramienta {a.nombre} MAL ({mmss(time.time() - t0)}; "
                          f"salida en {log})")

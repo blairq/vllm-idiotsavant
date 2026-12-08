@@ -578,7 +578,7 @@ def test_calibrar_y_cuantizar_a_la_vez_dan_lo_mismo(chico, tmp_path):
 
 
 def test_reusar_expertos_copia_los_w4_y_cuantiza_el_resto(chico, tmp_path):
-    """``--reusar-expertos`` (camino de las vueltas de rsi_q4.py): los expertos de
+    """``--reusar-expertos`` (vueltas del RSI del repo del modelo): los expertos de
     cada capa salen bit a bit del checkpoint dado, sin su GPTQ, y las demas lineales
     se cuantizan con la calibracion de ``--trabajo``. Con una fuente de expertos
     alterada se ve que se copian (no se recalculan); con la fuente original, la

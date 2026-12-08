@@ -51,9 +51,13 @@ def test_tandas_y_herramientas_existen():
     for tanda, archivos in lz.TANDAS.items():
         assert archivos, tanda
         for a in archivos:
-            assert (lz.PRUEBAS / a).is_file(), (tanda, a)
+            if a.startswith(lz.MODELO) and not lz.REPO_MODELO.is_dir():
+                continue  # el repo del modelo no está en esta máquina
+            assert lz.ruta_prueba(a).is_file(), (tanda, a)
     for nombre, h in lz.HERRAMIENTAS.items():
-        assert (AQUI / h.script).resolve().is_file(), nombre
+        if h.script.startswith(lz.MODELO) and not lz.REPO_MODELO.is_dir():
+            continue
+        assert lz.ruta_script(h.script).is_file(), nombre
     assert lz.archivos(["test_sk91.py"], ["determinismo"])[1].name == \
         "test_determinismo_q4_cpu.py"
     with pytest.raises(SystemExit, match="no existe"):

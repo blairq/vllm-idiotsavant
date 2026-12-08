@@ -45,7 +45,8 @@ from urllib.parse import urlsplit
 TOPE_PEDIDO = 3600.0
 SIN_PASAR = {"host", "connection", "content-length", "transfer-encoding",
              "accept-encoding", "keep-alive"}
-# Clave real del servidor (un servidor con --api-key, p. ej. el engine de rsi_q4.py):
+# Clave real del servidor (un servidor con --api-key, p. ej. el engine del RSI del
+# repo del modelo):
 # la pone el proceso de afuera al correr (``poner_clave``) y el Grabador la manda
 # SOLO en la cabecera hacia el servidor. No entra a la caja (opencode sigue con la
 # ficticia), no va al entorno de ningún proceso y no se graba (el jsonl no guarda
