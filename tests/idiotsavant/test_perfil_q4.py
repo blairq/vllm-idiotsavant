@@ -260,6 +260,61 @@ def test_capas_que_cierran_con_sk24bfs():
         pasos[0]["adentro"])[:4]] == ["GDN", "GDN", "GDN", "QSA"]
 
 
+def _py(nombre, ts, dur, tid=7):
+    return {"cat": "python_function", "name": nombre, "ts": ts, "dur": dur,
+            "pid": 1, "tid": tid}
+
+
+def test_esperas_del_host_con_y_sin_pilas():
+    """Las llamadas al runtime de 20 us o mas del hilo de execute_model, por paso,
+    adentro de la anotacion y entre pasos, con el marco de vLLM mas interno que las
+    encierra; las cortas, las de otro hilo y los marcos de torch no cuentan."""
+    def paso(ts0, gen):
+        return {"cat": "user_annotation", "pid": 1, "tid": 7, "ts": ts0, "dur": 1000,
+                "name": f"execute_context_0(0)_generation_1({gen})"}
+
+    def rt(nombre, ts, dur, tid=7):
+        return {"cat": "cuda_runtime", "name": nombre, "ts": ts, "dur": dur,
+                "pid": 1, "tid": tid, "args": {"correlation": int(ts)}}
+
+    ev = []
+    for i in range(3):
+        t = 10_000 * i
+        ev += [paso(t, 8),
+               _py("vllm/v1/worker/gpu/model_runner.py(1700): execute_model", t, 1000),
+               _py("vllm/v1/worker/gpu/spec_decode/dflash/speculator.py(287): "
+                   "_build_draft_attn_metadata", t + 100, 600),
+               _py("torch/cuda/__init__.py(10): synchronize", t + 110, 500),
+               rt("cudaStreamSynchronize", t + 120, 450.0),
+               rt("cudaLaunchKernel", t + 800, 5.0),
+               rt("cudaMemcpyAsync", t + 900, 90.0, tid=8),
+               _py("vllm/v1/worker/gpu/model_runner.py(1950): sample_tokens",
+                   t + 2000, 3000),
+               rt("cudaEventSynchronize", t + 2500, 2000.0)]
+    r = an.esperas_de_traza(_traza(ev))
+    assert r["con_pilas"] and len(r["pasos"]) == 3
+    p = r["pasos"][1]
+    assert p["fase"] == "verificacion" and p["host_us"] == 1000
+    assert [x["nombre"] for x in p["adentro"]] == ["cudaStreamSynchronize"]
+    assert p["adentro"][0]["donde"] == (
+        "vllm/v1/worker/gpu/spec_decode/dflash/speculator.py:287 "
+        "_build_draft_attn_metadata < vllm/v1/worker/gpu/model_runner.py:1700 "
+        "execute_model")
+    assert [x["nombre"] for x in p["entre"]] == ["cudaEventSynchronize"]
+    assert p["entre"][0]["donde"] == "vllm/v1/worker/gpu/model_runner.py:1950 " \
+                                     "sample_tokens"
+    s = an.resumir_esperas(r["pasos"])["verificacion"]
+    assert s["pasos"] == 2 and s["espera_adentro_mediana_us"] == 450
+    assert s["espera_entre_mediana_us"] == 2000
+    assert s["grupos"][0]["llamada"] == "cudaEventSynchronize"
+    assert s["grupos"][0]["llamadas_por_paso"] == 1.0
+    assert "| entre | cudaEventSynchronize |" in an.tabla_esperas("v", s)
+    sin = an.esperas_de_traza(_traza([e for e in ev
+                                      if e["cat"] != "python_function"]))
+    assert not sin["con_pilas"]
+    assert sin["pasos"][0]["adentro"][0]["donde"] == "sin pilas"
+
+
 def test_paso_con_menos_de_40_capas_corta_por_la_anotacion():
     ev = _paso(1000, "execute_context_0(0)_generation_1(1)", 1, n_capas=39)
     pasos, _ = an.pasos_de_traza(_traza(ev))

@@ -2,6 +2,7 @@
 
     perfil_q4.py [base | mtpN | dflash] [llaves de pruebas_q4] [--fondo]
     perfil_q4.py analizar --nombre NOMBRE [--trazas DIR] [--servidor LOG] [--pisar]
+    perfil_q4.py esperas --nombre NOMBRE [--trazas DIR] [--fondo]
     perfil_q4.py kernels --nombre NOMBRE [--traza T] [--rango R] [--fase F]
                          [--lado tronco|fuera|borrador] [--top N]
 
@@ -314,6 +315,54 @@ def analizar(a: argparse.Namespace, datos: pathlib.Path) -> None:
     escribir(destino, salida)
 
 
+def fila_esperas(nombre: str, rango: str, fase: str, r: dict, con_pilas: bool) -> str:
+    """Fila del panel de las esperas del host de una fase."""
+    bien = r["pasos"] > 0 and r["host_mediana_us"] is not None
+    g = r["grupos"][0] if r["grupos"] else None
+    mayor = (f"; mayor {g['lado']} {g['llamada']} {g['llamadas_por_paso']:.1f} por "
+             f"paso, {g['us_por_paso']:.0f} us, en {g['donde']}") if g else ""
+    return (f"esperas {nombre} {rango} {fase}: {'ok ' if bien else 'MAL'} "
+            f"{r['pasos']} pasos, host {an._n(r['host_mediana_us'])} us de "
+            f"{an._n(r['periodo_mediana_us'])}; esperas adentro "
+            f"{an._n(r['espera_adentro_mediana_us'])} us, entre pasos "
+            f"{an._n(r['espera_entre_mediana_us'])} us"
+            f"{'' if con_pilas else ' (sin pilas)'}{mayor}")
+
+
+def esperas(a: argparse.Namespace, datos: pathlib.Path) -> None:
+    """Esperas del host por paso (solo lee las trazas): ``esperas.md`` en el perfil.
+
+    Con un perfil grabado con ``--pilas`` cada espera trae el archivo:linea de vLLM
+    que la hace; sin pilas, solo la llamada y cuanto dura."""
+    destino = datos / "t" / "perfil" / a.nombre
+    dir_trazas = pathlib.Path(a.trazas) if a.trazas else destino / "trazas"
+    avance = destino / f"avance_esperas_{para_archivo(a.nombre)}.log"
+    if a.fondo:
+        al_fondo(avance)
+    panel = Panel(f"esperas-{a.nombre}", avance)
+    partes = [f"# Esperas del host: {a.nombre}\n",
+              f"Trazas de {dir_trazas}; analizado con el commit "
+              f"{estado_analisis()['commit']} el {time.strftime('%F %T')}.\n"]
+    hechas = 0
+    for nombre in ("corto", "largo"):
+        for ruta in sorted(dir_trazas.glob(f"{nombre}__*rank*.json*")):
+            panel.etapa(f"esperas {nombre} {rango_de(ruta)}", 600)
+            e = an.esperas_de_traza(an.leer_traza(ruta))
+            for fase, r in an.resumir_esperas(e["pasos"]).items():
+                if fase == "prefill" and nombre == "corto":
+                    continue
+                panel.anotar(fila_esperas(nombre, rango_de(ruta), fase, r,
+                                          e["con_pilas"]))
+                partes.append(an.tabla_esperas(
+                    f"{fase} {nombre} {rango_de(ruta)}", r))
+                hechas += 1
+    if not hechas:
+        panel.anotar(f"esperas      MAL sin trazas en {dir_trazas}")
+    (destino / "esperas.md").write_text("\n".join(partes))
+    panel.anotar(f"esperas en {destino / 'esperas.md'}")
+    panel.cerrar()
+
+
 def kernels(a: argparse.Namespace, datos: pathlib.Path) -> None:
     """Kernels por paso de un perfil ya analizado (de perfil.json), filtrados."""
     perfil = json.loads((datos / "t" / "perfil" / a.nombre / "perfil.json").read_text())
@@ -371,7 +420,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", nargs="?", default="base",
                     help="base | mtpN | dflash; analizar (trazas ya grabadas) o "
-                         "kernels (lista por kernel de un perfil ya analizado)")
+                         "kernels (lista por kernel de un perfil ya analizado) o "
+                         "esperas (esperas del host por paso, de las trazas)")
     ap.add_argument("--url", default="http://localhost:8010")
     ap.add_argument("--carga", type=float, default=420, help="tope para levantar (s)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
@@ -386,17 +436,22 @@ def main() -> None:
     ap.add_argument("--fase", help="kernels: decode | verificacion | prefill | mixto")
     ap.add_argument("--lado", help="kernels: tronco | fuera | borrador")
     ap.add_argument("--top", type=int, default=40, help="kernels: cuantos")
+    ap.add_argument("--pilas", action="store_true",
+                    help="grabar las pilas de Python en las trazas (para "
+                         "'esperas'; el host va mas lento: sus tiempos no valen "
+                         "como medida; la carpeta suma +pilas)")
     llaves_q4.agregar(ap, con_borrador=True)
     a = ap.parse_args()
     llaves_q4.aplicar_candidata(a)
     datos = candado_gpu.datos()
-    if a.modo in ("analizar", "kernels"):
+    if a.modo in ("analizar", "kernels", "esperas"):
         if not a.nombre:
             raise SystemExit(f"{a.modo} pide --nombre")
-        (analizar if a.modo == "analizar" else kernels)(a, datos)
+        {"analizar": analizar, "kernels": kernels,
+         "esperas": esperas}[a.modo](a, datos)
         return
 
-    config = llaves_q4.configuracion(a)
+    config = llaves_q4.configuracion(a) + ("+pilas" if a.pilas else "")
     trabajo = datos / "t" / "perfil" / para_archivo(config)
     trabajo.mkdir(parents=True, exist_ok=True)
     avance = trabajo / f"avance_{para_archivo(config)}.log"
@@ -445,7 +500,7 @@ def main() -> None:
         raise SystemExit(f"placas ocupadas {ocupadas}: no se arranca")
     llaves_q4.revisar_ram(panel)
     perfil = json.dumps({"profiler": "torch", "torch_profiler_dir": str(dir_trazas),
-                         "torch_profiler_with_stack": False,
+                         "torch_profiler_with_stack": a.pilas,
                          "torch_profiler_record_shapes": True,
                          "torch_profiler_with_memory": True})
     registro = trabajo / "servidor.log"

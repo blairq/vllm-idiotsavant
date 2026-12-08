@@ -746,3 +746,130 @@ def tabla_uso(uso: dict) -> str:
     lineas.append("\nUso de memoria = fraccion del tiempo con el controlador de "
                   "memoria ocupado (proxy del ancho de banda, no GB/s).")
     return "\n".join(lineas) + "\n"
+
+
+# ---------------------------------------------------------- esperas del host
+# Una llamada del host al runtime de CUDA que dura mas que esto es una espera: lanzar
+# un kernel o un grafo cuesta unos pocos us; lo que tarda mas espera a la GPU
+# (cudaStreamSynchronize, cudaEventSynchronize, cudaMemcpy de memoria no fijada) o a
+# un recurso (el asignador, el candado del driver).
+ESPERA_MINIMA_US = 20.0
+_RUNTIME = ("cuda_runtime", "cuda_driver")
+_MARCO = re.compile(r"(vllm/[^\s()]+\.py|tools/[^\s()]+\.py)\((\d+)\): (\S+)")
+
+
+def _marcos(pila: list[dict], n: int = 3) -> str:
+    """Los ``n`` marcos de Python mas internos de vLLM o de las herramientas, de
+    adentro hacia afuera; sin pilas en la traza, ``sin pilas``."""
+    out = []
+    for e in reversed(pila):
+        m = _MARCO.search(e.get("name", ""))
+        if m and "/torch/" not in e["name"]:
+            out.append(f"{m.group(1)}:{m.group(2)} {m.group(3)}")
+            if len(out) == n:
+                break
+    return " < ".join(out) if out else "sin pilas"
+
+
+def esperas_de_traza(traza: dict, minima: float = ESPERA_MINIMA_US) -> dict:
+    """Esperas del host por paso del motor, del hilo que anota ``execute_*``.
+
+    Por paso (anotacion de CPU ``execute_context_…``): la duracion en el host, las
+    llamadas al runtime que duran ``minima`` us o mas dentro de ella (``adentro``) y
+    entre su fin y el inicio del paso siguiente (``entre``: ``sample_tokens`` y el
+    borrador), cada una con los marcos de Python que la encierran (con
+    ``torch_profiler_with_stack``; sin pilas, ``sin pilas``)."""
+    ev = traza.get("traceEvents", [])
+    pasos = sorted((e for e in ev if e.get("cat") == "user_annotation"
+                    and leer_anotacion(e.get("name", "")) is not None),
+                   key=lambda e: float(e["ts"]))
+    hilos = {(e.get("pid"), e.get("tid")) for e in pasos}
+    por_hilo: dict = defaultdict(list)
+    for e in ev:
+        h = (e.get("pid"), e.get("tid"))
+        if h not in hilos or "dur" not in e:
+            continue
+        if e.get("cat") == "python_function":
+            por_hilo[h].append((float(e["ts"]), 0, e))
+        elif e.get("cat") in _RUNTIME and float(e["dur"]) >= minima:
+            por_hilo[h].append((float(e["ts"]), 1, e))
+    largas = []
+    for lista in por_hilo.values():
+        lista.sort(key=lambda x: (x[0], x[1]))
+        pila: list[dict] = []
+        for ts, tipo, e in lista:
+            while pila and float(pila[-1]["ts"]) + float(pila[-1]["dur"]) <= ts:
+                pila.pop()
+            if tipo == 0:
+                pila.append(e)
+            else:
+                largas.append({"ts": ts, "dur": float(e["dur"]), "nombre": e["name"],
+                               "donde": _marcos(pila), "hilo": (e.get("pid"),
+                                                                e.get("tid"))})
+    largas.sort(key=lambda x: x["ts"])
+    salida = []
+    for i, p in enumerate(pasos):
+        ini, fin = float(p["ts"]), float(p["ts"]) + float(p["dur"])
+        sig = float(pasos[i + 1]["ts"]) if i + 1 < len(pasos) else math.inf
+        hilo = (p.get("pid"), p.get("tid"))
+        mias = [x for x in largas if x["hilo"] == hilo and ini <= x["ts"] < sig]
+        salida.append({
+            "fase": fase_de(leer_anotacion(p["name"])), "host_us": fin - ini,
+            "periodo_us": (sig - ini) if sig < math.inf else None,
+            "adentro": [x for x in mias if x["ts"] < fin],
+            "entre": [x for x in mias if x["ts"] >= fin]})
+    return {"pasos": salida, "llamadas_largas": len(largas),
+            "con_pilas": any(e.get("cat") == "python_function" for e in ev[:200000])}
+
+
+def resumir_esperas(pasos: list[dict]) -> dict:
+    """Por fase: medianas del host y de las esperas, y las esperas agrupadas por
+    (lado, llamada, donde) con llamadas y us por paso."""
+    fases: dict = defaultdict(list)
+    for p in pasos:
+        fases[p["fase"]].append(p)
+    out = {}
+    for f, ps in fases.items():
+        usar = ps[1:] if len(ps) > 2 else ps
+        n = len(usar)
+        grupos: dict = defaultdict(lambda: [0, 0.0])
+        for p in usar:
+            for lado in ("adentro", "entre"):
+                for x in p[lado]:
+                    g = grupos[(lado, x["nombre"], x["donde"])]
+                    g[0] += 1
+                    g[1] += x["dur"]
+        out[f] = {
+            "pasos": n,
+            "host_mediana_us": _mediana([p["host_us"] for p in usar]),
+            "periodo_mediana_us": _mediana([p["periodo_us"] for p in usar]),
+            "espera_adentro_mediana_us": _mediana(
+                [sum(x["dur"] for x in p["adentro"]) for p in usar]),
+            "espera_entre_mediana_us": _mediana(
+                [sum(x["dur"] for x in p["entre"]) for p in usar]),
+            "grupos": [{"lado": k[0], "llamada": k[1], "donde": k[2],
+                        "llamadas_por_paso": v[0] / max(1, n),
+                        "us_por_paso": v[1] / max(1, n),
+                        "us_por_llamada": v[1] / max(1, v[0])}
+                       for k, v in sorted(grupos.items(), key=lambda kv: -kv[1][1])]}
+    return out
+
+
+def tabla_esperas(titulo: str, r: dict, top: int = 15) -> str:
+    """Tabla markdown de una fase de ``resumir_esperas``."""
+    lineas = [f"### {titulo}", "",
+              f"{r['pasos']} pasos. Host en execute_model (mediana) "
+              f"{_n(r['host_mediana_us'])} us de un periodo de "
+              f"{_n(r['periodo_mediana_us'])} us; esperas (llamadas al runtime de "
+              f"{ESPERA_MINIMA_US:.0f} us o mas) adentro "
+              f"{_n(r['espera_adentro_mediana_us'])}"
+              f" us y entre pasos {_n(r['espera_entre_mediana_us'])} us por paso.", "",
+              "| Lado | Llamada | Donde (marcos de adentro hacia afuera) | "
+              "Llamadas por "
+              "paso | us por paso | us por llamada |",
+              "| --- | --- | --- | ---: | ---: | ---: |"]
+    for g in r["grupos"][:top]:
+        lineas.append(f"| {g['lado']} | {g['llamada']} | {g['donde']} | "
+                      f"{g['llamadas_por_paso']:.2f} | {g['us_por_paso']:.1f} | "
+                      f"{g['us_por_llamada']:.1f} |")
+    return "\n".join(lineas) + "\n"
