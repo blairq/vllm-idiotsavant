@@ -466,10 +466,11 @@ def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
     diff = None
     informe["variante"] = {"nombre": variante}
     if variante == "q4":
+        ya: list[str] = []
         nueva, hechos, faltan = V.aplicar(config, V.CAMBIOS if cambios is None
-                                          else cambios)
-        informe["variante"].update({"puntos": hechos, "faltan": faltan,
-                                    "fila": V.fila(hechos, faltan)})
+                                          else cambios, ya)
+        informe["variante"].update({"puntos": hechos, "faltan": faltan, "ya": ya,
+                                    "fila": V.fila(hechos, faltan, ya)})
         if faltan:
             raise VarianteMal(informe["variante"]["fila"])
         diff = V.diff(config, nueva)

@@ -96,8 +96,10 @@ CAMBIOS: tuple[Cambio, ...] = (
     Cambio("1", (MINI,),
            "the `task` tool takes `description`, `prompt` and `subagent_type`",
            "the `subagent` tool takes `description`, `prompt` and `agent`"),
-    Cambio("1", ("agi_test_loop",), "loose bash commands like",
+    Cambio("1", ("agi_test_loop", "build_nothink"), "loose bash commands like",
            "loose `shell` commands like"),
+    Cambio("1", ("build_nothink",), "by hand in bash", "by hand in `shell`",
+           todas=True),
     # 1b: path, no filePath
     Cambio("1b", (*CONSTRUCTORES, "agi_explore"),
            "File tools use `filePath`, NEVER `path`, `file` nor `fullPath`.",
@@ -131,8 +133,21 @@ CAMBIOS: tuple[Cambio, ...] = (
            "batches of 4-10). Subagents run in the background: after firing a batch, "
            "end your turn and wait for every `<background-result>`; until all have "
            "reported, do not touch the assigned files or run git/tests on them."),
+    Cambio("2", CONSTRUCTORES[1:],
+           "2. BATCHES: Fire parallel `subagent` batches (up to 10 per batch).",
+           "2. BATCHES: Fire parallel `subagent` batches (up to 10 per batch). They "
+           "run in the background: after a batch, end your turn and wait for every "
+           "`<background-result>`; until all report, do not touch their files or run "
+           "git/tests on them."),
+    Cambio("2", ("build_nothink",),
+           "A BATCH = a TURN = N `subagent` calls fired together. Aim for 10 per "
+           "batch (hard cap 10).",
+           "A BATCH = a TURN = N `subagent` calls fired together. Aim for 10 per "
+           "batch (hard cap 10).\nSubagents run in the background: after firing a "
+           "batch, end your turn and wait for every `<background-result>`; until all "
+           "have reported, do not touch the assigned files or run git/tests on them."),
     # 3: regla de tamano
-    Cambio("3", ("build",),
+    Cambio("3", (*CONSTRUCTORES, "build_nothink"),
            "You orchestrate: you hand out work and verify. You do not write code.",
            "You orchestrate: you hand out work and verify. You do not write code, "
            "except the small edits the size rule in 1 gives you."),
@@ -144,8 +159,24 @@ CAMBIOS: tuple[Cambio, ...] = (
            "yourself, surgically, with `edit`. New file, or 3+ independent files -> "
            "delegate them in one batch: test -> `agi_test_loop`, anything else -> "
            "`agi_mini_coder`. Do not delegate verification nobody asked for."),
+    Cambio("3", CONSTRUCTORES[1:],
+           "1. FILE DISPATCH: Exists -> `edit`. Nonexistent -> delegate to "
+           "`agi_mini_coder` or `agi_test_loop`.",
+           "1. FILE DISPATCH (size rule): 1-2 existing files -> `edit` them yourself. "
+           "New file, or 3+ independent files -> one batch to `agi_mini_coder` or "
+           "`agi_test_loop`. Do not delegate verification nobody asked for."),
+    Cambio("3", ("build_nothink",),
+           "- YES -> you edit it yourself with `edit`, surgically (a one-line fix is "
+           "yours).",
+           "- YES, and the change touches 1-2 files -> you edit them yourself with "
+           "`edit`, surgically. 3+ independent files -> one batch, one subagent per "
+           "file."),
+    Cambio("3", ("build_nothink",),
+           "A `write` on a nonexistent file is the sign you skipped this rule.",
+           "A `write` on a nonexistent file is the sign you skipped this rule.\n"
+           "Do not delegate verification nobody asked for."),
     # 4: Makefile y entorno solo si existen
-    Cambio("4", CONSTRUCTORES[:1],
+    Cambio("4", CONSTRUCTORES,
            "- The Makefile is the ONLY interface allowed to operate services or tests "
            "(`make dev`, `make test`, `make test-unit`, `make test-e2e`, `make lint`, "
            "`make down`).",
@@ -153,10 +184,18 @@ CAMBIOS: tuple[Cambio, ...] = (
            "services or tests (`make dev`, `make test`, `make test-unit`, "
            "`make test-e2e`, `make lint`, `make down`). If it has none, "
            + _SIN_INFRA + "."),
-    Cambio("4", CONSTRUCTORES[:1],
+    Cambio("4", CONSTRUCTORES,
            "- If none exists, create it LOCAL TO THE PROJECT on first use:",
            "- If none exists and the task needs new dependencies, create it LOCAL TO "
            "THE PROJECT on first use:"),
+    Cambio("4", ("build_nothink",),
+           "- The Makefile is the ONLY interface allowed to operate the system.",
+           "- If the repo has a Makefile, it is the ONLY interface allowed to operate "
+           "the system; if it has none, " + _SIN_INFRA + "."),
+    Cambio("4", ("build_nothink",),
+           "- If there is none, it gets created LOCAL TO THE PROJECT on first use,",
+           "- If there is none and the task needs new dependencies, it gets created "
+           "LOCAL TO THE PROJECT on first use,"),
     Cambio("4", ("agi_test_loop",),
            "The Makefile is the ONLY interface allowed to operate services or tests.",
            "If the repo has a Makefile, it is the ONLY interface allowed to operate "
@@ -173,6 +212,16 @@ CAMBIOS: tuple[Cambio, ...] = (
            "signatures, exit-0 criteria scoped to the assigned file/module, never "
            "'the whole suite green'), NEVER full code transcription. State the "
            "suite's known initial state (e.g. which tests already fail)."),
+    Cambio("5", CONSTRUCTORES[1:],
+           "do not touch their files or run git/tests on them.",
+           "do not touch their files or run git/tests on them. Each assignment: "
+           "acceptance criterion scoped to its file/module (never 'the whole suite "
+           "green') plus the suite's known initial state."),
+    Cambio("5", ("build_nothink",),
+           "and an acceptance criterion that ends in exit 0.",
+           "and an acceptance criterion that ends in exit 0, scoped to that "
+           "file/module (never 'the whole suite green'), plus the suite's known "
+           "initial state (which tests already fail)."),
     Cambio("5", (MINI,),
            "Full `make test` / `npx playwright` runs belong to the caller.",
            "Full `make test` / `npx playwright` runs belong to the caller.\n\n"
@@ -230,10 +279,13 @@ def estructura(config: dict) -> dict[str, list[str]]:
     return hechos
 
 
-def aplicar(config: dict, cambios: tuple[Cambio, ...] = CAMBIOS
+def aplicar(config: dict, cambios: tuple[Cambio, ...] = CAMBIOS,
+            ya: list[str] | None = None
             ) -> tuple[dict, dict[str, list[str]], list[str]]:
     """(config con la variante, puntos por agente, faltan). ``faltan`` dice que texto
-    no aparecio en que agente; si no esta vacio la config no se tiene que usar."""
+    no aparecio en que agente; si no esta vacio la config no se tiene que usar. Un
+    cambio cuyo texto nuevo ya esta (la config del dueno editada el 08-12) no se
+    vuelve a aplicar: va a ``ya``."""
     out = copy.deepcopy(config)
     agentes = out.setdefault("agent", {})
     hechos: dict[str, list[str]] = {}
@@ -242,6 +294,11 @@ def aplicar(config: dict, cambios: tuple[Cambio, ...] = CAMBIOS
         for nombre in c.agentes:
             ag = agentes.get(nombre)
             prompt = (ag or {}).get("prompt")
+            if isinstance(prompt, str) and c.nuevo in prompt and (
+                    c.todas and c.viejo not in prompt or not c.todas):
+                if ya is not None:
+                    ya.append(f"{nombre} {c.punto}")
+                continue
             if not isinstance(prompt, str) or c.viejo not in prompt:
                 faltan.append(f"{nombre} punto {c.punto}: no aparece "
                               f"{c.viejo[:70]!r}")
@@ -277,8 +334,15 @@ def diff(original: dict, variante: dict) -> str:
     return "".join(partes)
 
 
-def fila(hechos: dict[str, list[str]], faltan: list[str]) -> str:
+def fila(hechos: dict[str, list[str]], faltan: list[str],
+         ya: list[str] | None = None) -> str:
     lista = "; ".join(f"{a} [{', '.join(p)}]" for a, p in sorted(hechos.items()))
+    if ya:
+        por: dict[str, int] = {}
+        for x in ya:
+            por[x.split()[0]] = por.get(x.split()[0], 0) + 1
+        lista += (f"; ya aplicados en la config del dueño {len(ya)} "
+                  f"{dict(sorted(por.items()))}")
     if faltan:
         return (f"variante     MAL q4: {len(faltan)} textos que no aparecen en la "
                 f"config del dueño, no se escribe: {' | '.join(faltan)}")

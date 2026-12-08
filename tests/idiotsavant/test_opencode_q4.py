@@ -28,6 +28,7 @@ import fnmatch
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 import threading
@@ -1280,7 +1281,11 @@ def _agente_falso(body):
     s = _sistema_de(body)
     for marca, nombre in (("careful coding agent", "build"),
                           ("the mini coder", "agi_mini_coder"),
-                          ("the explorer", "agi_explore")):
+                          ("the explorer", "agi_explore"),
+                          # los prompts de la config del dueño
+                          ("operating in the OpenCode agentic", "build"),
+                          ("OpenCode's OPERATOR subagent", "agi_mini_coder"),
+                          ("read-only EXPLORER subagent", "agi_explore")):
         if marca in s:
             return nombre
     return "?"
@@ -1408,3 +1413,131 @@ def test_variant_q4_agents_tools_and_prompt_size_with_real_opencode(tmp_path):
                   if h not in V.QUEDA_CON_EDIT
                   and any(fnmatch.fnmatchcase(h, p) for p in V.SIN_CATALOGO)]
         assert not quedan, (nombre, quedan)
+
+
+ANTES = sorted(oq.ORIGEN.parent.glob(oq.ORIGEN.name + ".antes-*"))
+
+
+def _tapar(texto, dueno):
+    vals, hosts = oq.secretos(dueno)
+    for x in sorted(vals | hosts, key=len, reverse=True):
+        texto = texto.replace(x, "<tapado>")
+    return texto
+
+
+def _agentes_vistos(f, contar):
+    por: dict = {}
+    for body in f.pedidos:
+        por.setdefault(_agente_falso(body), []).append(body)
+    res = {}
+    for nombre, bodies in por.items():
+        b0 = bodies[0]
+        herr = {(x.get("function") or {}).get("name"): x
+                for x in b0.get("tools") or []}
+        desc = (herr.get("subagent") or {}).get("function", {}).get("description", "")
+        res[nombre] = {
+            "pedidos": len(bodies), "herramientas": sorted(herr),
+            "ven": sorted(x[2:].split(":")[0] for x in desc.splitlines()
+                          if x.startswith("- ")),
+            "tokens": contar(_sistema_de(b0)) + contar(json.dumps(b0.get("tools")
+                                                                  or []))}
+    return res
+
+
+@caja
+@con_opencode
+@pytest.mark.skipif(not oq.ORIGEN.is_file() or not ANTES,
+                    reason="no owner config or no .antes-* backup next to it")
+def test_owner_config_as_edited_accepted_and_runs(tmp_path):
+    """La config del dueño editada el 08-12 (una COPIA; el original no se toca):
+    opencode 2.4.2 la acepta en la caja (debug config, igual que el respaldo), y
+    la derivada SIN reescrituras (``--variante dueño``) hace correr build ->
+    agi_mini_coder -> agi_explore contra el servidor falso, con los subagentes sin
+    Code Mode y los primarios con el; ``--variante q4`` la reconoce como ya
+    aplicada."""
+    copias = {}
+    for nombre, src in (("antes", ANTES[-1]), ("ahora", oq.ORIGEN)):
+        copias[nombre] = tmp_path / f"{nombre}.jsonc"
+        shutil.copyfile(src, copias[nombre])
+        os.chmod(copias[nombre], 0o600)
+    dueno = oq.leer_jsonc(copias["ahora"])
+    try:
+        # a) opencode la acepta
+        codigos = {}
+        for nombre, copia in copias.items():
+            sesion = tmp_path / f"a_{nombre}"
+            oq.preparar_sesion(sesion, copia.read_text(), con_repo=False)
+            f = Falso()
+            try:
+                codigo, _ = oq.correr_en_caja(
+                    sesion, f.url, oq.PUERTO,
+                    [str(oq.OPENCODE), "debug", "config", "--standalone"], None, 90,
+                    chdir=oq.CAJA)
+            finally:
+                f.close()
+            err = (sesion / "stderr.log").read_text()
+            malas = [x for x in err.splitlines()
+                     if re.search(r"error|invalid|unrecognized|expected", x, re.I)]
+            salida = (sesion / "events.jsonl").read_text()
+            codigos[nombre] = (codigo, len(malas))
+            print(f"fila dueño debug config {nombre}: codigo {codigo}, salida "
+                  f"{len(salida)} car, lineas de error {len(malas)}"
+                  + (f": {_tapar(malas[0], dueno)[:160]!r}" if malas else ""))
+            for x in (sesion / "events.jsonl", sesion / "opencode.jsonc"):
+                x.unlink(missing_ok=True)
+        assert codigos["ahora"] == (0, 0), codigos
+        # b) derivada sin reescrituras, punta a punta
+        contar, como = _contador()
+        vistos, rechazos = {}, {}
+        for nombre, copia in copias.items():
+            f = Falso(_delegar, _esperar_al_nieto)
+            carpeta = tmp_path / f"b_{nombre}"
+            try:
+                texto, _ = oq.escribir_config(copia, carpeta / "c.jsonc", oq.PUERTO,
+                                              "q4", "dueño", variante="dueño")
+                modelo = oq.modelo_del_agente(oq.leer_jsonc(carpeta / "c.jsonc"),
+                                              "build")
+                t = T.Tarea("e2e_dueno", "en", "e2e", "Delegate the work.",
+                            lambda r, j, d: (True, "-"))
+                v = oq.correr_sesion(t, carpeta, texto, f.url, "build", modelo, 180,
+                                     None)
+            finally:
+                f.close()
+            vistos[nombre] = _agentes_vistos(f, contar)
+            rechazos[nombre] = v["rechazadas"]
+            for ag, r in sorted(vistos[nombre].items()):
+                print(f"fila dueño e2e {nombre} {ag}: pedidos {r['pedidos']}, "
+                      f"herramientas {r['herramientas']}, subagentes que ve "
+                      f"{r['ven']}, primer pedido {r['tokens']} tokens ({como})")
+            print(f"fila dueño e2e {nombre}: codigo {v['codigo']}, rotas "
+                  f"{J.resumen_rotas(v['rotas'])}, delegaciones {v['delegaciones']}, "
+                  f"rechazadas {v['rechazadas']}, sesiones hijas "
+                  f"{[h['pedidos'] for h in v['sesiones_hijas']]}")
+        for ag in sorted(set(vistos["antes"]) | set(vistos["ahora"])):
+            a = vistos["antes"].get(ag, {}).get("tokens")
+            b = vistos["ahora"].get(ag, {}).get("tokens")
+            print(f"fila dueño tokens primer pedido {ag}: antes {a}, ahora {b}"
+                  + (f" ({b - a:+d})" if a and b else "") + f" ({como})")
+        ahora = vistos["ahora"]
+        assert rechazos["ahora"] == [], rechazos["ahora"]
+        assert ahora.get("agi_explore", {}).get("pedidos", 0) >= 1, ahora.keys()
+        assert ahora["agi_mini_coder"]["ven"] == ["agi_explore"]
+        assert "explore" not in ahora["build"]["ven"]
+        assert "general" not in ahora["build"]["ven"]
+        assert "execute" in ahora["build"]["herramientas"]  # primario con catalogo
+        for ag in ("agi_mini_coder", "agi_explore"):
+            quedan = [h for h in ahora[ag]["herramientas"]
+                      if h not in V.QUEDA_CON_EDIT
+                      and any(fnmatch.fnmatchcase(h, p) for p in V.SIN_CATALOGO)]
+            assert not quedan, (ag, quedan)
+        # c) la variante q4 la reconoce como ya aplicada
+        texto, informe = oq.escribir_config(copias["ahora"], tmp_path / "c" / "q.jsonc",
+                                            oq.PUERTO, "q4", "dueño", variante="q4")
+        fila = informe["variante"]["fila"]
+        print("fila dueño variante q4 sobre la editada: " + fila)
+        assert not informe["variante"]["faltan"]
+        assert len(informe["variante"]["ya"]) == sum(len(c.agentes)
+                                                     for c in V.CAMBIOS)
+    finally:
+        for x in tmp_path.rglob("*.jsonc"):
+            x.unlink(missing_ok=True)
