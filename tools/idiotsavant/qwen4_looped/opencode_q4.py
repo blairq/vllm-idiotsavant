@@ -71,6 +71,18 @@ TOPE_SESION = 900.0
 CAJA = "/tmp/caja"
 RED = "/tmp/red"
 CLAVE_FICTICIA = "sin-clave-local"
+# El campo del pensamiento: el servidor lo manda en el SSE como ``reasoning``
+# (delta.reasoning) y el camino de chat lo lee de un mensaje del asistente como
+# ``reasoning`` o ``reasoning_content`` (chat_utils: ambos en el TypedDict;
+# encoding_qwen4.normalize_messages pasa ``reasoning`` a ``reasoning_content``).
+CAMPO_PENSAMIENTO = "reasoning"
+CAMPOS = ("reasoning", "reasoning_content")
+PAQUETES = ("dueño", "openai-compatible")
+PAQUETE_OPENAI = "@ai-sdk/openai-compatible"
+# Por defecto en la derivada: con @openrouter/ai-sdk-provider opencode 2.4.2 no
+# reenvia el pensamiento en el historial (tanda opencode del 07-12, 88abb4c9da:
+# claves del asistente content/role/tool_calls); con el generico, si (reasoning).
+PAQUETE = "openai-compatible"
 PARSERS = ("qwen4", "qwen3_xml", "qwen3_coder")
 REASONING = ("qwen4", "qwen3")
 MUESTREOS = ("dueño", "dueno", "ficha")
@@ -213,11 +225,24 @@ def secretos(dueno: dict) -> tuple[set[str], set[str]]:
 
 def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
             xdg_datos: str = f"{CAJA}/xdg/data",
-            contexto: int = CONTEXTO) -> tuple[dict, dict]:
+            contexto: int = CONTEXTO, historial: bool = True,
+            campo: str = CAMPO_PENSAMIENTO, paquete: str = PAQUETE,
+            temperatura: float | None = None) -> tuple[dict, dict]:
     """(config derivada, informe). El informe tiene ``mapeo`` (una entrada por
-    proveedor), ``quitados`` y ``agentes``."""
+    proveedor), ``quitados``, ``agentes`` y ``historial``.
+
+    ``historial``: a los modelos con pensamiento se les pone
+    ``interleaved: {"field": campo}`` (opencode reenvia el pensamiento de los turnos
+    previos del asistente en ese campo; sin eso lo descarta y la plantilla del
+    Qwen4, con ``preserve_thinking``, pierde el pensamiento anterior). ``paquete``:
+    ``dueño`` deja el ``npm`` del dueno (``@openrouter/ai-sdk-provider``);
+    ``openai-compatible`` lo cambia por ``@ai-sdk/openai-compatible`` (solo en la
+    derivada). ``temperatura``: pisa solo ``temperature`` en los perfiles con
+    pensamiento (el resto del muestreo queda; los sin pensamiento no se tocan)."""
     url = f"http://127.0.0.1:{puerto}/v1"
-    informe: dict = {"mapeo": [], "quitados": [], "agentes": {}}
+    informe: dict = {"mapeo": [], "quitados": [], "agentes": {},
+                     "historial": {"si": historial, "campo": campo,
+                                   "paquete": paquete}}
     out: dict = {}
     for k, v in dueno.items():
         if k in CLAVES_ARRIBA:
@@ -260,14 +285,20 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
             for k in MUESTREO:
                 extra.pop(k, None)
             extra.update(ficha(pensar))
+        temp_dueno = extra.get("temperature")
+        pisada = temperatura is not None and pensar
+        if pisada:
+            extra["temperature"] = temperatura
         enviado = {k: extra[k] for k in MUESTREO if k in extra}
         informe["mapeo"].append({
             "proveedor": nombre, "dueno": [pensar0, esfuerzo0],
-            "enviado": [pensar, nivel], "motivo": motivo, "muestreo": enviado})
+            "enviado": [pensar, nivel], "motivo": motivo, "muestreo": enviado,
+            "temperatura_dueno": temp_dueno, "temperatura_pisada": pisada})
         maximo = int(extra.get("max_tokens") or 32768)
         proveedores[nombre] = {
             "name": p.get("name", nombre),
-            "npm": p.get("npm", "@ai-sdk/openai-compatible"),
+            "npm": (PAQUETE_OPENAI if paquete == "openai-compatible"
+                    else p.get("npm", PAQUETE_OPENAI)),
             "options": {"baseURL": url, "apiKey": CLAVE_FICTICIA,
                         **{k: opc[k] for k in OPCIONES_QUEDAN if k in opc},
                         "extraBody": extra},
@@ -275,7 +306,9 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
                 "name": servido, "tool_call": True, "reasoning": pensar,
                 "temperature": True,
                 "modalities": {"input": ["text"], "output": ["text"]},
-                "limit": {"context": contexto, "output": maximo}}},
+                "limit": {"context": contexto, "output": maximo},
+                **({"interleaved": {"field": campo}} if historial and pensar
+                   else {})}},
         }
     out["provider"] = proveedores
 
@@ -307,6 +340,9 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
             for k in ("temperature", "top_p"):
                 if k in ag:
                     ag[k] = f[k]
+        if (temperatura is not None and pensando_de.get(prov)
+                and "temperature" in ag):
+            ag["temperature"] = temperatura
         agentes[nombre] = ag
         informe["agentes"][nombre] = ag.get("model") or out.get("model")
     out["agent"] = agentes
@@ -342,6 +378,21 @@ def revisar_secretos(texto: str, dueno: dict) -> list[str]:
     return malos
 
 
+def filas_muestreo(informe: dict) -> list[str]:
+    """Por perfil, el muestreo que queda en la derivada (y la temperatura del dueno
+    si se piso)."""
+    filas = []
+    for m in informe["mapeo"]:
+        mu = dict(m["muestreo"])
+        t = mu.pop("temperature", None)
+        nota = (f" (dueño {m.get('temperatura_dueno')})"
+                if m.get("temperatura_pisada") else " (dueño)")
+        filas.append(f"muestreo     {m['proveedor']} "
+                     f"{'pensando' if m['enviado'][0] else 'sin pensar'}: "
+                     f"temperature {t}{nota}; resto igual al dueño: {mu}")
+    return filas
+
+
 def filas_mapeo(informe: dict) -> list[str]:
     filas = []
     for m in informe["mapeo"]:
@@ -354,9 +405,13 @@ def filas_mapeo(informe: dict) -> list[str]:
 
 def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
                     servido: str, muestreo: str,
-                    xdg_datos: str = f"{CAJA}/xdg/data") -> tuple[str, dict]:
+                    xdg_datos: str = f"{CAJA}/xdg/data", historial: bool = True,
+                    campo: str = CAMPO_PENSAMIENTO, paquete: str = PAQUETE,
+                    temperatura: float | None = None) -> tuple[str, dict]:
     dueno = leer_jsonc(origen)
-    config, informe = derivar(dueno, puerto, servido, muestreo, xdg_datos)
+    config, informe = derivar(dueno, puerto, servido, muestreo, xdg_datos,
+                              historial=historial, campo=campo, paquete=paquete,
+                              temperatura=temperatura)
     texto = texto_config(config, informe, origen, muestreo)
     malos = revisar_secretos(texto, dueno)
     if malos:
@@ -516,6 +571,19 @@ def sondear_red(carpeta: pathlib.Path, destino: str, servido: str,
 
 # ------------------------------------------------------------ sesiones
 
+def id_control(datos: pathlib.Path | None = None,
+               texto: str = J.MARCA) -> int | None:
+    """El id especial de ``texto`` en el tokenizer oficial
+    (``datos/q4-tok-oficial/tokenizer_config.json``); None si no esta."""
+    ruta = (datos or candado_gpu.datos()) / "q4-tok-oficial" / "tokenizer_config.json"
+    try:
+        dec = json.loads(ruta.read_text()).get("added_tokens_decoder") or {}
+    except (OSError, ValueError):
+        return None
+    return next((int(i) for i, t in dec.items() if t.get("content") == texto),
+                None)
+
+
 def modelo_del_agente(config: dict, agente: str) -> str:
     ag = (config.get("agent") or {}).get(agente) or {}
     m = ag.get("model") or config.get("model")
@@ -532,7 +600,7 @@ def correr_sesion(t: T.Tarea, carpeta: pathlib.Path, config_texto: str,
     argv = comando_opencode(agente, modelo, t.prompt, f"q4-{t.id}")
     codigo, seg = correr_en_caja(sesion, destino, puerto, argv, datos, tope)
     juicio = J.juzgar(leer_jsonl(sesion / "events.jsonl"),
-                      leer_jsonl(sesion / "pedidos.jsonl"))
+                      leer_jsonl(sesion / "pedidos.jsonl"), id_control(datos))
     ok_tarea, detalle = T.verificar(t, sesion / "repo", juicio, datos)
     v = {"id": t.id, "idioma": t.idioma, "tipo": t.tipo, "codigo": codigo,
          "cortada_tope_tiempo": codigo is None, "segundos": round(seg, 1),
@@ -552,7 +620,8 @@ def fila_sesion(v: dict) -> str:
     return (f"sesion       {'ok ' if sesion_bien(v) else 'MAL'} {v['id']} "
             f"({v['idioma']}, {v['tipo']}): tarea {'ok' if v['tarea_ok'] else 'MAL'} "
             f"[{v['verificacion'][:90]}]; llamadas {v['llamadas']} "
-            f"(servidor {v['llamadas_servidor']}), rotas "
+            f"(servidor {v['llamadas_servidor']}, subagentes "
+            f"{v.get('llamadas_subagentes', 0)}), rotas "
             f"{J.resumen_rotas(v['rotas'])}, loops {len(v['loops'])}, fugas "
             f"{len(v['fugas'])}, tope "
             f"{'tiempo' if v['cortada_tope_tiempo'] else v['cortadas_tope_tokens']}, "
@@ -560,7 +629,56 @@ def fila_sesion(v: dict) -> str:
             f"codigo {v['codigo']}")
 
 
-def filas_total(vs: list[dict], segundos: float) -> tuple[list[str], bool]:
+def fila_historial(vs: list[dict], campo: str) -> str:
+    """Si opencode reenvia el pensamiento de los turnos previos en ``campo``: ok si
+    todos los mensajes del asistente del historial lo traen; AVISO si algunos (un
+    turno sin pensamiento no tiene que reenviar); MAL si ninguno y hubo
+    pensamiento."""
+    asistente = sum(v.get("historial", {}).get("asistente", 0) for v in vs)
+    con = sum(v.get("historial", {}).get("respuestas_con_pensamiento", 0)
+              for v in vs)
+    campos: dict[str, int] = {}
+    for v in vs:
+        for c, n in v.get("historial", {}).get("campos", {}).items():
+            campos[c] = campos.get(c, 0) + n
+    n = campos.get(campo, 0)
+    if asistente == 0 or con == 0:
+        marca = "AVISO"
+    elif n == asistente:
+        marca = "ok "
+    elif n:
+        marca = "AVISO"
+    else:
+        marca = "MAL"
+    return (f"historial pensamiento {marca} campo {campo}: {n}/{asistente} "
+            f"mensajes del asistente del historial lo traen; todos los campos "
+            f"{campos or 'ninguno'}; respuestas con pensamiento {con}")
+
+
+def fila_aperturas(vs: list[dict]) -> str:
+    a: dict[str, int] = {}
+    for v in vs:
+        for k, n in v.get("aperturas", {}).items():
+            a[k] = a.get(k, 0) + n
+    marca = ("ok " if a and set(a) == {"control"} else
+             "MAL" if a.get("texto") else "AVISO")
+    return (f"aperturas    {marca} respuestas con llamadas que abrieron con el "
+            f"token de control {a.get('control', 0)}, con texto {a.get('texto', 0)}, "
+            f"sin marca {a.get('sin marca', 0)}, sin ids {a.get('sin ids', 0)}")
+
+
+def filas_marcas(vs: list[dict]) -> list[str]:
+    """Una por llamada sin analizar en content: como llego su ``<tool_call>``."""
+    out = []
+    for v in vs:
+        for m in v.get("marcas", []):
+            out.append(f"marca        {v['id']} pedido {m['pedido']}: <tool_call> "
+                       f"{m['marca']} (ids {m['ids']})")
+    return out
+
+
+def filas_total(vs: list[dict], segundos: float, campo: str = CAMPO_PENSAMIENTO
+                ) -> tuple[list[str], bool]:
     n = len(vs)
     bien = sum(sesion_bien(v) for v in vs)
     tareas = sum(v["tarea_ok"] for v in vs)
@@ -574,19 +692,27 @@ def filas_total(vs: list[dict], segundos: float) -> tuple[list[str], bool]:
     en_razon = sum(v["tool_call_en_razonamiento"] for v in vs)
     tp = sum(v["tokens"]["prompt"] for v in vs)
     tc = sum(v["tokens"]["completion"] for v in vs)
+    servidor = sum(v["llamadas_servidor"] for v in vs)
+    subagentes = sum(v.get("llamadas_subagentes", 0) for v in vs)
+    sin = sorted({v["id"] for v in vs for r in v["rotas"]
+                  if r["tipo"] == "sin_analizar"})
     filas = [
         f"sesiones     {'ok ' if bien == n else 'MAL'} {bien}/{n} bien; tareas "
         f"verificadas {tareas}/{n}; falladas "
         f"{[v['id'] for v in vs if not sesion_bien(v)]}",
-        f"llamadas     ok  {llamadas} de herramientas (servidor "
-        f"{sum(v['llamadas_servidor'] for v in vs)}); errores de herramienta con "
-        f"argumentos validos {validos}",
+        f"llamadas     {'ok ' if llamadas == servidor else 'AVISO'} {llamadas} de "
+        f"herramientas (servidor {servidor}, subagentes {subagentes}); errores de "
+        f"herramienta con argumentos validos {validos}",
         f"rotas        {'ok ' if not rotas else 'MAL'} {len(rotas)} llamadas rotas "
-        f"para el cliente: {J.resumen_rotas(rotas)}",
+        f"para el cliente: {J.resumen_rotas(rotas)}"
+        + (f"; sin analizar en {sin}" if sin else ""),
         f"loops        {'ok ' if not loops else 'MAL'} {loops} (llamada igual "
         f">= {J.SEGUIDAS} seguidas, doom_loop o texto repetido)",
-        f"fugas        {'ok ' if not fugas else 'MAL'} {fugas} <think>/<tool_call> "
+        f"fugas        {'ok ' if not fugas else 'MAL'} {fugas} <think>/</think> "
         f"en el contenido; <tool_call> en el razonamiento: {en_razon}",
+        fila_historial(vs, campo),
+        fila_aperturas(vs),
+        *filas_marcas(vs),
         f"tope         {'ok ' if not (tiempo or tok_tope) else 'MAL'} cortadas por "
         f"tiempo {tiempo}, por max_tokens {tok_tope}",
         f"tokens       ok  prompt {tp}, generados {tc}",
@@ -647,7 +773,7 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
             raise SystemExit("faltan los analizadores en este arbol")
 
     texto, informe = escribir_config(a.origen, carpeta / "opencode.jsonc", PUERTO,
-                                     a.servido, a.muestreo)
+                                     a.servido, a.muestreo, **opciones_historial(a))
     config = json.loads(sin_comentarios(texto))
     modelo = modelo_del_agente(config, a.agente)
     panel.anotar(f"config       ok  {carpeta / 'opencode.jsonc'} desde {a.origen}: "
@@ -655,8 +781,9 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
                  f"agentes, muestreo {a.muestreo}; agente {a.agente} -> {modelo}; "
                  f"quitados {len(informe['quitados'])}: "
                  f"{'; '.join(informe['quitados'])[:300]}")
-    for f in filas_mapeo(informe):
+    for f in filas_mapeo(informe) + filas_muestreo(informe):
         panel.anotar(f)
+    panel.anotar(fila_config_historial(informe))
     (carpeta / "informe_config.json").write_text(json.dumps(informe, indent=2,
                                                             ensure_ascii=False))
 
@@ -696,13 +823,14 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
                               a.tope_sesion, datos)
             vs.append(v)
             panel.anotar(fila_sesion(v))
-        filas, bien = filas_total(vs, time.time() - t0)
+        filas, bien = filas_total(vs, time.time() - t0, a.campo_pensamiento)
         for f in filas:
             panel.anotar(f)
         (carpeta / "resumen.json").write_text(json.dumps(
             {"fecha": time.strftime("%F %T"), "nombre": nombre, "agente": a.agente,
              "modelo": modelo, "parser": a.parser,
              "reasoning_parser": a.reasoning_parser, "muestreo": a.muestreo,
+             "historial": informe["historial"], "temperatura": a.temperatura,
              "sesiones": vs}, indent=2, ensure_ascii=False))
         panel.anotar(f"resultados   {carpeta / 'sesiones'}; resumen "
                      f"{carpeta / 'resumen.json'}")
@@ -719,7 +847,21 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
             bajar(proc)
 
 
-def juzgar_carpeta(carpeta: pathlib.Path) -> None:
+def opciones_historial(a) -> dict:
+    return {"historial": a.pensamiento_historial == "si",
+            "campo": a.campo_pensamiento, "paquete": a.paquete,
+            "temperatura": a.temperatura}
+
+
+def fila_config_historial(informe: dict) -> str:
+    h = informe["historial"]
+    con = sum(1 for m in informe["mapeo"] if m["enviado"][0])
+    return (f"config hist  ok  pensamiento en el historial "
+            f"{'si' if h['si'] else 'no'}: interleaved {{field: {h['campo']}}} en "
+            f"{con if h['si'] else 0} modelos con pensamiento; paquete {h['paquete']}")
+
+
+def juzgar_carpeta(carpeta: pathlib.Path, campo: str = CAMPO_PENSAMIENTO) -> None:
     """Vuelve a juzgar las sesiones de ``carpeta`` (la de ``correr``) e imprime las
     filas con ``fila ``; no corre opencode ni verifica las tareas otra vez."""
     vs = []
@@ -729,13 +871,13 @@ def juzgar_carpeta(carpeta: pathlib.Path) -> None:
             continue
         v = json.loads(previo.read_text())
         v.update(J.juzgar(leer_jsonl(s / "events.jsonl"),
-                          leer_jsonl(s / "pedidos.jsonl")))
+                          leer_jsonl(s / "pedidos.jsonl"), id_control()))
         previo.write_text(json.dumps(v, indent=2, ensure_ascii=False))
         vs.append(v)
         print("fila " + fila_sesion(v), flush=True)
     if not vs:
         raise SystemExit(f"sin sesiones en {carpeta / 'sesiones'}")
-    filas, bien = filas_total(vs, sum(v["segundos"] for v in vs))
+    filas, bien = filas_total(vs, sum(v["segundos"] for v in vs), campo)
     for f in filas:
         print("fila " + f, flush=True)
     if not bien:
@@ -768,8 +910,19 @@ def main() -> None:
     for p in (c, m):
         p.add_argument("--servido", default=SERVIDO, help="--served-model-name")
         p.add_argument("--muestreo", choices=MUESTREOS, default="dueño")
+        p.add_argument("--pensamiento-historial", choices=("si", "no"),
+                       default="si", help="interleaved en los modelos con "
+                       "pensamiento: opencode reenvia el pensamiento previo")
+        p.add_argument("--paquete", choices=PAQUETES, default=PAQUETE,
+                       help="npm de los proveedores de la derivada")
+        p.add_argument("--temperatura", type=float,
+                       help="pisa solo temperature en los perfiles con "
+                       "pensamiento (lo demas del muestreo queda)")
     j = sub.add_parser("juzgar", help="vuelve a juzgar una carpeta de sesiones")
     j.add_argument("carpeta", type=pathlib.Path)
+    for p in (c, m, j):
+        p.add_argument("--campo-pensamiento", choices=CAMPOS,
+                       default=CAMPO_PENSAMIENTO)
     import llaves_q4
 
     llaves_q4.agregar(m)
@@ -780,14 +933,15 @@ def main() -> None:
     if a.que == "config":
         destino = datos / "t" / "opencode" / a.nombre / "opencode.jsonc"
         texto, informe = escribir_config(a.origen, destino, a.puerto, a.servido,
-                                         a.muestreo)
+                                         a.muestreo, **opciones_historial(a))
         print(f"fila config       ok  {destino} ({len(texto)} bytes, modo 600); "
               f"quitados: {'; '.join(informe['quitados'])}")
-        for f in filas_mapeo(informe):
+        for f in filas_mapeo(informe) + filas_muestreo(informe):
             print("fila " + f)
+        print("fila " + fila_config_historial(informe))
         return
     if a.que == "juzgar":
-        juzgar_carpeta(a.carpeta)
+        juzgar_carpeta(a.carpeta, a.campo_pensamiento)
         return
     if a.modo not in ("base", "dflash"):
         raise SystemExit("correr: el modo es base o dflash")
@@ -796,7 +950,9 @@ def main() -> None:
                          "herramienta")
     llaves_q4.aplicar_candidata(a, datos)
     nombre = a.nombre or (llaves_q4.configuracion(a) + f"+{a.parser}"
-                          + ("" if a.muestreo == "dueño" else f"+{a.muestreo}"))
+                          + ("" if a.muestreo == "dueño" else f"+{a.muestreo}")
+                          + ("" if a.temperatura is None
+                             else f"+t{a.temperatura}"))
     registro = datos / "t" / "opencode" / nombre / f"avance_{nombre}.log"
     registro.parent.mkdir(parents=True, exist_ok=True)
     if a.fondo:

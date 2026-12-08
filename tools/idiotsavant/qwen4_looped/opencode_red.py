@@ -11,6 +11,13 @@ en un jsonl (el cuerpo del pedido tal cual, el SSE crudo y la respuesta rearmada
 contenido, razonamiento, llamadas de herramientas, finish_reason, uso). No guarda
 cabeceras: la clave (ficticia) no queda escrita.
 
+A cada ``/v1/chat/completions`` le agrega ``return_token_ids: true`` (extension de
+vLLM: cada trozo trae ``token_ids``) si el cliente no lo pidio; guarda los ids en el
+SSE crudo y en la respuesta rearmada (``token_ids`` y ``piezas``: texto e ids de
+cada trozo) y se los devuelve al cliente en ``null``, como sin el pedido: opencode ve
+lo mismo que sin grabador. Sirve para saber si un ``<tool_call>`` fue el token de
+control o texto.
+
 Adentro de la caja corre este mismo archivo, solo con la biblioteca estandar y con
 ``python -I``::
 
@@ -81,6 +88,8 @@ def rearmar(cuerpo: bytes) -> dict:
                 trozos.append(json.loads(dato))
             except ValueError:
                 out["error"] = f"trozo SSE que no es JSON: {dato[:80]}"
+    ids: list[int] = []
+    piezas: list[dict] = []
     for t in trozos:
         if t.get("error"):
             out["error"] = t["error"]
@@ -89,15 +98,74 @@ def rearmar(cuerpo: bytes) -> dict:
         for c in t.get("choices") or []:
             d = c.get("delta") or c.get("message") or {}
             out["content"] += d.get("content") or ""
-            out["reasoning"] += (d.get("reasoning_content") or d.get("reasoning")
-                                 or "")
+            razon = d.get("reasoning_content") or d.get("reasoning") or ""
+            out["reasoning"] += razon
+            if isinstance(c.get("token_ids"), list):
+                ids += c["token_ids"]
+                campo = ("tool_calls" if d.get("tool_calls") else "content"
+                         if d.get("content") else "reasoning" if razon else "-")
+                piezas.append({"campo": campo, "texto": d.get("content") or razon,
+                               "ids": c["token_ids"]})
             _sumar_llamadas(llamadas, [
                 {**x, "index": x.get("index", i)}
                 for i, x in enumerate(d.get("tool_calls") or [])])
             if c.get("finish_reason"):
                 out["finish_reason"] = c["finish_reason"]
     out["tool_calls"] = [llamadas[i] for i in sorted(llamadas)]
+    if piezas:
+        out["token_ids"] = ids
+        out["piezas"] = piezas
     return out
+
+
+IDS = "return_token_ids"
+
+
+def pedir_ids(cuerpo: bytes) -> tuple[bytes, bool]:
+    """El pedido con ``return_token_ids: true`` (si no lo traia): (cuerpo, si se
+    agrego)."""
+    try:
+        d = json.loads(cuerpo)
+    except ValueError:
+        return cuerpo, False
+    if not isinstance(d, dict) or IDS in d:
+        return cuerpo, False
+    d[IDS] = True
+    return json.dumps(d).encode(), True
+
+
+def _sin_ids(d: dict) -> dict:
+    """Los ids que agrego el pedido, vueltos a ``null`` (como manda vLLM sin
+    ``return_token_ids``)."""
+    if d.get("prompt_token_ids") is not None:
+        d["prompt_token_ids"] = None
+    for c in d.get("choices") or []:
+        if isinstance(c, dict) and c.get("token_ids") is not None:
+            c["token_ids"] = None
+    return d
+
+
+def limpiar_linea(linea: bytes) -> bytes:
+    """Una linea del SSE sin los ids (las que no son ``data: {...}``, igual)."""
+    if not linea.startswith(b"data:"):
+        return linea
+    dato = linea[5:].strip()
+    if not dato.startswith(b"{"):
+        return linea
+    try:
+        d = json.loads(dato)
+    except ValueError:
+        return linea
+    fin = linea[len(linea.rstrip(b"\r\n")):]
+    return b"data: " + json.dumps(_sin_ids(d)).encode() + fin
+
+
+def limpiar_json(cuerpo: bytes) -> bytes:
+    try:
+        d = json.loads(cuerpo)
+    except ValueError:
+        return cuerpo
+    return json.dumps(_sin_ids(d)).encode() if isinstance(d, dict) else cuerpo
 
 
 # ------------------------------------------------------------ el proxy (afuera)
@@ -126,8 +194,12 @@ class _Manejador(BaseHTTPRequestHandler):
         cab = {k: v for k, v in self.headers.items() if k.lower() not in SIN_PASAR}
         crudo = bytearray()
         estado = 0
+        enviado, agregado = cuerpo, False
+        if (g.con_ids and self.command == "POST"
+                and self.path.rstrip("/").endswith("/chat/completions")):
+            enviado, agregado = pedir_ids(cuerpo)
         try:
-            con.request(self.command, self.path, body=cuerpo or None, headers=cab)
+            con.request(self.command, self.path, body=enviado or None, headers=cab)
             r = con.getresponse()
             estado = r.status
             self.send_response(r.status)
@@ -136,13 +208,27 @@ class _Manejador(BaseHTTPRequestHandler):
                     self.send_header(k, v)
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
+            sse = "event-stream" in (r.getheader("Content-Type") or "")
+            resto = b""
+
+            def mandar(b: bytes) -> None:
+                if b:
+                    self.wfile.write(f"{len(b):x}\r\n".encode() + b + b"\r\n")
+                    self.wfile.flush()
+
             while True:
                 trozo = r.read1(65536)
                 if not trozo:
                     break
                 crudo += trozo
-                self.wfile.write(f"{len(trozo):x}\r\n".encode() + trozo + b"\r\n")
-                self.wfile.flush()
+                if not agregado:
+                    mandar(trozo)
+                elif sse:
+                    resto += trozo
+                    *lineas, resto = resto.split(b"\n")
+                    mandar(b"".join(limpiar_linea(x + b"\n") for x in lineas))
+            if agregado:
+                mandar(limpiar_linea(resto) if sse else limpiar_json(bytes(crudo)))
             self.wfile.write(b"0\r\n\r\n")
         except (OSError, http.client.HTTPException) as e:
             if not estado:
@@ -151,7 +237,7 @@ class _Manejador(BaseHTTPRequestHandler):
         finally:
             con.close()
             g.anotar(self.command, self.path, cuerpo, estado, bytes(crudo),
-                     time.time() - t0)
+                     time.time() - t0, agregado)
 
 
 class _ServidorUnix(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -163,8 +249,9 @@ class Grabador:
     """Proxy HTTP en ``socket_ruta`` hacia ``destino``; cada pedido va a ``jsonl``."""
 
     def __init__(self, socket_ruta: str, destino: str, jsonl: str,
-                 tope: float = TOPE_PEDIDO) -> None:
+                 tope: float = TOPE_PEDIDO, con_ids: bool = True) -> None:
         self.destino = destino.rstrip("/")
+        self.con_ids = con_ids
         self.jsonl = jsonl
         self.tope = tope
         self.n = 0
@@ -184,13 +271,14 @@ class Grabador:
         self._srv.server_close()
 
     def anotar(self, metodo: str, ruta: str, cuerpo: bytes, estado: int,
-               crudo: bytes, segundos: float) -> None:
+               crudo: bytes, segundos: float, ids: bool = False) -> None:
         try:
             pedido = json.loads(cuerpo) if cuerpo else None
         except ValueError:
             pedido = {"_crudo": cuerpo.decode("utf-8", errors="replace")}
         fila = {"metodo": metodo, "ruta": ruta, "estado": estado,
-                "segundos": round(segundos, 3), "pedido": pedido}
+                "segundos": round(segundos, 3), "pedido": pedido,
+                "agregado": {IDS: True} if ids else {}}
         if ruta.endswith("/chat/completions"):
             fila["respuesta"] = rearmar(crudo)
             fila["sse"] = crudo.decode("utf-8", errors="replace")
