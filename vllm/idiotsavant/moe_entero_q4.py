@@ -156,6 +156,15 @@ def cota_int32(w: torch.Tensor, s: torch.Tensor, trozo: int = 16) -> dict:
     return {"max": mayor, "riesgo": riesgo, "columnas": e_tot * n, "smax": smax}
 
 
+def entrada_reempaquetada(blk: nn.Module) -> torch.dtype | None:
+    """El tipo de entrada con que se reempaquetaron los expertos de ``blk``: el del
+    metodo de cuantizacion, que ``a8_q4.preparar_moe`` pone en int8 y usa el repack.
+    No el de ``MarlinExperts`` (``marlin["input_dtype"]``): ese sale de
+    ``get_marlin_input_dtype()`` sin prefijo y en el modelo real queda en None."""
+    re_ = getattr(getattr(blk, "experts", None), "routed_experts", None)
+    return getattr(getattr(re_, "quant_method", None), "input_dtype", None)
+
+
 def al_cargar(modelo: nn.Module) -> dict:
     """Desde process_weights_after_loading del Qwen4, despues de A8: prepara y valida
     cada capa MoE A8 del tronco, carga los dos kernels de SK-94 y activa el camino.
@@ -187,7 +196,7 @@ def al_cargar(modelo: nn.Module) -> dict:
         if blk._q4 is None:
             blk._q4 = moe_q4._Preparado(blk)
         m = blk._q4.marlin
-        motivo = motivo_no(m)
+        motivo = motivo_no({**m, "input_dtype": entrada_reempaquetada(blk)})
         if motivo is not None:
             fallas.append(f"{nombre}: {motivo}")
             continue

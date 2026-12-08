@@ -341,7 +341,9 @@ def _marlin(**cambios):
         w1_scale=torch.ones((E, 16, 512), dtype=torch.int16).view(torch.bfloat16),
         w2_scale=torch.ones((E, 2, 2048), dtype=torch.int16),
         quant_type=scalar_types.uint4b8,
-        input_dtype=torch.int8,
+        # Como en el modelo real: MarlinExperts toma get_marlin_input_dtype() sin
+        # prefijo (None con A8); la entrada int8 esta en el metodo (ver _modelo).
+        input_dtype=None,
         workspace=None,
         is_k_full=True,
     )
@@ -352,7 +354,10 @@ def _marlin(**cambios):
     return d
 
 
-def _modelo(*marlins):
+def _modelo(*marlins, entradas=None):
+    """Capas MoE A8 con su dict ``marlin`` y, en ``experts.routed_experts
+    .quant_method.input_dtype``, la entrada del reempaquetado (int8 salvo que
+    ``entradas`` diga otra cosa, una por capa)."""
     md = nn.Module()
     md.layers = nn.ModuleList()
     for i, m in enumerate(marlins):
@@ -361,6 +366,10 @@ def _modelo(*marlins):
         capa.mlp.q4_a8 = True
         capa.mlp._q4_capa = f"layers.{i}.mlp"
         capa.mlp._q4 = types.SimpleNamespace(marlin=m)
+        qm = types.SimpleNamespace(
+            input_dtype=torch.int8 if entradas is None else entradas[i])
+        capa.mlp.experts = types.SimpleNamespace(
+            routed_experts=types.SimpleNamespace(quant_method=qm))
         md.layers.append(capa)
     otra = nn.Module()  # un MoE que no es A8 (el del MTP): no se mira
     otra.q4_a8 = False
@@ -395,7 +404,6 @@ def test_al_cargar_valida_carga_los_kernels_y_activa(cableado):
     (dict(w2_scale=torch.ones((E, 2, 2048))), "w2_scale .*se espera 16 bits"),
     (dict(bias2=torch.zeros(3)), "tiene bias2"),
     (dict(g_idx1=torch.zeros(3)), "tiene g_idx1"),
-    (dict(input_dtype=None), "entrada None, no int8"),
     (dict(quant_type=scalar_types.uint4), "pesos .*no uint4b8"),
 ])
 def test_capa_que_no_sirve_es_error_con_su_nombre(cableado, cambios, motivo):
@@ -404,6 +412,32 @@ def test_capa_que_no_sirve_es_error_con_su_nombre(cableado, cambios, motivo):
     with pytest.raises(ValueError, match=f"layers.1.mlp: {motivo}"):
         moe_entero_q4.al_cargar(_modelo(_marlin(), _marlin(**cambios)))
     assert cableado == [] and not moe_entero_q4.activo()
+
+
+def test_la_entrada_es_la_del_reempaquetado_no_la_de_marlinexperts(cableado,
+                                                                    monkeypatch):
+    """La corrida del 08-12 con --moe-entero murio al arrancar: «40 capas MoE que
+    SK-94 no puede servir … entrada None, no int8». MarlinExperts toma input_dtype de
+    get_marlin_input_dtype() sin prefijo (marlin_moe.py), que con A8 da None
+    (a8_q4.tipo_entrada), y moe_q4._Preparado lo copia a marlin['input_dtype']; la
+    entrada int8 del reempaquetado la pone a8_q4.preparar_moe en el metodo de
+    cuantizacion. al_cargar tiene que mirar esa: con la de MarlinExperts nunca pasa."""
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        get_marlin_input_dtype,
+    )
+
+    monkeypatch.setattr(a8_q4.envs, "VLLM_Q4_A8", True, raising=False)
+    monkeypatch.setattr(a8_q4, "_estado", lambda: object())
+    assert get_marlin_input_dtype() is None
+    md = _modelo(_marlin(input_dtype=get_marlin_input_dtype()), entradas=(None,))
+    with pytest.raises(ValueError, match="layers.0.mlp: entrada None, no int8"):
+        moe_entero_q4.al_cargar(md)
+    qm = md.layers[0].mlp.experts.routed_experts.quant_method
+    qm.is_marlin = True
+    a8_q4.preparar_moe(md.layers[0].mlp, "model.layers.0.mlp")
+    assert qm.input_dtype == torch.int8
+    assert moe_entero_q4.al_cargar(md)["capas"] == 1
+    assert cableado == ["gu", "down", "gu8"] and moe_entero_q4.activo()
 
 
 def test_sin_a8_o_sin_capas_rechaza(cableado, monkeypatch):
