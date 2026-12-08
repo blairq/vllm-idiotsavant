@@ -443,9 +443,10 @@ def estado_tronco(capas: dict, kv_cache_config, block_tables, seq_lens: torch.Te
     if not _estado.get("estado_visto"):
         _estado["estado_visto"] = True
         plan = _estado["plan"]
-        log.info("[Q4 DIAG HUELLAS ESTADO] dispositivo cuda:%d paso %d: %d capas de "
+        # el dispositivo de los datos ("cuda:N" en la placa), sin llamar a CUDA
+        log.info("[Q4 DIAG HUELLAS ESTADO] dispositivo %s paso %d: %d capas de "
                  "atencion y %d de estado (mamba), ventana %d-%d",
-                 torch.cuda.current_device(), paso_actual,
+                 largo.device, paso_actual,
                  sum(not m for _, m, *_ in plan), sum(m for _, m, *_ in plan), *v)
     for r, n in enumerate(largo.tolist()):
         for gid, mamba, entera, nombre, ts, kbs, nesp in _estado["plan"]:
