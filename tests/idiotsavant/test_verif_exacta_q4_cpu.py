@@ -140,6 +140,26 @@ class ServidorB:
             "top_logprobs": tops, "token_logprobs": reales}}]}
 
 
+def test_vara_one_row_against_one_row_by_another_path(modelo, tmp_path):
+    """--vara D: the same one-row references with the last D history tokens decoded
+    one by one; on the exact model the two references agree row by row (the offset
+    ``desp`` lines each row up with its own position)."""
+    carpeta = tmp_path / "volcado"
+    rng = np.random.default_rng(2)
+    ventanas = [list(map(int, rng.integers(320, size=n))) for n in (24, 31)]
+    panel = Panel()
+    capt = V.generar_con_volcado(ServidorA(modelo, carpeta, LISTA), panel, ventanas,
+                                 carpeta, V.MINIMO_GENERADOS, 60)
+    res = V.referencias(ServidorB(modelo), panel, capt, 60, vara=5)
+    todo = V.juntar(res)
+    assert float(todo["kl_vara"].max()) < 1e-6 and todo["top1_vara"].all()
+    assert any(f.startswith("vara ventana 2 ") for f in panel.filas), panel.filas
+    assert any(f.startswith("vara por fila 7:") for f in V.analizar(todo))
+    assert all(" ok " in f for f in panel.filas if f.startswith(("eco", "decode")))
+    p = V.pedidos_vara([{"ids": list(range(10)), "P": 3, "filas": [0]}], 5)[0]
+    assert (p["P"], p["desp"]) == (1, 2)
+
+
 def _correr(modelo, tmp_path, padre, arbol, romper=False):
     carpeta = tmp_path / "volcado"
     rng = np.random.default_rng(1)

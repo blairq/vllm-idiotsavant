@@ -86,7 +86,8 @@ def leer_volcado(rutas: list[pathlib.Path]) -> list[dict]:
 
 def repartir(tandas: list[list[dict]]) -> list[list[dict]]:
     """Los pasos por pedido. ``tandas`` [w] son los pasos que aparecieron mientras
-    corria la ventana w; con el planificador asincrono el ultimo paso de una ventana puede
+    corria la ventana w; con el planificador asincrono el ultimo paso de una ventana
+    puede
     escribirse despues de que su respuesta volvio y caer en la tanda siguiente (la
     ventana 3 del 08-12: «la raiz (pos 1393) no es el ultimo aceptado», 1393 > 1296 +
     96). El pedido de la ventana w es el mas frecuente de su tanda; cada paso va a la
@@ -200,10 +201,30 @@ def referencia_de(pedidos: list[dict], respuestas: list[dict], n_filas: int,
         if gen != p["ids"][p["P"]:]:
             continue
         bien += 1
+        d = p.get("desp", 0)
         for j, fila in enumerate(p["filas"]):
-            ref_ids[fila] = arr["top_ids"][j + 1]
-            ref_lp[fila] = arr["top_lp"][j + 1]
+            ref_ids[fila] = arr["top_ids"][j + 1 + d]
+            ref_lp[fila] = arr["top_lp"][j + 1 + d]
     return ref_ids, ref_lp, bien
+
+
+def pedidos_vara(pedidos: list[dict], d: int) -> list[dict]:
+    """Los mismos pedidos con la historia de los ultimos ``d`` tokens antes de la raiz
+    por decode de una fila en vez de por prefill (``desp`` = cuantos se corrieron): la
+    vara de una fila contra una fila por otro camino."""
+    out = []
+    for p in pedidos:
+        P2 = max(1, p["P"] - d)
+        out.append({**p, "P": P2, "desp": p["P"] - P2})
+    return out
+
+
+def comparar(ref_ids, ref_lp, ids2, lp2) -> tuple[np.ndarray, np.ndarray]:
+    """KL(ref || otra referencia de top-k) por fila y top-1 igual."""
+    otro = {"top_ids": ids2, "top_lp": lp2, "lp_real": lp2[:, 0].copy(),
+            "piso": lp2[:, -1].copy()}
+    kl, _ = kl_servido_q4.kl_recortada(ref_ids, ref_lp, otro, ids2[:, 0])
+    return kl, ref_ids[:, 0] == ids2[:, 0]
 
 
 def puntuar(filas: list[dict], ref_ids: np.ndarray, ref_lp: np.ndarray) -> dict:
@@ -319,34 +340,60 @@ def analizar(todo: dict) -> list[str]:
                           if s.any() else "-")
         filas.append(f"ventana {w + 1} por cuarto (KL media/top-1, todas las filas): "
                      + " | ".join(partes))
+    if "kl_vara" in todo:
+        kv, tv = todo["kl_vara"], todo["top1_vara"]
+        filas.append(f"vara resumen (una fila contra una fila): {_resumen(kv, tv)}")
+        for j in range(int(todo["fila"].max()) + 1):
+            s = todo["fila"] == j
+            filas.append(f"vara por fila {j}: {_resumen(kv[s], tv[s])}")
     return filas
 
 
 def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
-                guardar=None) -> list[dict]:
+                guardar=None, vara: int = 0) -> list[dict]:
     """Arranque B: los pedidos de una fila por camino; el puntaje por ventana.
-    ``guardar(resultados)`` se llama tras cada ventana (lo hecho queda en disco)."""
+    ``guardar(resultados)`` se llama tras cada ventana (lo hecho queda en disco).
+    ``vara`` > 0: ademas, los mismos pedidos con los ultimos ``vara`` tokens de la
+    historia por decode (``pedidos_vara``) y la KL entre las dos referencias de una
+    fila (``kl_vara``, ``top1_vara``): cuanto difiere una fila de si misma por otro
+    camino, la vara contra la que se lee la de la verificacion."""
     antes = pasos_por_tamano(s.texto_metricas())
     resultados, n_pedidos, forzados = [], 0, 0
-    for w, cap in enumerate(capturas):
-        filas = armar_filas(cap["pasos"], cap["secuencia"])
-        pedidos = pedidos_referencia(filas, cap["secuencia"])
+
+    def correr(pedidos, w, que):
         resp = []
         for j, p in enumerate(pedidos):
-            panel.prueba = f"referencia ventana {w + 1}: pedido {j + 1}/{len(pedidos)}"
+            panel.prueba = f"{que} ventana {w + 1}: pedido {j + 1}/{len(pedidos)}"
             r = s._post("/v1/completions", pedido_decode(p["ids"], p["P"], K),
                         limite_s)
             resp.append(r["choices"][0])
-        ref_ids, ref_lp, bien = referencia_de(pedidos, resp, len(filas))
-        n_pedidos += len(pedidos)
-        forzados += sum(len(p["ids"]) - p["P"] for p in pedidos)
-        panel.anotar(f"eco referencia ventana {w + 1} "
-                     f"{'ok ' if bien == len(pedidos) else 'MAL'} {bien}/{len(pedidos)}"
-                     f" pedidos con generados = forzados, {len(filas)} filas")
-        if bien != len(pedidos):
-            raise SystemExit(f"referencia de la ventana {w + 1}: eco distinto")
+        return resp
+
+    for w, cap in enumerate(capturas):
+        filas = armar_filas(cap["pasos"], cap["secuencia"])
+        pedidos = pedidos_referencia(filas, cap["secuencia"])
+        tandas = [("referencia", pedidos)]
+        if vara:
+            tandas.append(("vara", pedidos_vara(pedidos, vara)))
+        refs = []
+        for que, ps in tandas:
+            ref_ids, ref_lp, bien = referencia_de(ps, correr(ps, w, que), len(filas))
+            n_pedidos += len(ps)
+            forzados += sum(len(p["ids"]) - p["P"] for p in ps)
+            panel.anotar(f"eco {que} ventana {w + 1} "
+                         f"{'ok ' if bien == len(ps) else 'MAL'} {bien}/{len(ps)}"
+                         f" pedidos con generados = forzados, {len(filas)} filas")
+            if bien != len(ps):
+                raise SystemExit(f"{que} de la ventana {w + 1}: eco distinto")
+            refs.append((ref_ids, ref_lp))
+        (ref_ids, ref_lp), *otra = refs
         m = puntuar(filas, ref_ids, ref_lp)
         panel.anotar(fila_panel(f"verif ventana {w + 1}", m)[1])
+        if otra:
+            m["kl_vara"], m["top1_vara"] = comparar(ref_ids, ref_lp, *otra[0])
+            panel.anotar(f"vara ventana {w + 1} (una fila con {vara} tokens de historia"
+                         f" por decode, contra la referencia): "
+                         f"{_resumen(m['kl_vara'], m['top1_vara'])}")
         resultados.append(m)
         if guardar is not None:
             guardar(resultados)
@@ -366,6 +413,10 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--url", default="http://localhost:8010")
     ap.add_argument("--carga", type=float, default=420, help="tope para levantar (s)")
     ap.add_argument("--tokens", type=int, default=TOKENS)
+    ap.add_argument("--vara", type=int, default=0, metavar="D",
+                    help="ademas, cada referencia con los ultimos D tokens de la "
+                    "historia por decode de una fila: la KL entre las dos es la vara "
+                    "de redondeo de una fila contra una fila (duplica los pedidos)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
     ap.add_argument("--es", action="store_true",
                     help="ventanas en castellano (sin esto, en ingles: DECISIONES 42)")
@@ -384,7 +435,7 @@ def main() -> None:
     datos = candado_gpu.datos()
     llaves_q4.aplicar_candidata(a, datos)
     llaves_q4.validar(a, False, datos)
-    config = llaves_q4.configuracion(a)
+    config = llaves_q4.configuracion(a) + (f"+vara{a.vara}" if a.vara else "")
     trabajo = datos / "t" / "verif"
     trabajo.mkdir(parents=True, exist_ok=True)
     avance = trabajo / f"avance_{config}.log"
@@ -449,7 +500,7 @@ def main() -> None:
         panel.etapa("referencia de una fila", 1200)
         salida = trabajo / f"verif_{config}.npz"
         res = referencias(s, panel, capturas, 300,
-                          lambda r: np.savez(salida, **juntar(r)))
+                          lambda r: np.savez(salida, **juntar(r)), a.vara)
         todo = juntar(res)
         ok, fila = fila_panel("verif resumen", todo)
         panel.anotar(fila)
