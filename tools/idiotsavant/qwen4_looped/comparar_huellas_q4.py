@@ -50,7 +50,13 @@ def _por_paso(d: dict, punto: str, reloj: int) -> list[list[int]]:
 def todo_el_paso(a: dict, b: dict, desde: int, hasta: int, puntos) -> list[str]:
     """Una linea por paso del motor en [desde, hasta]: cada punto con anotaciones en
     ese paso, sus palabras y si las huellas (s1, s2, palabras) coinciden entre los
-    dos arranques (``=``) o no (``DISTINTO``)."""
+    dos arranques (``=``) o no (``DISTINTO``). De un tensor de una sola palabra s1 es
+    su valor: va como ``v=`` (p. ej. filas muestreadas y rechazadas, longitud).
+    ``puntos`` None: los de los dos volcados, en el orden de ``huellas_q4.orden``."""
+    if puntos is None:
+        from vllm.idiotsavant import huellas_q4
+
+        puntos = huellas_q4.ordenados(a, b)
     salida = []
     for r in range(desde, hasta + 1):
         partes = []
@@ -62,6 +68,10 @@ def todo_el_paso(a: dict, b: dict, desde: int, hasta: int, puntos) -> list[str]:
             pal = "/".join(str(x[2]) for x in fa) or "-"
             if [x[2] for x in fa] != [x[2] for x in fb]:
                 pal += " vs " + ("/".join(str(x[2]) for x in fb) or "-")
+            if all(x[2] == 1 for x in fa + fb):
+                va = "/".join(str(x[0]) for x in fa)
+                vb = "/".join(str(x[0]) for x in fb)
+                pal += f" v={va}" + ("" if va == vb else f" vs {vb}")
             partes.append(f"{p} {pal} {'=' if igual else 'DISTINTO'}")
         salida.append(f"paso {r}: " + ("; ".join(partes) or "sin anotaciones"))
     return salida
@@ -111,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.todo_el_paso:
             desde, _, hasta = a.todo_el_paso.partition("-")
             for ln in todo_el_paso(da, db, int(desde), int(hasta or desde),
-                                   huellas_q4.PUNTOS):
+                                   None):
                 print(f"fila huellas r{r} {ln}")
     if faltan:
         raise SystemExit(f"faltan rangos {faltan}")

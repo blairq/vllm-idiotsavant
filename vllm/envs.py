@@ -184,6 +184,7 @@ if TYPE_CHECKING:
     VLLM_Q4_LM_HEAD_SK56B: bool = False
     VLLM_Q4_DIAG_ESPERA_CICLOS: int = 0
     VLLM_Q4_DIAG_HUELLAS: bool = False
+    VLLM_Q4_DIAG_HUELLAS_CAPAS: bool = False
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
     VLLM_Q4_MOE_GENERICO: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
@@ -1571,6 +1572,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # $Q4_DIAG_HUELLAS_DIR/rango<R>.pt (la carpeta va fuera de VLLM_*: cambia con cada
     # corrida y no entra en la clave de torch.compile); no cambia ningun numero.
     "VLLM_Q4_DIAG_HUELLAS": lambda: os.getenv("VLLM_Q4_DIAG_HUELLAS", "0") == "1",
+    # Qwen4 (qwen4_exp), diagnostico (con VLLM_Q4_DIAG_HUELLAS=1): ademas, huellas por
+    # capa del tronco (ple, qsa_ids, att, moe; volcado_capas_q4.py, op vllm::q4_huella);
+    # cambia la traza, por eso es VLLM_*. El estado del KV y de la GDN en los pasos de
+    # Q4_DIAG_HUELLAS_VENTANA=A-B (fuera de VLLM_*: no toca el grafo).
+    "VLLM_Q4_DIAG_HUELLAS_CAPAS": lambda: (
+        os.getenv("VLLM_Q4_DIAG_HUELLAS_CAPAS", "0") == "1"
+    ),
     # Qwen4 (qwen4_exp), diagnostico: la seleccion de bloques del indexador QSA con
     # sort estable de torch (empates por indice menor, salida en orden creciente) en
     # lugar de persistent_topk, que junta con atomicAdd. Apagado: persistent_topk.

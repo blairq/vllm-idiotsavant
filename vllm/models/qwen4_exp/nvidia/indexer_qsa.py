@@ -365,6 +365,8 @@ class QSAIndexer(nn.Module):
         )
         if _volcado.ACTIVO:  # [Q4 volcado] corre dentro del op opaco de QSA
             _volcado.registrar(self.layer_id, "qsa_ids", elegidos)
+        if _volcado.HUELLAS:  # [diag huellas por capa]
+            _volcado.huella(self.layer_id, "qsa_ids", elegidos)
         return elegidos
 
 

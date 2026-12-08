@@ -223,6 +223,15 @@ LLAVES = (
           "llave_rapidas_q4.revisar_diag_huellas", ("log", "panel"),
           entorno=(("Q4_DIAG_HUELLAS_DIR", "{adjuntos}/{sello}_huellas"),),
           modos=("dflash",)),
+    Llave("--diag-huellas-capas", "VLLM_Q4_DIAG_HUELLAS_CAPAS", "diag_huellas_capas",
+          "servir con VLLM_Q4_DIAG_HUELLAS_CAPAS=1 y Q4_DIAG_HUELLAS_VENTANA=600-700 "
+          "(diagnostico, prende --diag-huellas: ademas huellas por capa del tronco, "
+          "ple, qsa_ids, att y moe, en todos los pasos, y del estado que deja cada "
+          "paso de la ventana: KV de cada capa hasta la longitud valida, relleno del "
+          "ultimo bloque y estado GDN/conv/PLE; cambia la traza del Qwen4)",
+          "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
+          pide=("diag_huellas",),
+          entorno=(("Q4_DIAG_HUELLAS_VENTANA", "600-700"),), modos=("dflash",)),
     # Diagnostico del determinismo (fila 17 del TODO); no son de la candidata.
     Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",
           "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (diagnostico: la seleccion del "

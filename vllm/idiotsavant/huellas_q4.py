@@ -64,6 +64,15 @@ PUNTOS = (
        "borrador.propuestos")
 )
 
+# Puntos por capa del tronco (VLLM_Q4_DIAG_HUELLAS_CAPAS=1): los declara
+# ``volcado_capas_q4.preparar`` al construir cada capa, para que sus anillos se creen
+# antes de cualquier captura. Van antes que ``PUNTOS`` en el paso (el tronco corre
+# antes que su lm_head).
+ETAPAS_CAPA = ("ple", "qsa_ids", "att", "moe")
+_declarados: list[str] = []
+# Puntos de estado (``estado_tronco``): fuera de todo grafo, al final del paso.
+ESTADO = ("estado.", "relleno.")
+
 _anillos: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
 _relojes: dict[int, torch.Tensor] = {}
 _estado: dict = {"pasos": 0, "copia": None, "visto": False, "stream": None}
@@ -72,6 +81,51 @@ _quien = ["tronco"]
 
 
 CARPETA = "Q4_DIAG_HUELLAS_DIR"
+VENTANA = "Q4_DIAG_HUELLAS_VENTANA"
+
+
+def punto_capa(capa: int, etapa: str) -> str:
+    if etapa not in ETAPAS_CAPA:
+        raise KeyError(f"etapa de huella desconocida: {etapa}")
+    return f"tronco.capa{capa:02d}.{etapa}"
+
+
+def declarar(punto: str) -> None:
+    """Un punto por capa que se anotara dentro del tronco compilado (su anillo se
+    crea con los de ``PUNTOS``, fuera de una captura)."""
+    if not punto.startswith("tronco.capa"):
+        raise KeyError(f"solo se declaran puntos por capa: {punto}")
+    if punto not in _declarados:
+        _declarados.append(punto)
+
+
+def orden(p: str) -> tuple:
+    """Orden de un punto dentro de un paso: capas (por capa y etapa), los de
+    ``PUNTOS``, y el estado al final (por nombre)."""
+    m = p.startswith("tronco.capa") and p.split(".")
+    if m:
+        return (0, int(m[1][4:]), ETAPAS_CAPA.index(m[2]), "")
+    if p in PUNTOS:
+        return (1, PUNTOS.index(p), 0, "")
+    if p.startswith(ESTADO):
+        return (2, 0, 0, p)
+    raise KeyError(f"punto de huella desconocido: {p}")
+
+
+def ordenados(*volcados: dict) -> list[str]:
+    return sorted(set().union(*volcados), key=orden)
+
+
+def ventana() -> tuple[int, int] | None:
+    """Los pasos ``A-B`` (inclusive) de ``Q4_DIAG_HUELLAS_VENTANA`` en los que se
+    anota el estado (``estado_tronco``); sin la variable, ninguno."""
+    v = os.environ.get(VENTANA, "").strip()
+    if not v:
+        return None
+    a, sep, b = v.partition("-")
+    if not sep or not a.isdigit() or not b.isdigit() or int(a) > int(b):
+        raise ValueError(f"{VENTANA}={v!r}: se espera A-B con A <= B")
+    return int(a), int(b)
 
 
 def carpeta() -> str:
@@ -121,24 +175,30 @@ def huella(t: torch.Tensor) -> torch.Tensor:
 def _preparar(d: torch.device) -> None:
     if d.index not in _relojes:
         _relojes[d.index] = torch.zeros(1, dtype=torch.int64, device=d)
-    for p in PUNTOS:
-        if (d.index, p) not in _anillos:
-            _anillos[(d.index, p)] = (
-                torch.zeros((PASOS, 4), dtype=torch.int64, device=d),
-                torch.zeros(1, dtype=torch.int64, device=d),
-            )
+    for p in PUNTOS + tuple(_declarados):
+        _crear(d, p)
+
+
+def _crear(d: torch.device, p: str) -> None:
+    if (d.index, p) not in _anillos:
+        _anillos[(d.index, p)] = (
+            torch.zeros((PASOS, 4), dtype=torch.int64, device=d),
+            torch.zeros(1, dtype=torch.int64, device=d),
+        )
 
 
 def anotar(punto: str, t: torch.Tensor) -> None:
     """Escribe la huella de ``t`` en el anillo de ``punto`` (sin pasar por el host)."""
     if not carpeta():
         return
-    if punto not in PUNTOS:
+    if punto not in PUNTOS and punto not in _declarados and not punto.startswith(
+            ESTADO):
         raise KeyError(f"punto de huella desconocido: {punto}")
     if (t.device.index, punto) not in _anillos:
         if t.is_cuda and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(f"huellas: {punto} sin anillo dentro de una captura")
         _preparar(t.device)
+        _crear(t.device, punto)
     anillo, contador = _anillos[(t.device.index, punto)]
     fila = torch.cat([huella(t), _relojes[t.device.index]])
     anillo.index_copy_(0, torch.remainder(contador, PASOS), fila.view(1, 4))
@@ -219,13 +279,12 @@ def leer(ruta: pathlib.Path) -> dict:
 def comparar(a: dict, b: dict) -> tuple[tuple[int, str] | None, str]:
     """((reloj, punto), texto) de la primera diferencia entre dos volcados del mismo
     rango: el menor reloj (paso del motor) con una fila distinta y, en ese paso, el
-    primer punto en el orden de ``PUNTOS``. (None, texto) si en lo comun son
-    iguales. Las filas se aparean por su numero de anotacion en cada punto."""
-    primero: tuple[int, int, str] | None = None
+    primer punto segun ``orden``. (None, texto) si en lo comun son iguales. Las
+    filas se aparean por su numero de anotacion en cada punto."""
+    primero: tuple[int, tuple, str] | None = None
     iguales = {}
-    for k, p in enumerate(PUNTOS):
-        if p not in a and p not in b:
-            continue
+    for p in ordenados(a, b):
+        k = orden(p)
         if (p in a) != (p in b):
             cand = (0, k, p, ": el punto esta en un solo volcado")
         else:
@@ -259,6 +318,9 @@ def anunciar() -> None:
     _estado["visto"] = True
     log.info("[Q4 DIAG HUELLAS] dispositivo cuda:%d: huellas por paso en %s",
              torch.cuda.current_device(), carpeta())
+    if _declarados:
+        log.info("[Q4 DIAG HUELLAS CAPAS] dispositivo cuda:%d: %d puntos por capa",
+                 torch.cuda.current_device(), len(_declarados))
 
 
 # ------------------------------------------------------------------ ganchos
@@ -305,3 +367,99 @@ def cabeza_borrador(entrada: torch.Tensor, ids: torch.Tensor,
     anotar("borrador.cabeza_in", entrada)
     anotar("borrador.candidatos", ids)
     anotar("borrador.candidatos_val", valores)
+
+
+# ------------------------------------------------------------------ estado del tronco
+# Al final de ``propose`` (fuera de todo grafo), lo que el paso deja para el siguiente
+# y que ningun punto de arriba ve: el KV de cada capa de atencion de las peticiones
+# del lote (por tabla de bloques, hasta la longitud valida) y, aparte, el relleno del
+# ultimo bloque (posiciones >= longitud valida: filas rechazadas y lo que haya de
+# antes); el estado de cada capa con MambaSpec (GDN, conv, PLE) en las ranuras de la
+# peticion. Forma de cada cache: (bloques, cabezas, tokens, bytes) logica
+# (``compute_layer_kv_cache_shape_bytes``); la primera llamada la comprueba y, si no
+# es esa, error (no se anota a ciegas). ``estado.seq_len`` (longitud valida) va en
+# todos los pasos y lo demas en la ventana (``Q4_DIAG_HUELLAS_VENTANA``; sin ella,
+# nada): sincroniza con el host para saber cuantos bloques mirar.
+
+
+def _tensores(x) -> list[torch.Tensor]:
+    if isinstance(x, torch.Tensor):
+        return [x]
+    if isinstance(x, list | tuple):
+        return [t for y in x for t in _tensores(y)]
+    raise TypeError(f"huellas: cache de tipo {type(x).__name__}")
+
+
+def _plan(capas: dict, kv_cache_config, block_tables) -> list[tuple]:
+    """[(gid, mamba, entera, nombre, tensores, kbs, nesp)] comprobando las formas."""
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+
+    plan = []
+    for gid, g in enumerate(kv_cache_config.kv_cache_groups):
+        spec = g.kv_cache_spec
+        kbs = int(block_tables.kernel_block_sizes[gid])
+        nkb = kv_cache_config.num_blocks * (spec.block_size // kbs)
+        mamba = isinstance(spec, MambaSpec)
+        if mamba and spec.mamba_cache_mode != "none":
+            raise NotImplementedError(
+                f"huellas: estado con mamba_cache_mode={spec.mamba_cache_mode}")
+        entera = not mamba and not isinstance(spec, FullAttentionSpec)
+        for nombre in g.layer_names:
+            if nombre not in capas or not hasattr(capas[nombre], "kv_cache"):
+                raise RuntimeError(f"huellas: la capa {nombre} no tiene kv_cache")
+            ts = _tensores(capas[nombre].kv_cache)
+            for i, t in enumerate(ts):
+                if t.shape[0] != nkb:
+                    raise RuntimeError(
+                        f"huellas: {nombre}[{i}] forma {tuple(t.shape)}: se esperaban "
+                        f"{nkb} bloques en la dimension 0")
+                if not mamba and not entera and (t.dim() < 3 or t.shape[2] != kbs):
+                    raise RuntimeError(
+                        f"huellas: {nombre}[{i}] forma {tuple(t.shape)}: se esperaban "
+                        f"{kbs} tokens en la dimension 2 (bloques, cabezas, "
+                        "tokens, ...)")
+            plan.append((gid, mamba, entera, nombre, ts, kbs,
+                         getattr(spec, "num_speculative_blocks", 0)))
+    return plan
+
+
+def estado_tronco(capas: dict, kv_cache_config, block_tables, seq_lens: torch.Tensor,
+                  num_rejected: torch.Tensor, num_reqs: int) -> None:
+    """Huellas del estado que deja el paso (ver arriba). ``capas`` es el
+    ``static_forward_context`` (nombre de capa -> modulo con ``kv_cache``)."""
+    if not carpeta() or num_reqs == 0:
+        return
+    v = ventana()
+    if v is None:
+        return
+    largo = (seq_lens[:num_reqs].to(torch.int64)
+             - num_rejected[:num_reqs].to(torch.int64))
+    anotar("estado.seq_len", largo)
+    if "plan" not in _estado:
+        _estado["plan"] = _plan(capas, kv_cache_config, block_tables)
+    paso_actual = _estado["pasos"]
+    if not v[0] <= paso_actual <= v[1]:
+        return
+    if not _estado.get("estado_visto"):
+        _estado["estado_visto"] = True
+        plan = _estado["plan"]
+        log.info("[Q4 DIAG HUELLAS ESTADO] dispositivo cuda:%d paso %d: %d capas de "
+                 "atencion y %d de estado (mamba), ventana %d-%d",
+                 torch.cuda.current_device(), paso_actual,
+                 sum(not m for _, m, *_ in plan), sum(m for _, m, *_ in plan), *v)
+    for r, n in enumerate(largo.tolist()):
+        for gid, mamba, entera, nombre, ts, kbs, nesp in _estado["plan"]:
+            tabla = block_tables.input_block_tables[gid][r]
+            nb = 1 + nesp if mamba else -(-n // kbs)
+            if nb == 0:
+                continue
+            ids = tabla[:nb].to(torch.int64)
+            for i, t in enumerate(ts):
+                x = t.index_select(0, ids)
+                if mamba or entera:
+                    anotar(f"estado.{nombre}.{i}{'.entero' if entera else ''}", x)
+                    continue
+                resto = n - (nb - 1) * kbs
+                anotar(f"estado.{nombre}.{i}", torch.cat(
+                    [x[:-1].reshape(-1), x[-1][:, :resto].reshape(-1)]))
+                anotar(f"relleno.{nombre}.{i}", x[-1][:, resto:])

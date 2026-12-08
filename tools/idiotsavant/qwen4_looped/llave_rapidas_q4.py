@@ -76,3 +76,31 @@ def revisar_diag_huellas_texto(texto: str) -> tuple[bool, str]:
 
 def revisar_diag_huellas(log: pathlib.Path, panel) -> None:
     _revisar(revisar_diag_huellas_texto, log, panel, "VLLM_Q4_DIAG_HUELLAS")
+
+
+_CAPAS = re.compile(
+    r"\[Q4 DIAG HUELLAS CAPAS\] dispositivo cuda:(\d+): (\d+) puntos por capa")
+_ESTADO = re.compile(
+    r"\[Q4 DIAG HUELLAS ESTADO\] dispositivo cuda:(\d+) paso (\d+): (\d+) capas de "
+    r"atencion y (\d+) de estado \(mamba\), ventana (\d+)-(\d+)")
+
+
+def revisar_diag_huellas_capas_texto(texto: str) -> tuple[bool, str]:
+    """Bien si cada rango declaro los mismos puntos por capa (mas de cero) y anoto
+    el estado (atencion y mamba, mas de cero de cada uno) en la ventana."""
+    capas = {int(d): int(n) for d, n in _CAPAS.findall(texto)}
+    estado = {int(m[0]): tuple(int(x) for x in m[1:]) for m in _ESTADO.findall(texto)}
+    ok = (sorted(capas) == list(range(TP)) and len(set(capas.values())) == 1
+          and min(capas.values()) > 0 and sorted(estado) == list(range(TP))
+          and len({e[1:] for e in estado.values()}) == 1
+          and all(e[1] > 0 and e[2] > 0 and e[3] <= e[0] <= e[4]
+                  for e in estado.values()))
+    return ok, (f"llave diag huellas capas {'ok ' if ok else 'MAL'} "
+                f"VLLM_Q4_DIAG_HUELLAS_CAPAS: puntos por capa {capas or 'sin linea'}; "
+                "estado (paso, atencion, mamba, ventana) "
+                f"{estado or 'sin linea'}")
+
+
+def revisar_diag_huellas_capas(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_diag_huellas_capas_texto, log, panel,
+             "VLLM_Q4_DIAG_HUELLAS_CAPAS")

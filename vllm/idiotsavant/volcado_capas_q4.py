@@ -47,6 +47,11 @@ import numpy as np
 import torch
 
 ACTIVO = bool(os.environ.get("VLLM_Q4_VOLCADO_CAPAS", ""))
+# VLLM_Q4_DIAG_HUELLAS_CAPAS=1 (con VLLM_Q4_DIAG_HUELLAS=1): las etapas ple, att, moe
+# y qsa_ids de cada capa van tambien a huellas_q4 (una huella entera por paso, en la
+# placa, grabable en el grafo) por el op opaco ``vllm::q4_huella``. Esta variable si
+# entra en la clave de torch.compile (cambia la traza).
+HUELLAS = os.environ.get("VLLM_Q4_DIAG_HUELLAS_CAPAS", "0") == "1"
 TOPE = 400
 ETAPAS = ("ple", "lect_att", "qsa_ids", "att_ent", "att", "lect_moe", "router_ids",
           "router_pesos", "moe_q1", "moe_e1", "moe_orden", "moe_eids", "moe_c1",
@@ -143,11 +148,24 @@ def cerrar() -> pathlib.Path | None:
 
 def preparar(modulo: torch.nn.Module) -> None:
     """El testigo que el op muta (uno por modulo que llama al op) y el op."""
-    if not ACTIVO:
+    if not (ACTIVO or HUELLAS):
         return
     _registrar_op()
     if not hasattr(modulo, "q4_testigo"):
         modulo.register_buffer("q4_testigo", torch.zeros(1), persistent=False)
+    if HUELLAS and hasattr(modulo, "mlp") and hasattr(modulo, "layer_idx"):
+        from vllm.idiotsavant import huellas_q4
+
+        if not huellas_q4.carpeta():
+            raise RuntimeError(
+                "VLLM_Q4_DIAG_HUELLAS_CAPAS=1 sin VLLM_Q4_DIAG_HUELLAS=1")
+        etapas = ["att", "moe"]
+        if getattr(modulo, "ple", None) is not None:
+            etapas.insert(0, "ple")
+        if getattr(modulo, "layer_type", "") == "full_attention":
+            etapas.insert(-2, "qsa_ids")
+        for e in etapas:
+            huellas_q4.declarar(huellas_q4.punto_capa(modulo.layer_idx, e))
 
 
 def _op(x: torch.Tensor, capa: int, etapa: str, testigo: torch.Tensor) -> None:
@@ -156,6 +174,19 @@ def _op(x: torch.Tensor, capa: int, etapa: str, testigo: torch.Tensor) -> None:
 
 def _op_fake(x, capa, etapa, testigo) -> None:
     return None
+
+
+def huella(capa: int, etapa: str, x: torch.Tensor) -> None:
+    """La huella de una etapa (desde el op opaco o desde otro op opaco, como el
+    indexador QSA)."""
+    from vllm.idiotsavant import huellas_q4
+
+    huellas_q4.anotar(huellas_q4.punto_capa(capa, etapa), x)
+
+
+def _op_huella(x: torch.Tensor, capa: int, etapa: str,
+               testigo: torch.Tensor) -> None:
+    huella(capa, etapa, x)
 
 
 def _registrar_op() -> None:
@@ -169,10 +200,21 @@ def _registrar_op() -> None:
         mutates_args=["testigo"],
         fake_impl=_op_fake,
     )
+    direct_register_custom_op(
+        op_name="q4_huella",
+        op_func=_op_huella,
+        mutates_args=["testigo"],
+        fake_impl=_op_fake,
+    )
     _estado["op"] = True
+
+
+ETAPAS_HUELLA = ("ple", "att", "moe")
 
 
 def marcar(modulo: torch.nn.Module, capa: int, etapa: str, x) -> None:
     """Desde el codigo compilado: una etapa por el op opaco (apagada, nada)."""
     if ACTIVO and x is not None:
         torch.ops.vllm.q4_volcado(x, capa, etapa, modulo.q4_testigo)
+    if HUELLAS and x is not None and etapa in ETAPAS_HUELLA:
+        torch.ops.vllm.q4_huella(x, capa, etapa, modulo.q4_testigo)

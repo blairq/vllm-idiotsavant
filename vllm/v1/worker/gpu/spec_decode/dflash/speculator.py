@@ -477,6 +477,10 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         if _hq4.carpeta() and not dummy_run:  # [diag huellas]
             _hq4.anotar("borrador.propuestos", self.draft_tokens[:num_reqs])
+            _hq4.estado_tronco(
+                self.vllm_config.compilation_config.static_forward_context,
+                self.kv_cache_config, self.block_tables, input_batch.seq_lens,
+                num_rejected, num_reqs)
             from vllm.distributed import get_tensor_model_parallel_rank
 
             _hq4.paso(get_tensor_model_parallel_rank())
