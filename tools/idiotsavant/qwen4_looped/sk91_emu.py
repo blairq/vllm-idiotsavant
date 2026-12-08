@@ -6,7 +6,9 @@ determinista: dentro de cada experto, los indices planos en orden creciente.
 
 Entrada: ``ids8`` [T][8] los 8 expertos de cada fila (0..255, los de ``fused_topk``) y
 ``B`` (el bloque de Marlin: 16, 32, 48 o 64). El experto compartido (256) va en el
-slot 8 de todas las filas y no viene en la entrada.
+slot 8 de todas las filas y no viene en la entrada. Un id fuera de 0..255 no se
+cuenta ni se ubica (como ``moe_align_block_size`` con
+``ignore_invalid_experts=True``).
 
 Salida (el formato de SK-43bf y de moe_align_block_size con 257 expertos):
 
