@@ -217,7 +217,7 @@ def test_kernels_tsv(tmp_path):
     assert any("\tfuera\tLineales W4A8" in ln for ln in lineas)
 
 
-def _paso_slots(ts0, nombre, eid):
+def _paso_slots(ts0, nombre, eid, slots="sk24bfs_ar_slots"):
     """Paso de la candidata con --suma-slots y hasta 16 filas: sin moe_sum, cada capa
     cierra con sk24bfs_ar_slots; GDN por SK-71, QSA por SK-46; despues del forward la
     HC final (SK-81), el lm_head (SK-56) y el fin del objetivo."""
@@ -229,7 +229,7 @@ def _paso_slots(ts0, nombre, eid):
         ev.append(_k("sk46_qsa_partes" if i % 4 == 3 else "sk71_gdn_verif", t + 2,
                      corr=eid))
         ev.append(_k("sk24bf_ar", t + 3, corr=eid))
-        ev.append(_k("sk24bfs_ar_slots", t + 4, corr=eid))
+        ev.append(_k(slots, t + 4, corr=eid))
         t += 12
     ev.append(_k("sk81_norma", t, corr=eid))
     ev.append(_k("sk56_cabeza_i8_m1", ts0 + 650, 5.0))
@@ -732,3 +732,18 @@ def test_trozos_de_la_traza_real():
     for t in trozos:
         assert sum(t["categorias"].values()) == pytest.approx(t["us_kernels"])
     assert "| 1 | 2048 |" in an.tabla_trozos("Prefill", trozos)
+
+
+def test_capas_que_cierran_con_sk24ll():
+    """Con --ar-ll la suma de slots es sk24ll_ar_slots: el perfil del 08-12 con las
+    tres llaves daba «40 capas en 0/1» en el prefill corto."""
+    ev = (_paso_slots(1000, "execute_context_0(0)_generation_1(8)", 1,
+                      "sk24ll_ar_slots")
+          + _paso_slots(3000, "execute_context_1(32)_generation_0(0)", 2,
+                        "sk24ll_ar_slots"))
+    pasos, _ = an.pasos_de_traza(_traza(ev), especulativo=True)
+    assert all(len(p["adentro"]) == 160 for p in pasos)
+    tipos = an.tipos_capas({"layer_types": (["linear_attention"] * 3
+                                            + ["full_attention"]) * 10})
+    for p in pasos:
+        assert an.resumir_fase([p], tipos)["pasos_con_40_capas"] == 1

@@ -94,7 +94,7 @@ BORRADOR = "borrador: "
 FIN_DEL_OBJETIVO = "_scatter_num_accepted_kernel"
 _COMPILADAS = [(c, re.compile(p)) for c, p in CATEGORIAS]
 # Ultimo kernel del MoE de una capa (ver el docstring del modulo).
-FIN_DE_CAPA = re.compile(r"moe_sum|^sk24bfs")
+FIN_DE_CAPA = re.compile(r"moe_sum|^sk24bfs|^sk24ll_ar_slots")
 
 
 def fin_de_capa(nombre: str) -> bool:
