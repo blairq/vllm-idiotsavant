@@ -531,6 +531,15 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
             and getattr(config, "indexer_n_heads", None) is not None
         )
         self.embed_tokens = VocabParallelEmbedding(self.vocab_size, config.hidden_size)
+        # [Q4 EMB P2P] VLLM_Q4_EMB_P2P: la suma del embedding entre placas por P2P
+        # propio con menos de 64 filas (vllm/idiotsavant/cruces_q4.py).
+        self.q4_emb_p2p = False
+        from vllm import envs as _envs
+
+        if _envs.VLLM_Q4_EMB_P2P:
+            from vllm.idiotsavant import cruces_q4
+
+            self.q4_emb_p2p = cruces_q4.exigir_emb(self.embed_tokens)
 
         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
             layer_idx = extract_layer_index(prefix)
@@ -592,6 +601,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
             self._mtp_hidden_buffer = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.q4_emb_p2p:
+            from vllm.idiotsavant import cruces_q4
+
+            return cruces_q4.embedding(self.embed_tokens, input_ids)
         return self.embed_tokens(input_ids)
 
     def describir_attn_in_next(self) -> str:

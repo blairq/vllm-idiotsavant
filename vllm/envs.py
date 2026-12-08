@@ -183,6 +183,8 @@ if TYPE_CHECKING:
     VLLM_Q4_MOE_ENTERO: bool = False
     VLLM_Q4_META_SIN_ESPERA: bool = False
     VLLM_Q4_AR_LL: bool = False
+    VLLM_Q4_EMB_P2P: bool = False
+    VLLM_Q4_PLE_P2P: bool = False
     VLLM_Q4_LM_HEAD_SK56B: bool = False
     VLLM_Q4_DIAG_ESPERA_CICLOS: int = 0
     VLLM_Q4_DIAG_HUELLAS: bool = False
@@ -1574,6 +1576,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # dentro de la linea (SK-24ll, vllm/idiotsavant/ar_ll_q4.py), los mismos bits.
     # Apagado: SK-24bf / SK-24bfs como siempre.
     "VLLM_Q4_AR_LL": lambda: os.getenv("VLLM_Q4_AR_LL", "0") == "1",
+    # Qwen4 (qwen4_exp), TP=2: la suma del embedding entre placas con menos de 64
+    # filas por P2P propio (SK-24bf / SK-24ll, vllm/idiotsavant/cruces_q4.py), los
+    # mismos bits. Apagado: el all-reduce generico (NCCL en grafo).
+    "VLLM_Q4_EMB_P2P": lambda: os.getenv("VLLM_Q4_EMB_P2P", "0") == "1",
+    # Qwen4 (qwen4_exp), TP=2, con VLLM_Q4_PLE_INT4=1: la suma de bytes de la tabla
+    # de n-gramas entre placas con menos de 64 filas por SK-96 (un viaje por P2P,
+    # vllm/idiotsavant/cruces_q4.py), los mismos bits. Apagado: el all-reduce int8
+    # generico.
+    "VLLM_Q4_PLE_P2P": lambda: os.getenv("VLLM_Q4_PLE_P2P", "0") == "1",
     # Qwen4 (qwen4_exp): con VLLM_Q4_LM_HEAD_INT8=1, el lm_head int8 de 1 a 16 filas
     # por SK-56b (K partida entre 8 warps; mismos bits que SK-56). Apagado: SK-56.
     "VLLM_Q4_LM_HEAD_SK56B": lambda: os.getenv("VLLM_Q4_LM_HEAD_SK56B", "0") == "1",

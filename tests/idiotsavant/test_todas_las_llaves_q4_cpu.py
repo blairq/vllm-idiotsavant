@@ -150,10 +150,11 @@ def test_la_candidata_es_la_tanda_b():
     for s in llaves_q4.CANDIDATA["llaves"]:
         setattr(a, llaves_q4.destino(next(ll for ll in llaves_q4.LLAVES
                                           if ll.sufijo == s)), True)
-    # B mas las que entraron el 08-12 (DECISIONES 55, 56 y 62); el armado del modelo
-    # chico sigue con B (esas no se arman aca)
+    # B mas las que entraron el 08-12 (DECISIONES 55, 56, 62 y 65); el armado del
+    # modelo chico sigue con B (esas no se arman aca)
     nuevas = ["VLLM_Q4_AR_LL", "VLLM_Q4_LM_HEAD_SK56B", "VLLM_Q4_META_SIN_ESPERA",
-              "VLLM_Q4_QSA_TOPK_ESTABLE", "VLLM_Q4_PLE_VRAM", "VLLM_Q4_SOLTAR_CARGA"]
+              "VLLM_Q4_QSA_TOPK_ESTABLE", "VLLM_Q4_PLE_VRAM", "VLLM_Q4_SOLTAR_CARGA",
+              "VLLM_Q4_EMB_P2P", "VLLM_Q4_PLE_P2P"]
     assert sorted(llaves_q4.esperadas(a)) == sorted(variables("B") + nuevas)
 
 

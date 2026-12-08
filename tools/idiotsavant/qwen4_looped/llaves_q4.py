@@ -48,7 +48,8 @@ CANDIDATA = {
                "ple_conv_sk", "qsa_prefill_sk", "ple_sk", "ple_int4", "lm_head_int8",
                "gdn_sin_ceros", "gdn_sk71", "ar_att", "qsa_sig", "suma_slots",
                "router_m", "meta_sin_espera", "ar_ll", "lm_head_sk56b",
-               "qsa_topk_estable", "ple_vram", "soltar_carga"),
+               "qsa_topk_estable", "ple_vram", "soltar_carga", "emb_p2p",
+               "ple_p2p"),
     "modelo": "q4-w4r368-ple4",
     "huella": "789d3ac0b932",
     "lm_head": "int8rg",
@@ -231,6 +232,16 @@ LLAVES = (
           "servir con VLLM_Q4_AR_LL=1 (sumas exactas entre placas de menos de 64 "
           "filas en un solo viaje, SK-24ll; prende --ar-moe-i8)",
           "llave_rapidas_q4.revisar_ar_ll", ("log", "panel"), pide=("ar_moe_i8",)),
+    Llave("--emb-p2p", "VLLM_Q4_EMB_P2P", "emb_p2p",
+          "servir con VLLM_Q4_EMB_P2P=1 (la suma del embedding entre placas con "
+          "menos de 64 filas por P2P propio, SK-24bf / SK-24ll, mismos bits; prende "
+          "--ar-moe-i8)",
+          "llave_rapidas_q4.revisar_emb_p2p", ("log", "panel"), pide=("ar_moe_i8",)),
+    Llave("--ple-p2p", "VLLM_Q4_PLE_P2P", "ple_p2p",
+          "servir con VLLM_Q4_PLE_P2P=1 (la suma de bytes de la tabla de n-gramas "
+          "entre placas con menos de 64 filas por SK-96, mismos bits; prende "
+          "--ple-int4)",
+          "llave_rapidas_q4.revisar_ple_p2p", ("log", "panel"), pide=("ple_int4",)),
     Llave("--lm-head-sk56b", "VLLM_Q4_LM_HEAD_SK56B", "lm_head_sk56b",
           "servir con VLLM_Q4_LM_HEAD_SK56B=1 (lm_head int8 de 1 a 16 filas por "
           "SK-56b, mismos bits que SK-56; prende --lm-head-int8)",

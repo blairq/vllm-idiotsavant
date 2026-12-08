@@ -139,7 +139,10 @@ def buscar(emb, input_ids, query_start_loc, ngram_context) -> torch.Tensor:
     buf, _, _ = salida_y_escala(T, x.device)
     torch.ops.vllm.qwen4_exp_compute_ple_ngram_ids(
         x, query_start_loc, ngram_context, buf, emb.layer_name)
-    if emb.ngram_embedding.tp_size > 1:
+    if getattr(emb, "ple_p2p", False):
+        # [Q4 PLE P2P] VLLM_Q4_PLE_P2P: la misma suma de bytes por SK-96 (cruces_q4).
+        buf = torch.ops.vllm.idiotsavant_q4_ple_p2p(buf)
+    elif emb.ngram_embedding.tp_size > 1:
         # Cada fila tiene un solo dueno y el otro rango deja 0: la suma de bytes es
         # exacta.
         buf = tensor_model_parallel_all_reduce(buf)
