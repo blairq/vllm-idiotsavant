@@ -7,6 +7,23 @@
 Última actualización: 2026-12-06. Quien retome el trabajo empieza por acá y actualiza
 este archivo al cerrar cada sesión.
 
+### Candidata nueva y determinismo entre arranques (2026-12-07, noche)
+
+- La candidata (`llaves_q4.CANDIDATA`, DECISIONES) es desde cbffbea33a la corrida final
+  «todo junto»: tanda B sobre `q4-w4r368-ple4` (HC w8a8h16 por SK-81, GDN SK-71 sin
+  rellenos, PLE int4g32m por SK-90, lm_head int8rg por SK-42bf + SK-56, router SK-43bfm,
+  suma de slots, compuerta QSA, QSA de prefill SK-57/58, conv PLE SK-59, AR de la
+  atención por P2P) con SK-91 como único orden del MoE (sin llave, DECISIONES fila 41).
+- Corrida final (790bbf2c2b): tg 170,5 / 170,3 / 168,1, pp 9.356 / 9.336 / 8.846,
+  consistencia 8, `repite lp ok … dif max 0`. Hash de prosa 4bb720dd19 y de código
+  e1ec3d5d3c, **los mismos que C2** (9ab53b7d23), otro arranque y con la rotación fundida
+  de SK-71 (`--gdn-sk71-q8`): la salida repite entre arranques y la rotación fundida da
+  los mismos bits que la separada (q8 empata en velocidad y queda apagada, TODO fila 14).
+- Las corridas con `--autotune` dan la fila `autotune MAL` (diagnóstico viejo): las
+  corridas siguientes van sin esa llave.
+- Calidad del lm_head int8rg: solo simulada (KL extra ≤ 0,00016 de respuesta; sección
+  «Cabeza de salida con rotación y Hessiana»); no hay KL servida.
+
 ## Qué es
 
 Llevar las técnicas del sm86 (rotación, GPTQ int4, activaciones int8, KV int8, kernels
