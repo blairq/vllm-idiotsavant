@@ -267,15 +267,14 @@ def fila_panel(nombre: str, m: dict, sel: np.ndarray | None = None,
                 f"min {m['cobertura'][sel].min():.3f}")
 
 
-# Veredicto con --vara (DECISIONES fila 48). Corrida del 08-12 (candidata, --vara 8):
-# la verificacion no fue peor que la vara en ninguna ventana (KL media verif/vara
-# 0,37 a 0,91) y la media la mueven una o dos filas de cola (max 1,9-2,0 nats en ~100
-# aceptadas por ventana: una sola suma ~2e-2, lo mismo que la media de la vara). En el
-# resumen (~380 aceptadas) x1,5 sobre la vara (~3e-2) deja ~1,4e-2 de holgura, unas 3
-# filas de cola de mas; un defecto como un estado mal retrocedido da ordenes de
-# magnitud, no eso. Top-1: con p ~0,96 y n ~380 el error estandar de cada parte es ~1
-# punto, el de la diferencia ~1,4: 3 puntos son ~2 sigmas.
-MARGEN_KL, MARGEN_TOP1 = 1.5, 0.03
+# Veredicto con --vara (DECISIONES fila 48). Corrida del 08-12 (candidata, --vara 8),
+# en las 382 aceptadas: verif 2,21e-2 y vara 1,67e-2 (x1,32), top-1 96,6 % los dos.
+# La diferencia (5,4e-3) es una sola fila de cola: hay filas de 1,9-2,0 nats en los dos
+# lados y cada una suma ~5e-3 a la media de 382. x2 deja ~1,1e-2 de holgura sobre lo
+# medido, unas 2 filas de cola de mas; un defecto como un estado mal retrocedido da
+# ordenes de magnitud, no eso. Top-1: con p ~0,96 y n ~380 el error estandar de cada
+# parte es ~1 punto, el de la diferencia ~1,4: 3 puntos son ~2 sigmas.
+MARGEN_KL, MARGEN_TOP1 = 2.0, 0.03
 
 
 def veredicto_vara(todo: dict) -> tuple[bool, str]:
