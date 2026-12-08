@@ -426,12 +426,12 @@ def main() -> None:
         raise SystemExit("prompt largo corto: ver COPIAS_DOCUMENTO")
     panel.anotar(f"prompts      ok  largo {len(largo)}, uso {len(uso)} tokens "
                  f"(min {MINIMO_LARGO}), corto {len(corto)}")
-    if a.tap_hc:
-        from pruebas_q4 import borrador_con_tap
+    from pruebas_q4 import borrador_pedido
 
-        borrador = borrador_con_tap(datos, a.tap_hc)
+    borrador = borrador_pedido(a, datos)
+    if borrador is not None:
         os.environ["BORRADOR"] = str(borrador)
-        panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc})")
+        panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc or 'el del config'})")
 
     s = Servidor(a.url, panel)
     if s.arriba():

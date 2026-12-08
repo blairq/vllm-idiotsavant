@@ -238,6 +238,10 @@ def agregar(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--tap-hc", choices=TAPS_HC,
                     help="solo dflash: el borrador con dflash_config.tap_hc=TAP, "
                     "armado en datos/t/q4-dflash2-TAP (el original no se toca)")
+    ap.add_argument("--borrador", metavar="DIR",
+                    help="solo dflash: otro borrador (p. ej. uno reentrenado en "
+                    "datos/t/q4-dflash2-v2-*) en vez de datos/q4-dflash2; con --tap-hc "
+                    "se arma su copia con el tap; suma +borr_NOMBRE a la configuracion")
 
 
 def aplicar_candidata(a: argparse.Namespace,
@@ -280,6 +284,8 @@ def configuracion(a: argparse.Namespace) -> str:
     nombre = a.modo + "".join(f"+{ll.sufijo}" for ll in prendidas(a))
     if getattr(a, "modelo", None):
         nombre += f"+{pathlib.Path(a.modelo).name}"
+    if getattr(a, "borrador", None):
+        nombre += f"+borr_{pathlib.Path(a.borrador).name}"
     return nombre + (f"+tap_{a.tap_hc}" if getattr(a, "tap_hc", None) else "")
 
 
@@ -301,6 +307,12 @@ def validar(a: argparse.Namespace, ya_arriba: bool,
             raise SystemExit(f"{ll.opcion} necesita la carpeta datos")
     if getattr(a, "tap_hc", None) and (a.modo != "dflash" or ya_arriba):
         raise SystemExit("--tap-hc va solo con dflash y levanta el servidor")
+    if getattr(a, "borrador", None):
+        if a.modo != "dflash" or ya_arriba:
+            raise SystemExit("--borrador va solo con dflash y levanta el servidor")
+        b = pathlib.Path(a.borrador)
+        if not (b / "config.json").is_file() or not (b / "model.safetensors").exists():
+            raise SystemExit(f"--borrador {b}: faltan config.json o model.safetensors")
     ruta = modelo_pedido(a, datos)
     if ruta is not None:
         if ya_arriba:
