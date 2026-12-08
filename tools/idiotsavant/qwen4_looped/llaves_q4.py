@@ -49,7 +49,7 @@ CANDIDATA = {
                "gdn_sin_ceros", "gdn_sk71", "ar_att", "qsa_sig", "suma_slots",
                "router_m", "meta_sin_espera", "ar_ll", "lm_head_sk56b",
                "qsa_topk_estable", "ple_vram", "soltar_carga", "emb_p2p",
-               "ple_p2p", "borrador_penal"),
+               "ple_p2p", "borrador_penal", "borrador_filtros"),
     "modelo": "q4-w4r368-ple4",
     "huella": "789d3ac0b932",
     "lm_head": "int8rg",

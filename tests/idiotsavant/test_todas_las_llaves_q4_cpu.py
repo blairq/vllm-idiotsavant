@@ -154,7 +154,8 @@ def test_la_candidata_es_la_tanda_b():
     # modelo chico sigue con B (esas no se arman aca)
     nuevas = ["VLLM_Q4_AR_LL", "VLLM_Q4_LM_HEAD_SK56B", "VLLM_Q4_META_SIN_ESPERA",
               "VLLM_Q4_QSA_TOPK_ESTABLE", "VLLM_Q4_PLE_VRAM", "VLLM_Q4_SOLTAR_CARGA",
-              "VLLM_Q4_EMB_P2P", "VLLM_Q4_PLE_P2P", "VLLM_Q4_BORRADOR_PENAL"]
+              "VLLM_Q4_EMB_P2P", "VLLM_Q4_PLE_P2P", "VLLM_Q4_BORRADOR_PENAL",
+              "VLLM_Q4_BORRADOR_FILTROS"]
     assert sorted(llaves_q4.esperadas(a)) == sorted(variables("B") + nuevas)
 
 

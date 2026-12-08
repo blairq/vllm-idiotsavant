@@ -745,13 +745,13 @@ def test_options_are_registered_off_the_candidate():
     assert pen.opcion == "--borrador-penal" and pen.modos == ("dflash",)
     assert fil.opcion == "--borrador-filtros" and fil.modos == ("dflash",)
     assert ("BORRADOR_MUESTREO", "probabilistic") in fil.entorno
-    # DECISIONES 69: the penalties are in the candidate (dflash only); the filters
-    # and the sampled draft stay off by default
-    assert "borrador_penal" in llaves_q4.CANDIDATA["llaves"]
-    assert "borrador_penal" in llaves_q4.candidata_para("dflash")
-    assert "borrador_penal" not in llaves_q4.candidata_para("base")
-    assert not {"borrador_filtros", "borrador_sorteado"} & set(
-        llaves_q4.CANDIDATA["llaves"])
+    # DECISIONES 69: penalties and filters (with the sampled draft the filters
+    # bring) are in the candidate, dflash only; --borrador-sorteado alone stays off
+    for s in ("borrador_penal", "borrador_filtros"):
+        assert s in llaves_q4.CANDIDATA["llaves"]
+        assert s in llaves_q4.candidata_para("dflash")
+        assert s not in llaves_q4.candidata_para("base")
+    assert "borrador_sorteado" not in llaves_q4.CANDIDATA["llaves"]
     servir = (pathlib.Path(llaves_q4.__file__).parent / "servir_q4.sh").read_text()
     assert '\\"draft_sample_method\\":\\"$BORRADOR_MUESTREO\\"' in servir
 
