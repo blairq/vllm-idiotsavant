@@ -1,5 +1,9 @@
 # Estado del trabajo (leer primero)
 
+> Los comandos con `pytest` suelto de las secciones de abajo son el registro de cómo se
+> midió en su momento. Desde el 07-12 toda prueba va por el panel (`COMO_PROBAR.md`,
+> regla 0; `lanzar_q4.py pruebas … [--cpu] --fondo`).
+
 Última actualización: 2026-12-06. Quien retome el trabajo empieza por acá y actualiza
 este archivo al cerrar cada sesión.
 
@@ -34,7 +38,9 @@ editada ni sobre W4. Más tokens no pagan hasta reajustarla.
 
 **En curso: DFlash2** con el borrador de ejemplo. Arreglados al cargar: la guarda que
 solo dejaba MTP y n-gramas, y el runner pedía los estados de MTP aunque el método fuera
-`dflash`. Falta la primera corrida y elegir el tap (G4).
+`dflash`. Falta la primera corrida. La toma del borrador va a ser `attn_in_next` (la entrada de la atencion
+de la capa siguiente en bf16, releida con la HC int8; rama `claude/qwen4-dflash-toma` 34eac512d6, que
+se une antes de la fila 16 del TODO), no el tap de G4 de antes.
 
 ### Kernels que se usan hoy al servir
 
@@ -1592,6 +1598,10 @@ usaba las dos placas está bajado y no se levanta hasta que lo diga el dueño.
 
 ## Abierto
 
+- Determinismo entre arranques (fila 17 del TODO) RESUELTO con SK-91 en el modelo el 07-12 (ead326649b, sello
+  20261207-212434): `repite ok` (hash 33d35b58f0) y `repite lp ok` (dif max 0), pp 8.580 / tg 156,9 en
+  prosa, sin costo medible. El 700 del primer arranque con SK-91 (perfilado, T=2048) no volvio tras
+  8d976fa552 pero queda sin causa confirmada (fused_topk no da ids fuera de rango con NaN).
 - SK-91 (orden por experto del MoE, determinista) medido aislado el 07-12 (d70965c947,
   `kernel_q4.py test_sk91.py --exigir-limpio --fondo`, 13 passed): 15,8 / 15,8 / 35,2 / 38,9 us
   con T = 8 / 17 / 1502 / 2048 contra `cat` + `moe_align_block_size` 24,3 / 24,3 / 24,8 / 24,8.

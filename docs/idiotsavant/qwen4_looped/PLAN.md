@@ -289,7 +289,7 @@ el modelo (G2).
   que es como lo evaluó la ficha. Resolver lo que falle al cargar: nombres de pesos,
   config en formato SGLang, embedding y lm_head compartidos con las clases `Qwen4Exp*`,
   `mask_token_id` 248077, capas causales. `draft_residual_scale` (PN144) según G0b.
-- [ ] **5.3 Primer número, T=1.** Borrador BF16, su KV sin cuantizar, atención Triton,
+- [ ] **5.3 Primer número, T=1** (T: vueltas del loop; T=1 es el modelo sin repetir capas, no la temperatura ni las filas). Borrador BF16, su KV sin cuantizar, atención Triton,
   cadena de 8 sin árbol. Aceptados por paso y tok/s con y sin borrador en el banco de
   pedidos de agente, con totales y no medianas (DECISIONES A4). Referencia: 3,9 en código
   según la ficha, con otro target. Guardar la aceptación **por posición**.

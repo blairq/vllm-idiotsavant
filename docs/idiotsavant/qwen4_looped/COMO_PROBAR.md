@@ -14,12 +14,15 @@ Lo decidido (checkpoint, llaves de la candidata, formato de cada pieza) está en
    registros o npz. Los procesos largos (conversiones, capturas, calibraciones,
    entrenamientos) también: con su propio `--fondo` o por `lanzar_q4.py herramienta`.
    Lo vigila `test_decisiones_q4.py` (fila 40 de `DECISIONES.md`).
-1. Toda prueba con la GPU o con el modelo se corre con uno de los scripts de la tabla de
-   abajo. Nada de comandos armados a mano: ni `for`, ni `timeout`, ni `tail`, ni `sleep`,
-   ni scripts sueltos en `/tmp` o en el scratchpad.
+1. Toda prueba (de la placa, del modelo o de CPU) y todo proceso largo se corre con uno
+   de los scripts de este documento (la tabla de abajo, `lanzar_q4.py`). Nada de comandos
+   armados a mano: ni `for`, ni `timeout`, ni `tail`, ni `sleep`, ni scripts sueltos en
+   `/tmp` o en el scratchpad.
 2. Siempre en segundo plano (`--fondo`): la prueba no bloquea la consola ni la sesión.
-3. El avance se mira con `/testspane` (o en la línea de estado del CLI), no leyendo
-   registros a mano.
+3. El avance y el resultado se validan con las filas del panel (`/testspane`, la línea
+   de estado del CLI o el aviso). Si falta un dato que la fila no da, el registro se lee
+   una vez con la herramienta de lectura; nunca sondeándolo ni con scripts o Python en
+   línea. Si el dato hace falta seguido, se agrega como fila.
 4. Si hace falta una prueba que no está, primero se agrega como script en
    `tools/idiotsavant/qwen4_looped/` que use `panel_q4.py`, se suma a la tabla de abajo y
    recién después se corre.
