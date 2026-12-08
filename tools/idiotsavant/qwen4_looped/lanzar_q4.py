@@ -132,6 +132,8 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "comparar_huellas": Herramienta("comparar_huellas_q4.py", False,
                                     "primer paso y punto donde se separan dos "
                                     "arranques"),
+    "ptx_marlin_moe": Herramienta("ptx_marlin_moe.py", False,
+                                  "PTX y SASS del Marlin MoE de vLLM (Qwen4)"),
     "tokenizer": Herramienta("tokenizer_q4.py", False,
                              "tiempo de plantilla de chat y tokenizer en CPU"),
 }
