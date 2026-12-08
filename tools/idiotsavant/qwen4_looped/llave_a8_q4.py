@@ -22,6 +22,8 @@ import json
 import pathlib
 import re
 
+import registro_servidor
+
 TP = 2
 MODELO = "q4-w4r368"
 FAMILIAS = (
@@ -113,7 +115,7 @@ def revisar_a8(log: pathlib.Path, panel, datos: pathlib.Path, modo: str,
     ``modelo``: la carpeta de --modelo (None: datos/q4-w4r368)."""
     ruta = modelo or datos / MODELO
     cfg = json.loads((ruta / "config.json").read_text())
-    ok, fila = revisar(log.read_text(errors="replace"), cfg, ruta.name)
+    ok, fila = revisar(registro_servidor.leer(log), cfg, ruta.name)
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_A8=1 no llego entero al modelo: ver {log}")

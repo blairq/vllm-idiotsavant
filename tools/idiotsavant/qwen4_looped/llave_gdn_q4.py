@@ -12,38 +12,19 @@ con SK-70 prendida (``VLLM_Q4_GDN_SK70=1 pero``).
 import pathlib
 import re
 
+import registro_servidor
+
 TP = 2
 CAPAS_GDN = 30
 _CARGA = re.compile(
     r"Worker_TP(\d+).*?\[SK-70\] GDN decode: (\d+) capas sin rellenos, (\d+) por "
     r"sk70_gdn_decode1, (\d+) sin juntar")
 SUELTAS_MAX = 1
-_PREFIJOS = re.compile(r"^((?:\(Worker_TP\d+ pid=\d+\) )+)")
-_UNO = re.compile(r"\(Worker_TP\d+ pid=\d+\) ")
-_NIVEL = re.compile(r"^(INFO|WARNING|ERROR|DEBUG) \d\d-\d\d ")
-
-
-def con_rangos(texto: str) -> str:
-    """vLLM escribe el prefijo ``(Worker_TPn pid=…) `` aparte del texto: con los dos
-    rangos a la vez sale ``(Worker_TP0 …) (Worker_TP1 …) INFO <de TP0>`` y en el renglon
-    siguiente ``INFO <de TP1>`` sin prefijo (visto el 07-12 en la carga de SK-71). El
-    texto va con el primer prefijo y cada renglon de log sin prefijo que sigue toma, en
-    orden, los que sobraron."""
-    out, sobran = [], []
-    for linea in texto.splitlines():
-        m = _PREFIJOS.match(linea)
-        if m:
-            prefijos = _UNO.findall(m.group(1))
-            sobran = prefijos[1:]
-            linea = prefijos[0] + linea[m.end():]
-        elif sobran and _NIVEL.match(linea):
-            linea = sobran.pop(0) + linea
-        out.append(linea)
-    return "\n".join(out)
+con_rangos = registro_servidor.con_rangos
 
 
 def _leer(log: pathlib.Path) -> str:
-    return con_rangos(log.read_text(errors="replace"))
+    return registro_servidor.leer(log)
 
 
 def revisar_texto(texto: str, sk70: bool) -> tuple[bool, str]:

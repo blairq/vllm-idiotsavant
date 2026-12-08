@@ -31,6 +31,8 @@ import pathlib
 import re
 import struct
 
+import registro_servidor
+
 TP = 2
 # Lo que todavia se sirve distinto de lo decidido, a sabiendas: {pieza: {servido:
 # (desde, lo que lo cierra, archivo que aparece al unirlo o "")}}. El archivo es del
@@ -153,7 +155,7 @@ def revisar(log: pathlib.Path, panel, datos: pathlib.Path, entorno: dict,
             candidata: dict, esperadas: set[str]) -> None:
     """Anota una fila ``receta`` por pieza y corta si alguna es MAL. Los AVISO quedan
     tambien en ``panel.avisos``: ``Panel.cerrar`` los repite al final de la corrida."""
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     ruta = modelo_servido(texto)
     d = pathlib.Path(ruta) if ruta else datos / candidata["modelo"]
     huella = huella_checkpoint(d) if (d / "config.json").is_file() else "?"

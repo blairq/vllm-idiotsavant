@@ -990,3 +990,34 @@ def test_generar_lee_los_logprobs_del_stream():
     assert r["ids"] == [7, 9] and r["top"] == [{7: -0.1, 9: -2.0}, {9: -0.3}]
     r = s.generar("x", [1, 2], 2, 1e18)
     assert r["top"] == []
+
+
+# ───────────── registro_servidor: prefijos de rango cruzados ─────────────
+def test_registro_servidor_atribuye_los_prefijos_cruzados():
+    """Renglones reales de C2 (07-12): el texto va con el primer prefijo y el renglon
+    sin prefijo que sigue, con el que sobro."""
+    import registro_servidor as rs
+
+    crudo = ("(Worker_TP0 pid=1) (Worker_TP1 pid=2) INFO 12-07 21:32:28 [a.py:1] uno\n"
+             "INFO 12-07 21:32:28 [a.py:2] dos\n"
+             "(Worker_TP0 pid=1) INFO 12-07 21:32:28 [a.py:3] tres\n"
+             "Traceback (most recent call last):\n"
+             "INFO 12-07 21:32:29 [a.py:4] suelto\n")
+    assert rs.con_rangos(crudo).splitlines() == [
+        "(Worker_TP0 pid=1) INFO 12-07 21:32:28 [a.py:1] uno",
+        "(Worker_TP1 pid=2) INFO 12-07 21:32:28 [a.py:2] dos",
+        "(Worker_TP0 pid=1) INFO 12-07 21:32:28 [a.py:3] tres",
+        "Traceback (most recent call last):",
+        "INFO 12-07 21:32:29 [a.py:4] suelto",
+    ]
+
+
+def test_todos_los_lectores_de_filas_leen_con_registro_servidor():
+    """Ningun lector de filas por rango lee el registro del servidor a mano: todos
+    pasan por registro_servidor.leer (el MAL falso de C2 del 07-12)."""
+    carpeta = pathlib.Path(pq.__file__).parent
+    lectores = [p for p in carpeta.glob("*.py")
+                if "Worker_TP" in p.read_text() and p.name != "registro_servidor.py"]
+    assert lectores
+    for p in lectores:
+        assert "log.read_text(" not in p.read_text(), p.name

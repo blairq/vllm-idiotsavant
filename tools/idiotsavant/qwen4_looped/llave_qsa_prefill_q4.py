@@ -12,6 +12,8 @@ import json
 import pathlib
 import re
 
+import registro_servidor
+
 TP = 2
 _LINEA = re.compile(
     r"\[Q4 QSA prefill\] (\S+) rank (\d+): prefill por sk57 \(causal, (\d+) tokens por "
@@ -44,7 +46,7 @@ def revisar_qsa_prefill(log: pathlib.Path, panel, datos: pathlib.Path,
     if modo.startswith("mtp"):
         cm = json.loads((datos / "q4-w4-mtp" / "config.json").read_text())
         mtp = cm.get("text_config", cm).get("mtp_num_hidden_layers") or 1
-    ok, fila = revisar_texto(log.read_text(errors="replace"), qsa, mtp)
+    ok, fila = revisar_texto(registro_servidor.leer(log), qsa, mtp)
     panel.anotar(fila)
     if not ok:
         raise SystemExit(

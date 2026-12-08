@@ -10,6 +10,8 @@ import json
 import pathlib
 import re
 
+import registro_servidor
+
 TP = 2
 _LINEA = re.compile(
     r"Worker_TP(\d+)[^\n]*\[Q4 PLE conv\] (\S+): sk59 en decode y verificacion "
@@ -35,7 +37,7 @@ def revisar_ple_conv(log: pathlib.Path, panel, datos: pathlib.Path) -> None:
     """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL."""
     cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
     capas = len(set(cfg.get("text_config", cfg)["ple_layer_ids"]))
-    ok, fila = revisar_texto(log.read_text(errors="replace"), capas)
+    ok, fila = revisar_texto(registro_servidor.leer(log), capas)
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_PLE_CONV_SK=1 no llego entero al modelo: ver {log}")

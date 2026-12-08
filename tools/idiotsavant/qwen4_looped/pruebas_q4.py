@@ -97,6 +97,8 @@ import time
 import types
 import urllib.request
 
+import registro_servidor
+
 # El vllm es el del arbol desde el que se lanza (el .venv instala el principal):
 # llaves_q4.revisar_vllm lo comprueba en la fila vllm.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
@@ -504,7 +506,7 @@ def revisar_autotune(log: pathlib.Path, panel, a, fila: dict) -> None:
     """Fila ``autotune`` (con --autotune): cuantas elecciones hizo Triton por rango y
     la huella del conjunto (rango, kernel, key, config); el detalle en un adjunto.
     Dos arranques con la misma huella eligieron lo mismo."""
-    elecciones = leer_autotune(log.read_text(errors="replace"))
+    elecciones = leer_autotune(registro_servidor.leer(log))
     texto = "".join("\t".join(e) + "\n" for e in elecciones)
     h = hashlib.sha1(texto.encode()).hexdigest()[:10] if elecciones else ""
     fila["huella_autotune"] = h
@@ -754,7 +756,7 @@ def levantar(modo: str, log: pathlib.Path, s: Servidor, tope: float,
         while not s.arriba():
             s.panel.vllm = ultima_linea(log)
             if proc.poll() is not None:
-                cola = log.read_text(errors="replace").splitlines()[-25:]
+                cola = registro_servidor.leer(log).splitlines()[-25:]
                 raise SystemExit("vLLM murio al arrancar:\n" + "\n".join(cola))
             if time.time() - t0 > tope:
                 raise SystemExit(
@@ -941,7 +943,7 @@ def revisar_jit(log: pathlib.Path, panel: Panel, detalle: bool) -> None:
     vez por kernel (warning_once); con el, cada vez, con sus constantes (en el
     registro del servidor)."""
     cuenta: dict[str, int] = {}
-    for ln in log.read_text(errors="replace").splitlines():
+    for ln in registro_servidor.leer(log).splitlines():
         m = _JIT.search(ln)
         if m:
             cuenta[m.group(2)] = cuenta.get(m.group(2), 0) + 1
@@ -1011,7 +1013,7 @@ def ultimo_error(log: pathlib.Path) -> str:
     proceso del modelo (``error_de_worker``); si no hay, la ultima linea de error de
     Worker/EngineCore y despues cualquiera, sin las benignas; si no, la ultima."""
     try:
-        lineas = log.read_text(errors="replace").splitlines()
+        lineas = registro_servidor.leer(log).splitlines()
     except OSError:
         return "sin registro del servidor"
     causa = error_de_worker(lineas)
@@ -1064,7 +1066,7 @@ def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
     elegido por los tiempos (ver hc_q4.py); el prefill tambien va por ahi. La
     compuerta que nombra la fila (SK-41bf o SK-41bfm) es la que escribe el modelo."""
     tp, mtp_hc = 2, 3
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     umbral = filas_sk41_del_codigo()
     m_spec = re.search(r"num_speculative_tokens['\"]?:\s*(\d+)", texto)
     filas_verif = int(m_spec.group(1)) + 1 if m_spec else 1
@@ -1141,7 +1143,7 @@ def revisar_tap_hc(log: pathlib.Path, panel: Panel, tap: str,
     ``tap_hc`` pedido (linea ``[PN179] tap_hc=`` de model.py) y el servidor cargo el
     borrador de ``borrador``."""
     tp = 2
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     vistos = dict(re.findall(r"Worker_TP(\d+).*\[PN179\] tap_hc=(\S+)", texto))
     ruta = str(borrador) in texto
     ok = ruta and sorted(vistos) == [str(r) for r in range(tp)] and all(
@@ -1160,7 +1162,7 @@ def revisar_router_sk(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
     el fork las capas del MTP (sus expertos son bf16, ``re:.*mtp.*`` en el ignore de
     q4-w4-mtp): un rechazo por capa del MTP y por rango, ni mas ni menos."""
     tp = 2
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     tomo = "[PLAN 4.2] MoE por SK-43bf" in texto
     rechazos = [ln for ln in texto.splitlines() if "VLLM_Q4_ROUTER_SK=1 pero" in ln]
     mtp_por_rango = {str(r): 0 for r in range(tp)}
@@ -1203,7 +1205,7 @@ def revisar_gemm_juntas(log: pathlib.Path, panel: Panel, datos: pathlib.Path) ->
     esos dan un 'no se juntan (input_global_scale distinto)' cada uno; cualquier otro
     'no se juntan' es MAL."""
     tp = 2
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     tipos = json.loads((datos / "q4-w4" / "config.json").read_text())
     tipos = tipos.get("text_config", tipos)["layer_types"]
     gdn, qsa = tipos.count("linear_attention"), tipos.count("full_attention")
@@ -1239,7 +1241,7 @@ def revisar_ar_moe_i8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
     'desactivado'. Con mtpN, ademas, cada rango excluyo las capas del MTP
     (mtp_num_hidden_layers del config de q4-w4-mtp), que no cuentan en las 40."""
     tp = 2
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
     cfg = cfg.get("text_config", cfg)
     solo_mlp = set(cfg.get("mlp_only_layers") or [])
@@ -1503,7 +1505,7 @@ def soltar_checkpoint(log: pathlib.Path, panel: Panel,
     servido (y del borrador): ya estan en las placas y en la RAM fijada, y su cache
     (~39 GiB, la mitad la tabla PLE) se carga al scope y sube la presion de memoria.
     Fila ``cache`` y fila ``scope`` despues; nunca corta."""
-    ck = checkpoint_servido(log.read_text(errors="replace"))
+    ck = checkpoint_servido(registro_servidor.leer(log))
     if ck is None or not ck.is_dir():
         panel.anotar(f"cache        -   sin checkpoint servido en {log}")
         return
@@ -1522,7 +1524,7 @@ def kv_del_registro(log: pathlib.Path) -> tuple[int | None, int | None]:
     """(tokens de KV que reservo vLLM, tokens por bloque de atencion) del registro del
     servidor; None si no estan. Van a pruebas.tsv en toda corrida que levanta el
     servidor, para comparar la KV int8 contra bf16 con lo medido."""
-    texto = log.read_text(errors="replace") if log.exists() else ""
+    texto = registro_servidor.leer(log) if log.exists() else ""
     tokens = re.findall(r"GPU KV cache size: ([\d,]+) tokens", texto)
     bloque = re.findall(r"Setting attention block size to (\d+) tokens", texto)
     return (int(tokens[-1].replace(",", "")) if tokens else None,
@@ -1537,7 +1539,7 @@ def revisar_kv_int8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
     q4-w4-mtp; su QSA lleva el mismo formato con su propio ek). Ninguna 'QSA int8:'
     (error del camino). Anota tambien la KV que reservo vLLM y el bloque de atencion."""
     tp = 2
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
     qsa = cfg.get("text_config", cfg)["layer_types"].count("full_attention")
     mtp = 0
@@ -1584,7 +1586,7 @@ def revisar_ple_sk(log: pathlib.Path, panel: Panel) -> None:
     """Fila ``llave PLE``: los dos rangos escribieron ``[SK-51] PLE <capa>.layers.1.ple
     por sk51: filas A-B de este rango`` con sus filas de ``FILAS_PLE`` y ninguna
     ``VLLM_Q4_PLE_SK=1 pero`` (una capa que siguio por el fork)."""
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     if os.environ.get("VLLM_Q4_PLE_INT4") == "1":
         # Con la tabla int4g32m la busqueda es SK-90 (fila llave PLE4) y SK-51 no entra.
         sk51 = len(re.findall(r"\[SK-51\] PLE \S+ por sk51", texto))
@@ -1619,7 +1621,7 @@ def revisar_ple_int4(log: pathlib.Path, panel: Panel) -> None:
     int4g32m] tabla de este rango: N filas de 72 B``, con los GiB) con las filas de
     ``FILAS_PLE``, la buscan con SK-90 (``[SK-90] PLE ... por sk90``, DECISIONES fila
     37) y SK-90 hizo su primera busqueda (``[SK-90] PLE ... primera busqueda``)."""
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     vistas = {int(r): (int(n), int(b), donde) for r, n, b, donde in re.findall(
         r"Worker_TP(\d+).*?\[PLE int4g32m\] tabla de este rango: (\d+) filas de "
         r"(\d+) B \(([^)]*)\)", texto)}
@@ -1651,7 +1653,7 @@ def revisar_lm_head(log: pathlib.Path, panel: Panel, bf16: bool,
     int8 rotada; si no (con o sin --lm-head-bf16, que ya no cambia nada), el peso en
     bf16 sin PN139: PN77/PN139 estan cerrados para el Qwen4 (``bf16`` queda por
     compatibilidad)."""
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     por_rango = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 lm_head\] (.*)", texto))
 
     def bien_de(d):
@@ -1689,7 +1691,7 @@ def revisar_barreras(log: pathlib.Path, panel) -> bool:
     import re
 
     vistos = sorted(set(re.findall(r"la barrera de (SK-\d+) llego al tope en la placa (\S+)",
-                                   log.read_text(errors="replace"))))
+                                   registro_servidor.leer(log))))
     ok = not vistos
     panel.anotar(f"barreras     {'ok ' if ok else 'MAL'} "
                  + ("ningun tope de barrera de grilla" if ok else
@@ -1703,7 +1705,7 @@ def revisar_marlin_s16(log: pathlib.Path, panel: Panel) -> bool:
     marlin_s16] cargada si/no`` que escribe el Qwen4 despues de cargar) y cuantas
     veces aparece el aviso de que falta. Ok: cargada en los dos rangos y ningun aviso.
     Sin la extension el Marlin W4A8 va por el kernel de vLLM (mas lento en prefill)."""
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     por_rango = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 marlin_s16\] cargada (\w+)",
                                 texto))
     falta = texto.count("[PN130] falta la extension compilada")
@@ -1722,7 +1724,7 @@ def revisar_lm_head_bf16(log: pathlib.Path, panel: Panel) -> None:
 def revisar_lm_head_int8(log: pathlib.Path, panel: Panel) -> None:
     """Fila ``lm_head`` con --lm-head-int8 y la linea de carga ``[Q4 lm_head int8]``
     de cada rango (carpeta, huellas, filas de la placa y MiB)."""
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     cargas = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 lm_head int8\] (.*)", texto))
     for r in ("0", "1"):
         d = cargas.get(r)
@@ -1736,7 +1738,7 @@ def revisar_lm_head_int8(log: pathlib.Path, panel: Panel) -> None:
 def revisar_ple_proy_int8(log: pathlib.Path, panel: Panel) -> None:
     """Fila ``llave PLE proy int8``: la linea de carga ``[Q4 PLE proy int8]`` en los
     dos rangos, con la capa PLE convertida y la escala de la tabla FP8 doblada."""
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     cargas = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 PLE proy int8\] (.*)", texto))
     ok = set(cargas) == {"0", "1"} and all(
         d.startswith("1 capa(s)") and "(tabla FP8)" in d for d in cargas.values())

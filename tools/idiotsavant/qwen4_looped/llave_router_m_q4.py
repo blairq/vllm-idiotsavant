@@ -9,6 +9,8 @@ router por SK-43bfm (T filas)``) con 1 a 8 filas.
 import pathlib
 import re
 
+import registro_servidor
+
 TP = 2
 _CARGA = re.compile(r"\[Q4 ROUTER M\] rango (\d+): SK-43bfm para 1 a (\d+) filas")
 _PRIMERA = re.compile(
@@ -37,7 +39,7 @@ def revisar_texto(texto: str) -> tuple[bool, str]:
 
 def revisar_router_m(log: pathlib.Path, panel) -> None:
     """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL."""
-    ok, fila = revisar_texto(log.read_text(errors="replace"))
+    ok, fila = revisar_texto(registro_servidor.leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_ROUTER_M=1 no llego entero al modelo: ver {log}")

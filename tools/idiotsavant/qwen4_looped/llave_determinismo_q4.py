@@ -11,6 +11,8 @@ servidor arriba, leyendo su registro EN LOS DOS RANGOS de TP:
 import pathlib
 import re
 
+import registro_servidor
+
 TP = 2
 _TOPK = re.compile(r"Worker_TP(\d+).*?\[Q4 QSA topk\] rango (\d+): seleccion estable "
                    r"por torch\.sort \(primera con (\d+) filas")
@@ -40,7 +42,7 @@ def revisar_texto_fijo(texto: str) -> tuple[bool, str]:
 
 
 def revisar_qsa_topk(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_topk(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_topk(registro_servidor.leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_QSA_TOPK_ESTABLE=1 no llego a los dos rangos: "
@@ -62,7 +64,7 @@ def revisar_texto_orden(texto: str) -> tuple[bool, str]:
 
 
 def revisar_moe_orden(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_orden(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_orden(registro_servidor.leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_MOE_ORDEN_ESTABLE=1 no llego a los dos rangos: "
@@ -80,14 +82,14 @@ def revisar_texto_orden_sk(texto: str) -> tuple[bool, str]:
 
 
 def revisar_moe_orden_sk(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_orden_sk(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_orden_sk(registro_servidor.leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_MOE_ORDEN_SK=1 no llego a los dos rangos: ver {log}")
 
 
 def revisar_triton_fijo(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_fijo(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_fijo(registro_servidor.leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_TRITON_FORCE_FIRST_CONFIG=1 sin efecto en los dos "
@@ -113,7 +115,7 @@ def revisar_texto_volcado(texto: str) -> tuple[bool, str]:
 
 
 def revisar_volcado(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_volcado(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_volcado(registro_servidor.leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_VOLCADO_CAPAS no llego a los dos rangos: ver {log}")
