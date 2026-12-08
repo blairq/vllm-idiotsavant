@@ -386,7 +386,18 @@ def main(argv=None):
     with open(os.path.join(a.salida, "resumen.tsv"), "w") as f:
         f.write("\t".join(RESUMEN) + "\n")
         f.writelines("\t".join(fila) + "\n" for fila in filas)
+    print(orden(filas), flush=True)
     return 0 if pasa else 1
+
+
+def orden(filas) -> str:
+    """Los candidatos de mayor a menor AL de la caminata con el selector (lo que el
+    servidor acepta en greedy): el primero es la toma que mas acierta."""
+    i = RESUMEN.index("al_caminata")
+    puestos = sorted(
+        filas, key=lambda f: -float(f[i]) if f[i] != "nan" else float("inf")
+    )
+    return "orden: " + ", ".join(f"{f[0]} {f[i]}" for f in puestos)
 
 
 if __name__ == "__main__":

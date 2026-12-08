@@ -324,6 +324,43 @@ registro del servidor que los dos rangos resolvieron ese tap (línea `[PN179] ta
 `dflash+tap_TAP`. Sin la llave el tap es el que declare el borrador (hoy ninguno:
 `media`). Se puede sumar a las otras llaves.
 
+**Toma `attn_in_next`** (la de SGLang, rama `qiaolin/qwen4-split-auxcap`, y del parche
+de quant-mind: la entrada de la atención de las capas 20, 24, 28, 32 y 36, en bf16).
+Con los ids que pide el runner (`target_layer_ids + 1`, `eagle3_utils.py`) es el mismo
+tensor que `entrada` mientras la lectura de la HC es bf16; con `--hc-int8` (SK-55 en 1
+fila, SK-81 de 1 a 16 con `--hc-a8`) `entrada` sale de la receta int8 en la
+verificación y de la bf16 en el prefill, y `attn_in_next` la relee en bf16 desde el
+residuo en toda T (`GatedResidual.lectura_bf16`: SK-40bbf + cuBLAS + SK-41bfm, solo en
+las 5 capas de toma). Fila `toma attn`: por rango, la línea `[PN179] attn_in_next:` del
+registro (HC int8 en N de 40 lecturas; con `--hc-int8` tiene que ser 40 de 40 y la toma
+releída, sin la llave 0 y la servida; si no, `MAL` y corta). Comandos (escritos, sin
+correr; con `--candidata`: `q4-w4r368`, A8, HC int8, KV int8, lm_head bf16):
+
+    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py dflash --candidata --tap-hc entrada --exigir-limpio --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/verif_exacta_q4.py dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo
+
+La segunda es el control (la misma toma leída por la HC int8 en la verificación): la
+diferencia de tokens por paso entre las dos es lo que vale releer en bf16 (*estimado*
+~0,1 ms por paso de 8 filas: 5 lecturas bf16 de ~23 us). Tiempo: como una corrida
+`dflash` (arranque 2–5 min + batería ~3 min); `verif_exacta_q4.py` 12–15 min. Prueba
+CPU: `tests/idiotsavant/test_q4_taps.py` (la toma contra transformers, la relectura con
+una HC int8 falsa, `lectura_bf16` igual a `mix`) y `test_pruebas_q4.py`
+(`test_revisar_attn_in_next`).
+
+Offline (puerta G4, sin servidor; CPU o placa, con la referencia en torch): `taps.py`
+vuelca también `attn_in_next` (igual a `entrada` en la referencia), `attn_in` (la
+entrada de la atención de la misma capa) y `attn_in_next2` (la de dos capas después),
+los controles de la tabla de quant-mind (3,26 / 2,04 / 1,99), y con `--a8`
+`attn_in_next_a8` (la lectura con la receta w8a8h16 emulada); `evaluar_taps.py` termina
+con una línea `orden:` de mayor a menor largo aceptado:
+
+    .venv/bin/python tools/idiotsavant/qwen4_looped/taps.py --modelo DATOS/q4-bf16 --ple DATOS/q4-fp8 --ventanas DATOS/calib.eval.npy --trabajo DATOS/t/taps_t1 --salida DATOS/t/taps --a8
+    .venv/bin/python tools/idiotsavant/qwen4_looped/evaluar_taps.py --borrador DATOS/q4-dflash2 --target DATOS/q4-bf16 --taps DATOS/t/taps --salida DATOS/t/taps_g4
+
+(sin correr; `taps.py` y `evaluar_taps.py` todavía no tienen `--fondo` ni fila en el
+panel: antes de correrlos hay que agregárselo con `panel_q4.py`.)
+
 `pruebas_q4.py MODO --ar-moe-i8 --fondo` levanta vLLM con `VLLM_Q4_AR_MOE_I8=1` (la
 suma entre placas de la salida del MoE fuera del runner, por P2P con SK-24bf: int8 por
 grupo de 64 desde 64 filas, bf16 exacta abajo; `vllm/idiotsavant/ar_q4.py`) y comprueba
@@ -420,7 +457,7 @@ de `marlin_utils.py` igual al de siempre con la llave apagada) y
 `tools/idiotsavant/qwen4_looped/llave_a8_q4.py` (fila `llave A8`: q4-w4r servido,
 validado en los dos rangos, lineales por familia contra `layer_types` —30 GDN, 10 QSA,
 40 MoE—, el int8 y el MoE A8 corrieron en los dos; si no, `MAL` y corta). Modo
-`MODO+router_sk+a8` (las llaves en el orden de `llaves_q4.py`). Solo con `base`: con `mtpN` falta un `q4-w4r-mtp` (el tronco rotado y la cabeza MTP bf16) y con `dflash` no se probó (el borrador lee el residuo del tronco, que en q4-w4r está rotado).
+`MODO+router_sk+a8` (las llaves en el orden de `llaves_q4.py`). Solo con `base`: con `mtpN` falta un `q4-w4r-mtp` (el tronco rotado y la cabeza MTP bf16) y con `dflash` no se probó. (Corrección 07-12: el residuo del tronco NO está rotado en `q4-w4r368`: `residual_rotation` es `entrada_q4` con `"hc": "bf16"`, la rotación va plegada en los pesos de cada lineal y SK-42bf rota su entrada adentro; la toma del borrador, la lectura de la HC, sale sin rotar y no hay que des-rotar nada.)
 
 **GEMV W4A8 de decode** (`VLLM_Q4_GEMV=1`, `--gemv`, `vllm/idiotsavant/gemv_q4.py`,
 SK-60, ESTADO "SK-60"): con A8, las lineales del tronco con 1 a 16 filas por un GEMV

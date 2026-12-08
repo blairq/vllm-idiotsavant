@@ -361,6 +361,41 @@ def test_revisar_tap_hc(tmp_path, rangos, ruta, ok):
         assert "MAL" in panel.filas[-1]
 
 
+ATTN = ("(Worker_TP{r} pid=9) INFO 12-07 18:00:00 [model.py:900] [PN179] attn_in_next: "
+        "HC int8 en {n} de 20 lecturas de atencion; la toma es releida en bf16\n")
+
+
+@pytest.mark.parametrize(
+    "por_rango, hc_int8, ok",
+    [
+        ((20, 20), True, True),
+        ((0, 0), False, True),
+        ((20, 20), False, False),
+        ((0, 0), True, False),
+        ((20,), True, False),
+        ((20, 19), True, False),
+    ],
+)
+def test_revisar_attn_in_next(tmp_path, monkeypatch, por_rango, hc_int8, ok):
+    """La fila ``toma attn``: con la HC int8 la toma se relee en bf16 en todas las
+    lecturas de cada rango; sin ella sale la servida."""
+    borrador = tmp_path / "t" / "q4-dflash2-attn_in_next"
+    texto = "".join(TAP.format(r=r, t="attn_in_next") for r in range(2))
+    texto += "".join(ATTN.format(r=r, n=n) for r, n in enumerate(por_rango))
+    texto += RUTA.format(b=borrador)
+    log = tmp_path / "s.log"
+    log.write_text(texto)
+    monkeypatch.setenv("VLLM_Q4_HC_INT8", "1" if hc_int8 else "0")
+    panel = PanelFalso()
+    if ok:
+        pq.revisar_tap_hc(log, panel, "attn_in_next", borrador)
+        assert panel.filas[-1].startswith("toma attn    ok ")
+    else:
+        with pytest.raises(SystemExit):
+            pq.revisar_tap_hc(log, panel, "attn_in_next", borrador)
+        assert panel.filas[-1].startswith("toma attn    MAL")
+
+
 PLE_TP0 = ("(Worker_TP0 pid=1) INFO 12-06 20:00:00 [ple_layer.py:389] [SK-51] PLE "
            "model.language_model.layers.1.ple por sk51: filas 0-80001792 de este rango")
 PLE_TP1 = ("(Worker_TP1 pid=2) INFO 12-06 20:00:00 [ple_layer.py:389] [SK-51] PLE "

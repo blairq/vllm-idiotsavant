@@ -832,6 +832,51 @@ del 06-12 (sin A8 ni HC int8, checkpoint q4-w4) y `datos/t/pruebas.tsv`.
   No sirven para probar que la verificación es exacta: hace falta una prueba con los
   logits por token.
 
+### DFlash2: qué toma lee el borrador (2026-12-07, rama `claude/qwen4-dflash-toma`, sin placa)
+
+Fuente pública de la toma: SGLang, rama `qiaolin/qwen4-split-auxcap` (commit
+`a2cda17034`, `qwen4_exp.py` `_prepare_attn_stage` captura lo que devuelve la lectura de
+atención, PLE incluida; `qwen3_vl.py` pide `target_layer_ids + 1`), y el parche de
+quant-mind para vLLM 0.34 (`attn_in_next` 3,26 tokens por paso; mezclador final 2,40;
+media 2,36; misma capa 2,04; dos capas después 1,99).
+
+- **Nuestra `entrada` ya es esa toma.** El runner pide `target_layer_ids + 1` = 20, 24,
+  28, 32, 36 (`eagle3_utils.py:46`); el tap del id i en `model.py` es el `block_input`
+  de `attn_hyper_connection` de la capa i (después de sumar la PLE, normas por stream,
+  compuerta y promedio), igual que SGLang y que `attn_in_next` de quant-mind. La prueba
+  CPU contra transformers (`test_q4_taps.py`) lo confirma por id, sin corrimiento.
+- Los demás candidatos: `media` y `streamK` son el residuo de 4 streams que deja la capa
+  i−1 sin norma ni compuerta (media = `sum` de quant-mind / 4); `bloque` es la salida del
+  MoE de la capa i−1 (`mlp_out`); `mezclador` es el mezclador final sobre ese residuo
+  (`final_mix`, 2,40). El 1,79–1,94 servido con `media` y el 2,34–2,41 con `entrada`
+  repiten el orden de la tabla de quant-mind (`mean` 2,36 < `attn_in_next` 3,26).
+- **Lo que difiere del entrenamiento** no es el punto de la toma sino la cuenta: con
+  `--hc-int8` la lectura de 1 fila va por SK-55 (w8fh) y con `--hc-a8` la de 1 a 16
+  filas por SK-81 (w8a8h16), así que en la verificación (8 filas) `entrada` sale de la
+  receta int8 y en el prefill (más de 16 filas) de la bf16. El borrador se entrenó con
+  la HC bf16. La toma nueva `attn_in_next` la relee en bf16 desde el residuo en toda T
+  con la HC int8 (`GatedResidual.lectura_bf16`, la cuenta del prefill: SK-40bbf + cuBLAS
+  + SK-41bfm), solo en las 5 capas de toma; sin HC int8 es `entrada` tal cual, gratis.
+  Costo *estimado*: ~0,1 ms por paso de 8 filas (5 lecturas de ~23 us, la medida de
+  cuBLAS con T=8 de arriba), ~1 % de un paso de 11 ms.
+- **Rotación**: ninguna. `q4-w4r368` declara `residual_rotation.modo = entrada_q4` con
+  `"hc": "bf16"`: la rotación está plegada en los pesos de cada lineal y SK-42bf rota
+  la entrada adentro; el residuo y la lectura de la HC salen sin rotar. (COMO_PROBAR
+  decía lo contrario para dflash con `q4-w4r`; corregido.)
+- **Default**: `tap_hc` sigue en `media` si el borrador no declara otro. Con la toma ya
+  identificada conviene que pase a `attn_in_next`; es decisión (DECISIONES), no se cambió.
+- **El 2,41 contra 3,26**: como la toma ya era la buena, la diferencia sale de otra
+  parte (lm_head int4 con entrada int8 en todas las corridas dflash del 06-12, objetivo
+  editado y cuantizado por nosotros, pedidos en español con razonamiento bajo,
+  verificación sin probar). La corrida con `--candidata --tap-hc attn_in_next` y su
+  control con `--tap-hc entrada` (COMO_PROBAR) separan la parte de la HC int8.
+- `verif_exacta_q4.py` no aplicaba `--candidata` ni `--tap-hc` (el borrador quedaba con
+  `media` aunque el nombre de la configuración dijera `+tap_X`): ahora arma el borrador
+  como `pruebas_q4.py` y corre la fila `llave tap`.
+- Offline: `taps.py` vuelca `attn_in_next`, `attn_in`, `attn_in_next2` y, con `--a8`,
+  `attn_in_next_a8` (receta w8a8h16 emulada con `estudio_hc_int8.Lectura`, no bit a bit
+  con SK-81); `evaluar_taps.py` termina con el orden por largo aceptado. Sin correr.
+
 ### Cabeza de salida con rotación y Hessiana (2026-12-07, simulación en CPU)
 
 `cabeza_q4.py todo` (Hessiana de la entrada del lm_head sobre las 368 ventanas de

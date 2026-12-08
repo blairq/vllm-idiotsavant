@@ -21,7 +21,7 @@ son observadores de la referencia capa por capa. Garantiza:
 
 Todo con el modelo chico de ``test_q4_referencia.py``; nada con pesos reales.
 
-    python -m pytest -q --noconftest -p no:cacheprovider \
+    python -m pytest -q --confcutdir=tests/idiotsavant -p no:cacheprovider \
         tests/idiotsavant/test_q4_cresta.py
 """
 
@@ -570,7 +570,12 @@ def test_taps_son_los_tensores_del_modelo_entero(chico, tmp_path, monkeypatch):
                 "entrada": mezcla[c][s]
                 if c == 7
                 else visto[c + 1, "attn_hyper_connection"][1][0][s],
+                "attn_in": visto[c, "attn_hyper_connection"][1][0][s],
+                "attn_in_next2": mezcla[c][s]
+                if c >= 6
+                else visto[c + 2, "attn_hyper_connection"][1][0][s],
             }
+            esperado["attn_in_next"] = esperado["entrada"]
             assert set(esperado) == set(taps.CANDIDATOS)
             for candidato, e in esperado.items():
                 mio = t[f"tap.{candidato}"][:, j]
@@ -579,9 +584,15 @@ def test_taps_son_los_tensores_del_modelo_entero(chico, tmp_path, monkeypatch):
     # Los candidatos no son el mismo tensor con otro nombre.
     t, _ = _leer_taps(tmp_path / "taps", 0)
     nombres = [f"tap.{c}" for c in taps.CANDIDATOS]
+    iguales = {("tap.entrada", "tap.attn_in_next")}  # en la referencia, el mismo
     for a in range(len(nombres)):
         for b in range(a + 1, len(nombres)):
-            distinto = (t[nombres[a]][:, :3] != t[nombres[b]][:, :3]).float().mean()
+            if (nombres[a], nombres[b]) in iguales:
+                assert torch.equal(t[nombres[a]], t[nombres[b]])
+                continue
+            # attn_in_next2 de la capa 6 ya es el mezclador final: hasta la 3
+            k = 2 if "tap.attn_in_next2" in (nombres[a], nombres[b]) else 3
+            distinto = (t[nombres[a]][:, :k] != t[nombres[b]][:, :k]).float().mean()
             assert float(distinto) > 0.9, (nombres[a], nombres[b])
     # En la ultima capa, `entrada` es el mezclador final.
     assert torch.equal(t["tap.entrada"][:, 3], t["tap.mezclador"][:, 3])

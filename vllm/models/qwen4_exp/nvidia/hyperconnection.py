@@ -174,6 +174,33 @@ class GatedResidual(nn.Module):
 
         return hidden_states, block_input, injection
 
+    def lectura_bf16(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """La entrada de la subcapa de ``mix`` en bf16 sobre un residuo ya combinado,
+        tambien con la HC int8: la cuenta del prefill (SK-40bbf + cuBLAS + SK-41bfm con
+        ``hc_sk``), en toda T. [PN179: la toma attn_in_next]"""
+        lin = (
+            self.input_mix_weight_down_block_inject
+            if self.use_combine
+            else self.input_mix_weight_down
+        )
+        up = self.input_mix_weight_up.weight
+        if self.hc_sk:
+            xn = torch.ops.idiotsavant.q4_hc_norma(
+                hidden_states,
+                None,
+                None,
+                self.hc_norm.weight,
+                float(self.config.rms_norm_eps),
+            )[1]
+            z = torch.nn.functional.linear(xn, lin.weight)
+            return torch.ops.idiotsavant.q4_hc_compuerta(z, xn, up)
+        xn = grouped_gemma_rmsnorm(
+            hidden_states, self.hc_norm.weight, self.config.rms_norm_eps, self.hc_count
+        )
+        lora = lin(xn)[..., : self.lora_rank]
+        gate = self.input_mix_weight_up(hc_silu(lora, self.hc_count))
+        return hc_gate_mix(xn, gate, self.hc_count)
+
     def combine_and_mix(
         self,
         hidden_states: torch.Tensor,

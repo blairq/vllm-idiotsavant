@@ -106,7 +106,7 @@ _TAP = "idiotsavant/opciones.py tap_hc (PN179)"
 
 # Los candidatos de tap de un target con hiperconexion (opciones.py TAPS_HC).
 TAPS_HC = ("media", "stream0", "stream1", "stream2", "stream3")
-TAPS_HC += ("entrada", "bloque", "mezclador")
+TAPS_HC += ("entrada", "bloque", "mezclador", "attn_in_next")
 
 # (clave, defecto del fork o _SIN si la lee sin defecto, quien la lee)
 ARRIBA = [
