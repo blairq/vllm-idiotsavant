@@ -78,7 +78,7 @@ bdcb0c278c → 59fcd768f4, 56de247816 → c30184d0d8. Los registros de corridas 
 contenido a los nuevos (`vllm/` idéntico; solo cambia esa línea).
 
 ```congelado
-commit: 58a955d674
+commit: efa808410a
 fila: 59
 ```
 
