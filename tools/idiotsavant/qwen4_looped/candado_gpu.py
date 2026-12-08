@@ -3,7 +3,8 @@
 Las baterias, perfiles, tiempos y capas lo toman antes de mirar las placas y lo
 tienen hasta bajar el servidor (hasta que termina el proceso); los tests de kernels
 de ``tests/idiotsavant`` lo piden sin esperar (``conftest.py``). Si lo tiene otro, no
-se arranca: la fila nombra al dueno.
+se arranca: la fila nombra al dueno. ``lanzar_q4.py`` y ``pruebas_q4.py`` con
+``--fondo`` hacen cola: esperan el candado y los trabajos pesados (``espera``).
 
 Es un ``flock`` sobre ``datos/t/gpu.lock`` del proyecto (fuera de los arboles de git,
 el mismo para todos los worktrees) o sobre la ruta de ``Q4_GPU_CANDADO``. El sistema
@@ -173,27 +174,117 @@ def tomar_o_heredar(nombre: str) -> str:
         raise
 
 
-def antes_del_fondo() -> None:
+ESPERA = 4 * 3600
+PAUSA = 15.0
+COLA = "Q4_GPU_COLA"
+
+
+def espera_de_cola() -> float:
+    """``ESPERA`` en el proceso de fondo de un ``antes_del_fondo(cola=True)``; 0 (no
+    se espera) en cualquier otro."""
+    return ESPERA if os.environ.get(COLA) == "1" else 0
+
+
+def _mmss(s: float) -> str:
+    return f"{int(s) // 60}:{int(s) % 60:02d}"
+
+
+def antes_del_fondo(cola: bool = False) -> None:
     """Con ``--fondo``, antes de desprenderse: si esta tomado, o si hay otro trabajo
     pesado andando (``revisar_trabajos``), sale aca mismo en vez de dejarlo para la
-    fila del proceso de fondo."""
+    fila del proceso de fondo. Con ``cola`` no sale: el proceso de fondo los espera
+    (``tomar_en_panel`` con ``espera_de_cola()``, que el proceso de fondo hereda por
+    ``COLA``) y aca solo se avisa."""
     dueno = quien()
-    if dueno is not None and not heredado(dueno):
-        raise SystemExit(f"no se arranca: la GPU la tiene {dueno} (candado {ruta()})")
-    revisar_trabajos()
+    ocupado = dueno is not None and not heredado(dueno)
+    if not cola:
+        if ocupado:
+            raise SystemExit(f"no se arranca: la GPU la tiene {dueno} (candado "
+                             f"{ruta()})")
+        revisar_trabajos()
+        return
+    os.environ[COLA] = "1"
+    if ocupado:
+        print(f"en cola: la GPU la tiene {dueno}; arranca sola cuando la suelte",
+              flush=True)
+    pesados = trabajos_pesados()
+    if pesados:
+        print("en cola: trabajos pesados andando: " + " | ".join(pesados), flush=True)
 
 
-def tomar_en_panel(panel, nombre: str) -> None:
+def tomar_en_panel(panel, nombre: str, espera: float = 0,
+                   liviano: bool = False) -> bool:
     """Fila ``candado``: ok con la ruta, o MAL con el dueno y no se arranca; despues la
-    fila ``memoria`` (``revisar_trabajos``)."""
-    try:
-        r = tomar(nombre)
-    except Ocupado as e:
-        panel.anotar(f"candado      MAL la GPU la tiene {e.dueno} ({e.ruta})")
-        panel.cerrar()
-        raise SystemExit(f"no se arranca: {e}") from None
+    fila ``memoria`` (``revisar_trabajos``; ``liviano``, lo que no carga el modelo:
+    ``revisar_memoria_libre``). Con ``espera`` (s), lo tomado por otro y los scopes
+    pesados nuestros se esperan (filas ``espera``) hasta ese tope en total. Dice si
+    espero: el arbol pudo cambiar mientras tanto y la fila ``codigo`` se repite."""
+    t0, avisado = time.time(), False
+    while True:
+        try:
+            r = tomar(nombre)
+            break
+        except Ocupado as e:
+            if time.time() - t0 >= espera:
+                tras = f" tras esperar {_mmss(espera)}" if espera else ""
+                panel.anotar(f"candado      MAL la GPU la tiene {e.dueno} ({e.ruta})"
+                             + tras)
+                panel.cerrar()
+                raise SystemExit(f"no se arranca{tras}: {e}") from None
+            if not avisado:
+                panel.anotar(f"espera       ··· la placa la tiene {e.dueno}: se "
+                             "espera a que la suelte")
+                panel.etapa("esperando la placa", espera)
+                avisado = True
+            time.sleep(PAUSA)
+    if avisado:
+        panel.anotar(f"espera       ok  se solto despues de {_mmss(time.time() - t0)}")
     panel.anotar(f"candado      ok  {r} ({nombre}, pid {os.getpid()})")
-    revisar_trabajos(panel)
+    # Se esperan los trabajos nuestros (scopes con tope), que terminan solos; un
+    # proceso grande ajeno no se espera: corta lo que carga el modelo (como antes) y
+    # lo liviano arranca si la RAM libre alcanza.
+    pesados = scopes_con_tope() if espera or liviano else []
+    if pesados and espera:
+        t1 = time.time()
+        panel.anotar("espera       ··· trabajos pesados andando: " + " | ".join(pesados)
+                     + ": se espera a que terminen (con el candado tomado)")
+        panel.etapa("esperando trabajos", max(espera - (t1 - t0), 0))
+        while pesados and time.time() - t0 < espera:
+            time.sleep(PAUSA)
+            pesados = scopes_con_tope()
+        if not pesados:
+            panel.anotar(f"espera       ok  terminaron despues de "
+                         f"{_mmss(time.time() - t1)}")
+        avisado = True
+    if liviano and not pesados:
+        revisar_memoria_libre(panel)
+    else:
+        revisar_trabajos(panel)
+    return avisado
+
+
+MINIMO_LIBRE = 8 << 30
+
+
+def memoria_libre() -> int:
+    """``MemAvailable`` del host en bytes."""
+    texto = pathlib.Path("/proc/meminfo").read_text()
+    return int(re.search(r"^MemAvailable:\s+(\d+) kB", texto, re.M).group(1)) << 10
+
+
+def revisar_memoria_libre(panel) -> None:
+    """Fila ``memoria`` de lo que no carga el modelo (pruebas de kernel, herramientas
+    de placa): un proceso grande ajeno no corta si quedan ``MINIMO_LIBRE`` libres; la
+    fila lo nombra."""
+    grandes, libre = procesos_grandes(), memoria_libre()
+    bien = libre >= MINIMO_LIBRE
+    fila = (f"{libre / 2**30:.1f} GiB libres (minimo {MINIMO_LIBRE >> 30}, sin cargar "
+            "el modelo)" + ("; aviso, procesos grandes: " + " | ".join(grandes)
+                            if grandes else ""))
+    panel.anotar(f"memoria      {'ok ' if bien else 'MAL'} {fila}")
+    if not bien:
+        panel.cerrar()
+        raise SystemExit(f"no se arranca: {fila}")
 
 
 def placas_ocupadas() -> list[int]:
@@ -206,8 +297,13 @@ def placas_ocupadas() -> list[int]:
         for i in range(pynvml.nvmlDeviceGetCount())]
 
 
-def revisar_placas(panel, que: str = "no se arranca") -> None:
-    ocupadas = placas_ocupadas()
+def revisar_placas(panel, que: str = "no se arranca", espera: float = 0) -> None:
+    """Con ``espera`` (s) se reintenta: los procesos del dueno anterior pueden tardar
+    unos segundos en soltar las placas despues de soltar el candado."""
+    t0, ocupadas = time.time(), placas_ocupadas()
+    while any(ocupadas) and time.time() - t0 < espera:
+        time.sleep(min(PAUSA, 5.0))
+        ocupadas = placas_ocupadas()
     panel.anotar(f"placas       {'ok ' if not any(ocupadas) else 'MAL'} procesos de "
                  f"computo por placa {ocupadas}")
     if any(ocupadas):

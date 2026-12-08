@@ -11,7 +11,9 @@ propio pytest. Sin ``--cpu`` toma el candado de la placa (lo que antes era
 ``kernel_q4.py``, que queda como alias). Con ``--cpu``: esconde las placas
 (``CUDA_VISIBLE_DEVICES=""``), no toma el candado y, si lo tiene otro (una corrida del
 modelo, una prueba de kernel), espera a que se suelte antes de empezar: nada de CPU
-pesado mientras arranca o mide el servidor.
+pesado mientras arranca o mide el servidor. Sin ``--cpu`` hace cola igual: espera el
+candado y, ya tomado, que terminen los trabajos pesados de CPU (filas ``espera``; tope
+``--espera``).
 
 ``herramienta`` corre una herramienta nuestra NOMBRADA en ``HERRAMIENTAS`` (no un shell
 libre) con sus argumentos, con el candado solo si usa la placa.
@@ -48,6 +50,7 @@ RAIZ = pathlib.Path(__file__).resolve().parents[3]
 PRUEBAS = RAIZ / "tests" / "idiotsavant"
 SALIDA = candado_gpu.datos() / "t" / "lanzar"
 FONDO = "Q4_LANZAR_FONDO"
+GRACIA_PLACAS = 120
 # "fila ..." al principio o pegada a los puntos de pytest; no "1 fila por ..."
 FILAS = r"(?:^|(?<=[.sFExX]))(?P<fila>fila .*)"
 
@@ -75,6 +78,7 @@ class Herramienta:
     script: str          # en tools/idiotsavant/qwen4_looped o tools/idiotsavant
     placa: bool          # toma el candado de la GPU
     ayuda: str
+    modelo: bool = False  # carga el modelo: un proceso grande ajeno la frena
 
 
 # Las herramientas largas sin --fondo propio. Las que ya lo tienen (pruebas_q4,
@@ -92,7 +96,8 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "medir_cresta": Herramienta("medir_cresta.py", False, "cresta por subcapa"),
     "ruteo": Herramienta("ruteo.py", False, "conteo de ruteo del MoE"),
     "taps": Herramienta("taps.py", False, "candidatos de tap del borrador"),
-    "evaluar_taps": Herramienta("evaluar_taps.py", True, "puerta G4 de los taps"),
+    "evaluar_taps": Herramienta("evaluar_taps.py", True, "puerta G4 de los taps",
+                                modelo=True),
     "capa_expertos": Herramienta("capa_expertos_q4.py", False,
                                  "error int4 de los expertos de una capa"),
     "capas_pares": Herramienta("capas_pares_q4.py", False,
@@ -125,7 +130,8 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                                    "plan de la captura de DFlash2 (planear; "
                                    "capturar va con su --fondo)"),
     "entrenar_dflash2": Herramienta("entrenar_dflash2_q4.py", True,
-                                    "reentrena o evalua el borrador DFlash2"),
+                                    "reentrena o evalua el borrador DFlash2",
+                                    modelo=True),
     "ptx_recursos": Herramienta("../ptx_recursos.py", False,
                                 "registros y shared de los kernels"),
     "ptx_sin_fp": Herramienta("../ptx_sin_fp.py", False, "FP en PTX y SASS"),
@@ -219,7 +225,7 @@ def _desprender(a: argparse.Namespace, avance: pathlib.Path, placa: bool) -> Non
     no lo ve). El tope va en el scope de cada hijo (``con_tope``), que si cuenta."""
     if a.fondo:
         if placa:
-            candado_gpu.antes_del_fondo()
+            candado_gpu.antes_del_fondo(cola=True)
         os.environ[FONDO] = "1"
         os.environ.pop("Q4_MEMORIA", None)
     al_fondo(avance)
@@ -253,8 +259,10 @@ def correr_pruebas(a: argparse.Namespace) -> None:
             esperar_candado(panel, a.espera)
             env = {"CUDA_VISIBLE_DEVICES": ""}
         else:
-            candado_gpu.tomar_en_panel(panel, f"lanzar_q4 {nombre}")
-            candado_gpu.revisar_placas(panel, "no se prueba")
+            if candado_gpu.tomar_en_panel(panel, f"lanzar_q4 {nombre}", a.espera,
+                                          liviano=True):
+                llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+            candado_gpu.revisar_placas(panel, "no se prueba", GRACIA_PLACAS)
             env = {"PATH": "/usr/local/cuda/bin:" + os.environ.get("PATH", "")}
         for prueba in lista:
             log = carpeta / f"salida_{prueba.stem}.log"
@@ -302,8 +310,10 @@ def correr_herramienta(a: argparse.Namespace) -> None:
     try:
         llaves_q4.revisar_codigo(panel, a.exigir_limpio)
         if h.placa:
-            candado_gpu.tomar_en_panel(panel, f"lanzar_q4 {a.nombre}")
-            candado_gpu.revisar_placas(panel, "no se corre")
+            if candado_gpu.tomar_en_panel(panel, f"lanzar_q4 {a.nombre}", a.espera,
+                                          liviano=not h.modelo):
+                llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+            candado_gpu.revisar_placas(panel, "no se corre", GRACIA_PLACAS)
             env = {}
         else:
             esperar_candado(panel, a.espera)
@@ -333,8 +343,9 @@ def parser() -> argparse.ArgumentParser:
     comunes = argparse.ArgumentParser(add_help=False)
     comunes.add_argument("--tope", type=float, default=1800, help="tope (s)")
     comunes.add_argument("--memoria", default="12G", help="MemoryMax del scope")
-    comunes.add_argument("--espera", type=float, default=4 * 3600,
-                         help="sin placa: cuanto esperar el candado (s)")
+    comunes.add_argument("--espera", type=float, default=candado_gpu.ESPERA,
+                         help="cuanto esperar el candado y, con placa, los trabajos "
+                         "pesados (s)")
     comunes.add_argument("--exigir-limpio", action="store_true")
     comunes.add_argument("--fondo", action="store_true",
                          help="correr desprendido y volver (obligatorio)")

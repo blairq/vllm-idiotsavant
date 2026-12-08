@@ -31,6 +31,8 @@ def candado(tmp_path, monkeypatch):
     monkeypatch.setenv(candado_gpu.VARIABLE, str(tmp_path / "gpu.lock"))
     monkeypatch.delenv(candado_gpu.HEREDADO, raising=False)
     monkeypatch.setattr(candado_gpu, "trabajos_pesados", lambda: [])
+    monkeypatch.setattr(candado_gpu, "scopes_con_tope", lambda: [])
+    monkeypatch.setattr(candado_gpu, "procesos_grandes", lambda: [])
     yield tmp_path / "gpu.lock"
     candado_gpu.soltar()
 
@@ -78,6 +80,89 @@ def test_fila_mal_y_no_arranca(otro_dueno):
     assert filas[-1] == "cerrado"
     with pytest.raises(SystemExit, match="no se arranca: la GPU la tiene"):
         candado_gpu.antes_del_fondo()
+
+
+def _panel_que_anota(filas):
+    return type("P", (), {"anotar": lambda s, t: filas.append(t),
+                          "cerrar": lambda s: filas.append("cerrado"),
+                          "etapa": lambda s, f, t: filas.append(f"etapa {f}")})()
+
+
+def test_en_cola_espera_al_dueno_y_arranca_solo(otro_dueno, monkeypatch):
+    """Una tanda de placa con --fondo ya no se rechaza si la placa esta tomada: hace
+    cola (fila espera) y arranca cuando el dueno la suelta."""
+    import threading
+
+    monkeypatch.setenv(candado_gpu.COLA, "0")
+    candado_gpu.antes_del_fondo(cola=True)          # no sale: avisa y deja la marca
+    assert candado_gpu.espera_de_cola() == candado_gpu.ESPERA
+    monkeypatch.setattr(candado_gpu, "PAUSA", 0.05)
+    threading.Timer(0.3, otro_dueno.kill).start()
+    filas = []
+    assert candado_gpu.tomar_en_panel(_panel_que_anota(filas), "lanzar_q4 x", 30)
+    assert filas[0].startswith("espera       ··· la placa la tiene bateria de prueba")
+    assert filas[2].startswith("espera       ok  se solto despues de ")
+    assert filas[3].startswith("candado      ok ")
+    assert filas[-1].startswith("memoria      ok ")
+
+
+def test_en_cola_espera_los_trabajos_pesados(candado, monkeypatch):
+    """Con el candado tomado, un trabajo pesado de CPU nuestro andando se espera; sin
+    cola (espera 0) se corta como antes."""
+    pesados = iter([["q4-pytest-x.scope (usa 2.0 de 12 GiB): pytest"]] * 2)
+    monkeypatch.setattr(candado_gpu, "scopes_con_tope", lambda: next(pesados, []))
+    monkeypatch.setattr(candado_gpu, "PAUSA", 0.01)
+    filas = []
+    assert candado_gpu.tomar_en_panel(_panel_que_anota(filas), "lanzar_q4 x", 30)
+    assert filas[1].startswith("espera       ··· trabajos pesados andando: q4-pytest")
+    assert filas[3].startswith("espera       ok  terminaron despues de ")
+    assert filas[-1].startswith("memoria      ok ")
+    candado_gpu.soltar()
+    monkeypatch.setattr(candado_gpu, "trabajos_pesados", lambda: ["q4-y.scope"])
+    with pytest.raises(SystemExit, match="trabajos pesados andando"):
+        candado_gpu.tomar_en_panel(_panel_que_anota([]), "lanzar_q4 x")
+
+
+AJENO = "pid 8491 (4.2 GiB): java -jar forge.jar"
+
+
+def test_proceso_ajeno_no_frena_lo_liviano_si_alcanza_la_ram(candado, monkeypatch):
+    """Una prueba de kernel arranca con un proceso grande ajeno si quedan 8 GiB
+    libres (fila con el numero y el proceso nombrado); sin eso, MAL."""
+    monkeypatch.setattr(candado_gpu, "procesos_grandes", lambda: [AJENO])
+    monkeypatch.setattr(candado_gpu, "memoria_libre", lambda: 20 << 30)
+    filas = []
+    assert not candado_gpu.tomar_en_panel(_panel_que_anota(filas), "x", 30,
+                                          liviano=True)
+    assert filas[-1].startswith("memoria      ok  20.0 GiB libres (minimo 8")
+    assert AJENO in filas[-1]
+    candado_gpu.soltar()
+    monkeypatch.setattr(candado_gpu, "memoria_libre", lambda: 6 << 30)
+    filas = []
+    with pytest.raises(SystemExit, match="6.0 GiB libres"):
+        candado_gpu.tomar_en_panel(_panel_que_anota(filas), "x", 30, liviano=True)
+    assert filas[-2].startswith("memoria      MAL 6.0 GiB libres")
+
+
+def test_proceso_ajeno_frena_la_corrida_del_modelo(candado, monkeypatch):
+    """Lo que carga el modelo (pruebas_q4 y compania) no afloja: el proceso grande
+    ajeno corta aunque sobre RAM, sin esperarlo."""
+    monkeypatch.setattr(candado_gpu, "procesos_grandes", lambda: [AJENO])
+    monkeypatch.setattr(candado_gpu, "trabajos_pesados", lambda: [AJENO])
+    monkeypatch.setattr(candado_gpu, "memoria_libre", lambda: 60 << 30)
+    filas = []
+    with pytest.raises(SystemExit, match="trabajos pesados andando.*pid 8491"):
+        candado_gpu.tomar_en_panel(_panel_que_anota(filas), "pruebas_q4 base", 30)
+    assert not any(f.startswith("espera") for f in filas)
+
+
+def test_en_cola_se_rinde_al_tope(otro_dueno, monkeypatch):
+    monkeypatch.setattr(candado_gpu, "PAUSA", 0.05)
+    filas = []
+    with pytest.raises(SystemExit, match="tras esperar"):
+        candado_gpu.tomar_en_panel(_panel_que_anota(filas), "lanzar_q4 x", 0.2)
+    assert filas[-2].startswith("candado      MAL la GPU la tiene bateria de prueba")
+    assert filas[-1] == "cerrado"
 
 
 def test_tomado_queda_el_dueno_y_se_suelta(candado):
