@@ -595,6 +595,7 @@ def main() -> None:
         codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio) or {}
         llaves_q4.revisar_vllm(panel)
         candado_gpu.tomar_en_panel(panel, f"pensar_q4 {config}")
+        candado_gpu.revisar_placas(panel)
         llaves_q4.prender(a, ya_arriba=False, datos=datos)
         medir(a, datos, panel, config, codigo)
     finally:
