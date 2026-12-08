@@ -89,12 +89,16 @@ cuantización (0,027–0,033). El camino sin DFlash2 está congelado; esto es pa
 dueño decida. Qué cambia entre los dos caminos, por lectura:
 
 - **GDN (30 capas), el sospechoso principal.** El prefill va por FLA en trozos
-  (`third_party/flash_linear_attention/ops/chunk_delta_h.py`): el estado de cada trozo
-  de 64 se guarda en bf16 (`h = k.new_empty(...)`, l. 352) y la recurrencia lo usa
-  pasado a bf16 (`tl.trans(b_h1).to(b_w.dtype)`, l. 178; `v_new` en bf16, l. 274). El
-  decode (SK-70/SK-71) lleva el estado en fp32 de punta a punta. No es solo el orden de
-  las sumas: el prefill redondea el estado a 8 bits de mantisa en cada trozo y en cada
-  capa, y el decode no.
+  (`third_party/flash_linear_attention/ops/chunk_delta_h.py`). El estado llevado de
+  trozo a trozo queda en fp32: los registros `b_h1` (l. 88, actualizado en l. 280),
+  `h0` leído en fp32 (l. 115) y `final_state` en fp32 (l. 353-354); el caché del
+  estado es fp32 (`mamba_ssm_dtype: float32`). Lo bf16 del prefill son tres cosas por
+  trozo de 64: la copia de salida del estado de cada trozo (`h`, l. 352, guardada en
+  l. 162/172, la que leen las salidas), el producto w·h (`tl.trans(b_h1).to(b_w.dtype)`,
+  l. 178) y `v_new` (l. 274). El decode (SK-70/SK-71) lleva todo en fp32. Así que el
+  estado no se redondea en sí, pero la corrección que entra en cada trozo (`v_new`,
+  por w·h en bf16) y la salida de cada trozo sí: redondeos de 8 bits de mantisa que el
+  decode no tiene, por trozo y por capa.
 - **A8 (amplificador, no fuente).** La escala es por fila: con la misma entrada da lo
   mismo. Pero cualquier diferencia de un ulp antes de un GEMM puede cambiar el
   redondeo a int8 de algún canal (un paso de la escala, ~0,4 % del máximo de la fila),

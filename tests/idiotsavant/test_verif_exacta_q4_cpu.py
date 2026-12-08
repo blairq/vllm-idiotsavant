@@ -150,14 +150,86 @@ def test_vara_one_row_against_one_row_by_another_path(modelo, tmp_path):
     panel = Panel()
     capt = V.generar_con_volcado(ServidorA(modelo, carpeta, LISTA), panel, ventanas,
                                  carpeta, V.MINIMO_GENERADOS, 60)
-    res = V.referencias(ServidorB(modelo), panel, capt, 60, vara=5)
+    res = V.referencias(ServidorB(modelo), panel, capt, 60, vara=[5, 9])
     todo = V.juntar(res)
     assert float(todo["kl_vara"].max()) < 1e-6 and todo["top1_vara"].all()
-    assert any(f.startswith("vara ventana 2 ") for f in panel.filas), panel.filas
+    assert (todo["kl_vara"] == todo["kl_vara_5"]).all()
+    assert float(todo["kl_vara_9"].max()) < 1e-6 and todo["top1_vara_9"].all()
+    assert any(f.startswith("vara ventana 2 (una fila con 9 ") for f in panel.filas)
+    assert any(f.startswith("eco vara D=9 ventana 1 ok ") for f in panel.filas)
     assert any(f.startswith("vara por fila 7:") for f in V.analizar(todo))
     assert all(" ok " in f for f in panel.filas if f.startswith(("eco", "decode")))
     p = V.pedidos_vara([{"ids": list(range(10)), "P": 3, "filas": [0]}], 5)[0]
     assert (p["P"], p["desp"]) == (1, 2)
+
+
+class ServidorBGenera(ServidorB):
+    """El arranque B de --solo-vara tambien genera las filas (greedy, una por paso)."""
+
+    def generar(self, nombre, ids, max_tokens, limite):
+        seq = list(ids)
+        for _ in range(max_tokens):
+            seq.append(int(self.logits(seq).argmax()))
+        self.pasos += max_tokens
+        self.uno += max_tokens - 1
+        return {"ids": seq[len(ids):], "generados": max_tokens}
+
+
+def test_vara_by_length_without_the_verification_start(modelo):
+    """--solo-vara --largos: per window, the greedy rows and one ``vara largo L (D=..)``
+    row per D (also D longer than the prompt: everything after token 0 by decode); on
+    the exact model both paths agree and every forced token is a one-token step."""
+    rng = np.random.default_rng(3)
+    ventanas = [list(map(int, rng.integers(320, size=n))) for n in (20, 30)]
+    panel = Panel()
+    res = V.por_largos(ServidorBGenera(modelo), panel, ventanas, 4, [3, 25], 60)
+    assert [int(m["largo"]) for m in res] == [20, 30]
+    for m in res:
+        for d in (3, 25):
+            assert len(m[f"kl_{d}"]) == 4 and float(m[f"kl_{d}"].max()) < 1e-6
+            assert m[f"top1_{d}"].all()
+    for L in (20, 30):
+        assert any(f.startswith(f"vara largo {L} (D=25): 4 filas, KL media ")
+                   for f in panel.filas), panel.filas
+        assert f"eco largo {L} ok 3/3 pedidos con generados = forzados, 4 filas" \
+            in panel.filas
+    assert any(f.startswith("decode uno por vez ok ") for f in panel.filas)
+
+
+def test_window_of_exact_length_keeps_template_and_request():
+    """--largos L: exactly L ids; the chat template head, the request and the template
+    tail stay whole, only the repeated document is cut."""
+    class Tk:
+        def apply_chat_template(self, msgs, **_):
+            return [1, 2] + [ord(c) for c in msgs[0]["content"]] + [3, 4]
+
+    pedido = "resume"
+    for largo in (40, 333):
+        ids = V.ventana_de_largo(Tk(), largo, "documento de prueba", pedido)
+        cola = [ord(c) for c in "\n---\n\n" + pedido] + [3, 4]
+        assert len(ids) == largo and ids[:2] == [1, 2] and ids[-len(cola):] == cola
+    with pytest.raises(ValueError):
+        V.ventana_de_largo(Tk(), 10, "documento de prueba", pedido)
+
+
+def test_vara_lengths_and_rows_arguments():
+    """--vara 8,2048 takes several D (one int still works); --largos needs
+    --solo-vara, which needs --vara; the longest window must fit the served length."""
+    ap = V.parser()
+    a = ap.parse_args(["dflash", "--vara", "8,2048", "--solo-vara", "--largos",
+                       "2000,120000", "--filas", "4"])
+    assert (a.vara, a.largos, a.filas) == ([8, 2048], [2000, 120000], 4)
+    assert V.validar_vara(a) == "+vara8-2048+solo4+largos2000-120000"
+    assert V.validar_vara(ap.parse_args(["dflash", "--vara", "8"])) == "+vara8"
+    assert V.varas_de(8) == [8] and V.varas_de(0) == []
+    for args in (["--largos", "2000"], ["--solo-vara"], ["--solo-vara", "--vara", "8",
+                 "--largos", str(V.LARGO_MAXIMO - 10)]):
+        with pytest.raises(SystemExit):
+            V.validar_vara(ap.parse_args(["dflash", *args]))
+    with pytest.raises(SystemExit):
+        ap.parse_args(["dflash", "--vara", "8,0"])
+    pref, dec = V.costo_largos([100], 4, [8, 2048])
+    assert pref == 2 * 100 + 92 + 1 and dec == 2 * 4 + 1 + (8 + 5) + (99 + 5)
 
 
 def _scored(kl, top1, kl_vara=None, top1_vara=None):

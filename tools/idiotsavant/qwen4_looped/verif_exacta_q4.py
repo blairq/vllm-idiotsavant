@@ -28,6 +28,11 @@ rechazadas aparte): KL(ref || verif) sobre el top-20 de la referencia
 > 0,05 y el top-1 coincide en >= 99,5 % de las filas (tolerancia propuesta, sin medir el
 ruido: T filas y una fila usan distinto P en sk46 y otro orden de suma). Resultado por
 fila en ``datos/t/verif/verif_CONFIG.npz``.
+
+``--solo-vara --largos L,... --filas N --vara D,...``: solo el arranque B (con la
+receta de ``--candidata`` revisada ahi); por largo, N tokens greedy y la fila
+``vara largo L (D=...)``: la referencia (prefill hasta L) contra los ultimos D tokens
+del prompt por decode de una fila (``por_largos``).
 """
 
 from __future__ import annotations
@@ -71,6 +76,10 @@ def propias_del_arranque(arranque: str, carpeta: pathlib.Path) -> dict[str, str]
         return {}
     raise ValueError(f"arranque {arranque!r}: A o B")
 PRESUPUESTO_INDEXADOR = 2051
+LARGO_MAXIMO = 131072                        # --max-model-len de servir_q4.sh
+# Para la fila del plan de --largos, sin medir a largo: prefill de 10k a 8.614 tok/s
+# (DECISIONES 26), mas lento a 120k; decode de base a 157 tok/s con contexto corto.
+PREFILL_TOK_S, DECODE_PASOS_S = 5000, 100
 TOKENS = 96
 MINIMO_GENERADOS = 32
 K = 20
@@ -231,6 +240,57 @@ def pedidos_vara(pedidos: list[dict], d: int) -> list[dict]:
     return out
 
 
+def varas_de(vara) -> list[int]:
+    """``--vara``: un entero (0 = sin vara) o una lista de D."""
+    if isinstance(vara, int):
+        return [vara] if vara else []
+    return list(vara or [])
+
+
+def enteros(texto: str) -> list[int]:
+    """``8,2048`` -> [8, 2048] (``--vara`` y ``--largos``); cada uno > 0."""
+    out = [int(t) for t in texto.split(",") if t.strip()]
+    if not out or min(out) <= 0:
+        raise argparse.ArgumentTypeError(f"{texto!r}: enteros > 0 separados por coma")
+    return out
+
+
+def _comun(a: list[int], b: list[int]) -> int:
+    n = 0
+    while n < min(len(a), len(b)) and a[n] == b[n]:
+        n += 1
+    return n
+
+
+def ventana_de_largo(tk, largo: int, documento: str, pedido: str) -> list[int]:
+    """``prompt_ids`` de exactamente ``largo`` tokens: el documento repetido y cortado
+    por ids, con la plantilla de la cabeza y el pedido (y la plantilla del final)
+    enteros. La cabeza y la cola son lo que comparte con el prompt sin documento."""
+    cola_txt = "\n---\n\n" + pedido
+    vacio = prompt_ids(tk, cola_txt)
+    por_copia = max(1, len(prompt_ids(tk, documento + cola_txt)) - len(vacio))
+    copias = largo // por_copia + 2
+    lleno = prompt_ids(tk, "\n\n".join([documento] * copias) + cola_txt)
+    h = _comun(lleno, vacio)
+    t = min(_comun(lleno[::-1], vacio[::-1]), len(vacio) - h)
+    medio = lleno[h:len(lleno) - t]
+    falta = largo - h - t
+    if not 0 < falta <= len(medio):
+        raise ValueError(f"largo {largo}: cabeza {h} y cola {t} tokens, documento "
+                         f"{len(medio)}")
+    return lleno[:h] + medio[:falta] + lleno[len(lleno) - t:]
+
+
+def costo_largos(largos: list[int], filas: int, varas: list[int]) -> tuple[int, int]:
+    """(tokens de prefill, pasos de decode) de ``por_largos``: por largo, la
+    generacion y la referencia (prefill de L) y cada vara (prefill de L - D)."""
+    pref = dec = 0
+    for L in largos:
+        pref += 2 * L + sum(max(1, L - d) for d in varas)
+        dec += 2 * filas + 1 + sum(L - max(1, L - d) + filas + 1 for d in varas)
+    return pref, dec
+
+
 def comparar(ref_ids, ref_lp, ids2, lp2) -> tuple[np.ndarray, np.ndarray]:
     """KL(ref || otra referencia de top-k) por fila y top-1 igual."""
     otro = {"top_ids": ids2, "top_lp": lp2, "lp_real": lp2[:, 0].copy(),
@@ -358,11 +418,15 @@ def juntar(res: list[dict]) -> dict:
     return todo
 
 
+def _kl_texto(kl: np.ndarray, top1: np.ndarray) -> str:
+    return (f"KL media {kl.mean():.2e} mediana {np.median(kl):.2e} max "
+            f"{kl.max():.2e}, top-1 {100 * top1.mean():.1f} %")
+
+
 def _resumen(kl: np.ndarray, top1: np.ndarray) -> str:
     if len(kl) == 0:
         return "0"
-    return (f"{len(kl)}: KL media {kl.mean():.2e} mediana {np.median(kl):.2e} max "
-            f"{kl.max():.2e}, top-1 {100 * top1.mean():.1f} %")
+    return f"{len(kl)}: {_kl_texto(kl, top1)}"
 
 
 def analizar(todo: dict) -> list[str]:
@@ -411,13 +475,15 @@ def analizar(todo: dict) -> list[str]:
 
 
 def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
-                guardar=None, vara: int = 0) -> list[dict]:
+                guardar=None, vara: int | list[int] = 0) -> list[dict]:
     """Arranque B: los pedidos de una fila por camino; el puntaje por ventana.
     ``guardar(resultados)`` se llama tras cada ventana (lo hecho queda en disco).
-    ``vara`` > 0: ademas, los mismos pedidos con los ultimos ``vara`` tokens de la
-    historia por decode (``pedidos_vara``) y la KL entre las dos referencias de una
-    fila (``kl_vara``, ``top1_vara``): cuanto difiere una fila de si misma por otro
-    camino, la vara contra la que se lee la de la verificacion."""
+    ``vara`` D > 0 (o una lista de D): ademas, los mismos pedidos con los ultimos D
+    tokens de la historia por decode (``pedidos_vara``) y la KL entre las dos
+    referencias de una fila (``kl_vara``, ``top1_vara`` con la primera D; con mas de
+    una, tambien ``kl_vara_D``, ``top1_vara_D``): cuanto difiere una fila de si misma
+    por otro camino, la vara contra la que se lee la de la verificacion."""
+    varas = varas_de(vara)
     antes = pasos_por_tamano(s.texto_metricas())
     resultados, n_pedidos, forzados = [], 0, 0
 
@@ -434,8 +500,9 @@ def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
         filas = armar_filas(cap["pasos"], cap["secuencia"])
         pedidos = pedidos_referencia(filas, cap["secuencia"])
         tandas = [("referencia", pedidos)]
-        if vara:
-            tandas.append(("vara", pedidos_vara(pedidos, vara)))
+        for d in varas:
+            tandas.append(("vara" if len(varas) == 1 else f"vara D={d}",
+                           pedidos_vara(pedidos, d)))
         refs = []
         for que, ps in tandas:
             ref_ids, ref_lp, bien = referencia_de(ps, correr(ps, w, que), len(filas))
@@ -449,12 +516,15 @@ def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
             refs.append((ref_ids, ref_lp))
         (ref_ids, ref_lp), *otra = refs
         m = puntuar(filas, ref_ids, ref_lp)
-        panel.anotar(fila_panel(f"verif ventana {w + 1}", m, aviso=bool(vara))[1])
-        if otra:
-            m["kl_vara"], m["top1_vara"] = comparar(ref_ids, ref_lp, *otra[0])
-            panel.anotar(f"vara ventana {w + 1} (una fila con {vara} tokens de historia"
-                         f" por decode, contra la referencia): "
-                         f"{_resumen(m['kl_vara'], m['top1_vara'])}")
+        panel.anotar(fila_panel(f"verif ventana {w + 1}", m, aviso=bool(varas))[1])
+        for n, (d, o) in enumerate(zip(varas, otra)):
+            kl, t1 = comparar(ref_ids, ref_lp, *o)
+            if n == 0:
+                m["kl_vara"], m["top1_vara"] = kl, t1
+            if len(varas) > 1:
+                m[f"kl_vara_{d}"], m[f"top1_vara_{d}"] = kl, t1
+            panel.anotar(f"vara ventana {w + 1} (una fila con {d} tokens de historia"
+                         f" por decode, contra la referencia): {_resumen(kl, t1)}")
         resultados.append(m)
         if guardar is not None:
             guardar(resultados)
@@ -467,6 +537,65 @@ def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
     return resultados
 
 
+def por_largos(s, panel: Panel, ventanas: list[list[int]], filas: int,
+               varas: list[int], limite_s: float, guardar=None) -> list[dict]:
+    """``--solo-vara``, solo el arranque B. Por ventana de largo L: ``filas`` tokens
+    greedy y un pedido de referencia (prefill hasta L, las filas por decode de una
+    fila); por cada D, el mismo pedido con los ultimos D tokens del prompt tambien por
+    decode (``pedidos_vara``). KL y top-1 por fila entre los dos, en la fila
+    ``vara largo L (D=...)``."""
+    antes = pasos_por_tamano(s.texto_metricas())
+    resultados, unos = [], 0
+    for ids in ventanas:
+        L = len(ids)
+        r = s.generar(f"largo {L}", ids, filas, time.perf_counter() + limite_s)
+        gen = [int(t) for t in r["ids"]][:filas]
+        if len(gen) < 2:
+            raise SystemExit(f"largo {L}: {len(gen)} tokens generados (min 2)")
+        unos += len(gen) - 1
+        ref = {"ids": list(ids) + gen + [gen[-1]], "P": L,
+               "filas": list(range(len(gen)))}
+        tandas = [(0, ref)] + [(d, pedidos_vara([ref], d)[0]) for d in varas]
+        refs = {}
+        for d, p in tandas:
+            panel.prueba = f"largo {L}: " + (f"vara D={d}" if d else "referencia")
+            c = s._post("/v1/completions", pedido_decode(p["ids"], p["P"], K),
+                        limite_s)["choices"][0]
+            ref_ids, ref_lp, bien = referencia_de([p], [c], len(gen))
+            if not bien:
+                panel.anotar(f"eco largo {L} MAL D={d}: generados != forzados")
+                raise SystemExit(f"largo {L} D={d}: eco distinto")
+            unos += len(p["ids"]) - p["P"] - 1
+            refs[d] = (ref_ids, ref_lp)
+        panel.anotar(f"eco largo {L} ok {len(tandas)}/{len(tandas)} pedidos con "
+                     f"generados = forzados, {len(gen)} filas")
+        m = {"largo": np.int64(L)}
+        for d in varas:
+            kl, t1 = comparar(*refs[0], *refs[d])
+            m[f"kl_{d}"], m[f"top1_{d}"] = kl, t1
+            panel.anotar(f"vara largo {L} (D={d}): {len(kl)} filas, "
+                         f"{_kl_texto(kl, t1)}")
+        resultados.append(m)
+        if guardar is not None:
+            guardar(resultados)
+    despues = pasos_por_tamano(s.texto_metricas())
+    uno, total = despues[0] - antes[0], despues[1] - antes[1]
+    bien = uno >= unos
+    panel.anotar(f"decode uno por vez {'ok ' if bien else 'MAL'} {uno:.0f} pasos de 1 "
+                 f"token (min {unos}: uno por token generado o forzado despues del "
+                 f"primero), {total:.0f} pasos en total (los prefills van en trozos)")
+    if not bien:
+        raise SystemExit("decode uno por vez MAL")
+    return resultados
+
+
+def guardar_largos(salida: pathlib.Path):
+    """``guardar`` de ``por_largos``: un npz con ``kl_D_largoL``, ``top1_D_largoL``."""
+    return lambda res: np.savez(salida, **{f"{k}_largo{int(m['largo'])}": v
+                                           for m in res for k, v in m.items()
+                                           if k != "largo"})
+
+
 def parser() -> argparse.ArgumentParser:
     """Los argumentos de verif_exacta_q4.py (la prueba del comando exacto los usa)."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -474,10 +603,19 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--url", default="http://localhost:8010")
     ap.add_argument("--carga", type=float, default=420, help="tope para levantar (s)")
     ap.add_argument("--tokens", type=int, default=TOKENS)
-    ap.add_argument("--vara", type=int, default=0, metavar="D",
+    ap.add_argument("--vara", type=enteros, default=[], metavar="D[,D...]",
                     help="ademas, cada referencia con los ultimos D tokens de la "
                     "historia por decode de una fila: la KL entre las dos es la vara "
-                    "de redondeo de una fila contra una fila (duplica los pedidos)")
+                    "de redondeo de una fila contra una fila (un pedido mas por D; "
+                    "con varias, el veredicto usa la primera)")
+    ap.add_argument("--solo-vara", action="store_true",
+                    help="sin el arranque A: solo la vara, por ventana o por --largos "
+                    "(pide --vara)")
+    ap.add_argument("--largos", type=enteros, default=[], metavar="L[,L...]",
+                    help="con --solo-vara: una ventana de L tokens por largo (el "
+                    f"documento repetido y cortado; L + filas < {LARGO_MAXIMO})")
+    ap.add_argument("--filas", type=int, default=16,
+                    help="con --solo-vara: tokens greedy (filas puntuadas) por ventana")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
     ap.add_argument("--es", action="store_true",
                     help="ventanas en castellano (sin esto, en ingles: DECISIONES 42)")
@@ -488,6 +626,26 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
+def validar_vara(a: argparse.Namespace) -> str:
+    """Corta si ``--solo-vara``, ``--largos``, ``--filas`` y ``--vara`` no van juntos;
+    devuelve lo que agregan al nombre de la configuracion."""
+    if a.largos and not a.solo_vara:
+        raise SystemExit("verif_exacta_q4: --largos va con --solo-vara")
+    if a.solo_vara and not a.vara:
+        raise SystemExit("verif_exacta_q4: --solo-vara pide --vara D[,D...]")
+    if a.solo_vara and a.filas < 2:
+        raise SystemExit("verif_exacta_q4: --filas >= 2")
+    if a.largos and max(a.largos) + a.filas + 1 > LARGO_MAXIMO:
+        raise SystemExit(f"verif_exacta_q4: largo {max(a.largos)} + {a.filas} filas "
+                         f"pasa las {LARGO_MAXIMO} posiciones")
+    nombre = f"+vara{'-'.join(map(str, a.vara))}" if a.vara else ""
+    if a.solo_vara:
+        nombre += f"+solo{a.filas}"
+    if a.largos:
+        nombre += f"+largos{'-'.join(map(str, a.largos))}"
+    return nombre
+
+
 def main() -> None:
     ap = parser()
     a = ap.parse_args()
@@ -496,7 +654,7 @@ def main() -> None:
     datos = candado_gpu.datos()
     llaves_q4.aplicar_candidata(a, datos)
     llaves_q4.validar(a, False, datos)
-    config = llaves_q4.configuracion(a) + (f"+vara{a.vara}" if a.vara else "")
+    config = llaves_q4.configuracion(a) + validar_vara(a)
     trabajo = datos / "t" / "verif"
     trabajo.mkdir(parents=True, exist_ok=True)
     avance = trabajo / f"avance_{para_archivo(config)}.log"
@@ -523,17 +681,31 @@ def main() -> None:
     # En ingles (DECISIONES fila 42), salvo --es; con el reasoning_effort de --esfuerzo.
     pruebas_q4.usar_textos(pruebas_q4.idioma(a))
     pruebas_q4.ESFUERZO = pruebas_q4.esfuerzo(a)
-    ventanas = [prompt_ids(tk, "\n\n".join([pruebas_q4.DOCUMENTO] * c) + "\n---\n\n"
-                           + pruebas_q4.PEDIDOS[n]) for n, c in VENTANAS]
+    if a.largos:
+        ventanas = [ventana_de_largo(tk, L, pruebas_q4.DOCUMENTO,
+                                     pruebas_q4.PEDIDOS["prosa"]) for L in a.largos]
+    else:
+        ventanas = [prompt_ids(tk, "\n\n".join([pruebas_q4.DOCUMENTO] * c)
+                               + "\n---\n\n" + pruebas_q4.PEDIDOS[n])
+                    for n, c in VENTANAS]
     panel.anotar(f"textos       {pruebas_q4.idioma(a)}, reasoning_effort "
                  f"{pruebas_q4.ESFUERZO}")
     largos = [len(v) for v in ventanas]
-    bien = max(largos) + a.tokens > PRESUPUESTO_INDEXADOR + 64
+    bien = (max(largos) + a.tokens > PRESUPUESTO_INDEXADOR + 64
+            and (not a.largos or largos == a.largos))
     panel.anotar(f"ventanas     {'ok ' if bien else 'MAL'} prompts {largos} tokens "
-                 f"(alguno pasa las {PRESUPUESTO_INDEXADOR} posiciones del indexador)")
+                 f"(alguno pasa las {PRESUPUESTO_INDEXADOR} posiciones del indexador"
+                 f"{'; los de --largos' if a.largos else ''})")
     if not bien:
         panel.cerrar()
         raise SystemExit("ningun prompt llega a la seleccion del indexador")
+    if a.solo_vara:
+        pref, dec = costo_largos(largos, a.filas, a.vara)
+        minutos = (pref / PREFILL_TOK_S + dec / DECODE_PASOS_S) / 60
+        panel.anotar(f"plan vara    {len(largos)} ventanas x D {a.vara}, {a.filas} "
+                     f"filas: {pref} tokens de prefill, {dec} pasos de decode; "
+                     f"~{minutos:.0f} min sin el arranque (a {PREFILL_TOK_S} tok/s y "
+                     f"{DECODE_PASOS_S} pasos/s, sin medir a largo)")
     s = Servidor(a.url, panel)
     if s.arriba():
         raise SystemExit(f"ya hay un servidor en {a.url}: bajarlo antes")
@@ -543,6 +715,19 @@ def main() -> None:
     proc = None
     registro = trabajo / f"servidor_{para_archivo(config)}_A.log"
     try:
+        if a.solo_vara:
+            panel.anotar("arranque B solo: base por trace replay, sin la verificacion")
+            registro = trabajo / f"servidor_{para_archivo(config)}_B.log"
+            proc = levantar("base", registro, s, a.carga, ("--enable-trace-replay",))
+            # sin el arranque A, la receta se revisa aca, como en pruebas_q4.py base
+            llaves_q4.revisar(argparse.Namespace(**{**vars(a), "modo": "base"}),
+                              vars(pruebas_q4), registro, panel, datos,
+                              propias_del_arranque("B", carpeta))
+            panel.etapa("vara por largo", 3600)
+            salida = trabajo / f"verif_{para_archivo(config)}.npz"
+            por_largos(s, panel, ventanas, a.filas, a.vara, 900, guardar_largos(salida))
+            panel.anotar(f"resultado por fila en {salida}")
+            return
         panel.anotar("arranque A de 2: dflash con el volcado de la verificacion")
         propias = propias_del_arranque("A", carpeta)
         os.environ.update(propias)
