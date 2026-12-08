@@ -70,15 +70,16 @@
 // shared). El SASS junta de a dos los fp32 -> bf16 (F2FP.BF16.PACK_AB) y los productos bf16 (HFMA2).
 //
 //
-// gate_up con K partida entre los 8 warps (sk94_moe_entero_gu8; ESCRITA SIN COMPILAR el 08-12, no
-// la usa el modelo: solo la prueba de placa, con fino=True): una tarea por BLOQUE de CUDA. Cada warp
+// gate_up con K partida entre los 8 warps (sk94_moe_entero_gu8; no la usa el modelo: solo la
+// prueba de placa, con fino=True; 08-12 en la placa: los bits de gate_up con 1, 2, 3, 8 y 16 filas,
+// 118 registros, 32 KB de compartida): una tarea por BLOQUE de CUDA. Cada warp
 // hace 2 de los 16 grupos y deja sus 16 enteros int32 por hilo y por grupo en memoria compartida
 // (red[16][32][16], 32 KB; cada hilo lee solo la columna de su lane); una barrera; despues el warp
 // w suma los 16 grupos por su escala en int64 para la fila h = w / 4 y la palabra bb = w % 4 de su
 // lane y escribe ese par de salidas; otra barrera antes de la tarea siguiente (la compartida se
 // vuelve a usar). La suma es la misma suma entera en otro orden: los MISMOS bits que gate_up. Con
 // pocas tareas (1 fila: 144) trabajan los 8 warps de cada bloque en vez de 1.
-// Punto flotante por hilo: 2 s64 -> fp32, 2 productos, 2 fp32 -> bf16 (ESTIMADO, sin medir).
+// Punto flotante por hilo: 2 s64 -> fp32, 2 productos, 2 fp32 -> bf16 (medido: SASS conversion=3).
 //
 // PTX-FP sk94_moe_entero_gu: aritmetica=16 conversion=32 movimiento=2
 // PTX-FP sk94_moe_entero_down: aritmetica=32 conversion=34 movimiento=4
@@ -302,8 +303,10 @@ __device__ __forceinline__ void cuerpo8(const int8_t* __restrict__ q, const floa
         __syncthreads();
 
         // este warp: la fila h del mosaico (g o g + 8) y la palabra bb; c[bb][2h], c[bb][2h + 1]
+        // (ph y mkh por seleccion: con p[h] y mk[h] el compilador dejaba los dos arreglos en la pila)
         const int h = wp >> 2, bb = wp & 3;
-        if (mk[h]) {
+        const int ph = h ? p[1] : p[0], mkh = h ? mk[1] : mk[0];
+        if (mkh) {
             long long a0 = 0, a1 = 0;
 #pragma unroll
             for (int gr = 0; gr < GRUPOS; ++gr) {
@@ -312,9 +315,9 @@ __device__ __forceinline__ void cuerpo8(const int8_t* __restrict__ q, const floa
                 a0 += (long long)red[gr][lane][bb * 4 + 2 * h] * (int)(s & 0xFFFFu);
                 a1 += (long long)red[gr][lane][bb * 4 + 2 * h + 1] * (int)(s >> 16);
             }
-            const float es = __ldg(esc + p[h] / TOPK);
+            const float es = __ldg(esc + ph / TOPK);
             unsigned* dst =
-                reinterpret_cast<unsigned*>(y + (size_t)p[h] * N + cc * 32 + 2 * t);
+                reinterpret_cast<unsigned*>(y + (size_t)ph * N + cc * 32 + 2 * t);
             const unsigned lo =
                 __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(__ll2float_rn(a0), es)));
             const unsigned hi =
