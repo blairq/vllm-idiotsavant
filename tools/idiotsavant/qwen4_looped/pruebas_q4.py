@@ -37,6 +37,13 @@ Un pedido por vez:
    paga un costo fijo (~0,1 s el 07-12). Despues, la fila ``jit``: las compilaciones de
    kernels que el monitor de vLLM vio despues del arranque (``--jit-detalle``: cada
    una, con sus constantes, en el registro del servidor).
+7. Velocidad agente (solo dflash): 3 pedidos de agente APARTADOS del plan de la
+   captura del reentrenamiento (``--plan-agente``, por defecto
+   ``datos/t/dflash2_captura/plan.jsonl``): el de prompt mas corto, el del medio y el
+   mas largo. Van los ids que opencode mando por ``/chat/completions`` (plantilla
+   oficial y herramientas ya adentro), en greedy y con 600 tokens; tok/paso,
+   aceptacion por posicion y tg de cada uno y el promedio (``tpp_agente``,
+   ``tg_agente``, ``acep_agente``). Sin el plan, la fila dice por que se salteo.
 
 Con ``--kl`` (solo ``base``, con o sin llaves) corre otra bateria en vez de 1 a 5: las
 primeras ``--kl-ventanas`` (4) ventanas de ``datos/calib.eval.npy`` (4.096 tokens) van
@@ -998,6 +1005,75 @@ def muestreo_ficha(s: Servidor, tk, a, fila: dict) -> None:
                  f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}"
                  f"  tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  "
                  f"hash {fila[f'hash_ficha_{tipo}']}")
+    p.prueba = "terminada"
+
+
+# Fila "velocidad agente" (solo dflash): pedidos de agente APARTADOS de la captura del
+# reentrenamiento (no se entreno con ellos), los mismos ids que el servidor recibio por
+# /chat/completions (plantilla oficial y herramientas ya en los ids), en greedy.
+PLAN_AGENTE = pathlib.Path("t") / "dflash2_captura" / "plan.jsonl"
+N_AGENTE = 3
+TOKENS_AGENTE = 600
+SEGUNDOS_AGENTE = 180.0
+
+
+def agente_apartados(plan: pathlib.Path, n: int = N_AGENTE) -> list[dict] | str:
+    """Los ``n`` pedidos de agente apartados del plan, de distinto largo de prompt: el
+    mas corto, el del medio y el mas largo (orden por largo y por id; determinista).
+    Sin plan o sin apartados de agente, el motivo (str)."""
+    if not plan.is_file():
+        return f"no hay plan de captura en {plan}"
+    items = []
+    with open(plan) as f:
+        for linea in f:
+            if not linea.strip():
+                continue
+            x = json.loads(linea)
+            if x.get("grupo") == "agente" and x.get("apartado"):
+                items.append(x)
+    if not items:
+        return f"el plan {plan} no tiene pedidos de agente apartados"
+    items.sort(key=lambda x: (len(x["prompt"]), x["id"]))
+    if len(items) <= n:
+        return items
+    idx = sorted({round(k * (len(items) - 1) / (n - 1)) for k in range(n)})
+    return [items[k] for k in idx]
+
+
+def velocidad_agente(s: Servidor, a, fila: dict, datos: pathlib.Path) -> None:
+    """``N_AGENTE`` pedidos de agente apartados (``agente_apartados``), greedy y
+    ``TOKENS_AGENTE`` tokens: tok/paso, aceptacion por posicion y tg de cada uno y el
+    promedio. Sin la captura se saltea con el motivo (no es MAL)."""
+    p = s.panel
+    plan = pathlib.Path(a.plan_agente) if a.plan_agente else datos / PLAN_AGENTE
+    items = agente_apartados(plan)
+    if isinstance(items, str):
+        p.anotar(f"agente       salteada: {items}")
+        return
+    p.etapa("velocidad agente", SEGUNDOS_AGENTE)
+    limite = time.perf_counter() + SEGUNDOS_AGENTE
+    hechos = []
+    for k, it in enumerate(items, 1):
+        r = medido(s, f"agente {k}", list(it["prompt"]), TOKENS_AGENTE, limite)
+        if r["pp"] is None:
+            p.anotar(f"agente       MAL {it['id']}: sin tiempo")
+            continue
+        ok = bool(r["acep"]) and r["generados"] > 1 and r["tg"] is not None
+        hechos.append(r)
+        fila[f"tpp_agente_{k}"] = round(r["tpp"], 2)
+        p.anotar(f"agente       {'ok ' if ok else 'MAL'} {k} prompt {r['prompt']}"
+                 f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}"
+                 f"  tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  {it['id']}")
+    if hechos:
+        tpp = sum(r["tpp"] for r in hechos) / len(hechos)
+        tg = sum(r["tg"] or 0 for r in hechos) / len(hechos)
+        largo = max(len(r["acep"]) for r in hechos)
+        acep = [sum(r["acep"][j] for r in hechos if j < len(r["acep"])) / len(hechos)
+                for j in range(largo)]
+        fila["tpp_agente"], fila["tg_agente"] = round(tpp, 2), round(tg, 1)
+        fila["acep_agente"] = ",".join(f"{x:.2f}" for x in acep)
+        p.anotar(f"agente       promedio de {len(hechos)}: tok/paso {tpp:.2f} "
+                 f"(acep {fila['acep_agente']})  tg {tg:.1f} tok/s")
     p.prueba = "terminada"
 
 
@@ -1983,6 +2059,10 @@ def parser() -> argparse.ArgumentParser:
                     help="ficha: despues de la bateria greedy, los pedidos de "
                     "velocidad otra vez con el muestreo de la ficha del Qwen4 "
                     "(T=1.0, top_p 0.95, top_k 20, semilla fija); solo dflash")
+    ap.add_argument("--plan-agente",
+                    help="plan de captura con los pedidos de agente apartados (fila "
+                    "'velocidad agente', solo dflash; por defecto "
+                    "datos/t/dflash2_captura/plan.jsonl)")
     llaves_q4.agregar(ap, con_borrador=True)
     return ap
 
@@ -2114,6 +2194,8 @@ def main() -> None:
             bateria(s, tk, a, fila)
             velocidad_larga(s, a, fila, *largos)
             largos_nuevos(s, a, fila, tk)
+            if a.modo == "dflash":
+                velocidad_agente(s, a, fila, datos)
             if a.muestreo == "ficha":
                 muestreo_ficha(s, tk, a, fila)
             if referencia is not None:
@@ -2153,7 +2235,9 @@ def main() -> None:
                 "tpp_funcion", "ms_paso_funcion", "hash_funcion", "muestreo",
                 "tpp_ficha_prosa", "tg_ficha_prosa", "hash_ficha_prosa",
                 "tpp_ficha_codigo", "tg_ficha_codigo", "hash_ficha_codigo",
-                "tpp_ficha_funcion", "tg_ficha_funcion", "hash_ficha_funcion"]
+                "tpp_ficha_funcion", "tg_ficha_funcion", "hash_ficha_funcion",
+                "tpp_agente", "tg_agente", "acep_agente", "tpp_agente_1",
+                "tpp_agente_2", "tpp_agente_3"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 
