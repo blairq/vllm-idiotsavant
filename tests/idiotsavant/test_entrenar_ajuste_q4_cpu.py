@@ -10,7 +10,11 @@ Garantiza:
 - la pérdida por tandas del lm_head es la entropía cruzada en las posiciones cuyo token
   siguiente tiene máscara 1, y su gradiente es el de la cuenta directa sin recálculo;
 - el gradiente de la LoRA coincide con diferencias finitas centradas en doble precisión
-  (todo el modelo en fp64, incluidas las cuentas que transformers sube a fp32);
+  (todo el modelo en fp64, incluidas las cuentas que transformers sube a fp32), por
+  direcciones de A y de B en módulos de GDN, de atención y del experto compartido. Las
+  selecciones discretas (expertos del enrutador, top-k del indexador) quedan fijas en
+  las del punto base durante la comprobación: la pérdida es constante a trozos en
+  ellas, y la fila cuenta cuántas cambian si se dejan libres;
 - el lazo entero: filas, métricas, adaptador en formato peft, y una corrida cortada y
   retomada da el mismo adaptador, bit a bit, que una sin cortar; un estado de otra
   corrida se rechaza;
@@ -160,6 +164,91 @@ class _VigiaSimple(torch.overrides.TorchFunctionMode):
         return out
 
 
+class _Selecciones:
+    """Las elecciones discretas del forward: los expertos del enrutador por token y los
+    índices del top-k del indexador, en el orden en que se hacen. ``anotar`` las guarda
+    como las del punto base; ``libre`` las deja elegir y las guarda en ``vistas``;
+    ``fijar`` impone las anotadas (el peso de cada experto sigue saliendo de los logits
+    del enrutador, con su gradiente). Sin recálculo por capa: el replay es por orden."""
+
+    def __init__(self):
+        self.modo = "libre"
+        self.anotadas: dict = {}
+        self.vistas: dict = {}
+        self.cuenta: dict = {}
+
+    def reiniciar(self, modo: str) -> "_Selecciones":
+        self.modo, self.vistas, self.cuenta = modo, {}, {}
+        return self
+
+    def _clave(self, tipo):
+        n = self.cuenta.get(tipo, 0)
+        self.cuenta[tipo] = n + 1
+        return tipo, n
+
+    def _guardar(self, clave, idx):
+        self.vistas[clave] = idx.detach().clone()
+        if self.modo == "anotar":
+            self.anotadas[clave] = idx.detach().clone()
+
+    def distintas(self) -> dict[str, int]:
+        """Por tipo, cuántas filas (token o consulta) eligieron otra cosa que en la
+        anotación."""
+        out = {"router": 0, "indexador": 0}
+        for clave, idx in self.vistas.items():
+            ref = self.anotadas[clave]
+            out[clave[0]] += int((idx.sort(-1).values != ref.sort(-1).values)
+                                 .reshape(-1, idx.shape[-1]).any(-1).sum())
+        return out
+
+    @contextlib.contextmanager
+    def puesto(self):
+        router_orig = q4.Qwen4MoeTextTopKRouter.forward
+        topk_orig = q4.select_topk_indices
+        sel = self
+
+        def router(modulo, hidden_states):
+            clave = sel._clave("router")
+            if sel.modo != "fijar":
+                out = router_orig(modulo, hidden_states)
+                sel._guardar(clave, out[2])
+                return out
+            h = hidden_states.reshape(-1, modulo.hidden_dim)
+            logits = F.linear(h, modulo.weight)
+            probs = F.softmax(logits, dtype=torch.float, dim=-1)
+            idx = sel.anotadas[clave]
+            top = probs.gather(-1, idx)
+            if modulo.norm_topk_prob:
+                top = top / top.sum(dim=-1, keepdim=True)
+            sel._guardar(clave, idx)
+            return logits, top.to(logits.dtype), idx
+
+        def topk(scores, budget, deterministic=False):
+            clave = sel._clave("indexador")
+            if sel.modo == "fijar":
+                idx = sel.anotadas[clave]
+            else:
+                idx = topk_orig(scores, budget, deterministic)
+            sel._guardar(clave, idx)
+            return idx
+
+        q4.Qwen4MoeTextTopKRouter.forward = router
+        q4.select_topk_indices = topk
+        try:
+            yield self
+        finally:
+            q4.Qwen4MoeTextTopKRouter.forward = router_orig
+            q4.select_topk_indices = topk_orig
+
+
+# (capa, módulo) de cada tipo: GDN, atención completa y experto compartido (la capa 1
+# es la del PLE)
+MODULOS_FD = ("0.linear_attn.in_proj_qkv", "4.linear_attn.out_proj",
+              "3.self_attn.q_proj", "7.self_attn.v_proj",
+              "1.mlp.shared_expert.down_proj", "5.mlp.shared_expert.gate_proj")
+EPS_FD = (1e-4, 1e-5, 1e-6, 1e-7, 1e-8)
+
+
 def test_gradiente_contra_diferencias_finitas_en_doble():
     modelo = _modelo()
     # grouped_mm no acepta fp64: el bucle por experto de transformers (la misma cuenta)
@@ -167,53 +256,82 @@ def test_gradiente_contra_diferencias_finitas_en_doble():
     loras = ad.poner(modelo, 4, 8, 1)
     modelo.double()
     _azar_b(loras, escala=0.05)
-    ea.recalcular_por_capa(modelo)
     modelo.train()
     v = _ventana(largo=36, semilla=11)
     params = ad.parametros(loras)
     g = torch.Generator().manual_seed(5)
-    dirs = [torch.randn(p.shape, generator=g, dtype=torch.float64) for p in params]
-    with _todo_en_doble() as vigia:
+    # dirección global (todos los A y B) y, por módulo, una solo en A y otra solo en B
+    direcciones = {"todos": [torch.randn(p.shape, generator=g, dtype=torch.float64)
+                             for p in params]}
+    for corto in MODULOS_FD:
+        nombre = f"model.layers.{corto}"
+        assert nombre in loras, nombre
+        for lado in ("A", "B"):
+            p = getattr(loras[nombre], f"lora_{lado}")
+            direcciones[f"{corto}.{lado}"] = [
+                torch.randn(q.shape, generator=g, dtype=torch.float64) if q is p
+                else torch.zeros_like(q) for q in params]
+    sel = _Selecciones()
+
+    def perdida(modo):
+        sel.reiniciar(modo)
         s, _ = ea.perdida_ventana(modelo, v, CPU, tanda=4)
+        return s
+
+    def en(dirs, eps, modo):
+        with torch.no_grad():
+            for p, d in zip(params, dirs, strict=True):
+                p.add_(eps * d)
+            val = float(perdida(modo))
+            for p, d in zip(params, dirs, strict=True):
+                p.sub_(eps * d)
+        return val, sel.distintas()
+
+    filas, malos = [], []
+    with _todo_en_doble() as vigia, sel.puesto():
+        s = perdida("anotar")
         grad = torch.autograd.grad(s, params)
-        analitica = sum(float((a * d).sum()) for a, d in zip(grad, dirs, strict=True))
-
-        def en(eps):
-            with torch.no_grad():
-                for p, d in zip(params, dirs, strict=True):
-                    p.add_(eps * d)
-                val, _ = ea.perdida_ventana(modelo, v, CPU, tanda=4)
-                for p, d in zip(params, dirs, strict=True):
-                    p.sub_(eps * d)
-            return float(val)
-
-        eps = 1e-5
-        numerica = (en(eps) - en(-eps)) / (2 * eps)
-        otra = (en(10 * eps) - en(-10 * eps)) / (20 * eps)
-        print(f"fila ajuste prueba diferencias-detalle --- analítica {analitica:.9f}; "
-              f"numérica {numerica:.9f} (eps 1e-5), {otra:.9f} (eps 1e-4); fuera "
-              f"de fp64: {vigia.simples or 'nada'}")
-        # una coordenada de A y una de B, sueltas
-        sueltas = []
-        for k, (i, j) in ((0, (0, 3)), (1, (2, 1))):
-            p = params[k]
-            with torch.no_grad():
-                p[i, j] += eps
-                mas, _ = ea.perdida_ventana(modelo, v, CPU, tanda=4)
-                p[i, j] -= 2 * eps
-                menos, _ = ea.perdida_ventana(modelo, v, CPU, tanda=4)
-                p[i, j] += eps
-            sueltas.append((float(grad[k][i, j]),
-                            (float(mas) - float(menos)) / (2 * eps)))
+        base = sel.anotadas.copy()
+        assert sum(k[0] == "router" for k in base) >= 1
+        assert sum(k[0] == "indexador" for k in base) >= 1
+        # (b) libre: cuántas elecciones cambian en x ± eps (dirección global)
+        libres = []
+        for eps in EPS_FD:
+            mas, cm = en(direcciones["todos"], eps, "libre")
+            menos, cn = en(direcciones["todos"], -eps, "libre")
+            libres.append((eps, (mas - menos) / (2 * eps),
+                           {k: cm[k] + cn[k] for k in cm}))
+        # (a) y (c) con las elecciones del punto base fijas
+        for clave, dirs in direcciones.items():
+            an = sum(float((a * d).sum()) for a, d in zip(grad, dirs, strict=True))
+            rels = []
+            for eps in EPS_FD:
+                mas, cm = en(dirs, eps, "fijar")
+                menos, cn = en(dirs, -eps, "fijar")
+                assert not any(cm.values()) and not any(cn.values())
+                nu = (mas - menos) / (2 * eps)
+                rels.append(abs(an - nu) / max(abs(an), 1e-12))
+            filas.append((clave, an, rels))
+            if min(rels) > 1e-6:
+                malos.append(clave)
     assert s.dtype == torch.float64
     assert not vigia.simples, vigia.simples
-    rel = abs(analitica - numerica) / abs(numerica)
-    assert rel < 1e-6, (analitica, numerica)
-    for an, nu in sueltas:
-        assert abs(an - nu) <= 1e-6 * max(abs(nu), 1e-3), (an, nu)
-    print(f"fila ajuste prueba diferencias ok en fp64: derivada direccional "
-          f"{analitica:.9f} contra {numerica:.9f} (dif. rel. {rel:.1e}); 2 "
-          "coordenadas sueltas de A y B")
+    an_todos = filas[0][1]
+    print("fila ajuste prueba diferencias-libre --- dirección global, elecciones "
+          f"libres: analítica {an_todos:.9f}; " + "; ".join(
+              f"eps {e:.0e}: {nu:.9f} ({c['router']} tokens con otros expertos, "
+              f"{c['indexador']} consultas con otro top-k)" for e, nu, c in libres))
+    for clave, an, rels in filas:
+        print(f"fila ajuste prueba diferencias-{clave} "
+              f"{'MAL' if clave in malos else 'ok '} analítica {an:.6e}; dif. rel. "
+              "por eps " + ", ".join(f"{e:.0e}:{r:.1e}" for e, r in zip(EPS_FD, rels,
+                                                                       strict=True)))
+    assert not malos, f"gradiente distinto de las diferencias finitas en {malos}"
+    peor = max(min(r) for _, _, r in filas)
+    print(f"fila ajuste prueba diferencias ok en fp64 con las elecciones discretas del "
+          f"punto base fijas: {len(filas)} direcciones (global y A, B de "
+          f"{len(MODULOS_FD)} módulos de GDN, atención y experto compartido); peor "
+          f"mejor dif. rel. {peor:.1e} en el barrido de eps 1e-4 a 1e-8")
 
 
 def _datos(d: pathlib.Path, n_entr=6, n_val=2) -> pathlib.Path:
@@ -285,7 +403,7 @@ def test_lazo_cortado_y_retomado_da_lo_mismo(tmp_path, capsys):
           f"{pasos[0]['perdida']:.4f} -> {pasos[-1]['perdida']:.4f}")
 
 
-def _cargar_por_indice(d: pathlib.Path):
+def _cargar_por_indice(d: pathlib.Path, dtype=torch.float32):
     """Cada tensor del archivo que dice el índice (como ``referencia.Pesos``), con los
     expertos y la tabla PLE armados como los arma ``referencia``."""
     import re
@@ -307,7 +425,7 @@ def _cargar_por_indice(d: pathlib.Path):
         sd[pref + ".weight"] = torch.cat([partes[i] for i in sorted(partes)])
     sd = referencia._fundir_expertos(sd)
     cfg = q4.Qwen4MoeTextConfig.from_pretrained(d)
-    m = q4.Qwen4MoeForCausalLM(cfg).float()
+    m = q4.Qwen4MoeForCausalLM(cfg).to(dtype)
     m.load_state_dict(sd, strict=True)
     return m.eval()
 
@@ -334,6 +452,8 @@ def test_fusion_da_lo_que_base_mas_lora(tmp_path, capsys):
     efecto = float((esperado - sin).abs().max())
     d1 = float((por_indice - esperado).abs().max())
     d2 = float((completo - esperado).abs().max())
+    print(f"fila ajuste prueba fusion-medida --- efecto de la LoRA {efecto:.6f}; dif. "
+          f"máx fusionado-(base+LoRA) {d1:.6e} (por índice), {d2:.6e} (completo)")
     assert efecto > 1e-2, "la LoRA no cambia nada: la prueba no prueba"
     assert d1 <= 1e-4 and d2 <= 1e-4, (d1, d2)
     escritos = [p for p in (tmp_path / "f").iterdir() if not p.is_symlink()]
@@ -346,3 +466,93 @@ def test_fusion_da_lo_que_base_mas_lora(tmp_path, capsys):
     print(f"fila ajuste prueba fusion ok base+LoRA contra fusionado: dif. máx "
           f"{d1:.1e} (por índice), {d2:.1e} (completo); efecto de la LoRA {efecto:.2f}"
           f"; {len(nuevos)} archivos nuevos y el resto enlazado")
+
+
+def _por_capa(modelo, ids):
+    """(logits, salida de cada capa) de un forward sin gradiente."""
+    salidas = []
+    ganchos = [c.register_forward_hook(
+        lambda m, a, o: salidas.append((o[0] if isinstance(o, tuple) else o).detach()))
+        for c in modelo.model.layers]
+    try:
+        with torch.no_grad():
+            logits = modelo(input_ids=ids).logits
+    finally:
+        for h in ganchos:
+            h.remove()
+    return logits, salidas
+
+
+def _separacion(a, b, umbral):
+    """(dif. máx de los logits, por capa, primera capa por encima del umbral)."""
+    (la, ca), (lb, cb) = a, b
+    capas = [float((x - y).abs().max()) for x, y in zip(ca, cb, strict=True)]
+    primera = next((i for i, d in enumerate(capas) if d > umbral), None)
+    return float((la - lb).abs().max()), capas, primera
+
+
+def _texto_capas(capas):
+    return " ".join(f"{d:.1e}" for d in capas)
+
+
+def test_fusion_diagnostico(tmp_path):
+    """Diagnóstico de la diferencia fusionado contra base+LoRA (filas ``---``, sin
+    criterio): (1) en fp32 con el top-k del indexador de transformers y con el estable
+    de ``referencia``, y la mezcla de los dos (la configuración de la prueba de fusión,
+    que importa ``referencia`` entre un forward y el otro); elecciones distintas y la
+    diferencia con las elecciones de base+LoRA impuestas al fusionado; (2) todo en fp64
+    (pesos, adaptador, fusión y forward). Por capa: dónde se separan."""
+    import referencia
+
+    topk_tf, topk_est = referencia._topk_de_transformers, referencia._topk_estable
+    ids = torch.from_numpy(np.load(fijo.DIR / "ventanas.npy"))
+    sel = _Selecciones()
+    previo = q4.select_topk_indices
+    try:
+        for nombre_dtype, dtype in (("fp32", torch.float32), ("fp64", torch.float64)):
+            d = tmp_path / nombre_dtype
+            base = d / "base"
+            _modelo(dtype=dtype).save_pretrained(base, max_shard_size="1MB")
+            modelo = _modelo(base, dtype)
+            modelo.set_experts_implementation("eager")
+            loras = ad.poner(modelo, 16, 32, 0)
+            if dtype == torch.float64:
+                modelo.double()
+            _azar_b(loras, escala=0.05)
+            ad.guardar(d / "adaptador", loras, 16, 32, "chico")
+            fa.main(["--base", str(base), "--adaptador", str(d / "adaptador"),
+                     "--salida", str(d / "f"), "--libre-min-gib", "0"])
+            fus = _cargar_por_indice(d / "f", dtype)
+            fus.set_experts_implementation("eager")
+            doble = _todo_en_doble() if dtype == torch.float64 \
+                else contextlib.nullcontext()
+            umbral = 1e-5 if dtype == torch.float32 else 1e-10
+            with doble:
+                medidas = {}
+                for nombre_topk, ft_a, ft_b in (("transformers", topk_tf, topk_tf),
+                                                ("estable", topk_est, topk_est),
+                                                ("mezcla", topk_tf, topk_est)):
+                    q4.select_topk_indices = ft_a
+                    with sel.puesto():
+                        sel.reiniciar("anotar")
+                        a = _por_capa(modelo, ids)
+                    q4.select_topk_indices = ft_b
+                    with sel.puesto():
+                        sel.reiniciar("libre")
+                        b = _por_capa(fus, ids)
+                        distintas = sel.distintas()
+                        sel.reiniciar("fijar")
+                        c = _por_capa(fus, ids)
+                    medidas[nombre_topk] = (_separacion(a, b, umbral), distintas,
+                                            _separacion(a, c, umbral))
+            for nombre_topk, (libre, distintas, fija) in medidas.items():
+                print(f"fila ajuste prueba fusion-diag-{nombre_dtype}-{nombre_topk} "
+                      f"--- top-k del indexador {nombre_topk}: dif. máx logits "
+                      f"{libre[0]:.3e} (primera capa > {umbral:.0e}: {libre[2]}); "
+                      f"{distintas['router']} tokens con otros expertos, "
+                      f"{distintas['indexador']} consultas con otro top-k; con las "
+                      f"elecciones de base+LoRA impuestas {fija[0]:.3e} (primera capa: "
+                      f"{fija[2]}); por capa libre [{_texto_capas(libre[1])}] "
+                      f"impuestas [{_texto_capas(fija[1])}]")
+    finally:
+        q4.select_topk_indices = previo

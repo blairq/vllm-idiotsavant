@@ -66,13 +66,16 @@ def mapa_base(base: pathlib.Path) -> dict[str, str]:
 
 def fusionado(W: torch.Tensor, A: torch.Tensor, B: torch.Tensor,
               escala: float) -> tuple[torch.Tensor, float]:
-    """(W + escala B A en el dtype de W, ||dW|| / ||W|| en fp32)."""
+    """(W + escala B A en el dtype de W, ||dW|| / ||W||). La cuenta va en fp32, o en
+    fp64 si W, A o B lo están."""
     if W.shape != (B.shape[0], A.shape[1]):
         raise SystemExit(f"forma {tuple(W.shape)} contra B {tuple(B.shape)} y A "
                          f"{tuple(A.shape)}")
-    d = escala * (B.float() @ A.float())
-    nuevo = (W.float() + d).to(W.dtype)
-    return nuevo, float(d.norm() / W.float().norm().clamp_min(1e-30))
+    cuenta = torch.promote_types(torch.promote_types(W.dtype, A.dtype),
+                                 torch.promote_types(B.dtype, torch.float32))
+    d = escala * (B.to(cuenta) @ A.to(cuenta))
+    nuevo = (W.to(cuenta) + d).to(W.dtype)
+    return nuevo, float(d.norm() / W.to(cuenta).norm().clamp_min(1e-30))
 
 
 def enlazar(origen: pathlib.Path, destino: pathlib.Path) -> None:
