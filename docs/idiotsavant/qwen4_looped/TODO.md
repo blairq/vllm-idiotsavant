@@ -154,8 +154,11 @@ Candidata con `--tap-hc attn_in_next`, `pruebas_q4.py dflash` en greedy, tok/pas
 | actual (`datos/q4-dflash2`) | 2,54 | 3,52 | 4,66 | 2,61 | 3,56 | 3,835 |
 | v2-base (`datos/t/q4-dflash2-v2-base`) | 2,52 | 3,66 | 4,10 | 2,08 | 4,39 | 4,743 |
 | exp1 (`datos/t/q4-dflash2-v2-exp1`) | 2,52 | 3,19 | 4,15 | 2,77 | 4,46 | 4,720 |
-| exp2 (`datos/t/q4-dflash2-v2-exp2`) | (pendiente) | (pendiente) | (pendiente) | (pendiente) | (pendiente) | 4,773 |
+| exp2 (`datos/t/q4-dflash2-v2-exp2`) | 2,24 | 3,76 | 4,51 | 2,30 | 4,71 (418,2 tok/s; por prompt 6,50 / 3,31 / 4,31) | 4,773 |
 
+- Lectura: exp2 es el mejor en agente y en código y el peor en prosa (global de la
+  batería 3,22). Ninguno llega a 4–5 tok/paso en el texto de código. Elegir el borrador
+  queda para el dueño; `datos/q4-dflash2` sigue sin tocar.
 - Cada fila servida mide un solo texto: son números ruidosos.
 - El borrador publicado `datos/q4-dflash2` no se tocó. Los nuevos viven en `datos/t/`
   (fuera de git).
