@@ -207,6 +207,13 @@ LLAVES = (
           "servir con VLLM_Q4_LM_HEAD_SK56B=1 (lm_head int8 de 1 a 16 filas por "
           "SK-56b, mismos bits que SK-56; prende --lm-head-int8)",
           "llave_rapidas_q4.revisar_sk56b", ("log", "panel"), pide=("lm_head_int8",)),
+    Llave("--diag-espera", "VLLM_Q4_DIAG_ESPERA_CICLOS", "diag_espera",
+          "servir con VLLM_Q4_DIAG_ESPERA_CICLOS=255000 (diagnostico: ~150 us de "
+          "espera en la placa despues de cada lm_head int8, sin cambiar ningun valor; "
+          "si cambia la aceptacion del borrador hay una carrera; DECISIONES 52)",
+          "llave_rapidas_q4.revisar_diag_espera", ("log", "panel"),
+          pide=("lm_head_int8",),
+          entorno=(("VLLM_Q4_DIAG_ESPERA_CICLOS", "255000"),), modos=("dflash",)),
     # Diagnostico del determinismo (fila 17 del TODO); no son de la candidata.
     Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",
           "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (diagnostico: la seleccion del "

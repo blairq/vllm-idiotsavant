@@ -251,7 +251,27 @@ def adelante_cuda(x, q, s, sg, gscale) -> torch.Tensor:
     from vllm.idiotsavant import a8_q4
 
     xq, sx = a8_q4.q8_cuda(x, sg, gscale)
-    return sk56(xq, sx, q, s)
+    y = sk56(xq, sx, q, s)
+    _diag_espera()
+    return y
+
+
+_diag_visto: list[int] = []
+
+
+def _diag_espera() -> None:
+    """VLLM_Q4_DIAG_ESPERA_CICLOS: una espera en la placa despues del lm_head, sin tocar
+    ningun valor (diagnostico de la carrera del borrador, DECISIONES 52)."""
+    import vllm.envs as envs
+
+    ciclos = envs.VLLM_Q4_DIAG_ESPERA_CICLOS
+    if ciclos <= 0:
+        return
+    torch.cuda._sleep(ciclos)
+    if not _diag_visto:
+        _diag_visto.append(1)
+        log.info("[Q4 DIAG ESPERA] dispositivo %d: %d ciclos despues del lm_head",
+                 torch.cuda.current_device(), ciclos)
 
 
 @torch.library.custom_op("idiotsavant::q4_lm_head_i8", mutates_args=())

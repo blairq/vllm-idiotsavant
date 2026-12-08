@@ -20,6 +20,7 @@ _PRIMERA = re.compile(
     r"\[Q4 AR LL\] rango (\d+): primera suma por SK-24ll \((\w+), (\d+)"
 )
 _SK56B = re.compile(r"\[Q4 LM HEAD SK56B\] dispositivo (\d+): ")
+_DIAG = re.compile(r"\[Q4 DIAG ESPERA\] dispositivo (\d+): (\d+) ciclos")
 
 
 def revisar_ar_ll_texto(texto: str) -> tuple[bool, str]:
@@ -38,6 +39,13 @@ def revisar_sk56b_texto(texto: str) -> tuple[bool, str]:
                 f"dispositivos {vistos or 'ninguno'}")
 
 
+def revisar_diag_espera_texto(texto: str) -> tuple[bool, str]:
+    vistos = {int(d): int(c) for d, c in _DIAG.findall(texto)}
+    ok = len(vistos) == TP and all(c > 0 for c in vistos.values())
+    return ok, (f"llave diag espera {'ok ' if ok else 'MAL'} "
+                f"VLLM_Q4_DIAG_ESPERA_CICLOS: {vistos or 'sin linea'}")
+
+
 def _revisar(fn, log: pathlib.Path, panel, variable: str) -> None:
     ok, fila = fn(registro_servidor.leer(log))
     panel.anotar(fila)
@@ -51,3 +59,7 @@ def revisar_ar_ll(log: pathlib.Path, panel) -> None:
 
 def revisar_sk56b(log: pathlib.Path, panel) -> None:
     _revisar(revisar_sk56b_texto, log, panel, "VLLM_Q4_LM_HEAD_SK56B")
+
+
+def revisar_diag_espera(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_diag_espera_texto, log, panel, "VLLM_Q4_DIAG_ESPERA_CICLOS")

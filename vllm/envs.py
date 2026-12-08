@@ -182,6 +182,7 @@ if TYPE_CHECKING:
     VLLM_Q4_META_SIN_ESPERA: bool = False
     VLLM_Q4_AR_LL: bool = False
     VLLM_Q4_LM_HEAD_SK56B: bool = False
+    VLLM_Q4_DIAG_ESPERA_CICLOS: int = 0
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
     VLLM_Q4_MOE_GENERICO: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
@@ -1558,6 +1559,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen4 (qwen4_exp): con VLLM_Q4_LM_HEAD_INT8=1, el lm_head int8 de 1 a 16 filas
     # por SK-56b (K partida entre 8 warps; mismos bits que SK-56). Apagado: SK-56.
     "VLLM_Q4_LM_HEAD_SK56B": lambda: os.getenv("VLLM_Q4_LM_HEAD_SK56B", "0") == "1",
+    # Qwen4 (qwen4_exp), diagnostico de la carrera del borrador: despues de cada lm_head
+    # int8 (SK-56) una espera de N ciclos en la placa (torch.cuda._sleep), sin cambiar
+    # ningun numero; si la aceptacion del borrador cambia, hay una carrera. 0: nada.
+    "VLLM_Q4_DIAG_ESPERA_CICLOS": lambda: int(
+        os.getenv("VLLM_Q4_DIAG_ESPERA_CICLOS", "0")
+    ),
     # Qwen4 (qwen4_exp), diagnostico: la seleccion de bloques del indexador QSA con
     # sort estable de torch (empates por indice menor, salida en orden creciente) en
     # lugar de persistent_topk, que junta con atomicAdd. Apagado: persistent_topk.

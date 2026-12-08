@@ -83,3 +83,16 @@ def test_filas_del_panel():
         "[Q4 LM HEAD SK56B] dispositivo 1: de 1 a 16 filas por SK-56b\n")
     assert ok, fila
     assert not ll.revisar_sk56b_texto("")[0]
+
+
+def test_fila_diag_espera_y_su_llave():
+    import llaves_q4
+
+    ok, fila = ll.revisar_diag_espera_texto(
+        "[Q4 DIAG ESPERA] dispositivo 0: 255000 ciclos despues del lm_head\n"
+        "[Q4 DIAG ESPERA] dispositivo 1: 255000 ciclos despues del lm_head\n")
+    assert ok, fila
+    assert not ll.revisar_diag_espera_texto("")[0]
+    llave = {x.variable: x for x in llaves_q4.LLAVES}["VLLM_Q4_DIAG_ESPERA_CICLOS"]
+    assert dict(llave.entorno) == {"VLLM_Q4_DIAG_ESPERA_CICLOS": "255000"}
+    assert llave.pide == ("lm_head_int8",) and llave.modos == ("dflash",)
