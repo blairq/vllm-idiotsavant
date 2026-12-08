@@ -956,6 +956,12 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import moe_entero_q4
 
             moe_entero_q4.al_cargar(self)
+        # [Q4 QSA topk] la seleccion estable va por SK-95: el kernel se carga aca, antes
+        # de grabar los grafos (DECISIONES 61).
+        if envs.VLLM_Q4_QSA_TOPK_ESTABLE and next(self.parameters()).is_cuda:
+            from vllm.idiotsavant import qsa_topk_q4
+
+            qsa_topk_q4.cargar()
         # [Q4 volcado decode] diagnostico: anillos por capa de los pasos de 1 fila.
         if _volcado.DECODE:
             from vllm.logger import init_logger

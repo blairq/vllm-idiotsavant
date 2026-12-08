@@ -1597,9 +1597,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # de max_num_batched_tokens, solo se guardan los bloques del prompt (hechos por
     # prefill); el planificador valida al arrancar. Apagado: sin cambios.
     "VLLM_Q4_PREFIJO": lambda: os.getenv("VLLM_Q4_PREFIJO", "0") == "1",
-    # Qwen4 (qwen4_exp), diagnostico: la seleccion de bloques del indexador QSA con
-    # sort estable de torch (empates por indice menor, salida en orden creciente) en
-    # lugar de persistent_topk, que junta con atomicAdd. Apagado: persistent_topk.
+    # Qwen4 (qwen4_exp): la seleccion de bloques del indexador QSA estable (empates por
+    # indice menor, salida en orden creciente): SK-95 en la placa, sort estable de torch
+    # en CPU; en lugar de persistent_topk, que junta con atomicAdd. Apagado:
+    # persistent_topk.
     "VLLM_Q4_QSA_TOPK_ESTABLE": lambda: os.getenv("VLLM_Q4_QSA_TOPK_ESTABLE", "0")
     == "1",
     # Qwen4 (qwen4_exp): un MoE que no puede ir por el propio (SK-43bf / SK-91) va

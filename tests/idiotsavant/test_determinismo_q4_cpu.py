@@ -106,21 +106,48 @@ def test_menos_columnas_que_k():
     assert out.tolist() == [[0, 1, 2, -1, -1]]
 
 
-def test_el_despacho_usa_la_estable_con_la_llave():
-    """qsa_select_paged_tokens pide CUDA y Triton: se mira el despacho en la fuente
-    (con la llave, topk_estable y no el kernel; sin ella, el kernel de siempre)."""
+def test_el_despacho_usa_sk95_con_la_llave():
+    """qsa_select_paged_tokens pide CUDA y Triton: se mira el despacho en la fuente.
+    Con la llave y en la placa, SK-95 (qsa_topk_q4.topk); en CPU, topk_estable; sin la
+    llave, el kernel de vLLM de siempre (DECISIONES 61). El modelo carga SK-95 al cargar
+    los pesos, antes de grabar los grafos."""
     import inspect
+
+    from vllm.models.qwen4_exp.nvidia import model as M
 
     fuente = inspect.getsource(Q.qsa_select_paged_tokens)
     llave = fuente.index("if envs.VLLM_Q4_QSA_TOPK_ESTABLE:")
-    assert llave < fuente.index("topk_estable(") < fuente.index("else:", llave)
-    assert fuente.index("else:", llave) < fuente.index("topk_op(")
+    placa = fuente.index("if logits.is_cuda:", llave)
+    sk95 = fuente.index("qsa_topk_q4.topk(logits, visible_blocks, block_topk, blocks)")
+    cpu = fuente.index("else:", sk95)
+    estable = fuente.index("topk_estable(logits, visible_blocks, block_topk, blocks)")
+    afuera = fuente.index("\n        else:", llave)
+    assert llave < placa < sk95 < cpu < estable < afuera < fuente.index("topk_op(")
+    carga = inspect.getsource(M)
+    i = carga.index("if envs.VLLM_Q4_QSA_TOPK_ESTABLE and next(self.parameters()).is_cuda")
+    assert carga.index("qsa_topk_q4.cargar()", i) - i < 200
+
+
+def test_sk95_pide_la_placa_y_valida_antes_de_lanzar():
+    from vllm.idiotsavant import qsa_topk_q4
+
+    x = torch.zeros((2, 8))
+    largos = torch.tensor([8, 8], dtype=torch.int32)
+    out = torch.empty((2, 4), dtype=torch.int32)
+    with pytest.raises(ValueError, match="en la placa"):
+        qsa_topk_q4.topk(x, largos, 4, out)
+    with pytest.raises(ValueError, match="tipos"):
+        qsa_topk_q4.topk(x.double(), largos, 4, out)
+    with pytest.raises(ValueError, match="formas"):
+        qsa_topk_q4.topk(x, largos, 5, out)
+    with pytest.raises(ValueError, match="no contiguas"):
+        qsa_topk_q4.topk(x.t().contiguous().t(), largos, 4, out)
 
 
 _LOG = ("(Worker_TP0 pid=1) INFO 12-07 [qsa.py:800] [Q4 QSA topk] rango 0: seleccion "
-        "estable por torch.sort (primera con 1502 filas, 640 columnas, k 128)\n"
+        "estable por SK-95 (primera con 1502 filas, 640 columnas, k 128)\n"
         "(Worker_TP1 pid=2) INFO 12-07 [qsa.py:800] [Q4 QSA topk] rango 1: seleccion "
-        "estable por torch.sort (primera con 1502 filas, 640 columnas, k 128)\n"
+        "estable por SK-95 (primera con 1502 filas, 640 columnas, k 128)\n"
         "(Worker_TP0 pid=1) INFO [force_first_config.py:77] [triton-autotune-disabled] "
         "kernel=chunk_fwd_kernel_o configs=16 picked_index=0 picked=BK: 32\n"
         "(Worker_TP0 pid=1) INFO [force_first_config.py:77] [triton-autotune-disabled] "
@@ -132,7 +159,14 @@ _LOG = ("(Worker_TP0 pid=1) INFO 12-07 [qsa.py:800] [Q4 QSA topk] rango 0: selec
 def test_filas_del_panel():
     ok, fila = ld.revisar_texto_topk(_LOG)
     assert ok and fila.startswith("llave QSA topk ok ")
-    assert "r1: primera con 1502" in fila
+    assert "r1: SK-95, primera con 1502" in fila
+    # en la placa por torch.sort es el camino de antes: MAL
+    viejo = _LOG.replace("estable por SK-95 (primera con 1502 filas, 640 columnas, k 128)"
+                         "\n(Worker_TP1",
+                         "estable por torch.sort (primera con 1502 filas, 640 columnas, "
+                         "k 128)\n(Worker_TP1")
+    ok, fila = ld.revisar_texto_topk(viejo)
+    assert not ok and "r0: torch.sort" in fila
     ok, fila = ld.revisar_texto_fijo(_LOG)
     assert ok and "r0: 2 kernels; r1: 1 kernels" in fila
     solo0 = "\n".join(ln for ln in _LOG.splitlines() if "TP1" not in ln)

@@ -819,7 +819,16 @@ def qsa_select_paged_tokens(
         from vllm import envs
 
         if envs.VLLM_Q4_QSA_TOPK_ESTABLE:
-            topk_estable(logits, visible_blocks, block_topk, blocks)
+            # SK-95 da los mismos bits que topk_estable sin ordenar la fila (DECISIONES
+            # 61); topk_estable queda para CPU y como referencia de las pruebas.
+            if logits.is_cuda:
+                from vllm.idiotsavant import qsa_topk_q4
+
+                qsa_topk_q4.topk(logits, visible_blocks, block_topk, blocks)
+                por = "SK-95"
+            else:
+                topk_estable(logits, visible_blocks, block_topk, blocks)
+                por = "torch.sort"
             if "uno" not in _topk_anotado:
                 _topk_anotado.add("uno")
                 from vllm.distributed import parallel_state as ps
@@ -828,8 +837,8 @@ def qsa_select_paged_tokens(
                 rango = (ps.get_tensor_model_parallel_rank()
                          if ps.model_parallel_is_initialized() else -1)
                 init_logger(__name__).info(
-                    "[Q4 QSA topk] rango %d: seleccion estable por torch.sort "
-                    "(primera con %d filas, %d columnas, k %d)", rango,
+                    "[Q4 QSA topk] rango %d: seleccion estable por %s "
+                    "(primera con %d filas, %d columnas, k %d)", rango, por,
                     blocks.shape[0], columns, block_topk)
         else:
             topk_op = (
