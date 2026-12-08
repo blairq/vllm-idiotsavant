@@ -28,7 +28,10 @@ ESTADOS = candado_gpu.datos() / "t" / "estado"
 _PANELES: list["Panel"] = []
 
 
-MAX_ETIQUETA = 200
+# Lo que entra de la etiqueta en un nombre de 255 bytes con el prefijo y el sufijo mas
+# largos que se le ponen: ``servidor_`` + ``_AAAAMMDD-HHMMSS.log`` (pruebas_q4.py).
+PREFIJO_SUFIJO_MAX = len("servidor_") + len("_20261208-062230.log")
+MAX_ETIQUETA = 255 - PREFIJO_SUFIJO_MAX
 
 
 def para_archivo(etiqueta: str, tope: int = MAX_ETIQUETA) -> str:

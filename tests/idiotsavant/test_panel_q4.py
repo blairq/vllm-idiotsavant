@@ -183,7 +183,8 @@ def test_para_archivo_acorta_las_etiquetas_largas():
     """La etiqueta de la candidata con dflash, ``+borr_`` y ``+tap_`` pasaba los 255
     bytes en ``servidor_<etiqueta>_<sello>.log`` (OSError 36, corrida A del 08-12).
     Larga: recortada en el medio con un hash de la entera, determinista y distinta
-    para otra etiqueta; corta: igual (los registros de hoy no se mueven)."""
+    para otra etiqueta; corta (hasta 226 bytes, lo que entra en 255 con
+    ``servidor_`` y el sello): igual, los registros de antes no se mueven."""
     import types
 
     a = types.SimpleNamespace(modo="dflash", candidata=True, tap_hc="attn_in_next",
@@ -194,9 +195,17 @@ def test_para_archivo_acorta_las_etiquetas_largas():
     for e in (etiqueta, etiqueta + "+ficha", "x" * 400):
         corto = panel_q4.para_archivo(e)
         nombre = f"servidor_{corto}_20261208-062230.log"
-        assert len(nombre.encode()) <= 255 and len(corto.encode()) <= 200
+        assert len(nombre.encode()) <= 255 and len(corto.encode()) <= 226
         assert panel_q4.para_archivo(e) == corto
         assert corto[:20] == e[:20] and corto[-20:] == e[-20:]
     assert panel_q4.para_archivo(etiqueta) != panel_q4.para_archivo(etiqueta + "+ficha")
     for e in ("base", "dflash+hc_sk+tap_attn_in_next", "y" * 200):
         assert panel_q4.para_archivo(e) == e
+    # la de la candidata sin --borrador entraba antes de acortar: vuelve igual
+    sin = types.SimpleNamespace(modo="dflash", candidata=True, tap_hc="attn_in_next",
+                                borrador=None, modelo=None)
+    llaves_q4.aplicar_candidata(sin)
+    sin_borr = llaves_q4.configuracion(sin)
+    assert len(sin_borr.encode()) > 200
+    assert panel_q4.para_archivo(sin_borr) == sin_borr
+    assert panel_q4.MAX_ETIQUETA == 226
