@@ -51,7 +51,9 @@ import pensar_caja  # noqa: E402
 import pensar_tareas as T  # noqa: E402
 from panel_q4 import Panel, al_fondo, bajar  # noqa: E402
 
-NIVELES = ("off", "low", "high", "xhigh")
+# Los que se pueden pedir. La plantilla (encoding_qwen4.py) admite off, low, high y
+# xhigh; medium y max los rechaza con ValueError (fila prompts MAL, no se mide).
+NIVELES = ("off", "low", "medium", "high", "xhigh", "max")
 POR_DEFECTO = "off,low,high"
 MAX_TOKENS = 16384
 SEG_TAREA = 1800.0
@@ -86,6 +88,35 @@ def prompt(tk, mensajes: list[dict], herramientas, nivel: str) -> list[int]:
     if hasattr(ids, "keys"):
         ids = ids["input_ids"]
     return list(ids[0] if ids and isinstance(ids[0], list) else ids)
+
+
+EFECTIVO = re.compile(r"Reasoning effort is set to (\w+)\.")
+
+
+def ramas(tk, niveles: list[str]) -> dict[str, tuple[str | None, str]]:
+    """Por nivel pedido, la rama de la plantilla en que cae (el nivel que escribe en
+    "Reasoning effort is set to X." y si prellena ``<think></think>``), o None y el
+    error si la plantilla lo rechaza."""
+    mensajes = [{"role": "user", "content": "x"}]
+    out = {}
+    for n in niveles:
+        try:
+            texto = tk.apply_chat_template(mensajes, add_generation_prompt=True,
+                                           tokenize=False, reasoning_effort=n)
+        except ValueError as e:
+            out[n] = (None, str(e).strip().splitlines()[0])
+            continue
+        m = EFECTIVO.search(texto)
+        efectivo = m.group(1) if m else "sin instruccion"
+        cerrado = texto.endswith("<think></think>")
+        out[n] = (efectivo + (" con <think></think>" if cerrado else ""), "")
+    return out
+
+
+def iguales(prompts: dict, niveles: list[str], ids: list[str]) -> list[str]:
+    """Pares de niveles con el mismo prompt en todas las tareas."""
+    return [f"{x}={y}" for i, x in enumerate(niveles) for y in niveles[i + 1:]
+            if all(prompts[x, t] == prompts[y, t] for t in ids)]
 
 
 def revisar_prompt(tk, mensajes, herramientas, nivel: str, ids: list[int],
@@ -493,6 +524,14 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
     panel.etapa("prompts", 300)
     tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
     apertura, cierre = marcas(tk)
+    por_nivel = ramas(tk, niveles)
+    fila_ramas = "; ".join(
+        f"{n} -> {r}" if r else f"{n} -> rechazado ({e[:70]})"
+        for n, (r, e) in por_nivel.items())
+    rechazados = [n for n, (r, _) in por_nivel.items() if r is None]
+    if rechazados:
+        panel.anotar(f"prompts      MAL ramas de la plantilla: {fila_ramas}")
+        raise SystemExit(f"niveles que la plantilla no admite: {rechazados}")
     prompts, malos = {}, []
     for n in niveles:
         for t in tareas:
@@ -503,12 +542,17 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
                 malos.append(f"{t['id']}: {motivo}")
             prompts[n, t["id"]] = ids
     largos = [len(v) for v in prompts.values()]
-    panel.anotar(f"prompts      {'ok ' if not malos else 'MAL'} niveles {niveles} "
-                 f"(sin reasoning_effort la plantilla usa high), {len(prompts)} prompts"
-                 f" de {min(largos)} a {max(largos)} tokens; </think> = {cierre}"
+    dobles = iguales(prompts, niveles, [t["id"] for t in tareas])
+    bien = not malos and not dobles
+    panel.anotar(f"prompts      {'ok ' if bien else 'MAL'} ramas de la plantilla: "
+                 f"{fila_ramas} (sin reasoning_effort: high); mismo prompt en todas "
+                 f"las tareas: {dobles or 'ningun par'}; {len(prompts)} prompts de "
+                 f"{min(largos)} a {max(largos)} tokens; </think> = {cierre}"
                  + (f": {malos[:2]}" if malos else ""))
     if malos:
         raise SystemExit("prompts que no son los del nivel")
+    if dobles:
+        raise SystemExit(f"niveles con el mismo prompt (se mide dos veces): {dobles}")
 
     trabajo = salida / config
     shutil.rmtree(trabajo, ignore_errors=True)

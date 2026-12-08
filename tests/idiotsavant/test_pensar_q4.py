@@ -229,3 +229,28 @@ def test_agente_respuestas_buenas_pasan():
         assert r == "ok", (t["id"], detalle)
     assert len(T.AGENTE) == T.CUANTAS["agente"]
     assert len(T.ESPANOL) == T.CUANTAS["espanol"]
+
+
+def test_ramas_de_la_plantilla_real():
+    """La plantilla del Qwen4 servido: medium y max se rechazan; off, low, high y
+    xhigh caen en su propia rama; sin repetidos entre los admitidos."""
+    import candado_gpu
+
+    ruta = candado_gpu.datos() / "q4-tok-oficial"
+    if not ruta.exists():
+        pytest.skip(f"sin {ruta}")
+    from transformers import AutoTokenizer
+
+    tk = AutoTokenizer.from_pretrained(ruta, trust_remote_code=True)
+    r = pq.ramas(tk, ["off", "low", "medium", "high", "xhigh", "max"])
+    assert r["off"][0] == "off con <think></think>"
+    assert r["low"][0] == "low" and r["high"][0] == "high"
+    assert r["xhigh"][0] == "xhigh"
+    assert r["medium"][0] is None and "unsupported" in r["medium"][1]
+    assert r["max"][0] is None
+
+
+def test_iguales():
+    prompts = {("a", "t1"): [1], ("b", "t1"): [1], ("c", "t1"): [2],
+               ("a", "t2"): [3], ("b", "t2"): [3], ("c", "t2"): [3]}
+    assert pq.iguales(prompts, ["a", "b", "c"], ["t1", "t2"]) == ["a=b"]
