@@ -16,9 +16,10 @@ pesado mientras arranca o mide el servidor.
 ``herramienta`` corre una herramienta nuestra NOMBRADA en ``HERRAMIENTAS`` (no un shell
 libre) con sus argumentos, con el candado solo si usa la placa.
 
-Todo va en un scope con tope de memoria (``--memoria``, 12G por defecto) y tope de
-tiempo (``--tope``). Filas: ``codigo``, ``candado``/``espera``, las lineas que la prueba
-imprime con ``fila `` (desde ``fila``), una por archivo
+Cada pytest o herramienta va en su scope con tope de memoria (``--memoria``, 12G);
+el proceso que espera el candado no lleva tope, asi no frena el arranque del modelo.
+Tope de tiempo: ``--tope``. Filas: ``codigo``, ``candado``/``espera``, las lineas que
+la prueba imprime con ``fila `` (desde ``fila``), una por archivo
 ``pytest ARCHIVO ok|MAL N passed, M failed, K skipped`` y una ``MAL falla
 ARCHIVO::PRUEBA`` por cada prueba que falla; al final ``pruebas ok|MAL``. Registros en
 ``datos/t/lanzar/NOMBRE/``.
@@ -30,6 +31,7 @@ import argparse
 import os
 import pathlib
 import re
+import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -123,7 +125,9 @@ def resumen(texto: str) -> dict:
 def fallas(texto: str) -> list[str]:
     """``ARCHIVO::PRUEBA`` de cada FAILED/ERROR del resumen corto de pytest (-rfE)."""
     out = []
-    for m in re.finditer(r"^(FAILED|ERROR) (\S+)", texto, re.M):
+    # solo nodos de pytest (archivo.py o archivo.py::prueba): no las lineas
+    # "ERROR 12-07 ..." del logger de vLLM que la prueba imprime
+    for m in re.finditer(r"^(FAILED|ERROR) (\S+\.py(?:::\S+)?)", texto, re.M):
         nombre = m.group(2).rsplit("/", 1)[-1]
         if nombre not in out:
             out.append(nombre)
@@ -184,12 +188,25 @@ def _guardia(a: argparse.Namespace) -> None:
 
 
 def _desprender(a: argparse.Namespace, avance: pathlib.Path, placa: bool) -> None:
+    """El proceso de fondo va en su scope SIN tope de memoria: mientras espera el
+    candado no cuenta como trabajo pesado (la fila ``memoria`` del arranque del modelo
+    no lo ve). El tope va en el scope de cada hijo (``con_tope``), que si cuenta."""
     if a.fondo:
         if placa:
             candado_gpu.antes_del_fondo()
         os.environ[FONDO] = "1"
-        os.environ["Q4_MEMORIA"] = a.memoria
+        os.environ.pop("Q4_MEMORIA", None)
     al_fondo(avance)
+
+
+def con_tope(cmd: list[str], memoria: str, nombre: str) -> list[str]:
+    """``cmd`` dentro de un scope de usuario con MemoryMax (sin swap)."""
+    if os.environ.get("Q4_SIN_SCOPE") == "1" or shutil.which("systemd-run") is None:
+        return cmd
+    unidad = re.sub(r"[^A-Za-z0-9_.-]", "_", f"q4-{nombre}")[:80]
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            f"--unit={unidad}-{time.strftime('%H%M%S')}.scope",
+            "-p", f"MemoryMax={memoria}", "-p", "MemorySwapMax=0", *cmd]
 
 
 def correr_pruebas(a: argparse.Namespace) -> None:
@@ -219,6 +236,7 @@ def correr_pruebas(a: argparse.Namespace) -> None:
             cmd = [sys.executable, "-m", "pytest", "-q", "-s", "-rfE",
                    "-p", "no:cacheprovider", f"--confcutdir={PRUEBAS}", str(prueba)]
             cmd += ["-k", a.k] if a.k else []
+            cmd = con_tope(cmd, a.memoria, f"pytest-{prueba.stem}")
             t0, salida = time.time(), 0
             try:
                 correr_paso(panel, f"pytest {prueba.name}", cmd, log, a.tope, env=env,
@@ -270,7 +288,8 @@ def correr_herramienta(a: argparse.Namespace) -> None:
         panel.anotar(f"comando      {script.name} {' '.join(resto)}")
         t0 = time.time()
         try:
-            correr_paso(panel, a.nombre, [sys.executable, str(script), *resto], log,
+            cmd = con_tope([sys.executable, str(script), *resto], a.memoria, a.nombre)
+            correr_paso(panel, a.nombre, cmd, log,
                         a.tope, env=env, filas=r"(?P<fila>fila .*)")
         except SystemExit as e:
             panel.anotar(f"herramienta {a.nombre} MAL ({mmss(time.time() - t0)}; "

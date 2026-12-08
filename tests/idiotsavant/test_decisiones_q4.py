@@ -386,8 +386,9 @@ def test_toda_prueba_por_el_panel():
     tambien siempre por el panel". COMO_PROBAR.md tiene la regla escrita y ningun
     comando con pytest suelto; la fila esta en el registro."""
     como = (DECISIONES.parent / "COMO_PROBAR.md").read_text()
-    assert "todo todo todo test va siempre por el panel" in como
-    assert "y todo proceso largo tambien siempre por el panel" in como
+    plano = " ".join(como.split())
+    assert "todo todo todo test va siempre por el panel" in plano
+    assert "y todo proceso largo tambien siempre por el panel" in plano
     sueltos = [c for c in re.findall(r"`([^`]*)`", como)
                if re.search(r"(-m pytest|^pytest |\bpytest -)", c)]
     assert not sueltos, f"pytest suelto en COMO_PROBAR.md: {sueltos}"
