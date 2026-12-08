@@ -73,5 +73,10 @@ consistencia 8, `repite ok`, `repite lp ok … dif max 0`, scope 22,3 GiB. Hash 
 4bb720dd19 y de código e1ec3d5d3c, **iguales a los de C2** (9ab53b7d23, otro arranque y
 con `--gdn-sk71-q8`): repite entre arranques y la rotación fundida de SK-71 da los mismos
 bits que la separada. Esa corrida es la candidata nueva (`llaves_q4.CANDIDATA`,
-cbffbea33a); `--moe-orden-sk` ya no existe (paso 3, 314b04b9a7). Lo que sigue: la
-confirmación `pruebas_q4.py base --candidata --igual-que 790bbf2c2b` y después la fila 16.
+cbffbea33a); `--moe-orden-sk` ya no existe (paso 3, 314b04b9a7). Confirmación
+`pruebas_q4.py base --candidata --igual-que 790bbf2c2b` (ed25b382aa, 22:03): receta 6/6 ok
+(PLE int4g32m por sk90 en los rangos [0, 1]), `llave MoE … SK-91 en rangos [0, 1]`,
+coherencia 3/3, tg 170,3 / 169,9 / 167,8, pp 9.432 / 9.337 / 8.877, consistencia 8,
+`repite ok`, `repite lp ok … dif max 0`, `igual-que ok` (hashes 4bb720dd19 / e1ec3d5d3c).
+La primera confirmación (d285824848) cortó por la receta (pedía SK-51 con la tabla
+int4g32m; arreglado en 828f264ce3). Sigue la fila 16.

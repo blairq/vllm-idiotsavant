@@ -19,6 +19,8 @@ este archivo al cerrar cada sesión.
   e1ec3d5d3c, **los mismos que C2** (9ab53b7d23), otro arranque y con la rotación fundida
   de SK-71 (`--gdn-sk71-q8`): la salida repite entre arranques y la rotación fundida da
   los mismos bits que la separada (q8 empata en velocidad y queda apagada, TODO fila 14).
+- Confirmada con `pruebas_q4.py base --candidata --igual-que 790bbf2c2b` (ed25b382aa):
+  receta 6/6 ok, `igual-que ok` (mismos hashes, tercer arranque), `repite lp ok`.
 - Las corridas con `--autotune` dan la fila `autotune MAL` (diagnóstico viejo): las
   corridas siguientes van sin esa llave.
 - Calidad del lm_head int8rg: solo simulada (KL extra ≤ 0,00016 de respuesta; sección
