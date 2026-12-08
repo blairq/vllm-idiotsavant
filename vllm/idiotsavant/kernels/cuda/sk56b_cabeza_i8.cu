@@ -22,7 +22,8 @@
 // cantidad entera de olas. Aca un bloque de 8 warps toma 32 filas contiguas (64 KB seguidos de w), cada
 // warp 256 bytes de K por fila (4 vueltas, todas las cargas emitidas antes de los mma) y la grilla es de
 // N / 32 = 3880 bloques: mas bytes en vuelo por hilo y la cola de la ultima ola es chica. Los tokens que
-// no existen no cargan nada (selp a cero), en SK-56 cargaban la fila T-1.
+// no existen cargan la fila T-1 y la ponen a cero con un AND, como SK-56. Con la seleccion ?: ptxas
+// derramaba 16 bytes (test_sk56b del 08-12); que fuera ese uint4 es una suposicion, sin mirar el SASS.
 //
 // Punto flotante del contrato (por hilo: una pareja de salidas):
 //   conversion   2 s32 -> fp32 y 1 cvt.rn.bf16x2
@@ -65,12 +66,12 @@ sk56b_cabeza_i8(const int8_t* __restrict__ x, const float* __restrict__ sx,
     const int kb = wp * kw + tig * 16;
 
     // Misma permutacion de K que SK-56 dentro de cada tramo de 64 bytes (la de x y la de w).
-    bool va[2];
+    unsigned ma[2];
     const int8_t* pa[2];
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
         const int t = t0 + g + 8 * h;
-        va[h] = t < T;
+        ma[h] = t < T ? 0xffffffffu : 0u;
         pa[h] = x + (size_t)min(t, T - 1) * K + kb;
     }
     const int8_t* pb[NT];
@@ -89,7 +90,10 @@ sk56b_cabeza_i8(const int8_t* __restrict__ x, const float* __restrict__ sx,
 #pragma unroll
         for (int j = 0; j < NT; ++j) b[j] = cargar16(pb[j] + k);
 #pragma unroll
-        for (int h = 0; h < 2; ++h) a[h] = va[h] ? cargar16(pa[h] + k) : make_uint4(0u, 0u, 0u, 0u);
+        for (int h = 0; h < 2; ++h) {
+            const uint4 v = cargar16(pa[h] + k);
+            a[h] = make_uint4(v.x & ma[h], v.y & ma[h], v.z & ma[h], v.w & ma[h]);
+        }
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
             mma_s8(acc[j], a[0].x, a[1].x, a[0].y, a[1].y, b[j].x, b[j].y);
