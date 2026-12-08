@@ -355,7 +355,7 @@ def capturar(a, datos: pathlib.Path) -> None:
     if a.max_secuencias:
         items = elegir_piloto(items, a.max_secuencias)
     if a.fondo:
-        candado_gpu.antes_del_fondo()
+        candado_gpu.antes_del_fondo(cola=True)
     registro = datos / "t" / "avance_captura_dflash2.log"
     al_fondo(registro)
     panel = Panel("captura dflash2", registro)
@@ -363,8 +363,10 @@ def capturar(a, datos: pathlib.Path) -> None:
     try:
         llaves_q4.revisar_codigo(panel, a.exigir_limpio)
         llaves_q4.revisar_vllm(panel)
-        candado_gpu.tomar_en_panel(panel, "captura_dflash2_q4")
-        candado_gpu.revisar_placas(panel)
+        espera = candado_gpu.espera_de_cola()
+        if candado_gpu.tomar_en_panel(panel, "captura_dflash2_q4", espera):
+            llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+        candado_gpu.revisar_placas(panel, espera=min(espera, 120))
         hechas = {p.name for p in D.listar_muestras(salida)}
         faltan = [x for x in items if D.nombre_muestra(x.id) not in hechas]
         panel.anotar(f"plan         {len(items)} secuencias, {len(hechas)} ya "

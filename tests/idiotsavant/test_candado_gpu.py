@@ -6,6 +6,7 @@
 
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -183,6 +184,45 @@ def test_modelo_con_la_ple_fuera_de_la_ram_y_proceso_ajeno(candado, monkeypatch,
             candado_gpu.tomar_en_panel(_panel_que_anota(filas), "pruebas_q4 dflash", 30)
         assert filas[-2].startswith(f"memoria      MAL {libres}.0 GiB libres (minimo "
                                     f"{minimo}")
+
+
+# Las que llaman antes_del_fondo() sin cola: no levantan vLLM (capa por capa en la
+# placa, cuantizar fuera de linea o tiempos de kernels). Una nueva va con cola o se
+# agrega aca diciendo por que.
+SIN_COLA = {
+    "cuantizar_q4.py": "cuantiza fuera de linea, sin servir",
+    "largo_capa_q4.py": "primeras capas sueltas en la placa",
+    "referencia.py": "referencia capa por capa, una capa en la placa",
+    "simular_w4a8.py": "simulacion sobre la referencia capa por capa",
+    "tiempos_q4.py": "tiempos aislados de kernels",
+}
+_SIRVE = re.compile(r"\blevantar\(|\bServidor\(|servir_q4\.sh")
+
+
+def test_las_herramientas_que_toman_la_placa_hacen_cola():
+    """Toda herramienta con antes_del_fondo hace cola (cola=True y la espera a
+    tomar_en_panel, con revisar_codigo otra vez si espero), salvo las de SIN_COLA, que
+    no levantan el modelo. Sin cola, un proceso grande ajeno la cortaba antes del
+    criterio de memoria (verif_exacta_q4.py el 08-12, con el proceso java del dueño)."""
+    malas = []
+    for f in sorted(HERRAMIENTAS.glob("*.py")):
+        fuente = f.read_text()
+        if "antes_del_fondo(" not in fuente or f.name == "candado_gpu.py":
+            continue
+        if f.name in SIN_COLA:
+            assert not _SIRVE.search(fuente), f"{f.name} levanta vLLM: va con cola"
+            continue
+        if "antes_del_fondo(cola=True)" not in fuente or re.search(
+                r"antes_del_fondo\(\)", fuente):
+            malas.append(f"{f.name}: antes_del_fondo sin cola")
+        # lanzar_q4 pasa su --espera (por defecto candado_gpu.ESPERA)
+        if "espera_de_cola()" not in fuente and not (
+                f.name == "lanzar_q4.py" and "default=candado_gpu.ESPERA" in fuente):
+            malas.append(f"{f.name}: tomar_en_panel sin la espera de la cola")
+    assert not malas, malas
+    for nombre in ("verif_exacta_q4.py", "pensar_q4.py", "opencode_q4.py",
+                   "captura_dflash2_q4.py", "pruebas_q4.py"):
+        assert _SIRVE.search((HERRAMIENTAS / nombre).read_text()), nombre
 
 
 def test_minimo_modelo_sin_las_opciones_es_como_antes():
