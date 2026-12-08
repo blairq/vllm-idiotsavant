@@ -1,0 +1,98 @@
+"""lanzar_q4.py (toda prueba y todo proceso largo por el panel) en CPU, sin correr nada:
+el resumen y las fallas de pytest, el veredicto en placa y en CPU, las tandas y las
+herramientas que existen, la guarda de ``--fondo``, el alias ``kernel_q4.py`` y que
+las filas que una prueba imprime pegadas a los puntos de pytest lleguen al panel.
+Corre por el panel: ``lanzar_q4.py pruebas --tanda lanzador --cpu --fondo``.
+"""
+
+import pathlib
+import sys
+
+import pytest
+
+AQUI = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"
+sys.path.insert(0, str(AQUI))
+
+import lanzar_q4 as lz  # noqa: E402
+
+SALIDA_PYTEST = """\
+..fila sk91 ids fuera de rango T=2048: 3334 salteados
+.F.
+=========================== short test summary info ============================
+FAILED tests/idiotsavant/test_sk91.py::test_ids_fuera_de_rango_se_saltean[17] - As...
+ERROR tests/idiotsavant/test_sk91.py::test_en_grafo - RuntimeError
+1 failed, 36 passed, 1 skipped, 1 error in 8.1s
+"""
+
+
+def test_resumen_y_fallas():
+    assert lz.resumen(SALIDA_PYTEST) == {"passed": 36, "failed": 1, "skipped": 1,
+                                         "error": 1}
+    assert lz.fallas(SALIDA_PYTEST) == [
+        "test_sk91.py::test_ids_fuera_de_rango_se_saltean[17]",
+        "test_sk91.py::test_en_grafo"]
+    assert lz.fallas("3 passed in 1s") == []
+
+
+def test_veredicto_en_placa_y_en_cpu():
+    bien, fila = lz.veredicto("test_sk91.py", lz.resumen(SALIDA_PYTEST), 1)
+    assert not bien and fila.startswith("pytest test_sk91.py MAL 36 passed, 1 failed")
+    bien, fila = lz.veredicto("x.py", lz.resumen("11 passed in 2s"), 0)
+    assert bien and fila.startswith("pytest x.py ok  11 passed")
+    solo_saltadas = lz.resumen("4 skipped in 1s")
+    assert not lz.veredicto("x.py", solo_saltadas, 0)[0]            # placa: nada paso
+    assert lz.veredicto("x.py", solo_saltadas, 0, cpu=True)[0]      # cpu: pide placa
+    assert lz.veredicto("x", lz.resumen("3 passed"), 124)[1].endswith("(paso el tope)")
+
+
+def test_tandas_y_herramientas_existen():
+    for tanda, archivos in lz.TANDAS.items():
+        assert archivos, tanda
+        for a in archivos:
+            assert (lz.PRUEBAS / a).is_file(), (tanda, a)
+    for nombre, h in lz.HERRAMIENTAS.items():
+        assert (AQUI / h.script).resolve().is_file(), nombre
+    assert lz.archivos(["test_sk91.py"], ["determinismo"])[1].name == \
+        "test_determinismo_q4_cpu.py"
+    with pytest.raises(SystemExit, match="no existe"):
+        lz.archivos(["no_existe.py"], [])
+    with pytest.raises(SystemExit, match="tanda"):
+        lz.archivos([], ["no_hay"])
+
+
+def test_sin_fondo_no_corre(monkeypatch):
+    monkeypatch.delenv(lz.FONDO, raising=False)
+    with pytest.raises(SystemExit, match="--fondo"):
+        lz.main(["pruebas", "test_sk91.py", "--cpu"])
+    with pytest.raises(SystemExit, match="--fondo"):
+        lz.main(["herramienta", "ptx_sin_fp", "--", "x.cu"])
+    with pytest.raises(SystemExit, match="HERRAMIENTAS"):
+        lz.main(["herramienta", "bash", "--fondo", "--", "-c", "ls"])
+    with pytest.raises(SystemExit, match="solo de herramienta"):
+        lz.main(["pruebas", "test_sk91.py", "--fondo", "--", "x"])
+
+
+def test_alias_kernel_q4(monkeypatch):
+    import kernel_q4
+
+    monkeypatch.delenv(lz.FONDO, raising=False)
+    monkeypatch.setattr(sys, "argv", ["kernel_q4.py", "test_sk91.py"])
+    with pytest.raises(SystemExit, match="--fondo"):
+        kernel_q4.main()
+    monkeypatch.setattr(sys, "argv", ["kernel_q4.py", "no_existe.py", "--fondo"])
+    with pytest.raises(SystemExit, match="no existe"):
+        kernel_q4.main()
+
+
+def test_filas_pegadas_a_los_puntos_llegan_al_panel(tmp_path):
+    from panel_q4 import Panel, correr_paso
+
+    panel = Panel("prueba", tmp_path / "avance.log")
+    log = tmp_path / "salida.log"
+    log.write_text("")
+    codigo = "print('..fila uno 1'); print('nada'); print('fila dos 2')"
+    correr_paso(panel, "paso", [sys.executable, "-c", codigo], log, 30,
+                filas=r"(?P<fila>fila .*)")
+    panel.cerrar()
+    assert [r for r in panel.resultados if r.startswith("fila")] == ["fila uno 1",
+                                                                    "fila dos 2"]

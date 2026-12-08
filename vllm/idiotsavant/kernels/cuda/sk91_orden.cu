@@ -10,7 +10,10 @@
 //
 // FORMA
 //   entrada: ids8 [T][8] int32, los 8 expertos de cada fila (0..255) de fused_topk; el compartido (256)
-//            va en el slot 8 de todas las filas y no viene en la entrada (sin el torch.cat de antes)
+//            va en el slot 8 de todas las filas y no viene en la entrada (sin el torch.cat de antes).
+//            Un id fuera de 0..255 (la corrida de perfilado de vLLM con entradas de relleno puede dar
+//            ids basura) no se cuenta ni se ubica, como moe_align_block_size con
+//            ignore_invalid_experts=True: sin esto cnt[w][e] y sorted_ids se escriben fuera de rango.
 //   salida:  sorted_ids [npp] int32  indices planos t*9 + k, experto por experto (0..256), cada tramo en
 //                                    orden creciente y rellenado hasta multiplo de B con 9*T
 //            expert_ids [npp / B]    el experto de cada bloque
@@ -63,8 +66,9 @@ sk91_orden(const int* __restrict__ ids8, int* __restrict__ sorted_ids, int* __re
     // 1) conteo por warp
     for (int s = ini; s < fin; s += 32) {
         const int p = s + lane;
-        const bool vale = p < fin;
-        const int e = vale ? ids8[p] : -1 - lane;
+        const int leido = p < fin ? ids8[p] : -1;
+        const bool vale = (unsigned)leido < (unsigned)EXPERTOS;
+        const int e = vale ? leido : -1 - lane;
         const unsigned grupo = __match_any_sync(0xffffffffu, e);
         if (vale && (grupo & menores) == 0u) cnt[w][e] += __popc(grupo);
         __syncwarp();
@@ -114,8 +118,9 @@ sk91_orden(const int* __restrict__ ids8, int* __restrict__ sorted_ids, int* __re
     // 3) ubicacion, en orden
     for (int s = ini; s < fin; s += 32) {
         const int p = s + lane;
-        const bool vale = p < fin;
-        const int e = vale ? ids8[p] : -1 - lane;
+        const int leido = p < fin ? ids8[p] : -1;
+        const bool vale = (unsigned)leido < (unsigned)EXPERTOS;
+        const int e = vale ? leido : -1 - lane;
         const unsigned grupo = __match_any_sync(0xffffffffu, e);
         int lugar = 0;
         if (vale) lugar = cnt[w][e] + __popc(grupo & menores);

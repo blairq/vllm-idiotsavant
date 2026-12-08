@@ -391,12 +391,34 @@ def capacidad_sk91(T: int, bloque: int) -> tuple[int, int]:
     return orden, -(-orden // bloque)
 
 
+# SK-91 probado en la placa hasta este largo (test_sk91.py); la carga corta si
+# max_num_batched_tokens lo pasa.
+FILAS_MAX_SK91 = 8192
+BLOQUES_SK91 = (8, 16, 32, 48, 64)
+
+
+def forma_sk91(i8: torch.Tensor, bloque: int) -> str | None:
+    """Por que SK-91 no puede ordenar ``i8`` con ``bloque``, o None (solo forma, sin
+    sincronizar: los ids fuera de 0..255 los saltea el kernel)."""
+    if i8.dim() != 2 or i8.shape[1] != TOPK:
+        return f"ids de forma {tuple(i8.shape)}, se esperaba [T, {TOPK}]"
+    if i8.dtype != torch.int32 or not i8.is_contiguous() or not i8.is_cuda:
+        return f"ids {i8.dtype}, contiguos={i8.is_contiguous()}, en {i8.device}"
+    if not 1 <= i8.shape[0] <= FILAS_MAX_SK91:
+        return f"T={i8.shape[0]} fuera de 1..{FILAS_MAX_SK91} (lo probado)"
+    if bloque not in BLOQUES_SK91:
+        return f"bloque {bloque} no es uno de {BLOQUES_SK91}"
+    return None
+
+
 def orden_sk91(i8: torch.Tensor, bloque: int):
     """[VLLM_Q4_MOE_ORDEN_SK] SK-91: (sorted_ids, expert_ids, npp) de los 8 expertos de
     cada fila (el compartido lo pone el kernel), cada experto en orden creciente de
     indice plano. Lo que lee Marlin es [0, npp) y [0, npp / bloque)."""
+    motivo = forma_sk91(i8, bloque)
+    if motivo is not None:
+        raise ValueError(f"[SK-91] {motivo}")
     T = i8.shape[0]
-    assert i8.dtype == torch.int32 and i8.is_contiguous() and i8.shape[1] == TOPK
     n_orden, n_eids = capacidad_sk91(T, bloque)
     orden = torch.empty(n_orden, dtype=torch.int32, device=i8.device)
     eids = torch.empty(n_eids, dtype=torch.int32, device=i8.device)
@@ -416,6 +438,12 @@ def al_cargar_91() -> None:
     if envs.VLLM_Q4_MOE_ORDEN_ESTABLE:
         raise ValueError("[Q4 MoE orden SK] VLLM_Q4_MOE_ORDEN_SK y "
                          "VLLM_Q4_MOE_ORDEN_ESTABLE son excluyentes")
+    from vllm.config import get_current_vllm_config
+
+    tanda = get_current_vllm_config().scheduler_config.max_num_batched_tokens
+    if tanda > FILAS_MAX_SK91:
+        raise ValueError(f"[Q4 MoE orden SK] max_num_batched_tokens={tanda} pasa el "
+                         f"largo probado de SK-91 ({FILAS_MAX_SK91}, test_sk91.py)")
     _kernel_91()
     log.info("[Q4 MoE orden SK] rango %d: SK-91 para el orden por experto con mas de "
              "%d filas", _rango(), FILAS_SK43BF)
