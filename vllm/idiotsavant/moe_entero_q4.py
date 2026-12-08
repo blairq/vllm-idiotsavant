@@ -1,29 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 W4A8: los expertos del MoE con 1 a 16 filas por SK-92 (VLLM_Q4_MOE_ENTERO).
+"""Qwen4 W4A8: los expertos del MoE con 1 a 16 filas por SK-94 (VLLM_Q4_MOE_ENTERO).
 
 Con ``VLLM_Q4_A8=1`` los expertos son dos ``moe_wna16_marlin_gemm`` (gate_up y down).
 Marlin corta K entre bloques de CUDA, pasa cada parcial a fp32 y los suma en fp32: el
 valor de una fila depende de cuantos bloques del MoE hay en el lote y de la grilla
-(docs/idiotsavant/qwen4_looped/ptx/marlin_moe_wna16.md). SK-92
-(kernels/cuda/sk92_moe_entero.cu) hace la misma cuenta con la suma entera (int32 por
+(docs/idiotsavant/qwen4_looped/ptx/marlin_moe_wna16.md). SK-94
+(kernels/cuda/sk94_moe_entero.cu) hace la misma cuenta con la suma entera (int32 por
 grupo, int64 entre grupos) y UNA conversion por salida: la fila da los mismos bits sola,
 en un lote y en cualquier posicion. Lee los mismos pesos y escalas (sin reempaquetar) y
 los indices del router (SK-43bf / SK-43bfm).
 
-* 1 a 16 filas (decode y verificacion de DFlash2): SK-92, dos lanzamientos.
+* 1 a 16 filas (decode y verificacion de DFlash2): SK-94, dos lanzamientos.
 * Mas de 16 filas (prefill): Marlin, igual que sin la llave. Ahi el router es otro
   (cuBLAS + SK-91) y el bloque del MoE pasa de 16 (hasta 64 posiciones por experto);
-  SK-92 es de un mosaico de 16 filas por bloque. Una fila del prefill y la misma fila
+  SK-94 es de un mosaico de 16 filas por bloque. Una fila del prefill y la misma fila
   en decode ya pasan por routers distintos.
 
-Apagada la llave no se arma nada. Prendida, una capa MoE del tronco que SK-92 no puede
+Apagada la llave no se arma nada. Prendida, una capa MoE del tronco que SK-94 no puede
 servir es ERROR al cargar (no hay repliegue): forma, tipo (uint4b8 con entrada int8,
 sin ceros, act-order ni bias) y alineacion. Los dos kernels se cargan al cargar el
 modelo. ``al_cargar`` informa ademas, con los pesos y las escalas reales, el mayor
 |acc| posible por (experto, columna): si queda bajo 2^31 en todas, el int32 de Marlin
-no envuelve con ninguna entrada y SK-92 (int64) hace la misma suma entera.
+no envuelve con ninguna entrada y SK-94 (int64) hace la misma suma entera.
 
-La emulacion bit a bit es tools/idiotsavant/qwen4_looped/sk92_emu.py.
+La emulacion bit a bit es tools/idiotsavant/qwen4_looped/sk94_emu.py.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ def pedido() -> bool:
 
 
 def activo() -> bool:
-    """True despues de un ``al_cargar`` sin errores: las capas MoE A8 van por SK-92."""
+    """True despues de un ``al_cargar`` sin errores: las capas MoE A8 van por SK-94."""
     return bool(_ACTIVO)
 
 
@@ -69,7 +69,7 @@ def _kernel(entrada: str):
     if clave not in _k:
         from vllm.idiotsavant.kernels.ptx_lab import Kernel
 
-        k = Kernel("sk92_moe_entero.cu", f"sk92_moe_entero_{entrada}", warps=8)
+        k = Kernel("sk94_moe_entero.cu", f"sk94_moe_entero_{entrada}", warps=8)
         k.cargar()
         _k[clave] = k
     return _k[clave]
@@ -89,7 +89,7 @@ def _vacio(t) -> bool:
 
 
 def motivo_no(m: dict) -> str | None:
-    """Por que SK-92 no puede servir los expertos de ``m`` (el dict ``marlin`` de
+    """Por que SK-94 no puede servir los expertos de ``m`` (el dict ``marlin`` de
     moe_q4._Preparado), o None si puede."""
     from vllm.scalar_type import scalar_types
 
@@ -155,14 +155,14 @@ def cota_int32(w: torch.Tensor, s: torch.Tensor, trozo: int = 16) -> dict:
 
 def al_cargar(modelo: nn.Module) -> dict:
     """Desde process_weights_after_loading del Qwen4, despues de A8: prepara y valida
-    cada capa MoE A8 del tronco, carga los dos kernels de SK-92 y activa el camino.
+    cada capa MoE A8 del tronco, carga los dos kernels de SK-94 y activa el camino.
 
     Returns:
         {"capas": n, "gu": cota_int32 de la peor capa, "down": idem}.
 
     Raises:
         ValueError: sin VLLM_Q4_A8 o sin VLLM_Q4_ROUTER_SK, sin capas MoE A8, o con
-            una capa que SK-92 no puede servir (con todas las que fallan).
+            una capa que SK-94 no puede servir (con todas las que fallan).
     """
     if not envs.VLLM_Q4_A8 or not envs.VLLM_Q4_ROUTER_SK:
         raise ValueError(
@@ -197,15 +197,15 @@ def al_cargar(modelo: nn.Module) -> dict:
             p["columnas"] += c["columnas"]
     rango = _rango()
     if fallas:
-        log.error("[Q4 MOE ENTERO] rango %d: SK-92 NO SIRVE %d capas MoE: %s", rango,
+        log.error("[Q4 MOE ENTERO] rango %d: SK-94 NO SIRVE %d capas MoE: %s", rango,
                   len(fallas), "; ".join(fallas[:8]))
-        raise ValueError(f"[Q4 MOE ENTERO] {len(fallas)} capas MoE que SK-92 no puede "
+        raise ValueError(f"[Q4 MOE ENTERO] {len(fallas)} capas MoE que SK-94 no puede "
                          f"servir (VLLM_Q4_MOE_ENTERO=1): {fallas[0]}")
     for entrada in FORMAS:
         _kernel(entrada)
     _ACTIVO.append(True)
     log.info(
-        "[Q4 MOE ENTERO] rango %d: SK-92 en %d capas MoE (1 a %d filas; con mas, "
+        "[Q4 MOE ENTERO] rango %d: SK-94 en %d capas MoE (1 a %d filas; con mas, "
         "Marlin); cota int32 gate_up max %d, (experto, columna) >= 2^31: %d de %d, "
         "escala max %d; down max %d, >= 2^31: %d de %d, escala max %d",
         rango,
@@ -236,7 +236,7 @@ def expertos_cuda(
     pesos: torch.Tensor | None = None,
     bloques: int | None = None,
 ) -> torch.Tensor:
-    """SK-92 ``entrada`` ("gu" o "down"): escribe en ``y`` [M * TOPK, N] bf16 las filas
+    """SK-94 ``entrada`` ("gu" o "down"): escribe en ``y`` [M * TOPK, N] bf16 las filas
     de las posiciones validas de ``orden``. q int8 [M, K]; esc fp32 [M] o [M, 1]; w y
     ws de los 257 expertos; orden, eids, npp del router; pesos fp32 [M] (solo down).
     ``bloques``: otra grilla (da los mismos bits; para las pruebas)."""
@@ -261,6 +261,6 @@ def expertos_cuda(
     _kernel(entrada).lanzar((g, 1), [*args, y, m])
     if entrada not in _visto:
         _visto.add(entrada)
-        log.info("[Q4 MOE ENTERO] rango %d: primer SK-92 %s (%d filas de entrada)",
+        log.info("[Q4 MOE ENTERO] rango %d: primer SK-94 %s (%d filas de entrada)",
                  _rango(), entrada, m)
     return y

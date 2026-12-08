@@ -632,7 +632,7 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
         use_fp32_reduce=True,
         is_zp_float=False,
     )
-    # [Q4 MOE ENTERO] 1 a 16 filas por SK-92 (suma entera, una conversion por salida)
+    # [Q4 MOE ENTERO] 1 a 16 filas por SK-94 (suma entera, una conversion por salida)
     from vllm.idiotsavant import moe_entero_q4
 
     entero = T <= moe_entero_q4.FILAS_MAX and moe_entero_q4.activo()

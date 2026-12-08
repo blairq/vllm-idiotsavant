@@ -10,18 +10,18 @@
 .target sm_86
 .address_size 64
 
-	// .globl	sk92_moe_entero_gu
+	// .globl	sk94_moe_entero_gu
 
-.visible .entry sk92_moe_entero_gu(
-	.param .u64 sk92_moe_entero_gu_param_0,
-	.param .u64 sk92_moe_entero_gu_param_1,
-	.param .u64 sk92_moe_entero_gu_param_2,
-	.param .u64 sk92_moe_entero_gu_param_3,
-	.param .u64 sk92_moe_entero_gu_param_4,
-	.param .u64 sk92_moe_entero_gu_param_5,
-	.param .u64 sk92_moe_entero_gu_param_6,
-	.param .u64 sk92_moe_entero_gu_param_7,
-	.param .u32 sk92_moe_entero_gu_param_8
+.visible .entry sk94_moe_entero_gu(
+	.param .u64 sk94_moe_entero_gu_param_0,
+	.param .u64 sk94_moe_entero_gu_param_1,
+	.param .u64 sk94_moe_entero_gu_param_2,
+	.param .u64 sk94_moe_entero_gu_param_3,
+	.param .u64 sk94_moe_entero_gu_param_4,
+	.param .u64 sk94_moe_entero_gu_param_5,
+	.param .u64 sk94_moe_entero_gu_param_6,
+	.param .u64 sk94_moe_entero_gu_param_7,
+	.param .u32 sk94_moe_entero_gu_param_8
 )
 .maxntid 256, 1, 1
 .minnctapersm 2
@@ -33,10 +33,10 @@
 	.reg .b64 	%rd<192>;
 
 
-	ld.param.u64 	%rd40, [sk92_moe_entero_gu_param_1];
-	ld.param.u64 	%rd45, [sk92_moe_entero_gu_param_6];
-	ld.param.u64 	%rd46, [sk92_moe_entero_gu_param_7];
-	ld.param.u32 	%r130, [sk92_moe_entero_gu_param_8];
+	ld.param.u64 	%rd40, [sk94_moe_entero_gu_param_1];
+	ld.param.u64 	%rd45, [sk94_moe_entero_gu_param_6];
+	ld.param.u64 	%rd46, [sk94_moe_entero_gu_param_7];
+	ld.param.u32 	%r130, [sk94_moe_entero_gu_param_8];
 	setp.lt.s32 	%p1, %r130, 1;
 	@%p1 bra 	$L__BB0_17;
 
@@ -59,7 +59,7 @@
 	shr.u32 	%r146, %r145, 2;
 
 $L__BB0_3:
-	ld.param.u64 	%rd172, [sk92_moe_entero_gu_param_5];
+	ld.param.u64 	%rd172, [sk94_moe_entero_gu_param_5];
 	shr.s32 	%r140, %r610, 4;
 	mul.wide.s32 	%rd49, %r140, 4;
 	add.s64 	%rd48, %rd172, %rd49;
@@ -69,8 +69,8 @@ $L__BB0_3:
 	setp.gt.u32 	%p3, %r139, 256;
 	@%p3 bra 	$L__BB0_16;
 
-	ld.param.u32 	%r600, [sk92_moe_entero_gu_param_8];
-	ld.param.u64 	%rd173, [sk92_moe_entero_gu_param_4];
+	ld.param.u32 	%r600, [sk94_moe_entero_gu_param_8];
+	ld.param.u64 	%rd173, [sk94_moe_entero_gu_param_4];
 	and.b32  	%r143, %r610, -16;
 	or.b32  	%r147, %r143, %r146;
 	mul.wide.s32 	%rd51, %r147, 4;
@@ -103,9 +103,9 @@ $L__BB0_6:
 	add.s32 	%r612, %r157, %r156;
 
 $L__BB0_8:
-	ld.param.u64 	%rd175, [sk92_moe_entero_gu_param_2];
+	ld.param.u64 	%rd175, [sk94_moe_entero_gu_param_2];
 	and.b32  	%r601, %r132, 31;
-	ld.param.u64 	%rd174, [sk92_moe_entero_gu_param_0];
+	ld.param.u64 	%rd174, [sk94_moe_entero_gu_param_0];
 	mul.wide.s32 	%rd77, %r612, 2048;
 	add.s64 	%rd2, %rd174, %rd77;
 	mul.wide.s32 	%rd78, %r139, 32768;
@@ -192,10 +192,10 @@ $L__BB0_9:
 	mov.u32 	%r53, %r615;
 	mov.u32 	%r52, %r614;
 	mov.u32 	%r51, %r613;
-	ld.param.u32 	%r603, [sk92_moe_entero_gu_param_8];
+	ld.param.u32 	%r603, [sk94_moe_entero_gu_param_8];
 	mul.lo.s32 	%r602, %r603, 9;
 	mov.u32 	%r310, 0;
-	ld.param.u64 	%rd171, [sk92_moe_entero_gu_param_3];
+	ld.param.u64 	%rd171, [sk94_moe_entero_gu_param_3];
 	mul.wide.u32 	%rd102, %r637, 512;
 	add.s64 	%rd103, %rd4, %rd102;
 	shl.b64 	%rd104, %rd103, 1;
@@ -595,7 +595,7 @@ $L__BB0_11:
 	mov.u32 	%r645, %r66;
 	@%p9 bra 	$L__BB0_9;
 
-	ld.param.u32 	%r607, [sk92_moe_entero_gu_param_8];
+	ld.param.u32 	%r607, [sk94_moe_entero_gu_param_8];
 	mul.lo.s32 	%r606, %r607, 9;
 	setp.ge.u32 	%p13, %r141, %r606;
 	shl.b32 	%r605, %r610, 5;
@@ -678,7 +678,7 @@ $L__BB0_11:
 	st.global.u32 	[%rd163+48], %r586;
 
 $L__BB0_14:
-	ld.param.u32 	%r609, [sk92_moe_entero_gu_param_8];
+	ld.param.u32 	%r609, [sk94_moe_entero_gu_param_8];
 	mul.lo.s32 	%r608, %r609, 9;
 	setp.ge.u32 	%p14, %r152, %r608;
 	@%p14 bra 	$L__BB0_16;
@@ -765,18 +765,18 @@ $L__BB0_17:
 	ret;
 
 }
-	// .globl	sk92_moe_entero_down
-.visible .entry sk92_moe_entero_down(
-	.param .u64 sk92_moe_entero_down_param_0,
-	.param .u64 sk92_moe_entero_down_param_1,
-	.param .u64 sk92_moe_entero_down_param_2,
-	.param .u64 sk92_moe_entero_down_param_3,
-	.param .u64 sk92_moe_entero_down_param_4,
-	.param .u64 sk92_moe_entero_down_param_5,
-	.param .u64 sk92_moe_entero_down_param_6,
-	.param .u64 sk92_moe_entero_down_param_7,
-	.param .u64 sk92_moe_entero_down_param_8,
-	.param .u32 sk92_moe_entero_down_param_9
+	// .globl	sk94_moe_entero_down
+.visible .entry sk94_moe_entero_down(
+	.param .u64 sk94_moe_entero_down_param_0,
+	.param .u64 sk94_moe_entero_down_param_1,
+	.param .u64 sk94_moe_entero_down_param_2,
+	.param .u64 sk94_moe_entero_down_param_3,
+	.param .u64 sk94_moe_entero_down_param_4,
+	.param .u64 sk94_moe_entero_down_param_5,
+	.param .u64 sk94_moe_entero_down_param_6,
+	.param .u64 sk94_moe_entero_down_param_7,
+	.param .u64 sk94_moe_entero_down_param_8,
+	.param .u32 sk94_moe_entero_down_param_9
 )
 .maxntid 256, 1, 1
 .minnctapersm 2
@@ -788,11 +788,11 @@ $L__BB0_17:
 	.reg .b64 	%rd<181>;
 
 
-	ld.param.u64 	%rd38, [sk92_moe_entero_down_param_1];
-	ld.param.u64 	%rd43, [sk92_moe_entero_down_param_6];
-	ld.param.u64 	%rd44, [sk92_moe_entero_down_param_7];
-	ld.param.u64 	%rd45, [sk92_moe_entero_down_param_8];
-	ld.param.u32 	%r68, [sk92_moe_entero_down_param_9];
+	ld.param.u64 	%rd38, [sk94_moe_entero_down_param_1];
+	ld.param.u64 	%rd43, [sk94_moe_entero_down_param_6];
+	ld.param.u64 	%rd44, [sk94_moe_entero_down_param_7];
+	ld.param.u64 	%rd45, [sk94_moe_entero_down_param_8];
+	ld.param.u32 	%r68, [sk94_moe_entero_down_param_9];
 	mov.u32 	%r1, %tid.x;
 	and.b32  	%r2, %r1, 3;
 	setp.lt.s32 	%p1, %r68, 1;
@@ -818,7 +818,7 @@ $L__BB0_17:
 	shr.u32 	%r8, %r75, 2;
 
 $L__BB1_3:
-	ld.param.u64 	%rd160, [sk92_moe_entero_down_param_5];
+	ld.param.u64 	%rd160, [sk94_moe_entero_down_param_5];
 	shr.s32 	%r11, %r488, 6;
 	mul.wide.s32 	%rd48, %r11, 4;
 	add.s64 	%rd47, %rd160, %rd48;
@@ -828,9 +828,9 @@ $L__BB1_3:
 	setp.gt.u32 	%p3, %r76, 256;
 	@%p3 bra 	$L__BB1_10;
 
-	ld.param.u64 	%rd163, [sk92_moe_entero_down_param_2];
-	ld.param.u64 	%rd162, [sk92_moe_entero_down_param_0];
-	ld.param.u64 	%rd161, [sk92_moe_entero_down_param_4];
+	ld.param.u64 	%rd163, [sk94_moe_entero_down_param_2];
+	ld.param.u64 	%rd162, [sk94_moe_entero_down_param_0];
+	ld.param.u64 	%rd161, [sk94_moe_entero_down_param_4];
 	mov.u32 	%r484, %tid.x;
 	and.b32  	%r112, %r488, 63;
 	shl.b32 	%r113, %r11, 4;
@@ -922,7 +922,7 @@ $L__BB1_5:
 	selp.b32 	%r486, -1, 0, %p11;
 	setp.lt.u32 	%p10, %r77, %r68;
 	selp.b32 	%r485, -1, 0, %p10;
-	ld.param.u64 	%rd164, [sk92_moe_entero_down_param_3];
+	ld.param.u64 	%rd164, [sk94_moe_entero_down_param_3];
 	shl.b32 	%r369, %r505, 11;
 	cvt.u64.u32 	%rd101, %r369;
 	add.s64 	%rd102, %rd3, %rd101;

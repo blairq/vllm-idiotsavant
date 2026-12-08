@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""VLLM_Q4_MOE_ENTERO (SK-92, vllm/idiotsavant/moe_entero_q4.py) sin placa.
+"""VLLM_Q4_MOE_ENTERO (SK-94, vllm/idiotsavant/moe_entero_q4.py) sin placa.
 
 Que garantiza
 -------------
-* La emulacion (tools/idiotsavant/qwen4_looped/sk92_emu.py) lee el formato de Marlin
+* La emulacion (tools/idiotsavant/qwen4_looped/sk94_emu.py) lee el formato de Marlin
   W4A8 como lo arma vLLM (``marlin_weights`` / ``marlin_permute_scales`` con
   ``is_a_8bit``) en las dos formas del Qwen4 por placa: gate_up K=2048 N=512 y down
   K=256 N=2048.
@@ -21,7 +21,7 @@ Que garantiza
   pide nvcc, no la placa.
 * El cableado: ``al_cargar`` sin A8, sin capas o con una capa que no sirve es ERROR
   con su nombre; con todo bien carga los dos kernels y activa; ``moe_nucleo`` con 1 a
-  16 filas va por SK-92 (gate_up y down con los pesos del top-k) y con 17 por Marlin;
+  16 filas va por SK-94 (gate_up y down con los pesos del top-k) y con 17 por Marlin;
   sin activar, Marlin. La fila ``llave moe entero`` lee las lineas del registro.
 
     lanzar_q4.py pruebas test_moe_entero_q4_cpu.py --cpu --fondo
@@ -45,7 +45,7 @@ sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
 
 import llave_moe_entero_q4 as fila_llave  # noqa: E402
 import sk43bf_emu  # noqa: E402
-import sk92_emu as emu  # noqa: E402
+import sk94_emu as emu  # noqa: E402
 
 from vllm.idiotsavant import a8_q4, moe_entero_q4, moe_q4  # noqa: E402
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (  # noqa: E402
@@ -195,7 +195,7 @@ def test_emulacion_contra_la_cuenta_directa(capa):
 
 
 def test_la_fila_no_depende_del_lote_ni_del_orden(capa):
-    """Lo que SK-92 tiene que cumplir en la placa, aca en su emulacion: la fila sola,
+    """Lo que SK-94 tiene que cumplir en la placa, aca en su emulacion: la fila sola,
     en un lote de 8 y con las filas permutadas da los mismos bits."""
     entrada, c = capa
     r = np.random.default_rng(23)
@@ -231,7 +231,7 @@ def test_la_fila_no_depende_del_lote_ni_del_orden(capa):
 def test_down_no_puede_envolver_y_gate_up_si():
     """Con escalas <= 4096 (marlin_act_int8_process_scales): down, 2 grupos, queda
     bajo 2^31 en el peor caso; gate_up, 16 grupos, no: caso construido en que el
-    int32 de Marlin envuelve y el int64 de SK-92 no."""
+    int32 de Marlin envuelve y el int64 de SK-94 no."""
     assert 2 * 4096 * emu.COTA_GRUPO < 2**31 <= 16 * 4096 * emu.COTA_GRUPO
     k, n = 2048, 32
     w4 = np.zeros((k, n), np.int64)  # w4 - 8 = -8
@@ -265,18 +265,18 @@ def test_cota_de_torch_es_la_de_numpy(k, n, smax):
 # ------------------------------------------------------ contrato de punto flotante
 
 NVCC = pathlib.Path("/usr/local/cuda/bin/nvcc")
-ENTRADAS = ("sk92_moe_entero_gu", "sk92_moe_entero_down")
+ENTRADAS = ("sk94_moe_entero_gu", "sk94_moe_entero_down")
 
 
 @pytest.mark.skipif(not NVCC.exists(), reason="necesita nvcc (no la placa)")
 def test_contrato_de_punto_flotante():
-    """SK-92 cumple su PTX-FP y SASS-FP, sin division ni f64: la unica aritmetica
+    """SK-94 cumple su PTX-FP y SASS-FP, sin division ni f64: la unica aritmetica
     flotante es la de la salida (una conversion y un producto por elemento; en down,
     ademas el producto por el peso)."""
     import subprocess
 
     orden = [sys.executable, str(RAIZ / "tools/idiotsavant/ptx_sin_fp.py"),
-             str(RAIZ / "vllm/idiotsavant/kernels/cuda/sk92_moe_entero.cu"),
+             str(RAIZ / "vllm/idiotsavant/kernels/cuda/sk94_moe_entero.cu"),
              "--estricto"]
     entorno = dict(os.environ, PATH=f"{NVCC.parent}:{os.environ.get('PATH', '')}")
     res = subprocess.run(orden, capture_output=True, text=True, cwd=RAIZ, env=entorno)
@@ -399,8 +399,8 @@ def nucleo(monkeypatch, cableado):
         return (torch.zeros((gu.shape[0], 256), dtype=torch.int8),
                 torch.ones((gu.shape[0], 1)))
 
-    def sk92(entrada, q, esc, w, ws, orden, eids, npp, y, pesos=None, bloques=None):
-        pasos.append((f"sk92 {entrada}", q.shape[0], tuple(y.shape),
+    def sk94(entrada, q, esc, w, ws, orden, eids, npp, y, pesos=None, bloques=None):
+        pasos.append((f"sk94 {entrada}", q.shape[0], tuple(y.shape),
                       None if pesos is None else tuple(pesos.shape)))
         return y
 
@@ -413,7 +413,7 @@ def nucleo(monkeypatch, cableado):
     monkeypatch.setattr(a8_q4, "_avisar", lambda *a: None)
     monkeypatch.setattr(moe_q4, "router_sk", router("router_sk"))
     monkeypatch.setattr(moe_q4, "router_fork", router("router_fork"))
-    monkeypatch.setattr(moe_entero_q4, "expertos_cuda", sk92)
+    monkeypatch.setattr(moe_entero_q4, "expertos_cuda", sk94)
     monkeypatch.setattr(ops, "moe_wna16_marlin_gemm", marlin)
     monkeypatch.setattr(ops, "moe_sum", lambda c, y: None)
 
@@ -427,7 +427,7 @@ def nucleo(monkeypatch, cableado):
     return correr
 
 
-def test_moe_nucleo_va_por_sk92_hasta_16_filas(nucleo):
+def test_moe_nucleo_va_por_sk94_hasta_16_filas(nucleo):
     marlin = lambda t: [("marlin", t, 9), ("marlin", 9 * t, 1)]  # noqa: E731
     # sin activar: Marlin, como hoy
     assert nucleo(1) == [("router_sk", 1), *marlin(1)]
@@ -435,8 +435,8 @@ def test_moe_nucleo_va_por_sk92_hasta_16_filas(nucleo):
     for t in (1, 8, 16):
         assert nucleo(t) == [
             ("router_sk", t),
-            ("sk92 gu", t, (9 * t, 512), None),
-            ("sk92 down", 9 * t, (9 * t, 2048), (t, 9)),
+            ("sk94 gu", t, (9 * t, 512), None),
+            ("sk94 down", 9 * t, (9 * t, 2048), (t, 9)),
         ]
     assert nucleo(17) == [("router_fork", 17), *marlin(17)]
 
@@ -445,13 +445,13 @@ def test_moe_nucleo_va_por_sk92_hasta_16_filas(nucleo):
 
 LINEAS = (
     "(Worker_TP{r} pid=7) INFO 12-08 [moe_entero_q4.py:190] [Q4 MOE ENTERO] rango {r}: "
-    "SK-92 en 30 capas MoE (1 a 16 filas; con mas, Marlin); cota int32 gate_up max "
+    "SK-94 en 30 capas MoE (1 a 16 filas; con mas, Marlin); cota int32 gate_up max "
     "1811939328, (experto, columna) >= 2^31: 0 de 3947520, escala max 4096; down max "
     "268435456, >= 2^31: 0 de 15790080, escala max 4096\n"
     "(Worker_TP{r} pid=7) INFO 12-08 [moe_entero_q4.py:240] [Q4 MOE ENTERO] rango {r}: "
-    "primer SK-92 gu (1 filas de entrada)\n"
+    "primer SK-94 gu (1 filas de entrada)\n"
     "(Worker_TP{r} pid=7) INFO 12-08 [moe_entero_q4.py:240] [Q4 MOE ENTERO] rango {r}: "
-    "primer SK-92 down (9 filas de entrada)\n"
+    "primer SK-94 down (9 filas de entrada)\n"
 )
 
 
@@ -464,7 +464,7 @@ def test_fila_de_la_llave():
     assert "primero gu 1 / down 9 filas" in fila
     # un solo rango, o sin el primer down: MAL
     assert not fila_llave.revisar_texto(LINEAS.format(r=0))[0]
-    sin_down = texto.replace("rango 1: primer SK-92 down", "rango 1: otra cosa")
+    sin_down = texto.replace("rango 1: primer SK-94 down", "rango 1: otra cosa")
     ok, fila = fila_llave.revisar_texto(sin_down)
     assert not ok and "llave moe entero MAL" in fila
     assert fila_llave.revisar_texto("")[1].endswith("sin linea de carga")
@@ -472,5 +472,5 @@ def test_fila_de_la_llave():
     import inspect
 
     fuente = inspect.getsource(moe_entero_q4)
-    assert "SK-92 en %d capas MoE (1 a %d filas; con mas," in fuente
-    assert "primer SK-92 %s (%d filas de entrada)" in fuente
+    assert "SK-94 en %d capas MoE (1 a %d filas; con mas," in fuente
+    assert "primer SK-94 %s (%d filas de entrada)" in fuente

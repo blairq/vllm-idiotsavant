@@ -1,4 +1,4 @@
-// SK-92: los expertos del MoE W4A8 del Qwen4 (gate_up y down) con 1 a 16 filas, suma ENTERA y una
+// SK-94: los expertos del MoE W4A8 del Qwen4 (gate_up y down) con 1 a 16 filas, suma ENTERA y una
 // sola conversion por salida (VLLM_Q4_MOE_ENTERO, vllm/idiotsavant/moe_entero_q4.py). Copia propia de
 // la instancia de moe_wna16_marlin_gemm que corre hoy (s8 x u4b8 -> bf16, grupo 128, bloque del MoE
 // de 16); el Marlin de vLLM no se toca y sigue con mas de 16 filas. Lee los MISMOS pesos y escalas
@@ -69,10 +69,10 @@
 // Medido con ptx_kernel_q4.py (08-12; ptxas sm_86: gate_up 128 registros, down 126, sin derrame ni
 // shared). El SASS junta de a dos los fp32 -> bf16 (F2FP.BF16.PACK_AB) y los productos bf16 (HFMA2).
 //
-// PTX-FP sk92_moe_entero_gu: aritmetica=16 conversion=32 movimiento=2
-// PTX-FP sk92_moe_entero_down: aritmetica=32 conversion=34 movimiento=4
-// SASS-FP sk92_moe_entero_gu: aritmetica=16 conversion=24
-// SASS-FP sk92_moe_entero_down: aritmetica=24 conversion=29
+// PTX-FP sk94_moe_entero_gu: aritmetica=16 conversion=32 movimiento=2
+// PTX-FP sk94_moe_entero_down: aritmetica=32 conversion=34 movimiento=4
+// SASS-FP sk94_moe_entero_gu: aritmetica=16 conversion=24
+// SASS-FP sk94_moe_entero_down: aritmetica=24 conversion=29
 
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -226,7 +226,7 @@ __device__ __forceinline__ void cuerpo(const int8_t* __restrict__ q, const float
 //
 // gate_up: K = 2048, N = 512, TOPK = 9; M = T filas de token.
 extern "C" __global__ void __launch_bounds__(WARPS * 32, 2)
-sk92_moe_entero_gu(const int8_t* __restrict__ q, const float* __restrict__ esc,
+sk94_moe_entero_gu(const int8_t* __restrict__ q, const float* __restrict__ esc,
                    const uint4* __restrict__ wq, const unsigned short* __restrict__ ws,
                    const int* __restrict__ orden, const int* __restrict__ eids,
                    const int* __restrict__ npp, unsigned short* __restrict__ y, int M) {
@@ -235,7 +235,7 @@ sk92_moe_entero_gu(const int8_t* __restrict__ q, const float* __restrict__ esc,
 
 // down: K = 256, N = 2048, TOPK = 1; M = 9 T filas (una por posicion); pesos fp32 [M] (topk_w).
 extern "C" __global__ void __launch_bounds__(WARPS * 32, 2)
-sk92_moe_entero_down(const int8_t* __restrict__ q, const float* __restrict__ esc,
+sk94_moe_entero_down(const int8_t* __restrict__ q, const float* __restrict__ esc,
                      const uint4* __restrict__ wq, const unsigned short* __restrict__ ws,
                      const int* __restrict__ orden, const int* __restrict__ eids,
                      const int* __restrict__ npp, const float* __restrict__ pesos,

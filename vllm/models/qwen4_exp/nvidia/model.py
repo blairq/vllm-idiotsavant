@@ -950,7 +950,7 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import moe_q4
 
             moe_q4.al_cargar_m()
-        # [Q4 MOE ENTERO] expertos del MoE A8 de 1 a 16 filas por SK-92.
+        # [Q4 MOE ENTERO] expertos del MoE A8 de 1 a 16 filas por SK-94.
         if envs.VLLM_Q4_MOE_ENTERO:
             from vllm.idiotsavant import moe_entero_q4
 

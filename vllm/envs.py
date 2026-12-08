@@ -1550,7 +1550,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # salidas bit a bit que SK-43bf). Apagado: SK-43bf como siempre.
     "VLLM_Q4_ROUTER_M": lambda: os.getenv("VLLM_Q4_ROUTER_M", "0") == "1",
     # Qwen4 (qwen4_exp): con VLLM_Q4_A8=1, los expertos del MoE de 1 a 16 filas por
-    # SK-92 (vllm/idiotsavant/moe_entero_q4.py): la cuenta de Marlin MoE W4A8 con la
+    # SK-94 (vllm/idiotsavant/moe_entero_q4.py): la cuenta de Marlin MoE W4A8 con la
     # suma entera y una conversion por salida (la fila no depende del lote); cambia
     # el redondeo contra Marlin. Apagado: Marlin como siempre.
     "VLLM_Q4_MOE_ENTERO": lambda: os.getenv("VLLM_Q4_MOE_ENTERO", "0") == "1",

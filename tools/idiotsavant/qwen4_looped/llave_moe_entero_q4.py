@@ -1,12 +1,12 @@
 """Fila ``llave moe entero`` de pruebas_q4.py: VLLM_Q4_MOE_ENTERO llego entero.
 
 Con el servidor arriba, lee su registro y comprueba EN LOS DOS RANGOS de TP que
-vllm/idiotsavant/moe_entero_q4.py valido las capas MoE y cargo SK-92 (``[Q4 MOE
-ENTERO] rango R: SK-92 en N capas MoE ...``) y que corrieron el primer gate_up y el
-primer down por SK-92 (``primer SK-92 gu|down (M filas de entrada)``). La fila trae la
+vllm/idiotsavant/moe_entero_q4.py valido las capas MoE y cargo SK-94 (``[Q4 MOE
+ENTERO] rango R: SK-94 en N capas MoE ...``) y que corrieron el primer gate_up y el
+primer down por SK-94 (``primer SK-94 gu|down (M filas de entrada)``). La fila trae la
 cota del int32 con los pesos y escalas reales: la mayor por rango y cuantas (experto,
 columna) llegan a 2^31 (con cero, el int32 de Marlin no envuelve con ninguna entrada;
-SK-92 suma en int64 y no depende de eso).
+SK-94 suma en int64 y no depende de eso).
 """
 
 import pathlib
@@ -14,12 +14,12 @@ import re
 
 TP = 2
 _CARGA = re.compile(
-    r"\[Q4 MOE ENTERO\] rango (\d+): SK-92 en (\d+) capas MoE .*?gate_up max (\d+), "
+    r"\[Q4 MOE ENTERO\] rango (\d+): SK-94 en (\d+) capas MoE .*?gate_up max (\d+), "
     r"\(experto, columna\) >= 2\^31: (\d+) de (\d+), escala max (\d+); down max "
     r"(\d+), >= 2\^31: (\d+) de (\d+), escala max (\d+)"
 )
 _PRIMERA = re.compile(
-    r"\[Q4 MOE ENTERO\] rango (\d+): primer SK-92 (gu|down) \((\d+) filas"
+    r"\[Q4 MOE ENTERO\] rango (\d+): primer SK-94 (gu|down) \((\d+) filas"
 )
 
 

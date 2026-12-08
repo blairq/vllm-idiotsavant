@@ -1,19 +1,24 @@
-# SK-92: PTX de los expertos del MoE con la suma entera
+# SK-94: PTX de los expertos del MoE con la suma entera
 
-Lectura línea por línea del PTX de `vllm/idiotsavant/kernels/cuda/sk92_moe_entero.cu`
-(08-12, antes de pedir placa). El PTX está al lado: `sk92_moe_entero_sm86.ptx` (1.554
-líneas, sha256 `73374f2bc61d7a77…`), generado por
-`lanzar_q4.py herramienta ptx_kernel --fondo -- sk92_moe_entero.cu` con las opciones de
-`ptx_lab` (`nvcc -ptx -arch=sm_86 -O3 --use_fast_math`, CUDA 12.8.93). Después de
-generarlo solo cambió la cabecera de comentarios del `.cu` (los números del contrato de
-punto flotante); el PTX no lleva líneas de fuente, así que no cambia, pero no se volvió
-a generar (lanzamientos en pausa): hay que regenerarlo y comparar el sha256.
+Lectura línea por línea del PTX de `vllm/idiotsavant/kernels/cuda/sk94_moe_entero.cu`
+(08-12, antes de pedir placa). El PTX está al lado: `sk94_moe_entero_sm86.ptx` (1.554
+líneas), generado por `lanzar_q4.py herramienta ptx_kernel --fondo -- ARCHIVO.cu` con
+las opciones de `ptx_lab` (`nvcc -ptx -arch=sm_86 -O3 --use_fast_math`, CUDA 12.8.93).
+
+**La copia guardada no es, byte a byte, salida del compilador.** Se generó cuando el
+kernel se llamaba SK-92 (sha256 `73374f2bc61d7a77…`); el número chocaba con otro kernel
+y se renombró a SK-94. Con los lanzamientos en pausa, en la copia se cambió a mano
+`sk92` por `sk94` (46 lugares: nombres de entradas y de parámetros) y nada más. Después
+de generarla también cambió la cabecera de comentarios del `.cu` (los números del
+contrato de punto flotante). Ninguna de las dos cosas debería cambiar una instrucción,
+pero no está comprobado: hay que regenerarlo con la herramienta y mirar con `git diff`
+que no cambie ninguna línea.
 
 Nada de esto corrió en la placa. Lo que sigue sale de leer el PTX y de `ptxas`.
 
 ## Las dos entradas
 
-| | `sk92_moe_entero_gu` | `sk92_moe_entero_down` |
+| | `sk94_moe_entero_gu` | `sk94_moe_entero_down` |
 | --- | --- | --- |
 | líneas del PTX | 15–767 | 769–1553 |
 | forma | K=2048, N=512, 9 posiciones por fila | K=256, N=2048, 1 posición por fila |
@@ -105,14 +110,14 @@ siguientes), como el `fma.rn.bf16x2` de Marlin.
 
 ## Desborde
 
-- SK-92 no envuelve con ninguna entrada: int8 cualquiera (incluido −128), escalas de 16
+- SK-94 no envuelve con ninguna entrada: int8 cualquiera (incluido −128), escalas de 16
   bits sin signo cualesquiera, 16 grupos: |acc| ≤ 16 · 131.072 · 65.535 < 2³⁷.
 - El `mad.lo.s32` de Marlin (suma de grupos en int32): con las escalas que deja
   `marlin_act_int8_process_scales` (≤ 4.096), **down no puede envolver** (2 grupos: ≤
   2 · 4.096 · 131.072 = 2³⁰) y **gate_up sí puede en el peor caso** (16 grupos: hasta
   2³³). No se puede demostrar en general que Marlin no envuelve en gate_up;
   `test_moe_entero_q4_cpu.py::test_down_no_puede_envolver_y_gate_up_si` construye el
-  caso. Por eso SK-92 suma en s64. Con las escalas y los pesos REALES la cota por
+  caso. Por eso SK-94 suma en s64. Con las escalas y los pesos REALES la cota por
   (experto, columna) la calcula `moe_entero_q4.cota_int32` al cargar y sale en la fila
   `llave moe entero`: **pendiente de la placa** (hace falta cargar el checkpoint).
 

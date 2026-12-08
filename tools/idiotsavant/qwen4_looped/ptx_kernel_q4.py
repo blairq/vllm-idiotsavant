@@ -7,7 +7,7 @@ instrucciones por operacion y el punto flotante contra el contrato del ``.cu``
 (``ptx_sin_fp``). Es para la regla "hay que revisar siempre el ptx y dejarlo ahi": la
 lectura linea por linea va en la nota ``.md`` de esa carpeta.
 
-    lanzar_q4.py herramienta ptx_kernel --fondo -- sk92_moe_entero.cu
+    lanzar_q4.py herramienta ptx_kernel --fondo -- sk94_moe_entero.cu
 
 Filas ``fila ptxk ...`` (las toma el panel); la ultima, ``fila ptx_kernel ok|MAL``.
 """

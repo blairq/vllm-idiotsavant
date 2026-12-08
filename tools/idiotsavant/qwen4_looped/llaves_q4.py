@@ -195,7 +195,7 @@ LLAVES = (
           pide=("router_sk",)),
     Llave("--moe-entero", "VLLM_Q4_MOE_ENTERO", "moe_entero",
           "servir con VLLM_Q4_MOE_ENTERO=1 (expertos del MoE de 1 a 16 filas por "
-          "SK-92: suma entera y una conversion por salida, la fila no depende del "
+          "SK-94: suma entera y una conversion por salida, la fila no depende del "
           "lote; cambia el redondeo contra Marlin; prende --a8)",
           "llave_moe_entero_q4.revisar_moe_entero", ("log", "panel"),
           pide=("a8", "router_sk"), modos=("base", "dflash")),

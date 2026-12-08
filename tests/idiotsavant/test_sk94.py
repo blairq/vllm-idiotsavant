@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SK-92 (kernels/cuda/sk92_moe_entero.cu, vllm/idiotsavant/moe_entero_q4.py) en la
+"""SK-94 (kernels/cuda/sk94_moe_entero.cu, vllm/idiotsavant/moe_entero_q4.py) en la
 placa: los expertos del MoE W4A8 de 1 a 16 filas con la suma entera.
 
 Que garantiza
@@ -9,24 +9,24 @@ rango con TP=2), la entrada de SK-42bfr, el ruteo de SK-43bf y SK-23bf entre las
 etapas; todos los bufers con basura alrededor (y basura con pinta de valida despues
 de ``npp`` en ``orden`` y ``eids``), que tiene que quedar intacta:
 
-* Bit a bit contra la emulacion (sk92_emu.py), gate_up y down, con 1, 2, 3, 8 y 16
+* Bit a bit contra la emulacion (sk94_emu.py), gate_up y down, con 1, 2, 3, 8 y 16
   filas, y con otras grillas (1, 7 y 33 bloques).
 * La propiedad buscada: cada fila da los MISMOS bits sola, en un lote de 8 con otras
   filas y con las filas en otro orden (gate_up y down); 20 repeticiones de cada lote
-  dan siempre lo mismo. La misma comparacion con Marlin se imprime (``SK92 marlin
+  dan siempre lo mismo. La misma comparacion con Marlin se imprime (``SK94 marlin
   fila sola/lote``): cuantos elementos cambia Marlin al pasar la fila de sola al lote.
 * Contra Marlin (``moe_wna16_marlin_gemm`` con las mismas entradas), 1, 2, 8 y 16
-  filas: no igualdad de bits; se imprime ``SK92 contra marlin`` con cuantos elementos
+  filas: no igualdad de bits; se imprime ``SK94 contra marlin`` con cuantos elementos
   difieren y la mayor diferencia en ulp de bf16, y se exige que cada salida este a
-  medio ulp de bf16 (mas el fp32 intermedio) del valor exacto para SK-92 y, para
+  medio ulp de bf16 (mas el fp32 intermedio) del valor exacto para SK-94 y, para
   Marlin, a eso mas 16 redondeos fp32 sobre la magnitud L1 de la suma.
 * En un grafo CUDA (1 y 8 filas), repetido: los mismos bits que fuera del grafo.
-* ``moe_nucleo`` con el camino activado: va por SK-92 hasta 16 filas y por Marlin con
-  17; lo que cambia la salida del MoE contra hoy se imprime (``SK92 nucleo``).
-* Recursos de ptxas y tiempos (``SK92 tiempo T=t``: us de las dos etapas por SK-92 y
+* ``moe_nucleo`` con el camino activado: va por SK-94 hasta 16 filas y por Marlin con
+  17; lo que cambia la salida del MoE contra hoy se imprime (``SK94 nucleo``).
+* Recursos de ptxas y tiempos (``SK94 tiempo T=t``: us de las dos etapas por SK-94 y
   por Marlin, pesos de 4 capas distintas en fila, en grafo).
 
-    lanzar_q4.py pruebas test_sk92.py --fondo
+    lanzar_q4.py pruebas test_sk94.py --fondo
 """
 
 import pathlib
@@ -40,7 +40,7 @@ QL = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_loop
 sys.path.insert(0, str(QL))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-import sk92_emu as emu  # noqa: E402
+import sk94_emu as emu  # noqa: E402
 
 if not torch.cuda.is_available():
     pytest.skip("sin placa", allow_module_level=True)
@@ -114,8 +114,8 @@ def _ruteo(moe, x):
                 npp=npp)
 
 
-def _sk92(moe, r, bloques=None):
-    """Las dos etapas por SK-92 con margenes; (c1, q2, e2, c3) y que nada se piso."""
+def _sk94(moe, r, bloques=None):
+    """Las dos etapas por SK-94 con margenes; (c1, q2, e2, c3) y que nada se piso."""
     from vllm.idiotsavant import a8_q4, moe_entero_q4
 
     t, m = r["t"], moe.a8
@@ -159,12 +159,12 @@ def _emu(moe, r, entrada, q, esc, pesos=None):
 @pytest.mark.parametrize("filas", [1, 2, 3, 8, 16])
 def test_bit_a_bit_con_la_emulacion(moe, filas):
     r = _ruteo(moe, _x(filas, 40 + filas))
-    c1, q2, e2, c3 = _sk92(moe, r)
+    c1, q2, e2, c3 = _sk94(moe, r)
     np.testing.assert_array_equal(_bits(c1), _emu(moe, r, "gu", r["q1"], r["e1"]))
     np.testing.assert_array_equal(
         _bits(c3), _emu(moe, r, "down", q2, e2, r["pesos"]))
     for bloques in (1, 7, 33):
-        d1, _, _, d3 = _sk92(moe, r, bloques)
+        d1, _, _, d3 = _sk94(moe, r, bloques)
         assert torch.equal(d1.view(torch.int16), c1.view(torch.int16)), bloques
         assert torch.equal(d3.view(torch.int16), c3.view(torch.int16)), bloques
 
@@ -209,9 +209,9 @@ def test_la_fila_no_depende_del_lote_ni_del_orden(moe):
     res, mar = {}, {}
     for nombre, xs in lotes.items():
         r = _ruteo(moe, xs)
-        res[nombre] = (r, *_sk92(moe, r))
+        res[nombre] = (r, *_sk94(moe, r))
         for _ in range(REPETICIONES - 1):
-            c1, _, _, c3 = _sk92(moe, r)
+            c1, _, _, c3 = _sk94(moe, r)
             assert torch.equal(c1.view(torch.int16), res[nombre][1].view(torch.int16))
             assert torch.equal(c3.view(torch.int16), res[nombre][4].view(torch.int16))
         mar[nombre] = (_marlin(moe, r).clone(),
@@ -232,9 +232,9 @@ def test_la_fila_no_depende_del_lote_ni_del_orden(moe):
     for i in range(8):
         rs = _ruteo(moe, x[i:i + 1].contiguous())
         assert torch.equal(rs["ids"][0], r["ids"][i])
-        s1, sq2, se2, s3 = _sk92(moe, rs)
+        s1, sq2, se2, s3 = _sk94(moe, rs)
         for _ in range(REPETICIONES - 1):
-            t1, _, _, t3 = _sk92(moe, rs)
+            t1, _, _, t3 = _sk94(moe, rs)
             assert torch.equal(t1.view(torch.int16), s1.view(torch.int16))
             assert torch.equal(t3.view(torch.int16), s3.view(torch.int16))
         assert torch.equal(_fila(s1, 0), _fila(c1, i)), ("gate_up sola", i)
@@ -243,9 +243,9 @@ def test_la_fila_no_depende_del_lote_ni_del_orden(moe):
                                      != _fila(mar["lote"][0], i)).sum())
         distintos["sola down"] += int((_fila(_marlin(moe, rs, sq2, se2), 0)
                                        != _fila(mar["lote"][1], i)).sum())
-    print(f"\nSK92 fila sola/lote/orden: 0 elementos distintos en 8 filas (gate_up "
+    print(f"\nSK94 fila sola/lote/orden: 0 elementos distintos en 8 filas (gate_up "
           f"{8 * 9 * 512}, down {8 * 9 * 2048}), {REPETICIONES} repeticiones")
-    print(f"SK92 marlin fila sola/lote: gate_up {distintos['sola gu']} de "
+    print(f"SK94 marlin fila sola/lote: gate_up {distintos['sola gu']} de "
           f"{8 * 9 * 512} distintos, down {distintos['sola down']} de {8 * 9 * 2048}; "
           f"otro orden: gate_up {distintos['orden gu']}, down "
           f"{distintos['orden down']}")
@@ -278,7 +278,7 @@ def test_contra_marlin(moe, filas):
     la diferencia y se acota contra el valor exacto. down lleva dos redondeos a bf16
     (la salida y el producto por el peso): un ulp entero de margen."""
     r = _ruteo(moe, _x(filas, 60 + filas))
-    c1, q2, e2, c3 = _sk92(moe, r)
+    c1, q2, e2, c3 = _sk94(moe, r)
     casos = (("gu", c1, _marlin(moe, r), r["q1"], r["e1"], None, 1.0),
              ("down", c3, _marlin(moe, r, q2, e2), q2, e2, r["pesos"], 3.0))
     for entrada, nuestro, marlin, q, esc, pesos, medios in casos:
@@ -288,9 +288,9 @@ def test_contra_marlin(moe, filas):
         dif = (nuestro.view(torch.int16).int() - marlin.view(torch.int16).int()).abs()
         dif = dif.cpu().numpy()
         f, c = np.unravel_index(int(dif.argmax()), dif.shape)
-        print(f"\nSK92 contra marlin {entrada} T={filas}: {int((dif > 0).sum())} de "
+        print(f"\nSK94 contra marlin {entrada} T={filas}: {int((dif > 0).sum())} de "
               f"{dif.size} distintos, {int((dif > 1).sum())} con mas de 1 ulp; max "
-              f"{int(dif[f, c])} ulp de bf16 en fila {f} columna {c}: sk92 "
+              f"{int(dif[f, c])} ulp de bf16 en fila {f} columna {c}: sk94 "
               f"{ys[f, c]:.6g} marlin {ym[f, c]:.6g} exacto {exacto[f, c]:.6g} L1 "
               f"{l1[f, c]:.6g}")
         tope = medios * _ulp(exacto) * (1 + 2.0**-15) + 1e-30
@@ -305,7 +305,7 @@ def test_en_grafo(moe, filas):
     from vllm.idiotsavant import a8_q4, moe_entero_q4
 
     r = _ruteo(moe, _x(filas, 90 + filas))
-    c1, _, _, c3 = _sk92(moe, r)
+    c1, _, _, c3 = _sk94(moe, r)
     m = moe.a8
     y1 = torch.empty((filas * 9, 512), dtype=torch.bfloat16, device=DEV)
     y3 = torch.empty((filas * 9, 2048), dtype=torch.bfloat16, device=DEV)
@@ -326,7 +326,7 @@ def test_en_grafo(moe, filas):
 
 
 def test_moe_nucleo_con_el_camino_activado(moe, monkeypatch):
-    """a8_q4.moe_nucleo con SK-92 activado: hasta 16 filas cambia (poco) contra hoy y
+    """a8_q4.moe_nucleo con SK-94 activado: hasta 16 filas cambia (poco) contra hoy y
     cada fila deja de depender del lote; con 17 es Marlin, igual que hoy."""
     from vllm.idiotsavant import a8_q4, moe_entero_q4
 
@@ -347,7 +347,7 @@ def test_moe_nucleo_con_el_camino_activado(moe, monkeypatch):
     d = (y8.double() - hoy8.double()).abs()
     rel = float(d.max() / hoy8.double().abs().max())
     dist = int((y8.view(torch.int16) != hoy8.view(torch.int16)).sum())
-    print(f"\nSK92 nucleo T=8: {dist} de {y8.numel()} elementos distintos de hoy "
+    print(f"\nSK94 nucleo T=8: {dist} de {y8.numel()} elementos distintos de hoy "
           f"(Marlin); diferencia maxima {float(d.max()):.6g} ({rel:.3e} del maximo de "
           "la salida)")
     assert rel < 2e-2
@@ -357,11 +357,11 @@ def test_recursos():
     from vllm.idiotsavant import moe_entero_q4
 
     for e in ("gu", "down"):
-        print(f"\nSK92 recursos {e}: {moe_entero_q4._kernel(e).recursos()}")
+        print(f"\nSK94 recursos {e}: {moe_entero_q4._kernel(e).recursos()}")
 
 
 def test_tiempos(moe):
-    """us de las dos etapas de expertos (sin router ni SK-23bf), SK-92 contra Marlin,
+    """us de las dos etapas de expertos (sin router ni SK-23bf), SK-94 contra Marlin,
     con 4 capas de pesos distintos en fila (no quedan en la L2) en un grafo CUDA."""
     import test_a8_q4 as ta
 
@@ -371,7 +371,7 @@ def test_tiempos(moe):
     print()
     for filas in (1, 2, 4, 8, 16):
         r = _ruteo(moe, _x(filas, 300 + filas))
-        _, q2, e2, _ = _sk92(moe, r)
+        _, q2, e2, _ = _sk94(moe, r)
         y1 = torch.empty((filas * 9, 512), dtype=torch.bfloat16, device=DEV)
         y3 = torch.empty((filas * 9, 2048), dtype=torch.bfloat16, device=DEV)
 
@@ -388,9 +388,9 @@ def test_tiempos(moe):
             _marlin(c, r)
             _marlin(c, r, q2, e2)
 
-        us92 = ta._us([lambda c=c: nuestro(c) for c in capas])
+        us94 = ta._us([lambda c=c: nuestro(c) for c in capas])
         usm = ta._us([lambda c=c: hoy(c) for c in capas])
         n = int(r["npp"].item()) // 16
-        print(f"SK92 tiempo T={filas}: {n} bloques del MoE | sk92 us {us92:.2f} | "
+        print(f"SK94 tiempo T={filas}: {n} bloques del MoE | sk94 us {us94:.2f} | "
               f"marlin us {usm:.2f}")
-        assert us92 > 0 and usm > 0
+        assert us94 > 0 and usm > 0

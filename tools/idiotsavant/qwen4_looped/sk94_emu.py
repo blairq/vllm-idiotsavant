@@ -1,4 +1,4 @@
-"""Emulacion bit a bit de SK-92 (vllm/idiotsavant/kernels/cuda/sk92_moe_entero.cu).
+"""Emulacion bit a bit de SK-94 (vllm/idiotsavant/kernels/cuda/sk94_moe_entero.cu).
 
 Por posicion valida p de un bloque del MoE (16 seguidas de ``orden``, del experto
 ``eids[bloque]``; p >= M * topk es relleno), con f = p // topk:
@@ -100,7 +100,7 @@ def cota_int32(w4, s16) -> np.ndarray:
 
 def expertos(q, esc, wq, ws, orden, eids, npp, topk: int, pesos=None, acc32=False,
              cache=None):
-    """SK-92 entero. q int8 [M, k]; esc fp32 [M]; wq [257, k/16, 2n] int32; ws
+    """SK-94 entero. q int8 [M, k]; esc fp32 [M]; wq [257, k/16, 2n] int32; ws
     [257, k/128, n] de 16 bits; orden, eids, npp del router; pesos fp32 [M * topk] o
     None. Devuelve (bits bf16 [M * topk, n], escrita bool [M * topk]); las filas sin
     escribir quedan en 0xFFFF. Con ``acc32`` la suma pasa por ``envuelto32``.

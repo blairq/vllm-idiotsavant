@@ -62,7 +62,7 @@ TANDAS["C1"] = (*TANDAS["A"], "hc_a8", "lm_head_int8", "ple_proy_int8", "gdn_sk7
 # C2: B con la rotacion fundida de SK-71 (VLLM_Q4_GDN_SK71_Q8; pide SK-71, que no va
 # con la SK-70 de C1).
 TANDAS["C2"] = (*TANDAS["B"], "gdn_sk71_q8")
-# D: B (la candidata) con los expertos del MoE por SK-92 (VLLM_Q4_MOE_ENTERO, 08-12).
+# D: B (la candidata) con los expertos del MoE por SK-94 (VLLM_Q4_MOE_ENTERO, 08-12).
 TANDAS["D"] = (*TANDAS["B"], "moe_entero")
 SIN = {"B": ("lm_head_bf16",), "C1": ("lm_head_bf16",), "C2": ("lm_head_bf16",),
        "D": ("lm_head_bf16",)}
