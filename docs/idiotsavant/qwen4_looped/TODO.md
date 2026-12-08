@@ -317,3 +317,32 @@ Bloqueos para servir más de un pedido:
 - Sin especular, SK-70 admite hasta 16 pedidos por paso
   (`vllm/idiotsavant/gdn_sk70_q4.py:64`, `NMAX`; control en `:181`), sin correr nunca en
   servicio.
+
+## Defecto de rendimiento: arranque lento cuando torch.compile compila (08-12, sin arreglar)
+
+Dos regímenes de lectura de prompt entre arranques del mismo código: calentamiento 1k5
+~0,24 s y pp de «largos nuevos» ~5.500 tok/s (rápido) contra ~0,47 s y ~2.800 tok/s
+(lento). En los 16 arranques dflash del 08-12 (`datos/t/servidor_dflash*_20261208-*.log`,
+líneas `Directly load AOT compilation` contra `Compiling a graph for compile range` /
+`saved AOT`):
+
+| arranque | caché de torch.compile | régimen |
+|---|---|---|
+| 07:43 (ref) | 4 cargas + 1 compilación | rápido |
+| 07:47 | 6 cargas | rápido |
+| 11:26 (A) | 6 cargas | rápido |
+| 11:46 (D limpia) | 6 cargas | rápido |
+| 06:26, 07:50, 08:49, 11:07, 11:29, 11:33, 11:36, 11:52, 12:00 | 3 compilaciones (~16–17 s), 0 cargas | lento, los 9 |
+| 11:57 (`--triton-fijo`) | 6 cargas | lento: fuerza el primer config en kernels `chunk_*` de la GDN del prefill |
+| 02:42 | 6 cargas | lento (0,89 s); aviso JIT de `_gumbel_sample_kernel`; sin explicar |
+
+- La carpeta de la caché cambia con el código y con las variables de entorno (B, C y D
+  del mismo commit dieron tres carpetas): la primera corrida de cada combinación
+  commit+llaves compila y es lenta; la que repite carga y es rápida.
+- Correlación de 16 arranques, causa sin probar. Candidatos: kernels recién generados
+  que se compilan en su primera forma real dentro de la medición; el pool de
+  compiladores de Inductor vivo compitiendo por CPU; código compilado distinto del
+  cargado. Siguiente paso: dos arranques seguidos de la misma combinación (el primero
+  compila, el segundo carga) y comparar tiempos entre líneas de la primera lectura larga.
+- La aceptación del borrador no sigue al régimen (3,35 sale en rápidos y lentos; 3,52 en
+  lentos y en 02:42): es otro defecto (el borrador no propone lo mismo entre arranques).
