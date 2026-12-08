@@ -1061,6 +1061,7 @@ def velocidad_agente(s: Servidor, a, fila: dict, datos: pathlib.Path) -> None:
         ok = bool(r["acep"]) and r["generados"] > 1 and r["tg"] is not None
         hechos.append(r)
         fila[f"tpp_agente_{k}"] = round(r["tpp"], 2)
+        fila[f"_ms_paso_agente_{k}"] = r["ms_paso"]    # para --muestreo opencode
         p.anotar(f"agente       {'ok ' if ok else 'MAL'} {k} prompt {r['prompt']}"
                  f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}"
                  f"  tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  {it['id']}")
@@ -1075,6 +1076,104 @@ def velocidad_agente(s: Servidor, a, fila: dict, datos: pathlib.Path) -> None:
         p.anotar(f"agente       promedio de {len(hechos)}: tok/paso {tpp:.2f} "
                  f"(acep {fila['acep_agente']})  tg {tg:.1f} tok/s")
     p.prueba = "terminada"
+
+
+# --muestreo opencode: el muestreo con que se sirve de verdad (por opencode), con
+# semilla fija. Perfiles genericos con los valores del uso real (08-12): "coder" y
+# "primary"; "coder_pp0" es coder sin la penalizacion de presencia (el borrador no la
+# ve: separa su efecto del de la temperatura). presence 1,5 es la de los perfiles con
+# pensamiento (opencode_q4.PRESENCIA_PENSANDO, DECISIONES 51). Esfuerzo: coder low;
+# primary el que opencode_q4.MAPEO da para "medium" (high). Lo guardan
+# test_pruebas_q4.py::test_perfiles_opencode_son_los_de_opencode_q4.
+PERFILES_OPENCODE = {
+    "coder": {"esfuerzo": "low", "muestreo": {
+        "temperature": 0.70, "top_p": 0.95, "top_k": 20, "min_p": 0.06,
+        "presence_penalty": 1.5, "repetition_penalty": 1.0}},
+    "coder_pp0": {"esfuerzo": "low", "muestreo": {
+        "temperature": 0.70, "top_p": 0.95, "top_k": 20, "min_p": 0.06,
+        "presence_penalty": 0.0, "repetition_penalty": 1.0}},
+    "primary": {"esfuerzo": "high", "muestreo": {
+        "temperature": 0.35, "top_p": 0.95, "top_k": 20, "min_p": 0.08,
+        "presence_penalty": 1.5, "repetition_penalty": 1.05}},
+}
+SEMILLA_OPENCODE = 20261208
+REPITE_OPENCODE = ("coder", "codigo")
+SEGUNDOS_OPENCODE = 900.0
+
+
+def casos_opencode(tk, a, datos: pathlib.Path, esfuerzo: str
+                   ) -> tuple[list[tuple[str, list[int], int]], str | None]:
+    """([(caso, ids, max_tokens)], motivo sin agente): el prompt de codigo con el
+    ``reasoning_effort`` del perfil y los pedidos de agente apartados (sus ids ya traen
+    la plantilla con el esfuerzo con que se capturaron: no cambia por perfil)."""
+    casos = [("codigo", prompt_ids(tk, DOCUMENTO + "\n---\n\n" + PEDIDOS["codigo"],
+                                   esfuerzo), a.max_tokens)]
+    plan = pathlib.Path(a.plan_agente) if a.plan_agente else datos / PLAN_AGENTE
+    items = agente_apartados(plan)
+    if isinstance(items, str):
+        return casos, items
+    casos += [(f"agente {k}", list(it["prompt"]), TOKENS_AGENTE)
+              for k, it in enumerate(items, 1)]
+    return casos, None
+
+
+def muestreo_opencode(s: Servidor, tk, a, fila: dict, datos: pathlib.Path) -> None:
+    """Los perfiles de ``PERFILES_OPENCODE`` sobre el prompt de codigo y los de agente,
+    con ``SEMILLA_OPENCODE``: una fila por caso (como las greedy), la repeticion de
+    ``REPITE_OPENCODE`` y, por prompt, tok/paso y ms/paso de greedy contra cada perfil.
+    No toca las filas greedy (van antes, con sus hashes)."""
+    p = s.panel
+    p.etapa("muestreo opencode", SEGUNDOS_OPENCODE)
+    limite = time.perf_counter() + SEGUNDOS_OPENCODE
+    fila["muestreo"] = (f"opencode {'/'.join(PERFILES_OPENCODE)} "
+                        f"seed={SEMILLA_OPENCODE}")
+    p.anotar(f"muestreo     {fila['muestreo']} (la bateria de arriba: greedy)")
+    hechos: dict[tuple[str, str], dict] = {}
+    for perfil, d in PERFILES_OPENCODE.items():
+        muestreo = {**d["muestreo"], "seed": SEMILLA_OPENCODE}
+        casos, sin_agente = casos_opencode(tk, a, datos, d["esfuerzo"])
+        if sin_agente and perfil == next(iter(PERFILES_OPENCODE)):
+            p.anotar(f"opencode     agente salteado: {sin_agente}")
+        for caso, ids, n in casos:
+            r = medido(s, f"opencode {perfil} {caso}", ids, n, limite, muestreo)
+            if r["pp"] is None:
+                p.anotar(f"opencode     MAL {perfil} {caso}: sin tiempo")
+                continue
+            ok = bool(r["acep"]) and r["generados"] > 1 and r["tg"] is not None
+            r["hash"] = huella(r["ids"])
+            hechos[(perfil, caso)] = r
+            p.anotar(f"opencode     {'ok ' if ok else 'MAL'} {perfil:9s} {caso:8s} "
+                     f"prompt {r['prompt']}  gen {r['generados']}"
+                     f"{' (cortado)' if r['cortado'] else ''}  tg {r['tg'] or 0:6.1f}"
+                     f" tok/s  {texto_paso(r)}  hash {r['hash']}")
+    perfil, caso = REPITE_OPENCODE
+    if (perfil, caso) in hechos:
+        d = PERFILES_OPENCODE[perfil]
+        ids = casos_opencode(tk, a, datos, d["esfuerzo"])[0][0][1]
+        r = medido(s, f"opencode {perfil} {caso} otra vez", ids, a.max_tokens, limite,
+                   {**d["muestreo"], "seed": SEMILLA_OPENCODE})
+        antes, ahora = hechos[(perfil, caso)]["hash"], huella(r["ids"])
+        p.anotar(f"opencode repite {'ok ' if antes == ahora else 'MAL'} {perfil} "
+                 f"{caso}, misma semilla: hash {ahora} (medido {antes})")
+    for caso in dict.fromkeys(c for _, c in hechos):
+        k = caso.split()[-1]
+        g_tpp = fila.get("tpp_codigo") if caso == "codigo" else fila.get(
+            f"tpp_agente_{k}")
+        g_ms = fila.get("ms_paso_codigo") if caso == "codigo" else fila.get(
+            f"_ms_paso_agente_{k}")
+        tpp, ms = [_num(g_tpp)], [_num(g_ms)]
+        for perfil in PERFILES_OPENCODE:
+            r = hechos.get((perfil, caso))
+            tpp.append(_num(r and r["tpp"]))
+            ms.append(_num(r and r["ms_paso"]))
+        nombres = " | ".join(("greedy", *PERFILES_OPENCODE))
+        p.anotar(f"opencode cmp {caso:8s} tok/paso {nombres}: {' | '.join(tpp)}")
+        p.anotar(f"opencode cmp {caso:8s} ms/paso  {nombres}: {' | '.join(ms)}")
+    p.prueba = "terminada"
+
+
+def _num(x) -> str:
+    return "-" if x in (None, "") else f"{float(x):.2f}"
 
 
 # Largos de prompt que la bateria no usa antes (prosa 1502, codigo 1506, la relectura de
@@ -2065,10 +2164,13 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--esfuerzo", choices=("low", "high"),
                     help="reasoning_effort de los pedidos de velocidad (por defecto "
                     "high con dflash, low en los otros; la coherencia va con low)")
-    ap.add_argument("--muestreo", choices=("greedy", "ficha"), default="greedy",
+    ap.add_argument("--muestreo", choices=("greedy", "ficha", "opencode"),
+                    default="greedy",
                     help="ficha: despues de la bateria greedy, los pedidos de "
                     "velocidad otra vez con el muestreo de la ficha del Qwen4 "
-                    "(T=1.0, top_p 0.95, top_k 20, semilla fija); solo dflash")
+                    "(T=1.0, top_p 0.95, top_k 20, semilla fija); opencode: el "
+                    "prompt de codigo y los de agente con los perfiles de "
+                    "PERFILES_OPENCODE (semilla fija); solo dflash")
     ap.add_argument("--plan-agente",
                     help="plan de captura con los pedidos de agente apartados (fila "
                     "'velocidad agente', solo dflash; por defecto "
@@ -2084,8 +2186,8 @@ def revisar_args(ap: argparse.ArgumentParser, a: argparse.Namespace,
     (llaves, modo, tap, modelo). Con ``--candidata`` deja las llaves y el modelo."""
     if a.es and a.modo != "dflash":
         ap.error("--es va con dflash (los otros modos ya van en castellano)")
-    if a.muestreo == "ficha" and (a.modo != "dflash" or a.kl):
-        ap.error("--muestreo ficha va con dflash y sin --kl")
+    if a.muestreo != "greedy" and (a.modo != "dflash" or a.kl):
+        ap.error(f"--muestreo {a.muestreo} va con dflash y sin --kl")
     llaves_q4.aplicar_candidata(a, datos)
     if a.kl and a.modo != "base":
         ap.error("--kl solo con base: prompt_logprobs sin especulacion")
@@ -2112,7 +2214,7 @@ def main() -> None:
     # de la tanda con el mismo modo no se pisan.
     config = llaves_q4.configuracion(a)
     nombre = (config + ("+kl" if a.kl else "") + ("+decode" if a.kl_decode else "")
-              + ("+ficha" if a.muestreo == "ficha" else ""))
+              + ("" if a.muestreo == "greedy" else f"+{a.muestreo}"))
     referencia = None
     if a.igual_que:
         if a.kl:
@@ -2212,6 +2314,8 @@ def main() -> None:
                 velocidad_agente(s, a, fila, datos)
             if a.muestreo == "ficha":
                 muestreo_ficha(s, tk, a, fila)
+            if a.muestreo == "opencode":
+                muestreo_opencode(s, tk, a, fila, datos)
             if referencia is not None:
                 comparar_respuestas(referencia, fila, panel)
             if not a.ya_arriba:

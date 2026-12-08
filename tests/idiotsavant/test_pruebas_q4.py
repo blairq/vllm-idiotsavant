@@ -1094,6 +1094,75 @@ def test_muestreo_ficha_va_en_el_pedido_y_en_la_fila():
     assert len(filas) == len(tipos) and all(f[13:16] == "ok " for f in filas)
 
 
+def test_perfiles_opencode_son_los_de_opencode_q4():
+    """--muestreo opencode: perfiles genericos (sin nombres de la configuracion del
+    dueño) con top_k 20; la presencia de los perfiles con pensamiento es la de
+    opencode_q4 (DECISIONES 51), coder_pp0 es coder sin ella, y el esfuerzo de primary
+    es el que opencode_q4 manda para "medium"."""
+    import opencode_q4
+
+    P = pq.PERFILES_OPENCODE
+    assert set(P) == {"coder", "coder_pp0", "primary"}
+    assert all(d["muestreo"]["top_k"] == 20 for d in P.values())
+    for perfil in ("coder", "primary"):
+        assert P[perfil]["muestreo"]["presence_penalty"] == \
+            opencode_q4.PRESENCIA_PENSANDO
+    assert P["coder_pp0"]["muestreo"] == {**P["coder"]["muestreo"],
+                                          "presence_penalty": 0.0}
+    assert P["primary"]["esfuerzo"] == opencode_q4.mapear_esfuerzo(True, "medium")[1]
+    assert P["coder"]["esfuerzo"] == "low"
+
+
+def test_muestreo_opencode_filas_por_caso_repite_y_comparacion(tmp_path):
+    """--muestreo opencode: cada perfil sobre el prompt de codigo (con el esfuerzo del
+    perfil) y los 3 de agente, con la semilla fija en el pedido; una fila por caso, la
+    repeticion con su hash y, por prompt, tok/paso y ms/paso de greedy (de la bateria)
+    contra cada perfil."""
+    class ConMetricas(ServidorDeBateria):
+        def __init__(self):
+            super().__init__()
+            self.n, self.muestreos = 0, []
+
+        def metricas(self):
+            self.n += 1
+            return {D: [10.0 * self.n], A: [20.0 * self.n], P: [9.0 * self.n]}
+
+        def generar(self, nombre, ids, max_tokens, limite, logprobs=None,
+                    muestreo=None):
+            self.muestreos.append(muestreo)
+            return super().generar(nombre, ids, max_tokens, limite, logprobs)
+
+    plan = tmp_path / "plan.jsonl"
+    plan.write_text("".join(
+        json.dumps({"id": f"oc-{k}", "grupo": "agente", "apartado": True,
+                    "prompt": list(range(k * 10))}) + "\n" for k in (1, 2, 3)))
+    falso = ConMetricas()
+    fila = {"tpp_codigo": 3.35, "ms_paso_codigo": 10.11, "tpp_agente_1": 3.6,
+            "_ms_paso_agente_1": 10.6}
+    a = SimpleNamespace(max_tokens=8, plan_agente=str(plan))
+    pq.muestreo_opencode(falso, TokenizerFalso(), a, fila, tmp_path)
+    perfiles = list(pq.PERFILES_OPENCODE)
+    casos = ["codigo", "agente 1", "agente 2", "agente 3"]
+    assert [p[0] for p in falso.pedidos] == (
+        [f"opencode {pf} {c}" for pf in perfiles for c in casos]
+        + ["opencode coder codigo otra vez"])
+    assert [p[2] for p in falso.pedidos[:4]] == [8, *[pq.TOKENS_AGENTE] * 3]
+    for m, pf in zip(falso.muestreos, [pf for pf in perfiles for _ in casos]):
+        assert m == {**pq.PERFILES_OPENCODE[pf]["muestreo"],
+                     "seed": pq.SEMILLA_OPENCODE}
+    filas = falso.panel.filas
+    por_caso = [f for f in filas if f.startswith("opencode     ")]
+    assert len(por_caso) == 12 and all(f[13:16] == "ok " for f in por_caso)
+    assert any(f.startswith("opencode repite ok  coder codigo") for f in filas)
+    assert ("opencode cmp codigo   tok/paso greedy | coder | coder_pp0 | primary: "
+            "3.35 | 3.00 | 3.00 | 3.00") in filas
+    assert ("opencode cmp agente 2 tok/paso greedy | coder | coder_pp0 | primary: "
+            "- | 3.00 | 3.00 | 3.00") in filas
+    assert any(f.startswith("opencode cmp agente 1 ms/paso  greedy | coder | "
+                            "coder_pp0 | primary: 10.60 | ") for f in filas)
+    assert f"seed={pq.SEMILLA_OPENCODE}" in fila["muestreo"]
+
+
 # ───────────── registro_servidor: prefijos de rango cruzados ─────────────
 def test_registro_servidor_atribuye_los_prefijos_cruzados():
     """Renglones reales de C2 (07-12): el texto va con el primer prefijo y el renglon
@@ -1234,6 +1303,8 @@ CANDIDATA_SERVIDA = [
     "base --candidata --igual-que 790bbf2c2b --exigir-limpio --fondo",
     "base --candidata --exigir-limpio --fondo",
     "dflash --candidata --tap-hc attn_in_next --muestreo ficha --exigir-limpio --fondo",
+    "dflash --candidata --tap-hc attn_in_next --muestreo opencode --exigir-limpio "
+    "--fondo",
     "dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo",
     "dflash --candidata --exigir-limpio --fondo",
     "dflash --candidata --es --esfuerzo low --exigir-limpio --fondo",
@@ -1279,6 +1350,7 @@ def test_verif_exacta_con_la_candidata_se_acepta(tmp_path):
     ("mtp3 --candidata --fondo", "solo con base, dflash"),
     ("base --candidata --tap-hc attn_in_next --fondo", "--tap-hc va solo con dflash"),
     ("base --candidata --muestreo ficha --fondo", "--muestreo ficha"),
+    ("base --candidata --muestreo opencode --fondo", "--muestreo opencode"),
     ("dflash --candidata --kl --fondo", "--muestreo ficha|--kl solo con base"),
 ])
 def test_el_comando_que_no_se_puede_servir_corta_antes(linea, motivo, tmp_path,

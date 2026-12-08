@@ -447,7 +447,25 @@ con pensamiento (T=1.0, top_p 0,95, top_k 20, los de `pensar_q4.FICHA["pensando"
 semilla fija 20261207: filas `muestreo` y `ficha` (tokens por paso, tg y hash por
 pedido), columnas `muestreo`, `tpp_ficha_*`, `tg_ficha_*`, `hash_ficha_*`, y registro
 con `+ficha`. Es la aceptación del uso real (en greedy hubo loops literales en el
-pensamiento). Prueba CPU: `test_muestreo_ficha_va_en_el_pedido_y_en_la_fila`. Columnas `idioma` y `esfuerzo` en
+pensamiento). Prueba CPU: `test_muestreo_ficha_va_en_el_pedido_y_en_la_fila`.
+`--muestreo opencode` (solo dflash, opcional; registro con `+opencode`): después de la
+batería greedy, de la de 10k y de las filas `agente` (que no cambian), el muestreo con
+que se sirve por opencode, con semilla fija 20261208 (`PERFILES_OPENCODE` en
+`pruebas_q4.py`, perfiles genéricos): `coder` (T 0,70, top_p 0,95, top_k 20, min_p 0,06,
+presence 1,5, repetition 1,0, esfuerzo low), `coder_pp0` (lo mismo con presence 0: el
+borrador no ve la penalización; separa su efecto del de la temperatura) y `primary` (T
+0,35, top_p 0,95, top_k 20, min_p 0,08, presence 1,5, repetition 1,05, esfuerzo high, el
+que `opencode_q4.MAPEO` da para medium). Cada perfil sobre el prompt de código (con el
+esfuerzo del perfil: el de `coder` no es el de la greedy, que va en high) y los 3 de
+agente (sus ids traen el esfuerzo con que se capturaron). Filas `opencode PERFIL CASO`
+(tg, tok/paso, aceptación por posición, ms/paso, hash), `opencode repite` (coder sobre
+código otra vez con la misma semilla: el hash tiene que dar igual) y, por prompt,
+`opencode cmp CASO tok/paso greedy | coder | coder_pp0 | primary` y la de ms/paso. La
+columna `muestreo` dice los perfiles y la semilla; las demás de `pruebas.tsv` no
+cambian. Pruebas CPU: `test_perfiles_opencode_son_los_de_opencode_q4`,
+`test_muestreo_opencode_filas_por_caso_repite_y_comparacion`. *Estimado*, sin correr:
+~13.000 tokens con muestreo más 3 × 3 prefills de agente, unos 2–4 min más que la
+corrida dflash sola. Columnas `idioma` y `esfuerzo` en
 `pruebas.tsv`. Los hashes y números de dflash
 anteriores (castellano) no se comparan con estos. Base y `mtpN` siguen en castellano
 (los hashes de la candidata). Prueba CPU: `test_pruebas_q4.py` (`test_idioma_de_la_bateria`,
