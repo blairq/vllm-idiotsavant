@@ -257,7 +257,28 @@ HERR = [{"type": "function", "function": {
         "name": "read", "parameters": {
             "type": "object", "required": ["path"],
             "properties": {"path": {"type": "string"},
-                           "limit": {"type": "integer"}}}}}]
+                           "limit": {"type": "integer"}}}}},
+    {"type": "function", "function": {
+        "name": "shell", "parameters": {
+            "type": "object", "properties": {"command": {"type": "string"}}}}},
+    {"type": "function", "function": {
+        "name": "edit", "parameters": {
+            "type": "object", "properties": {"path": {"type": "string"}}}}}]
+# Lo que opencode 2.4.2 escribio para una herramienta inexistente (escena
+# unknown_tool, tanda cpu_opencode del 07-12).
+NO_TOOL = ('No tool named "frobnicate" is currently available. Please use a tool '
+           'from the available tool list.')
+
+
+def test_judge_unknown_tool_by_text_and_by_structure():
+    real = [_uso("frobnicate", {}, "error", NO_TOOL, pid="1")]
+    assert [r["tipo"] for r in J.juzgar(real, [])["rotas"]] == ["inexistente"]
+    raro = [_uso("frobnicate", {}, "error", "something else", pid="1"),
+            _uso("read", {"path": "x"}, "error", "something else", pid="2")]
+    j = J.juzgar(raro, [_pedido(1, content="x")])
+    assert [(r["tipo"], r["herramienta"]) for r in j["rotas"]] == \
+        [("inexistente", "frobnicate")]
+    assert j["errores_validos"] == ["read: something else"]
 
 
 def _pedido(n, content="", reasoning="", calls=(), finish="stop"):
@@ -677,6 +698,26 @@ def test_end_to_end_with_real_opencode(tmp_path, escena):
         f.close()
     sesion = tmp_path / "sesiones" / t.id
     err = (sesion / "stderr.log").read_text(errors="replace")[-600:]
+    import candado_gpu
+
+    adj = candado_gpu.datos() / "t" / "adj"
+    adj.mkdir(parents=True, exist_ok=True)
+    for nombre in ("events.jsonl", "stderr.log"):
+        shutil.copy(sesion / nombre, adj / f"opencode_e2e_{escena}_{nombre}")
+    eventos = red.leer_jsonl(sesion / "events.jsonl")
+    print(f"fila e2e {escena} eventos: "
+          f"{[e.get('type') for e in eventos]}; adjunto "
+          f"{adj / f'opencode_e2e_{escena}_events.jsonl'}")
+    bajado = sorted(str(x.relative_to(sesion)) for x in (sesion / "xdg").rglob("*")
+                    if "openrouter" in x.name or x.name == "node_modules")
+    print(f"fila e2e {escena} npm: en la caja sin red; paquetes en el xdg de la "
+          f"sesion {bajado or 'ninguno'}; 'npm' en stderr "
+          f"{'si' if 'npm' in err.lower() else 'no'}")
+    for p in J.llamadas_cliente(eventos):
+        st = p.get("state") or {}
+        print(f"fila e2e {escena} cliente: tool {p.get('tool')!r}, status "
+              f"{st.get('status')!r}, error {str(st.get('error'))[:160]!r}, output "
+              f"{str(st.get('output'))[:160]!r}")
     print(f"fila e2e {escena}: codigo {v['codigo']}, llamadas {v['llamadas']} "
           f"(servidor {v['llamadas_servidor']}), rotas "
           f"{J.resumen_rotas(v['rotas'])}, herramientas {v['herramientas_usadas']}, "

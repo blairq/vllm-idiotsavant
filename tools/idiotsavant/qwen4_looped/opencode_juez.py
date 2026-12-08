@@ -32,7 +32,11 @@ ROTAS_CLIENTE = (
     ("esquema", re.compile(r"Invalid arguments for tool|Invalid input for tool|"
                            r"expects at most one input object|"
                            r"InvalidToolInput", re.I)),
-    ("inexistente", re.compile(r"Unknown tool|ToolNotFound|unavailable tool|"
+    # opencode 2.4.2, observado (test_opencode_q4, escena unknown_tool):
+    # 'No tool named "frobnicate" is currently available. Please use a tool from
+    # the available tool list.'
+    ("inexistente", re.compile(r"No tool named|is currently available|"
+                               r"Unknown tool|ToolNotFound|unavailable tool|"
                                r"no such tool", re.I)),
 )
 DOOM = re.compile(r"doom[_ ]loop", re.I)
@@ -153,6 +157,11 @@ def juzgar(eventos: list[dict], pedidos: list[dict]) -> dict:
     validos: list[str] = []
     claves: list[str] = []
     partes = llamadas_cliente(eventos)
+    # las herramientas que el cliente ofrecio en algun pedido: por estructura, una
+    # llamada con error a una que no esta es inexistente, diga lo que diga el texto
+    ofrecidas: set[str] = set()
+    for r in pedidos:
+        ofrecidas |= set(herramientas_del_pedido(r.get("pedido")))
     for p in partes:
         nombre = p.get("tool", "?")
         st = p.get("state") or {}
@@ -160,7 +169,8 @@ def juzgar(eventos: list[dict], pedidos: list[dict]) -> dict:
         if st.get("status") != "error":
             continue
         error = str(st.get("error", ""))
-        tipo = "inexistente" if nombre == "invalid" else None
+        tipo = ("inexistente" if nombre == "invalid"
+                or (ofrecidas and nombre not in ofrecidas) else None)
         for t, rx in ROTAS_CLIENTE:
             if tipo is None and rx.search(error):
                 tipo = t
