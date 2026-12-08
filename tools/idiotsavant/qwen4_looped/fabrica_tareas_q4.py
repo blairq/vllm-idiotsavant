@@ -84,7 +84,7 @@ MODOS_PRUEBAS = ("prohibidas", "propias")
 LENGUAJES = ("py", "go", "ts", "js")
 COMANDOS = {
     "py": "pytest --disable-warnings --color=no --tb=no --verbose -rA "
-          "-p no:cacheprovider",
+          "-p no:cacheprovider --continue-on-collection-errors",
     "go": "go test -v ./...",
 }
 LECTOR_DE = {"py": "pytest", "go": "go"}
@@ -323,7 +323,9 @@ TOYSHOP_P2P = (
     + _id_py("tests/test_cli.py", "CliTest::test_name"))
 TIENDITA_P2P = ("addItem accumulates", "addItem rejects zero", "subtotal and total",
                 "empty cart costs nothing", "formatPrice")
-CMD_PY = "python -m pytest -rA -p no:cacheprovider --color=no tests"
+# Un archivo que no importa (el bug de rename_refactor) no frena a los demás.
+CMD_PY = ("python -m pytest -rA -p no:cacheprovider --color=no "
+          "--continue-on-collection-errors tests")
 CMD_JS = "node --test --test-reporter=tap tests/"
 # Las de solo texto: su veredicto es el texto final (y el repo sin cambios).
 RESPUESTAS = {
