@@ -934,8 +934,7 @@ def _escribe_segun_reintento(bueno: str | None, malo: str):
             return None
         reintento = FC.MENSAJE_REINTENTO in json.dumps(msgs[-1].get("content"))
         contenido = bueno if reintento and bueno else malo
-        return "call", "write", json.dumps({"filePath": "toyshop/version.py",
-                                            "content": contenido})
+        return _escribir("toyshop/version.py", contenido)(body)
     return responder
 
 
@@ -968,6 +967,7 @@ def test_retry_continues_the_same_session_and_resolves_in_round_two(tmp_path):
     print(FC.fila_intento(info))
     d = corrida / "intentos" / t["id"] / "r00"
     assert info["rondas"] == 2 and info["ronda_resuelta"] == 2, info
+    assert info["corte"] == "resuelta" and info["rotas"] == 0
     assert info["juicio"]["resuelta"] and info["codigo"] == 0
     assert not json.loads((d / "juicio_r1.json").read_text())["resuelta"]
     assert info["control_arnes"] == [FC.MENSAJE_REINTENTO]
@@ -1010,7 +1010,9 @@ def test_retry_stops_at_the_round_and_time_caps(tmp_path):
     assert not info["juicio"]["resuelta"]
     assert sum(FC.MENSAJE_REINTENTO in json.dumps(b.get("messages"))
                for b in f.pedidos) >= 1
-    assert tiempo["rondas"] == 1 and tiempo["tope_tiempo"]
+    assert info["corte"] == "rondas"
+    # The total cap (0.5 s) is spent by round one: no round two, cut by time.
+    assert tiempo["rondas"] == 1 and tiempo["corte"] == "tiempo"
     assert not tiempo["juicio"]["resuelta"]
     _sin_ocultas(t, f.pedidos)
 

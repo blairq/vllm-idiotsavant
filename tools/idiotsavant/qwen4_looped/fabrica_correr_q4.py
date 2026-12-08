@@ -353,9 +353,11 @@ def correr_intento(t: dict, carpeta: pathlib.Path, config: dict, destino: str,
     sid: str | None = None
     juicio: dict | None = None
     t0 = time.time()
+    corte = "rondas"
     for ronda in range(1, tope_rondas + 1):
         queda = tope_total - (time.time() - t0)
         if ronda > 1 and queda <= 0:
+            corte = "tiempo"
             break
         argv = (oq.comando_opencode(p.agente, modelo, prompt,
                                     f"fabrica-{t['id']}-r{rep}") if ronda == 1
@@ -373,7 +375,14 @@ def correr_intento(t: dict, carpeta: pathlib.Path, config: dict, destino: str,
             shutil.copy(carpeta / "juicio.json", carpeta / f"juicio_r{ronda}.json")
             r.update(resuelta=juicio["resuelta"], motivo=juicio["motivo"])
         rondas.append(r)
-        if not arnes.rondas or juicio["resuelta"] or sid is None:
+        if not arnes.rondas:
+            corte = "una_ronda"
+            break
+        if juicio["resuelta"]:
+            corte = "resuelta"
+            break
+        if sid is None:
+            corte = "sin_sesion"
             break
     segundos = time.time() - t0
     sesion_j, pedidos = _sesion_juzgada(carpeta, datos)
@@ -393,7 +402,7 @@ def correr_intento(t: dict, carpeta: pathlib.Path, config: dict, destino: str,
             "parche_lineas": parche.count("\n"),
             "rotas": len(sesion_j["rotas"]), "loops": len(sesion_j["loops"]),
             "fugas": len(sesion_j["fugas"]),
-            "rondas": len(rondas), "tope_rondas": tope_rondas,
+            "rondas": len(rondas), "tope_rondas": tope_rondas, "corte": corte,
             "ronda_resuelta": next((x["ronda"] for x in rondas if x.get("resuelta")),
                                    None),
             "detalle_rondas": rondas}
@@ -409,7 +418,7 @@ def fila_intento(i: dict) -> str:
     rondas = ""
     if i.get("tope_rondas", 1) > 1:
         rondas = (f", rondas {i['rondas']}/{i['tope_rondas']} (resolvió en "
-                  f"{i['ronda_resuelta'] or '-'})")
+                  f"{i['ronda_resuelta'] or '-'}; corte {i.get('corte')})")
     return (f"fila fabrica intento {i['tarea']} {i['intento']} "
             f"{'ok ' if i['codigo'] == 0 else 'MAL'} {i.get('arnes', 'normal')} "
             f"código {i['codigo']}{rondas}, "
