@@ -29,10 +29,12 @@ def main(argv: list[str]) -> int:
     todo = {c: z[c] for c in z.files}
     print(f"fila verif lectura ok {argv[0]}: {len(todo['kl'])} filas, "
           f"{len(set(todo['ventana'].tolist()))} ventanas")
+    vara = "kl_vara" in todo
     for w in sorted(set(todo["ventana"].tolist())):
         sel = todo["ventana"] == w
-        print("fila " + V.fila_panel(f"verif ventana {w + 1}", todo, sel)[1])
-    print("fila " + V.fila_panel("verif resumen", todo)[1])
+        print("fila " + V.fila_panel(f"verif ventana {w + 1}", todo, sel, vara)[1])
+    for f in V.veredicto(todo)[1]:
+        print(f"fila {f}")
     for f in V.analizar(todo):
         print(f"fila verif {f}")
     return 0

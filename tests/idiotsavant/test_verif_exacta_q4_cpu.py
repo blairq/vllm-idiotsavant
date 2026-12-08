@@ -160,6 +160,41 @@ def test_vara_one_row_against_one_row_by_another_path(modelo, tmp_path):
     assert (p["P"], p["desp"]) == (1, 2)
 
 
+def _scored(kl, top1, kl_vara=None, top1_vara=None):
+    n = len(kl)
+    todo = {"kl": np.asarray(kl, np.float32), "top1": np.asarray(top1, bool),
+            "aceptada": np.ones(n, bool), "cobertura": np.ones(n)}
+    if kl_vara is not None:
+        todo["kl_vara"] = np.asarray(kl_vara, np.float32)
+        todo["top1_vara"] = np.asarray(top1_vara, bool)
+    return todo
+
+
+def test_verdict_relative_to_the_vara():
+    """With --vara the verdict compares the accepted rows against the one-row vs
+    one-row floor (DECISIONES 48): not worse than MARGEN_KL times its KL mean and
+    MARGEN_TOP1 below its top-1; the absolute rows only warn."""
+    n = 100
+    hits = np.arange(n) >= 4                       # 96 %
+    ok, filas = V.veredicto(_scored(np.full(n, 0.03), hits, np.full(n, 0.03), hits))
+    assert ok and filas[1].startswith("verif contra vara ok")
+    assert filas[0].startswith("verif resumen AVISO")   # absolute: only a warning
+    ok, filas = V.veredicto(_scored(np.full(n, 0.03 * V.MARGEN_KL * 1.1), hits,
+                                    np.full(n, 0.03), hits))
+    assert not ok and "contra vara MAL" in filas[1]
+    worse = np.arange(n) >= 4 + int(100 * V.MARGEN_TOP1) + 1
+    ok, _ = V.veredicto(_scored(np.full(n, 0.03), worse, np.full(n, 0.03), hits))
+    assert not ok
+
+
+def test_verdict_without_vara_is_absolute_and_says_it_is_uncalibrated():
+    ok, filas = V.veredicto(_scored(np.full(10, 1e-4), np.ones(10)))
+    assert ok and filas[0].startswith("verif resumen ok")
+    assert "sin calibrar" in filas[1] and "AVISO" in filas[1]
+    ok, filas = V.veredicto(_scored(np.full(10, 0.03), np.ones(10)))
+    assert not ok and filas[0].startswith("verif resumen MAL")
+
+
 def _correr(modelo, tmp_path, padre, arbol, romper=False):
     carpeta = tmp_path / "volcado"
     rng = np.random.default_rng(1)

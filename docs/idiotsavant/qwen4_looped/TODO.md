@@ -59,7 +59,7 @@ filas y que ningún `FUNCIONA` quede sin registro.
 | 13 | GDN de decode en un kernel, SK-70 | `--gdn-sk70` | FUNCIONA | tanda C1 (A + `--hc-a8 --lm-head-int8 --ple-proy-int8 --gdn-sk70`, sin `--gemv`; tabla PLE FP8, `q4-w4r368`): commit 33c88e5a17, `datos/t/avance_base+hc_sk+hc_int8+hc_a8+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_conv_sk+qsa_prefill_sk+ple_sk+lm_head_int8+ple_proy_int8+gdn_sin_ceros+gdn_sk70+a8+ar_att+qsa_sig+suma_slots+router_m+q4-w4r368.log`, servidor `servidor_base+hc_sk+hc_int8+hc_a8+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_conv_sk+qsa_prefill_sk+ple_sk+lm_head_int8+ple_proy_int8+gdn_sin_ceros+gdn_sk70+a8+ar_att+qsa_sig+suma_slots+router_m+q4-w4r368_20261207-202813.log` | FUNCIONA en el modelo: GDN por sk70: 30 capas en r0 y 29 en r1 (1 sin juntar). Tanda C1: todas las llaves ok en los dos rangos, coherencia 3/3, prosa tg 170,9 / codigo 170,8 / 10k 168,7, pp 9.428 / 9.426 / 8.890, consistencia 5. repite lp: el 1.er token ya difiere entre las dos pasadas (prefill), de 0,4 a 1,0 nat (adjunto `adj/20261207-202813_prosa_repite.txt`) | sola, sin SK-71; igualdad de respuestas no evaluable: la base no repite (ver fila 17) |
 | 14 | rotación fundida de SK-71 | `VLLM_Q4_GDN_SK71_Q8` | FUNCIONA | tanda C2 (B + `--gdn-sk71-q8` + `--moe-orden-sk`, `q4-w4r368-ple4`, `--autotune`): commit 9ab53b7d23, `datos/t/avance_base+hc_sk+hc_int8+hc_a8+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_conv_sk+qsa_prefill_sk+ple_sk+ple_int4+lm_head_int8+gdn_sin_ceros+gdn_sk71+gdn_sk71_q8+a8+ar_att+qsa_sig+suma_slots+router_m+moe_orden_sk+q4-w4r368-ple4.log` (segundo bloque; el primero, 4f5f12af50, corto por el lector: prefijos de rango cruzados, arreglado en 8c5e92adf2/db4abd52df) | FUNCIONA en el modelo: `llave GDN q8 ok … r0: 30 de 30 capas SK-71 con la entrada int8 de out_proj; r1: 29 de 29`; coherencia ok, tg 168,6 / 168,5 / 166,9, pp 9.428 / 9.349 / 8.877, consistencia 8, `repite ok` y `repite lp ok … dif max 0`, scope 22,3 GiB. Contra la tanda B (169,7 / 169,8 / 167,7; 9.363): decode −0,6 %, prefill +0,7 %, dentro del ruido entre arranques: no gana | no entra: queda apagada (perdio aislada y en el modelo empata). La fila `autotune MAL` de esa corrida es del diagnostico viejo: las corridas siguientes van sin `--autotune` |
 | 15 | GEMV W4A8 de 1 o 2 filas, SK-60 | `--gemv` | FALLA | tanda C1 (con `--gemv`): commit e2606a33f0, `datos/t/avance_base+hc_sk+hc_int8+hc_a8+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_conv_sk+qsa_prefill_sk+ple_sk+lm_head_int8+ple_proy_int8+gdn_sin_ceros+gdn_sk70+a8+ar_att+gemv+suma_slots+router_m+q4-w4r368.log`, servidor `servidor_base+hc_sk+hc_int8+hc_a8+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_conv_sk+qsa_prefill_sk+ple_sk+lm_head_int8+ple_proy_int8+gdn_sin_ceros+gdn_sk70+a8+ar_att+gemv+suma_slots+router_m+q4-w4r368_20261207-202434.log` | FALLA al cargar (2:00), textual: `Worker_TP1: vllm/idiotsavant/gemv_q4.py:274 al_cargar -> ValueError: [Q4 GEMV] 1 lineales que SK-60 no puede servir (VLLM_Q4_GEMV=1): model.layers.0.linear_attn.in_proj_ba: pesos (128, 128) / escalas (16, 64) para N=32`. Es el error de carga de la regla (no cae callado) | perdió aislada: se comprueba que funciona y queda apagada; causa por lectura: en TP1 la capa 0 del GDN no se junta (gemm_juntas: `input_global_scale distinto` entre in_proj_qkvz e in_proj_ba), asi que in_proj_ba se llama sola con N=32 por placa y Marlin la rellena a 64 columnas, que SK-60 no lee (pide N multiplo de 32 sin relleno). Hueco: la prueba combinada en CPU no lo vio porque el modelo chico no tiene esas lineales W4A8. Queda: falla al cargar con TP=2 y pierde aislada; no va a la candidata |
-| 16 | exactitud de la verificación de DFlash2 | `verif_exacta_q4.py dflash` | pendiente | | | herramienta; va al final, con la corrida de dflash |
+| 16 | exactitud de la verificación de DFlash2 | `verif_exacta_q4.py dflash` | FUNCIONA | candidata + `--tap-hc attn_in_next --vara 8`, principal en 0eaf1fe8b6, `datos/t/verif/avance_dflash+…+vara8.log` | `verif resumen … aceptadas 382: KL media 2.21e-02, top-1 96.6 %`; `verif vara resumen (una fila contra una fila): 832: KL media 2.89e-02, top-1 95.4 %` | DFlash2 no suma error: la verificación de 8 filas difiere de una fila lo mismo que una fila de sí misma (prefill contra decode). DECISIONES 48; el veredicto con `--vara` es relativo a la vara |
 | 17 | determinismo entre arranques | (la candidata) + `--moe-orden-sk` (llave borrada: SK-91 va siempre, DECISIONES fila 41) | FUNCIONA | SK-91: `pruebas_q4.py base --modelo q4-w4r368 --a8 --kv-int8 --hc-int8 --gemm-juntas --ar-moe-i8 --ple-sk --lm-head-bf16 --moe-orden-sk --exigir-limpio --fondo`, commit ead326649b, `datos/t/avance_base+hc_sk+hc_int8+gemm_juntas+router_sk+ar_moe_i8+kv_int8+ple_sk+lm_head_bf16+a8+moe_orden_sk+q4-w4r368.log` (bloque del sello 20261207-212434); antes: candidata sola: 6 corridas del 07-12 con 6 hashes de prosa distintos; de ellas 12:35, 12:48, 12:54 y 13:02 con el mismo codigo servido (sin cambios en vllm/ entre 91f0b21d48 y 3c12cbc5ef); 20:05 (881f3a6163, mismo servido que 88b0b83131): c6ad1f6534 / 6bf3104759, consistencia 6, contra 6df5d0ffeb / bd2f4427fc, 15 | `llave MoE orden SK ok … SK-91 cargado en rangos [0, 1]`; `repite ok prosa 2 veces mas: hash 33d35b58f0` (el mismo hash que con el sort de confirmacion), `repite lp ok … dif max 0`; consistencia 9; pp 8.580 / 8.540 / 8.604 y tg 156,9 / 156,4 / 154,7 (prosa, codigo, 10k): sin costo medible contra la base (8.607 / 157,2). Antes: la base no repite entre arranques | causa probable: autotune por tiempo de los kernels Triton de FLA del prefill GDN (chunk_o BK/BV/num_warps, chunk_delta_h); se mide con `--autotune` (huella del autotune por arranque) y la fila repite (mismo pedido en el mismo arranque). El arreglo va del lado del Qwen4 detras de una llave apagada: vllm/third_party/flash_linear_attention/ no se toca (27B); tanda B: NO repite dentro del mismo arranque (mismo pedido de prosa, sin cache de prefijos): no es solo el autotune. Y la fila autotune vino vacia; candidata sola con repite (2301c32181, 20:17): tampoco repite dentro del arranque, hash 6c9b0bc613 contra b46556fb4f, primer token distinto 15, consistencia 13: el defecto es de la base, no de B. Sospechoso por lectura: el top-k del indexador QSA (persistent_topk junta con atomicAdd). Siguiente: repite con logprobs (prefill o decode), llave del top-k estable y --triton-fijo; C1 (33c88e5a17): el top-20 del 1.er token generado (solo prefill) difiere entre dos pasadas del mismo pedido en el mismo arranque, de 0,4 a 1,0 nat: el prefill calcula otra cosa, no es orden de sumas; (b) candidata + `--qsa-topk-estable` (4e77329fe8): llave ok en los dos rangos y aun asi `repite lp MAL prefill: 1.er token dif 1.31 en 16/20 comunes; 1.o distinto 20; dif max 2.94 (pos 11)`: el top-k del QSA no es la causa (y cuesta: pp 4.882, tg 140,0); candidata con las caches de kernels compiladas renombradas (todo recompilado de cero, 72caba959b): tg 156,0 / 155,9 / 154,0, pp 8.482, coherencia 3/3, consistencia 12, `repite lp MAL prefill: 1.er token dif 0.952 en 16/20 comunes; 1.o distinto 4; dif max 1.57 (pos 1)`: las caches no eran la causa; candidata + `--volcado-capas` (271f8a6208, adjunto `adj/20261207-205044_volcado.txt`): en la capa 0 todo coincide (PLE, lectura HC, atencion, lectura del MoE, ids y pesos del router) y lo primero que difiere es la salida del MoE de cada placa antes de la suma entre placas, en UNA fila (r0 pos 885, r1 pos 1377 de 1502) y por poco (suma de la fila -0,096138 contra -0,096069; norma 1,85529 contra 1,85529); las dos repeticiones son iguales entre si en la capa 0 pero se separan en la capa 1 (4 filas en r0, 3 en r1), con todo lo anterior igual: el nucleo del MoE A8 da filas distintas con las mismas entradas. Sospecha por lectura: el orden de los tokens dentro de cada experto sale de `moe_align_block_size` con atomicAdd (no determinista) y el Marlin MoE no da lo mismo para un token segun su lugar en el bloque; CONFIRMADO (a8ebe71221, candidata + `--moe-orden-estable` + `--volcado-capas`, adjunto `adj/20261207-210118_volcado.txt`): `repite ok` (hash 33d35b58f0 las tres pasadas), `repite lp ok` (dif max 0), `volcado orden ok` (moe_orden igual en las 40 capas, r0 y r1) y `volcado ok … sin diferencia` en las cuatro comparaciones: la causa es el orden dentro del experto que deja `moe_align_block_size` (atomicAdd) mas un Marlin MoE que no da lo mismo segun el lugar del token (vllm#46639). El sort es solo la confirmacion: el arreglo es SK-91 (orden por experto determinista, kernel propio) El primer arranque con SK-91 (d70965c947..358f506fd7, sello 20261207-211323) murio en la corrida de perfilado (T=2048, capa 0 del MoE) con `cuModuleLoadData: 700`; con 8d976fa552 (SK-91 saltea ids fuera de 0..255 y valida la forma) arranco. `fused_topk` con logits NaN o iguales no da ids fuera de rango (test_sk91), asi que el 700 queda SIN CAUSA CONFIRMADA: si vuelve, debug-ima. Pendiente menor: SK-91 pierde ~10-14 us por capa en prefill largo (ESTADO). |
 
 ## Cierre de las filas 0 a 15 (07-12, noche)
@@ -80,3 +80,67 @@ coherencia 3/3, tg 170,3 / 169,9 / 167,8, pp 9.432 / 9.337 / 8.877, consistencia
 `repite ok`, `repite lp ok … dif max 0`, `igual-que ok` (hashes 4bb720dd19 / e1ec3d5d3c).
 La primera confirmación (d285824848) cortó por la receta (pedía SK-51 con la tabla
 int4g32m; arreglado en 828f264ce3). Sigue la fila 16.
+
+## Prefill contra decode en la candidata (08-12, solo lectura, sin arreglar)
+
+La vara de la fila 16 (DECISIONES 48) da KL media 2,9e-2 entre una fila por prefill y la
+misma fila con los últimos 8 tokens por decode: del orden de toda la pérdida de la
+cuantización (0,027–0,033). El camino sin DFlash2 está congelado; esto es para que el
+dueño decida. Qué cambia entre los dos caminos, por lectura:
+
+- **GDN (30 capas), el sospechoso principal.** El prefill va por FLA en trozos
+  (`third_party/flash_linear_attention/ops/chunk_delta_h.py`): el estado de cada trozo
+  de 64 se guarda en bf16 (`h = k.new_empty(...)`, l. 352) y la recurrencia lo usa
+  pasado a bf16 (`tl.trans(b_h1).to(b_w.dtype)`, l. 178; `v_new` en bf16, l. 274). El
+  decode (SK-70/SK-71) lleva el estado en fp32 de punta a punta. No es solo el orden de
+  las sumas: el prefill redondea el estado a 8 bits de mantisa en cada trozo y en cada
+  capa, y el decode no.
+- **A8 (amplificador, no fuente).** La escala es por fila: con la misma entrada da lo
+  mismo. Pero cualquier diferencia de un ulp antes de un GEMM puede cambiar el
+  redondeo a int8 de algún canal (un paso de la escala, ~0,4 % del máximo de la fila),
+  y eso se propaga por 40 capas. Por eso dos caminos con aritmética apenas distinta
+  quedan tan lejos entre sí como de bf16: dos muestras del mismo ruido de cuantización.
+- QSA: el prefill va por sk57/sk58 y el decode (y la verificación de 8 filas, P > 1)
+  por sk46. Los dos leen K/V del caché int8 recién escrito, y hasta la posición
+  `CAUSAL_MAX` = 2050 el indexador elige todo lo anterior, así que la selección no
+  cambia en estas ventanas (~1.400 tokens). Solo cambian el orden de las sumas y el
+  softmax por bloques: es de segundo orden.
+- Marlin MoE: los resultados dependen de M y del lugar del token en el bloque
+  (DECISIONES 39 (2)). SK-91 fija el orden, pero un token en un trozo de 1.400 filas
+  no cae en el mismo lugar que en un paso de 1 fila: bits distintos, del orden del
+  redondeo.
+- GEMM juntas: con más de 2 filas usa otro tile y otra partición de K que el GEMV de 1
+  o 2 filas. Es orden de sumas.
+- HC (SK-81 en decode, camino bf16 en prefill; `_tap_hc` relee en bf16): redondeos
+  intermedios distintos.
+- lm_head int8: la entrada se cuantiza por token, igual en los dos caminos; solo
+  cambia el kernel (m1 contra m2). Es de segundo orden.
+- KV int8: los dos caminos escriben y después leen del caché, así que no hay K/V
+  frescos de un lado y redondeados del otro. Sin diferencia de fondo.
+
+Medición barata para confirmarlo, sin la placa: en el modelo chico de CPU, con el
+forward torch, comparar la KL entre prefill y decode fila a fila (1) con la GDN en
+trozos tal como está y (2) con el estado de los trozos en fp32, ambas con A8 emulado y
+sin él. Si (2) con A8 baja la KL un orden de magnitud, la causa es el estado bf16 del
+prefill y A8 solo la amplifica. Si (1) sin A8 ya es chica, la amplificación es de A8. En
+la placa, una sola corrida `--volcado-capas` que compare el prefill y el decode de la
+misma posición diría en qué capa aparece la primera diferencia. Si es una capa GDN y no
+una de atención, el sospechoso queda confirmado.
+
+## PLE: la conv de corto alcance en pasos sin borradores (08-12)
+
+Puede pasar sirviendo, también con `--max-num-seqs 1`. DFlash2 propone K borradores,
+pero el planificador puede programar 0 borradores en estos casos:
+
+- el recorte por presupuesto o cerca de `max_model_len` (`scheduler.py` ~l. 768);
+- la gramática (`validate_tokens`, l. 2410);
+- una expropiación (l. 1487).
+
+Con PN122 ese paso va por el camino especulativo como fila 0 solo para la GDN. La PLE
+lo ve como decode sin especular (`num_decode_draft_tokens_cpu` = −1) y no aplica el
+nacc − 1 del paso anterior. La fila 16 no lo ejercitó: 0 casos en la ventana (filas
+`fila 0 tras pasos sin borradores`). Lo que queda pendiente es una prueba de kernel o
+de CPU que arme un paso de 8 filas con aceptadas < 8 y después un paso de 1 fila sin
+borradores, y compare la conv de la PLE con la de dos pasos de 1 fila. Si sale mal, el
+arreglo va en la PLE (`ple_conv_q4.py` y el camino torch) y es código de DFlash2, no
+del camino congelado.
