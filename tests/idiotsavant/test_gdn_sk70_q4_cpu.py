@@ -237,7 +237,8 @@ def test_sk71_decode_con_muchos_pedidos_va_por_sk71(contexto):
 
 
 @pytest.mark.parametrize("md, motivo", [
-    (_md_spec(filas=7), "L - 2"),  # un pedido con menos filas que K + 1
+    (_md_spec(filas=9), "un pedido con 1 a 8"),  # mas filas que K + 1
+    (_md_spec(n=2, filas=9), "un pedido con 1 a 8"),  # dos pedidos, T distintos
     (_md_spec(prefills=1), "mezcla"),
 ])
 def test_sk71_lo_que_no_cubre_es_error_en_el_paso(contexto, md, motivo):

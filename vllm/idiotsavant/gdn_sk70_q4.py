@@ -29,7 +29,10 @@ y solo escriben kernels (el argumento de PN163).
   llave, los pasos especulativos de las capas juntadas van todos por SK-71 y PN122 no
   escribe ni lee esa cinta. Lo que SK-71 no cubre es error (al cargar si se sabe: mas
   de 8 filas, arbol, cache de prefijos en modo align, mas de un pedido especulando,
-  PN122 apagado; en el paso: mezcla de prefill y especulativo, T != L - 2).
+  PN122 apagado; en el paso: mezcla de prefill y especulativo, L != K + 3, varios
+  pedidos con T distinto de K + 1). Un pedido solo puede traer de 1 a K + 1 filas: el
+  decode sin borradores que PN122 manda por el camino especulativo y los borradores
+  recortados.
 
   Con ``VLLM_Q4_GDN_SK71_Q8=1`` (apagada: medido, con T = 8 el paso [5] en un
   solo bloque cuesta 30 us contra 4,7 de SK-42bf) y out_proj W4A8, SK-71 escribe
@@ -335,13 +338,22 @@ def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool, q8=None) -> None:
         sidx = md.non_spec_state_indices_tensor
         nacc = slots = d["unos"]
         cinta, cin_slot = d["o32"], 0  # no se lee: nacc = 1 y T = 1
-    # verificacion: T = L - 2 para todos (la suma alcanza porque ningun pedido trae mas
-    # de t filas); decode: 1 fila por pedido y al menos las 3 columnas de la ventana
-    tt = t if spec else 1
-    if filas != n * tt or (cs.shape[2] != tt + 2 if spec else cs.shape[2] < 3):
-        raise _mal71(capa, f"{n} pedidos con {filas} filas y estado de la conv de "
-                           f"{cs.shape[2]} columnas: SK-71 pide T = {tt}"
-                           + (" = L - 2" if spec else " y L >= 3"))
+    if spec:
+        # verificacion, L = t + 2: t filas por pedido, o un solo pedido con 1 a t
+        # (decode sin borradores que PN122 manda por aca, o borradores recortados). El
+        # kernel toma las filas de cada pedido de cu y la ventana de las columnas del
+        # camino aceptado, que no pasan de nacc + 1 <= t + 1 (test_sk71_variable_rows)
+        tt = filas // n if n else 0
+        if cs.shape[2] != t + 2 or not (filas == n * t or (n == 1 and 1 <= filas <= t)):
+            raise _mal71(capa, f"{n} pedidos con {filas} filas y estado de la conv de "
+                               f"{cs.shape[2]} columnas: SK-71 pide L = {t + 2} y "
+                               f"{t} filas por pedido, o un pedido con 1 a {t}")
+    else:
+        # decode: 1 fila por pedido y al menos las 3 columnas de la ventana
+        tt = 1
+        if filas != n or cs.shape[2] < 3:
+            raise _mal71(capa, f"{n} pedidos con {filas} filas y estado de la conv de "
+                               f"{cs.shape[2]} columnas: SK-71 pide T = 1 y L >= 3")
     if n > d["pedidos"]:
         raise _mal71(capa, f"{n} pedidos en un paso (> {d['pedidos']})")
     if (cu is None or tuple(cs.shape[1:2]) != (DIM,) or cs.dtype != torch.bfloat16
