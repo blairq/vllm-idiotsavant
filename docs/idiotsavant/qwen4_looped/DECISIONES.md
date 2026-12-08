@@ -42,6 +42,10 @@ coherencia ok, tg 170,5 / 170,3 / 168,1, pp 9.356 / 9.336 / 8.846, consistencia 
 e1ec3d5d3c (iguales a C2, otro arranque). SK-91 ya no lleva llave (fila 41). Sin
 pendientes en la receta: HC `w8a8h16` (SK-81) y PLE `int4g32m` (SK-90) se sirven; lo de
 antes (`w8fh`, `fp8`, lm_head bf16) es MAL.
+Confirmada con `pruebas_q4.py base --candidata --igual-que 790bbf2c2b` (ed25b382aa,
+07-12 22:03): receta 6/6 ok, `igual-que ok` (4bb720dd19 / e1ec3d5d3c), `repite lp ok`,
+tg 170,3 / 169,9 / 167,8, pp 9.432 / 9.337 / 8.877, scope 22,4 GiB. Candidata y paso 3
+(fila 41) cerrados.
 
 ## Registro
 
