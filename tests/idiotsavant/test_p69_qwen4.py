@@ -24,7 +24,7 @@ MODELO_Q4 = DATOS / "q4-w4r368-ple4"
 MODELO_27B = pathlib.Path(
     "/home/usuario/Proyectos/models-cache/qwen3.8_27b_idiotSavant_sm_86")
 ARCHIVO = "vllm/idiotsavant/middleware/long_ctx_tool_adherence.py"
-ANTES = "eb7473d97e"
+ANTES = "ff2e78cbb1"
 MARCA = "[SYSTEM REMINDER — FORMAT REQUIREMENT]"
 
 TOOLS = [{"type": "function", "function": {

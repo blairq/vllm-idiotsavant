@@ -84,7 +84,7 @@ CAMPOS = ("reasoning", "reasoning_content")
 PAQUETES = ("dueño", "openai-compatible")
 PAQUETE_OPENAI = "@ai-sdk/openai-compatible"
 # Por defecto en la derivada: con @openrouter/ai-sdk-provider opencode 2.4.2 no
-# reenvia el pensamiento en el historial (tanda opencode del 07-12, 88abb4c9da:
+# reenvia el pensamiento en el historial (tanda opencode del 07-12, fef2910fd1:
 # claves del asistente content/role/tool_calls); con el generico, si (reasoning).
 PAQUETE = "openai-compatible"
 PARSERS = ("qwen4", "qwen3_xml", "qwen3_coder")
