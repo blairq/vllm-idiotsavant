@@ -54,6 +54,28 @@ def test_igual_a_la_referencia_con_empates_y_largos(semilla):
     assert np.array_equal(out2[:5].numpy(), out[:5].numpy())
 
 
+@pytest.mark.parametrize("semilla", [0, 1, 2, 3])
+def test_claves_igual_bit_a_bit_a_la_estable(semilla):
+    """topk_estable_claves (topk sobre claves unicas) da lo mismo que topk_estable
+    (sort estable de toda la fila): muchos empates en 0.0 y en pocos niveles, -0.0
+    mezclado con +0.0, negativos, columnas de mas fuera de largo con basura enorme,
+    largos 0, < k, = k, > k y toda la fila; tambien k mayor que las columnas."""
+    g = torch.Generator().manual_seed(semilla)
+    rows, cols = 9, 700
+    niveles = torch.tensor([0.0, -0.0, 0.5, 1.0, 3.25, -2.0, 1e-30])
+    logits = niveles[torch.randint(0, len(niveles), (rows, cols), generator=g)]
+    logits[:, 600:] = torch.where(torch.rand(rows, 100, generator=g) < 0.5,
+                                  float("nan"), 1e30)  # fuera de largo
+    lengths = torch.tensor([0, 1, 63, 64, 65, 200, 599, 600, 600], dtype=torch.int32)
+    for k in (64, 512, 1000):
+        a = torch.empty((rows, k), dtype=torch.int32)
+        b = torch.empty((rows, k), dtype=torch.int32)
+        Q.topk_estable(logits, lengths, k, a)
+        Q.topk_estable_claves(logits, lengths, k, b)
+        assert torch.equal(a, b), k
+        assert np.array_equal(b.numpy(), _ref(logits.numpy(), lengths.numpy(), k))
+
+
 def test_menos_columnas_que_k():
     logits = torch.tensor([[3.0, 1.0, 2.0]])
     out = torch.empty((1, 5), dtype=torch.int32)
