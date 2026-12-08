@@ -448,8 +448,17 @@ int8 rotada de out_proj (la cuenta de SK-42bf, bit a bit; out_proj ya no lanza S
 y el decode de 1 fila va por SK-71); mismos números;
 lo que no cubre es error, no Triton: al cargar (más de 8 filas por pedido, árbol, caché
 de prefijos en modo align, `--max-num-seqs` > 1 especulando, PN122 apagado,
-`gdn_decode_kernel` no cuda) y en el paso (verificación mezclada con prefill, un pedido
-con T distinto de L − 2). Prefill sigue por el camino de siempre. En CPU (~2,5 min por el emulador de warp): `test_sk71_emu.py` (verificar
+`gdn_decode_kernel` no cuda) y en el paso (verificación mezclada con prefill, estado de
+la conv que no es de K + 3 columnas, más de K + 1 filas, varios pedidos con T distinto
+de K + 1). Un pedido especulativo trae de 1 a K + 1 filas (DECISIONES fila 47): el
+decode sin borradores que PN122 manda por el camino especulativo con el runner V2 (1
+fila, lo que mató el arranque dflash del 08-12 en el calentamiento) y los borradores
+recortados. Prueba (en inglés, DFlash2): `lanzar_q4.py pruebas
+test_sk71_variable_rows.py --fondo` (placa y CPU; con `--cpu`, solo la parte de CPU):
+la emulación con T = 1, 2, 3, 4, 5 y 8 mezclados y 0..T−1 aceptados igual bit a bit a
+pasos de 1 fila; el kernel sin cambios bit a bit contra la emulación en ese calendario
+y con dos pedidos de T distinto en un lanzamiento; el despacho con 1, 3 y 8 filas y los
+errores de lo que no cubre. *Estimado* ~20 s. Prefill sigue por el camino de siempre. En CPU (~2,5 min por el emulador de warp): `test_sk71_emu.py` (verificar
 T filas da bit a bit lo de T pasos de 1 fila con 0, 1, k y todos aceptados, T = 2, 4,
 8; dos pedidos alternados y relleno; cada camino de un árbol de 8 igual a la cadena; T =
 1 igual a sk70; y el fuente del kernel compilado en CPU bit a bit contra la emulación en

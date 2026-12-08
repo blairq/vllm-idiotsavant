@@ -77,12 +77,14 @@ def paso(qkvz, cw, cs, st, cinta, blq, slot, camino, nega, dtb, nw, padre=None):
     """
     T, L = qkvz.shape[0], cs.shape[2]
     padre = list(range(-1, T - 1)) if padre is None else list(padre)
-    # T = L - 2 en la verificacion; T = 1 (decode) sirve con cualquier L >= 3
-    assert 1 <= T <= TMAX and (T == L - 2 or T == 1 <= L - 2)
+    # de 1 a L - 2 filas: K + 1 en la verificacion entera, menos con borradores
+    # recortados o sin borradores (PN122); el camino es del paso ANTERIOR, que pudo
+    # traer mas filas que este
+    assert 1 <= T <= min(TMAX, L - 2)
     assert len(padre) == T and padre[0] == -1
     assert all(-1 <= padre[t] < t for t in range(T)) and all(padre[t] >= 0
                                                             for t in range(1, T))
-    assert all(1 <= c < T for c in camino) and len(camino) <= cinta.shape[1]
+    assert all(1 <= c <= L - 3 for c in camino) and len(camino) <= cinta.shape[1]
     y = np.zeros((T, NV, VD), np.uint16)
     if blq <= 0:
         return y
