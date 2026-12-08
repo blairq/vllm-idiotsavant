@@ -260,3 +260,15 @@ vllm/idiotsavant/kernels/marlin_s16/build/
 docker/idiotsavant/models/
 docker/idiotsavant/cache/
 docker/idiotsavant/kv-offload/
+
+# vllm-idiotsavant: salidas locales que nunca entran (el repo es publico)
+/datos/
+datos/t/
+*.salida
+avance_*.log
+salida_test_*.log
+.*.tmp
+.claude/settings.local.json
+opencode.json
+opencode.jsonc
+exp.env
