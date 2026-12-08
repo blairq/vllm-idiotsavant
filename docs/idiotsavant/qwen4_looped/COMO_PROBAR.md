@@ -63,6 +63,8 @@ Lo decidido (checkpoint, llaves de la candidata, formato de cada pieza) está en
   `claude/qwen4-ple-vram`: se leen de los argumentos, existan o no) y queden 24 GiB libres
   (16 con `--soltar-carga`): fila `memoria ok N GiB libres (minimo 24, modelo con
   --ple-vram); aviso, procesos grandes: …`; con menos, MAL (`candado_gpu.minimo_modelo`).
+  `--candidata` trae `--ple-vram` y `--soltar-carga` (DECISIONES 62): el mínimo es 16 y
+  la fila dice `modelo con --ple-vram --soltar-carga (de --candidata)`.
 - Extensiones (08-12): `lanzar_q4.py` de placa (pruebas sin `--cpu` y herramientas de
   placa), en `preparando` y antes de tomar la placa, compara el árbol desde el que se
   lanza con el principal: si le faltan las extensiones compiladas (`vllm/*.so`,

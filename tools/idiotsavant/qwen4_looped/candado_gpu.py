@@ -331,17 +331,26 @@ OPCIONES_PLE = ("--ple-disco", "--ple-vram")
 def minimo_modelo(argv: list[str] | None = None) -> tuple[int, str] | None:
     """(bytes libres que hacen falta, motivo) si la corrida del modelo puede cargar con
     un proceso grande ajeno presente; None si no (como antes: corta). Lee los nombres
-    de las opciones de ``argv`` (``sys.argv``): no depende de que existan."""
+    de las opciones de ``argv`` (``sys.argv``): no depende de que existan. Con
+    ``--candidata`` suma las opciones de sus llaves (``llaves_q4.CANDIDATA``: desde
+    el 08-12 trae ``--ple-vram`` y ``--soltar-carga``, DECISIONES 62)."""
     import sys
 
     args = sys.argv[1:] if argv is None else argv
     nombres = {a.split("=", 1)[0] for a in args}
+    de = ""
+    if "--candidata" in nombres:
+        import llaves_q4
+
+        opcion = {ll.sufijo: ll.opcion for ll in llaves_q4.LLAVES}
+        nombres |= {opcion[s] for s in llaves_q4.CANDIDATA["llaves"]}
+        de = " (de --candidata)"
     ple = [o for o in OPCIONES_PLE if o in nombres]
     if not ple:
         return None
     if "--soltar-carga" in nombres:
-        return MINIMO_MODELO_SOLTANDO, f"modelo con {ple[0]} --soltar-carga"
-    return MINIMO_MODELO, f"modelo con {ple[0]}"
+        return MINIMO_MODELO_SOLTANDO, f"modelo con {ple[0]} --soltar-carga{de}"
+    return MINIMO_MODELO, f"modelo con {ple[0]}{de}"
 
 
 def memoria_libre() -> int:

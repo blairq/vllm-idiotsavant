@@ -251,7 +251,9 @@ def test_llaves_piden_la_tabla_int4_y_se_excluyen():
     a = ap.parse_args(["base", "--ple-disco"])
     assert {ll.sufijo for ll in llaves_q4.prendidas(a)} == {"ple_disco", "ple_int4"}
     assert "ple_disco" not in llaves_q4.CANDIDATA["llaves"]
-    assert "ple_vram" not in llaves_q4.CANDIDATA["llaves"]
+    # DECISIONES 62 (08-12): la tabla en la placa y la carga que suelta la cache
+    # entran a la candidata; la de disco queda solo para probar.
+    assert {"ple_vram", "soltar_carga"} <= set(llaves_q4.CANDIDATA["llaves"])
     with pytest.raises(SystemExit, match="no va con"):
         llaves_q4.validar(ap.parse_args(["base", "--ple-disco", "--ple-vram"]), False)
 

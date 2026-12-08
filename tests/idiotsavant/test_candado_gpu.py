@@ -186,9 +186,24 @@ def test_modelo_con_la_ple_fuera_de_la_ram_y_proceso_ajeno(candado, monkeypatch,
 
 
 def test_minimo_modelo_sin_las_opciones_es_como_antes():
-    assert candado_gpu.minimo_modelo(["dflash", "--candidata"]) is None
+    assert candado_gpu.minimo_modelo(["dflash", "--moe-entero"]) is None
     assert candado_gpu.minimo_modelo(["--soltar-carga"]) is None
     assert candado_gpu.minimo_modelo(["--ple-vram"])[0] == 24 << 30
+
+
+def test_minimo_modelo_con_candidata_lee_sus_llaves(monkeypatch):
+    """--candidata trae --ple-vram y --soltar-carga (DECISIONES 62) aunque no esten
+    en sys.argv: el minimo es el de esas dos y la fila lo dice; sin ellas en
+    CANDIDATA, como antes."""
+    import llaves_q4
+
+    minimo, motivo = candado_gpu.minimo_modelo(["dflash", "--candidata"])
+    assert minimo == 16 << 30
+    assert motivo == "modelo con --ple-vram --soltar-carga (de --candidata)"
+    sin = tuple(s for s in llaves_q4.CANDIDATA["llaves"]
+                if s not in ("ple_vram", "soltar_carga"))
+    monkeypatch.setitem(llaves_q4.CANDIDATA, "llaves", sin)
+    assert candado_gpu.minimo_modelo(["dflash", "--candidata"]) is None
 
 
 def _arboles(tmp_path):
