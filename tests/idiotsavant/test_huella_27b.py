@@ -50,6 +50,9 @@ FUERA_DE_LA_TRAZA = {
         "VLLM_Q4_CAPTURA_TAPS van en sample, "
         "fuera del grafo)",
     "vllm/entrypoints/openai/completion/protocol.py": "la API, no el modelo",
+    "vllm/v1/attention/backends/short_conv_attn.py":
+        "metadatos de la PLE del Qwen4 (DECISIONES 52), fuera del grafo; el 27B no "
+        "tiene PLE",
     "vllm/model_executor/layers/fused_moe/moe_align_block_size.py":
         "solo comentario (aviso del orden por atomicAdd); el 27B es denso y no lo usa",
     # Analizadores qwen4 de llamadas y de razonamiento, copiados de vLLM main

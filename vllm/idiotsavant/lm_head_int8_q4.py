@@ -30,6 +30,10 @@ import pathlib
 
 import torch
 
+from vllm.logger import init_logger
+
+log = init_logger(__name__)
+
 VARIANTE = "int8rg"
 ROTACION = "Hadamard 2048 con cuant.signos"
 SEMILLA = 20260924
@@ -181,6 +185,7 @@ def emular(xq: torch.Tensor, sx: torch.Tensor, q: torch.Tensor,
 
 
 _k: dict = {}
+_sk56b_visto: list[int] = []
 
 
 def _kernel(entrada: str):
@@ -188,10 +193,40 @@ def _kernel(entrada: str):
     if clave not in _k:
         from vllm.idiotsavant.kernels.ptx_lab import Kernel
 
-        k = Kernel("sk56_cabeza_i8.cu", entrada, warps=NW)
+        if entrada == "sk56b_cabeza_i8":
+            k = Kernel("sk56b_cabeza_i8.cu", entrada, warps=8)
+        else:
+            k = Kernel("sk56_cabeza_i8.cu", entrada, warps=NW)
         k.cargar()
         _k[clave] = k
     return _k[clave]
+
+
+def _sk56b() -> bool:
+    """VLLM_Q4_LM_HEAD_SK56B: de 1 a 16 filas por SK-56b (mismos bits que SK-56 m1)."""
+    import vllm.envs as envs
+
+    if not envs.VLLM_Q4_LM_HEAD_SK56B:
+        return False
+    if not _sk56b_visto:
+        _sk56b_visto.append(1)
+        log.info("[Q4 LM HEAD SK56B] dispositivo %d: de 1 a %d filas por SK-56b",
+                 torch.cuda.current_device(), FILAS_M1)
+    return True
+
+
+def sk56b(xq: torch.Tensor, sx: torch.Tensor, q: torch.Tensor, s: torch.Tensor,
+          y: torch.Tensor | None = None) -> torch.Tensor:
+    """SK-56b: lo mismo que SK-56 con 1 a 16 filas, K partida entre 8 warps."""
+    T, K = xq.shape
+    N = q.shape[0]
+    assert 0 < T <= FILAS_M1 and q.shape[1] == K and K % 512 == 0 and N % 32 == 0, (
+        xq.shape, q.shape)
+    assert xq.is_contiguous() and q.is_contiguous() and sx.is_contiguous()
+    if y is None:
+        y = torch.empty((T, N), dtype=torch.bfloat16, device=xq.device)
+    _kernel("sk56b_cabeza_i8").lanzar((N // 32, 1), [xq, sx, q, s, y, T, N, K, N])
+    return y
 
 
 def sk56(xq: torch.Tensor, sx: torch.Tensor, q: torch.Tensor,
@@ -203,6 +238,8 @@ def sk56(xq: torch.Tensor, sx: torch.Tensor, q: torch.Tensor,
     assert xq.is_contiguous() and q.is_contiguous() and sx.is_contiguous()
     y = torch.empty((T, N), dtype=torch.bfloat16, device=xq.device)
     if T:
+        if T <= FILAS_M1 and K % 512 == 0 and _sk56b():
+            return sk56b(xq, sx, q, s, y)
         mt = 1 if T <= FILAS_M1 else 2
         _kernel(f"sk56_cabeza_i8_m{mt}").lanzar(
             ((T + 16 * mt - 1) // (16 * mt), (N + NW * 8 * NT - 1) // (NW * 8 * NT)),

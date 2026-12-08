@@ -179,6 +179,9 @@ if TYPE_CHECKING:
     VLLM_Q4_QSA_SIG: bool = False
     VLLM_Q4_SUMA_SLOTS: bool = False
     VLLM_Q4_ROUTER_M: bool = False
+    VLLM_Q4_META_SIN_ESPERA: bool = False
+    VLLM_Q4_AR_LL: bool = False
+    VLLM_Q4_LM_HEAD_SK56B: bool = False
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
     VLLM_Q4_MOE_GENERICO: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
@@ -1543,6 +1546,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SK-43bfm (un grupo, top-8 por warp, sin el segundo paso por contador; mismas
     # salidas bit a bit que SK-43bf). Apagado: SK-43bf como siempre.
     "VLLM_Q4_ROUTER_M": lambda: os.getenv("VLLM_Q4_ROUTER_M", "0") == "1",
+    # Qwen4 (qwen4_exp): con DFlash2, los indices del paso especulativo de la PLE
+    # (short_conv_attn.py) pasan a la placa por copia fijada sin sincronizar el
+    # stream (DECISIONES 52); mismos valores. Apagado: .to() como siempre.
+    "VLLM_Q4_META_SIN_ESPERA": lambda: os.getenv("VLLM_Q4_META_SIN_ESPERA", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_AR_MOE_I8=1, las sumas exactas entre placas de
+    # menos de 64 filas (SK-24bf y SK-24bfs) en un solo viaje por P2P con la bandera
+    # dentro de la linea (SK-24ll, vllm/idiotsavant/ar_ll_q4.py), los mismos bits.
+    # Apagado: SK-24bf / SK-24bfs como siempre.
+    "VLLM_Q4_AR_LL": lambda: os.getenv("VLLM_Q4_AR_LL", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_LM_HEAD_INT8=1, el lm_head int8 de 1 a 16 filas
+    # por SK-56b (K partida entre 8 warps; mismos bits que SK-56). Apagado: SK-56.
+    "VLLM_Q4_LM_HEAD_SK56B": lambda: os.getenv("VLLM_Q4_LM_HEAD_SK56B", "0") == "1",
     # Qwen4 (qwen4_exp), diagnostico: la seleccion de bloques del indexador QSA con
     # sort estable de torch (empates por indice menor, salida en orden creciente) en
     # lugar de persistent_topk, que junta con atomicAdd. Apagado: persistent_topk.

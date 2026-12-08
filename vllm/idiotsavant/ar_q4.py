@@ -250,6 +250,10 @@ def sirve(x: torch.Tensor) -> bool:
 
 def all_reduce_exacto(x: torch.Tensor) -> torch.Tensor:
     """Suma bf16 de las dos partes por P2P (SK-24bf). x [filas, ancho] bf16."""
+    from vllm.idiotsavant import ar_ll_q4
+
+    if ar_ll_q4.pedido() and x.shape[-1] == ar_ll_q4.HS:
+        return ar_ll_q4.suma(x)
     out = torch.empty_like(x)
     n16 = x.numel() * 2 // 16
     P = ctypes.c_uint64

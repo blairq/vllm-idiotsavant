@@ -5,7 +5,9 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -22,6 +24,9 @@ from vllm.v1.attention.backends.utils import (
     mamba_get_block_table_tensor,
 )
 from vllm.v1.kv_cache_interface import MambaSpec
+
+logger = init_logger(__name__)
+_sin_espera_visto: list[int] = []
 
 
 class ShortConvAttentionBackend(AttentionBackend):
@@ -330,8 +335,23 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
         decode_req_idx_cpu = decode_mask_cpu.nonzero(as_tuple=True)[0]
         prefill_req_idx_cpu = prefill_mask_cpu.nonzero(as_tuple=True)[0]
         non_spec_req_idx_cpu = torch.cat((decode_req_idx_cpu, prefill_req_idx_cpu))
-        spec_req_idx = spec_req_idx_cpu.to(query_start_loc.device)
-        non_spec_req_idx = non_spec_req_idx_cpu.to(query_start_loc.device)
+        if envs.VLLM_Q4_META_SIN_ESPERA and query_start_loc.device.type != "cpu":
+            # Pinned + non_blocking: the pageable .to() syncs the stream every
+            # speculative step (DECISIONES 52). Same index values.
+            spec_req_idx = async_tensor_h2d(spec_req_idx_cpu, query_start_loc.device)
+            non_spec_req_idx = async_tensor_h2d(
+                non_spec_req_idx_cpu, query_start_loc.device
+            )
+            if not _sin_espera_visto:
+                _sin_espera_visto.append(1)
+                logger.info(
+                    "[Q4 META SIN ESPERA] dispositivo %d: indices del paso "
+                    "especulativo por copia fijada, sin sincronizar",
+                    query_start_loc.device.index,
+                )
+        else:
+            spec_req_idx = spec_req_idx_cpu.to(query_start_loc.device)
+            non_spec_req_idx = non_spec_req_idx_cpu.to(query_start_loc.device)
 
         if num_decodes == 0 and num_prefills == 0:
             # Pure speculative-decode batch: all real tokens are spec tokens.

@@ -131,7 +131,10 @@ def _kernel():
 
 def suma_cuda(c3: torch.Tensor) -> torch.Tensor:
     """SK-24bfs: [T, 9, 2048] bf16 -> [T, 2048] bf16 sumado en slots y placas."""
-    from vllm.idiotsavant import ar_q4
+    from vllm.idiotsavant import ar_ll_q4, ar_q4
+
+    if ar_ll_q4.pedido():
+        return ar_ll_q4.suma_slots(c3)
 
     assert c3.dtype == torch.bfloat16 and c3.is_contiguous(), (c3.dtype, c3.stride())
     T = c3.shape[0]

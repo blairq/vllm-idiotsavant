@@ -193,6 +193,20 @@ LLAVES = (
           "mismas salidas que SK-43bf; prende --router-sk)",
           "llave_router_m_q4.revisar_router_m", ("log", "panel"),
           pide=("router_sk",)),
+    Llave("--meta-sin-espera", "VLLM_Q4_META_SIN_ESPERA", "meta_sin_espera",
+          "servir con VLLM_Q4_META_SIN_ESPERA=1 (con DFlash2, los indices del paso "
+          "especulativo de la PLE por copia fijada, sin sincronizar el stream; "
+          "DECISIONES 52)",
+          "llave_meta_sin_espera_q4.revisar_meta_sin_espera", ("log", "panel"),
+          modos=("dflash",)),
+    Llave("--ar-ll", "VLLM_Q4_AR_LL", "ar_ll",
+          "servir con VLLM_Q4_AR_LL=1 (sumas exactas entre placas de menos de 64 "
+          "filas en un solo viaje, SK-24ll; prende --ar-moe-i8)",
+          "llave_rapidas_q4.revisar_ar_ll", ("log", "panel"), pide=("ar_moe_i8",)),
+    Llave("--lm-head-sk56b", "VLLM_Q4_LM_HEAD_SK56B", "lm_head_sk56b",
+          "servir con VLLM_Q4_LM_HEAD_SK56B=1 (lm_head int8 de 1 a 16 filas por "
+          "SK-56b, mismos bits que SK-56; prende --lm-head-int8)",
+          "llave_rapidas_q4.revisar_sk56b", ("log", "panel"), pide=("lm_head_int8",)),
     # Diagnostico del determinismo (fila 17 del TODO); no son de la candidata.
     Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",
           "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (diagnostico: la seleccion del "
