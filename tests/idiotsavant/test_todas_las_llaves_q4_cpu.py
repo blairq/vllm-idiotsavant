@@ -62,7 +62,10 @@ TANDAS["C1"] = (*TANDAS["A"], "hc_a8", "lm_head_int8", "ple_proy_int8", "gdn_sk7
 # C2: B con la rotacion fundida de SK-71 (VLLM_Q4_GDN_SK71_Q8; pide SK-71, que no va
 # con la SK-70 de C1).
 TANDAS["C2"] = (*TANDAS["B"], "gdn_sk71_q8")
-SIN = {"B": ("lm_head_bf16",), "C1": ("lm_head_bf16",), "C2": ("lm_head_bf16",)}
+# D: B (la candidata) con los expertos del MoE por SK-92 (VLLM_Q4_MOE_ENTERO, 08-12).
+TANDAS["D"] = (*TANDAS["B"], "moe_entero")
+SIN = {"B": ("lm_head_bf16",), "C1": ("lm_head_bf16",), "C2": ("lm_head_bf16",),
+       "D": ("lm_head_bf16",)}
 # La atencion QSA con la forma por placa del modelo real (qsa_kv_int8_q4: G, 1, QD).
 FORMA = {"num_attention_heads": 8, "num_key_value_heads": 1, "head_dim": 256,
          "indexer_head_dim": 128, "indexer_n_heads": 2,
@@ -80,6 +83,7 @@ ORDEN = (("a8_q4", "al_cargar", None),
          ("sig_q4", "al_cargar", "VLLM_Q4_QSA_SIG"),
          ("suma_slots_q4", "al_cargar", "VLLM_Q4_SUMA_SLOTS"),
          ("moe_q4", "al_cargar_m", "VLLM_Q4_ROUTER_M"),
+         ("moe_entero_q4", "al_cargar", "VLLM_Q4_MOE_ENTERO"),
          ("lm_head_int8_q4", "al_cargar", "VLLM_Q4_LM_HEAD_INT8"),
          ("ple_proy_int8_q4", "al_cargar", "VLLM_Q4_PLE_PROY_INT8"))
 # Cortes esperados en el modelo chico, por al_cargar: patron del error. El de sig_q4
@@ -92,6 +96,8 @@ CORTES = {
     # consecuencia de --ar-moe-i8, que con TP=1 deja la suma del runner
     "suma_slots_q4": r"8 capas MoE sin SK-24bfs.*no va por ar_q4",
     "moe_q4": r"No CUDA GPUs are available",
+    # el MoE del modelo chico no va por el propio (ARMADO_CORTA): no hay capas A8
+    "moe_entero_q4": r"ninguna capa MoE A8",
     # la cabeza del modelo chico es de 128: SK-42bf rota 2048
     "lm_head_int8_q4": r"hidden 128: SK-42bf rota 2048",
     # la PLE del modelo chico es de 128/512: las proyecciones reales son 8192 y 2048
@@ -103,6 +109,7 @@ REAL = {
     "sig_q4": "test_sig_q4_cpu.py",
     "suma_slots_q4": "test_suma_slots_q4_cpu.py",
     "moe_q4": "test_router_m_q4_cpu.py",
+    "moe_entero_q4": "test_moe_entero_q4_cpu.py",
     "lm_head_int8_q4": "test_lm_head_int8_q4_cpu.py",
     "ple_proy_int8_q4": "test_ple_proy_int8_q4_cpu.py",
 }

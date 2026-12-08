@@ -950,6 +950,11 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import moe_q4
 
             moe_q4.al_cargar_m()
+        # [Q4 MOE ENTERO] expertos del MoE A8 de 1 a 16 filas por SK-92.
+        if envs.VLLM_Q4_MOE_ENTERO:
+            from vllm.idiotsavant import moe_entero_q4
+
+            moe_entero_q4.al_cargar(self)
         # [SK-91] orden por experto determinista con mas de 16 filas: el unico del
         # MoE propio (DECISIONES fila 41).
         if any(getattr(m, "q4_moe", False) for m in self.modules()):

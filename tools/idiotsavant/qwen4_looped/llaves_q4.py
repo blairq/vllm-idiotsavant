@@ -193,6 +193,12 @@ LLAVES = (
           "mismas salidas que SK-43bf; prende --router-sk)",
           "llave_router_m_q4.revisar_router_m", ("log", "panel"),
           pide=("router_sk",)),
+    Llave("--moe-entero", "VLLM_Q4_MOE_ENTERO", "moe_entero",
+          "servir con VLLM_Q4_MOE_ENTERO=1 (expertos del MoE de 1 a 16 filas por "
+          "SK-92: suma entera y una conversion por salida, la fila no depende del "
+          "lote; cambia el redondeo contra Marlin; prende --a8)",
+          "llave_moe_entero_q4.revisar_moe_entero", ("log", "panel"),
+          pide=("a8", "router_sk"), modos=("base", "dflash")),
     Llave("--meta-sin-espera", "VLLM_Q4_META_SIN_ESPERA", "meta_sin_espera",
           "servir con VLLM_Q4_META_SIN_ESPERA=1 (con DFlash2, los indices del paso "
           "especulativo de la PLE por copia fijada, sin sincronizar el stream; "
