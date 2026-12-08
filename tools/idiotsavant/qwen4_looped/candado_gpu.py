@@ -72,7 +72,8 @@ def arbol_principal(desde: pathlib.Path | None = None) -> pathlib.Path:
     gd = pathlib.Path(g.read_text().strip().split(":", 1)[1].strip())
     if not gd.is_absolute():
         gd = (arbol / gd).resolve()
-    return gd.parents[1]
+    # <fork>/.git/worktrees/<nombre>: parents[2] es el fork
+    return gd.parents[2]
 
 
 # Lo compilado que un worktree no trae (fuera de git) y toma del principal por enlaces:
