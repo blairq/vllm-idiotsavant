@@ -86,8 +86,12 @@ def test_alias_kernel_q4(monkeypatch):
         kernel_q4.main()
 
 
-def test_filas_pegadas_a_los_puntos_llegan_al_panel(tmp_path):
+def test_filas_pegadas_a_los_puntos_llegan_al_panel(tmp_path, monkeypatch):
+    import panel_q4
     from panel_q4 import Panel, correr_paso
+
+    # el estado publicado fuera de datos/t/estado: testspane no avisa por esta prueba
+    monkeypatch.setattr(panel_q4, "ESTADOS", tmp_path / "estado")
 
     panel = Panel("prueba", tmp_path / "avance.log")
     log = tmp_path / "salida.log"

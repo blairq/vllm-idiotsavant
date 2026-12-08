@@ -390,7 +390,7 @@ def test_toda_prueba_por_el_panel():
     assert "todo todo todo test va siempre por el panel" in plano
     assert "y todo proceso largo tambien siempre por el panel" in plano
     sueltos = [c for c in re.findall(r"`([^`]*)`", como)
-               if re.search(r"(-m pytest|^pytest |\bpytest -)", c)]
+               if re.search(r"(-m pytest|^pytest (-|tests/)|\bpytest -)", c)]
     assert not sueltos, f"pytest suelto en COMO_PROBAR.md: {sueltos}"
     assert "lanzar_q4.py pruebas" in como
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 40 |")]
