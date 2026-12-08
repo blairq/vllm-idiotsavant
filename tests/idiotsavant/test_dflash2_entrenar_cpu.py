@@ -174,8 +174,10 @@ def test_decode_capture_gives_served_path_taps_and_step_targets(tmp_path,
     prompt, gen = list(range(10, 40)), list(range(100, 120))
     s = _Servidor(crudo, gen, monkeypatch)
     item = D.Item("x", "agente", "t", prompt, None)
-    a = types.SimpleNamespace(tope_generar=60, max_tokens=64, temperatura_agente=0.35)
+    a = types.SimpleNamespace(tope_generar=60, max_tokens=64, temperatura_agente=0.35,
+                              muestreo_captura="ficha")
     m, r = C.capturar_uno(s, item, crudo, a)
+    assert m["meta"]["perfil"] == "ficha"
     assert not (crudo / cap.ARMADO).exists() and not list(crudo.glob("c_*"))
     t = m["tensores"]
     seq = prompt + gen
@@ -196,6 +198,42 @@ def test_decode_capture_gives_served_path_taps_and_step_targets(tmp_path,
     assert C.muestreo_de(item, a)["temperature"] == 0.35
     item.grupo = "codigo"
     assert C.muestreo_de(item, a)["temperature"] == 1.0
+
+
+def test_capture_defaults_to_the_real_opencode_sampling():
+    """DECISIONES 67 (owner: «pone esos valores tambien para entrenar el dflash2»):
+    by default every captured request is sampled with an opencode profile from the
+    one table (perfiles_q4, the one the battery uses), never greedy: top_k 20,
+    presence 1.5, a fixed seed per request. A recorded opencode request keeps the
+    profile its values match; otherwise the declared coder/primary split.
+    ``--muestreo-captura ficha`` goes back to the sampling before 67."""
+    import perfiles_q4 as PF
+    import pruebas_q4
+
+    assert pruebas_q4.PERFILES_OPENCODE is PF.PERFILES_OPENCODE    # one table
+    a = C.parser().parse_args(["planear"])
+    assert a.muestreo_captura == "opencode"
+    grabado = {**PF.PERFILES_OPENCODE["primary"]["muestreo"], "presence_penalty": 0}
+    items = [D.Item("oc-a", "agente", "t", [1], muestreo=grabado),
+             D.Item("oc-b", "agente", "t", [1], muestreo={"temperature": 1.0}),
+             D.Item("p-c", "pensar", "t", [1]), D.Item("x-d", "textos", "t", [1])]
+    assert C.perfil_de(items[0], a) == ("primary", "recorded")
+    assert C.perfil_de(items[1], a)[1] == "split"
+    for it in items:
+        perfil, _ = C.perfil_de(it, a)
+        assert perfil in PF.PERFILES_CAPTURA
+        m = C.muestreo_de(it, a)
+        assert m["temperature"] > 0 and m["top_k"] == 20
+        assert m["presence_penalty"] == 1.5
+        assert m == {**PF.PERFILES_OPENCODE[perfil]["muestreo"],
+                     "seed": PF.semilla_de(it.id, C.SEMILLA)}
+    seeds = {C.muestreo_de(it, a)["seed"] for it in items}
+    assert len(seeds) == len(items)                     # one seed per request
+    split = [PF.perfil_repartido(f"id-{k}") for k in range(200)]
+    assert 60 < split.count("coder") < 140              # a real half-and-half
+    viejo = C.parser().parse_args(["planear", "--muestreo-captura", "ficha"])
+    assert C.muestreo_de(items[2], viejo)["temperature"] == 1.0
+    assert C.muestreo_de(items[0], viejo)["temperature"] == 0.35
 
 
 def test_join_raw_steps_checks_ids_and_positions(tmp_path, monkeypatch):
@@ -238,7 +276,9 @@ def test_opencode_recordings_to_items(tmp_path):
         d = tmp_path / corrida / "sesiones" / tarea
         d.mkdir(parents=True)
         base = 100 if tarea == "fix_bug" else 0
-        filas = [_fila_pedido([base + 1, 2, 3], [4, 5]),
+        filas = [{**_fila_pedido([base + 1, 2, 3], [4, 5]),
+                  "pedido": {"model": "q4", "temperature": 0.7, "top_k": 20,
+                             "messages": []}},
                  _fila_pedido([base + 1, 2], [9]),
                  {"ruta": "/v1/models", "estado": 200}]
         if corrida == "r2":
@@ -251,6 +291,9 @@ def test_opencode_recordings_to_items(tmp_path):
     por = {(x.tarea, tuple(x.prompt)): x for x in items}
     assert por[("cli_flag", (1, 2, 3))].resp == [4, 5]
     assert por[("fix_bug", (101, 2))].resp == [9]
+    # the recorded sampling travels with the item (DECISIONES 67), nothing else
+    assert por[("cli_flag", (1, 2, 3))].muestreo == {"temperature": 0.7, "top_k": 20}
+    assert por[("fix_bug", (101, 2))].muestreo is None
     assert [x.apartado for x in items] == [x.tarea == "fix_bug" for x in items]
 
 
@@ -460,7 +503,17 @@ def test_sampling_transforms_of_the_offline_acceptance():
         [0.6, 0.3, 0.06]) / 0.96)
     agente = E.procesar(lp, 0.35, 0.95)
     assert agente[0, 0] > 0.85 and agente[0, 2:].sum() == 0
-    assert set(E.MUESTREOS) == {"crudo", "ficha", "agente"}
+    # min_p (vLLM order: after temperature, before top_p) drops what is below
+    # min_p * max: 0.04 < 0.08 * 0.6
+    con_min_p = E.procesar(lp, 1.0, 1.0, 0.08)
+    assert con_min_p[0, 3] == 0 and con_min_p[0, 2] > 0
+    # DECISIONES 67: the real opencode profiles are also evaluated, from the one table
+    import perfiles_q4
+
+    assert set(E.MUESTREOS) == {"crudo", "ficha", "agente", "coder", "primary"}
+    for n in ("coder", "primary"):
+        m = perfiles_q4.PERFILES_OPENCODE[n]["muestreo"]
+        assert E.MUESTREOS[n] == (m["temperature"], m["top_p"], m["min_p"])
 
 
 def test_anchors_start_at_the_first_generated_token(mundo):

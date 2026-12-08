@@ -52,6 +52,8 @@ class Item:
     resp: list[int] | None = None   # None: la genera el servidor
     apartado: bool = False
     semilla: int = 0
+    # sampling of the recorded opencode request (MUESTREO_GRABADO keys), or None
+    muestreo: dict | None = None
 
     def largo(self) -> int:
         return len(self.prompt) + len(self.resp or [])
@@ -124,6 +126,17 @@ def de_pedido(fila: dict) -> tuple[list[int], list[int]] | None:
     return prompt, [int(x) for x in resp["token_ids"]]
 
 
+MUESTREO_GRABADO = ("temperature", "top_p", "top_k", "min_p", "presence_penalty",
+                    "repetition_penalty", "frequency_penalty")
+
+
+def muestreo_grabado(fila: dict) -> dict | None:
+    """The sampling values the recorded request carried (``pedido``), or None."""
+    pedido = fila.get("pedido") or {}
+    m = {k: pedido[k] for k in MUESTREO_GRABADO if k in pedido}
+    return m or None
+
+
 def de_opencode(raiz: pathlib.Path) -> tuple[list[Item], dict]:
     """Un Item por pedido de chat de cada sesion grabada (``*/sesiones/*/pedidos.jsonl``
     bajo ``raiz``). Cada pedido se captura con su prompt entero: su respuesta es la
@@ -158,7 +171,8 @@ def de_opencode(raiz: pathlib.Path) -> tuple[list[Item], dict]:
                 items.append(Item(
                     id=f"oc-{clave}-{tarea}-{fila.get('n', len(items))}",
                     grupo="agente", tarea=tarea, prompt=par[0], resp=par[1],
-                    apartado=tarea in OPENCODE_APARTADAS))
+                    apartado=tarea in OPENCODE_APARTADAS,
+                    muestreo=muestreo_grabado(fila)))
     return items, cuenta
 
 

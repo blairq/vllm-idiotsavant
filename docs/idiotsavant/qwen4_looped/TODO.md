@@ -202,6 +202,33 @@ Candidata con `--tap-hc attn_in_next`, `pruebas_q4.py dflash` en greedy, tok/pas
   tokens con pérdida.
 - Pendiente del dueño: elegir el borrador. Si quiere recuperar lo genérico, una captura
   con más código y prosa sin plantilla de chat.
+- Muestreo de la próxima captura (DECISIONES 67, «pone esos valores tambien para
+  entrenar el dflash2»): por defecto ya es el real de opencode (`perfiles_q4`), con
+  semilla por pedido; `--muestreo-captura ficha` vuelve al anterior. Hay que volver a
+  `planear` (el `plan.jsonl` actual no trae el muestreo grabado de cada pedido de
+  opencode: sin él, todos van al reparto coder/primary). Sin lanzar: lo decide el
+  dueño.
+- Riesgo de la captura con presence 1,5 (por lectura, sin medir): los objetivos son el
+  top-16 CRUDO (`raw_logprobs`, antes de penalizaciones, temperatura y top_k/top_p),
+  pero el token muestreado sale de la distribución penalizada; en respuestas largas el
+  token muestreado puede quedar fuera del top-16 crudo más seguido y la fila `muestra`
+  da MAL bajo `--min-en-top` 0,95.
+- Propuesta de pérdida (no aplicada; la decide el dueño). Hoy el borrador aprende el
+  top-16 crudo a T 1, propone solo con temperatura y no ve las penalizaciones; la
+  verificación compara contra el target penalizado, con min_p y top_p. Opciones:
+  (a) objetivo penalizado fuera de línea: con la secuencia guardada, aplicar a los
+  logprobs crudos del top-16 repetition (tokens del prompt y generados), presence y
+  frequency (solo los generados, como `output_bin_counts` de vLLM) y entrenar contra eso
+  a T 1 (la temperatura se aplica igual a los dos lados al servir). Aproximado: un token
+  que sube al top por la penalización puede no estar en el top-16 crudo.
+  (b) capturar con `logprobs_mode processed_logits`: el top-16 guardado ya penalizado
+  (y dividido por T, con -inf fuera de min_p/top_p); multiplicando por la T del perfil
+  sale el logit penalizado exacto de esos 16, y el muestreado siempre está. Pide
+  guardar la T por muestra (ya va el `perfil`) y cambia el objetivo de la pérdida.
+  (c) del lado del servidor: aplicar las penalizaciones también a los logits del
+  borrador (`spec_decode/speculator.py:364`, `sample_draft`, hoy solo temperatura).
+  Es código bajo `vllm/` y no pide reentrenar. La fila `coder_pp0` de `pruebas_q4.py
+  --muestreo opencode` mide cuánto pesa la presencia en la aceptación antes de elegir.
 - Nombres de registro (herramientas, DECISIONES 50): con el primer umbral de 200 bytes
   la etiqueta de la candidata sin `--borrador` cambió de nombre (`~c78a062fd7~`); el
   umbral pasó a 226 (lo que entra en 255 con `servidor_` y el sello) y vuelve a su nombre

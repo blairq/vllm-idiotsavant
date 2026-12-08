@@ -17,9 +17,11 @@ guardar y GB) y la cuenta contra el disco (estimada para las que faltan generar)
 ``capturar`` (placa, candado): levanta la candidata en modo base (sin especular) con
 ``VLLM_Q4_CAPTURA_TAPS=SALIDA/crudo``. Todo sale del camino que se sirve: por
 secuencia arma ``crudo/armado`` (desde P - 2048), GENERA la respuesta por decode
-(ficha de Qwen con semilla por secuencia; opencode con ``--temperatura-agente`` 0,35)
-con ``logprobs`` 16 y desarma. El runner escribe los taps del prefill del prompt y de
-cada paso de decode; los objetivos son el top-16 crudo de cada paso. Junta los
+(by default with the real opencode sampling, DECISIONES 67: each request with its
+profile from ``perfiles_q4``, the recorded one or the declared coder/primary split,
+fixed seed per request; ``--muestreo-captura ficha`` goes back to Qwen's card, with
+``--temperatura-agente`` 0,35 for opencode) con ``logprobs`` 16 y desarma. El
+runner escribe los taps del prefill del prompt y de cada paso de decode; los objetivos son el top-16 crudo de cada paso. Junta los
 archivos (ids y posiciones contra la secuencia: si no coinciden, MAL y corta) y
 escribe la muestra ``m_<id>.safetensors`` (dflash2_datos). No hay segundo pase por
 prefill: en la candidata prefill y decode difieren (KL media 2,9e-2 fila a fila).
@@ -177,6 +179,11 @@ def planear(a, datos: pathlib.Path) -> None:
     fila(f"disco        {'ok ' if bien else 'MAL'} el plan escribe ~{gb:.1f} GB "
          f"({b:,} B por posicion; estimadas {a.resp_estimada}); libre {libre:.0f} "
          f"GB, quedarian {queda:.0f} (minimo {a.min_libre:g}); --tope-gb lo corta")
+    from collections import Counter
+
+    perfiles = Counter("{} {}".format(*perfil_de(x, a)) for x in items)
+    fila(f"sampling     {a.muestreo_captura}: "
+         + ", ".join(f"{k} {v}" for k, v in sorted(perfiles.items())))
     with open(salida / "plan.jsonl.tmp", "w") as f:
         for x in items:
             f.write(json.dumps(x.__dict__) + "\n")
@@ -270,16 +277,38 @@ def juntar_crudo(crudo: pathlib.Path, seq: list[int], desde: int, ini: int):
     return torch.cat([taps[ini - desde:], taps.new_zeros(1, *taps.shape[1:])])
 
 
+def perfil_de(item: D.Item, a) -> tuple[str, str]:
+    """(profile, where it came from) of a request. Default (``--muestreo-captura
+    opencode``, DECISIONES 67): the opencode profile its recording carried
+    (``perfiles_q4.perfil_grabado``); without one, the declared coder/primary split
+    (``perfiles_q4.perfil_repartido``). ``ficha``: the sampling before 67."""
+    import perfiles_q4
+
+    if getattr(a, "muestreo_captura", "opencode") == "ficha":
+        return "ficha", "--muestreo-captura ficha"
+    p = perfiles_q4.perfil_grabado(item.muestreo)
+    if p is not None:
+        return p, "recorded"
+    return perfiles_q4.perfil_repartido(item.id), "split"
+
+
 def muestreo_de(item: D.Item, a) -> dict:
-    """La ficha de Qwen (T 1, top_p 0,95, top_k 20) con semilla por secuencia; los
-    pedidos de agente (opencode) con ``--temperatura-agente`` (0,35, la del dueno con
-    agentes)."""
+    """The sampling of one request, with a fixed seed per request. Default: the
+    opencode profile of ``perfil_de`` (``perfiles_q4.PERFILES_OPENCODE``, the table
+    the battery uses). ``--muestreo-captura ficha`` (before DECISIONES 67): Qwen's
+    card (T 1, top_p 0.95, top_k 20), opencode requests with
+    ``--temperatura-agente``."""
+    import perfiles_q4
     import pruebas_q4
 
-    m = {**pruebas_q4.FICHA, "seed": SEMILLA + item.semilla}
-    if item.grupo == "agente":
-        m["temperature"] = a.temperatura_agente
-    return m
+    perfil, _ = perfil_de(item, a)
+    if perfil == "ficha":
+        m = {**pruebas_q4.FICHA, "seed": SEMILLA + item.semilla}
+        if item.grupo == "agente":
+            m["temperature"] = a.temperatura_agente
+        return m
+    return {**perfiles_q4.PERFILES_OPENCODE[perfil]["muestreo"],
+            "seed": perfiles_q4.semilla_de(item.id, SEMILLA)}
 
 
 def tops_de(top: list[dict[int, float]], P: int, L: int, k: int) -> dict:
@@ -325,7 +354,10 @@ def capturar_uno(s, item: D.Item, crudo: pathlib.Path, a):
     r["en_top"], r["top1"] = alineacion(gen, tops, P)
     taps = juntar_crudo(crudo, seq, desde, ini)
     item.resp = gen
-    return D.armar_muestra(item, ini, taps, tops), r
+    m = D.armar_muestra(item, ini, taps, tops)
+    r["perfil"], r["perfil_de"] = perfil_de(item, a)
+    m["meta"]["perfil"] = r["perfil"]
+    return m, r
 
 
 def revisar_captura(log: pathlib.Path, panel) -> None:
@@ -361,6 +393,11 @@ def capturar(a, datos: pathlib.Path) -> None:
     panel = Panel("captura dflash2", registro)
     proc = None
     try:
+        from collections import Counter
+
+        perfiles = Counter("{} {}".format(*perfil_de(x, a)) for x in items)
+        panel.anotar(f"sampling     {a.muestreo_captura}: " + ", ".join(
+            f"{k} {v}" for k, v in sorted(perfiles.items())))
         llaves_q4.revisar_codigo(panel, a.exigir_limpio)
         llaves_q4.revisar_vllm(panel)
         espera = candado_gpu.espera_de_cola()
@@ -427,7 +464,8 @@ def capturar(a, datos: pathlib.Path) -> None:
             tg = f"{r['tg']:.0f} tok/s" if r["tg"] else "-"
             panel.anotar(f"muestra      {i}/{len(faltan)} {'ok ' if bien else 'MAL'} "
                          f"{item.id} ({item.grupo}"
-                         f"{', apartada' if item.apartado else ''}): prompt "
+                         f"{', apartada' if item.apartado else ''}; {r['perfil']} "
+                         f"{r['perfil_de']}): prompt "
                          f"{len(item.prompt):,}, generados {g:,} por decode ({tg}"
                          f"{', cortada' if r['cortado'] else ''}); muestreado en el "
                          f"top-16 {r['en_top']:.1%}, argmax {r['top1']:.1%}; "
@@ -483,8 +521,15 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--tope-gb", type=float, default=40.0)
     ap.add_argument("--max-tokens", type=int, default=12288)
     ap.add_argument("--tope-generar", type=float, default=900)
+    ap.add_argument("--muestreo-captura", choices=("opencode", "ficha"),
+                    default="opencode",
+                    help="opencode (default, DECISIONES 67): each request with its "
+                    "opencode profile (perfiles_q4; recorded, else the declared "
+                    "coder/primary split) and a fixed seed per request; ficha: the "
+                    "sampling before 67 (Qwen card, agent with --temperatura-agente)")
     ap.add_argument("--temperatura-agente", type=float, default=0.35,
-                    help="temperatura de los pedidos de opencode (el resto, la ficha)")
+                    help="with --muestreo-captura ficha: temperature of the opencode "
+                    "requests (the rest, the card)")
     ap.add_argument("--min-en-top", type=float, default=0.95,
                     help="tasa minima del token muestreado en el top-16 guardado")
     ap.add_argument("--url", default="http://localhost:8010")

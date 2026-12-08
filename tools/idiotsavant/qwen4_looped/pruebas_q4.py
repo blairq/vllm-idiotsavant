@@ -1079,23 +1079,13 @@ def velocidad_agente(s: Servidor, a, fila: dict, datos: pathlib.Path) -> None:
 
 
 # --muestreo opencode: el muestreo con que se sirve de verdad (por opencode), con
-# semilla fija. Perfiles genericos con los valores del uso real (08-12): "coder" y
-# "primary"; "coder_pp0" es coder sin la penalizacion de presencia (el borrador no la
-# ve: separa su efecto del de la temperatura). presence 1,5 es la de los perfiles con
-# pensamiento (opencode_q4.PRESENCIA_PENSANDO, DECISIONES 51). Esfuerzo: coder low;
+# semilla fija. La tabla de perfiles es una sola, en perfiles_q4.py (la usa tambien
+# la captura de DFlash2); "coder_pp0" es coder sin la penalizacion de presencia (el
+# borrador no la ve: separa su efecto del de la temperatura). Esfuerzo: coder low;
 # primary el que opencode_q4.MAPEO da para "medium" (high). Lo guardan
 # test_pruebas_q4.py::test_perfiles_opencode_son_los_de_opencode_q4.
-PERFILES_OPENCODE = {
-    "coder": {"esfuerzo": "low", "muestreo": {
-        "temperature": 0.70, "top_p": 0.95, "top_k": 20, "min_p": 0.06,
-        "presence_penalty": 1.5, "repetition_penalty": 1.0}},
-    "coder_pp0": {"esfuerzo": "low", "muestreo": {
-        "temperature": 0.70, "top_p": 0.95, "top_k": 20, "min_p": 0.06,
-        "presence_penalty": 0.0, "repetition_penalty": 1.0}},
-    "primary": {"esfuerzo": "high", "muestreo": {
-        "temperature": 0.35, "top_p": 0.95, "top_k": 20, "min_p": 0.08,
-        "presence_penalty": 1.5, "repetition_penalty": 1.05}},
-}
+from perfiles_q4 import PERFILES_OPENCODE  # noqa: E402
+
 SEMILLA_OPENCODE = 20261208
 REPITE_OPENCODE = ("coder", "codigo")
 SEGUNDOS_OPENCODE = 900.0

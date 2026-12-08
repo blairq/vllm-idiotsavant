@@ -232,14 +232,33 @@ def perdida(logits, ids, p, valido, pesos, tv: float, auf: bool):
 
 # Aceptacion esperada con muestreo (rejection sampling con un borrador de camino
 # fijo: la del token i es la probabilidad del target PROCESADO en ese token):
-# (temperatura, top_p). top_k 20 de la ficha no corta: hay 16 guardados.
-MUESTREOS = {"crudo": (1.0, 1.0), "ficha": (1.0, 0.95), "agente": (0.35, 0.95)}
+# (temperatura, top_p, min_p). top_k 20 no corta: hay 16 guardados. coder y primary
+# (DECISIONES 67): the real opencode profiles from perfiles_q4 (the table the
+# battery and the capture use); their presence/repetition penalties are NOT applied
+# here (they need the counts of the sequence so far: see the proposal in TODO.md).
+def _muestreos() -> dict[str, tuple[float, float, float]]:
+    import perfiles_q4
+
+    out = {"crudo": (1.0, 1.0, 0.0), "ficha": (1.0, 0.95, 0.0),
+           "agente": (0.35, 0.95, 0.0)}
+    for n in perfiles_q4.PERFILES_CAPTURA:
+        m = perfiles_q4.PERFILES_OPENCODE[n]["muestreo"]
+        out[n] = (m["temperature"], m["top_p"], m["min_p"])
+    return out
 
 
-def procesar(lp: torch.Tensor, temperatura: float, top_p: float) -> torch.Tensor:
-    """top-16 crudo [.., k] ordenado -> probabilidades con temperatura y top_p sobre
-    esos k (aproximacion: la masa fuera del top-16 no entra)."""
+MUESTREOS = _muestreos()
+
+
+def procesar(lp: torch.Tensor, temperatura: float, top_p: float,
+             min_p: float = 0.0) -> torch.Tensor:
+    """top-16 crudo [.., k] ordenado -> probabilidades con temperatura, min_p y top_p
+    sobre esos k, en el orden de vLLM (aproximacion: la masa fuera del top-16 no
+    entra)."""
     q = torch.softmax(lp / temperatura, -1)
+    if min_p > 0.0:
+        q = q * (q >= min_p * q.max(-1, keepdim=True).values)
+        q = q / q.sum(-1, keepdim=True)
     if top_p < 1.0:
         antes = torch.cumsum(q, -1) - q
         q = q * (antes < top_p)
@@ -315,8 +334,8 @@ def evaluar_muestra(m, cabeza, mu: Muestra, K: int, W: int, lote: int,
         c.anclas += int(a.numel())
         c.cad_sel += sel.sum(0).double().cpu()
         c.cad_un += un.sum(0).double().cpu()
-        for n, (t, top_p) in MUESTREOS.items():
-            p_cam = (en_camino * procesar(mu.top_lp[filas], t, top_p)).sum(-1)
+        for n, (t, top_p, min_p) in MUESTREOS.items():
+            p_cam = (en_camino * procesar(mu.top_lp[filas], t, top_p, min_p)).sum(-1)
             c.esp[n] += p_cam.cumprod(1).sum(0).double().cpu()
     return c
 
