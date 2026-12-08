@@ -2119,7 +2119,7 @@ def main() -> None:
             ap.error("--igual-que va sin --kl")
         referencia = fila_de_referencia(datos / "t" / "pruebas.tsv", a.igual_que)
     if a.fondo:
-        candado_gpu.antes_del_fondo()
+        candado_gpu.antes_del_fondo(cola=True)
     al_fondo(datos / "t" / f"avance_{para_archivo(nombre)}.log")
     panel = Panel(nombre, datos / "t" / f"avance_{para_archivo(nombre)}.log")
     # Sello de la corrida: el registro del servidor y los adjuntos lo llevan, para que
@@ -2127,9 +2127,11 @@ def main() -> None:
     a.sello, a.adjuntos = time.strftime("%Y%m%d-%H%M%S"), datos / "t" / "adj"
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     llaves_q4.revisar_vllm(panel)
-    candado_gpu.tomar_en_panel(panel, f"pruebas_q4 {nombre}")
+    espera = candado_gpu.espera_de_cola()
+    if candado_gpu.tomar_en_panel(panel, f"pruebas_q4 {nombre}", espera):
+        codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     if not a.ya_arriba:
-        candado_gpu.revisar_placas(panel)
+        candado_gpu.revisar_placas(panel, espera=min(espera, 120))
     if a.kl:
         kl_datos = preparar_kl(a, datos, panel)
     else:

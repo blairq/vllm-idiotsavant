@@ -39,6 +39,24 @@ Lo decidido (checkpoint, llaves de la candidata, formato de cada pieza) está en
   tiene otro (una corrida del modelo arrancando o midiendo, una prueba de kernel), espera
   a que se suelte (fila `espera`; tope `--espera`, 4 h). Sin `--cpu`: con el candado
   (lo de antes `kernel_q4.py`, que queda como alias).
+- Cola (08-12): `lanzar_q4.py` (placa) y `pruebas_q4.py` con `--fondo` ya no se rechazan
+  si la placa está tomada o si hay un trabajo pesado nuestro de CPU (un scope con tope)
+  andando: el lanzamiento dice `en cola: …`, el proceso de fondo espera con filas
+  `espera ··· la placa la tiene …` / `espera ··· trabajos pesados andando …` (este
+  segundo, ya con el candado tomado) y arranca solo al liberarse, con el tope de
+  `--espera` (4 h; `pruebas_q4.py`, 4 h fijas). Después de esperar repite la fila
+  `codigo` (el árbol pudo cambiar). Se rechaza de entrada solo lo que esperar no
+  arregla: árbol sucio con `--exigir-limpio`, la receta, la RAM. Las demás herramientas
+  del modelo (`perfil_q4.py`, `capas_q4.py`, `prefijo_turnos_q4.py`, …) siguen
+  rechazando como antes. Prueba: `test_candado_gpu.py` (tanda `pruebas`).
+- Proceso grande ajeno (RSS > 4 GiB que no es un scope nuestro, p. ej. un servidor de
+  juegos del dueño): no se espera ni se toca. Lo que no carga el modelo (pruebas de
+  kernel en la placa por `lanzar_q4.py`, herramientas de placa sin `modelo=True`)
+  arranca igual si quedan 8 GiB libres (`MINIMO_LIBRE`): fila `memoria ok N GiB libres
+  (minimo 8, sin cargar el modelo); aviso, procesos grandes: …`; con menos, MAL. Lo que
+  carga el modelo (`pruebas_q4.py`, `capas_q4.py`, `perfil_q4.py`,
+  `prefijo_turnos_q4.py`, `evaluar_taps`, `entrenar_dflash2`, todo lo que levanta vLLM)
+  sigue frenado por ese proceso, como antes (el pico es de ~50 GiB).
 - Tandas (`lanzar_q4.py lista`): `determinismo`, `decisiones`, `pruebas`, `llaves`,
   `huella27b`, `vllm_vs_hf`, `moe`, `a8`, `lanzador`, `opencode`, `dflash2_entrenar`.
 - Herramientas: solo las nombradas en `HERRAMIENTAS` (no un shell libre); con el candado
