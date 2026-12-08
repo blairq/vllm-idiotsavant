@@ -749,3 +749,49 @@ def test_options_are_registered_off_the_candidate():
         llaves_q4.CANDIDATA["llaves"])
     servir = (pathlib.Path(llaves_q4.__file__).parent / "servir_q4.sh").read_text()
     assert '\\"draft_sample_method\\":\\"$BORRADOR_MUESTREO\\"' in servir
+
+
+def test_sampled_draft_reference_option():
+    """--borrador-sorteado: the reference of --borrador-filtros. Off by default and
+    off the candidate, dflash only, asks servir_q4.sh for the probabilistic draft
+    and turns on neither VLLM_Q4_BORRADOR_PENAL nor VLLM_Q4_BORRADOR_FILTROS. Its
+    row reads the engine's non-default args and needs the own walk NOT installed."""
+    import argparse
+
+    import llave_rapidas_q4 as ll
+    import llaves_q4
+
+    sor = {x.sufijo: x for x in llaves_q4.LLAVES}["borrador_sorteado"]
+    assert sor.opcion == "--borrador-sorteado" and sor.modos == ("dflash",)
+    assert sor.variable == "BORRADOR_MUESTREO"
+    assert sor.entorno == (("BORRADOR_MUESTREO", "probabilistic"),)
+    assert sor.pide == () and "borrador_sorteado" not in llaves_q4.CANDIDATA["llaves"]
+    ap = argparse.ArgumentParser()
+    llaves_q4.agregar(ap)
+    assert not getattr(ap.parse_args([]), llaves_q4.destino(sor))
+    a = ap.parse_args(["--borrador-sorteado"])
+    a.modo = "dflash"
+    assert llaves_q4.esperadas(a) == {"BORRADOR_MUESTREO"}
+    assert llaves_q4.valores_propios(a, pathlib.Path("/d")) == {
+        "BORRADOR_MUESTREO": "probabilistic"}
+    with pytest.raises(SystemExit, match="borrador_penal"):
+        b = ap.parse_args(["--borrador-sorteado", "--borrador-penal"])
+        b.modo = "dflash"
+        llaves_q4.validar(b, False, pathlib.Path("/d"))
+
+    def args_line(extra):
+        return ("(APIServer pid=1) INFO 12-08 17:15:59 [api_utils.py:286] non-default "
+                "args: {'model_tag': '/m', 'speculative_config': {'method': 'dflash', "
+                "'model': '/b', 'num_speculative_tokens': 7, "
+                f"'rejection_sample_method': 'block'{extra}}}, 'port': 8010}}")
+
+    sampled = args_line(", 'draft_sample_method': 'probabilistic'")
+    ok, row = ll.revisar_borrador_sorteado_texto(sampled)
+    assert ok and row.startswith("llave borrador sorteado ok"), row
+    assert "no instalado" in row
+    assert not ll.revisar_borrador_sorteado_texto(args_line(""))[0]
+    assert not ll.revisar_borrador_sorteado_texto("")[0]
+    walk = ("(Worker_TP0 pid=1) INFO x.py:1] "
+            + bm.describe(SimpleNamespace(index=0), True, False, "probabilistic",
+                          False))
+    assert not ll.revisar_borrador_sorteado_texto(sampled + "\n" + walk)[0]

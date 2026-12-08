@@ -1107,35 +1107,55 @@ def casos_opencode(tk, a, datos: pathlib.Path, esfuerzo: str
     return casos, None
 
 
+def semillas_opencode(n: int) -> list[int]:
+    """Las ``n`` semillas fijas de ``--semillas``: la base y, desde ahi, de a 1000."""
+    return [SEMILLA_OPENCODE + 1000 * i for i in range(n)]
+
+
 def muestreo_opencode(s: Servidor, tk, a, fila: dict, datos: pathlib.Path) -> None:
     """Los perfiles de ``PERFILES_OPENCODE`` sobre el prompt de codigo y los de agente,
     con ``SEMILLA_OPENCODE``: una fila por caso (como las greedy), la repeticion de
     ``REPITE_OPENCODE`` y, por prompt, tok/paso y ms/paso de greedy contra cada perfil.
-    No toca las filas greedy (van antes, con sus hashes)."""
+    No toca las filas greedy (van antes, con sus hashes). ``--semillas N`` (N > 1):
+    cada perfil y caso con las N semillas de ``semillas_opencode``; las filas ``cmp``
+    dan la media y se suma una fila ``opencode agg`` por caso y perfil (media y
+    desvio de tok/paso entre semillas, tokens y pasos sumados, tok/paso agregado y
+    ms/paso medio). Con N = 1, lo de siempre."""
     p = s.panel
-    p.etapa("muestreo opencode", SEGUNDOS_OPENCODE)
-    limite = time.perf_counter() + SEGUNDOS_OPENCODE
+    semillas = semillas_opencode(getattr(a, "semillas", 1))
+    varias = len(semillas) > 1
+    p.etapa("muestreo opencode", SEGUNDOS_OPENCODE * len(semillas))
+    limite = time.perf_counter() + SEGUNDOS_OPENCODE * len(semillas)
     fila["muestreo"] = (f"opencode {'/'.join(PERFILES_OPENCODE)} "
-                        f"seed={SEMILLA_OPENCODE}")
+                        f"seed={SEMILLA_OPENCODE}"
+                        + (f" ({len(semillas)} semillas: "
+                           f"{','.join(map(str, semillas))})" if varias else ""))
     p.anotar(f"muestreo     {fila['muestreo']} (la bateria de arriba: greedy)")
     hechos: dict[tuple[str, str], dict] = {}
+    todos: dict[tuple[str, str], list[dict]] = {}
     for perfil, d in PERFILES_OPENCODE.items():
-        muestreo = {**d["muestreo"], "seed": SEMILLA_OPENCODE}
         casos, sin_agente = casos_opencode(tk, a, datos, d["esfuerzo"])
         if sin_agente and perfil == next(iter(PERFILES_OPENCODE)):
             p.anotar(f"opencode     agente salteado: {sin_agente}")
         for caso, ids, n in casos:
-            r = medido(s, f"opencode {perfil} {caso}", ids, n, limite, muestreo)
-            if r["pp"] is None:
-                p.anotar(f"opencode     MAL {perfil} {caso}: sin tiempo")
-                continue
-            ok = bool(r["acep"]) and r["generados"] > 1 and r["tg"] is not None
-            r["hash"] = huella(r["ids"])
-            hechos[(perfil, caso)] = r
-            p.anotar(f"opencode     {'ok ' if ok else 'MAL'} {perfil:9s} {caso:8s} "
-                     f"prompt {r['prompt']}  gen {r['generados']}"
-                     f"{' (cortado)' if r['cortado'] else ''}  tg {r['tg'] or 0:6.1f}"
-                     f" tok/s  {texto_paso(r)}  hash {r['hash']}")
+            for semilla in semillas:
+                muestreo = {**d["muestreo"], "seed": semilla}
+                nombre = f"opencode {perfil} {caso}" + (f" seed {semilla}" if varias
+                                                         else "")
+                r = medido(s, nombre, ids, n, limite, muestreo)
+                if r["pp"] is None:
+                    p.anotar(f"opencode     MAL {perfil} {caso}: sin tiempo")
+                    continue
+                ok = bool(r["acep"]) and r["generados"] > 1 and r["tg"] is not None
+                r["hash"] = huella(r["ids"])
+                if semilla == SEMILLA_OPENCODE:
+                    hechos[(perfil, caso)] = r
+                todos.setdefault((perfil, caso), []).append(r)
+                p.anotar(f"opencode     {'ok ' if ok else 'MAL'} {perfil:9s} "
+                         f"{caso:8s} prompt {r['prompt']}  gen {r['generados']}"
+                         f"{' (cortado)' if r['cortado'] else ''}  tg "
+                         f"{r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  hash "
+                         f"{r['hash']}" + (f"  seed {semilla}" if varias else ""))
     perfil, caso = REPITE_OPENCODE
     if (perfil, caso) in hechos:
         d = PERFILES_OPENCODE[perfil]
@@ -1153,13 +1173,51 @@ def muestreo_opencode(s: Servidor, tk, a, fila: dict, datos: pathlib.Path) -> No
             f"_ms_paso_agente_{k}")
         tpp, ms = [_num(g_tpp)], [_num(g_ms)]
         for perfil in PERFILES_OPENCODE:
+            if varias:
+                ag = agregado(todos.get((perfil, caso), []))
+                tpp.append(_num(ag and ag["media"]))
+                ms.append(_num(ag and ag["ms_medio"]))
+                continue
             r = hechos.get((perfil, caso))
             tpp.append(_num(r and r["tpp"]))
             ms.append(_num(r and r["ms_paso"]))
         nombres = " | ".join(("greedy", *PERFILES_OPENCODE))
-        p.anotar(f"opencode cmp {caso:8s} tok/paso {nombres}: {' | '.join(tpp)}")
-        p.anotar(f"opencode cmp {caso:8s} ms/paso  {nombres}: {' | '.join(ms)}")
+        media = " (media de las semillas)" if varias else ""
+        p.anotar(f"opencode cmp {caso:8s} tok/paso {nombres}: {' | '.join(tpp)}"
+                 + media)
+        p.anotar(f"opencode cmp {caso:8s} ms/paso  {nombres}: {' | '.join(ms)}"
+                 + media)
+        if not varias:
+            continue
+        for perfil in PERFILES_OPENCODE:
+            ag = agregado(todos.get((perfil, caso), []))
+            if ag is None:
+                continue
+            p.anotar(f"opencode agg {caso:8s} {perfil:9s} {ag['n']} semillas: "
+                     f"tok/paso media {ag['media']:.2f} desvio {ag['desvio']:.2f}; "
+                     f"tokens {ag['tokens']}, pasos {ag['pasos']:.0f}, tok/paso "
+                     f"agregado {ag['agregado']:.2f}; ms/paso medio "
+                     f"{_num(ag['ms_medio'])}")
     p.prueba = "terminada"
+
+
+def agregado(rs: list[dict]) -> dict | None:
+    """Las corridas de un perfil y caso con varias semillas: media y desvio (muestral)
+    de tok/paso, tokens generados y pasos sumados (pasos = generados / tok/paso de
+    cada pedido), tok/paso agregado (tokens / pasos) y ms/paso medio."""
+    if not rs:
+        return None
+    import statistics
+
+    tpps = [r["tpp"] for r in rs]
+    tokens = sum(r["generados"] for r in rs)
+    pasos = sum(r["generados"] / r["tpp"] for r in rs)
+    ms = [r["ms_paso"] for r in rs if r["ms_paso"]]
+    return {"n": len(rs), "media": statistics.fmean(tpps),
+            "desvio": statistics.stdev(tpps) if len(tpps) > 1 else 0.0,
+            "tokens": tokens, "pasos": pasos,
+            "agregado": tokens / pasos if pasos else 0.0,
+            "ms_medio": statistics.fmean(ms) if ms else None}
 
 
 def _num(x) -> str:
@@ -2161,6 +2219,11 @@ def parser() -> argparse.ArgumentParser:
                     "(T=1.0, top_p 0.95, top_k 20, semilla fija); opencode: el "
                     "prompt de codigo y los de agente con los perfiles de "
                     "PERFILES_OPENCODE (semilla fija); solo dflash")
+    ap.add_argument("--semillas", type=int, default=1, metavar="N",
+                    help="con --muestreo opencode: cada perfil y caso con N "
+                    "semillas fijas (la base y de a 1000); las filas cmp dan la "
+                    "media y se suma 'opencode agg' por caso y perfil. 1: lo de "
+                    "siempre")
     ap.add_argument("--plan-agente",
                     help="plan de captura con los pedidos de agente apartados (fila "
                     "'velocidad agente', solo dflash; por defecto "
@@ -2178,6 +2241,8 @@ def revisar_args(ap: argparse.ArgumentParser, a: argparse.Namespace,
         ap.error("--es va con dflash (los otros modos ya van en castellano)")
     if a.muestreo != "greedy" and (a.modo != "dflash" or a.kl):
         ap.error(f"--muestreo {a.muestreo} va con dflash y sin --kl")
+    if a.semillas < 1 or (a.semillas > 1 and a.muestreo != "opencode"):
+        ap.error("--semillas N va con --muestreo opencode y N >= 1")
     llaves_q4.aplicar_candidata(a, datos)
     if a.kl and a.modo != "base":
         ap.error("--kl solo con base: prompt_logprobs sin especulacion")
@@ -2204,7 +2269,8 @@ def main() -> None:
     # de la tanda con el mismo modo no se pisan.
     config = llaves_q4.configuracion(a)
     nombre = (config + ("+kl" if a.kl else "") + ("+decode" if a.kl_decode else "")
-              + ("" if a.muestreo == "greedy" else f"+{a.muestreo}"))
+              + ("" if a.muestreo == "greedy" else f"+{a.muestreo}")
+              + (f"+{a.semillas}semillas" if a.semillas > 1 else ""))
     referencia = None
     if a.igual_que:
         if a.kl:

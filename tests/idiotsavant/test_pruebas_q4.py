@@ -1163,6 +1163,79 @@ def test_muestreo_opencode_filas_por_caso_repite_y_comparacion(tmp_path):
     assert f"seed={pq.SEMILLA_OPENCODE}" in fila["muestreo"]
 
 
+class PorSemilla(ServidorDeBateria):
+    """Servidor falso cuyo tok/paso depende de la semilla del pedido: 3 con la base,
+    2 con la base + 1000, 4 con la base + 2000 (1 + aceptados / borradores)."""
+    K = {0: 2, 1000: 1, 2000: 3}
+
+    def __init__(self):
+        super().__init__()
+        self.d = self.acep = 0.0
+        self.muestreos = []
+
+    def metricas(self):
+        return {D: [self.d], A: [self.acep], P: [self.acep]}
+
+    def generar(self, nombre, ids, max_tokens, limite, logprobs=None, muestreo=None):
+        self.muestreos.append(muestreo)
+        self.d += 10
+        self.acep += 10 * self.K[muestreo["seed"] - pq.SEMILLA_OPENCODE]
+        return super().generar(nombre, ids, max_tokens, limite, logprobs)
+
+
+def _opencode_con(tmp_path, **kw):
+    plan = tmp_path / "plan.jsonl"
+    plan.write_text("".join(
+        json.dumps({"id": f"oc-{k}", "grupo": "agente", "apartado": True,
+                    "prompt": list(range(k * 10))}) + "\n" for k in (1, 2, 3)))
+    falso = PorSemilla()
+    fila = {"tpp_codigo": 3.35, "ms_paso_codigo": 10.11}
+    a = SimpleNamespace(max_tokens=8, plan_agente=str(plan), **kw)
+    pq.muestreo_opencode(falso, TokenizerFalso(), a, fila, tmp_path)
+    return falso, fila
+
+
+def test_semillas_1_es_lo_de_siempre_y_3_agrega(tmp_path):
+    """--semillas 1 (por defecto) no cambia nada: mismos pedidos, misma semilla,
+    mismas filas que sin la opcion. --semillas 3: cada perfil y caso con las 3
+    semillas fijas; cmp con la media y 'opencode agg' con media, desvio, tokens,
+    pasos, tok/paso agregado (tokens / pasos) y ms/paso medio."""
+    sin, fila_sin = _opencode_con(tmp_path)
+    uno, fila_uno = _opencode_con(tmp_path, semillas=1)
+    assert sin.pedidos == uno.pedidos and sin.muestreos == uno.muestreos
+    assert sin.panel.filas == uno.panel.filas and fila_sin == fila_uno
+    assert {m["seed"] for m in uno.muestreos} == {pq.SEMILLA_OPENCODE}
+    assert not any(f.startswith("opencode agg") for f in uno.panel.filas)
+
+    tres, fila = _opencode_con(tmp_path, semillas=3)
+    semillas = pq.semillas_opencode(3)
+    assert semillas == [pq.SEMILLA_OPENCODE + 1000 * i for i in range(3)]
+    por_caso = 4 * len(pq.PERFILES_OPENCODE) * 3
+    assert [m["seed"] for m in tres.muestreos[:por_caso]] == semillas * (por_caso // 3)
+    assert tres.muestreos[-1]["seed"] == pq.SEMILLA_OPENCODE     # repite: la base
+    filas = tres.panel.filas
+    assert len([f for f in filas if f.startswith("opencode     ok")]) == por_caso
+    assert any(f.startswith("opencode repite ok  coder codigo") for f in filas)
+    assert ("opencode cmp codigo   tok/paso greedy | coder | coder_pp0 | primary: "
+            "3.35 | 3.00 | 3.00 | 3.00 (media de las semillas)") in filas
+    # tok/paso 3, 2, 4 con 8 tokens cada uno: pasos 8/3 + 4 + 2 = 8.67, agregado
+    # 24 / 8.67 = 2.77; ms/paso 1000 * tpp / 150 = 20, 13.33, 26.67 -> 20.00
+    assert ("opencode agg codigo   coder     3 semillas: tok/paso media 3.00 desvio "
+            "1.00; tokens 24, pasos 9, tok/paso agregado 2.77; ms/paso medio "
+            "20.00") in filas
+    assert len([f for f in filas if f.startswith("opencode agg")]) == 4 * 3
+    assert "3 semillas" in fila["muestreo"]
+
+
+def test_semillas_solo_con_muestreo_opencode():
+    for args in (["dflash", "--semillas", "3"],
+                 ["dflash", "--muestreo", "ficha", "--semillas", "2"],
+                 ["dflash", "--muestreo", "opencode", "--semillas", "0"]):
+        ap = pq.parser()
+        with pytest.raises(SystemExit):
+            pq.revisar_args(ap, ap.parse_args(args), pathlib.Path("/d"))
+
+
 # ───────────── registro_servidor: prefijos de rango cruzados ─────────────
 def test_registro_servidor_atribuye_los_prefijos_cruzados():
     """Renglones reales de C2 (07-12): el texto va con el primer prefijo y el renglon

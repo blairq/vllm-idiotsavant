@@ -255,6 +255,13 @@ LLAVES = (
           "vllm/idiotsavant/borrador_muestreo_q4.py)",
           "llave_rapidas_q4.revisar_borrador_filtros", ("log", "panel"),
           entorno=(("BORRADOR_MUESTREO", "probabilistic"),), modos=("dflash",)),
+    Llave("--borrador-sorteado", "BORRADOR_MUESTREO", "borrador_sorteado",
+          "servir con el borrador DFlash2 sorteando sus propuestas "
+          "(BORRADOR_MUESTREO=probabilistic en servir_q4.sh: draft_sample_method), "
+          "sin el recorrido propio: la referencia de --borrador-filtros",
+          "llave_rapidas_q4.revisar_borrador_sorteado", ("log", "panel"),
+          entorno=(("BORRADOR_MUESTREO", "probabilistic"),), modos=("dflash",),
+          excluye=("borrador_penal", "borrador_filtros")),
     Llave("--lm-head-sk56b", "VLLM_Q4_LM_HEAD_SK56B", "lm_head_sk56b",
           "servir con VLLM_Q4_LM_HEAD_SK56B=1 (lm_head int8 de 1 a 16 filas por "
           "SK-56b, mismos bits que SK-56; prende --lm-head-int8)",
