@@ -40,11 +40,13 @@ RAIZ_FORK = pathlib.Path(__file__).resolve().parents[3]
 # docs/idiotsavant/qwen4_looped/DECISIONES.md (tests/idiotsavant/test_decisiones_q4.py
 # falla si difieren): una decision nueva se cambia aca y alla en el mismo commit.
 CANDIDATA = {
-    "llaves": ("a8", "kv_int8", "hc_int8", "gemm_juntas", "ar_moe_i8", "ple_sk",
-               "lm_head_bf16"),
-    "modelo": "q4-w4r368",
-    "huella": "8d9504a6135e",
-    "lm_head": "bf16",
+    "llaves": ("a8", "kv_int8", "hc_int8", "hc_a8", "gemm_juntas", "ar_moe_i8",
+               "ple_conv_sk", "qsa_prefill_sk", "ple_sk", "ple_int4", "lm_head_int8",
+               "gdn_sin_ceros", "gdn_sk71", "ar_att", "qsa_sig", "suma_slots",
+               "router_m"),
+    "modelo": "q4-w4r368-ple4",
+    "huella": "789d3ac0b932",
+    "lm_head": "int8rg",
     "hc": "w8a8h16",
     "kv": "int8",
     "ple": "int4g32m",

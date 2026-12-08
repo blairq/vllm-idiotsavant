@@ -55,7 +55,7 @@ def test_candidata_prende_sus_llaves_y_su_checkpoint(tmp_path):
     assert llaves_q4.prendidas(sin) == [] and sin.modelo is None
     a = _args("--candidata")
     llaves_q4.aplicar_candidata(a, tmp_path)
-    assert a.modelo == str(tmp_path / "q4-w4r368")
+    assert a.modelo == str(tmp_path / "q4-w4r368-ple4")
     pedidas = {ll.sufijo for ll in llaves_q4.prendidas(a)}
     # --hc-int8 pide --hc-sk y --a8 el router
     assert pedidas == set(llaves_q4.CANDIDATA["llaves"]) | {"hc_sk", "router_sk"}
@@ -66,9 +66,14 @@ def test_candidata_prende_sus_llaves_y_su_checkpoint(tmp_path):
         llaves_q4.aplicar_candidata(_args("--candidata", "--modelo", "/otro"), tmp_path)
 
 
-def _registro(lm="clase ParallelLMHeadQ4Bf16, metodo UnquantizedEmbeddingMethod, peso "
-              "[124160, 2048] torch.bfloat16, PN139 no, entrada en el dtype del modelo",
-              modelo="/d/q4-w4r368", hc="SK-55"):
+LM_BF16 = ("clase ParallelLMHeadQ4Bf16, metodo UnquantizedEmbeddingMethod, peso "
+           "[124160, 2048] torch.bfloat16, PN139 no, entrada en el dtype del modelo")
+
+
+def _registro(lm="clase ParallelLMHeadQ4Int8, metodo MetodoLmHeadInt8, peso int8rg "
+              "[124160, 2048] torch.int8 + escala torch.float32 por fila, PN139 no, "
+              "entrada int8 rotada por token (SK-42bf + SK-56)",
+              modelo="/d/q4-w4r368-ple4", hc="SK-81 (entrada int8, w8a8h16)"):
     """Las lineas que mira la receta, como salen en servidor_*.log (07-12)."""
     filas = [f"(APIServer pid=1) INFO 12-07 [api_utils.py:286] non-default args: "
              f"{{'model_tag': '{modelo}', 'port': 8010}}"]
@@ -88,7 +93,7 @@ def _registro(lm="clase ParallelLMHeadQ4Bf16, metodo UnquantizedEmbeddingMethod,
     return "\n".join(filas) + "\n"
 
 
-def _receta(texto, entorno=None, huella=None, ple="fp8"):
+def _receta(texto, entorno=None, huella=None, ple="int4g32m"):
     c = llaves_q4.CANDIDATA
     esperadas = llaves_q4.esperadas(_args(*(f"--{s.replace('_', '-')}"
                                             for s in c["llaves"])))
@@ -98,15 +103,18 @@ def _receta(texto, entorno=None, huella=None, ple="fp8"):
 
 
 def test_receta_de_la_candidata_de_hoy():
+    """La corrida final del 07-12 (790bbf2c2b): todo ok, sin AVISO."""
     filas = _receta(_registro())
-    assert [m for m, _ in filas] == ["ok ", "AVISO", "ok ", "ok ", "AVISO", "ok "]
-    assert "w8fh, decidida w8a8h16" in filas[1][1]
-    assert not any(re.search(r"\b(MAL|fallo|Error)\b", f) for _, f in filas)
-
-
-def test_receta_con_hc_a8_e_int8_no_avisa():
-    filas = _receta(_registro(hc="SK-81 (entrada int8, w8a8h16)"), ple="int4g32m")
     assert [m for m, _ in filas] == ["ok "] * 6
+    assert "lm_head int8rg, decidido int8rg" in filas[0][1]
+    assert not receta_q4.PENDIENTES
+
+
+def test_receta_lo_servido_antes_es_mal():
+    """lm_head bf16, HC w8fh (SK-55) y tabla fp8 ya no son AVISO: son MAL."""
+    assert _receta(_registro(lm=LM_BF16))[0][0] == "MAL"
+    assert _receta(_registro(hc="SK-55"))[1][0] == "MAL"
+    assert _receta(_registro(), ple="fp8")[4][0] == "MAL"
 
 
 @pytest.mark.parametrize("cambio, fila", [
@@ -137,12 +145,7 @@ def test_receta_corta_la_corrida_si_algo_es_mal(tmp_path):
         receta_q4.revisar(log, p, tmp_path, {}, llaves_q4.CANDIDATA, {"VLLM_Q4_A8"})
     assert len(p.resultados) == 6
     assert all(f.startswith("receta ") for f in p.resultados)
-    # los AVISO (HC w8fh, tabla fp8: el checkpoint de tmp_path no tiene tabla, solo HC)
-    # se repiten al cerrar
-    assert p.avisos and all("AVISO" in a for a in p.avisos)
-    p.cerrar()
-    texto = (tmp_path / "avance.log").read_text()
-    assert any("al cierre" in x and "AVISO HC w8fh" in x for x in texto.splitlines())
+    assert not p.avisos
 
 
 def test_pendientes_de_la_receta_con_fecha_y_quien_los_cierra():

@@ -6,8 +6,9 @@ docs/idiotsavant/qwen4_looped/DECISIONES.md: tests/idiotsavant/test_decisiones_q
 falla si se desincronizan). Con el servidor arriba se mira su registro, el checkpoint
 servido y el entorno con que se levanto:
 
-* lm_head: los dos rangos con la clase del Qwen4 (``ParallelLMHeadQ4Bf16``), peso bf16
-  y sin PN139 (``[Q4 lm_head]`` de vllm/idiotsavant/lm_head_q4.py). PN139 o int4: MAL.
+* lm_head: los dos rangos con la clase del Qwen4, ``ParallelLMHeadQ4Bf16`` (peso bf16)
+  o ``ParallelLMHeadQ4Int8`` (peso int8rg), y sin PN139 (``[Q4 lm_head]``). PN139 o
+  int4: MAL.
 * HC: la receta de la lectura de 1 fila (``[HC int8] rango R: ... 1 fila por X``):
   ``w8fh`` (pesos int8, entrada en fp16) salvo que diga SK-81 con ``w8a8h16``.
 * checkpoint: el que nombra la linea de argumentos de vLLM y su huella (config.json y
@@ -39,16 +40,7 @@ TP = 2
 # arbol o, si empieza con datos/, de la carpeta de datos (candado_gpu.datos()). Cuando
 # existe, test_decisiones_q4.py falla hasta que se saque de aca: desde ahi
 # lo servido viejo es MAL (y se actualiza DECISIONES.md en el mismo commit).
-PENDIENTES = {
-    # SK-81 ya esta en el arbol (unida 07-12, apagada): lo cierra --hc-a8 en la
-    # candidata, que no cambia en la union (test_decisiones_q4 lo vigila).
-    "hc": {"w8fh": ("2026-12-07", "--hc-a8 (SK-81, unida 07-12) en llaves_q4.CANDIDATA, "
-                    "despues de su medida", "")},
-    # La tabla ya esta convertida (datos/q4-w4r368-ple4, 07-12) y SK-90 unido: lo
-    # cierra --ple-int4 en la candidata, que no cambia en la union.
-    "ple": {"fp8": ("2026-12-07", "--ple-int4 (SK-90 sobre datos/q4-w4r368-ple4) en "
-                    "llaves_q4.CANDIDATA, despues de su medida", "")},
-}
+PENDIENTES: dict[str, dict[str, tuple[str, str, str]]] = {}
 
 
 def _pendiente(pieza: str, servido: str) -> str:
@@ -105,11 +97,16 @@ def revisar_texto(texto: str, entorno: dict, candidata: dict, esperadas: set[str
     filas = []
     # lm_head
     por_rango = dict(re.findall(r"Worker_TP(\d+).*?\[Q4 lm_head\] (.*)", texto))
-    bien = (set(por_rango) == {str(r) for r in range(TP)} and all(
+    rangos = set(por_rango) == {str(r) for r in range(TP)}
+    bf16 = rangos and all(
         "clase ParallelLMHeadQ4Bf16" in d and "torch.bfloat16" in d and "PN139 no" in d
-        for d in por_rango.values()))
+        for d in por_rango.values())
+    int8rg = rangos and all(
+        "clase ParallelLMHeadQ4Int8" in d and "peso int8rg" in d and "PN139 no" in d
+        for d in por_rango.values())
     int4 = any("PN139 si" in d or "int4" in d.lower() for d in por_rango.values())
-    servido = "bf16" if bien else ("int4 (PN139)" if int4 else "?")
+    servido = ("bf16" if bf16 else "int8rg" if int8rg
+               else ("int4 (PN139)" if int4 else "?"))
     filas.append((_marca("lm_head", servido, candidata["lm_head"]),
                   f"lm_head {servido}, decidido {candidata['lm_head']} "
                   f"({len(por_rango)} rangos)"))
