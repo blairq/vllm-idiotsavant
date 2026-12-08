@@ -15,7 +15,9 @@
 // (|acc| <= 127^2 K < 2^31, sin desborde en ningun parcial) da el MISMO acc. El epilogo es el de SK-56
 // letra por letra (cvt.rn s32 -> f32, dos mul.rn, cvt.rn.bf16x2), asi que y sale bit a bit igual.
 //
-// Por que deberia ir mas rapido (sin medir): SK-56 m1 da a cada warp 32 filas de vocabulario con la K
+// Medido (test_sk56b, 08-12, forma real N = 124.160, con derrame y __launch_bounds__(256, 3)): 1 fila 332
+// contra 474 us de SK-56 (766 contra 536 GB/s), 16 filas 339 contra 476. Con (256, 2), sin derrame.
+// Por que va mas rapido: SK-56 m1 da a cada warp 32 filas de vocabulario con la K
 // entera (32 vueltas de 64 bytes, 2 desenrolladas) y la grilla de 970 bloques de 4 warps no llena una
 // cantidad entera de olas. Aca un bloque de 8 warps toma 32 filas contiguas (64 KB seguidos de w), cada
 // warp 256 bytes de K por fila (4 vueltas, todas las cargas emitidas antes de los mma) y la grilla es de
@@ -50,7 +52,7 @@ __device__ __forceinline__ uint4 cargar16(const int8_t* p) {
     return __ldg(reinterpret_cast<const uint4*>(p));
 }
 
-extern "C" __global__ void __launch_bounds__(NW * 32, 3)
+extern "C" __global__ void __launch_bounds__(NW * 32, 2)
 sk56b_cabeza_i8(const int8_t* __restrict__ x, const float* __restrict__ sx,
                 const int8_t* __restrict__ w, const float* __restrict__ sw,
                 __nv_bfloat16* __restrict__ y, int T, int N, int K, int ldy) {

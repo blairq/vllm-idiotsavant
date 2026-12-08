@@ -26,6 +26,10 @@ HS = 2048
 SLOTS = 9
 BLOQUES = 8      # fijo: la epoca es por bloque y las dos entradas comparten el estado
 _FILAS = 64      # ar_q4._FILAS_I8: las ranuras alcanzan para 63 filas
+# La suma sola por SK-24ll hasta 4 filas: con 8 pierde contra SK-24bf (11,46 contra
+# 9,81 us en grafo, test_ar_ll_q4 del 08-12). La de slots gana hasta 8 (9,55 contra
+# 10,53) y va con 1 a 63.
+FILAS_SUMA = 4
 
 _estado: dict = {"listo": False, "visto": [], "kern": {}}
 
