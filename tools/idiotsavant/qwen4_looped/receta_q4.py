@@ -50,12 +50,14 @@ def _pendiente(pieza: str, servido: str) -> str:
     return f"pendiente desde {desde}, lo cierra {cierra}"
 
 
-def huella_checkpoint(d: pathlib.Path) -> str:
+def huella_checkpoint(d: pathlib.Path, fuera: tuple[str, ...] = ()) -> str:
     """sha256 (12) de config.json y de la cabecera de cada .safetensors (nombres,
     formas, tipos y desplazamientos de los tensores), en orden de nombre de archivo.
     No lee los pesos: cambia si se rehace el checkpoint con otra receta."""
     h = hashlib.sha256((d / "config.json").read_bytes())
     for f in sorted(d.glob("*.safetensors")):
+        if f.name in fuera:
+            continue
         with f.open("rb") as fh:
             n = struct.unpack("<Q", fh.read(8))[0]
             h.update(f.name.encode() + fh.read(n))

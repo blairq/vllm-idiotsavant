@@ -36,6 +36,8 @@ from llaves_q4 import CANDIDATA  # noqa: E402
 
 TAP = "attn_in_next"
 CABEZA = ("lm_head_int8rg.safetensors", "lm_head_int8rg.json", "hess_lm_head.pt.json")
+# La cabeza de 4 bits (PN139) no se publica: se sirve la int8 de cabeza/.
+FUERA = ("lm_head_int4.safetensors",)
 MANIFIESTO = "ple_int4g32m.json"
 
 
@@ -65,7 +67,8 @@ def sin_rutas(f: pathlib.Path, datos: pathlib.Path) -> bytes | None:
 def plan(datos: pathlib.Path, destino: pathlib.Path) -> list[tuple]:
     """(destino, fuente real a enlazar o None, contenido propio o None)."""
     modelo, cabeza, borrador = fuentes(datos)
-    pares = [(destino / f.name, f) for f in sorted(modelo.iterdir()) if f.is_file()]
+    pares = [(destino / f.name, f) for f in sorted(modelo.iterdir())
+             if f.is_file() and f.name not in FUERA]
     pares += [(destino / "cabeza" / n, cabeza / n) for n in CABEZA]
     filas = []
     for dst, f in pares:
@@ -147,13 +150,16 @@ def verificar(datos: pathlib.Path, destino: pathlib.Path) -> int:
         fila(a == b, f"sha256 {n} {a[:12]} {'=' if a == b else '!='} {b[:12]}")
     tensores = 0
     for f in sorted(modelo.glob("*.safetensors")):
+        if f.name in FUERA:
+            continue
         ca, cb = cabecera(destino / f.name), cabecera(f)
         tensores += len(cb) - ("__metadata__" in cb)
         if ca != cb:
             fila(False, f"cabecera {f.name}: tensores, formas o desplazamientos distintos")
     fila(True, f"cabeceras {tensores} tensores revisados")
     h = receta_q4.huella_checkpoint(destino)
-    fila(h == CANDIDATA["huella"], f"huella {h} (candidata {CANDIDATA['huella']})")
+    hc = receta_q4.huella_checkpoint(modelo, FUERA)
+    fila(h == hc, f"huella {h} (candidata sin {', '.join(FUERA)}: {hc})")
     tap = json.loads((destino / "dflash2" / "config.json").read_text())
     fila(tap.get("dflash_config", {}).get("tap_hc") == TAP, f"dflash2 tap_hc {TAP}")
     print(f"repo_hf {'ok ' if not malas else 'MAL'} {destino} ({malas} filas MAL)")
