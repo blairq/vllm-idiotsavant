@@ -271,6 +271,40 @@ def test_temperature_override_only_thinking_profiles(tmp_path):
                             "(dueño)") for f in filas), filas
 
 
+def test_presence_override_only_thinking_and_rederive_is_stable(tmp_path):
+    """--presencia pisa solo presence_penalty en los perfiles con pensamiento
+    (discusion 123 de Qwen4-35B-A3B: 1.5 + presupuesto). Volver a derivar desde
+    una derivada da la misma config (asi una corrida usa como --origen la
+    derivada de la de referencia y cambia solo la presencia)."""
+    oq.escribir_config(toy_file(tmp_path), tmp_path / "a.jsonc", 8010, "q4",
+                       "dueño")
+    a = json.loads(oq.sin_comentarios((tmp_path / "a.jsonc").read_text()))
+    oq.escribir_config(tmp_path / "a.jsonc", tmp_path / "c.jsonc", 8010, "q4",
+                       "dueño")
+    c = json.loads(oq.sin_comentarios((tmp_path / "c.jsonc").read_text()))
+    assert c == a
+    _, informe = oq.escribir_config(tmp_path / "a.jsonc", tmp_path / "b.jsonc",
+                                    8010, "q4", "dueño", presencia=1.5)
+    b = json.loads(oq.sin_comentarios((tmp_path / "b.jsonc").read_text()))
+    pensando = {"p_main", "p_plan", "p_low"}
+    for nombre in pensando:
+        assert b["provider"][nombre]["options"]["extraBody"][
+            "presence_penalty"] == 1.5, nombre
+        b["provider"][nombre]["options"]["extraBody"].pop("presence_penalty")
+        a["provider"][nombre]["options"]["extraBody"].pop("presence_penalty",
+                                                           None)
+    assert "presence_penalty" not in \
+        b["provider"]["p_nothink"]["options"]["extraBody"]
+    assert b == a
+    filas = oq.filas_muestreo(informe)
+    print("\n".join("fila " + f for f in filas))
+    assert any(f.startswith("muestreo     p_main pensando: temperature 0.35 "
+                            "(dueño); presence_penalty 1.5 (dueño 0.0)")
+               for f in filas), filas
+    assert any(f.startswith("muestreo     p_nothink sin pensar: temperature 0.35 "
+                            "(dueño); resto") for f in filas), filas
+
+
 def test_ficha_sampling(tmp_path):
     texto, _ = oq.escribir_config(toy_file(tmp_path), tmp_path / "f.jsonc", 8010,
                                   "q4", "ficha")

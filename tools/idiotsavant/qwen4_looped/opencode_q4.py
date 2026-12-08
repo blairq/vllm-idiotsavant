@@ -224,7 +224,7 @@ def secretos(dueno: dict) -> tuple[set[str], set[str]]:
             for v in x:
                 ver(v, clave)
         elif isinstance(x, str):
-            if SECRETO.search(clave) and len(x) >= 6:
+            if SECRETO.search(clave) and len(x) >= 6 and x != CLAVE_FICTICIA:
                 vals.add(x)
             if x.startswith(("sk-", "Bearer ")):
                 vals.add(x)
@@ -240,8 +240,8 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
             xdg_datos: str = f"{CAJA}/xdg/data",
             contexto: int = CONTEXTO, historial: bool = True,
             campo: str = CAMPO_PENSAMIENTO, paquete: str = PAQUETE,
-            temperatura: float | None = None, presupuesto: bool = True
-            ) -> tuple[dict, dict]:
+            temperatura: float | None = None, presupuesto: bool = True,
+            presencia: float | None = None) -> tuple[dict, dict]:
     """(config derivada, informe). El informe tiene ``mapeo`` (una entrada por
     proveedor), ``quitados``, ``agentes`` y ``historial``.
 
@@ -254,7 +254,10 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
     derivada). ``temperatura``: pisa solo ``temperature`` en los perfiles con
     pensamiento (el resto del muestreo queda; los sin pensamiento no se tocan).
     ``presupuesto``: el ``thinking_token_budget`` del dueno viaja en los perfiles con
-    pensamiento (``informe["mapeo"][i]["presupuesto"]``)."""
+    pensamiento (``informe["mapeo"][i]["presupuesto"]``). ``presencia``: pisa solo
+    ``presence_penalty`` en los perfiles con pensamiento, como ``temperatura``
+    (discusion 123 de Qwen4-35B-A3B: 1.5 + presupuesto contra el bucle de
+    narracion en sesiones de agente)."""
     url = f"http://127.0.0.1:{puerto}/v1"
     informe: dict = {"mapeo": [], "quitados": [], "agentes": {},
                      "historial": {"si": historial, "campo": campo,
@@ -309,11 +312,16 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
         pisada = temperatura is not None and pensar
         if pisada:
             extra["temperature"] = temperatura
+        pres_dueno = extra.get("presence_penalty")
+        pres_pisada = presencia is not None and pensar
+        if pres_pisada:
+            extra["presence_penalty"] = presencia
         enviado = {k: extra[k] for k in MUESTREO if k in extra}
         informe["mapeo"].append({
             "proveedor": nombre, "dueno": [pensar0, esfuerzo0],
             "enviado": [pensar, nivel], "motivo": motivo, "muestreo": enviado,
             "temperatura_dueno": temp_dueno, "temperatura_pisada": pisada,
+            "presencia_dueno": pres_dueno, "presencia_pisada": pres_pisada,
             "presupuesto": extra.get(PRESUPUESTO), "presupuesto_dueno": tope_dueno})
         maximo = int(extra.get("max_tokens") or 32768)
         proveedores[nombre] = {
@@ -408,9 +416,13 @@ def filas_muestreo(informe: dict) -> list[str]:
         t = mu.pop("temperature", None)
         nota = (f" (dueño {m.get('temperatura_dueno')})"
                 if m.get("temperatura_pisada") else " (dueño)")
+        pres = ""
+        if m.get("presencia_pisada"):
+            pres = (f"; presence_penalty {mu.pop('presence_penalty', None)} "
+                    f"(dueño {m.get('presencia_dueno')})")
         filas.append(f"muestreo     {m['proveedor']} "
                      f"{'pensando' if m['enviado'][0] else 'sin pensar'}: "
-                     f"temperature {t}{nota}; resto igual al dueño: {mu}")
+                     f"temperature {t}{nota}{pres}; resto igual al dueño: {mu}")
     return filas
 
 
@@ -454,7 +466,8 @@ def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
                     campo: str = CAMPO_PENSAMIENTO, paquete: str = PAQUETE,
                     temperatura: float | None = None, presupuesto: bool = True,
                     variante: str = "dueño",
-                    cambios: tuple | None = None) -> tuple[str, dict]:
+                    cambios: tuple | None = None,
+                    presencia: float | None = None) -> tuple[str, dict]:
     """Escribe la derivada en ``destino`` (modo 600). Con ``variante`` ``q4``, la
     reescribe con opencode_variante.py (``cambios``: los reemplazos, por defecto
     ``CAMBIOS``) y deja ``variante.diff`` al lado; si un texto a reemplazar no esta,
@@ -462,7 +475,8 @@ def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
     dueno = leer_jsonc(origen)
     config, informe = derivar(dueno, puerto, servido, muestreo, xdg_datos,
                               historial=historial, campo=campo, paquete=paquete,
-                              temperatura=temperatura, presupuesto=presupuesto)
+                              temperatura=temperatura, presupuesto=presupuesto,
+                              presencia=presencia)
     diff = None
     informe["variante"] = {"nombre": variante}
     if variante == "q4":
@@ -1010,6 +1024,7 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
              "reasoning_parser": a.reasoning_parser, "muestreo": a.muestreo,
              "historial": informe["historial"], "temperatura": a.temperatura,
              "variante": a.variante, "presupuesto": a.presupuesto,
+             "presencia": a.presencia, "origen": str(a.origen),
              "sesiones": vs}, indent=2, ensure_ascii=False))
         panel.anotar(f"resultados   {carpeta / 'sesiones'}; resumen "
                      f"{carpeta / 'resumen.json'}")
@@ -1030,7 +1045,7 @@ def opciones_historial(a) -> dict:
     return {"historial": a.pensamiento_historial == "si",
             "campo": a.campo_pensamiento, "paquete": a.paquete,
             "temperatura": a.temperatura, "presupuesto": a.presupuesto == "si",
-            "variante": a.variante}
+            "variante": a.variante, "presencia": a.presencia}
 
 
 def filas_config(informe: dict, carpeta: pathlib.Path) -> list[str]:
@@ -1109,6 +1124,9 @@ def main() -> None:
         p.add_argument("--temperatura", type=float,
                        help="pisa solo temperature en los perfiles con "
                        "pensamiento (lo demas del muestreo queda)")
+        p.add_argument("--presencia", type=float,
+                       help="pisa solo presence_penalty en los perfiles con "
+                       "pensamiento (lo demas del muestreo queda)")
         p.add_argument("--presupuesto", choices=("si", "no"), default="si",
                        help="el thinking_token_budget del dueño viaja en los "
                        "perfiles con pensamiento")
@@ -1153,6 +1171,8 @@ def main() -> None:
                           + ("" if a.muestreo == "dueño" else f"+{a.muestreo}")
                           + ("" if a.temperatura is None
                              else f"+t{a.temperatura}")
+                          + ("" if a.presencia is None
+                             else f"+pp{a.presencia}")
                           + ("" if a.variante == "dueño" else f"+v{a.variante}")
                           + ("" if a.presupuesto == "si" else "+sinpres"))
     registro = datos / "t" / "opencode" / nombre / f"avance_{nombre}.log"
