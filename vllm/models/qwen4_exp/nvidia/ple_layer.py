@@ -178,7 +178,17 @@ def _get_ple_embedding_quant_method(
                 f"VLLM_Q4_PLE_INT4={int(envs.VLLM_Q4_PLE_INT4)}; van juntos "
                 f"({ple_int4g32m.FORMATO} con 1, nada con 0)"
             )
-        return ple_int4g32m.Qwen4ExpPLEInt4g32mMethod(en_ram)
+        # [qwen4 PLE lugar] VLLM_Q4_PLE_VRAM / VLLM_Q4_PLE_DISCO (DECISIONES 59);
+        # apagadas, lo de antes.
+        from vllm.idiotsavant import ple_lugar_q4
+
+        return ple_int4g32m.Qwen4ExpPLEInt4g32mMethod(
+            en_ram,
+            ple_lugar_q4.lugar(en_ram, envs.VLLM_Q4_PLE_VRAM, envs.VLLM_Q4_PLE_DISCO),
+        )
+    if envs.VLLM_Q4_PLE_VRAM or envs.VLLM_Q4_PLE_DISCO:
+        raise ValueError("VLLM_Q4_PLE_VRAM y VLLM_Q4_PLE_DISCO son para la tabla "
+                         "int4g32m: van con VLLM_Q4_PLE_INT4=1")
     if ple_fp8:
         return Qwen4ExpPLEFp8EmbeddingMethod(en_ram)
     if not isinstance(quant_config, Fp8Config):

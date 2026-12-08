@@ -22,6 +22,8 @@ reemplaza.
 
 from __future__ import annotations
 
+import pathlib
+
 import torch
 from torch import nn
 
@@ -122,8 +124,13 @@ class Qwen4ExpPLEInt4g32mMethod(QuantizeMethodBase):
 
     int4g32m = True
 
-    def __init__(self, en_ram: bool = False) -> None:
-        self.en_ram = en_ram
+    def __init__(self, en_ram: bool = False, lugar: str | None = None) -> None:
+        # [qwen4] lugar: 'ram', 'placa' o 'disco' (ple_lugar_q4, DECISIONES 59); sin
+        # lugar, lo de antes (en_ram).
+        self.lugar = lugar or ("ram" if en_ram else "placa")
+        if self.lugar not in ("ram", "placa", "disco"):
+            raise ValueError(f"tabla PLE {FORMATO}: lugar {self.lugar!r}")
+        self.en_ram = self.lugar == "ram"
 
     def create_weights(
         self,
@@ -148,6 +155,9 @@ class Qwen4ExpPLEInt4g32mMethod(QuantizeMethodBase):
             cargar(param, loaded_weight, *args, **kwargs)
 
         forma = (filas, bytes_fila(d))
+        if self.lugar == "disco":
+            self._crear_en_disco(layer, d, forma, cargar)
+            return
         if self.en_ram:
             layer.ple_en_ram = torch.zeros(
                 forma, dtype=torch.uint8, device="cpu", pin_memory=True
@@ -170,11 +180,62 @@ class Qwen4ExpPLEInt4g32mMethod(QuantizeMethodBase):
             "RAM fijada" if self.en_ram else "placa",
         )
 
+    def _crear_en_disco(self, layer, d, forma, cargar) -> None:
+        """VLLM_Q4_PLE_DISCO: el parametro es un marcador [0, B] en la placa (SK-90 lee
+        ``layer.ple_disco``); cada trozo del checkpoint se valida y va al archivo
+        plano del rango (``ple_lugar_q4.TablaEnDisco``)."""
+        del cargar
+        from vllm.config import get_current_vllm_config
+        from vllm.idiotsavant import ple_lugar_q4
+
+        mc = get_current_vllm_config().model_config
+        modelo = mc.model if mc is not None else ""
+
+        def cargar_en_disco(param, loaded_weight, *args, checkpoint_start=None,
+                            **kwargs):
+            del param, args, kwargs
+            if checkpoint_start is None:
+                raise ValueError("VLLM_Q4_PLE_DISCO: la tabla PLE llega entera, no "
+                                 "por trozos del checkpoint")
+            motivo = validar(loaded_weight, d)
+            if motivo is not None:
+                raise ValueError(f"tabla PLE {FORMATO}: {motivo}")
+            if getattr(layer, "ple_disco_tabla", None) is None:
+                si = layer.shard_indices
+                layer.ple_disco_tabla = ple_lugar_q4.TablaEnDisco(
+                    pathlib.Path(modelo), si.org_vocab_start_index,
+                    si.org_vocab_end_index, forma[1])
+            layer.ple_disco_tabla.trozo(checkpoint_start, loaded_weight)
+
+        weight = ModelWeightParameter(
+            data=torch.empty((0, forma[1]), dtype=torch.uint8), input_dim=1,
+            output_dim=0, weight_loader=cargar_en_disco)
+        layer.register_parameter("weight", weight)
+        layer.ple_disco_tabla = None
+        layer.ple_disco = None
+        from vllm.logger import init_logger
+
+        init_logger(__name__).info(
+            "[PLE int4g32m] tabla de este rango: %d filas de %d B (disco)", *forma)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if self.lugar != "disco":
+            return
+        t = getattr(layer, "ple_disco_tabla", None)
+        if t is None:
+            raise ValueError("VLLM_Q4_PLE_DISCO: no llego ningun trozo de la tabla PLE")
+        t.terminar()
+        layer.ple_disco = t.mapear()
+
     def apply(self, layer, x, bias=None):
         raise NotImplementedError("PLE int4g32m weights only support embedding lookup")
 
     def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
         """Referencia en torch: el int8 de la busqueda por su escala, en fp32 (la
         capa PLE lo pasa al dtype del modelo)."""
-        q8, esc = int8_de(layer.weight[input_], layer.ple_dim)
+        tabla = getattr(layer, "ple_disco", None)
+        if tabla is None:
+            tabla = layer.weight
+        q8, esc = int8_de(tabla[input_.to(tabla.device)].to(input_.device),
+                          layer.ple_dim)
         return q8.float() * esc[..., None]

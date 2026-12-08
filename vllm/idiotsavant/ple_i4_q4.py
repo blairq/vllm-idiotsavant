@@ -63,6 +63,18 @@ def acepta(emb) -> str | None:
         return "la tabla tiene vocabulario agregado"
     if si.org_vocab_end_index >= 2**31:
         return f"el rango termina en {si.org_vocab_end_index} (>= 2^31)"
+    if getattr(e.quant_method, "lugar", "") == "disco":
+        # [qwen4 PLE disco] la tabla es el archivo mapeado (ple_lugar_q4): la placa
+        # la lee por HMM.
+        from vllm.idiotsavant import ple_lugar_q4
+
+        if not torch.cuda.is_available():
+            return "VLLM_Q4_PLE_DISCO sin placa"
+        dev = torch.cuda.current_device()
+        if not ple_lugar_q4.hmm(dev):
+            return (f"VLLM_Q4_PLE_DISCO: la placa {dev} no lee memoria paginable "
+                    "(sin HMM)")
+        return None
     if not w.is_cuda:
         return f"la tabla esta en {w.device}, SK-90 corre en la placa"
     return None
@@ -101,8 +113,11 @@ def sk90_capa(emb, input_ids, query_start_loc, ngram_context, buf) -> None:
     salida = buf[: T * NH * FILA_SALIDA].view(T, NH, FILA_SALIDA)
     esc = buf[T * NH * FILA_SALIDA:].view(torch.int16).view(T, NH)
     si = emb.ngram_embedding.shard_indices
+    tabla = getattr(emb.ngram_embedding, "ple_disco", None)
+    if tabla is None:
+        tabla = emb.ngram_embedding.weight
     sk90_cuda(input_ids, query_start_loc, ngram_context,
-              emb.ngram_embedding.weight, salida, esc, emb.sk90_consts,
+              tabla, salida, esc, emb.sk90_consts,
               si.org_vocab_start_index, si.org_vocab_end_index,
               formatos(["int4g32m"] * NH))
     if not getattr(emb, "sk90_buscada", False):
