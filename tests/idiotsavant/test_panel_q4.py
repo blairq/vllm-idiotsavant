@@ -157,3 +157,23 @@ def test_las_pruebas_no_publican_donde_mira_testspane(tmp_path):
 
     assert tmp_path / "estado_panel" == panel_q4.ESTADOS
     assert candado_gpu.datos() / "t" / "estado" != panel_q4.ESTADOS
+
+
+def test_fila_larga_no_se_corta_y_va_un_renglon_por_rango(estados, tmp_path):
+    """La fila llave GDN de C2 (07-12) llegaba cortada justo en el dato del rango 1."""
+    fila = ("llave GDN q8 ok VLLM_Q4_GDN_SK71_Q8=1: r0: 30 de 30 capas SK-71 con la "
+            "entrada int8 de out_proj; r1: 29 de 29 capas SK-71 con la entrada int8 de "
+            "out_proj (de 30, a la otra placa le toca 1 de mas)")
+    piezas = panel_q4.partir(fila)
+    assert len(piezas) == 2 and piezas[1].startswith("r1: 29 de 29")
+    assert all(len(x) <= panel_q4.ANCHO_FILA for x in piezas)
+    assert "; ".join(piezas) == fila
+    assert panel_q4.partir("corta") == ["corta"]
+    larga = "x" * 300
+    assert "".join(panel_q4.partir(larga)) == larga
+    p = panel_q4.Panel("prueba", tmp_path / "avance.log")
+    p.anotar(fila)
+    p.cerrar()
+    texto = (tmp_path / "avance.log").read_text()
+    assert "↳ r1: 29 de 29 capas SK-71" in texto
+    assert p.resultados == [fila]

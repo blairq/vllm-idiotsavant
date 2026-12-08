@@ -173,7 +173,7 @@ class Panel:
         tope = mmss(self.tope) if self.tope else "-"
         return (
             f"{mmss(ahora - self.t0):>6} | {self.fase[:24]:<24} | {en:>6} / {tope:>5} "
-            f"| {marca} {plano(detalle)[:140]}"
+            f"| {marca} {plano(detalle)[:ANCHO_FILA]}"
         )
 
     def dibujar(self, forzar: bool = False) -> None:
@@ -200,19 +200,23 @@ class Panel:
                 self._ultimo_estado = time.time()
 
     def anotar(self, mensaje: str) -> None:
-        """Un resultado: va al registro, a la linea de estado y al resumen final."""
+        """Un resultado: va al registro, a la linea de estado y al resumen final. Una
+        fila larga no se corta: sigue en renglones ``↳`` (uno por rango, ver
+        ``partir``), en el registro y en testspane."""
         with self._lock:
-            fila = self._fila("»", mensaje)
-            self._escribir(fila)
+            piezas = partir(mensaje)
+            for i, pieza in enumerate(piezas):
+                fila = self._fila("»" if i == 0 else "↳", pieza)
+                self._escribir(fila)
+                self._res.append({
+                    "t": round(time.time() - self.t0),
+                    "fase": self.fase,
+                    "texto": pieza if i == 0 else f"↳ {pieza}",
+                })
+                if not self.tty:
+                    print(fila, flush=True)
             self.ultimo = mensaje
             self.resultados.append(mensaje)
-            self._res.append({
-                "t": round(time.time() - self.t0),
-                "fase": self.fase,
-                "texto": plano(mensaje)[:300],
-            })
-            if not self.tty:
-                print(fila, flush=True)
         self.dibujar()
 
     def cerrar(self) -> None:
@@ -289,6 +293,37 @@ def principal(main) -> None:
 
 def plano(texto: str) -> str:
     return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", texto).split())
+
+
+ANCHO_FILA = 140
+_RANGO = re.compile(r"r\d+: ")
+
+
+def partir(texto: str, ancho: int = ANCHO_FILA) -> list[str]:
+    """``texto`` en piezas de a lo sumo ``ancho``: corta en ``; ``; si la fila no entra
+    entera, cada tramo que empieza con ``rN: `` (el dato de un rango) va en su propio
+    renglon; un tramo mas largo que ``ancho`` se parte donde caiga. Nada se pierde:
+    juntas, con ``; `` donde se corto en un tramo, dan el texto plano."""
+    texto = plano(texto)
+    if len(texto) <= ancho:
+        return [texto]
+    piezas: list[str] = []
+    actual = ""
+    for tramo in texto.split("; "):
+        nuevo = f"{actual}; {tramo}" if actual else tramo
+        if actual and (len(nuevo) > ancho or _RANGO.match(tramo)):
+            piezas.append(actual)
+            actual = tramo
+        else:
+            actual = nuevo
+    piezas.append(actual)
+    out: list[str] = []
+    for pieza in piezas:
+        while len(pieza) > ancho:
+            out.append(pieza[:ancho])
+            pieza = pieza[ancho:]
+        out.append(pieza)
+    return out
 
 
 def ultima_linea(log: pathlib.Path) -> str:
