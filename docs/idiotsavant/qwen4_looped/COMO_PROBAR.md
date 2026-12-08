@@ -165,7 +165,8 @@ de hoy en `datos/t/perfil/` (`perfil_base.json`, `categorias_base.json`, `trazas
 son el "antes": no se pisan; sus tablas con el análisis nuevo están en
 `datos/t/perfil/antes_base/`.
 
-Lados del paso en el perfil: `tronco` es el forward hasta el 40.º `moe_sum`; `fuera:` lo
+Lados del paso en el perfil: `tronco` es el forward hasta el 40.º fin de capa (`moe_sum`
+o, con `--suma-slots` y hasta 16 filas, `sk24bfs_ar_slots`); `fuera:` lo
 que sigue del objetivo (HC final, lm_head, muestreo y aceptación) hasta
 `_scatter_num_accepted_kernel`, el último kernel de `postprocess_sampled`; con mtpN y
 dflash, lo que viene después es `borrador:` (`speculator.propose`: forward, lm_head y

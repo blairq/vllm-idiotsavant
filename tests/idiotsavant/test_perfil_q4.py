@@ -217,6 +217,49 @@ def test_kernels_tsv(tmp_path):
     assert any("\tfuera\tLineales W4A8" in ln for ln in lineas)
 
 
+def _paso_slots(ts0, nombre, eid):
+    """Paso de la candidata con --suma-slots y hasta 16 filas: sin moe_sum, cada capa
+    cierra con sk24bfs_ar_slots; GDN por SK-71, QSA por SK-46; despues del forward la
+    HC final (SK-81), el lm_head (SK-56) y el fin del objetivo."""
+    ev = [{"cat": "gpu_user_annotation", "name": nombre, "ts": ts0, "dur": 600,
+           "args": {"External id": eid}, "tid": 1}]
+    t = ts0 + 1
+    for i in range(40):
+        ev.append(_k("sk81_norma", t, corr=eid))
+        ev.append(_k("sk46_qsa_partes" if i % 4 == 3 else "sk71_gdn_verif", t + 2,
+                     corr=eid))
+        ev.append(_k("sk24bf_ar", t + 3, corr=eid))
+        ev.append(_k("sk24bfs_ar_slots", t + 4, corr=eid))
+        t += 12
+    ev.append(_k("sk81_norma", t, corr=eid))
+    ev.append(_k("sk56_cabeza_i8_m1", ts0 + 650, 5.0))
+    ev.append(_k(an.FIN_DEL_OBJETIVO, ts0 + 660))
+    ev.append(_k("flash_fwd_splitkv_kernel", ts0 + 700))
+    return ev
+
+
+def test_capas_que_cierran_con_sk24bfs():
+    """La verificacion de 8 filas y el prefill corto de la candidata no tienen moe_sum:
+    el perfil del 08-12 daba «40 capas en 0/28». Con SK-24bfs como fin de capa salen
+    las 40, tipadas por SK-71/SK-46, y la HC final queda afuera del tronco."""
+    ev = (_paso_slots(1000, "execute_context_0(0)_generation_1(8)", 1)
+          + _paso_slots(3000, "execute_context_1(32)_generation_0(0)", 2))
+    pasos, _ = an.pasos_de_traza(_traza(ev), especulativo=True)
+    assert [p["fase"] for p in pasos] == ["verificacion", "prefill"]
+    assert all(p["corte"] == "moe_sum" and len(p["adentro"]) == 160 for p in pasos)
+    assert [e["name"] for e in pasos[0]["afuera"]] == [
+        "sk81_norma", "sk56_cabeza_i8_m1", an.FIN_DEL_OBJETIVO]
+    assert [e["name"] for e in pasos[0]["borrador"]] == ["flash_fwd_splitkv_kernel"]
+    assert pasos[0]["capas_borrador"] == 0
+    tipos = an.tipos_capas({"layer_types": (["linear_attention"] * 3
+                                            + ["full_attention"]) * 10})
+    for p in pasos:
+        r = an.resumir_fase([p], tipos)
+        assert r["pasos_con_40_capas"] == 1 and r["capas_con_tipo_distinto"] == 0
+    assert [an.tipo_por_kernels(s) for s in an.capas_del_forward(
+        pasos[0]["adentro"])[:4]] == ["GDN", "GDN", "GDN", "QSA"]
+
+
 def test_paso_con_menos_de_40_capas_corta_por_la_anotacion():
     ev = _paso(1000, "execute_context_0(0)_generation_1(1)", 1, n_capas=39)
     pasos, _ = an.pasos_de_traza(_traza(ev))

@@ -10,7 +10,10 @@ dentro de la anotacion son el forward del modelo (``execute_model``) y los que c
 despues son lo de afuera (lm_head, muestreo y, con especulacion, el borrador), que
 vLLM corre en ``sample_tokens``. Fase del paso: ``prefill`` si hay tokens de contexto,
 ``decode`` si hay un token por pedido, ``verificacion`` si hay mas (1 + borrador).
-Capas: dentro del forward, un corte despues de cada ``moe_sum`` (fin del MoE).
+Capas: dentro del forward, un corte despues del fin del MoE de cada capa: ``moe_sum``
+o, con ``--suma-slots`` y hasta 16 filas (decode, verificacion, prefill corto),
+``sk24bfs_ar_slots`` (SK-24bfs suma los slots y las placas en un lanzamiento y no hay
+``moe_sum``).
 """
 
 from __future__ import annotations
@@ -90,6 +93,12 @@ BORRADOR = "borrador: "
 # (speculator.propose: forward, lm_head y muestreo del borrador).
 FIN_DEL_OBJETIVO = "_scatter_num_accepted_kernel"
 _COMPILADAS = [(c, re.compile(p)) for c, p in CATEGORIAS]
+# Ultimo kernel del MoE de una capa (ver el docstring del modulo).
+FIN_DE_CAPA = re.compile(r"moe_sum|^sk24bfs")
+
+
+def fin_de_capa(nombre: str) -> bool:
+    return FIN_DE_CAPA.search(nombre) is not None
 
 
 def categoria(nombre: str) -> str:
@@ -148,9 +157,9 @@ def tipos_capas(config: dict | None) -> list[str]:
 
 def tipo_por_kernels(seg: list[dict]) -> str:
     nombres = " ".join(e["name"] for e in seg)
-    if re.search(r"_qsa_sparse|sk4[4-7]_qsa|qsa_decode", nombres):
+    if re.search(r"_qsa_sparse|sk4[4-7]_qsa|sk5[78]_qsa|qsa_decode", nombres):
         return "QSA"
-    if re.search(r"gated_delta|sk50", nombres):
+    if re.search(r"gated_delta|sk50|sk7[01]_gdn|(?:^| )_k_spec(?: |$)", nombres):
         return "GDN"
     return "?"
 
@@ -201,10 +210,11 @@ def pasos_de_traza(traza: dict, especulativo: bool = False
             (adentro if gpu[j]["ts"] < fin else afuera).append(gpu[j])
             j += 1
         todos = adentro + afuera
-        # Con 40 moe_sum o mas, el forward del modelo llega hasta el 40.o (en el
-        # prefill sin grafo la ultima capa cae despues de la anotacion); lo que
-        # sigue es lm_head, muestreo y borrador (sus moe_sum son capas del MTP).
-        cortes = [k for k, e in enumerate(todos) if "moe_sum" in e["name"]]
+        # Con 40 fines de capa o mas, el forward del modelo llega hasta el 40.o (en
+        # el prefill sin grafo la ultima capa cae despues de la anotacion); lo que
+        # sigue es HC final, lm_head, muestreo y borrador (sus moe_sum son capas del
+        # MTP).
+        cortes = [k for k, e in enumerate(todos) if fin_de_capa(e["name"])]
         corte = "anotacion"
         if len(cortes) >= CAPAS:
             k = cortes[CAPAS - 1] + 1
@@ -212,7 +222,7 @@ def pasos_de_traza(traza: dict, especulativo: bool = False
             corte = "moe_sum"
         fin_gpu = max((float(e["ts"]) + float(e["dur"]) for e in todos), default=ini)
         corr = [e.get("args", {}).get("correlation") for e in todos]
-        capas_borrador = sum(1 for e in afuera if "moe_sum" in e["name"])
+        capas_borrador = sum(1 for e in afuera if fin_de_capa(e["name"]))
         borrador: list[dict] = []
         if especulativo:
             afuera, borrador = partir_borrador(afuera)
@@ -238,12 +248,12 @@ def pasos_de_traza(traza: dict, especulativo: bool = False
 
 
 def capas_del_forward(adentro: list[dict]) -> list[list[dict]]:
-    """Corta el forward en capas despues de cada moe_sum; lo que sigue al ultimo
-    corte (norma final) se suma a la ultima capa."""
+    """Corta el forward en capas despues de cada fin de capa (``moe_sum`` o
+    SK-24bfs); lo que sigue al ultimo corte (norma final) se suma a la ultima capa."""
     capas, actual = [], []
     for e in adentro:
         actual.append(e)
-        if "moe_sum" in e["name"]:
+        if fin_de_capa(e["name"]):
             capas.append(actual)
             actual = []
     if actual and capas:
