@@ -165,6 +165,10 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "fabrica_imagen": Herramienta("fabrica_correr_q4.py", False,
                                   "fabrica: exporta la raiz de una imagen ya bajada "
                                   "(exportar-imagen; correr va con su --fondo)"),
+    "fabrica_rsr": Herramienta("fabrica_rsr_q4.py", False,
+                               "fabrica RSR: descubrir, exportar y estimar en CPU "
+                               "(planificar, revisar y reejecutar van con su "
+                               "--fondo)"),
 }
 
 

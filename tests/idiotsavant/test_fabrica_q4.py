@@ -24,6 +24,18 @@ What it guarantees
   record, windows that never split an assistant+tool block and train each turn once,
   selection of the passing attempts with fewest requests, byte-identical output, and
   records that ajuste_datos_q4.py (branch ``claude/qwen4-ajuste``) encodes.
+* Rewriting with a plan (fabrica_rsr_q4.py): the ``reintento`` harness continues
+  the same opencode session after a failed verdict and resolves in round two, or
+  stops at the round and time caps, and the model never receives hidden test names,
+  contents or judge output; its export drops the control message and zero-weights
+  the failed round. Plans that leak (hidden test content or names, unknown tools,
+  bad schema) are rejected by the deterministic checks, and the reviewer, that only
+  sees the statement and the plan, rejects leaks and any non-strict answer. The
+  guided rerun gets the plan, is judged, and its export never carries it (a
+  trajectory whose visible text cites the plan is dropped; reasoning citations are
+  counted). Stages resume after a cut without repeating requests, the harness
+  measurement counts normal / retry / both, and the estimate reads recorded
+  session times.
 
 Runs through the panel: ``lanzar_q4.py pruebas test_fabrica_q4.py --cpu --fondo``.
 """
@@ -44,6 +56,7 @@ sys.path.insert(0, str(AQUI))
 import fabrica_correr_q4 as FC  # noqa: E402
 import fabrica_exportar_q4 as FE  # noqa: E402
 import fabrica_juez_q4 as FJ  # noqa: E402
+import fabrica_rsr_q4 as FR  # noqa: E402
 import fabrica_tareas_q4 as FT  # noqa: E402
 import opencode_q4 as oq  # noqa: E402
 from opencode_red import leer_jsonl  # noqa: E402
@@ -434,18 +447,38 @@ class Falso:
                 body = json.loads(self.rfile.read(n) or b"{}")
                 falso.pedidos.append(body)
                 r = responder(body) or ("text", "Done.")
+                if r[0] == "error":
+                    b = b'{"error": "stub failure"}'
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+                if not body.get("stream"):
+                    self._enviar("application/json", json.dumps({
+                        "id": "x", "object": "chat.completion", "model": "q4",
+                        "choices": [{"index": 0, "finish_reason": "stop",
+                                     "message": {"role": "assistant",
+                                                 "content": r[1]}}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 9}}
+                    ).encode())
+                    return
                 base = {"id": "x", "created": 0, "model": "q4",
                         "object": "chat.completion.chunk"}
                 trozos = []
                 if r[0] == "call":
                     trozos.append({"role": "assistant",
-                                   "reasoning": "I will use a tool."})
+                                   "reasoning": r[3] if len(r) > 3
+                                   else "I will use a tool."})
                     trozos.append({"tool_calls": [{
                         "index": 0, "id": f"call_{len(falso.pedidos)}",
                         "type": "function",
                         "function": {"name": r[1], "arguments": r[2]}}]})
                     fin = "tool_calls"
                 else:
+                    if len(r) > 2:
+                        trozos.append({"role": "assistant", "reasoning": r[2]})
                     trozos.append({"role": "assistant", "content": r[1]})
                     fin = "stop"
                 sse = [{**base, "choices": [{"index": 0, "delta": d,
@@ -731,24 +764,36 @@ def test_rewritten_turn_and_broken_json_cut():
     assert _pesos(regs[0]) == [1] and FE.revisar_registro(regs[0]) == []
 
 
-def test_private_guide_is_removed_and_echo_masked():
+def test_private_guide_is_removed_and_citations_discard():
     guia = ("Step 1: open src/parser.py and find the tokenizer loop. Step 2: fix "
             "the off-by-one in the slice bound. Step 3: run the parser tests.")
     marcado = FE.marcar_guia(guia)
     c1 = _llamada(1, "read", {"path": "src/parser.py"})
-    filas = _cadena([(_resp(calls=[c1]), [("c1", "code")]),
-                     (_resp(content="Done: " + guia[:100]), [])],
-                    sistema="You are build.\n" + marcado,
-                    usuario=marcado + "\n\nFix the parser.")
-    regs, _ = FE.trayectorias(filas, {"tarea": "t", "intento": "r00"})
+
+    def filas(ultimo):
+        return _cadena([(_resp(calls=[c1]), [("c1", "code")]), (ultimo, [])],
+                       sistema="You are build.\n" + marcado,
+                       usuario=marcado + "\n\nFix the parser.")
+
+    base = {"tarea": "t", "intento": "r00"}
+    regs, cuentas = FE.trayectorias(
+        filas(_resp(reasoning="Plan says: " + guia[20:90], content="Fixed.")), base)
     r = regs[0]
     texto = json.dumps(r["messages"])
     assert "off-by-one" not in json.dumps(r["messages"][:2])
     assert FE.GUIA_ABRE not in texto
     assert r["messages"][1]["content"] == "Fix the parser."
     assert r["messages"][0]["content"].strip() == "You are build."
-    assert _pesos(r) == [1, 0] and r["meta"]["pesos_cero"] == {"guia": 1}
-    assert r["meta"]["guia_quitada"] == 2
+    assert _pesos(r) == [1, 1] and r["meta"]["guia_quitada"] == 2
+    assert r["meta"]["razonamiento_cita_guia"] == 1
+    assert cuentas["razonamiento_cita_guia"] == 1 and cuentas["cita_guia"] == 0
+    for ultimo in (_resp(content="Done: " + guia[:100]),
+                   _resp(calls=[_llamada(2, "edit", {"path": guia[10:70]})])):
+        regs, cuentas = FE.trayectorias(filas(ultimo), base)
+        assert regs == [] and cuentas["cita_guia"] == 1
+    corto = guia[:30]
+    regs, cuentas = FE.trayectorias(filas(_resp(content="Done: " + corto)), base)
+    assert len(regs) == 1 and cuentas["cita_guia"] == 0
     solo = FE.quitar_guia([{"role": "user", "content": marcado},
                            {"role": "user", "content": "keep"}])
     assert solo[0] == [{"role": "user", "content": "keep"}]
@@ -874,3 +919,380 @@ def test_output_is_accepted_by_ajuste_datos(tmp_path):
                                    if k])
             assert "frobnicate" not in entrenado
     print(f"fila fabrica ajuste ok {len(regs)} registros codificados por {ruta}")
+
+
+# ------------------------------------------------------------ RSR: retry harness
+
+def _escribe_segun_reintento(bueno: str | None, malo: str):
+    """Writes ``malo`` to toyshop/version.py; after the retry message, ``bueno``
+    (None: always ``malo``)."""
+    def responder(body):
+        msgs = body.get("messages") or []
+        herr = {(t.get("function") or {}).get("name") for t in body.get("tools")
+                or []}
+        if "write" not in herr or msgs[-1].get("role") != "user":
+            return None
+        reintento = FC.MENSAJE_REINTENTO in json.dumps(msgs[-1].get("content"))
+        contenido = bueno if reintento and bueno else malo
+        return "call", "write", json.dumps({"filePath": "toyshop/version.py",
+                                            "content": contenido})
+    return responder
+
+
+def _sin_ocultas(t: dict, pedidos: list[dict]) -> None:
+    """The model never received hidden test names, contents or judge output."""
+    texto = json.dumps(pedidos, ensure_ascii=False)
+    for n in FR.pruebas_ocultas(t):
+        assert n not in texto, n
+    for contenido in t["pruebas_juez"].values():
+        for linea in contenido.splitlines():
+            linea = linea.strip()
+            if len(linea) >= 20 and linea not in t["enunciado"]:
+                assert linea not in texto, linea
+    assert "short test summary" not in texto and "PASSED" not in texto
+
+
+@caja
+@con_opencode
+def test_retry_continues_the_same_session_and_resolves_in_round_two(tmp_path):
+    t = {x["id"]: x for x in FT.juguete()[0]}["create_file"]
+    corrida = tmp_path / "corrida"
+    FT.escribir([t], corrida / "tareas.json")
+    f = Falso(_escribe_segun_reintento('VERSION = "1.2.0"\n', 'VERSION = "0.0.1"\n'))
+    try:
+        p = FC.Parametros(arnes="reintento", tope_tiempo=120, tope_rondas=3)
+        info = FC.correr_intento(t, corrida / "intentos" / t["id"] / "r00",
+                                 _config(tmp_path), f.url, p, 0, "p_main/q4")
+    finally:
+        f.close()
+    print(FC.fila_intento(info))
+    d = corrida / "intentos" / t["id"] / "r00"
+    assert info["rondas"] == 2 and info["ronda_resuelta"] == 2, info
+    assert info["juicio"]["resuelta"] and info["codigo"] == 0
+    assert not json.loads((d / "juicio_r1.json").read_text())["resuelta"]
+    assert info["control_arnes"] == [FC.MENSAJE_REINTENTO]
+    assert str(info["sesion_opencode"]).startswith("ses_")
+    segunda = [b for b in f.pedidos
+               if FC.MENSAJE_REINTENTO in json.dumps(b.get("messages"))]
+    assert segunda, "the retry never reached the server"
+    msgs = json.dumps(segunda[0]["messages"])
+    assert "0.0.1" in msgs, "round two is not the same conversation"
+    assert msgs.count(FC.MENSAJE_REINTENTO) == 1
+    _sin_ocultas(t, f.pedidos)
+    m = FE.exportar(corrida, tmp_path / "out", arneses=["reintento"])
+    regs = leer_jsonl(tmp_path / "out" / "trayectorias.jsonl")
+    for x in FE.filas(m, tmp_path / "out"):
+        print(x)
+    assert len(regs) == 1 and FC.MENSAJE_REINTENTO not in json.dumps(regs[0])
+    assert _pesos(regs[0]) == [0, 0, 1, 1]
+    assert regs[0]["meta"]["pesos_cero"] == {"antes_del_reintento": 2}
+    assert m["cuentas"]["control_quitados"] == 1
+
+
+@caja
+@con_opencode
+def test_retry_stops_at_the_round_and_time_caps(tmp_path):
+    t = {x["id"]: x for x in FT.juguete()[0]}["create_file"]
+    f = Falso(_escribe_segun_reintento(None, 'VERSION = "0.0.1"\n'))
+    try:
+        p = FC.Parametros(arnes="reintento", tope_tiempo=120, tope_rondas=2)
+        info = FC.correr_intento(t, tmp_path / "rondas", _config(tmp_path), f.url,
+                                 p, 0, "p_main/q4")
+        p = FC.Parametros(arnes="reintento", tope_tiempo=120, tope_rondas=3,
+                          tope_tiempo_total=0.5)
+        tiempo = FC.correr_intento(t, tmp_path / "tiempo", _config(tmp_path),
+                                   f.url, p, 1, "p_main/q4")
+    finally:
+        f.close()
+    print(FC.fila_intento(info))
+    print(FC.fila_intento(tiempo))
+    assert info["rondas"] == 2 and info["ronda_resuelta"] is None
+    assert not info["juicio"]["resuelta"]
+    assert sum(FC.MENSAJE_REINTENTO in json.dumps(b.get("messages"))
+               for b in f.pedidos) >= 1
+    assert tiempo["rondas"] == 1 and tiempo["tope_tiempo"]
+    assert not tiempo["juicio"]["resuelta"]
+    _sin_ocultas(t, f.pedidos)
+
+
+# ------------------------------------------------------------ RSR: plans
+
+def _fuente(tmp_path, t, nombre="fuente") -> pathlib.Path:
+    """A solved normal attempt of ``t`` as the runner leaves it, without opencode."""
+    corrida = tmp_path / nombre
+    FT.escribir([t], corrida / "tareas.json")
+    d = corrida / "intentos" / t["id"] / "r00"
+    d.mkdir(parents=True)
+    escribe = _llamada(1, "edit", {"path": "toyshop/version.py"})
+    turnos = [(_resp(calls=[escribe]), [("c1", "Edit applied successfully.")]),
+              (_resp(content="Done."), [])]
+    (d / "pedidos.jsonl").write_text("".join(
+        json.dumps(x) + "\n" for x in _cadena(turnos, usuario=t["enunciado"])))
+    (d / "intento.json").write_text(json.dumps(
+        {"tarea": t["id"], "intento": "r00", "codigo": 0, "arnes": "normal",
+         "pedidos": 2, "tokens_generados": 10, "segundos": 3.0,
+         "control_arnes": []}))
+    (d / "juicio.json").write_text(json.dumps({"resuelta": True}))
+    (d / "parche.diff").write_text(
+        "diff --git a/toyshop/version.py b/toyshop/version.py\nnew file mode 100644"
+        '\n--- /dev/null\n+++ b/toyshop/version.py\n@@ -0,0 +1 @@\n+VERSION = '
+        '"1.2.0"\n')
+    return corrida
+
+
+def _plan(marca: str, **extra) -> dict:
+    return {"final_state": f"The package exposes its version ({marca}).",
+            "milestones": ["Find where the package modules live.",
+                           "Add the new module with the constant."],
+            "checks": ["Import the module from a shell and print the value."],
+            "recovery": ["If the import fails, check the file name and path."],
+            "pitfalls": ["Do not edit the existing tests."], **extra}
+
+
+def _respuestas_plan(planes: list[str], revisor: dict[str, str], fallar=None):
+    """Stub answers for direct calls: plan requests get ``planes`` in order,
+    review requests the answer for the first marker of ``revisor`` found in the
+    plan; ``fallar(n)`` -> True makes the n-th plan request fail with HTTP 500."""
+    n = {"plan": 0}
+
+    def responder(body):
+        texto = body["messages"][-1]["content"]
+        if "Earlier solved attempt" in texto:
+            i = n["plan"]
+            n["plan"] += 1
+            if fallar and fallar(i):
+                return ("error",)
+            return "text", planes[i % len(planes)]
+        for marca, resp in revisor.items():
+            if marca in texto:
+                return "text", resp
+        return "text", '{"verdict": "ok", "reason": "nothing extra"}'
+    return responder
+
+
+def test_plan_leaks_are_rejected_by_the_checks_and_by_the_reviewer(tmp_path):
+    t = {x["id"]: x for x in FT.juguete()[0]}["create_file"]
+    corrida = _fuente(tmp_path, t)
+    base = tmp_path / "rsr"
+    estado = FR.descubrir(base, [corrida])
+    assert estado["tareas"]["create_file"]["fuente"]["intento"] == "r00"
+    oculto = FE.normal(list(t["pruebas_juez"].values())[0])
+    tramo = oculto[oculto.index("from toyshop"):][:50]
+    assert len(tramo) == 50 and tramo not in t["enunciado"]
+    nombre = [n for n in FR.pruebas_ocultas(t) if "::" not in n
+              and not n.startswith("tests/")][0]
+    enunciado = FE.normal(t["enunciado"])
+    planes = [
+        json.dumps(_plan("A", pitfalls=[f"Remember: {tramo}"])),
+        json.dumps(_plan("B", checks=[f"Run {nombre} to confirm."])),
+        json.dumps(_plan("C", checks=["Use the frobnicate tool to verify."])),
+        "Here is the plan: " + json.dumps(_plan("D")),
+        json.dumps({**_plan("E"), "extra": "x"}),
+        "```json\n" + json.dumps(_plan("F", milestones=[enunciado])) + "\n```",
+        json.dumps(_plan("G")),
+        json.dumps(_plan("H")),
+    ]
+    revisor = {"(F)": '{"verdict": "ok", "reason": "all deducible"}',
+               "(G)": '{"verdict": "leak", "reason": "exact expected value"}',
+               "(H)": 'Sure. {"verdict": "ok", "reason": "fine"}'}
+    f = Falso(_respuestas_plan(planes, revisor))
+    try:
+        cliente = FR.Cliente(f.url, "q4", base / "llamadas.jsonl")
+        c = FR.planificar(base, cliente, k=len(planes))
+        r = FR.revisar(base, cliente)
+    finally:
+        f.close()
+    print(FR.fila_etapa("planificar", c, base))
+    print(FR.fila_etapa("revisar", r, base))
+    rev = {p.stem: json.loads(p.read_text())
+           for p in sorted((base / "revision" / "create_file").glob("p*.json"))}
+    motivos = {k: (v["determinista"]["motivos"], (v["revisor"] or {}).get("motivo"))
+               for k, v in rev.items()}
+    print(f"fila fabrica rsr revisión por plan {motivos}")
+    assert c["generados"] == 8 and c["validos"] == 7
+    assert "tramos" in rev["p00"]["determinista"]["motivos"][0]
+    assert "pruebas ocultas" in rev["p01"]["determinista"]["motivos"][0]
+    assert "frobnicate" in rev["p02"]["determinista"]["motivos"][0]
+    assert rev["p03"]["determinista"]["motivos"][0].startswith("esquema")
+    assert rev["p04"]["determinista"]["motivos"][0].startswith("esquema")
+    assert rev["p05"]["aceptado"], "the statement itself is not a leak"
+    assert not rev["p06"]["aceptado"] and "leak" in rev["p06"]["revisor"]["motivo"]
+    assert not rev["p07"]["aceptado"]
+    assert "revisor_invalido" in rev["p07"]["revisor"]["motivo"]
+    assert r == {"planes": 8, "ya_estaban": 0, "rechazo_determinista": 5,
+                 "rechazo_revisor": 2, "aceptados": 1}
+    revisiones = [b["messages"][-1]["content"] for b in f.pedidos
+                  if "You review private notes" in b["messages"][-1]["content"]]
+    assert len(revisiones) == 3
+    for texto in revisiones:
+        assert "Earlier solved attempt" not in texto and "ACTION" not in texto
+    pedido_plan = [b["messages"][-1]["content"] for b in f.pedidos
+                   if "Earlier solved attempt" in b["messages"][-1]["content"]][0]
+    assert "ACTION edit" in pedido_plan and "OBSERVATION: Edit applied" in pedido_plan
+    assert "Available tools: edit, read, shell" in pedido_plan
+    for n in FR.pruebas_ocultas(t):
+        assert n not in pedido_plan
+
+
+def test_stages_resume_after_a_cut_without_repeating_work(tmp_path):
+    t = {x["id"]: x for x in FT.juguete()[0]}["create_file"]
+    base = tmp_path / "rsr"
+    FR.descubrir(base, [_fuente(tmp_path, t)])
+    planes = [json.dumps(_plan(m)) for m in "PQR"]
+    f = Falso(_respuestas_plan(planes, {}, fallar=lambda i: i == 1))
+    try:
+        with pytest.raises(RuntimeError, match="servidor"):
+            FR.planificar(base, FR.Cliente(f.url, "q4", base / "llamadas.jsonl"),
+                          k=3)
+    finally:
+        f.close()
+    hechos = sorted(p.name for p in (base / "planes" / "create_file").iterdir())
+    assert hechos == ["p00.json"], hechos
+    antes = (base / "planes" / "create_file" / "p00.json").read_bytes()
+    f = Falso(_respuestas_plan(planes, {}))
+    try:
+        cliente = FR.Cliente(f.url, "q4", base / "llamadas.jsonl")
+        c = FR.planificar(base, cliente, k=3)
+        r1 = FR.revisar(base, cliente)
+        (base / "revision" / "create_file" / "p02.json").unlink()
+        r2 = FR.revisar(base, cliente)
+    finally:
+        f.close()
+    print(FR.fila_etapa("planificar", c, base))
+    assert c["generados"] == 2 and c["ya_estaban"] == 1
+    assert (base / "planes" / "create_file" / "p00.json").read_bytes() == antes
+    pedidos_plan = [b for b in f.pedidos
+                    if "Earlier solved attempt" in b["messages"][-1]["content"]]
+    assert len(pedidos_plan) == 2
+    revisiones = [b for b in f.pedidos
+                  if "You review private notes" in b["messages"][-1]["content"]]
+    assert len(revisiones) == 4  # three, then only the one that was missing
+    assert r1["aceptados"] == 3 and r2["ya_estaban"] == 2 and r2["aceptados"] == 3
+    llamadas = leer_jsonl(base / "llamadas.jsonl")
+    assert sum(x["error"] is not None for x in llamadas) == 1
+
+
+def test_harness_measurement_counts_normal_retry_and_both(tmp_path):
+    tareas = FT.juguete()[0]
+    ids = ["create_file", "fix_bug", "edit_constant", "json_settings"]
+    defs = [x for x in tareas if x["id"] in ids]
+    casos = {"normal": {"create_file": True, "fix_bug": False,
+                        "edit_constant": False},
+             "reintento": {"create_file": (True, 1), "fix_bug": (True, 2),
+                           "edit_constant": (False, None),
+                           "json_settings": (True, 3)}}
+    corridas = []
+    for arnes, por in casos.items():
+        c = tmp_path / arnes
+        FT.escribir(defs, c / "tareas.json")
+        for tid, v in por.items():
+            ok, ronda = v if isinstance(v, tuple) else (v, None)
+            d = c / "intentos" / tid / "r00"
+            d.mkdir(parents=True)
+            (d / "intento.json").write_text(json.dumps(
+                {"tarea": tid, "intento": "r00", "codigo": 0, "arnes": arnes,
+                 "pedidos": 3, "tokens_generados": 9, "segundos": 60.0,
+                 "ronda_resuelta": ronda}))
+            (d / "juicio.json").write_text(json.dumps({"resuelta": ok}))
+        corridas.append(c)
+    estado = FR.descubrir(tmp_path / "rsr", corridas)
+    filas = FR.filas_descubrir(estado)
+    for x in filas:
+        print(x)
+    m = FR.medicion(estado)
+    assert m["normal"] == "1/3" and m["reintento"] == "3/4"
+    assert m["ambos_probados"] == 3 and m["ambos_resuelta"] == 1
+    assert m["solo_reintento"] == 1 and m["solo_normal"] == 0
+    assert m["reintento_en_ronda_1"] == 1 and m["reintento_despues"] == 2
+    assert "medicion del arnés" in filas[1]
+
+
+def test_estimate_uses_recorded_session_times(tmp_path):
+    for i, segs in enumerate(([10.0, 20.0], [30.0, 40.0])):
+        d = tmp_path / f"c{i}"
+        d.mkdir()
+        (d / "resumen.json").write_text(json.dumps(
+            {"sesiones": [{"id": f"s{j}", "segundos": s}
+                          for j, s in enumerate(segs)]}))
+    filas = FR.estimar(tmp_path, 100, 2, 2, 3)
+    for x in filas:
+        print(x)
+    assert "4 sesiones" in filas[0] and "media 25.0 s" in filas[0]
+    assert "800 sesiones" in filas[1] and "400 llamadas" in filas[1]
+    assert "5.6 h" in filas[2] and "ESTIMADO" in filas[2]
+
+
+# ------------------------------------------------------------ RSR: guided rerun
+
+@caja
+@con_opencode
+def test_guided_rerun_is_judged_and_its_export_never_carries_the_plan(tmp_path):
+    t = {x["id"]: x for x in FT.juguete()[0]}["create_file"]
+    config = _config(tmp_path)
+    fuente = tmp_path / "fuente"
+    FT.escribir([t], fuente / "tareas.json")
+    f = Falso(_escribir("toyshop/version.py", 'VERSION = "1.2.0"\n'))
+    try:
+        src = FC.correr_intento(t, fuente / "intentos" / t["id"] / "r00", config,
+                                f.url, FC.Parametros(tope_tiempo=120), 0,
+                                "p_main/q4", juzgar=True)
+    finally:
+        f.close()
+    assert src["juicio"]["resuelta"]
+    base = tmp_path / "rsr"
+    FR.descubrir(base, [fuente])
+    secreto = ("Keep the version module tiny and at the package root, next to "
+               "the other modules")
+    plan = _plan("S", milestones=[secreto, "Write the constant."])
+    p = FC.Parametros(tope_tiempo=120)
+    semillas = {}
+
+    def responder(body):
+        if not body.get("stream"):
+            return _respuestas_plan([json.dumps(plan)], {})(body)
+        j = (body.get("seed") or p.semilla) - p.semilla
+        semillas[j] = semillas.get(j, 0) + 1
+        msgs = body.get("messages") or []
+        if msgs[-1].get("role") == "user":
+            return _escribir("toyshop/version.py", 'VERSION = "1.2.0"\n')(body)
+        if j == 0:
+            return "text", "Done."
+        return "text", "Done. " + secreto, "The plan says: " + secreto
+
+    f = Falso(responder)
+    try:
+        cliente = FR.Cliente(f.url, "q4", base / "llamadas.jsonl")
+        c1 = FR.planificar(base, cliente, k=1)
+        c2 = FR.revisar(base, cliente)
+        c3 = FR.reejecutar(base, config, f.url, p, 2, "p_main/q4")
+        sesiones = len([b for b in f.pedidos if b.get("stream")])
+        c4 = FR.reejecutar(base, config, f.url, p, 2, "p_main/q4")
+        assert len([b for b in f.pedidos if b.get("stream")]) == sesiones
+    finally:
+        f.close()
+    for etapa, c in (("planificar", c1), ("revisar", c2), ("reejecutar", c3),
+                     ("reejecutar", c4)):
+        print(FR.fila_etapa(etapa, c, base))
+    assert c2["aceptados"] == 1
+    assert c3["corridas"] == 2 and c3["resueltas"] == 2 and c4["ya_estaban"] == 2
+    guiadas = [b for b in f.pedidos if b.get("stream")
+               and secreto in json.dumps(b.get("messages"))]
+    assert guiadas, "the guided runs never got the plan"
+    m1 = FR.exportar(base, 1, 2)
+    uno = (base / "exportado" / "trayectorias.jsonl").read_bytes()
+    m2 = FR.exportar(base, 1, 2)
+    assert (base / "exportado" / "trayectorias.jsonl").read_bytes() == uno
+    assert m1 == m2
+    for x in FE.filas(m1, base / "exportado"):
+        print(x)
+    texto = uno.decode()
+    assert "Private notes" not in texto and FE.GUIA_ABRE not in texto
+    assert secreto[:40] not in texto and "Write the constant" not in texto
+    regs = leer_jsonl(base / "exportado" / "trayectorias.jsonl")
+    assert len(regs) == 1 and regs[0]["meta"]["intento"] == "p00-r00"
+    assert m1["cuentas"]["cita_guia"] == 1
+    assert m1["cuentas"]["razonamiento_cita_guia"] >= 1
+    meta = regs[0]["meta"]
+    assert meta["plan"] == "create_file/p00" and meta["arnes"] == "guiado"
+    assert meta["arnes_origen"] == "normal" and meta["origen"].endswith("r00")
+    assert meta["teachers"] == ["fabrica-q4/guiado"]

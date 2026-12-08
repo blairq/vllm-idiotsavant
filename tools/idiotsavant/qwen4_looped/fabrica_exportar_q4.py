@@ -32,15 +32,22 @@ contenido o ``<tool_call>`` en el razonamiento), ``finish_reason`` length; si al
 de sus llamadas volvió con error (``{"error": ...}`` o ``Error:``; salvo la de shell,
 cuyo código de salida no es un defecto); si opencode lo reenvió distinto de lo que
 mandó el servidor (``reescrito``); si no hay respuesta grabada que lo produzca; o si
-repite la guía privada. Un turno con argumentos que no son JSON corta la trayectoria
-ahí (el codificador del Qwen4 rechazaría la ventana entera). Una trayectoria sin
-turnos con peso 1 no sale.
+viene antes del último mensaje de control del arnés (``antes_del_reintento``: la
+parte que el juez no dio por buena). Un turno con argumentos que no son JSON corta la
+trayectoria ahí (el codificador del Qwen4 rechazaría la ventana entera). Una
+trayectoria sin turnos con peso 1 no sale.
+
+Mensajes de control del arnés (``control_arnes`` de ``intento.json``, por ejemplo el
+de ``reintento``): los mensajes del usuario con ese texto se sacan.
 
 Guía privada (para la reescritura con plan): todo tramo entre ``GUIA_ABRE`` y
 ``GUIA_CIERRA`` (``marcar_guia``) se borra de los mensajes de sistema, usuario y
 herramienta; un mensaje que queda vacío se saca; una marca sin cerrar descarta la
-trayectoria (``guia_rota``). Un turno del asistente que trae una marca o repite 80
-caracteres seguidos de la guía queda con peso 0 (``guia``).
+trayectoria (``guia_rota``). Si el texto visible o los argumentos de las llamadas del
+asistente traen una marca o ``CITA_GUIA`` caracteres seguidos de la guía (espacios
+colapsados; lo que ya está en el enunciado no cuenta), la trayectoria se descarta
+(``cita_guia``). En el razonamiento (que la receta de ajuste entrena con peso 0) solo
+se cuenta: ``meta.razonamiento_cita_guia`` y la fila de pesos.
 
 Ventanas (``ventanas``, como ``window_record`` de omp-lora ``rft/export.py``, MIT):
 con ``--ventana`` T > 0, una trayectoria que pasa T tokens estimados (``estimar``:
@@ -70,7 +77,7 @@ import opencode_juez as J  # noqa: E402
 
 GUIA_ABRE = "<guia-privada>"
 GUIA_CIERRA = "</guia-privada>"
-ECO_GUIA = 80
+CITA_GUIA = 40
 SHELL = ("shell", "bash")
 DELEGAR = ("subagent", "task")
 MAESTRO = "fabrica-q4"
@@ -131,15 +138,48 @@ def quitar_guia(mensajes: list[dict]) -> tuple[list[dict], list[str]]:
     return out, guias
 
 
-def eco_guia(texto: str, guias: list[str], n: int = ECO_GUIA) -> bool:
-    if GUIA_ABRE in texto or GUIA_CIERRA in texto:
-        return True
-    for g in guias:
-        for i in range(0, max(1, len(g) - n + 1), n // 2):
-            tramo = g[i:i + n]
-            if len(tramo) == n and tramo in texto:
-                return True
-    return False
+def normal(texto: str) -> str:
+    return " ".join(texto.split())
+
+
+def tramos_comunes(texto: str, fuentes: list[str], n: int,
+                   permitido: str = "") -> list[str]:
+    """Los tramos de ``n`` caracteres (espacios colapsados) de ``fuentes`` que
+    aparecen en ``texto`` y no en ``permitido``; uno por zona (no se repiten los
+    que se pisan)."""
+    t = normal(texto)
+    if len(t) < n:
+        return []
+    vistos = {t[i:i + n] for i in range(len(t) - n + 1)}
+    libre = normal(permitido)
+    out: list[str] = []
+    for f in fuentes:
+        f = normal(f)
+        i = 0
+        while i <= len(f) - n:
+            tramo = f[i:i + n]
+            if tramo in vistos and tramo not in libre:
+                out.append(tramo)
+                i += n
+            else:
+                i += 1
+    return out
+
+
+def cita_guia(texto: str, guias: list[str], n: int = CITA_GUIA,
+              permitido: str = "") -> bool:
+    return (GUIA_ABRE in texto or GUIA_CIERRA in texto
+            or bool(tramos_comunes(texto, guias, n, permitido)))
+
+
+def es_control(m: dict, control: list[str]) -> bool:
+    """Si ``m`` es un mensaje del usuario con el texto de un control del arnés."""
+    if m.get("role") != "user" or not control:
+        return False
+    c = m.get("content")
+    if isinstance(c, list):
+        c = "".join(p.get("text", "") for p in c if isinstance(p, dict))
+    return isinstance(c, str) and c.strip() in {x.strip() for x in control}
 
 
 # ------------------------------------------------------------ trayectorias
@@ -294,15 +334,27 @@ def armar(c: dict) -> tuple[list[dict], list[list[str]]] | None:
     return mensajes, defectos
 
 
-def trayectorias(pedidos: list[dict], base: dict, config: dict | None = None
+def _visible(m: dict) -> str:
+    return "\n".join([m.get("content") or ""] + [
+        (tc.get("function") or {}).get("arguments") or ""
+        for tc in m.get("tool_calls") or []])
+
+
+def trayectorias(pedidos: list[dict], base: dict, config: dict | None = None,
+                 control: list[str] | None = None, guia: str | None = None
                  ) -> tuple[list[dict], dict]:
     """Una trayectoria por agente (y por cadena) de un intento; ``base``: ``tarea``,
-    ``intento`` y ``arnes``. Devuelve (registros, cuentas de lo que no salió)."""
+    ``intento``, ``arnes`` y, si hay, ``origen``, ``plan`` y ``arnes_origen``.
+    ``control``: textos de los mensajes de control del arnés; ``guia``: la guía
+    del intento (se busca su cita también en los subagentes, que no la tienen en
+    sus mensajes). Devuelve (registros, cuentas de lo que no salió)."""
     import opencode_q4 as oq
 
+    control = control or []
     cs, sin_herr = cadenas(pedidos)
     cuentas = {"sin_herramientas": sin_herr, "sin_turnos": 0, "guia_rota": 0,
-               "sin_peso_1": 0, "cortadas_json": 0}
+               "sin_peso_1": 0, "cortadas_json": 0, "cita_guia": 0,
+               "razonamiento_cita_guia": 0, "control_quitados": 0}
     if not cs:
         return [], cuentas
     principal = cs[0]["clave"]
@@ -327,19 +379,37 @@ def trayectorias(pedidos: list[dict], base: dict, config: dict | None = None
         except ValueError:
             cuentas["guia_rota"] += 1
             continue
+        ultimo_control = max((i for i, m in enumerate(mensajes)
+                              if es_control(m, control)), default=-1)
+        buscar = guias + ([guia] if guia else [])
+        permitido = "\n".join(m.get("content") for m in mensajes
+                              if m.get("role") == "user"
+                              and isinstance(m.get("content"), str)
+                              and not es_control(m, control))
         pesos: dict[str, int] = {}
-        k = 0
-        for m in mensajes:
+        k = cita = en_razonamiento = 0
+        for i, m in enumerate(mensajes):
             if m.get("role") != "assistant":
                 continue
             d = list(defectos[k])
-            if guias and eco_guia((m.get("content") or "") + "\n"
-                                  + (m.get("reasoning") or ""), guias):
-                d.append("guia")
+            if i < ultimo_control:
+                d.append("antes_del_reintento")
+            if buscar and cita_guia(_visible(m), buscar, permitido=permitido):
+                cita += 1
+            if buscar and cita_guia(m.get("reasoning") or "", buscar,
+                                    permitido=permitido):
+                en_razonamiento += 1
             m["weight"] = 0 if d else 1
             for x in d:
                 pesos[x] = pesos.get(x, 0) + 1
             k += 1
+        quitados = sum(es_control(m, control) for m in mensajes)
+        mensajes = [m for m in mensajes if not es_control(m, control)]
+        cuentas["control_quitados"] += quitados
+        cuentas["razonamiento_cita_guia"] += en_razonamiento
+        if cita:
+            cuentas["cita_guia"] += 1
+            continue
         if not any(m.get("weight") == 1 for m in mensajes):
             cuentas["sin_peso_1"] += 1
             continue
@@ -361,6 +431,11 @@ def trayectorias(pedidos: list[dict], base: dict, config: dict | None = None
                      "turnos": k,
                      "entrenados": sum(m.get("weight") == 1 for m in mensajes),
                      "guia_quitada": len(guias),
+                     "razonamiento_cita_guia": en_razonamiento,
+                     "control_quitados": quitados,
+                     "arnes": base.get("arnes", "normal"),
+                     "origen": base.get("origen"), "plan": base.get("plan"),
+                     "arnes_origen": base.get("arnes_origen"),
                      "pedidos": len(c["filas"])}})
     enlazar(regs)
     for r in regs:
@@ -537,12 +612,15 @@ def seleccionar(intentos: list[dict], por_tarea: int) -> list[dict]:
 
 
 def exportar(corrida: pathlib.Path, salida: pathlib.Path, por_tarea: int = POR_TAREA,
-             tope: int = VENTANA, contexto: float = CONTEXTO) -> dict:
-    """Exporta ``corrida`` a ``salida``; devuelve el manifiesto."""
+             tope: int = VENTANA, contexto: float = CONTEXTO,
+             arneses: list[str] | None = None) -> dict:
+    """Exporta ``corrida`` a ``salida`` (solo los intentos de ``arneses``, si se
+    dan); devuelve el manifiesto."""
     import opencode_q4 as oq
     from opencode_red import leer_jsonl
 
-    intentos = leer_intentos(corrida)
+    intentos = [x for x in leer_intentos(corrida)
+                if arneses is None or x["info"].get("arnes", "normal") in arneses]
     elegidos = seleccionar(intentos, por_tarea)
     registros: list[dict] = []
     entradas: dict[str, str] = {}
@@ -560,9 +638,13 @@ def exportar(corrida: pathlib.Path, salida: pathlib.Path, por_tarea: int = POR_T
                 (d / "sesion" / "opencode.jsonc").read_text()))
         except (OSError, ValueError):
             config = None
-        regs, c = trayectorias(leer_jsonl(d / "pedidos.jsonl"),
-                               {"tarea": info["tarea"], "intento": info["intento"],
-                                "arnes": info.get("arnes", "normal")}, config)
+        regs, c = trayectorias(
+            leer_jsonl(d / "pedidos.jsonl"),
+            {"tarea": info["tarea"], "intento": info["intento"],
+             "arnes": info.get("arnes", "normal"), "origen": info.get("origen"),
+             "plan": info.get("plan"), "arnes_origen": info.get("arnes_origen")},
+            config, info.get("control_arnes") or [],
+            (info.get("parametros") or {}).get("guia"))
         for k, v in c.items():
             cuentas[k] = cuentas.get(k, 0) + v
         for r in regs:
@@ -581,7 +663,8 @@ def exportar(corrida: pathlib.Path, salida: pathlib.Path, por_tarea: int = POR_T
     manifiesto = {
         "herramientas": {n: sha((aqui / n).read_bytes())
                          for n in ("fabrica_exportar_q4.py", "opencode_juez.py")},
-        "opciones": {"por_tarea": por_tarea, "ventana": tope, "contexto": contexto},
+        "opciones": {"por_tarea": por_tarea, "ventana": tope, "contexto": contexto,
+                     "arneses": arneses, "cita_guia": CITA_GUIA},
         "entradas": dict(sorted(entradas.items())),
         "salidas": {"trayectorias.jsonl": sha(texto.encode())},
         "cuentas": {**cuentas, "trayectorias": len(registros),
@@ -614,6 +697,9 @@ def filas(m: dict, salida: pathlib.Path) -> list[str]:
         f"fila fabrica exportar fuera sin herramientas {c['sin_herramientas']}, sin "
         f"turnos {c['sin_turnos']}, sin peso 1 {c['sin_peso_1']}, guía rota "
         f"{c['guia_rota']}, cortadas en JSON roto {c['cortadas_json']}",
+        f"fila fabrica exportar guia citan el plan (descartadas) {c['cita_guia']}; "
+        f"turnos cuyo razonamiento lo cita {c['razonamiento_cita_guia']}; "
+        f"mensajes de control quitados {c['control_quitados']}",
         f"fila fabrica exportar esquema {'ok ' if not m['esquema_mal'] else 'MAL'} "
         f"{len(m['esquema_mal'])} registros que ajuste rechazaría"
         + (f": {list(m['esquema_mal'].items())[:2]}" if m["esquema_mal"] else ""),
@@ -630,9 +716,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--ventana", type=int, default=VENTANA,
                     help="tokens estimados por ventana; 0 sin ventanas")
     ap.add_argument("--contexto", type=float, default=CONTEXTO)
+    ap.add_argument("--arneses", help="solo estos arneses, separados por comas")
     a = ap.parse_args(argv)
     salida = a.salida or a.corrida / "exportado"
-    m = exportar(a.corrida, salida, a.por_tarea, a.ventana, a.contexto)
+    m = exportar(a.corrida, salida, a.por_tarea, a.ventana, a.contexto,
+                 a.arneses.split(",") if a.arneses else None)
     for f in filas(m, salida):
         print(f, flush=True)
     if m["esquema_mal"] or not m["cuentas"]["trayectorias"]:
