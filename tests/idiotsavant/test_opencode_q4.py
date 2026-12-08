@@ -259,7 +259,7 @@ def test_temperature_override_only_thinking_profiles(tmp_path):
     main = c["provider"]["p_main"]["options"]["extraBody"]
     assert (main["temperature"], main["top_p"], main["top_k"], main["min_p"],
             main["presence_penalty"], main["repetition_penalty"]) == \
-        (1.0, 0.95, 20, 0.08, 0.0, 1.05)
+        (1.0, 0.95, 20, 0.08, oq.PRESENCIA_PENSANDO, 1.05)
     assert c["provider"]["p_plan"]["options"]["extraBody"]["temperature"] == 1.0
     off = c["provider"]["p_nothink"]["options"]["extraBody"]
     assert (off["temperature"], off["top_p"]) == (0.35, 0.8)
@@ -271,32 +271,32 @@ def test_temperature_override_only_thinking_profiles(tmp_path):
                             "(dueño)") for f in filas), filas
 
 
-def test_presence_override_only_thinking_and_rederive_is_stable(tmp_path):
-    """--presencia pisa solo presence_penalty en los perfiles con pensamiento
-    (discusion 123 de Qwen4-35B-A3B: 1.5 + presupuesto). Volver a derivar desde
-    una derivada da la misma config (asi una corrida usa como --origen la
-    derivada de la de referencia y cambia solo la presencia)."""
-    oq.escribir_config(toy_file(tmp_path), tmp_path / "a.jsonc", 8010, "q4",
-                       "dueño")
+def test_presence_default_1_5_only_thinking_and_rederive_is_stable(tmp_path):
+    """Guarda de DECISIONES 51: presence_penalty 1.5 por defecto en los perfiles
+    con pensamiento (discusion 123 de Qwen4-35B-A3B), los sin pensamiento
+    intactos; --presencia 0 vuelve al de antes. Volver a derivar desde una
+    derivada da la misma config (una corrida puede usar como --origen la
+    derivada de otra y cambiar solo la presencia)."""
+    assert oq.PRESENCIA_PENSANDO == 1.5
+    _, informe = oq.escribir_config(toy_file(tmp_path), tmp_path / "a.jsonc",
+                                    8010, "q4", "dueño")
     a = json.loads(oq.sin_comentarios((tmp_path / "a.jsonc").read_text()))
     oq.escribir_config(tmp_path / "a.jsonc", tmp_path / "c.jsonc", 8010, "q4",
                        "dueño")
     c = json.loads(oq.sin_comentarios((tmp_path / "c.jsonc").read_text()))
     assert c == a
-    _, informe = oq.escribir_config(tmp_path / "a.jsonc", tmp_path / "b.jsonc",
-                                    8010, "q4", "dueño", presencia=1.5)
+    oq.escribir_config(tmp_path / "a.jsonc", tmp_path / "b.jsonc", 8010, "q4",
+                       "dueño", presencia=0.0)
     b = json.loads(oq.sin_comentarios((tmp_path / "b.jsonc").read_text()))
-    pensando = {"p_main", "p_plan", "p_low"}
-    for nombre in pensando:
-        assert b["provider"][nombre]["options"]["extraBody"][
-            "presence_penalty"] == 1.5, nombre
-        b["provider"][nombre]["options"]["extraBody"].pop("presence_penalty")
-        a["provider"][nombre]["options"]["extraBody"].pop("presence_penalty",
-                                                           None)
-    assert "presence_penalty" not in \
-        b["provider"]["p_nothink"]["options"]["extraBody"]
+    for nombre in ("p_main", "p_plan", "p_low"):
+        ea = a["provider"][nombre]["options"]["extraBody"]
+        eb = b["provider"][nombre]["options"]["extraBody"]
+        assert ea.pop("presence_penalty") == 1.5, nombre
+        assert eb.pop("presence_penalty") == 0.0, nombre
+    for d in (a, b):
+        assert "presence_penalty" not in \
+            d["provider"]["p_nothink"]["options"]["extraBody"]
     assert b == a
-    filas = oq.filas_muestreo(informe)
     print("\n".join("fila " + f for f in filas))
     assert any(f.startswith("muestreo     p_main pensando: temperature 0.35 "
                             "(dueño); presence_penalty 1.5 (dueño 0.0)")

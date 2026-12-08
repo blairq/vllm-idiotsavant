@@ -110,6 +110,11 @@ PRESUPUESTO = "thinking_token_budget"
 # Pasarse del presupuesto por mas de esto es MAL; llegar a menos de esto del tope
 # es un cierre forzado.
 HOLGURA_PRESUPUESTO = 8
+# presence_penalty por defecto en los perfiles con pensamiento (DECISIONES 51:
+# corta el bucle de narracion del pensamiento; discusion 123 de Qwen4-35B-A3B).
+# --presencia X lo pisa; --presencia 0 vuelve al de antes. Con --muestreo ficha
+# queda el de la ficha salvo --presencia explicita.
+PRESENCIA_PENSANDO = 1.5
 OPCIONES_QUEDAN = ("compatibility",)
 CLAVES_ARRIBA = ("$schema", "disabled_providers", "permission", "provider", "agent",
                  "compaction", "attachment", "experimental", "command",
@@ -255,9 +260,10 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
     pensamiento (el resto del muestreo queda; los sin pensamiento no se tocan).
     ``presupuesto``: el ``thinking_token_budget`` del dueno viaja en los perfiles con
     pensamiento (``informe["mapeo"][i]["presupuesto"]``). ``presencia``: pisa solo
-    ``presence_penalty`` en los perfiles con pensamiento, como ``temperatura``
-    (discusion 123 de Qwen4-35B-A3B: 1.5 + presupuesto contra el bucle de
-    narracion en sesiones de agente)."""
+    ``presence_penalty`` en los perfiles con pensamiento, como ``temperatura``;
+    ``None`` es ``PRESENCIA_PENSANDO`` (con ``ficha``, el de la ficha)."""
+    if presencia is None and muestreo != "ficha":
+        presencia = PRESENCIA_PENSANDO
     url = f"http://127.0.0.1:{puerto}/v1"
     informe: dict = {"mapeo": [], "quitados": [], "agentes": {},
                      "historial": {"si": historial, "campo": campo,
@@ -1024,7 +1030,8 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
              "reasoning_parser": a.reasoning_parser, "muestreo": a.muestreo,
              "historial": informe["historial"], "temperatura": a.temperatura,
              "variante": a.variante, "presupuesto": a.presupuesto,
-             "presencia": a.presencia, "origen": str(a.origen),
+             "presencia": sufijo_presencia(a)[3:] or None,
+             "origen": str(a.origen),
              "sesiones": vs}, indent=2, ensure_ascii=False))
         panel.anotar(f"resultados   {carpeta / 'sesiones'}; resumen "
                      f"{carpeta / 'resumen.json'}")
@@ -1046,6 +1053,14 @@ def opciones_historial(a) -> dict:
             "campo": a.campo_pensamiento, "paquete": a.paquete,
             "temperatura": a.temperatura, "presupuesto": a.presupuesto == "si",
             "variante": a.variante, "presencia": a.presencia}
+
+
+def sufijo_presencia(a) -> str:
+    """``+ppX`` con la presencia de los perfiles con pensamiento (la de defecto
+    tambien, para no mezclar con las carpetas de antes de DECISIONES 51)."""
+    if a.presencia is None and a.muestreo == "ficha":
+        return ""
+    return f"+pp{PRESENCIA_PENSANDO if a.presencia is None else a.presencia}"
 
 
 def filas_config(informe: dict, carpeta: pathlib.Path) -> list[str]:
@@ -1125,8 +1140,9 @@ def main() -> None:
                        help="pisa solo temperature en los perfiles con "
                        "pensamiento (lo demas del muestreo queda)")
         p.add_argument("--presencia", type=float,
-                       help="pisa solo presence_penalty en los perfiles con "
-                       "pensamiento (lo demas del muestreo queda)")
+                       help="presence_penalty de los perfiles con pensamiento "
+                       f"(por defecto {PRESENCIA_PENSANDO}, salvo con --muestreo "
+                       "ficha; 0 vuelve al de antes)")
         p.add_argument("--presupuesto", choices=("si", "no"), default="si",
                        help="el thinking_token_budget del dueño viaja en los "
                        "perfiles con pensamiento")
@@ -1171,8 +1187,7 @@ def main() -> None:
                           + ("" if a.muestreo == "dueño" else f"+{a.muestreo}")
                           + ("" if a.temperatura is None
                              else f"+t{a.temperatura}")
-                          + ("" if a.presencia is None
-                             else f"+pp{a.presencia}")
+                          + sufijo_presencia(a)
                           + ("" if a.variante == "dueño" else f"+v{a.variante}")
                           + ("" if a.presupuesto == "si" else "+sinpres"))
     registro = datos / "t" / "opencode" / nombre / f"avance_{nombre}.log"

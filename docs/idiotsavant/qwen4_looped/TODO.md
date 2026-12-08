@@ -176,3 +176,16 @@ Candidata con `--tap-hc attn_in_next`, `pruebas_q4.py dflash` en greedy, tok/pas
   la etiqueta de la candidata sin `--borrador` cambió de nombre (`~c78a062fd7~`); el
   umbral pasó a 226 (lo que entra en 255 con `servidor_` y el sello) y vuelve a su nombre
   de siempre.
+
+## Presencia 1,5 en los perfiles con pensamiento (08-12, DECISIONES 51)
+
+- Aplicado en el arnés con una corrida de 24 sesiones por lado: señal, no prueba.
+- Pendiente: repetir la comparación varias veces por lado (`opencode_q4.py correr base
+  --candidata --presencia 0` contra el defecto 1,5, con la misma `--origen`), con la
+  lista aprobada por el dueño antes de lanzar. Mirar sobre todo el máximo de
+  pensamiento, las respuestas al tope, `infra no pedida` (15 contra 10) y los
+  subagentes al tope de 2048.
+- Pendiente: con DFlash2 la presencia (ver el informe del 08-12 sobre el camino del
+  penalty con especulación) antes de servir agentes con borrador.
+- Pendiente del dueño, a mano: su `~/.config/opencode/opencode.jsonc` (el arnés no lo
+  toca).
