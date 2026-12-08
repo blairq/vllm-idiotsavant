@@ -1142,3 +1142,23 @@ def test_esfuerzo_en_la_plantilla():
         pq.ESFUERZO = viejo
     assert "prompt_ids(tk, pregunta, \"low\")" in __import__("inspect").getsource(
         pq.bateria)
+
+
+def test_esfuerzo_por_defecto_high_con_dflash():
+    """DECISIONES fila 42: dflash va con high si no se pide otro (tambien con --es);
+    base y mtpN siguen en low (los hashes de la candidata); --esfuerzo manda. Las dos
+    herramientas lo toman de ``esfuerzo(a)`` y lo anotan en la fila ``textos``."""
+    import inspect
+    from types import SimpleNamespace as N
+
+    import verif_exacta_q4
+
+    assert pq.esfuerzo(N(modo="dflash", esfuerzo=None)) == "high"
+    assert pq.esfuerzo(N(modo="dflash", esfuerzo=None, es=True)) == "high"
+    assert pq.esfuerzo(N(modo="dflash", esfuerzo="low")) == "low"
+    assert pq.esfuerzo(N(modo="base", esfuerzo=None)) == "low"
+    assert pq.esfuerzo(N(modo="mtp3", esfuerzo="high")) == "high"
+    for fuente in (inspect.getsource(pq.main), inspect.getsource(verif_exacta_q4.main)):
+        assert "esfuerzo(a)" in fuente
+        assert '"--esfuerzo", choices=("low", "high"),\n' in fuente
+        assert "reasoning_effort " in fuente

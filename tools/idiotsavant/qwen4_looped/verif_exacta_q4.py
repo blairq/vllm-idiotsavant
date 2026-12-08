@@ -260,8 +260,9 @@ def main() -> None:
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
     ap.add_argument("--es", action="store_true",
                     help="ventanas en castellano (sin esto, en ingles: DECISIONES 42)")
-    ap.add_argument("--esfuerzo", choices=("low", "high"), default="low",
-                    help="reasoning_effort de la plantilla en las ventanas")
+    ap.add_argument("--esfuerzo", choices=("low", "high"),
+                    help="reasoning_effort de la plantilla en las ventanas (por "
+                    "defecto high: DECISIONES 42)")
     llaves_q4.agregar(ap)
     a = ap.parse_args()
     if a.modo != "dflash":
@@ -293,10 +294,11 @@ def main() -> None:
     tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
     # En ingles (DECISIONES fila 42), salvo --es; con el reasoning_effort de --esfuerzo.
     pruebas_q4.usar_textos(pruebas_q4.idioma(a))
-    pruebas_q4.ESFUERZO = a.esfuerzo
+    pruebas_q4.ESFUERZO = pruebas_q4.esfuerzo(a)
     ventanas = [prompt_ids(tk, "\n\n".join([pruebas_q4.DOCUMENTO] * c) + "\n---\n\n"
                            + pruebas_q4.PEDIDOS[n]) for n, c in VENTANAS]
-    panel.anotar(f"textos       {pruebas_q4.idioma(a)}, reasoning_effort {a.esfuerzo}")
+    panel.anotar(f"textos       {pruebas_q4.idioma(a)}, reasoning_effort "
+                 f"{pruebas_q4.ESFUERZO}")
     largos = [len(v) for v in ventanas]
     bien = max(largos) + a.tokens > PRESUPUESTO_INDEXADOR + 64
     panel.anotar(f"ventanas     {'ok ' if bien else 'MAL'} prompts {largos} tokens "

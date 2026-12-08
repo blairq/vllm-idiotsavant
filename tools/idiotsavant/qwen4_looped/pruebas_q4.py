@@ -380,6 +380,15 @@ def idioma(a) -> str:
     return "en" if a.modo == "dflash" and not getattr(a, "es", False) else "es"
 
 
+def esfuerzo(a) -> str:
+    """El ``reasoning_effort`` de la corrida: ``--esfuerzo`` si vino; si no, "high"
+    con dflash (DECISIONES fila 42: el dueño codifica con thinking alto) y "low" en
+    los otros modos (los hashes de la candidata)."""
+    if getattr(a, "esfuerzo", None):
+        return a.esfuerzo
+    return "high" if a.modo == "dflash" else "low"
+
+
 def usar_textos(lengua: str) -> None:
     """Pone los textos de la bateria en ``lengua`` ("es" los de aca, "en" los de
     textos_en_q4.py): documento, calentamiento, pedidos, coherencia y copias del
@@ -1898,15 +1907,15 @@ def main() -> None:
     ap.add_argument("--es", action="store_true",
                     help="dflash con la bateria en castellano (fila aparte, opcional): "
                     "sin esto dflash va en ingles (DECISIONES fila 42)")
-    ap.add_argument("--esfuerzo", choices=("low", "high"), default="low",
-                    help="reasoning_effort de los pedidos de velocidad (la "
-                    "coherencia va con low; sin el, la plantilla usa high)")
+    ap.add_argument("--esfuerzo", choices=("low", "high"),
+                    help="reasoning_effort de los pedidos de velocidad (por defecto "
+                    "high con dflash, low en los otros; la coherencia va con low)")
     llaves_q4.agregar(ap)
     a = ap.parse_args()
     if a.es and a.modo != "dflash":
         ap.error("--es va con dflash (los otros modos ya van en castellano)")
     global ESFUERZO
-    ESFUERZO = a.esfuerzo
+    ESFUERZO = esfuerzo(a)
     usar_textos(idioma(a))
     llaves_q4.aplicar_candidata(a)
     if a.kl and a.modo != "base":

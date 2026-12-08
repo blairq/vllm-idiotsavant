@@ -350,22 +350,23 @@ velocidad `funcion`: un pedido corto estilo HumanEval/MBPP sin el documento
 (`merge_intervals`; columnas `pp_funcion`, `tg_funcion`, `tpp_funcion` en
 `pruebas.tsv`): su `tpp` es la aceptación en código. Fila `textos` con el idioma y el
 `reasoning_effort`. `--es` (solo dflash) corre la batería en castellano, como fila
-aparte y opcional. `--esfuerzo low|high` (por defecto `low`, el de todas las corridas
-anteriores; la coherencia va siempre con `low`): la plantilla del Qwen4 sin
-`reasoning_effort` usa `high`, y el 2,41 de tokens por paso de ESTADO se midió con
-`low`. La corrida DFlash2 de la fila 16 va con `--esfuerzo high` (el dueño, 07-12: es
-su uso real para codificar); su `tpp` no se compara con el 2,41. Columnas `idioma` y
-`esfuerzo` en `pruebas.tsv`. Los hashes y números de dflash
+aparte y opcional. `--esfuerzo low|high`: por defecto `high` con dflash (en
+`pruebas_q4.py` y `verif_exacta_q4.py`, también con `--es`; DECISIONES fila 42: el dueño
+codifica con thinking medio y el Qwen4 no tiene medio, así que alto) y `low` en base y
+`mtpN` (los hashes de la candidata); la coherencia va siempre con `low`. La fila
+`textos` dice siempre el nivel. El 2,41 de tokens por paso de ESTADO se midió con
+`low`: no se compara con las corridas `high`. Columnas `idioma` y `esfuerzo` en
+`pruebas.tsv`. Los hashes y números de dflash
 anteriores (castellano) no se comparan con estos. Base y `mtpN` siguen en castellano
 (los hashes de la candidata). Prueba CPU: `test_pruebas_q4.py` (`test_idioma_de_la_bateria`,
 `test_usar_textos_y_volver`, `test_textos_en_largos` con el tokenizer real,
-`test_esfuerzo_en_la_plantilla`) y la combinada de la candidata con la toma:
+`test_esfuerzo_en_la_plantilla`, `test_esfuerzo_por_defecto_high_con_dflash`) y la combinada de la candidata con la toma:
 `test_todas_las_llaves_q4_cpu.py::test_candidata_con_el_tap_attn_in_next` (tanda B, 1
 y 8 filas). Fila 16 del TODO, en este orden y de a una corrida:
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/lanzar_q4.py pruebas test_pruebas_q4.py test_todas_las_llaves_q4_cpu.py test_q4_taps.py --tanda decisiones --cpu --exigir-limpio --fondo
-    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py dflash --candidata --tap-hc attn_in_next --esfuerzo high --exigir-limpio --fondo
-    .venv/bin/python tools/idiotsavant/qwen4_looped/verif_exacta_q4.py dflash --candidata --tap-hc attn_in_next --esfuerzo high --exigir-limpio --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/verif_exacta_q4.py dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo
 
 La segunda es el control (la misma toma leída por la HC int8 en la verificación): la
 diferencia de tokens por paso entre las dos es lo que vale releer en bf16 (*estimado*
