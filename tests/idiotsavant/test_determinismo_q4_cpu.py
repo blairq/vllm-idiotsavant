@@ -441,32 +441,3 @@ def test_llave_moe_orden_sk_y_su_fila(monkeypatch):
     monkeypatch.setenv("VLLM_Q4_MOE_ORDEN_ESTABLE", "1")
     with pytest.raises(ValueError, match="excluyentes"):
         moe_q4.al_cargar_91()
-
-
-# ───────────── kernel_q4.py: lanzador de pruebas de kernel por el panel ─────────────
-def test_kernel_q4_resumen_y_veredicto():
-    import kernel_q4 as kq
-
-    texto = "fila sk91 T=1 ...\n..F.\n2 failed, 9 passed, 1 skipped in 3.1s\n"
-    c = kq.resumen(texto)
-    assert c == {"passed": 9, "failed": 2, "skipped": 1, "error": 0}
-    bien, fila = kq.veredicto("test_sk91.py", c, 1)
-    assert not bien and fila == ("kernel test_sk91.py MAL 9 passed, 2 failed, "
-                                 "1 skipped")
-    bien, fila = kq.veredicto("test_sk91.py", kq.resumen("11 passed in 2s"), 0)
-    assert bien and fila.startswith("kernel test_sk91.py ok  11 passed")
-    assert not kq.veredicto("x", kq.resumen("1 skipped in 1s"), 0)[0]   # nada paso
-    assert kq.veredicto("x", kq.resumen("3 passed"), 124)[1].endswith("(paso el tope)")
-    assert kq.resumen("1 passed, 2 errors in 1s")["error"] == 2
-
-
-def test_kernel_q4_sin_fondo_no_corre(monkeypatch):
-    import kernel_q4 as kq
-
-    monkeypatch.delenv("Q4_KERNEL_FONDO", raising=False)
-    monkeypatch.setattr(sys, "argv", ["kernel_q4.py", "test_sk91.py"])
-    with pytest.raises(SystemExit, match="--fondo"):
-        kq.main()
-    monkeypatch.setattr(sys, "argv", ["kernel_q4.py", "no_existe.py", "--fondo"])
-    with pytest.raises(SystemExit, match="no existe"):
-        kq.main()

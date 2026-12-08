@@ -379,3 +379,18 @@ def test_todo_tiene_las_18_filas_y_ningun_funciona_sin_registro():
         assert f[3] in ("pendiente", "en la placa", "FUNCIONA", "FALLA"), f
         if f[3] == "FUNCIONA":
             assert re.search(r"datos/t/\S+\.log", f[4]), f"FUNCIONA sin registro: {f}"
+
+
+def test_toda_prueba_por_el_panel():
+    """Fila 40: "todo todo todo test va siempre por el panel"; "y todo proceso largo
+    tambien siempre por el panel". COMO_PROBAR.md tiene la regla escrita y ningun
+    comando con pytest suelto; la fila esta en el registro."""
+    como = (DECISIONES.parent / "COMO_PROBAR.md").read_text()
+    assert "todo todo todo test va siempre por el panel" in como
+    assert "y todo proceso largo tambien siempre por el panel" in como
+    sueltos = [c for c in re.findall(r"`([^`]*)`", como)
+               if re.search(r"(-m pytest|^pytest |\bpytest -)", c)]
+    assert not sueltos, f"pytest suelto en COMO_PROBAR.md: {sueltos}"
+    assert "lanzar_q4.py pruebas" in como
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 40 |")]
+    assert fila and "todo todo todo test va siempre por el panel" in fila[0]

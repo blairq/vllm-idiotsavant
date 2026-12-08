@@ -351,8 +351,10 @@ def correr_paso(
         corte = nuevo.rfind(b"\n") + 1
         leido += corte
         for linea in nuevo[:corte].decode(errors="replace").splitlines():
-            if re.search(filas, linea):
-                panel.anotar(plano(linea))
+            m = re.search(filas, linea)
+            if m:  # con un grupo ``fila``, solo eso (pytest -s la pega a sus puntos)
+                texto = m.group("fila") if "fila" in m.groupdict() else linea
+                panel.anotar(plano(texto))
 
     try:
         while proc.poll() is None:
