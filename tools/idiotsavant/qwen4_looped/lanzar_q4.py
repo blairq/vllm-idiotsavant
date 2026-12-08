@@ -75,6 +75,10 @@ TANDAS: dict[str, tuple[str, ...]] = {
                 "test_chat_ids_q4.py", "test_pensar_q4.py", "test_huella_27b.py"),
     "opencode": ("test_opencode_q4.py",),
     "dflash2_entrenar": ("test_dflash2_entrenar_cpu.py",),
+    "fabrica": ("test_fabrica_q4.py",),
+    "rsi": ("test_rsi_q4_cpu.py",),
+    "ajuste": ("test_ajuste_datos_q4_cpu.py", "test_entrenar_ajuste_q4_cpu.py",
+               "test_ajuste_repartido_q4_cpu.py"),
     "ple_lugar": ("test_ple_lugar_q4_cpu.py", "test_ple_int4_q4.py",
                   "test_decisiones_q4.py", "test_huella_27b.py"),
     "borrador_muestreo": ("test_borrador_muestreo_q4_cpu.py", "test_rapidas_q4_cpu.py",
@@ -167,6 +171,30 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "repo_hf": Herramienta("repo_hf_q4.py", False,
                            "carpeta servible del repo HF con enlaces duros a la "
                            "candidata: armar o verificar"),
+    "fabrica_tareas": Herramienta("fabrica_tareas_q4.py", False,
+                                  "fabrica: tareas de juguete o de SWE-smith ya "
+                                  "bajadas al formato propio"),
+    "fabrica_juez": Herramienta("fabrica_juez_q4.py", False,
+                                "fabrica: validar tareas o juzgar intentos, en caja"),
+    "fabrica_exportar": Herramienta("fabrica_exportar_q4.py", False,
+                                    "fabrica: intentos que pasan a JSONL de ajuste"),
+    "fabrica_imagen": Herramienta("fabrica_correr_q4.py", False,
+                                  "fabrica: exporta la raiz de una imagen ya bajada "
+                                  "(exportar-imagen; correr va con su --fondo)"),
+    "fabrica_rsr": Herramienta("fabrica_rsr_q4.py", False,
+                               "fabrica RSR: descubrir, exportar y estimar en CPU "
+                               "(planificar, revisar y reejecutar van con su "
+                               "--fondo)"),
+    "ajuste_datos": Herramienta("ajuste_datos_q4.py", False,
+                                "ventanas de agente -> ids y mascara de perdida"),
+    "entrenar_ajuste": Herramienta("entrenar_ajuste_q4.py", True,
+                                   "LoRA del ajuste (--modo una-placa o repartido)",
+                                   modelo=True),
+    "rsi": Herramienta("rsi_q4.py", False,
+                       "RSI: chequear, estimar, estado, resumen, op y correr "
+                       "--simular (correr con el modelo va con su --fondo)"),
+    "fusionar_ajuste": Herramienta("fusionar_ajuste_q4.py", False,
+                                   "adaptador LoRA -> base bf16 fusionada"),
 }
 
 

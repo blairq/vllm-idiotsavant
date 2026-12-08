@@ -937,7 +937,11 @@ def version_opencode() -> str | None:
 
 
 def modelos_servidos(url: str) -> list[str]:
-    with urllib.request.urlopen(url.rstrip("/") + "/v1/models", timeout=10) as r:
+    from opencode_red import cabecera_clave
+
+    req = urllib.request.Request(url.rstrip("/") + "/v1/models",
+                                 headers=cabecera_clave())
+    with urllib.request.urlopen(req, timeout=10) as r:
         return [m.get("id") for m in json.loads(r.read()).get("data", [])]
 
 

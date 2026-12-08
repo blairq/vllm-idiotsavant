@@ -575,3 +575,40 @@ def test_calibrar_y_cuantizar_a_la_vez_dan_lo_mismo(chico, tmp_path):
             assert torch.equal(a[k], b[k]), (i, k)
         assert not (t / f"capa_{i:02d}" / "hess.pt").exists()
         assert (t / f"capa_{i:02d}" / "hess.sha256").exists()
+
+
+def test_reusar_expertos_copia_los_w4_y_cuantiza_el_resto(chico, tmp_path):
+    """``--reusar-expertos`` (camino de las vueltas de rsi_q4.py): los expertos de
+    cada capa salen bit a bit del checkpoint dado, sin su GPTQ, y las demas lineales
+    se cuantizan con la calibracion de ``--trabajo``. Con una fuente de expertos
+    alterada se ve que se copian (no se recalculan); con la fuente original, la
+    salida es la misma que la de la corrida completa. La clave cambia con la opcion:
+    una capa hecha sin ella se rehace."""
+    import shutil
+
+    fuente = tmp_path / "fuente"
+    shutil.copytree(chico.salida, fuente)
+    pref = f"{PREF}layers.0.mlp.experts"
+    tens = leer(fuente / "capa_00.safetensors")
+    clave_e = sorted(k for k in tens if k.startswith(pref))[0]
+    tens[clave_e] = torch.zeros_like(tens[clave_e])
+    cuant.guardar(tens, str(fuente / "capa_00.safetensors"))
+    for nombre, origen in (("alterada", fuente), ("original", chico.salida)):
+        t, s = tmp_path / f"t_{nombre}", tmp_path / f"s_{nombre}"
+        shutil.copytree(chico.trabajo, t)
+        correr(chico, "cuantizar", "--conservar-hessianas", "--reusar-expertos",
+               str(origen), trabajo=t, salida=s)
+        for i in range(CAPAS):
+            a = leer(s / f"capa_{i:02d}.safetensors")
+            b = leer(origen / f"capa_{i:02d}.safetensors")
+            c = leer(chico.salida / f"capa_{i:02d}.safetensors")
+            assert a.keys() == c.keys()
+            for k in a:
+                if ".mlp.experts" in k:
+                    assert torch.equal(a[k], b[k]), (nombre, i, k)
+                else:
+                    assert torch.equal(a[k], c[k]), (nombre, i, k)
+            info = json.loads((t / f"capa_{i:02d}" / "informe.json").read_text())
+            assert info["expertos"] == "reusados"
+    assert not torch.equal(leer(tmp_path / "s_alterada" / "capa_00.safetensors")[
+        clave_e], leer(chico.salida / "capa_00.safetensors")[clave_e])

@@ -878,8 +878,14 @@ def lm_head_cabeza(peso, variante: str, carpeta: str, tp: int,
 
 
 @torch.no_grad()
-def cuantizar_capa(capa, i: int, ac: Acumulador, plan: Plan, dev, lote: int = 16):
+def cuantizar_capa(capa, i: int, ac: Acumulador, plan: Plan, dev, lote: int = 16,
+                   expertos: dict | None = None):
     """GPTQ de las lineales de la capa i (modulo `capa`) con las Hessianas de `ac`.
+
+    Args:
+        expertos: tensores W4 ya hechos de los expertos de esta capa (nombres del
+            checkpoint, ``...mlp.experts...``): se usan tal cual en vez del GPTQ de
+            los expertos (el ajuste LoRA no los toca y se entrena contra ellos).
 
     Returns:
         (tensores con los nombres del checkpoint, informe con el error de pesos y de
@@ -903,6 +909,14 @@ def cuantizar_capa(capa, i: int, ac: Acumulador, plan: Plan, dev, lote: int = 16
         err_s[nombre] = float(cuant.error_salida(W, Wd, H))
     info = {"error_pesos": err_w, "error_salida": err_s}
     if plan.r.pesos != "w4":
+        return tens, info
+    if expertos is not None:
+        pref_e = pref + "mlp.experts"
+        propios = {k: v for k, v in expertos.items() if k.startswith(pref_e)}
+        if not propios:
+            raise ValueError(f"capa {i}: no hay expertos para reusar")
+        tens.update(propios)
+        info["expertos"] = "reusados"
         return tens, info
     expertos = capa.mlp.experts
     QS, info_e = {}, {}
