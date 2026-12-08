@@ -18,7 +18,10 @@ Garantiza:
 - el lazo entero: filas, métricas, adaptador en formato peft, y una corrida cortada y
   retomada da el mismo adaptador, bit a bit, que una sin cortar; un estado de otra
   corrida se rechaza;
-- la fusión (por índice y completa) da en el forward lo mismo que base + LoRA, y escribe
+- la selección del indexador que el entrenador instala en transformers es la del
+  servidor (``topk_estable`` de ``ops/qsa.py`` y SK-95), empates incluidos;
+- la fusión (por índice y completa) da en el forward lo mismo que base + LoRA (fp64 con
+  elecciones impuestas ≤ 1e-10; fp32 libre ≤ 1e-4 sin elecciones distintas), y escribe
   solo lo tocado (por índice).
 
 No prueba la placa, bf16, el checkpoint real ni la tabla PLE en la RAM con una placa.
@@ -45,6 +48,8 @@ import adaptador_q4 as ad  # noqa: E402
 import entrenar_ajuste_q4 as ea  # noqa: E402
 import fusionar_ajuste_q4 as fa  # noqa: E402
 import modelo_chico as fijo  # noqa: E402
+import referencia  # noqa: E402,F401  (cambia el top-k al importarse: antes de instalar)
+import topk_q4  # noqa: E402
 
 CPU = torch.device("cpu")
 
@@ -55,6 +60,65 @@ def _un_hilo():
     torch.set_num_threads(1)
     yield
     torch.set_num_threads(hilos)
+
+
+@pytest.fixture(autouse=True)
+def _topk_del_servidor():
+    """Todos los forwards de este archivo con la selección del servidor, como el
+    entrenador."""
+    previo = q4.select_topk_indices
+    topk_q4.instalar()
+    yield
+    q4.select_topk_indices = previo
+
+
+def test_topk_igual_al_servidor():
+    """``topk_q4.topk_estable`` (la que el entrenador pone en transformers) elige el
+    mismo conjunto que ``topk_estable`` del servidor y que la emulación de SK-95, con
+    empates en 0.0 y -0.0, largos menores y mayores que k y basura fuera del largo; y
+    es la que llama el forward de transformers."""
+    import sk95_emu
+
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as Q
+
+    g = torch.Generator().manual_seed(0)
+    filas, cols, empatadas = 0, 0, 0
+    for k, ancho in ((8, 40), (128, 300), (512, 1100)):
+        n = 64
+        vals = torch.randn(n, ancho, generator=g).relu()  # mitad en 0.0
+        pocos = torch.randint(0, 3, (n, ancho), generator=g).float()
+        vals = torch.where(torch.rand(n, ancho, generator=g) < 0.5, vals, pocos)
+        vals[torch.rand(n, ancho, generator=g) < 0.2] = -0.0
+        largos = torch.randint(0, ancho + 1, (n,), generator=g, dtype=torch.int32)
+        largos[:4] = torch.tensor([0, 1, k, k + 1], dtype=torch.int32)
+        col = torch.arange(ancho)
+        fuera = col[None, :] >= largos[:, None]
+        basura = vals.masked_fill(fuera, 1e9)  # el servidor no mira fuera del largo
+        puntajes = vals.masked_fill(fuera, float("-inf"))  # como transformers
+        topk_q4.reiniciar()
+        nuestro = topk_q4.topk_estable(puntajes, k)
+        empatadas += topk_q4.EMPATES["empatan"]
+        kk = min(k, ancho)
+        nuestro = torch.where(nuestro < 0, ancho, nuestro).sort(-1).values
+        nuestro = torch.where(nuestro == ancho, -1, nuestro).to(torch.int32)
+        servidor = torch.empty(n, kk, dtype=torch.int32)
+        Q.topk_estable(basura, largos, k, servidor)
+        sk95 = sk95_emu.seleccion(basura.numpy(), largos.numpy(), k)[:, :kk]
+        assert torch.equal(nuestro, servidor), k
+        assert np.array_equal(nuestro.numpy(), sk95), k
+        filas += n
+        cols += ancho
+    assert empatadas > 0, "la prueba no tiene empates en el corte"
+    assert q4.select_topk_indices is topk_q4.topk_estable
+    # el forward de transformers pasa por ella
+    topk_q4.reiniciar()
+    with torch.no_grad():
+        _modelo()(input_ids=torch.from_numpy(np.load(fijo.DIR / "ventanas.npy")))
+    e = dict(topk_q4.EMPATES)
+    assert e["consultas"] > 0 and e["eligen"] > 0
+    print(f"fila ajuste prueba topk ok igual al servidor (ops/qsa.py topk_estable) y a "
+          f"SK-95 (emulación) en {filas} filas, {empatadas} con empate en el corte; "
+          f"forward del chico: {topk_q4.texto_empates()}")
 
 
 def _modelo(base=fijo.DIR, dtype=torch.float32):
@@ -384,7 +448,9 @@ def test_lazo_cortado_y_retomado_da_lo_mismo(tmp_path, capsys):
         assert torch.equal(ta[n][0], tb[n][0]) and torch.equal(ta[n][1], tb[n][1]), n
     assert ca["r"] == 16 and ca["lora_alpha"] == 32 and len(ca["target_modules"]) == 50
     assert any(float(b.abs().max()) > 0 for _, b in ta.values())
-    for linea in ("fila ajuste datos ok  6 ventanas", "fila ajuste modelo ok ",
+    assert q4.select_topk_indices is topk_q4.topk_estable
+    for linea in ("fila ajuste topk ok  topk_q4.topk_estable",
+                  "fila ajuste datos ok  6 ventanas", "fila ajuste modelo ok ",
                   "fila ajuste validacion paso 0 ok", "fila ajuste paso 3/3 ok",
                   "fila ajuste validacion paso 3 ok", "fila ajuste resumen ok "):
         assert linea in out, linea
@@ -392,6 +458,7 @@ def test_lazo_cortado_y_retomado_da_lo_mismo(tmp_path, capsys):
              .splitlines() if '"paso"' in x]
     assert [p["paso"] for p in pasos] == [1, 2, 3]
     assert all(p["tokens_s"] > 0 and p["rss_gib"] > 0 for p in pasos)
+    assert all(p["indexador"]["consultas"] > 0 for p in pasos)
     assert sorted(p.name for p in (tmp_path / "a" / "estado").glob("paso-*")) == [
         "paso-00001", "paso-00002", "paso-00003"]
     with pytest.raises(SystemExit, match="otra corrida"):
@@ -408,7 +475,6 @@ def _cargar_por_indice(d: pathlib.Path, dtype=torch.float32):
     expertos y la tabla PLE armados como los arma ``referencia``."""
     import re
 
-    import referencia
     from safetensors import safe_open
 
     mapa = json.loads((d / fa.INDICE).read_text())["weight_map"]
@@ -430,129 +496,85 @@ def _cargar_por_indice(d: pathlib.Path, dtype=torch.float32):
     return m.eval()
 
 
-def test_fusion_da_lo_que_base_mas_lora(tmp_path, capsys):
-    base = tmp_path / "base32"
-    _modelo().save_pretrained(base, max_shard_size="1MB")
-    modelo = _modelo(base)
+def _fusionados(d: pathlib.Path, dtype):
+    """Base del chico en ``dtype`` con una LoRA al azar (A y B en ``dtype``), y las dos
+    fusiones: por índice (leída como ``referencia.Pesos``) y completa (leída con
+    from_pretrained). Devuelve (base+LoRA, base sola, {nombre: fusionado})."""
+    base = d / "base"
+    _modelo(dtype=dtype).save_pretrained(base, max_shard_size="1MB")
+    modelo = _modelo(base, dtype)
     loras = ad.poner(modelo, 16, 32, 0)
+    modelo.to(dtype)
     _azar_b(loras, escala=0.05)
-    ad.guardar(tmp_path / "adaptador", loras, 16, 32, "chico")
+    ad.guardar(d / "adaptador", loras, 16, 32, "chico")
+    for nombre, extra in (("indice", []), ("completo", ["--completo"])):
+        fa.main(["--base", str(base), "--adaptador", str(d / "adaptador"),
+                 "--salida", str(d / nombre), "--libre-min-gib", "0", *extra])
+    fus = {"indice": _cargar_por_indice(d / "indice", dtype),
+           "completo": _modelo(d / "completo", dtype)}
+    sola = _modelo(base, dtype)
+    if dtype == torch.float64:  # grouped_mm no acepta fp64
+        for m in (modelo, sola, *fus.values()):
+            m.set_experts_implementation("eager")
+    return modelo, sola, fus
+
+
+def _logits(modelo, ids, sel: "_Selecciones", modo: str):
+    assert q4.select_topk_indices is topk_q4.topk_estable, topk_q4.descripcion()
+    with sel.puesto(), torch.no_grad():
+        sel.reiniciar(modo)
+        return modelo(input_ids=ids).logits
+
+
+def test_fusion_da_lo_que_base_mas_lora(tmp_path, capsys):
+    """Criterio (aprobado el 08-12): el mismo top-k (el del servidor) en todos los
+    forwards; en fp64 (pesos, adaptador, fusión y forward), con las elecciones discretas
+    de base+LoRA impuestas, logits a ≤ 1e-10; en fp32, sin imponer nada, 0 elecciones
+    distintas y logits a ≤ 1e-4. Las dos salidas, por índice y completa."""
     ids = torch.from_numpy(np.load(fijo.DIR / "ventanas.npy"))
-    with torch.no_grad():
-        esperado = modelo(input_ids=ids).logits
-        sin = _modelo(base)(input_ids=ids).logits
-    fa.main(["--base", str(base), "--adaptador", str(tmp_path / "adaptador"),
-             "--salida", str(tmp_path / "f"), "--libre-min-gib", "0"])
-    fa.main(["--base", str(base), "--adaptador", str(tmp_path / "adaptador"),
-             "--salida", str(tmp_path / "fc"), "--completo", "--libre-min-gib", "0"])
+    sel = _Selecciones()
+    # fp32, elecciones libres
+    modelo, sola, fus = _fusionados(tmp_path / "fp32", torch.float32)
     out = capsys.readouterr().out
-    with torch.no_grad():
-        por_indice = _cargar_por_indice(tmp_path / "f")(input_ids=ids).logits
-        completo = _modelo(tmp_path / "fc")(input_ids=ids).logits
-    efecto = float((esperado - sin).abs().max())
-    d1 = float((por_indice - esperado).abs().max())
-    d2 = float((completo - esperado).abs().max())
-    print(f"fila ajuste prueba fusion-medida --- efecto de la LoRA {efecto:.6f}; dif. "
-          f"máx fusionado-(base+LoRA) {d1:.6e} (por índice), {d2:.6e} (completo)")
+    esperado = _logits(modelo, ids, sel, "anotar")
+    efecto = float((esperado - _logits(sola, ids, _Selecciones(), "libre")).abs().max())
+    d32, dist32 = {}, {}
+    for nombre, m in fus.items():
+        d32[nombre] = float((_logits(m, ids, sel, "libre") - esperado).abs().max())
+        dist32[nombre] = sel.distintas()
+    # fp64, elecciones de base+LoRA impuestas
+    modelo64, _, fus64 = _fusionados(tmp_path / "fp64", torch.float64)
+    sel64 = _Selecciones()
+    d64, dist64 = {}, {}
+    with _todo_en_doble() as vigia:
+        esperado64 = _logits(modelo64, ids, sel64, "anotar")
+        for nombre, m in fus64.items():
+            libre = _logits(m, ids, sel64, "libre")
+            dist64[nombre] = sel64.distintas()
+            d64[nombre] = (float((_logits(m, ids, sel64, "fijar") - esperado64)
+                                 .abs().max()),
+                           float((libre - esperado64).abs().max()))
+    print(f"fila ajuste prueba fusion-medida --- efecto de la LoRA {efecto:.4f}; fp32 "
+          "libre: " + ", ".join(f"{n} {d32[n]:.2e} ({dist32[n]})" for n in d32)
+          + "; fp64 impuestas (libre): " + ", ".join(
+              f"{n} {d64[n][0]:.2e} ({d64[n][1]:.2e}, {dist64[n]})" for n in d64))
     assert efecto > 1e-2, "la LoRA no cambia nada: la prueba no prueba"
-    assert d1 <= 1e-4 and d2 <= 1e-4, (d1, d2)
-    escritos = [p for p in (tmp_path / "f").iterdir() if not p.is_symlink()]
+    assert not vigia.simples, vigia.simples
+    for n in fus:
+        assert not any(dist32[n].values()), (n, dist32[n])
+        assert d32[n] <= 1e-4, (n, d32[n])
+        assert d64[n][0] <= 1e-10, (n, d64[n])
+    d = tmp_path / "fp32" / "indice"
+    escritos = [p for p in d.iterdir() if not p.is_symlink()]
     nuevos = [p for p in escritos if p.name.startswith("ajuste-")]
     assert nuevos and all(p.name in (fa.INDICE, "manifiesto_ajuste.json") or p in nuevos
                           for p in escritos)
-    man = json.loads((tmp_path / "f" / "manifiesto_ajuste.json").read_text())
+    man = json.loads((d / "manifiesto_ajuste.json").read_text())
     assert len(man["cambio_relativo"]) == 50 and man["escala"] == 2.0
     assert "fila fusion salida ok  50 tensores" in out
-    print(f"fila ajuste prueba fusion ok base+LoRA contra fusionado: dif. máx "
-          f"{d1:.1e} (por índice), {d2:.1e} (completo); efecto de la LoRA {efecto:.2f}"
-          f"; {len(nuevos)} archivos nuevos y el resto enlazado")
-
-
-def _por_capa(modelo, ids):
-    """(logits, salida de cada capa) de un forward sin gradiente."""
-    salidas = []
-    ganchos = [c.register_forward_hook(
-        lambda m, a, o: salidas.append((o[0] if isinstance(o, tuple) else o).detach()))
-        for c in modelo.model.layers]
-    try:
-        with torch.no_grad():
-            logits = modelo(input_ids=ids).logits
-    finally:
-        for h in ganchos:
-            h.remove()
-    return logits, salidas
-
-
-def _separacion(a, b, umbral):
-    """(dif. máx de los logits, por capa, primera capa por encima del umbral)."""
-    (la, ca), (lb, cb) = a, b
-    capas = [float((x - y).abs().max()) for x, y in zip(ca, cb, strict=True)]
-    primera = next((i for i, d in enumerate(capas) if d > umbral), None)
-    return float((la - lb).abs().max()), capas, primera
-
-
-def _texto_capas(capas):
-    return " ".join(f"{d:.1e}" for d in capas)
-
-
-def test_fusion_diagnostico(tmp_path):
-    """Diagnóstico de la diferencia fusionado contra base+LoRA (filas ``---``, sin
-    criterio): (1) en fp32 con el top-k del indexador de transformers y con el estable
-    de ``referencia``, y la mezcla de los dos (la configuración de la prueba de fusión,
-    que importa ``referencia`` entre un forward y el otro); elecciones distintas y la
-    diferencia con las elecciones de base+LoRA impuestas al fusionado; (2) todo en fp64
-    (pesos, adaptador, fusión y forward). Por capa: dónde se separan."""
-    import referencia
-
-    topk_tf, topk_est = referencia._topk_de_transformers, referencia._topk_estable
-    ids = torch.from_numpy(np.load(fijo.DIR / "ventanas.npy"))
-    sel = _Selecciones()
-    previo = q4.select_topk_indices
-    try:
-        for nombre_dtype, dtype in (("fp32", torch.float32), ("fp64", torch.float64)):
-            d = tmp_path / nombre_dtype
-            base = d / "base"
-            _modelo(dtype=dtype).save_pretrained(base, max_shard_size="1MB")
-            modelo = _modelo(base, dtype)
-            modelo.set_experts_implementation("eager")
-            loras = ad.poner(modelo, 16, 32, 0)
-            if dtype == torch.float64:
-                modelo.double()
-            _azar_b(loras, escala=0.05)
-            ad.guardar(d / "adaptador", loras, 16, 32, "chico")
-            fa.main(["--base", str(base), "--adaptador", str(d / "adaptador"),
-                     "--salida", str(d / "f"), "--libre-min-gib", "0"])
-            fus = _cargar_por_indice(d / "f", dtype)
-            fus.set_experts_implementation("eager")
-            doble = _todo_en_doble() if dtype == torch.float64 \
-                else contextlib.nullcontext()
-            umbral = 1e-5 if dtype == torch.float32 else 1e-10
-            with doble:
-                medidas = {}
-                for nombre_topk, ft_a, ft_b in (("transformers", topk_tf, topk_tf),
-                                                ("estable", topk_est, topk_est),
-                                                ("mezcla", topk_tf, topk_est)):
-                    q4.select_topk_indices = ft_a
-                    with sel.puesto():
-                        sel.reiniciar("anotar")
-                        a = _por_capa(modelo, ids)
-                    q4.select_topk_indices = ft_b
-                    with sel.puesto():
-                        sel.reiniciar("libre")
-                        b = _por_capa(fus, ids)
-                        distintas = sel.distintas()
-                        sel.reiniciar("fijar")
-                        c = _por_capa(fus, ids)
-                    medidas[nombre_topk] = (_separacion(a, b, umbral), distintas,
-                                            _separacion(a, c, umbral))
-            for nombre_topk, (libre, distintas, fija) in medidas.items():
-                print(f"fila ajuste prueba fusion-diag-{nombre_dtype}-{nombre_topk} "
-                      f"--- top-k del indexador {nombre_topk}: dif. máx logits "
-                      f"{libre[0]:.3e} (primera capa > {umbral:.0e}: {libre[2]}); "
-                      f"{distintas['router']} tokens con otros expertos, "
-                      f"{distintas['indexador']} consultas con otro top-k; con las "
-                      f"elecciones de base+LoRA impuestas {fija[0]:.3e} (primera capa: "
-                      f"{fija[2]}); por capa libre [{_texto_capas(libre[1])}] "
-                      f"impuestas [{_texto_capas(fija[1])}]")
-    finally:
-        q4.select_topk_indices = previo
+    peor64 = max(x[0] for x in d64.values())
+    print(f"fila ajuste prueba fusion ok fusionado contra base+LoRA, mismo top-k (el "
+          f"del servidor): fp64 con elecciones impuestas {peor64:.1e} (≤ 1e-10); "
+          f"fp32 libre {max(d32.values()):.1e} (≤ 1e-4) con 0 elecciones "
+          f"distintas; por índice y completo; efecto de la LoRA {efecto:.2f}; "
+          f"{len(nuevos)} archivos nuevos y el resto enlazado")

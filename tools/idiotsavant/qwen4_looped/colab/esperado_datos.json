@@ -1,0 +1,34 @@
+{
+  "_nota": "sha256 de lo que el camino del servidor (ajuste_datos_q4.py, commit 70df2fc62b) produjo con el dataset wolfiesch/omp-v3-sft-deepseek-flash@2882b3ec30069e271eb0734108279a11e91d3b5f y el tokenizer oficial Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920; ajuste_datos_q4.py --camino codificador --igual-que este archivo exige los mismos bytes",
+  "entradas": {
+    "entrenamiento": {
+      "archivo": "train.jsonl",
+      "sha256": "c5ed55546ae19e48aab207bba52e6e5618e7fdf3c8bdc6992fc1fbede424c948"
+    },
+    "validacion": {
+      "archivo": "validation.jsonl",
+      "sha256": "e697e2fb856e9816f3d3eb36d5b50dee08f3360858c862d94226d3faa17dabaa"
+    }
+  },
+  "opciones": {
+    "cierre_pensamiento": "no",
+    "esfuerzo": "high",
+    "excluir_maestros": "local-qwen4",
+    "largo_max": 20480,
+    "recorte": "descartar"
+  },
+  "salidas": {
+    "entrenamiento.ids.npy": "be84b1929ed31e039d3331ded3992493aa64262ba2197c888ea79ada069feddc",
+    "entrenamiento.mascara.npy": "fc8bcc205645ac4ef64bf8b2d68700cbeb6d6d09ef50379e632610f6f8f05312",
+    "entrenamiento.ventanas.jsonl": "8c059371b37428fd184869aa14fbf44cc252975a06d26e6797f523c222deaef8",
+    "validacion.ids.npy": "d7e9c598dc43d1ff3e375e6b5482255f25ab7bf5b8b2f071362821e0dd65f982",
+    "validacion.mascara.npy": "4dfe3d6baf71c96c887771ccc855b68dfb3a78d654050b36decec07aeeed2c41",
+    "validacion.ventanas.jsonl": "437f6acfa2357c702ffca9708acf8c23ea5a49c7f7ea472ea2ed3c76af4f1b7e"
+  },
+  "tokenizer": {
+    "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+    "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+    "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+    "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+  }
+}

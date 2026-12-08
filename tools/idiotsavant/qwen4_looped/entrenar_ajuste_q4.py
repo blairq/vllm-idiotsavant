@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -63,6 +64,7 @@ sys.path.insert(0, str(AQUI))
 
 import adaptador_q4 as ad  # noqa: E402
 import numpy as np  # noqa: E402
+import topk_q4  # noqa: E402
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 from torch.utils.checkpoint import checkpoint  # noqa: E402
@@ -394,6 +396,12 @@ def argumentos() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     a = argumentos().parse_args(argv)
+    # en todos los modos: el desempate del indexador es el del servidor (DECISIONES 56)
+    texto_topk = topk_q4.instalar()
+    print(f"fila ajuste topk {'ok ' if topk_q4.instalada() else 'MAL'} {texto_topk}",
+          flush=True)
+    if not topk_q4.instalada():
+        raise SystemExit("la selección del indexador no es la del servidor")
     if a.modo == "repartido":
         raise SystemExit("--modo repartido (2 o 3 RTX 3090, expertos en 4 bits): "
                          "pendiente; ver el informe de diseño")
@@ -442,7 +450,9 @@ def main(argv: list[str] | None = None) -> int:
           f"{len(loras)} lineales con LoRA r{a.rango} a{a.alfa:g}, {n_entr:,} "
           f"entrenables, {congelados:,} congelados; atención "
           f"{cfg_texto._attn_implementation}, expertos "
-          f"{getattr(cfg_texto, '_experts_implementation', None)}; carga "
+          f"{getattr(cfg_texto, '_experts_implementation', None)}, GDN "
+          f"{'fla' if importlib.util.find_spec('fla') else 'torch (sin fla: lento)'}"
+          f"; carga "
           f"{time.time() - t0:.0f} s; {texto_memoria(memoria(dev))}", flush=True)
     opt = torch.optim.AdamW(params, lr=a.tasa, betas=(0.9, 0.999),
                             weight_decay=a.peso_decaimiento, fused=cuda)
@@ -516,10 +526,14 @@ def main(argv: list[str] | None = None) -> int:
         tokens_s.append(ent / dt)
         perdidas.append(perdida)
         bien = math.isfinite(perdida) and math.isfinite(norma)
+        if not topk_q4.instalada():
+            raise SystemExit(f"paso {paso}: la selección del indexador cambió: "
+                             f"{topk_q4.descripcion()}")
         anotar({"paso": paso, "perdida": perdida, "tasa": tasa, "norma": norma,
                 "ventanas": len(grupo), "tokens": ent, "entrenados": n_tok,
                 "max_ventana": max(v.ids.numel() for v in grupo),
-                "segundos": round(dt, 2), "tokens_s": round(ent / dt), **mem})
+                "segundos": round(dt, 2), "tokens_s": round(ent / dt),
+                "indexador": dict(topk_q4.EMPATES), **mem})
         print(f"fila ajuste paso {paso}/{total} {'ok ' if bien else 'MAL'} pérdida "
               f"{perdida:.4f} (n {n_tok:,}) tasa {tasa:.2e} norma {norma:.3f}; "
               f"{dt:.1f} s, {ent / dt:,.0f} tok/s ({ent:,} tokens, ventana máx "
@@ -548,7 +562,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fila ajuste resumen {'ok ' if paso == total else '---'} {hechos} pasos "
               f"en esta corrida (hasta el {paso} de {total}); s/paso mediana {med:.1f}"
               f", tok/s mediana {sorted(tokens_s)[len(tokens_s) // 2]:,.0f}; pérdida "
-              f"{perdidas[0]:.4f} -> {perdidas[-1]:.4f}; {texto_memoria(mem)}"
+              f"{perdidas[0]:.4f} -> {perdidas[-1]:.4f}; {texto_memoria(mem)}; "
+              f"{topk_q4.texto_empates()} (con el recálculo, cada consulta cuenta 2 "
+              "veces en el entrenamiento)"
               + ("; adaptador en " + str(a.salida / "adaptador")
                  if paso == total else ""), flush=True)
     metricas.close()
