@@ -229,3 +229,126 @@ def test_agente_respuestas_buenas_pasan():
         assert r == "ok", (t["id"], detalle)
     assert len(T.AGENTE) == T.CUANTAS["agente"]
     assert len(T.ESPANOL) == T.CUANTAS["espanol"]
+
+
+def test_ramas_de_la_plantilla_real():
+    """La plantilla del Qwen4 servido: medium y max se rechazan; off, low, high y
+    xhigh caen en su propia rama; sin repetidos entre los admitidos."""
+    import candado_gpu
+
+    ruta = candado_gpu.datos() / "q4-tok-oficial"
+    if not ruta.exists():
+        pytest.skip(f"sin {ruta}")
+    from transformers import AutoTokenizer
+
+    tk = AutoTokenizer.from_pretrained(ruta, trust_remote_code=True)
+    r = pq.ramas(tk, ["off", "low", "medium", "high", "xhigh", "max"])
+    assert r["off"][0] == "off con <think></think>"
+    assert r["low"][0] == "low" and r["high"][0] == "high"
+    assert r["xhigh"][0] == "xhigh"
+    assert r["medium"][0] is None and "unsupported" in r["medium"][1]
+    assert r["max"][0] is None
+
+
+def test_iguales():
+    prompts = {("a", "t1"): [1], ("b", "t1"): [1], ("c", "t1"): [2],
+               ("a", "t2"): [3], ("b", "t2"): [3], ("c", "t2"): [3]}
+    assert pq.iguales(prompts, ["a", "b", "c"], ["t1", "t2"]) == ["a=b"]
+
+
+import pensar_cortadas as PC  # noqa: E402
+
+SIN_REPETIR = " ".join(f"paso{i}" for i in range(3000))
+PARRAFO = ("Let me reconsider the boundary case where the list is empty and the "
+           "function must return zero; checking the loop invariant again carefully "
+           "before writing the final code for the solution, just to be sure. ")
+assert len(PARRAFO) >= 200
+
+
+def test_loop_literal():
+    """Un tramo de >= 200 caracteres repetido >= 3 veces en el ultimo tercio."""
+    assert not PC.loop_literal(SIN_REPETIR)
+    assert PC.loop_literal(SIN_REPETIR + PARRAFO * 3)
+    assert not PC.loop_literal(SIN_REPETIR + PARRAFO * 2)
+    assert not PC.loop_literal(PARRAFO * 3 + SIN_REPETIR)
+    assert PC.loop_literal(SIN_REPETIR + "ab" * 400)
+    assert PC.clase("", SIN_REPETIR + PARRAFO * 4) == PC.LOOP
+    assert PC.clase(SIN_REPETIR, "") == PC.LARGO
+
+
+def test_cortadas_de_una_corrida(tmp_path, capsys):
+    """La herramienta lee resultados.jsonl y los adjuntos, clasifica solo las
+    cortadas y deja una fila por nivel y por nivel y grupo."""
+    filas = [("funcion/a", "funcion", "high", True, SIN_REPETIR + PARRAFO * 5),
+             ("funcion/b", "funcion", "high", True, SIN_REPETIR),
+             ("lcb/c", "lcb", "high", True, SIN_REPETIR + PARRAFO * 3),
+             ("lcb/d", "lcb", "low", False, PARRAFO * 9)]
+    with (tmp_path / "resultados.jsonl").open("w") as f:
+        for i, g, n, cortada, pens in filas:
+            f.write(json.dumps({"id": i, "grupo": g, "nivel": n, "cortada": cortada,
+                                "pens": 1}) + "\n")
+            (tmp_path / "adjuntos" / n).mkdir(parents=True, exist_ok=True)
+            (tmp_path / "adjuntos" / n / PC.nombre_adjunto(i)).write_text(
+                f"# {i}\n# x\n\n=== pensamiento\n{pens}\n\n=== respuesta\nfin\n")
+    PC.main([str(tmp_path)])
+    salida = capsys.readouterr().out
+    assert "fila cortadas high   3: loop literal 2, largo sin repetir 1" in salida
+    assert "fila   cortadas high/funcion  2: loop literal 1" in salida
+    assert "fila   cortadas high/lcb      1: loop literal 1" in salida
+    assert "low" not in salida.split("detalle")[0]
+    lineas = (tmp_path / "cortadas.jsonl").read_text().splitlines()
+    assert [json.loads(x)["corte"] for x in lineas] == [PC.LOOP, PC.LARGO, PC.LOOP]
+    assert PC.leer_adjunto(tmp_path / "adjuntos" / "high" / "lcb_c.txt") == (
+        SIN_REPETIR + PARRAFO * 3, "fin")
+
+
+def test_cortada_lleva_su_clase(tmp_path):
+    f = correr_tarea(tmp_path, tarea_llamada(), "x", max_tokens=3)
+    assert f["cortada"] and f["corte"] == PC.LARGO
+    f = correr_tarea(tmp_path, tarea_llamada(), "x")
+    assert f["corte"] == ""
+
+
+def test_muestreo(tmp_path):
+    g = pq.muestreo("greedy", "high", 7)
+    assert g == {"temperature": 0.0, "seed": 7}
+    (tmp_path / "generation_config.json").write_text(json.dumps(
+        {"do_sample": True, "temperature": 1.0, "top_k": 20, "top_p": 0.95}))
+    gen = pq.config_generacion(tmp_path)
+    assert pq.muestreo("modelo", "low", 7, gen) == {
+        "temperature": 1.0, "top_k": 20, "top_p": 0.95, "seed": 7}
+    assert pq.muestreo("ficha", "off", 1)["presence_penalty"] == 1.5
+    assert pq.muestreo("ficha", "off", 1)["temperature"] == 0.7
+    assert pq.muestreo("ficha", "xhigh", 1)["temperature"] == 1.0
+    assert pq.muestreo("ficha", "low", 1)["presence_penalty"] == 0.0
+    p = pq.muestreo("greedy", "high", 1, repeticion=1.1, presencia=0.5)
+    assert p["repetition_penalty"] == 1.1 and p["presence_penalty"] == 0.5
+    (tmp_path / "generation_config.json").write_text(json.dumps(
+        {"temperature": 1.0, "top_k": 20, "top_p": 0.95}))
+    with pytest.raises(SystemExit):
+        pq.config_generacion(tmp_path)
+    extra = {"temperature": 1.0, "seed": 3}
+    cuerpo = {"temperature": 0, "prompt": [1]}
+    assert pq.cuerpo_con("/v1/completions", cuerpo, extra) == {
+        "temperature": 1.0, "prompt": [1], "seed": 3}
+    assert pq.cuerpo_con("/v1/otra", cuerpo, extra) == cuerpo
+    fila = pq.fila_muestreo("ficha", {"off": pq.muestreo("ficha", "off", 1)}, 0)
+    assert "presence_penalty=1.5" in fila and "preserve_thinking=True" in fila
+
+
+def test_tsv_con_columnas_viejas(tmp_path):
+    """Un pensar.tsv de la version anterior se reescribe con las columnas nuevas."""
+    ruta = tmp_path / "pensar.tsv"
+    ruta.write_text("fecha\tnivel\tacierto\nayer\thigh\t0.9000\n")
+    pq.escribir_tsv(ruta, {"fecha": "hoy", "muestreo": "ficha", "seed": 1}, "low",
+                    {"acierto": 0.5})
+    lineas = ruta.read_text().splitlines()
+    cab = lineas[0].split("\t")
+    assert cab == list(pq.COLUMNAS_TSV)
+    vieja = dict(zip(cab, lineas[1].split("\t"), strict=True))
+    nueva = dict(zip(cab, lineas[2].split("\t"), strict=True))
+    assert (vieja["fecha"], vieja["nivel"], vieja["acierto"]) == ("ayer", "high",
+                                                                  "0.9000")
+    assert vieja["muestreo"] == ""
+    assert (nueva["muestreo"], nueva["seed"], nueva["acierto"]) == ("ficha", "1",
+                                                                    "0.5000")

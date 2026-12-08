@@ -10,7 +10,10 @@ comprueba cada correccion con su respuesta buena; baja BFCL una vez (commit fijo
 ``datos/t/pensar/fuentes``. Deja ``tareas.json`` con la huella y el conteo.
 
 ``medir`` (placa): levanta vLLM como pruebas_q4.py (mismas llaves, ``--candidata``) y,
-por nivel, corre cada tarea de a una, greedy, con el mismo tope de tokens. Niveles de
+por nivel, corre cada tarea de a una (``--muestreo greedy|modelo|ficha``, ``--semilla``,
+``--repetition-penalty``, ``--presence-penalty``; fila ``muestreo`` con lo enviado y
+``preserve_thinking``), con el mismo tope de tokens. Las cortadas se clasifican en loop
+literal o largo sin repetir (pensar_cortadas.py). Niveles de
 la plantilla del Qwen4 (``encoding_qwen4.py``): ``off`` (prellena ``<think></think>``),
 ``low``, ``high`` y ``xhigh`` (un system "Reasoning effort is set to X." y ``<think>``
 abierto); sin ``reasoning_effort`` la plantilla usa ``high``. No hay ``medium``.
@@ -48,10 +51,13 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 
 import candado_gpu  # noqa: E402
 import pensar_caja  # noqa: E402
+import pensar_cortadas  # noqa: E402
 import pensar_tareas as T  # noqa: E402
 from panel_q4 import Panel, al_fondo, bajar  # noqa: E402
 
-NIVELES = ("off", "low", "high", "xhigh")
+# Los que se pueden pedir. La plantilla (encoding_qwen4.py) admite off, low, high y
+# xhigh; medium y max los rechaza con ValueError (fila prompts MAL, no se mide).
+NIVELES = ("off", "low", "medium", "high", "xhigh", "max")
 POR_DEFECTO = "off,low,high"
 MAX_TOKENS = 16384
 SEG_TAREA = 1800.0
@@ -64,11 +70,79 @@ VUELTAS = {
 COLUMNAS_TSV = ("fecha", "config", "commit", "huella", "nivel", "tareas", "ok",
                 "evaluadas", "cortadas", "acierto", "pens_media", "pens_mediana",
                 "pens_p90", "resp_media", "total_media", "seg_tarea", "tok_s",
-                "vueltas_media")
+                "vueltas_media", "cortadas_loop", "muestreo", "temperature", "top_p",
+                "top_k", "min_p", "presence_penalty", "repetition_penalty", "seed",
+                "preserve_thinking")
+MUESTREOS = ("greedy", "modelo", "ficha")
+SEMILLA = 20261207
+PRESERVE_THINKING = True
+# La ficha del modelo (huggingface.co/Qwen/Qwen4-35B-A3B): con pensamiento y sin el.
+FICHA = {
+    "pensando": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+                 "presence_penalty": 0.0, "repetition_penalty": 1.0},
+    "off": {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "min_p": 0.0,
+            "presence_penalty": 1.5, "repetition_penalty": 1.0},
+}
+DEL_MODELO = ("temperature", "top_k", "top_p")
+MODELO_SERVIR = "q4-w4"  # el de servir_q4.sh sin --modelo
 
 
 def carpeta(datos: pathlib.Path) -> pathlib.Path:
     return datos / "t" / "pensar"
+
+
+# ---------------------------------------------------------------- muestreo
+
+def config_generacion(modelo: pathlib.Path) -> dict:
+    """``temperature``, ``top_k`` y ``top_p`` del ``generation_config.json`` del
+    modelo servido; corta si falta alguno o si ``do_sample`` no es true."""
+    ruta = modelo / "generation_config.json"
+    if not ruta.exists():
+        raise SystemExit(f"--muestreo modelo: sin {ruta}")
+    g = json.loads(ruta.read_text())
+    faltan = [k for k in DEL_MODELO if k not in g]
+    if faltan or g.get("do_sample") is not True:
+        raise SystemExit(f"--muestreo modelo: {ruta} sin {faltan or 'do_sample true'}")
+    return {k: g[k] for k in DEL_MODELO}
+
+
+def muestreo(modo: str, nivel: str, semilla: int, generacion: dict | None = None,
+             repeticion: float | None = None, presencia: float | None = None
+             ) -> dict:
+    """Los parametros de muestreo que van en cada pedido de ``nivel``: ``greedy``
+    (temperatura 0), ``modelo`` (los del generation_config del servido) o ``ficha``
+    (``FICHA``, distinto con y sin pensamiento). ``seed`` siempre; las penalizaciones
+    pedidas pisan las del modo."""
+    if modo == "greedy":
+        p = {"temperature": 0.0}
+    elif modo == "modelo":
+        if generacion is None:
+            raise ValueError("muestreo modelo sin generation_config")
+        p = dict(generacion)
+    elif modo == "ficha":
+        p = dict(FICHA["off" if nivel == "off" else "pensando"])
+    else:
+        raise ValueError(f"muestreo {modo}")
+    p["seed"] = semilla
+    if repeticion is not None:
+        p["repetition_penalty"] = repeticion
+    if presencia is not None:
+        p["presence_penalty"] = presencia
+    return p
+
+
+def cuerpo_con(ruta: str, cuerpo: dict, extra: dict) -> dict:
+    """El cuerpo de un pedido con el muestreo encima (solo /v1/completions)."""
+    return {**cuerpo, **extra} if ruta == "/v1/completions" else cuerpo
+
+
+def fila_muestreo(modo: str, por_nivel: dict[str, dict], previos: int) -> str:
+    valores = "; ".join(
+        f"{n}: " + ", ".join(f"{k}={v}" for k, v in sorted(p.items()))
+        for n, p in por_nivel.items())
+    return (f"muestreo     ok  {modo} | {valores} | preserve_thinking="
+            f"{PRESERVE_THINKING} (tareas con turnos previos del asistente: "
+            f"{previos})")
 
 
 # ---------------------------------------------------------------- lectura
@@ -82,10 +156,40 @@ def marcas(tk) -> tuple[int, int]:
 def prompt(tk, mensajes: list[dict], herramientas, nivel: str) -> list[int]:
     ids = tk.apply_chat_template(mensajes, tools=herramientas,
                                  add_generation_prompt=True, tokenize=True,
-                                 reasoning_effort=nivel)
+                                 reasoning_effort=nivel,
+                                 preserve_thinking=PRESERVE_THINKING)
     if hasattr(ids, "keys"):
         ids = ids["input_ids"]
     return list(ids[0] if ids and isinstance(ids[0], list) else ids)
+
+
+EFECTIVO = re.compile(r"Reasoning effort is set to (\w+)\.")
+
+
+def ramas(tk, niveles: list[str]) -> dict[str, tuple[str | None, str]]:
+    """Por nivel pedido, la rama de la plantilla en que cae (el nivel que escribe en
+    "Reasoning effort is set to X." y si prellena ``<think></think>``), o None y el
+    error si la plantilla lo rechaza."""
+    mensajes = [{"role": "user", "content": "x"}]
+    out = {}
+    for n in niveles:
+        try:
+            texto = tk.apply_chat_template(mensajes, add_generation_prompt=True,
+                                           tokenize=False, reasoning_effort=n)
+        except ValueError as e:
+            out[n] = (None, str(e).strip().splitlines()[0])
+            continue
+        m = EFECTIVO.search(texto)
+        efectivo = m.group(1) if m else "sin instruccion"
+        cerrado = texto.endswith("<think></think>")
+        out[n] = (efectivo + (" con <think></think>" if cerrado else ""), "")
+    return out
+
+
+def iguales(prompts: dict, niveles: list[str], ids: list[str]) -> list[str]:
+    """Pares de niveles con el mismo prompt en todas las tareas."""
+    return [f"{x}={y}" for i, x in enumerate(niveles) for y in niveles[i + 1:]
+            if all(prompts[x, t] == prompts[y, t] for t in ids)]
 
 
 def revisar_prompt(tk, mensajes, herramientas, nivel: str, ids: list[int],
@@ -93,7 +197,8 @@ def revisar_prompt(tk, mensajes, herramientas, nivel: str, ids: list[int],
     """None si el prompt es el del nivel; si no, por que."""
     texto = tk.apply_chat_template(mensajes, tools=herramientas,
                                    add_generation_prompt=True, tokenize=False,
-                                   reasoning_effort=nivel)
+                                   reasoning_effort=nivel,
+                                   preserve_thinking=PRESERVE_THINKING)
     if nivel == "off":
         if ids[-2:] != [apertura, cierre]:
             return "off sin <think></think> al final"
@@ -184,6 +289,7 @@ def resumen(filas: list[dict]) -> dict:
     return {
         "tareas": len(filas), "ok": ok, "evaluadas": len(evaluadas),
         "cortadas": len(cortadas),
+        "cortadas_loop": sum(f.get("corte") == pensar_cortadas.LOOP for f in cortadas),
         "acierto": ok / len(evaluadas) if evaluadas else float("nan"),
         "pens_media": media([f["pens"] for f in filas]),
         "pens_mediana": mediana([f["pens"] for f in filas]),
@@ -239,7 +345,8 @@ def fila_apareado(a: str, b: str, c: dict) -> str:
 def medir_tarea(s, tk, tarea: dict, nivel: str, ids: list[int], cierre: int,
                 max_tokens: int, seg_tarea: float, datos, adjuntos: pathlib.Path
                 ) -> dict:
-    """Una tarea en un nivel: generar (greedy, de a una), separar, corregir."""
+    """Una tarea en un nivel: generar (de a una, con el muestreo de ``s``), separar,
+    corregir; una cortada se clasifica (pensar_cortadas.clase)."""
     t0 = time.perf_counter()
     r = s.generar(f"{nivel} {tarea['id']}", ids, max_tokens, t0 + seg_tarea)
     seg = time.perf_counter() - t0
@@ -265,6 +372,7 @@ def medir_tarea(s, tk, tarea: dict, nivel: str, ids: list[int], cierre: int,
         "prompt": len(ids), "generados": len(gen), "pens": len(pens),
         "resp": len(resp), "seg": seg, "seg_prueba": seg_prueba, "tg": r["tg"],
         "vueltas": vueltas(texto_pens),
+        "corte": pensar_cortadas.clase(texto_pens, texto_resp) if cortada else "",
     }
 
 
@@ -297,18 +405,30 @@ def anotar_nivel(panel, nivel: str, filas: list[dict]) -> bool:
                      f"cortadas {rg['cortadas']} | pens mediana "
                      f"{rg['pens_mediana']:.0f} media {rg['pens_media']:.0f} | "
                      f"{rg['seg_tarea']:.1f} s/tarea")
+    for fila in pensar_cortadas.filas([f for f in filas if f["cortada"]]):
+        panel.anotar(fila)
     return valido
 
 
 def escribir_tsv(ruta: pathlib.Path, base: dict, nivel: str, r: dict) -> None:
+    """Agrega una fila; si el archivo tiene otras columnas (de una version anterior),
+    lo reescribe con las de ahora y deja vacias las que no tenia."""
+    if ruta.exists():
+        lineas = ruta.read_text().splitlines()
+        if lineas and lineas[0].split("\t") != list(COLUMNAS_TSV):
+            viejas = lineas[0].split("\t")
+            filas = [dict(zip(viejas, x.split("\t"), strict=False))
+                     for x in lineas[1:] if x]
+            ruta.write_text("\t".join(COLUMNAS_TSV) + "\n" + "".join(
+                "\t".join(f.get(c, "") for c in COLUMNAS_TSV) + "\n" for f in filas))
     nueva = not ruta.exists()
     with ruta.open("a") as f:
         if nueva:
             f.write("\t".join(COLUMNAS_TSV) + "\n")
         valores = {**base, **r, "nivel": nivel}
         f.write("\t".join(
-            f"{valores[c]:.4f}" if isinstance(valores[c], float) else str(valores[c])
-            for c in COLUMNAS_TSV) + "\n")
+            f"{valores.get(c, ''):.4f}" if isinstance(valores.get(c), float)
+            else str(valores.get(c, "")) for c in COLUMNAS_TSV) + "\n")
 
 
 # ---------------------------------------------------------------- preparar
@@ -493,6 +613,14 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
     panel.etapa("prompts", 300)
     tk = AutoTokenizer.from_pretrained(datos / "q4-tok-oficial", trust_remote_code=True)
     apertura, cierre = marcas(tk)
+    por_nivel = ramas(tk, niveles)
+    fila_ramas = "; ".join(
+        f"{n} -> {r}" if r else f"{n} -> rechazado ({e[:70]})"
+        for n, (r, e) in por_nivel.items())
+    rechazados = [n for n, (r, _) in por_nivel.items() if r is None]
+    if rechazados:
+        panel.anotar(f"prompts      MAL ramas de la plantilla: {fila_ramas}")
+        raise SystemExit(f"niveles que la plantilla no admite: {rechazados}")
     prompts, malos = {}, []
     for n in niveles:
         for t in tareas:
@@ -503,17 +631,39 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
                 malos.append(f"{t['id']}: {motivo}")
             prompts[n, t["id"]] = ids
     largos = [len(v) for v in prompts.values()]
-    panel.anotar(f"prompts      {'ok ' if not malos else 'MAL'} niveles {niveles} "
-                 f"(sin reasoning_effort la plantilla usa high), {len(prompts)} prompts"
-                 f" de {min(largos)} a {max(largos)} tokens; </think> = {cierre}"
+    dobles = iguales(prompts, niveles, [t["id"] for t in tareas])
+    bien = not malos and not dobles
+    panel.anotar(f"prompts      {'ok ' if bien else 'MAL'} ramas de la plantilla: "
+                 f"{fila_ramas} (sin reasoning_effort: high); mismo prompt en todas "
+                 f"las tareas: {dobles or 'ningun par'}; {len(prompts)} prompts de "
+                 f"{min(largos)} a {max(largos)} tokens; </think> = {cierre}"
                  + (f": {malos[:2]}" if malos else ""))
     if malos:
         raise SystemExit("prompts que no son los del nivel")
+    if dobles:
+        raise SystemExit(f"niveles con el mismo prompt (se mide dos veces): {dobles}")
+
+    modelo = llaves_q4.modelo_pedido(a, datos) or datos / MODELO_SERVIR
+    generacion = config_generacion(modelo) if a.muestreo == "modelo" else None
+    params = {n: muestreo(a.muestreo, n, a.semilla, generacion,
+                          a.repetition_penalty, a.presence_penalty) for n in niveles}
+    previos = sum(any(m.get("role") == "assistant" for m in t["mensajes"])
+                  for t in tareas)
+    panel.anotar(fila_muestreo(a.muestreo, params, previos)
+                 + (f" | de {modelo / 'generation_config.json'}" if generacion
+                    else ""))
+
+    class ServidorMuestreo(Servidor):
+        extra: dict = {}
+
+        def _post(self, ruta, cuerpo, timeout, stream=False):
+            return super()._post(ruta, cuerpo_con(ruta, cuerpo, self.extra), timeout,
+                                 stream)
 
     trabajo = salida / config
     shutil.rmtree(trabajo, ignore_errors=True)
     trabajo.mkdir(parents=True)
-    s = Servidor(a.url, panel)
+    s = ServidorMuestreo(a.url, panel)
     if s.arriba():
         raise SystemExit(f"ya hay un servidor en {a.url}: bajarlo antes")
     llaves_q4.revisar_ram(panel)
@@ -530,11 +680,16 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
         validos = True
         for n in niveles:
             panel.etapa(f"nivel {n}", a.seg_tarea * len(tareas))
+            s.extra = params[n]
             filas = medir_nivel(s, tk, tareas, prompts, n, cierre, a.max_tokens,
                                 a.seg_tarea, datos, trabajo, panel)
             por_nivel[n] = filas
             validos = anotar_nivel(panel, n, filas) and validos
-            escribir_tsv(salida / "pensar.tsv", base, n, resumen(filas))
+            escribir_tsv(salida / "pensar.tsv",
+                         {**base, **{k: "" for k in FICHA["off"]}, **params[n],
+                          "muestreo": a.muestreo,
+                          "preserve_thinking": PRESERVE_THINKING},
+                         n, resumen(filas))
         for i, x in enumerate(niveles):
             for y in niveles[i + 1:]:
                 panel.anotar(fila_apareado(x, y, apareado(por_nivel[x], por_nivel[y])))
@@ -566,6 +721,14 @@ def main() -> None:
                    help="tope por tarea (s); se corta y cuenta como cortada")
     m.add_argument("--url", default="http://localhost:8010")
     m.add_argument("--carga", type=float, default=420, help="tope para levantar (s)")
+    m.add_argument("--muestreo", choices=MUESTREOS, default="greedy",
+                   help="greedy (temperatura 0), modelo (temperature/top_k/top_p del "
+                   "generation_config.json del servido) o ficha (la de Qwen, distinta "
+                   "con y sin pensamiento)")
+    m.add_argument("--semilla", type=int, default=SEMILLA,
+                   help="seed de cada pedido (repetible)")
+    m.add_argument("--repetition-penalty", type=float)
+    m.add_argument("--presence-penalty", type=float)
     m.add_argument("--fondo", action="store_true")
     import llaves_q4
 
@@ -586,6 +749,10 @@ def main() -> None:
         raise SystemExit("medir: el modo es base o dflash")
     llaves_q4.aplicar_candidata(a, datos)
     config = llaves_q4.configuracion(a) + f"+{a.niveles.replace(',', '_')}"
+    if a.muestreo != "greedy" or a.repetition_penalty or a.presence_penalty:
+        config += (f"+{a.muestreo}"
+                   + (f"_rp{a.repetition_penalty}" if a.repetition_penalty else "")
+                   + (f"_pp{a.presence_penalty}" if a.presence_penalty else ""))
     registro = salida / f"avance_{config}.log"
     if a.fondo:
         candado_gpu.antes_del_fondo()
