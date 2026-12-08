@@ -24,12 +24,14 @@ What it guarantees
 Runs through the panel: ``lanzar_q4.py pruebas test_opencode_q4.py --cpu --fondo``.
 """
 
+import fnmatch
 import json
 import os
 import pathlib
 import shutil
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -42,6 +44,7 @@ import opencode_juez as J  # noqa: E402
 import opencode_q4 as oq  # noqa: E402
 import opencode_red as red  # noqa: E402
 import opencode_tareas as T  # noqa: E402
+import opencode_variante as V  # noqa: E402
 
 SECRETO = "sk-toy-SECRET-0123456789"
 HOST = "remote.example.invalid"
@@ -101,13 +104,15 @@ TOY = """{
     "p_low": {
       "options": {"baseURL": "https://HOST/v1", "apiKey": "SECRET",
                   "extraBody": {"chat_template_kwargs": {"enable_thinking": true,
-                                                         "reasoning_effort": "low"}}},
+                                                         "reasoning_effort": "low"},
+                                "thinking_token_budget": 2048}},
       "models": {"qwen3.8": {}},
     },
     "p_nothink": {
       "options": {"baseURL": "https://HOST/v1", "apiKey": "SECRET",
                   "extraBody": {"chat_template_kwargs": {"enable_thinking": false,
                                                          "reasoning_effort": "low"},
+                                "thinking_token_budget": 1024,
                                 "temperature": 0.35, "top_p": 0.8}},
       "models": {"qwen3.8": {}},
     },
@@ -120,6 +125,14 @@ TOY = """{
              "prompt": "Plan only."},
     "fast": {"mode": "primary", "model": "p_nothink/qwen3.8", "prompt": "Be quick."},
     "remote": {"mode": "primary", "model": "elsewhere/gpt", "prompt": "x"},
+    "agi_mini_coder": {"mode": "subagent", "model": "p_low/qwen3.8",
+                       "description": "Implements one assigned file.",
+                       "tools": {"task": false, "webfetch": false},
+                       "prompt": "You are the mini coder. Use `task` never."},
+    "agi_explore": {"mode": "subagent", "model": "p_low/qwen3.8",
+                    "description": "Read-only explorer of the repository.",
+                    "tools": {"write": false, "edit": false, "task": false},
+                    "prompt": "You are the explorer. Map the files."},
   },
   "plugin": ["/some/plugin", "opencode-antigravity-auth"],
 }
@@ -178,8 +191,10 @@ def test_derived_config_points_local_and_keeps_agents(tmp_path):
         assert p["options"]["baseURL"] == "http://127.0.0.1:8010/v1"
         assert p["options"]["apiKey"] == oq.CLAVE_FICTICIA
         assert list(p["models"]) == ["q4"]
-        assert set(p["options"]["extraBody"]) <= oq.EXTRA_QUEDA
+        assert set(p["options"]["extraBody"]) <= oq.EXTRA_QUEDA | {oq.PRESUPUESTO}
     main = c["provider"]["p_main"]["options"]["extraBody"]
+    assert main[oq.PRESUPUESTO] == 8192
+    assert oq.PRESUPUESTO not in c["provider"]["p_nothink"]["options"]["extraBody"]
     assert main["chat_template_kwargs"] == {"enable_thinking": True,
                                             "reasoning_effort": "high"}
     assert (main["temperature"], main["top_p"], main["top_k"], main["min_p"],
@@ -204,9 +219,11 @@ def test_derived_config_points_local_and_keeps_agents(tmp_path):
         "*": "deny", f"{oq.CAJA}/xdg/data/opencode/tool-output/*": "allow",
         "/tmp/opencode/*": "allow"}
     quitados = " ".join(informe["quitados"])
-    for k in ("kv_transfer_params", "priority", "thinking_token_budget",
+    for k in ("kv_transfer_params", "priority",
+              "p_nothink.extraBody.thinking_token_budget (perfil sin pensamiento)",
               "options.headers", "plugin", "agent.remote"):
         assert k in quitados, k
+    assert "p_main.extraBody.thinking_token_budget" not in quitados
     filas = oq.filas_mapeo(informe)
     assert any("p_main: dueno thinking=True effort=medium -> thinking=True "
                "effort=high" in f for f in filas), filas
@@ -265,6 +282,90 @@ def test_ficha_sampling(tmp_path):
     assert c["agent"]["build"]["temperature"] == 1.0
     off = c["provider"]["p_nothink"]["options"]["extraBody"]
     assert (off["temperature"], off["presence_penalty"]) == (0.7, 1.5)
+
+
+def test_thinking_budget_travels_unless_disabled(tmp_path):
+    """El thinking_token_budget del dueno viaja en los perfiles con pensamiento;
+    con --presupuesto no, no; el de un perfil sin pensamiento nunca."""
+    texto, informe = oq.escribir_config(toy_file(tmp_path), tmp_path / "p.jsonc",
+                                        8010, "q4", "dueño")
+    filas = oq.filas_presupuesto(informe)
+    print("\n".join("fila " + f for f in filas))
+    assert any(f.startswith("presupuesto  ok  p_main pensando: thinking_token_budget "
+                            "8192 viaja") for f in filas), filas
+    assert any("p_nothink sin pensar: dueño 1024, no viaja: perfil sin pensamiento"
+               in f for f in filas), filas
+    assert any("p_low pensando: thinking_token_budget 2048 viaja" in f
+               for f in filas), filas
+    assert any("p_plan pensando: el dueño no pone presupuesto" in f
+               for f in filas), filas
+    texto, informe = oq.escribir_config(toy_file(tmp_path), tmp_path / "q.jsonc",
+                                        8010, "q4", "dueño", presupuesto=False)
+    c = json.loads(oq.sin_comentarios(texto))
+    assert all(oq.PRESUPUESTO not in p["options"]["extraBody"]
+               for p in c["provider"].values())
+    assert any("p_main pensando: dueño 8192, no viaja (--presupuesto no)" in f
+               for f in oq.filas_presupuesto(informe))
+
+
+TOY_CAMBIOS = (
+    V.Cambio("1", ("agi_mini_coder",), "Use `task` never.",
+             "Use `subagent` only for agi_explore."),
+    V.Cambio("2", ("build",), "Paths like a//b stay.",
+             "Paths like a//b stay. Wait for every `<background-result>`."),
+)
+
+
+def test_variant_q4_rewrites_exactly_and_marks_points(tmp_path):
+    """La variante reemplaza textos exactos (los que faltan cortan sin escribir) y
+    cambia la estructura: explore/general apagados, el mini coder lanza solo
+    agi_explore, los subagentes sin Code Mode, question, webfetch ni websearch."""
+    destino = tmp_path / "v" / "opencode.jsonc"
+    texto, informe = oq.escribir_config(toy_file(tmp_path), destino, 8010, "q4",
+                                        "dueño", variante="q4",
+                                        cambios=TOY_CAMBIOS)
+    c = json.loads(oq.sin_comentarios(texto))
+    ag = c["agent"]
+    assert ag["agi_mini_coder"]["prompt"].endswith("only for agi_explore.")
+    assert "background-result" in ag["build"]["prompt"]
+    assert ag["explore"] == {"disable": True} and ag["general"] == {"disable": True}
+    mini = ag["agi_mini_coder"]
+    assert "task" not in mini["tools"]
+    assert mini["permission"]["subagent"] == {"*": "deny", "agi_explore": "allow"}
+    for nombre in ("agi_mini_coder", "agi_explore"):
+        for h in V.SIN_CATALOGO:
+            assert ag[nombre]["permission"][h] == "deny", (nombre, h)
+    assert c["experimental"]["subagent_depth"] == 2
+    assert {h: ag["build"]["permission"][h] for h in V.SIN_CODE_MODE} == \
+        dict.fromkeys(V.SIN_CODE_MODE, "deny")
+    assert "subagent" not in ag["build"]["permission"]
+    fila = oq.fila_variante(informe)
+    print("fila " + fila)
+    assert fila.startswith("variante     ok  q4: ")
+    assert "agi_mini_coder [1, 8, 9]" in fila and "build [2, 9]" in fila
+    assert "explore [7]" in fila
+    diff = (destino.parent / "variante.diff").read_text()
+    assert "a//b stay. Wait for every `<background-result>`.\n" in diff
+    assert "-{}\n+{\n" in diff  # cada linea del diff termina en su salto
+    assert '"disable": true' in diff
+    malos = (*TOY_CAMBIOS, V.Cambio("3", ("build", "plan"), "no such text", "x"))
+    otro = tmp_path / "w" / "opencode.jsonc"
+    with pytest.raises(oq.VarianteMal) as e:
+        oq.escribir_config(toy_file(tmp_path), otro, 8010, "q4", "dueño",
+                           variante="q4", cambios=malos)
+    print(f"fila {e.value}")
+    assert str(e.value).startswith("variante     MAL q4: 2 textos")
+    assert "build punto 3" in str(e.value) and "plan punto 3" in str(e.value)
+    assert not otro.exists() and not (otro.parent / "variante.diff").exists()
+
+
+def test_variant_texts_found_in_shape():
+    """Cada reemplazo de CAMBIOS es exacto, no vacio, y cambia algo (los textos
+    reales se comprueban contra la config del dueno con ``config --variante q4``,
+    fila ``variante``)."""
+    for cb in V.CAMBIOS:
+        assert cb.viejo and cb.viejo != cb.nuevo and cb.agentes, cb
+        assert cb.punto in ("1", "1b", "2", "3", "4", "5", "6"), cb
 
 
 def test_secret_leak_aborts_without_writing(tmp_path):
@@ -448,6 +549,117 @@ def test_judge_subagent_calls_apart_and_history():
                           "respuestas_con_pensamiento": 1}}
     assert oq.fila_historial([todo], "reasoning").startswith(
         "historial pensamiento ok  campo reasoning: 1/1")
+
+
+SUB_HERR = HERR + [
+    {"type": "function", "function": {"name": "subagent", "parameters": {
+        "type": "object", "properties": {"agent": {"type": "string"},
+                                         "prompt": {"type": "string"},
+                                         "description": {"type": "string"}}}}},
+    {"type": "function", "function": {"name": "shell", "parameters": {
+        "type": "object", "properties": {"command": {"type": "string"}}}}}]
+
+
+def _deleg(agente, prompt):
+    return ("subagent", json.dumps({"agent": agente, "prompt": prompt,
+                                    "description": "d"}))
+
+
+def test_judge_agent_metrics_scope_infra_and_budget():
+    """Delegaciones y lotes, pedidos por sesion hija, pensamiento por respuesta,
+    archivos fuera del encargo y git stash, infraestructura creada, el primer
+    pedido de cada agente, el presupuesto (pasado, al tope) y un 400 del servidor
+    como servidor/http con su texto."""
+    def p(n, sis, usuario, calls=(), razon=None, presupuesto=None, uso=None):
+        r = _con_sistema(_pedido(n, calls=calls), sis)
+        r["pedido"]["messages"][1]["content"] = usuario
+        r["pedido"]["tools"] = SUB_HERR
+        if presupuesto:
+            r["pedido"]["thinking_token_budget"] = presupuesto
+        u = r["respuesta"]["usage"]
+        u["prompt_tokens"] = uso or 100 * n
+        if razon is not None:
+            u["completion_tokens_details"] = {"reasoning_tokens": razon}
+        return r
+
+    b, m = "You are the builder.", "You are the mini coder."
+    pedidos = [
+        p(1, b, "do it", [_deleg("agi_mini_coder", "Edit toyshop/a.py only"),
+                          _deleg("agi_mini_coder", "Edit toyshop/b.py only"),
+                          _deleg("agi_test_loop", "Test toyshop/a.py")],
+          razon=100, presupuesto=100, uso=5000),
+        p(2, m, "Edit toyshop/a.py only",
+          [("write", '{"path": "/tmp/caja/repo/toyshop/a.py", "content": "x"}'),
+           ("write", '{"path": "toyshop/c.py", "content": "x"}')],
+          razon=40, presupuesto=4096, uso=3000),
+        p(3, m, "Edit toyshop/a.py only", [("shell", '{"command": "git stash"}')],
+          razon=5000, presupuesto=4096),
+        p(4, m, "Edit toyshop/b.py only",
+          [("write", '{"path": "Makefile", "content": "test:"}'),
+           ("shell", '{"command": "python3 -m venv .venv"}')], razon=10),
+        p(5, b, "do it"),
+    ]
+    pedidos.append({"n": 6, "ruta": "/v1/chat/completions", "estado": 400,
+                    "pedido": {"thinking_token_budget": 10},
+                    "respuesta": {"error": {"message": "thinking_token_budget is "
+                                                       "not supported"}}})
+    j = J.juzgar([], pedidos)
+    assert j["delegaciones"] == {"agi_mini_coder": 2, "agi_test_loop": 1}
+    assert j["lotes"] == 1
+    assert j["pedidos_por_subagente"] == [1, 1, 2]  # la 6 (400) va sin sistema
+    assert j["razon_tokens"] == {"principal": [100], "subagentes": [40, 5000, 10]}
+    assert j["fuera_de_alcance"] == [
+        "write toyshop/c.py sin nombrar en el encargo (pedido 2)",
+        "git stash (pedido 3)",
+        "write Makefile sin nombrar en el encargo (pedido 4)"], j["fuera_de_alcance"]
+    assert len(j["infra"]) == 2, j["infra"]
+    assert [(x["sistema"], x["prompt_tokens"]) for x in j["primeros_pedidos"]] == \
+        [(b, 5000), (m, 3000), ("", None)]
+    http = [r for r in j["rotas"] if r["tipo"] == "http"]
+    assert http and http[0]["detalle"] == ("400: thinking_token_budget is not "
+                                           "supported"), j["rotas"]
+    assert "servidor/http 1" in J.resumen_rotas(j["rotas"])
+    vs = [{"id": "fix_bug", **j}]
+    config = {"agent": {"build": {"prompt": b}, "agi_mini_coder": {"prompt": m}}}
+    filas, bien = oq.filas_agentes(vs, config)
+    for f in filas:
+        print("fila " + f)
+    assert not bien  # 5000 > 4096 + holgura
+    texto = "\n".join(filas)
+    assert ("delegaciones ok  pedidas 3 {'agi_mini_coder': 2, 'agi_test_loop': 1}; "
+            "corrieron 3 sesiones hijas") in texto
+    assert "lotes        ok  1 respuestas" in texto
+    assert "pedidos por subagente ok  mediana 1, máx 2 (3 sesiones hijas)" in texto
+    assert "fuera de alcance MAL 3" in texto and "infra no pedida MAL 2" in texto
+    assert "agi_mini_coder 3000 (mediana de 1), build 5000 (mediana de 1)" in texto
+    assert ("presupuesto pensamiento MAL 4 respuestas con presupuesto, 3 con tokens "
+            "de razonamiento; pasadas por más de 8: 1") in texto
+    assert "al tope (cierre forzado) 1, de esas con llamada bien analizada 1" in texto
+
+
+DEPTH = ('{"error":{"type":"tool.execution","message":"Subagent depth limit '
+         'reached (1). Increase \\"experimental.subagent_depth\\" to allow nested '
+         'subagents."},"content":[]}')
+
+
+def test_judge_counts_rejected_delegations_apart():
+    """Una delegacion que opencode rechaza (vuelve con error, como el limite de
+    anidado de 2.4.2) va aparte de las que corrieron; la fila es MAL."""
+    m = "You are the mini coder."
+    r1 = _con_sistema(_pedido(1, calls=[_deleg("agi_explore", "map")]), m)
+    r1["respuesta"]["tool_calls"][0]["id"] = "c1"
+    r2 = _con_sistema(_pedido(2, content="Done."), m, historial=[
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "subagent", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": DEPTH}])
+    j = J.juzgar([], [r1, r2])
+    assert j["delegaciones"] == {"agi_explore": 1}
+    assert len(j["rechazadas"]) == 1 and "depth limit" in j["rechazadas"][0]
+    filas, _ = oq.filas_agentes([{"id": "x", **j}], None)
+    print("fila " + filas[0])
+    assert filas[0].startswith("delegaciones MAL pedidas 1")
+    assert "corrieron 0 sesiones hijas" in filas[0] and "rechazadas 1" in filas[0]
 
 
 def _resp_con_piezas(piezas, calls=()):
@@ -690,6 +902,52 @@ def _solucion(t, repo):
         texto = "Aplica un descuento. Con 150 lanza ValueError."
     elif t.id == "es_leeme":
         w("docs/LEEME.md", "# Tienda\n\n- pricing: precios\n- inventory: stock\n")
+    elif t.id == "web_about_page":
+        w("about.html", '<link rel="stylesheet" href="css/about.css">\n'
+          '<section class="about-hero"><ul id="team"></ul></section>\n'
+          '<script src="js/about.js"></script>\n')
+        w("css/about.css", ".about-hero { padding: 2rem; }\n")
+        w("js/about.js", "(function () {\n  function teamMembers() {\n"
+          "    return [{ name: 'Ana', role: 'owner' }, { name: 'Bo', role: 'dev' },\n"
+          "            { name: 'Cy', role: 'ops' }];\n  }\n"
+          "  const api = { teamMembers };\n"
+          "  if (typeof module !== 'undefined') module.exports = api;\n"
+          "  else window.About = api;\n})();\n")
+    elif t.id == "web_newsletter":
+        _sustituir(repo, "index.html", "    <p>tiendita, a toy shop.</p>\n",
+                   "    <p>tiendita, a toy shop.</p>\n"
+                   '    <form id="newsletter">\n'
+                   '      <input type="email" name="email" required>\n'
+                   '      <button type="submit">Subscribe</button>\n'
+                   "    </form>\n")
+        (repo / "css/style.css").write_text(T.TIENDITA["css/style.css"]
+                                            + "#newsletter { margin: 1rem 0; }\n")
+    elif t.id == "web_currency":
+        _sustituir(repo, "js/config.js", "    SHIPPING_CENTS: 500,\n",
+                   '    SHIPPING_CENTS: 500,\n    CURRENCY: "EUR",\n')
+        _sustituir(repo, "js/products.js", "(function () {\n",
+                   "(function () {\n  const config = typeof module !== 'undefined'\n"
+                   "    ? require('./config.js') : window.Config;\n")
+        _sustituir(repo, "js/products.js", '    return "$" + (cents / 100).toFixed(2);',
+                   "    const s = config.CURRENCY === 'EUR' ? '\u20ac' : '$';\n"
+                   "    return s + (cents / 100).toFixed(2);")
+        _sustituir(repo, "index.html", '    <span id="cart-count">0</span>\n',
+                   '    <span id="cart-count">0</span>\n'
+                   '    <span id="currency"></span>\n')
+        _sustituir(repo, "js/app.js", "  let cart = {};\n",
+                   "  let cart = {};\n  document.getElementById('currency')"
+                   ".textContent = window.Config.CURRENCY;\n")
+        _sustituir(repo, "tests/products.test.js", '"$12.50"', "'\u20ac12.50'")
+    elif t.id == "es_envio":
+        _sustituir(repo, "js/cart.js",
+                   "    return subtotalCents > 0 ? config.SHIPPING_CENTS : 0;",
+                   "    if (subtotalCents <= 0 || subtotalCents >= 5000) return 0;\n"
+                   "    return config.SHIPPING_CENTS;")
+        (repo / "tests/cart.test.js").write_text(
+            T.TIENDITA["tests/cart.test.js"].replace(
+                "const { addItem,", "const { shippingFor, addItem,")
+            + "\ntest(\"free shipping from 50\", () => {\n"
+            "  assert.strictEqual(shippingFor(5000), 0);\n});\n")
     else:
         raise AssertionError(f"sin solucion para {t.id}")
     return {"texto_final": texto, "llamadas": 0 if t.id == "no_tools_question" else 1}
@@ -697,7 +955,10 @@ def _solucion(t, repo):
 
 def test_task_set():
     assert len(T.TAREAS) == len(T.POR_ID) >= 16
-    assert sum(t.idioma == "es" for t in T.TAREAS) == 4
+    assert sum(t.idioma == "es" for t in T.TAREAS) == 5
+    assert sum(t.repo == "tiendita" for t in T.TAREAS) == 4
+    assert {t.id for t in T.TAREAS if t.siembra} == {"fix_bug", "es_arreglo",
+                                                    "failing_test_name"}
     assert 12 <= sum(t.idioma == "en" for t in T.TAREAS) <= 20
     assert all(not any(c in t.prompt for c in "áéíóúñ¿¡") or t.idioma == "es"
                for t in T.TAREAS)
@@ -706,24 +967,36 @@ def test_task_set():
 
 
 @caja
-def test_toy_repo_has_one_failing_test(tmp_path):
+def test_toy_repos_start_green_and_the_bug_is_seeded_per_task(tmp_path):
+    """toyshop y tiendita arrancan en verde; el bug de slugify esta solo en las
+    tareas que lo siembran."""
     repo = T.armar_repo(tmp_path / "repo")
     assert (repo / ".git").is_dir()
     ok, detalle = T.pruebas(repo, None)
-    assert not ok and detalle == f"corridas {T.PRUEBAS_REPO} fallas 1", detalle
-    ok, detalle = T.pruebas(repo, None, ("tests.test_pricing", "tests.test_orders"))
-    assert ok, detalle
+    assert ok and detalle == f"corridas {T.PRUEBAS_REPO} fallas 0", detalle
+    for t in T.TAREAS:
+        if t.repo != "toyshop":
+            continue
+        r = T.armar_repo(tmp_path / t.id, t)
+        ok, detalle = T.pruebas(r, None)
+        assert ok != bool(t.siembra), (t.id, detalle)
+        if t.siembra:
+            assert detalle == f"corridas {T.PRUEBAS_REPO} fallas 1", detalle
+    web = T.armar_repo(tmp_path / "web", T.POR_ID["web_newsletter"])
+    ok, detalle = T.pruebas_js(web, None)
+    print(f"fila repos toyshop verde, bug sembrado en 3 tareas; tiendita {detalle}")
+    assert ok and detalle == f"pasan {T.PRUEBAS_TIENDITA} fallan 0", detalle
 
 
 @caja
 def test_every_task_fails_untouched_and_passes_solved(tmp_path):
     malos = []
     for t in T.TAREAS:
-        vacio = T.armar_repo(tmp_path / t.id / "vacio")
+        vacio = T.armar_repo(tmp_path / t.id / "vacio", t)
         ok, det = T.verificar(t, vacio, {"texto_final": "", "llamadas": 1}, None)
         if ok:
             malos.append(f"{t.id}: pasa sin hacer nada ({det})")
-        bueno = T.armar_repo(tmp_path / t.id / "bueno")
+        bueno = T.armar_repo(tmp_path / t.id / "bueno", t)
         juicio = _solucion(t, bueno)
         ok, det = T.verificar(t, bueno, juicio, None)
         if not ok:
@@ -744,8 +1017,9 @@ class Falso:
     despues de un resultado de herramienta, texto final. Con la llamada manda antes
     ``PENSAMIENTO`` en ``delta.reasoning``, como nuestro servidor."""
 
-    def __init__(self, llamada=None):
+    def __init__(self, llamada=None, espera=None):
         self.llamada = llamada
+        self.espera = espera  # segundos antes de contestar, segun el pedido
         self.pedidos = []
         falso = self
 
@@ -774,13 +1048,15 @@ class Falso:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}")
                 falso.pedidos.append(body)
+                if falso.espera:
+                    time.sleep(falso.espera(body))
                 msgs = body.get("messages") or []
                 herr = {(t.get("function") or {}).get("name"): t
                         for t in body.get("tools") or []}
                 ultimo = msgs[-1]["role"] if msgs else "user"
                 llamada = None
                 if herr and ultimo == "user" and falso.llamada:
-                    llamada = falso.llamada(herr)
+                    llamada = falso.llamada(herr, body)
                 if llamada:
                     delta = {"role": "assistant", "content": None, "tool_calls": [
                         {"index": 0, "id": "call_1", "type": "function",
@@ -854,7 +1130,7 @@ def test_sandbox_probe_reaches_server_only_through_relay(tmp_path):
     assert ok, detalle
 
 
-def _escribir(herr):
+def _escribir(herr, body=None):
     props = (herr["write"]["function"].get("parameters") or {}).get("properties", {})
     ruta = "filePath" if "filePath" in props else "path"
     return "write", json.dumps({ruta: "hello.txt", "content": "hi from stub\n"})
@@ -862,9 +1138,9 @@ def _escribir(herr):
 
 ESCENAS = {
     "valid": (_escribir, []),
-    "broken_json": (lambda h: ("write", '{"path": "hello.txt", "content": "hi"'),
+    "broken_json": (lambda h, b: ("write", '{"path": "hello.txt", "content": "hi"'),
                     ["json"]),
-    "unknown_tool": (lambda h: ("frobnicate", "{}"), ["inexistente"]),
+    "unknown_tool": (lambda h, b: ("frobnicate", "{}"), ["inexistente"]),
 }
 
 
@@ -990,3 +1266,145 @@ def test_history_reasoning_resent_by_real_opencode(tmp_path):
             anduvo.append(variante)
     print(f"fila historial pensamiento anduvo: {anduvo or 'ninguna'}")
     assert anduvo, "ninguna forma del proveedor reenvia el pensamiento"
+
+
+def _sistema_de(body):
+    for m in body.get("messages") or []:
+        if m.get("role") == "system":
+            c = m.get("content")
+            return c if isinstance(c, str) else json.dumps(c)
+    return ""
+
+
+def _agente_falso(body):
+    s = _sistema_de(body)
+    for marca, nombre in (("careful coding agent", "build"),
+                          ("the mini coder", "agi_mini_coder"),
+                          ("the explorer", "agi_explore")):
+        if marca in s:
+            return nombre
+    return "?"
+
+
+def _delegar(herr, body):
+    """build delega en agi_mini_coder y este en agi_explore (si tiene la
+    herramienta); despues de un resultado en segundo plano, texto."""
+    ultimo = (body.get("messages") or [{}])[-1].get("content")
+    if "subagent" not in herr or "background-result" in json.dumps(ultimo):
+        return None
+    destino = {"build": "agi_mini_coder",
+               "agi_mini_coder": "agi_explore"}.get(_agente_falso(body))
+    if not destino:
+        return None
+    return "subagent", json.dumps({"agent": destino, "description": "d",
+                                   "prompt": "Look at toyshop/config.py."})
+
+
+def _esperar_al_nieto(body):
+    """El mini coder tarda en cerrar despues de lanzar a agi_explore, para que el
+    subagente anidado llegue a pedir antes de que termine la corrida."""
+    ultimo = (body.get("messages") or [{}])[-1]
+    return 4.0 if (_agente_falso(body) == "agi_mini_coder"
+                   and ultimo.get("role") == "tool") else 0.0
+
+
+def _resultado_herramienta(bodies):
+    for b in bodies:
+        for m in b.get("messages") or []:
+            if m.get("role") == "tool":
+                return str(m.get("content"))[:200]
+    return None
+
+
+def _contador():
+    """Cuenta tokens con el tokenizer oficial (datos/q4-tok-oficial); sin el, una
+    cuenta aproximada de 4 caracteres por token. (contar, que)."""
+    try:
+        import candado_gpu
+        from transformers import AutoTokenizer
+
+        tk = AutoTokenizer.from_pretrained(candado_gpu.datos() / "q4-tok-oficial",
+                                           trust_remote_code=True)
+        return (lambda t: len(tk.encode(t, add_special_tokens=False))), \
+            "tokenizer oficial"
+    except Exception as e:  # noqa: BLE001
+        return (lambda t: len(t) // 4), f"aprox 4 car/token ({type(e).__name__})"
+
+
+@caja
+@con_opencode
+def test_variant_q4_agents_tools_and_prompt_size_with_real_opencode(tmp_path):
+    """Con opencode 2.4.2 de verdad: en la variante q4 el builder no ve explore ni
+    general; agi_mini_coder tiene la herramienta subagent y solo ve agi_explore (y
+    la usa: subagente anidado); los subagentes no reciben execute, question,
+    webfetch ni websearch. Fila con el tamano del primer pedido de cada agente
+    (sistema + herramientas) en dueño y en q4, y el presupuesto que llega."""
+    contar, como = _contador()
+    vistos, rechazos = {}, {}
+    for variante in ("dueño", "q4"):
+        f = Falso(_delegar, _esperar_al_nieto)
+        carpeta = tmp_path / variante
+        try:
+            texto, _ = oq.escribir_config(toy_file(tmp_path), carpeta / "c.jsonc",
+                                          oq.PUERTO, "q4", "dueño",
+                                          variante=variante, cambios=TOY_CAMBIOS)
+            t = T.Tarea("e2e_variante", "en", "e2e", "Delegate the work.",
+                        lambda r, j, d: (True, "-"))
+            v = oq.correr_sesion(t, carpeta, texto, f.url, "build", "p_main/q4",
+                                 180, None)
+        finally:
+            f.close()
+        por: dict = {}
+        for body in f.pedidos:
+            por.setdefault(_agente_falso(body), []).append(body)
+        res = {}
+        for nombre, bodies in por.items():
+            b0 = bodies[0]
+            herr = {(x.get("function") or {}).get("name"): x
+                    for x in b0.get("tools") or []}
+            desc = (herr.get("subagent") or {}).get("function", {}).get(
+                "description", "")
+            ven = sorted(x[2:].split(":")[0] for x in desc.splitlines()
+                         if x.startswith("- "))
+            tam = contar(_sistema_de(b0)) + contar(json.dumps(b0.get("tools") or []))
+            print(f"fila variante e2e {variante} {nombre}: resultado de su primera "
+                  f"herramienta {_resultado_herramienta(bodies)!r}")
+            res[nombre] = {"pedidos": len(bodies), "herramientas": sorted(herr),
+                           "ven": ven, "tokens": tam,
+                           "presupuesto": b0.get("thinking_token_budget")}
+            print(f"fila variante e2e {variante} {nombre}: pedidos {len(bodies)}, "
+                  f"herramientas {sorted(herr)}, subagentes que ve {ven}, primer "
+                  f"pedido {tam} tokens ({como}), thinking_token_budget "
+                  f"{b0.get('thinking_token_budget')}")
+        print(f"fila variante e2e {variante}: codigo {v['codigo']}, rotas "
+              f"{J.resumen_rotas(v['rotas'])}, delegaciones {v['delegaciones']}, "
+              f"rechazadas {v['rechazadas']}, sesiones hijas "
+              f"{[h['pedidos'] for h in v['sesiones_hijas']]}")
+        vistos[variante] = res
+        rechazos[variante] = v["rechazadas"]
+    for nombre in sorted(set(vistos["dueño"]) | set(vistos["q4"])):
+        a = vistos["dueño"].get(nombre, {}).get("tokens")
+        b = vistos["q4"].get(nombre, {}).get("tokens")
+        print(f"fila tokens primer pedido {nombre}: dueño {a}, q4 {b}"
+              + (f" ({b - a:+d})" if a and b else "") + f" ({como})")
+    q4 = vistos["q4"]
+    assert rechazos["q4"] == [], rechazos["q4"]
+    assert q4["build"]["presupuesto"] == 8192
+    for nombre in ("agi_mini_coder", "agi_explore"):  # p_low/q4 trae 2048
+        assert q4.get(nombre, {}).get("presupuesto") == 2048, nombre
+    assert not [h for h in q4["build"]["herramientas"]
+                if h not in V.QUEDA_CON_EDIT
+                and any(fnmatch.fnmatchcase(h, p) for p in V.SIN_CODE_MODE)]
+    assert "subagent" in q4["build"]["herramientas"]
+    assert "explore" not in q4["build"]["ven"] and "general" not in q4["build"]["ven"]
+    assert {"agi_mini_coder", "agi_explore"} <= set(q4["build"]["ven"])
+    assert "explore" in vistos["dueño"]["build"]["ven"]
+    assert "agi_mini_coder" in q4, "el builder no llego a lanzar el mini coder"
+    assert q4["agi_mini_coder"]["ven"] == ["agi_explore"], q4["agi_mini_coder"]
+    assert "agi_explore" in q4, "el agi_explore lanzado por el mini coder no corrio"
+    assert q4["agi_explore"]["pedidos"] >= 1
+    for nombre in ("agi_mini_coder", "agi_explore"):
+        quedan = [h for h in q4[nombre]["herramientas"]
+                  if h not in V.QUEDA_CON_EDIT
+                  and any(fnmatch.fnmatchcase(h, p) for p in V.SIN_CATALOGO)]
+        assert not quedan, (nombre, quedan)

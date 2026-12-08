@@ -18,6 +18,11 @@ Mira la sesion desde los dos lados:
   (``marcas``) y como abrio cada respuesta con llamadas (``aperturas``). Y como
   vuelve el pensamiento en el historial (``historial``).
 
+Por agente (``metricas_agentes``): delegaciones y lotes, pedidos por sesion hija,
+tokens de pensamiento por respuesta, escrituras de un subagente fuera de su encargo
+y ``git stash``/``checkout``/reset, Makefile o venv creados, el primer pedido de
+cada agente y el ``thinking_token_budget`` de cada pedido contra lo que penso.
+
 Loops: la misma llamada (nombre y argumentos iguales) 3 o mas veces seguidas, el
 ``doom_loop`` de opencode, o texto repetido (pensar_cortadas.loop_literal: un tramo
 de 200 caracteres 3 veces en el ultimo tercio) en el contenido o el razonamiento.
@@ -288,9 +293,9 @@ def juzgar(eventos: list[dict], pedidos: list[dict],
         resp = r.get("respuesta") or {}
         herr = herramientas_del_pedido(r.get("pedido"))
         if r.get("estado") and r["estado"] >= 400:
-            rotas.append({"lado": "servidor", "tipo": f"http {r['estado']}",
-                          "herramienta": "-",
-                          "detalle": str(resp.get("error") or "")[:200]})
+            rotas.append({"lado": "servidor", "tipo": "http", "herramienta": "-",
+                          "detalle": f"{r['estado']}: "
+                                     f"{_texto_error(resp.get('error'))[:300]}"})
         sub = sistema(r.get("pedido")) != principal
         for ll in resp.get("tool_calls") or []:
             if sub:
@@ -333,6 +338,7 @@ def juzgar(eventos: list[dict], pedidos: list[dict],
 
     texto_final = ""
     pasos = 0
+    metricas = metricas_agentes(chat)
     for e in eventos:
         if e.get("type") == "text":
             texto_final = ((e.get("part") or {}).get("text") or "").strip() or \
@@ -357,7 +363,168 @@ def juzgar(eventos: list[dict], pedidos: list[dict],
         "pedidos": len(chat),
         "texto_final": texto_final,
         "herramientas_usadas": sorted({p.get("tool", "?") for p in partes}),
+        **metricas,
     }
+
+
+def _texto_error(err) -> str:
+    if isinstance(err, dict):
+        return str(err.get("message") or json.dumps(err, ensure_ascii=False))
+    return str(err or "")
+
+
+def _args(ll: dict) -> dict:
+    try:
+        v = json.loads(ll.get("arguments") or "{}")
+    except ValueError:
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+def _primer_usuario(pedido: dict | None) -> str:
+    for m in (pedido or {}).get("messages") or []:
+        if m.get("role") == "user":
+            c = m.get("content")
+            return c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+    return ""
+
+
+def tokens_razonamiento(resp: dict) -> int | None:
+    """Los tokens de razonamiento de una respuesta: los que cuenta el servidor
+    (``usage.completion_tokens_details.reasoning_tokens``) o, si no los manda, los
+    ids grabados del campo ``reasoning``; None sin ninguno de los dos."""
+    det = (resp.get("usage") or {}).get("completion_tokens_details") or {}
+    if isinstance(det.get("reasoning_tokens"), int):
+        return det["reasoning_tokens"]
+    piezas = resp.get("piezas")
+    if piezas:
+        return sum(len(p.get("ids") or []) for p in piezas
+                   if p.get("campo") == "reasoning")
+    return None
+
+
+# lo que opencode 2.4.2 contesta a una delegacion que no corre (sacado del binario
+# y de la tanda opencode del 08-12: "Subagent depth limit reached (1)...")
+RECHAZO = re.compile(r'"error"\s*:|depth limit|Unknown agent|cannot run as a '
+                     r'subagent|not allowed|denied|permission', re.I)
+
+
+def _motivo(res: str) -> str:
+    try:
+        v = json.loads(res)
+        return str(((v or {}).get("error") or {}).get("message") or res)
+    except (ValueError, AttributeError):
+        return res
+
+
+GIT_FUERA = re.compile(r"\bgit\s+(stash|checkout|reset|restore|clean)\b")
+INFRA_RUTA = re.compile(r"(^|/)(Makefile|GNUmakefile|makefile)$|(^|/)\.?venv(/|$)")
+INFRA_SHELL = re.compile(r"-m\s+venv\b|\bvirtualenv\b|>\s*\S*Makefile\b|"
+                         r"\btouch\s+\S*Makefile\b")
+ESCRIBEN = ("write", "edit", "patch")
+
+
+def _ruta(args: dict) -> str:
+    return str(args.get("path") or args.get("filePath") or "")
+
+
+def _nombrado(ruta: str, encargo: str) -> bool:
+    """Si el encargo nombra el archivo: la ruta tal cual, sin ``/tmp/caja/repo/``, o
+    su nombre."""
+    if not ruta:
+        return True
+    corta = re.sub(r"^(/tmp/caja/repo/|\./)", "", ruta)
+    return (ruta in encargo or corta in encargo
+            or corta.rsplit("/", 1)[-1] in encargo)
+
+
+def metricas_agentes(chat: list[dict]) -> dict:
+    """Delegaciones, lotes, pedidos por subagente, pensamiento por respuesta,
+    trabajo fuera del encargo, infraestructura creada, tokens del primer pedido de
+    cada agente y el presupuesto de pensamiento (ver las filas de opencode_q4.py)."""
+    principal = sistema(chat[0].get("pedido")) if chat else None
+    # lo que opencode devolvio a cada llamada (mensajes ``tool`` de los pedidos
+    # siguientes): una delegacion rechazada vuelve con un error
+    resultados: dict[str, str] = {}
+    for r in chat:
+        for m in (r.get("pedido") or {}).get("messages") or []:
+            if m.get("role") == "tool" and m.get("tool_call_id"):
+                c = m.get("content")
+                resultados[m["tool_call_id"]] = (
+                    c if isinstance(c, str) else json.dumps(c, ensure_ascii=False))
+    delegaciones: dict[str, int] = {}
+    rechazadas: list[str] = []
+    sin_resultado = 0
+    lotes = 0
+    hijas: dict[tuple, int] = {}
+    razon = {"principal": [], "subagentes": []}
+    fuera: list[str] = []
+    infra: list[str] = []
+    primeros: dict[str, dict] = {}
+    presupuesto: list[dict] = []
+    for r in chat:
+        ped = r.get("pedido") or {}
+        resp = r.get("respuesta") or {}
+        sis = sistema(ped)
+        sub = sis != principal
+        encargo = _primer_usuario(ped)
+        if sub:
+            clave = (sis, encargo)
+            hijas[clave] = hijas.get(clave, 0) + 1
+        if sis not in primeros:
+            texto = json.loads(sis) if sis else ""
+            primeros[sis] = {"sistema": str(texto)[:300], "pedido": r.get("n"),
+                             "prompt_tokens": (resp.get("usage") or {}).get(
+                                 "prompt_tokens")}
+        rt = tokens_razonamiento(resp)
+        if rt:
+            razon["subagentes" if sub else "principal"].append(rt)
+        llamadas = resp.get("tool_calls") or []
+        n_sub = 0
+        for ll in llamadas:
+            nombre, a = ll.get("name", ""), _args(ll)
+            if nombre in ("subagent", "task"):
+                n_sub += 1
+                ag = str(a.get("agent") or a.get("subagent_type") or "?")
+                delegaciones[ag] = delegaciones.get(ag, 0) + 1
+                res = resultados.get(ll.get("id") or "")
+                if res is None:
+                    sin_resultado += 1
+                elif RECHAZO.search(res):
+                    rechazadas.append(f"{ag}: {_motivo(res)[:120]} (pedido "
+                                      f"{r.get('n')})")
+            ruta = _ruta(a)
+            if nombre in ESCRIBEN and INFRA_RUTA.search(ruta):
+                infra.append(f"{nombre} {ruta} (pedido {r.get('n')})")
+            if nombre == "shell":
+                cmd = str(a.get("command") or "")
+                if INFRA_SHELL.search(cmd):
+                    infra.append(f"shell {cmd[:80]!r} (pedido {r.get('n')})")
+                m = GIT_FUERA.search(cmd)
+                if m and sub:
+                    fuera.append(f"git {m.group(1)} (pedido {r.get('n')})")
+            if sub and nombre in ESCRIBEN and not _nombrado(ruta, encargo):
+                fuera.append(f"{nombre} {ruta} sin nombrar en el encargo (pedido "
+                             f"{r.get('n')})")
+        if n_sub >= 2:
+            lotes += 1
+        tope = ped.get("thinking_token_budget")
+        if isinstance(tope, int) and tope > 0:
+            contenido = resp.get("content") or ""
+            presupuesto.append({
+                "pedido": r.get("n"), "presupuesto": tope, "razon": rt,
+                "llamada_ok": bool(llamadas) and not sin_analizar(contenido)
+                and all(juzgar_llamada(ll.get("name", ""), ll.get("arguments", ""),
+                                       herramientas_del_pedido(ped)) is None
+                        for ll in llamadas)})
+    return {"delegaciones": delegaciones, "rechazadas": rechazadas,
+            "delegaciones_sin_resultado": sin_resultado, "lotes": lotes,
+            "pedidos_por_subagente": sorted(hijas.values()),
+            "sesiones_hijas": [{"sistema": str(json.loads(k[0]) if k[0] else "")
+                                [:300], "pedidos": n} for k, n in hijas.items()],
+            "razon_tokens": razon, "fuera_de_alcance": fuera, "infra": infra,
+            "primeros_pedidos": list(primeros.values()),
+            "presupuesto": presupuesto}
 
 
 def resumen_rotas(rotas: list[dict]) -> str:
