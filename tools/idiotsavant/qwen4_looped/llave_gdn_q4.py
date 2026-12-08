@@ -18,6 +18,32 @@ _CARGA = re.compile(
     r"Worker_TP(\d+).*?\[SK-70\] GDN decode: (\d+) capas sin rellenos, (\d+) por "
     r"sk70_gdn_decode1, (\d+) sin juntar")
 SUELTAS_MAX = 1
+_PREFIJOS = re.compile(r"^((?:\(Worker_TP\d+ pid=\d+\) )+)")
+_UNO = re.compile(r"\(Worker_TP\d+ pid=\d+\) ")
+_NIVEL = re.compile(r"^(INFO|WARNING|ERROR|DEBUG) \d\d-\d\d ")
+
+
+def con_rangos(texto: str) -> str:
+    """vLLM escribe el prefijo ``(Worker_TPn pid=…) `` aparte del texto: con los dos
+    rangos a la vez sale ``(Worker_TP0 …) (Worker_TP1 …) INFO <de TP0>`` y en el renglon
+    siguiente ``INFO <de TP1>`` sin prefijo (visto el 07-12 en la carga de SK-71). El
+    texto va con el primer prefijo y cada renglon de log sin prefijo que sigue toma, en
+    orden, los que sobraron."""
+    out, sobran = [], []
+    for linea in texto.splitlines():
+        m = _PREFIJOS.match(linea)
+        if m:
+            prefijos = _UNO.findall(m.group(1))
+            sobran = prefijos[1:]
+            linea = prefijos[0] + linea[m.end():]
+        elif sobran and _NIVEL.match(linea):
+            linea = sobran.pop(0) + linea
+        out.append(linea)
+    return "\n".join(out)
+
+
+def _leer(log: pathlib.Path) -> str:
+    return con_rangos(log.read_text(errors="replace"))
 
 
 def revisar_texto(texto: str, sk70: bool) -> tuple[bool, str]:
@@ -37,7 +63,7 @@ def revisar_texto(texto: str, sk70: bool) -> tuple[bool, str]:
 
 
 def _revisar(log: pathlib.Path, panel, sk70: bool) -> None:
-    ok, fila = revisar_texto(log.read_text(errors="replace"), sk70)
+    ok, fila = revisar_texto(_leer(log), sk70)
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"la llave del GDN no llego entera al modelo: ver {log}")
@@ -46,7 +72,7 @@ def _revisar(log: pathlib.Path, panel, sk70: bool) -> None:
 def revisar_gdn_sin_ceros(log: pathlib.Path, panel) -> None:
     """Firma de las revisiones de pruebas_q4.py; con --gdn-sk70 la fila la hace
     revisar_gdn_sk70 (esta no se queja de las 30 por sk70)."""
-    texto = log.read_text(errors="replace")
+    texto = _leer(log)
     sk70 = bool(re.search(r"\[SK-70\] GDN decode: \d+ capas sin rellenos, [1-9]",
                           texto))
     if not sk70:
@@ -89,7 +115,7 @@ def revisar_texto_sk71(texto: str) -> tuple[bool, str]:
 def revisar_gdn_sk71(log: pathlib.Path, panel) -> None:
     """Los pasos se anotan la primera vez que se ven (en la captura de los grafos
     tambien): dicen que la forma paso por SK-71, no cuantas veces corrio."""
-    ok, fila = revisar_texto_sk71(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_sk71(_leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"la llave SK-71 del GDN no llego entera al modelo: ver {log}")
@@ -117,7 +143,7 @@ def revisar_texto_sk71_q8(texto: str) -> tuple[bool, str]:
 
 
 def revisar_gdn_sk71_q8(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_sk71_q8(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_sk71_q8(_leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_GDN_SK71_Q8=1 no llego entera al modelo: ver {log}")
