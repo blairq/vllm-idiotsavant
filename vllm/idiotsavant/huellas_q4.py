@@ -57,7 +57,8 @@ PUNTOS = (
     ("tronco.lm_xq", "tronco.lm_sx", "tronco.lm_logits",
      "tronco.muestreado", "tronco.rechazados", "tronco.hidden")
     + tuple(f"tronco.tap{i}" for i in range(8))
-    + ("borrador.estado", "borrador.lm_xq", "borrador.lm_sx", "borrador.lm_logits",
+    + ("borrador.estado", "borrador.cabeza_in", "borrador.lm_xq", "borrador.lm_sx",
+       "borrador.lm_logits", "borrador.candidatos", "borrador.candidatos_val",
        "borrador.propuestos")
 )
 

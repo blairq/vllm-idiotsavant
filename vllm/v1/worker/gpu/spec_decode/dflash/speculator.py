@@ -266,16 +266,15 @@ class DFlashSpeculator(DraftModelSpeculator):
         sample_hidden_states = last_hidden_states[self.sample_indices[:num_sample]]
         # sample_pos is the predicted token's position P. Sampling keys a draw
         # by the position before the sampled token, P-1.
-        with _hq4.como_borrador():  # [diag huellas] el lm_head aca es del borrador
-            draft_tokens = self.sample_draft(
-                sample_hidden_states,
-                self.sample_pos[:num_sample] - 1,
-                self.sample_idx_mapping[:num_sample],
-                self.temperature,
-                self.seeds,
-                self.sample_col[:num_sample],
-                self.draft_logits,
-            )
+        draft_tokens = self.sample_draft(
+            sample_hidden_states,
+            self.sample_pos[:num_sample] - 1,
+            self.sample_idx_mapping[:num_sample],
+            self.temperature,
+            self.seeds,
+            self.sample_col[:num_sample],
+            self.draft_logits,
+        )
         self.draft_tokens[:num_reqs] = draft_tokens.view(
             num_reqs, self.num_speculative_steps
         )

@@ -11,6 +11,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.idiotsavant import dcoco as _g178  # [PN178: corrector DCOCO del borrador]
+from vllm.idiotsavant import huellas_q4 as _hq4  # [diag huellas]
 
 
 @triton.jit
@@ -199,9 +200,14 @@ class DFlash2Speculator(DFlashSpeculator):
         hidden_states = last_hidden_states[self.sample_indices[:num_sample]].view(
             num_reqs, self.num_speculative_steps, -1
         )
-        candidate_ids, unary_logits = self.model.compute_candidates(
-            hidden_states.flatten(0, 1)
-        )
+        with _hq4.como_borrador():  # [diag huellas] el lm_head aca es del borrador
+            candidate_ids, unary_logits = self.model.compute_candidates(
+                hidden_states.flatten(0, 1)
+            )
+        if _hq4.carpeta():  # [diag huellas] salida de la cabeza, por cualquier camino
+            _hq4.anotar("borrador.cabeza_in", hidden_states)
+            _hq4.anotar("borrador.candidatos", candidate_ids)
+            _hq4.anotar("borrador.candidatos_val", unary_logits)
         candidate_ids = candidate_ids.view(
             num_reqs, self.num_speculative_steps, self.selector_top_k
         )

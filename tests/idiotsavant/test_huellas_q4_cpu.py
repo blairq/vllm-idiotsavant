@@ -143,3 +143,17 @@ def test_fila_y_llave_diag_huellas():
     ll = next(x for x in llaves_q4.LLAVES if x.sufijo == "diag_huellas")
     assert ll.variable == "VLLM_Q4_DIAG_HUELLAS" and ll.modos == ("dflash",)
     assert dict(ll.entorno)["VLLM_Q4_DIAG_HUELLAS"] == "{adjuntos}/{sello}_huellas"
+
+
+def test_la_carpeta_no_entra_en_la_clave_de_torch_compile(monkeypatch):
+    """Cada corrida tiene su sello: si la carpeta entrara en compile_factors, cada
+    corrida con huellas compilaria y no habria arranques que cargan de cache."""
+    import vllm.envs as envs
+
+    monkeypatch.setenv("VLLM_Q4_DIAG_HUELLAS", "/d/t/adj/a_huellas")
+    a = envs.compile_factors()
+    monkeypatch.setenv("VLLM_Q4_DIAG_HUELLAS", "/d/t/adj/b_huellas")
+    b = envs.compile_factors()
+    monkeypatch.delenv("VLLM_Q4_DIAG_HUELLAS")
+    assert a == b == envs.compile_factors()
+    assert "VLLM_Q4_DIAG_HUELLAS" not in a

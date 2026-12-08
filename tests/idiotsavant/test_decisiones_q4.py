@@ -184,6 +184,33 @@ def test_receta_ve_las_llaves_de_vllm_que_no_son_q4():
         _args(*pedidas))}, "VLLM_TRITON_FORCE_FIRST_CONFIG": "1"})[5][0] == "ok "
 
 
+def test_receta_llave_con_carpeta_exige_el_valor_exacto():
+    """--diag-huellas pone VLLM_Q4_DIAG_HUELLAS=DIR (no "1"): cuenta solo con ese DIR
+    exacto; con "1" o con otra carpeta falta; una carpeta puesta sin pedir la llave es
+    de mas."""
+    c = llaves_q4.CANDIDATA
+    pedidas = [f"--{s.replace('_', '-')}" for s in c["llaves"]]
+    a = _args(*pedidas, "--diag-huellas")
+    a.adjuntos, a.sello = pathlib.Path("/d/t/adj"), "20261208-120000"
+    valores = llaves_q4.valores_propios(a)
+    assert valores == {"VLLM_Q4_DIAG_HUELLAS": "/d/t/adj/20261208-120000_huellas"}
+    esperadas = llaves_q4.esperadas(a)
+    base = {k: "1" for k in esperadas} | valores
+
+    def llaves(entorno, esp=esperadas, val=valores):
+        return receta_q4.revisar_texto(_registro(), entorno, c, esp, c["huella"],
+                                       "int4g32m", val)[5]
+
+    assert llaves(base)[0] == "ok "
+    for otro in ("1", "/d/t/adj/otro_huellas", ""):
+        marca, fila = llaves(base | {"VLLM_Q4_DIAG_HUELLAS": otro})
+        assert marca == "MAL" and "faltan ['VLLM_Q4_DIAG_HUELLAS']" in fila
+    # sin pedirla, la carpeta puesta es de mas
+    sin = llaves_q4.esperadas(_args(*pedidas))
+    marca, fila = llaves({k: "1" for k in sin} | valores, sin, {})
+    assert marca == "MAL" and "de mas ['VLLM_Q4_DIAG_HUELLAS']" in fila
+
+
 def test_receta_corta_la_corrida_si_algo_es_mal(tmp_path):
     log = tmp_path / "servidor.log"
     log.write_text(_registro(modelo=str(tmp_path / "otro")))

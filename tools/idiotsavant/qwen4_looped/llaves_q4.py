@@ -304,6 +304,16 @@ def esperadas(a: argparse.Namespace) -> set[str]:
     return {ll.variable for ll in prendidas(a)}
 
 
+def valores_propios(a: argparse.Namespace,
+                    datos: pathlib.Path | None = None) -> dict[str, str]:
+    """{variable: valor} de las llaves pedidas que ponen su propia variable en otro
+    valor que "1" (``entorno``; p. ej. VLLM_Q4_DIAG_HUELLAS=DIR), formateado como en
+    ``prender``: la receta exige ese valor exacto."""
+    valores = {**vars(a), "datos": datos}
+    return {var: valor.format(**valores) for ll in prendidas(a)
+            for var, valor in ll.entorno if var == ll.variable}
+
+
 def prendidas(a: argparse.Namespace) -> list[Llave]:
     """Las llaves pedidas y las que esas piden, en el orden de ``LLAVES``."""
     sufijos = {ll.sufijo for ll in LLAVES if getattr(a, destino(ll), False)}
@@ -407,7 +417,8 @@ def revisar(a: argparse.Namespace, funciones: dict, log: pathlib.Path, panel,
     if getattr(a, "candidata", False):
         import receta_q4
 
-        receta_q4.revisar(log, panel, datos, dict(os.environ), CANDIDATA, esperadas(a))
+        receta_q4.revisar(log, panel, datos, dict(os.environ), CANDIDATA, esperadas(a),
+                          valores_propios(a, datos))
 
 
 def ram_libre_gib(meminfo: pathlib.Path = pathlib.Path("/proc/meminfo")) -> float:

@@ -92,7 +92,8 @@ def _marca(pieza: str, servido: str, decidido: str) -> str:
 
 
 def revisar_texto(texto: str, entorno: dict, candidata: dict, esperadas: set[str],
-                  huella: str, ple: str) -> list[tuple[str, str]]:
+                  huella: str, ple: str,
+                  valores: dict[str, str] | None = None) -> list[tuple[str, str]]:
     """[(marca, fila)] de la receta: ``texto`` el registro del servidor, ``entorno``
     las variables con que se levanto, ``esperadas`` las VLLM_Q4_* de la candidata,
     ``huella`` y ``ple`` las del checkpoint servido."""
@@ -147,10 +148,17 @@ def revisar_texto(texto: str, entorno: dict, candidata: dict, esperadas: set[str
     # llaves: las VLLM_Q4_* prendidas y, de las esperadas que no son VLLM_Q4_* (las de
     # diagnostico de vLLM, como VLLM_TRITON_FORCE_FIRST_CONFIG de --triton-fijo), las
     # que estan en "1". Antes solo se miraban las VLLM_Q4_*: una llave esperada con
-    # otro prefijo salia siempre "faltan" aunque estuviera puesta.
-    prendidas = {k for k, v in entorno.items()
-                 if (k.startswith("VLLM_Q4_") or k in esperadas) and v == "1"}
-    de_mas, faltan = sorted(prendidas - esperadas), sorted(esperadas - prendidas)
+    # otro prefijo salia siempre "faltan" aunque estuviera puesta. Una llave que pone
+    # su variable en otro valor (una carpeta: --diag-huellas, --volcado-capas) cuenta
+    # solo con ese valor exacto (``valores``, de llaves_q4.valores_propios); con "1" o
+    # con otra carpeta, falta. De mas: toda VLLM_Q4_* puesta (ni vacia ni "0") que no
+    # se pidio, sea "1" o una carpeta.
+    valores = valores or {}
+    bien = {k for k in esperadas if entorno.get(k) == valores.get(k, "1")}
+    puestas = {k for k, v in entorno.items()
+               if k.startswith("VLLM_Q4_") and v not in ("", "0")}
+    de_mas, faltan = sorted(puestas - esperadas), sorted(esperadas - bien)
+    prendidas = bien | (puestas - esperadas)
     filas.append(("ok " if not (de_mas or faltan) else "MAL",
                   f"llaves {len(prendidas)} prendidas; de mas {de_mas or '-'}, "
                   f"faltan {faltan or '-'}"))
@@ -158,7 +166,8 @@ def revisar_texto(texto: str, entorno: dict, candidata: dict, esperadas: set[str
 
 
 def revisar(log: pathlib.Path, panel, datos: pathlib.Path, entorno: dict,
-            candidata: dict, esperadas: set[str]) -> None:
+            candidata: dict, esperadas: set[str],
+            valores: dict[str, str] | None = None) -> None:
     """Anota una fila ``receta`` por pieza y corta si alguna es MAL. Los AVISO quedan
     tambien en ``panel.avisos``: ``Panel.cerrar`` los repite al final de la corrida."""
     texto = registro_servidor.leer(log)
@@ -166,7 +175,7 @@ def revisar(log: pathlib.Path, panel, datos: pathlib.Path, entorno: dict,
     d = pathlib.Path(ruta) if ruta else datos / candidata["modelo"]
     huella = huella_checkpoint(d) if (d / "config.json").is_file() else "?"
     ple = formato_ple(d) if (d / "model.safetensors.index.json").is_file() else ""
-    filas = revisar_texto(texto, entorno, candidata, esperadas, huella, ple)
+    filas = revisar_texto(texto, entorno, candidata, esperadas, huella, ple, valores)
     for marca, fila in filas:
         panel.anotar(f"receta       {marca} {fila}")
         if marca == "AVISO" and isinstance(getattr(panel, "avisos", None), list):

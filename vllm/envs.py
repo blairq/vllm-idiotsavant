@@ -2542,6 +2542,11 @@ def compile_factors() -> dict[str, object]:
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",
+        # [qwen4] Carpeta de las huellas de diagnostico (huellas_q4.py): cambia con cada
+        # corrida (el sello) y sus ganchos corren fuera de lo compilado (el proponente
+        # y el cuerpo del op del lm_head); si entrara, cada corrida con huellas
+        # compilaria de nuevo y no se podrian comparar arranques que cargan de cache.
+        "VLLM_Q4_DIAG_HUELLAS",
     }
 
     from vllm.config.utils import normalize_value
