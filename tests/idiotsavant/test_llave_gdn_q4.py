@@ -33,9 +33,9 @@ def test_revisar_texto(texto, sk70, ok):
 
 
 def _carga71(r, n=30, t=8, s=0):
-    return (f"(Worker_TP{r} pid=7) INFO [gdn_sk70_q4.py:200] [SK-71] GDN: {n} capas por "
-            f"sk71_gdn_verif con {t} filas por pedido, {s} sin juntar por el camino de "
-            f"siempre\n")
+    return (f"(Worker_TP{r} pid=7) INFO [gdn_sk70_q4.py:200] [SK-71] GDN: {n} capas "
+            f"por sk71_gdn_verif con {t} filas por pedido, {s} sin juntar por el "
+            f"camino de siempre\n")
 
 
 def _paso71(r, t=8):
@@ -71,3 +71,38 @@ def test_fila_de_la_rotacion_fundida():
     assert not lg.revisar_texto_sk71_q8(_q8().splitlines()[0])[0]
     errores = _q8() + "VLLM_Q4_GDN_SK71=1 pero capa 3: forma\n"
     assert not lg.revisar_texto_sk71_q8(errores)[0]
+
+
+# Renglones reales del servidor de C2 (07-12, sello 20261207-213102): los prefijos de
+# los dos rangos juntos y la carga de SK-71 de TP1 sin prefijo en el renglon siguiente.
+C2_REAL = """\
+(Worker_TP0 pid=1477260) (Worker_TP1 pid=1477261) INFO 12-07 21:32:28 [gdn_sk70_q4.py:225] [SK-70] GDN decode: 30 capas sin rellenos, 0 por sk70_gdn_decode1, 0 sin juntar por el camino de siempre (buffer de salida de 2048 filas)
+INFO 12-07 21:32:28 [gdn_sk70_q4.py:229] [SK-71] GDN: 29 capas por sk71_gdn_verif con 1 filas por pedido, 1 sin juntar por el camino de siempre, 29 con la entrada int8 de out_proj
+(Worker_TP0 pid=1477260) INFO 12-07 21:32:28 [gdn_sk70_q4.py:229] [SK-71] GDN: 30 capas por sk71_gdn_verif con 1 filas por pedido, 0 sin juntar por el camino de siempre, 30 con la entrada int8 de out_proj
+Capturing CUDA graphs (PIECEWISE):  50%|#####     | 1/2 [00:00<00:00,  1.18it/s](Worker_TP0 pid=1477260) INFO 12-07 21:33:04 [gdn_sk70_q4.py:357] [SK-71] paso de 1 pedidos con T=1 filas (decode)
+(Worker_TP1 pid=1477261) INFO 12-07 21:33:04 [gdn_sk70_q4.py:357] [SK-71] paso de 1 pedidos con T=1 filas (decode)
+"""  # noqa: E501
+
+
+def test_c2_real_prefijos_cruzados(tmp_path):
+    texto = lg.con_rangos(C2_REAL)
+    ok, fila = lg.revisar_texto_sk71(texto)
+    assert ok, fila
+    assert "r1: 29 por sk71 con 1 filas, 1 sin juntar" in fila
+    ok, fila = lg.revisar_texto_sk71_q8(texto)
+    assert ok and "r1: 29 de 29" in fila and "r0: 30 de 30" in fila, fila
+    # sin la correccion faltaba el rango 1 (la fila MAL de C2)
+    assert not lg.revisar_texto_sk71(C2_REAL)[0]
+    log = tmp_path / "servidor.log"
+    log.write_text(C2_REAL)
+
+    class Panel:
+        filas: list = []
+
+        def anotar(self, f):
+            self.filas.append(f)
+
+    p = Panel()
+    lg.revisar_gdn_sk71(log, p)
+    lg.revisar_gdn_sk71_q8(log, p)
+    assert all(" ok " in f for f in p.filas), p.filas

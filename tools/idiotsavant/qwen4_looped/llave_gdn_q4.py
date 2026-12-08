@@ -12,12 +12,19 @@ con SK-70 prendida (``VLLM_Q4_GDN_SK70=1 pero``).
 import pathlib
 import re
 
+import registro_servidor
+
 TP = 2
 CAPAS_GDN = 30
 _CARGA = re.compile(
     r"Worker_TP(\d+).*?\[SK-70\] GDN decode: (\d+) capas sin rellenos, (\d+) por "
     r"sk70_gdn_decode1, (\d+) sin juntar")
 SUELTAS_MAX = 1
+con_rangos = registro_servidor.con_rangos
+
+
+def _leer(log: pathlib.Path) -> str:
+    return registro_servidor.leer(log)
 
 
 def revisar_texto(texto: str, sk70: bool) -> tuple[bool, str]:
@@ -37,7 +44,7 @@ def revisar_texto(texto: str, sk70: bool) -> tuple[bool, str]:
 
 
 def _revisar(log: pathlib.Path, panel, sk70: bool) -> None:
-    ok, fila = revisar_texto(log.read_text(errors="replace"), sk70)
+    ok, fila = revisar_texto(_leer(log), sk70)
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"la llave del GDN no llego entera al modelo: ver {log}")
@@ -46,7 +53,7 @@ def _revisar(log: pathlib.Path, panel, sk70: bool) -> None:
 def revisar_gdn_sin_ceros(log: pathlib.Path, panel) -> None:
     """Firma de las revisiones de pruebas_q4.py; con --gdn-sk70 la fila la hace
     revisar_gdn_sk70 (esta no se queja de las 30 por sk70)."""
-    texto = log.read_text(errors="replace")
+    texto = _leer(log)
     sk70 = bool(re.search(r"\[SK-70\] GDN decode: \d+ capas sin rellenos, [1-9]",
                           texto))
     if not sk70:
@@ -89,7 +96,7 @@ def revisar_texto_sk71(texto: str) -> tuple[bool, str]:
 def revisar_gdn_sk71(log: pathlib.Path, panel) -> None:
     """Los pasos se anotan la primera vez que se ven (en la captura de los grafos
     tambien): dicen que la forma paso por SK-71, no cuantas veces corrio."""
-    ok, fila = revisar_texto_sk71(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_sk71(_leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"la llave SK-71 del GDN no llego entera al modelo: ver {log}")
@@ -98,7 +105,7 @@ def revisar_gdn_sk71(log: pathlib.Path, panel) -> None:
 # ───────────── VLLM_Q4_GDN_SK71_Q8 ─────────────
 _CARGA71Q8 = re.compile(
     r"Worker_TP(\d+).*?\[SK-71\] GDN: (\d+) capas por sk71_gdn_verif con \d+ filas "
-    r"por pedido, \d+ sin juntar, (\d+) con la entrada int8 de out_proj")
+    r"por pedido, \d+ sin juntar[^,]*, (\d+) con la entrada int8 de out_proj")
 
 
 def revisar_texto_sk71_q8(texto: str) -> tuple[bool, str]:
@@ -117,7 +124,7 @@ def revisar_texto_sk71_q8(texto: str) -> tuple[bool, str]:
 
 
 def revisar_gdn_sk71_q8(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_sk71_q8(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_sk71_q8(_leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_GDN_SK71_Q8=1 no llego entera al modelo: ver {log}")

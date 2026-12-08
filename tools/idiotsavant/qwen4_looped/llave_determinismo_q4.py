@@ -11,6 +11,8 @@ servidor arriba, leyendo su registro EN LOS DOS RANGOS de TP:
 import pathlib
 import re
 
+import registro_servidor
+
 TP = 2
 _TOPK = re.compile(r"Worker_TP(\d+).*?\[Q4 QSA topk\] rango (\d+): seleccion estable "
                    r"por torch\.sort \(primera con (\d+) filas")
@@ -40,54 +42,35 @@ def revisar_texto_fijo(texto: str) -> tuple[bool, str]:
 
 
 def revisar_qsa_topk(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_topk(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_topk(registro_servidor.leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_QSA_TOPK_ESTABLE=1 no llego a los dos rangos: "
                          f"ver {log}")
 
 
-_ORDEN = re.compile(r"Worker_TP(\d+).*?\[Q4 MoE orden\] rango (\d+): orden por "
-                    r"experto estable \(primera con (\d+) posiciones")
+_GENERICO = re.compile(r"Worker_TP(\d+).*?\[Q4 MoE generico\] (\S+) va por")
 
 
-def revisar_texto_orden(texto: str) -> tuple[bool, str]:
-    vistos = {int(r): int(n) for r, _, n in _ORDEN.findall(texto)}
-    ok = sorted(vistos) == list(range(TP))
-    partes = "; ".join(f"r{r}: primera con {n} posiciones"
-                       for r, n in sorted(vistos.items()))
-    return ok, (f"llave MoE orden {'ok ' if ok else 'MAL'} "
-                "VLLM_Q4_MOE_ORDEN_ESTABLE=1: "
-                + (partes or "sin la linea [Q4 MoE orden]"))
+def revisar_texto_generico(texto: str) -> str:
+    """Fila AVISO de ``--moe-generico``: siempre AVISO (lo pedido no es determinista),
+    con cuantos MoE fueron por vLLM en cada rango."""
+    por_rango: dict[int, int] = {}
+    for r, _ in _GENERICO.findall(texto):
+        por_rango[int(r)] = por_rango.get(int(r), 0) + 1
+    partes = "; ".join(f"r{r}: {n}" for r, n in sorted(por_rango.items())) or "ninguno"
+    return ("llave MoE generico AVISO VLLM_Q4_MOE_GENERICO=1: MoE por vLLM (orden por "
+            f"atomicAdd, no determinista) {partes}")
 
 
-def revisar_moe_orden(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_orden(log.read_text(errors="replace"))
+def revisar_moe_generico(log: pathlib.Path, panel) -> None:
+    fila = revisar_texto_generico(registro_servidor.leer(log))
     panel.anotar(fila)
-    if not ok:
-        raise SystemExit(f"VLLM_Q4_MOE_ORDEN_ESTABLE=1 no llego a los dos rangos: "
-                         f"ver {log}")
-
-
-_ORDEN_SK = re.compile(r"Worker_TP(\d+).*?\[Q4 MoE orden SK\] rango (\d+): SK-91")
-
-
-def revisar_texto_orden_sk(texto: str) -> tuple[bool, str]:
-    rangos = sorted({int(r) for r, _ in _ORDEN_SK.findall(texto)})
-    ok = rangos == list(range(TP)) and "[Q4 MoE orden SK] VLLM_Q4" not in texto
-    return ok, (f"llave MoE orden SK {'ok ' if ok else 'MAL'} VLLM_Q4_MOE_ORDEN_SK=1: "
-                f"SK-91 cargado en rangos {rangos}")
-
-
-def revisar_moe_orden_sk(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_orden_sk(log.read_text(errors="replace"))
-    panel.anotar(fila)
-    if not ok:
-        raise SystemExit(f"VLLM_Q4_MOE_ORDEN_SK=1 no llego a los dos rangos: ver {log}")
+    panel.avisos.append(fila)
 
 
 def revisar_triton_fijo(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_fijo(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_fijo(registro_servidor.leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_TRITON_FORCE_FIRST_CONFIG=1 sin efecto en los dos "
@@ -113,7 +96,7 @@ def revisar_texto_volcado(texto: str) -> tuple[bool, str]:
 
 
 def revisar_volcado(log: pathlib.Path, panel) -> None:
-    ok, fila = revisar_texto_volcado(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_volcado(registro_servidor.leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_VOLCADO_CAPAS no llego a los dos rangos: ver {log}")
@@ -206,15 +189,15 @@ def fila_moe(d: dict, capa: int, p: int) -> str:
 
 
 def comparar_volcados(carpeta: pathlib.Path, t: int, panel, n: int = 3,
-                      adjunto=None, exigir_orden: bool = False) -> list[str]:
+                      adjunto=None, exigir_orden: bool = True) -> list[str]:
     """Despues de la bateria: los ultimos ``n`` volcados de prefill con ``t`` filas
     de cada rango (el pedido de prosa medido y sus dos repeticiones), cada uno contra
     el primero. Una fila por rango y comparacion con la primera etapa que difiere
     (capa, etapa, si son ids, magnitud en el ultimo token y la posicion donde nace) y
     una fila de resumen con el rango donde aparece antes. ``adjunto(sufijo, texto)``
     guarda las primeras 40 diferencias de cada comparacion. Con ``exigir_orden``
-    (VLLM_Q4_MOE_ORDEN_ESTABLE) la fila ``orden`` es MAL si ``moe_orden`` cambia entre
-    pasadas en alguna capa."""
+    (siempre, salvo con ``--moe-generico``: SK-91 es determinista) la fila ``orden``
+    es MAL si ``moe_orden`` cambia entre pasadas en alguna capa."""
     import numpy as np
 
     filas, primeras, detalle = [], [], []
@@ -238,7 +221,7 @@ def comparar_volcados(carpeta: pathlib.Path, t: int, panel, n: int = 3,
                     + (f"distinto en {len(distintas)} de {len(capas_orden)} capas "
                        f"(primera {distintas[0]})" if distintas else
                        f"igual en las {len(capas_orden)} capas")
-                    + ("" if exigir_orden else " (sin la llave)"))
+                    + ("" if exigir_orden else " (con --moe-generico)"))
             panel.anotar(fila)
             filas.append(fila)
         for i, d in enumerate(datos[1:], 1):

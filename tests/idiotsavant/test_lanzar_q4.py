@@ -32,6 +32,8 @@ def test_resumen_y_fallas():
         "test_sk91.py::test_ids_fuera_de_rango_se_saltean[17]",
         "test_sk91.py::test_en_grafo"]
     assert lz.fallas("3 passed in 1s") == []
+    assert lz.fallas("ERROR 12-07 21:24:43 [repo_utils.py:119] Error parsing\n"
+                     "1 passed in 1s") == []
 
 
 def test_veredicto_en_placa_y_en_cpu():
@@ -84,15 +86,33 @@ def test_alias_kernel_q4(monkeypatch):
         kernel_q4.main()
 
 
-def test_filas_pegadas_a_los_puntos_llegan_al_panel(tmp_path):
+def test_filas_pegadas_a_los_puntos_llegan_al_panel(tmp_path, monkeypatch):
     from panel_q4 import Panel, correr_paso
 
     panel = Panel("prueba", tmp_path / "avance.log")
     log = tmp_path / "salida.log"
     log.write_text("")
-    codigo = "print('..fila uno 1'); print('nada'); print('fila dos 2')"
+    codigo = ("print('..fila uno 1'); print('nada'); print('fila dos 2'); "
+              "print('r0: 81 lecturas, 1 fila por SK-55')")
     correr_paso(panel, "paso", [sys.executable, "-c", codigo], log, 30,
-                filas=r"(?P<fila>fila .*)")
+                filas=lz.FILAS)
     panel.cerrar()
     assert [r for r in panel.resultados if r.startswith("fila")] == ["fila uno 1",
                                                                     "fila dos 2"]
+
+
+def test_el_tope_va_en_el_hijo_no_en_el_que_espera(monkeypatch):
+    monkeypatch.delenv("Q4_SIN_SCOPE", raising=False)
+    monkeypatch.setattr(lz.shutil, "which", lambda _: "/usr/bin/systemd-run")
+    cmd = lz.con_tope(["python", "-m", "pytest"], "12G", "pytest-test_x")
+    assert cmd[:4] == ["systemd-run", "--user", "--scope", "--quiet"]
+    assert "MemoryMax=12G" in cmd and cmd[-3:] == ["python", "-m", "pytest"]
+    monkeypatch.setenv("Q4_SIN_SCOPE", "1")
+    assert lz.con_tope(["x"], "12G", "y") == ["x"]
+    import argparse
+
+    monkeypatch.setenv("Q4_MEMORIA", "16G")
+    monkeypatch.setattr(lz, "al_fondo", lambda _: None)
+    lz._desprender(argparse.Namespace(fondo=True, memoria="12G"),
+                   pathlib.Path("x.log"), placa=False)
+    assert "Q4_MEMORIA" not in lz.os.environ        # el que espera, sin tope

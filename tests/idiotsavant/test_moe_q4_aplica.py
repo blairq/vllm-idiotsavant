@@ -87,11 +87,21 @@ def _sin_pn148(monkeypatch):
         (None, TRONCO, False),
     ],
 )
-def test_camino_por_cuantizacion(quant, prefix, toma):
+def test_camino_por_cuantizacion(monkeypatch, quant, prefix, toma):
+    """El que no toma SK-43bf es error al cargar (DECISIONES fila 41), salvo con
+    VLLM_Q4_MOE_GENERICO=1: entonces va por vLLM."""
     from vllm.idiotsavant import moe_q4
 
+    monkeypatch.setenv("VLLM_Q4_ROUTER_SK", "1")
+    monkeypatch.delenv("VLLM_Q4_MOE_GENERICO", raising=False)
     qc = {"int4": lambda: _ct(4), "int8": lambda: _ct(8), None: lambda: None}[quant]()
-    assert moe_q4.aplica(_vllm_config(qc), CONFIG, prefix) is toma
+    if toma:
+        assert moe_q4.aplica(_vllm_config(qc), CONFIG, prefix) is True
+        return
+    with pytest.raises(ValueError, match="--moe-generico"):
+        moe_q4.aplica(_vllm_config(qc), CONFIG, prefix)
+    monkeypatch.setenv("VLLM_Q4_MOE_GENERICO", "1")
+    assert moe_q4.aplica(_vllm_config(qc), CONFIG, prefix) is False
 
 
 def test_motivo_del_mtp():
@@ -110,13 +120,21 @@ SK = (
     "(Worker_TP0 pid=1) INFO [moe_q4.py:197] [PLAN 4.2] MoE por SK-43bf con el "
     "compartido como experto 256 (VLLM_Q4_ROUTER_SK=1)"
 )
+SK0 = SK  # sin SK-91: la fila es MAL
+
+
+SK91 = "\n".join(
+    f"(Worker_TP{r} pid=1) INFO [moe_q4.py:455] [Q4 MoE orden] rango {r}: SK-91 para "
+    "el orden por experto con mas de 16 filas"
+    for r in (0, 1)
+)
 
 
 def _rechazo(rango, prefix):
     return (
-        f"(Worker_TP{rango} pid=1) WARNING [moe_q4.py:75] [PLAN 4.2] "
-        f"VLLM_Q4_ROUTER_SK=1 pero {prefix} no va por SK-43bf (expertos en el "
-        "ignore de la cuantizacion (bf16)): camino del fork"
+        f"(Worker_TP{rango} pid=1) WARNING [moe_q4.py:85] [Q4 MoE generico] {prefix} "
+        "va por el MoE de vLLM (expertos en el ignore de la cuantizacion (bf16)): "
+        "orden por atomicAdd, no determinista (VLLM_Q4_MOE_GENERICO=1)"
     )
 
 
@@ -131,16 +149,18 @@ class _Panel:
 @pytest.mark.parametrize(
     "modo, lineas, ok",
     [
-        ("base", [SK], True),
+        ("base", [SK, SK91], True),
         ("base", [], False),  # sin SK-43bf
-        ("base", [SK, _rechazo(0, "model.layers.3.mlp")], False),  # el tronco
-        ("base", [SK, _rechazo(0, MTP), _rechazo(1, MTP)], False),  # sin MTP
-        ("mtp2", [SK, _rechazo(0, MTP), _rechazo(1, MTP)], True),  # corrida 2
-        ("mtp2", [SK], False),  # el MTP tomo SK-43bf: moriria en el primer paso
-        ("mtp2", [SK, _rechazo(0, MTP)], False),  # un solo rango
-        ("mtp2", [SK, _rechazo(0, MTP), _rechazo(1, MTP), _rechazo(1, TRONCO)], False),
+        ("base", [SK0], False),  # sin SK-91
+        ("base", [SK, SK91, _rechazo(0, "model.layers.3.mlp")], False),  # el tronco
+        ("base", [SK, SK91, _rechazo(0, MTP), _rechazo(1, MTP)], False),  # sin MTP
+        ("mtp2", [SK, SK91, _rechazo(0, MTP), _rechazo(1, MTP)], True),  # corrida 2
+        ("mtp2", [SK, SK91], False),  # el MTP tomo SK-43bf: moriria en el primer paso
+        ("mtp2", [SK, SK91, _rechazo(0, MTP)], False),  # un solo rango
+        ("mtp2", [SK, SK91, _rechazo(0, MTP), _rechazo(1, MTP), _rechazo(1, TRONCO)],
+         False),
         ("mtp2", [_rechazo(0, MTP), _rechazo(1, MTP)], False),  # sin SK-43bf
-        ("dflash", [SK], True),  # el borrador es qwen3 denso
+        ("dflash", [SK, SK91], True),  # el borrador es qwen3 denso
     ],
 )
 def test_revisar_router_sk(tmp_path, modo, lineas, ok):
@@ -161,20 +181,3 @@ def test_revisar_router_sk(tmp_path, modo, lineas, ok):
         with pytest.raises(SystemExit):
             pruebas_q4.revisar_router_sk(log, panel, DATOS, modo)
         assert panel.filas[-1].startswith("llave MoE    MAL")
-
-
-def test_revisar_router_sk_con_el_registro_de_la_corrida_2():
-    """El registro real de mtp2 --router-sk (06-12): MAL con la fila vieja."""
-    import sys
-
-    log = DATOS / "t" / "servidor_mtp2.log"
-    if not log.exists() or "VLLM_Q4_ROUTER_SK=1 pero" not in log.read_text(
-        errors="replace"
-    ):
-        pytest.skip("sin el registro de mtp2 --router-sk")
-    sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4_looped"))
-    import pruebas_q4
-
-    panel = _Panel()
-    pruebas_q4.revisar_router_sk(log, panel, DATOS, "mtp2")
-    assert panel.filas[-1].startswith("llave MoE    ok"), panel.filas

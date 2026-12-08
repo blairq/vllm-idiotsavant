@@ -40,10 +40,8 @@ que se cuantiza (HC, KV, indexador, router).
 
 - [x] **A1. Rama y suites de CPU.** Todo tiene que pasar igual que acá.
 
-  ```bash
-  python -m pytest -q --noconftest -p no:cacheprovider tests/idiotsavant/test_q4_*.py \
-    tests/idiotsavant/test_sk*_emu.py
-  ```
+  Hecho el 06-12 con pytest suelto; hoy va por el panel (COMO_PROBAR regla 0):
+  `lanzar_q4.py pruebas test_q4_….py test_sk…_emu.py --cpu --fondo`.
 
 - [x] **A2. El modelo chico en la placa.** La referencia en CPU y en CUDA sobre el modelo
   fijo del repo; la segunda con `--ref` de la primera. Pasa si en fp32 el KL es ~0 y la
@@ -70,13 +68,8 @@ que se cuantiza (HC, KV, indexador, router).
   `test_sk50.py`: `sk50_gdn_decode` nunca se lanzó (544 hilos por bloque, 96 registros).
   Después el resto. Es la primera mitad de G3; los tiempos van después de D.
 
-  ```bash
-  python -m pytest -q --noconftest -p no:cacheprovider tests/idiotsavant/test_sk50.py
-  python -m pytest -q --noconftest -p no:cacheprovider tests/idiotsavant/test_sk40.py \
-    tests/idiotsavant/test_sk41.py tests/idiotsavant/test_sk42.py \
-    tests/idiotsavant/test_sk43.py tests/idiotsavant/test_sk23m.py \
-    tests/idiotsavant/test_sk44.py
-  ```
+  Hecho el 06-12 con pytest suelto; hoy va por el panel (COMO_PROBAR regla 0):
+  `lanzar_q4.py pruebas test_sk50.py test_sk40.py test_sk41.py … --fondo`.
 
 ## B. Fase 0 con los pesos (decide casi todo)
 

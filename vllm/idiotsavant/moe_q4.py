@@ -28,9 +28,12 @@ router pasa de 7 lanzamientos y 17,6 us a 1 y 9,5 us; la capa MoE entera de 17
 lanzamientos y 61,1 us a 5 y 32,7 us (el compartido como noveno slot le suma menos
 de 1 us al primer Marlin MoE y ahorra el MLP denso, su compuerta y la suma).
 
-Con mas de ``FILAS_SK43BF`` filas el router va por cuBLAS + topk_softmax +
-moe_align_block_size (las mismas de vLLM) sobre los mismos 257 expertos: la op es
-la misma, la cuenta de filas es concreta adentro.
+Con mas de ``FILAS_SK43BF`` filas el router va por cuBLAS + topk_softmax y el orden
+por experto por SK-91 (sk91_orden.cu: determinista, indices crecientes en cada
+experto) sobre los mismos 257 expertos. El Qwen4 no usa moe_align_block_size de vLLM
+(atomicAdd: el orden cambia de una pasada a otra y Marlin MoE depende de la posicion,
+vllm#46639; DECISIONES fila 41): un MoE que no va por aca es error al cargar, salvo
+con VLLM_Q4_MOE_GENERICO=1.
 
 Lo que cambia en los numeros contra el fork: el router elige sobre el logit bf16
 bien redondeado (el de cuBLAS erra hasta ~7 ulp de bf16 y cambia con el numero de
@@ -54,7 +57,7 @@ log = init_logger(__name__)
 
 HS, EXPERTOS, TOPK, SLOTS = 2048, 256, 8, 9
 FILAS_MAX, ANCHO_LG, CAP_ORDEN, CAP_EID = 36, 264, 4192, 272
-# Con mas filas el router va por cuBLAS + topk_softmax + moe_align_block_size.
+# Con mas filas el router va por cuBLAS + topk_softmax + SK-91 (router_fork).
 # Medido en grafo CUDA (tests/idiotsavant/test_moe_q4.py::test_umbral_de_filas),
 # SK-43bf contra cuBLAS + topk + align: 8,9 / 19,6 us con 1 fila, 24,1 / 53,4 con 9,
 # 31,0 / 55,2 con 16, 40,6 / 29,1 con 24, 51,8 / 29,5 con 36.
@@ -73,17 +76,30 @@ def pedido() -> bool:
 
 
 def aplica(vllm_config, config, prefix: str) -> bool:
-    """Si el MoE ``prefix`` va por SK-43bf. Mira la config y la cuantizacion que vLLM
-    resuelve para sus expertos: estatico al construir."""
-    motivo = no_cabe(vllm_config, config, prefix)
-    if motivo is not None:
+    """Si el MoE ``prefix`` va por el MoE propio del Qwen4 (SK-43bf / SK-91 + Marlin).
+    Estatico al construir. Si no va, es error al cargar: el camino de vLLM usa
+    moe_align_block_size (atomicAdd, no determinista) y el Qwen4 no lo usa (DECISIONES
+    fila 41). Solo con VLLM_Q4_MOE_GENERICO=1 (``--moe-generico``) va por vLLM, con
+    aviso."""
+    motivo = None if pedido() else "VLLM_Q4_ROUTER_SK apagado"
+    if motivo is None:
+        motivo = no_cabe(vllm_config, config, prefix)
+    if motivo is None:
+        return True
+    if envs.VLLM_Q4_MOE_GENERICO:
         log.warning(
-            "[PLAN 4.2] VLLM_Q4_ROUTER_SK=1 pero %s no va por SK-43bf (%s): camino "
-            "del fork",
+            "[Q4 MoE generico] %s va por el MoE de vLLM (%s): orden por atomicAdd, "
+            "no determinista (VLLM_Q4_MOE_GENERICO=1)",
             prefix,
             motivo,
         )
-    return motivo is None
+        return False
+    raise ValueError(
+        f"[Q4 MoE] {prefix} no va por el MoE propio del Qwen4 ({motivo}). El camino "
+        "de vLLM (moe_align_block_size: orden por atomicAdd, no determinista) no se "
+        "usa para el Qwen4. Para pedirlo a sabiendas: --moe-generico "
+        "(VLLM_Q4_MOE_GENERICO=1)"
+    )
 
 
 def sin_marlin_int4(quant_config, prefix: str) -> str | None:
@@ -370,7 +386,6 @@ def router_sk(x: torch.Tensor, wr: torch.Tensor, lb: int):
     return ids, pesos, orden, eids, npp
 
 
-_visto_orden: list[int] = []
 _k91: dict = {}
 
 
@@ -412,7 +427,7 @@ def forma_sk91(i8: torch.Tensor, bloque: int) -> str | None:
 
 
 def orden_sk91(i8: torch.Tensor, bloque: int):
-    """[VLLM_Q4_MOE_ORDEN_SK] SK-91: (sorted_ids, expert_ids, npp) de los 8 expertos de
+    """SK-91: (sorted_ids, expert_ids, npp) de los 8 expertos de
     cada fila (el compartido lo pone el kernel), cada experto en orden creciente de
     indice plano. Lo que lee Marlin es [0, npp) y [0, npp / bloque)."""
     motivo = forma_sk91(i8, bloque)
@@ -430,55 +445,24 @@ def orden_sk91(i8: torch.Tensor, bloque: int):
 
 
 def al_cargar_91() -> None:
-    """VLLM_Q4_MOE_ORDEN_SK: carga SK-91 al cargar el modelo (si no compila, la carga
-    falla: no hay repliegue a moe_align_block_size)."""
-    if not envs.VLLM_Q4_ROUTER_SK:
-        raise ValueError("[Q4 MoE orden SK] VLLM_Q4_MOE_ORDEN_SK=1 pide "
-                         "VLLM_Q4_ROUTER_SK=1 (el MoE propio del Qwen4)")
-    if envs.VLLM_Q4_MOE_ORDEN_ESTABLE:
-        raise ValueError("[Q4 MoE orden SK] VLLM_Q4_MOE_ORDEN_SK y "
-                         "VLLM_Q4_MOE_ORDEN_ESTABLE son excluyentes")
+    """Con el MoE propio del Qwen4 (VLLM_Q4_ROUTER_SK): carga SK-91 al cargar el modelo.
+    Si no compila o la tanda pasa lo probado, la carga falla: no hay repliegue a
+    moe_align_block_size."""
     from vllm.config import get_current_vllm_config
 
     tanda = get_current_vllm_config().scheduler_config.max_num_batched_tokens
     if tanda > FILAS_MAX_SK91:
-        raise ValueError(f"[Q4 MoE orden SK] max_num_batched_tokens={tanda} pasa el "
+        raise ValueError(f"[Q4 MoE orden] max_num_batched_tokens={tanda} pasa el "
                          f"largo probado de SK-91 ({FILAS_MAX_SK91}, test_sk91.py)")
     _kernel_91()
-    log.info("[Q4 MoE orden SK] rango %d: SK-91 para el orden por experto con mas de "
+    log.info("[Q4 MoE orden] rango %d: SK-91 para el orden por experto con mas de "
              "%d filas", _rango(), FILAS_SK43BF)
 
 
-def orden_estable(orden: torch.Tensor, eids: torch.Tensor, npp: torch.Tensor,
-                  bloque: int, centinela: int) -> torch.Tensor:
-    """[VLLM_Q4_MOE_ORDEN_ESTABLE] ``orden`` (sorted_token_ids de moe_align_block_size)
-    con los ids de cada experto en orden creciente y el relleno (``centinela``) al
-    final de su tramo, en el mismo lugar. Los tramos de cada experto ocupan bloques
-    seguidos con ``eids`` creciente y el relleno va al final del tramo, asi que un sort
-    estable por (experto del bloque, id) deja cada tramo donde estaba. Lo que esta
-    mas alla de ``npp`` no se mueve. Sin sincronizar (npp queda en la placa)."""
-    n = orden.numel()
-    pos = torch.arange(n, device=orden.device)
-    valido = pos < npp.to(pos.dtype).view(-1)[0]
-    bloques = (pos // bloque).clamp_max(eids.numel() - 1)
-    experto = eids.to(torch.int64)[bloques]
-    tope = (int(eids.numel()) + 1) * (centinela + 1)
-    clave = torch.where(valido, experto * (centinela + 1) + orden.to(torch.int64),
-                        tope + pos)
-    idx = torch.sort(clave, stable=True).indices
-    nuevo = orden[idx]
-    if not _visto_orden:
-        _visto_orden.append(1)
-        log.info("[Q4 MoE orden] rango %d: orden por experto estable (primera con %d "
-                 "posiciones, bloque %d)", _rango(), n, bloque)
-    return nuevo
-
-
 def router_fork(x: torch.Tensor, wr: torch.Tensor, bloque: int):
-    """Las mismas salidas por cuBLAS + topk_softmax + moe_align_block_size."""
-    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
-        moe_align_block_size,
-    )
+    """Con mas de 16 filas: cuBLAS + topk_softmax y el orden por experto de SK-91
+    (determinista). El Qwen4 no usa moe_align_block_size de vLLM (atomicAdd: el orden
+    dentro de cada experto cambia de una pasada a otra; DECISIONES fila 41)."""
     from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
         fused_topk,
     )
@@ -487,19 +471,12 @@ def router_fork(x: torch.Tensor, wr: torch.Tensor, bloque: int):
     p8, i8, _ = fused_topk(x, lg[:, :EXPERTOS].contiguous(), TOPK, True)
     ids = torch.cat([i8, torch.full_like(i8[:, :1], EXPERTOS)], dim=1)
     pesos = torch.cat([p8, torch.sigmoid(lg[:, EXPERTOS:].float())], dim=1)
-    if envs.VLLM_Q4_MOE_ORDEN_SK:  # [SK-91] determinista, sin moe_align_block_size
-        orden, eids, npp = orden_sk91(i8, bloque)
-        return ids, pesos, orden, eids, npp
-    orden, eids, npp = moe_align_block_size(
-        ids, bloque, EXPERTOS + 1, None, ignore_invalid_experts=True
-    )
-    if envs.VLLM_Q4_MOE_ORDEN_ESTABLE:
-        orden = orden_estable(orden, eids, npp, bloque, ids.numel())
+    orden, eids, npp = orden_sk91(i8, bloque)
     return ids, pesos, orden, eids, npp
 
 
 def moe_nucleo(x: torch.Tensor, wr: torch.Tensor, marlin: dict, lb: int):
-    """Router (SK-43bf o el de vLLM segun T), los dos Marlin MoE con 9 slots y la suma.
+    """Router (SK-43bf o router_fork segun T), los dos Marlin MoE con 9 slots y la suma.
     ``marlin``: los argumentos fijos de _fused_marlin_moe (ver _Preparado)."""
     from vllm import _custom_ops as ops
     from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (

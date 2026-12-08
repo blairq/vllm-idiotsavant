@@ -13,6 +13,8 @@ import os
 import pathlib
 import re
 
+import registro_servidor
+
 TP = 2
 LECTURAS = 81
 _CARGA = re.compile(
@@ -42,7 +44,7 @@ def revisar_texto(texto: str, a8: bool = False) -> tuple[bool, str]:
 
 def revisar_hc_int8(log: pathlib.Path, panel, modo: str) -> None:
     """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL."""
-    texto = log.read_text(errors="replace")
+    texto = registro_servidor.leer(log)
     ok, fila = revisar_texto(texto, a8=os.environ.get("VLLM_Q4_HC_A8") == "1")
     panel.anotar(fila)
     if not ok:
@@ -67,7 +69,7 @@ def revisar_texto_a8(texto: str) -> tuple[bool, str]:
 
 
 def revisar_hc_a8(log: pathlib.Path, panel, modo: str) -> None:
-    ok, fila = revisar_texto_a8(log.read_text(errors="replace"))
+    ok, fila = revisar_texto_a8(registro_servidor.leer(log))
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_HC_A8=1 no llego entero al modelo: ver {log}")

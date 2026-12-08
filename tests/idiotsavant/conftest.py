@@ -22,8 +22,12 @@ import candado_gpu  # noqa: E402
 # vLLM es la de CPU desde el principio: test_q4_vllm_vs_hf.py la pide al importarse,
 # pero si otro modulo resolvio antes `current_platform` (p. ej. test_perfil_q4.py, que
 # importa pruebas_q4) quedaba la de CUDA y el modelo chico pedia una placa.
+# El modelo chico de la suite de CPU (dimensiones chicas, sin cuantizar) no cabe en el
+# MoE propio: va por el de vLLM, pedido a sabiendas (DECISIONES fila 41, la excepcion
+# --moe-generico). Las pruebas del camino propio la sacan con monkeypatch.delenv.
 if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
     os.environ.setdefault("VLLM_TARGET_DEVICE", "cpu")
+    os.environ.setdefault("VLLM_Q4_MOE_GENERICO", "1")
 
 _CUDA = re.compile(r"torch\.cuda|\.cuda\(|device=[\"']cuda|[\"']cuda[\"']")
 _por_modulo: dict[str, bool] = {}
@@ -56,6 +60,21 @@ def _candado_gpu(request):
             candado_gpu.tomar_o_heredar(f"pytest {request.node.path.name}")
         except candado_gpu.Ocupado as e:
             pytest.fail(f"no se corre: {e}", pytrace=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _estado_del_panel_aparte(tmp_path, monkeypatch):
+    """Un Panel armado en una prueba publica su estado en ``tmp_path``, no en
+    ``datos/t/estado``: ahi lo mira testspane y avisaba por las filas de prueba (p. ej.
+    ``receta MAL`` de test_receta_corta_la_corrida_si_algo_es_mal). Guarda:
+    test_panel_q4.py::test_las_pruebas_no_publican_donde_mira_testspane."""
+    try:
+        import panel_q4
+    except ImportError:  # el conftest copiado a otro arbol (test_candado_gpu.py)
+        yield
+        return
+    monkeypatch.setattr(panel_q4, "ESTADOS", tmp_path / "estado_panel")
     yield
 
 

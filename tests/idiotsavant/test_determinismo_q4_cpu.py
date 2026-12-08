@@ -275,7 +275,7 @@ class PanelFalso:
         self.filas.append(texto)
 
 
-# ───────────── orden por experto estable (VLLM_Q4_MOE_ORDEN_ESTABLE) ─────────────
+# ───────────── orden por experto: lo que deja moe_align_block_size ─────────────
 def _alinear(ids: np.ndarray, bloque: int, expertos: int, rng, largo_extra: int = 7):
     """Lo que deja moe_align_block_size: por experto (creciente) un tramo de bloques
     seguidos con sus ids planos en un orden cualquiera (``rng``) y el relleno
@@ -314,44 +314,6 @@ def _referencia(orden, eids, npp, bloque, c):
     return salida
 
 
-@pytest.mark.parametrize("semilla", [0, 1, 2])
-def test_orden_estable_contra_numpy(semilla):
-    from vllm.idiotsavant import moe_q4
-
-    rng = np.random.default_rng(semilla)
-    T, k, expertos, bloque = 37, 3, 9, 16
-    ids = np.stack([rng.choice(expertos, k, replace=False) for _ in range(T)])
-    salidas = []
-    for _ in range(2):                    # dos ordenes de atomicAdd distintos
-        orden, eids, npp = _alinear(ids, bloque, expertos, rng)
-        ref = _referencia(orden, eids, npp, bloque, ids.size)
-        got = moe_q4.orden_estable(torch.from_numpy(orden), torch.from_numpy(eids),
-                                   torch.tensor([npp], dtype=torch.int32), bloque,
-                                   ids.size).numpy()
-        np.testing.assert_array_equal(got, ref)
-        np.testing.assert_array_equal(got[npp:], orden[npp:])
-        salidas.append(got)
-    np.testing.assert_array_equal(salidas[0], salidas[1])
-
-
-def test_llave_moe_orden_y_su_fila(monkeypatch):
-    from vllm.idiotsavant import moe_q4
-
-    sufijos = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
-    assert sufijos["moe_orden_estable"].variable == "VLLM_Q4_MOE_ORDEN_ESTABLE"
-    assert "moe_orden_estable" not in llaves_q4.CANDIDATA["llaves"]
-    import inspect
-
-    fuente = inspect.getsource(moe_q4.router_fork)
-    assert "if envs.VLLM_Q4_MOE_ORDEN_ESTABLE:" in fuente
-    log = "".join(f"(Worker_TP{r} pid=1) INFO [moe_q4.py:3] [Q4 MoE orden] rango {r}: "
-                  "orden por experto estable (primera con 18496 posiciones, bloque "
-                  "64)\n" for r in (0, 1))
-    ok, fila = ld.revisar_texto_orden(log)
-    assert ok and fila.startswith("llave MoE orden ok ")
-    assert not ld.revisar_texto_orden(log.splitlines()[0])[0]
-
-
 def test_fila_orden_exige_igual_con_la_llave(vc, tmp_path):
     t = 4
     for orden in ([1, 0, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]):
@@ -367,9 +329,13 @@ def test_fila_orden_exige_igual_con_la_llave(vc, tmp_path):
     p = PanelFalso()
     filas = ld.comparar_volcados(tmp_path, t, p, n=2, exigir_orden=True)
     assert filas[0] == "volcado      orden ok  r0: moe_orden igual en las 2 capas"
+    import inspect
+
+    firma = inspect.signature(ld.comparar_volcados)
+    assert firma.parameters["exigir_orden"].default is True
 
 
-# ───────────── SK-91 (VLLM_Q4_MOE_ORDEN_SK): emulacion y cableado ─────────────
+# ───────────── SK-91, unico orden del MoE del Qwen4: emulacion y cableado ─────
 def _ids8(T, rng, expertos=256):
     return np.stack([rng.choice(expertos, 8, replace=False) for _ in range(T)])
 
@@ -412,32 +378,85 @@ def test_sk91_emu_igual_al_orden_estable_de_moe_align(semilla):
     np.testing.assert_array_equal(e91, eids[: npp // b])
 
 
-def test_llave_moe_orden_sk_y_su_fila(monkeypatch):
+def test_sk91_unico_camino_y_moe_generico(monkeypatch, caplog):
+    """DECISIONES fila 41 ("no lo uses para qwen4"): sin llaves de orden, router_fork
+    ordena por SK-91, un MoE que no va por el propio es error al cargar salvo con
+    --moe-generico (aviso, fila AVISO, no va con --candidata)."""
+    import argparse
     import inspect
 
     from vllm.idiotsavant import moe_q4
 
-    sufijos = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
-    ll = sufijos["moe_orden_sk"]
-    assert ll.variable == "VLLM_Q4_MOE_ORDEN_SK" and ll.pide == ("router_sk",)
-    assert "moe_orden_estable" in ll.excluye
-    assert "moe_orden_sk" not in llaves_q4.CANDIDATA["llaves"]
-    fuente = inspect.getsource(moe_q4.router_fork)
-    assert fuente.index("VLLM_Q4_MOE_ORDEN_SK") < fuente.index("moe_align_block_size(")
+    sufijos = {ll.sufijo for ll in llaves_q4.LLAVES}
+    assert not sufijos & {"moe_orden_estable", "moe_orden_sk"}
+    gen = next(ll for ll in llaves_q4.LLAVES if ll.sufijo == "moe_generico")
+    assert gen.variable == "VLLM_Q4_MOE_GENERICO"
+    assert "moe_generico" not in llaves_q4.CANDIDATA["llaves"]
+    assert not hasattr(moe_q4, "orden_estable")
+    assert "orden_sk91(i8, bloque)" in inspect.getsource(moe_q4.router_fork)
     assert moe_q4.capacidad_sk91(1502, 64) == (1502 * 9 + 257 * 63,
                                                -(-(1502 * 9 + 257 * 63) // 64))
-    log = "".join(f"(Worker_TP{r} pid=1) INFO [moe_q4.py:3] [Q4 MoE orden SK] rango "
-                  f"{r}: SK-91 para el orden por experto con mas de 16 filas\n"
-                  for r in (0, 1))
-    ok, fila = ld.revisar_texto_orden_sk(log)
-    assert ok and fila.startswith("llave MoE orden SK ok ")
-    assert not ld.revisar_texto_orden_sk(log.splitlines()[0])[0]
-    # sin --router-sk o con el sort: error al cargar, sin repliegue
-    monkeypatch.setenv("VLLM_Q4_MOE_ORDEN_SK", "1")
+    # (A) sin VLLM_Q4_ROUTER_SK y (B) un MoE que no cabe: error, con el motivo
+    monkeypatch.delenv("VLLM_Q4_MOE_GENERICO", raising=False)
     monkeypatch.setenv("VLLM_Q4_ROUTER_SK", "0")
-    with pytest.raises(ValueError, match="pide"):
-        moe_q4.al_cargar_91()
+    with pytest.raises(ValueError, match="VLLM_Q4_ROUTER_SK apagado.*--moe-generico"):
+        moe_q4.aplica(None, None, "model.layers.3.mlp")
     monkeypatch.setenv("VLLM_Q4_ROUTER_SK", "1")
-    monkeypatch.setenv("VLLM_Q4_MOE_ORDEN_ESTABLE", "1")
-    with pytest.raises(ValueError, match="excluyentes"):
+    monkeypatch.setattr(moe_q4, "no_cabe", lambda *a: "expertos sin cuantizar")
+    with pytest.raises(ValueError, match="expertos sin cuantizar"):
+        moe_q4.aplica(None, None, "mtp.layers.0.mlp")
+    monkeypatch.setattr(moe_q4, "no_cabe", lambda *a: None)
+    assert moe_q4.aplica(None, None, "model.layers.3.mlp") is True
+    # con --moe-generico: va por vLLM, con aviso
+    monkeypatch.setenv("VLLM_Q4_MOE_GENERICO", "1")
+    monkeypatch.setenv("VLLM_Q4_ROUTER_SK", "0")
+    assert moe_q4.aplica(None, None, "model.layers.3.mlp") is False
+    # la fila: siempre AVISO, con la cuenta por rango
+    log = "".join(f"(Worker_TP{r} pid=1) WARNING 12-07 [moe_q4.py:3] [Q4 MoE generico] "
+                  f"model.layers.{c}.mlp va por el MoE de vLLM (x): orden por "
+                  "atomicAdd, no determinista\n" for r in (0, 1) for c in (0, 1))
+    fila = ld.revisar_texto_generico(log)
+    assert fila.startswith("llave MoE generico AVISO ") and "r0: 2; r1: 2" in fila
+    # --candidata la rechaza
+    a = argparse.Namespace(candidata=True, moe_generico=True, modelo=None)
+    with pytest.raises(SystemExit, match="--moe-generico"):
+        llaves_q4.aplicar_candidata(a)
+    # la carga de SK-91: la tanda no pasa lo probado
+    import types
+
+    import vllm.config as vc_mod
+
+    cfg = types.SimpleNamespace(scheduler_config=types.SimpleNamespace(
+        max_num_batched_tokens=moe_q4.FILAS_MAX_SK91 + 1))
+    monkeypatch.setattr(vc_mod, "get_current_vllm_config", lambda: cfg)
+    with pytest.raises(ValueError, match="largo probado de SK-91"):
         moe_q4.al_cargar_91()
+
+
+def test_qwen4_no_usa_moe_align_block_size():
+    """Guarda de DECISIONES fila 41: ningun .py del Qwen4 (vllm/idiotsavant y
+    vllm/models/qwen4_exp, menos el arbol amd, excluido a sabiendas) importa ni llama
+    moe_align_block_size; los comentarios y docstrings que lo nombran valen. La
+    excepcion nombrada es el MoE de vLLM con --moe-generico (por FusedMoE, sin
+    importarlo aca)."""
+    import ast
+
+    raiz = pathlib.Path(__file__).resolve().parents[2] / "vllm"
+    archivos = [p for p in (raiz / "idiotsavant").rglob("*.py")]
+    archivos += [p for p in (raiz / "models" / "qwen4_exp").rglob("*.py")
+                 if "amd" not in p.relative_to(raiz / "models" / "qwen4_exp").parts]
+    assert len(archivos) > 10
+    malos = []
+    for p in archivos:
+        for nodo in ast.walk(ast.parse(p.read_text())):
+            nombres = []
+            if isinstance(nodo, ast.ImportFrom):
+                nombres = [nodo.module or ""] + [a.name for a in nodo.names]
+            elif isinstance(nodo, ast.Import):
+                nombres = [a.name for a in nodo.names]
+            elif isinstance(nodo, ast.Call):
+                f = nodo.func
+                nombres = [getattr(f, "id", "") or getattr(f, "attr", "")]
+            if any("moe_align_block_size" in n for n in nombres):
+                malos.append(f"{p.relative_to(raiz)}:{nodo.lineno}")
+    assert not malos, malos
