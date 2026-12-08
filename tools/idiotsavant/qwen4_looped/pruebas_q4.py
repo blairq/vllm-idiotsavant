@@ -2037,10 +2037,8 @@ def main() -> None:
             "idioma": idioma(a), "esfuerzo": ESFUERZO}
     panel.anotar(f"textos       {fila['idioma']}, reasoning_effort {ESFUERZO} en la "
                  "velocidad (coherencia: low)")
+    # --volcado-capas pone su carpeta con el sello de la corrida (entorno de la llave)
     llaves_q4.prender(a, a.ya_arriba, datos)
-    if getattr(a, "volcado_capas", False):
-        # la carpeta va con el sello de la corrida (la llave pone "1")
-        os.environ["VLLM_Q4_VOLCADO_CAPAS"] = str(a.adjuntos / f"{a.sello}_volcado")
     if a.modelo:
         panel.anotar(f"modelo       {os.environ['MODELO']} (--modelo)")
     borrador = None

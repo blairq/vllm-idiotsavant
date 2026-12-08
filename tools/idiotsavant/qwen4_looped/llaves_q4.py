@@ -68,7 +68,9 @@ class Llave:
     args: tuple[str, ...]
     # Sufijos de otras llaves que esta prende sola.
     pide: tuple[str, ...] = ()
-    # Variables de entorno extra para servir_q4.sh ({datos} es la carpeta datos).
+    # Variables de entorno extra para servir_q4.sh: {datos} es la carpeta datos y
+    # {otro} un atributo de los argumentos (p. ej. {sello} y {adjuntos} de pruebas_q4);
+    # la llave pisa asi su propia variable (VLLM_Q4_VOLCADO_CAPAS=DIR en vez de 1).
     entorno: tuple[tuple[str, str], ...] = ()
     # Modos con los que va (vacio: todos).
     modos: tuple[str, ...] = ()
@@ -211,6 +213,7 @@ LLAVES = (
           "volcado dice donde se separan las pasadas de prosa; DIR = "
           "datos/t/adj/SELLO_volcado)",
           "llave_determinismo_q4.revisar_volcado", ("log", "panel"),
+          entorno=(("VLLM_Q4_VOLCADO_CAPAS", "{adjuntos}/{sello}_volcado"),),
           modos=("base",)),
 )
 
@@ -311,11 +314,17 @@ def validar(a: argparse.Namespace, ya_arriba: bool,
 def prender(a: argparse.Namespace, ya_arriba: bool,
             datos: pathlib.Path | None = None) -> None:
     """Pone en el entorno las variables de las llaves pedidas (las hereda vLLM)."""
+    import string
+
     validar(a, ya_arriba, datos)
+    valores = {**vars(a), "datos": datos}
     for ll in prendidas(a):
         os.environ[ll.variable] = "1"
         for var, valor in ll.entorno:
-            os.environ[var] = valor.format(datos=datos)
+            for _, campo, _, _ in string.Formatter().parse(valor):
+                if campo and valores.get(campo) is None:
+                    raise SystemExit(f"{ll.opcion} necesita {campo} (para {var})")
+            os.environ[var] = valor.format(**valores)
     ruta = modelo_pedido(a, datos)
     if ruta is not None:
         os.environ["MODELO"] = str(ruta)
