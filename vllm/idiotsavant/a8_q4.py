@@ -632,25 +632,34 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
         use_fp32_reduce=True,
         is_zp_float=False,
     )
+    # [Q4 MOE ENTERO] 1 a 16 filas por SK-94 (suma entera, una conversion por salida)
+    from vllm.idiotsavant import moe_entero_q4
+
+    entero = T <= moe_entero_q4.FILAS_MAX and moe_entero_q4.activo()
     c1 = torch.empty((T * SLOTS, 2 * N), dtype=x.dtype, device=x.device)
-    c1 = ops.moe_wna16_marlin_gemm(
-        q1,
-        c1,
-        w1,
-        m["bias1"],
-        m["w1_scale"],
-        e1,
-        m["global_scale1"],
-        m["w1_zeros"],
-        m["g_idx1"],
-        m["sort_indices1"],
-        top_k=SLOTS,
-        mul_topk_weights=False,
-        size_m=T,
-        size_n=2 * N,
-        size_k=HS,
-        **comun,
-    )
+    if entero:
+        moe_entero_q4.expertos_cuda(
+            "gu", q1, e1, w1, m["w1_scale"], orden, eids, npp, c1
+        )
+    else:
+        c1 = ops.moe_wna16_marlin_gemm(
+            q1,
+            c1,
+            w1,
+            m["bias1"],
+            m["w1_scale"],
+            e1,
+            m["global_scale1"],
+            m["w1_zeros"],
+            m["g_idx1"],
+            m["sort_indices1"],
+            top_k=SLOTS,
+            mul_topk_weights=False,
+            size_m=T,
+            size_n=2 * N,
+            size_k=HS,
+            **comun,
+        )
     if volcar:  # filas = token * 9 + slot: por token, los 9 slots juntos
         _volcado.registrar(vcapa, "moe_c1", c1.view(T, -1))
     q2, e2 = silu_q8_cuda(c1, g2)
@@ -658,24 +667,29 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
         _volcado.registrar(vcapa, "moe_q2", q2.view(T, -1))
         _volcado.registrar(vcapa, "moe_e2", e2.view(T, -1))
     c3 = torch.empty((T * SLOTS, HS), dtype=x.dtype, device=x.device)
-    c3 = ops.moe_wna16_marlin_gemm(
-        q2,
-        c3,
-        w2,
-        m["bias2"],
-        m["w2_scale"],
-        e2,
-        m["global_scale2"],
-        m["w2_zeros"],
-        m["g_idx2"],
-        m["sort_indices2"],
-        top_k=1,
-        mul_topk_weights=True,
-        size_m=T * SLOTS,
-        size_n=HS,
-        size_k=N,
-        **comun,
-    )
+    if entero:
+        moe_entero_q4.expertos_cuda(
+            "down", q2, e2, w2, m["w2_scale"], orden, eids, npp, c3, pesos
+        )
+    else:
+        c3 = ops.moe_wna16_marlin_gemm(
+            q2,
+            c3,
+            w2,
+            m["bias2"],
+            m["w2_scale"],
+            e2,
+            m["global_scale2"],
+            m["w2_zeros"],
+            m["g_idx2"],
+            m["sort_indices2"],
+            top_k=1,
+            mul_topk_weights=True,
+            size_m=T * SLOTS,
+            size_n=HS,
+            size_k=N,
+            **comun,
+        )
     if volcar:
         _volcado.registrar(vcapa, "moe_c3", c3.view(T, -1))
     if not sumar:

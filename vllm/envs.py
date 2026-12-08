@@ -172,6 +172,7 @@ if TYPE_CHECKING:
     VLLM_Q4_CAPTURA_TAPS: str = ""
     VLLM_Q4_CAPTURA_TAPS_CAPAS: str = ""
     VLLM_Q4_VOLCADO_CAPAS: str = ""
+    VLLM_Q4_VOLCADO_DECODE: str = ""
     VLLM_Q4_QSA_PREFILL_CORTE: int = 228
     VLLM_Q4_A8: bool = False
     VLLM_Q4_GEMV: bool = False
@@ -179,6 +180,7 @@ if TYPE_CHECKING:
     VLLM_Q4_QSA_SIG: bool = False
     VLLM_Q4_SUMA_SLOTS: bool = False
     VLLM_Q4_ROUTER_M: bool = False
+    VLLM_Q4_MOE_ENTERO: bool = False
     VLLM_Q4_META_SIN_ESPERA: bool = False
     VLLM_Q4_AR_LL: bool = False
     VLLM_Q4_LM_HEAD_SK56B: bool = False
@@ -1515,6 +1517,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen4 (qwen4_exp), diagnostico: carpeta donde vllm/idiotsavant/volcado_capas_q4.py
     # vuelca por capa el estado del ultimo token de cada prefill. Vacia: apagada.
     "VLLM_Q4_VOLCADO_CAPAS": lambda: os.getenv("VLLM_Q4_VOLCADO_CAPAS", ""),
+    # Qwen4 (qwen4_exp), diagnostico: carpeta donde volcado_capas_q4.py escribe, de
+    # los pasos de UNA fila (decode), lo que leen la atencion y el MoE y la salida del
+    # MoE de cada capa (anillos en la placa), para comparar dos arranques con los
+    # mismos tokens forzados. Vacia: apagada.
+    "VLLM_Q4_VOLCADO_DECODE": lambda: os.getenv("VLLM_Q4_VOLCADO_DECODE", ""),
     # Con VLLM_Q4_QSA_PREFILL_SK: menos filas causales (pos <= 2050) que esto en un
     # trozo de prefill y sk58 atiende todas sin lanzar sk57. 228: el cruce medido
     # (ESTADO, "QSA del prefill", 07-12).
@@ -1550,6 +1557,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SK-43bfm (un grupo, top-8 por warp, sin el segundo paso por contador; mismas
     # salidas bit a bit que SK-43bf). Apagado: SK-43bf como siempre.
     "VLLM_Q4_ROUTER_M": lambda: os.getenv("VLLM_Q4_ROUTER_M", "0") == "1",
+    # Qwen4 (qwen4_exp): con VLLM_Q4_A8=1, los expertos del MoE de 1 a 16 filas por
+    # SK-94 (vllm/idiotsavant/moe_entero_q4.py): la cuenta de Marlin MoE W4A8 con la
+    # suma entera y una conversion por salida (la fila no depende del lote); cambia
+    # el redondeo contra Marlin. Apagado: Marlin como siempre.
+    "VLLM_Q4_MOE_ENTERO": lambda: os.getenv("VLLM_Q4_MOE_ENTERO", "0") == "1",
     # Qwen4 (qwen4_exp): con DFlash2, los indices del paso especulativo de la PLE
     # (short_conv_attn.py) pasan a la placa por copia fijada sin sincronizar el
     # stream (DECISIONES 52); mismos valores. Apagado: .to() como siempre.

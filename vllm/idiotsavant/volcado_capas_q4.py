@@ -35,6 +35,20 @@ y despues error, no sigue callado.
 
 Apagada (variable vacia) no se registra el op, no se crean testigos y la traza no
 cambia.
+
+Decode (``VLLM_Q4_VOLCADO_DECODE=DIR``, otra variable; para comparar DOS arranques
+con los mismos tokens forzados, p. ej. con y sin VLLM_Q4_MOE_ENTERO): en los pasos de
+UNA fila, por capa, las etapas ``ETAPAS_DEC`` (lo que lee la atencion, lo que lee el
+MoE y la salida del MoE despues de la suma entre placas) se copian enteras a un anillo
+en la placa: [PASOS_DEC, ancho] en el dtype de la etapa y un contador int64, con
+``index_copy_`` en el stream actual y sin pasar por el host, asi que queda grabado tal
+cual en un grafo CUDA (como huellas_q4.py) y corre en cada repeticion del grafo. Los
+anillos se crean al cargar (``preparar_decode``) o en un paso sin grafo; si una captura
+pide uno que no existe o de otro ancho, error. Se escriben a ``DIR/dec_r{rango}.npz``
+(las ultimas PASOS_DEC anotaciones de cada etapa, en fp32, y el total anotado) en el
+primer paso de mas de una fila fuera de un grafo que llegue despues de anotar algo:
+quien mide manda un prefill al final. Ese paso espera a la placa: con esta variable
+los tiempos de la corrida no valen. Con solo esta variable no se vuelca ningun prefill.
 """
 
 from __future__ import annotations
@@ -46,7 +60,14 @@ import re
 import numpy as np
 import torch
 
-ACTIVO = bool(os.environ.get("VLLM_Q4_VOLCADO_CAPAS", ""))
+PREFILL = bool(os.environ.get("VLLM_Q4_VOLCADO_CAPAS", ""))
+DECODE = os.environ.get("VLLM_Q4_VOLCADO_DECODE", "")
+# El op y los testigos van con cualquiera de las dos.
+ACTIVO = PREFILL or bool(DECODE)
+ETAPAS_DEC = ("lect_att", "lect_moe", "moe")
+PASOS_DEC = 128
+_anillos: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+_dec: dict = {"escrito": -1}
 # VLLM_Q4_DIAG_HUELLAS_CAPAS=1 (con VLLM_Q4_DIAG_HUELLAS=1): las etapas ple, att, moe
 # y qsa_ids de cada capa van tambien a huellas_q4 (una huella entera por paso, en la
 # placa, grabable en el grafo) por el op opaco ``vllm::q4_huella``. Esta variable si
@@ -96,7 +117,10 @@ def abrir(qsl: torch.Tensor | None, filas: int, destino: str | None = None) -> N
     if _capturando():
         return
     t = int(qsl[-1].item()) if qsl is not None and qsl.numel() else filas
-    _estado["T"] = t if t > 1 else None
+    if DECODE and t > 1:
+        escribir_decode()
+    # sin carpeta de prefill (solo VLLM_Q4_VOLCADO_DECODE) no se vuelca ninguno
+    _estado["T"] = t if t > 1 and _estado["destino"] else None
 
 
 def vivo() -> bool:
@@ -104,7 +128,74 @@ def vivo() -> bool:
     return _estado["T"] is not None and not _capturando()
 
 
+def _anillo_nuevo(dev: torch.device, capa: int, etapa: str, ancho: int,
+                  dtype: torch.dtype) -> None:
+    _anillos[(capa, etapa)] = (
+        torch.zeros((PASOS_DEC, ancho), dtype=dtype, device=dev),
+        torch.zeros(1, dtype=torch.int64, device=dev),
+    )
+
+
+def preparar_decode(dev: torch.device, capas: int, ancho: int,
+                    dtype: torch.dtype) -> int:
+    """Al cargar el modelo (fuera de todo grafo): los anillos de las ``capas`` capas.
+    Devuelve los bytes pedidos a la placa."""
+    if not DECODE:
+        return 0
+    for capa in range(capas):
+        for etapa in ETAPAS_DEC:
+            _anillo_nuevo(dev, capa, etapa, ancho, dtype)
+    return sum(a.numel() * a.element_size() for a, _ in _anillos.values())
+
+
+def anotar_decode(capa: int, etapa: str, x: torch.Tensor) -> None:
+    """Un paso de UNA fila: la fila entera al anillo de (capa, etapa)."""
+    if etapa not in ETAPAS_DEC or x.shape[0] != 1:
+        return
+    fila = x.detach().reshape(1, -1)
+    par = _anillos.get((capa, etapa))
+    if par is None or par[0].shape[1] != fila.shape[1] or par[0].dtype != fila.dtype:
+        if _capturando():
+            raise RuntimeError(
+                f"VLLM_Q4_VOLCADO_DECODE: capa {capa} {etapa} {tuple(fila.shape)} "
+                f"{fila.dtype} sin anillo dentro de una captura")
+        _anillo_nuevo(fila.device, capa, etapa, fila.shape[1], fila.dtype)
+        par = _anillos[(capa, etapa)]
+    anillo, contador = par
+    anillo.index_copy_(0, torch.remainder(contador, PASOS_DEC), fila)
+    contador.add_(1)
+
+
+def escribir_decode() -> pathlib.Path | None:
+    """Fuera de un grafo: copia los anillos al host (espera a la placa) y escribe
+    ``DIR/dec_r{rango}.npz``. Nada si no hay anotaciones nuevas."""
+    if not _anillos or _capturando():
+        return None
+    totales = {k: int(c.item()) for k, (_, c) in _anillos.items()}
+    suma = sum(totales.values())
+    if suma == 0 or suma == _dec["escrito"]:
+        return None
+    datos: dict[str, np.ndarray] = {}
+    for (capa, etapa), (anillo, _) in _anillos.items():
+        n = totales[(capa, etapa)]
+        if n == 0:
+            continue
+        orden = torch.arange(max(0, n - PASOS_DEC), n, device=anillo.device)
+        datos[f"{capa}|{etapa}"] = anillo[orden % PASOS_DEC].float().cpu().numpy()
+        datos[f"{capa}|{etapa}|total"] = np.int64(n)
+    carpeta = pathlib.Path(DECODE)
+    carpeta.mkdir(parents=True, exist_ok=True)
+    ruta = carpeta / f"dec_r{_rango()}.npz"
+    tmp = carpeta / f"dec_r{_rango()}.tmp.npz"
+    np.savez(tmp, pasos=np.int64(PASOS_DEC), **datos)
+    os.replace(tmp, ruta)
+    _dec["escrito"] = suma
+    return ruta
+
+
 def registrar(capa: int, etapa: str, x: torch.Tensor) -> None:
+    if DECODE:
+        anotar_decode(capa, etapa, x)
     t = _estado["T"]
     if t is None or _capturando() or x.shape[0] == 0:
         return
