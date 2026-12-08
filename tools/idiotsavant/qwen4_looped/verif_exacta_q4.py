@@ -243,13 +243,18 @@ def puntuar(filas: list[dict], ref_ids: np.ndarray, ref_lp: np.ndarray) -> dict:
             "ver_lp": top_lp}
 
 
-def fila_panel(nombre: str, m: dict, sel: np.ndarray | None = None) -> tuple[bool, str]:
+def fila_panel(nombre: str, m: dict, sel: np.ndarray | None = None,
+               aviso: bool = False) -> tuple[bool, str]:
+    """El criterio absoluto (``KL_MEDIA``, ``KL_MAX``, ``TOP1``: tolerancia propuesta,
+    sin calibrar). ``aviso``: lo que no lo cumple sale ``AVISO``, no ``MAL`` (con
+    ``--vara`` el veredicto es ``veredicto_vara``)."""
     sel = np.ones(len(m["kl"]), bool) if sel is None else sel
     kl, top1, acc = m["kl"][sel], m["top1"][sel], m["aceptada"][sel]
     if len(kl) == 0:
         return False, f"{nombre} MAL sin filas"
     ok = (float(kl.mean()) <= KL_MEDIA and float(kl.max()) <= KL_MAX
           and float(top1.mean()) >= TOP1)
+    nota = "ok " if ok else ("AVISO" if aviso else "MAL")
 
     def parte(s, que):
         if not s.any():
@@ -257,9 +262,47 @@ def fila_panel(nombre: str, m: dict, sel: np.ndarray | None = None) -> tuple[boo
         return (f"{que} {int(s.sum())}: KL media {kl[s].mean():.2e} max "
                 f"{kl[s].max():.2e}, top-1 {100 * top1[s].mean():.1f} %")
 
-    return ok, (f"{nombre} {'ok ' if ok else 'MAL'} {len(kl)} filas; "
+    return ok, (f"{nombre} {nota} {len(kl)} filas; "
                 f"{parte(acc, 'aceptadas')}; {parte(~acc, 'rechazadas')}; cobertura "
                 f"min {m['cobertura'][sel].min():.3f}")
+
+
+# Veredicto con --vara (DECISIONES fila 48). Corrida del 08-12 (candidata, --vara 8),
+# en las 382 aceptadas: verif 2,21e-2 y vara 1,67e-2 (x1,32), top-1 96,6 % los dos.
+# La diferencia (5,4e-3) es una sola fila de cola: hay filas de 1,9-2,0 nats en los dos
+# lados y cada una suma ~5e-3 a la media de 382. x2 deja ~1,1e-2 de holgura sobre lo
+# medido, unas 2 filas de cola de mas; un defecto como un estado mal retrocedido da
+# ordenes de magnitud, no eso. Top-1: con p ~0,96 y n ~380 el error estandar de cada
+# parte es ~1 punto, el de la diferencia ~1,4: 3 puntos son ~2 sigmas.
+MARGEN_KL, MARGEN_TOP1 = 2.0, 0.03
+
+
+def veredicto_vara(todo: dict) -> tuple[bool, str]:
+    """La verificacion contra la vara, en las mismas filas aceptadas: ok si la KL
+    media no pasa ``MARGEN_KL`` veces la de la vara y el top-1 igual no queda mas de
+    ``MARGEN_TOP1`` por debajo del de la vara."""
+    acc = todo["aceptada"]
+    if not acc.any():
+        return False, "verif contra vara MAL sin filas aceptadas"
+    k, t = float(todo["kl"][acc].mean()), float(todo["top1"][acc].mean())
+    kv, tv = float(todo["kl_vara"][acc].mean()), float(todo["top1_vara"][acc].mean())
+    ok = k <= MARGEN_KL * kv and t >= tv - MARGEN_TOP1
+    return ok, (f"verif contra vara {'ok ' if ok else 'MAL'} aceptadas {int(acc.sum())}:"
+                f" KL media {k:.2e} (vara {kv:.2e}, tope x{MARGEN_KL}), top-1 "
+                f"{100 * t:.1f} % (vara {100 * tv:.1f} %, tope -"
+                f"{100 * MARGEN_TOP1:.0f} puntos)")
+
+
+def veredicto(todo: dict) -> tuple[bool, list[str]]:
+    """Con la vara en ``todo``, el relativo (el absoluto queda como AVISO); sin ella,
+    el absoluto, con la advertencia de que es una tolerancia sin calibrar."""
+    if "kl_vara" in todo:
+        ok, fila = veredicto_vara(todo)
+        return ok, [fila_panel("verif resumen", todo, aviso=True)[1], fila]
+    ok, fila = fila_panel("verif resumen", todo)
+    return ok, [fila, "verif tolerancia AVISO absoluta y sin calibrar (KL media <= "
+                f"{KL_MEDIA:g}, max <= {KL_MAX:g}, top-1 >= {100 * TOP1:g} %); con "
+                "--vara el veredicto es contra la vara de una fila (DECISIONES 48)"]
 
 
 # --- los dos arranques ----------------------------------------------------------------
@@ -394,7 +437,7 @@ def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
             refs.append((ref_ids, ref_lp))
         (ref_ids, ref_lp), *otra = refs
         m = puntuar(filas, ref_ids, ref_lp)
-        panel.anotar(fila_panel(f"verif ventana {w + 1}", m)[1])
+        panel.anotar(fila_panel(f"verif ventana {w + 1}", m, aviso=bool(vara))[1])
         if otra:
             m["kl_vara"], m["top1_vara"] = comparar(ref_ids, ref_lp, *otra[0])
             panel.anotar(f"vara ventana {w + 1} (una fila con {vara} tokens de historia"
@@ -508,8 +551,9 @@ def main() -> None:
         res = referencias(s, panel, capturas, 300,
                           lambda r: np.savez(salida, **juntar(r)), a.vara)
         todo = juntar(res)
-        ok, fila = fila_panel("verif resumen", todo)
-        panel.anotar(fila)
+        ok, filas_v = veredicto(todo)
+        for f in filas_v:
+            panel.anotar(f)
         for f in analizar(todo):
             panel.anotar(f"verif {f}")
         panel.anotar(f"resultado por fila en {salida}")
