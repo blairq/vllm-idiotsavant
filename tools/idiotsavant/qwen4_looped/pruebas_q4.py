@@ -848,7 +848,7 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
         llave_determinismo_q4.comparar_volcados(
             a.adjuntos / f"{a.sello}_volcado", len(prosa), p,
             adjunto=lambda suf, txt: adjunto(a, suf, txt),
-            exigir_orden=bool(getattr(a, "moe_orden_estable", False)))
+            exigir_orden=not getattr(a, "moe_generico", False))
     # Columna nueva al final de pruebas.tsv: vacia en las filas de antes, que median
     # el pp de 1,5k en frio.
     fila["calentamiento_1k5"] = "/".join(
@@ -1158,17 +1158,21 @@ def revisar_tap_hc(log: pathlib.Path, panel: Panel, tap: str,
 def revisar_router_sk(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
                       modo: str) -> None:
     """Fila ``llave MoE``: el modelo tomo VLLM_Q4_ROUTER_SK=1 (PLAN 4.2): el aviso de
-    SK-43bf esta y ninguna capa del tronco lo rechazo. Con mtpN, cada rango deja en
-    el fork las capas del MTP (sus expertos son bf16, ``re:.*mtp.*`` en el ignore de
-    q4-w4-mtp): un rechazo por capa del MTP y por rango, ni mas ni menos."""
+    SK-43bf esta, ninguna capa del tronco va por el MoE de vLLM y SK-91 (el orden por
+    experto, DECISIONES fila 41) cargo en los dos rangos. Con mtpN (y
+    ``--moe-generico``), cada rango deja en vLLM las capas del MTP (sus expertos son
+    bf16, ``re:.*mtp.*`` en el ignore de q4-w4-mtp): una por capa del MTP y por rango,
+    ni mas ni menos."""
     tp = 2
     texto = registro_servidor.leer(log)
     tomo = "[PLAN 4.2] MoE por SK-43bf" in texto
-    rechazos = [ln for ln in texto.splitlines() if "VLLM_Q4_ROUTER_SK=1 pero" in ln]
+    rechazos = [ln for ln in texto.splitlines() if "[Q4 MoE generico]" in ln]
+    sk91 = sorted({int(r) for r in re.findall(
+        r"Worker_TP(\d+).*?\[Q4 MoE orden\] rango \d+: SK-91", texto)})
     mtp_por_rango = {str(r): 0 for r in range(tp)}
     tronco = 0
     for ln in rechazos:
-        m = re.search(r"Worker_TP(\d+).*VLLM_Q4_ROUTER_SK=1 pero (\S+) no va por", ln)
+        m = re.search(r"Worker_TP(\d+).*\[Q4 MoE generico\] (\S+) va por", ln)
         if m and re.search(r"(^|\.)mtp\.", m.group(2)) and m.group(1) in mtp_por_rango:
             mtp_por_rango[m.group(1)] += 1
         else:
@@ -1177,10 +1181,12 @@ def revisar_router_sk(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
     if modo.startswith("mtp"):
         cm = json.loads((datos / "q4-w4-mtp" / "config.json").read_text())
         mtp = cm.get("text_config", cm).get("mtp_num_hidden_layers") or 1
-    ok = tomo and tronco == 0 and all(n == mtp for n in mtp_por_rango.values())
+    ok = (tomo and tronco == 0 and sk91 == list(range(tp))
+          and all(n == mtp for n in mtp_por_rango.values()))
     panel.anotar(f"llave MoE    {'ok ' if ok else 'MAL'} VLLM_Q4_ROUTER_SK=1: "
-                 f"SK-43bf {'si' if tomo else 'NO'}, {tronco} capas del tronco en el "
-                 f"fork, MTP en el fork {sum(mtp_por_rango.values())} de {tp * mtp}")
+                 f"SK-43bf {'si' if tomo else 'NO'}, SK-91 en rangos {sk91}, {tronco} "
+                 f"capas del tronco por vLLM, MTP por vLLM "
+                 f"{sum(mtp_por_rango.values())} de {tp * mtp}")
     if not ok:
         raise SystemExit(f"VLLM_Q4_ROUTER_SK=1 no llego entero al modelo: ver {log}")
 

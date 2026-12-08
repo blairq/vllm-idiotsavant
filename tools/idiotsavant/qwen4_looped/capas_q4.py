@@ -159,6 +159,9 @@ def correr_ref(nombre: str) -> None:
 
 def correr_vllm() -> None:
     os.environ["PYTHONPATH"] = f"{AQUI}:{os.environ.get('PYTHONPATH', '')}"
+    # q4-w4 sin VLLM_Q4_ROUTER_SK: el MoE va por el de vLLM (orden por atomicAdd, no
+    # determinista), pedido a sabiendas (DECISIONES fila 41, COMO_PROBAR).
+    os.environ["VLLM_Q4_MOE_GENERICO"] = "1"
     import torch
 
     from vllm import LLM, SamplingParams

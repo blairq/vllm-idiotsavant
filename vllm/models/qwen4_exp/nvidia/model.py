@@ -172,7 +172,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         # SK-43bf y el compartido como experto 256 (vllm/idiotsavant/moe_q4.py).
         from vllm.idiotsavant import moe_q4
 
-        q4_moe = moe_q4.pedido() and moe_q4.aplica(vllm_config, config, prefix)
+        q4_moe = moe_q4.aplica(vllm_config, config, prefix)
         if q4_moe:
             nn.Module.__init__(self)
             moe_q4.construir(self, vllm_config, prefix)
@@ -873,8 +873,9 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import moe_q4
 
             moe_q4.al_cargar_m()
-        # [SK-91] orden por experto determinista con mas de 16 filas.
-        if envs.VLLM_Q4_MOE_ORDEN_SK:
+        # [SK-91] orden por experto determinista con mas de 16 filas: el unico del
+        # MoE propio (DECISIONES fila 41).
+        if any(getattr(m, "q4_moe", False) for m in self.modules()):
             from vllm.idiotsavant import moe_q4
 
             moe_q4.al_cargar_91()

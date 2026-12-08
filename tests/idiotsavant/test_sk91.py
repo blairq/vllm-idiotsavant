@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SK-91 (orden por experto determinista del MoE del Qwen4, VLLM_Q4_MOE_ORDEN_SK) en
+"""SK-91 (orden por experto determinista del MoE del Qwen4, el unico; DECISIONES 41) en
 la placa. Va por el panel, nunca con pytest suelto:
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/kernel_q4.py test_sk91.py --fondo
@@ -11,8 +11,8 @@ Que garantiza
   y el bloque de Marlin de cada largo; con expertos concentrados (todas las filas al
   mismo 8) y con el ruteo real de una distribucion sesgada.
 * Las mismas entradas dos veces dan los mismos bits (y lo mismo en un grafo CUDA).
-* Lo mismo que moe_align_block_size de vLLM ordenado dentro de cada experto
-  (moe_q4.orden_estable): el mismo formato que espera Marlin.
+* Lo mismo que moe_align_block_size de vLLM ordenado dentro de cada experto (con
+  numpy): el mismo formato que espera Marlin.
 * Los largos que ve el servidor: impares, alrededor de 2048 (la corrida de perfilado de
   vLLM va con T = max_num_batched_tokens) y hasta FILAS_MAX_SK91 (8192).
 * Ids fuera de 0..255 no se cuentan ni se ubican (como la emulacion); y el ruteo
@@ -83,7 +83,6 @@ def test_bit_a_bit_con_la_emulacion_y_repetible(T, concentrado):
 
 
 def test_igual_a_moe_align_ordenado():
-    from vllm.idiotsavant import moe_q4
     from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
         moe_align_block_size,
     )
@@ -94,12 +93,18 @@ def test_igual_a_moe_align_ordenado():
     ids = torch.from_numpy(np.concatenate([ids8, np.full((T, 1), 256, np.int32)], 1))
     orden, eids, npp = moe_align_block_size(ids.cuda(), b, 257, None,
                                             ignore_invalid_experts=True)
-    orden = moe_q4.orden_estable(orden, eids, npp, b, ids.numel())
     n = int(npp.item())
+    orden, eids = orden.cpu().numpy(), eids.cpu().numpy()
+    # por tramo de un experto: los ids reales crecientes, el relleno al final
+    c = ids.numel()
+    for e in np.unique(eids[: n // b]):
+        tramo = np.flatnonzero(np.repeat(eids[: n // b], b) == e)
+        reales = np.sort(orden[tramo][orden[tramo] != c])
+        orden[tramo] = np.concatenate([reales, np.full(tramo.size - reales.size, c)])
     o, e, n91 = _sk91(ids8)
     assert n91 == n
-    np.testing.assert_array_equal(o, orden[:n].cpu().numpy())
-    np.testing.assert_array_equal(e, eids[: n // b].cpu().numpy())
+    np.testing.assert_array_equal(o, orden[:n])
+    np.testing.assert_array_equal(e, eids[: n // b])
 
 
 @pytest.mark.parametrize("T", [17, 2048, 2049])

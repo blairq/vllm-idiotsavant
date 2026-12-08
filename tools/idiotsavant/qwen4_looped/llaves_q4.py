@@ -194,17 +194,11 @@ LLAVES = (
           "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (diagnostico: la seleccion del "
           "indexador QSA por sort estable de torch, no persistent_topk)",
           "llave_determinismo_q4.revisar_qsa_topk", ("log", "panel")),
-    Llave("--moe-orden-estable", "VLLM_Q4_MOE_ORDEN_ESTABLE", "moe_orden_estable",
-          "servir con VLLM_Q4_MOE_ORDEN_ESTABLE=1 (determinismo: con mas de 16 filas "
-          "el orden de los tokens dentro de cada experto del MoE por id creciente, no "
-          "el de atomicAdd de moe_align_block_size)",
-          "llave_determinismo_q4.revisar_moe_orden", ("log", "panel")),
-    Llave("--moe-orden-sk", "VLLM_Q4_MOE_ORDEN_SK", "moe_orden_sk",
-          "servir con VLLM_Q4_MOE_ORDEN_SK=1 (SK-91: con mas de 16 filas el orden por "
-          "experto del MoE determinista, indices crecientes, en lugar de "
-          "moe_align_block_size; pide --router-sk)",
-          "llave_determinismo_q4.revisar_moe_orden_sk", ("log", "panel"),
-          pide=("router_sk",), excluye=("moe_orden_estable",)),
+    Llave("--moe-generico", "VLLM_Q4_MOE_GENERICO", "moe_generico",
+          "servir con VLLM_Q4_MOE_GENERICO=1 (a sabiendas: un MoE que no va por el "
+          "propio del Qwen4 va por el de vLLM, orden por atomicAdd, no determinista; "
+          "sin esto la carga falla; no va con --candidata; DECISIONES fila 41)",
+          "llave_determinismo_q4.revisar_moe_generico", ("log", "panel")),
     Llave("--triton-fijo", "VLLM_TRITON_FORCE_FIRST_CONFIG", "triton_fijo",
           "servir con VLLM_TRITON_FORCE_FIRST_CONFIG=1 (diagnostico, de vLLM: cada "
           "autotune de Triton toma su primera config valida, sin medir)",
@@ -248,6 +242,9 @@ def aplicar_candidata(a: argparse.Namespace,
     despues de ``parse_args``; sin ``--candidata`` no cambia nada."""
     if not getattr(a, "candidata", False):
         return
+    if getattr(a, "moe_generico", False):
+        raise SystemExit("--candidata no va con --moe-generico: el MoE de vLLM no es "
+                         "determinista (DECISIONES fila 41)")
     for sufijo in CANDIDATA["llaves"]:
         ll = next(x for x in LLAVES if x.sufijo == sufijo)
         setattr(a, destino(ll), True)
