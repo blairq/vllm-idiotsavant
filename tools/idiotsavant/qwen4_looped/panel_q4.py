@@ -136,6 +136,9 @@ class Panel:
         self._fin = threading.Event()
         self._log = None
         self._id = f"{modo}-{os.getpid()}"
+        # El nombre del archivo de estado (".ID.tmp" entra en 255 bytes): una etiqueta
+        # con muchas llaves daba ENAMETOOLONG y la corrida quedaba sin aviso.
+        self._archivo = para_archivo(self._id, 255 - len(".") - len(".tmp"))
         self._inicio = time.time()
         self._ruta = str(registro) if registro is not None else ""
         _PANELES.append(self)
@@ -166,9 +169,9 @@ class Panel:
         }
         try:
             ESTADOS.mkdir(parents=True, exist_ok=True)
-            tmp = ESTADOS / f".{self._id}.tmp"
+            tmp = ESTADOS / f".{self._archivo}.tmp"
             tmp.write_text(json.dumps(estado))
-            os.replace(tmp, ESTADOS / f"{self._id}.json")
+            os.replace(tmp, ESTADOS / f"{self._archivo}.json")
         except OSError as e:
             print(f"no pude publicar el estado: {e}", file=sys.stderr)
 

@@ -209,3 +209,16 @@ def test_para_archivo_acorta_las_etiquetas_largas():
     assert len(sin_borr.encode()) > 200
     assert panel_q4.para_archivo(sin_borr) == sin_borr
     assert panel_q4.MAX_ETIQUETA == 226
+
+
+def test_estado_con_etiqueta_larga(tmp_path, estados):
+    """Una etiqueta con muchas llaves (la corrida dflash del 08-12 con 22 llaves) daba
+    ENAMETOOLONG al publicar el estado y la corrida terminaba sin aviso en testspane:
+    el archivo se recorta con para_archivo y el JSON guarda el id entero."""
+    modo = "dflash+" + "+".join(f"llave_larga_{i}" for i in range(30))
+    p = panel_q4.Panel(modo, tmp_path / "avance.log")
+    p.anotar("ok algo")
+    p.cerrar()
+    (f,) = estados.glob("*.json")
+    assert len(f.name.encode()) <= 255 and len(("." + f.stem + ".tmp").encode()) <= 255
+    assert json.loads(f.read_text())["id"].startswith(modo)
