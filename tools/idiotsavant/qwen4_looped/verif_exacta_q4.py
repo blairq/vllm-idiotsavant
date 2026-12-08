@@ -284,11 +284,13 @@ def ventana_de_largo(tk, largo: int, documento: str, pedido: str) -> list[int]:
 
 def costo_largos(largos: list[int], filas: int, varas: list[int]) -> tuple[int, int]:
     """(tokens de prefill, pasos de decode) de ``por_largos``: por largo, la
-    generacion y la referencia (prefill de L) y cada vara (prefill de L - D)."""
+    generacion y la referencia (prefill de L) y cada vara con D < L (prefill de
+    L - D)."""
     pref = dec = 0
     for L in largos:
-        pref += 2 * L + sum(max(1, L - d) for d in varas)
-        dec += 2 * filas + 1 + sum(L - max(1, L - d) + filas + 1 for d in varas)
+        ds = [d for d in varas if d < L]
+        pref += 2 * L + sum(L - d for d in ds)
+        dec += 2 * filas + 1 + sum(d + filas + 1 for d in ds)
     return pref, dec
 
 
@@ -542,60 +544,90 @@ def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
 
 def con_motivo(panel: Panel, que: str, fn, *args):
     """``fn(*args)``; ante un error HTTP, la fila ``http MAL`` con ``que`` (el pedido
-    y sus largos) y el cuerpo de la respuesta, donde vLLM dice el motivo (08-12: un 400
-    sin
-    motivo en la fila ni en el registro del servidor)."""
+    y sus largos) y el cuerpo de la respuesta, donde vLLM dice el motivo (08-12: un
+    400 sin motivo en la fila ni en el registro del servidor)."""
     try:
         return fn(*args)
     except urllib.error.HTTPError as e:
         cuerpo = e.read().decode(errors="replace").strip().replace("\n", " ")
         panel.anotar(f"http MAL {que}: HTTP {e.code}: {cuerpo[:600] or '(vacio)'}")
-        raise SystemExit(f"{que}: HTTP {e.code} (motivo en la fila http)") from e
+        raise PedidoMal(f"{que}: HTTP {e.code} (motivo en la fila http)") from e
+
+
+class PedidoMal(SystemExit):
+    """Un pedido de la vara que fallo (HTTP o eco): ``por_largos`` anota y sigue."""
+
+
+def _un_largo(s, panel: Panel, ids: list[int], filas: int, varas: list[int],
+              limite_s: float) -> tuple[dict, int, int, int]:
+    """(resultado, pasos de 1 token esperados, combinaciones que fallaron, salteadas)
+    de un largo. Si falla la generacion o la referencia, PedidoMal (todo el largo)."""
+    L = len(ids)
+    r = con_motivo(panel, f"generar largo {L}: prompt {L} tokens, max_tokens "
+                   f"{filas}", s.generar, f"largo {L}", ids, filas,
+                   time.perf_counter() + limite_s)
+    gen = [int(t) for t in r["ids"]][:filas]
+    if len(gen) < 2:
+        raise PedidoMal(f"{len(gen)} tokens generados (min 2)")
+    unos = len(gen) - 1
+    ref = {"ids": list(ids) + gen + [gen[-1]], "P": L, "filas": list(range(len(gen)))}
+
+    def pedir(d, p):
+        que = f"largo {L} " + (f"vara D={d}" if d else "referencia")
+        panel.prueba = que
+        cuerpo = pedido_decode(p["ids"], p["P"], K)
+        c = con_motivo(panel, f"{que}: prompt {p['P']} tokens, "
+                       f"{len(p['ids']) - p['P']} forzados", s._post,
+                       "/v1/completions", cuerpo, limite_s)["choices"][0]
+        ref_ids, ref_lp, bien = referencia_de([p], [c], len(gen))
+        if not bien:
+            raise PedidoMal(f"{que}: eco distinto (generados != forzados)")
+        return ref_ids, ref_lp, len(p["ids"]) - p["P"] - 1
+
+    base_ids, base_lp, n = pedir(0, ref)
+    unos += n
+    m, fallas, salteadas, ecos = {"largo": np.int64(L)}, 0, 0, 1
+    for d in varas:
+        if d >= L:
+            salteadas += 1
+            panel.anotar(f"vara largo {L} (D={d}) AVISO salteada: D >= L (el prompt "
+                         "entero por decode desde 1 token; 08-12: nan en los "
+                         "logprobs)")
+            continue
+        try:
+            ids2, lp2, n = pedir(d, pedidos_vara([ref], d)[0])
+        except PedidoMal as e:
+            fallas += 1
+            panel.anotar(f"vara largo {L} (D={d}) MAL {e}")
+            continue
+        unos, ecos = unos + n, ecos + 1
+        kl, t1 = comparar(base_ids, base_lp, ids2, lp2)
+        m[f"kl_{d}"], m[f"top1_{d}"] = kl, t1
+        panel.anotar(f"vara largo {L} (D={d}): {len(kl)} filas, {_kl_texto(kl, t1)}")
+    panel.anotar(f"eco largo {L} ok {ecos}/{ecos} pedidos con generados = forzados, "
+                 f"{len(gen)} filas")
+    return m, unos, fallas, salteadas
 
 
 def por_largos(s, panel: Panel, ventanas: list[list[int]], filas: int,
                varas: list[int], limite_s: float, guardar=None) -> list[dict]:
     """``--solo-vara``, solo el arranque B. Por ventana de largo L: ``filas`` tokens
     greedy y un pedido de referencia (prefill hasta L, las filas por decode de una
-    fila); por cada D, el mismo pedido con los ultimos D tokens del prompt tambien por
-    decode (``pedidos_vara``). KL y top-1 por fila entre los dos, en la fila
-    ``vara largo L (D=...)``."""
+    fila); por cada D < L, el mismo pedido con los ultimos D tokens del prompt tambien
+    por decode (``pedidos_vara``). KL y top-1 por fila entre los dos, en la fila
+    ``vara largo L (D=...)``. D >= L se saltea con AVISO; un largo o una D que falla
+    deja su fila MAL y sigue con los demas; al final, ``vara resumen`` (MAL y corta si
+    hubo alguna falla)."""
     antes = pasos_por_tamano(s.texto_metricas())
-    resultados, unos = [], 0
+    resultados, unos, fallas, salteadas = [], 0, 0, 0
     for ids in ventanas:
-        L = len(ids)
-        r = con_motivo(panel, f"generar largo {L}: prompt {L} tokens, max_tokens "
-                       f"{filas}", s.generar, f"largo {L}", ids, filas,
-                       time.perf_counter() + limite_s)
-        gen = [int(t) for t in r["ids"]][:filas]
-        if len(gen) < 2:
-            raise SystemExit(f"largo {L}: {len(gen)} tokens generados (min 2)")
-        unos += len(gen) - 1
-        ref = {"ids": list(ids) + gen + [gen[-1]], "P": L,
-               "filas": list(range(len(gen)))}
-        tandas = [(0, ref)] + [(d, pedidos_vara([ref], d)[0]) for d in varas]
-        refs = {}
-        for d, p in tandas:
-            panel.prueba = f"largo {L}: " + (f"vara D={d}" if d else "referencia")
-            cuerpo = pedido_decode(p["ids"], p["P"], K)
-            c = con_motivo(panel, f"largo {L} " + (f"vara D={d}" if d else "referencia")
-                           + f": prompt {p['P']} tokens, {len(p['ids']) - p['P']} "
-                           "forzados", s._post, "/v1/completions", cuerpo,
-                           limite_s)["choices"][0]
-            ref_ids, ref_lp, bien = referencia_de([p], [c], len(gen))
-            if not bien:
-                panel.anotar(f"eco largo {L} MAL D={d}: generados != forzados")
-                raise SystemExit(f"largo {L} D={d}: eco distinto")
-            unos += len(p["ids"]) - p["P"] - 1
-            refs[d] = (ref_ids, ref_lp)
-        panel.anotar(f"eco largo {L} ok {len(tandas)}/{len(tandas)} pedidos con "
-                     f"generados = forzados, {len(gen)} filas")
-        m = {"largo": np.int64(L)}
-        for d in varas:
-            kl, t1 = comparar(*refs[0], *refs[d])
-            m[f"kl_{d}"], m[f"top1_{d}"] = kl, t1
-            panel.anotar(f"vara largo {L} (D={d}): {len(kl)} filas, "
-                         f"{_kl_texto(kl, t1)}")
+        try:
+            m, n, f, sal = _un_largo(s, panel, ids, filas, varas, limite_s)
+        except PedidoMal as e:
+            fallas += len(varas)
+            panel.anotar(f"vara largo {len(ids)} MAL sin referencia: {e}")
+            continue
+        unos, fallas, salteadas = unos + n, fallas + f, salteadas + sal
         resultados.append(m)
         if guardar is not None:
             guardar(resultados)
@@ -605,8 +637,12 @@ def por_largos(s, panel: Panel, ventanas: list[list[int]], filas: int,
     panel.anotar(f"decode uno por vez {'ok ' if bien else 'MAL'} {uno:.0f} pasos de 1 "
                  f"token (min {unos}: uno por token generado o forzado despues del "
                  f"primero), {total:.0f} pasos en total (los prefills van en trozos)")
-    if not bien:
-        raise SystemExit("decode uno por vez MAL")
+    medidas = sum(k.startswith("kl_") for m in resultados for k in m)
+    ok = bien and not fallas and medidas > 0
+    panel.anotar(f"vara resumen {'ok ' if ok else 'MAL'} {medidas} combinaciones "
+                 f"medidas, {fallas} fallaron, {salteadas} salteadas (D >= L)")
+    if not ok:
+        raise SystemExit("vara por largo MAL (ver las filas vara largo y http)")
     return resultados
 
 

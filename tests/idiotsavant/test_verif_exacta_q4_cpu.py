@@ -177,23 +177,31 @@ class ServidorBGenera(ServidorB):
 
 def test_vara_by_length_without_the_verification_start(modelo):
     """--solo-vara --largos: per window, the greedy rows and one ``vara largo L (D=..)``
-    row per D (also D longer than the prompt: everything after token 0 by decode); on
-    the exact model both paths agree and every forced token is a one-token step."""
+    row per D < L; on the exact model both paths agree and every forced token is a
+    one-token step. D >= L is skipped with AVISO (08-12: L 2000 with D 2048 left a
+    1-token prompt and the server answered nan in the logprobs)."""
     rng = np.random.default_rng(3)
     ventanas = [list(map(int, rng.integers(320, size=n))) for n in (20, 30)]
     panel = Panel()
     res = V.por_largos(ServidorBGenera(modelo), panel, ventanas, 4, [3, 25], 60)
     assert [int(m["largo"]) for m in res] == [20, 30]
+    medidas = {(int(m["largo"]), d) for m in res for d in (3, 25) if f"kl_{d}" in m}
+    assert medidas == {(20, 3), (30, 3), (30, 25)}
     for m in res:
         for d in (3, 25):
-            assert len(m[f"kl_{d}"]) == 4 and float(m[f"kl_{d}"].max()) < 1e-6
-            assert m[f"top1_{d}"].all()
-    for L in (20, 30):
-        assert any(f.startswith(f"vara largo {L} (D=25): 4 filas, KL media ")
-                   for f in panel.filas), panel.filas
-        assert f"eco largo {L} ok 3/3 pedidos con generados = forzados, 4 filas" \
-            in panel.filas
+            if f"kl_{d}" in m:
+                assert len(m[f"kl_{d}"]) == 4 and float(m[f"kl_{d}"].max()) < 1e-6
+                assert m[f"top1_{d}"].all()
+    assert any(f.startswith("vara largo 20 (D=25) AVISO salteada: D >= L")
+               for f in panel.filas), panel.filas
+    assert any(f.startswith("vara largo 30 (D=25): 4 filas, KL media ")
+               for f in panel.filas), panel.filas
+    for L, n in ((20, 2), (30, 3)):
+        assert (f"eco largo {L} ok {n}/{n} pedidos con generados = forzados, 4 "
+                "filas") in panel.filas
     assert any(f.startswith("decode uno por vez ok ") for f in panel.filas)
+    assert ("vara resumen ok 3 combinaciones medidas, 0 fallaron, 1 salteadas "
+            "(D >= L)") in panel.filas
 
 
 def test_http_error_row_carries_the_server_reason_and_lengths(modelo):
@@ -220,7 +228,10 @@ def test_http_error_row_carries_the_server_reason_and_lengths(modelo):
             return super().generar(*args)
 
         def _post(self, ruta, cuerpo, timeout):
-            self._falla()
+            vara20 = self.en == "vara" and len(cuerpo["prompt"]) == 12
+            if self.en == "_post" or vara20:
+                self._falla()
+            return super()._post(ruta, cuerpo, timeout)
 
     for en, que in (("generar", "generar largo 20: prompt 20 tokens, max_tokens 4"),
                     ("_post", "largo 20 referencia: prompt 20 tokens, 5 forzados")):
@@ -229,6 +240,19 @@ def test_http_error_row_carries_the_server_reason_and_lengths(modelo):
         with pytest.raises(SystemExit):
             V.por_largos(Rechaza(modelo, en), panel, [ids], 4, [8], 60)
         assert f"http MAL {que}: HTTP 400: {motivo}" in panel.filas, panel.filas
+        assert any(f.startswith("vara largo 20 MAL sin referencia: ")
+                   for f in panel.filas), panel.filas
+    # one failing (L, D) leaves its MAL row; the other lengths are still measured
+    panel = Panel()
+    with pytest.raises(SystemExit):
+        V.por_largos(Rechaza(modelo, "vara"), panel,
+                     [list(range(1, 21)), list(range(1, 31))], 4, [8], 60)
+    assert (f"http MAL largo 20 vara D=8: prompt 12 tokens, 13 forzados: HTTP 400: "
+            f"{motivo}") in panel.filas, panel.filas
+    assert any(f.startswith("vara largo 20 (D=8) MAL ") for f in panel.filas)
+    assert any(f.startswith("vara largo 30 (D=8): 4 filas, ") for f in panel.filas)
+    assert ("vara resumen MAL 1 combinaciones medidas, 1 fallaron, 0 salteadas "
+            "(D >= L)") in panel.filas
 
 
 def test_windows_row_only_demands_the_indexer_for_the_fixed_windows():
@@ -278,7 +302,7 @@ def test_vara_lengths_and_rows_arguments():
     with pytest.raises(SystemExit):
         ap.parse_args(["dflash", "--vara", "8,0"])
     pref, dec = V.costo_largos([100], 4, [8, 2048])
-    assert pref == 2 * 100 + 92 + 1 and dec == 2 * 4 + 1 + (8 + 5) + (99 + 5)
+    assert pref == 2 * 100 + 92 and dec == 2 * 4 + 1 + (8 + 5)      # D >= L: salteada
 
 
 def _scored(kl, top1, kl_vara=None, top1_vara=None):

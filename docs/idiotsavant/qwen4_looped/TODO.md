@@ -131,6 +131,25 @@ la placa, una sola corrida `--volcado-capas` que compare el prefill y el decode 
 misma posición diría en qué capa aparece la primera diferencia. Si es una capa GDN y no
 una de atención, el sospechoso queda confirmado.
 
+## `nan` en los logprobs con un prompt de 1 token (08-12, anotado, sin investigar)
+
+En la medición por largos de `verif_exacta_q4.py --solo-vara` (arranque `base
+--candidata --enable-trace-replay`, commit `df5e6382a9`), el pedido de L = 2000 con
+D = 2048 quedó con un prompt de 1 token y 2016 tokens forzados por trace replay, y el
+servidor contestó:
+
+    http MAL largo 2000 vara D=2048: prompt 1 tokens, 2016 forzados: HTTP 400:
+    {"error":{"message":"Out of range float values are not JSON compliant: nan",
+    "type":"BadRequestError",…}}
+
+Es decir, algún logprob devuelto era `nan`. Es un defecto posible del modelo servido,
+no de la herramienta (que desde entonces saltea D ≥ L con AVISO). Lo que se sabe: base
+con la candidata, prompt de 1 token, 2016 pasos de decode forzados. Lo que no se sabe:
+en qué paso aparece el `nan` (el primero, tras el prompt de 1 token, o más adelante),
+en qué capa nace, si pasa con prompts de 1 token sin trace replay, si pasa en el 27B o
+sin las opciones propias de la candidata. Con L = 10000 y D = 8 (prompt de 9992) no
+salió.
+
 ## PLE: la conv de corto alcance en pasos sin borradores (08-12)
 
 Puede pasar sirviendo, también con `--max-num-seqs 1`. DFlash2 propone K borradores,
