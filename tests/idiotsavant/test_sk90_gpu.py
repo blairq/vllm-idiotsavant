@@ -6,7 +6,10 @@ Que garantiza, bit a bit contra ``sk90_emu`` sin tolerancia: int8 [T, 16, 128] y
 [T, 16] con 1, 2, 7, 8, 9 y 2048 filas, con la tabla en VRAM y fijada por UVA, los
 dos rangos de TP=2 (el corte dentro de una cabeza; la suma es la tabla entera), ids y
 contexto int32 e int64, ``padre`` de lista (igual que sin padre) y de arbol, y una
-cabeza con un formato sin kernel (S' NaN, int8 0).
+cabeza con un formato sin kernel (S' NaN, int8 0). Con la tabla en VRAM, en RAM
+fijada y en el archivo plano mapeado sin fijar (``--ple-disco``, HMM; tambien despues
+de soltar sus paginas y dentro de un grafo CUDA), los mismos bytes; la RAM fijada con
+el tamano justo (``fijada_exacta``) tambien (DECISIONES 62).
 
     PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q \\
         --confcutdir=tests/idiotsavant -p no:cacheprovider \\
@@ -112,3 +115,94 @@ def test_padre_lista_y_arbol():
 
 def test_formato_sin_kernel():
     _comparar(*_lote(np.random.default_rng(7), [8]), fmt=1 << 6)
+
+
+def _en_disco(directorio, filas, inicio):
+    """La tabla del rango en el archivo plano de ``ple_lugar_q4.TablaEnDisco``,
+    escrita por trozos y mapeada sin fijar (VLLM_Q4_PLE_DISCO, DECISIONES 62)."""
+    from vllm.idiotsavant import ple_lugar_q4
+
+    modelo = directorio / "modelo"
+    modelo.mkdir(parents=True, exist_ok=True)
+    (modelo / "config.json").write_text("{}")
+    datos = torch.from_numpy(emu.fila_sintetica(np.arange(inicio, inicio + filas)))
+    t = ple_lugar_q4.TablaEnDisco(modelo, inicio, inicio + filas, emu.BYTES_FILA,
+                                  carpeta=directorio / "c")
+    for a in range(0, filas, 1000):
+        t.trozo(inicio + a, datos[a:a + 1000])
+    t.terminar()
+    t.mapear(cada=0)
+    return t
+
+
+def _fijada_exacta(filas, inicio):
+    """La tabla en RAM fijada con el tamano justo (``ple_lugar_q4.fijada_exacta``,
+    como la crea ``ple_int4g32m`` con ``ple_en_ram``), leida por UVA."""
+    from vllm.idiotsavant import ple_lugar_q4
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    fijada = ple_lugar_q4.fijada_exacta((filas, emu.BYTES_FILA))
+    fijada.copy_(torch.from_numpy(emu.fila_sintetica(np.arange(inicio,
+                                                               inicio + filas))))
+    vista = get_accelerator_view_from_cpu_tensor(fijada)
+    vista._fijada = fijada
+    return vista
+
+
+def test_la_placa_lee_memoria_paginable():
+    from vllm.idiotsavant import ple_lugar_q4
+
+    assert ple_lugar_q4.hmm(torch.cuda.current_device()), \
+        "sin HMM: la tabla en disco (VLLM_Q4_PLE_DISCO) no se puede leer"
+
+
+@pytest.mark.parametrize("T", [1, 8, 2048])
+def test_mismos_bits_en_la_placa_en_ram_fijada_y_en_disco(tmp_path, T):
+    """VLLM_Q4_PLE_VRAM y VLLM_Q4_PLE_DISCO solo cambian a donde apunta la tabla:
+    la salida y S' de SK-90 son los mismos bytes con la tabla en la VRAM, en RAM
+    fijada (UVA) y en el archivo mapeado (HMM), en los dos rangos; con el disco,
+    tambien despues de soltar las paginas (la placa las vuelve a pedir)."""
+    ids, qsl, ctx = _lote(np.random.default_rng(100 + T), [T])
+    for inicio, fin in _rangos(CHICA):
+        placa = _correr(ids, qsl, ctx, _tabla(fin - inicio, inicio, False), inicio,
+                        fin)
+        fijada = _correr(ids, qsl, ctx, _tabla(fin - inicio, inicio, True), inicio,
+                         fin)
+        exacta = _correr(ids, qsl, ctx, _fijada_exacta(fin - inicio, inicio), inicio,
+                         fin)
+        t = _en_disco(tmp_path / f"r{inicio}", fin - inicio, inicio)
+        disco = _correr(ids, qsl, ctx, t.tabla, inicio, fin)
+        assert t.residente() > 0
+        t.soltar()
+        disco2 = _correr(ids, qsl, ctx, t.tabla, inicio, fin)
+        for otro in (fijada, exacta, disco, disco2):
+            np.testing.assert_array_equal(placa[0], otro[0])
+            np.testing.assert_array_equal(placa[1], otro[1])
+
+
+def test_disco_dentro_de_un_grafo_cuda(tmp_path):
+    """La tabla en disco dentro de un grafo capturado (como el decode del servidor):
+    la reproduccion da los bits de la tabla en la VRAM."""
+    from vllm.idiotsavant import ple_i4_q4 as H
+
+    ids, qsl, ctx = _lote(np.random.default_rng(9), [8])
+    inicio, fin = _rangos(CHICA)[1]
+    esperado = _correr(ids, qsl, ctx, _tabla(fin - inicio, inicio, False), inicio, fin)
+    t = _en_disco(tmp_path, fin - inicio, inicio)
+    x = torch.from_numpy(ids).to(DEV)
+    q = torch.from_numpy(qsl).to(DEV)
+    c = torch.from_numpy(np.ascontiguousarray(ctx)).to(DEV)
+    _, sal, esc = H.salida_y_escala(len(ids), DEV)
+    consts = (CHICA.mult, CHICA.primos, CHICA.desp, CHICA.eos)
+    H.sk90_cuda(x, q, c, t.tabla, sal, esc, consts, inicio, fin)
+    torch.cuda.synchronize()
+    sal.fill_(99)
+    esc.fill_(7)
+    t.soltar()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        H.sk90_cuda(x, q, c, t.tabla, sal, esc, consts, inicio, fin)
+    g.replay()
+    torch.cuda.synchronize()
+    np.testing.assert_array_equal(sal.cpu().numpy(), esperado[0])
+    np.testing.assert_array_equal(esc.cpu().numpy().view(np.uint16), esperado[1])

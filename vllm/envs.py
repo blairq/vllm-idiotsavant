@@ -188,6 +188,9 @@ if TYPE_CHECKING:
     VLLM_Q4_DIAG_HUELLAS: bool = False
     VLLM_Q4_DIAG_HUELLAS_CAPAS: bool = False
     VLLM_Q4_PREFIJO: bool = False
+    VLLM_Q4_PLE_VRAM: bool = False
+    VLLM_Q4_PLE_DISCO: bool = False
+    VLLM_Q4_SOLTAR_CARGA: bool = False
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
     VLLM_Q4_MOE_GENERICO: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
@@ -1597,6 +1600,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # de max_num_batched_tokens, solo se guardan los bloques del prompt (hechos por
     # prefill); el planificador valida al arrancar. Apagado: sin cambios.
     "VLLM_Q4_PREFIJO": lambda: os.getenv("VLLM_Q4_PREFIJO", "0") == "1",
+    # Qwen4 (qwen4_exp), con VLLM_Q4_PLE_INT4=1: la tabla PLE int4g32m de cada rango en
+    # la VRAM de su placa en vez de RAM fijada (DECISIONES 62,
+    # vllm/idiotsavant/ple_lugar_q4.py); la KV se achica en lo que ocupa la tabla.
+    # Apagado: donde diga ple_en_ram.
+    "VLLM_Q4_PLE_VRAM": lambda: os.getenv("VLLM_Q4_PLE_VRAM", "0") == "1",
+    # Qwen4 (qwen4_exp), solo para probar: la tabla PLE int4g32m leida por SK-90 desde
+    # un archivo plano mapeado (HMM), sin RAM fijada; los tiempos de prefill no valen
+    # (DECISIONES 62). Apagado: donde diga ple_en_ram.
+    "VLLM_Q4_PLE_DISCO": lambda: os.getenv("VLLM_Q4_PLE_DISCO", "0") == "1",
+    # Qwen4 (qwen4_exp): load_weights del Qwen4 suelta la cache de pagina del
+    # checkpoint mientras carga (DECISIONES 62, vllm/idiotsavant/carga_q4.py), para
+    # bajar el pico de RAM. Apagado: no hace nada.
+    "VLLM_Q4_SOLTAR_CARGA": lambda: os.getenv("VLLM_Q4_SOLTAR_CARGA", "0") == "1",
     # Qwen4 (qwen4_exp): la seleccion de bloques del indexador QSA estable (empates por
     # indice menor, salida en orden creciente): SK-95 en la placa, sort estable de torch
     # en CPU; en lugar de persistent_topk, que junta con atomicAdd. Apagado:

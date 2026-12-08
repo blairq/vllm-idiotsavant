@@ -32,6 +32,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 from vllm.idiotsavant.opciones import TAPS_HC  # noqa: E402
 
 RAM_MINIMA_GIB = 20.0
+# Con la tabla PLE en la placa o en disco (DECISIONES 62): anon del servidor ~5,3 GiB
+# medido el 08-12 tras la carga, 2 GiB de tope residente de la tabla en disco (dos
+# rangos) y margen. Estimacion hasta medir una corrida con la llave.
+RAM_MINIMA_SIN_TABLA_GIB = 12.0
 RAIZ_FORK = pathlib.Path(__file__).resolve().parents[3]
 
 # La candidata: lo decidido, en UN lugar. ``--candidata`` prende estas llaves y sirve
@@ -128,6 +132,23 @@ LLAVES = (
           # SK-90 entrega fp32 sin escala global y --ple-proy-int8 espera la busqueda
           # FP8 (o bf16) con la escala de la tabla FP8: no estan adaptadas (07-12).
           excluye=("ple_proy_int8",)),
+    Llave("--ple-vram", "VLLM_Q4_PLE_VRAM", "ple_vram",
+          "servir con VLLM_Q4_PLE_VRAM=1 (la tabla PLE int4g32m de cada rango en la "
+          "VRAM de su placa en vez de RAM fijada; la KV se achica y la fila la dice "
+          "contra max_model_len x max_num_seqs; prende --ple-int4; DECISIONES 62)",
+          "llave_ple_lugar_q4.revisar_ple_vram", ("log", "panel"),
+          pide=("ple_int4",), excluye=("ple_disco",)),
+    Llave("--ple-disco", "VLLM_Q4_PLE_DISCO", "ple_disco",
+          "SOLO PARA PROBAR: servir con VLLM_Q4_PLE_DISCO=1 (la tabla PLE int4g32m "
+          "leida por SK-90 desde un archivo plano en datos/t/ple_disco, mapeado sin "
+          "fijar; los tiempos de prefill no valen; prende --ple-int4; DECISIONES 62)",
+          "llave_ple_lugar_q4.revisar_ple_disco", ("log", "panel"),
+          pide=("ple_int4",), excluye=("ple_vram",)),
+    Llave("--soltar-carga", "VLLM_Q4_SOLTAR_CARGA", "soltar_carga",
+          "servir con VLLM_Q4_SOLTAR_CARGA=1 (load_weights del Qwen4 suelta la cache "
+          "de pagina del checkpoint mientras carga: baja el pico de RAM; mismos "
+          "bytes; DECISIONES 62)",
+          "llave_ple_lugar_q4.revisar_soltar_carga", ("log", "panel")),
     Llave("--lm-head-bf16", "VLLM_Q4_LM_HEAD_BF16", "lm_head_bf16",
           "servir con VLLM_Q4_LM_HEAD_BF16=1 (el lm_head en bf16, sin PN139 ni PN77; "
           "vllm/idiotsavant/lm_head_q4.py)",
@@ -473,13 +494,29 @@ def ram_libre_gib(meminfo: pathlib.Path = pathlib.Path("/proc/meminfo")) -> floa
     raise SystemExit(f"sin MemAvailable en {meminfo}")
 
 
-def revisar_ram(panel, minimo: float = RAM_MINIMA_GIB,
+def ram_minima(entorno: dict | None = None) -> tuple[float, str]:
+    """(GiB libres que pide el arranque, por que): sin RAM fijada para la tabla PLE
+    (``VLLM_Q4_PLE_VRAM`` o ``VLLM_Q4_PLE_DISCO`` en el entorno, que ``prender``
+    pone antes) basta ``RAM_MINIMA_SIN_TABLA_GIB``."""
+    entorno = os.environ if entorno is None else entorno
+    for var, donde in (("VLLM_Q4_PLE_VRAM", "en la placa"),
+                       ("VLLM_Q4_PLE_DISCO", "en disco")):
+        if entorno.get(var) == "1":
+            return RAM_MINIMA_SIN_TABLA_GIB, f"la tabla PLE {donde}, no fija RAM"
+    return RAM_MINIMA_GIB, "la tabla PLE fija ~19 GB"
+
+
+def revisar_ram(panel, minimo: float | None = None,
                 meminfo: pathlib.Path = pathlib.Path("/proc/meminfo")) -> float:
-    """Fila ``RAM host``: libre al empezar; corta si no llega a ``minimo``."""
+    """Fila ``RAM host``: libre al empezar; corta si no llega a ``minimo`` (sin
+    ``minimo``, el de ``ram_minima``)."""
     libre = ram_libre_gib(meminfo)
+    motivo = "pedido"
+    if minimo is None:
+        minimo, motivo = ram_minima()
     ok = libre >= minimo
     panel.anotar(f"RAM host     {'ok ' if ok else 'MAL'} {libre:.1f} GiB libres "
-                 f"(min {minimo:.0f}: la tabla PLE fija ~19 GB)")
+                 f"(min {minimo:.0f}: {motivo})")
     if not ok:
         raise SystemExit(f"RAM del host: {libre:.1f} GiB libres, se piden "
                          f"{minimo:.0f}; no se arranca el servidor")

@@ -233,6 +233,46 @@ def test_el_fork_carga_int4g32m_y_da_lo_de_la_simulacion(fuente, convertido,
     assert all(torch.equal(a, b) for a, b in zip(residuos, residuos32))
 
 
+def test_tabla_en_disco_da_lo_mismo_que_en_memoria(convertido, tmp_path):
+    """VLLM_Q4_PLE_DISCO (DECISIONES 62): la carga escribe el archivo plano del rango
+    trozo por trozo (las filas del checkpoint, byte a byte), la busqueda lee el
+    archivo mapeado y el forward da los mismos bits que con la tabla en memoria. La
+    segunda carga usa la cache sin reescribirla. (En CPU la busqueda es la de
+    referencia, ORACULO; SK-90 sobre el archivo mapeado: test_sk90_gpu.py.)"""
+    from vllm.idiotsavant import ple_i4_q4, ple_lugar_q4
+
+    destino, man = convertido
+    tabla = _tabla_convertida(destino, man)
+    gen = torch.Generator().manual_seed(4)
+    ids = torch.randint(0, hf.EOS, (24,), generator=gen)
+    with pytest.MonkeyPatch.context() as mp:
+        hf.sustituir(mp)
+        mp.setenv("VLLM_Q4_PLE_INT4", "1")
+        mp.setattr(ple_i4_q4, "ORACULO", True)
+        mp.setattr(ple_lugar_q4, "huella", lambda m: "0123456789abcdef")
+        mp.setenv("Q4_PLE_DISCO_DIR", str(tmp_path / "t" / "ple_disco"))
+        fork, vc = _armar(mp, destino, ple_formato="int4g32m")
+        final, residuos = hf.correr_fork(fork, vc, ids)
+        mp.setenv("VLLM_Q4_PLE_DISCO", "1")
+        forkd, vcd = _armar(mp, destino, ple_formato="int4g32m")
+        emb = forkd.model.layers[1].ple.ple_embedding.ngram_embedding
+        t = emb.ple_disco_tabla
+        t.parar()
+        assert emb.weight.shape[0] == 0 and emb.ple_disco is not None
+        si = emb.shard_indices
+        assert t.ruta.read_bytes() == tabla[
+            si.org_vocab_start_index:si.org_vocab_end_index].numpy().tobytes()
+        antes = t.ruta.stat().st_mtime_ns
+        finald, residuosd = hf.correr_fork(forkd, vcd, ids)
+        otro, _ = _armar(mp, destino, ple_formato="int4g32m")
+        t2 = otro.model.layers[1].ple.ple_embedding.ngram_embedding.ple_disco_tabla
+        t2.parar()
+        assert t2.ruta == t.ruta and t.ruta.stat().st_mtime_ns == antes
+    assert torch.isfinite(final).all()
+    assert torch.equal(final, finald)
+    assert all(torch.equal(a, b) for a, b in zip(residuos, residuosd))
+
+
 @pytest.mark.parametrize("formato, llaves, error", [
     ("int4g32m", {}, "VLLM_Q4_PLE_INT4=0"),
     ("", {"VLLM_Q4_PLE_INT4": "1"}, "ple_formato=''"),

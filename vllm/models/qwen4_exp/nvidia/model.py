@@ -1190,7 +1190,11 @@ class Qwen4ExpForCausalLM(
             self,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(weights, mapper=mapper)
+        # [Q4 soltar carga] VLLM_Q4_SOLTAR_CARGA (DECISIONES 62); apagada, nada.
+        from vllm.idiotsavant import carga_q4
+
+        with carga_q4.soltando(self.model_config.model):
+            return loader.load_weights(weights, mapper=mapper)
 
 
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
@@ -1395,7 +1399,11 @@ class Qwen4ExpForConditionalGeneration(
             self,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(weights, mapper=mapper)
+        # [Q4 soltar carga] VLLM_Q4_SOLTAR_CARGA (DECISIONES 62); apagada, nada.
+        from vllm.idiotsavant import carga_q4
+
+        with carga_q4.soltando(self.model_config.model):
+            return loader.load_weights(weights, mapper=mapper)
 
     @classmethod
     def get_mamba_state_dtype_from_config(
