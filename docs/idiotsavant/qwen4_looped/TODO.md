@@ -189,3 +189,69 @@ Candidata con `--tap-hc attn_in_next`, `pruebas_q4.py dflash` en greedy, tok/pas
   penalty con especulación) antes de servir agentes con borrador.
 - Pendiente del dueño, a mano: su `~/.config/opencode/opencode.jsonc` (el arnés no lo
   toca).
+
+## Perfil de la candidata: reparto medido y candidatos de velocidad (08-12)
+
+Perfiles con árbol limpio (`datos/t/perfil/`): `base+…+q4-w4r368-ple4` (956a183c93) y
+`dflash+…+q4-w4r368-ple4+tap_attn_in_next` (02cc673eca; re-analizado con 956a183c93,
+que corta las capas también en SK-24bfs). Rango 0, sin contexto; µs por paso de
+`tablas.md`/`kernels.tsv`.
+
+| etapa | 1 fila (decode) | 8 filas (verificación) |
+| --- | ---: | ---: |
+| periodo / GPU ocupada | 5.912 / 5.796 | 11.282 / 10.261 |
+| hueco del host (mediana) | 161 | 1.010 |
+| tronco (40 capas) | ≈5.190 | ≈7.940 (GDN 30 × 197,8, QSA 10 × 199,8) |
+| Marlin MoE (2 por capa) | 817 | 1.780 |
+| HC SK-81 (norma, down, a16, up_aq) | 1.397 | 1.592 |
+| Marlin W4A8 densos | 788 | 844 |
+| A8: SK-42bf ×70, SK-42bfr ×40, SK-23bf ×40 | 584 | 635 |
+| sumas entre placas SK-24bf / SK-24bfs (40 + 40) | 309 + 309 | 532 + 467 |
+| all-reduce NCCL u8 de la PLE (1) | 12 | 74 (205 con 31k) |
+| router SK-43bfm | 299 | 511 |
+| GDN SK-70 / SK-71 | 187 | 717 |
+| QSA (indexador, SK-46/47, SK-61bf) | 329 | 478 (731 con 31k) |
+| GEMM bf16 (incluye los 5 taps bf16 con 8 filas) | 55 | 177 |
+| lm_head SK-56 del objetivo | 502 | 501 |
+| all-gather de logits / muestreo y rechazo | 48 / 26 | 196 / 45 |
+| borrador (todo) | — | 1.547 (1.949 con 31k) |
+| · lm_head SK-56 del borrador | — | 499 |
+| · GEMM bf16 / all-reduce / atención | — | 584 / 188 / 59 (500 con 31k) |
+| prefill, trozo de 2041 con 31k | 238.907 | 247.294 (+8.387: borrador 4.337, GEMM bf16 +2.123 y HC +1.027 de los taps) |
+
+Lectura: SK-56 lee 242,5 MiB en ~500 µs (~510 GB/s, cuenta); el MoE de 1 fila lee
+~7,2 MB por placa y capa en 20,4 µs (~350 GB/s, cuenta con moe_intermediate 512);
+la suma SK-24bfs de 1 fila mide 7,72 µs en el modelo contra 7,67 aislada
+(`kernels/sk60/placa_suma_slots_2026-12-07.log`): casi nada de espera entre placas
+con 1 fila; el all-reduce u8 de la PLE, primer colectivo del paso, absorbe el desfase
+entre placas con DFlash2 (74–205 µs). Con DFlash2 `execute_model` del host dura
+9,83 ms de 11,28: el host anda al paso de la GPU (alguna espera; sin ubicar).
+
+Candidatos, ganancia **estimada** (D = paso con DFlash2, S = paso simple):
+
+1. Quitar la espera del host en el paso con DFlash2 (ubicar la sincronización; después
+   lm_head + rechazo + armado del borrador en grafo, aceptación en la placa): D hasta
+   −0,85 ms (−7,5 %), S ≤ −0,16. Sin cambio de bits. vLLM/DFlash2 (autorizado 08-12).
+2. Fusiones A8: SK-42bfr dentro de la lectura HC del MoE, SK-42bf de las juntas dentro
+   de la lectura HC de la atención y el de out_proj a la salida de SK-70/71: ~110
+   lanzamientos de ~4 µs: S −0,4 (−7 %), D −0,4 (−3,5 %). Bit a bit posible. Camino
+   congelado: kernels nuevos con llave.
+3. Recorte de vocabulario del borrador para la cabeza int8rg (PN159 a int8, 64k): D −0,37
+   (−3,3 %). Cambia la aceptación (27B: 64k igual), no la salida.
+4. MoE propio de 1–8 filas (idea (c) de QEngine): S −0,35–0,4 (−6–7 %, de 350 a
+   ~700 GB/s), D sin cuenta firme (falta el número real de expertos distintos con 8
+   filas). Orden de suma fijo: arregla DECISIONES 39 (2). Cambia bits; congelado; el
+   más caro.
+5. SK-56 más cerca del techo (510 → ~800 GB/s): S −0,18 (−3 %), D −0,36 (dos lecturas).
+6. Lectura HC: SK-81 con la norma fundida en la suma entre placas que la precede: ~80 ×
+   ~4 µs: S −0,3 (−5 %), D −0,3.
+7. Suma entre placas en un viaje (idea (a)): 80 por paso, 618 µs con 1 fila y 999 con 8;
+   si ahorra 2–3 µs por llamada: S −0,16–0,24, D −0,2–0,3. Bit a bit (mismo orden de
+   suma). Va junto con 6.
+8. SK-71 con más bloques para T > 1 (columnas de V por separado): D −0,3 (717 → ~400).
+   Bit a bit posible; kernel de DFlash2.
+
+Fuera de la lista, anotados: all-gather de logits por pares locales (D −0,15); borrador
+en W8 (GEMM bf16 584 µs); atención del borrador que crece con el contexto pese a la
+ventana de 2048 (57 → 500 µs, sin causa); taps `attn_in_next` sin relectura bf16
+(prefill −3,1 ms por trozo, D −0,1; pide recapturar y reentrenar).
