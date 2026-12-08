@@ -131,6 +131,13 @@ la placa, una sola corrida `--volcado-capas` que compare el prefill y el decode 
 misma posición diría en qué capa aparece la primera diferencia. Si es una capa GDN y no
 una de atención, el sospechoso queda confirmado.
 
+Medido el 08-12 (DECISIONES 66, `verif_exacta_q4.py --solo-vara`): la diferencia no
+crece con la profundidad del contexto (2000 a 120000) ni con el tramo por decode (D 8 a
+2048). KL media entre 5,5e-3 y 2,6e-2 sin tendencia; top-1 77/80 con D=8 y 62/64 con
+D=2048. No hay acumulación visible a lo largo de 2048 pasos de decode: lo que difiere
+es local, del orden del redondeo de un paso. Límites: 16 filas por combinación, un solo
+texto en castellano con esfuerzo bajo; no mide la aceptación del borrador.
+
 ## `nan` en los logprobs con un prompt de 1 token (08-12, anotado, sin investigar)
 
 En la medición por largos de `verif_exacta_q4.py --solo-vara` (arranque `base
