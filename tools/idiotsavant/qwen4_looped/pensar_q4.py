@@ -335,6 +335,7 @@ def bajar_bfcl(fuentes: pathlib.Path, panel) -> dict[str, str]:
         shas[rel] = hashlib.sha256(destino.read_bytes()).hexdigest()
         if rel in previo and previo[rel] != shas[rel]:
             raise SystemExit(f"BFCL {rel}: sha256 distinto del bajado antes")
+    panel.prueba = "-"
     manifiesto.write_text(json.dumps(shas, indent=1) + "\n")
     tam = sum((dir_bfcl / r).stat().st_size for r in shas)
     panel.anotar(f"bfcl         ok  {len(shas)} archivos, {tam / 1e6:.2f} MB, commit "
@@ -345,7 +346,8 @@ def bajar_bfcl(fuentes: pathlib.Path, panel) -> dict[str, str]:
 def comprobar(panel, grupo: str, tareas: list[dict], datos) -> list[dict]:
     """Cada tarea con su respuesta buena tiene que dar ok; con una vacia, no."""
     malas = []
-    for t in tareas:
+    for i, t in enumerate(tareas):
+        panel.prueba = f"{grupo}: comprobando {i + 1}/{len(tareas)} {t['id']}"
         if t.get("ejemplo") is None:
             continue
         r, detalle, _ = corregir(t, t["ejemplo"], datos)
