@@ -406,13 +406,67 @@ def peso_grupo(grupo: str, pesos: dict[str, float]) -> float:
     return peso
 
 
+def factor(grupo: str, repetir: dict[str, float]) -> float:
+    """``--repetir``: how many times a sample of ``grupo`` goes through each epoch
+    (longest prefix wins, like ``--peso``; 1 when no prefix matches)."""
+    return peso_grupo(grupo, repetir)
+
+
+def plan_epoca(entreno: list, grupos: dict, repetir: dict[str, float],
+               epoca: int) -> list[tuple[object, float]]:
+    """The epoch order as (sample, fraction of its anchors). A factor 2.5 puts the
+    sample in twice whole and once with half of its anchors, each pass with its own
+    shuffle; factor 0 leaves it out. Fixed seed per epoch: without ``--repetir`` the
+    order is the same as before (one whole pass per sample)."""
+    orden: list[tuple[object, float]] = []
+    for r in entreno:
+        f = factor(grupos[r], repetir)
+        entera = int(f)
+        orden += [(r, 1.0)] * entera
+        if f - entera > 1e-9:
+            orden.append((r, f - entera))
+    random.Random(SEMILLA + epoca).shuffle(orden)
+    return orden
+
+
+def reparto(metas: dict, entreno: list, repetir: dict[str, float]
+            ) -> dict[str, tuple[int, float]]:
+    """Per group: training tokens with loss (the response, ``fin - prompt``) and the
+    same count with ``--repetir`` applied (anchors per epoch)."""
+    out: dict[str, tuple[int, float]] = {}
+    for r in entreno:
+        g = metas[r]["grupo"]
+        n = max(0, int(metas[r]["fin"]) - int(metas[r]["prompt"]))
+        t, c = out.get(g, (0, 0.0))
+        out[g] = (t + n, c + n * factor(g, repetir))
+    return out
+
+
+def filas_reparto(rep: dict[str, tuple[int, float]], repetir: dict[str, float]
+                  ) -> None:
+    tot = sum(t for t, _ in rep.values()) or 1
+    tot_r = sum(c for _, c in rep.values()) or 1
+    fila("reparto      training tokens with loss: " + "; ".join(
+        f"{g} {t:,} ({100 * t / tot:.1f}%)" for g, (t, _) in sorted(rep.items()))
+        + f"; total {tot:,}")
+    no_ag = sum(t for g, (t, _) in rep.items() if g != "agente")
+    no_ag_r = sum(c for g, (_, c) in rep.items() if g != "agente")
+    fila(f"reparto      non-agent (everything but 'agente'): {no_ag:,} "
+         f"({100 * no_ag / tot:.1f}%)")
+    if repetir:
+        fila(f"repetir      factors {repetir}; anchors per epoch: " + "; ".join(
+            f"{g} {c:,.0f} ({100 * c / tot_r:.1f}%)"
+            for g, (_, c) in sorted(rep.items())) + f"; total {tot_r:,.0f}; "
+            f"non-agent {100 * no_ag_r / tot_r:.1f}%")
+
+
 def principal(a) -> None:
     datos = candado_gpu.datos()
     borrador = pathlib.Path(a.borrador or datos / "q4-dflash2")
     captura = pathlib.Path(a.captura or datos / "t" / "dflash2_captura")
     modelo = pathlib.Path(a.modelo or datos / "q4-w4r368-ple4")
     cabeza_dir = pathlib.Path(a.cabeza or datos / "q4-w4r368-cabeza")
-    if not a.solo_evaluar and not a.salida:
+    if not (a.solo_evaluar or a.solo_datos) and not a.salida:
         raise SystemExit("falta --salida datos/t/q4-dflash2-v2-NOMBRE")
     if a.salida:
         d = pathlib.Path(a.datos or datos)
@@ -436,6 +490,10 @@ def principal(a) -> None:
         c[metas[r]["apartado"] == "1"] += 1
     fila("datos        " + "; ".join(f"{g} {v[0]} + {v[1]} apartadas"
                                      for g, v in sorted(cuenta.items())))
+    repetir = pesos_de(a.repetir)
+    filas_reparto(reparto(metas, entreno, repetir), repetir)
+    if a.solo_datos:
+        return
     if not aparte:
         raise SystemExit("no hay muestras apartadas: no se puede comparar")
 
@@ -483,14 +541,13 @@ def principal(a) -> None:
     fila(f"lora         rango {a.rango}, alfa {a.alfa}, "
          f"{sum(p.numel() for p in params):,} parametros en {len(loras)} lineales; "
          f"lr {a.lr}, lote {a.lote}, tv {a.tv}, gamma {a.gamma}, auf {a.auf}, "
-         f"pesos {pesos_g or '-'}")
+         f"pesos {pesos_g or '-'}, repetir {repetir or '-'}")
 
     historia = []
     t_ult, anclas_ult = time.time(), 0
     for epoca in range(inicio_ep, a.epocas):
-        orden = list(entreno)
-        random.Random(SEMILLA + epoca).shuffle(orden)
-        for ruta in orden:
+        grupos = {r: metas[r]["grupo"] for r in entreno}
+        for ruta, parte in plan_epoca(entreno, grupos, repetir, epoca):
             mu = Muestra(ruta, dev)
             if not mu.anclas.numel():
                 continue
@@ -500,6 +557,8 @@ def principal(a) -> None:
                 with torch.no_grad():
                     feat_fijo = m.proyectar(mu.taps)
             perm = mu.anclas[torch.randperm(mu.anclas.numel(), device=dev)]
+            if parte < 1.0:
+                perm = perm[: max(1, round(parte * perm.numel()))]
             for i in range(0, perm.numel(), a.lote):
                 anc = perm[i: i + a.lote]
                 b_ids, b_pos, idx, filas, valido = bloque_de(mu, anc, K, W, m.mask_id)
@@ -597,6 +656,13 @@ def parser() -> argparse.ArgumentParser:
                     help="peso exp(-(j-1)/gamma) por posicion; 0: uniforme")
     ap.add_argument("--auf", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--peso", help="peso por grupo, p. ej. agente=2,pensar=1")
+    ap.add_argument("--repetir",
+                    help="oversample a group's anchors: GROUP=N[,...] (longest "
+                    "prefix; 2.5 = two whole passes and half of the anchors once "
+                    "more per epoch, reshuffled each epoch with the fixed seed)")
+    ap.add_argument("--solo-datos", action="store_true",
+                    help="only the data rows (groups, token split, --repetir) and "
+                    "exit, without loading the draft")
     ap.add_argument("--ventana", type=int, default=2048)
     ap.add_argument("--eval-cada", type=int, default=2000)
     ap.add_argument("--punto-cada", type=int, default=2000)

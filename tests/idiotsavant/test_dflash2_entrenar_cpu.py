@@ -20,7 +20,12 @@ What it guards:
   W + s B A, TV/CE, the sampling transforms of the offline acceptance, anchors start
   at the first generated token, a tiny draft trains (loss goes down), the merged
   model reloads and evaluates like the LoRA, and the output folder can never be the
-  current draft.
+  current draft; ``--repetir`` oversamples a group's anchors with a fixed seed (no
+  change without it), the ``reparto`` rows count training tokens per group, and
+  ``--solo-datos`` stops before loading the draft.
+* the ``velocidad agente`` row of ``pruebas_q4.py dflash`` sends the held-out agent
+  prompts of the capture plan (shortest / middle / longest) as recorded, greedy and
+  600 tokens, and is skipped with its reason when there is no plan.
 * ``--borrador`` of pruebas_q4/perfil_q4/verif_exacta_q4 picks the draft to serve;
   tools that do not serve it do not offer it.
 
@@ -496,6 +501,115 @@ def test_a_tiny_draft_trains_and_the_merged_model_reloads(mundo, capsys):
     m, _, _ = R.cargar_borrador(str(salida), dtype=torch.float32, device="cpu")
     assert m.layers[0].q_proj.weight.shape == (64, 64)
 
+
+
+def test_repeat_oversamples_groups_with_a_fixed_seed():
+    import random
+
+    entreno = ["a", "b", "c", "d"]
+    grupos = {"a": "agente", "b": "codigo", "c": "pensar_lcb", "d": "prosa"}
+    # without --repetir: the order of before (one whole pass, same shuffle)
+    viejo = list(entreno)
+    random.Random(E.SEMILLA + 3).shuffle(viejo)
+    assert E.plan_epoca(entreno, grupos, {}, 3) == [(r, 1.0) for r in viejo]
+    rep = E.pesos_de("codigo=2.5,pensar=0,prosa=0.5")
+    o = E.plan_epoca(entreno, grupos, rep, 0)
+    assert o == E.plan_epoca(entreno, grupos, rep, 0)
+    assert sorted(o, key=str) == sorted(
+        [("a", 1.0), ("b", 1.0), ("b", 1.0), ("b", 0.5), ("d", 0.5)], key=str)
+    metas = {r: {"grupo": grupos[r], "prompt": "10", "fin": str(10 + n)}
+             for r, n in zip(entreno, (100, 40, 30, 20), strict=True)}
+    sp = E.reparto(metas, entreno, rep)
+    assert sp["agente"] == (100, 100.0) and sp["codigo"] == (40, 100.0)
+    assert sp["pensar_lcb"] == (30, 0.0) and sp["prosa"] == (20, 10.0)
+
+
+def test_data_rows_and_training_with_repeat(mundo, capsys):
+    d = mundo.datos
+    comun = ["--borrador", str(d / "q4-dflash2"), "--captura", str(d / "t/captura"),
+             "--modelo", str(mundo.modelo), "--cabeza", str(mundo.cabeza),
+             "--datos", str(d), "--dispositivo", "cpu", "--repetir", "codigo=1.5"]
+    E.main(comun + ["--solo-datos"])
+    filas = [x[5:] for x in capsys.readouterr().out.splitlines()
+             if x.startswith("fila ")]
+    assert any(x.startswith("reparto      training tokens with loss: agente")
+               for x in filas), filas
+    assert any(x.startswith("repetir      factors {'codigo': 1.5}") for x in filas)
+    assert not any(x.startswith("cargado") for x in filas)
+    salida = d / "t" / "q4-dflash2-v2-rep"
+    E.main(comun + ["--salida", str(salida), "--rango", "4", "--alfa", "8",
+                    "--lote", "8", "--pasos", "6", "--fila-cada", "2",
+                    "--eval-cada", "1000", "--punto-cada", "1000",
+                    "--min-libre", "0"])
+    filas = [x[5:] for x in capsys.readouterr().out.splitlines()
+             if x.startswith("fila ")]
+    assert any("repetir {'codigo': 1.5}" in x for x in filas)
+    assert any("modelo       ok" in x for x in filas), filas[-3:]
+
+
+def _plan_agente(ruta: pathlib.Path):
+    filas = []
+    for k, (largo, aparte, grupo) in enumerate(
+            [(50, True, "agente"), (10, True, "agente"), (30, False, "agente"),
+             (70, True, "agente"), (5, True, "pensar_agente"), (40, True, "agente"),
+             (20, True, "agente")]):
+        filas.append({"id": f"oc-{k}", "grupo": grupo, "tarea": "t",
+                      "prompt": list(range(largo)), "apartado": aparte})
+    ruta.write_text("".join(json.dumps(x) + "\n" for x in filas))
+
+
+class _Panel:
+    def __init__(self):
+        self.filas, self.prueba = [], ""
+
+    def anotar(self, x):
+        self.filas.append(x)
+
+    def etapa(self, *_):
+        pass
+
+
+class _ServidorAgente:
+    def __init__(self):
+        self.panel, self.pedidos, self.n = _Panel(), [], 0
+
+    def metricas(self):
+        self.n += 1
+        return {"vllm:spec_decode_num_drafts": [10.0 * self.n],
+                "vllm:spec_decode_num_accepted_tokens": [25.0 * self.n],
+                "vllm:spec_decode_num_accepted_tokens_per_pos": [8.0 * self.n,
+                                                                 6.0 * self.n]}
+
+    def generar(self, nombre, ids, max_tokens, limite, **extra):
+        self.pedidos.append((list(ids), max_tokens, extra))
+        return {"pp": 1000.0, "tg": 150.0, "generados": max_tokens,
+                "cortado": False, "prompt": len(ids), "ids": [1] * max_tokens}
+
+
+def test_served_agent_row_uses_held_out_plan_prompts(tmp_path):
+    import pruebas_q4
+
+    plan = tmp_path / "plan.jsonl"
+    _plan_agente(plan)
+    elegidos = pruebas_q4.agente_apartados(plan)
+    # held-out agent only, shortest / middle / longest, fixed
+    assert [x["id"] for x in elegidos] == ["oc-1", "oc-5", "oc-3"]
+    assert elegidos == pruebas_q4.agente_apartados(plan)
+    s, fila = _ServidorAgente(), {}
+    a = types.SimpleNamespace(plan_agente=str(plan))
+    pruebas_q4.velocidad_agente(s, a, fila, tmp_path)
+    # the recorded chat ids as they are, greedy (no sampling), 600 tokens
+    assert [p[0] for p in s.pedidos] == [x["prompt"] for x in elegidos]
+    assert all(p[1] == 600 and not p[2] for p in s.pedidos)
+    assert fila["tpp_agente"] == 3.5 and fila["acep_agente"] == "0.80,0.60"
+    assert sum(x.startswith("agente       ok ") for x in s.panel.filas) == 3
+    # without the capture the row is skipped with its reason, not MAL
+    s2, fila2 = _ServidorAgente(), {}
+    a2 = types.SimpleNamespace(plan_agente=str(tmp_path / "no.jsonl"))
+    pruebas_q4.velocidad_agente(s2, a2, fila2, tmp_path)
+    assert not s2.pedidos and not fila2
+    assert s2.panel.filas == [
+        f"agente       salteada: no hay plan de captura en {tmp_path / 'no.jsonl'}"]
 
 # ----------------------------------------------------------------- servido
 
