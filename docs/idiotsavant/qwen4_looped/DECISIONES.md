@@ -67,7 +67,9 @@ acepta un pedido especulativo de 1 a K + 1 filas; solo el despacho en
 captura de taps para reentrenar DFlash2, apagada sin `VLLM_Q4_CAPTURA_TAPS`) →
 … → 5aea0a6400 (fila 57) → 58a955d674, la unión de `claude/qwen4-prefijo` (fila 58, en su rama
 838497f5d0: caché de prefijos por la rejilla de 2048, apagada sin `VLLM_Q4_PREFIJO`;
-ramas en `scheduler.py` y `kv_cache_manager.py`).
+ramas en `scheduler.py` y `kv_cache_manager.py`) → 3b226f2109 (fila 59, en la rama
+`claude/qwen4-ple-vram`: la tabla PLE en la placa o en disco, apagadas sin
+`VLLM_Q4_PLE_VRAM` / `VLLM_Q4_PLE_DISCO`; SK-90 no cambia; se cambia al unir).
 
 Identificadores reescritos el 08-12 (por orden del dueño se quitó de la historia no
 publicada un nombre de perfil de su config, en un comentario de `pensar_q4.py`; nada más
@@ -78,8 +80,8 @@ bdcb0c278c → 59fcd768f4, 56de247816 → c30184d0d8. Los registros de corridas 
 contenido a los nuevos (`vllm/` idéntico; solo cambia esa línea).
 
 ```congelado
-commit: 58a955d674
-fila: 58
+commit: 3b226f2109
+fila: 59
 ```
 
 ## Registro
