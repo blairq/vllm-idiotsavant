@@ -194,6 +194,11 @@ LLAVES = (
           "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (diagnostico: la seleccion del "
           "indexador QSA por sort estable de torch, no persistent_topk)",
           "llave_determinismo_q4.revisar_qsa_topk", ("log", "panel")),
+    Llave("--moe-orden-estable", "VLLM_Q4_MOE_ORDEN_ESTABLE", "moe_orden_estable",
+          "servir con VLLM_Q4_MOE_ORDEN_ESTABLE=1 (determinismo: con mas de 16 filas "
+          "el orden de los tokens dentro de cada experto del MoE por id creciente, no "
+          "el de atomicAdd de moe_align_block_size)",
+          "llave_determinismo_q4.revisar_moe_orden", ("log", "panel")),
     Llave("--triton-fijo", "VLLM_TRITON_FORCE_FIRST_CONFIG", "triton_fijo",
           "servir con VLLM_TRITON_FORCE_FIRST_CONFIG=1 (diagnostico, de vLLM: cada "
           "autotune de Triton toma su primera config valida, sin medir)",

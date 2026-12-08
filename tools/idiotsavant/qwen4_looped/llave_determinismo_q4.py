@@ -47,6 +47,28 @@ def revisar_qsa_topk(log: pathlib.Path, panel) -> None:
                          f"ver {log}")
 
 
+_ORDEN = re.compile(r"Worker_TP(\d+).*?\[Q4 MoE orden\] rango (\d+): orden por "
+                    r"experto estable \(primera con (\d+) posiciones")
+
+
+def revisar_texto_orden(texto: str) -> tuple[bool, str]:
+    vistos = {int(r): int(n) for r, _, n in _ORDEN.findall(texto)}
+    ok = sorted(vistos) == list(range(TP))
+    partes = "; ".join(f"r{r}: primera con {n} posiciones"
+                       for r, n in sorted(vistos.items()))
+    return ok, (f"llave MoE orden {'ok ' if ok else 'MAL'} "
+                "VLLM_Q4_MOE_ORDEN_ESTABLE=1: "
+                + (partes or "sin la linea [Q4 MoE orden]"))
+
+
+def revisar_moe_orden(log: pathlib.Path, panel) -> None:
+    ok, fila = revisar_texto_orden(log.read_text(errors="replace"))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_MOE_ORDEN_ESTABLE=1 no llego a los dos rangos: "
+                         f"ver {log}")
+
+
 def revisar_triton_fijo(log: pathlib.Path, panel) -> None:
     ok, fila = revisar_texto_fijo(log.read_text(errors="replace"))
     panel.anotar(fila)
@@ -167,13 +189,17 @@ def fila_moe(d: dict, capa: int, p: int) -> str:
 
 
 def comparar_volcados(carpeta: pathlib.Path, t: int, panel, n: int = 3,
-                      adjunto=None) -> list[str]:
+                      adjunto=None, exigir_orden: bool = False) -> list[str]:
     """Despues de la bateria: los ultimos ``n`` volcados de prefill con ``t`` filas
     de cada rango (el pedido de prosa medido y sus dos repeticiones), cada uno contra
     el primero. Una fila por rango y comparacion con la primera etapa que difiere
     (capa, etapa, si son ids, magnitud en el ultimo token y la posicion donde nace) y
     una fila de resumen con el rango donde aparece antes. ``adjunto(sufijo, texto)``
-    guarda las primeras 40 diferencias de cada comparacion."""
+    guarda las primeras 40 diferencias de cada comparacion. Con ``exigir_orden``
+    (VLLM_Q4_MOE_ORDEN_ESTABLE) la fila ``orden`` es MAL si ``moe_orden`` cambia entre
+    pasadas en alguna capa."""
+    import numpy as np
+
     filas, primeras, detalle = [], [], []
     for r in range(TP):
         rutas = sorted(carpeta.glob(f"r{r}_*_T{t}.npz"))[-n:]
@@ -184,6 +210,20 @@ def comparar_volcados(carpeta: pathlib.Path, t: int, panel, n: int = 3,
             filas.append(fila)
             continue
         datos = [leer_volcado(ruta) for ruta in rutas]
+        capas_orden = sorted(c for c, e in datos[0] if e == "moe_orden")
+        distintas = sorted({c for d in datos[1:] for c in capas_orden
+                            if (c, "moe_orden") in d and not np.array_equal(
+                                datos[0][(c, "moe_orden")]["fila"],
+                                d[(c, "moe_orden")]["fila"])})
+        if capas_orden:
+            mal = exigir_orden and bool(distintas)
+            fila = (f"volcado      orden {'MAL' if mal else 'ok '} r{r}: moe_orden "
+                    + (f"distinto en {len(distintas)} de {len(capas_orden)} capas "
+                       f"(primera {distintas[0]})" if distintas else
+                       f"igual en las {len(capas_orden)} capas")
+                    + ("" if exigir_orden else " (sin la llave)"))
+            panel.anotar(fila)
+            filas.append(fila)
         for i, d in enumerate(datos[1:], 1):
             difs = diferencias(datos[0], d)
             primera = difs[0] if difs else None

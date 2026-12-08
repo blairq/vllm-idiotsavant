@@ -178,6 +178,7 @@ if TYPE_CHECKING:
     VLLM_Q4_SUMA_SLOTS: bool = False
     VLLM_Q4_ROUTER_M: bool = False
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
+    VLLM_Q4_MOE_ORDEN_ESTABLE: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
     VLLM_Q4_GDN_SIN_CEROS: bool = False
     VLLM_Q4_GDN_SK70: bool = False
@@ -1537,6 +1538,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sort estable de torch (empates por indice menor, salida en orden creciente) en
     # lugar de persistent_topk, que junta con atomicAdd. Apagado: persistent_topk.
     "VLLM_Q4_QSA_TOPK_ESTABLE": lambda: os.getenv("VLLM_Q4_QSA_TOPK_ESTABLE", "0")
+    == "1",
+    # Qwen4 (qwen4_exp): con mas de 16 filas, el orden de los tokens dentro de cada
+    # experto que deja moe_align_block_size (atomicAdd, cambia de una pasada a otra)
+    # se reordena por id creciente (moe_q4.orden_estable). Apagado: el de vLLM.
+    "VLLM_Q4_MOE_ORDEN_ESTABLE": lambda: os.getenv("VLLM_Q4_MOE_ORDEN_ESTABLE", "0")
     == "1",
     # Qwen4 (qwen4_exp, con VLLM_Q4_GEMM_JUNTAS=1): el GDN en decode sin los dos
     # rellenos con ceros de la salida; los mismos kernels, bit a bit

@@ -845,7 +845,8 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
 
         llave_determinismo_q4.comparar_volcados(
             a.adjuntos / f"{a.sello}_volcado", len(prosa), p,
-            adjunto=lambda suf, txt: adjunto(a, suf, txt))
+            adjunto=lambda suf, txt: adjunto(a, suf, txt),
+            exigir_orden=bool(getattr(a, "moe_orden_estable", False)))
     # Columna nueva al final de pruebas.tsv: vacia en las filas de antes, que median
     # el pp de 1,5k en frio.
     fila["calentamiento_1k5"] = "/".join(

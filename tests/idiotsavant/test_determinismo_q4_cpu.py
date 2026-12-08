@@ -273,3 +273,97 @@ class PanelFalso:
 
     def anotar(self, texto):
         self.filas.append(texto)
+
+
+# ───────────── orden por experto estable (VLLM_Q4_MOE_ORDEN_ESTABLE) ─────────────
+def _alinear(ids: np.ndarray, bloque: int, expertos: int, rng, largo_extra: int = 7):
+    """Lo que deja moe_align_block_size: por experto (creciente) un tramo de bloques
+    seguidos con sus ids planos en un orden cualquiera (``rng``) y el relleno
+    (centinela = ids.size) al final; ``eids`` el experto de cada bloque; mas alla de
+    npp, centinela y eids con basura."""
+    plano = ids.reshape(-1)
+    c = plano.size
+    orden, eids = [], []
+    for e in range(expertos):
+        mios = np.flatnonzero(plano == e)
+        if not mios.size:
+            continue
+        rng.shuffle(mios)
+        nb = -(-mios.size // bloque)
+        orden += mios.tolist() + [c] * (nb * bloque - mios.size)
+        eids += [e] * nb
+    npp = len(orden)
+    orden += [c] * largo_extra
+    eids += [int(x) for x in rng.integers(0, expertos, 3)]
+    return (np.array(orden, np.int32), np.array(eids, np.int32), npp)
+
+
+def _referencia(orden, eids, npp, bloque, c):
+    salida = orden.copy()
+    # por experto: los ids reales en orden creciente, el relleno al final del tramo
+    inicio = 0
+    while inicio < npp:
+        e = eids[inicio // bloque]
+        fin = inicio
+        while fin < npp and eids[fin // bloque] == e:
+            fin += bloque
+        reales = np.sort(salida[inicio:fin][salida[inicio:fin] != c])
+        salida[inicio:fin] = np.concatenate(
+            [reales, np.full(fin - inicio - reales.size, c, np.int32)])
+        inicio = fin
+    return salida
+
+
+@pytest.mark.parametrize("semilla", [0, 1, 2])
+def test_orden_estable_contra_numpy(semilla):
+    from vllm.idiotsavant import moe_q4
+
+    rng = np.random.default_rng(semilla)
+    T, k, expertos, bloque = 37, 3, 9, 16
+    ids = np.stack([rng.choice(expertos, k, replace=False) for _ in range(T)])
+    salidas = []
+    for _ in range(2):                    # dos ordenes de atomicAdd distintos
+        orden, eids, npp = _alinear(ids, bloque, expertos, rng)
+        ref = _referencia(orden, eids, npp, bloque, ids.size)
+        got = moe_q4.orden_estable(torch.from_numpy(orden), torch.from_numpy(eids),
+                                   torch.tensor([npp], dtype=torch.int32), bloque,
+                                   ids.size).numpy()
+        np.testing.assert_array_equal(got, ref)
+        np.testing.assert_array_equal(got[npp:], orden[npp:])
+        salidas.append(got)
+    np.testing.assert_array_equal(salidas[0], salidas[1])
+
+
+def test_llave_moe_orden_y_su_fila(monkeypatch):
+    from vllm.idiotsavant import moe_q4
+
+    sufijos = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
+    assert sufijos["moe_orden_estable"].variable == "VLLM_Q4_MOE_ORDEN_ESTABLE"
+    assert "moe_orden_estable" not in llaves_q4.CANDIDATA["llaves"]
+    import inspect
+
+    fuente = inspect.getsource(moe_q4.router_fork)
+    assert "if envs.VLLM_Q4_MOE_ORDEN_ESTABLE:" in fuente
+    log = "".join(f"(Worker_TP{r} pid=1) INFO [moe_q4.py:3] [Q4 MoE orden] rango {r}: "
+                  "orden por experto estable (primera con 18496 posiciones, bloque "
+                  "64)\n" for r in (0, 1))
+    ok, fila = ld.revisar_texto_orden(log)
+    assert ok and fila.startswith("llave MoE orden ok ")
+    assert not ld.revisar_texto_orden(log.splitlines()[0])[0]
+
+
+def test_fila_orden_exige_igual_con_la_llave(vc, tmp_path):
+    t = 4
+    for orden in ([1, 0, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]):
+        vc.abrir(torch.tensor([0, t]), t)
+        vc.registrar(0, "moe_orden", torch.tensor(orden).view(1, -1))
+        vc.registrar(1, "moe_orden", torch.tensor([0, 1, 2, 3]).view(1, -1))
+        vc.registrar(0, "moe", torch.zeros(t, 2))
+        vc.cerrar()
+    p = PanelFalso()
+    filas = ld.comparar_volcados(tmp_path, t, p, exigir_orden=True)
+    assert filas[0] == ("volcado      orden MAL r0: moe_orden distinto en 1 de 2 capas "
+                        "(primera 0)")
+    p = PanelFalso()
+    filas = ld.comparar_volcados(tmp_path, t, p, n=2, exigir_orden=True)
+    assert filas[0] == "volcado      orden ok  r0: moe_orden igual en las 2 capas"

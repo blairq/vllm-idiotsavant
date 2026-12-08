@@ -368,6 +368,34 @@ def router_sk(x: torch.Tensor, wr: torch.Tensor, lb: int):
     return ids, pesos, orden, eids, npp
 
 
+_visto_orden: list[int] = []
+
+
+def orden_estable(orden: torch.Tensor, eids: torch.Tensor, npp: torch.Tensor,
+                  bloque: int, centinela: int) -> torch.Tensor:
+    """[VLLM_Q4_MOE_ORDEN_ESTABLE] ``orden`` (sorted_token_ids de moe_align_block_size)
+    con los ids de cada experto en orden creciente y el relleno (``centinela``) al
+    final de su tramo, en el mismo lugar. Los tramos de cada experto ocupan bloques
+    seguidos con ``eids`` creciente y el relleno va al final del tramo, asi que un sort
+    estable por (experto del bloque, id) deja cada tramo donde estaba. Lo que esta
+    mas alla de ``npp`` no se mueve. Sin sincronizar (npp queda en la placa)."""
+    n = orden.numel()
+    pos = torch.arange(n, device=orden.device)
+    valido = pos < npp.to(pos.dtype).view(-1)[0]
+    bloques = (pos // bloque).clamp_max(eids.numel() - 1)
+    experto = eids.to(torch.int64)[bloques]
+    tope = (int(eids.numel()) + 1) * (centinela + 1)
+    clave = torch.where(valido, experto * (centinela + 1) + orden.to(torch.int64),
+                        tope + pos)
+    idx = torch.sort(clave, stable=True).indices
+    nuevo = orden[idx]
+    if not _visto_orden:
+        _visto_orden.append(1)
+        log.info("[Q4 MoE orden] rango %d: orden por experto estable (primera con %d "
+                 "posiciones, bloque %d)", _rango(), n, bloque)
+    return nuevo
+
+
 def router_fork(x: torch.Tensor, wr: torch.Tensor, bloque: int):
     """Las mismas salidas por cuBLAS + topk_softmax + moe_align_block_size."""
     from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
@@ -384,6 +412,8 @@ def router_fork(x: torch.Tensor, wr: torch.Tensor, bloque: int):
     orden, eids, npp = moe_align_block_size(
         ids, bloque, EXPERTOS + 1, None, ignore_invalid_experts=True
     )
+    if envs.VLLM_Q4_MOE_ORDEN_ESTABLE:
+        orden = orden_estable(orden, eids, npp, bloque, ids.numel())
     return ids, pesos, orden, eids, npp
 
 
