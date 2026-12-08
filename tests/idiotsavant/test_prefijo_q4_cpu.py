@@ -20,7 +20,6 @@
 import pathlib
 import re
 import sys
-from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +35,7 @@ import prefijo_turnos_q4 as turnos  # noqa: E402
 
 from vllm.idiotsavant import prefijo_q4  # noqa: E402
 from vllm.sampling_params import SamplingParams  # noqa: E402
+from vllm.utils.hashing import sha256  # noqa: E402
 from vllm.v1.core.kv_cache_manager import KVCacheManager  # noqa: E402
 from vllm.v1.core.kv_cache_utils import (  # noqa: E402
     get_request_block_hasher,
