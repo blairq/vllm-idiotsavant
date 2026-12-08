@@ -383,6 +383,9 @@ def autoprueba() -> None:
     f = elegir_sass(sass, "_Zk")
     assert f and f["regs"] == 60 and len(f["instrs"]) == 2, f
     assert [opcode_sass(i) for i in f["instrs"]] == ["MOV", "IMMA.16832.S8.S8.SAT"]
+    assert argumentos_itanium("128, 1, 8, -1, false, 4, 8, true").endswith(
+        "ELi128ELi1ELi8ELin1ELb0ELi4ELi8ELb1EE"
+    )
     fila("autoprueba   ok  analizadores de PTX, lazos, lineas de fuente y SASS")
 
 
@@ -483,10 +486,27 @@ def demangle(nombre: str) -> str:
     return r.stdout.strip() or nombre
 
 
+def argumentos_itanium(instancia: str) -> str:
+    """Los argumentos de plantilla ``IDS, instancia`` como van en el nombre de la
+    entrada (ABI Itanium: ``Ll<n>E`` long, ``Li<n>E`` int, ``Lb0E``/``Lb1E`` bool,
+    ``n`` delante de un negativo). cu++filt los escribe ``(long)112..., (bool)0`` y el
+    perfil ``112...l, false``: comparar texto demangleado no sirve."""
+
+    def uno(v: str) -> str:
+        v = v.strip()
+        if v in ("false", "true"):
+            return f"Lb{int(v == 'true')}E"
+        tipo = "l" if v.endswith("l") else "i"
+        n = int(v.rstrip("l"))
+        return f"L{tipo}{'n' if n < 0 else ''}{abs(n)}E"
+
+    return "I" + "".join(uno(v) for v in f"{IDS}, {instancia}".split(",")) + "E"
+
+
 def la_entrada(ptx: str, instancia: str) -> tuple[str, tuple[int, int]] | None:
-    quiero = f"Marlin<{IDS}, {instancia}>"
+    quiero = "6Marlin" + argumentos_itanium(instancia)
     for nombre, rango in entradas(ptx).items():
-        if quiero in demangle(nombre):
+        if quiero in nombre:
             return nombre, rango
     return None
 
