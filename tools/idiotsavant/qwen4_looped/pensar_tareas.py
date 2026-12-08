@@ -213,7 +213,12 @@ def corregir_llamadas(texto: str, verif: dict) -> tuple[bool, str]:
     """``modo``: ``primera`` (la primera llamada es la esperada), ``todas`` (tantas
     llamadas como esperadas, cada esperada con una distinta, en cualquier orden) o
     ``ninguna`` (no llama a nada)."""
-    dadas = llamadas(texto)
+    return corregir_dadas(llamadas(texto), verif)
+
+
+def corregir_dadas(dadas: list[dict], verif: dict) -> tuple[bool, str]:
+    """Como ``corregir_llamadas``, con las llamadas ya sacadas (``nombre``, ``args``):
+    las del texto o las que entrega el servidor por chat."""
     modo = verif["modo"]
     if modo == "ninguna":
         return not dadas, f"{len(dadas)} llamadas"

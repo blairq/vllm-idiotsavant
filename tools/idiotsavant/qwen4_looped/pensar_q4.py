@@ -52,6 +52,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 import candado_gpu  # noqa: E402
 import pensar_caja  # noqa: E402
 import pensar_cortadas  # noqa: E402
+import pensar_chat  # noqa: E402
 import pensar_forma  # noqa: E402
 import pensar_tareas as T  # noqa: E402
 from panel_q4 import Panel, al_fondo, bajar  # noqa: E402
@@ -677,10 +678,15 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
     registro = salida / f"servidor_{config}.log"
     proc = None
     try:
-        proc = levantar(a.modo, registro, s, a.carga)
+        extra = (pensar_chat.argumentos_servidor(a.parser, datos)
+                 if a.via == "chat" else ())
+        proc = levantar(a.modo, registro, s, a.carga, extra)
         import pruebas_q4
 
         llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos)
+        if a.via == "chat":
+            medir_chat(a, s, tareas, niveles, params, trabajo, panel, extra)
+            return
         por_nivel = {}
         base = {"fecha": time.strftime("%F %T"), "config": config,
                 "commit": codigo.get("commit", ""), "huella": huella}
@@ -715,6 +721,44 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
             bajar(proc)
 
 
+def medir_chat(a, s, tareas: list[dict], niveles: list[str], params: dict,
+               trabajo: pathlib.Path, panel, extra: tuple[str, ...]) -> None:
+    """``--via chat``: las tareas con herramientas por /v1/chat/completions, sin
+    stream y con stream, juzgando lo que devuelve el servidor (pensar_chat)."""
+    con = [t for t in tareas if t["herramientas"]]
+    panel.anotar(f"via chat     ok  {len(con)} tareas con herramientas "
+                 f"{T.conteo(con)}; servidor con {' '.join(extra)}")
+    malos = False
+    with (trabajo / "resultados_chat.jsonl").open("a") as f:
+        for n in niveles:
+            s.extra = {}
+            por_modo = {}
+            for stream in (False, True):
+                modo = "stream" if stream else "chat"
+                panel.etapa(f"{modo} {n}", a.seg_tarea * len(con))
+                rs = []
+                for i, t in enumerate(con):
+                    panel.prueba = f"{modo} {n}: {i + 1}/{len(con)} {t['id']}"
+                    r = pensar_chat.tarea_chat(s, t, n, params[n], a.max_tokens,
+                                               a.seg_tarea, stream,
+                                               trabajo / "adjuntos")
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                    f.flush()
+                    rs.append(r)
+                por_modo[modo] = rs
+                for fila in pensar_chat.filas(n, modo, rs):
+                    panel.anotar(fila)
+                malos = malos or any(r["rotas"] for r in rs)
+            distintas = pensar_chat.iguales(por_modo["chat"], por_modo["stream"])
+            panel.anotar(f"chat = stream {n:<6} {'ok ' if not distintas else 'MAL'} "
+                         f"llamadas distintas en {len(distintas)} de {len(con)}"
+                         + (f": {distintas[:6]}" if distintas else ""))
+    panel.anotar(f"resultados   {trabajo / 'resultados_chat.jsonl'}; respuestas en "
+                 f"{trabajo / 'adjuntos'}/chat y /stream")
+    if malos:
+        raise SystemExit("llamadas rotas para el cliente por chat")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="que", required=True)
@@ -732,6 +776,11 @@ def main() -> None:
                    help="greedy (temperatura 0), modelo (temperature/top_k/top_p del "
                    "generation_config.json del servido) o ficha (la de Qwen, distinta "
                    "con y sin pensamiento)")
+    m.add_argument("--via", choices=("completions", "chat"), default="completions",
+                   help="chat: solo las tareas con herramientas, por "
+                   "/v1/chat/completions con tools, sin stream y con stream")
+    m.add_argument("--parser", choices=pensar_chat.PARSERS, default="qwen3_coder",
+                   help="--tool-call-parser del servidor con --via chat")
     m.add_argument("--semilla", type=int, default=SEMILLA,
                    help="seed de cada pedido (repetible)")
     m.add_argument("--repetition-penalty", type=float)
@@ -760,6 +809,8 @@ def main() -> None:
         config += (f"+{a.muestreo}"
                    + (f"_rp{a.repetition_penalty}" if a.repetition_penalty else "")
                    + (f"_pp{a.presence_penalty}" if a.presence_penalty else ""))
+    if a.via == "chat":
+        config += f"+chat_{a.parser}"
     registro = salida / f"avance_{config}.log"
     if a.fondo:
         candado_gpu.antes_del_fondo()

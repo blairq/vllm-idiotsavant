@@ -409,7 +409,18 @@ def test_forma_con_el_parser_del_servidor():
              "verif": {"tipo": "llamadas", "modo": "primera", "esperadas": [
                  {"nombre": "f", "args": {"n": {"igual": 5}}}]}}
     a = PF.analizar(tarea, "", llamada(n=5, s="hola") + "<|im_end|>", tk)
-    assert a["malas"] == [] and a["eleccion"] == "ok", a
+    assert a["rotas"] == [] and a["no_estricto"] == [] and a["eleccion"] == "ok", a
+    assert a["via"] == "qwen3_coder"
+    # "True" no es JSON estricto, pero el parser del servidor lo entrega como bool:
+    # tolerada, no rota. Un requerido que falta si es rota.
+    herr = [{"type": "function", "function": {
+        "name": "g", "parameters": {"type": "object", "required": ["b"],
+                                    "properties": {"b": {"type": "boolean"}}}}}]
+    t2 = {**tarea, "herramientas": herr}
+    b = PF.analizar(t2, "", llamada("g", b="True"), tk)
+    assert b["rotas"] == [] and any("no es boolean" in m for m in b["no_estricto"]), b
+    c = PF.analizar(t2, "", llamada("g"), tk)
+    assert any("falta el requerido b" in m for m in c["rotas"]), c
 
 
 def test_eleccion_razonable_y_detalle_bfcl():
@@ -456,9 +467,136 @@ def test_forma_filas_y_herramienta(tmp_path, capsys):
     PF.main([str(corrida), "--tareas", str(tmp_path / "tareas.jsonl"),
              "--sin-servidor"])
     salida = capsys.readouterr().out
-    assert "fila forma herramientas high   MAL 3 llamadas en 2 respuestas, 1 " \
-           "respuestas mal formadas" in salida
+    assert "fila rota para el cliente high   ok  3 llamadas, 0 respuestas rotas" \
+        in salida
+    assert "fila no es JSON estricto high   AVISO 1 motivos en 1 respuestas" in salida
     assert "texto despues de la ultima llamada" in salida
-    assert f"eleccion high/agente   ok 1, {PF.RAZONABLE} 1, fallo 0 de 2" in salida
+    assert (f"eleccion high/agente   ok 1, {PF.RAZONABLE} 1, fallo 0 de 2 de "
+            "llamadas (2 del grupo: 0 de plan aparte, 0 cortadas aparte)") in salida
     assert f"llamadas identicas repetidas 1: {tareas[1]['id']} (1)" in salida
     assert (corrida / "forma.jsonl").exists()
+
+
+import pensar_chat as PCH  # noqa: E402
+
+
+def tool_call(nombre, args, id_="c1", crudo=None):
+    return {"id": id_, "type": "function", "function": {
+        "name": nombre, "arguments": crudo if crudo is not None else json.dumps(args)}}
+
+
+def test_chat_juzga_lo_que_recibe_el_cliente():
+    """Respuestas de chat armadas: lo bien entregado no tiene rotas; cada defecto
+    del lado del cliente da su motivo."""
+    bien = {"content": None, "reasoning_content": "pienso",
+            "tool_calls": [tool_call("f", {"n": 5})]}
+    j = PCH.juzgar(bien, "tool_calls", HERR)
+    assert j["rotas"] == [] and j["dadas"] == [{"nombre": "f", "args": {"n": 5}}]
+    casos = {
+        "arguments no es JSON": ({"tool_calls": [tool_call("f", None, crudo="{n:")]},
+                                 "tool_calls"),
+        "no es integer": ({"tool_calls": [tool_call("f", {"n": "5"})]}, "tool_calls"),
+        "falta el requerido n": ({"tool_calls": [tool_call("f", {})]}, "tool_calls"),
+        "no ofrecida": ({"tool_calls": [tool_call("g", {"n": 1})]}, "tool_calls"),
+        "content con <tool_call>": ({"content": "<tool_call>\n<function=f>",
+                                     "tool_calls": []}, "stop"),
+        "content con </think>": ({"content": "x</think>y"}, "stop"),
+        "en reasoning_content": ({"reasoning_content": "<tool_call>f"}, "stop"),
+        "finish_reason stop, con tool_calls": (
+            {"tool_calls": [tool_call("f", {"n": 1})]}, "stop"),
+        "sin id": ({"tool_calls": [tool_call("f", {"n": 1}, id_=None)]},
+                   "tool_calls"),
+    }
+    for motivo, (msg, fin) in casos.items():
+        rotas = PCH.juzgar(msg, fin, HERR)["rotas"]
+        assert any(motivo in m for m in rotas), (motivo, rotas)
+
+
+def eventos_de(msg_args: str):
+    """Deltas de stream de una llamada con los argumentos partidos."""
+    trozos = [msg_args[: len(msg_args) // 2], msg_args[len(msg_args) // 2:]]
+    ev = [{"choices": [{"delta": {"reasoning_content": "pien"}}]},
+          {"choices": [{"delta": {"reasoning_content": "so"}}]},
+          {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1",
+                                                  "function": {"name": "f",
+                                                               "arguments": ""}}]}}]}]
+    ev += [{"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "function": {"arguments": t}}]}}]} for t in trozos]
+    ev.append({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+    ev.append({"choices": [], "usage": {"completion_tokens": 9}})
+    return ev
+
+
+def test_chat_stream_reensambla():
+    msg, fin, uso = PCH.juntar(eventos_de(json.dumps({"n": 5, "s": "a b"})))
+    assert fin == "tool_calls" and uso == {"completion_tokens": 9}
+    assert msg["reasoning_content"] == "pienso" and msg["content"] is None
+    j = PCH.juzgar(msg, fin, HERR)
+    assert j["rotas"] == [] and j["dadas"] == [
+        {"nombre": "f", "args": {"n": 5, "s": "a b"}}]
+
+
+class Respuesta:
+    def __init__(self, lineas):
+        self.lineas = lineas
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def __iter__(self):
+        return iter(self.lineas)
+
+
+class ServidorChat:
+    """Devuelve la misma llamada sin stream y con stream."""
+
+    def __init__(self):
+        self.pedidos = []
+
+    def _post(self, ruta, cuerpo, timeout, stream=False):
+        assert ruta == "/v1/chat/completions"
+        self.pedidos.append(cuerpo)
+        if not stream:
+            return {"choices": [{"message": {
+                "role": "assistant", "content": None, "reasoning_content": "x",
+                "tool_calls": [tool_call("read_file", {"path": "src/a.py"})]},
+                "finish_reason": "tool_calls"}], "usage": {"completion_tokens": 7}}
+        ev = eventos_de(json.dumps({"path": "src/a.py"}))
+        ev[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = "read_file"
+        return Respuesta([f"data: {json.dumps(e)}\n".encode() for e in ev]
+                         + [b"data: [DONE]\n"])
+
+
+def test_chat_tarea_sin_y_con_stream(tmp_path):
+    t = {**tarea_llamada(), "herramientas": T.HERRAMIENTAS,
+         "mensajes": [{"role": "user", "content": "lee a.py"}]}
+    s = ServidorChat()
+    a = PCH.tarea_chat(s, t, "low", {"temperature": 0.0, "seed": 1}, 100, 30, False,
+                       tmp_path)
+    b = PCH.tarea_chat(s, t, "low", {"temperature": 0.0, "seed": 1}, 100, 30, True,
+                       tmp_path)
+    assert a["rotas"] == [] and b["rotas"] == [], (a, b)
+    assert a["eleccion"] == b["eleccion"] == "ok"
+    assert PCH.iguales([a], [b]) == []
+    p = s.pedidos[0]
+    assert p["chat_template_kwargs"] == {"reasoning_effort": "low",
+                                         "preserve_thinking": True}
+    assert p["tools"] == T.HERRAMIENTAS and p["seed"] == 1 and not p["stream"]
+    assert s.pedidos[1]["stream"] is True
+    assert (tmp_path / "stream" / "low" / "agente_leer.json").exists()
+    filas = PCH.filas("low", "stream", [b])
+    assert filas[0].startswith("herramientas por chat stream low    ok  1 llamadas")
+
+
+def test_chat_argumentos_del_servidor(tmp_path):
+    (tmp_path / PCH.PLANTILLA).parent.mkdir(parents=True)
+    (tmp_path / PCH.PLANTILLA).write_text("{{ x }}")
+    extra = PCH.argumentos_servidor("qwen3_xml", tmp_path)
+    assert extra[:4] == ("--enable-auto-tool-choice", "--tool-call-parser",
+                         "qwen3_xml", "--reasoning-parser")
+    assert extra[-1] == str(tmp_path / PCH.PLANTILLA)
+    with pytest.raises(SystemExit):
+        PCH.argumentos_servidor("qwen3_coder", tmp_path / "no")

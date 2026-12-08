@@ -236,6 +236,40 @@ def servidor(respuesta: str, herramientas, tk) -> list[dict]:
             for c in info.tool_calls]
 
 
+TIPOS = {
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+    "string": lambda v: isinstance(v, str),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+    "null": lambda v: v is None,
+}
+
+
+def validar(llamada: dict, herramientas) -> list[str]:
+    """Lo que un cliente recibe roto en una llamada ya entregada (argumentos
+    decodificados): funcion no ofrecida, requerido que falta, parametro inventado o
+    valor de otro tipo que el del esquema."""
+    tabla = esquemas(herramientas)
+    nombre, args = llamada["nombre"], llamada["args"]
+    if nombre not in tabla:
+        return [f"funcion {nombre} no ofrecida"]
+    if not isinstance(args, dict):
+        return [f"{nombre}: argumentos que no son un objeto JSON"]
+    props = tabla[nombre].get("properties") or {}
+    rotas = [f"{nombre}: falta el requerido {k}"
+             for k in tabla[nombre].get("required") or [] if k not in args]
+    for k, v in args.items():
+        if k not in props:
+            rotas.append(f"{nombre}: parametro {k} inventado")
+            continue
+        tipo = _schema_type(props[k])
+        if tipo in TIPOS and not TIPOS[tipo](v):
+            rotas.append(f"{nombre}: {k} = {json.dumps(v)[:40]} no es {tipo}")
+    return rotas
+
+
 def iguales_llamadas(a: list[dict], b: list[dict]) -> bool:
     return len(a) == len(b) and all(
         x["nombre"] == y["nombre"] and x["args"].keys() == y["args"].keys()
@@ -251,16 +285,19 @@ def exploratoria(llamada: dict) -> bool:
             and BASH_LECTURA.match(comando) is not None)
 
 
-def eleccion(tarea: dict, respuesta: str) -> tuple[str, str]:
+def eleccion(tarea: dict, respuesta: str, dadas: list[dict] | None = None
+             ) -> tuple[str, str]:
     """(ok | otra primera llamada razonable | fallo, detalle) de una tarea de
-    llamadas; ("", "") si la tarea no es de llamadas."""
+    llamadas; ("", "") si la tarea no es de llamadas. ``dadas``: las llamadas ya
+    sacadas (las que entrega el servidor); si no, las del texto."""
     v = tarea["verif"]
     if v["tipo"] != "llamadas":
         return "", ""
-    ok, detalle = T.corregir_llamadas(respuesta, v)
+    if dadas is None:
+        dadas = T.llamadas(respuesta)
+    ok, detalle = T.corregir_dadas(dadas, v)
     if ok:
         return "ok", detalle
-    dadas = T.llamadas(respuesta)
     if v["modo"] == "primera" and dadas:
         esperada = v["esperadas"][0]
         if any(T.cumple(d, esperada) for d in dadas[1:]):
@@ -273,49 +310,83 @@ def eleccion(tarea: dict, respuesta: str) -> tuple[str, str]:
     return "fallo", detalle
 
 
+
 def analizar(tarea: dict, pensamiento: str, respuesta: str, tk=None) -> dict:
-    """Forma, eleccion y loops de una respuesta. Con ``tk``, ademas el cruce con el
-    parser del servidor."""
-    f = forma(pensamiento, respuesta, tarea.get("herramientas"))
-    if tk is not None and tarea.get("herramientas") and ABRE in respuesta:
+    """Forma, eleccion y loops de una respuesta.
+
+    ``rotas`` (MAL): lo que le llega roto a un cliente. Con ``tk``, segun lo que
+    entrega el parser del servidor tras su conversion de tipos (``servidor``): no
+    saca una llamada que esta en el texto, o la entrega con funcion no ofrecida,
+    requerido que falta, parametro inventado o tipo distinto del esquema; ademas
+    toda ``<tool_call>`` dentro del pensamiento (no llega al cliente). Sin ``tk``,
+    las mismas reglas sobre la decodificacion del detector oficial.
+    ``no_estricto`` (AVISO): lo que el formato estricto y el detector oficial no
+    aceptan (``True``, comillas simples, bloque sin la forma exacta), aunque el
+    parser del servidor lo arregle."""
+    herramientas = tarea.get("herramientas")
+    f = forma(pensamiento, respuesta, herramientas)
+    rotas: list[str] = []
+    if ABRE in pensamiento:
+        rotas.append(f"{pensamiento.count(ABRE)} <tool_call> dentro del pensamiento")
+    dadas, via = f["llamadas"], "detector"
+    bloques = _sin_fin(respuesta).count(ABRE)
+    if tk is not None and herramientas and bloques:
+        via = "qwen3_coder"
         try:
-            srv = servidor(respuesta, tarea["herramientas"], tk)
-            if not iguales_llamadas(srv, f["llamadas"]):
-                f["malas"].append(
-                    "el parser del servidor (qwen3_coder) saca "
-                    f"{[(c['nombre'], sorted(c['args'])) for c in srv]}"[:160])
-        except Exception as e:  # el cruce no tapa la forma
-            f["malas"].append(f"parser del servidor fallo: {type(e).__name__}: "
-                              f"{str(e)[:80]}")
-    elegida, detalle = eleccion(tarea, respuesta)
-    return {"llamadas": len(f["llamadas"]), "malas": f["malas"],
-            "repetidas": f["repetidas"],
+            dadas = servidor(respuesta, herramientas, tk)
+        except Exception as e:
+            dadas = []
+            rotas.append(f"el parser del servidor falla: {type(e).__name__}: "
+                         f"{str(e)[:80]}")
+        if len(dadas) != bloques:
+            rotas.append(f"el parser del servidor entrega {len(dadas)} llamadas de "
+                         f"{bloques} <tool_call> en el texto")
+    elif bloques and not herramientas:
+        rotas.append("llamada sin herramientas ofrecidas")
+    elif bloques and len(dadas) != bloques:
+        rotas.append(f"se decodifican {len(dadas)} llamadas de {bloques} "
+                     "<tool_call> en el texto")
+    if herramientas:
+        for d in dadas:
+            rotas += validar(d, herramientas)
+    elegida, detalle = eleccion(tarea, respuesta, dadas if via != "detector"
+                                else None)
+    return {"llamadas": len(dadas), "rotas": rotas, "no_estricto": f["malas"],
+            "via": via, "repetidas": f["repetidas"],
             "loop_resp": pensar_cortadas.loop_literal(respuesta),
             "eleccion": elegida, "detalle_eleccion": detalle}
 
 
 def filas(nivel: str, resultados: list[dict]) -> list[str]:
-    """Filas del panel de un nivel: forma (una por mala), eleccion por grupo (una por
-    fallo y razonable), loops. ``resultados``: dicts con id, grupo, cortada y
+    """Filas del panel de un nivel: ``rota para el cliente`` (MAL, una fila por
+    rota), ``no es JSON estricto`` (AVISO, una por motivo), eleccion por grupo (una
+    por fallo y razonable) y loops. ``resultados``: dicts con id, grupo, cortada y
     ``forma`` (la salida de ``analizar``)."""
     out = []
     con = [r for r in resultados if r.get("forma")]
     n = sum(r["forma"]["llamadas"] for r in con)
-    malas = [(r["id"], m) for r in con for m in r["forma"]["malas"]]
-    respuestas = sum(1 for r in con if r["forma"]["llamadas"] or r["forma"]["malas"])
-    ids_malos = len({i for i, _ in malas})
-    out.append(f"forma herramientas {nivel:<6} {'ok ' if not malas else 'MAL'} {n} "
-               f"llamadas en {respuestas} respuestas, {ids_malos} respuestas mal "
-               f"formadas ({len(malas)} motivos)")
-    out += [f"  forma {nivel} {i}: {m}" for i, m in malas]
+    vias = sorted({r["forma"]["via"] for r in con if r["forma"]["llamadas"]})
+    rotas = [(r["id"], m) for r in con for m in r["forma"]["rotas"]]
+    out.append(f"rota para el cliente {nivel:<6} {'ok ' if not rotas else 'MAL'} "
+               f"{n} llamadas, {len({i for i, _ in rotas})} respuestas rotas "
+               f"({len(rotas)} motivos; segun {'+'.join(vias) or '-'})")
+    out += [f"  rota {nivel} {i}: {m}" for i, m in rotas]
+    flojas = [(r["id"], m) for r in con for m in r["forma"]["no_estricto"]]
+    out.append(f"no es JSON estricto {nivel:<6} {'AVISO' if flojas else 'ok '} "
+               f"{len(flojas)} motivos en {len({i for i, _ in flojas})} respuestas "
+               "(el detector oficial no lo acepta; no cuenta como MAL)")
+    out += [f"  no estricto {nivel} {i}: {m}" for i, m in flojas]
     for g in sorted({r["grupo"] for r in con if r["forma"]["eleccion"]}):
-        de = [r for r in con if r["grupo"] == g and r["forma"]["eleccion"]]
+        grupo = [r for r in con if r["grupo"] == g]
+        de = [r for r in grupo if r["forma"]["eleccion"]]
         sin_cortar = [r for r in de if not r["cortada"]]
         cuenta = {c: sum(r["forma"]["eleccion"] == c for r in sin_cortar)
                   for c in ("ok", RAZONABLE, "fallo")}
         out.append(f"eleccion {nivel}/{g:<8} ok {cuenta['ok']}, {RAZONABLE} "
                    f"{cuenta[RAZONABLE]}, fallo {cuenta['fallo']} de "
-                   f"{len(sin_cortar)} (cortadas aparte {len(de) - len(sin_cortar)})")
+                   f"{len(sin_cortar)} de llamadas ({len(grupo)} del grupo: "
+                   f"{len(grupo) - len(de)} de plan aparte, "
+                   f"{len(de) - len(sin_cortar)} cortadas aparte)")
         out += [f"  eleccion {nivel} {r['id']} {r['forma']['eleccion']}: "
                 f"{r['forma']['detalle_eleccion']}"
                 for r in sin_cortar if r["forma"]["eleccion"] != "ok"]
@@ -326,6 +397,7 @@ def filas(nivel: str, resultados: list[dict]) -> list[str]:
                f"{': ' + ', '.join(lazo) if lazo else ''}; con llamadas identicas "
                f"repetidas {len(rep)}{': ' + ', '.join(rep) if rep else ''}")
     return out
+
 
 
 def main(argv: list[str]) -> None:
