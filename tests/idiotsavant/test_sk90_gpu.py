@@ -123,7 +123,7 @@ def _en_disco(directorio, filas, inicio):
     from vllm.idiotsavant import ple_lugar_q4
 
     modelo = directorio / "modelo"
-    modelo.mkdir(exist_ok=True)
+    modelo.mkdir(parents=True, exist_ok=True)
     (modelo / "config.json").write_text("{}")
     datos = torch.from_numpy(emu.fila_sintetica(np.arange(inicio, inicio + filas)))
     t = ple_lugar_q4.TablaEnDisco(modelo, inicio, inicio + filas, emu.BYTES_FILA,
