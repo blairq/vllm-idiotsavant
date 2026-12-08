@@ -336,10 +336,43 @@ residuo en toda T (`GatedResidual.lectura_bf16`: SK-40bbf + cuBLAS + SK-41bfm, s
 las 5 capas de toma). Fila `toma attn`: por rango, la línea `[PN179] attn_in_next:` del
 registro (HC int8 en N de 40 lecturas; con `--hc-int8` tiene que ser 40 de 40 y la toma
 releída, sin la llave 0 y la servida; si no, `MAL` y corta). Comandos (escritos, sin
-correr; con `--candidata`: `q4-w4r368`, A8, HC int8, KV int8, lm_head bf16):
+correr; con `--candidata`: la del 07-12, `q4-w4r368-ple4`, tanda B, lm_head int8rg):
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo
     .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py dflash --candidata --tap-hc entrada --exigir-limpio --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/verif_exacta_q4.py dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo
+
+**DFlash2 en inglés** (DECISIONES fila 42, el dueño: "las pruebas de dflash2 hacelas
+todas en ingles"). Con `dflash`, `pruebas_q4.py` y `verif_exacta_q4.py` usan los textos
+de `textos_en_q4.py` (el mismo documento de diseño, el de calentamiento, los pedidos de
+prosa y código, la coherencia y `COPIAS_LARGO` = 9 para el de ~10k) y suman la fila de
+velocidad `funcion`: un pedido corto estilo HumanEval/MBPP sin el documento
+(`merge_intervals`; columnas `pp_funcion`, `tg_funcion`, `tpp_funcion` en
+`pruebas.tsv`): su `tpp` es la aceptación en código. Fila `textos` con el idioma y el
+`reasoning_effort`. `--es` (solo dflash) corre la batería en castellano, como fila
+aparte y opcional. `--esfuerzo low|high`: por defecto `high` con dflash (en
+`pruebas_q4.py` y `verif_exacta_q4.py`, también con `--es`; DECISIONES fila 42: el dueño
+codifica con thinking medio y el Qwen4 no tiene medio, así que alto) y `low` en base y
+`mtpN` (los hashes de la candidata); la coherencia va siempre con `low`. La fila
+`textos` dice siempre el nivel. El 2,41 de tokens por paso de ESTADO se midió con
+`low`: no se compara con las corridas `high`. La batería va en greedy (para que
+repita); `--muestreo ficha` (solo dflash, opcional) suma después la sección `ficha`:
+los mismos pedidos de velocidad otra vez con el muestreo de la ficha oficial del Qwen4
+con pensamiento (T=1.0, top_p 0,95, top_k 20, los de `pensar_q4.FICHA["pensando"]`) y
+semilla fija 20261207: filas `muestreo` y `ficha` (tokens por paso, tg y hash por
+pedido), columnas `muestreo`, `tpp_ficha_*`, `tg_ficha_*`, `hash_ficha_*`, y registro
+con `+ficha`. Es la aceptación del uso real (en greedy hubo loops literales en el
+pensamiento). Prueba CPU: `test_muestreo_ficha_va_en_el_pedido_y_en_la_fila`. Columnas `idioma` y `esfuerzo` en
+`pruebas.tsv`. Los hashes y números de dflash
+anteriores (castellano) no se comparan con estos. Base y `mtpN` siguen en castellano
+(los hashes de la candidata). Prueba CPU: `test_pruebas_q4.py` (`test_idioma_de_la_bateria`,
+`test_usar_textos_y_volver`, `test_textos_en_largos` con el tokenizer real,
+`test_esfuerzo_en_la_plantilla`, `test_esfuerzo_por_defecto_high_con_dflash`) y la combinada de la candidata con la toma:
+`test_todas_las_llaves_q4_cpu.py::test_candidata_con_el_tap_attn_in_next` (tanda B, 1
+y 8 filas). Fila 16 del TODO, en este orden y de a una corrida:
+
+    .venv/bin/python tools/idiotsavant/qwen4_looped/lanzar_q4.py pruebas test_pruebas_q4.py test_todas_las_llaves_q4_cpu.py test_q4_taps.py --tanda decisiones --cpu --exigir-limpio --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo
     .venv/bin/python tools/idiotsavant/qwen4_looped/verif_exacta_q4.py dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo
 
 La segunda es el control (la misma toma leída por la HC int8 en la verificación): la

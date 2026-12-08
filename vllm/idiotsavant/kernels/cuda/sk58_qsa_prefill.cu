@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// FORMA-Q4: tp=2 filas=* entrada=int8 estado=int8
 //
 // SK-58 - sk46_qsa_partes para el prefill (P = 1, un lanzamiento) con la latencia
 // escondida. Archivo nuevo: sk45, sk46 y sk47 quedan como estaban; no lo usa el 27B.

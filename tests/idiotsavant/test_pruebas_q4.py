@@ -1029,6 +1029,62 @@ def test_generar_lee_los_logprobs_del_stream():
     assert r["top"] == []
 
 
+def test_muestreo_ficha_va_en_el_pedido_y_en_la_fila():
+    """--muestreo ficha (DECISIONES fila 42): los pedidos de velocidad otra vez con
+    T=1.0, top_p 0.95, top_k 20 y la semilla fija en el cuerpo del pedido; sin
+    muestreo, el cuerpo sigue en greedy. Tokens por paso, tg y hash por pedido en la
+    fila, y una fila ok por pedido en el panel."""
+    import io
+
+    s = pq.Servidor("http://x", PanelFalso())
+    cuerpos = []
+
+    def post(ruta, cuerpo, timeout, stream=False):
+        cuerpos.append(dict(cuerpo))
+        trozos = [{"choices": [{"text": "a", "token_ids": [7]}]},
+                  {"choices": [{"text": "b", "token_ids": [9]}]}]
+        lineas = [f"data: {json.dumps(t)}\n".encode() for t in trozos]
+        return io.BytesIO(b"".join(lineas + [b"data: [DONE]\n"]))
+
+    s._post = post
+    s.generar("x", [1], 2, 1e18)
+    assert cuerpos[-1]["temperature"] == 0 and "seed" not in cuerpos[-1]
+    s.generar("x", [1], 2, 1e18, muestreo={**pq.FICHA, "seed": pq.SEMILLA_FICHA})
+    c = cuerpos[-1]
+    assert (c["temperature"], c["top_p"], c["top_k"]) == (1.0, 0.95, 20)
+    assert c["seed"] == pq.SEMILLA_FICHA and c["stream"]
+
+    class ConMetricas(ServidorDeBateria):
+        def __init__(self):
+            super().__init__()
+            self.n, self.muestreos = 0, []
+
+        def metricas(self):
+            self.n += 1
+            return {D: [10.0 * self.n], A: [20.0 * self.n], P: [9.0 * self.n]}
+
+        def generar(self, nombre, ids, max_tokens, limite, logprobs=None,
+                    muestreo=None):
+            self.muestreos.append(muestreo)
+            return super().generar(nombre, ids, max_tokens, limite, logprobs)
+
+    falso, fila = ConMetricas(), {}
+    try:
+        pq.usar_textos("en")
+        pq.muestreo_ficha(falso, TokenizerFalso(),
+                          SimpleNamespace(segundos=60, max_tokens=8), fila)
+        tipos = [*pq.PEDIDOS, *pq.SUELTOS]
+    finally:
+        pq.usar_textos("es")
+    assert [p[0] for p in falso.pedidos] == [f"ficha {t}" for t in tipos]
+    assert all(m == {**pq.FICHA, "seed": pq.SEMILLA_FICHA} for m in falso.muestreos)
+    for t in tipos:
+        assert fila[f"tpp_ficha_{t}"] == 3.0 and fila[f"hash_ficha_{t}"]
+    assert "seed=20261207" in fila["muestreo"]
+    filas = [f for f in falso.panel.filas if f.startswith("ficha")]
+    assert len(filas) == len(tipos) and all(f[13:16] == "ok " for f in filas)
+
+
 # ───────────── registro_servidor: prefijos de rango cruzados ─────────────
 def test_registro_servidor_atribuye_los_prefijos_cruzados():
     """Renglones reales de C2 (07-12): el texto va con el primer prefijo y el renglon
@@ -1058,3 +1114,107 @@ def test_todos_los_lectores_de_filas_leen_con_registro_servidor():
     assert lectores
     for p in lectores:
         assert "log.read_text(" not in p.read_text(), p.name
+
+
+# ───────────── DFlash2 en ingles (DECISIONES fila 42) ─────────────
+def test_idioma_de_la_bateria():
+    """dflash va en ingles salvo --es; base y mtpN, en castellano (los hashes de la
+    candidata)."""
+    assert pq.idioma(SimpleNamespace(modo="dflash", es=False)) == "en"
+    assert pq.idioma(SimpleNamespace(modo="dflash", es=True)) == "es"
+    assert pq.idioma(SimpleNamespace(modo="base")) == "es"
+
+
+def test_usar_textos_y_volver():
+    import textos_en_q4 as en
+
+    antes = (pq.DOCUMENTO, pq.PEDIDOS, pq.COHERENCIA, pq.COPIAS_LARGO)
+    try:
+        pq.usar_textos("en")
+        assert pq.DOCUMENTO is en.DOCUMENTO and pq.SUELTOS is en.SUELTOS
+        assert "Paris" in pq.COHERENCIA[0][1] and pq.COPIAS_LARGO == en.COPIAS_LARGO
+        import re
+
+        texto = pq.DOCUMENTO + "".join(pq.PEDIDOS.values())
+        assert not re.search(r"[áéíóúñ¿¡]", texto)
+    finally:
+        pq.usar_textos("es")
+    despues = (pq.DOCUMENTO, pq.PEDIDOS, pq.COHERENCIA, pq.COPIAS_LARGO)
+    assert despues == antes
+    assert pq.SUELTOS == {}
+
+
+def test_textos_en_largos():
+    """Con el tokenizer de verdad, en ingles: el de ~10k pasa MINIMO_LARGO, el
+    calentamiento alcanza para cada pedido (tambien la funcion sin documento) con
+    pocos n-gramas en comun, y los largos nuevos no son de la bateria."""
+    from transformers import AutoTokenizer
+
+    tk = AutoTokenizer.from_pretrained(TOKENIZER, trust_remote_code=True)
+
+    def comunes(a, b, n):
+        g = lambda x: {tuple(x[i:i + n]) for i in range(len(x) - n + 1)}  # noqa: E731
+        return len(g(a) & g(b)) / len(g(b))
+
+    try:
+        pq.usar_textos("en")
+        medidos = [pq.prompt_ids(tk, pq.DOCUMENTO + "\n---\n\n" + p)
+                   for p in pq.PEDIDOS.values()]
+        sueltos = [pq.prompt_ids(tk, p) for p in pq.SUELTOS.values()]
+        largo = pq.prompt_largo(tk, "medida")
+        cal_largo = pq.prompt_calentar(tk, largo, largo=True)
+        assert min(len(largo), len(cal_largo)) >= pq.MINIMO_LARGO, len(largo)
+        for m in (*medidos, *sueltos):
+            cal = pq.prompt_calentar(tk, m)
+            assert len(cal) == len(m)
+            if m in medidos:
+                assert comunes(cal, m, 2) < 1 / 3 and comunes(cal, m, 3) < 1 / 4
+        fuente = pq.prompt_ids(tk, f"{pq.DOCUMENTO_CALENTAR}\n\n{pq.DOCUMENTO}\n---\n\n"
+                                   f"{pq.PEDIDO_CALENTAR}")
+        assert len(fuente) >= max(pq.LARGOS_NUEVOS)
+        vistos = {len(m) for m in (*medidos, *sueltos)} | {
+            len(medidos[0]) + 300, 2048, len(largo) % 2048}
+        assert not vistos & set(pq.LARGOS_NUEVOS), vistos
+        print(f"fila textos en: prosa {len(medidos[0])}, codigo {len(medidos[1])}, "
+              f"funcion {len(sueltos[0])}, largo {len(largo)} tokens")
+    finally:
+        pq.usar_textos("es")
+
+
+def test_esfuerzo_en_la_plantilla():
+    """--esfuerzo llega a la plantilla (high y low dan otros ids) y la coherencia va
+    con low aunque se pida high."""
+    from transformers import AutoTokenizer
+
+    tk = AutoTokenizer.from_pretrained(TOKENIZER, trust_remote_code=True)
+    bajo = pq.prompt_ids(tk, "hi", "low")
+    alto = pq.prompt_ids(tk, "hi", "high")
+    assert bajo != alto
+    viejo = pq.ESFUERZO
+    try:
+        pq.ESFUERZO = "high"
+        assert pq.prompt_ids(tk, "hi") == alto
+    finally:
+        pq.ESFUERZO = viejo
+    assert "prompt_ids(tk, pregunta, \"low\")" in __import__("inspect").getsource(
+        pq.bateria)
+
+
+def test_esfuerzo_por_defecto_high_con_dflash():
+    """DECISIONES fila 42: dflash va con high si no se pide otro (tambien con --es);
+    base y mtpN siguen en low (los hashes de la candidata); --esfuerzo manda. Las dos
+    herramientas lo toman de ``esfuerzo(a)`` y lo anotan en la fila ``textos``."""
+    import inspect
+    from types import SimpleNamespace as N
+
+    import verif_exacta_q4
+
+    assert pq.esfuerzo(N(modo="dflash", esfuerzo=None)) == "high"
+    assert pq.esfuerzo(N(modo="dflash", esfuerzo=None, es=True)) == "high"
+    assert pq.esfuerzo(N(modo="dflash", esfuerzo="low")) == "low"
+    assert pq.esfuerzo(N(modo="base", esfuerzo=None)) == "low"
+    assert pq.esfuerzo(N(modo="mtp3", esfuerzo="high")) == "high"
+    for fuente in (inspect.getsource(pq.main), inspect.getsource(verif_exacta_q4.main)):
+        assert "esfuerzo(a)" in fuente
+        assert '"--esfuerzo", choices=("low", "high"),\n' in fuente
+        assert "reasoning_effort " in fuente

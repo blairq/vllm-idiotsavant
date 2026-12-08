@@ -363,22 +363,65 @@ COHERENCIA = [
 ]
 
 
-def prompt_ids(tk, pedido: str) -> list[int]:
+# Pedidos sin el documento (solo en ingles: la funcion estilo HumanEval).
+SUELTOS: dict[str, str] = {}
+# reasoning_effort de la plantilla en los pedidos de velocidad (--esfuerzo; la
+# coherencia va siempre con "low"). Sin el, la plantilla del Qwen4 usa "high".
+ESFUERZO = "low"
+_ES = types.SimpleNamespace(
+    DOCUMENTO=DOCUMENTO, DOCUMENTO_CALENTAR=DOCUMENTO_CALENTAR,
+    PEDIDO_CALENTAR=PEDIDO_CALENTAR, PEDIDOS=PEDIDOS, SUELTOS={},
+    COHERENCIA=COHERENCIA, COPIAS_LARGO=COPIAS_LARGO)
+
+
+def idioma(a) -> str:
+    """"en" con dflash (DECISIONES fila 42: "las pruebas de dflash2 hacelas todas en
+    ingles"), salvo ``--es``; "es" en los otros modos (los hashes de la candidata)."""
+    return "en" if a.modo == "dflash" and not getattr(a, "es", False) else "es"
+
+
+def esfuerzo(a) -> str:
+    """El ``reasoning_effort`` de la corrida: ``--esfuerzo`` si vino; si no, "high"
+    con dflash (DECISIONES fila 42: el dueño codifica con thinking alto) y "low" en
+    los otros modos (los hashes de la candidata)."""
+    if getattr(a, "esfuerzo", None):
+        return a.esfuerzo
+    return "high" if a.modo == "dflash" else "low"
+
+
+def usar_textos(lengua: str) -> None:
+    """Pone los textos de la bateria en ``lengua`` ("es" los de aca, "en" los de
+    textos_en_q4.py): documento, calentamiento, pedidos, coherencia y copias del
+    largo."""
+    global DOCUMENTO, DOCUMENTO_CALENTAR, PEDIDO_CALENTAR, PEDIDOS, SUELTOS
+    global COHERENCIA, COPIAS_LARGO
+    if lengua == "es":
+        f = _ES
+    else:
+        import textos_en_q4 as f
+    DOCUMENTO, DOCUMENTO_CALENTAR = f.DOCUMENTO, f.DOCUMENTO_CALENTAR
+    PEDIDO_CALENTAR, PEDIDOS, SUELTOS = f.PEDIDO_CALENTAR, f.PEDIDOS, f.SUELTOS
+    COHERENCIA, COPIAS_LARGO = f.COHERENCIA, f.COPIAS_LARGO
+
+
+def prompt_ids(tk, pedido: str, esfuerzo: str | None = None) -> list[int]:
     ids = tk.apply_chat_template(
         [{"role": "user", "content": pedido}],
         add_generation_prompt=True,
         tokenize=True,
-        reasoning_effort="low",
+        reasoning_effort=esfuerzo or ESFUERZO,
     )
     if hasattr(ids, "keys"):
         ids = ids["input_ids"]
     return list(ids[0] if ids and isinstance(ids[0], list) else ids)
 
 
-def prompt_largo(tk, etiqueta: str, documento: str = DOCUMENTO,
-                 pedido: str = PEDIDOS["prosa"]) -> list[int]:
+def prompt_largo(tk, etiqueta: str, documento: str | None = None,
+                 pedido: str | None = None) -> list[int]:
     """El documento COPIAS_LARGO veces y el pedido de prosa, como el largo de
     perfil_q4.py, con ``etiqueta`` al principio."""
+    documento = DOCUMENTO if documento is None else documento
+    pedido = PEDIDOS["prosa"] if pedido is None else pedido
     texto = "\n\n".join([documento] * COPIAS_LARGO)
     return prompt_ids(tk, f"({etiqueta})\n\n{texto}\n---\n\n{pedido}")
 
@@ -432,11 +475,13 @@ def huella(ids: list[int], n: int = 300) -> str:
     return hashlib.sha1(",".join(map(str, ids[:n])).encode()).hexdigest()[:10]
 
 
-def medido(s, nombre: str, ids: list[int], max_tokens: int, limite: float) -> dict:
+def medido(s, nombre: str, ids: list[int], max_tokens: int, limite: float,
+           muestreo: dict | None = None) -> dict:
     """``generar`` con su propia lectura de /metrics antes y despues: agrega ``tpp``
     (tokens por paso de este pedido, 1 sin especular), ``acep`` y ``ms_paso``."""
     antes = s.metricas()
-    r = s.generar(nombre, ids, max_tokens, limite)
+    extra = {"muestreo": muestreo} if muestreo else {}
+    r = s.generar(nombre, ids, max_tokens, limite, **extra)
     e = especulacion(antes, s.metricas())
     r["tpp"], r["acep"] = e if e else (1.0, [])
     r["ms_paso"] = ms_paso(r["tpp"], r["tg"])
@@ -656,9 +701,10 @@ class Servidor:
         return out
 
     def generar(self, nombre: str, ids: list[int], max_tokens: int, limite: float,
-                logprobs: int | None = None):
+                logprobs: int | None = None, muestreo: dict | None = None):
         """Greedy por stream; corta al llegar a ``limite`` (reloj perf_counter). Con
-        ``logprobs``, el top de cada token generado en ``r["top"]`` ({id: logprob})."""
+        ``logprobs``, el top de cada token generado en ``r["top"]`` ({id: logprob}).
+        ``muestreo`` (temperature, top_p, top_k, seed) reemplaza al greedy."""
         cuerpo = {
             "model": "q4",
             "prompt": ids,
@@ -673,6 +719,7 @@ class Servidor:
         if logprobs:
             cuerpo["logprobs"] = logprobs
             cuerpo["return_tokens_as_token_ids"] = True
+        cuerpo.update(muestreo or {})
         top: list[dict[int, float]] = []
         self.panel.prueba = f"{nombre}: prefill de {len(ids)} tokens"
         t0 = time.perf_counter()
@@ -783,7 +830,8 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
     antes = s.metricas()
     bien = 0
     for k, (pregunta, patron) in enumerate(COHERENCIA, 1):
-        r = s.generar(f"coherencia {k}/3", prompt_ids(tk, pregunta), 400, limite)
+        r = s.generar(f"coherencia {k}/3", prompt_ids(tk, pregunta, "low"), 400,
+                      limite)
         resp = r["texto"].split("</think>")[-1]
         ok = compila(resp) if patron is None else bool(re.search(patron, resp))
         bien += bool(ok)
@@ -801,8 +849,10 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
 
     calentados: dict[str, float] = {}
     pp_cal: dict[str, float] = {}
-    for tipo, pedido in PEDIDOS.items():
-        ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + pedido)
+    pedidos = {t: DOCUMENTO + "\n---\n\n" + x for t, x in PEDIDOS.items()}
+    pedidos.update(SUELTOS)
+    for tipo, pedido in pedidos.items():
+        ids = prompt_ids(tk, pedido)
         # Calentamiento sin medir: otro documento del mismo tipo recortado al largo
         # exacto del medido (prompt_calentar). Sin el, el pp de 1,5k medido en frio
         # salia ~3.000 o ~5.500 segun la corrida; con el mismo prompt podia esconder un
@@ -852,11 +902,11 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
     # Columna nueva al final de pruebas.tsv: vacia en las filas de antes, que median
     # el pp de 1,5k en frio.
     fila["calentamiento_1k5"] = "/".join(
-        f"{calentados[t]:.2f}" if t in calentados else "-" for t in PEDIDOS)
+        f"{calentados[t]:.2f}" if t in calentados else "-" for t in pedidos)
     # pp del calentamiento (primer pedido de ese largo, contenido nuevo): prosa/codigo
     # aca, velocidad_larga suma el de 10k.
     fila["pp_calentamiento"] = "/".join(
-        f"{pp_cal[t]:.0f}" if t in pp_cal else "-" for t in PEDIDOS)
+        f"{pp_cal[t]:.0f}" if t in pp_cal else "-" for t in pedidos)
 
     despues = s.metricas()
     if despues.get("vllm:spec_decode_num_drafts"):
@@ -901,6 +951,44 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
              f"pp {r['pp']:6.0f} tok/s  gen {r['generados']} "
              f"de {TOKENS_LARGO}{' (cortado)' if r['cortado'] else ''}  "
              f"tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}")
+    p.prueba = "terminada"
+
+
+# Muestreo de la ficha oficial del Qwen4 con pensamiento (DECISIONES fila 42): la
+# aceptacion del uso real. La bateria sigue en greedy para que repita; esta fila es
+# aparte (--muestreo ficha), con semilla fija. Los mismos valores y semilla que
+# pensar_q4.FICHA["pensando"] y pensar_q4.SEMILLA.
+FICHA = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+         "presence_penalty": 0.0, "repetition_penalty": 1.0}
+SEMILLA_FICHA = 20261207
+
+
+def muestreo_ficha(s: Servidor, tk, a, fila: dict) -> None:
+    """Los pedidos de velocidad (documento + prosa y codigo, y los sueltos) otra vez,
+    con el muestreo de la ficha: tokens por paso, tg y hash de cada uno."""
+    p = s.panel
+    p.etapa("muestreo ficha", a.segundos)
+    limite = time.perf_counter() + a.segundos
+    muestreo = {**FICHA, "seed": SEMILLA_FICHA}
+    pedidos = {t: DOCUMENTO + "\n---\n\n" + x for t, x in PEDIDOS.items()}
+    pedidos.update(SUELTOS)
+    fila["muestreo"] = (f"ficha T={FICHA['temperature']} top_p={FICHA['top_p']} "
+                        f"top_k={FICHA['top_k']} seed={SEMILLA_FICHA}")
+    p.anotar(f"muestreo     {fila['muestreo']} (la bateria de arriba: greedy)")
+    for tipo, pedido in pedidos.items():
+        ids = prompt_ids(tk, pedido)
+        r = medido(s, f"ficha {tipo}", ids, a.max_tokens, limite, muestreo)
+        if r["pp"] is None:
+            p.anotar(f"ficha        {tipo}: MAL sin tiempo")
+            continue
+        fila[f"tpp_ficha_{tipo}"] = round(r["tpp"], 2)
+        fila[f"tg_ficha_{tipo}"] = round(r["tg"], 1) if r["tg"] else ""
+        fila[f"hash_ficha_{tipo}"] = huella(r["ids"])
+        ok = bool(r["acep"]) and r["generados"] > 1
+        p.anotar(f"ficha        {'ok ' if ok else 'MAL'} {tipo:6s} prompt {r['prompt']}"
+                 f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}"
+                 f"  tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  "
+                 f"hash {fila[f'hash_ficha_{tipo}']}")
     p.prueba = "terminada"
 
 
@@ -1858,8 +1946,25 @@ def main() -> None:
                     "probado: Qwen4 solo se sirvio de a un pedido)")
     ap.add_argument("--segundos-decode", type=float, default=1800,
                     help="tope de cada pasada de decode (s)")
+    ap.add_argument("--es", action="store_true",
+                    help="dflash con la bateria en castellano (fila aparte, opcional): "
+                    "sin esto dflash va en ingles (DECISIONES fila 42)")
+    ap.add_argument("--esfuerzo", choices=("low", "high"),
+                    help="reasoning_effort de los pedidos de velocidad (por defecto "
+                    "high con dflash, low en los otros; la coherencia va con low)")
+    ap.add_argument("--muestreo", choices=("greedy", "ficha"), default="greedy",
+                    help="ficha: despues de la bateria greedy, los pedidos de "
+                    "velocidad otra vez con el muestreo de la ficha del Qwen4 "
+                    "(T=1.0, top_p 0.95, top_k 20, semilla fija); solo dflash")
     llaves_q4.agregar(ap)
     a = ap.parse_args()
+    if a.es and a.modo != "dflash":
+        ap.error("--es va con dflash (los otros modos ya van en castellano)")
+    if a.muestreo == "ficha" and (a.modo != "dflash" or a.kl):
+        ap.error("--muestreo ficha va con dflash y sin --kl")
+    global ESFUERZO
+    ESFUERZO = esfuerzo(a)
+    usar_textos(idioma(a))
     llaves_q4.aplicar_candidata(a)
     if a.kl and a.modo != "base":
         ap.error("--kl solo con base: prompt_logprobs sin especulacion")
@@ -1871,7 +1976,8 @@ def main() -> None:
     # Los registros llevan la configuracion entera (modo, llaves y tap): dos corridas
     # de la tanda con el mismo modo no se pisan.
     config = llaves_q4.configuracion(a)
-    nombre = config + ("+kl" if a.kl else "") + ("+decode" if a.kl_decode else "")
+    nombre = (config + ("+kl" if a.kl else "") + ("+decode" if a.kl_decode else "")
+              + ("+ficha" if a.muestreo == "ficha" else ""))
     referencia = None
     if a.igual_que:
         if a.kl:
@@ -1911,7 +2017,10 @@ def main() -> None:
     s = Servidor(a.url, panel)
     proc = None
     fila = {"fecha": time.strftime("%F %T"), "modo": config,
-            "commit": codigo["commit"], "sucio": codigo["sucio"]}
+            "commit": codigo["commit"], "sucio": codigo["sucio"],
+            "idioma": idioma(a), "esfuerzo": ESFUERZO}
+    panel.anotar(f"textos       {fila['idioma']}, reasoning_effort {ESFUERZO} en la "
+                 "velocidad (coherencia: low)")
     llaves_q4.prender(a, a.ya_arriba, datos)
     if getattr(a, "volcado_capas", False):
         # la carpeta va con el sello de la corrida (la llave pone "1")
@@ -1960,6 +2069,8 @@ def main() -> None:
             bateria(s, tk, a, fila)
             velocidad_larga(s, a, fila, *largos)
             largos_nuevos(s, a, fila, tk)
+            if a.muestreo == "ficha":
+                muestreo_ficha(s, tk, a, fila)
             if referencia is not None:
                 comparar_respuestas(referencia, fila, panel)
             if not a.ya_arriba:
@@ -1993,7 +2104,11 @@ def main() -> None:
                 "hash_codigo", "kv_tokens", "bloque_atencion", "commit", "sucio",
                 "calentamiento_1k5", "pp_calentamiento",
                 "pp_largos_nuevos", "hash_prosa_repite", "huella_autotune",
-                "repite_lp"]
+                "repite_lp", "idioma", "esfuerzo", "pp_funcion", "tg_funcion",
+                "tpp_funcion", "ms_paso_funcion", "hash_funcion", "muestreo",
+                "tpp_ficha_prosa", "tg_ficha_prosa", "hash_ficha_prosa",
+                "tpp_ficha_codigo", "tg_ficha_codigo", "hash_ficha_codigo",
+                "tpp_ficha_funcion", "tg_ficha_funcion", "hash_ficha_funcion"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 
