@@ -69,10 +69,23 @@
 // Medido con ptx_kernel_q4.py (08-12; ptxas sm_86: gate_up 128 registros, down 126, sin derrame ni
 // shared). El SASS junta de a dos los fp32 -> bf16 (F2FP.BF16.PACK_AB) y los productos bf16 (HFMA2).
 //
+//
+// gate_up con K partida entre los 8 warps (sk94_moe_entero_gu8; ESCRITA SIN COMPILAR el 08-12, no
+// la usa el modelo: solo la prueba de placa, con fino=True): una tarea por BLOQUE de CUDA. Cada warp
+// hace 2 de los 16 grupos y deja sus 16 enteros int32 por hilo y por grupo en memoria compartida
+// (red[16][32][16], 32 KB; cada hilo lee solo la columna de su lane); una barrera; despues el warp
+// w suma los 16 grupos por su escala en int64 para la fila h = w / 4 y la palabra bb = w % 4 de su
+// lane y escribe ese par de salidas; otra barrera antes de la tarea siguiente (la compartida se
+// vuelve a usar). La suma es la misma suma entera en otro orden: los MISMOS bits que gate_up. Con
+// pocas tareas (1 fila: 144) trabajan los 8 warps de cada bloque en vez de 1.
+// Punto flotante por hilo: 2 s64 -> fp32, 2 productos, 2 fp32 -> bf16 (ESTIMADO, sin medir).
+//
 // PTX-FP sk94_moe_entero_gu: aritmetica=16 conversion=32 movimiento=2
 // PTX-FP sk94_moe_entero_down: aritmetica=32 conversion=34 movimiento=4
+// PTX-FP sk94_moe_entero_gu8: aritmetica=2 conversion=4 movimiento=1
 // SASS-FP sk94_moe_entero_gu: aritmetica=16 conversion=24
 // SASS-FP sk94_moe_entero_down: aritmetica=24 conversion=29
+// SASS-FP sk94_moe_entero_gu8: aritmetica=2 conversion=4
 
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -218,6 +231,100 @@ __device__ __forceinline__ void cuerpo(const int8_t* __restrict__ q, const float
     }
 }
 
+// K partida entre los WARPS warps del bloque (ver la cabecera): una tarea por bloque de CUDA, los
+// int32 de cada grupo a memoria compartida, una barrera, y la suma int64 por escala repartida entre
+// los warps (fila h = warp / 4, palabra bb = warp % 4). Sin CON_PESO: es para gate_up.
+template <int K, int N, int LOG_NCC, int TOPK>
+__device__ __forceinline__ void cuerpo8(const int8_t* __restrict__ q, const float* __restrict__ esc,
+                                        const uint4* __restrict__ wq,
+                                        const unsigned short* __restrict__ ws,
+                                        const int* __restrict__ orden, const int* __restrict__ eids,
+                                        const int* __restrict__ npp, unsigned short* __restrict__ y,
+                                        int M) {
+    constexpr int GRUPOS = K / 128, NCC = N / 32, GPW = GRUPOS / WARPS;
+    static_assert((1 << LOG_NCC) == NCC && K % 128 == 0 && N % 32 == 0, "forma");
+    static_assert(GPW == 2 && GRUPOS == GPW * WARPS && WARPS == 8, "2 grupos por warp, 8 warps");
+    __shared__ int red[GRUPOS][32][16];
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    if (M <= 0) return;
+    const int nb = min(max(__ldg(npp) >> 4, 0), BLOQUES_MAX);
+    const int tareas = nb << LOG_NCC;
+    const unsigned validas = (unsigned)M * TOPK;
+
+    for (int tarea = (int)blockIdx.x; tarea < tareas; tarea += (int)gridDim.x) {
+        const int b = tarea >> LOG_NCC, cc = tarea & (NCC - 1);
+        const int e = __ldg(eids + b);
+        if ((unsigned)e >= EXPERTOS) continue;  // igual para todo el bloque: sin barrera a medias
+
+        int p[2], mk[2];
+        const int* fa[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            p[h] = __ldg(orden + b * 16 + g + 8 * h);
+            const bool v = (unsigned)p[h] < validas;
+            mk[h] = v ? -1 : 0;
+            const int f = v ? p[h] / TOPK : 0;
+            fa[h] = reinterpret_cast<const int*>(q + (size_t)f * K);
+        }
+
+        const uint4* we = wq + (size_t)e * (K / 32 * N) + cc * 32 + lane;
+        const unsigned short* se = ws + (size_t)e * (GRUPOS * N) + cc * 32 + 8 * t;
+
+        uint4 bw[GPW][4];
+#pragma unroll
+        for (int i = 0; i < GPW; ++i) pedir<N>(bw[i], we, wp * GPW + i);
+
+#pragma unroll
+        for (int i = 0; i < GPW; ++i) {
+            const int gr = wp * GPW + i;
+            int c[4][4];
+#pragma unroll
+            for (int bb = 0; bb < 4; ++bb) c[bb][0] = c[bb][1] = c[bb][2] = c[bb][3] = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int kb = gr * 4 + j;
+                const unsigned w[4] = {bw[i][j].x, bw[i][j].y, bw[i][j].z, bw[i][j].w};
+                const int a0 = __ldg(fa[0] + kb * 8 + t) & mk[0];
+                const int a2 = __ldg(fa[0] + kb * 8 + 4 + t) & mk[0];
+                const int a1 = __ldg(fa[1] + kb * 8 + t) & mk[1];
+                const int a3 = __ldg(fa[1] + kb * 8 + 4 + t) & mk[1];
+#pragma unroll
+                for (int bb = 0; bb < 4; ++bb)
+                    mma_s8(c[bb], a0, a1, a2, a3, con_signo(w[bb] & 0x0F0F0F0Fu),
+                           con_signo((w[bb] >> 4) & 0x0F0F0F0Fu));
+            }
+#pragma unroll
+            for (int bb = 0; bb < 4; ++bb)
+#pragma unroll
+                for (int v = 0; v < 4; ++v) red[gr][lane][bb * 4 + v] = c[bb][v];
+        }
+        __syncthreads();
+
+        // este warp: la fila h del mosaico (g o g + 8) y la palabra bb; c[bb][2h], c[bb][2h + 1]
+        const int h = wp >> 2, bb = wp & 3;
+        if (mk[h]) {
+            long long a0 = 0, a1 = 0;
+#pragma unroll
+            for (int gr = 0; gr < GRUPOS; ++gr) {
+                const unsigned s =
+                    __ldg(reinterpret_cast<const unsigned*>(se + (size_t)gr * N) + bb);
+                a0 += (long long)red[gr][lane][bb * 4 + 2 * h] * (int)(s & 0xFFFFu);
+                a1 += (long long)red[gr][lane][bb * 4 + 2 * h + 1] * (int)(s >> 16);
+            }
+            const float es = __ldg(esc + p[h] / TOPK);
+            unsigned* dst =
+                reinterpret_cast<unsigned*>(y + (size_t)p[h] * N + cc * 32 + 2 * t);
+            const unsigned lo =
+                __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(__ll2float_rn(a0), es)));
+            const unsigned hi =
+                __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(__ll2float_rn(a1), es)));
+            dst[4 * bb] = lo | (hi << 16);
+        }
+        __syncthreads();  // la compartida se vuelve a escribir en la tarea siguiente
+    }
+}
+
 // Comun: q int8 [M, K] contiguo, alineado a 4 bytes; esc fp32 [M]; wq pesos Marlin W4A8 de los 257
 // expertos [257, K/16, 2N] int32, alineado a 16 bytes; ws escalas [257, K/128, N] de 16 bits, alineado
 // a 16 bytes; orden int32 [>= 4192] (posiciones p = fila * TOPK + slot, relleno >= M * TOPK), eids
@@ -231,6 +338,15 @@ sk94_moe_entero_gu(const int8_t* __restrict__ q, const float* __restrict__ esc,
                    const int* __restrict__ orden, const int* __restrict__ eids,
                    const int* __restrict__ npp, unsigned short* __restrict__ y, int M) {
     cuerpo<2048, 512, 4, 9, 0>(q, esc, wq, ws, orden, eids, npp, nullptr, y, M);
+}
+
+// gate_up con K partida entre los 8 warps: mismos argumentos y mismos bits que sk94_moe_entero_gu.
+extern "C" __global__ void __launch_bounds__(WARPS * 32, 2)
+sk94_moe_entero_gu8(const int8_t* __restrict__ q, const float* __restrict__ esc,
+                    const uint4* __restrict__ wq, const unsigned short* __restrict__ ws,
+                    const int* __restrict__ orden, const int* __restrict__ eids,
+                    const int* __restrict__ npp, unsigned short* __restrict__ y, int M) {
+    cuerpo8<2048, 512, 4, 9>(q, esc, wq, ws, orden, eids, npp, y, M);
 }
 
 // down: K = 256, N = 2048, TOPK = 1; M = 9 T filas (una por posicion); pesos fp32 [M] (topk_w).

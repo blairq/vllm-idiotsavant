@@ -265,7 +265,7 @@ def test_cota_de_torch_es_la_de_numpy(k, n, smax):
 # ------------------------------------------------------ contrato de punto flotante
 
 NVCC = pathlib.Path("/usr/local/cuda/bin/nvcc")
-ENTRADAS = ("sk94_moe_entero_gu", "sk94_moe_entero_down")
+ENTRADAS = ("sk94_moe_entero_gu", "sk94_moe_entero_down", "sk94_moe_entero_gu8")
 
 
 @pytest.mark.skipif(not NVCC.exists(), reason="necesita nvcc (no la placa)")

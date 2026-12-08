@@ -25,6 +25,9 @@ de ``npp`` en ``orden`` y ``eids``), que tiene que quedar intacta:
   17; lo que cambia la salida del MoE contra hoy se imprime (``SK94 nucleo``).
 * Recursos de ptxas y tiempos (``SK94 tiempo T=t``: us de las dos etapas por SK-94 y
   por Marlin, pesos de 4 capas distintas en fila, en grafo).
+* gate_up con K partida entre los 8 warps (``sk94_moe_entero_gu8``, ``fino=True``; el
+  modelo no la usa): los mismos bits que gate_up con 1, 2, 3, 8 y 16 filas, 4 grillas
+  y 5 repeticiones (``SK94 gu8 T=t``), y su tiempo al lado (``SK94 tiempo gate_up``).
 
     lanzar_q4.py pruebas test_sk94.py --fondo
 """
@@ -353,9 +356,66 @@ def test_moe_nucleo_con_el_camino_activado(moe, monkeypatch):
     assert rel < 2e-2
 
 
+def _gu8(moe, r, bloques=None):
+    """gate_up con K partida entre los 8 warps (fino=True), con margenes."""
+    from vllm.idiotsavant import moe_entero_q4
+
+    t, m = r["t"], moe.a8
+    q1 = _Margen((t, 2048), torch.int8, 11, r["q1"])
+    e1 = _Margen((t, 1), torch.float32, 12, r["e1"])
+    c1 = _Margen((t * 9, 512), torch.bfloat16, 13)
+    moe_entero_q4.expertos_cuda("gu", q1.t, e1.t, m["w1"], m["w1_scale"], r["orden"],
+                                r["eids"], r["npp"], c1.t, bloques=bloques, fino=True)
+    torch.cuda.synchronize()
+    assert q1.intacto() and e1.intacto() and c1.intacto(salida=True)
+    return c1.t.clone()
+
+
+@pytest.mark.parametrize("filas", [1, 2, 3, 8, 16])
+def test_k_partida_en_8_warps_da_los_mismos_bits(moe, filas):
+    """sk94_moe_entero_gu8 (una tarea por bloque, los grupos de K repartidos entre los
+    8 warps, suma int64 tras una barrera): la misma suma entera en otro orden, asi que
+    los mismos bits que gate_up, con cualquier grilla y repetido."""
+    r = _ruteo(moe, _x(filas, 400 + filas))
+    c1 = _sk94(moe, r)[0].view(torch.int16)
+    for bloques in (None, 1, 7, 33):
+        for _ in range(5):
+            assert torch.equal(_gu8(moe, r, bloques).view(torch.int16), c1), bloques
+    print(f"\nSK94 gu8 T={filas}: iguales a gate_up en {c1.numel()} elementos, 4 "
+          "grillas, 5 repeticiones")
+
+
+def test_tiempos_k_partida(moe):
+    """us de gate_up solo, una tarea por warp contra K partida entre los 8 warps, con
+    4 capas de pesos distintos en fila, en un grafo CUDA."""
+    import test_a8_q4 as ta
+
+    from vllm.idiotsavant import moe_entero_q4
+
+    capas = [moe, *(ta._Moe(70 + i) for i in range(3))]
+    print()
+    for filas in (1, 2, 4, 8, 16):
+        r = _ruteo(moe, _x(filas, 500 + filas))
+        y1 = torch.empty((filas * 9, 512), dtype=torch.bfloat16, device=DEV)
+
+        def gu(c, fino):
+            a = c.a8
+            moe_entero_q4.expertos_cuda("gu", r["q1"], r["e1"], a["w1"],
+                                        a["w1_scale"], r["orden"], r["eids"],
+                                        r["npp"], y1, fino=fino)
+
+        us1 = ta._us([lambda c=c: gu(c, False) for c in capas])
+        us8 = ta._us([lambda c=c: gu(c, True) for c in capas])
+        n = int(r["npp"].item()) // 16
+        print(f"SK94 tiempo gate_up T={filas}: {n} bloques del MoE | por warp us "
+              f"{us1:.2f} | K en 8 warps us {us8:.2f}")
+        assert us1 > 0 and us8 > 0
+
+
 def test_recursos():
     from vllm.idiotsavant import moe_entero_q4
 
+    print(f"\nSK94 recursos gu8: {moe_entero_q4._kernel('gu8').recursos()}")
     for e in ("gu", "down"):
         print(f"\nSK94 recursos {e}: {moe_entero_q4._kernel(e).recursos()}")
 

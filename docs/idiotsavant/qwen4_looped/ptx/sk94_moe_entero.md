@@ -131,11 +131,35 @@ siguientes), como el `fma.rn.bf16x2` de Marlin.
   bloque de CUDA), down 9 × 64 = 576. Con 8 filas: hasta 1.040 y 4.160.
 - De las 16 filas de cada `mma`, con una fila por experto 15 son relleno (como en
   Marlin). No se atacó en esta versión.
-- Lo fino, pendiente y sin escribir: (1) en gate_up con pocas filas, partir K entre los
-  8 warps del bloque con reducción s64 (sigue siendo entera); (2) con ≤ 8 filas, usar
-  los pesos como operando A de la `mma` (16 columnas por instrucción en vez de 8), que
-  pide otro empaquetado de los pesos al cargar; (3) bajar registros para que entren más
-  bloques por SM.
+- Lo fino: (1) en gate_up, K partida entre los 8 warps del bloque: **escrita**
+  (`sk94_moe_entero_gu8`, abajo), sin compilar; (2) con ≤ 8 filas, usar los pesos como
+  operando A de la `mma` (16 columnas por instrucción en vez de 8), que pide otro
+  empaquetado de los pesos al cargar: sin escribir; (3) bajar registros para que entren
+  más bloques por SM: sin hacer; en `gu8` los warps no llevan acumuladores s64 durante
+  las `mma`, así que puede necesitar menos registros, pero eso lo dice `ptxas` y no se
+  corrió.
+
+## `sk94_moe_entero_gu8`: K partida entre los 8 warps (SIN COMPILAR, PTX SIN LEER)
+
+Escrita el 08-12 con los lanzamientos del panel en pausa: no pasó por `nvcc` ni por
+`ptxas`, no tiene PTX guardado y por lo tanto **no está leída**. Sus líneas de contrato
+de punto flotante son una estimación. El modelo no la usa (solo `expertos_cuda(...,
+fino=True)`, que llama la prueba de placa). Va en un commit aparte: si no compila, la
+tanda de CPU `moe_entero` falla entera (compila el archivo) y alcanza con revertirlo.
+
+Qué hace, según el fuente: una tarea (bloque del MoE, tramo de 32 columnas) por bloque
+de CUDA. Cada warp hace 2 de los 16 grupos de K (8 `mma` cada uno) y guarda sus 16
+enteros s32 por hilo y por grupo en memoria compartida (`red[16][32][16]`, 32 KB; cada
+hilo escribe y lee solo la columna de su lane). Una barrera. Después el warp `w` suma,
+para la fila `h = w / 4` del mosaico y la palabra `bb = w % 4`, los 16 grupos por su
+escala en s64, convierte y escribe ese par de salidas. Otra barrera antes de la tarea
+siguiente. Es la misma suma entera en otro orden: tiene que dar los bits de gate_up
+(`test_sk94.py::test_k_partida_en_8_warps_da_los_mismos_bits`). Con 1 fila hay 144
+tareas para 164 bloques: trabajan los 8 warps de casi todos los bloques, en vez de 1.
+
+A leer cuando haya PTX: que las dos barreras queden fuera de toda rama por hilo, que la
+compartida no se lea antes de la primera barrera, los registros, y que el salto del
+experto inválido sea igual para todo el bloque.
 
 ## Sin verificar
 
