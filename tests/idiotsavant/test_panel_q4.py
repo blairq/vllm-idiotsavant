@@ -201,13 +201,15 @@ def test_para_archivo_acorta_las_etiquetas_largas():
     assert panel_q4.para_archivo(etiqueta) != panel_q4.para_archivo(etiqueta + "+ficha")
     for e in ("base", "dflash+hc_sk+tap_attn_in_next", "y" * 200):
         assert panel_q4.para_archivo(e) == e
-    # la de la candidata sin --borrador entraba antes de acortar: vuelve igual
+    # la de la candidata sin --borrador entraba hasta el 08-12; con las tres llaves de
+    # DECISIONES 55 ya no entra: se acorta como las otras
     sin = types.SimpleNamespace(modo="dflash", candidata=True, tap_hc="attn_in_next",
                                 borrador=None, modelo=None)
     llaves_q4.aplicar_candidata(sin)
     sin_borr = llaves_q4.configuracion(sin)
-    assert len(sin_borr.encode()) > 200
-    assert panel_q4.para_archivo(sin_borr) == sin_borr
+    assert len(sin_borr.encode()) > 226
+    corto = panel_q4.para_archivo(sin_borr)
+    assert len(corto.encode()) <= 226 and corto[-20:] == sin_borr[-20:]
     assert panel_q4.MAX_ETIQUETA == 226
 
 
