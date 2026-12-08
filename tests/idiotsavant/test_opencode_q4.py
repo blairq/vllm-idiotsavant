@@ -297,6 +297,7 @@ def test_presence_default_1_5_only_thinking_and_rederive_is_stable(tmp_path):
         assert "presence_penalty" not in \
             d["provider"]["p_nothink"]["options"]["extraBody"]
     assert b == a
+    filas = oq.filas_muestreo(informe)
     print("\n".join("fila " + f for f in filas))
     assert any(f.startswith("muestreo     p_main pensando: temperature 0.35 "
                             "(dueño); presence_penalty 1.5 (dueño 0.0)")
