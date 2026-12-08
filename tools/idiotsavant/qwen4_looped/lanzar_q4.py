@@ -200,7 +200,7 @@ def correr_pruebas(a: argparse.Namespace) -> None:
     nombre = ("cpu_" if a.cpu else "placa_") + nombre
     carpeta = SALIDA / nombre
     carpeta.mkdir(parents=True, exist_ok=True)
-    avance = carpeta / "avance.log"
+    avance = carpeta / f"avance_{nombre}.log"
     _desprender(a, avance, placa=not a.cpu)
     panel = Panel(f"pruebas {nombre}", avance)
     malos: list[str] = []
@@ -252,7 +252,7 @@ def correr_herramienta(a: argparse.Namespace) -> None:
     _guardia(a)
     carpeta = SALIDA / f"herramienta_{a.nombre}"
     carpeta.mkdir(parents=True, exist_ok=True)
-    avance = carpeta / "avance.log"
+    avance = carpeta / f"avance_{a.nombre}.log"
     _desprender(a, avance, placa=h.placa)
     panel = Panel(f"herramienta {a.nombre}", avance)
     try:
