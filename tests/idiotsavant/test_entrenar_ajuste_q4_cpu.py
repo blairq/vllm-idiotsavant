@@ -134,10 +134,30 @@ def _todo_en_doble():
     viejos = torch.float32, torch.float, torch.Tensor.float
     torch.float32 = torch.float = torch.float64
     torch.Tensor.float = lambda self, *a, **k: self.to(torch.float64)
+    vigia = _VigiaSimple()
     try:
-        yield
+        with vigia:
+            yield vigia
     finally:
         torch.float32, torch.float, torch.Tensor.float = viejos
+
+
+class _VigiaSimple(torch.overrides.TorchFunctionMode):
+    """Anota cada operación que devuelve un tensor de coma flotante que no es fp64:
+    si alguna queda, la verdad en doble no es tal."""
+
+    def __init__(self):
+        super().__init__()
+        self.simples: dict[str, str] = {}
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        for t in out if isinstance(out, tuple | list) else (out,):
+            if (isinstance(t, torch.Tensor) and t.is_floating_point()
+                    and t.dtype != torch.float64):
+                self.simples.setdefault(getattr(func, "__qualname__", str(func)),
+                                        str(t.dtype))
+        return out
 
 
 def test_gradiente_contra_diferencias_finitas_en_doble():
@@ -153,7 +173,7 @@ def test_gradiente_contra_diferencias_finitas_en_doble():
     params = ad.parametros(loras)
     g = torch.Generator().manual_seed(5)
     dirs = [torch.randn(p.shape, generator=g, dtype=torch.float64) for p in params]
-    with _todo_en_doble():
+    with _todo_en_doble() as vigia:
         s, _ = ea.perdida_ventana(modelo, v, CPU, tanda=4)
         grad = torch.autograd.grad(s, params)
         analitica = sum(float((a * d).sum()) for a, d in zip(grad, dirs, strict=True))
@@ -169,6 +189,10 @@ def test_gradiente_contra_diferencias_finitas_en_doble():
 
         eps = 1e-5
         numerica = (en(eps) - en(-eps)) / (2 * eps)
+        otra = (en(10 * eps) - en(-10 * eps)) / (20 * eps)
+        print(f"fila ajuste prueba diferencias-detalle --- analítica {analitica:.9f}; "
+              f"numérica {numerica:.9f} (eps 1e-5), {otra:.9f} (eps 1e-4); fuera "
+              f"de fp64: {vigia.simples or 'nada'}")
         # una coordenada de A y una de B, sueltas
         sueltas = []
         for k, (i, j) in ((0, (0, 3)), (1, (2, 1))):
@@ -182,6 +206,7 @@ def test_gradiente_contra_diferencias_finitas_en_doble():
             sueltas.append((float(grad[k][i, j]),
                             (float(mas) - float(menos)) / (2 * eps)))
     assert s.dtype == torch.float64
+    assert not vigia.simples, vigia.simples
     rel = abs(analitica - numerica) / abs(numerica)
     assert rel < 1e-6, (analitica, numerica)
     for an, nu in sueltas:
@@ -282,10 +307,9 @@ def _cargar_por_indice(d: pathlib.Path):
         sd[pref + ".weight"] = torch.cat([partes[i] for i in sorted(partes)])
     sd = referencia._fundir_expertos(sd)
     cfg = q4.Qwen4MoeTextConfig.from_pretrained(d)
-    with torch.device("meta"):
-        m = q4.Qwen4MoeForCausalLM(cfg)
-    m.load_state_dict(sd, assign=True, strict=True)
-    return m.float().eval()
+    m = q4.Qwen4MoeForCausalLM(cfg).float()
+    m.load_state_dict(sd, strict=True)
+    return m.eval()
 
 
 def test_fusion_da_lo_que_base_mas_lora(tmp_path, capsys):
