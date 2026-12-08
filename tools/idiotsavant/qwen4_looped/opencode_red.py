@@ -9,7 +9,8 @@ socket unix montado adentro:
 El ``Grabador`` es un proxy HTTP sobre el socket que deja cada pedido y su respuesta
 en un jsonl (el cuerpo del pedido tal cual, el SSE crudo y la respuesta rearmada:
 contenido, razonamiento, llamadas de herramientas, finish_reason, uso). No guarda
-cabeceras: la clave (ficticia) no queda escrita.
+cabeceras: ni la clave ficticia de la caja ni la real del servidor (``poner_clave``,
+que reemplaza la ficticia solo en el pedido hacia el servidor) quedan escritas.
 
 A cada ``/v1/chat/completions`` le agrega ``return_token_ids: true`` (extension de
 vLLM: cada trozo trae ``token_ids``) si el cliente no lo pidio; guarda los ids en el
@@ -44,6 +45,20 @@ from urllib.parse import urlsplit
 TOPE_PEDIDO = 3600.0
 SIN_PASAR = {"host", "connection", "content-length", "transfer-encoding",
              "accept-encoding", "keep-alive"}
+# Clave real del servidor (un servidor con --api-key, p. ej. el engine de rsi_q4.py):
+# la pone el proceso de afuera al correr (``poner_clave``) y el Grabador la manda
+# SOLO en la cabecera hacia el servidor. No entra a la caja (opencode sigue con la
+# ficticia), no va al entorno de ningún proceso y no se graba (el jsonl no guarda
+# cabeceras).
+_CLAVE: list[str] = []
+
+
+def poner_clave(clave: str | None) -> None:
+    _CLAVE[:] = [clave] if clave else []
+
+
+def cabecera_clave() -> dict[str, str]:
+    return {"Authorization": f"Bearer {_CLAVE[0]}"} if _CLAVE else {}
 
 
 # ------------------------------------------------------------ respuesta rearmada
@@ -192,6 +207,9 @@ class _Manejador(BaseHTTPRequestHandler):
         con = http.client.HTTPConnection(u.hostname, u.port or 80,
                                          timeout=g.tope)
         cab = {k: v for k, v in self.headers.items() if k.lower() not in SIN_PASAR}
+        if _CLAVE:
+            cab = {k: v for k, v in cab.items() if k.lower() != "authorization"}
+            cab.update(cabecera_clave())
         crudo = bytearray()
         estado = 0
         enviado, agregado = cuerpo, False

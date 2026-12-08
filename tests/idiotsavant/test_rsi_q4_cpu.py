@@ -17,6 +17,7 @@ cuantización simulada. Garantiza:
 No prueba el modelo, la placa, opencode ni la cuantización real.
 """
 
+import http.client
 import http.server
 import json
 import os
@@ -182,9 +183,10 @@ def test_arranque_en_frio_mejora_y_despues_para(entorno):
     md = (raiz(e) / "resumen.md").read_text()
     assert "| 1 | 6/18 -> 12/18 |" in md and "NO_MEJORA" in md
     registro = (raiz(e) / "avance.log").read_text()
-    for linea in ("v01 1/9 medir", "v01 6/9 entrenar    ok  pérdida",
-                  "v01 9/9 decidir     ok  ADOPTADO", "v02 9/9 decidir     ok  "
-                  "descartado", "rsi parada   fin NO_MEJORA"):
+    # el panel junta los espacios de cada fila (panel_q4.plano)
+    for linea in ("v01 1/9 medir", "v01 6/9 entrenar ok pérdida",
+                  "v01 9/9 decidir ok ADOPTADO", "v02 9/9 decidir ok descartado",
+                  "rsi parada fin NO_MEJORA"):
         assert linea in registro, linea
     hosts = {d[0] for d in e.conexiones if isinstance(d, tuple)}
     assert hosts == {"127.0.0.1"}, hosts
@@ -339,3 +341,89 @@ def test_reglas_sueltas(tmp_path, monkeypatch):
     print("fila rsi prueba reglas ok partición, cliente local, parámetros, "
           f"hardware, clave, enlaces, puntero del engine; {len(rsi.QUE_HACER)} "
           f"paradas en RSI.md")
+
+
+class _ConUnix(http.client.HTTPConnection):
+    def __init__(self, ruta: str) -> None:
+        super().__init__("localhost", timeout=10)
+        self.ruta = ruta
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.ruta)
+
+
+def test_clave_del_engine_solo_en_la_cabecera(tmp_path, monkeypatch):
+    """Un servidor que exige clave (el engine): el relevo de opencode y el cliente
+    del RSR la ponen solo en la cabecera hacia el servidor; sin clave, 401; la
+    clave no queda en ningún archivo escrito."""
+    import fabrica_rsr_q4 as RSR
+    import opencode_red as red
+
+    clave = "clave-real-" + os.urandom(8).hex()
+    vistas: list = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a) -> None:
+            pass
+
+        def _resp(self, cod: int, cuerpo: dict) -> None:
+            b = json.dumps(cuerpo).encode()
+            self.send_response(cod)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            vistas.append(self.headers.get("Authorization"))
+            if vistas[-1] != f"Bearer {clave}":
+                return self._resp(401, {"error": "sin clave"})
+            self._resp(200, {"choices": [{"message": {"content": "hola"}}],
+                             "usage": {}})
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+    env = tmp_path / "engine.env"
+    env.write_text(f"OTRA=x\nVLLM_API_KEY={clave}\n")
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    monkeypatch.setattr(red, "_CLAVE", [])
+    conf = {"clave_env": "VLLM_API_KEY", "env_engine": str(env)}
+    assert rsi.leer_clave(conf) == clave
+    assert rsi.leer_clave({"clave_env": "VLLM_API_KEY"}) is None
+
+    def por_el_relevo(sock: str) -> int:
+        c = _ConUnix(sock)
+        c.request("POST", "/v1/chat/completions",
+                  body=json.dumps({"model": "q4", "messages": []}),
+                  headers={"Authorization": "Bearer CLAVE_FICTICIA",
+                           "Content-Type": "application/json"})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status
+
+    sal = tmp_path / "sal"
+    sal.mkdir()
+    sock = str(sal / "s")
+    cli = RSR.Cliente(url, "q4", sal / "llamadas.jsonl")
+    try:
+        with red.Grabador(sock, url, str(sal / "pedidos.jsonl"), con_ids=False):
+            assert por_el_relevo(sock) == 401
+            with pytest.raises(RuntimeError, match="401"):
+                cli.pedir("prueba", "hola", {}, 1)
+            red.poner_clave(rsi.leer_clave(conf))
+            assert por_el_relevo(sock) == 200
+            assert cli.pedir("prueba", "hola", {}, 1)["content"] == "hola"
+    finally:
+        srv.shutdown()
+        red.poner_clave(None)
+    assert vistas == ["Bearer CLAVE_FICTICIA", "Bearer fabrica-local",
+                      f"Bearer {clave}", f"Bearer {clave}"]
+    escritos = [f for f in sal.rglob("*") if f.is_file()]
+    assert len(escritos) == 2
+    assert all(clave not in f.read_text(errors="replace") for f in escritos)
+    print("fila rsi prueba clave ok el relevo y el cliente la ponen en la cabecera, "
+          f"401 sin ella, ausente de {len(escritos)} archivos escritos")

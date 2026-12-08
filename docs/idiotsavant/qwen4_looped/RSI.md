@@ -55,7 +55,13 @@ escribe `informe_q4.md`: su opinión, marcada como tal, sin efecto en las decisi
   (entrenar y cuantizar declaran 48 GB por defecto; *sin medir* en la máquina real).
 - **Disco:** una vuelta escribe hasta unos 65 GB (*estimado*: 2,8 GB de fusión,
   ~33 GB de capas y resto cuantizados, hasta ~20 GB de calibración, más datos), y
-  nunca se deja menos que el piso (60 GB por defecto).
+  nunca se deja menos que el piso (60 GB por defecto). Con ~132 GB libres quedan
+  ~72 GB útiles: entra una vuelta; para la siguiente el operador tiene que limpiar
+  lo regenerable de la anterior (si no alcanza, para con `DISCO`).
+- **Clave del engine:** con `tipo = "engine"` la clave (`VLLM_API_KEY` del entorno
+  o del `.env` del engine) se lee al correr y va solo en la cabecera hacia el
+  servidor local; opencode, en su caja, sigue con la ficticia, y la clave no queda
+  en registros, filas, estado ni `intento.json`.
 - **Software:** este repo con su entorno, opencode, Docker (solo para bajar y
   exportar imágenes, nunca para ejecutarlas) y los modelos de partida en la carpeta
   de datos (ver `[modelos]` en la configuración).

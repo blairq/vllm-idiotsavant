@@ -74,7 +74,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import fabrica_correr_q4 as FC  # noqa: E402
 import fabrica_exportar_q4 as FE  # noqa: E402
 import fabrica_tareas_q4 as FT  # noqa: E402
-from opencode_red import leer_jsonl  # noqa: E402
+from opencode_red import cabecera_clave, leer_jsonl  # noqa: E402
 
 AQUI = pathlib.Path(__file__).resolve().parent
 PROMPT_PLAN = AQUI / "fabrica_rsr" / "plan_v1.md"
@@ -135,7 +135,7 @@ class Cliente:
         req = urllib.request.Request(
             f"{self.url}/v1/chat/completions", json.dumps(cuerpo).encode(),
             {"Content-Type": "application/json",
-             "Authorization": "Bearer fabrica-local"})
+             "Authorization": "Bearer fabrica-local", **cabecera_clave()})
         t0 = time.time()
         try:
             with urllib.request.urlopen(req, timeout=self.tope) as r:

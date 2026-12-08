@@ -49,13 +49,16 @@ ram_gib = 64
 # la corrida, que el archivo de entorno del engine tiene que nombrar en
 # `variable_puntero` (una vez, a mano).
 tipo = "propio"
-# url = "http://127.0.0.1:PUERTO"     # dirección LOCAL del servidor
-# nombre_servido = "NOMBRE"           # id del modelo en /v1/models
-# subir = ["ORQUESTADOR", "up", "PROYECTO", "ENGINE"]
-# bajar = ["ORQUESTADOR", "down", "PROYECTO", "ENGINE"]
+# Valores para el engine qwen4/35b-idiotsavant del orquestador `ai` (sirve un
+# pedido a la vez, contexto 131.072; reasoning_effort solo off/low/high/xhigh):
+# tipo = "engine"
+# url = "http://127.0.0.1:8360"       # dirección LOCAL del servidor
+# nombre_servido = "q4"               # id del modelo en /v1/models
+# subir = ["ai", "up", "qwen4", "35b-idiotsavant"]
+# bajar = ["ai", "down", "qwen4", "35b-idiotsavant"]
 # tope_subir_min = 30
 # puntero = "actual"
-# env_engine = "RUTA/AL/.env/DEL/ENGINE"
-# variable_puntero = "VARIABLE"
-# clave_env = "VARIABLE_DE_LA_CLAVE"  # la clave se lee al correr; no se guarda
-# clave_archivo = "RUTA/AL/.env"      # si la variable no está en el entorno
+# env_engine = "RUTA/A/conf/engines/qwen4-35b-idiotsavant/.env"
+# variable_puntero = "Q4_MODELO"
+# clave_env = "VLLM_API_KEY"  # se lee al correr y va solo en la cabecera al servidor
+# clave_archivo = "..."       # si no está en el entorno; por defecto env_engine

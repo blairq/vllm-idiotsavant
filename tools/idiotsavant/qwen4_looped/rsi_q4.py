@@ -405,7 +405,7 @@ def leer_clave(s: dict) -> str | None:
     nombre = s.get("clave_env") or ""
     if nombre and os.environ.get(nombre):
         return os.environ[nombre]
-    archivo = s.get("clave_archivo") or ""
+    archivo = s.get("clave_archivo") or s.get("env_engine") or ""
     if nombre and archivo and pathlib.Path(archivo).is_file():
         for linea in pathlib.Path(archivo).read_text().splitlines():
             if linea.strip().startswith(nombre + "="):
@@ -494,6 +494,9 @@ class ServidorPropio(_ConOpencode):
     el checkpoint en ``MODELO``; lo levanta y lo baja el script."""
 
     def subir(self) -> None:
+        from opencode_red import poner_clave
+
+        poner_clave(None)
         self.motor.a.ya_arriba = False
         os.environ["MODELO"] = self.modelo["servible"]
         self._entrar()
@@ -518,6 +521,9 @@ class ServidorEngine(_ConOpencode):
         if not es_local(motor.a.url):
             raise SystemExit(f"{motor.a.url}: el engine se consulta por su "
                              f"dirección local")
+        from opencode_red import poner_clave
+
+        poner_clave(leer_clave(conf))
 
     def puntero(self) -> pathlib.Path:
         return self.ctx.corrida.raiz / self.conf.get("puntero", "actual")
