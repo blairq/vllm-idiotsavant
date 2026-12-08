@@ -23,6 +23,9 @@ este archivo al cerrar cada sesión.
   receta 6/6 ok, `igual-que ok` (mismos hashes, tercer arranque), `repite lp ok`.
 - Las corridas con `--autotune` dan la fila `autotune MAL` (diagnóstico viejo): las
   corridas siguientes van sin esa llave.
+- DFlash2 en inglés desde la rama `claude/qwen4-dflash2-ingles` (DECISIONES fila 42): los
+  hashes y números de dflash anteriores (castellano, p. ej. el 2,41 de tokens por paso con
+  `low`) no se comparan con los nuevos.
 - Calidad del lm_head int8rg: solo simulada (KL extra ≤ 0,00016 de respuesta; sección
   «Cabeza de salida con rotación y Hessiana»); no hay KL servida.
 

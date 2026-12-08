@@ -273,3 +273,35 @@ def test_c1_sk70_no_toma_nada_del_modelo_chico(tanda):
                    for m in fork.modules())
     for prueba in ("test_gdn_sk70_q4_cpu.py",):
         assert (pathlib.Path(__file__).parent / prueba).is_file(), prueba
+
+
+@pytest.mark.parametrize("filas", [1, 8])
+def test_candidata_con_el_tap_attn_in_next(tanda, filas):
+    """Fila 16 del TODO: la candidata (tanda B) con los taps del borrador DFlash2 en
+    ``attn_in_next`` (la toma unida en 37de49cbfa): decode de 1 fila y verificacion de
+    8; cada tap pedido sale, en orden, con la forma de una fila de ``hidden`` y finito.
+    Lo que vale cada tap contra el oraculo es test_q4_taps.py."""
+    nombre, hf, fork, vc, _ = tanda
+    if nombre != "B":
+        pytest.skip("solo la candidata")
+    from vllm.forward_context import set_forward_context
+
+    decoder = fork.get_submodule(hf.DECODER[type(fork)])
+    taps = (1, 2, len(fork.model.layers))
+    ids = torch.arange(3, 3 + filas)
+    fork.set_aux_hidden_state_layers(taps)
+    decoder.tap_hc = "attn_in_next"
+    try:
+        with torch.no_grad(), set_forward_context(None, vc):
+            final, aux = fork(
+                input_ids=ids,
+                positions=torch.arange(filas),
+                query_start_loc=torch.tensor([0, filas]),
+                ngram_context=torch.full((1, 2), hf.EOS),
+            )
+    finally:
+        fork.set_aux_hidden_state_layers(())
+        decoder.tap_hc = "media"
+    assert len(aux) == len(taps)
+    for t in aux:
+        assert t.shape == (filas, final.shape[-1]) and torch.isfinite(t).all()

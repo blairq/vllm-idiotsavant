@@ -1058,3 +1058,87 @@ def test_todos_los_lectores_de_filas_leen_con_registro_servidor():
     assert lectores
     for p in lectores:
         assert "log.read_text(" not in p.read_text(), p.name
+
+
+# ───────────── DFlash2 en ingles (DECISIONES fila 42) ─────────────
+def test_idioma_de_la_bateria():
+    """dflash va en ingles salvo --es; base y mtpN, en castellano (los hashes de la
+    candidata)."""
+    assert pq.idioma(SimpleNamespace(modo="dflash", es=False)) == "en"
+    assert pq.idioma(SimpleNamespace(modo="dflash", es=True)) == "es"
+    assert pq.idioma(SimpleNamespace(modo="base")) == "es"
+
+
+def test_usar_textos_y_volver():
+    import textos_en_q4 as en
+
+    antes = (pq.DOCUMENTO, pq.PEDIDOS, pq.COHERENCIA, pq.COPIAS_LARGO)
+    try:
+        pq.usar_textos("en")
+        assert pq.DOCUMENTO is en.DOCUMENTO and pq.SUELTOS is en.SUELTOS
+        assert "Paris" in pq.COHERENCIA[0][1] and pq.COPIAS_LARGO == en.COPIAS_LARGO
+        import re
+
+        texto = pq.DOCUMENTO + "".join(pq.PEDIDOS.values())
+        assert not re.search(r"[áéíóúñ¿¡]", texto)
+    finally:
+        pq.usar_textos("es")
+    despues = (pq.DOCUMENTO, pq.PEDIDOS, pq.COHERENCIA, pq.COPIAS_LARGO)
+    assert despues == antes
+    assert pq.SUELTOS == {}
+
+
+def test_textos_en_largos():
+    """Con el tokenizer de verdad, en ingles: el de ~10k pasa MINIMO_LARGO, el
+    calentamiento alcanza para cada pedido (tambien la funcion sin documento) con
+    pocos n-gramas en comun, y los largos nuevos no son de la bateria."""
+    from transformers import AutoTokenizer
+
+    tk = AutoTokenizer.from_pretrained(TOKENIZER, trust_remote_code=True)
+
+    def comunes(a, b, n):
+        g = lambda x: {tuple(x[i:i + n]) for i in range(len(x) - n + 1)}  # noqa: E731
+        return len(g(a) & g(b)) / len(g(b))
+
+    try:
+        pq.usar_textos("en")
+        medidos = [pq.prompt_ids(tk, pq.DOCUMENTO + "\n---\n\n" + p)
+                   for p in pq.PEDIDOS.values()]
+        sueltos = [pq.prompt_ids(tk, p) for p in pq.SUELTOS.values()]
+        largo = pq.prompt_largo(tk, "medida")
+        cal_largo = pq.prompt_calentar(tk, largo, largo=True)
+        assert min(len(largo), len(cal_largo)) >= pq.MINIMO_LARGO, len(largo)
+        for m in (*medidos, *sueltos):
+            cal = pq.prompt_calentar(tk, m)
+            assert len(cal) == len(m)
+            if m in medidos:
+                assert comunes(cal, m, 2) < 1 / 3 and comunes(cal, m, 3) < 1 / 4
+        fuente = pq.prompt_ids(tk, f"{pq.DOCUMENTO_CALENTAR}\n\n{pq.DOCUMENTO}\n---\n\n"
+                                   f"{pq.PEDIDO_CALENTAR}")
+        assert len(fuente) >= max(pq.LARGOS_NUEVOS)
+        vistos = {len(m) for m in (*medidos, *sueltos)} | {
+            len(medidos[0]) + 300, 2048, len(largo) % 2048}
+        assert not vistos & set(pq.LARGOS_NUEVOS), vistos
+        print(f"fila textos en: prosa {len(medidos[0])}, codigo {len(medidos[1])}, "
+              f"funcion {len(sueltos[0])}, largo {len(largo)} tokens")
+    finally:
+        pq.usar_textos("es")
+
+
+def test_esfuerzo_en_la_plantilla():
+    """--esfuerzo llega a la plantilla (high y low dan otros ids) y la coherencia va
+    con low aunque se pida high."""
+    from transformers import AutoTokenizer
+
+    tk = AutoTokenizer.from_pretrained(TOKENIZER, trust_remote_code=True)
+    bajo = pq.prompt_ids(tk, "hi", "low")
+    alto = pq.prompt_ids(tk, "hi", "high")
+    assert bajo != alto
+    viejo = pq.ESFUERZO
+    try:
+        pq.ESFUERZO = "high"
+        assert pq.prompt_ids(tk, "hi") == alto
+    finally:
+        pq.ESFUERZO = viejo
+    assert "prompt_ids(tk, pregunta, \"low\")" in __import__("inspect").getsource(
+        pq.bateria)
