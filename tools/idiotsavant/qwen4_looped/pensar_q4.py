@@ -401,8 +401,10 @@ def preparar(a, datos: pathlib.Path, panel) -> None:
     panel.anotar(f"arreglo      ok  bugs: {sorted({t['bug'] for t in arreglos})}")
 
     panel.etapa("lcb", 600)
-    de_lcb = []
+    de_lcb, salteadas = [], []
     for p in T.elegir_lcb(lcb):
+        if len(de_lcb) == T.CUANTAS["lcb"]:
+            break
         privadas = []
         crudo = T.privadas_crudas(p)
         if crudo:
@@ -413,16 +415,26 @@ def preparar(a, datos: pathlib.Path, panel) -> None:
                 raise SystemExit(f"lcb {p['question_id']}: no se desempaqueta: "
                                  f"{c.salida[-200:]}")
             privadas = json.loads(c.archivos["privadas.json"])
-        de_lcb.append(T.de_lcb(p, T.casos_lcb(p, privadas)))
-    pocos = [t["id"] for t in de_lcb if len(t["verif"]["casos"]) < 3]
+        casos = T.casos_lcb(p, privadas)
+        if len(casos) < T.MIN_CASOS_LCB:
+            salteadas.append(f"{p['question_id']} ({len(casos)} casos)")
+            continue
+        de_lcb.append(T.de_lcb(p, casos))
+    # Sin solucion de referencia: al menos un programa vacio tiene que fallar.
+    vacias = [t["id"] for t in de_lcb
+              if corregir(t, "```python\n```", datos)[0] == "ok"]
     casos = [len(t["verif"]["casos"]) for t in de_lcb]
-    panel.anotar(f"lcb          {'ok ' if not pocos and len(de_lcb) == 10 else 'MAL'} "
-                 f"{len(de_lcb)} tareas, casos {casos}"
-                 f", fechas {de_lcb[-1]['fecha'][:10] if de_lcb else '-'} a "
-                 f"{de_lcb[0]['fecha'][:10] if de_lcb else '-'} (sin solucion de "
-                 "referencia: no se comprueban)")
-    if pocos or len(de_lcb) != T.CUANTAS["lcb"]:
-        raise SystemExit(f"lcb: {pocos or len(de_lcb)}")
+    bien = not vacias and len(de_lcb) == T.CUANTAS["lcb"]
+    panel.anotar(f"lcb          {'ok ' if bien else 'MAL'} {len(de_lcb)} tareas, casos "
+                 f"{casos}, fechas {de_lcb[-1]['fecha'][:10] if de_lcb else '-'} a "
+                 f"{de_lcb[0]['fecha'][:10] if de_lcb else '-'}; salteadas por menos "
+                 f"de {T.MIN_CASOS_LCB} casos: {salteadas or 'ninguna'}; un programa "
+                 f"vacio falla en {len(de_lcb) - len(vacias)} de {len(de_lcb)}"
+                 + (f" (pasa en {vacias})" if vacias else ""))
+    panel.anotar("lcb          AVISO sin solucion de referencia: la respuesta buena no "
+                 "se comprueba (solo que un programa vacio falla)")
+    if not bien:
+        raise SystemExit(f"lcb: {vacias or len(de_lcb)}")
     tareas += de_lcb
 
     panel.etapa("agente", 300)

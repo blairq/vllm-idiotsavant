@@ -47,6 +47,7 @@ LCB_GLOB = str(pathlib.Path.home() / ".cache" / "huggingface" / "hub"
                / "datasets--livecodebench--code_generation_lite" / "snapshots" / "*"
                / "test6.jsonl")
 CASOS_LCB = 15
+MIN_CASOS_LCB = 3
 MAX_ENTRADA_LCB = 200_000
 SEG_CASO = 6.0
 BFCL_COMMIT = "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8"
@@ -582,12 +583,13 @@ def leer_lcb(ruta: str | None = None) -> list[dict]:
 
 
 def elegir_lcb(problemas: list[dict]) -> list[dict]:
-    """Las ``CUANTAS['lcb']`` mas recientes de stdin (AtCoder, Codeforces), medias o
-    dificiles; a igual fecha, por id."""
+    """Las de stdin (AtCoder, Codeforces), medias o dificiles, de la mas reciente a la
+    mas vieja; a igual fecha, por id. ``preparar`` toma las primeras
+    ``CUANTAS['lcb']`` con al menos ``MIN_CASOS_LCB`` casos."""
     buenos = [p for p in problemas if p.get("platform") in ("atcoder", "codeforces")
               and p.get("difficulty") in ("medium", "hard")]
     buenos.sort(key=lambda p: (p["contest_date"], p["question_id"]), reverse=True)
-    return buenos[: CUANTAS["lcb"]]
+    return buenos
 
 
 # Adentro de la caja: el pickle de las pruebas privadas no se abre afuera.
