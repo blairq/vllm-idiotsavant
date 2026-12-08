@@ -282,12 +282,27 @@ def test_generation_prompts_are_not_the_served_battery():
     assert all(i < len(T.GRUPOS[g]) for g, i in T.APARTADOS)
 
 
-def test_plan_order_puts_held_out_first():
-    items = [D.Item(str(i), "g", "t", [1], [2], apartado=i % 3 == 0)
-             for i in range(9)]
+def test_plan_order_is_mixed_and_fixed():
+    """Origins and held-out mixed (a cut keeps the proportions), same order on
+    every run (capture resumes by sample name)."""
+    grupos = ["agente"] * 30 + ["pensar_x"] * 30 + ["codigo"] * 30
+    items = [D.Item(str(i), g, "t", [1], [2], apartado=i % 3 == 0)
+             for i, g in enumerate(grupos)]
     orden = C.ordenar(items)
-    assert [x.apartado for x in orden] == [True] * 3 + [False] * 6
     assert C.ordenar(items) == orden
+    primeros = orden[:30]
+    assert {C.origen(x) for x in primeros} == {"agente", "pensar", "textos"}
+    assert 0 < sum(x.apartado for x in primeros) < 30
+
+
+def test_plan_estimates_use_the_token_cap():
+    est = C.estimadas("pensar=1000,textos=3700")
+    grabada = D.Item("a", "agente", "t", [1] * 10, [2] * 9000)
+    nueva = D.Item("b", "pensar_x", "t", [1] * 10, None)
+    assert C.largo_resp(grabada, est, 4096) == 4096
+    assert C.largo_resp(nueva, est, 4096) == 1000
+    por = C.resumen_plan([grabada, nueva], est, 4096)
+    assert por["agente"]["resp"] == 4096 and por["pensar_x"]["estimada"] == 1000
 
 
 def test_pilot_covers_the_three_origins_with_held_out(tmp_path):

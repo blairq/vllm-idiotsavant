@@ -85,37 +85,46 @@ def prompt_de(tk):
 
 
 def ordenar(items: list[D.Item], semilla: int = SEMILLA) -> list[D.Item]:
-    """Apartadas primero; el resto mezclado con semilla fija."""
-    apartadas = [x for x in items if x.apartado]
-    resto = [x for x in items if not x.apartado]
-    random.Random(semilla).shuffle(resto)
-    return apartadas + resto
+    """Todo mezclado con semilla fija (origenes y apartadas): un corte por tope de
+    disco o de tiempo deja las proporciones."""
+    out = list(items)
+    random.Random(semilla).shuffle(out)
+    return out
 
 
-def guardadas(item: D.Item, resp_estimada: int = RESP_ESTIMADA) -> int:
-    """Posiciones que va a guardar la muestra (con la respuesta estimada si falta)."""
-    resp = len(item.resp) if item.resp is not None else resp_estimada
+def estimadas(texto: str) -> dict[str, int]:
+    """``pensar=1000,textos=3700`` -> tokens de respuesta estimados por origen para
+    las que faltan generar (los de la piloto del 08-12 con tope 4096)."""
+    return {k.strip(): int(v) for k, v in (p.split("=") for p in texto.split(","))}
+
+
+def largo_resp(item: D.Item, estimada: dict[str, int], tope: int) -> int:
+    """La respuesta grabada (opencode, se regenera: su largo es la estimacion) o la
+    estimada del origen, con el tope de ``--max-tokens``."""
+    resp = len(item.resp) if item.resp is not None else estimada.get(origen(item),
+                                                                      RESP_ESTIMADA)
+    return min(resp, tope)
+
+
+def guardadas(item: D.Item, estimada: dict[str, int], tope: int) -> int:
+    """Posiciones que va a guardar la muestra."""
     P = len(item.prompt)
-    ini, fin = D.tramo(P, P + resp)
+    ini, fin = D.tramo(P, P + largo_resp(item, estimada, tope))
     return fin - ini
 
 
-def resumen_plan(items: list[D.Item], resp_estimada: int = RESP_ESTIMADA) -> dict:
+def resumen_plan(items: list[D.Item], estimada: dict[str, int], tope: int) -> dict:
     """Por grupo: secuencias, apartadas, tokens y posiciones a guardar."""
     por: dict[str, dict] = {}
     for x in items:
         g = por.setdefault(x.grupo, {"seq": 0, "apartadas": 0, "prompt": 0,
-                                     "resp": 0, "resp_estimada": 0, "pos": 0,
-                                     "perdida": 0})
+                                     "resp": 0, "estimada": 0, "pos": 0})
         g["seq"] += 1
         g["apartadas"] += x.apartado
         g["prompt"] += len(x.prompt)
-        if x.resp is None:
-            g["resp_estimada"] += resp_estimada
-        else:
-            g["resp"] += len(x.resp)
-        g["pos"] += guardadas(x, resp_estimada)
-        g["perdida"] += len(x.resp) if x.resp is not None else resp_estimada
+        g["resp" if x.resp is not None else "estimada"] += largo_resp(x, estimada,
+                                                                       tope)
+        g["pos"] += guardadas(x, estimada, tope)
     return por
 
 
@@ -146,31 +155,33 @@ def planear(a, datos: pathlib.Path) -> None:
         fila(f"largo        {len(largos)} secuencias de mas de {a.max_largo} tokens "
              "afuera")
     items = ordenar(items)
-    por = resumen_plan(items, a.resp_estimada)
+    est = estimadas(a.resp_estimada)
+    por = resumen_plan(items, est, a.max_tokens)
     b = D.bytes_por_posicion()
-    total_pos = 0
+    tot = {"pos": 0, "gen": 0, "prompt": 0}
     for g, r in sorted(por.items()):
-        total_pos += r["pos"]
-        est = f" (+{r['resp_estimada']:,} estimados)" if r["resp_estimada"] else ""
+        tot["pos"] += r["pos"]
+        tot["gen"] += r["resp"] + r["estimada"]
+        tot["prompt"] += r["prompt"]
         fila(f"grupo {g:<16} {r['seq']} secuencias ({r['apartadas']} apartadas), "
-             f"prompt {r['prompt']:,}, respuesta {r['resp']:,}{est}; guarda "
-             f"{r['pos']:,} pos, {r['pos'] * b / 1e9:.1f} GB")
-    gb = total_pos * b / 1e9
+             f"prompt {r['prompt']:,}, respuesta grabada {r['resp']:,} + estimada "
+             f"{r['estimada']:,} (tope {a.max_tokens}); guarda {r['pos']:,} pos, "
+             f"{r['pos'] * b / 1e9:.1f} GB")
+    horas = (tot["gen"] / a.tg + tot["prompt"] / a.pp) / 3600
+    fila(f"tiempo       estimado {horas:.1f} h: {tot['gen']:,} tokens por decode a "
+         f"{a.tg:g} tok/s + {tot['prompt']:,} de prefill a {a.pp:g} tok/s")
+    gb = tot["pos"] * b / 1e9
     libre = libre_gb(salida)
     queda = libre - gb
     bien = queda >= a.min_libre
     fila(f"disco        {'ok ' if bien else 'MAL'} el plan escribe ~{gb:.1f} GB "
-         f"({b:,} B por posicion; respuestas a generar estimadas en "
-         f"{a.resp_estimada} tokens); libre {libre:.0f} GB, quedarian {queda:.0f} "
-         f"(minimo {a.min_libre:g}); --tope-gb lo corta igual")
+         f"({b:,} B por posicion; estimadas {a.resp_estimada}); libre {libre:.0f} "
+         f"GB, quedarian {queda:.0f} (minimo {a.min_libre:g}); --tope-gb lo corta")
     with open(salida / "plan.jsonl.tmp", "w") as f:
         for x in items:
             f.write(json.dumps(x.__dict__) + "\n")
     os.replace(salida / "plan.jsonl.tmp", salida / "plan.jsonl")
     fila(f"plan         ok  {len(items)} secuencias en {salida / 'plan.jsonl'}")
-
-
-# ----------------------------------------------------------------- captura
 
 
 def leer_plan(ruta: pathlib.Path) -> list[D.Item]:
@@ -380,7 +391,7 @@ def capturar(a, datos: pathlib.Path) -> None:
         malas = 0
         panel.etapa("captura", None)
         for i, item in enumerate(faltan, 1):
-            pos = guardadas(item, a.resp_estimada)
+            pos = guardadas(item, estimadas(a.resp_estimada), a.max_tokens)
             libre = libre_gb(salida)
             if libre - pos * b / 1e9 < a.min_libre or escrito >= a.tope_gb:
                 panel.anotar(f"disco        parado: libre {libre:.0f} GB (minimo "
@@ -460,7 +471,12 @@ def parser() -> argparse.ArgumentParser:
                     help="respuestas por tarea de pensar_q4 (semillas distintas)")
     ap.add_argument("--rep-textos", type=int, default=3)
     ap.add_argument("--max-largo", type=int, default=65536)
-    ap.add_argument("--resp-estimada", type=int, default=RESP_ESTIMADA)
+    ap.add_argument("--resp-estimada", default="pensar=1000,textos=3700",
+                    help="tokens de respuesta por origen para el plan (piloto 08-12)")
+    ap.add_argument("--tg", type=float, default=138.0,
+                    help="tok/s de decode con el gancho (piloto 08-12), para el plan")
+    ap.add_argument("--pp", type=float, default=5800.0,
+                    help="tok/s de prefill para el plan (estimado)")
     ap.add_argument("--min-libre", type=float, default=MIN_LIBRE)
     ap.add_argument("--tope-gb", type=float, default=40.0)
     ap.add_argument("--max-tokens", type=int, default=12288)
