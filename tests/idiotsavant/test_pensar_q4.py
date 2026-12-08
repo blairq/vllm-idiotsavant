@@ -144,8 +144,14 @@ def test_caja_stdin():
     tarea = {"id": "lcb/x", "grupo": "lcb", "verif": v}
     bien = "```python\na, b = map(int, input().split())\nprint(a + b)\n```"
     mal = "```python\na, b = map(int, input().split())\nprint(a * b)\n```"
-    assert pq.corregir(tarea, bien, None)[0] == "ok"
-    assert pq.corregir(tarea, mal, None)[0] == "fallo"
+    r = pq.corregir(tarea, bien, None)
+    assert r[0] == "ok", r
+    r = pq.corregir(tarea, mal, None)
+    assert r[0] == "fallo" and "salida distinta" in r[1], r
+    lento = "```python\nwhile True:\n    pass\n```"
+    v["casos"] = v["casos"][:1]
+    r = pq.corregir(tarea, lento, None)
+    assert r[0] == "tiempo", r
     assert pq.corregir(tarea, "sin codigo", None)[0] == "sin_codigo"
 
 

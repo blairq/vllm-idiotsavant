@@ -82,7 +82,7 @@ def programa_python(codigo: str, verif: dict) -> str:
 CORREDOR_STDIN = r"""
 import json, subprocess, sys
 casos = json.load(open("casos.json"))
-tope = float(sys.argv[1])
+tope = float(open("tope.txt").read())
 for i, (entrada, esperada) in enumerate(casos):
     try:
         r = subprocess.run([sys.executable, "-I", "sol.py"], input=entrada,

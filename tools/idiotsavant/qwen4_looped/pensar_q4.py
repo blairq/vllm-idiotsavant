@@ -143,7 +143,7 @@ def corregir(tarea: dict, respuesta: str, datos: pathlib.Path | None
     elif v["tipo"] == "stdin":
         c = pensar_caja.correr(
             {"sol.py": codigo, "casos.json": json.dumps(v["casos"]),
-             "corredor.py": T.CORREDOR_STDIN},
+             "corredor.py": T.CORREDOR_STDIN, "tope.txt": str(T.SEG_CASO)},
             "corredor.py", T.tope_stdin(v), datos)
         if c.resultado == "fallo" and "tiempo" in c.salida:
             return "tiempo", c.salida.strip()[-200:], c.segundos
