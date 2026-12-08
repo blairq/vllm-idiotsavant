@@ -53,20 +53,44 @@ def tapadas(datos: pathlib.Path | None = None) -> list[pathlib.Path]:
     return [r for r in rutas if r.exists()]
 
 
+def armar(argv: list[str], montajes: list[tuple[pathlib.Path, str]],
+          datos: pathlib.Path | None, memoria: str = MEMORIA,
+          procesos: int = PROCESOS, chdir: str = "/tmp/caja",
+          tapar: tuple[pathlib.Path, ...] = (),
+          entorno: dict[str, str] | None = None) -> list[str]:
+    """La caja general: ``argv`` con ``montajes`` (origen, destino) de escritura sobre
+    un ``/tmp`` vacio, lo de ``tapadas`` y ``tapar`` tapado y sin red.
+
+    La red: ``--unshare-all`` deja a la caja en un espacio de nombres propio, solo con
+    ``lo``; el loopback de adentro no es el de la maquina. Para hablar con un servidor
+    de afuera se monta un socket unix (opencode_red.py: un relevo adentro de
+    127.0.0.1:PUERTO al socket, y del otro lado el proxy que graba y pasa al
+    servidor). ``entorno``: con ``--clearenv``, solo esas variables (y ``HOME``)."""
+    caja = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    for r in [*tapadas(datos), *(t for t in tapar if t.exists())]:
+        caja += ["--tmpfs", str(r)]
+    caja += ["--tmpfs", "/tmp"]
+    for origen, destino in montajes:
+        caja += ["--bind", str(origen), destino]
+    caja += ["--chdir", chdir, "--unshare-all", "--die-with-parent",
+             "--new-session"]
+    if entorno is None:
+        caja += ["--setenv", "HOME", "/tmp/caja"]
+    else:
+        caja += ["--clearenv"]
+        for k, v in {"HOME": "/tmp/caja", **entorno}.items():
+            caja += ["--setenv", k, v]
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+             "-p", f"MemoryMax={memoria}", "-p", "MemorySwapMax=0",
+             "-p", f"TasksMax={procesos}", "--"]
+    return scope + caja + argv
+
+
 def comando(carpeta: pathlib.Path, programa: str, datos: pathlib.Path | None,
             memoria: str = MEMORIA) -> list[str]:
     """El comando que corre ``programa`` (de ``carpeta``) dentro de la caja."""
-    caja = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    for r in tapadas(datos):
-        caja += ["--tmpfs", str(r)]
-    caja += ["--tmpfs", "/tmp", "--bind", str(carpeta), "/tmp/caja",
-             "--chdir", "/tmp/caja", "--unshare-all", "--die-with-parent",
-             "--new-session", "--setenv", "HOME", "/tmp/caja",
-             sys.executable, "-I", programa]
-    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-             "-p", f"MemoryMax={memoria}", "-p", "MemorySwapMax=0",
-             "-p", f"TasksMax={PROCESOS}", "--"]
-    return scope + caja
+    return armar([sys.executable, "-I", programa], [(carpeta, "/tmp/caja")], datos,
+                 memoria)
 
 
 def correr(archivos: dict[str, str], programa: str, tope: float,
