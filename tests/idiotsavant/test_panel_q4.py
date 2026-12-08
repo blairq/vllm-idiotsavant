@@ -177,3 +177,26 @@ def test_fila_larga_no_se_corta_y_va_un_renglon_por_rango(estados, tmp_path):
     texto = (tmp_path / "avance.log").read_text()
     assert "↳ r1: 29 de 29 capas SK-71" in texto
     assert p.resultados == [fila]
+
+
+def test_para_archivo_acorta_las_etiquetas_largas():
+    """La etiqueta de la candidata con dflash, ``+borr_`` y ``+tap_`` pasaba los 255
+    bytes en ``servidor_<etiqueta>_<sello>.log`` (OSError 36, corrida A del 08-12).
+    Larga: recortada en el medio con un hash de la entera, determinista y distinta
+    para otra etiqueta; corta: igual (los registros de hoy no se mueven)."""
+    import types
+
+    a = types.SimpleNamespace(modo="dflash", candidata=True, tap_hc="attn_in_next",
+                              borrador="/x/datos/t/q4-dflash2-v2-base", modelo=None)
+    llaves_q4.aplicar_candidata(a)
+    etiqueta = llaves_q4.configuracion(a)
+    assert "+borr_q4-dflash2-v2-base+tap_attn_in_next" in etiqueta
+    for e in (etiqueta, etiqueta + "+ficha", "x" * 400):
+        corto = panel_q4.para_archivo(e)
+        nombre = f"servidor_{corto}_20261208-062230.log"
+        assert len(nombre.encode()) <= 255 and len(corto.encode()) <= 200
+        assert panel_q4.para_archivo(e) == corto
+        assert corto[:20] == e[:20] and corto[-20:] == e[-20:]
+    assert panel_q4.para_archivo(etiqueta) != panel_q4.para_archivo(etiqueta + "+ficha")
+    for e in ("base", "dflash+hc_sk+tap_attn_in_next", "y" * 200):
+        assert panel_q4.para_archivo(e) == e

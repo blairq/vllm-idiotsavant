@@ -52,7 +52,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 import candado_gpu  # noqa: E402
 import llaves_q4  # noqa: E402
 import perfil_analisis_q4 as an  # noqa: E402
-from panel_q4 import Panel, al_fondo, bajar  # noqa: E402
+from panel_q4 import Panel, al_fondo, bajar, para_archivo  # noqa: E402
 from pruebas_q4 import (DOCUMENTO, PEDIDOS, Servidor, levantar,  # noqa: E402
                         prompt_ids, ultimo_error)
 
@@ -397,9 +397,9 @@ def main() -> None:
         return
 
     config = llaves_q4.configuracion(a)
-    trabajo = datos / "t" / "perfil" / config
+    trabajo = datos / "t" / "perfil" / para_archivo(config)
     trabajo.mkdir(parents=True, exist_ok=True)
-    avance = trabajo / f"avance_{config}.log"
+    avance = trabajo / f"avance_{para_archivo(config)}.log"
     if a.fondo:
         candado_gpu.antes_del_fondo()
     al_fondo(avance)
@@ -467,8 +467,8 @@ def main() -> None:
         llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos)
         texto_reg = registro.read_text(errors="replace")
         reg = an.memoria_del_registro(texto_reg)
-        base = datos / "t" / "perfil" / config.replace(
-            a.modo, "base", 1).split("+tap_")[0] / "perfil.json"
+        base = datos / "t" / "perfil" / para_archivo(config.replace(
+            a.modo, "base", 1).split("+tap_")[0]) / "perfil.json"
         if a.modo != "base" and base.exists() and "pesos_gib" in reg:
             pesos_base = json.loads(base.read_text()).get("memoria", {}).get(
                 "registro", {}).get("pesos_gib")

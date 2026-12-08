@@ -28,6 +28,27 @@ ESTADOS = candado_gpu.datos() / "t" / "estado"
 _PANELES: list["Panel"] = []
 
 
+MAX_ETIQUETA = 200
+
+
+def para_archivo(etiqueta: str, tope: int = MAX_ETIQUETA) -> str:
+    """La etiqueta de una corrida (``base+hc_sk+...``) como parte de un nombre de
+    archivo o carpeta. Si entra en ``tope`` bytes queda igual (los registros de hoy
+    siguen donde estaban); si no, el principio y el final con un hash corto de la
+    etiqueta entera en el medio: determinista y por debajo de los 255 bytes de un
+    nombre con su prefijo y sufijo. La etiqueta entera va en el panel."""
+    import hashlib
+
+    b = etiqueta.encode()
+    if len(b) <= tope:
+        return etiqueta
+    h = hashlib.sha1(b).hexdigest()[:10]
+    lado = (tope - len(h) - 2) // 2
+    ini = b[:lado].decode(errors="ignore")
+    fin = b[-lado:].decode(errors="ignore")
+    return f"{ini}~{h}~{fin}"
+
+
 def unidad_de(registro: pathlib.Path) -> str:
     """Nombre del scope de systemd de una prueba: ``q4-<registro>-<hora>``, con lo que
     systemd no acepta en un nombre de unidad cambiado por ``_``."""

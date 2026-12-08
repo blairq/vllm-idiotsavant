@@ -105,7 +105,15 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 import candado_gpu  # noqa: E402
 import kl_servido_q4  # noqa: E402
 import llaves_q4  # noqa: E402
-from panel_q4 import Panel, al_fondo, bajar, mmss, plano, ultima_linea  # noqa: E402
+from panel_q4 import (  # noqa: E402
+    Panel,
+    al_fondo,
+    bajar,
+    mmss,
+    para_archivo,
+    plano,
+    ultima_linea,
+)
 
 from vllm.idiotsavant.opciones import TAPS_HC  # noqa: E402
 from vllm.idiotsavant.opciones import tap_hc as tap_del_config  # noqa: E402
@@ -1491,7 +1499,7 @@ def _bateria_kl(s: "Servidor", a, kd: dict, fila: dict, datos: pathlib.Path,
         partes.append(arr)
     servido = {c: np.stack([x[c] for x in partes]) for c in partes[0]}
     sufijo = "" if kd["solo"] else f"+{nombre}"
-    salida = datos / "t" / "kl" / f"servido_{config}{sufijo}.npz"
+    salida = datos / "t" / "kl" / f"servido_{para_archivo(config + sufijo)}.npz"
     salida.parent.mkdir(parents=True, exist_ok=True)
     np.savez(salida, **servido, ventanas=ev[:W])
     p.etapa("puntaje kl" if kd["solo"] else f"puntaje kl {nombre}", 300)
@@ -1602,7 +1610,7 @@ def bateria_decode(s: "Servidor", a, kd: dict, prefill: dict, fila: dict,
                  f"de 1 token (esperados {W * (N - 1)}), {pasos - pasos1:.0f} de mas "
                  f"de 1 (esperados {W}: el prefill de cada ventana)")
     sufijo = ("" if kd["solo"] else f"+{nombre}") + f"+{que}"
-    salida = datos / "t" / "kl" / f"servido_{config}{sufijo}.npz"
+    salida = datos / "t" / "kl" / f"servido_{para_archivo(config + sufijo)}.npz"
     np.savez(salida, **servido, ventanas=ev[:W], desde=P - 1)
     p.etapa(f"puntaje kl {que}", 300)
     kl_servido_q4.puntaje(servido, kd, {**fila, "eval": f"{nombre}+{que}"}, k,
@@ -2020,8 +2028,8 @@ def main() -> None:
         referencia = fila_de_referencia(datos / "t" / "pruebas.tsv", a.igual_que)
     if a.fondo:
         candado_gpu.antes_del_fondo()
-    al_fondo(datos / "t" / f"avance_{nombre}.log")
-    panel = Panel(nombre, datos / "t" / f"avance_{nombre}.log")
+    al_fondo(datos / "t" / f"avance_{para_archivo(nombre)}.log")
+    panel = Panel(nombre, datos / "t" / f"avance_{para_archivo(nombre)}.log")
     # Sello de la corrida: el registro del servidor y los adjuntos lo llevan, para que
     # dos corridas de la misma configuracion no se pisen.
     a.sello, a.adjuntos = time.strftime("%Y%m%d-%H%M%S"), datos / "t" / "adj"
@@ -2062,7 +2070,7 @@ def main() -> None:
     if borrador is not None:
         os.environ["BORRADOR"] = str(borrador)
         panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc or 'el del config'})")
-    log = datos / "t" / f"servidor_{nombre}_{a.sello}.log"
+    log = datos / "t" / f"servidor_{para_archivo(nombre)}_{a.sello}.log"
     panel.anotar(f"sello        {a.sello}: servidor {log.name}, adjuntos en "
                  f"{a.adjuntos}")
     falla: BaseException | None = None

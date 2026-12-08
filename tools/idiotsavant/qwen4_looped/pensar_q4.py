@@ -55,7 +55,7 @@ import pensar_cortadas  # noqa: E402
 import pensar_chat  # noqa: E402
 import pensar_forma  # noqa: E402
 import pensar_tareas as T  # noqa: E402
-from panel_q4 import Panel, al_fondo, bajar  # noqa: E402
+from panel_q4 import Panel, al_fondo, bajar, para_archivo  # noqa: E402
 
 # Los que se pueden pedir. La plantilla (encoding_qwen4.py) admite off, low, high y
 # xhigh; medium y max los rechaza con ValueError (fila prompts MAL, no se mide).
@@ -676,14 +676,14 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
             return super()._post(ruta, cuerpo_con(ruta, cuerpo, self.extra), timeout,
                                  stream)
 
-    trabajo = salida / config
+    trabajo = salida / para_archivo(config)
     shutil.rmtree(trabajo, ignore_errors=True)
     trabajo.mkdir(parents=True)
     s = ServidorMuestreo(a.url, panel)
     if s.arriba():
         raise SystemExit(f"ya hay un servidor en {a.url}: bajarlo antes")
     llaves_q4.revisar_ram(panel)
-    registro = salida / f"servidor_{config}.log"
+    registro = salida / f"servidor_{para_archivo(config)}.log"
     proc = None
     try:
         extra = (pensar_chat.argumentos_servidor(a.parser)
@@ -821,7 +821,7 @@ def main() -> None:
                    + (f"_pp{a.presence_penalty}" if a.presence_penalty else ""))
     if a.via == "chat":
         config += f"+chat_{a.parser}"
-    registro = salida / f"avance_{config}.log"
+    registro = salida / f"avance_{para_archivo(config)}.log"
     if a.fondo:
         candado_gpu.antes_del_fondo()
     al_fondo(registro)

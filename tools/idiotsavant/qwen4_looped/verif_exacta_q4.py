@@ -47,7 +47,7 @@ import candado_gpu
 import kl_servido_q4
 import llaves_q4
 import numpy as np
-from panel_q4 import Panel, al_fondo, bajar
+from panel_q4 import Panel, al_fondo, bajar, para_archivo
 from pruebas_q4 import (
     Servidor,
     levantar,
@@ -487,7 +487,7 @@ def main() -> None:
     config = llaves_q4.configuracion(a) + (f"+vara{a.vara}" if a.vara else "")
     trabajo = datos / "t" / "verif"
     trabajo.mkdir(parents=True, exist_ok=True)
-    avance = trabajo / f"avance_{config}.log"
+    avance = trabajo / f"avance_{para_archivo(config)}.log"
     if a.fondo:
         candado_gpu.antes_del_fondo()
     al_fondo(avance)
@@ -524,10 +524,10 @@ def main() -> None:
     if s.arriba():
         raise SystemExit(f"ya hay un servidor en {a.url}: bajarlo antes")
     llaves_q4.revisar_ram(panel)
-    carpeta = trabajo / f"volcado_{config}"
+    carpeta = trabajo / f"volcado_{para_archivo(config)}"
     shutil.rmtree(carpeta, ignore_errors=True)
     proc = None
-    registro = trabajo / f"servidor_{config}_A.log"
+    registro = trabajo / f"servidor_{para_archivo(config)}_A.log"
     try:
         panel.anotar("arranque A de 2: dflash con el volcado de la verificacion")
         os.environ["VLLM_Q4_VERIF_VOLCAR"] = str(carpeta)
@@ -543,10 +543,10 @@ def main() -> None:
         del os.environ["VLLM_Q4_VERIF_VOLCAR"]
 
         panel.anotar("arranque B de 2: base, pasos de una fila por trace replay")
-        registro = trabajo / f"servidor_{config}_B.log"
+        registro = trabajo / f"servidor_{para_archivo(config)}_B.log"
         proc = levantar("base", registro, s, a.carga, ("--enable-trace-replay",))
         panel.etapa("referencia de una fila", 1200)
-        salida = trabajo / f"verif_{config}.npz"
+        salida = trabajo / f"verif_{para_archivo(config)}.npz"
         res = referencias(s, panel, capturas, 300,
                           lambda r: np.savez(salida, **juntar(r)), a.vara)
         todo = juntar(res)
