@@ -141,6 +141,10 @@ class Panel:
         self._archivo = para_archivo(self._id, 255 - len(".") - len(".tmp"))
         self._inicio = time.time()
         self._ruta = str(registro) if registro is not None else ""
+        # La carpeta queda fija al construir: el latido de un Panel de prueba que no
+        # se cerro publicaba en datos/t/estado cuando el fixture ya habia restaurado
+        # ESTADOS (avisos falsos "receta dejo de publicar").
+        self._estados = ESTADOS
         _PANELES.append(self)
         if registro is not None:
             registro.parent.mkdir(parents=True, exist_ok=True)
@@ -168,10 +172,10 @@ class Panel:
             "resultados": self._res[-60:],
         }
         try:
-            ESTADOS.mkdir(parents=True, exist_ok=True)
-            tmp = ESTADOS / f".{self._archivo}.tmp"
+            self._estados.mkdir(parents=True, exist_ok=True)
+            tmp = self._estados / f".{self._archivo}.tmp"
             tmp.write_text(json.dumps(estado))
-            os.replace(tmp, ESTADOS / f"{self._archivo}.json")
+            os.replace(tmp, self._estados / f"{self._archivo}.json")
         except OSError as e:
             print(f"no pude publicar el estado: {e}", file=sys.stderr)
 

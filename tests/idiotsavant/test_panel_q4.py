@@ -159,6 +159,19 @@ def test_las_pruebas_no_publican_donde_mira_testspane(tmp_path):
     assert candado_gpu.datos() / "t" / "estado" != panel_q4.ESTADOS
 
 
+def test_latido_tardio_publica_donde_se_armo_el_panel(tmp_path, monkeypatch):
+    """Un Panel sin cerrar (test_receta_corta_la_corrida_si_algo_es_mal sale por
+    SystemExit) latia despues de que el fixture restauraba ESTADOS y publicaba en
+    datos/t/estado: testspane avisaba «receta dejo de publicar»."""
+    apartada = panel_q4.ESTADOS
+    p = panel_q4.Panel("receta")
+    real = tmp_path / "estado_real"
+    monkeypatch.setattr(panel_q4, "ESTADOS", real)
+    p.dibujar()
+    assert not real.exists()
+    assert (apartada / f"{p._archivo}.json").exists()
+
+
 def test_fila_larga_no_se_corta_y_va_un_renglon_por_rango(estados, tmp_path):
     """La fila llave GDN de C2 (07-12) llegaba cortada justo en el dato del rango 1."""
     fila = ("llave GDN q8 ok VLLM_Q4_GDN_SK71_Q8=1: r0: 30 de 30 capas SK-71 con la "
