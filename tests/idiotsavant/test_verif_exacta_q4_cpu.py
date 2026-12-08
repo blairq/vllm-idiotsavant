@@ -85,7 +85,7 @@ class ServidorA:
             caminos.append(base + [t])
         filas_logits = torch.stack([self.logits(seq[:-1] + c) for c in caminos])
         lote = types.SimpleNamespace(
-            num_reqs=1, num_draft_tokens=n - 1, req_ids=["r"],
+            num_reqs=1, num_draft_tokens=n - 1, req_ids=[self.req],
             cu_num_logits_np=np.array([0, n]), logits_indices=torch.arange(n),
             positions=torch.tensor([p0 + len(c) - 1 for c in caminos]),
             input_ids=torch.tensor(toks))
@@ -103,6 +103,7 @@ class ServidorA:
             actual = hijos[0]
 
     def generar(self, nombre, ids, max_tokens, limite):
+        self.req = nombre
         seq = list(ids)
         while len(seq) - len(ids) < max_tokens:
             seq += self._paso(seq)
@@ -192,6 +193,50 @@ def test_lo_que_el_script_rechaza(tmp_path):
              **{c: v for c, v in _paso([3], [8], [-1]).items()})
     with pytest.raises(V.VolcadoMal, match="2 pedidos"):
         V.leer_volcado([tmp_path / "r0_000000.npz"])
+
+
+def _step(req, p0, toks):
+    p = _paso(list(range(p0, p0 + len(toks))), toks, list(range(-1, len(toks) - 1)))
+    p["req"] = req
+    return p
+
+
+def test_late_dump_goes_back_to_its_window_and_is_not_scored():
+    """The async scheduler can write a window's last step after its response came
+    back (2026-12-08, window 3: "root (pos 1393) is not the last accepted"). Steps are
+    regrouped by request; a step whose root is past the returned sequence is counted
+    as surplus and not scored."""
+    seq_a, seq_b = list(range(10)), list(range(100, 112))
+    tandas = [[_step("a", 4, seq_a[4:8])],
+              [_step("a", 10, [7, 7]), _step("b", 5, seq_b[5:9]),
+               _step("b", 9, seq_b[9:12])]]
+    a, b = V.repartir(tandas)
+    assert [p["req"] for p in a] == ["a", "a"] and len(b) == 2
+    assert V.sobra(a, seq_a) == 1 and V.sobra(b, seq_b) == 0
+    filas = V.armar_filas(a, seq_a)
+    assert {f["paso"] for f in filas} == {0}
+    with pytest.raises(V.VolcadoMal, match="mismo pedido"):
+        V.repartir([[_step("a", 4, [4])], [_step("a", 5, [5])]])
+
+
+def test_rows_carry_step_history_for_the_breakdown():
+    """avance = root advance since the previous dumped step; sin_borrador = steps
+    without drafts in between (they are not dumped): advance minus accepted rows."""
+    seq = list(range(20))
+    pasos = [_step("a", 2, [2, 3, 4, 99]),        # accepts 3 rows -> next root 5
+             _step("a", 6, [6, 98, 97, 96]),      # one draftless step in between
+             _step("a", 7, [7, 8, 9, 10])]
+    filas = V.armar_filas(pasos, seq)
+    r0 = [f for f in filas if f["fila"] == 0]
+    assert [(f["avance"], f["sin_borrador"]) for f in r0] == [(0, 0), (4, 1), (1, 0)]
+    m = {c: np.array([f[c] for f in filas]) for c in
+         ("fila", "paso", "avance", "sin_borrador", "aceptada")}
+    m.update(kl=np.linspace(0, 1, len(filas)), top1=np.ones(len(filas), bool),
+             ventana=np.zeros(len(filas), int))
+    out = V.analizar(m)
+    assert any(f.startswith("por fila 3: 3:") for f in out)
+    assert any(f.startswith("fila 0 tras avance 4: 1:") for f in out)
+    assert any(f.startswith("fila 0 tras pasos sin borradores: 1:") for f in out)
 
 
 def test_padres_de_lista():

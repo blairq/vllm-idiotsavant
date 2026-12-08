@@ -80,7 +80,34 @@ def leer_volcado(rutas: list[pathlib.Path]) -> list[dict]:
         if len(z["req_ids"]) != 1:
             raise VolcadoMal(f"{r.name}: {len(z['req_ids'])} pedidos en el paso (uno)")
         pasos.append({c: z[c] for c in ("pos", "tok", "padre", "top_ids", "top_lp")})
+        pasos[-1]["req"] = str(z["req_ids"][0])
     return pasos
+
+
+def repartir(tandas: list[list[dict]]) -> list[list[dict]]:
+    """Los pasos por pedido. ``tandas`` [w] son los pasos que aparecieron mientras
+    corria la ventana w; con el planificador asincrono el ultimo paso de una ventana puede
+    escribirse despues de que su respuesta volvio y caer en la tanda siguiente (la
+    ventana 3 del 08-12: «la raiz (pos 1393) no es el ultimo aceptado», 1393 > 1296 +
+    96). El pedido de la ventana w es el mas frecuente de su tanda; cada paso va a la
+    ventana de su pedido."""
+    from collections import Counter
+
+    reqs = []
+    for w, t in enumerate(tandas):
+        if not t:
+            raise VolcadoMal(f"ventana {w + 1}: sin pasos volcados")
+        reqs.append(Counter(p["req"] for p in t).most_common(1)[0][0])
+    if len(set(reqs)) != len(reqs):
+        raise VolcadoMal(f"dos ventanas con el mismo pedido: {reqs}")
+    out: list[list[dict]] = [[] for _ in tandas]
+    for t in tandas:
+        for p in t:
+            if p["req"] not in reqs:
+                raise VolcadoMal(f"paso de un pedido que no es de ninguna ventana: "
+                                 f"{p['req']}")
+            out[reqs.index(p["req"])].append(p)
+    return out
 
 
 def camino(padre: np.ndarray, i: int) -> list[int]:
@@ -96,25 +123,44 @@ def armar_filas(pasos: list[dict], secuencia: list[int]) -> list[dict]:
     """Una entrada por fila verificada: su camino (tokens desde la raiz), p0 (posicion
     de la raiz), si quedo en la secuencia (aceptada) y su top del volcado."""
     filas = []
+    p0_antes = acept_antes = None
     for n, p in enumerate(pasos):
         padre = p["padre"]
         raices = np.flatnonzero(padre < 0)
         if len(raices) != 1:
             raise VolcadoMal(f"paso {n}: {len(raices)} raices")
         p0 = int(p["pos"][raices[0]])
-        if p0 >= len(secuencia) or int(p["tok"][raices[0]]) != secuencia[p0]:
+        if p0 >= len(secuencia):
+            continue          # de sobra: despues del ultimo token devuelto (``sobra``)
+        if int(p["tok"][raices[0]]) != secuencia[p0]:
             raise VolcadoMal(f"paso {n}: la raiz (pos {p0}) no es el ultimo aceptado")
+        # avance desde el paso volcado anterior; los pasos sin borradores no se vuelcan:
+        # avance > aceptadas del anterior = hubo pasos de una fila en el medio
+        avance = 0 if p0_antes is None else p0 - p0_antes
+        sin_borr = 0 if p0_antes is None else avance - acept_antes
+        cuantas = 0
         for i in range(len(padre)):
             c = camino(padre, i)
             if c[0] != raices[0] or int(p["pos"][i]) != p0 + len(c) - 1:
                 raise VolcadoMal(f"paso {n} fila {i}: posicion {int(p['pos'][i])} "
                                  f"a profundidad {len(c) - 1} de {p0}")
             toks = [int(p["tok"][j]) for j in c]
+            acept = secuencia[p0:p0 + len(toks)] == toks
+            cuantas += int(acept)
             filas.append({
                 "paso": n, "fila": i, "p0": p0, "camino": c, "toks": toks,
-                "aceptada": secuencia[p0:p0 + len(toks)] == toks,
+                "aceptada": acept, "avance": avance, "sin_borrador": sin_borr,
+                "filas_paso": len(padre),
                 "top_ids": p["top_ids"][i], "top_lp": p["top_lp"][i]})
+        p0_antes, acept_antes = p0, cuantas
     return filas
+
+
+def sobra(pasos: list[dict], secuencia: list[int]) -> int:
+    """Pasos volcados despues del ultimo token devuelto (el planificador ya habia
+    lanzado el paso siguiente): no tienen referencia y no se puntuan."""
+    return sum(int(p["pos"][np.flatnonzero(p["padre"] < 0)[0]]) >= len(secuencia)
+               for p in pasos)
 
 
 def pedidos_referencia(filas: list[dict], secuencia: list[int]) -> list[dict]:
@@ -168,7 +214,12 @@ def puntuar(filas: list[dict], ref_ids: np.ndarray, ref_lp: np.ndarray) -> dict:
             "piso": top_lp[:, -1].copy()}
     kl, cob = kl_servido_q4.kl_recortada(ref_ids, ref_lp, otro, top_ids[:, 0])
     return {"kl": kl, "cobertura": cob, "top1": ref_ids[:, 0] == top_ids[:, 0],
-            "aceptada": np.array([f["aceptada"] for f in filas])}
+            "aceptada": np.array([f["aceptada"] for f in filas]),
+            **{c: np.array([f.get(c, 0) for f in filas], np.int32)
+               for c in ("paso", "fila", "p0", "avance", "sin_borrador", "filas_paso")},
+            "prof": np.array([len(f["camino"]) - 1 for f in filas], np.int32),
+            "ref_ids": ref_ids, "ref_lp": ref_lp, "ver_ids": top_ids,
+            "ver_lp": top_lp}
 
 
 def fila_panel(nombre: str, m: dict, sel: np.ndarray | None = None) -> tuple[bool, str]:
@@ -196,30 +247,85 @@ def fila_panel(nombre: str, m: dict, sel: np.ndarray | None = None) -> tuple[boo
 def generar_con_volcado(s, panel: Panel, ventanas: list[list[int]], carpeta,
                         tokens: int, limite_s: float) -> list[dict]:
     """Arranque A: una generacion greedy por ventana; sus pasos volcados."""
-    out = []
+    gen, tandas = [], []
     for w, ids in enumerate(ventanas):
-        antes = set(carpeta.glob("r*_*.npz"))
-        r = s.generar(f"ventana {w + 1}", ids, tokens, time.perf_counter() + limite_s)
-        nuevos = sorted(set(carpeta.glob("r*_*.npz")) - antes)
-        r0 = [x for x in nuevos if x.name.startswith("r0_")]
-        r1 = [x for x in nuevos if x.name.startswith("r1_")]
-        pasos = leer_volcado(r0)
+        antes = set(carpeta.glob("r0_*.npz"))
+        gen.append(s.generar(f"ventana {w + 1}", ids, tokens,
+                             time.perf_counter() + limite_s))
+        tandas.append(leer_volcado(sorted(set(carpeta.glob("r0_*.npz")) - antes)))
+    n0 = len(list(carpeta.glob("r0_*.npz")))
+    n1 = len(list(carpeta.glob("r1_*.npz")))
+    out = []
+    for w, (ids, r, pasos) in enumerate(zip(ventanas, gen, repartir(tandas))):
+        secuencia = list(ids) + list(r["ids"])
         filas_paso = [len(p["pos"]) for p in pasos]
-        bien = (r["generados"] >= MINIMO_GENERADOS and pasos
-                and len(r1) in (0, len(r0)))
+        de_sobra = sobra(pasos, secuencia)
+        bien = (r["generados"] >= MINIMO_GENERADOS and len(pasos) > de_sobra
+                and n1 in (0, n0))
         panel.anotar(
             f"volcado ventana {w + 1} {'ok ' if bien else 'MAL'} {len(ids)} de prompt, "
             f"{r['generados']} generados (min {MINIMO_GENERADOS}), {len(pasos)} pasos "
-            f"de verificacion, filas por paso {min(filas_paso, default=0)}.."
-            f"{max(filas_paso, default=0)}, rango 1: {len(r1)} archivos")
+            f"de verificacion ({de_sobra} de sobra, despues del ultimo token, sin "
+            f"puntuar), filas por paso {min(filas_paso, default=0)}.."
+            f"{max(filas_paso, default=0)}, rango 1: {n1} de {n0} archivos")
         if not bien:
             raise SystemExit(f"volcado de la ventana {w + 1} MAL")
-        out.append({"secuencia": list(ids) + list(r["ids"]), "pasos": pasos})
+        out.append({"secuencia": secuencia, "pasos": pasos})
     return out
 
 
-def referencias(s, panel: Panel, capturas: list[dict], limite_s: float) -> list[dict]:
-    """Arranque B: los pedidos de una fila por camino; el puntaje por ventana."""
+def juntar(res: list[dict]) -> dict:
+    """Los resultados de las ventanas en uno, con la columna ``ventana``."""
+    todo = {c: np.concatenate([m[c] for m in res]) for c in res[0]}
+    todo["ventana"] = np.concatenate([np.full(len(m["kl"]), w)
+                                      for w, m in enumerate(res)])
+    return todo
+
+
+def _resumen(kl: np.ndarray, top1: np.ndarray) -> str:
+    if len(kl) == 0:
+        return "0"
+    return (f"{len(kl)}: KL media {kl.mean():.2e} mediana {np.median(kl):.2e} max "
+            f"{kl.max():.2e}, top-1 {100 * top1.mean():.1f} %")
+
+
+def analizar(todo: dict) -> list[str]:
+    """Filas para separar estado mal retrocedido (crece con la ventana, depende de lo
+    aceptado antes) de una pieza que con T filas calcula distinto (depende de la fila
+    dentro del paso, no de la historia): por fila 0..T-1; la fila 0 (la raiz, el mismo
+    token que daria un decode de una fila) segun el avance del paso anterior y si hubo
+    pasos sin borradores en el medio; por cuarto de la ventana (orden de los pasos)."""
+    kl, t1 = todo["kl"], todo["top1"]
+    filas = []
+    for j in range(int(todo["fila"].max()) + 1):
+        s = todo["fila"] == j
+        filas.append(f"por fila {j}: {_resumen(kl[s], t1[s])}")
+    r0 = todo["fila"] == 0
+    for a in sorted(set(todo["avance"][r0].tolist())):
+        s = r0 & (todo["avance"] == a)
+        nombre = "primer paso" if a == 0 else f"avance {a}"
+        filas.append(f"fila 0 tras {nombre}: {_resumen(kl[s], t1[s])}")
+    s = r0 & (todo["sin_borrador"] > 0)
+    filas.append(f"fila 0 tras pasos sin borradores: {_resumen(kl[s], t1[s])}")
+    for w in sorted(set(todo["ventana"].tolist())):
+        sw = todo["ventana"] == w
+        pasos = todo["paso"][sw]
+        cortes = np.quantile(pasos, [0.25, 0.5, 0.75]) if len(pasos) else []
+        cuarto = np.searchsorted(cortes, todo["paso"], side="right")
+        partes = []
+        for q in range(4):
+            s = sw & (cuarto == q)
+            partes.append(f"{kl[s].mean():.1e}/{100 * t1[s].mean():.0f}%"
+                          if s.any() else "-")
+        filas.append(f"ventana {w + 1} por cuarto (KL media/top-1, todas las filas): "
+                     + " | ".join(partes))
+    return filas
+
+
+def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
+                guardar=None) -> list[dict]:
+    """Arranque B: los pedidos de una fila por camino; el puntaje por ventana.
+    ``guardar(resultados)`` se llama tras cada ventana (lo hecho queda en disco)."""
     antes = pasos_por_tamano(s.texto_metricas())
     resultados, n_pedidos, forzados = [], 0, 0
     for w, cap in enumerate(capturas):
@@ -242,6 +348,8 @@ def referencias(s, panel: Panel, capturas: list[dict], limite_s: float) -> list[
         m = puntuar(filas, ref_ids, ref_lp)
         panel.anotar(fila_panel(f"verif ventana {w + 1}", m)[1])
         resultados.append(m)
+        if guardar is not None:
+            guardar(resultados)
     despues = pasos_por_tamano(s.texto_metricas())
     uno, total = despues[0] - antes[0], despues[1] - antes[1]
     bien = total == forzados and uno >= forzados - n_pedidos
@@ -339,13 +447,14 @@ def main() -> None:
         registro = trabajo / f"servidor_{config}_B.log"
         proc = levantar("base", registro, s, a.carga, ("--enable-trace-replay",))
         panel.etapa("referencia de una fila", 1200)
-        res = referencias(s, panel, capturas, 300)
-        todo = {c: np.concatenate([m[c] for m in res]) for c in res[0]}
+        salida = trabajo / f"verif_{config}.npz"
+        res = referencias(s, panel, capturas, 300,
+                          lambda r: np.savez(salida, **juntar(r)))
+        todo = juntar(res)
         ok, fila = fila_panel("verif resumen", todo)
         panel.anotar(fila)
-        salida = trabajo / f"verif_{config}.npz"
-        np.savez(salida, **todo, ventana=np.concatenate(
-            [np.full(len(m["kl"]), w) for w, m in enumerate(res)]))
+        for f in analizar(todo):
+            panel.anotar(f"verif {f}")
         panel.anotar(f"resultado por fila en {salida}")
         if not ok:
             raise SystemExit("verif resumen MAL")
