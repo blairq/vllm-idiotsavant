@@ -417,9 +417,15 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
         assert num_accepted_tokens is not None
         # Accepted-token counts must follow the same request order as the
         # speculative state indices.
-        num_accepted_tokens = num_accepted_tokens[
-            spec_req_idx_cpu.to(num_accepted_tokens.device)
-        ]
+        if (
+            envs.VLLM_Q4_META_SIN_ESPERA
+            and spec_req_idx.device == num_accepted_tokens.device
+        ):
+            num_accepted_tokens = num_accepted_tokens[spec_req_idx]
+        else:
+            num_accepted_tokens = num_accepted_tokens[
+                spec_req_idx_cpu.to(num_accepted_tokens.device)
+            ]
 
         # Compute the conv-state slots for the non-spec decode/prefill split,
         # plus the initial-state masks and Triton causal_conv1d metadata.

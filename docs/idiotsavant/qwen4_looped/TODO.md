@@ -255,3 +255,65 @@ Fuera de la lista, anotados: all-gather de logits por pares locales (D −0,15);
 en W8 (GEMM bf16 584 µs); atención del borrador que crece con el contexto pese a la
 ventana de 2048 (57 → 500 µs, sin causa); taps `attn_in_next` sin relectura bf16
 (prefill −3,1 ms por trozo, D −0,1; pide recapturar y reentrenar).
+
+## Duplicar capas entre placas (análisis del 08-12)
+
+Decisión del dueño, textual: «el modelo entero por placa descartalo, la idea es solo
+usar ciertas partes y maximizar también KV». No es fila de DECISIONES todavía: no hay
+código.
+
+Descartado, con su porqué:
+
+- Modelo entero por placa: ~20,7 GiB de pesos por placa (estimado: hoy 11,72 GiB más
+  las mitades partidas), más 1,21 fuera de torch, 1,82 de activaciones y la KV: no entra
+  en 23,56 GiB; con un pedido la latencia empeora (estimado +1,9 ms el paso simple).
+- D3 de QEngine (trozos del prompt alternados entre placas con las capas enteras):
+  ~8 GiB por placa sacados de la KV.
+- Prefill en tubería por capas con media copia de expertos: ~4 GiB por placa de la KV.
+- lm_head duplicado: modelo y borrador leen en serie (el borrador espera el rechazo);
+  entero en una placa son ~1.000 µs contra 500 + 196 de reunir logits.
+- Borrador bf16 entero en cada placa: GEMM 584 → ~1.080 µs contra 188 µs de sumas
+  ahorradas (+0,3 ms el paso con DFlash2).
+- Verificación de 8 filas repartida 4 y 4: GDN y QSA encadenan filas de la misma
+  secuencia, la HC ya está replicada y limitada por ancho de banda (1.397 → 1.592 µs de
+  1 a 8 filas) y 80 sumas pasarían a 160 colectivos chicos.
+- Densos de atención/GDN duplicados con filas repartidas en el prefill: con un pedido
+  la GDN de la segunda mitad espera el estado de la primera (+~15,5 ms contra 16,5 ms de
+  la suma de atención ahorrada).
+- Router y embedding: el router ya está replicado; el embedding duplicado ahorra una
+  suma por paso (~10 µs) por 0,5 GB.
+
+Quedan (0 GB extra: repartir por filas lo que YA está replicado en las dos placas, solo
+en la lectura de prompt; ganancias ESTIMADAS sobre el trozo de 2048 de
+`datos/t/perfil/base+…+q4-w4r368-ple4/kernels.tsv`, 239 ms de GPU):
+
+- HC por filas (`nvidia/hyperconnection.py:97-126`, `disable_tp`): la suma de cada
+  subcapa pasa a reparto de la suma + reunión de la entrada de bloque int8 (mismos
+  bytes), y la HC (20,6 ms Triton + 14,9 + 13,3 ms de GEMM cuBLAS) y la A8 de entrada
+  (`sk42bf` 4,8 + `sk42bfr` 2,9 ms) se calculan una vez en vez de dos: (48,8 + 7,6) / 2
+  ≈ −28 ms por trozo (−12 %). Router en sus filas (`moe_q4.py:187`, cutlass 5,5 +
+  topk 0,5 ms) más reunir los top-k: ≈ −2,4 ms. Con DFlash2, reunir los 5 taps cuesta
+  ~+2 ms. Bit a bit posible si se fija el orden de la suma y el kernel de cuBLAS con
+  M = 1024.
+- Indexador de QSA por filas (`indexer_qsa.py:94-138`, replicado): (13,2 + 5,2 + 0,35)
+  / 2 ≈ −9,4 ms menos la reunión de índices (2–5 ms): −4 a −7 ms por trozo.
+- Acompañante: el prefill hoy no va en grafo (3.145 lanzamientos por trozo, grafos 0 en
+  `tablas.md`). Con la GPU ocupada 238,9 de 246,8 ms el ahorro directo es ≤ ~8 ms por
+  trozo, pero cuando la GPU baje con lo de arriba el host puede pasar a ser el tope.
+
+Caché de KV: hoy da 1.259.430 tokens (dflash) para `--max-num-seqs 1` y
+`--max-model-len 131072`, 9,61 veces lo que usa un pedido de 131k
+(`servidor.log` del perfil dflash del 08-12).
+
+Bloqueos para servir más de un pedido:
+
+- `tools/idiotsavant/qwen4_looped/servir_q4.sh:49`: `--max-num-seqs 1`; `ESTADO.md:91`:
+  nunca se sirvió con más de uno.
+- `vllm/idiotsavant/gdn_sk70_q4.py:258-261` (`filas_sk71`, error al cargar en
+  `:185-189`): SK-71 rechaza `--max-num-seqs` > 1 especulando («un paso podría mezclar
+  prefill y verificación»); DECISIONES 47: varios pedidos con T distinto, error.
+- `ESTADO.md:1391-1396`: fuera del modo align todos los pedidos usan el slot 0 de la
+  cinta; con varios pedidos especulando una pisaría a otra (sin probar).
+- Sin especular, SK-70 admite hasta 16 pedidos por paso
+  (`vllm/idiotsavant/gdn_sk70_q4.py:64`, `NMAX`; control en `:181`), sin correr nunca en
+  servicio.
