@@ -108,6 +108,8 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "loop": Herramienta("loop.py", False, "loop sobre la referencia"),
     "pensar_cortadas": Herramienta("pensar_cortadas.py", False,
                                    "cortadas de pensar_q4: loop literal o largo"),
+    "pensar_forma": Herramienta("pensar_forma.py", False,
+                                "forma y eleccion de las llamadas de pensar_q4"),
     "verificar_rotacion": Herramienta("verificar_rotacion.py", False,
                                       "rotacion en el modelo de juguete"),
     "ptx_recursos": Herramienta("../ptx_recursos.py", False,

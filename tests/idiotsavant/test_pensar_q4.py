@@ -352,3 +352,113 @@ def test_tsv_con_columnas_viejas(tmp_path):
     assert vieja["muestreo"] == ""
     assert (nueva["muestreo"], nueva["seed"], nueva["acierto"]) == ("ficha", "1",
                                                                     "0.5000")
+
+
+import pensar_forma as PF  # noqa: E402
+
+HERR = [{"type": "function", "function": {
+    "name": "f", "parameters": {"type": "object", "required": ["n"], "properties": {
+        "n": {"type": "integer"}, "s": {"type": "string"},
+        "l": {"type": "array"}}}}}]
+
+
+def llamada(nombre="f", **args):
+    cuerpo = "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in args.items())
+    return f"<tool_call>\n<function={nombre}>\n{cuerpo}</function>\n</tool_call>"
+
+
+def test_forma_buena_y_cada_mala():
+    """Cada defecto de forma da su motivo; una llamada buena, ninguno."""
+    bien = PF.forma("pienso", "Voy." + llamada(n=5, s="x y") + "<|im_end|>", HERR)
+    assert bien["malas"] == [] and bien["llamadas"] == [
+        {"nombre": "f", "args": {"n": 5, "s": "x y"}}]
+    casos = {
+        "dentro del pensamiento": ("<tool_call>", llamada(n=1)),
+        "sin cerrar": ("", llamada(n=1)[: -len("</tool_call>")]),
+        "no ofrecida": ("", llamada("g", n=1)),
+        "falta el requerido n": ("", llamada(s="a")),
+        "inventado": ("", llamada(n=1, z=2)),
+        "no es integer": ("", llamada(n="cinco")),
+        "no es array": ("", llamada(n=1, l="[1,")),
+        "despues de la ultima": ("", llamada(n=1) + " y listo"),
+        "entre llamadas": ("", llamada(n=1) + " eh " + llamada(n=2)),
+        "bloque mal formado": ("", "<tool_call>\nf(n=1)\n</tool_call>"),
+        "cuerpo mal formado": ("", "<tool_call>\n<function=f>\nn=1\n</function>\n"
+                                   "</tool_call>"),
+    }
+    for motivo, (pens, resp) in casos.items():
+        malas = PF.forma(pens, resp, HERR)["malas"]
+        assert any(motivo in m for m in malas), (motivo, malas)
+    sin = PF.forma("", llamada(n=1), None)["malas"]
+    assert any("sin herramientas ofrecidas" in m for m in sin)
+    rep = PF.forma("", llamada(n=1) + llamada(n=1) + llamada(n=2), HERR)
+    assert rep["repetidas"] == 1 and rep["malas"] == []
+
+
+def test_forma_con_el_parser_del_servidor():
+    """El parser qwen3_coder del fork saca lo mismo que la forma estricta."""
+    import candado_gpu
+
+    ruta = candado_gpu.datos() / "q4-tok-oficial"
+    if not ruta.exists():
+        pytest.skip(f"sin {ruta}")
+    from transformers import AutoTokenizer
+
+    tk = AutoTokenizer.from_pretrained(ruta, trust_remote_code=True)
+    tarea = {"id": "x", "grupo": "agente", "herramientas": HERR,
+             "verif": {"tipo": "llamadas", "modo": "primera", "esperadas": [
+                 {"nombre": "f", "args": {"n": {"igual": 5}}}]}}
+    a = PF.analizar(tarea, "", llamada(n=5, s="hola") + "<|im_end|>", tk)
+    assert a["malas"] == [] and a["eleccion"] == "ok", a
+
+
+def test_eleccion_razonable_y_detalle_bfcl():
+    agente = {t["id"]: t for t in T.de_agente("agente", T.AGENTE, T.SISTEMA)}
+    editar = agente["agente/editar_constante"]
+    lee = llamada("read_file", path="src/csvtool/config.py")
+    assert PF.eleccion(editar, lee)[0] == PF.RAZONABLE
+    assert PF.eleccion(editar, llamada("git_diff"))[0] == "fallo"
+    diff = agente["agente/ver_cambios"]
+    assert PF.eleccion(diff, llamada("bash", command="git status")
+                       + llamada("git_diff"))[0] == PF.RAZONABLE
+    assert PF.eleccion(diff, llamada("bash", command="rm -rf x"))[0] == "fallo"
+    assert PF.eleccion(diff, llamada("git_diff"))[0] == "ok"
+    bfcl = {"verif": {"tipo": "llamadas", "modo": "todas", "esperadas": [
+        {"nombre": "h.t", "args": {"event": {"en": ["WW2"]}}},
+        {"nombre": "h.f", "args": {"event": {"en": ["WW2"]},
+                                   "number": {"en": [1], "opcional": True}}}]}}
+    r, detalle = PF.eleccion(bfcl, llamada("h.t", event="WW2")
+                             + llamada("h.f", event="WW2", number=5))
+    assert r == "fallo"
+    assert detalle == "h.f: argumento number = 5, esperado uno de [1] o ausente"
+    r, detalle = PF.eleccion(bfcl, llamada("h.t", event="WW2"))
+    assert detalle == "no llama a h.f"
+
+
+def test_forma_filas_y_herramienta(tmp_path, capsys):
+    """La herramienta recalcula forma, eleccion y loops desde los adjuntos."""
+    tareas = T.de_agente("agente", T.AGENTE, T.SISTEMA)[:2]
+    (tmp_path / "tareas.jsonl").write_text(
+        "".join(json.dumps(t) + "\n" for t in tareas))
+    corrida = tmp_path / "corrida"
+    respuestas = {tareas[0]["id"]: llamada("list_dir", path="src") + "<|im_end|>",
+                  tareas[1]["id"]: llamada("search_code", pattern="normalize_header")
+                  + llamada("search_code", pattern="normalize_header")
+                  + " basura"}
+    (corrida / "adjuntos" / "high").mkdir(parents=True)
+    with (corrida / "resultados.jsonl").open("w") as f:
+        for t in tareas:
+            f.write(json.dumps({"id": t["id"], "grupo": "agente", "nivel": "high",
+                                "cortada": False}) + "\n")
+            (corrida / "adjuntos" / "high" / PC.nombre_adjunto(t["id"])).write_text(
+                f"# x\n\n=== pensamiento\nhmm\n\n=== respuesta\n"
+                f"{respuestas[t['id']]}\n")
+    PF.main([str(corrida), "--tareas", str(tmp_path / "tareas.jsonl"),
+             "--sin-servidor"])
+    salida = capsys.readouterr().out
+    assert "fila forma herramientas high   MAL 3 llamadas en 2 respuestas, 1 " \
+           "respuestas mal formadas" in salida
+    assert "texto despues de la ultima llamada" in salida
+    assert f"eleccion high/agente   ok 1, {PF.RAZONABLE} 1, fallo 0 de 2" in salida
+    assert f"llamadas identicas repetidas 1: {tareas[1]['id']} (1)" in salida
+    assert (corrida / "forma.jsonl").exists()

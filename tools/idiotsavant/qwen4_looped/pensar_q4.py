@@ -52,6 +52,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 import candado_gpu  # noqa: E402
 import pensar_caja  # noqa: E402
 import pensar_cortadas  # noqa: E402
+import pensar_forma  # noqa: E402
 import pensar_tareas as T  # noqa: E402
 from panel_q4 import Panel, al_fondo, bajar  # noqa: E402
 
@@ -85,6 +86,8 @@ FICHA = {
 }
 DEL_MODELO = ("temperature", "top_k", "top_p")
 MODELO_SERVIR = "q4-w4"  # el de servir_q4.sh sin --modelo
+# Cruce de cada respuesta con el parser de llamadas del servidor (pensar_forma).
+CRUCE_SERVIDOR = True
 
 
 def carpeta(datos: pathlib.Path) -> pathlib.Path:
@@ -373,6 +376,8 @@ def medir_tarea(s, tk, tarea: dict, nivel: str, ids: list[int], cierre: int,
         "resp": len(resp), "seg": seg, "seg_prueba": seg_prueba, "tg": r["tg"],
         "vueltas": vueltas(texto_pens),
         "corte": pensar_cortadas.clase(texto_pens, texto_resp) if cortada else "",
+        "forma": pensar_forma.analizar(tarea, texto_pens, texto_resp,
+                                       tk if CRUCE_SERVIDOR else None),
     }
 
 
@@ -406,6 +411,8 @@ def anotar_nivel(panel, nivel: str, filas: list[dict]) -> bool:
                      f"{rg['pens_mediana']:.0f} media {rg['pens_media']:.0f} | "
                      f"{rg['seg_tarea']:.1f} s/tarea")
     for fila in pensar_cortadas.filas([f for f in filas if f["cortada"]]):
+        panel.anotar(fila)
+    for fila in pensar_forma.filas(nivel, filas):
         panel.anotar(fila)
     return valido
 
