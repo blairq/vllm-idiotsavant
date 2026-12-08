@@ -516,6 +516,8 @@ def texto_entrada(ptx: str, rango: tuple[int, int]) -> list[str]:
     out = []
     for linea in ptx.splitlines()[rango[0] - 1:rango[1]]:
         s = re.sub(r"\s+", " ", linea.strip())
+        # las etiquetas llevan el numero de la funcion dentro de la unidad
+        s = re.sub(r"\$L__BB\d+_", "$L__BB_", s)
         if s and not s.startswith("//"):
             out.append(s)
     return out
@@ -528,6 +530,10 @@ def comparar(que: str, a: list[str], b: list[str], avisar: bool = False) -> bool
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     distintas = sum(max(i2 - i1, j2 - j1)
                     for t, i1, i2, j1, j2 in sm.get_opcodes() if t != "equal")
+    dif = candado_gpu.datos() / "t" / "ptx_marlin" / (
+        "dif_" + hashlib.sha256(que.encode()).hexdigest()[:8] + ".txt")
+    dif.write_text(que + "\n" + "\n".join(list(difflib.unified_diff(
+        a, b, "primero", "segundo", lineterm="", n=1))[:400]) + "\n")
     marca = "AVISO" if avisar else "MAL"
     fila(f"igual        {marca} {que}: {len(a)} contra {len(b)} lineas, "
          f"{distintas} distintas", mal=not avisar)
