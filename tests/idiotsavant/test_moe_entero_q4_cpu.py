@@ -233,10 +233,11 @@ def test_pesos_como_operando_a(capa, filas):
     """El formato de Marlin sirve tal cual como operando A de mma.m16n8k32 (16 columnas
     de pesos por 8 posiciones del bloque del MoE). ``fragmentos`` hace cada mma hilo
     por hilo con la disposicion de fragmentos de la instruccion: con las filas en A
-    (gate_up y down de hoy) da los bits de ``expertos``, y con los pesos en A (las
-    entradas ``a``) tambien, cada salida escrita una sola vez; con 3 filas, ademas,
-    los de la cuenta directa. Hasta 8 filas la segunda mitad de todo bloque es
-    relleno y son la mitad de las mma; con 16 se hacen las dos mitades."""
+    (gate_up y down) da los bits de ``expertos``, y con los pesos en A tambien, cada
+    salida escrita una sola vez; con 3 filas, ademas, los de la cuenta directa. Hasta
+    8 filas la segunda mitad de todo bloque es relleno y son la mitad de las mma; con
+    16 se hacen las dos mitades. El kernel con los pesos en A se probo en la placa
+    (mismos bits, sin ganancia) y se retiro: queda esto como registro de la cuenta."""
     entrada, c = capa
     r = np.random.default_rng(100 + filas)
     ids = _ruteo(r, filas)
@@ -305,8 +306,7 @@ def test_cota_de_torch_es_la_de_numpy(k, n, smax):
 # ------------------------------------------------------ contrato de punto flotante
 
 NVCC = pathlib.Path("/usr/local/cuda/bin/nvcc")
-ENTRADAS = ("sk94_moe_entero_gu", "sk94_moe_entero_down", "sk94_moe_entero_gu8",
-            "sk94_moe_entero_gua", "sk94_moe_entero_downa")
+ENTRADAS = ("sk94_moe_entero_gu", "sk94_moe_entero_down", "sk94_moe_entero_gu8")
 
 
 @pytest.mark.skipif(not NVCC.exists(), reason="necesita nvcc (no la placa)")
@@ -381,7 +381,7 @@ def cableado(monkeypatch):
 
 def test_al_cargar_valida_carga_los_kernels_y_activa(cableado):
     r = moe_entero_q4.al_cargar(_modelo(_marlin(), _marlin()))
-    assert cableado == ["gu", "down"] and moe_entero_q4.activo()
+    assert cableado == ["gu", "down", "gu8"] and moe_entero_q4.activo()
     # pesos en cero (|w4 - 8| = 8) y escalas en 1: 128 * grupos * 128 * 8
     assert r["capas"] == 2
     assert r["gu"] == {"max": 128 * 16 * 1024, "riesgo": 0,
@@ -440,9 +440,9 @@ def nucleo(monkeypatch, cableado):
         return (torch.zeros((gu.shape[0], 256), dtype=torch.int8),
                 torch.ones((gu.shape[0], 1)))
 
-    def sk94(entrada, q, esc, w, ws, orden, eids, npp, y, pesos=None, bloques=None):
-        pasos.append((f"sk94 {entrada}", q.shape[0], tuple(y.shape),
-                      None if pesos is None else tuple(pesos.shape)))
+    def sk94(entrada, q, esc, w, ws, orden, eids, npp, y, pesos=None, fino=False):
+        pasos.append((f"sk94 {entrada}{'8' if fino else ''}", q.shape[0],
+                      tuple(y.shape), None if pesos is None else tuple(pesos.shape)))
         return y
 
     def marlin(q, c, *a, **k):
@@ -473,10 +473,11 @@ def test_moe_nucleo_va_por_sk94_hasta_16_filas(nucleo):
     # sin activar: Marlin, como hoy
     assert nucleo(1) == [("router_sk", 1), *marlin(1)]
     moe_entero_q4._ACTIVO.append(True)
-    for t in (1, 8, 16):
+    # gate_up con 1 y 2 filas va por la entrada de K partida entre los 8 warps
+    for t in (1, 2, 3, 8, 16):
         assert nucleo(t) == [
             ("router_sk", t),
-            ("sk94 gu", t, (9 * t, 512), None),
+            (f"sk94 gu{'8' if t <= 2 else ''}", t, (9 * t, 512), None),
             ("sk94 down", 9 * t, (9 * t, 2048), (t, 9)),
         ]
     assert nucleo(17) == [("router_fork", 17), *marlin(17)]

@@ -639,7 +639,8 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
     c1 = torch.empty((T * SLOTS, 2 * N), dtype=x.dtype, device=x.device)
     if entero:
         moe_entero_q4.expertos_cuda(
-            "gu", q1, e1, w1, m["w1_scale"], orden, eids, npp, c1
+            "gu", q1, e1, w1, m["w1_scale"], orden, eids, npp, c1,
+            fino=T <= moe_entero_q4.FILAS_GU8,
         )
     else:
         c1 = ops.moe_wna16_marlin_gemm(

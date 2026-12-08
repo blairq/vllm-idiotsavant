@@ -70,9 +70,10 @@
 // shared). El SASS junta de a dos los fp32 -> bf16 (F2FP.BF16.PACK_AB) y los productos bf16 (HFMA2).
 //
 //
-// gate_up con K partida entre los 8 warps (sk94_moe_entero_gu8; no la usa el modelo: solo la
-// prueba de placa, con fino=True; 08-12 en la placa: los bits de gate_up con 1, 2, 3, 8 y 16 filas,
-// 118 registros, 32 KB de compartida): una tarea por BLOQUE de CUDA. Cada warp
+// gate_up con K partida entre los 8 warps (sk94_moe_entero_gu8; el modelo la usa con 1 y 2 filas,
+// moe_entero_q4.FILAS_GU8; 08-12 en la placa: los bits de gate_up con 1, 2, 3, 8 y 16 filas y
+// 8,77 us contra 11,38 con 1 fila, 14,12 contra 16,23 con 2, igual o peor con 4 o mas;
+// 128 registros, 32 KB de compartida): una tarea por BLOQUE de CUDA. Cada warp
 // hace 2 de los 16 grupos y deja sus 16 enteros int32 por hilo y por grupo en memoria compartida
 // (red[16][32][16], 32 KB; cada hilo lee solo la columna de su lane); una barrera; despues el warp
 // w suma los 16 grupos por su escala en int64 para la fila h = w / 4 y la palabra bb = w % 4 de su
@@ -81,42 +82,18 @@
 // pocas tareas (1 fila: 144) trabajan los 8 warps de cada bloque en vez de 1.
 // Punto flotante por hilo: 2 s64 -> fp32, 2 productos, 2 fp32 -> bf16 (medido: SASS conversion=3).
 //
-//
-// Los PESOS como operando A (sk94_moe_entero_gua, sk94_moe_entero_downa; no las usa el modelo
-// todavia: solo las pruebas, con variante="a"). En mma.sync.m16n8k32 el operando A es de 16 x 32 y
-// el B de 32 x 8. Arriba las filas de la entrada van en A (16 posiciones) y los pesos en B (8
-// columnas por mma: 4 mma por bloque de K para las 32 columnas del tramo). Con 8 filas o menos,
-// ningun experto tiene mas de 8 posiciones y la segunda mitad de su bloque del MoE es relleno: se
-// dan vuelta los operandos, 16 COLUMNAS de pesos en A y 8 posiciones en B: 2 mma por bloque de K.
-// El formato de Marlin sirve tal cual: la palabra b del uint4 del lane (g, t) tiene la columna 8b + g
-// con k = 4t..4t+3 en los nibbles pares y 16+4t.. en los impares, que es justo un registro de A
-// (fila g del mosaico) y el de 16 mas adelante. Mosaico m (0 o 1), filas 0-7 = columnas 8(2m) + g,
-// filas 8-15 = columnas 8(2m + 1) + g:
-//   a0 = bajos(w[2m]), a1 = bajos(w[2m + 1]), a2 = altos(w[2m]), a3 = altos(w[2m + 1])
-//   b0 = q[fila de la posicion g][kb*32 + 4t..], b1 = q[igual][kb*32 + 16 + 4t..]
-//   c0, c1 = columna 8(2m) + g, posiciones 2t y 2t + 1; c2, c3 = columna 8(2m + 1) + g
-// Las escalas de las columnas 8bb + g estan en el uint4 de shorts 8 (g >> 1): palabra bb, mitad
-// baja si g es par. Un bloque del MoE se hace por mitades (posiciones 0-7 y 8-15); una mitad sin
-// ninguna posicion valida se saltea (voto del warp), asi que con 9 a 16 filas tambien da bien
-// (4 mma por bloque de K, como arriba). Misma suma entera, misma conversion: los MISMOS bits que
-// gate_up y down (demostrado sin placa en sk94_emu.py: `fragmentos`, que hace cada mma con la
-// disposicion de fragmentos de la instruccion, contra la cuenta directa).
-// Los pesos se leen de a 2 bloques de K con 2 de adelanto (16 registros en vez de 32) y hay 8
-// acumuladores s64 y 8 s32 por hilo en vez de 16 y 16. Cada salida la escribe un solo hilo (16 bits).
-// Con __launch_bounds__(256, 3) ptxas las deja en 80 registros sin derrame (08-12): entran 3
-// bloques de 256 hilos por SM (la grilla la elige el que lanza; cualquiera da los mismos bits).
-// Punto flotante por mitad: 8 s64 -> fp32, 8 productos, 8 fp32 -> bf16; en down 2 pesos y 8 __hmul.
+// Probado y retirado (08-12, commit 40d6cf26cc; docs/idiotsavant/qwen4_looped/ptx/
+// sk94_moe_entero.md): los pesos como operando A de la mma (16 columnas por 8 posiciones, la mitad
+// de las mma hasta 8 filas, 80 registros, 3 bloques por SM). Mismos bits en la placa y ninguna
+// ganancia: con 4 filas o mas el tiempo lo pone la lectura de los pesos (unos 0,8 MB por bloque
+// del MoE), no las mma. La emulacion por fragmentos quedo en sk94_emu.py.
 //
 // PTX-FP sk94_moe_entero_gu: aritmetica=16 conversion=32 movimiento=2
 // PTX-FP sk94_moe_entero_down: aritmetica=32 conversion=34 movimiento=4
 // PTX-FP sk94_moe_entero_gu8: aritmetica=2 conversion=4 movimiento=1
-// PTX-FP sk94_moe_entero_gua: aritmetica=8 conversion=16 movimiento=2
-// PTX-FP sk94_moe_entero_downa: aritmetica=16 conversion=18 movimiento=4
 // SASS-FP sk94_moe_entero_gu: aritmetica=16 conversion=24
 // SASS-FP sk94_moe_entero_down: aritmetica=24 conversion=29
 // SASS-FP sk94_moe_entero_gu8: aritmetica=2 conversion=4
-// SASS-FP sk94_moe_entero_gua: aritmetica=8 conversion=16
-// SASS-FP sk94_moe_entero_downa: aritmetica=16 conversion=18
 
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -358,123 +335,6 @@ __device__ __forceinline__ void cuerpo8(const int8_t* __restrict__ q, const floa
     }
 }
 
-// Los PESOS como operando A (ver la cabecera): por mitad del bloque del MoE (8 posiciones), dos mma
-// por bloque de K para las 32 columnas del tramo. U = bloques de K por lectura adelantada (los
-// pesos de la unidad siguiente quedan pedidos mientras se hace la actual).
-template <int K, int N, int LOG_NCC, int TOPK, int CON_PESO, int U>
-__device__ __forceinline__ void cuerpo_a(const int8_t* __restrict__ q, const float* __restrict__ esc,
-                                         const uint4* __restrict__ wq,
-                                         const unsigned short* __restrict__ ws,
-                                         const int* __restrict__ orden, const int* __restrict__ eids,
-                                         const int* __restrict__ npp,
-                                         const float* __restrict__ pesos,
-                                         unsigned short* __restrict__ y, int M) {
-    constexpr int GRUPOS = K / 128, NCC = N / 32, UPG = 4 / U, UNIDADES = K / 32 / U;
-    static_assert((1 << LOG_NCC) == NCC && K % 128 == 0 && N % 32 == 0, "forma");
-    static_assert(U * UPG == 4 && UNIDADES >= 2, "U = 1, 2 o 4 bloques de K por lectura");
-    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
-    const int g = lane >> 2, t = lane & 3;
-    if (M <= 0) return;
-    const int nb = min(max(__ldg(npp) >> 4, 0), BLOQUES_MAX);
-    const int tareas = nb << LOG_NCC;
-    const int paso = (int)gridDim.x * WARPS;
-    const unsigned validas = (unsigned)M * TOPK;
-
-    for (int tarea = wp * (int)gridDim.x + (int)blockIdx.x; tarea < tareas; tarea += paso) {
-        const int b = tarea >> LOG_NCC, cc = tarea & (NCC - 1);
-        const int e = __ldg(eids + b);
-        if ((unsigned)e >= EXPERTOS) continue;
-        const uint4* we = wq + (size_t)e * (K / 32 * N) + cc * 32 + lane;
-        // las escalas de las columnas 8bb + g: un uint4, palabra bb, mitad baja si g es par
-        const uint4* se = reinterpret_cast<const uint4*>(ws + (size_t)e * (GRUPOS * N) + cc * 32 +
-                                                         8 * (g >> 1));
-        const int corre = 16 * (g & 1);
-
-#pragma unroll 1
-        for (int mitad = 0; mitad < 2; ++mitad) {
-            const int* ob = orden + b * 16 + mitad * 8;
-            // operando B: la posicion g de la mitad (columna g del mosaico), k de este hilo
-            const int pg = __ldg(ob + g);
-            const bool vg = (unsigned)pg < validas;
-            if (!__any_sync(0xFFFFFFFFu, vg)) continue;  // igual para todo el warp
-            const int mkg = vg ? -1 : 0;
-            const int* fa = reinterpret_cast<const int*>(q + (size_t)(vg ? pg / TOPK : 0) * K);
-
-            uint4 w0[U], w1[U];
-#pragma unroll
-            for (int j = 0; j < U; ++j) {
-                w0[j] = cargar(we + (size_t)j * N);
-                w1[j] = cargar(we + (size_t)(U + j) * N);
-            }
-
-            long long acc[4][2];  // [columna 8bb + g][posicion 2t + k]
-#pragma unroll
-            for (int bb = 0; bb < 4; ++bb) acc[bb][0] = acc[bb][1] = 0;
-
-#pragma unroll 1
-            for (int gr = 0; gr < GRUPOS; ++gr) {
-                const uint4 sv = __ldg(se + (size_t)gr * (N / 8));
-                int c[2][4];
-#pragma unroll
-                for (int m = 0; m < 2; ++m) c[m][0] = c[m][1] = c[m][2] = c[m][3] = 0;
-#pragma unroll
-                for (int u = 0; u < UPG; ++u) {
-                    const int un = gr * UPG + u;
-#pragma unroll
-                    for (int j = 0; j < U; ++j) {
-                        const int kb = un * U + j;
-                        const int b0 = __ldg(fa + kb * 8 + t) & mkg;
-                        const int b1 = __ldg(fa + kb * 8 + 4 + t) & mkg;
-                        const uint4 w = w0[j];
-                        // filas 0-7 del mosaico: columnas 8bb + g; filas 8-15: 8(bb + 1) + g
-                        mma_s8(c[0], con_signo(w.x & 0x0F0F0F0Fu), con_signo(w.y & 0x0F0F0F0Fu),
-                               con_signo((w.x >> 4) & 0x0F0F0F0Fu),
-                               con_signo((w.y >> 4) & 0x0F0F0F0Fu), b0, b1);
-                        mma_s8(c[1], con_signo(w.z & 0x0F0F0F0Fu), con_signo(w.w & 0x0F0F0F0Fu),
-                               con_signo((w.z >> 4) & 0x0F0F0F0Fu),
-                               con_signo((w.w >> 4) & 0x0F0F0F0Fu), b0, b1);
-                    }
-#pragma unroll
-                    for (int j = 0; j < U; ++j) w0[j] = w1[j];
-                    if (un + 2 < UNIDADES) {
-#pragma unroll
-                        for (int j = 0; j < U; ++j)
-                            w1[j] = cargar(we + (size_t)((un + 2) * U + j) * N);
-                    }
-                }
-                const unsigned sw[4] = {sv.x, sv.y, sv.z, sv.w};
-#pragma unroll
-                for (int m = 0; m < 2; ++m) {
-                    const int s0 = (int)((sw[2 * m] >> corre) & 0xFFFFu);
-                    const int s1 = (int)((sw[2 * m + 1] >> corre) & 0xFFFFu);
-                    acc[2 * m][0] += (long long)c[m][0] * s0;
-                    acc[2 * m][1] += (long long)c[m][1] * s0;
-                    acc[2 * m + 1][0] += (long long)c[m][2] * s1;
-                    acc[2 * m + 1][1] += (long long)c[m][3] * s1;
-                }
-            }
-
-            // salida: posiciones 2t y 2t + 1 de la mitad, columnas cc*32 + 8bb + g
-#pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                const int p = __ldg(ob + 2 * t + k);
-                if ((unsigned)p >= validas) continue;
-                const float es = __ldg(esc + p / TOPK);
-                __nv_bfloat16 peso;
-                if constexpr (CON_PESO) peso = __float2bfloat16_rn(__ldg(pesos + p));
-                unsigned short* dst = y + (size_t)p * N + cc * 32 + g;
-#pragma unroll
-                for (int bb = 0; bb < 4; ++bb) {
-                    __nv_bfloat16 v =
-                        __float2bfloat16_rn(__fmul_rn(__ll2float_rn(acc[bb][k]), es));
-                    if constexpr (CON_PESO) v = __hmul(v, peso);
-                    dst[8 * bb] = __bfloat16_as_ushort(v);
-                }
-            }
-        }
-    }
-}
-
 // Comun: q int8 [M, K] contiguo, alineado a 4 bytes; esc fp32 [M]; wq pesos Marlin W4A8 de los 257
 // expertos [257, K/16, 2N] int32, alineado a 16 bytes; ws escalas [257, K/128, N] de 16 bits, alineado
 // a 16 bytes; orden int32 [>= 4192] (posiciones p = fila * TOPK + slot, relleno >= M * TOPK), eids
@@ -507,22 +367,4 @@ sk94_moe_entero_down(const int8_t* __restrict__ q, const float* __restrict__ esc
                      const int* __restrict__ npp, const float* __restrict__ pesos,
                      unsigned short* __restrict__ y, int M) {
     cuerpo<256, 2048, 6, 1, 1>(q, esc, wq, ws, orden, eids, npp, pesos, y, M);
-}
-
-// gate_up y down con los pesos como operando A: mismos argumentos y mismos bits que las de arriba.
-extern "C" __global__ void __launch_bounds__(WARPS * 32, 3)
-sk94_moe_entero_gua(const int8_t* __restrict__ q, const float* __restrict__ esc,
-                    const uint4* __restrict__ wq, const unsigned short* __restrict__ ws,
-                    const int* __restrict__ orden, const int* __restrict__ eids,
-                    const int* __restrict__ npp, unsigned short* __restrict__ y, int M) {
-    cuerpo_a<2048, 512, 4, 9, 0, 2>(q, esc, wq, ws, orden, eids, npp, nullptr, y, M);
-}
-
-extern "C" __global__ void __launch_bounds__(WARPS * 32, 3)
-sk94_moe_entero_downa(const int8_t* __restrict__ q, const float* __restrict__ esc,
-                      const uint4* __restrict__ wq, const unsigned short* __restrict__ ws,
-                      const int* __restrict__ orden, const int* __restrict__ eids,
-                      const int* __restrict__ npp, const float* __restrict__ pesos,
-                      unsigned short* __restrict__ y, int M) {
-    cuerpo_a<256, 2048, 6, 1, 1, 2>(q, esc, wq, ws, orden, eids, npp, pesos, y, M);
 }

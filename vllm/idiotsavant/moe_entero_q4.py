@@ -37,6 +37,9 @@ from vllm.logger import init_logger
 log = init_logger(__name__)
 
 EXPERTOS, GRUPO, FILAS_MAX, SLOTS = 257, 128, 16, 9
+# hasta estas filas, gate_up va con K partida entre los 8 warps (mismos bits; en la
+# placa el 08-12: 8,77 contra 11,38 us con 1 fila, 14,12 contra 16,23 con 2; con 4, no)
+FILAS_GU8 = 2
 BLOQUES_MAX, BLOQUES_POR_SM = 262, 2
 # entrada -> (K, N, posiciones por fila de la entrada)
 FORMAS = {"gu": (2048, 512, SLOTS), "down": (256, 2048, 1)}
@@ -201,7 +204,7 @@ def al_cargar(modelo: nn.Module) -> dict:
                   len(fallas), "; ".join(fallas[:8]))
         raise ValueError(f"[Q4 MOE ENTERO] {len(fallas)} capas MoE que SK-94 no puede "
                          f"servir (VLLM_Q4_MOE_ENTERO=1): {fallas[0]}")
-    for entrada in FORMAS:
+    for entrada in (*FORMAS, "gu8"):
         _kernel(entrada)
     _ACTIVO.append(True)
     log.info(
@@ -236,15 +239,13 @@ def expertos_cuda(
     pesos: torch.Tensor | None = None,
     bloques: int | None = None,
     fino: bool = False,
-    variante: str = "",
 ) -> torch.Tensor:
     """SK-94 ``entrada`` ("gu" o "down"): escribe en ``y`` [M * TOPK, N] bf16 las filas
     de las posiciones validas de ``orden``. q int8 [M, K]; esc fp32 [M] o [M, 1]; w y
     ws de los 257 expertos; orden, eids, npp del router; pesos fp32 [M] (solo down).
     ``bloques``: otra grilla (da los mismos bits; para las pruebas). ``fino`` (solo
-    "gu", solo las pruebas: el modelo no lo usa): la entrada con K partida entre los 8
-    warps del bloque, que da los mismos bits. ``variante`` "a" (solo las pruebas, por
-    ahora): los pesos como operando A de la mma, que da los mismos bits."""
+    "gu"; el modelo lo pide hasta ``FILAS_GU8`` filas): la entrada con K partida entre
+    los 8 warps del bloque, que da los mismos bits."""
     k, n, topk = FORMAS[entrada]
     m = q.shape[0]
     assert q.dtype == torch.int8 and q.shape[1] == k and q.is_contiguous()
@@ -263,15 +264,8 @@ def expertos_cuda(
         assert pesos is not None and pesos.dtype == torch.float32
         assert pesos.numel() == m and pesos.is_contiguous()
         args.append(pesos)
-    if fino:
-        assert entrada == "gu", entrada
-        _kernel("gu8").lanzar((g, 1), [*args, y, m])
-        return y
-    if variante:
-        assert variante == "a", variante
-        _kernel(entrada + variante).lanzar((g, 1), [*args, y, m])
-        return y
-    _kernel(entrada).lanzar((g, 1), [*args, y, m])
+    assert not fino or entrada == "gu", entrada
+    _kernel("gu8" if fino else entrada).lanzar((g, 1), [*args, y, m])
     if entrada not in _visto:
         _visto.add(entrada)
         log.info("[Q4 MOE ENTERO] rango %d: primer SK-94 %s (%d filas de entrada)",
