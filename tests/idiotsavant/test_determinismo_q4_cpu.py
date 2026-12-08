@@ -55,25 +55,48 @@ def test_igual_a_la_referencia_con_empates_y_largos(semilla):
 
 
 @pytest.mark.parametrize("semilla", [0, 1, 2, 3])
-def test_claves_igual_bit_a_bit_a_la_estable(semilla):
-    """topk_estable_claves (topk sobre claves unicas) da lo mismo que topk_estable
-    (sort estable de toda la fila): muchos empates en 0.0 y en pocos niveles, -0.0
-    mezclado con +0.0, negativos, columnas de mas fuera de largo con basura enorme,
-    largos 0, < k, = k, > k y toda la fila; tambien k mayor que las columnas."""
+def test_emulacion_sk95_igual_bit_a_bit_a_la_estable(semilla):
+    """La emulacion de SK-95 (umbral por conteo en tres pasadas, empates por indice
+    menor) da lo mismo que topk_estable (sort estable de toda la fila): muchos empates
+    en 0.0 y en pocos niveles, -0.0 mezclado con +0.0, negativos, -inf, columnas de mas
+    fuera de largo con basura (NaN, enormes), largos negativos, 0, < k, = k, > k, toda
+    la fila y mas que las columnas; tambien k mayor que las columnas."""
+    import sk95_emu
+
     g = torch.Generator().manual_seed(semilla)
-    rows, cols = 9, 700
-    niveles = torch.tensor([0.0, -0.0, 0.5, 1.0, 3.25, -2.0, 1e-30])
+    rows, cols = 11, 700
+    niveles = torch.tensor([0.0, -0.0, 0.5, 1.0, 3.25, -2.0, 1e-30, float("-inf")])
     logits = niveles[torch.randint(0, len(niveles), (rows, cols), generator=g)]
     logits[:, 600:] = torch.where(torch.rand(rows, 100, generator=g) < 0.5,
                                   float("nan"), 1e30)  # fuera de largo
-    lengths = torch.tensor([0, 1, 63, 64, 65, 200, 599, 600, 600], dtype=torch.int32)
+    lengths = torch.tensor([-3, 0, 1, 63, 64, 65, 200, 599, 600, 600, 600],
+                           dtype=torch.int32)
     for k in (64, 512, 1000):
         a = torch.empty((rows, k), dtype=torch.int32)
-        b = torch.empty((rows, k), dtype=torch.int32)
-        Q.topk_estable(logits, lengths, k, a)
-        Q.topk_estable_claves(logits, lengths, k, b)
-        assert torch.equal(a, b), k
-        assert np.array_equal(b.numpy(), _ref(logits.numpy(), lengths.numpy(), k))
+        Q.topk_estable(logits, lengths.clamp(min=0), k, a)
+        e = sk95_emu.seleccion(logits.numpy(), lengths.numpy(), k)
+        assert np.array_equal(a.numpy(), e), k
+        assert np.array_equal(e, _ref(logits.numpy(), lengths.clamp(min=0).numpy(), k))
+    # toda la fila con valores distintos y largo mayor que las columnas
+    distintos = torch.randn(3, cols, generator=g)
+    largos = torch.tensor([cols, cols + 50, 650], dtype=torch.int32)
+    a = torch.empty((3, 512), dtype=torch.int32)
+    Q.topk_estable(distintos, largos, 512, a)
+    assert np.array_equal(a.numpy(), sk95_emu.seleccion(distintos.numpy(),
+                                                        largos.numpy(), 512))
+
+
+def test_emulacion_sk95_con_nan_dentro_del_largo():
+    """NaN dentro del largo: torch.sort descendente los pone primero (empate por indice
+    menor); la clave de SK-95 los pone arriba de +inf."""
+    import sk95_emu
+
+    fila = torch.tensor([[1.0, float("nan"), float("inf"), 2.0, float("nan"), -0.0,
+                          0.0, 5.0]])
+    for k in (1, 2, 3, 5):
+        a = torch.empty((1, k), dtype=torch.int32)
+        Q.topk_estable(fila, torch.tensor([8], dtype=torch.int32), k, a)
+        assert np.array_equal(a.numpy(), sk95_emu.seleccion(fila.numpy(), [8], k)), k
 
 
 def test_menos_columnas_que_k():
