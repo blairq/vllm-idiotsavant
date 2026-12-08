@@ -76,6 +76,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
     "opencode": ("test_opencode_q4.py",),
     "dflash2_entrenar": ("test_dflash2_entrenar_cpu.py",),
     "fabrica": ("test_fabrica_q4.py",),
+    "rsi": ("test_rsi_q4_cpu.py",),
     "ajuste": ("test_ajuste_datos_q4_cpu.py", "test_entrenar_ajuste_q4_cpu.py",
                "test_ajuste_repartido_q4_cpu.py"),
     "ple_lugar": ("test_ple_lugar_q4_cpu.py", "test_ple_int4_q4.py",
@@ -176,6 +177,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "entrenar_ajuste": Herramienta("entrenar_ajuste_q4.py", True,
                                    "LoRA del ajuste (--modo una-placa o repartido)",
                                    modelo=True),
+    "rsi": Herramienta("rsi_q4.py", False,
+                       "RSI: chequear, estimar, estado, resumen, op y correr "
+                       "--simular (correr con el modelo va con su --fondo)"),
     "fusionar_ajuste": Herramienta("fusionar_ajuste_q4.py", False,
                                    "adaptador LoRA -> base bf16 fusionada"),
 }

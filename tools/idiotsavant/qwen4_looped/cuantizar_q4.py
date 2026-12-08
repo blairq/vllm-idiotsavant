@@ -392,9 +392,42 @@ def huella_pesos(P) -> str:
     return _sha(*partes)
 
 
-def clave_corrida(modelo, r: sim.Receta, plan: dict, pl) -> dict:
+def expertos_de(directorio: str, i: int) -> dict:
+    """Los tensores de los expertos de la capa ``i`` de un checkpoint de esta
+    herramienta (``capa_NN.safetensors``), tal cual están guardados."""
+    ruta = pathlib.Path(directorio) / f"capa_{i:02d}.safetensors"
+    pref = f"{sim.PREF}layers.{i}.mlp.experts"
+    with safe_open(str(ruta), "pt") as f:
+        return {k: f.get_tensor(k) for k in f.keys() if k.startswith(pref)}
+
+
+def sha_tensores(tens: dict) -> str:
+    h = hashlib.sha256()
+    for k, v in sorted(tens.items()):
+        h.update(k.encode())
+        t = v.detach().contiguous().cpu()
+        h.update(t.view(torch.uint8).numpy().tobytes() if t.numel() else b"")
+    return h.hexdigest()
+
+
+def huella_expertos(directorio: str) -> str | None:
+    """Huella (nombres, tamaños y cabeceras) de los ``capa_NN`` de los que se toman
+    los expertos; None sin ``--reusar-expertos``."""
+    if not directorio:
+        return None
+    partes = []
+    for ruta in sorted(pathlib.Path(directorio).glob("capa_*.safetensors")):
+        with ruta.open("rb") as fh:
+            n = int.from_bytes(fh.read(8), "little")
+            partes.append(f"{ruta.name}:{ruta.stat().st_size}:".encode() + fh.read(n))
+    return _sha(*partes)
+
+
+def clave_corrida(modelo, r: sim.Receta, plan: dict, pl,
+                  reusar_expertos: str = "") -> dict:
     """Lo que tiene que coincidir para que una capa ya cuantizada sirva."""
     return {
+        "expertos_de": huella_expertos(reusar_expertos),
         "version": VERSION,
         "receta": r.clave_pesos(),
         "rotacion": sim.bloque_rotacion(pl),
@@ -472,7 +505,10 @@ def cuantizar(a) -> None:
     if plan.get("hc", False) != (r.hc == "w4a8"):
         raise SystemExit(f"--hc distinto del de calibrar ({plan})")
     pl = sim.Plan(r, modelo.cfg)
-    clave_d = clave_corrida(modelo, r, plan, pl)
+    reusar = getattr(a, "reusar_expertos", "")
+    clave_d = clave_corrida(modelo, r, plan, pl, reusar)
+    if clave_d["expertos_de"] is None:
+        del clave_d["expertos_de"]  # la clave de siempre sin la opción
     clave = _sha(clave_d)
     sim.escribir_json(trabajo / f"clave_{clave[:12]}.json", clave_d)
     panel = getattr(a, "_panel", None)
@@ -506,8 +542,12 @@ def cuantizar(a) -> None:
         tipo = modelo.cfg.layer_types[i]
         capa = modelo.capa(i)
         fuente = sha_capa(capa)
-        tens, info = sim.cuantizar_capa(capa, i, ac, pl, modelo.dev, a.lote_expertos)
+        viejos = expertos_de(reusar, i) if reusar else None
+        tens, info = sim.cuantizar_capa(capa, i, ac, pl, modelo.dev, a.lote_expertos,
+                                        viejos)
         del capa
+        if viejos is not None:
+            info["expertos_reusados_sha256"] = sha_tensores(viejos)
         info["fuente_sha256"] = fuente
         info["clave"] = clave
         info["escalas_w4a8"] = escalas_w4a8(tens)
@@ -519,6 +559,10 @@ def cuantizar(a) -> None:
         info["tipo"] = tipo
         tens.update(resto_capa(modelo, i, pl))
         cuant.guardar(tens, str(salida / f"capa_{i:02d}.safetensors"))
+        if viejos is not None:
+            releidos = expertos_de(str(salida), i)
+            if sha_tensores(releidos) != info["expertos_reusados_sha256"]:
+                raise SystemExit(f"capa {i}: los expertos reusados no quedaron iguales")
         sim.escribir_json(d / "informe.json", info)
         del ac, tens
         sim.soltar(None)
@@ -1080,6 +1124,10 @@ def argumentos() -> argparse.ArgumentParser:
     ap.add_argument("--trabajo", required=True, help="Hessianas, marcas, informes")
     ap.add_argument("--salida", default="", help="dir del checkpoint")
     ap.add_argument("--adaptador", default="", help="sidecar del loop")
+    ap.add_argument("--reusar-expertos", default="",
+                    help="checkpoint de esta herramienta del que se copian los "
+                         "expertos W4 de cada capa (sin su GPTQ); el resto se "
+                         "cuantiza con la calibracion de --trabajo")
     ap.add_argument("--pasadas", type=int, default=0)
     ap.add_argument("--dtype", default="bf16", choices=list(referencia.DTYPES))
     ap.add_argument("--dispositivo", default="cuda")
