@@ -213,6 +213,26 @@ def test_derived_config_points_local_and_keeps_agents(tmp_path):
     print("fila " + filas[0])
 
 
+def test_history_reasoning_option(tmp_path):
+    texto, informe = oq.escribir_config(toy_file(tmp_path), tmp_path / "h.jsonc",
+                                        8010, "q4", "dueño")
+    c = json.loads(oq.sin_comentarios(texto))
+    for nombre in ("p_main", "p_plan", "p_low"):
+        assert c["provider"][nombre]["models"]["q4"]["interleaved"] == \
+            {"field": "reasoning"}, nombre
+        assert c["provider"][nombre]["npm"] == "@openrouter/ai-sdk-provider" or \
+            nombre == "p_low"
+    assert "interleaved" not in c["provider"]["p_nothink"]["models"]["q4"]
+    assert "interleaved {field: reasoning} en 3" in oq.fila_config_historial(informe)
+    texto, _ = oq.escribir_config(toy_file(tmp_path), tmp_path / "n.jsonc", 8010,
+                                  "q4", "dueño", historial=False,
+                                  paquete="openai-compatible")
+    c = json.loads(oq.sin_comentarios(texto))
+    assert all("interleaved" not in p["models"]["q4"]
+               for p in c["provider"].values())
+    assert {p["npm"] for p in c["provider"].values()} == {oq.PAQUETE_OPENAI}
+
+
 def test_ficha_sampling(tmp_path):
     texto, _ = oq.escribir_config(toy_file(tmp_path), tmp_path / "f.jsonc", 8010,
                                   "q4", "ficha")
@@ -351,10 +371,137 @@ def test_judge_loops_leaks_and_cuts():
                        reasoning=("x" * 50 + tramo * 4) * 2, finish="length"),
                _pedido(2, content="</think> answer")]
     j = J.juzgar([], pedidos)
-    assert len(j["fugas"]) == 3 and j["cortadas_tope_tokens"] == 1
+    assert j["fugas"] == ["</think> en el contenido (pedido 2)"]
+    assert [r["tipo"] for r in j["rotas"]] == ["sin_analizar"]
+    assert j["cortadas_tope_tokens"] == 1
     assert [x["tipo"] for x in j["loops"]] == ["texto"]
     assert J.juzgar([], [_pedido(1, reasoning="I will call <tool_call> now")])[
         "tool_call_en_razonamiento"] == 1
+
+
+CRUDA = ("<tool_call>\n<function=edit>\n<parameter=path>\na.py\n</parameter>\n"
+         "</function>\n</tool_call>")
+
+
+def test_judge_unparsed_calls_count_per_call_not_per_tag():
+    """La forma de la corrida real del 07-12 (rename_refactor, pedidos 5 y 8): una
+    llamada entera en content, con otras bien analizadas o sola con fin stop."""
+    pedidos = [_pedido(5, content=CRUDA, calls=[("read", '{"path": "b"}')],
+                       finish="tool_calls"),
+               _pedido(8, content=CRUDA + "\n" + CRUDA),
+               _pedido(9, content="<function=write>\n<parameter=path>x")]
+    j = J.juzgar([], pedidos)
+    sin = [r for r in j["rotas"] if r["tipo"] == "sin_analizar"]
+    assert len(sin) == 4 and {r["lado"] for r in sin} == {"cliente"}
+    assert [r["herramienta"] for r in sin] == ["edit", "edit", "edit", "write"]
+    assert j["fugas"] == [] and len(j["rotas"]) == 4
+    print("fila juez sin analizar " + J.resumen_rotas(j["rotas"]))
+
+
+def _con_sistema(r, texto, historial=()):
+    r["pedido"]["messages"] = [{"role": "system", "content": texto},
+                               {"role": "user", "content": "go"}, *historial]
+    return r
+
+
+def test_judge_subagent_calls_apart_and_history():
+    asist = {"role": "assistant", "content": None, "tool_calls": [],
+             "reasoning": "earlier thought"}
+    pedidos = [
+        _con_sistema(_pedido(1, reasoning="t", calls=[("read", '{"path": "a"}')]),
+                     "MAIN"),
+        _con_sistema(_pedido(2, reasoning="t", calls=[("read", '{"path": "b"}'),
+                                                       ("read", '{"path": "c"}')]),
+                     "SUB"),
+        _con_sistema(_pedido(3, content="done"), "MAIN",
+                     [asist, {"role": "assistant", "content": "x"}]),
+    ]
+    j = J.juzgar([], pedidos)
+    assert (j["llamadas_servidor"], j["llamadas_subagentes"]) == (1, 2)
+    assert j["historial"] == {"asistente": 2, "campos": {"reasoning": 1},
+                              "respuestas_con_pensamiento": 2}
+    v = {"historial": j["historial"]}
+    assert oq.fila_historial([v], "reasoning").startswith(
+        "historial pensamiento AVISO campo reasoning: 1/2")
+    assert "MAL" in oq.fila_historial([v], "reasoning_content")
+    todo = {"historial": {"asistente": 1, "campos": {"reasoning": 1},
+                          "respuestas_con_pensamiento": 1}}
+    assert oq.fila_historial([todo], "reasoning").startswith(
+        "historial pensamiento ok  campo reasoning: 1/1")
+
+
+def _resp_con_piezas(piezas, calls=()):
+    contenido = "".join(t for c, t, _ in piezas if c == "content")
+    return {"content": contenido, "tool_calls": [{"name": n, "arguments": a}
+                                                 for n, a in calls],
+            "token_ids": [i for _, _, ids in piezas for i in ids],
+            "piezas": [{"campo": c, "texto": t, "ids": ids} for c, t, ids in piezas]}
+
+
+def test_marks_control_token_or_text():
+    texto = _resp_con_piezas([("reasoning", "hmm", [1]),
+                              ("content", "<tool_call>", [27, 14, 88]),
+                              ("content", "\n<function=edit>", [5])])
+    ms, ap = J.marcas(texto, CONTROL)
+    assert ms == [{"marca": "texto", "ids": [27, 14, 88]}] and ap == "texto"
+    control = _resp_con_piezas([("content", "<tool_call>", [CONTROL])])
+    assert J.marcas(control, CONTROL) == (
+        [{"marca": "token de control", "ids": [CONTROL]}], "control")
+    analizada = _resp_con_piezas([("tool_calls", "", [CONTROL, 3])],
+                                 calls=[("read", "{}")])
+    assert J.marcas(analizada, CONTROL) == ([], "control")
+    viejo = {"content": "<tool_call>x</tool_call>", "tool_calls": []}
+    assert J.marcas(viejo, CONTROL) == ([{"marca": "sin ids", "ids": []}],
+                                        "sin ids")
+    assert J.marcas({"content": "hola"}, CONTROL) == ([], None)
+    v = {"id": "s", "marcas": [{"pedido": 5, "marca": "texto", "ids": [27]}],
+         "aperturas": {"control": 3, "texto": 1}}
+    assert oq.filas_marcas([v]) == ["marca        s pedido 5: <tool_call> texto "
+                                    "(ids [27])"]
+    assert oq.fila_aperturas([v]).startswith("aperturas    MAL")
+    assert oq.id_control() in (CONTROL, None)
+    print(f"fila id de <tool_call> en el tokenizer oficial: {oq.id_control()}")
+
+
+def test_recorder_asks_for_ids_and_hides_them(tmp_path):
+    """El Grabador pide ``return_token_ids``, guarda los ids y devuelve el SSE con
+    ``token_ids`` en null, igual que sin el pedido."""
+    import http.client
+    import socket
+
+    f = Falso(_escribir)
+    sock = str(tmp_path / "s")
+    jsonl = tmp_path / "p.jsonl"
+    cuerpo = json.dumps({"model": "q4", "stream": True, "tools": HERR,
+                         "messages": [{"role": "user", "content": "go"}]})
+
+    class Unix(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.connect(sock)
+
+    try:
+        with red.Grabador(sock, f.url, str(jsonl)):
+            c = Unix("x")
+            c.request("POST", "/v1/chat/completions", body=cuerpo,
+                      headers={"Content-Type": "application/json"})
+            visto = c.getresponse().read().decode()
+            c.close()
+    finally:
+        f.close()
+    assert f.pedidos[0].get("return_token_ids") is True
+    trozos = [json.loads(x[5:]) for x in visto.splitlines()
+              if x.startswith("data: {")]
+    assert trozos and all(ch.get("token_ids") is None
+                          for t in trozos for ch in t["choices"])
+    assert "write" in visto and PENSAMIENTO in visto
+    fila = red.leer_jsonl(jsonl)[0]
+    assert fila["agregado"] == {"return_token_ids": True}
+    assert "return_token_ids" not in fila["pedido"]
+    assert CONTROL in fila["respuesta"]["token_ids"]
+    assert fila["respuesta"]["tool_calls"][0]["name"] == "write"
+    print(f"fila grabador ids: pedido con return_token_ids, {len(trozos)} trozos al "
+          f"cliente sin ids, grabados {fila['respuesta']['token_ids']}")
 
 
 def test_schema_checker():
@@ -567,10 +714,15 @@ def test_every_task_fails_untouched_and_passes_solved(tmp_path):
 
 # ------------------------------------------------------------ servidor falso
 
+PENSAMIENTO = "I should create hello.txt with the write tool."
+CONTROL = 248058  # el id de <tool_call> en datos/q4-tok-oficial
+
+
 class Falso:
     """Servidor OpenAI falso: /v1/models y /v1/chat/completions. Con herramientas y
     el ultimo mensaje del usuario contesta ``llamada`` (nombre, argumentos texto);
-    despues de un resultado de herramienta, texto final."""
+    despues de un resultado de herramienta, texto final. Con la llamada manda antes
+    ``PENSAMIENTO`` en ``delta.reasoning``, como nuestro servidor."""
 
     def __init__(self, llamada=None):
         self.llamada = llamada
@@ -621,6 +773,8 @@ class Falso:
                 base = {"id": "x", "created": 0, "model": "q4"}
                 if not body.get("stream"):
                     msg = {k: v for k, v in delta.items()}
+                    if llamada:
+                        msg["reasoning"] = PENSAMIENTO
                     self._json(200, {**base, "object": "chat.completion",
                                      "choices": [{"index": 0, "message": msg,
                                                   "finish_reason": fin}],
@@ -628,7 +782,12 @@ class Falso:
                                                "completion_tokens": 3,
                                                "total_tokens": 8}})
                     return
-                trozos = [
+                trozos = [] if not llamada else [
+                    {**base, "object": "chat.completion.chunk",
+                     "choices": [{"index": 0, "delta": {"role": "assistant",
+                                                        "reasoning": PENSAMIENTO},
+                                  "finish_reason": None}]}]
+                trozos += [
                     {**base, "object": "chat.completion.chunk",
                      "choices": [{"index": 0, "delta": delta,
                                   "finish_reason": None}]},
@@ -638,6 +797,14 @@ class Falso:
                      "usage": {"prompt_tokens": 5, "completion_tokens": 3,
                                "total_tokens": 8}},
                 ]
+                for k, t in enumerate(trozos):  # como vLLM: null sin el pedido
+                    for c in t["choices"]:
+                        c["token_ids"] = None
+                        if body.get("return_token_ids"):
+                            d = c["delta"]
+                            c["token_ids"] = (
+                                [CONTROL, 11, 12] if d.get("tool_calls")
+                                else [500 + k] if d else [])
                 cuerpo = "".join(f"data: {json.dumps(t)}\n\n" for t in trozos)
                 cuerpo += "data: [DONE]\n\n"
                 b = cuerpo.encode()
@@ -729,6 +896,12 @@ def test_end_to_end_with_real_opencode(tmp_path, escena):
           f"{primero.get('temperature')}, top_k {primero.get('top_k')}, min_p "
           f"{primero.get('min_p')}, tools {len(primero.get('tools') or [])}")
     assert ctk.get("reasoning_effort") == "high", primero.keys()
+    assert primero.get("return_token_ids") is True
+    grabados = red.leer_jsonl(sesion / "pedidos.jsonl")
+    chat = [r for r in grabados if r["ruta"].endswith("/chat/completions")]
+    assert all("return_token_ids" not in r["pedido"] for r in chat)
+    print(f"fila e2e {escena} ids: el falso recibio return_token_ids; aperturas "
+          f"{v['aperturas']}; marcas {v['marcas']}")
     assert "kv_transfer_params" not in primero and "priority" not in primero
     assert v["codigo"] == 0, err
     assert v["texto_final"] == "Done."
@@ -742,3 +915,45 @@ def test_end_to_end_with_real_opencode(tmp_path, escena):
         lados = {r["lado"] for r in v["rotas"]}
         assert lados == {"cliente", "servidor"}, v["rotas"]
     assert not os.path.exists(pathlib.Path.home() / ".sonda_opencode_q4")
+
+
+VARIANTES = {"openrouter+interleaved": "dueño",
+             "openai-compatible+interleaved": "openai-compatible"}
+
+
+@caja
+@con_opencode
+def test_history_reasoning_resent_by_real_opencode(tmp_path):
+    """El pedido 2 (despues de la llamada) trae el pensamiento del turno 1 en el
+    mensaje del asistente, en el campo que lee nuestro servidor (``reasoning``).
+    Se prueban las dos formas del proveedor en la derivada; alcanza con una, y la
+    fila dice cual anduvo."""
+    anduvo = []
+    for variante, paquete in VARIANTES.items():
+        f = Falso(_escribir)
+        carpeta = tmp_path / variante
+        try:
+            texto, _ = oq.escribir_config(toy_file(tmp_path), carpeta / "c.jsonc",
+                                          oq.PUERTO, "q4", "dueño",
+                                          paquete=paquete)
+            t = T.Tarea("e2e_historial", "en", "e2e", "Create hello.txt.",
+                        lambda r, j, d: ((r / "hello.txt").is_file(), "hello.txt"))
+            v = oq.correr_sesion(t, carpeta, texto, f.url, "build", "p_main/q4",
+                                 180, None)
+        finally:
+            f.close()
+        asist = [m for p in f.pedidos[1:] for m in p.get("messages") or []
+                 if m.get("role") == "assistant"]
+        campos = sorted({c for m in asist for c in J.CAMPOS_PENSAMIENTO
+                         if m.get(c)})
+        bien = any(m.get(oq.CAMPO_PENSAMIENTO) == PENSAMIENTO for m in asist)
+        ctk = (f.pedidos[0] if f.pedidos else {}).get("chat_template_kwargs")
+        print(f"fila historial pensamiento {variante} {'ok' if bien else 'MAL'} "
+              f"campo {oq.CAMPO_PENSAMIENTO}: pedidos {len(f.pedidos)}, mensajes "
+              f"del asistente {len(asist)}, campos con pensamiento {campos}, "
+              f"claves {[sorted(m) for m in asist]}, chat_template_kwargs {ctk}, "
+              f"codigo {v['codigo']}, rotas {J.resumen_rotas(v['rotas'])}")
+        if bien and v["codigo"] == 0 and not v["rotas"] and ctk:
+            anduvo.append(variante)
+    print(f"fila historial pensamiento anduvo: {anduvo or 'ninguna'}")
+    assert anduvo, "ninguna forma del proveedor reenvia el pensamiento"

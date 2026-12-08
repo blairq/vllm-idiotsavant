@@ -10,7 +10,13 @@ Mira la sesion desde los dos lados:
   llamada rota: va aparte como ``errores_validos``.
 - el servidor (``pedidos.jsonl`` del Grabador de opencode_red.py): cada llamada que
   devolvio el analizador, contra las herramientas del pedido (nombre, JSON, esquema);
-  ``<think>``/``<tool_call>`` que quedaron en el contenido; ``finish_reason`` length.
+  una llamada que quedo sin analizar en el contenido es rota ``cliente/sin_analizar``
+  (una por llamada: el cliente la recibe como texto); ``<think>``/``</think>`` en el
+  contenido es fuga; ``finish_reason`` length. Las llamadas de pedidos con otro
+  mensaje de sistema que el primero son de subagentes y se cuentan aparte. Con los
+  ids grabados, si cada ``<tool_call>`` fue el token de control o texto
+  (``marcas``) y como abrio cada respuesta con llamadas (``aperturas``). Y como
+  vuelve el pensamiento en el historial (``historial``).
 
 Loops: la misma llamada (nombre y argumentos iguales) 3 o mas veces seguidas, el
 ``doom_loop`` de opencode, o texto repetido (pensar_cortadas.loop_literal: un tramo
@@ -40,8 +46,85 @@ ROTAS_CLIENTE = (
                                r"no such tool", re.I)),
 )
 DOOM = re.compile(r"doom[_ ]loop", re.I)
-FUGAS = ("<think>", "</think>", "<tool_call>", "</tool_call>", "<function=",
-         "<parameter=", "<|im_start|>", "<|im_end|>")
+# Fuga: el pensamiento en el contenido. Una llamada que quedo en el contenido no es
+# fuga: es una llamada rota (cliente/sin_analizar), una por llamada.
+FUGAS = ("<think>", "</think>")
+CAMPOS_PENSAMIENTO = ("reasoning", "reasoning_content", "reasoning_text")
+
+
+def sin_analizar(contenido: str) -> int:
+    """Llamadas con la sintaxis del Qwen4 que quedaron sin analizar en ``content``:
+    una por ``<tool_call>``; si no hay, una por ``<function=``."""
+    return contenido.count("<tool_call>") or contenido.count("<function=")
+
+
+def _nombre_crudo(contenido: str, i: int) -> str:
+    nombres = re.findall(r"<function=([^>\s]*)", contenido)
+    return nombres[i] if i < len(nombres) else "?"
+
+
+MARCA = "<tool_call>"
+
+
+def marcas(resp: dict, control: int | None) -> tuple[list[dict], str | None]:
+    """Con los ids grabados (Grabador, ``return_token_ids``): por cada llamada sin
+    analizar en ``content``, si su ``<tool_call>`` fue el token de control
+    (``control``, el id especial del tokenizer oficial) o texto; y como abrio la
+    respuesta sus llamadas: ``control``, ``texto``, ``sin ids`` o None si no tuvo
+    llamadas."""
+    contenido = resp.get("content") or ""
+    n = sin_analizar(contenido)
+    con_llamadas = n or resp.get("tool_calls")
+    piezas = resp.get("piezas")
+    if not piezas or control is None:
+        return ([{"marca": "sin ids", "ids": []} for _ in range(n)],
+                "sin ids" if con_llamadas else None)
+    out = []
+    for pz in piezas:
+        if pz["campo"] != "content":
+            continue
+        for _ in range(pz["texto"].count(MARCA)):
+            out.append({"marca": "token de control" if control in pz["ids"]
+                        else "texto", "ids": pz["ids"][:8]})
+    out = out[:n] + [{"marca": "sin ids", "ids": []}] * max(0, n - len(out))
+    if not con_llamadas:
+        return out, None
+    todos = resp.get("token_ids") or []
+    apertura = ("control" if control in todos
+                else "texto" if MARCA in contenido else "sin marca")
+    return out, apertura
+
+
+def sistema(pedido: dict | None) -> str | None:
+    """El primer mensaje de sistema del pedido: el del agente principal es el del
+    primer pedido; uno distinto es de un subagente (sesion hija de opencode, cuyas
+    llamadas no salen en el ``events.jsonl`` de ``opencode run``)."""
+    for m in (pedido or {}).get("messages") or []:
+        if m.get("role") == "system":
+            return json.dumps(m.get("content"), sort_keys=True)
+    return None
+
+
+def historial(chat: list[dict]) -> dict:
+    """Como vuelve el pensamiento en el historial: en el ultimo pedido de cada
+    agente (principal o subagente), cuantos mensajes del asistente hay, cuantos
+    traen pensamiento no vacio y en que campo; y cuantas respuestas del servidor
+    tuvieron pensamiento (las que se podrian reenviar)."""
+    ultimo: dict = {}
+    for r in chat:
+        ultimo[sistema(r.get("pedido"))] = r
+    asistente, campos = 0, {}
+    for r in ultimo.values():
+        for m in (r.get("pedido") or {}).get("messages") or []:
+            if m.get("role") != "assistant":
+                continue
+            asistente += 1
+            for c in CAMPOS_PENSAMIENTO:
+                if m.get(c):
+                    campos[c] = campos.get(c, 0) + 1
+    con = sum(1 for r in chat if (r.get("respuesta") or {}).get("reasoning"))
+    return {"asistente": asistente, "campos": campos,
+            "respuestas_con_pensamiento": con}
 TIPOS = {"string": str, "boolean": bool, "object": dict, "array": list,
          "null": type(None)}
 
@@ -151,7 +234,8 @@ def llamadas_cliente(eventos: list[dict]) -> list[dict]:
     return list(por_id.values())
 
 
-def juzgar(eventos: list[dict], pedidos: list[dict]) -> dict:
+def juzgar(eventos: list[dict], pedidos: list[dict],
+           control: int | None = None) -> dict:
     """El veredicto de una sesion (ver el docstring del modulo)."""
     rotas: list[dict] = []
     validos: list[str] = []
@@ -194,22 +278,40 @@ def juzgar(eventos: list[dict], pedidos: list[dict]) -> dict:
     tokens = {"prompt": 0, "completion": 0}
     textos: list[str] = []
     llamadas_servidor = 0
-    for r in pedidos:
-        if not str(r.get("ruta", "")).endswith("/chat/completions"):
-            continue
+    llamadas_subagentes = 0
+    chat = [r for r in pedidos
+            if str(r.get("ruta", "")).endswith("/chat/completions")]
+    principal = sistema(chat[0].get("pedido")) if chat else None
+    lista_marcas: list[dict] = []
+    aperturas: dict[str, int] = {}
+    for r in chat:
         resp = r.get("respuesta") or {}
         herr = herramientas_del_pedido(r.get("pedido"))
         if r.get("estado") and r["estado"] >= 400:
             rotas.append({"lado": "servidor", "tipo": f"http {r['estado']}",
                           "herramienta": "-",
                           "detalle": str(resp.get("error") or "")[:200]})
+        sub = sistema(r.get("pedido")) != principal
         for ll in resp.get("tool_calls") or []:
-            llamadas_servidor += 1
+            if sub:
+                llamadas_subagentes += 1
+            else:
+                llamadas_servidor += 1
             malo = juzgar_llamada(ll.get("name", ""), ll.get("arguments", ""), herr)
             if malo:
                 rotas.append({"lado": "servidor", "tipo": malo[0],
                               "herramienta": ll.get("name", ""), "detalle": malo[1]})
         contenido = resp.get("content") or ""
+        ms, apertura = marcas(resp, control)
+        lista_marcas += [{"pedido": r.get("n"), **m} for m in ms]
+        if apertura:
+            aperturas[apertura] = aperturas.get(apertura, 0) + 1
+        for i in range(sin_analizar(contenido)):
+            rotas.append({"lado": "cliente", "tipo": "sin_analizar",
+                          "herramienta": _nombre_crudo(contenido, i),
+                          "detalle": f"llamada en content sin analizar (pedido "
+                                     f"{r.get('n')}, fin "
+                                     f"{resp.get('finish_reason')})"})
         for f in FUGAS:
             if f in contenido:
                 fugas.append(f"{f} en el contenido (pedido {r.get('n')})")
@@ -240,6 +342,10 @@ def juzgar(eventos: list[dict], pedidos: list[dict]) -> dict:
     return {
         "llamadas": len(partes),
         "llamadas_servidor": llamadas_servidor,
+        "llamadas_subagentes": llamadas_subagentes,
+        "historial": historial(chat),
+        "marcas": lista_marcas,
+        "aperturas": aperturas,
         "rotas": rotas,
         "errores_validos": validos,
         "loops": loops,
@@ -248,8 +354,7 @@ def juzgar(eventos: list[dict], pedidos: list[dict]) -> dict:
         "cortadas_tope_tokens": cortadas,
         "tokens": tokens,
         "pasos": pasos,
-        "pedidos": sum(1 for r in pedidos
-                       if str(r.get("ruta", "")).endswith("/chat/completions")),
+        "pedidos": len(chat),
         "texto_final": texto_final,
         "herramientas_usadas": sorted({p.get("tool", "?") for p in partes}),
     }
