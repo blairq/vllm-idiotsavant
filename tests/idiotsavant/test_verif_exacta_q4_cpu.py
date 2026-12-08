@@ -297,3 +297,69 @@ def test_rows_carry_step_history_for_the_breakdown():
 def test_padres_de_lista():
     cu = np.array([0, 3, 3, 5])
     assert verif_volcado_q4.padres_lista(cu).tolist() == [-1, 0, 1, -1, 3]
+
+
+def _fila_llaves(entorno, esperadas, valores):
+    import receta_q4
+    import test_decisiones_q4 as td
+    import llaves_q4
+
+    c = llaves_q4.CANDIDATA
+    filas = receta_q4.revisar_texto(td._registro(), entorno, c, esperadas, c["huella"],
+                                    "int4g32m", valores)
+    return next(f for f in filas if f[1].startswith("llaves"))
+
+
+@pytest.mark.parametrize("arranque", ["A", "B"])
+def test_receta_de_la_candidata_en_cada_arranque(arranque, tmp_path, monkeypatch):
+    """verif_exacta con --candidata (08-12: el arranque A corto con «receta MAL llaves
+    27 prendidas; de mas ['VLLM_Q4_VERIF_VOLCAR']»). Lo que la herramienta pone sola en
+    cada arranque cuenta como pedido con su valor exacto; con otro valor falta, y otra
+    VLLM_Q4_* sin pedir sigue siendo de mas. Las pruebas de antes no pasaban por
+    llaves_q4.revisar con la candidata."""
+    import argparse
+
+    import llaves_q4
+    import receta_q4
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("modo")
+    llaves_q4.agregar(ap, con_borrador=True)
+    a = ap.parse_args(["dflash", "--candidata", "--moe-entero"])
+    for s in llaves_q4.CANDIDATA["llaves"]:
+        setattr(a, llaves_q4.destino(next(ll for ll in llaves_q4.LLAVES
+                                          if ll.sufijo == s)), True)
+    carpeta = tmp_path / "volcado"
+    propias = V.propias_del_arranque(arranque, carpeta)
+    assert propias == ({"VLLM_Q4_VERIF_VOLCAR": str(carpeta)} if arranque == "A"
+                       else {})
+    de_llaves = llaves_q4.esperadas(a)
+    de_valores = llaves_q4.valores_propios(a, tmp_path)
+    assert "VLLM_Q4_MOE_ENTERO" in de_llaves and "VLLM_Q4_PLE_VRAM" in de_llaves
+    visto = {}
+    monkeypatch.setattr(receta_q4, "revisar", lambda *args: visto.update(
+        esperadas=args[5], valores=args[6]))
+    # Solo la receta: la revision de cada llave lee el registro del servidor (eso lo
+    # cubren otras pruebas); esperadas y valores, los de las llaves pedidas.
+    monkeypatch.setattr(llaves_q4, "prendidas", lambda _a: [])
+    monkeypatch.setattr(llaves_q4, "esperadas", lambda _a: de_llaves)
+    monkeypatch.setattr(llaves_q4, "valores_propios", lambda _a, _d=None: de_valores)
+    llaves_q4.revisar(a, {}, tmp_path / "s.log", None, tmp_path, propias)
+    esperadas, valores = visto["esperadas"], visto["valores"]
+    entorno = {k: "1" for k in esperadas} | valores
+    assert _fila_llaves(entorno, esperadas, valores)[0] == "ok "
+    # lo que paso el 08-12: la variable puesta y la receta sin contarla
+    if arranque == "A":
+        sin = esperadas - set(propias)
+        marca, fila = _fila_llaves(entorno, sin, {})
+        assert marca == "MAL" and "de mas ['VLLM_Q4_VERIF_VOLCAR']" in fila
+        marca, fila = _fila_llaves(entorno | {"VLLM_Q4_VERIF_VOLCAR": "/otra"},
+                                   esperadas, valores)
+        assert marca == "MAL" and "faltan ['VLLM_Q4_VERIF_VOLCAR']" in fila
+    else:
+        marca, fila = _fila_llaves(entorno | {"VLLM_Q4_VERIF_VOLCAR": str(carpeta)},
+                                   esperadas, valores)
+        assert marca == "MAL" and "de mas ['VLLM_Q4_VERIF_VOLCAR']" in fila
+    marca, fila = _fila_llaves(entorno | {"VLLM_Q4_DIAG_HUELLAS": "1"}, esperadas,
+                               valores)
+    assert marca == "MAL" and "de mas ['VLLM_Q4_DIAG_HUELLAS']" in fila
