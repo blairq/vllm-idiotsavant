@@ -1916,6 +1916,11 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--segundos-largo", type=float, default=60,
                     help="tope de la velocidad con ~10k de prompt (s)")
     ap.add_argument("--fondo", action="store_true", help="correr desprendido y volver")
+    ap.add_argument("--agente", action="store_true",
+                    help="servidor como para un agente: --enable-auto-tool-choice "
+                    "--tool-call-parser qwen4 --reasoning-parser qwen4 "
+                    "(sin plantilla Jinja: render nativo); apagado por defecto (la "
+                    "bateria de velocidad no cambia)")
     ap.add_argument("--autotune", action="store_true",
                     help="TRITON_PRINT_AUTOTUNING=1 en el servidor de esta corrida y "
                     "fila autotune: la config ganadora por kernel y rango (adjunto) y "
@@ -2060,6 +2065,11 @@ def main() -> None:
                 )
             llaves_q4.revisar_ram(panel)
             extra = extra_decode(a, kl_datos) if a.kl_decode else ()
+            if a.agente:
+                import pensar_chat
+
+                extra += pensar_chat.argumentos_servidor()
+                panel.anotar(f"agente       servidor con {' '.join(extra)}")
             if a.jit_detalle:
                 extra += ("--jit-monitor-verbose",)
             if a.autotune:

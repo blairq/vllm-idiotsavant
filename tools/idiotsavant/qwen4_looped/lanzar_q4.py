@@ -63,6 +63,8 @@ TANDAS: dict[str, tuple[str, ...]] = {
     "moe": ("test_moe_q4_aplica.py", "test_moe_q4.py", "test_moe_a8_filas.py"),
     "a8": ("test_a8_q4_cpu.py", "test_llave_a8_q4.py", "test_a8_q4_carga.py"),
     "lanzador": ("test_lanzar_q4.py",),
+    "chat_q4": ("test_qwen4_upstream_parser.py", "test_plantilla_oficial_q4.py",
+                "test_chat_ids_q4.py", "test_pensar_q4.py", "test_huella_27b.py"),
 }
 
 
@@ -108,6 +110,8 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "loop": Herramienta("loop.py", False, "loop sobre la referencia"),
     "pensar_cortadas": Herramienta("pensar_cortadas.py", False,
                                    "cortadas de pensar_q4: loop literal o largo"),
+    "pensar_forma": Herramienta("pensar_forma.py", False,
+                                "forma y eleccion de las llamadas de pensar_q4"),
     "verificar_rotacion": Herramienta("verificar_rotacion.py", False,
                                       "rotacion en el modelo de juguete"),
     "ptx_recursos": Herramienta("../ptx_recursos.py", False,

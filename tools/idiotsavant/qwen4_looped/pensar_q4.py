@@ -52,6 +52,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 import candado_gpu  # noqa: E402
 import pensar_caja  # noqa: E402
 import pensar_cortadas  # noqa: E402
+import pensar_chat  # noqa: E402
+import pensar_forma  # noqa: E402
 import pensar_tareas as T  # noqa: E402
 from panel_q4 import Panel, al_fondo, bajar  # noqa: E402
 
@@ -73,7 +75,12 @@ COLUMNAS_TSV = ("fecha", "config", "commit", "huella", "nivel", "tareas", "ok",
                 "vueltas_media", "cortadas_loop", "muestreo", "temperature", "top_p",
                 "top_k", "min_p", "presence_penalty", "repetition_penalty", "seed",
                 "preserve_thinking")
-MUESTREOS = ("greedy", "modelo", "ficha")
+MUESTREOS = ("greedy", "modelo", "ficha", "opencode")
+# El perfil de codigo del cliente real (~/.config/opencode/opencode.jsonc, extraBody
+# del canal perfil_principal; ahi va con max_tokens 32768 y reasoning_effort
+# "medium", que el Qwen4 rechaza: aca va con --niveles high).
+OPENCODE = {"temperature": 0.35, "top_p": 0.95, "top_k": 20, "min_p": 0.08,
+            "presence_penalty": 0.0, "repetition_penalty": 1.05}
 SEMILLA = 20261207
 PRESERVE_THINKING = True
 # La ficha del modelo (huggingface.co/Qwen/Qwen4-35B-A3B): con pensamiento y sin el.
@@ -85,6 +92,8 @@ FICHA = {
 }
 DEL_MODELO = ("temperature", "top_k", "top_p")
 MODELO_SERVIR = "q4-w4"  # el de servir_q4.sh sin --modelo
+# Cruce de cada respuesta con el parser de llamadas del servidor (pensar_forma).
+CRUCE_SERVIDOR = True
 
 
 def carpeta(datos: pathlib.Path) -> pathlib.Path:
@@ -111,7 +120,8 @@ def muestreo(modo: str, nivel: str, semilla: int, generacion: dict | None = None
              ) -> dict:
     """Los parametros de muestreo que van en cada pedido de ``nivel``: ``greedy``
     (temperatura 0), ``modelo`` (los del generation_config del servido) o ``ficha``
-    (``FICHA``, distinto con y sin pensamiento). ``seed`` siempre; las penalizaciones
+    (``FICHA``, distinto con y sin pensamiento) u ``opencode`` (``OPENCODE``, el del
+    cliente real, igual en todo nivel). ``seed`` siempre; las penalizaciones
     pedidas pisan las del modo."""
     if modo == "greedy":
         p = {"temperature": 0.0}
@@ -121,6 +131,8 @@ def muestreo(modo: str, nivel: str, semilla: int, generacion: dict | None = None
         p = dict(generacion)
     elif modo == "ficha":
         p = dict(FICHA["off" if nivel == "off" else "pensando"])
+    elif modo == "opencode":
+        p = dict(OPENCODE)
     else:
         raise ValueError(f"muestreo {modo}")
     p["seed"] = semilla
@@ -373,6 +385,8 @@ def medir_tarea(s, tk, tarea: dict, nivel: str, ids: list[int], cierre: int,
         "resp": len(resp), "seg": seg, "seg_prueba": seg_prueba, "tg": r["tg"],
         "vueltas": vueltas(texto_pens),
         "corte": pensar_cortadas.clase(texto_pens, texto_resp) if cortada else "",
+        "forma": pensar_forma.analizar(tarea, texto_pens, texto_resp,
+                                       tk if CRUCE_SERVIDOR else None),
     }
 
 
@@ -406,6 +420,8 @@ def anotar_nivel(panel, nivel: str, filas: list[dict]) -> bool:
                      f"{rg['pens_mediana']:.0f} media {rg['pens_media']:.0f} | "
                      f"{rg['seg_tarea']:.1f} s/tarea")
     for fila in pensar_cortadas.filas([f for f in filas if f["cortada"]]):
+        panel.anotar(fila)
+    for fila in pensar_forma.filas(nivel, filas):
         panel.anotar(fila)
     return valido
 
@@ -670,10 +686,15 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
     registro = salida / f"servidor_{config}.log"
     proc = None
     try:
-        proc = levantar(a.modo, registro, s, a.carga)
+        extra = (pensar_chat.argumentos_servidor(a.parser)
+                 if a.via == "chat" else ())
+        proc = levantar(a.modo, registro, s, a.carga, extra)
         import pruebas_q4
 
         llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos)
+        if a.via == "chat":
+            medir_chat(a, s, tareas, niveles, params, trabajo, panel, extra)
+            return
         por_nivel = {}
         base = {"fecha": time.strftime("%F %T"), "config": config,
                 "commit": codigo.get("commit", ""), "huella": huella}
@@ -708,6 +729,44 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
             bajar(proc)
 
 
+def medir_chat(a, s, tareas: list[dict], niveles: list[str], params: dict,
+               trabajo: pathlib.Path, panel, extra: tuple[str, ...]) -> None:
+    """``--via chat``: las tareas con herramientas por /v1/chat/completions, sin
+    stream y con stream, juzgando lo que devuelve el servidor (pensar_chat)."""
+    con = [t for t in tareas if t["herramientas"]]
+    panel.anotar(f"via chat     ok  {len(con)} tareas con herramientas "
+                 f"{T.conteo(con)}; servidor con {' '.join(extra)}")
+    malos = False
+    with (trabajo / "resultados_chat.jsonl").open("a") as f:
+        for n in niveles:
+            s.extra = {}
+            por_modo = {}
+            for stream in (False, True):
+                modo = "stream" if stream else "chat"
+                panel.etapa(f"{modo} {n}", a.seg_tarea * len(con))
+                rs = []
+                for i, t in enumerate(con):
+                    panel.prueba = f"{modo} {n}: {i + 1}/{len(con)} {t['id']}"
+                    r = pensar_chat.tarea_chat(s, t, n, params[n], a.max_tokens,
+                                               a.seg_tarea, stream,
+                                               trabajo / "adjuntos")
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                    f.flush()
+                    rs.append(r)
+                por_modo[modo] = rs
+                for fila in pensar_chat.filas(n, modo, rs):
+                    panel.anotar(fila)
+                malos = malos or any(r["rotas"] for r in rs)
+            distintas = pensar_chat.iguales(por_modo["chat"], por_modo["stream"])
+            panel.anotar(f"chat = stream {n:<6} {'ok ' if not distintas else 'MAL'} "
+                         f"llamadas distintas en {len(distintas)} de {len(con)}"
+                         + (f": {distintas[:6]}" if distintas else ""))
+    panel.anotar(f"resultados   {trabajo / 'resultados_chat.jsonl'}; respuestas en "
+                 f"{trabajo / 'adjuntos'}/chat y /stream")
+    if malos:
+        raise SystemExit("llamadas rotas para el cliente por chat")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="que", required=True)
@@ -724,7 +783,14 @@ def main() -> None:
     m.add_argument("--muestreo", choices=MUESTREOS, default="greedy",
                    help="greedy (temperatura 0), modelo (temperature/top_k/top_p del "
                    "generation_config.json del servido) o ficha (la de Qwen, distinta "
-                   "con y sin pensamiento)")
+                   "con y sin pensamiento) u opencode (perfil de codigo del cliente: "
+                   "0.35/0.95/20/min_p 0.08/rep 1.05; con --niveles high y "
+                   "--max-tokens 32768 para copiarlo)")
+    m.add_argument("--via", choices=("completions", "chat"), default="completions",
+                   help="chat: solo las tareas con herramientas, por "
+                   "/v1/chat/completions con tools, sin stream y con stream")
+    m.add_argument("--parser", choices=pensar_chat.PARSERS, default="qwen4",
+                   help="--tool-call-parser del servidor con --via chat")
     m.add_argument("--semilla", type=int, default=SEMILLA,
                    help="seed de cada pedido (repetible)")
     m.add_argument("--repetition-penalty", type=float)
@@ -753,6 +819,8 @@ def main() -> None:
         config += (f"+{a.muestreo}"
                    + (f"_rp{a.repetition_penalty}" if a.repetition_penalty else "")
                    + (f"_pp{a.presence_penalty}" if a.presence_penalty else ""))
+    if a.via == "chat":
+        config += f"+chat_{a.parser}"
     registro = salida / f"avance_{config}.log"
     if a.fondo:
         candado_gpu.antes_del_fondo()

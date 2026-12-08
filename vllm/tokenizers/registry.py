@@ -53,6 +53,9 @@ _VLLM_TOKENIZERS = {
     # mode exists to select the InklingRenderer, which renders chat to
     # token ids natively (Inkling has no Jinja chat template).
     "inkling": ("hf", "CachedHfTokenizer"),
+    # Qwen4: HF tokenizer (trust_remote_code); the "qwen4" mode selects the
+    # Qwen4Renderer, which renders chat with the checkpoint's native encoder.
+    "qwen4": ("hf", "CachedHfTokenizer"),
 }
 
 

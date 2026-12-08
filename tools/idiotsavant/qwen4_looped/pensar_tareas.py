@@ -213,24 +213,70 @@ def corregir_llamadas(texto: str, verif: dict) -> tuple[bool, str]:
     """``modo``: ``primera`` (la primera llamada es la esperada), ``todas`` (tantas
     llamadas como esperadas, cada esperada con una distinta, en cualquier orden) o
     ``ninguna`` (no llama a nada)."""
-    dadas = llamadas(texto)
+    return corregir_dadas(llamadas(texto), verif)
+
+
+def corregir_dadas(dadas: list[dict], verif: dict) -> tuple[bool, str]:
+    """Como ``corregir_llamadas``, con las llamadas ya sacadas (``nombre``, ``args``):
+    las del texto o las que entrega el servidor por chat."""
     modo = verif["modo"]
     if modo == "ninguna":
         return not dadas, f"{len(dadas)} llamadas"
     if not dadas:
         return False, "sin llamadas"
     if modo == "primera":
-        ok = cumple(dadas[0], verif["esperadas"][0])
-        return ok, f"primera {dadas[0]['nombre']}({sorted(dadas[0]['args'])})"
-    if len(dadas) != len(verif["esperadas"]):
-        return False, f"{len(dadas)} llamadas, se esperaban {len(verif['esperadas'])}"
+        e = verif["esperadas"][0]
+        if cumple(dadas[0], e):
+            return True, f"primera {dadas[0]['nombre']}({sorted(dadas[0]['args'])})"
+        if dadas[0]["nombre"] != e["nombre"]:
+            return False, (f"primera {dadas[0]['nombre']}, esperada {e['nombre']}")
+        return False, explicar(dadas[0], e)
     libres = list(range(len(dadas)))
+    faltan = []
     for e in verif["esperadas"]:
         i = next((i for i in libres if cumple(dadas[i], e)), None)
         if i is None:
-            return False, f"falta {e['nombre']}"
-        libres.remove(i)
-    return True, f"{len(dadas)} llamadas"
+            faltan.append(e)
+        else:
+            libres.remove(i)
+    if not faltan and not libres:
+        return True, f"{len(dadas)} llamadas"
+    motivos = []
+    for e in faltan:
+        mismas = [dadas[i] for i in libres if dadas[i]["nombre"] == e["nombre"]]
+        motivos.append(explicar(mismas[0], e) if mismas
+                       else f"no llama a {e['nombre']}")
+    sobran = [dadas[i]["nombre"] for i in libres
+              if not any(dadas[i]["nombre"] == e["nombre"] for e in faltan)]
+    if sobran:
+        motivos.append(f"llamadas de mas: {sobran}")
+    return False, "; ".join(motivos)
+
+
+def texto_regla(regla: dict) -> str:
+    if "igual" in regla:
+        t = repr(regla["igual"])
+    elif "en" in regla:
+        t = f"uno de {regla['en']!r}"
+    elif "contiene" in regla:
+        t = f"que contenga {regla['contiene']!r}"
+    else:
+        t = f"que cumpla {regla['regex']!r}"
+    return t + (" o ausente" if regla.get("opcional") else "")
+
+
+def explicar(dada: dict, esperada: dict) -> str:
+    """Por que una llamada a la funcion esperada no la cumple: el primer argumento
+    que falta o que no coincide."""
+    for k, regla in esperada["args"].items():
+        if k not in dada["args"]:
+            if not regla.get("opcional"):
+                return f"{esperada['nombre']}: falta el argumento {k}"
+        elif not coincide(dada["args"][k], regla):
+            return (f"{esperada['nombre']}: argumento {k} = "
+                    f"{json.dumps(dada['args'][k], ensure_ascii=False)[:60]}, "
+                    f"esperado {texto_regla(regla)[:80]}")
+    return f"{esperada['nombre']}: no coincide"
 
 
 def corregir_plan(texto: str, verif: dict) -> tuple[bool, str]:

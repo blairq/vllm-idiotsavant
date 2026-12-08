@@ -38,6 +38,11 @@ FUERA_DE_LA_TRAZA = {
     "vllm/envs.py": "las VLLM_Q4_* apagadas no entran (compile_factors)",
     "vllm/model_executor/layers/quantization/utils/marlin_utils.py":
         "get_marlin_input_dtype corre al crear los pesos, no en el forward",
+    "vllm/renderers/qwen4.py": "render nativo del chat del Qwen4 (API, archivo nuevo)",
+    "vllm/renderers/registry.py": "registro del render qwen4 (API)",
+    "vllm/tokenizers/registry.py": "registro del modo de tokenizer qwen4 (API)",
+    "vllm/config/model.py": "tokenizer_mode qwen4 solo para las arquitecturas del "
+        "Qwen4; la configuracion del 27B se compara aca",
     "vllm/model_executor/models/config.py":
         "solo la clase de config del Qwen4; la configuracion del 27B se compara aca",
     "vllm/v1/worker/gpu/model_runner.py":
@@ -46,6 +51,14 @@ FUERA_DE_LA_TRAZA = {
     "vllm/entrypoints/openai/completion/protocol.py": "la API, no el modelo",
     "vllm/model_executor/layers/fused_moe/moe_align_block_size.py":
         "solo comentario (aviso del orden por atomicAdd); el 27B es denso y no lo usa",
+    # Analizadores qwen4 de llamadas y de razonamiento, copiados de vLLM main
+    # 3d9b063e66 (archivos nuevos y su registro): la API, no el modelo.
+    "vllm/parser/qwen4.py": "analizador de la API (archivo nuevo de upstream)",
+    "vllm/tool_parsers/qwen4_engine_tool_parser.py": "analizador de la API (nuevo)",
+    "vllm/reasoning/qwen4_engine_reasoning_parser.py": "analizador de la API (nuevo)",
+    "vllm/parser/engine/registered_adapters.py": "registro de analizadores (API)",
+    "vllm/tool_parsers/__init__.py": "registro de analizadores (API)",
+    "vllm/reasoning/__init__.py": "registro de analizadores (API)",
 }
 # VllmConfig.compute_hash del 27B en CPU (max_model_len 8192, TP 1), 2026-12-07.
 CONFIG_27B = "c85e7cd92b"

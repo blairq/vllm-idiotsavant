@@ -352,3 +352,253 @@ def test_tsv_con_columnas_viejas(tmp_path):
     assert vieja["muestreo"] == ""
     assert (nueva["muestreo"], nueva["seed"], nueva["acierto"]) == ("ficha", "1",
                                                                     "0.5000")
+
+
+import pensar_forma as PF  # noqa: E402
+
+HERR = [{"type": "function", "function": {
+    "name": "f", "parameters": {"type": "object", "required": ["n"], "properties": {
+        "n": {"type": "integer"}, "s": {"type": "string"},
+        "l": {"type": "array"}}}}}]
+
+
+def llamada(nombre="f", **args):
+    cuerpo = "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in args.items())
+    return f"<tool_call>\n<function={nombre}>\n{cuerpo}</function>\n</tool_call>"
+
+
+def test_forma_buena_y_cada_mala():
+    """Cada defecto de forma da su motivo; una llamada buena, ninguno."""
+    bien = PF.forma("pienso", "Voy." + llamada(n=5, s="x y") + "<|im_end|>", HERR)
+    assert bien["malas"] == [] and bien["llamadas"] == [
+        {"nombre": "f", "args": {"n": 5, "s": "x y"}}]
+    casos = {
+        "dentro del pensamiento": ("<tool_call>", llamada(n=1)),
+        "sin cerrar": ("", llamada(n=1)[: -len("</tool_call>")]),
+        "no ofrecida": ("", llamada("g", n=1)),
+        "falta el requerido n": ("", llamada(s="a")),
+        "inventado": ("", llamada(n=1, z=2)),
+        "no es integer": ("", llamada(n="cinco")),
+        "no es array": ("", llamada(n=1, l="[1,")),
+        "despues de la ultima": ("", llamada(n=1) + " y listo"),
+        "entre llamadas": ("", llamada(n=1) + " eh " + llamada(n=2)),
+        "bloque mal formado": ("", "<tool_call>\nf(n=1)\n</tool_call>"),
+        "cuerpo mal formado": ("", "<tool_call>\n<function=f>\nn=1\n</function>\n"
+                                   "</tool_call>"),
+    }
+    for motivo, (pens, resp) in casos.items():
+        malas = PF.forma(pens, resp, HERR)["malas"]
+        assert any(motivo in m for m in malas), (motivo, malas)
+    sin = PF.forma("", llamada(n=1), None)["malas"]
+    assert any("sin herramientas ofrecidas" in m for m in sin)
+    rep = PF.forma("", llamada(n=1) + llamada(n=1) + llamada(n=2), HERR)
+    assert rep["repetidas"] == 1 and rep["malas"] == []
+
+
+def test_forma_con_el_parser_del_servidor():
+    """El analizador qwen4 de vLLM main saca lo mismo que la forma estricta."""
+    import candado_gpu
+
+    ruta = candado_gpu.datos() / "q4-tok-oficial"
+    if not ruta.exists():
+        pytest.skip(f"sin {ruta}")
+    from transformers import AutoTokenizer
+
+    tk = AutoTokenizer.from_pretrained(ruta, trust_remote_code=True)
+    tarea = {"id": "x", "grupo": "agente", "herramientas": HERR,
+             "verif": {"tipo": "llamadas", "modo": "primera", "esperadas": [
+                 {"nombre": "f", "args": {"n": {"igual": 5}}}]}}
+    a = PF.analizar(tarea, "", llamada(n=5, s="hola") + "<|im_end|>", tk)
+    assert a["rotas"] == [] and a["no_estricto"] == [] and a["eleccion"] == "ok", a
+    assert a["via"] == "qwen4"
+    # "True" no es JSON estricto, pero el parser del servidor lo entrega como bool:
+    # tolerada, no rota. Un requerido que falta si es rota.
+    herr = [{"type": "function", "function": {
+        "name": "g", "parameters": {"type": "object", "required": ["b"],
+                                    "properties": {"b": {"type": "boolean"}}}}}]
+    t2 = {**tarea, "herramientas": herr}
+    b = PF.analizar(t2, "", llamada("g", b="True"), tk)
+    assert b["rotas"] == [] and any("no es boolean" in m for m in b["no_estricto"]), b
+    c = PF.analizar(t2, "", llamada("g"), tk)
+    assert any("falta el requerido b" in m for m in c["rotas"]), c
+
+
+def test_eleccion_razonable_y_detalle_bfcl():
+    agente = {t["id"]: t for t in T.de_agente("agente", T.AGENTE, T.SISTEMA)}
+    editar = agente["agente/editar_constante"]
+    lee = llamada("read_file", path="src/csvtool/config.py")
+    assert PF.eleccion(editar, lee)[0] == PF.RAZONABLE
+    assert PF.eleccion(editar, llamada("git_diff"))[0] == "fallo"
+    diff = agente["agente/ver_cambios"]
+    assert PF.eleccion(diff, llamada("bash", command="git status")
+                       + llamada("git_diff"))[0] == PF.RAZONABLE
+    assert PF.eleccion(diff, llamada("bash", command="rm -rf x"))[0] == "fallo"
+    assert PF.eleccion(diff, llamada("git_diff"))[0] == "ok"
+    bfcl = {"verif": {"tipo": "llamadas", "modo": "todas", "esperadas": [
+        {"nombre": "h.t", "args": {"event": {"en": ["WW2"]}}},
+        {"nombre": "h.f", "args": {"event": {"en": ["WW2"]},
+                                   "number": {"en": [1], "opcional": True}}}]}}
+    r, detalle = PF.eleccion(bfcl, llamada("h.t", event="WW2")
+                             + llamada("h.f", event="WW2", number=5))
+    assert r == "fallo"
+    assert detalle == "h.f: argumento number = 5, esperado uno de [1] o ausente"
+    r, detalle = PF.eleccion(bfcl, llamada("h.t", event="WW2"))
+    assert detalle == "no llama a h.f"
+
+
+def test_forma_filas_y_herramienta(tmp_path, capsys):
+    """La herramienta recalcula forma, eleccion y loops desde los adjuntos."""
+    tareas = T.de_agente("agente", T.AGENTE, T.SISTEMA)[:2]
+    (tmp_path / "tareas.jsonl").write_text(
+        "".join(json.dumps(t) + "\n" for t in tareas))
+    corrida = tmp_path / "corrida"
+    respuestas = {tareas[0]["id"]: llamada("list_dir", path="src") + "<|im_end|>",
+                  tareas[1]["id"]: llamada("search_code", pattern="normalize_header")
+                  + llamada("search_code", pattern="normalize_header")
+                  + " basura"}
+    (corrida / "adjuntos" / "high").mkdir(parents=True)
+    with (corrida / "resultados.jsonl").open("w") as f:
+        for t in tareas:
+            f.write(json.dumps({"id": t["id"], "grupo": "agente", "nivel": "high",
+                                "cortada": False}) + "\n")
+            (corrida / "adjuntos" / "high" / PC.nombre_adjunto(t["id"])).write_text(
+                f"# x\n\n=== pensamiento\nhmm\n\n=== respuesta\n"
+                f"{respuestas[t['id']]}\n")
+    PF.main([str(corrida), "--tareas", str(tmp_path / "tareas.jsonl"),
+             "--sin-servidor"])
+    salida = capsys.readouterr().out
+    assert "fila rota para el cliente high   ok  3 llamadas, 0 respuestas rotas" \
+        in salida
+    assert "fila no es JSON estricto high   AVISO 1 motivos en 1 respuestas" in salida
+    assert "texto despues de la ultima llamada" in salida
+    assert (f"eleccion high/agente   ok 1, {PF.RAZONABLE} 1, fallo 0 de 2 de "
+            "llamadas (2 del grupo: 0 de plan aparte, 0 cortadas aparte)") in salida
+    assert f"llamadas identicas repetidas 1: {tareas[1]['id']} (1)" in salida
+    assert (corrida / "forma.jsonl").exists()
+
+
+import pensar_chat as PCH  # noqa: E402
+
+
+def tool_call(nombre, args, id_="c1", crudo=None):
+    return {"id": id_, "type": "function", "function": {
+        "name": nombre, "arguments": crudo if crudo is not None else json.dumps(args)}}
+
+
+def test_chat_juzga_lo_que_recibe_el_cliente():
+    """Respuestas de chat armadas: lo bien entregado no tiene rotas; cada defecto
+    del lado del cliente da su motivo."""
+    bien = {"content": None, "reasoning_content": "pienso",
+            "tool_calls": [tool_call("f", {"n": 5})]}
+    j = PCH.juzgar(bien, "tool_calls", HERR)
+    assert j["rotas"] == [] and j["dadas"] == [{"nombre": "f", "args": {"n": 5}}]
+    casos = {
+        "arguments no es JSON": ({"tool_calls": [tool_call("f", None, crudo="{n:")]},
+                                 "tool_calls"),
+        "no es integer": ({"tool_calls": [tool_call("f", {"n": "5"})]}, "tool_calls"),
+        "falta el requerido n": ({"tool_calls": [tool_call("f", {})]}, "tool_calls"),
+        "no ofrecida": ({"tool_calls": [tool_call("g", {"n": 1})]}, "tool_calls"),
+        "content con <tool_call>": ({"content": "<tool_call>\n<function=f>",
+                                     "tool_calls": []}, "stop"),
+        "content con </think>": ({"content": "x</think>y"}, "stop"),
+        "en reasoning_content": ({"reasoning_content": "<tool_call>f"}, "stop"),
+        "finish_reason stop, con tool_calls": (
+            {"tool_calls": [tool_call("f", {"n": 1})]}, "stop"),
+        "sin id": ({"tool_calls": [tool_call("f", {"n": 1}, id_=None)]},
+                   "tool_calls"),
+    }
+    for motivo, (msg, fin) in casos.items():
+        rotas = PCH.juzgar(msg, fin, HERR)["rotas"]
+        assert any(motivo in m for m in rotas), (motivo, rotas)
+
+
+def eventos_de(msg_args: str):
+    """Deltas de stream de una llamada con los argumentos partidos."""
+    trozos = [msg_args[: len(msg_args) // 2], msg_args[len(msg_args) // 2:]]
+    ev = [{"choices": [{"delta": {"reasoning_content": "pien"}}]},
+          {"choices": [{"delta": {"reasoning_content": "so"}}]},
+          {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1",
+                                                  "function": {"name": "f",
+                                                               "arguments": ""}}]}}]}]
+    ev += [{"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "function": {"arguments": t}}]}}]} for t in trozos]
+    ev.append({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+    ev.append({"choices": [], "usage": {"completion_tokens": 9}})
+    return ev
+
+
+def test_chat_stream_reensambla():
+    msg, fin, uso = PCH.juntar(eventos_de(json.dumps({"n": 5, "s": "a b"})))
+    assert fin == "tool_calls" and uso == {"completion_tokens": 9}
+    assert msg["reasoning_content"] == "pienso" and msg["content"] is None
+    j = PCH.juzgar(msg, fin, HERR)
+    assert j["rotas"] == [] and j["dadas"] == [
+        {"nombre": "f", "args": {"n": 5, "s": "a b"}}]
+
+
+class Respuesta:
+    def __init__(self, lineas):
+        self.lineas = lineas
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def __iter__(self):
+        return iter(self.lineas)
+
+
+class ServidorChat:
+    """Devuelve la misma llamada sin stream y con stream."""
+
+    def __init__(self):
+        self.pedidos = []
+
+    def _post(self, ruta, cuerpo, timeout, stream=False):
+        assert ruta == "/v1/chat/completions"
+        self.pedidos.append(cuerpo)
+        if not stream:
+            return {"choices": [{"message": {
+                "role": "assistant", "content": None, "reasoning_content": "x",
+                "tool_calls": [tool_call("read_file", {"path": "src/a.py"})]},
+                "finish_reason": "tool_calls"}], "usage": {"completion_tokens": 7}}
+        ev = eventos_de(json.dumps({"path": "src/a.py"}))
+        ev[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = "read_file"
+        return Respuesta([f"data: {json.dumps(e)}\n".encode() for e in ev]
+                         + [b"data: [DONE]\n"])
+
+
+def test_chat_tarea_sin_y_con_stream(tmp_path):
+    t = {**tarea_llamada(), "herramientas": T.HERRAMIENTAS,
+         "mensajes": [{"role": "user", "content": "lee a.py"}]}
+    s = ServidorChat()
+    a = PCH.tarea_chat(s, t, "low", {"temperature": 0.0, "seed": 1}, 100, 30, False,
+                       tmp_path)
+    b = PCH.tarea_chat(s, t, "low", {"temperature": 0.0, "seed": 1}, 100, 30, True,
+                       tmp_path)
+    assert a["rotas"] == [] and b["rotas"] == [], (a, b)
+    assert a["eleccion"] == b["eleccion"] == "ok"
+    assert PCH.iguales([a], [b]) == []
+    p = s.pedidos[0]
+    assert p["chat_template_kwargs"] == {"reasoning_effort": "low",
+                                         "preserve_thinking": True}
+    assert p["tools"] == T.HERRAMIENTAS and p["seed"] == 1 and not p["stream"]
+    assert s.pedidos[1]["stream"] is True
+    assert (tmp_path / "stream" / "low" / "agente_leer.json").exists()
+    filas = PCH.filas("low", "stream", [b])
+    assert filas[0].startswith("herramientas por chat stream low    ok  1 llamadas")
+
+
+def test_chat_argumentos_del_servidor():
+    assert PCH.argumentos_servidor() == ("--enable-auto-tool-choice",
+                                        "--tool-call-parser", "qwen4",
+                                        "--reasoning-parser", "qwen4")
+
+
+def test_muestreo_opencode():
+    p = pq.muestreo("opencode", "high", 7)
+    assert p == {**pq.OPENCODE, "seed": 7}
+    assert (p["temperature"], p["top_p"], p["top_k"], p["min_p"],
+            p["repetition_penalty"]) == (0.35, 0.95, 20, 0.08, 1.05)
