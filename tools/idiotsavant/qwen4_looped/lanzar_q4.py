@@ -75,6 +75,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
                 "test_chat_ids_q4.py", "test_pensar_q4.py", "test_huella_27b.py"),
     "opencode": ("test_opencode_q4.py",),
     "dflash2_entrenar": ("test_dflash2_entrenar_cpu.py",),
+    "fabrica": ("test_fabrica_q4.py",),
     "ple_lugar": ("test_ple_lugar_q4_cpu.py", "test_ple_int4_q4.py",
                   "test_decisiones_q4.py", "test_huella_27b.py"),
 }
@@ -154,6 +155,16 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                                    "entre dos arranques con los tokens forzados"),
     "tokenizer": Herramienta("tokenizer_q4.py", False,
                              "tiempo de plantilla de chat y tokenizer en CPU"),
+    "fabrica_tareas": Herramienta("fabrica_tareas_q4.py", False,
+                                  "fabrica: tareas de juguete o de SWE-smith ya "
+                                  "bajadas al formato propio"),
+    "fabrica_juez": Herramienta("fabrica_juez_q4.py", False,
+                                "fabrica: validar tareas o juzgar intentos, en caja"),
+    "fabrica_exportar": Herramienta("fabrica_exportar_q4.py", False,
+                                    "fabrica: intentos que pasan a JSONL de ajuste"),
+    "fabrica_imagen": Herramienta("fabrica_correr_q4.py", False,
+                                  "fabrica: exporta la raiz de una imagen ya bajada "
+                                  "(exportar-imagen; correr va con su --fondo)"),
 }
 
 
