@@ -18,8 +18,8 @@ Forma (independiente del acierto, en todas las respuestas):
 - nada despues de la ultima llamada (ni entre llamadas) salvo espacios y
   ``<|im_end|>``;
 - y, salvo ``--sin-servidor``, el parser del servidor de este fork
-  (``--tool-call-parser qwen3_coder``: ``vllm/tool_parsers/qwen3_engine_tool_parser.py``
-  sobre ``vllm/parser/qwen3.py``) saca las mismas llamadas (nombre y argumentos).
+  (``--tool-call-parser qwen4``: ``vllm/tool_parsers/qwen4_engine_tool_parser.py``
+  de vLLM main) saca las mismas llamadas (nombre y argumentos).
 
 Eleccion (tareas de llamadas: agente, espanol, bfcl): ``ok``, ``otra primera llamada
 razonable`` (en modo primera: la esperada aparece despues en la misma respuesta, o la
@@ -40,6 +40,8 @@ import sys
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+# el vllm de este arbol (como servir_q4.sh con PYTHONPATH), no el editable del .venv
+sys.path.insert(1, str(pathlib.Path(__file__).resolve().parents[3]))
 
 import pensar_cortadas  # noqa: E402
 import pensar_tareas as T  # noqa: E402
@@ -223,14 +225,16 @@ def forma(pensamiento: str, respuesta: str, herramientas) -> dict:
 
 
 def servidor(respuesta: str, herramientas, tk) -> list[dict]:
-    """Las llamadas que saca el parser del servidor (qwen3_coder del fork)."""
+    """Las llamadas que saca el parser del servidor (qwen4 de vLLM main)."""
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
-    from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+    from vllm.tool_parsers.qwen4_engine_tool_parser import Qwen4EngineToolParser
 
     pedido = ChatCompletionRequest(model="q4",
                                    messages=[{"role": "user", "content": "x"}],
                                    tools=herramientas)
-    parser = Qwen3EngineToolParser(tk, pedido.tools)
+    # solo la respuesta (sin el pensamiento): el analizador arranca en contenido
+    parser = Qwen4EngineToolParser(tk, pedido.tools,
+                                   chat_template_kwargs={"reasoning_effort": "off"})
     info = parser.extract_tool_calls(_sin_fin(respuesta), pedido)
     return [{"nombre": c.function.name, "args": json.loads(c.function.arguments)}
             for c in info.tool_calls]
@@ -331,7 +335,7 @@ def analizar(tarea: dict, pensamiento: str, respuesta: str, tk=None) -> dict:
     dadas, via = f["llamadas"], "detector"
     bloques = _sin_fin(respuesta).count(ABRE)
     if tk is not None and herramientas and bloques:
-        via = "qwen3_coder"
+        via = "qwen4"
         try:
             dadas = servidor(respuesta, herramientas, tk)
         except Exception as e:
@@ -434,7 +438,7 @@ def main(argv: list[str]) -> None:
                                     "cortada": r["cortada"], **r["forma"]}) + "\n")
     print(f"fila forma de {carpeta.name[-40:]}: {sum(map(len, por_nivel.values()))} "
           f"respuestas, cruce con el parser del servidor: "
-          f"{'no' if tk is None else 'qwen3_coder'}", flush=True)
+          f"{'no' if tk is None else 'qwen4'}", flush=True)
     for nivel, rs in por_nivel.items():
         for fila in filas(nivel, rs):
             print(f"fila {fila}", flush=True)

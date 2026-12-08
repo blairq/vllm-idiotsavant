@@ -12,6 +12,12 @@ D=${DATOS:-$(dirname "$R")/datos}
 modo=${1:-base}
 [ $# -gt 0 ] && shift
 # MODELO: otro checkpoint para base (pruebas_q4/perfil_q4 --a8 lo ponen en q4-w4r).
+# AGENTE=1: como para un agente (chat con tools): los analizadores qwen4 de vLLM main y
+# la Jinja de compatibilidad (el fork no abre el chat sin una; la codificacion la hace
+# encoding_qwen4). Apagado por defecto: la bateria de velocidad no cambia.
+agente=()
+[ "${AGENTE:-0}" = 1 ] && agente=(--enable-auto-tool-choice --tool-call-parser qwen4
+  --reasoning-parser qwen4 --chat-template "$D/q4-bf16/tokenizer-compat/chat_template.jinja")
 modelo=${MODELO:-$D/q4-w4}
 spec=()
 case $modo in
@@ -41,4 +47,4 @@ exec vllm serve "$modelo" --tokenizer "$D/q4-tok-oficial" --trust-remote-code \
   --served-model-name q4 --port "${PUERTO:-8010}" --tensor-parallel-size 2 \
   --max-model-len 131072 --max-num-batched-tokens 2048 --max-num-seqs 1 \
   --gpu-memory-utilization 0.96 --no-enable-prefix-caching \
-  --hf-overrides '{"text_config":{"ple_en_ram":true}}' "${spec[@]}" "$@"
+  --hf-overrides '{"text_config":{"ple_en_ram":true}}' "${spec[@]}" "${agente[@]}" "$@"

@@ -75,7 +75,12 @@ COLUMNAS_TSV = ("fecha", "config", "commit", "huella", "nivel", "tareas", "ok",
                 "vueltas_media", "cortadas_loop", "muestreo", "temperature", "top_p",
                 "top_k", "min_p", "presence_penalty", "repetition_penalty", "seed",
                 "preserve_thinking")
-MUESTREOS = ("greedy", "modelo", "ficha")
+MUESTREOS = ("greedy", "modelo", "ficha", "opencode")
+# El perfil de codigo del cliente real (~/.config/opencode/opencode.jsonc, extraBody
+# del canal perfil_principal; ahi va con max_tokens 32768 y reasoning_effort
+# "medium", que el Qwen4 rechaza: aca va con --niveles high).
+OPENCODE = {"temperature": 0.35, "top_p": 0.95, "top_k": 20, "min_p": 0.08,
+            "presence_penalty": 0.0, "repetition_penalty": 1.05}
 SEMILLA = 20261207
 PRESERVE_THINKING = True
 # La ficha del modelo (huggingface.co/Qwen/Qwen4-35B-A3B): con pensamiento y sin el.
@@ -115,7 +120,8 @@ def muestreo(modo: str, nivel: str, semilla: int, generacion: dict | None = None
              ) -> dict:
     """Los parametros de muestreo que van en cada pedido de ``nivel``: ``greedy``
     (temperatura 0), ``modelo`` (los del generation_config del servido) o ``ficha``
-    (``FICHA``, distinto con y sin pensamiento). ``seed`` siempre; las penalizaciones
+    (``FICHA``, distinto con y sin pensamiento) u ``opencode`` (``OPENCODE``, el del
+    cliente real, igual en todo nivel). ``seed`` siempre; las penalizaciones
     pedidas pisan las del modo."""
     if modo == "greedy":
         p = {"temperature": 0.0}
@@ -125,6 +131,8 @@ def muestreo(modo: str, nivel: str, semilla: int, generacion: dict | None = None
         p = dict(generacion)
     elif modo == "ficha":
         p = dict(FICHA["off" if nivel == "off" else "pensando"])
+    elif modo == "opencode":
+        p = dict(OPENCODE)
     else:
         raise ValueError(f"muestreo {modo}")
     p["seed"] = semilla
@@ -775,11 +783,13 @@ def main() -> None:
     m.add_argument("--muestreo", choices=MUESTREOS, default="greedy",
                    help="greedy (temperatura 0), modelo (temperature/top_k/top_p del "
                    "generation_config.json del servido) o ficha (la de Qwen, distinta "
-                   "con y sin pensamiento)")
+                   "con y sin pensamiento) u opencode (perfil de codigo del cliente: "
+                   "0.35/0.95/20/min_p 0.08/rep 1.05; con --niveles high y "
+                   "--max-tokens 32768 para copiarlo)")
     m.add_argument("--via", choices=("completions", "chat"), default="completions",
                    help="chat: solo las tareas con herramientas, por "
                    "/v1/chat/completions con tools, sin stream y con stream")
-    m.add_argument("--parser", choices=pensar_chat.PARSERS, default="qwen3_coder",
+    m.add_argument("--parser", choices=pensar_chat.PARSERS, default="qwen4",
                    help="--tool-call-parser del servidor con --via chat")
     m.add_argument("--semilla", type=int, default=SEMILLA,
                    help="seed de cada pedido (repetible)")

@@ -18,6 +18,7 @@ from vllm.parser.minimax_m2 import MinimaxM2Parser
 from vllm.parser.mistral import MistralParser
 from vllm.parser.nemotron_v3 import NemotronV3Parser
 from vllm.parser.qwen3 import Qwen3Parser
+from vllm.parser.qwen4 import Qwen4Parser
 from vllm.parser.seed_oss import SeedOssParser
 
 (
@@ -49,6 +50,11 @@ from vllm.parser.seed_oss import SeedOssParser
     Qwen3ParserReasoningAdapter,
     Qwen3ParserToolAdapter,
 ) = make_adapters(Qwen3Parser)
+
+(
+    Qwen4ParserReasoningAdapter,
+    Qwen4ParserToolAdapter,
+) = make_adapters(Qwen4Parser)
 
 (
     SeedOssParserReasoningAdapter,

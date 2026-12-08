@@ -63,6 +63,8 @@ TANDAS: dict[str, tuple[str, ...]] = {
     "moe": ("test_moe_q4_aplica.py", "test_moe_q4.py", "test_moe_a8_filas.py"),
     "a8": ("test_a8_q4_cpu.py", "test_llave_a8_q4.py", "test_a8_q4_carga.py"),
     "lanzador": ("test_lanzar_q4.py",),
+    "chat_q4": ("test_qwen4_upstream_parser.py", "test_plantilla_oficial_q4.py",
+                "test_chat_ids_q4.py", "test_pensar_q4.py", "test_huella_27b.py"),
 }
 
 

@@ -1,7 +1,7 @@
 """El camino del cliente real para pensar_q4.py: ``/v1/chat/completions`` con tools.
 
 ``pensar_q4.py medir base --via chat`` levanta el servidor con
-``--enable-auto-tool-choice --tool-call-parser PARSER --reasoning-parser qwen3
+``--enable-auto-tool-choice --tool-call-parser PARSER --reasoning-parser qwen4
 --chat-template PLANTILLA`` y manda cada tarea con herramientas como un cliente
 OpenAI (``messages``, ``tools``, ``chat_template_kwargs`` con ``reasoning_effort`` y
 ``preserve_thinking``), sin stream y con stream (los deltas se reensamblan). Se juzga
@@ -31,7 +31,7 @@ import time
 import pensar_forma as PF
 import pensar_tareas as T
 
-PARSERS = ("qwen3_coder", "qwen3_xml")
+PARSERS = ("qwen4",)
 PLANTILLA = pathlib.Path("q4-bf16") / "tokenizer-compat" / "chat_template.jinja"
 RESTOS = ("<tool_call>", "</tool_call>", "<function=", "<parameter=", "<think>",
           "</think>")
@@ -42,7 +42,7 @@ def argumentos_servidor(parser: str, datos: pathlib.Path) -> tuple[str, ...]:
     if not plantilla.exists():
         raise SystemExit(f"--via chat: sin {plantilla}")
     return ("--enable-auto-tool-choice", "--tool-call-parser", parser,
-            "--reasoning-parser", "qwen3", "--chat-template", str(plantilla))
+            "--reasoning-parser", "qwen4", "--chat-template", str(plantilla))
 
 
 def cuerpo(tarea: dict, nivel: str, muestreo: dict, max_tokens: int, stream: bool,

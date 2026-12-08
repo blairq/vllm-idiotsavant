@@ -396,7 +396,7 @@ def test_forma_buena_y_cada_mala():
 
 
 def test_forma_con_el_parser_del_servidor():
-    """El parser qwen3_coder del fork saca lo mismo que la forma estricta."""
+    """El analizador qwen4 de vLLM main saca lo mismo que la forma estricta."""
     import candado_gpu
 
     ruta = candado_gpu.datos() / "q4-tok-oficial"
@@ -410,7 +410,7 @@ def test_forma_con_el_parser_del_servidor():
                  {"nombre": "f", "args": {"n": {"igual": 5}}}]}}
     a = PF.analizar(tarea, "", llamada(n=5, s="hola") + "<|im_end|>", tk)
     assert a["rotas"] == [] and a["no_estricto"] == [] and a["eleccion"] == "ok", a
-    assert a["via"] == "qwen3_coder"
+    assert a["via"] == "qwen4"
     # "True" no es JSON estricto, pero el parser del servidor lo entrega como bool:
     # tolerada, no rota. Un requerido que falta si es rota.
     herr = [{"type": "function", "function": {
@@ -594,9 +594,16 @@ def test_chat_tarea_sin_y_con_stream(tmp_path):
 def test_chat_argumentos_del_servidor(tmp_path):
     (tmp_path / PCH.PLANTILLA).parent.mkdir(parents=True)
     (tmp_path / PCH.PLANTILLA).write_text("{{ x }}")
-    extra = PCH.argumentos_servidor("qwen3_xml", tmp_path)
+    extra = PCH.argumentos_servidor("qwen4", tmp_path)
     assert extra[:4] == ("--enable-auto-tool-choice", "--tool-call-parser",
-                         "qwen3_xml", "--reasoning-parser")
+                         "qwen4", "--reasoning-parser")
     assert extra[-1] == str(tmp_path / PCH.PLANTILLA)
     with pytest.raises(SystemExit):
-        PCH.argumentos_servidor("qwen3_coder", tmp_path / "no")
+        PCH.argumentos_servidor("qwen4", tmp_path / "no")
+
+
+def test_muestreo_opencode():
+    p = pq.muestreo("opencode", "high", 7)
+    assert p == {**pq.OPENCODE, "seed": 7}
+    assert (p["temperature"], p["top_p"], p["top_k"], p["min_p"],
+            p["repetition_penalty"]) == (0.35, 0.95, 20, 0.08, 1.05)
