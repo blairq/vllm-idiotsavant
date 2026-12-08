@@ -46,7 +46,8 @@ FUERA_DE_LA_TRAZA = {
     "vllm/model_executor/models/config.py":
         "solo la clase de config del Qwen4; la configuracion del 27B se compara aca",
     "vllm/v1/worker/gpu/model_runner.py":
-        "el runner no se compila (los bloques de VLLM_Q4_VERIF_VOLCAR van en sample, "
+        "el runner no se compila (los bloques de VLLM_Q4_VERIF_VOLCAR y de "
+        "VLLM_Q4_CAPTURA_TAPS van en sample, "
         "fuera del grafo)",
     "vllm/entrypoints/openai/completion/protocol.py": "la API, no el modelo",
     "vllm/model_executor/layers/fused_moe/moe_align_block_size.py":

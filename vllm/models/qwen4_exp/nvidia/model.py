@@ -12,6 +12,7 @@ from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.idiotsavant import captura_taps_q4 as _captura  # [Q4 captura taps]
 from vllm.idiotsavant import opciones as _g179  # [PN179: taps del borrador]
 from vllm.idiotsavant import volcado_capas_q4 as _volcado  # [Q4 volcado]
 from vllm.model_executor.layers.fused_moe.utils import (
@@ -506,6 +507,22 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
 
         # [PN179] Una linea por rango: la fila "llave tap" de pruebas_q4.py la lee.
         init_logger(__name__).info("[PN179] tap_hc=%s", self.tap_hc)
+        # [Q4 captura taps] VLLM_Q4_CAPTURA_TAPS: los taps del borrador sin especular
+        self._captura_capas: dict[int, int] = {}
+        self._captura_buf: torch.Tensor | None = None
+        if _captura.ACTIVO:
+            self._captura_capas, self._captura_buf = _captura.preparar(
+                config.num_hidden_layers,
+                config.hidden_size,
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                vllm_config.model_config.dtype,
+            )
+            init_logger(__name__).info(
+                "[Q4 captura taps] %s en las capas %s, en %s",
+                _captura.TOMA,
+                sorted(self._captura_capas),
+                _captura.carpeta(),
+            )
         self._qsa_layer_ids = frozenset(
             layer_idx
             for layer_idx, layer_type in enumerate(config.layer_types)
@@ -597,6 +614,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
         mezcla: torch.Tensor | None = None,
         leido: torch.Tensor | None = None,
         lectura: GatedResidual | None = None,
+        toma: str | None = None,
     ) -> torch.Tensor:
         """El tap de un id: de las senales de esa frontera, la que pide ``tap_hc``.
 
@@ -609,9 +627,11 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
             mezcla: el mezclador final sobre ``residuo``, si ya esta calculado.
             leido: el residuo que leyo ``lectura`` (con la PLE de la capa sumada).
             lectura: la HC que dio ``entrada``.
+            toma: otra senal que ``tap_hc`` (la captura de VLLM_Q4_CAPTURA_TAPS).
         """
         hidden_size = self.config.hidden_size
-        if self.tap_hc == "attn_in_next":
+        tap_hc = toma or self.tap_hc
+        if tap_hc == "attn_in_next":
             # La de SGLang (qwen4_exp.py _prepare_attn_stage, ids + 1): ``entrada``
             # en bf16. Con la HC int8 se relee en bf16 en toda T, asi el prefill y la
             # verificacion salen de la misma cuenta.
@@ -619,19 +639,19 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
                 assert leido is not None
                 return lectura.lectura_bf16(leido)
             return entrada
-        if self.tap_hc == "media":
+        if tap_hc == "media":
             streams = residuo.float().unflatten(-1, (-1, hidden_size))
             return streams.mean(-2).to(residuo.dtype)
-        if self.tap_hc == "entrada":
+        if tap_hc == "entrada":
             return entrada
-        if self.tap_hc == "bloque":
+        if tap_hc == "bloque":
             return residuo[:, :hidden_size].clone() if bloque is None else bloque
-        if self.tap_hc == "mezclador":
+        if tap_hc == "mezclador":
             if mezcla is None:
                 assert self.hyper_connection_mixer is not None
                 _, mezcla, _ = self.hyper_connection_mixer.mix(residuo)
             return mezcla
-        stream = int(self.tap_hc[6:])
+        stream = int(tap_hc[6:])
         return residuo[:, stream * hidden_size : (stream + 1) * hidden_size].clone()
 
     def forward(
@@ -672,6 +692,9 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
         ):
             last_layer = layer
             tap = [] if layer_idx in self.aux_hidden_state_layers else None  # [PN179]
+            captura = self._captura_capas.get(layer_idx)  # [Q4 captura taps]
+            if captura is not None:
+                tap = []
             hidden_states, block_output, injection = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
@@ -682,7 +705,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
                 ngram_context=ngram_context,
                 tap=tap,  # [PN179]
             )
-            if tap is not None:  # [PN179]
+            if tap is not None and layer_idx in self.aux_hidden_state_layers:  # [PN179]
                 aux_hidden_states.append(
                     self._tap_hc(
                         tap[0],
@@ -692,6 +715,21 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
                         tap[2],
                         layer.attn_hyper_connection,
                     )
+                )
+            if captura is not None:  # [Q4 captura taps]
+                assert tap is not None and self._captura_buf is not None
+                _captura.guardar(
+                    self._captura_buf,
+                    captura,
+                    self._tap_hc(
+                        tap[0],
+                        tap[1],
+                        bloque,
+                        None,
+                        tap[2],
+                        layer.attn_hyper_connection,
+                        toma=_captura.TOMA,
+                    ),
                 )
             _volcado.marcar(self, layer_idx, "salida_h", hidden_states)
             _volcado.marcar(self, layer_idx, "salida_b", block_output)

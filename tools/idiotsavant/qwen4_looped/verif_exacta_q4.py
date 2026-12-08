@@ -472,7 +472,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--esfuerzo", choices=("low", "high"),
                     help="reasoning_effort de la plantilla en las ventanas (por "
                     "defecto high: DECISIONES 42)")
-    llaves_q4.agregar(ap)
+    llaves_q4.agregar(ap, con_borrador=True)
     return ap
 
 
@@ -498,11 +498,10 @@ def main() -> None:
     llaves_q4.prender(a, ya_arriba=False, datos=datos)
     import pruebas_q4
 
-    borrador = None
-    if a.tap_hc:  # como en pruebas_q4.py: el borrador con dflash_config.tap_hc
-        borrador = pruebas_q4.borrador_con_tap(datos, a.tap_hc)
+    borrador = pruebas_q4.borrador_pedido(a, datos)  # como en pruebas_q4.py
+    if borrador is not None:
         os.environ["BORRADOR"] = str(borrador)
-        panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc})")
+        panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc or 'el del config'})")
     panel.etapa("cargando el tokenizer", None)
     from transformers import AutoTokenizer
 
@@ -534,7 +533,7 @@ def main() -> None:
         os.environ["VLLM_Q4_VERIF_VOLCAR"] = str(carpeta)
         proc = levantar("dflash", registro, s, a.carga)
         llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos)
-        if borrador is not None:
+        if borrador is not None and a.tap_hc:
             pruebas_q4.revisar_tap_hc(registro, panel, a.tap_hc, borrador)
         panel.etapa("generando con volcado", 600)
         capturas = generar_con_volcado(s, panel, ventanas, carpeta, a.tokens, 300)

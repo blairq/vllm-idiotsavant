@@ -37,6 +37,7 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.idiotsavant import captura_taps_q4 as _captura_q4  # [Q4 captura taps]
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
@@ -1410,6 +1411,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
+        if _captura_q4.ACTIVO:  # [Q4 captura taps] prefill y decode, fuera de grafos
+            _captura_q4.despues(
+                input_batch.input_ids, input_batch.positions, input_batch.num_tokens
+            )
         if self.batch_sharder is not None:
             if envs.VLLM_Q4_VERIF_VOLCAR:
                 raise NotImplementedError(

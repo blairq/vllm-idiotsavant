@@ -169,6 +169,8 @@ if TYPE_CHECKING:
     VLLM_Q4_QSA_PREFILL_SK: bool = False
     VLLM_Q4_PLE_CONV_SK: bool = False
     VLLM_Q4_VERIF_VOLCAR: str = ""
+    VLLM_Q4_CAPTURA_TAPS: str = ""
+    VLLM_Q4_CAPTURA_TAPS_CAPAS: str = ""
     VLLM_Q4_VOLCADO_CAPAS: str = ""
     VLLM_Q4_QSA_PREFILL_CORTE: int = 228
     VLLM_Q4_A8: bool = False
@@ -1496,6 +1498,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # runner V2 vuelca el top de logits de cada fila de cada paso con borradores
     # (vllm/idiotsavant/verif_volcado_q4.py). Vacia: apagada, el runner no cambia.
     "VLLM_Q4_VERIF_VOLCAR": lambda: os.getenv("VLLM_Q4_VERIF_VOLCAR", ""),
+    # Captura de los taps del borrador DFlash2 sin especular, para reentrenarlo
+    # (vllm/idiotsavant/captura_taps_q4.py; DECISIONES fila 49): carpeta donde el
+    # runner V2 escribe los taps attn_in_next de cada paso armado. Vacia: apagada, sin
+    # buffer ni cambio de traza. Declaradas para que, prendidas, muevan la huella de
+    # torch.compile (la traza cambia: un grafo sin la copia no se reusa).
+    "VLLM_Q4_CAPTURA_TAPS": lambda: os.getenv("VLLM_Q4_CAPTURA_TAPS", ""),
+    "VLLM_Q4_CAPTURA_TAPS_CAPAS": lambda: os.getenv("VLLM_Q4_CAPTURA_TAPS_CAPAS", ""),
     # Qwen4 (qwen4_exp), diagnostico: carpeta donde vllm/idiotsavant/volcado_capas_q4.py
     # vuelca por capa el estado del ultimo token de cada prefill. Vacia: apagada.
     "VLLM_Q4_VOLCADO_CAPAS": lambda: os.getenv("VLLM_Q4_VOLCADO_CAPAS", ""),

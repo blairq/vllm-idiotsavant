@@ -1189,15 +1189,27 @@ def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
         raise SystemExit(f"VLLM_Q4_HC_SK=1 no llego entero al modelo: ver {log}")
 
 
-def borrador_con_tap(datos: pathlib.Path, tap: str) -> pathlib.Path:
-    """``datos/t/q4-dflash2-<tap>/``: el borrador DFlash2 tal cual (enlaces a sus
-    archivos) con ``dflash_config.tap_hc = tap`` en el config.json. ``q4-dflash2`` no
-    se toca. Se rehace solo si falta o si cambio el config de origen (clave: sha1 del
-    config de origen y el tap, en ``.fuente``)."""
+def borrador_pedido(a, datos: pathlib.Path) -> pathlib.Path | None:
+    """El borrador que se sirve con dflash: ``--borrador`` (o ``datos/q4-dflash2``) y,
+    con ``--tap-hc``, su copia con el tap; None si no se pidio ninguno de los dos."""
+    origen = pathlib.Path(a.borrador) if getattr(a, "borrador", None) else None
+    if getattr(a, "tap_hc", None):
+        return borrador_con_tap(datos, a.tap_hc, origen)
+    return origen
+
+
+def borrador_con_tap(datos: pathlib.Path, tap: str,
+                     origen: pathlib.Path | None = None) -> pathlib.Path:
+    """``datos/t/q4-dflash2-<tap>/`` (con otro ``origen``, ``datos/t/<nombre>-<tap>/``):
+    el borrador DFlash2 tal cual (enlaces a sus archivos) con ``dflash_config.tap_hc =
+    tap`` en el config.json. El origen no se toca. Se rehace solo si falta o si cambio
+    el config de origen (clave: sha1 del config de origen y el tap, en ``.fuente``)."""
     if tap not in TAPS_HC:
         raise SystemExit(f"--tap-hc {tap}: no es de {TAPS_HC}")
-    origen = datos / "q4-dflash2"
-    destino = datos / "t" / f"q4-dflash2-{tap}"
+    origen = (origen or datos / "q4-dflash2").resolve()
+    destino = datos / "t" / f"{origen.name}-{tap}"
+    if destino.resolve() == origen:
+        raise SystemExit(f"el borrador {origen} ya se llama como su copia con el tap")
     crudo = (origen / "config.json").read_bytes()
     clave = hashlib.sha1(crudo + tap.encode()).hexdigest()
     enlaces = [x for x in ("model.safetensors", "README.md") if (origen / x).exists()]
@@ -1963,7 +1975,7 @@ def parser() -> argparse.ArgumentParser:
                     help="ficha: despues de la bateria greedy, los pedidos de "
                     "velocidad otra vez con el muestreo de la ficha del Qwen4 "
                     "(T=1.0, top_p 0.95, top_k 20, semilla fija); solo dflash")
-    llaves_q4.agregar(ap)
+    llaves_q4.agregar(ap, con_borrador=True)
     return ap
 
 
@@ -2046,11 +2058,10 @@ def main() -> None:
     llaves_q4.prender(a, a.ya_arriba, datos)
     if a.modelo:
         panel.anotar(f"modelo       {os.environ['MODELO']} (--modelo)")
-    borrador = None
-    if a.tap_hc:
-        borrador = borrador_con_tap(datos, a.tap_hc)
+    borrador = borrador_pedido(a, datos)
+    if borrador is not None:
         os.environ["BORRADOR"] = str(borrador)
-        panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc})")
+        panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc or 'el del config'})")
     log = datos / "t" / f"servidor_{nombre}_{a.sello}.log"
     panel.anotar(f"sello        {a.sello}: servidor {log.name}, adjuntos en "
                  f"{a.adjuntos}")
@@ -2086,7 +2097,9 @@ def main() -> None:
             fila["kv_tokens"] = "" if kv_tokens is None else kv_tokens
             fila["bloque_atencion"] = "" if bloque_atencion is None else bloque_atencion
             if borrador is not None:
-                revisar_tap_hc(log, panel, a.tap_hc, borrador)
+                tap = a.tap_hc or tap_del_config(types.SimpleNamespace(
+                    **json.loads((borrador / "config.json").read_text())))
+                revisar_tap_hc(log, panel, tap, borrador)
         if a.kl:
             bateria_kl(s, a, kl_datos, fila, datos, config)
         else:

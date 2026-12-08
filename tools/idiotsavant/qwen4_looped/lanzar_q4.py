@@ -66,6 +66,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
     "chat_q4": ("test_qwen4_upstream_parser.py", "test_plantilla_oficial_q4.py",
                 "test_chat_ids_q4.py", "test_pensar_q4.py", "test_huella_27b.py"),
     "opencode": ("test_opencode_q4.py",),
+    "dflash2_entrenar": ("test_dflash2_entrenar_cpu.py",),
 }
 
 
@@ -120,6 +121,11 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "opencode": Herramienta("opencode_q4.py", False,
                             "opencode_q4: config derivada o juzgar sesiones "
                             "(correr va con su --fondo)"),
+    "captura_dflash2": Herramienta("captura_dflash2_q4.py", False,
+                                   "plan de la captura de DFlash2 (planear; "
+                                   "capturar va con su --fondo)"),
+    "entrenar_dflash2": Herramienta("entrenar_dflash2_q4.py", True,
+                                    "reentrena o evalua el borrador DFlash2"),
     "ptx_recursos": Herramienta("../ptx_recursos.py", False,
                                 "registros y shared de los kernels"),
     "ptx_sin_fp": Herramienta("../ptx_sin_fp.py", False, "FP en PTX y SASS"),
