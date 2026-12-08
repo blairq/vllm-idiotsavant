@@ -144,3 +144,32 @@ de CPU que arme un paso de 8 filas con aceptadas < 8 y después un paso de 1 fil
 borradores, y compare la conv de la PLE con la de dos pasos de 1 fila. Si sale mal, el
 arreglo va en la PLE (`ple_conv_q4.py` y el camino torch) y es código de DFlash2, no
 del camino congelado.
+
+## DFlash2 reentrenado: tres borradores servidos (08-12)
+
+Candidata con `--tap-hc attn_in_next`, `pruebas_q4.py dflash` en greedy, tok/paso:
+
+| borrador | prosa | código | función | 10k | agente (3 prompts apartados) | fuera de línea (AL greedy total) |
+| --- | --- | --- | --- | --- | --- | --- |
+| actual (`datos/q4-dflash2`) | 2,54 | 3,52 | 4,66 | 2,61 | 3,56 | 3,835 |
+| v2-base (`datos/t/q4-dflash2-v2-base`) | 2,52 | 3,66 | 4,10 | 2,08 | 4,39 | 4,743 |
+| exp1 (`datos/t/q4-dflash2-v2-exp1`) | 2,52 | 3,19 | 4,15 | 2,77 | 4,46 | 4,720 |
+| exp2 (`datos/t/q4-dflash2-v2-exp2`) | (pendiente) | (pendiente) | (pendiente) | (pendiente) | (pendiente) | 4,773 |
+
+- Cada fila servida mide un solo texto: son números ruidosos.
+- El borrador publicado `datos/q4-dflash2` no se tocó. Los nuevos viven en `datos/t/`
+  (fuera de git).
+- v2-base: `--peso agente=2`. exp1: `--lora-fc`, `--repetir` 1,6 en todo lo no-agente
+  (mitad de las anclas), sin `--peso`. exp2: segunda época desde el v2-base fusionado,
+  `--peso agente=2`, lr 5e-5 y el mismo orden de datos (misma semilla); fuera de línea
+  4,773 contra 4,746 del v2-base: saturado. Fuera de línea, exp1 no recuperó lo genérico
+  (prosa 2,524).
+- Causa probable de la pérdida en lo genérico (hipótesis, no medido): la prosa del
+  entrenamiento es apenas 8.100 tokens (1,4 %); el agente es el 61,4 % de 565.569
+  tokens con pérdida.
+- Pendiente del dueño: elegir el borrador. Si quiere recuperar lo genérico, una captura
+  con más código y prosa sin plantilla de chat.
+- Nombres de registro (herramientas, DECISIONES 50): con el primer umbral de 200 bytes
+  la etiqueta de la candidata sin `--borrador` cambió de nombre (`~c78a062fd7~`); el
+  umbral pasó a 226 (lo que entra en 255 con `servidor_` y el sello) y vuelve a su nombre
+  de siempre.
