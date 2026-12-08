@@ -489,9 +489,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
             from vllm.logger import init_logger
 
             _volcado.preparar(self)
-            init_logger(__name__).info(
-                "[Q4 volcado] por capa y etapa, cada prefill, en %s",
-                os.environ.get("VLLM_Q4_VOLCADO_CAPAS"))
+            if _volcado.PREFILL:
+                init_logger(__name__).info(
+                    "[Q4 volcado] por capa y etapa, cada prefill, en %s",
+                    os.environ.get("VLLM_Q4_VOLCADO_CAPAS"))
         self.num_redundant_experts = (
             vllm_config.parallel_config.eplb_config.num_redundant_experts
         )
@@ -955,6 +956,18 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import moe_entero_q4
 
             moe_entero_q4.al_cargar(self)
+        # [Q4 volcado decode] diagnostico: anillos por capa de los pasos de 1 fila.
+        if _volcado.DECODE:
+            from vllm.logger import init_logger
+
+            cfg = self.model.config
+            pedido = _volcado.preparar_decode(
+                next(self.parameters()).device, cfg.num_hidden_layers,
+                cfg.hidden_size, torch.bfloat16)
+            init_logger(__name__).info(
+                "[Q4 volcado decode] %d capas x %s, %d pasos de 1 fila en la placa "
+                "(%d MB), en %s", cfg.num_hidden_layers, "/".join(_volcado.ETAPAS_DEC),
+                _volcado.PASOS_DEC, pedido >> 20, _volcado.DECODE)
         # [SK-91] orden por experto determinista con mas de 16 filas: el unico del
         # MoE propio (DECISIONES fila 41).
         if any(getattr(m, "q4_moe", False) for m in self.modules()):

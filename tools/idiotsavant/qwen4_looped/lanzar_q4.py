@@ -61,7 +61,8 @@ TANDAS: dict[str, tuple[str, ...]] = {
     "huella27b": ("test_huella_27b.py",),
     "vllm_vs_hf": ("test_q4_vllm_vs_hf.py",),
     "moe": ("test_moe_q4_aplica.py", "test_moe_q4.py", "test_moe_a8_filas.py"),
-    "moe_entero": ("test_moe_entero_q4_cpu.py", "test_ptx_sin_fp.py"),
+    "moe_entero": ("test_moe_entero_q4_cpu.py", "test_ptx_sin_fp.py",
+                   "test_volcado_decode_q4_cpu.py"),
     "a8": ("test_a8_q4_cpu.py", "test_llave_a8_q4.py", "test_a8_q4_carga.py"),
     "lanzador": ("test_lanzar_q4.py",),
     "chat_q4": ("test_qwen4_upstream_parser.py", "test_plantilla_oficial_q4.py",
@@ -137,6 +138,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                                   "PTX y SASS del Marlin MoE de vLLM (Qwen4)"),
     "ptx_kernel": Herramienta("ptx_kernel_q4.py", False,
                               "PTX de un kernel propio a docs/.../ptx, recursos y FP"),
+    "comparar_decode": Herramienta("volcado_decode_q4.py", False,
+                                   "diferencia por capa y a la salida, en decode, "
+                                   "entre dos arranques con los tokens forzados"),
     "tokenizer": Herramienta("tokenizer_q4.py", False,
                              "tiempo de plantilla de chat y tokenizer en CPU"),
 }

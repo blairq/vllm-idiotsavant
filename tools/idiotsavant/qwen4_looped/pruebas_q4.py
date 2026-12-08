@@ -1535,6 +1535,16 @@ def bateria_kl(s: "Servidor", a, conjuntos: list[dict], fila: dict,
             bateria_decode(s, a, kd, servido, fila, datos, config, lote=False)
             if a.kl_decode_lote:
                 bateria_decode(s, a, kd, servido, fila, datos, config, lote=True)
+    if getattr(a, "volcado_decode", False):
+        import volcado_decode_q4
+
+        # los anillos del servidor se escriben con un prefill; lo ultimo anotado son
+        # los pasos de 1 fila de la ultima ventana del ultimo conjunto
+        kd = conjuntos[-1]
+        forzados = kd["W"] * (kd["ventanas"].shape[1] - a.kl_decode_prompt - 1)
+        volcado_decode_q4.cerrar(
+            s, a, s.panel, kd["ventanas"][0],
+            min(volcado_decode_q4.PASOS, forzados))
     s.panel.prueba = "terminada"
 
 
@@ -2081,6 +2091,8 @@ def revisar_args(ap: argparse.ArgumentParser, a: argparse.Namespace,
         ap.error("--kl solo con base: prompt_logprobs sin especulacion")
     if a.kl_decode and not a.kl:
         ap.error("--kl-decode va con --kl")
+    if getattr(a, "volcado_decode", False) and not a.kl_decode:
+        ap.error("--volcado-decode va con --kl --kl-decode (los tokens forzados)")
     if a.autotune and (a.ya_arriba or a.kl):
         ap.error("--autotune levanta el servidor y va con la bateria (sin --kl)")
     llaves_q4.validar(a, a.ya_arriba, datos or candado_gpu.datos())

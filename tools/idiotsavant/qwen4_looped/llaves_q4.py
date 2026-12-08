@@ -251,6 +251,15 @@ LLAVES = (
           "llave_determinismo_q4.revisar_volcado", ("log", "panel"),
           entorno=(("VLLM_Q4_VOLCADO_CAPAS", "{adjuntos}/{sello}_volcado"),),
           modos=("base",)),
+    Llave("--volcado-decode", "VLLM_Q4_VOLCADO_DECODE", "volcado_decode",
+          "servir con VLLM_Q4_VOLCADO_DECODE=DIR (diagnostico, con --kl --kl-decode: "
+          "por capa, lo que leen la atencion y el MoE y la salida del MoE de los "
+          "ultimos pasos de decode de 1 fila; dos corridas se comparan con la "
+          "herramienta comparar_decode; los tiempos de la corrida no valen; DIR = "
+          "datos/t/adj/SELLO_decode)",
+          "volcado_decode_q4.revisar", ("log", "panel"),
+          entorno=(("VLLM_Q4_VOLCADO_DECODE", "{adjuntos}/{sello}_decode"),),
+          modos=("base",)),
 )
 
 
