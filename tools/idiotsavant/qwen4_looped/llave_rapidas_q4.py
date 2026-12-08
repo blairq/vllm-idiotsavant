@@ -41,6 +41,29 @@ def revisar_sk56b_texto(texto: str) -> tuple[bool, str]:
                 f"dispositivos {vistos or 'ninguno'}")
 
 
+_EMB_P2P = re.compile(
+    r"\[Q4 EMB P2P\] rango (\d+): primera suma del embedding por P2P \((\d+)")
+_PLE_P2P = re.compile(
+    r"\[Q4 PLE P2P\] rango (\d+): primera suma de la tabla por SK-96 \((\d+)")
+
+
+def _revisar_cruce_texto(patron, fila: str, variable: str,
+                         texto: str) -> tuple[bool, str]:
+    vistos = {int(r): int(t) for r, t in patron.findall(texto)}
+    ok = sorted(vistos) == list(range(TP))
+    partes = [f"r{r}: {t} filas" for r, t in sorted(vistos.items())]
+    return ok, (f"{fila} {'ok ' if ok else 'MAL'} {variable}=1: primera suma por P2P "
+                + ("; ".join(partes) or "en ningun rango"))
+
+
+def revisar_emb_p2p_texto(texto: str) -> tuple[bool, str]:
+    return _revisar_cruce_texto(_EMB_P2P, "llave emb p2p", "VLLM_Q4_EMB_P2P", texto)
+
+
+def revisar_ple_p2p_texto(texto: str) -> tuple[bool, str]:
+    return _revisar_cruce_texto(_PLE_P2P, "llave ple p2p", "VLLM_Q4_PLE_P2P", texto)
+
+
 def revisar_diag_espera_texto(texto: str) -> tuple[bool, str]:
     vistos = {int(d): int(c) for d, c in _DIAG.findall(texto)}
     ok = len(vistos) == TP and all(c > 0 for c in vistos.values())
@@ -61,6 +84,14 @@ def revisar_ar_ll(log: pathlib.Path, panel) -> None:
 
 def revisar_sk56b(log: pathlib.Path, panel) -> None:
     _revisar(revisar_sk56b_texto, log, panel, "VLLM_Q4_LM_HEAD_SK56B")
+
+
+def revisar_emb_p2p(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_emb_p2p_texto, log, panel, "VLLM_Q4_EMB_P2P")
+
+
+def revisar_ple_p2p(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_ple_p2p_texto, log, panel, "VLLM_Q4_PLE_P2P")
 
 
 def revisar_diag_espera(log: pathlib.Path, panel) -> None:

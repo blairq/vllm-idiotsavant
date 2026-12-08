@@ -411,6 +411,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             from vllm.idiotsavant import ple_i4_q4
 
             self.sk90 = ple_i4_q4.exigir(self)
+            if self.sk90 and envs.VLLM_Q4_PLE_P2P:
+                # [Q4 PLE P2P] la suma de bytes entre placas por SK-96 (cruces_q4).
+                from vllm.idiotsavant import cruces_q4
+
+                self.ple_p2p = cruces_q4.exigir_ple(self)
             if self.sk90:
                 from vllm.logger import init_logger
 
