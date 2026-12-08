@@ -284,7 +284,8 @@ def aplicar_candidata(a: argparse.Namespace,
 
 
 def esperadas(a: argparse.Namespace) -> set[str]:
-    """Las VLLM_Q4_* que prenden las llaves pedidas (y las que estas piden)."""
+    """Las variables que prenden las llaves pedidas (y las que estas piden): casi todas
+    VLLM_Q4_*, alguna de diagnostico de vLLM (VLLM_TRITON_FORCE_FIRST_CONFIG)."""
     return {ll.variable for ll in prendidas(a)}
 
 

@@ -16,7 +16,9 @@ servido y el entorno con que se levanto:
 * KV: las capas QSA ligaron la KV int8 (``[Q4 KV int8] ... KV int8 N B por token``).
 * tabla PLE: el formato en el checkpoint (por el dtype del primer trozo) y que la
   busco su kernel en los dos rangos: SK-90 la int4g32m, SK-51 las otras.
-* llaves: las ``VLLM_Q4_*`` prendidas en el entorno del servidor, ni de mas ni de menos.
+* llaves: las ``VLLM_Q4_*`` prendidas en el entorno del servidor, ni de mas ni de menos;
+  las variables de las llaves pedidas con otro prefijo (``--triton-fijo``) tambien
+  tienen que estar en "1".
 
 Una pieza servida igual a la decidida es ``ok``; una que todavia se sirve como antes
 porque su kernel esta en desarrollo (``PENDIENTES``) es ``AVISO`` y sale en cada
@@ -142,8 +144,12 @@ def revisar_texto(texto: str, entorno: dict, candidata: dict, esperadas: set[str
                   f"PLE {ple or '?'} por {kernel} en los rangos {rangos_ple}, decidida "
                   f"{candidata['ple']}"
                   + (f": {_pendiente('ple', ple)}" if m == "AVISO" else "")))
-    # llaves
-    prendidas = {k for k, v in entorno.items() if k.startswith("VLLM_Q4_") and v == "1"}
+    # llaves: las VLLM_Q4_* prendidas y, de las esperadas que no son VLLM_Q4_* (las de
+    # diagnostico de vLLM, como VLLM_TRITON_FORCE_FIRST_CONFIG de --triton-fijo), las
+    # que estan en "1". Antes solo se miraban las VLLM_Q4_*: una llave esperada con
+    # otro prefijo salia siempre "faltan" aunque estuviera puesta.
+    prendidas = {k for k, v in entorno.items()
+                 if (k.startswith("VLLM_Q4_") or k in esperadas) and v == "1"}
     de_mas, faltan = sorted(prendidas - esperadas), sorted(esperadas - prendidas)
     filas.append(("ok " if not (de_mas or faltan) else "MAL",
                   f"llaves {len(prendidas)} prendidas; de mas {de_mas or '-'}, "

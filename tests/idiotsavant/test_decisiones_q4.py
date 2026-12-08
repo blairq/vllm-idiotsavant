@@ -160,6 +160,30 @@ def test_receta_marca_mal_otra_huella_y_las_llaves_de_mas_o_de_menos():
     assert marca == "MAL" and "VLLM_Q4_GEMV" in fila and "VLLM_Q4_KV_INT8" in fila
 
 
+def test_receta_ve_las_llaves_de_vllm_que_no_son_q4():
+    """--candidata --triton-fijo (08-12 11:52): la llave pone
+    VLLM_TRITON_FORCE_FIRST_CONFIG=1 pero la receta solo miraba VLLM_Q4_* y daba MAL
+    "faltan". Puesta: ok; ausente o en 0: MAL; una no pedida en 1 no cuenta."""
+    c = llaves_q4.CANDIDATA
+    pedidas = [f"--{s.replace('_', '-')}" for s in c["llaves"]]
+    esperadas = llaves_q4.esperadas(_args(*pedidas, "--triton-fijo"))
+    assert "VLLM_TRITON_FORCE_FIRST_CONFIG" in esperadas
+
+    def llaves(entorno):
+        return receta_q4.revisar_texto(_registro(), entorno, c, esperadas,
+                                       c["huella"], "int4g32m")[5]
+
+    puestas = {k: "1" for k in esperadas}
+    assert llaves(puestas)[0] == "ok "
+    sin = {k: v for k, v in puestas.items() if k != "VLLM_TRITON_FORCE_FIRST_CONFIG"}
+    for entorno in (sin, {**sin, "VLLM_TRITON_FORCE_FIRST_CONFIG": "0"}):
+        marca, fila = llaves(entorno)
+        assert marca == "MAL" and "VLLM_TRITON_FORCE_FIRST_CONFIG" in fila
+    # sin --triton-fijo, la variable puesta en el entorno no es "de mas" de la receta
+    assert _receta(_registro(), entorno={**{k: "1" for k in llaves_q4.esperadas(
+        _args(*pedidas))}, "VLLM_TRITON_FORCE_FIRST_CONFIG": "1"})[5][0] == "ok "
+
+
 def test_receta_corta_la_corrida_si_algo_es_mal(tmp_path):
     log = tmp_path / "servidor.log"
     log.write_text(_registro(modelo=str(tmp_path / "otro")))
