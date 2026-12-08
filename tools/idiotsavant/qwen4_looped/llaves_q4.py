@@ -207,6 +207,13 @@ LLAVES = (
           "servir con VLLM_Q4_LM_HEAD_SK56B=1 (lm_head int8 de 1 a 16 filas por "
           "SK-56b, mismos bits que SK-56; prende --lm-head-int8)",
           "llave_rapidas_q4.revisar_sk56b", ("log", "panel"), pide=("lm_head_int8",)),
+    Llave("--prefijo", "VLLM_Q4_PREFIJO", "prefijo",
+          "servir con cache de prefijos por la rejilla de 2048 (PREFIJO=1 en "
+          "servir_q4.sh: --enable-prefix-caching --block-size 4096 y "
+          "VLLM_Q4_PREFIJO=1, solo se guarda el prompt; DECISIONES 53); sin DFlash2 "
+          "(fase 2)",
+          "llave_prefijo_q4.revisar_prefijo", ("log", "panel"),
+          entorno=(("PREFIJO", "1"),), modos=("base",)),
     # Diagnostico del determinismo (fila 17 del TODO); no son de la candidata.
     Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",
           "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (diagnostico: la seleccion del "

@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
+import vllm.envs as envs  # [Q4-PREFIJO]
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -141,6 +142,8 @@ class KVCacheManager:
             max_in_flight_tokens = max_model_len
 
         self.enable_caching = enable_caching
+        # [Q4-PREFIJO] con VLLM_Q4_PREFIJO=1 solo se guarda el prompt (DECISIONES 53).
+        self._q4_tope_prompt = enable_caching and envs.VLLM_Q4_PREFIJO
         self.enable_kv_cache_events = enable_kv_cache_events
         self.use_eagle = use_eagle
         self.log_stats = log_stats
@@ -559,6 +562,8 @@ class KVCacheManager:
             total_computed_tokens + num_new_tokens,
             request.num_tokens,
         )
+        if self._q4_tope_prompt:  # [Q4-PREFIJO]
+            num_tokens_to_cache = min(num_tokens_to_cache, request.num_prompt_tokens)
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
         return self.create_kv_cache_blocks(new_blocks)
@@ -755,6 +760,9 @@ class KVCacheManager:
                 that are already cached and tokens to be cached.
         """
         if self.enable_caching:
+            if self._q4_tope_prompt:  # [Q4-PREFIJO]
+                num_computed_tokens = min(num_computed_tokens,
+                                          request.num_prompt_tokens)
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
     def create_kv_cache_blocks(

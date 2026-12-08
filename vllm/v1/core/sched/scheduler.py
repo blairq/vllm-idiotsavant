@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+import vllm.envs as envs  # [Q4-PREFIJO]
 from vllm.logger import init_logger
 from vllm.idiotsavant import diag_prefijo as _g165  # [PN165: diagnostico de prefijo]
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
@@ -291,6 +292,11 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
+        if envs.VLLM_Q4_PREFIJO:  # [Q4-PREFIJO] DECISIONES 53
+            from vllm.idiotsavant import prefijo_q4
+
+            prefijo_q4.validar(vllm_config, block_size, hash_block_size,
+                               self.max_num_scheduled_tokens)
         self.kv_cache_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
