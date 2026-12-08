@@ -62,6 +62,12 @@ FUERA_DE_LA_TRAZA = {
     "vllm/v1/attention/backends/short_conv_attn.py":
         "metadatos de la PLE del Qwen4 (DECISIONES 52), fuera del grafo; el 27B no "
         "tiene PLE",
+    "vllm/v1/core/sched/scheduler.py":
+        "el planificador no se traza; la rama [Q4-PREFIJO] (DECISIONES 53) solo con "
+        "VLLM_Q4_PREFIJO=1",
+    "vllm/v1/core/kv_cache_manager.py":
+        "el gestor de KV no se traza; el tope [Q4-PREFIJO] (DECISIONES 53) solo con "
+        "VLLM_Q4_PREFIJO=1",
     "vllm/model_executor/layers/fused_moe/moe_align_block_size.py":
         "solo comentario (aviso del orden por atomicAdd); el 27B es denso y no lo usa",
     # Analizadores qwen4 de llamadas y de razonamiento, copiados de vLLM main

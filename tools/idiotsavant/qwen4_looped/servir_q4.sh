@@ -19,6 +19,15 @@ modo=${1:-base}
 agente=()
 [ "${AGENTE:-0}" = 1 ] && agente=(--enable-auto-tool-choice --tool-call-parser qwen4
   --reasoning-parser qwen4)
+# PREFIJO=1: cache de prefijos por la rejilla de 2048 (DECISIONES 58): bloque de 4096
+# (multiplo de --max-num-batched-tokens: los trozos del prefill quedan donde estaban) y
+# VLLM_Q4_PREFIJO=1 (solo se guarda el prompt; el planificador valida al arrancar).
+# Apagado por defecto: sin cache de prefijos, como siempre.
+cache=(--no-enable-prefix-caching)
+if [ "${PREFIJO:-0}" = 1 ]; then
+  cache=(--enable-prefix-caching --block-size 4096)
+  export VLLM_Q4_PREFIJO=1
+fi
 modelo=${MODELO:-$D/q4-w4}
 spec=()
 case $modo in
@@ -47,5 +56,5 @@ export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$HOME/.triton/cache}
 exec vllm serve "$modelo" --tokenizer "$D/q4-tok-oficial" --trust-remote-code \
   --served-model-name q4 --port "${PUERTO:-8010}" --tensor-parallel-size 2 \
   --max-model-len 131072 --max-num-batched-tokens 2048 --max-num-seqs 1 \
-  --gpu-memory-utilization 0.96 --no-enable-prefix-caching \
+  --gpu-memory-utilization 0.96 "${cache[@]}" \
   --hf-overrides '{"text_config":{"ple_en_ram":true}}' "${spec[@]}" "${agente[@]}" "$@"

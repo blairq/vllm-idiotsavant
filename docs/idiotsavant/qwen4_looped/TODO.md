@@ -346,3 +346,35 @@ líneas `Directly load AOT compilation` contra `Compiling a graph for compile ra
   compila, el segundo carga) y comparar tiempos entre líneas de la primera lectura larga.
 - La aceptación del borrador no sigue al régimen (3,35 sale en rápidos y lentos; 3,52 en
   lentos y en 02:42): es otro defecto (el borrador no propone lo mismo entre arranques).
+
+## Caché de prefijos: fase 2 con DFlash2 (diseño, sin empezar; DECISIONES 58)
+
+La fase 1 (sin DFlash2) se cierra con `prefijo_turnos_q4.py base --candidata`. Con
+DFlash2 hoy es error al arrancar (`prefijo_q4.motivos`). Lo que falta, en orden:
+
+1. **Materialización float32 del estado GDN en los bordes que cruza la verificación.**
+   En modo align, cuando una verificación de K + 1 filas cruza un borde de bloque, el
+   estado que pasa al bloque nuevo tiene que llevar las filas aceptadas antes de que el
+   postprocess de align ponga `num_accepted` en 1 (el `num_accepted` es uno solo para
+   las capas GDN y la conv de la PLE). PN122 lo hace con `_k_materializar`
+   (`gdn_cinta.py`), que es fp16 y reduce con `tl.sum`: con el estado float32 del Qwen4
+   corta en `_init_meta`, y aunque no cortara no daría los bits de SK-71. Propuesta: un
+   kernel nuevo, copia partida de `sk71_gdn_verif.cu` que solo rehace filas de la cinta
+   de SK-71 (`e = exp(g)` y `beta` ya guardados) sobre el estado float32, con el mismo
+   reparto por hilo y el mismo orden de la reducción del warp; contrato `// PTX-FP`,
+   emulación en `sk71_emu.py`. Prueba: materializar y dar un paso con nacc = 1 es bit a
+   bit igual a que SK-71 rehaga al empezar el paso siguiente (CPU con el emulador; en la
+   placa contra la emulación). Este estado no se guarda en la caché (tope del prompt):
+   hace falta para que el estado en curso sea el correcto al cruzar el borde.
+2. **Conv de la PLE con especulación en align**: confirmar leyendo `short_conv_attn.py`
+   y sk59 que la copia de upstream con el corrimiento `num_accepted − 1` y el reinicio
+   del postprocess dan el mismo estado que el camino sin caché (TODO «PLE: la conv de
+   corto alcance en pasos sin borradores» es del mismo lugar).
+3. **SK-71 en align**: con la llave, `filas_sk71` deja de rechazar el modo align y el
+   despacho usa el kernel del punto 1.
+4. **Poda de PN127 para Mamba**: con dflash (`use_eagle`) el acierto Mamba pierde el
+   último bloque (4096 tokens). Esa poda protege estados hechos en decode con borradores
+   rechazados, que con el tope del prompt ya no se guardan: con la llave, sin la poda.
+5. **KV del borrador**: verificar que DFlash2 escribe la KV de contexto de los tokens
+   del trozo en el mismo paso del trozo (si fuera al paso siguiente, el borde del
+   acierto cambiaría bits). La prueba que cierra es `prefijo_turnos_q4.py dflash`.

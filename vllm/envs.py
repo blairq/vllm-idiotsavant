@@ -185,6 +185,7 @@ if TYPE_CHECKING:
     VLLM_Q4_DIAG_ESPERA_CICLOS: int = 0
     VLLM_Q4_DIAG_HUELLAS: bool = False
     VLLM_Q4_DIAG_HUELLAS_CAPAS: bool = False
+    VLLM_Q4_PREFIJO: bool = False
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
     VLLM_Q4_MOE_GENERICO: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
@@ -1579,6 +1580,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_Q4_DIAG_HUELLAS_CAPAS": lambda: (
         os.getenv("VLLM_Q4_DIAG_HUELLAS_CAPAS", "0") == "1"
     ),
+    # Qwen4 (qwen4_exp): cache de prefijos por la rejilla de 2048 (DECISIONES 58,
+    # vllm/idiotsavant/prefijo_q4.py): con --enable-prefix-caching y un bloque multiplo
+    # de max_num_batched_tokens, solo se guardan los bloques del prompt (hechos por
+    # prefill); el planificador valida al arrancar. Apagado: sin cambios.
+    "VLLM_Q4_PREFIJO": lambda: os.getenv("VLLM_Q4_PREFIJO", "0") == "1",
     # Qwen4 (qwen4_exp), diagnostico: la seleccion de bloques del indexador QSA con
     # sort estable de torch (empates por indice menor, salida en orden creciente) en
     # lugar de persistent_topk, que junta con atomicAdd. Apagado: persistent_topk.
