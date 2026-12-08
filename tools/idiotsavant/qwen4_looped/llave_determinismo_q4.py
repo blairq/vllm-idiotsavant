@@ -69,6 +69,23 @@ def revisar_moe_orden(log: pathlib.Path, panel) -> None:
                          f"ver {log}")
 
 
+_ORDEN_SK = re.compile(r"Worker_TP(\d+).*?\[Q4 MoE orden SK\] rango (\d+): SK-91")
+
+
+def revisar_texto_orden_sk(texto: str) -> tuple[bool, str]:
+    rangos = sorted({int(r) for r, _ in _ORDEN_SK.findall(texto)})
+    ok = rangos == list(range(TP)) and "[Q4 MoE orden SK] VLLM_Q4" not in texto
+    return ok, (f"llave MoE orden SK {'ok ' if ok else 'MAL'} VLLM_Q4_MOE_ORDEN_SK=1: "
+                f"SK-91 cargado en rangos {rangos}")
+
+
+def revisar_moe_orden_sk(log: pathlib.Path, panel) -> None:
+    ok, fila = revisar_texto_orden_sk(log.read_text(errors="replace"))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_MOE_ORDEN_SK=1 no llego a los dos rangos: ver {log}")
+
+
 def revisar_triton_fijo(log: pathlib.Path, panel) -> None:
     ok, fila = revisar_texto_fijo(log.read_text(errors="replace"))
     panel.anotar(fila)

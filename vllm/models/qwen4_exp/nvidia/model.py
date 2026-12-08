@@ -873,6 +873,11 @@ class Qwen4ExpForCausalLM(
             from vllm.idiotsavant import moe_q4
 
             moe_q4.al_cargar_m()
+        # [SK-91] orden por experto determinista con mas de 16 filas.
+        if envs.VLLM_Q4_MOE_ORDEN_SK:
+            from vllm.idiotsavant import moe_q4
+
+            moe_q4.al_cargar_91()
         # [Q4 lm_head int8] int8rg con entrada rotada e int8 (SK-42bf + SK-56).
         if envs.VLLM_Q4_LM_HEAD_INT8:
             from vllm.idiotsavant import lm_head_int8_q4

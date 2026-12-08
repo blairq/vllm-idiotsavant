@@ -1592,6 +1592,10 @@ usaba las dos placas está bajado y no se levanta hasta que lo diga el dueño.
 
 ## Abierto
 
+- Marlin MoE no es invariante al lugar del token ni a M (PR vllm#46639; DECISIONES
+  fila 39). El orden (no determinismo entre pasadas del mismo prefill) lo arregla SK-91;
+  lo otro (prefill, decode de 1 fila y verificación de 8 redondean distinto) queda para
+  después: primero medirlo con `verif_exacta_q4.py`. Importa para DFlash2.
 - El 0,00134 del 27B es la última medida del dueño y no está anotado cómo se midió.
   Sirve de vara orientativa. Si en el repo de la máquina está el script o el log de
   esa medición, anotar acá contra qué y sobre qué texto se midió; si es otra métrica

@@ -199,6 +199,12 @@ LLAVES = (
           "el orden de los tokens dentro de cada experto del MoE por id creciente, no "
           "el de atomicAdd de moe_align_block_size)",
           "llave_determinismo_q4.revisar_moe_orden", ("log", "panel")),
+    Llave("--moe-orden-sk", "VLLM_Q4_MOE_ORDEN_SK", "moe_orden_sk",
+          "servir con VLLM_Q4_MOE_ORDEN_SK=1 (SK-91: con mas de 16 filas el orden por "
+          "experto del MoE determinista, indices crecientes, en lugar de "
+          "moe_align_block_size; pide --router-sk)",
+          "llave_determinismo_q4.revisar_moe_orden_sk", ("log", "panel"),
+          pide=("router_sk",), excluye=("moe_orden_estable",)),
     Llave("--triton-fijo", "VLLM_TRITON_FORCE_FIRST_CONFIG", "triton_fijo",
           "servir con VLLM_TRITON_FORCE_FIRST_CONFIG=1 (diagnostico, de vLLM: cada "
           "autotune de Triton toma su primera config valida, sin medir)",

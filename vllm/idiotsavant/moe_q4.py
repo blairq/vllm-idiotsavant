@@ -41,6 +41,8 @@ salida bf16), y el compartido se suma a los ruteados en fp32 dentro de moe_sum.
 
 from __future__ import annotations
 
+import ctypes
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -369,6 +371,54 @@ def router_sk(x: torch.Tensor, wr: torch.Tensor, lb: int):
 
 
 _visto_orden: list[int] = []
+_k91: dict = {}
+
+
+def _kernel_91():
+    clave = torch.cuda.current_device()
+    if clave not in _k91:
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        k = Kernel("sk91_orden.cu", "sk91_orden", warps=32)
+        k.cargar()
+        _k91[clave] = k
+    return _k91[clave]
+
+
+def capacidad_sk91(T: int, bloque: int) -> tuple[int, int]:
+    """(largo de sorted_ids, de expert_ids) para cualquier ruteo (como sk91_emu)."""
+    orden = T * SLOTS + (EXPERTOS + 1) * (bloque - 1)
+    return orden, -(-orden // bloque)
+
+
+def orden_sk91(i8: torch.Tensor, bloque: int):
+    """[VLLM_Q4_MOE_ORDEN_SK] SK-91: (sorted_ids, expert_ids, npp) de los 8 expertos de
+    cada fila (el compartido lo pone el kernel), cada experto en orden creciente de
+    indice plano. Lo que lee Marlin es [0, npp) y [0, npp / bloque)."""
+    T = i8.shape[0]
+    assert i8.dtype == torch.int32 and i8.is_contiguous() and i8.shape[1] == TOPK
+    n_orden, n_eids = capacidad_sk91(T, bloque)
+    orden = torch.empty(n_orden, dtype=torch.int32, device=i8.device)
+    eids = torch.empty(n_eids, dtype=torch.int32, device=i8.device)
+    npp = torch.empty(1, dtype=torch.int32, device=i8.device)
+    inv = -(-(1 << 32) // bloque)
+    _kernel_91().lanzar((1, 1), [i8, orden, eids, npp, T, bloque, -(-T // bloque),
+                                 ctypes.c_uint32(inv)])
+    return orden, eids, npp
+
+
+def al_cargar_91() -> None:
+    """VLLM_Q4_MOE_ORDEN_SK: carga SK-91 al cargar el modelo (si no compila, la carga
+    falla: no hay repliegue a moe_align_block_size)."""
+    if not envs.VLLM_Q4_ROUTER_SK:
+        raise ValueError("[Q4 MoE orden SK] VLLM_Q4_MOE_ORDEN_SK=1 pide "
+                         "VLLM_Q4_ROUTER_SK=1 (el MoE propio del Qwen4)")
+    if envs.VLLM_Q4_MOE_ORDEN_ESTABLE:
+        raise ValueError("[Q4 MoE orden SK] VLLM_Q4_MOE_ORDEN_SK y "
+                         "VLLM_Q4_MOE_ORDEN_ESTABLE son excluyentes")
+    _kernel_91()
+    log.info("[Q4 MoE orden SK] rango %d: SK-91 para el orden por experto con mas de "
+             "%d filas", _rango(), FILAS_SK43BF)
 
 
 def orden_estable(orden: torch.Tensor, eids: torch.Tensor, npp: torch.Tensor,
@@ -409,6 +459,9 @@ def router_fork(x: torch.Tensor, wr: torch.Tensor, bloque: int):
     p8, i8, _ = fused_topk(x, lg[:, :EXPERTOS].contiguous(), TOPK, True)
     ids = torch.cat([i8, torch.full_like(i8[:, :1], EXPERTOS)], dim=1)
     pesos = torch.cat([p8, torch.sigmoid(lg[:, EXPERTOS:].float())], dim=1)
+    if envs.VLLM_Q4_MOE_ORDEN_SK:  # [SK-91] determinista, sin moe_align_block_size
+        orden, eids, npp = orden_sk91(i8, bloque)
+        return ids, pesos, orden, eids, npp
     orden, eids, npp = moe_align_block_size(
         ids, bloque, EXPERTOS + 1, None, ignore_invalid_experts=True
     )

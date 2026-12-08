@@ -367,3 +367,106 @@ def test_fila_orden_exige_igual_con_la_llave(vc, tmp_path):
     p = PanelFalso()
     filas = ld.comparar_volcados(tmp_path, t, p, n=2, exigir_orden=True)
     assert filas[0] == "volcado      orden ok  r0: moe_orden igual en las 2 capas"
+
+
+# ───────────── SK-91 (VLLM_Q4_MOE_ORDEN_SK): emulacion y cableado ─────────────
+def _ids8(T, rng, expertos=256):
+    return np.stack([rng.choice(expertos, 8, replace=False) for _ in range(T)])
+
+
+@pytest.mark.parametrize("T,b", [(1, 16), (5, 16), (36, 16), (36, 48), (17, 16)])
+def test_sk91_emu_igual_a_la_fase_3_de_sk43bf(T, b):
+    """Con las filas que entran en SK-43bf (<= 36) y bloque 16, SK-91 da lo mismo que su
+    fase 3 (la del decode y la verificacion); con 48, el mismo formato."""
+    import sk43bf_emu
+    import sk91_emu
+
+    rng = np.random.default_rng(T)
+    ids8 = _ids8(T, rng)
+    orden, eids, npp = sk91_emu.sk91(ids8, b)
+    if b == 16:
+        topk = np.concatenate([ids8, np.full((T, 1), 256)], axis=1)
+        o2, e2, n2 = sk43bf_emu.indices(topk, 4)
+        assert npp == n2
+        np.testing.assert_array_equal(orden, o2)
+        np.testing.assert_array_equal(eids, e2)
+    assert npp % b == 0 and len(eids) == npp // b
+    assert npp <= sk91_emu.capacidad(T, b)[0]
+
+
+@pytest.mark.parametrize("semilla", [0, 1])
+def test_sk91_emu_igual_al_orden_estable_de_moe_align(semilla):
+    """Lo que deja moe_align_block_size (cualquier orden dentro del experto) ordenado
+    por experto e id es SK-91."""
+    import sk91_emu
+
+    rng = np.random.default_rng(semilla)
+    T, b = 1502, 64
+    ids8 = _ids8(T, rng)
+    topk = np.concatenate([ids8, np.full((T, 1), 256)], axis=1)
+    orden, eids, npp = _alinear(topk, b, 257, rng)
+    ref = _referencia(orden, eids, npp, b, topk.size)
+    o91, e91, n91 = sk91_emu.sk91(ids8, b)
+    assert n91 == npp
+    np.testing.assert_array_equal(o91, ref[:npp])
+    np.testing.assert_array_equal(e91, eids[: npp // b])
+
+
+def test_llave_moe_orden_sk_y_su_fila(monkeypatch):
+    import inspect
+
+    from vllm.idiotsavant import moe_q4
+
+    sufijos = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
+    ll = sufijos["moe_orden_sk"]
+    assert ll.variable == "VLLM_Q4_MOE_ORDEN_SK" and ll.pide == ("router_sk",)
+    assert "moe_orden_estable" in ll.excluye
+    assert "moe_orden_sk" not in llaves_q4.CANDIDATA["llaves"]
+    fuente = inspect.getsource(moe_q4.router_fork)
+    assert fuente.index("VLLM_Q4_MOE_ORDEN_SK") < fuente.index("moe_align_block_size(")
+    assert moe_q4.capacidad_sk91(1502, 64) == (1502 * 9 + 257 * 63,
+                                               -(-(1502 * 9 + 257 * 63) // 64))
+    log = "".join(f"(Worker_TP{r} pid=1) INFO [moe_q4.py:3] [Q4 MoE orden SK] rango "
+                  f"{r}: SK-91 para el orden por experto con mas de 16 filas\n"
+                  for r in (0, 1))
+    ok, fila = ld.revisar_texto_orden_sk(log)
+    assert ok and fila.startswith("llave MoE orden SK ok ")
+    assert not ld.revisar_texto_orden_sk(log.splitlines()[0])[0]
+    # sin --router-sk o con el sort: error al cargar, sin repliegue
+    monkeypatch.setenv("VLLM_Q4_MOE_ORDEN_SK", "1")
+    monkeypatch.setenv("VLLM_Q4_ROUTER_SK", "0")
+    with pytest.raises(ValueError, match="pide"):
+        moe_q4.al_cargar_91()
+    monkeypatch.setenv("VLLM_Q4_ROUTER_SK", "1")
+    monkeypatch.setenv("VLLM_Q4_MOE_ORDEN_ESTABLE", "1")
+    with pytest.raises(ValueError, match="excluyentes"):
+        moe_q4.al_cargar_91()
+
+
+# ───────────── kernel_q4.py: lanzador de pruebas de kernel por el panel ─────────────
+def test_kernel_q4_resumen_y_veredicto():
+    import kernel_q4 as kq
+
+    texto = "fila sk91 T=1 ...\n..F.\n2 failed, 9 passed, 1 skipped in 3.1s\n"
+    c = kq.resumen(texto)
+    assert c == {"passed": 9, "failed": 2, "skipped": 1, "error": 0}
+    bien, fila = kq.veredicto("test_sk91.py", c, 1)
+    assert not bien and fila == ("kernel test_sk91.py MAL 9 passed, 2 failed, "
+                                 "1 skipped")
+    bien, fila = kq.veredicto("test_sk91.py", kq.resumen("11 passed in 2s"), 0)
+    assert bien and fila.startswith("kernel test_sk91.py ok  11 passed")
+    assert not kq.veredicto("x", kq.resumen("1 skipped in 1s"), 0)[0]   # nada paso
+    assert kq.veredicto("x", kq.resumen("3 passed"), 124)[1].endswith("(paso el tope)")
+    assert kq.resumen("1 passed, 2 errors in 1s")["error"] == 2
+
+
+def test_kernel_q4_sin_fondo_no_corre(monkeypatch):
+    import kernel_q4 as kq
+
+    monkeypatch.delenv("Q4_KERNEL_FONDO", raising=False)
+    monkeypatch.setattr(sys, "argv", ["kernel_q4.py", "test_sk91.py"])
+    with pytest.raises(SystemExit, match="--fondo"):
+        kq.main()
+    monkeypatch.setattr(sys, "argv", ["kernel_q4.py", "no_existe.py", "--fondo"])
+    with pytest.raises(SystemExit, match="no existe"):
+        kq.main()

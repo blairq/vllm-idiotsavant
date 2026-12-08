@@ -12,8 +12,9 @@
 //   expert_ids [272]  int32   experto de cada bloque de B
 //   npp        [1]    int32   filas con relleno (num_tokens_post_padded)
 // Es lo que arma moe_align_block_size(topk_ids [M][9], B, 257), con las filas de cada experto en
-// orden creciente de indice plano (upstream las deja en el orden en que ganan un atomicAdd: Marlin
-// calcula cada fila por separado, el orden dentro del experto no cambia el resultado). B = 1 << lb:
+// orden creciente de indice plano (upstream las deja en el orden en que ganan un atomicAdd, que cambia
+// de una pasada a otra; y el Marlin MoE NO da lo mismo para una fila segun su lugar en el bloque: corta
+// la reduccion en K por tile, vllm#46639; fila 17 del TODO, SK-91 para mas de 16 filas). B = 1 << lb:
 // 8 con entrada bf16, 16 con entrada int8 (la regla de fused_marlin_moe a estos tamanos). Solo se
 // escriben las posiciones validas: sorted_ids[0, npp) y expert_ids[0, npp / B), que es lo que
 // lee Marlin; el resto del buffer queda como estaba.
