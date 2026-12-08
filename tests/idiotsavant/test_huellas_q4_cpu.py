@@ -218,3 +218,28 @@ def test_ganchos_con_las_formas_del_modelo(limpio, n):
                         torch.zeros(R, dtype=torch.int32),
                         torch.zeros(R, 1, dtype=torch.int64), 1, n)
     assert [_total(f"tronco.tap{i}") for i in range(2)] == [2, 1]
+
+
+def test_herramienta_todo_el_paso_y_prefills(limpio):
+    """comparar_huellas --todo-el-paso N-M y --prefills ANCHO: todos los puntos de un
+    paso con = o DISTINTO, y los pasos de lectura de prompt."""
+    import comparar_huellas_q4 as ch
+
+    puntos = ("tronco.lm_xq", "tronco.hidden", "borrador.estado")
+    a = _arranque(puntos, 6)
+    b = _arranque(puntos, 6, cambio=(4, "tronco.hidden"))
+    lineas = ch.todo_el_paso(a, b, 3, 4, hq.PUNTOS)
+    assert lineas[0] == ("paso 3: tronco.lm_xq 4 =; tronco.hidden 4 =; "
+                         "borrador.estado 4 =")
+    assert lineas[1] == ("paso 4: tronco.lm_xq 4 =; tronco.hidden 4 DISTINTO; "
+                         "borrador.estado 4 =")
+    assert ch.todo_el_paso(a, b, 9, 9, hq.PUNTOS) == ["paso 9: sin anotaciones"]
+    # un prefill: el paso 2 con 20 filas de ancho 1 en el hidden
+    hq._anillos.clear()
+    hq._relojes.clear()
+    hq._preparar(torch.device("cpu"))
+    for k in range(4):
+        hq.anotar("tronco.hidden", torch.zeros(20 if k == 2 else 3, dtype=torch.int32))
+        hq._relojes[None].add_(1)
+    c = _leer({p: hq._anillos[(None, p)] for p in hq.PUNTOS})
+    assert ch.prefills(c, c, 1) == ["prefill paso 2: 20 filas ="]
