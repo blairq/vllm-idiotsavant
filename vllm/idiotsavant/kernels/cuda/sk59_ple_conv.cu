@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// FORMA-Q4: tp=* filas=1-8 entrada=bf16 estado=-
 //
 // SK-59 - conv corta dilatada de la PLE de Qwen4 en decode y en verificacion (1 a 8
 // filas por pedido), con la vuelta atras de los rechazos y el estado corrido en su
