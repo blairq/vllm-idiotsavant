@@ -65,6 +65,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
     "lanzador": ("test_lanzar_q4.py",),
     "chat_q4": ("test_qwen4_upstream_parser.py", "test_plantilla_oficial_q4.py",
                 "test_chat_ids_q4.py", "test_pensar_q4.py", "test_huella_27b.py"),
+    "opencode": ("test_opencode_q4.py",),
 }
 
 
@@ -114,6 +115,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                                 "forma y eleccion de las llamadas de pensar_q4"),
     "verificar_rotacion": Herramienta("verificar_rotacion.py", False,
                                       "rotacion en el modelo de juguete"),
+    "opencode": Herramienta("opencode_q4.py", False,
+                            "opencode_q4: config derivada o juzgar sesiones "
+                            "(correr va con su --fondo)"),
     "ptx_recursos": Herramienta("../ptx_recursos.py", False,
                                 "registros y shared de los kernels"),
     "ptx_sin_fp": Herramienta("../ptx_sin_fp.py", False, "FP en PTX y SASS"),

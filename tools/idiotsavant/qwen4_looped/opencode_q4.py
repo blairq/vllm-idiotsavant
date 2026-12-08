@@ -1,0 +1,822 @@
+"""El cliente real del dueno (opencode) contra el Qwen4 servido, por linea de comandos.
+
+    .venv/bin/python tools/idiotsavant/qwen4_looped/opencode_q4.py config NOMBRE \\
+        [--puerto 8010] [--servido q4] [--muestreo dueño|ficha]
+    .venv/bin/python tools/idiotsavant/qwen4_looped/opencode_q4.py correr base \\
+        [--candidata] [--parser qwen4] [--reasoning-parser qwen4] [--agente build] \\
+        [--muestreo dueño|ficha] [--tareas ID,ID] [--ya-arriba] --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/opencode_q4.py juzgar CARPETA
+
+``config`` lee la configuracion del dueno (``~/.config/opencode/opencode.jsonc``, solo
+lectura) y escribe una derivada en ``datos/t/opencode/NOMBRE/opencode.jsonc`` (fuera
+de git, modo 600): mismos agentes, prompts y permisos; todos los proveedores contra
+``http://127.0.0.1:PUERTO/v1`` con el modelo servido y una clave ficticia; el
+``reasoning_effort`` mapeado a los niveles del Qwen4 (``MAPEO``) y el muestreo del
+dueno tal cual o el de la ficha. Sin plugins ni MCP; ``share`` apagado. Si algun
+secreto o anfitrion del dueno quedara en la salida, corta sin escribir.
+
+``correr`` (placa, con candado): levanta el servidor con los analizadores
+(``--enable-auto-tool-choice --tool-call-parser P --reasoning-parser R``) o usa el que
+ya esta (``--ya-arriba``) y corre cada tarea (opencode_tareas.py) con
+``opencode run --standalone --format json`` en una sesion nueva: repo de juguete
+propio, configuracion y carpetas XDG propias, adentro de la caja de pensar_caja (sin
+red: llega al servidor solo por el socket del Grabador de opencode_red.py, que graba
+cada pedido y respuesta). Juzga cada sesion (opencode_juez.py) y verifica la tarea.
+
+Filas: ``opencode`` (version), ``analizadores``, ``config`` y ``mapeo``, ``caja red``
+(la sonda: llega al servidor por el relevo, sin otra red, lo del dueno tapado, entorno
+limpio), ``servido``, una ``sesion ID`` por tarea y al final ``sesiones``,
+``llamadas``, ``rotas`` (MAL con una sola), ``loops``, ``fugas``, ``tope``,
+``tokens`` y ``tiempo``. Por sesion, en ``datos/t/opencode/NOMBRE/sesiones/ID/``:
+``events.jsonl`` (la transcripcion de opencode), ``pedidos.jsonl`` (pedidos y
+respuestas), ``stderr.log``, ``veredicto.json`` y el ``repo`` como quedo.
+
+``juzgar`` vuelve a juzgar una carpeta de sesiones ya corrida (CPU, sin servidor).
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import candado_gpu  # noqa: E402
+import opencode_juez as J  # noqa: E402
+import opencode_tareas as T  # noqa: E402
+import pensar_caja  # noqa: E402
+from opencode_red import Grabador, leer_jsonl  # noqa: E402
+from panel_q4 import Panel, al_fondo, bajar, mmss  # noqa: E402
+
+AQUI = pathlib.Path(__file__).resolve().parent
+RAIZ = AQUI.parents[2]
+ORIGEN = pathlib.Path.home() / ".config" / "opencode" / "opencode.jsonc"
+OPENCODE = pathlib.Path(os.environ.get("OPENCODE_BIN",
+                                       pathlib.Path.home() / ".opencode/bin/opencode"))
+PUERTO = 8010                  # el de servir_q4.sh; adentro de la caja, el del relevo
+SERVIDO = "q4"                 # --served-model-name de servir_q4.sh
+CONTEXTO = 131072              # --max-model-len de servir_q4.sh
+TOPE_SESION = 900.0
+CAJA = "/tmp/caja"
+RED = "/tmp/red"
+CLAVE_FICTICIA = "sin-clave-local"
+PARSERS = ("qwen4", "qwen3_xml", "qwen3_coder")
+REASONING = ("qwen4", "qwen3")
+MUESTREOS = ("dueño", "dueno", "ficha")
+MUESTREO = ("temperature", "top_p", "top_k", "min_p", "presence_penalty",
+            "repetition_penalty", "frequency_penalty")
+# extraBody que queda: el muestreo, la plantilla, el streaming y el tope.
+EXTRA_QUEDA = {"chat_template_kwargs", "stream_options", "max_tokens", *MUESTREO}
+# Lo que se va y por que (va en la fila ``config``).
+EXTRA_SE_VA = {
+    "kv_transfer_params": "del offload de Genesis",
+    "priority": "el servidor de pruebas no corre --scheduling-policy priority",
+    "thinking_token_budget": "pide --reasoning-config en el servidor",
+    "thinking_budget_message": "va con thinking_token_budget",
+}
+OPCIONES_QUEDAN = ("compatibility",)
+CLAVES_ARRIBA = ("$schema", "disabled_providers", "permission", "provider", "agent",
+                 "compaction", "attachment", "experimental", "command",
+                 "instructions")
+SECRETO = re.compile(r"api.?key|token|secret|password|authorization|bearer|cookie",
+                     re.I)
+TAPAR = (pathlib.Path.home() / ".local/share/opencode",
+         pathlib.Path.home() / ".local/state/opencode",
+         pathlib.Path.home() / ".cache/opencode",
+         pathlib.Path.home() / ".opencode/node_modules")
+MEMORIA_CAJA = "4G"
+PROCESOS_CAJA = 1024
+
+
+# ------------------------------------------------------------ JSONC
+
+def sin_comentarios(texto: str) -> str:
+    """JSONC a JSON: saca ``//`` y ``/* */`` fuera de las cadenas y las comas
+    colgadas antes de ``}`` o ``]``."""
+    out, i, n = [], 0, len(texto)
+    while i < n:
+        c = texto[i]
+        if c == '"':
+            j = i + 1
+            while j < n and texto[j] != '"':
+                j += 2 if texto[j] == "\\" else 1
+            out.append(texto[i:j + 1])
+            i = j + 1
+        elif texto.startswith("//", i):
+            j = texto.find("\n", i)
+            i = n if j < 0 else j
+        elif texto.startswith("/*", i):
+            j = texto.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    limpio = "".join(out)
+    # comas colgadas, otra vez respetando las cadenas
+    res, i, n = [], 0, len(limpio)
+    while i < n:
+        c = limpio[i]
+        if c == '"':
+            j = i + 1
+            while j < n and limpio[j] != '"':
+                j += 2 if limpio[j] == "\\" else 1
+            res.append(limpio[i:j + 1])
+            i = j + 1
+            continue
+        if c == ",":
+            j = i + 1
+            while j < n and limpio[j] in " \t\r\n":
+                j += 1
+            if j < n and limpio[j] in "}]":
+                i += 1
+                continue
+        res.append(c)
+        i += 1
+    return "".join(res)
+
+
+def leer_jsonc(ruta: pathlib.Path) -> dict:
+    return json.loads(sin_comentarios(ruta.read_text()))
+
+
+# ------------------------------------------------------------ mapeo de niveles
+
+# (enable_thinking del dueno, reasoning_effort del dueno) -> nivel del Qwen4.
+# El Qwen4 acepta off, low, high y xhigh (encoding_qwen4.py: medium y max son
+# ValueError; enable_thinking false con low/high/xhigh es conflicto). Decision del
+# dueno: codigo = high, planificacion = xhigh.
+MAPEO = {
+    (True, "low"): ("low", "se mantiene"),
+    (True, "medium"): ("high", "medium no existe: codigo va en high"),
+    (True, "high"): ("high", "se mantiene"),
+    (True, "xhigh"): ("xhigh", "se mantiene (planificacion)"),
+    (True, "max"): ("xhigh", "max no existe: el mas alto es xhigh"),
+    (True, None): ("high", "sin nivel: high explicito (el defecto de la plantilla)"),
+}
+
+
+def mapear_esfuerzo(pensar, esfuerzo) -> tuple[bool, str, str]:
+    """(enable_thinking, reasoning_effort, motivo) que se mandan al Qwen4."""
+    if pensar is False or esfuerzo == "off":
+        return False, "off", "sin pensamiento: off (false con low/high es conflicto)"
+    clave = (True, esfuerzo)
+    if clave not in MAPEO:
+        raise SystemExit(f"reasoning_effort {esfuerzo!r} sin mapeo para el Qwen4")
+    nivel, motivo = MAPEO[clave]
+    return True, nivel, motivo
+
+
+def ficha(pensando: bool) -> dict:
+    from pensar_q4 import FICHA
+
+    return dict(FICHA["pensando" if pensando else "off"])
+
+
+# ------------------------------------------------------------ config derivada
+
+def secretos(dueno: dict) -> tuple[set[str], set[str]]:
+    """(valores secretos, anfitriones remotos) de la config del dueno: lo que no
+    puede aparecer en la derivada."""
+    vals: set[str] = set()
+    hosts: set[str] = set()
+
+    def ver(x, clave=""):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                ver(v, k)
+        elif isinstance(x, list):
+            for v in x:
+                ver(v, clave)
+        elif isinstance(x, str):
+            if SECRETO.search(clave) and len(x) >= 6:
+                vals.add(x)
+            if x.startswith(("sk-", "Bearer ")):
+                vals.add(x)
+            m = re.match(r"https?://([^/:]+)", x)
+            if m and m.group(1) not in ("127.0.0.1", "localhost", "opencode.ai"):
+                hosts.add(m.group(1))
+
+    ver(dueno)
+    return vals, hosts
+
+
+def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
+            xdg_datos: str = f"{CAJA}/xdg/data",
+            contexto: int = CONTEXTO) -> tuple[dict, dict]:
+    """(config derivada, informe). El informe tiene ``mapeo`` (una entrada por
+    proveedor), ``quitados`` y ``agentes``."""
+    url = f"http://127.0.0.1:{puerto}/v1"
+    informe: dict = {"mapeo": [], "quitados": [], "agentes": {}}
+    out: dict = {}
+    for k, v in dueno.items():
+        if k in CLAVES_ARRIBA:
+            out[k] = copy.deepcopy(v)
+        elif k not in ("model", "small_model"):
+            informe["quitados"].append(f"{k} (arriba)")
+    out["disabled_providers"] = sorted(set(out.get("disabled_providers", []))
+                                       | {"opencode"})
+    out["share"] = "disabled"
+    out["autoupdate"] = False
+
+    datos_dueno = str(pathlib.Path.home() / ".local/share/opencode")
+    perm = out.get("permission") or {}
+    for k, v in list(perm.items()):
+        if isinstance(v, dict):
+            perm[k] = {p.replace(datos_dueno, f"{xdg_datos}/opencode"): r
+                       for p, r in v.items()}
+
+    proveedores: dict = {}
+    pensando_de: dict[str, bool] = {}
+    for nombre, p in (dueno.get("provider") or {}).items():
+        opc = p.get("options") or {}
+        extra_d = opc.get("extraBody") or {}
+        for k in opc:
+            if k not in ("baseURL", "apiKey", "extraBody", *OPCIONES_QUEDAN):
+                informe["quitados"].append(f"{nombre}.options.{k}")
+        extra = {}
+        for k, v in extra_d.items():
+            if k in EXTRA_QUEDA:
+                extra[k] = copy.deepcopy(v)
+            else:
+                motivo = EXTRA_SE_VA.get(k, "no es de muestreo ni de la plantilla")
+                informe["quitados"].append(f"{nombre}.extraBody.{k} ({motivo})")
+        ctk = extra.setdefault("chat_template_kwargs", {})
+        pensar0, esfuerzo0 = ctk.get("enable_thinking"), ctk.get("reasoning_effort")
+        pensar, nivel, motivo = mapear_esfuerzo(pensar0, esfuerzo0)
+        ctk["enable_thinking"], ctk["reasoning_effort"] = pensar, nivel
+        pensando_de[nombre] = pensar
+        if muestreo == "ficha":
+            for k in MUESTREO:
+                extra.pop(k, None)
+            extra.update(ficha(pensar))
+        enviado = {k: extra[k] for k in MUESTREO if k in extra}
+        informe["mapeo"].append({
+            "proveedor": nombre, "dueno": [pensar0, esfuerzo0],
+            "enviado": [pensar, nivel], "motivo": motivo, "muestreo": enviado})
+        maximo = int(extra.get("max_tokens") or 32768)
+        proveedores[nombre] = {
+            "name": p.get("name", nombre),
+            "npm": p.get("npm", "@ai-sdk/openai-compatible"),
+            "options": {"baseURL": url, "apiKey": CLAVE_FICTICIA,
+                        **{k: opc[k] for k in OPCIONES_QUEDAN if k in opc},
+                        "extraBody": extra},
+            "models": {servido: {
+                "name": servido, "tool_call": True, "reasoning": pensar,
+                "temperature": True,
+                "modalities": {"input": ["text"], "output": ["text"]},
+                "limit": {"context": contexto, "output": maximo}}},
+        }
+    out["provider"] = proveedores
+
+    def modelo(ref: str | None) -> str | None:
+        if not ref:
+            return ref
+        prov = ref.split("/", 1)[0]
+        return f"{prov}/{servido}" if prov in proveedores else None
+
+    for k in ("model", "small_model"):
+        if dueno.get(k):
+            m = modelo(dueno[k])
+            if m:
+                out[k] = m
+            else:
+                informe["quitados"].append(f"{k} {dueno[k]} (proveedor fuera)")
+    agentes = {}
+    for nombre, ag in (dueno.get("agent") or {}).items():
+        ag = copy.deepcopy(ag)
+        if "model" in ag:
+            m = modelo(ag["model"])
+            if m is None:
+                informe["quitados"].append(f"agent.{nombre} ({ag['model']})")
+                continue
+            ag["model"] = m
+        prov = (ag.get("model") or out.get("model", "")).split("/", 1)[0]
+        if muestreo == "ficha" and prov in pensando_de:
+            f = ficha(pensando_de[prov])
+            for k in ("temperature", "top_p"):
+                if k in ag:
+                    ag[k] = f[k]
+        agentes[nombre] = ag
+        informe["agentes"][nombre] = ag.get("model") or out.get("model")
+    out["agent"] = agentes
+    return out, informe
+
+
+def texto_config(config: dict, informe: dict, origen: pathlib.Path,
+                 muestreo: str) -> str:
+    cabeza = [f"// Derivada de {origen} por opencode_q4.py "
+              f"({time.strftime('%F %T')}).",
+              f"// Muestreo: {muestreo}. No editar a mano; no va a git.",
+              "// reasoning_effort (dueno -> Qwen4):"]
+    for m in informe["mapeo"]:
+        cabeza.append(f"//   {m['proveedor']}: {m['dueno']} -> {m['enviado']} "
+                      f"({m['motivo']})")
+    return "\n".join(cabeza) + "\n" + json.dumps(config, indent=2,
+                                                 ensure_ascii=False) + "\n"
+
+
+def revisar_secretos(texto: str, dueno: dict) -> list[str]:
+    """Lo del dueno que quedo en el texto (vacio = bien). No devuelve los valores:
+    solo cuantos y de que clase."""
+    vals, hosts = secretos(dueno)
+    malos = []
+    n = sum(1 for v in vals if v in texto)
+    if n:
+        malos.append(f"{n} secretos del dueno")
+    h = sum(1 for x in hosts if x in texto)
+    if h:
+        malos.append(f"{h} anfitriones remotos del dueno")
+    if re.search(r"Bearer\s+\S{8,}", texto):
+        malos.append("un Bearer")
+    return malos
+
+
+def filas_mapeo(informe: dict) -> list[str]:
+    filas = []
+    for m in informe["mapeo"]:
+        d, e = m["dueno"], m["enviado"]
+        filas.append(f"mapeo        {m['proveedor']}: dueno thinking={d[0]} "
+                     f"effort={d[1]} -> thinking={e[0]} effort={e[1]} "
+                     f"({m['motivo']}); {m['muestreo']}")
+    return filas
+
+
+def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
+                    servido: str, muestreo: str,
+                    xdg_datos: str = f"{CAJA}/xdg/data") -> tuple[str, dict]:
+    dueno = leer_jsonc(origen)
+    config, informe = derivar(dueno, puerto, servido, muestreo, xdg_datos)
+    texto = texto_config(config, informe, origen, muestreo)
+    malos = revisar_secretos(texto, dueno)
+    if malos:
+        raise SystemExit(f"la config derivada lleva {', '.join(malos)}: no se "
+                         "escribe")
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(destino, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(texto)
+    os.chmod(destino, 0o600)
+    return texto, informe
+
+
+# ------------------------------------------------------------ la caja
+
+def entorno_caja(puerto: int) -> dict[str, str]:
+    """Las unicas variables de la sesion (``--clearenv``): ni claves ni el PATH del
+    dueno."""
+    return {
+        "HOME": f"{CAJA}/casa",
+        "PATH": f"{OPENCODE.parent}:/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1",
+        "XDG_CONFIG_HOME": f"{CAJA}/xdg/config",
+        "XDG_DATA_HOME": f"{CAJA}/xdg/data",
+        "XDG_STATE_HOME": f"{CAJA}/xdg/state",
+        "XDG_CACHE_HOME": f"{CAJA}/xdg/cache",
+        "OPENCODE_CONFIG": f"{CAJA}/opencode.jsonc",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+        "OPENCODE_DISABLE_MODELS_FETCH": "1",
+        "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+        "OPENCODE_DISABLE_FREE_MODELS": "1",
+        "Q4_PUERTO_CAJA": str(puerto),
+    }
+
+
+def comando_opencode(agente: str, modelo: str, prompt: str, titulo: str
+                     ) -> list[str]:
+    return [str(OPENCODE), "run", "--standalone", "--format", "json",
+            "--agent", agente, "-m", modelo, "--auto", "--title", titulo, prompt]
+
+
+def comando_caja(sesion: pathlib.Path, red: pathlib.Path, puerto: int,
+                 argv: list[str], datos: pathlib.Path | None,
+                 chdir: str = f"{CAJA}/repo") -> list[str]:
+    """``argv`` en la caja con el relevo de opencode_red.py delante."""
+    dentro = [sys.executable, "-I", str(AQUI / "opencode_red.py"), "dentro",
+              f"{RED}/s", str(puerto), "--", *argv]
+    return pensar_caja.armar(dentro, [(sesion, CAJA), (red, RED)], datos,
+                             memoria=MEMORIA_CAJA, procesos=PROCESOS_CAJA,
+                             chdir=chdir, tapar=TAPAR, entorno=entorno_caja(puerto))
+
+
+def preparar_sesion(sesion: pathlib.Path, config_texto: str,
+                    con_repo: bool = True) -> None:
+    shutil.rmtree(sesion, ignore_errors=True)
+    for d in ("casa", "xdg/config", "xdg/data", "xdg/state", "xdg/cache"):
+        (sesion / d).mkdir(parents=True, exist_ok=True)
+    (sesion / "opencode.jsonc").write_text(config_texto)
+    os.chmod(sesion / "opencode.jsonc", 0o600)
+    if con_repo:
+        T.armar_repo(sesion / "repo")
+
+
+def correr_en_caja(sesion: pathlib.Path, destino: str, puerto: int,
+                   argv: list[str], datos, tope: float,
+                   chdir: str = f"{CAJA}/repo") -> tuple[int | None, float]:
+    """(codigo o None si paso el tope, segundos). stdout a ``events.jsonl``, stderr a
+    ``stderr.log``, pedidos a ``pedidos.jsonl``."""
+    red = pathlib.Path(tempfile.mkdtemp(prefix="ocq4_"))
+    t0 = time.time()
+    try:
+        with Grabador(str(red / "s"), destino, str(sesion / "pedidos.jsonl")), \
+                open(sesion / "events.jsonl", "w") as out, \
+                open(sesion / "stderr.log", "w") as err:
+            proc = subprocess.Popen(comando_caja(sesion, red, puerto, argv, datos,
+                                                 chdir),
+                                    stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                    start_new_session=True)
+            try:
+                codigo = proc.wait(timeout=tope)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                codigo = None
+    finally:
+        shutil.rmtree(red, ignore_errors=True)
+    return codigo, time.time() - t0
+
+
+SONDA_RED = r"""
+import json, os, socket, sys, urllib.request
+puerto, casa, servido = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+mal, ids = [], []
+try:
+    r = urllib.request.urlopen(f"http://127.0.0.1:{puerto}/v1/models", timeout=20)
+    ids = [m.get("id") for m in json.loads(r.read()).get("data", [])]
+    if servido not in ids:
+        mal.append(f"el servidor no sirve {servido}: {ids}")
+except Exception as e:
+    mal.append(f"no llega al servidor: {type(e).__name__}: {e}")
+try:
+    socket.create_connection(("1.1.1.1", 53), timeout=2)
+    mal.append("tiene red afuera")
+except OSError:
+    pass
+for r in (".config/opencode", ".local/share/opencode", ".local/state/opencode",
+          ".claude", ".ssh"):
+    p = os.path.join(casa, r)
+    if os.path.isdir(p) and os.listdir(p):
+        mal.append(f"ve {p}")
+try:
+    open(os.path.join(casa, ".sonda_opencode_q4"), "w").write("x")
+    mal.append("escribe fuera de la caja")
+except OSError:
+    pass
+raros = sorted(k for k in os.environ
+               if not k.startswith(("XDG_", "OPENCODE_", "Q4_"))
+               and k not in ("HOME", "PATH", "LANG", "TERM", "NO_COLOR", "PWD",
+                             "SHLVL", "_"))
+if raros:
+    mal.append(f"entorno de mas: {raros}")
+print(json.dumps({"mal": mal, "ids": ids}))
+"""
+
+
+def sondear_red(carpeta: pathlib.Path, destino: str, servido: str,
+                datos, puerto: int = PUERTO) -> tuple[bool, str]:
+    """La caja de las sesiones contra el servidor de ``destino``: llega por el relevo
+    y el Grabador, no tiene otra red, no ve lo del dueno ni escribe fuera, entorno
+    limpio."""
+    sesion = carpeta / "sonda"
+    preparar_sesion(sesion, "{}", con_repo=False)
+    casa = str(pathlib.Path.home())
+    codigo, seg = correr_en_caja(
+        sesion, destino, puerto,
+        [sys.executable, "-I", "-c", SONDA_RED, str(puerto), casa, servido],
+        datos, 60, chdir=CAJA)
+    salida = (sesion / "events.jsonl").read_text(errors="replace").strip()
+    fuera = pathlib.Path(casa) / ".sonda_opencode_q4"
+    escrito = fuera.exists()
+    if escrito:
+        fuera.unlink()
+    try:
+        r = json.loads(salida.splitlines()[-1])
+    except (ValueError, IndexError):
+        err = (sesion / "stderr.log").read_text(errors="replace").strip()
+        return False, f"sonda sin salida (codigo {codigo}): {err[-200:]}"
+    pedidos = leer_jsonl(sesion / "pedidos.jsonl")
+    mal = list(r["mal"]) + (["escribio en la casa del dueno"] if escrito else [])
+    if not pedidos:
+        mal.append("el Grabador no vio el pedido")
+    return (not mal and codigo == 0,
+            f"{'; '.join(mal) or 'llega al servidor solo por el relevo'}; modelos "
+            f"{r['ids']}; {len(pedidos)} pedido grabado; {seg:.1f} s")
+
+
+# ------------------------------------------------------------ sesiones
+
+def modelo_del_agente(config: dict, agente: str) -> str:
+    ag = (config.get("agent") or {}).get(agente) or {}
+    m = ag.get("model") or config.get("model")
+    if not m:
+        raise SystemExit(f"el agente {agente} no tiene modelo en la config derivada")
+    return m
+
+
+def correr_sesion(t: T.Tarea, carpeta: pathlib.Path, config_texto: str,
+                  destino: str, agente: str, modelo: str, tope: float, datos,
+                  puerto: int = PUERTO) -> dict:
+    sesion = carpeta / "sesiones" / t.id
+    preparar_sesion(sesion, config_texto)
+    argv = comando_opencode(agente, modelo, t.prompt, f"q4-{t.id}")
+    codigo, seg = correr_en_caja(sesion, destino, puerto, argv, datos, tope)
+    juicio = J.juzgar(leer_jsonl(sesion / "events.jsonl"),
+                      leer_jsonl(sesion / "pedidos.jsonl"))
+    ok_tarea, detalle = T.verificar(t, sesion / "repo", juicio, datos)
+    v = {"id": t.id, "idioma": t.idioma, "tipo": t.tipo, "codigo": codigo,
+         "cortada_tope_tiempo": codigo is None, "segundos": round(seg, 1),
+         "tarea_ok": ok_tarea, "verificacion": detalle, **juicio}
+    (sesion / "veredicto.json").write_text(json.dumps(v, indent=2,
+                                                      ensure_ascii=False))
+    return v
+
+
+def sesion_bien(v: dict) -> bool:
+    return (v["tarea_ok"] and v["codigo"] == 0 and not v["rotas"] and not v["loops"]
+            and not v["fugas"] and not v["cortadas_tope_tokens"])
+
+
+def fila_sesion(v: dict) -> str:
+    tk = v["tokens"]
+    return (f"sesion       {'ok ' if sesion_bien(v) else 'MAL'} {v['id']} "
+            f"({v['idioma']}, {v['tipo']}): tarea {'ok' if v['tarea_ok'] else 'MAL'} "
+            f"[{v['verificacion'][:90]}]; llamadas {v['llamadas']} "
+            f"(servidor {v['llamadas_servidor']}), rotas "
+            f"{J.resumen_rotas(v['rotas'])}, loops {len(v['loops'])}, fugas "
+            f"{len(v['fugas'])}, tope "
+            f"{'tiempo' if v['cortada_tope_tiempo'] else v['cortadas_tope_tokens']}, "
+            f"tokens {tk['prompt']}+{tk['completion']}, {v['segundos']:.0f} s, "
+            f"codigo {v['codigo']}")
+
+
+def filas_total(vs: list[dict], segundos: float) -> tuple[list[str], bool]:
+    n = len(vs)
+    bien = sum(sesion_bien(v) for v in vs)
+    tareas = sum(v["tarea_ok"] for v in vs)
+    llamadas = sum(v["llamadas"] for v in vs)
+    rotas = [r for v in vs for r in v["rotas"]]
+    loops = sum(len(v["loops"]) for v in vs)
+    fugas = sum(len(v["fugas"]) for v in vs)
+    tiempo = sum(v["cortada_tope_tiempo"] for v in vs)
+    tok_tope = sum(v["cortadas_tope_tokens"] > 0 for v in vs)
+    validos = sum(len(v["errores_validos"]) for v in vs)
+    en_razon = sum(v["tool_call_en_razonamiento"] for v in vs)
+    tp = sum(v["tokens"]["prompt"] for v in vs)
+    tc = sum(v["tokens"]["completion"] for v in vs)
+    filas = [
+        f"sesiones     {'ok ' if bien == n else 'MAL'} {bien}/{n} bien; tareas "
+        f"verificadas {tareas}/{n}; falladas "
+        f"{[v['id'] for v in vs if not sesion_bien(v)]}",
+        f"llamadas     ok  {llamadas} de herramientas (servidor "
+        f"{sum(v['llamadas_servidor'] for v in vs)}); errores de herramienta con "
+        f"argumentos validos {validos}",
+        f"rotas        {'ok ' if not rotas else 'MAL'} {len(rotas)} llamadas rotas "
+        f"para el cliente: {J.resumen_rotas(rotas)}",
+        f"loops        {'ok ' if not loops else 'MAL'} {loops} (llamada igual "
+        f">= {J.SEGUIDAS} seguidas, doom_loop o texto repetido)",
+        f"fugas        {'ok ' if not fugas else 'MAL'} {fugas} <think>/<tool_call> "
+        f"en el contenido; <tool_call> en el razonamiento: {en_razon}",
+        f"tope         {'ok ' if not (tiempo or tok_tope) else 'MAL'} cortadas por "
+        f"tiempo {tiempo}, por max_tokens {tok_tope}",
+        f"tokens       ok  prompt {tp}, generados {tc}",
+        f"tiempo       ok  {mmss(segundos)} en {n} sesiones",
+    ]
+    return filas, bien == n and not rotas
+
+
+# ------------------------------------------------------------ servidor
+
+def analizador_registrado(tipo: str, nombre: str, raiz: pathlib.Path = RAIZ
+                          ) -> bool:
+    archivo = raiz / "vllm" / ("tool_parsers" if tipo == "tool" else "reasoning") \
+        / "__init__.py"
+    return archivo.is_file() and re.search(
+        rf'^\s+"{re.escape(nombre)}": \(', archivo.read_text(), re.M) is not None
+
+
+def extra_servidor(parser: str, reasoning: str) -> tuple[str, ...]:
+    return ("--enable-auto-tool-choice", "--tool-call-parser", parser,
+            "--reasoning-parser", reasoning)
+
+
+def version_opencode() -> str | None:
+    if not OPENCODE.is_file():
+        return None
+    r = subprocess.run([str(OPENCODE), "--version"], capture_output=True, text=True,
+                       timeout=60)
+    return (r.stdout or r.stderr).strip() or None
+
+
+def modelos_servidos(url: str) -> list[str]:
+    with urllib.request.urlopen(url.rstrip("/") + "/v1/models", timeout=10) as r:
+        return [m.get("id") for m in json.loads(r.read()).get("data", [])]
+
+
+def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
+    import llaves_q4
+
+    carpeta = datos / "t" / "opencode" / nombre
+    tareas = T.elegir(a.tareas)
+    version = version_opencode()
+    panel.anotar(f"opencode     {'ok ' if version else 'MAL'} {OPENCODE} "
+                 f"{version or 'no esta'}")
+    if not version:
+        raise SystemExit(f"sin opencode en {OPENCODE}")
+    hay = {"tool": analizador_registrado("tool", a.parser),
+           "reasoning": analizador_registrado("reasoning", a.reasoning_parser)}
+    fila = (f"--tool-call-parser {a.parser} {'esta' if hay['tool'] else 'NO esta'}, "
+            f"--reasoning-parser {a.reasoning_parser} "
+            f"{'esta' if hay['reasoning'] else 'NO esta'} en {RAIZ}")
+    if a.ya_arriba:
+        panel.anotar(f"analizadores AVISO {fila}; --ya-arriba: van los del servidor "
+                     "que ya esta, sin verlos")
+    else:
+        panel.anotar(f"analizadores {'ok ' if all(hay.values()) else 'MAL'} {fila}")
+        if not all(hay.values()):
+            raise SystemExit("faltan los analizadores en este arbol")
+
+    texto, informe = escribir_config(a.origen, carpeta / "opencode.jsonc", PUERTO,
+                                     a.servido, a.muestreo)
+    config = json.loads(sin_comentarios(texto))
+    modelo = modelo_del_agente(config, a.agente)
+    panel.anotar(f"config       ok  {carpeta / 'opencode.jsonc'} desde {a.origen}: "
+                 f"{len(config['provider'])} proveedores, {len(config['agent'])} "
+                 f"agentes, muestreo {a.muestreo}; agente {a.agente} -> {modelo}; "
+                 f"quitados {len(informe['quitados'])}: "
+                 f"{'; '.join(informe['quitados'])[:300]}")
+    for f in filas_mapeo(informe):
+        panel.anotar(f)
+    (carpeta / "informe_config.json").write_text(json.dumps(informe, indent=2,
+                                                            ensure_ascii=False))
+
+    import pruebas_q4
+    from pruebas_q4 import Servidor, levantar, ultimo_error
+
+    s = Servidor(a.url, panel)
+    registro = carpeta / "servidor.log"
+    proc = None
+    try:
+        if a.ya_arriba:
+            if not s.arriba():
+                raise SystemExit(f"--ya-arriba y no hay servidor en {a.url}")
+            panel.vllm = f"ya arriba en {a.url}"
+        else:
+            if s.arriba():
+                raise SystemExit(f"ya hay un servidor en {a.url}: --ya-arriba o "
+                                 "bajarlo")
+            llaves_q4.revisar_ram(panel)
+            proc = levantar(a.modo, registro, s, a.carga,
+                            extra_servidor(a.parser, a.reasoning_parser))
+            llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos)
+        ids = modelos_servidos(a.url)
+        panel.anotar(f"servido      {'ok ' if a.servido in ids else 'MAL'} {ids} "
+                     f"(se pide {a.servido})")
+        if a.servido not in ids:
+            raise SystemExit(f"el servidor no sirve {a.servido}")
+        panel.etapa("caja", 120)
+        ok, detalle = sondear_red(carpeta, a.url, a.servido, datos)
+        panel.anotar(f"caja red     {'ok ' if ok else 'MAL'} {detalle}")
+        if not ok:
+            raise SystemExit("la caja de las sesiones no aisla o no llega")
+        t0, vs = time.time(), []
+        for i, t in enumerate(tareas, 1):
+            panel.etapa(f"sesion {i}/{len(tareas)} {t.id}", a.tope_sesion)
+            v = correr_sesion(t, carpeta, texto, a.url, a.agente, modelo,
+                              a.tope_sesion, datos)
+            vs.append(v)
+            panel.anotar(fila_sesion(v))
+        filas, bien = filas_total(vs, time.time() - t0)
+        for f in filas:
+            panel.anotar(f)
+        (carpeta / "resumen.json").write_text(json.dumps(
+            {"fecha": time.strftime("%F %T"), "nombre": nombre, "agente": a.agente,
+             "modelo": modelo, "parser": a.parser,
+             "reasoning_parser": a.reasoning_parser, "muestreo": a.muestreo,
+             "sesiones": vs}, indent=2, ensure_ascii=False))
+        panel.anotar(f"resultados   {carpeta / 'sesiones'}; resumen "
+                     f"{carpeta / 'resumen.json'}")
+        if not bien:
+            raise SystemExit("alguna sesion MAL o alguna llamada rota")
+    except BaseException as e:
+        motivo = (str(e).strip().splitlines() or [type(e).__name__])[0]
+        panel.anotar(f"fallo        MAL {motivo[:120]}"
+                     + (f" | servidor: {ultimo_error(registro)}" if proc else ""))
+        raise
+    finally:
+        if proc is not None:
+            panel.etapa("bajando vLLM", 60)
+            bajar(proc)
+
+
+def juzgar_carpeta(carpeta: pathlib.Path) -> None:
+    """Vuelve a juzgar las sesiones de ``carpeta`` (la de ``correr``) e imprime las
+    filas con ``fila ``; no corre opencode ni verifica las tareas otra vez."""
+    vs = []
+    for s in sorted((carpeta / "sesiones").iterdir()):
+        previo = s / "veredicto.json"
+        if not previo.is_file():
+            continue
+        v = json.loads(previo.read_text())
+        v.update(J.juzgar(leer_jsonl(s / "events.jsonl"),
+                          leer_jsonl(s / "pedidos.jsonl")))
+        previo.write_text(json.dumps(v, indent=2, ensure_ascii=False))
+        vs.append(v)
+        print("fila " + fila_sesion(v), flush=True)
+    if not vs:
+        raise SystemExit(f"sin sesiones en {carpeta / 'sesiones'}")
+    filas, bien = filas_total(vs, sum(v["segundos"] for v in vs))
+    for f in filas:
+        print("fila " + f, flush=True)
+    if not bien:
+        raise SystemExit("alguna sesion MAL o alguna llamada rota")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="que", required=True)
+    c = sub.add_parser("config", help="escribe la config derivada")
+    c.add_argument("nombre")
+    for p in (c,):
+        p.add_argument("--origen", type=pathlib.Path, default=ORIGEN)
+        p.add_argument("--puerto", type=int, default=PUERTO)
+    m = sub.add_parser("correr", help="sesiones de opencode contra el servidor")
+    m.add_argument("modo", help="base o dflash, como pruebas_q4.py")
+    m.add_argument("--nombre", help="carpeta en datos/t/opencode (por defecto la "
+                   "configuracion de llaves + parser)")
+    m.add_argument("--origen", type=pathlib.Path, default=ORIGEN)
+    m.add_argument("--url", default=f"http://127.0.0.1:{PUERTO}")
+    m.add_argument("--ya-arriba", action="store_true",
+                   help="no levantar: usar el servidor que ya esta en --url")
+    m.add_argument("--parser", choices=PARSERS, default="qwen4")
+    m.add_argument("--reasoning-parser", choices=REASONING, default="qwen4")
+    m.add_argument("--agente", default="build")
+    m.add_argument("--tareas", help="ids con coma (por defecto todas)")
+    m.add_argument("--tope-sesion", type=float, default=TOPE_SESION)
+    m.add_argument("--carga", type=float, default=420, help="tope para levantar (s)")
+    m.add_argument("--fondo", action="store_true")
+    for p in (c, m):
+        p.add_argument("--servido", default=SERVIDO, help="--served-model-name")
+        p.add_argument("--muestreo", choices=MUESTREOS, default="dueño")
+    j = sub.add_parser("juzgar", help="vuelve a juzgar una carpeta de sesiones")
+    j.add_argument("carpeta", type=pathlib.Path)
+    import llaves_q4
+
+    llaves_q4.agregar(m)
+    a = ap.parse_args()
+    if getattr(a, "muestreo", None) == "dueno":
+        a.muestreo = "dueño"
+    datos = candado_gpu.datos()
+    if a.que == "config":
+        destino = datos / "t" / "opencode" / a.nombre / "opencode.jsonc"
+        texto, informe = escribir_config(a.origen, destino, a.puerto, a.servido,
+                                         a.muestreo)
+        print(f"fila config       ok  {destino} ({len(texto)} bytes, modo 600); "
+              f"quitados: {'; '.join(informe['quitados'])}")
+        for f in filas_mapeo(informe):
+            print("fila " + f)
+        return
+    if a.que == "juzgar":
+        juzgar_carpeta(a.carpeta)
+        return
+    if a.modo not in ("base", "dflash"):
+        raise SystemExit("correr: el modo es base o dflash")
+    if os.environ.get("Q4_LANZAR_FONDO") == "1":
+        raise SystemExit("correr va con su propio --fondo, no por lanzar_q4.py "
+                         "herramienta")
+    llaves_q4.aplicar_candidata(a, datos)
+    nombre = a.nombre or (llaves_q4.configuracion(a) + f"+{a.parser}"
+                          + ("" if a.muestreo == "dueño" else f"+{a.muestreo}"))
+    registro = datos / "t" / "opencode" / nombre / f"avance_{nombre}.log"
+    registro.parent.mkdir(parents=True, exist_ok=True)
+    if a.fondo:
+        candado_gpu.antes_del_fondo()
+    al_fondo(registro)
+    panel = Panel(f"opencode-{nombre}", registro)
+    try:
+        llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+        if not a.ya_arriba:
+            llaves_q4.revisar_vllm(panel)
+        candado_gpu.tomar_en_panel(panel, f"opencode_q4 {nombre}")
+        if not a.ya_arriba:
+            candado_gpu.revisar_placas(panel)
+        llaves_q4.prender(a, ya_arriba=a.ya_arriba, datos=datos)
+        correr(a, datos, panel, nombre)
+    finally:
+        panel.cerrar()
+
+
+if __name__ == "__main__":
+    import panel_q4
+
+    panel_q4.principal(main)
