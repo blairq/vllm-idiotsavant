@@ -43,6 +43,7 @@ import pathlib
 import shutil
 import sys
 import time
+import urllib.error
 
 # El vllm es el del arbol desde el que se lanza (el .venv instala el principal):
 # llaves_q4.revisar_vllm lo comprueba en la fila vllm.
@@ -491,8 +492,10 @@ def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
         resp = []
         for j, p in enumerate(pedidos):
             panel.prueba = f"{que} ventana {w + 1}: pedido {j + 1}/{len(pedidos)}"
-            r = s._post("/v1/completions", pedido_decode(p["ids"], p["P"], K),
-                        limite_s)
+            cuerpo = pedido_decode(p["ids"], p["P"], K)
+            r = con_motivo(panel, f"{panel.prueba}: prompt {p['P']} tokens, "
+                           f"{len(p['ids']) - p['P']} forzados",
+                           s._post, "/v1/completions", cuerpo, limite_s)
             resp.append(r["choices"][0])
         return resp
 
@@ -537,6 +540,18 @@ def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
     return resultados
 
 
+def con_motivo(panel: Panel, que: str, fn, *args):
+    """``fn(*args)``; ante un error HTTP, la fila ``http MAL`` con ``que`` (el pedido
+    y sus largos) y el cuerpo de la respuesta, donde vLLM dice el motivo (08-12: un 400 sin
+    motivo en la fila ni en el registro del servidor)."""
+    try:
+        return fn(*args)
+    except urllib.error.HTTPError as e:
+        cuerpo = e.read().decode(errors="replace").strip().replace("\n", " ")
+        panel.anotar(f"http MAL {que}: HTTP {e.code}: {cuerpo[:600] or '(vacio)'}")
+        raise SystemExit(f"{que}: HTTP {e.code} (motivo en la fila http)") from e
+
+
 def por_largos(s, panel: Panel, ventanas: list[list[int]], filas: int,
                varas: list[int], limite_s: float, guardar=None) -> list[dict]:
     """``--solo-vara``, solo el arranque B. Por ventana de largo L: ``filas`` tokens
@@ -548,7 +563,9 @@ def por_largos(s, panel: Panel, ventanas: list[list[int]], filas: int,
     resultados, unos = [], 0
     for ids in ventanas:
         L = len(ids)
-        r = s.generar(f"largo {L}", ids, filas, time.perf_counter() + limite_s)
+        r = con_motivo(panel, f"generar largo {L}: prompt {L} tokens, max_tokens "
+                       f"{filas}", s.generar, f"largo {L}", ids, filas,
+                       time.perf_counter() + limite_s)
         gen = [int(t) for t in r["ids"]][:filas]
         if len(gen) < 2:
             raise SystemExit(f"largo {L}: {len(gen)} tokens generados (min 2)")
@@ -559,8 +576,11 @@ def por_largos(s, panel: Panel, ventanas: list[list[int]], filas: int,
         refs = {}
         for d, p in tandas:
             panel.prueba = f"largo {L}: " + (f"vara D={d}" if d else "referencia")
-            c = s._post("/v1/completions", pedido_decode(p["ids"], p["P"], K),
-                        limite_s)["choices"][0]
+            cuerpo = pedido_decode(p["ids"], p["P"], K)
+            c = con_motivo(panel, f"largo {L} " + (f"vara D={d}" if d else "referencia")
+                           + f": prompt {p['P']} tokens, {len(p['ids']) - p['P']} "
+                           "forzados", s._post, "/v1/completions", cuerpo,
+                           limite_s)["choices"][0]
             ref_ids, ref_lp, bien = referencia_de([p], [c], len(gen))
             if not bien:
                 panel.anotar(f"eco largo {L} MAL D={d}: generados != forzados")

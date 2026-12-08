@@ -196,6 +196,41 @@ def test_vara_by_length_without_the_verification_start(modelo):
     assert any(f.startswith("decode uno por vez ok ") for f in panel.filas)
 
 
+def test_http_error_row_carries_the_server_reason_and_lengths(modelo):
+    """08-12: the length run died on «HTTP Error 400: Bad Request» with no reason in
+    the row nor in the server log. The ``http MAL`` row carries the request lengths
+    and the response body, where vLLM says why."""
+    import io
+    import urllib.error
+
+    motivo = '{"error": {"message": "max_tokens too large", "code": 400}}'
+
+    class Rechaza(ServidorBGenera):
+        def __init__(self, logits, en):
+            super().__init__(logits)
+            self.en = en
+
+        def _falla(self):
+            raise urllib.error.HTTPError("http://x/v1/completions", 400, "Bad Request",
+                                         {}, io.BytesIO(motivo.encode()))
+
+        def generar(self, *args):
+            if self.en == "generar":
+                self._falla()
+            return super().generar(*args)
+
+        def _post(self, ruta, cuerpo, timeout):
+            self._falla()
+
+    for en, que in (("generar", "generar largo 20: prompt 20 tokens, max_tokens 4"),
+                    ("_post", "largo 20 referencia: prompt 20 tokens, 5 forzados")):
+        panel = Panel()
+        ids = list(range(1, 21))
+        with pytest.raises(SystemExit):
+            V.por_largos(Rechaza(modelo, en), panel, [ids], 4, [8], 60)
+        assert f"http MAL {que}: HTTP 400: {motivo}" in panel.filas, panel.filas
+
+
 def test_window_of_exact_length_keeps_template_and_request():
     """--largos L: exactly L ids; the chat template head, the request and the template
     tail stay whole, only the repeated document is cut."""
