@@ -78,12 +78,6 @@ FUERA_DE_LA_TRAZA = {
     "vllm/parser/engine/registered_adapters.py": "registro de analizadores (API)",
     "vllm/tool_parsers/__init__.py": "registro de analizadores (API)",
     "vllm/reasoning/__init__.py": "registro de analizadores (API)",
-    "vllm/v1/core/kv_cache_utils.py":
-        "el tamano de la KV se arma al arrancar, no se traza; la fila [Q4 PLE VRAM] "
-        "(DECISIONES 59) solo con VLLM_Q4_PLE_VRAM=1",
-    "vllm/model_executor/model_loader/weight_utils.py":
-        "el iterador de safetensors corre al cargar, no se traza; el DONTNEED por "
-        "archivo (DECISIONES 59) solo con VLLM_Q4_SOLTAR_CARGA=1",
 }
 # VllmConfig.compute_hash del 27B en CPU (max_model_len 8192, TP 1), 2026-12-07.
 CONFIG_27B = "c85e7cd92b"

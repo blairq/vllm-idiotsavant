@@ -2056,13 +2056,6 @@ def update_kv_cache_capacity(
         f"{max_model_len:,}",
         max_concurrency,
     )
-    if envs.VLLM_Q4_PLE_VRAM:
-        # [Q4 PLE VRAM] la tabla PLE en la placa achica la KV: fila y corte si no
-        # entra max_model_len por pedido (DECISIONES 59).
-        from vllm.idiotsavant import ple_lugar_q4
-
-        ple_lugar_q4.revisar_kv(num_tokens, max_model_len,
-                                vllm_config.scheduler_config.max_num_seqs)
     # Ultimo punto del arranque donde ya se sabe TODO: config completa mas el tamaño
     # real de la cache en tokens. Aca se junta con el desglose de memoria que dejo el
     # worker y se escribe el informe para humanos. El loop es por-rank: el guard emite
