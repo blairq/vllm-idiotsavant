@@ -43,7 +43,8 @@ CANDIDATA = {
     "llaves": ("a8", "kv_int8", "hc_int8", "hc_a8", "gemm_juntas", "ar_moe_i8",
                "ple_conv_sk", "qsa_prefill_sk", "ple_sk", "ple_int4", "lm_head_int8",
                "gdn_sin_ceros", "gdn_sk71", "ar_att", "qsa_sig", "suma_slots",
-               "router_m", "meta_sin_espera", "ar_ll", "lm_head_sk56b"),
+               "router_m", "meta_sin_espera", "ar_ll", "lm_head_sk56b",
+               "qsa_topk_estable"),
     "modelo": "q4-w4r368-ple4",
     "huella": "789d3ac0b932",
     "lm_head": "int8rg",
@@ -232,10 +233,12 @@ LLAVES = (
           "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
           pide=("diag_huellas",),
           entorno=(("Q4_DIAG_HUELLAS_VENTANA", "600-700"),), modos=("dflash",)),
-    # Diagnostico del determinismo (fila 17 del TODO); no son de la candidata.
+    # Determinismo (fila 17 del TODO). --qsa-topk-estable es de la candidata desde
+    # DECISIONES 56; las demas, diagnostico.
     Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",
-          "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (diagnostico: la seleccion del "
-          "indexador QSA por sort estable de torch, no persistent_topk)",
+          "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (la seleccion del indexador QSA por "
+          "sort estable de torch, no persistent_topk, que reparte los empates del "
+          "corte por atomicAdd; DECISIONES 56)",
           "llave_determinismo_q4.revisar_qsa_topk", ("log", "panel")),
     Llave("--moe-generico", "VLLM_Q4_MOE_GENERICO", "moe_generico",
           "servir con VLLM_Q4_MOE_GENERICO=1 (a sabiendas: un MoE que no va por el "

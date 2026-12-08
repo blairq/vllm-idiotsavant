@@ -101,7 +101,9 @@ def test_llaves_registradas_y_fuera_de_la_candidata():
     sufijos = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
     assert sufijos["qsa_topk_estable"].variable == "VLLM_Q4_QSA_TOPK_ESTABLE"
     assert sufijos["triton_fijo"].variable == "VLLM_TRITON_FORCE_FIRST_CONFIG"
-    assert not {"qsa_topk_estable", "triton_fijo"} & set(llaves_q4.CANDIDATA["llaves"])
+    # la seleccion estable entro a la candidata (DECISIONES 56); triton_fijo no
+    assert "qsa_topk_estable" in llaves_q4.CANDIDATA["llaves"]
+    assert "triton_fijo" not in llaves_q4.CANDIDATA["llaves"]
 
 
 # ───────────── volcado por capa (VLLM_Q4_VOLCADO_CAPAS) ─────────────
