@@ -222,8 +222,8 @@ def secretos(dueno: dict) -> tuple[set[str], set[str]]:
 def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
             xdg_datos: str = f"{CAJA}/xdg/data",
             contexto: int = CONTEXTO, historial: bool = True,
-            campo: str = CAMPO_PENSAMIENTO, paquete: str = "dueño"
-            ) -> tuple[dict, dict]:
+            campo: str = CAMPO_PENSAMIENTO, paquete: str = "dueño",
+            temperatura: float | None = None) -> tuple[dict, dict]:
     """(config derivada, informe). El informe tiene ``mapeo`` (una entrada por
     proveedor), ``quitados``, ``agentes`` y ``historial``.
 
@@ -233,7 +233,8 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
     Qwen4, con ``preserve_thinking``, pierde el pensamiento anterior). ``paquete``:
     ``dueño`` deja el ``npm`` del dueno (``@openrouter/ai-sdk-provider``);
     ``openai-compatible`` lo cambia por ``@ai-sdk/openai-compatible`` (solo en la
-    derivada)."""
+    derivada). ``temperatura``: pisa solo ``temperature`` en los perfiles con
+    pensamiento (el resto del muestreo queda; los sin pensamiento no se tocan)."""
     url = f"http://127.0.0.1:{puerto}/v1"
     informe: dict = {"mapeo": [], "quitados": [], "agentes": {},
                      "historial": {"si": historial, "campo": campo,
@@ -280,10 +281,15 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
             for k in MUESTREO:
                 extra.pop(k, None)
             extra.update(ficha(pensar))
+        temp_dueno = extra.get("temperature")
+        pisada = temperatura is not None and pensar
+        if pisada:
+            extra["temperature"] = temperatura
         enviado = {k: extra[k] for k in MUESTREO if k in extra}
         informe["mapeo"].append({
             "proveedor": nombre, "dueno": [pensar0, esfuerzo0],
-            "enviado": [pensar, nivel], "motivo": motivo, "muestreo": enviado})
+            "enviado": [pensar, nivel], "motivo": motivo, "muestreo": enviado,
+            "temperatura_dueno": temp_dueno, "temperatura_pisada": pisada})
         maximo = int(extra.get("max_tokens") or 32768)
         proveedores[nombre] = {
             "name": p.get("name", nombre),
@@ -330,6 +336,9 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
             for k in ("temperature", "top_p"):
                 if k in ag:
                     ag[k] = f[k]
+        if (temperatura is not None and pensando_de.get(prov)
+                and "temperature" in ag):
+            ag["temperature"] = temperatura
         agentes[nombre] = ag
         informe["agentes"][nombre] = ag.get("model") or out.get("model")
     out["agent"] = agentes
@@ -365,6 +374,21 @@ def revisar_secretos(texto: str, dueno: dict) -> list[str]:
     return malos
 
 
+def filas_muestreo(informe: dict) -> list[str]:
+    """Por perfil, el muestreo que queda en la derivada (y la temperatura del dueno
+    si se piso)."""
+    filas = []
+    for m in informe["mapeo"]:
+        mu = dict(m["muestreo"])
+        t = mu.pop("temperature", None)
+        nota = (f" (dueño {m.get('temperatura_dueno')})"
+                if m.get("temperatura_pisada") else " (dueño)")
+        filas.append(f"muestreo     {m['proveedor']} "
+                     f"{'pensando' if m['enviado'][0] else 'sin pensar'}: "
+                     f"temperature {t}{nota}; resto igual al dueño: {mu}")
+    return filas
+
+
 def filas_mapeo(informe: dict) -> list[str]:
     filas = []
     for m in informe["mapeo"]:
@@ -378,11 +402,12 @@ def filas_mapeo(informe: dict) -> list[str]:
 def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
                     servido: str, muestreo: str,
                     xdg_datos: str = f"{CAJA}/xdg/data", historial: bool = True,
-                    campo: str = CAMPO_PENSAMIENTO, paquete: str = "dueño"
-                    ) -> tuple[str, dict]:
+                    campo: str = CAMPO_PENSAMIENTO, paquete: str = "dueño",
+                    temperatura: float | None = None) -> tuple[str, dict]:
     dueno = leer_jsonc(origen)
     config, informe = derivar(dueno, puerto, servido, muestreo, xdg_datos,
-                              historial=historial, campo=campo, paquete=paquete)
+                              historial=historial, campo=campo, paquete=paquete,
+                              temperatura=temperatura)
     texto = texto_config(config, informe, origen, muestreo)
     malos = revisar_secretos(texto, dueno)
     if malos:
@@ -752,7 +777,7 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
                  f"agentes, muestreo {a.muestreo}; agente {a.agente} -> {modelo}; "
                  f"quitados {len(informe['quitados'])}: "
                  f"{'; '.join(informe['quitados'])[:300]}")
-    for f in filas_mapeo(informe):
+    for f in filas_mapeo(informe) + filas_muestreo(informe):
         panel.anotar(f)
     panel.anotar(fila_config_historial(informe))
     (carpeta / "informe_config.json").write_text(json.dumps(informe, indent=2,
@@ -801,7 +826,7 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
             {"fecha": time.strftime("%F %T"), "nombre": nombre, "agente": a.agente,
              "modelo": modelo, "parser": a.parser,
              "reasoning_parser": a.reasoning_parser, "muestreo": a.muestreo,
-             "historial": informe["historial"],
+             "historial": informe["historial"], "temperatura": a.temperatura,
              "sesiones": vs}, indent=2, ensure_ascii=False))
         panel.anotar(f"resultados   {carpeta / 'sesiones'}; resumen "
                      f"{carpeta / 'resumen.json'}")
@@ -820,7 +845,8 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
 
 def opciones_historial(a) -> dict:
     return {"historial": a.pensamiento_historial == "si",
-            "campo": a.campo_pensamiento, "paquete": a.paquete}
+            "campo": a.campo_pensamiento, "paquete": a.paquete,
+            "temperatura": a.temperatura}
 
 
 def fila_config_historial(informe: dict) -> str:
@@ -885,6 +911,9 @@ def main() -> None:
                        "pensamiento: opencode reenvia el pensamiento previo")
         p.add_argument("--paquete", choices=PAQUETES, default="dueño",
                        help="npm de los proveedores de la derivada")
+        p.add_argument("--temperatura", type=float,
+                       help="pisa solo temperature en los perfiles con "
+                       "pensamiento (lo demas del muestreo queda)")
     j = sub.add_parser("juzgar", help="vuelve a juzgar una carpeta de sesiones")
     j.add_argument("carpeta", type=pathlib.Path)
     for p in (c, m, j):
@@ -903,7 +932,7 @@ def main() -> None:
                                          a.muestreo, **opciones_historial(a))
         print(f"fila config       ok  {destino} ({len(texto)} bytes, modo 600); "
               f"quitados: {'; '.join(informe['quitados'])}")
-        for f in filas_mapeo(informe):
+        for f in filas_mapeo(informe) + filas_muestreo(informe):
             print("fila " + f)
         print("fila " + fila_config_historial(informe))
         return
@@ -917,7 +946,9 @@ def main() -> None:
                          "herramienta")
     llaves_q4.aplicar_candidata(a, datos)
     nombre = a.nombre or (llaves_q4.configuracion(a) + f"+{a.parser}"
-                          + ("" if a.muestreo == "dueño" else f"+{a.muestreo}"))
+                          + ("" if a.muestreo == "dueño" else f"+{a.muestreo}")
+                          + ("" if a.temperatura is None
+                             else f"+t{a.temperatura}"))
     registro = datos / "t" / "opencode" / nombre / f"avance_{nombre}.log"
     registro.parent.mkdir(parents=True, exist_ok=True)
     if a.fondo:

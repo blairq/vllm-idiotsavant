@@ -233,6 +233,27 @@ def test_history_reasoning_option(tmp_path):
     assert {p["npm"] for p in c["provider"].values()} == {oq.PAQUETE_OPENAI}
 
 
+def test_temperature_override_only_thinking_profiles(tmp_path):
+    """Decision del dueno (07-12): temperatura 1 en los perfiles con pensamiento,
+    lo demas del muestreo como el suyo; los sin pensamiento no se tocan."""
+    texto, informe = oq.escribir_config(toy_file(tmp_path), tmp_path / "t.jsonc",
+                                        8010, "q4", "dueño", temperatura=1.0)
+    c = json.loads(oq.sin_comentarios(texto))
+    main = c["provider"]["p_main"]["options"]["extraBody"]
+    assert (main["temperature"], main["top_p"], main["top_k"], main["min_p"],
+            main["presence_penalty"], main["repetition_penalty"]) == \
+        (1.0, 0.95, 20, 0.08, 0.0, 1.05)
+    assert c["provider"]["p_plan"]["options"]["extraBody"]["temperature"] == 1.0
+    off = c["provider"]["p_nothink"]["options"]["extraBody"]
+    assert (off["temperature"], off["top_p"]) == (0.35, 0.8)
+    assert c["agent"]["build"]["temperature"] == 1.0
+    filas = oq.filas_muestreo(informe)
+    assert any(f.startswith("muestreo     p_main pensando: temperature 1.0 "
+                            "(dueño 0.35)") for f in filas), filas
+    assert any(f.startswith("muestreo     p_nothink sin pensar: temperature 0.35 "
+                            "(dueño)") for f in filas), filas
+
+
 def test_ficha_sampling(tmp_path):
     texto, _ = oq.escribir_config(toy_file(tmp_path), tmp_path / "f.jsonc", 8010,
                                   "q4", "ficha")
