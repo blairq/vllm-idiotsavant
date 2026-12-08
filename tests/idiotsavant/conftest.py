@@ -75,7 +75,12 @@ def _estado_del_panel_aparte(tmp_path, monkeypatch):
         yield
         return
     monkeypatch.setattr(panel_q4, "ESTADOS", tmp_path / "estado_panel")
+    antes = len(panel_q4._PANELES)
     yield
+    # Un Panel que la prueba no cerro (p. ej. salio por SystemExit) seguia latiendo.
+    for p in panel_q4._PANELES[antes:]:
+        p._fin.set()
+    del panel_q4._PANELES[antes:]
 
 
 @pytest.fixture(autouse=True)
