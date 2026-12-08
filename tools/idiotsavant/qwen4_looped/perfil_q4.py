@@ -285,7 +285,7 @@ def analizar(a: argparse.Namespace, datos: pathlib.Path) -> None:
     Si la carpeta ya tiene un perfil.json (``--pisar``), se conserva lo de la corrida
     (commit y sucio de la medida, pedidos, uso de la GPU, VRAM, /metrics) y se rehace
     lo que sale de las trazas y del registro; el commit del analisis va aparte."""
-    destino = datos / "t" / "perfil" / a.nombre
+    destino = datos / "t" / "perfil" / para_archivo(a.nombre)
     dir_trazas = pathlib.Path(a.trazas) if a.trazas else destino / "trazas"
     servidor = pathlib.Path(a.servidor) if a.servidor else destino / "servidor.log"
     previo = destino / "perfil.json"
@@ -334,7 +334,7 @@ def esperas(a: argparse.Namespace, datos: pathlib.Path) -> None:
 
     Con un perfil grabado con ``--pilas`` cada espera trae el archivo:linea de vLLM
     que la hace; sin pilas, solo la llamada y cuanto dura."""
-    destino = datos / "t" / "perfil" / a.nombre
+    destino = datos / "t" / "perfil" / para_archivo(a.nombre)
     dir_trazas = pathlib.Path(a.trazas) if a.trazas else destino / "trazas"
     avance = destino / f"avance_esperas_{para_archivo(a.nombre)}.log"
     if a.fondo:
@@ -365,7 +365,8 @@ def esperas(a: argparse.Namespace, datos: pathlib.Path) -> None:
 
 def kernels(a: argparse.Namespace, datos: pathlib.Path) -> None:
     """Kernels por paso de un perfil ya analizado (de perfil.json), filtrados."""
-    perfil = json.loads((datos / "t" / "perfil" / a.nombre / "perfil.json").read_text())
+    carpeta = datos / "t" / "perfil" / para_archivo(a.nombre)
+    perfil = json.loads((carpeta / "perfil.json").read_text())
     filas = [f for f in an.filas_kernels(perfil.get("trazas", {}))
              if (a.traza in (None, f["traza"])) and (a.rango in (None, f["rango"]))
              and (a.fase in (None, f["fase"])) and (a.lado in (None, f["lado"]))]
