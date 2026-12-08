@@ -14,8 +14,8 @@ servido y el entorno con que se levanto:
 * checkpoint: el que nombra la linea de argumentos de vLLM y su huella (config.json y
   las cabeceras de los safetensors) contra la anotada.
 * KV: las capas QSA ligaron la KV int8 (``[Q4 KV int8] ... KV int8 N B por token``).
-* tabla PLE: el formato en el checkpoint (por el dtype del primer trozo) y que leyo
-  SK-51.
+* tabla PLE: el formato en el checkpoint (por el dtype del primer trozo) y que la
+  busco su kernel en los dos rangos: SK-90 la int4g32m, SK-51 las otras.
 * llaves: las ``VLLM_Q4_*`` prendidas en el entorno del servidor, ni de mas ni de menos.
 
 Una pieza servida igual a la decidida es ``ok``; una que todavia se sirve como antes
@@ -132,11 +132,14 @@ def revisar_texto(texto: str, entorno: dict, candidata: dict, esperadas: set[str
     filas.append((_marca("kv", kv, candidata["kv"]),
                   f"KV {kv} ({ligadas} capas ligadas entre los {TP} rangos), decidida "
                   f"{candidata['kv']}"))
-    # tabla PLE
-    sk51 = len(re.findall(r"\[SK-51\] PLE \S+ por sk51", texto))
+    # tabla PLE: la int4g32m la busca SK-90 (VLLM_Q4_PLE_INT4, DECISIONES fila 37);
+    # las otras, SK-51. En los dos rangos.
+    kernel = "sk90" if ple == "int4g32m" else "sk51"
+    rangos_ple = sorted({int(r) for r in re.findall(
+        rf"Worker_TP(\d+).*?\[SK-{kernel[2:]}\] PLE \S+ por {kernel}", texto)})
     m = _marca("ple", ple, candidata["ple"])
-    filas.append((m if sk51 else "MAL",
-                  f"PLE {ple or '?'} por sk51 en {sk51} rangos, decidida "
+    filas.append((m if rangos_ple == list(range(TP)) else "MAL",
+                  f"PLE {ple or '?'} por {kernel} en los rangos {rangos_ple}, decidida "
                   f"{candidata['ple']}"
                   + (f": {_pendiente('ple', ple)}" if m == "AVISO" else "")))
     # llaves

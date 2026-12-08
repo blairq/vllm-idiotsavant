@@ -149,3 +149,11 @@ def test_servir_q4_da_al_servidor_su_arbol():
     # perfil_q4 levanta con levantar() de pruebas_q4
     assert "revisar_vllm_servidor(log, s.panel)" in (HERR / "pruebas_q4.py").read_text()
     assert "levantar" in (HERR / "perfil_q4.py").read_text()
+
+
+def test_las_pruebas_no_publican_donde_mira_testspane(tmp_path):
+    """El fixture autouse de conftest aparta el estado de todo Panel de las pruebas."""
+    import candado_gpu
+
+    assert tmp_path / "estado_panel" == panel_q4.ESTADOS
+    assert candado_gpu.datos() / "t" / "estado" != panel_q4.ESTADOS

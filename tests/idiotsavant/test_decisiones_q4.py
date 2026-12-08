@@ -73,14 +73,15 @@ LM_BF16 = ("clase ParallelLMHeadQ4Bf16, metodo UnquantizedEmbeddingMethod, peso 
 def _registro(lm="clase ParallelLMHeadQ4Int8, metodo MetodoLmHeadInt8, peso int8rg "
               "[124160, 2048] torch.int8 + escala torch.float32 por fila, PN139 no, "
               "entrada int8 rotada por token (SK-42bf + SK-56)",
-              modelo="/d/q4-w4r368-ple4", hc="SK-81 (entrada int8, w8a8h16)"):
+              modelo="/d/q4-w4r368-ple4", hc="SK-81 (entrada int8, w8a8h16)",
+              ple_k="sk90"):
     """Las lineas que mira la receta, como salen en servidor_*.log (07-12)."""
     filas = [f"(APIServer pid=1) INFO 12-07 [api_utils.py:286] non-default args: "
              f"{{'model_tag': '{modelo}', 'port': 8010}}"]
     for r in range(2):
         filas += [
-            f"(Worker_TP{r} pid=2) INFO [ple_layer.py:389] [SK-51] PLE "
-            "language_model.model.layers.1.ple por sk51: filas 0-80001792 de este "
+            f"(Worker_TP{r} pid=2) INFO [ple_layer.py:389] [SK-{ple_k[2:]}] PLE "
+            f"language_model.model.layers.1.ple por {ple_k}: filas 0-80001792 de este "
             "rango",
             f"(Worker_TP{r} pid=2) INFO [hc_int8_q4.py:488] [HC int8] rango {r}: 81 "
             "lecturas con pesos w8fh (81 de la cache /c, 0 convertidas); 336.6 MiB "
@@ -108,6 +109,31 @@ def test_receta_de_la_candidata_de_hoy():
     assert [m for m, _ in filas] == ["ok "] * 6
     assert "lm_head int8rg, decidido int8rg" in filas[0][1]
     assert not receta_q4.PENDIENTES
+
+
+# Las de la corrida de confirmacion (d285824848, 07-12 21:56): la tabla int4g32m por
+# SK-90 en los dos rangos; la receta pedia SK-51 y dio MAL.
+SK90_REAL = (
+    "(Worker_TP0 pid=1769887) INFO 12-07 21:56:15 [ple_layer.py:408] [SK-90] PLE "
+    "language_model.model.layers.1.ple por sk90: filas 0-80001792 de este rango\n"
+    "(Worker_TP1 pid=1769888) INFO 12-07 21:56:15 [ple_layer.py:408] [SK-90] PLE "
+    "language_model.model.layers.1.ple por sk90: filas 80001792-160003584 de este "
+    "rango\n"
+)
+
+
+def test_receta_ple_int4_por_sk90_en_los_dos_rangos():
+    sin_ple = "\n".join(ln for ln in _registro().splitlines() if "[SK-9" not in ln)
+    filas = _receta(sin_ple + "\n" + SK90_REAL)
+    assert filas[4] == ("ok ", "PLE int4g32m por sk90 en los rangos [0, 1], decidida "
+                               "int4g32m")
+    # un rango sin SK-90, o la tabla int4 por SK-51: MAL
+    solo_r0 = SK90_REAL.splitlines()[0]
+    assert _receta(sin_ple + "\n" + solo_r0)[4][0] == "MAL"
+    assert _receta(_registro(ple_k="sk51"))[4][0] == "MAL"
+    # fp8 se mira con SK-51
+    assert "por sk51 en los rangos [0, 1]" in _receta(_registro(ple_k="sk51"),
+                                                       ple="fp8")[4][1]
 
 
 def test_receta_lo_servido_antes_es_mal():

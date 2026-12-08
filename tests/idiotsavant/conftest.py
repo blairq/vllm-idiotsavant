@@ -64,6 +64,18 @@ def _candado_gpu(request):
 
 
 @pytest.fixture(autouse=True)
+def _estado_del_panel_aparte(tmp_path, monkeypatch):
+    """Un Panel armado en una prueba publica su estado en ``tmp_path``, no en
+    ``datos/t/estado``: ahi lo mira testspane y avisaba por las filas de prueba (p. ej.
+    ``receta MAL`` de test_receta_corta_la_corrida_si_algo_es_mal). Guarda:
+    test_panel_q4.py::test_las_pruebas_no_publican_donde_mira_testspane."""
+    import panel_q4
+
+    monkeypatch.setattr(panel_q4, "ESTADOS", tmp_path / "estado_panel")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _entorno_intacto():
     """Cada test deja el entorno como lo encontro. ``llaves_q4.prender`` escribe en
     ``os.environ`` (lo hereda vLLM): sin esto, ``VLLM_Q4_*`` de un test de
