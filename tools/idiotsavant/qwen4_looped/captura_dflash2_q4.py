@@ -173,13 +173,59 @@ def planear(a, datos: pathlib.Path) -> None:
 # ----------------------------------------------------------------- captura
 
 
-def leer_plan(salida: pathlib.Path) -> list[D.Item]:
-    ruta = salida / "plan.jsonl"
+def leer_plan(ruta: pathlib.Path) -> list[D.Item]:
     if not ruta.is_file():
         raise SystemExit(f"falta {ruta}: primero planear")
     with open(ruta) as f:
         return [D.Item(**json.loads(x)) for x in f if x.strip()]
 
+
+def origen(item: D.Item) -> str:
+    if item.grupo == "agente":
+        return "agente"
+    return "pensar" if item.grupo.startswith("pensar") else "textos"
+
+
+def elegir_piloto(items: list[D.Item], n: int) -> list[D.Item]:
+    """N secuencias repartidas entre los tres origenes, en el orden del plan, con la
+    primera apartada de cada origen (la piloto tiene con que evaluar)."""
+    origenes = ("agente", "pensar", "textos")
+    out: list[D.Item] = []
+    for k, o in enumerate(origenes):
+        cupo = n // 3 + (k < n % 3)
+        de = [x for x in items if origen(x) == o]
+        aparte = [x for x in de if x.apartado][:1]
+        out += aparte + [x for x in de if not x.apartado][: max(0, cupo - len(aparte))]
+    return out
+
+
+def revisar_logprobs(log: pathlib.Path, panel) -> None:
+    """Fila ``logprobs``: el servidor no cambio ``logprobs_mode`` (el defecto de vLLM
+    es ``raw_logprobs``: los objetivos son la distribucion cruda, antes de temperatura
+    y top_p)."""
+    import re
+
+    import registro_servidor
+
+    texto = registro_servidor.leer(log)
+    args = re.search(r"non-default args: (.*)", texto)
+    ok = args is not None and "logprobs_mode" not in args.group(1)
+    panel.anotar(f"logprobs     {'ok ' if ok else 'MAL'} raw_logprobs (el defecto de "
+                 f"vLLM; logprobs_mode "
+                 f"{'no se pasa' if ok else 'pasado o sin la linea de argumentos'})")
+    if not ok:
+        raise SystemExit(f"los logprobs no son los crudos: ver {log}")
+
+
+def alineacion(gen: list[int], tops: dict, P: int) -> tuple[float, float]:
+    """En la fila P - 1 + i (la que predice el token generado i): la tasa con que ese
+    token esta en el top-16 guardado y con que es su argmax. Con la ficha (top_k 20)
+    casi siempre esta; un corrimiento de una fila lo bajaria a casi nada."""
+    import numpy as np
+
+    filas = tops["top_ids"][P - 1: P - 1 + len(gen)]
+    g = np.asarray(gen)[:, None]
+    return float((filas == g).any(1).mean()), float((filas[:, 0] == g[:, 0]).mean())
 
 
 def juntar_crudo(crudo: pathlib.Path, seq: list[int], desde: int, ini: int):
@@ -264,6 +310,8 @@ def capturar_uno(s, item: D.Item, crudo: pathlib.Path, a):
     seq = item.prompt + gen
     tops = tops_de(r["top"], P, len(seq), K)
     ini, _ = D.tramo(P, len(seq))
+    r["archivos"] = len(list(crudo.glob("c_*.safetensors")))
+    r["en_top"], r["top1"] = alineacion(gen, tops, P)
     taps = juntar_crudo(crudo, seq, desde, ini)
     item.resp = gen
     return D.armar_muestra(item, ini, taps, tops), r
@@ -292,7 +340,9 @@ def capturar(a, datos: pathlib.Path) -> None:
     crudo = salida / "crudo"
     crudo.mkdir(parents=True, exist_ok=True)
     (crudo / "armado").unlink(missing_ok=True)
-    items = leer_plan(salida)
+    items = leer_plan(pathlib.Path(a.plan) if a.plan else salida / "plan.jsonl")
+    if a.max_secuencias:
+        items = elegir_piloto(items, a.max_secuencias)
     if a.fondo:
         candado_gpu.antes_del_fondo()
     registro = datos / "t" / "avance_captura_dflash2.log"
@@ -322,9 +372,12 @@ def capturar(a, datos: pathlib.Path) -> None:
         pruebas_q4.soltar_checkpoint(log, panel)
         llaves_q4.revisar(a, vars(pruebas_q4), log, panel, datos)
         revisar_captura(log, panel)
+        revisar_logprobs(log, panel)
         b = D.bytes_por_posicion()
         escrito = sum(p.stat().st_size for p in D.listar_muestras(salida)) / 1e9
-        total = {"pos": 0, "perdida": 0, "muestras": 0, "gen": 0}
+        total = {"pos": 0, "perdida": 0, "muestras": 0, "gen": 0, "archivos": 0,
+                 "bytes": 0, "en_top": 0.0, "top1": 0.0, "s_gen": 0.0}
+        malas = 0
         panel.etapa("captura", None)
         for i, item in enumerate(faltan, 1):
             pos = guardadas(item, a.resp_estimada)
@@ -348,22 +401,42 @@ def capturar(a, datos: pathlib.Path) -> None:
             ruta = D.escribir_muestra(salida, m)
             n = m["tensores"]["tokens"].numel()
             perd = int(m["tensores"]["perdida"].sum())
-            escrito += ruta.stat().st_size / 1e9
-            total["pos"] += n
-            total["perdida"] += perd
-            total["muestras"] += 1
+            tam = ruta.stat().st_size
+            escrito += tam / 1e9
+            g = r["generados"]
+            for k, v in (("pos", n), ("perdida", perd), ("muestras", 1),
+                         ("archivos", r["archivos"]), ("bytes", tam),
+                         ("en_top", r["en_top"] * g), ("top1", r["top1"] * g),
+                         ("s_gen", (g - 1) / r["tg"] if r["tg"] else 0.0)):
+                total[k] += v
+            bien = r["en_top"] >= a.min_en_top
+            malas += not bien
             tg = f"{r['tg']:.0f} tok/s" if r["tg"] else "-"
-            panel.anotar(f"muestra      {i}/{len(faltan)} ok  {item.id} "
-                         f"({item.grupo}{', apartada' if item.apartado else ''}): "
-                         f"prompt {len(item.prompt):,}, generados {r['generados']:,} "
-                         f"por decode ({tg}{', cortada' if r['cortado'] else ''}), "
-                         f"guarda {n:,} pos ({perd:,} con perdida) en "
-                         f"{time.time() - t0:.0f} s; escrito {escrito:.1f} GB, libre "
-                         f"{libre_gb(salida):.0f} GB")
-        panel.anotar(f"captura      ok  {total['muestras']} muestras nuevas, "
-                     f"{total['pos']:,} posiciones ({total['perdida']:,} con perdida),"
-                     f" {total['gen']:,} tokens generados; escrito {escrito:.1f} GB, "
-                     f"libre {libre_gb(salida):.0f} GB")
+            panel.anotar(f"muestra      {i}/{len(faltan)} {'ok ' if bien else 'MAL'} "
+                         f"{item.id} ({item.grupo}"
+                         f"{', apartada' if item.apartado else ''}): prompt "
+                         f"{len(item.prompt):,}, generados {g:,} por decode ({tg}"
+                         f"{', cortada' if r['cortado'] else ''}); muestreado en el "
+                         f"top-16 {r['en_top']:.1%}, argmax {r['top1']:.1%}; "
+                         f"{r['archivos']:,} archivos de paso; guarda {n:,} pos "
+                         f"({perd:,} con perdida), {tam / 1e6:.0f} MB, "
+                         f"{tam / n:,.0f} B/pos, en {time.time() - t0:.0f} s; "
+                         f"escrito {escrito:.2f} GB, libre {libre_gb(salida):.0f} GB")
+        g = max(total["gen"], 1)
+        tg = (f"{total['gen'] / total['s_gen']:.0f} tok/s" if total["s_gen"]
+              else "-")
+        bien = malas == 0 and total["muestras"] > 0
+        panel.anotar(f"captura      {'ok ' if bien else 'MAL'} {total['muestras']} "
+                     f"muestras nuevas, {total['pos']:,} posiciones "
+                     f"({total['perdida']:,} con perdida), {total['gen']:,} tokens "
+                     f"generados a {tg} (sin el gancho: 168); muestreado en el "
+                     f"top-16 {total['en_top'] / g:.1%}, argmax {total['top1'] / g:.1%}"
+                     f"; {total['archivos']:,} archivos de paso (solo rango 0: las "
+                     f"posiciones sin repetir), {total['bytes'] / 1e9:.2f} GB, "
+                     f"{total['bytes'] / max(total['pos'], 1):,.0f} B/pos; libre "
+                     f"{libre_gb(salida):.0f} GB")
+        if not bien:
+            raise SystemExit("captura: alguna muestra con los objetivos corridos")
     finally:
         (crudo / "armado").unlink(missing_ok=True)
         if proc is not None:
@@ -377,6 +450,11 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("que", choices=("planear", "capturar"))
     ap.add_argument("--salida", default=None,
                     help="por defecto datos/t/dflash2_captura")
+    ap.add_argument("--plan", default=None,
+                    help="plan.jsonl a capturar (por defecto SALIDA/plan.jsonl)")
+    ap.add_argument("--max-secuencias", type=int, default=0,
+                    help="piloto: N secuencias repartidas entre agente, pensar y "
+                    "textos, con una apartada de cada origen (0: todas)")
     ap.add_argument("--fuentes", default="opencode,pensar,textos")
     ap.add_argument("--rep-pensar", type=int, default=2,
                     help="respuestas por tarea de pensar_q4 (semillas distintas)")
@@ -389,6 +467,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--tope-generar", type=float, default=900)
     ap.add_argument("--temperatura-agente", type=float, default=0.35,
                     help="temperatura de los pedidos de opencode (el resto, la ficha)")
+    ap.add_argument("--min-en-top", type=float, default=0.95,
+                    help="tasa minima del token muestreado en el top-16 guardado")
     ap.add_argument("--url", default="http://localhost:8010")
     ap.add_argument("--carga", type=float, default=300)
     ap.add_argument("--fondo", action="store_true")

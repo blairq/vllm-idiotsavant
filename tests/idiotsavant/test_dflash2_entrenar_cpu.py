@@ -182,6 +182,12 @@ def test_decode_capture_gives_served_path_taps_and_step_targets(tmp_path,
     filas = np.nonzero(t["perdida"].numpy())[0]
     assert filas[0] == len(prompt) - 1 - ini and len(filas) == len(gen)
     assert t["top_ids"][filas, 0].tolist() == gen
+    # the tool's own alignment check: sampled token in the stored top-16, and the
+    # step files counted (2 prefill chunks + one per fed decode step)
+    assert r["en_top"] == 1.0 and r["top1"] == 1.0
+    assert r["archivos"] == 2 + len(gen) - 1
+    shifted = {"top_ids": np.roll(t["top_ids"].numpy(), 1, 0)}
+    assert C.alineacion(gen, shifted, len(prompt) - ini)[0] < 0.2
     assert C.muestreo_de(item, a)["temperature"] == 0.35
     item.grupo = "codigo"
     assert C.muestreo_de(item, a)["temperature"] == 1.0
@@ -282,6 +288,29 @@ def test_plan_order_puts_held_out_first():
     orden = C.ordenar(items)
     assert [x.apartado for x in orden] == [True] * 3 + [False] * 6
     assert C.ordenar(items) == orden
+
+
+def test_pilot_covers_the_three_origins_with_held_out(tmp_path):
+    grupos = ["agente"] * 6 + ["pensar_funcion"] * 6 + ["codigo"] * 6
+    items = [D.Item(f"i{k}", g, "t", [1], [2], apartado=k % 6 == 5)
+             for k, g in enumerate(grupos)]
+    piloto = C.elegir_piloto(items, 14)
+    assert len(piloto) == 14
+    assert {C.origen(x) for x in piloto} == {"agente", "pensar", "textos"}
+    assert sum(x.apartado for x in piloto) == 3
+    ruta = tmp_path / "plan.jsonl"
+    ruta.write_text("\n".join(json.dumps(x.__dict__) for x in items))
+    assert [x.id for x in C.leer_plan(ruta)] == [x.id for x in items]
+
+
+def test_raw_logprobs_check_reads_the_server_args(tmp_path):
+    panel = types.SimpleNamespace(anotar=lambda texto: None)
+    log = tmp_path / "s.log"
+    log.write_text("INFO non-default args: {'model': 'x', 'port': 8010}\n")
+    C.revisar_logprobs(log, panel)
+    log.write_text("INFO non-default args: {'logprobs_mode': 'processed_logprobs'}\n")
+    with pytest.raises(SystemExit):
+        C.revisar_logprobs(log, panel)
 
 
 # ----------------------------------------------------------------- entrenador
