@@ -22,8 +22,12 @@ import candado_gpu  # noqa: E402
 # vLLM es la de CPU desde el principio: test_q4_vllm_vs_hf.py la pide al importarse,
 # pero si otro modulo resolvio antes `current_platform` (p. ej. test_perfil_q4.py, que
 # importa pruebas_q4) quedaba la de CUDA y el modelo chico pedia una placa.
+# El modelo chico de la suite de CPU (dimensiones chicas, sin cuantizar) no cabe en el
+# MoE propio: va por el de vLLM, pedido a sabiendas (DECISIONES fila 41, la excepcion
+# --moe-generico). Las pruebas del camino propio la sacan con monkeypatch.delenv.
 if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
     os.environ.setdefault("VLLM_TARGET_DEVICE", "cpu")
+    os.environ.setdefault("VLLM_Q4_MOE_GENERICO", "1")
 
 _CUDA = re.compile(r"torch\.cuda|\.cuda\(|device=[\"']cuda|[\"']cuda[\"']")
 _por_modulo: dict[str, bool] = {}
