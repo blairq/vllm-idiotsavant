@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Donde vive la tabla PLE int4g32m del Qwen4 (DECISIONES 59): RAM fijada, placa o
+"""Donde vive la tabla PLE int4g32m del Qwen4 (DECISIONES 62): RAM fijada, placa o
 disco. SK-90 (``sk90_ple_i4.cu``) no cambia: lee 72 B por fila desde un puntero, y
 solo cambia a donde apunta.
 
-* ``ram`` (``ple_en_ram``, lo de siempre): RAM fijada, leida por UVA.
+* ``ram`` (``ple_en_ram``, lo de siempre): RAM fijada, leida por UVA. Se fija con
+  ``fijada_exacta`` (``cudaHostRegister`` del tamano justo): ``pin_memory=True`` pasa
+  por el CachingHostAllocator de torch, que redondea a la potencia de 2 siguiente
+  (5,36 GiB -> 8 GiB por rango).
 * ``placa`` (``VLLM_Q4_PLE_VRAM=1``): la VRAM de cada placa; la carga sube trozo por
   trozo del checkpoint (``copy_ple_embedding_shard_``, ~90 MB cada uno), sin una copia
   entera en el host. La KV se achica en lo que ocupa la tabla (el perfilado de vLLM la
-  cuenta como pesos); ``revisar_kv`` lo dice y corta si no entra ``max_model_len`` por
-  pedido.
+  cuenta como pesos); si no entra ``max_model_len`` vLLM ya corta al arrancar
+  (``check_enough_kv_cache_memory``), y la fila ``llave PLE VRAM`` del panel dice los
+  tokens que quedan contra ``max_model_len x max_num_seqs``.
 * ``disco`` (``VLLM_Q4_PLE_DISCO=1``, solo para probar): cada rango escribe una vez sus
   filas en un archivo plano (``TablaEnDisco``, en ``datos/t/ple_disco``, validado por
   huella) y SK-90 lee ese archivo mapeado, sin fijar, por HMM (la placa accede a la
@@ -55,6 +59,25 @@ def lugar(en_ram: bool, vram: bool, disco: bool) -> str:
     if disco:
         return "disco"
     return "ram" if en_ram else "placa"
+
+
+def fijada_exacta(forma: tuple[int, ...]) -> torch.Tensor:
+    """Tensor u8 en ceros en RAM del host fijada con el tamano justo (sin el redondeo a
+    potencia de 2 de ``pin_memory=True``). Con UVA, ``cudaHostRegisterDefault`` la deja
+    mapeada; se desregistra cuando se libera la memoria (el arreglo de numpy detras)."""
+    import weakref
+
+    import numpy as np
+
+    arr = np.zeros(int(np.prod(forma)), dtype=np.uint8)
+    t = torch.from_numpy(arr).view(forma)
+    cudart = torch.cuda.cudart()
+    ptr = arr.ctypes.data
+    torch.cuda.check_error(cudart.cudaHostRegister(ptr, arr.nbytes, 0))
+    weakref.finalize(arr, cudart.cudaHostUnregister, ptr)
+    if not t.is_pinned():
+        raise RuntimeError("tabla PLE: cudaHostRegister no dejo la tabla fijada")
+    return t
 
 
 def hmm(dispositivo: int) -> bool:
@@ -296,20 +319,3 @@ class TablaEnDisco:
         self._parar.set()
         if self._hilo is not None:
             self._hilo.join()
-
-
-def revisar_kv(num_tokens: int, max_model_len: int, max_num_seqs: int,
-               tabla_gib: float | None = None) -> None:
-    """Con la tabla en la placa: fila del arranque con los tokens de KV que quedan, y
-    error si no entra ``max_model_len`` por cada pedido a la vez."""
-    minimo = max_model_len * max_num_seqs
-    tabla = "" if tabla_gib is None else f" (tabla PLE {tabla_gib:.2f} GiB por placa)"
-    if num_tokens < minimo:
-        raise ValueError(
-            f"VLLM_Q4_PLE_VRAM=1: con la tabla PLE en la placa{tabla} quedan "
-            f"{num_tokens:,} tokens de KV y hacen falta {minimo:,} (max_model_len "
-            f"{max_model_len:,} x max_num_seqs {max_num_seqs}); bajar --max-model-len "
-            "o subir --gpu-memory-utilization, o servir sin VLLM_Q4_PLE_VRAM")
-    log.info("[PLE VRAM] tabla PLE en la placa%s: quedan %s tokens de KV, minimo %s "
-             "(max_model_len %s x max_num_seqs %d)", tabla, f"{num_tokens:,}",
-             f"{minimo:,}", f"{max_model_len:,}", max_num_seqs)

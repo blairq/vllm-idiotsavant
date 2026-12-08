@@ -159,9 +159,9 @@ la candidata). Una etapa sin evidencia a mano se escribe con `?`.
 | `--gemv` | GEMV W4A8 de decode en un lanzamiento (SK-60) | `claude/qwen4-w4` | cpu; placa ? | 1-2: no aplica con DFlash2 | corrida servida |
 | `--gdn-sk70` | GDN de decode en un kernel (SK-70) | `claude/qwen4-micro` | cpu; placa ? | 1: no aplica con DFlash2 | corrida servida |
 | `--ple-proy-int8` | `key_proj` y `value_proj` de la PLE juntas en int8 | `claude/qwen4-cublas` | cpu | ? | corrida servida |
-| `--ple-vram` | tabla PLE int4g32m en la VRAM de cada placa, KV que queda dicha y exigida (fila 59) | `claude/qwen4-ple-vram` | cpu; placa ? | las de SK-90 | corrida servida: mismos hashes de la batería y RAM del host |
-| `--ple-disco` | SOLO PRUEBA, nunca en la candidata: tabla PLE leída desde un archivo mapeado (fila 59) | `claude/qwen4-ple-vram` | cpu; placa ? | las de SK-90 | corrida servida: mismos hashes de la batería |
-| `--soltar-carga` | caché de página de cada safetensors soltada al cerrarlo durante la carga (fila 59) | `claude/qwen4-ple-vram` | cpu | no aplica (carga) | corrida servida: pico del scope y mismos hashes |
+| `--ple-vram` | tabla PLE int4g32m en la VRAM de cada placa, KV que queda dicha por la fila del panel (fila 62) | `claude/qwen4-ple-vram` | cpu; placa ? | las de SK-90 | corrida servida: mismos hashes de la batería y RAM del host |
+| `--ple-disco` | SOLO PRUEBA, nunca en la candidata: tabla PLE leída desde un archivo mapeado (fila 62) | `claude/qwen4-ple-vram` | cpu; placa ? | las de SK-90 | corrida servida: mismos hashes de la batería |
+| `--soltar-carga` | caché de página del checkpoint soltada por un hilo del Qwen4 mientras corre su `load_weights` (fila 62) | `claude/qwen4-ple-vram` | cpu | no aplica (carga) | corrida servida: pico del scope y mismos hashes |
 
 Cuando una se aprueba: se suma a `llaves` del bloque `candidata` y a
 `llaves_q4.CANDIDATA`, se saca de esta tabla y, si cambia una pieza que mira la receta,

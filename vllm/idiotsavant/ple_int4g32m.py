@@ -125,7 +125,7 @@ class Qwen4ExpPLEInt4g32mMethod(QuantizeMethodBase):
     int4g32m = True
 
     def __init__(self, en_ram: bool = False, lugar: str | None = None) -> None:
-        # [qwen4] lugar: 'ram', 'placa' o 'disco' (ple_lugar_q4, DECISIONES 59); sin
+        # [qwen4] lugar: 'ram', 'placa' o 'disco' (ple_lugar_q4, DECISIONES 62); sin
         # lugar, lo de antes (en_ram).
         self.lugar = lugar or ("ram" if en_ram else "placa")
         if self.lugar not in ("ram", "placa", "disco"):
@@ -159,9 +159,11 @@ class Qwen4ExpPLEInt4g32mMethod(QuantizeMethodBase):
             self._crear_en_disco(layer, d, forma, cargar)
             return
         if self.en_ram:
-            layer.ple_en_ram = torch.zeros(
-                forma, dtype=torch.uint8, device="cpu", pin_memory=True
-            )
+            # [qwen4] fijada con el tamano justo: pin_memory=True redondea a la potencia
+            # de 2 siguiente (5,36 -> 8 GiB por rango; DECISIONES 62).
+            from vllm.idiotsavant.ple_lugar_q4 import fijada_exacta
+
+            layer.ple_en_ram = fijada_exacta(forma)
             datos = get_accelerator_view_from_cpu_tensor(layer.ple_en_ram)
         else:
             datos = torch.zeros(forma, dtype=torch.uint8)

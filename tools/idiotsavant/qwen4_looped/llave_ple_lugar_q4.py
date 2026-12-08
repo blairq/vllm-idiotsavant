@@ -1,9 +1,14 @@
-"""Filas ``llave PLE VRAM`` y ``llave PLE disco`` de pruebas_q4.py (DECISIONES 59).
+"""Filas ``llave PLE VRAM``, ``llave PLE disco`` y ``llave soltar`` de pruebas_q4.py
+(DECISIONES 62).
 
 Leen el registro del servidor (vllm/idiotsavant/ple_lugar_q4.py y ple_int4g32m.py):
 
-* ``--ple-vram``: en los dos rangos de TP la tabla int4g32m quedo ``(placa)`` y el
-  motor dijo ``[PLE VRAM] ... quedan N tokens de KV, minimo M`` con N >= M.
+* ``--ple-vram``: en los dos rangos de TP la tabla int4g32m quedo ``(placa)`` y la
+  KV que vLLM reservo (``GPU KV cache size: N tokens``) llega a M = max_model_len x
+  max_num_seqs de su linea de argumentos. (Sin tocar el motor, compartido con el 27B:
+  si no entra max_model_len, vLLM ya corta al arrancar.)
+* ``--soltar-carga``: los dos rangos dijeron ``[Q4 soltar carga] DONTNEED sobre N
+  safetensors``.
 * ``--ple-disco``: en los dos rangos la tabla quedo ``(disco)`` y mapeada (``[PLE
   disco] tabla de este rango en disco``); la fila avisa que los tiempos de prefill de
   la corrida no valen y anota lo residente que dijo el hilo (si ya hablo).
@@ -17,7 +22,9 @@ import registro_servidor
 TP = 2
 _TABLA = re.compile(r"Worker_TP(\d+)[^\n]*\[PLE int4g32m\] tabla de este rango: (\d+) "
                     r"filas de (\d+) B \(([^)]*)\)")
-_KV = re.compile(r"\[PLE VRAM\] [^\n]*quedan ([\d,]+) tokens de KV, minimo ([\d,]+)")
+_KV = re.compile(r"GPU KV cache size: ([\d,]+) tokens")
+_LARGO = re.compile(r"'max_model_len': (\d+)")
+_PEDIDOS = re.compile(r"'max_num_seqs': (\d+)")
 _DISCO = re.compile(r"Worker_TP(\d+)[^\n]*\[PLE disco\] tabla de este rango en disco: "
                     r"(\S+), (\d+) filas")
 _RESIDENTE = re.compile(r"Worker_TP(\d+)[^\n]*\[PLE disco\] residente (\d+) MiB "
@@ -33,16 +40,17 @@ def revisar_vram_texto(texto: str) -> tuple[bool, str]:
     donde = [tablas.get(r, (0, 0, "-"))[2] for r in range(TP)]
     gib = [round(tablas[r][0] * tablas[r][1] / 2**30, 2) if r in tablas else None
            for r in range(TP)]
-    kv = _KV.findall(texto)
-    tokens, minimo = ((int(kv[-1][0].replace(",", "")), int(kv[-1][1].replace(",", "")))
-                      if kv else (None, None))
-    errores = texto.count("VLLM_Q4_PLE_VRAM=1:")
-    ok = (donde == ["placa"] * TP and tokens is not None and tokens >= minimo
-          and errores == 0)
+    kv, largo, pedidos = (_KV.findall(texto), _LARGO.findall(texto),
+                          _PEDIDOS.findall(texto))
+    tokens = int(kv[-1].replace(",", "")) if kv else None
+    minimo = int(largo[0]) * int(pedidos[0]) if largo and pedidos else None
+    ok = (donde == ["placa"] * TP and tokens is not None and minimo is not None
+          and tokens >= minimo)
     n = "?" if tokens is None else f"{tokens:,}"
     m = "?" if minimo is None else f"{minimo:,}"
     fila = (f"llave PLE VRAM {'ok ' if ok else 'MAL'} tabla por rango en {donde} "
-            f"({gib} GiB), KV {n} tokens (minimo {m}), {errores} errores")
+            f"({gib} GiB), KV {n} tokens (minimo {m} = max_model_len x "
+            "max_num_seqs)")
     return ok, fila
 
 
@@ -62,7 +70,7 @@ def revisar_disco_texto(texto: str) -> tuple[bool, str]:
     return ok, fila
 
 
-_SOLTAR = re.compile(r"Worker_TP(\d+)[^\n]*\[Q4 soltar carga\] DONTNEED al cerrar "
+_SOLTAR = re.compile(r"Worker_TP(\d+)[^\n]*\[Q4 soltar carga\] DONTNEED sobre "
                      r"(\d+) safetensors \(([\d.]+) GiB\)")
 
 
@@ -72,8 +80,8 @@ def revisar_soltar_texto(texto: str) -> tuple[bool, str]:
     ok = set(por_rango) == set(range(TP)) and all(n > 0 for n, _ in
                                                   por_rango.values())
     fila = (f"llave soltar  {'ok ' if ok else 'MAL'} VLLM_Q4_SOLTAR_CARGA=1: por rango "
-            f"{[por_rango.get(r) for r in range(TP)]} (archivos, GiB) soltados al "
-            "cerrarlos durante la carga; el pico va en la fila scope")
+            f"{[por_rango.get(r) for r in range(TP)]} (archivos, GiB) soltados "
+            "mientras cargaba; el pico va en la fila scope")
     return ok, fila
 
 

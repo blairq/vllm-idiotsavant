@@ -178,7 +178,7 @@ def _get_ple_embedding_quant_method(
                 f"VLLM_Q4_PLE_INT4={int(envs.VLLM_Q4_PLE_INT4)}; van juntos "
                 f"({ple_int4g32m.FORMATO} con 1, nada con 0)"
             )
-        # [qwen4 PLE lugar] VLLM_Q4_PLE_VRAM / VLLM_Q4_PLE_DISCO (DECISIONES 59);
+        # [qwen4 PLE lugar] VLLM_Q4_PLE_VRAM / VLLM_Q4_PLE_DISCO (DECISIONES 62);
         # apagadas, lo de antes.
         from vllm.idiotsavant import ple_lugar_q4
 

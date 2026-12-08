@@ -32,7 +32,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 from vllm.idiotsavant.opciones import TAPS_HC  # noqa: E402
 
 RAM_MINIMA_GIB = 20.0
-# Con la tabla PLE en la placa o en disco (DECISIONES 59): anon del servidor ~5,3 GiB
+# Con la tabla PLE en la placa o en disco (DECISIONES 62): anon del servidor ~5,3 GiB
 # medido el 08-12 tras la carga, 2 GiB de tope residente de la tabla en disco (dos
 # rangos) y margen. Estimacion hasta medir una corrida con la llave.
 RAM_MINIMA_SIN_TABLA_GIB = 12.0
@@ -134,20 +134,20 @@ LLAVES = (
           excluye=("ple_proy_int8",)),
     Llave("--ple-vram", "VLLM_Q4_PLE_VRAM", "ple_vram",
           "servir con VLLM_Q4_PLE_VRAM=1 (la tabla PLE int4g32m de cada rango en la "
-          "VRAM de su placa en vez de RAM fijada; la KV se achica y se dice; prende "
-          "--ple-int4; DECISIONES 59)",
+          "VRAM de su placa en vez de RAM fijada; la KV se achica y la fila la dice "
+          "contra max_model_len x max_num_seqs; prende --ple-int4; DECISIONES 62)",
           "llave_ple_lugar_q4.revisar_ple_vram", ("log", "panel"),
           pide=("ple_int4",), excluye=("ple_disco",)),
     Llave("--ple-disco", "VLLM_Q4_PLE_DISCO", "ple_disco",
           "SOLO PARA PROBAR: servir con VLLM_Q4_PLE_DISCO=1 (la tabla PLE int4g32m "
           "leida por SK-90 desde un archivo plano en datos/t/ple_disco, mapeado sin "
-          "fijar; los tiempos de prefill no valen; prende --ple-int4; DECISIONES 59)",
+          "fijar; los tiempos de prefill no valen; prende --ple-int4; DECISIONES 62)",
           "llave_ple_lugar_q4.revisar_ple_disco", ("log", "panel"),
           pide=("ple_int4",), excluye=("ple_vram",)),
     Llave("--soltar-carga", "VLLM_Q4_SOLTAR_CARGA", "soltar_carga",
-          "servir con VLLM_Q4_SOLTAR_CARGA=1 (la cache de pagina de cada safetensors "
-          "se suelta al cerrarlo durante la carga: baja el pico de RAM; mismos bytes; "
-          "DECISIONES 59)",
+          "servir con VLLM_Q4_SOLTAR_CARGA=1 (load_weights del Qwen4 suelta la cache "
+          "de pagina del checkpoint mientras carga: baja el pico de RAM; mismos "
+          "bytes; DECISIONES 62)",
           "llave_ple_lugar_q4.revisar_soltar_carga", ("log", "panel")),
     Llave("--lm-head-bf16", "VLLM_Q4_LM_HEAD_BF16", "lm_head_bf16",
           "servir con VLLM_Q4_LM_HEAD_BF16=1 (el lm_head en bf16, sin PN139 ni PN77; "

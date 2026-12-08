@@ -8,7 +8,8 @@ dos rangos de TP=2 (el corte dentro de una cabeza; la suma es la tabla entera), 
 contexto int32 e int64, ``padre`` de lista (igual que sin padre) y de arbol, y una
 cabeza con un formato sin kernel (S' NaN, int8 0). Con la tabla en VRAM, en RAM
 fijada y en el archivo plano mapeado sin fijar (``--ple-disco``, HMM; tambien despues
-de soltar sus paginas y dentro de un grafo CUDA), los mismos bytes (DECISIONES 59).
+de soltar sus paginas y dentro de un grafo CUDA), los mismos bytes; la RAM fijada con
+el tamano justo (``fijada_exacta``) tambien (DECISIONES 62).
 
     PATH=/usr/local/cuda/bin:$PATH .venv/bin/python -m pytest -q \\
         --confcutdir=tests/idiotsavant -p no:cacheprovider \\
@@ -118,7 +119,7 @@ def test_formato_sin_kernel():
 
 def _en_disco(directorio, filas, inicio):
     """La tabla del rango en el archivo plano de ``ple_lugar_q4.TablaEnDisco``,
-    escrita por trozos y mapeada sin fijar (VLLM_Q4_PLE_DISCO, DECISIONES 59)."""
+    escrita por trozos y mapeada sin fijar (VLLM_Q4_PLE_DISCO, DECISIONES 62)."""
     from vllm.idiotsavant import ple_lugar_q4
 
     modelo = directorio / "modelo"
@@ -132,6 +133,20 @@ def _en_disco(directorio, filas, inicio):
     t.terminar()
     t.mapear(cada=0)
     return t
+
+
+def _fijada_exacta(filas, inicio):
+    """La tabla en RAM fijada con el tamano justo (``ple_lugar_q4.fijada_exacta``,
+    como la crea ``ple_int4g32m`` con ``ple_en_ram``), leida por UVA."""
+    from vllm.idiotsavant import ple_lugar_q4
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    fijada = ple_lugar_q4.fijada_exacta((filas, emu.BYTES_FILA))
+    fijada.copy_(torch.from_numpy(emu.fila_sintetica(np.arange(inicio,
+                                                               inicio + filas))))
+    vista = get_accelerator_view_from_cpu_tensor(fijada)
+    vista._fijada = fijada
+    return vista
 
 
 def test_la_placa_lee_memoria_paginable():
@@ -153,12 +168,14 @@ def test_mismos_bits_en_la_placa_en_ram_fijada_y_en_disco(tmp_path, T):
                         fin)
         fijada = _correr(ids, qsl, ctx, _tabla(fin - inicio, inicio, True), inicio,
                          fin)
+        exacta = _correr(ids, qsl, ctx, _fijada_exacta(fin - inicio, inicio), inicio,
+                         fin)
         t = _en_disco(tmp_path / f"r{inicio}", fin - inicio, inicio)
         disco = _correr(ids, qsl, ctx, t.tabla, inicio, fin)
         assert t.residente() > 0
         t.soltar()
         disco2 = _correr(ids, qsl, ctx, t.tabla, inicio, fin)
-        for otro in (fijada, disco, disco2):
+        for otro in (fijada, exacta, disco, disco2):
             np.testing.assert_array_equal(placa[0], otro[0])
             np.testing.assert_array_equal(placa[1], otro[1])
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Donde vive la tabla PLE int4g32m (DECISIONES 59, vllm/idiotsavant/ple_lugar_q4.py),
-en CPU.
+"""Donde vive la tabla PLE int4g32m (DECISIONES 62, vllm/idiotsavant/ple_lugar_q4.py)
+y la cache de la carga (carga_q4.py), en CPU.
 
 Que garantiza:
 
@@ -13,9 +13,10 @@ Que garantiza:
   igual se usa la cache y se compara cada trozo (un byte cambiado es error); la cache
   no va dentro del checkpoint ni de una carpeta q4-*; el mapa da las mismas filas,
   mide lo residente y lo suelta.
-* ``revisar_kv``: fila con los tokens que quedan; error claro debajo de
-  max_model_len x max_num_seqs.
-* Las filas del panel (``llave_ple_lugar_q4``) y la RAM minima de ``llaves_q4``.
+* Las filas del panel (``llave_ple_lugar_q4``; la de VRAM: KV de vLLM contra
+  max_model_len x max_num_seqs) y la RAM minima de ``llaves_q4``.
+* ``carga_q4.soltando``: apagada no hace nada; prendida suelta mientras carga y al
+  final, un solo hilo aunque se anide, mismos pesos.
 
 La carga de punta a punta con el modelo chico (mismo forward con la tabla en disco que
 en memoria) esta en test_ple_int4_q4.py; los bits de SK-90 leyendo el archivo mapeado,
@@ -193,17 +194,11 @@ def test_huella_cambia_con_el_checkpoint(tmp_path):
     assert L.huella(m) != h
 
 
-def test_revisar_kv():
-    L.revisar_kv(400_000, 131_072, 1)
-    with pytest.raises(ValueError, match=r"quedan 100,000 tokens de KV y hacen falta "
-                       r"131,072 \(max_model_len 131,072 x max_num_seqs 1\)"):
-        L.revisar_kv(100_000, 131_072, 1)
-    with pytest.raises(ValueError, match="hacen falta 262,144"):
-        L.revisar_kv(200_000, 131_072, 2)
-
-
-def _registro(lugar: str, kv: str | None = None, disco: bool = False) -> str:
-    filas = []
+def _registro(lugar: str, kv: str | None = None, disco: bool = False,
+              seqs: int = 1) -> str:
+    filas = [f"(APIServer pid=3) INFO [api_utils.py:286] non-default args: "
+             f"{{'model_tag': '/d/q4', 'max_model_len': 131072, "
+             f"'max_num_seqs': {seqs}}}"]
     for r in range(2):
         filas.append(f"(Worker_TP{r} pid=1) INFO [ple_int4g32m.py:1] [PLE int4g32m] "
                      f"tabla de este rango: 80001792 filas de 72 B ({lugar})")
@@ -214,9 +209,9 @@ def _registro(lugar: str, kv: str | None = None, disco: bool = False) -> str:
             filas.append(f"(Worker_TP{r} pid=1) INFO [ple_lugar_q4.py:1] [PLE disco] "
                          "residente 300 MiB (max 900, tope 1024), soltada 0 veces")
     if kv:
-        filas.append(f"(EngineCore pid=2) INFO [ple_lugar_q4.py:1] [PLE VRAM] tabla "
-                     f"PLE en la placa: quedan {kv} tokens de KV, minimo 131,072 "
-                     "(max_model_len 131,072 x max_num_seqs 1)")
+        filas.append(f"(EngineCore pid=2) INFO 12-08 13:09:05 [kv_cache_utils.py:2052] "
+                     f"GPU KV cache size: {kv} tokens, Maximum concurrency for 131,072 "
+                     "tokens per request: 3.06x")
     return "\n".join(filas)
 
 
@@ -228,6 +223,8 @@ def test_filas_del_panel():
     assert "[5.36, 5.36] GiB" in fila
     assert not F.revisar_vram_texto(_registro("RAM fijada", "401,234"))[0]
     assert not F.revisar_vram_texto(_registro("placa"))[0]
+    ok, fila = F.revisar_vram_texto(_registro("placa", "201,234", seqs=2))
+    assert not ok and "minimo 262,144" in fila
     ok, fila = F.revisar_disco_texto(_registro("disco", disco=True))
     assert ok and "NO valen" in fila and "r0 300 MiB (max 900, tope 1024" in fila
     assert not F.revisar_disco_texto(_registro("disco"))[0]
@@ -277,47 +274,64 @@ def test_hilo_suelta_pasado_el_tope(tmp_path):
         t.parar()
 
 
-def test_soltar_carga_da_los_mismos_pesos_y_cuenta_los_archivos(tmp_path,
-                                                               monkeypatch):
-    """VLLM_Q4_SOLTAR_CARGA: el iterador de safetensors entrega los mismos tensores
-    y suelta cada archivo al cerrarlo; apagada no llama a carga_q4."""
+def _checkpoint(tmp_path):
     from safetensors.torch import save_file
 
-    from vllm.idiotsavant import carga_q4
-    from vllm.model_executor.model_loader.weight_utils import (
-        safetensors_weights_iterator,
-    )
-
-    archivos = []
+    d = tmp_path / "ck"
+    d.mkdir()
     for i in range(3):
-        f = tmp_path / f"m-{i}.safetensors"
-        save_file({f"w{i}": _filas(64, i), f"v{i}": torch.arange(10.0 * (i + 1))}, f)
-        archivos.append(str(f))
+        save_file({f"w{i}": _filas(64, i), f"v{i}": torch.arange(10.0 * (i + 1))},
+                  d / f"m-{i}.safetensors")
+    return d
 
-    def leer():
-        return {n: t.clone() for n, t in safetensors_weights_iterator(archivos,
-                                                                      False)}
 
+def test_soltando_apagada_no_suelta(tmp_path, monkeypatch):
+    """VLLM_Q4_SOLTAR_CARGA apagada: ``soltando`` (el ``with`` de load_weights del
+    Qwen4) no llama a ``soltar`` ni arranca hilos."""
+    from vllm.idiotsavant import carga_q4
+
+    d = _checkpoint(tmp_path)
     llamadas = []
-    monkeypatch.setattr(carga_q4, "soltar", lambda r: llamadas.append(r))
-    apagada = leer()
-    assert llamadas == []
-    monkeypatch.undo()
-    monkeypatch.setenv("VLLM_Q4_SOLTAR_CARGA", "1")
-    monkeypatch.setitem(carga_q4._total, "archivos", 0)
-    monkeypatch.setitem(carga_q4._total, "bytes", 0)
-    prendida = leer()
-    assert apagada.keys() == prendida.keys()
-    assert all(torch.equal(apagada[k], prendida[k]) for k in apagada)
-    assert carga_q4._total["archivos"] == 3
-    assert carga_q4._total["bytes"] == sum(os.path.getsize(a) for a in archivos)
+    monkeypatch.setattr(carga_q4, "soltar", lambda c: llamadas.append(c) or (0, 0))
+    monkeypatch.delenv("VLLM_Q4_SOLTAR_CARGA", raising=False)
+    with carga_q4.soltando(d, cada=0.01):
+        hilos = [h.name for h in carga_q4.threading.enumerate()]
+    assert llamadas == [] and "q4_soltar_carga" not in hilos
+
+
+def test_soltando_prendida_suelta_mientras_carga_y_al_final(tmp_path, monkeypatch,
+                                                            caplog):
+    """Prendida: el hilo suelta el checkpoint mientras dura el bloque y una vez al
+    final; anidado (envoltorio y modelo de texto) un solo hilo; los pesos leidos dentro
+    del bloque son los mismos."""
+    from safetensors.torch import load_file
+
+    from vllm.idiotsavant import carga_q4
+
+    d = _checkpoint(tmp_path)
+    antes = {f.name: load_file(f) for f in sorted(d.glob("*.safetensors"))}
+    llamadas = []
+    real = carga_q4.soltar
+    monkeypatch.setattr(carga_q4, "soltar",
+                        lambda c: llamadas.append(c) or real(c))
+    with (carga_q4.soltando(d, cada=0.01, activa=True),
+          carga_q4.soltando(d, cada=0.01, activa=True)):
+        dentro = {f.name: load_file(f) for f in sorted(d.glob("*.safetensors"))}
+        for _ in range(200):
+            if len(llamadas) >= 2:
+                break
+            carga_q4.threading.Event().wait(0.01)
+    assert len(llamadas) >= 3 and set(llamadas) == {d}
+    assert all(torch.equal(antes[f][k], dentro[f][k]) for f in antes for k in antes[f])
+    assert real(d)[0] == 3
+    assert not carga_q4._anidado[0]
 
 
 def test_fila_soltar_carga():
     import llave_ple_lugar_q4 as F
 
-    linea = ("(Worker_TP{r} pid=1) INFO [carga_q4.py:1] [Q4 soltar carga] DONTNEED al "
-             "cerrar 48 safetensors (31.3 GiB) durante la carga")
+    linea = ("(Worker_TP{r} pid=1) INFO [carga_q4.py:1] [Q4 soltar carga] DONTNEED "
+             "sobre 48 safetensors (31.3 GiB) durante la carga")
     ok, fila = F.revisar_soltar_texto("\n".join(linea.format(r=r) for r in range(2)))
     assert ok and "[(48, 31.3), (48, 31.3)]" in fila
     assert not F.revisar_soltar_texto(linea.format(r=0))[0]

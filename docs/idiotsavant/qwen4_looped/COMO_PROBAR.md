@@ -318,12 +318,15 @@ constantes, contrato y sin derrames con el toolkit, host, modelo chico con la ll
 `tests/idiotsavant/test_sk90_gpu.py` (placa: contra la emulación bit a bit, VRAM y UVA,
 dos rangos, tipos de ids y contexto, padre de lista y de árbol).
 
-**Dónde vive la tabla PLE int4g32m** (DECISIONES 59, `vllm/idiotsavant/ple_lugar_q4.py`;
-SK-90 no cambia, solo a dónde apunta). `--ple-vram` (`VLLM_Q4_PLE_VRAM=1`, prende
-`--ple-int4`): la tabla de cada rango en la VRAM de su placa, subida trozo por trozo
-del checkpoint; filas `llave PLE4` (`placa` en los dos rangos) y `llave PLE VRAM`
-(tokens de KV que quedan y el mínimo `max_model_len × max_num_seqs`; el servidor corta
-al arrancar si no llegan); `RAM host` pide 12 GiB en vez de 20. `--ple-disco`
+**Dónde vive la tabla PLE int4g32m** (DECISIONES 62, `vllm/idiotsavant/ple_lugar_q4.py`;
+SK-90 no cambia, solo a dónde apunta). Con `ple_en_ram` (lo de siempre) la RAM fijada
+va con el tamaño justo (5,36 GiB por rango, no 8). `--ple-vram` (`VLLM_Q4_PLE_VRAM=1`,
+prende `--ple-int4`): la tabla de cada rango en la VRAM de su placa, subida trozo por
+trozo del checkpoint; filas `llave PLE4` (`placa` en los dos rangos) y `llave PLE VRAM`
+(tokens de KV que dijo vLLM, `GPU KV cache size`, contra `max_model_len ×
+max_num_seqs` de la línea de argumentos; sin tocar el motor, compartido con el 27B: si
+no entra `max_model_len`, vLLM ya corta al arrancar); `RAM host` pide 12 GiB en vez de
+20. `--ple-disco`
 (`VLLM_Q4_PLE_DISCO=1`, **solo para probar, fuera de la candidata**): cada rango escribe
 una vez sus filas en `datos/t/ple_disco/<huella>_<inicio>_<fin>_72.bin` (+ `.json`;
 huella de `config.json` y de las cabeceras de los safetensors; con la misma huella se
@@ -331,15 +334,16 @@ reusa y se compara la primera y la última fila de cada trozo) y SK-90 lee ese a
 mapeado sin fijar (HMM de la placa, lectura al azar); un hilo mide lo residente cada 2 s
 y lo suelta pasado 1 GiB por rango. Fila `llave PLE disco` (dice que los tiempos de
 prefill de esa corrida NO valen y lo residente). `--soltar-carga`
-(`VLLM_Q4_SOLTAR_CARGA=1`): cada safetensors sale de la caché de página al cerrarse
-durante la carga; fila `llave soltar` (archivos y GiB por rango) y el pico en la fila
+(`VLLM_Q4_SOLTAR_CARGA=1`): mientras corre `load_weights` del Qwen4, un hilo suyo
+(`vllm/idiotsavant/carga_q4.py`) hace `DONTNEED` sobre los safetensors del checkpoint
+cada segundo y una vez al final (sin tocar el iterador de vLLM); fila `llave soltar` (archivos y GiB por rango) y el pico en la fila
 `scope`. La primera corrida con `--ple-disco`
 escribe 2 × 5,36 GiB en el SSD (*estimado* 1–2 min más de carga). Pruebas: CPU
 `lanzar_q4.py pruebas --tanda ple_lugar --cpu --fondo` (lugar y llaves, archivo plano
-por trozos, cache y huella, KV mínima, filas del panel, carga del modelo chico con la
+por trozos, cache y huella, hilo de la carga, filas del panel, carga del modelo chico con la
 tabla en disco = en memoria bit a bit; más las de decisiones y huella del 27B; ~1–2 min
 *estimado*); placa `lanzar_q4.py pruebas test_sk90_gpu.py --fondo` (SK-90 con la tabla
-en VRAM, RAM fijada y disco: mismos bytes, también tras soltar las páginas y dentro de
+en VRAM, RAM fijada de torch, RAM fijada con el tamaño justo y disco: mismos bytes, también tras soltar las páginas y dentro de
 un grafo CUDA; segundos).
 
 **SK-51, la búsqueda de la tabla PLE en un kernel entero** (`VLLM_Q4_PLE_SK=1`,

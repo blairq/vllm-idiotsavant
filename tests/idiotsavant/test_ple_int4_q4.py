@@ -234,7 +234,7 @@ def test_el_fork_carga_int4g32m_y_da_lo_de_la_simulacion(fuente, convertido,
 
 
 def test_tabla_en_disco_da_lo_mismo_que_en_memoria(convertido, tmp_path):
-    """VLLM_Q4_PLE_DISCO (DECISIONES 59): la carga escribe el archivo plano del rango
+    """VLLM_Q4_PLE_DISCO (DECISIONES 62): la carga escribe el archivo plano del rango
     trozo por trozo (las filas del checkpoint, byte a byte), la busqueda lee el
     archivo mapeado y el forward da los mismos bits que con la tabla en memoria. La
     segunda carga usa la cache sin reescribirla. (En CPU la busqueda es la de
