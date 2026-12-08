@@ -340,6 +340,12 @@ def analizar(todo: dict) -> list[str]:
                           if s.any() else "-")
         filas.append(f"ventana {w + 1} por cuarto (KL media/top-1, todas las filas): "
                      + " | ".join(partes))
+    if "ref_lp" in todo:   # el ruido de redondeo pega donde la referencia duda
+        margen = todo["ref_lp"][:, 0] - todo["ref_lp"][:, 1]
+        for a, b in ((0, 0.1), (0.1, 0.5), (0.5, 1.0), (1.0, 3.0), (3.0, np.inf)):
+            s = (margen >= a) & (margen < b)
+            filas.append(f"por margen top-1 de la referencia {a}..{b} nats: "
+                         f"{_resumen(kl[s], t1[s])}")
     if "kl_vara" in todo:
         kv, tv = todo["kl_vara"], todo["top1_vara"]
         filas.append(f"vara resumen (una fila contra una fila): {_resumen(kv, tv)}")
