@@ -65,7 +65,9 @@ def revisar_ar_att(
     log: pathlib.Path, panel, datos: pathlib.Path, modelo: pathlib.Path | None
 ) -> None:
     """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL."""
-    carpeta = modelo if modelo is not None else datos / "q4-w4"
+    import llaves_q4
+
+    carpeta = modelo if modelo is not None else datos / llaves_q4.CANDIDATA["modelo"]
     cfg = json.loads((carpeta / "config.json").read_text())
     ok, fila = revisar_texto(registro_servidor.leer(log), cfg)
     panel.anotar(fila)

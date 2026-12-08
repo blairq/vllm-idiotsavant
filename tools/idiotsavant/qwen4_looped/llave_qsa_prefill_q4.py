@@ -38,10 +38,13 @@ def revisar_texto(texto: str, qsa: int, mtp: int) -> tuple[bool, str]:
 
 
 def revisar_qsa_prefill(log: pathlib.Path, panel, datos: pathlib.Path,
-                        modo: str) -> None:
-    """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL."""
-    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
-    qsa = cfg.get("text_config", cfg)["layer_types"].count("full_attention")
+                        modo: str, modelo: pathlib.Path | None = None) -> None:
+    """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL.
+    Las capas, del checkpoint servido (``llaves_q4.config_servido``)."""
+    import llaves_q4
+
+    qsa = llaves_q4.config_servido(datos, modelo)["layer_types"].count(
+        "full_attention")
     mtp = 0
     if modo.startswith("mtp"):
         cm = json.loads((datos / "q4-w4-mtp" / "config.json").read_text())

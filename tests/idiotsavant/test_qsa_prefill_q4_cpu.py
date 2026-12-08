@@ -243,7 +243,8 @@ def _registro(rangos=(0, 1), capas=None, mtp=(), extra=""):
 
 
 def _datos(tmp_path):
-    for nombre, cfg in (("q4-w4", {"text_config": {"layer_types": (
+    for nombre, cfg in ((llaves_q4.CANDIDATA["modelo"], {"text_config": {
+            "layer_types": (
             ["linear_attention"] * 3 + ["full_attention"]) * 10}}),
             ("q4-w4-mtp", {"text_config": {"mtp_num_hidden_layers": 1}})):
         (tmp_path / nombre).mkdir()

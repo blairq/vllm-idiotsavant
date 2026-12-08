@@ -336,7 +336,7 @@ def test_analizar_traza_real(tmp_path):
     trazas = sorted((PERFIL / "trazas_base").glob("corto__*rank0*.json.gz"))
     if not trazas:
         pytest.skip("sin la traza del perfil base del 06-12")
-    cfg = json.loads((candado_gpu.datos() / "q4-w4/config.json").read_text())
+    cfg = llaves_q4.config_servido(candado_gpu.datos())     # mismo tronco que q4-w4
     r = an.analizar_traza(trazas[0], cfg)
     d = r["fases"]["decode"]
     assert d["pasos"] == 62 and d["pasos_con_40_capas"] == 62
@@ -724,7 +724,7 @@ def test_trozos_de_la_traza_real():
     trazas = sorted((PERFIL / "trazas_base").glob("largo__*rank0*.json.gz"))
     if not trazas:
         pytest.skip("sin la traza larga del perfil base del 06-12")
-    cfg = json.loads((RAIZ.parent / "datos/q4-w4/config.json").read_text())
+    cfg = llaves_q4.config_servido(RAIZ.parent / "datos")   # mismo tronco que q4-w4
     r = an.analizar_traza(trazas[0], cfg)
     trozos = r["fases"]["prefill"]["trozos"]
     assert len(trozos) >= 10

@@ -292,7 +292,7 @@ def analizar(a: argparse.Namespace, datos: pathlib.Path) -> None:
     if previo.exists() and not a.pisar:
         raise SystemExit(f"{previo} ya existe: --pisar para rehacerlo")
     destino.mkdir(parents=True, exist_ok=True)
-    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
+    cfg = llaves_q4.config_servido(datos, llaves_q4.modelo_pedido(a, datos))
     salida: dict = json.loads(previo.read_text()) if previo.exists() else {
         "fecha": time.strftime("%F %T"), "configuracion": a.nombre,
         "modo": a.nombre.split("+")[0]}
@@ -513,7 +513,7 @@ def main() -> None:
                     "modo": a.modo, "llaves": [ll.variable for ll in
                                                llaves_q4.prendidas(a)],
                     "tap_hc": a.tap_hc}
-    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
+    cfg = llaves_q4.config_servido(datos, llaves_q4.modelo_pedido(a, datos))
     mu.empezar()
     t_arranque = time.perf_counter()
     proc = None

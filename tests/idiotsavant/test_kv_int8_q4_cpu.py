@@ -222,7 +222,8 @@ def test_la_hibrida_de_una_placa_con_kv_int8():
 
 
 def _datos(tmp_path, mtp=1):
-    for nombre, cfg in (("q4-w4", {"text_config": {"layer_types": (
+    for nombre, cfg in ((pq.llaves_q4.CANDIDATA["modelo"], {"text_config": {
+            "layer_types": (
             ["linear_attention"] * 3 + ["full_attention"]) * 10}}),
             ("q4-w4-mtp", {"text_config": {"mtp_num_hidden_layers": mtp}})):
         (tmp_path / nombre).mkdir()

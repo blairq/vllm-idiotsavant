@@ -51,10 +51,13 @@ def test_motivo_no():
 
 
 def _revisar():
-    if not (DATOS / "q4-w4" / "config.json").exists():
-        pytest.skip("sin datos/q4-w4/config.json")
     sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4_looped"))
+    import llaves_q4
     import pruebas_q4
+
+    servido = DATOS / llaves_q4.CANDIDATA["modelo"] / "config.json"
+    if not servido.exists():
+        pytest.skip(f"sin {servido}")
 
     return pruebas_q4.revisar_ar_moe_i8
 

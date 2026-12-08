@@ -6,7 +6,6 @@ vllm/idiotsavant/ple_conv_q4.py en cada capa con PLE del config (``ple_layer_ids
 ningun ``VLLM_Q4_PLE_CONV_SK=1:`` (lo que sk59 no puede hacer es error, no repliegue).
 """
 
-import json
 import pathlib
 import re
 
@@ -33,10 +32,13 @@ def revisar_texto(texto: str, capas: int) -> tuple[bool, str]:
     return ok, fila
 
 
-def revisar_ple_conv(log: pathlib.Path, panel, datos: pathlib.Path) -> None:
-    """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL."""
-    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
-    capas = len(set(cfg.get("text_config", cfg)["ple_layer_ids"]))
+def revisar_ple_conv(log: pathlib.Path, panel, datos: pathlib.Path,
+                     modelo: pathlib.Path | None = None) -> None:
+    """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL.
+    Las capas, del checkpoint servido (``llaves_q4.config_servido``)."""
+    import llaves_q4
+
+    capas = len(set(llaves_q4.config_servido(datos, modelo)["ple_layer_ids"]))
     ok, fila = revisar_texto(registro_servidor.leer(log), capas)
     panel.anotar(fila)
     if not ok:

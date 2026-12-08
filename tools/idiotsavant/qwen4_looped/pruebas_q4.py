@@ -1555,17 +1555,17 @@ def sueltas_a8(texto: str, tipos: list[str]) -> dict[str, tuple[int, int]]:
     return out
 
 
-def revisar_gemm_juntas(log: pathlib.Path, panel: Panel, datos: pathlib.Path) -> None:
+def revisar_gemm_juntas(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
+                        modelo: pathlib.Path | None = None) -> None:
     """Que cada rango del servidor haya juntado los GEMM de todas sus capas: GDN y QSA
-    segun layer_types del config de q4-w4 (el de q4-w4-mtp y el de q4-w4r tienen el
-    mismo tronco), en los dos rangos de TP de servir_q4.sh. Con VLLM_Q4_A8, menos los
-    pares que el A8 dejo sin escala unificada en ese rango (su registro los nombra):
-    esos dan un 'no se juntan (input_global_scale distinto)' cada uno; cualquier otro
-    'no se juntan' es MAL."""
+    segun layer_types del config del checkpoint servido (``llaves_q4.config_servido``;
+    todos tienen el mismo tronco), en los dos rangos de TP de servir_q4.sh. Con
+    VLLM_Q4_A8, menos los pares que el A8 dejo sin escala unificada en ese rango
+    (su registro los nombra): esos dan un 'no se juntan (input_global_scale
+    distinto)' cada uno; cualquier otro 'no se juntan' es MAL."""
     tp = 2
     texto = registro_servidor.leer(log)
-    tipos = json.loads((datos / "q4-w4" / "config.json").read_text())
-    tipos = tipos.get("text_config", tipos)["layer_types"]
+    tipos = llaves_q4.config_servido(datos, modelo)["layer_types"]
     gdn, qsa = tipos.count("linear_attention"), tipos.count("full_attention")
     sueltas = sueltas_a8(texto, tipos)
     hechas: dict[str, tuple[int, int]] = {}
@@ -1592,16 +1592,15 @@ def revisar_gemm_juntas(log: pathlib.Path, panel: Panel, datos: pathlib.Path) ->
 
 
 def revisar_ar_moe_i8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
-                      modo: str) -> None:
-    """Fila ``llave AR MoE``: en los dos rangos de TP las capas MoE del config de q4-w4
-    sacaron la suma del runner, el P2P de SK-24bf quedo armado y la primera suma del
-    perfilado de memoria (2048 filas) fue int8; ningun 'no se puede' ni
-    'desactivado'. Con mtpN, ademas, cada rango excluyo las capas del MTP
+                      modo: str, modelo: pathlib.Path | None = None) -> None:
+    """Fila ``llave AR MoE``: en los dos rangos de TP las capas MoE del config del
+    checkpoint servido (``llaves_q4.config_servido``) sacaron la suma del runner,
+    el P2P de SK-24bf quedo armado y la primera suma del perfilado de memoria
+    (2048 filas) fue int8; ningun 'no se puede' ni 'desactivado'. Con mtpN, ademas, cada rango excluyo las capas del MTP
     (mtp_num_hidden_layers del config de q4-w4-mtp), que no cuentan en las 40."""
     tp = 2
     texto = registro_servidor.leer(log)
-    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
-    cfg = cfg.get("text_config", cfg)
+    cfg = llaves_q4.config_servido(datos, modelo)
     solo_mlp = set(cfg.get("mlp_only_layers") or [])
     paso = cfg.get("decoder_sparse_step") or 1
     moe = sum(1 for i in range(cfg["num_hidden_layers"])
@@ -1900,16 +1899,16 @@ def kv_del_registro(log: pathlib.Path) -> tuple[int | None, int | None]:
 
 
 def revisar_kv_int8(log: pathlib.Path, panel: Panel, datos: pathlib.Path,
-                    modo: str) -> None:
-    """Fila ``llave KV int8``: en los dos rangos de TP las 10 capas QSA del config de
-    q4-w4 (full_attention) ligaron la KV int8 (516 B por token y cabeza) y fijaron su
-    ek; con mtpN, ademas, las capas del MTP (mtp_num_hidden_layers del config de
-    q4-w4-mtp; su QSA lleva el mismo formato con su propio ek). Ninguna 'QSA int8:'
-    (error del camino). Anota tambien la KV que reservo vLLM y el bloque de atencion."""
+                    modo: str, modelo: pathlib.Path | None = None) -> None:
+    """Fila ``llave KV int8``: en los dos rangos de TP las 10 capas QSA del config del
+    checkpoint servido (full_attention) ligaron la KV int8 (516 B por token y
+    cabeza) y fijaron su ek; con mtpN, ademas, las capas del MTP
+    (mtp_num_hidden_layers del config de q4-w4-mtp; su QSA lleva el mismo formato
+    con su propio ek). Ninguna 'QSA int8:' (error del camino). Anota tambien la KV que reservo vLLM y el bloque de atencion."""
     tp = 2
     texto = registro_servidor.leer(log)
-    cfg = json.loads((datos / "q4-w4" / "config.json").read_text())
-    qsa = cfg.get("text_config", cfg)["layer_types"].count("full_attention")
+    qsa = llaves_q4.config_servido(datos, modelo)["layer_types"].count(
+        "full_attention")
     mtp = 0
     if modo.startswith("mtp"):
         cm = json.loads((datos / "q4-w4-mtp" / "config.json").read_text())

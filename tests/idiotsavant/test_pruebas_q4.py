@@ -434,9 +434,12 @@ def _gemm_log(tmp_path, por_rango, extra=()):
 
 
 def _datos(tmp_path):
-    (tmp_path / "q4-w4").mkdir(exist_ok=True)
+    """La carpeta datos falsa con el config del checkpoint servido sin --modelo (el
+    de la candidata: q4-w4 se borro el 08-12)."""
+    servido = tmp_path / pq.llaves_q4.CANDIDATA["modelo"]
+    servido.mkdir(exist_ok=True)
     tipos = (["linear_attention"] * 3 + ["full_attention"]) * 10
-    (tmp_path / "q4-w4" / "config.json").write_text(
+    (servido / "config.json").write_text(
         json.dumps({"text_config": {"layer_types": tipos}}))
     return tmp_path
 

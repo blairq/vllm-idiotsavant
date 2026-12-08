@@ -101,7 +101,7 @@ LLAVES = (
     Llave("--gemm-juntas", "VLLM_Q4_GEMM_JUNTAS", "gemm_juntas",
           "servir con VLLM_Q4_GEMM_JUNTAS=1 (in_proj_ba e index_qk dentro del Marlin "
           "vecino, PLAN 4.3)",
-          "revisar_gemm_juntas", ("log", "panel", "datos")),
+          "revisar_gemm_juntas", ("log", "panel", "datos", "modelo")),
     Llave("--router-sk", "VLLM_Q4_ROUTER_SK", "router_sk",
           "servir con VLLM_Q4_ROUTER_SK=1 (router SK-43bf y el compartido como "
           "experto 256, PLAN 4.2)",
@@ -109,19 +109,20 @@ LLAVES = (
     Llave("--ar-moe-i8", "VLLM_Q4_AR_MOE_I8", "ar_moe_i8",
           "servir con VLLM_Q4_AR_MOE_I8=1 (suma entre placas del MoE por P2P "
           "SK-24bf, int8 desde 64 filas)",
-          "revisar_ar_moe_i8", ("log", "panel", "datos", "modo")),
+          "revisar_ar_moe_i8", ("log", "panel", "datos", "modo", "modelo")),
     Llave("--kv-int8", "VLLM_Q4_KV_INT8", "kv_int8",
           "servir con VLLM_Q4_KV_INT8=1 (KV de la QSA en int8, sk47 y sk46; "
           "FORMATO_KV.md)",
-          "revisar_kv_int8", ("log", "panel", "datos", "modo")),
+          "revisar_kv_int8", ("log", "panel", "datos", "modo", "modelo")),
     Llave("--ple-conv-sk", "VLLM_Q4_PLE_CONV_SK", "ple_conv_sk",
           "servir con VLLM_Q4_PLE_CONV_SK=1 (conv corta de la PLE en decode y "
           "verificacion por sk59, hasta 8 filas por pedido)",
-          "llave_ple_conv_q4.revisar_ple_conv", ("log", "panel", "datos")),
+          "llave_ple_conv_q4.revisar_ple_conv", ("log", "panel", "datos", "modelo")),
     Llave("--qsa-prefill-sk", "VLLM_Q4_QSA_PREFILL_SK", "qsa_prefill_sk",
           "servir con VLLM_Q4_QSA_PREFILL_SK=1 (atencion del prefill por sk57, filas "
           "con pos <= 2050, y sk58, las otras; mismos bits que sk46; prende --kv-int8)",
-          "llave_qsa_prefill_q4.revisar_qsa_prefill", ("log", "panel", "datos", "modo"),
+          "llave_qsa_prefill_q4.revisar_qsa_prefill",
+          ("log", "panel", "datos", "modo", "modelo"),
           pide=("kv_int8",)),
     Llave("--ple-sk", "VLLM_Q4_PLE_SK", "ple_sk",
           "servir con VLLM_Q4_PLE_SK=1 (busqueda de la tabla PLE por SK-51)",
@@ -482,6 +483,20 @@ def prender(a: argparse.Namespace, ya_arriba: bool,
     ruta = modelo_pedido(a, datos)
     if ruta is not None:
         os.environ["MODELO"] = str(ruta)
+
+
+def config_servido(datos: pathlib.Path,
+                   modelo: pathlib.Path | str | None = None) -> dict:
+    """``text_config`` del checkpoint que se sirve: ``modelo`` (la carpeta de
+    ``--modelo``; con ``--candidata``, la de CANDIDATA) o, sin el, el de la
+    candidata. Sin ruta fija a un checkpoint viejo (q4-w4 y q4-fp8 se borraron el
+    08-12). Lo que leen las revisiones (layer_types, ple_layer_ids, mlp_only_layers)
+    es del tronco, igual en todos los checkpoints del Qwen4."""
+    import json
+
+    carpeta = pathlib.Path(modelo) if modelo else datos / CANDIDATA["modelo"]
+    cfg = json.loads((carpeta / "config.json").read_text())
+    return cfg.get("text_config", cfg)
 
 
 def modelo_pedido(a: argparse.Namespace,
