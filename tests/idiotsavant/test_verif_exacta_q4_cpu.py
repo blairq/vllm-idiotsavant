@@ -200,7 +200,8 @@ def test_vara_by_length_without_the_verification_start(modelo):
         assert (f"eco largo {L} ok {n}/{n} pedidos con generados = forzados, 4 "
                 "filas") in panel.filas
     assert any(f.startswith("decode uno por vez ok ") for f in panel.filas)
-    assert ("vara resumen ok 3 combinaciones medidas, 0 fallaron, 1 salteadas "
+    # "ok " ocupa lo mismo que "MAL" (las filas del panel quedan alineadas)
+    assert ("vara resumen ok  3 combinaciones medidas, 0 fallaron, 1 salteadas "
             "(D >= L)") in panel.filas
 
 
