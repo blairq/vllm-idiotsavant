@@ -69,8 +69,11 @@ def _estado_del_panel_aparte(tmp_path, monkeypatch):
     ``datos/t/estado``: ahi lo mira testspane y avisaba por las filas de prueba (p. ej.
     ``receta MAL`` de test_receta_corta_la_corrida_si_algo_es_mal). Guarda:
     test_panel_q4.py::test_las_pruebas_no_publican_donde_mira_testspane."""
-    import panel_q4
-
+    try:
+        import panel_q4
+    except ImportError:  # el conftest copiado a otro arbol (test_candado_gpu.py)
+        yield
+        return
     monkeypatch.setattr(panel_q4, "ESTADOS", tmp_path / "estado_panel")
     yield
 
