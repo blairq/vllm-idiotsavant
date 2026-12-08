@@ -325,7 +325,10 @@ huella de `config.json` y de las cabeceras de los safetensors; con la misma huel
 reusa y se compara la primera y la última fila de cada trozo) y SK-90 lee ese archivo
 mapeado sin fijar (HMM de la placa, lectura al azar); un hilo mide lo residente cada 2 s
 y lo suelta pasado 1 GiB por rango. Fila `llave PLE disco` (dice que los tiempos de
-prefill de esa corrida NO valen y lo residente). La primera corrida con `--ple-disco`
+prefill de esa corrida NO valen y lo residente). `--soltar-carga`
+(`VLLM_Q4_SOLTAR_CARGA=1`): cada safetensors sale de la caché de página al cerrarse
+durante la carga; fila `llave soltar` (archivos y GiB por rango) y el pico en la fila
+`scope`. La primera corrida con `--ple-disco`
 escribe 2 × 5,36 GiB en el SSD (*estimado* 1–2 min más de carga). Pruebas: CPU
 `lanzar_q4.py pruebas --tanda ple_lugar --cpu --fondo` (lugar y llaves, archivo plano
 por trozos, cache y huella, KV mínima, filas del panel, carga del modelo chico con la

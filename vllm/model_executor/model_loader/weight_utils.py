@@ -966,6 +966,16 @@ def safetensors_weights_iterator(
                         continue
                     param = f.get_tensor(name)
                     yield name, param
+            if envs.VLLM_Q4_SOLTAR_CARGA:
+                # [Q4 soltar carga] la cache de pagina del archivo, ya leido
+                # (DECISIONES 59, vllm/idiotsavant/carga_q4.py).
+                from vllm.idiotsavant import carga_q4
+
+                carga_q4.soltar(st_file)
+    if envs.VLLM_Q4_SOLTAR_CARGA:
+        from vllm.idiotsavant import carga_q4
+
+        carga_q4.resumen()
 
 
 def multi_thread_safetensors_weights_iterator(

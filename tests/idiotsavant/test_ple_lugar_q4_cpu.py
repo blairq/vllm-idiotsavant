@@ -275,3 +275,49 @@ def test_hilo_suelta_pasado_el_tope(tmp_path):
         assert t.soltadas >= 1 and t.residente_max > 0
     finally:
         t.parar()
+
+
+def test_soltar_carga_da_los_mismos_pesos_y_cuenta_los_archivos(tmp_path,
+                                                               monkeypatch):
+    """VLLM_Q4_SOLTAR_CARGA: el iterador de safetensors entrega los mismos tensores
+    y suelta cada archivo al cerrarlo; apagada no llama a carga_q4."""
+    from safetensors.torch import save_file
+
+    from vllm.idiotsavant import carga_q4
+    from vllm.model_executor.model_loader.weight_utils import (
+        safetensors_weights_iterator,
+    )
+
+    archivos = []
+    for i in range(3):
+        f = tmp_path / f"m-{i}.safetensors"
+        save_file({f"w{i}": _filas(64, i), f"v{i}": torch.arange(10.0 * (i + 1))}, f)
+        archivos.append(str(f))
+
+    def leer():
+        return {n: t.clone() for n, t in safetensors_weights_iterator(archivos,
+                                                                      False)}
+
+    llamadas = []
+    monkeypatch.setattr(carga_q4, "soltar", lambda r: llamadas.append(r))
+    apagada = leer()
+    assert llamadas == []
+    monkeypatch.undo()
+    monkeypatch.setenv("VLLM_Q4_SOLTAR_CARGA", "1")
+    monkeypatch.setitem(carga_q4._total, "archivos", 0)
+    monkeypatch.setitem(carga_q4._total, "bytes", 0)
+    prendida = leer()
+    assert apagada.keys() == prendida.keys()
+    assert all(torch.equal(apagada[k], prendida[k]) for k in apagada)
+    assert carga_q4._total["archivos"] == 3
+    assert carga_q4._total["bytes"] == sum(os.path.getsize(a) for a in archivos)
+
+
+def test_fila_soltar_carga():
+    import llave_ple_lugar_q4 as F
+
+    linea = ("(Worker_TP{r} pid=1) INFO [carga_q4.py:1] [Q4 soltar carga] DONTNEED al "
+             "cerrar 48 safetensors (31.3 GiB) durante la carga")
+    ok, fila = F.revisar_soltar_texto("\n".join(linea.format(r=r) for r in range(2)))
+    assert ok and "[(48, 31.3), (48, 31.3)]" in fila
+    assert not F.revisar_soltar_texto(linea.format(r=0))[0]

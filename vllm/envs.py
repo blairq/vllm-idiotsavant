@@ -188,6 +188,7 @@ if TYPE_CHECKING:
     VLLM_Q4_PREFIJO: bool = False
     VLLM_Q4_PLE_VRAM: bool = False
     VLLM_Q4_PLE_DISCO: bool = False
+    VLLM_Q4_SOLTAR_CARGA: bool = False
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
     VLLM_Q4_MOE_GENERICO: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
@@ -1596,6 +1597,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # un archivo plano mapeado (HMM), sin RAM fijada; los tiempos de prefill no valen
     # (DECISIONES 59). Apagado: donde diga ple_en_ram.
     "VLLM_Q4_PLE_DISCO": lambda: os.getenv("VLLM_Q4_PLE_DISCO", "0") == "1",
+    # Qwen4 (qwen4_exp): la cache de pagina de cada safetensors se suelta al cerrarlo
+    # durante la carga (DECISIONES 59, vllm/idiotsavant/carga_q4.py), para bajar el
+    # pico de RAM. Apagado: el iterador no llama nada.
+    "VLLM_Q4_SOLTAR_CARGA": lambda: os.getenv("VLLM_Q4_SOLTAR_CARGA", "0") == "1",
     # Qwen4 (qwen4_exp), diagnostico: la seleccion de bloques del indexador QSA con
     # sort estable de torch (empates por indice menor, salida en orden creciente) en
     # lugar de persistent_topk, que junta con atomicAdd. Apagado: persistent_topk.

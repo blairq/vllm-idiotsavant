@@ -62,6 +62,28 @@ def revisar_disco_texto(texto: str) -> tuple[bool, str]:
     return ok, fila
 
 
+_SOLTAR = re.compile(r"Worker_TP(\d+)[^\n]*\[Q4 soltar carga\] DONTNEED al cerrar "
+                     r"(\d+) safetensors \(([\d.]+) GiB\)")
+
+
+def revisar_soltar_texto(texto: str) -> tuple[bool, str]:
+    """``--soltar-carga``: los dos rangos soltaron cada safetensors al cerrarlo."""
+    por_rango = {int(r): (int(n), float(g)) for r, n, g in _SOLTAR.findall(texto)}
+    ok = set(por_rango) == set(range(TP)) and all(n > 0 for n, _ in
+                                                  por_rango.values())
+    fila = (f"llave soltar  {'ok ' if ok else 'MAL'} VLLM_Q4_SOLTAR_CARGA=1: por rango "
+            f"{[por_rango.get(r) for r in range(TP)]} (archivos, GiB) soltados al "
+            "cerrarlos durante la carga; el pico va en la fila scope")
+    return ok, fila
+
+
+def revisar_soltar_carga(log: pathlib.Path, panel) -> None:
+    ok, fila = revisar_soltar_texto(registro_servidor.leer(log))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_SOLTAR_CARGA=1 no llego a la carga: ver {log}")
+
+
 def revisar_ple_vram(log: pathlib.Path, panel) -> None:
     """Con la firma de las revisiones de pruebas_q4.py: anota la fila y corta si MAL."""
     ok, fila = revisar_vram_texto(registro_servidor.leer(log))
