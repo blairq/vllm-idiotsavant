@@ -49,10 +49,14 @@ esac
 # El .venv es el del arbol principal (los worktrees no tienen) y el vllm, el de este
 # arbol: PYTHONPATH le gana al editable del .venv. La linea de abajo la lee
 # llaves_q4.revisar_vllm_servidor (MAL y corta si es de otro arbol).
-P=$(cd "$(git -C "$R" rev-parse --git-common-dir)/.." && pwd)
-export PATH=$P/.venv/bin:/usr/local/cuda-12.8/bin:$PATH
+# SIN_VENV=1 (el engine en contenedor, servir_candidata_q4.py): python, vllm y nvcc
+# son los de la imagen; el vllm sigue siendo el de este arbol, por PYTHONPATH.
+if [ "${SIN_VENV:-0}" != 1 ]; then
+  P=$(cd "$(git -C "$R" rev-parse --git-common-dir)/.." && pwd)
+  export PATH=$P/.venv/bin:/usr/local/cuda-12.8/bin:$PATH
+fi
 export PYTHONPATH="$R${PYTHONPATH:+:$PYTHONPATH}"
-echo "servir_q4: vllm de $(python -c 'import os, vllm; print(os.path.dirname(os.path.realpath(vllm.__file__)))') (lanzado desde $R)"
+echo "servir_q4: vllm de $(python3 -c 'import os, vllm; print(os.path.dirname(os.path.realpath(vllm.__file__)))') (lanzado desde $R)"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # Cachés fijas en el disco (si algún día va en contenedor, se montan estas mismas):
 # torch.compile y grafos de vLLM, kernels Triton, JIT de FlashInfer.

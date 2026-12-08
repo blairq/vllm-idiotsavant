@@ -161,6 +161,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                                    "entre dos arranques con los tokens forzados"),
     "tokenizer": Herramienta("tokenizer_q4.py", False,
                              "tiempo de plantilla de chat y tokenizer en CPU"),
+    "servir_candidata": Herramienta("servir_candidata_q4.py", False,
+                                    "variables y comando de la candidata que sirve el "
+                                    "engine del orquestador (solo --imprimir)"),
 }
 
 
