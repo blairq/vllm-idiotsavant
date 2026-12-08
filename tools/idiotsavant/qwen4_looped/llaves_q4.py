@@ -43,7 +43,7 @@ CANDIDATA = {
     "llaves": ("a8", "kv_int8", "hc_int8", "hc_a8", "gemm_juntas", "ar_moe_i8",
                "ple_conv_sk", "qsa_prefill_sk", "ple_sk", "ple_int4", "lm_head_int8",
                "gdn_sin_ceros", "gdn_sk71", "ar_att", "qsa_sig", "suma_slots",
-               "router_m"),
+               "router_m", "meta_sin_espera", "ar_ll", "lm_head_sk56b"),
     "modelo": "q4-w4r368-ple4",
     "huella": "789d3ac0b932",
     "lm_head": "int8rg",
@@ -287,6 +287,14 @@ def agregar(ap: argparse.ArgumentParser, con_borrador: bool = False) -> None:
                     "se arma su copia con el tap; suma +borr_NOMBRE a la configuracion")
 
 
+def candidata_para(modo: str) -> tuple[str, ...]:
+    """Las llaves de la candidata que van con ``modo``: las de un solo modo (p. ej.
+    --meta-sin-espera, solo con DFlash2) quedan fuera de los otros."""
+    llaves = {ll.sufijo: ll for ll in LLAVES}
+    return tuple(s for s in CANDIDATA["llaves"]
+                 if not llaves[s].modos or modo in llaves[s].modos)
+
+
 def aplicar_candidata(a: argparse.Namespace,
                       datos: pathlib.Path | None = None) -> None:
     """Con ``--candidata``: prende las llaves de CANDIDATA y, sin ``--modelo``, pone su
@@ -297,7 +305,7 @@ def aplicar_candidata(a: argparse.Namespace,
     if getattr(a, "moe_generico", False):
         raise SystemExit("--candidata no va con --moe-generico: el MoE de vLLM no es "
                          "determinista (DECISIONES fila 41)")
-    for sufijo in CANDIDATA["llaves"]:
+    for sufijo in candidata_para(a.modo):
         ll = next(x for x in LLAVES if x.sufijo == sufijo)
         setattr(a, destino(ll), True)
     import candado_gpu

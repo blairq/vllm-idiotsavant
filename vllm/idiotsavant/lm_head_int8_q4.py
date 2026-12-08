@@ -333,6 +333,8 @@ def al_cargar(cabeza: torch.nn.Module, modelo, carpeta=None) -> str:
     if dev.type == "cuda":
         _kernel("sk56_cabeza_i8_m1")
         _kernel("sk56_cabeza_i8_m2")
+        if _sk56b():
+            _kernel("sk56b_cabeza_i8")
         torch.cuda.empty_cache()
     usa = q.numel() + s.numel() * 4
     return (f"{PREFIJO} {VARIANTE} de {carpeta} (fuente {meta['fuente'][:12]}, hessiana "

@@ -1261,7 +1261,7 @@ def test_el_comando_con_la_candidata_se_acepta(linea, tmp_path):
     a = ap.parse_args(linea.split())
     pq.revisar_args(ap, a, datos)
     assert {ll.sufijo for ll in llaves_q4.prendidas(a)} >= set(
-        llaves_q4.CANDIDATA["llaves"])
+        llaves_q4.candidata_para(a.modo))
 
 
 def test_verif_exacta_con_la_candidata_se_acepta(tmp_path):
