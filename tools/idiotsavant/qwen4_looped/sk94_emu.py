@@ -150,5 +150,163 @@ def sumas(q, wq, ws, orden, eids, npp, topk: int, cache=None):
     return acc, l1, escrita
 
 
+# ------------------------------------------------- hilo por hilo, mma por fragmentos
+#
+# Lo de arriba desempaca los pesos y multiplica matrices. Lo de abajo hace lo que hace
+# cada hilo del warp: lee las mismas palabras de 32 bits de las mismas direcciones, las
+# pone en los registros de la mma y escribe sus registros de salida donde los escribe el
+# kernel. La mma se hace con la disposicion de fragmentos de mma.sync.m16n8k32 (PTX ISA,
+# enteros de 8 bits), con lane = 4 g + t y el byte j de cada registro:
+#   A [16, 32]: registro r -> fila g + 8 (r & 1), columna 4 t + j + 16 (r >> 1)
+#   B [32, 8]:  registro r -> fila 4 t + j + 16 r, columna g
+#   C [16, 8]:  registro r -> fila g + 8 (r >> 1), columna 2 t + (r & 1)
+# Es la misma funcion para las dos formas de usarla: filas de la entrada en A y pesos
+# en B (gate_up y down, que en la placa dieron los bits de ``expertos``) y pesos en A y
+# filas en B (las entradas ``a``).
+
+_LANE = np.arange(32)
+_G, _T = _LANE // 4, _LANE % 4
+_R4, _J = np.arange(4)[None, :, None], np.arange(4)[None, None, :]
+_A_FIL = np.broadcast_to(_G[:, None, None] + 8 * (_R4 & 1), (32, 4, 4))
+_A_COL = _T[:, None, None] * 4 + _J + 16 * (_R4 >> 1)
+_R2 = np.arange(2)[None, :, None]
+_B_FIL = _T[:, None, None] * 4 + _J + 16 * _R2
+_B_COL = np.broadcast_to(_G[:, None, None], (32, 2, 4))
+_C_FIL = _G[:, None] + 8 * (np.arange(4)[None, :] >> 1)
+_C_COL = _T[:, None] * 2 + (np.arange(4)[None, :] & 1)
+assert len(set(zip(_A_FIL.ravel(), _A_COL.ravel()))) == 16 * 32
+assert len(set(zip(_B_FIL.ravel(), _B_COL.ravel()))) == 32 * 8
+assert len(set(zip(_C_FIL.ravel(), _C_COL.ravel()))) == 16 * 8
+
+
+def _bytes(reg) -> np.ndarray:
+    """uint32 [...] -> los 4 bytes con signo [..., 4] (el byte 0 es el bajo)."""
+    r = np.asarray(reg, np.uint32)
+    return np.stack([(r >> (8 * j)) & 255 for j in range(4)], -1).astype(np.int8)
+
+
+def mma_m16n8k32(a, b) -> np.ndarray:
+    """a uint32 [..., 32, 4] y b uint32 [..., 32, 2], los registros de cada lane ->
+    los 4 registros de C de cada lane, int64 [..., 32, 4] (acumulador en cero)."""
+    a8, b8 = _bytes(a), _bytes(b)
+    ma = np.zeros((*a8.shape[:-3], 16, 32), np.int64)
+    mb = np.zeros((*b8.shape[:-3], 32, 8), np.int64)
+    ma[..., _A_FIL, _A_COL] = a8
+    mb[..., _B_FIL, _B_COL] = b8
+    return (ma @ mb)[..., _C_FIL, _C_COL]
+
+
+def _con_signo(v) -> np.ndarray:
+    v = np.asarray(v, np.uint32).astype(np.uint64)
+    return (((v + 0x78787878) & 0xFFFFFFFF) ^ 0x80808080).astype(np.uint32)
+
+
+def _bajos(w) -> np.ndarray:
+    return _con_signo(np.asarray(w, np.uint32) & 0x0F0F0F0F)
+
+
+def _altos(w) -> np.ndarray:
+    return _con_signo((np.asarray(w, np.uint32) >> 4) & 0x0F0F0F0F)
+
+
+def fragmentos(q, esc, wq, ws, orden, eids, npp, topk: int, pesos=None,
+               pesos_en_a=True):
+    """SK-94 hilo por hilo. ``pesos_en_a`` False: gate_up / down (``cuerpo`` del .cu);
+    True: las entradas ``a`` (``cuerpo_a``). Mismos argumentos que ``expertos``.
+    Devuelve (bits bf16 [M * topk, n], veces que se escribio cada salida [M * topk, n],
+    mma hechas)."""
+    q = np.ascontiguousarray(np.asarray(q, np.int8))
+    m, k = q.shape
+    qw = q.view("<u4")  # [m, k/4]: la palabra i son los k 4i..4i+3
+    ws = np.asarray(ws)
+    n, grupos, kbs = ws.shape[2], k // GRUPO, k // 32
+    ncc = n // 32
+    orden = np.asarray(orden, np.int64).reshape(-1)
+    eids = np.asarray(eids, np.int64).reshape(-1)
+    validas = m * topk
+    acc = np.zeros((validas, n), np.int64)
+    veces = np.zeros((validas, n), np.int64)
+    nb = min(max(int(npp) >> 4, 0), BLOQUES_MAX)
+    cc = np.arange(ncc)[:, None]
+    kb8 = np.arange(kbs)[:, None] * 8
+    hechas = 0
+
+    def filas_q(ps):
+        """Las dos palabras de q [kb, 32] de cada lane, de la fila de la posicion
+        ``ps`` [32] (enmascarada a cero si es relleno; el kernel lee la fila 0)."""
+        v = (ps >= 0) & (ps < validas)
+        f = np.where(v, ps // topk, 0)
+        mk = np.where(v, 0xFFFFFFFF, 0).astype(np.uint32)
+        return (qw[f[None, :], kb8 + _T[None, :]] & mk,
+                qw[f[None, :], kb8 + 4 + _T[None, :]] & mk, v)
+
+    for b in range(nb):
+        e = int(eids[b])
+        if not 0 <= e < EXPERTOS:
+            continue
+        w = np.ascontiguousarray(np.asarray(wq[e], np.int32)).view(np.uint32)
+        w = w.reshape(kbs, ncc, 32, 4).transpose(1, 0, 2, 3)  # [cc, kb, lane, palabra]
+        s = np.ascontiguousarray(ws[e]).view(np.uint16).astype(np.int64)
+        s = s.reshape(grupos, ncc, 32).transpose(1, 0, 2)  # [cc, grupo, short]
+        ob = orden[b * BLOQUE:(b + 1) * BLOQUE]
+
+        def sumar(c, sc):
+            """c [cc, kb, 32] de la mma -> la suma del grupo (cabe en int32) por su
+            escala [cc, gr, 32], sumada en los grupos."""
+            cg = c.reshape(ncc, grupos, 4, 32).sum(2)
+            assert np.abs(cg).max(initial=0) <= COTA_GRUPO
+            return (cg * sc).sum(1)
+
+        if not pesos_en_a:
+            p0, p1 = ob[_G], ob[_G + 8]
+            a0, a2, v0 = filas_q(p0)
+            a1, a3, v1 = filas_q(p1)
+            a = np.broadcast_to(np.stack([a0, a1, a2, a3], -1), (ncc, kbs, 32, 4))
+            for bb in range(4):
+                c = mma_m16n8k32(a, np.stack([_bajos(w[..., bb]), _altos(w[..., bb])],
+                                             -1))
+                hechas += ncc * kbs
+                # escalas: uint4 en los shorts 8t; palabra bb = shorts 2bb y 2bb + 1
+                s0 = s[:, :, 8 * _T + 2 * bb]
+                s1 = s[:, :, 8 * _T + 2 * bb + 1]
+                for h, (ps, v) in enumerate(((p0, v0), (p1, v1))):
+                    for kk, sc in enumerate((s0, s1)):
+                        parcial = sumar(c[..., 2 * h + kk], sc)  # [cc, 32]
+                        col = cc * 32 + 2 * _T[None, :] + 8 * bb + kk
+                        fil = np.broadcast_to(ps[None, :], col.shape)
+                        acc[fil[:, v], col[:, v]] += parcial[:, v]
+                        veces[fil[:, v], col[:, v]] += 1
+            continue
+
+        for mitad in range(2):
+            om = ob[mitad * 8:mitad * 8 + 8]
+            b0, b1, vg = filas_q(om[_G])
+            if not vg.any():
+                continue
+            bq = np.broadcast_to(np.stack([b0, b1], -1), (ncc, kbs, 32, 2))
+            for mo in range(2):
+                wa, wb = w[..., 2 * mo], w[..., 2 * mo + 1]
+                c = mma_m16n8k32(
+                    np.stack([_bajos(wa), _bajos(wb), _altos(wa), _altos(wb)], -1), bq)
+                hechas += ncc * kbs
+                # escalas: uint4 en los shorts 8 (g >> 1); palabra bb, mitad g & 1
+                for i, bb in enumerate((2 * mo, 2 * mo + 1)):
+                    sc = s[:, :, 8 * (_G >> 1) + 2 * bb + (_G & 1)]
+                    for kk in range(2):
+                        ps = om[2 * _T + kk]
+                        v = (ps >= 0) & (ps < validas)
+                        parcial = sumar(c[..., 2 * i + kk], sc)
+                        col = cc * 32 + 8 * bb + _G[None, :]
+                        fil = np.broadcast_to(ps[None, :], col.shape)
+                        acc[fil[:, v], col[:, v]] += parcial[:, v]
+                        veces[fil[:, v], col[:, v]] += 1
+
+    y = np.full(acc.shape, 0xFFFF, np.uint16)
+    ps = np.flatnonzero(veces.any(1))
+    y[ps] = salida(acc[ps], np.asarray(esc, F32).reshape(-1)[ps // topk],
+                   None if pesos is None else np.asarray(pesos, F32).reshape(-1)[ps])
+    return y, veces, hechas
+
+
 __all__ = ["desempacar", "escalas", "acumular", "envuelto32", "salida", "cota_int32",
-           "expertos", "bf16_a_f32", "bits_bf16"]
+           "expertos", "fragmentos", "mma_m16n8k32", "bf16_a_f32", "bits_bf16"]

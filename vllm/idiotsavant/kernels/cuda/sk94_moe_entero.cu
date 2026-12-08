@@ -70,9 +70,10 @@
 // shared). El SASS junta de a dos los fp32 -> bf16 (F2FP.BF16.PACK_AB) y los productos bf16 (HFMA2).
 //
 //
-// gate_up con K partida entre los 8 warps (sk94_moe_entero_gu8; no la usa el modelo: solo la
-// prueba de placa, con fino=True; 08-12 en la placa: los bits de gate_up con 1, 2, 3, 8 y 16 filas,
-// 118 registros, 32 KB de compartida): una tarea por BLOQUE de CUDA. Cada warp
+// gate_up con K partida entre los 8 warps (sk94_moe_entero_gu8; el modelo la usa con 1 y 2 filas,
+// moe_entero_q4.FILAS_GU8; 08-12 en la placa: los bits de gate_up con 1, 2, 3, 8 y 16 filas y
+// 8,77 us contra 11,38 con 1 fila, 14,12 contra 16,23 con 2, igual o peor con 4 o mas;
+// 128 registros, 32 KB de compartida): una tarea por BLOQUE de CUDA. Cada warp
 // hace 2 de los 16 grupos y deja sus 16 enteros int32 por hilo y por grupo en memoria compartida
 // (red[16][32][16], 32 KB; cada hilo lee solo la columna de su lane); una barrera; despues el warp
 // w suma los 16 grupos por su escala en int64 para la fila h = w / 4 y la palabra bb = w % 4 de su
@@ -80,6 +81,12 @@
 // vuelve a usar). La suma es la misma suma entera en otro orden: los MISMOS bits que gate_up. Con
 // pocas tareas (1 fila: 144) trabajan los 8 warps de cada bloque en vez de 1.
 // Punto flotante por hilo: 2 s64 -> fp32, 2 productos, 2 fp32 -> bf16 (medido: SASS conversion=3).
+//
+// Probado y retirado (08-12, commit 40d6cf26cc; docs/idiotsavant/qwen4_looped/ptx/
+// sk94_moe_entero.md): los pesos como operando A de la mma (16 columnas por 8 posiciones, la mitad
+// de las mma hasta 8 filas, 80 registros, 3 bloques por SM). Mismos bits en la placa y ninguna
+// ganancia: con 4 filas o mas el tiempo lo pone la lectura de los pesos (unos 0,8 MB por bloque
+// del MoE), no las mma. La emulacion por fragmentos quedo en sk94_emu.py.
 //
 // PTX-FP sk94_moe_entero_gu: aritmetica=16 conversion=32 movimiento=2
 // PTX-FP sk94_moe_entero_down: aritmetica=32 conversion=34 movimiento=4

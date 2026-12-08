@@ -24,9 +24,10 @@ de ``npp`` en ``orden`` y ``eids``), que tiene que quedar intacta:
 * ``moe_nucleo`` con el camino activado: va por SK-94 hasta 16 filas y por Marlin con
   17; lo que cambia la salida del MoE contra hoy se imprime (``SK94 nucleo``).
 * Recursos de ptxas y tiempos (``SK94 tiempo T=t``: us de las dos etapas por SK-94 y
-  por Marlin, pesos de 4 capas distintas en fila, en grafo).
+  por Marlin, pesos de 4 capas distintas en fila, en grafo; ``... como el modelo``:
+  con 2, 4 y 8 filas que comparten 13, 22 y 36 expertos, ``datos/t/ruteo.tsv``).
 * gate_up con K partida entre los 8 warps (``sk94_moe_entero_gu8``, ``fino=True``; el
-  modelo no la usa): los mismos bits que gate_up con 1, 2, 3, 8 y 16 filas, 4 grillas
+  modelo la usa con 1 y 2 filas): los mismos bits que gate_up con 1, 2, 3, 8 y 16 filas, 4 grillas
   y 5 repeticiones (``SK94 gu8 T=t``), y su tiempo al lado (``SK94 tiempo gate_up``).
 
     lanzar_q4.py pruebas test_sk94.py --fondo
@@ -420,17 +421,64 @@ def test_recursos():
         print(f"\nSK94 recursos {e}: {moe_entero_q4._kernel(e).recursos()}")
 
 
+# expertos distintos (sin el compartido) con R filas seguidas en el modelo real: media
+# de las 40 capas de datos/t/ruteo.tsv (B7 de PRUEBAS_GPU.md), redondeada
+DISTINTOS_MODELO = {2: 13, 4: 22, 8: 36}
+
+
+def _ruteo_fijo(moe, x, distintos, semilla):
+    """Como ``_ruteo`` pero con los expertos elegidos a mano: las filas se reparten
+    ``distintos`` expertos (8 por fila, todos usados), como comparten expertos las
+    filas seguidas del modelo. Indices por la emulacion de SK-43bf."""
+    import sk43bf_emu
+
+    from vllm.idiotsavant import a8_q4
+
+    t = x.shape[0]
+    assert 8 <= distintos <= 8 * t
+    rg = np.random.default_rng(semilla)
+    pozo = rg.permutation(256)[:distintos]
+    ids = np.empty((t, 9), np.int64)
+    for i in range(t):
+        if 8 * i < distintos:
+            ids[i, :8] = pozo[(8 * i + np.arange(8)) % distintos]
+        else:
+            ids[i, :8] = rg.permutation(pozo)[:8]
+    ids[:, 8] = 256
+    assert len(set(ids[:, :8].ravel().tolist())) == distintos
+    o, ei, n = sk43bf_emu.indices(ids, 4)
+    assert n == 16 * (distintos + 1), (n, distintos)
+    _, q1, e1 = a8_q4.q8r_cuda(x, moe.sg, moe.g1)
+    g = torch.Generator(device=DEV).manual_seed(semilla)
+    orden = torch.randint(0, t * 9, (4192,), generator=g, device=DEV,
+                          dtype=torch.int32)
+    eids = torch.randint(0, 257, (272,), generator=g, device=DEV, dtype=torch.int32)
+    orden[:n] = torch.from_numpy(np.asarray(o, np.int32)).to(DEV)
+    eids[:n // 16] = torch.from_numpy(np.asarray(ei, np.int32)).to(DEV)
+    pesos = torch.rand((t, 9), generator=g, device=DEV) * 0.2 + 0.01
+    torch.cuda.synchronize()
+    return dict(t=t, q1=q1, e1=e1, ids=torch.from_numpy(ids).to(DEV), pesos=pesos,
+                orden=orden, eids=eids,
+                npp=torch.tensor([n], dtype=torch.int32, device=DEV))
+
+
 def test_tiempos(moe):
-    """us de las dos etapas de expertos (sin router ni SK-23bf), SK-94 contra Marlin,
-    con 4 capas de pesos distintos en fila (no quedan en la L2) en un grafo CUDA."""
+    """us de las dos etapas de expertos (sin router ni SK-23bf), SK-94 como lo
+    despacha el modelo (gate_up con K partida hasta 2 filas) contra Marlin, con 4
+    capas de pesos distintos en fila (no quedan en la L2) en un grafo CUDA. Filas al
+    azar (casi no comparten expertos) y filas que comparten expertos como en el
+    modelo (``SK94 tiempo T=t como el modelo``)."""
     import test_a8_q4 as ta
 
     from vllm.idiotsavant import moe_entero_q4
 
     capas = [moe, *(ta._Moe(50 + i) for i in range(3))]
     print()
-    for filas in (1, 2, 4, 8, 16):
-        r = _ruteo(moe, _x(filas, 300 + filas))
+    casos = [(t, "", None) for t in (1, 2, 4, 8, 16)]
+    casos += [(t, " como el modelo", d) for t, d in DISTINTOS_MODELO.items()]
+    for filas, nombre, d in casos:
+        x = _x(filas, 300 + filas)
+        r = _ruteo(moe, x) if d is None else _ruteo_fijo(moe, x, d, 300 + filas)
         _, q2, e2, _ = _sk94(moe, r)
         y1 = torch.empty((filas * 9, 512), dtype=torch.bfloat16, device=DEV)
         y3 = torch.empty((filas * 9, 2048), dtype=torch.bfloat16, device=DEV)
@@ -439,7 +487,8 @@ def test_tiempos(moe):
             a = c.a8
             moe_entero_q4.expertos_cuda("gu", r["q1"], r["e1"], a["w1"],
                                         a["w1_scale"], r["orden"], r["eids"],
-                                        r["npp"], y1)
+                                        r["npp"], y1,
+                                        fino=filas <= moe_entero_q4.FILAS_GU8)
             moe_entero_q4.expertos_cuda("down", q2, e2, a["w2"], a["w2_scale"],
                                         r["orden"], r["eids"], r["npp"], y3,
                                         r["pesos"])
@@ -451,6 +500,7 @@ def test_tiempos(moe):
         us94 = ta._us([lambda c=c: nuestro(c) for c in capas])
         usm = ta._us([lambda c=c: hoy(c) for c in capas])
         n = int(r["npp"].item()) // 16
-        print(f"SK94 tiempo T={filas}: {n} bloques del MoE | sk94 us {us94:.2f} | "
+        print(f"SK94 tiempo T={filas}{nombre}: {n} bloques del MoE | sk94 us "
+              f"{us94:.2f} | "
               f"marlin us {usm:.2f}")
         assert us94 > 0 and usm > 0
