@@ -21,6 +21,8 @@ _PRIMERA = re.compile(
 )
 _SK56B = re.compile(r"\[Q4 LM HEAD SK56B\] dispositivo (\d+): ")
 _DIAG = re.compile(r"\[Q4 DIAG ESPERA\] dispositivo (\d+): (\d+) ciclos")
+_HUELLAS = re.compile(
+    r"\[Q4 DIAG HUELLAS\] dispositivo cuda:(\d+): huellas por paso en (\S+)")
 
 
 def revisar_ar_ll_texto(texto: str) -> tuple[bool, str]:
@@ -63,3 +65,14 @@ def revisar_sk56b(log: pathlib.Path, panel) -> None:
 
 def revisar_diag_espera(log: pathlib.Path, panel) -> None:
     _revisar(revisar_diag_espera_texto, log, panel, "VLLM_Q4_DIAG_ESPERA_CICLOS")
+
+
+def revisar_diag_huellas_texto(texto: str) -> tuple[bool, str]:
+    vistos = {int(d): c for d, c in _HUELLAS.findall(texto)}
+    ok = sorted(vistos) == list(range(TP)) and len(set(vistos.values())) == 1
+    return ok, (f"llave diag huellas {'ok ' if ok else 'MAL'} VLLM_Q4_DIAG_HUELLAS: "
+                f"{vistos or 'sin linea'}")
+
+
+def revisar_diag_huellas(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_diag_huellas_texto, log, panel, "VLLM_Q4_DIAG_HUELLAS")

@@ -214,6 +214,14 @@ LLAVES = (
           "llave_rapidas_q4.revisar_diag_espera", ("log", "panel"),
           pide=("lm_head_int8",),
           entorno=(("VLLM_Q4_DIAG_ESPERA_CICLOS", "255000"),), modos=("dflash",)),
+    Llave("--diag-huellas", "VLLM_Q4_DIAG_HUELLAS", "diag_huellas",
+          "servir con VLLM_Q4_DIAG_HUELLAS=DIR (diagnostico: una huella entera por "
+          "paso de puntos del tronco y del borrador, sin cambiar ningun valor; dos "
+          "arranques se comparan con lanzar_q4.py herramienta comparar_huellas; DIR = "
+          "datos/t/adj/SELLO_huellas)",
+          "llave_rapidas_q4.revisar_diag_huellas", ("log", "panel"),
+          entorno=(("VLLM_Q4_DIAG_HUELLAS", "{adjuntos}/{sello}_huellas"),),
+          modos=("dflash",)),
     # Diagnostico del determinismo (fila 17 del TODO); no son de la candidata.
     Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",
           "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (diagnostico: la seleccion del "

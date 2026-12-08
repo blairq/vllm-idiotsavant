@@ -1,0 +1,248 @@
+"""VLLM_Q4_DIAG_HUELLAS=DIR: una huella entera por paso de puntos del tronco y del
+borrador, para decir en que paso y punto se separan dos arranques (diagnostico del
+borrador que no propone lo mismo entre arranques; fila de DECISIONES propuesta en la
+rama claude/carrera-diag).
+
+Huella de un tensor: sus bytes vistos como palabras enteras (int8/16/32/64 segun el
+ancho del elemento), llevadas a int64, y dos sumas en int64:
+
+* ``s1`` = suma de las palabras (con signo);
+* ``s2`` = suma, mod P, de ``(palabra mod P) * indice mod P``, P = 2**31 - 1, que
+  cambia si dos palabras distintas se cambian de lugar.
+
+Solo operaciones enteras de torch: la suma entera da lo mismo en cualquier orden (no
+hay redondeo; s1 puede dar la vuelta en 2**64, igual en los dos arranques) y s2 no da
+la vuelta (el producto de dos numeros < P es < 2**62 y, tras el ultimo mod P, cada
+termino es < 2**31; con a lo sumo ``_TOPE`` = 2**31 terminos la suma es < 2**62). No
+hay kernel propio ni PTX.
+
+Cada punto tiene en la placa un anillo [PASOS, 4] int64 (s1, s2, palabras, reloj) y
+un contador int64; ``anotar`` escribe la fila ``contador % PASOS`` con
+``index_copy_`` y suma 1 al contador, en el stream actual y sin pasar por el host,
+asi que queda grabado tal cual en un grafo de CUDA. ``reloj`` es un contador en la
+placa que ``paso`` (al final de ``propose`` del borrador, fuera de todo grafo) sube en
+1: todo lo anotado en un paso del motor lleva el mismo reloj, se grabe o no en un
+grafo. Los anillos se crean fuera de una captura (el primer paso es sin grafo); si
+una captura pide un punto sin anillo, error.
+
+El volcado: cada ``CADA`` pasos ``paso`` copia contadores y anillos a memoria fijada
+en un stream aparte que espera al actual (el host no espera); en una llamada
+siguiente, si esa copia termino (``query``, sin esperar), escribe ``DIR/rango<R>.pt``
+con las filas validas de cada punto. Lo anotado despues de la ultima copia no llega
+al archivo.
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+
+import torch
+
+from vllm.logger import init_logger
+
+log = init_logger(__name__)
+
+P = 2**31 - 1
+PASOS = 16384
+CADA = 128
+# s2: cada termino es < P (por el ultimo mod P), asi que la suma de n terminos es
+# < n * 2**31; con n <= 2**31 queda < 2**62. Un tensor de mas palabras: error.
+_TOPE = 2**31
+_PALABRA = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+# En el orden de un paso del motor: el tronco verifica (lm_head), muestrea, pasa
+# estado al borrador, el borrador corre (lm_head) y propone.
+PUNTOS = (
+    ("tronco.lm_xq", "tronco.lm_sx", "tronco.lm_logits",
+     "tronco.muestreado", "tronco.rechazados", "tronco.hidden")
+    + tuple(f"tronco.tap{i}" for i in range(8))
+    + ("borrador.estado", "borrador.lm_xq", "borrador.lm_sx", "borrador.lm_logits",
+       "borrador.propuestos")
+)
+
+_anillos: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+_relojes: dict[int, torch.Tensor] = {}
+_estado: dict = {"pasos": 0, "copia": None, "visto": False, "stream": None}
+# Quien llama al lm_head: lo pone ``como_borrador`` (vale tambien en la captura).
+_quien = ["tronco"]
+
+
+def carpeta() -> str:
+    import vllm.envs as envs
+
+    return envs.VLLM_Q4_DIAG_HUELLAS
+
+
+def palabras(t: torch.Tensor) -> torch.Tensor:
+    """Los bytes de ``t`` como palabras enteras (con signo, del ancho del elemento),
+    en orden de memoria; es una vista si ``t`` es contigua."""
+    t = t.detach().contiguous().reshape(-1)
+    if t.dtype == torch.bool:
+        t = t.view(torch.uint8)
+    return t.view(_PALABRA[t.element_size()])
+
+
+# Palabras por tramo: la cuenta en int64 de un prefill largo (taps de 34k filas) no
+# pide de una vez memoria de mas en la placa (~3 x 8 B por palabra del tramo).
+TRAMO = 2**21
+
+
+def huella(t: torch.Tensor) -> torch.Tensor:
+    """[s1, s2, palabras] int64 en el dispositivo de ``t``. Por tramos de ``TRAMO``
+    palabras: la suma entera no depende de como se parta."""
+    w = palabras(t)
+    n = w.numel()
+    if n > _TOPE:
+        raise ValueError(f"huella de {n} palabras: el tope es {_TOPE}")
+    s1 = torch.zeros((), dtype=torch.int64, device=w.device)
+    s2 = torch.zeros((), dtype=torch.int64, device=w.device)
+    for a in range(0, n, TRAMO):
+        x = w[a:a + TRAMO].to(torch.int64)
+        i = torch.arange(a, a + x.numel(), device=w.device, dtype=torch.int64)
+        s1 = s1 + x.sum()
+        s2 = (s2 + (torch.remainder(x, P) * i % P).sum()) % P
+    return torch.stack([s1, s2, torch.full_like(s1, n)])
+
+
+def _preparar(d: torch.device) -> None:
+    if d.index not in _relojes:
+        _relojes[d.index] = torch.zeros(1, dtype=torch.int64, device=d)
+    for p in PUNTOS:
+        if (d.index, p) not in _anillos:
+            _anillos[(d.index, p)] = (
+                torch.zeros((PASOS, 4), dtype=torch.int64, device=d),
+                torch.zeros(1, dtype=torch.int64, device=d),
+            )
+
+
+def anotar(punto: str, t: torch.Tensor) -> None:
+    """Escribe la huella de ``t`` en el anillo de ``punto`` (sin pasar por el host)."""
+    if not carpeta():
+        return
+    if punto not in PUNTOS:
+        raise KeyError(f"punto de huella desconocido: {punto}")
+    if (t.device.index, punto) not in _anillos:
+        if t.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(f"huellas: {punto} sin anillo dentro de una captura")
+        _preparar(t.device)
+    anillo, contador = _anillos[(t.device.index, punto)]
+    fila = torch.cat([huella(t), _relojes[t.device.index]])
+    anillo.index_copy_(0, torch.remainder(contador, PASOS), fila.view(1, 4))
+    contador.add_(1)
+    if t.is_cuda:
+        anunciar()
+
+
+class como_borrador:
+    """Dentro: los puntos ``lm_*`` del lm_head son del borrador."""
+
+    def __enter__(self):
+        _quien.append("borrador")
+
+    def __exit__(self, *exc):
+        _quien.pop()
+
+
+def quien() -> str:
+    return _quien[-1]
+
+
+def _escribir(copia: dict, ruta: pathlib.Path) -> None:
+    salida = {}
+    for p, (anillo, contador) in copia.items():
+        n = int(contador[0])
+        if n == 0:
+            continue
+        desde = max(0, n - PASOS)
+        orden = torch.arange(desde, n) % PASOS
+        salida[p] = {"total": n, "desde": desde, "filas": anillo[orden].clone()}
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ruta.with_suffix(".tmp")
+    torch.save({"puntos": salida, "pasos": PASOS}, tmp)
+    os.replace(tmp, ruta)
+
+
+def paso(rango: int) -> None:
+    """Al final de cada paso, fuera del grafo: sube el reloj; copia y escribe cada
+    ``CADA`` pasos."""
+    if not carpeta():
+        return
+    d = torch.cuda.current_device()
+    if d not in _relojes:
+        _preparar(torch.device("cuda", d))
+    _relojes[d].add_(1)
+    _estado["pasos"] += 1
+    pendiente = _estado["copia"]
+    if pendiente is not None and pendiente[0].query():
+        _escribir(pendiente[1], pathlib.Path(carpeta()) / f"rango{rango}.pt")
+        _estado["copia"] = pendiente = None
+    if pendiente is not None or _estado["pasos"] % CADA:
+        return
+    if _estado["stream"] is None:
+        _estado["stream"] = torch.cuda.Stream()
+    stream = _estado["stream"]
+    stream.wait_stream(torch.cuda.current_stream())
+    copia = {}
+    with torch.cuda.stream(stream):
+        for (dev, p), (anillo, contador) in _anillos.items():
+            if dev != d:
+                continue
+            c = torch.empty(contador.shape, dtype=torch.int64).pin_memory()
+            a = torch.empty(anillo.shape, dtype=torch.int64).pin_memory()
+            c.copy_(contador, non_blocking=True)
+            a.copy_(anillo, non_blocking=True)
+            copia[p] = (a, c)
+    evento = torch.cuda.Event()
+    evento.record(stream)
+    _estado["copia"] = (evento, copia)
+
+
+def leer(ruta: pathlib.Path) -> dict:
+    """{punto: {"total", "desde", "filas" [n, 4]}} de un ``rango<R>.pt``."""
+    return torch.load(ruta, weights_only=True)["puntos"]
+
+
+def comparar(a: dict, b: dict) -> tuple[tuple[int, str] | None, str]:
+    """((reloj, punto), texto) de la primera diferencia entre dos volcados del mismo
+    rango: el menor reloj (paso del motor) con una fila distinta y, en ese paso, el
+    primer punto en el orden de ``PUNTOS``. (None, texto) si en lo comun son
+    iguales. Las filas se aparean por su numero de anotacion en cada punto."""
+    primero: tuple[int, int, str] | None = None
+    iguales = {}
+    for k, p in enumerate(PUNTOS):
+        if p not in a and p not in b:
+            continue
+        if (p in a) != (p in b):
+            cand = (0, k, p, ": el punto esta en un solo volcado")
+        else:
+            fa, fb = a[p], b[p]
+            desde = max(fa["desde"], fb["desde"])
+            hasta = min(fa["total"], fb["total"])
+            xa = fa["filas"][desde - fa["desde"]:hasta - fa["desde"]]
+            xb = fb["filas"][desde - fb["desde"]:hasta - fb["desde"]]
+            distintos = (xa != xb).any(dim=1).nonzero().flatten()
+            if not len(distintos):
+                iguales[p] = hasta - desde
+                continue
+            j = int(distintos[0])
+            ra, rb = xa[j].tolist(), xb[j].tolist()
+            cand = (min(ra[3], rb[3]), k, p,
+                    f", anotacion {desde + j}: {ra} contra {rb} "
+                    "(s1, s2, palabras, reloj)")
+        if primero is None or cand[:2] < primero[:2]:
+            primero = cand
+    if primero is None:
+        return None, f"iguales en lo comun ({iguales})"
+    reloj, _, p, detalle = primero
+    return (reloj, p), f"primera diferencia en el paso {reloj}, {p}{detalle}"
+
+
+def anunciar() -> None:
+    """Una linea por proceso, al cargar el borrador (la busca la fila ``llave diag
+    huellas``): el dispositivo y la carpeta."""
+    if not carpeta() or _estado["visto"]:
+        return
+    _estado["visto"] = True
+    log.info("[Q4 DIAG HUELLAS] dispositivo cuda:%d: huellas por paso en %s",
+             torch.cuda.current_device(), carpeta())

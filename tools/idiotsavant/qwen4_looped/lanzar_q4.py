@@ -129,6 +129,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "ptx_recursos": Herramienta("../ptx_recursos.py", False,
                                 "registros y shared de los kernels"),
     "ptx_sin_fp": Herramienta("../ptx_sin_fp.py", False, "FP en PTX y SASS"),
+    "comparar_huellas": Herramienta("comparar_huellas_q4.py", False,
+                                    "primer paso y punto donde se separan dos "
+                                    "arranques"),
     "tokenizer": Herramienta("tokenizer_q4.py", False,
                              "tiempo de plantilla de chat y tokenizer en CPU"),
 }

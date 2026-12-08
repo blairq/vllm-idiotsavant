@@ -45,6 +45,9 @@ FUERA_DE_LA_TRAZA = {
         "Qwen4; la configuracion del 27B se compara aca",
     "vllm/model_executor/models/config.py":
         "solo la clase de config del Qwen4; la configuracion del 27B se compara aca",
+    "vllm/v1/worker/gpu/spec_decode/dflash/speculator.py":
+        "el proponente de DFlash no se compila; los ganchos de VLLM_Q4_DIAG_HUELLAS "
+        "no hacen nada con la variable vacia",
     "vllm/v1/worker/gpu/model_runner.py":
         "el runner no se compila (los bloques de VLLM_Q4_VERIF_VOLCAR y de "
         "VLLM_Q4_CAPTURA_TAPS van en sample, "

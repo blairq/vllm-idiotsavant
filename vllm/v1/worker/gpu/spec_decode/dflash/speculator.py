@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 import torch
 from vllm.idiotsavant import grafo_borrador as _g150  # [PN150: borrador en grafo]
+from vllm.idiotsavant import huellas_q4 as _hq4  # [diag huellas]
 import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
@@ -161,6 +162,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         target_model: nn.Module,
         target_attn_layer_names: set[str],
     ) -> nn.Module:
+        _hq4.anunciar()  # [diag huellas]
         return load_dflash_model(target_model, self.vllm_config)
 
     def set_attn(
@@ -264,15 +266,16 @@ class DFlashSpeculator(DraftModelSpeculator):
         sample_hidden_states = last_hidden_states[self.sample_indices[:num_sample]]
         # sample_pos is the predicted token's position P. Sampling keys a draw
         # by the position before the sampled token, P-1.
-        draft_tokens = self.sample_draft(
-            sample_hidden_states,
-            self.sample_pos[:num_sample] - 1,
-            self.sample_idx_mapping[:num_sample],
-            self.temperature,
-            self.seeds,
-            self.sample_col[:num_sample],
-            self.draft_logits,
-        )
+        with _hq4.como_borrador():  # [diag huellas] el lm_head aca es del borrador
+            draft_tokens = self.sample_draft(
+                sample_hidden_states,
+                self.sample_pos[:num_sample] - 1,
+                self.sample_idx_mapping[:num_sample],
+                self.temperature,
+                self.seeds,
+                self.sample_col[:num_sample],
+                self.draft_logits,
+            )
         self.draft_tokens[:num_reqs] = draft_tokens.view(
             num_reqs, self.num_speculative_steps
         )
@@ -345,6 +348,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         # hidden_states the same as the target model's. This means, we pad each
         # request's query length to include any rejected positions.
         _g150.combinar(self, aux_hidden_states, last_hidden_states, num_target_tokens, dummy_run)  # [PN150: borrador en grafo]
+        if not dummy_run:  # [diag huellas]
+            _huellas_entrada(self, last_hidden_states, aux_hidden_states, num_sampled,
+                             num_rejected, last_sampled, num_reqs, num_target_tokens)
 
         if dummy_run and skip_attn_for_dummy_run:
             # Memory profiling path: block_tables / kv_cache_config are not initialized.
@@ -469,7 +475,28 @@ class DFlashSpeculator(DraftModelSpeculator):
                 cudagraph_runtime_mode=batch_desc.cg_mode,
             )
 
+        if _hq4.carpeta() and not dummy_run:  # [diag huellas]
+            _hq4.anotar("borrador.propuestos", self.draft_tokens[:num_reqs])
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            _hq4.paso(get_tensor_model_parallel_rank())
         return self.draft_tokens[:num_reqs]
+
+
+def _huellas_entrada(spec, last_hidden_states, aux_hidden_states, num_sampled,
+                     num_rejected, last_sampled, num_reqs, num_target_tokens):
+    """[diag huellas] Lo que el borrador recibe del tronco en este paso, fuera del
+    grafo (VLLM_Q4_DIAG_HUELLAS; nada si esta apagada)."""
+    if not _hq4.carpeta():
+        return
+    muestreado = [num_sampled[:num_reqs], last_sampled[:num_reqs]]
+    _hq4.anotar("tronco.muestreado",
+                torch.cat([x.to(torch.int64) for x in muestreado]))
+    _hq4.anotar("tronco.rechazados", num_rejected[:num_reqs])
+    _hq4.anotar("tronco.hidden", last_hidden_states[:num_target_tokens])
+    for i, tap in enumerate(aux_hidden_states or ()):
+        _hq4.anotar(f"tronco.tap{i}", tap[:num_target_tokens])
+    _hq4.anotar("borrador.estado", spec.hidden_states[:num_target_tokens])
 
 
 @triton.jit
