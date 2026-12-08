@@ -26,6 +26,7 @@ import json
 import os
 import pathlib
 import struct
+import subprocess
 import sys
 
 AQUI = pathlib.Path(__file__).resolve().parent
@@ -166,11 +167,36 @@ def verificar(datos: pathlib.Path, destino: pathlib.Path) -> int:
     return 1 if malas else 0
 
 
+NO_SUBIR = ("**/__pycache__/**", "*.pyc", "*.log", ".cache/**", "reproducir/trabajo/**",
+            "reproducir/.venv/**", "reproducir/.cache/**", "reproducir/fork/**")
+
+
+def subir(destino: pathlib.Path, repo: str, excluir: list[str]) -> int:
+    """Sube la carpeta a un repo PRIVADO de Hugging Face (respaldo), con el token ya
+    guardado por ``hf auth``. Xet se cuelga en esta red: va por LFS clasico."""
+    orden = ["hf", "upload-large-folder", repo, str(destino), "--repo-type", "model",
+             "--private"]
+    for e in (*NO_SUBIR, *excluir):
+        orden += ["--exclude", e]
+    print("subir", " ".join(orden), flush=True)
+    r = subprocess.run(orden, env={**os.environ, "HF_HUB_DISABLE_XET": "1"})
+    print(f"repo_hf subir {'ok' if r.returncode == 0 else 'MAL'} {repo} "
+          f"(codigo {r.returncode})", flush=True)
+    return r.returncode
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("accion", choices=("armar", "verificar"))
+    ap.add_argument("accion", choices=("armar", "verificar", "subir"))
     ap.add_argument("--destino", required=True, type=pathlib.Path)
+    ap.add_argument("--repo", help="subir: CUENTA/NOMBRE del repo privado")
+    ap.add_argument("--excluir", action="append", default=[],
+                    help="subir: patron extra a dejar fuera (repetible)")
     a = ap.parse_args()
+    if a.accion == "subir":
+        if not a.repo:
+            raise SystemExit("subir pide --repo CUENTA/NOMBRE")
+        sys.exit(subir(a.destino.resolve(), a.repo, a.excluir))
     datos = candado_gpu.datos()
     destino = a.destino.resolve()
     if datos.resolve() in (destino, *destino.parents):
