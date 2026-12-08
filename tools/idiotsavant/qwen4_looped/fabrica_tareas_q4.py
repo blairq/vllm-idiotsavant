@@ -430,7 +430,8 @@ def _parches_juguete() -> dict[str, dict]:
                                  "30.25\n")},
             "debe_pasar": [*_id_py("tests/test_fabrica_rename_refactor.py",
                                    "test_no_calc_total_left", "test_compute_total"),
-                           *TOYSHOP_P2P[:3]],
+                           *(n.replace("calc_total", "compute_total")
+                             for n in TOYSHOP_P2P[:3])],
             "ya_pasaban": list(TOYSHOP_P2P[3:]),
             "pruebas": "propias",
             "control": {"archivos": {

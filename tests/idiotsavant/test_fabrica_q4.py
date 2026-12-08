@@ -34,7 +34,6 @@ import pathlib
 import shutil
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -594,19 +593,23 @@ def test_image_attempt_end_to_end_in_the_nested_box(tmp_path):
 @con_opencode
 def test_subagent_gets_its_own_trajectory_linked_to_the_call(tmp_path):
     encargo = "Look at toyshop/config.py and report MAX_RETRIES."
+    sub_pidio = threading.Event()
 
     def responder(body):
         s = _sistema(body)
         herr = {(x.get("function") or {}).get("name") for x in body.get("tools")
                 or []}
         msgs = body.get("messages") or []
+        if "mini coder" in s:
+            sub_pidio.set()
         if "careful coding agent" in s and "subagent" in herr and not any(
                 m.get("role") == "tool" for m in msgs):
             return "call", "subagent", json.dumps(
                 {"agent": "agi_mini_coder", "description": "d", "prompt": encargo})
         if "careful coding agent" in s and any(m.get("role") == "tool"
                                                for m in msgs):
-            time.sleep(2.0)  # que el subagente llegue a pedir
+            # The orchestrator only closes after its subagent has asked.
+            sub_pidio.wait(120)
         return None
 
     t = {x["id"]: x for x in FT.juguete()[0]}["read_constant"]
@@ -623,6 +626,7 @@ def test_subagent_gets_its_own_trajectory_linked_to_the_call(tmp_path):
           f"{[(r['meta']['trayectoria'], r['meta']['agente'], r['meta']['padre'], r['meta']['llamada']) for r in regs]}, "  # noqa: E501
           f"fuera {cuentas}, pedidos al falso {len(f.pedidos)}")
     assert info["codigo"] == 0
+    assert sub_pidio.is_set(), "the subagent never asked the server"
     princ = [r for r in regs if r["meta"]["rol"] == "principal"]
     subs = [r for r in regs if r["meta"]["rol"] == "subagente"]
     assert len(princ) == 1 and len(subs) >= 1
@@ -826,12 +830,16 @@ def test_selection_and_byte_identical_output(tmp_path):
 
 def _ajuste():
     for p in (AQUI / "ajuste_datos_q4.py",
-              AQUI.parents[3].parent / "ajuste" / "tools/idiotsavant/qwen4_looped"
+              AQUI.parents[3] / "ajuste" / "tools/idiotsavant/qwen4_looped"
               / "ajuste_datos_q4.py"):
         if p.is_file():
             spec = importlib.util.spec_from_file_location("ajuste_datos_fabrica", p)
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            antes = list(sys.path)
+            try:
+                spec.loader.exec_module(mod)
+            finally:
+                sys.path[:] = antes
             return mod, p
     pytest.skip("ajuste_datos_q4.py is not in this tree nor in wt/ajuste")
 
