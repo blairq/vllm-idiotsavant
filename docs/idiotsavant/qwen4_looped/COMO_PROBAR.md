@@ -353,7 +353,9 @@ velocidad `funcion`: un pedido corto estilo HumanEval/MBPP sin el documento
 aparte y opcional. `--esfuerzo low|high` (por defecto `low`, el de todas las corridas
 anteriores; la coherencia va siempre con `low`): la plantilla del Qwen4 sin
 `reasoning_effort` usa `high`, y el 2,41 de tokens por paso de ESTADO se midió con
-`low`. Columnas `idioma` y `esfuerzo` en `pruebas.tsv`. Los hashes y números de dflash
+`low`. La corrida DFlash2 de la fila 16 va con `--esfuerzo high` (el dueño, 07-12: es
+su uso real para codificar); su `tpp` no se compara con el 2,41. Columnas `idioma` y
+`esfuerzo` en `pruebas.tsv`. Los hashes y números de dflash
 anteriores (castellano) no se comparan con estos. Base y `mtpN` siguen en castellano
 (los hashes de la candidata). Prueba CPU: `test_pruebas_q4.py` (`test_idioma_de_la_bateria`,
 `test_usar_textos_y_volver`, `test_textos_en_largos` con el tokenizer real,
@@ -362,8 +364,8 @@ anteriores (castellano) no se comparan con estos. Base y `mtpN` siguen en castel
 y 8 filas). Fila 16 del TODO, en este orden y de a una corrida:
 
     .venv/bin/python tools/idiotsavant/qwen4_looped/lanzar_q4.py pruebas test_pruebas_q4.py test_todas_las_llaves_q4_cpu.py test_q4_taps.py --tanda decisiones --cpu --exigir-limpio --fondo
-    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo
-    .venv/bin/python tools/idiotsavant/qwen4_looped/verif_exacta_q4.py dflash --candidata --tap-hc attn_in_next --exigir-limpio --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/pruebas_q4.py dflash --candidata --tap-hc attn_in_next --esfuerzo high --exigir-limpio --fondo
+    .venv/bin/python tools/idiotsavant/qwen4_looped/verif_exacta_q4.py dflash --candidata --tap-hc attn_in_next --esfuerzo high --exigir-limpio --fondo
 
 La segunda es el control (la misma toma leída por la HC int8 en la verificación): la
 diferencia de tokens por paso entre las dos es lo que vale releer en bf16 (*estimado*
