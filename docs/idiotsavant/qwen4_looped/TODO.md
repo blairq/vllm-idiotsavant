@@ -244,6 +244,15 @@ Candidata con `--tap-hc attn_in_next`, `pruebas_q4.py dflash` en greedy, tok/pas
   subagentes al tope de 2048.
 - Pendiente: con DFlash2 la presencia (ver el informe del 08-12 sobre el camino del
   penalty con especulación) antes de servir agentes con borrador.
+- `--borrador-penal` ya va en la candidata (DECISIONES 69, por decisión del dueño, sin
+  mejora medida: con una semilla, coder 2,95 → 2,80 y primary 3,20 → 2,94 tok/paso).
+  Pendiente: (1) medir con `pruebas_q4.py dflash --candidata --tap-hc attn_in_next
+  --muestreo opencode --semillas 5` las cuatro configuraciones (sin opciones, penal,
+  `--borrador-sorteado`, penal + `--borrador-filtros`), con la lista aprobada por el
+  dueño; (2) diagnosticar el posible sesgo del primer token con borrador de propuesta
+  fija y verificación por bloque (rama `claude/qwen4-dflash-penal`, c9241bfb59). Las
+  corridas 2 y 3 del 08-12 quedaron sin analizar (registros en
+  `datos/t/adj/avance_20261208/`).
 - Pendiente del dueño, a mano: su `~/.config/opencode/opencode.jsonc` (el arnés no lo
   toca).
 

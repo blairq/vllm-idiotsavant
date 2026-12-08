@@ -745,7 +745,12 @@ def test_options_are_registered_off_the_candidate():
     assert pen.opcion == "--borrador-penal" and pen.modos == ("dflash",)
     assert fil.opcion == "--borrador-filtros" and fil.modos == ("dflash",)
     assert ("BORRADOR_MUESTREO", "probabilistic") in fil.entorno
-    assert not {"borrador_penal", "borrador_filtros"} & set(
+    # DECISIONES 69: the penalties are in the candidate (dflash only); the filters
+    # and the sampled draft stay off by default
+    assert "borrador_penal" in llaves_q4.CANDIDATA["llaves"]
+    assert "borrador_penal" in llaves_q4.candidata_para("dflash")
+    assert "borrador_penal" not in llaves_q4.candidata_para("base")
+    assert not {"borrador_filtros", "borrador_sorteado"} & set(
         llaves_q4.CANDIDATA["llaves"])
     servir = (pathlib.Path(llaves_q4.__file__).parent / "servir_q4.sh").read_text()
     assert '\\"draft_sample_method\\":\\"$BORRADOR_MUESTREO\\"' in servir
@@ -774,10 +779,13 @@ def test_sampled_draft_reference_option():
     assert llaves_q4.esperadas(a) == {"BORRADOR_MUESTREO"}
     assert llaves_q4.valores_propios(a, pathlib.Path("/d")) == {
         "BORRADOR_MUESTREO": "probabilistic"}
-    with pytest.raises(SystemExit, match="borrador_penal"):
-        b = ap.parse_args(["--borrador-sorteado", "--borrador-penal"])
+    with pytest.raises(SystemExit, match="borrador_filtros"):
+        b = ap.parse_args(["--borrador-sorteado", "--borrador-filtros"])
         b.modo = "dflash"
         llaves_q4.validar(b, False, pathlib.Path("/d"))
+    c = ap.parse_args(["--borrador-sorteado", "--borrador-penal"])
+    c.modo = "dflash"
+    llaves_q4.validar(c, False, pathlib.Path("/d"))     # the candidate's penalties
 
     def args_line(extra):
         return ("(APIServer pid=1) INFO 12-08 17:15:59 [api_utils.py:286] non-default "
@@ -788,10 +796,16 @@ def test_sampled_draft_reference_option():
     sampled = args_line(", 'draft_sample_method': 'probabilistic'")
     ok, row = ll.revisar_borrador_sorteado_texto(sampled)
     assert ok and row.startswith("llave borrador sorteado ok"), row
-    assert "no instalado" in row
+    assert "filtros no" in row
     assert not ll.revisar_borrador_sorteado_texto(args_line(""))[0]
     assert not ll.revisar_borrador_sorteado_texto("")[0]
-    walk = ("(Worker_TP0 pid=1) INFO x.py:1] "
-            + bm.describe(SimpleNamespace(index=0), True, False, "probabilistic",
-                          False))
-    assert not ll.revisar_borrador_sorteado_texto(sampled + "\n" + walk)[0]
+
+    def walk(pen, fil):
+        return ("(Worker_TP0 pid=1) INFO x.py:1] "
+                + bm.describe(SimpleNamespace(index=0), pen, fil, "probabilistic",
+                              False))
+
+    ok, row = ll.revisar_borrador_sorteado_texto(sampled + "\n" + walk(True, False))
+    assert ok and "penalizaciones en [0]" in row, row
+    assert not ll.revisar_borrador_sorteado_texto(sampled + "\n"
+                                                  + walk(False, True))[0]

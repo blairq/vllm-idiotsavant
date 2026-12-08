@@ -58,9 +58,10 @@ def test_candidata_prende_sus_llaves_y_su_checkpoint(tmp_path):
     assert a.modelo == str(tmp_path / "q4-w4r368-ple4")
     pedidas = {ll.sufijo for ll in llaves_q4.prendidas(a)}
     # --hc-int8 pide --hc-sk y --a8 el router
-    # en base no va --meta-sin-espera (solo DFlash2)
+    # en base no van --meta-sin-espera ni --borrador-penal (solo DFlash2)
     base = llaves_q4.candidata_para("base")
-    assert set(base) == set(llaves_q4.CANDIDATA["llaves"]) - {"meta_sin_espera"}
+    assert set(base) == set(llaves_q4.CANDIDATA["llaves"]) - {"meta_sin_espera",
+                                                               "borrador_penal"}
     assert set(llaves_q4.candidata_para("dflash")) == set(llaves_q4.CANDIDATA["llaves"])
     assert pedidas == set(base) | {"hc_sk", "router_sk"}
     a_mano = _args(*(f"--{s.replace('_', '-')}" for s in base),

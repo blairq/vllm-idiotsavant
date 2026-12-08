@@ -141,20 +141,24 @@ _SPEC_ARGS = re.compile(r"non-default args: .*?'speculative_config': (\{[^}]*\})
 def revisar_borrador_sorteado_texto(texto: str) -> tuple[bool, str]:
     """Bien si la configuracion con que arranco el motor (la linea ``non-default
     args`` de vLLM; una sola para las dos placas) trae ``draft_sample_method``
-    probabilistic y el recorrido propio del borrador no se instalo. Sin fila por
-    dispositivo: el borrador sorteado sin opciones no anota nada en la placa."""
+    probabilistic y ningun dispositivo instalo el recorrido propio con los filtros
+    (con las penalizaciones si puede: --borrador-penal va en la candidata,
+    DECISIONES 69). Sin fila por dispositivo: sin opciones no anota nada."""
     specs = _SPEC_ARGS.findall(texto)
     spec = specs[-1] if specs else ""
     sortea = "'draft_sample_method': 'probabilistic'" in spec
-    instalado = sorted({int(d) for d, *_ in _BORRADOR.findall(texto)})
-    ok = sortea and not instalado
+    filtros = sorted({int(d) for d, _, fil, *_ in _BORRADOR.findall(texto)
+                      if fil == "si"})
+    penal = sorted({int(d) for d, pen, *_ in _BORRADOR.findall(texto)
+                    if pen == "si"})
+    ok = sortea and not filtros
     return ok, (f"llave borrador sorteado {'ok ' if ok else 'MAL'} "
                 "BORRADOR_MUESTREO=probabilistic: draft_sample_method "
                 + ("probabilistic" if sortea else "sin pedir" if spec
                    else "sin la linea non-default args")
                 + " en la configuracion del motor (una para las dos placas); "
-                "recorrido propio "
-                + (f"instalado en {instalado}" if instalado else "no instalado"))
+                "filtros " + (f"instalados en {filtros}" if filtros else "no")
+                + "; penalizaciones " + (f"en {penal}" if penal else "no"))
 
 
 def revisar_borrador_sorteado(log: pathlib.Path, panel) -> None:

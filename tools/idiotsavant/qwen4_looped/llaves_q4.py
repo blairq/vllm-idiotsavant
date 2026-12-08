@@ -49,7 +49,7 @@ CANDIDATA = {
                "gdn_sin_ceros", "gdn_sk71", "ar_att", "qsa_sig", "suma_slots",
                "router_m", "meta_sin_espera", "ar_ll", "lm_head_sk56b",
                "qsa_topk_estable", "ple_vram", "soltar_carga", "emb_p2p",
-               "ple_p2p"),
+               "ple_p2p", "borrador_penal"),
     "modelo": "q4-w4r368-ple4",
     "huella": "789d3ac0b932",
     "lm_head": "int8rg",
@@ -258,10 +258,11 @@ LLAVES = (
     Llave("--borrador-sorteado", "BORRADOR_MUESTREO", "borrador_sorteado",
           "servir con el borrador DFlash2 sorteando sus propuestas "
           "(BORRADOR_MUESTREO=probabilistic en servir_q4.sh: draft_sample_method), "
-          "sin el recorrido propio: la referencia de --borrador-filtros",
+          "sin los filtros (con --candidata va con --borrador-penal, DECISIONES 69): "
+          "la referencia de --borrador-filtros",
           "llave_rapidas_q4.revisar_borrador_sorteado", ("log", "panel"),
           entorno=(("BORRADOR_MUESTREO", "probabilistic"),), modos=("dflash",),
-          excluye=("borrador_penal", "borrador_filtros")),
+          excluye=("borrador_filtros",)),
     Llave("--lm-head-sk56b", "VLLM_Q4_LM_HEAD_SK56B", "lm_head_sk56b",
           "servir con VLLM_Q4_LM_HEAD_SK56B=1 (lm_head int8 de 1 a 16 filas por "
           "SK-56b, mismos bits que SK-56; prende --lm-head-int8)",
