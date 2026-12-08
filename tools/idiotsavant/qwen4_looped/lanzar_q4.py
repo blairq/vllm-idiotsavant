@@ -103,6 +103,8 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "estudio_a8_sint": Herramienta("estudio_a8_sint.py", False, "A8 sintetico"),
     "informes": Herramienta("informes_q4.py", False, "error W4 por familia"),
     "kl_servido": Herramienta("kl_servido_q4.py", False, "KL del servido (CPU)"),
+    "verif_analisis": Herramienta("verif_analisis_q4.py", False,
+                                  "lectura de verif_exacta por fila y por paso"),
     "analizar_hc_kl": Herramienta("analizar_hc_kl.py", False, "puerta G-HC"),
     "mascara_respuesta": Herramienta("mascara_respuesta_q4.py", False,
                                      "mascara de respuesta"),
