@@ -44,6 +44,8 @@ FUERA_DE_LA_TRAZA = {
         "el runner no se compila (los bloques de VLLM_Q4_VERIF_VOLCAR van en sample, "
         "fuera del grafo)",
     "vllm/entrypoints/openai/completion/protocol.py": "la API, no el modelo",
+    "vllm/model_executor/layers/fused_moe/moe_align_block_size.py":
+        "solo comentario (aviso del orden por atomicAdd); el 27B es denso y no lo usa",
 }
 # VllmConfig.compute_hash del 27B en CPU (max_model_len 8192, TP 1), 2026-12-07.
 CONFIG_27B = "c85e7cd92b"

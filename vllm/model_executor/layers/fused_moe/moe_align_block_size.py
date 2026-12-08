@@ -8,6 +8,9 @@ from vllm.triton_utils import triton
 from vllm.utils.math_utils import round_up
 
 
+# AVISO (vllm-idiotsavant, solo comentario): el orden dentro de cada experto sale de
+# un atomicAdd y cambia entre llamadas identicas; Marlin MoE no es invariante al lugar
+# del token (vllm#46639). El Qwen4 usa SK-91 (VLLM_Q4_MOE_ORDEN_SK) en su lugar.
 def moe_align_block_size(
     topk_ids: torch.Tensor,
     block_size: int,

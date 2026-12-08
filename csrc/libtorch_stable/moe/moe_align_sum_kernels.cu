@@ -313,6 +313,14 @@ __device__ void _count_and_sort_expert_tokens(
                                             num_experts, has_expert_map);
         expert_id != -1) {
       if (token_mask == nullptr || token_mask[i / topk_num]) {
+        // AVISO (vllm-idiotsavant, 2026-12-07; solo comentario): este atomicAdd ubica
+        // cada token en el orden en que llegan los hilos, asi que el orden dentro de
+        // cada experto cambia entre llamadas identicas. Marlin MoE no es invariante al
+        // lugar del token (PR vllm#46639): el resultado cambia en el ultimo digito, y
+        // en el Qwen4 W4A8 se amplifica hasta 1-4 nat en el primer token (medido
+        // 2026-12-07, fila 17 del TODO). La variante determinista de origen (small
+        // batch) solo entra con <= 64 expertos. El Qwen4 usa SK-91
+        // (VLLM_Q4_MOE_ORDEN_SK, vllm/idiotsavant/kernels/cuda/sk91_orden.cu).
         int32_t rank_post_pad = atomicAdd(
             &cumsum_buffer[(model_offset * (num_experts + 1)) + expert_id], 1);
         sorted_token_ids[max_num_tokens_padded * model_offset + rank_post_pad] =
