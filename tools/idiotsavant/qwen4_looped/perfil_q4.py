@@ -386,7 +386,7 @@ def main() -> None:
     ap.add_argument("--fase", help="kernels: decode | verificacion | prefill | mixto")
     ap.add_argument("--lado", help="kernels: tronco | fuera | borrador")
     ap.add_argument("--top", type=int, default=40, help="kernels: cuantos")
-    llaves_q4.agregar(ap)
+    llaves_q4.agregar(ap, con_borrador=True)
     a = ap.parse_args()
     llaves_q4.aplicar_candidata(a)
     datos = candado_gpu.datos()

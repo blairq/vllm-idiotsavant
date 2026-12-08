@@ -222,8 +222,10 @@ def destino(llave: Llave) -> str:
     return llave.opcion.lstrip("-").replace("-", "_")
 
 
-def agregar(ap: argparse.ArgumentParser) -> None:
-    """Suma las opciones de las llaves y ``--tap-hc`` al parser."""
+def agregar(ap: argparse.ArgumentParser, con_borrador: bool = False) -> None:
+    """Suma las opciones de las llaves y ``--tap-hc`` al parser; ``--borrador`` solo en
+    las herramientas que lo sirven (``con_borrador``: pruebas_q4, perfil_q4,
+    verif_exacta_q4); en las demas argparse lo rechaza."""
     for ll in LLAVES:
         ap.add_argument(ll.opcion, action="store_true", help=ll.ayuda)
     ap.add_argument("--modelo", metavar="DIR",
@@ -238,6 +240,8 @@ def agregar(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--tap-hc", choices=TAPS_HC,
                     help="solo dflash: el borrador con dflash_config.tap_hc=TAP, "
                     "armado en datos/t/q4-dflash2-TAP (el original no se toca)")
+    if not con_borrador:
+        return
     ap.add_argument("--borrador", metavar="DIR",
                     help="solo dflash: otro borrador (p. ej. uno reentrenado en "
                     "datos/t/q4-dflash2-v2-*) en vez de datos/q4-dflash2; con --tap-hc "

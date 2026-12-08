@@ -1,5 +1,5 @@
 """Reentrena el borrador DFlash2 del Qwen4 sobre las muestras de captura_dflash2_q4.py
-(DECISIONES filas 29 y 48), con la receta del borrador del 27B adaptada.
+(DECISIONES filas 29 y 49), con la receta del borrador del 27B adaptada.
 
     lanzar_q4.py herramienta entrenar_dflash2 --tope 36000 --fondo -- \\
         --salida DATOS/t/q4-dflash2-v2-NOMBRE [--borrador DATOS/q4-dflash2] ...
@@ -230,38 +230,66 @@ def perdida(logits, ids, p, valido, pesos, tv: float, auf: bool):
 # ----------------------------------------------------------------- evaluacion
 
 
+# Aceptacion esperada con muestreo (rejection sampling con un borrador de camino
+# fijo: la del token i es la probabilidad del target PROCESADO en ese token):
+# (temperatura, top_p). top_k 20 de la ficha no corta: hay 16 guardados.
+MUESTREOS = {"crudo": (1.0, 1.0), "ficha": (1.0, 0.95), "agente": (0.35, 0.95)}
+
+
+def procesar(lp: torch.Tensor, temperatura: float, top_p: float) -> torch.Tensor:
+    """top-16 crudo [.., k] ordenado -> probabilidades con temperatura y top_p sobre
+    esos k (aproximacion: la masa fuera del top-16 no entra)."""
+    q = torch.softmax(lp / temperatura, -1)
+    if top_p < 1.0:
+        antes = torch.cumsum(q, -1) - q
+        q = q * (antes < top_p)
+        q = q / q.sum(-1, keepdim=True)
+    return q
+
+
 class Cuenta:
     def __init__(self, K: int) -> None:
         self.K = K
         self.anclas = 0
         self.cad_sel = torch.zeros(K, dtype=torch.float64)
         self.cad_un = torch.zeros(K, dtype=torch.float64)
-        self.esp_t1 = torch.zeros(K, dtype=torch.float64)
+        self.esp = {n: torch.zeros(K, dtype=torch.float64) for n in MUESTREOS}
 
     def sumar(self, otra: "Cuenta") -> None:
         self.anclas += otra.anclas
         self.cad_sel += otra.cad_sel
         self.cad_un += otra.cad_un
-        self.esp_t1 += otra.esp_t1
+        for n in self.esp:
+            self.esp[n] += otra.esp[n]
 
     def al(self, x: torch.Tensor) -> float:
         return 1.0 + float(x.sum()) / max(self.anclas, 1)
+
+    def como_dict(self) -> dict:
+        return {"anclas": self.anclas, "al_greedy": self.al(self.cad_sel),
+                "al_unario": self.al(self.cad_un),
+                **{f"al_{n}": self.al(x) for n, x in self.esp.items()},
+                "pos_greedy": (self.cad_sel / max(self.anclas, 1)).tolist(),
+                **{f"pos_{n}": (x / max(self.anclas, 1)).tolist()
+                   for n, x in self.esp.items()}}
 
     def texto(self) -> str:
         if not self.anclas:
             return "sin anclas"
         pos = ",".join(f"{v / self.anclas:.2f}" for v in self.cad_sel)
+        esp = ", ".join(f"{n} {self.al(x):.3f}" for n, x in self.esp.items())
         return (f"AL greedy {self.al(self.cad_sel):.3f} (unario "
-                f"{self.al(self.cad_un):.3f}), AL T=1 {self.al(self.esp_t1):.3f}; "
-                f"pos {pos}; {self.anclas:,} anclas")
+                f"{self.al(self.cad_un):.3f}), AL con muestreo {esp}; pos greedy "
+                f"{pos}; {self.anclas:,} anclas")
 
 
 @torch.no_grad()
 def evaluar_muestra(m, cabeza, mu: Muestra, K: int, W: int, lote: int,
                     max_anclas: int | None) -> Cuenta:
     """Anclas con las K filas validas; por posicion: cadena de aciertos del camino
-    del selector y del unario contra el top-1 del target, y la probabilidad del
-    target de la cadena del selector (aceptacion esperada con muestreo, T=1)."""
+    del selector y del unario contra el top-1 del target (greedy), y la aceptacion
+    esperada del camino del selector con cada muestreo de ``MUESTREOS`` (producto de
+    la probabilidad del target procesado en cada token del camino)."""
     c = Cuenta(K)
     a_todas = mu.anclas
     if max_anclas is not None and a_todas.numel() > max_anclas:
@@ -279,15 +307,17 @@ def evaluar_muestra(m, cabeza, mu: Muestra, K: int, W: int, lote: int,
         idx, filas = idx[enteras], filas[enteras]
         h = m(b_ids, b_pos, feat, mu.pos, idx, kv=kv)
         prop = m.proponer(h[:, 1:], b_ids[:, 0])
-        ids, p = objetivo(mu, filas)
+        ids = mu.top_ids[filas]
         top1 = ids[..., 0]
         sel = (prop.camino == top1).long().cumprod(1)
         un = (prop.cand[..., 0] == top1).long().cumprod(1)
-        p_cam = ((ids == prop.camino[..., None]).float() * p).sum(-1)
+        en_camino = (ids == prop.camino[..., None]).float()
         c.anclas += int(a.numel())
         c.cad_sel += sel.sum(0).double().cpu()
         c.cad_un += un.sum(0).double().cpu()
-        c.esp_t1 += p_cam.cumprod(1).sum(0).double().cpu()
+        for n, (t, top_p) in MUESTREOS.items():
+            p_cam = (en_camino * procesar(mu.top_lp[filas], t, top_p)).sum(-1)
+            c.esp[n] += p_cam.cumprod(1).sum(0).double().cpu()
     return c
 
 
@@ -382,10 +412,12 @@ def principal(a) -> None:
     captura = pathlib.Path(a.captura or datos / "t" / "dflash2_captura")
     modelo = pathlib.Path(a.modelo or datos / "q4-w4r368-ple4")
     cabeza_dir = pathlib.Path(a.cabeza or datos / "q4-w4r368-cabeza")
-    if not a.solo_evaluar:
-        if not a.salida:
-            raise SystemExit("falta --salida datos/t/q4-dflash2-v2-NOMBRE")
-        revisar_salida(pathlib.Path(a.salida), borrador, a.datos or datos)
+    if not a.solo_evaluar and not a.salida:
+        raise SystemExit("falta --salida datos/t/q4-dflash2-v2-NOMBRE")
+    if a.salida:
+        d = pathlib.Path(a.datos or datos)
+        revisar_salida(pathlib.Path(a.salida),
+                       d / "q4-dflash2" if a.solo_evaluar else borrador, d)
     torch.manual_seed(SEMILLA)
     random.seed(SEMILLA)
     dev = torch.device(a.dispositivo or ("cuda" if torch.cuda.is_available()
@@ -427,10 +459,7 @@ def principal(a) -> None:
         if a.salida:
             pathlib.Path(a.salida).mkdir(parents=True, exist_ok=True)
             (pathlib.Path(a.salida) / f"eval_{borrador.name}.json").write_text(
-                json.dumps({g: vars(x) | {"cad_sel": x.cad_sel.tolist(),
-                                          "cad_un": x.cad_un.tolist(),
-                                          "esp_t1": x.esp_t1.tolist()}
-                            for g, x in por.items()}, indent=1))
+                json.dumps({g: x.como_dict() for g, x in por.items()}, indent=1))
         return
 
     salida = pathlib.Path(a.salida)
@@ -540,7 +569,7 @@ def principal(a) -> None:
         "borrador": str(borrador), "captura": str(captura),
         "muestras": len(entreno), "apartadas": len(aparte), "pasos": paso,
         "historia": historia,
-        "eval_final": {g: x.texto() for g, x in final.items()},
+        "eval_final": {g: x.como_dict() for g, x in final.items()},
     }, indent=1))
     if not bien:
         raise SystemExit("el modelo guardado no da lo mismo que la LoRA")

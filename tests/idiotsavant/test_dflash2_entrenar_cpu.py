@@ -1,23 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The DFlash2 retraining chain on CPU (DECISIONES rows 29 and 48): capture of the
-draft taps from the served model without speculation, the training samples, the
-trainer and the draft selection of the served comparison.
+"""The DFlash2 retraining chain on CPU (DECISIONES rows 29 and 49): capture of the
+draft taps from the served model without speculation, along the served path (prompt
+prefill and one decode step per generated token), the training samples, the trainer
+and the draft selection of the served comparison.
 
 What it guards:
 
-* ``captura_taps_q4``: writes only while armed, only from TP rank 0, only prefill
-  rows from the armed position on, and stops when the disk is short; the capture in
-  the fork model leaves the final state bit for bit equal and its taps are the
-  ``attn_in_next`` taps of the EAGLE3 interface (same layers, same tensors).
-* ``captura_dflash2_q4.juntar_crudo`` rebuilds a sequence from the step files and
-  refuses ids or positions that are not the sequence's.
+* ``captura_taps_q4``: writes only while armed, only from TP rank 0, prefill and
+  decode rows from the armed position on, only the real rows of the step, and stops
+  when the disk is short; in the fork model the capture leaves the final state bit
+  for bit equal and its taps are the ``attn_in_next`` taps of the EAGLE3 interface.
+* ``captura_dflash2_q4``: the decode capture of one generation (fake server running
+  the hook per step) gives a sample whose taps are the steps' and whose targets are
+  each step's top-16 on the row that predicts that token; ``juntar_crudo`` refuses
+  ids or positions that are not the sequence's.
 * ``dflash2_datos``: opencode recordings to (prompt, response) ids, the stored range,
   sample round trip and loss mask; generation prompts are not the served battery.
 * ``entrenar_dflash2_q4``: zero-initialised LoRA keeps the draft, the merge is
-  W + s B A, TV/CE, anchors start at the first generated token, a tiny draft trains
-  (loss goes down), the merged model reloads and evaluates like the LoRA, and the
-  output folder can never be the current draft.
-* ``--borrador`` of pruebas_q4/perfil_q4/verif_exacta_q4 picks the draft to serve.
+  W + s B A, TV/CE, the sampling transforms of the offline acceptance, anchors start
+  at the first generated token, a tiny draft trains (loss goes down), the merged
+  model reloads and evaluates like the LoRA, and the output folder can never be the
+  current draft.
+* ``--borrador`` of pruebas_q4/perfil_q4/verif_exacta_q4 picks the draft to serve;
+  tools that do not serve it do not offer it.
 
     lanzar_q4.py pruebas --tanda dflash2_entrenar --cpu --fondo
 """
@@ -49,25 +54,26 @@ def _paso(tmp, desde, rango=0, filas=6, n=8, p0=100):
     buf = torch.randn(n, 2, 16).to(torch.bfloat16)
     ids = torch.arange(1000, 1000 + n)
     pos = torch.arange(p0, p0 + n)
-    qsl = torch.tensor([0, filas])
     if desde is not None:
         (tmp / cap.ARMADO).write_text(str(desde))
-    return buf, cap.despues(buf, ids, pos, qsl, destino=tmp, rango=rango)
+    return buf, cap.despues(ids, pos, filas, buf=buf, destino=tmp, rango=rango)
 
 
-def test_capture_writes_only_armed_rank0_prefill_rows(tmp_path, monkeypatch):
+def test_capture_writes_only_armed_rank0_real_rows(tmp_path, monkeypatch):
+    from safetensors.torch import load_file
+
     monkeypatch.setenv("VLLM_Q4_CAPTURA_TAPS_MIN_GB", "0")
     assert _paso(tmp_path, None)[1] is None                    # not armed
     assert _paso(tmp_path, 0, rango=1)[1] is None              # rank 1
-    assert _paso(tmp_path, 0, filas=1)[1] is None              # decode row
     assert _paso(tmp_path, 500)[1] is None                     # all before desde
     buf, ruta = _paso(tmp_path, 102)
-    from safetensors.torch import load_file
-
     t = load_file(str(ruta))
     assert t["pos"].tolist() == [102, 103, 104, 105]           # 6 real rows, >= 102
     assert t["ids"].tolist() == [1002, 1003, 1004, 1005]
     assert torch.equal(t["taps"], buf[2:6])
+    buf, ruta = _paso(tmp_path, 0, filas=1)                    # a decode step
+    t = load_file(str(ruta))
+    assert t["pos"].tolist() == [100] and torch.equal(t["taps"], buf[:1])
     monkeypatch.setenv("VLLM_Q4_CAPTURA_TAPS_MIN_GB", "1e12")
     with pytest.raises(RuntimeError, match="libres"):
         _paso(tmp_path, 0)
@@ -102,32 +108,105 @@ def par():
 
 def test_capture_in_the_model_keeps_output_and_matches_eagle3_taps(par, tmp_path,
                                                                     monkeypatch):
-    from vllm.models.qwen4_exp.nvidia import model as q4
+    """The trunk fills the buffer; ``despues`` (called by the runner after the
+    forward) writes the real rows: equal to the EAGLE3 ``attn_in_next`` taps."""
+    from safetensors.torch import load_file
 
     decoder = par.fork.get_submodule(par.arnes.DECODER[type(par.fork)])
     sin = par.T.correr(par, par.ids)
     _, eagle = par.T.correr(par, par.ids, (2, 6), "attn_in_next")
     H = decoder.config.hidden_size
-    monkeypatch.setattr(q4._captura, "ACTIVO", True)
-    monkeypatch.setenv(cap.VARIABLE, str(tmp_path))
     monkeypatch.setenv("VLLM_Q4_CAPTURA_TAPS_MIN_GB", "0")
     (tmp_path / cap.ARMADO).write_text("0")
-    decoder._captura_capas = {2: 0, 6: 1}
-    decoder._captura_buf = torch.zeros(64, 2, H, dtype=sin.dtype)
+    buf = torch.zeros(64, 2, H, dtype=sin.dtype)
+    decoder._captura_capas, decoder._captura_buf = {2: 0, 6: 1}, buf
     try:
         con = par.T.correr(par, par.ids)
     finally:
         decoder._captura_capas, decoder._captura_buf = {}, None
     assert torch.equal(con, sin)
-    archivos = sorted(tmp_path.glob("c_*.safetensors"))
-    assert len(archivos) == 1
-    from safetensors.torch import load_file
-
-    t = load_file(str(archivos[0]))
+    n = par.ids.numel()
+    ruta = cap.despues(par.ids, torch.arange(n), n, buf=buf, destino=tmp_path,
+                       rango=0)
+    t = load_file(str(ruta))
     assert t["ids"].tolist() == par.ids.tolist()
     assert torch.equal(t["taps"][:, 0], eagle[0])
     assert torch.equal(t["taps"][:, 1], eagle[1])
 
+
+class _Servidor:
+    """Generates ``gen`` after ``prompt``: the runner hook runs once for the prefill
+    (in two chunks) and once per decode step (every token but the last)."""
+
+    def __init__(self, crudo, gen, monkeypatch):
+        self.crudo, self.gen = crudo, gen
+        self.tabla = torch.randn(400, 2, 8).to(torch.bfloat16)
+        monkeypatch.setenv("VLLM_Q4_CAPTURA_TAPS_MIN_GB", "0")
+
+    def _paso(self, seq, a, b):
+        ids = torch.tensor(seq[a:b])
+        cap.despues(ids, torch.arange(a, b), b - a, buf=self.tabla[ids],
+                    destino=self.crudo, rango=0)
+
+    def generar(self, nombre, prompt, max_tokens, limite, logprobs=None,
+                muestreo=None):
+        seq = prompt + self.gen
+        P = len(prompt)
+        self._paso(seq, 0, P // 2)
+        self._paso(seq, P // 2, P)
+        for p in range(P, len(seq) - 1):
+            self._paso(seq, p, p + 1)
+        top = [{t: -0.1, **{x: -5.0 - x / 1000 for x in range(300, 300 + logprobs)}}
+               for t in self.gen]
+        return {"ids": list(self.gen), "top": top, "generados": len(self.gen),
+                "cortado": False, "tg": 100.0}
+
+
+def test_decode_capture_gives_served_path_taps_and_step_targets(tmp_path,
+                                                                 monkeypatch):
+    crudo = tmp_path / "crudo"
+    crudo.mkdir()
+    prompt, gen = list(range(10, 40)), list(range(100, 120))
+    s = _Servidor(crudo, gen, monkeypatch)
+    item = D.Item("x", "agente", "t", prompt, None)
+    a = types.SimpleNamespace(tope_generar=60, max_tokens=64, temperatura_agente=0.35)
+    m, r = C.capturar_uno(s, item, crudo, a)
+    assert not (crudo / cap.ARMADO).exists() and not list(crudo.glob("c_*"))
+    t = m["tensores"]
+    seq = prompt + gen
+    ini = int(m["meta"]["inicio"])
+    assert t["tokens"].tolist() == seq[ini:]
+    assert torch.equal(t["taps"][:-1], s.tabla[torch.tensor(seq[ini:-1])])
+    assert not t["taps"][-1].any()                    # last token: never fed back
+    # row P - 1 + i predicts generated token i, with that step's top-16
+    filas = np.nonzero(t["perdida"].numpy())[0]
+    assert filas[0] == len(prompt) - 1 - ini and len(filas) == len(gen)
+    assert t["top_ids"][filas, 0].tolist() == gen
+    assert C.muestreo_de(item, a)["temperature"] == 0.35
+    item.grupo = "codigo"
+    assert C.muestreo_de(item, a)["temperature"] == 1.0
+
+
+def test_join_raw_steps_checks_ids_and_positions(tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_Q4_CAPTURA_TAPS_MIN_GB", "0")
+    seq = list(range(1000, 1010))
+    (tmp_path / cap.ARMADO).write_text("3")
+    partes = []
+    for a, b in ((0, 6), (6, 7), (7, 8), (8, 9), (9, 10)):   # (9, 10): cut request
+        buf = torch.randn(b - a, 2, 16).to(torch.bfloat16)
+        cap.despues(torch.tensor(seq[a:b]), torch.arange(a, b), b - a, buf=buf,
+                    destino=tmp_path, rango=0)
+        partes.append(buf[max(0, 3 - a):])
+    taps = C.juntar_crudo(tmp_path, seq, 3, 5)
+    esperado = torch.cat(partes[:-1])[2:]
+    assert torch.equal(taps[:-1], esperado) and not taps[-1].any()
+    assert taps.shape[0] == len(seq) - 5
+    assert not list(tmp_path.glob("c_*"))          # consumed
+    cap.despues(torch.tensor(seq[3:9]), torch.arange(3, 9), 6,
+                buf=torch.zeros(6, 2, 16, dtype=torch.bfloat16), destino=tmp_path,
+                rango=0)
+    with pytest.raises(ValueError, match="ids"):
+        C.juntar_crudo(tmp_path, [0] * 10, 3, 3)
 
 # ----------------------------------------------------------------- datos
 
@@ -195,25 +274,6 @@ def test_generation_prompts_are_not_the_served_battery():
         for texto in lista:
             assert all(s[:60] not in texto and texto[:60] not in s for s in servidos)
     assert all(i < len(T.GRUPOS[g]) for g, i in T.APARTADOS)
-
-
-def test_join_raw_steps_checks_ids_and_positions(tmp_path, monkeypatch):
-    monkeypatch.setenv("VLLM_Q4_CAPTURA_TAPS_MIN_GB", "0")
-    seq = list(range(1000, 1010))
-    (tmp_path / cap.ARMADO).write_text("3")
-    partes = []
-    for a, b in ((0, 6), (6, 10)):
-        buf = torch.randn(b - a, 2, 16).to(torch.bfloat16)
-        cap.despues(buf, torch.tensor(seq[a:b]), torch.arange(a, b),
-                    torch.tensor([0, b - a]), destino=tmp_path, rango=0)
-        partes.append(buf[max(0, 3 - a):])
-    taps = C.juntar_crudo(tmp_path, seq, 3)
-    assert torch.equal(taps, torch.cat(partes))
-    assert not list(tmp_path.glob("c_*"))          # consumed
-    cap.despues(torch.zeros(7, 2, 16, dtype=torch.bfloat16), torch.tensor(seq[3:]),
-                torch.arange(3, 10), torch.tensor([0, 7]), destino=tmp_path, rango=0)
-    with pytest.raises(ValueError, match="ids"):
-        C.juntar_crudo(tmp_path, [0] * 10, 3)
 
 
 def test_plan_order_puts_held_out_first():
@@ -341,6 +401,19 @@ def test_tv_ce_loss():
     assert float(ce) > 5                    # 0.25 * 30
 
 
+def test_sampling_transforms_of_the_offline_acceptance():
+    """crudo = renormalised top-16; ficha keeps the nucleus up to 0.95; agente
+    (T 0.35) sharpens it."""
+    lp = torch.log(torch.tensor([[0.6, 0.3, 0.06, 0.04]]))
+    assert torch.allclose(E.procesar(lp, 1.0, 1.0), torch.exp(lp))
+    ficha = E.procesar(lp, 1.0, 0.95)
+    assert ficha[0, 3] == 0 and torch.allclose(ficha[0, :3], torch.tensor(
+        [0.6, 0.3, 0.06]) / 0.96)
+    agente = E.procesar(lp, 0.35, 0.95)
+    assert agente[0, 0] > 0.85 and agente[0, 2:].sum() == 0
+    assert set(E.MUESTREOS) == {"crudo", "ficha", "agente"}
+
+
 def test_anchors_start_at_the_first_generated_token(mundo):
     ruta = D.listar_muestras(mundo.datos / "t" / "captura")[1]
     mu = E.Muestra(ruta, "cpu")
@@ -407,3 +480,14 @@ def test_borrador_option_picks_the_served_draft(tmp_path):
     a.modo = "base"
     with pytest.raises(SystemExit, match="solo con dflash"):
         llaves_q4.validar(a, False, datos)
+    # offered only where it is served; elsewhere argparse refuses it
+    import argparse
+
+    for con in (True, False):
+        ap = argparse.ArgumentParser(exit_on_error=False)
+        llaves_q4.agregar(ap, con_borrador=con)
+        if con:
+            assert ap.parse_args(["--borrador", "X"]).borrador == "X"
+        else:
+            with pytest.raises((argparse.ArgumentError, SystemExit)):
+                ap.parse_args(["--borrador", "X"])

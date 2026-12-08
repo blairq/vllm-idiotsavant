@@ -1016,13 +1016,6 @@ class Qwen4ExpForCausalLM(
         )
         if _volcado.ACTIVO:
             _volcado.cerrar()
-        if _captura.ACTIVO:  # [Q4 captura taps] fuera del tronco compilado
-            _captura.despues(
-                self.model._captura_buf,
-                input_ids,
-                positions,
-                kwargs.get("query_start_loc"),
-            )
         return salida
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -1365,13 +1358,6 @@ class Qwen4ExpForConditionalGeneration(
         )
         if _volcado.ACTIVO:
             _volcado.cerrar()
-        if _captura.ACTIVO:  # [Q4 captura taps] fuera del tronco compilado
-            _captura.despues(
-                self.language_model.model._captura_buf,
-                input_ids,
-                positions,
-                kwargs.get("query_start_loc"),
-            )
         if inputs_embeds is not None and get_pp_group().is_first_rank:
             self._clear_deepstack_input_embeds(inputs_embeds.size(0))
         return hidden_states

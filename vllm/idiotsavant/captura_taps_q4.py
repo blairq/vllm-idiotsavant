@@ -1,27 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 """Captura de los taps del borrador DFlash2 con el Qwen4 servido SIN especular
-(``VLLM_Q4_CAPTURA_TAPS=DIR``), para reentrenar el borrador (DECISIONES fila 48).
+(``VLLM_Q4_CAPTURA_TAPS=DIR``), para reentrenar el borrador (DECISIONES fila 49).
 
 Sin especulacion el runner no pide taps (``aux_hidden_state_layers`` vacio). Con la
 variable, ``Qwen4ExpModel`` toma en las capas ``target_layer_ids + 1`` (por defecto
 19, 23, 27, 31 y 35 + 1, ``VLLM_Q4_CAPTURA_TAPS_CAPAS`` las cambia) la senal
 ``attn_in_next`` (la de ``_tap_hc``: la entrada de la atencion releida en bf16 con la
-HC int8), la copia a un buffer fijo ``[filas, capas, oculto]`` dentro del tronco
-compilado (una copia, valida tambien en un grafo por piezas, como el buffer del MTP) y,
-fuera del tronco, ``despues`` escribe el paso en ``DIR``.
+HC int8) y la copia a un buffer fijo ``[filas, capas, oculto]`` dentro del tronco
+compilado (una copia a una direccion fija: vale en los grafos CUDA por piezas y en los
+enteros del decode, como el buffer del MTP).
 
-Solo escribe si existe ``DIR/armado`` (lo crea y lo borra la herramienta alrededor de
-cada pedido: el arranque, el perfilado y la generacion no escriben; trae la primera
-posicion que interesa, las de antes no se escriben), si el paso tiene mas de una fila
-(prefill) y desde el rango 0 de TP (los taps son iguales en los dos: el residuo esta
-replicado). Un archivo por paso con filas, ``DIR/c_NNNNNNNN.safetensors``, con
+``despues`` lo llama ``ModelRunner.sample`` (runner V2) en cada paso, despues del
+forward y fuera de todo grafo, con las filas reales del lote (``num_tokens``): asi se
+capturan el prefill del prompt y cada paso de decode de la generacion, el camino que
+se sirve. Solo escribe si existe ``DIR/armado`` (lo crea y lo borra la herramienta
+alrededor de cada pedido; trae la primera posicion que interesa, las de antes no se
+escriben) y desde el rango 0 de TP (el residuo esta replicado). Un archivo por paso
+con filas, ``DIR/c_NNNNNNNN.safetensors``, con
 
     taps  bf16  [T', capas, oculto]
     ids   int64 [T']   los input_ids (la herramienta los compara con el pedido)
     pos   int64 [T']   sus posiciones
 
 Si el disco de ``DIR`` baja de ``VLLM_Q4_CAPTURA_TAPS_MIN_GB`` (60) GB libres, error:
-no sigue callado. Apagada (variable vacia) no se crea el buffer ni cambia la traza.
+no sigue callado. Apagada (variable vacia) no se crea el buffer, la traza del tronco
+es la de siempre y el runner no llama nada.
 """
 
 from __future__ import annotations
@@ -71,6 +74,7 @@ def preparar(n_capas: int, oculto: int, filas: int,
     """El mapa de capas y el buffer, en el dispositivo por defecto (el del modelo)."""
     mapa = ids_del_modelo(capas_pedidas(), n_capas)
     buf = torch.zeros(filas, len(mapa), oculto, dtype=dtype)
+    _estado["buf"] = buf
     return mapa, buf
 
 
@@ -106,22 +110,19 @@ def libre_gb(destino: pathlib.Path) -> float:
     return shutil.disk_usage(destino).free / 1e9
 
 
-def despues(buf: torch.Tensor | None, input_ids: torch.Tensor | None,
-            positions: torch.Tensor, qsl: torch.Tensor | None,
-            destino: pathlib.Path | None = None, rango: int | None = None
-            ) -> pathlib.Path | None:
-    """Fuera del tronco: escribe las filas reales del paso si toca. Devuelve la ruta
-    escrita o None."""
-    if buf is None or input_ids is None or _capturando():
+def despues(input_ids: torch.Tensor, positions: torch.Tensor, t: int,
+            buf: torch.Tensor | None = None, destino: pathlib.Path | None = None,
+            rango: int | None = None) -> pathlib.Path | None:
+    """Fuera de los grafos, despues del forward: escribe las ``t`` filas reales del
+    paso (prefill o decode) si toca. Devuelve la ruta escrita o None."""
+    buf = _estado.get("buf") if buf is None else buf
+    if buf is None or t <= 0 or _capturando():
         return None
     destino = destino or carpeta()
     if (_rango() if rango is None else rango) != 0:
         return None
     desde = armado(destino)
     if desde is None:
-        return None
-    t = int(qsl[-1].item()) if qsl is not None and qsl.numel() else input_ids.shape[0]
-    if t <= 1:
         return None
     pos = (positions if positions.dim() == 1 else positions[0])[:t].to(torch.int64)
     filas = torch.nonzero(pos >= desde).flatten()

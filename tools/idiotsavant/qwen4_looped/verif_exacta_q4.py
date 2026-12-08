@@ -429,7 +429,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--esfuerzo", choices=("low", "high"),
                     help="reasoning_effort de la plantilla en las ventanas (por "
                     "defecto high: DECISIONES 42)")
-    llaves_q4.agregar(ap)
+    llaves_q4.agregar(ap, con_borrador=True)
     return ap
 
 

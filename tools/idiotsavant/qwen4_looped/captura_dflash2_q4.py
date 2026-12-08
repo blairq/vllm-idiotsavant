@@ -1,25 +1,29 @@
 """Captura para reentrenar el borrador DFlash2 contra el Qwen4 servido SIN DFlash2
-(DECISIONES filas 29 y 48).
+(DECISIONES filas 29 y 49).
 
     captura_dflash2_q4.py planear [--fuentes opencode,pensar,textos] [--rep-pensar 2]
         [--rep-textos 3] [--salida DIR]       (CPU: por lanzar_q4.py herramienta)
     captura_dflash2_q4.py capturar --candidata [--salida DIR] [--tope-gb 40] --fondo
 
 ``planear`` (CPU, sin placa) junta las secuencias (dflash2_datos): las sesiones de
-opencode grabadas (prompt y respuesta en ids, ya generadas por la candidata), y los
-prompts a generar (tareas de pensar_q4 y dflash2_textos, reasoning_effort high);
+opencode grabadas (el prompt en ids; la respuesta grabada solo da el largo para el
+plan: se regenera), y los prompts de pensar_q4 y dflash2_textos (reasoning_effort
+high);
 aparta las de comparacion, ordena (apartadas primero, el resto mezclado con semilla
 fija, para que cortar por disco deje las proporciones) y escribe ``plan.jsonl``.
 Filas por grupo (secuencias, apartadas, tokens de prompt y de respuesta, posiciones a
 guardar y GB) y la cuenta contra el disco (estimada para las que faltan generar).
 
 ``capturar`` (placa, candado): levanta la candidata en modo base (sin especular) con
-``VLLM_Q4_CAPTURA_TAPS=SALIDA/crudo``. Por secuencia: si no tiene respuesta, la
-genera (muestreo de la ficha, semilla fija por secuencia, ``generadas.jsonl``); arma
-``crudo/armado`` con la primera posicion a guardar, pide prompt + respuesta con
-``max_tokens`` 1 y ``prompt_logprobs`` 16, desarma, junta los archivos del paso
-(ids y posiciones contra la secuencia: si no coinciden, MAL y corta) y escribe la
-muestra ``m_<id>.safetensors`` (dflash2_datos). Se puede retomar: salta las
+``VLLM_Q4_CAPTURA_TAPS=SALIDA/crudo``. Todo sale del camino que se sirve: por
+secuencia arma ``crudo/armado`` (desde P - 2048), GENERA la respuesta por decode
+(ficha de Qwen con semilla por secuencia; opencode con ``--temperatura-agente`` 0,35)
+con ``logprobs`` 16 y desarma. El runner escribe los taps del prefill del prompt y de
+cada paso de decode; los objetivos son el top-16 crudo de cada paso. Junta los
+archivos (ids y posiciones contra la secuencia: si no coinciden, MAL y corta) y
+escribe la muestra ``m_<id>.safetensors`` (dflash2_datos). No hay segundo pase por
+prefill: en la candidata prefill y decode difieren (KL media 2,9e-2 fila a fila).
+Se puede retomar: salta las
 muestras hechas. Para si el disco baja de ``--min-libre`` GB (60) o si lo escrito
 pasa ``--tope-gb``.
 """
@@ -177,21 +181,13 @@ def leer_plan(salida: pathlib.Path) -> list[D.Item]:
         return [D.Item(**json.loads(x)) for x in f if x.strip()]
 
 
-def leer_generadas(salida: pathlib.Path) -> dict[str, list[int]]:
-    ruta = salida / "generadas.jsonl"
-    out: dict[str, list[int]] = {}
-    if ruta.is_file():
-        with open(ruta) as f:
-            for linea in f:
-                if linea.strip():
-                    d = json.loads(linea)
-                    out[d["id"]] = d["resp"]
-    return out
 
-
-def juntar_crudo(crudo: pathlib.Path, seq: list[int], ini: int):
-    """Los taps [L - ini, capas, oculto] de los archivos del pedido, validados contra
-    la secuencia (ids y posiciones ini .. L-1, en orden y sin huecos)."""
+def juntar_crudo(crudo: pathlib.Path, seq: list[int], desde: int, ini: int):
+    """Los taps [L - ini, capas, oculto] de los pasos del pedido (prefill del prompt y
+    un paso de decode por token generado), validados contra la secuencia: posiciones
+    ``desde`` .. L-2 en orden y sin huecos, y sus ids. El ultimo token generado no se
+    procesa (no hay paso despues): su fila va en cero y no es ancla ni contexto de
+    ninguna. Lo de despues de L-2 (un pedido cortado) se descarta."""
     import torch
     from safetensors.torch import load_file
 
@@ -203,50 +199,74 @@ def juntar_crudo(crudo: pathlib.Path, seq: list[int], ini: int):
     ids = torch.cat([p["ids"] for p in partes])
     pos = torch.cat([p["pos"] for p in partes])
     L = len(seq)
-    esperadas = torch.arange(ini, L)
+    dentro = pos <= L - 2
+    taps, ids, pos = taps[dentro], ids[dentro], pos[dentro]
+    esperadas = torch.arange(desde, L - 1)
     if pos.shape != esperadas.shape or not torch.equal(pos, esperadas):
         raise ValueError(f"posiciones {pos[:3].tolist()}..{pos[-3:].tolist()} "
-                         f"({pos.numel()}), se esperaban {ini}..{L - 1}")
-    if not torch.equal(ids, torch.tensor(seq[ini:], dtype=torch.int64)):
-        malas = int((ids != torch.tensor(seq[ini:])).sum())
+                         f"({pos.numel()}), se esperaban {desde}..{L - 2}")
+    if not torch.equal(ids, torch.tensor(seq[desde: L - 1], dtype=torch.int64)):
+        malas = int((ids != torch.tensor(seq[desde: L - 1])).sum())
         raise ValueError(f"{malas} ids del paso distintos de la secuencia")
     for p in archivos:
         p.unlink()
-    return taps
+    return torch.cat([taps[ini - desde:], taps.new_zeros(1, *taps.shape[1:])])
 
 
-def capturar_uno(s, item: D.Item, crudo: pathlib.Path, k: int, tope: float):
-    import kl_servido_q4
-
-    seq = item.prompt + item.resp
-    ini, _ = D.tramo(len(item.prompt), len(seq))
-    for p in crudo.glob("c_*.safetensors"):
-        p.unlink()
-    (crudo / "armado").write_text(str(ini))
-    try:
-        r = s._post("/v1/completions", {
-            "model": "q4", "prompt": seq, "max_tokens": 1, "temperature": 0,
-            "prompt_logprobs": k, "return_token_ids": True,
-        }, tope)
-    finally:
-        (crudo / "armado").unlink(missing_ok=True)
-    c = r["choices"][0]
-    eco = c.get("prompt_token_ids") or []
-    if list(eco) != seq:
-        raise ValueError(f"eco del prompt distinto ({len(eco)} de {len(seq)} ids)")
-    tops = kl_servido_q4.de_respuesta(c.get("prompt_logprobs") or [], seq, k)
-    taps = juntar_crudo(crudo, seq, ini)
-    return D.armar_muestra(item, ini, taps, tops)
-
-
-def generar(s, item: D.Item, a) -> dict:
+def muestreo_de(item: D.Item, a) -> dict:
+    """La ficha de Qwen (T 1, top_p 0,95, top_k 20) con semilla por secuencia; los
+    pedidos de agente (opencode) con ``--temperatura-agente`` (0,35, la del dueno con
+    agentes)."""
     import pruebas_q4
 
-    muestreo = {**pruebas_q4.FICHA, "seed": SEMILLA + item.semilla}
-    limite = time.perf_counter() + a.tope_generar
-    r = s.generar(item.id, item.prompt, a.max_tokens, limite, muestreo=muestreo)
-    return {"id": item.id, "resp": r["ids"], "cortado": r["cortado"],
-            "tg": r["tg"]}
+    m = {**pruebas_q4.FICHA, "seed": SEMILLA + item.semilla}
+    if item.grupo == "agente":
+        m["temperature"] = a.temperatura_agente
+    return m
+
+
+def tops_de(top: list[dict[int, float]], P: int, L: int, k: int) -> dict:
+    """El top-k de cada paso de decode (el que genero el token P + i) a la fila
+    P - 1 + i; las filas del prompt van en cero (no tienen perdida)."""
+    import numpy as np
+
+    if len(top) != L - P:
+        raise ValueError(f"{len(top)} pasos con logprobs para {L - P} tokens")
+    top_ids = np.zeros((L - 1, k), np.int32)
+    top_lp = np.full((L - 1, k), -30.0, np.float32)
+    for i, d in enumerate(top):
+        filas = sorted(((float(v), int(t)) for t, v in d.items()), reverse=True)[:k]
+        if len(filas) < k:
+            raise ValueError(f"paso {i}: {len(filas)} de {k} en el top")
+        top_ids[P - 1 + i] = [t for _, t in filas]
+        top_lp[P - 1 + i] = [v for v, _ in filas]
+    return {"top_ids": top_ids, "top_lp": top_lp}
+
+
+def capturar_uno(s, item: D.Item, crudo: pathlib.Path, a):
+    """Genera la respuesta por decode (sin especular) con la captura armada desde el
+    contexto que puede hacer falta, y arma la muestra: taps del prefill del prompt y
+    de cada paso de decode, objetivos = el top-16 crudo de cada paso (logprobs)."""
+    P = len(item.prompt)
+    desde = max(0, P - D.CONTEXTO)
+    for p in crudo.glob("c_*.safetensors"):
+        p.unlink()
+    (crudo / "armado").write_text(str(desde))
+    try:
+        limite = time.perf_counter() + a.tope_generar
+        r = s.generar(item.id, item.prompt, a.max_tokens, limite, logprobs=K,
+                      muestreo=muestreo_de(item, a))
+    finally:
+        (crudo / "armado").unlink(missing_ok=True)
+    gen = list(r["ids"])
+    if len(gen) < 2:
+        return None, r
+    seq = item.prompt + gen
+    tops = tops_de(r["top"], P, len(seq), K)
+    ini, _ = D.tramo(P, len(seq))
+    taps = juntar_crudo(crudo, seq, desde, ini)
+    item.resp = gen
+    return D.armar_muestra(item, ini, taps, tops), r
 
 
 def revisar_captura(log: pathlib.Path, panel) -> None:
@@ -285,11 +305,10 @@ def capturar(a, datos: pathlib.Path) -> None:
         candado_gpu.tomar_en_panel(panel, "captura_dflash2_q4")
         candado_gpu.revisar_placas(panel)
         hechas = {p.name for p in D.listar_muestras(salida)}
-        generadas = leer_generadas(salida)
         faltan = [x for x in items if D.nombre_muestra(x.id) not in hechas]
         panel.anotar(f"plan         {len(items)} secuencias, {len(hechas)} ya "
-                     f"capturadas, {len(faltan)} por hacer; {len(generadas)} "
-                     f"respuestas ya generadas; libre {libre_gb(salida):.0f} GB")
+                     f"capturadas, {len(faltan)} por hacer; libre "
+                     f"{libre_gb(salida):.0f} GB")
         llaves_q4.prender(a, False, datos)
         os.environ["VLLM_Q4_CAPTURA_TAPS"] = str(crudo)
         os.environ["VLLM_Q4_CAPTURA_TAPS_MIN_GB"] = str(a.min_libre)
@@ -307,49 +326,40 @@ def capturar(a, datos: pathlib.Path) -> None:
         escrito = sum(p.stat().st_size for p in D.listar_muestras(salida)) / 1e9
         total = {"pos": 0, "perdida": 0, "muestras": 0, "gen": 0}
         panel.etapa("captura", None)
-        with open(salida / "generadas.jsonl", "a") as fg:
-            for i, item in enumerate(faltan, 1):
-                if item.resp is None:
-                    if item.id not in generadas:
-                        g = generar(s, item, a)
-                        fg.write(json.dumps(g) + "\n")
-                        fg.flush()
-                        generadas[item.id] = g["resp"]
-                        total["gen"] += len(g["resp"])
-                        tg = f"{g['tg']:.0f} tok/s" if g["tg"] else "-"
-                        panel.anotar(f"generada     {i}/{len(faltan)} {item.id}: "
-                                     f"{len(g['resp']):,} tokens ({tg})"
-                                     f"{', cortada' if g['cortado'] else ''}")
-                    item.resp = generadas[item.id]
-                if not item.resp:
-                    panel.anotar(f"muestra      AVISO {item.id}: respuesta vacia, "
-                                 "salteada")
-                    continue
-                pos = guardadas(item)
-                libre = libre_gb(salida)
-                if libre - pos * b / 1e9 < a.min_libre or escrito >= a.tope_gb:
-                    panel.anotar(f"disco        parado: libre {libre:.0f} GB (minimo "
-                                 f"{a.min_libre:g}), escrito {escrito:.1f} GB (tope "
-                                 f"{a.tope_gb:g})")
-                    break
-                t0 = time.time()
-                try:
-                    m = capturar_uno(s, item, crudo, K, a.tope_pedido)
-                except ValueError as e:
-                    panel.anotar(f"muestra      MAL {item.id}: {e}")
-                    raise SystemExit(f"captura de {item.id}: {e}") from None
-                ruta = D.escribir_muestra(salida, m)
-                n = m["tensores"]["tokens"].numel()
-                perd = int(m["tensores"]["perdida"].sum())
-                escrito += ruta.stat().st_size / 1e9
-                total["pos"] += n
-                total["perdida"] += perd
-                total["muestras"] += 1
-                panel.anotar(f"muestra      {i}/{len(faltan)} ok  {item.id} "
-                             f"({item.grupo}{', apartada' if item.apartado else ''}): "
-                             f"{item.largo():,} tokens, guarda {n:,} pos ({perd:,} "
-                             f"con perdida) en {time.time() - t0:.1f} s; escrito "
-                             f"{escrito:.1f} GB, libre {libre_gb(salida):.0f} GB")
+        for i, item in enumerate(faltan, 1):
+            pos = guardadas(item, a.resp_estimada)
+            libre = libre_gb(salida)
+            if libre - pos * b / 1e9 < a.min_libre or escrito >= a.tope_gb:
+                panel.anotar(f"disco        parado: libre {libre:.0f} GB (minimo "
+                             f"{a.min_libre:g}), escrito {escrito:.1f} GB (tope "
+                             f"{a.tope_gb:g})")
+                break
+            t0 = time.time()
+            try:
+                m, r = capturar_uno(s, item, crudo, a)
+            except ValueError as e:
+                panel.anotar(f"muestra      MAL {item.id}: {e}")
+                raise SystemExit(f"captura de {item.id}: {e}") from None
+            total["gen"] += r["generados"]
+            if m is None:
+                panel.anotar(f"muestra      AVISO {item.id}: {r['generados']} tokens "
+                             "generados, salteada")
+                continue
+            ruta = D.escribir_muestra(salida, m)
+            n = m["tensores"]["tokens"].numel()
+            perd = int(m["tensores"]["perdida"].sum())
+            escrito += ruta.stat().st_size / 1e9
+            total["pos"] += n
+            total["perdida"] += perd
+            total["muestras"] += 1
+            tg = f"{r['tg']:.0f} tok/s" if r["tg"] else "-"
+            panel.anotar(f"muestra      {i}/{len(faltan)} ok  {item.id} "
+                         f"({item.grupo}{', apartada' if item.apartado else ''}): "
+                         f"prompt {len(item.prompt):,}, generados {r['generados']:,} "
+                         f"por decode ({tg}{', cortada' if r['cortado'] else ''}), "
+                         f"guarda {n:,} pos ({perd:,} con perdida) en "
+                         f"{time.time() - t0:.0f} s; escrito {escrito:.1f} GB, libre "
+                         f"{libre_gb(salida):.0f} GB")
         panel.anotar(f"captura      ok  {total['muestras']} muestras nuevas, "
                      f"{total['pos']:,} posiciones ({total['perdida']:,} con perdida),"
                      f" {total['gen']:,} tokens generados; escrito {escrito:.1f} GB, "
@@ -376,8 +386,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--min-libre", type=float, default=MIN_LIBRE)
     ap.add_argument("--tope-gb", type=float, default=40.0)
     ap.add_argument("--max-tokens", type=int, default=12288)
-    ap.add_argument("--tope-generar", type=float, default=600)
-    ap.add_argument("--tope-pedido", type=float, default=600)
+    ap.add_argument("--tope-generar", type=float, default=900)
+    ap.add_argument("--temperatura-agente", type=float, default=0.35,
+                    help="temperatura de los pedidos de opencode (el resto, la ficha)")
     ap.add_argument("--url", default="http://localhost:8010")
     ap.add_argument("--carga", type=float, default=300)
     ap.add_argument("--fondo", action="store_true")

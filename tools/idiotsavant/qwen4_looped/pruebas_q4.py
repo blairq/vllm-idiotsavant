@@ -1975,7 +1975,7 @@ def parser() -> argparse.ArgumentParser:
                     help="ficha: despues de la bateria greedy, los pedidos de "
                     "velocidad otra vez con el muestreo de la ficha del Qwen4 "
                     "(T=1.0, top_p 0.95, top_k 20, semilla fija); solo dflash")
-    llaves_q4.agregar(ap)
+    llaves_q4.agregar(ap, con_borrador=True)
     return ap
 
 
