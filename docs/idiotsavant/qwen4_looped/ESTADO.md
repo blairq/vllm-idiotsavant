@@ -1592,6 +1592,12 @@ usaba las dos placas está bajado y no se levanta hasta que lo diga el dueño.
 
 ## Abierto
 
+- SK-91 (orden por experto del MoE, determinista) medido aislado el 07-12 (d70965c947,
+  `kernel_q4.py test_sk91.py --exigir-limpio --fondo`, 13 passed): 15,8 / 15,8 / 35,2 / 38,9 us
+  con T = 8 / 17 / 1502 / 2048 contra `cat` + `moe_align_block_size` 24,3 / 24,3 / 24,8 / 24,8.
+  En el prefill pierde ~10-14 us por capa (~0,4-0,6 ms por trozo de 1,5-2k tokens, ~0,3 % del
+  prefill, estimado). Pendiente menor: bajarlo (un solo SM con 1024 hilos para 18k pares:
+  probar varios bloques con conteo por bloque; el experto 256 ya se escribe directo).
 - Marlin MoE no es invariante al lugar del token ni a M (PR vllm#46639; DECISIONES
   fila 39). El orden (no determinismo entre pasadas del mismo prefill) lo arregla SK-91;
   lo otro (prefill, decode de 1 fila y verificación de 8 redondean distinto) queda para
