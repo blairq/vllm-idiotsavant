@@ -348,8 +348,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         # request's query length to include any rejected positions.
         _g150.combinar(self, aux_hidden_states, last_hidden_states, num_target_tokens, dummy_run)  # [PN150: borrador en grafo]
         if not dummy_run:  # [diag huellas]
-            _huellas_entrada(self, last_hidden_states, aux_hidden_states, num_sampled,
-                             num_rejected, last_sampled, num_reqs, num_target_tokens)
+            _hq4.entrada_borrador(self.hidden_states, last_hidden_states,
+                                  aux_hidden_states, num_sampled, num_rejected,
+                                  last_sampled, num_reqs, num_target_tokens)
 
         if dummy_run and skip_attn_for_dummy_run:
             # Memory profiling path: block_tables / kv_cache_config are not initialized.
@@ -480,22 +481,6 @@ class DFlashSpeculator(DraftModelSpeculator):
 
             _hq4.paso(get_tensor_model_parallel_rank())
         return self.draft_tokens[:num_reqs]
-
-
-def _huellas_entrada(spec, last_hidden_states, aux_hidden_states, num_sampled,
-                     num_rejected, last_sampled, num_reqs, num_target_tokens):
-    """[diag huellas] Lo que el borrador recibe del tronco en este paso, fuera del
-    grafo (VLLM_Q4_DIAG_HUELLAS; nada si esta apagada)."""
-    if not _hq4.carpeta():
-        return
-    muestreado = [num_sampled[:num_reqs], last_sampled[:num_reqs]]
-    _hq4.anotar("tronco.muestreado",
-                torch.cat([x.to(torch.int64) for x in muestreado]))
-    _hq4.anotar("tronco.rechazados", num_rejected[:num_reqs])
-    _hq4.anotar("tronco.hidden", last_hidden_states[:num_target_tokens])
-    for i, tap in enumerate(aux_hidden_states or ()):
-        _hq4.anotar(f"tronco.tap{i}", tap[:num_target_tokens])
-    _hq4.anotar("borrador.estado", spec.hidden_states[:num_target_tokens])
 
 
 @triton.jit

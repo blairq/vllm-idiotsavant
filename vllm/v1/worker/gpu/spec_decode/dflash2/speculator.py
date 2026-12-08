@@ -204,10 +204,8 @@ class DFlash2Speculator(DFlashSpeculator):
             candidate_ids, unary_logits = self.model.compute_candidates(
                 hidden_states.flatten(0, 1)
             )
-        if _hq4.carpeta():  # [diag huellas] salida de la cabeza, por cualquier camino
-            _hq4.anotar("borrador.cabeza_in", hidden_states)
-            _hq4.anotar("borrador.candidatos", candidate_ids)
-            _hq4.anotar("borrador.candidatos_val", unary_logits)
+        _hq4.cabeza_borrador(hidden_states, candidate_ids,  # [diag huellas]
+                             unary_logits)
         candidate_ids = candidate_ids.view(
             num_reqs, self.num_speculative_steps, self.selector_top_k
         )

@@ -255,11 +255,7 @@ def adelante_cuda(x, q, s, sg, gscale) -> torch.Tensor:
     _diag_espera()
     from vllm.idiotsavant import huellas_q4
 
-    if huellas_q4.carpeta():
-        quien = huellas_q4.quien()
-        huellas_q4.anotar(f"{quien}.lm_xq", xq)
-        huellas_q4.anotar(f"{quien}.lm_sx", sx)
-        huellas_q4.anotar(f"{quien}.lm_logits", y)
+    huellas_q4.lm_head(xq, sx, y)
     return y
 
 

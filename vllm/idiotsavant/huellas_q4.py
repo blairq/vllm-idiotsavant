@@ -56,7 +56,8 @@ _PALABRA = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 # estado al borrador, el borrador corre (lm_head) y propone.
 PUNTOS = (
     ("tronco.lm_xq", "tronco.lm_sx", "tronco.lm_logits",
-     "tronco.muestreado", "tronco.rechazados", "tronco.hidden")
+     "tronco.num_muestreados", "tronco.muestreado", "tronco.rechazados",
+     "tronco.hidden")
     + tuple(f"tronco.tap{i}" for i in range(8))
     + ("borrador.estado", "borrador.cabeza_in", "borrador.lm_xq", "borrador.lm_sx",
        "borrador.lm_logits", "borrador.candidatos", "borrador.candidatos_val",
@@ -258,3 +259,49 @@ def anunciar() -> None:
     _estado["visto"] = True
     log.info("[Q4 DIAG HUELLAS] dispositivo cuda:%d: huellas por paso en %s",
              torch.cuda.current_device(), carpeta())
+
+
+# ------------------------------------------------------------------ ganchos
+# Cada tensor es su propio punto: ``huella`` lo aplana, asi que ninguna forma importa
+# (ni filas vacias). Los llaman el lm_head int8 y los proponentes de DFlash/DFlash2.
+
+
+def lm_head(xq: torch.Tensor, sx: torch.Tensor, y: torch.Tensor) -> None:
+    if not carpeta():
+        return
+    q = quien()
+    anotar(f"{q}.lm_xq", xq)
+    anotar(f"{q}.lm_sx", sx)
+    anotar(f"{q}.lm_logits", y)
+
+
+def entrada_borrador(estado: torch.Tensor, last_hidden_states: torch.Tensor,
+                     aux_hidden_states, num_sampled: torch.Tensor,
+                     num_rejected: torch.Tensor, last_sampled: torch.Tensor,
+                     num_reqs: int, num_target_tokens: int) -> None:
+    """Lo que el borrador recibe del tronco en este paso (``propose``, despues de
+    combinar los taps): ``estado`` es ``spec.hidden_states``."""
+    if not carpeta():
+        return
+    anotar("tronco.num_muestreados", num_sampled[:num_reqs])
+    anotar("tronco.muestreado", last_sampled[:num_reqs])
+    anotar("tronco.rechazados", num_rejected[:num_reqs])
+    anotar("tronco.hidden", last_hidden_states[:num_target_tokens])
+    if aux_hidden_states is None:
+        taps = []
+    elif isinstance(aux_hidden_states, torch.Tensor):
+        taps = [aux_hidden_states]
+    else:
+        taps = list(aux_hidden_states)
+    for i, tap in enumerate(taps):
+        anotar(f"tronco.tap{i}", tap[:num_target_tokens])
+    anotar("borrador.estado", estado[:num_target_tokens])
+
+
+def cabeza_borrador(entrada: torch.Tensor, ids: torch.Tensor,
+                    valores: torch.Tensor) -> None:
+    if not carpeta():
+        return
+    anotar("borrador.cabeza_in", entrada)
+    anotar("borrador.candidatos", ids)
+    anotar("borrador.candidatos_val", valores)

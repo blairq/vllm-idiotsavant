@@ -167,3 +167,54 @@ def test_prendida_sin_carpeta_es_error(monkeypatch):
     monkeypatch.delenv(hq.CARPETA, raising=False)
     with pytest.raises(RuntimeError, match="Q4_DIAG_HUELLAS_DIR"):
         hq.carpeta()
+
+
+def _total(punto):
+    return int(hq._anillos[(None, punto)][1][0])
+
+
+@pytest.mark.parametrize("n", [0, 1, 9])
+def test_ganchos_con_las_formas_del_modelo(limpio, n):
+    """Las formas que reciben los ganchos en el servidor (corrida del 08-12 12:20:
+    ``last_sampled`` es [max_num_reqs, 1] y se juntaba con ``num_sampled``
+    [max_num_reqs] en un cat: RuntimeError al arrancar). Rango mixto, filas vacias y
+    una fila; ancho chico (la forma importa por el rango, no por el tamano)."""
+    hq._preparar(torch.device("cpu"))
+    H, R, K = 16, 4, 8
+    bf = torch.bfloat16
+    hq.entrada_borrador(
+        estado=torch.zeros(64, H, dtype=bf),
+        last_hidden_states=torch.ones(max(n, 1) + 3, H, dtype=bf),
+        aux_hidden_states=[torch.ones(max(n, 1) + 3, H, dtype=bf) for _ in range(3)],
+        num_sampled=torch.ones(R, dtype=torch.int32),
+        num_rejected=torch.zeros(R, dtype=torch.int32),
+        last_sampled=torch.zeros(R, 1, dtype=torch.int64),
+        num_reqs=1, num_target_tokens=n)
+    hq.entrada_borrador(torch.zeros(64, H, dtype=bf), torch.ones(4, H, dtype=bf), None,
+                        torch.ones(R, dtype=torch.int32),
+                        torch.zeros(R, dtype=torch.int32),
+                        torch.zeros(R, 1, dtype=torch.int64), 1, n)
+    with hq.como_borrador():
+        hq.lm_head(torch.zeros(K, H, dtype=torch.int8), torch.ones(K, 1),
+                   torch.zeros(K, 32, dtype=bf))
+    hq.lm_head(torch.zeros(max(n, 1), H, dtype=torch.int8), torch.ones(max(n, 1)),
+               torch.zeros(max(n, 1), 32, dtype=bf))
+    hq.cabeza_borrador(torch.zeros(1, K, H, dtype=bf),
+                       torch.zeros(K, 5, dtype=torch.int64), torch.zeros(K, 5))
+    hq.anotar("borrador.propuestos", torch.zeros(1, K, dtype=torch.int64))
+    for p in ("tronco.num_muestreados", "tronco.muestreado", "tronco.rechazados",
+              "tronco.hidden", "borrador.estado"):
+        assert _total(p) == 2, p
+    assert [_total(f"tronco.tap{i}") for i in range(4)] == [1, 1, 1, 0]
+    for p in ("tronco.lm_xq", "tronco.lm_sx", "tronco.lm_logits", "borrador.lm_xq",
+              "borrador.lm_sx", "borrador.lm_logits", "borrador.cabeza_in",
+              "borrador.candidatos", "borrador.candidatos_val", "borrador.propuestos"):
+        assert _total(p) == 1, p
+    filas = hq._anillos[(None, "tronco.hidden")][0]
+    assert filas[0, 2].item() == n * H  # palabras: las filas pedidas, aunque sean 0
+    # un solo tap como tensor (no lista): un punto, sin evaluar el tensor como bool
+    hq.entrada_borrador(torch.zeros(64, H, dtype=bf), torch.ones(4, H, dtype=bf),
+                        torch.ones(4, H, dtype=bf), torch.ones(R, dtype=torch.int32),
+                        torch.zeros(R, dtype=torch.int32),
+                        torch.zeros(R, 1, dtype=torch.int64), 1, n)
+    assert [_total(f"tronco.tap{i}") for i in range(2)] == [2, 1]
