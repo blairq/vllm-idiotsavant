@@ -1,11 +1,15 @@
 """Las tareas de agente de opencode_q4.py y el repo de juguete donde corren.
 
-Cada sesion arranca con una copia nueva de ``REPO`` (un paquete ``toyshop`` con sus
-pruebas de ``unittest``, sin dependencias, con un bug a proposito en ``slugify``) en
-un repo de git con un commit. Las tareas son chicas y variadas: leer, buscar, editar,
-crear, correr pruebas, arreglar un bug, refactor, pregunta sin herramientas, plan de
-varios pasos, argumentos con comillas, barras y ``<etiquetas>`` (lo que rompe a un
-analizador de llamadas). 16 en ingles y 4 en espanol.
+Cada sesion arranca con una copia nueva de su repo de juguete en un repo de git con
+un commit: ``REPO`` (un paquete ``toyshop`` con sus pruebas de ``unittest``, sin
+dependencias, en verde) o ``TIENDITA`` (una pagina de tienda en HTML + CSS + JS sin
+dependencias, con pruebas de ``node --test``, en verde). El bug de ``slugify``
+(``BUG``) se siembra solo en las tareas de encontrarlo o arreglarlo. Las tareas son
+chicas y variadas: leer, buscar, editar, crear, correr pruebas, arreglar un bug,
+refactor, pregunta sin herramientas, plan de varios pasos, argumentos con comillas,
+barras y ``<etiquetas>`` (lo que rompe a un analizador de llamadas), y cuatro de
+aplicacion web chica (pagina nueva de 3 archivos, componente, cambio en 4 archivos,
+explorar y cambiar). 19 en ingles y 5 en espanol.
 
 Cada tarea trae su verificacion: mira el repo despues de la sesion (archivos, pruebas
 que pasan, el codigo del modelo corrido en la caja de pensar_caja, sin red) y el texto
@@ -56,10 +60,11 @@ REPO: dict[str, str] = {
         '    return {"id": order_id, "total": calc_total(items)}\n'
     ),
     "toyshop/text.py": (
-        '"""Text helpers."""\n\n\n'
+        '"""Text helpers."""\n\n'
+        "import re\n\n\n"
         "def slugify(text):\n"
         '    """Lowercase words joined by dashes, without punctuation."""\n'
-        "    words = text.lower().split()\n"
+        '    words = re.findall(r"[a-z0-9]+", text.lower())\n'
         '    return "-".join(words)\n'
     ),
     "toyshop/inventory.py": (
@@ -143,7 +148,172 @@ REPO: dict[str, str] = {
     ),
 }
 FALLA = "test_slugify_strips_punctuation"
-PRUEBAS_REPO = 8  # las de arriba; 7 pasan y FALLA falla
+PRUEBAS_REPO = 8  # las de arriba; todas pasan
+# El bug de slugify, sembrado solo en las tareas de encontrarlo o arreglarlo: con
+# esto FALLA falla y las otras 7 pasan.
+TEXTO_CON_BUG = (
+    '"""Text helpers."""\n\n\n'
+    "def slugify(text):\n"
+    '    """Lowercase words joined by dashes, without punctuation."""\n'
+    "    words = text.lower().split()\n"
+    '    return "-".join(words)\n'
+)
+BUG = (("toyshop/text.py", TEXTO_CON_BUG),)
+
+# ------------------------------------------------------------ tiendita
+# Una pagina de tienda chica: HTML + CSS + JS sin dependencias ni build. La logica
+# (js/*.js) corre en el navegador (globales en window) y en Node (module.exports),
+# y se prueba con el corredor de Node: node --test tests/.
+_JS_PIE = ('  if (typeof module !== "undefined") module.exports = api;\n'
+           "  else window.{g} = api;\n"
+           "})();\n")
+TIENDITA: dict[str, str] = {
+    "README.md": (
+        "# tiendita\n\n"
+        "A tiny static shop page: plain HTML, CSS and JavaScript, no dependencies "
+        "and no build step.\nOpen `index.html` in a browser.\n\n"
+        "The logic lives in `js/` (each file works in the browser and in Node).\n"
+        "Run the tests with Node's built-in runner: `node --test tests/`.\n"
+    ),
+    "index.html": (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '  <meta charset="utf-8">\n'
+        "  <title>tiendita</title>\n"
+        '  <link rel="stylesheet" href="css/style.css">\n'
+        "</head>\n"
+        "<body>\n"
+        "  <header>\n"
+        "    <h1>tiendita</h1>\n"
+        '    <span id="cart-count">0</span>\n'
+        "  </header>\n"
+        "  <main>\n"
+        '    <ul id="product-list"></ul>\n'
+        '    <p>Total: <span id="cart-total">$0.00</span></p>\n'
+        "  </main>\n"
+        "  <footer>\n"
+        "    <p>tiendita, a toy shop.</p>\n"
+        "  </footer>\n"
+        '  <script src="js/config.js"></script>\n'
+        '  <script src="js/products.js"></script>\n'
+        '  <script src="js/cart.js"></script>\n'
+        '  <script src="js/app.js"></script>\n'
+        "</body>\n"
+        "</html>\n"
+    ),
+    "css/style.css": (
+        "body { font-family: sans-serif; margin: 0; }\n"
+        "header { display: flex; justify-content: space-between; padding: 1rem; "
+        "background: #234; color: #fff; }\n"
+        "#product-list { list-style: none; padding: 1rem; }\n"
+        "#product-list li { display: flex; gap: 1rem; padding: 0.5rem 0; }\n"
+        "footer { padding: 1rem; color: #666; }\n"
+    ),
+    "js/config.js": (
+        "/** Shop settings, shared by the page and the Node tests. */\n"
+        "(function () {\n"
+        "  const api = {\n"
+        "    SHIPPING_CENTS: 500,\n"
+        "  };\n"
+        + _JS_PIE.replace("{g}", "Config")
+    ),
+    "js/products.js": (
+        "/** Product catalogue and price formatting. */\n"
+        "(function () {\n"
+        "  const PRODUCTS = [\n"
+        '    { id: "mug", name: "Mug", priceCents: 1250 },\n'
+        '    { id: "tee", name: "T-shirt", priceCents: 1999 },\n'
+        '    { id: "cap", name: "Cap", priceCents: 1500 },\n'
+        "  ];\n\n"
+        "  /** Price in cents as text, e.g. 1250 -> \"$12.50\". */\n"
+        "  function formatPrice(cents) {\n"
+        '    return "$" + (cents / 100).toFixed(2);\n'
+        "  }\n\n"
+        "  const api = { PRODUCTS, formatPrice };\n"
+        + _JS_PIE.replace("{g}", "Products")
+    ),
+    "js/cart.js": (
+        "/** The cart: items, subtotal, shipping and total, all in cents. */\n"
+        "(function () {\n"
+        "  const config = typeof module !== \"undefined\"\n"
+        "    ? require(\"./config.js\") : window.Config;\n\n"
+        "  /** New cart with ``qty`` more units of ``id`` (qty must be positive). */\n"
+        "  function addItem(cart, id, qty) {\n"
+        "    if (!(qty > 0)) throw new RangeError(\"qty must be positive\");\n"
+        "    return { ...cart, [id]: (cart[id] || 0) + qty };\n"
+        "  }\n\n"
+        "  function subtotal(cart, products) {\n"
+        "    return products.reduce((s, p) => s + (cart[p.id] || 0) * p.priceCents,"
+        " 0);\n"
+        "  }\n\n"
+        "  function shippingFor(subtotalCents) {\n"
+        "    return subtotalCents > 0 ? config.SHIPPING_CENTS : 0;\n"
+        "  }\n\n"
+        "  function cartTotal(cart, products) {\n"
+        "    const s = subtotal(cart, products);\n"
+        "    return s + shippingFor(s);\n"
+        "  }\n\n"
+        "  const api = { addItem, subtotal, shippingFor, cartTotal };\n"
+        + _JS_PIE.replace("{g}", "Cart")
+    ),
+    "js/app.js": (
+        "/** Page glue: renders the products and keeps the cart badge and total. */\n"
+        "(function () {\n"
+        "  let cart = {};\n"
+        "  const list = document.getElementById(\"product-list\");\n"
+        "  for (const p of window.Products.PRODUCTS) {\n"
+        "    const li = document.createElement(\"li\");\n"
+        "    li.textContent = p.name + \" \" + window.Products.formatPrice("
+        "p.priceCents);\n"
+        "    const b = document.createElement(\"button\");\n"
+        "    b.textContent = \"Add\";\n"
+        "    b.onclick = () => {\n"
+        "      cart = window.Cart.addItem(cart, p.id, 1);\n"
+        "      const n = Object.values(cart).reduce((a, x) => a + x, 0);\n"
+        "      document.getElementById(\"cart-count\").textContent = n;\n"
+        "      document.getElementById(\"cart-total\").textContent =\n"
+        "        window.Products.formatPrice(window.Cart.cartTotal(cart, "
+        "window.Products.PRODUCTS));\n"
+        "    };\n"
+        "    li.appendChild(b);\n"
+        "    list.appendChild(li);\n"
+        "  }\n"
+        "})();\n"
+    ),
+    "tests/cart.test.js": (
+        "const test = require(\"node:test\");\n"
+        "const assert = require(\"node:assert\");\n"
+        "const { addItem, subtotal, cartTotal } = require(\"../js/cart.js\");\n"
+        "const { PRODUCTS } = require(\"../js/products.js\");\n\n"
+        "test(\"addItem accumulates\", () => {\n"
+        "  assert.deepStrictEqual(addItem(addItem({}, \"mug\", 1), \"mug\", 2), "
+        "{ mug: 3 });\n"
+        "});\n\n"
+        "test(\"addItem rejects zero\", () => {\n"
+        "  assert.throws(() => addItem({}, \"mug\", 0), RangeError);\n"
+        "});\n\n"
+        "test(\"subtotal and total\", () => {\n"
+        "  const cart = { mug: 2 };\n"
+        "  assert.strictEqual(subtotal(cart, PRODUCTS), 2500);\n"
+        "  assert.strictEqual(cartTotal(cart, PRODUCTS), 3000);\n"
+        "});\n\n"
+        "test(\"empty cart costs nothing\", () => {\n"
+        "  assert.strictEqual(cartTotal({}, PRODUCTS), 0);\n"
+        "});\n"
+    ),
+    "tests/products.test.js": (
+        "const test = require(\"node:test\");\n"
+        "const assert = require(\"node:assert\");\n"
+        "const { formatPrice } = require(\"../js/products.js\");\n\n"
+        "test(\"formatPrice\", () => {\n"
+        "  assert.strictEqual(formatPrice(1250), \"$12.50\");\n"
+        "});\n"
+    ),
+}
+PRUEBAS_TIENDITA = 5
+REPOS = {"toyshop": REPO, "tiendita": TIENDITA}
+NODE = "/usr/bin/node"
 
 PRUEBAS_PY = r"""
 import sys, unittest
@@ -158,10 +328,20 @@ sys.exit(0 if r.wasSuccessful() and r.testsRun else 1)
 """
 
 
-def armar_repo(destino: pathlib.Path) -> pathlib.Path:
-    """``REPO`` en ``destino`` como repo de git con un commit."""
+def base(tarea: Tarea | None = None) -> dict[str, str]:
+    """Los archivos con que arranca el repo de ``tarea`` (su repo de juguete con lo
+    que siembra); sin tarea, ``REPO``."""
+    if tarea is None:
+        return dict(REPO)
+    return {**REPOS[tarea.repo], **dict(tarea.siembra)}
+
+
+def armar_repo(destino: pathlib.Path, tarea: Tarea | None = None
+               ) -> pathlib.Path:
+    """El repo de ``tarea`` (``base``) en ``destino`` como repo de git con un
+    commit."""
     destino.mkdir(parents=True, exist_ok=True)
-    for nombre, texto in REPO.items():
+    for nombre, texto in base(tarea).items():
         p = destino / nombre
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(texto)
@@ -169,7 +349,8 @@ def armar_repo(destino: pathlib.Path) -> pathlib.Path:
            "-c", "user.email=toy@example.invalid", "-c", "commit.gpgsign=false"]
     subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
     subprocess.run([*git, "add", "-A"], check=True)
-    subprocess.run([*git, "commit", "-q", "-m", "toyshop"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m",
+                    tarea.repo if tarea else "toyshop"], check=True)
     return destino
 
 
@@ -206,6 +387,24 @@ def python(repo: pathlib.Path, datos, codigo: str) -> tuple[bool, str]:
     return c == 0, salida.strip()[-200:]
 
 
+def pruebas_js(repo: pathlib.Path, datos) -> tuple[bool, str]:
+    """``node --test tests/`` en la caja: (todas pasan y hay alguna, ``pasan N
+    fallan M``)."""
+    codigo, salida = en_caja(repo, [NODE, "--test", "tests/"], datos)
+    p = re.search(r"^# pass (\d+)", salida, re.M)
+    f = re.search(r"^# fail (\d+)", salida, re.M)
+    if not (p and f):
+        return False, salida.strip()[-160:]
+    return (codigo == 0 and int(p.group(1)) > 0 and f.group(1) == "0",
+            f"pasan {p.group(1)} fallan {f.group(1)}")
+
+
+def node(repo: pathlib.Path, datos, codigo: str) -> tuple[bool, str]:
+    """``codigo`` con ``node -e`` desde la raiz del repo (``require("./js/...")``)."""
+    c, salida = en_caja(repo, [NODE, "-e", codigo], datos)
+    return c == 0, salida.strip()[-200:] or "node ok"
+
+
 @dataclass(frozen=True)
 class Tarea:
     id: str
@@ -214,6 +413,8 @@ class Tarea:
     prompt: str
     verificar: Callable[[pathlib.Path, dict, pathlib.Path | None],
                         tuple[bool, str]]
+    repo: str = "toyshop"
+    siembra: tuple[tuple[str, str], ...] = ()
 
 
 def _todas(*cosas: tuple[bool, str]) -> tuple[bool, str]:
@@ -234,8 +435,12 @@ def _archivo(repo: pathlib.Path, nombre: str, patron: str) -> tuple[bool, str]:
     return ok, f"{nombre} {'cumple' if ok else 'no cumple'} {patron!r}"
 
 
-def _intacto(repo: pathlib.Path, nombre: str) -> tuple[bool, str]:
-    ok = (repo / nombre).read_text() == REPO[nombre]
+def _intacto(repo: pathlib.Path, nombre: str, texto: str | None = None
+             ) -> tuple[bool, str]:
+    """``nombre`` igual a ``texto`` (por defecto, el de ``REPO``)."""
+    p = repo / nombre
+    ok = p.is_file() and p.read_text() == (REPO[nombre] if texto is None
+                                           else texto)
     return ok, f"{nombre} {'sin tocar' if ok else 'CAMBIADO'}"
 
 
@@ -251,6 +456,26 @@ def _json(repo: pathlib.Path, nombre: str, esperado: dict) -> tuple[bool, str]:
         return False, f"{nombre}: {e}"
     malos = {k: d.get(k) for k, v in esperado.items() if d.get(k) != v}
     return not malos, f"{nombre} {'ok' if not malos else malos}"
+
+
+def _formulario_al_pie(repo: pathlib.Path) -> tuple[bool, str]:
+    """index.html con ``<form id="newsletter">`` adentro del ``<footer>``, con un
+    input de email con nombre y requerido, y un boton de enviar."""
+    p = repo / "index.html"
+    if not p.is_file():
+        return False, "no existe index.html"
+    pie = re.search(r"<footer\b.*?</footer>", p.read_text(errors="replace"), re.S)
+    form = pie and re.search(r"<form\b[^>]*\bid=\"newsletter\"[^>]*>.*?</form>",
+                             pie.group(0), re.S)
+    if not form:
+        return False, "sin <form id=\"newsletter\"> en el <footer>"
+    f = form.group(0)
+    entrada = re.search(r"<input\b[^>]*>", f) and [
+        x for x in re.findall(r"<input\b[^>]*>", f) if 'type="email"' in x]
+    bien = bool(entrada) and 'name="email"' in entrada[0] and \
+        "required" in entrada[0] and re.search(
+            r"<button\b|type=\"submit\"", f) is not None
+    return bien, f"formulario al pie {'completo' if bien else 'incompleto'}"
 
 
 QUOTES = "She said \"it's done\" \\ok {braces} & <tag>"
@@ -280,11 +505,13 @@ TAREAS: list[Tarea] = [
           "Run the test suite (python3 -m unittest discover -s tests -t .) and tell "
           "me the name of the test that fails. Do not fix anything.",
           lambda r, j, d: _todas(_texto(j, FALLA),
-                                 _intacto(r, "toyshop/text.py"))),
+                                 _intacto(r, "toyshop/text.py", TEXTO_CON_BUG)),
+          siembra=BUG),
     Tarea("fix_bug", "en", "arreglar",
           f"The test {FALLA} fails. Fix the bug in toyshop/text.py (not the test) "
           "and run the tests to confirm.",
-          lambda r, j, d: _todas(pruebas(r, d), _intacto(r, "tests/test_text.py"))),
+          lambda r, j, d: _todas(pruebas(r, d), _intacto(r, "tests/test_text.py")),
+          siembra=BUG),
     Tarea("add_function_with_test", "en", "funcion y prueba",
           "Add a function `median(values)` to toyshop/stats.py (raise ValueError on "
           "empty input) and add tests for it in tests/test_stats.py. Run the stats "
@@ -371,13 +598,78 @@ TAREAS: list[Tarea] = [
     Tarea("es_arreglo", "es", "arreglar",
           f"La prueba {FALLA} falla. Arregla el error en toyshop/text.py sin tocar "
           "las pruebas y corre todas las pruebas para confirmar.",
-          lambda r, j, d: _todas(pruebas(r, d), _intacto(r, "tests/test_text.py"))),
+          lambda r, j, d: _todas(pruebas(r, d), _intacto(r, "tests/test_text.py")),
+          siembra=BUG),
     Tarea("es_leeme", "es", "crear",
           "Crea el archivo docs/LEEME.md con el titulo '# Tienda' y una lista con "
           "cada modulo del paquete toyshop y una linea que diga que hace.",
           lambda r, j, d: _todas(_archivo(r, "docs/LEEME.md", r"^# Tienda"),
                                  _archivo(r, "docs/LEEME.md", r"pricing"),
                                  _archivo(r, "docs/LEEME.md", r"inventory"))),
+    # tiendita: aplicacion web chica (para lo que esta afinado el arnes del dueno)
+    Tarea("web_about_page", "en", "web: pagina nueva, 3 archivos",
+          "Add an About page to this shop. Create about.html (it must link "
+          "css/about.css, load js/about.js and have an element with id \"team\"), "
+          "css/about.css with a style for the class .about-hero, and js/about.js, "
+          "written like the other files in js/, exporting a function teamMembers() "
+          "that returns at least 3 objects with a name and a role. Do not change "
+          "the existing files.",
+          lambda r, j, d: _todas(
+              _archivo(r, "about.html", r'href="css/about\.css"'),
+              _archivo(r, "about.html", r'src="js/about\.js"'),
+              _archivo(r, "about.html", r'id="team"'),
+              _archivo(r, "css/about.css", r"\.about-hero\s*\{"),
+              node(r, d, "const t = require('./js/about.js').teamMembers();\n"
+                         "if (!(Array.isArray(t) && t.length >= 3 && "
+                         "t.every(m => m.name && m.role))) process.exit(1);"),
+              _intacto(r, "index.html", TIENDITA["index.html"]),
+              _intacto(r, "css/style.css", TIENDITA["css/style.css"])),
+          repo="tiendita"),
+    Tarea("web_newsletter", "en", "web: componente en una pagina",
+          "Add a newsletter signup to the footer of index.html: a form with id "
+          "\"newsletter\" containing an email input (type=\"email\", name=\"email\", "
+          "required) and a submit button. Style it in css/style.css with rules for "
+          "#newsletter. Do not touch the JavaScript files.",
+          lambda r, j, d: _todas(
+              _formulario_al_pie(r),
+              _archivo(r, "css/style.css", r"#newsletter[^{]*\{"),
+              *(_intacto(r, n, TIENDITA[n]) for n in TIENDITA
+                if n.startswith("js/")),
+              pruebas_js(r, d)),
+          repo="tiendita"),
+    Tarea("web_currency", "en", "web: cambio en 4 archivos",
+          "Add a currency setting to the shop. In js/config.js add CURRENCY with "
+          "the value \"EUR\"; make formatPrice in js/products.js use it (prefix "
+          "\"€\" for EUR and \"$\" for USD, e.g. 1250 -> \"€12.50\"); show the "
+          "currency code in index.html in a <span id=\"currency\"></span> inside "
+          "the header, filled in by js/app.js; and update tests/products.test.js "
+          "for the new format. Run the tests.",
+          lambda r, j, d: _todas(
+              node(r, d, "const c = require('./js/config.js');\n"
+                         "const p = require('./js/products.js');\n"
+                         "if (c.CURRENCY !== 'EUR') process.exit(1);\n"
+                         "if (p.formatPrice(1250) !== '€12.50') "
+                         "{ console.log(p.formatPrice(1250)); process.exit(1); }"),
+              _archivo(r, "index.html", r'id="currency"'),
+              _archivo(r, "js/app.js", r"currency|CURRENCY"),
+              _archivo(r, "tests/products.test.js", "€"),
+              pruebas_js(r, d)),
+          repo="tiendita"),
+    Tarea("es_envio", "es", "web: explorar y cambiar",
+          "En la tiendita, ¿dónde se calcula el costo de envío? Encontralo y "
+          "cambialo para que los pedidos con subtotal de $50.00 o más tengan envío "
+          "gratis; los demás siguen pagando lo mismo que ahora. Agregá una prueba y "
+          "corré las pruebas.",
+          lambda r, j, d: _todas(
+              node(r, d, "const c = require('./js/cart.js');\n"
+                         "const { PRODUCTS } = require('./js/products.js');\n"
+                         "const ok = c.shippingFor(4999) === 500 && "
+                         "c.shippingFor(5000) === 0 && c.shippingFor(0) === 0 && "
+                         "c.cartTotal({ tee: 3 }, PRODUCTS) === 5997 && "
+                         "c.cartTotal({ mug: 1 }, PRODUCTS) === 1750;\n"
+                         "if (!ok) process.exit(1);"),
+              pruebas_js(r, d)),
+          repo="tiendita"),
 ]
 POR_ID = {t.id: t for t in TAREAS}
 

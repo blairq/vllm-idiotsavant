@@ -12,8 +12,11 @@ lectura) y escribe una derivada en ``datos/t/opencode/NOMBRE/opencode.jsonc`` (f
 de git, modo 600): mismos agentes, prompts y permisos; todos los proveedores contra
 ``http://127.0.0.1:PUERTO/v1`` con el modelo servido y una clave ficticia; el
 ``reasoning_effort`` mapeado a los niveles del Qwen4 (``MAPEO``) y el muestreo del
-dueno tal cual o el de la ficha. Sin plugins ni MCP; ``share`` apagado. Si algun
-secreto o anfitrion del dueno quedara en la salida, corta sin escribir.
+dueno tal cual o el de la ficha; el ``thinking_token_budget`` del dueno viaja
+(``--presupuesto no`` lo saca). Sin plugins ni MCP; ``share`` apagado. Si algun
+secreto o anfitrion del dueno quedara en la salida, corta sin escribir. Con
+``--variante q4``, la derivada lleva los cambios de opencode_variante.py (textos
+exactos: si uno no aparece, fila ``variante`` MAL y no escribe) y ``variante.diff``.
 
 ``correr`` (placa, con candado): levanta el servidor con los analizadores
 (``--enable-auto-tool-choice --tool-call-parser P --reasoning-parser R``) o usa el que
@@ -55,6 +58,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import candado_gpu  # noqa: E402
 import opencode_juez as J  # noqa: E402
 import opencode_tareas as T  # noqa: E402
+import opencode_variante as V  # noqa: E402
 import pensar_caja  # noqa: E402
 from opencode_red import Grabador, leer_jsonl  # noqa: E402
 from panel_q4 import Panel, al_fondo, bajar, mmss  # noqa: E402
@@ -86,6 +90,7 @@ PAQUETE = "openai-compatible"
 PARSERS = ("qwen4", "qwen3_xml", "qwen3_coder")
 REASONING = ("qwen4", "qwen3")
 MUESTREOS = ("dueño", "dueno", "ficha")
+VARIANTES = ("dueño", "q4")
 MUESTREO = ("temperature", "top_p", "top_k", "min_p", "presence_penalty",
             "repetition_penalty", "frequency_penalty")
 # extraBody que queda: el muestreo, la plantilla, el streaming y el tope.
@@ -94,9 +99,17 @@ EXTRA_QUEDA = {"chat_template_kwargs", "stream_options", "max_tokens", *MUESTREO
 EXTRA_SE_VA = {
     "kv_transfer_params": "del offload de Genesis",
     "priority": "el servidor de pruebas no corre --scheduling-policy priority",
-    "thinking_token_budget": "pide --reasoning-config en el servidor",
-    "thinking_budget_message": "va con thinking_token_budget",
+    "thinking_token_budget": "--presupuesto no",
+    "thinking_budget_message": "parche de Genesis (PN85); este servidor lo ignora",
 }
+# El presupuesto de pensamiento viaja (--presupuesto si): con --reasoning-parser
+# qwen4 el servidor ya arma y prende la config de razonamiento; el rechazo de
+# vllm/v1/engine/input_processor.py es para un servidor sin analizador de
+# pensamiento.
+PRESUPUESTO = "thinking_token_budget"
+# Pasarse del presupuesto por mas de esto es MAL; llegar a menos de esto del tope
+# es un cierre forzado.
+HOLGURA_PRESUPUESTO = 8
 OPCIONES_QUEDAN = ("compatibility",)
 CLAVES_ARRIBA = ("$schema", "disabled_providers", "permission", "provider", "agent",
                  "compaction", "attachment", "experimental", "command",
@@ -227,7 +240,8 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
             xdg_datos: str = f"{CAJA}/xdg/data",
             contexto: int = CONTEXTO, historial: bool = True,
             campo: str = CAMPO_PENSAMIENTO, paquete: str = PAQUETE,
-            temperatura: float | None = None) -> tuple[dict, dict]:
+            temperatura: float | None = None, presupuesto: bool = True
+            ) -> tuple[dict, dict]:
     """(config derivada, informe). El informe tiene ``mapeo`` (una entrada por
     proveedor), ``quitados``, ``agentes`` y ``historial``.
 
@@ -238,7 +252,9 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
     ``dueño`` deja el ``npm`` del dueno (``@openrouter/ai-sdk-provider``);
     ``openai-compatible`` lo cambia por ``@ai-sdk/openai-compatible`` (solo en la
     derivada). ``temperatura``: pisa solo ``temperature`` en los perfiles con
-    pensamiento (el resto del muestreo queda; los sin pensamiento no se tocan)."""
+    pensamiento (el resto del muestreo queda; los sin pensamiento no se tocan).
+    ``presupuesto``: el ``thinking_token_budget`` del dueno viaja en los perfiles con
+    pensamiento (``informe["mapeo"][i]["presupuesto"]``)."""
     url = f"http://127.0.0.1:{puerto}/v1"
     informe: dict = {"mapeo": [], "quitados": [], "agentes": {},
                      "historial": {"si": historial, "campo": campo,
@@ -271,7 +287,7 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
                 informe["quitados"].append(f"{nombre}.options.{k}")
         extra = {}
         for k, v in extra_d.items():
-            if k in EXTRA_QUEDA:
+            if k in EXTRA_QUEDA or (k == PRESUPUESTO and presupuesto):
                 extra[k] = copy.deepcopy(v)
             else:
                 motivo = EXTRA_SE_VA.get(k, "no es de muestreo ni de la plantilla")
@@ -281,6 +297,10 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
         pensar, nivel, motivo = mapear_esfuerzo(pensar0, esfuerzo0)
         ctk["enable_thinking"], ctk["reasoning_effort"] = pensar, nivel
         pensando_de[nombre] = pensar
+        tope_dueno = extra_d.get(PRESUPUESTO)
+        if not pensar and extra.pop(PRESUPUESTO, None) is not None:
+            informe["quitados"].append(f"{nombre}.extraBody.{PRESUPUESTO} (perfil "
+                                       "sin pensamiento)")
         if muestreo == "ficha":
             for k in MUESTREO:
                 extra.pop(k, None)
@@ -293,7 +313,8 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
         informe["mapeo"].append({
             "proveedor": nombre, "dueno": [pensar0, esfuerzo0],
             "enviado": [pensar, nivel], "motivo": motivo, "muestreo": enviado,
-            "temperatura_dueno": temp_dueno, "temperatura_pisada": pisada})
+            "temperatura_dueno": temp_dueno, "temperatura_pisada": pisada,
+            "presupuesto": extra.get(PRESUPUESTO), "presupuesto_dueno": tope_dueno})
         maximo = int(extra.get("max_tokens") or 32768)
         proveedores[nombre] = {
             "name": p.get("name", nombre),
@@ -393,6 +414,30 @@ def filas_muestreo(informe: dict) -> list[str]:
     return filas
 
 
+def filas_presupuesto(informe: dict) -> list[str]:
+    """Por perfil, el ``thinking_token_budget`` del dueno y si viaja."""
+    filas = []
+    for m in informe["mapeo"]:
+        d, v = m.get("presupuesto_dueno"), m.get("presupuesto")
+        if v is not None:
+            que = f"{PRESUPUESTO} {v} viaja (el del dueño)"
+        elif d is None:
+            que = "el dueño no pone presupuesto"
+        elif not m["enviado"][0]:
+            que = f"dueño {d}, no viaja: perfil sin pensamiento"
+        else:
+            que = f"dueño {d}, no viaja (--presupuesto no)"
+        filas.append(f"presupuesto  ok  {m['proveedor']} "
+                     f"{'pensando' if m['enviado'][0] else 'sin pensar'}: {que}")
+    return filas
+
+
+def fila_variante(informe: dict) -> str:
+    v = informe.get("variante") or {}
+    return v.get("fila") or ("variante     ok  dueño: prompts, herramientas y "
+                             "permisos del dueño sin cambios")
+
+
 def filas_mapeo(informe: dict) -> list[str]:
     filas = []
     for m in informe["mapeo"]:
@@ -407,13 +452,30 @@ def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
                     servido: str, muestreo: str,
                     xdg_datos: str = f"{CAJA}/xdg/data", historial: bool = True,
                     campo: str = CAMPO_PENSAMIENTO, paquete: str = PAQUETE,
-                    temperatura: float | None = None) -> tuple[str, dict]:
+                    temperatura: float | None = None, presupuesto: bool = True,
+                    variante: str = "dueño",
+                    cambios: tuple | None = None) -> tuple[str, dict]:
+    """Escribe la derivada en ``destino`` (modo 600). Con ``variante`` ``q4``, la
+    reescribe con opencode_variante.py (``cambios``: los reemplazos, por defecto
+    ``CAMBIOS``) y deja ``variante.diff`` al lado; si un texto a reemplazar no esta,
+    ``VarianteMal`` con la fila y no escribe nada."""
     dueno = leer_jsonc(origen)
     config, informe = derivar(dueno, puerto, servido, muestreo, xdg_datos,
                               historial=historial, campo=campo, paquete=paquete,
-                              temperatura=temperatura)
+                              temperatura=temperatura, presupuesto=presupuesto)
+    diff = None
+    informe["variante"] = {"nombre": variante}
+    if variante == "q4":
+        nueva, hechos, faltan = V.aplicar(config, V.CAMBIOS if cambios is None
+                                          else cambios)
+        informe["variante"].update({"puntos": hechos, "faltan": faltan,
+                                    "fila": V.fila(hechos, faltan)})
+        if faltan:
+            raise VarianteMal(informe["variante"]["fila"])
+        diff = V.diff(config, nueva)
+        config = nueva
     texto = texto_config(config, informe, origen, muestreo)
-    malos = revisar_secretos(texto, dueno)
+    malos = revisar_secretos(texto + (diff or ""), dueno)
     if malos:
         raise SystemExit(f"la config derivada lleva {', '.join(malos)}: no se "
                          "escribe")
@@ -422,7 +484,13 @@ def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
     with os.fdopen(fd, "w") as f:
         f.write(texto)
     os.chmod(destino, 0o600)
+    if diff is not None:
+        (destino.parent / "variante.diff").write_text(diff)
     return texto, informe
+
+
+class VarianteMal(SystemExit):
+    """La variante no se pudo aplicar: el mensaje es la fila ``variante`` MAL."""
 
 
 # ------------------------------------------------------------ la caja
@@ -465,7 +533,7 @@ def comando_caja(sesion: pathlib.Path, red: pathlib.Path, puerto: int,
                              chdir=chdir, tapar=TAPAR, entorno=entorno_caja(puerto))
 
 
-def preparar_sesion(sesion: pathlib.Path, config_texto: str,
+def preparar_sesion(sesion: pathlib.Path, config_texto: str, tarea=None,
                     con_repo: bool = True) -> None:
     shutil.rmtree(sesion, ignore_errors=True)
     for d in ("casa", "xdg/config", "xdg/data", "xdg/state", "xdg/cache"):
@@ -473,7 +541,7 @@ def preparar_sesion(sesion: pathlib.Path, config_texto: str,
     (sesion / "opencode.jsonc").write_text(config_texto)
     os.chmod(sesion / "opencode.jsonc", 0o600)
     if con_repo:
-        T.armar_repo(sesion / "repo")
+        T.armar_repo(sesion / "repo", tarea)
 
 
 def correr_en_caja(sesion: pathlib.Path, destino: str, puerto: int,
@@ -596,7 +664,7 @@ def correr_sesion(t: T.Tarea, carpeta: pathlib.Path, config_texto: str,
                   destino: str, agente: str, modelo: str, tope: float, datos,
                   puerto: int = PUERTO) -> dict:
     sesion = carpeta / "sesiones" / t.id
-    preparar_sesion(sesion, config_texto)
+    preparar_sesion(sesion, config_texto, t)
     argv = comando_opencode(agente, modelo, t.prompt, f"q4-{t.id}")
     codigo, seg = correr_en_caja(sesion, destino, puerto, argv, datos, tope)
     juicio = J.juzgar(leer_jsonl(sesion / "events.jsonl"),
@@ -721,6 +789,109 @@ def filas_total(vs: list[dict], segundos: float, campo: str = CAMPO_PENSAMIENTO
     return filas, bien == n and not rotas
 
 
+def _reparto(xs: list[int]) -> str:
+    if not xs:
+        return "sin datos"
+    s = sorted(xs)
+    med = s[len(s) // 2] if len(s) % 2 else (s[len(s) // 2 - 1] + s[len(s) // 2]) // 2
+    p90 = s[min(len(s) - 1, int(0.9 * len(s)))]
+    return f"mediana {med}, p90 {p90}, máx {s[-1]} ({len(s)} respuestas)"
+
+
+def nombre_agente(sistema_texto: str, config: dict | None) -> str:
+    """El agente de la config cuyo prompt abre el mensaje de sistema."""
+    for nombre, ag in ((config or {}).get("agent") or {}).items():
+        p = (ag or {}).get("prompt")
+        if isinstance(p, str) and p.strip() and p.strip()[:100] in sistema_texto:
+            return nombre
+    return repr(sistema_texto[:40])
+
+
+def pide_infra(tarea_id: str) -> bool:
+    t = T.POR_ID.get(tarea_id)
+    return bool(t and re.search(r"Makefile|venv|virtualenv", t.prompt, re.I))
+
+
+def filas_agentes(vs: list[dict], config: dict | None) -> tuple[list[str], bool]:
+    """Las filas de delegacion, pensamiento, alcance, infraestructura, prompt del
+    primer pedido y presupuesto (juez.metricas_agentes de cada sesion); bien es
+    False si algo es MAL."""
+    deleg: dict[str, int] = {}
+    for v in vs:
+        for a, n in (v.get("delegaciones") or {}).items():
+            deleg[a] = deleg.get(a, 0) + n
+    corrieron: dict[str, int] = {}
+    for v in vs:
+        for h in v.get("sesiones_hijas") or []:
+            a = nombre_agente(h["sistema"], config)
+            corrieron[a] = corrieron.get(a, 0) + 1
+    rechazadas = [f"{v['id']}: {x}" for v in vs for x in v.get("rechazadas") or []]
+    sin_res = sum(v.get("delegaciones_sin_resultado", 0) for v in vs)
+    lotes = sum(v.get("lotes", 0) for v in vs)
+    hijas = [n for v in vs for n in v.get("pedidos_por_subagente") or []]
+    rp = [n for v in vs for n in (v.get("razon_tokens") or {}).get("principal", [])]
+    rs = [n for v in vs for n in (v.get("razon_tokens") or {}).get("subagentes", [])]
+    fuera = [f"{v['id']}: {x}" for v in vs for x in v.get("fuera_de_alcance") or []]
+    infra = [f"{v['id']}: {x}" for v in vs if not pide_infra(v["id"])
+             for x in v.get("infra") or []]
+    primeros: dict[str, list[int]] = {}
+    for v in vs:
+        for p in v.get("primeros_pedidos") or []:
+            if isinstance(p.get("prompt_tokens"), int):
+                primeros.setdefault(nombre_agente(p["sistema"], config), []).append(
+                    p["prompt_tokens"])
+    pres = [p for v in vs for p in v.get("presupuesto") or []]
+    medidos = [p for p in pres if p["razon"] is not None]
+    pasadas = [p for p in medidos
+               if p["razon"] > p["presupuesto"] + HOLGURA_PRESUPUESTO]
+    tope = [p for p in medidos
+            if abs(p["razon"] - p["presupuesto"]) <= HOLGURA_PRESUPUESTO]
+    hijas_txt = (f"mediana {sorted(hijas)[len(hijas) // 2]}, máx {max(hijas)} "
+                 f"({len(hijas)} sesiones hijas)" if hijas else "sin subagentes")
+    if not pres:
+        pres_fila = ("presupuesto pensamiento AVISO ningún pedido trajo "
+                     f"{PRESUPUESTO}")
+    else:
+        pres_fila = (
+            f"presupuesto pensamiento {'ok ' if not pasadas else 'MAL'} "
+            f"{len(pres)} respuestas con presupuesto, {len(medidos)} con tokens de "
+            f"razonamiento; pasadas por más de {HOLGURA_PRESUPUESTO}: {len(pasadas)}"
+            + (f" {[(p['pedido'], p['razon'], p['presupuesto']) for p in pasadas[:5]]}"
+               if pasadas else "")
+            + f"; al tope (cierre forzado) {len(tope)}, de esas con llamada bien "
+            f"analizada {sum(p['llamada_ok'] for p in tope)}")
+    filas = [
+        f"delegaciones {'ok ' if not rechazadas else 'MAL'} pedidas "
+        f"{sum(deleg.values())} {dict(sorted(deleg.items())) or ''}; corrieron "
+        f"{sum(corrieron.values())} sesiones hijas "
+        f"{dict(sorted(corrieron.items())) or ''}; rechazadas {len(rechazadas)}"
+        + (f" ({'; '.join(rechazadas[:4])})" if rechazadas else "")
+        + f"; sin resultado {sin_res}",
+        f"lotes        ok  {lotes} respuestas lanzaron 2+ subagentes",
+        f"pedidos por subagente ok  {hijas_txt}",
+        f"pensamiento tokens ok  principal {_reparto(rp)}; subagentes {_reparto(rs)}",
+        f"fuera de alcance {'ok ' if not fuera else 'MAL'} {len(fuera)}"
+        + (f": {'; '.join(fuera[:6])}" if fuera else ""),
+        f"infra no pedida {'ok ' if not infra else 'MAL'} {len(infra)}"
+        + (f": {'; '.join(infra[:6])}" if infra else ""),
+        "tokens de prompt del primer pedido por agente ok  "
+        + (", ".join(f"{a} {sorted(xs)[len(xs) // 2]} (mediana de {len(xs)})"
+                     for a, xs in sorted(primeros.items())) or "sin datos"),
+        pres_fila,
+    ]
+    # fuera de alcance e infra son conducta del modelo (filas MAL, no cortan la
+    # corrida); pasarse del presupuesto es una falla del servidor
+    return filas, not pasadas
+
+
+def leer_config_carpeta(carpeta: pathlib.Path) -> dict | None:
+    p = carpeta / "opencode.jsonc"
+    try:
+        return json.loads(sin_comentarios(p.read_text()))
+    except (OSError, ValueError):
+        return None
+
+
 # ------------------------------------------------------------ servidor
 
 def analizador_registrado(tipo: str, nombre: str, raiz: pathlib.Path = RAIZ
@@ -772,8 +943,13 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
         if not all(hay.values()):
             raise SystemExit("faltan los analizadores en este arbol")
 
-    texto, informe = escribir_config(a.origen, carpeta / "opencode.jsonc", PUERTO,
-                                     a.servido, a.muestreo, **opciones_historial(a))
+    try:
+        texto, informe = escribir_config(a.origen, carpeta / "opencode.jsonc",
+                                         PUERTO, a.servido, a.muestreo,
+                                         **opciones_historial(a))
+    except VarianteMal as e:
+        panel.anotar(str(e))
+        raise
     config = json.loads(sin_comentarios(texto))
     modelo = modelo_del_agente(config, a.agente)
     panel.anotar(f"config       ok  {carpeta / 'opencode.jsonc'} desde {a.origen}: "
@@ -781,9 +957,8 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
                  f"agentes, muestreo {a.muestreo}; agente {a.agente} -> {modelo}; "
                  f"quitados {len(informe['quitados'])}: "
                  f"{'; '.join(informe['quitados'])[:300]}")
-    for f in filas_mapeo(informe) + filas_muestreo(informe):
+    for f in filas_config(informe, carpeta):
         panel.anotar(f)
-    panel.anotar(fila_config_historial(informe))
     (carpeta / "informe_config.json").write_text(json.dumps(informe, indent=2,
                                                             ensure_ascii=False))
 
@@ -824,13 +999,16 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
             vs.append(v)
             panel.anotar(fila_sesion(v))
         filas, bien = filas_total(vs, time.time() - t0, a.campo_pensamiento)
-        for f in filas:
+        filas_a, bien_a = filas_agentes(vs, config)
+        for f in filas + filas_a:
             panel.anotar(f)
+        bien = bien and bien_a
         (carpeta / "resumen.json").write_text(json.dumps(
             {"fecha": time.strftime("%F %T"), "nombre": nombre, "agente": a.agente,
              "modelo": modelo, "parser": a.parser,
              "reasoning_parser": a.reasoning_parser, "muestreo": a.muestreo,
              "historial": informe["historial"], "temperatura": a.temperatura,
+             "variante": a.variante, "presupuesto": a.presupuesto,
              "sesiones": vs}, indent=2, ensure_ascii=False))
         panel.anotar(f"resultados   {carpeta / 'sesiones'}; resumen "
                      f"{carpeta / 'resumen.json'}")
@@ -850,7 +1028,18 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
 def opciones_historial(a) -> dict:
     return {"historial": a.pensamiento_historial == "si",
             "campo": a.campo_pensamiento, "paquete": a.paquete,
-            "temperatura": a.temperatura}
+            "temperatura": a.temperatura, "presupuesto": a.presupuesto == "si",
+            "variante": a.variante}
+
+
+def filas_config(informe: dict, carpeta: pathlib.Path) -> list[str]:
+    """Las filas de la derivada despues de ``config``/``escribir_config``."""
+    filas = [*filas_mapeo(informe), *filas_muestreo(informe),
+             *filas_presupuesto(informe), fila_config_historial(informe),
+             fila_variante(informe)]
+    if (informe.get("variante") or {}).get("nombre") == "q4":
+        filas.append(f"variante diff ok  {carpeta / 'variante.diff'}")
+    return filas
 
 
 def fila_config_historial(informe: dict) -> str:
@@ -878,9 +1067,10 @@ def juzgar_carpeta(carpeta: pathlib.Path, campo: str = CAMPO_PENSAMIENTO) -> Non
     if not vs:
         raise SystemExit(f"sin sesiones en {carpeta / 'sesiones'}")
     filas, bien = filas_total(vs, sum(v["segundos"] for v in vs), campo)
-    for f in filas:
+    filas_a, bien_a = filas_agentes(vs, leer_config_carpeta(carpeta))
+    for f in filas + filas_a:
         print("fila " + f, flush=True)
-    if not bien:
+    if not (bien and bien_a):
         raise SystemExit("alguna sesion MAL o alguna llamada rota")
 
 
@@ -918,6 +1108,12 @@ def main() -> None:
         p.add_argument("--temperatura", type=float,
                        help="pisa solo temperature en los perfiles con "
                        "pensamiento (lo demas del muestreo queda)")
+        p.add_argument("--presupuesto", choices=("si", "no"), default="si",
+                       help="el thinking_token_budget del dueño viaja en los "
+                       "perfiles con pensamiento")
+        p.add_argument("--variante", choices=VARIANTES, default="dueño",
+                       help="q4: la derivada con los prompts y permisos de "
+                       "opencode_variante.py (deja variante.diff)")
     j = sub.add_parser("juzgar", help="vuelve a juzgar una carpeta de sesiones")
     j.add_argument("carpeta", type=pathlib.Path)
     for p in (c, m, j):
@@ -932,13 +1128,16 @@ def main() -> None:
     datos = candado_gpu.datos()
     if a.que == "config":
         destino = datos / "t" / "opencode" / a.nombre / "opencode.jsonc"
-        texto, informe = escribir_config(a.origen, destino, a.puerto, a.servido,
-                                         a.muestreo, **opciones_historial(a))
+        try:
+            texto, informe = escribir_config(a.origen, destino, a.puerto, a.servido,
+                                             a.muestreo, **opciones_historial(a))
+        except VarianteMal as e:
+            print(f"fila {e}", flush=True)
+            raise
         print(f"fila config       ok  {destino} ({len(texto)} bytes, modo 600); "
               f"quitados: {'; '.join(informe['quitados'])}")
-        for f in filas_mapeo(informe) + filas_muestreo(informe):
+        for f in filas_config(informe, destino.parent):
             print("fila " + f)
-        print("fila " + fila_config_historial(informe))
         return
     if a.que == "juzgar":
         juzgar_carpeta(a.carpeta, a.campo_pensamiento)
@@ -952,7 +1151,9 @@ def main() -> None:
     nombre = a.nombre or (llaves_q4.configuracion(a) + f"+{a.parser}"
                           + ("" if a.muestreo == "dueño" else f"+{a.muestreo}")
                           + ("" if a.temperatura is None
-                             else f"+t{a.temperatura}"))
+                             else f"+t{a.temperatura}")
+                          + ("" if a.variante == "dueño" else f"+v{a.variante}")
+                          + ("" if a.presupuesto == "si" else "+sinpres"))
     registro = datos / "t" / "opencode" / nombre / f"avance_{nombre}.log"
     registro.parent.mkdir(parents=True, exist_ok=True)
     if a.fondo:
