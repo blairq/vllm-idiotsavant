@@ -2,7 +2,8 @@
 servidor arriba, leyendo su registro EN LOS DOS RANGOS de TP:
 
 - ``llave QSA topk`` (VLLM_Q4_QSA_TOPK_ESTABLE): la seleccion del indexador QSA corrio
-  por el sort estable (``[Q4 QSA topk] rango R: seleccion estable por torch.sort``).
+  por la estable de SK-95 (``[Q4 QSA topk] rango R: seleccion estable por SK-95``; la de
+  ``torch.sort`` queda para CPU y como referencia de las pruebas).
 - ``llave triton fijo`` (VLLM_TRITON_FORCE_FIRST_CONFIG, de vLLM): ningun autotune
   por tiempo; cada kernel con autotune anota su config fija
   (``[triton-autotune-disabled] kernel=K configs=N picked_index=I picked=C``).
@@ -15,16 +16,19 @@ import registro_servidor
 
 TP = 2
 _TOPK = re.compile(r"Worker_TP(\d+).*?\[Q4 QSA topk\] rango (\d+): seleccion estable "
-                   r"por torch\.sort \(primera con (\d+) filas")
+                   r"por (SK-95|torch\.sort) \(primera con (\d+) filas")
 _FIJO = re.compile(r"Worker_TP(\d+).*?\[triton-autotune-disabled\] kernel=(\S+) "
                    r"configs=(\d+) picked_index=(\d+)")
 
 
 def revisar_texto_topk(texto: str) -> tuple[bool, str]:
-    vistos = {int(r): int(n) for r, _, n in _TOPK.findall(texto)}
-    ok = sorted(vistos) == list(range(TP))
-    partes = "; ".join(f"r{r}: primera con {n} filas"
-                       for r, n in sorted(vistos.items()))
+    """En la placa la seleccion estable va por SK-95 (DECISIONES 61): por torch.sort
+    en un rango es MAL."""
+    vistos = {int(r): (por, int(n)) for r, _, por, n in _TOPK.findall(texto)}
+    ok = (sorted(vistos) == list(range(TP))
+          and all(por == "SK-95" for por, _ in vistos.values()))
+    partes = "; ".join(f"r{r}: {por}, primera con {n} filas"
+                       for r, (por, n) in sorted(vistos.items()))
     return ok, (f"llave QSA topk {'ok ' if ok else 'MAL'} VLLM_Q4_QSA_TOPK_ESTABLE=1: "
                 + (partes or "sin la linea [Q4 QSA topk]"))
 

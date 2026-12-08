@@ -62,6 +62,57 @@ def _arbol(desde: pathlib.Path) -> pathlib.Path:
     raise RuntimeError(f"sin arbol de git sobre {desde}")
 
 
+def arbol_principal(desde: pathlib.Path | None = None) -> pathlib.Path:
+    """La raiz del arbol principal (el fork), desde el o desde un worktree."""
+    desde = (desde or pathlib.Path(__file__)).resolve()
+    arbol = _arbol(desde)
+    g = arbol / ".git"
+    if g.is_dir():
+        return arbol
+    gd = pathlib.Path(g.read_text().strip().split(":", 1)[1].strip())
+    if not gd.is_absolute():
+        gd = (arbol / gd).resolve()
+    return gd.parents[1]
+
+
+# Lo compilado que un worktree no trae (fuera de git) y toma del principal por enlaces:
+# las extensiones de vllm (vllm/*.so, vllm/*/*.so) y la carpeta de la extension de PN130.
+EXTENSIONES_DIRS = ("vllm/idiotsavant/kernels/marlin_s16/build",)
+
+
+def extensiones_faltan(arbol: pathlib.Path,
+                       principal: pathlib.Path | None = None) -> list[str]:
+    """Las extensiones del principal que ``arbol`` no tiene (ni archivo ni enlace que
+    resuelva), en rutas relativas."""
+    principal = principal or arbol_principal(arbol)
+    if arbol.resolve() == principal.resolve():
+        return []
+    rutas = sorted(str(p.relative_to(principal))
+                   for patron in ("vllm/*.so", "vllm/*/*.so")
+                   for p in principal.glob(patron))
+    rutas += [d for d in EXTENSIONES_DIRS if (principal / d).is_dir()]
+    return [r for r in rutas if not (arbol / r).exists()]
+
+
+def revisar_extensiones(panel, arbol: pathlib.Path,
+                        principal: pathlib.Path | None = None) -> None:
+    """Fila ``extensiones``: MAL y corte si al arbol le faltan las del principal (sin
+    ellas el pytest de placa muere con ``ImportError: vllm.vllm_flash_attn requires the
+    CUDA flash attention extensions``). No las crea."""
+    principal = principal or arbol_principal(arbol)
+    faltan = extensiones_faltan(arbol, principal)
+    if not faltan:
+        panel.anotar(f"extensiones ok  {arbol}"
+                     + ("" if arbol.resolve() == principal.resolve()
+                        else f" (las del principal {principal})"))
+        return
+    fila = (f"faltan {len(faltan)} ({', '.join(faltan)}) en {arbol}; enlazar desde "
+            f"{principal}")
+    panel.anotar(f"extensiones MAL {fila}")
+    panel.cerrar()
+    raise SystemExit(f"no se arranca: extensiones {fila}")
+
+
 def datos(desde: pathlib.Path | None = None) -> pathlib.Path:
     """La carpeta ``datos`` del proyecto, la misma desde el arbol principal y desde
     cualquier ``wt/*``: la que esta junto al arbol principal (``proyecto()``, por el
@@ -243,7 +294,8 @@ def tomar_en_panel(panel, nombre: str, espera: float = 0,
     # Se esperan los trabajos nuestros (scopes con tope), que terminan solos; un
     # proceso grande ajeno no se espera: corta lo que carga el modelo (como antes) y
     # lo liviano arranca si la RAM libre alcanza.
-    pesados = scopes_con_tope() if espera or liviano else []
+    minimo = None if liviano else minimo_modelo()
+    pesados = scopes_con_tope() if espera or liviano or minimo else []
     if pesados and espera:
         t1 = time.time()
         panel.anotar("espera       ··· trabajos pesados andando: " + " | ".join(pesados)
@@ -256,14 +308,39 @@ def tomar_en_panel(panel, nombre: str, espera: float = 0,
             panel.anotar(f"espera       ok  terminaron despues de "
                          f"{_mmss(time.time() - t1)}")
         avisado = True
-    if liviano and not pesados:
+    if pesados:
+        revisar_trabajos(panel)
+    elif liviano:
         revisar_memoria_libre(panel)
+    elif minimo:
+        revisar_memoria_libre(panel, minimo[0], minimo[1])
     else:
         revisar_trabajos(panel)
     return avisado
 
 
 MINIMO_LIBRE = 8 << 30
+# Cargar el modelo con un proceso grande ajeno presente: solo con la PLE fuera de la
+# RAM (--ple-disco o --ple-vram, rama claude/qwen4-ple-vram) y estos GiB libres; con
+# --soltar-carga (suelta la cache de pagina de lo cargado), menos.
+MINIMO_MODELO, MINIMO_MODELO_SOLTANDO = 24 << 30, 16 << 30
+OPCIONES_PLE = ("--ple-disco", "--ple-vram")
+
+
+def minimo_modelo(argv: list[str] | None = None) -> tuple[int, str] | None:
+    """(bytes libres que hacen falta, motivo) si la corrida del modelo puede cargar con
+    un proceso grande ajeno presente; None si no (como antes: corta). Lee los nombres
+    de las opciones de ``argv`` (``sys.argv``): no depende de que existan."""
+    import sys
+
+    args = sys.argv[1:] if argv is None else argv
+    nombres = {a.split("=", 1)[0] for a in args}
+    ple = [o for o in OPCIONES_PLE if o in nombres]
+    if not ple:
+        return None
+    if "--soltar-carga" in nombres:
+        return MINIMO_MODELO_SOLTANDO, f"modelo con {ple[0]} --soltar-carga"
+    return MINIMO_MODELO, f"modelo con {ple[0]}"
 
 
 def memoria_libre() -> int:
@@ -272,15 +349,15 @@ def memoria_libre() -> int:
     return int(re.search(r"^MemAvailable:\s+(\d+) kB", texto, re.M).group(1)) << 10
 
 
-def revisar_memoria_libre(panel) -> None:
+def revisar_memoria_libre(panel, minimo: int = MINIMO_LIBRE,
+                          motivo: str = "sin cargar el modelo") -> None:
     """Fila ``memoria`` de lo que no carga el modelo (pruebas de kernel, herramientas
-    de placa): un proceso grande ajeno no corta si quedan ``MINIMO_LIBRE`` libres; la
-    fila lo nombra."""
+    de placa) o lo carga con la PLE fuera de la RAM (``minimo_modelo``): un proceso
+    grande ajeno no corta si quedan ``minimo`` libres; la fila lo nombra."""
     grandes, libre = procesos_grandes(), memoria_libre()
-    bien = libre >= MINIMO_LIBRE
-    fila = (f"{libre / 2**30:.1f} GiB libres (minimo {MINIMO_LIBRE >> 30}, sin cargar "
-            "el modelo)" + ("; aviso, procesos grandes: " + " | ".join(grandes)
-                            if grandes else ""))
+    bien = libre >= minimo
+    fila = (f"{libre / 2**30:.1f} GiB libres (minimo {minimo >> 30}, {motivo})"
+            + ("; aviso, procesos grandes: " + " | ".join(grandes) if grandes else ""))
     panel.anotar(f"memoria      {'ok ' if bien else 'MAL'} {fila}")
     if not bien:
         panel.cerrar()

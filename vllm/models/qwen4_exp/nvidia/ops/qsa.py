@@ -765,33 +765,6 @@ def topk_estable(
     out[:, :kk].copy_(elegidos)
 
 
-def topk_estable_claves(
-    logits: torch.Tensor, lengths: torch.Tensor, k: int, out: torch.Tensor
-) -> None:
-    """Lo mismo que ``topk_estable`` sin ordenar toda la fila: cada columna valida
-    lleva una clave int64 unica, (valor, -indice), y ``torch.topk`` elige las ``k``
-    mayores; sin empates posibles el conjunto es el del sort estable (mayor valor,
-    empate por indice menor). -0.0 cuenta como +0.0 (en el sort son iguales). Los
-    elegidos van en orden creciente, -1 al final."""
-    rows, cols = logits.shape
-    col = torch.arange(cols, device=logits.device)
-    largo = lengths[:rows].to(torch.int64)
-    x = logits.float()
-    x = torch.where(x == 0, torch.zeros_like(x), x)
-    x = x.masked_fill(col[None, :] >= largo[:, None], float("-inf"))
-    # bits del float a un entero que ordena igual: negativos invertidos, positivos
-    # con el bit alto; en [0, 2**32), corrido a [-2**31, 2**31) para el int64
-    b = x.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    u = torch.where(b >= 2**31, (~b) & 0xFFFFFFFF, b | 2**31) - 2**31
-    clave = u * 2**32 + (cols - 1 - col)[None, :]
-    kk = min(k, cols)
-    idx = torch.topk(clave, kk, dim=1, sorted=False).indices
-    elegidos = torch.where(idx < largo[:, None], idx, cols).sort(dim=1).values
-    elegidos = torch.where(elegidos == cols, -1, elegidos).to(out.dtype)
-    out.fill_(-1)
-    out[:, :kk].copy_(elegidos)
-
-
 def qsa_select_paged_tokens(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -846,7 +819,16 @@ def qsa_select_paged_tokens(
         from vllm import envs
 
         if envs.VLLM_Q4_QSA_TOPK_ESTABLE:
-            topk_estable(logits, visible_blocks, block_topk, blocks)
+            # SK-95 da los mismos bits que topk_estable sin ordenar la fila (DECISIONES
+            # 61); topk_estable queda para CPU y como referencia de las pruebas.
+            if logits.is_cuda:
+                from vllm.idiotsavant import qsa_topk_q4
+
+                qsa_topk_q4.topk(logits, visible_blocks, block_topk, blocks)
+                por = "SK-95"
+            else:
+                topk_estable(logits, visible_blocks, block_topk, blocks)
+                por = "torch.sort"
             if "uno" not in _topk_anotado:
                 _topk_anotado.add("uno")
                 from vllm.distributed import parallel_state as ps
@@ -855,8 +837,8 @@ def qsa_select_paged_tokens(
                 rango = (ps.get_tensor_model_parallel_rank()
                          if ps.model_parallel_is_initialized() else -1)
                 init_logger(__name__).info(
-                    "[Q4 QSA topk] rango %d: seleccion estable por torch.sort "
-                    "(primera con %d filas, %d columnas, k %d)", rango,
+                    "[Q4 QSA topk] rango %d: seleccion estable por %s "
+                    "(primera con %d filas, %d columnas, k %d)", rango, por,
                     blocks.shape[0], columns, block_topk)
         else:
             topk_op = (

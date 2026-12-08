@@ -270,9 +270,10 @@ LLAVES = (
     # Determinismo (fila 17 del TODO). --qsa-topk-estable es de la candidata desde
     # DECISIONES 56; las demas, diagnostico.
     Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",
-          "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (la seleccion del indexador QSA por "
-          "sort estable de torch, no persistent_topk, que reparte los empates del "
-          "corte por atomicAdd; DECISIONES 56)",
+          "servir con VLLM_Q4_QSA_TOPK_ESTABLE=1 (la seleccion del indexador QSA "
+          "estable, empates por indice menor, por SK-95 en la placa; no "
+          "persistent_topk, que reparte los empates del corte por atomicAdd; "
+          "DECISIONES 56 y 61)",
           "llave_determinismo_q4.revisar_qsa_topk", ("log", "panel")),
     Llave("--moe-generico", "VLLM_Q4_MOE_GENERICO", "moe_generico",
           "servir con VLLM_Q4_MOE_GENERICO=1 (a sabiendas: un MoE que no va por el "
