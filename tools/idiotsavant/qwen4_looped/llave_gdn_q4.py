@@ -124,7 +124,7 @@ def revisar_gdn_sk71(log: pathlib.Path, panel) -> None:
 # ───────────── VLLM_Q4_GDN_SK71_Q8 ─────────────
 _CARGA71Q8 = re.compile(
     r"Worker_TP(\d+).*?\[SK-71\] GDN: (\d+) capas por sk71_gdn_verif con \d+ filas "
-    r"por pedido, \d+ sin juntar, (\d+) con la entrada int8 de out_proj")
+    r"por pedido, \d+ sin juntar[^,]*, (\d+) con la entrada int8 de out_proj")
 
 
 def revisar_texto_sk71_q8(texto: str) -> tuple[bool, str]:
