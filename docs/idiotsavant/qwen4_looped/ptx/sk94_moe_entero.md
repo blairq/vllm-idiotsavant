@@ -1,12 +1,12 @@
 # SK-94: PTX de los expertos del MoE con la suma entera
 
 Lectura línea por línea del PTX de `vllm/idiotsavant/kernels/cuda/sk94_moe_entero.cu`
-(08-12). El PTX está al lado: `sk94_moe_entero_sm86.ptx` (2.636 líneas), generado por
+(08-12). El PTX está al lado: `sk94_moe_entero_sm86.ptx` (3.855 líneas), generado por
 `lanzar_q4.py herramienta ptx_kernel --fondo -- sk94_moe_entero.cu` con las opciones de
 `ptx_lab` (`nvcc -ptx -arch=sm_86 -O3 --use_fast_math`, CUDA 12.8.93).
 
 **La copia guardada es la salida de la herramienta, sin tocar** (regenerada el 08-12
-sobre el commit `1cf6917b0c`). Hubo antes una copia con `sk92` cambiado a mano por
+con las entradas `gua` y `downa`; `gu`, `gu8` y `down` no cambiaron una línea). Hubo antes una copia con `sk92` cambiado a mano por
 `sk94`; al regenerarla, el cuerpo de `gu` no cambió ninguna línea y el de `down` solo 12
 etiquetas (`$L__BB1_*` pasó a `$L__BB2_*` porque `gu8` quedó en el medio del archivo).
 
@@ -195,8 +195,96 @@ saltos, barreras, memoria y punto flotante:
 - **Punto flotante.** 1810 la escala (`ld.global.nc.f32`), 1820–1829 dos veces
   `cvt.rn.f32.s64`, `mul.rn.ftz.f32`, `cvt.rn.bf16.f32`; una `st.global.u32` (1835).
 
+## `sk94_moe_entero_gua` y `sk94_moe_entero_downa`: los pesos como operando A
+
+El modelo no las usa todavía (solo `expertos_cuda(..., variante="a")`, que llaman las
+pruebas). **No corrieron en la placa.** Qué hacen y por qué dan los mismos bits está en
+la cabecera del `.cu`; la demostración sin placa es `sk94_emu.fragmentos` (cada `mma`
+hilo por hilo con la disposición de fragmentos de la instrucción) en
+`test_moe_entero_q4_cpu.py::test_pesos_como_operando_a`.
+
+Recursos (`ptxas -v`, filas de `ptx_kernel`): **80 registros** las dos, pila, derrame y
+compartida 0; 442 y 450 instrucciones; 8 `mma` en el PTX cada una (lazo de grupos sin
+desenrollar: 4 bloques de K × 2 mosaicos); punto flotante del PTX: `gua` 8 productos,
+16 conversiones, 2 cargas; `downa` 16 (8 productos y 8 `fma.rn.bf16`), 18 y 4. Van con
+`__launch_bounds__(256, 3)`: con 80 registros entran 3 bloques de 256 hilos por SM (24
+warps en vez de 16). Compiladas con 2 bloques como mínimo daban 107 y 105 registros (el
+compilador dejaba más valores en registros); con 3 los vuelve a calcular y no derrama.
+Si 3 bloques por SM rinden más que 2 no se sabe: lo mide `SK94a tiempo`.
+
+Las dos compilaciones (la de 107 registros y la de 80) las leí enteras, línea por
+línea. Los números de abajo son los de la que queda.
+
+### `gua` (2637–3221)
+
+- **2658–2679, entrada.** `M < 1` sale (2663–2664). `npp >> 4` recortado a 0..262, `<<
+  4` las tareas (2669–2674); primera tarea `warp · nctaid + ctaid` (2677); sin tareas,
+  sale.
+- **2681–2701, tarea.** `eids[tarea >> 4]` (2683–2687); experto mayor que 256 sin signo
+  saltea la tarea (2689–2690, igual para todo el warp). Pesos: `(e · 32768 | cc·32 +
+  lane) · 16` sobre `wq` (2693–2700; `bfi` mete `cc` arriba del lane).
+- **2703–2736, mitad** (lazo de 2, sin desenrollar). `orden[(b·16 + 8·mitad) | g]`
+  (2707–2718; el `or` vale como suma porque lo otro es múltiplo de 8); válida si `p < 9
+  M` sin signo (2720–2721); `vote.sync.any` con los 32 hilos (2722–2723): si ninguna lo
+  es, a la mitad siguiente (2725, igual para todo el warp). Máscara −1/0 (2728); la
+  fila de `q` es `p / 9` por `mul.hi.s32` por 954437177, o 0 (2729–2736; rama por hilo
+  que cierra en 2738, antes de toda `mma`).
+- **2738–2764.** Puntero de la fila de `q` (2740–2741). Cuatro cargas `uint4` de pesos:
+  bloques de K 0 (2743), 2 (2747), 1 (2751) y 3 (2755), a 8.192 bytes uno de otro. Los 8
+  acumuladores s64 a cero.
+- **2766–3086, lazo de grupos (16 vueltas).**
+  - 2768–2782: las escalas, `(e · 8192 | cc·32 | tid & 24) · 2 + grupo · 1024` sobre
+    `ws`: el `uint4` de los shorts `8 · (g >> 1)`.
+  - Cuatro bloques de K por vuelta (2784–2841, 2843–2890, 2922–2970, 2972–3019). En
+    cada uno: dos cargas de `q` (palabras `grupo·32 + 8j + t` y `+ 4`), cada una con
+    `and` de la máscara; y dos `mma`: la primera con las palabras x, y del `uint4`
+    (nibbles bajos de x, bajos de y, altos de x, altos de y: `and 0x0F0F0F0F`, `add
+    0x78787878`, `xor 0x80808080`), la segunda con z, w. Las dos usan los mismos dos
+    registros de `q` como operando B. Los 8 enteros de las `mma` arrancan en cero en
+    cada grupo (2815–2819, 2837–2839).
+  - 2892–2919 y 3021–3047: lectura adelantada. Tras los bloques de K 4gr y 4gr+1 se
+    piden 4gr+4 y 4gr+5 (2905–2918); tras 4gr+2 y 4gr+3, 4gr+6 y 4gr+7 (3033–3046);
+    en el último grupo se saltea (2894, 3022: igual para todo el warp). Los `mov` de
+    2895–2902 y 3023–3030 son la rotación; seguí cada registro: los que usa cada bloque
+    de K son los que se cargaron para ese bloque.
+  - 3050–3083: el corrimiento `16 · (g & 1)` (3050–3051); por palabra de escalas, `shr`
+    y `and 65535`; 8 sumas s64 (4 con `cvt.s64.s32` × `cvt.u64.u32` y `mul.lo.s64`, 4
+    con `mul.wide.s32`): las dos posiciones (2t, 2t+1) de la columna `8bb + g` llevan
+    la escala de la palabra `bb`.
+- **3088–3147, salida de la posición 2t.** `orden[b·16 + 8·mitad + 2t]` (3088–3095);
+  si no es válida, nada (3097–3098). `esc[p / 9]` (3104–3111); dirección `y + 2 · (p ·
+  512 + (cc·32 | g))` (3113–3125); cuatro veces `cvt.rn.f32.s64`, `mul.rn.ftz.f32`,
+  `cvt.rn.bf16.f32` y `st.global.u16` en +0, +16, +32 y +48 bytes (columnas g, 8+g,
+  16+g y 24+g).
+- **3149–3204, salida de la posición 2t+1**, igual con sus cuatro acumuladores.
+- **3206–3216.** Mitad siguiente; tarea siguiente (`+ 8 · nctaid`).
+
+### `downa` (3223–3855)
+
+La misma estructura. Diferencias: tareas `nb << 6` (3262), `cc = tarea & 63` (3282);
+válida es `p < M` (3318) y la fila de `q` es `p` o 0 (`selp`, 3326; filas de 256 bytes,
+3328); pesos por experto 16.384 `uint4` (3283) a 32.768 bytes por bloque de K (3333,
+3337, 3341); escalas `e · 4096` (3290) y grupo `· 4096` bytes (3357–3358); lazo de 2
+grupos (3661–3664); lectura adelantada solo en el primero (3472, 3598). En la salida,
+además de `esc[p]` (3685), `pesos[p]` (3689) pasa a bf16 (3692) y cada elemento, ya en
+bf16, va por `fma.rn.bf16` con sumando `0x8000` (3706–3708 y siguientes): lo mismo que
+en `down`.
+
+### Lo que se buscó
+
+- **Carreras.** Sin memoria compartida, barreras ni atómicas. Cada `st.global.u16` va a
+  (posición `p`, columna `cc·32 + 8bb + g`): dentro de una mitad, la posición la fija
+  `t` y la paridad, y la columna `g` y `bb`; entre mitades y tareas cambian la posición
+  o `cc`. Dos hilos escriben lo mismo solo si `orden` repite una posición válida.
+- **Divergencia y `mma.sync`.** El salto del voto es igual para los 32 hilos. Las ramas
+  por hilo son la de la fila de `q` (cierra antes de las cargas) y las dos de la salida
+  (cierran en `$L__BB3_15` y `$L__BB3_17`, antes de volver al lazo de mitades).
+- **Lecturas.** `orden` hasta `261·16 + 15`; `q` fila válida o la 0; `esc` y `pesos`
+  solo con posición válida; pesos y escalas con experto 0..256.
+
 ## Sin verificar
 
+- `gua` y `downa` en la placa: ni bits ni tiempos. Si ganan y cuánto, no se sabe.
 - La cota de int32 con los pesos reales y todo lo del modelo (`--moe-entero` en el
   servidor): no corrió.
 - `gu8` sin pila: compilada y con su tanda de CPU bien; sus bits en la placa, pendiente

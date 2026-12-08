@@ -236,13 +236,15 @@ def expertos_cuda(
     pesos: torch.Tensor | None = None,
     bloques: int | None = None,
     fino: bool = False,
+    variante: str = "",
 ) -> torch.Tensor:
     """SK-94 ``entrada`` ("gu" o "down"): escribe en ``y`` [M * TOPK, N] bf16 las filas
     de las posiciones validas de ``orden``. q int8 [M, K]; esc fp32 [M] o [M, 1]; w y
     ws de los 257 expertos; orden, eids, npp del router; pesos fp32 [M] (solo down).
     ``bloques``: otra grilla (da los mismos bits; para las pruebas). ``fino`` (solo
     "gu", solo las pruebas: el modelo no lo usa): la entrada con K partida entre los 8
-    warps del bloque, que da los mismos bits."""
+    warps del bloque, que da los mismos bits. ``variante`` "a" (solo las pruebas, por
+    ahora): los pesos como operando A de la mma, que da los mismos bits."""
     k, n, topk = FORMAS[entrada]
     m = q.shape[0]
     assert q.dtype == torch.int8 and q.shape[1] == k and q.is_contiguous()
@@ -264,6 +266,10 @@ def expertos_cuda(
     if fino:
         assert entrada == "gu", entrada
         _kernel("gu8").lanzar((g, 1), [*args, y, m])
+        return y
+    if variante:
+        assert variante == "a", variante
+        _kernel(entrada + variante).lanzar((g, 1), [*args, y, m])
         return y
     _kernel(entrada).lanzar((g, 1), [*args, y, m])
     if entrada not in _visto:

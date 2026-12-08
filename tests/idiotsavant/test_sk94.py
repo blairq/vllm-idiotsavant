@@ -28,6 +28,12 @@ de ``npp`` en ``orden`` y ``eids``), que tiene que quedar intacta:
 * gate_up con K partida entre los 8 warps (``sk94_moe_entero_gu8``, ``fino=True``; el
   modelo no la usa): los mismos bits que gate_up con 1, 2, 3, 8 y 16 filas, 4 grillas
   y 5 repeticiones (``SK94 gu8 T=t``), y su tiempo al lado (``SK94 tiempo gate_up``).
+* Los pesos como operando A de la mma (``sk94_moe_entero_gua`` / ``downa``,
+  ``variante="a"``; el modelo no las usa todavia): los mismos bits que gate_up y down
+  con 1, 2, 3, 8 y 16 filas al azar y con 2, 4 y 8 filas que comparten expertos como
+  en el modelo (13, 22 y 36 distintos: ``datos/t/ruteo.tsv``), 5 grillas y 5
+  repeticiones (``SK94a bits``); y los tiempos de las dos etapas, simple / pesos en A
+  (2 y 3 bloques por SM) / Marlin (``SK94a tiempo T=t``).
 
     lanzar_q4.py pruebas test_sk94.py --fondo
 """
@@ -412,10 +418,154 @@ def test_tiempos_k_partida(moe):
         assert us1 > 0 and us8 > 0
 
 
+# --------------------------------------------- los pesos como operando A de la mma
+
+# expertos distintos (sin el compartido) con R filas seguidas en el modelo real: media
+# de las 40 capas de datos/t/ruteo.tsv (B7 de PRUEBAS_GPU.md), redondeada
+DISTINTOS_MODELO = {1: 8, 2: 13, 4: 22, 8: 36}
+
+
+def _ruteo_fijo(moe, x, distintos, semilla):
+    """Como ``_ruteo`` pero con los expertos elegidos a mano: las filas se reparten
+    ``distintos`` expertos (8 por fila, todos usados), como comparten expertos las
+    filas seguidas del modelo. Indices por la emulacion de SK-43bf."""
+    import sk43bf_emu
+
+    from vllm.idiotsavant import a8_q4
+
+    t = x.shape[0]
+    assert 8 <= distintos <= 8 * t
+    rg = np.random.default_rng(semilla)
+    pozo = rg.permutation(256)[:distintos]
+    ids = np.empty((t, 9), np.int64)
+    for i in range(t):
+        if 8 * i < distintos:
+            ids[i, :8] = pozo[(8 * i + np.arange(8)) % distintos]
+        else:
+            ids[i, :8] = rg.permutation(pozo)[:8]
+    ids[:, 8] = 256
+    assert len(set(ids[:, :8].ravel().tolist())) == distintos
+    o, ei, n = sk43bf_emu.indices(ids, 4)
+    assert n == 16 * (distintos + 1), (n, distintos)
+    _, q1, e1 = a8_q4.q8r_cuda(x, moe.sg, moe.g1)
+    g = torch.Generator(device=DEV).manual_seed(semilla)
+    orden = torch.randint(0, t * 9, (4192,), generator=g, device=DEV,
+                          dtype=torch.int32)
+    eids = torch.randint(0, 257, (272,), generator=g, device=DEV, dtype=torch.int32)
+    orden[:n] = torch.from_numpy(np.asarray(o, np.int32)).to(DEV)
+    eids[:n // 16] = torch.from_numpy(np.asarray(ei, np.int32)).to(DEV)
+    pesos = torch.rand((t, 9), generator=g, device=DEV) * 0.2 + 0.01
+    torch.cuda.synchronize()
+    return dict(t=t, q1=q1, e1=e1, ids=torch.from_numpy(ids).to(DEV), pesos=pesos,
+                orden=orden, eids=eids,
+                npp=torch.tensor([n], dtype=torch.int32, device=DEV))
+
+
+def _sk94a(moe, r, q2s, e2s, bloques=None):
+    """Las dos etapas por las entradas ``a`` (pesos en A), con margenes; down con la
+    misma entrada que la version simple (q2s, e2s)."""
+    from vllm.idiotsavant import moe_entero_q4
+
+    t, m = r["t"], moe.a8
+    q1 = _Margen((t, 2048), torch.int8, 21, r["q1"])
+    e1 = _Margen((t, 1), torch.float32, 22, r["e1"])
+    c1 = _Margen((t * 9, 512), torch.bfloat16, 23)
+    moe_entero_q4.expertos_cuda("gu", q1.t, e1.t, m["w1"], m["w1_scale"], r["orden"],
+                                r["eids"], r["npp"], c1.t, bloques=bloques,
+                                variante="a")
+    q2 = _Margen((t * 9, 256), torch.int8, 24, q2s)
+    e2 = _Margen((t * 9, 1), torch.float32, 25, e2s)
+    pesos = _Margen((t, 9), torch.float32, 26, r["pesos"])
+    c3 = _Margen((t * 9, 2048), torch.bfloat16, 27)
+    moe_entero_q4.expertos_cuda("down", q2.t, e2.t, m["w2"], m["w2_scale"], r["orden"],
+                                r["eids"], r["npp"], c3.t, pesos.t, bloques=bloques,
+                                variante="a")
+    torch.cuda.synchronize()
+    assert all(x.intacto() for x in (q1, e1, q2, e2, pesos))
+    assert c1.intacto(salida=True) and c3.intacto(salida=True)
+    return c1.t.clone(), c3.t.clone()
+
+
+def _iguales_a(moe, r, nombre):
+    c1, q2, e2, c3 = _sk94(moe, r)
+    for bloques in (None, 1, 7, 33, 3 * 82):
+        for _ in range(5):
+            a1, a3 = _sk94a(moe, r, q2, e2, bloques)
+            assert torch.equal(a1.view(torch.int16), c1.view(torch.int16)), bloques
+            assert torch.equal(a3.view(torch.int16), c3.view(torch.int16)), bloques
+    n = int(r["npp"].item()) // 16
+    print(f"\nSK94a bits {nombre}: {n} bloques del MoE, iguales a gate_up y down en "
+          f"{c1.numel()} + {c3.numel()} elementos, 5 grillas, 5 repeticiones")
+
+
+@pytest.mark.parametrize("filas", [1, 2, 3, 8, 16])
+def test_pesos_en_a_da_los_mismos_bits(moe, filas):
+    """sk94_moe_entero_gua / downa (los pesos como operando A de la mma, el bloque del
+    MoE por mitades): la misma suma entera, los mismos bits que gate_up y down, con
+    cualquier grilla y repetido. Con 16 filas trabajan las dos mitades."""
+    _iguales_a(moe, _ruteo(moe, _x(filas, 600 + filas)), f"T={filas} al azar")
+
+
+@pytest.mark.parametrize("filas", [2, 4, 8])
+def test_pesos_en_a_con_expertos_compartidos(moe, filas):
+    """Lo mismo con las filas compartiendo expertos como en el modelo."""
+    d = DISTINTOS_MODELO[filas]
+    r = _ruteo_fijo(moe, _x(filas, 700 + filas), d, 700 + filas)
+    _iguales_a(moe, r, f"T={filas} con {d} expertos distintos")
+
+
+def test_tiempos_pesos_en_a(moe):
+    """us de gate_up + down de una capa (solo los dos kernels; 4 capas de pesos
+    distintos en fila, en un grafo CUDA): la version simple, los pesos en A (con 2 y
+    con 3 bloques de CUDA por SM) y Marlin. Filas al azar (casi no comparten
+    expertos) y filas que comparten expertos como en el modelo."""
+    import test_a8_q4 as ta
+
+    from vllm.idiotsavant import moe_entero_q4
+
+    capas = [moe, *(ta._Moe(90 + i) for i in range(3))]
+    sms = moe_entero_q4._sms(torch.device(DEV))
+    print()
+    casos = [(t, "al azar", None) for t in (1, 2, 4, 8)]
+    casos += [(t, "como el modelo", DISTINTOS_MODELO[t]) for t in (2, 4, 8)]
+    for filas, nombre, d in casos:
+        x = _x(filas, 800 + filas)
+        r = _ruteo(moe, x) if d is None else _ruteo_fijo(moe, x, d, 800 + filas)
+        _, q2, e2, _ = _sk94(moe, r)
+        y1 = torch.empty((filas * 9, 512), dtype=torch.bfloat16, device=DEV)
+        y3 = torch.empty((filas * 9, 2048), dtype=torch.bfloat16, device=DEV)
+
+        def nuestro(c, variante, bloques):
+            a = c.a8
+            moe_entero_q4.expertos_cuda(
+                "gu", r["q1"], r["e1"], a["w1"], a["w1_scale"], r["orden"], r["eids"],
+                r["npp"], y1, bloques=bloques, variante=variante)
+            moe_entero_q4.expertos_cuda(
+                "down", q2, e2, a["w2"], a["w2_scale"], r["orden"], r["eids"],
+                r["npp"], y3, r["pesos"], bloques=bloques, variante=variante)
+
+        def hoy(c):
+            _marlin(c, r)
+            _marlin(c, r, q2, e2)
+
+        def us(variante, bloques=None):
+            return ta._us([lambda c=c: nuestro(c, variante, bloques) for c in capas])
+
+        simple, a2, a3 = us(""), us("a"), us("a", 3 * sms)
+        usm = ta._us([lambda c=c: hoy(c) for c in capas])
+        n = int(r["npp"].item()) // 16
+        print(f"SK94a tiempo T={filas} {nombre}: {n} bloques del MoE | simple us "
+              f"{simple:.2f} | pesos en A us {a2:.2f} | pesos en A con 3 bloques por "
+              f"SM us {a3:.2f} | marlin us {usm:.2f}")
+        assert min(simple, a2, a3, usm) > 0
+
+
 def test_recursos():
     from vllm.idiotsavant import moe_entero_q4
 
     print(f"\nSK94 recursos gu8: {moe_entero_q4._kernel('gu8').recursos()}")
+    for e in ("gua", "downa"):
+        print(f"\nSK94 recursos {e}: {moe_entero_q4._kernel(e).recursos()}")
     for e in ("gu", "down"):
         print(f"\nSK94 recursos {e}: {moe_entero_q4._kernel(e).recursos()}")
 

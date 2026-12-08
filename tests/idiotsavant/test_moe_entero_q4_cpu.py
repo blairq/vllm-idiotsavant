@@ -225,6 +225,46 @@ def test_la_fila_no_depende_del_lote_ni_del_orden(capa):
         np.testing.assert_array_equal(correr([f])[0], lote[f])
 
 
+# ------------------------------------------- los pesos como operando A de la mma
+
+
+@pytest.mark.parametrize("filas", [1, 3, 8, 16])
+def test_pesos_como_operando_a(capa, filas):
+    """El formato de Marlin sirve tal cual como operando A de mma.m16n8k32 (16 columnas
+    de pesos por 8 posiciones del bloque del MoE). ``fragmentos`` hace cada mma hilo
+    por hilo con la disposicion de fragmentos de la instruccion: con las filas en A
+    (gate_up y down de hoy) da los bits de ``expertos``, y con los pesos en A (las
+    entradas ``a``) tambien, cada salida escrita una sola vez; con 3 filas, ademas,
+    los de la cuenta directa. Hasta 8 filas la segunda mitad de todo bloque es
+    relleno y son la mitad de las mma; con 16 se hacen las dos mitades."""
+    entrada, c = capa
+    r = np.random.default_rng(100 + filas)
+    ids = _ruteo(r, filas)
+    orden, eids, npp = sk43bf_emu.indices(ids, 4)
+    m = filas if entrada == "gu" else filas * 9
+    q, esc = _entradas(r, m, c.k)
+    pesos = None if entrada == "gu" else r.uniform(0.01, 1, m).astype(F32)
+    args = (q, esc, c.wq, c.ws, orden, eids, npp, c.topk, pesos)
+    ref, escrita = emu.expertos(*args, cache=c.cache)
+    assert escrita.all()
+    filas_a, veces, mma_filas = emu.fragmentos(*args, pesos_en_a=False)
+    assert (veces == 1).all()
+    np.testing.assert_array_equal(filas_a, ref)
+    pesos_a, veces, mma_pesos = emu.fragmentos(*args, pesos_en_a=True)
+    assert (veces == 1).all()
+    np.testing.assert_array_equal(pesos_a, ref)
+    if filas == 3:
+        np.testing.assert_array_equal(pesos_a, _directa(c, ids, q, esc, pesos)[1])
+    bloques = int(((eids[:npp >> 4] >= 0) & (eids[:npp >> 4] < E)).sum())
+    por_mosaico = bloques * (c.n // 32) * (c.k // 32)
+    assert mma_filas == 4 * por_mosaico
+    if filas <= 8:
+        assert (orden.reshape(-1, 16)[:, 8:] >= m * c.topk).all()
+        assert mma_pesos == 2 * por_mosaico
+    else:
+        assert 2 * por_mosaico < mma_pesos <= 4 * por_mosaico
+
+
 # ------------------------------------------------------------- el int32 de Marlin
 
 
@@ -265,7 +305,8 @@ def test_cota_de_torch_es_la_de_numpy(k, n, smax):
 # ------------------------------------------------------ contrato de punto flotante
 
 NVCC = pathlib.Path("/usr/local/cuda/bin/nvcc")
-ENTRADAS = ("sk94_moe_entero_gu", "sk94_moe_entero_down", "sk94_moe_entero_gu8")
+ENTRADAS = ("sk94_moe_entero_gu", "sk94_moe_entero_down", "sk94_moe_entero_gu8",
+            "sk94_moe_entero_gua", "sk94_moe_entero_downa")
 
 
 @pytest.mark.skipif(not NVCC.exists(), reason="necesita nvcc (no la placa)")
