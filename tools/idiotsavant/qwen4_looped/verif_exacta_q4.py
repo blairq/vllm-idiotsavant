@@ -58,6 +58,18 @@ from pruebas_q4 import (
 )
 
 VENTANAS = (("prosa", 1), ("codigo", 1), ("prosa", 2), ("codigo", 2))
+
+
+def propias_del_arranque(arranque: str, carpeta: pathlib.Path) -> dict[str, str]:
+    """Las variables de diagnostico que esta herramienta pone sola en el arranque "A"
+    (el volcado de la verificacion) o "B" (ninguna: ``--enable-trace-replay`` es un
+    argumento de vLLM, no una VLLM_Q4_*). Con ``--candidata`` la receta las cuenta como
+    pedidas con ese valor exacto (``llaves_q4.revisar``, ``propias``)."""
+    if arranque == "A":
+        return {"VLLM_Q4_VERIF_VOLCAR": str(carpeta)}
+    if arranque == "B":
+        return {}
+    raise ValueError(f"arranque {arranque!r}: A o B")
 PRESUPUESTO_INDEXADOR = 2051
 TOKENS = 96
 MINIMO_GENERADOS = 32
@@ -489,12 +501,14 @@ def main() -> None:
     trabajo.mkdir(parents=True, exist_ok=True)
     avance = trabajo / f"avance_{para_archivo(config)}.log"
     if a.fondo:
-        candado_gpu.antes_del_fondo()
+        candado_gpu.antes_del_fondo(cola=True)
     al_fondo(avance)
     panel = Panel(f"verif-{config}", avance)
     llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     llaves_q4.revisar_vllm(panel)
-    candado_gpu.tomar_en_panel(panel, f"verif_exacta_q4 {config}")
+    if candado_gpu.tomar_en_panel(panel, f"verif_exacta_q4 {config}",
+                                  candado_gpu.espera_de_cola()):
+        llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     llaves_q4.prender(a, ya_arriba=False, datos=datos)
     import pruebas_q4
 
@@ -530,9 +544,10 @@ def main() -> None:
     registro = trabajo / f"servidor_{para_archivo(config)}_A.log"
     try:
         panel.anotar("arranque A de 2: dflash con el volcado de la verificacion")
-        os.environ["VLLM_Q4_VERIF_VOLCAR"] = str(carpeta)
+        propias = propias_del_arranque("A", carpeta)
+        os.environ.update(propias)
         proc = levantar("dflash", registro, s, a.carga)
-        llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos)
+        llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos, propias)
         if borrador is not None and a.tap_hc:
             pruebas_q4.revisar_tap_hc(registro, panel, a.tap_hc, borrador)
         panel.etapa("generando con volcado", 600)

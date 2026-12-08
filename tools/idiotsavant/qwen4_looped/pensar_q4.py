@@ -823,14 +823,16 @@ def main() -> None:
         config += f"+chat_{a.parser}"
     registro = salida / f"avance_{para_archivo(config)}.log"
     if a.fondo:
-        candado_gpu.antes_del_fondo()
+        candado_gpu.antes_del_fondo(cola=True)
     al_fondo(registro)
     panel = Panel(f"pensar-{config}", registro)
     try:
         codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio) or {}
         llaves_q4.revisar_vllm(panel)
-        candado_gpu.tomar_en_panel(panel, f"pensar_q4 {config}")
-        candado_gpu.revisar_placas(panel)
+        espera = candado_gpu.espera_de_cola()
+        if candado_gpu.tomar_en_panel(panel, f"pensar_q4 {config}", espera):
+            codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio) or {}
+        candado_gpu.revisar_placas(panel, espera=min(espera, 120))
         llaves_q4.prender(a, ya_arriba=False, datos=datos)
         medir(a, datos, panel, config, codigo)
     finally:

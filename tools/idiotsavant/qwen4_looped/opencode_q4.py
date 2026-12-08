@@ -1193,16 +1193,18 @@ def main() -> None:
     registro = datos / "t" / "opencode" / nombre / f"avance_{nombre}.log"
     registro.parent.mkdir(parents=True, exist_ok=True)
     if a.fondo:
-        candado_gpu.antes_del_fondo()
+        candado_gpu.antes_del_fondo(cola=True)
     al_fondo(registro)
     panel = Panel(f"opencode-{nombre}", registro)
     try:
         llaves_q4.revisar_codigo(panel, a.exigir_limpio)
         if not a.ya_arriba:
             llaves_q4.revisar_vllm(panel)
-        candado_gpu.tomar_en_panel(panel, f"opencode_q4 {nombre}")
+        espera = candado_gpu.espera_de_cola()
+        if candado_gpu.tomar_en_panel(panel, f"opencode_q4 {nombre}", espera):
+            llaves_q4.revisar_codigo(panel, a.exigir_limpio)
         if not a.ya_arriba:
-            candado_gpu.revisar_placas(panel)
+            candado_gpu.revisar_placas(panel, espera=min(espera, 120))
         llaves_q4.prender(a, ya_arriba=a.ya_arriba, datos=datos)
         correr(a, datos, panel, nombre)
     finally:

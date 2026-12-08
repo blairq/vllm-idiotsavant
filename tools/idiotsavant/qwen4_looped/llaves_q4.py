@@ -479,8 +479,11 @@ def modelo_pedido(a: argparse.Namespace,
 
 
 def revisar(a: argparse.Namespace, funciones: dict, log: pathlib.Path, panel,
-            datos: pathlib.Path) -> None:
-    """Corre la revision de cada llave prendida (funciones de pruebas_q4.py)."""
+            datos: pathlib.Path, propias: dict[str, str] | None = None) -> None:
+    """Corre la revision de cada llave prendida (funciones de pruebas_q4.py).
+    ``propias``: {variable: valor} de diagnostico que la herramienta pone sola en ese
+    arranque (no es una llave; p. ej. verif_exacta_q4 con VLLM_Q4_VERIF_VOLCAR): para
+    la receta cuentan como pedidas, solo con ese valor exacto; lo demas, como siempre."""
     valores = {"log": log, "panel": panel, "datos": datos, "modo": a.modo,
                "modelo": modelo_pedido(a)}
     for ll in prendidas(a):
@@ -493,8 +496,10 @@ def revisar(a: argparse.Namespace, funciones: dict, log: pathlib.Path, panel,
     if getattr(a, "candidata", False):
         import receta_q4
 
-        receta_q4.revisar(log, panel, datos, dict(os.environ), CANDIDATA, esperadas(a),
-                          valores_propios(a, datos))
+        propias = propias or {}
+        receta_q4.revisar(log, panel, datos, dict(os.environ), CANDIDATA,
+                          esperadas(a) | set(propias),
+                          valores_propios(a, datos) | propias)
 
 
 def ram_libre_gib(meminfo: pathlib.Path = pathlib.Path("/proc/meminfo")) -> float:

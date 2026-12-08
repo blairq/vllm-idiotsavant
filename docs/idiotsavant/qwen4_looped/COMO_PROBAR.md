@@ -48,9 +48,14 @@ Lo decidido (checkpoint, llaves de la candidata, formato de cada pieza) está en
   `--espera` (4 h; las otras, 4 h fijas). Después de esperar repite la fila
   `codigo` (el árbol pudo cambiar). Se rechaza de entrada solo lo que esperar no
   arregla: el comando que no se puede servir (`revisar_args`/`llaves_q4.validar`, antes
-  de encolar), árbol sucio con `--exigir-limpio`, la receta, la RAM. Las demás
-  herramientas del modelo (`verif_exacta_q4.py`, `opencode_q4.py`, …) siguen
-  rechazando como antes. Prueba: `test_candado_gpu.py` (tanda `pruebas`).
+  de encolar), árbol sucio con `--exigir-limpio`, la receta, la RAM. Desde el 08-12
+  (tarde) también `verif_exacta_q4.py`, `pensar_q4.py`, `opencode_q4.py` y
+  `captura_dflash2_q4.py`: sin cola, el proceso grande ajeno las cortaba antes del
+  criterio de memoria. Sin cola quedan solo las que no levantan vLLM
+  (`cuantizar_q4.py`, `largo_capa_q4.py`, `referencia.py`, `simular_w4a8.py`,
+  `tiempos_q4.py`). Prueba: `test_candado_gpu.py` (tanda `pruebas`;
+  `test_las_herramientas_que_toman_la_placa_hacen_cola` falla si aparece una nueva sin
+  cola).
 - Proceso grande ajeno (RSS > 4 GiB que no es un scope nuestro, p. ej. un servidor de
   juegos del dueño): no se espera ni se toca. Lo que no carga el modelo (pruebas de
   kernel en la placa por `lanzar_q4.py`, herramientas de placa sin `modelo=True`)
