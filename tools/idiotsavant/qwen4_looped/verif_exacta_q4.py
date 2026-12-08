@@ -542,7 +542,8 @@ def referencias(s, panel: Panel, capturas: list[dict], limite_s: float,
 
 def con_motivo(panel: Panel, que: str, fn, *args):
     """``fn(*args)``; ante un error HTTP, la fila ``http MAL`` con ``que`` (el pedido
-    y sus largos) y el cuerpo de la respuesta, donde vLLM dice el motivo (08-12: un 400 sin
+    y sus largos) y el cuerpo de la respuesta, donde vLLM dice el motivo (08-12: un 400
+    sin
     motivo en la fila ni en el registro del servidor)."""
     try:
         return fn(*args)
@@ -666,6 +667,23 @@ def validar_vara(a: argparse.Namespace) -> str:
     return nombre
 
 
+def fila_ventanas(largos: list[int], tokens: int,
+                  pedidos: list[int]) -> tuple[bool, str]:
+    """(corta, fila ``ventanas``). Con las ventanas fijas alguna tiene que pasar las
+    ``PRESUPUESTO_INDEXADOR`` posiciones (si no, corta). Con ``--largos`` (``pedidos``)
+    los largos los elige quien lanza: corta solo si no salieron los pedidos; no pasar
+    el indexador es ``AVISO`` (08-12: ``--largos 2000`` corto por esto)."""
+    pasa = max(largos) + tokens > PRESUPUESTO_INDEXADOR + 64
+    texto = (f"prompts {largos} tokens (alguno pasa las {PRESUPUESTO_INDEXADOR} "
+             f"posiciones del indexador")
+    if not pedidos:
+        return not pasa, f"ventanas     {'ok ' if pasa else 'MAL'} {texto})"
+    if largos != pedidos:
+        return True, f"ventanas     MAL {texto}; pedidos {pedidos})"
+    nota = "ok " if pasa else "AVISO"
+    return False, f"ventanas     {nota} {texto}; los de --largos, sin exigirlo)"
+
+
 def modo_solo_vara(a: argparse.Namespace) -> list[str]:
     """Con ``--solo-vara`` solo se levanta ``base``: la herramienta pasa a modo base
     antes de ``aplicar_candidata`` (``candidata_para("base")``, como ``pruebas_q4.py
@@ -732,14 +750,12 @@ def main() -> None:
     panel.anotar(f"textos       {pruebas_q4.idioma(a)}, reasoning_effort "
                  f"{pruebas_q4.ESFUERZO}")
     largos = [len(v) for v in ventanas]
-    bien = (max(largos) + a.tokens > PRESUPUESTO_INDEXADOR + 64
-            and (not a.largos or largos == a.largos))
-    panel.anotar(f"ventanas     {'ok ' if bien else 'MAL'} prompts {largos} tokens "
-                 f"(alguno pasa las {PRESUPUESTO_INDEXADOR} posiciones del indexador"
-                 f"{'; los de --largos' if a.largos else ''})")
-    if not bien:
+    corta, fila = fila_ventanas(largos, a.filas if a.solo_vara else a.tokens,
+                                a.largos)
+    panel.anotar(fila)
+    if corta:
         panel.cerrar()
-        raise SystemExit("ningun prompt llega a la seleccion del indexador")
+        raise SystemExit(f"ventanas: {fila}")
     if a.solo_vara:
         pref, dec = costo_largos(largos, a.filas, a.vara)
         minutos = (pref / PREFILL_TOK_S + dec / DECODE_PASOS_S) / 60

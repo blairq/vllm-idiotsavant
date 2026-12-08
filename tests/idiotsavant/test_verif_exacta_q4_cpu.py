@@ -231,6 +231,20 @@ def test_http_error_row_carries_the_server_reason_and_lengths(modelo):
         assert f"http MAL {que}: HTTP 400: {motivo}" in panel.filas, panel.filas
 
 
+def test_windows_row_only_demands_the_indexer_for_the_fixed_windows():
+    """Fixed windows: none past the indexer budget stops the run. With --largos the
+    lengths are the launcher's choice (08-12: ``--largos 2000`` stopped here): only
+    AVISO; it still stops if the built windows are not the requested lengths."""
+    corta, fila = V.fila_ventanas([1299, 1296], 96, [])
+    assert corta and fila.startswith("ventanas     MAL")
+    assert not V.fila_ventanas([1299, 2499], 96, [])[0]
+    corta, fila = V.fila_ventanas([2000], 4, [2000])
+    assert not corta and fila.startswith("ventanas     AVISO")
+    corta, fila = V.fila_ventanas([10000], 4, [10000])
+    assert not corta and fila.startswith("ventanas     ok ")
+    assert V.fila_ventanas([1999], 4, [2000])[0]
+
+
 def test_window_of_exact_length_keeps_template_and_request():
     """--largos L: exactly L ids; the chat template head, the request and the template
     tail stay whole, only the repeated document is cut."""
