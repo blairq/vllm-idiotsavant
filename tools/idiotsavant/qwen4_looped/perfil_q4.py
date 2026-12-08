@@ -457,12 +457,14 @@ def main() -> None:
     trabajo.mkdir(parents=True, exist_ok=True)
     avance = trabajo / f"avance_{para_archivo(config)}.log"
     if a.fondo:
-        candado_gpu.antes_del_fondo()
+        candado_gpu.antes_del_fondo(cola=True)
     al_fondo(avance)
     panel = Panel(f"perfil-{config}", avance)
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     llaves_q4.revisar_vllm(panel)
-    candado_gpu.tomar_en_panel(panel, f"perfil_q4 {config}")
+    if candado_gpu.tomar_en_panel(panel, f"perfil_q4 {config}",
+                                  candado_gpu.espera_de_cola()):
+        codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     llaves_q4.prender(a, ya_arriba=False, datos=datos)
     dir_trazas = trabajo / "trazas"
     shutil.rmtree(dir_trazas, ignore_errors=True)

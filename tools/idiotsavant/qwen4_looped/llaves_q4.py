@@ -297,12 +297,13 @@ def agregar(ap: argparse.ArgumentParser, con_borrador: bool = False) -> None:
                     "se arma su copia con el tap; suma +borr_NOMBRE a la configuracion")
 
 
-def candidata_para(modo: str) -> tuple[str, ...]:
+def candidata_para(modo: str | None) -> tuple[str, ...]:
     """Las llaves de la candidata que van con ``modo``: las de un solo modo (p. ej.
-    --meta-sin-espera, solo con DFlash2) quedan fuera de los otros."""
+    --meta-sin-espera, solo con DFlash2) quedan fuera de los otros. Las de varios
+    modos (--a8: base y dflash) quedan siempre: con mtpN, ``validar`` corta."""
     llaves = {ll.sufijo: ll for ll in LLAVES}
     return tuple(s for s in CANDIDATA["llaves"]
-                 if not llaves[s].modos or modo in llaves[s].modos)
+                 if len(llaves[s].modos) != 1 or modo in llaves[s].modos)
 
 
 def aplicar_candidata(a: argparse.Namespace,
@@ -315,7 +316,7 @@ def aplicar_candidata(a: argparse.Namespace,
     if getattr(a, "moe_generico", False):
         raise SystemExit("--candidata no va con --moe-generico: el MoE de vLLM no es "
                          "determinista (DECISIONES fila 41)")
-    for sufijo in candidata_para(a.modo):
+    for sufijo in candidata_para(getattr(a, "modo", None)):
         ll = next(x for x in LLAVES if x.sufijo == sufijo)
         setattr(a, destino(ll), True)
     import candado_gpu

@@ -183,15 +183,17 @@ def main() -> None:
     config = llaves_q4.configuracion(a)
     nombre = config + "+turnos"
     if a.fondo:
-        candado_gpu.antes_del_fondo()
+        candado_gpu.antes_del_fondo(cola=True)
     registro_avance = datos / "t" / f"avance_{para_archivo(nombre)}.log"
     al_fondo(registro_avance)
     panel = Panel(nombre, registro_avance)
     sello = time.strftime("%Y%m%d-%H%M%S")
     codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     llaves_q4.revisar_vllm(panel)
-    candado_gpu.tomar_en_panel(panel, f"prefijo_turnos_q4 {nombre}")
-    candado_gpu.revisar_placas(panel)
+    espera = candado_gpu.espera_de_cola()
+    if candado_gpu.tomar_en_panel(panel, f"prefijo_turnos_q4 {nombre}", espera):
+        codigo = llaves_q4.revisar_codigo(panel, a.exigir_limpio)
+    candado_gpu.revisar_placas(panel, espera=min(espera, 120))
 
     panel.etapa("cargando el tokenizer", None)
     from transformers import AutoTokenizer
