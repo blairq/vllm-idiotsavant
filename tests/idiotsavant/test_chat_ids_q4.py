@@ -1,16 +1,18 @@
 """El camino de chat del fork arma los mismos ids que la plantilla oficial del Qwen4
-(DECISIONES fila 42).
+(DECISIONES fila 42), sin ninguna plantilla Jinja.
 
-Camino de chat = lo que hace el servidor con ``--chat-template`` (la Jinja de
-compatibilidad, obligatoria en el fork para abrir el chat): ``ChatCompletionRequest``
--> ``build_chat_params`` -> ``with_defaults(tools=tool.model_dump(), tokenize=False)``
-(como ``OnlineRenderer.preprocess_chat``) -> ``HfRenderer.render_messages`` con el
-``ModelConfig`` y el tokenizer reales del Qwen4 servido. Referencia:
+Camino de chat = lo que hace el servidor: ``ModelConfig`` real del Qwen4 servido (elige
+``tokenizer_mode=qwen4`` por la arquitectura) -> ``renderer_from_config`` (tiene que
+dar ``Qwen4Renderer``) -> ``ChatCompletionRequest`` -> ``build_chat_params`` sin
+plantilla -> ``with_defaults(tools=tool.model_dump(), tokenize=False)`` (como
+``OnlineRenderer.preprocess_chat``) -> ``render_messages``. Referencia:
 ``apply_chat_template`` del tokenizer oficial (``encoding_qwen4``) con los mismos
 mensajes del cliente. Cualquier diferencia se cita token por token.
 """
 
 import copy
+import pathlib
+import re
 import json
 from types import SimpleNamespace
 
@@ -20,7 +22,6 @@ import candado_gpu
 
 DATOS = candado_gpu.datos()
 MODELO = DATOS / "q4-w4r368-ple4"
-PLANTILLA = DATOS / "q4-bf16" / "tokenizer-compat" / "chat_template.jinja"
 
 LEER = {"type": "function", "function": {
     "name": "read_file", "description": "Read a file.",
@@ -70,32 +71,37 @@ NIVELES = {
 
 @pytest.fixture(scope="module")
 def camino():
-    for p in (MODELO / "config.json", PLANTILLA):
-        if not p.exists():
-            pytest.skip(f"sin {p}")
+    if not (MODELO / "config.json").exists():
+        pytest.skip(f"sin {MODELO}")
     from vllm.config import ModelConfig
-    from vllm.renderers.hf import HfRenderer
-    from vllm.tokenizers.registry import cached_tokenizer_from_config
+    from vllm.renderers.registry import renderer_from_config
 
     mc = ModelConfig(model=str(MODELO), tokenizer=str(DATOS / "q4-tok-oficial"),
                      trust_remote_code=True, max_model_len=8192)
-    tk = cached_tokenizer_from_config(mc)
-    vc = SimpleNamespace(model_config=mc,
-                         parallel_config=SimpleNamespace(_api_process_rank=0))
-    return HfRenderer(vc, tk), tk, PLANTILLA.read_text()
+    vc = SimpleNamespace(model_config=mc, parallel_config=SimpleNamespace(
+        _api_process_rank=0, _api_process_count=1))
+    renderer = renderer_from_config(vc)
+    return renderer, renderer.get_tokenizer(), mc
 
 
-def por_chat(camino, mensajes, tools, kwargs):
+def test_el_servidor_elige_el_render_nativo(camino):
+    renderer, _, mc = camino
+    assert mc.tokenizer_mode == "qwen4"
+    assert type(renderer).__name__ == "Qwen4Renderer"
+
+
+def por_chat(camino, mensajes, tools, kwargs, effort=None):
     from vllm.entrypoints.openai.chat_completion.protocol import (
         ChatCompletionRequest,
     )
 
-    renderer, _, plantilla = camino
+    renderer = camino[0]
     pedido = ChatCompletionRequest(model="q4", messages=copy.deepcopy(mensajes),
-                                   tools=tools, chat_template_kwargs=dict(kwargs))
+                                   tools=tools, chat_template_kwargs=dict(kwargs),
+                                   reasoning_effort=effort)
     tool_dicts = ([t.model_dump() for t in pedido.tools]
                   if pedido.tools is not None else None)
-    params = pedido.build_chat_params(plantilla, "auto").with_defaults(
+    params = pedido.build_chat_params(None, "auto").with_defaults(
         {"tools": tool_dicts, "tokenize": False})
     _, prompt = renderer.render_messages(pedido.messages, params)
     return list(prompt["prompt_token_ids"])
@@ -150,3 +156,42 @@ def test_nivel_no_admitido_es_error_claro(camino, nivel):
     with pytest.raises(ValueError, match="expected one of") as e:
         por_chat(camino, [U1], None, {"reasoning_effort": nivel})
     assert nivel in str(e.value) and "xhigh" in str(e.value)
+
+
+def test_none_es_off_como_en_main(camino):
+    """``reasoning_effort: "none"`` (arriba del pedido o en chat_template_kwargs) se
+    arma como ``off``, igual que el Qwen4Renderer de vLLM main."""
+    _, tk, _ = camino
+    ref = oficial(tk, [U1], TOOLS, {"reasoning_effort": "off",
+                                    "enable_thinking": False})
+    assert por_chat(camino, [U1], TOOLS, {}, effort="none") == ref
+    assert por_chat(camino, [U1], TOOLS, {"reasoning_effort": "none"}) == ref
+
+
+RAIZ = pathlib.Path(__file__).resolve().parents[2]
+HERRAMIENTAS_Q4 = RAIZ / "tools" / "idiotsavant" / "qwen4_looped"
+SERVIDOS = ("q4-w4", "q4-w4r368-ple4", "q4-tok-oficial")
+
+
+def test_ninguna_plantilla_jinja_en_el_qwen4():
+    """Ninguna herramienta del Qwen4 pasa ``--chat-template`` (nada del 27B ni de
+    froggeric) y ninguna carpeta del modelo servido trae una plantilla que vLLM o
+    transformers vayan a cargar."""
+    pasan = []
+    for ruta in sorted(HERRAMIENTAS_Q4.glob("*")):
+        if ruta.suffix not in (".py", ".sh"):
+            continue
+        for i, linea in enumerate(ruta.read_text().splitlines(), 1):
+            codigo = linea.split("#", 1)[0] if ruta.suffix == ".sh" else linea
+            if re.search(r"""(["']--chat-template["'=]|(^|\s)--chat-template(\s|=))""",
+                         codigo):
+                pasan.append(f"{ruta.name}:{i}")
+    assert not pasan, f"pasan --chat-template: {pasan}"
+    for carpeta in SERVIDOS:
+        d = DATOS / carpeta
+        if not d.exists():
+            continue
+        assert not list(d.glob("*.jinja")), f"plantilla Jinja en {d}"
+        cfg = d / "tokenizer_config.json"
+        if cfg.exists():
+            assert "chat_template" not in json.loads(cfg.read_text()), cfg

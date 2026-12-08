@@ -591,15 +591,10 @@ def test_chat_tarea_sin_y_con_stream(tmp_path):
     assert filas[0].startswith("herramientas por chat stream low    ok  1 llamadas")
 
 
-def test_chat_argumentos_del_servidor(tmp_path):
-    (tmp_path / PCH.PLANTILLA).parent.mkdir(parents=True)
-    (tmp_path / PCH.PLANTILLA).write_text("{{ x }}")
-    extra = PCH.argumentos_servidor("qwen4", tmp_path)
-    assert extra[:4] == ("--enable-auto-tool-choice", "--tool-call-parser",
-                         "qwen4", "--reasoning-parser")
-    assert extra[-1] == str(tmp_path / PCH.PLANTILLA)
-    with pytest.raises(SystemExit):
-        PCH.argumentos_servidor("qwen4", tmp_path / "no")
+def test_chat_argumentos_del_servidor():
+    assert PCH.argumentos_servidor() == ("--enable-auto-tool-choice",
+                                        "--tool-call-parser", "qwen4",
+                                        "--reasoning-parser", "qwen4")
 
 
 def test_muestreo_opencode():

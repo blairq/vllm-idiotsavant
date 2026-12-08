@@ -1,9 +1,9 @@
 """El camino del cliente real para pensar_q4.py: ``/v1/chat/completions`` con tools.
 
 ``pensar_q4.py medir base --via chat`` levanta el servidor con
-``--enable-auto-tool-choice --tool-call-parser PARSER --reasoning-parser qwen4
---chat-template PLANTILLA`` y manda cada tarea con herramientas como un cliente
-OpenAI (``messages``, ``tools``, ``chat_template_kwargs`` con ``reasoning_effort`` y
+``--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`` y manda
+cada tarea con herramientas como un cliente OpenAI (``messages``, ``tools``,
+``chat_template_kwargs`` con ``reasoning_effort`` y
 ``preserve_thinking``), sin stream y con stream (los deltas se reensamblan). Se juzga
 lo que DEVUELVE el servidor:
 
@@ -14,12 +14,9 @@ lo que DEVUELVE el servidor:
 - ``reasoning_content`` (o ``reasoning``) separado y sin ``<tool_call>`` adentro;
 - ``finish_reason`` = ``tool_calls`` si hubo llamadas.
 
-La plantilla: el tokenizer del Qwen4 no trae ``chat_template`` (la codificacion es
-Python, ``encoding_qwen4.py``) y vLLM no arranca el chat sin una. Se le pasa la Jinja
-oficial de compatibilidad (``q4-bf16/tokenizer-compat/chat_template.jinja``): vLLM la
-usa para decidir que kwargs pasar, pero ``Qwen4Tokenizer.apply_chat_template`` la
-ignora y codifica con ``encoding_qwen4`` (vllm/renderers/hf.py, safe_apply_chat_template
-con tokenize=True).
+La plantilla: ninguna Jinja. El servidor elige ``tokenizer_mode=qwen4`` para la
+arquitectura del Qwen4 y ``vllm/renderers/qwen4.py`` arma los ids con
+``apply_chat_template`` del tokenizer oficial (``encoding_qwen4``), como vLLM main.
 """
 
 from __future__ import annotations
@@ -32,17 +29,16 @@ import pensar_forma as PF
 import pensar_tareas as T
 
 PARSERS = ("qwen4",)
-PLANTILLA = pathlib.Path("q4-bf16") / "tokenizer-compat" / "chat_template.jinja"
 RESTOS = ("<tool_call>", "</tool_call>", "<function=", "<parameter=", "<think>",
           "</think>")
 
 
-def argumentos_servidor(parser: str, datos: pathlib.Path) -> tuple[str, ...]:
-    plantilla = datos / PLANTILLA
-    if not plantilla.exists():
-        raise SystemExit(f"--via chat: sin {plantilla}")
+def argumentos_servidor(parser: str = "qwen4") -> tuple[str, ...]:
+    """Los flags del servidor para el camino chat: los analizadores qwen4 de vLLM
+    main. Sin plantilla Jinja: el render es el nativo (renderers/qwen4.py)."""
     return ("--enable-auto-tool-choice", "--tool-call-parser", parser,
-            "--reasoning-parser", "qwen4", "--chat-template", str(plantilla))
+            "--reasoning-parser", "qwen4")
+
 
 
 def cuerpo(tarea: dict, nivel: str, muestreo: dict, max_tokens: int, stream: bool,

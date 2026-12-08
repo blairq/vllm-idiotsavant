@@ -1809,8 +1809,8 @@ def main() -> None:
     ap.add_argument("--agente", action="store_true",
                     help="servidor como para un agente: --enable-auto-tool-choice "
                     "--tool-call-parser qwen4 --reasoning-parser qwen4 "
-                    "--chat-template (compat); apagado por defecto (la bateria de "
-                    "velocidad no cambia)")
+                    "(sin plantilla Jinja: render nativo); apagado por defecto (la "
+                    "bateria de velocidad no cambia)")
     ap.add_argument("--autotune", action="store_true",
                     help="TRITON_PRINT_AUTOTUNING=1 en el servidor de esta corrida y "
                     "fila autotune: la config ganadora por kernel y rango (adjunto) y "
@@ -1925,7 +1925,7 @@ def main() -> None:
             if a.agente:
                 import pensar_chat
 
-                extra += pensar_chat.argumentos_servidor("qwen4", datos)
+                extra += pensar_chat.argumentos_servidor()
                 panel.anotar(f"agente       servidor con {' '.join(extra)}")
             if a.jit_detalle:
                 extra += ("--jit-monitor-verbose",)

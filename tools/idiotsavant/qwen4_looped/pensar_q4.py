@@ -686,7 +686,7 @@ def medir(a, datos: pathlib.Path, panel, config: str, codigo: dict) -> None:
     registro = salida / f"servidor_{config}.log"
     proc = None
     try:
-        extra = (pensar_chat.argumentos_servidor(a.parser, datos)
+        extra = (pensar_chat.argumentos_servidor(a.parser)
                  if a.via == "chat" else ())
         proc = levantar(a.modo, registro, s, a.carga, extra)
         import pruebas_q4

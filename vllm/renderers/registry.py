@@ -29,6 +29,7 @@ _VLLM_RENDERERS = {
     "mistral": ("mistral", "MistralRenderer"),
     "terratorch": ("terratorch", "TerratorchRenderer"),
     "inkling": ("inkling", "InklingRenderer"),
+    "qwen4": ("qwen4", "Qwen4Renderer"),
 }
 
 

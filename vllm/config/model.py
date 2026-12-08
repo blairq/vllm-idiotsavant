@@ -96,6 +96,7 @@ TokenizerMode = Literal[
     "inkling",
     "kimi_k3",
     "cohere",
+    "qwen4",
 ]
 ModelDType = Literal["auto", "half", "float16", "bfloat16", "float", "float32"]
 LogprobsMode = Literal[
@@ -698,6 +699,11 @@ class ModelConfig:
                 self.tokenizer_mode = "deepseek_v32"
             elif arch == "DeepseekV4ForCausalLM":
                 self.tokenizer_mode = "deepseek_v4"
+            elif arch in (
+                "Qwen4MoeForConditionalGeneration",
+                "Qwen4ExpForConditionalGeneration",
+            ):
+                self.tokenizer_mode = "qwen4"
             elif arch in ("InklingForCausalLM", "InklingForConditionalGeneration"):
                 self.tokenizer_mode = "inkling"
 

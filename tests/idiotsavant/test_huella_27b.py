@@ -38,6 +38,11 @@ FUERA_DE_LA_TRAZA = {
     "vllm/envs.py": "las VLLM_Q4_* apagadas no entran (compile_factors)",
     "vllm/model_executor/layers/quantization/utils/marlin_utils.py":
         "get_marlin_input_dtype corre al crear los pesos, no en el forward",
+    "vllm/renderers/qwen4.py": "render nativo del chat del Qwen4 (API, archivo nuevo)",
+    "vllm/renderers/registry.py": "registro del render qwen4 (API)",
+    "vllm/tokenizers/registry.py": "registro del modo de tokenizer qwen4 (API)",
+    "vllm/config/model.py": "tokenizer_mode qwen4 solo para las arquitecturas del "
+        "Qwen4; la configuracion del 27B se compara aca",
     "vllm/model_executor/models/config.py":
         "solo la clase de config del Qwen4; la configuracion del 27B se compara aca",
     "vllm/v1/worker/gpu/model_runner.py":
