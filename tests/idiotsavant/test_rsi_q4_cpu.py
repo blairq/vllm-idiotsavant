@@ -66,6 +66,14 @@ class Falso:
         falso = self
 
         class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                b = json.dumps({"data": [{"id": "qwen4"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
             def do_POST(self):  # noqa: N802
                 n = int(self.headers["Content-Length"])
                 cuerpo = json.loads(self.rfile.read(n))
@@ -427,3 +435,73 @@ def test_clave_del_engine_solo_en_la_cabecera(tmp_path, monkeypatch):
     assert all(clave not in f.read_text(errors="replace") for f in escritos)
     print("fila rsi prueba clave ok el relevo y el cliente la ponen en la cabecera, "
           f"401 sin ella, ausente de {len(escritos)} archivos escritos")
+
+
+def _listado(d: pathlib.Path) -> list[str]:
+    return sorted(str(p.relative_to(d)) for p in d.rglob("*"))
+
+
+def test_ensayo_no_escribe_nada_fuera_del_temporal(entorno, monkeypatch, capsys):
+    """``ensayo`` recorre las etapas con filas y deja la carpeta de datos y la de
+    corridas como estaban; su temporal se borra."""
+    import candado_gpu
+
+    e = entorno
+    datos = e.tmp / "datos"
+    (datos / "t" / "rsi").mkdir(parents=True)
+    (datos / "t" / "rsi" / "otra.txt").write_text("x")
+    monkeypatch.setattr(candado_gpu, "datos", lambda: datos)
+    antes = _listado(e.tmp)
+    falso = Falso([])
+    codigo = rsi.main(["ensayo", "c", "--raiz", str(e.tmp / "rsi"), "--simular",
+                       str(escenario(e, falso)), "--config", str(e.tmp / "rsi.toml")])
+    salida = capsys.readouterr().out
+    filas = [x[len("fila rsi ensayo "):] for x in salida.splitlines()
+             if x.startswith("fila rsi ensayo ")]
+    assert [x for x in _listado(e.tmp) if not x.startswith("escenario")] == [
+        x for x in antes if not x.startswith("escenario")]
+    tmp = pathlib.Path(filas[0].split()[2])
+    assert not tmp.exists() and filas[-1].startswith("temporal ok ")
+    estados = {x.split()[0]: x.split(":")[0].split(" ", 1)[1] for x in filas
+               if x.split()[0] in ("servidor", "medir", "planificar", "entrenar",
+                                   "cuantizar", "engine", "decidir")}
+    assert estados == {"servidor": "ok", "medir": "NO SE PUDO PROBAR",
+                       "planificar": "NO SE PUDO PROBAR", "entrenar": "MAL",
+                       "cuantizar": "MAL", "engine": "ok", "decidir": "ok"}, filas
+    resumen = next(x for x in salida.splitlines() if x.startswith("fila rsi ensayo:"))
+    assert "MAL" in resumen and codigo == 1
+    assert any(x.startswith("qué hacer cuantizar:") for x in filas)
+    operador = [p for p in falso.pedidos
+                if "operator of an unattended" in p["messages"][0]["content"]]
+    assert len(operador) == 1 and len(falso.pedidos) == 3
+    assert {d[0] for d in e.conexiones if isinstance(d, tuple)} == {"127.0.0.1"}
+    print(f"fila rsi prueba ensayo ok {resumen[len('fila rsi '):]}; 3 pedidos al "
+          f"servidor (relevo, cliente, operador); datos y corridas sin cambios; "
+          f"temporal borrado")
+
+
+def test_crear_deja_el_puntero_y_las_cuentas_de_chequear(entorno, monkeypatch):
+    """Con el engine, crear deja el puntero en el servible inicial antes de que
+    nadie reinicie el engine; las cuentas sueltas de chequear."""
+    e = entorno
+    falso = Falso([])
+    conf = e.tmp / "engine.toml"
+    conf.write_text(CONFIG + '\n[servidor]\ntipo = "engine"\n'
+                    'url = "http://127.0.0.1:1"\n')
+    assert rsi.main(["crear", "g", "--raiz", str(e.tmp / "rsi"), "--simular",
+                     str(escenario(e, falso)), "--config", str(conf)]) == 0
+    puntero = e.tmp / "rsi" / "g" / "actual"
+    assert puntero.is_symlink() and puntero.resolve() == CHICO.resolve()
+    assert rsi.memoria_docker("18.5GiB / 32GiB")[0] == pytest.approx(19.86, 0.01)
+    assert rsi.memoria_docker("basura")[0] is None
+    assert rsi.desde_rfc3339("1970-01-01T00:01:00.123456789Z") == pytest.approx(
+        60.123456)
+    p = rsi.Parametros()
+    fila = ("ajuste cuenta ram ok  entradas de capa 12.50 GiB + tabla PLE por mmap "
+            "10.70 GiB (caché de páginas, solo las filas leídas) (estimado)")
+    assert rsi.fila_ram_entrenar(p, [fila]).startswith("ok  RAM de entrenar: la "
+                                                       "cuenta da 24.9 GB")
+    assert rsi.ram_mayor(p) == 2 * p.ram_cuantizar_gb
+    print("fila rsi prueba crear ok puntero en el servible inicial; RAM del engine "
+          "por docker stats, arranque del contenedor, RAM de entrenar de la cuenta "
+          f"(24.9 GB), etapa más grande {rsi.ram_mayor(p):.0f} GB")

@@ -18,8 +18,8 @@
 # m = 2                     # reejecuciones por plan aceptado
 # piso_gb = 60              # disco libre que nunca se cruza
 # ram_gb = 12               # RAM por proceso (salvo entrenar y cuantizar)
-# ram_entrenar_gb = 48
-# ram_cuantizar_gb = 48
+# ram_entrenar_gb = 28      # MemoryMax de entrenar (cuenta 24,9 GB + margen)
+# ram_cuantizar_gb = 16     # MemoryMax de calibrar y de cuantizar (*estimado*)
 # vueltas = 3               # tope de vueltas (--vueltas lo cambia al lanzar)
 # tope_vuelta_h = 48
 # operador_ordenes = 12     # órdenes por sesión del operador
@@ -30,9 +30,10 @@
 # base_bf16 = "q4-base"            # base bf16 (lectura por índice)
 # w4 = "q4-w4r368"                 # checkpoint W4 servido (expertos enrutados)
 # ple4 = "q4-w4r368-ple4"          # el servible: W4 + tabla PLE int4g32m
-# ple_fp8 = "q4-fp8"               # tabla PLE FP8 (calibración)
+# ple_fp8 = "q4-w4r368"            # donde está la tabla PLE FP8 (calibración)
 # calib = "mezcla/calib.npy"       # ventanas de calibración
 # servida = "q4-w4r368"
+# servible_inicial = "q4-w4r368-ple4"  # lo que sirve hoy el servidor (o absoluta)
 
 [hardware]
 # Lo que tiene la máquina. La cuenta del entrenador repartido cubre HOY 2 placas
@@ -57,6 +58,7 @@ tipo = "propio"
 # subir = ["ai", "up", "qwen4", "35b-idiotsavant"]
 # bajar = ["ai", "down", "qwen4", "35b-idiotsavant"]
 # tope_subir_min = 30
+# contenedor = "qwen4-35b-idiotsavant"  # docker stats: RAM que libera al bajarlo
 # puntero = "actual"
 # env_engine = "RUTA/A/conf/engines/qwen4-35b-idiotsavant/.env"
 # variable_puntero = "Q4_MODELO"

@@ -57,6 +57,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shutil
 import signal
 import statistics
@@ -140,6 +141,8 @@ QUE_HACER = {
 # Las que el operador puede intentar resolver (con el servidor arriba).
 OPERABLES = ("FILAS", "IMAGENES", "DISCO", "ETAPA_FALLO")
 FINALES = ("NO_MEJORA", "TOPE_VUELTAS")
+ORDENES_OPERADOR = ("espacio", "bajar", "exportar-imagen", "limpiar", "reintentar",
+                    "seguir", "parar")
 
 
 @dataclasses.dataclass
@@ -160,9 +163,14 @@ class Parametros:
     m: int = 2
     tope_rondas: int = 3
     piso_gb: float = 60.0
+    # GB por proceso; cada proceso pesado corre en un scope con ese MemoryMax.
+    # entrenar: la cuenta de ``entrenar_ajuste_q4.py --solo-cuenta`` (12,5 GiB de
+    # entradas + 10,7 GiB de tabla PLE por mmap = 24,9 GB) más 3 de margen;
+    # ``chequear`` la recalcula. cuantizar: calibrar y cuantizar a la par, cada uno
+    # con este tope; *estimado*, sin medición (la receta lo tiene PENDIENTE).
     ram_gb: float = 12.0
-    ram_entrenar_gb: float = 48.0
-    ram_cuantizar_gb: float = 48.0
+    ram_entrenar_gb: float = 28.0
+    ram_cuantizar_gb: float = 16.0
     tam_imagen_gb: float = 10.0
     vueltas: int = 3
     tope_vuelta_h: float = 48.0
@@ -289,28 +297,36 @@ def rss_grupo_gb(pgid: int) -> float:
 
 
 def correr_procesos(cmds: list[list[str]], registro: pathlib.Path, tope_s: float,
-                    ram_gb: float, entorno: dict | None = None) -> None:
+                    ram_gb: float, entorno: dict | None = None,
+                    scope: bool = False) -> None:
     """Corre ``cmds`` a la vez, cada uno en su grupo, con su salida en
     ``registro``; corta todos si uno falla, si el RSS de alguno pasa ``ram_gb`` o si
-    pasa ``tope_s``. Levanta ``Parada`` con el motivo."""
+    pasa ``tope_s``. Levanta ``Parada`` con el motivo. Con ``scope`` cada uno va en
+    un scope de usuario con MemoryMax = ``ram_gb`` y sin swap: si se pasa, muere
+    él y no la máquina."""
     registro.parent.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, **(entorno or {})}
     log = open(registro, "a", encoding="utf-8")  # noqa: SIM115
-    procs = []
+    procs, nombres = [], {}
     try:
         for c in cmds:
+            nombre = os.path.basename(c[1])
+            if scope:
+                c = ["systemd-run", "--user", "--scope", "-q", "-p",
+                     f"MemoryMax={int(ram_gb * 1e9)}", "-p", "MemorySwapMax=0", *c]
             log.write(f"$ {' '.join(c)}\n")
             log.flush()
             procs.append(subprocess.Popen(c, stdout=log, stderr=subprocess.STDOUT,
                                           env=env, start_new_session=True))
+            nombres[procs[-1].pid] = nombre
         t0, motivo = time.time(), None
         while motivo is None and any(p.poll() is None for p in procs):
             for p in procs:
                 if p.poll() not in (None, 0):
-                    motivo = ("ETAPA_FALLO", f"{os.path.basename(p.args[1])} "
+                    motivo = ("ETAPA_FALLO", f"{nombres[p.pid]} "
                               f"terminó con código {p.returncode} (ver {registro})")
                 elif p.poll() is None and rss_grupo_gb(p.pid) > ram_gb:
-                    motivo = ("RAM", f"{os.path.basename(p.args[1])} pasó "
+                    motivo = ("RAM", f"{nombres[p.pid]} pasó "
                               f"{ram_gb:.0f} GB de RSS: cortado")
             if time.time() - t0 > tope_s:
                 motivo = ("TOPE_TIEMPO", f"pasó el tope de {tope_s / 3600:.1f} h")
@@ -318,7 +334,7 @@ def correr_procesos(cmds: list[list[str]], registro: pathlib.Path, tope_s: float
         if motivo is None:
             for p in procs:
                 if p.returncode:
-                    motivo = ("ETAPA_FALLO", f"{os.path.basename(p.args[1])} "
+                    motivo = ("ETAPA_FALLO", f"{nombres[p.pid]} "
                               f"terminó con código {p.returncode} (ver {registro})")
         if motivo:
             raise Parada(*motivo)
@@ -546,6 +562,11 @@ class ServidorEngine(_ConOpencode):
         lo usa; si no, lo baja y lo sube para que lea el puntero."""
         registro = self.ctx.corrida.raiz / "engine.json"
         ultimo = (leer_json(registro, {}) or {}).get("servible")
+        if (ultimo is None and self.modelo.get("vuelta") == 0
+                and self.revisar_puntero()[0]):
+            # El modelo de partida: el dueño reinició el engine con el puntero
+            # (que ya daba este servible al crear la corrida), como pide chequear.
+            ultimo = self.modelo["servible"]
         sano = self.salud()[0]
         if sano and ultimo != self.modelo["servible"]:
             self._comando("bajar")
@@ -570,6 +591,21 @@ class ServidorEngine(_ConOpencode):
         self._comando("bajar")
         escribir_json(self.ctx.corrida.raiz / "engine.json", {})
 
+    def memoria_gb(self) -> tuple[float | None, str]:
+        """La RAM que ocupa el contenedor del engine (``docker stats``, solo
+        lectura; ``servidor.contenedor``): la que libera al bajarlo."""
+        nombre = self.conf.get("contenedor") or ""
+        if not nombre:
+            return None, "sin servidor.contenedor"
+        try:
+            r = subprocess.run(["docker", "stats", "--no-stream", "--format",
+                                "{{.MemUsage}}", nombre], capture_output=True,
+                               text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return None, type(e).__name__
+        return memoria_docker(r.stdout) if not r.returncode else (
+            None, f"docker stats: código {r.returncode}")
+
     def revisar_puntero(self) -> tuple[bool, str]:
         """Que el archivo de entorno del engine apunte a ``puntero`` (lee solo la
         línea de esa variable)."""
@@ -586,6 +622,39 @@ class ServidorEngine(_ConOpencode):
                 return ok, (f"{var} apunta al puntero" if ok else
                             f"{var}={valor}; tiene que ser {self.puntero()}")
         return False, f"{env} no tiene {var}= (agregar {var}={self.puntero()})"
+
+
+def comandos_cuantizar(mod: dict, fus: pathlib.Path, trabajo: pathlib.Path,
+                       w4: pathlib.Path, expertos: str) -> list[list[str]]:
+    """calibrar (cuda:0) ‖ cuantizar (cuda:1) de la receta, con los expertos W4 de
+    ``expertos`` reusados."""
+    comunes = ["--modelo", str(fus), "--ple", mod["ple_fp8"], "--servida-de",
+               mod["servida"], "--calib", mod["calib"], "--muestras", "368",
+               "--dtype", "fp16", "--n0", "2048", "--hilos", "8", "--apartar",
+               "2", "--trabajo", str(trabajo), "--salida", str(w4)]
+    q = str(AQUI / "cuantizar_q4.py")
+    return [[sys.executable, q, "calibrar", *comunes, "--dispositivo", "cuda:0"],
+            [sys.executable, q, "cuantizar", *comunes, "--dispositivo", "cuda:1",
+             "--reusar-expertos", expertos]]
+
+
+_UNIDADES = {"B": 1e-9, "KiB": 2**10 / 1e9, "MiB": 2**20 / 1e9, "GiB": 2**30 / 1e9,
+             "TiB": 2**40 / 1e9, "kB": 1e-6, "MB": 1e-3, "GB": 1.0}
+
+
+def memoria_docker(texto: str) -> tuple[float | None, str]:
+    """``18.5GiB / 32GiB`` (columna MemUsage de ``docker stats``) -> GB usados."""
+    m = re.match(r"\s*([\d.]+)\s*([A-Za-z]+)\s*/", texto)
+    if not m or m.group(2) not in _UNIDADES:
+        return None, f"no se entiende {texto.strip()[:40]!r}"
+    return float(m.group(1)) * _UNIDADES[m.group(2)], "docker stats"
+
+
+def cabeza_de(servible: pathlib.Path) -> pathlib.Path | None:
+    """La cabeza int8 (``cabeza/``) que el engine toma de ``<modelo>/cabeza``: la
+    del servible vigente pasa al nuevo (el ajuste no toca el lm_head)."""
+    d = servible / "cabeza"
+    return d.resolve() if d.is_dir() else None
 
 
 def apuntar(enlace: pathlib.Path, destino: pathlib.Path) -> None:
@@ -807,21 +876,26 @@ class Operador:
     def __init__(self, ctx) -> None:
         self.ctx = ctx
 
+    def prompt(self, problema: dict) -> str:
+        ctx = self.ctx
+        plantilla = PROMPT_OPERADOR.read_text(encoding="utf-8")
+        return (plantilla.replace("{{TOPE_ORDENES}}", str(ctx.p.operador_ordenes))
+                .replace("{{PROBLEMA}}", json.dumps(problema, ensure_ascii=False))
+                .replace("{{ESTADO}}", json.dumps(ctx.estado_para_modelo(),
+                                                  ensure_ascii=False))
+                .replace("{{DESCARGAS}}", json.dumps(ctx.motor.descargas(),
+                                                     ensure_ascii=False))
+                .replace("{{LIMPIABLES}}", json.dumps(
+                    ctx.corrida.limpiables() if ctx.permitir_limpiar else [],
+                    ensure_ascii=False)))
+
     def sesion(self, problema: dict) -> tuple[str, str]:
         """(fin, motivo): fin es ``seguir``, ``reintentar``, ``parar`` o ``tope``."""
         ctx = self.ctx
         p = ctx.p
         ordenes = Ordenes(ctx, problema)
         plantilla = PROMPT_OPERADOR.read_text(encoding="utf-8")
-        prompt = (plantilla.replace("{{TOPE_ORDENES}}", str(p.operador_ordenes))
-                  .replace("{{PROBLEMA}}", json.dumps(problema, ensure_ascii=False))
-                  .replace("{{ESTADO}}", json.dumps(ctx.estado_para_modelo(),
-                                                    ensure_ascii=False))
-                  .replace("{{DESCARGAS}}", json.dumps(ctx.motor.descargas(),
-                                                       ensure_ascii=False))
-                  .replace("{{LIMPIABLES}}", json.dumps(
-                      ctx.corrida.limpiables() if ctx.permitir_limpiar else [],
-                      ensure_ascii=False)))
+        prompt = self.prompt(problema)
         mensajes = [{"role": "user", "content": prompt}]
         sid = f"{time.strftime('%Y%m%d-%H%M%S')}-{problema.get('codigo')}"
         reg = ctx.corrida.raiz / "operador.jsonl"
@@ -948,9 +1022,17 @@ class Motor:
         return ESCRIBE_GB[etapa]
 
     def ram_gb(self, etapa: str) -> float:
-        p = self.ctx.p
-        return {"entrenar": p.ram_entrenar_gb,
-                "cuantizar": p.ram_cuantizar_gb}.get(etapa, p.ram_gb)
+        """Lo que la etapa entera puede ocupar (cuantizar: dos procesos)."""
+        return ram_etapa(self.ctx.p, etapa)
+
+
+def ram_etapa(p: "Parametros", etapa: str) -> float:
+    return {"entrenar": p.ram_entrenar_gb,
+            "cuantizar": 2 * p.ram_cuantizar_gb}.get(etapa, p.ram_gb)
+
+
+def ram_mayor(p: "Parametros") -> float:
+    return max(ram_etapa(p, e) for e in ETAPAS)
 
 
 class MotorSimulado(Motor):
@@ -1353,7 +1435,7 @@ class MotorReal(Motor):
             cmd += ["--validacion", str(d / "validacion.jsonl")]
         if not (aj / "manifiesto.json").is_file():
             correr_procesos([cmd], self.ctx.corrida.vdir(n) / "ajuste.log",
-                            reloj.resta(), self.ctx.p.ram_gb)
+                            reloj.resta(), self.ctx.p.ram_gb, scope=True)
         return {"trayectorias": tr, "ajuste": aj}
 
     def entrenar(self, n: int, datos: pathlib.Path, base: dict, reloj: Reloj
@@ -1367,7 +1449,7 @@ class MotorReal(Motor):
         if self.ctx.p.pasos_entrenar:
             cmd += ["--pasos", str(self.ctx.p.pasos_entrenar)]
         correr_procesos([cmd], sal / "entrenar.log", reloj.resta(),
-                        self.ctx.p.ram_entrenar_gb)
+                        self.ctx.p.ram_entrenar_gb, scope=True)
         return sal
 
     def cuantizar(self, n: int, adaptador: pathlib.Path, base: dict,
@@ -1384,22 +1466,14 @@ class MotorReal(Motor):
                 sys.executable, str(AQUI / "fusionar_ajuste_q4.py"), "--base",
                 base["bf16"], "--adaptador", str(adaptador), "--salida", str(fus),
                 "--libre-min-gib", str(p.piso_gb)]],
-                v / "fusion.log", reloj.resta(), p.ram_gb)
+                v / "fusion.log", reloj.resta(), p.ram_gb, scope=True)
             self.ctx.corrida.crear(fus, 2.8, "superada", n)
-        comunes = ["--modelo", str(fus), "--ple", mod["ple_fp8"], "--servida-de",
-                   mod["servida"], "--calib", mod["calib"], "--muestras", "368",
-                   "--dtype", "fp16", "--n0", "2048", "--hilos", "8", "--apartar",
-                   "2", "--trabajo", str(trabajo), "--salida", str(w4)]
         hechas = len(list(w4.glob("capa_*.safetensors")))
         capas = len(list(pathlib.Path(mod["ple4"]).glob("capa_*.safetensors")))
         if hechas < capas:
-            correr_procesos([
-                [sys.executable, str(AQUI / "cuantizar_q4.py"), "calibrar", *comunes,
-                 "--dispositivo", "cuda:0"],
-                [sys.executable, str(AQUI / "cuantizar_q4.py"), "cuantizar",
-                 *comunes, "--dispositivo", "cuda:1", "--reusar-expertos",
-                 base["w4"]]],
-                v / "cuantizar.log", reloj.resta(), p.ram_cuantizar_gb)
+            correr_procesos(comandos_cuantizar(mod, fus, trabajo, w4, base["w4"]),
+                            v / "cuantizar.log", reloj.resta(), p.ram_cuantizar_gb,
+                            scope=True)
             self.ctx.corrida.crear(w4, 32.6, "superada", n)
             self.ctx.corrida.crear(trabajo, 1.0, "superada", n)
         if not (serv / "servible.json").is_file():
@@ -1410,8 +1484,12 @@ class MotorReal(Motor):
                 propio = w4 / f.name
                 destino = propio if f.name.startswith("capa_") else f
                 (serv / f.name).symlink_to(destino.resolve())
-            escribir_json(serv / "servible.json", {"capas": str(w4),
-                                                   "resto": str(ple4)})
+            cabeza = cabeza_de(pathlib.Path(base["servible"]))
+            if cabeza is not None:
+                (serv / "cabeza").symlink_to(cabeza)
+            escribir_json(serv / "servible.json", {
+                "capas": str(w4), "resto": str(ple4),
+                "cabeza": str(cabeza) if cabeza else None})
             self.ctx.corrida.crear(serv, 0.01, "superada", n)
         ver = verificar_cabeceras(serv, pathlib.Path(mod["ple4"]), "capa_*")
         if ver["ok"]:
@@ -1711,7 +1789,12 @@ def etapa_cuantizar(ctx: Ctx, n: int, etapa: str, reloj: Reloj) -> dict:
 
 def etapa_decidir(ctx: Ctx, n: int, etapa: str, reloj: Reloj) -> dict:
     c = ctx.corrida
-    viejo, nuevo = c.hecho(n, "medir"), c.hecho(n, "medir_nuevo")
+    return regla_decidir(ctx.p, c.hecho(n, "medir"), c.hecho(n, "medir_nuevo"))
+
+
+def regla_decidir(p: Parametros, viejo: dict, nuevo: dict) -> dict:
+    """Adoptar o no, con las mediciones del vigente y del candidato
+    (``por_tarea``: tarea -> lista de resueltas por semilla)."""
     sv, de = _pares(viejo)
     sn, de2 = _pares(nuevo)
     mayoria = (lambda xs: sum(xs) * 2 > len(xs))
@@ -1722,10 +1805,10 @@ def etapa_decidir(ctx: Ctx, n: int, etapa: str, reloj: Reloj) -> dict:
                    if not mayoria(nuevo["por_tarea"][t])
                    and mayoria(viejo["por_tarea"][t]))
     delta = (sn - sv) / de if de else 0.0
-    adopta = (de == de2 and de >= ctx.p.min_pares and delta >= ctx.p.margen
+    adopta = (de == de2 and de >= p.min_pares and delta >= p.margen
               and len(empiezan) > len(dejan))
     porque = (f"{sn}/{de2} contra {sv}/{de} ({100 * delta:+.1f} puntos; margen "
-              f"{100 * ctx.p.margen:.1f}, pares mínimos {ctx.p.min_pares}); "
+              f"{100 * p.margen:.1f}, pares mínimos {p.min_pares}); "
               f"empiezan {len(empiezan)}, dejan {len(dejan)}")
     return {"adoptado": adopta, "delta": delta, "empiezan": empiezan,
             "dejan": dejan, "resueltos_viejo": sv, "resueltos_nuevo": sn,
@@ -1870,10 +1953,7 @@ def chequear(ctx: Ctx) -> list[str]:
     filas.append(f"{'ok ' if libre - nec >= ctx.p.piso_gb else 'MAL'} disco: libres "
                  f"{libre:.1f} GB; una vuelta escribe hasta {nec:.1f} GB; piso "
                  f"{ctx.p.piso_gb:.0f} GB")
-    ram = ctx.motor.ram()
-    nr = max(ctx.p.ram_gb, ctx.p.ram_entrenar_gb, ctx.p.ram_cuantizar_gb)
-    filas.append(f"{'ok ' if ram >= nr else 'MAL'} RAM: disponibles {ram:.1f} GB; "
-                 f"la etapa más grande declara {nr:.0f} GB")
+    filas += filas_ram(ctx)
     if isinstance(ctx.motor, MotorReal):
         import candado_gpu
 
@@ -1900,21 +1980,139 @@ def chequear(ctx: Ctx) -> list[str]:
         malos = revisar_hardware(hw, ctx.p)
         for m in malos:
             filas.append(f"MAL hardware: {m} (no se promete lo que no se calcula)")
+        if "ple_fp8" not in faltan_mod:
+            filas.append(fila_ple_fp8(ctx.modelos()["ple_fp8"]))
         if not malos and not faltan_mod:
             ok, cuenta = cuenta_entrenador(ctx)
             filas += [f"{'ok ' if ok else 'MAL'} entrenador: {x}" for x in cuenta]
+            filas.append(fila_ram_entrenar(ctx.p, cuenta))
         s = ctx.config().get("servidor") or {}
         filas.append(f"ok  servidor {s.get('tipo', 'propio')}")
         if isinstance(ctx.srv, ServidorEngine):
-            ok, texto = ctx.srv.revisar_puntero()
-            filas.append(f"{'ok ' if ok else 'MAL'} puntero del engine: {texto}")
-            filas.append(f"{'ok ' if leer_clave(s) else 'MAL'} clave del engine: "
-                         f"{'se lee' if leer_clave(s) else 'no se encuentra'} "
-                         f"(variable {s.get('clave_env')})")
-            sano, texto = ctx.srv.salud()
-            filas.append(f"{'ok ' if sano else '---'} engine: "
-                         f"{'arriba, ' + texto if sano else 'abajo'}")
+            filas += filas_engine(ctx, s)
     return filas
+
+
+def fila_ple_fp8(ruta: str) -> str:
+    """La tabla PLE con la que se calibra tiene que ser la FP8 oficial."""
+    import receta_q4
+
+    try:
+        f = receta_q4.formato_ple(pathlib.Path(ruta))
+    except (OSError, ValueError, KeyError) as e:
+        f = f"ilegible ({type(e).__name__})"
+    if f == "fp8":
+        return f"ok  tabla PLE para calibrar: FP8 en {ruta}"
+    return (f"MAL tabla PLE para calibrar: {ruta} trae {f or 'ninguna'}, no la FP8 "
+            f"oficial; [modelos] ple_fp8 = una carpeta con la FP8 (q4-w4r368 la "
+            f"trae en sus resto-*)")
+
+
+def fila_ram_entrenar(p: Parametros, cuenta: list[str]) -> str:
+    """La RAM de entrenar contra la de la cuenta del entrenador (GiB -> GB)."""
+    fila = next((x for x in cuenta if x.startswith("ajuste cuenta ram")), "")
+    gib = [float(x) for x in re.findall(r"([\d.]+) GiB", fila)]
+    if len(gib) < 2:
+        return "--- RAM de entrenar: la cuenta no la da"
+    gb = sum(gib[:2]) * 2**30 / 1e9
+    ok = gb <= p.ram_entrenar_gb
+    return (f"{'ok ' if ok else 'MAL'} RAM de entrenar: la cuenta da {gb:.1f} GB "
+            f"(estimado); declarado {p.ram_entrenar_gb:.0f} GB (tope del scope)")
+
+
+def filas_ram(ctx: Ctx) -> list[str]:
+    """La RAM para las etapas con el servidor ABAJO: la disponible más la que
+    libera el engine si está arriba (las pesadas corren con el engine bajado)."""
+    ram = ctx.motor.ram()
+    extra, de = 0.0, ""
+    if isinstance(ctx.srv, ServidorEngine) and ctx.srv.salud()[0]:
+        gb, texto = ctx.srv.memoria_gb()
+        if gb is None:
+            de = f" (el engine está arriba y no se sabe cuánto libera: {texto})"
+        else:
+            extra = gb
+            de = f" + {gb:.1f} que libera el engine al bajarlo ({texto})"
+    p = ctx.p
+    nr = ram_mayor(p)
+    out = [f"{'ok ' if ram + extra >= nr else 'MAL'} RAM con el servidor abajo: "
+           f"disponibles {ram:.1f} GB{de} = {ram + extra:.1f}; la etapa más grande "
+           f"declara {nr:.0f} GB"]
+    out.append(f"ok  RAM declarada: entrenar {p.ram_entrenar_gb:.0f} GB (cuenta del "
+               f"entrenador + margen), cuantizar 2 x {p.ram_cuantizar_gb:.0f} GB "
+               f"(calibrar ‖ cuantizar; *estimado*, sin medición), resto "
+               f"{p.ram_gb:.0f}; cada proceso con ese MemoryMax")
+    return out
+
+
+def filas_engine(ctx: Ctx, s: dict) -> list[str]:
+    """Puntero, clave y salud del engine, y los pasos del dueño si falta algo."""
+    out = []
+    puntero = ctx.srv.puntero()
+    hecho = puntero.is_symlink() and puntero.exists()
+    ok, texto = ctx.srv.revisar_puntero()
+    reinicio = reinicio_pendiente(s) if ok else None
+    if not hecho:
+        out.append(f"MAL puntero del engine: falta {puntero} (lo crea `rsi_q4.py "
+                   f"crear {ctx.corrida.raiz.name} --config …`)")
+    else:
+        out.append(f"ok  puntero {puntero} -> {os.path.realpath(puntero)}")
+    out.append(f"{'ok ' if ok else 'MAL'} puntero del engine: {texto}")
+    if reinicio:
+        out.append(f"MAL engine: {reinicio}")
+    if not hecho or not ok or reinicio:
+        var = s.get("variable_puntero")
+        out.append(
+            "--- pasos del dueño (una vez; el script no edita el .env): 1) crear la "
+            f"corrida: `rsi_q4.py crear {ctx.corrida.raiz.name} --config …` (deja "
+            "el puntero en lo que sirve hoy); 2) agregar al .env del engine "
+            f"`{var}={puntero}`; 3) reiniciar el engine una vez "
+            f"(`{' '.join(s.get('bajar') or [])}` y `{' '.join(s.get('subir') or [])}`"
+            ") y esperar que esté sano; 4) `rsi_q4.py chequear` sin MAL; 5) "
+            "`rsi_q4.py ensayo`; 6) `rsi_q4.py correr`")
+    clave = leer_clave(s)
+    out.append(f"{'ok ' if clave else 'MAL'} clave del engine: "
+               f"{'se lee' if clave else 'no se encuentra'} (variable "
+               f"{s.get('clave_env')})")
+    sano, texto = ctx.srv.salud()
+    out.append(f"{'ok ' if sano else '---'} engine: "
+               f"{'arriba, ' + texto if sano else 'abajo'}")
+    return out
+
+
+def reinicio_pendiente(s: dict) -> str | None:
+    """Si el .env del engine cambió después de que arrancó el contenedor, el
+    puntero todavía no rige (``docker inspect``, solo lectura)."""
+    env, nombre = s.get("env_engine") or "", s.get("contenedor") or ""
+    if not env or not nombre or not pathlib.Path(env).is_file():
+        return None
+    try:
+        r = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}",
+                            nombre], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    arranque = desde_rfc3339(r.stdout.strip()) if not r.returncode else None
+    if arranque is None:
+        return None
+    if pathlib.Path(env).stat().st_mtime > arranque:
+        return ("el .env cambió después de que arrancó: reiniciarlo una vez para que "
+                "tome el puntero")
+    return None
+
+
+def desde_rfc3339(texto: str) -> float | None:
+    """``2026-12-08T17:40:01.123456789Z`` -> segundos epoch (None si no se lee)."""
+    import datetime
+
+    m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)$",
+                 texto)
+    if not m:
+        return None
+    frac = (m.group(2) or ".0")[:7]
+    zona = "+00:00" if m.group(3) == "Z" else m.group(3)
+    try:
+        return datetime.datetime.fromisoformat(m.group(1) + frac + zona).timestamp()
+    except ValueError:
+        return None
 
 
 # ------------------------------------------------------------ correr
@@ -2187,9 +2385,14 @@ def _disco_vuelta(ctx: Ctx, n: int, nec: float) -> None:
 # ------------------------------------------------------------ configuración
 
 # Relativas a la carpeta de datos del repo (candado_gpu.datos()).
+# ple_fp8: la tabla PLE FP8 oficial con la que se calibra. q4-w4r368 la trae tal
+# cual en sus resto-* (cuantizar_q4.resto copia los trozos de --ple sin tocarlos),
+# así que sirve en lugar de la carpeta q4-fp8. servible_inicial: lo que sirve hoy
+# el engine (el puntero apunta ahí al crear la corrida).
 DEFECTO_MODELOS = {"base_bf16": "q4-base", "w4": "q4-w4r368",
-                   "ple4": "q4-w4r368-ple4", "ple_fp8": "q4-fp8",
-                   "calib": "mezcla/calib.npy", "servida": "q4-w4r368"}
+                   "ple4": "q4-w4r368-ple4", "ple_fp8": "q4-w4r368",
+                   "calib": "mezcla/calib.npy", "servida": "q4-w4r368",
+                   "servible_inicial": "q4-w4r368-ple4"}
 # Lo único que calcula hoy la cuenta del entrenador repartido.
 HARDWARE_CUBIERTO = {"placas": 2, "memoria_placa_gib": 24.0}
 SECCIONES = ("parametros", "modelos", "hardware", "servidor")
@@ -2229,7 +2432,7 @@ def revisar_hardware(hw: dict, p: Parametros) -> list[str]:
     if float(hw["memoria_placa_gib"]) < HARDWARE_CUBIERTO["memoria_placa_gib"]:
         out.append(f"{hw['memoria_placa_gib']} GiB por placa: la cuenta cubre "
                    f"{HARDWARE_CUBIERTO['memoria_placa_gib']:.0f} GiB o más")
-    nr = max(p.ram_gb, p.ram_entrenar_gb, p.ram_cuantizar_gb)
+    nr = ram_mayor(p)
     if float(hw.get("ram_gib") or 0) < nr:
         out.append(f"RAM declarada {hw.get('ram_gib')} GiB: la etapa más grande "
                    f"declara {nr:.0f}")
@@ -2283,7 +2486,8 @@ def crear_o_cargar(raiz: pathlib.Path, a, datos: pathlib.Path,
         vig = ({"nombre": "m0", "servible": sim["modelo_chico"],
                 "bf16": sim["modelo_chico"], "w4": sim["modelo_chico"],
                 "vuelta": 0} if sim else
-               {"nombre": "m0", "servible": mod["ple4"], "bf16": mod["base_bf16"],
+               {"nombre": "m0", "servible": mod["servible_inicial"],
+                "bf16": mod["base_bf16"],
                 "w4": mod["w4"], "vuelta": 0})
         conf = {**c, "parametros": dataclasses.asdict(p), "vigente_inicial": vig,
                 "creada": time.strftime("%F %T"),
@@ -2293,6 +2497,10 @@ def crear_o_cargar(raiz: pathlib.Path, a, datos: pathlib.Path,
         if a.config:
             shutil.copy(a.config, raiz / "rsi.toml")
         escribir_json(raiz / "rsi.json", conf)
+        if c["servidor"]["tipo"] == "engine":
+            # Antes de que nadie reinicie el engine: el puntero ya da lo que sirve.
+            apuntar(raiz / c["servidor"].get("puntero", "actual"),
+                    pathlib.Path(vig["servible"]))
         return p
     if a.config:
         print(f"fila rsi config --- la corrida ya tiene su configuración "
@@ -2303,7 +2511,7 @@ def crear_o_cargar(raiz: pathlib.Path, a, datos: pathlib.Path,
 def armar(a, datos: pathlib.Path, panel=None) -> Ctx:
     raiz = (a.raiz or datos / "t" / "rsi") / a.nombre
     sim = json.loads(a.simular.read_text()) if a.simular else None
-    if a.que == "correr" or (raiz / "rsi.json").is_file():
+    if a.que in ("correr", "crear", "ensayo") or (raiz / "rsi.json").is_file():
         p = crear_o_cargar(raiz, a, datos, sim)
         conf = leer_json(raiz / "rsi.json")
     else:
@@ -2320,7 +2528,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="que", required=True)
     partes = {}
-    for nombre in ("chequear", "estimar", "correr", "estado", "resumen", "op"):
+    for nombre in ("crear", "chequear", "ensayo", "estimar", "correr", "estado",
+                   "resumen", "op"):
         s = sub.add_parser(nombre)
         s.add_argument("nombre")
         s.add_argument("--raiz", type=pathlib.Path, default=None,
@@ -2357,7 +2566,24 @@ def main(argv: list[str] | None = None) -> int:
     datos = candado_gpu.datos()
     if a.que == "correr" and not a.simular:
         return correr_real(a, datos)
+    if a.que == "ensayo":
+        import rsi_ensayo_q4
+
+        return rsi_ensayo_q4.correr(a, datos)
+    raiz = (a.raiz or datos / "t" / "rsi") / a.nombre
+    ya = (raiz / "rsi.json").is_file()
     ctx = armar(a, datos)
+    if a.que == "crear":
+        s = ctx.config().get("servidor") or {}
+        puntero = raiz / s.get("puntero", "actual")
+        print(f"fila rsi crear {'---' if ya else 'ok '} {raiz} "
+              f"{'ya existía (no se cambia)' if ya else 'creada'}", flush=True)
+        if s.get("tipo") == "engine":
+            print(f"fila rsi crear ok  puntero {puntero} -> "
+                  f"{os.path.realpath(puntero)}; ahora: agregar al .env del engine "
+                  f"{s.get('variable_puntero')}={puntero} y reiniciarlo una vez",
+                  flush=True)
+        return 0
     if a.que == "chequear":
         for f in chequear(ctx):
             print(f"fila rsi chequear {f}", flush=True)

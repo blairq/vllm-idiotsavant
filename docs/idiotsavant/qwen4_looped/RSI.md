@@ -51,8 +51,16 @@ escribe `informe_q4.md`: su opinión, marcada como tal, sin efecto en las decisi
 - **Placas:** la cuenta de memoria del entrenador cubre hoy **2 placas de 24 GiB**.
   Con otro hardware la corrida no empieza (no se promete lo que no se calcula).
   `chequear` corre esa cuenta con tus modelos y dice si entra.
-- **RAM:** la declarada en la configuración tiene que cubrir la etapa más grande
-  (entrenar y cuantizar declaran 48 GB por defecto; *sin medir* en la máquina real).
+- **RAM:** la de las etapas pesadas, que corren con el servidor abajo: `chequear`
+  suma a la disponible la que libera el engine si está arriba (`docker stats` del
+  contenedor `[servidor] contenedor`). Entrenar declara 28 GB (la cuenta del
+  entrenador da 12,5 GiB de entradas + 10,7 GiB de tabla PLE por mmap = 24,9 GB, más
+  margen; `chequear` la recalcula). Cuantizar corre calibrar ‖ cuantizar, 16 GB cada
+  uno (*estimado*: la receta no midió el pico). Cada proceso corre en un scope de
+  usuario con ese MemoryMax y sin swap: si se pasa, muere él y no la máquina.
+- **Tabla PLE para calibrar:** la FP8 oficial. `q4-w4r368` la trae tal cual en sus
+  `resto-*` (es la que copió `cuantizar_q4.py` de `--ple`), así que `[modelos]
+  ple_fp8` apunta ahí por defecto; `chequear` revisa el formato.
 - **Disco:** una vuelta escribe hasta unos 65 GB (*estimado*: 2,8 GB de fusión,
   ~33 GB de capas y resto cuantizados, hasta ~20 GB de calibración, más datos), y
   nunca se deja menos que el piso (60 GB por defecto). Con ~132 GB libres quedan
@@ -85,14 +93,34 @@ Copiar `tools/idiotsavant/qwen4_looped/rsi/rsi.toml.ejemplo` y completar:
 
 La configuración se lee una vez, al crear la corrida, y queda copiada en su carpeta.
 
-## Los tres comandos
+## Los comandos, en orden
 
-    tools/idiotsavant/qwen4_looped/rsi_q4.py chequear NOMBRE --config MI.toml
-    tools/idiotsavant/qwen4_looped/rsi_q4.py estimar NOMBRE --config MI.toml
-    tools/idiotsavant/qwen4_looped/rsi_q4.py correr NOMBRE --config MI.toml --vueltas 3 --fondo
+    tools/idiotsavant/qwen4_looped/rsi_q4.py crear NOMBRE --config MI.toml
+    tools/idiotsavant/qwen4_looped/rsi_q4.py chequear NOMBRE
+    tools/idiotsavant/qwen4_looped/rsi_q4.py ensayo NOMBRE
+    tools/idiotsavant/qwen4_looped/rsi_q4.py estimar NOMBRE
+    tools/idiotsavant/qwen4_looped/rsi_q4.py correr NOMBRE --vueltas 3 --fondo
 
+- `crear` arma la carpeta de la corrida con su configuración y, con `engine`, el
+  enlace `puntero` apuntando a lo que el engine sirve hoy (`[modelos]
+  servible_inicial`). Con el engine, después y una sola vez: agregar al `.env` del
+  engine la variable del puntero con la ruta del enlace (el script no edita ese
+  archivo) y reiniciar el engine (bajar y subir) para que la tome. Desde ahí el
+  script cambia de modelo moviendo el enlace y reiniciando el engine.
 - `chequear` no cambia nada: lista lo que falta con el comando para conseguirlo, y
-  revisa disco, RAM, placas, hardware, modelos y servidor.
+  revisa disco, RAM, placas, hardware, modelos, tabla PLE y servidor; con el engine,
+  el puntero, la clave, si el `.env` cambió después del último arranque y los pasos
+  que faltan.
+- `ensayo` es el paso entre `chequear` y `correr`: recorre las nueve etapas con la
+  comprobación real más barata de cada una (un pedido corto y una orden del
+  operador; una sesión corta de opencode con una tarea de juguete, su juez, un plan
+  y un veredicto; la trayectoria hasta ids y máscara; la cuenta del entrenador; las
+  entradas de la cuantización y el comando que correría; un servible de muestra; la
+  regla de decidir) y da `ensayo ETAPA ok|MAL|NO SE PUDO PROBAR: motivo` y un
+  resumen con qué hacer ante cada MAL. Todo lo que escribe va a un temporal que se
+  borra al salir: no crea la corrida, no toca la carpeta de datos, el `.env` ni el
+  puntero, no sube ni baja el servidor, no descarga, no entrena ni cuantiza. Usa el
+  servidor que esté arriba (unos minutos de uso).
 - `estimar` cuenta sesiones, horas y disco por etapa.
 - `correr` arranca aunque no haya nada bajado: el operador baja las filas y las
   imágenes del piloto dentro del presupuesto de disco, el script valida las tareas
