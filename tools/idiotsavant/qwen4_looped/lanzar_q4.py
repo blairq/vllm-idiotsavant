@@ -164,6 +164,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "servir_candidata": Herramienta("servir_candidata_q4.py", False,
                                     "variables y comando de la candidata que sirve el "
                                     "engine del orquestador (solo --imprimir)"),
+    "repo_hf": Herramienta("repo_hf_q4.py", False,
+                           "carpeta servible del repo HF con enlaces duros a la "
+                           "candidata: armar o verificar"),
 }
 
 

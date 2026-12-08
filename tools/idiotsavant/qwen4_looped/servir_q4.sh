@@ -62,7 +62,8 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # torch.compile y grafos de vLLM, kernels Triton, JIT de FlashInfer.
 export VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-$HOME/.cache/vllm}
 export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$HOME/.triton/cache}
-exec vllm serve "$modelo" --tokenizer "$D/q4-tok-oficial" --trust-remote-code \
+# TOKENIZADOR: otra carpeta con los mismos archivos (el repo HF: su raiz).
+exec vllm serve "$modelo" --tokenizer "${TOKENIZADOR:-$D/q4-tok-oficial}" --trust-remote-code \
   --served-model-name q4 --port "${PUERTO:-8010}" --tensor-parallel-size 2 \
   --max-model-len 131072 --max-num-batched-tokens 2048 --max-num-seqs 1 \
   --gpu-memory-utilization 0.96 "${cache[@]}" \

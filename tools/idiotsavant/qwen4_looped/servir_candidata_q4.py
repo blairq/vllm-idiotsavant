@@ -12,6 +12,8 @@ Punteros por entorno (el script del RSI los cambia sin tocar el compose):
   Q4_BORRADOR  borrador DFlash2 en vez de datos/q4-dflash2 (con el tap se arma su copia
                en datos/t; dentro del contenedor datos es de solo lectura: armarla antes).
   Q4_TAP_HC    tap del borrador (por defecto attn_in_next; vacio = el de su config).
+Con ``<checkpoint>/cabeza`` (la disposicion del repo HF, repo_hf_q4.py) pone
+VLLM_Q4_LM_HEAD_INT8_DIR ahi; TOKENIZADOR pasa tal cual a servir_q4.sh.
 
 ``--imprimir``: escribe las variables y el comando y no levanta nada (en el host, por
 ``lanzar_q4.py herramienta servir_candidata --fondo -- --imprimir``). Sin
@@ -30,7 +32,7 @@ import candado_gpu  # noqa: E402
 import llaves_q4  # noqa: E402
 
 PROPIAS = ("MODELO", "BORRADOR", "BORRADOR_MUESTREO", "PREFIJO", "AGENTE", "PUERTO",
-           "SIN_VENV", "DATOS")
+           "SIN_VENV", "DATOS", "TOKENIZADOR")
 
 
 def main() -> None:
@@ -54,6 +56,10 @@ def main() -> None:
         a.tap_hc = a.tap_hc or os.environ.get("Q4_TAP_HC", "attn_in_next") or None
         a.borrador = a.borrador or os.environ.get("Q4_BORRADOR") or None
     llaves_q4.prender(a, False, datos)
+    # Disposicion del repo HF (repo_hf_q4.py): la cabeza int8rg en <modelo>/cabeza.
+    cabeza = pathlib.Path(a.modelo) / "cabeza"
+    if cabeza.is_dir() and not os.environ.get("VLLM_Q4_LM_HEAD_INT8_DIR"):
+        os.environ["VLLM_Q4_LM_HEAD_INT8_DIR"] = str(cabeza)
     if a.modo == "dflash":
         import pruebas_q4
         borrador = pruebas_q4.borrador_pedido(a, datos)
