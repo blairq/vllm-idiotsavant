@@ -1029,6 +1029,15 @@ def test_generar_lee_los_logprobs_del_stream():
     assert r["top"] == []
 
 
+def test_la_ficha_es_la_de_pensar_q4():
+    """Una sola fuente de la ficha del Qwen4: la de pruebas_q4 (DFlash2) es la de
+    pensar_q4 con pensamiento, con la misma semilla."""
+    import pensar_q4
+
+    assert pq.FICHA == pensar_q4.FICHA["pensando"]
+    assert pq.SEMILLA_FICHA == pensar_q4.SEMILLA
+
+
 def test_muestreo_ficha_va_en_el_pedido_y_en_la_fila():
     """--muestreo ficha (DECISIONES fila 42): los pedidos de velocidad otra vez con
     T=1.0, top_p 0.95, top_k 20 y la semilla fija en el cuerpo del pedido; sin

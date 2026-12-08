@@ -956,8 +956,9 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
 
 # Muestreo de la ficha oficial del Qwen4 con pensamiento (DECISIONES fila 42): la
 # aceptacion del uso real. La bateria sigue en greedy para que repita; esta fila es
-# aparte (--muestreo ficha), con semilla fija. Los mismos valores y semilla que
-# pensar_q4.FICHA["pensando"] y pensar_q4.SEMILLA.
+# aparte (--muestreo ficha), con semilla fija. Una sola ficha: iguales a
+# pensar_q4.FICHA["pensando"] y pensar_q4.SEMILLA (lo guarda
+# test_pruebas_q4.py::test_la_ficha_es_la_de_pensar_q4).
 FICHA = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
          "presence_penalty": 0.0, "repetition_penalty": 1.0}
 SEMILLA_FICHA = 20261207
