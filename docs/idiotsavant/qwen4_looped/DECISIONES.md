@@ -18,7 +18,7 @@ si es lo decidido, `AVISO` si se sirve lo de antes a sabiendas (kernel en desarr
 `receta_q4.PENDIENTES`), `MAL` si no; un `MAL` corta la corrida.
 
 ```candidata
-llaves: a8 kv_int8 hc_int8 hc_a8 gemm_juntas ar_moe_i8 ple_conv_sk qsa_prefill_sk ple_sk ple_int4 lm_head_int8 gdn_sin_ceros gdn_sk71 ar_att qsa_sig suma_slots router_m meta_sin_espera ar_ll lm_head_sk56b qsa_topk_estable ple_vram soltar_carga emb_p2p ple_p2p
+llaves: a8 kv_int8 hc_int8 hc_a8 gemm_juntas ar_moe_i8 ple_conv_sk qsa_prefill_sk ple_sk ple_int4 lm_head_int8 gdn_sin_ceros gdn_sk71 ar_att qsa_sig suma_slots router_m meta_sin_espera ar_ll lm_head_sk56b qsa_topk_estable ple_vram soltar_carga emb_p2p ple_p2p borrador_penal borrador_filtros
 modelo: q4-w4r368-ple4
 huella: 789d3ac0b932
 lm_head: int8rg
