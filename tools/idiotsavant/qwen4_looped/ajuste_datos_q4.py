@@ -25,6 +25,14 @@ segmentos salen del ``Qwen4ChatEncoder`` del tokenizer cargado (el de
 ``datos/q4-tok-oficial``) con las entradas que el servidor le pasa; por ventana se
 comprueba que sus ids más el prompt de generación sean, id por id, los del servidor.
 
+``--camino codificador`` es para donde no está el fork de vLLM (Colab): las mismas
+entradas del codificador sin importar vLLM (``entradas_codificador``: las herramientas
+como las deja ``model_dump``, los resultados de herramientas en el orden de
+``_reorder_tool_results`` y los argumentos de la plantilla filtrados igual). No hay
+cotejo con el servidor por ventana; con ``--igual-que MANIFIESTO`` se compara el sha256
+de cada salida con el de un manifiesto hecho por el camino del servidor, y si alguna
+difiere la corrida termina con error.
+
 Máscara (1 = entra en la entropía cruzada), por segmento del codificador:
 
 - 1 solo en los turnos del asistente con ``weight`` 1, en lo que no es razonamiento:
@@ -153,14 +161,98 @@ def pedido_de(ventana: dict, esfuerzo: str) -> dict:
     return pedido
 
 
-def codificar(tk, cod, ventana: dict, esfuerzo: str = "high",
-              cierre_pensamiento: bool = False) -> dict:
-    """ids, máscara y cuentas de una ventana. ``cortes``: posición siguiente a cada
-    ``<|im_end|>`` de un turno entrenado (donde se puede cortar entero)."""
-    import tokenizer_q4 as tq
+# Las claves de la plantilla que llegan al codificador (las de tokenizer_q4).
+CLAVES_CODIFICADOR = ("add_generation_prompt", "enable_thinking", "reasoning_effort",
+                      "preserve_thinking")
 
+
+def _reordenar_resultados(mensajes: list[dict]) -> list[dict]:
+    """Los resultados de herramientas de cada tanda en el orden de las llamadas del
+    turno anterior del asistente; la cuenta de ``_reorder_tool_results``
+    (vllm/renderers/qwen4.py), sin importar vLLM."""
+    out: list[dict] = []
+    indice: dict[str, int] = {}
+    i = 0
+    while i < len(mensajes):
+        m = mensajes[i]
+        rol = m.get("role")
+        if rol == "assistant":
+            indice = {}
+            llamadas = m.get("tool_calls")
+            if isinstance(llamadas, list):
+                for pos, ll in enumerate(llamadas):
+                    if isinstance(ll, dict) and ll.get("id") is not None:
+                        indice.setdefault(str(ll["id"]), pos)
+        if rol != "tool":
+            out.append(m)
+            i += 1
+            continue
+        tanda, suelto = [], False
+        while i < len(mensajes) and mensajes[i].get("role") == "tool":
+            r = mensajes[i]
+            cid = r.get("tool_call_id", r.get("id"))
+            pos = indice.get(str(cid), -1) if cid is not None else -1
+            suelto |= pos < 0
+            tanda.append((pos, r))
+            i += 1
+        if not suelto:
+            tanda.sort(key=lambda x: x[0])
+        out.extend(r for _, r in tanda)
+    return out
+
+
+def _herramienta_dump(t: dict) -> dict:
+    """Una herramienta como ``ChatCompletionToolsParam.model_dump()``: type, function
+    (name, description, parameters; strict y defer_loading solo si vienen)."""
+    if not isinstance(t, dict) or not isinstance(t.get("function"), dict):
+        raise ValueError("herramienta sin function")
+    if t.get("type", "function") != "function":
+        raise ValueError(f"herramienta de tipo {t.get('type')!r}")
+    f = t["function"]
+    if not isinstance(f.get("name"), str):
+        raise ValueError("herramienta sin nombre")
+    fn = {"name": f["name"], "description": f.get("description"),
+          "parameters": f.get("parameters")}
+    defer = t.get("defer_loading")
+    for k in ("strict", "defer_loading"):
+        v = f.get(k)
+        if k == "defer_loading" and v is None:
+            v = defer
+        if v is not None:
+            fn[k] = v
+    out = {"type": "function", "function": fn}
+    if defer is not None:
+        out["defer_loading"] = defer
+    return out
+
+
+def entradas_codificador(pedido: dict) -> tuple[None, list, list | None, dict]:
+    """Lo que ``tokenizer_q4.camino_servidor`` le pasa al codificador, sin vLLM (sin
+    los ids del servidor: None)."""
+    mensajes = _reordenar_resultados([dict(m) for m in pedido["messages"]])
+    tools = pedido.get("tools")
+    tools = None if tools is None else [_herramienta_dump(t) for t in tools]
+    kw = {k: v for k, v in (pedido.get("chat_template_kwargs") or {}).items()
+          if k in CLAVES_CODIFICADOR}
+    if kw.get("reasoning_effort") == "none":
+        kw["reasoning_effort"] = "off"
+    return None, mensajes, tools, kw
+
+
+def codificar(tk, cod, ventana: dict, esfuerzo: str = "high",
+              cierre_pensamiento: bool = False, camino: str = "servidor") -> dict:
+    """ids, máscara y cuentas de una ventana. ``cortes``: posición siguiente a cada
+    ``<|im_end|>`` de un turno entrenado (donde se puede cortar entero). Con
+    ``camino`` codificador, ``servidor`` es None (no se coteja)."""
     pesos = [peso(m) for m in ventana["messages"] if m.get("role") == "assistant"]
-    ids_serv, mensajes, tools, kw = tq.camino_servidor(tk, pedido_de(ventana, esfuerzo))
+    if camino == "servidor":
+        import tokenizer_q4 as tq
+
+        ids_serv, mensajes, tools, kw = tq.camino_servidor(
+            tk, pedido_de(ventana, esfuerzo))
+    else:
+        ids_serv, mensajes, tools, kw = entradas_codificador(
+            pedido_de(ventana, esfuerzo))
     kw = dict(kw)
     kw.pop("add_generation_prompt", None)
     segs = cod(tk).encode(mensajes, tools=tools, add_generation_prompt=False, **kw)
@@ -194,7 +286,7 @@ def codificar(tk, cod, ventana: dict, esfuerzo: str = "high",
                for t in tk.tokenize_segment(s.text, allow_special=s.allow_special)]
     return {"ids": ids, "mascara": mascara, "cortes": cortes,
             "pensamiento": pensamiento,
-            "servidor": ids + gen_ids == list(ids_serv)}
+            "servidor": None if ids_serv is None else ids + gen_ids == list(ids_serv)}
 
 
 def recortar(r: dict, largo_max: int, politica: str) -> tuple[int, str]:
@@ -262,9 +354,11 @@ class Particion:
 
 
 def procesar(tk, cod, ruta: pathlib.Path, parte: Particion, a) -> None:
-    from vllm.exceptions import VLLMError
+    rechazos: tuple[type[BaseException], ...] = (ValueError, TypeError, KeyError)
+    if a.camino == "servidor":
+        from vllm.exceptions import VLLMError
 
-    rechazos = (ValueError, TypeError, KeyError, VLLMError)
+        rechazos += (VLLMError,)
     prefijos = tuple(p for p in a.excluir_maestros.split(",") if p)
     with open(ruta, encoding="utf-8") as f:
         for n, linea in enumerate(f, 1):
@@ -277,13 +371,13 @@ def procesar(tk, cod, ruta: pathlib.Path, parte: Particion, a) -> None:
                 continue
             try:
                 r = codificar(tk, cod, ventana, a.esfuerzo,
-                              a.cierre_pensamiento == "si")
+                              a.cierre_pensamiento == "si", a.camino)
             except rechazos as e:
                 parte.excluir("render", f"{ident}: {type(e).__name__}")
                 continue
-            if not r["servidor"]:
+            if r["servidor"] is False:
                 raise SystemExit(f"{ident}: los ids no son los del camino del servidor")
-            parte.servidor += 1
+            parte.servidor += r["servidor"] is True
             fin, como = recortar(r, a.largo_max, a.recorte)
             if not fin:
                 parte.excluir(como, ident)
@@ -310,9 +404,15 @@ def escribir(salida: pathlib.Path, partes: list[Particion]) -> dict[str, str]:
     return out
 
 
-def filas(p: Particion, r: dict) -> list[str]:
+def filas(p: Particion, r: dict, camino: str = "servidor") -> list[str]:
     bien = r["ventanas"] > 0 and r["entrenados"] > 0
     lg = r["largo"]
+    if camino == "servidor":
+        cotejo = (f"fila ajuste {p.nombre} servidor ok {r['servidor_iguales']} "
+                  "ventanas con los ids del camino del servidor")
+    else:
+        cotejo = (f"fila ajuste {p.nombre} servidor --- camino codificador (sin vLLM):"
+                  " sin cotejo por ventana; ver la fila igual-que")
     out = [
         f"fila ajuste {p.nombre} {'ok ' if bien else 'MAL'} {r['ventanas']} ventanas, "
         f"{r['tokens']:,} tokens, entrenados {r['entrenados']:,} "
@@ -323,8 +423,7 @@ def filas(p: Particion, r: dict) -> list[str]:
         "con máscara 0)",
         f"fila ajuste {p.nombre} largo min {lg['min']:,} mediana {lg['mediana']:,} "
         f"p90 {lg['p90']:,} max {lg['max']:,} tokens del Qwen4",
-        f"fila ajuste {p.nombre} servidor ok {r['servidor_iguales']} ventanas con los "
-        "ids del camino del servidor",
+        cotejo,
     ]
     if p.excluidas:
         out.append(f"fila ajuste {p.nombre} excluidas " + ", ".join(
@@ -350,13 +449,26 @@ def argumentos() -> argparse.ArgumentParser:
                     help="si: </think> de los turnos con peso 1 entra en la pérdida")
     ap.add_argument("--esfuerzo", choices=("high", "low", "xhigh", "off"),
                     default="high", help="reasoning_effort del render")
+    ap.add_argument("--camino", choices=("servidor", "codificador"),
+                    default="servidor",
+                    help="codificador: sin vLLM (Colab), sin cotejo por ventana")
+    ap.add_argument("--igual-que", type=pathlib.Path, default=None,
+                    help="manifiesto.json de referencia: cada salida con su sha256")
     return ap
+
+
+def cotejar_manifiesto(salidas: dict[str, str], ruta: pathlib.Path) -> list[str]:
+    """Las salidas cuyo sha256 no es el del manifiesto ``ruta`` (o que faltan)."""
+    ref = json.loads(ruta.read_text(encoding="utf-8"))["salidas"]
+    return sorted(k for k in set(ref) | set(salidas) if ref.get(k) != salidas.get(k))
 
 
 def main(argv: list[str] | None = None) -> None:
     a = argumentos().parse_args(argv)
     if a.largo_max < 0:
         raise SystemExit("--largo-max >= 0")
+    if a.igual_que is not None and not a.igual_que.is_file():
+        raise SystemExit(f"no existe {a.igual_que}")
     tok_dir = a.tokenizer or candado_gpu.datos() / "q4-tok-oficial"
     entradas = {"entrenamiento": a.entrenamiento, "validacion": a.validacion}
     for ruta in (p for p in entradas.values() if p is not None):
@@ -371,7 +483,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"fila ajuste entrada ok {type(tk).__name__}; maestros fuera "
           f"{a.excluir_maestros or '(ninguno)'}; largo max {a.largo_max} "
           f"({a.recorte}); cierre del pensamiento {a.cierre_pensamiento}; "
-          f"esfuerzo {a.esfuerzo}", flush=True)
+          f"esfuerzo {a.esfuerzo}; camino {a.camino}", flush=True)
     partes = []
     for nombre, ruta in entradas.items():
         if ruta is None:
@@ -383,7 +495,8 @@ def main(argv: list[str] | None = None) -> None:
     salidas = escribir(salida, partes)
     opciones = {k: (str(v) if isinstance(v, pathlib.Path) else v)
                 for k, v in vars(a).items()
-                if k not in ("entrenamiento", "validacion", "salida", "tokenizer")}
+                if k not in ("entrenamiento", "validacion", "salida", "tokenizer",
+                             "camino", "igual_que")}
     manifiesto = {
         "herramienta": {"nombre": pathlib.Path(__file__).name,
                         "sha256": sha_archivo(pathlib.Path(__file__))},
@@ -401,14 +514,22 @@ def main(argv: list[str] | None = None) -> None:
         encoding="utf-8")
     malos = []
     for p in partes:
-        for f in filas(p, resumenes[p.nombre]):
+        for f in filas(p, resumenes[p.nombre], a.camino):
             print(f, flush=True)
             if " MAL " in f:
                 malos.append(p.nombre)
+    if a.igual_que is not None:
+        distintas = cotejar_manifiesto(salidas, a.igual_que)
+        print(f"fila ajuste igual-que {'MAL' if distintas else 'ok '} "
+              f"{len(salidas) - len(distintas)} de {len(salidas)} salidas con el sha256"
+              f" de {a.igual_que.name}" + (f"; distintas: {', '.join(distintas)}"
+                                           if distintas else ""), flush=True)
+        if distintas:
+            malos.append("igual-que")
     print(f"fila ajuste salida {'ok ' if not malos else 'MAL'} {salida} "
           f"(manifiesto {sha_archivo(salida / 'manifiesto.json')[:12]})", flush=True)
     if malos:
-        raise SystemExit(f"particiones sin entrenados: {', '.join(malos)}")
+        raise SystemExit(f"mal: {', '.join(malos)}")
 
 
 if __name__ == "__main__":

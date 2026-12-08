@@ -209,3 +209,42 @@ def test_sesion_de_opencode_con_reasoning_y_sin_weight(tok):
     assert r["pensamiento"].count(2) > 0 and r["pensamiento"].count(1) == 0
     print(f"fila ajuste prueba opencode ok {sum(r['mascara'])} de {len(r['ids'])} "
           "tokens entrenados (reasoning y sin weight)")
+
+
+def test_camino_sin_vllm_da_lo_mismo(tok, tmp_path, capsys):
+    """``--camino codificador`` (Colab, sin el fork de vLLM): por ventana, los mismos
+    ids y máscara que el camino del servidor, también con resultados de herramientas
+    fuera de orden y una herramienta con ``strict``; ``--igual-que`` acepta lo igual y
+    corta con error ante una salida distinta."""
+    tk, cod = tok
+    v = _ventana("v1")
+    v["tools"] = HERRAMIENTAS + [{"type": "function", "function": {
+        "name": "grep", "description": None, "strict": True,
+        "parameters": {"type": "object", "properties": {}}}}]
+    asis = v["messages"][2]
+    asis["tool_calls"] = [_llamada(1, "a.py"), _llamada(9, "b.py")]
+    v["messages"][3:4] = [
+        {"role": "tool", "tool_call_id": "c9", "name": "read", "content": "B"},
+        {"role": "tool", "tool_call_id": "c1", "name": "read", "content": "A"}]
+    for ventana in (v, _ventana("v2")):
+        serv = ad.codificar(tk, cod, ventana)
+        sin = ad.codificar(tk, cod, ventana, camino="codificador")
+        assert serv["servidor"] is True and sin["servidor"] is None
+        assert sin["ids"] == serv["ids"] and sin["mascara"] == serv["mascara"]
+    entr = _jsonl(tmp_path / "train.jsonl", [v, _ventana("v3")])
+    ref = tmp_path / "ref"
+    ad.main(["--entrenamiento", str(entr), "--salida", str(ref), "--tokenizer",
+             str(TOK)])
+    ad.main(["--entrenamiento", str(entr), "--salida", str(tmp_path / "sin"),
+             "--tokenizer", str(TOK), "--camino", "codificador", "--igual-que",
+             str(ref / "manifiesto.json")])
+    out = capsys.readouterr().out
+    assert "fila ajuste igual-que ok  3 de 3 salidas" in out
+    assert "servidor --- camino codificador" in out
+    otra = _jsonl(tmp_path / "otra.jsonl", [_ventana("v3")])
+    with pytest.raises(SystemExit, match="igual-que"):
+        ad.main(["--entrenamiento", str(otra), "--salida", str(tmp_path / "x"),
+                 "--tokenizer", str(TOK), "--camino", "codificador", "--igual-que",
+                 str(ref / "manifiesto.json")])
+    print("fila ajuste prueba sin-vllm ok ids y máscara iguales al camino del "
+          "servidor en 2 ventanas; igual-que acepta 3 de 3 y rechaza lo distinto")
