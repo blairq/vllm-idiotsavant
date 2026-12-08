@@ -646,11 +646,29 @@ def validar_vara(a: argparse.Namespace) -> str:
     return nombre
 
 
+def modo_solo_vara(a: argparse.Namespace) -> list[str]:
+    """Con ``--solo-vara`` solo se levanta ``base``: la herramienta pasa a modo base
+    antes de ``aplicar_candidata`` (``candidata_para("base")``, como ``pruebas_q4.py
+    base --candidata``: las llaves de un solo modo de dflash ni se exportan ni se
+    esperan; 08-12: «llave meta sin espera MAL … dispositivos ninguno»). ``--tap-hc`` y
+    ``--borrador`` son del arranque A: se dejan; devuelve los que se dejaron."""
+    if not a.solo_vara:
+        return []
+    a.modo = "base"
+    dejadas = [o for o, d in (("--tap-hc", "tap_hc"), ("--borrador", "borrador"))
+               if getattr(a, d, None)]
+    for d in ("tap_hc", "borrador"):
+        if hasattr(a, d):
+            setattr(a, d, None)
+    return dejadas
+
+
 def main() -> None:
     ap = parser()
     a = ap.parse_args()
     if a.modo != "dflash":
         raise SystemExit("verif_exacta_q4: el modo es dflash")
+    dejadas = modo_solo_vara(a)
     datos = candado_gpu.datos()
     llaves_q4.aplicar_candidata(a, datos)
     llaves_q4.validar(a, False, datos)
@@ -662,6 +680,9 @@ def main() -> None:
         candado_gpu.antes_del_fondo(cola=True)
     al_fondo(avance)
     panel = Panel(f"verif-{config}", avance)
+    if a.solo_vara:
+        panel.anotar(f"solo vara    modo base, candidata de base; sin el arranque A no "
+                     f"se usan: {', '.join(dejadas) or '-'}")
     llaves_q4.revisar_codigo(panel, a.exigir_limpio)
     llaves_q4.revisar_vllm(panel)
     if candado_gpu.tomar_en_panel(panel, f"verif_exacta_q4 {config}",
@@ -720,8 +741,7 @@ def main() -> None:
             registro = trabajo / f"servidor_{para_archivo(config)}_B.log"
             proc = levantar("base", registro, s, a.carga, ("--enable-trace-replay",))
             # sin el arranque A, la receta se revisa aca, como en pruebas_q4.py base
-            llaves_q4.revisar(argparse.Namespace(**{**vars(a), "modo": "base"}),
-                              vars(pruebas_q4), registro, panel, datos,
+            llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos,
                               propias_del_arranque("B", carpeta))
             panel.etapa("vara por largo", 3600)
             salida = trabajo / f"verif_{para_archivo(config)}.npz"

@@ -389,18 +389,22 @@ def test_receta_de_la_candidata_en_cada_arranque(arranque, tmp_path, monkeypatch
     cada arranque cuenta como pedido con su valor exacto; con otro valor falta, y otra
     VLLM_Q4_* sin pedir sigue siendo de mas. Las pruebas de antes no pasaban por
     llaves_q4.revisar con la candidata."""
-    import argparse
-
     import llaves_q4
     import receta_q4
 
-    ap = argparse.ArgumentParser()
-    ap.add_argument("modo")
-    llaves_q4.agregar(ap, con_borrador=True)
-    a = ap.parse_args(["dflash", "--candidata", "--moe-entero"])
-    for s in llaves_q4.CANDIDATA["llaves"]:
-        setattr(a, llaves_q4.destino(next(ll for ll in llaves_q4.LLAVES
-                                          if ll.sufijo == s)), True)
+    a = V.parser().parse_args(["dflash", "--candidata", "--moe-entero", "--tap-hc",
+                               "attn_in_next", "--vara", "8"]
+                              + (["--solo-vara"] if arranque == "B" else []))
+    # B (--solo-vara): el arranque de la medicion por largos del 08-12, que corto con
+    # «llave meta sin espera MAL … dispositivos ninguno»: la candidata real de base.
+    assert V.modo_solo_vara(a) == ([] if arranque == "A" else ["--tap-hc"])
+    llaves_q4.aplicar_candidata(a, tmp_path)
+    modo = "dflash" if arranque == "A" else "base"
+    assert a.modo == modo
+    prendidas = llaves_q4.prendidas(a)
+    fuera = [ll.opcion for ll in prendidas if ll.modos and modo not in ll.modos]
+    assert not fuera, f"llaves de otro modo en el arranque {arranque}: {fuera}"
+    assert set(llaves_q4.candidata_para(modo)) <= {ll.sufijo for ll in prendidas}
     carpeta = tmp_path / "volcado"
     propias = V.propias_del_arranque(arranque, carpeta)
     assert propias == ({"VLLM_Q4_VERIF_VOLCAR": str(carpeta)} if arranque == "A"
@@ -408,6 +412,7 @@ def test_receta_de_la_candidata_en_cada_arranque(arranque, tmp_path, monkeypatch
     de_llaves = llaves_q4.esperadas(a)
     de_valores = llaves_q4.valores_propios(a, tmp_path)
     assert "VLLM_Q4_MOE_ENTERO" in de_llaves and "VLLM_Q4_PLE_VRAM" in de_llaves
+    assert ("VLLM_Q4_META_SIN_ESPERA" in de_llaves) == (arranque == "A")
     visto = {}
     monkeypatch.setattr(receta_q4, "revisar", lambda *args: visto.update(
         esperadas=args[5], valores=args[6]))
