@@ -1011,7 +1011,9 @@ def _init_meta(ctx, kv_cache_config, forward_context) -> bool:
             layer = forward_context[name]
             cinta = getattr(layer, "_g122_cinta", None)
             if cinta is None:
-                return False
+                # Capas conv-only (p. ej. Qwen4 ple_short_conv) comparten mamba_group_ids
+                # pero no tienen estado SSM ni cinta PN122; mamba_utils ya copia su conv_state.
+                continue
             ssm = layer.kv_cache[1]
             assert ssm.dtype in (torch.float16, torch.float32), (
                 f"PN122 asume ssm fp16 o fp32, tiene {ssm.dtype}"
@@ -1026,6 +1028,8 @@ def _init_meta(ctx, kv_cache_config, forward_context) -> bool:
             cintas.append(cinta.data_ptr())
             es_sk71.append(1 if getattr(layer, "_q4_sk71", None) is not None else 0)
             capas.append(layer)
+    if not capas:
+        return False
     dev = capas[0]._g122_cinta.device
     _meta.ssm_addrs = torch.tensor(addrs, dtype=torch.int64, device=dev)
     _meta.ssm_strides = torch.tensor(strides, dtype=torch.int64, device=dev)
@@ -1036,6 +1040,10 @@ def _init_meta(ctx, kv_cache_config, forward_context) -> bool:
     _meta.capas = capas
     l0 = capas[0]
     _meta.dims = (*dims(l0), l0.num_spec, fila(l0))
+    log.info(
+        "[PN122] _init_meta OK: %d capas GDN, ssm_fp32=%s, sk71=%d",
+        len(capas), _meta.ssm_fp32, sum(es_sk71),
+    )
     return True
 
 
