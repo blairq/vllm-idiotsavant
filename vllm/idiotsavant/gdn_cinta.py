@@ -899,8 +899,9 @@ def _sombra_despues(layer, A_log, a, b, dt_bias, q, k, v, cu, sidx, nacc, slots,
 @triton.jit(do_not_specialize=["num_reqs"])
 def _k_materializar(MODO_POST: tl.constexpr, nacc, state_idx, nsched, ncomp, ndraft,
                     src_col_p, bias_p, bt_ptrs, bt_stride: tl.int64, ssm_addrs, ssm_strides,
-                    grupos, cinta_addrs, slots, idx_map, camino, num_reqs,
-                    block_size: tl.constexpr, IDX: tl.constexpr, ARBOL: tl.constexpr, H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+                    grupos, cinta_addrs, es_sk71_ptr, slots, idx_map, camino, num_reqs,
+                    block_size: tl.constexpr, IDX: tl.constexpr, ARBOL: tl.constexpr,
+                    SSM_FP32: tl.constexpr, H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
                     BK: tl.constexpr, BV: tl.constexpr, TM: tl.constexpr, ROW: tl.constexpr):
     """Escribe en ``dst`` el estado que upstream leeria de ``columna src + bias``:
     ``estado[src]`` + ``bias`` filas de cinta. Solo casos con bias > 0; el resto
@@ -950,8 +951,10 @@ def _k_materializar(MODO_POST: tl.constexpr, nacc, state_idx, nsched, ncomp, ndr
         return
     base = tl.load(ssm_addrs + lay)
     stride = tl.load(ssm_strides + lay)
-    src = (base + sb * stride).to(tl.pointer_type(tl.float16))
-    dst = (base + dbk * stride).to(tl.pointer_type(tl.float16))
+    ssm_ptr_ty = tl.pointer_type(tl.float32 if SSM_FP32 else tl.float16)
+    src = (base + sb * stride).to(ssm_ptr_ty)
+    dst = (base + dbk * stride).to(ssm_ptr_ty)
+    usa_exp = tl.load(es_sk71_ptr + lay) != 0
     if IDX:
         slot = (ri + 1).to(tl.int64)
     else:
@@ -976,11 +979,12 @@ def _k_materializar(MODO_POST: tl.constexpr, nacc, state_idx, nsched, ncomp, ndr
                 rv = tl.load(row + H * K + hv * V + o_v, mask=mv, other=0).to(tl.float32)
                 rg = tl.load(row + H * K + HV * V + hv).to(tl.float32)
                 rb = tl.load(row + H * K + HV * V + HV + hv).to(tl.float32)
-                b_h *= tl.exp(rg)
+                b_h *= tl.where(usa_exp, rg, tl.exp(rg))
                 b_d = (rv - tl.sum(b_h * rk[None, :], 1)) * rb
                 b_h += b_d[:, None] * rk[None, :]
+            out_h = b_h if SSM_FP32 else b_h.to(tl.float16)
             tl.store(dst + hv * V * K + o_v[:, None] * K + o_k[None, :],
-                     b_h.to(tl.float16), mask=mh)
+                     out_h, mask=mh)
 
 
 class _Meta:
@@ -989,6 +993,8 @@ class _Meta:
     ssm_strides = None
     grupos = None
     cinta_addrs = None
+    es_sk71 = None
+    ssm_fp32 = False
     dims = None
 
 
@@ -998,7 +1004,8 @@ _meta = _Meta()
 def _init_meta(ctx, kv_cache_config, forward_context) -> bool:
     if _meta.ssm_addrs is not None:
         return True
-    addrs, strides, grupos, cintas, capas = [], [], [], [], []
+    addrs, strides, grupos, cintas, es_sk71, capas = [], [], [], [], [], []
+    ssm_dtype = None
     for g_local, gid in enumerate(ctx.mamba_group_ids):
         for name in kv_cache_config.kv_cache_groups[gid].layer_names:
             layer = forward_context[name]
@@ -1006,17 +1013,26 @@ def _init_meta(ctx, kv_cache_config, forward_context) -> bool:
             if cinta is None:
                 return False
             ssm = layer.kv_cache[1]
-            assert ssm.dtype == torch.float16, "PN122 asume ssm fp16"
+            assert ssm.dtype in (torch.float16, torch.float32), (
+                f"PN122 asume ssm fp16 o fp32, tiene {ssm.dtype}"
+            )
+            if ssm_dtype is None:
+                ssm_dtype = ssm.dtype
+            else:
+                assert ssm.dtype == ssm_dtype, "PN122: dtypes mezclados en ssm"
             addrs.append(ssm.data_ptr())
             strides.append(ssm.stride(0) * ssm.element_size())
             grupos.append(g_local)
             cintas.append(cinta.data_ptr())
+            es_sk71.append(1 if getattr(layer, "_q4_sk71", None) is not None else 0)
             capas.append(layer)
     dev = capas[0]._g122_cinta.device
     _meta.ssm_addrs = torch.tensor(addrs, dtype=torch.int64, device=dev)
     _meta.ssm_strides = torch.tensor(strides, dtype=torch.int64, device=dev)
     _meta.grupos = torch.tensor(grupos, dtype=torch.int32, device=dev)
     _meta.cinta_addrs = torch.tensor(cintas, dtype=torch.int64, device=dev)
+    _meta.es_sk71 = torch.tensor(es_sk71, dtype=torch.int32, device=dev)
+    _meta.ssm_fp32 = ssm_dtype == torch.float32
     _meta.capas = capas
     l0 = capas[0]
     _meta.dims = (*dims(l0), l0.num_spec, fila(l0))
@@ -1038,11 +1054,12 @@ def _lanzar(modo_post, ctx, num_reqs, nacc, state_idx, nsched, ncomp, ndraft, sr
     _k_materializar[(num_reqs, len(_meta.capas))](
         modo_post, nacc, state_idx, nsched, ncomp, ndraft, src_col, bias,
         ctx.block_table_ptrs, ctx.block_table_stride_req, _meta.ssm_addrs,
-        _meta.ssm_strides, _meta.grupos, _meta.cinta_addrs, slots_gpu(),
+        _meta.ssm_strides, _meta.grupos, _meta.cinta_addrs, _meta.es_sk71, slots_gpu(),
         idx_map if idx_map is not None else slots_gpu(),
         _camino_gpu if _camino_gpu is not None else slots_gpu(), num_reqs,
         block_size=ctx.block_size, IDX=idx_map is not None,
-        ARBOL=arbol() and _camino_gpu is not None, H=H, HV=HV, K=K, V=V,
+        ARBOL=arbol() and _camino_gpu is not None, SSM_FP32=_meta.ssm_fp32,
+        H=H, HV=HV, K=K, V=V,
         BK=triton.next_power_of_2(K), BV=min(triton.next_power_of_2(V), 32),
         TM=TM, ROW=ROW, num_warps=4, num_stages=3)
 
@@ -1100,15 +1117,23 @@ def materializar_pre(ctx, kv_cache_config, forward_context, num_reqs, state_idx_
 # No hay decision en CPU: bajo async scheduling los espejos numpy son optimistas, asi que el
 # kernel se lanza siempre y sale solo por request (mismo criterio que upstream en v2).
 
+def v2_fijar_slots(num_reqs: int, idx_mapping: torch.Tensor) -> None:
+    """Fija el slot de cinta de cada fila del batch (= slot de req-state + 1; 0 es relleno).
+    Corre en todos los pasos reales de MRV2, incluso cuando mamba_cache_mode != 'align'."""
+    if _slots_gpu is None or num_reqs == 0:
+        return
+    n = min(num_reqs, _slots_gpu.shape[0])
+    _slots_gpu[:n].copy_(idx_mapping[:n])
+    _slots_gpu[:n].add_(1)
+
+
 def v2_pre(ctx, kv_cache_config, forward_context, num_reqs, idx_mapping, state_idx, src_col,
            src_off) -> None:
     """Antes de ``ctx.run_fused_precopy``. Fija el slot de cinta de cada fila del batch
     (= slot de req-state + 1; el 0 es relleno) y materializa las migraciones con bias>0."""
     if _slots_gpu is None or num_reqs == 0:
         return
-    n = min(num_reqs, _slots_gpu.shape[0])
-    _slots_gpu[:n].copy_(idx_mapping[:n])
-    _slots_gpu[:n].add_(1)
+    v2_fijar_slots(num_reqs, idx_mapping)
     if not _init_meta(ctx, kv_cache_config, forward_context):
         return
     _lanzar(False, ctx, num_reqs, state_idx, state_idx, state_idx, state_idx, state_idx,
@@ -1125,6 +1150,6 @@ def v2_post(ctx, num_reqs, nacc, state_idx, ncomp_nuevo, idx_mapping) -> None:
             nacc, nacc, idx_map=idx_mapping)
 
 
-__all__ = ["v2_pre", "v2_post", "activo", "num_speculative_blocks", "actualizar_slots", "enlazar",
+__all__ = ["v2_fijar_slots", "v2_pre", "v2_post", "activo", "num_speculative_blocks", "actualizar_slots", "enlazar",
            "spec_update", "materializar_post", "materializar_pre", "slots_gpu", "arbol", "camino_gpu",
            "fijar_ancestros", "ancestros_gpu", "ancestros3_gpu", "paso_en_arbol", "paso_arbol_activo", "capas_gdn"]

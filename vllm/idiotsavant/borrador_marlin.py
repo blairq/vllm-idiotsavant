@@ -48,7 +48,8 @@ class _Marlin:
         self.w = ops.gptq_marlin_repack(_empacar_gptq(q, bits), torch.empty(0, dtype=torch.int, device=dev),
                                         k, n, bits)
         g = k if grupo <= 0 else grupo
-        s = escala.to(torch.float16).reshape(n, k // g).t().contiguous()      # [K/g, N]
+        dt = escala.dtype if escala.dtype in (torch.float16, torch.bfloat16) else torch.float16
+        s = escala.to(dt).reshape(n, k // g).t().contiguous()                 # [K/g, N]
         self.s = mu.marlin_permute_scales(s, k, n, grupo if grupo > 0 else -1)
         self.zp = mu.marlin_make_empty_g_idx(dev)
         self.gi = mu.marlin_make_empty_g_idx(dev)

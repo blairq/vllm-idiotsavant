@@ -208,8 +208,7 @@ def test_host_errores_y_prefill(monkeypatch):
     x = torch.zeros(4, D, dtype=torch.bfloat16)
     assert ple_conv_q4.conv(_capa(), x, x) is False          # prefill: torch
     md.num_prefills, md.spec_sequence_masks, md.num_decodes = 0, object(), 1
-    with pytest.raises(NotImplementedError, match="a la vez"):
-        ple_conv_q4.conv(_capa(), x, x)
+    assert ple_conv_q4.conv(_capa(), x, x) is False          # mixto spec + decode: torch
 
 
 @pytest.mark.parametrize("texto, ok", [

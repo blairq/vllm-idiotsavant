@@ -55,9 +55,11 @@ def _correr(clave, fn):
         _vistos.clear()
     n = _vistos.get(clave, 0) + 1
     _vistos[clave] = n
-    if n < 2 or len(_grafos) >= _MAX_GRAFOS:
+    if n < 2:
         fn()
         return
+    if len(_grafos) >= _MAX_GRAFOS:
+        _grafos.popitem(last=False)
     if _pool is None:
         _pool = torch.cuda.graph_pool_handle()
     g = torch.cuda.CUDAGraph()

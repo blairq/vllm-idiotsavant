@@ -159,14 +159,32 @@ def test_dispatch_one_request_with_1_to_k_plus_1_rows(rows):
     assert a[17] is layer._g122_cinta and a[24] is out
 
 
-@pytest.mark.parametrize("lens, cols", [([K + 2], L), ([1, K + 1], L), ([1], L + 1),
+@pytest.mark.parametrize("lens", [[1, K + 1], [3, 5, K + 1]])
+def test_dispatch_multi_request_with_variable_rows(lens):
+    from vllm.idiotsavant import gdn_sk70_q4 as g70
+
+    layer = _Layer()
+    layer._q4_gdn_placa["pedidos"] = len(lens)
+    total = sum(lens)
+    out = torch.full((total, 16, 128), 7.0, dtype=torch.bfloat16)
+    juntas = torch.randn(total, 6144 + 32 + 16).bfloat16()
+    g70.lanzar_sk71(layer, juntas, _md(lens), out, True)
+    (grid, a), = layer.launches
+    assert grid == (8, 8, len(lens)) and len(a) == 30
+    expected_cu = [0]
+    for r in lens:
+        expected_cu.append(expected_cu[-1] + r)
+    assert a[3].tolist() == expected_cu
+
+
+@pytest.mark.parametrize("lens, cols", [([K + 2], L), ([1], L + 1),
                                         ([K + 1], L - 1)])
 def test_dispatch_uncovered_shapes_are_still_errors(lens, cols):
     from vllm.idiotsavant import gdn_sk70_q4 as g70
 
     layer = _Layer(cols)
     n = sum(lens)
-    with pytest.raises(RuntimeError, match="un pedido con 1 a 8"):
+    with pytest.raises(RuntimeError, match="de 1 a 8 filas por pedido"):
         g70.lanzar_sk71(layer, torch.zeros(n, 6192).bfloat16(), _md(lens),
                         torch.zeros(n, 16, 128).bfloat16(), True)
     assert layer.launches == []

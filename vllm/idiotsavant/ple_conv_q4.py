@@ -86,9 +86,7 @@ def conv(layer, inputs: torch.Tensor, output: torch.Tensor) -> bool:
         return False
     spec = md.spec_sequence_masks is not None
     if spec and md.num_decodes > 0:
-        raise NotImplementedError(
-            "VLLM_Q4_PLE_CONV_SK=1: lote con decode sin especulacion y verificacion "
-            "a la vez")
+        return False
     if inputs.dtype != torch.bfloat16 or not inputs.is_contiguous():
         raise NotImplementedError("VLLM_Q4_PLE_CONV_SK=1: entrada bf16 contigua")
     estado = layer.kv_cache[0]

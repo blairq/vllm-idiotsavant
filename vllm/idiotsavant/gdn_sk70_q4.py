@@ -97,6 +97,17 @@ def _placa(dev: torch.device, sk70: bool, filas: int, pedidos: int = 0) -> dict:
             d["cnt"] = torch.zeros(pedidos, H, dtype=torch.int32, device=dev)
             # sin especular: nacc = 1 y el slot no se lee (cinta sin filas)
             d["unos"] = torch.ones(pedidos, dtype=torch.int32, device=dev)
+            # Buffers reutilizables por placa para pasos mixtos (_mixto_sk71): evita
+            # allocations temporales por cada una de las 29 capas.
+            d["mix_juntas"] = torch.empty(
+                filas, 2 * H * KD + 2 * NV * VD + 2 * NV, dtype=torch.bfloat16, device=dev
+            )
+            d["mix_out_spec"] = torch.empty(
+                pedidos * TMAX, NV, VD, dtype=torch.bfloat16, device=dev
+            )
+            d["mix_out_ns"] = torch.empty(
+                filas, NV, VD, dtype=torch.bfloat16, device=dev
+            )
         elif sk70:
             from vllm.idiotsavant.kernels.ptx_lab import Kernel
 
@@ -253,12 +264,6 @@ def filas_sk71(vc) -> tuple[int, str | None]:
         return t, "PN122 apagado (SK-71 usa sus slots y su buffer de cinta)"
     if _g122.arbol():
         return t, "borrador en arbol (etapa 2, sin cablear)"
-    if vc.cache_config.mamba_cache_mode == "align":
-        return t, ("cache de prefijos (mamba_cache_mode align): la materializacion "
-                   "de PN122 no lee la cinta de SK-71")
-    if seqs > 1:
-        return t, (f"--max-num-seqs {seqs} con especulacion: un paso podria mezclar "
-                   "prefill y verificacion")
     return t, None
 
 def _decode_simple(md) -> bool:
@@ -339,15 +344,15 @@ def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool, q8=None) -> None:
         nacc = slots = d["unos"]
         cinta, cin_slot = d["o32"], 0  # no se lee: nacc = 1 y T = 1
     if spec:
-        # verificacion, L = t + 2: t filas por pedido, o un solo pedido con 1 a t
-        # (decode sin borradores que PN122 manda por aca, o borradores recortados). El
-        # kernel toma las filas de cada pedido de cu y la ventana de las columnas del
-        # camino aceptado, que no pasan de nacc + 1 <= t + 1 (test_sk71_variable_rows)
+        # verificacion, L = t + 2: 1 a t filas por pedido (borradores completos,
+        # recortados o decode sin borradores que PN122 manda por aca). El kernel
+        # toma las filas de cada pedido de cu y la ventana de las columnas del
+        # camino aceptado, que no pasan de nacc + 1 <= t + 1 (test_sk71_variable_rows).
         tt = filas // n if n else 0
-        if cs.shape[2] != t + 2 or not (filas == n * t or (n == 1 and 1 <= filas <= t)):
+        if cs.shape[2] != t + 2 or not (1 <= filas <= n * t):
             raise _mal71(capa, f"{n} pedidos con {filas} filas y estado de la conv de "
                                f"{cs.shape[2]} columnas: SK-71 pide L = {t + 2} y "
-                               f"{t} filas por pedido, o un pedido con 1 a {t}")
+                               f"de 1 a {t} filas por pedido")
     else:
         # decode: 1 fila por pedido y al menos las 3 columnas de la ventana
         tt = 1
@@ -389,6 +394,138 @@ def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool, q8=None) -> None:
     ])
 
 
+def _mixto_sk71(capa, juntas: torch.Tensor, md, core_attn_out: torch.Tensor,
+                q8=None) -> None:
+    """Paso mixto con SK-71: los pedidos especulativos van por sk71_gdn_verif
+    (manteniendo su cinta) y la parte no especulativa (prefill y/o decode) va por
+    su propio camino sobre ``non_spec_token_indx``."""
+    m = md.num_actual_tokens
+    spec_idx = getattr(md, "spec_token_indx", None)
+    non_spec_idx = getattr(md, "non_spec_token_indx", None)
+    if spec_idx is None or non_spec_idx is None:
+        raise _mal71(capa, "paso mixto sin spec_token_indx o non_spec_token_indx")
+
+    # 1. Parte especulativa -> SK-71 (incluye conv + recurrencia + cinta + norma)
+    d = capa._q4_gdn_placa
+    n_spec = md.num_spec_decode_tokens
+    mix_j = d.get("mix_juntas")
+    if mix_j is not None and n_spec <= mix_j.shape[0] and juntas.shape[1] == mix_j.shape[1]:
+        juntas_spec = mix_j[:n_spec]
+        torch.index_select(juntas, 0, spec_idx, out=juntas_spec)
+    else:
+        juntas_spec = juntas.index_select(0, spec_idx)
+    mix_os = d.get("mix_out_spec")
+    if mix_os is not None and n_spec <= mix_os.shape[0] and core_attn_out.dtype == mix_os.dtype:
+        out_spec = mix_os[:n_spec]
+    else:
+        out_spec = torch.empty(
+            (n_spec, NV, VD),
+            dtype=core_attn_out.dtype,
+            device=core_attn_out.device,
+        )
+    lanzar_sk71(capa, juntas_spec, md, out_spec, spec=True, q8=None)
+
+    # 2. Parte no especulativa -> SK-71 T=1 (si solo decode) o prefill chunked
+    n_ns = int(non_spec_idx.shape[0])
+    if mix_j is not None and n_ns <= mix_j.shape[0] and juntas.shape[1] == mix_j.shape[1]:
+        juntas_ns = mix_j[:n_ns]
+        torch.index_select(juntas, 0, non_spec_idx, out=juntas_ns)
+    else:
+        juntas_ns = juntas.index_select(0, non_spec_idx)
+    if md.num_prefills == 0 and md.num_decodes > 0:
+        n_dec = md.num_decode_tokens
+        mix_on = d.get("mix_out_ns")
+        if mix_on is not None and n_dec <= mix_on.shape[0] and core_attn_out.dtype == mix_on.dtype:
+            out_ns = mix_on[:n_dec]
+        else:
+            out_ns = torch.empty(
+                (n_dec, NV, VD),
+                dtype=core_attn_out.dtype,
+                device=core_attn_out.device,
+            )
+        lanzar_sk71(capa, juntas_ns, md, out_ns, spec=False, q8=None)
+    elif md.num_prefills > 0:
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+            causal_conv1d_fn,
+            fused_post_conv_prep,
+        )
+        from vllm.model_executor.layers.mamba.mamba_utils import (
+            is_conv_state_dim_first,
+        )
+
+        n0, nba = capa._q4_juntas
+        mixed_qkvz_ns = juntas_ns[..., :n0]
+        ba_ns = juntas_ns[..., n0 : n0 + nba]
+        qkv_size = (capa.key_dim * 2 + capa.value_dim) // capa.tp_size
+        mixed_qkv_ns, gate_flat_ns = mixed_qkvz_ns.split(
+            [qkv_size, capa.value_dim // capa.tp_size], dim=-1
+        )
+        gate_ns = gate_flat_ns.reshape(gate_flat_ns.size(0), -1, capa.head_v_dim)
+        b_ns, a_ns = capa.split_ba(ba_ns)
+        conv_state = (
+            capa.kv_cache[0]
+            if is_conv_state_dim_first()
+            else capa.kv_cache[0].transpose(-1, -2)
+        )
+        ssm_state = capa.kv_cache[1]
+        conv_weights = capa.conv1d.weight.view(
+            capa.conv1d.weight.size(0), capa.conv1d.weight.size(2)
+        )
+        mixed_qkv_ns = causal_conv1d_fn(
+            mixed_qkv_ns.transpose(0, 1),
+            conv_weights,
+            capa.conv1d.bias,
+            activation=capa.activation,
+            conv_states=conv_state,
+            has_initial_state=md.has_initial_state,
+            cache_indices=md.non_spec_state_indices_tensor,
+            query_start_loc=md.non_spec_query_start_loc,
+            metadata=md,
+        ).transpose(0, 1)
+        q_ns, k_ns, v_ns, g_ns, beta_ns = fused_post_conv_prep(
+            conv_output=mixed_qkv_ns,
+            a=a_ns,
+            b=b_ns,
+            A_log=capa.A_log,
+            dt_bias=capa.dt_bias,
+            num_k_heads=capa.num_k_heads // capa.tp_size,
+            head_k_dim=capa.head_k_dim,
+            head_v_dim=capa.head_v_dim,
+            apply_l2norm=True,
+            output_g_exp=False,
+        )
+        prefill_state_indices = md.prefill_state_indices
+        prefill_has_initial_state = md.prefill_has_initial_state
+        initial_state = ssm_state[prefill_state_indices]
+        initial_state[~prefill_has_initial_state, ...] = 0
+        out_ns, last_recurrent_state = capa.chunk_gated_delta_rule(
+            q=q_ns.unsqueeze(0),
+            k=k_ns.unsqueeze(0),
+            v=v_ns.unsqueeze(0),
+            g=g_ns.unsqueeze(0),
+            beta=beta_ns.unsqueeze(0),
+            initial_state=initial_state,
+            output_final_state=True,
+            cu_seqlens=md.prefill_query_start_loc,
+            chunk_indices=md.chunk_indices,
+            chunk_offsets=md.chunk_offsets,
+            use_qk_l2norm_in_kernel=False,
+        )
+        ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
+        out_ns = out_ns.squeeze(0).to(core_attn_out.dtype).contiguous()
+        capa._rms_norm_gated_cuda(out_ns, gate_ns, out_ns)
+    else:
+        raise _mal71(capa, "paso mixto sin prefills ni decodes no especulativos")
+
+    # 3. Combinar salidas en core_attn_out
+    if core_attn_out.shape[0] > m:
+        core_attn_out[m:].zero_()
+    core_attn_out[:m].index_copy_(0, spec_idx, out_spec)
+    core_attn_out[:m].index_copy_(0, non_spec_idx, out_ns)
+    if q8 is not None:
+        _q8_siempre(capa, core_attn_out, q8)
+
+
 def gdn_decode_q4(juntas: torch.Tensor, core_attn_out: torch.Tensor, capa,
                   q8=None) -> None:
     """Cuerpo del op: conv + recurrencia + norma de una capa, escribe core_attn_out
@@ -404,7 +541,8 @@ def gdn_decode_q4(juntas: torch.Tensor, core_attn_out: torch.Tensor, capa,
             lanzar_sk71(capa, juntas, md, core_attn_out, _spec_puro(md), q8)
             return
         if md.num_spec_decodes > 0:
-            raise _mal71(capa, "paso que mezcla verificacion con prefill o decode")
+            _mixto_sk71(capa, juntas, md, core_attn_out, q8)
+            return
     if md is not None and _decode_simple(md):
         if getattr(capa, "_q4_sk70_par", None) is not None and lanzar_sk70(
                 capa, juntas, md, core_attn_out):

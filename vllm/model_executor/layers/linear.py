@@ -1687,6 +1687,9 @@ class RowParallelLinear(LinearBase):
 
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
+        # El vision encoder (visual.*) siempre va en full precision, nunca por ar_int8
+        # (evita cuantizacion int8 en ViT y recompilaciones dynamic=False por resolucion).
+        self._is_visual = prefix.startswith("visual.") or ".visual." in prefix
 
         self.quant_method.create_weights(
             layer=self,
@@ -1771,7 +1774,7 @@ class RowParallelLinear(LinearBase):
             # y suma en el dtype original. Debajo de ar_int8._M_MIN
             # cae al all-reduce exacto: en decode el cuello es LATENCIA,
             # no ancho de banda, y comprimir solo agregaria kernels.
-            if _g120.activo():
+            if _g120.activo() and not self._is_visual:
                 output = _g120.all_reduce_int8(output_parallel)
             else:
                 output = tensor_model_parallel_all_reduce(output_parallel)

@@ -91,7 +91,7 @@ def _cache_draft_logits_kernel(
     BLOCK_K: tl.constexpr,
 ):
     flat = tl.program_id(0)
-    req_state = tl.load(req_state_ptr + flat)
+    req_state = tl.load(req_state_ptr + flat).to(tl.int64)
     step = flat % num_steps
     offsets = tl.arange(0, BLOCK_K)
     mask = (req_state >= 0) & (offsets < top_k)

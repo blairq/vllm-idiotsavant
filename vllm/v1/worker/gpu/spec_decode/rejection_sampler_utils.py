@@ -424,11 +424,17 @@ def _compute_local_residual_mass_kernel(
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
+    num_logits = tl.num_programs(0).to(tl.int64)
     draft_step_idx = tl.load(expanded_local_pos_ptr + logit_idx)
     if draft_step_idx == 0 or draft_step_idx >= num_speculative_steps:
         # The acceptance threshold, h, looks one position ahead and sums
         # over: max(p_i * M_b(x|x_{<i}) - M_s(x|x_{<i}), 0). Tokens at the
         # first and last (bonus) positions aren't needed for this computation.
+        return
+
+    if logit_idx + 1 >= num_logits:
+        # Last request's bonus token when it has fewer than num_speculative_steps
+        # draft tokens: no next position exists.
         return
 
     if tl.load(draft_sampled_ptr + logit_idx + 1) < 0:

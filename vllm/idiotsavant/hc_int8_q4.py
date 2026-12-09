@@ -378,7 +378,7 @@ def _lectura_fake(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
 # contra SK-40bbf + cuBLAS 20,3, 22,1, 23,3, 24,4. Con mas de FILAS_SK81 filas (prefill),
 # el camino bf16; el registro lo dice ("varias filas por SK-81 (1 a 16; mas por bf16)").
 FILAS_A8 = 16  # el M de la mma (dos mitades de 8 filas)
-FILAS_SK81 = FILAS_A8
+FILAS_SK81 = 48  # hasta 6 pedidos x 8 filas en tiles de FILAS_A8 (misma receta w8a8h16)
 _CU81 = "sk81_hc_lectura_a8_filas.cu"
 _ENTRADAS81 = ("sk81_norma", "sk81_down", "sk81_a16", "sk81_up_aq")
 TAREAS_DOWN81 = 68
@@ -471,8 +471,26 @@ def lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=False, defs=(), fases=
 def lectura_a8_op_cuda(h, y, iny, w, wd, up, qd, sd, qu, su, eps):
     T = h.shape[0]
     rep = h.shape[1] == HS
-    if T <= FILAS_SK81:
+    if 1 <= T <= FILAS_A8:
         ho, _, ent, zi = lectura_cuda81(h, y, iny, w, qd, sd, qu, su, eps, rep=rep)
+    elif FILAS_A8 < T <= FILAS_SK81:
+        # Tiles de FILAS_A8 (16 filas, 69 KB shared optimos en sm86): mantiene w8a8h16
+        # consistente para 3..6 pedidos en DFlash2 (T = 24, 32, 40, 48) sin caer a bf16.
+        ho = h.new_empty((T, HC * HS))
+        ent = h.new_empty((T, HS))
+        C = 260 if qd.shape[0] >= 260 else RANGO
+        zi = h.new_empty((T, HC)) if C > RANGO else None
+        for lo in range(0, T, FILAS_A8):
+            hi = min(lo + FILAS_A8, T)
+            yi = None if y is None else y[lo:hi]
+            ii = None if iny is None else iny[lo:hi]
+            ho_i, _, ent_i, zi_i = lectura_cuda81(
+                h[lo:hi], yi, ii, w, qd, sd, qu, su, eps, rep=rep
+            )
+            ho[lo:hi].copy_(ho_i)
+            ent[lo:hi].copy_(ent_i)
+            if zi is not None and zi_i is not None:
+                zi[lo:hi].copy_(zi_i)
     else:
         if rep:
             h = h.repeat(1, HC)

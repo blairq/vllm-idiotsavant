@@ -202,10 +202,12 @@ class MambaHybridModelState(DefaultModelState):
         ``prepare_attn`` gathers ``num_accepted_tokens``, so the boundary reset
         is visible to the forward kernels.
         """
-        if not self._align_mode:
-            return
         num_reqs = input_batch.num_reqs
         if num_reqs == 0:
+            return
+        if _g122.activo():  # [PN122: rollback GDN con cinta]
+            _g122.v2_fijar_slots(num_reqs, input_batch.idx_mapping)
+        if not self._align_mode:
             return
         mamba_group_ids, mamba_spec = self._get_mamba_group_info(kv_cache_config)
         ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)

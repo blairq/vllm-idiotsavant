@@ -171,8 +171,8 @@ def _compilados():
     """
     global _cuantizar_c, _sumar_c
     if _cuantizar_c is None:
-        _cuantizar_c = torch.compile(_cuantizar, dynamic=False)
-        _sumar_c = torch.compile(_sumar, dynamic=False)
+        _cuantizar_c = torch.compile(_cuantizar, dynamic=True)
+        _sumar_c = torch.compile(_sumar, dynamic=True)
     return _cuantizar_c, _sumar_c
 
 
@@ -204,6 +204,15 @@ def _impl(x: torch.Tensor) -> torch.Tensor:
         if _g152.activo() and w == 2 and _g152.sirve(x):
             return _g152.all_reduce(x)
         return tensor_model_parallel_all_reduce(x)
+
+    # sm86 TP=2 bf16: un solo kernel CUDA P2P int8 (sk24bf_ar_i8) en vez de
+    # TorchInductor (_cuantizar/_sumar) + 2 NCCL all_gather.
+    if w == 2 and x.dtype == torch.bfloat16:
+        from vllm.idiotsavant import ar_q4 as _aq4
+        if _aq4.asegurar_inicializado(h) and _aq4.sirve(plano):
+            mb = _aq4._estado["maxbytes"]
+            if m * h + (m * h // _GRUPO) * 4 <= mb:
+                return _aq4.all_reduce_i8(plano).view(x.shape)
 
     cuant, sumar = _compilados()
     q, s = cuant(plano, _GRUPO)

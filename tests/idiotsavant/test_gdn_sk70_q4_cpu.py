@@ -237,15 +237,31 @@ def test_sk71_decode_con_muchos_pedidos_va_por_sk71(contexto):
 
 
 @pytest.mark.parametrize("md, motivo", [
-    (_md_spec(filas=9), "un pedido con 1 a 8"),  # mas filas que K + 1
-    (_md_spec(n=2, filas=9), "un pedido con 1 a 8"),  # dos pedidos, T distintos
-    (_md_spec(prefills=1), "mezcla"),
+    (_md_spec(filas=9), "de 1 a 8 filas por pedido"),  # mas filas que K + 1
+    (_md_spec(prefills=1), "paso mixto sin spec_token_indx"),
 ])
 def test_sk71_lo_que_no_cubre_es_error_en_el_paso(contexto, md, motivo):
     capa = Capa71(k=7)
     with pytest.raises(RuntimeError, match=motivo):
         _correr(capa, md, contexto, n=8)
     assert capa.llamadas == []
+
+
+def test_sk71_paso_mixto_spec_y_decode(contexto):
+    capa = Capa71(k=7)
+    capa._q4_gdn_placa["pedidos"] = 2
+    md = _md_spec(n=1, filas=8)
+    md.num_decodes = 1
+    md.num_decode_tokens = 1
+    md.num_actual_tokens = 9
+    md.spec_token_indx = torch.arange(8, dtype=torch.int64)
+    md.non_spec_token_indx = torch.tensor([8], dtype=torch.int64)
+    md.non_spec_query_start_loc = torch.tensor([0, 1], dtype=torch.int32)
+    md.non_spec_state_indices_tensor = torch.tensor([2], dtype=torch.int32)
+    _correr(capa, md, contexto, n=9)
+    assert len(capa.llamadas) == 2
+    assert len(capa.llamadas[0][1][1]) == 30  # parte spec -> sk71_gdn_verif
+    assert len(capa.llamadas[1][1][1]) == 17  # parte decode -> sk70_gdn_decode1
 
 
 def test_sk71_prefill_como_siempre(contexto):
@@ -265,8 +281,8 @@ def _vc(k=7, seqs=1, modo="none"):
     (_vc(k=None), 1, None),
     (_vc(), 8, None),
     (_vc(k=8), 9, "tope 8"),
-    (_vc(seqs=2), 8, "max-num-seqs 2"),
-    (_vc(modo="align"), 8, "align"),
+    (_vc(seqs=2), 8, None),
+    (_vc(modo="align"), 8, None),
 ])
 def test_sk71_al_cargar_sabe_si_se_puede_usar(monkeypatch, vc, t, motivo):
     from vllm.idiotsavant import gdn_cinta
@@ -284,23 +300,26 @@ def test_sk70_y_sk71_juntas_es_error(monkeypatch):
         g70.al_cargar(torch.nn.Module())
 
 
-def test_pn122_materializar_no_corre_con_el_candidato_y_con_fp32_no_es_silencioso():
-    """_k_materializar (gdn_cinta.py) castea el estado a fp16. Con el Qwen4 no corre:
-    solo se lanza en modo align (cache de prefijos) y servir_q4.sh la apaga. Si
-    alguien la prende, _init_meta corta con un AssertionError ante el estado fp32
-    antes de lanzar nada: no hay perdida en silencio."""
+def test_pn122_materializar_acepta_fp32_y_marca_sk71():
+    """_init_meta soporta ssm fp32 (Qwen4) y distingue capas SK-71 (cinta con e=exp(g))
+    de capas PN122 (cinta con g)."""
     from vllm.idiotsavant import gdn_cinta
 
-    servir = (pathlib.Path(__file__).resolve().parents[2]
-              / "tools/idiotsavant/qwen4_looped/servir_q4.sh").read_text()
-    assert "--no-enable-prefix-caching" in servir
-    capa = SimpleNamespace(_g122_cinta=torch.zeros(1),
-                           kv_cache=(None, torch.zeros(2, 16, 128, 128)))
+    capa0 = SimpleNamespace(_g122_cinta=torch.zeros(1),
+                            kv_cache=(None, torch.zeros(2, 16, 128, 128)),
+                            num_k_heads=16, num_v_heads=32, head_k_dim=128,
+                            head_v_dim=128, tp_size=2, num_spec=7)
+    capa1 = SimpleNamespace(_g122_cinta=torch.zeros(1), _q4_sk71=8,
+                            kv_cache=(None, torch.zeros(2, 16, 128, 128)),
+                            num_k_heads=16, num_v_heads=32, head_k_dim=128,
+                            head_v_dim=128, tp_size=2, num_spec=7)
     ctx = SimpleNamespace(mamba_group_ids=[0])
-    kvc = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["l"])])
+    kvc = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["l0", "l1"])])
     gdn_cinta._meta.ssm_addrs = None
-    with pytest.raises(AssertionError, match="fp16"):
-        gdn_cinta._init_meta(ctx, kvc, {"l": capa})
+    assert gdn_cinta._init_meta(ctx, kvc, {"l0": capa0, "l1": capa1}) is True
+    assert gdn_cinta._meta.ssm_fp32 is True
+    assert gdn_cinta._meta.es_sk71.tolist() == [0, 1]
+    gdn_cinta._meta.ssm_addrs = None
 
 
 def _capa_q8(k=7):

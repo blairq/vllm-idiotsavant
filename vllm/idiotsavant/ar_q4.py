@@ -219,10 +219,9 @@ def asegurar_inicializado(ancho: int) -> bool:
         return False
 
 
-# Tope de la espera de la bandera, en segundos (0 = sin tope, el kernel validado). Con
-# tope, el kernel hace __trap() si la otra placa no llega: el proceso cae con un error
-# de CUDA en vez de colgarse. Sin probar en GPU todavia: queda en 0.
-_TOPE_ESPERA_S = 0
+# Tope de la espera de la bandera, en segundos (0 = sin tope). Con 15s, si una sola
+# placa falla antes de un all-reduce, la otra hace __trap() en vez de colgarse para siempre.
+_TOPE_ESPERA_S = 15
 
 
 def _defs() -> list[str]:

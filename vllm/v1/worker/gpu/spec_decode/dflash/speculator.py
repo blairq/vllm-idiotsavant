@@ -48,6 +48,13 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         # Each request emits exactly (bonus + N mask) query tokens per step.
         self.num_query_per_req = 1 + self.num_speculative_steps
+        max_query_tokens = self.max_num_reqs * self.num_query_per_req
+        if max_query_tokens > self.max_num_tokens:
+            raise ValueError(
+                f"{self._speculator_name} requires max_num_batched_tokens "
+                f"({self.max_num_tokens}) >= max_num_seqs * (1 + num_speculative_tokens) "
+                f"({self.max_num_reqs} * {self.num_query_per_req} = {max_query_tokens})."
+            )
 
         self.parallel_drafting_token_id = get_parallel_drafting_token_id(
             self.draft_model_config.hf_config
@@ -379,6 +386,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         # That buffer's address is what the captured CUDA graph reads from at replay.
         assert self.draft_kv_cache_group_id >= 0
         # Support multiple draft KV cache groups by preparing inputs once for each
+        rope_state = getattr(getattr(self, "model_state", None), "rope_state", None)
+        has_mrope = bool(rope_state is not None and rope_state.has_delta and not dummy_run)
+        mrope_pos = rope_state.positions[0] if has_mrope else input_batch.positions
+        prefill_delta = (
+            rope_state.prefill_delta.gpu if has_mrope else self.sample_idx_mapping
+        )
         for i, gid in enumerate(self.draft_kv_cache_group_ids):
             prepare_dflash_inputs(
                 self.input_buffers,
@@ -409,6 +422,9 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.max_num_tokens,
                 self.max_model_len,
                 self.sample_from_anchor,
+                mrope_positions=mrope_pos,
+                prefill_delta=prefill_delta,
+                has_mrope=has_mrope,
             )
 
         # Pre-insert context K/V into the cache. Runs eagerly outside the captured graph
@@ -516,6 +532,9 @@ def _prepare_dflash_inputs_kernel(
     # Block table for slot mapping lookup.
     block_table_ptr,
     block_table_stride,
+    # M-RoPE positions (axis 0) and per-request delta for multimodal targets.
+    mrope_pos_ptr,
+    prefill_delta_ptr,
     # Scalars
     parallel_drafting_token_id,
     block_size,
@@ -526,6 +545,7 @@ def _prepare_dflash_inputs_kernel(
     max_model_len,
     cp_rank,
     SAMPLE_FROM_ANCHOR: tl.constexpr,
+    HAS_MROPE: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
@@ -587,7 +607,11 @@ def _prepare_dflash_inputs_kernel(
     # PAD_SLOT_ID. That is intentional — those rows write no KV and their
     # positions are never consumed, but the span must stay fully initialized so
     # a replayed graph cannot observe a stale value from an earlier batch.
-    tl.store(out_context_positions_ptr + ctx_start + j, ctx_pos, mask=is_ctx)
+    if HAS_MROPE:
+        rope_ctx_pos = tl.load(mrope_pos_ptr + ctx_pos_idx, mask=is_valid_ctx, other=0)
+    else:
+        rope_ctx_pos = ctx_pos
+    tl.store(out_context_positions_ptr + ctx_start + j, rope_ctx_pos, mask=is_ctx)
     tl.store(out_context_slot_mapping_ptr + ctx_start + j, ctx_slot, mask=is_ctx)
 
     # --- Query positions / input_ids / slots ---
@@ -622,7 +646,13 @@ def _prepare_dflash_inputs_kernel(
     )
 
     tl.store(out_input_ids_ptr + query_idx, input_id, mask=is_query)
-    clamped_query_pos = tl.minimum(query_pos, max_model_len - 1)
+    if HAS_MROPE:
+        delta = tl.load(prefill_delta_ptr + req_state_idx).to(tl.int64)
+        clamped_query_pos = tl.maximum(
+            tl.minimum(query_pos + delta, max_model_len - 1), 0
+        )
+    else:
+        clamped_query_pos = tl.minimum(query_pos, max_model_len - 1)
     tl.store(out_query_positions_ptr + query_idx, clamped_query_pos, mask=is_query)
     tl.store(out_query_slot_mapping_ptr + query_idx, q_slot, mask=is_query)
 
@@ -723,6 +753,9 @@ def prepare_dflash_inputs(
     max_num_tokens: int,
     max_model_len: int,
     sample_from_anchor: bool = False,
+    mrope_positions: torch.Tensor | None = None,
+    prefill_delta: torch.Tensor | None = None,
+    has_mrope: bool = False,
 ) -> None:
     num_reqs = input_batch.num_reqs
     assert num_reqs > 0
@@ -756,6 +789,8 @@ def prepare_dflash_inputs(
         input_seeds,
         block_table,
         block_table.stride(0),
+        mrope_positions if mrope_positions is not None else input_batch.positions,
+        prefill_delta if prefill_delta is not None else sample_idx_mapping,
         parallel_drafting_token_id,
         block_size,
         num_query_per_req,
@@ -765,6 +800,7 @@ def prepare_dflash_inputs(
         max_model_len,
         cp_rank,
         SAMPLE_FROM_ANCHOR=sample_from_anchor,
+        HAS_MROPE=has_mrope,
         PAD_SLOT_ID=PAD_SLOT_ID,
         CP_SIZE=cp_size,
         CP_INTERLEAVE=cp_interleave,
