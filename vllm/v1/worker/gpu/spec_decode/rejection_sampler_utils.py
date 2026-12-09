@@ -379,7 +379,13 @@ def _compute_cumulative_log_p_kernel(
                     HAS_DRAFT_LOGITS,
                 )
             )
-            log_p = tl.minimum(log_p + (target_logprob - draft_logprob), 0.0)
+            diff = target_logprob - draft_logprob
+            # PTX min.f32 returns 0.0 on NaN, which would falsely force
+            # prefix_joint_ratio=1.0 and 100% blind acceptance of garbage draft
+            # tokens; reject (-inf) instead if either logprob is NaN.
+            log_p = tl.where(
+                diff == diff, tl.minimum(log_p + diff, 0.0), float("-inf")
+            )
         tl.store(cumulative_log_p_ptr + logit_idx, log_p)
 
 
@@ -626,9 +632,20 @@ def _rejection_kernel(
                         HAS_DRAFT_LOGITS,
                     )
                     denom = residual_mass + 1.0 - prefix_joint_ratio
-                    h = tl.where(denom > 0.0, residual_mass / denom, 1.0)
+                    valid_h = (residual_mass == residual_mass) & (
+                        prefix_joint_ratio == prefix_joint_ratio
+                    )
+                    h = tl.where(
+                        valid_h,
+                        tl.where(denom > 0.0, residual_mass / denom, 1.0),
+                        0.0,
+                    )
                 else:
-                    h = prefix_joint_ratio
+                    h = tl.where(
+                        prefix_joint_ratio == prefix_joint_ratio,
+                        prefix_joint_ratio,
+                        0.0,
+                    )
                 accepted_length = tl.where(u <= h, i + 1, accepted_length)
                 tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_sampled)
             else:

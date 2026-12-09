@@ -448,6 +448,7 @@ def _mixto_sk71(capa, juntas: torch.Tensor, md, core_attn_out: torch.Tensor,
         from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
             causal_conv1d_fn,
             fused_post_conv_prep,
+            fused_sigmoid_gating_delta_rule_update,
         )
         from vllm.model_executor.layers.mamba.mamba_utils import (
             is_conv_state_dim_first,
@@ -482,10 +483,36 @@ def _mixto_sk71(capa, juntas: torch.Tensor, md, core_attn_out: torch.Tensor,
             query_start_loc=md.non_spec_query_start_loc,
             metadata=md,
         ).transpose(0, 1)
+        num_dec_tok = md.num_decode_tokens
+        split_ns = md.num_decodes > 0 and num_dec_tok > 0
+        if split_ns:
+            q_dec, k_dec, v_dec = capa.rearrange_mixed_qkv(mixed_qkv_ns[:num_dec_tok])
+            out_dec, _ = fused_sigmoid_gating_delta_rule_update(
+                A_log=capa.A_log,
+                a=a_ns[:num_dec_tok].contiguous(),
+                b=b_ns[:num_dec_tok].contiguous(),
+                dt_bias=capa.dt_bias,
+                q=q_dec,
+                k=k_dec,
+                v=v_dec,
+                initial_state=ssm_state,
+                inplace_final_state=True,
+                cu_seqlens=md.non_spec_query_start_loc[: md.num_decodes + 1],
+                ssm_state_indices=md.non_spec_state_indices_tensor,
+                use_qk_l2norm_in_kernel=True,
+            )
+            conv_prefill = mixed_qkv_ns[num_dec_tok:]
+            a_prefill = a_ns[num_dec_tok:]
+            b_prefill = b_ns[num_dec_tok:]
+        else:
+            out_dec = None
+            conv_prefill = mixed_qkv_ns
+            a_prefill = a_ns
+            b_prefill = b_ns
         q_ns, k_ns, v_ns, g_ns, beta_ns = fused_post_conv_prep(
-            conv_output=mixed_qkv_ns,
-            a=a_ns,
-            b=b_ns,
+            conv_output=conv_prefill,
+            a=a_prefill,
+            b=b_prefill,
             A_log=capa.A_log,
             dt_bias=capa.dt_bias,
             num_k_heads=capa.num_k_heads // capa.tp_size,
@@ -512,6 +539,8 @@ def _mixto_sk71(capa, juntas: torch.Tensor, md, core_attn_out: torch.Tensor,
             use_qk_l2norm_in_kernel=False,
         )
         ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
+        if out_dec is not None:
+            out_ns = torch.cat([out_dec, out_ns], dim=1)
         out_ns = out_ns.squeeze(0).to(core_attn_out.dtype).contiguous()
         capa._rms_norm_gated_cuda(out_ns, gate_ns, out_ns)
     else:
