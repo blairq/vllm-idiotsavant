@@ -20,7 +20,7 @@ Cambia los valores del borrador (W8): la aceptacion se mide contra la corrida co
 """
 from __future__ import annotations
 
-import logging
+from vllm.logger import init_logger
 import os
 
 import torch
@@ -28,7 +28,7 @@ import torch.nn.functional as F
 
 from vllm.idiotsavant.es_qwen4 import es_qwen4
 
-log = logging.getLogger("idiotsavant.borrador_w8_q4")
+log = init_logger(__name__)
 
 VARIABLE = "VLLM_Q4_BORRADOR_W8"
 MIN_ELEMS_W8 = 4_000_000

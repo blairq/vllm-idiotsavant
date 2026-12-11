@@ -12,7 +12,7 @@ nada. Con el Qwen4:
 """
 from __future__ import annotations
 
-import logging
+from vllm.logger import init_logger
 from typing import Any
 
 from vllm.idiotsavant import desalojo_sesion as _g172
@@ -20,7 +20,7 @@ from vllm.idiotsavant.es_qwen4 import es_qwen4
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue
 
-log = logging.getLogger("idiotsavant.planificador_q4")
+log = init_logger(__name__)
 
 
 class FreeKVCacheBlockQueueQ4(FreeKVCacheBlockQueue):

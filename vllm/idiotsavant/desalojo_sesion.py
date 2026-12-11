@@ -23,11 +23,11 @@ Rol: con el plugin de sesion (PN169), subagente = tiene padre (``session_parent`
 """
 from __future__ import annotations
 
-import logging
+from vllm.logger import init_logger
 import os
 import time
 
-log = logging.getLogger("idiotsavant.pn172")
+log = init_logger(__name__)
 
 _VARIABLES = ("VLLM_ISV_PN172_DESALOJO_SESION", "GENESIS_ENABLE_PN172_DESALOJO_SESION")
 
