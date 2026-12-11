@@ -264,6 +264,20 @@ LLAVES = (
           "llave_rapidas_q4.revisar_borrador_sorteado", ("log", "panel"),
           entorno=(("BORRADOR_MUESTREO", "probabilistic"),), modos=("dflash",),
           excluye=("borrador_filtros",)),
+    Llave("--sin-borrador-w8", "VLLM_Q4_BORRADOR_W8", "sin_borrador_w8",
+          "servir con VLLM_Q4_BORRADOR_W8=0: el borrador DFlash2 del Qwen4 sin "
+          "Marlin W8A16 ni la suma propia (vllm/idiotsavant/borrador_w8_q4.py, "
+          "prendido por defecto con el Qwen4); la referencia para medir la "
+          "aceptacion por posicion con y sin el W8",
+          "llave_rapidas_q4.revisar_sin_borrador_w8", ("log", "panel"),
+          entorno=(("VLLM_Q4_BORRADOR_W8", "0"),), modos=("dflash",)),
+    Llave("--sin-desalojo-sesion", "VLLM_ISV_PN172_DESALOJO_SESION",
+          "sin_desalojo_sesion",
+          "servir con VLLM_ISV_PN172_DESALOJO_SESION=0: sin el desalojo del "
+          "prefix cache por rol (PN172, vllm/idiotsavant/desalojo_sesion.py, "
+          "prendido por defecto con el Qwen4)",
+          "llave_rapidas_q4.revisar_sin_desalojo_sesion", ("log", "panel"),
+          entorno=(("VLLM_ISV_PN172_DESALOJO_SESION", "0"),)),
     Llave("--lm-head-sk56b", "VLLM_Q4_LM_HEAD_SK56B", "lm_head_sk56b",
           "servir con VLLM_Q4_LM_HEAD_SK56B=1 (lm_head int8 de 1 a 16 filas por "
           "SK-56b, mismos bits que SK-56; prende --lm-head-int8)",

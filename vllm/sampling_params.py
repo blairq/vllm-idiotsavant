@@ -817,7 +817,7 @@ class SamplingParams(
         self._validate_stop_token_ids(model_config)
         self._validate_logits_processors(model_config)
         self._validate_allowed_token_ids(model_config)
-        self._validate_spec_decode(speculative_config)
+        __import__("vllm.idiotsavant.es_qwen4", fromlist=["x"]).validar_spec_decode(self, model_config, speculative_config)  # [Q4] 27B: igual
         self._validate_diffusion(model_config)
         self._validate_structured_outputs(
             model_config, structured_outputs_config, tokenizer
@@ -1031,18 +1031,20 @@ class SamplingParams(
             return
 
         # Some sampling parameters are not yet compatible with spec decoding.
-        # [PN147: saneo para spec decode] V2 RejectionSampler + borrador_muestreo_q4
-        # ya soportan min_p; solo se anula logit_bias en vez de rechazar el pedido.
-        if self.logit_bias:
+        # [PN147: saneo para spec decode] anularlos en vez de rechazar el pedido entero (lo que hacia
+        # el proxy j-space). En streaming el rechazo llegaba con HTTP 200 y cuerpo vacio.
+        if self.min_p > _SAMPLING_EPS or self.logit_bias:
             global _ISV_PN147_AVISADO
             try:
                 _ISV_PN147_AVISADO
             except NameError:
                 _ISV_PN147_AVISADO = False
             if not _ISV_PN147_AVISADO:
-                logger.warning('[PN147] logit_bias no va con '
-                               'decodificacion especulativa: se anula (aviso unico)')
+                logger.warning('[PN147] min_p=%s / logit_bias no van con '
+                               'decodificacion especulativa: se anulan (aviso unico)',
+                               self.min_p)
                 _ISV_PN147_AVISADO = True
+            self.min_p = 0.0
             self.logit_bias = None
 
     def _validate_diffusion(self, model_config: ModelConfig) -> None:

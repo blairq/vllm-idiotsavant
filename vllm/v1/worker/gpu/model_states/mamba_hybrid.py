@@ -27,6 +27,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 from vllm.idiotsavant import gdn_cinta as _g122  # [PN122: rollback GDN con cinta]
+from vllm.idiotsavant.es_qwen4 import es_qwen4  # [PN122]
 from vllm.v1.worker.mamba_utils import (
     MambaSpecDecodeGPUContext,
     get_mamba_group_ids,
@@ -95,6 +96,7 @@ class MambaHybridModelState(DefaultModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self.cache_config = vllm_config.cache_config
+        self._q4 = es_qwen4(vllm_config.model_config)  # [PN122]
         self.num_accepted_tokens_gpu = torch.ones(
             self.max_num_reqs, dtype=torch.int32, device=self.device
         )
@@ -202,10 +204,13 @@ class MambaHybridModelState(DefaultModelState):
         ``prepare_attn`` gathers ``num_accepted_tokens``, so the boundary reset
         is visible to the forward kernels.
         """
+        if not self._align_mode and not self._q4:
+            return
         num_reqs = input_batch.num_reqs
         if num_reqs == 0:
             return
-        if _g122.activo():  # [PN122: rollback GDN con cinta]
+        # [PN122: rollback GDN con cinta] solo el Qwen4; el 27B, como antes.
+        if self._q4 and _g122.activo():
             _g122.v2_fijar_slots(num_reqs, input_batch.idx_mapping)
         if not self._align_mode:
             return

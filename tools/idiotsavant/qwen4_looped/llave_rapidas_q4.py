@@ -243,3 +243,38 @@ def revisar_diag_huellas_capas_texto(texto: str) -> tuple[bool, str]:
 def revisar_diag_huellas_capas(log: pathlib.Path, panel) -> None:
     _revisar(revisar_diag_huellas_capas_texto, log, panel,
              "VLLM_Q4_DIAG_HUELLAS_CAPAS")
+
+
+_W8_APAGADO = re.compile(
+    r"\[Q4 BORRADOR W8\] dispositivo (\d+): apagado \(VLLM_Q4_BORRADOR_W8=0\)")
+_W8_PRENDIDO = re.compile(r"\[Q4 BORRADOR W8\] dispositivo (\d+): \d+ lineales")
+
+
+def revisar_sin_borrador_w8_texto(texto: str) -> tuple[bool, str]:
+    """Bien si las dos placas dejaron el borrador sin W8 y ninguna lo armo."""
+    apagado = sorted({int(d) for d in _W8_APAGADO.findall(texto)})
+    prendido = sorted({int(d) for d in _W8_PRENDIDO.findall(texto)})
+    ok = apagado == list(range(TP)) and not prendido
+    return ok, (f"llave sin borrador w8 {'ok ' if ok else 'MAL'} "
+                f"VLLM_Q4_BORRADOR_W8=0: apagado en {apagado or 'ninguno'}, "
+                f"armado en {prendido or 'ninguno'}")
+
+
+_PN172 = re.compile(r"\[PN172\] desalojo por rol (prendido|apagado)")
+
+
+def revisar_sin_desalojo_sesion_texto(texto: str) -> tuple[bool, str]:
+    """Bien si el planificador (uno solo) dijo apagado y nunca prendido."""
+    vistos = _PN172.findall(texto)
+    ok = "apagado" in vistos and "prendido" not in vistos
+    return ok, (f"llave sin desalojo sesion {'ok ' if ok else 'MAL'} "
+                f"VLLM_ISV_PN172_DESALOJO_SESION=0: {vistos or 'sin linea'}")
+
+
+def revisar_sin_borrador_w8(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_sin_borrador_w8_texto, log, panel, "VLLM_Q4_BORRADOR_W8")
+
+
+def revisar_sin_desalojo_sesion(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_sin_desalojo_sesion_texto, log, panel,
+             "VLLM_ISV_PN172_DESALOJO_SESION")

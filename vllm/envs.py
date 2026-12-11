@@ -195,6 +195,8 @@ if TYPE_CHECKING:
     VLLM_Q4_SOLTAR_CARGA: bool = False
     VLLM_Q4_BORRADOR_PENAL: bool = False
     VLLM_Q4_BORRADOR_FILTROS: bool = False
+    VLLM_Q4_BORRADOR_W8: str = ""
+    VLLM_ISV_PN172_DESALOJO_SESION: str = ""
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
     VLLM_Q4_MOE_GENERICO: bool = False
     VLLM_Q4_LM_HEAD_BF16: bool = False
@@ -1635,6 +1637,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Apagado: no se instala nada.
     "VLLM_Q4_BORRADOR_FILTROS": lambda: os.getenv("VLLM_Q4_BORRADOR_FILTROS", "0")
     == "1",
+    # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
+    # suma propia con menos de 64 filas (vllm/idiotsavant/borrador_w8_q4.py).
+    # Prendido con el Qwen4 sin definirla; "0" la apaga. El valor crudo entra en la
+    # huella de la compilacion solo si esta definida (compile_factors).
+    "VLLM_Q4_BORRADOR_W8": lambda: os.getenv("VLLM_Q4_BORRADOR_W8", ""),
+    # PN172 (desalojo del prefix cache por rol, vllm/idiotsavant/desalojo_sesion.py):
+    # prendido con el Qwen4 sin definirla; "0" lo apaga. Con el 27B no se instala.
+    "VLLM_ISV_PN172_DESALOJO_SESION": lambda: os.getenv(
+        "VLLM_ISV_PN172_DESALOJO_SESION", ""),
     # Qwen4 (qwen4_exp): la seleccion de bloques del indexador QSA estable (empates por
     # indice menor, salida en orden creciente): SK-95 en la placa, sort estable de torch
     # en CPU; en lugar de persistent_topk, que junta con atomicAdd. Apagado:
@@ -2534,6 +2545,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
+        # [PN172] solo el planificador del Qwen4 (no se traza): fuera de la huella
+        # de la compilacion del 27B.
+        "VLLM_ISV_PN172_DESALOJO_SESION",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating
         # HOME or the XDG roots silently invalidates every compile cache

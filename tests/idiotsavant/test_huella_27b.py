@@ -53,7 +53,8 @@ FUERA_DE_LA_TRAZA = {
     "vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py":
         "el proponente de DFlash2, igual que el de DFlash: llama a la cabeza y al "
         "CandidateSelector compilados (qwen3_dflash2.py, ese si se traza y no se "
-        "toca), no lo traza nadie; los ganchos no hacen nada apagada",
+        "toca), no lo traza nadie; los ganchos no hacen nada apagada; load_model "
+        "llama a borrador_w8_q4 solo si la arquitectura es Qwen4",
     "vllm/v1/worker/gpu/model_runner.py":
         "el runner no se compila (los bloques de VLLM_Q4_VERIF_VOLCAR y de "
         "VLLM_Q4_CAPTURA_TAPS van en sample, "
@@ -64,7 +65,20 @@ FUERA_DE_LA_TRAZA = {
         "tiene PLE",
     "vllm/v1/core/sched/scheduler.py":
         "el planificador no se traza; la rama [Q4-PREFIJO] (DECISIONES 53) solo con "
-        "VLLM_Q4_PREFIJO=1",
+        "VLLM_Q4_PREFIJO=1; planificador_q4.instalar (PN115 por grupo de KV y "
+        "PN172) no hace nada si la arquitectura no es Qwen4",
+    "vllm/config/vllm.py":
+        "P66: es_qwen4.p66_pedidos devuelve el mismo 4 si la arquitectura no es "
+        "Qwen4; la configuracion del 27B se compara aca",
+    "vllm/sampling_params.py":
+        "PN147: es_qwen4.validar_spec_decode hace la misma llamada si la "
+        "arquitectura no es Qwen4 (min_p se anula como antes); la API, no el modelo",
+    "vllm/v1/worker/gpu/model_states/mamba_hybrid.py":
+        "estado del runner, no se compila; PN122 (v2_fijar_slots) solo con "
+        "arquitectura Qwen4, resuelta al iniciar: el 27B, el camino de antes",
+    "vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py":
+        "muestreo de rechazo V2: kernels Triton fuera de la traza; sin NaN, misma "
+        "salida; guarda de lectura fuera de rango en el ultimo pedido",
     "vllm/v1/core/kv_cache_manager.py":
         "el gestor de KV no se traza; el tope [Q4-PREFIJO] (DECISIONES 53) solo con "
         "VLLM_Q4_PREFIJO=1",

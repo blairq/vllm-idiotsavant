@@ -895,6 +895,9 @@ class Qwen4ExpForConditionalGeneration(
                     quant_config=quant_config,
                     prefix=maybe_prefix(prefix, "visual"),
                 )
+            from vllm.idiotsavant import visual_exacta_q4
+
+            visual_exacta_q4.exactas(self.visual)
 
         self.use_deepstack = (
             not self.language_model_only

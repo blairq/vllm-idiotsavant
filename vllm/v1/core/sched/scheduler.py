@@ -313,6 +313,7 @@ class Scheduler(SchedulerInterface):
             metrics_collector=self.kv_metrics_collector,
             watermark=self.scheduler_config.watermark,
         )
+        __import__("vllm.idiotsavant.planificador_q4", fromlist=["x"]).instalar(self)  # [Q4] 27B: nada
         # Bind GPU block pool to the KV connector. This must happen after
         # kv_cache_manager is constructed so block_pool is available.
         if self.connector is not None:

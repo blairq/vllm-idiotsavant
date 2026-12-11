@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.idiotsavant import dcoco as _g178  # [PN178: corrector DCOCO del borrador]
 from vllm.idiotsavant import huellas_q4 as _hq4  # [diag huellas]
+from vllm.idiotsavant.es_qwen4 import es_qwen4 as _es_q4  # [Q4 borrador W8]
 
 
 @triton.jit
@@ -131,6 +132,13 @@ class DFlash2Speculator(DFlashSpeculator):
         self._cached_candidate_ids = torch.zeros(
             self._selector_scores.shape, dtype=torch.int64, device=device
         )
+
+    def load_model(self, target_model: torch.nn.Module) -> None:
+        super().load_model(target_model)
+        if _es_q4(self.vllm_config.model_config):  # [Q4 borrador W8] 27B: nada
+            from vllm.idiotsavant import borrador_w8_q4
+
+            borrador_w8_q4.preparar(self)
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # fp32 so the walk and the rejection that checks it read the same
