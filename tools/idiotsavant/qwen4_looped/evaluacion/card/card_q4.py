@@ -71,8 +71,13 @@ def analizar(dir_bench: pathlib.Path, max_tokens: int, adjuntos: pathlib.Path,
     malos = [f"{k} {cfg.get(k)!r} (se pidio {v!r})" for k, v in
              (("effort", "xhigh"), ("mode", "thinking"), ("max_tokens", max_tokens))
              if cfg.get(k) != v]
-    resp = {r["id"]: r for r in leer_jsonl(dir_bench / f"{bench}.responses.jsonl")}
-    nota = {r["id"]: r for r in leer_jsonl(dir_bench / f"{bench}.graded.jsonl")}
+    # run_suite nombra los archivos por la tarea (gpqa_diamond, livecodebench_v6)
+    resp_f = sorted(dir_bench.glob("*.responses.jsonl"))
+    if len(resp_f) != 1:
+        raise SystemExit(f"{dir_bench}: se espera un *.responses.jsonl, hay {resp_f}")
+    tarea = resp_f[0].name.removesuffix(".responses.jsonl")
+    resp = {r["id"]: r for r in leer_jsonl(resp_f[0])}
+    nota = {r["id"]: r for r in leer_jsonl(dir_bench / f"{tarea}.graded.jsonl")}
     errores = [i for i, r in resp.items() if r.get("finish_reason") == "error"
                or r.get("error")]
     cortadas = [i for i, r in resp.items() if r.get("finish_reason") == "length"]
