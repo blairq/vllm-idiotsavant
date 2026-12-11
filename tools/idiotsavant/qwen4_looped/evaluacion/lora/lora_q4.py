@@ -183,7 +183,7 @@ def armar(a, datos: pathlib.Path, hf: pathlib.Path = HF) -> pathlib.Path:
     restos = sorted(p.name for p in fuente.glob("resto-*"))
     if not restos or restos != sorted(p.name for p in ref.glob("resto-*")):
         raise SystemExit(f"los resto-* de {fuente} no son los de {ref}")
-    distintos = [n for n in restos + PLE_ARCHIVOS[:2]
+    distintos = [n for n in restos + list(PLE_ARCHIVOS[:2])
                  if sha(fuente / n) != sha(ref / n)]
     if distintos:
         raise SystemExit(f"{distintos} de {fuente} difieren de {ref}: la tabla de "
@@ -232,7 +232,7 @@ def verificar(carpeta: pathlib.Path, datos: pathlib.Path) -> list[str]:
     from safetensors import safe_open
 
     import convertir_ple_q4
-    import lm_head_int8_q4
+    from vllm.idiotsavant import lm_head_int8_q4
 
     malos: list[str] = []
     cfg = json.loads((carpeta / "config.json").read_text())
