@@ -344,7 +344,10 @@ def armar_repo(destino: pathlib.Path, tarea: Tarea | None = None
     for nombre, texto in base(tarea).items():
         p = destino / nombre
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(texto)
+        if isinstance(texto, bytes):  # p. ej. la imagen de la caja de evaluacion
+            p.write_bytes(texto)
+        else:
+            p.write_text(texto)
     git = ["git", "-C", str(destino), "-c", "user.name=toy",
            "-c", "user.email=toy@example.invalid", "-c", "commit.gpgsign=false"]
     subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
@@ -415,6 +418,8 @@ class Tarea:
                         tuple[bool, str]]
     repo: str = "toyshop"
     siembra: tuple[tuple[str, str], ...] = ()
+    # Agente de opencode de la tarea; None: el de --agente (evaluacion/opencode).
+    agente: str | None = None
 
 
 def _todas(*cosas: tuple[bool, str]) -> tuple[bool, str]:

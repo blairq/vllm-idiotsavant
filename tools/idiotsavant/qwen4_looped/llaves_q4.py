@@ -354,6 +354,10 @@ def agregar(ap: argparse.ArgumentParser, con_borrador: bool = False) -> None:
     ap.add_argument("--candidata", action="store_true",
                     help="lo decidido (CANDIDATA, DECISIONES.md): sus llaves y su "
                     "checkpoint, y la fila receta con el servidor arriba")
+    ap.add_argument("--llaves-candidata", action="store_true",
+                    help="las llaves de la candidata sobre OTRO checkpoint "
+                    "(--modelo, obligatorio): sin la fila receta, que compara "
+                    "contra el checkpoint decidido (evaluacion de un LoRA)")
     ap.add_argument("--exigir-limpio", action="store_true",
                     help="con cambios sin commitear en el fork: MAL y no se corre")
     ap.add_argument("--tap-hc", choices=TAPS_HC,
@@ -380,7 +384,22 @@ def aplicar_candidata(a: argparse.Namespace,
                       datos: pathlib.Path | None = None) -> None:
     """Con ``--candidata``: prende las llaves de CANDIDATA y, sin ``--modelo``, pone su
     checkpoint (``datos/<modelo>``). Con otro ``--modelo``, corta. Se llama justo
-    despues de ``parse_args``; sin ``--candidata`` no cambia nada."""
+    despues de ``parse_args``; sin ``--candidata`` no cambia nada.
+
+    ``--llaves-candidata``: solo las llaves, sobre el ``--modelo`` pedido (que es
+    obligatorio); no va con ``--candidata``."""
+    if getattr(a, "llaves_candidata", False):
+        if getattr(a, "candidata", False):
+            raise SystemExit("--llaves-candidata no va con --candidata")
+        if not getattr(a, "modelo", None):
+            raise SystemExit("--llaves-candidata pide --modelo (el checkpoint a "
+                             "evaluar)")
+        if getattr(a, "moe_generico", False):
+            raise SystemExit("--llaves-candidata no va con --moe-generico")
+        for sufijo in candidata_para(getattr(a, "modo", None)):
+            ll = next(x for x in LLAVES if x.sufijo == sufijo)
+            setattr(a, destino(ll), True)
+        return
     if not getattr(a, "candidata", False):
         return
     if getattr(a, "moe_generico", False):

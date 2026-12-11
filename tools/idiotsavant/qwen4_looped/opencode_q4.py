@@ -246,9 +246,14 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
             contexto: int = CONTEXTO, historial: bool = True,
             campo: str = CAMPO_PENSAMIENTO, paquete: str = PAQUETE,
             temperatura: float | None = None, presupuesto: bool = True,
-            presencia: float | None = None) -> tuple[dict, dict]:
-    """(config derivada, informe). El informe tiene ``mapeo`` (una entrada por
-    proveedor), ``quitados``, ``agentes`` y ``historial``.
+            presencia: float | None = None,
+            repeticion: float | None = None,
+            frecuencia: float | None = None) -> tuple[dict, dict]:
+    """(config derivada, informe). ``repeticion`` y ``frecuencia`` pisan
+    ``repetition_penalty`` y ``frequency_penalty`` en los perfiles con pensamiento,
+    como ``presencia`` (``None``: los del dueno; el barrido de evaluacion/opencode
+    los cambia solo en la derivada, nunca en la config del dueno). El informe tiene
+    ``mapeo`` (una entrada por proveedor), ``quitados``, ``agentes`` y ``historial``.
 
     ``historial``: a los modelos con pensamiento se les pone
     ``interleaved: {"field": campo}`` (opencode reenvia el pensamiento de los turnos
@@ -322,12 +327,22 @@ def derivar(dueno: dict, puerto: int, servido: str, muestreo: str,
         pres_pisada = presencia is not None and pensar
         if pres_pisada:
             extra["presence_penalty"] = presencia
+        penal_dueno = {k: extra.get(k) for k in ("repetition_penalty",
+                                                  "frequency_penalty")}
+        penal_pisadas = {}
+        for k, v in (("repetition_penalty", repeticion),
+                     ("frequency_penalty", frecuencia)):
+            if v is not None and pensar:
+                extra[k] = v
+                penal_pisadas[k] = v
         enviado = {k: extra[k] for k in MUESTREO if k in extra}
         informe["mapeo"].append({
             "proveedor": nombre, "dueno": [pensar0, esfuerzo0],
             "enviado": [pensar, nivel], "motivo": motivo, "muestreo": enviado,
             "temperatura_dueno": temp_dueno, "temperatura_pisada": pisada,
             "presencia_dueno": pres_dueno, "presencia_pisada": pres_pisada,
+            "penalizaciones_dueno": penal_dueno,
+            "penalizaciones_pisadas": penal_pisadas,
             "presupuesto": extra.get(PRESUPUESTO), "presupuesto_dueno": tope_dueno})
         maximo = int(extra.get("max_tokens") or 32768)
         proveedores[nombre] = {
@@ -426,6 +441,10 @@ def filas_muestreo(informe: dict) -> list[str]:
         if m.get("presencia_pisada"):
             pres = (f"; presence_penalty {mu.pop('presence_penalty', None)} "
                     f"(dueño {m.get('presencia_dueno')})")
+        for k, v in (m.get("penalizaciones_pisadas") or {}).items():
+            mu.pop(k, None)
+            pres += (f"; {k} {v} (dueño "
+                     f"{(m.get('penalizaciones_dueno') or {}).get(k)})")
         filas.append(f"muestreo     {m['proveedor']} "
                      f"{'pensando' if m['enviado'][0] else 'sin pensar'}: "
                      f"temperature {t}{nota}{pres}; resto igual al dueño: {mu}")
@@ -473,7 +492,9 @@ def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
                     temperatura: float | None = None, presupuesto: bool = True,
                     variante: str = "dueño",
                     cambios: tuple | None = None,
-                    presencia: float | None = None) -> tuple[str, dict]:
+                    presencia: float | None = None,
+                    repeticion: float | None = None,
+                    frecuencia: float | None = None) -> tuple[str, dict]:
     """Escribe la derivada en ``destino`` (modo 600). Con ``variante`` ``q4``, la
     reescribe con opencode_variante.py (``cambios``: los reemplazos, por defecto
     ``CAMBIOS``) y deja ``variante.diff`` al lado; si un texto a reemplazar no esta,
@@ -482,7 +503,8 @@ def escribir_config(origen: pathlib.Path, destino: pathlib.Path, puerto: int,
     config, informe = derivar(dueno, puerto, servido, muestreo, xdg_datos,
                               historial=historial, campo=campo, paquete=paquete,
                               temperatura=temperatura, presupuesto=presupuesto,
-                              presencia=presencia)
+                              presencia=presencia, repeticion=repeticion,
+                              frecuencia=frecuencia)
     diff = None
     informe["variante"] = {"nombre": variante}
     if variante == "q4":
@@ -688,10 +710,18 @@ def correr_sesion(t: T.Tarea, carpeta: pathlib.Path, config_texto: str,
     preparar_sesion(sesion, config_texto, t)
     argv = comando_opencode(agente, modelo, t.prompt, f"q4-{t.id}")
     codigo, seg = correr_en_caja(sesion, destino, puerto, argv, datos, tope)
-    juicio = J.juzgar(leer_jsonl(sesion / "events.jsonl"),
-                      leer_jsonl(sesion / "pedidos.jsonl"), id_control(datos))
+    eventos = leer_jsonl(sesion / "events.jsonl")
+    pedidos = leer_jsonl(sesion / "pedidos.jsonl")
+    juicio = J.juzgar(eventos, pedidos, id_control(datos))
+    if getattr(t, "agente", None) is not None:
+        # Tareas de evaluacion/opencode: suma al juicio las llamadas con argumentos
+        # vacios repetidas (loop) y el texto degenerado en lo que escribio (aviso).
+        from evaluacion.opencode import bucles
+        bucles.sumar_al_juicio(juicio, eventos, pedidos, sesion / "repo",
+                               T.base(t))
     ok_tarea, detalle = T.verificar(t, sesion / "repo", juicio, datos)
-    v = {"id": t.id, "idioma": t.idioma, "tipo": t.tipo, "codigo": codigo,
+    v = {"id": t.id, "agente": agente, "idioma": t.idioma, "tipo": t.tipo,
+         "codigo": codigo,
          "cortada_tope_tiempo": codigo is None, "segundos": round(seg, 1),
          "tarea_ok": ok_tarea, "verificacion": detalle, **juicio}
     (sesion / "veredicto.json").write_text(json.dumps(v, indent=2,
@@ -949,7 +979,13 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
     import llaves_q4
 
     carpeta = datos / "t" / "opencode" / nombre
-    tareas = T.elegir(a.tareas)
+    if a.conjunto == "evaluacion":
+        from evaluacion.opencode import tareas_eval
+        tareas = tareas_eval.elegir(a.tareas)
+    else:
+        tareas = T.elegir(a.tareas)
+    pasos = barrido_pasos(a.barrido) if a.barrido else [(a.repeticion,
+                                                          a.frecuencia)]
     version = version_opencode()
     panel.anotar(f"opencode     {'ok ' if version else 'MAL'} {OPENCODE} "
                  f"{version or 'no esta'}")
@@ -968,24 +1004,46 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
         if not all(hay.values()):
             raise SystemExit("faltan los analizadores en este arbol")
 
-    try:
-        texto, informe = escribir_config(a.origen, carpeta / "opencode.jsonc",
-                                         PUERTO, a.servido, a.muestreo,
-                                         **opciones_historial(a))
-    except VarianteMal as e:
-        panel.anotar(str(e))
-        raise
-    config = json.loads(sin_comentarios(texto))
-    modelo = modelo_del_agente(config, a.agente)
-    panel.anotar(f"config       ok  {carpeta / 'opencode.jsonc'} desde {a.origen}: "
-                 f"{len(config['provider'])} proveedores, {len(config['agent'])} "
-                 f"agentes, muestreo {a.muestreo}; agente {a.agente} -> {modelo}; "
-                 f"quitados {len(informe['quitados'])}: "
-                 f"{'; '.join(informe['quitados'])[:300]}")
-    for f in filas_config(informe, carpeta):
-        panel.anotar(f)
-    (carpeta / "informe_config.json").write_text(json.dumps(informe, indent=2,
-                                                            ensure_ascii=False))
+    def preparar_config(dir_paso: pathlib.Path, rep, frec):
+        """La derivada de un paso (sin barrido, el unico): (texto, informe, config,
+        {tarea: (agente, modelo)}); corta si un agente de una tarea no esta."""
+        try:
+            texto, informe = escribir_config(
+                a.origen, dir_paso / "opencode.jsonc", PUERTO, a.servido,
+                a.muestreo, **{**opciones_historial(a), "repeticion": rep,
+                               "frecuencia": frec})
+        except VarianteMal as e:
+            panel.anotar(str(e))
+            raise
+        config = json.loads(sin_comentarios(texto))
+        agentes = {}
+        for t in tareas:
+            ag = getattr(t, "agente", None) or a.agente
+            if ag not in (config.get("agent") or {}) and ag != a.agente:
+                panel.anotar(f"agente       MAL la tarea {t.id} pide el agente {ag} "
+                             f"y la config derivada no lo tiene "
+                             f"({sorted(config.get('agent') or {})})")
+                raise SystemExit(f"falta el agente {ag} en la config del dueno")
+            agentes[t.id] = (ag, modelo_del_agente(config, ag))
+        usados = sorted({x for x, _ in agentes.values()})
+        panel.anotar(f"config       ok  {dir_paso / 'opencode.jsonc'} desde "
+                     f"{a.origen}: {len(config['provider'])} proveedores, "
+                     f"{len(config['agent'])} agentes, muestreo {a.muestreo}; "
+                     f"agentes de las tareas {usados} -> "
+                     f"{sorted({m for _, m in agentes.values()})}; quitados "
+                     f"{len(informe['quitados'])}: "
+                     f"{'; '.join(informe['quitados'])[:300]}")
+        for f in filas_config(informe, dir_paso):
+            panel.anotar(f)
+        (dir_paso / "informe_config.json").write_text(
+            json.dumps(informe, indent=2, ensure_ascii=False))
+        return texto, informe, config, agentes
+
+    def dir_de(paso) -> pathlib.Path:
+        return carpeta / f"paso_r{paso[0]}_f{paso[1]}" if a.barrido else carpeta
+
+    texto, informe, config, agentes = preparar_config(dir_de(pasos[0]), *pasos[0])
+    modelo = agentes[tareas[0].id][1]
 
     import pruebas_q4
     from pruebas_q4 import Servidor, levantar, ultimo_error
@@ -1004,8 +1062,17 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
                                  "bajarlo")
             llaves_q4.revisar_ram(panel)
             proc = levantar(a.modo, registro, s, a.carga,
-                            extra_servidor(a.parser, a.reasoning_parser))
-            llaves_q4.revisar(a, vars(pruebas_q4), registro, panel, datos)
+                            tuple(getattr(a, "extra_engine", ()))
+                            + extra_servidor(a.parser, a.reasoning_parser))
+            llaves_q4.revisar(getattr(a, "llaves_engine", a), vars(pruebas_q4),
+                              registro, panel, datos)
+            if getattr(a, "engine", None) is not None:
+                from evaluacion import servicio
+
+                servicio.revisar_servicio(
+                    a.url, registro, a.engine.resolve(),
+                    servicio.ENGINE["max_len"], servicio.ENGINE["seqs"],
+                    servicio.ENGINE["k"], panel)
         ids = modelos_servidos(a.url)
         panel.anotar(f"servido      {'ok ' if a.servido in ids else 'MAL'} {ids} "
                      f"(se pide {a.servido})")
@@ -1016,29 +1083,59 @@ def correr(a, datos: pathlib.Path, panel, nombre: str) -> None:
         panel.anotar(f"caja red     {'ok ' if ok else 'MAL'} {detalle}")
         if not ok:
             raise SystemExit("la caja de las sesiones no aisla o no llega")
-        t0, vs = time.time(), []
-        for i, t in enumerate(tareas, 1):
-            panel.etapa(f"sesion {i}/{len(tareas)} {t.id}", a.tope_sesion)
-            v = correr_sesion(t, carpeta, texto, a.url, a.agente, modelo,
-                              a.tope_sesion, datos)
-            vs.append(v)
-            panel.anotar(fila_sesion(v))
-        filas, bien = filas_total(vs, time.time() - t0, a.campo_pensamiento)
-        filas_a, bien_a = filas_agentes(vs, config)
-        for f in filas + filas_a:
-            panel.anotar(f)
-        bien = bien and bien_a
-        (carpeta / "resumen.json").write_text(json.dumps(
-            {"fecha": time.strftime("%F %T"), "nombre": nombre, "agente": a.agente,
-             "modelo": modelo, "parser": a.parser,
-             "reasoning_parser": a.reasoning_parser, "muestreo": a.muestreo,
-             "historial": informe["historial"], "temperatura": a.temperatura,
-             "variante": a.variante, "presupuesto": a.presupuesto,
-             "presencia": sufijo_presencia(a)[3:] or None,
-             "origen": str(a.origen),
-             "sesiones": vs}, indent=2, ensure_ascii=False))
-        panel.anotar(f"resultados   {carpeta / 'sesiones'}; resumen "
-                     f"{carpeta / 'resumen.json'}")
+        bien_paso = None
+        for k, paso in enumerate(pasos):
+            dir_paso = dir_de(paso)
+            if k:
+                texto, informe, config, agentes = preparar_config(dir_paso, *paso)
+            if a.barrido:
+                panel.anotar(f"barrido      paso {k + 1}/{len(pasos)}: "
+                             f"repetition_penalty {paso[0]}, frequency_penalty "
+                             f"{paso[1]} (solo en la derivada {dir_paso})")
+            t0, vs = time.time(), []
+            for i, t in enumerate(tareas, 1):
+                panel.etapa(f"sesion {i}/{len(tareas)} {t.id}", a.tope_sesion)
+                ag, mod = agentes[t.id]
+                v = correr_sesion(t, dir_paso, texto, a.url, ag, mod,
+                                  a.tope_sesion, datos)
+                vs.append(v)
+                panel.anotar(fila_sesion(v))
+            filas, bien = filas_total(vs, time.time() - t0, a.campo_pensamiento)
+            filas_a, bien_a = filas_agentes(vs, config)
+            if a.conjunto == "evaluacion":
+                from evaluacion.opencode import bucles
+                filas_a += bucles.filas_evaluacion(vs)
+            for f in filas + filas_a:
+                panel.anotar(f)
+            bien = bien and bien_a
+            (dir_paso / "resumen.json").write_text(json.dumps(
+                {"fecha": time.strftime("%F %T"), "nombre": nombre,
+                 "agente": a.agente, "modelo": modelo, "parser": a.parser,
+                 "reasoning_parser": a.reasoning_parser, "muestreo": a.muestreo,
+                 "historial": informe["historial"], "temperatura": a.temperatura,
+                 "variante": a.variante, "presupuesto": a.presupuesto,
+                 "presencia": sufijo_presencia(a)[3:] or None,
+                 "repeticion": paso[0], "frecuencia": paso[1],
+                 "conjunto": a.conjunto, "modelo_servido": a.modelo,
+                 "origen": str(a.origen),
+                 "sesiones": vs}, indent=2, ensure_ascii=False))
+            panel.anotar(f"resultados   {dir_paso / 'sesiones'}; resumen "
+                         f"{dir_paso / 'resumen.json'}")
+            if a.barrido:
+                panel.anotar(f"barrido      {'ok ' if bien else 'MAL'} paso "
+                             f"r{paso[0]} f{paso[1]}: "
+                             f"{sum(sesion_bien(v) for v in vs)}/{len(vs)} bien")
+                if bien:
+                    bien_paso = paso
+                    break
+        if a.barrido:
+            panel.anotar(
+                f"barrido      {'ok ' if bien_paso else 'MAL'} "
+                + (f"primer paso con todo bien: repetition_penalty {bien_paso[0]}, "
+                   f"frequency_penalty {bien_paso[1]} (aplicarlo en la config del "
+                   "dueño es decisión del dueño: este script no la toca)"
+                   if bien_paso else f"ningún paso de {len(pasos)} dejó todo bien"))
+            bien = bien_paso is not None
         if not bien:
             raise SystemExit("alguna sesion MAL o alguna llamada rota")
     except BaseException as e:
@@ -1056,7 +1153,29 @@ def opciones_historial(a) -> dict:
     return {"historial": a.pensamiento_historial == "si",
             "campo": a.campo_pensamiento, "paquete": a.paquete,
             "temperatura": a.temperatura, "presupuesto": a.presupuesto == "si",
-            "variante": a.variante, "presencia": a.presencia}
+            "variante": a.variante, "presencia": a.presencia,
+            "repeticion": getattr(a, "repeticion", None),
+            "frecuencia": getattr(a, "frecuencia", None)}
+
+
+def barrido_pasos(texto: str) -> list[tuple[float, float]]:
+    """``--barrido "1.05:0.14,1.05:0.13,..."`` -> [(repetition_penalty,
+    frequency_penalty)] en orden; corta con un paso mal escrito, fuera de rango
+    (repeticion en [1, 2], frecuencia en [-2, 2]) o repetido."""
+    pasos: list[tuple[float, float]] = []
+    for crudo in texto.split(","):
+        try:
+            r, f = (float(x) for x in crudo.strip().split(":"))
+        except ValueError:
+            raise SystemExit(f"--barrido: paso {crudo!r}, se espera REP:FREC") from None
+        if not (1.0 <= r <= 2.0 and -2.0 <= f <= 2.0):
+            raise SystemExit(f"--barrido: paso {crudo!r} fuera de rango")
+        if (r, f) in pasos:
+            raise SystemExit(f"--barrido: paso {crudo!r} repetido")
+        pasos.append((r, f))
+    if not pasos:
+        raise SystemExit("--barrido sin pasos")
+    return pasos
 
 
 def sufijo_presencia(a) -> str:
@@ -1132,7 +1251,24 @@ def main() -> None:
     m.add_argument("--tope-sesion", type=float, default=TOPE_SESION)
     m.add_argument("--carga", type=float, default=420, help="tope para levantar (s)")
     m.add_argument("--fondo", action="store_true")
+    m.add_argument("--conjunto", choices=("q4", "evaluacion"), default="q4",
+                   help="evaluacion: las tareas de evaluacion/opencode (RPG de "
+                   "consola y bateria anti-bucle, cada una con su agente)")
+    m.add_argument("--engine", type=pathlib.Path, metavar="CARPETA",
+                   help="sirve CARPETA (la servible, como la del repo HF) con la "
+                   "configuracion del engine (evaluacion/servicio.py): solo modo "
+                   "dflash, sin llaves ni --modelo")
+    m.add_argument("--barrido", metavar="REP:FREC,...",
+                   help="corre las tareas con cada par de repetition_penalty y "
+                   "frequency_penalty (solo en la derivada) y para en el primero "
+                   "con todo bien")
     for p in (c, m):
+        p.add_argument("--repeticion", type=float,
+                       help="repetition_penalty de los perfiles con pensamiento "
+                       "(solo en la derivada; por defecto el del dueño)")
+        p.add_argument("--frecuencia", type=float,
+                       help="frequency_penalty de los perfiles con pensamiento "
+                       "(solo en la derivada; por defecto el del dueño)")
         p.add_argument("--servido", default=SERVIDO, help="--served-model-name")
         p.add_argument("--muestreo", choices=MUESTREOS, default="dueño")
         p.add_argument("--pensamiento-historial", choices=("si", "no"),
@@ -1186,14 +1322,33 @@ def main() -> None:
     if os.environ.get("Q4_LANZAR_FONDO") == "1":
         raise SystemExit("correr va con su propio --fondo, no por lanzar_q4.py "
                          "herramienta")
-    llaves_q4.aplicar_candidata(a, datos)
+    if a.engine is not None:
+        if (a.modo != "dflash" or getattr(a, "modelo", None) or a.ya_arriba
+                or llaves_q4.prendidas(a) or getattr(a, "candidata", False)
+                or getattr(a, "llaves_candidata", False)):
+            raise SystemExit("--engine va solo con el modo dflash, sin llaves, sin "
+                             "--modelo y sin --ya-arriba: arma las del engine")
+        if not a.engine.is_dir():
+            raise SystemExit(f"--engine {a.engine}: no es una carpeta")
+    else:
+        llaves_q4.aplicar_candidata(a, datos)
     nombre = a.nombre or (llaves_q4.configuracion(a) + f"+{a.parser}"
+                          + ("" if a.engine is None
+                             else f"+engine_{a.engine.resolve().name}")
                           + ("" if a.muestreo == "dueño" else f"+{a.muestreo}")
                           + ("" if a.temperatura is None
                              else f"+t{a.temperatura}")
                           + sufijo_presencia(a)
                           + ("" if a.variante == "dueño" else f"+v{a.variante}")
-                          + ("" if a.presupuesto == "si" else "+sinpres"))
+                          + ("" if a.presupuesto == "si" else "+sinpres")
+                          + ("" if a.conjunto == "q4" else f"+{a.conjunto}")
+                          + ("" if a.repeticion is None else f"+rep{a.repeticion}")
+                          + ("" if a.frecuencia is None else f"+frec{a.frecuencia}")
+                          + ("+barrido" if a.barrido else ""))
+    if a.barrido and (a.repeticion is not None or a.frecuencia is not None):
+        raise SystemExit("--barrido no va con --repeticion/--frecuencia")
+    if a.barrido:
+        barrido_pasos(a.barrido)
     registro = datos / "t" / "opencode" / nombre / f"avance_{nombre}.log"
     registro.parent.mkdir(parents=True, exist_ok=True)
     if a.fondo:
@@ -1209,7 +1364,18 @@ def main() -> None:
             llaves_q4.revisar_codigo(panel, a.exigir_limpio)
         if not a.ya_arriba:
             candado_gpu.revisar_placas(panel, espera=min(espera, 120))
-        llaves_q4.prender(a, ya_arriba=a.ya_arriba, datos=datos)
+        if a.engine is not None:
+            from evaluacion import servicio
+
+            a.llaves_engine, a.extra_engine = servicio.preparar(
+                a.engine.resolve(), datos, servicio.ENGINE["max_len"],
+                servicio.ENGINE["seqs"])
+            panel.anotar(f"engine       ok  {a.engine.resolve()} con la "
+                         f"configuracion del engine: "
+                         f"{llaves_q4.configuracion(a.llaves_engine)}; quitadas "
+                         f"{a.llaves_engine.quitadas}; {' '.join(a.extra_engine)}")
+        else:
+            llaves_q4.prender(a, ya_arriba=a.ya_arriba, datos=datos)
         correr(a, datos, panel, nombre)
     finally:
         panel.cerrar()

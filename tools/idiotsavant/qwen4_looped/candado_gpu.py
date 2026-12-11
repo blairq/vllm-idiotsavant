@@ -339,12 +339,13 @@ def minimo_modelo(argv: list[str] | None = None) -> tuple[int, str] | None:
     args = sys.argv[1:] if argv is None else argv
     nombres = {a.split("=", 1)[0] for a in args}
     de = ""
-    if "--candidata" in nombres:
+    if nombres & {"--candidata", "--llaves-candidata"}:
         import llaves_q4
 
         opcion = {ll.sufijo: ll.opcion for ll in llaves_q4.LLAVES}
         nombres |= {opcion[s] for s in llaves_q4.CANDIDATA["llaves"]}
-        de = " (de --candidata)"
+        de = (" (de --candidata)" if "--candidata" in nombres
+              else " (de --llaves-candidata)")
     ple = [o for o in OPCIONES_PLE if o in nombres]
     if not ple:
         return None

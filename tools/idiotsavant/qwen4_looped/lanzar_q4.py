@@ -97,6 +97,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
     "chat_q4": ("test_qwen4_upstream_parser.py", "test_plantilla_oficial_q4.py",
                 "test_chat_ids_q4.py", "test_pensar_q4.py", "test_huella_27b.py"),
     "opencode": ("test_opencode_q4.py",),
+    "evaluacion": ("test_evaluacion_q4.py", "test_opencode_q4.py"),
     "dflash2_entrenar": ("test_dflash2_entrenar_cpu.py",),
     "fabrica": ("modelo:rsi/pruebas/test_fabrica.py",),
     "rsi": ("modelo:rsi/pruebas/test_rsi.py",),
@@ -195,6 +196,12 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "repo_hf": Herramienta("repo_hf_q4.py", False,
                            "carpeta servible del repo HF con enlaces duros a la "
                            "candidata: armar o verificar"),
+    "lora": Herramienta("evaluacion/lora/lora_q4.py", False,
+                        "LoRA: mezclar sobre q4-base, armar la carpeta servible "
+                        "-ple4 y verificarla (evaluacion/README.md)"),
+    "card_analizar": Herramienta("evaluacion/card/card_q4.py", False,
+                                 "card: vuelve a sacar las filas de benchmarks ya "
+                                 "corridos (analizar DIR...)"),
     "fabrica_tareas": Herramienta("modelo:rsi/fabrica/tareas.py", False,
                                   "fabrica: tareas de juguete o de SWE-smith ya "
                                   "bajadas al formato propio"),
