@@ -17,6 +17,11 @@ import registro_servidor
 
 TP = 2
 LECTURAS = 81
+# Tope de filas por SK-81, leido del codigo servido (hc_int8_q4.FILAS_SK81) para que la
+# revision no quede atras si cambia (pasaba con 16 fijo; el 09-12 subio a 48 por tiles).
+FILAS_SK81 = re.search(
+    r"^FILAS_SK81 = (\d+)", (pathlib.Path(__file__).resolve().parents[3]
+                             / "vllm/idiotsavant/hc_int8_q4.py").read_text(), re.M).group(1)
 _CARGA = re.compile(
     r"\[HC int8\] rango (\d+): (\d+) lecturas con pesos w8fh \((\d+) de la cache .*?, "
     r"(\d+) convertidas\); ([\d.]+) MiB mas por placa .*?; 1 fila por (SK-55|SK-81|SK-53 \+ SK-54)"
@@ -53,12 +58,12 @@ def revisar_hc_int8(log: pathlib.Path, panel, modo: str) -> None:
 
 def revisar_texto_a8(texto: str) -> tuple[bool, str]:
     """Fila ``llave HC a8``: en los dos rangos, la lectura de 1 fila por SK-81 (entrada
-    int8, receta w8a8h16, sin barreras) y la linea de cuantas filas van por SK-81 (1 a 16;
-    mas, el prefill, por bf16)."""
+    int8, receta w8a8h16, sin barreras) y la linea de cuantas filas van por SK-81
+    (1 a FILAS_SK81; mas, el prefill, por bf16)."""
     rangos = {int(m.group(1)): m.group(6) for m in _CARGA.finditer(texto)}
     rep = "el repeat de los embeddings va dentro" in texto
     m = re.search(r"\[HC a8\] varias filas por SK-81 \(1 a (\d+);", texto)
-    ok = (sorted(rangos) == list(range(TP)) and m is not None and m.group(1) == "16"
+    ok = (sorted(rangos) == list(range(TP)) and m is not None and m.group(1) == FILAS_SK81
           and all(k == "SK-81" for k in rangos.values()))
     partes = [f"r{r} {k}" for r, k in sorted(rangos.items())]
     fila = (f"llave HC a8   {'ok ' if ok else 'MAL'} VLLM_Q4_HC_A8=1 (w8a8h16): "
