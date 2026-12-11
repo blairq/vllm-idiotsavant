@@ -40,7 +40,7 @@ from panel_q4 import Panel, al_fondo, correr_paso  # noqa: E402
 
 GENESIS = pathlib.Path("/home/usuario/Proyectos/genesis-vllm-patches")
 PYTHON_SISTEMA = "/usr/bin/python3"
-BENCHS = ("ifbench", "gpqa_diamond", "livecodebench_v6")
+BENCHS = ("ifbench", "gpqa", "livecodebench")  # nombres de run_suite.TEXT
 MARGEN_PROMPT = 16_384
 TOPE_BENCH = 6 * 3600
 COLUMNAS = ["fecha", "nombre", "modelo", "bench", "n", "puntaje",
@@ -66,6 +66,7 @@ def analizar(dir_bench: pathlib.Path, max_tokens: int, adjuntos: pathlib.Path,
              nombre: str) -> tuple[str, dict]:
     """(fila, resumen) de un benchmark ya corrido en ``dir_bench``."""
     cfg = json.loads((dir_bench / "config.json").read_text())
+    cfg = cfg.get("args", cfg)  # run_suite guarda los argumentos bajo "args"
     bench = cfg.get("bench", dir_bench.name)
     malos = [f"{k} {cfg.get(k)!r} (se pidio {v!r})" for k, v in
              (("effort", "xhigh"), ("mode", "thinking"), ("max_tokens", max_tokens))
