@@ -583,9 +583,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--n-eval", type=int, default=40)
     ap.add_argument("--por-repo", type=int, default=2,
                     help="trayectorias por repo en el banco de entrenamiento")
-    ap.add_argument("--max-tokens", type=int, default=4096,
+    ap.add_argument("--max-tokens", type=int, default=16384,
                     help="tope de la respuesta regenerada en la captura")
-    ap.add_argument("--tope-gb", type=float, default=45.0,
+    ap.add_argument("--tope-gb", type=float, default=110.0,
                     help="lo que puede escribir la captura")
     ap.add_argument("--min-libre", type=float, default=15.0,
                     help="GB que la captura deja libres")
