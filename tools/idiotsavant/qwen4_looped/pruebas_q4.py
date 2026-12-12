@@ -44,6 +44,11 @@ Un pedido por vez:
    oficial y herramientas ya adentro), en greedy y con 600 tokens; tok/paso,
    aceptacion por posicion y tg de cada uno y el promedio (``tpp_agente``,
    ``tg_agente``, ``acep_agente``). Sin el plan, la fila dice por que se salteo.
+8. Banco apartado (solo dflash, ``--banco-apartado BANCO --json-apartado SALIDA``):
+   el de las vueltas de ``dflash2_rdsm_q4.py`` (``dflash2_vueltas.py``); cada pedido
+   con 600 tokens en greedy y con el muestreo de opencode de su perfil (semilla fija
+   por pedido): filas ``apartado`` por pedido y ``apartado prom`` por muestreo y tipo;
+   las mediciones y los promedios van a ``SALIDA`` (no a ``pruebas.tsv``).
 
 Con ``--kl`` (solo ``base``, con o sin llaves) corre otra bateria en vez de 1 a 5: las
 primeras ``--kl-ventanas`` (4) ventanas de ``datos/calib.eval.npy`` (4.096 tokens) van
@@ -1224,6 +1229,65 @@ def _num(x) -> str:
     return "-" if x in (None, "") else f"{float(x):.2f}"
 
 
+# --banco-apartado (solo dflash): el banco apartado de las vueltas de
+# dflash2_rdsm_q4.py (dflash2_vueltas.py), cada pedido en greedy y con su perfil de
+# opencode (semilla fija por pedido); el resumen va a --json-apartado.
+SEGUNDOS_APARTADO = 1800.0
+
+
+def medir_banco_apartado(s: Servidor, a, borrador: pathlib.Path | None) -> None:
+    """Cada pedido del banco (``dflash2_vueltas.leer_banco``) con
+    ``dflash2_vueltas.TOKENS_MEDIR`` tokens, en greedy y con el muestreo de su perfil
+    (``PERFILES_OPENCODE``, semilla ``perfiles_q4.semilla_de(id,
+    SEMILLA_OPENCODE)``): fila por pedido y muestreo, una por tipo con el promedio, y
+    ``--json-apartado`` con cada medicion y el resumen (``dflash2_vueltas.resumir``)."""
+    import dflash2_vueltas as V
+    import perfiles_q4
+
+    p = s.panel
+    banco = V.leer_banco(pathlib.Path(a.banco_apartado))
+    p.etapa("banco apartado", SEGUNDOS_APARTADO)
+    limite = time.perf_counter() + SEGUNDOS_APARTADO
+    resultados = []
+    for it in banco:
+        for m in V.MUESTREOS:
+            muestreo = None
+            if m == "opencode":
+                muestreo = {**PERFILES_OPENCODE[it["perfil"]]["muestreo"],
+                            "seed": perfiles_q4.semilla_de(it["id"],
+                                                           SEMILLA_OPENCODE)}
+            r = medido(s, f"apartado {m} {it['id']}", list(it["prompt"]),
+                       V.TOKENS_MEDIR, limite, muestreo)
+            ok = (r["pp"] is not None and bool(r["acep"]) and r["generados"] > 1
+                  and r["tg"] is not None)
+            resultados.append({"id": it["id"], "tipo": it["tipo"], "muestreo": m,
+                               "perfil": it["perfil"] if muestreo else "greedy",
+                               "prompt": len(it["prompt"]),
+                               "generados": r["generados"], "tpp": r["tpp"],
+                               "tg": r["tg"], "acep": r["acep"], "ok": ok})
+            p.anotar(f"apartado     {'ok ' if ok else 'MAL'} {m:8s} {it['tipo']:6s} "
+                     f"{it['id']} prompt {len(it['prompt'])}  gen {r['generados']}"
+                     f"{' (cortado)' if r['cortado'] else ''}  tg "
+                     f"{r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}")
+    res = V.resumir(resultados)
+    for m in V.MUESTREOS:
+        p.anotar(f"apartado prom {m:8s} " + ", ".join(
+            f"{t} {res['promedios'][m].get(t, 0):.2f} (n {res['n'][m][t]})"
+            for t in V.TIPOS)
+            + f"; generico {V.generico(res['promedios'][m]) or 0:.2f}")
+    salida = pathlib.Path(a.json_apartado)
+    salida.parent.mkdir(parents=True, exist_ok=True)
+    tmp = salida.with_suffix(".tmp")
+    tmp.write_text(json.dumps({
+        "fecha": time.strftime("%F %T"), "borrador": str(borrador or ""),
+        "banco": str(a.banco_apartado), "k": os.environ.get("Q4_NUM_SPEC_TOKENS", ""),
+        "tokens": V.TOKENS_MEDIR, **res, "resultados": resultados}, indent=1))
+    os.replace(tmp, salida)
+    p.anotar(f"apartado     {'ok ' if not res['malos'] else 'MAL'} {len(resultados)} "
+             f"mediciones, {res['malos']} MAL; resumen en {salida}")
+    p.prueba = "terminada"
+
+
 # Largos de prompt que la bateria no usa antes (prosa 1502, codigo 1506, la relectura de
 # la consistencia 1802, los trozos del de 10k 2048 y 1697): el primero de cada largo
 # pagaba ~0,1 s mas aunque el contenido fuera nuevo y el largo parecido.
@@ -2227,6 +2291,12 @@ def parser() -> argparse.ArgumentParser:
                     help="plan de captura con los pedidos de agente apartados (fila "
                     "'velocidad agente', solo dflash; por defecto "
                     "datos/t/dflash2_captura/plan.jsonl)")
+    ap.add_argument("--banco-apartado",
+                    help="solo dflash: banco apartado de las vueltas de "
+                    "dflash2_rdsm_q4.py (dflash2_vueltas.py), cada pedido en greedy "
+                    "y con su perfil de opencode; va con --json-apartado")
+    ap.add_argument("--json-apartado",
+                    help="donde escribir las mediciones y el resumen del banco")
     llaves_q4.agregar(ap, con_borrador=True)
     return ap
 
@@ -2242,6 +2312,14 @@ def revisar_args(ap: argparse.ArgumentParser, a: argparse.Namespace,
         ap.error(f"--muestreo {a.muestreo} va con dflash y sin --kl")
     if a.semillas < 1 or (a.semillas > 1 and a.muestreo != "opencode"):
         ap.error("--semillas N va con --muestreo opencode y N >= 1")
+    if bool(getattr(a, "banco_apartado", None)) != bool(
+            getattr(a, "json_apartado", None)):
+        ap.error("--banco-apartado y --json-apartado van juntos")
+    if getattr(a, "banco_apartado", None):
+        if a.modo != "dflash" or a.kl:
+            ap.error("--banco-apartado va con dflash y sin --kl")
+        if not pathlib.Path(a.banco_apartado).is_file():
+            ap.error(f"--banco-apartado {a.banco_apartado}: no existe")
     llaves_q4.aplicar_candidata(a, datos)
     if a.kl and a.modo != "base":
         ap.error("--kl solo con base: prompt_logprobs sin especulacion")
@@ -2371,6 +2449,8 @@ def main() -> None:
                 muestreo_ficha(s, tk, a, fila)
             if a.muestreo == "opencode":
                 muestreo_opencode(s, tk, a, fila, datos)
+            if a.banco_apartado:
+                medir_banco_apartado(s, a, borrador)
             if referencia is not None:
                 comparar_respuestas(referencia, fila, panel)
             if not a.ya_arriba:

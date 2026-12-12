@@ -221,6 +221,31 @@ def de_swe(banco_jsonl: pathlib.Path, prompt_de, apartado: bool,
     return items
 
 
+def de_genericos(banco_jsonl: pathlib.Path, prompt_de, vuelta: int,
+                 con_apartados: bool) -> list[Item]:
+    """Los pedidos genericos de ``dflash2_genericos.py armar`` (codigo suelto, prosa,
+    documento largo) de la ``vuelta`` pedida, y los apartados (``vuelta`` 0) si
+    ``con_apartados``; ``vuelta`` 0 da solo los apartados. El grupo es el tipo, la
+    tarea la fuente, ``muestreo`` declara el perfil y ``prompt_de(mensajes,
+    perfil)`` arma los ids."""
+    items = []
+    with open(banco_jsonl) as f:
+        for linea in f:
+            if not linea.strip():
+                continue
+            b = json.loads(linea)
+            if b["apartado"] != (b["vuelta"] == 0):
+                raise ValueError(f"{b['id']}: apartado {b['apartado']} en la vuelta "
+                                 f"{b['vuelta']}")
+            if not (b["vuelta"] == vuelta or (b["apartado"] and con_apartados)):
+                continue
+            items.append(Item(id=b["id"], grupo=b["tipo"], tarea=b["fuente"],
+                              prompt=prompt_de(b["messages"], b["perfil"]),
+                              apartado=b["apartado"],
+                              muestreo={"perfil": b["perfil"]}))
+    return items
+
+
 def de_textos(prompt_de, repeticiones: int = 1) -> list[Item]:
     """Los prompts de dflash2_textos, a generar."""
     import dflash2_textos as T

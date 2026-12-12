@@ -100,7 +100,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
     "evaluacion": ("test_evaluacion_q4.py", "test_opencode_q4.py"),
     "dflash2_entrenar": ("test_dflash2_entrenar_cpu.py",),
     "dflash2_rdsm": ("test_dflash2_rdsm_q4_cpu.py", "test_dflash2_entrenar_cpu.py",
-                     "test_candado_gpu.py", "test_lanzar_q4.py",
+                     "test_pruebas_q4.py", "test_candado_gpu.py", "test_lanzar_q4.py",
                      "test_decisiones_q4.py", "test_huella_27b.py"),
     "fabrica": ("modelo:rsi/pruebas/test_fabrica.py",),
     "rsi": ("modelo:rsi/pruebas/test_rsi.py",),
@@ -174,6 +174,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "captura_dflash2": Herramienta("captura_dflash2_q4.py", False,
                                    "plan de la captura de DFlash2 (planear; "
                                    "capturar va con su --fondo)"),
+    "dflash2_genericos": Herramienta("dflash2_genericos.py", False,
+                                     "datos genericos de DFlash2: bajar (o --seco) "
+                                     "y armar el banco por vueltas"),
     "entrenar_dflash2": Herramienta("entrenar_dflash2_q4.py", True,
                                     "reentrena o evalua el borrador DFlash2",
                                     modelo=True),

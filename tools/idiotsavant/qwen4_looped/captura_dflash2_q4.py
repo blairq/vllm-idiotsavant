@@ -8,7 +8,11 @@
 Fuente ``swe`` (``--swe-entreno`` / ``--swe-eval``): los bancos de pedidos de agente de
 SWE-rebench de ``armar_banco_codigo.py`` (la receta del borrador del 27B), con el
 perfil ``--perfil-swe`` declarado; ``--opencode-corridas`` filtra las corridas
-grabadas. ``capturar --llaves-candidata --modelo DIR`` captura contra otro checkpoint
+grabadas. Fuente ``genericos`` (``--genericos BANCO --genericos-vuelta N``): los
+pedidos de codigo suelto, prosa y documento largo de ``dflash2_genericos.py armar``
+de esa vuelta, cada uno con su perfil declarado (coder o primary) y
+``--esfuerzo-genericos``; ``--genericos-apartados`` suma los apartados, que nunca se
+entrenan. ``capturar --llaves-candidata --modelo DIR`` captura contra otro checkpoint
 (p. ej. el rdsm) con las llaves de la candidata (dflash2_rdsm_q4.py).
 
 ``planear`` (CPU, sin placa) junta las secuencias (dflash2_datos): las sesiones de
@@ -124,6 +128,35 @@ def de_swe(a, tk) -> list[D.Item]:
     return items
 
 
+def de_genericos(a, tk) -> list[D.Item]:
+    """El banco de ``dflash2_genericos.py armar`` (``--genericos``): los pedidos de
+    ``--genericos-vuelta`` (0: solo los apartados) y, con ``--genericos-apartados``,
+    tambien los apartados. Ids con ``--esfuerzo-genericos``."""
+    import pensar_q4
+
+    if not a.genericos or not pathlib.Path(a.genericos).is_file():
+        raise SystemExit(f"--fuentes genericos pide --genericos BANCO: {a.genericos}")
+
+    def f(mensajes, perfil):
+        return pensar_q4.prompt(tk, mensajes, None, a.esfuerzo_genericos)
+
+    de = D.de_genericos(pathlib.Path(a.genericos), f, a.genericos_vuelta,
+                        a.genericos_apartados)
+    from collections import Counter
+
+    por = Counter((x.grupo, x.apartado) for x in de)
+    fila(f"genericos    {'ok ' if de else 'MAL'} {len(de)} pedidos de la vuelta "
+         f"{a.genericos_vuelta}"
+         f"{' y los apartados' if a.genericos_apartados else ''}: "
+         + ", ".join(f"{g}{' apartados' if ap else ''} {n}"
+                     for (g, ap), n in sorted(por.items()))
+         + f"; esfuerzo {a.esfuerzo_genericos}")
+    if not de:
+        raise SystemExit(f"{a.genericos}: sin pedidos para la vuelta "
+                         f"{a.genericos_vuelta}")
+    return de
+
+
 def ordenar(items: list[D.Item], semilla: int = SEMILLA) -> list[D.Item]:
     """Todo mezclado con semilla fija (origenes y apartadas): un corte por tope de
     disco o de tiempo deja las proporciones."""
@@ -184,6 +217,8 @@ def planear(a, datos: pathlib.Path) -> None:
         items += oc
     if "swe" in fuentes:
         items += de_swe(a, tokenizer(datos))
+    if "genericos" in fuentes:
+        items += de_genericos(a, tokenizer(datos))
     if "pensar" in fuentes or "textos" in fuentes:
         f = prompt_de(tokenizer(datos))
         if "pensar" in fuentes:
@@ -555,7 +590,8 @@ def parser() -> argparse.ArgumentParser:
                     help="piloto: N secuencias repartidas entre agente, pensar y "
                     "textos, con una apartada de cada origen (0: todas)")
     ap.add_argument("--fuentes", default="opencode,pensar,textos",
-                    help="opencode, pensar, textos y swe (bancos de SWE-rebench)")
+                    help="opencode, pensar, textos, swe (bancos de SWE-rebench) y "
+                    "genericos (banco de dflash2_genericos.py)")
     ap.add_argument("--opencode-corridas", default="*",
                     help="patron glob de las corridas de datos/t/opencode")
     ap.add_argument("--swe-entreno", help="banco de armar_banco_codigo.py a entrenar")
@@ -567,6 +603,18 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--esfuerzo-swe", choices=("off", "low", "high", "xhigh"),
                     help="reasoning_effort de los pedidos de swe; por defecto el "
                     "del perfil")
+    ap.add_argument("--genericos",
+                    help="banco de dflash2_genericos.py armar (fuente genericos)")
+    ap.add_argument("--genericos-vuelta", type=int, default=1,
+                    help="vuelta de los pedidos genericos a planear (0: solo los "
+                    "apartados)")
+    ap.add_argument("--genericos-apartados", action="store_true",
+                    help="sumar los genericos apartados (se capturan para la "
+                    "evaluacion fuera de linea; nunca se entrenan)")
+    ap.add_argument("--esfuerzo-genericos", default="high",
+                    choices=("off", "low", "high", "xhigh"),
+                    help="reasoning_effort de los pedidos genericos (high, como "
+                    "--esfuerzo-swe de dflash2_rdsm_q4)")
     ap.add_argument("--rep-pensar", type=int, default=2,
                     help="respuestas por tarea de pensar_q4 (semillas distintas)")
     ap.add_argument("--rep-textos", type=int, default=3)
