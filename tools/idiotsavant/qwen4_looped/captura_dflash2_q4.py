@@ -5,6 +5,12 @@
         [--rep-textos 3] [--salida DIR]       (CPU: por lanzar_q4.py herramienta)
     captura_dflash2_q4.py capturar --candidata [--salida DIR] [--tope-gb 40] --fondo
 
+Fuente ``swe`` (``--swe-entreno`` / ``--swe-eval``): los bancos de pedidos de agente de
+SWE-rebench de ``armar_banco_codigo.py`` (la receta del borrador del 27B), con el
+perfil ``--perfil-swe`` declarado; ``--opencode-corridas`` filtra las corridas
+grabadas. ``capturar --llaves-candidata --modelo DIR`` captura contra otro checkpoint
+(p. ej. el rdsm) con las llaves de la candidata (dflash2_rdsm_q4.py).
+
 ``planear`` (CPU, sin placa) junta las secuencias (dflash2_datos): las sesiones de
 opencode grabadas (el prompt en ids; la respuesta grabada solo da el largo para el
 plan: se regenera), y los prompts de pensar_q4 y dflash2_textos (reasoning_effort
@@ -86,6 +92,37 @@ def prompt_de(tk):
     return f
 
 
+def de_swe(a, tk) -> list[D.Item]:
+    """Los bancos de SWE-rebench (``--swe-entreno`` y ``--swe-eval``, de
+    armar_banco_codigo.py): el de evaluacion queda apartado entero. Los ids con el
+    esfuerzo del perfil ``--perfil-swe`` (el de opencode: coder va con low), con los
+    argumentos de las tool calls como diccionario (calibracion_q4.normalizar)."""
+    import calibracion_q4
+    import pensar_q4
+    import perfiles_q4
+
+    esfuerzo = perfiles_q4.PERFILES_OPENCODE[a.perfil_swe]["esfuerzo"]
+
+    def f(mensajes, herramientas):
+        return pensar_q4.prompt(tk, calibracion_q4.normalizar(mensajes), herramientas,
+                                esfuerzo)
+
+    items: list[D.Item] = []
+    for ruta, aparte in ((a.swe_entreno, False), (a.swe_eval, True)):
+        if not ruta or not pathlib.Path(ruta).is_file():
+            raise SystemExit(f"--fuentes swe pide --swe-entreno y --swe-eval: {ruta}")
+        de = D.de_swe(pathlib.Path(ruta), f, aparte, a.perfil_swe)
+        repos = {x.tarea for x in de}
+        fila(f"swe          {'ok ' if de else 'MAL'} {len(de)} pedidos de "
+             f"{len(repos)} repos de {pathlib.Path(ruta).name}"
+             f"{' (apartados)' if aparte else ''}; perfil {a.perfil_swe}, esfuerzo "
+             f"{esfuerzo}")
+        if not de:
+            raise SystemExit(f"{ruta}: sin pedidos")
+        items += de
+    return items
+
+
 def ordenar(items: list[D.Item], semilla: int = SEMILLA) -> list[D.Item]:
     """Todo mezclado con semilla fija (origenes y apartadas): un corte por tope de
     disco o de tiempo deja las proporciones."""
@@ -136,11 +173,16 @@ def planear(a, datos: pathlib.Path) -> None:
     fuentes = a.fuentes.split(",")
     items: list[D.Item] = []
     if "opencode" in fuentes:
-        oc, cuenta = D.de_opencode(datos / "t" / "opencode")
-        fila(f"opencode     ok  {cuenta['archivos']} sesiones, {cuenta['filas']} "
+        oc, cuenta = D.de_opencode(datos / "t" / "opencode", a.opencode_corridas)
+        fila(f"opencode     {'ok ' if oc else 'MAL'} {cuenta['archivos']} sesiones "
+             f"(corridas {a.opencode_corridas}), {cuenta['filas']} "
              f"pedidos de chat, {len(oc)} con ids de prompt y respuesta; sin ids "
              f"{cuenta['sin_ids']}, repetidos {cuenta['repetidos']}")
+        if not oc:
+            raise SystemExit(f"ninguna sesion de opencode en {a.opencode_corridas}")
         items += oc
+    if "swe" in fuentes:
+        items += de_swe(a, tokenizer(datos))
     if "pensar" in fuentes or "textos" in fuentes:
         f = prompt_de(tokenizer(datos))
         if "pensar" in fuentes:
@@ -279,13 +321,18 @@ def juntar_crudo(crudo: pathlib.Path, seq: list[int], desde: int, ini: int):
 
 def perfil_de(item: D.Item, a) -> tuple[str, str]:
     """(profile, where it came from) of a request. Default (``--muestreo-captura
-    opencode``, DECISIONES 67): the opencode profile its recording carried
+    opencode``, DECISIONES 67): the profile the item declares (``{"perfil": ...}``,
+    the SWE-rebench banks of the 27B recipe), else the opencode profile its recording
+    carried
     (``perfiles_q4.perfil_grabado``); without one, the declared coder/primary split
     (``perfiles_q4.perfil_repartido``). ``ficha``: the sampling before 67."""
     import perfiles_q4
 
     if getattr(a, "muestreo_captura", "opencode") == "ficha":
         return "ficha", "--muestreo-captura ficha"
+    declarado = (item.muestreo or {}).get("perfil")
+    if declarado in perfiles_q4.PERFILES_CAPTURA:
+        return declarado, "declared"
     p = perfiles_q4.perfil_grabado(item.muestreo)
     if p is not None:
         return p, "recorded"
@@ -506,7 +553,16 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-secuencias", type=int, default=0,
                     help="piloto: N secuencias repartidas entre agente, pensar y "
                     "textos, con una apartada de cada origen (0: todas)")
-    ap.add_argument("--fuentes", default="opencode,pensar,textos")
+    ap.add_argument("--fuentes", default="opencode,pensar,textos",
+                    help="opencode, pensar, textos y swe (bancos de SWE-rebench)")
+    ap.add_argument("--opencode-corridas", default="*",
+                    help="patron glob de las corridas de datos/t/opencode")
+    ap.add_argument("--swe-entreno", help="banco de armar_banco_codigo.py a entrenar")
+    ap.add_argument("--swe-eval", help="banco de evaluacion (queda apartado)")
+    ap.add_argument("--perfil-swe", default="coder",
+                    choices=("coder", "primary"),
+                    help="perfil de opencode de los pedidos de swe (muestreo y "
+                    "esfuerzo; el 27B: coder)")
     ap.add_argument("--rep-pensar", type=int, default=2,
                     help="respuestas por tarea de pensar_q4 (semillas distintas)")
     ap.add_argument("--rep-textos", type=int, default=3)
@@ -551,8 +607,9 @@ def main(argv: list[str] | None = None) -> None:
                      "herramienta captura_dflash2 --fondo -- planear")
         planear(a, datos)
         return
-    if not a.candidata:
-        ap.error("capturar va con --candidata (el modelo servido, sin DFlash2)")
+    if not (a.candidata or a.llaves_candidata):
+        ap.error("capturar va con --candidata o --llaves-candidata --modelo DIR (el "
+                 "modelo servido, sin DFlash2)")
     if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
         ap.error("capturar usa la placa: con su propio --fondo, no por lanzar_q4 --cpu")
     llaves_q4.aplicar_candidata(a, datos)

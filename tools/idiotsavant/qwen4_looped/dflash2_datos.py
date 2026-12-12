@@ -137,15 +137,18 @@ def muestreo_grabado(fila: dict) -> dict | None:
     return m or None
 
 
-def de_opencode(raiz: pathlib.Path) -> tuple[list[Item], dict]:
+def de_opencode(raiz: pathlib.Path, corridas: str = "*"
+                ) -> tuple[list[Item], dict]:
     """Un Item por pedido de chat de cada sesion grabada (``*/sesiones/*/pedidos.jsonl``
-    bajo ``raiz``). Cada pedido se captura con su prompt entero: su respuesta es la
+    bajo ``raiz``; ``corridas``: patron glob de las carpetas de corrida, p. ej.
+    ``*q4-rdsm-*``). Cada pedido se captura con su prompt entero: su respuesta es la
     unica generada por el modelo en esa secuencia (el historial lo re-arma la
     plantilla). Devuelve tambien cuentas para las filas."""
     items: list[Item] = []
     cuenta = {"archivos": 0, "filas": 0, "sin_ids": 0, "repetidos": 0}
     vistos: set[str] = set()
-    for ruta in sorted(glob.glob(str(raiz / "*" / "sesiones" / "*" / "pedidos.jsonl"))):
+    patron = raiz / corridas / "sesiones" / "*" / "pedidos.jsonl"
+    for ruta in sorted(glob.glob(str(patron))):
         cuenta["archivos"] += 1
         p = pathlib.Path(ruta)
         tarea, corrida = p.parent.name, p.parent.parent.parent.name
@@ -193,6 +196,28 @@ def de_pensar(tareas_jsonl: pathlib.Path, prompt_de, repeticiones: int = 1
         for r in range(repeticiones):
             items.append(Item(id=f"pe-{t['id']}-{r}", grupo=f"pensar_{t['grupo']}",
                               tarea=t["id"], prompt=ids, apartado=aparte, semilla=r))
+    return items
+
+
+def de_swe(banco_jsonl: pathlib.Path, prompt_de, apartado: bool,
+           perfil: str = "coder") -> list[Item]:
+    """Los pedidos de agente de un banco de ``armar_banco_codigo.py`` (trayectorias
+    de SWE-rebench con herramientas, cortadas justo antes de un turno del asistente;
+    la receta del borrador del 27B), a generar: grupo ``agente``, la tarea es el repo,
+    ``apartado`` para todo el banco (el de evaluacion, de repos excluidos del de
+    entrenamiento). ``muestreo`` declara el perfil de opencode con que se capturan
+    (``{"perfil": ...}``; ``captura_dflash2_q4.perfil_de``) y ``prompt_de(mensajes,
+    herramientas)`` arma los ids con el esfuerzo de ese perfil."""
+    items = []
+    with open(banco_jsonl) as f:
+        for linea in f:
+            if not linea.strip():
+                continue
+            b = json.loads(linea)
+            ids = prompt_de(b["messages"], b.get("tools") or None)
+            items.append(Item(id=f"swe-{b['id']}", grupo="agente", tarea=b["repo"],
+                              prompt=ids, apartado=apartado,
+                              muestreo={"perfil": perfil}))
     return items
 
 
