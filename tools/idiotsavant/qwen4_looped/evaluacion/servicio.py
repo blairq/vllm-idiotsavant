@@ -1,7 +1,7 @@
 """El servidor de la evaluacion: la misma configuracion que el engine del
 orquestador, sobre la carpeta servible que se pida, y las preguntas cortas.
 
-El engine (``~/Proyectos/ai/conf/engines/qwen4-35b-idiotsavant/docker-compose.yml``)
+El engine (el ``docker-compose.yml`` del Qwen4 en la configuracion del orquestador)
 corre ``servir_candidata_q4.py dflash`` con: las llaves de la candidata menos
 ``Q4_SIN=ple_vram`` (la tabla de n-gramas en RAM fijada), el checkpoint y el
 tokenizer de la carpeta servible, la cabeza int8 de ``<carpeta>/cabeza``, el borrador
