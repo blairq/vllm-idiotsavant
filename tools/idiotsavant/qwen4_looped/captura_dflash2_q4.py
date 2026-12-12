@@ -101,7 +101,8 @@ def de_swe(a, tk) -> list[D.Item]:
     import pensar_q4
     import perfiles_q4
 
-    esfuerzo = perfiles_q4.PERFILES_OPENCODE[a.perfil_swe]["esfuerzo"]
+    esfuerzo = (getattr(a, "esfuerzo_swe", None)
+                or perfiles_q4.PERFILES_OPENCODE[a.perfil_swe]["esfuerzo"])
 
     def f(mensajes, herramientas):
         return pensar_q4.prompt(tk, calibracion_q4.normalizar(mensajes), herramientas,
@@ -563,6 +564,9 @@ def parser() -> argparse.ArgumentParser:
                     choices=("coder", "primary"),
                     help="perfil de opencode de los pedidos de swe (muestreo y "
                     "esfuerzo; el 27B: coder)")
+    ap.add_argument("--esfuerzo-swe", choices=("off", "low", "high", "xhigh"),
+                    help="reasoning_effort de los pedidos de swe; por defecto el "
+                    "del perfil")
     ap.add_argument("--rep-pensar", type=int, default=2,
                     help="respuestas por tarea de pensar_q4 (semillas distintas)")
     ap.add_argument("--rep-textos", type=int, default=3)

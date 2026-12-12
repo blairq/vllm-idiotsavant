@@ -30,7 +30,7 @@ Etapas, en orden; cada una deja su fila ``ok``/``MAL`` y una marca en
    rdsm; ``--retomar`` si quedo un punto de control.
 6. ``medir_exp2`` y ``medir_nuevo``: ``pruebas_q4.py dflash`` en ingles contra el rdsm
    con cada borrador, el mismo muestreo (greedy y ``--muestreo opencode``) y el mismo
-   K (el de servir_q4.sh), con los pedidos de agente apartados del plan.
+   K 5 (el del engine; Q4_NUM_SPEC_TOKENS), con los pedidos de agente apartados del plan.
 7. ``resumen``: tokens por paso de cada borrador, por tipo de texto, y la ruta del
    nuevo. No reemplaza ningun borrador (ni el del repo HF ni el del engine).
 
@@ -64,6 +64,8 @@ EXP2 = "t/q4-dflash2-v2-exp2"
 PARQUET = ("hf-cache/datasets--nebius--SWE-rebench-openhands-trajectories/snapshots/"
            "35455389ab51bf5e2306bfd436ef72d0f98bf882/trajectories.parquet")
 CORRIDAS_RDSM = "*q4-rdsm-*"
+ESFUERZO_SWE = "high"   # dueño 12-12: el «med» de su opencode cae en high
+K_BORRADOR = "5"        # dueño 12-12: el K que sirve el engine
 TAP = "attn_in_next"
 SEMILLA_EVAL, SEMILLA_ENTRENO = "1234", "4321"
 MIN_CHARS, MAX_CHARS = "12000", "140000"   # los de armar_banco_codigo.py
@@ -286,7 +288,7 @@ def planear(c: Corrida, tope: float) -> tuple[str, dict]:
     cmd = [c.py, str(AQUI / "captura_dflash2_q4.py"), "planear", "--salida",
            str(c.captura), "--fuentes", "swe,opencode,textos", "--swe-entreno",
            str(c.entreno), "--swe-eval", str(c.eval_), "--opencode-corridas",
-           CORRIDAS_RDSM, "--rep-textos", "1", "--max-tokens", str(c.a.max_tokens),
+           CORRIDAS_RDSM, "--esfuerzo-swe", ESFUERZO_SWE, "--rep-textos", "1", "--max-tokens", str(c.a.max_tokens),
            "--resp-estimada", RESP_ESTIMADA, "--min-libre", str(c.a.min_libre)]
     log = c.paso("planear", cmd, tope, env={"CUDA_VISIBLE_DEVICES": ""},
                  filas=FILAS_PLAN)
@@ -607,6 +609,7 @@ def main(argv: list[str] | None = None) -> None:
         shutil.rmtree(c.salida)
     c.salida.mkdir(parents=True, exist_ok=True)
     os.environ["VLLM_Q4_LM_HEAD_INT8_DIR"] = str(c.cabeza)
+    os.environ["Q4_NUM_SPEC_TOKENS"] = K_BORRADOR
     if not a.seco:
         os.environ[candado_gpu.COLA] = "1"
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("SIGTERM"))
