@@ -11,7 +11,7 @@ OPT='{"architectures": ["OPTForCausalLM"], "model_type": "opt", "activation_func
 SNAP=/tmp/hf/hub/models--facebook--opt-125m
 docker run --rm ${DOCKER_ARGS:-} --network none -e CUDA_VISIBLE_DEVICES= -e VLLM_TARGET_DEVICE=cpu \
   -e HF_HOME=/tmp/hf -e HF_HUB_OFFLINE=1 -e OPT="$OPT" -v "$R/vllm:/src/vllm:ro" -v "$R/tests:/ws/tests:ro" \
-  -w /ws --entrypoint bash ghcr.io/blairq/vllm-idiotsavant:v0.29.0-idiotsavant.1 \
+  -w /ws --entrypoint bash ghcr.io/blairq/vllm-idiotsavant:latest \
   -c 'cp -a /src/vllm/. /usr/local/lib/python3.12/dist-packages/vllm/ \
       && mkdir -p '$SNAP'/refs '$SNAP'/snapshots/0 && echo -n 0 > '$SNAP'/refs/main \
       && echo "$OPT" > '$SNAP'/snapshots/0/config.json \

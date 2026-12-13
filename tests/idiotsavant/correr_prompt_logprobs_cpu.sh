@@ -20,7 +20,7 @@ docker run --rm --name loopw-pl-test-$$ --network none \
   -v $R/vllm/v1/outputs.py:$SITE/v1/outputs.py:ro \
   -v $R/vllm/v1/core/sched/scheduler.py:$SITE/v1/core/sched/scheduler.py:ro \
   -v $R/tests:/ws/tests:ro -w /ws \
-  --entrypoint bash ghcr.io/blairq/vllm-idiotsavant:v0.29.0-idiotsavant.1 \
+  --entrypoint bash ghcr.io/blairq/vllm-idiotsavant:latest \
   -c "mkdir -p $SNAP/refs $SNAP/snapshots/0 && echo -n 0 > $SNAP/refs/main \
       && echo '$OPT' > $SNAP/snapshots/0/config.json \
       && python3 -m pytest -q -p no:cacheprovider --noconftest \

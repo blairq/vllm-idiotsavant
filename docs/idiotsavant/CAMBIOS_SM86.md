@@ -231,7 +231,7 @@ docker run --rm -it --gpus all --ipc=host \
   -v "$PWD":/ws -w /ws \
   -v "$PWD/vllm/idiotsavant":$SITE/vllm/idiotsavant \
   -v "$HOME/.cache/huggingface":/root/.cache/huggingface \
-  --entrypoint bash ghcr.io/blairq/vllm-idiotsavant:v0.29.0-idiotsavant.1
+  --entrypoint bash ghcr.io/blairq/vllm-idiotsavant:latest
 ```
 
 Adentro del contenedor, en los dos casos:
@@ -390,7 +390,7 @@ python3 ../../tools/idiotsavant/bateria.py --url http://localhost:8320 --salida 
 ```
 
 Compará `rama.json` contra una corrida con la imagen publicada
-(`ghcr.io/blairq/vllm-idiotsavant:v0.29.0-idiotsavant.1`).
+(`ghcr.io/blairq/vllm-idiotsavant:latest`).
 
 | Grupo de `bateria.py` | Qué mirar |
 |---|---|

@@ -5,7 +5,7 @@
 R=$(cd "$(dirname "$0")/../.." && pwd)
 docker run --rm ${DOCKER_ARGS:-} --network none -e CUDA_VISIBLE_DEVICES= -e VLLM_TARGET_DEVICE=cpu \
   -v "$R/vllm:/src/vllm:ro" -v "$R/tests/idiotsavant:/ws/tests/idiotsavant:ro" -w /ws --entrypoint bash \
-  ghcr.io/blairq/vllm-idiotsavant:v0.29.0-idiotsavant.1 \
+  ghcr.io/blairq/vllm-idiotsavant:latest \
   -c 'cp -a /src/vllm/. /usr/local/lib/python3.12/dist-packages/vllm/
       F=$(ls tests/idiotsavant/test_{logprobs,min_tokens,bad_words}_arbol.py \
         tests/idiotsavant/test_procesadores_juntos.py 2>/dev/null)
