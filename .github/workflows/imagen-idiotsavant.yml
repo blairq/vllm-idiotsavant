@@ -67,7 +67,9 @@ jobs:
           if [ "${libre_mnt:-0}" -gt "$libre_raiz" ]; then
             sudo systemctl stop docker docker.socket
             sudo mkdir -p /mnt/docker
-            echo '{"data-root": "/mnt/docker"}' | sudo tee /etc/docker/daemon.json
+            conf=$(sudo cat /etc/docker/daemon.json 2>/dev/null || echo '{}')
+            echo "$conf" | jq '. + {"data-root": "/mnt/docker"}' \
+              | sudo tee /etc/docker/daemon.json
             sudo systemctl start docker
             echo "Docker en /mnt"
           else
