@@ -33,6 +33,14 @@ _MAX_GRAFOS = 48
 _grafos: "OrderedDict[tuple, torch.cuda.CUDAGraph]" = OrderedDict()
 _vistos: dict = {}
 _pool = None
+# Con el tope lleno, desalojar el grafo menos usado (LRU) en vez de seguir en eager.
+# Solo el Qwen4 (multi-pedido): lo prende ``DFlash2Speculator.load_model``.
+_desalojar = False
+
+
+def desalojar_lru() -> None:
+    global _desalojar
+    _desalojar = True
 
 
 def _uniforme(spec, n: int) -> bool:
@@ -59,6 +67,9 @@ def _correr(clave, fn):
         fn()
         return
     if len(_grafos) >= _MAX_GRAFOS:
+        if not _desalojar:  # el 27B: con el tope lleno, lo nuevo sigue en eager
+            fn()
+            return
         _grafos.popitem(last=False)
     if _pool is None:
         _pool = torch.cuda.graph_pool_handle()

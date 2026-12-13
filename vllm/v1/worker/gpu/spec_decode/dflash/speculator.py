@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from vllm.idiotsavant import grafo_borrador as _g150  # [PN150: borrador en grafo]
 from vllm.idiotsavant import huellas_q4 as _hq4  # [diag huellas]
+from vllm.idiotsavant.es_qwen4 import es_qwen4 as _es_q4  # [Q4] 27B: como main
 import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
@@ -45,6 +46,12 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         # Multimodal inputs not currently supported.
         self.supports_mm_inputs = False
+
+        # [Q4] Qwen4 only: M-RoPE draft positions and LRU eviction of draft graphs.
+        # The 27B keeps the 1D positions and the eager fallback it had.
+        self._q4 = _es_q4(vllm_config.model_config)
+        if self._q4:
+            _g150.desalojar_lru()
 
         # Each request emits exactly (bonus + N mask) query tokens per step.
         self.num_query_per_req = 1 + self.num_speculative_steps
@@ -387,7 +394,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         assert self.draft_kv_cache_group_id >= 0
         # Support multiple draft KV cache groups by preparing inputs once for each
         rope_state = getattr(getattr(self, "model_state", None), "rope_state", None)
-        has_mrope = bool(rope_state is not None and rope_state.has_delta and not dummy_run)
+        has_mrope = bool(
+            self._q4
+            and rope_state is not None
+            and rope_state.has_delta
+            and not dummy_run
+        )
         mrope_pos = rope_state.positions[0] if has_mrope else input_batch.positions
         prefill_delta = (
             rope_state.prefill_delta.gpu if has_mrope else self.sample_idx_mapping

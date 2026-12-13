@@ -171,9 +171,23 @@ def _compilados():
     """
     global _cuantizar_c, _sumar_c
     if _cuantizar_c is None:
-        _cuantizar_c = torch.compile(_cuantizar, dynamic=True)
-        _sumar_c = torch.compile(_sumar, dynamic=True)
+        _cuantizar_c = torch.compile(_cuantizar, dynamic=False)
+        _sumar_c = torch.compile(_sumar, dynamic=False)
     return _cuantizar_c, _sumar_c
+
+
+_cuantizar_d = None
+_sumar_d = None
+
+
+def _compilados_bf16():
+    """bf16 (Qwen4): el respaldo de ``ar_q4`` cuando su kernel P2P no sirve, con
+    ``dynamic=True``. El fp16 del 27B sigue por ``_compilados`` (``dynamic=False``)."""
+    global _cuantizar_d, _sumar_d
+    if _cuantizar_d is None:
+        _cuantizar_d = torch.compile(_cuantizar, dynamic=True)
+        _sumar_d = torch.compile(_sumar, dynamic=True)
+    return _cuantizar_d, _sumar_d
 
 
 def _impl(x: torch.Tensor) -> torch.Tensor:
@@ -214,7 +228,8 @@ def _impl(x: torch.Tensor) -> torch.Tensor:
             if m * h + (m * h // _GRUPO) * 4 <= mb:
                 return _aq4.all_reduce_i8(plano).view(x.shape)
 
-    cuant, sumar = _compilados()
+    cuant, sumar = (_compilados_bf16() if x.dtype == torch.bfloat16
+                    else _compilados())
     q, s = cuant(plano, _GRUPO)
     qg = tensor_model_parallel_all_gather(q, dim=0)
     sg = tensor_model_parallel_all_gather(s, dim=0)
