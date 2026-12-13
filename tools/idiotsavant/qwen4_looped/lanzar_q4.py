@@ -232,6 +232,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "rsi": Herramienta("modelo:rsi/rsi.py", False,
                        "RSI: chequear, estimar, estado, resumen, op y correr "
                        "--simular (correr con el modelo va con su --fondo)"),
+    "contenedor": Herramienta("contenedor_q4.py", True,
+                              "imagen de la rama (imagen) o un compose tal cual: "
+                              "healthy, chat con herramienta y tok/paso (probar)"),
     "fusionar_ajuste": Herramienta("modelo:rsi/ajuste/fusionar.py", False,
                                    "adaptador LoRA -> base bf16 fusionada"),
 }
