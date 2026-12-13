@@ -3,7 +3,7 @@
 // SK-47 - escritura de la KV int8 de una capa QSA de Qwen/Qwen4-35B-A3B y preparacion de
 // la q del decode, en UN lanzamiento por capa y entero de punta a punta. Forma de una placa
 // con TP=2: 1 cabeza KV y 8 cabezas Q de 256. Especificacion bit a bit:
-// tools/idiotsavant/qwen4_looped/sk47_emu.py; formato: docs/idiotsavant/qwen4_looped/
+// tools/idiotsavant/qwen4/sk47_emu.py; formato: docs/idiotsavant/qwen4/
 // FORMATO_KV.md. Es el par de sk45_qsa_decode (el lector). No toca sk18h_escribir2 (27B).
 //
 // PTX-FP sk47_qsa_escribir: 0

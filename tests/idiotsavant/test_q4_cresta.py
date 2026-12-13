@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Las medidas de la fase 0 de Qwen4: cresta, ruteo y candidatos de tap.
 
-``medir_cresta.py``, ``ruteo.py`` y ``taps.py`` (en tools/idiotsavant/qwen4_looped)
+``medir_cresta.py``, ``ruteo.py`` y ``taps.py`` (en tools/idiotsavant/qwen4)
 son observadores de la referencia capa por capa. Garantiza:
 
 - la cresta rotada es la de la rotacion de ``cuant.py`` (la del 27B y de los kernels):

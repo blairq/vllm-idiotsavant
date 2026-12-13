@@ -16,7 +16,7 @@ import sys
 import pytest
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-HERR = RAIZ / "tools/idiotsavant/qwen4_looped"
+HERR = RAIZ / "tools/idiotsavant/qwen4"
 sys.path.insert(0, str(HERR))
 
 import llaves_q4  # noqa: E402

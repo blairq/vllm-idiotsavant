@@ -10,7 +10,7 @@ lanzamiento menos por capa MoE. Con 64 filas o mas sigue ``moe_sum`` + SK-24bf/i
 (el camino int8 de ar_q4), igual que sin la llave.
 
 Bits: los mismos que hoy (la suma fp32 de moe_sum en el mismo orden y sin FTZ, y la
-suma bf16 de SK-24bf); emulacion tools/idiotsavant/qwen4_looped/sk24bfs_emu.py.
+suma bf16 de SK-24bf); emulacion tools/idiotsavant/qwen4/sk24bfs_emu.py.
 
 Apagada no se arma nada: ``_q4_suma_slots`` no existe y el decoder sigue con
 ``q4_ar_moe``. Prendida, una capa MoE del tronco que no va por A8 con la suma afuera

@@ -26,7 +26,7 @@ import pytest
 import torch
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-HERR = RAIZ / "tools/idiotsavant/qwen4_looped"
+HERR = RAIZ / "tools/idiotsavant/qwen4"
 sys.path.insert(0, str(HERR))
 
 import llave_prefijo_q4 as llave  # noqa: E402

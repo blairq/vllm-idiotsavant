@@ -39,7 +39,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 V, K = 64, 2048
 
 

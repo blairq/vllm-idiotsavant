@@ -15,7 +15,7 @@ es el de siempre. Prendida, una capa QSA del tronco cuyo o_proj no es W4A8 de
 
 Numeros: el int8 y la escala son los de SK-42bf sobre ``bf16(a * sig(gate))`` con la
 sigmoide de exp_det/rec_det (operaciones IEEE, bit a bit con
-tools/idiotsavant/qwen4_looped/sk61bf_emu.py). Contra el Triton de hoy la entrada de
+tools/idiotsavant/qwen4/sk61bf_emu.py). Contra el Triton de hoy la entrada de
 SK-42bf difiere a lo sumo en 1 ulp de bf16 en los elementos donde la sigmoide cae en
 el borde de un redondeo (con gate >= -80; debajo, sig queda en sig(-80) ~ 1,8e-35).
 """

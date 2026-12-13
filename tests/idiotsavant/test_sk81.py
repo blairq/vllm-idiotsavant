@@ -6,7 +6,7 @@ tiempos.
 Que garantiza
 -------------
 * ho, xn, la entrada y las 4 columnas de inject de z son bit a bit los de
-  ``tools/idiotsavant/qwen4_looped/sk81_emu.py`` con T = 1, 2, 3, 8, 9 y 16 filas, con
+  ``tools/idiotsavant/qwen4/sk81_emu.py`` con T = 1, 2, 3, 8, 9 y 16 filas, con
   y sin escritura pendiente, con down/inject de 272 filas (C = 260) y con el mezclador
   final (256).
 * ``rep`` (el repeat de la primera lectura, adentro) da bit a bit lo de h repetida.
@@ -29,7 +29,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 

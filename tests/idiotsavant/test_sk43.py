@@ -7,7 +7,7 @@ esta comprobado en una placa hasta que alguien lo corra.
 
 Que garantiza (cuando corre)
 ----------------------------
-* Bit a bit igual a la emulacion (tools/idiotsavant/qwen4_looped/sk43_emu.py): los
+* Bit a bit igual a la emulacion (tools/idiotsavant/qwen4/sk43_emu.py): los
   logits fp32 de los 256 expertos y de la compuerta (son operaciones IEEE en orden
   fijo), los 8 expertos elegidos y su orden, ``sorted_ids``, ``expert_ids`` y el
   total con relleno. No hay tolerancia: una diferencia es un error.

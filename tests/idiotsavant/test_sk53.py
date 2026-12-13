@@ -5,7 +5,7 @@ emulacion, y los tiempos de la lectura en frio.
 Que garantiza
 -------------
 * ho, xn, la entrada y las 4 columnas de inject de z son bit a bit los de
-  ``tools/idiotsavant/qwen4_looped/sk53_emu.py`` con 1 a 4 filas, con y sin escritura
+  ``tools/idiotsavant/qwen4/sk53_emu.py`` con 1 a 4 filas, con y sin escritura
   pendiente, con down/inject de 272 filas (C = 260) y con el mezclador final (256).
 * ho y xn son bit a bit los de SK-40bbf (la norma no cambia al partirla por stream).
 * Los pesos son los de ``hc_int8_q4.convertir`` (la cuenta del estudio y del simulador).
@@ -25,7 +25,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk53_emu as emu  # noqa: E402

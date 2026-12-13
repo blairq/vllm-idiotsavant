@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4: el lm_head en int8 x int8 con ``VLLM_Q4_LM_HEAD_INT8=1`` (variante int8rg).
 
-Los pesos salen de ``tools/idiotsavant/qwen4_looped/cabeza_q4.py cuantizar`` en la
+Los pesos salen de ``tools/idiotsavant/qwen4/cabeza_q4.py cuantizar`` en la
 carpeta ``<modelo>-cabeza/`` (o ``VLLM_Q4_LM_HEAD_INT8_DIR``): ``lm_head_int8rg``
 (.safetensors con ``q`` int8 [V, K] y ``s`` fp32 [V]; .json con el metodo, la huella
 del lm_head fuente y la de la Hessiana). La cuenta es la de ``simular_w4a8.py``

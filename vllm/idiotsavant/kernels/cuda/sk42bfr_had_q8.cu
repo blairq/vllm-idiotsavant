@@ -7,7 +7,7 @@
 //   8. yb = bf16_rn((fp32(u) * fp32(1 / sqrt(2048))) * 2^(E - 145))
 // fp32(u) redondea (|u| < 2^30); los productos son IEEE y el segundo es exacto (potencia de 2,
 // resultado normal salvo filas de menos de 2^-100). La especificacion bit a bit es sk42bfr_had_q8 en
-// tools/idiotsavant/qwen4_looped/sk42bf_emu.py.
+// tools/idiotsavant/qwen4/sk42bf_emu.py.
 //
 // Punto flotante del contrato: el de SK-42bf mas, por elemento, la conversion s32 -> fp32, los dos
 // productos y la conversion a bf16 (8 de cada una por hilo; en el SASS 4 F2FP empaquetan dos bf16

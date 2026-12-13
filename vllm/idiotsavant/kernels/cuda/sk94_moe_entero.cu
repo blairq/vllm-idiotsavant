@@ -25,7 +25,7 @@
 // otro producto y otro redondeo, los de __hmul), todos funcion solo de (acc, esc[f], pesos[p]). El
 // valor de una fila depende solo de su q, su esc, su peso y los pesos de su experto.
 //
-// Contra Marlin (marlin_template.h, revisado en docs/idiotsavant/qwen4_looped/ptx/
+// Contra Marlin (marlin_template.h, revisado en docs/idiotsavant/qwen4/ptx/
 // marlin_moe_wna16.md): la misma formula, pero Marlin corta K entre bloques de CUDA, pasa cada
 // parcial a fp32, lo escala y suma los parciales en fp32 (el corte depende de cuantos bloques del MoE
 // hay y de la grilla), y acumula los grupos en int32 (mad.lo.s32, envuelve). Con un solo corte y sin
@@ -82,7 +82,7 @@
 // pocas tareas (1 fila: 144) trabajan los 8 warps de cada bloque en vez de 1.
 // Punto flotante por hilo: 2 s64 -> fp32, 2 productos, 2 fp32 -> bf16 (medido: SASS conversion=3).
 //
-// Probado y retirado (08-12, commit 40d6cf26cc; docs/idiotsavant/qwen4_looped/ptx/
+// Probado y retirado (08-12, commit 40d6cf26cc; docs/idiotsavant/qwen4/ptx/
 // sk94_moe_entero.md): los pesos como operando A de la mma (16 columnas por 8 posiciones, la mitad
 // de las mma hasta 8 filas, 80 registros, 3 bloques por SM). Mismos bits en la placa y ninguna
 // ganancia: con 4 filas o mas el tiempo lo pone la lectura de los pesos (unos 0,8 MB por bloque

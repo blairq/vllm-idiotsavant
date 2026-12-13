@@ -2,7 +2,7 @@
 """SK-91 (orden por experto determinista del MoE del Qwen4, el unico; DECISIONES 41) en
 la placa. Va por el panel, nunca con pytest suelto:
 
-    .venv/bin/python tools/idiotsavant/qwen4_looped/kernel_q4.py test_sk91.py --fondo
+    .venv/bin/python tools/idiotsavant/qwen4/kernel_q4.py test_sk91.py --fondo
 
 Que garantiza
 -------------
@@ -31,7 +31,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk91_emu  # noqa: E402

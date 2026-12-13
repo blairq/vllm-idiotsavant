@@ -112,7 +112,7 @@ def test_tiempos():
 # con basura alrededor, escalas no finitas fuera de las filas, pesos reales de las dos
 # placas, todos los logits bit a bit y la basura de la salida intacta.
 
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 import candado_gpu  # noqa: E402
 
 # La primera version usaba RAIZ.parents[1] / "datos" (no existe) y caia en pesos

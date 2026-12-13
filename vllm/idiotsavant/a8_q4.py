@@ -2,7 +2,7 @@
 """Qwen4 W4A8: el checkpoint rotado (datos/q4-w4r) con activaciones int8 en las int4.
 
 Con ``VLLM_Q4_A8=1`` y un checkpoint cuyo ``residual_rotation`` es ``entrada_q4``
-(tools/idiotsavant/qwen4_looped/cuantizar_q4.py), cada lineal int4 del tronco recibe
+(tools/idiotsavant/qwen4/cuantizar_q4.py), cada lineal int4 del tronco recibe
 su entrada rotada e int8 por token y corre en Marlin W4A8. Apagado, o con un
 checkpoint sin rotar, nada de esto se arma: el camino de siempre, byte a byte. Un
 checkpoint ``entrada_q4`` con la llave apagada se rechaza al cargar (sus pesos son
@@ -23,7 +23,7 @@ nucleo=True)``; la convencion de signos es la de ``bloque_rotacion``:1126):
     down_proj      257 expertos down (256 por placa) 256    no      por fila y placa
 
 Kernels (vllm/idiotsavant/kernels/cuda, emulacion bit a bit en
-tools/idiotsavant/qwen4_looped):
+tools/idiotsavant/qwen4):
 
 * SK-42bf (copia bf16 de SK-42): x -> H(s x) -> int8 + escala ya por la escala global
   de la lineal. Un lanzamiento que reemplaza el ``per_token_quant_int8`` y el producto
@@ -65,7 +65,7 @@ version, tp, bloques por familia y signos iguales a los de la semilla declarada.
 
 Marlin con escalas int16 con signo (marlin_s16, el de la 27B) no hace falta: las
 escalas GPTQ simetricas del checkpoint son positivas y el Marlin de vLLM las lee como
-uint16 sin perder nada (tools/idiotsavant/qwen4_looped/cuantizar_q4.py mide el error
+uint16 sin perder nada (tools/idiotsavant/qwen4/cuantizar_q4.py mide el error
 de pasarlas a int16: <= 6,94e-04).
 """
 
@@ -126,7 +126,7 @@ def es_entrada_q4(hf_config) -> bool:
 
 
 def signos_semilla(n: int, semilla: int) -> np.ndarray:
-    """Los de cuant.signos (tools/idiotsavant/qwen4_looped/cuant.py)."""
+    """Los de cuant.signos (tools/idiotsavant/qwen4/cuant.py)."""
     g = torch.Generator(device="cpu").manual_seed(int(semilla))
     s = torch.randint(0, 2, (n,), generator=g, device="cpu")  # vLLM carga en cuda
     return (s * 2 - 1).numpy().astype(np.int32)

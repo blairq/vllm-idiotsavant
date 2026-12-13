@@ -169,7 +169,7 @@ def test_none_es_off_como_en_main(camino):
 
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-HERRAMIENTAS_Q4 = RAIZ / "tools" / "idiotsavant" / "qwen4_looped"
+HERRAMIENTAS_Q4 = RAIZ / "tools" / "idiotsavant" / "qwen4"
 SERVIDOS = ("q4-w4", "q4-w4r368-ple4", "q4-tok-oficial")
 
 

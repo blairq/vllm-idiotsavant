@@ -52,7 +52,7 @@ toolkit = pytest.mark.skipif(
 
 
 def _cargar(nombre):
-    ruta = RAIZ / f"tools/idiotsavant/qwen4_looped/{nombre}.py"
+    ruta = RAIZ / f"tools/idiotsavant/qwen4/{nombre}.py"
     spec = importlib.util.spec_from_file_location(nombre, ruta)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

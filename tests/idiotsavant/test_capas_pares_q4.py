@@ -15,7 +15,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"
-                       / "idiotsavant" / "qwen4_looped"))
+                       / "idiotsavant" / "qwen4"))
 import capas_pares_q4 as cp  # noqa: E402
 
 S, L, A, V = 2, 512, 16, 11

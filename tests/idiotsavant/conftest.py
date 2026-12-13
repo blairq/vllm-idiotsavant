@@ -1,5 +1,5 @@
 """Los tests que usan la GPU piden el candado de las placas sin esperar
-(``tools/idiotsavant/qwen4_looped/candado_gpu.py``): si lo tiene una bateria, un
+(``tools/idiotsavant/qwen4/candado_gpu.py``): si lo tiene una bateria, un
 perfil u otra prueba, fallan enseguida con el dueno en vez de correr.
 
 Se carga con ``--confcutdir=tests/idiotsavant`` (no con ``--noconftest``, que lo
@@ -15,7 +15,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"
-                       / "idiotsavant" / "qwen4_looped"))
+                       / "idiotsavant" / "qwen4"))
 import candado_gpu  # noqa: E402
 
 # Con las placas tapadas (CUDA_VISIBLE_DEVICES=, la suite de CPU) la plataforma de

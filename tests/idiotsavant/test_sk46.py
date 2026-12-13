@@ -49,7 +49,7 @@ def _cargar(nombre, ruta):
     return mod
 
 
-Q4 = RAIZ / "tools/idiotsavant/qwen4_looped"
+Q4 = RAIZ / "tools/idiotsavant/qwen4"
 R = _cargar("sk45_emu", Q4 / "sk45_emu.py")
 W = _cargar("sk47_emu", Q4 / "sk47_emu.py")
 E = _cargar("sk46_emu", Q4 / "sk46_emu.py")

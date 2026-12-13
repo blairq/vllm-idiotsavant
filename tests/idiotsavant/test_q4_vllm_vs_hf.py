@@ -66,7 +66,7 @@ from vllm.models.qwen4_exp.config import (  # noqa: E402
 )
 from vllm.models.qwen4_exp.nvidia import hyperconnection, qsa  # noqa: E402
 
-# el unico modelo chico de los tests (tools/idiotsavant/qwen4_looped/modelo_chico.py)
+# el unico modelo chico de los tests (tools/idiotsavant/qwen4/modelo_chico.py)
 DATOS = pathlib.Path(__file__).resolve().parent / "datos/q4_chico"
 _CONFIG = json.loads((DATOS / "config.json").read_text())
 HC, EOS = _CONFIG["hc_count"], _CONFIG["eos_token_id"]

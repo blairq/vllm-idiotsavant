@@ -32,7 +32,7 @@ import numpy as np
 import torch
 
 _RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(_RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(_RAIZ / "tools/idiotsavant/qwen4"))
 
 import sk40_emu  # noqa: E402
 import sk41_emu  # noqa: E402

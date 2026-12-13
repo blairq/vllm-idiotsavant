@@ -17,7 +17,7 @@
 // sale con las mismas cuentas en el mismo orden. Medido en grafo CUDA con 1 fila: 3,1 us con un
 // bloque por fila contra 2,0 us de hc_combine_norm; con un bloque por stream, 1,8 us
 // (tests/idiotsavant/test_hc_q4.py). El kernel es bit a bit igual a su emulacion
-// (tools/idiotsavant/qwen4_looped/sk40bbf_emu.py). Unica salvedad: FTZ.
+// (tools/idiotsavant/qwen4/sk40bbf_emu.py). Unica salvedad: FTZ.
 //
 // Peso de la norma: uno por elemento de la capa HC*H (hc_per_branch_norm, [8192]); el stream s usa
 // w[s*2048 .. s*2048+2047]. El peso compartido [2048] que el fork tambien admite no es esta forma.

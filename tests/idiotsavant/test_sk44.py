@@ -47,7 +47,7 @@ toolkit = pytest.mark.skipif(
 
 
 def _cargar():
-    ruta = RAIZ / "tools/idiotsavant/qwen4_looped/sk44_emu.py"
+    ruta = RAIZ / "tools/idiotsavant/qwen4/sk44_emu.py"
     spec = importlib.util.spec_from_file_location("sk44_emu", ruta)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

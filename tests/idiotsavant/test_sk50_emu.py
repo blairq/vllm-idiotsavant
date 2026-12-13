@@ -57,7 +57,7 @@ COTAS = {
 
 
 def _cargar():
-    ruta = RAIZ / "tools/idiotsavant/qwen4_looped/sk50_emu.py"
+    ruta = RAIZ / "tools/idiotsavant/qwen4/sk50_emu.py"
     spec = importlib.util.spec_from_file_location("sk50_emu", ruta)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

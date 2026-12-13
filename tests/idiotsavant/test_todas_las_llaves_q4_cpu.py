@@ -38,7 +38,7 @@ import torch  # noqa: E402
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]
-                       / "tools/idiotsavant/qwen4_looped"))
+                       / "tools/idiotsavant/qwen4"))
 
 import llaves_q4  # noqa: E402
 

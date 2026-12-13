@@ -27,7 +27,7 @@ import pytest
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 CUDA = RAIZ / "vllm/idiotsavant/kernels/cuda"
-SERVIR = RAIZ / "tools/idiotsavant/qwen4_looped/servir_q4.sh"
+SERVIR = RAIZ / "tools/idiotsavant/qwen4/servir_q4.sh"
 CANDIDATO = RAIZ.parents[1] / "datos/q4-w4r368/config.json"
 
 # los kernels con cabecera obligatoria (los del Qwen4 desde SK-70)

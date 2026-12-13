@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-AQUI = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"
+AQUI = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"
 sys.path.insert(0, str(AQUI))
 
 import candado_gpu  # noqa: E402

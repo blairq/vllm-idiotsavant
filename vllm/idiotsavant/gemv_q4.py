@@ -29,7 +29,7 @@ se llaman y no se miran.
 Numeros: el int8 y la escala de la entrada son los de SK-42bf bit a bit. La salida
 difiere de Marlin solo en el redondeo de la suma fp32 de los parciales de Marlin entre
 bloques (aca la suma es entera): a lo sumo 1 ulp de bf16 (tests/idiotsavant/
-test_sk60.py lo mide). La emulacion bit a bit es tools/idiotsavant/qwen4_looped/
+test_sk60.py lo mide). La emulacion bit a bit es tools/idiotsavant/qwen4/
 sk60_emu.py.
 """
 

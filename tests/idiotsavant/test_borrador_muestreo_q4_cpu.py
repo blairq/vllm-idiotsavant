@@ -33,7 +33,7 @@ What it guarantees
 What it does not cover: libdevice's log1p in the Gumbel noise and in the residual
 (the interpreter has no libdevice; log(1 + x) stands in for it, for every kernel
 alike); the GPU (the kernels' PTX is read in
-docs/idiotsavant/qwen4_looped/ptx/borrador_muestreo_q4.md), the CUDA graph replay
+docs/idiotsavant/qwen4/ptx/borrador_muestreo_q4.md), the CUDA graph replay
 and the served model (the confirmation run, COMO_PROBAR.md).
 """
 
@@ -49,7 +49,7 @@ import pytest  # noqa: E402
 import torch  # noqa: E402
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]
-                       / "tools/idiotsavant/qwen4_looped"))
+                       / "tools/idiotsavant/qwen4"))
 
 from vllm.idiotsavant import borrador_muestreo_q4 as bm  # noqa: E402
 from vllm.triton_utils import tl, triton  # noqa: E402

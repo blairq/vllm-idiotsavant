@@ -34,7 +34,7 @@
 // una segunda barrera. Todos los lanes escriben lo mismo en shared (sin rama); el unico salto del
 // kernel es el del hilo 0 que escribe la escala (por indice de hilo, no por dato).
 //
-// Bit a bit igual a su emulacion en numpy (tools/idiotsavant/qwen4_looped/sk42_emu.py), sin
+// Bit a bit igual a su emulacion en numpy (tools/idiotsavant/qwen4/sk42_emu.py), sin
 // salvedades: el camino entero no tiene modo de redondeo ni FTZ, y la escala son una conversion y
 // dos productos IEEE (umax >= 1 y C * gscale normales: sin subnormales).
 //

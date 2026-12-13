@@ -43,7 +43,7 @@ import pytest
 import torch
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import borrador_ref as R  # noqa: E402
 import captura_dflash2_q4 as C  # noqa: E402

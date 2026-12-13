@@ -51,7 +51,7 @@ def test_motivo_no():
 
 
 def _revisar():
-    sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4_looped"))
+    sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4"))
     import llaves_q4
     import pruebas_q4
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fila ``llave slots`` (tools/idiotsavant/qwen4_looped/llave_suma_slots_q4.py) sobre
+"""Fila ``llave slots`` (tools/idiotsavant/qwen4/llave_suma_slots_q4.py) sobre
 registros armados con el formato de suma_slots_q4.py, y la llave ``--suma-slots``.
 
 Que garantiza: ok solo si los dos rangos marcaron las 40 capas MoE y corrieron la
@@ -19,7 +19,7 @@ import pytest
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import llave_suma_slots_q4 as ll  # noqa: E402

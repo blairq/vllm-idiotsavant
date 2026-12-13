@@ -29,7 +29,7 @@ import torch
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 FUENTE = RAIZ / "vllm/idiotsavant/kernels/cuda/sk56_cabeza_i8.cu"
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 import candado_gpu  # noqa: E402
 
 # Antes RAIZ.parents[1] / "datos" (no existe): la ruta entera se salteaba sin aviso.

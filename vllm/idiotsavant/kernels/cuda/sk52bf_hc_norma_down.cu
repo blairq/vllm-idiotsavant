@@ -28,7 +28,7 @@
 // Numerica: como SK-40bbf; z acumula en fp32 y se redondea a bf16 (cuBLAS tambien acumula en fp32
 // y escribe bf16, con otro orden de sumas: no se espera el mismo bit; test_sk52bf.py mide el error
 // de los dos contra la cuenta en double). Bit a bit igual a su emulacion
-// (tools/idiotsavant/qwen4_looped/sk52bf_emu.py). Unica salvedad: FTZ.
+// (tools/idiotsavant/qwen4/sk52bf_emu.py). Unica salvedad: FTZ.
 //
 // Punto flotante del contrato: medido con ptx_sin_fp.py (cuenta estatica del PTX y del SASS). Por
 // fila: la norma de SK-40b en bf16 (compuertas con exp_det + rec_det, 32 fma del residuo, 32 de

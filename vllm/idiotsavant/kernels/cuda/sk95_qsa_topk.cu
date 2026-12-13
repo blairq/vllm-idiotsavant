@@ -4,7 +4,7 @@
 // bit a bit; persistent_topk de vLLM (csrc/libtorch_stable/persistent_topk.cuh) no se toca: reparte
 // los empates del umbral con atomicAdd(&sFIN, -1) y el conjunto elegido cambia de una pasada a otra.
 //
-// Especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk95_emu.py (y topk_estable).
+// Especificacion bit a bit: tools/idiotsavant/qwen4/sk95_emu.py (y topk_estable).
 //
 // FORMA
 //   entrada: logits [filas][ld] float32, leidos como uint32 (solo bits); las columnas >= largo no se

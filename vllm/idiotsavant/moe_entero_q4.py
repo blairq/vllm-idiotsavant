@@ -4,7 +4,7 @@
 Con ``VLLM_Q4_A8=1`` los expertos son dos ``moe_wna16_marlin_gemm`` (gate_up y down).
 Marlin corta K entre bloques de CUDA, pasa cada parcial a fp32 y los suma en fp32: el
 valor de una fila depende de cuantos bloques del MoE hay en el lote y de la grilla
-(docs/idiotsavant/qwen4_looped/ptx/marlin_moe_wna16.md). SK-94
+(docs/idiotsavant/qwen4/ptx/marlin_moe_wna16.md). SK-94
 (kernels/cuda/sk94_moe_entero.cu) hace la misma cuenta con la suma entera (int32 por
 grupo, int64 entre grupos) y UNA conversion por salida: la fila da los mismos bits sola,
 en un lote y en cualquier posicion. Lee los mismos pesos y escalas (sin reempaquetar) y
@@ -23,7 +23,7 @@ modelo. ``al_cargar`` informa ademas, con los pesos y las escalas reales, el may
 |acc| posible por (experto, columna): si queda bajo 2^31 en todas, el int32 de Marlin
 no envuelve con ninguna entrada y SK-94 (int64) hace la misma suma entera.
 
-La emulacion bit a bit es tools/idiotsavant/qwen4_looped/sk94_emu.py.
+La emulacion bit a bit es tools/idiotsavant/qwen4/sk94_emu.py.
 """
 
 from __future__ import annotations

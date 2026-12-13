@@ -29,7 +29,7 @@ import torch.multiprocessing as mp
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk24ll_emu as emu  # noqa: E402

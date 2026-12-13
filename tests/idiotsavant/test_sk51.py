@@ -3,7 +3,7 @@
 
 Que garantiza
 -------------
-* Bit a bit igual a la emulación (tools/idiotsavant/qwen4_looped/sk51_emu.py), sin
+* Bit a bit igual a la emulación (tools/idiotsavant/qwen4/sk51_emu.py), sin
   tolerancia: ids [T, 16] y bytes [T, 16, 128], con 1, 2, 3, 7, 8, 9, 64 y 2048
   filas, varias peticiones (vacías incluidas), tokens de relleno, EOS, ids int32 e
   int64 y contexto int32 e int64. La emulación ya es igual al fork en CPU
@@ -30,7 +30,7 @@ import pytest
 import torch
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 
 import sk51_emu as emu  # noqa: E402
 

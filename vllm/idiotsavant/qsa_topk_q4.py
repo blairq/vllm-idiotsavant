@@ -4,7 +4,7 @@
 Lo mismo que ``topk_estable`` de ops/qsa.py (los k mayores de las primeras ``largos[f]``
 columnas, empate por indice menor, en orden creciente, -1 al final; con ``largo <= k``,
 0..largo-1) bit a bit, sin ordenar la fila: umbral por conteo entero y salida en orden
-de indice. La emulacion es tools/idiotsavant/qwen4_looped/sk95_emu.py.
+de indice. La emulacion es tools/idiotsavant/qwen4/sk95_emu.py.
 """
 
 from __future__ import annotations

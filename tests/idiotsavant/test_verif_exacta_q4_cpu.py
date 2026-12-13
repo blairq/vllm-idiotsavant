@@ -32,7 +32,7 @@ import pytest
 import torch
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 import verif_exacta_q4 as V  # noqa: E402
 
 from vllm.idiotsavant import verif_volcado_q4  # noqa: E402

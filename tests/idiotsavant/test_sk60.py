@@ -3,7 +3,7 @@
 
 Que garantiza
 -------------
-* Bit a bit contra la emulacion (tools/idiotsavant/qwen4_looped/sk60_emu.py) con 1,
+* Bit a bit contra la emulacion (tools/idiotsavant/qwen4/sk60_emu.py) con 1,
   2, 3, 5, 8 y 16 filas (m1, m2 y SK-42bf + q8/q16), en las formas del Qwen4 por
   placa (GDN juntas 6272, QSA juntas 5248, o_proj/out_proj 2048) y en una de un solo
   tramo (32), con pesos y escalas al azar, escalas en el tope (4096) y entradas con
@@ -29,7 +29,7 @@ import numpy as np
 import pytest
 import torch
 
-QL = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"
+QL = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"
 sys.path.insert(0, str(QL))
 
 import sk60_emu as emu  # noqa: E402

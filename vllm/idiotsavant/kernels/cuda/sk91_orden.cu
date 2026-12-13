@@ -6,7 +6,7 @@
 // filas distintas con las mismas entradas (fila 17 del TODO). SK-91 es determinista por construccion: sin
 // atomicos, cada experto con sus indices planos en orden creciente.
 //
-// Especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk91_emu.py.
+// Especificacion bit a bit: tools/idiotsavant/qwen4/sk91_emu.py.
 //
 // FORMA
 //   entrada: ids8 [T][8] int32, los 8 expertos de cada fila (0..255) de fused_topk; el compartido (256)

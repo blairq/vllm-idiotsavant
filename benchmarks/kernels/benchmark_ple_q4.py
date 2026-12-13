@@ -28,7 +28,7 @@ import torch
 import torch.nn.functional as F
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 
 import sk51_emu as emu  # noqa: E402
 

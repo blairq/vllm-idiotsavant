@@ -30,7 +30,7 @@ import sys
 import pytest
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 import captura_dflash2_q4 as C  # noqa: E402
 import dflash2_datos as D  # noqa: E402
 import dflash2_genericos as G  # noqa: E402

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Emulación de SK-51 (tools/idiotsavant/qwen4_looped/sk51_emu.py) contra el fork,
+"""Emulación de SK-51 (tools/idiotsavant/qwen4/sk51_emu.py) contra el fork,
 en CPU.
 
 Que garantiza
@@ -29,7 +29,7 @@ import numpy as np
 import pytest
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 
 import sk51_emu as emu  # noqa: E402
 import candado_gpu  # noqa: E402

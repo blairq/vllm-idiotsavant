@@ -16,7 +16,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]
-                       / "tools" / "idiotsavant" / "qwen4_looped"))
+                       / "tools" / "idiotsavant" / "qwen4"))
 import llave_determinismo_q4 as ld  # noqa: E402
 import llaves_q4  # noqa: E402
 

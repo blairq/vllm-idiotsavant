@@ -20,7 +20,7 @@ import sys
 import pytest
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-Q4 = RAIZ / "tools/idiotsavant/qwen4_looped"
+Q4 = RAIZ / "tools/idiotsavant/qwen4"
 sys.path.insert(0, str(Q4))
 
 

@@ -23,7 +23,7 @@
 //   fp32 exacto, y 8 acumuladores fp32: acc[j] = x[j]*w[j] (exacto: 22 bits) y despues 7 fma.rn con
 //   x[8i+j]*w[8i+j]. Suma en arbol de los 8 y reduccion del warp con shfl_xor (16, 8, 4, 2, 1), todo
 //   con add.rn. Son operaciones IEEE en un orden fijo: los logits salen bit a bit iguales a los de la
-//   emulacion (tools/idiotsavant/qwen4_looped/sk43_emu.py), sin depender de contracciones ni de
+//   emulacion (tools/idiotsavant/qwen4/sk43_emu.py), sin depender de contracciones ni de
 //   funciones aproximadas. Los productos son multiplos de 2^-48: no hay subnormales y ftz no cambia nada.
 //   El hilo 0 de cada warp escribe los bits del logit en lg[fila][e].
 // Paso de fase sin lanzamiento cooperativo: __threadfence + contador atomico por fila. El bloque que

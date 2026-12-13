@@ -2,8 +2,8 @@
 //
 // SK-46 - sk45_qsa_decode partido en P piezas por token (copia de sk45; sk45 y sk44 quedan
 // como estaban). Mismos bits que sk45 para cualquier P: la especificacion es
-// tools/idiotsavant/qwen4_looped/sk45_emu.py y la de las piezas, sk46_emu.py. Formato de la
-// KV: docs/idiotsavant/qwen4_looped/FORMATO_KV.md.
+// tools/idiotsavant/qwen4/sk45_emu.py y la de las piezas, sk46_emu.py. Formato de la
+// KV: docs/idiotsavant/qwen4/FORMATO_KV.md.
 //
 // PTX-FP sk46_qsa_partes: 0
 // SASS-FP sk46_qsa_partes: 0

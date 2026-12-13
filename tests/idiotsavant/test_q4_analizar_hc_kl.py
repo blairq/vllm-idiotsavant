@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"
-                       / "idiotsavant" / "qwen4_looped"))
+                       / "idiotsavant" / "qwen4"))
 import analizar_hc_kl as an  # noqa: E402
 
 N, L, V, K = 3, 40, 32, 5

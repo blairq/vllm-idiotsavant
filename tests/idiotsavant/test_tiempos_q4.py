@@ -9,7 +9,7 @@ import re
 import sys
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 import tiempos_q4 as tq  # noqa: E402
 
 # Con el formato de los print de test_umbral_de_filas y test_prefetch_l2.

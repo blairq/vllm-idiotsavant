@@ -1,4 +1,4 @@
-"""Guardas de lo decidido para el Qwen4 (docs/idiotsavant/qwen4_looped/DECISIONES.md).
+"""Guardas de lo decidido para el Qwen4 (docs/idiotsavant/qwen4/DECISIONES.md).
 
 - La tabla ``llaves_q4.CANDIDATA`` y el bloque ``candidata`` del .md son lo mismo.
 - ``--candidata`` prende esas llaves y ese checkpoint; sin ella nada cambia.
@@ -16,11 +16,11 @@ import sys
 import pytest
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4"))
 import llaves_q4  # noqa: E402
 import receta_q4  # noqa: E402
 
-DECISIONES = RAIZ / "docs" / "idiotsavant" / "qwen4_looped" / "DECISIONES.md"
+DECISIONES = RAIZ / "docs" / "idiotsavant" / "qwen4" / "DECISIONES.md"
 
 
 def _bloque(nombre: str) -> list[str]:
@@ -477,7 +477,7 @@ def test_todo_tiene_las_18_filas_y_ningun_funciona_sin_registro():
     """TODO.md (orden del duenio del 07-12): la fila 0, las 16 piezas y la 17
     (determinismo entre arranques), en orden,
     con un estado valido; FUNCIONA solo con el registro de la corrida citado."""
-    texto = (RAIZ / "docs/idiotsavant/qwen4_looped/TODO.md").read_text()
+    texto = (RAIZ / "docs/idiotsavant/qwen4/TODO.md").read_text()
     filas = [[c.strip() for c in ln.strip().strip("|").split("|")]
              for ln in texto.splitlines() if re.match(r"\|\s*\d+\s*\|", ln)]
     assert [int(f[0]) for f in filas] == list(range(18))

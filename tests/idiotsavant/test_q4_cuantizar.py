@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """La tuberia del checkpoint W4 de Qwen4 (PLAN fase 2).
 
-``tools/idiotsavant/qwen4_looped/cuantizar_q4.py`` sobre el modelo chico fijo
+``tools/idiotsavant/qwen4/cuantizar_q4.py`` sobre el modelo chico fijo
 (``tests/idiotsavant/datos/q4_chico``, 8 capas) escrito en tmp con la disposicion del
 checkpoint publicado (``base.publicar``: prefijo ``model.language_model.``, expertos
 fundidos, vision y MTP) y la tabla PLE en FP8 en otro directorio. Garantiza:

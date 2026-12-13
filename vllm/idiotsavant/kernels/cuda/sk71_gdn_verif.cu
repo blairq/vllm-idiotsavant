@@ -6,7 +6,7 @@
 // la verificacion de K borradores de DFlash2), TP=2 (8 cabezas K y 16 V de 128 x 128 por placa), en
 // UN lanzamiento: conv causal de 4 con SiLU y su estado, l2 de q y k, g y beta, rollback por cinta,
 // recurrencia delta con estado fp32 y norma RMS con compuerta sigmoide. La especificacion es
-// tools/idiotsavant/qwen4_looped/sk71_emu.py (la cuenta de cada fila es la de sk70; con T = 1 da los
+// tools/idiotsavant/qwen4/sk71_emu.py (la cuenta de cada fila es la de sk70; con T = 1 da los
 // bits de sk70_gdn_decode1).
 //
 // Filas de un pedido y padres: el pedido n tiene las filas cu[n] .. cu[n+1]-1 (T <= 8). padre[t] es

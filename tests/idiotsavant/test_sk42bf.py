@@ -4,7 +4,7 @@
 Que garantiza
 -------------
 * sk42bf_had_q8 y sk42bfr_had_q8: int8, escala y bf16 rotado bit a bit iguales a
-  ``tools/idiotsavant/qwen4_looped/sk42bf_emu.py`` con 1, 9, 36 y 300 filas, con filas
+  ``tools/idiotsavant/qwen4/sk42bf_emu.py`` con 1, 9, 36 y 300 filas, con filas
   de paso mayor que 2048 (una vista) y con los bordes (ceros, subnormales, infinito,
   exponentes de 2^-120 a 2^100 en una fila).
 * sk23bf: int8 y escala bit a bit iguales a ``sk23bf_emu.py`` con 1, 9, 144 y 2000
@@ -28,7 +28,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk23bf_emu as emu23  # noqa: E402

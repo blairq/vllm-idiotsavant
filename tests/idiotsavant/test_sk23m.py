@@ -9,7 +9,7 @@ esta comprobado en una placa hasta que alguien lo corra.
 Que garantiza (cuando corre)
 ----------------------------
 * El int8 del kernel difiere del de la emulacion
-  (tools/idiotsavant/qwen4_looped/sk23m_emu.py) a lo sumo en UN paso, en menos de
+  (tools/idiotsavant/qwen4/sk23m_emu.py) a lo sumo en UN paso, en menos de
   FRACCION de los elementos, y la escala de la fila en menos de
   ``sk23m_emu.TOL_ESC`` relativo. No puede pedirse igualdad bit a bit: la SiLU usa
   ex2 y rcp aproximadas de la GPU, un ulp de silu*mul puede mover en 1 el entero de

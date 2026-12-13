@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """KV int8 de la QSA de Qwen4 (``VLLM_Q4_KV_INT8=1``): lanzamientos y datos de arranque.
 
-Formato y kernels en docs/idiotsavant/qwen4_looped/FORMATO_KV.md. Por capa QSA y paso:
+Formato y kernels en docs/idiotsavant/qwen4/FORMATO_KV.md. Por capa QSA y paso:
 
 - ``escribir``: sk47_qsa_escribir, un lanzamiento: K y V del lote al caché int8
   (516 B por token y cabeza KV) y la q rotada en int8 con su ``mqb`` para el lector.

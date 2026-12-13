@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fila ``llave A8`` (tools/idiotsavant/qwen4_looped/llave_a8_q4.py) sobre registros
+"""Fila ``llave A8`` (tools/idiotsavant/qwen4/llave_a8_q4.py) sobre registros
 armados con el formato del servidor (sin placa ni modelo).
 
 Que garantiza: ok solo si q4-w4r368 (el de --a8 por defecto) es el modelo servido, los dos rangos validaron el
@@ -17,7 +17,7 @@ import sys
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import llave_a8_q4 as ll  # noqa: E402

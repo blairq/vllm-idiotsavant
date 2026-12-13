@@ -23,7 +23,7 @@ import torch
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
-    "sk59_emu", RAIZ / "tools/idiotsavant/qwen4_looped/sk59_emu.py")
+    "sk59_emu", RAIZ / "tools/idiotsavant/qwen4/sk59_emu.py")
 E = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(E)
 

@@ -3,7 +3,7 @@
 
 Que garantiza
 -------------
-* Bit a bit igual a la emulacion (tools/idiotsavant/qwen4_looped/sk43bf_emu.py), sin
+* Bit a bit igual a la emulacion (tools/idiotsavant/qwen4/sk43bf_emu.py), sin
   tolerancia: logits (redondeados a bf16), los 8 elegidos y su orden, topk_w (pesos
   y compuerta, con exp_det / rec_det), sorted_ids, expert_ids y npp. Con 1, 9 y 36
   filas y bloque de Marlin 8 (entrada bf16) y 16 (entrada int8).
@@ -32,7 +32,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk43bf_emu as emu  # noqa: E402

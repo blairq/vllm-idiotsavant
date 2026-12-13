@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ediciones publicadas de los pesos de Qwen4 (bases "uncensored") al cargarlos.
 
-``tools/idiotsavant/qwen4_looped/edicion.py`` lee el safetensors chico que publican
+``tools/idiotsavant/qwen4/edicion.py`` lee el safetensors chico que publican
 algunos de esos modelos y rehace sus pesos desde el checkpoint sin editar. Con el
 modelo chico fijo y ediciones sinteticas en los dos formatos garantiza:
 

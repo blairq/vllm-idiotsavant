@@ -498,7 +498,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):  # [PN179: taps del borrador]
         )
         self.vocab_size = config.vocab_size
         # [PN179: taps del borrador] Cual de los candidatos es el tap lo decide el
-        # gate G4 de qwen4_looped; hasta entonces vale el primero, "media".
+        # gate G4 de qwen4; hasta entonces vale el primero, "media".
         self.tap_hc = _g179.actual().tap_hc
         if self.tap_hc.startswith("stream") and (
             int(self.tap_hc[6:]) >= config.hc_count

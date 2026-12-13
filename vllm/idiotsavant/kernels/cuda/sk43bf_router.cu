@@ -47,7 +47,7 @@
 //   acumuladores fp32: acc[j] = x[j]*w[j] (mul.rn) y despues 7 fma.rn con x[8i+j]*w[8i+j]. Suma en
 //   arbol de los 8 y reduccion del warp con shfl_xor (16, 8, 4, 2, 1), con add.rn. Operaciones IEEE
 //   en orden fijo (con ftz, por --use_fast_math): bit a bit iguales a la emulacion
-//   (tools/idiotsavant/qwen4_looped/sk43bf_emu.py). El hilo 0 del warp escribe el logit redondeado a
+//   (tools/idiotsavant/qwen4/sk43bf_emu.py). El hilo 0 del warp escribe el logit redondeado a
 //   bf16 (como bits de fp32) en lg[fila][e].
 // Paso de fase sin lanzamiento cooperativo: __threadfence + contador atomico por grupo; el bloque
 //   que lee gridDim.x - 1 es el ultimo del grupo y ve los 264 logits de sus filas (patron

@@ -9,7 +9,7 @@
 // salida. Un bloque de hilos de UN warp por fila (grilla (R, 1), 32 hilos): no hay mascara de filas,
 // ni memoria compartida, ni barreras. Cada hilo tiene 16 valores consecutivos: i = lane*16 + r.
 //
-// Cuenta, en orden (la especificacion bit a bit es tools/idiotsavant/qwen4_looped/sk23m_emu.py):
+// Cuenta, en orden (la especificacion bit a bit es tools/idiotsavant/qwen4/sk23m_emu.py):
 //   1. y = g / (1 + exp(-g)) * u                         fp32 (FRONTERA: SiLU)
 //   2. mx = max |y| sobre la fila, como entero sobre los bits (el orden de |fp32| es el de sus bits)
 //      E = exponente de mx;  v = rni(y * 2^(20-E))        int32, |v| <= 2^21 (FRONTERA: fp32 -> entero)

@@ -35,12 +35,12 @@ import pytest
 import torch
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 import sk51_emu  # noqa: E402
 import sk90_emu as emu  # noqa: E402
 
 FUENTE = RAIZ / "vllm/idiotsavant/kernels/cuda/sk90_ple_i4.cu"
-SIMULADOR = ("c06d758296", "tools/idiotsavant/qwen4_looped/estudio_ple.py")
+SIMULADOR = ("c06d758296", "tools/idiotsavant/qwen4/estudio_ple.py")
 K = sk51_emu.Constantes.qwen4()
 VOCAB = 248320
 toolkit = pytest.mark.skipif(

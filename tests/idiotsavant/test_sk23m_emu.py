@@ -46,7 +46,7 @@ import pathlib
 import numpy as np
 import pytest
 
-_DIR = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"
+_DIR = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"
 
 
 def _cargar(nombre: str):

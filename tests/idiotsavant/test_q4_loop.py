@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """El loop de Looped-Qwen4 sobre la referencia capa por capa.
 
-``tools/idiotsavant/qwen4_looped/loop.py`` repite el nucleo T veces con la entrada del
+``tools/idiotsavant/qwen4/loop.py`` repite el nucleo T veces con la entrada del
 workspace y los mezcladores entre pasadas. Con el modelo chico de
 ``test_q4_referencia.py`` y un sidecar chico con las mismas claves que el publicado
 garantiza:

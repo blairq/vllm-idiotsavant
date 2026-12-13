@@ -91,7 +91,7 @@ services:
     working_dir: /opt/vllm-idiotsavant
     entrypoint:
       - python3
-      - /opt/vllm-idiotsavant/tools/idiotsavant/qwen4_looped/servir_candidata_q4.py
+      - /opt/vllm-idiotsavant/tools/idiotsavant/qwen4/servir_candidata_q4.py
       - dflash
       - --
     command:

@@ -17,7 +17,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]
-                       / "tools/idiotsavant/qwen4_looped"))
+                       / "tools/idiotsavant/qwen4"))
 import union_qsa as U  # noqa: E402
 
 

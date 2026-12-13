@@ -1,7 +1,7 @@
 // SK-81: la lectura de la HC de Qwen4 con ENTRADA ENTERA (receta w8a8h16) para 1 a 16 filas de
 // token (el decode y la verificacion de DFlash2) en CUATRO lanzamientos comunes, sin barreras de
 // grilla, sin persistencia y sin cuBLAS. Especificacion bit a bit:
-// tools/idiotsavant/qwen4_looped/sk81_emu.py (sk81 con T filas).
+// tools/idiotsavant/qwen4/sk81_emu.py (sk81 con T filas).
 //   sk81_norma (4 T bloques), (t, s) = (b / 4, b % 4): la norma de SK-55 (ho, xn bit a bit) y
 //       xn_s -> int8 con la cuenta entera de SK-42bf; escribe xq [T][8192] y ex [T][4].
 //   sk81_down (68 bloques, tarea (s, par de columnas de 8), 69.632 B de shared dinamica): los

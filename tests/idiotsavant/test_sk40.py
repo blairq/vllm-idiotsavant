@@ -4,7 +4,7 @@
 Que garantiza
 -------------
 * El residuo actualizado y la entrada normada que escriben los kernels son bit a bit los
-  de ``tools/idiotsavant/qwen4_looped/sk40_emu.py``, con 1, 9 y 36 filas de token. No
+  de ``tools/idiotsavant/qwen4/sk40_emu.py``, con 1, 9 y 36 filas de token. No
   hay tolerancia: cada cuenta flotante del kernel es una operacion IEEE con redondeo al
   mas cercano y la emulacion las hace en el mismo orden.
 * En sitio (``ho`` es ``h``) da lo mismo que con salida aparte.
@@ -32,7 +32,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk40_emu as emu  # noqa: E402

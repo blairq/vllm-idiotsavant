@@ -39,7 +39,7 @@ import pytest
 
 _RUTA = (
     pathlib.Path(__file__).resolve().parents[2]
-    / "tools/idiotsavant/qwen4_looped/sk43_emu.py"
+    / "tools/idiotsavant/qwen4/sk43_emu.py"
 )
 _spec = importlib.util.spec_from_file_location("sk43_emu", _RUTA)
 emu = importlib.util.module_from_spec(_spec)

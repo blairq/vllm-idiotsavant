@@ -4,7 +4,7 @@ contra cuBLAS.
 
 Que garantiza
 -------------
-* ho, xn y z son bit a bit los de ``tools/idiotsavant/qwen4_looped/sk52bf_emu.py``
+* ho, xn y z son bit a bit los de ``tools/idiotsavant/qwen4/sk52bf_emu.py``
   con 1, 2, 3, 4, 8 y 16 filas, z con paso 272.
 * ho y xn son bit a bit los de SK-40bbf (la norma no cambia al fundirla).
 * Sin nada pendiente (fila de ceros, pasos 0) el residuo no cambia.
@@ -23,7 +23,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk52bf_emu as emu  # noqa: E402

@@ -13,7 +13,7 @@ import pytest
 
 _RUTA = (
     pathlib.Path(__file__).resolve().parents[2]
-    / "tools/idiotsavant/qwen4_looped/calibracion_q4.py"
+    / "tools/idiotsavant/qwen4/calibracion_q4.py"
 )
 _spec = importlib.util.spec_from_file_location("calibracion_q4", _RUTA)
 calibracion_q4 = importlib.util.module_from_spec(_spec)

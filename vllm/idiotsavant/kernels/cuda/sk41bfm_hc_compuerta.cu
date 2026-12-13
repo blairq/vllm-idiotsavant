@@ -7,7 +7,7 @@
 //     entrada = bf16(promedio_streams(comp * xn))         [2048]
 //
 // Mismas cuentas, en el mismo orden, que SK-41bf (ver su cabecera): bit a bit igual, fila por fila,
-// a su emulacion (tools/idiotsavant/qwen4_looped/sk41bf_emu.py). Unica salvedad: FTZ.
+// a su emulacion (tools/idiotsavant/qwen4/sk41bf_emu.py). Unica salvedad: FTZ.
 //
 // Lo que cambia es el reparto, por dos medidas (tests/idiotsavant/test_hc_q4.py::test_umbral_de_filas,
 // "frio" = cada llamada con otra matriz up, como en el modelo, donde cada capa tiene la suya):

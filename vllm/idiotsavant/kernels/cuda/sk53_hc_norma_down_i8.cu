@@ -28,7 +28,7 @@
 // Las filas de token van en un bucle: los pesos quedan en registros para todas.
 //
 // Numerica: todo IEEE con redondeo al mas cercano en el orden de arriba; bit a bit igual a su
-// emulacion (tools/idiotsavant/qwen4_looped/sk53_emu.py). Unica salvedad: FTZ.
+// emulacion (tools/idiotsavant/qwen4/sk53_emu.py). Unica salvedad: FTZ.
 // Contrato de punto flotante, el que tiene hoy (declarado despues, sin cambiar el codigo):
 // PTX-FP sk53_hc_norma_down_i8: aritmetica=375 conversion=98 comparacion=17 movimiento=73
 // SASS-FP sk53_hc_norma_down_i8: aritmetica=370 conversion=98

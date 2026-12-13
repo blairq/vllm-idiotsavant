@@ -3,7 +3,7 @@
 
 Que garantiza
 -------------
-* int8 y escala bit a bit iguales a ``tools/idiotsavant/qwen4_looped/sk61bf_emu.py``
+* int8 y escala bit a bit iguales a ``tools/idiotsavant/qwen4/sk61bf_emu.py``
   con 1, 2, 3, 8 y 300 filas, con filas de paso mayor que 2048 (vistas: la compuerta
   sale de un tensor mas ancho) y con bordes (gate de -90 a 90, a subnormal, ceros).
 * Lo mismo dentro de un grafo CUDA (como se sirve).
@@ -26,7 +26,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk61bf_emu as emu  # noqa: E402

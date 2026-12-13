@@ -5,7 +5,7 @@ emulacion de SK-41bf.
 Que garantiza
 -------------
 * Cada fila de la entrada que escribe el kernel es bit a bit la de
-  ``tools/idiotsavant/qwen4_looped/sk41bf_emu.py``, con 1, 2, 3, 4, 8, 16, 17 y 36 filas
+  ``tools/idiotsavant/qwen4/sk41bf_emu.py``, con 1, 2, 3, 4, 8, 16, 17 y 36 filas
   (17 y 36: varios bloques de 16 filas, el ultimo incompleto), z con paso 272 (down +
   inject + relleno) y 256 (mezclador final).
 * Con las mismas entradas da lo mismo, bit a bit, que SK-41bf: la llave VLLM_Q4_HC_SK
@@ -24,7 +24,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk41bf_emu as emu  # noqa: E402

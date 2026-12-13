@@ -28,7 +28,7 @@ import pytest
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
-    "verif_qsa_emu", RAIZ / "tools/idiotsavant/qwen4_looped/verif_qsa_emu.py")
+    "verif_qsa_emu", RAIZ / "tools/idiotsavant/qwen4/verif_qsa_emu.py")
 V = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(V)
 

@@ -4,7 +4,7 @@
 //     comp    = sigmoide(up @ a)                          [4 streams, 2048] GEMV 8192 x 256
 //     entrada = bf16(promedio_streams(comp * xn))         [2048]           epilogo
 //
-// Especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk41i_emu.py (los formatos y
+// Especificacion bit a bit: tools/idiotsavant/qwen4/sk41i_emu.py (los formatos y
 // los topes de cada entero estan en su cabecera). Resumen:
 //   - z, xn y entrada son bits bf16: signo, exponente y mantisa salen por desplazamientos.
 //   - up llega ya convertido al cargar (sk41i_emu.preparar_up): U int16 [8192][256] y un

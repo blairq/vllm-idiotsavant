@@ -3,7 +3,7 @@
 
 Que garantiza
 -------------
-* La emulacion (tools/idiotsavant/qwen4_looped/sk94_emu.py) lee el formato de Marlin
+* La emulacion (tools/idiotsavant/qwen4/sk94_emu.py) lee el formato de Marlin
   W4A8 como lo arma vLLM (``marlin_weights`` / ``marlin_permute_scales`` con
   ``is_a_8bit``) en las dos formas del Qwen4 por placa: gate_up K=2048 N=512 y down
   K=256 N=2048.
@@ -41,7 +41,7 @@ import torch  # noqa: E402
 from torch import nn  # noqa: E402
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 
 import llave_moe_entero_q4 as fila_llave  # noqa: E402
 import sk43bf_emu  # noqa: E402

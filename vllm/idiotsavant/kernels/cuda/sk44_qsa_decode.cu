@@ -2,7 +2,7 @@
 //
 // SK-44 - atencion de decode de la QSA de Qwen/Qwen4-35B-A3B sobre KV int8, entera de
 // punta a punta y en un lanzamiento. Un kernel, una forma: las dimensiones son literales.
-// Especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk44_emu.py.
+// Especificacion bit a bit: tools/idiotsavant/qwen4/sk44_emu.py.
 //
 // PTX-FP sk44_qsa_decode: 0
 // SASS-FP sk44_qsa_decode: 0

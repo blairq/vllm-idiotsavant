@@ -19,7 +19,7 @@
 // queda con el canal c0 + j; los 32 lanes hacen el epilogo (los lanes 8..31 el del canal lane & 7,
 // sin salirse de la fila) y escriben los 8 primeros. bf16 -> fp32 es exacto (los 16 bits altos); fp32 ->
 // bf16 redondea al par mas cercano. El kernel es bit a bit igual a su emulacion
-// (tools/idiotsavant/qwen4_looped/sk41bf_emu.py). Unica salvedad: FTZ.
+// (tools/idiotsavant/qwen4/sk41bf_emu.py). Unica salvedad: FTZ.
 //
 // Diferencia con el camino del fork: alla la salida del SiLU y la compuerta pasan por bf16 entre
 // kernels; aca a y la compuerta quedan en fp32.

@@ -32,7 +32,7 @@ import pytest
 import test_sk50_emu as base
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-_ruta = RAIZ / "tools/idiotsavant/qwen4_looped/sk70_emu.py"
+_ruta = RAIZ / "tools/idiotsavant/qwen4/sk70_emu.py"
 _spec = importlib.util.spec_from_file_location("sk70_emu", _ruta)
 E = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(E)

@@ -14,7 +14,7 @@
 //
 // El camino es ENTERO; lo unico flotante es la escala (un valor por fila). La diferencia con SK-42:
 // un bf16 no cabe en un punto fijo de 64 bits, asi que el punto fijo es relativo al mayor exponente
-// de la fila (la especificacion bit a bit es tools/idiotsavant/qwen4_looped/sk42bf_emu.py):
+// de la fila (la especificacion bit a bit es tools/idiotsavant/qwen4/sk42bf_emu.py):
 //   1. de los bits: mag (8 bits con el 1 implicito) y ee = max(e, 1) (e = 255 se toma como 254)
 //   2. E = max(64, max ee de la fila): maximo en el warp y entre warps (primera barrera)
 //   3. v = mag * 2^(ee - E + 11), a la derecha con redondeo (medio lejos del cero) si el

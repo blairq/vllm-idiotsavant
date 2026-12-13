@@ -8,7 +8,7 @@
 // entrada de down rotada en int8 [R][256] y su escala. Un bloque de UN warp por fila (grilla (R, 1),
 // 32 hilos): sin mascara de filas, sin shared, sin barreras. El hilo lleva i = lane*8 + r.
 //
-// Cuenta, en orden (especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk23bf_emu.py):
+// Cuenta, en orden (especificacion bit a bit: tools/idiotsavant/qwen4/sk23bf_emu.py):
 //   1. y = (g * rec_det(1 + exp_det(-g))) * u            fp32, exp_det / rec_det de SK-41bf
 //   2. mx = max |y| como entero sobre los bits (el orden de |fp32| es el de sus bits);
 //      Ec = max(exponente sesgado de mx, 32); v = rni(y * 2^(148 - Ec)), |v| <= 2^22

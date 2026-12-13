@@ -2,7 +2,7 @@
 """PLAN 4.2 del Qwen4: el MoE con el router SK-43bf y el compartido como experto 256.
 
 En el fork cada capa MoE de decode son estos lanzamientos (perfil del 06-12, ver
-docs/idiotsavant/qwen4_looped/PLAN.md 4.2): la GEMV bf16 del router, topkGating,
+docs/idiotsavant/qwen4/PLAN.md 4.2): la GEMV bf16 del router, topkGating,
 moe_align_block_size + count_and_sort, el relleno del workspace de Marlin, los dos
 moe_wna16_marlin_gemm, act_and_mul y moe_sum de los ruteados; y aparte el experto
 compartido: Marlin denso gate_up, SiLU·mul, Marlin denso down, la GEMV de su

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``tools/idiotsavant/qwen4_looped/sk81_emu.py`` (la lectura de la HC con entrada entera,
+"""``tools/idiotsavant/qwen4/sk81_emu.py`` (la lectura de la HC con entrada entera,
 SK-81, de T filas) en CPU, sin la placa.
 
 Garantiza:
@@ -28,7 +28,7 @@ import pytest
 import torch
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 
 import sk42bf_emu as e42  # noqa: E402
 import sk81_emu as emu  # noqa: E402

@@ -36,7 +36,7 @@ import test_sk70_emu as b70
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
-    "sk71_emu", RAIZ / "tools/idiotsavant/qwen4_looped/sk71_emu.py")
+    "sk71_emu", RAIZ / "tools/idiotsavant/qwen4/sk71_emu.py")
 E = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(E)
 
@@ -435,7 +435,7 @@ def test_fuente_con_q8_igual_a_sk42bf_sobre_la_salida(fuente_en_cpu):
     sk42bf_emu sobre su salida y bf16 (productor fundido = productor + SK-42bf), con
     dos pedidos de T = 8 y uno de relleno; la salida y el resto no cambian."""
     _42 = importlib.util.spec_from_file_location(
-        "sk42bf_emu", RAIZ / "tools/idiotsavant/qwen4_looped/sk42bf_emu.py")
+        "sk42bf_emu", RAIZ / "tools/idiotsavant/qwen4/sk42bf_emu.py")
     q42 = importlib.util.module_from_spec(_42)
     _42.loader.exec_module(q42)
     rng = np.random.default_rng(95)

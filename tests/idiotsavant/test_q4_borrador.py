@@ -33,7 +33,7 @@ import torch
 from safetensors.torch import save_file
 
 _REPO = pathlib.Path(__file__).resolve().parents[2]
-_DIR = _REPO / "tools/idiotsavant/qwen4_looped"
+_DIR = _REPO / "tools/idiotsavant/qwen4"
 CKPT = pathlib.Path(
     os.environ.get(
         "Q4_BORRADOR_CKPT", "/tmp/claude-0/s/377669440716/scratchpad/w_borrador/ckpt"

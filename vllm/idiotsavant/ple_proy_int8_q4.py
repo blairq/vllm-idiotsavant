@@ -18,7 +18,7 @@ es FP8: g = 1):
     [k | v] = bf16((fp32(xq @ q^T) * sx) * s)  SK-56 (el kernel del lm_head int8)
 
 La cuenta sin la placa (``emular``) es la de ``lm_head_int8_q4.emular``; la entrada
-emulada de SK-42bf es ``tools/idiotsavant/qwen4_looped/sk42bf_emu.py``. La aritmetica
+emulada de SK-42bf es ``tools/idiotsavant/qwen4/sk42bf_emu.py``. La aritmetica
 de la conversion vive SOLO aca: la usan el arranque de vLLM y el simulador
 (``simular_w4a8.py --ple-proy int8r``, con g = 1 porque la referencia ya escala las
 filas). Al nivel del modulo solo importa hc_int8_q4, que

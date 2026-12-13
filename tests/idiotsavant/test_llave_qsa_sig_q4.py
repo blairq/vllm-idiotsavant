@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fila ``llave QSA sig`` (tools/idiotsavant/qwen4_looped/llave_qsa_sig_q4.py) sobre
+"""Fila ``llave QSA sig`` (tools/idiotsavant/qwen4/llave_qsa_sig_q4.py) sobre
 registros armados con el formato de sig_q4.py, y la llave ``--qsa-sig`` en llaves_q4.py.
 
 Que garantiza: ok solo si los dos rangos marcaron las 10 capas QSA del tronco y
@@ -19,7 +19,7 @@ import pytest
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import llave_qsa_sig_q4 as ll  # noqa: E402

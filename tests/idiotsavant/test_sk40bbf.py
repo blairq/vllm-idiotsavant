@@ -4,7 +4,7 @@
 Que garantiza
 -------------
 * El residuo actualizado y la entrada normada que escribe el kernel son bit a bit los
-  de ``tools/idiotsavant/qwen4_looped/sk40bbf_emu.py``, con 1, 9 y 36 filas de token,
+  de ``tools/idiotsavant/qwen4/sk40bbf_emu.py``, con 1, 9 y 36 filas de token,
   con salida aparte y en sitio (``ho`` es ``h``). Los logits de inject se leen de z con
   su paso real (272).
 * Sin nada pendiente (fila de ceros con paso 0) el residuo no cambia.
@@ -25,7 +25,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk40bbf_emu as emu  # noqa: E402

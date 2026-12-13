@@ -25,7 +25,7 @@
 // son cuentas propias hechas con esas tres (exp_det, rec_det): nada de __expf ni division. La GEMV
 // va con fma escalar y no con mma: el orden y el redondeo de la suma dentro de una HMMA no estan
 // especificados, y con 9 a 36 filas por paso el costo son los 4 MB de up, no las cuentas. Asi el
-// kernel es bit a bit igual a su emulacion en numpy (tools/idiotsavant/qwen4_looped/sk41_emu.py)
+// kernel es bit a bit igual a su emulacion en numpy (tools/idiotsavant/qwen4/sk41_emu.py)
 // y el SASS no tiene mas salto que el del bucle de canales. Unica salvedad: FTZ.
 //
 // Punto flotante del contrato (por clase del PTX; el bucle de 32 canales cuenta una vez por stream):

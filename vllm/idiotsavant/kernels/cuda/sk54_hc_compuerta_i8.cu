@@ -21,7 +21,7 @@
 // lee la lectura siguiente como logits de la escritura pendiente.
 //
 // Numerica: todo IEEE con redondeo al mas cercano en el orden de arriba; bit a bit igual a su
-// emulacion (tools/idiotsavant/qwen4_looped/sk53_emu.py). Unica salvedad: FTZ.
+// emulacion (tools/idiotsavant/qwen4/sk53_emu.py). Unica salvedad: FTZ.
 // Contrato de punto flotante, el que tiene hoy (declarado despues, sin cambiar el codigo):
 // PTX-FP sk54_hc_compuerta_i8: aritmetica=562 conversion=99 comparacion=8 movimiento=137
 // SASS-FP sk54_hc_compuerta_i8: aritmetica=538 conversion=99

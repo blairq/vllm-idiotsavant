@@ -34,7 +34,7 @@ import pytest
 import torch
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-Q4 = RAIZ / "tools/idiotsavant/qwen4_looped"
+Q4 = RAIZ / "tools/idiotsavant/qwen4"
 FUENTE = RAIZ / "vllm/idiotsavant/kernels/cuda/sk59_ple_conv.cu"
 sys.path.insert(0, str(Q4))
 import llave_ple_conv_q4 as llave  # noqa: E402

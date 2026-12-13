@@ -119,7 +119,7 @@ def test_valida_bajo_el_dispositivo_por_defecto_de_la_carga():
     import sys
 
     raiz = pathlib.Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(raiz / "tools" / "idiotsavant" / "qwen4_looped"))
+    sys.path.insert(0, str(raiz / "tools" / "idiotsavant" / "qwen4"))
     import cuant
 
     plano = a8_q4.validar(_rc(), 2)

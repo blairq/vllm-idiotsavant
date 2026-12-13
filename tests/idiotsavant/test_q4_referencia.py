@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """La referencia capa por capa de Qwen4 contra el modelo entero de transformers.
 
-``tools/idiotsavant/qwen4_looped/referencia.py`` carga una capa por vez desde los
+``tools/idiotsavant/qwen4/referencia.py`` carga una capa por vez desde los
 shards y deja los estados en disco. Con el modelo chico de pesos al azar guardado en
 ``tests/idiotsavant/datos/q4_chico`` (el unico de los tests; lo arma
 ``modelo_chico.py``), que conserva toda la estructura del 35B (4 streams, 2 x [3 GDN +
@@ -50,8 +50,8 @@ DESCARGAS = pathlib.Path(
 
 
 def herramienta(nombre: str):
-    """Un modulo de tools/idiotsavant/qwen4_looped, una sola vez por proceso."""
-    ruta = RAIZ / "tools/idiotsavant/qwen4_looped" / f"{nombre}.py"
+    """Un modulo de tools/idiotsavant/qwen4, una sola vez por proceso."""
+    ruta = RAIZ / "tools/idiotsavant/qwen4" / f"{nombre}.py"
     previo = sys.modules.get(nombre)
     if previo is not None and getattr(previo, "__file__", "") == str(ruta):
         return previo

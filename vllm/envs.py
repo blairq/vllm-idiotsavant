@@ -1477,7 +1477,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Misma salida bit a bit. Apagado: el camino del fork, sin cambios.
     "VLLM_Q4_PLE_SK": lambda: os.getenv("VLLM_Q4_PLE_SK", "0") == "1",
     # Qwen4 (qwen4_exp): la tabla PLE en int4g32m (vllm/idiotsavant/ple_int4g32m.py;
-    # checkpoint de tools/idiotsavant/qwen4_looped/convertir_ple_q4.py). Tiene que
+    # checkpoint de tools/idiotsavant/qwen4/convertir_ple_q4.py). Tiene que
     # coincidir con ple_formato del checkpoint o es error al cargar. La busqueda es
     # SK-90 (vllm/idiotsavant/ple_i4_q4.py; con o sin VLLM_Q4_PLE_SK): si no sirve a
     # la capa, error al armarla.

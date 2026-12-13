@@ -15,7 +15,7 @@
 //   1-7.  los de SK-42bf sobre los bits de x, bit a bit (ver su cabecera)
 //
 // exp_det y rec_det son los de SK-41bf (solo operaciones IEEE, sin ex2/rcp aproximadas): el paso 0
-// es emulable bit a bit (tools/idiotsavant/qwen4_looped/sk61bf_emu.py). Contra Inductor (que hace la
+// es emulable bit a bit (tools/idiotsavant/qwen4/sk61bf_emu.py). Contra Inductor (que hace la
 // sigmoide en fp32 con su exp y redondea una vez a bf16) x difiere a lo sumo en 1 ulp de bf16 cuando
 // la sigmoide cae en el borde de un redondeo (error relativo de sig ~1e-7). Con gate < -80, exp_det
 // recorta y sig queda en sig(-80) ~ 1,8e-35: error absoluto < 2e-35 |a|. FTZ: con --use_fast_math

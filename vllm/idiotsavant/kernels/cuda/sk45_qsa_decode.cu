@@ -3,8 +3,8 @@
 // SK-45 - atencion de decode de la QSA de Qwen/Qwen4-35B-A3B sobre la KV int8 con K y V
 // rotadas, entera de punta a punta y en un lanzamiento. Sucesor de sk44_qsa_decode (copiado
 // de su fuente; sk44 queda como estaba). Forma de una placa con TP=2: 1 cabeza KV y 8 Q.
-// Especificacion bit a bit: tools/idiotsavant/qwen4_looped/sk45_emu.py; formato de la KV:
-// docs/idiotsavant/qwen4_looped/FORMATO_KV.md (lo escribe sk47_qsa_escribir).
+// Especificacion bit a bit: tools/idiotsavant/qwen4/sk45_emu.py; formato de la KV:
+// docs/idiotsavant/qwen4/FORMATO_KV.md (lo escribe sk47_qsa_escribir).
 //
 // PTX-FP sk45_qsa_decode: 0
 // SASS-FP sk45_qsa_decode: 0

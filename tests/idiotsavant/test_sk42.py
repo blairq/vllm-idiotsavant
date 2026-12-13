@@ -4,7 +4,7 @@
 Que garantiza
 -------------
 * El int8 y la escala por fila que escribe el kernel son bit a bit los de
-  ``tools/idiotsavant/qwen4_looped/sk42_emu.py``, con 1, 9 y 36 filas de token. El
+  ``tools/idiotsavant/qwen4/sk42_emu.py``, con 1, 9 y 36 filas de token. El
   camino del int8 es entero (sin modo de redondeo ni FTZ) y la escala son una conversion
   y dos productos IEEE: no hay tolerancia ni salvedad.
 * Lo mismo con los casos de borde: fila de ceros, empates del redondeo, el fp16 mas
@@ -28,7 +28,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk42_emu as emu  # noqa: E402

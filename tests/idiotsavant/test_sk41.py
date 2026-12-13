@@ -4,7 +4,7 @@
 Que garantiza
 -------------
 * La entrada de la subcapa que escribe el kernel es bit a bit la de
-  ``tools/idiotsavant/qwen4_looped/sk41_emu.py``, con 1, 9 y 36 filas de token y z con
+  ``tools/idiotsavant/qwen4/sk41_emu.py``, con 1, 9 y 36 filas de token y z con
   el paso real (272 columnas: 256 de down, 4 de inject y relleno). No hay tolerancia:
   cada cuenta flotante del kernel es una operacion IEEE con redondeo al mas cercano y
   la emulacion las hace en el mismo orden (incluido el arbol de la GEMV).
@@ -32,7 +32,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk41_emu as emu  # noqa: E402

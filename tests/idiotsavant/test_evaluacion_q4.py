@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks of tools/idiotsavant/qwen4_looped/evaluacion (no GPU, no server).
+"""CPU checks of tools/idiotsavant/qwen4/evaluacion (no GPU, no server).
 
 What it guarantees
 ------------------
@@ -26,7 +26,7 @@ import sys
 
 import pytest
 
-Q4 = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"
+Q4 = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"
 sys.path.insert(0, str(Q4))
 
 from evaluacion import servicio  # noqa: E402

@@ -19,7 +19,7 @@ import torch
 
 _RUTA = (
     pathlib.Path(__file__).resolve().parents[2]
-    / "tools/idiotsavant/qwen4_looped/cuant.py"
+    / "tools/idiotsavant/qwen4/cuant.py"
 )
 _spec = importlib.util.spec_from_file_location("q4_cuant", _RUTA)
 cuant = importlib.util.module_from_spec(_spec)

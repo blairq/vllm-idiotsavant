@@ -36,7 +36,7 @@ import torch  # noqa: E402
 from vllm.idiotsavant import qsa_kv_int8_q4 as q4  # noqa: E402
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-Q4 = RAIZ / "tools/idiotsavant/qwen4_looped"
+Q4 = RAIZ / "tools/idiotsavant/qwen4"
 sys.path.insert(0, str(Q4))
 sys.path.insert(0, str(RAIZ / "tests/idiotsavant"))
 import llave_qsa_prefill_q4 as llave  # noqa: E402

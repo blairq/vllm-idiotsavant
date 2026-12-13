@@ -28,7 +28,7 @@ from collections import defaultdict
 import pytest
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4_looped"))
+sys.path.insert(0, str(RAIZ / "tools/idiotsavant/qwen4"))
 import candado_gpu  # noqa: E402
 import llaves_q4  # noqa: E402
 import perfil_analisis_q4 as an  # noqa: E402
@@ -443,7 +443,7 @@ def test_las_funciones_de_revision_existen_en_pruebas_q4():
         modulo, _, nombre = ll.revisar.rpartition(".")
         dueno = importlib.import_module(modulo) if modulo else pruebas_q4
         assert callable(getattr(dueno, nombre)), ll.revisar
-    fuente = (RAIZ / "tools/idiotsavant/qwen4_looped/pruebas_q4.py").read_text()
+    fuente = (RAIZ / "tools/idiotsavant/qwen4/pruebas_q4.py").read_text()
     assert 'os.environ["VLLM_Q4_' not in fuente
 
 

@@ -2,7 +2,7 @@
 """SK-95 (la seleccion de bloques del indexador QSA, determinista, DECISIONES 60) en la
 placa. Va por el panel, nunca con pytest suelto:
 
-    .venv/bin/python tools/idiotsavant/qwen4_looped/lanzar_q4.py pruebas test_sk95.py --fondo
+    .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas test_sk95.py --fondo
 
 Que garantiza
 -------------
@@ -29,7 +29,7 @@ import torch
 
 sys.path.insert(
     0,
-    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"),
+    str(pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4"),
 )
 
 import sk95_emu  # noqa: E402

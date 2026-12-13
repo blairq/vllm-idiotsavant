@@ -28,7 +28,7 @@
 // el reciproco y la raiz inversa son cuentas propias hechas con esas tres (exp_det, rec_det,
 // rsq_det): nada de __expf, rsqrtf ni division, que en el SASS son MUFU con una tabla que no se
 // puede reproducir fuera de la placa, o una rutina con camino lento. Asi el kernel es bit a bit
-// igual a su emulacion en numpy (tools/idiotsavant/qwen4_looped/sk40_emu.py) y el SASS no tiene
+// igual a su emulacion en numpy (tools/idiotsavant/qwen4/sk40_emu.py) y el SASS no tiene
 // saltos. Unica salvedad: FTZ (un intermedio fp32 subnormal va a 0).
 //
 // Punto flotante del contrato (por clase del PTX):

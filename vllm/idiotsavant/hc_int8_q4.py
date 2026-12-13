@@ -3,7 +3,7 @@
 rotados; activaciones bf16.
 
 La aritmetica de la conversion vive SOLO aca: la usan el arranque de vLLM (cache en
-disco), el estudio y el simulador (tools/idiotsavant/qwen4_looped/estudio_hc_int8.py
+disco), el estudio y el simulador (tools/idiotsavant/qwen4/estudio_hc_int8.py
 la carga por ruta, sin importar vllm) y las emulaciones de los kernels. Sin imports de
 vllm al nivel del modulo.
 

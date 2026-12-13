@@ -168,7 +168,7 @@ def test_revisar_router_sk(tmp_path, modo, lineas, ok):
 
     if modo.startswith("mtp") and not (DATOS / "q4-w4-mtp" / "config.json").exists():
         pytest.skip("sin datos/q4-w4-mtp/config.json")
-    sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4_looped"))
+    sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4"))
     import pruebas_q4
 
     log = tmp_path / "servidor.log"
