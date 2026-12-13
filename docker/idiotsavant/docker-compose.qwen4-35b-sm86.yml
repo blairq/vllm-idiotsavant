@@ -12,7 +12,9 @@
 #
 #   docker compose -f docker-compose.qwen4-35b-sm86.yml up -d
 #
-# The image is the same one that serves the 27B (docker/Dockerfile.idiotsavant). The options
+# The image (default ghcr.io/blairq/vllm-idiotsavant:v0.29.0-idiotsavant.2; set
+# VLLM_IDIOTSAVANT_IMAGE for a local build) is the same one that serves the 27B
+# (docker/Dockerfile.idiotsavant). The options
 # are not listed here: the container runs servir_candidata_q4.py, which sets the VLLM_Q4_*
 # options of the decided candidate and the drafter, and execs servir_q4.sh (one list of
 # options, shared with the project's test panel). Same settings as the orchestrator engine:
@@ -25,7 +27,7 @@
 
 services:
   vllm-server:
-    image: ${VLLM_IDIOTSAVANT_IMAGE:?set VLLM_IDIOTSAVANT_IMAGE to an image built from docker/Dockerfile.idiotsavant}
+    image: ${VLLM_IDIOTSAVANT_IMAGE:-ghcr.io/blairq/vllm-idiotsavant:v0.29.0-idiotsavant.2}
     container_name: vllm-idiotsavant-qwen4-35b
     # The n-gram table pinned in RAM (2 x 5.4 GiB) counts in the cgroup and cannot be swapped.
     mem_limit: ${MEM_LIMIT:-32g}

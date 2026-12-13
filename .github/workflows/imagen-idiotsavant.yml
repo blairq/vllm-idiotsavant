@@ -1,0 +1,115 @@
+# Construye docker/Dockerfile.idiotsavant y la sube a ghcr.io/blairq/vllm-idiotsavant.
+# Solo a mano (Actions > imagen-idiotsavant > Run workflow), para no gastar el ancho de
+# banda propio en subir ~15 GB.
+#
+# Disco: la base vllm/vllm-openai:v0.29.0 pesa ~22 GB descomprimida y el Dockerfile la
+# aplana en una sola capa de ~15 GB (FROM scratch + COPY --from=armado / /). En el
+# runner se borran primero los toolsets que no se usan y el estado de Docker (donde
+# buildx guarda la base, el armado y la capa aplanada) se pasa al disco con más lugar
+# libre (/ o /mnt). La imagen se sube directo con --push, sin cargarla en Docker.
+name: imagen-idiotsavant
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag de la imagen (por ejemplo v0.29.0-idiotsavant.2)"
+        required: true
+        type: string
+      latest:
+        description: "Etiquetar también como latest"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: imagen-idiotsavant
+  cancel-in-progress: false
+
+jobs:
+  imagen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      IMAGEN: ghcr.io/blairq/vllm-idiotsavant
+    steps:
+      - name: Validar el tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "tag inválido: $TAG" >&2
+            exit 1
+          fi
+
+      - name: Liberar disco
+        run: |
+          df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost \
+            /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium \
+            /usr/local/lib/node_modules /opt/microsoft /opt/google /opt/az \
+            /usr/lib/jvm /usr/share/miniconda "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune --all --force || true
+          sudo docker builder prune --all --force || true
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile || true
+          df -h / /mnt || true
+
+      - name: Pasar el estado de Docker al disco con más lugar
+        run: |
+          libre_raiz=$(df --output=avail -B1 / | tail -1)
+          libre_mnt=$(df --output=avail -B1 /mnt 2>/dev/null | tail -1 || echo 0)
+          if [ "${libre_mnt:-0}" -gt "$libre_raiz" ]; then
+            sudo systemctl stop docker docker.socket
+            sudo mkdir -p /mnt/docker
+            echo '{"data-root": "/mnt/docker"}' | sudo tee /etc/docker/daemon.json
+            sudo systemctl start docker
+            echo "Docker en /mnt"
+          else
+            echo "Docker queda en /"
+          fi
+          docker info --format '{{.DockerRootDir}}'
+          df -h / /mnt || true
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Construir y subir
+        env:
+          TAG: ${{ inputs.tag }}
+          LATEST: ${{ inputs.latest }}
+        run: |
+          etiquetas=(--tag "$IMAGEN:$TAG")
+          if [ "$LATEST" = "true" ]; then
+            etiquetas+=(--tag "$IMAGEN:latest")
+          fi
+          docker buildx build \
+            --file docker/Dockerfile.idiotsavant \
+            --platform linux/amd64 \
+            --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            "${etiquetas[@]}" \
+            --push \
+            .
+
+      - name: Disco al terminar
+        if: always()
+        run: |
+          df -h / /mnt || true
+          docker buildx du || true
