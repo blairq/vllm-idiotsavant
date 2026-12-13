@@ -20,7 +20,7 @@
 
 services:
   vllm-server:
-    image: ${VLLM_IDIOTSAVANT_IMAGE:-ghcr.io/blairq/vllm-idiotsavant:v0.29.0-idiotsavant.1}
+    image: ${VLLM_IDIOTSAVANT_IMAGE:-ghcr.io/blairq/vllm-idiotsavant:latest}
     container_name: vllm-idiotsavant-27b
     # No swap. 26 GB covers the 8 GiB RAM KV tier (L2); the host needs ~32 GB of RAM.
     mem_limit: ${MEM_LIMIT:-26g}
@@ -202,7 +202,7 @@ services:
 
   # One-off service (not started by `up`): clears torch.compile, Inductor, Triton and PTX caches.
   clear-caches:
-    image: ${VLLM_IDIOTSAVANT_IMAGE:-ghcr.io/blairq/vllm-idiotsavant:v0.29.0-idiotsavant.1}
+    image: ${VLLM_IDIOTSAVANT_IMAGE:-ghcr.io/blairq/vllm-idiotsavant:latest}
     profiles: [maintenance]
     network_mode: none
     volumes:

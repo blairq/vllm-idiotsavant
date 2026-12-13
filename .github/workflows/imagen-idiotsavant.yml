@@ -20,7 +20,7 @@ on:
         description: "Etiquetar también como latest"
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
