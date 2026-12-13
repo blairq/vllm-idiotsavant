@@ -1,11 +1,11 @@
 # vllm-idiotsavant serving qwen4-35b-a3b-idiotsavant (W4A8) with its DFlash2 drafter
 # on 2x RTX 3090 (sm_86), tensor parallel 2.
 #
-#   https://huggingface.co/BlairQ/qwen4-35b-a3b-idiotsavant   (checkpoint, cabeza/, dflash2/)
+#   https://huggingface.co/BlairQ/qwen4-35b-a3b-idiotsavant_sm_86   (checkpoint, cabeza/, dflash2/)
 #
 # The model is read from a local folder (MODEL_DIR). Download it once:
 #
-#   hf download BlairQ/qwen4-35b-a3b-idiotsavant --local-dir ./models/qwen4-35b-a3b-idiotsavant
+#   hf download BlairQ/qwen4-35b-a3b-idiotsavant_sm_86 --local-dir ./models/qwen4-35b-a3b-idiotsavant
 #
 # then, with this file in a folder (optionally with a .env; the default API key is
 # "idiotsavantftw"):
