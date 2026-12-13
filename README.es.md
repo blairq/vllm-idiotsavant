@@ -12,7 +12,9 @@
 <p align="center">
 vLLM v0.29.0 con las optimizaciones para servir
 <a href="https://huggingface.co/BlairQ/qwen3.8_27b_idiotSavant_sm_86"><b>qwen3.8_27b_idiotSavant_sm_86</b></a>
-en 2× RTX 3090 (sm_86), configurado solo con flags de vLLM.
+y
+<a href="https://huggingface.co/BlairQ/qwen4-35b-a3b-idiotsavant_sm_86"><b>qwen4-35b-a3b-idiotsavant_sm_86</b></a>
+en 2× RTX 3090 (sm_86). Una sola imagen de Docker, <code>ghcr.io/blairq/vllm-idiotsavant</code>, sirve los dos.
 </p>
 
 <p align="center"><b>¿Solo querés ponerlo a andar? <a href="#arranque-rápido">Ir al arranque rápido</a></b> (instalar, bajar, arrancar y probar, todo copiar y pegar).</p>
@@ -21,12 +23,19 @@ en 2× RTX 3090 (sm_86), configurado solo con flags de vLLM.
 
 ## Para qué sirve (y para qué no)
 
-Este fork existe para un único modelo:
-**[BlairQ/qwen3.8_27b_idiotSavant_sm_86](https://huggingface.co/BlairQ/qwen3.8_27b_idiotSavant_sm_86)**
-(Qwen3.8-27B sin censura en W4, con el residuo rotado) y su borrador
-**[BlairQ/qwen3.8_27b_idiotSavant_sm_86_dflash2](https://huggingface.co/BlairQ/qwen3.8_27b_idiotSavant_sm_86_dflash2)**.
+Este fork existe para dos modelos:
+
+- **[BlairQ/qwen3.8_27b_idiotSavant_sm_86](https://huggingface.co/BlairQ/qwen3.8_27b_idiotSavant_sm_86)**
+  (Qwen3.8-27B sin censura en W4, con el residuo rotado) y su borrador
+  **[BlairQ/qwen3.8_27b_idiotSavant_sm_86_dflash2](https://huggingface.co/BlairQ/qwen3.8_27b_idiotSavant_sm_86_dflash2)**;
+- **[BlairQ/qwen4-35b-a3b-idiotsavant_sm_86](https://huggingface.co/BlairQ/qwen4-35b-a3b-idiotsavant_sm_86)**
+  (Qwen4-35B-A3B MoE sin censura con el LoRA rdsm, W4A8 con KV, cabeza e hiperconexiones en int8,
+  tabla de n-gramas en int4 y su borrador DFlash2 dentro del repo). Su camino va detrás de opciones
+  `VLLM_Q4_*` apagadas por defecto, así que no toca al 27B.
+
 No es un vLLM de uso general: con otro checkpoint, en el mejor caso no aporta nada; en el peor, da
-basura. Las razones:
+basura. Las razones, para el 27B (el Qwen4 sigue las mismas ideas con sus propios kernels; ver
+[su tarjeta](https://huggingface.co/BlairQ/qwen4-35b-a3b-idiotsavant_sm_86)):
 
 - **Los pesos viven en una base rotada.** El checkpoint se cuantizó con el residuo rotado por
   Hadamard (estilo QuaRot): `down_proj` espera su entrada multiplicada por un Hadamard de bloques de
@@ -422,6 +431,33 @@ docker compose -f docker-compose.qwen38-27b-sm86.yml logs -f vllm-server   # log
 docker compose -f docker-compose.qwen38-27b-sm86.yml down                  # parar
 docker compose -f docker-compose.qwen38-27b-sm86.yml run --rm clear-caches # limpiar caches JIT (con el servidor parado)
 ```
+
+### Arranque rápido: Qwen4-35B-A3B
+
+Mismos requisitos y pasos 1–3 de arriba (también pide **~32 GB de RAM**: la tabla de n-gramas en
+int4 vive en memoria fijada del host). Un modelo por vez: cada uno ocupa las dos placas.
+
+```bash
+mkdir -p ~/idiotsavant && cd ~/idiotsavant
+hf download BlairQ/qwen4-35b-a3b-idiotsavant_sm_86 --local-dir ./models/qwen4-35b-a3b-idiotsavant
+curl -fsSLO https://raw.githubusercontent.com/blairq/vllm-idiotsavant/main/docker/idiotsavant/docker-compose.qwen4-35b-sm86.yml
+docker compose -f docker-compose.qwen4-35b-sm86.yml up -d
+until curl -sf http://localhost:8000/health > /dev/null; do sleep 10; done; echo "listo"
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer idiotsavantftw" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "q4",
+       "messages": [{"role": "user", "content": "¿Cuál es la capital de Francia? Respondé en una oración."}],
+       "reasoning_effort": "off",
+       "max_tokens": 64}'
+```
+
+Nombre del modelo `q4`, la plantilla de chat oficial del Qwen4 (sin `--chat-template`),
+`reasoning_effort` `off`, `low`, `high` o `xhigh`, 450.000 tokens por pedido, 6 pedidos a la vez,
+DFlash2 con 5 tokens de borrador. El primer arranque compila los kernels PTX dentro del contenedor
+(unos minutos, quedan en `./cache`). Detalles:
+[`docker/idiotsavant/docker-compose.qwen4-35b-sm86.yml`](docker/idiotsavant/docker-compose.qwen4-35b-sm86.yml)
+y la [tarjeta del modelo](https://huggingface.co/BlairQ/qwen4-35b-a3b-idiotsavant_sm_86).
 
 ## Desarrollo
 

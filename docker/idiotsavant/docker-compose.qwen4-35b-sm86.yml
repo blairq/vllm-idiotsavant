@@ -1,4 +1,4 @@
-# vllm-idiotsavant serving qwen4-35b-a3b-idiotsavant (W4A8) with its DFlash2 drafter
+# vllm-idiotsavant serving qwen4-35b-a3b-idiotsavant_sm_86 (W4A8) with its DFlash2 drafter
 # on 2x RTX 3090 (sm_86), tensor parallel 2.
 #
 #   https://huggingface.co/BlairQ/qwen4-35b-a3b-idiotsavant_sm_86   (checkpoint, cabeza/, dflash2/)
