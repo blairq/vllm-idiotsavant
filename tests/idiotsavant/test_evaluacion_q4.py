@@ -10,10 +10,16 @@ What it guarantees
 * The extra loop judgment flags repeated empty-argument calls (not tools without
   required arguments) and the degenerate escapes of the captured gen_catalog.cjs.
 * The opencode penalty sweep parses its steps and refuses bad or repeated ones.
+* The HF folder and the benchmark harness checkout come from Q4_REPO_HF and
+  Q4_GENESIS (default under the home folder), not from a fixed path.
+* velocidad_q4's prefill prompt has exactly the asked length, keeps the end of the
+  chat turn and starts with its own tag (no prefix-cache hit between requests); the
+  service refuses a ``--borrador`` folder without weights.
 
 Runs through the panel: ``lanzar_q4.py pruebas --tanda evaluacion --cpu --fondo``.
 """
 
+import importlib
 import json
 import pathlib
 import sys
@@ -23,6 +29,8 @@ import pytest
 Q4 = pathlib.Path(__file__).resolve().parents[2] / "tools/idiotsavant/qwen4_looped"
 sys.path.insert(0, str(Q4))
 
+from evaluacion import servicio  # noqa: E402
+from evaluacion.borrador import velocidad_q4  # noqa: E402
 from evaluacion.card import card_q4  # noqa: E402
 from evaluacion.lora import lora_q4  # noqa: E402
 from evaluacion.opencode import bucles  # noqa: E402
@@ -87,6 +95,51 @@ def test_loop_judgment_empty_args_and_degenerate_text():
     cjs = (Q4 / "evaluacion/opencode/cajas/degenerado/gen_catalog.cjs").read_text()
     assert bucles.escapes_degenerados(cjs)
     assert bucles.escapes_degenerados("const a = 'x\\n';\n") is None
+
+
+def test_machine_paths_come_from_the_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("Q4_REPO_HF", str(tmp_path / "hf"))
+    monkeypatch.setenv("Q4_GENESIS", str(tmp_path / "genesis"))
+    try:
+        assert importlib.reload(lora_q4).HF == tmp_path / "hf"
+        assert importlib.reload(card_q4).GENESIS == tmp_path / "genesis"
+        monkeypatch.delenv("Q4_REPO_HF")
+        monkeypatch.delenv("Q4_GENESIS")
+        assert importlib.reload(lora_q4).HF == (
+            pathlib.Path.home() / "Proyectos/hf/qwen4-35b-a3b-idiotsavant")
+        assert importlib.reload(card_q4).GENESIS == (
+            pathlib.Path.home() / "Proyectos/genesis-vllm-patches")
+    finally:
+        monkeypatch.undo()
+        importlib.reload(lora_q4)
+        importlib.reload(card_q4)
+
+
+def test_prefill_prompt_has_the_exact_length_and_its_own_tag():
+    def tokenizar(texto):
+        return [ord(c) for c in f"<user>{texto}</user><assistant>"]
+
+    doc = "A design document. " * 20
+    a = velocidad_q4.armar_prefill(tokenizar, 28_000, "measured x", doc)
+    b = velocidad_q4.armar_prefill(tokenizar, 28_000, "warm-up x", doc)
+    assert len(a) == len(b) == 28_000
+    assert a[:20] != b[:20]
+    assert a[-8:] == tokenizar("")[-8:]
+
+
+def test_service_refuses_a_drafter_without_weights(tmp_path):
+    modelo = tmp_path / "modelo"
+    for rel in ("config.json", "model.safetensors.index.json", "tokenizer_config.json",
+                "cabeza/lm_head_int8rg.safetensors", "cabeza/lm_head_int8rg.json",
+                "cabeza/hess_lm_head.pt.json", "dflash2/config.json",
+                "dflash2/model.safetensors"):
+        (modelo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (modelo / rel).write_text("{}")
+    otro = tmp_path / "borrador"
+    otro.mkdir()
+    (otro / "config.json").write_text("{}")
+    with pytest.raises(SystemExit, match="model.safetensors"):
+        servicio.preparar(modelo, tmp_path, 450_000, 6, borrador=otro)
 
 
 def test_sweep_steps():

@@ -11,7 +11,7 @@ resultados, en `datos/t/evaluacion/gemini_2026-12-11/`).
 | `lora/lora_q4.py` | `mezclar` LoRAs sobre `q4-base`, `armar` la carpeta servible `-ple4` y `verificar`la |
 | `opencode/` | RPG de consola y batería anti-bucle (10 sesiones en 5 agentes) como tareas de `opencode_q4.py --conjunto evaluacion`; `bucles.py` suma al juez de `opencode_juez.py` los argumentos vacíos repetidos y el texto degenerado; `cajas/` son los archivos fijos que se copian a cada sesión |
 | `card/card_q4.py` | preguntas cortas y benchmarks del card (harness de Genesis) con xhigh y tope 200.000; `analizar` vuelve a sacar las filas |
-| `borrador/velocidad_q4.py` | aceptación del borrador y tok/s con 1 a 6 pedidos a la vez (en inglés) |
+| `borrador/velocidad_q4.py` | aceptación del borrador y tok/s con 1 a 6 pedidos a la vez (en inglés), y prefill de 28k y 57k tokens; `--borrador` sirve otro DFlash2 |
 
 Se reusan `opencode_q4.py` (caja, relevo, config derivada sin tocar la del dueño),
 `opencode_tareas.py`, `opencode_juez.py`, `pruebas_q4.py` (`levantar`, `Servidor`,

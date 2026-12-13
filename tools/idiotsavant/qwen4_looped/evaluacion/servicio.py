@@ -75,22 +75,28 @@ def revisar_carpeta(modelo: pathlib.Path) -> list[str]:
 
 
 def preparar(modelo: pathlib.Path, datos: pathlib.Path, max_len: int, seqs: int,
-             k: int = ENGINE["k"], sin: str = ENGINE["sin"]
+             k: int = ENGINE["k"], sin: str = ENGINE["sin"],
+             borrador: pathlib.Path | None = None
              ) -> tuple[argparse.Namespace, tuple[str, ...]]:
     """Pone en el entorno lo del engine sobre ``modelo`` y devuelve (argumentos de
     las llaves, argumentos extra de ``vllm serve``). Corta si algo no se puede
-    servir (las mismas validaciones de ``llaves_q4``)."""
+    servir (las mismas validaciones de ``llaves_q4``). ``borrador``: otra carpeta
+    DFlash2 en vez de ``<modelo>/dflash2`` (con ``config.json`` y
+    ``model.safetensors``)."""
     import pruebas_q4
     import servir_candidata_q4
 
     faltan = revisar_carpeta(modelo)
+    if borrador is not None:
+        faltan += [str(borrador / x) for x in ("config.json", "model.safetensors")
+                   if not (borrador / x).exists()]
     if faltan:
         raise SystemExit(f"{modelo} no es una carpeta servible: faltan {faltan}")
     ap = argparse.ArgumentParser()
     ap.add_argument("modo")
     llaves_q4.agregar(ap, con_borrador=True)
     a = ap.parse_args(["dflash", "--llaves-candidata", "--modelo", str(modelo),
-                       "--borrador", str(modelo / "dflash2")])
+                       "--borrador", str(borrador or modelo / "dflash2")])
     llaves_q4.aplicar_candidata(a, datos)
     a.quitadas = servir_candidata_q4.quitar(a, sin)
     llaves_q4.prender(a, False, datos)

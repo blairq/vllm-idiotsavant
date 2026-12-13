@@ -38,7 +38,10 @@ sys.path.insert(0, str(AQUI.parents[1]))
 import candado_gpu  # noqa: E402
 from panel_q4 import Panel, al_fondo, correr_paso  # noqa: E402
 
-GENESIS = pathlib.Path("/home/usuario/Proyectos/genesis-vllm-patches")
+# El checkout del harness de benchmarks (Q4_GENESIS; por defecto
+# ~/Proyectos/genesis-vllm-patches).
+GENESIS = pathlib.Path(os.environ.get(
+    "Q4_GENESIS", pathlib.Path.home() / "Proyectos" / "genesis-vllm-patches"))
 PYTHON_SISTEMA = "/usr/bin/python3"
 BENCHS = ("ifbench", "gpqa", "livecodebench")  # nombres de run_suite.TEXT
 MARGEN_PROMPT = 16_384

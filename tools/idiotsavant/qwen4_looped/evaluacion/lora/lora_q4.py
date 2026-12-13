@@ -40,7 +40,10 @@ sys.path.insert(0, str(AQUI.parents[1]))
 
 import candado_gpu  # noqa: E402
 
-HF = pathlib.Path("/home/usuario/Proyectos/hf/qwen4-35b-a3b-idiotsavant")
+# La carpeta del repo de Hugging Face (Q4_REPO_HF; por defecto ~/Proyectos/hf/...).
+HF = pathlib.Path(os.environ.get(
+    "Q4_REPO_HF",
+    pathlib.Path.home() / "Proyectos" / "hf" / "qwen4-35b-a3b-idiotsavant"))
 PROTEGIDAS = ("q4-w4r368", "q4-base", "q4-bf16", "q4-heretic")
 REF = "q4-w4r368"
 PLE4 = "q4-w4r368-ple4"
