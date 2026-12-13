@@ -18,6 +18,10 @@ RUN pip install --no-cache-dir pandas scipy xxhash
 
 COPY vllm/ ${SITE}/vllm/
 
+# Qwen4 (docker-compose.qwen4-35b-sm86.yml): el lanzador de la candidata
+# (servir_candidata_q4.py -> servir_q4.sh) y lo que importa. El 27B no lo usa.
+COPY tools/idiotsavant/qwen4_looped/ /opt/vllm-idiotsavant/tools/idiotsavant/qwen4_looped/
+
 # Marlin W4A8 con escalas int16 (PN130): extensión propia, compilada acá para sm_86.
 RUN TORCH_CUDA_ARCH_LIST=8.6 python3 -c \
     "from vllm.idiotsavant import marlin_s16; print(marlin_s16.construir())"

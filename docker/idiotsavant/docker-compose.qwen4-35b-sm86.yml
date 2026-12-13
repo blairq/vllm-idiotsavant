@@ -1,0 +1,108 @@
+# vllm-idiotsavant serving qwen4-35b-a3b-idiotsavant (W4A8) with its DFlash2 drafter
+# on 2x RTX 3090 (sm_86), tensor parallel 2.
+#
+#   https://huggingface.co/BlairQ/qwen4-35b-a3b-idiotsavant   (checkpoint, cabeza/, dflash2/)
+#
+# The model is read from a local folder (MODEL_DIR). Download it once:
+#
+#   hf download BlairQ/qwen4-35b-a3b-idiotsavant --local-dir ./models/qwen4-35b-a3b-idiotsavant
+#
+# then, with this file in a folder (optionally with a .env; the default API key is
+# "idiotsavantftw"):
+#
+#   docker compose -f docker-compose.qwen4-35b-sm86.yml up -d
+#
+# The image is the same one that serves the 27B (docker/Dockerfile.idiotsavant). The options
+# are not listed here: the container runs servir_candidata_q4.py, which sets the VLLM_Q4_*
+# options of the decided candidate and the drafter, and execs servir_q4.sh (one list of
+# options, shared with the project's test panel). Same settings as the orchestrator engine:
+# the candidate minus ple_vram (the n-gram table lives in pinned RAM), 450k context,
+# 6 concurrent requests, K=5 drafter, agent mode (qwen4 tool and reasoning parsers),
+# prefix caching and the int8 lm_head of cabeza/.
+#
+# The first start compiles torch.compile graphs and the PTX kernels with nvcc (several
+# minutes); they are cached in CACHE_DIR.
+
+services:
+  vllm-server:
+    image: ${VLLM_IDIOTSAVANT_IMAGE:?set VLLM_IDIOTSAVANT_IMAGE to an image built from docker/Dockerfile.idiotsavant}
+    container_name: vllm-idiotsavant-qwen4-35b
+    # The n-gram table pinned in RAM (2 x 5.4 GiB) counts in the cgroup and cannot be swapped.
+    mem_limit: ${MEM_LIMIT:-32g}
+    memswap_limit: ${MEM_LIMIT:-32g}
+    ulimits:
+      memlock: -1                      # pinned RAM (cudaHostRegister)
+    ports:
+      - "${PORT:-8000}:8320"
+    volumes:
+      - ${MODEL_DIR:-./models/qwen4-35b-a3b-idiotsavant}:/models/qwen4-35b-a3b-idiotsavant:ro
+      - &cache_vllm ${CACHE_DIR:-./cache}/vllm:/root/.cache/vllm
+      - &cache_triton ${CACHE_DIR:-./cache}/triton:/root/.triton/cache
+      - &cache_flashinfer ${CACHE_DIR:-./cache}/flashinfer:/root/.cache/flashinfer
+      - &cache_inductor ${CACHE_DIR:-./cache}/torchinductor:/root/.cache/torchinductor
+      - &cache_hf ${CACHE_DIR:-./cache}/huggingface:/root/.cache/huggingface  # trust-remote-code modules
+    environment:
+      # Read by servir_candidata_q4.py / servir_q4.sh
+      - SIN_VENV=1                     # python, vllm and nvcc of the image
+      - DATOS=/root/.cache/vllm/idiotsavant/datos   # scratch folder of the launcher
+      - Q4_MODELO=/models/qwen4-35b-a3b-idiotsavant
+      - Q4_BORRADOR=${DRAFT_MODEL:-/models/qwen4-35b-a3b-idiotsavant/dflash2}
+      - Q4_TAP_HC=                     # empty: the tap declared in the drafter's config
+      - TOKENIZADOR=/models/qwen4-35b-a3b-idiotsavant
+      - AGENTE=1                       # --enable-auto-tool-choice, qwen4 tool and reasoning parsers
+      - PUERTO=8320
+      - MAX_LEN=${MAX_LEN:-450000}
+      - Q4_MAX_NUM_SEQS=${MAX_NUM_SEQS:-6}
+      - Q4_NUM_SPEC_TOKENS=${NUM_SPEC_TOKENS:-5}
+      - Q4_SIN=ple_vram                # n-gram table in pinned RAM instead of VRAM
+      - HOME=/root
+      - VLLM_CACHE_ROOT=/root/.cache/vllm
+      - TRITON_CACHE_DIR=/root/.triton/cache
+      - TORCHINDUCTOR_CACHE_DIR=/root/.cache/torchinductor
+      - HF_HUB_OFFLINE=1               # everything is local
+      - VLLM_NO_USAGE_STATS=1
+      - NVIDIA_VISIBLE_DEVICES=all
+      - VLLM_API_KEY=${VLLM_API_KEY:-idiotsavantftw}
+    # Healthy means it actually generates, not just that /health answers.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          n=$$(curl -sf -m 120 http://localhost:8320/v1/completions
+          -H 'Content-Type: application/json'
+          -H "Authorization: Bearer $${VLLM_API_KEY}"
+          -d '{"model":"qwen4_35b_a3b_idiotSavant_sm_86","prompt":"The capital of France is","max_tokens":16,"temperature":0}'
+          | python3 -c "import sys,json;print(json.load(sys.stdin)['usage']['completion_tokens'])"
+          2>/dev/null) && [ "$${n:-0}" -gt 5 ]
+      interval: 60s
+      timeout: 130s
+      retries: 2
+      start_period: 3600s
+    restart: unless-stopped
+    shm_size: "16gb"
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    working_dir: /opt/vllm-idiotsavant
+    entrypoint:
+      - python3
+      - /opt/vllm-idiotsavant/tools/idiotsavant/qwen4_looped/servir_candidata_q4.py
+      - dflash
+      - --
+    command:
+      # Extra vllm serve arguments, after those of servir_q4.sh (the last one wins).
+      - --served-model-name
+      - qwen4_35b_a3b_idiotSavant_sm_86
+      - q4
+      - --max-num-seqs
+      - "${MAX_NUM_SEQS:-6}"
+      - --enable-prefix-caching
+      - --host
+      - "0.0.0.0"
+      - --api-key
+      - "${VLLM_API_KEY:-idiotsavantftw}"

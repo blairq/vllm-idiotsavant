@@ -122,7 +122,14 @@ def datos(desde: pathlib.Path | None = None) -> pathlib.Path:
     donde se corre hay OTRA carpeta ``datos`` (la que daba esa cuenta), hay dos
     candidatos y se corta: hay que pasar lo que tenga a la verdadera y sacarla."""
     desde = (desde or pathlib.Path(__file__)).resolve()
-    propia = proyecto(desde) / "datos"
+    try:
+        propia = proyecto(desde) / "datos"
+    except RuntimeError:
+        # Sin arbol de git (la imagen de docker/Dockerfile.idiotsavant): DATOS, la
+        # misma variable que lee servir_q4.sh.
+        if os.environ.get("DATOS"):
+            return pathlib.Path(os.environ["DATOS"])
+        raise
     vecina = _arbol(desde).parent / "datos"
     if vecina.resolve() != propia.resolve() and vecina.is_dir():
         raise RuntimeError(
