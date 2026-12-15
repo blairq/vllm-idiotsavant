@@ -1724,7 +1724,10 @@ def test_rechazo_block_c_r_u(_log1p_en_el_interprete, monkeypatch):
         # sin buffers pedidos, el mismo resultado (el dict no cambia nada)
         smp0, ns0 = rsu.rejection_sample(tgt, dl, ds, cu, pos, idx, exp_idx, exp_pos,
                                          temp, seeds, P, use_block_verification=True)
-        assert torch.equal(smp0, smp) and torch.equal(ns0, ns)
+        # (sampled despues de num_sampled es memoria sin escribir: no se compara)
+        assert torch.equal(ns0, ns)
+        for r_ in range(n):
+            assert torch.equal(smp0[r_, :ns[r_]], smp[r_, :ns[r_]]), r_
         cP, RP, uP = (torch.full((n, P), float("nan")) for _ in range(3))
         for r_ in range(n):
             e, a, nd = int(idx[r_]), int(cu[r_]), drafts[r_]
