@@ -36,6 +36,8 @@ def _tam() -> int:
 DIN = 0           # filas del anillo dinamico por rango (0 = fase 1)
 _HECHO = False
 _din: dict = {}
+# [Q4 vivo] memoria corta (vivo/memoria.py): reemplaza get_top_k_tokens sin PN159
+EMPUJE = None
 _ORDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos", "pn159_orden.npy")
 
 
@@ -337,7 +339,11 @@ def top_k(proc, lm_head, hidden_states: torch.Tensor, k: int):
     """Reemplaza ``proc.get_top_k_tokens(lm_head, hidden_states, k)`` (mismo contrato: ids globales int64
     y valores fp32 con escala y soft cap)."""
     if getattr(lm_head, "pn159_w", None) is None:
+        if EMPUJE is not None:
+            return EMPUJE(proc, lm_head, hidden_states, k)
         return proc.get_top_k_tokens(lm_head, hidden_states, k)
+    if EMPUJE is not None:
+        raise RuntimeError("VLLM_Q4_VIVO_MEMORIA: no con el vocabulario recortado")
     from vllm.distributed import tensor_model_parallel_all_gather
     from vllm.model_executor.layers.logits_processor import _topk
 

@@ -365,6 +365,13 @@ LLAVES = (
           "pedidos en el grupo vivo; prende --vivo)",
           "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
           entorno=(("VLLM_Q4_VIVO_CONTROL", "0"),), modos=("dflash",)),
+    Llave("--vivo-memoria", "VLLM_Q4_VIVO_MEMORIA", "vivo_memoria",
+          "servir con VLLM_Q4_VIVO_MEMORIA=1 (memoria corta del borrador: ventana "
+          "de lo emitido por pedido y empujon beta en la cabeza antes de los 16 "
+          "candidatos, por /vivo/memoria; con beta 0 no cambia la salida; prende "
+          "--vivo)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
+          modos=("dflash",)),
     Llave("--vivo-dir-prueba", "VLLM_Q4_VIVO_DIR", "vivo_dir_prueba",
           "servir con VLLM_Q4_VIVO_DIR=datos/t/borrador_vivo/pruebas (las corridas de "
           "una prueba aparte de las del engine; prende --vivo)",

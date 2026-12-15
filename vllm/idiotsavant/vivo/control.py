@@ -117,6 +117,8 @@ def preparar_borrador(spec) -> None:
         "pares": torch.zeros(n, p, K, K, dtype=torch.float16, device=dev),
     }
     adaptador.preparar(spec)
+    if opciones.memoria():
+        memoria.instalar(spec)
 
 
 def copiar_estado(spec, h: torch.Tensor, num_reqs: int) -> None:
@@ -199,6 +201,11 @@ def posiciones(speculator=None, vllm_config=None) -> int:
         raise RuntimeError(f"VLLM_Q4_VIVO: posiciones del borrador {p} (van de 1 a "
                            f"{opciones.POSICIONES_MAX}; hace falta DFlash2)")
     return int(p)
+
+
+def _memoria_instalada() -> bool:
+    """La cabeza del borrador pasa por ``memoria.top_k``."""
+    return memoria.instalada()
 
 
 def _tau_instalada() -> bool:
@@ -659,9 +666,8 @@ class Vivo:
             "minp_m": self.minp_req[seguro],
         }
         if self.mem is not None:
-            fuentes.update({"mem_prop": self.mem.prop[seguro],
-                            "mem_tipo": self.mem.tipo[seguro].view(torch.uint8),
-                            "mem_beta": self.mem.beta[seguro]})
+            fuentes.update({"mem_beta": self.mem.wc_req[seguro],
+                            "mem_umbral": self.mem.umbral_req[seguro]})
         info = {"req_ids": list(input_batch.req_ids[:n]),
                 "idx": np.asarray(input_batch.idx_mapping_np[:n]).copy(),
                 "paso": self.paso, "t_ns": time.time_ns()}
@@ -864,9 +870,8 @@ class Vivo:
                 "minp_m": ((mr, P), torch.float32),
                 "pen_prompt": ((mr, P, K), torch.uint8),
                 "pen_cuenta": ((mr, P, K), torch.int16),
-                **({"mem_prop": ((mr, P), torch.int32),
-                    "mem_tipo": ((mr, P), torch.uint8),
-                    "mem_beta": ((mr, P), torch.float32)}
+                **({"mem_beta": ((mr, P, K), torch.float32),
+                    "mem_umbral": ((mr, P), torch.float32)}
                    if self.mem is not None else {}),
             }, RANURAS_COPIA)
             if nivel >= 2:
@@ -1071,29 +1076,29 @@ class Vivo:
                 self.temp.minp[:] = 1.0
                 alfa[:] = 0.0
                 if mem is not None:
-                    mem.par[:] = 0.0
-                    mem.uno[:] = 0.0
+                    mem.beta[:] = 0.0
+                    mem.dec[:] = 0.0
 
             return cambio, antes, despues
         if tipo == "memoria":
             mem = self.mem
-            if mem is None:
+            if mem is None or not _memoria_instalada():
                 raise Rechazo("memoria: la memoria corta no esta instalada "
-                              "(VLLM_Q4_VIVO_MEMORIA=1)")
+                              "(VLLM_Q4_VIVO_MEMORIA=1 con el borrador DFlash2)")
             ts = self._tramos(o)
             nuevos: dict[str, np.ndarray] = {}
             recortados: dict[str, list[int]] = {}
-            for k in memoria.TIPOS:
+            for k in memoria.CAMPOS:
                 if o.get(k) is None:
                     continue
                 try:
-                    v = memoria.validar(o[k], self.P)
+                    v = memoria.validar(o[k], self.P, k)
                 except ValueError as e:
-                    raise Rechazo(f"{k}: {e}") from None
-                nuevos[k], recortados[k] = memoria.recortar(v)
+                    raise Rechazo(str(e)) from None
+                nuevos[k], recortados[k] = memoria.recortar(v, k)
             if not nuevos:
-                raise Rechazo("memoria: va par y/o uno (beta por posicion)")
-            host = {"par": mem.par, "uno": mem.uno}
+                raise Rechazo("memoria: va beta y/o decaimiento (por posicion)")
+            host = mem.host()
             antes = {k: {opciones.TRAMOS[t]: host[k][t].tolist() for t in ts}
                      for k in nuevos}
             despues = {k: {opciones.TRAMOS[t]: v.tolist() for t in ts}
@@ -1168,7 +1173,7 @@ class Vivo:
                              list(ad.norma), list(ad.rango)),
                     "AB": None,
                     "mem": (None if self.mem is None
-                            else (self.mem.par.copy(), self.mem.uno.copy()))}
+                            else (self.mem.beta.copy(), self.mem.dec.copy()))}
         if o.get("tipo") == "ranura":
             s = o["ranura"]
             guardado["AB"] = (s, ad.A[s].cpu().clone(), ad.B[s].cpu().clone())
@@ -1196,7 +1201,7 @@ class Vivo:
             ad.A[s].copy_(A)
             ad.B[s].copy_(B)
         if g["mem"] is not None:
-            self.mem.par[:], self.mem.uno[:] = g["mem"]
+            self.mem.beta[:], self.mem.dec[:] = g["mem"]
         self._subir()
         self._deshacer = None
         return {"rango": self.rango, "deshecho": True, "suma": self.suma(),

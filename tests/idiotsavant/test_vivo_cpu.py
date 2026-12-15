@@ -1700,15 +1700,20 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
     """Memoria corta (``memoria.py``): la ventana de cada pedido es exactamente lo
     emitido (los ultimos N, sin el prompt), igual en los dos rangos; vuelve con lo
     generado tras un desalojo; las filas sin pedido no tocan a nadie; las cuentas
-    comparan la propuesta con lo emitido por posicion; beta por orden con suma,
-    recorte, control en 0, deshacer y neutro. Apagada: ni ventana ni orden."""
-    from vllm.idiotsavant.vivo import control, opciones
+    comparan lo que eligio la cabeza con lo emitido por posicion; beta y
+    decaimiento por orden con suma, recorte, control en 0, deshacer y neutro.
+    Apagada: ni ventana ni orden."""
+    from vllm.idiotsavant import vocab_borrador
+    from vllm.idiotsavant.vivo import control, memoria, opciones
 
+    # lo que instala preparar_borrador vuelve al salir de la prueba
+    monkeypatch.setattr(vocab_borrador, "EMPUJE", None)
+    monkeypatch.setattr(memoria, "_instalada", False)
     P, N = 3, 32
     apagada = control.Vivo(4, torch.device("cpu"), 0, _borrador_falso(p=P), None)
     assert apagada.mem is None
     assert "rechazo" in apagada.aplicar({"tipo": "memoria", "tramos": [0],
-                                         "par": [1.0] * P})
+                                         "beta": [1.0] * P})
     monkeypatch.setenv("VLLM_Q4_VIVO_MEMORIA", "1")
     monkeypatch.setenv("VLLM_Q4_VIVO_MEMORIA_N", str(N))
     rangos = [control.Vivo(4, torch.device("cpu"), r, _borrador_falso(p=P), None)
@@ -1745,28 +1750,30 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
     rangos[0].agregar(0, viv0, [1, 2], 2, _sp())
     assert m0.ventana(0) == ([], []) and int(m0.largo[0]) == 0
 
-    # cuentas: pedido 1 (vivo, tramo respuesta) propuso por par en 0 y por palabra
-    # en 1; el 2 (control) propuso en 0; emite 2 en el 1 y 1 en el 2
+    # cuentas: el pedido 1 (vivo) tenia candidatos en las 3 posiciones; emite 2
+    # tokens: el 0 esta en los 16 con w > 0 y por debajo del umbral (entro por
+    # beta), el 1 no esta en los 16 pero si en la ventana. El 2 (control) no tenia
+    # borrador: no cuenta.
     m0.cuentas.zero_()
+    m0.reiniciar(1, [7, 8, 9])
     t1 = int(rangos[0].tramo_req[1])
-    m0.prop[1] = torch.tensor([5, 6, 9], dtype=torch.int32)
-    m0.tipo[1] = torch.tensor([1, 2, 0], dtype=torch.int8)
-    m0.prop[2] = torch.tensor([4, -1, -1], dtype=torch.int32)
-    m0.tipo[2] = torch.tensor([1, 0, 0], dtype=torch.int8)
+    m0.cand_req[1] = torch.arange(3 * 16, dtype=torch.int32).view(3, 16) + 100
+    m0.cand_req[1, 0, 5] = 7
+    m0.val_req[1, 0, 5] = 10.0
+    m0.wc_req[1, 0, 5] = 3.0
+    m0.umbral_req[1, 0] = 8.0
     idx = torch.tensor([1, 2], dtype=torch.int32)
-    smp = torch.tensor([[5, 7, 9, 9], [3, 0, 0, 0]])
+    smp = torch.tensor([[7, 8, 1, 1], [3, 0, 0, 0]])
     ns = torch.tensor([2, 1], dtype=torch.int32)
     m0.anotar(idx, smp, ns, rangos[0].grupo_req, rangos[0].tramo_req)
     c = m0.cuentas
-    assert c[opciones.VIVO, t1, 0, 0].tolist() == [1, 1]   # par, acerto
-    assert c[opciones.VIVO, t1, 1, 1].tolist() == [1, 0]   # palabra, no acerto
-    assert int(c[opciones.VIVO].sum()) == 3                # la posicion 2 no emitio
-    t2 = int(rangos[0].tramo_req[2])
-    assert c[opciones.CONTROL, t2, 0, 0].tolist() == [1, 0]
-    assert int(c.sum()) == 4
-    assert (m0.prop[1:3] == -1).all()   # verificados: propuesta consumida
+    # emitidas, en_ventana, en_16, con_beta, por_beta
+    assert c[opciones.VIVO, t1, 0].tolist() == [1, 1, 1, 1, 1]
+    assert c[opciones.VIVO, t1, 1].tolist() == [1, 1, 0, 0, 0]
+    assert int(c.sum()) == 7
+    assert (m0.cand_req[1:3] == -1).all()   # verificados: propuesta consumida
     res = m0.resumen()
-    assert res[f"vivo/{opciones.TRAMOS[t1]}"]["par"]["aciertos"] == 1
+    assert res[f"vivo/{opciones.TRAMOS[t1]}"]["total"] == [2, 2, 1, 1, 1]
 
     # ordenes beta en los dos rangos
     def a_los_dos(o):
@@ -1778,47 +1785,177 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
         return res[0]
 
     suma0 = rangos[0].suma()
+    # sin la cabeza instalada, la orden se rechaza
+    monkeypatch.setattr(control, "_memoria_instalada", lambda: False)
+    assert "rechazo" in a_los_dos({"tipo": "memoria", "tramos": [0],
+                                   "beta": [1.0] * P})
+    monkeypatch.setattr(control, "_memoria_instalada", lambda: True)
     for o in ({"tipo": "memoria", "tramos": [0]},
-              {"tipo": "memoria", "tramos": [0], "par": [1.0] * (P - 1)},
-              {"tipo": "memoria", "tramos": [0], "par": [1.0, -1.0, 0.0]},
-              {"tipo": "memoria", "tramos": [0], "uno": [1.0, float("nan"), 0.0]},
-              {"tipo": "memoria", "tramos": [3], "par": [1.0] * P}):
+              {"tipo": "memoria", "tramos": [0], "beta": [1.0] * (P - 1)},
+              {"tipo": "memoria", "tramos": [0], "beta": [1.0, -1.0, 0.0]},
+              {"tipo": "memoria", "tramos": [0],
+               "decaimiento": [1.0, float("nan"), 0.0]},
+              {"tipo": "memoria", "tramos": [3], "beta": [1.0] * P}):
         assert "rechazo" in a_los_dos(o), o
     assert rangos[0].suma() == suma0
-    r = a_los_dos({"tipo": "memoria", "tramos": [2], "par": [9.0, 2.0, 0.0],
-                   "uno": [0.5] * P, "id": "b1"})
-    assert r["despues"]["recortados"] == {"par": [0], "uno": []}
-    assert r["tablas"]["beta_par_tramo"][2] == [8.0, 2.0, 0.0]
-    assert r["tablas"]["beta_uno_tramo"][2] == [0.5] * P
+    r = a_los_dos({"tipo": "memoria", "tramos": [2], "beta": [9.0, 2.0, 0.0],
+                   "decaimiento": [16.0, 0.0, 5000.0], "id": "b1"})
+    assert r["despues"]["recortados"] == {"beta": [0], "decaimiento": [2]}
+    assert r["tablas"]["beta_tramo"][2] == [8.0, 2.0, 0.0]
+    assert r["tablas"]["decaimiento_tramo"][2] == [16.0, 0.0, 2048.0]
     assert rangos[0].suma() != suma0
     NT = len(opciones.TRAMOS)
-    assert not m0.tabla_par[NT:].any() and not m0.tabla_uno[NT:].any()
+    assert not m0.tabla_beta[NT:].any() and not m0.tabla_dec[NT:].any()
     # armar: el pedido vivo en herramienta lleva beta; control y descarte en 0
     rangos[0].tramo_req[1] = 2
     rangos[0].tramo_req[2] = 2
     rangos[0].armar()
-    assert m0.par_req[1].tolist() == [8.0, 2.0, 0.0]
-    assert not m0.par_req[2].any() and not m0.par_req[4].any()
+    assert m0.beta_req[1].tolist() == [8.0, 2.0, 0.0]
+    assert m0.dec_req[1].tolist() == [16.0, 0.0, 2048.0]
+    assert not m0.beta_req[2].any() and not m0.beta_req[4].any()
     for v in rangos:
         assert v.deshacer("b1")["deshecho"] is True
     assert rangos[0].suma() == suma0 == rangos[1].suma()
-    a_los_dos({"tipo": "memoria", "tramos": [0, 1], "uno": [3.0] * P})
+    a_los_dos({"tipo": "memoria", "tramos": [0, 1], "beta": [3.0] * P})
     r = a_los_dos({"tipo": "neutro"})
-    assert r["despues"]["beta_uno_tramo"] == [[0.0] * P] * NT
+    assert r["despues"]["beta_tramo"] == [[0.0] * P] * NT
     rangos[0].armar()
-    assert not m0.par_req.any() and not m0.uno_req.any()
+    assert not m0.beta_req.any() and not m0.dec_req.any()
     from vllm.idiotsavant.vivo import rutas
 
     assert "memoria" in rutas.TABLAS
-    assert rutas.ORDENES["memoria"]({"tramo": "herramienta", "par": [1, 2, 0]}) == {
-        "tipo": "memoria", "tramos": [2], "par": [1, 2, 0]}
-    for malo in ({"tramo": 0}, {"tramo": 0, "uno": [-1]}, {"tramo": 0, "par": []},
-                 {"tramo": 0, "par": [True]}):
+    assert rutas.ORDENES["memoria"]({"tramo": "herramienta", "beta": [1, 2, 0]}) == {
+        "tipo": "memoria", "tramos": [2], "beta": [1, 2, 0]}
+    for malo in ({"tramo": 0}, {"tramo": 0, "decaimiento": [-1]},
+                 {"tramo": 0, "beta": []}, {"tramo": 0, "beta": [True]}):
         with pytest.raises(ValueError):
             rutas.ORDENES["memoria"](malo)
     fila(f"vivo memoria ok  N={N} P={P}: ventana igual a lo emitido en 30 pasos y "
-         "en los dos rangos; desalojo; cuentas por posicion, grupo y tipo; beta con "
-         "recorte, deshacer y neutro")
+         "en los dos rangos; desalojo; cuentas (emitidas, en ventana, en 16, con y "
+         "por beta); beta y decaimiento con recorte, deshacer y neutro")
+
+
+def test_memoria_cabeza_dos_rangos(monkeypatch):
+    """La cabeza del borrador con la memoria (``memoria.top_k`` por partes, como con
+    TP=2: cada rango su mitad del vocabulario, all-gather y top-16): con beta 0, los
+    mismos bits que sin la memoria; con beta > 0 los dos rangos eligen lo mismo, cada
+    elegido trae su logit con el empujon (es lo que va al selector, al recorrido y a
+    ``draft_logits``, que lee el rechazo) y el registro (w por candidato, umbral sin
+    empujon) es el del calculo completo. ``vocab_borrador.top_k`` pasa por EMPUJE."""
+    from vllm.idiotsavant import vocab_borrador
+    from vllm.idiotsavant.vivo import memoria
+
+    V, P, N, R, KK = 96, 3, 32, 4, 16
+    g = torch.Generator().manual_seed(5)
+    filas = 3 * P
+    # logits distintos y exactos en bf16 (multiplos de 1/4 entre -12 y 12)
+    L = torch.stack([torch.randperm(V, generator=g) for _ in range(filas)])
+    L = (L.float() * 0.25 - 12.0).to(torch.bfloat16)
+    rs = torch.tensor([0] * P + [2] * P + [-1] * P, dtype=torch.int32)
+
+    def cabeza(ini, fin):
+        si = types.SimpleNamespace(org_vocab_start_index=ini, org_vocab_end_index=fin,
+                                   num_org_vocab_padding=0)
+        proc = types.SimpleNamespace(
+            scale=1.0, soft_cap=None,
+            _apply_head=lambda lm, x, b: L[:x.shape[0], ini:fin].clone())
+        return proc, types.SimpleNamespace(shard_indices=si, tp_size=2)
+
+    cabezas = [cabeza(0, V // 2), cabeza(V // 2, V)]
+    h = torch.zeros(filas, 8)
+    ven0 = torch.randint(0, V, (40,), generator=g).tolist()
+    ven2 = torch.randint(0, V, (10,), generator=g).tolist()
+
+    def memorias(beta0, dec0, beta2):
+        out = []
+        for _ in (0, 1):
+            m = memoria.Memoria(R, P, N, torch.device("cpu"))
+            m.reiniciar(0, ven0)
+            m.reiniciar(2, ven2)
+            m.beta_req[0] = torch.tensor(beta0)
+            m.dec_req[0] = torch.tensor(dec0)
+            m.beta_req[2] = torch.tensor(beta2)
+            out.append(m)
+        return out
+
+    def correr(mems):
+        partes = [memoria.parte_local(mems[r], rs, *cabezas[r], h, KK)
+                  for r in (0, 1)]
+        jun = {c: torch.cat([p[c] for p in partes], -1)
+               for c in ("valores", "ids", "sin")}
+        return [memoria.fusionar(mems[r], partes[r], jun["valores"], jun["ids"],
+                                 jun["sin"], cabezas[r][0], KK) for r in (0, 1)]
+
+    def referencia(mem):
+        """Logits completos con el empujon, palabra por palabra."""
+        ref = L.float().clone()
+        for m in range(filas):
+            r = int(rs[m])
+            if r < 0:
+                continue
+            j = m % P
+            ids, pos = mem.ventana(r)
+            largo = int(mem.largo[r])
+            beta, dec = mem.beta_req[r, j], mem.dec_req[r, j]
+            wmax: dict[int, torch.Tensor] = {}
+            for i, p_ in zip(ids, pos):
+                d = torch.tensor(float(largo - 1 - p_))
+                w = beta * (torch.exp2(-d / dec) if dec > 0 else 1.0)
+                wmax[i] = torch.maximum(wmax.get(i, w), w)
+            for i, w in wmax.items():
+                if w > 0:
+                    ref[m, i] = (L[m, i].float() + w).to(torch.bfloat16).float()
+        return ref
+
+    # beta 0: los mismos bits que el top-16 sin memoria (local, juntar, top-16)
+    mems = memorias([0.0] * P, [0.0] * P, [0.0] * P)
+    (i0, v0), (i1, v1) = correr(mems)
+    sin_v, sin_i = [], []
+    for proc, lm in cabezas:
+        vv, ii = torch.topk(proc._apply_head(lm, h, None), KK)
+        sin_v.append(vv)
+        sin_i.append(ii + lm.shard_indices.org_vocab_start_index)
+    vv, sel = torch.topk(torch.cat(sin_v, -1), KK)
+    base_i, base_v = torch.cat(sin_i, -1).gather(-1, sel), vv.float()
+    for ids_, vals_ in ((i0, v0), (i1, v1)):
+        assert torch.equal(ids_, base_i)
+        assert torch.equal(vals_.view(torch.int32), base_v.view(torch.int32))
+    assert not mems[0].wc_req.any()
+
+    # beta > 0: con decaimiento en una posicion, plano en las otras
+    mems = memorias([0.0, 2.3, 6.1], [0.0, 4.0, 0.0], [8.0, 8.0, 8.0])
+    (i0, v0), (i1, v1) = correr(mems)
+    assert torch.equal(i0, i1) and torch.equal(v0.view(torch.int32),
+                                                v1.view(torch.int32))
+    for a in ("cand_req", "val_req", "wc_req", "umbral_req"):
+        assert torch.equal(getattr(mems[0], a), getattr(mems[1], a)), a
+    ref = referencia(mems[0])
+    esperado, _ = torch.topk(ref, KK)
+    assert torch.equal(v0, esperado)                 # los mismos 16 valores
+    assert torch.equal(ref.gather(1, i0), v0)        # cada elegido trae su empujon
+    assert not torch.equal(i0, base_i)               # y el empujon cambio la eleccion
+    assert torch.equal(i0[2 * P:], base_i[2 * P:])   # relleno: sin empujon
+    m0 = mems[0]
+    entraron = 0
+    for m in range(2 * P):
+        r, j = int(rs[m]), m % P
+        assert torch.equal(m0.cand_req[r, j], i0[m].to(torch.int32))
+        assert torch.equal(m0.val_req[r, j], v0[m])
+        # w por candidato: el que subio lleva w > 0 (un w chico puede no mover el
+        # logit bf16)
+        sin_emp = L[m].float().gather(0, i0[m])
+        assert (m0.wc_req[r, j][v0[m] > sin_emp] > 0).all()
+        umbral = torch.topk(L[m].float(), KK).values[-1]
+        assert m0.umbral_req[r, j] == umbral
+        entraron += int((sin_emp < umbral).sum())
+    assert entraron > 0
+    # vocab_borrador.top_k: sin PN159, por EMPUJE si esta puesto
+    monkeypatch.setattr(vocab_borrador, "EMPUJE", lambda *a: ("empuje", a[3]))
+    assert vocab_borrador.top_k(None, types.SimpleNamespace(), h, KK) == (
+        "empuje", KK)
+    fila(f"vivo memoria cabeza ok  V={V} TP=2 emulado: beta 0 da los mismos bits; "
+         f"con beta los dos rangos eligen lo mismo que los logits completos con el "
+         f"empujon; {entraron} candidatos entraron por beta; registro igual")
 
 
 def test_penalizaciones_de_la_captura():

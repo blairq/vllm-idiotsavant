@@ -25,8 +25,9 @@ A2 (actuadores, misma clave de administrador):
   safetensors con A [H, r] y B [r, H] en bf16, r <= 32, norma ``||AB||_2`` hasta
   ``VLLM_Q4_VIVO_TOPE_NORMA``; rechazada si un tramo la usa con alfa > 0.
 * ``POST /vivo/neutro``: alfa 0, tau 1, minp 1 y beta 0 en todo (la vuelta atras).
-* ``POST /vivo/memoria`` ``{"tramo"|"tramos", "par"?: [P beta], "uno"?: [P beta]}``:
-  empujon de la memoria corta por posicion (recorta a [0; 8]; solo con
+* ``POST /vivo/memoria`` ``{"tramo"|"tramos", "beta"?: [P], "decaimiento"?: [P]}``:
+  empujon de la memoria corta por posicion (beta recorta a [0; 8]; decaimiento,
+  vida media en tokens, 0 = plano, recorta a [0; 2048]; solo con
   ``VLLM_Q4_VIVO_MEMORIA``).
 * ``POST /vivo/externo`` ``{"origen", "tramo", "valores"}``: solo metricas y evento.
 * ``POST /vivo/control`` ``{"por_ciento": 0..100}`` o ``{"deshacer": true}``: por
@@ -146,19 +147,19 @@ def _validar_neutro(cuerpo: dict) -> dict:
 
 def _validar_memoria(cuerpo: dict) -> dict:
     orden = {"tipo": "memoria", "tramos": _tramos(cuerpo)}
-    for k in ("par", "uno"):
+    for k in ("beta", "decaimiento"):
         v = cuerpo.get(k)
         if v is None:
             continue
         if not isinstance(v, list) or not v:
-            raise ValueError(f"{k}: va una lista de beta, una por posicion")
+            raise ValueError(f"{k}: va una lista, un valor por posicion")
         for x in v:
             if _numero(x, k) < 0:
                 raise ValueError(f"{k} {x!r}: va >= 0")
         orden[k] = v
-    if "par" not in orden and "uno" not in orden:
-        raise ValueError("va par y/o uno (beta por posicion, de 0 a "
-                         f"{opciones.BETA_MAX})")
+    if "beta" not in orden and "decaimiento" not in orden:
+        raise ValueError(f"va beta (0 a {opciones.BETA_MAX}) y/o decaimiento "
+                         "(tokens de vida media; 0 plano), por posicion")
     return orden
 
 

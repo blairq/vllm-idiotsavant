@@ -241,6 +241,7 @@ def fases(texto: str) -> dict:
                       r"control (\d+) %, captura nivel (\d+), corrida ([^,\s]+)"
                       r"(?:, planificacion (\w+))?"),
         "rutas": todas(r"\[Q4 VIVO\] rutas: (.*)$"),
+        "memoria": todas(r"\[Q4 VIVO\] memoria corta: (.*)$"),
         "arriba": todas(r"Application startup complete"),
     }
 
@@ -315,6 +316,9 @@ def seguir_arranque(p: Panel) -> None:
                 p.anotar(f"rutas        {'ok ' if ok else 'MAL'} {rutas}")
                 if not ok:
                     raise SystemExit("sin la linea [Q4 VIVO] rutas")
+                mem = sorted({m.group(1) for _, m in f["memoria"]})
+                p.anotar("memoria      " + (" | ".join(mem) if mem else
+                                            "apagada (sin lineas [Q4 VIVO] memoria)"))
             elif k == "sano":
                 ini, api = f["inicio"], f["arriba"][0][0]
                 desde = (f"API arriba a los {mmss(api - ini)} de la primera linea del "
@@ -344,6 +348,13 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
     if a.tokens:
         env["Q4_BORRADOR_TOKENS"] = str(a.tokens)
     p.anotar(f"tokens       del borrador {a.tokens or 'los del compose (5)'}")
+    env.pop("Q4_VIVO_MEMORIA", None)
+    env.pop("Q4_VIVO_MEMORIA_N", None)
+    if a.memoria:
+        env["Q4_VIVO_MEMORIA"] = "1"
+        env["Q4_VIVO_MEMORIA_N"] = str(a.memoria)
+    que = f"ventana de {a.memoria} tokens" if a.memoria else "apagada"
+    p.anotar(f"memoria      {que} (VLLM_Q4_VIVO_MEMORIA del compose)")
     r = subprocess.run([ai(), "up", *ENGINE], capture_output=True, text=True,
                        timeout=300, cwd="/home/usuario/Proyectos/ai", env=env)
     texto = "\n".join(x for x in (r.stdout + r.stderr).splitlines()
@@ -674,14 +685,14 @@ def taus(textos: list[str] | None) -> list[tuple[str, list[float]]]:
 
 
 def cuerpos(a: argparse.Namespace, neutros: bool = False) -> list[tuple[str, dict]]:
-    """(tipo, cuerpo) de ``--tau``, ``--minp``, ``--beta-par`` y ``--beta-uno``;
-    ``neutros``: los mismos tramos con tau 1, minp 1 y beta 0."""
+    """(tipo, cuerpo) de ``--tau``, ``--minp``, ``--beta`` y ``--decaimiento``;
+    ``neutros``: los mismos tramos con tau 1, minp 1, beta 0 y decaimiento 0."""
     out = []
     for tipo, campo, textos, neutro in (
             ("temperatura", "valores", a.tau, 1.0),
             ("minp", "valores", a.minp, 1.0),
-            ("memoria", "par", getattr(a, "beta_par", None), 0.0),
-            ("memoria", "uno", getattr(a, "beta_uno", None), 0.0)):
+            ("memoria", "beta", getattr(a, "beta", None), 0.0),
+            ("memoria", "decaimiento", getattr(a, "decaimiento", None), 0.0)):
         for tramo, valores in taus(textos):
             v = [neutro] * len(valores) if neutros else valores
             out.append((tipo, {"tramo": tramo, campo: v}))
@@ -702,7 +713,8 @@ def poner_ordenes(p: Panel, k: str, a: argparse.Namespace) -> None:
 def volver_neutro(p: Panel, k: str, a: argparse.Namespace, motivo: str) -> None:
     """Sin ``--respetar-capa``: ``neutro`` (alfa 0, tau 1, minp 1 y beta 0 en todo).
     Con ``--respetar-capa``: solo tau 1, minp 1 y beta 0 en los tramos de
-    ``--tau``/``--minp``/``--beta-*``; alfa y ranuras no se tocan."""
+    ``--tau``/``--minp``/``--beta``/``--decaimiento``; alfa y ranuras no se
+    tocan."""
     if not getattr(a, "respetar_capa", False):
         orden(p, k, "neutro", {}, motivo)
         return
@@ -723,10 +735,10 @@ def texto_capa(est: dict) -> str:
         tau = (est.get("tau_tramo") or [[]] * 3)[i] if i < 3 else []
         mp = (est.get("minp_tramo") or [[]] * 3)[i] if i < 3 else []
         beta = ""
-        if est.get("beta_par_tramo") is not None:
-            bp = est["beta_par_tramo"][i] if i < 3 else []
-            bu = (est.get("beta_uno_tramo") or [[]] * 3)[i] if i < 3 else []
-            beta = f" beta par {bp} uno {bu}"
+        if est.get("beta_tramo") is not None:
+            bp = est["beta_tramo"][i] if i < 3 else []
+            bd = (est.get("decaimiento_tramo") or [[]] * 3)[i] if i < 3 else []
+            beta = f" beta {bp} decaimiento {bd}"
         partes.append(f"{t} alfa {a_} ranura {s_} v{v_} tau "
                       f"{sorted(set(tau)) if tau else '?'} minp "
                       f"{sorted(set(mp)) if mp else '?'}{beta}")
@@ -1436,11 +1448,11 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
              f"aislado con bwrap: escribe solo en {raiz}; eventos en {base})")
     # tau y multiplicador de min_p del grupo vivo por tramo antes de la sesion (el
     # control queda en 1); al final, neutro
-    beta = bool(a.beta_par or a.beta_uno)
+    beta = bool(a.beta or a.decaimiento)
     tocar = bool(a.tau or a.minp or beta)
     alternar = int(a.alternar_minutos or 0)
     if alternar and not tocar:
-        raise SystemExit("--alternar-minutos va con --tau, --minp o --beta-*")
+        raise SystemExit("--alternar-minutos va con --tau, --minp o --beta")
     control_antes = None
     if a.control is not None:
         control_antes = http("/vivo/estado", k).get("control_por_ciento_api")
@@ -1461,10 +1473,9 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
         p.anotar(f"minp         pedido {a.minp}; /vivo/estado minp_tramo "
                  f"{json.dumps(est.get('minp_tramo'), ensure_ascii=False)}")
         if beta:
-            p.anotar(f"beta         pedido par {a.beta_par} uno {a.beta_uno}; "
-                     f"/vivo/estado par "
-                     f"{json.dumps(est.get('beta_par_tramo'), ensure_ascii=False)} "
-                     f"uno {json.dumps(est.get('beta_uno_tramo'), ensure_ascii=False)}")
+            p.anotar(f"beta         pedido {a.beta} decaimiento {a.decaimiento}; "
+                     f"/vivo/estado beta {json.dumps(est.get('beta_tramo'))} "
+                     f"decaimiento {json.dumps(est.get('decaimiento_tramo'))}")
     antes = ini = vivo_carga.metricas(URL)
     # bloques alternados: con la orden puesta y en neutro, sumados por condicion
     acum: dict[str, dict] = {"con": {}, "neutro": {}}
@@ -1937,6 +1948,9 @@ def main() -> None:
     ap.add_argument("--copiar-a", default="",
                     help="opencode: al terminar, copia de la carpeta de trabajo (sin "
                          "node_modules) en esta ruta, que no puede existir")
+    ap.add_argument("--memoria", type=int, default=0, metavar="N",
+                    help="subir: con la memoria corta, ventana de N tokens (32 a "
+                         "2048; Q4_VIVO_MEMORIA y Q4_VIVO_MEMORIA_N del compose)")
     ap.add_argument("--tokens", type=int, choices=range(1, 17), metavar="1..16",
                     help="subir: tokens del borrador (Q4_BORRADOR_TOKENS del compose; "
                          "sin la opcion, 5)")
@@ -1957,12 +1971,13 @@ def main() -> None:
                     help="opencode: multiplicador del min_p del borrador del grupo "
                          "vivo, TRAMO=m0,...,mP-1 (1 a 16; repetible; al final, "
                          "neutro)")
-    ap.add_argument("--beta-par", action="append",
-                    help="opencode: empujon de la memoria corta por par de palabras, "
-                         "grupo vivo, TRAMO=b0,...,bP-1 (0 a 8; repetible; al "
-                         "final, beta 0; pide VLLM_Q4_VIVO_MEMORIA)")
-    ap.add_argument("--beta-uno", action="append",
-                    help="opencode: lo mismo con la palabra sola")
+    ap.add_argument("--beta", action="append",
+                    help="opencode: empujon de la memoria corta a las palabras de la "
+                         "ventana, grupo vivo, TRAMO=b0,...,bP-1 (0 a 8; repetible; "
+                         "al final, 0; pide VLLM_Q4_VIVO_MEMORIA)")
+    ap.add_argument("--decaimiento", action="append",
+                    help="opencode: vida media en tokens del empujon por distancia, "
+                         "TRAMO=d0,...,dP-1 (0 plano)")
     ap.add_argument("--desde", default="10m",
                     help="clave: desde cuando se leen los registros (docker logs "
                          "--since)")
