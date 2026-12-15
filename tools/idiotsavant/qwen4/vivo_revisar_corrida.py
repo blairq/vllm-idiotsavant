@@ -2,6 +2,10 @@
 BORRADOR_VIVO.md), en CPU, sin tocarla.
 
     lanzar_q4.py herramienta vivo_revisar_corrida --fondo -- CORRIDA [--max-filas N]
+        [--recuperar]
+
+Con ``--recuperar`` (unica opcion que escribe) cada ``.parcial`` de un corte abrupto se
+cierra antes con ``captura.recuperar_parcial``.
 
 Las formas y dtypes esperados estan escritos aca, desde el contrato, y no se toman del
 codigo del servidor (asi la revision prueba el codigo contra el contrato). Filas:
@@ -121,6 +125,9 @@ def main() -> None:
     ap.add_argument("--max-filas", type=int, default=200_000,
                     help="filas que se leen por fragmento para las revisiones")
     ap.add_argument("--min-obj", type=float, default=95.0)
+    ap.add_argument("--recuperar", action="store_true",
+                    help="cierra cada .parcial con captura.recuperar_parcial (recorta "
+                         "a filas completas y lo renombra) antes de revisar")
     a = ap.parse_args()
     c = a.corrida
     bien = True
@@ -139,6 +146,14 @@ def main() -> None:
         raise SystemExit(1) from None
     base = c / "pasos"
     frags = sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
+    if a.recuperar:
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
+        from vllm.idiotsavant.vivo import captura
+        for p in [p for p in frags if p.name.endswith(".parcial")]:
+            final = captura.recuperar_parcial(p)
+            n = np.load(final / "meta.npy", mmap_mode="r").shape[0]
+            fila(f"recuperado {p.name} -> {final.name}: {n} filas completas")
+        frags = sorted(p for p in base.iterdir() if p.is_dir())
     cerrados = [p for p in frags if not p.name.endswith(".parcial")]
     parciales = [p for p in frags if p.name.endswith(".parcial")]
     for p in parciales:
