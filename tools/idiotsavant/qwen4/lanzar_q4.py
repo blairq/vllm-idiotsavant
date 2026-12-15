@@ -115,7 +115,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
                           "test_huella_27b.py"),
     "revision_gemini": ("test_revision_gemini_cpu.py", "test_decisiones_q4.py",
                         "test_huella_27b.py", "test_todas_las_llaves_q4_cpu.py"),
-    "vivo": ("test_vivo_cpu.py",),
+    "vivo": ("test_vivo_cpu.py", "test_vivo_herramientas_cpu.py"),
 }
 
 
@@ -248,6 +248,20 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "vivo_revisar_corrida": Herramienta("vivo_revisar_corrida.py", False,
                                         "borrador vivo: formas, union y coherencia "
                                         "de una corrida capturada"),
+    "vivo_leer": Herramienta("vivo/leer.py", False,
+                             "borrador vivo: resumen de una corrida (fragmentos, "
+                             "filas, aceptados registrados)"),
+    "vivo_reproducir": Herramienta("vivo/reproducir.py", False,
+                                   "borrador vivo: autocontrol y variantes (tau, "
+                                   "capa) reproducidas sobre una corrida"),
+    "vivo_controlador": Herramienta("vivo/controlador.py", False,
+                                    "borrador vivo: algoritmos contra el servidor "
+                                    "(o --simular CORRIDA)"),
+    "vivo_informe": Herramienta("vivo/informe.py", False,
+                                "borrador vivo: tabla, eventos, comparar y limpiar"),
+    "vivo_sintetica": Herramienta("vivo/sintetica.py", False,
+                                  "borrador vivo: corrida sintetica con el formato "
+                                  "real"),
 }
 
 

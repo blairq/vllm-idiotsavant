@@ -1,0 +1,701 @@
+"""Reproductor del borrador vivo: cuantos tokens habria aceptado una variante del
+borrador sobre los mismos pasos registrados (seccion 5 de BORRADOR_VIVO.md).
+
+    reproducir.py CORRIDA [--nombre N] [--tau T:v0,...,vP-1 ...]
+                  [--capa T=ARCHIVO --alfa T=A ...] [--mc 8] [--semilla 0]
+                  [--ventana 600] [--serie-cada 10] [--vocab reducido|completo]
+                  [--fidelidad 200] [--modelo DIR] [--borrador DIR]
+
+Primera fila, siempre: **autocontrol** (los tokens que el borrador realmente propuso,
+con la q exacta de ``punt``, contra el ``n_acept`` registrado: diferencia e
+intervalo del 95 % con error por pedido). Despues, ``sin cambios por recorrido``
+(la q reconstruida desde ``pares`` con la tau registrada, por Monte Carlo) y la
+variante pedida, las dos con los mismos numeros aleatorios por fila (comparacion
+apareada). Cada fila dice que es aproximado (``borrador.py``, ``cabeza.py``).
+
+Salida en ``CORRIDA/reproducciones/NOMBRE/``: ``serie/AAAAMMDD-HH.jsonl`` y
+``eventos.jsonl`` con el formato de la corrida (los contadores ``aceptados`` y
+``aceptados_pos`` son esperanzas, con decimales) y ``resumen.json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import pathlib
+import sys
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+from vivo import borrador as B  # noqa: E402
+from vivo import leer  # noqa: E402
+from vivo.estado import NT, TRAMOS, Estado, Orden, Registro, \
+    escribir_json, fila_evento  # noqa: E402
+
+GRUPOS = ("vivo", "control")
+SIN_H5 = tuple(n for n in leer.PASOS if n != "h5")
+APROX = [
+    "estado de penalizaciones inferido de punt/pares y de la historia de la captura "
+    "(prompt: se supone afuera)",
+    "p del modelo con sus 16 mayores logits; masa de afuera = 0 si min_p/top_k no la "
+    "cortan (filas cola_desconocida)",
+    "sin sesgos de logits, palabras prohibidas ni presupuesto de pensamiento",
+    "variante que diverge del token realizado: cotas truncar (default) y reusar",
+    "aceptados = esperanza cerrada sobre u; Monte Carlo solo sobre el sorteo del "
+    "borrador",
+]
+APROX_CAPA = [
+    "candidatos y selector recalculados desde h5 con el adaptador: lm_head int8 "
+    "emulado bit a bit; selector con redondeos bf16 supuestos",
+    "adaptador: h' = bf16(h + alfa*bf16(bf16(hA)B)) (supuesto sobre A2)",
+    "filas sin ancla (primera del pedido, pedido -1): sin capa",
+]
+
+
+@dataclass
+class Res:
+    el: np.ndarray          # [N] E[L] (truncar)
+    el_reusar: np.ndarray   # [N]
+    pmayor: np.ndarray      # [N, P] P(L > j) (truncar)
+    diverge: np.ndarray     # [N] fraccion de muestras que difieren del realizado
+    metodo: np.ndarray      # [N] 0 realizado, 1 recorrido, 2 recorrido con capa
+    # importancia sobre el camino registrado (ver ``importancia``); None = no se
+    # calculo (filas sin evaluar: lo realizado)
+    el_imp: np.ndarray | None = None        # [N] autonormalizado por tramo
+    ess: dict | None = None                 # {tramo: n, ess, recortadas, ...}
+
+    def cota(self, nombre: str) -> np.ndarray:
+        """E[L] con ``truncar``, ``reusar`` o ``importancia``."""
+        if nombre == "truncar":
+            return self.el
+        if nombre == "reusar":
+            return self.el_reusar
+        if nombre == "importancia":
+            # sin calcular = lo realizado (evaluar_real): ahi las tres son exactas
+            return self.el if self.el_imp is None else self.el_imp
+        raise ValueError(f"cota {nombre!r}: {', '.join(COTAS)}")
+
+    def concluyente(self, tramos=None) -> bool:
+        """Con ``importancia``: el tamano efectivo de muestra alcanza en los tramos
+        evaluados (o en ``tramos``)."""
+        return all(v["concluyente"] for k, v in (self.ess or {}).items()
+                   if tramos is None or k in tramos)
+
+
+# La forma "por prefijo" (sum_j min(w_j, rho_j)) se probo y se descarto: supone
+# P(L >= j) = sum min(p(x_1..j), q(x_1..j)), que la regla block NO cumple (por
+# enumeracion exhaustiva, V = 3 y P = 2 y 3: hasta 0,156 de diferencia con la forma
+# cerrada; y en la sintetica "sin cambios" daba +0,08 y +0,12 sobre lo real).
+COTAS = ("truncar", "reusar", "importancia")
+# Tope del peso de importancia (recorte) y tamano efectivo minimo: [reproductor]
+# de algoritmos.toml.
+TOPE_PESO, MIN_ESS, MIN_ESS_FRAC = 20.0, 200.0, 0.05
+
+
+def _config_reproductor() -> dict:
+    from vivo.algoritmos import leer_config
+
+    return leer_config().get("reproductor", {})
+
+
+class Contexto:
+    """Un lote de pasos con lo que el reproductor necesita precalculado."""
+
+    def __init__(self, lote: leer.Lote, tau_orden: str = "despues",
+                 cabeza=None, vocab: str = "reducido",
+                 anclas_: np.ndarray | None = None, tope_peso: float | None = None,
+                 min_ess: float | None = None) -> None:
+        from vivo.cabeza import anclas
+
+        cfg = _config_reproductor() if tope_peso is None or min_ess is None else {}
+        self.tope_peso = float(tope_peso if tope_peso is not None
+                               else cfg.get("tope_peso", TOPE_PESO))
+        self.min_ess = float(min_ess if min_ess is not None
+                             else cfg.get("min_ess", MIN_ESS))
+        self.min_ess_frac = float(cfg.get("min_ess_frac", MIN_ESS_FRAC))
+        self.lote = lote
+        self.meta = lote.meta
+        self.tau_orden = tau_orden
+        self.penal = B.Penal(lote, tau_orden)
+        self.obj = B.objetivo(lote, self.penal)
+        self.valido = self.meta["n_prop"] > 0
+        self.greedy = self.meta["temp"] == 0
+        self.anclas = anclas(self.meta, lote["emit"]) if anclas_ is None else anclas_
+        self.cabeza = cabeza
+        self.vocab = vocab
+
+    def __len__(self) -> int:
+        return len(self.meta)
+
+
+def evaluar_real(ctx: Contexto) -> Res:
+    """Los tokens realizados con la q de ``punt`` (exacta)."""
+    lote, N = ctx.lote, len(ctx)
+    filas = np.arange(N)
+    logq = B.q_de_puntajes(lote["punt"], ctx.meta["temp"])
+    a = B.aceptacion(ctx.obj, filas, lote["borr"].astype(np.int64),
+                     lote["cand"].astype(np.int64), logq, ctx.meta["n_prop"],
+                     ctx.greedy)
+    return Res(a["truncar"][0], a["reusar"][0], a["truncar"][1], np.zeros(N),
+               np.zeros(N, np.int64))
+
+
+def _extra(lote, filas):
+    return np.concatenate([lote["cand"][filas].reshape(len(filas), -1),
+                           lote["obj_ids"][filas].reshape(len(filas), -1),
+                           lote["emit"][filas]], 1).astype(np.int64)
+
+
+def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
+            trozo: int = 4000, sel: np.ndarray | None = None,
+            base: Res | None = None) -> tuple[Res, dict]:
+    """Recorrido por Monte Carlo para el grupo vivo con el estado dado (None = la tau
+    registrada por fila, sin capa); el grupo de control (y lo que ``sel`` deja
+    afuera), con lo realizado."""
+    N = len(ctx)
+    m = ctx.meta
+    base = evaluar_real(ctx) if base is None else base
+    el, elr, pm = base.el.copy(), base.el_reusar.copy(), base.pmayor.copy()
+    dv = np.zeros(N)
+    met = np.zeros(N, np.int64)
+    peso, el_v = np.ones(N), base.el.copy()
+    info = {"sin_ancla": 0, "alfa_registrada_sin_pesos": 0}
+    vivo = (m["grupo"] == 0) & ctx.valido
+    if sel is not None:
+        vivo &= sel
+    if estado is None:
+        info["alfa_registrada_sin_pesos"] = int(((m["alfa"] > 0) & vivo).sum())
+    for i0 in range(0, N, trozo):
+        filas = np.flatnonzero(vivo[i0:i0 + trozo]) + i0
+        if not len(filas):
+            continue
+        tr = m["tramo"][filas].astype(np.int64)
+        tau = (m["tau"][filas].astype(np.float32) if estado is None
+               else estado.tau_tramo[tr].astype(np.float32))
+        cand = ctx.lote["cand"][filas].astype(np.int64)
+        NP = cand.shape[1]
+        pares = ctx.lote["pares"][filas].astype(np.float32)
+        metodo = np.ones(len(filas), np.int64)
+        if estado is not None:
+            for t in range(NT):
+                capa = estado.capa_de_tramo(t)
+                if capa is None:
+                    continue
+                es_t = tr == t
+                con = es_t & (ctx.anclas[filas] >= 0)
+                info["sin_ancla"] += int((es_t & ~con).sum())
+                if not con.any():
+                    continue
+                if ctx.cabeza is None:
+                    raise SystemExit("una capa pide la cabeza (--modelo/--borrador)")
+                if "h5" not in ctx.lote.datos:
+                    raise SystemExit("una capa pide h5 en el lote")
+                from vivo import cabeza as C
+
+                fc = filas[con]
+                A_, B_, alfa = capa
+                h2 = C.aplicar_capa(ctx.lote["h5"][fc], A_, B_, alfa)
+                c2, u2 = C.candidatos(ctx.cabeza, h2, ctx.vocab, _extra(ctx.lote, fc))
+                p2 = ctx.cabeza.selector(leer.bf16_a_f32(h2), c2, u2, ctx.anclas[fc])
+                cand[con], pares[con] = c2, p2
+                metodo[con] = 2
+        met[filas] = metodo
+        peso[filas], el_v[filas] = importancia(ctx, filas, tau, cand, pares)
+        if M == 0:  # solo importancia: las cotas del recorrido quedan en nan
+            el[filas] = elr[filas] = dv[filas] = np.nan
+            pm[filas] = np.nan
+            continue
+        g = B.gumbel(semilla, m["paso"][filas], m["pedido"][filas], M, NP,
+                     cand.shape[2])
+        x, logq, _ = B.recorrer(ctx.lote, ctx.penal, filas, tau, g, cand, pares,
+                                ctx.tau_orden)
+        R = len(filas)
+        borr = ctx.lote["borr"][filas].astype(np.int64)
+        dif = x != borr[None]
+        div = np.where(dif.any(-1), dif.argmax(-1), NP)
+        a = B.aceptacion(ctx.obj, np.tile(filas, M), x.reshape(M * R, NP),
+                         np.tile(cand, (M, 1, 1)), logq.reshape(M * R, NP, -1),
+                         np.tile(m["n_prop"][filas], M), np.tile(ctx.greedy[filas], M),
+                         div.reshape(-1))
+        el[filas] = a["truncar"][0].reshape(M, R).mean(0)
+        elr[filas] = a["reusar"][0].reshape(M, R).mean(0)
+        pm[filas] = a["truncar"][1].reshape(M, R, NP).mean(0)
+        dv[filas] = (div < NP).mean(0)
+    el_imp, ess = _autonormalizar(ctx, vivo, peso, el_v, base.el)
+    info["importancia"] = ess
+    return Res(el, elr, pm, dv, met, el_imp, ess), info
+
+
+def _valor(ids, val, tok):
+    """``val`` del token ``tok`` en la tabla ``ids`` ([R, P, K] y [R, P]); -inf o 0
+    si no esta (segun ``val``)."""
+    i, hay = B._busca(ids, tok)
+    v = np.take_along_axis(val, i[..., None], -1)[..., 0]
+    return v, hay
+
+
+def importancia(ctx: Contexto, filas, tau, cand, pares):
+    """Valor de una variante sobre el camino REGISTRADO (los tokens que el borrador
+    sorteo de verdad, con la p del modelo condicionada a ese prefijo, conocida).
+
+    El camino registrado es una muestra de la q vieja (la de ``punt``); la variante
+    tiene q' (``recorrer`` forzado a los tokens registrados: la q' de cada posicion
+    dado el prefijo registrado). Con W = prod_{j < n} q'(x_j) / q(x_j) (peso del
+    camino entero, recortado a ``tope_peso``):
+
+        E_{x ~ q'}[E[L | x]] = E_{x ~ q}[W(x) E[L | x; q', p]]
+
+    donde E[L | x; q', p] es la forma cerrada de ``block`` (``B.aceptacion``) con la
+    q' completa de cada posicion y la p registrada: exacta en el camino, porque ``h_i``
+    usa la p y la q' de las posiciones del mismo camino (la regla ``block`` depende de
+    los cocientes acumulados de todo el camino, por eso el peso es del camino entero
+    y no por prefijo). Si la capa cambia los candidatos y el token registrado no esta,
+    q' = 0 y W = 0. Sesgos que quedan: masa de q' donde q = 0 (filtros de la q vieja)
+    no se ve; el recorte de W. La autonormalizacion es por tramo
+    (``_autonormalizar``).
+
+    Returns:
+        (W [R], E[L | x; q', p] [R]); filas greedy: W = 1 si la variante
+        elige el mismo camino (argmax), 0 si no.
+    """
+    m = ctx.meta
+    R, NP, K = cand.shape
+    borr = ctx.lote["borr"][filas].astype(np.int64)
+    n = m["n_prop"][filas].astype(np.int64)
+    _, lqv, sv = B.recorrer(ctx.lote, ctx.penal, filas, tau, np.zeros((1, R, NP, K)),
+                            cand, pares, ctx.tau_orden, forzar=borr)
+    lqv, sv = lqv[0], sv[0]
+    candr = ctx.lote["cand"][filas].astype(np.int64)
+    lqr = B.q_de_puntajes(ctx.lote["punt"][filas], m["temp"][filas])
+    greedy = ctx.greedy[filas]
+    a = B.aceptacion(ctx.obj, filas, borr, cand, lqv, n, greedy)
+    el_v = a["reusar"][0]
+    lv, hay_v = _valor(cand, lqv, borr)
+    lv = np.where(hay_v, lv, -np.inf)
+    lr, _ = _valor(candr, lqr, borr)
+    dentro = np.arange(NP)[None, :] < n[:, None]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        d = np.where(dentro, lv - lr, 0.0)
+        d = np.where(np.isnan(d), -np.inf, d)
+        logw = np.cumsum(d, 1)
+    w_j = np.minimum(np.exp(logw), ctx.tope_peso)
+    idx = np.clip(n - 1, 0, NP - 1)
+    W = np.where(n > 0, np.take_along_axis(w_j, idx[:, None], 1)[:, 0], 1.0)
+    if greedy.any():
+        am = np.take_along_axis(cand, np.argmax(np.where(np.isfinite(sv), sv,
+                                                         -np.inf), -1)[..., None],
+                                -1)[..., 0]
+        mismo = ((am == borr) | ~dentro).all(1)
+        W = np.where(greedy, mismo.astype(np.float64), W)
+    return W, el_v
+
+
+def _autonormalizar(ctx: Contexto, vivo, peso, el_v, el_base):
+    """W E[L | x; q'] / media(W) por tramo sobre las filas evaluadas, y el tamano
+    efectivo de muestra (sum W)^2 / sum W^2 de cada tramo."""
+    m = ctx.meta
+    out = el_base.copy()
+    ess = {}
+    for t, tn in enumerate(TRAMOS):
+        s = vivo & (m["tramo"] == t)
+        n = int(s.sum())
+        if not n:
+            continue
+        w = peso[s]
+        sw = float(w.sum())
+        e = sw * sw / max(float((w * w).sum()), 1e-300)
+        out[s] = w * el_v[s] / (sw / n) if sw > 0 else 0.0
+        ess[tn] = {"n": n, "ess": round(e, 1), "peso_medio": round(sw / n, 4),
+                   "recortadas": int((w >= ctx.tope_peso).sum()),
+                   "concluyente": bool(e >= ctx.min_ess
+                                       and e >= ctx.min_ess_frac * n)}
+    return out, ess
+
+
+# --- estadisticas ---------------------------------------------------------------------
+
+
+def dif_pareada(a: np.ndarray, b: np.ndarray, grupos: np.ndarray) -> dict:
+    """Media de ``a - b`` con intervalo del 95 % (error agrupado por ``grupos``:
+    filas del mismo pedido no son independientes; pedido -1 = cada fila sola)."""
+    d = np.asarray(a, np.float64) - np.asarray(b, np.float64)
+    n = len(d)
+    if n == 0:
+        return {"n": 0, "media_a": None, "media_b": None, "dif": None, "ic95": None}
+    g = np.where(grupos >= 0, grupos, -1 - np.arange(n))
+    mu = d.mean()
+    _, inv = np.unique(g, return_inverse=True)
+    sumas = np.bincount(inv, weights=d - mu)
+    se = float(np.sqrt((sumas ** 2).sum()) / n)
+    return {"n": int(n), "media_a": float(np.mean(a)), "media_b": float(np.mean(b)),
+            "dif": float(mu), "ic95": [float(mu - 1.96 * se), float(mu + 1.96 * se)],
+            "grupos": int(len(sumas))}
+
+
+def _fmt(d: dict) -> str:
+    if not d["n"]:
+        return "sin pasos"
+    lo, hi = d["ic95"]
+    return (f"{d['media_a']:.4f} contra {d['media_b']:.4f}: dif {d['dif']:+.4f} "
+            f"[{lo:+.4f}, {hi:+.4f}] ({d['n']} pasos, {d['grupos']} grupos)")
+
+
+def _juntar_ess(lista: list[dict | None]) -> dict:
+    """Suma por tramo n y ESS de varios fragmentos (cada uno se autonormaliza)."""
+    out: dict = {}
+    for e in lista:
+        for tn, v in (e or {}).items():
+            o = out.setdefault(tn, {"n": 0, "ess": 0.0, "recortadas": 0})
+            o["n"] += v["n"]
+            o["ess"] = round(o["ess"] + v["ess"], 1)
+            o["recortadas"] += v["recortadas"]
+    return out
+
+
+def _fmt_ess(d: dict) -> str:
+    partes = [f"{tn} {v['ess']:.0f}/{v['n']}" for tn, v in d["ess"].items()]
+    return ("ESS " + ", ".join(partes) if partes else "sin ESS") + (
+        "" if d["concluyente"] else " NO CONCLUYENTE")
+
+
+def tabla(meta, cols: dict[str, np.ndarray], pmayor: dict[str, np.ndarray],
+          segundos: float) -> list[dict]:
+    """Por ventana, tramo y grupo: pasos, aceptados por paso de cada columna y
+    P(L > j) por posicion."""
+    out = []
+    val = meta["n_prop"] > 0
+    for t0, t1, idx in leer.ventanas(meta, segundos):
+        idx = idx[val[idx]]
+        for t, tn in enumerate(TRAMOS):
+            for g, gn in enumerate(GRUPOS):
+                s = idx[(meta["tramo"][idx] == t) & (meta["grupo"][idx] == g)]
+                if not len(s):
+                    continue
+                fila = {"t0": t0, "t1": t1, "tramo": tn, "grupo": gn, "pasos": len(s),
+                        "tau": meta["tau"][s].mean(0).round(4).tolist(),
+                        "alfa": float(meta["alfa"][s].mean())}
+                for k, v in cols.items():
+                    fila[k] = float(v[s].mean())
+                for k, v in pmayor.items():
+                    fila[k + "_pos"] = v[s].mean(0).round(4).tolist()
+                out.append(fila)
+    return out
+
+
+def valores_serie(meta, el, pm, sel, acum: dict, estado: Estado | None) -> dict:
+    """Suma al acumulado ``acum`` las filas ``sel`` y devuelve la fila de la serie
+    (claves de ``metricas.clave``)."""
+    for t, tn in enumerate(TRAMOS):
+        for g, gn in enumerate(GRUPOS):
+            s = sel[(meta["tramo"][sel] == t) & (meta["grupo"][sel] == g)]
+            et = f"tramo={tn},grupo={gn}"
+            for k, v in (("pasos", len(s)), ("propuestos", float(meta["n_prop"][s]
+                                                                 .sum())),
+                         ("aceptados", float(el[s].sum())),
+                         ("aceptados_registrados", float(meta["n_acept"][s].sum()))):
+                acum[f"{k}{{{et}}}"] = acum.get(f"{k}{{{et}}}", 0) + v
+            for j in range(pm.shape[1]):
+                c = f"aceptados_pos{{{et},posicion={j}}}"
+                acum[c] = acum.get(c, 0) + float(pm[s, j].sum())
+        if estado is not None:
+            for j in range(pm.shape[1]):
+                acum[f"temperatura{{tramo={tn},posicion={j}}}"] = float(
+                    estado.tau_tramo[t, j])
+            acum[f"alfa{{tramo={tn}}}"] = float(estado.alfa_tramo[t])
+            acum[f"ranura_activa{{tramo={tn}}}"] = int(estado.ranura_tramo[t])
+    if estado is not None:
+        for r, v in enumerate(estado.version_ranura):
+            acum[f"ranura_version{{ranura={r}}}"] = int(v)
+    return dict(acum)
+
+
+def escribir_serie(reg: Registro, meta, el, pm, segundos: float,
+                   estado: Estado | None) -> None:
+    acum: dict = {}
+    val = np.flatnonzero(meta["n_prop"] > 0)
+    for _, t1, idx in leer.ventanas(meta[val], segundos):
+        reg.serie(t1, valores_serie(meta, el, pm, val[idx], acum, estado))
+
+
+# --- fidelidad ------------------------------------------------------------------------
+
+
+def fidelidad(ctx: Contexto, n: int, semilla: int) -> dict:
+    """Cuanto se aparta la reconstruccion de lo registrado, en ``n`` filas al azar."""
+    rng = np.random.default_rng(semilla)
+    val = np.flatnonzero(ctx.valido)
+    if not len(val):
+        return {"filas": 0}
+    filas = np.sort(rng.choice(val, min(n, len(val)), replace=False))
+    m = ctx.meta
+    borr = ctx.lote["borr"][filas].astype(np.int64)
+    _, logq, _ = B.recorrer(ctx.lote, ctx.penal, filas, m["tau"][filas].astype(
+        np.float32), np.zeros((1, *ctx.lote["cand"][filas].shape)),
+        tau_orden=ctx.tau_orden,
+        forzar=borr)
+    q1 = np.exp(logq[0])
+    q2 = np.exp(B.q_de_puntajes(ctx.lote["punt"][filas], m["temp"][filas]))
+    tv = 0.5 * np.abs(q1 - q2).sum(-1)
+    out = {"filas": int(len(filas)),
+           "q_recorrido_vs_punt_tv_media": float(tv.mean()),
+           "q_recorrido_vs_punt_tv_max": float(tv.max()),
+           "penal_activa": float(ctx.penal.activa[filas].mean()),
+           "cola_desconocida": float((~ctx.obj.cola_conocida[filas]).mean())}
+    cab = ctx.cabeza
+    if cab is not None and "h5" in ctx.lote.datos:
+        from vivo import cabeza as C
+
+        h = ctx.lote["h5"][filas]
+        c2, u2 = C.candidatos(cab, h, "completo")
+        out["cand_desde_h5"] = C.comparar_top16(
+            c2, u2, ctx.lote["cand"][filas], ctx.lote["unario"][filas].astype(
+                np.float32))
+        cr, ur = C.candidatos(cab, h, "reducido", _extra(ctx.lote, filas))
+        out["reducido_vs_completo"] = C.comparar_top16(cr, ur, c2, u2)
+        con = ctx.anclas[filas] >= 0
+        if con.any():
+            fc = filas[con]
+            p2 = cab.selector(leer.bf16_a_f32(ctx.lote["h5"][fc]),
+                              ctx.lote["cand"][fc], ctx.lote["unario"][fc].astype(
+                                  np.float32), ctx.anclas[fc])
+            d = np.abs(p2.astype(np.float16).astype(np.float32)
+                       - ctx.lote["pares"][fc].astype(np.float32))
+            d = d[np.isfinite(d)]
+            out["pares_desde_h5"] = {"filas": int(con.sum()),
+                                     "max_dif": float(d.max()) if d.size else None,
+                                     "media_dif": float(d.mean()) if d.size else None}
+    return out
+
+
+# --- linea de comandos ----------------------------------------------------------------
+
+
+def estado_de_args(a, posiciones: int) -> Estado | None:
+    if not a.tau and not a.capa:
+        return None
+    e = Estado(posiciones)
+    for x in a.tau or []:
+        t, v = x.split(":")
+        vals = [float(y) for y in v.split(",")]
+        if len(vals) != posiciones:
+            raise SystemExit(f"--tau {x}: van {posiciones} valores (posiciones)")
+        e.tau_tramo[_t(t)] = np.clip(vals, 0.5, 2.0)
+    alfas = dict(x.split("=") for x in (a.alfa or []))
+    for i, x in enumerate(a.capa or []):
+        t, ruta = x.split("=", 1)
+        ti = _t(t)
+        r = 1 + ti
+        e.aplicar(Orden("/vivo/ranura", {"ranura": r, "archivo": ruta, "version": 1}))
+        e.aplicar(Orden("/vivo/alfa", {"tramo": ti, "alfa": float(alfas.get(t, 1.0)),
+                                       "ranura": r}))
+    return e
+
+
+def cabeza_de(c: leer.Corrida, a):
+    """La cabeza: ``--lm-head``/``--selector``, la de una corrida sintetica
+    (``ficha.json: sintetica``) o la del modelo (``--modelo``/``--borrador``, por
+    defecto el repo HF del Qwen4 en el host: la ruta de la ficha es la del
+    contenedor)."""
+    from vivo.cabeza import Cabeza
+
+    if getattr(a, "lm_head", None) and getattr(a, "selector", None):
+        return Cabeza(a.lm_head, a.selector)
+    s = c.ficha.get("sintetica")
+    if s:
+        return Cabeza(c.ruta / s["lm_head"], c.ruta / s["selector"],
+                      semilla=int(s.get("semilla_signos", 20260924)))
+    return Cabeza.del_modelo(getattr(a, "modelo", None), getattr(a, "borrador", None))
+
+
+def _t(t: str) -> int:
+    return TRAMOS.index(t) if t in TRAMOS else int(t)
+
+
+def principal(a) -> dict:
+    c = leer.Corrida(a.corrida)
+    P = c.posiciones
+    estado = estado_de_args(a, P)
+    con_capa = estado is not None and any(estado.capa_de_tramo(t) is not None
+                                          for t in range(NT))
+    cabeza = cabeza_de(c, a) if (con_capa or a.fidelidad_cabeza) else None
+    nombres = leer.PASOS if (con_capa or a.fidelidad_cabeza) else SIN_H5
+    nombre = a.nombre or time.strftime("%Y%m%d-%H%M%S")
+    salida = c.ruta / "reproducciones" / nombre
+    reg = Registro(salida)
+    frs = [f for f in c.fragmentos() if f.n]
+    if not frs:
+        raise SystemExit(f"{c.ruta}: sin fragmentos con filas")
+    print(f"fila reproducir {c.ruta.name}: {len(frs)} fragmentos, "
+          f"{sum(f.n for f in frs)} filas; variante "
+          f"{'registrada' if estado is None else estado.a_json()}", flush=True)
+    metas, reales, sin_c, var, info_t = [], [], [], [], {}
+    fid = None
+    for fr in frs:
+        lote = c.lote(nombres, [fr])
+        if a.desde or a.hasta:
+            t = lote.meta["t_ns"] / 1e9
+            lote = lote.tomar((t >= (a.desde or 0)) & (t <= (a.hasta or np.inf)))
+        if a.max_filas and len(lote) > a.max_filas:
+            lote = lote.tomar(np.sort(np.random.default_rng(a.semilla).choice(
+                len(lote), a.max_filas, replace=False)))
+        if not len(lote):
+            continue
+        ctx = Contexto(lote, a.tau_orden, cabeza, a.vocab, tope_peso=a.tope_peso,
+                       min_ess=a.min_ess)
+        r0 = evaluar_real(ctx)
+        r1, _ = evaluar(ctx, None, a.mc, a.semilla)
+        if estado is not None:
+            r2, info = evaluar(ctx, estado, a.mc, a.semilla)
+            for k, v in info.items():
+                if isinstance(v, dict):
+                    info_t.setdefault(k, []).append(v)
+                else:
+                    info_t[k] = info_t.get(k, 0) + v
+            var.append(r2)
+        if fid is None and a.fidelidad:
+            fid = fidelidad(ctx, a.fidelidad, a.semilla)
+        metas.append(lote.meta)
+        reales.append(r0)
+        sin_c.append(r1)
+        print(f"fila reproducir fragmento {fr.carpeta.name}: {len(lote)} filas",
+              flush=True)
+    meta = np.concatenate(metas)
+
+    def cat(rs, k):
+        return np.concatenate([getattr(r, k) for r in rs])
+
+    val = meta["n_prop"] > 0
+    ped = meta["pedido"].astype(np.int64)
+    real = meta["n_acept"].astype(np.float64)
+    resumen = {"corrida": str(c.ruta), "nombre": nombre, "mc": a.mc,
+               "semilla": a.semilla, "tau_orden": a.tau_orden,
+               "variante": None if estado is None else estado.a_json(),
+               "aproximaciones": APROX + (APROX_CAPA if con_capa else [])}
+    el0 = cat(reales, "el")
+    ac = dif_pareada(el0[val], real[val], ped[val])
+    resumen["autocontrol"] = ac
+    print(f"fila reproducir autocontrol (tokens realizados, q de punt) esperado "
+          f"{_fmt(ac)} real", flush=True)
+    por = {}
+    for t, tn in enumerate(TRAMOS):
+        for g, gn in enumerate(GRUPOS):
+            s = val & (meta["tramo"] == t) & (meta["grupo"] == g)
+            if s.any():
+                por[f"{tn}/{gn}"] = dif_pareada(el0[s], real[s], ped[s])
+                print(f"fila reproducir autocontrol {tn}/{gn}: "
+                      f"{_fmt(por[f'{tn}/{gn}'])}",
+                      flush=True)
+    resumen["autocontrol_por_tramo"] = por
+    pm0 = cat(reales, "pmayor")
+    resumen["autocontrol_por_posicion"] = [
+        dif_pareada(pm0[val, j], (real[val] > j).astype(np.float64), ped[val])
+        for j in range(P)]
+    print("fila reproducir autocontrol por posicion (esperado - real): " + ", ".join(
+        f"{j}: {d['dif']:+.4f}"
+        for j, d in enumerate(resumen["autocontrol_por_posicion"])
+        if d["n"]), flush=True)
+    el1 = cat(sin_c, "el")
+    s1 = dif_pareada(el1[val], real[val], ped[val])
+    resumen["sin_cambios_recorrido"] = s1
+    resumen["sin_cambios_recorrido_reusar"] = dif_pareada(
+        cat(sin_c, "el_reusar")[val], real[val], ped[val])
+    resumen["sin_cambios_diverge"] = float(cat(sin_c, "diverge")[val].mean())
+    print(f"fila reproducir sin cambios por recorrido (q desde pares, {a.mc} muestras) "
+          f"{_fmt(s1)} real; muestras que difieren del token realizado "
+          f"{resumen['sin_cambios_diverge']:.3f}", flush=True)
+    for k in ("importancia",):
+        di = dif_pareada(np.concatenate([r.cota(k) for r in sin_c])[val], real[val],
+                         ped[val])
+        di["ess"] = _juntar_ess([r.ess for r in sin_c])
+        di["concluyente"] = all(r.concluyente() for r in sin_c)
+        resumen[f"sin_cambios_{k}"] = di
+        print(f"fila reproducir sin cambios ({k}, camino registrado) {_fmt(di)} real;"
+              f" {_fmt_ess(di)}", flush=True)
+    cols = {"real": real, "autocontrol": el0, "sin_cambios": el1}
+    pms = {"real": np.stack([(real > j) for j in range(P)], 1).astype(np.float64),
+           "autocontrol": pm0}
+    serie_el, serie_pm = el1, cat(sin_c, "pmayor")
+    if var:
+        el2 = cat(var, "el")
+        d = dif_pareada(el2[val], el1[val], ped[val])
+        dr = dif_pareada(cat(var, "el_reusar")[val], cat(sin_c, "el_reusar")[val],
+                         ped[val])
+        resumen["variante_vs_sin_cambios"] = d
+        resumen["variante_vs_sin_cambios_reusar"] = dr
+        resumen["variante_info"] = info_t
+        resumen["variante_diverge"] = float(cat(var, "diverge")[val].mean())
+        print(f"fila reproducir variante contra sin cambios (apareado, truncar) "
+              f"{_fmt(d)}", flush=True)
+        print(f"fila reproducir variante contra sin cambios (reusar) {_fmt(dr)}; "
+              f"info {info_t}", flush=True)
+        for k in ("importancia",):
+            di = dif_pareada(np.concatenate([r.cota(k) for r in var])[val],
+                             np.concatenate([r.cota(k) for r in sin_c])[val],
+                             ped[val])
+            di["ess"] = _juntar_ess([r.ess for r in var])
+            di["concluyente"] = all(r.concluyente() for r in var)
+            resumen[f"variante_vs_sin_cambios_{k}"] = di
+            print(f"fila reproducir variante contra sin cambios ({k}) {_fmt(di)}; "
+                  f"{_fmt_ess(di)}", flush=True)
+        cols["variante"] = el2
+        pms["variante"] = cat(var, "pmayor")
+        serie_el, serie_pm = el2, pms["variante"]
+    if fid is not None:
+        resumen["fidelidad"] = fid
+        print(f"fila reproducir fidelidad {fid}", flush=True)
+    resumen["tabla"] = tabla(meta, cols, pms, a.ventana)
+    escribir_serie(reg, meta, serie_el, serie_pm, a.serie_cada, estado)
+    o = Orden("/vivo/externo", {"origen": "reproductor", "tramo": 0, "valores": {
+        "variante": None if estado is None else estado.a_json()},
+        "motivo": "variante fija de la reproduccion"})
+    t0 = float(meta["t_ns"].min()) / 1e9 if len(meta) else time.time()
+    reg.evento(fila_evento(t0, "reproductor", o, None, o.cuerpo["valores"]))
+    escribir_json(salida / "resumen.json", resumen)
+    print(f"fila reproducir salida {salida}", flush=True)
+    return resumen
+
+
+def argumentos(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("corrida")
+    ap.add_argument("--nombre", default=None)
+    ap.add_argument("--tau", action="append",
+                    help="TRAMO:v0,...,vP-1 (una por posicion; P de la ficha)")
+    ap.add_argument("--capa", action="append", help="TRAMO=ARCHIVO.safetensors")
+    ap.add_argument("--alfa", action="append", help="TRAMO=ALFA (por defecto 1)")
+    ap.add_argument("--mc", type=int, default=8, help="muestras del recorrido")
+    ap.add_argument("--semilla", type=int, default=0)
+    ap.add_argument("--ventana", type=float, default=600.0, help="s, tabla")
+    ap.add_argument("--serie-cada", type=float, default=10.0, help="s, serie")
+    ap.add_argument("--desde", type=float, default=None, help="segundos unix")
+    ap.add_argument("--hasta", type=float, default=None)
+    ap.add_argument("--max-filas", type=int, default=0,
+                    help="por fragmento, al azar (0 = todas)")
+    ap.add_argument("--tau-orden", choices=("despues", "antes"), default="despues",
+                    help="tau despues de los filtros (default) o antes")
+    ap.add_argument("--vocab", choices=("reducido", "completo"), default="reducido")
+    ap.add_argument("--tope-peso", type=float, default=None,
+                    help="recorte del peso de importancia ([reproductor] del TOML)")
+    ap.add_argument("--min-ess", type=float, default=None,
+                    help="tamano efectivo minimo para concluir ([reproductor])")
+    ap.add_argument("--fidelidad", type=int, default=200,
+                    help="filas al azar para medir la reconstruccion (0 = no)")
+    ap.add_argument("--fidelidad-cabeza", action="store_true",
+                    help="medir tambien candidatos y pares desde h5 (carga el "
+                    "lm_head)")
+    ap.add_argument("--modelo", default=None, help="carpeta del modelo (cabeza/)")
+    ap.add_argument("--borrador", default=None, help="carpeta del borrador")
+    ap.add_argument("--lm-head", default=None, help="lm_head_int8rg.safetensors")
+    ap.add_argument("--selector", default=None, help="safetensors del selector")
+    return ap.parse_args(argv)
+
+
+def main(argv=None) -> None:
+    principal(argumentos(argv))
+
+
+if __name__ == "__main__":
+    main()
