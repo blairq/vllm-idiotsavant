@@ -1136,12 +1136,14 @@ def ventana(a) -> dict:
     top_i = np.zeros((R, P, K), np.int64)
     top_v = np.zeros((R, P, K), np.float32)
     wv = np.full((R, P, W), -np.inf, np.float32)
+    p1 = np.zeros((R, P), np.float32)   # prob. de la primera, softmax de la cabeza
     for i in range(0, R, 32):
         rr = np.arange(i, min(R, i + 32))
         h = lote["h5"][idx[rr]]
         lg = cab.logits(h.reshape(-1, h.shape[-1])).reshape(len(rr), P, -1)
         v, k_ = torch.topk(lg, K, dim=-1)
         top_i[rr], top_v[rr] = k_.numpy(), v.numpy()
+        p1[rr] = torch.exp(v[..., 0].float() - torch.logsumexp(lg.float(), -1)).numpy()
         g = torch.from_numpy(np.maximum(wid[rr], 0))[:, None, :].expand(-1, P, -1)
         wv[rr] = np.where(wid[rr][:, None, :] >= 0, lg.gather(-1, g).numpy(),
                           -np.inf)
@@ -1153,20 +1155,45 @@ def ventana(a) -> dict:
         s = slice(i, i + 256)
         en16[s] = (wid[s][:, None, :, None] == top_i[s][:, :, None, :]).any(-1)
 
-    def empujado(N, beta, forma):
-        w = beta * _pesos_ventana(forma, wd, wcnt[N], N)            # [R, W]
+    # frecuencia global: lo emitido en toda la captura analizada (los fragmentos
+    # dados), contado por palabra; rango 0 = la mas frecuente
+    em_all = lote["emit"][lote["emit"] >= 0].astype(np.int64)
+    frec = np.bincount(em_all, minlength=int(max(em_all.max(), wid.max())) + 1)
+    rango = np.empty(len(frec), np.int64)
+    rango[np.argsort(-frec, kind="stable")] = np.arange(len(frec))
+    f_max = float(frec.max())
+    f_2000 = float(max(1, np.sort(frec)[::-1][min(1999, len(frec) - 1)]))
+    c_suave = max(1e-6, np.log(f_max / f_2000))
+    _fila(f"ventana: frecuencias de {len(em_all)} tokens emitidos de esta captura; "
+          f"f_max {f_max:.0f}, f en el puesto 2000 {f_2000:.0f}, c suave "
+          f"{c_suave:.3f} (peso 1 desde el puesto 2000)")
+
+    def peso_raras(nombre):
+        if nombre == "no":
+            return np.ones((R, W), np.float32)
+        r_ = rango[np.maximum(wid, 0)]
+        if nombre.startswith("duro"):
+            return (r_ >= int(nombre[4:])).astype(np.float32)
+        if nombre == "suave":
+            f = np.maximum(frec[np.maximum(wid, 0)], 1).astype(np.float64)
+            return np.minimum(1.0, np.log(f_max / f) / c_suave).astype(np.float32)
+        raise SystemExit(f"--raras: {nombre}? (no, duro500, duro2000, suave)")
+
+    def empujado(N, beta, forma, rara="no", duda=0.0):
+        w = beta * _pesos_ventana(forma, wd, wcnt[N], N) * peso_raras(rara)  # [R,W]
+        sel = (p1 < duda) if duda else np.ones((R, P), bool)
+        w = w[:, None, :] * sel[:, :, None]                          # [R, P, W]
         # top-16 empujado: los del top (empujados si estan en la ventana) y las
         # palabras de la ventana que no estaban
         b16 = np.zeros((R, P, K), np.float32)
         for i in range(0, R, 256):
             s = slice(i, i + 256)
             eq = wid[s][:, None, None, :] == top_i[s][:, :, :, None]   # [r,P,K,W]
-            b16[s] = (eq * w[s][:, None, None, :]).sum(-1)
+            b16[s] = (eq * w[s][:, :, None, :]).sum(-1)
         ids = np.concatenate([top_i, np.broadcast_to(wid[:, None, :], (R, P, W))],
                              -1)
-        val = np.concatenate([top_v + b16, np.where(en16 | (w[:, None, :] <= 0),
-                                                    -np.inf, wv + w[:, None, :])],
-                             -1)
+        val = np.concatenate([top_v + b16, np.where(en16 | (w <= 0), -np.inf,
+                                                    wv + w)], -1)
         o = np.argsort(-val, -1, kind="stable")[..., :K]
         return (np.take_along_axis(ids, o, -1),
                 np.take_along_axis(val, o, -1).astype(np.float32))
@@ -1201,40 +1228,47 @@ def ventana(a) -> dict:
     betas = a.empujes or [0.5, 1.0, 2.0, 3.0]
     ns = a.ventanas or list(VENTANA_N)
     formas = a.ventana_formas or list(VENTANA_FORMAS)
-    for forma in formas:
-        for N in ns:
-            for beta in betas:
-                c2, u2 = empujado(N, beta, forma)
-                actual["c"], actual["u"] = c2, u2
-                r1 = Tx.evaluar(ctx, None, elegida, xt)["block"]
-                s1 = np.where(dn, r1, 0.0).sum(1)
-                in1 = (c2 == em[..., None]).any(-1)
-                clave = f"{forma}/N{N}/b{beta:g}"
-                d_v: dict = {}
-                for t, tn in enumerate(TRAMOS):
-                    for gn, gm in grupos.items():
-                        fs_r = (m["tramo"][idx] == t) & gm
-                        fs = np.zeros(len(m), bool)
-                        fs[idx[fs_r]] = True
-                        if not fs.any():
-                            continue
-                        d = Rp.dif_pareada(s1[fs], s0[fs], ped[fs])
-                        rr_, aa_ = rech[fs_r], acep[fs_r]
-                        x = {"ganancia": d,
-                             "por_posicion": [float(np.nanmean(r1[fs, j] - r0[fs, j]))
-                                              for j in range(P)],
-                             "entra": float((in1[fs_r] & ~in0[fs_r])[rr_].mean())
-                             if rr_.any() else None,
-                             "sale": float((~in1[fs_r] & in0[fs_r])[rr_].mean())
-                             if rr_.any() else None,
-                             "sale_aceptadas": float((~in1[fs_r] & in0[fs_r])[aa_]
-                                                     .mean()) if aa_.any() else None}
-                        d_v[f"{tn}/{gn}"] = x
-                        _fila(f"ventana {clave} {tn} {gn}: {_fd(d)}; rechazos: entra "
-                              f"{x['entra'] or 0:.3f} sale {x['sale'] or 0:.3f}; "
-                              f"aceptadas: sale {x['sale_aceptadas'] or 0:.4f}; pos "
-                              + " ".join(f"{v:+.3f}" for v in x["por_posicion"]))
-                res["variantes"][clave] = d_v
+    raras = a.raras or ["no"]
+    dudas = a.dudas or [0.0]
+    for x_ in dudas:
+        if x_:
+            _fila(f"ventana: duda {x_:g}: la primera del borrador por debajo en "
+                  f"{(p1 < x_).mean():.3f} de las posiciones de la muestra")
+    combos = [(fo, N, b, ra, du) for fo in formas for N in ns for b in betas
+              for ra in raras for du in dudas]
+    for forma, N, beta, rara, duda in combos:
+        c2, u2 = empujado(N, beta, forma, rara, duda)
+        actual["c"], actual["u"] = c2, u2
+        r1 = Tx.evaluar(ctx, None, elegida, xt)["block"]
+        s1 = np.where(dn, r1, 0.0).sum(1)
+        in1 = (c2 == em[..., None]).any(-1)
+        clave = (f"{forma}/N{N}/b{beta:g}" + (f"/{rara}" if rara != "no"
+                 else "") + (f"/duda{duda:g}" if duda else ""))
+        d_v: dict = {}
+        for t, tn in enumerate(TRAMOS):
+            for gn, gm in grupos.items():
+                fs_r = (m["tramo"][idx] == t) & gm
+                fs = np.zeros(len(m), bool)
+                fs[idx[fs_r]] = True
+                if not fs.any():
+                    continue
+                d = Rp.dif_pareada(s1[fs], s0[fs], ped[fs])
+                rr_, aa_ = rech[fs_r], acep[fs_r]
+                x = {"ganancia": d,
+                     "por_posicion": [float(np.nanmean(r1[fs, j] - r0[fs, j]))
+                                      for j in range(P)],
+                     "entra": float((in1[fs_r] & ~in0[fs_r])[rr_].mean())
+                     if rr_.any() else None,
+                     "sale": float((~in1[fs_r] & in0[fs_r])[rr_].mean())
+                     if rr_.any() else None,
+                     "sale_aceptadas": float((~in1[fs_r] & in0[fs_r])[aa_]
+                                             .mean()) if aa_.any() else None}
+                d_v[f"{tn}/{gn}"] = x
+                _fila(f"ventana {clave} {tn} {gn}: {_fd(d)}; rechazos: entra "
+                      f"{x['entra'] or 0:.3f} sale {x['sale'] or 0:.3f}; "
+                      f"aceptadas: sale {x['sale_aceptadas'] or 0:.4f}; pos "
+                      + " ".join(f"{v:+.3f}" for v in x["por_posicion"]))
+        res["variantes"][clave] = d_v
     # la mejor por tramo (todas las filas)
     for t, tn in enumerate(TRAMOS):
         mejor = max(((k_, v[f"{tn}/todas"]["ganancia"]) for k_, v in
@@ -1244,6 +1278,127 @@ def ventana(a) -> dict:
         if mejor:
             res.setdefault("mejor", {})[tn] = mejor[0]
             _fila(f"ventana mejor {tn}: {mejor[0]} {_fd(mejor[1])}")
+    return res
+
+
+def rama(a) -> dict:
+    """Techo de un arbol de dos ramas, POR COINCIDENCIA DE PALABRAS (no la regla
+    de rechazo con varios borradores; ignora el costo de verificar el doble): la
+    principal es la cadena registrada; la alternativa nace en la posicion del
+    rechazo j con la palabra que propone la memoria. Variantes: n-grama de 2
+    palabras con respaldo de 1 (``_ngrama``) en ventanas de 128 y 512; y la palabra
+    de la ventana (128 y 512) con mayor logit de la cabeza servida en esa posicion
+    que no sea la rechazada (``borr[j]``). Acierta si es la que emitio el objetivo
+    (``emit[j]``); despues, sobre el texto emitido que sigue, el n-grama encadenado
+    (misma ventana) sigue mientras acierte, hasta la ultima posicion del bloque.
+    Tokens extra del paso = largo de esa racha. Contexto: lo emitido del pedido
+    hasta el paso anterior mas lo aceptado en este. Nacer en todas las posiciones
+    no suma: en una posicion aceptada la alternativa es distinta de la palabra
+    aceptada, que es la emitida, y nunca coincide."""
+    c = _corrida(a)
+    lote = c.lote(("meta", "emit", "borr", "h5"))
+    m = lote.meta
+    P = c.posiciones
+    ped = m["pedido"].astype(np.int64)
+    cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
+    orden = np.lexsort((m["paso"], m["pedido"]))
+    na_ = m["n_acept"].astype(np.int64)
+    np_ = m["n_prop"].astype(np.int64)
+    es_rech = (np_ > 0) & (na_ < np_) & (ped >= 0)
+    cand_r = np.flatnonzero(es_rech)
+    if a.muestra and len(cand_r) > a.muestra:
+        cand_r = np.sort(np.random.default_rng(a.semilla).choice(
+            cand_r, a.muestra, replace=False))
+    elegida = np.zeros(len(m), bool)
+    elegida[cand_r] = True
+    textos: dict[int, list[int]] = {}
+    inicio: dict[int, int] = {}
+    for p_ in np.unique(ped):
+        if p_ < 0:
+            continue
+        texto: list[int] = []
+        for f in orden[ped[orden] == p_]:
+            inicio[int(f)] = len(texto)
+            ne = int(m["n_emit"][f])
+            texto += [int(y) for y in lote["emit"][f, :ne] if y >= 0]
+        textos[int(p_)] = texto
+    # la palabra de la ventana con mayor logit en la posicion del rechazo
+    t0 = time.time()
+    vmax: dict[tuple[int, int], int] = {}
+    for i in range(0, len(cand_r), 256):
+        ff = cand_r[i:i + 256]
+        lg = cab.logits(lote["h5"][ff, na_[ff]]).float().numpy()
+        for f, fila in zip(ff, lg):
+            f = int(f)
+            ctx_ = textos[int(ped[f])][:inicio[f] + int(na_[f])]
+            for W in (128, 512):
+                ids = np.unique(np.asarray(ctx_[-W:], np.int64))
+                ids = ids[ids != int(lote["borr"][f, na_[f]])]
+                vmax[f, W] = int(ids[np.argmax(fila[ids])]) if len(ids) else -1
+        if i // 256 % 20 == 0:
+            _fila(f"rama: logits {i + len(ff)}/{len(cand_r)} rechazos "
+                  f"({time.time() - t0:.0f} s)")
+    acum: dict = {}
+    pasos = {}
+
+    def sumar(clave, x):
+        acum.setdefault(clave, [0, 0.0])
+        acum[clave][0] += 1
+        acum[clave][1] += float(x)
+
+    for p_ in np.unique(ped):
+        if p_ < 0:
+            continue
+        texto = textos[int(p_)]
+        for f in orden[ped[orden] == p_]:
+            f = int(f)
+            tn = TRAMOS[int(m["tramo"][f])]
+            if np_[f] > 0:
+                pasos[tn] = pasos.get(tn, 0) + 1
+            if not elegida[f]:
+                continue
+            j = int(na_[f])
+            i0 = inicio[f]
+            x = int(lote["emit"][f, j])
+            if x < 0:
+                continue
+            ctx_ = texto[:i0 + j]          # emitido antes + aceptado en este paso
+            for W in (128, 512):
+                props = {"ngrama": _ngrama(ctx_[-W:]), "ventana_max": vmax[f, W]}
+                for nom, w in props.items():
+                    acierta = w == x
+                    racha = 0
+                    if acierta:
+                        racha = 1
+                        k = i0 + j + 1
+                        while j + racha < P and k < len(texto):
+                            if _ngrama(texto[max(0, k - W):k]) != texto[k]:
+                                break
+                            racha += 1
+                            k += 1
+                    for pos in ("todas", f"p{j}"):
+                        base = (tn, f"{nom}_w{W}", pos)
+                        sumar((*base, "acierta"), acierta)
+                        sumar((*base, "extra"), racha)
+                        sumar((*base, "no_propone"), w < 0)
+    res: dict = {"aviso": "techo por coincidencia de palabras; no es la regla de "
+                 "rechazo con varios borradores e ignora el costo de verificar el "
+                 "doble de tokens; la captura no tiene la entrada, solo lo generado",
+                 "rechazos_medidos": int(len(cand_r)), "pasos": pasos}
+    for k_, (n, s) in sorted(acum.items()):
+        res["/".join(k_)] = {"n": n, "media": s / n if n else None}
+    tot_r = {tn: int((es_rech & (m["tramo"] == t)).sum())
+             for t, tn in enumerate(TRAMOS)}
+    for (tn, var, pos, que), (n, s) in sorted(acum.items()):
+        if pos != "todas" or que == "no_propone":
+            continue
+        txt = f"rama {tn} {var}: {que} {s / n:.4f} por rechazo ({n} medidos)"
+        if que == "extra" and pasos.get(tn):
+            por_paso = s / n * tot_r[tn] / pasos[tn]
+            res[f"{tn}/{var}/extra_por_paso"] = por_paso
+            txt += (f"; techo de tokens extra por paso {por_paso:.4f} "
+                    f"({tot_r[tn]} rechazos en {pasos[tn]} pasos)")
+        _fila(txt)
     return res
 
 
@@ -3071,7 +3226,7 @@ def argumentos(argv=None):
                                      "posicion0", "rechazo", "aproximaciones",
                                      "validar", "calibrar", "real", "sesion",
                                      "filtros", "inversa", "cota", "fuera16",
-                                     "analisis", "memoria", "ventana"))
+                                     "analisis", "memoria", "ventana", "rama"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.01,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,"
@@ -3127,6 +3282,12 @@ def argumentos(argv=None):
                     default=None, help="ventana: N (tokens emitidos)")
     ap.add_argument("--ventana-formas", type=lambda s: s.split(","), default=None,
                     help="ventana: plano, decae, conteo")
+    ap.add_argument("--raras", type=lambda s: s.split(","), default=None,
+                    help="ventana: no, duro500, duro2000, suave (peso por "
+                    "frecuencia global de la palabra)")
+    ap.add_argument("--dudas", type=lambda s: [float(x) for x in s.split(",")],
+                    default=None, help="ventana: umbrales de prob. de la primera "
+                    "del borrador; el empujon solo si es menor (0: siempre)")
     ap.add_argument("--sin-juez", action="store_true",
                     help="analisis: solo las cuentas, sin la cabeza")
     ap.add_argument("--fragmentos", default=None,
@@ -3204,7 +3365,8 @@ def main(argv=None) -> None:
            "real": real, "sesion": sesion,
            "filtros": filtros, "inversa": inversa,
            "cota": cota, "fuera16": fuera16, "analisis": analisis,
-           "memoria": memoria, "ventana": ventana}[a.modo](a)
+           "memoria": memoria, "ventana": ventana,
+           "rama": rama}[a.modo](a)
     _sin_privados(res)
     res["segundos_total"] = time.time() - t0
     res["hilos"] = hilos
