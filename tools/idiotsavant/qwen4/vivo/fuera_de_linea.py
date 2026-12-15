@@ -1683,13 +1683,23 @@ def inversa(a) -> dict:
         # la captura tiene min_p del borrador cambiado: deshacer todo (tau 1, x1)
         S["neutro (tau 1, min_p x1)"] = np.where(dentro, T.evaluar(
             ctx, Estado(P), sel, xt)["block"], 0.0).sum(1)
+    if getattr(a, "condicion", None):
+        # la condicion "con" de una sesion alternada como variante en todas las
+        # filas: en las registradas con ella da 0 exacto (control); en las neutras,
+        # lo que el juez predice de ponerla
+        ec, nom_c = _estado_condicion(a.condicion, P)
+        S[nom_c] = np.where(dentro, T.evaluar(ctx, ec, sel, xt)["block"], 0.0).sum(1)
+    res["minp"] = _fila_minp(lote)
     real = m["n_acept"].astype(np.float64)
     res["por_condicion"] = bool(getattr(a, "por_condicion", False))
     res["tramos"] = {}
-    for gn, st in _grupos_inversa(a, lote, sel).items():
+    grupos = _grupos_inversa(a, lote, sel)
+    for gn, st in grupos.items():
         tn = gn.split(" / ")[0]
         t = TRAMOS.index(tn)
-        d = {"filas": int(st.sum()),
+        d = {"filas": int(st.sum()), "pedidos": int(len(np.unique(ped[st]))),
+             "pasos": int(len(np.unique(m["paso"][st]))),
+             "real_por_paso": _media_ic(real[st], ped[st]),
              "tau_registrada": np.round(tau0[t], 4).tolist(),
              "filas_con_otra_tau": aparte.get(tn),
              "sin_cambios_contra_real": Rp.dif_pareada(S0[st], real[st], ped[st]),
@@ -1698,14 +1708,111 @@ def inversa(a) -> dict:
              "variantes": {k: Rp.dif_pareada(s_[st], S0[st], ped[st])
                            for k, s_ in S.items()}}
         res["tramos"][gn] = d
-        _fila(f"inversa {gn}: {d['filas']} filas; tau registrada del tramo "
+        mu, se = d["real_por_paso"]
+        _fila(f"inversa {gn}: {d['filas']} filas, {d['pedidos']} pedidos, "
+              f"{d['pasos']} pasos distintos; real por paso {mu:.4f} (error por "
+              f"pedido {se:.4f}); tau registrada del tramo "
               f"{d['tau_registrada']} (filas con otra {d['filas_con_otra_tau']}); "
               f"juez sin cambios contra lo real "
               f"{_fmt_d(d['sin_cambios_contra_real'])}; identica (tau registrada "
               f"como variante) {d['identica']['dif']!r}; " + "; ".join(
                   f"{k} contra lo registrado {_fmt_d(x)}"
                   for k, x in d["variantes"].items()))
+    if res["por_condicion"]:
+        res["crudo"] = _crudo_por_condicion(grupos, real, ped)
     return res
+
+
+def _estado_condicion(textos: list[str], P: int) -> tuple[Estado, str]:
+    """``TRAMO=TAU:M`` (repetible) -> Estado con esa tau y ese multiplicador del
+    min_p uniformes en las P posiciones del tramo; los demas tramos neutros."""
+    e = Estado(P)
+    partes = []
+    for x in textos:
+        tn, v = x.split("=")
+        tau, mm = (float(y) for y in v.split(":"))
+        if not (TAU_MIN <= tau <= TAU_MAX and MINP_MIN <= mm <= MINP_MAX):
+            raise SystemExit(f"--condicion {x}: tau en [{TAU_MIN:g}, {TAU_MAX:g}], "
+                             f"min_p x en [{MINP_MIN:g}, {MINP_MAX:g}]")
+        t = TRAMOS.index(tn)
+        e.tau_tramo[t] = tau
+        e.minp_tramo[t] = mm
+        partes.append(f"{tn} tau {tau:g} x{mm:g}")
+    return e, "condicion (" + ", ".join(partes) + ")"
+
+
+def _fila_minp(lote) -> dict:
+    """Filas con multiplicador del min_p != 1 por grupo y tramo, y cuantas de esas
+    tienen tau 1 (en una sesion alternada: 0 en control, y las del grupo vivo
+    coinciden con los bloques con tau)."""
+    m = lote.meta
+    mm = lote.minp_m()
+    distinto = (mm != 1).any(1)
+    con_tau = (np.abs(m["tau"] - 1.0) > 1e-6).any(1)
+    out: dict = {}
+    for g, gn in enumerate(leer.GRUPOS):
+        for t, tn in enumerate(TRAMOS):
+            s = (m["grupo"] == g) & (m["tramo"] == t)
+            if s.any():
+                out[f"{gn}/{tn}"] = {
+                    "filas": int(s.sum()), "minp_distinto": int((s & distinto).sum()),
+                    "minp_distinto_con_tau_1": int((s & distinto & ~con_tau).sum()),
+                    "tau_distinta_con_minp_1": int((s & con_tau & ~distinto).sum()),
+                    "valores": sorted({float(x) for x in np.unique(mm[s])})}
+    _fila("inversa minp: " + "; ".join(f"{k} {v}" for k, v in out.items()))
+    return out
+
+
+def dif_independiente(ya, ga, yb, gb) -> dict:
+    """Media de ``ya`` menos media de ``yb`` (muestras NO apareadas) con IC del 95 %
+    agrupado por pedido: un pedido puede tener filas en las dos muestras (bloques
+    alternados), asi que se suma la funcion de influencia de las dos por pedido;
+    correccion G / (G - 1) y t de Student con G - 1 grados, como ``dif_pareada``."""
+    ya, yb = np.asarray(ya, np.float64), np.asarray(yb, np.float64)
+    na, nb = len(ya), len(yb)
+    if not na or not nb:
+        return {"na": na, "nb": nb, "dif": None, "ic95": None}
+    mua, mub = ya.mean(), yb.mean()
+    psi = np.concatenate([(ya - mua) / na, -(yb - mub) / nb])
+    g = np.concatenate([np.asarray(ga), np.asarray(gb)])
+    _, inv = np.unique(g, return_inverse=True)
+    sumas = np.bincount(inv, weights=psi)
+    G = len(sumas)
+    se = float(np.sqrt((sumas ** 2).sum() * G / max(G - 1, 1)))
+    z = Rp._t975(G - 1)
+    d = float(mua - mub)
+    return {"na": int(na), "nb": int(nb), "media_a": float(mua),
+            "media_b": float(mub), "dif": d, "ic95": [d - z * se, d + z * se],
+            "grupos": int(G), "t": round(z, 3)}
+
+
+def _crudo_por_condicion(grupos: dict, real, ped) -> dict:
+    """Aceptados por paso reales de cada condicion contra la neutra del mismo tramo
+    (tau 1 y min_p x1 en todas las posiciones), no apareado: mide el efecto mas el
+    cambio de contenido entre bloques."""
+    out: dict = {}
+    for gn, s in grupos.items():
+        tn = gn.split(" / ")[0]
+        neutro = next((s2 for g2, s2 in grupos.items() if g2.startswith(tn + " / ")
+                       and _es_neutra(g2)), None)
+        if neutro is None or _es_neutra(gn):
+            continue
+        d = dif_independiente(real[s], ped[s], real[neutro], ped[neutro])
+        out[gn] = d
+        _fila(f"inversa crudo {gn} contra la neutra del tramo (no apareado, IC por "
+              f"pedido): {d['media_a']:.4f} ({d['na']} filas) contra "
+              f"{d['media_b']:.4f} ({d['nb']} filas): dif {d['dif']:+.4f} "
+              f"[{d['ic95'][0]:+.4f}, {d['ic95'][1]:+.4f}] ({d['grupos']} pedidos)")
+    return out
+
+
+def _es_neutra(gn: str) -> bool:
+    """Clave de ``_condiciones`` con tau 1 y min_p x1 en todas las posiciones."""
+    _, resto = gn.split(" / ", 1)
+    tau_txt, m_txt = resto.split(" min_p x")
+    tau = [float(x) for x in tau_txt.removeprefix("tau ").strip("[] ").split(",")]
+    mm = [float(x) for x in m_txt.strip("[] ").split(",")]
+    return all(x == 1.0 for x in tau + mm)
 
 
 def _modelo_h(forma: str, H: int, semilla: int):
@@ -2135,6 +2242,9 @@ def argumentos(argv=None):
     ap.add_argument("--minp-factores", default="1,2,4,8",
                     help="sesion: multiplicador del min_p del borrador (el del "
                     "servidor, /vivo/minp: sobre s / T antes de tau; de 1 a 16)")
+    ap.add_argument("--condicion", action="append", default=None,
+                    help="inversa: TRAMO=TAU:M (repetible), la condicion 'con' de una "
+                    "sesion alternada como variante en todas las filas")
     ap.add_argument("--por-condicion", action="store_true",
                     help="inversa y sesion: filas agrupadas por tramo y condicion "
                     "registrada de cada fila (tau y minp_m por posicion), no por "

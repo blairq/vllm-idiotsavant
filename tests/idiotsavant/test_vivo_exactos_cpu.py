@@ -438,18 +438,43 @@ def test_minp_registrado(corrida_minp):
     cambia = ~np.isclose(t1["block"][s4], t0["block"][s4], equal_nan=True)
     assert cambia.any(), "quitar min_p x4 no cambio ninguna q"
     inv = Fl.inversa(Fl.argumentos(["inversa", str(corrida_minp), "--nombre", "inv",
-                                    "--taus-uniformes", "1", "--por-condicion"]))
+                                    "--taus-uniformes", "1", "--por-condicion",
+                                    "--condicion", "pensamiento=1:4",
+                                    "--condicion", "respuesta=1:4",
+                                    "--condicion", "herramienta=1:4"]))
     assert inv["por_condicion"]
     claves = list(inv["tramos"])
     assert any("min_p x[4.0" in k for k in claves) and any(
         "min_p x[1.0" in k for k in claves), claves
+    nom_c = ("condicion (pensamiento tau 1 x4, respuesta tau 1 x4, herramienta tau "
+             "1 x4)")
     for gn, d in inv["tramos"].items():
         assert d["identica"]["dif"] == 0.0, (gn, d["identica"])
         neutro = d["variantes"]["neutro (tau 1, min_p x1)"]
         if "min_p x[1.0" in gn:
             assert neutro["dif"] == 0.0, (gn, neutro)
+        else:
+            # la condicion registrada como variante: 0 exacto
+            assert d["variantes"][nom_c]["dif"] == 0.0, (gn, d["variantes"][nom_c])
         # tau 1 uniforme con el min_p registrado: la sintetica tiene tau 1
         assert d["variantes"]["tau 1 uniforme"]["dif"] == 0.0, (gn, d["variantes"])
+        assert d["pedidos"] >= 1 and d["pasos"] >= 1, d
+    # crudo: una celda por condicion x4, contra la neutra del mismo tramo
+    esperado = {k for k in claves if "min_p x[4.0" in k and any(
+        c.startswith(k.split(" / ")[0] + " / ") and "min_p x[1.0" in c
+        for c in claves)}
+    assert esperado and set(inv["crudo"]) == esperado, (inv["crudo"], claves)
+    mi = inv["minp"]
+    assert all(v["minp_distinto"] == 0 for k, v in mi.items()
+               if k.startswith("control/")), mi
+    # dif_independiente contra la cuenta a mano: medias 2,5 y 2/3; influencia por
+    # pedido -0,5, 0,375, 0,125 (a) y 2/9, -2/9 (b); G = 5, t(4) = 2,776
+    ya, yb = np.array([1.0, 2.0, 4.0, 3.0]), np.array([0.0, 1.0, 1.0])
+    d = Fl.dif_independiente(ya, np.array([0, 0, 1, 2]), yb, np.array([3, 4, 4]))
+    se = np.sqrt((0.25 + 0.375 ** 2 + 0.125 ** 2 + 2 * (2 / 9) ** 2) * 5 / 4)
+    assert d["dif"] == pytest.approx(2.5 - 2.0 / 3.0)
+    assert d["ic95"] == pytest.approx([d["dif"] - 2.776 * se, d["dif"] + 2.776 * se])
+    assert d["grupos"] == 5
     fila(f"vivo minp registrado: {int(con4.sum())} filas con x4; TV de la q contra "
          f"punt {tv['registrado']:.2e} (con x1 {tv['x1']:.2e}); x4 como variante = "
          f"0 exacto; quitarlo cambia "
