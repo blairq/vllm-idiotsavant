@@ -1696,6 +1696,131 @@ def test_ordenes_tablas_y_dos_rangos(vivo_env, monkeypatch, P):
          "tramo; neutro da los bits de entrada")
 
 
+def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
+    """Memoria corta (``memoria.py``): la ventana de cada pedido es exactamente lo
+    emitido (los ultimos N, sin el prompt), igual en los dos rangos; vuelve con lo
+    generado tras un desalojo; las filas sin pedido no tocan a nadie; las cuentas
+    comparan la propuesta con lo emitido por posicion; beta por orden con suma,
+    recorte, control en 0, deshacer y neutro. Apagada: ni ventana ni orden."""
+    from vllm.idiotsavant.vivo import control, opciones
+
+    P, N = 3, 32
+    apagada = control.Vivo(4, torch.device("cpu"), 0, _borrador_falso(p=P), None)
+    assert apagada.mem is None
+    assert "rechazo" in apagada.aplicar({"tipo": "memoria", "tramos": [0],
+                                         "par": [1.0] * P})
+    monkeypatch.setenv("VLLM_Q4_VIVO_MEMORIA", "1")
+    monkeypatch.setenv("VLLM_Q4_VIVO_MEMORIA_N", str(N))
+    rangos = [control.Vivo(4, torch.device("cpu"), r, _borrador_falso(p=P), None)
+              for r in (0, 1)]
+    (viv0, viv1), (con,) = _ids_por_grupo(opciones, 2, 1)
+    previo = [7, 8, 9] * 15  # lo generado antes de un desalojo (45 > N)
+    for v in rangos:
+        v.agregar(0, viv0, [1, 2], 2, _sp())
+        v.agregar(1, viv1, [1, 2, 3] + previo, 3, _sp())
+        v.agregar(2, con, [1, 2], 2, _sp())
+    emitidos = {0: [], 1: list(previo), 2: []}
+    g = torch.Generator().manual_seed(11)
+    for paso in range(30):
+        # filas: pedidos 0..2 en otro orden y una de relleno (-1)
+        idx = torch.tensor([2, -1, 0, 1], dtype=torch.int32)
+        smp = torch.randint(0, 50, (4, P + 1), generator=g, dtype=torch.int64)
+        ns = torch.randint(0, P + 2, (4,), generator=g, dtype=torch.int32)
+        for i, r in enumerate(idx.tolist()):
+            if r >= 0:
+                emitidos[r] += smp[i, :int(ns[i])].tolist()
+        lote = types.SimpleNamespace(num_reqs=4, idx_mapping=idx)
+        rangos[1].verificado(lote, smp, ns, None)
+        rangos[0].mem.anotar(idx, smp, ns, rangos[0].grupo_req, rangos[0].tramo_req)
+    m0, m1 = rangos[0].mem, rangos[1].mem
+    for r in (0, 1, 2):
+        ids, pos = m0.ventana(r)
+        esperado = emitidos[r][-N:]
+        assert ids == esperado, r
+        assert pos == list(range(len(emitidos[r]) - len(esperado), len(emitidos[r])))
+        assert int(m0.largo[r]) == len(emitidos[r])
+    assert torch.equal(m0.ids[:4], m1.ids[:4]) and torch.equal(m0.pos[:4], m1.pos[:4])
+    assert torch.equal(m0.largo[:4], m1.largo[:4])
+    # al reentrar, la ranura se vacia
+    rangos[0].agregar(0, viv0, [1, 2], 2, _sp())
+    assert m0.ventana(0) == ([], []) and int(m0.largo[0]) == 0
+
+    # cuentas: pedido 1 (vivo, tramo respuesta) propuso por par en 0 y por palabra
+    # en 1; el 2 (control) propuso en 0; emite 2 en el 1 y 1 en el 2
+    m0.cuentas.zero_()
+    t1 = int(rangos[0].tramo_req[1])
+    m0.prop[1] = torch.tensor([5, 6, 9], dtype=torch.int32)
+    m0.tipo[1] = torch.tensor([1, 2, 0], dtype=torch.int8)
+    m0.prop[2] = torch.tensor([4, -1, -1], dtype=torch.int32)
+    m0.tipo[2] = torch.tensor([1, 0, 0], dtype=torch.int8)
+    idx = torch.tensor([1, 2], dtype=torch.int32)
+    smp = torch.tensor([[5, 7, 9, 9], [3, 0, 0, 0]])
+    ns = torch.tensor([2, 1], dtype=torch.int32)
+    m0.anotar(idx, smp, ns, rangos[0].grupo_req, rangos[0].tramo_req)
+    c = m0.cuentas
+    assert c[opciones.VIVO, t1, 0, 0].tolist() == [1, 1]   # par, acerto
+    assert c[opciones.VIVO, t1, 1, 1].tolist() == [1, 0]   # palabra, no acerto
+    assert int(c[opciones.VIVO].sum()) == 3                # la posicion 2 no emitio
+    t2 = int(rangos[0].tramo_req[2])
+    assert c[opciones.CONTROL, t2, 0, 0].tolist() == [1, 0]
+    assert int(c.sum()) == 4
+    assert (m0.prop[1:3] == -1).all()   # verificados: propuesta consumida
+    res = m0.resumen()
+    assert res[f"vivo/{opciones.TRAMOS[t1]}"]["par"]["aciertos"] == 1
+
+    # ordenes beta en los dos rangos
+    def a_los_dos(o):
+        res = [v.aplicar(dict(o)) for v in rangos]
+        if "rechazo" not in res[0]:
+            assert res[0]["suma"] == res[1]["suma"] and res[0]["suma"]["espejo"]
+        else:
+            assert all("rechazo" in r for r in res), res
+        return res[0]
+
+    suma0 = rangos[0].suma()
+    for o in ({"tipo": "memoria", "tramos": [0]},
+              {"tipo": "memoria", "tramos": [0], "par": [1.0] * (P - 1)},
+              {"tipo": "memoria", "tramos": [0], "par": [1.0, -1.0, 0.0]},
+              {"tipo": "memoria", "tramos": [0], "uno": [1.0, float("nan"), 0.0]},
+              {"tipo": "memoria", "tramos": [3], "par": [1.0] * P}):
+        assert "rechazo" in a_los_dos(o), o
+    assert rangos[0].suma() == suma0
+    r = a_los_dos({"tipo": "memoria", "tramos": [2], "par": [9.0, 2.0, 0.0],
+                   "uno": [0.5] * P, "id": "b1"})
+    assert r["despues"]["recortados"] == {"par": [0], "uno": []}
+    assert r["tablas"]["beta_par_tramo"][2] == [8.0, 2.0, 0.0]
+    assert r["tablas"]["beta_uno_tramo"][2] == [0.5] * P
+    assert rangos[0].suma() != suma0
+    NT = len(opciones.TRAMOS)
+    assert not m0.tabla_par[NT:].any() and not m0.tabla_uno[NT:].any()
+    # armar: el pedido vivo en herramienta lleva beta; control y descarte en 0
+    rangos[0].tramo_req[1] = 2
+    rangos[0].tramo_req[2] = 2
+    rangos[0].armar()
+    assert m0.par_req[1].tolist() == [8.0, 2.0, 0.0]
+    assert not m0.par_req[2].any() and not m0.par_req[4].any()
+    for v in rangos:
+        assert v.deshacer("b1")["deshecho"] is True
+    assert rangos[0].suma() == suma0 == rangos[1].suma()
+    a_los_dos({"tipo": "memoria", "tramos": [0, 1], "uno": [3.0] * P})
+    r = a_los_dos({"tipo": "neutro"})
+    assert r["despues"]["beta_uno_tramo"] == [[0.0] * P] * NT
+    rangos[0].armar()
+    assert not m0.par_req.any() and not m0.uno_req.any()
+    from vllm.idiotsavant.vivo import rutas
+
+    assert "memoria" in rutas.TABLAS
+    assert rutas.ORDENES["memoria"]({"tramo": "herramienta", "par": [1, 2, 0]}) == {
+        "tipo": "memoria", "tramos": [2], "par": [1, 2, 0]}
+    for malo in ({"tramo": 0}, {"tramo": 0, "uno": [-1]}, {"tramo": 0, "par": []},
+                 {"tramo": 0, "par": [True]}):
+        with pytest.raises(ValueError):
+            rutas.ORDENES["memoria"](malo)
+    fila(f"vivo memoria ok  N={N} P={P}: ventana igual a lo emitido en 30 pasos y "
+         "en los dos rangos; desalojo; cuentas por posicion, grupo y tipo; beta con "
+         "recorte, deshacer y neutro")
+
+
 def test_penalizaciones_de_la_captura():
     """``pen_prompt``/``pen_cuenta``: lo que leen las penalizaciones del recorrido
     para cada candidato, con el bit 31 de una palabra y el tope de int16; filas sin
