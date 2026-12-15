@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
-from vllm.idiotsavant.vivo import opciones
+from vllm.idiotsavant.vivo import corrida, opciones
 from vllm.logger import init_logger
 
 log = init_logger(__name__)
@@ -62,6 +62,8 @@ META = np.dtype([
 ])
 # Pasos que una propuesta puede esperar su verificacion.
 VENCE = 1000
+# Cada cuanto (s) se reescriben las cabeceras de un fragmento abierto.
+CABECERA_CADA = 5.0
 
 
 def formas(oculto: int) -> dict[str, tuple[tuple[int, ...], np.dtype]]:
@@ -98,6 +100,7 @@ class NpyCreciente:
         self.ruta, self.dtype, self.fila = ruta, np.dtype(dtype), tuple(fila)
         self.n = 0
         self._f = ruta.open("wb")
+        corrida.ajustar_dueno(ruta)
         self._f.write(self._cabecera(0))
 
     def _cabecera(self, n: int) -> bytes:
@@ -120,6 +123,16 @@ class NpyCreciente:
         self.n += a.shape[0]
         return len(b)
 
+    def al_dia(self) -> None:
+        """Reescribe la cabecera con las filas ya escritas (despues de bajarlas a
+        disco): un ``.parcial`` cortado de golpe queda legible hasta ahi."""
+        self._f.flush()
+        fin = self._f.tell()
+        self._f.seek(0)
+        self._f.write(self._cabecera(self.n))
+        self._f.seek(fin)
+        self._f.flush()
+
     def cerrar(self) -> int:
         self._f.seek(0)
         self._f.write(self._cabecera(self.n))
@@ -133,11 +146,13 @@ class Fragmento:
         self.numero = numero
         self.final = base / f"{numero:06d}"
         self.carpeta = base / f"{numero:06d}.parcial"
-        self.carpeta.mkdir(parents=True, exist_ok=False)
+        corrida.crear_carpeta(base)
+        self.carpeta.mkdir(exist_ok=False)
+        corrida.ajustar_dueno(self.carpeta)
         self.formas = formas_
         self.archivos: dict[str, NpyCreciente] = {}
         self.filas = 0
-        self.t0 = time.monotonic()
+        self.t0 = self.t_dia = time.monotonic()
 
     def _archivo(self, nombre: str) -> NpyCreciente:
         f = self.archivos.get(nombre)
@@ -153,7 +168,14 @@ class Fragmento:
             b += self._archivo(nombre).agregar(a)
         if "meta" in lote:
             self.filas += len(lote["meta"])
+        if time.monotonic() - self.t_dia >= CABECERA_CADA:
+            self.al_dia()
         return b
+
+    def al_dia(self) -> None:
+        for f in self.archivos.values():
+            f.al_dia()
+        self.t_dia = time.monotonic()
 
     def cerrar(self) -> pathlib.Path:
         for nombre in ("meta", "h5", "cand", "unario", "pares", "punt", "borr",
@@ -165,7 +187,51 @@ class Fragmento:
         return self.final
 
 
+def recuperar_parcial(carpeta: pathlib.Path) -> pathlib.Path:
+    """Cierra un ``NNNNNN.parcial`` que quedo abierto (corte abrupto): cada ``.npy``
+    se recorta a las filas completas que tiene en disco y todos al minimo comun de
+    los que van por paso (``fc``/``fc_idx`` aparte), con la cabecera al dia; despues
+    se renombra a ``NNNNNN``. Devuelve la carpeta final."""
+    if not carpeta.name.endswith(".parcial"):
+        raise ValueError(f"{carpeta}: no es un fragmento .parcial")
+    leidos = {}
+    for ruta in sorted(carpeta.glob("*.npy")):
+        with ruta.open("rb") as f:
+            version = np.lib.format.read_magic(f)
+            leer = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+                    else np.lib.format.read_array_header_2_0)
+            forma, _, dt = leer(f)
+            ini = f.tell()
+        fila = int(np.prod(forma[1:], dtype=np.int64)) * dt.itemsize
+        completas = (ruta.stat().st_size - ini) // fila if fila else 0
+        leidos[ruta] = (ini, fila, dt, tuple(forma[1:]), completas)
+    por_paso = [v[4] for r, v in leidos.items() if not r.stem.startswith("fc")]
+    con_fc = [v[4] for r, v in leidos.items() if r.stem.startswith("fc")]
+    n_paso = min(por_paso, default=0)
+    n_fc = min(con_fc, default=0)
+    for ruta, (ini, fila, dt, resto, _) in leidos.items():
+        n = n_fc if ruta.stem.startswith("fc") else n_paso
+        with ruta.open("r+b") as f:
+            f.truncate(ini + n * fila)
+        a = NpyCreciente.__new__(NpyCreciente)
+        a.ruta, a.dtype, a.fila, a.n = ruta, dt, resto, n
+        cab = a._cabecera(n)
+        if len(cab) != ini:
+            raise ValueError(f"{ruta}: cabecera de {ini} bytes, se esperaban "
+                             f"{len(cab)}")
+        with ruta.open("r+b") as f:
+            f.write(cab)
+    final = carpeta.with_name(carpeta.name.removesuffix(".parcial"))
+    carpeta.rename(final)
+    return final
+
+
 # --- escritor --------------------------------------------------------------------
+
+# Proxima numeracion de fragmentos por carpeta ``pasos/`` (compartida entre
+# escritores del mismo proceso).
+_NUMEROS: dict[pathlib.Path, int] = {}
+_NUMEROS_CANDADO = threading.Lock()
 
 
 class Escritor:
@@ -186,7 +252,6 @@ class Escritor:
         self._filas = self._bytes = 0
         self._descartes: dict[str, int] = {}
         self._frag: Fragmento | None = None
-        self._numero = self._siguiente_numero()
         self._libre_t = 0.0
         self._libre_ok = True
         self.error: str | None = None
@@ -195,11 +260,16 @@ class Escritor:
         self._hilo.start()
 
     def _siguiente_numero(self) -> int:
-        if not self.base.is_dir():
-            return 0
-        nums = [int(p.name.split(".")[0]) for p in self.base.iterdir()
-                if p.name.split(".")[0].isdigit()]
-        return max(nums, default=-1) + 1
+        """Reserva el numero del proximo fragmento. Los escritores de una misma
+        carpeta comparten la cuenta: al parar e iniciar seguido, el viejo todavia
+        puede abrir un fragmento con lo que le quedo en la cola."""
+        with _NUMEROS_CANDADO:
+            nums = ([int(p.name.split(".")[0]) for p in self.base.iterdir()
+                     if p.name.split(".")[0].isdigit()]
+                    if self.base.is_dir() else [])
+            n = max(max(nums, default=-1) + 1, _NUMEROS.get(self.base, 0))
+            _NUMEROS[self.base] = n + 1
+            return n
 
     # --- del lado del paso (no bloquea) -------------------------------------------
     def poner(self, lote: dict[str, np.ndarray], filas: int) -> bool:
@@ -244,7 +314,7 @@ class Escritor:
         ahora = time.monotonic()
         if ahora - self._libre_t > 10.0:
             self._libre_t = ahora
-            self.base.mkdir(parents=True, exist_ok=True)
+            corrida.crear_carpeta(self.base)
             libre = shutil.disk_usage(self.base).free / 1e9
             self._libre_ok = libre >= self.min_libre_gb
             if not self._libre_ok:
@@ -273,13 +343,16 @@ class Escritor:
                         self.descartar("disco", filas)
                     else:
                         if self._frag is None:
-                            self._frag = Fragmento(self.base, self._numero,
+                            self._frag = Fragmento(self.base,
+                                                   self._siguiente_numero(),
                                                    self.formas)
-                            self._numero += 1
                         b = self._frag.agregar(lote)
                         with self._candado:
                             self._filas += filas
                             self._bytes += b
+                elif (tipo == "nada" and self._frag is not None
+                      and time.monotonic() - self._frag.t_dia >= CABECERA_CADA):
+                    self._frag.al_dia()
                 if tipo in ("rotar", "parar") or (
                         self._frag is not None
                         and (self._frag.filas >= self.pasos

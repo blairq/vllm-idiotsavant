@@ -37,6 +37,7 @@ se llama nada):
 from __future__ import annotations
 
 import atexit
+import threading
 import time
 
 import numpy as np
@@ -135,6 +136,20 @@ class Vivo:
         self._top: tuple[torch.Tensor, torch.Tensor] | None = None
         self._verif_paso: dict[int, dict] = {}
         self._descartes_sin_escritor: dict[str, int] = {}
+        # Cuentas por pedido que esperan saber si el planificador las uso: con la
+        # planificacion asincrona, el paso que ya estaba en vuelo cuando el pedido
+        # termino se verifica aca pero el planificador lo descarta (no entra en
+        # vllm:spec_decode_*). Ese paso es el ultimo del pedido antes de que llegue
+        # en ``finished_req_ids``: se cuenta recien con el siguiente del mismo pedido
+        # y se tira si el pedido termina antes.
+        self._pendiente: dict[str, tuple[int, tuple]] = {}
+        self._fin: dict[str, int] = {}
+        sched = getattr(vllm_config, "scheduler_config", None)
+        self.asincrono = bool(getattr(sched, "async_scheduling", False))
+        self.tirados = 0
+        # La cosecha corre en el hilo del paso y en el de la salida
+        # (``AsyncOutput.get_output``): las dos bajo este candado.
+        self._candado = threading.RLock()
         self.inicio = time.time()
         if self.principal:
             mr = max_num_reqs
@@ -150,9 +165,10 @@ class Vivo:
         if nivel:
             self.captura("iniciar", nivel)
         log.info("[Q4 VIVO] dispositivo %s: instalado; rango %d, control %d %%, "
-                 "captura nivel %d, corrida %s", getattr(device, "index", None),
-                 rango, self.por_ciento, self.nivel,
-                 corrida.carpeta(crear=False))
+                 "captura nivel %d, corrida %s, planificacion %s",
+                 getattr(device, "index", None), rango, self.por_ciento, self.nivel,
+                 corrida.carpeta(crear=False),
+                 "asincrona" if self.asincrono else "sincrona")
 
     # --- descartes y ficha --------------------------------------------------------
     def _descartar(self, motivo: str, n: int) -> None:
@@ -209,8 +225,42 @@ class Vivo:
                 sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty)
 
     def quitar(self, req_id: str) -> None:
-        if self.principal:
+        if not self.principal:
+            return
+        with self._candado:
             self.union.cortar(req_id)
+            # este aviso llega al empezar el paso self.paso + 1: el paso self.paso
+            # del pedido (si lo hubo) estaba en vuelo y el planificador lo tiro
+            p = self._pendiente.pop(req_id, None)
+            if p is None:
+                self._fin[req_id] = self.paso
+            else:
+                self._resolver(req_id, p, self.paso)
+            if len(self._fin) > 4 * self.max_num_reqs + 64:
+                for k in list(self._fin)[:len(self._fin) // 2]:
+                    del self._fin[k]
+
+    def _resolver(self, req_id: str, p: tuple[int, tuple], ultimo: int) -> None:
+        """La cuenta ``p`` (paso, valores) de un pedido que termino cuando el ultimo
+        paso ejecutado era ``ultimo``."""
+        paso, valores = p
+        if self.asincrono and paso >= ultimo:
+            self.tirados += 1
+            return
+        self.acum.paso(*valores)
+
+    def _contar(self, req_id: str, paso: int, valores: tuple) -> None:
+        if not self.asincrono:
+            self.acum.paso(*valores)
+            return
+        fin = self._fin.get(req_id)
+        if fin is not None:
+            self._resolver(req_id, (paso, valores), fin)
+            return
+        previo = self._pendiente.get(req_id)
+        if previo is not None:
+            self.acum.paso(*previo[1])
+        self._pendiente[req_id] = (paso, valores)
 
     def logits(self, logits: torch.Tensor) -> None:
         if self.principal and self.nivel:
@@ -246,8 +296,9 @@ class Vivo:
                     input_batch.num_computed_tokens_np[:n]).copy(),
                 "paso": self.paso,
             }
-            if not self.copias.lanzar("verif", fuentes, info):
-                self._descartar("anillo", 1)
+            with self._candado:
+                if not self.copias.lanzar("verif", fuentes, info):
+                    self._descartar("anillo", 1)
         tramo.actualizar(self.tramo_req, idx, smp, ns)
         if self.principal:
             self.cosechar(vivos)
@@ -271,26 +322,30 @@ class Vivo:
         info = {"req_ids": list(input_batch.req_ids[:n]),
                 "idx": np.asarray(input_batch.idx_mapping_np[:n]).copy(),
                 "paso": self.paso, "t_ns": time.time_ns()}
-        if not self.copias.lanzar("prop", fuentes, info):
-            self._descartar("anillo", n)
+        with self._candado:
+            if not self.copias.lanzar("prop", fuentes, info):
+                self._descartar("anillo", n)
         if self.nivel >= 2:
             m = input_batch.num_tokens
             fc = spec.hidden_states[:m]
             if fc.dtype != torch.bfloat16:
                 fc = fc.to(torch.bfloat16)
-            if not self.copias.lanzar("fc", {"fc": fc.view(torch.int16)},
-                                      {"paso": self.paso,
-                                       "req_ids": info["req_ids"],
-                                       "idx": info["idx"]}):
-                self._descartar("anillo", 1)
+            with self._candado:
+                if not self.copias.lanzar("fc", {"fc": fc.view(torch.int16)},
+                                          {"paso": self.paso,
+                                           "req_ids": info["req_ids"],
+                                           "idx": info["idx"]}):
+                    self._descartar("anillo", 1)
         self.cosechar(vivos)
 
     # --- cosecha ---------------------------------------------------------------------
     def cosechar(self, vivos=None) -> None:
-        self._vivos = vivos
-        self.copias.cosechar(self._procesar)
-        if self.nivel and self.paso % 256 == 0:
-            self.union.vencer(self.paso)
+        with self._candado:
+            if vivos is not None:
+                self._vivos = vivos
+            self.copias.cosechar(self._procesar)
+            if self.nivel and self.paso % 256 == 0:
+                self.union.vencer(self.paso)
 
     def _procesar(self, clase: str, a: dict, info: dict) -> None:
         if clase == "verif":
@@ -308,7 +363,8 @@ class Vivo:
             ns = int(a["ns"][i])
             g = int(self.grupo_np[info["idx"][i]])
             n_acept = max(0, min(ns - 1, n_prop)) if n_prop > 0 else 0
-            self.acum.paso(int(a["tramo"][i]), g, n_prop, n_acept, ns)
+            self._contar(rid, info["paso"],
+                         (int(a["tramo"][i]), g, n_prop, n_acept, ns))
             if self.nivel and n_prop > 0:
                 prop = self.union.verificar(rid)
                 if prop is None:
@@ -372,8 +428,16 @@ class Vivo:
 
     # --- metricas ----------------------------------------------------------------
     def estadisticas(self) -> VivoStats | None:
+        """Lo llama ``AsyncOutput.get_output`` (hilo de la salida) cuando las copias
+        del paso ya terminaron: cosecha la verificacion de ese mismo paso, asi el
+        ultimo paso antes de quedar ocioso tambien llega a /metrics."""
         if not self.principal:
             return None
+        with self._candado:
+            self.cosechar()
+            return self._estadisticas()
+
+    def _estadisticas(self) -> VivoStats | None:
         if self.escritor is not None:
             f, b, d = self.escritor.tomar_cuentas()
             self.acum.captura(f, b, d)
@@ -387,6 +451,10 @@ class Vivo:
 
     # --- ordenes ------------------------------------------------------------------
     def captura(self, accion: str, nivel: int | None = None) -> dict:
+        with self._candado:
+            return self._captura(accion, nivel)
+
+    def _captura(self, accion: str, nivel: int | None = None) -> dict:
         antes = {"nivel": self.nivel}
         if not self.principal:
             return {"rango": self.rango, "antes": antes, "despues": antes,
@@ -449,6 +517,10 @@ class Vivo:
             "ranura_tramo": [0] * nt,
             "version_ranura": [0] * opciones.RANURAS,
             "pasos": self.paso,
+            "planificacion": "asincrona" if self.asincrono else "sincrona",
+            # pasos ya en vuelo al terminar el pedido: el planificador los tira y
+            # aca tampoco se cuentan
+            "pasos_tirados": self.tirados,
             "captura": {
                 "nivel": self.nivel,
                 "escritor": self.escritor is not None,
@@ -520,6 +592,20 @@ def propuesto(runner, input_batch) -> None:
 
 def estadisticas(runner) -> VivoStats | None:
     return de(runner).estadisticas()
+
+
+def al_salir(runner):
+    """Para ``AsyncOutput.al_salir``: pone ``vivo_stats`` en la salida cuando ya se
+    copio (hilo de la salida; nunca rompe la entrega)."""
+    v = de(runner)
+
+    def poner(salida) -> None:
+        try:
+            salida.vivo_stats = v.estadisticas()
+        except Exception as e:  # noqa: BLE001
+            log.warning("[Q4 VIVO] estadisticas: %s: %s", type(e).__name__, e)
+
+    return poner
 
 
 def orden(worker, orden_: dict) -> dict:

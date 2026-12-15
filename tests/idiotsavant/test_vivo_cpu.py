@@ -435,8 +435,59 @@ def test_fragmentos_cola_y_npy(tmp_path):
     n.cerrar()
     x = np.load(tmp_path / "x.npy", mmap_mode="r")
     assert x.shape == (3, 3, 2) and x.dtype == np.float16 and x[:2].sum() == 12
+    # parar e iniciar seguido: el escritor viejo todavia abre su fragmento con lo
+    # que le quedo en la cola y el nuevo no puede repetir el numero
+    base = tmp_path / "seguido"
+    viejo = captura.Escritor(base, 4, pasos=10, segundos=3600, min_libre_gb=0)
+    nuevo = captura.Escritor(base, 4, pasos=10, segundos=3600, min_libre_gb=0)
+    nuevo.poner(filas[0], 1)
+    viejo.poner(filas[1], 1)
+    viejo.parar(10)
+    nuevo.parar(10)
+    assert viejo.error is None and nuevo.error is None, (viejo.error, nuevo.error)
+    assert sorted(p.name for p in (base / "pasos").iterdir()) == ["000000", "000001"]
+    # corte abrupto: el .parcial queda con la cabecera al dia (cada CABECERA_CADA)
+    # y recuperar_parcial lo recorta a filas completas y lo cierra
+    frag = captura.Fragmento(tmp_path / "corte", 0, captura.formas(4))
+    frag.agregar(captura.juntar(filas[:2]))
+    frag.al_dia()
+    frag.agregar(captura.juntar(filas[2:3]))
+    for f in frag.archivos.values():
+        f._f.flush()
+    with (frag.carpeta / "h5.npy").open("ab") as f:
+        f.write(b"\x00" * 7)  # una fila a medio escribir
+    assert np.load(frag.carpeta / "meta.npy", mmap_mode="r").shape[0] == 2
+    final = captura.recuperar_parcial(frag.carpeta)
+    assert final.name == "000000"
+    rec = {p.stem: np.load(p) for p in final.glob("*.npy")}
+    assert {k: v.shape[0] for k, v in rec.items()} == {k: 3 for k in rec}
+    assert list(rec["meta"]["pedido"]) == [0, 1, 2]
     fila("vivo fragmentos ok  3 + 3 filas en 2 fragmentos renombrados, cola llena y "
-         "disco descartan y cuentan, npy por mmap")
+         "disco descartan y cuentan, npy por mmap, sin numeros repetidos al parar e "
+         "iniciar seguido, .parcial legible y recuperado")
+
+
+def test_planificacion_asincrona_tira_el_paso_en_vuelo(vivo_env):
+    """Con planificacion asincrona el paso que estaba en vuelo cuando el pedido
+    termino no lo cuenta el planificador (vllm:spec_decode_*): tampoco aca."""
+    from vllm.idiotsavant.vivo import control
+
+    cfg = types.SimpleNamespace(scheduler_config=types.SimpleNamespace(
+        async_scheduling=True))
+    v = control.Vivo(4, torch.device("cpu"), 0, None, cfg)
+    assert v.asincrono
+    A = "chatcmpl-aaa-0123abcd"
+    v.agregar(0, A, [1, 2, 3], 3, _sp())
+    vivos = {A: 0}
+    for k in range(3):  # tres pasos con 5 propuestos y 2 aceptados
+        ib = _lote([A], [0], [5], [3 + 3 * k], [6])
+        v.verificado(ib, torch.tensor([[5, 6, 7, -1, -1, -1]]), torch.tensor([3]),
+                     vivos)
+    v.quitar(A)   # llega al empezar el paso 4: el paso 3 estaba en vuelo
+    est = v.estadisticas()
+    assert sum(est.pasos) == 2 and sum(est.propuestos) == 10
+    assert sum(est.aceptados) == 4 and v.tirados == 1
+    fila("vivo asincrono ok  el paso en vuelo al terminar el pedido no se cuenta")
 
 
 def test_registro_de_la_api(vivo_env):
@@ -640,12 +691,14 @@ def test_codigo_y_llave():
 
     worker = formato(control, "[Q4 VIVO] dispositivo ")
     api = formato(rutas, "[Q4 VIVO] rutas: ")
-    texto = "\n".join([worker % (0, 0, 10, 0, "/x"), worker % (1, 1, 10, 0, "/x"),
+    a = "asincrona"
+    texto = "\n".join([worker % (0, 0, 10, 0, "/x", a),
+                       worker % (1, 1, 10, 0, "/x", a),
                        api % "GET /vivo/estado, POST /vivo/captura"])
     ok, f = llave_rapidas_q4.revisar_vivo_texto(texto)
     assert ok and f.startswith("llave vivo ok "), f
     assert not llave_rapidas_q4.revisar_vivo_texto(texto.splitlines()[0])[0]
-    otro = "\n".join([worker % (0, 0, 10, 0, "/x"), worker % (1, 1, 20, 0, "/x"),
+    otro = "\n".join([worker % (0, 0, 10, 0, "/x", a), worker % (1, 1, 20, 0, "/x", a),
                       api % "x"])
     assert not llave_rapidas_q4.revisar_vivo_texto(otro)[0]  # control distinto
     fila(f"vivo codigo ok  commit {codigo} rama {rama}; 4 llaves fuera de la "

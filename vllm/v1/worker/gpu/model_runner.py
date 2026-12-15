@@ -1922,8 +1922,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # [prompt_logprobs por memoria libre]
             failed_req_ids=self.prompt_logprobs_worker.pop_failed_req_ids(),
         )
-        if _vivo.ACTIVO:  # [Q4 vivo] solo el rango 0 entrega (los demas, None)
-            model_runner_output.vivo_stats = _vivo.estadisticas(self)
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -1934,6 +1932,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             check_ep_fault=self.check_ep_fault,
             routed_experts=routed_experts,
         )
+        if _vivo.ACTIVO:  # [Q4 vivo] metricas al entregar la salida (rango 0)
+            async_output.al_salir = _vivo.al_salir(self)
 
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
         if self.speculator is not None and self.speculator.supports_mm_inputs:

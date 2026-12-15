@@ -41,6 +41,49 @@ from vllm.logger import init_logger
 log = init_logger(__name__)
 
 
+def _dueno_base() -> tuple[int, int] | None:
+    """(uid, gid) de la carpeta base de las corridas si este proceso es root y no
+    coincide con ella (el contenedor corre como root: lo que escribe queda del
+    usuario del host, que lo puede borrar sin sudo). None si no hay que tocar nada."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+    try:
+        st = opciones.carpeta_base().stat()
+    except OSError:
+        return None
+    if (st.st_uid, st.st_gid) == (0, 0):
+        return None
+    return st.st_uid, st.st_gid
+
+
+def ajustar_dueno(ruta: pathlib.Path) -> None:
+    """Le pone a ``ruta`` el dueno y grupo de la carpeta base (seccion 9 del
+    contrato). Sin efecto fuera de root; un error no rompe nada."""
+    d = _dueno_base()
+    if d is None:
+        return
+    try:
+        os.chown(ruta, *d)
+    except OSError as e:
+        log.warning("[Q4 VIVO] dueno de %s: %s", ruta, e)
+
+
+def crear_carpeta(ruta: pathlib.Path) -> pathlib.Path:
+    """``mkdir -p`` con el dueno de la carpeta base en cada carpeta nueva."""
+    falta = []
+    p = ruta
+    while not p.exists() and p != p.parent:
+        falta.append(p)
+        p = p.parent
+    for p in reversed(falta):
+        try:
+            p.mkdir()
+        except FileExistsError:
+            continue
+        ajustar_dueno(p)
+    return ruta
+
+
 def fijar_nombre() -> pathlib.Path:
     """El nombre de la carpeta de esta corrida (lo pone en el entorno si no estaba)."""
     ya = os.environ.get(opciones.VARIABLE_CORRIDA)
@@ -53,8 +96,8 @@ def fijar_nombre() -> pathlib.Path:
 
 def carpeta(crear: bool = True) -> pathlib.Path:
     c = fijar_nombre()
-    if crear:
-        c.mkdir(parents=True, exist_ok=True)
+    if crear and not c.is_dir():
+        crear_carpeta(c)
     return c
 
 
@@ -100,6 +143,7 @@ def codigo(raiz: pathlib.Path | None = None) -> tuple[str, str]:
 def _escribir_json(ruta: pathlib.Path, datos: dict) -> None:
     tmp = ruta.with_name(f".{ruta.name}.tmp")
     tmp.write_text(json.dumps(datos, indent=1, ensure_ascii=False, default=str))
+    ajustar_dueno(tmp)
     tmp.replace(ruta)
 
 
@@ -217,9 +261,12 @@ class RegistroApi:
         ruta = carpeta() / relativa
         linea = json.dumps(fila, ensure_ascii=False, default=str) + "\n"
         with self._candado:
-            ruta.parent.mkdir(parents=True, exist_ok=True)
+            crear_carpeta(ruta.parent)
+            nuevo = not ruta.exists()
             with ruta.open("a") as f:
                 f.write(linea)
+            if nuevo:
+                ajustar_dueno(ruta)
 
 
 _registro: RegistroApi | None = None
