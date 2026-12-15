@@ -482,6 +482,28 @@ def test_minp_registrado(corrida_minp):
          f"{len(claves)} grupos")
 
 
+def test_hilos(monkeypatch):
+    """``--hilos N``: se lee de la linea de comandos antes de importar numpy (como
+    programa); ``_fijar_hilos`` deja torch en N y las variables en N, y lo dice. Al
+    final torch vuelve a lo de antes."""
+    assert Fl._hilos_de_argv(["inversa", "C", "--hilos", "12"]) == 12
+    assert Fl._hilos_de_argv(["inversa", "--hilos=3"]) == 3
+    assert Fl._hilos_de_argv(["inversa", "C"]) is None
+    assert Fl.argumentos(["inversa", "C", "--hilos", "12"]).hilos == 12
+    for k in Fl._VARS_HILOS:
+        monkeypatch.setenv(k, "0")      # el monkeypatch las restaura al salir
+    n0 = torch.get_num_threads()
+    try:
+        d = Fl._fijar_hilos(2)
+        assert d["torch"] == 2 and torch.get_num_threads() == 2, d
+        assert all(v == "2" for v in d["entorno"].values()), d
+        assert d["entorno_antes_de_numpy"] is False, d   # importado, no programa
+    finally:
+        torch.set_num_threads(n0)
+    with pytest.raises(SystemExit):
+        Fl._fijar_hilos(0)
+
+
 def test_juntar_neutro():
     """Un fragmento sin ``minp_m`` junto a uno con: se completa con 1 (neutro)."""
     meta = np.zeros(2, [("tau", np.float32, (3,))])

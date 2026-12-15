@@ -37,24 +37,46 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 import time
 
-import numpy as np
+_VARS_HILOS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+               "NUMEXPR_NUM_THREADS")
+
+
+def _hilos_de_argv(argv: list[str]) -> int | None:
+    """``--hilos N`` leido de la linea de comandos ANTES de importar numpy y torch
+    (las bibliotecas fijan su cantidad de hilos al cargarse)."""
+    for i, x in enumerate(argv):
+        if x == "--hilos" and i + 1 < len(argv):
+            return int(argv[i + 1])
+        if x.startswith("--hilos="):
+            return int(x.split("=", 1)[1])
+    return None
+
+
+# solo como programa: importado (pruebas) no toca el entorno del proceso
+_HILOS_PREVIOS = _hilos_de_argv(sys.argv[1:]) if __name__ == "__main__" else None
+if _HILOS_PREVIOS is not None and _HILOS_PREVIOS >= 1:
+    for _k in _VARS_HILOS:
+        os.environ[_k] = str(_HILOS_PREVIOS)
+
+import numpy as np  # noqa: E402
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from vivo import leer  # noqa: E402
 from vivo import reproducir as Rp  # noqa: E402
-from vivo.estado import (
+from vivo.estado import (  # noqa: E402
     MINP_MAX,
     MINP_MIN,
     NT,
     TAU_MAX,
     TAU_MIN,
     TRAMOS,
-    Estado,  # noqa: E402
+    Estado,
     escribir_json,
     leer_capa,
 )
@@ -1689,6 +1711,7 @@ def inversa(a) -> dict:
         # lo que el juez predice de ponerla
         ec, nom_c = _estado_condicion(a.condicion, P)
         S[nom_c] = np.where(dentro, T.evaluar(ctx, ec, sel, xt)["block"], 0.0).sum(1)
+        _fila(f"inversa 'condicion' = {nom_c}; 'neutro' = tau 1, min_p x1")
     res["minp"] = _fila_minp(lote)
     real = m["n_acept"].astype(np.float64)
     res["por_condicion"] = bool(getattr(a, "por_condicion", False))
@@ -1709,15 +1732,18 @@ def inversa(a) -> dict:
                            for k, s_ in S.items()}}
         res["tramos"][gn] = d
         mu, se = d["real_por_paso"]
-        _fila(f"inversa {gn}: {d['filas']} filas, {d['pedidos']} pedidos, "
-              f"{d['pasos']} pasos distintos; real por paso {mu:.4f} (error por "
-              f"pedido {se:.4f}); tau registrada del tramo "
-              f"{d['tau_registrada']} (filas con otra {d['filas_con_otra_tau']}); "
-              f"juez sin cambios contra lo real "
-              f"{_fmt_d(d['sin_cambios_contra_real'])}; identica (tau registrada "
-              f"como variante) {d['identica']['dif']!r}; " + "; ".join(
-                  f"{k} contra lo registrado {_fmt_d(x)}"
-                  for k, x in d["variantes"].items()))
+        # filas cortas, el dato primero (el panel corta las filas largas): una de
+        # cuentas, una del sesgo del juez y una por variante
+        ec = _corto(gn)
+        _fila(f"inversa {ec} cuentas: {d['filas']} filas, {d['pedidos']} pedidos, "
+              f"{d['pasos']} pasos; real por paso {mu:.4f} (error por pedido "
+              f"{se:.4f}); tau mas frecuente del tramo {d['tau_registrada']} (filas "
+              f"con otra {d['filas_con_otra_tau']})")
+        _fila(f"inversa {ec} juez sin cambios - real "
+              f"{_fmt_d(d['sin_cambios_contra_real'])}; identica "
+              f"{d['identica']['dif']!r}")
+        for k, x in d["variantes"].items():
+            _fila(f"inversa {ec} {_corto_var(k)} - registrado {_fmt_d(x)}")
     if res["por_condicion"]:
         res["crudo"] = _crudo_por_condicion(grupos, real, ped)
     return res
@@ -1799,11 +1825,33 @@ def _crudo_por_condicion(grupos: dict, real, ped) -> dict:
             continue
         d = dif_independiente(real[s], ped[s], real[neutro], ped[neutro])
         out[gn] = d
-        _fila(f"inversa crudo {gn} contra la neutra del tramo (no apareado, IC por "
-              f"pedido): {d['media_a']:.4f} ({d['na']} filas) contra "
-              f"{d['media_b']:.4f} ({d['nb']} filas): dif {d['dif']:+.4f} "
-              f"[{d['ic95'][0]:+.4f}, {d['ic95'][1]:+.4f}] ({d['grupos']} pedidos)")
+        _fila(f"inversa crudo {_corto(gn)} - neutra: dif {d['dif']:+.4f} "
+              f"[{d['ic95'][0]:+.4f}, {d['ic95'][1]:+.4f}] ({d['grupos']} pedidos; "
+              f"{d['media_a']:.4f} en {d['na']} filas contra {d['media_b']:.4f} en "
+              f"{d['nb']}; no apareado, IC por pedido)")
     return out
+
+
+def _corto(gn: str) -> str:
+    """Etiqueta corta de una celda: ``herramienta t0.8 m8`` (vector uniforme) o
+    la clave entera si las posiciones difieren."""
+    if " / " not in gn:
+        return gn
+    tn, resto = gn.split(" / ", 1)
+    tau_txt, m_txt = resto.split(" min_p x")
+    tau = [float(x) for x in tau_txt.removeprefix("tau ").strip("[] ").split(",")]
+    mm = [float(x) for x in m_txt.strip("[] ").split(",")]
+    if len(set(tau)) == 1 and len(set(mm)) == 1:
+        return f"{tn} t{tau[0]:g} m{mm[0]:g}"
+    return gn
+
+
+def _corto_var(k: str) -> str:
+    if k.startswith("condicion ("):
+        return "condicion"
+    if k.startswith("neutro"):
+        return "neutro"
+    return k
 
 
 def _es_neutra(gn: str) -> bool:
@@ -2299,11 +2347,48 @@ def argumentos(argv=None):
     ap.add_argument("--listar", type=int, default=10,
                     help="posicion0: contraejemplos (a = 1 y rechazada) a listar")
     ap.add_argument("--tau-orden", choices=("despues", "antes"), default="despues")
+    ap.add_argument("--hilos", type=int, default=None,
+                    help="hilos de calculo: OMP/MKL/OPENBLAS/NUMEXPR_NUM_THREADS "
+                    "antes de importar numpy y torch.set_num_threads (sin esto, "
+                    "los de las bibliotecas: todos los nucleos)")
     return ap.parse_args(argv)
+
+
+def _fijar_hilos(n: int | None) -> dict:
+    """Fija y verifica los hilos; una fila con lo que quedo."""
+    nucleos = os.cpu_count()
+    if n is None:
+        _fila(f"hilos: sin --hilos (las bibliotecas eligen; {nucleos} nucleos)")
+        return {"hilos": None, "nucleos": nucleos}
+    if n < 1:
+        raise SystemExit(f"--hilos {n}: va >= 1")
+    import torch
+
+    torch.set_num_threads(n)
+    antes = n == _HILOS_PREVIOS
+    for k in _VARS_HILOS:
+        os.environ[k] = str(n)   # para procesos hijos; numpy ya esta cargado
+    d = {"hilos": n, "nucleos": nucleos, "torch": torch.get_num_threads(),
+         "entorno_antes_de_numpy": antes,
+         "entorno": {k: os.environ.get(k) for k in _VARS_HILOS}}
+    try:
+        from threadpoolctl import threadpool_info
+
+        d["numpy_blas"] = sorted({int(x["num_threads"]) for x in threadpool_info()})
+    except ImportError:
+        d["numpy_blas"] = "threadpoolctl no instalado: sin verificar"
+    _fila(f"hilos: {n} de {nucleos} nucleos; torch {d['torch']}; BLAS de numpy "
+          f"{d['numpy_blas']}; variables fijadas antes de importar numpy: "
+          + ("si" if antes else "NO (importado como modulo: solo torch y procesos "
+                                 "hijos)"))
+    if d["torch"] != n:
+        raise SystemExit(f"--hilos {n}: torch quedo con {d['torch']}")
+    return d
 
 
 def main(argv=None) -> None:
     a = argumentos(argv)
+    hilos = _fijar_hilos(a.hilos)
     a.nombre = a.nombre or f"fuera_{a.modo}"
     t0 = time.time()
     res = {"rejilla": rejilla, "adaptador": adaptador, "juzgar": juzgar,
@@ -2315,6 +2400,7 @@ def main(argv=None) -> None:
            "cota": cota}[a.modo](a)
     _sin_privados(res)
     res["segundos_total"] = time.time() - t0
+    res["hilos"] = hilos
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)
     escribir_json(sal / "resumen.json", res)
