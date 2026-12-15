@@ -1678,12 +1678,21 @@ def modo_clave(a: argparse.Namespace, p: Panel) -> None:
     if propia is not None:
         org[propia] -= 1
         org = +org
-    del_dash, ajenos = separar_401(org, ips_dash)
-    ok_d = salud == "healthy" and bool(ips_dash) and not del_dash
+    antes_dash, ajenos = separar_401(org, ips_dash)
+    # los del dashboard, desde que arranco su contenedor actual (los de antes son
+    # del contenedor anterior, con otra clave)
+    inicio = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}",
+                             DASHBOARD], capture_output=True, text=True,
+                            timeout=60).stdout.strip()
+    del_dash = (separar_401(origenes_401(_lineas_401(CONTENEDOR, inicio)[1]),
+                            ips_dash)[0] if inicio else antes_dash)
+    ok_d = salud == "healthy" and bool(ips_dash) and bool(inicio) and not del_dash
     p.anotar(f"dashboard    {'ok ' if ok_d else 'MAL'} {salud} (espero "
              f"{mmss(time.time() - t0)}); {sum(del_dash.values())} pedidos suyos "
-             f"con 401 en el registro del engine desde {a.desde} (su IP "
-             f"{' '.join(sorted(ips_dash)) or '?'})")
+             f"con 401 en el registro del engine desde que arranco su contenedor "
+             f"({inicio[:19] or '?'}; su IP {' '.join(sorted(ips_dash)) or '?'}); "
+             f"desde {a.desde}, contando el contenedor anterior: "
+             f"{sum(antes_dash.values())}")
     for (ip, ruta), v in del_dash.most_common(5):
         p.anotar(f"dashboard    {v} de {ip} a {ruta}")
     p.anotar(f"ajenos       {sum(ajenos.values())} pedidos con 401 de otros clientes "
