@@ -648,12 +648,13 @@ def taus(textos: list[str] | None) -> list[tuple[str, list[float]]]:
     return out
 
 
-def orden(p: Panel, k: str, tipo: str, cuerpo: dict) -> dict:
+def orden(p: Panel, k: str, tipo: str, cuerpo: dict,
+          motivo: str = "vivo_engine actuadores") -> dict:
     """Una orden: los dos rangos con la misma suma de verificacion (chequeo 4)."""
     import urllib.error
 
     try:
-        r = http(f"/vivo/{tipo}", k, {**cuerpo, "motivo": "vivo_engine actuadores"})
+        r = http(f"/vivo/{tipo}", k, {**cuerpo, "motivo": motivo})
     except urllib.error.HTTPError as e:
         p.anotar(f"orden        MAL {tipo} {cuerpo}: {e.code} {e.read()[:300]!r}")
         raise SystemExit(f"orden {tipo} rechazada") from None
@@ -908,8 +909,13 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     p.anotar(f"carpeta      {juego} (vacia; datos de opencode aparte en {xdg})")
     # tau del grupo vivo por tramo antes de la sesion (el control queda en 1); al
     # final, neutro
-    for tramo, valores in taus(a.tau):
-        orden(p, k, "temperatura", {"tramo": tramo, "valores": valores})
+    try:
+        for tramo, valores in taus(a.tau):
+            orden(p, k, "temperatura", {"tramo": tramo, "valores": valores},
+                  "vivo_engine opencode")
+    except (SystemExit, Exception):
+        orden(p, k, "neutro", {}, "vivo_engine opencode (tau cortada)")
+        raise
     if a.tau:
         est = http("/vivo/estado", k)
         p.anotar(f"tau          pedida {a.tau}; /vivo/estado tau_tramo "
@@ -952,7 +958,7 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
                 time.sleep(3)
                 captura(p, k, "parar")
             if a.tau:
-                orden(p, k, "neutro", {})
+                orden(p, k, "neutro", {}, "vivo_engine opencode")
     time.sleep(5)
     fin = vivo_carga.metricas(URL)
     total = time.time() - t0

@@ -17,7 +17,7 @@ A1:
 A2 (actuadores, misma clave de administrador):
 
 * ``POST /vivo/temperatura`` ``{"tramo"|"tramos", "valores": [P tau]}`` (recorta a
-  [0,5; 2,0] y devuelve cuales recorto).
+  [0,1; 2,0] y devuelve cuales recorto).
 * ``POST /vivo/alfa`` ``{"tramo"|"tramos", "alfa": 0..1, "ranura"?: 0..7}``.
 * ``POST /vivo/ranura`` ``{"ranura": 1..7, "version": >=1, "archivo": ruta}``:
   safetensors con A [H, r] y B [r, H] en bf16, r <= 32, norma ``||AB||_2`` hasta

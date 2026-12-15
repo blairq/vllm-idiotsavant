@@ -1561,9 +1561,10 @@ def test_ordenes_tablas_y_dos_rangos(vivo_env, monkeypatch, P):
     assert v0.suma() == suma0  # nada cambio
     # temperatura con recorte
     r = a_los_dos({"tipo": "temperatura", "tramos": [0, 2],
-                   "valores": [3.0] + [0.75] * (P - 2) + [0.1]})
+                   "valores": [3.0] + [0.75] * (P - 2) + [0.05]})
     assert r["despues"]["recortados"] == [0, P - 1]
-    assert r["tablas"]["tau_tramo"][0] == [2.0] + [0.75] * (P - 2) + [0.5]
+    assert r["tablas"]["tau_tramo"][0] == ([2.0] + [0.75] * (P - 2)
+                                           + [float(np.float32(0.1))])
     assert r["tablas"]["tau_tramo"][1] == [1.0] * P
     # cargar y activar; cargar en una ranura en uso se rechaza; deshacer
     r = a_los_dos({"tipo": "ranura", "ranura": 1, "version": 3, "archivo": capa,

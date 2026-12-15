@@ -21,7 +21,7 @@ division da los mismos bits (``x / 1 == x``, tambien para -inf). Es el orden
 ``despues`` de ``tools/idiotsavant/qwen4/vivo/reproducir.py`` (``--tau-orden``).
 
 Valores: se rechazan los no finitos y los que no son positivos; los demas se recortan
-a ``[TAU_MIN, TAU_MAX]`` (0,5 - 2,0, contrato) y la orden dice cuales se recortaron.
+a ``[TAU_MIN, TAU_MAX]`` (0,1 - 2,0) y la orden dice cuales se recortaron.
 """
 
 from __future__ import annotations
