@@ -283,13 +283,32 @@ def main() -> None:
                        - en(s, t0, "captura_descartes"))
         frac_f = n / d_pasos if d_pasos else 0
         frac_a = total["acept"] / d_acept if d_acept else 0
-        ok = (d_filas == n and total["acept"] <= d_acept
-              and abs(frac_f - frac_a) < 0.05)
+        # Con planificacion asincrona el paso que estaba en vuelo cuando un pedido
+        # termino se verifica (y puede quedar como fila) pero el planificador lo
+        # tira y el contador tampoco lo cuenta: a lo sumo uno por pedido terminado
+        # en la ventana. Mas filas que eso, o menos aceptados que filas de mas por
+        # P, es MAL.
+        terminados = 0
+        ruta_p = c / "pedidos.jsonl"
+        if ruta_p.is_file():
+            for linea in ruta_p.read_text().splitlines():
+                try:
+                    fin_p = json.loads(linea).get("fin") or 0
+                except ValueError:
+                    continue
+                terminados += any(x["inicio"] <= fin_p <= (x["fin"] or s[-1]["t"]) + 2
+                                  for x in caps)
+        de_mas = n - d_pasos
+        acept_de_mas = total["acept"] - d_acept
+        ok = (d_filas == n and 0 <= de_mas <= terminados
+              and 0 <= acept_de_mas <= de_mas * P)
         bien &= ok
         fila(f"contador {'ok ' if ok else 'MAL'} filas {n} (captura_filas en la serie "
              f"{d_filas:.0f}) de {d_pasos:.0f} pasos ({100 * frac_f:.1f} %); "
              f"n_acept {total['acept']} de {d_acept:.0f} aceptados "
-             f"({100 * frac_a:.1f} %); descartes {d_desc:.0f}")
+             f"({100 * frac_a:.1f} %); filas de mas {de_mas:.0f} (pasos en vuelo al "
+             f"terminar, tope {terminados} pedidos terminados en la ventana), "
+             f"aceptados de mas {acept_de_mas:.0f}; descartes {d_desc:.0f}")
     else:
         fila("contador ··· sin serie o sin capturas en la ficha")
     for nombre in ("pedidos.jsonl", "eventos.jsonl"):
