@@ -637,6 +637,17 @@ def ids_por_grupo(por_ciento: int, n: int) -> tuple[list[str], list[str]]:
     return out[opciones.VIVO], out[opciones.CONTROL]
 
 
+def taus(textos: list[str] | None) -> list[tuple[str, list[float]]]:
+    """``--tau TRAMO=v0,v1,...`` (una por tramo) -> [(tramo, valores)]."""
+    out = []
+    for t in textos or []:
+        tramo, _, vals = t.partition("=")
+        if not vals:
+            raise SystemExit(f"--tau {t!r}: va TRAMO=v0,v1,...")
+        out.append((tramo.strip(), [float(x) for x in vals.split(",")]))
+    return out
+
+
 def orden(p: Panel, k: str, tipo: str, cuerpo: dict) -> dict:
     """Una orden: los dos rangos con la misma suma de verificacion (chequeo 4)."""
     import urllib.error
@@ -895,6 +906,14 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     xdg.mkdir()
     eventos, errores = base / "eventos.jsonl", base / "stderr.log"
     p.anotar(f"carpeta      {juego} (vacia; datos de opencode aparte en {xdg})")
+    # tau del grupo vivo por tramo antes de la sesion (el control queda en 1); al
+    # final, neutro
+    for tramo, valores in taus(a.tau):
+        orden(p, k, "temperatura", {"tramo": tramo, "valores": valores})
+    if a.tau:
+        est = http("/vivo/estado", k)
+        p.anotar(f"tau          pedida {a.tau}; /vivo/estado tau_tramo "
+                 f"{json.dumps(est.get('tau_tramo'), ensure_ascii=False)[:600]}")
     antes = ini = vivo_carga.metricas(URL)
     if a.captura:
         captura(p, k, "iniciar", a.captura)
@@ -932,11 +951,17 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
             if a.captura:
                 time.sleep(3)
                 captura(p, k, "parar")
+            if a.tau:
+                orden(p, k, "neutro", {})
     time.sleep(5)
     fin = vivo_carga.metricas(URL)
     total = time.time() - t0
     p.anotar("total        " + vivo_carga.texto_tramo(ini, fin, total))
     p.anotar("posiciones   " + vivo_carga.texto_posiciones(ini, fin))
+    for t in vivo_carga.TRAMOS:
+        for g in ("vivo", "control"):
+            p.anotar(f"posiciones   {t} {g}: "
+                     + vivo_carga.texto_posiciones(ini, fin, tramo=t, grupo=g))
     p.anotar("captura      " + vivo_carga.texto_captura(ini, fin))
     if a.captura:
         anotar_cierre(p, k)
@@ -992,6 +1017,9 @@ def main() -> None:
     ap.add_argument("--minutos", type=float, default=5)
     ap.add_argument("--captura", type=int, default=0, choices=(0, 1, 2))
     ap.add_argument("--etiqueta", default="")
+    ap.add_argument("--tau", action="append",
+                    help="opencode: tau del grupo vivo antes de la sesion, "
+                         "TRAMO=v0,...,vP-1 (repetible; al final, neutro)")
     ap.add_argument("--salida", type=pathlib.Path)
     a = ap.parse_args()
     if a.modo == "guardia":

@@ -279,13 +279,14 @@ def texto_tramo(antes: dict, despues: dict, segundos: float) -> str:
             f"{tramos}; {grupos}; por tramo y grupo: {cruce}")
 
 
-def texto_posiciones(antes: dict, despues: dict) -> str:
-    """Aceptacion por posicion (aceptados en j / pasos) entre dos lecturas."""
-    pasos = delta(antes, despues, f"{PREFIJO}pasos_total")
+def texto_posiciones(antes: dict, despues: dict, **filtro) -> str:
+    """Aceptacion por posicion (aceptados en j / pasos) entre dos lecturas;
+    ``filtro``: etiquetas (``tramo``, ``grupo``) de las dos cuentas."""
+    pasos = delta(antes, despues, f"{PREFIJO}pasos_total", **filtro)
     pos = sorted({int(dict(et)["posicion"]) for (n, et) in despues
                   if n == f"{PREFIJO}aceptados_pos_total"})
-    vals = [delta(antes, despues, f"{PREFIJO}aceptados_pos_total", posicion=str(j))
-            for j in pos]
+    vals = [delta(antes, despues, f"{PREFIJO}aceptados_pos_total",
+                  posicion=str(j), **filtro) for j in pos]
     return (f"{len(pos)} posiciones, {pasos:.0f} pasos: "
             + " / ".join(f"{v / pasos:.2f}" if pasos else "-" for v in vals))
 
