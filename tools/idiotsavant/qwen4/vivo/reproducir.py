@@ -797,14 +797,16 @@ def principal(a) -> dict:
     print(f"fila reproducir sin cambios por recorrido (q desde pares, {a.mc} muestras) "
           f"{_fmt(s1)} real; muestras que difieren del token realizado "
           f"{resumen['sin_cambios_diverge']:.3f}", flush=True)
-    for k in ("importancia",):
+    # el juez del texto (principal) y la importancia (secundaria, con su ESS)
+    for k in ("texto", "importancia"):
         di = dif_pareada(np.concatenate([r.cota(k) for r in sin_c])[val], real[val],
                          ped[val])
-        di["ess"] = _juntar_ess([r.ess for r in sin_c])
-        di["concluyente"] = all(r.concluyente() for r in sin_c)
+        di["ess"] = _juntar_ess([r.ess for r in sin_c]) if k != "texto" else {}
+        di["concluyente"] = k == "texto" or all(r.concluyente() for r in sin_c)
         resumen[f"sin_cambios_{k}"] = di
         print(f"fila reproducir sin cambios ({k}, camino registrado) {_fmt(di)} real;"
-              f" {_fmt_ess(di)}", flush=True)
+              f" " + (_fmt_ess(di) if k != "texto" else "juez sin pesos"),
+              flush=True)
         if k == "importancia":
             da = dif_pareada(np.concatenate([r.cota(k) for r in sin_c])[val],
                              el0[val], ped[val])
@@ -831,15 +833,16 @@ def principal(a) -> dict:
               f"{_fmt(d)}", flush=True)
         print(f"fila reproducir variante contra sin cambios (reusar) {_fmt(dr)}; "
               f"info {info_t}", flush=True)
-        for k in ("importancia",):
+        for k in ("texto", "importancia"):
             di = dif_pareada(np.concatenate([r.cota(k) for r in var])[val],
                              np.concatenate([r.cota(k) for r in sin_c])[val],
                              ped[val])
-            di["ess"] = _juntar_ess([r.ess for r in var])
-            di["concluyente"] = all(r.concluyente() for r in var)
+            di["ess"] = _juntar_ess([r.ess for r in var]) if k != "texto" else {}
+            di["concluyente"] = k == "texto" or all(r.concluyente() for r in var)
             resumen[f"variante_vs_sin_cambios_{k}"] = di
             print(f"fila reproducir variante contra sin cambios ({k}) {_fmt(di)}; "
-                  f"{_fmt_ess(di)}", flush=True)
+                  + (_fmt_ess(di) if k != "texto" else "juez sin pesos"),
+                  flush=True)
         cols["variante"] = el2
         pms["variante"] = cat(var, "pmayor")
         serie_el, serie_pm = el2, pms["variante"]
@@ -910,7 +913,7 @@ def fuentes(ctx: Contexto) -> dict:
     reg = ctx.obj.registrada
     pct = (f"{100 * reg[:, :-1][ctx.valido].mean():.1f} % de las filas y "
            f"posiciones" if reg is not None and ctx.valido.any() else "")
-    return {
+    out = {
         "p_en_candidatos": (f"registrada (obj_cand_lp) en {pct}; el resto "
                             "reconstruida de obj_logits crudos" if reg is not None
                             else "reconstruida de obj_logits crudos (top-16)"),
@@ -926,3 +929,33 @@ def fuentes(ctx: Contexto) -> dict:
                                if all(k in d for k in ("rch_c", "rch_r", "rch_u"))
                                else "no registrado"),
     }
+    if reg is not None:
+        out["sin_p_registrada"] = _sin_registrar(ctx)
+    return out
+
+
+def _sin_registrar(ctx: Contexto) -> str:
+    """Posiciones verificadas (j < n_prop, filas validas) sin ``obj_cand_lp``
+    usable, por causa."""
+    m = ctx.lote.meta
+    clp = ctx.lote["obj_cand_lp"]
+    P = clp.shape[1]
+    ver = ctx.valido[:, None] & (np.arange(P)[None] < m["n_prop"][:, None])
+    greedy = np.broadcast_to((m["temp"] == 0)[:, None], ver.shape)
+    nan_todo = np.isnan(clp).all(-1)
+    nan_parte = np.isnan(clp).any(-1) & ~nan_todo
+    falta = ver & ~ctx.obj.registrada[:, :P]
+    causas = {"greedy (temp 0: se reconstruye a proposito)": falta & greedy,
+              "obj_cand_lp todo NaN": falta & ~greedy & nan_todo,
+              "obj_cand_lp NaN en parte de los 16": falta & ~greedy & nan_parte}
+    otras = falta & ~np.logical_or.reduce(list(causas.values()))
+    causas["otra"] = otras
+    tot = int(ver.sum())
+    fuera = ctx.valido[:, None] & ~ver
+    f_sin = int((fuera & ~ctx.obj.registrada[:, :P]).sum())
+    return (f"fuera de n_prop (no verificadas, no cuentan) {int(fuera.sum())} "
+            f"posiciones, sin registrar {f_sin}"
+            f"; {int(falta.sum())} de {tot} posiciones verificadas "
+            f"({int(falta.any(1).sum())} filas): " + ", ".join(
+                f"{k} {int(v.sum())} ({int(v.any(1).sum())} filas)"
+                for k, v in causas.items()))

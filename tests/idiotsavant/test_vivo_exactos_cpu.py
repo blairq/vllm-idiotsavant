@@ -230,6 +230,38 @@ def test_rechazo_registrado(corrida):
          f"discrepancias")
 
 
+def test_sesion(corrida, tmp_path):
+    """El comando de una captura real (``fuera_de_linea sesion``) de punta a punta:
+    corte 70 / 30 dentro de cada tramo, el adaptador entrena y se juzga con sus
+    controles, y los controles exactos dan 0 (capa nula, tau registrada)."""
+    c = leer.Corrida(corrida)
+    if c.posiciones != 7:
+        pytest.skip("una sola P alcanza para el recorrido del comando")
+    m = c.lote(Rp.SIN_H5).meta
+    prim = Fl._primero(m, 0.7)
+    for t in np.unique(m["tramo"]):
+        s = m["tramo"] == t
+        assert prim[s].sum() == int(s.sum() * 0.7), t
+        assert m["t_ns"][s & prim].max() <= m["t_ns"][s & ~prim].min(), t
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text("[adaptador_rapido]\nmin_filas = 30\nmin_validacion = 10\n"
+                   "min_sombra = 10\n")
+    res = Fl.sesion(Fl.argumentos(["sesion", str(corrida), "--nombre", "ses",
+                                   "--pasos", "20", "--tandas", "2", "--taus",
+                                   "0.8,1.2", "--config", str(cfg)]))
+    assert "pensamiento" in res["tabla"], res["adaptador"]["configuraciones"]
+    for tn, gr in res["tabla"].items():
+        assert set(gr) == {"0.1", "0.25", "0.5", "1"}, gr
+        for g, d in gr.items():
+            assert d["nula"]["dif"] == 0.0, (tn, g, d["nula"])
+            assert d["entrenada"] is not None and d["azar"] is not None, (tn, g)
+    for tn, d in res["rejilla"]["control_tau_registrada"].items():
+        assert d["dif"] == 0.0, (tn, d)
+    fila("vivo sesion P=7: " + "; ".join(
+        f"{tn} alfa 1 entrenada {gr['1']['entrenada']['dif']:+.4f}, nula "
+        f"{gr['1']['nula']['dif']:+.4f}" for tn, gr in res["tabla"].items()))
+
+
 def test_capa_referencia():
     """``cabeza.aplicar_capa`` contra la cuenta del servidor en torch: x =
     bf16(h A), d = bf16(x B) con productos en float32, h' = bf16(h + a d); con

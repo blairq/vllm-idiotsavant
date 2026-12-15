@@ -4,24 +4,31 @@ lee la corrida; escribe en ``CORRIDA/reproducciones/NOMBRE/``).
     fuera_de_linea.py rejilla CORRIDA [--taus 0.4,0.5,...] [--entrenar 0.7] [--nombre N]
     fuera_de_linea.py adaptador CORRIDA [--entrenar 0.7] [--pasos 2000] [--tandas 10]
         [--rangos 8,16,32] [--controles] [--descomponer] [--extra CORRIDA2]
+    fuera_de_linea.py sesion CORRIDA [--pasos 2000] [--rangos 8]  (adaptador con
+        controles + rejilla, mismo corte por tramo)
 
-``rejilla``: con las filas del primer ``--entrenar`` del tiempo, por tramo y
-posicion j, cada tau de la lista solo en j (el resto, la registrada) contra sin
-cambios, con importancia sobre el camino registrado y la variante como diferencia
-sobre la q registrada (``B.recorrer(delta=True)``): valor, IC95 agrupado por pedido
-y ESS; el optimo de la celda (y si cae en el borde de la rejilla). Se propone un
-cambio solo con la regla de ``tau_rejilla`` (``margen``, ``exigir_ic``) y ESS
-concluyente; la combinacion propuesta se mide en las filas de la eleccion
-(optimista) y en el resto del tiempo (no visto al elegir).
+``rejilla``: con las filas del primer ``--entrenar`` del tiempo de cada tramo, por
+tramo y posicion j, cada tau de la lista solo en j (el resto, la registrada) contra
+sin cambios con el juez del texto emitido (``texto``, apareado por fila; IC95
+agrupado por pedido; el ESS de importancia queda como dato): el optimo de la celda
+(y si cae en el borde). Se propone un cambio solo con la regla de ``tau_rejilla``
+(``margen``, ``exigir_ic``); la combinacion propuesta se mide en las filas de la
+eleccion (optimista) y en el resto de cada tramo (no visto al elegir).
 
-``adaptador``: ``adaptador_rapido`` entrenado con las filas del primer ``--entrenar``
-del tiempo (validacion interna, parada temprana, regla de no proponer sin mejorar)
-y juzgado en el resto: por tramo, la capa publicada contra sin capa en cada grada de
-alfa, con importancia (ESS), truncar y reusar; la curva de validacion; con
-``--descomponer``, la ganancia en filas con el mismo conjunto de candidatos contra
-las que cambia, solo reordenar (candidatos nuevos en -inf) y alfa 1e-6 (control);
-con ``--controles``, una capa al azar de la misma norma y una entrenada con las
-etiquetas barajadas (tienen que dar <= 0 o no concluyente).
+``adaptador``: ``adaptador_rapido`` entrenado con las filas del primer
+``--entrenar`` del tiempo de cada tramo (validacion interna, parada temprana, regla
+del juez para proponer) y juzgado en el resto con el juez del texto: por tramo, la
+capa (propuesta o no: la no propuesta se marca) contra sin capa en cada grada de
+alfa, mas truncar y reusar como dato; la curva de validacion; con ``--descomponer``,
+la ganancia en filas con el mismo conjunto de candidatos contra las que cambia,
+solo reordenar (candidatos nuevos en -inf) y alfa 1e-6 (control); con
+``--controles``, la capa nula (B = 0, tiene que dar 0), una al azar de la misma
+norma y una entrenada con las etiquetas barajadas (tienen que dar <= 0 o un IC que
+cruce 0). El juez usa el conjunto de candidatos registrado: solo ve reordenar, no
+los candidatos nuevos (se queda corto).
+
+``sesion``: ``adaptador`` con ``--controles`` y despues ``rejilla``, con el mismo
+corte; una fila por tramo y grada con nula, azar, barajada y entrenada.
 
 Filas ``fila fuera ...``; todo va tambien a ``resumen.json``.
 """
@@ -61,6 +68,18 @@ def _tau_registrada(m, P) -> tuple[np.ndarray, dict]:
     return out, aparte
 
 
+def _primero(m, frac: float) -> np.ndarray:
+    """[N] bool: el primer ``frac`` del tiempo DE CADA TRAMO (por ``t_ns``); el
+    resto es lo que se juzga. Partir por tramo deja la misma proporcion en cada uno
+    aunque los tramos no se repartan parejo en el tiempo."""
+    out = np.zeros(len(m), bool)
+    for t in np.unique(m["tramo"]):
+        idx = np.flatnonzero(m["tramo"] == t)
+        idx = idx[np.argsort(m["t_ns"][idx], kind="stable")]
+        out[idx[:int(len(idx) * frac)]] = True
+    return out
+
+
 def _dif(r1, r0, sel, ped, tn, k="texto") -> dict:
     d = Rp.dif_pareada(r1.cota(k)[sel], r0.cota(k)[sel], ped[sel])
     e = (r1.ess or {}).get(tn, {})
@@ -86,7 +105,7 @@ def _cuentas(info) -> dict:
 def rejilla(a) -> dict:
     from vivo.algoritmos import leer_config
 
-    cfg = leer_config()["tau_rejilla"]
+    cfg = leer_config(a.config)["tau_rejilla"]
     margen = float(cfg.get("margen", 0.01))
     exigir_ic = bool(cfg.get("exigir_ic", True))
     tau_min = float(cfg.get("tau_min", 0.5))
@@ -100,12 +119,11 @@ def rejilla(a) -> dict:
     r0, i0 = Rp.evaluar(ctx, None, 0, a.semilla, base=base)
     ped = m["pedido"].astype(np.int64)
     tau0, aparte = _tau_registrada(m, P)
-    # se elige en el primer ``entrenar`` del tiempo y se mide en el resto
-    orden = np.argsort(m["t_ns"], kind="stable")
-    elegir = np.zeros(len(m), bool)
-    elegir[orden[:int(len(orden) * a.entrenar)]] = True
+    # se elige en el primer ``entrenar`` del tiempo de cada tramo y se mide en el resto
+    elegir = _primero(m, a.entrenar)
     _fila(f"rejilla {c.ruta.name}: {len(lote)} filas, P = {P}; elige en el primer "
-          f"{a.entrenar:.0%} del tiempo ({int(elegir.sum())} filas), mide en el resto"
+          f"{a.entrenar:.0%} del tiempo de cada tramo ({int(elegir.sum())} filas), "
+          f"mide en el resto"
           f"; regla: concluyente, ganancia >= {margen}"
           + (" e IC95 > 0" if exigir_ic else "") + f"; tau registrada por tramo "
           f"{tau0.tolist()}; filas con otra tau {aparte}; sin cambios: posiciones "
@@ -175,7 +193,7 @@ def rejilla(a) -> dict:
                 r1p, _ = Rp.evaluar(ctx, e, 0, a.semilla, sel=sel, base=base)
                 res[f"combinada_{parte}"][tn] = _dif(r1p, r0, sel, ped, tn)
         _fila(f"rejilla propuesta {propuesta.tolist()}; combinada contra sin cambios "
-              f"(importancia) en {parte} "
+              f"en {parte} "
               + ("(los mismos datos con que se eligio: optimista)" if parte ==
                  "eleccion" else "(30 % final, no visto al elegir)") + ": "
               + "; ".join(f"{tn} {_fmt(d)}" for tn, d in
@@ -198,7 +216,7 @@ def _entrenar(a, v_ent, cab, salida, rango, P, nombre):
     ``a.tandas`` tandas) que publica una sola vez, al final."""
     from vivo.algoritmos import Entorno, crear, leer_config
 
-    cfg = leer_config()["adaptador_rapido"]
+    cfg = leer_config(a.config)["adaptador_rapido"]
     cfg.update({"publicar_s": 1e18, "historia_s": 1e18, "rango": rango,
                 "pasos_por_tanda": max(1, a.pasos // a.tandas),
                 "max_filas": len(v_ent.lote) + 1,
@@ -325,9 +343,8 @@ def adaptador(a) -> dict:
     m = lote.meta
     cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
     anc = C.anclas(m, lote["emit"])
-    orden = np.argsort(m["t_ns"], kind="stable")
-    corte = int(len(orden) * a.entrenar)
-    ent_i, pru_i = np.sort(orden[:corte]), np.sort(orden[corte:])
+    prim = _primero(m, a.entrenar)
+    ent_i, pru_i = np.flatnonzero(prim), np.flatnonzero(~prim)
     v_ent = _ventana(lote.tomar(ent_i), anc[ent_i])
     v_pru = _ventana(lote.tomar(pru_i), anc[pru_i])
     del lote  # quedan las dos partes (h5 bf16: ~29 KB por fila con P = 7)
@@ -347,7 +364,8 @@ def adaptador(a) -> dict:
         del l2
     me = v_ent.lote.meta
     _fila(f"adaptador {c.ruta.name}: entrena {len(ent_i)} filas (primer "
-          f"{a.entrenar:.0%} del tiempo){extra}, juzga {len(pru_i)}; pasos {a.pasos} "
+          f"{a.entrenar:.0%} del tiempo de cada tramo){extra}, juzga {len(pru_i)}; "
+          f"pasos {a.pasos} "
           f"en {a.tandas} tandas, rangos {a.rangos}; filas de entrenamiento por tramo "
           + ", ".join(f"{tn} {int(((me['tramo'] == t) & (me['grupo'] == 0)).sum())}"
                       for t, tn in enumerate(TRAMOS)))
@@ -378,8 +396,12 @@ def adaptador(a) -> dict:
                                f"filas de validacion {len(v_)} < "
                                f"{alg.min_validacion} (reparto por hash de pedido)"
                                if len(v_) < alg.min_validacion else "") if x))}
-            if out["publicada"]:
-                A, B_ = leer_capa(p["archivo"])
+            # se juzga tambien la que la regla no propuso (diagnostico: la misma
+            # capa que habria salido, ya acercada), marcada como no propuesta
+            cand = (leer_capa(p["archivo"]) if out["publicada"] else
+                    tr.candidata if tr is not None and p else None)
+            if cand is not None:
+                A, B_ = cand
                 out["juicio"] = _juzgar(alg, t, ctx, v_pru, A, B_, alg.gradas,
                                         a.descomponer)
                 vn = p["validacion"]["nueva"]
@@ -390,11 +412,20 @@ def adaptador(a) -> dict:
                 1, len(out["curva"]) // 8)])
             _fila(f"adaptador rango {r} {tn}: {out['pasos']} pasos en {seg:.0f} s, "
                   f"filas {out['filas']}, validacion {out['validacion']}, curva "
-                  f"[{curva}]; " + (_fmt_juicio(out["juicio"]) if out["publicada"]
-                                    else f"NO propuesta: {out['motivo']}"))
+                  f"[{curva}]; " + ("" if out["publicada"] else
+                                    f"NO propuesta: {out['motivo']}; ")
+                  + ((f"juicio en el {1 - a.entrenar:.0%} final"
+                      + ("" if out["publicada"] else " (de la no propuesta)")
+                      + ": " + _fmt_juicio(out["juicio"])) if "juicio" in out
+                     else ""))
+    barajadas: dict = {}
     if a.controles:
-        for tn, (vn, r, A, B_, alg) in mejor.items():
+        for tn, (_vn, r, A, B_, alg) in mejor.items():
             t = TRAMOS.index(tn)
+            j = _juzgar(alg, t, ctx, v_pru, A, np.zeros_like(B_), alg.gradas, False)
+            res["configuraciones"][f"nula/{tn}"] = j
+            _fila(f"adaptador control capa nula (B = 0, tiene que dar 0) {tn}: "
+                  + _fmt_juicio(j))
             fs = np.flatnonzero((v_pru.lote.meta["tramo"] == t)
                                 & (v_pru.lote.meta["grupo"] == 0))[:2000]
             A2, B2 = _capa_aleatoria(A, B_, v_pru.lote["h5"][fs], a.semilla)
@@ -402,24 +433,28 @@ def adaptador(a) -> dict:
             res["configuraciones"][f"aleatoria/{tn}"] = j
             _fila(f"adaptador control capa al azar (rango {r}, misma norma) {tn}: "
                   + _fmt_juicio(j))
-            mt = v_ent.lote.meta
-            grupos = [np.flatnonzero(mt["tramo"] == t_) for t_ in range(NT)]
-            vb = _ventana(_barajar(v_ent.lote, grupos, a.semilla), v_ent.anclas)
-            alb, seg = _entrenar(a, vb, cab, salida, r, P, f"barajada{r}")
-            del vb
+            if r not in barajadas:  # una por rango: entrena todos los tramos
+                mt = v_ent.lote.meta
+                grupos = [np.flatnonzero(mt["tramo"] == t_) for t_ in range(NT)]
+                vb = _ventana(_barajar(v_ent.lote, grupos, a.semilla), v_ent.anclas)
+                barajadas[r] = _entrenar(a, vb, cab, salida, r, P, f"barajada{r}")[0]
+                del vb
+            alb = barajadas[r]
             ev = [p for p in alb.publicadas if p["tramo"] == tn]
             p = ev[-1] if ev else None
             out = {"validacion": p.get("validacion") if p else None,
                    "publicada": bool(p and p.get("publicada")),
                    "motivo": (p or {}).get("motivo")}
-            if out["publicada"]:
-                Ab, Bb = leer_capa(p["archivo"])
-                out["juicio"] = _juzgar(alb, t, ctx, v_pru, Ab, Bb, alb.gradas, False)
+            trb = alb._t.get(t)
+            cb = (leer_capa(p["archivo"]) if out["publicada"] else
+                  trb.candidata if trb is not None and p else None)
+            if cb is not None:
+                out["juicio"] = _juzgar(alb, t, ctx, v_pru, *cb, alb.gradas, False)
             res["configuraciones"][f"barajada/{tn}"] = out
             _fila(f"adaptador control etiquetas barajadas (rango {r}) {tn}: "
                   f"validacion {out['validacion']}; "
-                  + (_fmt_juicio(out["juicio"]) if out["publicada"] else
-                     f"NO propuesta: {out['motivo']}"))
+                  + ("" if out["publicada"] else f"NO propuesta: {out['motivo']}; ")
+                  + (_fmt_juicio(out["juicio"]) if "juicio" in out else ""))
     res["mejor_por_validacion"] = {tn: {"rango": x[1], "validacion": x[0]}
                                    for tn, x in mejor.items()}
     _fila(f"adaptador mejor por validacion {res['mejor_por_validacion']}")
@@ -439,8 +474,7 @@ def juzgar(a) -> dict:
     m = lote.meta
     cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
     anc = C.anclas(m, lote["emit"])
-    orden = np.argsort(m["t_ns"], kind="stable")
-    pru_i = np.sort(orden[int(len(orden) * a.entrenar):])
+    pru_i = np.flatnonzero(~_primero(m, a.entrenar))
     v_pru = _ventana(lote.tomar(pru_i), anc[pru_i])
     del lote
     ctx = Rp.Contexto(v_pru.lote, a.tau_orden, cab, "reducido", anclas_=v_pru.anclas)
@@ -460,8 +494,8 @@ def juzgar(a) -> dict:
                    A0, B0, v_pru.lote["h5"][fs], a.semilla)}
     pruebas.update(capas)
     _fila(f"juzgar {c.ruta.name} {a.tramo}: {len(pru_i)} filas del ultimo "
-          f"{1 - a.entrenar:.0%} del tiempo; conjunto {a.conjunto}; capas "
-          f"{list(pruebas)}")
+          f"{1 - a.entrenar:.0%} del tiempo de cada tramo; conjunto {a.conjunto}; "
+          f"capas {list(pruebas)}")
     if a.fidelidad:
         fid = Rp.fidelidad(ctx, a.fidelidad, a.semilla)
         _fila(f"juzgar causa de candidatos distintos (h5 sin capa, vocabulario "
@@ -581,8 +615,8 @@ def posicion0(a) -> dict:
     """Diagnostico de la posicion 0 sin cambios (sin prefijo ni cadena: las dos
     reglas coinciden): con x* el emitido, a = min(1, q(x*) / p(x*)) contra la
     aceptacion real (``n_acept >= 1``). Calibracion por tramos de a y cortes por
-    tramo, grupo, emitido = propuesto, cola de p conocida, penalizacion activa,
-    greedy, ``n_prop`` y perfil de muestreo."""
+    tramo, grupo, cola de p conocida, penalizacion activa, greedy, ``n_prop`` y
+    perfil de muestreo (nada que dependa del resultado, como emitido = propuesto)."""
     from vivo import cabeza as C
     from vivo import texto as T
 
@@ -628,7 +662,6 @@ def posicion0(a) -> dict:
     res["calibracion"]["a=1"] = corte("calibracion a = 1", av >= 1.0 - 1e-9)
     cortes = {f"tramo {tn}": m["tramo"] == t for t, tn in enumerate(TRAMOS)}
     cortes.update({"grupo vivo": m["grupo"] == 0, "grupo control": m["grupo"] == 1,
-                   "emitido = propuesto": igual, "emitido != propuesto": ~igual,
                    "cola de p conocida": cola, "cola de p desconocida": ~cola,
                    "penalizacion activa": ctx.penal.activa,
                    "sin penalizacion": ~ctx.penal.activa,
@@ -842,10 +875,12 @@ def rechazo(a) -> dict:
     def comparar(nombre, ours, kern, msk, tol):
         both = msk & np.isfinite(ours) & np.isfinite(kern)
         solo = msk & (np.isfinite(ours) != np.isfinite(kern))
-        dif = np.abs(ours - kern)[both]
+        # solo donde las dos son finitas (fuera hay -inf o NaN: inf - inf avisa)
+        d_ = np.abs(np.where(both, ours, 0.0) - np.where(both, kern, 0.0))
+        dif = d_[both]
         out = {"comparadas": int(both.sum()),
                "max_dif": float(dif.max()) if dif.size else None,
-               "filas_con_dif": int(((np.abs(ours - kern) > tol) & both).any(1).sum()
+               "filas_con_dif": int(((d_ > tol) & both).any(1).sum()
                                     + solo.any(1).sum()),
                "finita_en_una_sola": int(solo.sum()), "tolerancia": tol}
         _fila(f"rechazo {nombre} nuestra contra kernel: {out}")
@@ -1160,11 +1195,42 @@ def real(a) -> dict:
             "texto": texto_modo(a)}
 
 
+def sesion(a) -> dict:
+    """Todo lo de una corrida real en una pasada: ``adaptador`` con controles
+    (entrena en el primer ``--entrenar`` de cada tramo; juzga en el resto nula, azar,
+    etiquetas barajadas y la entrenada, por grada, con el juez del texto apareado) y
+    la ``rejilla`` de tau con el mismo juez y el mismo corte. Al final, una fila por
+    tramo y grada con las cuatro."""
+    a.controles = True
+    ad = adaptador(a)
+    rj = rejilla(a)
+    cf = ad["configuraciones"]
+    tabla: dict = {}
+    for tn, mj in ad["mejor_por_validacion"].items():
+        ent = cf.get(f"rango{mj['rango']}/{tn}", {})
+        fuentes_ = {"nula": cf.get(f"nula/{tn}"), "azar": cf.get(f"aleatoria/{tn}"),
+                    "barajada": cf.get(f"barajada/{tn}", {}).get("juicio"),
+                    "entrenada": ent.get("juicio")}
+        gradas = next((list(j["gradas"]) for j in fuentes_.values() if j), [])
+        tabla[tn] = {}
+        for g in gradas:
+            tabla[tn][g] = {k: (j["gradas"][g] if j else None)
+                            for k, j in fuentes_.items()}
+            _fila(f"sesion {tn} alfa {g}: " + "; ".join(
+                f"{k} " + (_fmt(d) if d else "sin capa") for k, d in
+                tabla[tn][g].items()) + ("" if ent.get("publicada") else
+                                         " (la entrenada NO se propuso)"))
+    for tn in TRAMOS:
+        if tn not in tabla:
+            _fila(f"sesion {tn}: sin capa entrenada (ver la fila del adaptador)")
+    return {"adaptador": ad, "rejilla": rj, "tabla": tabla}
+
+
 def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
                                      "posicion0", "rechazo", "aproximaciones",
-                                     "validar", "calibrar", "real"))
+                                     "validar", "calibrar", "real", "sesion"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
@@ -1190,6 +1256,8 @@ def argumentos(argv=None):
     ap.add_argument("--extra", default=None,
                     help="otra corrida entera para entrenar (se juzga igual)")
     ap.add_argument("--semilla", type=int, default=0)
+    ap.add_argument("--config", default=None,
+                    help="TOML que pisa algoritmos.toml (rejilla y adaptador)")
     ap.add_argument("--generar", type=int, default=0,
                     help="aproximaciones: crea una sintetica de N filas en CORRIDA")
     ap.add_argument("--alfas", default="0.02,0.05,0.1,0.25,0.5,1")
@@ -1211,7 +1279,7 @@ def main(argv=None) -> None:
            "texto": texto_modo, "posicion0": posicion0,
            "rechazo": rechazo, "aproximaciones": aproximaciones,
            "validar": validar, "calibrar": calibrar,
-           "real": real}[a.modo](a)
+           "real": real, "sesion": sesion}[a.modo](a)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)

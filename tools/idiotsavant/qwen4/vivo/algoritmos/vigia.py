@@ -15,10 +15,12 @@ Reglas (todos los numeros en ``algoritmos.toml``):
   mas de las sub-ventanas ganen, ``confirmar`` veces seguidas; para bajar,
   ``ganancia <= -umbral_bajar`` una sola vez (bajada inmediata);
 * escalera ``escalera`` (0,1 -> 0,25 -> 0,5 -> 1): un escalon por confirmacion, y
-  solo si la sombra del entrenador medida A ESE alfa es concluyente (ESS) y su limite
-  inferior del 95 % supera ``umbral_sombra``; si no, se queda en la grada (decision
-  ``quedarse``, una vez por grada); arriba del todo queda ``estable`` y la version se
-  marca ``promovida`` (el controlador la copia a la carpeta estable);
+  solo si la sombra del entrenador medida A ESE alfa (con la cota del entorno: el
+  juez del texto por defecto, que siempre concluye; con importancia hace falta ESS)
+  tiene el limite inferior del 95 % por encima de ``umbral_sombra``; si no, se
+  queda en la grada (decision ``quedarse``, una vez por grada); arriba del todo
+  queda ``estable`` y la version se marca ``promovida`` (el controlador la copia
+  a la carpeta estable);
 * desde el ancla se carga una version publicada (``/vivo/externo``) en la grada mas
   chica cuya sombra es concluyente y positiva (ninguna: no se carga); una version
   nueva sobre una capa ya arriba se carga solo si en esa grada supera a la cargada

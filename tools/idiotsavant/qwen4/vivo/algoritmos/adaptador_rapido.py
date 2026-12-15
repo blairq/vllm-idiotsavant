@@ -35,7 +35,11 @@ medio de ``h'`` sobre filas de prueba) pasa ``tope_distancia`` se acerca a la vi
 hasta el tope. Regla: se propone solo si el juez del texto emitido (``texto``) en
 las filas de validacion, apareado contra la vigente (sin capa si no hay), da el
 limite inferior del IC por encima de ``margen_juez``; si no, se avisa con el motivo
-y nada mas. La perdida sustituta sigue para entrenar y para la parada temprana. La propuesta se escribe en
+y nada mas. La perdida sustituta sigue para entrenar y para la parada temprana.
+Con el conjunto de candidatos fijo (el registrado) la capa solo puede reordenar
+esos 16; la ganancia real incluye ademas los candidatos nuevos que trae la capa (en
+la sintetica, a alfa 1, +0,49 de los +2,45 del oraculo vienen del conjunto), asi que
+el juez con el conjunto fijo se queda corto. La propuesta se escribe en
 ``<salida>/capas/<tramo>/vNNNNNN.safetensors`` (claves ``A``, ``B``) y se mide en
 sombra con el reproductor sobre los apartados, apareada contra sin capa, en cada
 alfa de ``gradas`` (los de la escalera del vigia): valor, intervalo y ESS por grada.
@@ -95,6 +99,8 @@ class _Tramo:
         self.curva: list[tuple[int, float]] = []   # (pasos, validacion)
         self.mejor_A = self.A_ema.numpy().copy()
         self.mejor_B = self.B_ema.numpy().copy()
+        # la ultima llevada a la regla de publicar (ya acercada), se publique o no
+        self.candidata: tuple[np.ndarray, np.ndarray] | None = None
 
 
 class AdaptadorRapido(Algoritmo):
@@ -355,6 +361,7 @@ class AdaptadorRapido(Algoritmo):
             info["acercada"] = lam
             dist = self._distancia(v.lote, prueba, A, B_, tr)
         info["distancia"] = dist
+        tr.candidata = (A, B_)
         # regla: se propone solo si el juez del texto emitido, en las filas de
         # validacion (apareado contra la vigente, o sin capa si no hay), da el
         # limite inferior del IC por encima de ``margen_juez``. La perdida queda

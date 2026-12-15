@@ -13,12 +13,15 @@ n = ((1,96 + 0,84) 0,96 / 0,02)^2 ~ 18 000 filas; con 12 000 el efecto de 0,024
 medido antes tiene ~80 %. Pedidos cortos (``largo_medio`` 50): ~240 pedidos, para
 que el error agrupado tenga grados de libertad. Lo que se afirma:
 
-* autocontrol, sin cambios (reusar e importancia) y el evaluador del texto emitido
-  (``block``) contienen lo real;
-* tau sube donde el modelo es mas agudo y baja donde es mas plano (reusar e
-  importancia coinciden y concluyen);
-* ``tau_rejilla`` (escala + pendiente, validacion diferida) mueve hacia ahi;
-* ``adaptador_rapido`` gana con h en un subespacio y se abstiene con h isotropo.
+* autocontrol, sin cambios (reusar, el juez del texto emitido y la importancia)
+  y el evaluador del texto (``block``) contienen lo real;
+* tau sube donde el modelo es mas agudo y baja donde es mas plano: el juez del
+  texto (principal) lo ve con IC > 0; la importancia (secundaria) coincide con
+  reusar;
+* ``tau_rejilla`` (escala + pendiente, validacion diferida) con el juez mueve hacia
+  ahi;
+* ``adaptador_rapido`` (publica por el juez) gana con h en un subespacio y se
+  abstiene con h isotropo.
 """
 
 import pathlib
@@ -78,13 +81,15 @@ def test_reproducir(corrida):
          f"{s1['media_b']:.3f}")
     assert (s1["ic95"][0] <= 0 <= s1["ic95"][1]
             or abs(s1["dif"]) < 0.02 * s1["media_b"]), s1
-    # importancia sobre el camino registrado, sin cambios: tiene que dar lo real
-    for k in ("importancia",):
+    # el juez del texto (principal) y la importancia sobre el camino registrado
+    # (secundaria), sin cambios: los dos tienen que dar lo real
+    for k in ("texto", "importancia"):
         si = r[f"sin_cambios_{k}"]
         fila(f"vivo reproducir sin cambios ({k}) dif {si['dif']:+.4f} IC95 "
-             f"{si['ic95']}; ESS {si['ess']}")
+             f"{si['ic95']}; n {si['n']}; ESS {si['ess'] or '(juez sin pesos)'}")
+        # el juez sin cambios es exacto en esperanza: el IC tiene que contener 0
         assert (si["ic95"][0] <= 0 <= si["ic95"][1]
-                or abs(si["dif"]) < 0.02 * si["media_b"]), si
+                or (k != "texto" and abs(si["dif"]) < 0.02 * si["media_b"])), si
     fid = r["fidelidad"]
     fila(f"vivo reproducir fidelidad tv {fid['q_recorrido_vs_punt_tv_media']:.2e} "
          f"cand {fid['cand_desde_h5']} pares {fid['pares_desde_h5']}")
@@ -111,13 +116,19 @@ def test_tau(corrida):
     fila(f"vivo tau P={P} variante contra sin cambios (reusar) {d['dif']:+.4f} "
          f"IC95 {d['ic95']}; truncar {dt['dif']:+.4f} IC95 {dt['ic95']}")
     assert d["ic95"][0] > 0, d
-    for k in ("importancia",):
-        di = r[f"variante_vs_sin_cambios_{k}"]
-        ok = _coinciden(di, d)
-        fila(f"vivo tau P={P} {k} {di['dif']:+.4f} IC95 {di['ic95']} contra reusar "
-             f"{d['dif']:+.4f}: {'coinciden' if ok else 'NO coinciden'}; ESS "
-             f"{di['ess']}{'' if di['concluyente'] else ' NO CONCLUYENTE'}")
-        assert ok and di["concluyente"], (di, d)
+    # principal: el juez del texto ve la ganancia (es conservador: no se le pide
+    # coincidir con reusar, solo el signo y concluir)
+    dj = r["variante_vs_sin_cambios_texto"]
+    fila(f"vivo tau P={P} juez del texto {dj['dif']:+.4f} IC95 {dj['ic95']} contra "
+         f"reusar {d['dif']:+.4f} (razon {dj['dif'] / d['dif']:.2f})")
+    assert dj["ic95"][0] > 0, (dj, d)
+    # secundaria: importancia sobre el camino registrado coincide con reusar
+    di = r["variante_vs_sin_cambios_importancia"]
+    ok = _coinciden(di, d)
+    fila(f"vivo tau P={P} importancia {di['dif']:+.4f} IC95 {di['ic95']} contra "
+         f"reusar {d['dif']:+.4f}: {'coinciden' if ok else 'NO coinciden'}; ESS "
+         f"{di['ess']}{'' if di['concluyente'] else ' NO CONCLUYENTE'}")
+    assert ok and di["concluyente"], (di, d)
 
 
 def _coinciden(a: dict, b: dict) -> bool:
@@ -131,8 +142,8 @@ def test_tau_rejilla(corrida):
     """Forma escala + pendiente con validacion diferida (los valores del TOML): la
     rejilla propone, la propuesta queda pendiente y se aplica solo si se sostiene
     en filas posteriores. La corrida dura ~3000 s: decisiones cada 30 s sobre los
-    ultimos 300 s. Con "importancia" (camino registrado, mc 0) cada comparacion es
-    apareada fila a fila y sin ruido de Monte Carlo."""
+    ultimos 300 s. Con el juez del texto (principal) cada comparacion es apareada
+    fila a fila, sobre el texto emitido, sin pesos ni Monte Carlo."""
     cfg = leer_config()
     t = cfg["tau_rejilla"]
     assert t["forma"] == "escala_pendiente" and t["validar_despues"] is True, t
@@ -144,7 +155,7 @@ def test_tau_rejilla(corrida):
         for k, v in t.items()) + "\n")
     a = Ct.argumentos(["--simular", str(corrida), "--nombre", "rejilla",
                        "--algoritmos", "tau_rejilla", "--config", str(p),
-                       "--cada", "30", "--mc", "0", "--cota", "importancia"])
+                       "--cada", "30", "--mc", "0", "--cota", "texto"])
     res = Ct.simular(a)
     tau = np.array(res["estado_final"]["tau_tramo"])
     d = res["politica_vs_sin_cambios"]
@@ -157,7 +168,7 @@ def test_tau_rejilla(corrida):
     assert d["dif"] > 0, d
 
 
-def _adaptador(ruta, cota="reusar", **cambios):
+def _adaptador(ruta, cota="texto", **cambios):
     c = leer.Corrida(ruta)
     lote = c.lote()
     m = lote.meta
@@ -187,7 +198,8 @@ def test_adaptador(corrida):
     P = c.posiciones
     # la capa "oraculo" de la sintetica (h_obj = h + (hU)W, sin la beta): el camino
     # de evaluacion con capa tiene que verla ganar; si no, el defecto es de la
-    # evaluacion y no del entrenamiento. Con importancia, en cada alfa de la escalera
+    # evaluacion y no del entrenamiento. Con el juez del texto (principal) y las
+    # otras cotas como dato, en cada alfa de la escalera
     U, W = leer_capa(corrida / c.ficha["sintetica"]["oraculo"]["pensamiento"])
     ctx = Rp.Contexto(lote, "despues", cab, "reducido", anclas_=anc)
     sel = (m["tramo"] == 0) & (m["grupo"] == 0)
@@ -230,7 +242,10 @@ def test_adaptador(corrida):
          + f"; sombra (apartados, {sm['cota']}) por grada: {_fmt_gradas(sm)}; "
          f"a alfa 1 por cota {ult['sombra_cotas']}")
     assert orac[1.0]["reusar"]["dif"] > 0, orac
-    assert _coinciden(orac[1.0]["importancia"], orac[1.0]["reusar"]), orac
+    assert all(orac[a]["texto"]["ic95"][0] > 0 for a in orac), orac
+    # importancia (secundaria) solo donde la capa mueve poco a q: a alfa 1 el ESS
+    # se derrumba y la importancia deja de ser fiable (queda en la fila)
+    assert _coinciden(orac[0.1]["importancia"], orac[0.1]["reusar"]), orac
     assert ess[0.1]["ess"] >= ess[1.0]["ess"], ess
     assert ult["validacion"]["nueva"] < ult["validacion"]["vigente"], ult
     assert perd["entrenada"] < perd["sin_capa"], perd
@@ -261,8 +276,6 @@ def test_adaptador_dificil(tmp_path):
     assert tr is not None and tr.pasos > 0 and ev, alg.publicadas
     assert all("validacion" in p for p in ev), ev
     assert not pub, pub
-
-
 
 
 def test_texto_sin_cambios(corrida):
