@@ -515,7 +515,10 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
     # el revisor acepta las formas nuevas (opcionales)
     import vivo_revisar_corrida as vr
 
+    # H del borrador falso (8); FC se arma con H al importar
     monkeypatch.setattr(vr, "H", spec.hidden_size)
+    monkeypatch.setattr(vr, "FC", {"fc": ((spec.hidden_size,), "<i2"),
+                                   "fc_idx": ((2,), "<i8")})
     assert vr.leer_fragmento(pasos[0], P)[1] == []
     # nivel 2: paso 1 todas las filas (sin borradores: 3 + 3); paso 2 las que
     # quedaron (3 de A, V de B); paso 3 una de A
