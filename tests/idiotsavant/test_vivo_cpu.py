@@ -1921,7 +1921,7 @@ def test_minp_en_el_recorrido(_log1p_en_el_interprete, P):
     assert filtrados(r2[~sin]) > filtrados(r0[~sin])
     tope = (base * m >= 1.0)
     assert tope.any()
-    for x in r2[tope]:
+    for x in r2[tope].reshape(-1, b.K):  # una fila por pedido y posicion
         vivos = x[x > float("-inf")]
         assert len(vivos) >= 1 and (vivos == vivos.max()).all()
     fila(f"vivo minp ok  P={P}: multiplicador 1 da los bits del kernel sin vivo; m da "
