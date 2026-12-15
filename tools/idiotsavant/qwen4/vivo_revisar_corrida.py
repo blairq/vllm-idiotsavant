@@ -265,10 +265,10 @@ def main() -> None:
         total["fc"] += arr["fc"].shape[0] if "fc" in arr else 0
         ped = np.asarray(arr["meta"]["pedido"])
         acp = np.asarray(arr["meta"]["n_acept"]).astype(np.int64)
-        for i, c, s in zip(*np.unique(ped, return_counts=True),
-                           [int(acp[ped == x].sum()) for x in np.unique(ped)]):
-            f, s0 = filas_por_pedido.get(int(i), (0, 0))
-            filas_por_pedido[int(i)] = (f + int(c), s0 + s)
+        for idx in np.unique(ped):
+            sel = ped == idx
+            f0, a0 = filas_por_pedido.get(int(idx), (0, 0))
+            filas_por_pedido[int(idx)] = (f0 + int(sel.sum()), a0 + int(acp[sel].sum()))
         k = min(n, a.max_filas)
         m = np.asarray(arr["meta"][:k])
         borr = np.asarray(arr["borr"][:k])
@@ -374,5 +374,20 @@ def main() -> None:
         raise SystemExit("revision MAL")
 
 
+def principal() -> None:
+    """``main`` con una fila MAL y el motivo si algo revienta (no una salida muda)."""
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001 - la fila lo dice
+        import traceback
+
+        donde = traceback.extract_tb(e.__traceback__)[-1]
+        fila(f"revision MAL excepcion {type(e).__name__}: {e} (linea {donde.lineno}, "
+             f"{donde.name})")
+        raise SystemExit("revision MAL") from e
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(principal())
