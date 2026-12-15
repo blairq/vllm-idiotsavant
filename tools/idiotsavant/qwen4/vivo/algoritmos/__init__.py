@@ -139,14 +139,16 @@ def apartado(pedidos: np.ndarray, por_ciento: float, sal: str = "") -> np.ndarra
 
 
 def crear(nombre: str, cfg: dict, entorno: Entorno) -> Algoritmo:
-    from vivo.algoritmos import adaptador_rapido, tau_rejilla, vigia
+    from vivo.algoritmos import adaptador_rapido, freno, tau_rejilla, vigia
 
     clases = {"tau_rejilla": tau_rejilla.TauRejilla,
               "adaptador_rapido": adaptador_rapido.AdaptadorRapido,
-              "vigia": vigia.Vigia}
+              "vigia": vigia.Vigia, "freno": freno.Freno}
     if nombre not in clases:
         raise SystemExit(f"algoritmo {nombre}: hay {', '.join(clases)}")
     return clases[nombre](cfg.get(nombre, {}), entorno)
 
 
 NOMBRES = ("tau_rejilla", "adaptador_rapido", "vigia")
+# freno: alfa 1 desde la identidad sin escalera (en lugar del vigia)
+TODOS = (*NOMBRES, "freno")

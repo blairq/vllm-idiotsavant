@@ -40,6 +40,7 @@ decaimiento = 0.01     # decaimiento de pesos de AdamW
 gradas = [0.1, 0.25, 0.5, 1.0]  # alfas donde se mide la sombra (los de la escalera del vigia)
 publicar_s = 60.0
 tope_distancia = 0.05  # cambio relativo medio de h' contra la vigente
+tope_norma = 0.95      # ||A B||_2 de la capa guardada (bf16); el servidor rechaza > 1
 min_filas = 200
 min_sombra = 50
 mc = 4

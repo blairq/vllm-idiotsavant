@@ -3,6 +3,7 @@ ordenes al servidor (seccion 5 de BORRADOR_VIVO.md).
 
     controlador.py [--corrida DIR] --servidor URL [--algoritmos tau_rejilla,vigia]
                    [--config X.toml] [--solo-mirar] [--clave-env VLLM_API_KEY]
+                   [--clave-archivo ENGINE/.env]
                    [--ruta-servidor HOST=CONTENEDOR] [--horas 12]
     controlador.py --simular CORRIDA [--nombre N] [--algoritmos ...] [--cada 30]
 
@@ -38,6 +39,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import sys
 import time
 import urllib.error
@@ -49,9 +51,25 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from vivo import leer  # noqa: E402
 from vivo import reproducir as Rp  # noqa: E402
-from vivo.algoritmos import NOMBRES, Entorno, Ventana, crear, leer_config  # noqa: E402
-from vivo.estado import NT, TRAMOS, Estado, Orden, Registro, escribir_json, \
-    fila_evento, leer_capa  # noqa: E402
+from vivo.algoritmos import (  # noqa: E402
+    NOMBRES,
+    TODOS,
+    Entorno,
+    Ventana,
+    crear,
+    leer_config,
+)
+from vivo.estado import (  # noqa: E402
+    NT,
+    TRAMOS,
+    Estado,
+    Orden,
+    Registro,
+    escribir_json,
+    fila_evento,
+    guardar_capa,
+    leer_capa,
+)
 
 RAIZ = pathlib.Path(__file__).resolve().parents[4]
 
@@ -118,17 +136,24 @@ class Seguidor:
 
 class Cliente:
     def __init__(self, url: str, clave_env: str, mapa: list[tuple[str, str]],
-                 tope: float = 30.0) -> None:
+                 tope: float = 30.0, clave_archivo: str | None = None) -> None:
         self.url = url.rstrip("/")
         self.clave_env = clave_env
         self.mapa = mapa
         self.tope = tope
+        # la clave del .env del engine (como vivo_carga.leer_clave); nunca se
+        # escribe ni se imprime
+        self._clave = None
+        if clave_archivo:
+            from vivo_carga import leer_clave
+
+            self._clave = leer_clave(pathlib.Path(clave_archivo))
 
     def _pedido(self, metodo: str, ruta: str, cuerpo: dict | None = None) -> dict:
         datos_ = None if cuerpo is None else json.dumps(cuerpo).encode()
         req = urllib.request.Request(self.url + ruta, data=datos_, method=metodo)
         req.add_header("Content-Type", "application/json")
-        clave = os.environ.get(self.clave_env)
+        clave = self._clave or os.environ.get(self.clave_env)
         if clave:
             req.add_header("Authorization", f"Bearer {clave}")
         try:
@@ -210,12 +235,18 @@ class Nucleo:
 
     def despues(self, o: Orden, estado: Estado) -> None:
         """Lo que el controlador hace con una orden ya aplicada."""
-        if o.tipo == "ranura":
-            t = int(o.cuerpo["ranura"]) - 1
+        if o.tipo == "alfa" and float(o.cuerpo.get("alfa", 0)) > 0:
+            # la capa que queda corriendo en el tramo: contra ella se mide la
+            # distancia de la version siguiente
+            t = TRAMOS.index(o.cuerpo["tramo"]) if isinstance(
+                o.cuerpo["tramo"], str) else int(o.cuerpo["tramo"])
+            s = int(o.cuerpo.get("ranura") or estado.ranura_tramo[t])
+            pesos = estado.pesos.get(s)
+            if pesos is None and estado.archivo_ranura[s]:
+                pesos = leer_capa(estado.archivo_ranura[s])
             for a in self.algs:
-                if a.nombre == "adaptador_rapido" and 0 <= t < NT:
-                    A, B_ = estado.pesos.get(t + 1) or leer_capa(o.cuerpo["archivo"])
-                    a.vigente(t, A, B_)
+                if a.nombre == "adaptador_rapido" and pesos is not None:
+                    a.vigente(t, *pesos)
         if o.tipo == "externo" and o.cuerpo.get("origen") == "vigia":
             ev = o.cuerpo.get("evento") or {}
             nums = ev.get("numeros") or {}
@@ -255,7 +286,7 @@ def _imprimir(texto: str) -> None:
 
 def en_vivo(a) -> None:
     mapa = [tuple(x.split("=", 1)) for x in (a.ruta_servidor or [])]
-    cli = Cliente(a.servidor, a.clave_env, mapa)
+    cli = Cliente(a.servidor, a.clave_env, mapa, clave_archivo=a.clave_archivo)
     est_srv = cli.estado()
     carpeta = a.corrida or cli.al_host(est_srv.get("carpeta", ""))
     if not carpeta:
@@ -275,7 +306,10 @@ def en_vivo(a) -> None:
               f"{est_srv.get('commit')} rama {est_srv.get('rama')}; algoritmos "
               f"{a.algoritmos}; {'solo mirar' if a.solo_mirar else 'manda ordenes'}")
 
-    def mandar(origen: str, o: Orden, t: float) -> None:
+    algs = {x.nombre: x for x in nucleo.algs}
+    fr = algs.get("freno")
+
+    def mandar(origen: str, o: Orden, t: float) -> dict:
         if a.solo_mirar:
             res = {"no_enviada": "solo mirar"}
         else:
@@ -283,41 +317,148 @@ def en_vivo(a) -> None:
                 res = cli.mandar(o)
             except Exception as e:  # noqa: BLE001 - se anota y se sigue
                 res = {"error": f"{type(e).__name__}: {e}"}
-        antes, despues = estado.aplicar(o, cargar_pesos=o.tipo == "ranura")
-        nucleo.despues(o, estado)
+        if "error" not in res:
+            antes, despues = estado.aplicar(o, cargar_pesos=o.tipo == "ranura")
+            nucleo.despues(o, estado)
+        else:
+            antes = despues = None
         reg._agregar("controlador.jsonl", {**fila_evento(t, origen, o, antes, despues,
                                                           res), "cuerpo": o.cuerpo})
         _imprimir(f"{origen} {o.ruta} {o.cuerpo.get('motivo', '')} -> "
-                  f"{'error' if 'error' in res else 'ok'}")
+                  + (f"ERROR {res['error']}" if "error" in res else "ok"))
+        if origen == "adaptador_rapido" and o.tipo == "externo":
+            _version(o, t)
+        return res
 
-    for o in nucleo.recargar(estado):
-        mandar("controlador", o, time.time())
-    seg = Seguidor(c, desde_el_final=not a.desde_el_principio)
-    anc = Anclas()
-    fin = time.time() + a.horas * 3600
-    t_ant = None
-    while time.time() < fin:
-        lote = seg.nuevos(nucleo.nombres())
-        if len(lote):
-            m = lote.meta
-            t1 = float(m["t_ns"].max()) / 1e9
-            t0 = t_ant if t_ant is not None else float(m["t_ns"].min()) / 1e9
-            t_ant = t1
-            v = Ventana(t0, t1, lote, m["n_acept"].astype(np.float64),
-                        m["alfa"].astype(np.float64), anc.de(m, lote["emit"]))
+    def _version(o: Orden, t: float) -> None:
+        """Una fila y una linea de versiones.jsonl por version publicada."""
+        ev = o.cuerpo.get("evento") or {}
+        if not ev.get("publicada"):
+            return
+        tr = int(o.cuerpo["tramo"])
+        j = (ev.get("validacion") or {}).get("juez") or {}
+        u = fr.t[tr].ultima if fr is not None else None
+        n = ev.get("norma") or {}
+        fila = {"t": t, "tramo": TRAMOS[tr], "version": ev.get("version"),
+                "archivo": ev.get("archivo"), "norma": n,
+                "distancia_anterior": ev.get("distancia"),
+                "distancia_identidad": ev.get("distancia_identidad"),
+                "acercada": ev.get("acercada"), "juez": j, "ultima_ventana": u,
+                "entra_sale": ev.get("entra_sale")}
+        es = ev.get("entra_sale") or {}
+        reg._agregar("versiones.jsonl", fila)
+        _imprimir(
+            f"version {TRAMOS[tr]} v{ev.get('version')}: norma "
+            f"{n.get('entrenada', float('nan')):.4f} -> "
+            f"{n.get('publicada', float('nan')):.4f}; distancia a la anterior "
+            f"{ev.get('distancia', float('nan')):.4f}, a la identidad "
+            f"{ev.get('distancia_identidad', float('nan')):.4f}; juez "
+            + (f"{j['dif']:+.4f} [{j['ic95'][0]:+.4f}, {j['ic95'][1]:+.4f}]"
+               if j.get("n") else "sin filas")
+            + f" ({j.get('vocab')})"
+            + ("; x* en los 16: entra {:.4f}, sale {:.4f} ({} posiciones)".format(
+                es["entra"], es["sale"], es["posiciones"]) if es else "")
+            + "; ultima ventana " + (
+                f"vivo {u['vivo']:.3f} control {u['control']:.3f} "
+                f"({u['dif']:+.3f})" if u else "sin cerrar"))
+
+    def a_cero(motivo: str) -> None:
+        """Alfa 0 en los tres tramos (al salir o ante un error del servidor)."""
+        if a.solo_mirar:
+            return
+        for t in range(NT):
             try:
-                est_srv = cli.estado()
-                externo = estado.externo
-                pesos = estado.pesos
-                estado = Estado.de_json(est_srv, P)
-                estado.externo, estado.pesos = externo, pesos
+                cli.mandar(Orden("/vivo/alfa", {"tramo": t, "alfa": 0.0,
+                                                "ranura": 0, "motivo": motivo}))
+                r = "ok"
             except Exception as e:  # noqa: BLE001
-                _imprimir(f"GET /vivo/estado fallo: {type(e).__name__}: {e}")
-            for origen, o in nucleo.correr(v, estado):
-                mandar(origen, o, t1)
-            _imprimir(f"ventana {len(lote)} filas, aceptados/paso registrados "
-                      f"{m['n_acept'][m['n_prop'] > 0].mean():.3f}")
-        time.sleep(cada)
+                r = f"ERROR {type(e).__name__}: {e}"
+            _imprimir(f"salida {TRAMOS[t]} alfa 0 ({motivo}) -> {r}")
+
+    def _sigterm(*_):
+        raise SystemExit("SIGTERM")
+
+    def falla(res: dict) -> bool:
+        return "error" in res
+
+    signal.signal(signal.SIGTERM, _sigterm)
+    motivo_fin = "fin del tiempo (--horas)"
+    try:
+        for o in nucleo.recargar(estado):
+            mandar("controlador", o, time.time())
+        if fr is not None:
+            ad = algs.get("adaptador_rapido")
+            if ad is None:
+                raise SystemExit("freno pide adaptador_rapido")
+            archivos = {}
+            for t, tn in enumerate(TRAMOS):
+                tr = ad._tramo(t)
+                A = tr.A.detach().numpy()
+                ruta = c.ruta / "capas" / tn / "v000001.safetensors"
+                guardar_capa(ruta, A, np.zeros((A.shape[1], A.shape[0]), np.float32))
+                tr.version = 1
+                archivos[t] = str(ruta)
+            for o in fr.arranque(archivos):
+                if falla(mandar("freno", o, time.time())):
+                    motivo_fin = f"el servidor rechazo el arranque ({o.ruta})"
+                    return
+        seg = Seguidor(c, desde_el_final=not a.desde_el_principio)
+        anc = Anclas()
+        fin = time.time() + a.horas * 3600
+        t_ant = None
+        n_dec = 0
+        while time.time() < fin:
+            lote = seg.nuevos(nucleo.nombres())
+            if len(lote):
+                m = lote.meta
+                t1 = float(m["t_ns"].max()) / 1e9
+                t0 = t_ant if t_ant is not None else float(m["t_ns"].min()) / 1e9
+                t_ant = t1
+                v = Ventana(t0, t1, lote, m["n_acept"].astype(np.float64),
+                            m["alfa"].astype(np.float64), anc.de(m, lote["emit"]))
+                try:
+                    est_srv = cli.estado()
+                    externo = estado.externo
+                    pesos = estado.pesos
+                    estado = Estado.de_json(est_srv, P)
+                    estado.externo, estado.pesos = externo, pesos
+                except Exception as e:  # noqa: BLE001
+                    _imprimir(f"GET /vivo/estado fallo: {type(e).__name__}: {e}")
+                _imprimir(_fila_ventana(lote, estado))
+                for origen, o in nucleo.correr(v, estado):
+                    res = mandar(origen, o, t1)
+                    if falla(res) and o.tipo in ("ranura", "alfa", "temperatura",
+                                                 "minp"):
+                        motivo_fin = (f"el servidor rechazo {o.ruta} de {origen}: "
+                                      f"{res['error']}")
+                        return
+                if fr is not None:
+                    for d in fr.decisiones[n_dec:]:
+                        _imprimir(f"freno {d['tramo']} {d['decision']}: {d['motivo']}")
+                    n_dec = len(fr.decisiones)
+            time.sleep(cada)
+    except BaseException as e:
+        motivo_fin = f"el controlador termina: {type(e).__name__}: {e}"
+        raise
+    finally:
+        a_cero(motivo_fin)
+
+
+def _fila_ventana(lote, estado: Estado) -> str:
+    """Filas nuevas y, por tramo, alfa y ranura vigentes (con su version) y
+    aceptados por paso del grupo vivo y del de control en la ventana."""
+    m = lote.meta
+    partes = []
+    for t, tn in enumerate(TRAMOS):
+        sel = (m["tramo"] == t) & (m["n_prop"] > 0)
+        g = [m["n_acept"][sel & (m["grupo"] == k)] for k in (0, 1)]
+        s = int(estado.ranura_tramo[t])
+        partes.append(
+            f"{tn} alfa {float(estado.alfa_tramo[t]):g} ranura {s} "
+            f"v{int(estado.version_ranura[s])} vivo "
+            + (f"{g[0].mean():.3f} ({len(g[0])})" if len(g[0]) else "-")
+            + " control " + (f"{g[1].mean():.3f} ({len(g[1])})" if len(g[1]) else "-"))
+    return f"ventana {len(lote)} filas; " + "; ".join(partes)
 
 
 # --- simulado -------------------------------------------------------------------------
@@ -441,6 +582,10 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--clave-env", default="VLLM_API_KEY",
                     help="variable de entorno con la clave (no se escribe)")
+    ap.add_argument("--clave-archivo", default=None,
+                    help=".env del engine con VLLM_API_KEY=... (se lee como "
+                    "vivo_carga.leer_clave; no se escribe ni se imprime; pisa "
+                    "--clave-env)")
     ap.add_argument("--ruta-servidor", action="append",
                     help="HOST=CONTENEDOR: prefijo de rutas del host y del servidor")
     ap.add_argument("--algoritmos", default=",".join(NOMBRES))
@@ -463,15 +608,22 @@ def argumentos(argv=None):
     ap.add_argument("--borrador", default=None)
     ap.add_argument("--lm-head", default=None)
     ap.add_argument("--selector", default=None)
+    ap.add_argument("--hilos", type=int, default=None,
+                    help="torch.set_num_threads (sin esto: los de la biblioteca)")
     a = ap.parse_args(argv)
     for n in a.algoritmos.split(","):
-        if n not in NOMBRES:
-            ap.error(f"algoritmo {n}: hay {', '.join(NOMBRES)}")
+        if n not in TODOS:
+            ap.error(f"algoritmo {n}: hay {', '.join(TODOS)}")
     return a
 
 
 def main(argv=None) -> None:
     a = argumentos(argv)
+    if a.hilos:
+        import torch
+
+        torch.set_num_threads(a.hilos)
+        _imprimir(f"hilos: torch {torch.get_num_threads()}")
     if a.simular:
         simular(a)
     else:

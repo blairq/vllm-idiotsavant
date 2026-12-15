@@ -66,6 +66,32 @@ def guardar_capa(ruta, A: np.ndarray, B: np.ndarray) -> pathlib.Path:
     return ruta
 
 
+def norma_espectral(A: np.ndarray, B: np.ndarray) -> float:
+    """``||A @ B||_2`` de la capa tal como se guarda (A y B redondeados a bf16),
+    con la cuenta del servidor (``adaptador.norma_espectral``: QR de A, norma 2 de
+    ``R B`` en float64)."""
+    import torch
+
+    a = torch.from_numpy(np.asarray(A, np.float32)).to(torch.bfloat16)
+    b = torch.from_numpy(np.asarray(B, np.float32)).to(torch.bfloat16)
+    _, r = torch.linalg.qr(a.to(torch.float64))
+    return float(torch.linalg.matrix_norm(r @ b.to(torch.float64), ord=2))
+
+
+def proyectar_norma(A: np.ndarray, B: np.ndarray, tope: float
+                    ) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """``(A, B', norma antes, norma despues)`` con ``B' = B * c`` y la norma
+    espectral de la capa guardada (bf16) ``<= tope``; sin cambios si ya entra."""
+    antes = norma_espectral(A, B)
+    B = np.asarray(B, np.float32)
+    despues = antes
+    c = 1.0
+    while despues > tope:
+        c *= tope / despues * (1 - 1e-3)
+        despues = norma_espectral(A, B * c)
+    return np.asarray(A, np.float32), (B * c).astype(np.float32), antes, despues
+
+
 def leer_capa(ruta) -> tuple[np.ndarray, np.ndarray]:
     import torch
     from safetensors import safe_open
@@ -156,6 +182,8 @@ class Estado:
         if "version_ranura" in d:
             e.version_ranura = np.asarray(d["version_ranura"], np.int64).reshape(
                 RANURAS)
+        if "archivo_ranura" in d:
+            e.archivo_ranura = list(d["archivo_ranura"])[:RANURAS]
         return e
 
     def aplicar(self, o: Orden, cargar_pesos: bool = True) -> tuple[dict, dict]:

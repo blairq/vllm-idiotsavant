@@ -1,0 +1,45 @@
+# Circuito en vivo agresivo (pasar con --config; pisa algoritmos.toml): capa desde
+# la identidad con alfa 1 en los tres tramos, versiones encadenadas cada ~60 s y el
+# freno como unica vuelta atras. Algoritmos: tau_rejilla,adaptador_rapido,freno.
+
+[adaptador_rapido]
+objetivo = "juez"
+rango = 8
+lr = 0.003
+pasos_por_tanda = 100
+publicar_s = 60.0
+publicar_si = "media"  # media del juez en validacion > margen_juez (sin el IC)
+margen_juez = 0.0
+tope_distancia = 0.25
+tope_norma = 0.95
+min_filas = 200
+min_validacion = 30
+historia_s = 900
+# x* fuera de los 16: entropia cruzada del logit de la cabeza (pesada por llegar)
+# sobre el vocabulario del lote, que incluye los ce_top mayores de cada fila con
+# la cabeza servida completa
+ce_peso = 1.0
+ce_top = 512
+ce_filas = 600
+ce_recalcular = 5
+# juez de validacion con los 16 recalculados con la cabeza entera, en una muestra
+juez_vocab = "completo"
+juez_filas = 300
+medir_filas = 200      # entra/sale de x* en los 16 por version
+sombra = false         # el freno no la usa
+
+[freno]
+sub_s = 60
+min_pasos_sub = 30
+umbral_bajar = 0.05
+caidas_seguidas = 2
+max_vueltas = 5
+alfa = 1.0
+
+[tau_rejilla]
+cada_s = 60
+paso = 0.1
+margen = 0.0
+exigir_ic = false
+validar_despues = false
+min_pasos = 200

@@ -58,7 +58,15 @@ from vivo import borrador as B
 from vivo import leer
 from vivo import reproducir as Rp
 from vivo.algoritmos import Algoritmo, Historia, apartado
-from vivo.estado import NT, TRAMOS, Estado, Orden, guardar_capa, leer_capa
+from vivo.estado import (
+    NT,
+    TRAMOS,
+    Estado,
+    Orden,
+    guardar_capa,
+    leer_capa,
+    proyectar_norma,
+)
 
 K = 16
 
@@ -156,6 +164,29 @@ class AdaptadorRapido(Algoritmo):
         self.apartado_pct = float(c.get("apartado_pct", 10.0))
         self.publicar_s = float(c.get("publicar_s", 60.0))
         self.tope_distancia = float(c.get("tope_distancia", 0.05))
+        self.tope_norma = float(c.get("tope_norma", 0.95))
+        # publicar si el juez en validacion da: "ic" el limite inferior del IC95
+        # > margen_juez; "media" la diferencia media > margen_juez
+        # termino para x* fuera de los 16 (objetivo juez): peso; N mayores por
+        # fila con la cabeza completa (vocabulario del lote); filas nuevas por
+        # paso a las que se les calcula; se recalcula tras tantas versiones
+        self.ce_peso = float(c.get("ce_peso", 0.0))
+        self.ce_top = int(c.get("ce_top", 0))
+        self.ce_filas = int(c.get("ce_filas", 600))
+        self.ce_recalcular = int(c.get("ce_recalcular", 5))
+        self._topn: dict = {}
+        self._ce_ultimo = float("nan")
+        # juez de validacion: "fijo" (vocabulario del entorno) o "completo" (los
+        # 16 recalculados con la cabeza entera) en juez_filas filas al azar;
+        # sombra: false la saltea (el freno no la usa)
+        self.juez_vocab = str(c.get("juez_vocab", "") or "")
+        self.juez_filas = int(c.get("juez_filas", 300))
+        self.sombra = bool(c.get("sombra", True))
+        self.medir_filas = int(c.get("medir_filas", 0))
+        self.publicar_si = str(c.get("publicar_si", "ic"))
+        if self.publicar_si not in ("ic", "media"):
+            raise ValueError(f"adaptador_rapido: publicar_si {self.publicar_si!r}: "
+                             "ic o media")
         self.min_filas = int(c.get("min_filas", 200))
         self.min_sombra = int(c.get("min_sombra", 50))
         self.mc = int(c.get("mc", 4))
@@ -247,8 +278,16 @@ class AdaptadorRapido(Algoritmo):
         h2 = transf(h) if transf is not None else h + (h @ A) @ B_
         delta = h2 - h
         x = h2 @ pz["H"]
-        extra = np.concatenate([v["cand"][filas].reshape(R, -1),
-                                v["obj_ids"][filas].reshape(R, -1), emit], 1)
+        partes = [v["cand"][filas].reshape(R, -1), v["obj_ids"][filas].reshape(R, -1),
+                  emit]
+        if self.objetivo == "juez":
+            partes.append(xs)
+        topn = self._topn_de(v, filas)
+        if topn is not None:
+            # los N mayores de cada fila con la cabeza completa: lo que puede
+            # entrar a los 16 en el servidor esta en el vocabulario del lote
+            partes.append(topn.reshape(R, -1))
+        extra = np.concatenate([p_.astype(np.int64) for p_ in partes], 1)
         vr = np.unique(extra[extra >= 0])
         vr_t = torch.from_numpy(vr)
         lg = (x @ pz["q"][vr_t].T) * pz["s"][vr_t]          # [R, P, Vr]
@@ -265,8 +304,17 @@ class AdaptadorRapido(Algoritmo):
         div = torch.from_numpy(temp[:, None] * tau[filas])[:, :, None]
         logq = torch.log_softmax(s / div, -1)
         if self.objetivo == "juez":
+            fuera = None
+            if self.ce_peso > 0:
+                # x* en el vocabulario del lote (siempre: xs va en ``extra``)
+                pos = np.searchsorted(vr, np.where(xs >= 0, xs, 0))
+                pos = np.minimum(pos, len(vr) - 1)
+                ok = (vr[pos] == xs) & valida
+                lsm = torch.log_softmax(lg, -1)              # [R, P, Vr]
+                lx = lsm.gather(-1, torch.from_numpy(pos)[..., None])[..., 0]
+                fuera = (lx, torch.from_numpy(ok))
             return self._perdida_juez(logq, cand, xs, lpx, valida, h, A, B_,
-                                      delta=delta)
+                                      delta=delta, fuera=fuera)
         q = logq.exp()
         pid = torch.from_numpy(obj.ids[filas][:, :NP])      # [R, P, K]
         pp = torch.from_numpy(obj.p[filas][:, :NP]).to(torch.float32)
@@ -290,12 +338,17 @@ class AdaptadorRapido(Algoritmo):
         perd = perd + self.l2 * delta.pow(2).mean()
         return perd
 
-    def _perdida_juez(self, logq, cand, xs, lpx, valida, h, A, B_, delta=None):
+    def _perdida_juez(self, logq, cand, xs, lpx, valida, h, A, B_, delta=None,
+                      fuera=None):
         """-E[L] por fila del juez con la regla token a token: G_j = prod_{m<=j}
         min(1, rho_m), rho_m = q'(x*_m) / p(x*_m). El valor es -sum_j G_j (medio por
         fila); el gradiente, el exacto: d sum_j G_j / d log q'_m(x*_m) =
         [rho_m < 1] sum_{j>=m} G_j (pesos sin gradiente). Un x* fuera de los
-        candidatos corta la cadena (G = 0 desde ahi) y no da gradiente."""
+        candidatos corta la cadena (G = 0 desde ahi) y no da gradiente; con
+        ``fuera = (log softmax del logit de la cabeza de x* sobre el vocabulario
+        del lote, validez)`` se suma ``ce_peso * G_{j-1} * -log softmax(x*_j)`` en
+        esas posiciones (G_{-1} = 1): sube a x* hacia los 16, pesado por la
+        probabilidad de llegar a esa posicion."""
         xt = torch.from_numpy(np.where(xs >= 0, xs, -1))
         en = cand == xt[..., None]
         hay = en.any(-1) & torch.from_numpy(valida)
@@ -311,6 +364,12 @@ class AdaptadorRapido(Algoritmo):
         R = logq.shape[0]
         sur = (W * torch.where(hay, lqx, torch.zeros_like(lqx))).sum()
         perd = -(G.sum() + sur - sur.detach()) / R
+        if fuera is not None:
+            lx, ok = fuera
+            llega = torch.cat([torch.ones_like(G[:, :1]), G[:, :-1]], 1)
+            w = llega * (ok & ~hay)
+            self._ce_ultimo = float(w.sum())
+            perd = perd + self.ce_peso * -(w * lx).sum() / R
         if delta is None:
             delta = (h @ A) @ B_
         return perd + self.l2 * delta.pow(2).mean()
@@ -357,6 +416,9 @@ class AdaptadorRapido(Algoritmo):
             from vivo import texto as Tx
 
             self._xt = Tx.texto(ctx)[:2]
+        if self._topn:
+            vivas = set(self._claves(v.lote.meta))
+            self._topn = {k: x for k, x in self._topn.items() if k in vivas}
         tau = np.ones((len(v.lote), estado.posiciones), np.float32)
         tau[:] = estado.tau_tramo[v.lote.meta["tramo"].astype(np.int64)]
         ordenes = []
@@ -366,6 +428,15 @@ class AdaptadorRapido(Algoritmo):
                 continue
             tr = self._tramo(t)
             t0 = time.time()
+            if self.ce_peso > 0 and self.ce_top > 0:
+                entren, valid = self._preparar_topn(t, tr, v.lote, entren, valid)
+                if len(entren) < self.min_filas or len(valid) < self.min_validacion:
+                    ordenes.append(self._externo(t, tr, time.time() - t0, {
+                        "publicada": False, "motivo":
+                        f"adaptador_rapido {TRAMOS[t]}: juntando los {self.ce_top} "
+                        f"mayores de la cabeza completa por fila ({len(entren)} de "
+                        f"entrenamiento, {len(valid)} de validacion listas)"}))
+                    continue
             self._entrenar(tr, t, v, ctx, entren, valid, tau)
             seg = time.time() - t0
             if ventana.t1 - tr.ultimo_publicado < self.publicar_s:
@@ -375,6 +446,57 @@ class AdaptadorRapido(Algoritmo):
             ordenes += self._publicar(t, tr, v, ctx, entren, valid, sombra, estado,
                                       tau, seg)
         return ordenes
+
+    @staticmethod
+    def _claves(meta) -> list[tuple[int, int]]:
+        return list(zip(meta["pedido"].tolist(), meta["paso"].tolist()))
+
+    def _topn_de(self, lote, filas) -> np.ndarray | None:
+        """[R, P, N] los N mayores de cada fila (-1 si no se calcularon)."""
+        if not (self.ce_peso > 0 and self.ce_top > 0):
+            return None
+        P = lote["h5"].shape[1]
+        out = np.full((len(filas), P, self.ce_top), -1, np.int64)
+        for i, k in enumerate(self._claves(lote.meta[filas])):
+            x = self._topn.get(k)
+            if x is not None:
+                out[i] = x[0]
+        return out
+
+    def _preparar_topn(self, t, tr: _Tramo, lote, entren, valid):
+        """Calcula, con la cabeza servida (``cabeza.Cabeza.logits``: int8 y bf16)
+        sobre ``h'`` de la capa vigente (``cabeza.aplicar_capa``, alfa 1), los
+        ``ce_top`` mayores de hasta ``ce_filas`` filas que no los tienen (o los
+        tienen de hace ``ce_recalcular`` versiones o mas); devuelve las filas de
+        entrenamiento y de validacion que ya los tienen."""
+        from vivo import cabeza as C
+
+        todas = np.concatenate([entren, valid])
+        claves = self._claves(lote.meta[todas])
+        falta = [i for i, k in enumerate(claves)
+                 if k not in self._topn
+                 or tr.version - self._topn[k][1] >= self.ce_recalcular]
+        if falta:
+            falta = np.asarray(falta)
+            if len(falta) > self.ce_filas:
+                falta = self.rng.choice(falta, self.ce_filas, replace=False)
+            filas = todas[falta]
+            h = lote["h5"][filas]
+            if tr.vigente is not None:
+                h = C.aplicar_capa(h, tr.vigente[0], tr.vigente[1], 1.0)
+            cab = self.entorno.cabeza()
+            R, P, H = h.shape
+            plano = h.reshape(R * P, H)
+            ids = []
+            for i in range(0, len(plano), 256):
+                lg = cab.logits(plano[i:i + 256])
+                ids.append(torch.topk(lg, self.ce_top, dim=-1).indices.numpy())
+            ids = np.concatenate(ids).reshape(R, P, self.ce_top)
+            for i, j in enumerate(falta):
+                self._topn[claves[j]] = (ids[i], tr.version)
+        tiene = np.array([k in self._topn for k in claves], bool)
+        n = len(entren)
+        return entren[tiene[:n]], valid[tiene[n:]]
 
     def _val(self, t, v, ctx, valid, tau, A, B_) -> float:
         return self.perdida_media(t, v.lote, valid, ctx.obj, ctx.anclas, tau, A, B_)
@@ -416,7 +538,7 @@ class AdaptadorRapido(Algoritmo):
     def _distancia(self, v, filas, A, B_, tr: _Tramo) -> float:
         h = leer.bf16_a_f32(v["h5"][filas]).reshape(-1, v["h5"].shape[-1])
         d = (h @ A) @ B_
-        if tr.vigente is not None:
+        if tr is not None and tr.vigente is not None:
             d = d - (h @ tr.vigente[0]) @ tr.vigente[1]
         return float(np.linalg.norm(d, axis=-1).mean()
                      / max(np.linalg.norm(h, axis=-1).mean(), 1e-9))
@@ -438,7 +560,13 @@ class AdaptadorRapido(Algoritmo):
                                                   B_ * lam], 0), 32)
             info["acercada"] = lam
             dist = self._distancia(v.lote, prueba, A, B_, tr)
+        # el servidor rechaza ||A B||_2 > VLLM_Q4_VIVO_TOPE_NORMA (1 por defecto)
+        A, B_, n0, n1 = proyectar_norma(A, B_, self.tope_norma)
+        info["norma"] = {"entrenada": n0, "publicada": n1, "tope": self.tope_norma}
+        if n1 < n0:
+            dist = self._distancia(v.lote, prueba, A, B_, tr)
         info["distancia"] = dist
+        info["distancia_identidad"] = self._distancia(v.lote, prueba, A, B_, None)
         tr.candidata = (A, B_)
         # regla: se propone solo si el juez del texto emitido, en las filas de
         # validacion (apareado contra la vigente, o sin capa si no hay), da el
@@ -447,17 +575,29 @@ class AdaptadorRapido(Algoritmo):
         vig = tr.vigente or (np.zeros_like(A), np.zeros_like(B_))
         val_vig = self._val(t, v, ctx, valid, tau, *vig)
         val_nueva = self._val(t, v, ctx, valid, tau, A, B_)
-        juez = self._juez(t, v, ctx, valid, estado, vig, (A, B_))
+        fj = valid
+        if self.juez_vocab == "completo" and len(valid) > self.juez_filas:
+            fj = np.sort(self.rng.choice(valid, self.juez_filas, replace=False))
+        juez = self._juez(t, v, ctx, fj, estado, vig, (A, B_),
+                          vocab=self.juez_vocab or None)
+        juez["vocab"] = self.juez_vocab or self.entorno.vocab
         info["validacion"] = {"vigente": val_vig, "nueva": val_nueva,
-                              "filas": int(len(valid)), "juez": juez}
-        if not (juez.get("n") and juez["ic95"][0] > self.margen_juez):
+                              "filas": int(len(valid)), "juez": juez,
+                              "ce_peso_ultimo_lote": self._ce_ultimo}
+        if self.medir_filas:
+            info["entra_sale"] = self._entra_sale(v, valid, vig, (A, B_))
+        cifra = (juez["ic95"][0] if self.publicar_si == "ic" else juez["dif"]) \
+            if juez.get("n") else None
+        if cifra is None or not cifra > self.margen_juez:
             info["publicada"] = False
             info["motivo"] = (
                 f"adaptador_rapido {TRAMOS[t]}: no se propone, el juez en "
                 f"validacion da " + (f"{juez['dif']:+.4f} [{juez['ic95'][0]:+.4f}, "
                                      f"{juez['ic95'][1]:+.4f}]" if juez.get("n")
                                      else "sin filas con texto completo")
-                + f" contra la vigente (hace falta limite inferior > "
+                + " contra la vigente (hace falta "
+                + ("limite inferior" if self.publicar_si == "ic" else "media")
+                + " > "
                 f"{self.margen_juez:g}); perdida {val_nueva:.4f} contra {val_vig:.4f}")
             self.publicadas.append({"t": v.t1, "tramo": TRAMOS[t], **info})
             return [self._externo(t, tr, seg, info)]
@@ -466,7 +606,9 @@ class AdaptadorRapido(Algoritmo):
                 / f"v{tr.version:06d}.safetensors")
         guardar_capa(ruta, A, B_)
         info.update({"publicada": True, "version": tr.version, "archivo": str(ruta)})
-        if len(sombra) >= self.min_sombra:
+        if not self.sombra:
+            info["sombra"] = None
+        elif len(sombra) >= self.min_sombra:
             info.update(self._sombra(t, v, ctx, sombra, estado, A, B_))
         else:
             info["sombra"] = None
@@ -474,11 +616,38 @@ class AdaptadorRapido(Algoritmo):
         self.publicadas.append({"t": v.t1, "tramo": TRAMOS[t], **info})
         return [self._externo(t, tr, seg, info)]
 
-    def _juez(self, t, v, ctx, filas, estado, vig, nueva) -> dict:
+    def _entra_sale(self, v, valid, vig, nueva) -> dict:
+        """En hasta ``medir_filas`` filas de validacion, con la cabeza servida y
+        la capa a alfa 1: fraccion de posiciones (con x* y propuestas) donde x*
+        entra a los 16 con la nueva y no estaba con la vigente, y al reves."""
+        from vivo import cabeza as C
+
+        fs = valid
+        if len(fs) > self.medir_filas:
+            fs = np.sort(self.rng.choice(fs, self.medir_filas, replace=False))
+        xs = self._xt[0][fs] if self._xt is not None else v.lote["emit"][fs]
+        P = v.lote["h5"].shape[1]
+        xs = xs[:, :P]
+        ok = (xs >= 0) & (np.arange(P)[None] < v.lote.meta["n_prop"][fs][:, None])
+        cab = self.entorno.cabeza()
+        dentro = []
+        for A_, B_ in (vig, nueva):
+            h = C.aplicar_capa(v.lote["h5"][fs], A_, B_, 1.0)
+            R, P_, H = h.shape
+            ids, _ = cab.top16(h.reshape(R * P_, H))
+            dentro.append((ids.reshape(R, P_, -1) == xs[..., None]).any(-1))
+        n = max(int(ok.sum()), 1)
+        return {"posiciones": int(ok.sum()),
+                "entra": float((dentro[1] & ~dentro[0] & ok).sum() / n),
+                "sale": float((~dentro[1] & dentro[0] & ok).sum() / n),
+                "dentro_vigente": float((dentro[0] & ok).sum() / n),
+                "dentro_nueva": float((dentro[1] & ok).sum() / n)}
+
+    def _juez(self, t, v, ctx, filas, estado, vig, nueva, vocab=None) -> dict:
         """El juez del texto emitido en ``filas``: la capa ``nueva`` contra ``vig``,
         las dos a alfa 1 y con la tau vigente, apareado por fila."""
         ctx.cabeza = self.entorno.cabeza()
-        ctx.vocab = self.entorno.vocab
+        ctx.vocab = vocab or self.entorno.vocab
         sel = np.zeros(len(v.lote), bool)
         sel[filas] = True
         sel &= ctx.anclas >= 0
@@ -544,7 +713,10 @@ class AdaptadorRapido(Algoritmo):
                 sm = info.get("sombra")
                 cuerpo["motivo"] = (
                     f"adaptador_rapido {TRAMOS[t]}: version {tr.version}, distancia "
-                    f"{info['distancia']:.4f}"
+                    f"{info['distancia']:.4f}, norma espectral "
+                    f"{info['norma']['entrenada']:.4f} -> "
+                    f"{info['norma']['publicada']:.4f} (tope "
+                    f"{info['norma']['tope']:g})"
                     + ("" if not sm or not sm["n"] else
                        f", sombra {sm['dif']:+.4f} IC95 [{sm['ic95'][0]:+.4f}, "
                        f"{sm['ic95'][1]:+.4f}] en {sm['n']} pasos"))
