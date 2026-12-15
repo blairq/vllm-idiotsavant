@@ -424,10 +424,28 @@ def dif_pareada(a: np.ndarray, b: np.ndarray, grupos: np.ndarray) -> dict:
     mu = d.mean()
     _, inv = np.unique(g, return_inverse=True)
     sumas = np.bincount(inv, weights=d - mu)
-    se = float(np.sqrt((sumas ** 2).sum()) / n)
+    G = len(sumas)
+    # error agrupado con la correccion de pocos grupos (G / (G - 1)) y t de Student
+    # con G - 1 grados: con pocos pedidos la normal y el error sin corregir dan un
+    # IC demasiado angosto
+    se = float(np.sqrt((sumas ** 2).sum() * G / max(G - 1, 1)) / n)
+    z = _t975(G - 1)
     return {"n": int(n), "media_a": float(np.mean(a)), "media_b": float(np.mean(b)),
-            "dif": float(mu), "ic95": [float(mu - 1.96 * se), float(mu + 1.96 * se)],
-            "grupos": int(len(sumas))}
+            "dif": float(mu), "ic95": [float(mu - z * se), float(mu + z * se)],
+            "grupos": int(G), "t": round(z, 3)}
+
+
+_T975 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+         2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+         2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042)
+
+
+def _t975(gl: int) -> float:
+    """Cuantil 0,975 de la t de Student con ``gl`` grados (tabla hasta 30; despues
+    1,96 + 2,4 / gl, error < 0,003). Sin grados (un solo grupo): infinito."""
+    if gl < 1:
+        return float("inf")
+    return _T975[gl - 1] if gl <= 30 else 1.96 + 2.4 / gl
 
 
 def _fmt(d: dict) -> str:

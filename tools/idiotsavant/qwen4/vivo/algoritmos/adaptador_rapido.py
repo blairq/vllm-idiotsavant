@@ -83,6 +83,30 @@ def _hadamard(n: int) -> torch.Tensor:
     return h / n ** 0.5
 
 
+def _validacion_por_filas(pedidos, entren, pct: float) -> np.ndarray:
+    """Validacion por pedido con ~``pct`` % de las FILAS de ``entren``: los pedidos
+    en el orden de su hash (sal "validacion:") se suman hasta llegar a ese numero
+    de filas. Con pocos pedidos largos el reparto por hash de pedidos deja la
+    validacion en un punado de filas; asi queda balanceada en filas y sigue siendo
+    por pedido (todas las filas de un pedido del mismo lado)."""
+    import hashlib
+
+    ped = np.asarray(pedidos, np.int64)
+    u, cnt = np.unique(ped[entren], return_counts=True)
+    if not len(u):
+        return np.zeros(len(ped), bool)
+    h = np.array([int.from_bytes(hashlib.blake2b(f"validacion:{int(p)}".encode(),
+                                                 digest_size=8).digest(), "little")
+                  for p in u], np.uint64)
+    orden = np.argsort(h, kind="stable")
+    meta = pct / 100.0 * cnt.sum()
+    cum = np.cumsum(cnt[orden])
+    k = int(np.searchsorted(cum, meta)) + 1
+    # nunca todos: al menos un pedido queda para entrenar
+    k = min(k, max(len(u) - 1, 1))
+    return np.isin(ped, u[orden[:k]])
+
+
 class _Tramo:
     def __init__(self, H: int, r: int, gen: torch.Generator) -> None:
         self.A = torch.nn.Parameter(torch.randn(H, r, generator=gen) / H ** 0.5 * 0.1)
@@ -130,6 +154,7 @@ class AdaptadorRapido(Algoritmo):
         self.min_sombra = int(c.get("min_sombra", 50))
         self.mc = int(c.get("mc", 4))
         self.validacion_pct = float(c.get("validacion_pct", 20.0))
+        self.validacion_por_filas = bool(c.get("validacion_por_filas", True))
         self.min_validacion = int(c.get("min_validacion", 50))
         self.evaluar_cada = max(1, int(c.get("evaluar_cada", 10)))
         self.paciencia = int(c.get("paciencia", 3))
@@ -268,7 +293,9 @@ class AdaptadorRapido(Algoritmo):
         ap = apartado(m["pedido"], self.apartado_pct)
         base = (m["tramo"] == t) & ctx.valido & (m["pedido"] >= 0)
         entren = base & (m["grupo"] == 0) & ~ap
-        val = entren & apartado(m["pedido"], self.validacion_pct, "validacion:")
+        val = entren & (_validacion_por_filas(m["pedido"], entren, self.validacion_pct)
+                        if self.validacion_por_filas else
+                        apartado(m["pedido"], self.validacion_pct, "validacion:"))
         entren &= ~val
         sombra = base & (m["grupo"] == 0) & ap
         return np.flatnonzero(entren), np.flatnonzero(val), np.flatnonzero(sombra)

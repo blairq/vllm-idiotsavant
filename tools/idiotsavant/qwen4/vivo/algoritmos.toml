@@ -30,6 +30,7 @@ peso_rechazo = 1.5
 l2 = 0.0001
 apartado_pct = 10.0    # pedidos apartados por hash: nunca se entrena con ellos
 validacion_pct = 20.0  # de los pedidos de entrenamiento, por otro hash: validacion
+validacion_por_filas = true  # la validacion junta pedidos hasta ~validacion_pct % de las filas
 min_validacion = 50    # filas de validacion minimas para entrenar el tramo
 evaluar_cada = 10      # pasos entre evaluaciones de validacion (parada temprana)
 paciencia = 3          # evaluaciones sin mejorar -> se corta la tanda

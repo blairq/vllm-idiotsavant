@@ -102,7 +102,7 @@ def _dif(r1, r0, sel, ped, tn, k="texto") -> dict:
     e = (r1.ess or {}).get(tn, {})
     # el juez del texto no tiene pesos: siempre concluye (su IC es el que decide);
     # el ESS que se informa es el de importancia (secundaria)
-    d.update({"cota": k, "ess": e.get("ess"),
+    d.update({"cota": k, "ess": e.get("ess"), "ess_n": e.get("n"),
               "concluyente": True if k == "texto" else bool(e.get("concluyente"))})
     return d
 
@@ -111,7 +111,8 @@ def _fmt(d) -> str:
     if not d.get("n"):
         return "sin pasos"
     return (f"{d['dif']:+.4f} [{d['ic95'][0]:+.4f}, {d['ic95'][1]:+.4f}] "
-            f"({d.get('cota', '?')}; ESS de importancia {d['ess']}/{d['n']})"
+            f"({d.get('cota', '?')}; {d['n']} filas, {d.get('grupos')} pedidos; ESS de "
+            f"importancia {d['ess']}/{d.get('ess_n')} filas del tramo)"
             + ("" if d["concluyente"] else " NO CONCLUYENTE"))
 
 
