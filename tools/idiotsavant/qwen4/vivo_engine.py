@@ -659,8 +659,39 @@ def poner_ordenes(p: Panel, k: str, a: argparse.Namespace) -> None:
                 orden(p, k, tipo, {"tramo": tramo, "valores": valores},
                       "vivo_engine opencode")
     except (SystemExit, Exception):
-        orden(p, k, "neutro", {}, "vivo_engine opencode (tau o minp cortada)")
+        volver_neutro(p, k, a, "vivo_engine opencode (tau o minp cortada)")
         raise
+
+
+def volver_neutro(p: Panel, k: str, a: argparse.Namespace, motivo: str) -> None:
+    """Sin ``--respetar-capa``: ``neutro`` (alfa 0, tau 1 y minp 1 en todo). Con
+    ``--respetar-capa``: solo tau 1 y minp 1 en los tramos de ``--tau``/``--minp``;
+    alfa y ranuras no se tocan."""
+    if not getattr(a, "respetar_capa", False):
+        orden(p, k, "neutro", {}, motivo)
+        return
+    for tipo, textos in (("temperatura", a.tau), ("minp", a.minp)):
+        for tramo, valores in taus(textos):
+            orden(p, k, tipo, {"tramo": tramo, "valores": [1.0] * len(valores)},
+                  motivo)
+
+
+def texto_capa(est: dict) -> str:
+    """alfa y ranura por tramo, version de cada ranura usada, tau y minp por tramo
+    (de ``/vivo/estado``)."""
+    alfa, ranura = est.get("alfa_tramo") or [], est.get("ranura_tramo") or []
+    vers = est.get("version_ranura") or []
+    partes = []
+    for i, t in enumerate(vivo_carga.TRAMOS):
+        a_ = alfa[i] if i < len(alfa) else None
+        s_ = ranura[i] if i < len(ranura) else None
+        v_ = vers[s_] if isinstance(s_, int) and 0 <= s_ < len(vers) else None
+        tau = (est.get("tau_tramo") or [[]] * 3)[i] if i < 3 else []
+        mp = (est.get("minp_tramo") or [[]] * 3)[i] if i < 3 else []
+        partes.append(f"{t} alfa {a_} ranura {s_} v{v_} tau "
+                      f"{sorted(set(tau)) if tau else '?'} minp "
+                      f"{sorted(set(mp)) if mp else '?'}")
+    return "; ".join(partes) + f"; control {est.get('control_por_ciento_api')} %"
 
 
 def cuentas_tramo(antes: dict, despues: dict) -> dict:
@@ -1370,6 +1401,18 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     alternar = int(a.alternar_minutos or 0)
     if alternar and not tocar:
         raise SystemExit("--alternar-minutos va con --tau o --minp")
+    control_antes = None
+    if a.control is not None:
+        control_antes = http("/vivo/estado", k).get("control_por_ciento_api")
+        r = http("/vivo/control", k, {"por_ciento": a.control,
+                                      "motivo": "vivo_engine opencode --control"})
+        p.anotar(f"control      {r.get('antes')} -> {r.get('despues')} (por ciento de "
+                 f"pedidos al grupo de control mientras dura la sesion; al final "
+                 f"vuelve a {control_antes})")
+    if a.respetar_capa:
+        p.anotar("capa         al empezar (--respetar-capa: la sesion no manda "
+                 "neutro ni toca alfa ni ranuras): " + texto_capa(http("/vivo/estado",
+                                                                     k)))
     poner_ordenes(p, k, a)
     if tocar:
         est = http("/vivo/estado", k)
@@ -1406,6 +1449,7 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     captura_viva = bool(a.captura)
     t0 = time.time()
     minuto, sesion, proc = 0, None, None
+    cortada = False
     filas_fase: list[str] = []
     try:
         for i, (agente, mensaje) in enumerate(fases):
@@ -1459,8 +1503,12 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
                             if cond == "con":
                                 poner_ordenes(p, k, a)
                             else:
-                                orden(p, k, "neutro", {}, "vivo_engine opencode")
+                                volver_neutro(p, k, a, "vivo_engine opencode")
                             p.anotar(f"alternar     minuto {minuto}: pasa a {cond}")
+                    if a.respetar_capa:
+                        bloque = cond if alternar else "con"
+                        p.anotar(f"capa         minuto {minuto} ({bloque}): "
+                                 + texto_capa(http("/vivo/estado", k)))
                     if termino:
                         p.anotar(f"fase {i + 1}       {agente} termino solo a los "
                                  f"{mmss(time.time() - t0)} (salida "
@@ -1490,6 +1538,11 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
                              + ("" if ok_plan else ": la fase 2 no se lanza"))
                     if not ok_plan:
                         break
+    except KeyboardInterrupt:
+        # `vivo_engine cortar` manda SIGINT: es un corte ordenado, no una falla
+        cortada = True
+        p.anotar(f"corte        cortada por orden (`vivo_engine cortar`) a los "
+                 f"{mmss(time.time() - t0)}")
     finally:
         p.etapa("corte y cierre", 120)
         if proc is not None:
@@ -1504,9 +1557,21 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
         if captura_viva:
             time.sleep(3)
             captura(p, k, "parar")
-        if tocar:
+        if a.respetar_capa:
+            p.anotar("capa         al cerrar, sin tocar (--respetar-capa: ni neutro, ni "
+                     "tau, ni minp, ni alfa, ni ranuras): "
+                     + texto_capa(http("/vivo/estado", k)))
+        elif tocar:
             orden(p, k, "neutro", {}, "vivo_engine opencode")
-        if destino is not None:
+        if control_antes is not None:
+            http("/vivo/control", k, {"por_ciento": control_antes,
+                                      "motivo": "vivo_engine opencode (vuelve)"})
+            p.anotar(f"control      vuelve a {control_antes} %")
+        if destino is not None and cortada and destino.is_dir() and not any(
+                destino.iterdir()):
+            p.anotar(f"copia        no se hace: corte por orden sin copia "
+                     f"(`cortar --sin-copia`)")
+        elif destino is not None:
             try:
                 n, b = copiar_trabajo(juego, destino)
                 p.anotar(f"copia        ok {juego} -> {destino}: {n} archivos, "
@@ -1810,6 +1875,14 @@ def main() -> None:
                          "--mensaje-build")
     ap.add_argument("--mensaje-build", default="Implement the plan.",
                     help="opencode: mensaje de la segunda fase (con --plan-agente)")
+    ap.add_argument("--respetar-capa", action="store_true",
+                    help="opencode: la sesion no manda neutro ni toca alfa ni "
+                         "ranuras (al empezar, al alternar ni al cerrar); el bloque "
+                         "sin orden vuelve solo tau y minp a 1 en los tramos de "
+                         "--tau/--minp; fila capa por minuto con /vivo/estado")
+    ap.add_argument("--control", type=int, choices=range(0, 101), metavar="0..100",
+                    help="opencode: por ciento de control durante la sesion (al "
+                         "final vuelve al de antes)")
     ap.add_argument("--puerto", type=int, default=0,
                     help="opencode: puerto que el pedido pide servir; ocupado, no se "
                          "lanza (no se toca a quien lo tiene); al final, el comando "
