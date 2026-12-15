@@ -576,6 +576,14 @@ def _versiones_por_fila(c, m) -> tuple[np.ndarray, dict]:
     return ver, cargas
 
 
+def _fd(d) -> str:
+    """Una diferencia apareada (``Rp.dif_pareada``) en una linea."""
+    if not d.get("n"):
+        return "sin pasos"
+    return (f"{d['dif']:+.4f} [{d['ic95'][0]:+.4f}, {d['ic95'][1]:+.4f}] "
+            f"({d['n']} filas, {d.get('grupos')} pedidos)")
+
+
 def _version_elegida(fv, filas_v) -> bool:
     """La primera publicada (v2) y la ultima de cada tramo."""
     del_tramo = [x["version"] for x in filas_v if x["tramo"] == fv["tramo"]]
@@ -772,8 +780,8 @@ def analisis(a) -> dict:
                     "juez_menos_real_en_control": chk,
                     "filas": int(fs.sum())}
         _fila(f"analisis juez {tn} en {int(fs.sum())} filas de control: condicion "
-              f"del vivo (tau y min_p) {_fmt(dc)}; mas la capa vigente {_fmt(dk)}; "
-              f"solo la capa {_fmt(dl)}; control juez - real {_fmt(chk)}; vivo - "
+              f"del vivo (tau y min_p) {_fd(dc)}; mas la capa vigente {_fd(dk)}; "
+              f"solo la capa {_fd(dl)}; control juez - real {_fd(chk)}; vivo - "
               f"control real {res['tramos'][tn]['crudo']['dif']:+.4f}")
     res["juez_control"] = juez
     # --- cada version guardada, publicada y sin recorte --------------------------
@@ -819,8 +827,8 @@ def analisis(a) -> dict:
         vers[f"{fv['tramo']}/v{fv['version']}"] = out
         _fila(f"analisis version {fv['tramo']} v{fv['version']} (norma "
               f"{n['publicada']:.3f}, entrenada {n['entrenada']:.2f}) en control: "
-              f"publicada {_fmt(out['publicada'])}; sin recorte "
-              f"{_fmt(out['entrenada'])}; x* en los 16 sin capa "
+              f"publicada {_fd(out['publicada'])}; sin recorte "
+              f"{_fd(out['entrenada'])}; x* en los 16 sin capa "
               f"{out['x_en_16']['sin_capa']:.3f}, publicada "
               f"{out['x_en_16']['publicada']:.3f}, sin recorte "
               f"{out['x_en_16']['entrenada']:.3f}")
@@ -909,7 +917,95 @@ def memoria(a) -> dict:
             _fila(f"memoria {k}: {d['frac']:.4f} de {d['n']}")
     res["aviso"] = ("la captura no tiene el contexto de entrada (prompt, "
                     "resultados de herramientas): solo lo generado por el modelo")
+    if a.empujes:
+        res["empuje"] = _empuje(a, c)
     return res
+
+
+def _ngrama(vent: list[int]) -> int:
+    """La palabra que siguio a la ultima aparicion previa de las ultimas 2 (si
+    no, de la ultima) en ``vent``; -1 si ninguna."""
+    for o in (2, 1):
+        if len(vent) <= o:
+            continue
+        clave = vent[-o:]
+        for i in range(len(vent) - o - 1, -1, -1):
+            if vent[i:i + o] == clave:
+                return vent[i + o]
+    return -1
+
+
+def _empuje(a, c) -> dict:
+    """Empujon sin entrenar, medido con el juez del texto (conjunto fijo: solo
+    puede subir una palabra que ya esta entre los 16; las de afuera no entran): en
+    cada posicion, la palabra que predice el n-grama (``_ngrama`` sobre lo
+    emitido del pedido mas el texto verdadero hasta ahi, ventana de 128) recibe
+    ``+b`` en log q y se renormaliza (``texto.evaluar`` con ``ajuste``). Contra
+    sin empujon, apareado por fila, por tramo y por posicion."""
+    from vivo import texto as Tx
+
+    lote = c.lote(Rp.SIN_H5)
+    m = lote.meta
+    P = c.posiciones
+    ctx = Rp.Contexto(lote, a.tau_orden)
+    xt = Tx.texto(ctx)
+    x = xt[0]
+    ped = m["pedido"].astype(np.int64)
+    sel = (m["n_prop"] > 0) & (ped >= 0) & (ctx.anclas >= 0)
+    idx = np.flatnonzero(sel)
+    if a.muestra and len(idx) > a.muestra:
+        idx = np.sort(np.random.default_rng(a.semilla).choice(idx, a.muestra,
+                                                              replace=False))
+    elegida = np.zeros(len(m), bool)
+    elegida[idx] = True
+    pred = np.full((len(m), P), -1, np.int64)
+    orden = np.lexsort((m["paso"], m["pedido"]))
+    t0 = time.time()
+    for p_ in np.unique(ped[idx]):
+        filas = orden[ped[orden] == p_]
+        hist: list[int] = []
+        for f in filas:
+            if elegida[f]:
+                base = hist[-128:]
+                for j in range(P):
+                    if j and x[f, j - 1] < 0:
+                        break
+                    pred[f, j] = _ngrama(base + [int(y) for y in x[f, :j]])
+            ne = int(m["n_emit"][f])
+            hist = (hist + [int(y) for y in lote["emit"][f, :ne] if y >= 0])[-512:]
+    _fila(f"empuje: n-gramas de {len(idx)} filas en {time.time() - t0:.0f} s")
+    cand = lote["cand"].astype(np.int64)
+    dn = np.arange(P)[None] < m["n_prop"].astype(np.int64)[:, None]
+    r0 = Tx.evaluar(ctx, None, elegida, xt)["block"]
+    s0 = np.where(dn, r0, 0.0).sum(1)
+    out: dict = {"filas": int(len(idx)),
+                 "propone": float((pred[idx] >= 0).mean()),
+                 "pred_en_los_16": float(((cand[idx] == pred[idx][..., None]).any(-1)
+                                          & (pred[idx] >= 0)).mean())}
+    for b in a.empujes:
+        def ajuste(lq, filas, b=b):
+            hit = (cand[filas] == pred[filas][..., None]) & np.isfinite(lq)
+            z = lq + b * hit
+            mx = np.max(np.where(np.isfinite(z), z, -np.inf), -1, keepdims=True)
+            mx = np.where(np.isfinite(mx), mx, 0.0)
+            lse = mx + np.log(np.exp(np.where(np.isfinite(z), z - mx, -np.inf)
+                                     ).sum(-1, keepdims=True))
+            return z - lse
+
+        r1 = Tx.evaluar(ctx, None, elegida, xt, ajuste=ajuste)["block"]
+        s1 = np.where(dn, r1, 0.0).sum(1)
+        d_b: dict = {}
+        for t, tn in enumerate(TRAMOS):
+            fs = elegida & (m["tramo"] == t)
+            if not fs.any():
+                continue
+            d = Rp.dif_pareada(s1[fs], s0[fs], ped[fs])
+            pos = [float(np.nanmean(r1[fs, j] - r0[fs, j])) for j in range(P)]
+            d_b[tn] = {"total": d, "por_posicion": pos}
+            _fila(f"empuje +{b:g} {tn}: aceptados por paso {_fd(d)}; por posicion "
+                  + ", ".join(f"{v:+.4f}" for v in pos))
+        out[f"{b:g}"] = d_b
+    return out
 
 
 def adaptador(a) -> dict:
@@ -2785,6 +2881,9 @@ def argumentos(argv=None):
     ap.add_argument("--muestra", type=int, default=0,
                     help="fuera16: rechazos al azar; analisis: filas de control "
                     "para el juez (0: todos)")
+    ap.add_argument("--empujes", type=lambda s: [float(x) for x in s.split(",")],
+                    default=None, help="memoria: empujones en log q (p. ej. "
+                    "0.5,1,2) medidos con el juez")
     ap.add_argument("--sin-juez", action="store_true",
                     help="analisis: solo las cuentas, sin la cabeza")
     ap.add_argument("--fragmentos", default=None,
