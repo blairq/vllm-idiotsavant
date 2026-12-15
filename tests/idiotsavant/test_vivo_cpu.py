@@ -2158,7 +2158,20 @@ def test_clave_origenes_401():
     assert c == {("172.18.0.5", "POST /v1/chat/completions"): 2,
                  ("172.18.0.1", "GET /v1/models"): 1, ("?", "?"): 1}
     assert not re.search(r"\b401\b", "tokens 1401 de 2000")
-    fila("vivo clave ok  401 del registro por origen y ruta; lineas sin forma aparte")
+    dash, ajenos = ve.separar_401(c, {"172.18.0.5"})
+    assert dash == {("172.18.0.5", "POST /v1/chat/completions"): 2}
+    assert ajenos == {("172.18.0.1", "GET /v1/models"): 1, ("?", "?"): 1}
+    assert ve.valor_env('A=1\nX_KEY="abc"\n', "X_KEY") == "abc"
+    assert ve.valor_env("XX_KEY=abc\n", "X_KEY") is None
+    assert ve.comparar_claves("a", "a", "a", "p") == {
+        "dashboard_archivo": True, "dashboard_vivo": True,
+        "distinta_produccion": True}
+    assert ve.comparar_claves("a", "b", "a", "a") == {
+        "dashboard_archivo": False, "dashboard_vivo": True,
+        "distinta_produccion": False}
+    assert not any(ve.comparar_claves(None, None, None, None).values())
+    fila("vivo clave ok  401 por origen y ruta; los del dashboard (por su IP) aparte "
+         "de los ajenos; igualdad de claves sin valores")
 
 
 def test_opencode_alternado_cuentas():

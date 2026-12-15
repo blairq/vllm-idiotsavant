@@ -1197,6 +1197,52 @@ def origenes_401(lineas: list[str]) -> collections.Counter:
     return c
 
 
+DASHBOARD_ENV = pathlib.Path("/home/usuario/Proyectos/spark-dashboard/deploy/docker/.env")
+DASHBOARD_VAR = "SPARK_DASHBOARD_PROVIDER_API_KEY"
+PRODUCCION_ENV = pathlib.Path(
+    "/home/usuario/Proyectos/ai/conf/engines/qwen4-35b-idiotsavant/.env")
+
+
+def valor_env(texto: str, var: str) -> str | None:
+    """El valor de ``var`` en el texto de un .env (sin comillas); None si no esta."""
+    for linea in texto.splitlines():
+        m = re.match(rf"\s*{re.escape(var)}=(.*)", linea)
+        if m:
+            return m.group(1).strip().strip('"').strip("'")
+    return None
+
+
+def ips_contenedor(contenedor: str) -> set[str]:
+    """Las IPs de ``contenedor`` en sus redes (solo ese campo del inspect)."""
+    r = subprocess.run(["docker", "inspect", "-f",
+                        "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+                        contenedor], capture_output=True, text=True, timeout=60)
+    return set(r.stdout.split())
+
+
+def separar_401(org: collections.Counter, ips_dash: set[str]
+                ) -> tuple[collections.Counter, collections.Counter]:
+    """(los 401 que vienen del dashboard, los ajenos de verdad) por (ip, ruta)."""
+    dash = collections.Counter({x: v for x, v in org.items() if x[0] in ips_dash})
+    return dash, org - dash
+
+
+def comparar_claves(engine: str | None, dash_archivo: str | None,
+                    dash_vivo: str | None, prod: str | None) -> dict[str, bool]:
+    """Solo igualdades entre claves (ninguna se devuelve)."""
+    return {"dashboard_archivo": bool(engine) and dash_archivo == engine,
+            "dashboard_vivo": bool(engine) and dash_vivo == engine,
+            "distinta_produccion": bool(engine) and engine != prod}
+
+
+def clave_dashboard_vivo() -> str | None:
+    """La clave que tiene el contenedor del dashboard en su entorno; no se imprime."""
+    r = subprocess.run(["docker", "inspect", "-f",
+                        "{{range .Config.Env}}{{println .}}{{end}}", DASHBOARD],
+                       capture_output=True, text=True, timeout=60)
+    return valor_env(r.stdout, DASHBOARD_VAR)
+
+
 def esperar_sano(contenedor: str, tope: float = 180.0) -> str:
     """Espera a que ``contenedor`` este ``healthy`` (tope en s); devuelve su estado."""
     t0 = time.time()
@@ -1212,9 +1258,11 @@ def esperar_sano(contenedor: str, tope: float = 180.0) -> str:
 
 def modo_clave(a: argparse.Namespace, p: Panel) -> None:
     """La clave del engine de prueba: un pedido con la del .env del compose da 200 y
-    uno con otra cualquiera 401; el dashboard sano y sin 401 en su registro; los
-    401 del engine desde ``--desde`` (clientes que todavia usan otra clave). Ninguna
-    clave se imprime."""
+    uno con otra cualquiera 401; la clave distinta de la de produccion; la del
+    dashboard (su .env y su contenedor) igual a la del engine; el dashboard sano y
+    sin 401 en el registro del engine (por la IP de su contenedor; el dashboard no
+    registra sus 401); los 401 ajenos desde ``--desde``. Ninguna clave se imprime:
+    solo igualdades."""
     import secrets
 
     k = exigir_arriba(p)
@@ -1226,24 +1274,40 @@ def modo_clave(a: argparse.Namespace, p: Panel) -> None:
     t0 = time.time()
     p.etapa("dashboard sano", 200)
     salud = esperar_sano(DASHBOARD)
-    n, malas = _lineas_401(DASHBOARD, a.desde)
-    ok_d = salud == "healthy" and not malas
-    p.anotar(f"dashboard    {'ok ' if ok_d else 'MAL'} {salud} (espero "
-             f"{mmss(time.time() - t0)}); desde {a.desde}: {n} lineas de registro, "
-             f"{len(malas)} con 401 o unauthorized")
+    iguales = comparar_claves(
+        k, valor_env(DASHBOARD_ENV.read_text(), DASHBOARD_VAR), clave_dashboard_vivo(),
+        valor_env(PRODUCCION_ENV.read_text(), "VLLM_API_KEY"))
+    ok_p = iguales["distinta_produccion"]
+    p.anotar(f"propia       {'ok ' if ok_p else 'MAL'} la del engine "
+             f"{'distinta de' if ok_p else 'IGUAL a'} la de produccion (`ai up` la "
+             f"reescribe desde ENGINE_ENV_SOURCE del .conf del engine)")
+    ok_k = iguales["dashboard_archivo"] and iguales["dashboard_vivo"]
+    p.anotar(f"igualdad     {'ok ' if ok_k else 'MAL'} dashboard = engine: en su .env "
+             f"{iguales['dashboard_archivo']}, en su contenedor "
+             f"{iguales['dashboard_vivo']}")
+    ips_dash = ips_contenedor(DASHBOARD)
     n, malas = _lineas_401(CONTENEDOR, a.desde)
     org = origenes_401(malas)
     # el 401 de esta comprobacion (GET /v1/models con la clave al azar)
-    propia = next((x for x in org if x[1] == "GET /v1/models"), None)
+    propia = next((x for x in org if x[1] == "GET /v1/models"
+                   and x[0] not in ips_dash), None)
     if propia is not None:
         org[propia] -= 1
         org = +org
-    p.anotar(f"ajenos       {sum(org.values())} pedidos con 401 en el registro del "
-             f"engine desde {a.desde} (de {n} lineas; sin el de esta comprobacion), "
-             f"{len({ip for ip, _ in org})} origenes distintos")
-    for (ip, ruta), v in org.most_common(10):
+    del_dash, ajenos = separar_401(org, ips_dash)
+    ok_d = salud == "healthy" and bool(ips_dash) and not del_dash
+    p.anotar(f"dashboard    {'ok ' if ok_d else 'MAL'} {salud} (espero "
+             f"{mmss(time.time() - t0)}); {sum(del_dash.values())} pedidos suyos "
+             f"con 401 en el registro del engine desde {a.desde} (su IP "
+             f"{' '.join(sorted(ips_dash)) or '?'})")
+    for (ip, ruta), v in del_dash.most_common(5):
+        p.anotar(f"dashboard    {v} de {ip} a {ruta}")
+    p.anotar(f"ajenos       {sum(ajenos.values())} pedidos con 401 de otros clientes "
+             f"desde {a.desde} (de {n} lineas; sin el de esta comprobacion ni los "
+             f"del dashboard), {len({ip for ip, _ in ajenos})} origenes distintos")
+    for (ip, ruta), v in ajenos.most_common(10):
         p.anotar(f"ajenos       {v} de {ip} a {ruta}")
-    if not (ok and ok_d):
+    if not (ok and ok_p and ok_k and ok_d):
         raise SystemExit("clave: MAL")
 
 
