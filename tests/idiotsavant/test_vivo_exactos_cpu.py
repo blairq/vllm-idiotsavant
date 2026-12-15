@@ -278,6 +278,30 @@ def test_sesion(corrida, tmp_path):
         for tn, gr in tab.items()))
 
 
+def test_sesion_entre_fragmentos(corrida, tmp_path):
+    """``sesion --fragmentos-juicio``: elige y entrena en unos fragmentos y juzga en
+    otro contra la tau registrada de cada fila (la capa nula da 0 exacto)."""
+    c = leer.Corrida(corrida)
+    if c.posiciones != 7:
+        pytest.skip("una sola P alcanza para el recorrido del modo")
+    nums = [f.numero for f in c.fragmentos()]
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text("[adaptador_rapido]\nmin_filas = 30\nmin_validacion = 10\n"
+                   "min_sombra = 10\nvalidacion_pct = 50.0\n")
+    res = Fl.sesion(Fl.argumentos([
+        "sesion", str(corrida), "--nombre", "ses_frag", "--fragmentos",
+        ",".join(str(n) for n in nums[:-1]), "--fragmentos-juicio", str(nums[-1]),
+        "--pasos", "20", "--tandas", "2", "--taus", "0.8", "--taus-uniformes", "1,0.8",
+        "--minp-factores", "1,2", "--objetivos", "tv", "--config", str(cfg)]))
+    for tn, af in res["afilado"].items():
+        assert af["tau 1 uniforme"]["dif"] == 0.0, (tn, af["tau 1 uniforme"])
+    for tn, gr in res["tabla"]["tv"].items():
+        for g, d in gr.items():
+            assert d["nula"]["dif"] == 0.0, (tn, g, d["nula"])
+    fila(f"vivo sesion entre fragmentos P=7: elige en {nums[:-1]}, juzga en "
+         f"{nums[-1]}; nula y tau 1 = 0 exacto")
+
+
 def test_inversa(corrida):
     """Modo ``inversa``: la regla del kernel cierra, la tau registrada como variante
     da 0 exacto y (sintetica con tau 1) tau 1 uniforme tambien."""
