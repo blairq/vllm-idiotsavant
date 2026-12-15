@@ -562,3 +562,55 @@ def test_http(monkeypatch):
              "variable de entorno y la ruta del contenedor")
     finally:
         srv.shutdown()
+
+
+def test_block_condicionado():
+    """Exacto, por enumeracion (V = 4, P = 3, p y q que dependen del prefijo): con
+    la regla ``block`` de ``borrador.aceptacion``, P(L >= i | borrador x_1..i) =
+    r_i = min(1, r_{i-1} p_i / q_i); y q(x_1..i) r_i / p(x_1..i) = min(1,
+    min_k prod_{m<=k} q_m / p_m), la forma que usa ``texto.py``."""
+    from itertools import product
+
+    from vivo import borrador as Bo
+
+    V, P = 4, 3
+    rng = np.random.default_rng(3)
+    tabla_p, tabla_q = {}, {}
+
+    def dist(tabla, pref):
+        if pref not in tabla:
+            tabla[pref] = rng.dirichlet(np.full(V, 0.7))
+        return tabla[pref]
+
+    caminos = list(product(range(V), repeat=P))
+    R = len(caminos)
+    ids = np.tile(np.arange(V), (R, P + 1, 1))
+    pp = np.zeros((R, P + 1, V))
+    lq = np.zeros((R, P, V))
+    for r, x in enumerate(caminos):
+        for j in range(P + 1):
+            pp[r, j] = dist(tabla_p, x[:j])
+        for j in range(P):
+            lq[r, j] = np.log(dist(tabla_q, x[:j]))
+    obj = Bo.Objetivo(ids, pp, ids[:, :, 0], np.ones((R, P + 1), bool))
+    x = np.asarray(caminos)
+    pm = Bo.aceptacion(obj, np.arange(R), x, ids[:, :P], lq, np.full(R, P),
+                       np.zeros(R, bool))["truncar"][1]
+    peor = 0.0
+    for i in range(1, P + 1):
+        for pref in product(range(V), repeat=i):
+            sel = [r for r, c in enumerate(caminos) if c[:i] == pref]
+            qr = np.array([np.prod([np.exp(lq[r, m, x[r, m]]) for m in range(i, P)])
+                           for r in sel])
+            lado = float((qr * pm[sel, i - 1]).sum())
+            ri, qx, px, ming = 1.0, 1.0, 1.0, 1.0
+            for m in range(i):
+                pm_ = tabla_p[pref[:m]][pref[m]]
+                qm_ = tabla_q[pref[:m]][pref[m]]
+                ri = min(1.0, ri * pm_ / qm_)
+                qx, px = qx * qm_, px * pm_
+                ming = min(ming, qx / px)
+            peor = max(peor, abs(lado - ri), abs(qx * ri / px - ming))
+    fila(f"vivo block condicionado al prefijo: max |P(L>=i | x_1..i) - r_i| y "
+         f"|q r / p - min prod q/p| = {peor:.2e} ({R} caminos)")
+    assert peor < 1e-9, peor
