@@ -68,6 +68,23 @@ def _tau_registrada(m, P) -> tuple[np.ndarray, dict]:
     return out, aparte
 
 
+def _corrida(a) -> leer.Corrida:
+    """La corrida con solo los fragmentos de ``--fragmentos`` (todos si no se da),
+    con una fila por fragmento usado: filas, tiempo y pedidos."""
+    sel = getattr(a, "fragmentos", None)
+    c = leer.Corrida(a.corrida, None if not sel else sel.split(","))
+    for fr in c.fragmentos():
+        mm = c.lote(("meta",), [fr], opcionales=False).meta if fr.n else None
+        _fila(f"fragmento {fr.carpeta.name}: {fr.n} filas"
+              + (f", t {mm['t_ns'].min() / 1e9:.0f}-{mm['t_ns'].max() / 1e9:.0f} s "
+                 f"({(mm['t_ns'].max() - mm['t_ns'].min()) / 6e10:.1f} min), "
+                 f"{len(np.unique(mm['pedido']))} pedidos, aceptados por paso "
+                 f"{mm['n_acept'].mean():.3f}" if mm is not None else ""))
+    if not c.fragmentos():
+        raise SystemExit(f"--fragmentos {sel}: ninguno en {c.ruta}")
+    return c
+
+
 def _primero(m, frac: float) -> np.ndarray:
     """[N] bool: el primer ``frac`` del tiempo DE CADA TRAMO (por ``t_ns``); el
     resto es lo que se juzga. Partir por tramo deja la misma proporcion en cada uno
@@ -110,7 +127,7 @@ def rejilla(a) -> dict:
     exigir_ic = bool(cfg.get("exigir_ic", True))
     tau_min = float(cfg.get("tau_min", 0.5))
     tau_max = float(cfg.get("tau_max", 2.0))
-    c = leer.Corrida(a.corrida)
+    c = _corrida(a)
     P = c.posiciones
     lote = c.lote(Rp.SIN_H5)
     m = lote.meta
@@ -337,7 +354,7 @@ def _barajar(lote, ent_mask_tramo, semilla):
 def adaptador(a) -> dict:
     from vivo import cabeza as C
 
-    c = leer.Corrida(a.corrida)
+    c = _corrida(a)
     P = c.posiciones
     lote = c.lote()
     m = lote.meta
@@ -469,7 +486,7 @@ def juzgar(a) -> dict:
 
     from vivo import cabeza as C
 
-    c = leer.Corrida(a.corrida)
+    c = _corrida(a)
     lote = c.lote()
     m = lote.meta
     cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
@@ -519,7 +536,7 @@ def texto_modo(a) -> dict:
     from vivo import cabeza as C
     from vivo import texto as T
 
-    c = leer.Corrida(a.corrida)
+    c = _corrida(a)
     P = c.posiciones
     lote = c.lote() if a.capa else c.lote(Rp.SIN_H5)
     m = lote.meta
@@ -620,7 +637,7 @@ def posicion0(a) -> dict:
     from vivo import cabeza as C
     from vivo import texto as T
 
-    c = leer.Corrida(a.corrida)
+    c = _corrida(a)
     lote = c.lote(Rp.SIN_H5)
     m = lote.meta
     ctx = Rp.Contexto(lote, a.tau_orden, None, "reducido",
@@ -798,7 +815,7 @@ def rechazo(a) -> dict:
     el lse de nuestra q con ``bor_lse`` (prueba q sola)."""
     from vivo import borrador as B
 
-    c = leer.Corrida(a.corrida)
+    c = _corrida(a)
     lote = c.lote(Rp.SIN_H5)
     m = lote.meta
     ctx = Rp.Contexto(lote, a.tau_orden)
@@ -921,7 +938,7 @@ def aproximaciones(a) -> dict:
         sintetica.generar(pathlib.Path(a.corrida), filas=a.generar, pedidos=8,
                           frag_filas=4000, posiciones=7, largo_medio=50,
                           semilla=a.semilla)
-    c = leer.Corrida(a.corrida)
+    c = _corrida(a)
     todo = c.lote(Rp.SIN_H5)
     m = todo.meta
     ped = m["pedido"].astype(np.int64)
@@ -1256,6 +1273,8 @@ def argumentos(argv=None):
     ap.add_argument("--extra", default=None,
                     help="otra corrida entera para entrenar (se juzga igual)")
     ap.add_argument("--semilla", type=int, default=0)
+    ap.add_argument("--fragmentos", default=None,
+                    help="numeros de fragmento a usar, p. ej. 1 o 1,2 (una captura)")
     ap.add_argument("--config", default=None,
                     help="TOML que pisa algoritmos.toml (rejilla y adaptador)")
     ap.add_argument("--generar", type=int, default=0,

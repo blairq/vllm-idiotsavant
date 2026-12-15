@@ -188,8 +188,11 @@ class Corrida:
     """Una carpeta ``<VLLM_Q4_VIVO_DIR>/<AAAAMMDD-HHMMSS>/`` (o una reproduccion, que
     tiene ``serie/`` y ``eventos.jsonl`` con el mismo formato)."""
 
-    def __init__(self, ruta) -> None:
+    def __init__(self, ruta, fragmentos=None) -> None:
+        """``fragmentos``: numeros de fragmento a usar (None: todos); sirve para
+        tomar una sola captura de una corrida que tiene varias."""
         self.ruta = pathlib.Path(ruta)
+        self.solo = None if fragmentos is None else {int(x) for x in fragmentos}
         if not self.ruta.is_dir():
             raise FileNotFoundError(f"no existe la corrida {self.ruta}")
         f = self.ruta / "ficha.json"
@@ -229,6 +232,8 @@ class Corrida:
             if not p.is_dir() or not p.name.split(".")[0].isdigit():
                 continue
             if p.name.endswith(".parcial") and not parciales:
+                continue
+            if self.solo is not None and int(p.name.split(".")[0]) not in self.solo:
                 continue
             if p.name not in self._frag:
                 self._frag[p.name] = Fragmento(p)
