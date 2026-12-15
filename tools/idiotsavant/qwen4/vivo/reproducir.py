@@ -116,6 +116,10 @@ class Contexto:
         self.delta = delta
         # candidatos que la variante agrega (sin referencia registrada): -inf
         self.sin_nuevos = False
+        # con capa: "fijo" (reordena los 16 registrados; por defecto) o "emulado"
+        # (top-16 de la cabeza emulada sobre h': entran candidatos sin q
+        # registrada y la importancia se sesga, ver fuera_de_linea)
+        self.conjunto = "fijo"
         cfg = _config_reproductor() if tope_peso is None or min_ess is None else {}
         self.tope_peso = float(tope_peso if tope_peso is not None
                                else cfg.get("tope_peso", TOPE_PESO))
@@ -205,6 +209,22 @@ def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
                 fc = filas[con]
                 A_, B_, alfa = capa
                 h2 = C.aplicar_capa(ctx.lote["h5"][fc], A_, B_, alfa)
+                if ctx.conjunto == "fijo":
+                    # la capa solo reordena los 16 registrados: pares registrados
+                    # + (selector(h') - selector(h)) sobre esos ids; nunca entra un
+                    # candidato sin q registrada (la importancia sigue valiendo)
+                    h0 = ctx.lote["h5"][fc]
+                    creg = cand[con]
+                    an = ctx.anclas[fc]
+                    p0 = ctx.cabeza.selector(leer.bf16_a_f32(h0), creg, C.unario_de(
+                        ctx.cabeza, h0, creg), an)
+                    p2 = ctx.cabeza.selector(leer.bf16_a_f32(h2), creg, C.unario_de(
+                        ctx.cabeza, h2, creg), an)
+                    with np.errstate(invalid="ignore"):
+                        d = np.where(p2 == p0, np.float32(0.0), p2 - p0)
+                    pares[con] = pares[con] + np.nan_to_num(d, nan=0.0)
+                    metodo[con] = 2
+                    continue
                 c2, u2 = C.candidatos(ctx.cabeza, h2, ctx.vocab, _extra(ctx.lote, fc))
                 p2 = ctx.cabeza.selector(leer.bf16_a_f32(h2), c2, u2, ctx.anclas[fc])
                 cand[con], pares[con] = c2, p2
@@ -507,6 +527,29 @@ def _diagnostico(ctx: Contexto, filas, tv, dentro) -> dict:
     return out
 
 
+def _causa_candidatos(cab, h, creg, ureg, c2, u2) -> dict:
+    """Por que el top-16 emulado sobre h5 (``c2``, ``u2``, vocabulario completo)
+    no es ``cand``: el unario emulado de los ids registrados contra el registrado
+    (emulacion exacta o no) y, en los lugares con otro conjunto, si el registrado
+    que falta empata con el 16.o emulado (empate) o queda debajo (emulacion)."""
+    from vivo import cabeza as C
+
+    ue = C.unario_de(cab, h, creg)
+    vivo = np.isfinite(ureg)
+    du = np.abs(ue - ureg)[vivo]
+    distinto = ~(np.sort(c2, -1) == np.sort(creg, -1)).all(-1)
+    falta = ~(creg[..., :, None] == c2[..., None, :]).any(-1) & distinto[..., None]
+    dieciseis = u2.min(-1)
+    gap = (dieciseis[..., None] - ue)[falta]
+    return {"lugares": int(distinto.size), "conjunto_distinto": int(distinto.sum()),
+            "unario_exacto": float((du == 0).mean()) if du.size else None,
+            "unario_max_dif": float(du.max()) if du.size else None,
+            "faltantes": int(falta.sum()),
+            "faltante_empata_16": int((gap == 0).sum()),
+            "faltante_por_encima_del_16": int((gap < 0).sum()),
+            "faltante_debajo_max": float(gap.max()) if gap.size else None}
+
+
 def fidelidad(ctx: Contexto, n: int, semilla: int) -> dict:
     """Cuanto se aparta la reconstruccion de lo registrado, en ``n`` filas al azar."""
     rng = np.random.default_rng(semilla)
@@ -539,9 +582,10 @@ def fidelidad(ctx: Contexto, n: int, semilla: int) -> dict:
 
         h = ctx.lote["h5"][filas]
         c2, u2 = C.candidatos(cab, h, "completo")
-        out["cand_desde_h5"] = C.comparar_top16(
-            c2, u2, ctx.lote["cand"][filas], ctx.lote["unario"][filas].astype(
-                np.float32))
+        creg = ctx.lote["cand"][filas].astype(np.int64)
+        ureg = ctx.lote["unario"][filas].astype(np.float32)
+        out["cand_desde_h5"] = C.comparar_top16(c2, u2, creg, ureg)
+        out["causa_candidatos"] = _causa_candidatos(cab, h, creg, ureg, c2, u2)
         cr, ur = C.candidatos(cab, h, "reducido", _extra(ctx.lote, filas))
         out["reducido_vs_completo"] = C.comparar_top16(cr, ur, c2, u2)
         con = ctx.anclas[filas] >= 0

@@ -229,6 +229,23 @@ def candidatos(cabeza: Cabeza, h_bits: np.ndarray, vocab: str = "completo",
     return vr_t[k].numpy().astype(np.int64), v.numpy()
 
 
+def unario_de(cabeza: Cabeza, h_bits: np.ndarray, ids: np.ndarray,
+              trozo: int = 64) -> np.ndarray:
+    """Logits del lm_head emulado de ``ids`` [R, P, K] en cada posicion de
+    ``h_bits`` [R, P, H] -> [R, P, K] float32 (el ``unario`` de esos candidatos)."""
+    R, P, Kc = ids.shape
+    out = np.empty((R, P, Kc), np.float32)
+    for i in range(0, R, trozo):
+        h = h_bits[i:i + trozo]
+        c = np.asarray(ids[i:i + trozo], np.int64)
+        r = len(h)
+        vr = np.unique(c)
+        lg = cabeza.logits_reducidos(h.reshape(r * P, HS), vr).numpy().reshape(
+            r, P, -1)
+        out[i:i + r] = np.take_along_axis(lg, np.searchsorted(vr, c), -1)
+    return out
+
+
 def comparar_top16(c1, u1, c2, u2) -> dict:
     """Coincidencia por conjunto de dos top-16 [.., 16]."""
     a = np.sort(c1.reshape(-1, K), 1)

@@ -417,9 +417,61 @@ def adaptador(a) -> dict:
     return res
 
 
+def juzgar(a) -> dict:
+    """Capas guardadas contra sin capa en el 30 % final (tramo ``--tramo``), con el
+    conjunto de candidatos fijo, mas dos controles: la capa nula (B = 0: h' = h
+    exacto, tiene que dar 0) y una al azar con la norma de la primera."""
+    from types import SimpleNamespace
+
+    from vivo import cabeza as C
+
+    c = leer.Corrida(a.corrida)
+    lote = c.lote()
+    m = lote.meta
+    cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
+    anc = C.anclas(m, lote["emit"])
+    orden = np.argsort(m["t_ns"], kind="stable")
+    pru_i = np.sort(orden[int(len(orden) * a.entrenar):])
+    v_pru = _ventana(lote.tomar(pru_i), anc[pru_i])
+    del lote
+    ctx = Rp.Contexto(v_pru.lote, a.tau_orden, cab, "reducido", anclas_=v_pru.anclas)
+    ctx.conjunto = a.conjunto
+    t = TRAMOS.index(a.tramo)
+    capas = {}
+    for x in a.capa or []:
+        nom, ruta = x.split("=", 1)
+        capas[nom] = leer_capa(ruta)
+    if not capas:
+        raise SystemExit("juzgar pide --capa NOMBRE=ARCHIVO")
+    A0, B0 = next(iter(capas.values()))
+    mp = v_pru.lote.meta
+    fs = np.flatnonzero((mp["tramo"] == t) & (mp["grupo"] == 0))[:2000]
+    pruebas = {"nula (B = 0)": (A0, np.zeros_like(B0)),
+               "azar (norma de " + next(iter(capas)) + ")": _capa_aleatoria(
+                   A0, B0, v_pru.lote["h5"][fs], a.semilla)}
+    pruebas.update(capas)
+    _fila(f"juzgar {c.ruta.name} {a.tramo}: {len(pru_i)} filas del ultimo "
+          f"{1 - a.entrenar:.0%} del tiempo; conjunto {a.conjunto}; capas "
+          f"{list(pruebas)}")
+    if a.fidelidad:
+        fid = Rp.fidelidad(ctx, a.fidelidad, a.semilla)
+        _fila(f"juzgar causa de candidatos distintos (h5 sin capa, vocabulario "
+              f"completo): {fid.get('causa_candidatos')}; "
+              f"cand_desde_h5 {fid.get('cand_desde_h5')}")
+    alg = SimpleNamespace(mc=a.mc, semilla=a.semilla)
+    res: dict = {"conjunto": a.conjunto, "juicios": {}}
+    for nom, (A, B_) in pruebas.items():
+        t0 = time.time()
+        j = _juzgar(alg, t, ctx, v_pru, A, B_, [float(x) for x in a.gradas.split(",")],
+                    False)
+        res["juicios"][nom] = j
+        _fila(f"juzgar {nom}: {_fmt_juicio(j)} ({time.time() - t0:.0f} s)")
+    return res
+
+
 def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("modo", choices=("rejilla", "adaptador"))
+    ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
@@ -427,6 +479,13 @@ def argumentos(argv=None):
                     help="fraccion inicial del tiempo para entrenar (adaptador) o "
                     "elegir tau (rejilla); se mide en el resto")
     ap.add_argument("--tandas", type=int, default=10)
+    ap.add_argument("--capa", action="append", help="juzgar: NOMBRE=ARCHIVO")
+    ap.add_argument("--tramo", default="pensamiento")
+    ap.add_argument("--conjunto", choices=("fijo", "emulado"), default="fijo")
+    ap.add_argument("--gradas", default="0.1,0.25,0.5,1.0")
+    ap.add_argument("--mc", type=int, default=4)
+    ap.add_argument("--fidelidad", type=int, default=200,
+                    help="juzgar: filas para medir la causa de candidatos distintos")
     ap.add_argument("--pasos", type=int, default=200, help="pasos de entrenamiento")
     ap.add_argument("--paciencia", type=int, default=None,
                     help="evaluaciones sin mejorar antes de cortar la tanda (TOML: 3)")
@@ -446,7 +505,7 @@ def main(argv=None) -> None:
     a = argumentos(argv)
     a.nombre = a.nombre or f"fuera_{a.modo}"
     t0 = time.time()
-    res = rejilla(a) if a.modo == "rejilla" else adaptador(a)
+    res = {"rejilla": rejilla, "adaptador": adaptador, "juzgar": juzgar}[a.modo](a)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)
