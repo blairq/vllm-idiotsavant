@@ -6,8 +6,9 @@ del grupo de control quedan siempre en 1), igual en los dos rangos, escrita EN E
 LUGAR entre pasos. Cada paso, antes del borrador, ``control.Vivo.armar`` copia la
 fila de cada pedido a ``tau_req`` ``[max_num_reqs + 1, P]``.
 
-Donde se aplica: en ``_walk_q4_kernel`` (``borrador_muestreo_q4.py``, constante
-``TAU``), en cada posicion j, DESPUES de las penalizaciones y de los filtros (min_p,
+Donde se aplica: en ``_walk_q4_tau_kernel`` (``borrador_muestreo_q4.py``, copia de
+``_walk_q4_kernel``, que queda como estaba), en cada posicion j, DESPUES de las
+penalizaciones y de los filtros (min_p,
 top_k, top_p, que se deciden sobre ``s / T`` sin tau) y ANTES del sorteo y del
 ``store`` de ``realized_scores``::
 

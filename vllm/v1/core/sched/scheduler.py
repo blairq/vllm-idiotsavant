@@ -1995,8 +1995,6 @@ class Scheduler(SchedulerInterface):
                     vivo_verif = (True, num_draft_tokens - (
                         scheduler_output.num_invalid_spec_tokens or {}).get(req_id, 0),
                         num_accepted)
-            if self.vivo_cuenta is not None:  # [Q4 vivo] tramo antes de esta salida
-                self.vivo_cuenta.preparar(request)
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec
                 # tokens). A stale rejection count predates the preemption
@@ -2027,6 +2025,8 @@ class Scheduler(SchedulerInterface):
                         num_accepted=num_accepted,
                         detailed=self.spec_decode_metrics_level == "detailed",
                     )
+            if self.vivo_cuenta is not None:  # [Q4 vivo] tramo antes de esta salida
+                self.vivo_cuenta.preparar(request)
 
             # Free encoder inputs only after the step has actually executed.
             if request.has_encoder_inputs:

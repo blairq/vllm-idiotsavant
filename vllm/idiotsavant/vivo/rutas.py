@@ -67,7 +67,7 @@ def _entero(v, nombre: str, lo: int, hi: int) -> int:
 
 
 def _numero(v, nombre: str) -> float:
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+    if isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v):
         raise ValueError(f"{nombre} {v!r}: va un numero finito")
     return float(v)
 

@@ -28,8 +28,9 @@ A2 (actuadores y cuentas exactas), con P = 5 y P = 7:
   pasos del motor: fin por largo, fin por parada, aborto con pasos en vuelo; la
   captura con una fila por salida contada y las del paso en vuelo como ``tirado``,
   cosechando en el paso o tarde (despues del aviso de fin);
-* tau en el recorrido del borrador (``_walk_q4_kernel`` en el interprete de Triton):
-  tau 1 da los mismos bits que sin tau; ``realized_scores`` es lo filtrado dividido
+* tau en el recorrido del borrador (``_walk_q4_tau_kernel`` en el interprete de
+  Triton): tau 1 da los mismos bits que ``_walk_q4_kernel`` (que queda byte a
+  byte); ``realized_scores`` es lo filtrado dividido
   por tau; el sorteo sale de ``softmax(realized_scores / T)`` (chi cuadrado);
 * la capa dinamica contra una referencia en numpy escrita aca (redondeo a bf16 por
   etapa); alfa 0, ranura 0 y grupo de control dan los bits de entrada;
@@ -49,8 +50,8 @@ os.environ["TRITON_INTERPRET"] = "1"
 
 import ast  # noqa: E402
 import functools
+import itertools
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -60,6 +61,8 @@ import types
 import numpy as np
 import pytest
 import torch
+
+from vllm.triton_utils import tl, triton  # noqa: E402
 
 RAIZ = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4"))
@@ -796,6 +799,7 @@ def test_cuentas_del_planificador(vivo_env, monkeypatch, P, tarde):
     c = v.estado()["cierre"]
     assert v.tiradas == tiradas and c["descartes"]["tirado"] == tiradas, c
     assert c["retenidas"] == 0 and not v._por_cerrar and c["cierra"], c
+    assert v.estado()["retener_corto"] == 0
     escritor = v.escritor
     v.captura("parar")
     escritor._hilo.join(10)
@@ -811,11 +815,58 @@ def test_cuentas_del_planificador(vivo_env, monkeypatch, P, tarde):
             assert sel.sum() == vv["pasos"][t * NG + g], (t, g)
             assert m["n_prop"][sel].sum() == vv["propuestos"][t * NG + g], (t, g)
             assert m["n_acept"][sel].sum() == vv["aceptados"][t * NG + g], (t, g)
-    grupos = {g for g in range(NG) if any(vv["pasos"][t * NG + g] for t in range(3))}
+    # el lector de la revision (vivo_revisar_corrida.py): formas del contrato (con
+    # pen_prompt y pen_cuenta) y el contador exacto con las cuentas del planificador
+    import vivo_revisar_corrida as vr
+
+    monkeypatch.setattr(vr, "H", w.spec.hidden_size)
+    for p in sorted((vivo_env / "corridas").glob("*/pasos/*")):
+        assert vr.leer_fragmento(p, P)[1] == [], p
+    ultimas = [s for s in vivo_st + [v.estadisticas()] if s is not None]
+    d_filas = sum(s.captura_filas for s in ultimas)
+    d_desc = {}
+    for s in ultimas:
+        for k, x in s.captura_descartes.items():
+            d_desc[k] = d_desc.get(k, 0) + x
+    assert d_desc.get("tirado", 0) == tiradas
+    d_otros = sum(x for k, x in d_desc.items() if k != "tirado")
+    assert vr.contador_ok(len(m), int(m["n_acept"].sum()), d_filas, sp["pasos"],
+                          sp["aceptados"], d_otros), (len(m), d_filas, d_desc, sp)
+    assert not vr.contador_ok(len(m) + 1, int(m["n_acept"].sum()), d_filas + 1,
+                              sp["pasos"], sp["aceptados"], d_otros)
+    grupos ={g for g in range(NG) if any(vv["pasos"][t * NG + g] for t in range(3))}
     fila(f"vivo planificador ok  P={P} cosecha {'tarde' if tarde else 'en el paso'}: "
          f"{sp['pasos']} pasos, {sp['propuestos']} propuestos, {sp['aceptados']} "
          f"aceptados y {entregados} tokens iguales a spec_decode y a lo entregado; "
          f"{len(m)} filas, {tiradas} tiradas; {len(grupos)} grupos")
+
+
+def test_retener_corto_deja_rastro(vivo_env, monkeypatch):
+    """Si ``RETENER`` no alcanza, las filas de salidas tiradas que ya salieron como
+    buenas se cuentan en ``retener_corto`` (``/vivo/estado``): con ``RETENER`` 0
+    todas salen al toque y cada tirada tiene que aparecer ahi."""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    from tests.v1.core.utils import create_requests, create_scheduler
+
+    from vllm.idiotsavant.vivo import control
+
+    monkeypatch.setattr(control, "RETENER", 0)
+    P = 5
+    sched = create_scheduler(async_scheduling=True, num_speculative_tokens=P,
+                             speculative_method="ngram_gpu", max_num_seqs=8)
+    reqs = create_requests(num_requests=3, max_tokens=400,
+                           req_ids=[f"chatcmpl-r{i}-0123abcd" for i in range(3)])
+    for r in reqs:
+        sched.add_request(r)
+    w = _Worker(P, 8, False, monkeypatch, semilla=3)
+    spec_st, _, _ = _correr(sched, w, {9: [reqs[0].request_id],
+                                       14: [reqs[1].request_id, reqs[2].request_id]})
+    pasos = _cuentas_spec(spec_st, P)["pasos"]
+    tiradas = sum(w.vistas.values()) - pasos
+    assert tiradas >= 2 and w.v.tiradas == tiradas
+    assert w.v.estado()["retener_corto"] == tiradas
+    fila(f"vivo retener ok  con RETENER 0, {tiradas} filas de salidas tiradas "
+         "escritas como buenas quedan en retener_corto")
 
 
 def test_registro_de_la_api(vivo_env):
@@ -989,7 +1040,11 @@ def test_rutas(vivo_env):
     assert r.status_code == 200, r.text
     assert pedidas[-1] == ("vivo_orden", ({"tipo": "captura", "accion": "iniciar",
                                            "nivel": 2},))
-    ev = json.loads((corrida.carpeta(crear=False) / "eventos.jsonl").read_text())
+    # A2: los cuerpos rechazados (400) tambien dejan su evento, con el motivo
+    evs = [json.loads(x) for x in
+           (corrida.carpeta(crear=False) / "eventos.jsonl").read_text().splitlines()]
+    assert len(evs) == 3 and all(e["resultado"]["rechazo"] for e in evs[:2])
+    ev = evs[-1]
     assert ev["motivo"] == "prueba" and ev["despues"] == {"nivel": 2}
     fila("vivo rutas ok  /vivo/estado y /vivo/captura con la clave (401 sin ella, 400 "
          "con un cuerpo malo); evento anotado")
@@ -1118,7 +1173,8 @@ def test_capa_contra_referencia_y_neutra_bit_a_bit(P):
         B[s, :r] = _grilla(g, (r, H), 1 / 16, 8).to(torch.bfloat16)
     A[5] = float("nan")  # una ranura rota: con alfa 0 no se ve
     h = _grilla(g, (n, P, H), 1 / 8, 16).to(torch.bfloat16)
-    h[0, 0, :4] = torch.tensor([-0.0, 0.0, float("inf"), -0.0])
+    # -0.0 e inf en una fila sin capa (alfa 0): tienen que salir tal cual
+    h[3, 0, :4] = torch.tensor([-0.0, 0.0, float("inf"), -0.0])
     pedido = torch.tensor([0, 1, 2, 3, -1, 4], dtype=torch.int32)
     # por ranura de pedido (la 5 es la de descarte): alfa y ranura
     alfa = torch.tensor([0.37, 1.0, 0.5, 0.0, 0.25, 0.9], dtype=torch.float32)
@@ -1223,7 +1279,7 @@ def test_ordenes_tablas_y_dos_rangos(vivo_env, monkeypatch, P):
         assert "rechazo" in a_los_dos(o), o
     # archivos que no sirven: claves, dtype, forma, H, no finitos, norma
     malos = {
-        "claves": {"A": A1, "B": B1, "C": B1},
+        "claves": {"A": A1, "B": B1, "C": B1.clone()},
         "dtype": {"A": A1.float(), "B": B1.float()},
         "forma": {"A": A1, "B": B1[:2]},
         "oculto": {"A": torch.zeros(16, 4, dtype=torch.bfloat16),
@@ -1340,16 +1396,17 @@ def test_penalizaciones_de_la_captura():
 # --- A2: tau en el recorrido del borrador (interprete de Triton) --------------------
 
 
+@triton.jit
+def _log1p(x):
+    return tl.log(1.0 + x)
+
+
 @pytest.fixture
 def _log1p_en_el_interprete(monkeypatch):
     """El interprete no tiene libdevice (``log1p`` del ruido de Gumbel): log(1 + x)
-    en su lugar, como en test_borrador_muestreo_q4_cpu.py."""
-    from vllm.triton_utils import tl, triton
+    en su lugar, como en test_borrador_muestreo_q4_cpu.py (definida a nivel de
+    modulo: el jit tiene que ver ``tl`` como global)."""
     from vllm.v1.worker.gpu.sample import gumbel
-
-    @triton.jit
-    def _log1p(x):
-        return tl.log(1.0 + x)
 
     monkeypatch.setattr(gumbel, "tldevice", types.SimpleNamespace(log1p=_log1p))
 
@@ -1411,14 +1468,17 @@ def test_tau_en_el_recorrido(_log1p_en_el_interprete, P):
     dos, tau c y temperatura T sortean igual que sin tau con temperatura c T."""
     g = torch.Generator().manual_seed(P)
     bits = lambda t: t.contiguous().view(torch.int32)  # noqa: E731
-    # 1) neutro, con penalizaciones y filtros, sorteo y greedy
-    for prob in (True, False):
+    # 1) neutro (la copia con tau 1 contra el kernel de antes), con y sin
+    # penalizaciones y filtros, sorteo y greedy
+    for prob, opciones in itertools.product((True, False), (True, False)):
         b = _Recorrido(R=6, S=P, semilla=P)
-        b.penalizar(g)
-        b.filtrar()
-        t0, r0 = b.correr(prob, True, True)
-        t1, r1 = b.correr(prob, True, True, tau=torch.ones(b.R, P))
-        assert torch.equal(t0, t1) and torch.equal(bits(r0), bits(r1)), prob
+        if opciones:
+            b.penalizar(g)
+            b.filtrar()
+        t0, r0 = b.correr(prob, opciones, opciones)
+        t1, r1 = b.correr(prob, opciones, opciones, tau=torch.ones(b.R, P))
+        assert torch.equal(t0, t1) and torch.equal(bits(r0), bits(r1)), (prob,
+                                                                          opciones)
     # 2a) greedy: el mismo camino y realized = realized sin tau / tau (float32)
     b = _Recorrido(R=6, S=P, semilla=P + 1)
     b.penalizar(g)
@@ -1446,6 +1506,31 @@ def test_tau_en_el_recorrido(_log1p_en_el_interprete, P):
                                                                    t1[2::3])
     fila(f"vivo tau ok  P={P}: tau 1 da los bits de sin tau (sorteo y greedy); "
          "realized_scores = filtrado / tau; tau c a T igual que sin tau a c T")
+
+
+_FUENTE_WALK_ORIGINAL = ("1f593884d59c4bc163f05dda43699864"
+                         "ec4268132dcc1c4bedb578699d6d2fc6")
+
+
+def test_kernel_del_recorrido_sin_tocar():
+    """``_walk_q4_kernel`` (el de la configuracion sin vivo) es el de antes del borrador
+    vivo byte a byte (sha256 del fuente desde ``def``, ded08b355d^): tau va en la
+    copia ``_walk_q4_tau_kernel``, que suma solo ``tau_ptr`` y ``tau_stride``. El PTX
+    lo compara ``ptx_triton_q4.py`` contra el registrado."""
+    import hashlib
+    import inspect
+
+    from vllm.idiotsavant import borrador_muestreo_q4 as bm
+
+    fuente = inspect.getsource(bm._walk_q4_kernel.fn)
+    fuente = fuente[fuente.index("def _walk_q4_kernel("):]
+    assert hashlib.sha256(fuente.encode()).hexdigest() == _FUENTE_WALK_ORIGINAL
+    viejo = bm._walk_q4_kernel.arg_names
+    assert bm._walk_q4_tau_kernel.arg_names == (
+        viejo[:viejo.index("num_steps")] + ["tau_ptr", "tau_stride"]
+        + viejo[viejo.index("num_steps"):])
+    fila("vivo kernel ok  _walk_q4_kernel igual al de antes byte a byte; la copia con "
+         "tau suma solo tau_ptr y tau_stride")
 
 
 def test_tau_sortea_de_la_q_registrada(_log1p_en_el_interprete):

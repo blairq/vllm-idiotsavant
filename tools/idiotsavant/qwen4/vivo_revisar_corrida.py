@@ -46,6 +46,8 @@ def contrato(p: int) -> dict:
     return {
         "h5": ((p, H), "<i2"), "cand": ((p, K), "<i4"), "unario": ((p, K), "<f2"),
         "pares": ((p, K, K), "<f2"), "punt": ((p, K), "<f4"), "borr": ((p,), "<i4"),
+        # A2: lo que leen las penalizaciones del recorrido por candidato
+        "pen_prompt": ((p, K), "|u1"), "pen_cuenta": ((p, K), "<i2"),
         "emit": ((nv,), "<i4"), "obj_ids": ((nv, K), "<i4"),
         "obj_logits": ((nv, K), "<f4"),
     }
@@ -61,6 +63,7 @@ def meta_contrato(p: int) -> list:
 FC = {"fc": ((H,), "<i2"), "fc_idx": ((2,), "<i8")}
 DESTINO = {248069: 1, 248058: 2, 248059: 1, 248068: 0}
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
+TIRADO = "captura_descartes{motivo=tirado}"
 
 
 def fila(texto: str) -> None:
@@ -126,6 +129,18 @@ def en(filas: list[dict], t: float, clave_: str) -> float:
         v = sum(x for k, x in f["valores"].items()
                 if k == clave_ or k.startswith(clave_ + "{"))
     return v
+
+
+def contador_ok(filas: int, acept: int, d_filas: float, d_pasos: float,
+                d_acept: float, d_otros: float) -> bool:
+    """Igualdad exacta (A2): las salidas que el planificador tiro (paso en vuelo al
+    terminar) no son filas sino descartes ``tirado``, y pasos y aceptados salen del
+    mismo lugar que vllm:spec_decode_*. Cada paso contado es una fila o un descarte
+    de otro motivo (``d_otros``); sin esos descartes, la suma de ``n_acept`` es la
+    de aceptados. Una captura parada con pedidos en curso descarta sus filas
+    retenidas como ``cortado`` (aca cuentan como pasos)."""
+    return (d_filas == filas and filas + d_otros == d_pasos
+            and (acept == d_acept if d_otros == 0 else acept <= d_acept))
 
 
 def main() -> None:
@@ -281,38 +296,16 @@ def main() -> None:
             d_filas += en(s, t1 + 2, "captura_filas") - en(s, t0, "captura_filas")
             d_desc += (en(s, t1 + 2, "captura_descartes")
                        - en(s, t0, "captura_descartes"))
-        frac_f = n / d_pasos if d_pasos else 0
-        frac_a = total["acept"] / d_acept if d_acept else 0
-        # Con planificacion asincrona el paso que estaba en vuelo cuando un pedido
-        # termino se verifica (y puede quedar como fila) pero el planificador lo
-        # tira y el contador tampoco lo cuenta. Casi siempre vuelve sin muestra y no
-        # se une: medido 2 filas de mas en 180 pedidos. Tope ajustado: 1 % de los
-        # pedidos terminados en la ventana + 2. PROVISORIO: cuando la captura
-        # excluya esas filas (pedido al paquete de actuadores, A2), volver a exigir
-        # filas == pasos y n_acept == aceptados.
-        terminados = 0
-        ruta_p = c / "pedidos.jsonl"
-        if ruta_p.is_file():
-            for linea in ruta_p.read_text().splitlines():
-                try:
-                    fin_p = json.loads(linea).get("fin") or 0
-                except ValueError:
-                    continue
-                terminados += any(x["inicio"] <= fin_p <= (x["fin"] or s[-1]["t"]) + 2
-                                  for x in caps)
-        de_mas = n - d_pasos
-        acept_de_mas = total["acept"] - d_acept
-        tope = int(0.01 * terminados) + 2
-        ok = (d_filas == n and 0 <= de_mas <= tope
-              and 0 <= acept_de_mas <= de_mas * P)
+        d_tirado = sum(en(s, t1 + 2, TIRADO) - en(s, t0, TIRADO)
+                       for x in caps
+                       for t0, t1 in [(x["inicio"], x["fin"] or s[-1]["t"])])
+        d_otros = d_desc - d_tirado
+        ok = contador_ok(n, total["acept"], d_filas, d_pasos, d_acept, d_otros)
         bien &= ok
         fila(f"contador {'ok ' if ok else 'MAL'} filas {n} (captura_filas en la serie "
-             f"{d_filas:.0f}) de {d_pasos:.0f} pasos ({100 * frac_f:.1f} %); "
-             f"n_acept {total['acept']} de {d_acept:.0f} aceptados "
-             f"({100 * frac_a:.1f} %); filas de mas {de_mas:.0f} (pasos en vuelo al "
-             f"terminar, tope {tope}: 1 % de {terminados} pedidos terminados en la "
-             f"ventana + 2, provisorio), "
-             f"aceptados de mas {acept_de_mas:.0f}; descartes {d_desc:.0f}")
+             f"{d_filas:.0f}) + descartes {d_otros:.0f} = {n + d_otros:.0f} de "
+             f"{d_pasos:.0f} pasos; n_acept {total['acept']} de {d_acept:.0f} "
+             f"aceptados; tiradas (fuera, no son pasos) {d_tirado:.0f}")
     else:
         fila("contador ··· sin serie o sin capturas en la ficha")
     for nombre in ("pedidos.jsonl", "eventos.jsonl"):

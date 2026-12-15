@@ -632,7 +632,7 @@ def orden(p: Panel, k: str, tipo: str, cuerpo: dict) -> dict:
         r = http(f"/vivo/{tipo}", k, {**cuerpo, "motivo": "vivo_engine actuadores"})
     except urllib.error.HTTPError as e:
         p.anotar(f"orden        MAL {tipo} {cuerpo}: {e.code} {e.read()[:300]!r}")
-        raise SystemExit(f"orden {tipo} rechazada")
+        raise SystemExit(f"orden {tipo} rechazada") from None
     res = r.get("resultados", [])
     sumas = [x.get("suma") for x in res]
     ok = len(sumas) == 2 and sumas[0] == sumas[1] and all(
@@ -656,6 +656,16 @@ def _huella(r: dict) -> str:
                           .encode()).hexdigest()[:16]
 
 
+def _ajenos(antes: dict, despues: dict) -> int:
+    """Pedidos que no son el medido y tocaron el intervalo: los que terminaron en
+    el (``vllm:request_success`` menos el propio) y los que estaban corriendo al
+    empezar o al terminar."""
+    hechos = vivo_carga.delta(antes, despues, "vllm:request_success_total")
+    corriendo = (vivo_carga.suma(antes, "vllm:num_requests_running")
+                 + vivo_carga.suma(despues, "vllm:num_requests_running"))
+    return int(max(hechos - 1, 0) + corriendo)
+
+
 def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
           etiqueta: str, semilla: int = 4321) -> dict:
     """Cada caso con cada id de cada grupo, de a uno, con semilla fija. Devuelve
@@ -665,10 +675,25 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
     for grupo, xs in ids.items():
         for x in xs:
             for i, caso in enumerate(casos):
-                antes = vivo_carga.metricas(URL)
-                r, motivo = vivo_carga.un_pedido(URL, k, caso, semilla + i,
-                                                 cabeceras={"X-Request-Id": x})
-                despues = vivo_carga.metricas(URL)
+                # Las cuentas son las del intervalo: un pedido ajeno en el medio
+                # (chequeo de salud, otro cliente) las ensucia. Se repite el pedido
+                # (misma semilla e id) hasta que el intervalo sea solo suyo.
+                for intento in range(1, 6):
+                    antes = vivo_carga.metricas(URL)
+                    r, motivo = vivo_carga.un_pedido(URL, k, caso, semilla + i,
+                                                     cabeceras={"X-Request-Id": x})
+                    despues = vivo_carga.metricas(URL)
+                    ajenos = _ajenos(antes, despues)
+                    if not ajenos:
+                        break
+                    p.anotar(f"ajenos       {etiqueta} {grupo} {caso} {x}: {ajenos} "
+                             f"pedidos ajenos en el intervalo (intento {intento}); "
+                             "se repite")
+                    time.sleep(2)
+                else:
+                    p.anotar(f"ajenos       MAL {etiqueta} {grupo} {caso} {x}: 5 "
+                             "intentos con pedidos ajenos en el intervalo")
+                    r["mal"], motivo = True, "pedidos ajenos en el intervalo"
                 tr = {}
                 for t in vivo_carga.TRAMOS:
                     tr[t] = tuple(int(vivo_carga.delta(
@@ -745,7 +770,8 @@ def actuadores(a: argparse.Namespace, p: Panel) -> None:
     ids = {"vivo": viv, "control": con}
     p.anotar(f"estado       ok  P {P}, oculto {oculto}, control "
              f"{est['control_por_ciento']} %, tau instalada "
-             f"{est.get('tau_instalada')}, tope de norma {est.get('tope_norma')}; ids vivo {viv}, control {con}")
+             f"{est.get('tau_instalada')}, tope de norma {est.get('tope_norma')}; "
+             f"ids vivo {viv}, control {con}")
     casos = ["razonamiento", "chat", "herramienta"]
     p.etapa("base (neutro)", 1800)
     orden(p, k, "neutro", {})

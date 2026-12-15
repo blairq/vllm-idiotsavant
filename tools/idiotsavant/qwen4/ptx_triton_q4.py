@@ -7,7 +7,10 @@ variantes que se sirven del recorrido propio (K=16 candidatos, 7 pasos, un warp)
 para comparar, ``_selector_walk_kernel`` de vLLM con la misma forma; guarda cada PTX
 en ``docs/idiotsavant/qwen4/ptx/borrador_muestreo_q4_<variante>_sm86.ptx`` y da
 por variante: registros, derrame y shared de ``ptxas -v``, lineas del PTX e
-instrucciones por operacion (las 12 mas frecuentes).
+instrucciones por operacion (las 12 mas frecuentes). Antes de escribirlo compara el
+sha256 de cada PTX con el registrado en git (HEAD): una variante ya registrada que
+cambia da MAL (los kernels que ya sirven quedan byte a byte; las variantes del
+borrador vivo van en la copia ``_walk_q4_tau_kernel``).
 
     lanzar_q4.py herramienta ptx_triton --fondo
 
@@ -15,6 +18,7 @@ Filas ``fila ptxt ...``; la ultima, ``fila ptx_triton ok|MAL``.
 """
 
 import collections
+import hashlib
 import os
 import pathlib
 import re
@@ -83,6 +87,21 @@ def _ptxas(ptx: str, nombre: str) -> str:
                     or "spill" in x)
 
 
+def _contra_registrada(nombre: str, ruta: pathlib.Path, ptx: str) -> None:
+    """sha256 del PTX nuevo contra el registrado en git (HEAD). Una variante que ya
+    estaba registrada y cambia es MAL: los kernels que ya sirven no se tocan."""
+    rel = ruta.relative_to(RAIZ).as_posix()
+    r = subprocess.run(["git", "-C", str(RAIZ), "show", f"HEAD:{rel}"],
+                       capture_output=True)
+    nuevo = hashlib.sha256(ptx.encode()).hexdigest()[:16]
+    if r.returncode != 0:
+        fila(f"{nombre}: sha256 {nuevo}, variante nueva (sin PTX registrado)")
+        return
+    viejo = hashlib.sha256(r.stdout).hexdigest()[:16]
+    fila(f"{nombre}: sha256 {nuevo}, registrado {viejo}: "
+         f"{'igual byte a byte' if nuevo == viejo else 'DISTINTO'}", nuevo != viejo)
+
+
 def main() -> int:
     os.environ.pop("TRITON_INTERPRET", None)
     import triton
@@ -101,18 +120,23 @@ def main() -> int:
         "penal_greedy": (bm._walk_q4_kernel,
                          {"num_steps": PASOS, "top_k": K, "BLOCK_K": K, "BLOCK_S": 8,
                           "SAMPLE_PROBABILISTIC": False, "USE_FP64": False,
-                          "PENALTIES": True, "FILTERS": False, "TAU": False}),
+                          "PENALTIES": True, "FILTERS": False}),
         "penal_filtros_sorteo": (bm._walk_q4_kernel,
                                  {"num_steps": PASOS, "top_k": K, "BLOCK_K": K,
                                   "BLOCK_S": 8, "SAMPLE_PROBABILISTIC": True,
                                   "USE_FP64": False, "PENALTIES": True,
-                                  "FILTERS": True, "TAU": False}),
-        # borrador vivo: la tabla tau por pedido y posicion
-        "penal_filtros_sorteo_tau": (bm._walk_q4_kernel,
+                                  "FILTERS": True}),
+        # borrador vivo: la copia con la tabla tau por pedido y posicion
+        "penal_filtros_sorteo_tau": (bm._walk_q4_tau_kernel,
                                      {"num_steps": PASOS, "top_k": K, "BLOCK_K": K,
                                       "BLOCK_S": 8, "SAMPLE_PROBABILISTIC": True,
                                       "USE_FP64": False, "PENALTIES": True,
-                                      "FILTERS": True, "TAU": True}),
+                                      "FILTERS": True}),
+        "tau_sin_opciones": (bm._walk_q4_tau_kernel,
+                             {"num_steps": PASOS, "top_k": K, "BLOCK_K": K,
+                              "BLOCK_S": 8, "SAMPLE_PROBABILISTIC": True,
+                              "USE_FP64": False, "PENALTIES": False,
+                              "FILTERS": False}),
         "original_sorteo": (d2._selector_walk_kernel,
                             {"num_steps": PASOS, "top_k": K, "BLOCK_K": K,
                              "SAMPLE_PROBABILISTIC": True, "USE_FP64": False}),
@@ -135,6 +159,7 @@ def main() -> int:
             continue
         ptx = k.asm["ptx"]
         ruta = DESTINO / f"borrador_muestreo_q4_{nombre}_sm86.ptx"
+        _contra_registrada(nombre, ruta, ptx)
         ruta.write_text(ptx)
         c = cuenta(ptx)
         flotante = sum(v for op, v in c.items()

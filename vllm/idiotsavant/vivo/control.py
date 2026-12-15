@@ -194,7 +194,8 @@ def posiciones(speculator=None, vllm_config=None) -> int:
 
 
 def _tau_instalada() -> bool:
-    """El recorrido del borrador con tau (``borrador_muestreo_q4``, ``TAU``)."""
+    """El recorrido del borrador con tau (``borrador_muestreo_q4``,
+    ``_walk_q4_tau_kernel``)."""
     from vllm.idiotsavant import borrador_muestreo_q4
 
     return borrador_muestreo_q4.tau_installed()
@@ -261,6 +262,11 @@ class Vivo:
         # planificador conto esa salida.
         self._k: dict[str, int] = {}
         self._retenidas: dict[str, deque] = {}
+        # por pedido, la ultima k que salio al escritor antes del fin (``_retener``)
+        self._salio: dict[str, int] = {}
+        # filas que salieron como buenas y el planificador tiro: RETENER no alcanzo
+        # (``/vivo/estado`` ``retener_corto``; tendria que quedar en 0)
+        self.retener_corto = 0
         self._desalineados: set[str] = set()
         self._terminados: dict[str, int] = {}
         self._por_cerrar: deque = deque()
@@ -369,6 +375,12 @@ class Vivo:
     def _cerrar(self, req_id: str, contados: int) -> None:
         visto = self._k.pop(req_id, 0)
         self.tiradas += max(0, visto - contados)
+        salio = self._salio.pop(req_id, 0)
+        if salio > contados:
+            self.retener_corto += salio - contados
+            log.warning("[Q4 VIVO] %s: %d filas ya escritas como buenas eran de "
+                        "salidas tiradas (RETENER = %d no alcanzo)", req_id,
+                        salio - contados, RETENER)
         desalineado = req_id in self._desalineados
         self._desalineados.discard(req_id)
         salen = []
@@ -391,11 +403,14 @@ class Vivo:
         cuando el pedido termino (hasta dos con la planificacion asincrona: un
         aborto se procesa justo antes de ``update_from_output``), y eso se sabe
         recien con el aviso de fin (``quitar``). Con mas de ``RETENER`` retenidas,
-        la mas vieja ya no puede ser de esas: sale al escritor."""
+        la mas vieja ya no deberia ser de esas: sale al escritor. Si al cerrar
+        resulta que si lo era, queda en ``retener_corto``."""
         q = self._retenidas.setdefault(req_id, deque())
         q.append((k, fila))
         while len(q) > RETENER:
-            salen.append(q.popleft()[1])
+            k_viejo, vieja = q.popleft()
+            self._salio[req_id] = k_viejo
+            salen.append(vieja)
 
     def _escribir(self, filas: list) -> None:
         if not filas:
@@ -786,7 +801,7 @@ class Vivo:
         if tipo == "alfa":
             ts = self._tramos(o)
             a = o.get("alfa")
-            if isinstance(a, bool) or not isinstance(a, (int, float)) or not (
+            if isinstance(a, bool) or not isinstance(a, int | float) or not (
                     0.0 <= float(a) <= 1.0):
                 raise Rechazo(f"alfa {a!r}: va de 0 a 1")
             a = float(np.float32(a))
@@ -934,6 +949,8 @@ class Vivo:
             # salidas verificadas que el worker vio y el planificador tiro (pedido
             # ya terminado): no estan en las metricas ni en la captura
             "salidas_tiradas": self.tiradas,
+            # filas escritas como buenas de salidas tiradas (RETENER no alcanzo)
+            "retener_corto": self.retener_corto,
             "cierre": self._cierre() if self.principal else None,
             "captura": {
                 "nivel": self.nivel,
