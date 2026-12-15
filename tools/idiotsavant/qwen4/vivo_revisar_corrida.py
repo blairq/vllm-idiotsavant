@@ -65,6 +65,32 @@ def opcionales_minp(p: int) -> dict:
     return {"minp_m": ((p,), "<f4")}
 
 
+def regla_rechazo(lse: np.ndarray, emi: np.ndarray, clp: np.ndarray,
+                  verif: np.ndarray, greedy: np.ndarray,
+                  n_prop: np.ndarray) -> dict[str, int]:
+    """Regla de ``obj_lse``/``obj_emit``/``obj_cand_lp`` por fila, separando las
+    filas greedy (temp 0: el rechazo no calcula lse ni q en las posiciones con
+    borrador; solo la fila extra trae lse). En las emitidas: lse y logit finitos y
+    logit <= lse; fuera de lo emitido, logit NaN; ``obj_cand_lp`` <= 0 donde es
+    finita. Filas enteras en NaN: la verificacion no paso por el rechazo (``sin``).
+    Devuelve posiciones y fuera de regla de las filas con sorteo y de las greedy,
+    filas greedy, ``sin`` y filas con borrador verificado y ``obj_cand_lp`` todo
+    en NaN (con sorteo y greedy)."""
+    greedy = np.asarray(greedy, bool)
+    sin = np.isnan(lse).all(axis=1)
+    v = verif & ~sin[:, None]
+    bien = np.isfinite(lse) & np.isfinite(emi) & (emi <= lse + 1e-3)
+    mal = ((v & ~bien) | (~verif & ~sin[:, None] & ~np.isnan(emi))).sum(axis=1)
+    mal = mal + (np.nan_to_num(clp, nan=-1.0) > 1e-4).sum(axis=(1, 2))
+    pos = v.sum(axis=1)
+    lp_nan = np.isnan(clp).all(axis=(1, 2)) & ~sin & (np.asarray(n_prop) > 0)
+    s, g = ~greedy, greedy
+    return {"pos": int(pos[s].sum()), "mal": int(mal[s].sum()),
+            "pos_greedy": int(pos[g].sum()), "mal_greedy": int(mal[g].sum()),
+            "filas_greedy": int((g & ~sin).sum()), "sin": int(sin.sum()),
+            "lp_nan": int((lp_nan & s).sum()), "lp_nan_greedy": int((lp_nan & g).sum())}
+
+
 def revisar_minp(mm: np.ndarray, grupo: np.ndarray) -> tuple[int, int, int]:
     """Filas de ``minp_m`` [N, P]: fuera de [1, 16] o no finitas, con algun
     multiplicador != 1, y de esas las del grupo de control (1; van 0)."""
@@ -316,6 +342,8 @@ def main() -> None:
                  rech_mal=0, rech_sin=0, rech_lp_nan=0, rech_q=0, blk_filas=0,
                  blk_mal=0, cand_rep=0, dq_sin_rep=0.0, dq_con_rep=0.0,
                  blk_greedy=0, blk_sin_c=0, blk_menos_inf=0, blk_sin_borr=0,
+                 rech_pos_greedy=0, rech_mal_greedy=0, rech_filas_greedy=0,
+                 rech_lp_nan_greedy=0,
                  minp_frag=0, minp_filas=0, minp_mal=0, minp_no1=0,
                  minp_control_no1=0)
     por_tramo = np.zeros(3, np.int64)
@@ -363,21 +391,13 @@ def main() -> None:
             # Filas enteras en NaN: la verificacion no paso por el rechazo.
             lse = np.asarray(arr["obj_lse"][:k])
             emi = np.asarray(arr["obj_emit"][:k])
-            sin = np.isnan(lse).all(axis=1)
-            v = verif & ~sin[:, None]
-            bien_v = np.isfinite(lse) & np.isfinite(emi) & (emi <= lse + 1e-3)
-            total["rech_frag"] += 1
-            total["rech_sin"] += int(sin.sum())
-            total["rech_pos"] += int(v.sum())
-            total["rech_mal"] += int((v & ~bien_v).sum())
-            total["rech_mal"] += int((~verif & ~sin[:, None] & ~np.isnan(emi)).sum())
-            # log p procesada en los candidatos: <= 0 donde es finita; filas con
-            # borrador verificado y todo NaN (candidatos distintos o sin draft_logits)
             clp = np.asarray(arr["obj_cand_lp"][:k])
-            total["rech_mal"] += int((np.nan_to_num(clp, nan=-1.0) > 1e-4).sum())
+            sin = np.isnan(lse).all(axis=1)
+            r_ = regla_rechazo(lse, emi, clp, verif, m["temp"] == 0, npr)
+            total["rech_frag"] += 1
+            for c_, v_ in r_.items():
+                total[f"rech_{c_}"] += v_
             con_borr = ~sin & (npr > 0)
-            total["rech_lp_nan"] += int((np.isnan(clp).all(axis=(1, 2))
-                                         & con_borr).sum())
             qlse = np.asarray(arr["bor_lse"][:k])
             total["rech_q"] += int(np.isfinite(qlse[:, 0][con_borr]).sum())
             # regla block con c, R y u del kernel contra n_acept (filas con c: no
@@ -459,12 +479,16 @@ def main() -> None:
     if total["rech_frag"]:
         ok = total["rech_mal"] == 0 and total["rech_pos"] > 0
         bien &= ok
-        fila(f"rechazo {'ok ' if ok else 'MAL'} {total['rech_pos']} posiciones "
-             f"emitidas con obj_lse y obj_emit finitos y obj_emit <= obj_lse, "
-             f"obj_cand_lp <= 0; {total['rech_mal']} fuera de regla, "
-             f"{total['rech_sin']} filas sin datos del rechazo, "
-             f"{total['rech_lp_nan']} con obj_cand_lp en NaN, {total['rech_q']} con "
-             f"bor_lse; en {total['rech_frag']} fragmentos")
+        fila(f"rechazo {'ok ' if ok else 'MAL'} filas con sorteo: {total['rech_mal']} "
+             f"fuera de regla de {total['rech_pos']} posiciones emitidas (obj_lse y "
+             f"obj_emit finitos, obj_emit <= obj_lse, obj_cand_lp <= 0)")
+        fila(f"rechazo ··· {total['rech_sin']} filas sin datos del rechazo, "
+             f"{total['rech_lp_nan']} con sorteo con obj_cand_lp en NaN, "
+             f"{total['rech_q']} con bor_lse; {total['rech_frag']} fragmentos")
+        fila(f"rechazo ··· greedy aparte: {total['rech_filas_greedy']} filas, "
+             f"{total['rech_mal_greedy']} de {total['rech_pos_greedy']} posiciones "
+             f"sin lse (no lo calcula el rechazo greedy), "
+             f"{total['rech_lp_nan_greedy']} con obj_cand_lp en NaN")
         # una fila con sorteo sin c es un hueco de la captura
         ok = (total["blk_mal"] == 0 and total["blk_filas"] > 0
               and total["blk_sin_c"] == 0)

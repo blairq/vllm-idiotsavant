@@ -563,6 +563,27 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
     monkeypatch.setattr(vr, "FC", {"fc": ((spec.hidden_size,), "<i2"),
                                    "fc_idx": ((2,), "<i8")})
     assert vr.leer_fragmento(pasos[0], P)[1] == []
+    # regla del rechazo del revisor: las filas de esta captura (con sorteo) dentro
+    # de regla; una greedy (lse solo en la fila extra) va aparte y no es MAL; una
+    # con sorteo y un logit emitido > lse si
+    va = np.isnan(a["obj_lse"]).all(axis=1)
+    ver = np.arange(V)[None, :] < m["n_emit"].astype(int)[:, None]
+    r_ = vr.regla_rechazo(a["obj_lse"], a["obj_emit"], a["obj_cand_lp"], ver,
+                          m["temp"] == 0, m["n_prop"])
+    assert r_["mal"] == 0 and r_["pos"] == int(ver[~va].sum()) and r_["sin"] == 1
+    assert r_["filas_greedy"] == 0
+    lse_g = np.full((2, V), np.nan, np.float32)
+    emi_g = np.full((2, V), np.nan, np.float32)
+    lse_g[:, V - 1], emi_g[:, :2] = 5.0, 1.0     # greedy: 2 emitidas, lse solo al final
+    lse_g[1], emi_g[1, 1] = 5.0, 9.0             # con sorteo: logit > lse
+    clp_g = np.full((2, P, 16), np.nan, np.float32)
+    ver_g = np.zeros((2, V), bool)
+    ver_g[:, :2] = True
+    r_ = vr.regla_rechazo(lse_g, emi_g, clp_g, ver_g, np.array([True, False]),
+                          np.array([P, P]))
+    assert (r_["mal_greedy"], r_["pos_greedy"], r_["filas_greedy"]) == (2, 2, 1)
+    assert (r_["mal"], r_["pos"]) == (1, 2)
+    assert (r_["lp_nan"], r_["lp_nan_greedy"]) == (1, 1)
     # fila minp del revisor: lo de esta captura (grupos de A y B) y casos malos
     assert vr.revisar_minp(a["minp_m"], m["grupo"]) == (
         0, 3, int((m["grupo"] == opciones.CONTROL).sum()))
