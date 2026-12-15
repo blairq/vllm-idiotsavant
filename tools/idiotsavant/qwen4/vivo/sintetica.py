@@ -120,32 +120,89 @@ def _procesar(lg, cuenta, temp, top_k, top_p, min_p, rep, frec, pres):
     return p
 
 
-def _bloque(p, cand, q, x, rng) -> int:
+def _bloque(p, cand, q, x, rng):
     """El rechazo block del kernel, sorteado: p [P + 1, V], q [P, K] sobre
-    cand [P, K],
-    x [P] tokens. Devuelve los aceptados."""
+    cand [P, K], x [P] tokens. Devuelve (aceptados, c [P], R [P], u [P]) con los
+    nombres del kernel: c = ``cumulative_log_p`` tras el token i, R = masa
+    residual que usa el paso i (NaN en el ultimo) y u el uniforme del paso i."""
     V, NP = p.shape[1], len(x)
     qf = np.zeros((NP, V))
     for j in range(NP):
         np.add.at(qf[j], cand[j], q[j])
     c = 0.0
+    cs = np.zeros(NP)
     r = np.zeros(NP)
     for i in range(NP):
         with np.errstate(divide="ignore"):
             d = np.log(p[i, x[i]]) - np.log(qf[i, x[i]])
         c = -np.inf if np.isnan(d) else min(c + d, 0.0)
+        cs[i] = c
         r[i] = np.exp(c)
     acept = 0
+    Rs = np.full(NP, np.nan)
+    us = np.zeros(NP)
     for i in range(NP):
         if i < NP - 1:
             R = np.maximum(r[i] * p[i + 1] - qf[i + 1], 0).sum()
+            Rs[i] = R
             den = R + 1 - r[i]
             h = R / den if den > 0 else 1.0
         else:
             h = r[i]
-        if rng.random() <= h:
+        us[i] = rng.random()
+        if us[i] <= h:
             acept = i + 1
-    return acept
+    return acept, cs, Rs, us
+
+
+def _remuestreo(p, cand, q, acept: int, cs) -> np.ndarray:
+    """De donde sale el token emitido tras ``acept`` aceptados, como
+    ``_resample_kernel``: en el rechazo, el residual max(e^c p - q, 0) (c del
+    prefijo aceptado, 0 si no hubo), normalizado; sin rechazo (bonus), p."""
+    NP = len(cand)
+    if acept >= NP:
+        return p[NP]
+    qf = np.zeros(p.shape[1])
+    np.add.at(qf, cand[acept], q[acept])
+    r = np.exp(cs[acept - 1]) if acept > 0 else 1.0
+    res = np.maximum(r * p[acept] - qf, 0.0)
+    s = res.sum()
+    return res / s if s > 0 else p[acept]
+
+
+# Normalizador de los logits procesados de la sintetica (la p es exp(l - LSE)): uno
+# distinto de 0 para que el lector tenga que restarlo.
+LSE_SINT = 5.0
+
+
+def formas_rechazo(P: int) -> dict:
+    """Arreglos opcionales del muestreo por rechazo (los que pidio B al servidor):
+    ``obj_lse``/``obj_emit`` [P+1] (lse de los logits procesados y logit procesado
+    del emitido), ``obj_cand_lp`` [P, K] (log p procesada en los candidatos del
+    borrador de cada fila verificada), ``rch_c``/``rch_r``/``rch_u`` [P] (c, R y u
+    del kernel por paso) y ``bor_lse`` [P] (lse de ``draft_logits / T``)."""
+    f4 = np.dtype("<f4")
+    return {"obj_lse": ((P + 1,), f4), "obj_emit": ((P + 1,), f4),
+            "obj_cand_lp": ((P, K), f4), "rch_c": ((P,), f4), "rch_r": ((P,), f4),
+            "rch_u": ((P,), f4), "bor_lse": ((P,), f4)}
+
+
+def _del_rechazo(pfull, cand, punt, temp, emit, cs, Rs, us) -> dict:
+    P = len(cand)
+    with np.errstate(divide="ignore"):
+        lp = np.log(pfull)
+    lse = np.full((1, P + 1), LSE_SINT, np.float32)
+    emi = np.full((1, P + 1), np.nan, np.float32)
+    for j, t in enumerate(emit):
+        emi[0, j] = lp[j, int(t)] + LSE_SINT
+    clp = np.take_along_axis(lp[:P], cand.astype(np.int64), 1).astype(np.float32)
+    s = punt.astype(np.float64) / temp
+    m = np.where(np.isfinite(s), s, -np.inf).max(-1, keepdims=True)
+    blse = (m[:, 0] + np.log(np.where(np.isfinite(s), np.exp(s - m), 0.0).sum(-1)))
+    return {"obj_lse": lse, "obj_emit": emi, "obj_cand_lp": clp[None],
+            "rch_c": cs.astype(np.float32)[None], "rch_r": Rs.astype(np.float32)[None],
+            "rch_u": us.astype(np.float32)[None],
+            "bor_lse": blse.astype(np.float32)[None]}
 
 
 def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
@@ -175,7 +232,7 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
     W = [rng.normal(0, 1.0, (4, H)).astype(np.float32) for _ in desvio]
     for t_, tn_ in enumerate(leer.TRAMOS):  # la capa "oraculo": h_obj = h + (hU)W
         guardar_capa(salida / "sintetica" / f"desvio_{tn_}.safetensors", U[t_], W[t_])
-    formas = captura.formas(H, P)
+    formas = {**formas_rechazo(P), **captura.formas(H, P)}
     t_ini = 1_700_000_000.0
     hist: dict[int, Counter] = {}
     ult: dict[int, int] = {}
@@ -254,8 +311,8 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
             pfull = np.stack([_procesar(lg[j:j + 1], cuentas[j], temp, top_k, top_p,
                                         min_p, rep, frec, pres)[0]
                              for j in range(P + 1)])
-            acept = _bloque(pfull, cand, q, borr, rng)
-            sig = int(rng.choice(V, p=pfull[acept]))
+            acept, cs, Rs, us = _bloque(pfull, cand, q, borr, rng)
+            sig = int(rng.choice(V, p=_remuestreo(pfull, cand, q, acept, cs)))
             emit = list(borr[:acept]) + [sig]
             oi = np.argsort(-lg, -1, kind="stable")[:, :K]
             ol = np.take_along_axis(lg, oi, -1).astype(np.float32)
@@ -273,8 +330,10 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
                     "alfa": 0.0, "tau": np.ones(P, np.float32), "temp": temp,
                     "top_k": top_k, "top_p": top_p, "min_p": min_p, "rep": rep,
                     "frec": frec, "pres": pres}
-            lotes.append(captura.unir(prop, P, acept + 1, np.array(emit),
-                                      oi.astype(np.int32), ol))
+            fila = captura.unir(prop, P, acept + 1, np.array(emit),
+                                oi.astype(np.int32), ol)
+            fila.update(_del_rechazo(pfull, cand, punt, temp, emit, cs, Rs, us))
+            lotes.append(fila)
             hist[p].update(int(t) for t in emit)
             ult[p] = int(emit[-1])
             hechos[p] += 1

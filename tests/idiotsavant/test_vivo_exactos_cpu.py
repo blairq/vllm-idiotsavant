@@ -38,6 +38,7 @@ sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4"))
 
 from vivo import cabeza as C  # noqa: E402
 from vivo import controlador as Ct  # noqa: E402
+from vivo import fuera_de_linea as Fl  # noqa: E402
 from vivo import informe as I  # noqa: E402
 from vivo import leer, sintetica  # noqa: E402
 from vivo import reproducir as Rp  # noqa: E402
@@ -192,6 +193,35 @@ def test_nulas(corrida):
     assert (tok[ok] <= blk[ok] + 1e-12).all()
     fila(f"vivo nulas P={P}: capa nula y tau registrada = sin cambios exacto (tres "
          f"cotas y texto emitido); token <= block en {int(ok.sum())} posiciones")
+
+
+def test_rechazo_registrado(corrida):
+    """Con lo que registra el rechazo (c, R y u del kernel; p procesada en los
+    candidatos; lse de q): la regla de ``_rejection_kernel`` reproduce cada
+    aceptacion sin una discrepancia, y nuestra c, nuestra R y el lse de nuestra q
+    son las del generador; ``objetivo`` usa la p registrada y no reconstruye."""
+    res = Fl.rechazo(Fl.argumentos(["rechazo", str(corrida), "--nombre", "rech"]))
+    assert res["regla"]["discrepancias"] == 0, res["regla"]
+    for k in ("c", "R", "lse_q"):
+        assert res[k]["comparadas"] > 0, (k, res[k])
+        assert res[k]["filas_con_dif"] == 0 and res[k]["finita_en_una_sola"] == 0, (
+            k, res[k])
+    assert res["fuentes"]["p_en_candidatos"].startswith("registrada"), res["fuentes"]
+    assert res["fuentes"]["penalizaciones"].startswith("registradas")
+    lote = leer.Corrida(corrida).lote(Rp.SIN_H5)
+    ctx = Rp.Contexto(lote)
+    P = lote["cand"].shape[1]
+    reg = ctx.obj.registrada[:, :P]
+    assert reg[ctx.valido].all()
+    clp = lote["obj_cand_lp"].astype(np.float64)
+    pv = np.take_along_axis(ctx.obj.p[:, :P], np.zeros_like(lote["cand"][..., :1],
+                                                          np.int64), -1)[..., 0]
+    assert np.array_equal(pv, np.exp(clp[..., 0])), "p del primer candidato"
+    fila(f"vivo rechazo registrado P={P}: regla del kernel = n_acept en "
+         f"{res['regla']['filas']} filas; c max dif {res['c']['max_dif']:.1e}, R "
+         f"{res['R']['max_dif']:.1e}, lse de q {res['lse_q']['max_dif']:.1e}; "
+         f"con nuestra c y R {res['con_nuestra_c_y_R']['discrepancias']} "
+         f"discrepancias")
 
 
 def test_capa_referencia():

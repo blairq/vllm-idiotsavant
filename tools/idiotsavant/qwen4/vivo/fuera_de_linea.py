@@ -492,13 +492,15 @@ def texto_modo(a) -> dict:
     ped = m["pedido"].astype(np.int64)
     t0 = time.time()
     xt = T.texto(ctx)
+    fuentes = _fila_fuentes(ctx, "texto")
     vivo = (m["grupo"] == 0) & ctx.valido & (m["pedido"] >= 0)
     r0 = T.evaluar(ctx, None, vivo, xt)
     real = np.stack([(m["n_acept"] > j) for j in range(P)], 1).astype(np.float64)
     n = m["n_prop"].astype(np.int64)
     dentro = np.arange(P)[None] < n[:, None]
     completa = ~np.isnan(r0["block"]).any(1)
-    res: dict = {"filas": int(vivo.sum()), "cobertura": {}, "sin_cambios": {}}
+    res: dict = {"filas": int(vivo.sum()), "cobertura": {}, "sin_cambios": {},
+                 "fuentes": fuentes}
     for t, tn in enumerate(TRAMOS):
         s = vivo & (m["tramo"] == t)
         if not s.any():
@@ -587,6 +589,7 @@ def posicion0(a) -> dict:
                       anclas_=C.anclas(m, lote["emit"]))
     t0 = time.time()
     xt = T.texto(ctx)
+    fuentes = _fila_fuentes(ctx, "posicion0")
     base = ctx.valido & (m["pedido"] >= 0)
     r0 = T.evaluar(ctx, None, base, xt)
     av = r0["token"][:, 0]
@@ -596,7 +599,7 @@ def posicion0(a) -> dict:
     x0 = xt[0][:, 0]
     igual = x0 == lote["borr"][:, 0]
     cola = ctx.obj.cola_conocida[:, 0]
-    res: dict = {"filas": int(base.sum()), "con_a": int(sel.sum()),
+    res: dict = {"filas": int(base.sum()), "con_a": int(sel.sum()), "fuentes": fuentes,
                  "sin_p_del_emitido": int((base & np.isnan(av)).sum()),
                  "info": r0["info"]}
 
@@ -721,10 +724,211 @@ def _contraejemplos(ctx, lote, sel, av, acc, xt, n: int) -> dict:
     return {"total": int(len(malas)), "filas": filas}
 
 
+def _fila_fuentes(ctx, modo: str) -> dict:
+    f = Rp.fuentes(ctx)
+    _fila(f"{modo} fuentes: " + "; ".join(f"{k} {v}" for k, v in f.items()))
+    return f
+
+
+def _h_kernel(c, R, n):
+    """h por paso como ``_rejection_kernel`` (block): [F, P] desde c y R
+    registrados; ``n`` [F] borradores verificados."""
+    F, P = c.shape
+    r = np.exp(c)
+    den = R + 1.0 - r
+    valido = ~np.isnan(R) & ~np.isnan(r)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        hm = np.where(valido, np.where(den > 0, R / np.where(den > 0, den, 1.0), 1.0),
+                      0.0)
+    j = np.arange(P)[None]
+    ult = np.where(np.isnan(r), 0.0, r)
+    return np.where(j < n[:, None] - 1, hm, np.where(j == n[:, None] - 1, ult, 0.0))
+
+
+def _l_kernel(h, u, n):
+    """``accepted_length``: el i + 1 mas grande con u_i <= h_i (i < n), o 0."""
+    P = h.shape[1]
+    j = np.arange(P)[None]
+    ok = (u <= h) & (j < n[:, None])
+    return np.where(ok, j + 1, 0).max(1)
+
+
+def rechazo(a) -> dict:
+    """Con c, R y u del kernel registrados (``rch_*``): reproduce cada aceptacion
+    de forma determinista con la regla de ``_rejection_kernel`` y cuenta las
+    discrepancias contra ``n_acept`` (prueba la regla); compara nuestra c y nuestra R
+    (p de ``borrador.objetivo``, q de ``punt``) con las del kernel (prueba p y q) y
+    el lse de nuestra q con ``bor_lse`` (prueba q sola)."""
+    from vivo import borrador as B
+
+    c = leer.Corrida(a.corrida)
+    lote = c.lote(Rp.SIN_H5)
+    m = lote.meta
+    ctx = Rp.Contexto(lote, a.tau_orden)
+    fuentes = _fila_fuentes(ctx, "rechazo")
+    res: dict = {"fuentes": fuentes}
+    d = lote.datos
+    if not all(k in d for k in ("rch_c", "rch_r", "rch_u")):
+        _fila("rechazo: la corrida no tiene rch_c, rch_r, rch_u; nada que reproducir")
+        return res
+    t0 = time.time()
+    n = m["n_prop"].astype(np.int64)
+    greedy = m["temp"] == 0
+    sel = (n > 0) & ~greedy
+    cK = d["rch_c"].astype(np.float64)[sel]
+    RK = d["rch_r"].astype(np.float64)[sel]
+    uK = d["rch_u"].astype(np.float64)[sel]
+    ns = n[sel]
+    largo = _l_kernel(_h_kernel(cK, RK, ns), uK, ns)
+    real = m["n_acept"][sel].astype(np.int64)
+    malas = np.flatnonzero(largo != real)
+    filas_sel = np.flatnonzero(sel)
+    res["regla"] = {"filas": int(sel.sum()), "greedy_fuera": int((greedy & (n > 0))
+                                                                 .sum()),
+                    "discrepancias": int(len(malas)),
+                    "ejemplos": [{"origen": lote.origen[filas_sel[i]].tolist(),
+                                  "largo": int(largo[i]), "n_acept": int(real[i])}
+                                 for i in malas[:5]]}
+    _fila(f"rechazo regla: con c, R y u del kernel, largo = n_acept en "
+          f"{len(largo) - len(malas)}/{len(largo)} filas; discrepancias {len(malas)} "
+          f"{res['regla']['ejemplos']}; greedy fuera {res['regla']['greedy_fuera']}")
+    # nuestra c y nuestra R (las del reproductor, sin cambios)
+    P = lote["borr"].shape[1]
+    filas = filas_sel
+    x = lote["borr"][filas].astype(np.int64)
+    T = m["temp"][filas].astype(np.float64)[:, None, None]
+    s = lote["punt"][filas].astype(np.float64) / T
+    lq = B.log_softmax(s)
+    cand = lote["cand"][filas].astype(np.int64)
+    pid, pp = ctx.obj.ids[filas], ctx.obj.p[filas]
+    lpx = np.full((len(filas), P), -np.inf)
+    lqx = np.full((len(filas), P), -np.inf)
+    for j in range(P):
+        i, hay = B._busca(pid[:, j], x[:, j])
+        pv = np.where(hay, np.take_along_axis(pp[:, j], i[:, None], 1)[:, 0], 0.0)
+        with np.errstate(divide="ignore"):
+            lpx[:, j] = np.log(pv)
+        i2, hay2 = B._busca(cand[:, j], x[:, j])
+        lqx[:, j] = np.where(hay2, np.take_along_axis(lq[:, j], i2[:, None], 1)[:, 0],
+                             -np.inf)
+    cO = np.zeros((len(filas), P))
+    cc = np.zeros(len(filas))
+    with np.errstate(invalid="ignore"):
+        for j in range(P):
+            dd = lpx[:, j] - lqx[:, j]
+            cc = np.where(np.isnan(dd), -np.inf, np.minimum(cc + dd, 0.0))
+            cO[:, j] = cc
+    RO = np.full((len(filas), P), np.nan)
+    q = np.exp(lq)
+    for j in range(P - 1):
+        eq = cand[:, j + 1, :, None] == pid[:, j + 1, None, :]
+        pq = (eq * pp[:, j + 1, None, :]).sum(-1)
+        rr = np.exp(cO[:, j])[:, None]
+        RO[:, j] = (np.maximum(rr * pq - q[:, j + 1], 0).sum(-1)
+                    + rr[:, 0] * (1 - pq.sum(-1)))
+    dentro = np.arange(P)[None] < ns[:, None]
+    dentroR = np.arange(P)[None] < ns[:, None] - 1
+
+    def comparar(nombre, ours, kern, msk, tol):
+        both = msk & np.isfinite(ours) & np.isfinite(kern)
+        solo = msk & (np.isfinite(ours) != np.isfinite(kern))
+        dif = np.abs(ours - kern)[both]
+        out = {"comparadas": int(both.sum()),
+               "max_dif": float(dif.max()) if dif.size else None,
+               "filas_con_dif": int(((np.abs(ours - kern) > tol) & both).any(1).sum()
+                                    + solo.any(1).sum()),
+               "finita_en_una_sola": int(solo.sum()), "tolerancia": tol}
+        _fila(f"rechazo {nombre} nuestra contra kernel: {out}")
+        return out
+
+    res["c"] = comparar("c", cO, cK, dentro, 1e-4)
+    res["R"] = comparar("R", RO, RK, dentroR, 1e-4)
+    if "bor_lse" in d:
+        fin = np.isfinite(s)
+        mx = np.where(fin, s, -np.inf).max(-1, keepdims=True)
+        lse = mx[..., 0] + np.log(np.where(fin, np.exp(s - mx), 0.0).sum(-1))
+        res["lse_q"] = comparar("lse de q", lse, d["bor_lse"].astype(np.float64)[sel],
+                                dentro, 1e-4)
+    # con nuestra c y R y el u del kernel: cuantas aceptaciones cambian
+    largo2 = _l_kernel(_h_kernel(cO, RO, ns), uK, ns)
+    res["con_nuestra_c_y_R"] = {"discrepancias": int((largo2 != real).sum()),
+                                "aceptados_nuestros": float(largo2.mean()),
+                                "aceptados_reales": float(real.mean())}
+    _fila(f"rechazo con nuestra c y R y el u del kernel: discrepancias "
+          f"{res['con_nuestra_c_y_R']['discrepancias']}/{len(largo2)}; aceptados "
+          f"{largo2.mean():.4f} contra {real.mean():.4f} reales; "
+          f"{time.time() - t0:.0f} s")
+    return res
+
+
+def aproximaciones(a) -> dict:
+    """Cuanto sesgo mete cada aproximacion, sobre una corrida con todo registrado
+    (sintetica: ``--generar FILAS`` la crea en CORRIDA). Con todo exacto el
+    autocontrol, el evaluador del texto emitido (``block`` y token a token) y la
+    posicion 0 tienen que contener lo real; despues se quita de a uno lo
+    registrado (p del emitido, p en los candidatos, penalizaciones) y al final
+    todo, y se mide cada diferencia."""
+    from vivo import cabeza as C
+    from vivo import sintetica
+    from vivo import texto as T
+
+    if a.generar:
+        sintetica.generar(pathlib.Path(a.corrida), filas=a.generar, pedidos=8,
+                          frag_filas=4000, posiciones=7, largo_medio=50,
+                          semilla=a.semilla)
+    c = leer.Corrida(a.corrida)
+    todo = c.lote(Rp.SIN_H5)
+    m = todo.meta
+    ped = m["pedido"].astype(np.int64)
+    real = m["n_acept"].astype(np.float64)
+    P = c.posiciones
+    quitar = {"exacto": (),
+              "sin p del emitido registrada": ("obj_emit",),
+              "sin p en candidatos registrada": ("obj_cand_lp",),
+              "sin penalizaciones registradas": ("pen_prompt", "pen_cuenta"),
+              "todo reconstruido": leer.OPCIONALES}
+    res: dict = {}
+    anc = C.anclas(m, todo["emit"])
+    for nombre, fuera in quitar.items():
+        t0 = time.time()
+        lote = leer.Lote({k: v for k, v in todo.datos.items() if k not in fuera},
+                         todo.origen)
+        ctx = Rp.Contexto(lote, a.tau_orden, anclas_=anc)
+        fu = Rp.fuentes(ctx)
+        val = ctx.valido & (ped >= 0)
+        base = Rp.evaluar_real(ctx)
+        auto = Rp.dif_pareada(base.el[val], real[val], ped[val])
+        xt = T.texto(ctx)
+        r = T.evaluar(ctx, None, val, xt)
+        dentro = np.arange(P)[None] < m["n_prop"][:, None]
+        ok = val & ~np.isnan(r["block"]).any(1)
+        tx = {k: Rp.dif_pareada(np.where(dentro, r[k], 0.0)[ok].sum(1), real[ok],
+                                ped[ok]) for k in ("block", "token")}
+        a0 = r["token"][:, 0]
+        ok0 = val & ~np.isnan(a0)
+        p0 = Rp.dif_pareada(a0[ok0], (real[ok0] >= 1).astype(np.float64), ped[ok0])
+        fin = val & ~ok & xt[2]
+        sinp = val & ~ok & ~xt[2]
+        res[nombre] = {"fuentes": fu, "autocontrol": auto, "texto": tx,
+                       "posicion0": p0, "filas": int(val.sum()),
+                       "texto_completo": int(ok.sum()), "fuera_fin_de_pedido":
+                       int(fin.sum()), "fuera_otras": int(sinp.sum())}
+
+        def f(d):
+            return f"{d['dif']:+.4f} [{d['ic95'][0]:+.4f}, {d['ic95'][1]:+.4f}]"
+
+        _fila(f"aproximaciones {nombre}: autocontrol {f(auto)}; texto block "
+              f"{f(tx['block'])}, token {f(tx['token'])} ({int(ok.sum())}/"
+              f"{int(val.sum())} filas; fuera por fin de pedido {int(fin.sum())}, "
+              f"otras {int(sinp.sum())}); posicion0 {f(p0)}; "
+              f"{time.time() - t0:.0f} s")
+    return res
+
+
 def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
-                                     "posicion0"))
+                                     "posicion0", "rechazo", "aproximaciones"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
@@ -750,6 +954,8 @@ def argumentos(argv=None):
     ap.add_argument("--extra", default=None,
                     help="otra corrida entera para entrenar (se juzga igual)")
     ap.add_argument("--semilla", type=int, default=0)
+    ap.add_argument("--generar", type=int, default=0,
+                    help="aproximaciones: crea una sintetica de N filas en CORRIDA")
     ap.add_argument("--listar", type=int, default=10,
                     help="posicion0: contraejemplos (a = 1 y rechazada) a listar")
     ap.add_argument("--tau-orden", choices=("despues", "antes"), default="despues")
@@ -761,7 +967,8 @@ def main(argv=None) -> None:
     a.nombre = a.nombre or f"fuera_{a.modo}"
     t0 = time.time()
     res = {"rejilla": rejilla, "adaptador": adaptador, "juzgar": juzgar,
-           "texto": texto_modo, "posicion0": posicion0}[a.modo](a)
+           "texto": texto_modo, "posicion0": posicion0,
+           "rechazo": rechazo, "aproximaciones": aproximaciones}[a.modo](a)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)

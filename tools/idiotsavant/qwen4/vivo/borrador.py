@@ -307,9 +307,38 @@ class Objetivo:
     p: np.ndarray          # [N, P + 1, K] float64 (0 en lo cortado)
     argmax: np.ndarray     # [N, P + 1] token (temperatura 0)
     cola_conocida: np.ndarray  # [N, P + 1] bool
+    # [N, P + 1] bool: p registrada por el servidor (``obj_cand_lp``, en los
+    # candidatos del borrador; nada reconstruido) o None si la corrida no la tiene
+    registrada: np.ndarray | None = None
 
 
 def objetivo(lote, penal: Penal) -> Objetivo:
+    """p del modelo por fila verificada: la registrada por el servidor en los
+    candidatos del borrador (``obj_cand_lp``) donde esta, y si no, reconstruida desde
+    sus 16 mayores logits crudos."""
+    obj = _objetivo_crudo(lote, penal)
+    if "obj_cand_lp" not in lote.datos:
+        return obj
+    clp = lote["obj_cand_lp"].astype(np.float64)            # [N, P, K]
+    cand = lote["cand"].astype(np.int64)
+    P = cand.shape[1]
+    greedy = lote.meta["temp"] == 0
+    ok = ~np.isnan(clp).any(-1) & ~greedy[:, None]           # [N, P]
+    # un id repetido o -1 no suma dos veces: p solo en la primera aparicion
+    primera = np.ones(cand.shape, bool)
+    for k in range(1, cand.shape[2]):
+        primera[..., k] = ~(cand[..., :k] == cand[..., k:k + 1]).any(-1)
+    p = np.where(primera & (cand >= 0) & np.isfinite(clp), np.exp(clp), 0.0)
+    obj.ids[:, :P] = np.where(ok[..., None], cand, obj.ids[:, :P])
+    obj.p[:, :P] = np.where(ok[..., None], p, obj.p[:, :P])
+    obj.cola_conocida[:, :P] |= ok
+    reg = np.zeros(obj.cola_conocida.shape, bool)
+    reg[:, :P] = ok
+    obj.registrada = reg
+    return obj
+
+
+def _objetivo_crudo(lote, penal: Penal) -> Objetivo:
     """p del modelo por fila verificada desde sus 16 mayores logits."""
     ids = lote["obj_ids"].astype(np.int64)
     lg = lote["obj_logits"].astype(F32)

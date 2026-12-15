@@ -32,9 +32,11 @@ import numpy as np
 # Arreglos con una fila por paso (los de nivel 2, fc y fc_idx, tienen otra N).
 PASOS = ("meta", "h5", "cand", "unario", "pares", "punt", "borr", "emit", "obj_ids",
          "obj_logits")
-# Opcionales, una fila por paso: lo que leen las penalizaciones del walk (las
-# corridas anteriores no los tienen; ``Corrida.lote`` los trae si estan).
-OPCIONALES = ("pen_prompt", "pen_cuenta")
+# Opcionales, una fila por paso (las corridas anteriores no los tienen;
+# ``Corrida.lote`` los trae si estan): lo que leen las penalizaciones del walk, y lo
+# que usa el muestreo por rechazo del servidor (``sintetica.formas_rechazo``).
+OPCIONALES = ("pen_prompt", "pen_cuenta", "obj_lse", "obj_emit", "obj_cand_lp",
+              "rch_c", "rch_r", "rch_u", "bor_lse")
 NIVEL2 = ("fc", "fc_idx")
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
 GRUPOS = ("vivo", "control")
@@ -172,7 +174,8 @@ class Lote:
         lotes = [x for x in lotes if len(x)]
         if not lotes:
             return Lote({}, np.zeros((0, 2), np.int64))
-        claves = lotes[0].datos.keys()
+        # un opcional que falta en algun fragmento no se junta (todos o ninguno)
+        claves = [k for k in lotes[0].datos if all(k in x.datos for x in lotes)]
         return Lote({k: np.concatenate([x.datos[k] for x in lotes]) for k in claves},
                     np.concatenate([x.origen for x in lotes]))
 

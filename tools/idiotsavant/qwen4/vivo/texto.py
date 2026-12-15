@@ -42,6 +42,11 @@ def texto(ctx: Rp.Contexto) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     obj = ctx.obj
     with np.errstate(divide="ignore"):
         lp_obj = np.log(obj.p)
+    # log p del emitido registrada por el servidor (logit procesado menos lse)
+    reg = None
+    if "obj_emit" in ctx.lote.datos and "obj_lse" in ctx.lote.datos:
+        reg = (ctx.lote["obj_emit"].astype(np.float64)
+               - ctx.lote["obj_lse"].astype(np.float64))
     orden = np.lexsort((m["paso"], m["pedido"]))
     ped = m["pedido"][orden]
     cortes = np.flatnonzero(np.diff(ped)) + 1
@@ -75,6 +80,9 @@ def texto(ctx: Rp.Contexto) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             for j in range(n):
                 sf, sk = src_f[i0 + j], src_k[i0 + j]
                 x[f, j] = seg[j]
+                if reg is not None and not np.isnan(reg[sf, sk]):
+                    logp[f, j] = reg[sf, sk]
+                    continue
                 i, hay = B._busca(obj.ids[sf, sk], np.asarray(seg[j]))
                 logp[f, j] = lp_obj[sf, sk, int(i)] if bool(hay) else -np.inf
     return x, logp, fin

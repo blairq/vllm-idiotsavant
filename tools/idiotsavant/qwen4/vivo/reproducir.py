@@ -855,3 +855,27 @@ def main(argv=None) -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def fuentes(ctx: Contexto) -> dict:
+    """De donde sale cada magnitud que usan el reproductor y los evaluadores."""
+    d = ctx.lote.datos
+    reg = ctx.obj.registrada
+    pct = (f"{100 * reg[:, :-1][ctx.valido].mean():.1f} % de las filas y "
+           f"posiciones" if reg is not None and ctx.valido.any() else "")
+    return {
+        "p_en_candidatos": (f"registrada (obj_cand_lp) en {pct}; el resto "
+                            "reconstruida de obj_logits crudos" if reg is not None
+                            else "reconstruida de obj_logits crudos (top-16)"),
+        "p_del_emitido": ("registrada (obj_emit - obj_lse)" if "obj_emit" in d
+                          and "obj_lse" in d else "reconstruida de obj_logits "
+                          "crudos (-inf fuera del top-16)"),
+        "penalizaciones": ("registradas (pen_prompt, pen_cuenta)"
+                           if ctx.penal.registrado
+                           else "inferidas (historia del pedido y punt)"),
+        "q": "punt / T sobre los 16 candidatos",
+        "lse_de_q_del_servidor": "bor_lse" if "bor_lse" in d else "no registrado",
+        "rechazo_del_kernel": ("registrado (rch_c, rch_r, rch_u)"
+                               if all(k in d for k in ("rch_c", "rch_r", "rch_u"))
+                               else "no registrado"),
+    }
