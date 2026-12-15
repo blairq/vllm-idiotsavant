@@ -952,18 +952,68 @@ def eventos_opencode(ruta: pathlib.Path) -> dict[str, int]:
     return cuenta
 
 
+# Aislamiento de opencode (bwrap): todo el disco en solo lectura; el home entero
+# tapado (credenciales, ~/.claude, el repositorio y la configuracion de los engines
+# con sus .env no se ven ni para leer) salvo el binario y la configuracion de
+# opencode (solo lectura) y la carpeta de la sesion, fuera del arbol del proyecto
+# (trabajo, datos, cache y estado de opencode: lo unico que se escribe); /tmp y
+# /run vacios (sin el socket de docker ni el bus del usuario: no lanza corridas del
+# panel ni toca contenedores); la red abierta (el engine).
+SESIONES_OPENCODE = pathlib.Path.home() / "q4_vivo_opencode"
+
+
+def sesion_opencode(raiz: pathlib.Path, home: pathlib.Path | None = None,
+                    cache: bool = True) -> dict[str, pathlib.Path]:
+    """Carpetas de una sesion aislada en ``raiz``; con ``cache``, copia de la cache
+    de opencode del usuario (paquetes de los proveedores: sin red a npm)."""
+    home = home or pathlib.Path.home()
+    d = {n: raiz / n for n in ("trabajo", "datos", "cache", "estado")}
+    for x in d.values():
+        x.mkdir(parents=True, exist_ok=True)
+    origen = home / ".cache/opencode"
+    if cache and origen.is_dir():
+        shutil.copytree(origen, d["cache"] / "opencode", symlinks=True,
+                        dirs_exist_ok=True)
+    return d
+
+
+def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Path],
+                    home: pathlib.Path | None = None) -> list[str]:
+    """``cmd`` dentro de bwrap, en ``d["trabajo"]``, escribiendo solo en ``raiz``."""
+    home = home or pathlib.Path.home()
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        raise SystemExit("sin bwrap: opencode no se lanza sin aislar")
+    ro = [x for x in (home / ".opencode", home / ".config/opencode") if x.exists()]
+    out = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+           "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", str(home)]
+    for x in ro:
+        out += ["--ro-bind", str(x), str(x)]
+    out += ["--bind", str(raiz), str(raiz), "--remount-ro", str(home),
+            "--unshare-pid", "--die-with-parent", "--chdir", str(d["trabajo"]),
+            "--setenv", "HOME", str(home),
+            "--setenv", "XDG_DATA_HOME", str(d["datos"]),
+            "--setenv", "XDG_CACHE_HOME", str(d["cache"]),
+            "--setenv", "XDG_STATE_HOME", str(d["estado"]),
+            "--setenv", "TMPDIR", "/tmp", "--"]
+    return out + list(cmd)
+
+
 def opencode(a: argparse.Namespace, p: Panel) -> None:
     """Sesion real de agente: ``opencode run`` con ``--agente`` (por defecto
     build_high, el de la config de opencode del usuario) en una carpeta vacia nueva,
-    ``--minutos`` y cortado; la captura en ``--captura`` mientras dura."""
+    ``--minutos`` y cortado; la captura en ``--captura`` mientras dura. opencode
+    corre aislado (``comando_aislado``) en ``SESIONES_OPENCODE/<sello>``."""
     k = exigir_arriba(p)
     sello = time.strftime("%Y%m%d-%H%M%S")
     base = candado_gpu.datos() / "t/borrador_vivo/opencode" / sello
-    juego, xdg = base / "trabajo", base / "xdg"
-    juego.mkdir(parents=True)
-    xdg.mkdir()
+    base.mkdir(parents=True)
+    raiz = SESIONES_OPENCODE / sello
+    dirs = sesion_opencode(raiz)
+    juego = dirs["trabajo"]
     eventos, errores = base / "eventos.jsonl", base / "stderr.log"
-    p.anotar(f"carpeta      {juego} (vacia; datos de opencode aparte en {xdg})")
+    p.anotar(f"carpeta      {juego} (vacia, fuera del arbol del proyecto; opencode "
+             f"aislado con bwrap: escribe solo en {raiz}; eventos en {base})")
     # tau y multiplicador de min_p del grupo vivo por tramo antes de la sesion (el
     # control queda en 1); al final, neutro
     tocar = bool(a.tau or a.minp)
@@ -983,14 +1033,13 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     cond, bloque0 = "con", ini
     if a.captura:
         captura(p, k, "iniciar", a.captura)
-    env = {**os.environ, "XDG_DATA_HOME": str(xdg)}
+    cmd = comando_aislado(
+        [str(OPENCODE), "run", "--standalone", "--agent", a.agente, "--format",
+         "json", a.pedido or PEDIDO_RPG], raiz, dirs)
     t0 = time.time()
     with eventos.open("wb") as fo, errores.open("wb") as fe:
-        proc = subprocess.Popen(
-            [str(OPENCODE), "run", "--standalone", "--agent", a.agente,
-             "--format", "json", a.pedido or PEDIDO_RPG],
-            cwd=juego, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, env=env,
-            start_new_session=True)
+        proc = subprocess.Popen(cmd, cwd=juego, stdin=subprocess.DEVNULL, stdout=fo,
+                                stderr=fe, start_new_session=True)
         p.anotar(f"opencode     lanzado pid {proc.pid}, agente {a.agente}, "
                  f"{a.minutos} min")
         try:

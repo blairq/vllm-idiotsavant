@@ -2159,6 +2159,64 @@ def test_opencode_alternado_cuentas():
          "vivo); aceptados por paso, por posicion y diferencia")
 
 
+def test_opencode_aislado():
+    """``vivo_engine opencode`` corre opencode con bwrap (``comando_aislado``):
+    escribe en su carpeta ``trabajo``; no en el repositorio, ni en el home, ni en el
+    /tmp del host; no ve credenciales, la configuracion de los engines ni el socket
+    de docker; llega a un servidor local por la red; opencode arranca y lee su
+    configuracion (sus agentes)."""
+    import http.server
+    import shutil
+    import subprocess
+    import threading
+    import uuid
+
+    import vivo_engine as ve
+
+    home = pathlib.Path.home()
+    raiz = home / ".cache" / f"q4_vivo_prueba_aislado_{uuid.uuid4().hex[:8]}"
+    repo = pathlib.Path(__file__).resolve().parents[2]
+    marca = uuid.uuid4().hex[:8]
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                          http.server.SimpleHTTPRequestHandler)
+    hilo = threading.Thread(target=srv.serve_forever, daemon=True)
+    hilo.start()
+    try:
+        d = ve.sesion_opencode(raiz)
+
+        def corre(sh: str) -> subprocess.CompletedProcess:
+            return subprocess.run(ve.comando_aislado(["sh", "-c", sh], raiz, d),
+                                  capture_output=True, text=True, timeout=120)
+
+        assert corre(f"echo x > {d['trabajo']}/a.txt").returncode == 0
+        assert (d["trabajo"] / "a.txt").read_text() == "x\n"
+        for destino in (repo / "tests" / "idiotsavant" / f"_aislado_{marca}.py",
+                        home / f"_aislado_{marca}", home / ".config" / f"_a_{marca}"):
+            r = corre(f"echo x > {destino}")
+            assert r.returncode != 0 and not destino.exists(), destino
+        corre(f"echo x > /tmp/_aislado_{marca}")
+        assert not pathlib.Path(f"/tmp/_aislado_{marca}").exists()
+        ocultos = [home / n for n in (".ssh", ".gnupg", ".docker", ".claude", ".codex",
+                                      ".gemini", ".git-credentials", ".config/gh",
+                                      "Proyectos/ai/conf/engines", "proyectos")]
+        ocultos += [pathlib.Path("/var/run/docker.sock"), pathlib.Path("/run/user")]
+        for x in ocultos:
+            assert corre(f"test -e {x}").returncode != 0, x
+        r = corre(f"curl -s -o /dev/null -w '%{{http_code}}' "
+                  f"http://127.0.0.1:{srv.server_address[1]}/")
+        assert r.returncode == 0 and r.stdout == "200", (r.stdout, r.stderr)
+        r = subprocess.run(ve.comando_aislado([str(ve.OPENCODE), "debug", "agents"],
+                                              raiz, d),
+                           capture_output=True, text=True, timeout=180)
+        assert r.returncode == 0 and "build_high" in r.stdout, r.stderr[-2000:]
+    finally:
+        srv.shutdown()
+        shutil.rmtree(raiz, ignore_errors=True)
+    fila(f"vivo opencode aislado ok  escribe en trabajo; repositorio, home y /tmp del "
+         f"host no; {len(ocultos)} rutas de credenciales, engines, repositorio y "
+         "sockets ocultas; red local responde; opencode lee sus agentes")
+
+
 # --- A2: rutas con dos rangos --------------------------------------------------------
 
 
