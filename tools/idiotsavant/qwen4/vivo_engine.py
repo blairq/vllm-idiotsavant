@@ -1198,7 +1198,21 @@ def raices_montadas(home: pathlib.Path) -> list[pathlib.Path]:
     opencode, y las skills de ~/.claude/skills (solo esa carpeta de ~/.claude) con
     los destinos de sus enlaces."""
     ro = [x for x in (home / ".opencode", home / ".config/opencode") if x.exists()]
-    return ro + skills_claude(home)
+    nodo = node_del_dueno(home)
+    return ro + skills_claude(home) + ([nodo] if nodo else [])
+
+
+def node_del_dueno(home: pathlib.Path) -> pathlib.Path | None:
+    """La instalacion de node del dueno (el destino real de ``~/.local/bin/node``,
+    p. ej. ``~/.hermes/node``): esa carpeta y nada mas de donde este. None si no hay
+    o si no tiene la forma ``<instalacion>/bin/node``."""
+    enlace = home / ".local/bin/node"
+    if not enlace.exists():
+        return None
+    real = enlace.resolve()
+    if real.parent.name != "bin" or not (real.parent / "npm").exists():
+        return None
+    return real.parent.parent
 
 
 def archivos_vacios(lugar: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
@@ -1297,8 +1311,13 @@ def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Pat
             # el home queda de solo lectura: las caches de npm y pip en la sesion
             "--setenv", "npm_config_cache", str(d["cache"] / "npm"),
             "--setenv", "PIP_CACHE_DIR", str(d["cache"] / "pip"),
-            "--setenv", "TMPDIR", "/tmp", "--"]
-    return out + list(cmd)
+            "--setenv", "TMPDIR", "/tmp"]
+    # el node del dueno (montado en solo lectura con lo demas) primero en el PATH
+    nodo = node_del_dueno(home)
+    if nodo is not None:
+        out += ["--setenv", "PATH",
+                f"{nodo / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}"]
+    return out + ["--"] + list(cmd)
 
 
 def opencode(a: argparse.Namespace, p: Panel) -> None:
@@ -1332,6 +1351,17 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     dirs = sesion_opencode(raiz)
     juego = dirs["trabajo"]
     errores = base / "stderr.log"
+    r = subprocess.run(comando_aislado(
+        ["sh", "-c", "command -v node; node --version; npm --version"], raiz, dirs),
+        capture_output=True, text=True, timeout=120)
+    partes = r.stdout.split()
+    m = re.match(r"v(\d+)\.", partes[1]) if len(partes) >= 3 else None
+    ok_node = r.returncode == 0 and m is not None and int(m.group(1)) >= 20
+    p.anotar(f"node         {'ok ' if ok_node else 'MAL'} adentro "
+             f"{' '.join(partes) or r.stderr.strip()[-200:]} (ruta, node, npm; hace "
+             f"falta node 20 o mas)")
+    if not ok_node:
+        raise SystemExit("node de adentro: MAL, no se lanza")
     p.anotar(f"carpeta      {juego} (vacia, fuera del arbol del proyecto; opencode "
              f"aislado con bwrap: escribe solo en {raiz}; eventos en {base})")
     # tau y multiplicador de min_p del grupo vivo por tramo antes de la sesion (el
