@@ -1037,11 +1037,117 @@ def validar(a) -> dict:
     return res
 
 
+def calibrar(a) -> dict:
+    """Curva del juez del texto emitido contra la verdad del generador, por alfa
+    de la capa oraculo (``--alfas``), sobre ``RAIZ/base`` (la de ``validar``):
+    una sintetica por alfa con la capa puesta (``RAIZ/oraculo_A``), razon
+    juez / verdad y semiancho del juez. Descompone la brecha a alfa 1: la verdad
+    con el conjunto de candidatos de la base (``RAIZ/oraculo_fijo``, sin
+    candidatos nuevos, el del juez) separa lo del conjunto; el resto es de las
+    anclas (el juez evalua en los puntos del texto de la base) y de lo demas. Pasa
+    el semiancho a minutos de captura con ``--pasos-min`` y ``--frac-tramo``."""
+    from vivo import cabeza as C
+    from vivo import sintetica
+    from vivo import texto as T
+
+    raiz = pathlib.Path(a.corrida)
+    t = TRAMOS.index(a.tramo)
+    rb = raiz / "base"
+    kw = {"filas": a.generar or 12000, "pedidos": 8, "frag_filas": 4000,
+          "posiciones": 7, "largo_medio": 50, "semilla": a.semilla}
+    if not (rb / "ficha.json").is_file():
+        sintetica.generar(rb, **kw)
+    A, Bo = leer_capa(rb / "sintetica" / f"desvio_{a.tramo}.safetensors")
+    alfas = [float(x) for x in a.alfas.split(",")]
+    t0 = time.time()
+    c = leer.Corrida(rb)
+    P = c.posiciones
+    lote = c.lote()
+    m = lote.meta
+    cab = Rp.cabeza_de(c, Rp.argumentos([str(rb)]))
+    anc = C.anclas(m, lote["emit"])
+    ctx = Rp.Contexto(lote, a.tau_orden, cab, "reducido", anclas_=anc)
+    ped = m["pedido"].astype(np.int64)
+    xt = T.texto(ctx)
+    vivo = (m["grupo"] == 0) & ctx.valido & (ped >= 0) & (m["tramo"] == t)
+    r0 = T.evaluar(ctx, None, vivo, xt)
+    sel = vivo & ~np.isnan(r0["block"]).any(1) & (anc >= 0)
+    dentro = np.arange(P)[None] < m["n_prop"][:, None]
+    v0 = np.where(dentro, r0["block"], 0.0)[sel].sum(1)
+    mu_b, se_b = _media_ic(m["n_acept"][vivo].astype(np.float64), ped[vivo])
+
+    def verdad(ruta) -> dict:
+        mo = leer.Corrida(ruta).meta().meta
+        so = (mo["grupo"] == 0) & (mo["n_prop"] > 0) & (mo["pedido"] >= 0) & (
+            mo["tramo"] == t)
+        mu, se = _media_ic(mo["n_acept"][so].astype(np.float64),
+                           mo["pedido"][so].astype(np.int64))
+        s = float(np.hypot(se, se_b))
+        return {"dif": mu - mu_b, "ic95": [mu - mu_b - 1.96 * s, mu - mu_b + 1.96 * s],
+                "con_capa": mu, "sin_capa": mu_b}
+
+    res: dict = {"filas_juzgadas": int(sel.sum()), "curva": {}}
+    for al in alfas:
+        ro = raiz / f"oraculo_{al:g}"
+        if not (ro / "ficha.json").is_file():
+            sintetica.generar(ro, capa=(t, A, Bo, al), **kw)
+        e = Estado(P)
+        e.pesos[1 + t] = (A, Bo)
+        e.ranura_tramo[t] = 1 + t
+        e.alfa_tramo[t] = al
+        r1 = T.evaluar(ctx, e, sel, xt)
+        j = Rp.dif_pareada(np.where(dentro, r1["block"], 0.0)[sel].sum(1), v0,
+                           ped[sel])
+        v = verdad(ro)
+        hw = (j["ic95"][1] - j["ic95"][0]) / 2
+        razon = j["dif"] / v["dif"] if v["dif"] else None
+        res["curva"][f"{al:g}"] = {"juez": j, "verdad": v, "semiancho": hw,
+                                   "razon": razon}
+        _fila(f"calibrar alfa {al:g}: juez {j['dif']:+.4f} [{j['ic95'][0]:+.4f}, "
+              f"{j['ic95'][1]:+.4f}] (semiancho {hw:.4f}); verdad {v['dif']:+.4f} "
+              f"[{v['ic95'][0]:+.4f}, {v['ic95'][1]:+.4f}]; razon juez/verdad "
+              f"{razon if razon is None else round(razon, 3)}; "
+              f"{time.time() - t0:.0f} s")
+    # brecha a alfa 1: conjunto fijo
+    rf = raiz / "oraculo_fijo"
+    if not (rf / "ficha.json").is_file():
+        sintetica.generar(rf, capa=(t, A, Bo, 1.0), capa_fijo=True, **kw)
+    vf = verdad(rf)
+    c1 = res["curva"].get("1")
+    if c1 is not None:
+        vt, jz = c1["verdad"]["dif"], c1["juez"]["dif"]
+        res["brecha_alfa_1"] = {"verdad": vt, "verdad_conjunto_fijo": vf["dif"],
+                                "juez": jz, "por_conjunto": vt - vf["dif"],
+                                "resto_anclas_y_demas": vf["dif"] - jz}
+        _fila(f"calibrar brecha a alfa 1: verdad {vt:+.4f}; con el conjunto de la "
+              f"base {vf['dif']:+.4f} [{vf['ic95'][0]:+.4f}, {vf['ic95'][1]:+.4f}];"
+              f" juez {jz:+.4f}. Por el conjunto {vt - vf['dif']:+.4f}; resto "
+              f"(anclas y lo demas) {vf['dif'] - jz:+.4f}")
+    # potencia: semiancho de los efectos chicos, a minutos de la sesion real
+    n = int(sel.sum())
+    por_min = a.pasos_min * a.frac_tramo
+    res["potencia"] = {}
+    for al in alfas:
+        x = res["curva"][f"{al:g}"]
+        if x["verdad"]["dif"] > 0.2:
+            continue
+        filas = int(np.ceil(n * (x["semiancho"] / 0.01) ** 2))
+        res["potencia"][f"{al:g}"] = {"semiancho": x["semiancho"],
+                                     "filas_para_0_01": filas,
+                                     "minutos": filas / por_min}
+        _fila(f"calibrar potencia alfa {al:g} (verdad {x['verdad']['dif']:+.4f}): "
+              f"semiancho {x['semiancho']:.4f} con {n} filas; para +-0,01 ~{filas} "
+              f"filas del tramo = {filas / por_min:.1f} min a {a.pasos_min:g} "
+              f"pasos/min x {a.frac_tramo:g} (todos los pasos del tramo, sin "
+              f"descontar el grupo de control)")
+    return res
+
+
 def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
                                      "posicion0", "rechazo", "aproximaciones",
-                                     "validar"))
+                                     "validar", "calibrar"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
@@ -1069,6 +1175,11 @@ def argumentos(argv=None):
     ap.add_argument("--semilla", type=int, default=0)
     ap.add_argument("--generar", type=int, default=0,
                     help="aproximaciones: crea una sintetica de N filas en CORRIDA")
+    ap.add_argument("--alfas", default="0.02,0.05,0.1,0.25,0.5,1")
+    ap.add_argument("--pasos-min", type=float, default=4481.0,
+                    help="calibrar: pasos por minuto de la sesion real")
+    ap.add_argument("--frac-tramo", type=float, default=0.74,
+                    help="calibrar: fraccion de los pasos en el tramo")
     ap.add_argument("--listar", type=int, default=10,
                     help="posicion0: contraejemplos (a = 1 y rechazada) a listar")
     ap.add_argument("--tau-orden", choices=("despues", "antes"), default="despues")
@@ -1082,7 +1193,7 @@ def main(argv=None) -> None:
     res = {"rejilla": rejilla, "adaptador": adaptador, "juzgar": juzgar,
            "texto": texto_modo, "posicion0": posicion0,
            "rechazo": rechazo, "aproximaciones": aproximaciones,
-           "validar": validar}[a.modo](a)
+           "validar": validar, "calibrar": calibrar}[a.modo](a)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)
