@@ -1181,13 +1181,15 @@ def test_registro_de_la_api(vivo_env):
         time.sleep(0.05)
     r.parar()
     assert (c / "serie" / hora).is_file()
-    # el indice viaja en extra_args sin tocar lo demas
+    # el indice y el por ciento de control vigente viajan en extra_args sin tocar
+    # lo demas
     sp = types.SimpleNamespace(extra_args={"kv_transfer_params": {"a": 1}})
     req = types.SimpleNamespace(kv_transfer_params={"session_agent": "plan"},
                                 reasoning_effort="low")
     corrida.entrada_chat(req, "chatcmpl-x3", sp)
     assert sp.extra_args == {"kv_transfer_params": {"a": 1},
-                             opciones.CLAVE_PEDIDO: 2}
+                             opciones.CLAVE_PEDIDO: 2,
+                             opciones.CLAVE_CONTROL: r.por_ciento}
     # el grupo es el mismo en la API (id externo) y en el worker (id interno)
     for k in range(50):
         ext = f"chatcmpl-{k:04x}"
