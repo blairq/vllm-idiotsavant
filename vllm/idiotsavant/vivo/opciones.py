@@ -72,6 +72,11 @@ VARIABLE_CORRIDA = "VLLM_Q4_VIVO_CORRIDA"
 # Clave en ``SamplingParams.extra_args`` con el indice local del pedido (lo pone la
 # API y lo lee el worker; no cambia el muestreo).
 CLAVE_PEDIDO = "q4_vivo_pedido"
+# Clave en ``extra_args`` con el por ciento de control vigente cuando el pedido entro
+# a la API (``/vivo/control`` lo cambia en caliente): el grupo de un pedido se
+# decide una vez y todos los procesos lo calculan igual. Sin la clave (pedidos que
+# no pasan por ``entrada_chat``), el de ``VLLM_Q4_VIVO_CONTROL``.
+CLAVE_CONTROL = "q4_vivo_control"
 
 
 def activo() -> bool:
@@ -152,3 +157,12 @@ def grupo(id_ext: str, por_ciento: int) -> int:
     """``CONTROL`` para el ``por_ciento`` de los pedidos, por el hash del id
     externo."""
     return CONTROL if hash_pedido(id_ext) % 100 < por_ciento else VIVO
+
+
+def por_ciento_del_pedido(extra_args, defecto: int) -> int:
+    """El por ciento de control con el que entro el pedido (``CLAVE_CONTROL``) o
+    ``defecto``."""
+    v = (extra_args or {}).get(CLAVE_CONTROL)
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 100:
+        return defecto
+    return v

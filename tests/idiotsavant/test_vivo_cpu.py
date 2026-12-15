@@ -1134,9 +1134,9 @@ def test_registro_de_la_api(vivo_env):
     from vllm.idiotsavant.vivo import corrida, opciones
 
     r = corrida.registro_api()
-    i = r.entrada("chatcmpl-x1", "build", "high")
-    j = r.entrada("chatcmpl-x2", None, None)
-    assert (i, j) == (0, 1)
+    i, pc = r.entrada("chatcmpl-x1", "build", "high")
+    j, _ = r.entrada("chatcmpl-x2", None, None)
+    assert (i, j) == (0, 1) and pc == opciones.por_ciento_control()
     fin = types.SimpleNamespace(request_id="chatcmpl-x1", finish_reason="stop",
                                 num_prompt_tokens=100, num_generation_tokens=20,
                                 e2e_latency=1.5)
@@ -1153,6 +1153,7 @@ def test_registro_de_la_api(vivo_env):
     assert pedidos[0]["motivo"] == "stop" and pedidos[0]["tokens_salida"] == 20
     assert pedidos[0]["hash"] == f"{opciones.hash_pedido('chatcmpl-x1'):016x}"
     assert pedidos[0]["grupo"] in ("vivo", "control")
+    assert pedidos[0]["control_por_ciento"] == pc
     assert pedidos[1]["entrada"] <= pedidos[1]["fin"]
     ev = json.loads((c / "eventos.jsonl").read_text())
     assert ev["tipo"] == "captura" and ev["despues"] == {"nivel": 1}
@@ -2111,7 +2112,7 @@ def test_rutas_de_los_actuadores(vivo_env, monkeypatch, P):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from vllm.idiotsavant.vivo import control, corrida, metricas, rutas
+    from vllm.idiotsavant.vivo import control, corrida, metricas, opciones, rutas
 
     monkeypatch.setattr(control, "_tau_instalada", lambda: True)
     monkeypatch.setattr(rutas, "EXTERNO", {})
@@ -2214,10 +2215,48 @@ def test_rutas_de_los_actuadores(vivo_env, monkeypatch, P):
     assert foto["entrenador_pasos{tramo=pensamiento}"] == 40
     assert foto["vigia_estado{tramo=respuesta}"] == 2
     assert foto["vigia_vueltas_atras{tramo=respuesta}"] == 1
+    # control en caliente: solo en la API (no va a los rangos), lo llevan los
+    # pedidos que entran desde ahora y el worker y el planificador lo usan
+    monkeypatch.setattr(rutas, "_CONTROL_ANTES", [])
+    reg_api = corrida.registro_api()
+    pc0 = reg_api.por_ciento
+    n0 = len(pedidas)
+    for cuerpo in ({"por_ciento": 101}, {"por_ciento": True}, {"por_ciento": 2.5},
+                   {"deshacer": True}):
+        r = c.post("/vivo/control", headers=h, json=cuerpo)
+        assert r.status_code == 400 and r.json()["detail"], (cuerpo, r.text)
+    r = c.post("/vivo/control", headers=h, json={"por_ciento": 100, "motivo": "ab"})
+    assert r.status_code == 200, r.text
+    assert r.json()["antes"] == {"por_ciento": pc0}
+    assert r.json()["despues"] == {"por_ciento": 100}
+    assert len(pedidas) == n0 and prom.foto()["ordenes{tipo=control}"] == 1
+    sp = types.SimpleNamespace(extra_args=None)
+    corrida.entrada_chat(types.SimpleNamespace(reasoning_effort=None),
+                         "chatcmpl-ctl", sp)
+    assert sp.extra_args[opciones.CLAVE_CONTROL] == 100
+    v0 = rangos[0]
+    v0.agregar(0, "chatcmpl-ctl", [1, 2], 2, _sp(**sp.extra_args))
+    assert int(v0.grupo_req[0]) == opciones.CONTROL
+    cuenta = metricas.CuentaPlanificador()
+    pedido = types.SimpleNamespace(request_id="chatcmpl-ctl", prompt_token_ids=[1, 2],
+                                   output_token_ids=[], sampling_params=sp)
+    assert cuenta.preparar(pedido)[1] == opciones.CONTROL
+    # sin la clave (otra entrada): el de VLLM_Q4_VIVO_CONTROL, igual en los dos
+    v0.agregar(1, "cmpl-sin", [1, 2], 2, _sp())
+    sin = types.SimpleNamespace(request_id="cmpl-sin", prompt_token_ids=[1, 2],
+                                output_token_ids=[],
+                                sampling_params=types.SimpleNamespace(extra_args=None))
+    assert cuenta.preparar(sin)[1] == int(v0.grupo_req[1]) == opciones.grupo(
+        "cmpl-sin", opciones.por_ciento_control())
+    r = c.post("/vivo/control", headers=h, json={"deshacer": True})
+    assert r.status_code == 200 and r.json()["despues"] == {"por_ciento": pc0}
+    r = c.post("/vivo/control", headers=h, json={"por_ciento": 40})
+    assert r.status_code == 200, r.text
     # neutro y estado
     r = c.post("/vivo/neutro", headers=h, json={"motivo": "vuelta atras"})
     assert r.status_code == 200, r.text
     e = c.get("/vivo/estado", headers=h).json()
+    assert e["control_por_ciento_api"] == 40  # neutro no lo toca
     assert e["rangos_iguales"] and e["tau_tramo"] == [[1.0] * P] * 3
     assert e["alfa_tramo"] == [0.0] * 3 and e["ranura_tramo"] == [0, 1, 0]
     assert e["version_ranura"][1] == 2 and e["posiciones"] == P
@@ -2233,4 +2272,6 @@ def test_rutas_de_los_actuadores(vivo_env, monkeypatch, P):
                for x in ev)
     fila(f"vivo rutas A2 ok  P={P}: 7 cuerpos malos 400 sin tocar los rangos; "
          "rechazos de los rangos 400 con motivo; temperatura, ranura, alfa, neutro "
-         "y externo aplicados con metricas y eventos; sumas distintas 500 y deshecha")
+         "y externo aplicados con metricas y eventos; sumas distintas 500 y deshecha; "
+         "control en caliente: 4 cuerpos malos 400, solo en la API, el pedido nuevo "
+         "lo lleva y worker y planificador lo usan, deshacer, neutro no lo toca")

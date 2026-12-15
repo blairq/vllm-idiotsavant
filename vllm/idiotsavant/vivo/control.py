@@ -369,7 +369,9 @@ class Vivo:
     def agregar(self, req_index: int, req_id: str, ids, prompt_len: int,
                 sampling_params) -> None:
         t = tramo.al_entrar(ids, prompt_len)
-        g = opciones.grupo(opciones.id_externo(req_id), self.por_ciento)
+        pc = opciones.por_ciento_del_pedido(
+            getattr(sampling_params, "extra_args", None), self.por_ciento)
+        g = opciones.grupo(opciones.id_externo(req_id), pc)
         self.tramo_req[req_index] = t
         self.grupo_req[req_index] = g
         self.ranura_req[req_index] = 0

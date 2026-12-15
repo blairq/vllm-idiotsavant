@@ -33,7 +33,7 @@ from vllm.idiotsavant.vivo.opciones import (
 NT, NG, NP = len(TRAMOS), len(GRUPOS), POSICIONES_MAX
 PREFIJO = "vllm:q4_vivo_"
 TIPOS_ORDEN = ("temperatura", "minp", "ranura", "alfa", "captura", "externo",
-               "neutro")
+               "control", "neutro")
 # ``tirado``: la verificacion de un paso que el planificador tiro (el pedido ya
 # habia terminado cuando llego su salida): ni el contador ni la captura la usan.
 # ``retenida``: fila ya verificada y retenida (``control._retener``) cuando se paro la
@@ -163,7 +163,10 @@ class CuentaPlanificador:
             ids = list(request.prompt_token_ids or ())
             salida = list(request.output_token_ids)
             st = [t.al_entrar(ids + salida, len(ids)),
-                  o.grupo(o.id_externo(request.request_id), self._por_ciento), 0]
+                  o.grupo(o.id_externo(request.request_id),
+                          o.por_ciento_del_pedido(
+                              getattr(request.sampling_params, "extra_args", None),
+                              self._por_ciento)), 0]
             request._q4_vivo = st
         return st
 

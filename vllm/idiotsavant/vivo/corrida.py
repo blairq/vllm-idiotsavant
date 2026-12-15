@@ -177,32 +177,36 @@ class RegistroApi:
         self._abiertos: dict[str, dict] = {}
         self._serie: threading.Thread | None = None
         self._parar = threading.Event()
+        # por ciento de control vigente (``/vivo/control`` lo cambia en caliente)
+        self.por_ciento = opciones.por_ciento_control()
 
     # --- pedidos ---------------------------------------------------------------
     def entrada(self, req_id: str, agente: str | None,
-                reasoning_effort: str | None) -> int:
-        """Un pedido nuevo de la API: su indice local (va al worker en
-        ``extra_args``)."""
+                reasoning_effort: str | None) -> tuple[int, int]:
+        """Un pedido nuevo de la API: su indice local y el por ciento de control
+        vigente (van al worker en ``extra_args``)."""
         with self._candado:
             i = self._siguiente
             self._siguiente += 1
             if len(self._abiertos) >= self.MAX_ABIERTOS:
                 self._abiertos.pop(next(iter(self._abiertos)))
+            pc = self.por_ciento
             self._abiertos[req_id] = {
                 "indice": i, "agente": agente, "reasoning_effort": reasoning_effort,
-                "entrada": time.time()}
-        return i
+                "entrada": time.time(), "control": pc}
+        return i, pc
 
     def fin(self, req_id: str, motivo: str, tokens_prompt: int,
             tokens_salida: int, duracion: float) -> None:
         with self._candado:
             a = self._abiertos.pop(req_id, None)
         ahora = time.time()
+        pc = a["control"] if a else opciones.por_ciento_control()
         fila = {
             "indice": a["indice"] if a else -1,
             "hash": f"{opciones.hash_pedido(req_id):016x}",
-            "grupo": opciones.GRUPOS[opciones.grupo(
-                req_id, opciones.por_ciento_control())],
+            "grupo": opciones.GRUPOS[opciones.grupo(req_id, pc)],
+            "control_por_ciento": pc,
             "agente": a["agente"] if a else None,
             "entrada": a["entrada"] if a else ahora - duracion,
             "fin": ahora,
@@ -287,10 +291,11 @@ def entrada_chat(request, req_id: str, sampling_params) -> None:
         from vllm.idiotsavant import sesion
 
         agente = sesion.de_request(request).get("session_agent")
-        i = registro_api().entrada(req_id, agente,
-                                   getattr(request, "reasoning_effort", None))
+        i, pc = registro_api().entrada(req_id, agente,
+                                       getattr(request, "reasoning_effort", None))
         extra = dict(sampling_params.extra_args or {})
         extra[opciones.CLAVE_PEDIDO] = i
+        extra[opciones.CLAVE_CONTROL] = pc
         sampling_params.extra_args = extra
     except Exception as e:  # noqa: BLE001
         log.warning("[Q4 VIVO] entrada del pedido: %s: %s", type(e).__name__, e)

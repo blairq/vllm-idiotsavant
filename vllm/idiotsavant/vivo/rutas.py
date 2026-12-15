@@ -26,6 +26,9 @@ A2 (actuadores, misma clave de administrador):
   ``VLLM_Q4_VIVO_TOPE_NORMA``; rechazada si un tramo la usa con alfa > 0.
 * ``POST /vivo/neutro``: alfa 0, tau 1 y minp 1 en todo (la vuelta atras).
 * ``POST /vivo/externo`` ``{"origen", "tramo", "valores"}``: solo metricas y evento.
+* ``POST /vivo/control`` ``{"por_ciento": 0..100}`` o ``{"deshacer": true}``: por
+  ciento de control de los pedidos que entren desde ahora (en la API; ``neutro`` no
+  lo toca).
 
 Todas devuelven ``antes`` y ``despues``; un rechazo es 400 con el motivo.
 """
@@ -275,6 +278,45 @@ async def _externo(request: Request) -> dict:
     return {"tipo": "externo", "antes": antes, "despues": valores}
 
 
+_CONTROL_ANTES: list[int] = []
+
+
+async def _control(request: Request) -> dict:
+    """``POST /vivo/control`` ``{"por_ciento": 0..100, "motivo"}`` o
+    ``{"deshacer": true}`` (vuelve al valor de antes de la ultima orden): el por
+    ciento de control de los pedidos que entren desde ahora. Vive en la API: cada
+    pedido lleva en ``extra_args`` el vigente al entrar (``opciones.CLAVE_CONTROL``)
+    y el worker y el planificador deciden su grupo con ese; los que ya estaban no
+    cambian de grupo. ``neutro`` no lo toca."""
+    cuerpo = await _cuerpo(request)
+    motivo = cuerpo.get("motivo", "")
+    reg = corrida.registro_api()
+    antes = reg.por_ciento
+    try:
+        if cuerpo.get("deshacer") is True:
+            if not _CONTROL_ANTES:
+                raise ValueError("deshacer: no hay orden de control para deshacer")
+            nuevo = _CONTROL_ANTES[-1]
+        else:
+            nuevo = _entero(cuerpo.get("por_ciento"), "por_ciento", 0, 100)
+    except ValueError as e:
+        reg.evento("api", "control", None, None, motivo, {"rechazo": str(e)})
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    async with _UNA_A_LA_VEZ:
+        if cuerpo.get("deshacer") is True:
+            _CONTROL_ANTES.pop()
+        else:
+            _CONTROL_ANTES[:] = [antes]
+        reg.por_ciento = nuevo
+    reg.evento("api", "control", {"por_ciento": antes}, {"por_ciento": nuevo},
+               motivo, {"deshacer": cuerpo.get("deshacer") is True})
+    p = metricas.prom()
+    if p is not None:
+        p.orden("control")
+    return {"tipo": "control", "antes": {"por_ciento": antes},
+            "despues": {"por_ciento": reg.por_ciento}}
+
+
 def ruta_orden(tipo: str, validar: Callable[[dict], dict]) -> None:
     """Para A2: ``POST /vivo/<tipo>`` con el validador dado."""
     ORDENES[tipo] = validar
@@ -297,6 +339,7 @@ async def estado(request: Request) -> dict:
         "rangos": resultados,
         "rangos_iguales": _sumas_iguales(resultados) is None,
         "externo": dict(EXTERNO),
+        "control_por_ciento_api": corrida.registro_api().por_ciento,
         "carpeta": str(corrida.carpeta(crear=False)),
         "commit": codigo, "rama": rama,
         "metricas": p.foto() if p is not None else {},
@@ -320,6 +363,7 @@ for _tipo in TABLAS:
     router.add_api_route(f"/{_tipo}", _ruta_tablas(_tipo), methods=["POST"],
                          dependencies=_ADMIN)
 router.add_api_route("/externo", _externo, methods=["POST"], dependencies=_ADMIN)
+router.add_api_route("/control", _control, methods=["POST"], dependencies=_ADMIN)
 
 
 def registrar(app: FastAPI) -> None:
