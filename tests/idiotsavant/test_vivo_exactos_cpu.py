@@ -244,8 +244,10 @@ def test_sesion(corrida, tmp_path):
         assert prim[s].sum() == int(s.sum() * 0.7), t
         assert m["t_ns"][s & prim].max() <= m["t_ns"][s & ~prim].min(), t
     cfg = tmp_path / "cfg.toml"
+    # la sintetica tiene ~14 pedidos: con el 20 % por hash la validacion puede
+    # quedar vacia; con la mitad hay de sobra
     cfg.write_text("[adaptador_rapido]\nmin_filas = 30\nmin_validacion = 10\n"
-                   "min_sombra = 10\n")
+                   "min_sombra = 10\nvalidacion_pct = 50.0\n")
     res = Fl.sesion(Fl.argumentos(["sesion", str(corrida), "--nombre", "ses",
                                    "--pasos", "20", "--tandas", "2", "--taus",
                                    "0.8,1.2", "--config", str(cfg)]))
