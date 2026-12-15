@@ -396,6 +396,15 @@ def midiendo_ahora() -> dict | None:
         return None
 
 
+ESPERA_CPU = 1800.0
+
+
+def corridas_cpu() -> list[str]:
+    """Corridas del panel andando con tope de memoria (pytest y herramientas de
+    ``lanzar_q4.py``, ``candado_gpu.scopes_con_tope``), menos las de vivo_engine."""
+    return [x for x in candado_gpu.scopes_con_tope() if "vivo_engine" not in x]
+
+
 class Midiendo:
     """Marca ``MIDIENDO`` mientras dura una medicion (``comprobar``, ``carga``,
     ``opencode`` y los modos que la usen) y lo borra al salir."""
@@ -409,6 +418,24 @@ class Midiendo:
                                         "desde": time.strftime("%H:%M:%S")}))
         self.p.anotar(f"midiendo     {self.modo}: las pruebas --cpu del panel esperan "
                       "hasta que termine")
+        # Las que ya corrian no ven la marca: se espera a que terminen antes de medir.
+        t0 = time.time()
+        otras = corridas_cpu()
+        if not otras:
+            self.p.anotar("cpu          ok  ninguna corrida del panel andando: se mide")
+            return
+        self.p.anotar(f"cpu          ··· {len(otras)} corridas del panel andando, se "
+                      f"espera (tope {mmss(ESPERA_CPU)}): " + " | ".join(otras))
+        self.p.etapa("esperando corridas --cpu", ESPERA_CPU)
+        while otras:
+            if time.time() - t0 > ESPERA_CPU:
+                MIDIENDO.unlink(missing_ok=True)
+                raise SystemExit("no se mide: siguen corridas del panel andando: "
+                                 + " | ".join(otras))
+            time.sleep(15)
+            otras = corridas_cpu()
+        self.p.anotar(f"cpu          ok  terminaron a los {mmss(time.time() - t0)}: se "
+                      "mide")
 
     def __exit__(self, *_) -> None:
         try:
