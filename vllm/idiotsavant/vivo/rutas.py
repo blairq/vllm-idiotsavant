@@ -18,11 +18,13 @@ A2 (actuadores, misma clave de administrador):
 
 * ``POST /vivo/temperatura`` ``{"tramo"|"tramos", "valores": [P tau]}`` (recorta a
   [0,1; 2,0] y devuelve cuales recorto).
+* ``POST /vivo/minp`` ``{"tramo"|"tramos", "valores": [P m]}``: multiplicador del
+  min_p del borrador por posicion (recorta a [1; 16]; 1 = el min_p del pedido).
 * ``POST /vivo/alfa`` ``{"tramo"|"tramos", "alfa": 0..1, "ranura"?: 0..7}``.
 * ``POST /vivo/ranura`` ``{"ranura": 1..7, "version": >=1, "archivo": ruta}``:
   safetensors con A [H, r] y B [r, H] en bf16, r <= 32, norma ``||AB||_2`` hasta
   ``VLLM_Q4_VIVO_TOPE_NORMA``; rechazada si un tramo la usa con alfa > 0.
-* ``POST /vivo/neutro``: alfa 0 y tau 1 en todo (la vuelta atras).
+* ``POST /vivo/neutro``: alfa 0, tau 1 y minp 1 en todo (la vuelta atras).
 * ``POST /vivo/externo`` ``{"origen", "tramo", "valores"}``: solo metricas y evento.
 
 Todas devuelven ``antes`` y ``despues``; un rechazo es 400 con el motivo.
@@ -100,6 +102,16 @@ def _validar_temperatura(cuerpo: dict) -> dict:
     return {"tipo": "temperatura", "tramos": _tramos(cuerpo), "valores": v}
 
 
+def _validar_minp(cuerpo: dict) -> dict:
+    v = cuerpo.get("valores")
+    if not isinstance(v, list) or not v:
+        raise ValueError("valores: va una lista de multiplicadores, uno por posicion")
+    for x in v:
+        if _numero(x, "minp") <= 0:
+            raise ValueError(f"minp {x!r}: va > 0")
+    return {"tipo": "minp", "tramos": _tramos(cuerpo), "valores": v}
+
+
 def _validar_alfa(cuerpo: dict) -> dict:
     a = _numero(cuerpo.get("alfa"), "alfa")
     if not 0.0 <= a <= 1.0:
@@ -129,9 +141,10 @@ def _validar_neutro(cuerpo: dict) -> dict:
 # tipo de orden -> validador del cuerpo JSON (devuelve la orden para el worker)
 ORDENES: dict[str, Callable[[dict], dict]] = {
     "captura": _validar_captura, "temperatura": _validar_temperatura,
+    "minp": _validar_minp,
     "alfa": _validar_alfa, "ranura": _validar_ranura, "neutro": _validar_neutro}
 # ordenes que cambian las tablas: id, suma de verificacion y deshacer
-TABLAS = ("temperatura", "alfa", "ranura", "neutro")
+TABLAS = ("temperatura", "minp", "alfa", "ranura", "neutro")
 # ``/vivo/externo``: lo ultimo de cada origen y tramo (no va a los rangos)
 EXTERNO: dict[str, dict] = {}
 _UNA_A_LA_VEZ = asyncio.Lock()

@@ -88,7 +88,7 @@ CUENTAS_CAPTURA = ("pasos", "aceptados", "filas", "acept_filas", "retenida",
                    "sin_propuesta", "acept_sin_propuesta", "desalineadas",
                    "pendientes")
 # Ordenes que cambian las tablas (con suma de verificacion y deshacer).
-ORDENES_TABLAS = ("temperatura", "alfa", "ranura", "neutro")
+ORDENES_TABLAS = ("temperatura", "minp", "alfa", "ranura", "neutro")
 
 
 class Rechazo(ValueError):
@@ -208,6 +208,13 @@ def _tau_instalada() -> bool:
     return borrador_muestreo_q4.tau_installed()
 
 
+def _minp_instalado() -> bool:
+    """El multiplicador de min_p actua: recorrido con tau y filtros compilados."""
+    from vllm.idiotsavant import borrador_muestreo_q4
+
+    return borrador_muestreo_q4.minp_installed()
+
+
 class Vivo:
     def __init__(self, max_num_reqs: int, device: torch.device, rango: int,
                  speculator=None, vllm_config=None) -> None:
@@ -229,6 +236,7 @@ class Vivo:
         self.ranura_req = torch.zeros(n, dtype=torch.int32, device=device)
         self.alfa_req = torch.zeros(n, dtype=torch.float32, device=device)
         self.tau_req = torch.ones(n, P, dtype=torch.float32, device=device)
+        self.minp_req = torch.ones_like(self.tau_req)
         self._fila = torch.zeros(n, dtype=torch.int32, device=device)
         # actuadores (A2)
         self.temp = temperatura.Temperatura(P, device)
@@ -367,6 +375,7 @@ class Vivo:
         self.ranura_req[req_index] = 0
         self.alfa_req[req_index] = 0.0
         self.tau_req[req_index] = 1.0
+        self.minp_req[req_index] = 1.0
         self.grupo_np[req_index] = g
         sp = sampling_params
         extra = getattr(sp, "extra_args", None) or {}
@@ -488,10 +497,12 @@ class Vivo:
 
     def armar(self) -> None:
         """Antes del borrador (fuera del grafo, sin sincronizar): la fila de tabla
-        de cada pedido (``grupo * NT + tramo``) a ``tau_req``, ``alfa_req`` y
-        ``ranura_req``. Cuatro operaciones de la placa sobre ``[max_num_reqs + 1]``."""
+        de cada pedido (``grupo * NT + tramo``) a ``tau_req``, ``minp_req``,
+        ``alfa_req`` y ``ranura_req``. Cinco operaciones de la placa sobre
+        ``[max_num_reqs + 1]``."""
         torch.add(self.tramo_req, self.grupo_req, alpha=NT, out=self._fila)
         torch.index_select(self.temp.tabla, 0, self._fila, out=self.tau_req)
+        torch.index_select(self.temp.minp_tabla, 0, self._fila, out=self.minp_req)
         torch.index_select(self.adap.alfa_tg, 0, self._fila, out=self.alfa_req)
         torch.index_select(self.adap.ranura_tg, 0, self._fila, out=self.ranura_req)
 
@@ -901,6 +912,7 @@ class Vivo:
     # --- actuadores (A2) -------------------------------------------------------------
     def _foto_tablas(self) -> dict:
         return {"posiciones": self.P, "tau_tramo": self.temp.foto(),
+                "minp_tramo": self.temp.foto_minp(),
                 **self.adap.foto()}
 
     def suma(self) -> dict:
@@ -910,7 +922,7 @@ class Vivo:
                 or not (ab[0][0].any().item() or ab[1][0].any().item()))
         return {
             "tablas": adaptador.suma(self.temp.tabla, self.adap.alfa_tg,
-                                     self.adap.ranura_tg),
+                                     self.adap.ranura_tg, self.temp.minp_tabla),
             "ranuras": [self.adap.suma_ranura(s) for s in range(opciones.RANURAS)],
             "espejo": self.temp.espejo_ok() and self.adap.espejo_ok(),
             "ranura0_cero": cero,
@@ -953,6 +965,28 @@ class Vivo:
                     tau[t] = nuevo
 
             return cambio, antes, despues
+        if tipo == "minp":
+            if not _minp_instalado():
+                raise Rechazo("minp: el recorrido del borrador con tau y filtros no "
+                              "esta instalado (VLLM_Q4_VIVO=1 y "
+                              "VLLM_Q4_BORRADOR_FILTROS=1)")
+            ts = self._tramos(o)
+            try:
+                v = temperatura.validar(o.get("valores"), self.P)
+            except ValueError as e:
+                raise Rechazo(str(e)) from None
+            nuevo, recortados = temperatura.recortar(v, temperatura.MINP_MIN,
+                                                     temperatura.MINP_MAX)
+            mp = self.temp.minp
+            antes = {"minp": {opciones.TRAMOS[t]: mp[t].tolist() for t in ts}}
+            despues = {"minp": {opciones.TRAMOS[t]: nuevo.tolist() for t in ts},
+                       "recortados": recortados}
+
+            def cambio() -> None:
+                for t in ts:
+                    mp[t] = nuevo
+
+            return cambio, antes, despues
         if tipo == "alfa":
             ts = self._tramos(o)
             a = o.get("alfa")
@@ -990,12 +1024,15 @@ class Vivo:
             return cambio, antes, despues
         if tipo == "neutro":
             antes = {"tau_tramo": self.temp.foto(),
+                     "minp_tramo": self.temp.foto_minp(),
                      "alfa_tramo": [float(x) for x in alfa]}
             despues = {"tau_tramo": [[1.0] * self.P for _ in range(NT)],
+                       "minp_tramo": [[1.0] * self.P for _ in range(NT)],
                        "alfa_tramo": [0.0] * NT}
 
             def cambio() -> None:
                 tau[:] = 1.0
+                self.temp.minp[:] = 1.0
                 alfa[:] = 0.0
 
             return cambio, antes, despues
@@ -1055,6 +1092,7 @@ class Vivo:
             return {"rango": self.rango, "rechazo": str(e)}
         ad = self.adap
         guardado = {"id": o.get("id"), "tau": self.temp.tau.copy(),
+                    "minp": self.temp.minp.copy(),
                     "alfa": ad.alfa.copy(), "ranura": ad.ranura.copy(),
                     "meta": (list(ad.version), list(ad.archivo), list(ad.sha256),
                              list(ad.norma), list(ad.rango)),
@@ -1076,6 +1114,7 @@ class Vivo:
             return {"rango": self.rango, "deshecho": False, "suma": self.suma()}
         ad = self.adap
         self.temp.tau[:] = g["tau"]
+        self.temp.minp[:] = g["minp"]
         ad.alfa[:] = g["alfa"]
         ad.ranura[:] = g["ranura"]
         (ad.version, ad.archivo, ad.sha256, ad.norma, ad.rango) = (

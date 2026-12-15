@@ -288,6 +288,7 @@ def _walk_q4_tau_kernel(
     stats_stride,
     tau_ptr,
     tau_stride,
+    minp_ptr,
     num_steps: tl.constexpr,
     top_k: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -299,10 +300,15 @@ def _walk_q4_tau_kernel(
 ):
     """Copy of ``_walk_q4_kernel`` for the borrador vivo (``VLLM_Q4_VIVO``,
     ``vllm/idiotsavant/vivo/temperatura.py``), kept apart so the existing kernel
-    stays byte for byte. The only change: after the penalties and the filters,
-    step j's scores are divided by ``tau[req_state, j]`` before the draw and
-    before the store to ``realized_scores``, so the rejection reads the scores the
-    token was drawn from. tau 1 divides exactly: the same bits as the original."""
+    stays byte for byte. Two changes:
+
+    * min_p of step j is ``min(min_p * minp[req_state, j], 1)`` (``minp``: a
+      multiplier with the stride of ``tau``; 1 gives the request's min_p bit for
+      bit, and a request without min_p stays without it);
+    * after the penalties and the filters, step j's scores are divided by
+      ``tau[req_state, j]`` before the draw and before the store to
+      ``realized_scores``, so the rejection reads the scores the token was drawn
+      from. tau 1 divides exactly: the same bits as the original."""
     row = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_K)
     mask = offsets < top_k
@@ -332,7 +338,6 @@ def _walk_q4_tau_kernel(
         filtering = (valid & (temperature != 0.0)
                      & (use_min_p | use_top_k | use_top_p))
         safe_temp = tl.where(temperature != 0.0, temperature, 1.0)
-        log_min_p = tl.log(tl.where(use_min_p, min_p, 1.0))
     previous = 0
     pen_rows = 0
     fil_rows = 0
@@ -371,6 +376,10 @@ def _walk_q4_tau_kernel(
                                 axis=0) > 0).to(tl.int32)
             scores = penalized
         if FILTERS and SAMPLE_PROBABILISTIC:
+            mult = tl.load(minp_ptr + req64 * tau_stride + step, mask=valid,
+                           other=1.0)
+            min_p_j = tl.minimum(min_p * mult, 1.0)
+            log_min_p = tl.log(tl.where(use_min_p, min_p_j, 1.0))
             x = scores.to(tl.float32) / safe_temp
             alive = mask & (x > float("-inf"))
             x = tl.where(alive, x, float("-inf"))
@@ -476,15 +485,21 @@ def walk(
     penalties: bool,
     filters: bool,
     tau: torch.Tensor | None = None,
+    minp: torch.Tensor | None = None,
 ) -> None:
-    """``tau``: ``[max_num_reqs + 1, num_steps]`` float32 of the borrador vivo
-    (``_walk_q4_tau_kernel``), or None (``_walk_q4_kernel``, untouched)."""
+    """``tau`` and ``minp`` (min_p multiplier; None: 1): ``[max_num_reqs + 1,
+    num_steps]`` float32 of the borrador vivo (``_walk_q4_tau_kernel``), or None
+    (``_walk_q4_kernel``, untouched)."""
     extra: tuple = ()
     kernel = _walk_q4_kernel
     if tau is not None:
         assert tau.dtype == torch.float32 and tau.shape[1] == num_steps
         assert tau.stride(1) == 1
-        extra = (tau, tau.stride(0))
+        if minp is None:
+            minp = torch.ones_like(tau)
+        assert (minp.dtype == torch.float32 and minp.shape == tau.shape
+                and minp.stride() == tau.stride())
+        extra = (tau, tau.stride(0), minp)
         kernel = _walk_q4_tau_kernel
     kernel[(num_reqs,)](
         scores.contiguous(),
@@ -621,6 +636,12 @@ def tau_installed() -> bool:
     return _state is not None and _state.vivo
 
 
+def minp_installed() -> bool:
+    """The borrador vivo's min_p multiplier acts here: the walk with tau and the
+    filters (``VLLM_Q4_BORRADOR_FILTROS``) compiled in."""
+    return tau_installed() and bool(_state.filters)
+
+
 def install(sampler, vllm_config) -> None:
     """Wraps ``DFlash2Speculator._sample_path`` and ``propose`` in this process.
 
@@ -665,7 +686,7 @@ def install(sampler, vllm_config) -> None:
                             "propio (%d pedidos, K=%d, %d pasos)", st.device.index,
                             num_reqs, self.selector_top_k,
                             self.num_speculative_steps)
-            tau = None
+            tau = minp = None
             if st.vivo:
                 # [Q4 vivo] fixed-address per-request tau, armed before each
                 # propose outside the graph (vivo/control.py, Vivo.armar)
@@ -675,14 +696,14 @@ def install(sampler, vllm_config) -> None:
                 if v is None:
                     raise RuntimeError("VLLM_Q4_VIVO: the draft walk runs before "
                                        "the borrador vivo state exists")
-                tau = v.tau_req
+                tau, minp = v.tau_req, v.minp_req
             walk(scores, candidate_ids, self.sample_pos, self.sample_idx_mapping,
                  self.temperature, self.seeds, self.draft_tokens,
                  self._selector_scores, st.params, st.top_k, ps.prompt_bin_mask,
                  ps.output_bin_counts, st.stats, num_reqs,
                  self.num_speculative_steps,
                  self.selector_top_k, self.draft_logits is not None,
-                 self.use_fp64_gumbel, st.penalties, st.filters, tau)
+                 self.use_fp64_gumbel, st.penalties, st.filters, tau, minp)
 
         cls.propose, cls._sample_path = propose, _sample_path
         cls._q4_walk = True

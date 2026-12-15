@@ -907,19 +907,23 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     xdg.mkdir()
     eventos, errores = base / "eventos.jsonl", base / "stderr.log"
     p.anotar(f"carpeta      {juego} (vacia; datos de opencode aparte en {xdg})")
-    # tau del grupo vivo por tramo antes de la sesion (el control queda en 1); al
-    # final, neutro
+    # tau y multiplicador de min_p del grupo vivo por tramo antes de la sesion (el
+    # control queda en 1); al final, neutro
+    tocar = bool(a.tau or a.minp)
     try:
-        for tramo, valores in taus(a.tau):
-            orden(p, k, "temperatura", {"tramo": tramo, "valores": valores},
-                  "vivo_engine opencode")
+        for tipo, textos in (("temperatura", a.tau), ("minp", a.minp)):
+            for tramo, valores in taus(textos):
+                orden(p, k, tipo, {"tramo": tramo, "valores": valores},
+                      "vivo_engine opencode")
     except (SystemExit, Exception):
-        orden(p, k, "neutro", {}, "vivo_engine opencode (tau cortada)")
+        orden(p, k, "neutro", {}, "vivo_engine opencode (tau o minp cortada)")
         raise
-    if a.tau:
+    if tocar:
         est = http("/vivo/estado", k)
         p.anotar(f"tau          pedida {a.tau}; /vivo/estado tau_tramo "
-                 f"{json.dumps(est.get('tau_tramo'), ensure_ascii=False)[:600]}")
+                 f"{json.dumps(est.get('tau_tramo'), ensure_ascii=False)}")
+        p.anotar(f"minp         pedido {a.minp}; /vivo/estado minp_tramo "
+                 f"{json.dumps(est.get('minp_tramo'), ensure_ascii=False)}")
     antes = ini = vivo_carga.metricas(URL)
     if a.captura:
         captura(p, k, "iniciar", a.captura)
@@ -957,7 +961,7 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
             if a.captura:
                 time.sleep(3)
                 captura(p, k, "parar")
-            if a.tau:
+            if tocar:
                 orden(p, k, "neutro", {}, "vivo_engine opencode")
     time.sleep(5)
     fin = vivo_carga.metricas(URL)
@@ -1026,6 +1030,10 @@ def main() -> None:
     ap.add_argument("--tau", action="append",
                     help="opencode: tau del grupo vivo antes de la sesion, "
                          "TRAMO=v0,...,vP-1 (repetible; al final, neutro)")
+    ap.add_argument("--minp", action="append",
+                    help="opencode: multiplicador del min_p del borrador del grupo "
+                         "vivo, TRAMO=m0,...,mP-1 (1 a 16; repetible; al final, "
+                         "neutro)")
     ap.add_argument("--salida", type=pathlib.Path)
     a = ap.parse_args()
     if a.modo == "guardia":

@@ -37,6 +37,8 @@ RANGO = 32
 # Temperatura (A2): rango de tau (se recorta al fijarla) y tope por defecto de la
 # norma espectral de A @ B de una capa (cambio relativo maximo de h con alfa 1).
 TAU_MIN, TAU_MAX = 0.1, 2.0
+# Multiplicador del min_p del borrador (A2): rango (se recorta al fijarlo).
+MINP_MIN, MINP_MAX = 1.0, 16.0
 TOPE_NORMA = 1.0
 # Posiciones del borrador en cadena: las del servidor (``num_speculative_tokens``),
 # hasta ``POSICIONES_MAX``; cada paso verifica P + 1 filas. Candidatos del selector

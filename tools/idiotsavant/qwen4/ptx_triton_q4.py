@@ -68,7 +68,7 @@ def _walk_tipos() -> dict:
         "params_stride": "i32", "top_k_ptr": "*i32", "prompt_mask_ptr": "*i32",
         "prompt_mask_stride": "i32", "counts_ptr": "*i32", "counts_stride": "i32",
         "stats_ptr": "*i64", "stats_stride": "i32", "tau_ptr": "*fp32",
-        "tau_stride": "i32",
+        "tau_stride": "i32", "minp_ptr": "*fp32",
     }
 
 

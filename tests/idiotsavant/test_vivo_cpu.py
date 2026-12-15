@@ -1502,6 +1502,12 @@ def test_ordenes_tablas_y_dos_rangos(vivo_env, monkeypatch, P):
     rangos = [control.Vivo(4, torch.device("cpu"), r, specs[r], None)
               for r in (0, 1)]
     v0 = rangos[0]
+    NT = len(opciones.TRAMOS)
+    # sin filtros compilados en el recorrido, el multiplicador de min_p se rechaza
+    monkeypatch.setattr(control, "_minp_instalado", lambda: False)
+    assert "rechazo" in v0.aplicar({"tipo": "minp", "tramos": [0],
+                                    "valores": [2.0] * P})
+    monkeypatch.setattr(control, "_minp_instalado", lambda: True)
     ptr = {k: specs[0]._q4_vivo[k].data_ptr() for k in ("A", "B")}
     ptr_t = (v0.temp.tabla.data_ptr(), v0.adap.alfa_tg.data_ptr(),
              v0.adap.ranura_tg.data_ptr())
@@ -1525,6 +1531,9 @@ def test_ordenes_tablas_y_dos_rangos(vivo_env, monkeypatch, P):
         {"tipo": "temperatura", "tramos": [0], "valores": [1.0] * (P - 1) + [True]},
         {"tipo": "temperatura", "tramos": [0],
          "valores": [1.0] * (P - 1) + [float("nan")]},
+        {"tipo": "minp", "tramos": [0], "valores": [1.0] * (P - 1)},
+        {"tipo": "minp", "tramos": [0],
+         "valores": [1.0] * (P - 1) + [float("inf")]},
         {"tipo": "alfa", "tramos": [0], "alfa": 1.5},
         {"tipo": "alfa", "tramos": [0], "alfa": 0.5},               # ranura 0
         {"tipo": "alfa", "tramos": [0], "alfa": 0.5, "ranura": 2},  # vacia
@@ -1566,6 +1575,18 @@ def test_ordenes_tablas_y_dos_rangos(vivo_env, monkeypatch, P):
     assert r["tablas"]["tau_tramo"][0] == ([2.0] + [0.75] * (P - 2)
                                            + [float(np.float32(0.1))])
     assert r["tablas"]["tau_tramo"][1] == [1.0] * P
+    # multiplicador de min_p: recorte a [1, 16], tabla de la placa (control en 1),
+    # armado por pedido y vuelta con neutro
+    r = a_los_dos({"tipo": "minp", "tramos": [1],
+                   "valores": [0.5] + [4.0] * (P - 2) + [40.0]})
+    assert r["despues"]["recortados"] == [0, P - 1]
+    assert r["tablas"]["minp_tramo"][1] == [1.0] + [4.0] * (P - 2) + [16.0]
+    assert r["tablas"]["minp_tramo"][0] == [1.0] * P
+    assert r["suma"]["espejo"]
+    assert torch.equal(v0.temp.minp_tabla[NT:], torch.ones(NT, P))
+    a_los_dos({"tipo": "neutro"})
+    assert v0.temp.foto_minp() == [[1.0] * P] * NT
+    assert torch.equal(v0.temp.minp_tabla, torch.ones(2 * NT, P))
     # cargar y activar; cargar en una ranura en uso se rechaza; deshacer
     r = a_los_dos({"tipo": "ranura", "ranura": 1, "version": 3, "archivo": capa,
                    "id": "c1"})
@@ -1596,9 +1617,13 @@ def test_ordenes_tablas_y_dos_rangos(vivo_env, monkeypatch, P):
     v0.agregar(0, viv0, [1, PENSAR], 2, _sp())
     v0.agregar(1, viv1, [1, 2], 2, _sp())
     v0.agregar(2, con, [1, 2], 2, _sp())
+    a_los_dos({"tipo": "minp", "tramos": [0], "valores": [3.0] * P})
     monkeypatch.setattr(control, "_vivo", v0)
     v0.armar()
     tau = v0.temp.tau
+    assert torch.equal(v0.minp_req[0], torch.full((P,), 3.0))
+    for i in (1, 2, 4):  # respuesta, control y descarte
+        assert torch.equal(v0.minp_req[i], torch.ones(P))
     assert torch.equal(v0.tau_req[0], torch.from_numpy(tau[0]))
     assert torch.equal(v0.tau_req[1], torch.ones(P))
     assert torch.equal(v0.tau_req[2], torch.ones(P))   # control
@@ -1618,8 +1643,10 @@ def test_ordenes_tablas_y_dos_rangos(vivo_env, monkeypatch, P):
     assert np.array_equal(out[1].float().numpy().view(np.uint32), ref.view(np.uint32))
     # neutro: todo vuelve a los bits de entrada
     r = a_los_dos({"tipo": "neutro"})
-    assert r["despues"] == {"tau_tramo": [[1.0] * P] * 3, "alfa_tramo": [0.0] * 3}
+    assert r["despues"] == {"tau_tramo": [[1.0] * P] * 3,
+                            "minp_tramo": [[1.0] * P] * 3, "alfa_tramo": [0.0] * 3}
     v0.armar()
+    assert torch.equal(v0.minp_req, torch.ones_like(v0.minp_req))
     assert torch.equal(bits(control.adaptar(spec, h, 3)), bits(h))
     assert torch.equal(v0.tau_req, torch.ones_like(v0.tau_req))
     est = rangos[1].estado()
@@ -1808,13 +1835,13 @@ class _Recorrido:
         self.params[bm.TOP_P] = 0.9
         self.top_k[:] = 10
 
-    def correr(self, prob, pen, fil, tau=None):
+    def correr(self, prob, pen, fil, tau=None, minp=None):
         toks = torch.zeros(self.R, self.S, dtype=torch.int64)
         real = torch.full((self.R, self.S, self.K), float("nan"))
         self.bm.walk(self.scores, self.cand, self.sample_pos, self.idx, self.temp,
                      self.seeds, toks, real, self.params, self.top_k, self.prompt,
                      self.counts, self.stats, self.R, self.S, self.K, prob, False,
-                     pen, fil, tau)
+                     pen, fil, tau, minp)
         return toks, real
 
 
@@ -1865,6 +1892,43 @@ def test_tau_en_el_recorrido(_log1p_en_el_interprete, P):
          "realized_scores = filtrado / tau; tau c a T igual que sin tau a c T")
 
 
+@pytest.mark.parametrize("P", [5, 7])
+def test_minp_en_el_recorrido(_log1p_en_el_interprete, P):
+    """Multiplicador de min_p del borrador (``minp_req``): 1) 1 da los bits del kernel
+    sin vivo (sorteo con penalizaciones y filtros); 2) m por pedido da los bits del
+    recorrido con min_p = min(min_p m, 1) en el pedido y multiplicador 1; 3) un pedido
+    sin min_p sigue sin el; 4) min_p m >= 1 deja solo los empatados con el maximo."""
+    g = torch.Generator().manual_seed(100 + P)
+    bits = lambda t: t.contiguous().view(torch.int32)  # noqa: E731
+    b = _Recorrido(R=8, S=P, semilla=200 + P)
+    b.penalizar(g)
+    b.filtrar()
+    b.params[b.bm.MIN_P] = torch.tensor([0.02, 0.05, 0.0, 0.1, 0.02, 0.3, 0.0, 0.07])
+    uno = torch.ones(b.R, P)
+    t0, r0 = b.correr(True, True, True)
+    t1, r1 = b.correr(True, True, True, tau=uno, minp=uno)
+    assert torch.equal(t0, t1) and torch.equal(bits(r0), bits(r1))
+    m = torch.tensor([4.0, 8.0, 16.0, 2.0, 1.0, 16.0, 1.0, 3.0])
+    t2, r2 = b.correr(True, True, True, tau=uno,
+                      minp=m[:, None].expand(b.R, P).contiguous())
+    base = b.params[b.bm.MIN_P].clone()
+    b.params[b.bm.MIN_P] = torch.minimum(base * m, torch.tensor(1.0))
+    t3, r3 = b.correr(True, True, True, tau=uno, minp=uno)
+    assert torch.equal(t2, t3) and torch.equal(bits(r2), bits(r3))
+    sin = base == 0
+    assert torch.equal(t2[sin], t0[sin]) and torch.equal(bits(r2[sin]), bits(r0[sin]))
+    filtrados = lambda r: (r == float("-inf")).sum().item()  # noqa: E731
+    assert filtrados(r2[~sin]) > filtrados(r0[~sin])
+    tope = (base * m >= 1.0)
+    assert tope.any()
+    for x in r2[tope]:
+        vivos = x[x > float("-inf")]
+        assert len(vivos) >= 1 and (vivos == vivos.max()).all()
+    fila(f"vivo minp ok  P={P}: multiplicador 1 da los bits del kernel sin vivo; m da "
+         "los bits de min_p = min(min_p m, 1); sin min_p no cambia; con min_p m >= 1 "
+         "queda solo el maximo")
+
+
 _FUENTE_WALK_ORIGINAL = ("1f593884d59c4bc163f05dda43699864"
                          "ec4268132dcc1c4bedb578699d6d2fc6")
 
@@ -1884,10 +1948,10 @@ def test_kernel_del_recorrido_sin_tocar():
     assert hashlib.sha256(fuente.encode()).hexdigest() == _FUENTE_WALK_ORIGINAL
     viejo = bm._walk_q4_kernel.arg_names
     assert bm._walk_q4_tau_kernel.arg_names == (
-        viejo[:viejo.index("num_steps")] + ["tau_ptr", "tau_stride"]
+        viejo[:viejo.index("num_steps")] + ["tau_ptr", "tau_stride", "minp_ptr"]
         + viejo[viejo.index("num_steps"):])
     fila("vivo kernel ok  _walk_q4_kernel igual al de antes byte a byte; la copia con "
-         "tau suma solo tau_ptr y tau_stride")
+         "tau suma solo tau_ptr, tau_stride y minp_ptr")
 
 
 def test_tau_sortea_de_la_q_registrada(_log1p_en_el_interprete):

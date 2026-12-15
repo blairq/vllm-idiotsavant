@@ -32,7 +32,8 @@ from vllm.idiotsavant.vivo.opciones import (
 # de Prometheus son solo las P del servidor.
 NT, NG, NP = len(TRAMOS), len(GRUPOS), POSICIONES_MAX
 PREFIJO = "vllm:q4_vivo_"
-TIPOS_ORDEN = ("temperatura", "ranura", "alfa", "captura", "externo", "neutro")
+TIPOS_ORDEN = ("temperatura", "minp", "ranura", "alfa", "captura", "externo",
+               "neutro")
 # ``tirado``: la verificacion de un paso que el planificador tiro (el pedido ya
 # habia terminado cuando llego su salida): ni el contador ni la captura la usan.
 # ``retenida``: fila ya verificada y retenida (``control._retener``) cuando se paro la

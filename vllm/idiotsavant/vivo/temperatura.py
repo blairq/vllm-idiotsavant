@@ -22,6 +22,12 @@ division da los mismos bits (``x / 1 == x``, tambien para -inf). Es el orden
 
 Valores: se rechazan los no finitos y los que no son positivos; los demas se recortan
 a ``[TAU_MIN, TAU_MAX]`` (0,1 - 2,0) y la orden dice cuales se recortaron.
+
+Multiplicador de min_p del borrador (``minp``, misma forma y mismo camino:
+``minp_tabla`` -> ``minp_req``): en el mismo kernel, en la posicion j el min_p del
+pedido pasa a ``min(min_p * m, 1)``, donde hoy se aplica (sobre ``s / T``, antes de
+tau). 1 da los mismos bits; un pedido sin min_p sigue sin el. Se recorta a
+``[MINP_MIN, MINP_MAX]`` (1 - 16). Actua solo con ``VLLM_Q4_BORRADOR_FILTROS``.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ from vllm.idiotsavant.vivo import opciones
 
 NT = len(opciones.TRAMOS)
 TAU_MIN, TAU_MAX = opciones.TAU_MIN, opciones.TAU_MAX
+MINP_MIN, MINP_MAX = opciones.MINP_MIN, opciones.MINP_MAX
 
 
 def validar(valores, posiciones: int | None = None) -> list[float]:
@@ -52,15 +59,17 @@ def validar(valores, posiciones: int | None = None) -> list[float]:
             raise ValueError(f"valores: {x!r} no es un numero")
         x = float(x)
         if not math.isfinite(x) or x <= 0:
-            raise ValueError(f"valores: {x!r} (van finitos y positivos; se recortan "
-                             f"a [{TAU_MIN}, {TAU_MAX}])")
+            raise ValueError(f"valores: {x!r} (van finitos y positivos; tau se "
+                             f"recorta a [{TAU_MIN}, {TAU_MAX}] y minp a "
+                             f"[{MINP_MIN}, {MINP_MAX}])")
         out.append(x)
     return out
 
 
-def recortar(valores: list[float]) -> tuple[np.ndarray, list[int]]:
+def recortar(valores: list[float], lo: float = TAU_MIN,
+             hi: float = TAU_MAX) -> tuple[np.ndarray, list[int]]:
     v = np.asarray(valores, np.float32)
-    r = np.clip(v, np.float32(TAU_MIN), np.float32(TAU_MAX)).astype(np.float32)
+    r = np.clip(v, np.float32(lo), np.float32(hi)).astype(np.float32)
     return r, [j for j in range(len(v)) if r[j] != v[j]]
 
 
@@ -70,14 +79,23 @@ class Temperatura:
         self.tabla = torch.ones(2 * NT, posiciones, dtype=torch.float32,
                                 device=device)
         self.tau = np.ones((NT, posiciones), np.float32)
+        self.minp_tabla = torch.ones_like(self.tabla)
+        self.minp = np.ones((NT, posiciones), np.float32)
 
     def subir(self) -> None:
         self.tabla[:NT].copy_(torch.from_numpy(self.tau))
+        self.minp_tabla[:NT].copy_(torch.from_numpy(self.minp))
 
     def espejo_ok(self) -> bool:
-        t = self.tabla.cpu()
-        return bool(torch.equal(t[:NT], torch.from_numpy(self.tau))
-                    and torch.equal(t[NT:], torch.ones_like(t[NT:])))
+        ok = True
+        for tabla, host in ((self.tabla, self.tau), (self.minp_tabla, self.minp)):
+            t = tabla.cpu()
+            ok = ok and torch.equal(t[:NT], torch.from_numpy(host)) and torch.equal(
+                t[NT:], torch.ones_like(t[NT:]))
+        return bool(ok)
 
     def foto(self) -> list[list[float]]:
         return [[float(x) for x in fila] for fila in self.tau]
+
+    def foto_minp(self) -> list[list[float]]:
+        return [[float(x) for x in fila] for fila in self.minp]
