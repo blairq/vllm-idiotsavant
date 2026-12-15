@@ -123,10 +123,16 @@ class Seguidor:
     def nuevos(self, nombres) -> leer.Lote:
         lotes = []
         for fr in self.c.fragmentos():
-            fr.releer()
             ya = self.leidas.get(fr.numero, 0)
+            try:
+                fr.releer()
+                if fr.n > ya:
+                    lotes.append(self.c.lote(nombres, [fr],
+                                             {fr.numero: slice(ya, fr.n)}))
+            except (ValueError, OSError):
+                # .parcial a medio escribir: sin filas nuevas de este fragmento
+                continue
             if fr.n > ya:
-                lotes.append(self.c.lote(nombres, [fr], {fr.numero: slice(ya, fr.n)}))
                 self.leidas[fr.numero] = fr.n
         # sin fragmentos todavia (la captura arranca con la sesion) o sin filas
         # nuevas: None, se espera a la vuelta siguiente

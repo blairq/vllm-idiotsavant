@@ -473,3 +473,29 @@ DFlash2 hoy es error al arrancar (`prefijo_q4.motivos`). Lo que falta, en orden:
   `POST /vivo/*` con esa clave si está (`clave_admin`, ae223ebb71, nunca corrió con
   ella); (4) el controlador (`vivo/controlador.py`, lee `VLLM_API_KEY`) tiene que leer
   la de administrador. El dashboard no cambia (solo GET con la común).
+
+## DFlash2-plus etapa 3: defectos del controlador en vivo (15-12, anotados, sin arreglar)
+
+Sesión de la Pagoda 18:07–19:03, corrida `20261215-210031`. Arreglados ya (sin
+probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
+"completo"`, y un `.parcial` a medio escribir cuenta como «sin filas nuevas». Quedan:
+
+- Vivo contra control no es comparable a escala de minutos: el grupo se sortea por
+  pedido y la sesión la dominan pocos pedidos largos (pensamiento: 94 pedidos vivos,
+  21 de control; tres pedidos vivos suman 17.700 de 53.383 pasos con 1,05–1,16
+  aceptados; entre pedidos va de 1,05 a 2,46). El freno y la rejilla deciden sobre
+  eso. Hace falta sortear por paso dentro del pedido o comparar por bloque de tiempo
+  y acumular.
+- `tau_rejilla` con `exigir_ic = false` y `margen = 0` aplica con 1 pedido e IC
+  [-inf, +inf]: falta un mínimo de pedidos, no solo de pasos.
+- El freno queda bloqueado mientras entrena el adaptador (mismo bucle; hubo una
+  ventana de 21 mil filas).
+- El freno mira 2 sub-ventanas de 60 s con 30 pasos mínimos por grupo: ruido.
+- El juez de validación por versión se agrupa en 2 o 3 pedidos en pensamiento (t de
+  12,7 o 4,3; la v9 con un solo grupo dio IC infinito) y `publicar_si = "media"`
+  publica sobre eso.
+- La capa se encoge dos veces: el acercamiento (`tope_distancia`, `acercada`
+  0,33–0,93) y el tope de norma (entrenada 4–8, publicada 0,95).
+- Las órdenes se anotan con el `t` de los datos de la ventana, no con la hora del
+  envío: la versión por fila reconstruida es aproximada.
+- `--hilos` del controlador fija solo torch (no BLAS de numpy).

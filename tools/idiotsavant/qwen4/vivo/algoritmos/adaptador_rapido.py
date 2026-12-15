@@ -648,18 +648,25 @@ class AdaptadorRapido(Algoritmo):
         las dos a alfa 1 y con la tau vigente, apareado por fila."""
         ctx.cabeza = self.entorno.cabeza()
         ctx.vocab = vocab or self.entorno.vocab
+        # con el vocabulario completo, los 16 se recalculan con la capa (conjunto
+        # emulado); con "fijo" la capa solo reordenaria los 16 registrados
+        conjunto = ctx.conjunto
+        ctx.conjunto = "emulado" if ctx.vocab == "completo" else conjunto
         sel = np.zeros(len(v.lote), bool)
         sel[filas] = True
         sel &= ctx.anclas >= 0
         sumas = []
-        for A_, B_ in (vig, nueva):
-            e = Estado(estado.posiciones)
-            e.tau_tramo = estado.tau_tramo.copy()
-            e.minp_tramo = estado.minp_tramo.copy()
-            e.pesos[1 + t] = (A_, B_)
-            e.ranura_tramo[t] = 1 + t
-            e.alfa_tramo[t] = 1.0
-            sumas.append(ctx.suma_texto(e, sel))
+        try:
+            for A_, B_ in (vig, nueva):
+                e = Estado(estado.posiciones)
+                e.tau_tramo = estado.tau_tramo.copy()
+                e.minp_tramo = estado.minp_tramo.copy()
+                e.pesos[1 + t] = (A_, B_)
+                e.ranura_tramo[t] = 1 + t
+                e.alfa_tramo[t] = 1.0
+                sumas.append(ctx.suma_texto(e, sel))
+        finally:
+            ctx.conjunto = conjunto
         return Rp.dif_pareada(sumas[1][sel], sumas[0][sel],
                               v.lote.meta["pedido"][sel])
 
