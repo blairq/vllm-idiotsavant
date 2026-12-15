@@ -1057,8 +1057,16 @@ def test_captura_con_pedidos_en_curso_al_prender_y_al_apagar(vivo_env, monkeypat
     assert (c["pasos"], c["aceptados"]) == (o["pasos"], o["aceptados"]), (c, o)
     assert c["pasos"] == c["filas"] + c["retenida"] + c["sin_propuesta"], c
     assert c["sin_propuesta"] > 0 and c["desalineadas"] == 0, c
-    metas = [np.load(p / "meta.npy") for p in
-             sorted((vivo_env / "corridas").glob("*/pasos/*"))]
+    # ``parar`` no espera al hilo del escritor (esperar=0): antes de leer el disco,
+    # que terminen los escritores que quedan (como en test_cuentas_del_planificador;
+    # los ya terminados salen de ``_viejos`` al cosechar)
+    escritores = v._viejos + ([v.escritor] if v.escritor is not None else [])
+    for e in escritores:
+        e._hilo.join(30)
+        assert not e._hilo.is_alive() and e.error is None
+    carpetas = sorted((vivo_env / "corridas").glob("*/pasos/*"))
+    assert carpetas and not [p for p in carpetas if p.name.endswith(".parcial")]
+    metas = [np.load(p / "meta.npy") for p in carpetas]
     m = np.concatenate(metas)
     monkeypatch.setattr(vr, "H", w.spec.hidden_size)
     ok, texto = vr.contador_ficha(len(m), int(m["n_acept"].sum()),
