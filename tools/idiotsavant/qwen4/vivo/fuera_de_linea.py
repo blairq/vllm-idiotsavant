@@ -1732,6 +1732,9 @@ def cota(a) -> dict:
                                  "cota"), "corridas": {}}
     rng = np.random.default_rng(a.semilla)
     pruebas = [(f, 1.0) for f in formas] + [(formas[0], fr) for fr in fracs]
+    total = NT * len(pruebas) * max(cortes)
+    hechos = 0
+    t_ini = time.time()
     for t, tn in enumerate(TRAMOS):
         entren, valid, _ = alg._datos(v_ent, ctx_e, t)
         if len(entren) < alg.min_filas or len(valid) < alg.min_validacion:
@@ -1754,6 +1757,7 @@ def cota(a) -> dict:
                     perd = alg.perdida(tr, v_ent.lote, lote_, ctx_e.obj,
                                        ctx_e.anclas[lote_], tau, transf=mod)
                     paso += 1
+                    hechos += 1
                     if perd is None:
                         continue
                     opt.zero_grad()
@@ -1783,6 +1787,12 @@ def cota(a) -> dict:
                                       "segundos": round(time.time() - t0, 1)}
                 _fila(f"cota {tn} {nom} {corte_} pasos ({time.time() - t0:.0f} s): "
                       f"validacion -E[L] {val:.4f}; juez en el juicio {_fmt_d(d)}")
+                if hechos:
+                    proy = (time.time() - t_ini) / hechos * total / 60
+                    _fila(f"cota avance {hechos}/{total} pasos en "
+                          f"{(time.time() - t_ini) / 60:.1f} min; proyectado ~{proy:.0f} min "
+                          "al ritmo medio hasta aca (las formas grandes van mas lentas)"
+                          + (" -- PASA DE 2 h 30" if proy > 150 else ""))
             res["corridas"][f"{tn}/{nom}"] = curva
     return res
 
