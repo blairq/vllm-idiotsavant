@@ -583,9 +583,14 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
     despues = vivo_carga.metricas(URL)
     anotar_medias(p, rs, a.etiqueta or "carga")
     p.anotar("captura      " + vivo_carga.texto_captura(antes, despues))
+    # acumuladas desde el arranque del engine (incluye salud y corridas previas)
     filas_m, _ = vivo_carga.revisar_metricas(despues)
     for x in filas_m:
         p.anotar(f"metricas     {x}")
+    # solo este intervalo: la que aisla que pedidos producen la diferencia
+    filas_i, _ = vivo_carga.revisar_intervalo(antes, despues, rs)
+    for x in filas_i:
+        p.anotar(f"intervalo    {x}")
     if a.salida:
         a.salida.write_text(json.dumps(rs, ensure_ascii=False, indent=1))
         p.anotar(f"salida       {a.salida}")
@@ -695,6 +700,8 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     for x in filas_m:
         if x.startswith(("suma", "posiciones")):
             p.anotar(f"metricas     {x}")
+    for x in vivo_carga.revisar_intervalo(ini, fin)[0]:
+        p.anotar(f"intervalo    {x}")
     est = http("/vivo/estado", k)
     carpeta = pathlib.Path(est.get("carpeta", ""))
     if carpeta.is_dir():

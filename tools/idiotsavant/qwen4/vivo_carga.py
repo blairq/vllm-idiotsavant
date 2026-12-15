@@ -300,6 +300,44 @@ def texto_captura(antes: dict, despues: dict) -> str:
             + f", cola {cola:.0f}, descartes {desc}")
 
 
+def revisar_intervalo(antes: dict, despues: dict,
+                      rs: list[dict] | None = None) -> tuple[list[str], bool]:
+    """Las mismas sumas que ``revisar_metricas`` pero solo del intervalo (despues
+    menos antes), con la diferencia vivo - vLLM; y los pedidos cuyo propio delta
+    no cierra (pasos o aceptados de vivo contra spec_decode)."""
+    filas, bien = [], True
+    pares = (("aceptados", "vllm:spec_decode_num_accepted_tokens"),
+             ("propuestos", "vllm:spec_decode_num_draft_tokens"),
+             ("pasos", "vllm:spec_decode_num_drafts"))
+    for vivo, base in pares:
+        a = delta(antes, despues, f"{PREFIJO}{vivo}_total")
+        b = delta(antes, despues, f"{base}_total")
+        bien &= a == b
+        filas.append(f"suma {vivo} {'ok ' if a == b else 'MAL'} vivo {a:.0f} contra "
+                     f"{base} {b:.0f} (diferencia {a - b:+.0f})")
+    pos = sorted({int(dict(et)["position"]) for (n, et) in despues
+                  if n == "vllm:spec_decode_num_accepted_tokens_per_pos_total"})
+    for j in pos:
+        a = delta(antes, despues, f"{PREFIJO}aceptados_pos_total", posicion=str(j))
+        b = delta(antes, despues, "vllm:spec_decode_num_accepted_tokens_per_pos_total",
+                  position=str(j))
+        bien &= a == b
+        filas.append(f"suma aceptados_pos {j} {'ok ' if a == b else 'MAL'} vivo "
+                     f"{a:.0f} contra per_pos {b:.0f} (diferencia {a - b:+.0f})")
+    a = delta(antes, despues, f"{PREFIJO}tokens_total")
+    b = delta(antes, despues, "vllm:generation_tokens_total")
+    filas.append(f"tokens emitidos vivo {a:.0f} contra generation_tokens {b:.0f} "
+                 f"(diferencia {a - b:+.0f})")
+    if rs is not None:
+        raros = [r for r in rs if "error" not in r
+                 and (r["pasos"] != r["base_pasos"] or r["aceptados"] != r["base_acept"])]
+        filas.append(f"pedidos que no cierran {len(raros)} de {len(rs)}: " + "; ".join(
+            f"{r['caso']} s{r['semilla']} fin {r.get('fin')} pasos "
+            f"{r['pasos'] - r['base_pasos']:+.0f} acept "
+            f"{r['aceptados'] - r['base_acept']:+.0f}" for r in raros[:12]))
+    return filas, bien
+
+
 def revisar_metricas(m: dict) -> tuple[list[str], bool]:
     filas, bien = [], True
     faltan = [f for f in FAMILIAS
