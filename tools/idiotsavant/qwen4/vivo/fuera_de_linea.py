@@ -107,6 +107,19 @@ def rejilla(a) -> dict:
     res: dict = {"taus": taus, "tau_registrada": tau0.tolist(), "margen": margen,
                  "exigir_ic": exigir_ic, "celdas": {}, "optimo": {}}
     propuesta = tau0.copy()
+    # control: la tau registrada como variante tiene que dar exactamente 0
+    e = Estado(P)
+    e.tau_tramo = tau0.copy()
+    rc, ic = Rp.evaluar(ctx, e, 0, a.semilla, base=base)
+    res["control_tau_registrada"] = {}
+    for t, tn in enumerate(TRAMOS):
+        sel = (m["tramo"] == t) & (m["grupo"] == 0) & ctx.valido
+        if sel.any():
+            res["control_tau_registrada"][tn] = _dif(rc, r0, sel, ped, tn)
+    _fila("rejilla control tau registrada contra sin cambios (tiene que dar 0): "
+          + "; ".join(f"{tn} {d['dif']:+.6f} ESS {d['ess']}/{d['n']}" for tn, d in
+                      res["control_tau_registrada"].items())
+          + f"; posiciones {_cuentas(ic)}")
     t0 = time.time()
     for t, tn in enumerate(TRAMOS):
         sel = (m["tramo"] == t) & (m["grupo"] == 0) & ctx.valido & elegir
@@ -179,7 +192,8 @@ def _entrenar(a, v_ent, cab, salida, rango, P, nombre):
     cfg = leer_config()["adaptador_rapido"]
     cfg.update({"publicar_s": 1e18, "historia_s": 1e18, "rango": rango,
                 "pasos_por_tanda": max(1, a.pasos // a.tandas),
-                "max_filas": len(v_ent.lote) + 1})
+                "max_filas": len(v_ent.lote) + 1,
+                **({"paciencia": a.paciencia} if a.paciencia is not None else {})})
     ent = Entorno(salida / nombre, lambda: cab, semilla=a.semilla, cota="importancia")
     alg = crear("adaptador_rapido", {"adaptador_rapido": cfg}, ent)
     for t in range(NT):
@@ -348,9 +362,13 @@ def adaptador(a) -> dict:
                    "validacion": p.get("validacion") if p else None,
                    "publicada": bool(p and p.get("publicada")),
                    "motivo": (p or {}).get("motivo") or (
-                       None if p else f"sin entrenar: entrena {len(e)} < "
-                       f"{alg.min_filas} o validacion {len(v_)} < "
-                       f"{alg.min_validacion}")}
+                       None if p else "sin entrenar: " + "; ".join(
+                           x for x in (
+                               f"filas de entrenamiento {len(e)} < {alg.min_filas}"
+                               if len(e) < alg.min_filas else "",
+                               f"filas de validacion {len(v_)} < "
+                               f"{alg.min_validacion} (reparto por hash de pedido)"
+                               if len(v_) < alg.min_validacion else "") if x))}
             if out["publicada"]:
                 A, B_ = leer_capa(p["archivo"])
                 out["juicio"] = _juzgar(alg, t, ctx, v_pru, A, B_, alg.gradas,
@@ -410,6 +428,8 @@ def argumentos(argv=None):
                     "elegir tau (rejilla); se mide en el resto")
     ap.add_argument("--tandas", type=int, default=10)
     ap.add_argument("--pasos", type=int, default=200, help="pasos de entrenamiento")
+    ap.add_argument("--paciencia", type=int, default=None,
+                    help="evaluaciones sin mejorar antes de cortar la tanda (TOML: 3)")
     ap.add_argument("--rangos", default="8", help="lista: 8,16,32")
     ap.add_argument("--controles", action="store_true",
                     help="capa al azar de la misma norma y etiquetas barajadas")

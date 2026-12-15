@@ -139,11 +139,14 @@ def filtrar(s, temp, top_k, top_p, min_p):
 
 
 def log_softmax(x, eje=-1):
+    """Con todo en -inf (posiciones sin proponer, o todo filtrado) da -inf, no nan."""
     x = np.asarray(x, np.float64)
     m = np.max(x, axis=eje, keepdims=True)
     m = np.where(np.isfinite(m), m, 0.0)
+    s = np.sum(np.exp(x - m), axis=eje, keepdims=True)
     with np.errstate(divide="ignore"):
-        return x - m - np.log(np.sum(np.exp(x - m), axis=eje, keepdims=True))
+        lse = np.where(s > 0, np.log(np.where(s > 0, s, 1.0)), 0.0)
+    return x - m - lse
 
 
 def q_de_puntajes(punt, temp):
