@@ -1219,6 +1219,10 @@ def sesion(a) -> dict:
     la ``rejilla`` de tau con el mismo juez y el mismo corte. Al final, una fila por
     tramo y grada con las cuatro."""
     a.controles = True
+    c = _corrida(a)
+    lote = c.lote(Rp.SIN_H5)
+    fuentes_sesion = _fila_fuentes(Rp.Contexto(lote, a.tau_orden), "sesion")
+    del lote
     ad = adaptador(a)
     rj = rejilla(a)
     cf = ad["configuraciones"]
@@ -1235,12 +1239,14 @@ def sesion(a) -> dict:
                             for k, j in fuentes_.items()}
             _fila(f"sesion {tn} alfa {g}: " + "; ".join(
                 f"{k} " + (_fmt(d) if d else "sin capa") for k, d in
-                tabla[tn][g].items()) + ("" if ent.get("publicada") else
+                tabla[tn][g].items()) + f"; filas del entrenamiento {ent.get('filas')}"
+                + ("" if ent.get("publicada") else
                                          " (la entrenada NO se propuso)"))
     for tn in TRAMOS:
         if tn not in tabla:
             _fila(f"sesion {tn}: sin capa entrenada (ver la fila del adaptador)")
-    return {"adaptador": ad, "rejilla": rj, "tabla": tabla}
+    return {"fuentes": fuentes_sesion, "adaptador": ad, "rejilla": rj,
+            "tabla": tabla}
 
 
 def argumentos(argv=None):
