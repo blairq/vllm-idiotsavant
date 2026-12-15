@@ -58,6 +58,7 @@ from vllm.idiotsavant.vivo import (
     adaptador,
     captura,
     corrida,
+    memoria,
     opciones,
     temperatura,
     tramo,
@@ -88,7 +89,7 @@ CUENTAS_CAPTURA = ("pasos", "aceptados", "filas", "acept_filas", "retenida",
                    "sin_propuesta", "acept_sin_propuesta", "desalineadas",
                    "pendientes")
 # Ordenes que cambian las tablas (con suma de verificacion y deshacer).
-ORDENES_TABLAS = ("temperatura", "minp", "alfa", "ranura", "neutro")
+ORDENES_TABLAS = ("temperatura", "minp", "alfa", "ranura", "neutro", "memoria")
 
 
 class Rechazo(ValueError):
@@ -242,6 +243,9 @@ class Vivo:
         self.temp = temperatura.Temperatura(P, device)
         tablas = getattr(speculator, "_q4_vivo", None) or {}
         self.adap = adaptador.Adaptador(device, tablas.get("A"), tablas.get("B"))
+        n_mem = opciones.memoria()
+        self.mem = (memoria.Memoria(max_num_reqs, P, n_mem, device) if n_mem
+                    else None)
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
         self.pedido_np = np.full(n, -1, np.int32)
@@ -378,6 +382,8 @@ class Vivo:
         self.alfa_req[req_index] = 0.0
         self.tau_req[req_index] = 1.0
         self.minp_req[req_index] = 1.0
+        if self.mem is not None:
+            self.mem.reiniciar(req_index, ids[prompt_len:])
         self.grupo_np[req_index] = g
         sp = sampling_params
         extra = getattr(sp, "extra_args", None) or {}
@@ -507,6 +513,8 @@ class Vivo:
         torch.index_select(self.temp.minp_tabla, 0, self._fila, out=self.minp_req)
         torch.index_select(self.adap.alfa_tg, 0, self._fila, out=self.alfa_req)
         torch.index_select(self.adap.ranura_tg, 0, self._fila, out=self.ranura_req)
+        if self.mem is not None:
+            self.mem.armar(self._fila)
 
     def logits(self, logits: torch.Tensor) -> None:
         if self.principal and self.nivel:
@@ -622,6 +630,9 @@ class Vivo:
                     self.fuera_de_filas["anillo_verif"] += 1
                     self._desalineados.update(
                         r for r, d in zip(info["req_ids"], info["draft"]) if d > 0)
+        if self.mem is not None:
+            # con el tramo de antes de este paso (el de cuando se propuso)
+            self.mem.anotar(idx, smp, ns, self.grupo_req, self.tramo_req)
         tramo.actualizar(self.tramo_req, idx, smp, ns)
         if self.principal:
             self.cosechar(vivos)
@@ -647,6 +658,10 @@ class Vivo:
             "alfa": self.alfa_req[seguro], "tau": self.tau_req[seguro],
             "minp_m": self.minp_req[seguro],
         }
+        if self.mem is not None:
+            fuentes.update({"mem_prop": self.mem.prop[seguro],
+                            "mem_tipo": self.mem.tipo[seguro].view(torch.uint8),
+                            "mem_beta": self.mem.beta[seguro]})
         info = {"req_ids": list(input_batch.req_ids[:n]),
                 "idx": np.asarray(input_batch.idx_mapping_np[:n]).copy(),
                 "paso": self.paso, "t_ns": time.time_ns()}
@@ -766,6 +781,7 @@ class Vivo:
                 "grupo": int(self.grupo_np[r]), "ranura": int(a["ranura"][i]),
                 "alfa": float(a["alfa"][i]), "tau": a["tau"][i].copy(),
                 "minp_m": a["minp_m"][i].copy(),
+                **{k: a[k][i].copy() for k in captura.MEMORIA if k in a},
                 **{k: m[j] for j, k in enumerate(MUESTREO)},
             }
             self.union.propuesta(rid, info["paso"], fila)
@@ -848,6 +864,10 @@ class Vivo:
                 "minp_m": ((mr, P), torch.float32),
                 "pen_prompt": ((mr, P, K), torch.uint8),
                 "pen_cuenta": ((mr, P, K), torch.int16),
+                **({"mem_prop": ((mr, P), torch.int32),
+                    "mem_tipo": ((mr, P), torch.uint8),
+                    "mem_beta": ((mr, P), torch.float32)}
+                   if self.mem is not None else {}),
             }, RANURAS_COPIA)
             if nivel >= 2:
                 filas = min(int(self.spec.max_num_tokens), FC_FILAS_MAX)
@@ -918,24 +938,30 @@ class Vivo:
     def _foto_tablas(self) -> dict:
         return {"posiciones": self.P, "tau_tramo": self.temp.foto(),
                 "minp_tramo": self.temp.foto_minp(),
-                **self.adap.foto()}
+                **self.adap.foto(),
+                **(self.mem.foto() if self.mem is not None else {})}
 
     def suma(self) -> dict:
         """Suma de verificacion de las tablas de este rango (sincroniza)."""
         ab = self.adap.ranuras()
         cero = (ab is None
                 or not (ab[0][0].any().item() or ab[1][0].any().item()))
+        mem = self.mem.tablas() if self.mem is not None else ()
         return {
             "tablas": adaptador.suma(self.temp.tabla, self.adap.alfa_tg,
-                                     self.adap.ranura_tg, self.temp.minp_tabla),
+                                     self.adap.ranura_tg, self.temp.minp_tabla,
+                                     *mem),
             "ranuras": [self.adap.suma_ranura(s) for s in range(opciones.RANURAS)],
-            "espejo": self.temp.espejo_ok() and self.adap.espejo_ok(),
+            "espejo": (self.temp.espejo_ok() and self.adap.espejo_ok()
+                       and (self.mem is None or self.mem.espejo_ok())),
             "ranura0_cero": cero,
         }
 
     def _subir(self) -> None:
         self.temp.subir()
         self.adap.subir()
+        if self.mem is not None:
+            self.mem.subir()
 
     @staticmethod
     def _tramos(o: dict) -> list[int]:
@@ -1028,17 +1054,56 @@ class Vivo:
 
             return cambio, antes, despues
         if tipo == "neutro":
+            mem = self.mem
             antes = {"tau_tramo": self.temp.foto(),
                      "minp_tramo": self.temp.foto_minp(),
-                     "alfa_tramo": [float(x) for x in alfa]}
+                     "alfa_tramo": [float(x) for x in alfa],
+                     **(mem.foto() if mem is not None else {})}
             despues = {"tau_tramo": [[1.0] * self.P for _ in range(NT)],
                        "minp_tramo": [[1.0] * self.P for _ in range(NT)],
                        "alfa_tramo": [0.0] * NT}
+            if mem is not None:
+                despues.update({k: [[0.0] * self.P for _ in range(NT)]
+                                for k in mem.foto()})
 
             def cambio() -> None:
                 tau[:] = 1.0
                 self.temp.minp[:] = 1.0
                 alfa[:] = 0.0
+                if mem is not None:
+                    mem.par[:] = 0.0
+                    mem.uno[:] = 0.0
+
+            return cambio, antes, despues
+        if tipo == "memoria":
+            mem = self.mem
+            if mem is None:
+                raise Rechazo("memoria: la memoria corta no esta instalada "
+                              "(VLLM_Q4_VIVO_MEMORIA=1)")
+            ts = self._tramos(o)
+            nuevos: dict[str, np.ndarray] = {}
+            recortados: dict[str, list[int]] = {}
+            for k in memoria.TIPOS:
+                if o.get(k) is None:
+                    continue
+                try:
+                    v = memoria.validar(o[k], self.P)
+                except ValueError as e:
+                    raise Rechazo(f"{k}: {e}") from None
+                nuevos[k], recortados[k] = memoria.recortar(v)
+            if not nuevos:
+                raise Rechazo("memoria: va par y/o uno (beta por posicion)")
+            host = {"par": mem.par, "uno": mem.uno}
+            antes = {k: {opciones.TRAMOS[t]: host[k][t].tolist() for t in ts}
+                     for k in nuevos}
+            despues = {k: {opciones.TRAMOS[t]: v.tolist() for t in ts}
+                       for k, v in nuevos.items()}
+            despues["recortados"] = recortados
+
+            def cambio() -> None:
+                for k, v in nuevos.items():
+                    for t in ts:
+                        host[k][t] = v
 
             return cambio, antes, despues
         if tipo == "ranura":
@@ -1101,7 +1166,9 @@ class Vivo:
                     "alfa": ad.alfa.copy(), "ranura": ad.ranura.copy(),
                     "meta": (list(ad.version), list(ad.archivo), list(ad.sha256),
                              list(ad.norma), list(ad.rango)),
-                    "AB": None}
+                    "AB": None,
+                    "mem": (None if self.mem is None
+                            else (self.mem.par.copy(), self.mem.uno.copy()))}
         if o.get("tipo") == "ranura":
             s = o["ranura"]
             guardado["AB"] = (s, ad.A[s].cpu().clone(), ad.B[s].cpu().clone())
@@ -1128,6 +1195,8 @@ class Vivo:
             s, A, B = g["AB"]
             ad.A[s].copy_(A)
             ad.B[s].copy_(B)
+        if g["mem"] is not None:
+            self.mem.par[:], self.mem.uno[:] = g["mem"]
         self._subir()
         self._deshacer = None
         return {"rango": self.rango, "deshecho": True, "suma": self.suma(),
@@ -1142,6 +1211,7 @@ class Vivo:
             **self._foto_tablas(),
             "suma": self.suma(),
             "tau_instalada": _tau_instalada() if self.spec is not None else False,
+            "memoria": self.mem.resumen() if self.mem is not None else None,
             "tope_norma": opciones.tope_norma(),
             "pasos": self.paso,
             "planificacion": "asincrona" if self.asincrono else "sincrona",

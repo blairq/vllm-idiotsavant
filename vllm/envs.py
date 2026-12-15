@@ -200,6 +200,8 @@ if TYPE_CHECKING:
     VLLM_Q4_VIVO_CAPTURA: int = 0
     VLLM_Q4_VIVO_CONTROL: int = 10
     VLLM_Q4_VIVO_TOPE_NORMA: str = ""
+    VLLM_Q4_VIVO_MEMORIA: bool = False
+    VLLM_Q4_VIVO_MEMORIA_N: int = 128
     VLLM_Q4_BORRADOR_W8: str = ""
     VLLM_ISV_PN172_DESALOJO_SESION: str = ""
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
@@ -1657,6 +1659,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Tope de la norma espectral de A @ B de una capa del borrador vivo (vacia: 1,0;
     # vllm/idiotsavant/vivo/adaptador.py). No cambia los grafos.
     "VLLM_Q4_VIVO_TOPE_NORMA": lambda: os.getenv("VLLM_Q4_VIVO_TOPE_NORMA", ""),
+    # Memoria corta del borrador (DFlash2-plus etapa 1, vllm/idiotsavant/vivo/
+    # memoria.py): ventana por pedido de lo emitido, en la placa. Pide VLLM_Q4_VIVO.
+    "VLLM_Q4_VIVO_MEMORIA": lambda: os.getenv("VLLM_Q4_VIVO_MEMORIA", "0") == "1",
+    # Tokens de esa ventana (32 a 2048).
+    "VLLM_Q4_VIVO_MEMORIA_N": lambda: int(os.getenv("VLLM_Q4_VIVO_MEMORIA_N", "128")
+                                          or 128),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
     # suma propia con menos de 64 filas (vllm/idiotsavant/borrador_w8_q4.py).
     # Prendido con el Qwen4 sin definirla; "0" la apaga. El valor crudo entra en la

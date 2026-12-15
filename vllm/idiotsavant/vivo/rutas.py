@@ -24,7 +24,10 @@ A2 (actuadores, misma clave de administrador):
 * ``POST /vivo/ranura`` ``{"ranura": 1..7, "version": >=1, "archivo": ruta}``:
   safetensors con A [H, r] y B [r, H] en bf16, r <= 32, norma ``||AB||_2`` hasta
   ``VLLM_Q4_VIVO_TOPE_NORMA``; rechazada si un tramo la usa con alfa > 0.
-* ``POST /vivo/neutro``: alfa 0, tau 1 y minp 1 en todo (la vuelta atras).
+* ``POST /vivo/neutro``: alfa 0, tau 1, minp 1 y beta 0 en todo (la vuelta atras).
+* ``POST /vivo/memoria`` ``{"tramo"|"tramos", "par"?: [P beta], "uno"?: [P beta]}``:
+  empujon de la memoria corta por posicion (recorta a [0; 8]; solo con
+  ``VLLM_Q4_VIVO_MEMORIA``).
 * ``POST /vivo/externo`` ``{"origen", "tramo", "valores"}``: solo metricas y evento.
 * ``POST /vivo/control`` ``{"por_ciento": 0..100}`` o ``{"deshacer": true}``: por
   ciento de control de los pedidos que entren desde ahora (en la API; ``neutro`` no
@@ -141,13 +144,32 @@ def _validar_neutro(cuerpo: dict) -> dict:
     return {"tipo": "neutro"}
 
 
+def _validar_memoria(cuerpo: dict) -> dict:
+    orden = {"tipo": "memoria", "tramos": _tramos(cuerpo)}
+    for k in ("par", "uno"):
+        v = cuerpo.get(k)
+        if v is None:
+            continue
+        if not isinstance(v, list) or not v:
+            raise ValueError(f"{k}: va una lista de beta, una por posicion")
+        for x in v:
+            if _numero(x, k) < 0:
+                raise ValueError(f"{k} {x!r}: va >= 0")
+        orden[k] = v
+    if "par" not in orden and "uno" not in orden:
+        raise ValueError("va par y/o uno (beta por posicion, de 0 a "
+                         f"{opciones.BETA_MAX})")
+    return orden
+
+
 # tipo de orden -> validador del cuerpo JSON (devuelve la orden para el worker)
 ORDENES: dict[str, Callable[[dict], dict]] = {
     "captura": _validar_captura, "temperatura": _validar_temperatura,
     "minp": _validar_minp,
-    "alfa": _validar_alfa, "ranura": _validar_ranura, "neutro": _validar_neutro}
+    "alfa": _validar_alfa, "ranura": _validar_ranura, "neutro": _validar_neutro,
+    "memoria": _validar_memoria}
 # ordenes que cambian las tablas: id, suma de verificacion y deshacer
-TABLAS = ("temperatura", "minp", "alfa", "ranura", "neutro")
+TABLAS = ("temperatura", "minp", "alfa", "ranura", "neutro", "memoria")
 # ``/vivo/externo``: lo ultimo de cada origen y tramo (no va a los rangos)
 EXTERNO: dict[str, dict] = {}
 _UNA_A_LA_VEZ = asyncio.Lock()

@@ -13,6 +13,8 @@ Las ``VLLM_Q4_VIVO*`` se declaran en ``vllm/envs.py`` (tipo y lectura) y tienen 
   que arranca la captura; se cambia en marcha con ``POST /vivo/captura``.
 * ``VLLM_Q4_VIVO_CONTROL`` (0-100, por defecto 10): por ciento de pedidos del grupo de
   control, elegido por el hash del id del pedido.
+* ``VLLM_Q4_VIVO_MEMORIA`` (0/1, apagada por defecto) y ``VLLM_Q4_VIVO_MEMORIA_N``
+  (32-2048, por defecto 128): memoria corta del borrador (``memoria.py``).
 
 Solo depende de la biblioteca estandar y de ``vllm.envs``: lo importan el proceso de
 la API, el planificador y los workers.
@@ -40,6 +42,10 @@ TAU_MIN, TAU_MAX = 0.1, 2.0
 # Multiplicador del min_p del borrador (A2): rango (se recorta al fijarlo).
 MINP_MIN, MINP_MAX = 1.0, 16.0
 TOPE_NORMA = 1.0
+# Memoria corta (DFlash2-plus etapa 1): tokens de la ventana y rango del empujon
+# beta (unidades de logit; se recorta al fijarlo).
+MEMORIA_N_MIN, MEMORIA_N_MAX = 32, 2048
+BETA_MIN, BETA_MAX = 0.0, 8.0
 # Posiciones del borrador en cadena: las del servidor (``num_speculative_tokens``),
 # hasta ``POSICIONES_MAX``; cada paso verifica P + 1 filas. Candidatos del selector
 # (DFlash2 del Qwen4): fijos.
@@ -100,6 +106,22 @@ def por_ciento_control() -> int:
     n = int(envs.VLLM_Q4_VIVO_CONTROL)
     if not 0 <= n <= 100:
         raise ValueError(f"VLLM_Q4_VIVO_CONTROL={n}: va de 0 a 100")
+    return n
+
+
+def memoria() -> int:
+    """Tokens de la ventana de la memoria corta, o 0 si esta apagada
+    (``VLLM_Q4_VIVO_MEMORIA``, ``VLLM_Q4_VIVO_MEMORIA_N``). Pide ``VLLM_Q4_VIVO``."""
+    from vllm import envs
+
+    if not envs.VLLM_Q4_VIVO_MEMORIA:
+        return 0
+    if not envs.VLLM_Q4_VIVO:
+        raise ValueError("VLLM_Q4_VIVO_MEMORIA=1: pide VLLM_Q4_VIVO=1")
+    n = int(envs.VLLM_Q4_VIVO_MEMORIA_N)
+    if not MEMORIA_N_MIN <= n <= MEMORIA_N_MAX:
+        raise ValueError(f"VLLM_Q4_VIVO_MEMORIA_N={n}: va de {MEMORIA_N_MIN} a "
+                         f"{MEMORIA_N_MAX}")
     return n
 
 
