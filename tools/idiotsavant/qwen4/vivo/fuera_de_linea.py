@@ -1041,12 +1041,19 @@ def rechazo(a) -> dict:
         # solo donde las dos son finitas (fuera hay -inf o NaN: inf - inf avisa)
         d_ = np.abs(np.where(both, ours, 0.0) - np.where(both, kern, 0.0))
         dif = d_[both]
+        malas_ = ((d_ > tol) & both) | solo
         out = {"comparadas": int(both.sum()),
                "max_dif": float(dif.max()) if dif.size else None,
                "filas_con_dif": int(((d_ > tol) & both).any(1).sum()
                                     + solo.any(1).sum()),
-               "finita_en_una_sola": int(solo.sum()), "tolerancia": tol}
-        _fila(f"rechazo {nombre} nuestra contra kernel: {out}")
+               "finita_en_una_sola": int(solo.sum()), "tolerancia": tol,
+               "origen": [_origen_fila(lote, filas[i], np.flatnonzero(malas_[i]),
+                                       ours[i], kern[i])
+                          for i in np.flatnonzero(malas_.any(1))[:5]]}
+        _fila(f"rechazo {nombre} nuestra contra kernel: " + str(
+            {k: v for k, v in out.items() if k != "origen"}))
+        for o in out["origen"]:
+            _fila(f"rechazo {nombre} fila con diferencia: {o}")
         return out
 
     res["c"] = comparar("c", cO, cK, dentro, 1e-4)
@@ -1067,6 +1074,25 @@ def rechazo(a) -> dict:
           f"{largo2.mean():.4f} contra {real.mean():.4f} reales; "
           f"{time.time() - t0:.0f} s")
     return res
+
+
+def _origen_fila(lote, f: int, pos: np.ndarray, ours, kern) -> dict:
+    """De donde sale una fila con diferencia en ``rechazo``: fragmento e indice,
+    pedido, tramo, grupo, posiciones, T, min_p del pedido, multiplicador, tau y
+    cuantos candidatos finitos quedan en ``punt`` en cada posicion."""
+    m = lote.meta
+    punt = lote["punt"][f]
+    return {"fragmento": int(lote.origen[f, 0]), "indice": int(lote.origen[f, 1]),
+            "pedido": int(m["pedido"][f]), "tramo": TRAMOS[int(m["tramo"][f])],
+            "grupo": int(m["grupo"][f]), "posiciones": pos.tolist(),
+            "n_prop": int(m["n_prop"][f]), "n_acept": int(m["n_acept"][f]),
+            "T": float(m["temp"][f]), "min_p": float(m["min_p"][f]),
+            "top_k": int(m["top_k"][f]), "top_p": float(m["top_p"][f]),
+            "minp_m": lote.minp_m([f])[0][pos].tolist(),
+            "tau": m["tau"][f][pos].astype(float).round(4).tolist(),
+            "finitos_en_punt": np.isfinite(punt[pos]).sum(-1).tolist(),
+            "nuestra": np.asarray(ours)[pos].astype(float).round(4).tolist(),
+            "kernel": np.asarray(kern)[pos].astype(float).round(4).tolist()}
 
 
 def aproximaciones(a) -> dict:
@@ -1671,7 +1697,10 @@ def inversa(a) -> dict:
     registrados y nuestra q con la tau registrada), el juez sin cambios contra lo
     real, el control identico (la tau registrada del tramo como variante: 0 exacto
     en las filas que la tienen) y tau uniforme de ``--taus-uniformes`` contra lo
-    registrado por tramo (con 1: volver a sin tau)."""
+    registrado por tramo (con 1: volver a sin tau). Con ``--sin-delta`` todo (lo
+    registrado tambien) sale de la q reconstruida desde ``pares``, sin la
+    diferencia sobre ``punt``: un candidato que el filtro registrado dejo en -inf
+    puede volver (la via con delta no puede deshacer un filtro)."""
     from vivo import texto as T
 
     res: dict = {"rechazo": rechazo(a)}
@@ -1679,7 +1708,11 @@ def inversa(a) -> dict:
     P = c.posiciones
     lote = c.lote(Rp.SIN_H5)
     m = lote.meta
-    ctx = Rp.Contexto(lote, a.tau_orden)
+    sin_delta = bool(getattr(a, "sin_delta", False))
+    ctx = Rp.Contexto(lote, a.tau_orden, delta=not sin_delta)
+    res["delta"] = not sin_delta
+    _fila("inversa via " + ("SIN delta: q reconstruida desde pares, tambien lo "
+                            "registrado" if sin_delta else "con delta sobre punt"))
     xt = T.texto(ctx)
     ped = m["pedido"].astype(np.int64)
     sel = ctx.valido & (m["pedido"] >= 0) & (m["grupo"] == 0) & (m["n_prop"] >= 1)
@@ -2293,6 +2326,9 @@ def argumentos(argv=None):
     ap.add_argument("--condicion", action="append", default=None,
                     help="inversa: TRAMO=TAU:M (repetible), la condicion 'con' de una "
                     "sesion alternada como variante en todas las filas")
+    ap.add_argument("--sin-delta", action="store_true",
+                    help="inversa: q reconstruida desde pares en vez de la "
+                    "diferencia sobre punt (puede revivir candidatos filtrados)")
     ap.add_argument("--por-condicion", action="store_true",
                     help="inversa y sesion: filas agrupadas por tramo y condicion "
                     "registrada de cada fila (tau y minp_m por posicion), no por "

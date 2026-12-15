@@ -208,6 +208,14 @@ def test_rechazo_registrado(corrida):
     son las del generador; ``objetivo`` usa la p registrada y no reconstruye."""
     res = Fl.rechazo(Fl.argumentos(["rechazo", str(corrida), "--nombre", "rech"]))
     assert res["regla"]["discrepancias"] == 0, res["regla"]
+    for k in ("c", "R", "lse_q"):   # sin diferencias: sin origenes que listar
+        assert res[k]["origen"] == [], (k, res[k]["origen"])
+    lt = leer.Corrida(corrida).lote(Rp.SIN_H5)
+    o = Fl._origen_fila(lt, 3, np.array([0, 2]), np.arange(8.0), np.arange(8.0) + 1)
+    assert o["posiciones"] == [0, 2] and o["nuestra"] == [0.0, 2.0]
+    assert o["kernel"] == [1.0, 3.0] and o["minp_m"] == [1.0, 1.0], o
+    assert o["finitos_en_punt"] == np.isfinite(lt["punt"][3][[0, 2]]).sum(-1).tolist()
+    assert (o["fragmento"], o["indice"]) == tuple(lt.origen[3].tolist())
     for k in ("c", "R", "lse_q"):
         assert res[k]["comparadas"] > 0, (k, res[k])
         assert res[k]["filas_con_dif"] == 0 and res[k]["finita_en_una_sola"] == 0, (
@@ -475,6 +483,49 @@ def test_minp_registrado(corrida_minp):
     assert d["dif"] == pytest.approx(2.5 - 2.0 / 3.0)
     assert d["ic95"] == pytest.approx([d["dif"] - 2.776 * se, d["dif"] + 2.776 * se])
     assert d["grupos"] == 5
+    # --sin-delta: q reconstruida desde pares (fp16), tambien lo registrado
+    sd = Fl.inversa(Fl.argumentos(["inversa", str(corrida_minp), "--nombre", "inv_sd",
+                                   "--taus-uniformes", "1", "--por-condicion",
+                                   "--sin-delta",
+                                   "--condicion", "pensamiento=1:4",
+                                   "--condicion", "respuesta=1:4",
+                                   "--condicion", "herramienta=1:4"]))
+    assert sd["delta"] is False and inv["delta"] is True
+    assert set(sd["tramos"]) == set(inv["tramos"])
+    # filas x4 donde el filtro registrado mato candidatos (punt -inf)
+    mato = (~np.isfinite(lote["punt"][s4])).any()
+    assert mato, "la sintetica x4 no filtro ningun candidato"
+    dif_neutras, dif_con = {}, {}
+    for gn in inv["tramos"]:
+        vd, vs = inv["tramos"][gn]["variantes"], sd["tramos"][gn]["variantes"]
+        if "min_p x[1.0" in gn:
+            # la condicion sobre filas neutras solo saca candidatos: las dos vias
+            # coinciden dentro del error de reconstruir q desde pares en fp16 (la
+            # misma cota que la TV < 0,01 de arriba, en aceptados por paso)
+            dif_neutras[gn] = vs[nom_c]["dif"] - vd[nom_c]["dif"]
+            assert abs(dif_neutras[gn]) < 0.01, (gn, vs[nom_c], vd[nom_c])
+        else:
+            # neutro sobre filas x4: la via con delta no revive lo filtrado, la
+            # reconstruida si
+            dif_con[gn] = vs["neutro (tau 1, min_p x1)"]["dif"] - vd[
+                "neutro (tau 1, min_p x1)"]["dif"]
+            assert dif_con[gn] != 0.0, (gn, vs, vd)
+            # la condicion registrada como variante sigue en 0 exacto sin delta
+            assert vs[nom_c]["dif"] == 0.0, (gn, vs[nom_c])
+    # lo mismo fila a fila: neutro (x1) en las filas x4; con delta ningun candidato
+    # en -inf en punt recibe q, reconstruida desde pares si
+    revive = {}
+    for d_ in (True, False):
+        _, lq_, _ = B.recorrer(lote, ctx.penal, f4, m["tau"][f4].astype(np.float32),
+                               np.zeros((1, len(f4), 5, 16)), forzar=borr,
+                               delta=d_, minp_m=np.ones((len(f4), 5)))
+        muerto = ~np.isfinite(lote["punt"][f4])
+        revive[d_] = int((np.isfinite(lq_[0]) & muerto).sum())
+    assert revive[True] == 0 and revive[False] > 0, revive
+    fila(f"vivo inversa sin delta: condicion en neutras sin - con delta "
+         f"{ {k.split(' / ')[0]: round(v, 5) for k, v in dif_neutras.items()} }; "
+         f"neutro en x4 sin - con delta "
+         f"{ {k.split(' / ')[0]: round(v, 5) for k, v in dif_con.items()} }")
     fila(f"vivo minp registrado: {int(con4.sum())} filas con x4; TV de la q contra "
          f"punt {tv['registrado']:.2e} (con x1 {tv['x1']:.2e}); x4 como variante = "
          f"0 exacto; quitarlo cambia "
