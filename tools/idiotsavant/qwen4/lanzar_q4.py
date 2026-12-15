@@ -115,7 +115,8 @@ TANDAS: dict[str, tuple[str, ...]] = {
                           "test_huella_27b.py"),
     "revision_gemini": ("test_revision_gemini_cpu.py", "test_decisiones_q4.py",
                         "test_huella_27b.py", "test_todas_las_llaves_q4_cpu.py"),
-    "vivo": ("test_vivo_cpu.py", "test_vivo_herramientas_cpu.py"),
+    "vivo": ("test_vivo_cpu.py", "test_vivo_exactos_cpu.py"),
+    "vivo_estadistico": ("test_vivo_estadisticos_cpu.py",),
 }
 
 

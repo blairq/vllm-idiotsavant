@@ -190,6 +190,16 @@ class Penal:
         self.sabido = np.zeros(forma, bool)
         self._hist: list[Counter | None] = [None] * N
         self._historias(lote)
+        self.registrado = "pen_prompt" in lote.datos and "pen_cuenta" in lote.datos
+        if self.registrado:
+            # lo que leyo el walk (marca del prompt y cuenta de la salida, antes de
+            # lo que el mismo walk propone): exacto, nada que inferir
+            cu = lote["pen_cuenta"].astype(np.int64)
+            self.flag = (lote["pen_prompt"] != 0) | (cu > 0)
+            self.cuenta = cu
+            self.sabido = np.ones(forma, bool)
+            self.n_inferidas = int(self.sabido.sum())
+            return
         if not self.activa.any():
             return
         idx = np.flatnonzero(self.activa)

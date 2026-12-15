@@ -32,6 +32,9 @@ import numpy as np
 # Arreglos con una fila por paso (los de nivel 2, fc y fc_idx, tienen otra N).
 PASOS = ("meta", "h5", "cand", "unario", "pares", "punt", "borr", "emit", "obj_ids",
          "obj_logits")
+# Opcionales, una fila por paso: lo que leen las penalizaciones del walk (las
+# corridas anteriores no los tienen; ``Corrida.lote`` los trae si estan).
+OPCIONALES = ("pen_prompt", "pen_cuenta")
 NIVEL2 = ("fc", "fc_idx")
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
 GRUPOS = ("vivo", "control")
@@ -113,7 +116,7 @@ class Fragmento:
             return self._mm[nombre]
         ruta = self.carpeta / f"{nombre}.npy"
         forma, dt, ini = self._info_de(nombre)
-        if nombre in PASOS:
+        if nombre in PASOS or nombre in OPCIONALES:
             n = self.n
         else:
             n = forma[0] if not self.parcial else self._filas_por_tamano(nombre)
@@ -230,8 +233,10 @@ class Corrida:
         return out
 
     def lote(self, nombres=PASOS, fragmentos: list[Fragmento] | None = None,
-             filas: dict[int, slice] | None = None) -> Lote:
-        """Las filas de los fragmentos dados (todos por defecto), en memoria.
+             filas: dict[int, slice] | None = None,
+             opcionales: bool = True) -> Lote:
+        """Las filas de los fragmentos dados (todos por defecto), en memoria, mas
+        los ``OPCIONALES`` que el fragmento tenga (con ``opcionales``).
         ``filas[numero]`` recorta un fragmento."""
         lotes = []
         for fr in (self.fragmentos() if fragmentos is None else fragmentos):
@@ -241,13 +246,17 @@ class Corrida:
             idx = np.arange(fr.n)[sl]
             if not len(idx):
                 continue
-            datos = {k: np.asarray(fr.arreglo(k)[sl]) for k in nombres}
+            datos = {k: np.asarray(fr.arreglo(k)[sl]) for k in nombres
+                     if k not in OPCIONALES or fr.tiene(k)}
+            if opcionales:
+                datos.update({k: np.asarray(fr.arreglo(k)[sl]) for k in OPCIONALES
+                              if k not in datos and fr.tiene(k)})
             origen = np.stack([np.full(len(idx), fr.numero), idx], 1).astype(np.int64)
             lotes.append(Lote(datos, origen))
         return Lote.juntar(lotes)
 
     def meta(self) -> Lote:
-        return self.lote(nombres=("meta",))
+        return self.lote(nombres=("meta",), opcionales=False)
 
     def completar(self, lote: Lote, nombres=PASOS) -> Lote:
         """Trae los arreglos ``nombres`` de las filas de ``lote`` (por su origen)."""

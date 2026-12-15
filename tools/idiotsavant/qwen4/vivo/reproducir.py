@@ -36,7 +36,7 @@ from vivo.estado import NT, TRAMOS, Estado, Orden, Registro, \
     escribir_json, fila_evento  # noqa: E402
 
 GRUPOS = ("vivo", "control")
-SIN_H5 = tuple(n for n in leer.PASOS if n != "h5")
+SIN_H5 = tuple(n for n in leer.PASOS + leer.OPCIONALES if n != "h5")
 APROX = [
     "variantes como diferencia sobre la q registrada (punt): el error del estado de "
     "penalizaciones inferido se cancela en primer orden; sin cambios = la q registrada",

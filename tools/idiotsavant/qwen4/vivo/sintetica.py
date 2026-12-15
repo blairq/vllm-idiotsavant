@@ -263,6 +263,10 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
                     "unario": un.astype(np.float16),
                     "pares": pares.astype(np.float16), "punt": punt,
                     "borr": borr.astype(np.int32),
+                    # lo que lee el walk: sin prompt; cuenta de la salida previa
+                    "pen_prompt": np.zeros((P, K), np.uint8),
+                    "pen_cuenta": np.array([[hist[p][int(t)] for t in cand[j]]
+                                            for j in range(P)], np.int16),
                     "t_ns": int((t_ini + paso * dt) * 1e9), "paso": paso,
                     "pedido": p, "tramo": tramo,
                     "grupo": 1 if p % control_cada == 0 else 0, "ranura": 0,

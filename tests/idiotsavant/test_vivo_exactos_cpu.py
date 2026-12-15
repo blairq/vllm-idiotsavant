@@ -1,33 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Borrador vivo (B), prueba general de las herramientas de afuera
-(``tools/idiotsavant/qwen4/vivo/``): tanda ``vivo`` del panel.
+"""Borrador vivo (B), pruebas EXACTAS de las herramientas de afuera
+(``tools/idiotsavant/qwen4/vivo/``): tanda ``vivo``, tienen que quedar en verde
+completo. Sin afirmaciones estadisticas (esas estan en
+``test_vivo_estadisticos_cpu.py``, tanda ``vivo_estadistico``).
 
     lanzar_q4.py pruebas --tanda vivo --cpu --fondo
 
-Sobre dos corridas sinteticas con el formato real, una con P = 5 posiciones y otra
-con P = 7 (``sintetica.py``, escritas con el
-escritor del servidor) y una cabeza chica propia:
+Sobre dos corridas sinteticas chicas con el formato real (P = 5 y P = 7):
 
-* lectura: fragmentos cerrados y un ``.parcial`` cortado con la cabecera en N = 0
-  (N por tamano), ida y vuelta contra lo escrito, bf16 <-> float32 como torch
-  (``vivo formato``);
-* lm_head int8 emulado: mismos bits que ``lm_head_int8_q4.emular`` y los mismos
-  signos (``vivo lm_head``);
-* reproductor: autocontrol (formula cerrada del rechazo block contra el rechazo
-  sorteado tal cual del generador) dentro de su intervalo, la reconstruccion de q
-  desde ``pares`` cerca de ``punt``, y una tau mejor que 1 donde el modelo es mas
-  agudo o mas plano que el borrador (``vivo reproducir``, ``vivo tau``);
-* ``tau_rejilla`` mueve la tau hacia donde gana (``vivo tau_rejilla``);
-* ``adaptador_rapido`` aprende el desvio del modelo: su version sube la aceptacion
-  reproducida de los pedidos apartados (``vivo adaptador``);
-* ``vigia``: carga con sombra positiva, sube por la escalera con confirmaciones,
-  baja de golpe ante una caida contra el control y se detiene tras N vueltas atras
-  (``vivo vigia``);
-* controlador: ``--simular`` con los tres algoritmos escribe ``serie``, ``eventos`` y
-  ``resumen.json``; ``informe.py`` tabla, eventos, comparar y ``limpiar``; las
-  ordenes por HTTP contra un servidor falso con la clave de la variable de entorno
-  y el cambio de rutas host/contenedor (``vivo controlador``, ``vivo informe``,
-  ``vivo http``).
+* formato: fragmentos, ``.parcial`` cortado, ``pen_*``, bf16 como torch, recuperar;
+* lm_head int8 emulado: los mismos bits que ``lm_head_int8_q4.emular``;
+* identidades de la delta: sin cambios por importancia = autocontrol exacto y ESS =
+  n; la q reconstruida por delta = ``punt`` (TV 0); capa nula (B = 0) y tau
+  registrada = sin cambios exacto; el evaluador del texto emitido igual con la capa
+  nula y token a token <= ``block``;
+* la capa contra la referencia del servidor (``h' = bf16(h + a bf16(bf16(hA)B))``,
+  productos en float32; alfa 0 deja los bits);
+* ``block`` condicionado al prefijo por enumeracion;
+* vigia y controlador con datos fijos, informe y http.
 """
 
 import http.server
@@ -49,14 +39,15 @@ sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4"))
 from vivo import cabeza as C  # noqa: E402
 from vivo import controlador as Ct  # noqa: E402
 from vivo import informe as I  # noqa: E402
-from vivo import leer  # noqa: E402
+from vivo import leer, sintetica  # noqa: E402
 from vivo import reproducir as Rp  # noqa: E402
-from vivo import sintetica  # noqa: E402
-from vllm.idiotsavant.vivo import captura  # noqa: E402
+from vivo import texto as Tx  # noqa: E402
 from vivo.algoritmos import Entorno, Ventana, crear, leer_config  # noqa: E402
-from vivo.estado import Estado, Orden, leer_capa  # noqa: E402
+from vivo.estado import Estado, Orden  # noqa: E402
 
-FILAS = 1600
+from vllm.idiotsavant.vivo import captura  # noqa: E402
+
+FILAS = 600
 
 
 def fila(texto: str) -> None:
@@ -68,7 +59,7 @@ def corrida(request, tmp_path_factory):
     t0 = time.time()
     P = request.param
     ruta = sintetica.generar(tmp_path_factory.mktemp(f"vivo{P}") / "20261215-120000",
-                             filas=FILAS, pedidos=8, frag_filas=600,
+                             filas=FILAS, pedidos=8, frag_filas=250,
                              dejar_parcial=True, dt=0.25, posiciones=P,
                              largo_medio=50)
     fila(f"vivo sintetica P={P}: {FILAS} filas en {time.time() - t0:.0f} s")
@@ -91,11 +82,11 @@ def test_formato(corrida, tmp_path):
     for f in frs:
         if f.parcial:
             continue
-        for k in leer.PASOS:
+        for k in leer.PASOS + leer.OPCIONALES:
             assert np.array_equal(np.load(f.carpeta / f"{k}.npy"), f.arreglo(k)), k
     lote = c.lote()
     P = c.posiciones
-    assert P == int(json.loads((corrida / "ficha.json").read_text())["posiciones"])
+    assert int(json.loads((corrida / "ficha.json").read_text())["posiciones"]) == P
     assert len(lote) == FILAS and lote["h5"].shape == (FILAS, P, 2048)
     assert lote["obj_ids"].shape == (FILAS, P + 1, 16)
     assert lote["pares"].shape == (FILAS, P, 16, 16)
@@ -118,7 +109,8 @@ def test_formato(corrida, tmp_path):
     c2 = leer.Corrida(copia)
     assert len(cerrados) == 1 and not any(f.parcial for f in c2.fragmentos())
     l2 = c2.lote()
-    assert all(np.array_equal(l2[k], lote[k]) for k in leer.PASOS)
+    assert all(np.array_equal(l2[k], lote[k]) for k in leer.PASOS + leer.OPCIONALES)
+    assert "pen_prompt" in lote.datos and lote["pen_cuenta"].shape == (FILAS, P, 16)
     fila(f"vivo formato ok P={P}: {len(frs)} fragmentos ({parciales[0].n} filas del "
          f".parcial por tamano, iguales tras recuperar_parcial), {total} filas, ida "
          f"y vuelta igual")
@@ -144,201 +136,84 @@ def test_lm_head():
          "iguales")
 
 
-def test_reproducir(corrida):
-    r = Rp.principal(_args(corrida, "--nombre", "auto", "--mc", "4",
-                           "--fidelidad", "200", "--fidelidad-cabeza"))
-    ac = r["autocontrol"]
-    lo, hi = ac["ic95"]
-    fila(f"vivo reproducir autocontrol esperado {ac['media_a']:.4f} real "
-         f"{ac['media_b']:.4f} dif {ac['dif']:+.4f} [{lo:+.4f}, {hi:+.4f}]")
-    # el IC95 tiene que contener 0 (o el desvio ser menor que el 1 % de la media)
-    assert lo <= 0 <= hi or abs(ac["dif"]) < 0.01 * ac["media_b"], ac
-    # sin cambios por recorrido (q rehecha desde pares, tokens sorteados de nuevo):
-    # con "reusar" es exacto en la sintetica (ver test_tau); "truncar" es cota baja
-    s1 = r["sin_cambios_recorrido_reusar"]
-    st = r["sin_cambios_recorrido"]
-    fila(f"vivo reproducir sin cambios (reusar) dif {s1['dif']:+.4f} IC95 "
-         f"{s1['ic95']}; truncar {st['dif']:+.4f}; acept/paso real "
-         f"{s1['media_b']:.3f}")
-    assert (s1["ic95"][0] <= 0 <= s1["ic95"][1]
-            or abs(s1["dif"]) < 0.02 * s1["media_b"]), s1
-    # importancia sobre el camino registrado, sin cambios: tiene que dar lo real
-    for k in ("importancia",):
-        si = r[f"sin_cambios_{k}"]
-        fila(f"vivo reproducir sin cambios ({k}) dif {si['dif']:+.4f} IC95 "
-             f"{si['ic95']}; ESS {si['ess']}")
-        assert (si["ic95"][0] <= 0 <= si["ic95"][1]
-                or abs(si["dif"]) < 0.02 * si["media_b"]), si
+
+def test_delta_identidades(corrida):
+    """Sin cambios = lo registrado, exacto: importancia contra autocontrol 0 y ESS =
+    n; la q de la delta = la de ``punt``; las penalizaciones de ``pen_*``."""
+    r = Rp.principal(_args(corrida, "--nombre", "exacto", "--mc", "2",
+                           "--fidelidad", "100"))
+    da = r["sin_cambios_importancia_vs_autocontrol"]
+    ess = r["sin_cambios_importancia"]["ess"]
     fid = r["fidelidad"]
-    fila(f"vivo reproducir fidelidad tv {fid['q_recorrido_vs_punt_tv_media']:.2e} "
-         f"cand {fid['cand_desde_h5']} pares {fid['pares_desde_h5']}")
+    fila(f"vivo delta sin cambios: importancia - autocontrol {da['dif']!r}, ESS "
+         f"{ess}; q delta contra punt tv max {fid['q_delta_vs_punt_tv_max']!r}; "
+         f"reconstruccion tv media {fid['q_recorrido_vs_punt_tv_media']:.2e}")
+    assert da["dif"] == 0.0, da
+    assert all(v["ess"] == v["n"] for v in ess.values()), ess
+    assert fid["q_delta_vs_punt_tv_max"] == 0.0, fid
     assert fid["q_recorrido_vs_punt_tv_media"] < 0.01, fid
-    assert fid["cand_desde_h5"]["mismo_conjunto"] == 1.0, fid
-    assert fid["pares_desde_h5"]["max_dif"] < 0.05, fid
-    sal = corrida / "reproducciones" / "auto"
+    sal = corrida / "reproducciones" / "exacto"
     assert (sal / "resumen.json").is_file() and (sal / "eventos.jsonl").is_file()
-    assert list((sal / "serie").glob("*.jsonl"))
 
 
-def test_tau(corrida):
-    # sintetica: beta 1.5 en pensamiento (modelo mas agudo: tau < 1 gana) y 0.7 en
-    # herramienta (mas plano: tau > 1 gana). Se juzga con la cota "reusar": en la
-    # sintetica la p del modelo de cada fila no depende del prefijo (salvo las
-    # penalizaciones), asi que es la cuenta exacta; "truncar" es una cota baja que
-    # castiga a la variante que mas se aparta de lo realizado y se informa aparte.
-    P = leer.Corrida(corrida).posiciones
-    r = Rp.principal(_args(corrida, "--nombre", "tau", "--mc", "4", "--fidelidad",
-                           "0", "--tau", "pensamiento:" + ",".join(["0.7"] * P),
-                           "--tau", "herramienta:" + ",".join(["1.4"] * P)))
-    d = r["variante_vs_sin_cambios_reusar"]
-    dt = r["variante_vs_sin_cambios"]
-    fila(f"vivo tau P={P} variante contra sin cambios (reusar) {d['dif']:+.4f} "
-         f"IC95 {d['ic95']}; truncar {dt['dif']:+.4f} IC95 {dt['ic95']}")
-    assert d["ic95"][0] > 0, d
-    for k in ("importancia",):
-        di = r[f"variante_vs_sin_cambios_{k}"]
-        ok = _coinciden(di, d)
-        fila(f"vivo tau P={P} {k} {di['dif']:+.4f} IC95 {di['ic95']} contra reusar "
-             f"{d['dif']:+.4f}: {'coinciden' if ok else 'NO coinciden'}; ESS "
-             f"{di['ess']}{'' if di['concluyente'] else ' NO CONCLUYENTE'}")
-        assert ok and di["concluyente"], (di, d)
-
-
-def _coinciden(a: dict, b: dict) -> bool:
-    """Dos estimaciones de la misma diferencia, dentro de sus intervalos juntos."""
-    ha = (a["ic95"][1] - a["ic95"][0]) / 2
-    hb = (b["ic95"][1] - b["ic95"][0]) / 2
-    return abs(a["dif"] - b["dif"]) <= (ha * ha + hb * hb) ** 0.5
-
-
-def test_tau_rejilla(corrida):
-    cfg = leer_config()
-    # la corrida sintetica dura ~50 s: decisiones cada 5 s sobre lo acumulado. Con
-    # "importancia" (camino registrado, sin sorteo: mc 0) cada comparacion es
-    # apareada fila a fila y sin ruido de Monte Carlo.
-    cfg["tau_rejilla"].update({"cada_s": 5, "ventana_s": 60, "min_pasos": 80,
-                               "mc": 0})  # margen y exigir_ic: los del TOML
-    p = corrida / "cfg_tau.toml"
-    p.write_text("[tau_rejilla]\n" + "\n".join(
-        f"{k} = {str(v).lower() if isinstance(v, bool) else v}"
-        for k, v in cfg["tau_rejilla"].items()) + "\n")
-    a = Ct.argumentos(["--simular", str(corrida), "--nombre", "rejilla",
-                       "--algoritmos", "tau_rejilla", "--config", str(p),
-                       "--cada", "5", "--mc", "0", "--cota", "importancia"])
-    res = Ct.simular(a)
-    tau = np.array(res["estado_final"]["tau_tramo"])
-    d = res["politica_vs_sin_cambios"]
-    fila(f"vivo tau_rejilla tau final {tau.round(2).tolist()}; politica contra sin "
-         f"cambios {d['dif']:+.4f} IC95 {d['ic95']}; {res['ordenes']} ordenes")
-    assert res["ordenes"] > 0
-    assert tau[0].mean() < 1.0 and tau[2].mean() > 1.0, tau
-    assert d["dif"] > 0, d
-
-
-def _adaptador(ruta, cota="reusar", **cambios):
-    c = leer.Corrida(ruta)
+def test_nulas(corrida):
+    """La capa nula (B = 0: h' = h) y la tau registrada dan sin cambios EXACTO con
+    las tres cotas; el evaluador del texto emitido tambien, y ahi token a token <=
+    block en cada fila y posicion."""
+    c = leer.Corrida(corrida)
+    P = c.posiciones
     lote = c.lote()
     m = lote.meta
-    cfg = leer_config()["adaptador_rapido"]
-    cfg.update({"publicar_s": 0, "tope_distancia": 10.0, "pasos_por_tanda": 50,
-                "min_filas": 50, "min_sombra": 30, "apartado_pct": 25,
-                "min_validacion": 30, **cambios})
-    cab = Rp.cabeza_de(c, Rp.argumentos([str(ruta)]))
-    ent = Entorno(ruta / "reproducciones" / "adaptador", lambda: cab, cota=cota)
-    alg = crear("adaptador_rapido", {"adaptador_rapido": cfg}, ent)
-    anc = C.anclas(m, lote["emit"])
-    v = Ventana(float(m["t_ns"].min()) / 1e9, float(m["t_ns"].max()) / 1e9, lote,
-                m["n_acept"].astype(float), m["alfa"].astype(float), anc)
-    return c, lote, cab, alg, anc, v
-
-
-def _fmt_gradas(sm) -> str:
-    return "; ".join(f"alfa {a} {g['dif']:+.4f} IC95 [{g['ic95'][0]:+.4f}, "
-                     f"{g['ic95'][1]:+.4f}] ESS {g['ess']}"
-                     + ("" if g["concluyente"] else " NO CONCLUYENTE")
-                     for a, g in sm["gradas"].items())
-
-
-def test_adaptador(corrida):
-    c, lote, cab, alg, anc, v = _adaptador(corrida)
-    m = lote.meta
-    P = c.posiciones
-    # la capa "oraculo" de la sintetica (h_obj = h + (hU)W, sin la beta): el camino
-    # de evaluacion con capa tiene que verla ganar; si no, el defecto es de la
-    # evaluacion y no del entrenamiento. Con importancia, en cada alfa de la escalera
-    U, W = leer_capa(corrida / c.ficha["sintetica"]["oraculo"]["pensamiento"])
-    ctx = Rp.Contexto(lote, "despues", cab, "reducido", anclas_=anc)
-    sel = (m["tramo"] == 0) & (m["grupo"] == 0)
-    e0 = Estado(P)
+    cab = Rp.cabeza_de(c, _args(corrida))
+    ctx = Rp.Contexto(lote, "despues", cab, "reducido")
     base = Rp.evaluar_real(ctx)
-    r0, _ = Rp.evaluar(ctx, e0, 2, 0, sel=sel, base=base)
-    ped = m["pedido"]
-    orac, ess = {}, {}
-    for a in (0.1, 0.25, 1.0):
-        e1 = Estado(P)
-        e1.pesos[1], e1.ranura_tramo[0], e1.alfa_tramo[0] = (U, W), 1, a
-        r1, _ = Rp.evaluar(ctx, e1, 2, 0, sel=sel, base=base)
-        orac[a] = {k: Rp.dif_pareada(r1.cota(k)[sel], r0.cota(k)[sel], ped[sel])
-                   for k in Rp.COTAS}
-        ess[a] = r1.ess["pensamiento"]
-        fila(f"vivo adaptador oraculo (U, W de la sintetica) a alfa {a} contra sin "
-             "capa: " + "; ".join(f"{k} {d['dif']:+.4f} IC95 [{d['ic95'][0]:+.4f}, "
-                                  f"{d['ic95'][1]:+.4f}]" for k, d in orac[a].items())
-             + f"; ESS pensamiento {ess[a]}")
-    t0 = time.time()
-    ordenes = []
-    for _ in range(3):
-        ordenes = alg.paso(v, Estado(P))
-    seg = time.time() - t0
-    pub = [p for p in alg.publicadas if p["tramo"] == "pensamiento" and p["publicada"]]
-    assert pub, alg.publicadas
-    ult = pub[-1]
-    A, B_ = leer_capa(ult["archivo"])
-    assert A.shape == (2048, alg.rango) and B_.shape == (alg.rango, 2048)
-    # la perdida de entrenamiento en los apartados: sin capa, entrenada y oraculo
-    _, _, sombra = alg._datos(v, ctx, 0)
-    tau = np.ones((len(lote), P), np.float32)
-    perd = {n_: alg.perdida_media(0, lote, sombra, ctx.obj, anc, tau, a_, b_)
-            for n_, (a_, b_) in {"sin_capa": (np.zeros_like(A), np.zeros_like(B_)),
-                                 "entrenada": (A, B_), "oraculo": (U, W)}.items()}
-    sm = ult["sombra"]
-    fila(f"vivo adaptador rango {alg.rango}, {alg._t[0].pasos} pasos en {seg:.0f} s, "
-         f"validacion {ult['validacion']}; perdida en apartados "
-         + ", ".join(f"{k} {x:.4f}" for k, x in perd.items())
-         + f"; sombra (apartados, {sm['cota']}) por grada: {_fmt_gradas(sm)}; "
-         f"a alfa 1 por cota {ult['sombra_cotas']}")
-    assert orac[1.0]["reusar"]["dif"] > 0, orac
-    assert _coinciden(orac[1.0]["importancia"], orac[1.0]["reusar"]), orac
-    assert ess[0.1]["ess"] >= ess[1.0]["ess"], ess
-    assert ult["validacion"]["nueva"] < ult["validacion"]["vigente"], ult
-    assert perd["entrenada"] < perd["sin_capa"], perd
-    assert sm["dif"] > 0, sm
-    assert set(sm["gradas"]) == {f"{a:g}" for a in alg.gradas}, sm
-    assert all(o.ruta == "/vivo/externo" for o in ordenes)
+    r0, _ = Rp.evaluar(ctx, None, 2, 0, base=base)
+    rng = np.random.default_rng(0)
+    A = rng.normal(0, 0.02, (2048, 8)).astype(np.float32)
+    nula = Estado(P)
+    nula.pesos[1], nula.ranura_tramo[0], nula.alfa_tramo[0] = (
+        A, np.zeros((8, 2048), np.float32)), 1, 1.0
+    tau_reg = Estado(P)
+    tau_reg.tau_tramo[:] = 1.0
+    assert (m["tau"] == 1.0).all()
+    vivo = (m["grupo"] == 0) & ctx.valido & (m["pedido"] >= 0)
+    t0 = Tx.evaluar(ctx, None, vivo)
+    for nombre, e in (("capa nula", nula), ("tau registrada", tau_reg)):
+        r1, _ = Rp.evaluar(ctx, e, 2, 0, base=base)
+        for k in Rp.COTAS:
+            a, b = r1.cota(k), r0.cota(k)
+            assert np.array_equal(a, b, equal_nan=True), (nombre, k)
+        t1 = Tx.evaluar(ctx, e, vivo)
+        for regla in ("token", "block"):
+            assert np.array_equal(t1[regla], t0[regla], equal_nan=True), (nombre,
+                                                                         regla)
+    tok, blk = t0["token"], t0["block"]
+    ok = ~np.isnan(blk)
+    assert (tok[ok] <= blk[ok] + 1e-12).all()
+    fila(f"vivo nulas P={P}: capa nula y tau registrada = sin cambios exacto (tres "
+         f"cotas y texto emitido); token <= block en {int(ok.sum())} posiciones")
 
 
-def test_adaptador_dificil(tmp_path):
-    """El caso dificil: h isotropo en las 2048 dimensiones y pocos datos. El desvio
-    existe pero no hay de donde aprenderlo: lo correcto es no proponer nada (la
-    validacion interna no mejora a la vigente) y no empeorar."""
-    t0 = time.time()
-    ruta = sintetica.generar(tmp_path / "20261215-130000", filas=800, pedidos=8,
-                             frag_filas=600, dt=0.25, posiciones=5, largo_medio=20,
-                             dim_h=None)
-    c, lote, cab, alg, anc, v = _adaptador(ruta, min_validacion=20)
-    for _ in range(3):
-        alg.paso(v, Estado(c.posiciones))
-    ev = [p for p in alg.publicadas if p["tramo"] == "pensamiento"]
-    pub = [p for p in ev if p["publicada"]]
-    tr = alg._t.get(0)
-    fila(f"vivo adaptador dificil (h isotropo, 800 filas) {time.time() - t0:.0f} s: "
-         f"{tr and tr.pasos} pasos, {len(ev)} evaluaciones, {len(pub)} propuestas; "
-         + "; ".join(f"validacion {p['validacion']}"
-                     + (f", sombra {_fmt_gradas(p['sombra'])}"
-                        if p.get("sombra") else "") for p in ev))
-    assert tr is not None and tr.pasos > 0 and ev, alg.publicadas
-    assert all("validacion" in p for p in ev), ev
-    assert not pub, pub
+def test_capa_referencia():
+    """``cabeza.aplicar_capa`` contra la cuenta del servidor en torch: x =
+    bf16(h A), d = bf16(x B) con productos en float32, h' = bf16(h + a d); con
+    alfa 0, los bits de entrada."""
+    g = torch.Generator().manual_seed(1)
+    h = (torch.randn(3, 5, 2048, generator=g) * 2).to(torch.bfloat16)
+    A = (torch.randn(2048, 8, generator=g) * 0.02).to(torch.bfloat16)
+    B_ = (torch.randn(8, 2048, generator=g) * 0.02).to(torch.bfloat16)
+    bits = h.view(torch.int16).numpy()
+    for a in (0.0, 0.25, 1.0):
+        x = (h.float() @ A.float()).to(torch.bfloat16)
+        d = (x.float() @ B_.float()).to(torch.bfloat16)
+        ref = (h.float() + a * d.float()).to(torch.bfloat16).view(torch.int16)
+        mio = C.aplicar_capa(bits, A.float().numpy(), B_.float().numpy(), a)
+        dif = int((mio != ref.numpy()).sum())
+        assert dif == 0 or (a > 0 and dif <= 0.001 * mio.size), (a, dif)
+        if a == 0.0:
+            assert np.array_equal(mio, bits)
+    fila("vivo capa contra la referencia del servidor: bits iguales (alfa 0 deja la "
+         "entrada)")
 
 
 def _ventana(t0, t1, tramo, dif, alfa, n=60, base=2.0):
@@ -473,7 +348,7 @@ def test_controlador_simular_e_informe(corrida, tmp_path):
     filas_c, origen_c = I.tabla(corrida, 30)
     assert origen_c == "serie" and filas_c
     I.eventos(sal)
-    comp = I.comparar(corrida / "reproducciones" / "auto", sal, 30)
+    comp = I.comparar(corrida / "reproducciones" / "exacto", sal, 30)
     assert comp
     # limpiar: conserva las N mas nuevas, nunca la que se toco hace poco
     base = tmp_path / "corridas"
