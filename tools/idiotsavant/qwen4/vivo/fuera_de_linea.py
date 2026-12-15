@@ -836,18 +836,54 @@ def analisis(a) -> dict:
     return res
 
 
+def _continuacion(vent: list[int], o: int) -> int:
+    """La palabra que siguio a la aparicion previa MAS RECIENTE de las ultimas
+    ``o`` (1 o 2) palabras de ``vent`` dentro de ``vent``; -1 si no aparecen."""
+    n = len(vent)
+    if n <= o:
+        return -1
+    ult = vent[-1]
+    rev = vent[-2::-1]
+    k = 0
+    while True:
+        try:
+            k = rev.index(ult, k)
+        except ValueError:
+            return -1
+        i = n - 2 - k
+        if o == 1 or (i >= 1 and vent[i - 1] == vent[-2]):
+            return vent[i + 1]
+        k += 1
+
+
+def _ngrama(vent: list[int]) -> int:
+    """Contexto de 2 palabras; si no aparecen, de 1."""
+    p = _continuacion(vent, 2)
+    return p if p >= 0 else _continuacion(vent, 1)
+
+
+MEM_VENTANAS = (20, 128, 512, 2000)
+NG_VENTANAS = (128, 512)
+
+
 def memoria(a) -> dict:
-    """Memoria corta de lo emitido (sin entrenar): en cada posicion con la palabra
-    correcta x* conocida (emit), si x* esta en los ultimos W tokens emitidos del
-    pedido (la captura solo tiene lo GENERADO, no la entrada); y el predictor de
-    n-gramas (las ultimas 1 o 2 palabras ya aparecieron juntas en los ultimos 128:
-    la que vino despues), cuantas veces acierta x* en los rechazos (lo que podria
-    rescatar) y cuantas propone otra en posiciones aceptadas (lo que podria
-    estorbar). Por tramo y posicion."""
+    """Memoria corta de lo emitido (sin entrenar), por tramo y posicion. En cada
+    posicion j que el objetivo verifico (j <= n_acept: las aceptadas y la del
+    rechazo), el contexto es lo emitido del pedido en los pasos anteriores mas la
+    cadena registrada del borrador en este paso (``borr[:j]``, lo que el borrador
+    sorteo antes; en j <= n_acept coincide con lo aceptado). La captura solo tiene
+    lo GENERADO: no la entrada (prompt, resultados de herramientas).
+
+    (a) en los rechazos (j = n_acept < n_prop, palabra correcta = ``emit[j]``): si
+    esa palabra aparecio en los ultimos 20/128/512/2000 tokens del contexto,
+    separando la correcta fuera de los 16, dentro, y dentro con q < 0,05 (q desde
+    ``punt`` / (T tau), sin filtros: aproximada).
+    (b) predictor de n-gramas (ventana 128 y 512; contexto de 1 y de 2 palabras;
+    la continuacion mas reciente): en rechazos, acierta la correcta; en aceptadas,
+    propone otra distinta de la emitida (estorbo); y cuantas veces no propone."""
     c = _corrida(a)
-    lote = c.lote(("meta", "cand", "emit", "punt"))
+    lote = c.lote(("meta", "cand", "emit", "punt", "borr"))
     m = lote.meta
-    ventanas = (20, 128, 512, 2000)
     orden = np.lexsort((m["paso"], m["pedido"]))
     tau = m["tau"].astype(np.float64)
     temp = np.where(m["temp"] > 0, m["temp"], 1.0).astype(np.float64)
@@ -858,24 +894,29 @@ def memoria(a) -> dict:
         acum[clave][0] += 1
         acum[clave][1] += float(x)
 
-    for p_ in np.unique(m["pedido"]):
+    t0 = time.time()
+    ped = m["pedido"]
+    for p_ in np.unique(ped):
         if p_ < 0:
             continue
-        filas = orden[m["pedido"][orden] == p_]
+        filas = orden[ped[orden] == p_]
         hist: list[int] = []
         for f in filas:
             na, npr, ne = int(m["n_acept"][f]), int(m["n_prop"][f]), int(m["n_emit"][f])
             em = lote["emit"][f]
+            bo = lote["borr"][f]
             tn = TRAMOS[int(m["tramo"][f])]
             if npr > 0 and ne > 0 and hist:
                 for j in range(min(na + 1, npr)):
                     x = int(em[j])
                     if x < 0:
                         break
-                    ctxt = hist[-2000:] + [int(y) for y in em[:j]]
+                    ctxt = hist[-2000:] + [int(y) for y in bo[:j]]
                     rech = j == na
                     cand = lote["cand"][f, j]
                     dentro = bool((cand == x).any())
+                    tipo = "rechazo" if rech else "aceptada"
+                    clase = None
                     if rech:
                         sc = lote["punt"][f, j].astype(np.float64) / (
                             temp[f] * tau[f, j])
@@ -885,54 +926,44 @@ def memoria(a) -> dict:
                         qx = float(q[cand == x].sum()) if dentro else 0.0
                         clase = ("fuera" if not dentro else
                                  "dentro_q_baja" if qx < 0.05 else "dentro")
-                        for w in ventanas:
-                            sumar((tn, "rechazo", clase, f"ultimos_{w}"),
-                                  x in ctxt[-w:])
-                    # n-gramas en los ultimos 128
-                    vent = ctxt[-128:]
-                    for orden_ng in (1, 2):
-                        if len(vent) <= orden_ng:
-                            continue
-                        clave_ng = tuple(vent[-orden_ng:])
-                        pred = None
-                        for i in range(len(vent) - orden_ng - 1, -1, -1):
-                            if tuple(vent[i:i + orden_ng]) == clave_ng:
-                                pred = vent[i + orden_ng]
-                                break
-                        tipo = "rechazo" if rech else "aceptada"
-                        sumar((tn, f"ng{orden_ng}", tipo, "propone"), pred is not None)
-                        if pred is not None:
-                            sumar((tn, f"ng{orden_ng}", tipo, "acierta"), pred == x)
-                            sumar((tn, f"ng{orden_ng}", tipo, f"acierta_pos{j}"),
-                                  pred == x)
-                            if rech:
-                                sumar((tn, f"ng{orden_ng}", "rechazo",
-                                       "acierta_fuera" if not dentro else
-                                       "acierta_dentro"), pred == x)
+                        for w in MEM_VENTANAS:
+                            for pos in ("todas", f"p{j}"):
+                                sumar((tn, "a", clase, f"ultimos_{w}", pos),
+                                      x in ctxt[-w:])
+                    for w in NG_VENTANAS:
+                        vent = ctxt[-w:]
+                        for o in (1, 2):
+                            pred = _continuacion(vent, o)
+                            for pos in ("todas", f"p{j}"):
+                                base = (tn, "b", f"w{w}", f"ctx{o}", tipo)
+                                sumar((*base, "no_propone", pos), pred < 0)
+                                if rech:
+                                    sumar((*base, "acierta_sobre_todos", pos),
+                                          pred == x)
+                                else:
+                                    sumar((*base, "estorbo_sobre_todos", pos),
+                                          pred >= 0 and pred != x)
+                                if pred < 0:
+                                    continue
+                                if rech:
+                                    sumar((*base, "acierta", pos), pred == x)
+                                    sumar((*base, f"acierta_{clase}", pos),
+                                          pred == x)
+                                else:
+                                    sumar((*base, "estorbo", pos), pred != x)
             hist = (hist + [int(y) for y in em[:ne] if y >= 0])[-4000:]
+    _fila(f"memoria: {len(m)} filas en {time.time() - t0:.0f} s")
     res = {"/".join(k): {"n": n, "frac": s / n if n else None}
            for k, (n, s) in sorted(acum.items())}
     for k, d in res.items():
-        if "pos" not in k:
-            _fila(f"memoria {k}: {d['frac']:.4f} de {d['n']}")
+        if k.endswith("/todas"):
+            _fila(f"memoria {k[:-6]}: {d['frac']:.4f} de {d['n']}")
     res["aviso"] = ("la captura no tiene el contexto de entrada (prompt, "
                     "resultados de herramientas): solo lo generado por el modelo")
     if a.empujes:
         res["empuje"] = _empuje(a, c)
     return res
 
-
-def _ngrama(vent: list[int]) -> int:
-    """La palabra que siguio a la ultima aparicion previa de las ultimas 2 (si
-    no, de la ultima) en ``vent``; -1 si ninguna."""
-    for o in (2, 1):
-        if len(vent) <= o:
-            continue
-        clave = vent[-o:]
-        for i in range(len(vent) - o - 1, -1, -1):
-            if vent[i:i + o] == clave:
-                return vent[i + o]
-    return -1
 
 
 def _empuje(a, c) -> dict:
