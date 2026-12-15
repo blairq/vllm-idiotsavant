@@ -115,12 +115,14 @@ def delta(antes: dict, despues: dict, nombre: str, **filtro) -> float:
     return suma(despues, nombre, **filtro) - suma(antes, nombre, **filtro)
 
 
-def pedir(url: str, clave: str, cuerpo: dict, tope: float) -> dict:
-    """Chat en stream: contenido, razonamiento, llamadas, tokens y tiempos."""
+def pedir(url: str, clave: str, cuerpo: dict, tope: float,
+          cabeceras: dict | None = None) -> dict:
+    """Chat en stream: contenido, razonamiento, llamadas, tokens y tiempos.
+    ``cabeceras``: las de mas (p. ej. ``X-Request-Id``, que fija el grupo)."""
     req = urllib.request.Request(
         url + "/v1/chat/completions", data=json.dumps(cuerpo).encode(),
         headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {clave}"})
+                 "Authorization": f"Bearer {clave}", **(cabeceras or {})})
     t0 = time.perf_counter()
     primero = ultimo = None
     texto, razon, llamadas, uso, fin = [], [], {}, None, None
@@ -164,13 +166,14 @@ def pedir(url: str, clave: str, cuerpo: dict, tope: float) -> dict:
 
 
 def un_pedido(url: str, clave: str, caso: str, semilla: int,
-              modelo: str = "q4", tope: float = 600) -> tuple[dict, list[str]]:
+              modelo: str = "q4", tope: float = 600,
+              cabeceras: dict | None = None) -> tuple[dict, list[str]]:
     base, muestreo = CASOS[caso]
     cuerpo = {**base, **muestreo, "model": modelo, "stream": True,
               "stream_options": {"include_usage": True}, "seed": semilla}
     antes = metricas(url)
     try:
-        r = pedir(url, clave, cuerpo, tope)
+        r = pedir(url, clave, cuerpo, tope, cabeceras)
     except Exception as e:  # noqa: BLE001 - la fila lo dice
         return ({"caso": caso, "mal": True, "error": f"{type(e).__name__}: {e}",
                  "tokens": 0, "tg": None, "pasos": 0, "aceptados": 0,

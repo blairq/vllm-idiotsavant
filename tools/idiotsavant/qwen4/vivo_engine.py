@@ -8,6 +8,7 @@ BORRADOR_VIVO.md seccion 6) como prueba del panel.
         [--nivel 1] [--nivel2-minutos 1]
     lanzar_q4.py herramienta vivo_engine --fondo -- carga --minutos 5 [--etiqueta X]
         [--captura 0|1|2]
+    lanzar_q4.py herramienta vivo_engine --fondo -- actuadores [--pedidos 2]
 
 Panel propio (``vivo_engine MODO``, registro ``datos/t/vivo_engine/``), etapas con
 tope y filas ``ok``/``MAL`` con la cifra que lo prueba.
@@ -42,6 +43,11 @@ tope y filas ``ok``/``MAL`` con la cifra que lo prueba.
   por tramo y grupo, de /metrics) y al final totales, aceptacion por posicion, filas
   y descartes de la captura, sumas contra ``spec_decode``, tamano de la corrida y los
   archivos que dejo (lineas; los ``.py`` con ``py_compile``, sin ejecutarlos).
+
+* ``actuadores``: los chequeos en vivo de A2 (``actuadores.__doc__``): pedidos con
+  ``X-Request-Id`` elegidos del grupo vivo y del de control, semilla fija, huella
+  (sha256 del texto) y cuentas por tramo de cada pedido; tau, capa de prueba en
+  ``datos/t/borrador_vivo/capas_prueba``, neutro, sumas de los rangos y costo.
 
 La clave de la API se lee del ``.env`` de la carpeta del compose y no se imprime. Ni
 esta herramienta ni sus hijos usan la placa: los pedidos son HTTP.
@@ -500,22 +506,22 @@ def anotar_medias(p: Panel, rs: list[dict], etiqueta: str) -> None:
 
 
 def anotar_cierre(p: Panel, k: str) -> bool:
-    """Cuentas de la captura desde el arranque (``/vivo/estado``, rango 0), con la
-    captura parada: propuestas copiadas = perdidas antes de la union + recibidas;
-    recibidas = unidas (filas al escritor) + descartes de la union + esperando."""
+    """Cuentas de la captura desde el arranque (``/vivo/estado``, rango 0):
+    propuestas copiadas = filas escritas + descartes por motivo + esperando su
+    verificacion + retenidas hasta el aviso de fin + en la cola del escritor + en
+    vuelo (``control.Vivo._cierre``). ``tirado``: la verificacion de un paso que el
+    planificador tiro (pedido ya terminado), que no esta en las metricas."""
     est = http("/vivo/estado", k)
     c = est.get("cierre") or {}
     ok = bool(c.get("cierra"))
+    d = c.get("descartes") or {}
     p.anotar(
         f"cierre       {'ok ' if ok else 'MAL'} propuestas copiadas "
-        f"{c.get('lanzadas')} = anillo {c.get('anillo')} + pedido ya terminado "
-        f"{c.get('cortado_antes')} + a la union {c.get('recibidas')}; a la union = "
-        f"unidas {c.get('unidas')} + sin_verificacion {c.get('sin_verificacion')} + "
-        f"cortado {c.get('cortado')} + vencido {c.get('vencido')} + esperando "
-        f"{c.get('esperando')}; verificaciones sin su propuesta "
-        f"{c.get('verif_sin_propuesta')}; pasos tirados (en vuelo al terminar) "
-        f"{est.get('pasos_tirados')}, sin tokens muestreados "
-        f"{est.get('pasos_sin_muestra')}")
+        f"{c.get('lanzadas')} = filas {c.get('filas')} + descartes "
+        f"{sum(d.values())} {d} + esperando {c.get('esperando')} + retenidas "
+        f"{c.get('retenidas')} + en cola {c.get('en_cola')} + en vuelo "
+        f"{c.get('en_vuelo')}; fuera de filas {c.get('fuera_de_filas')}; salidas "
+        f"tiradas por el planificador {est.get('salidas_tiradas')}")
     return ok
 
 
@@ -597,6 +603,205 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
     malos = sum(1 for r in rs if r["mal"])
     if malos:
         raise SystemExit(f"{malos} pedidos MAL")
+
+
+CAPAS_PRUEBA = candado_gpu.datos() / "t" / "borrador_vivo" / "capas_prueba"
+
+
+def ids_por_grupo(por_ciento: int, n: int) -> tuple[list[str], list[str]]:
+    """``X-Request-Id`` (el id externo es ``chatcmpl-<id>``) de ``n`` pedidos del
+    grupo vivo y ``n`` del de control, por el mismo hash que el servidor."""
+    from vllm.idiotsavant.vivo import opciones
+
+    out: dict[int, list[str]] = {opciones.VIVO: [], opciones.CONTROL: []}
+    for i in range(10000):
+        x = f"vivoeng-{i}"
+        g = opciones.grupo(f"chatcmpl-{x}", por_ciento)
+        if len(out[g]) < n:
+            out[g].append(x)
+        if all(len(v) == n for v in out.values()):
+            break
+    return out[opciones.VIVO], out[opciones.CONTROL]
+
+
+def orden(p: Panel, k: str, tipo: str, cuerpo: dict) -> dict:
+    """Una orden: los dos rangos con la misma suma de verificacion (chequeo 4)."""
+    import urllib.error
+
+    try:
+        r = http(f"/vivo/{tipo}", k, {**cuerpo, "motivo": "vivo_engine actuadores"})
+    except urllib.error.HTTPError as e:
+        p.anotar(f"orden        MAL {tipo} {cuerpo}: {e.code} {e.read()[:300]!r}")
+        raise SystemExit(f"orden {tipo} rechazada")
+    res = r.get("resultados", [])
+    sumas = [x.get("suma") for x in res]
+    ok = len(sumas) == 2 and sumas[0] == sumas[1] and all(
+        s and s.get("espejo") and s.get("ranura0_cero") for s in sumas)
+    est = http("/vivo/estado", k)
+    ok = ok and bool(est.get("rangos_iguales"))
+    p.anotar(f"suma         {'ok ' if ok else 'MAL'} {tipo}: {len(res)} rangos, tablas "
+             f"{[(s or {}).get('tablas', '')[:12] for s in sumas]}, rangos_iguales "
+             f"{est.get('rangos_iguales')}; despues "
+             f"{res[0].get('despues') if res else None}")
+    if not ok:
+        raise SystemExit(f"orden {tipo}: las sumas de los rangos no coinciden")
+    return r
+
+
+def _huella(r: dict) -> str:
+    import hashlib
+
+    return hashlib.sha256(json.dumps([r.get("contenido"), r.get("razonamiento"),
+                                      r.get("llamadas")], ensure_ascii=False)
+                          .encode()).hexdigest()[:16]
+
+
+def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
+          etiqueta: str, semilla: int = 4321) -> dict:
+    """Cada caso con cada id de cada grupo, de a uno, con semilla fija. Devuelve
+    {(grupo, caso, id): {huella, tg, tramo: (pasos, aceptados, propuestos)}} con las
+    cuentas de ``vllm:q4_vivo_*`` de ese pedido solo (su grupo)."""
+    out = {}
+    for grupo, xs in ids.items():
+        for x in xs:
+            for i, caso in enumerate(casos):
+                antes = vivo_carga.metricas(URL)
+                r, motivo = vivo_carga.un_pedido(URL, k, caso, semilla + i,
+                                                 cabeceras={"X-Request-Id": x})
+                despues = vivo_carga.metricas(URL)
+                tr = {}
+                for t in vivo_carga.TRAMOS:
+                    tr[t] = tuple(int(vivo_carga.delta(
+                        antes, despues, f"{vivo_carga.PREFIJO}{n}_total", tramo=t,
+                        grupo=grupo)) for n in ("pasos", "aceptados", "propuestos"))
+                out[(grupo, caso, x)] = {"huella": _huella(r), "tg": r.get("tg"),
+                                         "tramos": tr, "mal": r["mal"]}
+                p.anotar(f"pedido       {etiqueta} {grupo} {caso} {x}: huella "
+                         f"{_huella(r)}, {r.get('tokens')} tokens, tg "
+                         f"{r.get('tg') or 0:.1f} tok/s, (pasos, aceptados, "
+                         f"propuestos) por tramo {tr}"
+                         + (f"; MAL {motivo}" if motivo else ""))
+    return out
+
+
+def comparar(p: Panel, nombre: str, a: dict, b: dict, grupo: str, iguales: bool,
+             que: str = "huella") -> bool:
+    """Las huellas (o las cuentas de un tramo, ``que = tramo:<t>``) de ``grupo``
+    iguales (``iguales``) o distintas en al menos un pedido."""
+    ks = [x for x in a if x[0] == grupo]
+    if que == "huella":
+        dif = [x for x in ks if a[x]["huella"] != b[x]["huella"]]
+    else:
+        t = que.split(":", 1)[1]
+        dif = [x for x in ks if a[x]["tramos"][t] != b[x]["tramos"][t]]
+    ok = (not dif) if iguales else bool(dif)
+    p.anotar(f"{nombre:<12} {'ok ' if ok else 'MAL'} {grupo} {que}: "
+             f"{len(ks) - len(dif)} de {len(ks)} iguales "
+             f"({'se esperaban todos' if iguales else 'se esperaba alguno distinto'})"
+             + (f"; distintos {[(x[1], x[2]) for x in dif]}" if dif else ""))
+    return ok
+
+
+def capa_de_prueba(oculto: int, nombre: str, ceros: bool = False) -> str:
+    """Una capa de rango 8 en ``CAPAS_PRUEBA`` (misma ruta en el contenedor): al azar
+    con norma espectral 0,5 (bajo el tope por defecto 1,0), o de ceros."""
+    import torch
+    from safetensors.torch import save_file
+
+    g = torch.Generator().manual_seed(1234)
+    A = torch.randn(oculto, 8, generator=g, dtype=torch.float64)
+    B = torch.randn(8, oculto, generator=g, dtype=torch.float64)
+    if ceros:
+        A.zero_()
+        B.zero_()
+    else:
+        n = float(torch.linalg.matrix_norm(A @ B, ord=2))
+        A, B = A * (0.5 / n) ** 0.5, B * (0.5 / n) ** 0.5
+    CAPAS_PRUEBA.mkdir(parents=True, exist_ok=True)
+    ruta = CAPAS_PRUEBA / f"{nombre}.safetensors"
+    save_file({"A": A.to(torch.bfloat16).contiguous(),
+               "B": B.to(torch.bfloat16).contiguous()}, str(ruta))
+    return str(ruta)
+
+
+def actuadores(a: argparse.Namespace, p: Panel) -> None:
+    """Chequeos en vivo de A2 (engine arriba, grafos ya capturados):
+
+    1. neutro da la misma huella que antes de tocar nada;
+    2. tau != 1 en respuesta cambia las cuentas de respuesta del grupo vivo y no las
+       de pensamiento (que va antes en el pedido); el control no cambia;
+    3. una capa de prueba (norma 0,5) con alfa 1 cambia la salida del grupo vivo y no
+       la del control; alfa 0 devuelve la huella original;
+    4. las sumas de los dos rangos coinciden tras cada orden (fila ``suma``);
+    5. costo: capa de ceros con alfa 1 contra neutro (tok/s; misma huella).
+    """
+    k = exigir_arriba(p)
+    malos = 0
+    est = http("/vivo/estado", k)
+    P = int(est["posiciones"])
+    ficha = json.loads((pathlib.Path(est["carpeta"]) / "ficha.json").read_text())
+    oculto = int(ficha["oculto"])
+    viv, con = ids_por_grupo(int(est["control_por_ciento"]), a.pedidos)
+    ids = {"vivo": viv, "control": con}
+    p.anotar(f"estado       ok  P {P}, oculto {oculto}, control "
+             f"{est['control_por_ciento']} %, tau instalada "
+             f"{est.get('tau_instalada')}, tope de norma {est.get('tope_norma')}; ids vivo {viv}, control {con}")
+    casos = ["razonamiento", "chat", "herramienta"]
+    p.etapa("base (neutro)", 1800)
+    orden(p, k, "neutro", {})
+    base = tanda(p, k, ids, casos, "base")
+    p.etapa("2: tau en respuesta", 1800)
+    orden(p, k, "temperatura", {"tramo": "respuesta", "valores": [0.6] * P})
+    tau = tanda(p, k, ids, casos, "tau")
+    malos += not comparar(p, "tau", base, tau, "vivo", False, "tramo:respuesta")
+    malos += not comparar(p, "tau", base, tau, "vivo", True, "tramo:pensamiento")
+    malos += not comparar(p, "tau", base, tau, "control", True)
+    p.etapa("1: neutro", 1800)
+    orden(p, k, "neutro", {})
+    neutro = tanda(p, k, ids, casos, "neutro")
+    for g in ids:
+        malos += not comparar(p, "neutro", base, neutro, g, True)
+    p.etapa("3: capa de prueba", 2400)
+    capa = capa_de_prueba(oculto, "prueba_r8_n05")
+    orden(p, k, "ranura", {"ranura": 1, "version": 1, "archivo": capa})
+    orden(p, k, "alfa", {"tramos": [0, 1, 2], "alfa": 1.0, "ranura": 1})
+    con_capa = tanda(p, k, ids, casos, "capa")
+    malos += not comparar(p, "capa", base, con_capa, "vivo", False)
+    malos += not comparar(p, "capa", base, con_capa, "control", True)
+    orden(p, k, "alfa", {"tramos": [0, 1, 2], "alfa": 0.0})
+    sin_capa = tanda(p, k, ids, casos, "alfa 0")
+    for g in ids:
+        malos += not comparar(p, "alfa 0", base, sin_capa, g, True)
+    p.etapa("5: costo de la capa", 60 * 60)
+    ceros = capa_de_prueba(oculto, "ceros_r8", ceros=True)
+    orden(p, k, "ranura", {"ranura": 2, "version": 1, "archivo": ceros})
+    solo_vivo = {"vivo": viv}
+    medidas = {}
+    for etiqueta, alfa in (("neutro", 0.0), ("ceros", 1.0), ("neutro", 0.0),
+                           ("ceros", 1.0)):
+        cuerpo = {"tramos": [0, 1, 2], "alfa": alfa}
+        if alfa:
+            cuerpo["ranura"] = 2
+        orden(p, k, "alfa", cuerpo)
+        t = tanda(p, k, solo_vivo, ["codigo", "prosa"], f"costo {etiqueta}")
+        medidas.setdefault(etiqueta, []).append(t)
+    tg = {e: [x["tg"] for t in ts for x in t.values() if x["tg"]]
+          for e, ts in medidas.items()}
+    media = {e: sum(v) / len(v) if v else 0.0 for e, v in tg.items()}
+    iguales = all(medidas["ceros"][i][x]["huella"] == medidas["neutro"][i][x]["huella"]
+                  for i in range(2) for x in medidas["neutro"][i])
+    rel = 100 * (media["ceros"] / media["neutro"] - 1) if media["neutro"] else 0.0
+    p.anotar(f"costo        {'ok ' if iguales else 'MAL'} capa de ceros con alfa 1 "
+             f"{media['ceros']:.1f} tok/s contra neutro {media['neutro']:.1f} tok/s "
+             f"({rel:+.1f} %), {len(tg['ceros'])} y {len(tg['neutro'])} pedidos; "
+             f"huellas {'iguales' if iguales else 'DISTINTAS'} (la capa de ceros no "
+             "cambia nada)")
+    malos += not iguales
+    orden(p, k, "neutro", {})
+    malos += sum(1 for t in (base, tau, neutro, con_capa, sin_capa)
+                 for x in t.values() if x["mal"])
+    if malos:
+        raise SystemExit(f"{malos} chequeos MAL")
 
 
 OPENCODE = pathlib.Path.home() / ".opencode/bin/opencode"
@@ -732,7 +937,9 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
-                                     "opencode", "guardia"))
+                                     "opencode", "actuadores", "guardia"))
+    ap.add_argument("--pedidos", type=int, default=2,
+                    help="actuadores: ids por grupo (cada uno corre cada caso)")
     ap.add_argument("--agente", default="build_high",
                     help="opencode: agente de la config de opencode del usuario")
     ap.add_argument("--pedido", default="",
@@ -754,7 +961,7 @@ def main() -> None:
     p = Panel(f"vivo_engine {a.modo}", SALIDA / f"avance_{a.modo}.log")
     try:
         fn = {"subir": subir, "seguir": seguir, "bajar": bajar, "comprobar": comprobar,
-              "carga": carga, "opencode": opencode}[a.modo]
+              "carga": carga, "opencode": opencode, "actuadores": actuadores}[a.modo]
         # todo modo que manda pedidos al engine mide: marca MIDIENDO mientras dura
         if a.modo in ("subir", "seguir", "bajar"):
             fn(a, p)
