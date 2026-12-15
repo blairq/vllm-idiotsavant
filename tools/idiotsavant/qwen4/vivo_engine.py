@@ -1062,10 +1062,25 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     rel = 100 * (_tg(neutro) / _tg(hoy) - 1) if _tg(hoy) else 0.0
     p.anotar(f"velocidad    neutro {_tg(neutro):.1f} tok/s contra hoy {_tg(hoy):.1f} "
              f"({rel:+.1f} %), {len(neutro)} pedidos de a uno")
-    p.etapa(f"beta {a.beta_valor}", 1800)
+    p.etapa("con beta", 1800)
     antes = http("/vivo/estado", k)["memoria"]
-    orden(p, k, "memoria", {"tramos": [0, 1, 2], "beta": [a.beta_valor] * P})
+    if a.beta:
+        for _, cuerpo in cuerpos(a):
+            if "beta" in cuerpo or "decaimiento" in cuerpo:
+                orden(p, k, "memoria", cuerpo)
+    else:
+        orden(p, k, "memoria", {"tramos": [0, 1, 2], "beta": [a.beta_valor] * P})
+    est = http("/vivo/estado", k)
+    p.anotar(f"beta         {json.dumps(est.get('beta_tramo'))} decaimiento "
+             f"{json.dumps(est.get('decaimiento_tramo'))}")
+    if a.captura:
+        captura(p, k, "iniciar", a.captura)
     con_beta = tanda(p, k, ids, CASOS_MEMORIA, "beta")
+    if a.captura:
+        time.sleep(3)
+        captura(p, k, "parar")
+        p.anotar(f"captura      corrida {est.get('carpeta')} (revisar con "
+                 "vivo_revisar_corrida)")
     despues = http("/vivo/estado", k)["memoria"]
     malos += not comparar(p, "beta", hoy, con_beta, "control", True)
     dif = sum(hoy[x]["huella"] != con_beta[x]["huella"] for x in con_beta
@@ -1075,8 +1090,7 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
              "camino del sorteo)")
     for g in ids:
         p.anotar(f"aceptados    {g}: por paso {_aceptados_por_paso(neutro, g):.3f} "
-                 f"en neutro, {_aceptados_por_paso(con_beta, g):.3f} con beta "
-                 f"{a.beta_valor}")
+                 f"en neutro, {_aceptados_por_paso(con_beta, g):.3f} con beta")
     nombres = despues.get("cuentas", [])
     for clave in sorted(x for x in despues if "/" in x):
         d = [b - c for b, c in zip(despues[clave]["total"], antes[clave]["total"])]
