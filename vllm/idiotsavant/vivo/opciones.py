@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Opciones y constantes del borrador vivo.
+
+Las ``VLLM_Q4_VIVO*`` se declaran en ``vllm/envs.py`` (tipo y lectura) y tienen su
+``Llave`` en ``tools/idiotsavant/qwen4/llaves_q4.py`` (fuera de ``CANDIDATA``):
+
+* ``VLLM_Q4_VIVO`` (0/1): interruptor general. Apagado, nada de este paquete se
+  instala.
+* ``VLLM_Q4_VIVO_DIR``: carpeta base de las corridas (por defecto
+  ``<datos>/t/borrador_vivo/corridas``; ``<datos>`` es ``$DATOS`` o la carpeta
+  ``datos`` junto al arbol de vllm-idiotsavant).
+* ``VLLM_Q4_VIVO_CAPTURA`` (0 no, 1 pasos, 2 pasos + salida del ``fc``): nivel con el
+  que arranca la captura; se cambia en marcha con ``POST /vivo/captura``.
+* ``VLLM_Q4_VIVO_CONTROL`` (0-100, por defecto 10): por ciento de pedidos del grupo de
+  control, elegido por el hash del id del pedido.
+
+Solo depende de la biblioteca estandar y de ``vllm.envs``: lo importan el proceso de
+la API, el planificador y los workers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import pathlib
+import re
+
+# Tramos, en este orden (lista cerrada del contrato).
+TRAMOS = ("pensamiento", "respuesta", "herramienta")
+PENSAMIENTO, RESPUESTA, HERRAMIENTA = range(3)
+# Grupos: 0 vivo, 1 control (siempre alfa = 0 y tau = 1, lo aplica A2).
+GRUPOS = ("vivo", "control")
+VIVO, CONTROL = range(2)
+# Adaptador (A2): ranuras de la tabla (la 0 es el ancla, siempre en cero) y rango.
+RANURAS = 8
+RANGO = 32
+# Posiciones del borrador en cadena y candidatos del selector (DFlash2 del Qwen4).
+POSICIONES = 5
+CANDIDATOS = 16
+# Filas verificadas por paso: el token de entrada y las 5 posiciones.
+FILAS_VERIF = POSICIONES + 1
+
+# Tokens del Qwen4 que mueven el tramo.
+ABRE_PENSAR = 248068     # <think> (lo pone la plantilla en el prompt)
+CIERRA_PENSAR = 248069   # </think>
+ABRE_HERRAMIENTA = 248058  # <tool_call>
+CIERRA_HERRAMIENTA = 248059  # </tool_call>
+FIN = 248046             # <|im_end|>
+
+# Fragmentos de la captura: uno cada tantos pasos o tantos segundos.
+FRAGMENTO_PASOS = 50_000
+FRAGMENTO_SEGUNDOS = 600.0
+# Filas en la cola del escritor; llena, se descarta (nunca se frena el servidor).
+COLA_MAX = 4096
+# Con menos de esto libre en el disco de la corrida, la captura descarta (motivo
+# ``disco``) en vez de escribir.
+MIN_LIBRE_GB = 50.0
+# Version del formato de la corrida (seccion 4 del contrato).
+FORMATO = 1
+
+# Nombre de la carpeta de la corrida de este arranque: lo fija el primer proceso que
+# la pide (el de la API, antes de lanzar el motor) y lo heredan los hijos. No es una
+# opcion: no se declara en envs.py (cambia en cada arranque y moveria la huella de
+# torch.compile).
+VARIABLE_CORRIDA = "VLLM_Q4_VIVO_CORRIDA"
+# Clave en ``SamplingParams.extra_args`` con el indice local del pedido (lo pone la
+# API y lo lee el worker; no cambia el muestreo).
+CLAVE_PEDIDO = "q4_vivo_pedido"
+
+
+def activo() -> bool:
+    from vllm import envs
+
+    return bool(envs.VLLM_Q4_VIVO)
+
+
+def nivel_captura() -> int:
+    from vllm import envs
+
+    n = int(envs.VLLM_Q4_VIVO_CAPTURA)
+    if n not in (0, 1, 2):
+        raise ValueError(f"VLLM_Q4_VIVO_CAPTURA={n}: va 0, 1 o 2")
+    return n
+
+
+def por_ciento_control() -> int:
+    from vllm import envs
+
+    n = int(envs.VLLM_Q4_VIVO_CONTROL)
+    if not 0 <= n <= 100:
+        raise ValueError(f"VLLM_Q4_VIVO_CONTROL={n}: va de 0 a 100")
+    return n
+
+
+def datos() -> pathlib.Path:
+    if os.environ.get("DATOS"):
+        return pathlib.Path(os.environ["DATOS"])
+    # vllm/idiotsavant/vivo/opciones.py -> raiz del arbol -> ../datos
+    return (pathlib.Path(__file__).resolve().parents[3].parent / "datos")
+
+
+def carpeta_base() -> pathlib.Path:
+    from vllm import envs
+
+    if envs.VLLM_Q4_VIVO_DIR:
+        return pathlib.Path(envs.VLLM_Q4_VIVO_DIR)
+    return datos() / "t" / "borrador_vivo" / "corridas"
+
+
+_SUFIJO_INTERNO = re.compile(r"-[0-9a-f]{8}$")
+
+
+def id_externo(req_id_interno: str) -> str:
+    """El id que dio la API, desde el que ve el motor: este le suma ``-`` y 8
+    hexadecimales al azar (``InputProcessor.assign_request_id``), salvo con
+    ``VLLM_DISABLE_REQUEST_ID_RANDOMIZATION``. Asi el grupo es el mismo en la API y
+    en los dos rangos."""
+    from vllm import envs
+
+    if envs.VLLM_DISABLE_REQUEST_ID_RANDOMIZATION:
+        return req_id_interno
+    return _SUFIJO_INTERNO.sub("", req_id_interno, count=1)
+
+
+def hash_pedido(id_ext: str) -> int:
+    """Hash de 63 bits del id externo (blake2b, igual en todos los procesos)."""
+    d = hashlib.blake2b(id_ext.encode(), digest_size=8).digest()
+    return int.from_bytes(d, "little") >> 1
+
+
+def grupo(id_ext: str, por_ciento: int) -> int:
+    """``CONTROL`` para el ``por_ciento`` de los pedidos, por el hash del id
+    externo."""
+    return CONTROL if hash_pedido(id_ext) % 100 < por_ciento else VIVO

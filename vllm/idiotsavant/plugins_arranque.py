@@ -58,6 +58,19 @@ def cargar() -> None:
 
     _avisar_si_falta_disco()
 
+    # Borrador vivo: el nombre de la carpeta de la corrida se fija en el primer proceso
+    # (el de la API) y lo heredan el motor y los workers (vllm/idiotsavant/vivo/).
+    try:
+        import vllm.envs as _envs
+
+        if _envs.VLLM_Q4_VIVO:
+            from vllm.idiotsavant.vivo import corrida
+
+            corrida.fijar_nombre()
+    except Exception as e:                                   # noqa: BLE001
+        log.error("[Q4 VIVO] no se pudo fijar la carpeta de la corrida (%s: %s)",
+                  type(e).__name__, e)
+
 
     # El arbol de borrador se instala en opciones.configurar(): necesita la config del proceso,
     # y en el frontend este enganche corre antes de que exista.

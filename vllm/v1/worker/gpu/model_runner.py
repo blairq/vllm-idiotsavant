@@ -38,6 +38,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.idiotsavant import captura_taps_q4 as _captura_q4  # [Q4 captura taps]
+from vllm.idiotsavant.vivo import control as _vivo  # [Q4 vivo]
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
@@ -277,6 +278,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
+        if _vivo.ACTIVO:  # [Q4 vivo] tensores por pedido, ficha y captura inicial
+            _vivo.de(self)
 
         self.pcp_manager: pcp.PCPManager | None = None
 
@@ -1003,6 +1006,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # from the slot index.
         for req_id in sorted(finished_req_ids):
             self._remove_request(req_id)
+        if _vivo.ACTIVO:  # [Q4 vivo] propuestas sin verificar: cortadas
+            _vivo.quitar(self, finished_req_ids)
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
         if self.encoder_cache is not None:
@@ -1068,6 +1073,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.prompt_logprobs_worker.add_request(
                     req_id, req_index, new_req_data.sampling_params
                 )
+            if _vivo.ACTIVO:  # [Q4 vivo] tramo inicial, grupo, indice local
+                _vivo.agregar(self, req_index, new_req_data)
 
         if scheduler_output.scheduled_new_reqs:
             self.req_states.apply_staged_writes()
@@ -1438,6 +1445,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 from vllm.idiotsavant import verif_volcado_q4
 
                 verif_volcado_q4.volcar(logits, input_batch, envs.VLLM_Q4_VERIF_VOLCAR)
+            if _vivo.ACTIVO:  # [Q4 vivo] 16 mayores antes de penalizaciones
+                _vivo.logits(self, logits)
 
         if grammar_output is not None:
             # Apply grammar bitmask to the logits in-place.
@@ -1880,6 +1889,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        if _vivo.ACTIVO:  # [Q4 vivo] metricas, union y tramo (fuera de grafos)
+            _vivo.verificado(self, input_batch, sampler_output)
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -1911,6 +1922,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # [prompt_logprobs por memoria libre]
             failed_req_ids=self.prompt_logprobs_worker.pop_failed_req_ids(),
         )
+        if _vivo.ACTIVO:  # [Q4 vivo] solo el rango 0 entrega (los demas, None)
+            model_runner_output.vivo_stats = _vivo.estadisticas(self)
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -1975,6 +1988,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     mm_inputs=mm_inputs,
                 )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            if _vivo.ACTIVO:  # [Q4 vivo] copias de la propuesta (rango 0)
+                _vivo.propuesto(self, input_batch)
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch

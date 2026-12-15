@@ -57,6 +57,7 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.idiotsavant.vivo.metricas import VivoStats  # [Q4 vivo]
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import (
     PrefixCacheStats,
@@ -1880,6 +1881,7 @@ class Scheduler(SchedulerInterface):
         kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = model_runner_output.ec_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        vivo_stats = model_runner_output.vivo_stats  # [Q4 vivo]
         # [prompt_logprobs por memoria libre]
         failed_req_ids = model_runner_output.failed_req_ids
 
@@ -2287,6 +2289,7 @@ class Scheduler(SchedulerInterface):
                 kv_connector_stats,
                 cudagraph_stats,
                 perf_stats,
+                vivo_stats=vivo_stats,  # [Q4 vivo]
             )
         ) is not None:
             # Return stats to only one of the front-ends.
@@ -2754,6 +2757,7 @@ class Scheduler(SchedulerInterface):
         kv_connector_stats: KVConnectorStats | None = None,
         cudagraph_stats: CUDAGraphStat | None = None,
         perf_stats: PerfStats | None = None,
+        vivo_stats: VivoStats | None = None,  # [Q4 vivo]
     ) -> SchedulerStats | None:
         if not self.log_stats:
             return None
@@ -2784,6 +2788,7 @@ class Scheduler(SchedulerInterface):
             kv_connector_stats=connector_stats_payload,
             cudagraph_stats=cudagraph_stats,
             perf_stats=perf_stats,
+            vivo_stats=vivo_stats,
         )
 
     def make_spec_decoding_stats(

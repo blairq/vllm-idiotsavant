@@ -351,6 +351,12 @@ class OpenAIServingChat(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                from vllm import envs as _envs  # [Q4 vivo]
+
+                if _envs.VLLM_Q4_VIVO:  # [Q4 vivo] indice local del pedido al worker
+                    from vllm.idiotsavant.vivo import corrida as _vivo_corrida
+
+                    _vivo_corrida.entrada_chat(request, sub_request_id, sampling_params)
 
             self._log_inputs(
                 sub_request_id,

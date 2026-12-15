@@ -195,6 +195,10 @@ if TYPE_CHECKING:
     VLLM_Q4_SOLTAR_CARGA: bool = False
     VLLM_Q4_BORRADOR_PENAL: bool = False
     VLLM_Q4_BORRADOR_FILTROS: bool = False
+    VLLM_Q4_VIVO: bool = False
+    VLLM_Q4_VIVO_DIR: str = ""
+    VLLM_Q4_VIVO_CAPTURA: int = 0
+    VLLM_Q4_VIVO_CONTROL: int = 10
     VLLM_Q4_BORRADOR_W8: str = ""
     VLLM_ISV_PN172_DESALOJO_SESION: str = ""
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
@@ -1637,6 +1641,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Apagado: no se instala nada.
     "VLLM_Q4_BORRADOR_FILTROS": lambda: os.getenv("VLLM_Q4_BORRADOR_FILTROS", "0")
     == "1",
+    # Borrador vivo del Qwen4 (vllm/idiotsavant/vivo/, docs/idiotsavant/qwen4/
+    # BORRADOR_VIVO.md): tramo por pedido, grupo de control, captura de pasos,
+    # registro de la corrida, metricas vllm:q4_vivo_* y rutas /vivo/*. Apagado: no se
+    # instala nada (ni entra nada a los grafos del borrador).
+    "VLLM_Q4_VIVO": lambda: os.getenv("VLLM_Q4_VIVO", "0") == "1",
+    # Carpeta base de las corridas (vacia: <datos>/t/borrador_vivo/corridas).
+    "VLLM_Q4_VIVO_DIR": lambda: os.getenv("VLLM_Q4_VIVO_DIR", ""),
+    # Nivel de captura al arrancar: 0 no, 1 pasos, 2 pasos + salida del fc.
+    "VLLM_Q4_VIVO_CAPTURA": lambda: int(os.getenv("VLLM_Q4_VIVO_CAPTURA", "0") or 0),
+    # Por ciento de pedidos del grupo de control (hash del id), 0 a 100.
+    "VLLM_Q4_VIVO_CONTROL": lambda: int(os.getenv("VLLM_Q4_VIVO_CONTROL", "10")
+                                        or 10),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
     # suma propia con menos de 64 filas (vllm/idiotsavant/borrador_w8_q4.py).
     # Prendido con el Qwen4 sin definirla; "0" la apaga. El valor crudo entra en la
@@ -2548,6 +2564,11 @@ def compile_factors() -> dict[str, object]:
         # [PN172] solo el planificador del Qwen4 (no se traza): fuera de la huella
         # de la compilacion del 27B.
         "VLLM_ISV_PN172_DESALOJO_SESION",
+        # [Q4 vivo] carpeta, nivel de captura y por ciento de control: no cambian los
+        # grafos (VLLM_Q4_VIVO si, por las copias del borrador, y sigue en la huella).
+        "VLLM_Q4_VIVO_DIR",
+        "VLLM_Q4_VIVO_CAPTURA",
+        "VLLM_Q4_VIVO_CONTROL",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating
         # HOME or the XDG roots silently invalidates every compile cache

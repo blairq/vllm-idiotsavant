@@ -1312,6 +1312,15 @@ class Worker(WorkerBase):
         # worker will always be healthy as long as it's running.
         return
 
+    def vivo_orden(self, orden: dict) -> dict:
+        """[Q4 vivo] Ordenes del borrador vivo por ``collective_rpc`` (entre dos
+        pasos, en los dos rangos). Sin ``VLLM_Q4_VIVO=1`` es un error."""
+        from vllm.idiotsavant.vivo import control
+
+        if not control.ACTIVO:
+            raise RuntimeError("vivo_orden: VLLM_Q4_VIVO no esta prendido")
+        return control.orden(self, orden)
+
     def save_sharded_state(
         self,
         path: str,

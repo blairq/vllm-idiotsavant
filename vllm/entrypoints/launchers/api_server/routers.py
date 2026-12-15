@@ -66,6 +66,11 @@ def register_api_routers(
 
         register_pooling_api_routers(app, supported_tasks, model_config)
 
+    if envs.VLLM_Q4_VIVO:  # [Q4 vivo] /vivo/estado, /vivo/captura (A2 suma las suyas)
+        from vllm.idiotsavant.vivo import rutas as vivo_rutas
+
+        vivo_rutas.registrar(app)
+
     if getattr(args, "enable_fault_tolerance", False):
         from vllm.entrypoints.serve.fault_tolerance.api_router import (
             register_fault_tolerance_api_router,
