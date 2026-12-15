@@ -570,9 +570,90 @@ def texto_modo(a) -> dict:
     return res
 
 
+def posicion0(a) -> dict:
+    """Diagnostico de la posicion 0 sin cambios (sin prefijo ni cadena: las dos
+    reglas coinciden): con x* el emitido, a = min(1, q(x*) / p(x*)) contra la
+    aceptacion real (``n_acept >= 1``). Calibracion por tramos de a y cortes por
+    tramo, grupo, emitido = propuesto, cola de p conocida, penalizacion activa,
+    greedy, ``n_prop`` y perfil de muestreo."""
+    from vivo import cabeza as C
+    from vivo import texto as T
+
+    c = leer.Corrida(a.corrida)
+    lote = c.lote(Rp.SIN_H5)
+    m = lote.meta
+    ctx = Rp.Contexto(lote, a.tau_orden, None, "reducido",
+                      anclas_=C.anclas(m, lote["emit"]))
+    t0 = time.time()
+    xt = T.texto(ctx)
+    base = ctx.valido & (m["pedido"] >= 0)
+    r0 = T.evaluar(ctx, None, base, xt)
+    av = r0["token"][:, 0]
+    sel = base & ~np.isnan(av)
+    acc = (m["n_acept"] >= 1).astype(np.float64)
+    ped = m["pedido"].astype(np.int64)
+    x0 = xt[0][:, 0]
+    igual = x0 == lote["borr"][:, 0]
+    cola = ctx.obj.cola_conocida[:, 0]
+    res: dict = {"filas": int(base.sum()), "con_a": int(sel.sum()),
+                 "sin_p_del_emitido": int((base & np.isnan(av)).sum()),
+                 "info": r0["info"]}
+
+    def corte(nombre: str, s: np.ndarray) -> dict:
+        s = s & sel
+        if not s.any():
+            return {"n": 0}
+        d = Rp.dif_pareada(av[s], acc[s], ped[s])
+        out = {"n": int(s.sum()), "a": round(d["media_a"], 4),
+               "real": round(d["media_b"], 4), "dif": round(d["dif"], 4),
+               "ic95": [round(v, 4) for v in d["ic95"]]}
+        _fila(f"posicion0 {nombre}: n {out['n']} a {out['a']:.4f} real "
+              f"{out['real']:.4f} dif {out['dif']:+.4f} {out['ic95']}")
+        return out
+
+    res["todas"] = corte("todas", sel)
+    bordes = np.r_[np.linspace(0, 0.9, 10), 1.0 - 1e-9]
+    res["calibracion"] = {}
+    for lo, hi in zip(bordes[:-1], bordes[1:]):
+        res["calibracion"][f"[{lo:.1f},{hi:.2f})"] = corte(
+            f"calibracion a en [{lo:.1f}, {hi:.2f})", (av >= lo) & (av < hi))
+    res["calibracion"]["a=1"] = corte("calibracion a = 1", av >= 1.0 - 1e-9)
+    cortes = {f"tramo {tn}": m["tramo"] == t for t, tn in enumerate(TRAMOS)}
+    cortes.update({"grupo vivo": m["grupo"] == 0, "grupo control": m["grupo"] == 1,
+                   "emitido = propuesto": igual, "emitido != propuesto": ~igual,
+                   "cola de p conocida": cola, "cola de p desconocida": ~cola,
+                   "penalizacion activa": ctx.penal.activa,
+                   "sin penalizacion": ~ctx.penal.activa,
+                   "greedy": ctx.greedy, "con temperatura": ~ctx.greedy,
+                   "n_prop = 1": m["n_prop"] == 1, "n_prop > 1": m["n_prop"] > 1})
+    res["cortes"] = {k: corte(k, s) for k, s in cortes.items()}
+    # consistencia: aceptado implica emitido = propuesto en la posicion 0
+    res["aceptado_y_distinto"] = int((sel & (acc > 0) & ~igual).sum())
+    res["rechazado_e_igual"] = int((sel & (acc == 0) & igual).sum())
+    _fila(f"posicion0 consistencia: aceptado con emitido != propuesto "
+          f"{res['aceptado_y_distinto']}; rechazado con emitido = propuesto "
+          f"{res['rechazado_e_igual']} (con block puede pasar si p >= q en x)")
+    claves = ("temp", "top_k", "top_p", "min_p", "rep", "frec", "pres")
+    perfil = np.stack([np.round(m[k].astype(np.float64), 4) for k in claves], 1)
+    uniq, inv, cnt = np.unique(perfil[sel], axis=0, return_inverse=True,
+                               return_counts=True)
+    res["perfiles"] = []
+    idx_sel = np.flatnonzero(sel)
+    for u in np.argsort(-cnt)[:8]:
+        s = np.zeros(len(m), bool)
+        s[idx_sel[inv.ravel() == u]] = True
+        nom = ", ".join(f"{k} {v:g}" for k, v in zip(claves, uniq[u]))
+        res["perfiles"].append({"perfil": dict(zip(claves, uniq[u].tolist())),
+                                **corte(f"perfil {nom}", s)})
+    _fila(f"posicion0 {res['con_a']}/{res['filas']} filas con a; sin p del emitido "
+          f"{res['sin_p_del_emitido']}; {time.time() - t0:.0f} s")
+    return res
+
+
 def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto"))
+    ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
+                                     "posicion0"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
@@ -607,7 +688,7 @@ def main(argv=None) -> None:
     a.nombre = a.nombre or f"fuera_{a.modo}"
     t0 = time.time()
     res = {"rejilla": rejilla, "adaptador": adaptador, "juzgar": juzgar,
-           "texto": texto_modo}[a.modo](a)
+           "texto": texto_modo, "posicion0": posicion0}[a.modo](a)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)
