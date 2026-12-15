@@ -1563,6 +1563,125 @@ def test_tau_sortea_de_la_q_registrada(_log1p_en_el_interprete):
          f"grados, p {p:.3f}; {int((q == 0).sum())} candidatos filtrados nunca salen")
 
 
+# --- A2: vivo_engine actuadores contra un servidor falso ---------------------------
+
+
+class _ServidorFalso:
+    """Lo que ve ``vivo_engine actuadores`` del engine: ``/vivo/*``, ``/metrics`` y
+    los pedidos. Con tau en respuesta cambian las cuentas de respuesta y el texto del
+    grupo vivo; con alfa != 0 en la ranura 1 (la capa de prueba; la 2 es de ceros)
+    cambia el texto del grupo vivo. ``ajenos``: pedidos ajenos que caen en el
+    intervalo de los primeros pedidos medidos."""
+
+    def __init__(self, opciones, carpeta, control_cambia=False, ajenos=0):
+        self.op, self.carpeta = opciones, carpeta
+        self.m: dict = {}
+        self.tau, self.alfa, self.ranura = False, 0.0, 0
+        self.ordenes: list = []
+        self.control_cambia = control_cambia
+        self.ajenos = ajenos
+
+    def _sumar(self, nombre, v, **et):
+        k = (nombre, tuple(sorted(et.items())))
+        self.m[k] = self.m.get(k, 0) + v
+
+    def http(self, ruta, k, cuerpo=None):
+        assert k == "clave"
+        if ruta == "/vivo/estado":
+            return {"posiciones": 7, "carpeta": str(self.carpeta),
+                    "control_por_ciento": 10, "tau_instalada": True,
+                    "tope_norma": 1.0, "rangos_iguales": True}
+        tipo = ruta.rsplit("/", 1)[1]
+        self.ordenes.append((tipo, cuerpo))
+        if tipo == "neutro":
+            self.tau, self.alfa, self.ranura = False, 0.0, 0
+        elif tipo == "temperatura":
+            self.tau = (cuerpo["tramo"] == "respuesta"
+                        and any(v != 1 for v in cuerpo["valores"]))
+        elif tipo == "alfa":
+            self.alfa = cuerpo["alfa"]
+            self.ranura = cuerpo.get("ranura", self.ranura)
+        suma = {"tablas": f"t{len(self.ordenes)}", "ranuras": "r", "espejo": True,
+                "ranura0_cero": True}
+        return {"resultados": [{"rango": r, "suma": dict(suma), "despues": {}}
+                               for r in (0, 1)]}
+
+    def metricas(self, url):
+        return dict(self.m)
+
+    def un_pedido(self, url, clave, caso, semilla, cabeceras=None, **kw):
+        x = cabeceras["X-Request-Id"]
+        g = self.op.grupo(f"chatcmpl-{x}", 10)
+        vivo = g == self.op.VIVO
+        tau = self.tau and (vivo or self.control_cambia)
+        capa = vivo and self.alfa != 0 and self.ranura == 1
+        gn = self.op.GRUPOS[g]
+        for t, (pa, ac, pr) in (("pensamiento", (5, 9, 35)),
+                                ("respuesta", (4, 7 + tau, 28)),
+                                ("herramienta", (1, 2, 7))):
+            for n, v in (("pasos", pa), ("aceptados", ac), ("propuestos", pr)):
+                self._sumar(f"vllm:q4_vivo_{n}_total", v, tramo=t, grupo=gn)
+        self._sumar("vllm:request_success_total", 1 + (self.ajenos > 0))
+        self.ajenos = max(self.ajenos - 1, 0)
+        r = {"contenido": f"{caso}-{semilla}-{x}-{tau}-{capa}", "razonamiento": None,
+             "llamadas": None, "tg": 300.0, "tokens": 100, "mal": False}
+        return r, []
+
+
+class _PanelFalso:
+    def __init__(self):
+        self.filas: list[str] = []
+
+    def anotar(self, texto):
+        self.filas.append(texto)
+
+    def etapa(self, *a, **k):
+        pass
+
+
+@pytest.mark.parametrize("control_cambia", [False, True])
+def test_vivo_engine_actuadores_con_servidor_falso(tmp_path, monkeypatch,
+                                                    control_cambia):
+    """El modo ``actuadores`` de ``vivo_engine`` corre entero del lado del host con un
+    servidor falso (sin importar el paquete ``vllm.idiotsavant.vivo``: el ``.venv``
+    del panel resuelve ``vllm`` del arbol principal). Todo ok con el servidor bien;
+    MAL si el control cambia con tau. Un pedido ajeno en el intervalo repite."""
+    import argparse
+
+    import vivo_carga
+    import vivo_engine as ve
+
+    op = ve.opciones_vivo()
+    from vllm.idiotsavant.vivo import opciones
+
+    assert op.hash_pedido("chatcmpl-x") == opciones.hash_pedido("chatcmpl-x")
+    assert [op.grupo(f"chatcmpl-vivoeng-{i}", 10) for i in range(200)] == [
+        opciones.grupo(f"chatcmpl-vivoeng-{i}", 10) for i in range(200)]
+    (tmp_path / "ficha.json").write_text(json.dumps({"oculto": 64}))
+    s = _ServidorFalso(op, tmp_path, control_cambia, ajenos=1)
+    monkeypatch.setattr(ve, "exigir_arriba", lambda p: "clave")
+    monkeypatch.setattr(ve, "http", s.http)
+    monkeypatch.setattr(ve, "CAPAS_PRUEBA", tmp_path / "capas")
+    monkeypatch.setattr(ve.time, "sleep", lambda x: None)
+    monkeypatch.setattr(vivo_carga, "metricas", s.metricas)
+    monkeypatch.setattr(vivo_carga, "un_pedido", s.un_pedido)
+    p = _PanelFalso()
+    if control_cambia:
+        with pytest.raises(SystemExit):
+            ve.actuadores(argparse.Namespace(pedidos=1), p)
+        assert any(f.startswith("tau") and "MAL control" in f for f in p.filas)
+        return
+    ve.actuadores(argparse.Namespace(pedidos=1), p)
+    assert not [f for f in p.filas if "MAL" in f], p.filas
+    assert sum(f.startswith("ajenos") for f in p.filas) == 1
+    for nombre in ("tau", "neutro", "capa", "alfa 0", "costo"):
+        assert any(f.startswith(nombre) and " ok " in f for f in p.filas), nombre
+    assert s.ordenes[-1][0] == "neutro"
+    fila(f"vivo actuadores ok  el modo corre en el host con un servidor falso "
+         f"({len(p.filas)} filas, {len(s.ordenes)} ordenes, termina en neutro); MAL "
+         "si el control cambia con tau; un pedido ajeno repite")
+
+
 # --- A2: rutas con dos rangos --------------------------------------------------------
 
 

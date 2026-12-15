@@ -608,11 +608,24 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
 CAPAS_PRUEBA = candado_gpu.datos() / "t" / "borrador_vivo" / "capas_prueba"
 
 
+def opciones_vivo():
+    """``vllm/idiotsavant/vivo/opciones.py`` de ESTE arbol, cargado por ruta (solo
+    biblioteca estandar arriba): el ``.venv`` del panel resuelve ``vllm`` del arbol
+    principal, que puede no tener ``vivo/``, y ``grupo`` tiene que ser el mismo hash
+    que usa el servidor."""
+    import importlib.util
+
+    ruta = AQUI.parents[2] / "vllm" / "idiotsavant" / "vivo" / "opciones.py"
+    spec = importlib.util.spec_from_file_location("_opciones_vivo_engine", ruta)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
 def ids_por_grupo(por_ciento: int, n: int) -> tuple[list[str], list[str]]:
     """``X-Request-Id`` (el id externo es ``chatcmpl-<id>``) de ``n`` pedidos del
     grupo vivo y ``n`` del de control, por el mismo hash que el servidor."""
-    from vllm.idiotsavant.vivo import opciones
-
+    opciones = opciones_vivo()
     out: dict[int, list[str]] = {opciones.VIVO: [], opciones.CONTROL: []}
     for i in range(10000):
         x = f"vivoeng-{i}"
