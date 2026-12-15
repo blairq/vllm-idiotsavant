@@ -473,7 +473,22 @@ def exigir_arriba(p: Panel) -> str:
     return clave()
 
 
+def clave_admin() -> str | None:
+    """``VLLM_ADMIN_API_KEY`` del .env del compose, si la hay (no se imprime)."""
+    try:
+        texto = (COMPOSE / ".env").read_text()
+    except OSError:
+        return None
+    m = re.search(r"^\s*VLLM_ADMIN_API_KEY=(.*)$", texto, re.M)
+    v = m.group(1).strip().strip('"').strip("'") if m else ""
+    return v or None
+
+
 def http(ruta: str, k: str, cuerpo: dict | None = None) -> dict:
+    # las ordenes (POST /vivo/*) van con la clave de administrador si el engine
+    # tiene una aparte; la comun no alcanza para mutar
+    if cuerpo is not None and ruta.startswith("/vivo/"):
+        k = clave_admin() or k
     req = urllib.request.Request(
         URL + ruta, data=None if cuerpo is None else json.dumps(cuerpo).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {k}"},
