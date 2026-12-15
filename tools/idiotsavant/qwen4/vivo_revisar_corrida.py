@@ -53,6 +53,13 @@ def contrato(p: int) -> dict:
     }
 
 
+def opcionales(p: int) -> dict:
+    """Del muestreo por rechazo (logits procesados); faltan en capturas anteriores."""
+    return {"obj_lse": ((p + 1,), "<f4"), "obj_emit": ((p + 1,), "<f4"),
+            "obj_cand_lp": ((p, K), "<f4"), "obj_q_lse": ((p,), "<f4"),
+            "obj_semilla": ((), "<i8"), "obj_pos": ((p + 1,), "<i8")}
+
+
 def meta_contrato(p: int) -> list:
     return [("t_ns", "<i8", ()), ("paso", "<i8", ()), ("pedido", "<i4", ()),
             ("tramo", "|u1", ()), ("grupo", "|u1", ()), ("ranura", "|u1", ()),
@@ -99,6 +106,13 @@ def leer_fragmento(carpeta: pathlib.Path, p: int) -> tuple[dict, list[str]]:
             malos.append(f"falta {k}")
         elif x.shape != (n, *forma) or x.dtype != np.dtype(dt):
             malos.append(f"{k} {x.shape} {x.dtype} (va {(n, *forma)} {dt})")
+    OPC = opcionales(p)
+    if (OPC.keys() & a.keys()) and not OPC.keys() <= a.keys():
+        malos.append(f"de {sorted(OPC)} falta uno")
+    for k, (forma, dt) in OPC.items():
+        x = a.get(k)
+        if x is not None and (x.shape != (n, *forma) or x.dtype != np.dtype(dt)):
+            malos.append(f"{k} {x.shape} {x.dtype} (va {(n, *forma)} {dt})")
     if "fc" in a or "fc_idx" in a:
         mfc = a.get("fc", np.empty((0, H))).shape[0]
         for k, (forma, dt) in FC.items():
@@ -106,7 +120,7 @@ def leer_fragmento(carpeta: pathlib.Path, p: int) -> tuple[dict, list[str]]:
             if x is None or x.shape != (mfc, *forma) or x.dtype != np.dtype(dt):
                 malos.append(f"{k} {None if x is None else (x.shape, x.dtype)} "
                              f"(va {(mfc, *forma)} {dt})")
-    sobran = set(a) - set(CONTRATO) - set(FC) - {"meta"}
+    sobran = set(a) - set(CONTRATO) - set(OPC) - set(FC) - {"meta"}
     if sobran:
         malos.append(f"sobran {sorted(sobran)}")
     return a, malos
@@ -256,7 +270,8 @@ def main() -> None:
          f"{len(parciales)} parciales, numeros {nums[:3]}...{nums[-3:]}")
     total = dict(filas=0, acept=0, pos_obj=0, pos_en_obj=0, union_mal=0,
                  nacept_mal=0, pares_tramo=0, tramo_mal=0, fc=0, bytes=0,
-                 bytes_fc=0, con_transicion=0)
+                 bytes_fc=0, con_transicion=0, rech_frag=0, rech_pos=0,
+                 rech_mal=0, rech_sin=0, rech_lp_nan=0, rech_q=0)
     por_tramo = np.zeros(3, np.int64)
     filas_por_pedido: dict[int, tuple[int, int]] = {}
     h5_abs, h5_max, h5_nofin = [], 0.0, 0
@@ -297,6 +312,28 @@ def main() -> None:
         en_obj = (oid == emit[:, :, None]).any(axis=2)
         total["pos_obj"] += int(verif.sum())
         total["pos_en_obj"] += int((en_obj & verif).sum())
+        if "obj_lse" in arr:
+            # emitidas: lse y logit finitos, logit <= lse; el resto, logit NaN.
+            # Filas enteras en NaN: la verificacion no paso por el rechazo.
+            lse = np.asarray(arr["obj_lse"][:k])
+            emi = np.asarray(arr["obj_emit"][:k])
+            sin = np.isnan(lse).all(axis=1)
+            v = verif & ~sin[:, None]
+            bien_v = np.isfinite(lse) & np.isfinite(emi) & (emi <= lse + 1e-3)
+            total["rech_frag"] += 1
+            total["rech_sin"] += int(sin.sum())
+            total["rech_pos"] += int(v.sum())
+            total["rech_mal"] += int((v & ~bien_v).sum())
+            total["rech_mal"] += int((~verif & ~sin[:, None] & ~np.isnan(emi)).sum())
+            # log p procesada en los candidatos: <= 0 donde es finita; filas con
+            # borrador verificado y todo NaN (candidatos distintos o sin draft_logits)
+            clp = np.asarray(arr["obj_cand_lp"][:k])
+            total["rech_mal"] += int((np.nan_to_num(clp, nan=-1.0) > 1e-4).sum())
+            con_borr = ~sin & (npr > 0)
+            total["rech_lp_nan"] += int((np.isnan(clp).all(axis=(1, 2))
+                                         & con_borr).sum())
+            qlse = np.asarray(arr["obj_q_lse"][:k])
+            total["rech_q"] += int(np.isfinite(qlse[:, 0][con_borr]).sum())
         por_tramo += np.bincount(m["tramo"], minlength=3)[:3]
         orden = np.lexsort((m["paso"], m["pedido"]))
         for i0, i1 in zip(orden[:-1], orden[1:]):
@@ -333,6 +370,17 @@ def main() -> None:
     fila(f"objetivo {'ok ' if ok else 'MAL'} {pct:.2f} % de {total['pos_obj']} "
          f"posiciones verificadas con el emitido entre los 16 de obj_ids (min "
          f"{a.min_obj})")
+    if total["rech_frag"]:
+        ok = total["rech_mal"] == 0 and total["rech_pos"] > 0
+        bien &= ok
+        fila(f"rechazo {'ok ' if ok else 'MAL'} {total['rech_pos']} posiciones "
+             f"emitidas con obj_lse y obj_emit finitos y obj_emit <= obj_lse, "
+             f"obj_cand_lp <= 0; {total['rech_mal']} fuera de regla, "
+             f"{total['rech_sin']} filas sin datos del rechazo, "
+             f"{total['rech_lp_nan']} con obj_cand_lp en NaN, {total['rech_q']} con "
+             f"obj_q_lse; en {total['rech_frag']} fragmentos")
+    else:
+        fila("rechazo ··· sin obj_lse/obj_emit (captura anterior)")
     pt = total["pares_tramo"]
     ok = pt > 0 and total["tramo_mal"] <= 0.01 * pt
     bien &= ok

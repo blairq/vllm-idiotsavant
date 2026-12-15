@@ -8,6 +8,7 @@ import torch
 from vllm.config import SpeculativeConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.idiotsavant import arbol_logprobs as _g_alp  # [arbol: fila de cada logprob]
+from vllm.idiotsavant.vivo import control as _vivo  # [Q4 vivo]
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
@@ -238,6 +239,22 @@ class RejectionSampler:
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
             )
+            if _vivo.ACTIVO:  # [Q4 vivo] lo que leyo el rechazo (con captura)
+                _vivo.rechazo(
+                    processed_logits,
+                    sampled,
+                    num_sampled,
+                    chunk_cu_num_logits,
+                    processed_logits.shape[1]
+                    if draft_logits is None
+                    else min(processed_logits.shape[1], draft_logits.size(-1)),
+                    draft_logits,
+                    input_batch.expanded_idx_mapping[lo:hi],
+                    input_batch.expanded_local_pos[lo:hi],
+                    pos[lo:hi],
+                    self.sampler.sampling_states.temperature.gpu,
+                    self.sampler.sampling_states.seeds.gpu,
+                )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,
                 num_sampled,

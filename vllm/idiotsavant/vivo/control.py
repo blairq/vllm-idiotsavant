@@ -249,6 +249,11 @@ class Vivo:
         self.union = captura.Union(self._descartar)
         self.capturas: list[dict] = []
         self._top: tuple[torch.Tensor, torch.Tensor] | None = None
+        # (obj_lse, obj_emit) de cada tramo del muestreo por rechazo de este paso
+        self._rechazo: list[dict[str, torch.Tensor]] = []
+        # filas verificadas cuyos candidatos en draft_logits no son los ``cand`` de
+        # la propuesta unida (su obj_cand_lp va en NaN)
+        self.cand_distintos = 0
         self._verif_paso: dict[int, dict] = {}
         self._vivos = None
         sched = getattr(vllm_config, "scheduler_config", None)
@@ -299,6 +304,13 @@ class Vivo:
                 "smp": ((mr, self.NV), torch.int32),
                 "obj_ids": ((mr * self.NV, K), torch.int32),
                 "obj_logits": ((mr * self.NV, K), torch.float32),
+                "obj_lse": ((mr * self.NV,), torch.float32),
+                "obj_emit": ((mr * self.NV,), torch.float32),
+                "obj_cand_lp": ((mr * self.NV, K), torch.float32),
+                "obj_cand_ids": ((mr * self.NV, K), torch.int32),
+                "obj_q_lse": ((mr * self.NV,), torch.float32),
+                "obj_semilla": ((mr * self.NV,), torch.int64),
+                "obj_pos": ((mr * self.NV,), torch.int64),
             }, RANURAS_COPIA)
             self.escribir_ficha()
             atexit.register(self.cerrar)
@@ -487,6 +499,61 @@ class Vivo:
             vals, ids = torch.topk(logits, K, dim=-1)
             self._top = (ids.to(torch.int32), vals.to(torch.float32))
 
+    def rechazo(self, procesados: torch.Tensor, sampled: torch.Tensor,
+                num_sampled: torch.Tensor, cu: torch.Tensor, vocab: int,
+                draft_logits: torch.Tensor | None, req_state: torch.Tensor,
+                paso: torch.Tensor, pos: torch.Tensor, temperatura: torch.Tensor,
+                semillas: torch.Tensor) -> None:
+        """Un tramo de ``RejectionSampler._verify``, con los mismos tensores que
+        recibe ``rejection_sample``: ``procesados`` [filas, V] (despues de
+        ``apply_sampling_params``), ``sampled``/``num_sampled``/``cu`` del tramo,
+        ``vocab`` (las columnas que normaliza el kernel), ``draft_logits``,
+        ``req_state``/``paso`` (``expanded_idx_mapping``/``expanded_local_pos``),
+        ``pos``, ``temperatura`` y ``semillas`` por estado de pedido. Por fila:
+
+        - ``obj_lse``: logsumexp de los procesados.
+        - ``obj_emit``: logit procesado del token emitido (NaN si no emitio).
+        - ``obj_cand_lp`` [16]: log p procesada en los candidatos que el borrador
+          dejo en ``draft_logits`` (``_cached_candidate_ids``), y ``obj_cand_ids``
+          esos ids (solo para cotejarlos con ``cand`` al cosechar).
+        - ``obj_q_lse``: logsumexp de ``draft_logits / temperatura`` (lo que normaliza
+          el kernel para q).
+        - ``obj_semilla``/``obj_pos``: u = ``tl_rand32(semilla, pos)``.
+        Las filas que no verifican un borrador (la extra) llevan NaN e ids -1 en
+        los campos del borrador."""
+        if not (self.principal and self.nivel):
+            return
+        nan = float("nan")
+        x = procesados[:, :vocab]
+        filas = x.shape[0]
+        lse = torch.logsumexp(x.float(), dim=-1)
+        j = torch.arange(filas, device=x.device)
+        cu64 = cu.to(torch.int64)
+        req = torch.searchsorted(cu64[1:], j, right=True)
+        loc = j - cu64[req]
+        tok = sampled[req, loc.clamp(max=sampled.shape[1] - 1)].to(torch.int64)
+        vale = (loc < num_sampled[req].to(torch.int64)) & (tok >= 0) & (tok < vocab)
+        emit = x.gather(1, tok.clamp(0, vocab - 1).unsqueeze(1)).squeeze(1).float()
+        r = {"obj_lse": lse, "obj_emit": torch.where(vale, emit, nan)}
+        estado = req_state.to(torch.int64)
+        r["obj_semilla"] = semillas[estado.clamp(min=0)].to(torch.int64)
+        r["obj_pos"] = pos.to(torch.int64)
+        cache = getattr(self.spec, "_cached_candidate_ids", None)
+        if draft_logits is not None and cache is not None:
+            P = cache.shape[1]
+            p = paso.to(torch.int64)
+            borr = (p < cu64[req + 1] - cu64[req] - 1) & (p < P) & (estado >= 0)
+            e, s = estado.clamp(min=0), p.clamp(0, P - 1)
+            ids = cache[e, s].clamp(0, vocab - 1)
+            lp = x.gather(1, ids).float() - lse[:, None]
+            r["obj_cand_lp"] = torch.where(borr[:, None], lp, nan)
+            r["obj_cand_ids"] = torch.where(borr[:, None], ids, -1).to(torch.int32)
+            temp = temperatura[e].float()
+            q = draft_logits[e, s, :vocab].float() / temp[:, None]
+            r["obj_q_lse"] = torch.where(borr & (temp != 0), torch.logsumexp(q, -1),
+                                         nan)
+        self._rechazo.append(r)
+
     def verificado(self, input_batch, sampled: torch.Tensor,
                    num_sampled: torch.Tensor, vivos) -> None:
         n = input_batch.num_reqs
@@ -506,6 +573,10 @@ class Vivo:
             top, self._top = self._top, None
             if top is not None:
                 fuentes["obj_ids"], fuentes["obj_logits"] = top
+            rech, self._rechazo = self._rechazo, []
+            for clave_ in (rech[0].keys() if rech else ()):
+                if all(clave_ in r for r in rech):
+                    fuentes[clave_] = torch.cat([r[clave_] for r in rech])
             borr = input_batch.num_draft_tokens_per_req
             info = {
                 "req_ids": list(input_batch.req_ids[:n]),
@@ -627,7 +698,18 @@ class Vivo:
                 else:
                     oi = np.full((0, K), -1, np.int32)
                     ol = np.full((0, K), -np.inf, np.float32)
-                fila = captura.unir(prop, n_prop, ns, a["smp"][i], oi, ol)
+                rech = {c: a[c][cu[i]:cu[i + 1]]
+                        for c in (*captura.RECHAZO, "obj_cand_ids") if c in a}
+                ids = rech.pop("obj_cand_ids", None)
+                if "obj_cand_lp" in rech and ids is not None:
+                    m = min(n_prop, len(ids), len(prop["cand"]))
+                    distintos = (ids[:m] != prop["cand"][:m]).any(axis=1)
+                    if distintos.any():
+                        self.cand_distintos += 1
+                        lp = rech["obj_cand_lp"].copy()
+                        lp[:m][distintos] = np.nan
+                        rech["obj_cand_lp"] = lp
+                fila = captura.unir(prop, n_prop, ns, a["smp"][i], oi, ol, rech)
             self._caps[cap]["pendientes"] += 1
             self._retener(rid, k, fila, min(ns - 1, n_prop), cap, salen)
         if self.nivel >= 2:
@@ -1015,6 +1097,7 @@ class Vivo:
             "salidas_tiradas": self.tiradas,
             # filas escritas como buenas de salidas tiradas (RETENER no alcanzo)
             "retener_corto": self.retener_corto,
+            "cand_distintos": self.cand_distintos,
             # cuentas exactas por captura (las pendientes esperan su aviso de fin)
             "capturas_cuentas": [dict(c) for c in self._caps],
             "cierre": self._cierre() if self.principal else None,
@@ -1081,6 +1164,11 @@ def quitar(runner, scheduler_output) -> None:
 
 def logits(runner, logits_: torch.Tensor) -> None:
     de(runner).logits(logits_)
+
+
+def rechazo(*args) -> None:
+    if _vivo is not None:
+        _vivo.rechazo(*args)
 
 
 def verificado(runner, input_batch, sampler_output) -> None:

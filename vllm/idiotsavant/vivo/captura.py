@@ -29,7 +29,13 @@ hasta 16, en ``ficha.json`` como ``posiciones``): ``meta.npy`` (estructurado,
 corrector), ``punt.npy`` ``[N,P,16]`` f4 (``realized_scores``), ``borr.npy`` ``[N,P]``
 i4, ``emit.npy`` ``[N,P+1]`` i4 (-1 de relleno), ``obj_ids.npy`` ``[N,P+1,16]`` i4 y
 ``obj_logits.npy`` ``[N,P+1,16]`` f4 (16 mayores logits del modelo antes de
-penalizaciones por fila verificada; relleno -1 y -inf). Nivel 2: ``fc.npy`` ``[M,H]``
+penalizaciones por fila verificada; relleno -1 y -inf). Lo que leyo el muestreo por
+rechazo (``Vivo.rechazo``; NaN o -1 donde no hay): ``obj_lse.npy`` y ``obj_emit.npy``
+``[N,P+1]`` f4 (logsumexp de los logits procesados y logit procesado del token
+emitido), ``obj_cand_lp.npy`` ``[N,P,16]`` f4 (log p procesada en ``cand``),
+``obj_q_lse.npy`` ``[N,P]`` f4 (logsumexp de la fila de ``draft_logits`` entre la
+temperatura), ``obj_semilla.npy`` ``[N]`` i8 y ``obj_pos.npy`` ``[N,P+1]`` i8 (u =
+``tl_rand32(semilla, pos)``). Nivel 2: ``fc.npy`` ``[M,H]``
 int16 (bits bf16 de la salida del ``fc``, filas que quedaron: en un paso con
 borradores, las ``num_sampled`` primeras de cada pedido; sin borradores, todas) y
 ``fc_idx.npy`` ``[M,2]`` i8 (pedido, posicion).
@@ -56,6 +62,9 @@ from vllm.logger import init_logger
 log = init_logger(__name__)
 
 NK = opciones.CANDIDATOS
+# lo que leyo el muestreo por rechazo, por fila (Vivo.rechazo)
+RECHAZO = ("obj_lse", "obj_emit", "obj_cand_lp", "obj_q_lse", "obj_semilla",
+           "obj_pos")
 
 
 @functools.cache
@@ -95,6 +104,10 @@ def formas(oculto: int, posiciones: int) -> dict[str, tuple[tuple[int, ...], np.
         "pen_cuenta": ((p, NK), np.dtype("<i2")),
         "emit": ((nv,), np.dtype("<i4")), "obj_ids": ((nv, NK), np.dtype("<i4")),
         "obj_logits": ((nv, NK), np.dtype("<f4")),
+        # lo que leyo el muestreo por rechazo (Vivo.rechazo), por fila verificada
+        "obj_lse": ((nv,), np.dtype("<f4")), "obj_emit": ((nv,), np.dtype("<f4")),
+        "obj_cand_lp": ((p, NK), np.dtype("<f4")), "obj_q_lse": ((p,), np.dtype("<f4")),
+        "obj_semilla": ((), np.dtype("<i8")), "obj_pos": ((nv,), np.dtype("<i8")),
         "fc": ((oculto,), np.dtype("<i2")), "fc_idx": ((2,), np.dtype("<i8")),
     }
 
@@ -198,7 +211,8 @@ class Fragmento:
 
     def cerrar(self) -> pathlib.Path:
         for nombre in ("meta", "h5", "cand", "unario", "pares", "punt", "borr",
-                       "pen_prompt", "pen_cuenta", "emit", "obj_ids", "obj_logits"):
+                       "pen_prompt", "pen_cuenta", "emit", "obj_ids", "obj_logits",
+                       *RECHAZO):
             self._archivo(nombre)  # un fragmento sin filas igual trae todo
         for f in self.archivos.values():
             f.cerrar()
@@ -550,7 +564,8 @@ def fila_meta(prop: dict, n_prop: int, n_acept: int, n_emit: int) -> np.ndarray:
 
 
 def unir(prop: dict, n_prop: int, n_emit: int, emitidos: np.ndarray,
-         obj_ids: np.ndarray, obj_logits: np.ndarray) -> dict[str, np.ndarray]:
+         obj_ids: np.ndarray, obj_logits: np.ndarray,
+         rechazo: dict[str, np.ndarray] | None = None) -> dict[str, np.ndarray]:
     """Una fila del fragmento (cada arreglo con primera dimension 1).
 
     Args:
@@ -561,6 +576,8 @@ def unir(prop: dict, n_prop: int, n_emit: int, emitidos: np.ndarray,
         emitidos: ``[>= n_emit]`` los tokens emitidos.
         obj_ids, obj_logits: ``[n_prop + 1, 16]`` los 16 mayores logits de cada fila
             verificada.
+        rechazo: de ``Vivo.rechazo``, las ``n_prop + 1`` filas verificadas de cada
+            campo de ``RECHAZO`` que haya; lo que falta va en NaN (-1 los enteros).
     """
     n_acept = max(0, min(n_emit - 1, n_prop))
     nv = len(prop["borr"]) + 1
@@ -571,13 +588,29 @@ def unir(prop: dict, n_prop: int, n_emit: int, emitidos: np.ndarray,
     k = min(obj_ids.shape[0], nv)
     ids[0, :k] = obj_ids[:k]
     lg[0, :k] = obj_logits[:k]
+    p = nv - 1
+    r = rechazo or {}
+    out = {"obj_lse": np.full((1, nv), np.nan, np.float32),
+           "obj_emit": np.full((1, nv), np.nan, np.float32),
+           "obj_cand_lp": np.full((1, p, NK), np.nan, np.float32),
+           "obj_q_lse": np.full((1, p), np.nan, np.float32),
+           "obj_semilla": np.full((1,), -1, np.int64),
+           "obj_pos": np.full((1, nv), -1, np.int64)}
+    hasta = {"obj_lse": nv, "obj_emit": n_emit, "obj_pos": nv,
+             "obj_cand_lp": n_prop, "obj_q_lse": n_prop}
+    for c, tope in hasta.items():
+        if c in r:
+            k = min(len(r[c]), tope, out[c].shape[1])
+            out[c][0, :k] = r[c][:k]
+    if "obj_semilla" in r and len(r["obj_semilla"]):
+        out["obj_semilla"][0] = r["obj_semilla"][0]
     return {
         "meta": fila_meta(prop, n_prop, n_acept, n_emit),
         "h5": prop["h5"][None], "cand": prop["cand"][None],
         "unario": prop["unario"][None], "pares": prop["pares"][None],
         "punt": prop["punt"][None], "borr": prop["borr"][None],
         "pen_prompt": prop["pen_prompt"][None], "pen_cuenta": prop["pen_cuenta"][None],
-        "emit": emit, "obj_ids": ids, "obj_logits": lg,
+        "emit": emit, "obj_ids": ids, "obj_logits": lg, **out,
     }
 
 

@@ -350,7 +350,7 @@ def _sp(**extra):
 
 
 @pytest.mark.parametrize("P", [5, 7])
-def test_ida_y_vuelta_de_la_corrida(vivo_env, P):
+def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
     from vllm.idiotsavant.vivo import captura, control, corrida, opciones
 
     g = torch.Generator().manual_seed(1)
@@ -380,6 +380,33 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, P):
     emit_a = [12, CIERRA, 13] + [-1] * (V - 3)
     emit_b = [22, 23, ABRE_H] + list(range(24, 24 + V - 3))
     smp2 = torch.tensor([emit_a, emit_b])
+    # los logits procesados del rechazo, en dos tramos (uno por pedido, cu local) y
+    # con el vocabulario del borrador mas corto que el del modelo
+    W, VB = 248072, 248070
+    proc2 = torch.randn(2 * V, W, generator=g)
+    proc2[:, VB:] = 20.0   # fuera del vocabulario comun: no entra en el lse
+    cu_tramo = torch.tensor([0, V], dtype=torch.int32)
+    # draft_logits como los deja _cache_draft_logits_kernel: -inf salvo los 16
+    # candidatos de la propuesta del paso 1 (A en el estado 0, B en el 2); en B el
+    # paso 1 del cache trae otros ids (debe ir en NaN y contarse)
+    cache = torch.zeros(4, P, 16, dtype=torch.int64)
+    cache[0] = torch.from_numpy(p1["cand"][0]).to(torch.int64)
+    cache[2] = torch.from_numpy(p1["cand"][1]).to(torch.int64)
+    cache[2, 1] = (cache[2, 1] + 1) % VOCAB
+    spec._cached_candidate_ids = cache
+    dl = torch.full((4, P, VB), float("-inf"))
+    for e in (0, 2):
+        for s in range(P):
+            dl[e, s, cache[e, s]] = torch.randn(16, generator=g)
+    dl[0, 0, 999] = 0.5   # entrada vieja fuera de los 16: entra en obj_q_lse
+    temp = torch.tensor([0.6, 1.0, 0.6, 1.0])
+    semillas = torch.tensor([111, 0, 222, 0])
+    for e, sl, smp_, ns_ in ((0, slice(0, V), smp2[:1], 3), (2, slice(V, 2 * V),
+                                                             smp2[1:], V)):
+        v.rechazo(proc2[sl], smp_, torch.tensor([ns_], dtype=torch.int32), cu_tramo,
+                  VB, dl, torch.full((V,), e, dtype=torch.int32),
+                  torch.arange(V, dtype=torch.int32), 3 + torch.arange(V), temp,
+                  semillas)
     v.verificado(ib2, smp2, torch.tensor([3, V]), vivos)
     p2 = _proponer(v, spec, ib2, g, vivos, pen)
     # paso 3: B termino con 1 salida contada por el planificador (su fila sale al
@@ -411,7 +438,7 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, P):
     a = {f.stem: np.load(f) for f in pasos[0].glob("*.npy")}
     assert set(a) == {"meta", "h5", "cand", "unario", "pares", "punt", "borr",
                       "pen_prompt", "pen_cuenta", "emit", "obj_ids", "obj_logits",
-                      "fc", "fc_idx"}
+                      *captura.RECHAZO, "fc", "fc_idx"}
     m = a["meta"]
     assert m.dtype == captura.meta(P) and len(m) == 3
     assert all(a[k].shape[0] == 3 for k in a if not k.startswith("fc"))
@@ -448,6 +475,48 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, P):
     assert np.allclose(a["obj_logits"][0], top2.values[V:].numpy())
     top3 = torch.topk(logits3, 16, dim=-1)
     assert np.array_equal(a["obj_logits"][2], top3.values.numpy())
+    # rechazo: logsumexp de las VB primeras columnas de los procesados y el logit
+    # procesado de cada token emitido (NaN despues de lo emitido); el paso 3 no
+    # paso por el rechazo: fila en NaN
+    assert a["obj_lse"].dtype == np.float32 and a["obj_lse"].shape[1:] == (V,)
+    for fila_, filas, emit, ne in ((0, slice(V, 2 * V), emit_b, V),
+                                   (1, slice(0, V), emit_a, 3)):
+        x = proc2[filas, :VB].double()
+        assert np.allclose(a["obj_lse"][fila_], torch.logsumexp(x, -1).numpy(),
+                           rtol=0, atol=1e-4)
+        esperado = [float(x[j, emit[j]]) for j in range(ne)]
+        assert np.allclose(a["obj_emit"][fila_][:ne], esperado, rtol=0, atol=1e-6)
+        assert np.isnan(a["obj_emit"][fila_][ne:]).all()
+    assert not np.allclose(a["obj_lse"][1],
+                           torch.logsumexp(proc2[:V].double(), -1).numpy(),
+                           rtol=0, atol=1e-4)
+    assert np.isnan(a["obj_lse"][2]).all() and np.isnan(a["obj_emit"][2]).all()
+    # candidatos: log p procesada en cand (contra la referencia), salvo el paso 1 de
+    # B (ids del cache distintos de cand: NaN); q: logsumexp(draft_logits / temp)
+    assert a["obj_cand_lp"].shape[1:] == (P, 16) and a["obj_q_lse"].shape[1:] == (P,)
+    for fila_, filas, e, slot in ((0, slice(V, 2 * V), 2, 1), (1, slice(0, V), 0, 0)):
+        x = proc2[filas, :VB].double()
+        lse_ref = torch.logsumexp(x, -1)
+        for j in range(P):
+            ids = torch.from_numpy(p1["cand"][slot][j]).long()
+            ref = (x[j, ids] - lse_ref[j]).numpy()
+            if (e, j) == (2, 1):
+                assert np.isnan(a["obj_cand_lp"][fila_][j]).all()
+            else:
+                assert np.allclose(a["obj_cand_lp"][fila_][j], ref, rtol=0,
+                                   atol=1e-4), (fila_, j)
+            q_ref = torch.logsumexp(dl[e, j].double() / temp[e].double(), -1)
+            assert abs(float(a["obj_q_lse"][fila_][j]) - float(q_ref)) < 1e-4
+        assert a["obj_semilla"][fila_] == int(semillas[e])
+        assert a["obj_pos"][fila_].tolist() == list(range(3, 3 + V))
+    assert np.all(np.nan_to_num(a["obj_cand_lp"][:2], nan=-1.0) <= 1e-6)
+    assert v.estado()["cand_distintos"] == 1
+    assert np.isnan(a["obj_cand_lp"][2]).all() and a["obj_semilla"][2] == -1
+    # el revisor acepta las formas nuevas (opcionales)
+    import vivo_revisar_corrida as vr
+
+    monkeypatch.setattr(vr, "H", spec.hidden_size)
+    assert vr.leer_fragmento(pasos[0], P)[1] == []
     # nivel 2: paso 1 todas las filas (sin borradores: 3 + 3); paso 2 las que
     # quedaron (3 de A, V de B); paso 3 una de A
     fc_esperado = np.concatenate([p1["fc"], p2["fc"][0:3], p2["fc"][V:2 * V],
@@ -474,9 +543,65 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, P):
     assert np.dtype([tuple(x) if len(x) == 2 else (x[0], x[1], tuple(x[2]))
                      for x in ficha["meta"]]) == captura.meta(P)
     fila(f"vivo corrida ok  P={P}: 3 pasos unidos y releidos (h5, cand, unario, "
-         f"pares, punt, borr, pen_prompt, pen_cuenta, emit, obj), {10 + V} filas de "
+         f"pares, punt, borr, pen_prompt, pen_cuenta, emit, obj; del rechazo lse, "
+         f"logit emitido, log p en cand, lse de q, semilla y pos contra la "
+         f"referencia, 1 fila con cand distinto en NaN), {10 + V} filas de "
          f"fc, 2 cortados; meta {len(captura.meta(P))} campos; ficha releida con "
          f"posiciones {P}")
+
+
+def test_rechazo_recibe_los_logits_procesados(monkeypatch):
+    """El enganche de ``RejectionSampler._verify_in_chunks`` pasa a ``Vivo.rechazo``
+    el mismo tensor que recibe ``rejection_sample`` (el de ``apply_sampling_params``,
+    no los logits crudos) y los argumentos de ese tramo."""
+    from vllm.idiotsavant.vivo import control
+    from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rs
+
+    recibido, al_kernel = [], []
+
+    class _Rec:
+        def rechazo(self, *args):
+            recibido.append(args)
+
+    def _rejection_sample(target_logits, *a, **k):
+        al_kernel.append(target_logits)
+        return torch.tensor([[5, 6, -1]]), torch.tensor([2], dtype=torch.int32)
+
+    temp, seeds = torch.tensor([0.6, 0.7]), torch.tensor([3, 4])
+    sampler = types.SimpleNamespace(
+        apply_sampling_params=lambda logits, *a: logits * 2 + 1,
+        sampling_states=types.SimpleNamespace(
+            temperature=types.SimpleNamespace(gpu=temp),
+            seeds=types.SimpleNamespace(gpu=seeds)),
+        logprobs_mode="raw_logprobs", use_fp64_gumbel=False)
+    r = object.__new__(rs.RejectionSampler)
+    r.sampler, r.num_speculative_steps = sampler, 2
+    r.enable_adaptive_verification = r.use_block_verification = False
+    r.synthetic_conditional_rates = None
+    monkeypatch.setattr(rs, "rejection_sample", _rejection_sample)
+    monkeypatch.setattr(rs._vivo, "ACTIVO", True)
+    monkeypatch.setattr(control, "_vivo", _Rec())
+    logits = torch.randn(3, 12)
+    dl = torch.zeros(2, 2, 10)
+    ib = types.SimpleNamespace(
+        num_reqs=1, cu_num_logits_np=np.array([0, 3]),
+        cu_num_logits=torch.tensor([0, 3], dtype=torch.int32),
+        idx_mapping=torch.tensor([1], dtype=torch.int32),
+        idx_mapping_np=np.array([1], np.int32),
+        expanded_idx_mapping=torch.tensor([1, 1, 1], dtype=torch.int32),
+        expanded_local_pos=torch.tensor([0, 1, 2], dtype=torch.int32))
+    pos = torch.tensor([7, 8, 9])
+    r._verify_in_chunks(logits, ib, dl, torch.tensor([0, 5, 6]), pos, 1 << 20, -1)
+    assert len(recibido) == 1 and len(al_kernel) == 1
+    proc, smp, ns, cu, vocab, dl_, est, paso, pos_, t, s = recibido[0]
+    assert proc is al_kernel[0] and torch.equal(proc, logits * 2 + 1)
+    assert smp.tolist() == [[5, 6, -1]] and ns.tolist() == [2]
+    assert cu.tolist() == [0, 3] and vocab == 10 and dl_ is dl
+    assert est.tolist() == [1, 1, 1] and paso.tolist() == [0, 1, 2]
+    assert pos_.tolist() == [7, 8, 9] and t is temp and s is seeds
+    fila("vivo rechazo ok  el enganche recibe el tensor procesado que va al kernel "
+         "de rechazo (no los logits crudos), vocab recortado al de draft_logits, "
+         "pedido, paso, pos, temperatura y semillas del tramo")
 
 
 def test_fragmentos_cola_y_npy(tmp_path):
@@ -1746,8 +1871,10 @@ def test_vivo_engine_actuadores_con_servidor_falso(tmp_path, monkeypatch,
         assert any(f.startswith(nombre) and " ok " in f for f in p.filas), nombre
     assert s.ordenes[-1][0] == "neutro"
     fila(f"vivo actuadores ok  el modo corre en el host con un servidor falso "
-         f"({len(p.filas)} filas, {len(s.ordenes)} ordenes, termina en neutro); MAL "
-         "si el control cambia con tau; un pedido ajeno repite")
+         f"({len(p.filas)} filas, {len(s.ordenes)} ordenes, termina en neutro); "
+         + ("el caso con el control cambiado es detectado" if control_cambia
+            else "servidor bien, ninguna fila en falta")
+         + "; un pedido ajeno repite")
 
 
 # --- A2: rutas con dos rangos --------------------------------------------------------
