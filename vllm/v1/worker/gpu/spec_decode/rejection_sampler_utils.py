@@ -970,6 +970,8 @@ def rejection_sample(
     synthetic_conditional_rates: torch.Tensor | None = None,
     use_fp64: bool = False,
     use_block_verification: bool = False,
+    # [Q4 vivo] si es un dict, recibe los buffers intermedios (solo lectura)
+    vivo_buffers: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     assert draft_logits is None or (
@@ -1155,6 +1157,19 @@ def rejection_sample(
         USE_BLOCK_VERIFICATION=use_block_verification,
         num_warps=1,
     )
+    if vivo_buffers is not None:  # [Q4 vivo] lo que leyo _rejection_kernel
+        vivo_buffers.update(
+            target_local_max=target_local_max,
+            target_local_sumexp=target_local_sumexp,
+            draft_local_max=draft_local_max,
+            draft_local_sumexp=draft_local_sumexp,
+            cumulative_log_p=cumulative_log_p,
+            local_residual_mass=local_residual_mass,
+            vocab_num_blocks=vocab_num_blocks,
+            padded_vocab_num_blocks=padded_vocab_num_blocks,
+            has_draft_logits=has_draft_logits,
+            vocab_size=vocab_size,
+        )
 
     # Resample the rejected/bonus tokens.
     RESAMPLE_BLOCK_SIZE = 1024
