@@ -1,0 +1,308 @@
+"""Pedidos y lectura de /metrics para el engine de prueba del borrador vivo
+(biblioteca de ``vivo_engine.py``; no se corre sola).
+
+Los casos de ``CASOS`` van por ``/v1/chat/completions`` en stream, uno por vez, con el
+muestreo de opencode y la semilla que se pide (dos corridas con las mismas semillas
+mandan lo mismo):
+
+* ``chat``: pregunta corta, ``reasoning_effort`` low;
+* ``razonamiento``: problema con ``reasoning_effort`` high;
+* ``herramienta``: una herramienta ``obtener_clima`` que tiene que llamar;
+* ``codigo``: una funcion de Python, effort low;
+* ``prosa``: dos parrafos, perfil de prosa.
+
+Por pedido: tokens, tok/s de decode (del primer token al ultimo), tokens por paso y
+lo que sumo cada tramo (delta de ``/metrics`` alrededor del pedido: con un pedido por
+vez, todo lo que cambio es de ese pedido). ``MAL`` si la respuesta vino vacia;
+``razonamiento`` sin ``reasoning_content`` o sin tokens en el tramo ``pensamiento``;
+``herramienta`` sin ``tool_calls`` o sin tokens en el tramo ``herramienta``.
+
+``revisar_metricas``: las 19 familias ``vllm:q4_vivo_*`` de la seccion 3, ``info`` con
+commit y rama, y que la suma por tramo y grupo de ``aceptados``, ``propuestos``,
+``pasos`` y ``aceptados_pos`` coincida con ``vllm:spec_decode_num_accepted_tokens``,
+``..._num_draft_tokens``, ``..._num_drafts`` y ``..._num_accepted_tokens_per_pos``.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import time
+import urllib.request
+
+FAMILIAS = (
+    "info", "pasos", "propuestos", "aceptados", "aceptados_pos", "tokens",
+    "temperatura", "alfa", "ranura_activa", "ranura_version", "ordenes",
+    "captura_filas", "captura_bytes", "captura_descartes", "captura_cola",
+    "entrenador_perdida", "entrenador_pasos", "vigia_estado", "vigia_vueltas_atras",
+)
+PREFIJO = "vllm:q4_vivo_"
+TRAMOS = ("pensamiento", "respuesta", "herramienta")
+MOTIVOS = ("sin_verificacion", "cortado", "vencido", "cola", "disco", "anillo",
+           "error")
+
+AGENTE = {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "min_p": 0.06,
+          "presence_penalty": 1.5}
+PROSA = {"temperature": 0.35, "top_p": 0.95, "top_k": 20, "min_p": 0.08,
+         "presence_penalty": 1.5, "repetition_penalty": 1.05}
+HERRAMIENTA = {
+    "type": "function",
+    "function": {
+        "name": "obtener_clima",
+        "description": "Devuelve el clima actual de una ciudad.",
+        "parameters": {
+            "type": "object",
+            "properties": {"ciudad": {"type": "string"},
+                           "unidad": {"type": "string",
+                                      "enum": ["celsius", "fahrenheit"]}},
+            "required": ["ciudad"],
+        },
+    },
+}
+CASOS = {
+    "chat": ({"messages": [{"role": "user", "content":
+                            "What is the capital of Argentina? One sentence."}],
+              "reasoning_effort": "low", "max_tokens": 400}, AGENTE),
+    "razonamiento": ({"messages": [{"role": "user", "content":
+                                    "A train leaves at 9:40 and travels 210 km at "
+                                    "84 km/h, then waits 18 minutes and travels "
+                                    "95 km more at 76 km/h. At what time does it "
+                                    "arrive? Show the reasoning briefly."}],
+                      "reasoning_effort": "high", "max_tokens": 4000}, AGENTE),
+    "herramienta": ({"messages": [{"role": "user", "content":
+                                   "Use the tool: what's the weather in Rosario, "
+                                   "Argentina, in celsius?"}],
+                     "tools": [HERRAMIENTA], "tool_choice": "auto",
+                     "reasoning_effort": "low", "max_tokens": 1000}, AGENTE),
+    "codigo": ({"messages": [{"role": "user", "content":
+                              "Write a Python function that merges overlapping "
+                              "intervals given as a list of (start, end) tuples, "
+                              "with three unittest cases."}],
+                "reasoning_effort": "low", "max_tokens": 1500}, AGENTE),
+    "prosa": ({"messages": [{"role": "user", "content":
+                             "Write two paragraphs about why rivers meander."}],
+               "reasoning_effort": "low", "max_tokens": 900}, PROSA),
+}
+
+
+def leer_clave(ruta: pathlib.Path) -> str:
+    for linea in ruta.read_text().splitlines():
+        m = re.match(r"\s*VLLM_API_KEY=(.*)", linea)
+        if m and m.group(1).strip():
+            return m.group(1).strip().strip('"').strip("'")
+    raise SystemExit(f"{ruta}: no tiene VLLM_API_KEY")
+
+
+def metricas(url: str) -> dict[tuple[str, tuple], float]:
+    """{(muestra, etiquetas ordenadas): valor} de /metrics (parser de prometheus)."""
+    from prometheus_client.parser import text_string_to_metric_families
+
+    texto = urllib.request.urlopen(url + "/metrics", timeout=20).read().decode()
+    out = {}
+    for fam in text_string_to_metric_families(texto):
+        for s in fam.samples:
+            out[(s.name, tuple(sorted(s.labels.items())))] = s.value
+    return out
+
+
+def suma(m: dict, nombre: str, **filtro) -> float:
+    return sum(v for (n, et), v in m.items() if n == nombre
+               and all(dict(et).get(k) == w for k, w in filtro.items()))
+
+
+def delta(antes: dict, despues: dict, nombre: str, **filtro) -> float:
+    return suma(despues, nombre, **filtro) - suma(antes, nombre, **filtro)
+
+
+def pedir(url: str, clave: str, cuerpo: dict, tope: float) -> dict:
+    """Chat en stream: contenido, razonamiento, llamadas, tokens y tiempos."""
+    req = urllib.request.Request(
+        url + "/v1/chat/completions", data=json.dumps(cuerpo).encode(),
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {clave}"})
+    t0 = time.perf_counter()
+    primero = ultimo = None
+    texto, razon, llamadas, uso, fin = [], [], {}, None, None
+    with urllib.request.urlopen(req, timeout=tope) as r:
+        for crudo in r:
+            linea = crudo.decode().strip()
+            if not linea.startswith("data:") or linea == "data: [DONE]":
+                continue
+            d = json.loads(linea[5:])
+            if d.get("usage"):
+                uso = d["usage"]
+            for c in d.get("choices", []):
+                dd = c.get("delta", {})
+                hay = False
+                if dd.get("content"):
+                    texto.append(dd["content"])
+                    hay = True
+                rz = dd.get("reasoning_content") or dd.get("reasoning")
+                if rz:
+                    razon.append(rz)
+                    hay = True
+                for tc in dd.get("tool_calls") or []:
+                    x = llamadas.setdefault(tc.get("index", 0),
+                                            {"nombre": "", "args": ""})
+                    f = tc.get("function") or {}
+                    x["nombre"] += f.get("name") or ""
+                    x["args"] += f.get("arguments") or ""
+                    hay = True
+                if hay:
+                    ahora = time.perf_counter()
+                    primero = primero or ahora
+                    ultimo = ahora
+                fin = c.get("finish_reason") or fin
+    n = (uso or {}).get("completion_tokens", 0)
+    tg = ((n - 1) / (ultimo - primero)
+          if primero and ultimo and ultimo > primero and n > 1 else None)
+    return {"contenido": "".join(texto), "razonamiento": "".join(razon),
+            "llamadas": list(llamadas.values()), "tokens": n, "tg": tg,
+            "ttft": (primero - t0) if primero else None, "fin": fin,
+            "segundos": time.perf_counter() - t0}
+
+
+def un_pedido(url: str, clave: str, caso: str, semilla: int,
+              modelo: str = "q4", tope: float = 600) -> tuple[dict, list[str]]:
+    base, muestreo = CASOS[caso]
+    cuerpo = {**base, **muestreo, "model": modelo, "stream": True,
+              "stream_options": {"include_usage": True}, "seed": semilla}
+    antes = metricas(url)
+    try:
+        r = pedir(url, clave, cuerpo, tope)
+    except Exception as e:  # noqa: BLE001 - la fila lo dice
+        return ({"caso": caso, "mal": True, "error": f"{type(e).__name__}: {e}",
+                 "tokens": 0, "tg": None, "pasos": 0, "aceptados": 0,
+                 "tramos": {}}, ["error"])
+    time.sleep(0.5)  # las estadisticas del ultimo paso llegan a /metrics enseguida
+    despues = metricas(url)
+    tramos = {}
+    for t in TRAMOS:
+        tramos[t] = {
+            "tokens": delta(antes, despues, f"{PREFIJO}tokens_total", tramo=t),
+            "pasos": delta(antes, despues, f"{PREFIJO}pasos_total", tramo=t),
+            "aceptados": delta(antes, despues, f"{PREFIJO}aceptados_total",
+                               tramo=t),
+        }
+    pasos = sum(x["pasos"] for x in tramos.values())
+    acep = sum(x["aceptados"] for x in tramos.values())
+    r.update(caso=caso, semilla=semilla, pasos=pasos, aceptados=acep, tramos=tramos,
+             tpp=(1 + acep / pasos) if pasos else None,
+             base_pasos=delta(antes, despues, "vllm:spec_decode_num_drafts_total"),
+             base_acept=delta(antes, despues,
+                              "vllm:spec_decode_num_accepted_tokens_total"))
+    motivo = []
+    if not (r["contenido"] or r["llamadas"]):
+        motivo.append("sin respuesta")
+    if caso == "razonamiento" and not (r["razonamiento"]
+                                       and tramos["pensamiento"]["tokens"] > 0):
+        motivo.append("sin pensamiento")
+    if caso == "herramienta" and not (r["llamadas"]
+                                      and tramos["herramienta"]["tokens"] > 0):
+        motivo.append("sin llamada")
+    r["mal"] = bool(motivo)
+    return r, motivo
+
+
+def texto_pedido(r: dict, motivo: list[str], etiqueta: str) -> str:
+    if "error" in r:
+        return f"pedido       MAL {etiqueta} {r['caso']}: {r['error'][:200]}"
+    muestra = (r["contenido"] or json.dumps(r["llamadas"], ensure_ascii=False))
+    muestra = muestra.replace("\n", " ")[:100]
+    tr = r["tramos"]
+    return (f"pedido       {'MAL' if motivo else 'ok '} {etiqueta} {r['caso']}: "
+            f"{r['tokens']} tok, tg {r['tg'] or 0:.1f} tok/s, tpp {r['tpp'] or 0:.2f}"
+            f", tokens por tramo pens/resp/herr "
+            + "/".join(f"{tr[t]['tokens']:.0f}" for t in TRAMOS)
+            + f", razonamiento {len(r['razonamiento'])} car., fin {r['fin']}"
+            + (f" [{', '.join(motivo)}]" if motivo else "") + f" | {muestra}")
+
+
+def medias(rs: list[dict]) -> list[tuple[str, str]]:
+    out = []
+    for caso in dict.fromkeys(r["caso"] for r in rs):
+        xs = [r for r in rs if r["caso"] == caso and r.get("tg")]
+        if not xs:
+            continue
+        tg = sum(r["tg"] for r in xs) / len(xs)
+        pasos = sum(r["pasos"] for r in xs)
+        acep = sum(r["aceptados"] for r in xs)
+        out.append((caso, f"{caso} {len(xs)} pedidos, tg media {tg:.1f} tok/s, tpp "
+                    f"{(1 + acep / pasos) if pasos else 0:.3f} "
+                    f"({sum(r['tokens'] for r in xs)} tokens, {pasos:.0f} pasos)"))
+    return out
+
+
+def por_tramo(rs: list[dict]) -> list[tuple[str, str]]:
+    out = []
+    for t in TRAMOS:
+        pasos = sum(r["tramos"].get(t, {}).get("pasos", 0) for r in rs)
+        acep = sum(r["tramos"].get(t, {}).get("aceptados", 0) for r in rs)
+        tok = sum(r["tramos"].get(t, {}).get("tokens", 0) for r in rs)
+        out.append((t, f"{pasos:.0f} pasos, {acep:.0f} aceptados, "
+                    f"{(acep / pasos) if pasos else 0:.3f} aceptados por paso, "
+                    f"{tok:.0f} tokens"))
+    return out
+
+
+def texto_captura(antes: dict, despues: dict) -> str:
+    f = delta(antes, despues, f"{PREFIJO}captura_filas_total")
+    b = delta(antes, despues, f"{PREFIJO}captura_bytes_total")
+    p = delta(antes, despues, f"{PREFIJO}pasos_total")
+    d = {m: delta(antes, despues, f"{PREFIJO}captura_descartes_total", motivo=m)
+         for m in MOTIVOS}
+    cola = suma(despues, f"{PREFIJO}captura_cola")
+    desc = ", ".join(f"{m} {v:.0f}" for m, v in d.items() if v) or "ninguno"
+    return (f"filas {f:.0f} de {p:.0f} pasos, {b / 1e6:.1f} MB"
+            + (f" ({b / f:.0f} bytes por fila)" if f else "")
+            + f", cola {cola:.0f}, descartes {desc}")
+
+
+def revisar_metricas(m: dict) -> tuple[list[str], bool]:
+    filas, bien = [], True
+    faltan = [f for f in FAMILIAS
+              if not any(n.startswith(PREFIJO + f)
+                         and n.removeprefix(PREFIJO + f) in ("", "_total")
+                         for n, _ in m)]
+    ok = not faltan
+    bien &= ok
+    filas.append(f"familias {'ok ' if ok else 'MAL'} {len(FAMILIAS) - len(faltan)} "
+                 f"de {len(FAMILIAS)} vllm:q4_vivo_*"
+                 + (f"; faltan {faltan}" if faltan else ""))
+    info = [dict(et) for (n, et), v in m.items() if n == PREFIJO + "info" and v == 1]
+    ok = len(info) == 1 and info[0].get("codigo") not in (None, "", "desconocido")
+    bien &= ok
+    filas.append(f"info {'ok ' if ok else 'MAL'} {info}")
+    pares = (("aceptados", "vllm:spec_decode_num_accepted_tokens"),
+             ("propuestos", "vllm:spec_decode_num_draft_tokens"),
+             ("pasos", "vllm:spec_decode_num_drafts"))
+    for vivo, base in pares:
+        a = suma(m, f"{PREFIJO}{vivo}_total")
+        b = suma(m, f"{base}_total")
+        ok = a == b
+        bien &= ok
+        filas.append(f"suma {vivo} {'ok ' if ok else 'MAL'} vivo {a:.0f} (tramo x "
+                     f"grupo) contra {base} {b:.0f}")
+    for j in range(5):
+        a = suma(m, f"{PREFIJO}aceptados_pos_total", posicion=str(j))
+        b = suma(m, "vllm:spec_decode_num_accepted_tokens_per_pos_total",
+                 position=str(j))
+        ok = a == b
+        bien &= ok
+        filas.append(f"suma aceptados_pos {j} {'ok ' if ok else 'MAL'} vivo {a:.0f} "
+                     f"contra per_pos {b:.0f}")
+    reparto = {t: {g: suma(m, f"{PREFIJO}aceptados_total", tramo=t, grupo=g)
+                   for g in ("vivo", "control")} for t in TRAMOS}
+    tokens = {t: suma(m, f"{PREFIJO}tokens_total", tramo=t) for t in TRAMOS}
+    filas.append(f"reparto aceptados {json.dumps(reparto)} tokens "
+                 f"{json.dumps(tokens)}")
+    gen = suma(m, "vllm:generation_tokens_total")
+    filas.append(f"tokens emitidos vivo {sum(tokens.values()):.0f} contra "
+                 f"generation_tokens {gen:.0f}")
+    no_cero = sorted({n.removeprefix(PREFIJO).removesuffix("_total")
+                      for (n, _), v in m.items()
+                      if n.startswith(PREFIJO) and not n.endswith("_created") and v})
+    filas.append(f"familias con algun valor distinto de cero: {len(no_cero)} "
+                 f"{no_cero}")
+    return filas, bien

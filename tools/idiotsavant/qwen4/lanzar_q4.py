@@ -125,6 +125,9 @@ class Herramienta:
     placa: bool          # toma el candado de la GPU
     ayuda: str
     modelo: bool = False  # carga el modelo: un proceso grande ajeno la frena
+    # maneja el candado ella misma (vivo_engine: su guardia lo tiene mientras el
+    # engine de prueba esta arriba): ni se toma ni se espera aca
+    candado_propio: bool = False
 
 
 # Las herramientas largas sin --fondo propio. Las que ya lo tienen (pruebas_q4,
@@ -238,6 +241,13 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                               "healthy, chat con herramienta y tok/paso (probar)"),
     "fusionar_ajuste": Herramienta("modelo:rsi/ajuste/fusionar.py", False,
                                    "adaptador LoRA -> base bf16 fusionada"),
+    "vivo_engine": Herramienta("vivo_engine.py", False,
+                               "borrador vivo: engine de prueba subir, seguir, "
+                               "bajar, comprobar y carga (su panel y su candado)",
+                               candado_propio=True),
+    "vivo_revisar_corrida": Herramienta("vivo_revisar_corrida.py", False,
+                                        "borrador vivo: formas, union y coherencia "
+                                        "de una corrida capturada"),
 }
 
 
@@ -418,6 +428,10 @@ def correr_herramienta(a: argparse.Namespace) -> None:
                 llaves_q4.revisar_codigo(panel, a.exigir_limpio)
             candado_gpu.revisar_placas(panel, "no se corre", GRACIA_PLACAS)
             env = {}
+        elif h.candado_propio:
+            panel.anotar(f"candado      lo maneja {a.nombre} (candado ahora: "
+                         f"{candado_gpu.quien() or 'libre'})")
+            env = {"CUDA_VISIBLE_DEVICES": ""}
         else:
             esperar_candado(panel, a.espera)
             env = {"CUDA_VISIBLE_DEVICES": ""}
