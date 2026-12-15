@@ -264,6 +264,28 @@ def test_sesion(corrida, tmp_path):
         f"{gr['1']['nula']['dif']:+.4f}" for tn, gr in res["tabla"].items()))
 
 
+def test_filtros(corrida):
+    """Modo ``filtros``: la variante identica da 0 exacto en cada tramo y perfil;
+    un propuesto con p = 0 nunca se acepta y coincide con c = -inf del kernel; el
+    oraculo q = p en los 16 nunca queda debajo de lo registrado (por fila)."""
+    if leer.Corrida(corrida).posiciones != 7:
+        pytest.skip("una sola P alcanza para el recorrido del modo")
+    res = Fl.filtros(Fl.argumentos(["filtros", str(corrida), "--nombre", "filt"]))
+    ident = res["variantes"]["identica (control: 0 exacto)"]["grupos"]
+    assert ident and all(d["dif"] == 0.0 for d in ident.values() if d["n"]), ident
+    assert res["variantes"]["identica (control: 0 exacto)"]["corta_x"] == 0
+    for gn, d in res["posicion0"].items():
+        assert d["acepta_si_p_cero"] in (None, 0.0), (gn, d)
+        assert d["c0_menos_inf"] == d["n_p_cero"], (gn, d)
+        assert d["emitido_entre_los_16"] is not None, (gn, d)
+    for gn, d in res["cotas"].items():
+        assert d["ganancia_oraculo"] >= 0.0, (gn, d)
+    fila("vivo filtros P=7: identica 0 exacto en " + str(len(ident))
+         + " grupos; p = 0 nunca aceptado y = c -inf del kernel; " + "; ".join(
+             f"{gn} oraculo +{d['ganancia_oraculo']:.4f}"
+             for gn, d in res["cotas"].items()))
+
+
 def test_capa_referencia():
     """``cabeza.aplicar_capa`` contra la cuenta del servidor en torch: x =
     bf16(h A), d = bf16(x B) con productos en float32, h' = bf16(h + a d); con

@@ -1212,6 +1212,264 @@ def real(a) -> dict:
             "texto": texto_modo(a)}
 
 
+def _renorm(lq, keep):
+    """log q renormalizada sobre ``keep``; donde ``keep`` no quita nada de lo finito,
+    la misma ``lq`` (bit a bit)."""
+    fin = np.isfinite(lq)
+    keep = keep & fin
+    keep = np.where(keep.any(-1, keepdims=True), keep, fin)   # nunca vaciar
+    x = np.where(keep, lq, -np.inf)
+    mx = np.where(np.isfinite(x), x, -np.inf).max(-1, keepdims=True)
+    mx = np.where(np.isfinite(mx), mx, 0.0)
+    with np.errstate(divide="ignore"):
+        lse = mx + np.log(np.exp(x - mx).sum(-1, keepdims=True))
+    igual = (keep == fin).all(-1, keepdims=True)
+    return np.where(igual, lq, x - lse)
+
+
+def _rango(lq):
+    """[.., K] rango de cada candidato en q (0 = el maximo; empates por indice)."""
+    K = lq.shape[-1]
+    x = np.where(np.isfinite(lq), lq, -np.inf)
+    ind = np.arange(K)
+    mayor = (x[..., None, :] > x[..., :, None]) | (
+        (x[..., None, :] == x[..., :, None]) & (ind[None, :] < ind[:, None]))
+    return mayor.sum(-1)
+
+
+def _perfiles(m, sel, n=2) -> dict:
+    """Los ``n`` perfiles (temperatura, min_p) mas frecuentes en ``sel`` y "otro"."""
+    clave = np.round(m["temp"].astype(np.float64), 3) * 1000 + np.round(
+        m["min_p"].astype(np.float64), 3)
+    u, cnt = np.unique(clave[sel], return_counts=True)
+    out = {}
+    for k in u[np.argsort(-cnt)][:n]:
+        s = sel & (clave == k)
+        i = np.flatnonzero(s)[0]
+        out[f"T {float(m['temp'][i]):g} min_p {float(m['min_p'][i]):g}"] = s
+    resto = sel & ~np.logical_or.reduce(list(out.values())) if out else sel
+    if resto.any():
+        out["otro"] = resto
+    return out
+
+
+def filtros(a) -> dict:
+    """Filtros del borrador sobre la q de los 16 candidatos (conjunto fijo: solo
+    repesar), con el juez del texto apareado, por tramo y perfil de muestreo.
+
+    1. Posicion 0 con lo registrado: p(x) = 0 del token propuesto contra p(x) > 0
+       con q > p y con q <= p, la aceptacion de cada grupo, el rango y la q del
+       propuesto cuando p(x) = 0, y si el emitido x* estaba entre los 16 (rango y q).
+    2. Variantes (repesar la q final, ya penalizada, filtrada y con tau): controles
+       identica (0 exacto), los filtros del pedido otra vez (0 si la emulacion
+       coincide con el servidor) y al azar del mismo tamano que min_p x4; min_p mas
+       duro (contra el maximo de q), argmax, top_k menor, tau mas baja y
+       combinaciones. Cuenta cuantas veces la variante deja x* sin q (corta).
+    3. Cotas con los 16 fijos: argmax de q y el oraculo q = p restringida (acepta
+       mientras x* este entre los 16)."""
+    from vivo import borrador as B
+    from vivo import texto as T
+
+    c = _corrida(a)
+    P = c.posiciones
+    lote = c.lote(Rp.SIN_H5)
+    m = lote.meta
+    ctx = Rp.Contexto(lote, a.tau_orden)
+    t0 = time.time()
+    fuentes = _fila_fuentes(ctx, "filtros")
+    op = c.ficha.get("opciones", {})
+    _fila("filtros servidor: VLLM_Q4_BORRADOR_PENAL "
+          f"{op.get('VLLM_Q4_BORRADOR_PENAL', 'no')}, VLLM_Q4_BORRADOR_FILTROS "
+          f"{op.get('VLLM_Q4_BORRADOR_FILTROS', 'no')} (ficha); q = softmax(punt / T)"
+          " con punt ya penalizado, filtrado y con tau; la referencia en CPU "
+          "(borrador.recorrer) penaliza (penalizar), filtra (filtrar: min_p, top_k, "
+          "top_p sobre s / T) y divide por tau en ese orden")
+    xt = T.texto(ctx)
+    ped = m["pedido"].astype(np.int64)
+    sel = (ctx.valido & (m["pedido"] >= 0) & ~ctx.greedy & (m["n_prop"] >= 1)
+           & (m["grupo"] == 0))
+    grupos = {}
+    for t, tn in enumerate(TRAMOS):
+        st = sel & (m["tramo"] == t)
+        if st.any():
+            grupos[tn] = st
+            for pn, sp in _perfiles(m, st).items():
+                grupos[f"{tn} / {pn}"] = sp
+    res: dict = {"fuentes": fuentes, "filas": int(sel.sum())}
+
+    # 1. posicion 0 con lo registrado
+    cand0 = lote["cand"][:, 0].astype(np.int64)
+    lq0 = B.q_de_puntajes(lote["punt"][:, 0], m["temp"])
+    clp0 = (lote["obj_cand_lp"][:, 0].astype(np.float64)
+            if "obj_cand_lp" in lote.datos else None)
+    if clp0 is None:
+        raise SystemExit("filtros: hace falta obj_cand_lp (p en los candidatos)")
+    rg0 = _rango(lq0)
+    ib, hb = B._busca(cand0, lote["borr"][:, 0].astype(np.int64))
+    def tomar(v, i):
+        return np.take_along_axis(v, i[:, None], 1)[:, 0]
+
+    px, qx, rx = np.exp(tomar(clp0, ib)), np.exp(tomar(lq0, ib)), tomar(rg0, ib)
+    xs0 = xt[0][:, 0]
+    ie, he = B._busca(cand0, xs0)
+    qe, re_ = np.exp(tomar(lq0, ie)), tomar(rg0, ie)
+    acc0 = m["n_acept"] >= 1
+    p0 = hb & (px == 0)
+    qmas = hb & (px > 0) & (qx > px)
+    qmenos = hb & (px > 0) & (qx <= px)
+    masa0 = np.where(np.isfinite(lq0) & ~(clp0 > -np.inf), np.exp(lq0), 0.0).sum(1)
+    c0 = lote["rch_c"][:, 0] if "rch_c" in lote.datos else None
+    res["posicion0"] = {}
+
+    def frac(x, s):
+        return round(float(x[s].mean()), 4) if s.any() else None
+
+    def rangos(r, s):
+        if not s.any():
+            return {}
+        r = r[s]
+        return {"0": frac(r == 0, np.ones(len(r), bool)),
+                "1": frac(r == 1, np.ones(len(r), bool)),
+                "2-3": frac((r >= 2) & (r <= 3), np.ones(len(r), bool)),
+                "4+": frac(r >= 4, np.ones(len(r), bool))}
+
+    for gn, s in grupos.items():
+        n = int(s.sum())
+        d = {"n": n, "acepta_0": frac(acc0, s),
+             "p_cero": frac(p0, s), "acepta_si_p_cero": frac(acc0, s & p0),
+             "q_mayor_p": frac(qmas, s), "acepta_si_q_mayor_p": frac(acc0, s & qmas),
+             "q_menor_igual_p": frac(qmenos, s),
+             "acepta_si_q_menor_igual_p": frac(acc0, s & qmenos),
+             "rechazo_0_explicado_por_p_cero": (
+                 round(float((s & p0).sum() / max((s & ~acc0).sum(), 1)), 4)),
+             "masa_de_q_con_p_cero": round(float(masa0[s].mean()), 4),
+             "p_cero_rango_del_propuesto_en_q": rangos(rx, s & p0),
+             "p_cero_q_del_propuesto_media": frac(qx, s & p0),
+             "emitido_entre_los_16": frac(he, s),
+             "emitido_rango_en_q": rangos(re_, s & he),
+             "emitido_q_media": frac(qe, s & he),
+             "propuesto_fuera_de_cand": int((s & ~hb).sum()),
+             "n_p_cero": int((s & p0).sum())}
+        if c0 is not None:
+            d["c0_menos_inf"] = int((s & ~(c0 > -np.inf)).sum())
+        res["posicion0"][gn] = d
+        _fila(f"filtros posicion0 {gn}: {d}")
+
+    # 2. variantes con el juez
+    tau0, aparte = _tau_registrada(m, P)
+    tau_reg = m["tau"].astype(np.float64)
+    temp = m["temp"].astype(np.float64)
+    pa = B.Params.de(m)
+    rng = np.random.default_rng(a.semilla + 31)
+
+    def con_minp(f):
+        def aj(lq, filas):
+            mp = np.minimum(pa.min_p[filas].astype(np.float64) * f, 1.0)
+            with np.errstate(divide="ignore"):
+                corte = np.where(mp > 0, np.log(np.where(mp > 0, mp, 1.0)), -np.inf)
+            mx = np.where(np.isfinite(lq), lq, -np.inf).max(-1, keepdims=True)
+            return _renorm(lq, lq >= mx + corte[:, None, None])
+        return aj
+
+    def con_topk(k):
+        return lambda lq, filas: _renorm(lq, _rango(lq) < k)
+
+    def pedido(lq, filas):
+        # los filtros del pedido otra vez sobre s / T = lq * tau (invariante al
+        # corrimiento): la emulacion de ``filtrar`` contra lo que ya hizo el servidor
+        R, P_, K = lq.shape
+        x = (lq * tau_reg[filas][:, :, None] * np.where(temp[filas] != 0, temp[filas],
+                                                         1.0)[:, None, None])
+        x = np.where(np.isfinite(lq), x, -np.inf).astype(np.float32)
+        f = B.filtrar(x.reshape(R * P_, K), np.repeat(pa.temp[filas], P_),
+                      np.repeat(pa.top_k[filas], P_), np.repeat(pa.top_p[filas], P_),
+                      np.repeat(pa.min_p[filas], P_)).reshape(R, P_, K)
+        return _renorm(lq, np.isfinite(f))
+
+    def azar_como(f):
+        aj_f = con_minp(f)
+
+        def aj(lq, filas):
+            k = np.isfinite(aj_f(lq, filas)).sum(-1)          # cuantos deja
+            fin = np.isfinite(lq)
+            r = np.where(fin, rng.random(lq.shape), np.inf)
+            orden = np.argsort(np.argsort(r, -1), -1)
+            return _renorm(lq, orden < k[..., None])
+        return aj
+
+    def con_tau(f):
+        e = Estado(P)
+        e.tau_tramo = (tau0 * f).astype(np.float32)
+        return e
+
+    variantes = {"identica (control: 0 exacto)": (lambda lq, f: lq, None),
+                 "filtros del pedido otra vez (control: 0 si la emulacion coincide)":
+                     (pedido, None),
+                 "al azar del tamano de min_p x4 (control: no gana)":
+                     (azar_como(4.0), None)}
+    for f in (1.5, 2.0, 4.0, 8.0):
+        variantes[f"min_p x{f:g}"] = (con_minp(f), None)
+    variantes["argmax de q"] = (con_topk(1), None)
+    for k in (8, 4, 2):
+        variantes[f"top_k {k}"] = (con_topk(k), None)
+    for f in (0.8, 0.6):
+        variantes[f"tau x{f:g}"] = (None, con_tau(f))
+    for f, k in ((2.0, None), (4.0, None), (None, 4)):
+        aj = con_minp(f) if f else con_topk(k)
+        nom = f"min_p x{f:g}" if f else f"top_k {k}"
+        variantes[f"{nom} + tau x0.8"] = (aj, con_tau(0.8))
+    _fila(f"filtros variantes sobre {int(sel.sum())} filas con sorteo del grupo vivo"
+          f"; tau registrada por tramo {np.round(tau0, 3).tolist()} (filas con otra "
+          f"tau {aparte}: las de tau x f usan la del tramo)")
+    r0 = T.evaluar(ctx, None, sel, xt)
+    n = m["n_prop"].astype(np.int64)
+    dentro = np.arange(P)[None] < n[:, None]
+    S0 = np.where(dentro, r0["block"], 0.0).sum(1)
+    res["sin_cambios"] = {gn: Rp.dif_pareada(S0[s], m["n_acept"][s].astype(
+        np.float64), ped[s]) for gn, s in grupos.items()}
+    _fila("filtros sin cambios (juez) contra lo real: " + "; ".join(
+        f"{gn} {d['media_a']:.4f} contra {d['media_b']:.4f} dif {d['dif']:+.4f}"
+        for gn, d in res["sin_cambios"].items()))
+    res["variantes"] = {}
+    for nom, (aj, est) in variantes.items():
+        t1 = time.time()
+        r1 = T.evaluar(ctx, est, sel, xt, ajuste=aj)
+        S1 = np.where(dentro, r1["block"], 0.0).sum(1)
+        info = r1["info"]
+        out = {gn: Rp.dif_pareada(S1[s], S0[s], ped[s]) for gn, s in grupos.items()}
+        res["variantes"][nom] = {"grupos": out, "corta_x": info.get("corta_x"),
+                                 "corta_x0": info.get("corta_x0"),
+                                 "posiciones_x": info.get("posiciones_x")}
+        _fila(f"filtros {nom}: " + "; ".join(
+            f"{gn} {d['dif']:+.4f} [{d['ic95'][0]:+.4f}, {d['ic95'][1]:+.4f}]"
+            for gn, d in out.items() if d["n"])
+            + (f"; x* sin q (cadena cortada) {info.get('corta_x')} de "
+               f"{info.get('posiciones_x')} posiciones, {info.get('corta_x0')} en la 0"
+               if aj is not None else "") + f" ({time.time() - t1:.0f} s)")
+
+    # 3. cotas con los 16 fijos
+    x = xt[0]
+    cand = lote["cand"].astype(np.int64)
+    entre = (cand == x[..., None]).any(-1) & (x >= 0)
+    hay = (x >= 0) | ~dentro
+    completo = np.cumprod(hay, 1).astype(bool).all(1)
+    orac = np.where(dentro, np.cumprod(entre | ~dentro, 1), 0).sum(1).astype(float)
+    orac = np.where(completo, orac, np.nan)
+    res["cotas"] = {}
+    for gn, s in grupos.items():
+        d = Rp.dif_pareada(orac[s], S0[s], ped[s])
+        res["cotas"][gn] = {"registrada": round(d["media_b"], 4),
+                            "oraculo_q_igual_p_en_los_16": round(d["media_a"], 4),
+                            "ganancia_oraculo": round(d["dif"], 4),
+                            "argmax": res["variantes"]["argmax de q"]["grupos"][gn]}
+    _fila("filtros cotas con los 16 fijos (juez, aceptados por paso): " + "; ".join(
+        f"{gn} registrada {d['registrada']:.4f}, argmax de q "
+        f"{d['registrada'] + d['argmax']['dif']:.4f}, oraculo q = p en los 16 "
+        f"{d['oraculo_q_igual_p_en_los_16']:.4f}" for gn, d in res["cotas"].items()))
+    _fila(f"filtros {time.time() - t0:.0f} s")
+    return res
+
+
 def sesion(a) -> dict:
     """Todo lo de una corrida real en una pasada: ``adaptador`` con controles
     (entrena en el primer ``--entrenar`` de cada tramo; juzga en el resto nula, azar,
@@ -1253,7 +1511,8 @@ def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
                                      "posicion0", "rechazo", "aproximaciones",
-                                     "validar", "calibrar", "real", "sesion"))
+                                     "validar", "calibrar", "real", "sesion",
+                                     "filtros"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
@@ -1304,7 +1563,8 @@ def main(argv=None) -> None:
            "texto": texto_modo, "posicion0": posicion0,
            "rechazo": rechazo, "aproximaciones": aproximaciones,
            "validar": validar, "calibrar": calibrar,
-           "real": real, "sesion": sesion}[a.modo](a)
+           "real": real, "sesion": sesion,
+           "filtros": filtros}[a.modo](a)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)

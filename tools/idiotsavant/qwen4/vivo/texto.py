@@ -89,10 +89,15 @@ def texto(ctx: Rp.Contexto) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def evaluar(ctx: Rp.Contexto, estado, sel: np.ndarray,
-            xt: tuple | None = None, trozo: int = 4000) -> dict:
+            xt: tuple | None = None, trozo: int = 4000, ajuste=None) -> dict:
     """P(L >= i | x*) [N, P] con las reglas token a token y ``block`` para la
     variante ``estado`` (None = lo registrado) en las filas ``sel``; filas sin
-    texto completo (fin del pedido o filas que faltan) con nan desde ahi."""
+    texto completo (fin del pedido o filas que faltan) con nan desde ahi.
+
+    ``ajuste(lq, filas) -> lq'``: repesa la log q [R, P, K] de los 16 candidatos
+    (conjunto fijo) despues del recorrido, solo en filas con sorteo; ``info``
+    cuenta las posiciones donde x* tenia q > 0 y el ajuste la deja en 0
+    (``corta_x``, y en la posicion 0 ``corta_x0``): ahi la cadena se corta."""
     m = ctx.meta
     x, logp, fin = texto(ctx) if xt is None else xt
     N, P = x.shape
@@ -113,7 +118,19 @@ def evaluar(ctx: Rp.Contexto, estado, sel: np.ndarray,
                               cand_base=cb, pares_base=pb, sin_nuevos=ctx.sin_nuevos)
         lq, s = lq[0], s[0]
         i, hay = B._busca(cand, forz)
+        if ajuste is not None:
+            lq0 = lq
+            lq = np.where(ctx.greedy[filas][:, None, None], lq, ajuste(lq, filas))
+            x0 = np.where(hay, np.take_along_axis(lq0, i[..., None], -1)[..., 0],
+                          -np.inf)
         lqx = np.where(hay, np.take_along_axis(lq, i[..., None], -1)[..., 0], -np.inf)
+        if ajuste is not None:
+            n_ = m["n_prop"][filas].astype(np.int64)
+            den = (np.arange(P)[None] < n_[:, None]) & (xs >= 0)
+            corta = den & np.isfinite(x0) & ~np.isfinite(lqx)
+            info["corta_x"] = info.get("corta_x", 0) + int(corta.sum())
+            info["corta_x0"] = info.get("corta_x0", 0) + int(corta[:, 0].sum())
+            info["posiciones_x"] = info.get("posiciones_x", 0) + int(den.sum())
         greedy = ctx.greedy[filas]
         if greedy.any():
             am = np.take_along_axis(cand, np.argmax(np.where(np.isfinite(s), s,
