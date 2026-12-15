@@ -987,6 +987,11 @@ def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Pat
     ro = [x for x in (home / ".opencode", home / ".config/opencode") if x.exists()]
     out = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
            "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", str(home)]
+    # el DNS del sistema (/etc/resolv.conf apunta a /run/systemd/resolve): el
+    # engine se alcanza por su nombre publico
+    resolve = pathlib.Path("/run/systemd/resolve")
+    if resolve.is_dir():
+        out += ["--ro-bind", str(resolve), str(resolve)]
     for x in ro:
         out += ["--ro-bind", str(x), str(x)]
     out += ["--bind", str(raiz), str(raiz), "--remount-ro", str(home),

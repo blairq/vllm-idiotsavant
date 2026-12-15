@@ -2226,8 +2226,13 @@ def test_opencode_aislado():
         r = corre(f"curl -s -o /dev/null -w '%{{http_code}}' "
                   f"http://127.0.0.1:{srv.server_address[1]}/")
         assert r.returncode == 0 and r.stdout == "200", (r.stdout, r.stderr)
-        r = subprocess.run(ve.comando_aislado([str(ve.OPENCODE), "debug", "agents"],
-                                              raiz, d),
+        # el DNS del sistema se ve (el engine va por su nombre publico)
+        r = corre("cat /etc/resolv.conf")
+        assert r.returncode == 0 and "nameserver" in r.stdout, r.stderr
+        # servidor propio (--standalone, como opencode run): el servicio de fondo
+        # del usuario no se ve
+        r = subprocess.run(ve.comando_aislado([str(ve.OPENCODE), "debug", "agents",
+                                               "--standalone"], raiz, d),
                            capture_output=True, text=True, timeout=180)
         assert r.returncode == 0 and "build_high" in r.stdout, r.stderr[-2000:]
     finally:
