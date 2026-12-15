@@ -431,6 +431,26 @@ def anotar_medias(p: Panel, rs: list[dict], etiqueta: str) -> None:
         p.anotar(f"tramo {etiqueta}: {t} {fila_}")
 
 
+def anotar_cierre(p: Panel, k: str) -> bool:
+    """Cuentas de la captura desde el arranque (``/vivo/estado``, rango 0), con la
+    captura parada: propuestas copiadas = perdidas antes de la union + recibidas;
+    recibidas = unidas (filas al escritor) + descartes de la union + esperando."""
+    est = http("/vivo/estado", k)
+    c = est.get("cierre") or {}
+    ok = bool(c.get("cierra"))
+    p.anotar(
+        f"cierre       {'ok ' if ok else 'MAL'} propuestas copiadas "
+        f"{c.get('lanzadas')} = anillo {c.get('anillo')} + pedido ya terminado "
+        f"{c.get('cortado_antes')} + a la union {c.get('recibidas')}; a la union = "
+        f"unidas {c.get('unidas')} + sin_verificacion {c.get('sin_verificacion')} + "
+        f"cortado {c.get('cortado')} + vencido {c.get('vencido')} + esperando "
+        f"{c.get('esperando')}; verificaciones sin su propuesta "
+        f"{c.get('verif_sin_propuesta')}; pasos tirados (en vuelo al terminar) "
+        f"{est.get('pasos_tirados')}, sin tokens muestreados "
+        f"{est.get('pasos_sin_muestra')}")
+    return ok
+
+
 def revisar_corrida(p: Panel, carpeta: str) -> bool:
     p.etapa("revision de la corrida", 600)
     r = subprocess.run([sys.executable, str(AQUI / "vivo_revisar_corrida.py"),
@@ -473,6 +493,7 @@ def comprobar(a: argparse.Namespace, p: Panel) -> None:
         time.sleep(5)
         despues = vivo_carga.metricas(URL)
         p.anotar("captura      " + vivo_carga.texto_captura(antes, despues))
+        malos += not anotar_cierre(p, k)
         anotar_medias(p, rs, f"captura {nivel}")
         malos += not revisar_corrida(p, est["carpeta"])
     if malos:
@@ -600,6 +621,8 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     p.anotar("total        " + vivo_carga.texto_tramo(ini, fin, total))
     p.anotar("posiciones   " + vivo_carga.texto_posiciones(ini, fin))
     p.anotar("captura      " + vivo_carga.texto_captura(ini, fin))
+    if a.captura:
+        anotar_cierre(p, k)
     filas_m, _ = vivo_carga.revisar_metricas(fin)
     for x in filas_m:
         if x.startswith(("suma", "posiciones")):

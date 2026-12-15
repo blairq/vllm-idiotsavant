@@ -175,8 +175,17 @@ def un_pedido(url: str, clave: str, caso: str, semilla: int,
         return ({"caso": caso, "mal": True, "error": f"{type(e).__name__}: {e}",
                  "tokens": 0, "tg": None, "pasos": 0, "aceptados": 0,
                  "tramos": {}}, ["error"])
-    time.sleep(0.5)  # las estadisticas del ultimo paso llegan a /metrics enseguida
-    despues = metricas(url)
+    # Las estadisticas de los ultimos pasos llegan a /metrics un poco despues: se
+    # espera (hasta 5 s) a que los tokens de vivo alcancen a los generados, asi no
+    # se cuentan en el pedido siguiente.
+    limite = time.time() + 5
+    while True:
+        time.sleep(0.25)
+        despues = metricas(url)
+        gen = delta(antes, despues, "vllm:generation_tokens_total")
+        vivo = delta(antes, despues, f"{PREFIJO}tokens_total")
+        if (gen > 0 and vivo >= gen) or time.time() > limite:
+            break
     tramos = {}
     for t in TRAMOS:
         tramos[t] = {
@@ -259,9 +268,12 @@ def texto_tramo(antes: dict, despues: dict, segundos: float) -> str:
 
     tramos = ", ".join(f"{t} {app(tramo=t)}" for t in TRAMOS)
     grupos = ", ".join(f"{g} {app(grupo=g)}" for g in ("vivo", "control"))
+    # la comparacion que vale: vivo contra control dentro de cada tramo
+    cruce = "; ".join(f"{t} vivo {app(tramo=t, grupo='vivo')} control "
+                      f"{app(tramo=t, grupo='control')}" for t in TRAMOS)
     return (f"{ped:.0f} pedidos terminados, {gen:.0f} tokens, "
             f"{gen / segundos if segundos else 0:.1f} tok/s; aceptados por paso: "
-            f"{tramos}; {grupos}")
+            f"{tramos}; {grupos}; por tramo y grupo: {cruce}")
 
 
 def texto_posiciones(antes: dict, despues: dict) -> str:
