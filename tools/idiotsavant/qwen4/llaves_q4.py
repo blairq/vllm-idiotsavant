@@ -348,6 +348,29 @@ LLAVES = (
           "volcado_decode_q4.revisar", ("log", "panel"),
           entorno=(("VLLM_Q4_VOLCADO_DECODE", "{adjuntos}/{sello}_decode"),),
           modos=("base",)),
+    # Borrador vivo (docs/idiotsavant/qwen4/BORRADOR_VIVO.md, vllm/idiotsavant/vivo/):
+    # fuera de CANDIDATA; las corridas de prueba escriben en datos/t/borrador_vivo/.
+    Llave("--vivo", "VLLM_Q4_VIVO", "vivo",
+          "servir con VLLM_Q4_VIVO=1 (borrador vivo: tramo por pedido, grupo de "
+          "control, metricas vllm:q4_vivo_*, rutas /vivo/estado y /vivo/captura, "
+          "registro de la corrida; no cambia la salida)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), modos=("dflash",)),
+    Llave("--vivo-captura", "VLLM_Q4_VIVO_CAPTURA", "vivo_captura",
+          "servir con VLLM_Q4_VIVO_CAPTURA=1 (captura de pasos del borrador desde el "
+          "arranque, nivel 1; prende --vivo)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
+          modos=("dflash",)),
+    Llave("--vivo-sin-control", "VLLM_Q4_VIVO_CONTROL", "vivo_sin_control",
+          "servir con VLLM_Q4_VIVO_CONTROL=0 (sin grupo de control: todos los "
+          "pedidos en el grupo vivo; prende --vivo)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
+          entorno=(("VLLM_Q4_VIVO_CONTROL", "0"),), modos=("dflash",)),
+    Llave("--vivo-dir-prueba", "VLLM_Q4_VIVO_DIR", "vivo_dir_prueba",
+          "servir con VLLM_Q4_VIVO_DIR=datos/t/borrador_vivo/pruebas (las corridas de "
+          "una prueba aparte de las del engine; prende --vivo)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
+          entorno=(("VLLM_Q4_VIVO_DIR", "{datos}/t/borrador_vivo/pruebas"),),
+          modos=("dflash",)),
 )
 
 

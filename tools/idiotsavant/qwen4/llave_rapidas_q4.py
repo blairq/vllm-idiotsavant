@@ -71,6 +71,29 @@ def revisar_diag_espera_texto(texto: str) -> tuple[bool, str]:
                 f"VLLM_Q4_DIAG_ESPERA_CICLOS: {vistos or 'sin linea'}")
 
 
+_VIVO = re.compile(r"\[Q4 VIVO\] dispositivo \S+: instalado; rango (\d+), control "
+                   r"(\d+) %, captura nivel (\d+)")
+_VIVO_RUTAS = re.compile(r"\[Q4 VIVO\] rutas: (.*)")
+
+
+def revisar_vivo_texto(texto: str) -> tuple[bool, str]:
+    """Bien si los dos rangos instalaron el borrador vivo (mismo por ciento de
+    control) y el proceso de la API registro sus rutas."""
+    vistos = {int(r): (int(c), int(n)) for r, c, n in _VIVO.findall(texto)}
+    rutas = _VIVO_RUTAS.findall(texto)
+    controles = {c for c, _ in vistos.values()}
+    ok = sorted(vistos) == list(range(TP)) and len(controles) == 1 and bool(rutas)
+    partes = [f"r{r}: control {c} %, captura {n}"
+              for r, (c, n) in sorted(vistos.items())]
+    return ok, (f"llave vivo {'ok ' if ok else 'MAL'} VLLM_Q4_VIVO=1: "
+                + ("; ".join(partes) or "en ningun rango")
+                + f"; rutas {rutas[-1] if rutas else 'sin registrar'}")
+
+
+def revisar_vivo(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_vivo_texto, log, panel, "VLLM_Q4_VIVO")
+
+
 def _revisar(fn, log: pathlib.Path, panel, variable: str) -> None:
     ok, fila = fn(registro_servidor.leer(log))
     panel.anotar(fila)
