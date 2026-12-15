@@ -304,20 +304,41 @@ def archivos(nombres: list[str], tandas: list[str]) -> list[pathlib.Path]:
     return out
 
 
-def esperar_candado(panel: Panel, espera: float) -> None:
-    """``--cpu``: si el candado de la placa lo tiene otro, espera a que se suelte."""
-    t0, dueno = time.time(), candado_gpu.quien()
+def _cpu_puede(dueno: str | None) -> tuple[bool, str]:
+    """``--cpu`` arranca con la placa libre o con el engine de prueba del borrador
+    vivo en reposo (su guardia tiene el candado pero nadie le mide nada:
+    ``vivo_engine.MIDIENDO``). Con una medicion en curso o cualquier otro dueno
+    (modelo cargando, prueba de placa), espera."""
     if dueno is None:
-        panel.anotar("espera       ok  la placa esta libre: arranca ya")
+        return True, "la placa esta libre"
+    if dueno.startswith("vivo_engine guardia"):
+        import vivo_engine
+
+        m = vivo_engine.midiendo_ahora()
+        if m is None:
+            return True, (f"la placa la tiene {dueno}, en reposo (sin medicion en "
+                          "curso): la CPU no ensucia nada")
+        return False, (f"la placa la tiene {dueno} y esta midiendo "
+                       f"({m.get('modo')} desde {m.get('desde')}, pid {m.get('pid')})")
+    return False, f"la placa la tiene {dueno}"
+
+
+def esperar_candado(panel: Panel, espera: float) -> None:
+    """``--cpu``: espera mientras ``_cpu_puede`` diga que no."""
+    t0 = time.time()
+    puede, por_que = _cpu_puede(candado_gpu.quien())
+    if puede:
+        panel.anotar(f"espera       ok  {por_que}: arranca ya")
         return
-    panel.anotar(f"espera       ··· la placa la tiene {dueno}: se espera a que la "
-                 "suelte")
+    panel.anotar(f"espera       ··· {por_que}: se espera")
     panel.etapa("esperando la placa", espera)
-    while candado_gpu.quien() is not None:
+    while not puede:
         if time.time() - t0 > espera:
-            raise SystemExit(f"no se corre: la placa siguio tomada {mmss(espera)}")
+            raise SystemExit(f"no se corre: {por_que} ({mmss(espera)})")
         time.sleep(15)
-    panel.anotar(f"espera       ok  se solto despues de {mmss(time.time() - t0)}")
+        puede, por_que = _cpu_puede(candado_gpu.quien())
+    panel.anotar(f"espera       ok  {por_que}: arranca despues de "
+                 f"{mmss(time.time() - t0)}")
 
 
 def _guardia(a: argparse.Namespace) -> None:

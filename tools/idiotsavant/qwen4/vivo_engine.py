@@ -378,6 +378,44 @@ def bajar(a: argparse.Namespace, p: Panel) -> None:
 # --- contra el engine arriba ----------------------------------------------------------
 
 
+MIDIENDO = SALIDA / "midiendo.json"
+
+
+def midiendo_ahora() -> dict | None:
+    """La medicion contra el engine en curso (``MIDIENDO`` con un pid vivo) o None.
+    Lo lee ``lanzar_q4.py --cpu``: con la guardia en reposo no espera la placa; con
+    una medicion en curso, si (para no ensuciar los tok/s)."""
+    try:
+        m = json.loads(MIDIENDO.read_text())
+        os.kill(int(m["pid"]), 0)
+        return m
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+class Midiendo:
+    """Marca ``MIDIENDO`` mientras dura una medicion (``comprobar``, ``carga``,
+    ``opencode`` y los modos que la usen) y lo borra al salir."""
+
+    def __init__(self, modo: str, p: Panel) -> None:
+        self.modo, self.p = modo, p
+
+    def __enter__(self) -> None:
+        SALIDA.mkdir(parents=True, exist_ok=True)
+        MIDIENDO.write_text(json.dumps({"modo": self.modo, "pid": os.getpid(),
+                                        "desde": time.strftime("%H:%M:%S")}))
+        self.p.anotar(f"midiendo     {self.modo}: las pruebas --cpu del panel esperan "
+                      "hasta que termine")
+
+    def __exit__(self, *_) -> None:
+        try:
+            m = json.loads(MIDIENDO.read_text())
+            if m.get("pid") == os.getpid():
+                MIDIENDO.unlink()
+        except (OSError, ValueError):
+            pass
+
+
 def exigir_arriba(p: Panel) -> str:
     e = estado()
     dueno = candado_gpu.quien()
@@ -678,8 +716,14 @@ def main() -> None:
         return
     p = Panel(f"vivo_engine {a.modo}", SALIDA / f"avance_{a.modo}.log")
     try:
-        {"subir": subir, "seguir": seguir, "bajar": bajar, "comprobar": comprobar,
-         "carga": carga, "opencode": opencode}[a.modo](a, p)
+        fn = {"subir": subir, "seguir": seguir, "bajar": bajar, "comprobar": comprobar,
+              "carga": carga, "opencode": opencode}[a.modo]
+        # todo modo que manda pedidos al engine mide: marca MIDIENDO mientras dura
+        if a.modo in ("subir", "seguir", "bajar"):
+            fn(a, p)
+        else:
+            with Midiendo(a.modo, p):
+                fn(a, p)
     finally:
         p.cerrar()
 

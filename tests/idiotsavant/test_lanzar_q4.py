@@ -120,3 +120,30 @@ def test_el_tope_va_en_el_hijo_no_en_el_que_espera(monkeypatch):
     lz._desprender(argparse.Namespace(fondo=True, memoria="12G"),
                    pathlib.Path("x.log"), placa=False)
     assert "Q4_MEMORIA" not in lz.os.environ        # el que espera, sin tope
+
+
+def test_cpu_con_el_engine_de_prueba_en_reposo_no_espera(tmp_path, monkeypatch):
+    """``--cpu`` no espera a la guardia del engine de prueba en reposo; si espera
+    mientras un modo de ``vivo_engine`` mide, y siempre a cualquier otro dueno."""
+    import os
+
+    import vivo_engine
+
+    monkeypatch.setattr(vivo_engine, "MIDIENDO", tmp_path / "midiendo.json")
+    guardia = "vivo_engine guardia qwen4-35b-borradorvivo (engine de prueba arriba)"
+    assert lz._cpu_puede(None)[0]
+    puede, por_que = lz._cpu_puede(guardia)
+    assert puede and "en reposo" in por_que
+    vivo_engine.MIDIENDO.write_text(f'{{"modo": "carga", "pid": {os.getpid()}, '
+                                    '"desde": "13:00:00"}')
+    puede, por_que = lz._cpu_puede(guardia)
+    assert not puede and "midiendo (carga" in por_que
+    # una marca de un proceso que ya no existe no frena nada
+    vivo_engine.MIDIENDO.write_text('{"modo": "carga", "pid": 999999999}')
+    assert lz._cpu_puede(guardia)[0]
+    assert not lz._cpu_puede("pruebas_q4 dflash+... pid 1")[0]
+    # la marca se pone y se saca alrededor de la medicion
+    p = type("P", (), {"anotar": lambda self, x: None})()
+    with vivo_engine.Midiendo("carga", p):
+        assert vivo_engine.midiendo_ahora()["modo"] == "carga"
+    assert vivo_engine.midiendo_ahora() is None
