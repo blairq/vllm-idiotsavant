@@ -26,6 +26,7 @@ decae = 0.8            # peso de la posicion j: decae^j
 peso_acierta = 0.5
 peso_erra = 1.0
 ce_erra = 0.1
+objetivo = "tv"        # "tv" o "juez" (E[L] del juez del texto, gradiente exacto en log q'(x*))
 peso_rechazo = 1.5
 l2 = 0.0001
 apartado_pct = 10.0    # pedidos apartados por hash: nunca se entrena con ellos

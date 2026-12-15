@@ -238,12 +238,15 @@ def _entrenar(a, v_ent, cab, salida, rango, P, nombre):
     cfg.update({"publicar_s": 1e18, "historia_s": 1e18, "rango": rango,
                 "pasos_por_tanda": max(1, a.pasos // a.tandas),
                 "max_filas": len(v_ent.lote) + 1,
-                **({"paciencia": a.paciencia} if a.paciencia is not None else {})})
+                **({"paciencia": a.paciencia} if a.paciencia is not None else {}),
+                **({"objetivo": a.objetivo} if getattr(a, "objetivo", None) else {})})
     ent = Entorno(salida / nombre, lambda: cab, semilla=a.semilla, cota="texto")
     alg = crear("adaptador_rapido", {"adaptador_rapido": cfg}, ent)
     for t in range(NT):
         alg._tramo(t).ultimo_publicado = np.inf
     estado = Estado(P)
+    if getattr(a, "tau_base", None) is not None:
+        estado.tau_tramo = np.asarray(a.tau_base, np.float32).copy()
     t0 = time.time()
     for i in range(a.tandas):
         if i == a.tandas - 1:
@@ -266,6 +269,8 @@ def _juzgar(alg, t, ctx, v_pru, A, B_, gradas, descomponer: bool) -> dict:
     ped = mp["pedido"].astype(np.int64)
     base = Rp.evaluar_real(ctx)
     e0 = Estado(len(mp["tau"][0]))
+    if getattr(ctx, "tau_base", None) is not None:
+        e0.tau_tramo = np.asarray(ctx.tau_base, np.float32).copy()
     r0, _ = Rp.evaluar(ctx, e0, alg.mc, alg.semilla, sel=sel, base=base)
 
     def con(alfa):
@@ -285,6 +290,8 @@ def _juzgar(alg, t, ctx, v_pru, A, B_, gradas, descomponer: bool) -> dict:
                       ["dif"] for k in Rp.COTAS}
         d["posiciones"] = i1.get("delta_camino")
         out["gradas"][f"{al:g}"] = d
+        out.setdefault("_filas", {})[f"{al:g}"] = r1.cota("texto")[sel]
+    out["_ped"] = ped[sel]
     if not descomponer:
         return out
     r1, i1 = Rp.evaluar(ctx, con(1.0), alg.mc, alg.semilla, sel=sel, base=base)
@@ -389,6 +396,7 @@ def adaptador(a) -> dict:
                       for t, tn in enumerate(TRAMOS)))
     salida = c.ruta / "reproducciones" / a.nombre
     ctx = Rp.Contexto(v_pru.lote, a.tau_orden, cab, "reducido", anclas_=v_pru.anclas)
+    ctx.tau_base = getattr(a, "tau_base", None)
     res: dict = {"entrena": int(len(v_ent.lote)), "juzga": int(len(pru_i)),
                  "configuraciones": {}}
     mejor = {}
@@ -1228,6 +1236,45 @@ def _renorm(lq, keep):
     return np.where(igual, lq, x - lse)
 
 
+def _aj_minp(pa, f: float):
+    """Ajuste de la q final: min_p del pedido por ``f`` contra el maximo de q."""
+    def aj(lq, filas):
+        mp = np.minimum(pa.min_p[filas].astype(np.float64) * f, 1.0)
+        with np.errstate(divide="ignore"):
+            corte = np.where(mp > 0, np.log(np.where(mp > 0, mp, 1.0)), -np.inf)
+        mx = np.where(np.isfinite(lq), lq, -np.inf).max(-1, keepdims=True)
+        return _renorm(lq, lq >= mx + corte[:, None, None])
+    return aj
+
+
+def _cotas(lote, xt, blk0, dentro, grupos, etiqueta: str) -> dict:
+    """Por grupo y posicion: lo registrado (juez, P(L > j)) y el oraculo q = p en los
+    16 fijos (acepta mientras x* este entre los candidatos); una fila por grupo."""
+    x = xt[0]
+    cand = lote["cand"].astype(np.int64)
+    entre = (cand == x[..., None]).any(-1) & (x >= 0)
+    completo = np.cumprod((x >= 0) | ~dentro, 1).astype(bool).all(1)
+    orac = np.where(dentro, np.cumprod(entre | ~dentro, 1), 0).astype(float)
+    reg = np.where(dentro, blk0, 0.0)
+    ok = completo & ~np.isnan(reg).any(1)
+    out = {}
+    for gn, s in grupos.items():
+        s = s & ok
+        if not s.any():
+            continue
+        d = {"filas": int(s.sum()),
+             "registrada": round(float(reg[s].sum(1).mean()), 4),
+             "oraculo": round(float(orac[s].sum(1).mean()), 4),
+             "registrada_por_posicion": np.round(reg[s].mean(0), 4).tolist(),
+             "oraculo_por_posicion": np.round(orac[s].mean(0), 4).tolist()}
+        out[gn] = d
+        _fila(f"{etiqueta} techo {gn}: {d['filas']} filas; registrada "
+              f"{d['registrada']:.4f}, oraculo q = p en los 16 {d['oraculo']:.4f}; por "
+              f"posicion registrada {d['registrada_por_posicion']} oraculo "
+              f"{d['oraculo_por_posicion']}")
+    return out
+
+
 def _rango(lq):
     """[.., K] rango de cada candidato en q (0 = el maximo; empates por indice)."""
     K = lq.shape[-1]
@@ -1364,13 +1411,7 @@ def filtros(a) -> dict:
     rng = np.random.default_rng(a.semilla + 31)
 
     def con_minp(f):
-        def aj(lq, filas):
-            mp = np.minimum(pa.min_p[filas].astype(np.float64) * f, 1.0)
-            with np.errstate(divide="ignore"):
-                corte = np.where(mp > 0, np.log(np.where(mp > 0, mp, 1.0)), -np.inf)
-            mx = np.where(np.isfinite(lq), lq, -np.inf).max(-1, keepdims=True)
-            return _renorm(lq, lq >= mx + corte[:, None, None])
-        return aj
+        return _aj_minp(pa, f)
 
     def con_topk(k):
         return lambda lq, filas: _renorm(lq, _rango(lq) < k)
@@ -1467,6 +1508,7 @@ def filtros(a) -> dict:
         f"{gn} registrada {d['registrada']:.4f}, argmax de q "
         f"{d['registrada'] + d['argmax']['dif']:.4f}, oraculo q = p en los 16 "
         f"{d['oraculo_q_igual_p_en_los_16']:.4f}" for gn, d in res["cotas"].items()))
+    res["techo"] = _cotas(lote, xt, r0["block"], dentro, grupos, "filtros")
     _fila(f"filtros {time.time() - t0:.0f} s")
     return res
 
@@ -1477,14 +1519,97 @@ def sesion(a) -> dict:
     etiquetas barajadas y la entrenada, por grada, con el juez del texto apareado) y
     la ``rejilla`` de tau con el mismo juez y el mismo corte. Al final, una fila por
     tramo y grada con las cuatro."""
+    from vivo import borrador as B
+    from vivo import texto as T
+
     a.controles = True
     c = _corrida(a)
+    P = c.posiciones
     lote = c.lote(Rp.SIN_H5)
-    fuentes_sesion = _fila_fuentes(Rp.Contexto(lote, a.tau_orden), "sesion")
-    del lote
+    m = lote.meta
+    ctx = Rp.Contexto(lote, a.tau_orden)
+    fuentes_sesion = _fila_fuentes(ctx, "sesion")
+    xt = T.texto(ctx)
+    ped = m["pedido"].astype(np.int64)
+    elegir = _primero(m, a.entrenar)
+    sel = ctx.valido & (m["pedido"] >= 0) & (m["grupo"] == 0) & (m["n_prop"] >= 1)
+    dentro = np.arange(P)[None] < m["n_prop"].astype(np.int64)[:, None]
+    tau_min = float(_config(a)["tau_rejilla"].get("tau_min", 0.5))
+    # 1. afilado: tau uniforme (absoluta, todas las posiciones) x min_p del borrador
+    # mas duro sobre q; se elige por tramo en el primer ``entrenar`` y se mide en el
+    # resto. tau 1 uniforme es la variante inversa de una captura con tau < 1.
+    r0 = T.evaluar(ctx, None, sel, xt)
+    S0 = np.where(dentro, r0["block"], 0.0).sum(1)
+    pa = B.Params.de(m)
+    taus = [float(x) for x in a.taus_uniformes.split(",")]
+    fms = [float(x) for x in a.minp_factores.split(",")]
+    S = {}
+    t0 = time.time()
+    for v in taus:
+        e = Estado(P)
+        e.tau_tramo[:] = v
+        for f in fms:
+            r = T.evaluar(ctx, e, sel, xt, ajuste=None if f == 1 else _aj_minp(pa, f))
+            S[(v, f)] = np.where(dentro, r["block"], 0.0).sum(1)
+    afilado: dict = {}
+    tau_base = np.ones((NT, P), np.float32)
+    for t, tn in enumerate(TRAMOS):
+        st = sel & (m["tramo"] == t)
+        if not st.any():
+            continue
+        ce, cm = st & elegir, st & ~elegir
+        dif = {k: Rp.dif_pareada(s_[ce], S0[ce], ped[ce])["dif"] for k, s_ in S.items()}
+        mejor = max(dif, key=lambda k: dif[k] if dif[k] is not None else -np.inf)
+        en_rango = [k for k in dif if k[0] >= tau_min and k[1] == 1
+                    and dif[k] is not None]
+        mejor_srv = max(en_rango, key=lambda k: dif[k]) if en_rango else (1.0, 1.0)
+        tau_base[t] = mejor_srv[0]
+
+        def medir(k, cm=cm):
+            return Rp.dif_pareada(S[k][cm], S0[cm], ped[cm])
+
+        afilado[tn] = {
+            "eleccion": {f"tau {k[0]:g} min_p x{k[1]:g}": d for k, d in dif.items()},
+            "mejor": {"tau": mejor[0], "min_p_x": mejor[1], "medicion": medir(mejor)},
+            "mejor_tau_del_servidor": {"tau": mejor_srv[0],
+                                       "medicion": medir(mejor_srv)}}
+        for v in (0.5, 1.0):
+            if (v, 1.0) in S:
+                afilado[tn][f"tau {v:g} uniforme"] = medir((v, 1.0))
+        _fila(f"sesion afilado {tn}: elegido en el {a.entrenar:.0%} tau {mejor[0]:g} "
+              f"min_p x{mejor[1]:g} -> en el resto {_fmt_d(medir(mejor))}; solo tau "
+              f">= {tau_min:g} (lo que acepta el servidor) tau {mejor_srv[0]:g} -> "
+              f"{_fmt_d(medir(mejor_srv))}" + "".join(
+                  f"; tau {v:g} uniforme {_fmt_d(afilado[tn][f'tau {v:g} uniforme'])}"
+                  for v in (0.5, 1.0) if f"tau {v:g} uniforme" in afilado[tn])
+              + "; eleccion (dif en el " + f"{a.entrenar:.0%}): " + ", ".join(
+                  f"{k[0]:g}/x{k[1]:g} {d:+.4f}" for k, d in dif.items()
+                  if d is not None))
+    _fila(f"sesion afilado: {len(S)} combinaciones en {time.time() - t0:.0f} s; "
+          f"tau base de la capa (la mejor del servidor por tramo) "
+          f"{tau_base[:, 0].tolist()}")
+    grupos = {tn: sel & ~elegir & (m["tramo"] == t) for t, tn in enumerate(TRAMOS)}
+    techo = _cotas(lote, xt, r0["block"], dentro, grupos, "sesion")
+    del lote, ctx
+    # 2. la capa encima de esa tau (entrenada con ella puesta) contra la tau sola
+    a.tau_base = tau_base
     ad = adaptador(a)
     rj = rejilla(a)
     cf = ad["configuraciones"]
+    for tn in list(ad["mejor_por_validacion"]):
+        ent = cf.get(f"rango{ad['mejor_por_validacion'][tn]['rango']}/{tn}", {})
+        jb = cf.get(f"barajada/{tn}", {}).get("juicio")
+        je = ent.get("juicio")
+        if not (je and jb):
+            continue
+        cf[f"entrenada_menos_barajada/{tn}"] = d_eb = {}
+        for g in je["_filas"]:
+            if g in jb["_filas"]:
+                d_eb[g] = Rp.dif_pareada(je["_filas"][g], jb["_filas"][g], je["_ped"])
+        _fila(f"sesion {tn} entrenada - barajada (lo que la capa aprende fila a "
+              "fila, mas alla del afilado): " + "; ".join(
+                  f"alfa {g} {_fmt_d(d)}" for g, d in d_eb.items()))
+    _sin_privados(ad)
     tabla: dict = {}
     for tn, mj in ad["mejor_por_validacion"].items():
         ent = cf.get(f"rango{mj['rango']}/{tn}", {})
@@ -1504,8 +1629,34 @@ def sesion(a) -> dict:
     for tn in TRAMOS:
         if tn not in tabla:
             _fila(f"sesion {tn}: sin capa entrenada (ver la fila del adaptador)")
-    return {"fuentes": fuentes_sesion, "adaptador": ad, "rejilla": rj,
+    return {"fuentes": fuentes_sesion, "afilado": afilado, "techo": techo,
+            "tau_base": tau_base.tolist(), "adaptador": ad, "rejilla": rj,
             "tabla": tabla}
+
+
+def _fmt_d(d) -> str:
+    if not d or not d.get("n"):
+        return "sin filas"
+    return (f"{d['dif']:+.4f} [{d['ic95'][0]:+.4f}, {d['ic95'][1]:+.4f}] "
+            f"({d['n']} filas, {d.get('grupos')} pedidos)")
+
+
+def _sin_privados(x):
+    """Quita las claves ``_...`` (arreglos por fila) antes de escribir el JSON."""
+    if isinstance(x, dict):
+        for k in [k for k in x if isinstance(k, str) and k.startswith("_")]:
+            del x[k]
+        for v in x.values():
+            _sin_privados(v)
+    elif isinstance(x, list):
+        for v in x:
+            _sin_privados(v)
+
+
+def _config(a) -> dict:
+    from vivo.algoritmos import leer_config
+
+    return leer_config(getattr(a, "config", None))
 
 
 def argumentos(argv=None):
@@ -1516,7 +1667,14 @@ def argumentos(argv=None):
                                      "filtros"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
-    ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
+    ap.add_argument("--taus", default="0.01,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,"
+                    "1.1,1.25,1.5", help="rejilla por posicion (0.01 ~ argmax)")
+    ap.add_argument("--taus-uniformes", default="1,0.8,0.6,0.5,0.4,0.3,0.2",
+                    help="sesion: tau uniforme por tramo (absoluta)")
+    ap.add_argument("--minp-factores", default="1,2,4,8",
+                    help="sesion: min_p del borrador sobre q por este factor")
+    ap.add_argument("--objetivo", choices=("tv", "juez"), default=None,
+                    help="adaptador: objetivo de entrenamiento (TOML: tv)")
     ap.add_argument("--entrenar", type=float, default=0.7,
                     help="fraccion inicial del tiempo para entrenar (adaptador) o "
                     "elegir tau (rejilla); se mide en el resto")
@@ -1566,6 +1724,7 @@ def main(argv=None) -> None:
            "validar": validar, "calibrar": calibrar,
            "real": real, "sesion": sesion,
            "filtros": filtros}[a.modo](a)
+    _sin_privados(res)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)

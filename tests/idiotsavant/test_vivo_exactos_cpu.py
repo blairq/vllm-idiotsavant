@@ -250,7 +250,13 @@ def test_sesion(corrida, tmp_path):
                    "min_sombra = 10\nvalidacion_pct = 50.0\n")
     res = Fl.sesion(Fl.argumentos(["sesion", str(corrida), "--nombre", "ses",
                                    "--pasos", "20", "--tandas", "2", "--taus",
-                                   "0.8,1.2", "--config", str(cfg)]))
+                                   "0.8,1.2", "--taus-uniformes", "1,0.8",
+                                   "--minp-factores", "1,2", "--config", str(cfg)]))
+    # la tau registrada de la sintetica es 1: tau 1 uniforme = sin cambios exacto
+    for tn, af in res["afilado"].items():
+        assert af["tau 1 uniforme"]["dif"] == 0.0, (tn, af["tau 1 uniforme"])
+    assert res["techo"] and all(d["oraculo"] >= d["registrada"]
+                                for d in res["techo"].values()), res["techo"]
     assert "pensamiento" in res["tabla"], res["adaptador"]["configuraciones"]
     for tn, gr in res["tabla"].items():
         assert set(gr) == {"0.1", "0.25", "0.5", "1"}, gr
@@ -262,6 +268,52 @@ def test_sesion(corrida, tmp_path):
     fila("vivo sesion P=7: " + "; ".join(
         f"{tn} alfa 1 entrenada {gr['1']['entrenada']['dif']:+.4f}, nula "
         f"{gr['1']['nula']['dif']:+.4f}" for tn, gr in res["tabla"].items()))
+
+
+def test_perdida_juez_gradiente():
+    """Objetivo ``juez`` del adaptador: el valor es -E[L] (token a token) por fila y
+    el gradiente en log q'(x*) es el de E[L] (diferencias finitas en float64)."""
+    from types import SimpleNamespace
+
+    from vivo.algoritmos.adaptador_rapido import AdaptadorRapido
+
+    rng = np.random.default_rng(3)
+    R, P, K = 4, 5, 6
+    cand = torch.from_numpy(rng.permutation(np.arange(500))[:R * P * K]
+                            .reshape(R, P, K).astype(np.int64))
+    xs = cand[:, :, 2].numpy().copy()
+    xs[1, 3] = 999                                   # fuera de los candidatos
+    lpx = rng.uniform(-2.0, -0.05, (R, P))
+    valida = np.ones((R, P), bool)
+    valida[2, 4] = False
+    base = torch.from_numpy(rng.normal(0, 1, (R, P, K)))
+    lq0 = torch.log_softmax(base, -1)
+    yo = SimpleNamespace(l2=0.0)
+    z = torch.zeros(1, 1, dtype=torch.float64)
+
+    def valor(lq):
+        lqx = lq[..., 2].numpy()
+        hay = (xs == cand[:, :, 2].numpy()) & valida
+        a = np.where(hay, np.exp(np.minimum(lqx - lpx, 0.0)), 0.0)
+        return -np.cumprod(a, 1).sum() / R
+
+    lq = lq0.clone().requires_grad_(True)
+    perd = AdaptadorRapido._perdida_juez(yo, lq, cand, xs, lpx, valida, z, z, z)
+    assert abs(float(perd) - valor(lq0)) < 1e-6, (float(perd), valor(lq0))
+    perd.backward()
+    g = lq.grad[..., 2].numpy()
+    eps = 1e-6
+    num = np.zeros((R, P))
+    for r in range(R):
+        for j in range(P):
+            d = torch.zeros_like(lq0)
+            d[r, j, 2] = eps
+            num[r, j] = (valor(lq0 + d) - valor(lq0 - d)) / (2 * eps)
+    # en rho = 1 la derivada salta; con estos numeros ninguna cae ahi
+    assert np.allclose(g, num, atol=1e-5), (g, num)
+    assert (lq.grad[..., [0, 1, 3, 4, 5]] == 0).all()
+    fila(f"vivo perdida juez: valor -E[L] {float(perd):.4f} y gradiente = "
+         f"diferencias finitas (max dif {np.abs(g - num).max():.1e})")
 
 
 def test_filtros(corrida):

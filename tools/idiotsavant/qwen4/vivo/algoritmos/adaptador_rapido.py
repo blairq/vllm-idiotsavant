@@ -145,6 +145,12 @@ class AdaptadorRapido(Algoritmo):
         self.peso_acierta = float(c.get("peso_acierta", 0.5))
         self.peso_erra = float(c.get("peso_erra", 1.0))
         self.ce_erra = float(c.get("ce_erra", 0.1))
+        # "tv" (sustituta de antes) o "juez": E[L] del juez del texto (regla token a
+        # token, cota baja suave de block) con gradiente exacto en log q'(x*)
+        self.objetivo = str(c.get("objetivo", "tv"))
+        if self.objetivo not in ("tv", "juez"):
+            raise ValueError(f"adaptador_rapido: objetivo {self.objetivo!r}: tv o juez")
+        self._xt: tuple | None = None
         self.peso_rechazo = float(c.get("peso_rechazo", 1.5))
         self.l2 = float(c.get("l2", 1e-4))
         self.apartado_pct = float(c.get("apartado_pct", 10.0))
@@ -222,7 +228,17 @@ class AdaptadorRapido(Algoritmo):
         jj = np.arange(NP)[None, :]
         valida = (jj <= n_acept[:, None]) & (jj < m["n_prop"][:, None])
         valida[:, 0] &= anclas >= 0
-        prev = np.concatenate([anclas[:, None], emit[:, :NP - 1]], 1)
+        if self.objetivo == "juez":
+            # el texto emitido desde el ancla (filas siguientes del pedido): x* y
+            # log p(x*); vale en todas las posiciones propuestas (h5 por posicion no
+            # depende de lo propuesto; el par usa el token anterior de x*)
+            xs = self._xt[0][filas]
+            lpx = self._xt[1][filas]
+            valida = (jj < m["n_prop"][:, None]) & (xs >= 0) & np.isfinite(lpx)
+            valida = np.cumprod(valida, 1).astype(bool)
+            prev = np.concatenate([anclas[:, None], xs[:, :NP - 1]], 1)
+        else:
+            prev = np.concatenate([anclas[:, None], emit[:, :NP - 1]], 1)
         valida &= prev >= 0
         if not valida.any():
             return None
@@ -245,6 +261,8 @@ class AdaptadorRapido(Algoritmo):
         temp = np.where(m["temp"] > 0, m["temp"], 1.0).astype(np.float32)
         div = torch.from_numpy(temp[:, None] * tau[filas])[:, :, None]
         logq = torch.log_softmax(s / div, -1)
+        if self.objetivo == "juez":
+            return self._perdida_juez(logq, cand, xs, lpx, valida, h, A, B_)
         q = logq.exp()
         pid = torch.from_numpy(obj.ids[filas][:, :NP])      # [R, P, K]
         pp = torch.from_numpy(obj.p[filas][:, :NP]).to(torch.float32)
@@ -267,6 +285,29 @@ class AdaptadorRapido(Algoritmo):
         perd = perd / w.sum().clamp(min=1e-6)
         perd = perd + self.l2 * ((h @ A) @ B_).pow(2).mean()
         return perd
+
+    def _perdida_juez(self, logq, cand, xs, lpx, valida, h, A, B_):
+        """-E[L] por fila del juez con la regla token a token: G_j = prod_{m<=j}
+        min(1, rho_m), rho_m = q'(x*_m) / p(x*_m). El valor es -sum_j G_j (medio por
+        fila); el gradiente, el exacto: d sum_j G_j / d log q'_m(x*_m) =
+        [rho_m < 1] sum_{j>=m} G_j (pesos sin gradiente). Un x* fuera de los
+        candidatos corta la cadena (G = 0 desde ahi) y no da gradiente."""
+        xt = torch.from_numpy(np.where(xs >= 0, xs, -1))
+        en = cand == xt[..., None]
+        hay = en.any(-1) & torch.from_numpy(valida)
+        lqx = torch.where(hay, (logq * en).sum(-1), torch.full_like(logq[..., 0],
+                                                                     -1e30))
+        lp = torch.from_numpy(np.where(valida, lpx, 0.0).astype(np.float32))
+        with torch.no_grad():
+            lr = torch.where(hay, lqx - lp, torch.full_like(lp, -1e30))
+            a = torch.exp(torch.clamp(lr, max=0.0)) * torch.from_numpy(valida)
+            G = torch.cumprod(a, 1)
+            cola = torch.flip(torch.cumsum(torch.flip(G, [1]), 1), [1])
+            W = cola * (lr < 0) * hay
+        R = logq.shape[0]
+        sur = (W * torch.where(hay, lqx, torch.zeros_like(lqx))).sum()
+        perd = -(G.sum() + sur - sur.detach()) / R
+        return perd + self.l2 * ((h @ A) @ B_).pow(2).mean()
 
     # --- entrenamiento ----------------------------------------------------------------
     def perdida_media(self, t: int, lote: leer.Lote, filas: np.ndarray, obj,
@@ -306,6 +347,10 @@ class AdaptadorRapido(Algoritmo):
         if v is None or "h5" not in v.lote.datos:
             return []
         ctx = Rp.Contexto(v.lote, self.entorno.tau_orden, anclas_=v.anclas)
+        if self.objetivo == "juez":
+            from vivo import texto as Tx
+
+            self._xt = Tx.texto(ctx)[:2]
         tau = np.ones((len(v.lote), estado.posiciones), np.float32)
         tau[:] = estado.tau_tramo[v.lote.meta["tramo"].astype(np.int64)]
         ordenes = []
