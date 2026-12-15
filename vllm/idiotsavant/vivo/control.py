@@ -162,6 +162,12 @@ class Vivo:
         sched = getattr(vllm_config, "scheduler_config", None)
         self.asincrono = bool(getattr(sched, "async_scheduling", False))
         self.tirados = 0
+        self.sin_muestra = 0
+        # Cierre de la captura (desde el arranque): propuestas copiadas, perdidas
+        # antes de la union (anillo, pedido ya terminado) y verificaciones sin su
+        # propuesta guardada (la primera despues de iniciar).
+        self.cierre = {"lanzadas": 0, "anillo": 0, "cortado_antes": 0,
+                       "verif_sin_propuesta": 0}
         # La cosecha corre en el hilo del paso y en el de la salida
         # (``AsyncOutput.get_output``): las dos bajo este candado.
         self._candado = threading.RLock()
@@ -338,7 +344,9 @@ class Vivo:
                 "idx": np.asarray(input_batch.idx_mapping_np[:n]).copy(),
                 "paso": self.paso, "t_ns": time.time_ns()}
         with self._candado:
+            self.cierre["lanzadas"] += n
             if not self.copias.lanzar("prop", fuentes, info):
+                self.cierre["anillo"] += n
                 self._descartar("anillo", n)
         if self.nivel >= 2:
             m = input_batch.num_tokens
@@ -377,12 +385,19 @@ class Vivo:
             n_prop = int(draft[i])
             ns = int(a["ns"][i])
             g = int(self.grupo_np[info["idx"][i]])
+            if ns == 0:
+                # Sin tokens muestreados (pedido descartado en este paso): el
+                # planificador no cuenta esos borradores (``update_from_output``
+                # pide ``generated_token_ids``) y tampoco es una verificacion.
+                self.sin_muestra += int(n_prop > 0)
+                n_prop = 0
             n_acept = max(0, min(ns - 1, n_prop)) if n_prop > 0 else 0
             self._contar(rid, info["paso"],
                          (int(a["tramo"][i]), g, n_prop, n_acept, ns))
             if self.nivel and n_prop > 0:
                 prop = self.union.verificar(rid)
                 if prop is None:
+                    self.cierre["verif_sin_propuesta"] += 1
                     continue
                 if "obj_ids" in a:
                     oi = a["obj_ids"][cu[i]:cu[i + 1]]
@@ -404,6 +419,7 @@ class Vivo:
         vivos = self._vivos
         for i, rid in enumerate(info["req_ids"]):
             if vivos is not None and rid not in vivos:
+                self.cierre["cortado_antes"] += 1
                 self._descartar("cortado", 1)
                 continue
             r = int(info["idx"][i])
@@ -519,6 +535,22 @@ class Vivo:
         self.escribir_ficha()
         return {"rango": self.rango, "antes": antes, "despues": {"nivel": self.nivel}}
 
+    def _cierre(self) -> dict:
+        """Las cuentas de la captura desde el arranque y si cierran:
+        ``lanzadas = anillo + cortado_antes + recibidas`` (propuestas copiadas: se
+        pierden antes de la union o llegan a ella) y ``recibidas = unidas +
+        sin_verificacion + cortado + vencido + esperando`` (la union). Las unidas son
+        filas que van al escritor (que suma sus descartes cola/disco/error). Con
+        copias todavia en vuelo no cierra: leerlo con la captura parada."""
+        with self._candado:
+            self.cosechar()
+            c = {**self.cierre, **self.union.cuentas, "esperando": len(self.union)}
+        c["cierra"] = (
+            c["lanzadas"] == c["anillo"] + c["cortado_antes"] + c["recibidas"]
+            and c["recibidas"] == c["unidas"] + c["sin_verificacion"] + c["cortado"]
+            + c["vencido"] + c["esperando"])
+        return c
+
     def estado(self) -> dict:
         nt = len(opciones.TRAMOS)
         return {
@@ -537,6 +569,9 @@ class Vivo:
             # pasos ya en vuelo al terminar el pedido: el planificador los tira y
             # aca tampoco se cuentan
             "pasos_tirados": self.tirados,
+            # verificaciones sin tokens muestreados: el planificador no las cuenta
+            "pasos_sin_muestra": self.sin_muestra,
+            "cierre": self._cierre(),
             "captura": {
                 "nivel": self.nivel,
                 "escritor": self.escritor is not None,

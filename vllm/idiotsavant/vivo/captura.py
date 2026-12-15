@@ -473,33 +473,44 @@ class Union:
     def __init__(self, descartar: Callable[[str, int], None]) -> None:
         self._esperando: dict[str, tuple[int, dict]] = {}
         self._descartar = descartar
+        # recibidas = unidas + sin_verificacion + cortado + vencido + esperando
+        self.cuentas = {"recibidas": 0, "unidas": 0, "sin_verificacion": 0,
+                        "cortado": 0, "vencido": 0}
 
     def __len__(self) -> int:
         return len(self._esperando)
 
+    def _tirar(self, motivo: str, n: int) -> None:
+        self.cuentas[motivo] += n
+        self._descartar(motivo, n)
+
     def propuesta(self, req_id: str, paso: int, fila: dict) -> None:
+        self.cuentas["recibidas"] += 1
         if self._esperando.pop(req_id, None) is not None:
-            self._descartar("sin_verificacion", 1)
+            self._tirar("sin_verificacion", 1)
         self._esperando[req_id] = (paso, fila)
 
     def verificar(self, req_id: str) -> dict | None:
         x = self._esperando.pop(req_id, None)
-        return None if x is None else x[1]
+        if x is None:
+            return None
+        self.cuentas["unidas"] += 1
+        return x[1]
 
     def cortar(self, req_id: str) -> None:
         if self._esperando.pop(req_id, None) is not None:
-            self._descartar("cortado", 1)
+            self._tirar("cortado", 1)
 
     def vencer(self, paso: int) -> None:
         viejos = [k for k, (p, _) in self._esperando.items() if paso - p > VENCE]
         for k in viejos:
             del self._esperando[k]
         if viejos:
-            self._descartar("vencido", len(viejos))
+            self._tirar("vencido", len(viejos))
 
     def vaciar(self) -> None:
         if self._esperando:
-            self._descartar("cortado", len(self._esperando))
+            self._tirar("cortado", len(self._esperando))
         self._esperando.clear()
 
 

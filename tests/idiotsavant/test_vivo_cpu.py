@@ -315,6 +315,11 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, P):
     assert v.tramo_req[0].item() == 1 and v.tramo_req[2].item() == 2
     est = v.estadisticas()
     v.captura("parar")
+    # cierre: 2 + 2 + 1 propuestas copiadas; B del paso 2 cortada al terminar, A
+    # del paso 3 cortada al parar; 3 unidas; ninguna verificacion sin propuesta
+    c = v.estado()["cierre"]
+    assert c["cierra"], c
+    assert (c["lanzadas"], c["recibidas"], c["unidas"], c["cortado"]) == (5, 5, 3, 2)
     escritor._hilo.join(10)
     assert not escritor._hilo.is_alive() and escritor.error is None
 
@@ -498,7 +503,17 @@ def test_planificacion_asincrona_tira_el_paso_en_vuelo(vivo_env):
     est = v.estadisticas()
     assert sum(est.pasos) == 2 and sum(est.propuestos) == 10
     assert sum(est.aceptados) == 4 and v.tirados == 1
-    fila("vivo asincrono ok  el paso en vuelo al terminar el pedido no se cuenta")
+    # un paso sin tokens muestreados no es una verificacion: el planificador no lo
+    # cuenta (update_from_output pide generated_token_ids) y aca tampoco
+    s = control.Vivo(4, torch.device("cpu"), 0, None, types.SimpleNamespace(
+        speculative_config=types.SimpleNamespace(num_speculative_tokens=5)))
+    s.agregar(0, A, [1, 2, 3], 3, _sp())
+    s.verificado(_lote([A], [0], [5], [3], [6]),
+                 torch.tensor([[-1, -1, -1, -1, -1, -1]]), torch.tensor([0]), vivos)
+    e2 = s.estadisticas()
+    assert (e2 is None or sum(e2.pasos) == 0) and s.sin_muestra == 1
+    fila("vivo asincrono ok  el paso en vuelo al terminar el pedido no se cuenta; "
+         "un paso sin tokens muestreados tampoco")
 
 
 def test_registro_de_la_api(vivo_env):
