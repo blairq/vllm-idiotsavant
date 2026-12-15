@@ -50,7 +50,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from vivo import borrador as B  # noqa: E402
 from vivo import leer  # noqa: E402
-from vivo.cabeza import Cabeza  # noqa: E402
+from vivo.cabeza import Cabeza, aplicar_capa  # noqa: E402
 from vivo.estado import Registro, guardar_capa  # noqa: E402
 
 H = 2048
@@ -230,7 +230,7 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
             beta=(1.5, 1.0, 0.7), desvio=(0.2, 0.2, 0.2),
             control_cada: int = 4, *, posiciones: int,
             largo_medio: int | None = None,
-            dim_h: int | None = DIM_H) -> pathlib.Path:
+            dim_h: int | None = DIM_H, capa: tuple | None = None) -> pathlib.Path:
     """``largo_medio``: pasos medios por pedido (por defecto filas / pedidos);
     ``dim_h``: dimension del subespacio de ``h5`` (None = isotropo en H, el caso
     dificil: un adaptador no tiene de donde generalizar)."""
@@ -298,9 +298,13 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
             h_todas = _h_pos(semilla, p, pos0, P + 1, base_h)
             hb = leer.f32_a_bf16(h_todas[:P])
             hf_todas = leer.bf16_a_f32(leer.f32_a_bf16(h_todas))
-            hf = hf_todas[:P]
-            cand, un = cab.top16(hb)
-            pares = cab.selector(hf[None], cand[None], un[None],
+            # con ``capa`` (tramo, A, B, alfa) puesta en el grupo vivo de ese tramo,
+            # el borrador lee h' = bf16(h + alfa bf16(bf16(h A) B)); h5 sigue siendo h
+            usa = (capa is not None and tramo == capa[0]
+                   and p % control_cada != 0)
+            hd = aplicar_capa(hb, capa[1], capa[2], capa[3]) if usa else hb
+            cand, un = cab.top16(hd)
+            pares = cab.selector(leer.bf16_a_f32(hd)[None], cand[None], un[None],
                                  np.array([ult[p]]))[0]
             # recorrido
             borr = np.zeros(P, np.int64)
@@ -351,8 +355,10 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
                                             for j in range(P)], np.int16),
                     "t_ns": int((t_ini + paso * dt) * 1e9), "paso": paso,
                     "pedido": p, "tramo": tramo,
-                    "grupo": 1 if p % control_cada == 0 else 0, "ranura": 0,
-                    "alfa": 0.0, "tau": np.ones(P, np.float32), "temp": temp,
+                    "grupo": 1 if p % control_cada == 0 else 0,
+                    "ranura": 1 + tramo if usa else 0,
+                    "alfa": float(capa[3]) if usa else 0.0,
+                    "tau": np.ones(P, np.float32), "temp": temp,
                     "top_k": top_k, "top_p": top_p, "min_p": min_p, "rep": rep,
                     "frec": frec, "pres": pres}
             fila = captura.unir(prop, P, acept + 1, np.array(emit),

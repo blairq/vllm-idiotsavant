@@ -932,10 +932,116 @@ def aproximaciones(a) -> dict:
     return res
 
 
+def _media_ic(x: np.ndarray, grupos: np.ndarray) -> tuple[float, float]:
+    """Media y error estandar agrupado por ``grupos``."""
+    mu = float(x.mean())
+    _, inv = np.unique(grupos, return_inverse=True)
+    s = np.bincount(inv, weights=x - mu)
+    return mu, float(np.sqrt((s ** 2).sum()) / len(x))
+
+
+def validar(a) -> dict:
+    """Valida el juez del texto emitido contra la verdad del generador: dos
+    sinteticas con la misma semilla, ``CORRIDA/base`` y ``CORRIDA/oraculo`` (la
+    capa oraculo del tramo ``--tramo`` puesta con alfa 1 en el grupo vivo). En
+    ``base`` el juez compara, sobre el mismo texto, variante contra sin cambios
+    (apareado por fila): capa nula (tiene que dar 0 exacto), al azar de la misma
+    norma, barajada (las columnas de B del oraculo permutadas: misma norma, sin
+    la direccion) y el oraculo. La verdad del oraculo es la aceptacion real de
+    ``oraculo`` menos la de ``base`` en ese tramo y grupo."""
+    from vivo import cabeza as C
+    from vivo import sintetica
+    from vivo import texto as T
+
+    raiz = pathlib.Path(a.corrida)
+    t = TRAMOS.index(a.tramo)
+    rb, ro = raiz / "base", raiz / "oraculo"
+    filas = a.generar or 12000
+    kw = {"filas": filas, "pedidos": 8, "frag_filas": 4000, "posiciones": 7,
+          "largo_medio": 50, "semilla": a.semilla}
+    if not (rb / "ficha.json").is_file():
+        sintetica.generar(rb, **kw)
+    A, Bo = leer_capa(rb / "sintetica" / f"desvio_{a.tramo}.safetensors")
+    if not (ro / "ficha.json").is_file():
+        sintetica.generar(ro, capa=(t, A, Bo, 1.0), **kw)
+    t0 = time.time()
+    c = leer.Corrida(rb)
+    P = c.posiciones
+    lote = c.lote()
+    m = lote.meta
+    cab = Rp.cabeza_de(c, Rp.argumentos([str(rb)]))
+    anc = C.anclas(m, lote["emit"])
+    ctx = Rp.Contexto(lote, a.tau_orden, cab, "reducido", anclas_=anc)
+    ped = m["pedido"].astype(np.int64)
+    xt = T.texto(ctx)
+    vivo = (m["grupo"] == 0) & ctx.valido & (ped >= 0) & (m["tramo"] == t)
+    r0 = T.evaluar(ctx, None, vivo, xt)
+    completa = ~np.isnan(r0["block"]).any(1)
+    sel = vivo & completa & (anc >= 0)
+    dentro = np.arange(P)[None] < m["n_prop"][:, None]
+    perm = np.random.default_rng(a.semilla + 3).permutation(Bo.shape[1])
+    fs = np.flatnonzero(vivo)[:2000]
+    pruebas = {"nula (B = 0)": (A, np.zeros_like(Bo)),
+               "azar (norma del oraculo)": _capa_aleatoria(A, Bo, lote["h5"][fs],
+                                                          a.semilla),
+               "barajada (columnas de B permutadas)": (A, Bo[:, perm]),
+               "oraculo": (A, Bo)}
+    res: dict = {"filas_juzgadas": int(sel.sum()), "fuentes": Rp.fuentes(ctx),
+                 "juez": {}}
+    for nom, (A_, B_) in pruebas.items():
+        e = Estado(P)
+        e.pesos[1 + t] = (A_, B_)
+        e.ranura_tramo[t] = 1 + t
+        e.alfa_tramo[t] = 1.0
+        r1 = T.evaluar(ctx, e, sel, xt)
+        d = {}
+        for regla in ("block", "token"):
+            v1 = np.where(dentro, r1[regla], 0.0)[sel].sum(1)
+            v0 = np.where(dentro, r0[regla], 0.0)[sel].sum(1)
+            d[regla] = Rp.dif_pareada(v1, v0, ped[sel])
+            d[regla]["exacto_cero"] = bool(np.array_equal(v1, v0))
+        hw = (d["block"]["ic95"][1] - d["block"]["ic95"][0]) / 2
+        d["semiancho"] = hw
+        res["juez"][nom] = d
+        _fila(f"validar juez {nom} ({a.tramo}, {int(sel.sum())} filas): block "
+              f"{d['block']['dif']:+.4f} [{d['block']['ic95'][0]:+.4f}, "
+              f"{d['block']['ic95'][1]:+.4f}] (semiancho {hw:.4f}"
+              f"{', identico' if d['block']['exacto_cero'] else ''}); token "
+              f"{d['token']['dif']:+.4f}")
+    # verdad: aceptacion real con la capa puesta contra sin ella
+    lo = leer.Corrida(ro).meta()
+    mo = lo.meta
+    so = (mo["grupo"] == 0) & (mo["n_prop"] > 0) & (mo["pedido"] >= 0) & (
+        mo["tramo"] == t)
+    sb = vivo
+    mu_o, se_o = _media_ic(mo["n_acept"][so].astype(np.float64),
+                           mo["pedido"][so].astype(np.int64))
+    mu_b, se_b = _media_ic(m["n_acept"][sb].astype(np.float64), ped[sb])
+    se = float(np.hypot(se_o, se_b))
+    verdad = {"oraculo": mu_o, "base": mu_b, "dif": mu_o - mu_b,
+              "ic95": [mu_o - mu_b - 1.96 * se, mu_o - mu_b + 1.96 * se],
+              "filas_oraculo": int(so.sum()), "filas_base": int(sb.sum())}
+    res["verdad"] = verdad
+    j = res["juez"]["oraculo"]["block"]
+    _fila(f"validar verdad del oraculo ({a.tramo}): aceptados {mu_o:.4f} con la capa "
+          f"contra {mu_b:.4f} sin ella, dif {verdad['dif']:+.4f} "
+          f"[{verdad['ic95'][0]:+.4f}, {verdad['ic95'][1]:+.4f}]; el juez dice "
+          f"{j['dif']:+.4f} [{j['ic95'][0]:+.4f}, {j['ic95'][1]:+.4f}]")
+    hw = res["juez"]["azar (norma del oraculo)"]["semiancho"]
+    n = int(sel.sum())
+    res["filas_para_semiancho_0_01"] = int(np.ceil(n * (hw / 0.01) ** 2))
+    _fila(f"validar potencia: semiancho del juez {hw:.4f} con {n} filas de "
+          f"{a.tramo} (capa al azar); para un semiancho de 0,01 hacen falta ~"
+          f"{res['filas_para_semiancho_0_01']} filas del tramo; "
+          f"{time.time() - t0:.0f} s")
+    return res
+
+
 def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
-                                     "posicion0", "rechazo", "aproximaciones"))
+                                     "posicion0", "rechazo", "aproximaciones",
+                                     "validar"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
@@ -975,7 +1081,8 @@ def main(argv=None) -> None:
     t0 = time.time()
     res = {"rejilla": rejilla, "adaptador": adaptador, "juzgar": juzgar,
            "texto": texto_modo, "posicion0": posicion0,
-           "rechazo": rechazo, "aproximaciones": aproximaciones}[a.modo](a)
+           "rechazo": rechazo, "aproximaciones": aproximaciones,
+           "validar": validar}[a.modo](a)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)

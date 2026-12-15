@@ -71,6 +71,12 @@ def _args(ruta, *extra):
     return Rp.argumentos([str(ruta), *extra])
 
 
+def _iguales(a, b) -> bool:
+    """Bit a bit; los NaN de relleno (``obj_emit``, ``rch_r``) cuentan iguales."""
+    a, b = np.asarray(a), np.asarray(b)
+    return np.array_equal(a, b, equal_nan=a.dtype.kind == "f")
+
+
 def test_formato(corrida, tmp_path):
     c = leer.Corrida(corrida)
     frs = c.fragmentos()
@@ -84,7 +90,7 @@ def test_formato(corrida, tmp_path):
         if f.parcial:
             continue
         for k in leer.PASOS + leer.OPCIONALES:
-            assert np.array_equal(np.load(f.carpeta / f"{k}.npy"), f.arreglo(k)), k
+            assert _iguales(np.load(f.carpeta / f"{k}.npy"), f.arreglo(k)), k
     lote = c.lote()
     P = c.posiciones
     assert int(json.loads((corrida / "ficha.json").read_text())["posiciones"]) == P
@@ -110,7 +116,7 @@ def test_formato(corrida, tmp_path):
     c2 = leer.Corrida(copia)
     assert len(cerrados) == 1 and not any(f.parcial for f in c2.fragmentos())
     l2 = c2.lote()
-    assert all(np.array_equal(l2[k], lote[k]) for k in leer.PASOS + leer.OPCIONALES)
+    assert all(_iguales(l2[k], lote[k]) for k in leer.PASOS + leer.OPCIONALES)
     assert "pen_prompt" in lote.datos and lote["pen_cuenta"].shape == (FILAS, P, 16)
     fila(f"vivo formato ok P={P}: {len(frs)} fragmentos ({parciales[0].n} filas del "
          f".parcial por tamano, iguales tras recuperar_parcial), {total} filas, ida "
