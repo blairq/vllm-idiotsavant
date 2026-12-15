@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import os
 import pathlib
@@ -917,28 +918,204 @@ OPENCODE = pathlib.Path.home() / ".opencode/bin/opencode"
 PEDIDO_RPG = ("Hacé un RPG de consola (CLI) en Python, jugable, con combate por "
               "turnos, inventario, niveles y guardado de partida; escribí el código en "
               "esta carpeta, probalo y corregí lo que falle")
+PEDIDOS_OPENCODE = pathlib.Path(__file__).resolve().parent / "pedidos_opencode"
+
+
+def texto_pedido(a: argparse.Namespace) -> str:
+    """``--pedido`` o el texto de ``--pedido-archivo`` (ruta, o nombre de un archivo
+    de ``PEDIDOS_OPENCODE`` sin ``.txt``) o el RPG; no los dos."""
+    if a.pedido and a.pedido_archivo:
+        raise SystemExit("--pedido o --pedido-archivo, no los dos")
+    if a.pedido_archivo:
+        ruta = pathlib.Path(a.pedido_archivo)
+        if not ruta.is_file():
+            ruta = PEDIDOS_OPENCODE / f"{a.pedido_archivo}.txt"
+        texto = ruta.read_text().strip()
+        if not texto:
+            raise SystemExit(f"{ruta}: vacio")
+        return texto
+    return a.pedido or PEDIDO_RPG
 
 
 def cortar_grupo(proc: subprocess.Popen) -> str:
     """SIGTERM al grupo del proceso (opencode y sus hijos), SIGKILL a los 15 s."""
     import signal
 
+    def vivos() -> bool:
+        try:
+            os.killpg(proc.pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def esperar_grupo(tope: float) -> bool:
+        t = time.time() + tope
+        while vivos() and time.time() < t:
+            time.sleep(0.5)
+        return vivos()
+
     if proc.poll() is not None:
-        return f"ya habia terminado (salida {proc.returncode})"
-    os.killpg(proc.pid, signal.SIGTERM)
-    try:
-        proc.wait(15)
-        como = "SIGTERM"
-    except subprocess.TimeoutExpired:
+        como = f"ya habia terminado (salida {proc.returncode})"
+    else:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(15)
+            como = f"cortado con SIGTERM, salida {proc.returncode}"
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(15)
+            como = (f"cortado con SIGKILL (no salio con SIGTERM en 15 s), salida "
+                    f"{proc.returncode}")
+    # el resto del grupo (los hijos del sandbox mueren con el: --die-with-parent y
+    # su espacio de pid) puede tardar un instante; si siguen a los 10 s, SIGKILL
+    if esperar_grupo(10):
         os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(15)
-        como = "SIGKILL (no salio con SIGTERM en 15 s)"
-    try:
-        os.killpg(proc.pid, 0)
-        quedan = "quedan procesos del grupo"
-    except ProcessLookupError:
+        quedan = ("quedaban procesos del grupo a los 10 s: SIGKILL; "
+                  + ("QUEDAN todavia" if esperar_grupo(5) else "ya no queda ninguno"))
+    else:
         quedan = "sin procesos del grupo"
-    return f"cortado con {como}, salida {proc.returncode}, {quedan}"
+    return f"{como}, {quedan}"
+
+
+def fases_opencode(a: argparse.Namespace, pedido: str) -> list[tuple[str, str]]:
+    """[(agente, mensaje)]: con ``--plan-agente``, primero ese agente con el pedido y
+    despues ``--agente`` en la misma sesion con ``--mensaje-build``; si no, una."""
+    if a.plan_agente:
+        return [(a.plan_agente, pedido), (a.agente, a.mensaje_build)]
+    return [(a.agente, pedido)]
+
+
+def eventos_fase(base: pathlib.Path, fases: list[tuple[str, str]], i: int
+                 ) -> pathlib.Path:
+    if len(fases) == 1:
+        return base / "eventos.jsonl"
+    return base / f"eventos_{i + 1}_{fases[i][0]}.jsonl"
+
+
+def sesion_de_eventos(ruta: pathlib.Path) -> str | None:
+    """El id de la sesion principal: el ``sessionID`` del primer evento (las de los
+    subagentes aparecen despues con otro id)."""
+    if not ruta.is_file():
+        return None
+    for linea in ruta.read_text(errors="replace").splitlines():
+        try:
+            s = json.loads(linea).get("sessionID")
+        except (ValueError, AttributeError):
+            continue
+        if s:
+            return s
+    return None
+
+
+PLAN_MINIMO = 500
+
+
+def texto_de_eventos(ruta: pathlib.Path) -> int:
+    """Caracteres de texto que el agente escribio (partes ``text``) en ``ruta``."""
+    n = 0
+    if ruta.is_file():
+        for linea in ruta.read_text(errors="replace").splitlines():
+            try:
+                e = json.loads(linea)
+            except ValueError:
+                continue
+            parte = e.get("part") if isinstance(e, dict) else None
+            if isinstance(parte, dict) and parte.get("type") == "text":
+                n += len(parte.get("text") or "")
+    return n
+
+
+def procesos_en(raiz: pathlib.Path) -> list[int]:
+    """Procesos del usuario con su directorio de trabajo dentro de ``raiz``."""
+    out = []
+    for d in pathlib.Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                cwd = pathlib.Path(os.readlink(d / "cwd"))
+            except OSError:
+                continue
+            if cwd == raiz or raiz in cwd.parents:
+                out.append(int(d.name))
+    return out
+
+
+def texto_fase(n: int, agente: str, antes: dict, despues: dict,
+               segundos: float) -> list[str]:
+    """Filas de una fase: pedidos, tokens y tok/s, y pasos y aceptados por tramo."""
+    pre = vivo_carga.PREFIJO
+    filas = [f"fase {n}       {agente} ({mmss(segundos)}): "
+             + vivo_carga.texto_tramo(antes, despues, segundos)]
+    for t in vivo_carga.TRAMOS:
+        pasos = vivo_carga.delta(antes, despues, f"{pre}pasos_total", tramo=t)
+        acept = vivo_carga.delta(antes, despues, f"{pre}aceptados_total", tramo=t)
+        tok = vivo_carga.delta(antes, despues, f"{pre}tokens_total", tramo=t)
+        filas.append(f"fase {n}       {agente} {t}: {pasos:.0f} pasos, {acept:.0f} "
+                     f"aceptados, {tok:.0f} tokens")
+    return filas
+
+
+def tam_carpeta(carpeta: pathlib.Path) -> int:
+    if not carpeta.is_dir():
+        return 0
+    return sum(f.stat().st_size for f in carpeta.rglob("*") if f.is_file())
+
+
+def puerto_libre(puerto: int) -> tuple[bool, str]:
+    """(libre, detalle): se intenta escuchar en ``puerto`` por IPv6 (con IPv4
+    mapeada) y por IPv4, y se suelta enseguida; no se toca a quien lo tenga."""
+    import socket
+
+    for fam, dire in ((socket.AF_INET6, "::"), (socket.AF_INET, "0.0.0.0")):
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        try:
+            if fam == socket.AF_INET6:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            s.bind((dire, puerto))
+            s.listen(1)
+        except OSError as e:
+            return False, f"ocupado en {dire} ({e.strerror})"
+        finally:
+            s.close()
+    return True, "libre en :: y 0.0.0.0"
+
+
+def comando_servir(carpeta: pathlib.Path, puerto: int) -> str:
+    """El comando para servir la copia en ``puerto`` (no se ejecuta): ``npm start``
+    si package.json lo tiene, si no el server.* de la raiz con node o python, si no
+    un servidor estatico."""
+    import shlex
+
+    c = shlex.quote(str(carpeta))
+    pkg = carpeta / "package.json"
+    instalar = "npm install && " if pkg.is_file() else ""
+    if pkg.is_file():
+        try:
+            if "start" in (json.loads(pkg.read_text()).get("scripts") or {}):
+                return f"cd {c} && {instalar}PORT={puerto} npm start"
+        except ValueError:
+            pass
+    for nombre in ("server.mjs", "server.js", "server.cjs", "tools/server.mjs",
+                   "server.py", "app.py", "serve.py"):
+        if (carpeta / nombre).is_file():
+            exe = "python3" if nombre.endswith(".py") else "node"
+            return f"cd {c} && {instalar}PORT={puerto} {exe} {nombre}"
+    raiz = c if (carpeta / "index.html").is_file() else None
+    for sub in ("dist", "public", "build"):
+        if raiz is None and (carpeta / sub / "index.html").is_file():
+            raiz = shlex.quote(str(carpeta / sub))
+    return (f"python3 -m http.server {puerto} --bind :: --directory {raiz or c}"
+            + ("" if raiz else "  (sin index.html ni servidor reconocible: revisar)"))
+
+
+def copiar_trabajo(origen: pathlib.Path, destino: pathlib.Path) -> tuple[int, int]:
+    """Copia la carpeta de trabajo de la sesion a ``destino`` (que no puede existir)
+    sin ``node_modules``; devuelve (archivos, bytes)."""
+    if destino.exists():
+        raise SystemExit(f"{destino} ya existe: no se pisa")
+    shutil.copytree(origen, destino, symlinks=True,
+                    ignore=shutil.ignore_patterns("node_modules"))
+    archivos = [f for f in destino.rglob("*") if f.is_file() and not f.is_symlink()]
+    return len(archivos), sum(f.stat().st_size for f in archivos)
 
 
 def eventos_opencode(ruta: pathlib.Path) -> dict[str, int]:
@@ -964,6 +1141,28 @@ SESIONES_OPENCODE = pathlib.Path.home() / "q4_vivo_opencode"
 # donde la configuracion de opencode del usuario lee la clave de sus proveedores
 # (``{file:...}``); en la sesion aislada va la del engine de prueba
 SECRETO_OPENCODE = ".config/opencode/.secrets/llm_saitama_key"
+# dentro de ~/.config/opencode (que se monta entera, en solo lectura) lo que es
+# credencial y no se ve en el aislamiento: la carpeta de secretos (en su lugar, solo
+# el de la sesion), la contrasena del servicio de fondo, las cuentas de antigravity
+# y las claves privadas de codemap
+CREDENCIALES_OPENCODE = (".config/opencode/.secrets", ".config/opencode/service.json",
+                         ".config/opencode/antigravity-accounts.json",
+                         ".config/opencode/codemap/certs")
+
+
+def skills_claude(home: pathlib.Path) -> list[pathlib.Path]:
+    """``~/.claude/skills`` (opencode descubre ahi skills) y el destino de cada enlace
+    suyo que cae fuera de ella (p. ej. img2threejs); nada mas de ~/.claude."""
+    base = home / ".claude/skills"
+    if not base.is_dir():
+        return []
+    out = [base]
+    for x in sorted(base.iterdir()):
+        if x.is_symlink():
+            dest = x.resolve()
+            if dest.exists() and base not in dest.parents:
+                out.append(dest)
+    return out
 
 
 def secreto_sesion(destino: pathlib.Path, clave_: str) -> pathlib.Path:
@@ -1009,14 +1208,32 @@ def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Pat
         out += ["--ro-bind", str(resolve), str(resolve)]
     for x in ro:
         out += ["--ro-bind", str(x), str(x)]
+    # skills que opencode descubre en ~/.claude/skills (solo esa carpeta de
+    # ~/.claude) y los destinos de sus enlaces
+    for x in skills_claude(home):
+        out += ["--ro-bind", str(x), str(x)]
+    # credenciales dentro de la configuracion de opencode: tapadas
+    vacias = []
+    for rel in CREDENCIALES_OPENCODE:
+        x = home / rel
+        if x.is_dir():
+            out += ["--tmpfs", str(x)]
+            vacias.append(x)
+        elif x.exists():
+            out += ["--ro-bind", "/dev/null", str(x)]
     if secreto is not None:
         out += ["--ro-bind", str(secreto), str(home / SECRETO_OPENCODE)]
+    for x in vacias:
+        out += ["--remount-ro", str(x)]
     out += ["--bind", str(raiz), str(raiz), "--remount-ro", str(home),
             "--unshare-pid", "--die-with-parent", "--chdir", str(d["trabajo"]),
             "--setenv", "HOME", str(home),
             "--setenv", "XDG_DATA_HOME", str(d["datos"]),
             "--setenv", "XDG_CACHE_HOME", str(d["cache"]),
             "--setenv", "XDG_STATE_HOME", str(d["estado"]),
+            # el home queda de solo lectura: las caches de npm y pip en la sesion
+            "--setenv", "npm_config_cache", str(d["cache"] / "npm"),
+            "--setenv", "PIP_CACHE_DIR", str(d["cache"] / "pip"),
             "--setenv", "TMPDIR", "/tmp", "--"]
     return out + list(cmd)
 
@@ -1024,16 +1241,34 @@ def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Pat
 def opencode(a: argparse.Namespace, p: Panel) -> None:
     """Sesion real de agente: ``opencode run`` con ``--agente`` (por defecto
     build_high, el de la config de opencode del usuario) en una carpeta vacia nueva,
-    ``--minutos`` y cortado; la captura en ``--captura`` mientras dura. opencode
-    corre aislado (``comando_aislado``) en ``SESIONES_OPENCODE/<sello>``."""
+    hasta que termina solo o, como tope, ``--minutos`` y cortado; la captura en
+    ``--captura`` mientras dura. opencode corre aislado (``comando_aislado``) en
+    ``SESIONES_OPENCODE/<sello>``. El pedido: ``--pedido``, ``--pedido-archivo`` o el
+    RPG. ``--copiar-a``: al final, la carpeta de trabajo (sin ``node_modules``) ahi."""
+    pedido = texto_pedido(a)
+    destino = pathlib.Path(a.copiar_a) if a.copiar_a else None
+    if destino is not None and destino.exists():
+        raise SystemExit(f"--copiar-a {destino}: ya existe, no se pisa")
+    if a.puerto:
+        libre, detalle = puerto_libre(a.puerto)
+        p.anotar(f"puerto       {'ok ' if libre else 'MAL'} {a.puerto} {detalle}"
+                 + ("" if libre else ": no se lanza y no se toca a quien lo tiene"))
+        if not libre:
+            raise SystemExit(f"puerto {a.puerto} ocupado")
     k = exigir_arriba(p)
+    libres = shutil.disk_usage(candado_gpu.datos()).free / 1e9
+    p.anotar(f"disco        {libres:.0f} GB libres antes de lanzar (con menos de "
+             f"{a.disco_minimo_gb:.0f} GB durante la sesion se apaga la captura)")
+    if a.captura and libres < a.disco_minimo_gb:
+        raise SystemExit(f"disco: {libres:.0f} GB libres, menos de "
+                         f"{a.disco_minimo_gb:.0f}")
     sello = time.strftime("%Y%m%d-%H%M%S")
     base = candado_gpu.datos() / "t/borrador_vivo/opencode" / sello
     base.mkdir(parents=True)
     raiz = SESIONES_OPENCODE / sello
     dirs = sesion_opencode(raiz)
     juego = dirs["trabajo"]
-    eventos, errores = base / "eventos.jsonl", base / "stderr.log"
+    errores = base / "stderr.log"
     p.anotar(f"carpeta      {juego} (vacia, fuera del arbol del proyecto; opencode "
              f"aislado con bwrap: escribe solo en {raiz}; eventos en {base})")
     # tau y multiplicador de min_p del grupo vivo por tramo antes de la sesion (el
@@ -1059,59 +1294,130 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     # sesion fuera de lo que ve el sandbox, montado donde opencode lee su secreto;
     # se borra al cerrar
     secreto = secreto_sesion(base / ".clave_sesion", k)
-    cmd = comando_aislado(
-        [str(OPENCODE), "run", "--standalone", "--agent", a.agente, "--format",
-         "json", a.pedido or PEDIDO_RPG], raiz, dirs, secreto=secreto)
+    p.anotar(f"pedido       {len(pedido)} caracteres, sha256 "
+             f"{hashlib.sha256(pedido.encode()).hexdigest()[:12]}: "
+             f"{pedido[:100]}{'...' if len(pedido) > 100 else ''}")
     p.anotar("secreto      clave del engine de prueba montada en la ruta del secreto "
              "de opencode (solo lectura, archivo 600 de la sesion)")
+    fases = fases_opencode(a, pedido)
+    tope = int(a.minutos)
+    carpeta0 = pathlib.Path(http("/vivo/estado", k).get("carpeta", ""))
+    bytes0 = tam_carpeta(carpeta0)
+    lugar_disco = carpeta0 if carpeta0.is_dir() else candado_gpu.datos()
+    captura_viva = bool(a.captura)
     t0 = time.time()
-    with eventos.open("wb") as fo, errores.open("wb") as fe:
-        proc = subprocess.Popen(cmd, cwd=juego, stdin=subprocess.DEVNULL, stdout=fo,
-                                stderr=fe, start_new_session=True)
-        p.anotar(f"opencode     lanzado pid {proc.pid}, agente {a.agente}, "
-                 f"{a.minutos} min")
-        try:
-            for minuto in range(1, int(a.minutos) + 1):
-                p.etapa(f"opencode minuto {minuto}", 90)
-                fin_min = t0 + 60 * minuto
-                while time.time() < fin_min and proc.poll() is None:
-                    time.sleep(2)
-                ahora = vivo_carga.metricas(URL)
-                seg = time.time() - (t0 + 60 * (minuto - 1))
-                ev = eventos_opencode(eventos)
-                p.anotar(f"minuto {minuto}     "
-                         + vivo_carga.texto_tramo(antes, ahora, seg)
-                         + f"; eventos de opencode hasta aca {ev}")
-                antes = ahora
-                if alternar and (minuto % alternar == 0 or proc.poll() is not None
-                                 or minuto == int(a.minutos)):
-                    sumar_cuentas(acum[cond], cuentas_tramo(bloque0, ahora))
-                    bloque0 = ahora
-                    if proc.poll() is None and minuto < int(a.minutos):
-                        cond = "neutro" if cond == "con" else "con"
-                        if cond == "con":
-                            poner_ordenes(p, k, a)
-                        else:
-                            orden(p, k, "neutro", {}, "vivo_engine opencode")
-                        p.anotar(f"alternar     minuto {minuto}: pasa a {cond}")
-                if proc.poll() is not None:
-                    p.anotar(f"opencode     termino solo a los "
-                             f"{mmss(time.time() - t0)} (salida {proc.returncode})")
+    minuto, sesion, proc = 0, None, None
+    filas_fase: list[str] = []
+    try:
+        for i, (agente, mensaje) in enumerate(fases):
+            if minuto >= tope:
+                p.anotar(f"fase {i + 1}       {agente}: no se lanza (tope de {tope} "
+                         f"min alcanzado)")
+                break
+            eventos = eventos_fase(base, fases, i)
+            seguir = []
+            if i > 0:
+                sesion = sesion or sesion_de_eventos(eventos_fase(base, fases, 0))
+                seguir = ["--session", sesion] if sesion else ["--continue"]
+            cmd = comando_aislado(
+                [str(OPENCODE), "run", "--standalone", *seguir, "--agent", agente,
+                 "--format", "json", mensaje], raiz, dirs, secreto=secreto)
+            m_fase, t_fase = vivo_carga.metricas(URL), time.time()
+            with eventos.open("wb") as fo, errores.open("ab") as fe:
+                proc = subprocess.Popen(cmd, cwd=juego, stdin=subprocess.DEVNULL,
+                                        stdout=fo, stderr=fe, start_new_session=True)
+                p.anotar(f"fase {i + 1}       {agente} lanzado pid {proc.pid} "
+                         f"({' '.join(seguir) or 'sesion nueva'}; mensaje "
+                         f"{mensaje[:60]!r}); tope total {tope} min")
+                while minuto < tope:
+                    minuto += 1
+                    p.etapa(f"opencode {agente} minuto {minuto}", 90)
+                    fin_min = t0 + 60 * minuto
+                    while time.time() < fin_min and proc.poll() is None:
+                        time.sleep(2)
+                    ahora = vivo_carga.metricas(URL)
+                    seg = time.time() - (t0 + 60 * (minuto - 1))
+                    ev = eventos_opencode(eventos)
+                    p.anotar(f"minuto {minuto}     {agente}: "
+                             + vivo_carga.texto_tramo(antes, ahora, seg)
+                             + f"; eventos de opencode de la fase {ev}")
+                    antes = ahora
+                    if captura_viva:
+                        libres = shutil.disk_usage(lugar_disco).free / 1e9
+                        if libres < a.disco_minimo_gb:
+                            captura(p, k, "parar")
+                            captura_viva = False
+                            p.anotar(f"disco        minuto {minuto}: {libres:.0f} GB "
+                                     f"libres, menos de {a.disco_minimo_gb:.0f}: "
+                                     f"captura apagada (la sesion sigue)")
+                    termino = proc.poll() is not None
+                    ultimo = minuto == tope or (termino and i == len(fases) - 1)
+                    if alternar and (minuto % alternar == 0 or ultimo):
+                        sumar_cuentas(acum[cond], cuentas_tramo(bloque0, ahora))
+                        bloque0 = ahora
+                        if not ultimo:
+                            cond = "neutro" if cond == "con" else "con"
+                            if cond == "con":
+                                poner_ordenes(p, k, a)
+                            else:
+                                orden(p, k, "neutro", {}, "vivo_engine opencode")
+                            p.anotar(f"alternar     minuto {minuto}: pasa a {cond}")
+                    if termino:
+                        p.anotar(f"fase {i + 1}       {agente} termino solo a los "
+                                 f"{mmss(time.time() - t0)} (salida "
+                                 f"{proc.returncode})")
+                        break
+                p.anotar(f"fase {i + 1}       {agente} {cortar_grupo(proc)} a los "
+                         f"{mmss(time.time() - t0)}")
+                if i == 0:
+                    sesion = sesion_de_eventos(eventos)
+                filas_fase += texto_fase(i + 1, agente, m_fase,
+                                         vivo_carga.metricas(URL),
+                                         time.time() - t_fase)
+                if proc.returncode not in (0, None) and i < len(fases) - 1:
+                    p.anotar(f"fase {i + 1}       MAL salio con {proc.returncode}: "
+                             f"la fase siguiente no se lanza")
                     break
-        finally:
-            p.etapa("corte y cierre", 120)
+                if i == 0 and len(fases) > 1:
+                    chars = texto_de_eventos(eventos)
+                    ok_plan = chars >= PLAN_MINIMO and sesion is not None
+                    p.anotar(f"fase 1       {'ok ' if ok_plan else 'MAL'} {agente} "
+                             f"dejo {chars} caracteres de texto (minimo "
+                             f"{PLAN_MINIMO}), sesion {sesion or 'sin id'}"
+                             + ("" if ok_plan else ": la fase 2 no se lanza"))
+                    if not ok_plan:
+                        break
+    finally:
+        p.etapa("corte y cierre", 120)
+        if proc is not None:
             p.anotar(f"opencode     {cortar_grupo(proc)} a los "
                      f"{mmss(time.time() - t0)}")
-            secreto.unlink(missing_ok=True)
-            p.anotar("secreto      archivo de la sesion borrado")
-            if a.captura:
-                time.sleep(3)
-                captura(p, k, "parar")
-            if tocar:
-                orden(p, k, "neutro", {}, "vivo_engine opencode")
+        secreto.unlink(missing_ok=True)
+        p.anotar(f"secreto      archivo de la sesion "
+                 f"{'NO borrado' if secreto.exists() else 'borrado'}")
+        vivos = procesos_en(raiz)
+        p.anotar(f"procesos     {'MAL' if vivos else 'ok '} {len(vivos)} procesos con "
+                 f"su carpeta de trabajo en la sesion {vivos[:10]}")
+        if captura_viva:
+            time.sleep(3)
+            captura(p, k, "parar")
+        if tocar:
+            orden(p, k, "neutro", {}, "vivo_engine opencode")
+        if destino is not None:
+            try:
+                n, b = copiar_trabajo(juego, destino)
+                p.anotar(f"copia        ok {juego} -> {destino}: {n} archivos, "
+                         f"{b / 1e6:.1f} MB (sin node_modules)")
+                if a.puerto:
+                    p.anotar(f"servir       (no se ejecuta) "
+                             f"{comando_servir(destino, a.puerto)}")
+            except (SystemExit, OSError) as e:
+                p.anotar(f"copia        MAL {juego} -> {destino}: {e}")
     time.sleep(5)
     fin = vivo_carga.metricas(URL)
     total = time.time() - t0
+    for x in filas_fase:
+        p.anotar(x)
     if alternar:
         for x in texto_alternado(acum):
             p.anotar(f"alternado    {x}")
@@ -1133,10 +1439,13 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     est = http("/vivo/estado", k)
     carpeta = pathlib.Path(est.get("carpeta", ""))
     if carpeta.is_dir():
-        tam = sum(f.stat().st_size for f in carpeta.rglob("*") if f.is_file())
-        p.anotar(f"corrida      {carpeta}: {tam / 1e6:.1f} MB en disco")
+        tam = tam_carpeta(carpeta)
+        nuevo = tam - bytes0 if carpeta == carpeta0 else tam
+        p.anotar(f"corrida      {carpeta}: {tam / 1e6:.1f} MB en disco, "
+                 f"{nuevo / 1e6:.1f} MB de esta sesion ({nuevo / 1e9 / (total / 3600):.1f}"
+                 f" GB por hora); libres {shutil.disk_usage(carpeta).free / 1e9:.0f} GB")
     archivos = sorted(f for f in juego.rglob("*") if f.is_file()
-                      and "__pycache__" not in f.parts)
+                      and not {"__pycache__", "node_modules", ".venv"} & set(f.parts))
     for f in archivos[:40]:
         try:
             lineas = len(f.read_text(errors="replace").splitlines())
@@ -1151,7 +1460,9 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
         p.anotar(f"archivo      {f.relative_to(juego)}: {lineas} lineas{compila}")
     p.anotar(f"archivos     {len(archivos)} en {juego}"
              + (" (se muestran 40)" if len(archivos) > 40 else ""))
-    texto = eventos.read_text(errors="replace") if eventos.is_file() else ""
+    texto = "".join(f"--- {e.name} ---\n" + e.read_text(errors="replace")
+                    for e in (eventos_fase(base, fases, i) for i in range(len(fases)))
+                    if e.is_file())
     adj = guardar_adjunto(texto + "\n--- stderr ---\n"
                           + errores.read_text(errors="replace"), "vivo_engine_opencode")
     p.anotar(f"adjunto      {adj} (eventos de opencode y stderr)")
@@ -1321,6 +1632,24 @@ def main() -> None:
                     help="opencode: agente de la config de opencode del usuario")
     ap.add_argument("--pedido", default="",
                     help="opencode: el pedido (por defecto el RPG de consola)")
+    ap.add_argument("--pedido-archivo", default="",
+                    help="opencode: el pedido desde un archivo (ruta, o nombre de "
+                         "pedidos_opencode/ sin .txt, p. ej. pagoda)")
+    ap.add_argument("--plan-agente", default="",
+                    help="opencode: primera fase con este agente (p. ej. plan) y el "
+                         "pedido; despues --agente sigue la misma sesion con "
+                         "--mensaje-build")
+    ap.add_argument("--mensaje-build", default="Implement the plan.",
+                    help="opencode: mensaje de la segunda fase (con --plan-agente)")
+    ap.add_argument("--puerto", type=int, default=0,
+                    help="opencode: puerto que el pedido pide servir; ocupado, no se "
+                         "lanza (no se toca a quien lo tiene); al final, el comando "
+                         "para servir la copia ahi")
+    ap.add_argument("--disco-minimo-gb", type=float, default=40,
+                    help="opencode: con menos GB libres se apaga la captura")
+    ap.add_argument("--copiar-a", default="",
+                    help="opencode: al terminar, copia de la carpeta de trabajo (sin "
+                         "node_modules) en esta ruta, que no puede existir")
     ap.add_argument("--tokens", type=int, choices=range(1, 17), metavar="1..16",
                     help="subir: tokens del borrador (Q4_BORRADOR_TOKENS del compose; "
                          "sin la opcion, 5)")

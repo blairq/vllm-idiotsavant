@@ -447,3 +447,18 @@ DFlash2 hoy es error al arrancar (`prefijo_q4.motivos`). Lo que falta, en orden:
 5. **KV del borrador**: verificar que DFlash2 escribe la KV de contexto de los tokens
    del trozo en el mismo paso del trozo (si fuera al paso siguiente, el borde del
    acierto cambiaría bits). La prueba que cierra es `prefijo_turnos_q4.py dflash`.
+
+## Borrador vivo: costo de la captura (15-12, medido, sin arreglar)
+
+- `carga --minutos 5` en el mismo arranque, captura 0 contra captura 1: chat 341,5 →
+  331,4, razonamiento 454,6 → 442,8, herramienta 513,9 → 498,3, código 356,7 → 349,7,
+  prosa 142,3 → 139,1 tok/s (−2,0 % a −3,0 %). Con tpp casi igual, por paso:
+  herramienta 11,08 → 11,43 ms, prosa 12,49 → 12,84 ms: **+0,35 ms por paso con
+  captura**, por encima del objetivo de 2 %. Falta ver dónde se van: copia a CPU de los
+  tensores del paso, sincronización, cola del escritor. Después de la Pagoda.
+- `avance_carga.log` acumula corridas viejas (trae filas MAL de otra corrida con otros
+  totales): cada corrida tiene que empezar su registro o marcar el inicio.
+- Clave propia del engine de prueba: `ai up` reescribía `VLLM_API_KEY` desde
+  `ENGINE_ENV_SOURCE` del `.conf` (genesis = producción); `docs/env_setup.md` del repo
+  `ai` dice que ese campo es «config muerta» y no lo es (`up.sh`, `shell.sh`,
+  `rebuild.sh`). No se tocó ese documento.

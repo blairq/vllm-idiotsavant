@@ -2214,13 +2214,190 @@ def test_opencode_alternado_cuentas():
          "vivo); aceptados por paso, por posicion y diferencia")
 
 
+def test_opencode_fases_pedido_y_copia(tmp_path):
+    """``vivo_engine opencode`` para la prueba Pagoda: el pedido sale del archivo
+    (textual); con ``--plan-agente`` van dos fases (plan con el pedido, build_high
+    con «Implement the plan.» en la misma sesion, la del primer evento); filas por
+    fase con pasos, aceptados y tokens por tramo; la copia final de ``trabajo`` va
+    sin ``node_modules`` y no pisa una carpeta que ya existe; el grupo de opencode
+    se corta entero."""
+    import argparse
+    import json
+    import signal
+    import subprocess
+
+    import vivo_engine as ve
+
+    def ns(**kw):
+        base = dict(pedido="", pedido_archivo="", plan_agente="", agente="build_high",
+                    mensaje_build="Implement the plan.")
+        return argparse.Namespace(**{**base, **kw})
+
+    pedido = ve.texto_pedido(ns(pedido_archivo="pagoda"))
+    assert pedido.startswith("Design and create a very creative, elaborate")
+    assert pedido.endswith("via http port 8500 in my network via ipv6")
+    assert ve.texto_pedido(ns()) == ve.PEDIDO_RPG
+    with pytest.raises(SystemExit):
+        ve.texto_pedido(ns(pedido="x", pedido_archivo="pagoda"))
+    assert ve.fases_opencode(ns(), pedido) == [("build_high", pedido)]
+    fases = ve.fases_opencode(ns(plan_agente="plan"), pedido)
+    assert fases == [("plan", pedido), ("build_high", "Implement the plan.")]
+    assert ve.eventos_fase(tmp_path, fases, 1).name == "eventos_2_build_high.jsonl"
+    assert ve.eventos_fase(tmp_path, fases[:1], 0).name == "eventos.jsonl"
+
+    ev = tmp_path / "ev.jsonl"
+    ev.write_text("no json\n" + json.dumps({"type": "step_start",
+                                             "sessionID": "ses_principal"}) + "\n"
+                  + json.dumps({"type": "tool_use", "sessionID": "ses_hijo"}) + "\n")
+    assert ve.sesion_de_eventos(ev) == "ses_principal"
+    assert ve.sesion_de_eventos(tmp_path / "no_existe") is None
+
+    pre = "vllm:q4_vivo_"
+
+    def lectura(f):
+        m = {("vllm:request_success_total", ()): 3 * f,
+             ("vllm:generation_tokens_total", ()): 90 * f}
+        for i, t in enumerate(("pensamiento", "respuesta", "herramienta")):
+            for g in ("vivo", "control"):
+                et = (("grupo", g), ("tramo", t))
+                m[(f"{pre}pasos_total", et)] = (10 + i) * f
+                m[(f"{pre}aceptados_total", et)] = (20 + i) * f
+            m[(f"{pre}tokens_total", (("tramo", t),))] = 30 * f
+        return m
+
+    filas = ve.texto_fase(2, "build_high", lectura(0), lectura(1), 60)
+    assert filas[0].startswith("fase 2       build_high (1:00): 3 pedidos terminados, "
+                               "90 tokens")
+    assert filas[2] == ("fase 2       build_high respuesta: 22 pasos, 42 aceptados, "
+                        "30 tokens")
+
+    trabajo = tmp_path / "trabajo"
+    (trabajo / "node_modules" / "three").mkdir(parents=True)
+    (trabajo / "node_modules" / "three" / "x.js").write_text("x")
+    (trabajo / "src").mkdir()
+    (trabajo / "src" / "escena.js").write_text("abc")
+    (trabajo / "package.json").write_text("{}")
+    destino = tmp_path / "8"
+    assert ve.copiar_trabajo(trabajo, destino) == (2, 5)
+    assert not (destino / "node_modules").exists()
+    with pytest.raises(SystemExit):
+        ve.copiar_trabajo(trabajo, destino)
+
+    # un hijo en segundo plano (como el servidor web que levante el modelo) muere
+    # con el corte del grupo
+    proc = subprocess.Popen(["sh", "-c", "sleep 300 & sleep 300"],
+                            start_new_session=True)
+    texto = ve.cortar_grupo(proc)
+    assert "SIGTERM" in texto and "sin procesos del grupo" in texto, texto
+    try:
+        os.killpg(proc.pid, 0)
+        quedan = True
+    except ProcessLookupError:
+        quedan = False
+    if quedan:
+        os.killpg(proc.pid, signal.SIGKILL)
+    assert not quedan
+
+    # el plan: caracteres de texto de la fase (partes text), no de herramientas
+    ev.write_text("\n".join(json.dumps(x) for x in (
+        {"type": "text", "part": {"type": "text", "text": "a" * 300}},
+        {"type": "tool_use", "part": {"type": "tool", "text": "b" * 900}},
+        {"type": "text", "part": {"type": "text", "text": "c" * 250}})) + "\nroto\n")
+    assert ve.texto_de_eventos(ev) == 550 >= ve.PLAN_MINIMO
+
+    # puerto: ocupado se ve (sin tocar a quien lo tiene); suelto, libre
+    import socket
+
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    s.bind(("::", 0))
+    s.listen(1)
+    ocupado = s.getsockname()[1]
+    try:
+        libre, detalle = ve.puerto_libre(ocupado)
+        assert not libre and "ocupado" in detalle
+    finally:
+        s.close()
+    assert ve.puerto_libre(ocupado)[0]
+
+    # el comando para servir la copia (no se ejecuta)
+    assert ve.comando_servir(destino, 8500) == (
+        f"python3 -m http.server 8500 --bind :: --directory {destino}  (sin "
+        "index.html ni servidor reconocible: revisar)")
+    (destino / "index.html").write_text("<html>")
+    assert ve.comando_servir(destino, 8500) == (
+        f"python3 -m http.server 8500 --bind :: --directory {destino}")
+    (destino / "server.mjs").write_text("")
+    assert ve.comando_servir(destino, 8500) == (
+        f"cd {destino} && npm install && PORT=8500 node server.mjs")
+    (destino / "package.json").write_text(json.dumps({"scripts": {"start": "x"}}))
+    assert ve.comando_servir(destino, 8500) == (
+        f"cd {destino} && npm install && PORT=8500 npm start")
+
+    # procesos con su carpeta de trabajo dentro de la sesion
+    hijo = subprocess.Popen(["sleep", "60"], cwd=trabajo / "src")
+    try:
+        assert hijo.pid in ve.procesos_en(tmp_path)
+    finally:
+        hijo.kill()
+        hijo.wait()
+    assert hijo.pid not in ve.procesos_en(tmp_path)
+    fila("vivo opencode fases ok  pedido Pagoda textual del archivo; plan y luego "
+         "build_high en la misma sesion; texto del plan contado; filas por fase; "
+         "copia sin node_modules y sin pisar; comando para servir; puerto ocupado "
+         "detectado; corte del grupo entero; procesos de la sesion vistos")
+
+
+def test_opencode_aislado_node():
+    """En el aislamiento de opencode estan ``node`` y ``npm`` del sistema; la cache
+    de npm (y la de pip) va a la carpeta de la sesion, que se puede escribir (el
+    home es de solo lectura); el registro de npm responde por la red. No se instala
+    ningun paquete."""
+    import shutil
+    import subprocess
+    import uuid
+
+    import vivo_engine as ve
+
+    home = pathlib.Path.home()
+    raiz = home / ".cache" / f"q4_vivo_prueba_node_{uuid.uuid4().hex[:8]}"
+    try:
+        d = ve.sesion_opencode(raiz, cache=False)
+
+        def corre(sh: str, tope: int = 120) -> subprocess.CompletedProcess:
+            return subprocess.run(ve.comando_aislado(["sh", "-c", sh], raiz, d),
+                                  capture_output=True, text=True, timeout=tope)
+
+        r = corre("node --version && npm --version && command -v node")
+        assert r.returncode == 0, r.stderr[-2000:]
+        version_node, version_npm, ruta_node = r.stdout.split()
+        r = corre("npm config get cache")
+        assert r.returncode == 0 and r.stdout.strip() == str(d["cache"] / "npm"), (
+            r.stdout, r.stderr[-1000:])
+        r = corre(f"mkdir -p {d['cache'] / 'npm'} && touch {d['cache'] / 'npm'}/x "
+                  f"&& echo $PIP_CACHE_DIR")
+        assert r.returncode == 0 and r.stdout.strip() == str(d["cache"] / "pip")
+        r = corre("npm init -y >/dev/null && test -f package.json")
+        assert r.returncode == 0, r.stderr[-1000:]
+        assert (d["trabajo"] / "package.json").is_file()
+        r = corre("npm ping", tope=120)
+        assert r.returncode == 0, r.stderr[-2000:]
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+    fila(f"vivo opencode node ok  en el aislamiento node {version_node} "
+         f"({ruta_node}) y npm {version_npm}; cache de npm y pip en la sesion; "
+         "npm init escribe en trabajo; el registro de npm responde (npm ping)")
+
+
 def test_opencode_aislado():
     """``vivo_engine opencode`` corre opencode con bwrap (``comando_aislado``):
     escribe en su carpeta ``trabajo``; no en el repositorio, ni en el home, ni en el
     /tmp del host; no ve credenciales, la configuracion de los engines ni el socket
     de docker; llega a un servidor local por la red; opencode arranca y lee su
     configuracion (sus agentes)."""
+    import hashlib
     import http.server
+    import json
     import shutil
     import subprocess
     import threading
@@ -2251,18 +2428,35 @@ def test_opencode_aislado():
             assert r.returncode != 0 and not destino.exists(), destino
         corre(f"echo x > /tmp/_aislado_{marca}")
         assert not pathlib.Path(f"/tmp/_aislado_{marca}").exists()
-        ocultos = [home / n for n in (".ssh", ".gnupg", ".docker", ".claude", ".codex",
-                                      ".gemini", ".git-credentials", ".config/gh",
+        ocultos = [home / n for n in (".ssh", ".gnupg", ".docker", ".codex",
+                                      ".claude/.credentials.json", ".claude/projects",
+                                      ".claude/settings.json", ".gemini",
+                                      ".git-credentials", ".config/gh",
                                       "Proyectos/ai/conf/engines", "proyectos")]
         ocultos += [pathlib.Path("/var/run/docker.sock"), pathlib.Path("/run/user")]
         for x in ocultos:
             assert corre(f"test -e {x}").returncode != 0, x
+        # credenciales dentro de la configuracion de opencode: vacias o tapadas
+        for rel in ve.CREDENCIALES_OPENCODE:
+            x = home / rel
+            if x.is_dir():
+                r = corre(f"ls -A {x} | wc -l")
+                assert r.returncode == 0 and r.stdout.strip() == "0", (rel, r.stderr)
+            elif x.exists():
+                r = corre(f"wc -c < {x}")
+                assert r.returncode == 0 and r.stdout.strip() == "0", (rel, r.stderr)
+        # skills de ~/.claude/skills (y los destinos de sus enlaces) se ven igual
+        skills = [s for s in (home / ".claude/skills").glob("*/SKILL.md")]
+        for s in skills:
+            r = corre(f"sha256sum < {s}")
+            assert r.returncode == 0, (s, r.stderr)
+            assert r.stdout.split()[0] == hashlib.sha256(s.read_bytes()).hexdigest()
+        assert corre(f"echo x > {home}/.claude/skills/_x_{marca}").returncode != 0
         r = corre(f"curl -s -o /dev/null -w '%{{http_code}}' "
                   f"http://127.0.0.1:{srv.server_address[1]}/")
         assert r.returncode == 0 and r.stdout == "200", (r.stdout, r.stderr)
         # secreto de opencode: en su ruta se lee el archivo de la sesion (600), no el
         # del usuario (se comparan hashes: ningun contenido va al registro)
-        import hashlib
         import stat
 
         sec = ve.secreto_sesion(raiz.parent / f"{raiz.name}.sec", f"prueba-{marca}")
@@ -2285,16 +2479,32 @@ def test_opencode_aislado():
         assert r.returncode == 0 and "nameserver" in r.stdout, r.stderr
         # servidor propio (--standalone, como opencode run): el servicio de fondo
         # del usuario no se ve
-        r = subprocess.run(ve.comando_aislado([str(ve.OPENCODE), "debug", "agents",
-                                               "--standalone"], raiz, d),
-                           capture_output=True, text=True, timeout=180)
-        assert r.returncode == 0 and "build_high" in r.stdout, r.stderr[-2000:]
+        # los agentes y sus prompts resueltos adentro, iguales a los de afuera (por
+        # hash: ningun prompt ni cabecera va al registro)
+        def prompts(cmd: list[str]) -> dict[str, str]:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            assert r.returncode == 0, r.stderr[-2000:]
+            ag = json.loads(r.stdout)
+            del r
+            return {x["id"]: hashlib.sha256(json.dumps(x.get("system"),
+                                                       sort_keys=True).encode()
+                                            ).hexdigest() for x in ag}
+
+        agentes = [str(ve.OPENCODE), "debug", "agents", "--standalone"]
+        adentro = prompts(ve.comando_aislado(agentes, raiz, d))
+        afuera = prompts(agentes)
+        assert {"plan", "build_high"} <= set(adentro)
+        assert adentro == afuera, sorted(x for x in afuera
+                                         if adentro.get(x) != afuera[x])
     finally:
         srv.shutdown()
         shutil.rmtree(raiz, ignore_errors=True)
     fila(f"vivo opencode aislado ok  escribe en trabajo; repositorio, home y /tmp del "
          f"host no; {len(ocultos)} rutas de credenciales, engines, repositorio y "
-         "sockets ocultas; red local responde; opencode lee sus agentes")
+         f"sockets ocultas; {len(ve.CREDENCIALES_OPENCODE)} credenciales de la "
+         f"configuracion de opencode tapadas; {len(skills)} skills de ~/.claude "
+         f"iguales; red local responde; {len(adentro)} agentes con el prompt igual "
+         "al de afuera (plan y build_high incluidos)")
 
 
 # --- A2: rutas con dos rangos --------------------------------------------------------

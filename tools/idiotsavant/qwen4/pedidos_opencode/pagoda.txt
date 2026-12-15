@@ -1,0 +1,1 @@
+Design and create a very creative, elaborate, and detailed high resolution voxel art scene of a pagoda in a beautiful garden with trees, including some cherry blossoms. Make the scene impressive and varied and use colorful voxels. Use whatever libraries to get this done but make sure I can Access it via http port 8500 in my network via ipv6
