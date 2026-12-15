@@ -259,6 +259,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                                     "(o --simular CORRIDA)"),
     "vivo_informe": Herramienta("vivo/informe.py", False,
                                 "borrador vivo: tabla, eventos, comparar y limpiar"),
+    "vivo_fuera_de_linea": Herramienta("vivo/fuera_de_linea.py", False,
+                                       "borrador vivo: rejilla de tau y adaptador "
+                                       "70/30 fuera de linea sobre una corrida"),
     "vivo_sintetica": Herramienta("vivo/sintetica.py", False,
                                   "borrador vivo: corrida sintetica con el formato "
                                   "real"),

@@ -447,9 +447,22 @@ def aceptacion(obj: Objetivo, filas: np.ndarray, x: np.ndarray, q_ids: np.ndarra
 
 def recorrer(lote, penal: Penal, filas: np.ndarray, tau: np.ndarray, gumbel: np.ndarray,
              cand: np.ndarray | None = None, pares: np.ndarray | None = None,
-             tau_orden: str = "despues", forzar: np.ndarray | None = None):
+             tau_orden: str = "despues", forzar: np.ndarray | None = None,
+             delta: bool = False, cuentas: dict | None = None):
     """Recorrido del borrador sobre ``pares`` (los registrados o los de una variante
     que cambia el estado final) con ``tau`` [R, P].
+
+    Con ``delta`` la variante se expresa como DIFERENCIA sobre lo registrado:
+    mientras el prefijo de la muestra es el registrado, el puntaje (penalizado,
+    antes de filtros y tau) de cada candidato que tambien estaba en lo registrado es
+    ``punt * tau_reg + (s_variante - s_base)``, con ``s_base`` la reconstruccion de
+    lo registrado (cand, pares, tau y prefijo registrados) con el MISMO estado de
+    penalizaciones inferido: el error de la inferencia se cancela en primer orden.
+    Despues se aplican los filtros y la tau de la variante; lo que un filtro dejo en
+    -inf en lo registrado queda -inf. Donde nada cambia (misma tau, mismos
+    candidatos, mismo puntaje reconstruido) sale ``punt`` tal cual: "sin cambios" da
+    la q registrada exacta. Candidatos nuevos (una capa) y posiciones despues de que
+    la muestra se aparta del prefijo registrado: la reconstruccion sola.
 
     Args:
         gumbel: [M, R, P, K] ruido de Gumbel (numeros aleatorios comunes entre
@@ -457,6 +470,8 @@ def recorrer(lote, penal: Penal, filas: np.ndarray, tau: np.ndarray, gumbel: np.
         cand, pares: [R, P, K] y [R, P, K, K]; None = los registrados.
         forzar: [R, P] tokens a elegir en vez de sortear (para reconstruir la q del
             camino realizado).
+        cuentas: si se da, suma ``corregidas``, ``exactas``, ``nuevos`` y
+            ``sin_prefijo`` (posiciones x muestra; candidatos nuevos).
 
     Returns:
         (x [M, R, P] tokens, logq [M, R, P, K], punt [M, R, P, K]).
@@ -464,8 +479,10 @@ def recorrer(lote, penal: Penal, filas: np.ndarray, tau: np.ndarray, gumbel: np.
     M = gumbel.shape[0]
     R = len(filas)
     p = penal.params.fila(filas)
-    cand = lote["cand"][filas].astype(np.int64) if cand is None else cand
-    pares = lote["pares"][filas].astype(F32) if pares is None else pares
+    cand_reg = lote["cand"][filas].astype(np.int64)
+    pares_reg = lote["pares"][filas].astype(F32)
+    cand = cand_reg if cand is None else cand
+    pares = pares_reg if pares is None else pares
     NP, K = cand.shape[1], cand.shape[2]
     act = penal.activa[filas]
     flag0 = np.zeros((R, NP, K), bool)
@@ -473,6 +490,19 @@ def recorrer(lote, penal: Penal, filas: np.ndarray, tau: np.ndarray, gumbel: np.
     if act.any():
         f, c = penal.base(filas[act], cand[act])
         flag0[act], n0[act] = f, c
+    if delta:
+        borr = lote["borr"][filas].astype(np.int64)
+        tau_reg = lote.meta["tau"][filas].astype(F32)
+        punt = lote["punt"][filas].astype(F32)
+        flag0r = np.zeros((R, NP, K), bool)
+        n0r = np.zeros((R, NP, K), np.int64)
+        if act.any():
+            f, c = penal.base(filas[act], cand_reg[act])
+            flag0r[act], n0r[act] = f, c
+        prev_r = np.concatenate([np.zeros((R, 1), np.int64),
+                                 _indice(cand_reg, borr)[:, :-1]], 1)
+        ya_r = _antes_propuesto(cand_reg, borr)
+        igual = np.ones((M, R), bool)   # prefijo de la muestra == registrado
     x = np.zeros((M, R, NP), np.int64)
     logq = np.zeros((M, R, NP, K))
     puntos = np.zeros((M, R, NP, K), F32)
@@ -493,11 +523,49 @@ def recorrer(lote, penal: Penal, filas: np.ndarray, tau: np.ndarray, gumbel: np.
         s = penalizar(s.reshape(M * R, K), fl.reshape(M * R, K), n.reshape(M * R, K),
                       rep, frec, pres)
         tj = np.tile(tau[:, j], M).astype(F32)[:, None]
+        if delta:
+            # reconstruccion de lo registrado en j (prefijo registrado), mismo estado
+            sb = pares_reg[np.arange(R), j, prev_r[:, j]]
+            nb = n0r[:, j] + ya_r[:, j]
+            sb = penalizar(sb, flag0r[:, j] | (nb > 0), nb, p.rep, p.frec, p.pres)
+            pj = punt[:, j]
+            reg_pre = pj * tau_reg[:, j, None]          # -inf donde se filtro
+            base_full = np.where(np.isfinite(reg_pre), reg_pre, sb)
+            eq = cj[:, :, None] == cand_reg[:, j][:, None, :]   # [R, K, K]
+            hay = eq.any(-1)
+            # misma posicion primero (candidatos repetidos, p. ej. relleno)
+            idx = np.where(cj == cand_reg[:, j], np.arange(K)[None], eq.argmax(-1))
+            sv = s.reshape(M, R, K)
+            sbi = np.take_along_axis(sb, idx, 1)[None]
+            with np.errstate(invalid="ignore"):
+                # iguales (tambien -inf contra -inf): delta 0 exacto; sin
+                # referencia finita: la reconstruccion
+                dlt = np.where((sv == sbi) | (np.isnan(sv) & np.isnan(sbi)),
+                               F32(0.0), sv - sbi)
+                corr = np.where(np.isfinite(sbi), np.take_along_axis(
+                    base_full, idx, 1)[None] + dlt, sv)
+            muerto = hay & ~np.isfinite(np.take_along_axis(reg_pre, idx, 1))
+            usar = igual[..., None] & hay[None]
+            s = np.where(usar, corr, s.reshape(M, R, K)).reshape(M * R, K)
         if tau_orden == "antes":
             s = filtrar(s / tj, temp, tk, tp, mp)
         else:
             s = filtrar(s, temp, tk, tp, mp) / tj
         s = s.reshape(M, R, K).astype(F32)
+        if delta:
+            s = np.where(igual[..., None] & muerto[None], NEG, s)
+            exacta = igual & ((tau[:, j] == tau_reg[:, j])
+                              & (cj == cand_reg[:, j]).all(-1))[None] & \
+                (dlt == 0).all(-1)
+            s = np.where(exacta[..., None], pj[None], s)
+            if cuentas is not None:
+                cuentas["exactas"] = cuentas.get("exactas", 0) + int(exacta.sum())
+                cuentas["corregidas"] = cuentas.get("corregidas", 0) + int(
+                    (igual & ~exacta).sum())
+                cuentas["sin_prefijo"] = cuentas.get("sin_prefijo", 0) + int(
+                    (~igual).sum())
+                cuentas["nuevos"] = cuentas.get("nuevos", 0) + int(
+                    (igual[..., None] & ~hay[None]).sum())
         lq = _lq(s, p.temp)
         greedy = (p.temp == 0)[None, :, None]
         if forzar is not None:
@@ -511,6 +579,8 @@ def recorrer(lote, penal: Penal, filas: np.ndarray, tau: np.ndarray, gumbel: np.
         logq[:, :, j] = lq
         puntos[:, :, j] = s
         prev = elegido
+        if delta:
+            igual = igual & (x[:, :, j] == borr[None, :, j])
     return x, logq, puntos
 
 

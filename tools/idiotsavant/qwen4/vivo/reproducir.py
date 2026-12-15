@@ -38,6 +38,8 @@ from vivo.estado import NT, TRAMOS, Estado, Orden, Registro, \
 GRUPOS = ("vivo", "control")
 SIN_H5 = tuple(n for n in leer.PASOS if n != "h5")
 APROX = [
+    "variantes como diferencia sobre la q registrada (punt): el error del estado de "
+    "penalizaciones inferido se cancela en primer orden; sin cambios = la q registrada",
     "estado de penalizaciones inferido de punt/pares y de la historia de la captura "
     "(prompt: se supone afuera)",
     "p del modelo con sus 16 mayores logits; masa de afuera = 0 si min_p/top_k no la "
@@ -107,9 +109,11 @@ class Contexto:
     def __init__(self, lote: leer.Lote, tau_orden: str = "despues",
                  cabeza=None, vocab: str = "reducido",
                  anclas_: np.ndarray | None = None, tope_peso: float | None = None,
-                 min_ess: float | None = None) -> None:
+                 min_ess: float | None = None, delta: bool = True) -> None:
         from vivo.cabeza import anclas
 
+        # variantes como diferencia sobre la q registrada (``B.recorrer``)
+        self.delta = delta
         cfg = _config_reproductor() if tope_peso is None or min_ess is None else {}
         self.tope_peso = float(tope_peso if tope_peso is not None
                                else cfg.get("tope_peso", TOPE_PESO))
@@ -203,7 +207,8 @@ def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
                 cand[con], pares[con] = c2, p2
                 metodo[con] = 2
         met[filas] = metodo
-        peso[filas], el_v[filas] = importancia(ctx, filas, tau, cand, pares)
+        peso[filas], el_v[filas] = importancia(ctx, filas, tau, cand, pares,
+                                               info.setdefault("delta_camino", {}))
         if M == 0:  # solo importancia: las cotas del recorrido quedan en nan
             el[filas] = elr[filas] = dv[filas] = np.nan
             pm[filas] = np.nan
@@ -211,7 +216,8 @@ def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
         g = B.gumbel(semilla, m["paso"][filas], m["pedido"][filas], M, NP,
                      cand.shape[2])
         x, logq, _ = B.recorrer(ctx.lote, ctx.penal, filas, tau, g, cand, pares,
-                                ctx.tau_orden)
+                                ctx.tau_orden, delta=ctx.delta,
+                                cuentas=info.setdefault("delta", {}))
         R = len(filas)
         borr = ctx.lote["borr"][filas].astype(np.int64)
         dif = x != borr[None]
@@ -237,7 +243,7 @@ def _valor(ids, val, tok):
     return v, hay
 
 
-def importancia(ctx: Contexto, filas, tau, cand, pares):
+def importancia(ctx: Contexto, filas, tau, cand, pares, cuentas=None):
     """Valor de una variante sobre el camino REGISTRADO (los tokens que el borrador
     sorteo de verdad, con la p del modelo condicionada a ese prefijo, conocida).
 
@@ -266,7 +272,8 @@ def importancia(ctx: Contexto, filas, tau, cand, pares):
     borr = ctx.lote["borr"][filas].astype(np.int64)
     n = m["n_prop"][filas].astype(np.int64)
     _, lqv, sv = B.recorrer(ctx.lote, ctx.penal, filas, tau, np.zeros((1, R, NP, K)),
-                            cand, pares, ctx.tau_orden, forzar=borr)
+                            cand, pares, ctx.tau_orden, forzar=borr,
+                            delta=ctx.delta, cuentas=cuentas)
     lqv, sv = lqv[0], sv[0]
     candr = ctx.lote["cand"][filas].astype(np.int64)
     lqr = B.q_de_puntajes(ctx.lote["punt"][filas], m["temp"][filas])
@@ -355,6 +362,18 @@ def _juntar_ess(lista: list[dict | None]) -> dict:
     return out
 
 
+def _sumar_cuentas(info: dict) -> dict:
+    """Suma las cuentas de ``B.recorrer(delta=True)`` de varios fragmentos."""
+    out: dict = {}
+    for k, lista in info.items():
+        tot: dict = {}
+        for d in lista:
+            for c, v in (d or {}).items():
+                tot[c] = tot.get(c, 0) + v
+        out[k] = tot
+    return out
+
+
 def _fmt_ess(d: dict) -> str:
     partes = [f"{tn} {v['ess']:.0f}/{v['n']}" for tn, v in d["ess"].items()]
     return ("ESS " + ", ".join(partes) if partes else "sin ESS") + (
@@ -423,6 +442,58 @@ def escribir_serie(reg: Registro, meta, el, pm, segundos: float,
 # --- fidelidad ------------------------------------------------------------------------
 
 
+def _diagnostico(ctx: Contexto, filas, tv, dentro) -> dict:
+    """De donde viene el error de reconstruir la q registrada (``tv`` [R, P], sin
+    ``delta``): por tramo, por posicion, posiciones con el estado de penalizaciones
+    de todos los candidatos vivos inferido exacto (desde punt/pares) contra las que
+    usan la historia, y si la historia de la captura (lo emitido antes por el mismo
+    pedido) alcanza para el estado: entre los candidatos inferidos exactos, cuantos
+    tienen la marca de penalizacion sin aparecer en esa historia (prompt o salida de
+    antes de la captura: no se registra)."""
+    m = ctx.meta
+    out: dict = {}
+    tr = m["tramo"][filas]
+    out["tv_por_tramo"] = {tn: round(float(tv[(tr == t)[:, None] & dentro].mean()), 4)
+                           for t, tn in enumerate(TRAMOS)
+                           if ((tr == t)[:, None] & dentro).any()}
+    out["tv_por_posicion"] = [round(float(tv[:, j][dentro[:, j]].mean()), 4)
+                              for j in range(tv.shape[1]) if dentro[:, j].any()]
+    pn = ctx.penal
+    vivo_c = np.isfinite(ctx.lote["punt"][filas].astype(np.float32))
+    sab = pn.sabido[filas]
+    todo = (sab | ~vivo_c).all(-1) & dentro
+    falta = ~(sab | ~vivo_c).all(-1) & dentro
+    out["tv_estado_inferido"] = {
+        "posiciones": int(todo.sum()),
+        "tv": round(float(tv[todo].mean()), 4) if todo.any() else None}
+    out["tv_estado_de_historia"] = {
+        "posiciones": int(falta.sum()),
+        "tv": round(float(tv[falta].mean()), 4) if falta.any() else None}
+    n_ok = n_prompt = n_cuenta = 0
+    for a, f in enumerate(filas):
+        h = pn._hist[f]
+        if h is None:
+            continue
+        s = sab[a]
+        for j, k in zip(*np.nonzero(s)):
+            c = h.get(int(pn.cand[f, j, k]), 0)
+            fl = bool(pn.flag[f, j, k])
+            if fl and c == 0:
+                n_prompt += 1
+            elif fl != (c > 0) or (pn.params.frec[f] != 0 or pn.params.pres[f] != 0) \
+                    and c != pn.cuenta[f, j, k]:
+                n_cuenta += 1
+            else:
+                n_ok += 1
+    tot = max(n_ok + n_prompt + n_cuenta, 1)
+    out["historia_vs_inferido"] = {
+        "candidatos": n_ok + n_prompt + n_cuenta,
+        "coincide": round(n_ok / tot, 4),
+        "marca_sin_historia": round(n_prompt / tot, 4),
+        "cuenta_distinta": round(n_cuenta / tot, 4)}
+    return out
+
+
 def fidelidad(ctx: Contexto, n: int, semilla: int) -> dict:
     """Cuanto se aparta la reconstruccion de lo registrado, en ``n`` filas al azar."""
     rng = np.random.default_rng(semilla)
@@ -432,18 +503,23 @@ def fidelidad(ctx: Contexto, n: int, semilla: int) -> dict:
     filas = np.sort(rng.choice(val, min(n, len(val)), replace=False))
     m = ctx.meta
     borr = ctx.lote["borr"][filas].astype(np.int64)
-    _, logq, _ = B.recorrer(ctx.lote, ctx.penal, filas, m["tau"][filas].astype(
-        np.float32), np.zeros((1, *ctx.lote["cand"][filas].shape)),
-        tau_orden=ctx.tau_orden,
-        forzar=borr)
-    q1 = np.exp(logq[0])
     q2 = np.exp(B.q_de_puntajes(ctx.lote["punt"][filas], m["temp"][filas]))
-    tv = 0.5 * np.abs(q1 - q2).sum(-1)
+    tvs = {}
+    for d in (False, True):
+        _, logq, _ = B.recorrer(ctx.lote, ctx.penal, filas, m["tau"][filas].astype(
+            np.float32), np.zeros((1, *ctx.lote["cand"][filas].shape)),
+            tau_orden=ctx.tau_orden, forzar=borr, delta=d)
+        with np.errstate(invalid="ignore"):
+            tvs[d] = 0.5 * np.nan_to_num(np.abs(np.exp(logq[0]) - q2)).sum(-1)
+    tv = tvs[False]
+    dentro = np.arange(tv.shape[1])[None] < m["n_prop"][filas][:, None]
     out = {"filas": int(len(filas)),
-           "q_recorrido_vs_punt_tv_media": float(tv.mean()),
-           "q_recorrido_vs_punt_tv_max": float(tv.max()),
+           "q_recorrido_vs_punt_tv_media": float(tv[dentro].mean()),
+           "q_recorrido_vs_punt_tv_max": float(tv[dentro].max()),
+           "q_delta_vs_punt_tv_max": float(tvs[True][dentro].max()),
            "penal_activa": float(ctx.penal.activa[filas].mean()),
            "cola_desconocida": float((~ctx.obj.cola_conocida[filas]).mean())}
+    out.update(_diagnostico(ctx, filas, tv, dentro))
     cab = ctx.cabeza
     if cab is not None and "h5" in ctx.lote.datos:
         from vivo import cabeza as C
@@ -532,6 +608,7 @@ def principal(a) -> dict:
           f"{sum(f.n for f in frs)} filas; variante "
           f"{'registrada' if estado is None else estado.a_json()}", flush=True)
     metas, reales, sin_c, var, info_t = [], [], [], [], {}
+    info_sc: dict = {}
     fid = None
     for fr in frs:
         lote = c.lote(nombres, [fr])
@@ -544,9 +621,11 @@ def principal(a) -> dict:
         if not len(lote):
             continue
         ctx = Contexto(lote, a.tau_orden, cabeza, a.vocab, tope_peso=a.tope_peso,
-                       min_ess=a.min_ess)
+                       min_ess=a.min_ess, delta=not a.sin_delta)
         r0 = evaluar_real(ctx)
-        r1, _ = evaluar(ctx, None, a.mc, a.semilla)
+        r1, i1 = evaluar(ctx, None, a.mc, a.semilla)
+        for k_ in ("delta", "delta_camino"):
+            info_sc.setdefault(k_, []).append(i1.get(k_, {}))
         if estado is not None:
             r2, info = evaluar(ctx, estado, a.mc, a.semilla)
             for k, v in info.items():
@@ -614,6 +693,15 @@ def principal(a) -> dict:
         resumen[f"sin_cambios_{k}"] = di
         print(f"fila reproducir sin cambios ({k}, camino registrado) {_fmt(di)} real;"
               f" {_fmt_ess(di)}", flush=True)
+        if k == "importancia":
+            da = dif_pareada(np.concatenate([r.cota(k) for r in sin_c])[val],
+                             el0[val], ped[val])
+            resumen["sin_cambios_importancia_vs_autocontrol"] = da
+            resumen["sin_cambios_delta"] = info_sc
+            print(f"fila reproducir sin cambios (importancia) contra autocontrol: "
+                  f"dif {da['dif']:+.6f} (tiene que ser 0 con la q registrada); "
+                  f"delta {'si' if not a.sin_delta else 'no'}, posiciones "
+                  f"{_sumar_cuentas(info_sc)}", flush=True)
     cols = {"real": real, "autocontrol": el0, "sin_cambios": el1}
     pms = {"real": np.stack([(real > j) for j in range(P)], 1).astype(np.float64),
            "autocontrol": pm0}
@@ -681,6 +769,9 @@ def argumentos(argv=None):
                     help="recorte del peso de importancia ([reproductor] del TOML)")
     ap.add_argument("--min-ess", type=float, default=None,
                     help="tamano efectivo minimo para concluir ([reproductor])")
+    ap.add_argument("--sin-delta", action="store_true",
+                    help="variantes reconstruidas enteras, no como diferencia sobre "
+                    "la q registrada (para medir el error de reconstruccion)")
     ap.add_argument("--fidelidad", type=int, default=200,
                     help="filas al azar para medir la reconstruccion (0 = no)")
     ap.add_argument("--fidelidad-cabeza", action="store_true",

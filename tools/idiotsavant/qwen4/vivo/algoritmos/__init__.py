@@ -98,6 +98,8 @@ class Historia:
         if not self.ventanas:
             return None
         vs = self.ventanas
+        if len(vs) == 1:  # sin copiar (una sola ventana: fuera de linea)
+            return vs[0]
         an = None
         if all(x.anclas is not None for x in vs):
             an = np.concatenate([x.anclas for x in vs])
