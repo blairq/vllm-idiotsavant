@@ -29,23 +29,37 @@ proyectos largos (días), sin cambiar la distribución de salida del modelo.
 
 ## Etapas
 
-### Etapa 1 — Memoria corta de lo ya emitido (sin entrenar)
+### Etapa 1 — Más peso a lo ya emitido (sin entrenar)
 
-Una ventana por pedido con los últimos tokens aceptados (3 o 4 líneas, del orden de
-128 tokens), en la placa; se llena sola y se vacía con el pedido. En cada posición
-del borrador: si las últimas 1–2 palabras ya aparecieron juntas en la ventana, se le
-sube el puntaje a la que vino después. Es un n-grama para el borrador.
+Una ventana por pedido con los últimos tokens emitidos (del orden de 256; hasta
+2.048), en la placa; se llena sola y se vacía con el pedido. En la cabeza del
+borrador, antes de elegir los 16 candidatos, se le suma un empujón al puntaje de
+toda palabra que esté en la ventana (plano o decayendo con la distancia).
 
 - Sin entrenamiento: un empujón por tramo y posición, ajustable en caliente.
+- Las palabras entran a los 16 con su puntaje real más el empujón.
 - Exacto: el empujón entra antes del sorteo, y la q sorteada es la que usa el rechazo.
 - Con el empujón en cero, mismos bits que sin la pieza.
-- Se evalúa en vivo (rápido de ver) y sobre las capturas ya guardadas.
+- Riesgo: sube también a las palabras equivocadas de la ventana.
 
-### Etapa 2 — Una capa chica que mira la ventana
+Medido antes de elegir esta forma (Pagoda, 126 mil filas): de los rechazos con la
+correcta fuera de los 16, estaba en los últimos 20 / 128 / 512 / 2.000 tokens en
+9,6 / 20,4 / 27,7 / 32,4 % (herramienta) y 5,2 / 15,7 / 25,0 / 34,5 %
+(pensamiento); dentro de los 16 y perdiendo, la mitad estaba en los últimos 128.
 
-En lugar de la regla fija, una atención mínima sobre la ventana: busca qué de lo
-reciente se parece a donde está parado el borrador y empuja lo que vino después.
-Los pesos son pocos y se entrenan.
+Descartado para esta etapa: el n-grama («la palabra que siguió la última vez»). En
+herramienta acierta el 6,9 % de los rechazos y propone otra palabra en el 14,7 % de
+los pasos aceptados; en pensamiento acierta 1,7 %. Además obliga a tocar el kernel
+del recorrido y a inventar el puntaje de la palabra que entra.
+
+### Etapa 2 — Un decisor chico sobre la ventana
+
+En lugar del empujón igual para todas, una pieza entrenada que evalúa el estado del
+borrador y puntúa en paralelo las opciones cerradas (las palabras de la ventana, más
+«ninguna»), con probabilidades calibradas: empuja fuerte cuando está segura y se
+abstiene cuando no. La calibración es la aceptación: el rechazo acepta en la medida
+en que la probabilidad del borrador coincide con la del modelo objetivo. La misma
+idea sirve para decidir cuántas posiciones proponer en cada paso.
 
 ### Etapa 3 — Entrenamiento continuo (el «borrador vivo»)
 
