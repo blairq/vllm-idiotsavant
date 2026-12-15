@@ -351,7 +351,13 @@ def _sp(**extra):
 
 @pytest.mark.parametrize("P", [5, 7])
 def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
-    from vllm.idiotsavant.vivo import captura, control, corrida, opciones
+    from vllm.idiotsavant.vivo import (
+        captura,
+        control,
+        corrida,
+        opciones,
+        rechazo_kernel,
+    )
 
     g = torch.Generator().manual_seed(1)
     spec = _borrador_falso(p=P)
@@ -398,15 +404,23 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
     for e in (0, 2):
         for s in range(P):
             dl[e, s, cache[e, s]] = torch.randn(16, generator=g)
-    dl[0, 0, 999] = 0.5   # entrada vieja fuera de los 16: entra en obj_q_lse
+    dl[0, 0, 999] = 0.5   # entrada vieja fuera de los 16: entra en bor_lse
     temp = torch.tensor([0.6, 1.0, 0.6, 1.0])
     semillas = torch.tensor([111, 0, 222, 0])
-    for e, sl, smp_, ns_ in ((0, slice(0, V), smp2[:1], 3), (2, slice(V, 2 * V),
-                                                             smp2[1:], V)):
+    rch_ref = {}
+    for e, slot, sl, smp_, ns_ in ((0, 0, slice(0, V), smp2[:1], 3),
+                                   (2, 1, slice(V, 2 * V), smp2[1:], V)):
+        args = (dl, torch.tensor([0] + p1["borr"][slot].tolist()),
+                torch.tensor([e], dtype=torch.int32),
+                torch.full((V,), e, dtype=torch.int32),
+                torch.arange(V, dtype=torch.int32), 3 + torch.arange(V), temp,
+                semillas, P, True)
         v.rechazo(proc2[sl], smp_, torch.tensor([ns_], dtype=torch.int32), cu_tramo,
-                  VB, dl, torch.full((V,), e, dtype=torch.int32),
-                  torch.arange(V, dtype=torch.int32), 3 + torch.arange(V), temp,
-                  semillas)
+                  VB, *args)
+        # lo mismo, directo: el enganche lleva c, R y u de medir a la fila
+        rch_ref[e] = rechazo_kernel.medir(proc2[sl], args[0], args[1], cu_tramo,
+                                          args[5], args[2], args[3], args[4],
+                                          temp, semillas, P, True)
     v.verificado(ib2, smp2, torch.tensor([3, V]), vivos)
     p2 = _proponer(v, spec, ib2, g, vivos, pen)
     # paso 3: B termino con 1 salida contada por el planificador (su fila sale al
@@ -493,7 +507,7 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
     assert np.isnan(a["obj_lse"][2]).all() and np.isnan(a["obj_emit"][2]).all()
     # candidatos: log p procesada en cand (contra la referencia), salvo el paso 1 de
     # B (ids del cache distintos de cand: NaN); q: logsumexp(draft_logits / temp)
-    assert a["obj_cand_lp"].shape[1:] == (P, 16) and a["obj_q_lse"].shape[1:] == (P,)
+    assert a["obj_cand_lp"].shape[1:] == (P, 16) and a["bor_lse"].shape[1:] == (P,)
     for fila_, filas, e, slot in ((0, slice(V, 2 * V), 2, 1), (1, slice(0, V), 0, 0)):
         x = proc2[filas, :VB].double()
         lse_ref = torch.logsumexp(x, -1)
@@ -506,12 +520,21 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
                 assert np.allclose(a["obj_cand_lp"][fila_][j], ref, rtol=0,
                                    atol=1e-4), (fila_, j)
             q_ref = torch.logsumexp(dl[e, j].double() / temp[e].double(), -1)
-            assert abs(float(a["obj_q_lse"][fila_][j]) - float(q_ref)) < 1e-4
-        assert a["obj_semilla"][fila_] == int(semillas[e])
-        assert a["obj_pos"][fila_].tolist() == list(range(3, 3 + V))
+            assert abs(float(a["bor_lse"][fila_][j]) - float(q_ref)) < 1e-4
+        # c, R y u del paso j: los de medir sobre el mismo tramo (bits), R en NaN
+        # en el ultimo paso, u en (0, 1]
+        for nombre, ref_ in zip(("rch_c", "rch_r", "rch_u"), rch_ref[e]):
+            assert np.array_equal(a[nombre][fila_], ref_[:P].numpy(),
+                                  equal_nan=True), (nombre, fila_)
+        assert np.isnan(a["rch_r"][fila_][P - 1])
+        assert np.isfinite(a["rch_r"][fila_][:P - 1]).all()
+        assert np.all(a["rch_c"][fila_] <= 0)
+        assert np.all((a["rch_u"][fila_] > 0) & (a["rch_u"][fila_] <= 1))
     assert np.all(np.nan_to_num(a["obj_cand_lp"][:2], nan=-1.0) <= 1e-6)
     assert v.estado()["cand_distintos"] == 1
-    assert np.isnan(a["obj_cand_lp"][2]).all() and a["obj_semilla"][2] == -1
+    assert np.isnan(a["obj_cand_lp"][2]).all()
+    for nombre in ("bor_lse", "rch_c", "rch_r", "rch_u"):
+        assert np.isnan(a[nombre][2]).all(), nombre
     # el revisor acepta las formas nuevas (opcionales)
     import vivo_revisar_corrida as vr
 
@@ -560,7 +583,7 @@ def test_rechazo_recibe_los_logits_procesados(monkeypatch):
     from vllm.idiotsavant.vivo import control
     from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rs
 
-    recibido, al_kernel = [], []
+    recibido, al_kernel, kw_kernel = [], [], []
 
     class _Rec:
         def rechazo(self, *args):
@@ -568,6 +591,7 @@ def test_rechazo_recibe_los_logits_procesados(monkeypatch):
 
     def _rejection_sample(target_logits, *a, **k):
         al_kernel.append(target_logits)
+        kw_kernel.append(k)
         return torch.tensor([[5, 6, -1]]), torch.tensor([2], dtype=torch.int32)
 
     temp, seeds = torch.tensor([0.6, 0.7]), torch.tensor([3, 4])
@@ -579,7 +603,8 @@ def test_rechazo_recibe_los_logits_procesados(monkeypatch):
         logprobs_mode="raw_logprobs", use_fp64_gumbel=False)
     r = object.__new__(rs.RejectionSampler)
     r.sampler, r.num_speculative_steps = sampler, 2
-    r.enable_adaptive_verification = r.use_block_verification = False
+    # el camino del Qwen4: rejection_sample_method "block" (servir_q4.sh)
+    r.enable_adaptive_verification, r.use_block_verification = False, True
     r.synthetic_conditional_rates = None
     monkeypatch.setattr(rs, "rejection_sample", _rejection_sample)
     monkeypatch.setattr(rs._vivo, "ACTIVO", True)
@@ -596,15 +621,20 @@ def test_rechazo_recibe_los_logits_procesados(monkeypatch):
     pos = torch.tensor([7, 8, 9])
     r._verify_in_chunks(logits, ib, dl, torch.tensor([0, 5, 6]), pos, 1 << 20, -1)
     assert len(recibido) == 1 and len(al_kernel) == 1
-    proc, smp, ns, cu, vocab, dl_, est, paso, pos_, t, s = recibido[0]
+    (proc, smp, ns, cu, vocab, dl_, ds, idx_, est, paso, pos_, t, s, pasos,
+     block) = recibido[0]
     assert proc is al_kernel[0] and torch.equal(proc, logits * 2 + 1)
+    assert ds.tolist() == [0, 5, 6] and idx_.tolist() == [1]
+    assert pasos == 2 and block is True
+    assert kw_kernel[0]["use_block_verification"] is True
     assert smp.tolist() == [[5, 6, -1]] and ns.tolist() == [2]
     assert cu.tolist() == [0, 3] and vocab == 10 and dl_ is dl
     assert est.tolist() == [1, 1, 1] and paso.tolist() == [0, 1, 2]
     assert pos_.tolist() == [7, 8, 9] and t is temp and s is seeds
     fila("vivo rechazo ok  el enganche recibe el tensor procesado que va al kernel "
          "de rechazo (no los logits crudos), vocab recortado al de draft_logits, "
-         "pedido, paso, pos, temperatura y semillas del tramo")
+         "draft_sampled, pedido, paso, pos, temperatura y semillas del tramo, con "
+         "verificacion block (la del Qwen4)")
 
 
 def test_fragmentos_cola_y_npy(tmp_path):
@@ -1608,6 +1638,86 @@ def _log1p_en_el_interprete(monkeypatch):
     from vllm.v1.worker.gpu.sample import gumbel
 
     monkeypatch.setattr(gumbel, "tldevice", types.SimpleNamespace(log1p=_log1p))
+
+
+def test_rechazo_block_c_r_u(_log1p_en_el_interprete, monkeypatch):
+    """``rechazo_kernel.medir`` (camino ``block``, el del Qwen4: ``servir_q4.sh``)
+    contra una referencia en float64 (c y R) y contra el propio ``rejection_sample``
+    en el interprete: con su c, R y u, la regla del kernel (L = mayor i con
+    u_i <= h_i) da los aceptados que dio el kernel, pedido por pedido."""
+    from vllm.idiotsavant.vivo import rechazo_kernel
+    from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils as rsu
+
+    import vivo_revisar_corrida as vr
+
+    monkeypatch.setattr(rsu, "tldevice", types.SimpleNamespace(log1p=_log1p))
+    V, P, K = 64, 4, 16
+    drafts = [4, 4, 2, 3]
+    total_ok = 0
+    for semilla in range(6):
+        g = torch.Generator().manual_seed(semilla)
+        n = len(drafts)
+        cu = torch.tensor(np.concatenate([[0], np.cumsum(np.add(drafts, 1))]),
+                          dtype=torch.int32)
+        filas = int(cu[-1])
+        idx = torch.tensor([3, 0, 2, 1], dtype=torch.int32)
+        temp = torch.tensor([0.7, 1.0, 0.8, 0.6])
+        seeds = torch.randint(0, 2**31, (4,), generator=g)
+        # draft_logits como los deja el cache: -inf salvo K candidatos por paso
+        dl = torch.full((4, P, V), float("-inf"))
+        for e in range(4):
+            for s in range(P):
+                ids = torch.randperm(V, generator=g)[:K]
+                dl[e, s, ids] = 2 * torch.randn(K, generator=g)
+        # la propuesta: sorteada de q (el borrador); el objetivo, parecido a q
+        ds = torch.zeros(filas, dtype=torch.int64)
+        tgt = torch.randn(filas, V, generator=g)
+        exp_idx = torch.zeros(filas, dtype=torch.int32)
+        exp_pos = torch.zeros(filas, dtype=torch.int32)
+        for r_ in range(n):
+            e, a = int(idx[r_]), int(cu[r_])
+            for j in range(drafts[r_] + 1):
+                exp_idx[a + j], exp_pos[a + j] = e, j
+                if j < drafts[r_]:
+                    q = torch.softmax(dl[e, j] / temp[e], -1)
+                    ds[a + j + 1] = torch.multinomial(q, 1, generator=g)
+                    tgt[a + j] += torch.nan_to_num(dl[e, j] / temp[e], neginf=-3.0)
+        pos = (torch.arange(filas) + 10 * semilla).to(torch.int64)
+        smp, ns = rsu.rejection_sample(tgt, dl, ds, cu, pos, idx, exp_idx, exp_pos,
+                                       temp, seeds, P, use_block_verification=True)
+        c, R, u = rechazo_kernel.medir(tgt, dl, ds, cu, pos, idx, exp_idx, exp_pos,
+                                       temp, seeds, P, True)
+        cP, RP, uP = (torch.full((n, P), float("nan")) for _ in range(3))
+        for r_ in range(n):
+            e, a, nd = int(idx[r_]), int(cu[r_]), drafts[r_]
+            cP[r_, :nd] = c[a:a + nd]
+            RP[r_, :nd], uP[r_, :nd] = R[a:a + nd], u[a:a + nd]
+            assert torch.isnan(c[a + nd]) and torch.isnan(R[a + nd])  # fila extra
+            assert torch.isnan(R[a + nd - 1])                         # ultimo paso
+            assert ((u[a:a + nd] > 0) & (u[a:a + nd] <= 1)).all()
+            lp = torch.log_softmax(tgt[a:a + nd + 1].double(), -1)
+            lq = torch.log_softmax(dl[e, :nd].double() / float(temp[e]), -1)
+            cref = 0.0
+            for i in range(nd):
+                d = int(ds[a + i + 1])
+                cref = min(cref + float(lp[i, d] - lq[i, d]), 0.0)
+                assert abs(float(c[a + i]) - cref) < 1e-4, (semilla, r_, i)
+                if i < nd - 1:
+                    res = (np.exp(cref) * lp[i + 1].exp() - lq[i + 1].exp()).clamp(
+                        min=0).sum()
+                    assert abs(float(R[a + i]) - float(res)) < 1e-4, (semilla, r_, i)
+        L = vr.aceptados_block(cP.numpy(), RP.numpy(), uP.numpy(), np.array(drafts))
+        assert L.tolist() == (ns - 1).tolist(), (semilla, L, ns)
+        total_ok += n
+    # la cuenta de ids repetidos del revisor: solo en posiciones verificadas
+    cnd = np.tile(np.arange(16), (3, 2, 1))
+    cnd[1, 1, 5] = cnd[1, 1, 6]
+    cnd[2, 0, 0] = cnd[2, 0, 15]
+    assert vr.candidatos_repetidos(cnd, np.array([2, 1, 1])).tolist() == [
+        False, False, True]
+    fila(f"vivo block ok  c y R de rechazo_kernel contra la referencia en float64; "
+         f"con su u, la regla de _rejection_kernel da los aceptados del kernel en "
+         f"{total_ok} pedidos de 6 lotes (pasos 4, 4, 2, 3)")
 
 
 class _Recorrido:

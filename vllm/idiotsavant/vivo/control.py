@@ -308,9 +308,10 @@ class Vivo:
                 "obj_emit": ((mr * self.NV,), torch.float32),
                 "obj_cand_lp": ((mr * self.NV, K), torch.float32),
                 "obj_cand_ids": ((mr * self.NV, K), torch.int32),
-                "obj_q_lse": ((mr * self.NV,), torch.float32),
-                "obj_semilla": ((mr * self.NV,), torch.int64),
-                "obj_pos": ((mr * self.NV,), torch.int64),
+                "bor_lse": ((mr * self.NV,), torch.float32),
+                "rch_c": ((mr * self.NV,), torch.float32),
+                "rch_r": ((mr * self.NV,), torch.float32),
+                "rch_u": ((mr * self.NV,), torch.float32),
             }, RANURAS_COPIA)
             self.escribir_ficha()
             atexit.register(self.cerrar)
@@ -501,28 +502,33 @@ class Vivo:
 
     def rechazo(self, procesados: torch.Tensor, sampled: torch.Tensor,
                 num_sampled: torch.Tensor, cu: torch.Tensor, vocab: int,
-                draft_logits: torch.Tensor | None, req_state: torch.Tensor,
+                draft_logits: torch.Tensor | None, draft_sampled: torch.Tensor,
+                idx_mapping: torch.Tensor, req_state: torch.Tensor,
                 paso: torch.Tensor, pos: torch.Tensor, temperatura: torch.Tensor,
-                semillas: torch.Tensor) -> None:
+                semillas: torch.Tensor, num_pasos: int, block: bool) -> None:
         """Un tramo de ``RejectionSampler._verify``, con los mismos tensores que
         recibe ``rejection_sample``: ``procesados`` [filas, V] (despues de
         ``apply_sampling_params``), ``sampled``/``num_sampled``/``cu`` del tramo,
         ``vocab`` (las columnas que normaliza el kernel), ``draft_logits``,
-        ``req_state``/``paso`` (``expanded_idx_mapping``/``expanded_local_pos``),
-        ``pos``, ``temperatura`` y ``semillas`` por estado de pedido. Por fila:
+        ``draft_sampled``, ``idx_mapping``, ``req_state``/``paso``
+        (``expanded_idx_mapping``/``expanded_local_pos``), ``pos``, ``temperatura``
+        y ``semillas`` por estado de pedido, ``num_pasos`` y si es ``block``. Por
+        fila:
 
         - ``obj_lse``: logsumexp de los procesados.
         - ``obj_emit``: logit procesado del token emitido (NaN si no emitio).
         - ``obj_cand_lp`` [16]: log p procesada en los candidatos que el borrador
           dejo en ``draft_logits`` (``_cached_candidate_ids``), y ``obj_cand_ids``
           esos ids (solo para cotejarlos con ``cand`` al cosechar).
-        - ``obj_q_lse``: logsumexp de ``draft_logits / temperatura`` (lo que normaliza
+        - ``bor_lse``: logsumexp de ``draft_logits / temperatura`` (lo que normaliza
           el kernel para q).
-        - ``obj_semilla``/``obj_pos``: u = ``tl_rand32(semilla, pos)``.
+        - ``rch_c``, ``rch_r``, ``rch_u``: c, R y u del paso (``rechazo_kernel``).
         Las filas que no verifican un borrador (la extra) llevan NaN e ids -1 en
         los campos del borrador."""
         if not (self.principal and self.nivel):
             return
+        from vllm.idiotsavant.vivo import rechazo_kernel
+
         nan = float("nan")
         x = procesados[:, :vocab]
         filas = x.shape[0]
@@ -535,9 +541,10 @@ class Vivo:
         vale = (loc < num_sampled[req].to(torch.int64)) & (tok >= 0) & (tok < vocab)
         emit = x.gather(1, tok.clamp(0, vocab - 1).unsqueeze(1)).squeeze(1).float()
         r = {"obj_lse": lse, "obj_emit": torch.where(vale, emit, nan)}
+        r["rch_c"], r["rch_r"], r["rch_u"] = rechazo_kernel.medir(
+            procesados, draft_logits, draft_sampled, cu, pos, idx_mapping, req_state,
+            paso, temperatura, semillas, num_pasos, block)
         estado = req_state.to(torch.int64)
-        r["obj_semilla"] = semillas[estado.clamp(min=0)].to(torch.int64)
-        r["obj_pos"] = pos.to(torch.int64)
         cache = getattr(self.spec, "_cached_candidate_ids", None)
         if draft_logits is not None and cache is not None:
             P = cache.shape[1]
@@ -550,8 +557,7 @@ class Vivo:
             r["obj_cand_ids"] = torch.where(borr[:, None], ids, -1).to(torch.int32)
             temp = temperatura[e].float()
             q = draft_logits[e, s, :vocab].float() / temp[:, None]
-            r["obj_q_lse"] = torch.where(borr & (temp != 0), torch.logsumexp(q, -1),
-                                         nan)
+            r["bor_lse"] = torch.where(borr & (temp != 0), torch.logsumexp(q, -1), nan)
         self._rechazo.append(r)
 
     def verificado(self, input_batch, sampled: torch.Tensor,

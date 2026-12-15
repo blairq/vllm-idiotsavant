@@ -33,9 +33,11 @@ penalizaciones por fila verificada; relleno -1 y -inf). Lo que leyo el muestreo 
 rechazo (``Vivo.rechazo``; NaN o -1 donde no hay): ``obj_lse.npy`` y ``obj_emit.npy``
 ``[N,P+1]`` f4 (logsumexp de los logits procesados y logit procesado del token
 emitido), ``obj_cand_lp.npy`` ``[N,P,16]`` f4 (log p procesada en ``cand``),
-``obj_q_lse.npy`` ``[N,P]`` f4 (logsumexp de la fila de ``draft_logits`` entre la
-temperatura), ``obj_semilla.npy`` ``[N]`` i8 y ``obj_pos.npy`` ``[N,P+1]`` i8 (u =
-``tl_rand32(semilla, pos)``). Nivel 2: ``fc.npy`` ``[M,H]``
+``bor_lse.npy`` ``[N,P]`` f4 (logsumexp de la fila de ``draft_logits`` entre la
+temperatura) y ``rch_c.npy``, ``rch_r.npy``, ``rch_u.npy`` ``[N,P]`` f4 (del paso i
+de la verificacion ``block``: ``cumulative_log_p`` tras su token, la masa residual
+de la posicion siguiente que usa, NaN en el ultimo, y su uniforme;
+``rechazo_kernel``). Nivel 2: ``fc.npy`` ``[M,H]``
 int16 (bits bf16 de la salida del ``fc``, filas que quedaron: en un paso con
 borradores, las ``num_sampled`` primeras de cada pedido; sin borradores, todas) y
 ``fc_idx.npy`` ``[M,2]`` i8 (pedido, posicion).
@@ -63,8 +65,8 @@ log = init_logger(__name__)
 
 NK = opciones.CANDIDATOS
 # lo que leyo el muestreo por rechazo, por fila (Vivo.rechazo)
-RECHAZO = ("obj_lse", "obj_emit", "obj_cand_lp", "obj_q_lse", "obj_semilla",
-           "obj_pos")
+RECHAZO = ("obj_lse", "obj_emit", "obj_cand_lp", "bor_lse", "rch_c", "rch_r",
+           "rch_u")
 
 
 @functools.cache
@@ -106,8 +108,9 @@ def formas(oculto: int, posiciones: int) -> dict[str, tuple[tuple[int, ...], np.
         "obj_logits": ((nv, NK), np.dtype("<f4")),
         # lo que leyo el muestreo por rechazo (Vivo.rechazo), por fila verificada
         "obj_lse": ((nv,), np.dtype("<f4")), "obj_emit": ((nv,), np.dtype("<f4")),
-        "obj_cand_lp": ((p, NK), np.dtype("<f4")), "obj_q_lse": ((p,), np.dtype("<f4")),
-        "obj_semilla": ((), np.dtype("<i8")), "obj_pos": ((nv,), np.dtype("<i8")),
+        "obj_cand_lp": ((p, NK), np.dtype("<f4")), "bor_lse": ((p,), np.dtype("<f4")),
+        "rch_c": ((p,), np.dtype("<f4")), "rch_r": ((p,), np.dtype("<f4")),
+        "rch_u": ((p,), np.dtype("<f4")),
         "fc": ((oculto,), np.dtype("<i2")), "fc_idx": ((2,), np.dtype("<i8")),
     }
 
@@ -593,17 +596,14 @@ def unir(prop: dict, n_prop: int, n_emit: int, emitidos: np.ndarray,
     out = {"obj_lse": np.full((1, nv), np.nan, np.float32),
            "obj_emit": np.full((1, nv), np.nan, np.float32),
            "obj_cand_lp": np.full((1, p, NK), np.nan, np.float32),
-           "obj_q_lse": np.full((1, p), np.nan, np.float32),
-           "obj_semilla": np.full((1,), -1, np.int64),
-           "obj_pos": np.full((1, nv), -1, np.int64)}
-    hasta = {"obj_lse": nv, "obj_emit": n_emit, "obj_pos": nv,
-             "obj_cand_lp": n_prop, "obj_q_lse": n_prop}
+           **{c: np.full((1, p), np.nan, np.float32)
+              for c in ("bor_lse", "rch_c", "rch_r", "rch_u")}}
+    hasta = {"obj_lse": nv, "obj_emit": n_emit, "obj_cand_lp": n_prop,
+             "bor_lse": n_prop, "rch_c": n_prop, "rch_r": n_prop, "rch_u": n_prop}
     for c, tope in hasta.items():
         if c in r:
             k = min(len(r[c]), tope, out[c].shape[1])
             out[c][0, :k] = r[c][:k]
-    if "obj_semilla" in r and len(r["obj_semilla"]):
-        out["obj_semilla"][0] = r["obj_semilla"][0]
     return {
         "meta": fila_meta(prop, n_prop, n_acept, n_emit),
         "h5": prop["h5"][None], "cand": prop["cand"][None],

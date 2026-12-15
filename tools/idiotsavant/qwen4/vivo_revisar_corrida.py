@@ -56,8 +56,36 @@ def contrato(p: int) -> dict:
 def opcionales(p: int) -> dict:
     """Del muestreo por rechazo (logits procesados); faltan en capturas anteriores."""
     return {"obj_lse": ((p + 1,), "<f4"), "obj_emit": ((p + 1,), "<f4"),
-            "obj_cand_lp": ((p, K), "<f4"), "obj_q_lse": ((p,), "<f4"),
-            "obj_semilla": ((), "<i8"), "obj_pos": ((p + 1,), "<i8")}
+            "obj_cand_lp": ((p, K), "<f4"), "bor_lse": ((p,), "<f4"),
+            "rch_c": ((p,), "<f4"), "rch_r": ((p,), "<f4"), "rch_u": ((p,), "<f4")}
+
+
+def aceptados_block(c: np.ndarray, r_res: np.ndarray, u: np.ndarray,
+                    n_prop: np.ndarray) -> np.ndarray:
+    """Aceptados por fila con la regla ``block`` de ``_rejection_kernel``, en float32
+    como el kernel: L = el mayor i + 1 con u_i <= h_i; h_i = R / (R + 1 - r) con
+    r = exp(c_i) (1 si el denominador no es positivo, 0 si R o r es NaN) y en el
+    ultimo paso h = r."""
+    n, p = c.shape
+    L = np.zeros(n, np.int64)
+    uno = np.float32(1)
+    for i in range(p):
+        r = np.exp(c[:, i].astype(np.float32))
+        R = r_res[:, i].astype(np.float32)
+        den = R + uno - r
+        with np.errstate(all="ignore"):
+            medio = np.where(~np.isnan(R) & ~np.isnan(r),
+                             np.where(den > 0, R / den, uno), np.float32(0))
+        h = np.where(i == n_prop - 1, np.where(np.isnan(r), np.float32(0), r), medio)
+        L = np.where((i < n_prop) & (u[:, i].astype(np.float32) <= h), i + 1, L)
+    return L
+
+
+def candidatos_repetidos(cand: np.ndarray, n_prop: np.ndarray) -> np.ndarray:
+    """[N] bool: alguna posicion verificada con ids repetidos entre los 16."""
+    s = np.sort(cand, axis=-1)
+    rep = (np.diff(s, axis=-1) == 0).any(axis=-1)
+    return (rep & (np.arange(cand.shape[1])[None, :] < n_prop[:, None])).any(axis=1)
 
 
 def meta_contrato(p: int) -> list:
@@ -271,7 +299,8 @@ def main() -> None:
     total = dict(filas=0, acept=0, pos_obj=0, pos_en_obj=0, union_mal=0,
                  nacept_mal=0, pares_tramo=0, tramo_mal=0, fc=0, bytes=0,
                  bytes_fc=0, con_transicion=0, rech_frag=0, rech_pos=0,
-                 rech_mal=0, rech_sin=0, rech_lp_nan=0, rech_q=0)
+                 rech_mal=0, rech_sin=0, rech_lp_nan=0, rech_q=0, blk_filas=0,
+                 blk_mal=0, cand_rep=0, dq_sin_rep=0.0, dq_con_rep=0.0)
     por_tramo = np.zeros(3, np.int64)
     filas_por_pedido: dict[int, tuple[int, int]] = {}
     h5_abs, h5_max, h5_nofin = [], 0.0, 0
@@ -332,8 +361,33 @@ def main() -> None:
             con_borr = ~sin & (npr > 0)
             total["rech_lp_nan"] += int((np.isnan(clp).all(axis=(1, 2))
                                          & con_borr).sum())
-            qlse = np.asarray(arr["obj_q_lse"][:k])
+            qlse = np.asarray(arr["bor_lse"][:k])
             total["rech_q"] += int(np.isfinite(qlse[:, 0][con_borr]).sum())
+            # regla block con c, R y u del kernel contra n_acept (filas con c: no
+            # greedy)
+            rc = np.asarray(arr["rch_c"][:k])
+            con_c = con_borr & np.isfinite(rc[:, 0])
+            acep = aceptados_block(rc, np.asarray(arr["rch_r"][:k]),
+                                   np.asarray(arr["rch_u"][:k]), npr)
+            total["blk_filas"] += int(con_c.sum())
+            total["blk_mal"] += int((con_c & (acep != na)).sum())
+            # ids repetidos en cand y |bor_lse - lse(punt / T)| en lo verificado
+            cnd = np.asarray(arr["cand"][:k])
+            rep = candidatos_repetidos(cnd, npr)
+            total["cand_rep"] += int((rep & con_borr).sum())
+            T = m["temp"].astype(np.float64)
+            pt = np.asarray(arr["punt"][:k]).astype(np.float64)
+            with np.errstate(all="ignore"):
+                z = pt / np.where(T > 0, T, np.nan)[:, None, None]
+                mx = np.max(z, axis=-1, keepdims=True)
+                lse_pt = (mx[..., 0] + np.log(np.exp(z - mx).sum(axis=-1)))
+            dif = np.abs(qlse.astype(np.float64) - lse_pt)
+            usar = (np.isfinite(dif) & (np.arange(P)[None, :] < npr[:, None])
+                    & con_borr[:, None])
+            for clave_, sel in (("dq_sin_rep", ~rep), ("dq_con_rep", rep)):
+                d = dif[usar & sel[:, None]]
+                if d.size:
+                    total[clave_] = max(total[clave_], float(d.max()))
         por_tramo += np.bincount(m["tramo"], minlength=3)[:3]
         orden = np.lexsort((m["paso"], m["pedido"]))
         for i0, i1 in zip(orden[:-1], orden[1:]):
@@ -378,7 +432,16 @@ def main() -> None:
              f"obj_cand_lp <= 0; {total['rech_mal']} fuera de regla, "
              f"{total['rech_sin']} filas sin datos del rechazo, "
              f"{total['rech_lp_nan']} con obj_cand_lp en NaN, {total['rech_q']} con "
-             f"obj_q_lse; en {total['rech_frag']} fragmentos")
+             f"bor_lse; en {total['rech_frag']} fragmentos")
+        ok = total["blk_mal"] == 0 and total["blk_filas"] > 0
+        bien &= ok
+        fila(f"block {'ok ' if ok else 'MAL'} {total['blk_filas']} filas con "
+             f"rch_c/rch_r/rch_u: la regla de _rejection_kernel (L = mayor i con "
+             f"u_i <= h_i) da n_acept en todas salvo {total['blk_mal']}")
+        fila(f"candidatos ··· {total['cand_rep']} filas verificadas con ids "
+             f"repetidos en cand; |bor_lse - lse(punt/T)| max "
+             f"{total['dq_sin_rep']:.3g} sin repetidos, {total['dq_con_rep']:.3g} "
+             f"con repetidos")
     else:
         fila("rechazo ··· sin obj_lse/obj_emit (captura anterior)")
     pt = total["pares_tramo"]

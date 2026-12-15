@@ -249,11 +249,15 @@ class RejectionSampler:
                     if draft_logits is None
                     else min(processed_logits.shape[1], draft_logits.size(-1)),
                     draft_logits,
+                    draft_sampled[lo:hi],
+                    input_batch.idx_mapping[start:end],
                     input_batch.expanded_idx_mapping[lo:hi],
                     input_batch.expanded_local_pos[lo:hi],
                     pos[lo:hi],
                     self.sampler.sampling_states.temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
+                    self.num_speculative_steps,
+                    self.use_block_verification,
                 )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,
