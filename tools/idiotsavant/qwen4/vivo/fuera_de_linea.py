@@ -1447,6 +1447,179 @@ def _par_top1(ta: np.ndarray, k: int) -> int:
     return int(c_[0]) if len(c_) else -1
 
 
+def _par_principal(ta: np.ndarray, k: int, vida: int = PARES_VIDA):
+    """(continuacion principal de ``ta[k-1]``, su fraccion c/Sum c con decaimiento,
+    sus apariciones sin decaer) en ``ta[:k]``; (-1, 0, 0) si no hay."""
+    if k < 2:
+        return -1, 0.0, 0
+    h = ta[max(0, k - 4 * vida):k]
+    sel = np.flatnonzero(h[:-1] == h[-1])
+    if not len(sel):
+        return -1, 0.0, 0
+    ids, inv = np.unique(h[sel + 1], return_inverse=True)
+    cnt = np.bincount(inv, 0.5 ** ((len(h) - 2 - sel) / vida))
+    i = int(np.argmax(cnt))
+    return int(ids[i]), float(cnt[i] / cnt.sum()), int((inv == i).sum())
+
+
+PARES_FRAC = (0.7, 0.8, 0.9, 0.95)
+PARES_MIN = (2, 3, 5)
+
+
+def pares(a) -> dict:
+    """Tabla de pares (anterior -> siguiente, por pedido, conteo con vida media
+    ``PARES_VIDA``), techo POR COINCIDENCIA con el texto emitido. (1) Pares seguros:
+    en cada posicion verificada j <= n_acept de una muestra de pasos, la
+    continuacion principal de la palabra anterior del texto (contexto: lo emitido
+    antes mas lo aceptado en el paso) con fraccion >= f y >= n apariciones; cuanto
+    cubre, si el objetivo emitio esa palabra, la p procesada del objetivo para ella
+    donde esta registrada (``obj_cand_lp`` si esta entre los candidatos, o
+    ``obj_emit - obj_lse`` si es la emitida) y la aceptacion real registrada en esas
+    posiciones (j < n_acept entre las j < n_prop). (2) Cola gratis: en los pasos
+    aceptados enteros, cuantas palabras mas acierta seguir encadenando la
+    continuacion principal sobre el texto emitido que sigue (desde la posicion P,
+    hasta 8), sin umbral y con cada umbral de (1)."""
+    c = _corrida(a)
+    lote = c.lote(("meta", "emit", "borr", "cand"))
+    m = lote.meta
+    P = c.posiciones
+    d = lote.datos
+    reg = "obj_lse" in d and "obj_emit" in d and "obj_cand_lp" in d
+    lote_r = lote
+    ped = m["pedido"].astype(np.int64)
+    na_ = m["n_acept"].astype(np.int64)
+    np_ = m["n_prop"].astype(np.int64)
+    ok = (np_ > 0) & (ped >= 0)
+    filas_ok = np.flatnonzero(ok)
+    n = a.muestra or 30000
+    if len(filas_ok) > n:
+        filas_ok = np.sort(np.random.default_rng(a.semilla).choice(
+            filas_ok, n, replace=False))
+    elegida = np.zeros(len(m), bool)
+    elegida[filas_ok] = True
+    orden = np.lexsort((m["paso"], m["pedido"]))
+    umbrales = [(f_, n_) for f_ in PARES_FRAC for n_ in PARES_MIN]
+    acum: dict = {}
+
+    def sumar(clave, x):
+        acum.setdefault(clave, [0, 0.0])
+        acum[clave][0] += 1
+        acum[clave][1] += float(x)
+
+    t0 = time.time()
+    hechos = 0
+    for p_ in np.unique(ped[filas_ok]):
+        fs = orden[ped[orden] == p_]
+        texto: list[int] = []
+        inicio = {}
+        for f in fs:
+            inicio[int(f)] = len(texto)
+            texto += [int(y) for y in lote["emit"][f, :int(m["n_emit"][f])] if y >= 0]
+        ta = np.asarray(texto, np.int64)
+        for f in fs:
+            f = int(f)
+            if not elegida[f]:
+                continue
+            hechos += 1
+            tn = TRAMOS[int(m["tramo"][f])]
+            i0 = inicio[f]
+            completo = na_[f] == np_[f] == P
+            sumar((tn, "cola", "pasos"), completo)
+            for j in range(int(na_[f]) + 1):
+                x = int(lote["emit"][f, j])
+                if x < 0 or i0 + j < 1:
+                    continue
+                w, fr, ap = _par_principal(ta, i0 + j)
+                sumar((tn, "posiciones", "todas"), 1)
+                sumar((tn, "posiciones", f"p{j}"), 1)
+                if w < 0:
+                    continue
+                p_obj = np.nan
+                if reg:
+                    k_ = np.flatnonzero(lote["cand"][f, j] == w) if j < P else []
+                    if len(k_) and np.isfinite(lote_r["obj_cand_lp"][f, j, k_[0]]):
+                        p_obj = float(np.exp(lote_r["obj_cand_lp"][f, j, k_[0]]))
+                    elif w == x and np.isfinite(lote_r["obj_lse"][f, j]):
+                        p_obj = float(np.exp(lote_r["obj_emit"][f, j]
+                                             - lote_r["obj_lse"][f, j]))
+                for f_, n_ in umbrales:
+                    if fr < f_ or ap < n_:
+                        continue
+                    u = f"f{f_:g}_n{n_}"
+                    for pos in ("todas", f"p{j}"):
+                        b = (tn, u, pos)
+                        sumar((*b, "cubre"), 1)
+                        sumar((*b, "acierta"), w == x)
+                        if np.isfinite(p_obj):
+                            sumar((*b, "p_obj"), p_obj)
+                            sumar((*b, "p_obj_090"), p_obj >= 0.9)
+                        if j < np_[f]:
+                            sumar((*b, "acepto_real"), j < na_[f])
+                            sumar((*b, "borrador_ya_la_propuso"),
+                                  int(lote["borr"][f, j]) == w)
+            if completo:
+                k0 = i0 + P
+                for u in ["sin_umbral", *(f"f{f_:g}_n{n_}" for f_, n_ in umbrales)]:
+                    racha = 0
+                    k = k0
+                    while racha < 8 and k < len(ta):
+                        w, fr, ap = _par_principal(ta, k)
+                        if u != "sin_umbral":
+                            f_, n_ = u[1:].split("_n")
+                            if fr < float(f_) or ap < int(n_):
+                                break
+                        if w != ta[k]:
+                            break
+                        racha += 1
+                        k += 1
+                    sumar((tn, "cola", u), racha)
+                    sumar((tn, "cola", f"{u}_ge1"), racha >= 1)
+                    sumar((tn, "cola", f"{u}_ge2"), racha >= 2)
+                    sumar((tn, "cola", f"{u}_ge3"), racha >= 3)
+            if hechos % 2000 == 0:
+                _fila(f"pares: {hechos}/{len(filas_ok)} pasos "
+                      f"({time.time() - t0:.0f} s)")
+    res: dict = {"aviso": "techo por coincidencia con el texto emitido; la p del "
+                 "objetivo es la procesada que usa el rechazo, solo donde esta "
+                 "registrada", "pasos_medidos": int(len(filas_ok)),
+                 "p_registrada": bool(reg)}
+    for k_, (n_, s) in sorted(acum.items()):
+        res["/".join(k_)] = {"n": n_, "media": s / n_ if n_ else None}
+
+    def media(*k_):
+        n_, s = acum.get(k_, (0, 0.0))
+        return (s / n_ if n_ else float("nan")), n_
+
+    for tn in TRAMOS:
+        n_pos = acum.get((tn, "posiciones", "todas"), (0, 0))[0]
+        if not n_pos:
+            continue
+        for f_, n_ in umbrales:
+            u = f"f{f_:g}_n{n_}"
+            cb = acum.get((tn, u, "todas", "cubre"), (0, 0))[0]
+            if not cb:
+                continue
+            _fila(f"pares {tn} {u}: cubre {cb / n_pos:.3f} de {n_pos} posiciones; "
+                  f"acierta {media(tn, u, 'todas', 'acierta')[0]:.3f}; p objetivo "
+                  f"{media(tn, u, 'todas', 'p_obj')[0]:.3f} (>= 0,9 en "
+                  f"{media(tn, u, 'todas', 'p_obj_090')[0]:.3f}, "
+                  f"{media(tn, u, 'todas', 'p_obj')[1]} registradas); aceptacion "
+                  f"real {media(tn, u, 'todas', 'acepto_real')[0]:.3f}; el borrador "
+                  "ya la proponia "
+                  f"{media(tn, u, 'todas', 'borrador_ya_la_propuso')[0]:.3f}")
+        fc, n_pasos = media(tn, "cola", "pasos")
+        for u in ["sin_umbral", "f0.8_n3", "f0.9_n3", "f0.95_n5"]:
+            mc, n_c = media(tn, "cola", u)
+            if not n_c:
+                continue
+            _fila(f"pares cola {tn} {u}: {fc:.3f} de {n_pasos} pasos aceptados "
+                  f"enteros; por paso entero {mc:.3f} palabras mas (>=1 "
+                  f"{media(tn, 'cola', f'{u}_ge1')[0]:.3f}, >=2 "
+                  f"{media(tn, 'cola', f'{u}_ge2')[0]:.3f}, >=3 "
+                  f"{media(tn, 'cola', f'{u}_ge3')[0]:.3f}); por paso {mc * fc:.4f}")
+    return res
+
+
 def rama(a) -> dict:
     """Techo de un arbol de dos ramas, POR COINCIDENCIA DE PALABRAS (no la regla
     de rechazo con varios borradores; ignora el costo de verificar el doble): la
@@ -3406,7 +3579,8 @@ def argumentos(argv=None):
                                      "posicion0", "rechazo", "aproximaciones",
                                      "validar", "calibrar", "real", "sesion",
                                      "filtros", "inversa", "cota", "fuera16",
-                                     "analisis", "memoria", "ventana", "rama"))
+                                     "analisis", "memoria", "ventana", "rama",
+                                     "pares"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.01,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,"
@@ -3566,7 +3740,7 @@ def main(argv=None) -> None:
            "filtros": filtros, "inversa": inversa,
            "cota": cota, "fuera16": fuera16, "analisis": analisis,
            "memoria": memoria, "ventana": ventana,
-           "rama": rama}[a.modo](a)
+           "rama": rama, "pares": pares}[a.modo](a)
     _sin_privados(res)
     res["segundos_total"] = time.time() - t0
     res["hilos"] = hilos
