@@ -2298,12 +2298,29 @@ def test_opencode_fases_pedido_y_copia(tmp_path):
         os.killpg(proc.pid, signal.SIGKILL)
     assert not quedan
 
+    # tapar por regla: nombre con forma de credencial, .git, permisos 600/700; no
+    # baja a node_modules ni a lo ya tapado; los enlaces no cuentan
+    arbol = tmp_path / "cfg"
+    for rel in ("ok.jsonc", "sub/leer.md", ".secrets/k", ".git/config",
+                "node_modules/x/api_key.js", "certs/a.pem", "sub/.env.local",
+                "privado.json"):
+        (arbol / rel).parent.mkdir(parents=True, exist_ok=True)
+        (arbol / rel).write_text("x")
+    (arbol / "privado.json").chmod(0o600)
+    (arbol / "enlace_token").symlink_to(arbol / "ok.jsonc")
+    assert sorted(x.relative_to(arbol).as_posix() for x in ve.tapar([arbol])) == [
+        ".git", ".secrets", "certs", "privado.json", "sub/.env.local"]
+
     # el plan: caracteres de texto de la fase (partes text), no de herramientas
     ev.write_text("\n".join(json.dumps(x) for x in (
         {"type": "text", "part": {"type": "text", "text": "a" * 300}},
         {"type": "tool_use", "part": {"type": "tool", "text": "b" * 900}},
         {"type": "text", "part": {"type": "text", "text": "c" * 250}})) + "\nroto\n")
     assert ve.texto_de_eventos(ev) == 550 >= ve.PLAN_MINIMO
+    assert ve.planes_en(trabajo) == []
+    (trabajo / "PLAN.md").write_text("p" * ve.PLAN_MINIMO)
+    (trabajo / "node_modules" / "three" / "README.md").write_text("r" * 900)
+    assert ve.planes_en(trabajo) == [trabajo / "PLAN.md"]
 
     # puerto: ocupado se ve (sin tocar a quien lo tiene); suelto, libre
     import socket
@@ -2436,15 +2453,20 @@ def test_opencode_aislado():
         ocultos += [pathlib.Path("/var/run/docker.sock"), pathlib.Path("/run/user")]
         for x in ocultos:
             assert corre(f"test -e {x}").returncode != 0, x
-        # credenciales dentro de la configuracion de opencode: vacias o tapadas
-        for rel in ve.CREDENCIALES_OPENCODE:
-            x = home / rel
+        # lo que parece credencial en lo montado: carpetas vacias, archivos vacios
+        # ({} los .json); las conocidas de la configuracion de opencode, entre ellas
+        tapados = ve.tapar(ve.raices_montadas(home))
+        conocidas = [home / ".config/opencode" / n for n in (
+            ".secrets", "service.json", "antigravity-accounts.json", "codemap/certs")]
+        assert all(x in tapados for x in conocidas if x.exists())
+        for x in tapados:
             if x.is_dir():
                 r = corre(f"ls -A {x} | wc -l")
-                assert r.returncode == 0 and r.stdout.strip() == "0", (rel, r.stderr)
-            elif x.exists():
+                assert r.returncode == 0 and r.stdout.strip() == "0", (x, r.stderr)
+            else:
                 r = corre(f"wc -c < {x}")
-                assert r.returncode == 0 and r.stdout.strip() == "0", (rel, r.stderr)
+                largo = "2" if x.suffix == ".json" else "0"
+                assert r.returncode == 0 and r.stdout.strip() == largo, (x, r.stderr)
         # skills de ~/.claude/skills (y los destinos de sus enlaces) se ven igual
         skills = [s for s in (home / ".claude/skills").glob("*/SKILL.md")]
         for s in skills:
@@ -2501,8 +2523,8 @@ def test_opencode_aislado():
         shutil.rmtree(raiz, ignore_errors=True)
     fila(f"vivo opencode aislado ok  escribe en trabajo; repositorio, home y /tmp del "
          f"host no; {len(ocultos)} rutas de credenciales, engines, repositorio y "
-         f"sockets ocultas; {len(ve.CREDENCIALES_OPENCODE)} credenciales de la "
-         f"configuracion de opencode tapadas; {len(skills)} skills de ~/.claude "
+         f"sockets ocultas; {len(tapados)} rutas con forma de credencial en lo "
+         f"montado, vacias; {len(skills)} skills de ~/.claude "
          f"iguales; red local responde; {len(adentro)} agentes con el prompt igual "
          "al de afuera (plan y build_high incluidos)")
 

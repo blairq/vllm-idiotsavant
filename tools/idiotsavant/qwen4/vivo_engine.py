@@ -63,6 +63,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat as stat_mod
 import subprocess
 import sys
 import time
@@ -1025,6 +1026,21 @@ def texto_de_eventos(ruta: pathlib.Path) -> int:
     return n
 
 
+def planes_en(trabajo: pathlib.Path) -> list[pathlib.Path]:
+    """Archivos .md o .txt de ``trabajo`` (sin node_modules) con al menos
+    ``PLAN_MINIMO`` caracteres: un plan que el agente haya dejado escrito."""
+    out = []
+    for f in sorted(trabajo.rglob("*")):
+        if (f.suffix.lower() in (".md", ".txt") and f.is_file()
+                and "node_modules" not in f.parts):
+            try:
+                if len(f.read_text(errors="replace")) >= PLAN_MINIMO:
+                    out.append(f)
+            except OSError:
+                pass
+    return out
+
+
 def procesos_en(raiz: pathlib.Path) -> list[int]:
     """Procesos del usuario con su directorio de trabajo dentro de ``raiz``."""
     out = []
@@ -1141,13 +1157,63 @@ SESIONES_OPENCODE = pathlib.Path.home() / "q4_vivo_opencode"
 # donde la configuracion de opencode del usuario lee la clave de sus proveedores
 # (``{file:...}``); en la sesion aislada va la del engine de prueba
 SECRETO_OPENCODE = ".config/opencode/.secrets/llm_saitama_key"
-# dentro de ~/.config/opencode (que se monta entera, en solo lectura) lo que es
-# credencial y no se ve en el aislamiento: la carpeta de secretos (en su lugar, solo
-# el de la sesion), la contrasena del servicio de fondo, las cuentas de antigravity
-# y las claves privadas de codemap
-CREDENCIALES_OPENCODE = (".config/opencode/.secrets", ".config/opencode/service.json",
-                         ".config/opencode/antigravity-accounts.json",
-                         ".config/opencode/codemap/certs")
+# en lo que se monta del home (configuracion y binario de opencode, skills de
+# ~/.claude y los destinos de sus enlaces) se tapa por regla todo lo que parezca
+# credencial: por nombre, las carpetas .git (su config puede traer credenciales) y
+# todo archivo o carpeta sin permisos para el grupo ni los demas (600, 700). Las
+# carpetas quedan vacias; los archivos, vacios ({} si son .json). No se baja a
+# node_modules (paquetes).
+NOMBRE_CREDENCIAL = re.compile(
+    r"secret|key|\.pem$|cert|account|token|auth|credential|passw|^service\.json$|"
+    r"^\.env|^\.git$|^\.netrc$|^id_(rsa|ed25519|ecdsa)", re.I)
+
+
+def es_credencial(x: pathlib.Path) -> bool:
+    st = x.lstat()
+    if stat_mod.S_ISLNK(st.st_mode):
+        return False
+    return bool(NOMBRE_CREDENCIAL.search(x.name)) or not st.st_mode & 0o077
+
+
+def tapar(raices: list[pathlib.Path]) -> list[pathlib.Path]:
+    """Lo que se tapa bajo ``raices`` (ver ``NOMBRE_CREDENCIAL``); de una carpeta
+    tapada no se listan sus hijos."""
+    out = []
+    for r in raices:
+        for dirpath, dirnames, filenames in os.walk(r):
+            base = pathlib.Path(dirpath)
+            for n in list(dirnames):
+                x = base / n
+                if n == "node_modules":
+                    dirnames.remove(n)
+                elif es_credencial(x):
+                    out.append(x)
+                    dirnames.remove(n)
+            out += [base / n for n in filenames if es_credencial(base / n)]
+    return out
+
+
+def raices_montadas(home: pathlib.Path) -> list[pathlib.Path]:
+    """Lo del home que se monta en solo lectura: el binario y la configuracion de
+    opencode, y las skills de ~/.claude/skills (solo esa carpeta de ~/.claude) con
+    los destinos de sus enlaces."""
+    ro = [x for x in (home / ".opencode", home / ".config/opencode") if x.exists()]
+    return ro + skills_claude(home)
+
+
+def archivos_vacios(lugar: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Un archivo vacio y uno con ``{}`` (solo lectura) en ``lugar``, fuera de la
+    carpeta de la sesion, para montar encima de lo que se tapa."""
+    lugar.mkdir(parents=True, exist_ok=True)
+    out = []
+    for nombre, texto in ((".vacio_aislado", ""), (".vacio_aislado.json", "{}")):
+        x = lugar / nombre
+        if not x.is_file() or x.read_text() != texto:
+            x.unlink(missing_ok=True)
+            x.write_text(texto)
+        x.chmod(0o444)
+        out.append(x)
+    return out[0], out[1]
 
 
 def skills_claude(home: pathlib.Path) -> list[pathlib.Path]:
@@ -1198,7 +1264,7 @@ def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Pat
     bwrap = shutil.which("bwrap")
     if bwrap is None:
         raise SystemExit("sin bwrap: opencode no se lanza sin aislar")
-    ro = [x for x in (home / ".opencode", home / ".config/opencode") if x.exists()]
+    ro = raices_montadas(home)
     out = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
            "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", str(home)]
     # el DNS del sistema (/etc/resolv.conf apunta a /run/systemd/resolve): el
@@ -1208,19 +1274,16 @@ def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Pat
         out += ["--ro-bind", str(resolve), str(resolve)]
     for x in ro:
         out += ["--ro-bind", str(x), str(x)]
-    # skills que opencode descubre en ~/.claude/skills (solo esa carpeta de
-    # ~/.claude) y los destinos de sus enlaces
-    for x in skills_claude(home):
-        out += ["--ro-bind", str(x), str(x)]
-    # credenciales dentro de la configuracion de opencode: tapadas
+    # lo que parece credencial, tapado (carpetas vacias, archivos vacios)
+    vacio, vacio_json = archivos_vacios(raiz.parent)
     vacias = []
-    for rel in CREDENCIALES_OPENCODE:
-        x = home / rel
+    for x in tapar(ro):
         if x.is_dir():
             out += ["--tmpfs", str(x)]
             vacias.append(x)
-        elif x.exists():
-            out += ["--ro-bind", "/dev/null", str(x)]
+        else:
+            out += ["--ro-bind", str(vacio_json if x.suffix == ".json" else vacio),
+                    str(x)]
     if secreto is not None:
         out += ["--ro-bind", str(secreto), str(home / SECRETO_OPENCODE)]
     for x in vacias:
@@ -1297,6 +1360,12 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     p.anotar(f"pedido       {len(pedido)} caracteres, sha256 "
              f"{hashlib.sha256(pedido.encode()).hexdigest()[:12]}: "
              f"{pedido[:100]}{'...' if len(pedido) > 100 else ''}")
+    home = pathlib.Path.home()
+    tap = tapar(raices_montadas(home))
+    p.anotar(f"tapados      {len(tap)} rutas que parecen credencial (por nombre o "
+             f"permisos 600/700), vacias en el aislamiento: "
+             + ", ".join(str(x.relative_to(home)) if home in x.parents else str(x)
+                         for x in tap))
     p.anotar("secreto      clave del engine de prueba montada en la ruta del secreto "
              "de opencode (solo lectura, archivo 600 de la sesion)")
     fases = fases_opencode(a, pedido)
@@ -1380,10 +1449,14 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
                     break
                 if i == 0 and len(fases) > 1:
                     chars = texto_de_eventos(eventos)
-                    ok_plan = chars >= PLAN_MINIMO and sesion is not None
+                    docs = planes_en(juego)
+                    ok_plan = (chars >= PLAN_MINIMO or bool(docs)) and bool(sesion)
                     p.anotar(f"fase 1       {'ok ' if ok_plan else 'MAL'} {agente} "
-                             f"dejo {chars} caracteres de texto (minimo "
-                             f"{PLAN_MINIMO}), sesion {sesion or 'sin id'}"
+                             f"dejo {chars} caracteres de texto en sus respuestas y "
+                             f"{len(docs)} archivos de texto de {PLAN_MINIMO}+ "
+                             f"caracteres en trabajo {[x.name for x in docs][:5]} "
+                             f"(minimo {PLAN_MINIMO} en uno de los dos), sesion "
+                             f"{sesion or 'sin id'}"
                              + ("" if ok_plan else ": la fase 2 no se lanza"))
                     if not ok_plan:
                         break
