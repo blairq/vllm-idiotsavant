@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""[Q4 vivo] c, R y u de la verificacion ``block``, fuera de ``rejection_sample``.
+"""[Q4 vivo] c, R, u y los lse que leyo el rechazo, por paso del borrador.
 
-``rejection_sample`` no devuelve ``cumulative_log_p`` ni la masa residual (son
-buffers locales) y el kernel de rechazo no se toca. ``medir`` repite, con los mismos
-tensores de entrada, los mismos kernels jit y la misma grilla, la parte de
-``rejection_sample`` que los calcula, y ``_rch_kernel`` hace por paso lo mismo que el
-lazo de ``_rejection_kernel`` antes de decidir: ``u = tl_rand32(seed, pos)``,
-``c = cumulative_log_p[i]`` y ``R = _compute_global_residual_mass`` de la posicion
-siguiente. Solo corre con la captura prendida (``Vivo.rechazo``).
+``rejection_sample`` entrega sus buffers intermedios en ``vivo_buffers`` (solo con
+la captura prendida): estadisticas por bloque de vocabulario del objetivo y del
+borrador, ``cumulative_log_p`` y la masa residual local. ``_rch_kernel`` reduce esos
+mismos buffers con las mismas funciones que ``_rejection_kernel`` (sin relanzar
+nada sobre el vocabulario): por paso i, ``u = tl_rand32(seed, pos)``, el lse del
+objetivo y el de ``draft_logits / T`` (``_compute_global_logsumexp``), ``c =
+cumulative_log_p[i]`` y ``R = _compute_global_residual_mass`` de la posicion
+siguiente. El kernel de rechazo no se toca.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ def _rch_kernel(
     c_out_ptr,
     r_out_ptr,
     u_out_ptr,
+    lse_t_out_ptr,
+    lse_q_out_ptr,
     cumulative_log_p_ptr,
     local_residual_mass_ptr,
     local_residual_mass_stride,
@@ -34,6 +37,10 @@ def _rch_kernel(
     target_local_max_stride,
     target_local_sumexp_ptr,
     target_local_sumexp_stride,
+    draft_local_max_ptr,
+    draft_local_max_stride,
+    draft_local_sumexp_ptr,
+    draft_local_sumexp_stride,
     draft_sampled_ptr,
     cu_num_logits_ptr,
     idx_mapping_ptr,
@@ -57,8 +64,30 @@ def _rch_kernel(
         pos = tl.load(pos_ptr + logit_idx)
         u = tl_rand32(seed, pos, includes_zero=False)
         tl.store(u_out_ptr + logit_idx, u)
-        if USE_BLOCK_VERIFICATION:  # noqa: SIM102 - constexpr aparte, como el kernel
-            if temp != 0.0:
+        # greedy: el kernel de estadisticas no deja sumas de exponenciales
+        if temp != 0.0:
+            target_lse = rsu._compute_global_logsumexp(
+                target_local_max_ptr,
+                target_local_max_stride,
+                target_local_sumexp_ptr,
+                target_local_sumexp_stride,
+                logit_idx,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS,
+            )
+            tl.store(lse_t_out_ptr + logit_idx, target_lse)
+            if HAS_DRAFT_LOGITS:
+                draft_lse = rsu._compute_global_logsumexp(
+                    draft_local_max_ptr,
+                    draft_local_max_stride,
+                    draft_local_sumexp_ptr,
+                    draft_local_sumexp_stride,
+                    logit_idx,
+                    vocab_num_blocks,
+                    PADDED_VOCAB_NUM_BLOCKS,
+                )
+                tl.store(lse_q_out_ptr + logit_idx, draft_lse)
+            if USE_BLOCK_VERIFICATION:
                 c = tl.load(cumulative_log_p_ptr + logit_idx).to(tl.float32)
                 tl.store(c_out_ptr + logit_idx, c)
                 prefix_joint_ratio = tl.exp(c)
@@ -88,101 +117,39 @@ def _rch_kernel(
 
 
 def medir(
+    buffers: dict,
     target_logits: torch.Tensor,
-    draft_logits: torch.Tensor | None,
     draft_sampled: torch.Tensor,
     cu_num_logits: torch.Tensor,
     pos: torch.Tensor,
     idx_mapping: torch.Tensor,
-    expanded_idx_mapping: torch.Tensor,
-    expanded_local_pos: torch.Tensor,
     temperature: torch.Tensor,
     seed: torch.Tensor,
-    num_speculative_steps: int,
     use_block_verification: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Los argumentos de ``rejection_sample``. Devuelve ``c``, ``R`` y ``u`` por fila
-    de logits [num_logits] float32: en la fila del paso i del borrador, c tras su
-    token, la R que usa el paso i (la de la posicion siguiente) y su u; NaN donde el
-    kernel no los calcula (fila extra, ultimo paso sin siguiente para R, greedy, o
-    sin ``block`` para c y R)."""
+) -> dict[str, torch.Tensor]:
+    """``buffers``: los de ``rejection_sample(..., vivo_buffers=buffers)`` sobre los
+    mismos argumentos. Devuelve por fila de logits [num_logits] float32 ``c``, ``r``
+    (la R que usa el paso: la de la posicion siguiente), ``u``, ``lse_t`` (objetivo)
+    y ``lse_q`` (``draft_logits / T``); NaN donde el kernel no los calcula (fila extra,
+    greedy, ultimo paso para R, sin ``block`` para c y R, sin ``draft_logits``)."""
     num_reqs = cu_num_logits.shape[0] - 1
-    num_logits, vocab_size = target_logits.shape
-    nan = float("nan")
-    c_out = torch.full((num_logits,), nan, dtype=torch.float32,
-                       device=target_logits.device)
-    r_out, u_out = torch.full_like(c_out, nan), torch.full_like(c_out, nan)
-    draft_logits_stride_0 = draft_logits_stride_1 = 0
-    if has_draft_logits := draft_logits is not None:
-        draft_logits_stride_0 = draft_logits.stride(0)
-        draft_logits_stride_1 = draft_logits.stride(1)
-        vocab_size = min(vocab_size, draft_logits.size(-1))
-    # lo mismo que rejection_sample hasta el lanzamiento de _rejection_kernel
-    VOCAB_BLOCK_SIZE = 8192
-    vocab_num_blocks = triton.cdiv(vocab_size, VOCAB_BLOCK_SIZE)
-    padded_vocab_num_blocks = triton.next_power_of_2(vocab_num_blocks)
-    target_local_argmax = target_logits.new_empty(
-        num_logits, vocab_num_blocks, dtype=torch.int64)
-    target_local_max = target_logits.new_empty(
-        num_logits, vocab_num_blocks, dtype=torch.float32)
-    target_local_sumexp = target_logits.new_empty(
-        num_logits, vocab_num_blocks, dtype=torch.float32)
-    draft_local_max = target_logits.new_empty(
-        num_logits, vocab_num_blocks, dtype=torch.float32)
-    draft_local_sumexp = target_logits.new_empty(
-        num_logits, vocab_num_blocks, dtype=torch.float32)
-    rsu._compute_local_logits_stats_kernel[(num_logits, vocab_num_blocks)](
-        target_local_argmax, target_local_argmax.stride(0),
-        target_local_max, target_local_max.stride(0),
-        target_local_sumexp, target_local_sumexp.stride(0),
-        draft_local_max, draft_local_max.stride(0),
-        draft_local_sumexp, draft_local_sumexp.stride(0),
-        target_logits, target_logits.stride(0),
-        draft_logits, draft_logits_stride_0, draft_logits_stride_1,
-        expanded_idx_mapping, expanded_local_pos, temperature, vocab_size,
-        num_speculative_steps,
-        BLOCK_SIZE=VOCAB_BLOCK_SIZE, HAS_DRAFT_LOGITS=has_draft_logits,
-    )
-    cumulative_log_p = local_residual_mass = None
-    if use_block_verification:
-        cumulative_log_p = target_logits.new_empty(num_logits, dtype=torch.float32)
-        rsu._compute_cumulative_log_p_kernel[(num_reqs,)](
-            cumulative_log_p, target_logits, target_logits.stride(0),
-            target_local_max, target_local_max.stride(0),
-            target_local_sumexp, target_local_sumexp.stride(0),
-            draft_sampled, draft_logits, draft_logits_stride_0, draft_logits_stride_1,
-            draft_local_max, draft_local_max.stride(0),
-            draft_local_sumexp, draft_local_sumexp.stride(0),
-            cu_num_logits, idx_mapping, temperature, vocab_num_blocks,
-            PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
-            HAS_DRAFT_LOGITS=has_draft_logits, num_warps=1,
-        )
-        if has_draft_logits:
-            local_residual_mass = target_logits.new_empty(
-                num_logits, vocab_num_blocks, dtype=torch.float32)
-            rsu._compute_local_residual_mass_kernel[(num_logits, vocab_num_blocks)](
-                local_residual_mass, local_residual_mass.stride(0),
-                cumulative_log_p, target_logits, target_logits.stride(0),
-                target_local_max, target_local_max.stride(0),
-                target_local_sumexp, target_local_sumexp.stride(0),
-                draft_logits, draft_logits_stride_0, draft_logits_stride_1,
-                draft_local_max, draft_local_max.stride(0),
-                draft_local_sumexp, draft_local_sumexp.stride(0),
-                draft_sampled, expanded_idx_mapping, expanded_local_pos, temperature,
-                vocab_size, num_speculative_steps, vocab_num_blocks,
-                BLOCK_SIZE=VOCAB_BLOCK_SIZE,
-                PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
-            )
+    num_logits = target_logits.shape[0]
+    out = {k: torch.full((num_logits,), float("nan"), dtype=torch.float32,
+                         device=target_logits.device)
+           for k in ("c", "r", "u", "lse_t", "lse_q")}
+    lrm = buffers["local_residual_mass"]
     _rch_kernel[(num_reqs,)](
-        c_out, r_out, u_out, cumulative_log_p, local_residual_mass,
-        local_residual_mass.stride(0) if local_residual_mass is not None else 0,
+        out["c"], out["r"], out["u"], out["lse_t"], out["lse_q"],
+        buffers["cumulative_log_p"], lrm, lrm.stride(0) if lrm is not None else 0,
         target_logits, target_logits.stride(0),
-        target_local_max, target_local_max.stride(0),
-        target_local_sumexp, target_local_sumexp.stride(0),
+        buffers["target_local_max"], buffers["target_local_max"].stride(0),
+        buffers["target_local_sumexp"], buffers["target_local_sumexp"].stride(0),
+        buffers["draft_local_max"], buffers["draft_local_max"].stride(0),
+        buffers["draft_local_sumexp"], buffers["draft_local_sumexp"].stride(0),
         draft_sampled, cu_num_logits, idx_mapping, temperature, seed, pos,
-        vocab_num_blocks,
-        PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
-        HAS_DRAFT_LOGITS=has_draft_logits,
+        buffers["vocab_num_blocks"],
+        PADDED_VOCAB_NUM_BLOCKS=buffers["padded_vocab_num_blocks"],
+        HAS_DRAFT_LOGITS=buffers["has_draft_logits"],
         USE_BLOCK_VERIFICATION=use_block_verification, num_warps=1,
     )
-    return c_out, r_out, u_out
+    return out

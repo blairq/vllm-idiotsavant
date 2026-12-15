@@ -229,6 +229,8 @@ class RejectionSampler:
             hi = int(cu_num_logits_np[end])
             chunk_cu_num_logits_np = cu_num_logits_np[start : end + 1] - lo
             chunk_cu_num_logits = input_batch.cu_num_logits[start : end + 1] - lo
+            # [Q4 vivo] con captura, el rechazo entrega sus buffers intermedios
+            vivo_buffers = {} if _vivo.ACTIVO and _vivo.capturando() else None
             # draft_logits uses persistent request-state indices and stays global.
             processed_logits, sampled, num_sampled = self._verify(
                 logits[lo:hi],
@@ -240,17 +242,17 @@ class RejectionSampler:
                 input_batch.idx_mapping_np[start:end],
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
+                vivo_buffers=vivo_buffers,
             )
-            if _vivo.ACTIVO:  # [Q4 vivo] lo que leyo el rechazo (con captura)
+            if vivo_buffers is not None:  # [Q4 vivo] lo que leyo el rechazo
                 _vivo.rechazo(
                     processed_logits,
                     sampled,
                     num_sampled,
                     chunk_cu_num_logits,
-                    processed_logits.shape[1]
-                    if draft_logits is None
-                    else min(processed_logits.shape[1], draft_logits.size(-1)),
+                    vivo_buffers["vocab_size"],
                     draft_logits,
+                    vivo_buffers,
                     draft_sampled[lo:hi],
                     input_batch.idx_mapping[start:end],
                     input_batch.expanded_idx_mapping[lo:hi],
@@ -258,7 +260,6 @@ class RejectionSampler:
                     pos[lo:hi],
                     self.sampler.sampling_states.temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
-                    self.num_speculative_steps,
                     self.use_block_verification,
                 )
             chunk_logprobs = self._get_logprobs_tensors(

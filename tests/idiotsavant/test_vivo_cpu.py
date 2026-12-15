@@ -358,6 +358,11 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
         opciones,
         rechazo_kernel,
     )
+    from vllm.v1.worker.gpu.sample import gumbel
+    from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils as rsu
+
+    # el interprete no tiene libdevice (log1p del remuestreo)
+    monkeypatch.setattr(gumbel, "tldevice", types.SimpleNamespace(log1p=_log1p))
 
     g = torch.Generator().manual_seed(1)
     spec = _borrador_falso(p=P)
@@ -408,19 +413,26 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
     temp = torch.tensor([0.6, 1.0, 0.6, 1.0])
     semillas = torch.tensor([111, 0, 222, 0])
     rch_ref = {}
+    monkeypatch.setattr(rsu, "tldevice", types.SimpleNamespace(log1p=_log1p))
     for e, slot, sl, smp_, ns_ in ((0, 0, slice(0, V), smp2[:1], 3),
                                    (2, 1, slice(V, 2 * V), smp2[1:], V)):
-        args = (dl, torch.tensor([0] + p1["borr"][slot].tolist()),
-                torch.tensor([e], dtype=torch.int32),
-                torch.full((V,), e, dtype=torch.int32),
-                torch.arange(V, dtype=torch.int32), 3 + torch.arange(V), temp,
-                semillas, P, True)
+        ds = torch.tensor([0] + p1["borr"][slot].tolist())
+        idx_e = torch.tensor([e], dtype=torch.int32)
+        est = torch.full((V,), e, dtype=torch.int32)
+        paso = torch.arange(V, dtype=torch.int32)
+        pos = 3 + torch.arange(V)
+        # los buffers los entrega el propio rejection_sample (camino block)
+        buf: dict = {}
+        rsu.rejection_sample(proc2[sl], dl, ds, cu_tramo, pos, idx_e, est, paso,
+                             temp, semillas, P, use_block_verification=True,
+                             vivo_buffers=buf)
+        assert buf["vocab_size"] == VB
         v.rechazo(proc2[sl], smp_, torch.tensor([ns_], dtype=torch.int32), cu_tramo,
-                  VB, *args)
+                  VB, dl, buf, ds, idx_e, est, paso, pos, temp, semillas, True)
         # lo mismo, directo: el enganche lleva c, R y u de medir a la fila
-        rch_ref[e] = rechazo_kernel.medir(proc2[sl], args[0], args[1], cu_tramo,
-                                          args[5], args[2], args[3], args[4],
-                                          temp, semillas, P, True)
+        m_ = rechazo_kernel.medir(buf, proc2[sl], ds, cu_tramo, pos, idx_e, temp,
+                                  semillas, True)
+        rch_ref[e] = (m_["c"], m_["r"], m_["u"])
     v.verificado(ib2, smp2, torch.tensor([3, V]), vivos)
     p2 = _proponer(v, spec, ib2, g, vivos, pen)
     # paso 3: B termino con 1 salida contada por el planificador (su fila sale al
@@ -570,8 +582,9 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
                      for x in ficha["meta"]]) == captura.meta(P)
     fila(f"vivo corrida ok  P={P}: 3 pasos unidos y releidos (h5, cand, unario, "
          f"pares, punt, borr, pen_prompt, pen_cuenta, emit, obj; del rechazo lse, "
-         f"logit emitido, log p en cand, lse de q, semilla y pos contra la "
-         f"referencia, 1 fila con cand distinto en NaN), {10 + V} filas de "
+         f"logit emitido, log p en cand y lse de q contra la referencia, c, R y u "
+         f"con los buffers del propio rejection_sample, 1 fila con cand distinto "
+         f"en NaN), {10 + V} filas de "
          f"fc, 2 cortados; meta {len(captura.meta(P))} campos; ficha releida con "
          f"posiciones {P}")
 
@@ -592,6 +605,8 @@ def test_rechazo_recibe_los_logits_procesados(monkeypatch):
     def _rejection_sample(target_logits, *a, **k):
         al_kernel.append(target_logits)
         kw_kernel.append(k)
+        if k["vivo_buffers"] is not None:
+            k["vivo_buffers"]["vocab_size"] = 10   # como el de draft_logits
         return torch.tensor([[5, 6, -1]]), torch.tensor([2], dtype=torch.int32)
 
     temp, seeds = torch.tensor([0.6, 0.7]), torch.tensor([3, 4])
@@ -609,6 +624,7 @@ def test_rechazo_recibe_los_logits_procesados(monkeypatch):
     monkeypatch.setattr(rs, "rejection_sample", _rejection_sample)
     monkeypatch.setattr(rs._vivo, "ACTIVO", True)
     monkeypatch.setattr(control, "_vivo", _Rec())
+    monkeypatch.setattr(control, "capturando", lambda: True)
     logits = torch.randn(3, 12)
     dl = torch.zeros(2, 2, 10)
     ib = types.SimpleNamespace(
@@ -619,13 +635,21 @@ def test_rechazo_recibe_los_logits_procesados(monkeypatch):
         expanded_idx_mapping=torch.tensor([1, 1, 1], dtype=torch.int32),
         expanded_local_pos=torch.tensor([0, 1, 2], dtype=torch.int32))
     pos = torch.tensor([7, 8, 9])
+    # sin captura: el kernel no recibe dict y el enganche no corre
+    monkeypatch.setattr(control, "capturando", lambda: False)
+    r._verify_in_chunks(logits, ib, dl, torch.tensor([0, 5, 6]), pos, 1 << 20, -1)
+    assert kw_kernel[0]["vivo_buffers"] is None and not recibido
+    monkeypatch.setattr(control, "capturando", lambda: True)
+    al_kernel.clear()
+    kw_kernel.clear()
     r._verify_in_chunks(logits, ib, dl, torch.tensor([0, 5, 6]), pos, 1 << 20, -1)
     assert len(recibido) == 1 and len(al_kernel) == 1
-    (proc, smp, ns, cu, vocab, dl_, ds, idx_, est, paso, pos_, t, s, pasos,
+    (proc, smp, ns, cu, vocab, dl_, buf, ds, idx_, est, paso, pos_, t, s,
      block) = recibido[0]
     assert proc is al_kernel[0] and torch.equal(proc, logits * 2 + 1)
+    assert buf is kw_kernel[0]["vivo_buffers"]
     assert ds.tolist() == [0, 5, 6] and idx_.tolist() == [1]
-    assert pasos == 2 and block is True
+    assert block is True
     assert kw_kernel[0]["use_block_verification"] is True
     assert smp.tolist() == [[5, 6, -1]] and ns.tolist() == [2]
     assert cu.tolist() == [0, 3] and vocab == 10 and dl_ is dl
@@ -1691,10 +1715,16 @@ def test_rechazo_block_c_r_u(_log1p_en_el_interprete, monkeypatch):
                     ds[a + j + 1] = torch.multinomial(q, 1, generator=g)
                     tgt[a + j] += torch.nan_to_num(dl[e, j] / temp[e], neginf=-3.0)
         pos = (torch.arange(filas) + 10 * semilla).to(torch.int64)
+        buf: dict = {}
         smp, ns = rsu.rejection_sample(tgt, dl, ds, cu, pos, idx, exp_idx, exp_pos,
-                                       temp, seeds, P, use_block_verification=True)
-        c, R, u = rechazo_kernel.medir(tgt, dl, ds, cu, pos, idx, exp_idx, exp_pos,
-                                       temp, seeds, P, True)
+                                       temp, seeds, P, use_block_verification=True,
+                                       vivo_buffers=buf)
+        m_ = rechazo_kernel.medir(buf, tgt, ds, cu, pos, idx, temp, seeds, True)
+        c, R, u = m_["c"], m_["r"], m_["u"]
+        # sin buffers pedidos, el mismo resultado (el dict no cambia nada)
+        smp0, ns0 = rsu.rejection_sample(tgt, dl, ds, cu, pos, idx, exp_idx, exp_pos,
+                                         temp, seeds, P, use_block_verification=True)
+        assert torch.equal(smp0, smp) and torch.equal(ns0, ns)
         cP, RP, uP = (torch.full((n, P), float("nan")) for _ in range(3))
         for r_ in range(n):
             e, a, nd = int(idx[r_]), int(cu[r_]), drafts[r_]
@@ -1705,6 +1735,12 @@ def test_rechazo_block_c_r_u(_log1p_en_el_interprete, monkeypatch):
             assert ((u[a:a + nd] > 0) & (u[a:a + nd] <= 1)).all()
             lp = torch.log_softmax(tgt[a:a + nd + 1].double(), -1)
             lq = torch.log_softmax(dl[e, :nd].double() / float(temp[e]), -1)
+            # lse del objetivo y de q reducidos de las estadisticas del kernel
+            lse_t = torch.logsumexp(tgt[a:a + nd].double(), -1)
+            lse_q = torch.logsumexp(dl[e, :nd].double() / float(temp[e]), -1)
+            assert torch.allclose(m_["lse_t"][a:a + nd].double(), lse_t, atol=1e-4)
+            assert torch.allclose(m_["lse_q"][a:a + nd].double(), lse_q, atol=1e-4)
+            assert torch.isnan(m_["lse_t"][a + nd]) and torch.isnan(m_["lse_q"][a + nd])
             cref = 0.0
             for i in range(nd):
                 d = int(ds[a + i + 1])

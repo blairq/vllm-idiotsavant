@@ -300,7 +300,8 @@ def main() -> None:
                  nacept_mal=0, pares_tramo=0, tramo_mal=0, fc=0, bytes=0,
                  bytes_fc=0, con_transicion=0, rech_frag=0, rech_pos=0,
                  rech_mal=0, rech_sin=0, rech_lp_nan=0, rech_q=0, blk_filas=0,
-                 blk_mal=0, cand_rep=0, dq_sin_rep=0.0, dq_con_rep=0.0)
+                 blk_mal=0, cand_rep=0, dq_sin_rep=0.0, dq_con_rep=0.0,
+                 blk_greedy=0, blk_sin_c=0, blk_menos_inf=0, blk_sin_borr=0)
     por_tramo = np.zeros(3, np.int64)
     filas_por_pedido: dict[int, tuple[int, int]] = {}
     h5_abs, h5_max, h5_nofin = [], 0.0, 0
@@ -366,7 +367,13 @@ def main() -> None:
             # regla block con c, R y u del kernel contra n_acept (filas con c: no
             # greedy)
             rc = np.asarray(arr["rch_c"][:k])
-            con_c = con_borr & np.isfinite(rc[:, 0])
+            # c = -inf es valido (p = 0 en el token del borrador); NaN, no hay c
+            con_c = con_borr & ~np.isnan(rc[:, 0])
+            greedy = m["temp"] == 0
+            total["blk_greedy"] += int((con_borr & ~con_c & greedy).sum())
+            total["blk_sin_c"] += int((con_borr & ~con_c & ~greedy).sum())
+            total["blk_menos_inf"] += int((con_c & np.isneginf(rc[:, 0])).sum())
+            total["blk_sin_borr"] += int((~sin & (npr == 0)).sum())
             acep = aceptados_block(rc, np.asarray(arr["rch_r"][:k]),
                                    np.asarray(arr["rch_u"][:k]), npr)
             total["blk_filas"] += int(con_c.sum())
@@ -433,11 +440,17 @@ def main() -> None:
              f"{total['rech_sin']} filas sin datos del rechazo, "
              f"{total['rech_lp_nan']} con obj_cand_lp en NaN, {total['rech_q']} con "
              f"bor_lse; en {total['rech_frag']} fragmentos")
-        ok = total["blk_mal"] == 0 and total["blk_filas"] > 0
+        # una fila con sorteo sin c es un hueco de la captura
+        ok = (total["blk_mal"] == 0 and total["blk_filas"] > 0
+              and total["blk_sin_c"] == 0)
         bien &= ok
         fila(f"block {'ok ' if ok else 'MAL'} {total['blk_filas']} filas con "
-             f"rch_c/rch_r/rch_u: la regla de _rejection_kernel (L = mayor i con "
-             f"u_i <= h_i) da n_acept en todas salvo {total['blk_mal']}")
+             f"rch_c no NaN (con borrador verificado y datos del rechazo; "
+             f"{total['blk_menos_inf']} con c = -inf): la regla de _rejection_kernel "
+             f"(L = mayor i con u_i <= h_i) da n_acept en todas salvo "
+             f"{total['blk_mal']}; afuera: {total['blk_greedy']} greedy, "
+             f"{total['blk_sin_c']} con sorteo y sin c, {total['blk_sin_borr']} sin "
+             f"borrador")
         fila(f"candidatos ··· {total['cand_rep']} filas verificadas con ids "
              f"repetidos en cand; |bor_lse - lse(punt/T)| max "
              f"{total['dq_sin_rep']:.3g} sin repetidos, {total['dq_con_rep']:.3g} "

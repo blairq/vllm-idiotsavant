@@ -502,20 +502,23 @@ class Vivo:
 
     def rechazo(self, procesados: torch.Tensor, sampled: torch.Tensor,
                 num_sampled: torch.Tensor, cu: torch.Tensor, vocab: int,
-                draft_logits: torch.Tensor | None, draft_sampled: torch.Tensor,
-                idx_mapping: torch.Tensor, req_state: torch.Tensor,
-                paso: torch.Tensor, pos: torch.Tensor, temperatura: torch.Tensor,
-                semillas: torch.Tensor, num_pasos: int, block: bool) -> None:
+                draft_logits: torch.Tensor | None, buffers: dict,
+                draft_sampled: torch.Tensor, idx_mapping: torch.Tensor,
+                req_state: torch.Tensor, paso: torch.Tensor, pos: torch.Tensor,
+                temperatura: torch.Tensor, semillas: torch.Tensor,
+                block: bool) -> None:
         """Un tramo de ``RejectionSampler._verify``, con los mismos tensores que
         recibe ``rejection_sample``: ``procesados`` [filas, V] (despues de
         ``apply_sampling_params``), ``sampled``/``num_sampled``/``cu`` del tramo,
         ``vocab`` (las columnas que normaliza el kernel), ``draft_logits``,
+        ``buffers`` (los intermedios que entrego ``rejection_sample``),
         ``draft_sampled``, ``idx_mapping``, ``req_state``/``paso``
         (``expanded_idx_mapping``/``expanded_local_pos``), ``pos``, ``temperatura``
-        y ``semillas`` por estado de pedido, ``num_pasos`` y si es ``block``. Por
-        fila:
+        y ``semillas`` por estado de pedido y si es ``block``. Por fila:
 
-        - ``obj_lse``: logsumexp de los procesados.
+        - ``obj_lse``: lse de los procesados; en los pasos del borrador, el que
+          reduce el kernel de sus estadisticas (NaN si greedy); en la fila extra,
+          ``torch.logsumexp`` de esa fila.
         - ``obj_emit``: logit procesado del token emitido (NaN si no emitio).
         - ``obj_cand_lp`` [16]: log p procesada en los candidatos que el borrador
           dejo en ``draft_logits`` (``_cached_candidate_ids``), y ``obj_cand_ids``
@@ -532,18 +535,20 @@ class Vivo:
         nan = float("nan")
         x = procesados[:, :vocab]
         filas = x.shape[0]
-        lse = torch.logsumexp(x.float(), dim=-1)
-        j = torch.arange(filas, device=x.device)
+        m = rechazo_kernel.medir(buffers, procesados, draft_sampled, cu, pos,
+                                 idx_mapping, temperatura, semillas, block)
         cu64 = cu.to(torch.int64)
+        lse = m["lse_t"]
+        extra = cu64[1:] - 1
+        lse[extra] = torch.logsumexp(x[extra].float(), dim=-1)
+        j = torch.arange(filas, device=x.device)
         req = torch.searchsorted(cu64[1:], j, right=True)
         loc = j - cu64[req]
         tok = sampled[req, loc.clamp(max=sampled.shape[1] - 1)].to(torch.int64)
         vale = (loc < num_sampled[req].to(torch.int64)) & (tok >= 0) & (tok < vocab)
         emit = x.gather(1, tok.clamp(0, vocab - 1).unsqueeze(1)).squeeze(1).float()
         r = {"obj_lse": lse, "obj_emit": torch.where(vale, emit, nan)}
-        r["rch_c"], r["rch_r"], r["rch_u"] = rechazo_kernel.medir(
-            procesados, draft_logits, draft_sampled, cu, pos, idx_mapping, req_state,
-            paso, temperatura, semillas, num_pasos, block)
+        r["rch_c"], r["rch_r"], r["rch_u"] = m["c"], m["r"], m["u"]
         estado = req_state.to(torch.int64)
         cache = getattr(self.spec, "_cached_candidate_ids", None)
         if draft_logits is not None and cache is not None:
@@ -555,9 +560,7 @@ class Vivo:
             lp = x.gather(1, ids).float() - lse[:, None]
             r["obj_cand_lp"] = torch.where(borr[:, None], lp, nan)
             r["obj_cand_ids"] = torch.where(borr[:, None], ids, -1).to(torch.int32)
-            temp = temperatura[e].float()
-            q = draft_logits[e, s, :vocab].float() / temp[:, None]
-            r["bor_lse"] = torch.where(borr & (temp != 0), torch.logsumexp(q, -1), nan)
+            r["bor_lse"] = torch.where(borr, m["lse_q"], nan)
         self._rechazo.append(r)
 
     def verificado(self, input_batch, sampled: torch.Tensor,
@@ -1170,6 +1173,11 @@ def quitar(runner, scheduler_output) -> None:
 
 def logits(runner, logits_: torch.Tensor) -> None:
     de(runner).logits(logits_)
+
+
+def capturando() -> bool:
+    """Si el rechazo tiene que entregar sus buffers (rango principal, captura)."""
+    return _vivo is not None and _vivo.principal and bool(_vivo.nivel)
 
 
 def rechazo(*args) -> None:
