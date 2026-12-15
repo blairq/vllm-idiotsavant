@@ -40,7 +40,7 @@ FAMILIAS = (
 PREFIJO = "vllm:q4_vivo_"
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
 MOTIVOS = ("sin_verificacion", "cortado", "vencido", "cola", "disco", "anillo",
-           "error")
+           "error", "tirado", "retenida")
 
 AGENTE = {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "min_p": 0.06,
           "presence_penalty": 1.5}

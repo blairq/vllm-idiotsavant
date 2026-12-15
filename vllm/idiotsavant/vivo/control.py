@@ -697,12 +697,12 @@ class Vivo:
         elif accion == "parar":
             self.nivel = 0
             self.union.vaciar()
-            # las retenidas no se pueden confirmar sin el aviso de fin: se cuentan
-            # como cortadas (las cuentas por pedido siguen)
+            # las retenidas no se pueden confirmar sin el aviso de fin: se descartan
+            # como ``retenida`` (verificadas; las cuentas por pedido siguen)
             n = sum(len(q) for q in self._retenidas.values())
             self._retenidas.clear()
             if n:
-                self._descartar("cortado", n)
+                self._descartar("retenida", n)
             if self.escritor is not None:
                 self.escritor.parar(esperar=0.0)
                 # sus ultimas filas se cuentan cuando las escribe

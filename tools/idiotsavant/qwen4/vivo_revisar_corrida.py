@@ -63,7 +63,8 @@ def meta_contrato(p: int) -> list:
 FC = {"fc": ((H,), "<i2"), "fc_idx": ((2,), "<i8")}
 DESTINO = {248069: 1, 248058: 2, 248059: 1, 248068: 0}
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
-TIRADO = "captura_descartes{motivo=tirado}"
+# descartes de filas o copias de pasos que el contador si cuenta
+PERDIDAS = ("cola", "disco", "error", "anillo", "retenida")
 
 
 def fila(texto: str) -> None:
@@ -132,15 +133,18 @@ def en(filas: list[dict], t: float, clave_: str) -> float:
 
 
 def contador_ok(filas: int, acept: int, d_filas: float, d_pasos: float,
-                d_acept: float, d_otros: float) -> bool:
+                d_acept: float, d_perdidas: float) -> bool:
     """Igualdad exacta (A2): las salidas que el planificador tiro (paso en vuelo al
     terminar) no son filas sino descartes ``tirado``, y pasos y aceptados salen del
-    mismo lugar que vllm:spec_decode_*. Cada paso contado es una fila o un descarte
-    de otro motivo (``d_otros``); sin esos descartes, la suma de ``n_acept`` es la
-    de aceptados. Una captura parada con pedidos en curso descarta sus filas
-    retenidas como ``cortado`` (aca cuentan como pasos)."""
-    return (d_filas == filas and filas + d_otros == d_pasos
-            and (acept == d_acept if d_otros == 0 else acept <= d_acept))
+    mismo lugar que vllm:spec_decode_*. ``sin_verificacion``, ``cortado`` y
+    ``vencido`` son propuestas que nunca se verificaron: no son pasos. Sin
+    ``PERDIDAS`` (filas o copias de pasos que si cuentan), filas = pasos y la suma de
+    ``n_acept`` = aceptados; con perdidas, cada una a lo sumo un paso."""
+    if d_filas != filas:
+        return False
+    if d_perdidas == 0:
+        return filas == d_pasos and acept == d_acept
+    return filas <= d_pasos <= filas + d_perdidas and acept <= d_acept
 
 
 def main() -> None:
@@ -296,16 +300,19 @@ def main() -> None:
             d_filas += en(s, t1 + 2, "captura_filas") - en(s, t0, "captura_filas")
             d_desc += (en(s, t1 + 2, "captura_descartes")
                        - en(s, t0, "captura_descartes"))
-        d_tirado = sum(en(s, t1 + 2, TIRADO) - en(s, t0, TIRADO)
-                       for x in caps
-                       for t0, t1 in [(x["inicio"], x["fin"] or s[-1]["t"])])
-        d_otros = d_desc - d_tirado
-        ok = contador_ok(n, total["acept"], d_filas, d_pasos, d_acept, d_otros)
+        def motivo(m: str) -> float:
+            k = f"captura_descartes{{motivo={m}}}"
+            return sum(en(s, (x["fin"] or s[-1]["t"]) + 2, k) - en(s, x["inicio"], k)
+                       for x in caps)
+
+        d_tirado = motivo("tirado")
+        d_perdidas = sum(motivo(m) for m in PERDIDAS)
+        ok = contador_ok(n, total["acept"], d_filas, d_pasos, d_acept, d_perdidas)
         bien &= ok
         fila(f"contador {'ok ' if ok else 'MAL'} filas {n} (captura_filas en la serie "
-             f"{d_filas:.0f}) + descartes {d_otros:.0f} = {n + d_otros:.0f} de "
-             f"{d_pasos:.0f} pasos; n_acept {total['acept']} de {d_acept:.0f} "
-             f"aceptados; tiradas (fuera, no son pasos) {d_tirado:.0f}")
+             f"{d_filas:.0f}) de {d_pasos:.0f} pasos, perdidas {d_perdidas:.0f}; "
+             f"n_acept {total['acept']} de {d_acept:.0f} aceptados; tiradas (no son "
+             f"pasos) {d_tirado:.0f}; descartes en total {d_desc:.0f}")
     else:
         fila("contador ··· sin serie o sin capturas en la ficha")
     for nombre in ("pedidos.jsonl", "eventos.jsonl"):

@@ -829,12 +829,15 @@ def test_cuentas_del_planificador(vivo_env, monkeypatch, P, tarde):
         for k, x in s.captura_descartes.items():
             d_desc[k] = d_desc.get(k, 0) + x
     assert d_desc.get("tirado", 0) == tiradas
-    d_otros = sum(x for k, x in d_desc.items() if k != "tirado")
+    # sin perdidas: igualdad exacta (los ``cortado`` son propuestas del ultimo paso
+    # de cada pedido, que nunca se verificaron)
+    perdidas = sum(d_desc.get(k, 0) for k in vr.PERDIDAS)
+    assert perdidas == 0, d_desc
     assert vr.contador_ok(len(m), int(m["n_acept"].sum()), d_filas, sp["pasos"],
-                          sp["aceptados"], d_otros), (len(m), d_filas, d_desc, sp)
+                          sp["aceptados"], perdidas), (len(m), d_filas, d_desc, sp)
     assert not vr.contador_ok(len(m) + 1, int(m["n_acept"].sum()), d_filas + 1,
-                              sp["pasos"], sp["aceptados"], d_otros)
-    grupos ={g for g in range(NG) if any(vv["pasos"][t * NG + g] for t in range(3))}
+                              sp["pasos"], sp["aceptados"], perdidas)
+    grupos = {g for g in range(NG) if any(vv["pasos"][t * NG + g] for t in range(3))}
     fila(f"vivo planificador ok  P={P} cosecha {'tarde' if tarde else 'en el paso'}: "
          f"{sp['pasos']} pasos, {sp['propuestos']} propuestos, {sp['aceptados']} "
          f"aceptados y {entregados} tokens iguales a spec_decode y a lo entregado; "

@@ -35,8 +35,11 @@ PREFIJO = "vllm:q4_vivo_"
 TIPOS_ORDEN = ("temperatura", "ranura", "alfa", "captura", "externo", "neutro")
 # ``tirado``: la verificacion de un paso que el planificador tiro (el pedido ya
 # habia terminado cuando llego su salida): ni el contador ni la captura la usan.
+# ``retenida``: fila ya verificada y retenida (``control._retener``) cuando se paro la
+# captura. ``sin_verificacion``, ``cortado`` y ``vencido`` son propuestas que nunca
+# se verificaron (no son pasos del contador).
 MOTIVOS_DESCARTE = ("sin_verificacion", "cortado", "vencido", "cola", "disco",
-                    "anillo", "error", "tirado")
+                    "anillo", "error", "tirado", "retenida")
 ESTADOS_VIGIA = ("ancla", "subiendo", "estable", "vuelta_atras", "detenido")
 
 
