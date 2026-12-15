@@ -2140,6 +2140,27 @@ def test_vivo_engine_actuadores_con_servidor_falso(tmp_path, monkeypatch,
          + "; un pedido ajeno repite")
 
 
+def test_clave_origenes_401():
+    """``vivo_engine clave``: los 401 del registro del engine por origen (ip) y ruta;
+    las lineas sin forma de acceso van aparte; un 1401 en otra linea no cuenta."""
+    import re
+
+    import vivo_engine as ve
+
+    lineas = ['INFO:     172.18.0.5:41234 - "POST /v1/chat/completions HTTP/1.1" 401 '
+              'Unauthorized',
+              'INFO:     172.18.0.5:41240 - "POST /v1/chat/completions HTTP/1.1" 401 '
+              'Unauthorized',
+              'INFO:     172.18.0.1:5000 - "GET /v1/models?x=1 HTTP/1.1" 401 '
+              'Unauthorized',
+              "ERROR algo unauthorized sin acceso"]
+    c = ve.origenes_401(lineas)
+    assert c == {("172.18.0.5", "POST /v1/chat/completions"): 2,
+                 ("172.18.0.1", "GET /v1/models"): 1, ("?", "?"): 1}
+    assert not re.search(r"\b401\b", "tokens 1401 de 2000")
+    fila("vivo clave ok  401 del registro por origen y ruta; lineas sin forma aparte")
+
+
 def test_opencode_alternado_cuentas():
     """``vivo_engine opencode --alternar-minutos``: las cuentas de cada bloque (grupo
     vivo, por tramo y posicion) se suman en su condicion; el control no entra; la

@@ -56,6 +56,7 @@ esta herramienta ni sus hijos usan la placa: los pedidos son HTTP.
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
 import pathlib
@@ -1171,14 +1172,42 @@ def _estado_http(ruta: str, k: str) -> int:
         return e.code
 
 
-def _lineas_401(contenedor: str, desde: str) -> tuple[int, int]:
+def _lineas_401(contenedor: str, desde: str) -> tuple[int, list[str]]:
     """(lineas, lineas con 401 o unauthorized) del registro de ``contenedor`` desde
-    ``desde``; no se imprime ninguna linea."""
+    ``desde``; quien llama no las imprime."""
     r = subprocess.run(["docker", "logs", "--since", desde, contenedor],
                        capture_output=True, text=True, timeout=120)
     lineas = (r.stdout + r.stderr).splitlines()
-    malas = [x for x in lineas if re.search(r"401|unauthori", x, re.I)]
-    return len(lineas), len(malas)
+    malas = [x for x in lineas if re.search(r"\b401\b|unauthori", x, re.I)]
+    return len(lineas), malas
+
+
+_ACCESO_401 = re.compile(
+    r'(\d+\.\d+\.\d+\.\d+):\d+ - "(\w+) ([^ ?"]+)[^"]*" 401\b')
+
+
+def origenes_401(lineas: list[str]) -> collections.Counter:
+    """{(ip, metodo ruta): n} de las lineas de acceso de uvicorn con 401
+    (``IP:PUERTO - "METODO RUTA HTTP/x" 401``), la ruta sin la consulta; las que no
+    tienen esa forma van como ("?", "?")."""
+    c: collections.Counter = collections.Counter()
+    for x in lineas:
+        m = _ACCESO_401.search(x)
+        c[(m.group(1), f"{m.group(2)} {m.group(3)}") if m else ("?", "?")] += 1
+    return c
+
+
+def esperar_sano(contenedor: str, tope: float = 180.0) -> str:
+    """Espera a que ``contenedor`` este ``healthy`` (tope en s); devuelve su estado."""
+    t0 = time.time()
+    while True:
+        salud = subprocess.run(["docker", "inspect", "-f",
+                                "{{.State.Health.Status}}", contenedor],
+                               capture_output=True, text=True,
+                               timeout=60).stdout.strip()
+        if salud == "healthy" or time.time() - t0 > tope:
+            return salud
+        time.sleep(5)
 
 
 def modo_clave(a: argparse.Namespace, p: Panel) -> None:
@@ -1194,16 +1223,26 @@ def modo_clave(a: argparse.Namespace, p: Panel) -> None:
     ok = bien == 200 and mal == 401
     p.anotar(f"clave        {'ok ' if ok else 'MAL'} con la clave del compose "
              f"{bien}; con otra al azar {mal} (van 200 y 401)")
-    salud = subprocess.run(["docker", "inspect", "-f", "{{.State.Health.Status}}",
-                            DASHBOARD], capture_output=True, text=True,
-                           timeout=60).stdout.strip()
-    n, n401 = _lineas_401(DASHBOARD, a.desde)
-    ok_d = salud == "healthy" and n401 == 0
-    p.anotar(f"dashboard    {'ok ' if ok_d else 'MAL'} {salud}; desde {a.desde}: "
-             f"{n} lineas de registro, {n401} con 401 o unauthorized")
-    n, n401 = _lineas_401(CONTENEDOR, a.desde)
-    p.anotar(f"ajenos       {n401} lineas con 401 en el registro del engine desde "
-             f"{a.desde} (de {n}): pedidos con otra clave")
+    t0 = time.time()
+    p.etapa("dashboard sano", 200)
+    salud = esperar_sano(DASHBOARD)
+    n, malas = _lineas_401(DASHBOARD, a.desde)
+    ok_d = salud == "healthy" and not malas
+    p.anotar(f"dashboard    {'ok ' if ok_d else 'MAL'} {salud} (espero "
+             f"{mmss(time.time() - t0)}); desde {a.desde}: {n} lineas de registro, "
+             f"{len(malas)} con 401 o unauthorized")
+    n, malas = _lineas_401(CONTENEDOR, a.desde)
+    org = origenes_401(malas)
+    # el 401 de esta comprobacion (GET /v1/models con la clave al azar)
+    propia = next((x for x in org if x[1] == "GET /v1/models"), None)
+    if propia is not None:
+        org[propia] -= 1
+        org = +org
+    p.anotar(f"ajenos       {sum(org.values())} pedidos con 401 en el registro del "
+             f"engine desde {a.desde} (de {n} lineas; sin el de esta comprobacion), "
+             f"{len({ip for ip, _ in org})} origenes distintos")
+    for (ip, ruta), v in org.most_common(10):
+        p.anotar(f"ajenos       {v} de {ip} a {ruta}")
     if not (ok and ok_d):
         raise SystemExit("clave: MAL")
 
