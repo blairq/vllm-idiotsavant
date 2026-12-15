@@ -246,6 +246,35 @@ def por_tramo(rs: list[dict]) -> list[tuple[str, str]]:
     return out
 
 
+def texto_tramo(antes: dict, despues: dict, segundos: float) -> str:
+    """Lo que paso entre dos lecturas de /metrics: pedidos terminados, tokens, tok/s
+    y aceptados por paso por tramo y por grupo (de las metricas del servidor)."""
+    ped = delta(antes, despues, "vllm:request_success_total")
+    gen = delta(antes, despues, "vllm:generation_tokens_total")
+
+    def app(**f) -> str:
+        p = delta(antes, despues, f"{PREFIJO}pasos_total", **f)
+        a = delta(antes, despues, f"{PREFIJO}aceptados_total", **f)
+        return f"{a / p:.2f} ({p:.0f} pasos)" if p else "- (0 pasos)"
+
+    tramos = ", ".join(f"{t} {app(tramo=t)}" for t in TRAMOS)
+    grupos = ", ".join(f"{g} {app(grupo=g)}" for g in ("vivo", "control"))
+    return (f"{ped:.0f} pedidos terminados, {gen:.0f} tokens, "
+            f"{gen / segundos if segundos else 0:.1f} tok/s; aceptados por paso: "
+            f"{tramos}; {grupos}")
+
+
+def texto_posiciones(antes: dict, despues: dict) -> str:
+    """Aceptacion por posicion (aceptados en j / pasos) entre dos lecturas."""
+    pasos = delta(antes, despues, f"{PREFIJO}pasos_total")
+    pos = sorted({int(dict(et)["posicion"]) for (n, et) in despues
+                  if n == f"{PREFIJO}aceptados_pos_total"})
+    vals = [delta(antes, despues, f"{PREFIJO}aceptados_pos_total", posicion=str(j))
+            for j in pos]
+    return (f"{len(pos)} posiciones, {pasos:.0f} pasos: "
+            + " / ".join(f"{v / pasos:.2f}" if pasos else "-" for v in vals))
+
+
 def texto_captura(antes: dict, despues: dict) -> str:
     f = delta(antes, despues, f"{PREFIJO}captura_filas_total")
     b = delta(antes, despues, f"{PREFIJO}captura_bytes_total")

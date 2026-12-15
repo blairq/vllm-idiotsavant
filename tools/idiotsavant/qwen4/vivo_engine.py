@@ -32,6 +32,16 @@ tope y filas ``ok``/``MAL`` con la cifra que lo prueba.
 * ``carga``: ``--minutos`` de pedidos variados (para el tablero); con ``--captura N``
   la captura prendida en nivel N mientras dura (y apagada al final). Filas por caso
   (tok/s, tokens por paso) y por tramo (aceptados por paso).
+* ``opencode``: una sesion real de agente. ``opencode run`` sin interfaz con
+  ``--agente`` (``build_high`` de la config de opencode del usuario: su modelo y su
+  URL, que con produccion abajo llega a este engine; la herramienta no lee esa
+  config) y ``--pedido`` (por defecto un RPG de consola) en una carpeta nueva y vacia
+  ``datos/t/borrador_vivo/opencode/<sello>/trabajo``; a los ``--minutos`` se corta el
+  grupo del proceso (SIGTERM, SIGKILL a los 15 s). Con ``--captura N`` la captura
+  prendida mientras dura. Fila por minuto (pedidos, tokens, tok/s, aceptados por paso
+  por tramo y grupo, de /metrics) y al final totales, aceptacion por posicion, filas
+  y descartes de la captura, sumas contra ``spec_decode``, tamano de la corrida y los
+  archivos que dejo (lineas; los ``.py`` con ``py_compile``, sin ejecutarlos).
 
 La clave de la API se lee del ``.env`` de la carpeta del compose y no se imprime. Ni
 esta herramienta ni sus hijos usan la placa: los pedidos son HTTP.
@@ -495,10 +505,140 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
         raise SystemExit(f"{malos} pedidos MAL")
 
 
+OPENCODE = pathlib.Path.home() / ".opencode/bin/opencode"
+PEDIDO_RPG = ("Hacé un RPG de consola (CLI) en Python, jugable, con combate por "
+              "turnos, inventario, niveles y guardado de partida; escribí el código en "
+              "esta carpeta, probalo y corregí lo que falle")
+
+
+def cortar_grupo(proc: subprocess.Popen) -> str:
+    """SIGTERM al grupo del proceso (opencode y sus hijos), SIGKILL a los 15 s."""
+    import signal
+
+    if proc.poll() is not None:
+        return f"ya habia terminado (salida {proc.returncode})"
+    os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(15)
+        como = "SIGTERM"
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(15)
+        como = "SIGKILL (no salio con SIGTERM en 15 s)"
+    try:
+        os.killpg(proc.pid, 0)
+        quedan = "quedan procesos del grupo"
+    except ProcessLookupError:
+        quedan = "sin procesos del grupo"
+    return f"cortado con {como}, salida {proc.returncode}, {quedan}"
+
+
+def eventos_opencode(ruta: pathlib.Path) -> dict[str, int]:
+    cuenta: dict[str, int] = {}
+    if ruta.is_file():
+        for linea in ruta.read_text(errors="replace").splitlines():
+            try:
+                t = json.loads(linea).get("type", "?")
+            except ValueError:
+                t = "no_json"
+            cuenta[t] = cuenta.get(t, 0) + 1
+    return cuenta
+
+
+def opencode(a: argparse.Namespace, p: Panel) -> None:
+    """Sesion real de agente: ``opencode run`` con ``--agente`` (por defecto
+    build_high, el de la config de opencode del usuario) en una carpeta vacia nueva,
+    ``--minutos`` y cortado; la captura en ``--captura`` mientras dura."""
+    k = exigir_arriba(p)
+    sello = time.strftime("%Y%m%d-%H%M%S")
+    base = candado_gpu.datos() / "t/borrador_vivo/opencode" / sello
+    juego, xdg = base / "trabajo", base / "xdg"
+    juego.mkdir(parents=True)
+    xdg.mkdir()
+    eventos, errores = base / "eventos.jsonl", base / "stderr.log"
+    p.anotar(f"carpeta      {juego} (vacia; datos de opencode aparte en {xdg})")
+    antes = ini = vivo_carga.metricas(URL)
+    if a.captura:
+        captura(p, k, "iniciar", a.captura)
+    env = {**os.environ, "XDG_DATA_HOME": str(xdg)}
+    t0 = time.time()
+    with eventos.open("wb") as fo, errores.open("wb") as fe:
+        proc = subprocess.Popen(
+            [str(OPENCODE), "run", "--standalone", "--agent", a.agente,
+             "--format", "json", a.pedido or PEDIDO_RPG],
+            cwd=juego, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, env=env,
+            start_new_session=True)
+        p.anotar(f"opencode     lanzado pid {proc.pid}, agente {a.agente}, "
+                 f"{a.minutos} min")
+        try:
+            for minuto in range(1, int(a.minutos) + 1):
+                p.etapa(f"opencode minuto {minuto}", 90)
+                fin_min = t0 + 60 * minuto
+                while time.time() < fin_min and proc.poll() is None:
+                    time.sleep(2)
+                ahora = vivo_carga.metricas(URL)
+                seg = time.time() - (t0 + 60 * (minuto - 1))
+                ev = eventos_opencode(eventos)
+                p.anotar(f"minuto {minuto}     "
+                         + vivo_carga.texto_tramo(antes, ahora, seg)
+                         + f"; eventos de opencode hasta aca {ev}")
+                antes = ahora
+                if proc.poll() is not None:
+                    p.anotar(f"opencode     termino solo a los "
+                             f"{mmss(time.time() - t0)} (salida {proc.returncode})")
+                    break
+        finally:
+            p.etapa("corte y cierre", 120)
+            p.anotar(f"opencode     {cortar_grupo(proc)} a los "
+                     f"{mmss(time.time() - t0)}")
+            if a.captura:
+                time.sleep(3)
+                captura(p, k, "parar")
+    time.sleep(5)
+    fin = vivo_carga.metricas(URL)
+    total = time.time() - t0
+    p.anotar("total        " + vivo_carga.texto_tramo(ini, fin, total))
+    p.anotar("posiciones   " + vivo_carga.texto_posiciones(ini, fin))
+    p.anotar("captura      " + vivo_carga.texto_captura(ini, fin))
+    filas_m, _ = vivo_carga.revisar_metricas(fin)
+    for x in filas_m:
+        if x.startswith(("suma", "posiciones")):
+            p.anotar(f"metricas     {x}")
+    est = http("/vivo/estado", k)
+    carpeta = pathlib.Path(est.get("carpeta", ""))
+    if carpeta.is_dir():
+        tam = sum(f.stat().st_size for f in carpeta.rglob("*") if f.is_file())
+        p.anotar(f"corrida      {carpeta}: {tam / 1e6:.1f} MB en disco")
+    archivos = sorted(f for f in juego.rglob("*") if f.is_file()
+                      and "__pycache__" not in f.parts)
+    for f in archivos[:40]:
+        try:
+            lineas = len(f.read_text(errors="replace").splitlines())
+        except OSError:
+            lineas = -1
+        compila = ""
+        if f.suffix == ".py":
+            r = subprocess.run([sys.executable, "-m", "py_compile", str(f)],
+                               capture_output=True, text=True, timeout=60)
+            compila = (", compila" if r.returncode == 0
+                       else f", NO compila: {ultimas(r.stderr, 1)}")
+        p.anotar(f"archivo      {f.relative_to(juego)}: {lineas} lineas{compila}")
+    p.anotar(f"archivos     {len(archivos)} en {juego}"
+             + (" (se muestran 40)" if len(archivos) > 40 else ""))
+    texto = eventos.read_text(errors="replace") if eventos.is_file() else ""
+    adj = guardar_adjunto(texto + "\n--- stderr ---\n"
+                          + errores.read_text(errors="replace"), "vivo_engine_opencode")
+    p.anotar(f"adjunto      {adj} (eventos de opencode y stderr)")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
-                                     "guardia"))
+                                     "opencode", "guardia"))
+    ap.add_argument("--agente", default="build_high",
+                    help="opencode: agente de la config de opencode del usuario")
+    ap.add_argument("--pedido", default="",
+                    help="opencode: el pedido (por defecto el RPG de consola)")
     ap.add_argument("--tokens", type=int, choices=range(1, 17), metavar="1..16",
                     help="subir: tokens del borrador (Q4_BORRADOR_TOKENS del compose; "
                          "sin la opcion, 5)")
@@ -516,7 +656,7 @@ def main() -> None:
     p = Panel(f"vivo_engine {a.modo}", SALIDA / f"avance_{a.modo}.log")
     try:
         {"subir": subir, "seguir": seguir, "bajar": bajar, "comprobar": comprobar,
-         "carga": carga}[a.modo](a, p)
+         "carga": carga, "opencode": opencode}[a.modo](a, p)
     finally:
         p.cerrar()
 
