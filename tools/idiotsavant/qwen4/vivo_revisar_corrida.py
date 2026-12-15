@@ -285,9 +285,11 @@ def main() -> None:
         frac_a = total["acept"] / d_acept if d_acept else 0
         # Con planificacion asincrona el paso que estaba en vuelo cuando un pedido
         # termino se verifica (y puede quedar como fila) pero el planificador lo
-        # tira y el contador tampoco lo cuenta: a lo sumo uno por pedido terminado
-        # en la ventana. Mas filas que eso, o menos aceptados que filas de mas por
-        # P, es MAL.
+        # tira y el contador tampoco lo cuenta. Casi siempre vuelve sin muestra y no
+        # se une: medido 2 filas de mas en 180 pedidos. Tope ajustado: 1 % de los
+        # pedidos terminados en la ventana + 2. PROVISORIO: cuando la captura
+        # excluya esas filas (pedido al paquete de actuadores, A2), volver a exigir
+        # filas == pasos y n_acept == aceptados.
         terminados = 0
         ruta_p = c / "pedidos.jsonl"
         if ruta_p.is_file():
@@ -300,14 +302,16 @@ def main() -> None:
                                   for x in caps)
         de_mas = n - d_pasos
         acept_de_mas = total["acept"] - d_acept
-        ok = (d_filas == n and 0 <= de_mas <= terminados
+        tope = int(0.01 * terminados) + 2
+        ok = (d_filas == n and 0 <= de_mas <= tope
               and 0 <= acept_de_mas <= de_mas * P)
         bien &= ok
         fila(f"contador {'ok ' if ok else 'MAL'} filas {n} (captura_filas en la serie "
              f"{d_filas:.0f}) de {d_pasos:.0f} pasos ({100 * frac_f:.1f} %); "
              f"n_acept {total['acept']} de {d_acept:.0f} aceptados "
              f"({100 * frac_a:.1f} %); filas de mas {de_mas:.0f} (pasos en vuelo al "
-             f"terminar, tope {terminados} pedidos terminados en la ventana), "
+             f"terminar, tope {tope}: 1 % de {terminados} pedidos terminados en la "
+             f"ventana + 2, provisorio), "
              f"aceptados de mas {acept_de_mas:.0f}; descartes {d_desc:.0f}")
     else:
         fila("contador ··· sin serie o sin capturas en la ficha")
