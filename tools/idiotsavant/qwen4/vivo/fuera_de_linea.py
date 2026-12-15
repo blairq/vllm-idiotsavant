@@ -1058,51 +1058,73 @@ def _pesos_ventana(forma: str, d: np.ndarray, cnt: np.ndarray, N: int) -> np.nda
     return np.where(dentro, w, 0.0).astype(np.float32)
 
 
-def _distancia_pila(t: list[int]) -> np.ndarray:
-    """Por posicion b: cuantas palabras distintas aparecieron desde la aparicion
-    anterior de ``t[b]`` (-1 si es la primera). Arbol de Fenwick sobre las marcas
-    de la aparicion mas reciente de cada palabra."""
+def _puntaje_servidor(t: list[int], N: int, vida: int):
+    """La ventana del servidor recorrida sobre el texto ``t``: hasta N ids unicos
+    con puntaje; al aparecer una palabra que esta, puntaje <- puntaje * 2^(-d /
+    vida) + 1 (d = tokens desde su aparicion anterior); si no esta, entra con 1 y,
+    si la ventana estaba llena, sale la de MENOR PUNTAJE DECAIDO al momento (a
+    igual puntaje, la menos reciente). El decaido de i en t es s_i 2^(-(t - q_i) /
+    vida), que ordena igual que log2 s_i + q_i / vida: una cola con prioridad fija.
+    Devuelve, por posicion q: el puntaje recien actualizado y la posicion en que
+    esa palabra sale de la ventana antes de volver a aparecer (len(t) si no)."""
+    import heapq
+    import math
+
     n = len(t)
-    arbol = [0] * (n + 1)
-    ult: dict[int, int] = {}
-    out = np.full(n, -1, np.int64)
-    total = 0
+    s = [1.0] * n
+    sale = [n] * n
+    ult: dict[int, int] = {}          # palabra -> ultima posicion, si esta
+    cola: list = []
     for b, w in enumerate(t):
-        a_ = ult.get(w)
-        if a_ is not None:
-            i, s = a_ + 1, 0
-            while i > 0:
-                s += arbol[i]
-                i -= i & -i
-            out[b] = total - s
-            i = a_ + 1
-            while i <= n:
-                arbol[i] -= 1
-                i += i & -i
-            total -= 1
-        i = b + 1
-        while i <= n:
-            arbol[i] += 1
-            i += i & -i
-        total += 1
+        q = ult.get(w)
+        if q is not None:
+            s[b] = s[q] * 0.5 ** ((b - q) / vida) + 1.0
+        else:
+            while len(ult) >= N:
+                _, q2, w2 = heapq.heappop(cola)
+                if ult.get(w2) == q2:
+                    del ult[w2]
+                    sale[q2] = b
         ult[w] = b
+        heapq.heappush(cola, (math.log2(s[b]) + b / vida, b, w))
+    return np.asarray(s, np.float64), np.asarray(sale, np.int64)
+
+
+def _atribuir(clave, dr, em, dn, tramo, rango, tok) -> dict:
+    """Reparto de la ganancia del juez entre palabras: la diferencia por posicion
+    (empujado menos beta 0) se carga a la palabra correcta de esa posicion (la
+    emitida). Por tramo: la parte de las 50 / 500 / 2000 mas frecuentes de la
+    captura y del resto, y las 30 palabras que mas suman."""
+    P = dr.shape[1]
+    out: dict = {}
+    for t, tn in enumerate(TRAMOS):
+        fs = tramo == t
+        if not fs.any():
+            continue
+        e = em[fs][:, :P]
+        v = np.nan_to_num(dr[fs]) * (dn[fs] & (e >= 0))
+        ids = np.maximum(e, 0).ravel()
+        por = np.bincount(ids, v.ravel(), minlength=len(rango))
+        tot = float(por.sum())
+        n_f = int(fs.sum())
+        partes = {}
+        for k_ in (50, 500, 2000):
+            partes[f"top{k_}"] = float(por[rango[:len(por)] < k_].sum())
+        partes["resto"] = tot - partes["top2000"]
+        mejores = np.argsort(-por)[:30]
+        lista = [{"id": int(i), "texto": tok.decode([int(i)]) if tok else "",
+                  "puesto": int(rango[i]), "suma_por_paso": float(por[i] / n_f)}
+                 for i in mejores]
+        out[tn] = {"total_por_paso": tot / n_f, "partes_por_paso":
+                   {k_: x / n_f for k_, x in partes.items()}, "30_mejores": lista}
+        _fila(f"atribucion {clave} {tn}: total {tot / n_f:+.4f} por paso; top50 "
+              f"{partes['top50'] / n_f:+.4f}, top500 {partes['top500'] / n_f:+.4f}, "
+              f"top2000 {partes['top2000'] / n_f:+.4f}, resto "
+              f"{partes['resto'] / n_f:+.4f}")
+        _fila(f"atribucion {clave} {tn} 30 mejores: " + " | ".join(
+            f"{x['texto']!r} #{x['puesto']} {x['suma_por_paso']:+.4f}"
+            for x in lista))
     return out
-
-
-def _puntaje_servidor(t: list[int], sd: np.ndarray, N: int, vida: int) -> np.ndarray:
-    """Puntaje de la ventana del servidor en cada posicion, recien actualizado: N
-    ids unicos por recencia con desalojo del menos reciente; al repetirse,
-    puntaje <- puntaje * 2^(-d / vida) + 1 si seguia en la ventana (menos de N
-    distintas desde su aparicion anterior), si no vuelve a 1."""
-    s = [1.0] * len(t)
-    sdl = sd.tolist()
-    ult: dict[int, int] = {}
-    for b, w in enumerate(t):
-        a_ = ult.get(w)
-        if a_ is not None and 0 <= sdl[b] < N:
-            s[b] = s[a_] * 0.5 ** ((b - a_) / vida) + 1.0
-        ult[w] = b
-    return np.asarray(s, np.float64)
 
 
 def ventana(a) -> dict:
@@ -1159,7 +1181,8 @@ def ventana(a) -> dict:
     pares_sp: dict = {v: [] for v in pvidas}   # (fila, j, lugar, conteo)
     srv_n = a.servidor_n or []
     srv_v = (a.servidor_vidas or [200, 1000, 5000]) if srv_n else []
-    H = max([H, *(min(40000, 4 * v) for v in srv_v)])
+    H = max([H, *(min(40000, 4 * v) for v in srv_v),
+             *([40000] if a.pedido_top else [])])
     orden = np.lexsort((m["paso"], m["pedido"]))
     win: list[tuple] = [None] * R
     t0 = time.time()
@@ -1170,18 +1193,20 @@ def ventana(a) -> dict:
         texto = texto[texto >= 0]
         s_srv = {}
         if srv_n:
-            sd = _distancia_pila(texto.tolist())
-            s_srv = {(N, v): _puntaje_servidor(texto.tolist(), sd, N, v)
-                     for N in srv_n for v in srv_v}
+            tl = texto.tolist()
+            s_srv = {(N, v): _puntaje_servidor(tl, N, v) for N in srv_n
+                     for v in srv_v}
         i0 = 0
         for f in filas:
             if pos_de[f] >= 0:
                 hr = texto[max(0, i0 - H):i0][::-1]       # 0 = la ultima emitida
                 ids, d, inv = np.unique(hr, return_index=True, return_inverse=True)
                 nn = len(ids)
-                # puntaje del servidor en su ultima aparicion, decaido hasta ahora
-                srv = {k_: (s_[i0 - 1 - d] * 0.5 ** (d / k_[1])).astype(np.float32)
-                       for k_, s_ in s_srv.items()}
+                # puntaje del servidor en su ultima aparicion, decaido hasta ahora;
+                # 0 si ya salio de la ventana
+                srv = {k_: np.where(sl_[i0 - 1 - d] >= i0, s_[i0 - 1 - d]
+                                    * 0.5 ** (d / k_[1]), 0.0).astype(np.float32)
+                       for k_, (s_, sl_) in s_srv.items()}
                 win[pos_de[f]] = (
                     ids, d, {N: np.bincount(inv[:N], minlength=nn) for N in ns},
                     np.bincount(inv, minlength=nn),
@@ -1224,11 +1249,6 @@ def ventana(a) -> dict:
         for k_, s_ in srv.items():
             wsrv[k_][r, :n_] = s_
     del win
-    # puesto por recencia entre las palabras distintas (0 = la ultima emitida)
-    wrank = np.full((R, W), W, np.int32)
-    o_ = np.argsort(np.where(wd >= 0, wd, np.iinfo(np.int32).max), 1, kind="stable")
-    np.put_along_axis(wrank, o_, np.arange(W, dtype=np.int32)[None], 1)
-    wrank[wd < 0] = W
     cpar = {}
     for v in pvidas:
         cpar[v] = np.zeros((R, P, W), np.float32)
@@ -1284,12 +1304,14 @@ def ventana(a) -> dict:
         if nombre == "no":
             return np.ones((R, W), np.float32)
         r_ = rango[np.maximum(wid, 0)]
+        if nombre.startswith("comunes"):
+            return (r_ < int(nombre[7:])).astype(np.float32)
         if nombre.startswith("duro"):
             return (r_ >= int(nombre[4:])).astype(np.float32)
         if nombre == "suave":
             f = np.maximum(frec[np.maximum(wid, 0)], 1).astype(np.float64)
             return np.minimum(1.0, np.log(f_max / f) / c_suave).astype(np.float32)
-        raise SystemExit(f"--raras: {nombre}? (no, duro500, duro2000, suave)")
+        raise SystemExit(f"--raras: {nombre}? (no, duroK, comunesK, suave)")
 
     def peso_lista(vida, X, forma, min2):
         """Lista por pedido: cada palabra emitida suma 1 a su puntaje y todos
@@ -1407,7 +1429,7 @@ def ventana(a) -> dict:
                             nombre(formas[0], n_ref, b, "no", 0.0)))
 
     def peso_servidor(N, forma, v):
-        dentro = wrank < N
+        dentro = (wsrv[N, v] > 0) & (wid >= 0)
         if forma == "plano":
             return dentro.astype(np.float32)
         if forma == "decae":
@@ -1418,15 +1440,29 @@ def ventana(a) -> dict:
 
     for N in srv_n:
         for sf in a.servidor_formas or ["plano", "decae", "tope"]:
-            for v in (srv_v if sf != "plano" else [0]):
+            for v in srv_v:
                 for b in betas:
                     for ra in raras:
                         combos.append((
-                            f"servidor/N{N}/{sf}" + (f"/v{v}" if v else "")
-                            + f"/b{b:g}" + (f"/{ra}" if ra != "no" else ""),
+                            f"servidor/N{N}/{sf}/v{v}/b{b:g}"
+                            + (f"/{ra}" if ra != "no" else ""),
                             lambda N=N, sf=sf, v=v, b=b, r_=ra: b
                             * peso_servidor(N, sf, v) * peso_raras(r_), 0.0,
                             nombre(formas[0], n_ref, b, "no", 0.0)))
+    def peso_pedido(K_):
+        """Las K_ palabras mas repetidas del pedido (en la historia de H tokens),
+        esten o no en la ventana reciente."""
+        cn = np.where(wid >= 0, wtot, 0)
+        if K_ < W:
+            kth = np.partition(cn, W - K_, axis=1)[:, W - K_:W - K_ + 1]
+            cn = np.where(cn >= np.maximum(kth, 1), cn, 0)
+        return (cn > 0).astype(np.float32)
+
+    for K_ in a.pedido_top or []:
+        for b in betas:
+            combos.append((f"pedido/top{K_}/b{b:g}", lambda K_=K_, b=b: b
+                           * peso_pedido(K_), 0.0,
+                           nombre(formas[0], n_ref, b, "no", 0.0)))
     por_clave = {c_[0]: c_ for c_ in combos}
     for C in a.pares_con or []:
         if C not in por_clave:
@@ -1452,6 +1488,12 @@ def ventana(a) -> dict:
                         lambda v=v, n_=norma, b2=b2, c_=con: peso_pares(v, n_, b2, c_),
                         0.0, con or ""))
     _fila(f"ventana: {len(combos)} combinaciones")
+    tok = None
+    if a.atribuir:
+        import candado_gpu
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(candado_gpu.datos() / "q4-tok-oficial",
+                                            trust_remote_code=True)
     refs: dict = {}
     t0 = time.time()
     for ic, (clave, wfn, duda, ref) in enumerate(combos):
@@ -1499,6 +1541,9 @@ def ventana(a) -> dict:
                       f"{x['entra'] or 0:.3f} sale {x['sale'] or 0:.3f}; "
                       f"aceptadas: sale {x['sale_aceptadas'] or 0:.4f}; pos "
                       + " ".join(f"{v:+.3f}" for v in x["por_posicion"]) + txt_ref)
+        if clave in (a.atribuir or []):
+            res.setdefault("atribucion", {})[clave] = _atribuir(
+                clave, r1[idx] - r0[idx], em, dn[idx], m["tramo"][idx], rango, tok)
         res["variantes"][clave] = d_v
         _fila(f"ventana: combinacion {ic + 1}/{len(combos)} en "
               f"{(time.time() - t0) / 60:.1f} min")
@@ -3751,6 +3796,11 @@ def argumentos(argv=None):
                     "servidor (200,1000,5000)")
     ap.add_argument("--servidor-formas", type=lambda s: s.split(","), default=None,
                     help="ventana: plano, decae, tope")
+    ap.add_argument("--pedido-top", type=lambda s: [int(x) for x in s.split(",")],
+                    default=None, help="ventana: empujon a las K mas repetidas del "
+                    "pedido, esten o no en la ventana reciente")
+    ap.add_argument("--atribuir", type=lambda s: s.split(","), default=None,
+                    help="ventana: claves cuya ganancia se reparte por palabra")
     ap.add_argument("--lista-min2", action="store_true",
                     help="ventana: tambien la lista solo con palabras vistas 2 veces")
     ap.add_argument("--pares-vidas", type=lambda s: [int(x) for x in s.split(",")],
