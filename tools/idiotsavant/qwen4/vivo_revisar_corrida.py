@@ -67,29 +67,37 @@ def opcionales_minp(p: int) -> dict:
 
 def opcionales_memoria(p: int) -> dict:
     """Memoria corta del borrador (solo con VLLM_Q4_VIVO_MEMORIA): w sumado a cada
-    candidato y el 16.o valor sin empujon de cada posicion."""
+    candidato y, en capturas anteriores al cambio de costo, el 16.o valor sin
+    empujon de cada posicion (``mem_umbral``, opcional)."""
     return {"mem_beta": ((p, K), "<f4"), "mem_umbral": ((p,), "<f4")}
 
 
-def revisar_memoria(mb: np.ndarray, mu: np.ndarray, un: np.ndarray,
+def revisar_memoria(mb: np.ndarray, mu: np.ndarray | None, un: np.ndarray,
                     grupo: np.ndarray, npr: np.ndarray) -> dict[str, int]:
-    """``mem_beta`` [N, P, K], ``mem_umbral`` [N, P] y ``unario`` [N, P, K] (el
-    puntaje con el empujon ya sumado) en las posiciones propuestas. El empujon solo
-    sube valores, asi que los 16 elegidos con empujon valen >= el 16.o sin empujon:
-    ``unario`` >= ``mem_umbral`` en todos los candidatos (con w > 0 o sin el). Ademas
-    w finito en [0, 8], umbral finito, y el grupo de control (1) con w todo 0.
-    Informa candidatos con w > 0 y los que entraron por el empujon (unario - w <
-    umbral; aproximado: el empujon se sumo sobre el logit bf16)."""
+    """``mem_beta`` [N, P, K], ``mem_umbral`` [N, P] (o None) y ``unario`` [N, P, K]
+    (el puntaje con el empujon ya sumado) en las posiciones propuestas. El empujon
+    solo sube valores, asi que los 16 elegidos con empujon valen >= el 16.o sin
+    empujon: ``unario`` >= ``mem_umbral`` en todos los candidatos (con w > 0 o sin
+    el). Ademas w finito en [0, 8], umbral finito, y el grupo de control (1) con w
+    todo 0. Informa candidatos con w > 0 y los que entraron por el empujon (unario -
+    w < umbral; aproximado: el empujon se sumo sobre el logit bf16). Sin umbral, la
+    cota del motor: unario - w < el 16.o unario (con empujon)."""
     p = mb.shape[1]
     pos = np.arange(p)[None, :] < np.asarray(npr)[:, None]
     ctl = np.asarray(grupo) == 1
     un = un.astype(np.float32)
     mb_mal = (~np.isfinite(mb) | (mb < 0) | (mb > 8)).any(axis=2)
-    mu_mal = ~np.isfinite(mu)
-    debajo = (un < mu[..., None]) & pos[..., None]
+    if mu is None:
+        mu_mal = np.zeros_like(pos)
+        debajo = np.zeros_like(un, bool)
+        ref = un[..., -1]
+    else:
+        mu_mal = ~np.isfinite(mu)
+        debajo = (un < mu[..., None]) & pos[..., None]
+        ref = mu
     con_w = (mb > 0) & pos[..., None]
     with np.errstate(invalid="ignore"):
-        entro = con_w & (un - mb < mu[..., None])
+        entro = con_w & (un - mb < ref[..., None])
     return {"pos": int(pos.sum()),
             "fuera": int(((mb_mal | mu_mal) & pos).sum()),
             "debajo": int(debajo.sum()),
@@ -211,8 +219,8 @@ def leer_fragmento(carpeta: pathlib.Path, p: int) -> tuple[dict, list[str]]:
     if (OPC.keys() & a.keys()) and not OPC.keys() <= a.keys():
         malos.append(f"de {sorted(OPC)} falta uno")
     MEM = opcionales_memoria(p)
-    if (MEM.keys() & a.keys()) and not MEM.keys() <= a.keys():
-        malos.append(f"de {sorted(MEM)} falta uno")
+    if "mem_umbral" in a and "mem_beta" not in a:
+        malos.append("mem_umbral sin mem_beta")
     OPC = {**OPC, **opcionales_minp(p), **MEM}
     for k, (forma, dt) in OPC.items():
         x = a.get(k)
@@ -481,7 +489,8 @@ def main() -> None:
             total["minp_control_no1"] += ctl
         if "mem_beta" in arr:
             r_ = revisar_memoria(np.asarray(arr["mem_beta"][:k]),
-                                 np.asarray(arr["mem_umbral"][:k]),
+                                 (np.asarray(arr["mem_umbral"][:k])
+                                  if "mem_umbral" in arr else None),
                                  np.asarray(arr["unario"][:k]), m["grupo"], npr)
             total["mem_frag"] += 1
             for c_, v_ in r_.items():

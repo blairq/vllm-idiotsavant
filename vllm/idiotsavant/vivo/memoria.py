@@ -1,48 +1,55 @@
 # SPDX-License-Identifier: Apache-2.0
 """Memoria corta del borrador (DFlash2-plus etapa 1, ``VLLM_Q4_VIVO_MEMORIA``).
 
-Ventana por pedido con los ultimos N tokens EMITIDOS (sin el prompt), en la placa, en
-los dos rangos, indexada por la ranura del pedido (``[max_num_reqs + 1, N]``; la
-ultima ranura es de descarte):
+Ventana por pedido de hasta N palabras DISTINTAS de lo emitido (sin el prompt), en la
+placa, en los dos rangos, indexada por la ranura del pedido (``[max_num_reqs + 1,
+N]``; la ultima ranura es de descarte). Cada lugar guarda:
 
-* ``ids`` int32: el token (-1 vacio);
-* ``pos`` int32: su indice dentro de lo generado (0 = primer token emitido; -1 vacio).
-  El token de indice g vive en la columna ``g % N``;
-* ``largo`` int64: tokens emitidos hasta ahora.
+* ``ids`` int32: la palabra (-1 vacio);
+* ``ult`` int32: el indice (dentro de lo generado) de su ultima aparicion (-1 vacio);
+* ``punt`` float32: su puntaje al aparecer por ultima vez: al emitirse,
+  ``punt <- punt * 2^(-d / vida) + 1`` (d: tokens desde la aparicion anterior; vida 0:
+  1, sin memoria de repeticiones). La primera vez, 1;
 
-La actualiza ``anotar`` desde ``Vivo.verificado`` con los mismos tensores del muestreo
-que ``tramo.actualizar`` (``sampled``/``num_sampled``, iguales en los dos rangos), sin
-sincronizar, antes de ``armar``/``propose`` del mismo paso. ``reiniciar`` la vacia al
-entrar el pedido (si vuelve de un desalojo, la llena con lo ya generado).
+y ``largo`` int64 los tokens emitidos. Una palabra nueva con la ventana llena entra
+en lugar de la de menor puntaje decaido (``punt * 2^(-d / vida)``; con vida 0 todos
+valen 1) y, a igual puntaje, de la menos reciente. La actualiza ``anotar`` desde
+``Vivo.verificado`` (un kernel por paso, sin sincronizar) antes de ``armar``/
+``propose`` del mismo paso; ``reiniciar`` la vacia al entrar el pedido (si vuelve de
+un desalojo, la llena con las ultimas N palabras distintas de lo generado, puntaje 1).
 
 Empujon en la cabeza del borrador (``top_k``, en lugar de
 ``LogitsProcessor.get_top_k_tokens`` desde ``vocab_borrador.top_k``): en la fila de
 la posicion j de un pedido, a cada palabra de su ventana se le suma, sobre el logit
-de la cabeza y ANTES de elegir los 16 candidatos,
+bf16 de la cabeza y ANTES de elegir los 16 candidatos, w segun la forma del tramo
+(d: distancia a la ultima aparicion, 0 si es el ultimo token emitido):
 
-    w = beta[pedido, j] * 2 ** (-d / decaimiento[pedido, j])   (decaimiento 0: beta)
+* ``plana``: beta;
+* ``decae``: beta * 2^(-d / decaimiento) (decaimiento 0: beta);
+* ``lista``: beta * min(punt * 2^(-d / vida), 3) / 3.
 
-con d la distancia al ultimo emitido (0 el ultimo). Una palabra repetida toma el w
-mayor (``scatter_reduce`` amax: no depende del orden). Cada rango suma sobre su parte
-del vocabulario y elige sus 16; el all-gather y el top-16 final son los de siempre,
-asi que los dos rangos eligen los mismos 16 (la ventana y las tablas son iguales en
-los dos). Los valores que salen traen w: son los ``unary_logits`` de los que salen los
-puntajes del selector, el recorrido sortea de ellos y ``_cache_draft_logits`` los
-escribe en ``draft_logits``, que lee el rechazo: la q del rechazo incluye w. Con
-beta 0 la suma no se hace (``torch.where``): los mismos bits. La suma es sobre el
-logit bf16 de la cabeza: w queda redondeado al paso de bf16 de ese logit (0,0625 entre
-8 y 16, 0,125 entre 16 y 32).
+beta y decaimiento van por tramo y posicion; forma y vida, por tramo. Cada rango suma
+sobre su parte del vocabulario y elige sus 16; el all-gather y el top-16 final son los
+de siempre, asi que los dos rangos eligen los mismos 16. Los valores que salen traen w:
+son los ``unary_logits`` del selector, el recorrido sortea de ellos y
+``_cache_draft_logits`` los escribe en ``draft_logits``, que lee el rechazo. Con beta 0
+la fila no se toca (salida temprana del kernel): los mismos bits. w queda redondeado
+al paso de bf16 del logit (0,0625 entre 8 y 16, 0,125 entre 16 y 32).
 
-Tablas por tramo y posicion como la de tau: ``tabla_beta``/``tabla_dec`` ``[2 * NT,
-P]`` float32 (filas de control en 0: sin empujon), espejo en el host, copiadas a
-``beta_req``/``dec_req`` por pedido en ``armar``.
+Tablas como la de tau (filas de control en 0: sin empujon), espejo en el host,
+copiadas por pedido en ``armar``.
 
-Registro por pedido y posicion (lo escribe ``top_k``, dentro del grafo): candidatos,
-sus valores, el w de cada candidato y ``umbral`` (el 16.o valor SIN empujon, del
-mismo top-16 de los dos rangos). ``anotar`` cuenta, por grupo, tramo y posicion, en
-las posiciones con borrador y token emitido: ``emitidas``, emitida ``en_ventana``,
-``en_16``, ``con_beta`` (en los 16 con w > 0) y ``por_beta`` (ademas, su valor sin w
-queda por debajo del umbral: sin el empujon no entraba; con el redondeo bf16 de w).
+La cabeza registra por pedido y posicion los 16 candidatos y sus valores (sin escala ni
+tope suave). ``anotar`` cuenta, por grupo, tramo, posicion y clase (``aceptada``: el
+token del borrador que paso; ``rechazo``: el ultimo emitido, sorteado por el rechazo),
+en las posiciones con borrador y token emitido: ``emitidas``, en la ventana
+(``en_ventana``), entre los 16 (``en_16``), entre los 16 con w > 0 (``con_beta``) y
+``por_beta``: ademas su valor sin w queda debajo del 16.o valor CON empujon. Es una
+cota superior de los que entraron por el empujon (el 16.o sin empujon nunca es mayor
+que el 16.o con empujon); todo en unidades del logit, antes de la escala.
+
+``mem_beta`` de la captura (el w de cada candidato) se calcula en ``propuesto``, solo
+con la captura prendida.
 """
 
 from __future__ import annotations
@@ -61,10 +68,14 @@ log = init_logger(__name__)
 NT = len(opciones.TRAMOS)
 NG = len(opciones.GRUPOS)
 K = opciones.CANDIDATOS
+CLASES = ("aceptada", "rechazo")
 CUENTAS = ("emitidas", "en_ventana", "en_16", "con_beta", "por_beta")
 BETA_MIN, BETA_MAX = opciones.BETA_MIN, opciones.BETA_MAX
 DEC_MIN, DEC_MAX = 0.0, float(opciones.MEMORIA_N_MAX)
-# campos de la orden ``memoria``: (rango, que significa)
+FORMAS = opciones.FORMAS
+DECAE = FORMAS.index("decae")
+TOPE = opciones.TOPE_PUNTAJE
+# campos de la orden ``memoria`` por posicion: rango
 CAMPOS = {"beta": (BETA_MIN, BETA_MAX), "decaimiento": (DEC_MIN, DEC_MAX)}
 
 _instalada = False
@@ -99,6 +110,47 @@ def recortar(valores: list[float], nombre: str = "beta"
     return r, [j for j in range(len(v)) if r[j] != v[j]]
 
 
+def leer_orden(o: dict, posiciones: int) -> tuple[dict, dict]:
+    """De la orden ``memoria``: (valores nuevos por campo, lo recortado por campo).
+    ``beta``/``decaimiento`` por posicion, ``forma`` (``FORMAS``) y ``vida`` (tokens,
+    recorta a [0, ``VIDA_MAX``]) por tramo. ``ValueError`` si no hay ninguno o uno
+    esta mal."""
+    nuevos: dict = {}
+    recortados: dict = {}
+    for k in CAMPOS:
+        if o.get(k) is not None:
+            nuevos[k], recortados[k] = recortar(validar(o[k], posiciones, k), k)
+    if o.get("forma") is not None:
+        if o["forma"] not in FORMAS:
+            raise ValueError(f"forma {o['forma']!r}: va una de {list(FORMAS)}")
+        nuevos["forma"] = np.int32(FORMAS.index(o["forma"]))
+        recortados["forma"] = []
+    if o.get("vida") is not None:
+        x = o["vida"]
+        if isinstance(x, bool) or not isinstance(x, int | float) or not (
+                math.isfinite(float(x)) and x >= 0):
+            raise ValueError(f"vida {x!r}: va un numero finito >= 0 (tokens; 0 sin "
+                             "memoria de repeticiones)")
+        v = np.float32(min(float(x), opciones.VIDA_MAX))
+        nuevos["vida"], recortados["vida"] = v, ([] if v == x else [0])
+    if not nuevos:
+        raise ValueError("memoria: va beta y/o decaimiento (por posicion), forma y/o "
+                         "vida (por tramo)")
+    return nuevos, recortados
+
+
+def peso(beta, dec, forma, vida, punt, d):
+    """w (torch; lo mismo que ``memoria_kernels._peso``)."""
+    caida = torch.where(dec > 0, torch.exp2(-d / dec.clamp(min=1e-6)), 1.0)
+    s = punt * torch.where(vida > 0, torch.exp2(-d / vida.clamp(min=1e-6)), 1.0)
+    lista = s.clamp(max=TOPE) / TOPE
+    return beta * torch.where(forma == 0, 1.0, torch.where(forma == 1, caida, lista))
+
+
+def _np2(x: int) -> int:
+    return 1 << max(0, int(x) - 1).bit_length()
+
+
 class Memoria:
     def __init__(self, max_num_reqs: int, posiciones: int, n: int,
                  device: torch.device) -> None:
@@ -111,175 +163,303 @@ class Memoria:
         self.descarte = max_num_reqs
         dev = device
         self.ids = torch.full((filas, n), -1, dtype=torch.int32, device=dev)
-        self.pos = torch.full_like(self.ids, -1)
+        self.ult = torch.full_like(self.ids, -1)
+        self.punt = torch.zeros(filas, n, dtype=torch.float32, device=dev)
         self.largo = torch.zeros(filas, dtype=torch.int64, device=dev)
         self.tabla_beta = torch.zeros(2 * NT, P, dtype=torch.float32, device=dev)
         self.tabla_dec = torch.zeros_like(self.tabla_beta)
+        self.tabla_forma = torch.zeros(2 * NT, dtype=torch.int32, device=dev)
+        self.tabla_vida = torch.zeros(2 * NT, dtype=torch.float32, device=dev)
         self.beta = np.zeros((NT, P), np.float32)
         self.dec = np.zeros((NT, P), np.float32)
+        self.forma = np.full(NT, DECAE, np.int32)
+        self.vida = np.zeros(NT, np.float32)
         self.beta_req = torch.zeros(filas, P, dtype=torch.float32, device=dev)
         self.dec_req = torch.zeros_like(self.beta_req)
-        # lo que eligio la cabeza en la ultima propuesta de cada pedido
+        self.forma_req = torch.zeros(filas, dtype=torch.int32, device=dev)
+        self.vida_req = torch.zeros(filas, dtype=torch.float32, device=dev)
+        # lo que eligio la cabeza en la ultima propuesta de cada pedido (valores sin
+        # escala ni tope suave)
         self.cand_req = torch.full((filas, P, K), -1, dtype=torch.int32, device=dev)
         self.val_req = torch.zeros(filas, P, K, dtype=torch.float32, device=dev)
-        self.wc_req = torch.zeros_like(self.val_req)
-        self.umbral_req = torch.zeros(filas, P, dtype=torch.float32, device=dev)
-        self.cuentas = torch.zeros((NG, NT, P, len(CUENTAS)), dtype=torch.int64,
-                                   device=dev)
-        self._col = torch.arange(P + 1, dtype=torch.int64, device=dev)
-        self._cuenta = torch.arange(len(CUENTAS), dtype=torch.int64, device=dev)
+        self.cuentas = torch.zeros((NG, NT, P, len(CLASES), len(CUENTAS)),
+                                   dtype=torch.int64, device=dev)
         # posicion de cada fila de la cabeza (filas = pedidos x P, por pedido)
         self._j = torch.arange(max_num_reqs * P, dtype=torch.int64, device=dev) % P
+        self._bloque_n = _np2(n)
+        self._bloque_p = _np2(P)
+        # kernels de Triton en la placa; en la CPU la referencia en torch (la prueba
+        # de CPU los prende para correrlos en el interprete de Triton)
+        self.kernels = dev.type == "cuda"
+        self.subir()
 
     # --- ventana ---------------------------------------------------------------------
     def reiniciar(self, r: int, generados: Sequence[int] = ()) -> None:
         """Ranura ``r`` vacia; ``generados``: lo ya emitido si vuelve de un desalojo
-        (quedan los ultimos N)."""
+        (quedan las ultimas N palabras distintas, puntaje 1)."""
         self.ids[r] = -1
-        self.pos[r] = -1
+        self.ult[r] = -1
+        self.punt[r] = 0.0
         self.cand_req[r] = -1
-        g = len(generados)
-        self.largo[r] = g
-        if g:
-            ultimos = list(generados)[-self.N:]
-            idx = torch.arange(g - len(ultimos), g, dtype=torch.int64)
-            col = (idx % self.N).to(self.ids.device)
-            self.ids[r, col] = torch.tensor(ultimos, dtype=torch.int32).to(
-                self.ids.device)
-            self.pos[r, col] = idx.to(torch.int32).to(self.ids.device)
+        gen = list(generados)
+        self.largo[r] = len(gen)
+        ultima: dict[int, int] = {}
+        for i in range(len(gen) - 1, -1, -1):
+            if len(ultima) == self.N:
+                break
+            ultima.setdefault(int(gen[i]), i)
+        if ultima:
+            orden = sorted(ultima.items(), key=lambda x: x[1])
+            k = len(orden)
+            dev = self.ids.device
+            self.ids[r, :k] = torch.tensor([x[0] for x in orden], dtype=torch.int32,
+                                           device=dev)
+            self.ult[r, :k] = torch.tensor([x[1] for x in orden], dtype=torch.int32,
+                                           device=dev)
+            self.punt[r, :k] = 1.0
 
     def anotar(self, idx_mapping: torch.Tensor, muestreados: torch.Tensor,
                num_muestreados: torch.Tensor, grupo_req: torch.Tensor,
                tramo_req: torch.Tensor) -> None:
         """Despues de verificar (los dos rangos, sin sincronizar): cuenta lo que
-        eligio la cabeza en la propuesta anterior contra lo emitido y agrega lo
-        emitido a la ventana. ``tramo_req`` es el de ANTES de este paso. Las filas sin
-        pedido van a la ranura de descarte."""
+        eligio la cabeza en la propuesta anterior contra lo emitido y pasa lo emitido
+        a la ventana. ``tramo_req`` es el de ANTES de este paso. Las filas sin pedido
+        (-1) no tocan nada."""
         n = idx_mapping.shape[0]
         if n == 0:
             return
-        tok = muestreados[:n].to(torch.int32)
-        c = tok.shape[1]
-        ns = num_muestreados[:n].to(torch.int64)
-        vale = self._col[None, :c] < ns[:, None]
-        idx = idx_mapping[:n].to(torch.int64)
-        real = idx >= 0
-        fila = torch.where(real, idx, self.descarte)
+        if not self.kernels:
+            self._anotar_ref(idx_mapping, muestreados, num_muestreados, grupo_req,
+                             tramo_req)
+            return
+        from vllm.idiotsavant.vivo.memoria_kernels import anotar_kernel
 
-        k = min(c, self.P)
-        e = tok[:, :k]
-        cand = self.cand_req[fila, :k]
-        emitida = vale[:, :k] & real[:, None] & (cand[:, :, 0] >= 0)
-        ventana = self.ids[fila]
-        en_ven = (e[:, :, None] == ventana[:, None, :]).any(-1) & emitida
-        igual = cand == e[:, :, None]
-        en16 = igual.any(-1) & emitida
-        cero = torch.zeros((), dtype=torch.float32, device=tok.device)
-        wce = torch.where(igual, self.wc_req[fila, :k], cero).amax(-1)
-        ve = torch.where(igual, self.val_req[fila, :k], cero).sum(-1)
-        con_beta = en16 & (wce > 0)
-        por_beta = con_beta & (ve - wce < self.umbral_req[fila, :k])
-        cols = torch.stack([emitida, en_ven, en16, con_beta, por_beta], -1)
-        g = grupo_req[fila].to(torch.int64).clamp(0, NG - 1)
-        t = tramo_req[fila].to(torch.int64).clamp(0, NT - 1)
-        celda = (((g * NT + t)[:, None] * self.P + self._j[None, :k])[:, :, None]
-                 * len(CUENTAS) + self._cuenta[None, None, :])
-        self.cuentas.view(-1).index_add_(0, celda.flatten(),
-                                         cols.flatten().to(torch.int64))
-        self.cand_req.index_fill_(0, fila, -1)
+        smp = muestreados[:n]
+        if smp.stride(1) != 1:
+            smp = smp.contiguous()
+        anotar_kernel[(n,)](
+            idx_mapping, smp, smp.stride(0), num_muestreados, grupo_req, tramo_req,
+            self.cand_req, self.val_req, self.beta_req, self.dec_req, self.forma_req,
+            self.vida_req, self.ids, self.ult, self.punt, self.largo, self.cuentas,
+            min(smp.shape[1], self.P), self.P, self.N, NT, NG, TOPE=TOPE, K=K,
+            BLOCK_N=self._bloque_n, BLOCK_P=self._bloque_p, num_warps=4)
 
-        largo = self.largo[fila]
-        gen = largo[:, None] + self._col[None, :c]
-        destino = torch.where(vale & real[:, None], fila[:, None], self.descarte)
-        col = gen % self.N
-        self.ids.index_put_((destino, col), tok)
-        self.pos.index_put_((destino, col), gen.to(torch.int32))
-        self.largo.index_put_((fila,), largo + torch.where(real, ns, 0))
+    def _anotar_ref(self, idx_mapping, muestreados, num_muestreados, grupo_req,
+                    tramo_req) -> None:
+        """``anotar_kernel`` en torch (CPU), fila por fila."""
+        n = idx_mapping.shape[0]
+        idx = idx_mapping[:n].tolist()
+        smp = muestreados[:n].tolist()
+        nss = num_muestreados[:n].tolist()
+        c = len(smp[0]) if smp else 0
+        for i, r in enumerate(idx):
+            if r < 0:
+                continue
+            ns = int(nss[i])
+            largo = int(self.largo[r])
+            forma, vida = self.forma_req[r], self.vida_req[r]
+            g = min(max(int(grupo_req[r]), 0), NG - 1)
+            t = min(max(int(tramo_req[r]), 0), NT - 1)
+            wid, wult, wpunt = (self.ids[r].clone(), self.ult[r].clone(),
+                                self.punt[r].clone())
+            d = (largo - 1 - wult.to(torch.int64)).float()
+            for j in range(min(c, self.P)):
+                e = int(smp[i][j])
+                if not (j < ns and int(self.cand_req[r, j, 0]) >= 0):
+                    continue
+                w = peso(self.beta_req[r, j], self.dec_req[r, j], forma, vida, wpunt,
+                         d)
+                hit = wid == e
+                w_e = torch.where(hit, w, 0.0).max()
+                eq = self.cand_req[r, j] == e
+                v_e = torch.where(eq, self.val_req[r, j], 0.0).sum()
+                en16 = bool(eq.any())
+                con_beta = en16 and bool(w_e > 0)
+                por_beta = con_beta and bool(v_e - w_e < self.val_req[r, j, K - 1])
+                clase = int(j >= ns - 1)
+                self.cuentas[g, t, j, clase] += torch.tensor(
+                    [1, int(hit.any()), int(en16), int(con_beta), int(por_beta)])
+            self.cand_req[r, :, 0] = -1
+            for j in range(ns):
+                tok, gi = int(smp[i][j]), largo + j
+                hit = wid == tok
+                if hit.any():
+                    s = int(hit.nonzero()[0])
+                    dd = torch.tensor(float(gi - int(wult[s])))
+                    wpunt[s] = (wpunt[s] * torch.exp2(-dd / vida.clamp(min=1e-6))
+                                if vida > 0 else 0.0) + 1.0
+                else:
+                    dv = (gi - 1 - wult.to(torch.int64)).float()
+                    dec_ = (wpunt * torch.exp2(-dv / vida.clamp(min=1e-6))
+                            if vida > 0 else torch.ones_like(wpunt))
+                    clave = torch.where(wid < 0, -1.0, dec_)
+                    reciente = torch.where(clave == clave.min(), wult.to(torch.int64),
+                                           2 ** 31 - 1)
+                    s = int(torch.argmin(reciente))
+                    wid[s] = tok
+                    wpunt[s] = 1.0
+                wult[s] = gi
+            self.ids[r], self.ult[r], self.punt[r] = wid, wult, wpunt
+            self.largo[r] = largo + ns
 
-    def ventana(self, r: int) -> tuple[list[int], list[int]]:
-        """(ids, posiciones) de la ranura ``r`` en orden de emision (sincroniza)."""
-        ids, pos = self.ids[r].cpu().numpy(), self.pos[r].cpu().numpy()
-        orden = np.argsort(np.where(pos >= 0, pos, np.iinfo(np.int32).max),
+    def ventana(self, r: int) -> tuple[list[int], list[int], list[float]]:
+        """(ids, ultima aparicion, puntaje) de la ranura ``r``, de la menos reciente a
+        la mas reciente (sincroniza)."""
+        ids, ult = self.ids[r].cpu().numpy(), self.ult[r].cpu().numpy()
+        punt = self.punt[r].cpu().numpy()
+        orden = np.argsort(np.where(ult >= 0, ult, np.iinfo(np.int32).max),
                            kind="stable")
-        orden = orden[pos[orden] >= 0]
-        return ids[orden].tolist(), pos[orden].tolist()
+        orden = orden[ult[orden] >= 0]
+        return ids[orden].tolist(), ult[orden].tolist(), punt[orden].tolist()
 
     # --- empujon en la cabeza --------------------------------------------------------
     def pesos(self, req_state: torch.Tensor):
         """Por fila de la cabeza (``req_state`` [M], -1 relleno): (fila de pedido,
         posicion, ids de la ventana [M, N] int64, w [M, N] float32; 0 en vacias,
-        relleno y control)."""
+        relleno y control). Referencia en torch del kernel ``empujar``."""
         m = req_state.shape[0]
         real = req_state >= 0
         fila = torch.where(real, req_state.to(torch.int64), self.descarte)
         j = self._j[:m]
         ids = self.ids[fila].to(torch.int64)
-        d = (self.largo[fila][:, None] - 1 - self.pos[fila].to(torch.int64)).float()
-        beta = self.beta_req[fila, j]
-        dec = self.dec_req[fila, j]
-        caida = torch.where(dec[:, None] > 0,
-                            torch.exp2(-d / dec.clamp(min=1e-6)[:, None]), 1.0)
-        w = torch.where((ids >= 0) & real[:, None], beta[:, None] * caida, 0.0)
+        d = (self.largo[fila][:, None] - 1 - self.ult[fila].to(torch.int64)).float()
+        w = peso(self.beta_req[fila, j][:, None], self.dec_req[fila, j][:, None],
+                 self.forma_req[fila][:, None], self.vida_req[fila][:, None],
+                 self.punt[fila], d)
+        w = torch.where((ids >= 0) & real[:, None], w, 0.0)
         return fila, j, ids, w
 
-    @staticmethod
-    def empujar(logits: torch.Tensor, ids: torch.Tensor, w: torch.Tensor,
-                ini: int, fin: int) -> None:
+    def empujar(self, logits: torch.Tensor, req_state: torch.Tensor, ini: int,
+                fin: int) -> None:
         """``logits`` [M, columnas de este rango] += w en las palabras de la ventana
-        de esta parte del vocabulario (en el lugar; w 0: los mismos bits)."""
-        loc = ids - ini
-        ok = (w > 0) & (loc >= 0) & (loc < fin - ini)
-        loc = torch.where(ok, loc, 0)
-        orig = logits.gather(1, loc)
-        nuevo = (orig.float() + w).to(logits.dtype)
-        logits.scatter_reduce_(1, loc, torch.where(ok, nuevo, orig), "amax",
-                               include_self=True)
+        de esta parte del vocabulario (en el lugar; beta 0: no se toca la fila)."""
+        m = logits.shape[0]
+        if m == 0:
+            return
+        if not self.kernels:
+            _, _, ids, w = self.pesos(req_state[:m])
+            loc = ids - ini
+            ok = (w > 0) & (loc >= 0) & (loc < fin - ini)
+            loc = torch.where(ok, loc, 0)
+            orig = logits.gather(1, loc)
+            nuevo = (orig.float() + w).to(logits.dtype)
+            logits.scatter_reduce_(1, loc, torch.where(ok, nuevo, orig), "amax",
+                                   include_self=True)
+            return
+        from vllm.idiotsavant.vivo.memoria_kernels import empujar_kernel
 
-    def registrar(self, fila, j, cand, valores, ids, w, umbral) -> None:
-        wc = torch.where(cand[:, :, None] == ids[:, None, :], w[:, None, :],
-                         0.0).amax(-1)
-        self.cand_req.index_put_((fila, j), cand.to(torch.int32))
-        self.val_req.index_put_((fila, j), valores.float())
-        self.wc_req.index_put_((fila, j), wc)
-        self.umbral_req.index_put_((fila, j), umbral.float())
+        if logits.stride(1) != 1:
+            raise RuntimeError("memoria: los logits de la cabeza van contiguos")
+        empujar_kernel[(m,)](
+            logits, logits.stride(0), req_state, self.beta_req, self.dec_req,
+            self.forma_req, self.vida_req, self.ids, self.ult, self.punt, self.largo,
+            ini, fin, self.P, self.N, TOPE=TOPE, BLOCK_N=self._bloque_n,
+            num_warps=4)
+
+    def registrar(self, req_state: torch.Tensor, cand: torch.Tensor,
+                  valores: torch.Tensor) -> None:
+        """Los 16 candidatos [M, K] y sus valores (sin escala) en la fila del
+        pedido."""
+        m = cand.shape[0]
+        if m == 0:
+            return
+        if not self.kernels:
+            rs = req_state[:m].to(torch.int64)
+            real = rs >= 0
+            fila, j = rs[real], self._j[:m][real]
+            self.cand_req.index_put_((fila, j), cand[real].to(torch.int32))
+            self.val_req.index_put_((fila, j), valores[real].float())
+            return
+        from vllm.idiotsavant.vivo.memoria_kernels import registrar_kernel
+
+        registrar_kernel[(m,)](req_state, cand.contiguous(), valores.contiguous(),
+                               self.cand_req, self.val_req, self.P, K=K,
+                               num_warps=1)
+
+    def pesos_candidatos(self, fila: torch.Tensor, cand: torch.Tensor
+                         ) -> torch.Tensor:
+        """w de cada candidato [n, P, K] (``mem_beta`` de la captura; fuera del
+        grafo, solo con la captura): ``fila`` [n] ranuras, ``cand`` [n, P, K]."""
+        n = fila.shape[0]
+        ids = self.ids[fila].to(torch.int64)
+        d = (self.largo[fila][:, None] - 1 - self.ult[fila].to(torch.int64)).float()
+        out = torch.zeros(n, self.P, K, dtype=torch.float32, device=fila.device)
+        for j in range(self.P):
+            w = peso(self.beta_req[fila, j][:, None], self.dec_req[fila, j][:, None],
+                     self.forma_req[fila][:, None], self.vida_req[fila][:, None],
+                     self.punt[fila], d)
+            w = torch.where(ids >= 0, w, 0.0)
+            igual = cand[:, j, :, None].to(torch.int64) == ids[:, None, :]
+            out[:, j] = torch.where(igual, w[:, None, :], 0.0).amax(-1)
+        return out
 
     # --- tablas ----------------------------------------------------------------------
     def armar(self, fila: torch.Tensor) -> None:
         torch.index_select(self.tabla_beta, 0, fila, out=self.beta_req)
         torch.index_select(self.tabla_dec, 0, fila, out=self.dec_req)
+        torch.index_select(self.tabla_forma, 0, fila, out=self.forma_req)
+        torch.index_select(self.tabla_vida, 0, fila, out=self.vida_req)
 
     def host(self) -> dict[str, np.ndarray]:
-        return {"beta": self.beta, "decaimiento": self.dec}
+        return {"beta": self.beta, "decaimiento": self.dec, "forma": self.forma,
+                "vida": self.vida}
+
+    def guardar(self) -> tuple:
+        return tuple(v.copy() for v in self.host().values())
+
+    def restaurar(self, g: tuple) -> None:
+        for v, copia in zip(self.host().values(), g):
+            v[...] = copia
+
+    def neutro(self) -> None:
+        self.beta[:] = 0.0
+        self.dec[:] = 0.0
+        self.forma[:] = DECAE
+        self.vida[:] = 0.0
 
     def subir(self) -> None:
         self.tabla_beta[:NT].copy_(torch.from_numpy(self.beta))
         self.tabla_dec[:NT].copy_(torch.from_numpy(self.dec))
+        self.tabla_forma[:NT].copy_(torch.from_numpy(self.forma))
+        self.tabla_vida[:NT].copy_(torch.from_numpy(self.vida))
 
     def espejo_ok(self) -> bool:
         ok = True
-        for tabla, host in ((self.tabla_beta, self.beta), (self.tabla_dec, self.dec)):
+        for tabla, host in zip(self.tablas(), self.host().values()):
             t = tabla.cpu()
             ok = ok and torch.equal(t[:NT], torch.from_numpy(host)) and torch.equal(
                 t[NT:], torch.zeros_like(t[NT:]))
         return bool(ok)
 
-    def foto(self) -> dict:
-        return {"beta_tramo": [[float(x) for x in f] for f in self.beta],
-                "decaimiento_tramo": [[float(x) for x in f] for f in self.dec]}
+    @staticmethod
+    def _foto(beta, dec, forma, vida) -> dict:
+        return {"beta_tramo": [[float(x) for x in f] for f in beta],
+                "decaimiento_tramo": [[float(x) for x in f] for f in dec],
+                "forma_tramo": [FORMAS[int(x)] for x in forma],
+                "vida_tramo": [float(x) for x in vida]}
 
-    def tablas(self) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.tabla_beta, self.tabla_dec
+    def foto(self) -> dict:
+        return self._foto(self.beta, self.dec, self.forma, self.vida)
+
+    def foto_neutra(self) -> dict:
+        return self._foto(np.zeros_like(self.beta), np.zeros_like(self.dec),
+                          np.full_like(self.forma, DECAE), np.zeros_like(self.vida))
+
+    def tablas(self) -> tuple[torch.Tensor, ...]:
+        return self.tabla_beta, self.tabla_dec, self.tabla_forma, self.tabla_vida
 
     def resumen(self) -> dict:
         """Cuentas por grupo y tramo (sumadas las posiciones) y por posicion
-        (sincroniza)."""
+        (sincroniza); los nombres son ``clase_cuenta``."""
         c = self.cuentas.cpu().numpy()
-        out: dict = {"N": self.N, "cuentas": list(CUENTAS)}
+        out: dict = {"N": self.N,
+                     "cuentas": [f"{a}_{b}" for a in CLASES for b in CUENTAS]}
         for gi, gn in enumerate(opciones.GRUPOS):
             for ti, tn in enumerate(opciones.TRAMOS):
+                pp = c[gi, ti].reshape(self.P, -1)
                 out[f"{gn}/{tn}"] = {
-                    "total": [int(x) for x in c[gi, ti].sum(0)],
-                    "por_posicion": [[int(x) for x in f] for f in c[gi, ti]]}
+                    "total": [int(x) for x in pp.sum(0)],
+                    "por_posicion": [[int(x) for x in f] for f in pp]}
         return out
 
 
@@ -301,10 +481,10 @@ def instalar(spec) -> None:
 
     vocab_borrador.EMPUJE = empuje
     _instalada = True
-    log.info("[Q4 VIVO] memoria corta: N=%d, empujon en la cabeza del borrador antes "
-             "de los %d candidatos; se suma sobre el logit bf16 (paso efectivo de beta "
-             "0,0625 con logits entre 8 y 16, 0,125 entre 16 y 32)",
-             opciones.memoria(), K)
+    log.info("[Q4 VIVO] memoria corta: N=%d palabras distintas, empujon en la cabeza "
+             "del borrador antes de los %d candidatos (formas %s); se suma sobre el "
+             "logit bf16 (paso efectivo de beta 0,0625 con logits entre 8 y 16, 0,125 "
+             "entre 16 y 32)", opciones.memoria(), K, "/".join(FORMAS))
 
 
 def _memoria() -> Memoria:
@@ -318,45 +498,36 @@ def _memoria() -> Memoria:
 
 
 def parte_local(mem: Memoria, req_state: torch.Tensor, proc, lm_head,
-                h: torch.Tensor, k: int) -> dict:
-    """Lo de este rango: logits de su parte, empujon, su top-k con y sin empujon."""
+                h: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Lo de este rango: logits de su parte con el empujon y su top-k (valores bf16,
+    ids globales int64)."""
     from vllm.model_executor.layers.logits_processor import _topk
 
     logits = proc._apply_head(lm_head, h, None)
     si = lm_head.shard_indices
     if si.num_org_vocab_padding > 0:
         logits[..., -si.num_org_vocab_padding:] = -float("inf")
-    fila, j, ids, w = mem.pesos(req_state[:logits.shape[0]])
-    sin, _ = _topk(logits, k)
-    Memoria.empujar(logits, ids, w, si.org_vocab_start_index, si.org_vocab_end_index)
+    mem.empujar(logits, req_state, si.org_vocab_start_index, si.org_vocab_end_index)
     valores, idx = _topk(logits, k)
-    return {"valores": valores, "ids": idx.to(torch.int64) + si.org_vocab_start_index,
-            "sin": sin, "fila": fila, "j": j, "ventana": ids, "w": w}
+    return valores, idx.to(torch.int64) + si.org_vocab_start_index
 
 
-def fusionar(mem: Memoria, local: dict, valores: torch.Tensor, ids: torch.Tensor,
-             sin: torch.Tensor, proc, k: int):
-    """``valores``/``ids``/``sin``: lo de todos los rangos juntado en la ultima
-    dimension (o lo de este rango si hay uno). Top-k final como
-    ``get_top_k_tokens``, escala y tope suave; registra lo elegido."""
+def fusionar(mem: Memoria, req_state: torch.Tensor, valores: torch.Tensor,
+             ids: torch.Tensor, proc, k: int):
+    """``valores``/``ids``: lo de todos los rangos juntado en la ultima dimension (o
+    lo de este rango si hay uno). Top-k final como ``get_top_k_tokens``, registro,
+    escala y tope suave."""
     from vllm.model_executor.layers.logits_processor import _topk
 
     if valores.shape[-1] > k:
         valores, sel = _topk(valores, k)
         ids = ids.gather(-1, sel)
-        sin, _ = _topk(sin, k)
+    mem.registrar(req_state, ids, valores)
     valores = valores.float()
     if proc.scale != 1.0:
         valores = valores * proc.scale
     if proc.soft_cap is not None:
         valores = torch.tanh(valores / proc.soft_cap) * proc.soft_cap
-    umbral = sin[:, k - 1].float()
-    if proc.scale != 1.0:
-        umbral = umbral * proc.scale
-    if proc.soft_cap is not None:
-        umbral = torch.tanh(umbral / proc.soft_cap) * proc.soft_cap
-    mem.registrar(local["fila"], local["j"], ids, valores, local["ventana"],
-                  local["w"], umbral)
     return ids, valores
 
 
@@ -374,11 +545,10 @@ def top_k(spec, proc, lm_head, h: torch.Tensor, k: int):
                  "%d-%d de este rango, tp %d", type(lm_head).__name__,
                  type(lm_head.quant_method).__name__, si.org_vocab_start_index,
                  si.org_vocab_end_index, lm_head.tp_size)
-    loc = parte_local(mem, spec.sample_idx_mapping, proc, lm_head, h, k)
-    valores, ids, sin = loc["valores"], loc["ids"], loc["sin"]
+    rs = spec.sample_idx_mapping
+    valores, ids = parte_local(mem, rs, proc, lm_head, h, k)
     if lm_head.tp_size > 1:
         from vllm.distributed import tensor_model_parallel_all_gather as juntar
 
-        valores, ids, sin = juntar(valores, dim=-1), juntar(ids, dim=-1), juntar(
-            sin, dim=-1)
-    return fusionar(mem, loc, valores, ids, sin, proc, k)
+        valores, ids = juntar(valores, dim=-1), juntar(ids, dim=-1)
+    return fusionar(mem, rs, valores, ids, proc, k)

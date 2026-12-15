@@ -1739,41 +1739,78 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
         rangos[0].mem.anotar(idx, smp, ns, rangos[0].grupo_req, rangos[0].tramo_req)
     m0, m1 = rangos[0].mem, rangos[1].mem
     for r in (0, 1, 2):
-        ids, pos = m0.ventana(r)
-        esperado = emitidos[r][-N:]
-        assert ids == esperado, r
-        assert pos == list(range(len(emitidos[r]) - len(esperado), len(emitidos[r])))
+        # las ultimas N palabras distintas, por su ultima aparicion (vida 0:
+        # desalojo de la menos reciente), puntaje 1
+        ultima: dict[int, int] = {}
+        for i_, t_ in enumerate(emitidos[r]):
+            ultima.pop(t_, None)
+            ultima[t_] = i_
+        esperado = list(ultima.items())[-N:]
+        ids, ult, punt = m0.ventana(r)
+        assert ids == [x[0] for x in esperado], r
+        assert ult == [x[1] for x in esperado], r
+        assert punt == [1.0] * len(ids)
         assert int(m0.largo[r]) == len(emitidos[r])
-    assert torch.equal(m0.ids[:4], m1.ids[:4]) and torch.equal(m0.pos[:4], m1.pos[:4])
-    assert torch.equal(m0.largo[:4], m1.largo[:4])
+    for a_ in ("ids", "ult", "punt", "largo"):
+        assert torch.equal(getattr(m0, a_)[:4], getattr(m1, a_)[:4]), a_
     # al reentrar, la ranura se vacia
     rangos[0].agregar(0, viv0, [1, 2], 2, _sp())
-    assert m0.ventana(0) == ([], []) and int(m0.largo[0]) == 0
+    assert m0.ventana(0) == ([], [], []) and int(m0.largo[0]) == 0
+
+    # puntaje por palabra (vida 10): 5 en 0 y en 2 -> 2^(-2/10) + 1
+    m0.reiniciar(3)
+    m0.vida_req[3] = 10.0
+    sin_c = torch.zeros(5, dtype=torch.int32)
+    m0.anotar(torch.tensor([3], dtype=torch.int32), torch.tensor([[5, 6, 5, 0]]),
+              torch.tensor([3], dtype=torch.int32), sin_c, sin_c)
+    ids, ult, punt = m0.ventana(3)
+    assert ids == [6, 5] and ult == [1, 2]
+    assert punt[0] == 1.0 and abs(punt[1] - (2 ** -0.2 + 1)) < 1e-6
+    # desalojo por puntaje: 100 dos veces al principio (puntaje ~2), despues 31
+    # distintas (llena con N=32); la 200 saca a la 101 (puntaje 1 decaido), no a
+    # la 100 (la menos reciente)
+    m0.reiniciar(3)
+    m0.vida_req[3] = 1000.0
+    seq = [100, 100] + list(range(101, 132)) + [200]
+    for i_ in range(0, len(seq), 4):
+        tr = seq[i_:i_ + 4]
+        m0.anotar(torch.tensor([3], dtype=torch.int32),
+                  torch.tensor([tr + [0] * (4 - len(tr))]),
+                  torch.tensor([len(tr)], dtype=torch.int32), sin_c, sin_c)
+    ids, ult, punt = m0.ventana(3)
+    assert 101 not in ids and 100 in ids and 200 in ids and len(ids) == N
+    m0.vida_req[3] = 0.0
+    m0.reiniciar(3)
 
     # cuentas: el pedido 1 (vivo) tenia candidatos en las 3 posiciones; emite 2
-    # tokens: el 0 esta en los 16 con w > 0 y por debajo del umbral (entro por
-    # beta), el 1 no esta en los 16 pero si en la ventana. El 2 (control) no tenia
-    # borrador: no cuenta.
+    # tokens: el 0 (aceptada) esta en los 16 con w > 0 y su valor sin w queda
+    # debajo del 16.o (cota de los que entraron por beta), el 1 (rechazo) no esta
+    # en los 16 pero si en la ventana. El 2 (control) no tenia borrador: no cuenta.
     m0.cuentas.zero_()
     m0.reiniciar(1, [7, 8, 9])
     t1 = int(rangos[0].tramo_req[1])
+    m0.beta_req[1] = 2.0
+    m0.forma_req[1] = 0
     m0.cand_req[1] = torch.arange(3 * 16, dtype=torch.int32).view(3, 16) + 100
     m0.cand_req[1, 0, 5] = 7
+    m0.val_req[1, 0] = 9.0
     m0.val_req[1, 0, 5] = 10.0
-    m0.wc_req[1, 0, 5] = 3.0
-    m0.umbral_req[1, 0] = 8.0
     idx = torch.tensor([1, 2], dtype=torch.int32)
     smp = torch.tensor([[7, 8, 1, 1], [3, 0, 0, 0]])
     ns = torch.tensor([2, 1], dtype=torch.int32)
     m0.anotar(idx, smp, ns, rangos[0].grupo_req, rangos[0].tramo_req)
     c = m0.cuentas
-    # emitidas, en_ventana, en_16, con_beta, por_beta
-    assert c[opciones.VIVO, t1, 0].tolist() == [1, 1, 1, 1, 1]
-    assert c[opciones.VIVO, t1, 1].tolist() == [1, 1, 0, 0, 0]
+    # [aceptada | rechazo]: emitidas, en_ventana, en_16, con_beta, por_beta
+    assert c[opciones.VIVO, t1, 0, 0].tolist() == [1, 1, 1, 1, 1]
+    assert c[opciones.VIVO, t1, 1, 1].tolist() == [1, 1, 0, 0, 0]
     assert int(c.sum()) == 7
-    assert (m0.cand_req[1:3] == -1).all()   # verificados: propuesta consumida
+    assert (m0.cand_req[1:3, :, 0] == -1).all()   # verificados: propuesta consumida
     res = m0.resumen()
-    assert res[f"vivo/{opciones.TRAMOS[t1]}"]["total"] == [2, 2, 1, 1, 1]
+    assert res["cuentas"][3] == "aceptada_con_beta"
+    assert res[f"vivo/{opciones.TRAMOS[t1]}"]["total"] == [1, 1, 1, 1, 1,
+                                                           1, 1, 0, 0, 0]
+    m0.beta_req.zero_()
+    m0.forma_req.zero_()
 
     # ordenes beta en los dos rangos
     def a_los_dos(o):
@@ -1795,44 +1832,125 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
               {"tipo": "memoria", "tramos": [0], "beta": [1.0, -1.0, 0.0]},
               {"tipo": "memoria", "tramos": [0],
                "decaimiento": [1.0, float("nan"), 0.0]},
-              {"tipo": "memoria", "tramos": [3], "beta": [1.0] * P}):
+              {"tipo": "memoria", "tramos": [3], "beta": [1.0] * P},
+              {"tipo": "memoria", "tramos": [0], "forma": "otra"},
+              {"tipo": "memoria", "tramos": [0], "vida": -1.0}):
         assert "rechazo" in a_los_dos(o), o
     assert rangos[0].suma() == suma0
     r = a_los_dos({"tipo": "memoria", "tramos": [2], "beta": [9.0, 2.0, 0.0],
-                   "decaimiento": [16.0, 0.0, 5000.0], "id": "b1"})
-    assert r["despues"]["recortados"] == {"beta": [0], "decaimiento": [2]}
+                   "decaimiento": [16.0, 0.0, 5000.0], "forma": "lista",
+                   "vida": 100000.0, "id": "b1"})
+    assert r["despues"]["recortados"] == {"beta": [0], "decaimiento": [2],
+                                          "forma": [], "vida": [0]}
     assert r["tablas"]["beta_tramo"][2] == [8.0, 2.0, 0.0]
     assert r["tablas"]["decaimiento_tramo"][2] == [16.0, 0.0, 2048.0]
+    assert r["tablas"]["forma_tramo"] == ["decae", "decae", "lista"]
+    assert r["tablas"]["vida_tramo"] == [0.0, 0.0, opciones.VIDA_MAX]
     assert rangos[0].suma() != suma0
     NT = len(opciones.TRAMOS)
-    assert not m0.tabla_beta[NT:].any() and not m0.tabla_dec[NT:].any()
-    # armar: el pedido vivo en herramienta lleva beta; control y descarte en 0
+    for t_ in m0.tablas():
+        assert not t_[NT:].any()
+    # armar: el pedido vivo en herramienta lleva beta, forma y vida; control y
+    # descarte en 0
     rangos[0].tramo_req[1] = 2
     rangos[0].tramo_req[2] = 2
     rangos[0].armar()
     assert m0.beta_req[1].tolist() == [8.0, 2.0, 0.0]
     assert m0.dec_req[1].tolist() == [16.0, 0.0, 2048.0]
+    assert int(m0.forma_req[1]) == 2 and float(m0.vida_req[1]) == opciones.VIDA_MAX
     assert not m0.beta_req[2].any() and not m0.beta_req[4].any()
+    assert int(m0.forma_req[2]) == 0 and float(m0.vida_req[2]) == 0.0
     for v in rangos:
         assert v.deshacer("b1")["deshecho"] is True
     assert rangos[0].suma() == suma0 == rangos[1].suma()
-    a_los_dos({"tipo": "memoria", "tramos": [0, 1], "beta": [3.0] * P})
+    a_los_dos({"tipo": "memoria", "tramos": [0, 1], "beta": [3.0] * P,
+               "forma": "plana", "vida": 50})
     r = a_los_dos({"tipo": "neutro"})
     assert r["despues"]["beta_tramo"] == [[0.0] * P] * NT
+    assert r["despues"]["forma_tramo"] == ["decae"] * NT
+    assert r["tablas"]["vida_tramo"] == [0.0] * NT
     rangos[0].armar()
-    assert not m0.beta_req.any() and not m0.dec_req.any()
+    assert not m0.beta_req.any() and not m0.dec_req.any() and not m0.vida_req.any()
     from vllm.idiotsavant.vivo import rutas
 
     assert "memoria" in rutas.TABLAS
     assert rutas.ORDENES["memoria"]({"tramo": "herramienta", "beta": [1, 2, 0]}) == {
         "tipo": "memoria", "tramos": [2], "beta": [1, 2, 0]}
+    assert rutas.ORDENES["memoria"]({"tramo": 0, "forma": "lista", "vida": 300}) == {
+        "tipo": "memoria", "tramos": [0], "forma": "lista", "vida": 300}
     for malo in ({"tramo": 0}, {"tramo": 0, "decaimiento": [-1]},
-                 {"tramo": 0, "beta": []}, {"tramo": 0, "beta": [True]}):
+                 {"tramo": 0, "beta": []}, {"tramo": 0, "beta": [True]},
+                 {"tramo": 0, "forma": "x"}, {"tramo": 0, "vida": -2},
+                 {"tramo": 0, "vida": True}):
         with pytest.raises(ValueError):
             rutas.ORDENES["memoria"](malo)
-    fila(f"vivo memoria ok  N={N} P={P}: ventana igual a lo emitido en 30 pasos y "
-         "en los dos rangos; desalojo; cuentas (emitidas, en ventana, en 16, con y "
-         "por beta); beta y decaimiento con recorte, deshacer y neutro")
+    fila(f"vivo memoria ok  N={N} P={P}: ventana = ultimas palabras distintas de lo "
+         "emitido en 30 pasos y en los dos rangos; puntaje por palabra y desalojo por "
+         "puntaje; vuelta de un desalojo; cuentas aceptada/rechazo (emitidas, en "
+         "ventana, en 16, con beta, cota de por beta); beta, decaimiento, forma y vida "
+         "con recorte, deshacer y neutro")
+
+
+def test_memoria_kernels_interprete():
+    """Los kernels de Triton de la memoria (``memoria_kernels.py``, en el interprete)
+    contra la referencia en torch de ``memoria.py``: ``anotar`` (ventana, puntajes,
+    desalojo, largo, cuentas por clase y propuesta consumida) en 40 pasos con las
+    tres formas y vida 0 y > 0; ``empujar`` (beta 0 y relleno sin tocar la fila) y
+    ``registrar``."""
+    from vllm.idiotsavant.vivo import memoria
+
+    R, P, N, KK, V = 4, 3, 32, 16, 64
+    g = torch.Generator().manual_seed(23)
+    ref = memoria.Memoria(R, P, N, torch.device("cpu"))
+    ker = memoria.Memoria(R, P, N, torch.device("cpu"))
+    ker.kernels = True
+    grupo = torch.tensor([0, 1, 0, 0, 1], dtype=torch.int32)
+    tramo = torch.tensor([0, 1, 2, 1, 0], dtype=torch.int32)
+    for m_ in (ref, ker):
+        m_.beta_req.copy_(torch.tensor([[1.0, 0.0, 2.5], [0.0] * 3, [3.0, 1.0, 0.5],
+                                        [4.0, 4.0, 4.0], [0.0] * 3]))
+        m_.dec_req.copy_(torch.tensor([[0.0, 3.0, 8.0], [0.0] * 3, [5.0, 0.0, 2.0],
+                                       [0.0] * 3, [0.0] * 3]))
+        m_.forma_req.copy_(torch.tensor([1, 1, 2, 0, 0], dtype=torch.int32))
+        m_.vida_req.copy_(torch.tensor([0.0, 0.0, 7.0, 30.0, 0.0]))
+
+    def igual(paso):
+        for a in ("ids", "ult", "largo", "cuentas", "cand_req"):
+            assert torch.equal(getattr(ref, a), getattr(ker, a)), (paso, a)
+        assert torch.allclose(ref.punt, ker.punt, rtol=1e-5, atol=0.0), paso
+
+    for paso in range(40):
+        # propuesta anterior: candidatos con palabras de 0..V (algunas emitidas)
+        cand = torch.stack([torch.randperm(V, generator=g)[:KK] for _ in range(R * P)])
+        val = torch.sort(torch.randn(R * P, KK, generator=g) * 3, -1,
+                         descending=True).values
+        rs = torch.tensor([0, 0, 0, 2, 2, 2, -1, -1, -1, 3, 3, 3], dtype=torch.int32)
+        for m_ in (ref, ker):
+            m_.registrar(rs, cand, val)
+        igual(f"registrar {paso}")
+        idx = torch.tensor([3, -1, 0, 2], dtype=torch.int32)
+        smp = torch.randint(0, V, (4, P + 1), generator=g)
+        ns = torch.randint(0, P + 2, (4,), generator=g, dtype=torch.int32)
+        for m_ in (ref, ker):
+            m_.anotar(idx, smp, ns, grupo, tramo)
+        igual(f"anotar {paso}")
+    assert int(ref.cuentas[..., 4].sum()) > 0 and int(ref.cuentas[..., 1].sum()) > 0
+    assert int((ref.ids[:4] >= 0).sum(1).max()) == N     # hubo desalojos
+
+    # empujar: logits float32 (el kernel no depende del tipo); filas de los pedidos
+    # 0 y 2, uno sin beta (1) y relleno (R x P filas, como en la cabeza)
+    rs = torch.tensor([0, 0, 0, 2, 2, 2, 1, 1, 1, -1, -1, -1], dtype=torch.int32)
+    for ini, fin in ((0, V // 2), (V // 2, V)):
+        L = torch.randn(rs.shape[0], fin - ini, generator=g)
+        a, b = L.clone(), L.clone()
+        ref.empujar(a, rs, ini, fin)
+        ker.empujar(b, rs, ini, fin)
+        assert torch.allclose(a, b, rtol=1e-6, atol=0.0)
+        assert torch.equal(b[6:12], L[6:12])
+        assert not torch.equal(b[:6], L[:6])
+    fila(f"vivo memoria kernels ok  N={N} P={P}: anotar, empujar y registrar en el "
+         "interprete de Triton iguales a la referencia en torch (40 pasos, formas "
+         "plana, decae y lista, vida 0 y > 0, desalojos)")
 
 
 def test_memoria_cabeza_dos_rangos(monkeypatch):
@@ -1840,8 +1958,9 @@ def test_memoria_cabeza_dos_rangos(monkeypatch):
     TP=2: cada rango su mitad del vocabulario, all-gather y top-16): con beta 0, los
     mismos bits que sin la memoria; con beta > 0 los dos rangos eligen lo mismo, cada
     elegido trae su logit con el empujon (es lo que va al selector, al recorrido y a
-    ``draft_logits``, que lee el rechazo) y el registro (w por candidato, umbral sin
-    empujon) es el del calculo completo. ``vocab_borrador.top_k`` pasa por EMPUJE."""
+    ``draft_logits``, que lee el rechazo), el registro (candidatos y valores) y el w
+    por candidato de la captura son los del calculo completo, en las tres formas del
+    peso. ``vocab_borrador.top_k`` pasa por EMPUJE."""
     from vllm.idiotsavant import vocab_borrador
     from vllm.idiotsavant.vivo import memoria
 
@@ -1866,7 +1985,7 @@ def test_memoria_cabeza_dos_rangos(monkeypatch):
     ven0 = torch.randint(0, V, (40,), generator=g).tolist()
     ven2 = torch.randint(0, V, (10,), generator=g).tolist()
 
-    def memorias(beta0, dec0, beta2):
+    def memorias(beta0, dec0, beta2, forma2=1, vida2=0.0):
         out = []
         for _ in (0, 1):
             m = memoria.Memoria(R, P, N, torch.device("cpu"))
@@ -1874,17 +1993,42 @@ def test_memoria_cabeza_dos_rangos(monkeypatch):
             m.reiniciar(2, ven2)
             m.beta_req[0] = torch.tensor(beta0)
             m.dec_req[0] = torch.tensor(dec0)
+            m.forma_req[0] = 1
             m.beta_req[2] = torch.tensor(beta2)
+            m.forma_req[2] = forma2
+            m.vida_req[2] = vida2
+            # puntajes de 1 a 5 (la forma lista los topa en 3)
+            k2 = int((m.ids[2] >= 0).sum())
+            m.punt[2, :k2] = torch.linspace(1.0, 5.0, k2)
             out.append(m)
         return out
 
     def correr(mems):
         partes = [memoria.parte_local(mems[r], rs, *cabezas[r], h, KK)
                   for r in (0, 1)]
-        jun = {c: torch.cat([p[c] for p in partes], -1)
-               for c in ("valores", "ids", "sin")}
-        return [memoria.fusionar(mems[r], partes[r], jun["valores"], jun["ids"],
-                                 jun["sin"], cabezas[r][0], KK) for r in (0, 1)]
+        vj = torch.cat([p[0] for p in partes], -1)
+        ij = torch.cat([p[1] for p in partes], -1)
+        return [memoria.fusionar(mems[r], rs, vj, ij, cabezas[r][0], KK)
+                for r in (0, 1)]
+
+    def w_de(mem, r, j):
+        """{palabra: w} de la ventana, una por una."""
+        ids, ult, punt = mem.ventana(r)
+        largo = int(mem.largo[r])
+        beta, dec = mem.beta_req[r, j], mem.dec_req[r, j]
+        forma, vida = int(mem.forma_req[r]), mem.vida_req[r]
+        out = {}
+        for i, u, s in zip(ids, ult, punt):
+            d = torch.tensor(float(largo - 1 - u))
+            if forma == 0:
+                f = torch.tensor(1.0)
+            elif forma == 1:
+                f = torch.exp2(-d / dec) if dec > 0 else torch.tensor(1.0)
+            else:
+                s_ = torch.tensor(s) * (torch.exp2(-d / vida) if vida > 0 else 1.0)
+                f = s_.clamp(max=3.0) / 3.0
+            out[i] = beta * f
+        return out
 
     def referencia(mem):
         """Logits completos con el empujon, palabra por palabra."""
@@ -1893,16 +2037,7 @@ def test_memoria_cabeza_dos_rangos(monkeypatch):
             r = int(rs[m])
             if r < 0:
                 continue
-            j = m % P
-            ids, pos = mem.ventana(r)
-            largo = int(mem.largo[r])
-            beta, dec = mem.beta_req[r, j], mem.dec_req[r, j]
-            wmax: dict[int, torch.Tensor] = {}
-            for i, p_ in zip(ids, pos):
-                d = torch.tensor(float(largo - 1 - p_))
-                w = beta * (torch.exp2(-d / dec) if dec > 0 else 1.0)
-                wmax[i] = torch.maximum(wmax.get(i, w), w)
-            for i, w in wmax.items():
+            for i, w in w_de(mem, r, m % P).items():
                 if w > 0:
                     ref[m, i] = (L[m, i].float() + w).to(torch.bfloat16).float()
         return ref
@@ -1920,34 +2055,46 @@ def test_memoria_cabeza_dos_rangos(monkeypatch):
     for ids_, vals_ in ((i0, v0), (i1, v1)):
         assert torch.equal(ids_, base_i)
         assert torch.equal(vals_.view(torch.int32), base_v.view(torch.int32))
-    assert not mems[0].wc_req.any()
+    for r in (0, 2):
+        assert torch.equal(mems[0].cand_req[r], base_i[r // 2 * P:(r // 2 + 1) * P]
+                           .to(torch.int32))
 
-    # beta > 0: con decaimiento en una posicion, plano en las otras
-    mems = memorias([0.0, 2.3, 6.1], [0.0, 4.0, 0.0], [8.0, 8.0, 8.0])
-    (i0, v0), (i1, v1) = correr(mems)
-    assert torch.equal(i0, i1) and torch.equal(v0.view(torch.int32),
-                                                v1.view(torch.int32))
-    for a in ("cand_req", "val_req", "wc_req", "umbral_req"):
-        assert torch.equal(getattr(mems[0], a), getattr(mems[1], a)), a
-    ref = referencia(mems[0])
-    esperado, _ = torch.topk(ref, KK)
-    assert torch.equal(v0, esperado)                 # los mismos 16 valores
-    assert torch.equal(ref.gather(1, i0), v0)        # cada elegido trae su empujon
-    assert not torch.equal(i0, base_i)               # y el empujon cambio la eleccion
-    assert torch.equal(i0[2 * P:], base_i[2 * P:])   # relleno: sin empujon
-    m0 = mems[0]
+    # beta > 0: en el pedido 0 decae en una posicion y plana en las otras; en el 2,
+    # decae plana y despues la lista (puntaje con tope 3 y vida)
     entraron = 0
-    for m in range(2 * P):
-        r, j = int(rs[m]), m % P
-        assert torch.equal(m0.cand_req[r, j], i0[m].to(torch.int32))
-        assert torch.equal(m0.val_req[r, j], v0[m])
-        # w por candidato: el que subio lleva w > 0 (un w chico puede no mover el
-        # logit bf16)
-        sin_emp = L[m].float().gather(0, i0[m])
-        assert (m0.wc_req[r, j][v0[m] > sin_emp] > 0).all()
-        umbral = torch.topk(L[m].float(), KK).values[-1]
-        assert m0.umbral_req[r, j] == umbral
-        entraron += int((sin_emp < umbral).sum())
+    for forma2, vida2 in ((1, 0.0), (2, 0.0), (2, 6.0)):
+        mems = memorias([0.0, 2.3, 6.1], [0.0, 4.0, 0.0], [8.0, 8.0, 8.0],
+                        forma2, vida2)
+        (i0, v0), (i1, v1) = correr(mems)
+        assert torch.equal(i0, i1) and torch.equal(v0.view(torch.int32),
+                                                    v1.view(torch.int32))
+        for a in ("cand_req", "val_req"):
+            assert torch.equal(getattr(mems[0], a), getattr(mems[1], a)), a
+        ref = referencia(mems[0])
+        esperado, _ = torch.topk(ref, KK)
+        assert torch.equal(v0, esperado)                 # los mismos 16 valores
+        assert torch.equal(ref.gather(1, i0), v0)        # cada uno trae su empujon
+        assert not torch.equal(i0, base_i)               # el empujon cambio algo
+        assert torch.equal(i0[2 * P:], base_i[2 * P:])   # relleno: sin empujon
+        m0 = mems[0]
+        # mem_beta de la captura (fuera del grafo): el w de cada candidato
+        cand = torch.stack([m0.cand_req[0], m0.cand_req[2]])
+        wc = m0.pesos_candidatos(torch.tensor([0, 2]), cand)
+        for m in range(2 * P):
+            r, j = int(rs[m]), m % P
+            assert torch.equal(m0.cand_req[r, j], i0[m].to(torch.int32))
+            assert torch.equal(m0.val_req[r, j], v0[m])
+            ws = w_de(m0, r, j)
+            for c_ in range(KK):
+                w_ref = ws.get(int(i0[m, c_]), torch.tensor(0.0))
+                assert torch.isclose(wc[r // 2, j, c_], w_ref, rtol=1e-6,
+                                     atol=0.0), (forma2, m, c_)
+            sin_emp = L[m].float().gather(0, i0[m])
+            umbral = torch.topk(L[m].float(), KK).values[-1]
+            entraron += int((sin_emp < umbral).sum())
+        if forma2 == 2:
+            # la lista con tope: w <= beta y puntajes > 3 dan beta justo
+            assert float(wc.max()) <= 8.0
     assert entraron > 0
     # vocab_borrador.top_k: sin PN159, por EMPUJE si esta puesto
     monkeypatch.setattr(vocab_borrador, "EMPUJE", lambda *a: ("empuje", a[3]))
@@ -1955,7 +2102,8 @@ def test_memoria_cabeza_dos_rangos(monkeypatch):
         "empuje", KK)
     fila(f"vivo memoria cabeza ok  V={V} TP=2 emulado: beta 0 da los mismos bits; "
          f"con beta los dos rangos eligen lo mismo que los logits completos con el "
-         f"empujon; {entraron} candidatos entraron por beta; registro igual")
+         f"empujon (formas decae, plana y lista); {entraron} candidatos entraron "
+         f"por beta; registro y w por candidato iguales")
 
 
 def test_penalizaciones_de_la_captura():

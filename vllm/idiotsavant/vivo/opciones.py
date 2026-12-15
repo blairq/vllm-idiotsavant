@@ -46,6 +46,11 @@ TOPE_NORMA = 1.0
 # beta (unidades de logit; se recorta al fijarlo).
 MEMORIA_N_MIN, MEMORIA_N_MAX = 32, 2048
 BETA_MIN, BETA_MAX = 0.0, 8.0
+# Formas del peso del empujon (por tramo), vida del puntaje por palabra (tokens; 0:
+# sin memoria de repeticiones) y tope del puntaje en la forma ``lista``.
+FORMAS = ("plana", "decae", "lista")
+VIDA_MAX = 65536.0
+TOPE_PUNTAJE = 3.0
 # Posiciones del borrador en cadena: las del servidor (``num_speculative_tokens``),
 # hasta ``POSICIONES_MAX``; cada paso verifica P + 1 filas. Candidatos del selector
 # (DFlash2 del Qwen4): fijos.

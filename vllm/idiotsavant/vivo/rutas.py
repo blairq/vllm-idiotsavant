@@ -25,10 +25,12 @@ A2 (actuadores, misma clave de administrador):
   safetensors con A [H, r] y B [r, H] en bf16, r <= 32, norma ``||AB||_2`` hasta
   ``VLLM_Q4_VIVO_TOPE_NORMA``; rechazada si un tramo la usa con alfa > 0.
 * ``POST /vivo/neutro``: alfa 0, tau 1, minp 1 y beta 0 en todo (la vuelta atras).
-* ``POST /vivo/memoria`` ``{"tramo"|"tramos", "beta"?: [P], "decaimiento"?: [P]}``:
-  empujon de la memoria corta por posicion (beta recorta a [0; 8]; decaimiento,
-  vida media en tokens, 0 = plano, recorta a [0; 2048]; solo con
-  ``VLLM_Q4_VIVO_MEMORIA``).
+* ``POST /vivo/memoria`` ``{"tramo"|"tramos", "beta"?: [P], "decaimiento"?: [P],
+  "forma"?: "plana"|"decae"|"lista", "vida"?: x}``: empujon de la memoria corta,
+  beta y decaimiento por posicion (beta recorta a [0; 8]; decaimiento, vida media en
+  tokens, 0 = plano, recorta a [0; 2048]), forma del peso y vida del puntaje por
+  palabra (tokens, 0 = sin memoria de repeticiones) por tramo; solo con
+  ``VLLM_Q4_VIVO_MEMORIA``.
 * ``POST /vivo/externo`` ``{"origen", "tramo", "valores"}``: solo metricas y evento.
 * ``POST /vivo/control`` ``{"por_ciento": 0..100}`` o ``{"deshacer": true}``: por
   ciento de control de los pedidos que entren desde ahora (en la API; ``neutro`` no
@@ -157,9 +159,19 @@ def _validar_memoria(cuerpo: dict) -> dict:
             if _numero(x, k) < 0:
                 raise ValueError(f"{k} {x!r}: va >= 0")
         orden[k] = v
-    if "beta" not in orden and "decaimiento" not in orden:
+    if cuerpo.get("forma") is not None:
+        if cuerpo["forma"] not in opciones.FORMAS:
+            raise ValueError(f"forma {cuerpo['forma']!r}: va una de "
+                             f"{list(opciones.FORMAS)}")
+        orden["forma"] = cuerpo["forma"]
+    if cuerpo.get("vida") is not None:
+        if _numero(cuerpo["vida"], "vida") < 0:
+            raise ValueError(f"vida {cuerpo['vida']!r}: va >= 0")
+        orden["vida"] = cuerpo["vida"]
+    if len(orden) == 2:
         raise ValueError(f"va beta (0 a {opciones.BETA_MAX}) y/o decaimiento "
-                         "(tokens de vida media; 0 plano), por posicion")
+                         "(tokens de vida media; 0 plano) por posicion, forma "
+                         f"({'/'.join(opciones.FORMAS)}) y/o vida (tokens) por tramo")
     return orden
 
 

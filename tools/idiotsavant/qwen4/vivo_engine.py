@@ -696,6 +696,15 @@ def cuerpos(a: argparse.Namespace, neutros: bool = False) -> list[tuple[str, dic
         for tramo, valores in taus(textos):
             v = [neutro] * len(valores) if neutros else valores
             out.append((tipo, {"tramo": tramo, campo: v}))
+    for campo, textos, neutro, leer in (
+            ("forma", getattr(a, "forma", None), "decae", str),
+            ("vida", getattr(a, "vida", None), 0.0, float)):
+        for t in textos or []:
+            tramo, _, val = t.partition("=")
+            if not val:
+                raise SystemExit(f"--{campo} {t!r}: va TRAMO=valor")
+            out.append(("memoria", {"tramo": tramo.strip(),
+                                    campo: neutro if neutros else leer(val.strip())}))
     return out
 
 
@@ -738,7 +747,9 @@ def texto_capa(est: dict) -> str:
         if est.get("beta_tramo") is not None:
             bp = est["beta_tramo"][i] if i < 3 else []
             bd = (est.get("decaimiento_tramo") or [[]] * 3)[i] if i < 3 else []
-            beta = f" beta {bp} decaimiento {bd}"
+            fo = (est.get("forma_tramo") or [None] * 3)[i] if i < 3 else None
+            vi = (est.get("vida_tramo") or [None] * 3)[i] if i < 3 else None
+            beta = f" beta {bp} decaimiento {bd} forma {fo} vida {vi}"
         partes.append(f"{t} alfa {a_} ranura {s_} v{v_} tau "
                       f"{sorted(set(tau)) if tau else '?'} minp "
                       f"{sorted(set(mp)) if mp else '?'}{beta}")
@@ -1014,6 +1025,28 @@ def _tg(t: dict) -> float:
     return sum(v) / len(v) if v else 0.0
 
 
+def cuentas_memoria(p: Panel, nombre: str, antes: dict, despues: dict) -> bool:
+    """Filas de las cuentas de ``/vivo/estado`` ``memoria`` del intervalo y la de
+    ``nombre`` (emitidas en los 16 con beta: vivo > 0, control 0)."""
+    nombres = despues.get("cuentas", [])
+    for clave in sorted(x for x in despues if "/" in x):
+        d = [b - c for b, c in zip(despues[clave]["total"], antes[clave]["total"])]
+        if any(d):
+            p.anotar(f"cuentas      {clave}: " + ", ".join(
+                f"{n} {v}" for n, v in zip(nombres, d)))
+    cb = [i for i, n in enumerate(nombres) if n.endswith("con_beta")]
+
+    def con_beta_de(grupo: str) -> int:
+        return sum(despues[c]["total"][i] - antes[c]["total"][i]
+                   for c in despues if c.startswith(grupo + "/") for i in cb)
+
+    vivo_cb, control_cb = con_beta_de("vivo"), con_beta_de("control")
+    ok = vivo_cb > 0 and control_cb == 0
+    p.anotar(f"{nombre:<12} {'ok ' if ok else 'MAL'} emitidas en los 16 con beta: "
+             f"vivo {vivo_cb}, control {control_cb} (se esperan > 0 y 0)")
+    return ok
+
+
 def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     """Memoria corta en el engine (pedidos de a uno, ids fijos por grupo, misma
     semilla):
@@ -1064,15 +1097,16 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
              f"({rel:+.1f} %), {len(neutro)} pedidos de a uno")
     p.etapa("con beta", 1800)
     antes = http("/vivo/estado", k)["memoria"]
-    if a.beta:
-        for _, cuerpo in cuerpos(a):
-            if "beta" in cuerpo or "decaimiento" in cuerpo:
-                orden(p, k, "memoria", cuerpo)
-    else:
+    if not a.beta:
         orden(p, k, "memoria", {"tramos": [0, 1, 2], "beta": [a.beta_valor] * P})
+    for _, cuerpo in cuerpos(a):
+        if {"beta", "decaimiento", "forma", "vida"} & cuerpo.keys():
+            orden(p, k, "memoria", cuerpo)
     est = http("/vivo/estado", k)
     p.anotar(f"beta         {json.dumps(est.get('beta_tramo'))} decaimiento "
-             f"{json.dumps(est.get('decaimiento_tramo'))}")
+             f"{json.dumps(est.get('decaimiento_tramo'))} forma "
+             f"{json.dumps(est.get('forma_tramo'))} vida "
+             f"{json.dumps(est.get('vida_tramo'))}")
     if a.captura:
         captura(p, k, "iniciar", a.captura)
     con_beta = tanda(p, k, ids, CASOS_MEMORIA, "beta")
@@ -1091,22 +1125,27 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     for g in ids:
         p.anotar(f"aceptados    {g}: por paso {_aceptados_por_paso(neutro, g):.3f} "
                  f"en neutro, {_aceptados_por_paso(con_beta, g):.3f} con beta")
-    nombres = despues.get("cuentas", [])
-    for clave in sorted(x for x in despues if "/" in x):
-        d = [b - c for b, c in zip(despues[clave]["total"], antes[clave]["total"])]
-        if any(d):
-            p.anotar(f"cuentas      {clave}: " + ", ".join(
-                f"{n} {v}" for n, v in zip(nombres, d)))
-    vivo_cb = sum(despues[c]["total"][3] - antes[c]["total"][3]
-                  for c in despues if c.startswith("vivo/"))
-    control_cb = sum(despues[c]["total"][3] - antes[c]["total"][3]
-                     for c in despues if c.startswith("control/"))
-    ok = vivo_cb > 0 and control_cb == 0
-    p.anotar(f"empujon      {'ok ' if ok else 'MAL'} emitidas en los 16 con beta: "
-             f"vivo {vivo_cb}, control {control_cb} (se esperan > 0 y 0)")
-    malos += not ok
+    malos += not cuentas_memoria(p, "empujon", antes, despues)
+    tandas = [neutro, con_beta]
+    if a.lista_vida is not None:
+        # segunda pasada: los mismos beta con la forma lista (sin captura)
+        p.etapa("lista", 1800)
+        antes = http("/vivo/estado", k)["memoria"]
+        orden(p, k, "memoria", {"tramos": [0, 1, 2], "forma": "lista",
+                                "vida": a.lista_vida})
+        est = http("/vivo/estado", k)
+        p.anotar(f"lista        forma {json.dumps(est.get('forma_tramo'))} vida "
+                 f"{json.dumps(est.get('vida_tramo'))}")
+        lista = tanda(p, k, ids, CASOS_MEMORIA, "lista")
+        despues = http("/vivo/estado", k)["memoria"]
+        malos += not comparar(p, "lista", hoy, lista, "control", True)
+        for g in ids:
+            p.anotar(f"aceptados    {g}: por paso {_aceptados_por_paso(lista, g):.3f} "
+                     f"con la lista")
+        malos += not cuentas_memoria(p, "lista", antes, despues)
+        tandas.append(lista)
     orden(p, k, "neutro", {})
-    malos += sum(1 for t in (neutro, con_beta) for x in t.values() if x["mal"])
+    malos += sum(1 for t in tandas for x in t.values() if x["mal"])
     if malos:
         raise SystemExit(f"{malos} chequeos MAL")
 
@@ -1562,7 +1601,7 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
              f"aislado con bwrap: escribe solo en {raiz}; eventos en {base})")
     # tau y multiplicador de min_p del grupo vivo por tramo antes de la sesion (el
     # control queda en 1); al final, neutro
-    beta = bool(a.beta or a.decaimiento)
+    beta = bool(a.beta or a.decaimiento or a.forma or a.vida)
     tocar = bool(a.tau or a.minp or beta)
     alternar = int(a.alternar_minutos or 0)
     if alternar and not tocar:
@@ -2034,6 +2073,9 @@ def main() -> None:
     ap.add_argument("--beta-valor", type=float, default=2.0,
                     help="memoria: beta en todos los tramos y posiciones del grupo "
                          "vivo para la carga corta")
+    ap.add_argument("--lista-vida", type=float,
+                    help="memoria --fase con: segunda pasada con los mismos beta, "
+                         "forma lista y esta vida (tokens) en los tres tramos")
     ap.add_argument("--sin-copia", action="store_true",
                     help="cortar: sin la copia final de la sesion (con --copiar-a)")
     ap.add_argument("--pedidos", type=int, default=2,
@@ -2098,6 +2140,13 @@ def main() -> None:
     ap.add_argument("--decaimiento", action="append",
                     help="opencode: vida media en tokens del empujon por distancia, "
                          "TRAMO=d0,...,dP-1 (0 plano)")
+    ap.add_argument("--forma", action="append",
+                    help="opencode y memoria: forma del peso del empujon por tramo, "
+                         "TRAMO=plana|decae|lista (al final, decae)")
+    ap.add_argument("--vida", action="append",
+                    help="opencode y memoria: vida en tokens del puntaje por palabra "
+                         "de la ventana por tramo, TRAMO=x (0 sin memoria de "
+                         "repeticiones; al final, 0)")
     ap.add_argument("--desde", default="10m",
                     help="clave: desde cuando se leen los registros (docker logs "
                          "--since)")

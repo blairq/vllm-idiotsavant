@@ -68,8 +68,8 @@ NK = opciones.CANDIDATOS
 RECHAZO = ("obj_lse", "obj_emit", "obj_cand_lp", "bor_lse", "rch_c", "rch_r",
            "rch_u")
 # memoria corta (memoria.py): el empujon w que llevo cada candidato [P, 16] (``unario``
-# ya lo trae) y el 16.o valor de la cabeza sin empujon [P]. Sin la memoria: NaN.
-MEMORIA = ("mem_beta", "mem_umbral")
+# ya lo trae). Solo con la memoria prendida (sin ella, el arreglo no esta).
+MEMORIA = ("mem_beta",)
 
 
 @functools.cache
@@ -116,7 +116,7 @@ def formas(oculto: int, posiciones: int) -> dict[str, tuple[tuple[int, ...], np.
         "rch_u": ((p,), np.dtype("<f4")),
         # multiplicador del min_p del borrador (minp_req) que uso el recorrido
         "minp_m": ((p,), np.dtype("<f4")),
-        "mem_beta": ((p, NK), np.dtype("<f4")), "mem_umbral": ((p,), np.dtype("<f4")),
+        "mem_beta": ((p, NK), np.dtype("<f4")),
         "fc": ((oculto,), np.dtype("<i2")), "fc_idx": ((2,), np.dtype("<i8")),
     }
 
@@ -221,7 +221,7 @@ class Fragmento:
     def cerrar(self) -> pathlib.Path:
         for nombre in ("meta", "h5", "cand", "unario", "pares", "punt", "borr",
                        "pen_prompt", "pen_cuenta", "emit", "obj_ids", "obj_logits",
-                       "minp_m", *MEMORIA, *RECHAZO):
+                       "minp_m", *RECHAZO):
             self._archivo(nombre)  # un fragmento sin filas igual trae todo
         for f in self.archivos.values():
             f.cerrar()
@@ -618,12 +618,8 @@ def unir(prop: dict, n_prop: int, n_emit: int, emitidos: np.ndarray,
         "pen_prompt": prop["pen_prompt"][None], "pen_cuenta": prop["pen_cuenta"][None],
         "minp_m": (np.asarray(prop["minp_m"], np.float32)[None] if "minp_m" in prop
                    else np.full((1, p), np.nan, np.float32)),
-        "mem_beta": (np.asarray(prop["mem_beta"], np.float32)[None]
-                     if "mem_beta" in prop
-                     else np.full((1, p, NK), np.nan, np.float32)),
-        "mem_umbral": (np.asarray(prop["mem_umbral"], np.float32)[None]
-                       if "mem_umbral" in prop
-                       else np.full((1, p), np.nan, np.float32)),
+        **({"mem_beta": np.asarray(prop["mem_beta"], np.float32)[None]}
+           if "mem_beta" in prop else {}),
         "emit": emit, "obj_ids": ids, "obj_logits": lg, **out,
     }
 
