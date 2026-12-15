@@ -34,6 +34,10 @@ VIVO, CONTROL = range(2)
 # Adaptador (A2): ranuras de la tabla (la 0 es el ancla, siempre en cero) y rango.
 RANURAS = 8
 RANGO = 32
+# Temperatura (A2): rango de tau (se recorta al fijarla) y tope por defecto de la
+# norma espectral de A @ B de una capa (cambio relativo maximo de h con alfa 1).
+TAU_MIN, TAU_MAX = 0.5, 2.0
+TOPE_NORMA = 1.0
 # Posiciones del borrador en cadena: las del servidor (``num_speculative_tokens``),
 # hasta ``POSICIONES_MAX``; cada paso verifica P + 1 filas. Candidatos del selector
 # (DFlash2 del Qwen4): fijos.
@@ -90,6 +94,20 @@ def por_ciento_control() -> int:
     if not 0 <= n <= 100:
         raise ValueError(f"VLLM_Q4_VIVO_CONTROL={n}: va de 0 a 100")
     return n
+
+
+def tope_norma() -> float:
+    """``VLLM_Q4_VIVO_TOPE_NORMA`` (vacia: ``TOPE_NORMA``): tope de la norma
+    espectral de ``A @ B`` de una capa que se carga en una ranura."""
+    from vllm import envs
+
+    crudo = envs.VLLM_Q4_VIVO_TOPE_NORMA
+    if not crudo:
+        return TOPE_NORMA
+    x = float(crudo)
+    if not x > 0 or x == float("inf"):
+        raise ValueError(f"VLLM_Q4_VIVO_TOPE_NORMA={crudo}: va un numero positivo")
+    return x
 
 
 def datos() -> pathlib.Path:

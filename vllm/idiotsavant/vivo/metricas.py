@@ -32,9 +32,11 @@ from vllm.idiotsavant.vivo.opciones import (
 # de Prometheus son solo las P del servidor.
 NT, NG, NP = len(TRAMOS), len(GRUPOS), POSICIONES_MAX
 PREFIJO = "vllm:q4_vivo_"
-TIPOS_ORDEN = ("temperatura", "ranura", "alfa", "captura", "externo")
+TIPOS_ORDEN = ("temperatura", "ranura", "alfa", "captura", "externo", "neutro")
+# ``tirado``: la verificacion de un paso que el planificador tiro (el pedido ya
+# habia terminado cuando llego su salida): ni el contador ni la captura la usan.
 MOTIVOS_DESCARTE = ("sin_verificacion", "cortado", "vencido", "cola", "disco",
-                    "anillo", "error")
+                    "anillo", "error", "tirado")
 ESTADOS_VIGIA = ("ancla", "subiendo", "estable", "vuelta_atras", "detenido")
 
 
@@ -74,13 +76,15 @@ class Acumulador:
         self._cola = -1
         self._nivel = -1
 
-    def paso(self, tramo: int, grupo: int, n_prop: int, n_acept: int,
-             n_emit: int) -> None:
-        """Un pedido en un paso verificado: ``n_prop`` propuestas verificadas,
-        ``n_acept`` aceptadas (las primeras), ``n_emit`` tokens emitidos."""
+    def paso(self, tramo: int, grupo: int, verificado: bool, n_prop: int,
+             n_acept: int, n_emit: int) -> None:
+        """La salida de un pedido en un paso: ``verificado`` si trajo borradores
+        verificados (``vllm:spec_decode_num_drafts`` suma 1), ``n_prop``
+        propuestas, ``n_acept`` aceptadas (las primeras), ``n_emit`` tokens
+        emitidos."""
         s = self._s
         tg = tramo * NG + grupo
-        if n_prop > 0:
+        if verificado:
             s.pasos[tg] += 1
             s.propuestos[tg] += n_prop
             s.aceptados[tg] += n_acept
@@ -105,6 +109,93 @@ class Acumulador:
         self._cola, self._nivel = cola, nivel
         self._s = VivoStats()
         return s
+
+    def tomar_pasos(self) -> VivoStats | None:
+        """Los deltas de las cuentas por tramo (sin la captura), o None."""
+        s = self._s
+        if not (any(s.pasos) or any(s.tokens)):
+            return None
+        self._s = VivoStats()
+        return s
+
+
+class CuentaPlanificador:
+    """Las cuentas por tramo y grupo (``pasos``, ``propuestos``, ``aceptados``,
+    ``aceptados_pos``, ``tokens``) en el planificador, en el mismo lugar y con las
+    mismas condiciones que ``vllm:spec_decode_*`` (``Scheduler.update_from_output``):
+    una salida que el planificador tira (pedido ya terminado, sin tokens
+    muestreados) no entra en ninguna de las dos. ``tokens`` son los
+    ``new_token_ids`` despues del corte por parada (lo que cuenta
+    ``vllm:generation_tokens``).
+
+    El tramo del pedido se lleva en el objeto ``Request`` (sobrevive a un
+    desalojo): estado inicial por la regla del prompt sobre los ids que tenia al
+    llegar su primera salida, y transiciones con los tokens de cada salida
+    contada (``tramo.py``). El grupo sale del hash del id externo, como en el
+    worker y en la API.
+
+    ``contados``: cuantas salidas con borradores verificados le conto el
+    planificador a cada pedido terminado. Va al worker en
+    ``SchedulerOutput.vivo_contados`` con el aviso de fin, para que la captura tire
+    las filas de las salidas que el planificador tiro (motivo ``tirado``).
+    """
+
+    def __init__(self) -> None:
+        from vllm.idiotsavant.vivo import opciones, tramo
+
+        self._tramo = tramo
+        self._opciones = opciones
+        self._por_ciento = opciones.por_ciento_control()
+        self.acum = Acumulador()
+        self._contados: dict[str, int] = {}
+        self._cola_nivel = (0, 0)
+
+    def preparar(self, request) -> list:
+        """El estado del pedido (se crea con su primera salida, ANTES de que la
+        salida se agregue al pedido)."""
+        st = getattr(request, "_q4_vivo", None)
+        if st is None:
+            o, t = self._opciones, self._tramo
+            ids = list(request.prompt_token_ids or ())
+            salida = list(request.output_token_ids)
+            st = [t.al_entrar(ids + salida, len(ids)),
+                  o.grupo(o.id_externo(request.request_id), self._por_ciento), 0]
+            request._q4_vivo = st
+        return st
+
+    def paso(self, request, verificado: bool, n_prop: int, n_acept: int,
+             nuevos) -> None:
+        """Una salida contada del pedido (antes de agregar ``nuevos`` a la
+        salida del pedido)."""
+        st = self.preparar(request)
+        self.acum.paso(st[0], st[1], verificado, n_prop, n_acept, len(nuevos))
+        if verificado:
+            st[2] += 1
+        st[0] = self._tramo.transicion(st[0], nuevos)
+
+    def fin(self, request) -> None:
+        st = getattr(request, "_q4_vivo", None)
+        self._contados[request.request_id] = 0 if st is None else st[2]
+
+    def contados(self, terminados) -> dict[str, int]:
+        """Para ``SchedulerOutput.vivo_contados``: los de ``terminados``."""
+        return {r: self._contados.pop(r, 0) for r in terminados}
+
+    def mezclar(self, worker: VivoStats | None) -> VivoStats | None:
+        """Las cuentas de este paso sumadas a las de la captura del worker."""
+        if worker is not None:
+            self._cola_nivel = (worker.captura_cola, worker.captura_nivel)
+        s = self.acum.tomar_pasos()
+        if s is None:
+            return worker
+        if worker is None:
+            # sin novedades de la captura: la cola y el nivel siguen como estaban
+            s.captura_cola, s.captura_nivel = self._cola_nivel
+            return s
+        for k in ("pasos", "propuestos", "aceptados", "aceptados_pos", "tokens"):
+            a, b = getattr(worker, k), getattr(s, k)
+            setattr(worker, k, [x + y for x, y in zip(a, b)])
+        return worker
 
 
 def clave(nombre: str, **etiquetas) -> str:
@@ -211,6 +302,34 @@ class PromVivo:
 
     def orden(self, tipo: str) -> None:
         self._inc(self.ordenes, "ordenes", 1, tipo=tipo)
+
+    def tablas(self, t: dict) -> None:
+        """Los gauges de los actuadores desde ``tablas`` de una orden aplicada (o de
+        ``/vivo/estado``): ``tau_tramo``, ``alfa_tramo``, ``ranura_tramo``,
+        ``version_ranura``."""
+        for i, tn in enumerate(TRAMOS):
+            for j in range(self.posiciones):
+                self.fijar(self.temperatura, "temperatura",
+                           float(t["tau_tramo"][i][j]), tramo=tn, posicion=str(j))
+            self.fijar(self.alfa, "alfa", float(t["alfa_tramo"][i]), tramo=tn)
+            self.fijar(self.ranura_activa, "ranura_activa",
+                       int(t["ranura_tramo"][i]), tramo=tn)
+        for r in range(RANURAS):
+            self.fijar(self.ranura_version, "ranura_version",
+                       int(t["version_ranura"][r]), ranura=str(r))
+
+    def externo(self, origen: str, tramo: str, valores: dict) -> None:
+        """``/vivo/externo``: ``entrenador`` (``perdida``, ``pasos``) y ``vigia``
+        (``estado``, ``vueltas_atras``); los demas campos solo van al evento."""
+        campos = {"entrenador": (("perdida", self.entrenador_perdida,
+                                  "entrenador_perdida"),
+                                 ("pasos", self.entrenador_pasos, "entrenador_pasos")),
+                  "vigia": (("estado", self.vigia_estado, "vigia_estado"),
+                            ("vueltas_atras", self.vigia_vueltas_atras,
+                             "vigia_vueltas_atras"))}.get(origen, ())
+        for k, m, n in campos:
+            if valores.get(k) is not None:
+                self.fijar(m, n, float(valores[k]), tramo=tramo)
 
     def observar(self, s: VivoStats) -> None:
         for t, tn in enumerate(TRAMOS):

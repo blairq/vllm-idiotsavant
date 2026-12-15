@@ -1006,8 +1006,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # from the slot index.
         for req_id in sorted(finished_req_ids):
             self._remove_request(req_id)
-        if _vivo.ACTIVO:  # [Q4 vivo] propuestas sin verificar: cortadas
-            _vivo.quitar(self, finished_req_ids)
+        if _vivo.ACTIVO:  # [Q4 vivo] cortadas y salidas tiradas por el planificador
+            _vivo.quitar(self, scheduler_output)
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
         if self.encoder_cache is not None:
@@ -1971,6 +1971,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
                 if pre_hc_hidden_states is not None:
                     spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]
+            if _vivo.ACTIVO:  # [Q4 vivo] tau, alfa y ranura por pedido, fuera del grafo
+                _vivo.armar(self)
             with use_workspace_lane(self._draft_workspace_lane):
                 draft_tokens = self.speculator.propose(
                     input_batch,

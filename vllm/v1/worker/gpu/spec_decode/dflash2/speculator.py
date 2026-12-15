@@ -213,6 +213,8 @@ class DFlash2Speculator(DFlashSpeculator):
         )
         if _vivo.ACTIVO:  # [Q4 vivo] estado final antes del adaptador (en el grafo)
             _vivo.copiar_estado(self, hidden_states, num_reqs)
+            # [Q4 vivo] capa dinamica por pedido (alfa 0 o ranura 0: h sin cambio)
+            hidden_states = _vivo.adaptar(self, hidden_states, num_reqs)
         with _hq4.como_borrador():  # [diag huellas] el lm_head aca es del borrador
             candidate_ids, unary_logits = self.model.compute_candidates(
                 hidden_states.flatten(0, 1)

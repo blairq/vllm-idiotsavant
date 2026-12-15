@@ -199,6 +199,7 @@ if TYPE_CHECKING:
     VLLM_Q4_VIVO_DIR: str = ""
     VLLM_Q4_VIVO_CAPTURA: int = 0
     VLLM_Q4_VIVO_CONTROL: int = 10
+    VLLM_Q4_VIVO_TOPE_NORMA: str = ""
     VLLM_Q4_BORRADOR_W8: str = ""
     VLLM_ISV_PN172_DESALOJO_SESION: str = ""
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
@@ -1653,6 +1654,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Por ciento de pedidos del grupo de control (hash del id), 0 a 100.
     "VLLM_Q4_VIVO_CONTROL": lambda: int(os.getenv("VLLM_Q4_VIVO_CONTROL", "10")
                                         or 10),
+    # Tope de la norma espectral de A @ B de una capa del borrador vivo (vacia: 1,0;
+    # vllm/idiotsavant/vivo/adaptador.py). No cambia los grafos.
+    "VLLM_Q4_VIVO_TOPE_NORMA": lambda: os.getenv("VLLM_Q4_VIVO_TOPE_NORMA", ""),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
     # suma propia con menos de 64 filas (vllm/idiotsavant/borrador_w8_q4.py).
     # Prendido con el Qwen4 sin definirla; "0" la apaga. El valor crudo entra en la
@@ -2569,6 +2573,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_Q4_VIVO_DIR",
         "VLLM_Q4_VIVO_CAPTURA",
         "VLLM_Q4_VIVO_CONTROL",
+        "VLLM_Q4_VIVO_TOPE_NORMA",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating
         # HOME or the XDG roots silently invalidates every compile cache

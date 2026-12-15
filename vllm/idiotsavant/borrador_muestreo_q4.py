@@ -20,8 +20,10 @@ distribution the token was drawn from, and the output follows the target. A gree
 draft (``draft_logits`` None) is a deterministic function of the prefix and the
 request state, and the rejection treats it as one-hot: also exact.
 
-Off (both variables unset) nothing is installed. On, with neutral parameters
-(repetition 1, frequency 0, presence 0, min_p 0, top_k >= K, top_p 1) or temperature
+Off (both variables unset, and ``VLLM_Q4_VIVO`` unset) nothing is installed.
+``VLLM_Q4_VIVO`` alone installs the walk with both options compiled out plus the
+borrador vivo's per-request tau (``TAU``, ``vllm/idiotsavant/vivo/temperatura.py``).
+On, with neutral parameters (repetition 1, frequency 0, presence 0, min_p 0, top_k >= K, top_p 1) or temperature
 0 for the filters, the scores are selected bit for bit from the unmodified ones.
 
 Installed from ``Qwen4ExpModelState.custom_sampler`` (only Qwen4 processes), which
@@ -102,6 +104,8 @@ def _walk_q4_kernel(
     counts_stride,
     stats_ptr,
     stats_stride,
+    tau_ptr,
+    tau_stride,
     num_steps: tl.constexpr,
     top_k: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -110,9 +114,16 @@ def _walk_q4_kernel(
     USE_FP64: tl.constexpr,
     PENALTIES: tl.constexpr,
     FILTERS: tl.constexpr,
+    TAU: tl.constexpr,
 ):
     """``_selector_walk_kernel`` of dflash2/speculator.py plus penalties and
     filters on each step's K scores, before the draw.
+
+    ``TAU`` (borrador vivo, ``vllm/idiotsavant/vivo/temperatura.py``): after the
+    penalties and the filters, step j's scores are divided by
+    ``tau[req_state, j]`` before the draw and before the store to
+    ``realized_scores``, so the rejection reads the scores the token was drawn
+    from. Off, ``tau_ptr`` is never read.
 
     The filters gate on their scalar options through ``tl.where`` (thresholds),
     never ``block & scalar_from_a_float_compare``: Triton's interpreter (the CPU
@@ -226,6 +237,9 @@ def _walk_q4_kernel(
             fil_rows += (tl.sum(((filtered != scores) & mask).to(tl.int32),
                                 axis=0) > 0).to(tl.int32)
             scores = filtered
+        if TAU:
+            tau = tl.load(tau_ptr + req64 * tau_stride + step, mask=valid, other=1.0)
+            scores = scores / tau.to(scores.dtype)
 
         # sample_pos is the predicted token's position P. Sampling keys a draw
         # by the position before the sampled token, P-1.
@@ -305,7 +319,13 @@ def walk(
     use_fp64: bool,
     penalties: bool,
     filters: bool,
+    tau: torch.Tensor | None = None,
 ) -> None:
+    """``tau``: ``[max_num_reqs + 1, num_steps]`` float32 of the borrador vivo, or
+    None (off: the kernel is compiled without it)."""
+    if tau is not None:
+        assert tau.dtype == torch.float32 and tau.shape[1] == num_steps
+        assert tau.stride(1) == 1
     _walk_q4_kernel[(num_reqs,)](
         scores.contiguous(),
         candidate_ids.contiguous(),
@@ -324,6 +344,8 @@ def walk(
         output_bin_counts.stride(0),
         stats,
         stats.stride(0),
+        stats if tau is None else tau,
+        0 if tau is None else tau.stride(0),
         num_steps=num_steps,
         top_k=num_candidates,
         BLOCK_K=triton.next_power_of_2(num_candidates),
@@ -332,6 +354,7 @@ def walk(
         USE_FP64=use_fp64,
         PENALTIES=penalties,
         FILTERS=filters,
+        TAU=tau is not None,
         num_warps=1,
     )
 
@@ -360,6 +383,7 @@ class _State:
         self.pending = False
         self.calls = 0
         self.logged: list[int] | None = None
+        self.vivo = False
 
 
 # Every how many propose calls the counters are copied back (no sync: the copy is
@@ -414,10 +438,12 @@ def describe(device: torch.device, penalties: bool, filters: bool,
             f"{'si' if tree_drafting else 'no'}")
 
 
-def check(vllm_config, penalties: bool, filters: bool, tree_drafting: bool) -> None:
+def check(vllm_config, penalties: bool, filters: bool, tree_drafting: bool,
+          vivo: bool = False) -> None:
     """Startup errors: not DFlash2, tree drafting, filters with a greedy draft."""
     names = ", ".join(v for v, on in (("VLLM_Q4_BORRADOR_PENAL", penalties),
-                                      ("VLLM_Q4_BORRADOR_FILTROS", filters)) if on)
+                                      ("VLLM_Q4_BORRADOR_FILTROS", filters),
+                                      ("VLLM_Q4_VIVO", vivo)) if on)
     if not _is_dflash2(vllm_config):
         raise RuntimeError(f"{names}: only with the DFlash2 draft "
                            "(--speculative-config method dflash, DFlash2DraftModel)")
@@ -432,19 +458,30 @@ def check(vllm_config, penalties: bool, filters: bool, tree_drafting: bool) -> N
             "argmax under min_p, top_k and top_p, so the filters would do nothing")
 
 
+def tau_installed() -> bool:
+    """The walk with the borrador vivo's tau (``TAU``) is installed here."""
+    return _state is not None and _state.vivo
+
+
 def install(sampler, vllm_config) -> None:
-    """Wraps ``DFlash2Speculator._sample_path`` and ``propose`` in this process."""
+    """Wraps ``DFlash2Speculator._sample_path`` and ``propose`` in this process.
+
+    With ``VLLM_Q4_VIVO`` (borrador vivo) the walk is installed even with both
+    options off (``PENALTIES`` and ``FILTERS`` compiled out: the same bits as
+    ``_selector_walk_kernel``), to apply the per-request tau (``TAU``)."""
     global _state
     penalties = bool(envs.VLLM_Q4_BORRADOR_PENAL)
     filters = bool(envs.VLLM_Q4_BORRADOR_FILTROS)
-    if not (penalties or filters):
+    vivo = bool(envs.VLLM_Q4_VIVO)
+    if not (penalties or filters or vivo):
         return
     from vllm.idiotsavant import opciones
 
     tree = bool(opciones.actual().tree_drafting)
-    check(vllm_config, penalties, filters, tree)
+    check(vllm_config, penalties, filters, tree, vivo)
     device = sampler.penalties_state.output_bin_counts.device
     _state = _State(sampler, penalties, filters, device)
+    _state.vivo = vivo
 
     from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as m
 
@@ -470,15 +507,29 @@ def install(sampler, vllm_config) -> None:
                             "propio (%d pedidos, K=%d, %d pasos)", st.device.index,
                             num_reqs, self.selector_top_k,
                             self.num_speculative_steps)
+            tau = None
+            if st.vivo:
+                # [Q4 vivo] fixed-address per-request tau, armed before each
+                # propose outside the graph (vivo/control.py, Vivo.armar)
+                from vllm.idiotsavant.vivo import control as vivo_control
+
+                v = vivo_control.actual()
+                if v is None:
+                    raise RuntimeError("VLLM_Q4_VIVO: the draft walk runs before "
+                                       "the borrador vivo state exists")
+                tau = v.tau_req
             walk(scores, candidate_ids, self.sample_pos, self.sample_idx_mapping,
                  self.temperature, self.seeds, self.draft_tokens,
                  self._selector_scores, st.params, st.top_k, ps.prompt_bin_mask,
                  ps.output_bin_counts, st.stats, num_reqs,
                  self.num_speculative_steps,
                  self.selector_top_k, self.draft_logits is not None,
-                 self.use_fp64_gumbel, st.penalties, st.filters)
+                 self.use_fp64_gumbel, st.penalties, st.filters, tau)
 
         cls.propose, cls._sample_path = propose, _sample_path
         cls._q4_walk = True
     logger.info(describe(device, penalties, filters,
                          vllm_config.speculative_config.draft_sample_method, tree))
+    if vivo:
+        logger.info("[Q4 BORRADOR MUESTREO] dispositivo %s: tau por pedido del "
+                    "borrador vivo en el recorrido", device.index)

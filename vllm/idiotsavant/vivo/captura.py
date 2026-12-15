@@ -90,6 +90,9 @@ def formas(oculto: int, posiciones: int) -> dict[str, tuple[tuple[int, ...], np.
         "unario": ((p, NK), np.dtype("<f2")),
         "pares": ((p, NK, NK), np.dtype("<f2")),
         "punt": ((p, NK), np.dtype("<f4")), "borr": ((p,), np.dtype("<i4")),
+        # lo que leen las penalizaciones del recorrido (control.penalizaciones)
+        "pen_prompt": ((p, NK), np.dtype("|u1")),
+        "pen_cuenta": ((p, NK), np.dtype("<i2")),
         "emit": ((nv,), np.dtype("<i4")), "obj_ids": ((nv, NK), np.dtype("<i4")),
         "obj_logits": ((nv, NK), np.dtype("<f4")),
         "fc": ((oculto,), np.dtype("<i2")), "fc_idx": ((2,), np.dtype("<i8")),
@@ -195,7 +198,7 @@ class Fragmento:
 
     def cerrar(self) -> pathlib.Path:
         for nombre in ("meta", "h5", "cand", "unario", "pares", "punt", "borr",
-                       "emit", "obj_ids", "obj_logits"):
+                       "pen_prompt", "pen_cuenta", "emit", "obj_ids", "obj_logits"):
             self._archivo(nombre)  # un fragmento sin filas igual trae todo
         for f in self.archivos.values():
             f.cerrar()
@@ -319,11 +322,20 @@ class Escritor:
 
     def tomar_cuentas(self) -> tuple[int, int, dict[str, int]]:
         """(filas, bytes, descartes) desde la ultima vez."""
+        return self.tomar_todo()[:3]
+
+    def tomar_todo(self) -> tuple[int, int, dict[str, int], int]:
+        """(filas, bytes, descartes) desde la ultima vez y las filas en la cola, en
+        el mismo instante (una fila pasa de la cola a ``filas`` o a un descarte
+        bajo este candado: la cuenta de cierre no ve una fila dos veces)."""
         with self._candado:
-            out = (self._filas, self._bytes, self._descartes)
+            out = (self._filas, self._bytes, self._descartes, self._en_cola)
             self._filas = self._bytes = 0
             self._descartes = {}
         return out
+
+    def vivo(self) -> bool:
+        return self._hilo.is_alive()
 
     # --- hilo ----------------------------------------------------------------------
     def _hay_disco(self) -> bool:
@@ -351,12 +363,17 @@ class Escritor:
                 tipo, lote, filas = self._q.get(timeout=1.0)
             except queue.Empty:
                 tipo, lote, filas = "nada", None, 0
+            # Una fila sale de la cola en el mismo paso (bajo el candado) en que se
+            # cuenta como escrita o descartada: ``tomar_todo`` nunca la ve en los
+            # dos lados ni en ninguno.
+            en_cola = tipo == "lote"
             try:
                 if tipo == "lote":
-                    with self._candado:
-                        self._en_cola -= filas
                     if not self._hay_disco():
-                        self.descartar("disco", filas)
+                        with self._candado:
+                            self._en_cola -= filas
+                            en_cola = False
+                            self._descartar("disco", filas)
                     else:
                         if self._frag is None:
                             self._frag = Fragmento(self.base,
@@ -364,6 +381,8 @@ class Escritor:
                                                    self.formas)
                         b = self._frag.agregar(lote)
                         with self._candado:
+                            self._en_cola -= filas
+                            en_cola = False
                             self._filas += filas
                             self._bytes += b
                 elif (tipo == "nada" and self._frag is not None
@@ -381,7 +400,8 @@ class Escritor:
                           "se descarta desde aca", type(e).__name__, e)
                 with self._candado:
                     self.error = f"{type(e).__name__}: {e}"
-                    if tipo == "lote":
+                    if en_cola:
+                        self._en_cola -= filas
                         self._descartar("error", filas)
                 if tipo == "parar":
                     return
@@ -421,6 +441,12 @@ class Copias:
 
     def tiene(self, clase: str) -> bool:
         return clase in self._anillos
+
+    def pendientes(self, clase: str) -> int:
+        """Pedidos (``len(info["req_ids"])``) de las copias de ``clase`` lanzadas y
+        todavia sin cosechar."""
+        return sum(len(r.info.get("req_ids", ())) for r in self._fila
+                   if r.clase == clase)
 
     def lanzar(self, clase: str, fuentes: dict[str, torch.Tensor],
                info: dict) -> bool:
@@ -550,6 +576,7 @@ def unir(prop: dict, n_prop: int, n_emit: int, emitidos: np.ndarray,
         "h5": prop["h5"][None], "cand": prop["cand"][None],
         "unario": prop["unario"][None], "pares": prop["pares"][None],
         "punt": prop["punt"][None], "borr": prop["borr"][None],
+        "pen_prompt": prop["pen_prompt"][None], "pen_cuenta": prop["pen_cuenta"][None],
         "emit": emit, "obj_ids": ids, "obj_logits": lg,
     }
 

@@ -14,18 +14,31 @@ A1:
 * ``POST /vivo/captura`` ``{"accion": "iniciar"|"parar"|"rotar", "nivel": 1|2,
   "motivo": "..."}``.
 
-A2 suma sus ordenes en ``ORDENES`` (tipo -> validador del cuerpo) y su ruta con
-``ruta_orden``: misma clave, mismo registro y misma metrica.
+A2 (actuadores, misma clave de administrador):
+
+* ``POST /vivo/temperatura`` ``{"tramo"|"tramos", "valores": [P tau]}`` (recorta a
+  [0,5; 2,0] y devuelve cuales recorto).
+* ``POST /vivo/alfa`` ``{"tramo"|"tramos", "alfa": 0..1, "ranura"?: 0..7}``.
+* ``POST /vivo/ranura`` ``{"ranura": 1..7, "version": >=1, "archivo": ruta}``:
+  safetensors con A [H, r] y B [r, H] en bf16, r <= 32, norma ``||AB||_2`` hasta
+  ``VLLM_Q4_VIVO_TOPE_NORMA``; rechazada si un tramo la usa con alfa > 0.
+* ``POST /vivo/neutro``: alfa 0 y tau 1 en todo (la vuelta atras).
+* ``POST /vivo/externo`` ``{"origen", "tramo", "valores"}``: solo metricas y evento.
+
+Todas devuelven ``antes`` y ``despues``; un rechazo es 400 con el motivo.
 """
 
 from __future__ import annotations
 
+import asyncio
+import math
+import uuid
 from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 
 from vllm.idiotsavant.api_auth import require_admin_key, require_api_key
-from vllm.idiotsavant.vivo import corrida, metricas
+from vllm.idiotsavant.vivo import adaptador, corrida, metricas, opciones
 from vllm.logger import init_logger
 
 log = init_logger(__name__)
@@ -47,8 +60,81 @@ def _validar_captura(cuerpo: dict) -> dict:
     return orden
 
 
+def _entero(v, nombre: str, lo: int, hi: int) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        raise ValueError(f"{nombre} {v!r}: va un entero de {lo} a {hi}")
+    return v
+
+
+def _numero(v, nombre: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ValueError(f"{nombre} {v!r}: va un numero finito")
+    return float(v)
+
+
+def _tramos(cuerpo: dict) -> list[int]:
+    """``tramo`` (0..2 o su nombre) o ``tramos`` (lista de esos)."""
+    if ("tramo" in cuerpo) == ("tramos" in cuerpo):
+        raise ValueError("va tramo (0 a 2 o el nombre) o tramos (lista), uno de "
+                         "los dos")
+    ts = cuerpo["tramos"] if "tramos" in cuerpo else [cuerpo["tramo"]]
+    if not isinstance(ts, list) or not ts:
+        raise ValueError(f"tramos {ts!r}: va una lista no vacia")
+    out = []
+    for t in ts:
+        if isinstance(t, str) and t in opciones.TRAMOS:
+            t = opciones.TRAMOS.index(t)
+        out.append(_entero(t, "tramo", 0, len(opciones.TRAMOS) - 1))
+    if len(set(out)) != len(out):
+        raise ValueError(f"tramos {ts!r}: repetidos")
+    return out
+
+
+def _validar_temperatura(cuerpo: dict) -> dict:
+    v = cuerpo.get("valores")
+    if not isinstance(v, list) or not v:
+        raise ValueError("valores: va una lista de tau, una por posicion")
+    for x in v:
+        if _numero(x, "tau") <= 0:
+            raise ValueError(f"tau {x!r}: va > 0")
+    return {"tipo": "temperatura", "tramos": _tramos(cuerpo), "valores": v}
+
+
+def _validar_alfa(cuerpo: dict) -> dict:
+    a = _numero(cuerpo.get("alfa"), "alfa")
+    if not 0.0 <= a <= 1.0:
+        raise ValueError(f"alfa {a}: va de 0 a 1")
+    orden = {"tipo": "alfa", "tramos": _tramos(cuerpo), "alfa": a}
+    if cuerpo.get("ranura") is not None:
+        orden["ranura"] = _entero(cuerpo["ranura"], "ranura", 0, opciones.RANURAS - 1)
+    return orden
+
+
+def _validar_ranura(cuerpo: dict) -> dict:
+    s = _entero(cuerpo.get("ranura"), "ranura", 1, opciones.RANURAS - 1)
+    version = cuerpo.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise ValueError(f"version {version!r}: va un entero >= 1")
+    # se lee aca tambien: un archivo que no sirve es 400 sin tocar los rangos, y el
+    # sha256 viaja con la orden (el worker rechaza si el archivo cambio en el medio)
+    capa = adaptador.leer_capa(cuerpo.get("archivo"), opciones.tope_norma())
+    return {"tipo": "ranura", "ranura": s, "version": version,
+            "archivo": cuerpo["archivo"], "sha256": capa["sha256"]}
+
+
+def _validar_neutro(cuerpo: dict) -> dict:
+    return {"tipo": "neutro"}
+
+
 # tipo de orden -> validador del cuerpo JSON (devuelve la orden para el worker)
-ORDENES: dict[str, Callable[[dict], dict]] = {"captura": _validar_captura}
+ORDENES: dict[str, Callable[[dict], dict]] = {
+    "captura": _validar_captura, "temperatura": _validar_temperatura,
+    "alfa": _validar_alfa, "ranura": _validar_ranura, "neutro": _validar_neutro}
+# ordenes que cambian las tablas: id, suma de verificacion y deshacer
+TABLAS = ("temperatura", "alfa", "ranura", "neutro")
+# ``/vivo/externo``: lo ultimo de cada origen y tramo (no va a los rangos)
+EXTERNO: dict[str, dict] = {}
+_UNA_A_LA_VEZ = asyncio.Lock()
 
 
 async def _cuerpo(request: Request) -> dict:
@@ -66,27 +152,114 @@ async def _rpc(request: Request, orden: dict) -> list:
         "vivo_orden", args=(orden,))
 
 
+def _sumas_iguales(resultados: list) -> str | None:
+    """None si todos los rangos aplicaron y quedaron con la misma suma de
+    verificacion (espejo del host al dia y ranura 0 en cero); si no, el motivo."""
+    if not resultados:
+        return "ningun rango respondio"
+    sumas = []
+    for r in resultados:
+        s = r.get("suma")
+        if s is None:
+            return f"rango {r.get('rango')}: sin suma"
+        if not s.get("espejo"):
+            return f"rango {r.get('rango')}: la placa no coincide con el host"
+        if not s.get("ranura0_cero"):
+            return f"rango {r.get('rango')}: la ranura 0 no esta en cero"
+        sumas.append((s.get("tablas"), s.get("ranuras")))
+    if any(x != sumas[0] for x in sumas[1:]):
+        return "las sumas de verificacion de los rangos no coinciden"
+    return None
+
+
 async def mandar(request: Request, tipo: str, cuerpo: dict) -> dict:
-    """Valida, manda a los dos rangos, anota el evento y cuenta la orden."""
+    """Valida, manda a los dos rangos, anota el evento y cuenta la orden.
+
+    Las de ``TABLAS``: con un id; si un rango la rechaza se rechaza en todos (400
+    con el motivo; los que la aplicaron la deshacen); si las sumas de verificacion
+    de los rangos difieren se deshace en todos y es 500."""
+    motivo = cuerpo.get("motivo", "")
+    reg = corrida.registro_api()
     try:
         orden = ORDENES[tipo](cuerpo)
     except (ValueError, TypeError, KeyError) as e:
+        reg.evento("api", tipo, None, None, motivo, {"rechazo": str(e)})
         raise HTTPException(status_code=400, detail=str(e)) from None
+    if tipo in TABLAS:
+        orden["id"] = uuid.uuid4().hex
+    # de a una: ``deshacer`` vuelve atras solo la ultima orden de cada rango
+    async with _UNA_A_LA_VEZ:
+        return await _mandar(request, tipo, orden, motivo, reg)
+
+
+async def _mandar(request: Request, tipo: str, orden: dict, motivo: str,
+                  reg) -> dict:
     try:
         resultados = await _rpc(request, orden)
     except Exception as e:  # noqa: BLE001 - se devuelve el error, no se cae la API
-        corrida.registro_api().evento("api", tipo, None, None,
-                                      cuerpo.get("motivo", ""),
-                                      {"error": f"{type(e).__name__}: {e}"})
+        reg.evento("api", tipo, None, None, motivo,
+                   {"error": f"{type(e).__name__}: {e}"})
         raise HTTPException(status_code=500,
                             detail=f"{type(e).__name__}: {e}") from None
+    if tipo in TABLAS:
+        rechazos = [r["rechazo"] for r in resultados if "rechazo" in r]
+        error = None if rechazos else _sumas_iguales(resultados)
+        if rechazos or error:
+            deshecho = None
+            if len(rechazos) < len(resultados):
+                deshecho = await _rpc(request, {"tipo": "deshacer", "id": orden["id"]})
+            if rechazos:
+                reg.evento("api", tipo, None, None, motivo,
+                           {"rechazo": rechazos[0], "resultados": resultados,
+                            "deshecho": deshecho})
+                raise HTTPException(status_code=400, detail=rechazos[0])
+            reg.evento("api", tipo, None, None, motivo,
+                       {"error": error, "resultados": resultados,
+                        "deshecho": deshecho})
+            raise HTTPException(status_code=500, detail=f"{error}: deshecha")
     r0 = resultados[0] if resultados else {}
-    corrida.registro_api().evento("api", tipo, r0.get("antes"), r0.get("despues"),
-                                  cuerpo.get("motivo", ""), resultados)
+    reg.evento("api", tipo, r0.get("antes"), r0.get("despues"), motivo, resultados)
     p = metricas.prom()
     if p is not None:
         p.orden(tipo)
-    return {"tipo": tipo, "resultados": resultados}
+        if "tablas" in r0:
+            p.tablas(r0["tablas"])
+    return {"tipo": tipo, "id": orden.get("id"), "resultados": resultados}
+
+
+async def _externo(request: Request) -> dict:
+    """``POST /vivo/externo`` ``{"origen", "tramo", "valores": {...}, "motivo"}``:
+    numeros de afuera (entrenador, vigia) para las metricas, el evento y
+    ``/vivo/estado``; no toca los rangos."""
+    cuerpo = await _cuerpo(request)
+    motivo = cuerpo.get("motivo", "")
+    try:
+        origen = cuerpo.get("origen")
+        if not isinstance(origen, str) or not origen or len(origen) > 64:
+            raise ValueError(f"origen {origen!r}: va un nombre (entrenador, vigia...)")
+        (t,) = _tramos({"tramo": cuerpo.get("tramo")})
+        valores = cuerpo.get("valores")
+        if not isinstance(valores, dict):
+            raise ValueError("valores: va un objeto JSON")
+        for k in ("perdida", "pasos", "estado", "vueltas_atras"):
+            if valores.get(k) is not None:
+                _numero(valores[k], k)
+    except ValueError as e:
+        corrida.registro_api().evento(origen if isinstance(origen, str) else "api",
+                                      "externo", None, None, motivo,
+                                      {"rechazo": str(e)})
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    clave = f"{origen}/{opciones.TRAMOS[t]}"
+    antes = EXTERNO.get(clave)
+    EXTERNO[clave] = valores
+    corrida.registro_api().evento(origen, "externo", antes, valores, motivo,
+                                  {"tramo": opciones.TRAMOS[t],
+                                   "evento": cuerpo.get("evento")})
+    p = metricas.prom()
+    if p is not None:
+        p.orden("externo")
+        p.externo(origen, opciones.TRAMOS[t], valores)
+    return {"tipo": "externo", "antes": antes, "despues": valores}
 
 
 def ruta_orden(tipo: str, validar: Callable[[dict], dict]) -> None:
@@ -105,8 +278,12 @@ async def estado(request: Request) -> dict:
     codigo, rama = corrida.codigo()
     p = metricas.prom()
     out = dict(resultados[0]) if resultados else {}
+    if p is not None and "tau_tramo" in out:
+        p.tablas(out)
     out.update({
         "rangos": resultados,
+        "rangos_iguales": _sumas_iguales(resultados) is None,
+        "externo": dict(EXTERNO),
         "carpeta": str(corrida.carpeta(crear=False)),
         "commit": codigo, "rama": rama,
         "metricas": p.foto() if p is not None else {},
@@ -117,6 +294,19 @@ async def estado(request: Request) -> dict:
 @router.post("/captura", dependencies=_ADMIN)
 async def captura(request: Request) -> dict:
     return await mandar(request, "captura", await _cuerpo(request))
+
+
+def _ruta_tablas(tipo: str):
+    async def _ruta(request: Request) -> dict:
+        return await mandar(request, tipo, await _cuerpo(request))
+
+    return _ruta
+
+
+for _tipo in TABLAS:
+    router.add_api_route(f"/{_tipo}", _ruta_tablas(_tipo), methods=["POST"],
+                         dependencies=_ADMIN)
+router.add_api_route("/externo", _externo, methods=["POST"], dependencies=_ADMIN)
 
 
 def registrar(app: FastAPI) -> None:

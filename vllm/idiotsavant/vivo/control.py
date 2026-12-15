@@ -1,37 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Estado del borrador vivo en el worker y lo que A1 controla: tramo, grupo,
-metricas y captura (iniciar, parar, rotar). Las ordenes de A2 (temperatura,
-ranura, alfa) se suman aca.
+"""Estado del borrador vivo en el worker: tramo, grupo, captura (A1) y los
+actuadores (A2): temperatura por tramo y posicion, capa dinamica en ranuras y las
+ordenes que los cambian.
 
 Tensores por pedido (``[max_num_reqs + 1]``, indexados por la ranura del pedido,
-``req_state``; la ultima ranura es de descarte para las filas sin pedido). Viven en
-la placa en los dos rangos, son buffers de direccion fija y se escriben fuera de los
-grafos, entre pasos:
+``req_state``; la ultima ranura es de descarte para las filas sin pedido y va como
+grupo de control). Viven en la placa en los dos rangos, son buffers de direccion fija
+y se escriben fuera de los grafos, entre pasos:
 
 * ``tramo_req`` int32: tramo del pedido (``tramo.py``), actualizado despues de cada
   verificacion con los tokens aceptados.
 * ``grupo_req`` int32: 0 vivo, 1 control (``VLLM_Q4_VIVO_CONTROL`` por ciento, por
-  el hash del id externo). Fijo desde que entra el pedido. **A2 lo lee** para
-  forzar alfa = 0 y tau = 1 en el grupo de control.
+  el hash del id externo). Fijo desde que entra el pedido.
 * ``ranura_req`` int32, ``alfa_req`` float32, ``tau_req`` ``[.., P]`` float32: los
-  llena A2 (en A1 quedan en 0, 0 y 1, y se reponen a eso al entrar cada pedido). La
-  captura ya los lee de aca para ``meta.npy`` (``ranura``, ``alfa``, ``tau``).
+  arma ``armar`` en cada paso, antes del borrador, desde las tablas por fila
+  ``grupo * NT + tramo`` (las del grupo de control, siempre neutras: ranura 0, alfa
+  0, tau 1). La captura los lee de aca despues de la propuesta, asi que ``meta.npy``
+  registra lo que de verdad se aplico en ese paso.
+
+Tablas (``temperatura.py`` y ``adaptador.py``): se cambian solo por ordenes
+(``Worker.vivo_orden``, ``collective_rpc`` a los dos rangos), entre dos pasos, con
+copias en la corriente del paso (quedan detras de lo ya encolado y antes de lo que
+sigue). Cada orden que cambia algo devuelve ``antes``, ``despues`` y la suma de
+verificacion de las tablas de su rango; la API compara las de los dos rangos y, si
+no coinciden, manda ``deshacer`` a los dos.
+
+Las cuentas de ``pasos``/``propuestos``/``aceptados`` NO salen de aca: las hace el
+planificador en el mismo lugar donde cuenta ``vllm:spec_decode_*``
+(``metricas.CuentaPlanificador``). El worker entrega la captura (filas, bytes,
+descartes, cola).
 
 Enganches (todos detras de ``ACTIVO``, una constante leida al importar; apagado no
 se llama nada):
 
-* ``ModelRunner.add_requests`` -> ``agregar`` (tramo inicial, grupo, indice local
-  del pedido, parametros de muestreo).
-* ``ModelRunner.finish_requests`` -> ``quitar`` (propuestas sin verificar: cortadas).
+* ``ModelRunner.add_requests`` -> ``agregar``; ``finish_requests`` -> ``quitar``.
 * ``ModelRunner.sample`` despues de ``compute_logits`` -> ``logits`` (16 mayores,
   solo rango 0 y con captura).
-* ``ModelRunner.sample_tokens`` despues de ``sample`` -> ``verificado`` (metricas,
-  union y actualizacion del tramo) y despues de ``propose`` -> ``propuesto``
-  (copias de la propuesta y, en nivel 2, de la salida del ``fc``).
+* ``ModelRunner.sample_tokens`` despues de ``sample`` -> ``verificado`` (union y
+  tramo); antes de ``propose`` -> ``armar``; despues de ``propose`` -> ``propuesto``.
 * ``ModelRunnerOutput.vivo_stats`` <- ``estadisticas()`` (rango 0).
-* ``Worker.vivo_orden`` -> ``orden`` (``collective_rpc`` desde las rutas).
-* ``DFlash2Speculator`` -> ``preparar_borrador``, ``copiar_estado`` y
-  ``copiar_puntajes`` (buffers de direccion fija escritos dentro del grafo).
+* ``Worker.vivo_orden`` -> ``orden``.
+* ``DFlash2Speculator`` -> ``preparar_borrador``, ``copiar_estado``, ``adaptar`` y
+  ``copiar_puntajes`` (dentro del grafo); ``borrador_muestreo_q4`` lee ``tau_req``.
 """
 
 from __future__ import annotations
@@ -39,12 +49,20 @@ from __future__ import annotations
 import atexit
 import threading
 import time
+from collections import deque
 
 import numpy as np
 import torch
 
-from vllm.idiotsavant.vivo import captura, corrida, opciones, tramo
-from vllm.idiotsavant.vivo.metricas import Acumulador, VivoStats
+from vllm.idiotsavant.vivo import (
+    adaptador,
+    captura,
+    corrida,
+    opciones,
+    temperatura,
+    tramo,
+)
+from vllm.idiotsavant.vivo.metricas import MOTIVOS_DESCARTE, Acumulador, VivoStats
 from vllm.logger import init_logger
 
 log = init_logger(__name__)
@@ -52,12 +70,23 @@ log = init_logger(__name__)
 ACTIVO = opciones.activo()
 
 K = opciones.CANDIDATOS
+NT = len(opciones.TRAMOS)
 # Columnas de ``muestreo_np``.
 MUESTREO = ("temp", "top_k", "top_p", "min_p", "rep", "frec", "pres")
 # Ranuras de cada anillo de copias.
 RANURAS_COPIA = 16
 RANURAS_FC = 4
 FC_FILAS_MAX = 8192
+# Filas unidas que se retienen por pedido hasta saber si el planificador conto su
+# salida (el planificador tira a lo sumo las 2 ultimas: ``_retener``).
+RETENER = 3
+# Ordenes que cambian las tablas (con suma de verificacion y deshacer).
+ORDENES_TABLAS = ("temperatura", "alfa", "ranura", "neutro")
+
+
+class Rechazo(ValueError):
+    """Una orden que no se aplica por el estado (ranura en uso, vacia, ...): el
+    rango no cambia nada y la API contesta 400."""
 
 
 # --- dentro del borrador (DFlash2Speculator) -------------------------------------
@@ -65,7 +94,8 @@ FC_FILAS_MAX = 8192
 
 def preparar_borrador(spec) -> None:
     """Buffers de direccion fija para sacar del grafo el estado final y los
-    puntajes. Los crea ``DFlash2Speculator.__init__`` (antes de grabar grafos)."""
+    puntajes, y las tablas de la capa dinamica. Los crea
+    ``DFlash2Speculator.__init__`` (antes de grabar grafos)."""
     n, p, k = spec.max_num_reqs, spec.num_speculative_steps, spec.selector_top_k
     if not 1 <= p <= opciones.POSICIONES_MAX or k != K:
         raise RuntimeError(
@@ -78,11 +108,26 @@ def preparar_borrador(spec) -> None:
         "unario": torch.zeros(n, p, K, dtype=torch.float16, device=dev),
         "pares": torch.zeros(n, p, K, K, dtype=torch.float16, device=dev),
     }
+    adaptador.preparar(spec)
 
 
 def copiar_estado(spec, h: torch.Tensor, num_reqs: int) -> None:
-    """``h`` ``[num_reqs, P, H]``: el estado final ANTES del adaptador de A2."""
+    """``h`` ``[num_reqs, P, H]``: el estado final ANTES del adaptador."""
     spec._q4_vivo["h5"][:num_reqs].copy_(h)
+
+
+def adaptar(spec, h: torch.Tensor, num_reqs: int) -> torch.Tensor:
+    """La capa dinamica sobre ``h`` ``[num_reqs, P, H]`` (dentro del grafo): el
+    pedido de cada fila sale de ``sample_idx_mapping[fila * P]``."""
+    v = _vivo
+    if v is None:
+        raise RuntimeError("VLLM_Q4_VIVO: el borrador corre antes de que exista el "
+                           "estado del borrador vivo")
+    p = h.shape[1]
+    pedido = spec.sample_idx_mapping[:num_reqs * p].view(num_reqs, p)[:, 0]
+    b = spec._q4_vivo
+    return adaptador.aplicar(h, pedido, v.alfa_req, v.ranura_req, b["A"], b["B"],
+                             v.max_num_reqs)
 
 
 def copiar_puntajes(spec, cand: torch.Tensor, unario: torch.Tensor,
@@ -93,6 +138,35 @@ def copiar_puntajes(spec, cand: torch.Tensor, unario: torch.Tensor,
     b["cand"][:num_reqs].copy_(cand.reshape(num_reqs, p, K))
     b["unario"][:num_reqs].copy_(unario.reshape(num_reqs, p, K))
     b["pares"][:num_reqs].copy_(pares.reshape(num_reqs, p, K, K))
+
+
+def penalizaciones(pen, idx: torch.Tensor, cand: torch.Tensor):
+    """Lo que leen las penalizaciones de ``_walk_q4_kernel`` para cada candidato
+    (``borrador_muestreo_q4.py``, bloque ``PENALTIES``), sacado de la misma memoria
+    despues de la propuesta (nada la cambia entre el recorrido y aca):
+
+    * ``pen_prompt`` ``[n, P, K]`` uint8: el bit ``prompt_bin_mask[pedido, id // 32]
+      >> (id % 32) & 1`` (``in_prompt``);
+    * ``pen_cuenta`` ``[n, P, K]`` int16: ``output_bin_counts[pedido, id]``, ANTES de
+      sumarle los tokens que el recorrido ya propuso en posiciones anteriores del
+      bloque (eso lo rehace el reproductor con ``borr``); tope 32767.
+
+    El kernel solo los usa si el pedido tiene alguna penalizacion (``use_pen``:
+    repeticion != 1, frecuencia o presencia != 0, que van en ``meta``). Sin
+    ``PenaltiesState`` (no deberia pasar en el runner V2): 255 y -1."""
+    n, p, k = cand.shape
+    if pen is None or idx.numel() == 0:
+        return (torch.full((n, p, k), 255, dtype=torch.uint8, device=cand.device),
+                torch.full((n, p, k), -1, dtype=torch.int16, device=cand.device))
+    mask, cuentas = pen.prompt_bin_mask, pen.output_bin_counts
+    # las filas sin pedido (-1) leen la fila 0 (sus filas de la captura no se usan)
+    r = torch.where(idx >= 0, idx, 0).to(torch.int64)[:, None, None]
+    ids = cand.to(torch.int64)
+    palabra = mask[r, ids // 32]
+    bit = torch.bitwise_and(torch.bitwise_right_shift(palabra, (ids % 32)
+                                                      .to(palabra.dtype)), 1)
+    return (bit.to(torch.uint8),
+            cuentas[r, ids].clamp(max=32767).to(torch.int16))
 
 
 # --- estado del worker -------------------------------------------------------------
@@ -119,6 +193,13 @@ def posiciones(speculator=None, vllm_config=None) -> int:
     return int(p)
 
 
+def _tau_instalada() -> bool:
+    """El recorrido del borrador con tau (``borrador_muestreo_q4``, ``TAU``)."""
+    from vllm.idiotsavant import borrador_muestreo_q4
+
+    return borrador_muestreo_q4.tau_installed()
+
+
 class Vivo:
     def __init__(self, max_num_reqs: int, device: torch.device, rango: int,
                  speculator=None, vllm_config=None) -> None:
@@ -135,9 +216,17 @@ class Vivo:
         self.tramo_req = torch.full((n,), opciones.RESPUESTA, dtype=torch.int32,
                                     device=device)
         self.grupo_req = torch.zeros(n, dtype=torch.int32, device=device)
+        # la ranura de descarte (filas de relleno) va como control: neutra
+        self.grupo_req[max_num_reqs] = opciones.CONTROL
         self.ranura_req = torch.zeros(n, dtype=torch.int32, device=device)
         self.alfa_req = torch.zeros(n, dtype=torch.float32, device=device)
         self.tau_req = torch.ones(n, P, dtype=torch.float32, device=device)
+        self._fila = torch.zeros(n, dtype=torch.int32, device=device)
+        # actuadores (A2)
+        self.temp = temperatura.Temperatura(P, device)
+        tablas = getattr(speculator, "_q4_vivo", None) or {}
+        self.adap = adaptador.Adaptador(device, tablas.get("A"), tablas.get("B"))
+        self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
         self.pedido_np = np.full(n, -1, np.int32)
         self.muestreo_np = np.zeros((n, len(MUESTREO)), np.float32)
@@ -146,28 +235,40 @@ class Vivo:
         self.acum = Acumulador()
         self.copias = captura.Copias(en_placa=device.type == "cuda")
         self.escritor: captura.Escritor | None = None
+        # escritores parados que todavia pueden tener filas en la cola: se cosechan
+        # sus cuentas hasta que terminan
+        self._viejos: list[captura.Escritor] = []
         self.union = captura.Union(self._descartar)
         self.capturas: list[dict] = []
         self._top: tuple[torch.Tensor, torch.Tensor] | None = None
         self._verif_paso: dict[int, dict] = {}
-        self._descartes_sin_escritor: dict[str, int] = {}
-        # Cuentas por pedido que esperan saber si el planificador las uso: con la
-        # planificacion asincrona, el paso que ya estaba en vuelo cuando el pedido
-        # termino se verifica aca pero el planificador lo descarta (no entra en
-        # vllm:spec_decode_*). Ese paso es el ultimo del pedido antes de que llegue
-        # en ``finished_req_ids``: se cuenta recien con el siguiente del mismo pedido
-        # y se tira si el pedido termina antes.
-        self._pendiente: dict[str, tuple[int, tuple]] = {}
-        self._fin: dict[str, int] = {}
+        self._vivos = None
         sched = getattr(vllm_config, "scheduler_config", None)
         self.asincrono = bool(getattr(sched, "async_scheduling", False))
-        self.tirados = 0
-        self.sin_muestra = 0
-        # Cierre de la captura (desde el arranque): propuestas copiadas, perdidas
-        # antes de la union (anillo, pedido ya terminado) y verificaciones sin su
-        # propuesta guardada (la primera despues de iniciar).
-        self.cierre = {"lanzadas": 0, "anillo": 0, "cortado_antes": 0,
-                       "verif_sin_propuesta": 0}
+        # Cierre de la captura (desde el arranque, en filas = propuestas de un
+        # pedido): lanzadas = filas + descartes por motivo + esperando + en_cola +
+        # en_vuelo (``_cierre``).
+        self.lanzadas = 0
+        self.filas_total = 0
+        self.bytes_total = 0
+        self.descartes_total = {m: 0 for m in MOTIVOS_DESCARTE}
+        # lo que se pierde y no son filas (no entra en captura_descartes)
+        self.fuera_de_filas = {"anillo_verif": 0, "fc_anillo": 0,
+                               "fc_sin_verificacion": 0, "verif_sin_propuesta": 0}
+        self.cortado_antes = 0
+        # Filas retenidas (ver ``_retener``): por pedido, las ultimas RETENER filas
+        # unidas, con el numero de su salida verificada (``_k``), hasta saber si el
+        # planificador conto esa salida.
+        self._k: dict[str, int] = {}
+        self._retenidas: dict[str, deque] = {}
+        self._desalineados: set[str] = set()
+        self._terminados: dict[str, int] = {}
+        self._por_cerrar: deque = deque()
+        self._verif_lanzadas = 0
+        self._verif_cosechadas = 0
+        # verificaciones que el worker vio y el planificador tiro (pedido ya
+        # terminado cuando llego su salida)
+        self.tiradas = 0
         # La cosecha corre en el hilo del paso y en el de la salida
         # (``AsyncOutput.get_output``): las dos bajo este candado.
         self._candado = threading.RLock()
@@ -193,11 +294,9 @@ class Vivo:
 
     # --- descartes y ficha --------------------------------------------------------
     def _descartar(self, motivo: str, n: int) -> None:
-        if self.escritor is not None:
-            self.escritor.descartar(motivo, n)
-        else:
-            d = self._descartes_sin_escritor
-            d[motivo] = d.get(motivo, 0) + n
+        """Filas de la captura perdidas (``captura_descartes{motivo}``)."""
+        self.descartes_total[motivo] = self.descartes_total.get(motivo, 0) + n
+        self.acum.captura(descartes={motivo: n})
 
     def oculto(self) -> int:
         return int(self.spec.hidden_size) if self.spec is not None else 0
@@ -245,43 +344,75 @@ class Vivo:
                 sp.temperature, sp.top_k, sp.top_p, sp.min_p,
                 sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty)
 
-    def quitar(self, req_id: str) -> None:
+    def quitar(self, req_id: str, contados: int | None = None) -> None:
+        """El pedido termino (``contados``: salidas con borradores verificados que
+        le conto el planificador) o se desalojo (``contados`` None: sigue despues y
+        el planificador cuenta tambien la salida que estaba en vuelo)."""
         if not self.principal:
             return
         with self._candado:
+            # Las verificaciones ya lanzadas de este pedido (la del paso en vuelo
+            # incluida) pueden no estar cosechadas: el cierre espera a que lo esten
+            # (las copias se cosechan en el orden en que se lanzaron), sin
+            # sincronizar la placa. El corte de la union tambien espera: la
+            # verificacion en vuelo se une con su propuesta y sale como ``tirado``.
+            self._por_cerrar.append((self._verif_lanzadas, req_id, contados))
+            self._cerrar_listos()
+
+    def _cerrar_listos(self) -> None:
+        while self._por_cerrar and self._por_cerrar[0][0] <= self._verif_cosechadas:
+            _, req_id, contados = self._por_cerrar.popleft()
             self.union.cortar(req_id)
-            # este aviso llega al empezar el paso self.paso + 1: el paso self.paso
-            # del pedido (si lo hubo) estaba en vuelo y el planificador lo tiro
-            p = self._pendiente.pop(req_id, None)
-            if p is None:
-                self._fin[req_id] = self.paso
+            if contados is not None:
+                self._cerrar(req_id, contados)
+
+    def _cerrar(self, req_id: str, contados: int) -> None:
+        visto = self._k.pop(req_id, 0)
+        self.tiradas += max(0, visto - contados)
+        desalineado = req_id in self._desalineados
+        self._desalineados.discard(req_id)
+        salen = []
+        for k, fila in self._retenidas.pop(req_id, ()):
+            if desalineado:
+                self._descartar("anillo", 1)
+            elif k <= contados:
+                salen.append(fila)
             else:
-                self._resolver(req_id, p, self.paso)
-            if len(self._fin) > 4 * self.max_num_reqs + 64:
-                for k in list(self._fin)[:len(self._fin) // 2]:
-                    del self._fin[k]
+                self._descartar("tirado", 1)
+        self._escribir(salen)
+        self._terminados[req_id] = contados
+        if len(self._terminados) > 4 * self.max_num_reqs + 64:
+            for r in list(self._terminados)[:len(self._terminados) // 2]:
+                del self._terminados[r]
 
-    def _resolver(self, req_id: str, p: tuple[int, tuple], ultimo: int) -> None:
-        """La cuenta ``p`` (paso, valores) de un pedido que termino cuando el ultimo
-        paso ejecutado era ``ultimo``."""
-        paso, valores = p
-        if self.asincrono and paso >= ultimo:
-            self.tirados += 1
-            return
-        self.acum.paso(*valores)
+    def _retener(self, req_id: str, k: int, fila: dict, salen: list) -> None:
+        """Una fila unida (la ``k``-esima salida verificada del pedido) queda
+        retenida: el planificador tira la salida de los pasos que estaban en vuelo
+        cuando el pedido termino (hasta dos con la planificacion asincrona: un
+        aborto se procesa justo antes de ``update_from_output``), y eso se sabe
+        recien con el aviso de fin (``quitar``). Con mas de ``RETENER`` retenidas,
+        la mas vieja ya no puede ser de esas: sale al escritor."""
+        q = self._retenidas.setdefault(req_id, deque())
+        q.append((k, fila))
+        while len(q) > RETENER:
+            salen.append(q.popleft()[1])
 
-    def _contar(self, req_id: str, paso: int, valores: tuple) -> None:
-        if not self.asincrono:
-            self.acum.paso(*valores)
+    def _escribir(self, filas: list) -> None:
+        if not filas:
             return
-        fin = self._fin.get(req_id)
-        if fin is not None:
-            self._resolver(req_id, (paso, valores), fin)
-            return
-        previo = self._pendiente.get(req_id)
-        if previo is not None:
-            self.acum.paso(*previo[1])
-        self._pendiente[req_id] = (paso, valores)
+        if self.escritor is not None:
+            self.escritor.poner(captura.juntar(filas), len(filas))
+        else:  # no pasa (sin escritor no hay filas); si pasa, se cuenta
+            self._descartar("error", len(filas))
+
+    def armar(self) -> None:
+        """Antes del borrador (fuera del grafo, sin sincronizar): la fila de tabla
+        de cada pedido (``grupo * NT + tramo``) a ``tau_req``, ``alfa_req`` y
+        ``ranura_req``. Cuatro operaciones de la placa sobre ``[max_num_reqs + 1]``."""
+        torch.add(self.tramo_req, self.grupo_req, alpha=NT, out=self._fila)
+        torch.index_select(self.temp.tabla, 0, self._fila, out=self.tau_req)
+        torch.index_select(self.adap.alfa_tg, 0, self._fila, out=self.alfa_req)
+        torch.index_select(self.adap.ranura_tg, 0, self._fila, out=self.ranura_req)
 
     def logits(self, logits: torch.Tensor) -> None:
         if self.principal and self.nivel:
@@ -299,6 +430,8 @@ class Vivo:
         smp = sampled[:n, :cols]
         ns = num_sampled[:n]
         if self.principal:
+            # siempre (tambien sin captura): cuenta las salidas verificadas de cada
+            # pedido, para saber al terminar cuales tiro el planificador
             seguro = torch.where(idx >= 0, idx, self.max_num_reqs).to(torch.int64)
             fuentes = {"tramo": self.tramo_req[seguro], "ns": ns.to(torch.int32),
                        "smp": smp.to(torch.int32)}
@@ -318,13 +451,21 @@ class Vivo:
                 "paso": self.paso,
             }
             with self._candado:
-                if not self.copias.lanzar("verif", fuentes, info):
-                    self._descartar("anillo", 1)
+                if self.copias.lanzar("verif", fuentes, info):
+                    self._verif_lanzadas += 1
+                else:
+                    # sin esta verificacion la cuenta por pedido queda corrida: sus
+                    # filas retenidas se descartan al terminar (motivo anillo)
+                    self.fuera_de_filas["anillo_verif"] += 1
+                    self._desalineados.update(
+                        r for r, d in zip(info["req_ids"], info["draft"]) if d > 0)
         tramo.actualizar(self.tramo_req, idx, smp, ns)
         if self.principal:
             self.cosechar(vivos)
 
-    def propuesto(self, input_batch, vivos) -> None:
+    def propuesto(self, input_batch, vivos, pen=None) -> None:
+        """``pen``: ``PenaltiesState`` del muestreador (``prompt_bin_mask`` y
+        ``output_bin_counts``), o None."""
         n = input_batch.num_reqs
         if not (self.principal and self.nivel) or n == 0 or self.spec is None:
             return
@@ -332,7 +473,9 @@ class Vivo:
         b = spec._q4_vivo
         idx = input_batch.idx_mapping[:n]
         seguro = torch.where(idx >= 0, idx, self.max_num_reqs).to(torch.int64)
+        pen_prompt, pen_cuenta = penalizaciones(pen, idx, b["cand"][:n])
         fuentes = {
+            "pen_prompt": pen_prompt, "pen_cuenta": pen_cuenta,
             "h5": b["h5"][:n].view(torch.int16), "cand": b["cand"][:n],
             "unario": b["unario"][:n], "pares": b["pares"][:n],
             "punt": spec._selector_scores[:n],
@@ -344,9 +487,8 @@ class Vivo:
                 "idx": np.asarray(input_batch.idx_mapping_np[:n]).copy(),
                 "paso": self.paso, "t_ns": time.time_ns()}
         with self._candado:
-            self.cierre["lanzadas"] += n
+            self.lanzadas += n
             if not self.copias.lanzar("prop", fuentes, info):
-                self.cierre["anillo"] += n
                 self._descartar("anillo", n)
         if self.nivel >= 2:
             m = input_batch.num_tokens
@@ -358,7 +500,7 @@ class Vivo:
                                           {"paso": self.paso,
                                            "req_ids": info["req_ids"],
                                            "idx": info["idx"]}):
-                    self._descartar("anillo", 1)
+                    self.fuera_de_filas["fc_anillo"] += 1
         self.cosechar(vivos)
 
     # --- cosecha ---------------------------------------------------------------------
@@ -379,52 +521,63 @@ class Vivo:
             self._cosechar_fc(a, info)
 
     def _cosechar_verif(self, a: dict, info: dict) -> None:
-        filas = []
+        salen: list = []
         draft, cu = info["draft"], info["cu"]
         for i, rid in enumerate(info["req_ids"]):
             n_prop = int(draft[i])
             ns = int(a["ns"][i])
-            g = int(self.grupo_np[info["idx"][i]])
             if ns == 0:
-                # Sin tokens muestreados (pedido descartado en este paso): el
-                # planificador no cuenta esos borradores (``update_from_output``
-                # pide ``generated_token_ids``) y tampoco es una verificacion.
-                self.sin_muestra += int(n_prop > 0)
+                # Sin tokens muestreados (pedido descartado en este paso): no es
+                # una verificacion (el planificador tampoco la cuenta).
                 n_prop = 0
-            n_acept = max(0, min(ns - 1, n_prop)) if n_prop > 0 else 0
-            self._contar(rid, info["paso"],
-                         (int(a["tramo"][i]), g, n_prop, n_acept, ns))
-            if self.nivel and n_prop > 0:
-                prop = self.union.verificar(rid)
-                if prop is None:
-                    self.cierre["verif_sin_propuesta"] += 1
-                    continue
-                if "obj_ids" in a:
-                    oi = a["obj_ids"][cu[i]:cu[i + 1]]
-                    ol = a["obj_logits"][cu[i]:cu[i + 1]]
-                else:
-                    oi = np.full((0, K), -1, np.int32)
-                    ol = np.full((0, K), -np.inf, np.float32)
-                filas.append(captura.unir(prop, n_prop, ns, a["smp"][i], oi, ol))
+            if n_prop <= 0:
+                continue
+            # la k-esima salida verificada del pedido (la misma condicion con la que
+            # cuenta el planificador: borradores programados y tokens muestreados)
+            if rid in self._terminados:
+                # llego despues del aviso de fin: el planificador la tiro (su
+                # propuesta ya se corto en la union, no hay fila)
+                self.tiradas += 1
+                continue
+            k = self._k.get(rid, 0) + 1
+            self._k[rid] = k
+            if not self.nivel:
+                continue
+            prop = self.union.verificar(rid)
+            if prop is None:
+                self.fuera_de_filas["verif_sin_propuesta"] += 1
+                continue
+            if "obj_ids" in a:
+                oi = a["obj_ids"][cu[i]:cu[i + 1]]
+                ol = a["obj_logits"][cu[i]:cu[i + 1]]
+            else:
+                oi = np.full((0, K), -1, np.int32)
+                ol = np.full((0, K), -np.inf, np.float32)
+            self._retener(rid, k, captura.unir(prop, n_prop, ns, a["smp"][i], oi, ol),
+                          salen)
         if self.nivel >= 2:
             self._verif_paso[info["paso"]] = {
                 "draft": draft, "ns": a["ns"].copy(), "qsl": info["qsl"],
                 "computados": info["computados"], "req_ids": info["req_ids"]}
             for p in [p for p in self._verif_paso if p < info["paso"] - 8]:
                 del self._verif_paso[p]
-        if filas and self.escritor is not None:
-            self.escritor.poner(captura.juntar(filas), len(filas))
+        self._escribir(salen)
+        self._verif_cosechadas += 1
+        self._cerrar_listos()
 
     def _cosechar_prop(self, a: dict, info: dict) -> None:
         vivos = self._vivos
         for i, rid in enumerate(info["req_ids"]):
-            if vivos is not None and rid not in vivos:
-                self.cierre["cortado_antes"] += 1
+            if not self.nivel or (vivos is not None and rid not in vivos):
+                # el pedido ya termino (o la captura se paro) antes de cosechar
+                self.cortado_antes += 1
                 self._descartar("cortado", 1)
                 continue
             r = int(info["idx"][i])
             m = self.muestreo_np[r]
             fila = {
+                "pen_prompt": a["pen_prompt"][i].copy(),
+                "pen_cuenta": a["pen_cuenta"][i].copy(),
                 "h5": a["h5"][i].copy(), "cand": a["cand"][i].copy(),
                 "unario": a["unario"][i].copy(), "pares": a["pares"][i].copy(),
                 "punt": a["punt"][i].copy(), "borr": a["borr"][i].copy(),
@@ -439,7 +592,7 @@ class Vivo:
     def _cosechar_fc(self, a: dict, info: dict) -> None:
         v = self._verif_paso.pop(info["paso"], None)
         if v is None or self.escritor is None:
-            self._descartar("sin_verificacion", 1)
+            self.fuera_de_filas["fc_sin_verificacion"] += 1
             return
         filas, idx_ = [], []
         for i, rid in enumerate(v["req_ids"]):
@@ -457,30 +610,35 @@ class Vivo:
             self.escritor.poner({"fc": np.concatenate(filas),
                                  "fc_idx": np.concatenate(idx_)}, 0)
 
+    def _tomar_escritores(self) -> int:
+        """Suma lo que escribieron o descartaron el escritor y los parados (a las
+        metricas y a los totales); devuelve las filas en sus colas."""
+        en_cola = 0
+        quedan = []
+        for e in ([self.escritor] if self.escritor is not None else []) + self._viejos:
+            f, b, d, c = e.tomar_todo()
+            self.filas_total += f
+            self.bytes_total += b
+            for m, x in d.items():
+                self.descartes_total[m] = self.descartes_total.get(m, 0) + x
+            self.acum.captura(f, b, d)
+            en_cola += c
+            if e is not self.escritor and (e.vivo() or c):
+                quedan.append(e)
+        self._viejos = quedan
+        return en_cola
+
     # --- metricas ----------------------------------------------------------------
     def estadisticas(self) -> VivoStats | None:
         """Lo llama ``AsyncOutput.get_output`` (hilo de la salida) cuando las copias
-        del paso ya terminaron: cosecha la verificacion de ese mismo paso, asi el
-        ultimo paso antes de quedar ocioso tambien llega a /metrics."""
+        del paso ya terminaron: cosecha y entrega las cuentas de la captura."""
         if not self.principal:
             return None
         with self._candado:
             self.cosechar()
-            return self._estadisticas()
+            return self.acum.tomar(self._tomar_escritores(), self.nivel)
 
-    def _estadisticas(self) -> VivoStats | None:
-        if self.escritor is not None:
-            f, b, d = self.escritor.tomar_cuentas()
-            self.acum.captura(f, b, d)
-            cola = self.escritor.en_cola()
-        else:
-            cola = 0
-        if self._descartes_sin_escritor:
-            self.acum.captura(descartes=self._descartes_sin_escritor)
-            self._descartes_sin_escritor = {}
-        return self.acum.tomar(cola, self.nivel)
-
-    # --- ordenes ------------------------------------------------------------------
+    # --- captura -------------------------------------------------------------------
     def captura(self, accion: str, nivel: int | None = None) -> dict:
         with self._candado:
             return self._captura(accion, nivel)
@@ -506,6 +664,8 @@ class Vivo:
                 "punt": ((mr, P, K), torch.float32), "borr": ((mr, P), torch.int32),
                 "tramo": ((mr,), torch.int32), "ranura": ((mr,), torch.int32),
                 "alfa": ((mr,), torch.float32), "tau": ((mr, P), torch.float32),
+                "pen_prompt": ((mr, P, K), torch.uint8),
+                "pen_cuenta": ((mr, P, K), torch.int16),
             }, RANURAS_COPIA)
             if nivel >= 2:
                 filas = min(int(self.spec.max_num_tokens), FC_FILAS_MAX)
@@ -522,8 +682,16 @@ class Vivo:
         elif accion == "parar":
             self.nivel = 0
             self.union.vaciar()
+            # las retenidas no se pueden confirmar sin el aviso de fin: se cuentan
+            # como cortadas (las cuentas por pedido siguen)
+            n = sum(len(q) for q in self._retenidas.values())
+            self._retenidas.clear()
+            if n:
+                self._descartar("cortado", n)
             if self.escritor is not None:
                 self.escritor.parar(esperar=0.0)
+                # sus ultimas filas se cuentan cuando las escribe
+                self._viejos.append(self.escritor)
                 self.escritor = None
             if self.capturas and self.capturas[-1]["fin"] is None:
                 self.capturas[-1]["fin"] = time.time()
@@ -536,42 +704,237 @@ class Vivo:
         return {"rango": self.rango, "antes": antes, "despues": {"nivel": self.nivel}}
 
     def _cierre(self) -> dict:
-        """Las cuentas de la captura desde el arranque y si cierran:
-        ``lanzadas = anillo + cortado_antes + recibidas`` (propuestas copiadas: se
-        pierden antes de la union o llegan a ella) y ``recibidas = unidas +
-        sin_verificacion + cortado + vencido + esperando`` (la union). Las unidas son
-        filas que van al escritor (que suma sus descartes cola/disco/error). Con
-        copias todavia en vuelo no cierra: leerlo con la captura parada."""
+        """Cuentas de la captura desde el arranque, en filas (una propuesta de un
+        pedido): ``lanzadas = filas + sum(descartes) + esperando + retenidas +
+        en_cola + en_vuelo`` (copiadas = escritas + perdidas por motivo + esperando
+        su verificacion + unidas esperando el aviso de fin + en la cola del
+        escritor + copias sin cosechar). Los
+        descartes son los de ``vllm:q4_vivo_captura_descartes{motivo}``; lo que se
+        pierde sin ser una fila va aparte en ``fuera_de_filas``."""
         with self._candado:
             self.cosechar()
-            c = {**self.cierre, **self.union.cuentas, "esperando": len(self.union)}
-        c["cierra"] = (
-            c["lanzadas"] == c["anillo"] + c["cortado_antes"] + c["recibidas"]
-            and c["recibidas"] == c["unidas"] + c["sin_verificacion"] + c["cortado"]
-            + c["vencido"] + c["esperando"])
+            en_cola = self._tomar_escritores()
+            c = {"lanzadas": self.lanzadas, "filas": self.filas_total,
+                 "descartes": dict(self.descartes_total),
+                 "esperando": len(self.union),
+                 "retenidas": sum(len(q) for q in self._retenidas.values()),
+                 "en_cola": en_cola,
+                 "en_vuelo": self.copias.pendientes("prop"),
+                 "cortado_antes_de_la_union": self.cortado_antes,
+                 "union": dict(self.union.cuentas),
+                 "fuera_de_filas": dict(self.fuera_de_filas)}
+        c["cierra"] = c["lanzadas"] == (c["filas"] + sum(c["descartes"].values())
+                                        + c["esperando"] + c["retenidas"]
+                                        + c["en_cola"] + c["en_vuelo"])
         return c
 
+    # --- actuadores (A2) -------------------------------------------------------------
+    def _foto_tablas(self) -> dict:
+        return {"posiciones": self.P, "tau_tramo": self.temp.foto(),
+                **self.adap.foto()}
+
+    def suma(self) -> dict:
+        """Suma de verificacion de las tablas de este rango (sincroniza)."""
+        ab = self.adap.ranuras()
+        cero = (ab is None
+                or not (ab[0][0].any().item() or ab[1][0].any().item()))
+        return {
+            "tablas": adaptador.suma(self.temp.tabla, self.adap.alfa_tg,
+                                     self.adap.ranura_tg),
+            "ranuras": [self.adap.suma_ranura(s) for s in range(opciones.RANURAS)],
+            "espejo": self.temp.espejo_ok() and self.adap.espejo_ok(),
+            "ranura0_cero": cero,
+        }
+
+    def _subir(self) -> None:
+        self.temp.subir()
+        self.adap.subir()
+
+    @staticmethod
+    def _tramos(o: dict) -> list[int]:
+        ts = o.get("tramos")
+        if (not isinstance(ts, list) or not ts
+                or any(isinstance(t, bool) or not isinstance(t, int)
+                       or not 0 <= t < NT for t in ts)):
+            raise Rechazo(f"tramos {ts!r}: lista de 0 a {NT - 1}")
+        return ts
+
+    def _preparar(self, o: dict):
+        """Valida contra el estado y devuelve (cambio, antes, despues) sin tocar
+        nada; ``Rechazo`` si no se puede."""
+        tipo = o.get("tipo")
+        tau, alfa, ranura = self.temp.tau, self.adap.alfa, self.adap.ranura
+        if tipo == "temperatura":
+            if not _tau_instalada():
+                raise Rechazo("temperatura: el recorrido del borrador con tau no esta "
+                              "instalado (Qwen4 con DFlash2 y VLLM_Q4_VIVO=1)")
+            ts = self._tramos(o)
+            try:
+                v = temperatura.validar(o.get("valores"), self.P)
+            except ValueError as e:
+                raise Rechazo(str(e)) from None
+            nuevo, recortados = temperatura.recortar(v)
+            antes = {"tau": {opciones.TRAMOS[t]: tau[t].tolist() for t in ts}}
+            despues = {"tau": {opciones.TRAMOS[t]: nuevo.tolist() for t in ts},
+                       "recortados": recortados}
+
+            def cambio() -> None:
+                for t in ts:
+                    tau[t] = nuevo
+
+            return cambio, antes, despues
+        if tipo == "alfa":
+            ts = self._tramos(o)
+            a = o.get("alfa")
+            if isinstance(a, bool) or not isinstance(a, (int, float)) or not (
+                    0.0 <= float(a) <= 1.0):
+                raise Rechazo(f"alfa {a!r}: va de 0 a 1")
+            a = float(np.float32(a))
+            s = o.get("ranura")
+            if s is None:
+                ss = {t: int(ranura[t]) for t in ts}
+            elif isinstance(s, bool) or not isinstance(s, int) or not (
+                    0 <= s < opciones.RANURAS):
+                raise Rechazo(f"ranura {s!r}: va de 0 a {opciones.RANURAS - 1}")
+            else:
+                ss = {t: s for t in ts}
+            if a > 0:
+                if self.adap.ranuras() is None:
+                    raise Rechazo("alfa: sin borrador DFlash2 no hay ranuras")
+                for t, s_ in ss.items():
+                    if s_ == 0 or self.adap.version[s_] <= 0:
+                        raise Rechazo(
+                            f"alfa {a} en {opciones.TRAMOS[t]} con la ranura {s_}: "
+                            "esta vacia (la 0 es el ancla; cargar antes con "
+                            "/vivo/ranura)")
+            antes = {"alfa": {opciones.TRAMOS[t]: float(alfa[t]) for t in ts},
+                     "ranura": {opciones.TRAMOS[t]: int(ranura[t]) for t in ts}}
+            despues = {"alfa": {opciones.TRAMOS[t]: a for t in ts},
+                       "ranura": {opciones.TRAMOS[t]: ss[t] for t in ts}}
+
+            def cambio() -> None:
+                for t in ts:
+                    alfa[t] = a
+                    ranura[t] = ss[t]
+
+            return cambio, antes, despues
+        if tipo == "neutro":
+            antes = {"tau_tramo": self.temp.foto(),
+                     "alfa_tramo": [float(x) for x in alfa]}
+            despues = {"tau_tramo": [[1.0] * self.P for _ in range(NT)],
+                       "alfa_tramo": [0.0] * NT}
+
+            def cambio() -> None:
+                tau[:] = 1.0
+                alfa[:] = 0.0
+
+            return cambio, antes, despues
+        if tipo == "ranura":
+            if self.adap.ranuras() is None:
+                raise Rechazo("ranura: sin borrador DFlash2 no hay ranuras")
+            s = o.get("ranura")
+            if isinstance(s, bool) or not isinstance(s, int) or not (
+                    1 <= s < opciones.RANURAS):
+                raise Rechazo(f"ranura {s!r}: va de 1 a {opciones.RANURAS - 1}")
+            version = o.get("version")
+            if isinstance(version, bool) or not isinstance(version, int) or (
+                    version < 1):
+                raise Rechazo(f"version {version!r}: va un entero >= 1")
+            uso = self.adap.en_uso(s)
+            if uso:
+                raise Rechazo(
+                    f"ranura {s}: la usa {', '.join(opciones.TRAMOS[t] for t in uso)}"
+                    " con alfa > 0; cargar en una libre y cambiar con /vivo/alfa")
+            try:
+                capa = adaptador.leer_capa(o.get("archivo"), opciones.tope_norma(),
+                                           self.oculto())
+            except ValueError as e:
+                raise Rechazo(str(e)) from None
+            if o.get("sha256") is not None and capa["sha256"] != o["sha256"]:
+                raise Rechazo(f"ranura {s}: el archivo cambio entre la API y el "
+                              "worker (sha256 distinto)")
+            ad = self.adap
+
+            def foto_ranura() -> dict:
+                return {"ranura": s, "version": ad.version[s],
+                        "archivo": ad.archivo[s], "sha256": ad.sha256[s],
+                        "norma": ad.norma[s], "rango": ad.rango[s]}
+
+            antes = foto_ranura()
+            despues = {"ranura": s, "version": version, "archivo": o["archivo"],
+                       "sha256": capa["sha256"], "norma": capa["norma"],
+                       "rango": capa["rango"]}
+
+            def cambio() -> None:
+                ad.cargar(s, capa["A"], capa["B"])
+                ad.version[s] = version
+                ad.archivo[s] = o["archivo"]
+                ad.sha256[s] = capa["sha256"]
+                ad.norma[s] = capa["norma"]
+                ad.rango[s] = capa["rango"]
+
+            return cambio, antes, despues
+        raise Rechazo(f"orden {tipo!r}: van {', '.join(ORDENES_TABLAS)}")
+
+    def aplicar(self, o: dict) -> dict:
+        """Una orden de ``ORDENES_TABLAS``: valida, guarda para deshacer, cambia el
+        host, sube a la placa y devuelve la suma de verificacion."""
+        try:
+            cambio, antes, despues = self._preparar(o)
+        except Rechazo as e:
+            return {"rango": self.rango, "rechazo": str(e)}
+        ad = self.adap
+        guardado = {"id": o.get("id"), "tau": self.temp.tau.copy(),
+                    "alfa": ad.alfa.copy(), "ranura": ad.ranura.copy(),
+                    "meta": (list(ad.version), list(ad.archivo), list(ad.sha256),
+                             list(ad.norma), list(ad.rango)),
+                    "AB": None}
+        if o.get("tipo") == "ranura":
+            s = o["ranura"]
+            guardado["AB"] = (s, ad.A[s].cpu().clone(), ad.B[s].cpu().clone())
+        self._deshacer = guardado
+        cambio()
+        self._subir()
+        return {"rango": self.rango, "antes": antes, "despues": despues,
+                "suma": self.suma(), "tablas": self._foto_tablas()}
+
+    def deshacer(self, ident) -> dict:
+        """Vuelve al estado de antes de la orden ``ident`` (si fue la ultima que se
+        aplico en este rango)."""
+        g = self._deshacer
+        if g is None or g["id"] != ident:
+            return {"rango": self.rango, "deshecho": False, "suma": self.suma()}
+        ad = self.adap
+        self.temp.tau[:] = g["tau"]
+        ad.alfa[:] = g["alfa"]
+        ad.ranura[:] = g["ranura"]
+        (ad.version, ad.archivo, ad.sha256, ad.norma, ad.rango) = (
+            list(x) for x in g["meta"])
+        if g["AB"] is not None:
+            s, A, B = g["AB"]
+            ad.A[s].copy_(A)
+            ad.B[s].copy_(B)
+        self._subir()
+        self._deshacer = None
+        return {"rango": self.rango, "deshecho": True, "suma": self.suma(),
+                "tablas": self._foto_tablas()}
+
     def estado(self) -> dict:
-        nt = len(opciones.TRAMOS)
         return {
             "rango": self.rango,
             "tramos": list(opciones.TRAMOS),
             "grupos": list(opciones.GRUPOS),
             "control_por_ciento": self.por_ciento,
-            # A1: sin adaptador ni temperatura (A2 los llena)
-            "posiciones": self.P,
-            "tau_tramo": [[1.0] * self.P for _ in range(nt)],
-            "alfa_tramo": [0.0] * nt,
-            "ranura_tramo": [0] * nt,
-            "version_ranura": [0] * opciones.RANURAS,
+            **self._foto_tablas(),
+            "suma": self.suma(),
+            "tau_instalada": _tau_instalada() if self.spec is not None else False,
+            "tope_norma": opciones.tope_norma(),
             "pasos": self.paso,
             "planificacion": "asincrona" if self.asincrono else "sincrona",
-            # pasos ya en vuelo al terminar el pedido: el planificador los tira y
-            # aca tampoco se cuentan
-            "pasos_tirados": self.tirados,
-            # verificaciones sin tokens muestreados: el planificador no las cuenta
-            "pasos_sin_muestra": self.sin_muestra,
-            "cierre": self._cierre(),
+            # salidas verificadas que el worker vio y el planificador tiro (pedido
+            # ya terminado): no estan en las metricas ni en la captura
+            "salidas_tiradas": self.tiradas,
+            "cierre": self._cierre() if self.principal else None,
             "captura": {
                 "nivel": self.nivel,
                 "escritor": self.escritor is not None,
@@ -621,10 +984,16 @@ def agregar(runner, req_index: int, new_req_data) -> None:
                        new_req_data.sampling_params)
 
 
-def quitar(runner, req_ids) -> None:
+def quitar(runner, scheduler_output) -> None:
+    """``finish_requests``: los terminados (con las salidas que les conto el
+    planificador, ``SchedulerOutput.vivo_contados``) y los desalojados."""
     v = de(runner)
-    for r in req_ids:
-        v.quitar(r)
+    terminados = scheduler_output.finished_req_ids
+    contados = scheduler_output.vivo_contados or {}
+    for r in sorted(terminados):
+        v.quitar(r, contados.get(r, 0))
+    for r in sorted((scheduler_output.preempted_req_ids or set()) - terminados):
+        v.quitar(r, None)
 
 
 def logits(runner, logits_: torch.Tensor) -> None:
@@ -637,8 +1006,13 @@ def verificado(runner, input_batch, sampler_output) -> None:
                           runner.req_states.req_id_to_index)
 
 
+def armar(runner) -> None:
+    de(runner).armar()
+
+
 def propuesto(runner, input_batch) -> None:
-    de(runner).propuesto(input_batch, runner.req_states.req_id_to_index)
+    pen = getattr(getattr(runner, "sampler", None), "penalties_state", None)
+    de(runner).propuesto(input_batch, runner.req_states.req_id_to_index, pen)
 
 
 def estadisticas(runner) -> VivoStats | None:
@@ -660,7 +1034,8 @@ def al_salir(runner):
 
 
 def orden(worker, orden_: dict) -> dict:
-    """``Worker.vivo_orden``: las ordenes de A1 (``estado`` y ``captura``)."""
+    """``Worker.vivo_orden``: ``estado``, ``captura``, las de ``ORDENES_TABLAS`` y
+    ``deshacer``."""
     runner = getattr(worker, "model_runner", worker)
     v = de(runner)
     tipo = orden_.get("tipo")
@@ -668,4 +1043,9 @@ def orden(worker, orden_: dict) -> dict:
         return v.estado()
     if tipo == "captura":
         return v.captura(orden_.get("accion", ""), orden_.get("nivel"))
-    raise ValueError(f"orden {tipo!r}: en A1 van estado y captura")
+    if tipo in ORDENES_TABLAS:
+        return v.aplicar(orden_)
+    if tipo == "deshacer":
+        return v.deshacer(orden_.get("id"))
+    raise ValueError(f"orden {tipo!r}: van estado, captura, deshacer y "
+                     f"{', '.join(ORDENES_TABLAS)}")

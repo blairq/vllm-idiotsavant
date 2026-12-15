@@ -61,7 +61,8 @@ def _walk_tipos() -> dict:
         "tokens_ptr": "*i64", "realized_scores_ptr": "*fp32", "params_ptr": "*fp32",
         "params_stride": "i32", "top_k_ptr": "*i32", "prompt_mask_ptr": "*i32",
         "prompt_mask_stride": "i32", "counts_ptr": "*i32", "counts_stride": "i32",
-        "stats_ptr": "*i64", "stats_stride": "i32",
+        "stats_ptr": "*i64", "stats_stride": "i32", "tau_ptr": "*fp32",
+        "tau_stride": "i32",
     }
 
 
@@ -100,12 +101,18 @@ def main() -> int:
         "penal_greedy": (bm._walk_q4_kernel,
                          {"num_steps": PASOS, "top_k": K, "BLOCK_K": K, "BLOCK_S": 8,
                           "SAMPLE_PROBABILISTIC": False, "USE_FP64": False,
-                          "PENALTIES": True, "FILTERS": False}),
+                          "PENALTIES": True, "FILTERS": False, "TAU": False}),
         "penal_filtros_sorteo": (bm._walk_q4_kernel,
                                  {"num_steps": PASOS, "top_k": K, "BLOCK_K": K,
                                   "BLOCK_S": 8, "SAMPLE_PROBABILISTIC": True,
                                   "USE_FP64": False, "PENALTIES": True,
-                                  "FILTERS": True}),
+                                  "FILTERS": True, "TAU": False}),
+        # borrador vivo: la tabla tau por pedido y posicion
+        "penal_filtros_sorteo_tau": (bm._walk_q4_kernel,
+                                     {"num_steps": PASOS, "top_k": K, "BLOCK_K": K,
+                                      "BLOCK_S": 8, "SAMPLE_PROBABILISTIC": True,
+                                      "USE_FP64": False, "PENALTIES": True,
+                                      "FILTERS": True, "TAU": True}),
         "original_sorteo": (d2._selector_walk_kernel,
                             {"num_steps": PASOS, "top_k": K, "BLOCK_K": K,
                              "SAMPLE_PROBABILISTIC": True, "USE_FP64": False}),

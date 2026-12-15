@@ -258,6 +258,10 @@ class SchedulerOutput:
     # Only used for v2 model runner.
     preempted_req_ids: set[str] | None = None
 
+    # [Q4 vivo] For each id of finished_req_ids, the outputs with verified drafts
+    # the scheduler counted (spec_decoding_stats). Only with VLLM_Q4_VIVO=1.
+    vivo_contados: dict[str, int] | None = None
+
     # Whether any of the scheduled requests use structured output.
     # Set only in async scheduling case.
     has_structured_output_requests: bool = False

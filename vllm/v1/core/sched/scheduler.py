@@ -208,6 +208,13 @@ class Scheduler(SchedulerInterface):
         # requests so that they can free the cached states for those requests.
         # This is flushed at the end of each scheduling step.
         self.finished_req_ids: set[str] = set()
+        # [Q4 vivo] cuentas del borrador vivo por tramo y grupo, en el mismo lugar
+        # que spec_decoding_stats (solo con VLLM_Q4_VIVO=1)
+        self.vivo_cuenta = None
+        if envs.VLLM_Q4_VIVO:
+            from vllm.idiotsavant.vivo.metricas import CuentaPlanificador
+
+            self.vivo_cuenta = CuentaPlanificador()
 
         # IDs of requests preempted since the last call to schedule().
         self.reset_preempted_req_ids: set[str] = set()
@@ -1423,6 +1430,9 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
         )
+        if self.vivo_cuenta is not None:  # [Q4 vivo] salidas contadas al terminar
+            scheduler_output.vivo_contados = self.vivo_cuenta.contados(
+                self.finished_req_ids)
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -1973,6 +1983,7 @@ class Scheduler(SchedulerInterface):
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
             )
+            vivo_verif = (False, 0, 0)  # [Q4 vivo] lo que cuenta spec_decoding_stats
             if scheduled_spec_token_ids and (
                 generated_token_ids or self.num_sampled_tokens_per_step == 0
             ):
@@ -1980,6 +1991,12 @@ class Scheduler(SchedulerInterface):
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
                 num_rejected = num_draft_tokens - num_accepted
+                if self.vivo_cuenta is not None:  # [Q4 vivo] = make_spec_decoding_stats
+                    vivo_verif = (True, num_draft_tokens - (
+                        scheduler_output.num_invalid_spec_tokens or {}).get(req_id, 0),
+                        num_accepted)
+            if self.vivo_cuenta is not None:  # [Q4 vivo] tramo antes de esta salida
+                self.vivo_cuenta.preparar(request)
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec
                 # tokens). A stale rejection count predates the preemption
@@ -2046,6 +2063,8 @@ class Scheduler(SchedulerInterface):
                 # a consumed prompt also means every item in it was encoded.
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
+            if self.vivo_cuenta is not None:  # [Q4 vivo] tokens despues del corte
+                self.vivo_cuenta.paso(request, *vivo_verif, new_token_ids)
 
             if new_token_ids and self.structured_output_manager.should_advance(
                 request, new_token_ids=new_token_ids
@@ -2283,6 +2302,8 @@ class Scheduler(SchedulerInterface):
                     )
             finished_req_ids.clear()
 
+        if self.vivo_cuenta is not None:  # [Q4 vivo] cuentas de este paso + captura
+            vivo_stats = self.vivo_cuenta.mezclar(vivo_stats)
         if (
             stats := self.make_stats(
                 spec_decoding_stats,
@@ -2575,6 +2596,8 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
+        if self.vivo_cuenta is not None:  # [Q4 vivo] salidas contadas del pedido
+            self.vivo_cuenta.fin(request)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
 
