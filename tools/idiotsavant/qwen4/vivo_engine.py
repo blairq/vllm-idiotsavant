@@ -997,6 +997,106 @@ def actuadores(a: argparse.Namespace, p: Panel) -> None:
         raise SystemExit(f"{malos} chequeos MAL")
 
 
+MEMORIA_HOY = SALIDA / "memoria_hoy.json"
+CASOS_MEMORIA = ["razonamiento", "chat", "herramienta", "codigo"]
+
+
+def _aceptados_por_paso(t: dict, grupo: str) -> float:
+    pasos = sum(v["tramos"][tr][0] for x, v in t.items() if x[0] == grupo
+                for tr in v["tramos"])
+    acept = sum(v["tramos"][tr][1] for x, v in t.items() if x[0] == grupo
+                for tr in v["tramos"])
+    return acept / pasos if pasos else 0.0
+
+
+def _tg(t: dict) -> float:
+    v = [x["tg"] for x in t.values() if x["tg"]]
+    return sum(v) / len(v) if v else 0.0
+
+
+def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
+    """Memoria corta en el engine (pedidos de a uno, ids fijos por grupo, misma
+    semilla):
+
+    * ``--fase hoy`` (engine sin la memoria): huellas y tok/s de referencia, en
+      ``MEMORIA_HOY``;
+    * ``--fase con`` (engine con ``subir --memoria N``): en neutro, las huellas
+      iguales a las de hoy y tok/s contra hoy; con ``--beta-valor`` en todos los
+      tramos y posiciones del grupo vivo: el control con las huellas de hoy, el vivo
+      sin pedidos MAL, aceptados por paso de cada grupo y las cuentas de
+      ``/vivo/estado`` ``memoria`` del intervalo; al final, neutro."""
+    k = exigir_arriba(p)
+    est = http("/vivo/estado", k)
+    P = int(est["posiciones"])
+    instalada = est.get("memoria") is not None
+    viv, con = ids_por_grupo(int(est["control_por_ciento"]), a.pedidos)
+    ids = {"vivo": viv, "control": con}
+    p.anotar(f"estado       ok  P {P}, memoria {'instalada' if instalada else 'no'}; "
+             f"ids vivo {viv}, control {con}")
+    malos = 0
+    if a.fase == "hoy":
+        if instalada:
+            raise SystemExit("--fase hoy va con el engine sin la memoria")
+        orden(p, k, "neutro", {})
+        t = tanda(p, k, ids, CASOS_MEMORIA, "hoy")
+        MEMORIA_HOY.write_text(json.dumps(
+            {"|".join(x): v for x, v in t.items()}, ensure_ascii=False))
+        p.anotar(f"hoy          ok  {len(t)} pedidos, {_tg(t):.1f} tok/s; en "
+                 f"{MEMORIA_HOY}")
+        if any(v["mal"] for v in t.values()):
+            raise SystemExit("pedidos MAL")
+        return
+    if not instalada:
+        raise SystemExit("--fase con va con el engine subido con --memoria N")
+    hoy = {tuple(x.split("|")): v for x, v in
+           json.loads(MEMORIA_HOY.read_text()).items()}
+    for v in hoy.values():
+        v["tramos"] = {t: tuple(c) for t, c in v["tramos"].items()}
+    p.anotar(f"memoria      {json.dumps(est['memoria'].get('N'))} tokens de ventana; "
+             f"beta {est.get('beta_tramo')}")
+    p.etapa("neutro contra hoy", 1800)
+    orden(p, k, "neutro", {})
+    neutro = tanda(p, k, ids, CASOS_MEMORIA, "neutro")
+    for g in ids:
+        malos += not comparar(p, "neutro", hoy, neutro, g, True)
+    rel = 100 * (_tg(neutro) / _tg(hoy) - 1) if _tg(hoy) else 0.0
+    p.anotar(f"velocidad    neutro {_tg(neutro):.1f} tok/s contra hoy {_tg(hoy):.1f} "
+             f"({rel:+.1f} %), {len(neutro)} pedidos de a uno")
+    p.etapa(f"beta {a.beta_valor}", 1800)
+    antes = http("/vivo/estado", k)["memoria"]
+    orden(p, k, "memoria", {"tramos": [0, 1, 2], "beta": [a.beta_valor] * P})
+    con_beta = tanda(p, k, ids, CASOS_MEMORIA, "beta")
+    despues = http("/vivo/estado", k)["memoria"]
+    malos += not comparar(p, "beta", hoy, con_beta, "control", True)
+    dif = sum(hoy[x]["huella"] != con_beta[x]["huella"] for x in con_beta
+              if x[0] == "vivo")
+    p.anotar(f"beta         vivo: {dif} de {len(viv) * len(CASOS_MEMORIA)} huellas "
+             "distintas a las de hoy (el empujon cambia el borrador y con el el "
+             "camino del sorteo)")
+    for g in ids:
+        p.anotar(f"aceptados    {g}: por paso {_aceptados_por_paso(neutro, g):.3f} "
+                 f"en neutro, {_aceptados_por_paso(con_beta, g):.3f} con beta "
+                 f"{a.beta_valor}")
+    nombres = despues.get("cuentas", [])
+    for clave in sorted(x for x in despues if "/" in x):
+        d = [b - c for b, c in zip(despues[clave]["total"], antes[clave]["total"])]
+        if any(d):
+            p.anotar(f"cuentas      {clave}: " + ", ".join(
+                f"{n} {v}" for n, v in zip(nombres, d)))
+    vivo_cb = sum(despues[c]["total"][3] - antes[c]["total"][3]
+                  for c in despues if c.startswith("vivo/"))
+    control_cb = sum(despues[c]["total"][3] - antes[c]["total"][3]
+                     for c in despues if c.startswith("control/"))
+    ok = vivo_cb > 0 and control_cb == 0
+    p.anotar(f"empujon      {'ok ' if ok else 'MAL'} emitidas en los 16 con beta: "
+             f"vivo {vivo_cb}, control {control_cb} (se esperan > 0 y 0)")
+    malos += not ok
+    orden(p, k, "neutro", {})
+    malos += sum(1 for t in (neutro, con_beta) for x in t.values() if x["mal"])
+    if malos:
+        raise SystemExit(f"{malos} chequeos MAL")
+
+
 OPENCODE = pathlib.Path.home() / ".opencode/bin/opencode"
 PEDIDO_RPG = ("Hacé un RPG de consola (CLI) en Python, jugable, con combate por "
               "turnos, inventario, niveles y guardado de partida; escribí el código en "
@@ -1913,7 +2013,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
                                      "opencode", "actuadores", "guardia", "clave",
-                                     "cortar"))
+                                     "cortar", "memoria"))
+    ap.add_argument("--fase", choices=("hoy", "con"), default="con",
+                    help="memoria: hoy (engine sin la memoria, guarda la referencia) "
+                         "o con (engine con --memoria)")
+    ap.add_argument("--beta-valor", type=float, default=2.0,
+                    help="memoria: beta en todos los tramos y posiciones del grupo "
+                         "vivo para la carga corta")
     ap.add_argument("--sin-copia", action="store_true",
                     help="cortar: sin la copia final de la sesion (con --copiar-a)")
     ap.add_argument("--pedidos", type=int, default=2,
@@ -1990,7 +2096,8 @@ def main() -> None:
     try:
         fn = {"subir": subir, "seguir": seguir, "bajar": bajar, "comprobar": comprobar,
               "carga": carga, "opencode": opencode, "actuadores": actuadores,
-              "clave": modo_clave, "cortar": modo_cortar}[a.modo]
+              "clave": modo_clave, "cortar": modo_cortar,
+              "memoria": modo_memoria}[a.modo]
         # todo modo que manda pedidos al engine mide: marca MIDIENDO mientras dura
         if a.modo in ("subir", "seguir", "bajar", "clave", "cortar"):
             fn(a, p)
