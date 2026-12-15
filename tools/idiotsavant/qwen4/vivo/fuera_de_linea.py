@@ -29,6 +29,7 @@ Filas ``fila fuera ...``; todo va tambien a ``resumen.json``.
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import sys
 import time
@@ -645,9 +646,79 @@ def posicion0(a) -> dict:
         nom = ", ".join(f"{k} {v:g}" for k, v in zip(claves, uniq[u]))
         res["perfiles"].append({"perfil": dict(zip(claves, uniq[u].tolist())),
                                 **corte(f"perfil {nom}", s)})
+    for g, gn in ((0, "vivo"), (1, "control")):
+        s = sel & (m["grupo"] == g)
+        res[f"actuadores_{gn}"] = {
+            "tau": np.unique(m["tau"][s]).round(4).tolist(),
+            "alfa": np.unique(m["alfa"][s]).round(4).tolist(),
+            "ranura": np.unique(m["ranura"][s]).tolist()}
+        _fila(f"posicion0 actuadores registrados grupo {gn}: "
+              f"{res[f'actuadores_{gn}']}")
+    res["contraejemplos"] = _contraejemplos(ctx, lote, sel, av, acc, xt, a.listar)
     _fila(f"posicion0 {res['con_a']}/{res['filas']} filas con a; sin p del emitido "
           f"{res['sin_p_del_emitido']}; {time.time() - t0:.0f} s")
     return res
+
+
+def _contraejemplos(ctx, lote, sel, av, acc, xt, n: int) -> dict:
+    """Filas con a = 1 (q(x*) >= p(x*) con nuestros numeros) que el servidor
+    rechazo: x* salio del remuestreo max(p - q, 0), asi que ahi el servidor tenia
+    p(x*) > q(x*). Las primeras ``n`` con todo lo que tenemos de la posicion 0."""
+    from vivo import borrador as B
+
+    m = ctx.meta
+    malas = np.flatnonzero(sel & (av >= 1.0 - 1e-9) & (acc == 0))
+    filas = []
+    for f in malas[:n]:
+        x = int(xt[0][f, 0])
+        T = float(m["temp"][f])
+        cand = lote["cand"][f, 0].astype(np.int64)
+        punt = lote["punt"][f, 0].astype(np.float64)
+        lq = B.log_softmax(punt / (T if T else 1.0))
+        k = np.flatnonzero(cand == x)
+        b0 = int(lote["borr"][f, 0])
+        kb = np.flatnonzero(cand == b0)
+        ids = ctx.obj.ids[f, 0]
+        p = ctx.obj.p[f, 0]
+        lg = lote["obj_logits"][f, 0].astype(np.float64)
+        ko = np.flatnonzero(ids == x)
+        kbo = np.flatnonzero(ids == b0)
+        fl, cu = ctx.penal.base(np.array([f]), np.array([[x, b0]]))
+        lse16 = float(np.log(np.exp(lg / (T or 1.0) - (lg / (T or 1.0)).max()).sum())
+                      + (lg / (T or 1.0)).max())
+        d = {
+            "origen": lote.origen[f].tolist(), "pedido": int(m["pedido"][f]),
+            "paso": int(m["paso"][f]), "tramo": TRAMOS[int(m["tramo"][f])],
+            "grupo": int(m["grupo"][f]),
+            "muestreo": {k_: round(float(m[k_][f]), 4) for k_ in
+                         ("temp", "top_k", "top_p", "min_p", "rep", "frec", "pres")},
+            "n_prop": int(m["n_prop"][f]), "n_acept": int(m["n_acept"][f]),
+            "n_emit": int(m["n_emit"][f]),
+            "emit": lote["emit"][f].tolist(), "borr": lote["borr"][f].tolist(),
+            "x*": x, "x*_en_candidatos": int(len(k)),
+            "q(x*)": round(float(np.exp(lq[k[0]])), 5) if len(k) else 0.0,
+            "p(x*)": round(float(p[ko[0]]), 5) if len(ko) else None,
+            "logit(x*)": round(float(lg[ko[0]]), 4) if len(ko) else None,
+            "rango_de_x*_en_el_modelo": int(ko[0]) if len(ko) else None,
+            "borr0": b0, "q(borr0)": round(float(np.exp(lq[kb[0]])), 5),
+            "p(borr0)": round(float(p[kbo[0]]), 5) if len(kbo) else 0.0,
+            "candidatos_repetidos": int(len(cand) - len(np.unique(cand))),
+            "penal_activa": bool(ctx.penal.activa[f]),
+            "penal_x*_borr0": {"marca": fl[0].tolist(), "cuenta": cu[0].tolist()},
+            "cola_conocida": bool(ctx.obj.cola_conocida[f, 0]),
+            "lse16_tras_T": round(lse16, 4),
+            "logits_modelo": [round(float(v), 3) for v in lg],
+            "ids_modelo": ids.tolist(),
+            "punt": [round(float(v), 3) for v in punt], "cand": cand.tolist(),
+            # lo minimo que tiene que valer p del servidor en x* para poder
+            # remuestrearlo, con nuestra q
+            "p_servidor_minima": round(float(np.exp(lq[k[0]])), 5) if len(k) else 0.0,
+        }
+        filas.append(d)
+        _fila(f"posicion0 contraejemplo {json.dumps(d, ensure_ascii=False)}")
+    _fila(f"posicion0 contraejemplos: {len(malas)} filas con a = 1 rechazadas; "
+          f"listadas {len(filas)}")
+    return {"total": int(len(malas)), "filas": filas}
 
 
 def argumentos(argv=None):
@@ -679,6 +750,8 @@ def argumentos(argv=None):
     ap.add_argument("--extra", default=None,
                     help="otra corrida entera para entrenar (se juzga igual)")
     ap.add_argument("--semilla", type=int, default=0)
+    ap.add_argument("--listar", type=int, default=10,
+                    help="posicion0: contraejemplos (a = 1 y rechazada) a listar")
     ap.add_argument("--tau-orden", choices=("despues", "antes"), default="despues")
     return ap.parse_args(argv)
 
