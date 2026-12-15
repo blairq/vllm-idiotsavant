@@ -669,6 +669,7 @@ class _Worker:
         self.vivos: dict[str, int] = {}
         # salidas verificadas que vio el worker, por pedido
         self.vistas: dict[str, int] = {}
+        self.cap_en: dict[int, bool] = {}
 
     def tokens(self, d):
         a = int(self.rng.integers(0, d + 1)) if d else 0
@@ -695,6 +696,8 @@ class _Worker:
         if not rids:
             return ModelRunnerOutput(req_ids=[], req_id_to_index={})
         draft = [len(so.scheduled_spec_decode_tokens.get(r, ())) for r in rids]
+        # el oraculo de la ventana: este paso se lanza con la captura prendida o no
+        self.cap_en[id(so)] = v.nivel > 0
         toks = [self.tokens(d) for d in draft]
         for r, d in zip(rids, draft):
             if d:
@@ -717,11 +720,14 @@ class _Worker:
         mro.vivo_stats = self.v.estadisticas()
 
 
-def _correr(sched, w, abortar):
+def _correr(sched, w, abortar, ordenes=None, en_captura=None):
     """El bucle de ``EngineCore.step_with_batch_queue`` con una cola de 2: programa
     y lanza mientras la cola no este llena; despues espera la salida mas vieja,
     procesa los abortos que llegaron (``_process_aborts_queue``) y la entrega al
-    planificador. ``abortar``: vuelta -> ids a abortar en esa vuelta."""
+    planificador. ``abortar``: vuelta -> ids a abortar en esa vuelta; ``ordenes``:
+    vuelta -> funcion (p. ej. prender o apagar la captura) al empezar esa vuelta;
+    ``en_captura``: lista donde van las ``SpecDecodingStats`` de los pasos lanzados
+    con la captura prendida (el oraculo de ``captura_pasos``)."""
     from collections import deque
 
     from vllm.v1.request import RequestStatus
@@ -732,6 +738,8 @@ def _correr(sched, w, abortar):
     while sched.has_requests() or cola:
         vuelta += 1
         assert vuelta < 5000
+        if ordenes and vuelta in ordenes:
+            ordenes.pop(vuelta)()
         if sched.has_requests():
             so = sched.schedule()
             cola.appendleft((so, w.ejecutar(so)))
@@ -747,6 +755,8 @@ def _correr(sched, w, abortar):
             if eco.scheduler_stats is not None:
                 spec_st.append(eco.scheduler_stats.spec_decoding_stats)
                 vivo_st.append(eco.scheduler_stats.vivo_stats)
+                if en_captura is not None and w.cap_en.get(id(so)):
+                    en_captura.append(eco.scheduler_stats.spec_decoding_stats)
     return spec_st, vivo_st, entregados
 
 
@@ -829,19 +839,77 @@ def test_cuentas_del_planificador(vivo_env, monkeypatch, P, tarde):
         for k, x in s.captura_descartes.items():
             d_desc[k] = d_desc.get(k, 0) + x
     assert d_desc.get("tirado", 0) == tiradas
-    # sin perdidas: igualdad exacta (los ``cortado`` son propuestas del ultimo paso
-    # de cada pedido, que nunca se verificaron)
-    perdidas = sum(d_desc.get(k, 0) for k in vr.PERDIDAS)
-    assert perdidas == 0, d_desc
-    assert vr.contador_ok(len(m), int(m["n_acept"].sum()), d_filas, sp["pasos"],
-                          sp["aceptados"], perdidas), (len(m), d_filas, d_desc, sp)
-    assert not vr.contador_ok(len(m) + 1, int(m["n_acept"].sum()), d_filas + 1,
-                              sp["pasos"], sp["aceptados"], perdidas)
+    assert d_filas == len(m) and not any(d_desc.get(k, 0) for k in vr.ESCRITOR)
+    # las cuentas de la captura (toda la corrida) en la ficha: iguales a spec_decode
+    cuentas = v.capturas[0]["cuentas"]
+    assert json.loads((v_carpeta(vivo_env) / "ficha.json").read_text())[
+        "capturas"][0]["cuentas"] == cuentas
+    assert (cuentas["pasos"], cuentas["aceptados"]) == (sp["pasos"],
+                                                       sp["aceptados"]), cuentas
+    ok, texto = vr.contador_ficha(len(m), int(m["n_acept"].sum()), [cuentas], 0)
+    assert ok, texto
+    assert not vr.contador_ficha(len(m) - 1, int(m["n_acept"].sum()), [cuentas],
+                                 0)[0]
     grupos = {g for g in range(NG) if any(vv["pasos"][t * NG + g] for t in range(3))}
     fila(f"vivo planificador ok  P={P} cosecha {'tarde' if tarde else 'en el paso'}: "
          f"{sp['pasos']} pasos, {sp['propuestos']} propuestos, {sp['aceptados']} "
          f"aceptados y {entregados} tokens iguales a spec_decode y a lo entregado; "
          f"{len(m)} filas, {tiradas} tiradas; {len(grupos)} grupos")
+
+
+def v_carpeta(vivo_env):
+    (c,) = sorted((vivo_env / "corridas").iterdir())
+    return c
+
+
+@pytest.mark.parametrize("tarde", [False, True])
+def test_captura_con_pedidos_en_curso_al_prender_y_al_apagar(vivo_env, monkeypatch,
+                                                            tarde):
+    """La captura se prende y se apaga con pedidos en curso (y uno que termina
+    con pasos en vuelo despues de apagar). ``captura_pasos`` y ``captura_aceptados``
+    son exactamente los de ``SpecDecodingStats`` de los pasos lanzados con la
+    captura prendida (oraculo del bucle), y ``pasos = filas + retenida +
+    sin_propuesta``; las filas en disco son las puestas y su ``n_acept`` el de
+    ellas. Hay verificaciones sin propuesta (los pedidos en curso al prender)."""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    import vivo_revisar_corrida as vr
+    from tests.v1.core.utils import create_requests, create_scheduler
+
+    P = 5
+    sched = create_scheduler(async_scheduling=True, num_speculative_tokens=P,
+                             speculative_method="ngram_gpu", max_num_seqs=8)
+    reqs = create_requests(num_requests=4, max_tokens=60, stop_token_ids=[7777],
+                           req_ids=[f"chatcmpl-c{i}-0123abcd" for i in range(4)])
+    for r in reqs:
+        sched.add_request(r)
+    w = _Worker(P, 8, tarde, monkeypatch, semilla=77 + tarde)
+    v = w.v
+    v.captura("parar")
+    en_cap: list = []
+    ordenes = {6: lambda: v.captura("iniciar", 1), 15: lambda: v.captura("parar")}
+    spec_st, _, _ = _correr(sched, w, {17: [reqs[0].request_id]}, ordenes, en_cap)
+    if tarde:
+        w.control.Vivo.cosechar(v)
+    assert not ordenes
+    caps = v.capturas
+    assert len(caps) == 2 and "cuentas" in caps[1], caps
+    c = caps[1]["cuentas"]
+    o = _cuentas_spec(en_cap, P)
+    assert 0 < o["pasos"] < _cuentas_spec(spec_st, P)["pasos"]
+    assert (c["pasos"], c["aceptados"]) == (o["pasos"], o["aceptados"]), (c, o)
+    assert c["pasos"] == c["filas"] + c["retenida"] + c["sin_propuesta"], c
+    assert c["sin_propuesta"] > 0 and c["desalineadas"] == 0, c
+    metas = [np.load(p / "meta.npy") for p in
+             sorted((vivo_env / "corridas").glob("*/pasos/*"))]
+    m = np.concatenate(metas)
+    monkeypatch.setattr(vr, "H", w.spec.hidden_size)
+    ok, texto = vr.contador_ficha(len(m), int(m["n_acept"].sum()),
+                                  [caps[0]["cuentas"], c], 0)
+    assert ok, texto
+    fila(f"vivo ventana ok  cosecha {'tarde' if tarde else 'en el paso'}: captura "
+         f"prendida y apagada con pedidos en curso; captura_pasos {c['pasos']} y "
+         f"aceptados {c['aceptados']} = spec_decode de esos pasos; {c['filas']} "
+         f"filas, {c['retenida']} retenidas, {c['sin_propuesta']} sin propuesta")
 
 
 def test_retener_corto_deja_rastro(vivo_env, monkeypatch):

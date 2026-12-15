@@ -80,6 +80,13 @@ FC_FILAS_MAX = 8192
 # Filas unidas que se retienen por pedido hasta saber si el planificador conto su
 # salida (el planificador tira a lo sumo las 2 ultimas: ``_retener``).
 RETENER = 3
+# Cuentas de cada captura (``ficha.json`` ``capturas[i]["cuentas"]`` y
+# ``/vivo/estado``): pasos y aceptados contados por el planificador con la captura
+# prendida; filas puestas al escritor, perdidas al parar, verificaciones sin
+# propuesta, y las de pedidos con la cuenta corrida (anillo).
+CUENTAS_CAPTURA = ("pasos", "aceptados", "filas", "acept_filas", "retenida",
+                   "sin_propuesta", "acept_sin_propuesta", "desalineadas",
+                   "pendientes")
 # Ordenes que cambian las tablas (con suma de verificacion y deshacer).
 ORDENES_TABLAS = ("temperatura", "alfa", "ranura", "neutro")
 
@@ -267,6 +274,12 @@ class Vivo:
         # filas que salieron como buenas y el planificador tiro: RETENER no alcanzo
         # (``/vivo/estado`` ``retener_corto``; tendria que quedar en 0)
         self.retener_corto = 0
+        # Por captura (alineado con ``capturas``): las salidas verificadas lanzadas
+        # con ella prendida que el planificador conto, por pedido y exactas (se
+        # resuelven con el aviso de fin). ``pasos = filas + retenida +
+        # sin_propuesta``, sin contar ``desalineadas``.
+        self._caps: list[dict] = []
+        self._cap_actual: int | None = None
         self._desalineados: set[str] = set()
         self._terminados: dict[str, int] = {}
         self._por_cerrar: deque = deque()
@@ -383,21 +396,61 @@ class Vivo:
                         salio - contados, RETENER)
         desalineado = req_id in self._desalineados
         self._desalineados.discard(req_id)
-        salen = []
-        for k, fila in self._retenidas.pop(req_id, ()):
+        salen: list = []
+        for e in self._retenidas.pop(req_id, ()):
             if desalineado:
-                self._descartar("anillo", 1)
-            elif k <= contados:
-                salen.append(fila)
+                c = self._caps[e[3]]
+                c["pendientes"] -= 1
+                c["desalineadas"] += 1
+                if e[1] is not None:
+                    self._descartar("anillo", 1)
+                self._cap_listo(e[3])
             else:
-                self._descartar("tirado", 1)
+                self._resolver(e, e[0] <= contados, salen)
         self._escribir(salen)
         self._terminados[req_id] = contados
         if len(self._terminados) > 4 * self.max_num_reqs + 64:
             for r in list(self._terminados)[:len(self._terminados) // 2]:
                 del self._terminados[r]
 
-    def _retener(self, req_id: str, k: int, fila: dict, salen: list) -> None:
+    def _resolver(self, e: tuple, contado: bool, salen: list) -> None:
+        """Una salida verificada con la captura prendida (``e`` = ``(k, fila o None,
+        n_acept, captura)``) ya se sabe si el planificador la conto. Contada: un
+        paso de esa captura (``captura_pasos``) que es una fila, una fila perdida por
+        parar (``retenida``) o una verificacion sin propuesta (``sin_propuesta``, no
+        es fila). No contada: ``tirado`` si tenia fila."""
+        k, fila, na, cap = e
+        c = self._caps[cap]
+        c["pendientes"] -= 1
+        if contado:
+            c["pasos"] += 1
+            c["aceptados"] += na
+            if fila is None:
+                c["sin_propuesta"] += 1
+                c["acept_sin_propuesta"] += na
+            elif cap == self._cap_actual and self.escritor is not None:
+                salen.append(fila)
+                c["filas"] += 1
+                c["acept_filas"] += na
+            else:
+                c["retenida"] += 1
+                self._descartar("retenida", 1)
+        elif fila is not None:
+            self._descartar("tirado", 1)
+        self._cap_listo(cap)
+
+    def _cap_listo(self, cap: int) -> None:
+        """Una captura parada y sin salidas pendientes: sus cuentas van a
+        ``ficha.json`` (``capturas[i]["cuentas"]``)."""
+        c = self._caps[cap]
+        if (c["pendientes"] == 0 and cap != self._cap_actual
+                and "cuentas" not in self.capturas[cap]):
+            self.capturas[cap]["cuentas"] = {
+                k: v for k, v in c.items() if k != "pendientes"}
+            self.escribir_ficha()
+
+    def _retener(self, req_id: str, k: int, fila: dict | None, na: int, cap: int,
+                 salen: list) -> None:
         """Una fila unida (la ``k``-esima salida verificada del pedido) queda
         retenida: el planificador tira la salida de los pasos que estaban en vuelo
         cuando el pedido termino (hasta dos con la planificacion asincrona: un
@@ -406,11 +459,11 @@ class Vivo:
         la mas vieja ya no deberia ser de esas: sale al escritor. Si al cerrar
         resulta que si lo era, queda en ``retener_corto``."""
         q = self._retenidas.setdefault(req_id, deque())
-        q.append((k, fila))
+        q.append((k, fila, na, cap))
         while len(q) > RETENER:
-            k_viejo, vieja = q.popleft()
-            self._salio[req_id] = k_viejo
-            salen.append(vieja)
+            e = q.popleft()
+            self._salio[req_id] = e[0]
+            self._resolver(e, True, salen)
 
     def _escribir(self, filas: list) -> None:
         if not filas:
@@ -466,6 +519,8 @@ class Vivo:
                 "paso": self.paso,
             }
             with self._candado:
+                # la captura de este paso, en la misma seccion critica que la orden
+                info["cap"] = self._cap_actual if self.nivel else None
                 if self.copias.lanzar("verif", fuentes, info):
                     self._verif_lanzadas += 1
                 else:
@@ -556,20 +611,25 @@ class Vivo:
                 continue
             k = self._k.get(rid, 0) + 1
             self._k[rid] = k
-            if not self.nivel:
+            # la captura en la que se LANZO esta verificacion (no la de la cosecha):
+            # define a que captura pertenece el paso
+            cap = info.get("cap")
+            if cap is None:
                 continue
-            prop = self.union.verificar(rid)
+            prop = self.union.verificar(rid) if self.nivel else None
+            fila = None
             if prop is None:
                 self.fuera_de_filas["verif_sin_propuesta"] += 1
-                continue
-            if "obj_ids" in a:
-                oi = a["obj_ids"][cu[i]:cu[i + 1]]
-                ol = a["obj_logits"][cu[i]:cu[i + 1]]
             else:
-                oi = np.full((0, K), -1, np.int32)
-                ol = np.full((0, K), -np.inf, np.float32)
-            self._retener(rid, k, captura.unir(prop, n_prop, ns, a["smp"][i], oi, ol),
-                          salen)
+                if "obj_ids" in a:
+                    oi = a["obj_ids"][cu[i]:cu[i + 1]]
+                    ol = a["obj_logits"][cu[i]:cu[i + 1]]
+                else:
+                    oi = np.full((0, K), -1, np.int32)
+                    ol = np.full((0, K), -np.inf, np.float32)
+                fila = captura.unir(prop, n_prop, ns, a["smp"][i], oi, ol)
+            self._caps[cap]["pendientes"] += 1
+            self._retener(rid, k, fila, min(ns - 1, n_prop), cap, salen)
         if self.nivel >= 2:
             self._verif_paso[info["paso"]] = {
                 "draft": draft, "ns": a["ns"].copy(), "qsl": info["qsl"],
@@ -690,6 +750,8 @@ class Vivo:
                 self.escritor = captura.Escritor(corrida.carpeta(), o, P)
                 self.capturas.append({"inicio": time.time(), "fin": None,
                                       "nivel": nivel})
+                self._caps.append(dict.fromkeys(CUENTAS_CAPTURA, 0))
+                self._cap_actual = len(self.capturas) - 1
             elif self.capturas:
                 self.capturas[-1].setdefault("cambios", []).append(
                     {"t": time.time(), "nivel": nivel})
@@ -697,12 +759,11 @@ class Vivo:
         elif accion == "parar":
             self.nivel = 0
             self.union.vaciar()
-            # las retenidas no se pueden confirmar sin el aviso de fin: se descartan
-            # como ``retenida`` (verificadas; las cuentas por pedido siguen)
-            n = sum(len(q) for q in self._retenidas.values())
-            self._retenidas.clear()
-            if n:
-                self._descartar("retenida", n)
+            # Las retenidas siguen esperando su aviso de fin: entonces se sabe si el
+            # planificador las conto (paso de esta captura, fila perdida
+            # ``retenida``) o las tiro. Las cuentas de la captura van a la ficha
+            # cuando no queda ninguna pendiente (``_cap_listo``).
+            cap, self._cap_actual = self._cap_actual, None
             if self.escritor is not None:
                 self.escritor.parar(esperar=0.0)
                 # sus ultimas filas se cuentan cuando las escribe
@@ -710,6 +771,8 @@ class Vivo:
                 self.escritor = None
             if self.capturas and self.capturas[-1]["fin"] is None:
                 self.capturas[-1]["fin"] = time.time()
+            if cap is not None:
+                self._cap_listo(cap)
         elif accion == "rotar":
             if self.escritor is not None:
                 self.escritor.rotar()
@@ -732,7 +795,8 @@ class Vivo:
             c = {"lanzadas": self.lanzadas, "filas": self.filas_total,
                  "descartes": dict(self.descartes_total),
                  "esperando": len(self.union),
-                 "retenidas": sum(len(q) for q in self._retenidas.values()),
+                 "retenidas": sum(e[1] is not None for q in self._retenidas.values()
+                                  for e in q),
                  "en_cola": en_cola,
                  "en_vuelo": self.copias.pendientes("prop"),
                  "cortado_antes_de_la_union": self.cortado_antes,
@@ -951,6 +1015,8 @@ class Vivo:
             "salidas_tiradas": self.tiradas,
             # filas escritas como buenas de salidas tiradas (RETENER no alcanzo)
             "retener_corto": self.retener_corto,
+            # cuentas exactas por captura (las pendientes esperan su aviso de fin)
+            "capturas_cuentas": [dict(c) for c in self._caps],
             "cierre": self._cierre() if self.principal else None,
             "captura": {
                 "nivel": self.nivel,

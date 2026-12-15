@@ -63,8 +63,8 @@ def meta_contrato(p: int) -> list:
 FC = {"fc": ((H,), "<i2"), "fc_idx": ((2,), "<i8")}
 DESTINO = {248069: 1, 248058: 2, 248059: 1, 248068: 0}
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
-# descartes de filas o copias de pasos que el contador si cuenta
-PERDIDAS = ("cola", "disco", "error", "anillo", "retenida")
+# filas que el escritor recibio y no llegaron al disco
+ESCRITOR = ("cola", "disco", "error")
 
 
 def fila(texto: str) -> None:
@@ -132,19 +132,29 @@ def en(filas: list[dict], t: float, clave_: str) -> float:
     return v
 
 
-def contador_ok(filas: int, acept: int, d_filas: float, d_pasos: float,
-                d_acept: float, d_perdidas: float) -> bool:
-    """Igualdad exacta (A2): las salidas que el planificador tiro (paso en vuelo al
-    terminar) no son filas sino descartes ``tirado``, y pasos y aceptados salen del
-    mismo lugar que vllm:spec_decode_*. ``sin_verificacion``, ``cortado`` y
-    ``vencido`` son propuestas que nunca se verificaron: no son pasos. Sin
-    ``PERDIDAS`` (filas o copias de pasos que si cuentan), filas = pasos y la suma de
-    ``n_acept`` = aceptados; con perdidas, cada una a lo sumo un paso."""
-    if d_filas != filas:
-        return False
-    if d_perdidas == 0:
-        return filas == d_pasos and acept == d_acept
-    return filas <= d_pasos <= filas + d_perdidas and acept <= d_acept
+def contador_ficha(filas: int, acept: int, cuentas: list[dict],
+                   d_escritor: float) -> tuple[bool, str]:
+    """Igualdad exacta con las cuentas por captura de ``ficha.json`` (el worker las
+    cierra pedido por pedido con lo que conto el planificador, sin ventana de
+    tiempo): cada paso contado con la captura prendida es una fila puesta al
+    escritor, una fila perdida al parar (``retenida``) o una verificacion sin
+    propuesta (``sin_propuesta``); las filas en disco son las puestas menos lo que
+    perdio el escritor (``ESCRITOR``), y sin esas perdidas la suma de ``n_acept`` es
+    la de las puestas. ``desalineadas`` (cuenta corrida por anillo) es MAL."""
+    s = {k: sum(int(c.get(k, 0)) for c in cuentas)
+         for k in ("pasos", "aceptados", "filas", "acept_filas", "retenida",
+                   "sin_propuesta", "acept_sin_propuesta", "desalineadas")}
+    ok = (s["pasos"] == s["filas"] + s["retenida"] + s["sin_propuesta"]
+          and s["desalineadas"] == 0
+          and filas + d_escritor == s["filas"]
+          and (d_escritor > 0 or acept == s["acept_filas"]))
+    texto = (f"filas {filas} (+ {d_escritor:.0f} perdidas del escritor) de "
+             f"{s['filas']} puestas; pasos contados con la captura {s['pasos']} = "
+             f"filas {s['filas']} + retenida {s['retenida']} + sin_propuesta "
+             f"{s['sin_propuesta']}; n_acept {acept} de {s['acept_filas']} (aceptados "
+             f"{s['aceptados']}, {s['acept_sin_propuesta']} sin propuesta); "
+             f"desalineadas {s['desalineadas']}")
+    return ok, texto
 
 
 def cruce_por_pedido(ruta: pathlib.Path, caps: list,
@@ -355,15 +365,26 @@ def main() -> None:
                        for x in caps)
 
         d_tirado = motivo("tirado")
-        d_perdidas = sum(motivo(m) for m in PERDIDAS)
-        ok = contador_ok(n, total["acept"], d_filas, d_pasos, d_acept, d_perdidas)
-        bien &= ok
-        fila(f"contador {'ok ' if ok else 'MAL'} filas {n} (captura_filas en la serie "
-             f"{d_filas:.0f}) de {d_pasos:.0f} pasos, perdidas {d_perdidas:.0f}; "
-             f"n_acept {total['acept']} de {d_acept:.0f} aceptados; tiradas (no son "
-             f"pasos) {d_tirado:.0f}; descartes en total {d_desc:.0f}")
+        d_escritor = sum(motivo(m) for m in ESCRITOR)
+        # Informativa: la serie es por tiempo y su ventana no coincide con la de la
+        # captura (pasos de pedidos en curso al prender o apagar, y las cuentas del
+        # escritor llegan con las salidas de los pasos).
+        fila(f"ventana  ··· por tiempo (serie): filas {n} (captura_filas "
+             f"{d_filas:.0f}) de {d_pasos:.0f} pasos; n_acept {total['acept']} de "
+             f"{d_acept:.0f} aceptados; tiradas {d_tirado:.0f}; descartes {d_desc:.0f}")
     else:
-        fila("contador ··· sin serie o sin capturas en la ficha")
+        d_escritor = 0.0
+        fila("ventana  ··· sin serie")
+    cuentas = [x.get("cuentas") for x in caps]
+    if caps and all(cuentas):
+        ok, texto = contador_ficha(n, total["acept"], cuentas, d_escritor)
+        bien &= ok
+        fila(f"contador {'ok ' if ok else 'MAL'} {texto}")
+    else:
+        bien = False
+        fila(f"contador MAL la ficha no trae las cuentas de todas las capturas "
+             f"({sum(bool(x) for x in cuentas)} de {len(caps)}; corrida anterior a "
+             "las cuentas por captura, o captura sin cerrar)")
     for x in cruce_por_pedido(c / "pedidos.jsonl", caps, filas_por_pedido):
         fila(x)
     for nombre in ("pedidos.jsonl", "eventos.jsonl"):
