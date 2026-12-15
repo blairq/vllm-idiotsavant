@@ -1039,6 +1039,214 @@ def _empuje(a, c) -> dict:
     return out
 
 
+VENTANA_N = (128, 256, 512, 2000)
+VENTANA_FORMAS = ("plano", "decae", "conteo")
+
+
+def _pesos_ventana(forma: str, d: np.ndarray, cnt: np.ndarray, N: int) -> np.ndarray:
+    """Peso de cada palabra de la ventana (antes de multiplicar por beta): plano 1;
+    decae exp(-d / N) con d = distancia en tokens a su aparicion mas reciente (0 =
+    la ultima emitida); conteo min(apariciones en la ventana, 3) / 3. Fuera de la
+    ventana (d >= N) o relleno: 0."""
+    dentro = (d >= 0) & (d < N)
+    if forma == "plano":
+        w = np.ones(d.shape, np.float32)
+    elif forma == "decae":
+        w = np.exp(-np.maximum(d, 0) / N).astype(np.float32)
+    else:
+        w = (np.minimum(cnt, 3) / 3.0).astype(np.float32)
+    return np.where(dentro, w, 0.0).astype(np.float32)
+
+
+def ventana(a) -> dict:
+    """Empujon a la ventana de lo emitido, en la cabeza del borrador y ANTES de
+    elegir los 16: a los logits del ``lm_head`` int8 servido (``Cabeza.logits``,
+    bf16; sin T, penalizaciones, filtros ni tau, que van despues en el recorrido) se
+    suma ``beta * peso`` a cada palabra que aparecio en los ultimos N tokens
+    emitidos del pedido (lo emitido hasta el paso anterior: aceptados y el extra;
+    no lo que el borrador sortea en este paso, que el servidor no tiene cuando la
+    cabeza calcula las P posiciones juntas); el top-16 se recalcula sobre eso (una
+    palabra de afuera puede entrar: el nuevo top-16 esta contenido en el top-16 de
+    antes mas las palabras de la ventana, porque el empujon no baja a nadie) y el
+    unario que va al selector es el logit empujado. Se juzga con el juez del texto
+    (q reconstruida desde pares, delta contra la misma emulacion con beta 0),
+    apareado por fila contra beta 0, en una muestra de filas (la mitad de control
+    si hay) y aparte en las de control. Ademas, en los rechazos registrados, la
+    fraccion donde la correcta entra o sale de los 16, y en las posiciones
+    aceptadas la fraccion donde la correcta sale."""
+    import torch
+
+    from vivo import texto as Tx
+    from vivo.cabeza import K
+
+    c = _corrida(a)
+    lote = c.lote()
+    m = lote.meta
+    P = c.posiciones
+    ped = m["pedido"].astype(np.int64)
+    cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
+    ctx = Rp.Contexto(lote, a.tau_orden, cab, "completo", delta=False)
+    xt = Tx.texto(ctx)
+    ok = (m["n_prop"] > 0) & (ped >= 0) & (ctx.anclas >= 0)
+    rng = np.random.default_rng(a.semilla)
+    ctrl = np.flatnonzero(ok & (m["grupo"] == 1))
+    resto = np.flatnonzero(ok & (m["grupo"] != 1))
+    n = a.muestra or 8000
+    k = min(len(ctrl), n // 2)
+    idx = np.sort(np.concatenate([rng.choice(ctrl, k, replace=False),
+                                  rng.choice(resto, min(len(resto), n - k),
+                                             replace=False)]))
+    R = len(idx)
+    pos_de = np.full(len(m), -1, np.int64)
+    pos_de[idx] = np.arange(R)
+    # ventana por fila: palabras distintas de los ultimos max(N) emitidos antes
+    Nmax = max(VENTANA_N)
+    orden = np.lexsort((m["paso"], m["pedido"]))
+    win: list[tuple] = [None] * R
+    for p_ in np.unique(ped[idx]):
+        filas = orden[ped[orden] == p_]
+        hist: list[int] = []
+        for f in filas:
+            if pos_de[f] >= 0:
+                h = hist[-Nmax:]
+                ult: dict[int, int] = {}
+                cnts = {N: {} for N in VENTANA_N}
+                L = len(h)
+                for i, tok in enumerate(h):
+                    ult[tok] = L - 1 - i
+                    for N in VENTANA_N:
+                        if L - 1 - i < N:
+                            cnts[N][tok] = cnts[N].get(tok, 0) + 1
+                ids = np.fromiter(ult.keys(), np.int64, len(ult))
+                win[pos_de[f]] = (ids, np.fromiter(ult.values(), np.int64, len(ult)),
+                                  {N: np.array([cnts[N].get(int(t), 0) for t in ids],
+                                               np.int64) for N in VENTANA_N})
+            ne = int(m["n_emit"][f])
+            hist = (hist + [int(y) for y in lote["emit"][f, :ne] if y >= 0])[-Nmax:]
+    W = max(1, max(len(w[0]) for w in win))
+    wid = np.full((R, W), -1, np.int64)
+    wd = np.full((R, W), -1, np.int64)
+    wcnt = {N: np.zeros((R, W), np.int64) for N in VENTANA_N}
+    for r, (ids, d, cn) in enumerate(win):
+        wid[r, :len(ids)], wd[r, :len(ids)] = ids, d
+        for N in VENTANA_N:
+            wcnt[N][r, :len(ids)] = cn[N]
+    # logits de la cabeza servida: top-16 y los de las palabras de la ventana
+    t0 = time.time()
+    top_i = np.zeros((R, P, K), np.int64)
+    top_v = np.zeros((R, P, K), np.float32)
+    wv = np.full((R, P, W), -np.inf, np.float32)
+    for i in range(0, R, 32):
+        rr = np.arange(i, min(R, i + 32))
+        h = lote["h5"][idx[rr]]
+        lg = cab.logits(h.reshape(-1, h.shape[-1])).reshape(len(rr), P, -1)
+        v, k_ = torch.topk(lg, K, dim=-1)
+        top_i[rr], top_v[rr] = k_.numpy(), v.numpy()
+        g = torch.from_numpy(np.maximum(wid[rr], 0))[:, None, :].expand(-1, P, -1)
+        wv[rr] = np.where(wid[rr][:, None, :] >= 0, lg.gather(-1, g).numpy(),
+                          -np.inf)
+        if i // 32 % 50 == 0:
+            _fila(f"ventana: logits {i + len(rr)}/{R} filas "
+                  f"({time.time() - t0:.0f} s)")
+    en16 = np.zeros((R, P, W), bool)   # la palabra de la ventana ya esta en el top
+    for i in range(0, R, 256):
+        s = slice(i, i + 256)
+        en16[s] = (wid[s][:, None, :, None] == top_i[s][:, :, None, :]).any(-1)
+
+    def empujado(N, beta, forma):
+        w = beta * _pesos_ventana(forma, wd, wcnt[N], N)            # [R, W]
+        # top-16 empujado: los del top (empujados si estan en la ventana) y las
+        # palabras de la ventana que no estaban
+        b16 = np.zeros((R, P, K), np.float32)
+        for i in range(0, R, 256):
+            s = slice(i, i + 256)
+            eq = wid[s][:, None, None, :] == top_i[s][:, :, :, None]   # [r,P,K,W]
+            b16[s] = (eq * w[s][:, None, None, :]).sum(-1)
+        ids = np.concatenate([top_i, np.broadcast_to(wid[:, None, :], (R, P, W))],
+                             -1)
+        val = np.concatenate([top_v + b16, np.where(en16 | (w[:, None, :] <= 0),
+                                                    -np.inf, wv + w[:, None, :])],
+                             -1)
+        o = np.argsort(-val, -1, kind="stable")[..., :K]
+        return (np.take_along_axis(ids, o, -1),
+                np.take_along_axis(val, o, -1).astype(np.float32))
+
+    actual = {"c": top_i, "u": top_v}
+
+    def fn(filas, base):
+        r = pos_de[filas]
+        if base:
+            return top_i[r], top_v[r]
+        return actual["c"][r], actual["u"][r]
+
+    ctx.candidatos_fn = fn
+    elegida = np.zeros(len(m), bool)
+    elegida[idx] = True
+    dn = np.arange(P)[None] < m["n_prop"].astype(np.int64)[:, None]
+    r0 = Tx.evaluar(ctx, None, elegida, xt)["block"]
+    s0 = np.where(dn, r0, 0.0).sum(1)
+    # rechazos y aceptadas registradas en la muestra
+    na = m["n_acept"][idx].astype(np.int64)
+    npr = m["n_prop"][idx].astype(np.int64)
+    em = lote["emit"][idx][:, :P].astype(np.int64)
+    jj = np.arange(P)[None]
+    rech = (jj == na[:, None]) & (na[:, None] < npr[:, None]) & (em >= 0)
+    acep = (jj < na[:, None]) & (em >= 0)
+    in0 = (top_i == em[..., None]).any(-1)
+    grupos = {"todas": np.ones(R, bool), "control": m["grupo"][idx] == 1}
+    res: dict = {"filas": R, "control": int(k), "W": W, "variantes": {}}
+    _fila(f"ventana: {R} filas ({k} de control), ventana de hasta {W} palabras; "
+          f"la correcta esta en el top-16 emulado en {in0[rech].mean():.3f} de los "
+          f"rechazos y {in0[acep].mean():.3f} de las aceptadas")
+    betas = a.empujes or [0.5, 1.0, 2.0, 3.0]
+    ns = a.ventanas or list(VENTANA_N)
+    formas = a.ventana_formas or list(VENTANA_FORMAS)
+    for forma in formas:
+        for N in ns:
+            for beta in betas:
+                c2, u2 = empujado(N, beta, forma)
+                actual["c"], actual["u"] = c2, u2
+                r1 = Tx.evaluar(ctx, None, elegida, xt)["block"]
+                s1 = np.where(dn, r1, 0.0).sum(1)
+                in1 = (c2 == em[..., None]).any(-1)
+                clave = f"{forma}/N{N}/b{beta:g}"
+                d_v: dict = {}
+                for t, tn in enumerate(TRAMOS):
+                    for gn, gm in grupos.items():
+                        fs_r = (m["tramo"][idx] == t) & gm
+                        fs = np.zeros(len(m), bool)
+                        fs[idx[fs_r]] = True
+                        if not fs.any():
+                            continue
+                        d = Rp.dif_pareada(s1[fs], s0[fs], ped[fs])
+                        rr_, aa_ = rech[fs_r], acep[fs_r]
+                        x = {"ganancia": d,
+                             "por_posicion": [float(np.nanmean(r1[fs, j] - r0[fs, j]))
+                                              for j in range(P)],
+                             "entra": float((in1[fs_r] & ~in0[fs_r])[rr_].mean())
+                             if rr_.any() else None,
+                             "sale": float((~in1[fs_r] & in0[fs_r])[rr_].mean())
+                             if rr_.any() else None,
+                             "sale_aceptadas": float((~in1[fs_r] & in0[fs_r])[aa_]
+                                                     .mean()) if aa_.any() else None}
+                        d_v[f"{tn}/{gn}"] = x
+                        _fila(f"ventana {clave} {tn} {gn}: {_fd(d)}; rechazos: entra "
+                              f"{x['entra'] or 0:.3f} sale {x['sale'] or 0:.3f}; "
+                              f"aceptadas: sale {x['sale_aceptadas'] or 0:.4f}; pos "
+                              + " ".join(f"{v:+.3f}" for v in x["por_posicion"]))
+                res["variantes"][clave] = d_v
+    # la mejor por tramo (todas las filas)
+    for t, tn in enumerate(TRAMOS):
+        mejor = max(((k_, v[f"{tn}/todas"]["ganancia"]) for k_, v in
+                     res["variantes"].items() if f"{tn}/todas" in v
+                     and v[f"{tn}/todas"]["ganancia"].get("n")),
+                    key=lambda x: x[1]["dif"], default=None)
+        if mejor:
+            res.setdefault("mejor", {})[tn] = mejor[0]
+            _fila(f"ventana mejor {tn}: {mejor[0]} {_fd(mejor[1])}")
+    return res
+
+
 def adaptador(a) -> dict:
     from vivo import cabeza as C
 
@@ -2863,7 +3071,7 @@ def argumentos(argv=None):
                                      "posicion0", "rechazo", "aproximaciones",
                                      "validar", "calibrar", "real", "sesion",
                                      "filtros", "inversa", "cota", "fuera16",
-                                     "analisis", "memoria"))
+                                     "analisis", "memoria", "ventana"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.01,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,"
@@ -2915,6 +3123,10 @@ def argumentos(argv=None):
     ap.add_argument("--empujes", type=lambda s: [float(x) for x in s.split(",")],
                     default=None, help="memoria: empujones en log q (p. ej. "
                     "0.5,1,2) medidos con el juez")
+    ap.add_argument("--ventanas", type=lambda s: [int(x) for x in s.split(",")],
+                    default=None, help="ventana: N (tokens emitidos)")
+    ap.add_argument("--ventana-formas", type=lambda s: s.split(","), default=None,
+                    help="ventana: plano, decae, conteo")
     ap.add_argument("--sin-juez", action="store_true",
                     help="analisis: solo las cuentas, sin la cabeza")
     ap.add_argument("--fragmentos", default=None,
@@ -2992,7 +3204,7 @@ def main(argv=None) -> None:
            "real": real, "sesion": sesion,
            "filtros": filtros, "inversa": inversa,
            "cota": cota, "fuera16": fuera16, "analisis": analisis,
-           "memoria": memoria}[a.modo](a)
+           "memoria": memoria, "ventana": ventana}[a.modo](a)
     _sin_privados(res)
     res["segundos_total"] = time.time() - t0
     res["hilos"] = hilos

@@ -281,6 +281,21 @@ def variante(ctx: Contexto, estado: Estado | None, filas: np.ndarray, info: dict
             pb[con] = ctx.cabeza.selector(leer.bf16_a_f32(ctx.lote["h5"][fc]),
                                           c0, u0, ctx.anclas[fc])
             metodo[con] = 2
+    fn = getattr(ctx, "candidatos_fn", None)
+    if fn is not None:
+        # otra cabeza sobre el mismo h5 (p. ej. un empujon a los logits antes del
+        # top-16): fn(filas, base) -> (cand, unario); base = la misma emulacion sin
+        # el cambio (la base de la delta: el error de emular se cancela)
+        con = ctx.anclas[filas] >= 0
+        fc = filas[con]
+        if len(fc):
+            h0 = leer.bf16_a_f32(ctx.lote["h5"][fc])
+            an = ctx.anclas[fc]
+            c2, u2 = fn(fc, False)
+            c0, u0 = fn(fc, True)
+            cand[con], pares[con] = c2, ctx.cabeza.selector(h0, c2, u2, an)
+            cb[con], pb[con] = c0, ctx.cabeza.selector(h0, c0, u0, an)
+            metodo[con] = 2
     return tau, cand, pares, cb, pb, metodo
 
 
