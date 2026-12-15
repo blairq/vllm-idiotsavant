@@ -462,3 +462,14 @@ DFlash2 hoy es error al arrancar (`prefijo_q4.motivos`). Lo que falta, en orden:
   `ENGINE_ENV_SOURCE` del `.conf` (genesis = producción); `docs/env_setup.md` del repo
   `ai` dice que ese campo es «config muerta» y no lo es (`up.sh`, `shell.sh`,
   `rebuild.sh`). No se tocó ese documento.
+- Clave de administrador del engine de prueba (pendiente para el próximo reinicio,
+  aviso del revisor externo): hoy no hay `VLLM_ADMIN_API_KEY` y `require_admin_key`
+  acepta la clave común (`vllm/idiotsavant/api_auth.py:86-90`); la sesión aislada de
+  opencode recibe la común con la red abierta y podría mandar `POST /vivo/*`.
+  Propuesta: (1) en `ai/conf/engines/qwen4-35b-borradorvivo/.env` una línea
+  `VLLM_ADMIN_API_KEY=` con 64 hex nuevos, distinta de las demás, sin imprimirla;
+  (2) en su `docker-compose.yml`, tras `- VLLM_API_KEY=${VLLM_API_KEY:-}`, la línea
+  `- VLLM_ADMIN_API_KEY=${VLLM_ADMIN_API_KEY:-}`; (3) `vivo_engine` ya manda los
+  `POST /vivo/*` con esa clave si está (`clave_admin`, ae223ebb71, nunca corrió con
+  ella); (4) el controlador (`vivo/controlador.py`, lee `VLLM_API_KEY`) tiene que leer
+  la de administrador. El dashboard no cambia (solo GET con la común).
