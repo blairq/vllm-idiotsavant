@@ -259,7 +259,10 @@ def seguir_arranque(p: Panel) -> None:
         listo = {
             "pesos": len(f["pesos"]) >= 2,
             "compile": len(f["compile"]) >= 1 and len(f["grafos"]) >= 1,
-            "grafos": len(f["grafos"]) >= 2 and len(f["kv_tokens"]) >= 1,
+            # modelo y borrador en cada rango (4 lineas); con la API arriba ya
+            # terminaron todas. Con 2 la fila salia antes de las del borrador.
+            "grafos": ((len(f["grafos"]) >= 4 or bool(f["arriba"]))
+                       and len(f["kv_tokens"]) >= 1),
             "arriba": bool(f["arriba"]),
             "sano": e[1] == "healthy",
         }
