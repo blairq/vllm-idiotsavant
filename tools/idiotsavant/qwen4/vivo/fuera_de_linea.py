@@ -1105,9 +1105,11 @@ def ventana(a) -> dict:
     raras = a.raras or ["no"]
     dudas = a.dudas or [0.0]
     vidas = a.lista_vidas or []
+    pvidas = a.pares_vidas or []
     # historia por fila: lo emitido del pedido antes de esa fila, hasta H tokens
     # (la lista con vida media v mira 4 v hacia atras: lo anterior pesa < 6 %)
-    H = max([*ns, *(min(40000, 4 * v) for v in vidas)])
+    H = max([*ns, *(min(40000, 4 * v) for v in [*vidas, *pvidas])])
+    pares_sp: dict = {v: [] for v in pvidas}   # (fila, j, lugar, conteo)
     orden = np.lexsort((m["paso"], m["pedido"]))
     win: list[tuple] = [None] * R
     t0 = time.time()
@@ -1127,6 +1129,25 @@ def ventana(a) -> dict:
                     np.bincount(inv, minlength=nn),
                     {v: np.bincount(inv, 0.5 ** (np.arange(len(hr)) / v),
                                     minlength=nn) for v in vidas})
+                if pvidas and len(hr) > 1:
+                    # pares (anterior -> siguiente) de la historia; la anterior en
+                    # la posicion j es la del texto emitido (i0 + j - 1)
+                    hc = hr[::-1]
+                    edad = np.arange(len(hc) - 2, -1, -1)
+                    lugar = inv[::-1][1:]
+                    for j in range(P):
+                        if not 0 <= i0 + j - 1 < len(texto):
+                            continue
+                        sel = hc[:-1] == texto[i0 + j - 1]
+                        if not sel.any():
+                            continue
+                        for v in pvidas:
+                            cnt = np.bincount(lugar[sel], 0.5 ** (edad[sel] / v),
+                                              minlength=nn)
+                            nz = np.flatnonzero(cnt)
+                            pares_sp[v].append((np.full(len(nz), pos_de[f]),
+                                                np.full(len(nz), j), nz,
+                                                cnt[nz].astype(np.float32)))
             i0 += int((lote["emit"][f, :int(m["n_emit"][f])] >= 0).sum())
     W = max(1, max(len(w[0]) for w in win))
     wid = np.full((R, W), -1, np.int64)
@@ -1142,6 +1163,14 @@ def ventana(a) -> dict:
         for v in vidas:
             wsc[v][r, :n_] = sc[v]
     del win
+    cpar = {}
+    for v in pvidas:
+        cpar[v] = np.zeros((R, P, W), np.float32)
+        if pares_sp[v]:
+            r_, j_, l_, c_ = (np.concatenate(x) for x in zip(*pares_sp[v],
+                                                              strict=True))
+            cpar[v][r_, j_, l_] = c_
+    del pares_sp
     _fila(f"ventana: historia de hasta {H} tokens por fila, {W} palabras distintas "
           f"como maximo ({time.time() - t0:.0f} s)")
     # logits de la cabeza servida: top-16 y los de las palabras de la ventana
@@ -1205,7 +1234,7 @@ def ventana(a) -> dict:
         sc = np.where(wid >= 0, wsc[vida], 0.0).astype(np.float32)
         if min2:
             sc = np.where(wtot >= 2, sc, 0.0).astype(np.float32)
-        if W > X:
+        if 0 < X < W:
             kth = np.partition(sc, W - X, axis=1)[:, W - X:W - X + 1]
             sc = np.where(sc >= kth, sc, 0.0).astype(np.float32)
         if forma == "plano":
@@ -1221,7 +1250,8 @@ def ventana(a) -> dict:
         for i in range(0, R, 128):
             s = slice(i, i + 128)
             n_ = len(wid[s])
-            ws = np.broadcast_to(w[s][:, None, :], (n_, P, W))
+            ws = (w[s] if w.ndim == 3
+                  else np.broadcast_to(w[s][:, None, :], (n_, P, W)))
             if duda:
                 ws = ws * (p1[s] < duda)[:, :, None]
             tw = top_w[s]
@@ -1298,15 +1328,39 @@ def ventana(a) -> dict:
         for X in a.lista_x or [50, 200, 1000]:
             for lf in a.lista_formas or ["plano", "tope"]:
                 for b in betas:
-                    for ra in [*raras, "min2"]:
+                    for ra in [*raras, *(["min2"] if a.lista_min2 else [])]:
                         min2 = ra == "min2"
                         rr_ = "no" if min2 else ra
                         combos.append((
-                            f"lista/v{v}/X{X}/{lf}/b{b:g}" + (f"/{ra}" if ra != "no"
-                                                              else ""),
+                            f"lista/v{v}/X{X or 'todo'}/{lf}/b{b:g}"
+                            + (f"/{ra}" if ra != "no" else ""),
                             lambda v=v, X=X, lf=lf, b=b, m2=min2, r_=rr_: b
                             * peso_lista(v, X, lf, m2) * peso_raras(r_), 0.0,
                             nombre(formas[0], max(ns), b, "no", 0.0)))
+    por_clave = {c_[0]: c_ for c_ in combos}
+    for C in a.pares_con or []:
+        if C not in por_clave:
+            raise SystemExit(f"--pares-con {C}: no esta entre las combinaciones")
+
+    def peso_pares(v, norma, b2, con):
+        c_ = cpar[v]
+        if norma == "frac":
+            w = c_ / np.maximum(c_.sum(-1, keepdims=True), 1e-12)
+        else:
+            w = np.minimum(c_, 3.0) / 3.0
+        w = (b2 * w).astype(np.float32)
+        if con:
+            w += por_clave[con][1]()[:, None, :]
+        return w
+
+    for v in pvidas:
+        for norma in ("frac", "tope"):
+            for b2 in a.empujes_pares or [0.5, 1.0, 2.0, 3.0]:
+                for con in [None, *(a.pares_con or [])]:
+                    combos.append((
+                        (f"{con}+" if con else "") + f"pares/v{v}/{norma}/b{b2:g}",
+                        lambda v=v, n_=norma, b2=b2, c_=con: peso_pares(v, n_, b2, c_),
+                        0.0, con or ""))
     _fila(f"ventana: {len(combos)} combinaciones")
     refs: dict = {}
     t0 = time.time()
@@ -1370,6 +1424,29 @@ def ventana(a) -> dict:
     return res
 
 
+PARES_VIDA = 1000
+
+
+def _pares_cont(ta: np.ndarray, k: int, vida: int = PARES_VIDA) -> np.ndarray:
+    """Las continuaciones conocidas de ``ta[k-1]`` en ``ta[:k]`` (ultimos 4 vida
+    tokens), de mayor a menor conteo con vida media ``vida`` tokens."""
+    if k < 2:
+        return np.zeros(0, np.int64)
+    h = ta[max(0, k - 4 * vida):k]
+    sel = np.flatnonzero(h[:-1] == h[-1])
+    if not len(sel):
+        return np.zeros(0, np.int64)
+    sig = h[sel + 1]
+    ids, inv = np.unique(sig, return_inverse=True)
+    cnt = np.bincount(inv, 0.5 ** ((len(h) - 2 - sel) / vida))
+    return ids[np.argsort(-cnt, kind="stable")]
+
+
+def _par_top1(ta: np.ndarray, k: int) -> int:
+    c_ = _pares_cont(ta, k)
+    return int(c_[0]) if len(c_) else -1
+
+
 def rama(a) -> dict:
     """Techo de un arbol de dos ramas, POR COINCIDENCIA DE PALABRAS (no la regla
     de rechazo con varios borradores; ignora el costo de verificar el doble): la
@@ -1381,7 +1458,11 @@ def rama(a) -> dict:
     (``emit[j]``); despues, sobre el texto emitido que sigue, el n-grama encadenado
     (misma ventana) sigue mientras acierte, hasta la ultima posicion del bloque.
     Tokens extra del paso = largo de esa racha. Contexto: lo emitido del pedido
-    hasta el paso anterior mas lo aceptado en este. Nacer en todas las posiciones
+    hasta el paso anterior mas lo aceptado en este. Ademas ``par_topN``: las N
+    continuaciones mas frecuentes de la palabra anterior (pares con conteo que
+    decae, ``_pares_cont``) que no sean la rechazada, una rama por cada una (N + 1
+    ramas en total); la racha sigue con la continuacion mas frecuente del par.
+    Nacer en todas las posiciones
     no suma: en una posicion aceptada la alternativa es distinta de la palabra
     aceptada, que es la emitida, y nunca coincide."""
     c = _corrida(a)
@@ -1439,6 +1520,7 @@ def rama(a) -> dict:
         if p_ < 0:
             continue
         texto = textos[int(p_)]
+        ta = np.asarray(texto, np.int64)
         for f in orden[ped[orden] == p_]:
             f = int(f)
             tn = TRAMOS[int(m["tramo"][f])]
@@ -1452,24 +1534,33 @@ def rama(a) -> dict:
             if x < 0:
                 continue
             ctx_ = texto[:i0 + j]          # emitido antes + aceptado en este paso
+            rech = int(lote["borr"][f, j])
+            props: dict = {}
             for W in (128, 512):
-                props = {"ngrama": _ngrama(ctx_[-W:]), "ventana_max": vmax[f, W]}
-                for nom, w in props.items():
-                    acierta = w == x
-                    racha = 0
-                    if acierta:
-                        racha = 1
-                        k = i0 + j + 1
-                        while j + racha < P and k < len(texto):
-                            if _ngrama(texto[max(0, k - W):k]) != texto[k]:
-                                break
-                            racha += 1
-                            k += 1
-                    for pos in ("todas", f"p{j}"):
-                        base = (tn, f"{nom}_w{W}", pos)
-                        sumar((*base, "acierta"), acierta)
-                        sumar((*base, "extra"), racha)
-                        sumar((*base, "no_propone"), w < 0)
+                props[f"ngrama_w{W}"] = ([_ngrama(ctx_[-W:])], lambda k, W=W, t_=texto:
+                                         _ngrama(t_[max(0, k - W):k]))
+                props[f"ventana_max_w{W}"] = ([vmax[f, W]], props[f"ngrama_w{W}"][1])
+            cont = _pares_cont(ta, i0 + j)
+            cont = cont[cont != rech]
+            for n_ in (1, 2, 3):
+                props[f"par_top{n_}"] = (list(cont[:n_]) or [-1],
+                                         lambda k, ta=ta: _par_top1(ta, k))
+            for nom, (ws_, sigue) in props.items():
+                acierta = x in ws_
+                racha = 0
+                if acierta:
+                    racha = 1
+                    k = i0 + j + 1
+                    while j + racha < P and k < len(texto):
+                        if sigue(k) != texto[k]:
+                            break
+                        racha += 1
+                        k += 1
+                for pos in ("todas", f"p{j}"):
+                    base = (tn, nom, pos)
+                    sumar((*base, "acierta"), acierta)
+                    sumar((*base, "extra"), racha)
+                    sumar((*base, "no_propone"), ws_[0] < 0)
     res: dict = {"aviso": "techo por coincidencia de palabras; no es la regla de "
                  "rechazo con varios borradores e ignora el costo de verificar el "
                  "doble de tokens; la captura no tiene la entrada, solo lo generado",
@@ -3387,6 +3478,16 @@ def argumentos(argv=None):
                     default=None, help="ventana: largo de la lista (50,200,1000)")
     ap.add_argument("--lista-formas", type=lambda s: s.split(","), default=None,
                     help="ventana: plano, tope")
+    ap.add_argument("--lista-min2", action="store_true",
+                    help="ventana: tambien la lista solo con palabras vistas 2 veces")
+    ap.add_argument("--pares-vidas", type=lambda s: [int(x) for x in s.split(",")],
+                    default=None, help="ventana: pares anterior -> siguiente con "
+                    "conteo que decae, vidas medias en tokens")
+    ap.add_argument("--empujes-pares", type=lambda s: [float(x) for x in
+                                                       s.split(",")],
+                    default=None, help="ventana: beta2 de los pares")
+    ap.add_argument("--pares-con", type=lambda s: s.split(","), default=None,
+                    help="ventana: claves de combinaciones a sumar a los pares")
     ap.add_argument("--sin-juez", action="store_true",
                     help="analisis: solo las cuentas, sin la cabeza")
     ap.add_argument("--fragmentos", default=None,
