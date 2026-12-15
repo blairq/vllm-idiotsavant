@@ -262,8 +262,13 @@ class Corrida:
         return self.lote(nombres=("meta",), opcionales=False)
 
     def completar(self, lote: Lote, nombres=PASOS) -> Lote:
-        """Trae los arreglos ``nombres`` de las filas de ``lote`` (por su origen)."""
+        """Trae los arreglos ``nombres`` de las filas de ``lote`` (por su origen),
+        mas los ``OPCIONALES`` que tengan todos sus fragmentos."""
         frs = {f.numero: f for f in self.fragmentos()}
+        nums = [int(n) for n in np.unique(lote.origen[:, 0])]
+        nombres = list(nombres) + [
+            k for k in OPCIONALES if k not in nombres
+            and (k in lote.datos or (nums and all(frs[n].tiene(k) for n in nums)))]
         datos = {}
         for k in nombres:
             if k in lote.datos:

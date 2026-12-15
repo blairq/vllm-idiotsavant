@@ -32,9 +32,10 @@ validacion lo pide.
 
 Cada ``publicar_s``: la mejor version; si su distancia a la vigente (cambio relativo
 medio de ``h'`` sobre filas de prueba) pasa ``tope_distancia`` se acerca a la vigente
-hasta el tope. Regla: NUNCA se propone una version cuya perdida de validacion no
-baje la de la vigente (sin capa si no hay) en ``mejora_min`` relativo; si no, se
-avisa con el motivo y nada mas. La propuesta se escribe en
+hasta el tope. Regla: se propone solo si el juez del texto emitido (``texto``) en
+las filas de validacion, apareado contra la vigente (sin capa si no hay), da el
+limite inferior del IC por encima de ``margen_juez``; si no, se avisa con el motivo
+y nada mas. La perdida sustituta sigue para entrenar y para la parada temprana. La propuesta se escribe en
 ``<salida>/capas/<tramo>/vNNNNNN.safetensors`` (claves ``A``, ``B``) y se mide en
 sombra con el reproductor sobre los apartados, apareada contra sin capa, en cada
 alfa de ``gradas`` (los de la escalera del vigia): valor, intervalo y ESS por grada.
@@ -127,6 +128,8 @@ class AdaptadorRapido(Algoritmo):
         self.evaluar_cada = max(1, int(c.get("evaluar_cada", 10)))
         self.paciencia = int(c.get("paciencia", 3))
         self.mejora_min = float(c.get("mejora_min", 0.002))
+        # limite inferior del IC del juez en validacion para proponer
+        self.margen_juez = float(c.get("margen_juez", 0.0))
         self.decaimiento = float(c.get("decaimiento", 0.01))
         self.gradas = sorted(float(a) for a in c.get("gradas",
                                                      [0.1, 0.25, 0.5, 1.0]))
@@ -352,18 +355,25 @@ class AdaptadorRapido(Algoritmo):
             info["acercada"] = lam
             dist = self._distancia(v.lote, prueba, A, B_, tr)
         info["distancia"] = dist
-        # regla: nunca se propone una version que no mejore la validacion de la
-        # vigente (sin capa si no hay vigente)
+        # regla: se propone solo si el juez del texto emitido, en las filas de
+        # validacion (apareado contra la vigente, o sin capa si no hay), da el
+        # limite inferior del IC por encima de ``margen_juez``. La perdida queda
+        # para la parada temprana (barata) y como dato.
         vig = tr.vigente or (np.zeros_like(A), np.zeros_like(B_))
         val_vig = self._val(t, v, ctx, valid, tau, *vig)
         val_nueva = self._val(t, v, ctx, valid, tau, A, B_)
+        juez = self._juez(t, v, ctx, valid, estado, vig, (A, B_))
         info["validacion"] = {"vigente": val_vig, "nueva": val_nueva,
-                              "filas": int(len(valid))}
-        if not val_nueva < val_vig * (1 - self.mejora_min):
+                              "filas": int(len(valid)), "juez": juez}
+        if not (juez.get("n") and juez["ic95"][0] > self.margen_juez):
             info["publicada"] = False
-            info["motivo"] = (f"adaptador_rapido {TRAMOS[t]}: no se propone, la "
-                              f"validacion no mejora ({val_nueva:.4f} contra "
-                              f"{val_vig:.4f} de la vigente)")
+            info["motivo"] = (
+                f"adaptador_rapido {TRAMOS[t]}: no se propone, el juez en "
+                f"validacion da " + (f"{juez['dif']:+.4f} [{juez['ic95'][0]:+.4f}, "
+                                     f"{juez['ic95'][1]:+.4f}]" if juez.get("n")
+                                     else "sin filas con texto completo")
+                + f" contra la vigente (hace falta limite inferior > "
+                f"{self.margen_juez:g}); perdida {val_nueva:.4f} contra {val_vig:.4f}")
             self.publicadas.append({"t": v.t1, "tramo": TRAMOS[t], **info})
             return [self._externo(t, tr, seg, info)]
         tr.version += 1
@@ -378,6 +388,25 @@ class AdaptadorRapido(Algoritmo):
             info["motivo"] = f"apartados {len(sombra)} < {self.min_sombra}: sin sombra"
         self.publicadas.append({"t": v.t1, "tramo": TRAMOS[t], **info})
         return [self._externo(t, tr, seg, info)]
+
+    def _juez(self, t, v, ctx, filas, estado, vig, nueva) -> dict:
+        """El juez del texto emitido en ``filas``: la capa ``nueva`` contra ``vig``,
+        las dos a alfa 1 y con la tau vigente, apareado por fila."""
+        ctx.cabeza = self.entorno.cabeza()
+        ctx.vocab = self.entorno.vocab
+        sel = np.zeros(len(v.lote), bool)
+        sel[filas] = True
+        sel &= ctx.anclas >= 0
+        sumas = []
+        for A_, B_ in (vig, nueva):
+            e = Estado(estado.posiciones)
+            e.tau_tramo = estado.tau_tramo.copy()
+            e.pesos[1 + t] = (A_, B_)
+            e.ranura_tramo[t] = 1 + t
+            e.alfa_tramo[t] = 1.0
+            sumas.append(ctx.suma_texto(e, sel))
+        return Rp.dif_pareada(sumas[1][sel], sumas[0][sel],
+                              v.lote.meta["pedido"][sel])
 
     def _sombra(self, t, v, ctx, sombra, estado, A, B_) -> dict:
         """La capa contra sin capa en los apartados, en cada grada de alfa: valor

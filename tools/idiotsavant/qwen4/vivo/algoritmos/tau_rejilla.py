@@ -59,15 +59,15 @@ def candidatos(actual: np.ndarray, paso: float, forma: str, lo: float,
 
 
 def pasa(dif: dict, concl: bool, margen: float, exigir_ic: bool, k: int) -> bool:
-    """Concluyente, gana ``margen`` y (con ``exigir_ic``) el limite inferior con
-    Bonferroni por ``k`` comparaciones es positivo."""
+    """Concluyente, gana ``margen`` y (con ``exigir_ic``) el limite inferior del IC
+    con Bonferroni por ``k`` comparaciones supera ``margen``."""
     if not concl or not dif.get("n") or dif["dif"] < margen:
         return False
     if not exigir_ic:
         return True
     se = (dif["ic95"][1] - dif["ic95"][0]) / (2 * 1.959964)
     z = NormalDist().inv_cdf(1 - 0.05 / (2 * max(k, 1)))
-    return dif["dif"] - z * se > 0
+    return dif["dif"] - z * se > margen
 
 
 class TauRejilla(Algoritmo):

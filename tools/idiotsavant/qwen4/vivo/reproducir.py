@@ -68,6 +68,9 @@ class Res:
     # calculo (filas sin evaluar: lo realizado)
     el_imp: np.ndarray | None = None        # [N] autonormalizado por tramo
     ess: dict | None = None                 # {tramo: n, ess, recortadas, ...}
+    # juez del texto emitido (``texto.evaluar``, regla block): sum_j P(L > j | x*)
+    # por fila; nan donde el texto no esta completo
+    el_texto: np.ndarray | None = None
 
     def cota(self, nombre: str) -> np.ndarray:
         """E[L] con ``truncar``, ``reusar`` o ``importancia``."""
@@ -78,6 +81,10 @@ class Res:
         if nombre == "importancia":
             # sin calcular = lo realizado (evaluar_real): ahi las tres son exactas
             return self.el if self.el_imp is None else self.el_imp
+        if nombre == "texto":
+            if self.el_texto is None:
+                raise ValueError("cota texto: sin calcular (Contexto.juez = False)")
+            return self.el_texto
         raise ValueError(f"cota {nombre!r}: {', '.join(COTAS)}")
 
     def concluyente(self, tramos=None) -> bool:
@@ -91,7 +98,10 @@ class Res:
 # P(L >= j) = sum min(p(x_1..j), q(x_1..j)), que la regla block NO cumple (por
 # enumeracion exhaustiva, V = 3 y P = 2 y 3: hasta 0,156 de diferencia con la forma
 # cerrada; y en la sintetica "sin cambios" daba +0,08 y +0,12 sobre lo real).
-COTAS = ("truncar", "reusar", "importancia")
+# "texto" es el juez principal (variante contra lo registrado sobre el mismo texto
+# emitido: sin ruido del sorteo; calibrado contra la verdad del generador,
+# conservador: 0,85-0,9 de la ganancia en efectos chicos); las otras, secundarias.
+COTAS = ("truncar", "reusar", "importancia", "texto")
 # Tope del peso de importancia (recorte) y tamano efectivo minimo: [reproductor]
 # de algoritmos.toml.
 TOPE_PESO, MIN_ESS, MIN_ESS_FRAC = 20.0, 200.0, 0.05
@@ -136,6 +146,29 @@ class Contexto:
         self.anclas = anclas(self.meta, lote["emit"]) if anclas_ is None else anclas_
         self.cabeza = cabeza
         self.vocab = vocab
+        # el juez del texto emitido (cota "texto") en evaluar_real y evaluar
+        self.juez = True
+        self._xt = None
+
+    def texto_emitido(self):
+        """(x, logp, fin) de ``texto.texto``, una vez por contexto."""
+        if self._xt is None:
+            from vivo import texto as T
+
+            self._xt = T.texto(self)
+        return self._xt
+
+    def suma_texto(self, estado, sel: np.ndarray) -> np.ndarray:
+        """[N] sum_j P(L > j | x*) con la regla block para ``estado`` en las filas
+        ``sel`` (nan fuera de ``sel`` y donde el texto no esta completo)."""
+        from vivo import texto as T
+
+        r = T.evaluar(self, estado, sel, self.texto_emitido())
+        P = r["block"].shape[1]
+        dentro = np.arange(P)[None] < self.meta["n_prop"][:, None]
+        out = np.where(dentro, r["block"], 0.0).sum(1)
+        out[~sel] = np.nan
+        return out
 
     def __len__(self) -> int:
         return len(self.meta)
@@ -149,8 +182,11 @@ def evaluar_real(ctx: Contexto) -> Res:
     a = B.aceptacion(ctx.obj, filas, lote["borr"].astype(np.int64),
                      lote["cand"].astype(np.int64), logq, ctx.meta["n_prop"],
                      ctx.greedy)
+    el_tx = None
+    if ctx.juez:
+        el_tx = ctx.suma_texto(None, ctx.valido & (ctx.meta["pedido"] >= 0))
     return Res(a["truncar"][0], a["reusar"][0], a["truncar"][1], np.zeros(N),
-               np.zeros(N, np.int64))
+               np.zeros(N, np.int64), el_texto=el_tx)
 
 
 def _extra(lote, filas):
@@ -271,7 +307,13 @@ def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
         dv[filas] = (div < NP).mean(0)
     el_imp, ess = _autonormalizar(ctx, vivo, peso, el_v, base.el)
     info["importancia"] = ess
-    return Res(el, elr, pm, dv, met, el_imp, ess), info
+    el_tx = None
+    if ctx.juez and base.el_texto is not None:
+        el_tx = base.el_texto.copy()
+        sel_tx = vivo & (m["pedido"] >= 0)
+        if sel_tx.any():
+            el_tx[sel_tx] = ctx.suma_texto(estado, sel_tx)[sel_tx]
+    return Res(el, elr, pm, dv, met, el_imp, ess, el_tx), info
 
 
 def _valor(ids, val, tok):
@@ -368,7 +410,12 @@ def _autonormalizar(ctx: Contexto, vivo, peso, el_v, el_base):
 
 def dif_pareada(a: np.ndarray, b: np.ndarray, grupos: np.ndarray) -> dict:
     """Media de ``a - b`` con intervalo del 95 % (error agrupado por ``grupos``:
-    filas del mismo pedido no son independientes; pedido -1 = cada fila sola)."""
+    filas del mismo pedido no son independientes; pedido -1 = cada fila sola). Los
+    pares con nan (el juez sin texto completo) quedan afuera."""
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    ok = ~(np.isnan(a) | np.isnan(b))
+    if not ok.all():
+        a, b, grupos = a[ok], b[ok], np.asarray(grupos)[ok]
     d = np.asarray(a, np.float64) - np.asarray(b, np.float64)
     n = len(d)
     if n == 0:

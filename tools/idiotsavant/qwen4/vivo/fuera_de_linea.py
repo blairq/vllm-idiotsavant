@@ -61,18 +61,22 @@ def _tau_registrada(m, P) -> tuple[np.ndarray, dict]:
     return out, aparte
 
 
-def _dif(r1, r0, sel, ped, tn, k="importancia") -> dict:
+def _dif(r1, r0, sel, ped, tn, k="texto") -> dict:
     d = Rp.dif_pareada(r1.cota(k)[sel], r0.cota(k)[sel], ped[sel])
     e = (r1.ess or {}).get(tn, {})
-    d.update({"ess": e.get("ess"), "concluyente": bool(e.get("concluyente"))})
+    # el juez del texto no tiene pesos: siempre concluye (su IC es el que decide);
+    # el ESS que se informa es el de importancia (secundaria)
+    d.update({"cota": k, "ess": e.get("ess"),
+              "concluyente": True if k == "texto" else bool(e.get("concluyente"))})
     return d
 
 
 def _fmt(d) -> str:
     if not d.get("n"):
         return "sin pasos"
-    return (f"{d['dif']:+.4f} [{d['ic95'][0]:+.4f}, {d['ic95'][1]:+.4f}] ESS "
-            f"{d['ess']}/{d['n']}" + ("" if d["concluyente"] else " NO CONCLUYENTE"))
+    return (f"{d['dif']:+.4f} [{d['ic95'][0]:+.4f}, {d['ic95'][1]:+.4f}] "
+            f"({d.get('cota', '?')}; ESS de importancia {d['ess']}/{d['n']})"
+            + ("" if d["concluyente"] else " NO CONCLUYENTE"))
 
 
 def _cuentas(info) -> dict:
@@ -199,7 +203,7 @@ def _entrenar(a, v_ent, cab, salida, rango, P, nombre):
                 "pasos_por_tanda": max(1, a.pasos // a.tandas),
                 "max_filas": len(v_ent.lote) + 1,
                 **({"paciencia": a.paciencia} if a.paciencia is not None else {})})
-    ent = Entorno(salida / nombre, lambda: cab, semilla=a.semilla, cota="importancia")
+    ent = Entorno(salida / nombre, lambda: cab, semilla=a.semilla, cota="texto")
     alg = crear("adaptador_rapido", {"adaptador_rapido": cfg}, ent)
     for t in range(NT):
         alg._tramo(t).ultimo_publicado = np.inf
@@ -260,8 +264,8 @@ def _juzgar(alg, t, ctx, v_pru, A, B_, gradas, descomponer: bool) -> dict:
     partes = {}
     for nom, msk in (("conjunto_igual", sel & ~cambia), ("conjunto_cambia",
                                                           sel & cambia)):
-        partes[nom] = Rp.dif_pareada(r1.cota("importancia")[msk],
-                                     r0.cota("importancia")[msk], ped[msk])
+        partes[nom] = Rp.dif_pareada(r1.cota("texto")[msk],
+                                     r0.cota("texto")[msk], ped[msk])
         partes[nom]["fraccion"] = float(msk.sum() / max(sel.sum(), 1))
     ctx.sin_nuevos = True
     try:
@@ -775,6 +779,11 @@ def rechazo(a) -> dict:
     n = m["n_prop"].astype(np.int64)
     greedy = m["temp"] == 0
     sel = (n > 0) & ~greedy
+    # filas sin lo del kernel (nan en c): afuera, contadas
+    dentro0 = np.arange(d["rch_c"].shape[1])[None] < n[:, None]
+    sin_rch = sel & (np.isnan(d["rch_c"]) & dentro0).any(1)
+    res["sin_rch"] = int(sin_rch.sum())
+    sel &= ~sin_rch
     cK = d["rch_c"].astype(np.float64)[sel]
     RK = d["rch_r"].astype(np.float64)[sel]
     uK = d["rch_u"].astype(np.float64)[sel]
@@ -789,9 +798,10 @@ def rechazo(a) -> dict:
                     "ejemplos": [{"origen": lote.origen[filas_sel[i]].tolist(),
                                   "largo": int(largo[i]), "n_acept": int(real[i])}
                                  for i in malas[:5]]}
-    _fila(f"rechazo regla: con c, R y u del kernel, largo = n_acept en "
+    _fila(f"rechazo regla: con c, R y u del kernel, L = n_acept en "
           f"{len(largo) - len(malas)}/{len(largo)} filas; discrepancias {len(malas)} "
-          f"{res['regla']['ejemplos']}; greedy fuera {res['regla']['greedy_fuera']}")
+          f"{res['regla']['ejemplos']}; greedy fuera {res['regla']['greedy_fuera']}; "
+          f"sin rch_* (afuera) {res['sin_rch']}")
     # nuestra c y nuestra R (las del reproductor, sin cambios)
     P = lote["borr"].shape[1]
     filas = filas_sel
@@ -1143,11 +1153,18 @@ def calibrar(a) -> dict:
     return res
 
 
+def real(a) -> dict:
+    """Validacion del juez en una corrida real con lo que registra el rechazo: en
+    una sola pasada ``rechazo``, ``posicion0`` y ``texto`` sin cambios."""
+    return {"rechazo": rechazo(a), "posicion0": posicion0(a),
+            "texto": texto_modo(a)}
+
+
 def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
                                      "posicion0", "rechazo", "aproximaciones",
-                                     "validar", "calibrar"))
+                                     "validar", "calibrar", "real"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
@@ -1193,7 +1210,8 @@ def main(argv=None) -> None:
     res = {"rejilla": rejilla, "adaptador": adaptador, "juzgar": juzgar,
            "texto": texto_modo, "posicion0": posicion0,
            "rechazo": rechazo, "aproximaciones": aproximaciones,
-           "validar": validar, "calibrar": calibrar}[a.modo](a)
+           "validar": validar, "calibrar": calibrar,
+           "real": real}[a.modo](a)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)

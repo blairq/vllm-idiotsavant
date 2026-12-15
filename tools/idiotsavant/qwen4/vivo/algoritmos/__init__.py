@@ -53,9 +53,9 @@ class Entorno:
     semilla: int = 0
     tau_orden: str = "despues"
     vocab: str = "reducido"
-    # cota de los aceptados de una variante que se aparta del token realizado:
-    # "truncar" (cota baja; default) o "reusar" (filas del modelo de lo realizado)
-    cota: str = "truncar"
+    # estimador de los aceptados de una variante: "texto" (el juez del texto
+    # emitido, principal), "importancia", "truncar" (cota baja) o "reusar"
+    cota: str = "texto"
     _cabeza: object = field(default=None, repr=False)
 
     def cabeza(self):

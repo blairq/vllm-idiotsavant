@@ -355,6 +355,9 @@ def simular(a) -> dict:
     anc_all = anclas(meta_all, emit_all)
     _imprimir(f"simular {c.ruta.name}: {len(meta_all)} filas, ventanas de {cada:.0f} "
               f"s, algoritmos {a.algoritmos}, {mc} muestras")
+    # lo observado por fila (vigia, serie) no puede esperar el texto que sigue: el
+    # juez del texto decide la politica, la serie usa truncar
+    serie = "truncar" if a.cota == "texto" else a.cota
     acum: dict = {}
     pol, base, real, metas = [], [], [], []
     n_ord = 0
@@ -371,9 +374,9 @@ def simular(a) -> dict:
         tr = m["tramo"].astype(np.int64)
         alfa = np.where((m["grupo"] == 0) & (r_pol.metodo == 2),
                         estado.alfa_tramo[tr], 0.0)
-        v = Ventana(t0, t1, lote, r_pol.cota(a.cota), alfa, anc_all[idx])
+        v = Ventana(t0, t1, lote, r_pol.cota(serie), alfa, anc_all[idx])
         val = np.arange(len(m))[m["n_prop"] > 0]
-        fila = Rp.valores_serie(m, r_pol.cota(a.cota), r_pol.pmayor, val, acum,
+        fila = Rp.valores_serie(m, r_pol.cota(serie), r_pol.pmayor, val, acum,
                                 estado)
         for k, x in estado.externo.items():
             o_, t_ = k.split("/")
@@ -453,7 +456,7 @@ def argumentos(argv=None):
     ap.add_argument("--simular", default=None, metavar="CORRIDA")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--tau-orden", choices=("despues", "antes"), default="despues")
-    ap.add_argument("--cota", choices=Rp.COTAS, default="truncar",
+    ap.add_argument("--cota", choices=Rp.COTAS, default="texto",
                     help="aceptados de una variante que se aparta de lo realizado")
     ap.add_argument("--vocab", choices=("reducido", "completo"), default="reducido")
     ap.add_argument("--modelo", default=None)
