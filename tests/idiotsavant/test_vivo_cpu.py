@@ -539,14 +539,29 @@ def test_metricas_y_planificador(vivo_env):
     # info: medidor con codigo y rama (lo que lee el tablero), no el tipo Info
     from vllm.idiotsavant.vivo import corrida
 
+    from prometheus_client.parser import text_string_to_metric_families
+
+    # (nombre de la muestra, etiquetas) -> valor, sin depender del orden del texto
+    muestras = {(s_.name, tuple(sorted(s_.labels.items()))): s_.value
+                for fam in text_string_to_metric_families(texto)
+                for s_ in fam.samples}
+
+    def valor(nombre: str, **et) -> float | None:
+        return muestras.get((PREFIJO + nombre, tuple(sorted(et.items()))))
+
+    PREFIJO = "vllm:q4_vivo_"
     codigo, rama = corrida.codigo()
-    assert f'vllm:q4_vivo_info{{codigo="{codigo}",rama="{rama}"}} 1.0' in texto
+    assert valor("info", codigo=codigo, rama=rama) == 1.0
     assert "_info_info" not in texto
-    assert ('vllm:q4_vivo_pasos_total{tramo="pensamiento",grupo="control"} 1.0'
-            in texto)
-    assert 'vllm:q4_vivo_temperatura{tramo="herramienta",posicion="4"} 1.0' in texto
-    assert 'vllm:q4_vivo_ordenes_total{tipo="captura"} 1.0' in texto
-    assert "vllm:q4_vivo_captura_cola 4.0" in texto
+    assert valor("pasos_total", tramo="pensamiento", grupo="control") == 1.0
+    assert valor("pasos_total", tramo="pensamiento", grupo="vivo") == 0.0
+    assert valor("aceptados_pos_total", tramo="pensamiento", grupo="control",
+                 posicion="2") == 1.0
+    assert valor("tokens_total", tramo="herramienta") == 1.0
+    assert valor("temperatura", tramo="herramienta", posicion="4") == 1.0
+    assert valor("ordenes_total", tipo="captura") == 1.0
+    assert valor("captura_descartes_total", motivo="cola") == 1.0
+    assert valor("captura_cola") == 4.0
     foto = prom.foto()
     assert foto["pasos{tramo=pensamiento,grupo=control}"] == 1
     assert foto["captura_descartes{motivo=cola}"] == 1
