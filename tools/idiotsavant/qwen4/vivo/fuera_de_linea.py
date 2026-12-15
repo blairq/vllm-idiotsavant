@@ -1537,6 +1537,59 @@ def filtros(a) -> dict:
     return res
 
 
+def inversa(a) -> dict:
+    """Una captura con tau aplicada: ``rechazo`` (la regla del kernel con c, R, u
+    registrados y nuestra q con la tau registrada), el juez sin cambios contra lo
+    real, el control identico (la tau registrada del tramo como variante: 0 exacto
+    en las filas que la tienen) y tau uniforme de ``--taus-uniformes`` contra lo
+    registrado por tramo (con 1: volver a sin tau)."""
+    from vivo import texto as T
+
+    res: dict = {"rechazo": rechazo(a)}
+    c = _corrida(a)
+    P = c.posiciones
+    lote = c.lote(Rp.SIN_H5)
+    m = lote.meta
+    ctx = Rp.Contexto(lote, a.tau_orden)
+    xt = T.texto(ctx)
+    ped = m["pedido"].astype(np.int64)
+    sel = ctx.valido & (m["pedido"] >= 0) & (m["grupo"] == 0) & (m["n_prop"] >= 1)
+    dentro = np.arange(P)[None] < m["n_prop"].astype(np.int64)[:, None]
+    tau0, aparte = _tau_registrada(m, P)
+    r0 = T.evaluar(ctx, None, sel, xt)
+    S0 = np.where(dentro, r0["block"], 0.0).sum(1)
+    e = Estado(P)
+    e.tau_tramo = tau0.copy()
+    Sid = np.where(dentro, T.evaluar(ctx, e, sel, xt)["block"], 0.0).sum(1)
+    igual = (np.abs(m["tau"] - tau0[m["tramo"].astype(np.int64)]) < 1e-6).all(1)
+    S = {}
+    for v in [float(x) for x in a.taus_uniformes.split(",")]:
+        e = Estado(P)
+        e.tau_tramo[:] = v
+        S[v] = np.where(dentro, T.evaluar(ctx, e, sel, xt)["block"], 0.0).sum(1)
+    real = m["n_acept"].astype(np.float64)
+    res["tramos"] = {}
+    for t, tn in enumerate(TRAMOS):
+        st = sel & (m["tramo"] == t)
+        if not st.any():
+            continue
+        d = {"tau_registrada": np.round(tau0[t], 4).tolist(),
+             "filas_con_otra_tau": aparte.get(tn),
+             "sin_cambios_contra_real": Rp.dif_pareada(S0[st], real[st], ped[st]),
+             "identica": Rp.dif_pareada(Sid[st & igual], S0[st & igual],
+                                        ped[st & igual]),
+             "uniformes": {f"{v:g}": Rp.dif_pareada(s_[st], S0[st], ped[st])
+                           for v, s_ in S.items()}}
+        res["tramos"][tn] = d
+        _fila(f"inversa {tn}: tau registrada {d['tau_registrada']} (filas con otra "
+              f"{d['filas_con_otra_tau']}); juez sin cambios contra lo real "
+              f"{_fmt_d(d['sin_cambios_contra_real'])}; identica (tau registrada "
+              f"como variante) {d['identica']['dif']!r}; " + "; ".join(
+                  f"tau {k} uniforme contra lo registrado {_fmt_d(x)}"
+                  for k, x in d["uniformes"].items()))
+    return res
+
+
 def sesion(a) -> dict:
     """Todo lo de una corrida real en una pasada: ``adaptador`` con controles
     (entrena en el primer ``--entrenar`` de cada tramo; juzga en el resto nula, azar,
@@ -1725,7 +1778,7 @@ def argumentos(argv=None):
     ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
                                      "posicion0", "rechazo", "aproximaciones",
                                      "validar", "calibrar", "real", "sesion",
-                                     "filtros"))
+                                     "filtros", "inversa"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.01,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,"
@@ -1786,7 +1839,7 @@ def main(argv=None) -> None:
            "rechazo": rechazo, "aproximaciones": aproximaciones,
            "validar": validar, "calibrar": calibrar,
            "real": real, "sesion": sesion,
-           "filtros": filtros}[a.modo](a)
+           "filtros": filtros, "inversa": inversa}[a.modo](a)
     _sin_privados(res)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre

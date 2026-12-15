@@ -278,6 +278,21 @@ def test_sesion(corrida, tmp_path):
         for tn, gr in tab.items()))
 
 
+def test_inversa(corrida):
+    """Modo ``inversa``: la regla del kernel cierra, la tau registrada como variante
+    da 0 exacto y (sintetica con tau 1) tau 1 uniforme tambien."""
+    if leer.Corrida(corrida).posiciones != 7:
+        pytest.skip("una sola P alcanza para el recorrido del modo")
+    res = Fl.inversa(Fl.argumentos(["inversa", str(corrida), "--nombre", "inv",
+                                    "--taus-uniformes", "1,0.5"]))
+    assert res["rechazo"]["regla"]["discrepancias"] == 0
+    for tn, d in res["tramos"].items():
+        assert d["identica"]["dif"] == 0.0, (tn, d["identica"])
+        assert d["uniformes"]["1"]["dif"] == 0.0, (tn, d["uniformes"]["1"])
+    fila("vivo inversa P=7: identica y tau 1 = 0 exacto; tau 0.5 " + "; ".join(
+        f"{tn} {d['uniformes']['0.5']['dif']:+.4f}" for tn, d in res["tramos"].items()))
+
+
 def test_perdida_juez_gradiente():
     """Objetivo ``juez`` del adaptador: el valor es -E[L] (token a token) por fila y
     el gradiente en log q'(x*) es el de E[L] (diferencias finitas en float64)."""
