@@ -128,7 +128,9 @@ class Seguidor:
             if fr.n > ya:
                 lotes.append(self.c.lote(nombres, [fr], {fr.numero: slice(ya, fr.n)}))
                 self.leidas[fr.numero] = fr.n
-        return leer.Lote.juntar(lotes)
+        # sin fragmentos todavia (la captura arranca con la sesion) o sin filas
+        # nuevas: None, se espera a la vuelta siguiente
+        return leer.Lote.juntar(lotes) if lotes else None
 
 
 # --- servidor -------------------------------------------------------------------------
@@ -409,7 +411,7 @@ def en_vivo(a) -> None:
         n_dec = 0
         while time.time() < fin:
             lote = seg.nuevos(nucleo.nombres())
-            if len(lote):
+            if lote is not None and len(lote):
                 m = lote.meta
                 t1 = float(m["t_ns"].max()) / 1e9
                 t0 = t_ant if t_ant is not None else float(m["t_ns"].min()) / 1e9
