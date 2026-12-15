@@ -292,6 +292,27 @@ def _juzgar(alg, t, ctx, v_pru, A, B_, gradas, descomponer: bool) -> dict:
         out["gradas"][f"{al:g}"] = d
         out.setdefault("_filas", {})[f"{al:g}"] = r1.cota("texto")[sel]
     out["_ped"] = ped[sel]
+    combo = getattr(ctx, "combo", None)
+    if combo and t in combo:
+        # a alfa 1 encima de la mejor tau x min_p del tramo, contra esa sola
+        from vivo import borrador as Bo
+        from vivo import texto as Tx
+
+        if getattr(ctx, "_xt_combo", None) is None:
+            ctx._xt_combo = Tx.texto(ctx)
+        tau_c, f = combo[t]
+        aj = None if f == 1 else _aj_minp(Bo.Params.de(mp), f)
+        ec0 = Estado(len(mp["tau"][0]))
+        ec0.tau_tramo = np.asarray(tau_c, np.float32).copy()
+        ec1 = ec0.copia()
+        ec1.pesos[1 + t] = (A, B_)
+        ec1.ranura_tramo[t] = 1 + t
+        ec1.alfa_tramo[t] = 1.0
+        dn = np.arange(ec0.posiciones)[None] < mp["n_prop"].astype(np.int64)[:, None]
+        sc = [np.where(dn, Tx.evaluar(ctx, e_, sel, ctx._xt_combo,
+                                      ajuste=aj)["block"], 0.0).sum(1)
+              for e_ in (ec0, ec1)]
+        out["sobre_combinacion"] = Rp.dif_pareada(sc[1][sel], sc[0][sel], ped[sel])
     if not descomponer:
         return out
     r1, i1 = Rp.evaluar(ctx, con(1.0), alg.mc, alg.semilla, sel=sel, base=base)
@@ -397,12 +418,14 @@ def adaptador(a) -> dict:
     salida = c.ruta / "reproducciones" / a.nombre
     ctx = Rp.Contexto(v_pru.lote, a.tau_orden, cab, "reducido", anclas_=v_pru.anclas)
     ctx.tau_base = getattr(a, "tau_base", None)
+    ctx.combo = getattr(a, "combo", None)
+    pref = f"{a.objetivo}_" if getattr(a, "objetivo", None) else ""
     res: dict = {"entrena": int(len(v_ent.lote)), "juzga": int(len(pru_i)),
                  "configuraciones": {}}
     mejor = {}
     ctx_e = Rp.Contexto(v_ent.lote, a.tau_orden, anclas_=v_ent.anclas)
     for r in [int(x) for x in a.rangos.split(",")]:
-        alg, seg = _entrenar(a, v_ent, cab, salida, r, P, f"rango{r}")
+        alg, seg = _entrenar(a, v_ent, cab, salida, r, P, f"{pref}rango{r}")
         for t, tn in enumerate(TRAMOS):
             tr = alg._t.get(t)
             ev = [p for p in alg.publicadas if p["tramo"] == tn]
@@ -463,7 +486,8 @@ def adaptador(a) -> dict:
                 mt = v_ent.lote.meta
                 grupos = [np.flatnonzero(mt["tramo"] == t_) for t_ in range(NT)]
                 vb = _ventana(_barajar(v_ent.lote, grupos, a.semilla), v_ent.anclas)
-                barajadas[r] = _entrenar(a, vb, cab, salida, r, P, f"barajada{r}")[0]
+                barajadas[r] = _entrenar(a, vb, cab, salida, r, P,
+                                         f"{pref}barajada{r}")[0]
                 del vb
             alb = barajadas[r]
             ev = [p for p in alb.publicadas if p["tramo"] == tn]
@@ -1552,6 +1576,7 @@ def sesion(a) -> dict:
             r = T.evaluar(ctx, e, sel, xt, ajuste=None if f == 1 else _aj_minp(pa, f))
             S[(v, f)] = np.where(dentro, r["block"], 0.0).sum(1)
     afilado: dict = {}
+    combo: dict = {}
     tau_base = np.ones((NT, P), np.float32)
     for t, tn in enumerate(TRAMOS):
         st = sel & (m["tramo"] == t)
@@ -1564,6 +1589,7 @@ def sesion(a) -> dict:
                     and dif[k] is not None]
         mejor_srv = max(en_rango, key=lambda k: dif[k]) if en_rango else (1.0, 1.0)
         tau_base[t] = mejor_srv[0]
+        combo[t] = (np.full((NT, P), mejor[0], np.float32), mejor[1])
 
         def medir(k, cm=cm):
             return Rp.dif_pareada(S[k][cm], S0[cm], ped[cm])
@@ -1591,47 +1617,82 @@ def sesion(a) -> dict:
     grupos = {tn: sel & ~elegir & (m["tramo"] == t) for t, tn in enumerate(TRAMOS)}
     techo = _cotas(lote, xt, r0["block"], dentro, grupos, "sesion")
     del lote, ctx
-    # 2. la capa encima de esa tau (entrenada con ella puesta) contra la tau sola
+    # 2. la capa encima de esa tau (entrenada con ella puesta) contra la tau sola, y
+    # ademas encima de la mejor tau x min_p del tramo; un adaptador por objetivo
     a.tau_base = tau_base
-    ad = adaptador(a)
+    a.combo = combo
+    ads: dict = {}
+    entrenadas: dict = {}
+    for obj in a.objetivos.split(","):
+        a.objetivo = obj
+        _fila(f"sesion objetivo {obj}: entrena y juzga")
+        ad = adaptador(a)
+        cf = ad["configuraciones"]
+        for tn in list(ad["mejor_por_validacion"]):
+            ent = cf.get(f"rango{ad['mejor_por_validacion'][tn]['rango']}/{tn}", {})
+            jb = cf.get(f"barajada/{tn}", {}).get("juicio")
+            je = ent.get("juicio")
+            if je:
+                entrenadas.setdefault(tn, {})[obj] = je
+            if not (je and jb):
+                continue
+            cf[f"entrenada_menos_barajada/{tn}"] = d_eb = {}
+            for g in je["_filas"]:
+                if g in jb["_filas"]:
+                    d_eb[g] = Rp.dif_pareada(je["_filas"][g], jb["_filas"][g],
+                                             je["_ped"])
+            _fila(f"sesion {obj} {tn} entrenada - barajada (lo que la capa aprende "
+                  "fila a fila, mas alla del afilado): " + "; ".join(
+                      f"alfa {g} {_fmt_d(d)}" for g, d in d_eb.items()))
+        ads[obj] = ad
+    comparacion: dict = {}
+    objs = a.objetivos.split(",")
+    if len(objs) == 2:
+        o1, o2 = objs
+        for tn, js in entrenadas.items():
+            if o1 in js and o2 in js:
+                j1, j2 = js[o1], js[o2]
+                comparacion[tn] = {g: Rp.dif_pareada(j1["_filas"][g], j2["_filas"][g],
+                                                     j1["_ped"])
+                                   for g in j1["_filas"] if g in j2["_filas"]}
+                _fila(f"sesion {tn} capa con objetivo {o1} - con {o2} (pareado, "
+                      "fuera de muestra): " + "; ".join(
+                          f"alfa {g} {_fmt_d(d)}" for g, d in comparacion[tn].items()))
     rj = rejilla(a)
-    cf = ad["configuraciones"]
-    for tn in list(ad["mejor_por_validacion"]):
-        ent = cf.get(f"rango{ad['mejor_por_validacion'][tn]['rango']}/{tn}", {})
-        jb = cf.get(f"barajada/{tn}", {}).get("juicio")
-        je = ent.get("juicio")
-        if not (je and jb):
-            continue
-        cf[f"entrenada_menos_barajada/{tn}"] = d_eb = {}
-        for g in je["_filas"]:
-            if g in jb["_filas"]:
-                d_eb[g] = Rp.dif_pareada(je["_filas"][g], jb["_filas"][g], je["_ped"])
-        _fila(f"sesion {tn} entrenada - barajada (lo que la capa aprende fila a "
-              "fila, mas alla del afilado): " + "; ".join(
-                  f"alfa {g} {_fmt_d(d)}" for g, d in d_eb.items()))
-    _sin_privados(ad)
+    _sin_privados(ads)
     tabla: dict = {}
-    for tn, mj in ad["mejor_por_validacion"].items():
-        ent = cf.get(f"rango{mj['rango']}/{tn}", {})
-        fuentes_ = {"nula": cf.get(f"nula/{tn}"), "azar": cf.get(f"aleatoria/{tn}"),
-                    "barajada": cf.get(f"barajada/{tn}", {}).get("juicio"),
-                    "entrenada": ent.get("juicio")}
-        gradas = next((list(j["gradas"]) for j in fuentes_.values() if j), [])
-        tabla[tn] = {}
-        for g in gradas:
-            tabla[tn][g] = {k: (j["gradas"][g] if j else None)
-                            for k, j in fuentes_.items()}
-            _fila(f"sesion {tn} alfa {g}: " + "; ".join(
-                f"{k} " + (_fmt(d) if d else "sin capa") for k, d in
-                tabla[tn][g].items()) + f"; filas del entrenamiento {ent.get('filas')}"
-                + ("" if ent.get("publicada") else
-                                         " (la entrenada NO se propuso)"))
-    for tn in TRAMOS:
-        if tn not in tabla:
-            _fila(f"sesion {tn}: sin capa entrenada (ver la fila del adaptador)")
+    for obj, ad in ads.items():
+        cf = ad["configuraciones"]
+        tabla[obj] = {}
+        for tn, mj in ad["mejor_por_validacion"].items():
+            ent = cf.get(f"rango{mj['rango']}/{tn}", {})
+            fuentes_ = {"nula": cf.get(f"nula/{tn}"),
+                        "azar": cf.get(f"aleatoria/{tn}"),
+                        "barajada": cf.get(f"barajada/{tn}", {}).get("juicio"),
+                        "entrenada": ent.get("juicio")}
+            gradas = next((list(j["gradas"]) for j in fuentes_.values() if j), [])
+            tabla[obj][tn] = {}
+            for g in gradas:
+                tabla[obj][tn][g] = {k: (j["gradas"][g] if j else None)
+                                     for k, j in fuentes_.items()}
+                _fila(f"sesion {obj} {tn} alfa {g} (contra la tau base): " + "; ".join(
+                    f"{k} " + (_fmt(d) if d else "sin capa") for k, d in
+                    tabla[obj][tn][g].items())
+                    + f"; filas del entrenamiento {ent.get('filas')}"
+                    + ("" if ent.get("publicada") else " (la entrenada NO se propuso)"))
+            sc = {k: (j or {}).get("sobre_combinacion") for k, j in fuentes_.items()}
+            if any(sc.values()):
+                _fila(f"sesion {obj} {tn} a alfa 1 encima de la mejor tau x min_p "
+                      f"(tau {combo[TRAMOS.index(tn)][0][0, 0]:g}, min_p "
+                      f"x{combo[TRAMOS.index(tn)][1]:g}) contra esa combinacion sola: "
+                      + "; ".join(f"{k} {_fmt_d(d)}" for k, d in sc.items() if d))
+        for tn in TRAMOS:
+            if tn not in tabla[obj]:
+                _fila(f"sesion {obj} {tn}: sin capa entrenada (ver la fila del "
+                      "adaptador)")
     return {"fuentes": fuentes_sesion, "afilado": afilado, "techo": techo,
-            "tau_base": tau_base.tolist(), "adaptador": ad, "rejilla": rj,
-            "tabla": tabla}
+            "tau_base": tau_base.tolist(), "adaptadores": ads,
+            "objetivo_comparacion": comparacion, "rejilla": rj, "tabla": tabla}
 
 
 def _fmt_d(d) -> str:
@@ -1675,6 +1736,8 @@ def argumentos(argv=None):
                     help="sesion: min_p del borrador sobre q por este factor")
     ap.add_argument("--objetivo", choices=("tv", "juez"), default=None,
                     help="adaptador: objetivo de entrenamiento (TOML: tv)")
+    ap.add_argument("--objetivos", default="juez,tv",
+                    help="sesion: un adaptador por objetivo, comparados pareados")
     ap.add_argument("--entrenar", type=float, default=0.7,
                     help="fraccion inicial del tiempo para entrenar (adaptador) o "
                     "elegir tau (rejilla); se mide en el resto")

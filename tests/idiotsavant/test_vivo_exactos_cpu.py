@@ -257,17 +257,25 @@ def test_sesion(corrida, tmp_path):
         assert af["tau 1 uniforme"]["dif"] == 0.0, (tn, af["tau 1 uniforme"])
     assert res["techo"] and all(d["oraculo"] >= d["registrada"]
                                 for d in res["techo"].values()), res["techo"]
-    assert "pensamiento" in res["tabla"], res["adaptador"]["configuraciones"]
-    for tn, gr in res["tabla"].items():
-        assert set(gr) == {"0.1", "0.25", "0.5", "1"}, gr
-        for g, d in gr.items():
-            assert d["nula"]["dif"] == 0.0, (tn, g, d["nula"])
-            assert d["entrenada"] is not None and d["azar"] is not None, (tn, g)
+    assert set(res["tabla"]) == {"juez", "tv"}, res["tabla"]
+    for obj, tab in res["tabla"].items():
+        assert "pensamiento" in tab, (obj, res["adaptadores"][obj]["configuraciones"])
+        for tn, gr in tab.items():
+            assert set(gr) == {"0.1", "0.25", "0.5", "1"}, gr
+            for g, d in gr.items():
+                assert d["nula"]["dif"] == 0.0, (obj, tn, g, d["nula"])
+                assert d["entrenada"] is not None and d["azar"] is not None, (tn, g)
+        # la nula encima de la mejor tau x min_p: 0 exacto contra esa sola
+        for tn in tab:
+            nula = res["adaptadores"][obj]["configuraciones"][f"nula/{tn}"]
+            assert nula["sobre_combinacion"]["dif"] == 0.0, (obj, tn, nula)
+    assert "pensamiento" in res["objetivo_comparacion"], res["objetivo_comparacion"]
     for tn, d in res["rejilla"]["control_tau_registrada"].items():
         assert d["dif"] == 0.0, (tn, d)
     fila("vivo sesion P=7: " + "; ".join(
-        f"{tn} alfa 1 entrenada {gr['1']['entrenada']['dif']:+.4f}, nula "
-        f"{gr['1']['nula']['dif']:+.4f}" for tn, gr in res["tabla"].items()))
+        f"{obj} {tn} alfa 1 entrenada {gr['1']['entrenada']['dif']:+.4f}, nula "
+        f"{gr['1']['nula']['dif']:+.4f}" for obj, tab in res["tabla"].items()
+        for tn, gr in tab.items()))
 
 
 def test_perdida_juez_gradiente():
