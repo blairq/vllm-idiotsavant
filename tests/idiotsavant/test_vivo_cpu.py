@@ -525,16 +525,26 @@ def test_metricas_y_planificador(vivo_env):
     prom.observar(vuelta.scheduler_stats.vivo_stats)
     prom.orden("captura")
     texto = pc.generate_latest(reg).decode()
-    nombres = {"info", "pasos", "propuestos", "aceptados", "aceptados_pos", "tokens",
-               "temperatura", "alfa", "ranura_activa", "ranura_version", "ordenes",
-               "captura_filas", "captura_bytes", "captura_descartes", "captura_cola",
-               "entrenador_perdida", "entrenador_pasos", "vigia_estado",
-               "vigia_vueltas_atras"}
-    for n in nombres:
-        assert f"# TYPE vllm:q4_vivo_{n} " in texto, n
-    assert ('vllm:q4_vivo_pasos_total{grupo="control",tramo="pensamiento"} 1.0'
+    contadores = {"pasos", "propuestos", "aceptados", "aceptados_pos", "tokens",
+                  "ordenes", "captura_filas", "captura_bytes", "captura_descartes"}
+    medidores = {"info", "temperatura", "alfa", "ranura_activa", "ranura_version",
+                 "captura_cola", "entrenador_perdida", "entrenador_pasos",
+                 "vigia_estado", "vigia_vueltas_atras"}
+    nombres = contadores | medidores
+    # prometheus_client publica el TYPE de un contador con el sufijo _total
+    for n in contadores:
+        assert f"# TYPE vllm:q4_vivo_{n}_total counter\n" in texto, n
+    for n in medidores:
+        assert f"# TYPE vllm:q4_vivo_{n} gauge\n" in texto, n
+    # info: medidor con codigo y rama (lo que lee el tablero), no el tipo Info
+    from vllm.idiotsavant.vivo import corrida
+
+    codigo, rama = corrida.codigo()
+    assert f'vllm:q4_vivo_info{{codigo="{codigo}",rama="{rama}"}} 1.0' in texto
+    assert "_info_info" not in texto
+    assert ('vllm:q4_vivo_pasos_total{tramo="pensamiento",grupo="control"} 1.0'
             in texto)
-    assert 'vllm:q4_vivo_temperatura{posicion="4",tramo="herramienta"} 1.0' in texto
+    assert 'vllm:q4_vivo_temperatura{tramo="herramienta",posicion="4"} 1.0' in texto
     assert 'vllm:q4_vivo_ordenes_total{tipo="captura"} 1.0' in texto
     assert "vllm:q4_vivo_captura_cola 4.0" in texto
     foto = prom.foto()
@@ -602,18 +612,27 @@ def test_codigo_y_llave():
     por_sufijo = {x.sufijo: x for x in llaves_q4.LLAVES}
     for s in ("vivo", "vivo_captura", "vivo_sin_control", "vivo_dir_prueba"):
         assert s in por_sufijo and s not in llaves_q4.CANDIDATA["llaves"]
-    texto = ("[Q4 VIVO] dispositivo 0: instalado; rango 0, control 10 %, captura "
-             "nivel 0, corrida /x\n[Q4 VIVO] dispositivo 1: instalado; rango 1, "
-             "control 10 %, captura nivel 0, corrida /x\n"
-             "[Q4 VIVO] rutas: GET /vivo/estado, POST /vivo/captura\n")
+    # las lineas salen de los formatos reales del log (worker y API), no a mano
+    from vllm.idiotsavant.vivo import control, rutas
+
+    def formato(modulo, inicio: str) -> str:
+        consts = [n.value for n in ast.walk(ast.parse(
+            pathlib.Path(modulo.__file__).read_text()))
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            and n.value.startswith(inicio)]
+        assert len(consts) == 1, (modulo.__name__, consts)
+        return consts[0]
+
+    worker = formato(control, "[Q4 VIVO] dispositivo ")
+    api = formato(rutas, "[Q4 VIVO] rutas: ")
+    texto = "\n".join([worker % (0, 0, 10, 0, "/x"), worker % (1, 1, 10, 0, "/x"),
+                       api % "GET /vivo/estado, POST /vivo/captura"])
     ok, f = llave_rapidas_q4.revisar_vivo_texto(texto)
     assert ok and f.startswith("llave vivo ok "), f
     assert not llave_rapidas_q4.revisar_vivo_texto(texto.splitlines()[0])[0]
-    # la linea del worker es la que busca la revision
-    from vllm.idiotsavant.vivo import control
-
-    assert "instalado; rango %d, control %d %%, captura nivel %d" in (
-        pathlib.Path(control.__file__).read_text())
+    otro = "\n".join([worker % (0, 0, 10, 0, "/x"), worker % (1, 1, 20, 0, "/x"),
+                      api % "x"])
+    assert not llave_rapidas_q4.revisar_vivo_texto(otro)[0]  # control distinto
     fila(f"vivo codigo ok  commit {codigo} rama {rama}; 4 llaves fuera de la "
          "candidata; revision de la llave")
 
