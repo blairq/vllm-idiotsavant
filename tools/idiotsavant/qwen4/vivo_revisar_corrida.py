@@ -65,6 +65,40 @@ def opcionales_minp(p: int) -> dict:
     return {"minp_m": ((p,), "<f4")}
 
 
+def opcionales_memoria(p: int) -> dict:
+    """Memoria corta del borrador (solo con VLLM_Q4_VIVO_MEMORIA): w sumado a cada
+    candidato y el 16.o valor sin empujon de cada posicion."""
+    return {"mem_beta": ((p, K), "<f4"), "mem_umbral": ((p,), "<f4")}
+
+
+def revisar_memoria(mb: np.ndarray, mu: np.ndarray, un: np.ndarray,
+                    grupo: np.ndarray, npr: np.ndarray) -> dict[str, int]:
+    """``mem_beta`` [N, P, K], ``mem_umbral`` [N, P] y ``unario`` [N, P, K] (el
+    puntaje con el empujon ya sumado) en las posiciones propuestas. El empujon solo
+    sube valores, asi que los 16 elegidos con empujon valen >= el 16.o sin empujon:
+    ``unario`` >= ``mem_umbral`` en todos los candidatos (con w > 0 o sin el). Ademas
+    w finito en [0, 8], umbral finito, y el grupo de control (1) con w todo 0.
+    Informa candidatos con w > 0 y los que entraron por el empujon (unario - w <
+    umbral; aproximado: el empujon se sumo sobre el logit bf16)."""
+    p = mb.shape[1]
+    pos = np.arange(p)[None, :] < np.asarray(npr)[:, None]
+    ctl = np.asarray(grupo) == 1
+    un = un.astype(np.float32)
+    mb_mal = (~np.isfinite(mb) | (mb < 0) | (mb > 8)).any(axis=2)
+    mu_mal = ~np.isfinite(mu)
+    debajo = (un < mu[..., None]) & pos[..., None]
+    con_w = (mb > 0) & pos[..., None]
+    with np.errstate(invalid="ignore"):
+        entro = con_w & (un - mb < mu[..., None])
+    return {"pos": int(pos.sum()),
+            "fuera": int(((mb_mal | mu_mal) & pos).sum()),
+            "debajo": int(debajo.sum()),
+            "con_w": int(con_w.sum()),
+            "entro": int(entro.sum()),
+            "control_w": int((con_w & ctl[:, None, None]).sum()),
+            "filas_control": int((ctl & (np.asarray(npr) > 0)).sum())}
+
+
 def regla_rechazo(lse: np.ndarray, emi: np.ndarray, clp: np.ndarray,
                   verif: np.ndarray, greedy: np.ndarray,
                   n_prop: np.ndarray) -> dict[str, int]:
@@ -176,7 +210,10 @@ def leer_fragmento(carpeta: pathlib.Path, p: int) -> tuple[dict, list[str]]:
     OPC = opcionales(p)
     if (OPC.keys() & a.keys()) and not OPC.keys() <= a.keys():
         malos.append(f"de {sorted(OPC)} falta uno")
-    OPC = {**OPC, **opcionales_minp(p)}
+    MEM = opcionales_memoria(p)
+    if (MEM.keys() & a.keys()) and not MEM.keys() <= a.keys():
+        malos.append(f"de {sorted(MEM)} falta uno")
+    OPC = {**OPC, **opcionales_minp(p), **MEM}
     for k, (forma, dt) in OPC.items():
         x = a.get(k)
         if x is not None and (x.shape != (n, *forma) or x.dtype != np.dtype(dt)):
@@ -345,7 +382,9 @@ def main() -> None:
                  rech_pos_greedy=0, rech_mal_greedy=0, rech_filas_greedy=0,
                  rech_lp_nan_greedy=0,
                  minp_frag=0, minp_filas=0, minp_mal=0, minp_no1=0,
-                 minp_control_no1=0)
+                 minp_control_no1=0, mem_frag=0, mem_pos=0, mem_fuera=0,
+                 mem_debajo=0, mem_con_w=0, mem_entro=0, mem_control_w=0,
+                 mem_filas_control=0)
     por_tramo = np.zeros(3, np.int64)
     filas_por_pedido: dict[int, tuple[int, int]] = {}
     h5_abs, h5_max, h5_nofin = [], 0.0, 0
@@ -440,6 +479,13 @@ def main() -> None:
             total["minp_mal"] += mal
             total["minp_no1"] += no1
             total["minp_control_no1"] += ctl
+        if "mem_beta" in arr:
+            r_ = revisar_memoria(np.asarray(arr["mem_beta"][:k]),
+                                 np.asarray(arr["mem_umbral"][:k]),
+                                 np.asarray(arr["unario"][:k]), m["grupo"], npr)
+            total["mem_frag"] += 1
+            for c_, v_ in r_.items():
+                total[f"mem_{c_}"] += v_
         por_tramo += np.bincount(m["tramo"], minlength=3)[:3]
         orden = np.lexsort((m["paso"], m["pedido"]))
         for i0, i1 in zip(orden[:-1], orden[1:]):
@@ -515,6 +561,19 @@ def main() -> None:
              f"{total['minp_control_no1']} de ellas del grupo de control (van 0)")
     else:
         fila("minp ··· sin minp_m (captura anterior)")
+    if total["mem_frag"]:
+        ok = (total["mem_pos"] > 0 and total["mem_fuera"] == 0
+              and total["mem_debajo"] == 0 and total["mem_control_w"] == 0)
+        bien &= ok
+        fila(f"memoria {'ok ' if ok else 'MAL'} {total['mem_pos']} posiciones "
+             f"propuestas en {total['mem_frag']} fragmentos: {total['mem_fuera']} con "
+             f"w fuera de [0, 8] o umbral no finito, {total['mem_debajo']} candidatos "
+             f"con puntaje bajo el 16.o sin empujon (van 0), {total['mem_con_w']} "
+             f"candidatos con w > 0 ({total['mem_entro']} entraron por el empujon), "
+             f"{total['mem_control_w']} con w > 0 en {total['mem_filas_control']} "
+             f"filas del grupo de control (van 0)")
+    else:
+        fila("memoria ··· sin mem_beta (memoria apagada o captura anterior)")
     pt = total["pares_tramo"]
     ok = pt > 0 and total["tramo_mal"] <= 0.01 * pt
     bien &= ok
