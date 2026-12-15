@@ -327,8 +327,14 @@ def test_vigia_gradas():
 
 
 def test_controlador_simular_e_informe(corrida, tmp_path):
+    """La tuberia del controlador simulado (serie, eventos con su forma, informe),
+    no si gana: en una corrida de 150 s no se puede esperar una decision concluyente.
+    Para que haya ordenes siempre, la rejilla acepta cualquier candidato (margen
+    -1, sin IC ni validacion diferida); lo estadistico esta en
+    test_vivo_estadisticos_cpu.py."""
     cfg = tmp_path / "cfg.toml"
-    cfg.write_text("[tau_rejilla]\ncada_s = 30\nmin_pasos = 80\n"
+    cfg.write_text("[tau_rejilla]\ncada_s = 30\nmin_pasos = 20\nmargen = -1.0\n"
+                   "exigir_ic = false\nvalidar_despues = false\n"
                    "[adaptador_rapido]\npublicar_s = 30\nmin_filas = 50\n"
                    "pasos_por_tanda = 5\nmin_sombra = 20\ntope_distancia = 1.0\n"
                    "[vigia]\nsub_s = 10\nmin_sub = 2\nmin_entre_cambios_s = 0\n")
@@ -336,6 +342,7 @@ def test_controlador_simular_e_informe(corrida, tmp_path):
                        "--mc", "2", "--config", str(cfg)])
     t0 = time.time()
     res = Ct.simular(a)
+    assert res["ordenes"] > 0, res["ordenes"]
     sal = corrida / "reproducciones" / "todo"
     assert (sal / "resumen.json").is_file() and list((sal / "serie").glob("*.jsonl"))
     ev = leer.Corrida(sal).eventos()
