@@ -552,6 +552,366 @@ def fuera16(a) -> dict:
     return res
 
 
+def _versiones_por_fila(c, m) -> tuple[np.ndarray, dict]:
+    """Version de la capa con que corrio cada fila del grupo vivo (0: sin capa o
+    alfa 0), desde las ordenes /vivo/ranura del controlador (``t`` de la orden:
+    el de los datos de la ventana, aproximado) y la ranura registrada."""
+    cargas: dict[int, list] = {}
+    for f in sorted((c.ruta / "controlador").glob("*/controlador.jsonl")):
+        for linea in f.read_text().splitlines():
+            e = json.loads(linea)
+            if e.get("tipo") == "ranura" and "error" not in (e.get("resultado") or {}):
+                cu = e["cuerpo"]
+                cargas.setdefault(int(cu["ranura"]), []).append(
+                    (float(e["t"]), int(cu["version"]), cu["archivo"]))
+    ver = np.zeros(len(m), np.int64)
+    t = m["t_ns"].astype(np.float64) / 1e9
+    for r, cs in cargas.items():
+        cs.sort()
+        ts = np.array([x[0] for x in cs])
+        sel = (m["ranura"] == r) & (m["alfa"] > 0)
+        k = np.searchsorted(ts, t[sel], side="right") - 1
+        ver[np.flatnonzero(sel)] = np.where(k >= 0, np.array([x[1] for x in cs])[
+            np.maximum(k, 0)], 0)
+    return ver, cargas
+
+
+def _version_elegida(fv, filas_v) -> bool:
+    """La primera publicada (v2) y la ultima de cada tramo."""
+    del_tramo = [x["version"] for x in filas_v if x["tramo"] == fv["tramo"]]
+    return fv["version"] in (min(del_tramo), max(del_tramo))
+
+
+def _condicion_vivo_previa(m, tau, mp, filas_c):
+    """Para filas de control: tau y min_p de la ultima fila viva del mismo tramo
+    antes (la condicion del servidor en ese momento)."""
+    tf = tau.copy()
+    mf = mp.copy()
+    t = m["t_ns"]
+    for tr in range(NT):
+        vv = np.flatnonzero((m["tramo"] == tr) & (m["grupo"] == 0))
+        if not len(vv):
+            continue
+        vv = vv[np.argsort(t[vv], kind="stable")]
+        fc = filas_c[m["tramo"][filas_c] == tr]
+        k = np.searchsorted(t[vv], t[fc], side="right") - 1
+        src = vv[np.maximum(k, 0)]
+        tf[fc] = tau[src]
+        mf[fc] = mp[src]
+    return tf, mf
+
+
+def analisis(a) -> dict:
+    """Sesion en vivo: de donde sale vivo - control por tramo. Sin cabeza: por
+    pedido (y agente) y por grupo, por posicion y en el tiempo (con la tau, el
+    min_p y la version vigentes). Con la cabeza (juez del texto, conjunto
+    emulado, q reconstruida desde pares): en las filas de CONTROL (corrieron
+    neutras) cuanto predice la condicion del grupo vivo en ese momento (tau y
+    min_p) sin capa y con la capa vigente; y cada version guardada contra sin capa
+    en esas filas, con la norma publicada y con la entrenada (B / recorte)."""
+    from vivo import cabeza as C
+    from vivo import texto as Tx
+
+    c = _corrida(a)
+    lote = c.lote()
+    m = lote.meta
+    P = c.posiciones
+    ped = m["pedido"].astype(np.int64)
+    agente = {}
+    pj = c.ruta / "pedidos.jsonl"
+    if pj.is_file():
+        for linea in pj.read_text().splitlines():
+            d = json.loads(linea)
+            if d.get("indice", -1) >= 0:
+                agente[int(d["indice"])] = (d.get("agente") or "-", d.get("grupo"),
+                                            d.get("tokens_prompt"))
+    ver, cargas = _versiones_por_fila(c, m)
+    tau = m["tau"].astype(np.float32)
+    mp = lote.minp_m()
+    ok = m["n_prop"] > 0
+    acc = m["n_acept"].astype(np.float64)
+    res: dict = {"tramos": {}}
+    t_s = m["t_ns"].astype(np.float64) / 1e9
+    t0 = t_s.min()
+    for t, tn in enumerate(TRAMOS):
+        s = ok & (m["tramo"] == t)
+        v, k = s & (m["grupo"] == 0), s & (m["grupo"] == 1)
+        d: dict = {"crudo": dif_independiente(acc[v], ped[v], acc[k], ped[k])}
+        d["pedidos"] = {"vivo": int(len(np.unique(ped[v]))),
+                        "control": int(len(np.unique(ped[k])))}
+        pos = {}
+        for j in range(P):
+            llega = m["n_prop"] > j
+            pos[j] = [float((acc[g & llega] > j).mean()) if (g & llega).any()
+                      else None for g in (v, k)]
+        d["por_posicion"] = pos
+        # por pedido
+        filas = []
+        for p_ in np.unique(ped[s]):
+            f = s & (ped == p_)
+            ag = agente.get(int(p_), ("?", None, None))
+            filas.append({"pedido": int(p_), "grupo": int(m["grupo"][f][0]),
+                          "agente": ag[0], "tokens_prompt": ag[2],
+                          "pasos": int(f.sum()), "aceptados": float(acc[f].mean()),
+                          "tau0": float(np.median(tau[f, 0])),
+                          "minp0": float(np.median(mp[f, 0]))})
+        filas.sort(key=lambda x: -x["pasos"])
+        d["por_pedido"] = filas
+        for x in filas[:12]:
+            _fila(f"analisis {tn} pedido {x['pedido']} "
+                  f"{'control' if x['grupo'] else 'vivo'} agente {x['agente']}: "
+                  f"{x['pasos']} pasos, aceptados {x['aceptados']:.3f}, tau0 "
+                  f"{x['tau0']:.2f} min_p x{x['minp0']:g}")
+        # por agente
+        ags = {}
+        for x in filas:
+            g = ags.setdefault(x["agente"], {"vivo": [0, 0.0], "control": [0, 0.0]})
+            lado = g["control" if x["grupo"] else "vivo"]
+            lado[0] += x["pasos"]
+            lado[1] += x["pasos"] * x["aceptados"]
+        d["por_agente"] = {ag: {lado: (n, (sm / n if n else None))
+                                for lado, (n, sm) in g.items()}
+                           for ag, g in ags.items()}
+        for ag, g in d["por_agente"].items():
+            _fila(f"analisis {tn} agente {ag}: vivo {g['vivo'][0]} pasos "
+                  f"{g['vivo'][1] or float('nan'):.3f}; control {g['control'][0]} "
+                  f"pasos {g['control'][1] or float('nan'):.3f}")
+        # en el tiempo (bloques de 5 min)
+        curva = []
+        for b in range(int((t_s.max() - t0) // 300) + 1):
+            en = (t_s >= t0 + 300 * b) & (t_s < t0 + 300 * (b + 1))
+            vb, kb = v & en, k & en
+            if not (vb.any() or kb.any()):
+                continue
+            curva.append({
+                "min": 5 * b, "vivo": float(acc[vb].mean()) if vb.any() else None,
+                "control": float(acc[kb].mean()) if kb.any() else None,
+                "pasos": [int(vb.sum()), int(kb.sum())],
+                "pedidos": [int(len(np.unique(ped[vb]))), int(len(np.unique(ped[kb])))],
+                "tau0_vivo": float(np.median(tau[vb, 0])) if vb.any() else None,
+                "minp0_vivo": float(np.median(mp[vb, 0])) if vb.any() else None,
+                "version": int(np.median(ver[vb])) if vb.any() else None})
+        d["curva"] = curva
+        for x in curva:
+            _fila(f"analisis {tn} min {x['min']:3d}: vivo "
+                  f"{x['vivo'] if x['vivo'] is None else round(x['vivo'], 3)} "
+                  f"control {x['control'] if x['control'] is None else round(x['control'], 3)}"  # noqa: E501
+                  f" pasos {x['pasos']} pedidos {x['pedidos']} tau0 {x['tau0_vivo']}"
+                  f" min_p x{x['minp0_vivo']} version {x['version']}")
+        cr = d["crudo"]
+        _fila(f"analisis {tn}: crudo vivo - control {cr['dif']:+.4f} IC95 "
+              f"{cr['ic95']} ({d['pedidos']['vivo']} pedidos vivos, "
+              f"{d['pedidos']['control']} de control); por posicion "
+              + ", ".join(f"{j}: {x[0] or 0:.3f}/{x[1] or 0:.3f}"
+                          for j, x in pos.items()))
+        res["tramos"][tn] = d
+    if a.sin_juez:
+        return res
+    # --- juez en las filas de control --------------------------------------------
+    cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
+    ctx = Rp.Contexto(lote, a.tau_orden, cab, "completo", delta=False)
+    ctx.conjunto = "emulado"
+    xt = Tx.texto(ctx)
+    dn = np.arange(P)[None] < m["n_prop"].astype(np.int64)[:, None]
+    real_ctrl = np.flatnonzero(ok & (m["grupo"] == 1) & (ped >= 0)
+                               & (ctx.anclas >= 0))
+    rng = np.random.default_rng(a.semilla)
+    if a.muestra and len(real_ctrl) > a.muestra:
+        real_ctrl = np.sort(rng.choice(real_ctrl, a.muestra, replace=False))
+    sel = np.zeros(len(m), bool)
+    sel[real_ctrl] = True
+    tf, mf = _condicion_vivo_previa(m, tau, mp, real_ctrl)
+
+    def suma(e):
+        r = Tx.evaluar(ctx, e, sel, xt)["block"]
+        return np.where(dn, r, 0.0).sum(1)
+
+    e_reg = Estado(P)
+    e_reg.tau_registrada = e_reg.minp_registrada = True
+    base = suma(e_reg)
+    e_c = Estado(P)
+    e_c.tau_filas, e_c.minp_filas = tf, mf
+    cond = suma(e_c)
+    # con la capa vigente del grupo vivo en ese momento (por version)
+    ver_c = np.zeros(len(m), np.int64)
+    capa_arch = {}
+    for t in range(NT):
+        cs = sorted(cargas.get(1 + t, []) + cargas.get(4 + t, []))
+        if not cs:
+            continue
+        ts = np.array([x[0] for x in cs])
+        fc = real_ctrl[m["tramo"][real_ctrl] == t]
+        k = np.searchsorted(ts, t_s[fc], side="right") - 1
+        ver_c[fc] = np.where(k >= 0, np.array([x[1] for x in cs])[np.maximum(k, 0)],
+                             0)
+        for _, vv, arch in cs:
+            capa_arch[(t, vv)] = arch
+    con_capa = cond.copy()
+    for (t, vv), arch in sorted(capa_arch.items()):
+        fs = (m["tramo"] == t) & (ver_c == vv) & sel
+        if vv <= 1 or not fs.any():
+            continue
+        e = Estado(P)
+        e.tau_filas, e.minp_filas = tf, mf
+        e.pesos[1 + t] = leer_capa(arch)
+        e.ranura_tramo[t], e.alfa_tramo[t] = 1 + t, 1.0
+        sel_b = sel.copy()
+        sel[:] = fs
+        con_capa[fs] = suma(e)[fs]
+        sel[:] = sel_b
+    juez: dict = {}
+    for t, tn in enumerate(TRAMOS):
+        fs = sel & (m["tramo"] == t)
+        if not fs.any():
+            continue
+        dc = Rp.dif_pareada(cond[fs], base[fs], ped[fs])
+        dk = Rp.dif_pareada(con_capa[fs], base[fs], ped[fs])
+        dl = Rp.dif_pareada(con_capa[fs], cond[fs], ped[fs])
+        chk = Rp.dif_pareada(base[fs], acc[fs], ped[fs])
+        juez[tn] = {"condicion": dc, "condicion_y_capa": dk, "solo_capa": dl,
+                    "juez_menos_real_en_control": chk,
+                    "filas": int(fs.sum())}
+        _fila(f"analisis juez {tn} en {int(fs.sum())} filas de control: condicion "
+              f"del vivo (tau y min_p) {_fmt(dc)}; mas la capa vigente {_fmt(dk)}; "
+              f"solo la capa {_fmt(dl)}; control juez - real {_fmt(chk)}; vivo - "
+              f"control real {res['tramos'][tn]['crudo']['dif']:+.4f}")
+    res["juez_control"] = juez
+    # --- cada version guardada, publicada y sin recorte --------------------------
+    vers = {}
+    vj = sorted((c.ruta / "controlador").glob("*/versiones.jsonl"))
+    filas_v = []
+    for f in vj:
+        filas_v += [json.loads(x) for x in f.read_text().splitlines()]
+    for fv in filas_v:
+        t = TRAMOS.index(fv["tramo"])
+        if not _version_elegida(fv, filas_v):
+            continue
+        fs = sel & (m["tramo"] == t)
+        if not fs.any():
+            continue
+        A, B_ = leer_capa(fv["archivo"])
+        n = fv["norma"]
+        out = {}
+        for nom, esc in (("publicada", 1.0),
+                         ("entrenada", n["entrenada"] / max(n["publicada"], 1e-9))):
+            e = Estado(P)
+            e.tau_registrada = e.minp_registrada = True
+            e.pesos[1 + t] = (A, B_ * esc)
+            e.ranura_tramo[t], e.alfa_tramo[t] = 1 + t, 1.0
+            sel_b = sel.copy()
+            sel[:] = fs
+            r = suma(e)
+            sel[:] = sel_b
+            out[nom] = Rp.dif_pareada(r[fs], base[fs], ped[fs])
+        h = lote["h5"][np.flatnonzero(fs)[:300]]
+        xs = xt[0][np.flatnonzero(fs)[:300]]
+        okx = xs >= 0
+        dentro = []
+        for esc in (0.0, 1.0, n["entrenada"] / max(n["publicada"], 1e-9)):
+            h2 = C.aplicar_capa(h, A, B_ * esc, 1.0)
+            R_ = h2.shape[0]
+            ids, _ = cab.top16(h2.reshape(R_ * P, -1))
+            dentro.append((ids.reshape(R_, P, -1) == xs[..., None]).any(-1) & okx)
+        nx = max(int(okx.sum()), 1)
+        out["x_en_16"] = {"sin_capa": float(dentro[0].sum() / nx),
+                          "publicada": float(dentro[1].sum() / nx),
+                          "entrenada": float(dentro[2].sum() / nx)}
+        vers[f"{fv['tramo']}/v{fv['version']}"] = out
+        _fila(f"analisis version {fv['tramo']} v{fv['version']} (norma "
+              f"{n['publicada']:.3f}, entrenada {n['entrenada']:.2f}) en control: "
+              f"publicada {_fmt(out['publicada'])}; sin recorte "
+              f"{_fmt(out['entrenada'])}; x* en los 16 sin capa "
+              f"{out['x_en_16']['sin_capa']:.3f}, publicada "
+              f"{out['x_en_16']['publicada']:.3f}, sin recorte "
+              f"{out['x_en_16']['entrenada']:.3f}")
+    res["versiones"] = vers
+    return res
+
+
+def memoria(a) -> dict:
+    """Memoria corta de lo emitido (sin entrenar): en cada posicion con la palabra
+    correcta x* conocida (emit), si x* esta en los ultimos W tokens emitidos del
+    pedido (la captura solo tiene lo GENERADO, no la entrada); y el predictor de
+    n-gramas (las ultimas 1 o 2 palabras ya aparecieron juntas en los ultimos 128:
+    la que vino despues), cuantas veces acierta x* en los rechazos (lo que podria
+    rescatar) y cuantas propone otra en posiciones aceptadas (lo que podria
+    estorbar). Por tramo y posicion."""
+    c = _corrida(a)
+    lote = c.lote(("meta", "cand", "emit", "punt"))
+    m = lote.meta
+    ventanas = (20, 128, 512, 2000)
+    orden = np.lexsort((m["paso"], m["pedido"]))
+    tau = m["tau"].astype(np.float64)
+    temp = np.where(m["temp"] > 0, m["temp"], 1.0).astype(np.float64)
+    acum: dict = {}
+
+    def sumar(clave, x):
+        acum.setdefault(clave, [0, 0.0])
+        acum[clave][0] += 1
+        acum[clave][1] += float(x)
+
+    for p_ in np.unique(m["pedido"]):
+        if p_ < 0:
+            continue
+        filas = orden[m["pedido"][orden] == p_]
+        hist: list[int] = []
+        for f in filas:
+            na, npr, ne = int(m["n_acept"][f]), int(m["n_prop"][f]), int(m["n_emit"][f])
+            em = lote["emit"][f]
+            tn = TRAMOS[int(m["tramo"][f])]
+            if npr > 0 and ne > 0 and hist:
+                for j in range(min(na + 1, npr)):
+                    x = int(em[j])
+                    if x < 0:
+                        break
+                    ctxt = hist[-2000:] + [int(y) for y in em[:j]]
+                    rech = j == na
+                    cand = lote["cand"][f, j]
+                    dentro = bool((cand == x).any())
+                    if rech:
+                        sc = lote["punt"][f, j].astype(np.float64) / (
+                            temp[f] * tau[f, j])
+                        sc = np.where(np.isfinite(sc), sc, -np.inf)
+                        q = np.exp(sc - sc.max())
+                        q = q / q.sum()
+                        qx = float(q[cand == x].sum()) if dentro else 0.0
+                        clase = ("fuera" if not dentro else
+                                 "dentro_q_baja" if qx < 0.05 else "dentro")
+                        for w in ventanas:
+                            sumar((tn, "rechazo", clase, f"ultimos_{w}"),
+                                  x in ctxt[-w:])
+                    # n-gramas en los ultimos 128
+                    vent = ctxt[-128:]
+                    for orden_ng in (1, 2):
+                        if len(vent) <= orden_ng:
+                            continue
+                        clave_ng = tuple(vent[-orden_ng:])
+                        pred = None
+                        for i in range(len(vent) - orden_ng - 1, -1, -1):
+                            if tuple(vent[i:i + orden_ng]) == clave_ng:
+                                pred = vent[i + orden_ng]
+                                break
+                        tipo = "rechazo" if rech else "aceptada"
+                        sumar((tn, f"ng{orden_ng}", tipo, "propone"), pred is not None)
+                        if pred is not None:
+                            sumar((tn, f"ng{orden_ng}", tipo, "acierta"), pred == x)
+                            sumar((tn, f"ng{orden_ng}", tipo, f"acierta_pos{j}"),
+                                  pred == x)
+                            if rech:
+                                sumar((tn, f"ng{orden_ng}", "rechazo",
+                                       "acierta_fuera" if not dentro else
+                                       "acierta_dentro"), pred == x)
+            hist = (hist + [int(y) for y in em[:ne] if y >= 0])[-4000:]
+    res = {"/".join(k): {"n": n, "frac": s / n if n else None}
+           for k, (n, s) in sorted(acum.items())}
+    for k, d in res.items():
+        if "pos" not in k:
+            _fila(f"memoria {k}: {d['frac']:.4f} de {d['n']}")
+    res["aviso"] = ("la captura no tiene el contexto de entrada (prompt, "
+                    "resultados de herramientas): solo lo generado por el modelo")
+    return res
+
+
 def adaptador(a) -> dict:
     from vivo import cabeza as C
 
@@ -2375,7 +2735,8 @@ def argumentos(argv=None):
     ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
                                      "posicion0", "rechazo", "aproximaciones",
                                      "validar", "calibrar", "real", "sesion",
-                                     "filtros", "inversa", "cota", "fuera16"))
+                                     "filtros", "inversa", "cota", "fuera16",
+                                     "analisis", "memoria"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.01,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,"
@@ -2422,7 +2783,10 @@ def argumentos(argv=None):
                     help="otra corrida entera para entrenar (se juzga igual)")
     ap.add_argument("--semilla", type=int, default=0)
     ap.add_argument("--muestra", type=int, default=0,
-                    help="fuera16: rechazos al azar (0: todos)")
+                    help="fuera16: rechazos al azar; analisis: filas de control "
+                    "para el juez (0: todos)")
+    ap.add_argument("--sin-juez", action="store_true",
+                    help="analisis: solo las cuentas, sin la cabeza")
     ap.add_argument("--fragmentos", default=None,
                     help="numeros de fragmento a usar, p. ej. 1 o 1,2 (una captura)")
     ap.add_argument("--fragmentos-juicio", default=None,
@@ -2497,7 +2861,8 @@ def main(argv=None) -> None:
            "validar": validar, "calibrar": calibrar,
            "real": real, "sesion": sesion,
            "filtros": filtros, "inversa": inversa,
-           "cota": cota, "fuera16": fuera16}[a.modo](a)
+           "cota": cota, "fuera16": fuera16, "analisis": analisis,
+           "memoria": memoria}[a.modo](a)
     _sin_privados(res)
     res["segundos_total"] = time.time() - t0
     res["hilos"] = hilos

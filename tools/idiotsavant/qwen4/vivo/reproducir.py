@@ -210,6 +210,8 @@ def minp_de(ctx: Contexto, estado: Estado | None, filas: np.ndarray):
     ``tau_registrada`` para la tau)."""
     if estado is None or getattr(estado, "minp_registrada", False):
         return None
+    if getattr(estado, "minp_filas", None) is not None:
+        return np.asarray(estado.minp_filas[filas], np.float32)
     tr = ctx.meta["tramo"][filas].astype(np.int64)
     return estado.minp_tramo[tr].astype(np.float32)
 
@@ -223,6 +225,9 @@ def variante(ctx: Contexto, estado: Estado | None, filas: np.ndarray, info: dict
     tau = (m["tau"][filas].astype(np.float32)
            if estado is None or getattr(estado, "tau_registrada", False)
            else estado.tau_tramo[tr].astype(np.float32))
+    if estado is not None and getattr(estado, "tau_filas", None) is not None:
+        # tau por fila [N, P] (otra condicion en cada fila: analisis de sesion)
+        tau = np.asarray(estado.tau_filas[filas], np.float32)
     cand = ctx.lote["cand"][filas].astype(np.int64)
     pares = ctx.lote["pares"][filas].astype(np.float32)
     cb, pb = cand.copy(), pares.copy()   # base de la delta: lo registrado
