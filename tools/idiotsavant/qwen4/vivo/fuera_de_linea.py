@@ -1058,6 +1058,53 @@ def _pesos_ventana(forma: str, d: np.ndarray, cnt: np.ndarray, N: int) -> np.nda
     return np.where(dentro, w, 0.0).astype(np.float32)
 
 
+def _distancia_pila(t: list[int]) -> np.ndarray:
+    """Por posicion b: cuantas palabras distintas aparecieron desde la aparicion
+    anterior de ``t[b]`` (-1 si es la primera). Arbol de Fenwick sobre las marcas
+    de la aparicion mas reciente de cada palabra."""
+    n = len(t)
+    arbol = [0] * (n + 1)
+    ult: dict[int, int] = {}
+    out = np.full(n, -1, np.int64)
+    total = 0
+    for b, w in enumerate(t):
+        a_ = ult.get(w)
+        if a_ is not None:
+            i, s = a_ + 1, 0
+            while i > 0:
+                s += arbol[i]
+                i -= i & -i
+            out[b] = total - s
+            i = a_ + 1
+            while i <= n:
+                arbol[i] -= 1
+                i += i & -i
+            total -= 1
+        i = b + 1
+        while i <= n:
+            arbol[i] += 1
+            i += i & -i
+        total += 1
+        ult[w] = b
+    return out
+
+
+def _puntaje_servidor(t: list[int], sd: np.ndarray, N: int, vida: int) -> np.ndarray:
+    """Puntaje de la ventana del servidor en cada posicion, recien actualizado: N
+    ids unicos por recencia con desalojo del menos reciente; al repetirse,
+    puntaje <- puntaje * 2^(-d / vida) + 1 si seguia en la ventana (menos de N
+    distintas desde su aparicion anterior), si no vuelve a 1."""
+    s = [1.0] * len(t)
+    sdl = sd.tolist()
+    ult: dict[int, int] = {}
+    for b, w in enumerate(t):
+        a_ = ult.get(w)
+        if a_ is not None and 0 <= sdl[b] < N:
+            s[b] = s[a_] * 0.5 ** ((b - a_) / vida) + 1.0
+        ult[w] = b
+    return np.asarray(s, np.float64)
+
+
 def ventana(a) -> dict:
     """Empujon a la ventana de lo emitido, en la cabeza del borrador y ANTES de
     elegir los 16: a los logits del ``lm_head`` int8 servido (``Cabeza.logits``,
@@ -1110,6 +1157,9 @@ def ventana(a) -> dict:
     # (la lista con vida media v mira 4 v hacia atras: lo anterior pesa < 6 %)
     H = max([*ns, *(min(40000, 4 * v) for v in [*vidas, *pvidas])])
     pares_sp: dict = {v: [] for v in pvidas}   # (fila, j, lugar, conteo)
+    srv_n = a.servidor_n or []
+    srv_v = (a.servidor_vidas or [200, 1000, 5000]) if srv_n else []
+    H = max([H, *(min(40000, 4 * v) for v in srv_v)])
     orden = np.lexsort((m["paso"], m["pedido"]))
     win: list[tuple] = [None] * R
     t0 = time.time()
@@ -1118,17 +1168,25 @@ def ventana(a) -> dict:
         texto = np.concatenate([np.zeros(0, np.int64)] + [
             lote["emit"][f, :int(m["n_emit"][f])].astype(np.int64) for f in filas])
         texto = texto[texto >= 0]
+        s_srv = {}
+        if srv_n:
+            sd = _distancia_pila(texto.tolist())
+            s_srv = {(N, v): _puntaje_servidor(texto.tolist(), sd, N, v)
+                     for N in srv_n for v in srv_v}
         i0 = 0
         for f in filas:
             if pos_de[f] >= 0:
                 hr = texto[max(0, i0 - H):i0][::-1]       # 0 = la ultima emitida
                 ids, d, inv = np.unique(hr, return_index=True, return_inverse=True)
                 nn = len(ids)
+                # puntaje del servidor en su ultima aparicion, decaido hasta ahora
+                srv = {k_: (s_[i0 - 1 - d] * 0.5 ** (d / k_[1])).astype(np.float32)
+                       for k_, s_ in s_srv.items()}
                 win[pos_de[f]] = (
                     ids, d, {N: np.bincount(inv[:N], minlength=nn) for N in ns},
                     np.bincount(inv, minlength=nn),
                     {v: np.bincount(inv, 0.5 ** (np.arange(len(hr)) / v),
-                                    minlength=nn) for v in vidas})
+                                    minlength=nn) for v in vidas}, srv)
                 if pvidas and len(hr) > 1:
                     # pares (anterior -> siguiente) de la historia; la anterior en
                     # la posicion j es la del texto emitido (i0 + j - 1)
@@ -1155,14 +1213,22 @@ def ventana(a) -> dict:
     wcnt = {N: np.zeros((R, W), np.int32) for N in ns}
     wtot = np.zeros((R, W), np.int32)
     wsc = {v: np.zeros((R, W), np.float32) for v in vidas}
-    for r, (ids, d, cn, tot, sc) in enumerate(win):
+    wsrv = {(N, v): np.zeros((R, W), np.float32) for N in srv_n for v in srv_v}
+    for r, (ids, d, cn, tot, sc, srv) in enumerate(win):
         n_ = len(ids)
         wid[r, :n_], wd[r, :n_], wtot[r, :n_] = ids, d, tot
         for N in ns:
             wcnt[N][r, :n_] = cn[N]
         for v in vidas:
             wsc[v][r, :n_] = sc[v]
+        for k_, s_ in srv.items():
+            wsrv[k_][r, :n_] = s_
     del win
+    # puesto por recencia entre las palabras distintas (0 = la ultima emitida)
+    wrank = np.full((R, W), W, np.int32)
+    o_ = np.argsort(np.where(wd >= 0, wd, np.iinfo(np.int32).max), 1, kind="stable")
+    np.put_along_axis(wrank, o_, np.arange(W, dtype=np.int32)[None], 1)
+    wrank[wd < 0] = W
     cpar = {}
     for v in pvidas:
         cpar[v] = np.zeros((R, P, W), np.float32)
@@ -1312,10 +1378,12 @@ def ventana(a) -> dict:
 
     # (clave, peso [R, W], duda, clave de referencia para la comparacion apareada)
     combos: list[tuple] = []
+    n_ref = 2000 if 2000 in ns else ns[0]
     if a.un_factor:
-        for N in ns:
+        for N in [n_ref, *(x for x in ns if x != n_ref)]:
             for b in betas:
-                combos.append(de_ventana(formas[0], N, b, "no", 0.0))
+                base = de_ventana(formas[0], N, b, "no", 0.0)
+                combos.append((*base[:3], nombre(formas[0], n_ref, b, "no", 0.0)))
                 combos += [de_ventana(fo, N, b, "no", 0.0) for fo in formas[1:]]
                 combos += [de_ventana(formas[0], N, b, ra, 0.0) for ra in raras
                            if ra != "no"]
@@ -1336,7 +1404,29 @@ def ventana(a) -> dict:
                             + (f"/{ra}" if ra != "no" else ""),
                             lambda v=v, X=X, lf=lf, b=b, m2=min2, r_=rr_: b
                             * peso_lista(v, X, lf, m2) * peso_raras(r_), 0.0,
-                            nombre(formas[0], max(ns), b, "no", 0.0)))
+                            nombre(formas[0], n_ref, b, "no", 0.0)))
+
+    def peso_servidor(N, forma, v):
+        dentro = wrank < N
+        if forma == "plano":
+            return dentro.astype(np.float32)
+        if forma == "decae":
+            return np.where(dentro, 0.5 ** (np.maximum(wd, 0) / v), 0.0).astype(
+                np.float32)
+        return np.where(dentro, np.minimum(wsrv[N, v], 3.0) / 3.0, 0.0).astype(
+            np.float32)
+
+    for N in srv_n:
+        for sf in a.servidor_formas or ["plano", "decae", "tope"]:
+            for v in (srv_v if sf != "plano" else [0]):
+                for b in betas:
+                    for ra in raras:
+                        combos.append((
+                            f"servidor/N{N}/{sf}" + (f"/v{v}" if v else "")
+                            + f"/b{b:g}" + (f"/{ra}" if ra != "no" else ""),
+                            lambda N=N, sf=sf, v=v, b=b, r_=ra: b
+                            * peso_servidor(N, sf, v) * peso_raras(r_), 0.0,
+                            nombre(formas[0], n_ref, b, "no", 0.0)))
     por_clave = {c_[0]: c_ for c_ in combos}
     for C in a.pares_con or []:
         if C not in por_clave:
@@ -3652,6 +3742,15 @@ def argumentos(argv=None):
                     default=None, help="ventana: largo de la lista (50,200,1000)")
     ap.add_argument("--lista-formas", type=lambda s: s.split(","), default=None,
                     help="ventana: plano, tope")
+    ap.add_argument("--servidor-n", type=lambda s: [int(x) for x in s.split(",")],
+                    default=None, help="ventana: ventana del servidor, N ids unicos "
+                    "por recencia con puntaje que decae (p. ej. 50,200,1000,2048)")
+    ap.add_argument("--servidor-vidas", type=lambda s: [int(x) for x in
+                                                        s.split(",")],
+                    default=None, help="ventana: vidas medias del puntaje del "
+                    "servidor (200,1000,5000)")
+    ap.add_argument("--servidor-formas", type=lambda s: s.split(","), default=None,
+                    help="ventana: plano, decae, tope")
     ap.add_argument("--lista-min2", action="store_true",
                     help="ventana: tambien la lista solo con palabras vistas 2 veces")
     ap.add_argument("--pares-vidas", type=lambda s: [int(x) for x in s.split(",")],
