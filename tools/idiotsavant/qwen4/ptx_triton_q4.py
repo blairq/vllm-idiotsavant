@@ -7,10 +7,12 @@ variantes que se sirven del recorrido propio (K=16 candidatos, 7 pasos, un warp)
 para comparar, ``_selector_walk_kernel`` de vLLM con la misma forma; guarda cada PTX
 en ``docs/idiotsavant/qwen4/ptx/borrador_muestreo_q4_<variante>_sm86.ptx`` y da
 por variante: registros, derrame y shared de ``ptxas -v``, lineas del PTX e
-instrucciones por operacion (las 12 mas frecuentes). Antes de escribirlo compara el
-sha256 de cada PTX con el registrado en git (HEAD): una variante ya registrada que
-cambia da MAL (los kernels que ya sirven quedan byte a byte; las variantes del
-borrador vivo van en la copia ``_walk_q4_tau_kernel``).
+instrucciones por operacion (las 12 mas frecuentes). Antes de escribirlo compara
+cada PTX con el registrado en git (HEAD), normalizado (sin ``.loc``, ``.file``,
+comentarios ni DWARF: cambian con solo correr lineas del fuente o con la carpeta del
+arbol) y por cuenta de instrucciones de cada tipo: una variante ya registrada que
+cambia da MAL (los kernels que ya sirven no se tocan; las variantes del borrador
+vivo van en la copia ``_walk_q4_tau_kernel``). Una igual no se reescribe.
 
     lanzar_q4.py herramienta ptx_triton --fondo
 
@@ -87,19 +89,56 @@ def _ptxas(ptx: str, nombre: str) -> str:
                     or "spill" in x)
 
 
-def _contra_registrada(nombre: str, ruta: pathlib.Path, ptx: str) -> None:
-    """sha256 del PTX nuevo contra el registrado en git (HEAD). Una variante que ya
-    estaba registrada y cambia es MAL: los kernels que ya sirven no se tocan."""
+def normalizar(ptx: str) -> str:
+    """El PTX sin lo que no es codigo: comentarios ``//``, ``.loc`` y ``.file``
+    (lineas y rutas del fuente) y las secciones ``.debug_*`` (DWARF, con las mismas
+    rutas). Lo que queda: directivas, declaraciones e instrucciones."""
+    out, en_debug = [], False
+    for linea in ptx.splitlines():
+        s = linea.split("//", 1)[0].rstrip()
+        t = s.strip()
+        if en_debug:
+            en_debug = t != "}"
+            continue
+        if re.match(r"\.section\s+\.debug", t):
+            en_debug = True
+            continue
+        if not t or t.startswith((".loc", ".file")):
+            continue
+        out.append(s)
+    return "\n".join(out) + "\n"
+
+
+def _contra_registrada(nombre: str, ruta: pathlib.Path, ptx: str) -> bool:
+    """El PTX nuevo contra el registrado en git (HEAD), normalizado (``normalizar``:
+    sin numeros de linea, rutas ni DWARF), y la cuenta de instrucciones por tipo.
+    Una variante ya registrada que cambia es MAL: los kernels que ya sirven no se
+    tocan. Devuelve si hay que escribir el PTX (nueva o distinta: la igual queda
+    como esta en git)."""
     rel = ruta.relative_to(RAIZ).as_posix()
     r = subprocess.run(["git", "-C", str(RAIZ), "show", f"HEAD:{rel}"],
                        capture_output=True)
-    nuevo = hashlib.sha256(ptx.encode()).hexdigest()[:16]
+    bruto = hashlib.sha256(ptx.encode()).hexdigest()[:16]
+    nuevo = hashlib.sha256(normalizar(ptx).encode()).hexdigest()[:16]
     if r.returncode != 0:
-        fila(f"{nombre}: sha256 {nuevo}, variante nueva (sin PTX registrado)")
-        return
-    viejo = hashlib.sha256(r.stdout).hexdigest()[:16]
-    fila(f"{nombre}: sha256 {nuevo}, registrado {viejo}: "
-         f"{'igual byte a byte' if nuevo == viejo else 'DISTINTO'}", nuevo != viejo)
+        fila(f"{nombre}: sha256 normalizado {nuevo} (bruto {bruto}), variante nueva "
+             "(sin PTX registrado)")
+        return True
+    reg = r.stdout.decode()
+    viejo = hashlib.sha256(normalizar(reg).encode()).hexdigest()[:16]
+    c_nuevo, c_viejo = cuenta(ptx), cuenta(reg)
+    igual = nuevo == viejo and c_nuevo == c_viejo
+    dif = {op: (c_viejo.get(op, 0), c_nuevo.get(op, 0))
+           for op in set(c_nuevo) | set(c_viejo) if c_nuevo[op] != c_viejo[op]}
+    fila(f"{nombre}: sha256 normalizado {nuevo}, registrado {viejo}; "
+         f"{sum(c_nuevo.values())} instrucciones, registradas "
+         f"{sum(c_viejo.values())}: "
+         + ("mismas instrucciones (difiere solo en lineas, rutas o DWARF)"
+            if igual and bruto != hashlib.sha256(r.stdout).hexdigest()[:16]
+            else "igual byte a byte" if igual
+            else f"DISTINTO; instrucciones (registradas, nuevas) {dif}"),
+         not igual)
+    return not igual
 
 
 def main() -> int:
@@ -159,8 +198,8 @@ def main() -> int:
             continue
         ptx = k.asm["ptx"]
         ruta = DESTINO / f"borrador_muestreo_q4_{nombre}_sm86.ptx"
-        _contra_registrada(nombre, ruta, ptx)
-        ruta.write_text(ptx)
+        if _contra_registrada(nombre, ruta, ptx):
+            ruta.write_text(ptx)
         c = cuenta(ptx)
         flotante = sum(v for op, v in c.items()
                        if re.match(r"(add|sub|mul|fma|div|rcp|ex2|lg2|max|min|"
