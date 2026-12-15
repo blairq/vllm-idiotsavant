@@ -909,6 +909,18 @@ def aproximaciones(a) -> dict:
         p0 = Rp.dif_pareada(a0[ok0], (real[ok0] >= 1).astype(np.float64), ped[ok0])
         fin = val & ~ok & xt[2]
         sinp = val & ~ok & ~xt[2]
+        realj = np.stack([real > j for j in range(P)], 1).astype(np.float64)
+        por_pos = {k: [round(float(np.where(dentro, r[k], 0.0)[ok][:, j].mean()
+                                     - realj[ok][:, j].mean()), 4) for j in range(P)]
+                   for k in ("block", "token")}
+        igual = ((lote["borr"] == xt[0]) | ~dentro).all(1)
+        por_coinc = {}
+        for etiqueta, s_ in (("borrador = texto", ok & igual),
+                             ("borrador != texto", ok & ~igual)):
+            por_coinc[etiqueta] = Rp.dif_pareada(
+                np.where(dentro, r["block"], 0.0)[s_].sum(1), real[s_], ped[s_])
+        tx["por_posicion"] = por_pos
+        tx["por_coincidencia"] = por_coinc
         res[nombre] = {"fuentes": fu, "autocontrol": auto, "texto": tx,
                        "posicion0": p0, "filas": int(val.sum()),
                        "texto_completo": int(ok.sum()), "fuera_fin_de_pedido":
@@ -922,6 +934,10 @@ def aproximaciones(a) -> dict:
               f"{int(val.sum())} filas; fuera por fin de pedido {int(fin.sum())}, "
               f"otras {int(sinp.sum())}); posicion0 {f(p0)}; "
               f"{time.time() - t0:.0f} s")
+        _fila(f"aproximaciones {nombre} texto por posicion: block {por_pos['block']}"
+              f"; token {por_pos['token']}; "
+              + "; ".join(f"{k} (n {v['n']}) block {f(v)}"
+                          for k, v in por_coinc.items() if v["n"]))
     return res
 
 

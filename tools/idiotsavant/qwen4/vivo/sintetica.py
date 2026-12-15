@@ -205,6 +205,25 @@ def _del_rechazo(pfull, cand, punt, temp, emit, cs, Rs, us) -> dict:
             "bor_lse": blse.astype(np.float32)[None]}
 
 
+def _tramo_pos(t: int, largo_tok: int) -> int:
+    """Tramo de la posicion absoluta ``t`` de un pedido de ~``largo_tok`` tokens."""
+    prog = t / max(largo_tok, 1)
+    return 0 if prog < 0.4 else (2 if prog >= 0.6 else 1)
+
+
+def _h_pos(semilla: int, pedido: int, t0: int, n: int, base_h) -> np.ndarray:
+    """h [n, H] de las posiciones absolutas t0 .. t0 + n - 1 del pedido: funcion
+    fija de (semilla, pedido, posicion)."""
+    out = np.empty((n, H), np.float32)
+    for i in range(n):
+        g = np.random.default_rng([semilla, 7919, pedido, t0 + i])
+        if base_h is None:
+            out[i] = g.normal(0, 1, H)
+        else:
+            out[i] = g.normal(0, 1, base_h.shape[0]) @ base_h + 0.1 * g.normal(0, 1, H)
+    return out
+
+
 def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
             semilla: int = 0, rango: int = 32, frag_filas: int = 1000,
             dejar_parcial: bool = False, dt: float = 0.25,
@@ -237,6 +256,7 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
     hist: dict[int, Counter] = {}
     ult: dict[int, int] = {}
     largo: dict[int, int] = {}
+    largo_tok: dict[int, int] = {}
     hechos: dict[int, int] = {}
     params: dict[int, tuple] = {}
     activos: list[int] = []
@@ -253,6 +273,7 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
             activos.append(p)
             lm = largo_medio or filas // pedidos
             largo[p] = int(rng.integers(max(lm // 2, 2), lm * 2))
+            largo_tok[p] = 2 * largo[p]  # ~2 tokens por paso
             hechos[p] = 0
             hist[p] = Counter()
             ult[p] = int(rng.integers(V))
@@ -265,16 +286,19 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
         paso += 1
         lotes = []
         for p in list(activos):
-            prog = hechos[p] / largo[p]
-            tramo = 0 if prog < 0.4 else (2 if prog >= 0.6 else 1)
+            # todo lo del modelo depende de la POSICION absoluta en el texto del pedido
+            # (h y tramo), no del paso que la verifica: dos pasos que ven la misma
+            # posicion con el mismo prefijo ven la misma p, como un modelo de verdad
+            # (lo necesita el evaluador condicionado al texto emitido)
+            pos0 = sum(hist[p].values())
+            tramos = np.array([_tramo_pos(t, largo_tok[p]) for t in
+                               range(pos0, pos0 + P + 1)])
+            tramo = int(tramos[0])
             temp, top_k, top_p, min_p, rep, frec, pres = params[p]
-            if base_h is None:
-                h = rng.normal(0, 1, (P, H)).astype(np.float32)
-            else:
-                h = (rng.normal(0, 1, (P, base_h.shape[0])) @ base_h
-                     + 0.1 * rng.normal(0, 1, (P, H))).astype(np.float32)
-            hb = leer.f32_a_bf16(h)
-            hf = leer.bf16_a_f32(hb)
+            h_todas = _h_pos(semilla, p, pos0, P + 1, base_h)
+            hb = leer.f32_a_bf16(h_todas[:P])
+            hf_todas = leer.bf16_a_f32(leer.f32_a_bf16(h_todas))
+            hf = hf_todas[:P]
             cand, un = cab.top16(hb)
             pares = cab.selector(hf[None], cand[None], un[None],
                                  np.array([ult[p]]))[0]
@@ -299,9 +323,10 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
                 q[j] = np.exp(lq)
                 prev = e
             # modelo
-            h_obj = hf + (hf @ U[tramo]) @ W[tramo]
-            filas_obj = np.concatenate([h_obj, h_obj[-1:]])
-            lg = cab.logits(leer.f32_a_bf16(filas_obj)).numpy() * beta[tramo]
+            h_obj = np.stack([hf_todas[j] + (hf_todas[j] @ U[t_]) @ W[t_]
+                              for j, t_ in enumerate(tramos)])
+            lg = (cab.logits(leer.f32_a_bf16(h_obj)).numpy()
+                  * np.asarray(beta)[tramos][:, None])
             cuentas = np.zeros((P + 1, V), np.int64)
             for t_, c_ in hist[p].items():
                 cuentas[:, t_] += c_
