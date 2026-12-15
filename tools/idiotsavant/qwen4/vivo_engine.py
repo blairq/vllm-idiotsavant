@@ -648,6 +648,63 @@ def taus(textos: list[str] | None) -> list[tuple[str, list[float]]]:
     return out
 
 
+def poner_ordenes(p: Panel, k: str, a: argparse.Namespace) -> None:
+    """Las ordenes de ``--tau`` y ``--minp`` al grupo vivo; si una se corta, neutro."""
+    try:
+        for tipo, textos in (("temperatura", a.tau), ("minp", a.minp)):
+            for tramo, valores in taus(textos):
+                orden(p, k, tipo, {"tramo": tramo, "valores": valores},
+                      "vivo_engine opencode")
+    except (SystemExit, Exception):
+        orden(p, k, "neutro", {}, "vivo_engine opencode (tau o minp cortada)")
+        raise
+
+
+def cuentas_tramo(antes: dict, despues: dict) -> dict:
+    """Del grupo vivo entre dos lecturas de /metrics: {(tramo, "pasos"),
+    (tramo, "acept"), (tramo, j)} con j la posicion (aceptados en j)."""
+    pre = vivo_carga.PREFIJO
+    pos = sorted({int(dict(et)["posicion"]) for (n, et) in despues
+                  if n == f"{pre}aceptados_pos_total"})
+    out = {}
+    for t in vivo_carga.TRAMOS:
+        f = {"tramo": t, "grupo": "vivo"}
+        out[(t, "pasos")] = vivo_carga.delta(antes, despues, f"{pre}pasos_total", **f)
+        out[(t, "acept")] = vivo_carga.delta(antes, despues, f"{pre}aceptados_total",
+                                             **f)
+        for j in pos:
+            out[(t, j)] = vivo_carga.delta(antes, despues,
+                                           f"{pre}aceptados_pos_total",
+                                           posicion=str(j), **f)
+    return out
+
+
+def sumar_cuentas(acum: dict, c: dict) -> None:
+    for x, v in c.items():
+        acum[x] = acum.get(x, 0.0) + v
+
+
+def texto_alternado(acum: dict[str, dict]) -> list[str]:
+    """Por tramo (grupo vivo): aceptados por paso y por posicion con la orden
+    (``con``) y en ``neutro``, y la diferencia con menos neutro."""
+    filas = []
+    for t in vivo_carga.TRAMOS:
+        partes, por = [], {}
+        for cond in ("con", "neutro"):
+            c = acum.get(cond, {})
+            n = c.get((t, "pasos"), 0.0)
+            pos = sorted(j for (tt, j) in c if tt == t and isinstance(j, int))
+            por[cond] = (n, c.get((t, "acept"), 0.0) / n if n else float("nan"),
+                         [c[(t, j)] / n if n else float("nan") for j in pos])
+            partes.append(f"{cond} {por[cond][1]:.3f} ({n:.0f} pasos; "
+                          + " / ".join(f"{x:.2f}" for x in por[cond][2]) + ")")
+        d = por["con"][1] - por["neutro"][1]
+        dpos = [x - y for x, y in zip(por["con"][2], por["neutro"][2])]
+        filas.append(f"{t}: " + ", ".join(partes) + f"; diferencia {d:+.3f} ("
+                     + " / ".join(f"{x:+.2f}" for x in dpos) + ")")
+    return filas
+
+
 def orden(p: Panel, k: str, tipo: str, cuerpo: dict,
           motivo: str = "vivo_engine actuadores") -> dict:
     """Una orden: los dos rangos con la misma suma de verificacion (chequeo 4)."""
@@ -910,14 +967,10 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     # tau y multiplicador de min_p del grupo vivo por tramo antes de la sesion (el
     # control queda en 1); al final, neutro
     tocar = bool(a.tau or a.minp)
-    try:
-        for tipo, textos in (("temperatura", a.tau), ("minp", a.minp)):
-            for tramo, valores in taus(textos):
-                orden(p, k, tipo, {"tramo": tramo, "valores": valores},
-                      "vivo_engine opencode")
-    except (SystemExit, Exception):
-        orden(p, k, "neutro", {}, "vivo_engine opencode (tau o minp cortada)")
-        raise
+    alternar = int(a.alternar_minutos or 0)
+    if alternar and not tocar:
+        raise SystemExit("--alternar-minutos va con --tau o --minp")
+    poner_ordenes(p, k, a)
     if tocar:
         est = http("/vivo/estado", k)
         p.anotar(f"tau          pedida {a.tau}; /vivo/estado tau_tramo "
@@ -925,6 +978,9 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
         p.anotar(f"minp         pedido {a.minp}; /vivo/estado minp_tramo "
                  f"{json.dumps(est.get('minp_tramo'), ensure_ascii=False)}")
     antes = ini = vivo_carga.metricas(URL)
+    # bloques alternados: con la orden puesta y en neutro, sumados por condicion
+    acum: dict[str, dict] = {"con": {}, "neutro": {}}
+    cond, bloque0 = "con", ini
     if a.captura:
         captura(p, k, "iniciar", a.captura)
     env = {**os.environ, "XDG_DATA_HOME": str(xdg)}
@@ -950,6 +1006,17 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
                          + vivo_carga.texto_tramo(antes, ahora, seg)
                          + f"; eventos de opencode hasta aca {ev}")
                 antes = ahora
+                if alternar and (minuto % alternar == 0 or proc.poll() is not None
+                                 or minuto == int(a.minutos)):
+                    sumar_cuentas(acum[cond], cuentas_tramo(bloque0, ahora))
+                    bloque0 = ahora
+                    if proc.poll() is None and minuto < int(a.minutos):
+                        cond = "neutro" if cond == "con" else "con"
+                        if cond == "con":
+                            poner_ordenes(p, k, a)
+                        else:
+                            orden(p, k, "neutro", {}, "vivo_engine opencode")
+                        p.anotar(f"alternar     minuto {minuto}: pasa a {cond}")
                 if proc.poll() is not None:
                     p.anotar(f"opencode     termino solo a los "
                              f"{mmss(time.time() - t0)} (salida {proc.returncode})")
@@ -966,6 +1033,9 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     time.sleep(5)
     fin = vivo_carga.metricas(URL)
     total = time.time() - t0
+    if alternar:
+        for x in texto_alternado(acum):
+            p.anotar(f"alternado    {x}")
     p.anotar("total        " + vivo_carga.texto_tramo(ini, fin, total))
     p.anotar("posiciones   " + vivo_carga.texto_posiciones(ini, fin))
     for t in vivo_carga.TRAMOS:
@@ -1030,6 +1100,10 @@ def main() -> None:
     ap.add_argument("--tau", action="append",
                     help="opencode: tau del grupo vivo antes de la sesion, "
                          "TRAMO=v0,...,vP-1 (repetible; al final, neutro)")
+    ap.add_argument("--alternar-minutos", type=int, default=0,
+                    help="opencode: M minutos con --tau/--minp puestos, M en neutro, "
+                         "y asi; al final aceptados por paso y posicion de cada "
+                         "condicion (grupo vivo) y su diferencia")
     ap.add_argument("--minp", action="append",
                     help="opencode: multiplicador del min_p del borrador del grupo "
                          "vivo, TRAMO=m0,...,mP-1 (1 a 16; repetible; al final, "

@@ -382,6 +382,9 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
     # paso 1: final del prefill de los dos (sin borradores) y propuesta
     ib1 = _lote([A, B], [0, 2], [0, 0], [0, 0], [3, 3])
     v.verificado(ib1, torch.tensor([[11], [21]]), torch.tensor([1, 1]), vivos)
+    # el multiplicador de min_p que armo el paso (minp_req) va a la fila
+    v.minp_req[0] = torch.arange(1, P + 1, dtype=torch.float32)
+    v.minp_req[2] = 2.0
     p1 = _proponer(v, spec, ib1, g, vivos, pen)
     # paso 2: verifica P de cada uno; A acepta 2 (y cierra el pensamiento), B todos
     V = P + 1
@@ -434,6 +437,7 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
                                   semillas, True)
         rch_ref[e] = (m_["c"], m_["r"], m_["u"])
     v.verificado(ib2, smp2, torch.tensor([3, V]), vivos)
+    v.minp_req[0] = 3.0
     p2 = _proponer(v, spec, ib2, g, vivos, pen)
     # paso 3: B termino con 1 salida contada por el planificador (su fila sale al
     # escritor; su propuesta del paso 2 queda cortada); A rechaza todo
@@ -464,7 +468,7 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
     a = {f.stem: np.load(f) for f in pasos[0].glob("*.npy")}
     assert set(a) == {"meta", "h5", "cand", "unario", "pares", "punt", "borr",
                       "pen_prompt", "pen_cuenta", "emit", "obj_ids", "obj_logits",
-                      *captura.RECHAZO, "fc", "fc_idx"}
+                      *captura.RECHAZO, "minp_m", "fc", "fc_idx"}
     m = a["meta"]
     assert m.dtype == captura.meta(P) and len(m) == 3
     assert all(a[k].shape[0] == 3 for k in a if not k.startswith("fc"))
@@ -483,6 +487,10 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
     assert np.allclose(m["rep"], 1.05) and np.allclose(m["pres"], 1.5)
     assert list(m["ranura"]) == [0, 0, 0] and np.all(m["alfa"] == 0)
     assert np.all(m["tau"] == 1) and m["tau"].shape == (3, P)
+    assert a["minp_m"].dtype == np.float32 and a["minp_m"].shape == (3, P)
+    assert a["minp_m"][0].tolist() == [2.0] * P              # B, paso 1
+    assert a["minp_m"][1].tolist() == list(range(1, P + 1))  # A, paso 1
+    assert a["minp_m"][2].tolist() == [3.0] * P              # A, paso 2
     for k in ("h5", "cand", "unario", "pares", "punt", "borr"):
         assert np.array_equal(a[k][0], p1[k][1]), k
         assert np.array_equal(a[k][1], p1[k][0]), k
@@ -555,6 +563,12 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env, monkeypatch, P):
     monkeypatch.setattr(vr, "FC", {"fc": ((spec.hidden_size,), "<i2"),
                                    "fc_idx": ((2,), "<i8")})
     assert vr.leer_fragmento(pasos[0], P)[1] == []
+    # fila minp del revisor: lo de esta captura (grupos de A y B) y casos malos
+    assert vr.revisar_minp(a["minp_m"], m["grupo"]) == (
+        0, 3, int((m["grupo"] == opciones.CONTROL).sum()))
+    malo = np.ones((4, P), np.float32)
+    malo[0, 0], malo[1, 1], malo[2, 0] = np.nan, 17.0, 4.0
+    assert vr.revisar_minp(malo, np.array([0, 0, 1, 1])) == (2, 3, 1)
     # nivel 2: paso 1 todas las filas (sin borradores: 3 + 3); paso 2 las que
     # quedaron (3 de A, V de B); paso 3 una de A
     fc_esperado = np.concatenate([p1["fc"], p2["fc"][0:3], p2["fc"][V:2 * V],
@@ -2101,6 +2115,46 @@ def test_vivo_engine_actuadores_con_servidor_falso(tmp_path, monkeypatch,
          + ("el caso con el control cambiado es detectado" if control_cambia
             else "servidor bien, ninguna fila en falta")
          + "; un pedido ajeno repite")
+
+
+def test_opencode_alternado_cuentas():
+    """``vivo_engine opencode --alternar-minutos``: las cuentas de cada bloque (grupo
+    vivo, por tramo y posicion) se suman en su condicion; el control no entra; la
+    fila da aceptados por paso, por posicion y la diferencia con menos neutro."""
+    import vivo_engine as ve
+
+    pre = "vllm:q4_vivo_"
+
+    def lectura(pasos, acept, pos, ctl=0.0):
+        m = {}
+        for t in ("pensamiento", "respuesta", "herramienta"):
+            for g, f in (("vivo", 1.0), ("control", ctl)):
+                et = (("grupo", g), ("tramo", t))
+                m[(f"{pre}pasos_total", et)] = pasos * f
+                m[(f"{pre}aceptados_total", et)] = acept * f
+                for j, v in enumerate(pos):
+                    m[(f"{pre}aceptados_pos_total",
+                       tuple(sorted((*et, ("posicion", str(j))))))] = v * f
+        return m
+
+    l0 = lectura(0, 0, [0, 0])
+    l1 = lectura(100, 150, [80, 70], ctl=5.0)    # bloque con: 1,50 por paso
+    l2 = lectura(300, 350, [180, 170], ctl=9.0)  # bloque neutro: 200 pasos, 1,00
+    l3 = lectura(400, 500, [260, 240], ctl=9.0)  # con otra vez: 100 pasos, 1,50
+    acum = {"con": {}, "neutro": {}}
+    for cond, a_, b_ in (("con", l0, l1), ("neutro", l1, l2), ("con", l2, l3)):
+        ve.sumar_cuentas(acum[cond], ve.cuentas_tramo(a_, b_))
+    assert acum["con"][("respuesta", "pasos")] == 200
+    assert acum["con"][("respuesta", "acept")] == 300
+    assert acum["con"][("respuesta", 0)] == 160
+    assert acum["neutro"][("herramienta", 1)] == 100
+    filas = ve.texto_alternado(acum)
+    assert len(filas) == 3
+    assert filas[0] == ("pensamiento: con 1.500 (200 pasos; 0.80 / 0.70), neutro "
+                        "1.000 (200 pasos; 0.50 / 0.50); diferencia +0.500 (+0.30 / "
+                        "+0.20)")
+    fila("vivo alternado ok  bloques con y neutro sumados por condicion (solo grupo "
+         "vivo); aceptados por paso, por posicion y diferencia")
 
 
 # --- A2: rutas con dos rangos --------------------------------------------------------

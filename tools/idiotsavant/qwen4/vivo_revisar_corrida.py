@@ -60,6 +60,19 @@ def opcionales(p: int) -> dict:
             "rch_c": ((p,), "<f4"), "rch_r": ((p,), "<f4"), "rch_u": ((p,), "<f4")}
 
 
+def opcionales_minp(p: int) -> dict:
+    """Multiplicador del min_p del borrador por fila; falta en capturas anteriores."""
+    return {"minp_m": ((p,), "<f4")}
+
+
+def revisar_minp(mm: np.ndarray, grupo: np.ndarray) -> tuple[int, int, int]:
+    """Filas de ``minp_m`` [N, P]: fuera de [1, 16] o no finitas, con algun
+    multiplicador != 1, y de esas las del grupo de control (1; van 0)."""
+    mal = int((~np.isfinite(mm) | (mm < 1) | (mm > 16)).any(axis=1).sum())
+    no1 = (mm != 1).any(axis=1)
+    return mal, int(no1.sum()), int((no1 & (np.asarray(grupo) == 1)).sum())
+
+
 def aceptados_block(c: np.ndarray, r_res: np.ndarray, u: np.ndarray,
                     n_prop: np.ndarray) -> np.ndarray:
     """Aceptados por fila con la regla ``block`` de ``_rejection_kernel``, en float32
@@ -137,6 +150,7 @@ def leer_fragmento(carpeta: pathlib.Path, p: int) -> tuple[dict, list[str]]:
     OPC = opcionales(p)
     if (OPC.keys() & a.keys()) and not OPC.keys() <= a.keys():
         malos.append(f"de {sorted(OPC)} falta uno")
+    OPC = {**OPC, **opcionales_minp(p)}
     for k, (forma, dt) in OPC.items():
         x = a.get(k)
         if x is not None and (x.shape != (n, *forma) or x.dtype != np.dtype(dt)):
@@ -301,7 +315,9 @@ def main() -> None:
                  bytes_fc=0, con_transicion=0, rech_frag=0, rech_pos=0,
                  rech_mal=0, rech_sin=0, rech_lp_nan=0, rech_q=0, blk_filas=0,
                  blk_mal=0, cand_rep=0, dq_sin_rep=0.0, dq_con_rep=0.0,
-                 blk_greedy=0, blk_sin_c=0, blk_menos_inf=0, blk_sin_borr=0)
+                 blk_greedy=0, blk_sin_c=0, blk_menos_inf=0, blk_sin_borr=0,
+                 minp_frag=0, minp_filas=0, minp_mal=0, minp_no1=0,
+                 minp_control_no1=0)
     por_tramo = np.zeros(3, np.int64)
     filas_por_pedido: dict[int, tuple[int, int]] = {}
     h5_abs, h5_max, h5_nofin = [], 0.0, 0
@@ -395,6 +411,15 @@ def main() -> None:
                 d = dif[usar & sel[:, None]]
                 if d.size:
                     total[clave_] = max(total[clave_], float(d.max()))
+        if "minp_m" in arr:
+            # multiplicador de min_p: finito en [1, 16]; el grupo de control en 1
+            mm = np.asarray(arr["minp_m"][:k])
+            total["minp_frag"] += 1
+            total["minp_filas"] += len(mm)
+            mal, no1, ctl = revisar_minp(mm, m["grupo"])
+            total["minp_mal"] += mal
+            total["minp_no1"] += no1
+            total["minp_control_no1"] += ctl
         por_tramo += np.bincount(m["tramo"], minlength=3)[:3]
         orden = np.lexsort((m["paso"], m["pedido"]))
         for i0, i1 in zip(orden[:-1], orden[1:]):
@@ -457,6 +482,15 @@ def main() -> None:
              f"con repetidos")
     else:
         fila("rechazo ··· sin obj_lse/obj_emit (captura anterior)")
+    if total["minp_frag"]:
+        ok = total["minp_mal"] == 0 and total["minp_control_no1"] == 0
+        bien &= ok
+        fila(f"minp {'ok ' if ok else 'MAL'} {total['minp_filas']} filas en "
+             f"{total['minp_frag']} fragmentos: {total['minp_mal']} fuera de [1, 16] "
+             f"o no finitas, {total['minp_no1']} con multiplicador != 1, "
+             f"{total['minp_control_no1']} de ellas del grupo de control (van 0)")
+    else:
+        fila("minp ··· sin minp_m (captura anterior)")
     pt = total["pares_tramo"]
     ok = pt > 0 and total["tramo_mal"] <= 0.01 * pt
     bien &= ok

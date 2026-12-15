@@ -111,6 +111,8 @@ def formas(oculto: int, posiciones: int) -> dict[str, tuple[tuple[int, ...], np.
         "obj_cand_lp": ((p, NK), np.dtype("<f4")), "bor_lse": ((p,), np.dtype("<f4")),
         "rch_c": ((p,), np.dtype("<f4")), "rch_r": ((p,), np.dtype("<f4")),
         "rch_u": ((p,), np.dtype("<f4")),
+        # multiplicador del min_p del borrador (minp_req) que uso el recorrido
+        "minp_m": ((p,), np.dtype("<f4")),
         "fc": ((oculto,), np.dtype("<i2")), "fc_idx": ((2,), np.dtype("<i8")),
     }
 
@@ -215,7 +217,7 @@ class Fragmento:
     def cerrar(self) -> pathlib.Path:
         for nombre in ("meta", "h5", "cand", "unario", "pares", "punt", "borr",
                        "pen_prompt", "pen_cuenta", "emit", "obj_ids", "obj_logits",
-                       *RECHAZO):
+                       "minp_m", *RECHAZO):
             self._archivo(nombre)  # un fragmento sin filas igual trae todo
         for f in self.archivos.values():
             f.cerrar()
@@ -610,6 +612,8 @@ def unir(prop: dict, n_prop: int, n_emit: int, emitidos: np.ndarray,
         "unario": prop["unario"][None], "pares": prop["pares"][None],
         "punt": prop["punt"][None], "borr": prop["borr"][None],
         "pen_prompt": prop["pen_prompt"][None], "pen_cuenta": prop["pen_cuenta"][None],
+        "minp_m": (np.asarray(prop["minp_m"], np.float32)[None] if "minp_m" in prop
+                   else np.full((1, p), np.nan, np.float32)),
         "emit": emit, "obj_ids": ids, "obj_logits": lg, **out,
     }
 

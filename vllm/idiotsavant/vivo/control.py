@@ -645,6 +645,7 @@ class Vivo:
             "borr": spec.draft_tokens[:n].to(torch.int32),
             "tramo": self.tramo_req[seguro], "ranura": self.ranura_req[seguro],
             "alfa": self.alfa_req[seguro], "tau": self.tau_req[seguro],
+            "minp_m": self.minp_req[seguro],
         }
         info = {"req_ids": list(input_batch.req_ids[:n]),
                 "idx": np.asarray(input_batch.idx_mapping_np[:n]).copy(),
@@ -764,6 +765,7 @@ class Vivo:
                 "pedido": int(self.pedido_np[r]), "tramo": int(a["tramo"][i]),
                 "grupo": int(self.grupo_np[r]), "ranura": int(a["ranura"][i]),
                 "alfa": float(a["alfa"][i]), "tau": a["tau"][i].copy(),
+                "minp_m": a["minp_m"][i].copy(),
                 **{k: m[j] for j, k in enumerate(MUESTREO)},
             }
             self.union.propuesta(rid, info["paso"], fila)
@@ -843,6 +845,7 @@ class Vivo:
                 "punt": ((mr, P, K), torch.float32), "borr": ((mr, P), torch.int32),
                 "tramo": ((mr,), torch.int32), "ranura": ((mr,), torch.int32),
                 "alfa": ((mr,), torch.float32), "tau": ((mr, P), torch.float32),
+                "minp_m": ((mr, P), torch.float32),
                 "pen_prompt": ((mr, P, K), torch.uint8),
                 "pen_cuenta": ((mr, P, K), torch.int16),
             }, RANURAS_COPIA)
