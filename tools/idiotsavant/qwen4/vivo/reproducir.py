@@ -32,8 +32,17 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from vivo import borrador as B  # noqa: E402
 from vivo import leer  # noqa: E402
-from vivo.estado import NT, TRAMOS, Estado, Orden, Registro, \
-    escribir_json, fila_evento  # noqa: E402
+from vivo.estado import (
+    NT,
+    TAU_MAX,
+    TAU_MIN,
+    TRAMOS,
+    Estado,
+    Orden,
+    Registro,
+    escribir_json,  # noqa: E402
+    fila_evento,
+)
 
 GRUPOS = ("vivo", "control")
 SIN_H5 = tuple(n for n in leer.PASOS + leer.OPCIONALES if n != "h5")
@@ -195,6 +204,16 @@ def _extra(lote, filas):
                            lote["emit"][filas]], 1).astype(np.int64)
 
 
+def minp_de(ctx: Contexto, estado: Estado | None, filas: np.ndarray):
+    """Multiplicador del min_p [R, P] de la variante en ``filas``; None = el
+    registrado por fila (sin estado, o con el atributo ``minp_registrada``, como
+    ``tau_registrada`` para la tau)."""
+    if estado is None or getattr(estado, "minp_registrada", False):
+        return None
+    tr = ctx.meta["tramo"][filas].astype(np.int64)
+    return estado.minp_tramo[tr].astype(np.float32)
+
+
 def variante(ctx: Contexto, estado: Estado | None, filas: np.ndarray, info: dict):
     """(tau, cand, pares, cand_base, pares_base, metodo) de la variante en ``filas``
     (None = la tau registrada por fila, sin capa)."""
@@ -286,8 +305,10 @@ def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
         tau, cand, pares, cb, pb, metodo = variante(ctx, estado, filas, info)
         NP = cand.shape[1]
         met[filas] = metodo
+        mm = minp_de(ctx, estado, filas)
         peso[filas], el_v[filas] = importancia(ctx, filas, tau, cand, pares, cb, pb,
-                                               info.setdefault("delta_camino", {}))
+                                               info.setdefault("delta_camino", {}),
+                                               minp_m=mm)
         if M == 0:  # solo importancia: las cotas del recorrido quedan en nan
             el[filas] = elr[filas] = dv[filas] = np.nan
             pm[filas] = np.nan
@@ -297,7 +318,7 @@ def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
         x, logq, _ = B.recorrer(ctx.lote, ctx.penal, filas, tau, g, cand, pares,
                                 ctx.tau_orden, delta=ctx.delta, cand_base=cb,
                                 pares_base=pb, sin_nuevos=ctx.sin_nuevos,
-                                cuentas=info.setdefault("delta", {}))
+                                cuentas=info.setdefault("delta", {}), minp_m=mm)
         R = len(filas)
         borr = ctx.lote["borr"][filas].astype(np.int64)
         dif = x != borr[None]
@@ -330,7 +351,7 @@ def _valor(ids, val, tok):
 
 
 def importancia(ctx: Contexto, filas, tau, cand, pares, cand_base=None,
-                pares_base=None, cuentas=None):
+                pares_base=None, cuentas=None, minp_m=None):
     """Valor de una variante sobre el camino REGISTRADO (los tokens que el borrador
     sorteo de verdad, con la p del modelo condicionada a ese prefijo, conocida).
 
@@ -361,7 +382,8 @@ def importancia(ctx: Contexto, filas, tau, cand, pares, cand_base=None,
     _, lqv, sv = B.recorrer(ctx.lote, ctx.penal, filas, tau, np.zeros((1, R, NP, K)),
                             cand, pares, ctx.tau_orden, forzar=borr,
                             delta=ctx.delta, cuentas=cuentas, cand_base=cand_base,
-                            pares_base=pares_base, sin_nuevos=ctx.sin_nuevos)
+                            pares_base=pares_base, sin_nuevos=ctx.sin_nuevos,
+                            minp_m=minp_m)
     lqv, sv = lqv[0], sv[0]
     candr = ctx.lote["cand"][filas].astype(np.int64)
     lqr = B.q_de_puntajes(ctx.lote["punt"][filas], m["temp"][filas])
@@ -693,7 +715,7 @@ def estado_de_args(a, posiciones: int) -> Estado | None:
         vals = [float(y) for y in v.split(",")]
         if len(vals) != posiciones:
             raise SystemExit(f"--tau {x}: van {posiciones} valores (posiciones)")
-        e.tau_tramo[_t(t)] = np.clip(vals, 0.5, 2.0)
+        e.tau_tramo[_t(t)] = np.clip(vals, TAU_MIN, TAU_MAX)
     alfas = dict(x.split("=") for x in (a.alfa or []))
     for i, x in enumerate(a.capa or []):
         t, ruta = x.split("=", 1)

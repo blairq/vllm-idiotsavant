@@ -6,8 +6,7 @@
 ventana_s = 600        # historia que se reproduce
 cada_s = 120           # cada cuanto se decide
 paso = 0.05            # cambio maximo por posicion y actualizacion
-tau_min = 0.5
-tau_max = 2.0
+# el rango de tau es el del servidor: vivo/estado.py (TAU_MIN, TAU_MAX), sin copia aca
 min_pasos = 500        # pasos del grupo vivo del tramo en la ventana
 margen = 0.01          # ganancia minima en aceptados por paso
 exigir_ic = true       # ademas, limite inferior del IC 95 % (Bonferroni) > 0

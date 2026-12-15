@@ -486,6 +486,7 @@ class AdaptadorRapido(Algoritmo):
         for A_, B_ in (vig, nueva):
             e = Estado(estado.posiciones)
             e.tau_tramo = estado.tau_tramo.copy()
+            e.minp_tramo = estado.minp_tramo.copy()
             e.pesos[1 + t] = (A_, B_)
             e.ranura_tramo[t] = 1 + t
             e.alfa_tramo[t] = 1.0
@@ -504,6 +505,7 @@ class AdaptadorRapido(Algoritmo):
         base = Rp.evaluar_real(ctx)
         e0 = Estado(estado.posiciones)
         e0.tau_tramo = estado.tau_tramo.copy()
+        e0.minp_tramo = estado.minp_tramo.copy()
         r0, _ = Rp.evaluar(ctx, e0, self.mc, self.semilla, sel=sel, base=base)
         con = sel & (ctx.anclas >= 0)
         ped = v.lote.meta["pedido"][con]

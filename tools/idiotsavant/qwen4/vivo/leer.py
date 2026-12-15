@@ -36,7 +36,10 @@ PASOS = ("meta", "h5", "cand", "unario", "pares", "punt", "borr", "emit", "obj_i
 # ``Corrida.lote`` los trae si estan): lo que leen las penalizaciones del walk, y lo
 # que usa el muestreo por rechazo del servidor (``sintetica.formas_rechazo``).
 OPCIONALES = ("pen_prompt", "pen_cuenta", "obj_lse", "obj_emit", "obj_cand_lp",
-              "rch_c", "rch_r", "rch_u", "bor_lse")
+              "rch_c", "rch_r", "rch_u", "bor_lse", "minp_m")
+# Opcionales con valor neutro: un fragmento que no los tiene se completa con ese
+# valor al juntar (``minp_m``: multiplicador del min_p del borrador, 1 = sin cambio).
+NEUTROS = {"minp_m": 1.0}
 NIVEL2 = ("fc", "fc_idx")
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
 GRUPOS = ("vivo", "control")
@@ -165,6 +168,17 @@ class Lote:
     def tomar(self, sel) -> Lote:
         return Lote({k: v[sel] for k, v in self.datos.items()}, self.origen[sel])
 
+    def minp_m(self, filas=None) -> np.ndarray:
+        """Multiplicador del min_p del borrador ``[R, P]`` registrado (``filas``:
+        None = todas): 1 donde la captura no lo trae (corridas anteriores, o NaN en
+        la fila)."""
+        filas = slice(None) if filas is None else filas
+        P = self.meta["tau"].shape[1]
+        if "minp_m" not in self.datos:
+            return np.ones((len(np.arange(len(self))[filas]), P), np.float32)
+        m = np.asarray(self.datos["minp_m"][filas], np.float32)
+        return np.where(np.isfinite(m), m, np.float32(1.0))
+
     def h5(self) -> np.ndarray:
         """``h5`` en float32 ``[N, P, H]``."""
         return bf16_a_f32(self.datos["h5"])
@@ -174,10 +188,19 @@ class Lote:
         lotes = [x for x in lotes if len(x)]
         if not lotes:
             return Lote({}, np.zeros((0, 2), np.int64))
-        # un opcional que falta en algun fragmento no se junta (todos o ninguno)
+        # un opcional que falta en algun fragmento no se junta (todos o ninguno),
+        # salvo los NEUTROS: el fragmento que no lo tiene va con el valor neutro
         claves = [k for k in lotes[0].datos if all(k in x.datos for x in lotes)]
-        return Lote({k: np.concatenate([x.datos[k] for x in lotes]) for k in claves},
-                    np.concatenate([x.origen for x in lotes]))
+        neutros = [k for k in NEUTROS if k not in claves
+                   and any(k in x.datos for x in lotes)]
+        datos = {k: np.concatenate([x.datos[k] for x in lotes]) for k in claves}
+        for k in neutros:
+            ej = next(x.datos[k] for x in lotes if k in x.datos)
+            datos[k] = np.concatenate([
+                x.datos[k] if k in x.datos
+                else np.full((len(x), *ej.shape[1:]), NEUTROS[k], ej.dtype)
+                for x in lotes])
+        return Lote(datos, np.concatenate([x.origen for x in lotes]))
 
 
 def vacio() -> Lote:

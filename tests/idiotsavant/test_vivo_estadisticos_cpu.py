@@ -40,7 +40,7 @@ from vivo import leer, sintetica  # noqa: E402
 from vivo import reproducir as Rp  # noqa: E402
 from vivo import texto as Tx  # noqa: E402
 from vivo.algoritmos import Entorno, Ventana, crear, leer_config  # noqa: E402
-from vivo.estado import Estado, leer_capa  # noqa: E402
+from vivo.estado import TAU_MAX, TAU_MIN, Estado, leer_capa  # noqa: E402
 
 FILAS = 12_000
 
@@ -163,7 +163,7 @@ def test_tau_rejilla(corrida):
          f"{tau.round(2).tolist()}; politica contra sin cambios {d['dif']:+.4f} IC95 "
          f"{d['ic95']}; {res['ordenes']} ordenes")
     assert res["ordenes"] > 0
-    assert ((tau >= t["tau_min"] - 1e-6) & (tau <= t["tau_max"] + 1e-6)).all(), tau
+    assert ((tau >= TAU_MIN - 1e-6) & (tau <= TAU_MAX + 1e-6)).all(), tau
     assert tau[0].mean() < 1.0 and tau[2].mean() > 1.0, tau
     assert d["dif"] > 0, d
 

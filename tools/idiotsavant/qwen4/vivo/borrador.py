@@ -487,14 +487,25 @@ def aceptacion(obj: Objetivo, filas: np.ndarray, x: np.ndarray, q_ids: np.ndarra
 # --- recorrido de una variante --------------------------------------------------------
 
 
+def minp_efectivo(min_p: np.ndarray, m: np.ndarray) -> np.ndarray:
+    """min_p de cada posicion con el multiplicador ``m`` [R, P] del borrador vivo,
+    como el servidor (``_walk_q4_kernel``): ``min(min_p * m, 1)`` en float32; un
+    pedido sin min_p (0) sigue sin min_p."""
+    mp = np.asarray(min_p, F32)[:, None]
+    return np.minimum(mp * np.asarray(m, F32), F32(1.0)).astype(F32)
+
+
 def recorrer(lote, penal: Penal, filas: np.ndarray, tau: np.ndarray, gumbel: np.ndarray,
              cand: np.ndarray | None = None, pares: np.ndarray | None = None,
              tau_orden: str = "despues", forzar: np.ndarray | None = None,
              delta: bool = False, cuentas: dict | None = None,
              cand_base: np.ndarray | None = None, pares_base: np.ndarray | None = None,
-             sin_nuevos: bool = False):
+             sin_nuevos: bool = False, minp_m: np.ndarray | None = None):
     """Recorrido del borrador sobre ``pares`` (los registrados o los de una variante
-    que cambia el estado final) con ``tau`` [R, P].
+    que cambia el estado final) con ``tau`` [R, P] y el multiplicador del min_p
+    ``minp_m`` [R, P] (None = el registrado por fila, 1 si la captura no lo trae; el
+    min_p de la posicion j es ``min(min_p * m_j, 1)``, antes de tau como en el
+    servidor).
 
     Con ``delta`` la variante se expresa como DIFERENCIA sobre lo registrado:
     mientras el prefijo de la muestra es el registrado, el puntaje (penalizado,
@@ -565,7 +576,11 @@ def recorrer(lote, penal: Penal, filas: np.ndarray, tau: np.ndarray, gumbel: np.
     rep = np.tile(p.rep, M)
     frec, pres = np.tile(p.frec, M), np.tile(p.pres, M)
     temp = np.tile(p.temp, M)
-    tk, tp, mp = np.tile(p.top_k, M), np.tile(p.top_p, M), np.tile(p.min_p, M)
+    tk, tp = np.tile(p.top_k, M), np.tile(p.top_p, M)
+    m_reg = lote.minp_m(filas)
+    mp_reg = minp_efectivo(p.min_p, np.broadcast_to(m_reg, (R, NP)))
+    mp_var = (mp_reg if minp_m is None else
+              minp_efectivo(p.min_p, np.broadcast_to(minp_m, (R, NP))))
     ar = np.arange(K)[None]
     for j in range(NP):
         s = np.take_along_axis(np.broadcast_to(pares[None, :, j], (M, R, K, K)),
@@ -609,6 +624,7 @@ def recorrer(lote, penal: Penal, filas: np.ndarray, tau: np.ndarray, gumbel: np.
             if sin_nuevos:
                 s = np.where(igual[..., None] & ~hay_r[None], NEG, s)
             s = s.reshape(M * R, K)
+        mp = np.tile(mp_var[:, j], M)
         if tau_orden == "antes":
             s = filtrar(s / tj, temp, tk, tp, mp)
         else:
@@ -617,6 +633,7 @@ def recorrer(lote, penal: Penal, filas: np.ndarray, tau: np.ndarray, gumbel: np.
         if delta:
             s = np.where(igual[..., None] & muerto[None], NEG, s)
             exacta = igual & ((tau[:, j] == tau_reg[:, j])
+                              & (mp_var[:, j] == mp_reg[:, j])
                               & (cj == cand_reg[:, j]).all(-1)
                               & (cb[:, j] == cand_reg[:, j]).all(-1))[None] & \
                 (dlt == 0).all(-1)

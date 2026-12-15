@@ -47,7 +47,17 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from vivo import leer  # noqa: E402
 from vivo import reproducir as Rp  # noqa: E402
-from vivo.estado import NT, TRAMOS, Estado, escribir_json, leer_capa  # noqa: E402
+from vivo.estado import (
+    MINP_MAX,
+    MINP_MIN,
+    NT,
+    TAU_MAX,
+    TAU_MIN,
+    TRAMOS,
+    Estado,  # noqa: E402
+    escribir_json,
+    leer_capa,
+)
 
 
 def _fila(texto: str) -> None:
@@ -113,6 +123,48 @@ def _entrena(a, lote) -> np.ndarray:
     return _primero(lote.meta, a.entrenar)
 
 
+def _partes_txt(a) -> tuple[str, str]:
+    """(donde se elige o entrena, donde se juzga), para las filas."""
+    fj = getattr(a, "fragmentos_juicio", None)
+    if fj:
+        return (f"los fragmentos {a.fragmentos}", f"los fragmentos de juicio {fj}")
+    return (f"el primer {a.entrenar:.0%} del tiempo de cada tramo",
+            f"el {1 - a.entrenar:.0%} final del tiempo de cada tramo")
+
+
+def _condiciones(lote, sel: np.ndarray) -> dict[str, np.ndarray]:
+    """Filas de ``sel`` agrupadas por tramo y condicion REGISTRADA de cada fila (tau
+    y multiplicador del min_p por posicion, ``minp_m``; 1 si la captura no lo trae):
+    con bloques alternados en una misma captura cada condicion va aparte, sin mirar
+    el fragmento."""
+    m = lote.meta
+    tau = np.round(m["tau"].astype(np.float64), 4)
+    mm = np.round(lote.minp_m().astype(np.float64), 4)
+    out: dict[str, np.ndarray] = {}
+    for t, tn in enumerate(TRAMOS):
+        st = sel & (m["tramo"] == t)
+        if not st.any():
+            continue
+        clave = np.concatenate([tau, mm], 1)[st]
+        u, inv = np.unique(clave, axis=0, return_inverse=True)
+        idx = np.flatnonzero(st)
+        for i, k in enumerate(u):
+            s = np.zeros(len(m), bool)
+            s[idx[inv.reshape(-1) == i]] = True
+            P = tau.shape[1]
+            out[f"{tn} / tau {k[:P].tolist()} min_p x{k[P:].tolist()}"] = s
+    return out
+
+
+def _grupos_inversa(a, lote, sel) -> dict[str, np.ndarray]:
+    """Por tramo, o con ``--por-condicion`` por tramo y condicion registrada."""
+    if getattr(a, "por_condicion", False):
+        return _condiciones(lote, sel)
+    m = lote.meta
+    return {tn: sel & (m["tramo"] == t) for t, tn in enumerate(TRAMOS)
+            if (sel & (m["tramo"] == t)).any()}
+
+
 def _primero(m, frac: float) -> np.ndarray:
     """[N] bool: el primer ``frac`` del tiempo DE CADA TRAMO (por ``t_ns``); el
     resto es lo que se juzga. Partir por tramo deja la misma proporcion en cada uno
@@ -154,8 +206,7 @@ def rejilla(a) -> dict:
     cfg = leer_config(a.config)["tau_rejilla"]
     margen = float(cfg.get("margen", 0.01))
     exigir_ic = bool(cfg.get("exigir_ic", True))
-    tau_min = float(cfg.get("tau_min", 0.5))
-    tau_max = float(cfg.get("tau_max", 2.0))
+    tau_min, tau_max = TAU_MIN, TAU_MAX     # los del servidor (vivo.estado)
     c = _corrida(a)
     P = c.posiciones
     lote = c.lote(Rp.SIN_H5)
@@ -169,9 +220,10 @@ def rejilla(a) -> dict:
     # fragmentos de elegir) y se mide en el resto
     elegir = _entrena(a, lote)
     tau0, aparte = _tau_registrada(m[elegir], P)
-    _fila(f"rejilla {c.ruta.name}: {len(lote)} filas, P = {P}; elige en el primer "
-          f"{a.entrenar:.0%} del tiempo de cada tramo ({int(elegir.sum())} filas), "
-          f"mide en el resto"
+    _fila(f"rejilla {c.ruta.name}: {len(lote)} filas, P = {P}; elige en "
+          f"{_partes_txt(a)[0]} ({int(elegir.sum())} filas), mide en "
+          f"{_partes_txt(a)[1]}; solo tau (el min_p de cada fila, el registrado); "
+          f"rango del servidor [{tau_min:g}, {tau_max:g}]"
           f"; regla: concluyente, ganancia >= {margen}"
           + (" e IC95 > 0" if exigir_ic else "") + f"; tau registrada por tramo "
           f"{tau0.tolist()}; filas con otra tau {aparte}; sin cambios: posiciones "
@@ -182,6 +234,7 @@ def rejilla(a) -> dict:
     propuesta = tau0.copy()
     # control: la tau registrada como variante tiene que dar exactamente 0
     e = Estado(P)
+    e.minp_registrada = True
     e.tau_tramo = tau0.copy()
     rc, ic = Rp.evaluar(ctx, e, 0, a.semilla, base=base)
     res["control_tau_registrada"] = {}
@@ -204,6 +257,7 @@ def rejilla(a) -> dict:
                 if abs(v - tau0[t, j]) < 1e-6:
                     continue
                 e = Estado(P)
+                e.minp_registrada = True
                 e.tau_tramo = tau0.copy()
                 e.tau_tramo[t, j] = v
                 r1, i1 = Rp.evaluar(ctx, e, 0, a.semilla, sel=sel, base=base)
@@ -228,6 +282,7 @@ def rejilla(a) -> dict:
                 + f" -> optimo {opt}" + (" (BORDE de la rejilla)" if borde else "")
                 + f", propuesta {propuesta[t, j]:g}")
     e = Estado(P)
+    e.minp_registrada = True
     e.tau_tramo = propuesta
     r1, i1 = Rp.evaluar(ctx, e, 0, a.semilla, base=base)
     res["propuesta"] = propuesta.tolist()
@@ -243,7 +298,8 @@ def rejilla(a) -> dict:
         _fila(f"rejilla propuesta {propuesta.tolist()}; combinada contra sin cambios "
               f"en {parte} "
               + ("(los mismos datos con que se eligio: optimista)" if parte ==
-                 "eleccion" else "(30 % final, no visto al elegir)") + ": "
+                 "eleccion" else f"({_partes_txt(a)[1]}, no visto al elegir)")
+              + ": "
               + "; ".join(f"{tn} {_fmt(d)}" for tn, d in
                           res[f"combinada_{parte}"].items()))
     _fila(f"rejilla posiciones de la combinada {_cuentas(i1)}; "
@@ -302,7 +358,8 @@ def _juzgar(alg, t, ctx, v_pru, A, B_, gradas, descomponer: bool) -> dict:
     if getattr(ctx, "tau_base", None) is not None:
         e0.tau_tramo = np.asarray(ctx.tau_base, np.float32).copy()
     if getattr(ctx, "tau_registrada", False):
-        e0.tau_registrada = True     # base: la tau registrada de cada fila
+        # base: la condicion registrada de cada fila (tau y min_p)
+        e0.tau_registrada = e0.minp_registrada = True
     r0, _ = Rp.evaluar(ctx, e0, alg.mc, alg.semilla, sel=sel, base=base)
 
     def con(alfa):
@@ -327,22 +384,21 @@ def _juzgar(alg, t, ctx, v_pru, A, B_, gradas, descomponer: bool) -> dict:
     combo = getattr(ctx, "combo", None)
     if combo and t in combo:
         # a alfa 1 encima de la mejor tau x min_p del tramo, contra esa sola
-        from vivo import borrador as Bo
         from vivo import texto as Tx
 
         if getattr(ctx, "_xt_combo", None) is None:
             ctx._xt_combo = Tx.texto(ctx)
-        tau_c, f = combo[t]
-        aj = None if f == 1 else _aj_minp(Bo.Params.de(mp), f)
+        tau_c, minp_c = combo[t]
         ec0 = Estado(len(mp["tau"][0]))
         ec0.tau_tramo = np.asarray(tau_c, np.float32).copy()
+        ec0.minp_tramo = np.asarray(minp_c, np.float32).copy()
         ec1 = ec0.copia()
         ec1.pesos[1 + t] = (A, B_)
         ec1.ranura_tramo[t] = 1 + t
         ec1.alfa_tramo[t] = 1.0
         dn = np.arange(ec0.posiciones)[None] < mp["n_prop"].astype(np.int64)[:, None]
-        sc = [np.where(dn, Tx.evaluar(ctx, e_, sel, ctx._xt_combo,
-                                      ajuste=aj)["block"], 0.0).sum(1)
+        sc = [np.where(dn, Tx.evaluar(ctx, e_, sel, ctx._xt_combo)["block"],
+                       0.0).sum(1)
               for e_ in (ec0, ec1)]
         out["sobre_combinacion"] = Rp.dif_pareada(sc[1][sel], sc[0][sel], ped[sel])
     if not descomponer:
@@ -442,8 +498,8 @@ def adaptador(a) -> dict:
         extra = f" + {c2.ruta.name} entera ({len(l2)} filas)"
         del l2
     me = v_ent.lote.meta
-    _fila(f"adaptador {c.ruta.name}: entrena {len(ent_i)} filas (primer "
-          f"{a.entrenar:.0%} del tiempo de cada tramo){extra}, juzga {len(pru_i)}; "
+    _fila(f"adaptador {c.ruta.name}: entrena {len(ent_i)} filas ({_partes_txt(a)[0]})"
+          f"{extra}, juzga {len(pru_i)} ({_partes_txt(a)[1]}); "
           f"pasos {a.pasos} "
           f"en {a.tandas} tandas, rangos {a.rangos}; filas de entrenamiento por tramo "
           + ", ".join(f"{tn} {int(((me['tramo'] == t) & (me['grupo'] == 0)).sum())}"
@@ -497,7 +553,7 @@ def adaptador(a) -> dict:
                   f"filas {out['filas']}, validacion {out['validacion']}, curva "
                   f"[{curva}]; " + ("" if out["publicada"] else
                                     f"NO propuesta: {out['motivo']}; ")
-                  + ((f"juicio en el {1 - a.entrenar:.0%} final"
+                  + ((f"juicio en {_partes_txt(a)[1]}"
                       + ("" if out["publicada"] else " (de la no propuesta)")
                       + ": " + _fmt_juicio(out["juicio"])) if "juicio" in out
                      else ""))
@@ -1370,8 +1426,10 @@ def filtros(a) -> dict:
     2. Variantes (repesar la q final, ya penalizada, filtrada y con tau): controles
        identica (0 exacto), los filtros del pedido otra vez (0 si la emulacion
        coincide con el servidor) y al azar del mismo tamano que min_p x4; min_p mas
-       duro (contra el maximo de q), argmax, top_k menor, tau mas baja y
-       combinaciones. Cuenta cuantas veces la variante deja x* sin q (corta).
+       duro como lo hace el servidor (multiplicador por posicion sobre s / T, antes
+       de tau: ``Estado.minp_tramo``) y, como diagnostico, sobre la q final; argmax,
+       top_k menor, tau mas baja y combinaciones. Con un ajuste de la q final cuenta
+       cuantas veces la variante deja x* sin q (corta).
     3. Cotas con los 16 fijos: argmax de q y el oraculo q = p restringida (acepta
        mientras x* este entre los 16)."""
     from vivo import borrador as B
@@ -1498,27 +1556,41 @@ def filtros(a) -> dict:
             return _renorm(lq, orden < k[..., None])
         return aj
 
-    def con_tau(f):
+    def con_tau(f, minp=None):
+        # tau del tramo x f; min_p: el registrado de cada fila, o el multiplicador
+        # ``minp`` del servidor (antes de tau, sobre s / T: borrador.recorrer)
         e = Estado(P)
         e.tau_tramo = (tau0 * f).astype(np.float32)
+        if minp is None:
+            e.minp_registrada = True
+        else:
+            e.minp_tramo[:] = minp
+        return e
+
+    def con_minp_srv(f):
+        e = Estado(P)
+        e.tau_registrada = True
+        e.minp_tramo[:] = f
         return e
 
     variantes = {"identica (control: 0 exacto)": (lambda lq, f: lq, None),
                  "filtros del pedido otra vez (control: 0 si la emulacion coincide)":
                      (pedido, None),
-                 "al azar del tamano de min_p x4 (control: no gana)":
+                 "al azar del tamano de min_p x4 sobre la q final (control: no gana)":
                      (azar_como(4.0), None)}
     for f in (1.5, 2.0, 4.0, 8.0):
-        variantes[f"min_p x{f:g}"] = (con_minp(f), None)
+        variantes[f"min_p x{f:g}"] = (None, con_minp_srv(f))
+    for f in (2.0, 4.0):
+        variantes[f"min_p x{f:g} sobre la q final (diagnostico: el servidor no lo "
+                  f"hace asi)"] = (con_minp(f), None)
     variantes["argmax de q"] = (con_topk(1), None)
     for k in (8, 4, 2):
         variantes[f"top_k {k}"] = (con_topk(k), None)
     for f in (0.8, 0.6):
         variantes[f"tau x{f:g}"] = (None, con_tau(f))
-    for f, k in ((2.0, None), (4.0, None), (None, 4)):
-        aj = con_minp(f) if f else con_topk(k)
-        nom = f"min_p x{f:g}" if f else f"top_k {k}"
-        variantes[f"{nom} + tau x0.8"] = (aj, con_tau(0.8))
+    for f in (2.0, 4.0):
+        variantes[f"min_p x{f:g} + tau x0.8"] = (None, con_tau(0.8, f))
+    variantes["top_k 4 + tau x0.8"] = (con_topk(4), con_tau(0.8))
     _fila(f"filtros variantes sobre {int(sel.sum())} filas con sorteo del grupo vivo"
           f"; tau registrada por tramo {np.round(tau0, 3).tolist()} (filas con otra "
           f"tau {aparte}: las de tau x f usan la del tramo)")
@@ -1594,34 +1666,45 @@ def inversa(a) -> dict:
     r0 = T.evaluar(ctx, None, sel, xt)
     S0 = np.where(dentro, r0["block"], 0.0).sum(1)
     e = Estado(P)
+    e.minp_registrada = True
     e.tau_tramo = tau0.copy()
     Sid = np.where(dentro, T.evaluar(ctx, e, sel, xt)["block"], 0.0).sum(1)
     igual = (np.abs(m["tau"] - tau0[m["tramo"].astype(np.int64)]) < 1e-6).all(1)
     S = {}
+    # tau uniforme con el min_p registrado de cada fila (solo se deshace la tau)
     for v in [float(x) for x in a.taus_uniformes.split(",")]:
         e = Estado(P)
+        e.minp_registrada = True
         e.tau_tramo[:] = v
-        S[v] = np.where(dentro, T.evaluar(ctx, e, sel, xt)["block"], 0.0).sum(1)
+        S[f"tau {v:g} uniforme"] = np.where(dentro, T.evaluar(ctx, e, sel, xt)[
+            "block"], 0.0).sum(1)
+    mreg = lote.minp_m()
+    if (sel[:, None] & (mreg != 1)).any():
+        # la captura tiene min_p del borrador cambiado: deshacer todo (tau 1, x1)
+        S["neutro (tau 1, min_p x1)"] = np.where(dentro, T.evaluar(
+            ctx, Estado(P), sel, xt)["block"], 0.0).sum(1)
     real = m["n_acept"].astype(np.float64)
+    res["por_condicion"] = bool(getattr(a, "por_condicion", False))
     res["tramos"] = {}
-    for t, tn in enumerate(TRAMOS):
-        st = sel & (m["tramo"] == t)
-        if not st.any():
-            continue
-        d = {"tau_registrada": np.round(tau0[t], 4).tolist(),
+    for gn, st in _grupos_inversa(a, lote, sel).items():
+        tn = gn.split(" / ")[0]
+        t = TRAMOS.index(tn)
+        d = {"filas": int(st.sum()),
+             "tau_registrada": np.round(tau0[t], 4).tolist(),
              "filas_con_otra_tau": aparte.get(tn),
              "sin_cambios_contra_real": Rp.dif_pareada(S0[st], real[st], ped[st]),
              "identica": Rp.dif_pareada(Sid[st & igual], S0[st & igual],
                                         ped[st & igual]),
-             "uniformes": {f"{v:g}": Rp.dif_pareada(s_[st], S0[st], ped[st])
-                           for v, s_ in S.items()}}
-        res["tramos"][tn] = d
-        _fila(f"inversa {tn}: tau registrada {d['tau_registrada']} (filas con otra "
-              f"{d['filas_con_otra_tau']}); juez sin cambios contra lo real "
+             "variantes": {k: Rp.dif_pareada(s_[st], S0[st], ped[st])
+                           for k, s_ in S.items()}}
+        res["tramos"][gn] = d
+        _fila(f"inversa {gn}: {d['filas']} filas; tau registrada del tramo "
+              f"{d['tau_registrada']} (filas con otra {d['filas_con_otra_tau']}); "
+              f"juez sin cambios contra lo real "
               f"{_fmt_d(d['sin_cambios_contra_real'])}; identica (tau registrada "
               f"como variante) {d['identica']['dif']!r}; " + "; ".join(
-                  f"tau {k} uniforme contra lo registrado {_fmt_d(x)}"
-                  for k, x in d["uniformes"].items()))
+                  f"{k} contra lo registrado {_fmt_d(x)}"
+                  for k, x in d["variantes"].items()))
     return res
 
 
@@ -1774,7 +1857,7 @@ def cota(a) -> dict:
                             n_ += len(f_)
                 val = tot / n_ if n_ else float("nan")
                 e1 = Estado(P)
-                e1.tau_registrada = True
+                e1.tau_registrada = e1.minp_registrada = True
                 e1.pesos[1 + t] = (_como_capa(mod), None)
                 e1.ranura_tramo[t] = 1 + t
                 e1.alfa_tramo[t] = 1.0
@@ -1802,8 +1885,9 @@ def sesion(a) -> dict:
     (entrena en el primer ``--entrenar`` de cada tramo; juzga en el resto nula, azar,
     etiquetas barajadas y la entrenada, por grada, con el juez del texto apareado) y
     la ``rejilla`` de tau con el mismo juez y el mismo corte. Al final, una fila por
-    tramo y grada con las cuatro."""
-    from vivo import borrador as B
+    tramo y grada con las cuatro, y la comparacion con ``inversa`` en las filas de
+    juicio: lo elegido (tau uniforme, tau x min_p y tau por posicion de la rejilla)
+    contra tau 1 y contra lo registrado, apareado."""
     from vivo import texto as T
 
     a.controles = True
@@ -1819,25 +1903,30 @@ def sesion(a) -> dict:
     elegir = _entrena(a, lote)
     sel = ctx.valido & (m["pedido"] >= 0) & (m["grupo"] == 0) & (m["n_prop"] >= 1)
     dentro = np.arange(P)[None] < m["n_prop"].astype(np.int64)[:, None]
-    tau_min = float(_config(a)["tau_rejilla"].get("tau_min", 0.5))
-    # 1. afilado: tau uniforme (absoluta, todas las posiciones) x min_p del borrador
-    # mas duro sobre q; se elige por tramo en el primer ``entrenar`` y se mide en el
-    # resto. tau 1 uniforme es la variante inversa de una captura con tau < 1.
+    # 1. afilado: tau uniforme (absoluta, todas las posiciones) x multiplicador del
+    # min_p del borrador (el del servidor: sobre s / T, antes de tau); se elige por
+    # tramo en la parte de elegir y se mide en la de juicio. tau 1 x1 es la variante
+    # inversa de una captura con tau < 1.
     r0 = T.evaluar(ctx, None, sel, xt)
     S0 = np.where(dentro, r0["block"], 0.0).sum(1)
-    pa = B.Params.de(m)
     taus = [float(x) for x in a.taus_uniformes.split(",")]
     fms = [float(x) for x in a.minp_factores.split(",")]
+    fuera = [f for f in fms if not MINP_MIN <= f <= MINP_MAX]
+    if fuera:
+        raise SystemExit(f"--minp-factores {fuera}: el servidor acepta "
+                         f"[{MINP_MIN:g}, {MINP_MAX:g}]")
     S = {}
     t0 = time.time()
     for v in taus:
-        e = Estado(P)
-        e.tau_tramo[:] = v
         for f in fms:
-            r = T.evaluar(ctx, e, sel, xt, ajuste=None if f == 1 else _aj_minp(pa, f))
+            e = Estado(P)
+            e.tau_tramo[:] = v
+            e.minp_tramo[:] = f
+            r = T.evaluar(ctx, e, sel, xt)
             S[(v, f)] = np.where(dentro, r["block"], 0.0).sum(1)
     afilado: dict = {}
     combo: dict = {}
+    elegidos: dict = {}
     tau_base = np.ones((NT, P), np.float32)
     for t, tn in enumerate(TRAMOS):
         st = sel & (m["tramo"] == t)
@@ -1846,11 +1935,13 @@ def sesion(a) -> dict:
         ce, cm = st & elegir, st & ~elegir
         dif = {k: Rp.dif_pareada(s_[ce], S0[ce], ped[ce])["dif"] for k, s_ in S.items()}
         mejor = max(dif, key=lambda k: dif[k] if dif[k] is not None else -np.inf)
-        en_rango = [k for k in dif if k[0] >= tau_min and k[1] == 1
+        en_rango = [k for k in dif if TAU_MIN <= k[0] <= TAU_MAX and k[1] == 1
                     and dif[k] is not None]
         mejor_srv = max(en_rango, key=lambda k: dif[k]) if en_rango else (1.0, 1.0)
         tau_base[t] = mejor_srv[0]
-        combo[t] = (np.full((NT, P), mejor[0], np.float32), mejor[1])
+        combo[t] = (np.full((NT, P), mejor[0], np.float32),
+                    np.full((NT, P), mejor[1], np.float32))
+        elegidos[t] = {"tau": mejor_srv, "tau_minp": mejor}
 
         def medir(k, cm=cm):
             return Rp.dif_pareada(S[k][cm], S0[cm], ped[cm])
@@ -1863,20 +1954,27 @@ def sesion(a) -> dict:
         for v in (0.5, 1.0):
             if (v, 1.0) in S:
                 afilado[tn][f"tau {v:g} uniforme"] = medir((v, 1.0))
-        _fila(f"sesion afilado {tn}: elegido en el {a.entrenar:.0%} tau {mejor[0]:g} "
-              f"min_p x{mejor[1]:g} -> en el resto {_fmt_d(medir(mejor))}; solo tau "
-              f">= {tau_min:g} (lo que acepta el servidor) tau {mejor_srv[0]:g} -> "
+        pe, pj = _partes_txt(a)
+        _fila(f"sesion afilado {tn} (contra lo registrado; elige en {pe}, mide en "
+              f"{pj}): tau {mejor[0]:g} min_p x{mejor[1]:g} -> {_fmt_d(medir(mejor))}"
+              f"; solo tau (min_p x1) tau {mejor_srv[0]:g} -> "
               f"{_fmt_d(medir(mejor_srv))}" + "".join(
                   f"; tau {v:g} uniforme {_fmt_d(afilado[tn][f'tau {v:g} uniforme'])}"
                   for v in (0.5, 1.0) if f"tau {v:g} uniforme" in afilado[tn])
-              + "; eleccion (dif en el " + f"{a.entrenar:.0%}): " + ", ".join(
+              + "; eleccion (dif donde se elige): " + ", ".join(
                   f"{k[0]:g}/x{k[1]:g} {d:+.4f}" for k, d in dif.items()
                   if d is not None))
-    _fila(f"sesion afilado: {len(S)} combinaciones en {time.time() - t0:.0f} s; "
-          f"tau base de la capa (la mejor del servidor por tramo) "
+    _fila(f"sesion afilado: {len(S)} combinaciones (min_p del servidor, antes de "
+          f"tau) en {time.time() - t0:.0f} s; tau base de la capa (la mejor solo tau "
+          f"por tramo, rango del servidor [{TAU_MIN:g}, {TAU_MAX:g}]) "
           f"{tau_base[:, 0].tolist()}")
     grupos = {tn: sel & ~elegir & (m["tramo"] == t) for t, tn in enumerate(TRAMOS)}
     techo = _cotas(lote, xt, r0["block"], dentro, grupos, "sesion")
+    # grupos de la comparacion final (por tramo o por condicion registrada)
+    grupos_cmp = _grupos_inversa(a, lote, sel & ~elegir)
+    if (1.0, 1.0) not in S:
+        S[(1.0, 1.0)] = np.where(dentro, T.evaluar(ctx, Estado(P), sel, xt)["block"],
+                                 0.0).sum(1)
     del lote, ctx
     # 2. la capa encima de esa tau (entrenada con ella puesta) contra la tau sola, y
     # ademas encima de la mejor tau x min_p del tramo; un adaptador por objetivo
@@ -1947,15 +2045,54 @@ def sesion(a) -> dict:
             if any(sc.values()):
                 _fila(f"sesion {obj} {tn} a alfa 1 encima de la mejor tau x min_p "
                       f"(tau {combo[TRAMOS.index(tn)][0][0, 0]:g}, min_p "
-                      f"x{combo[TRAMOS.index(tn)][1]:g}) contra esa combinacion sola: "
+                      f"x{combo[TRAMOS.index(tn)][1][0, 0]:g}) contra esa combinacion "
+                      "sola: "
                       + "; ".join(f"{k} {_fmt_d(d)}" for k, d in sc.items() if d))
         for tn in TRAMOS:
             if tn not in tabla[obj]:
                 _fila(f"sesion {obj} {tn}: sin capa entrenada (ver la fila del "
                       "adaptador)")
+    # 3. comparacion con ``inversa`` en las filas de juicio: lo elegido contra tau 1
+    # (min_p x1) y contra lo registrado de cada fila; la rejilla (tau por posicion,
+    # min_p registrado) se evalua aca con el mismo juez y las mismas filas
+    lote = c.lote(Rp.SIN_H5)
+    _separar_pedidos(a, lote)
+    ctx = Rp.Contexto(lote, a.tau_orden)
+    e = Estado(P)
+    e.minp_registrada = True
+    e.tau_tramo = np.asarray(rj["propuesta"], np.float32)
+    S_rej = np.where(dentro, T.evaluar(ctx, e, sel & ~elegir, T.texto(ctx))["block"],
+                     0.0).sum(1)
+    del lote, ctx
+    contra_inversa: dict = {}
+    for gn, sg in grupos_cmp.items():
+        t = TRAMOS.index(gn.split(" / ")[0])
+        if t not in elegidos:
+            continue
+        k_t, k_tm = elegidos[t]["tau"], elegidos[t]["tau_minp"]
+        cand_ = {f"tau {k_t[0]:g} uniforme": S[k_t],
+                 f"tau {k_tm[0]:g} min_p x{k_tm[1]:g}": S[k_tm],
+                 f"rejilla por posicion {np.round(rj['propuesta'][t], 3).tolist()}":
+                     S_rej}
+        d = {}
+        for nom, s_ in cand_.items():
+            d[nom] = {"contra_tau_1": Rp.dif_pareada(s_[sg], S[(1.0, 1.0)][sg],
+                                                     ped[sg]),
+                      "contra_registrada": Rp.dif_pareada(s_[sg], S0[sg], ped[sg])}
+        d["registrada_contra_tau_1"] = Rp.dif_pareada(S0[sg], S[(1.0, 1.0)][sg],
+                                                      ped[sg])
+        contra_inversa[gn] = d
+        _fila(f"sesion contra inversa {gn} (en {_partes_txt(a)[1]}, elegido en "
+              f"{_partes_txt(a)[0]}): " + "; ".join(
+                  f"{nom}: contra tau 1 {_fmt_d(x['contra_tau_1'])}, contra lo "
+                  f"registrado {_fmt_d(x['contra_registrada'])}"
+                  for nom, x in d.items() if nom != "registrada_contra_tau_1")
+              + f"; lo registrado contra tau 1 "
+              f"{_fmt_d(d['registrada_contra_tau_1'])}")
     return {"fuentes": fuentes_sesion, "afilado": afilado, "techo": techo,
             "tau_base": tau_base.tolist(), "adaptadores": ads,
-            "objetivo_comparacion": comparacion, "rejilla": rj, "tabla": tabla}
+            "objetivo_comparacion": comparacion, "rejilla": rj, "tabla": tabla,
+            "contra_inversa": contra_inversa}
 
 
 def _fmt_d(d) -> str:
@@ -1996,7 +2133,12 @@ def argumentos(argv=None):
     ap.add_argument("--taus-uniformes", default="1,0.8,0.6,0.5,0.4,0.3,0.2",
                     help="sesion: tau uniforme por tramo (absoluta)")
     ap.add_argument("--minp-factores", default="1,2,4,8",
-                    help="sesion: min_p del borrador sobre q por este factor")
+                    help="sesion: multiplicador del min_p del borrador (el del "
+                    "servidor, /vivo/minp: sobre s / T antes de tau; de 1 a 16)")
+    ap.add_argument("--por-condicion", action="store_true",
+                    help="inversa y sesion: filas agrupadas por tramo y condicion "
+                    "registrada de cada fila (tau y minp_m por posicion), no por "
+                    "fragmento (bloques alternados en una captura)")
     ap.add_argument("--objetivo", choices=("tv", "juez"), default=None,
                     help="adaptador: objetivo de entrenamiento (TOML: tv)")
     ap.add_argument("--objetivos", default="juez,tv",

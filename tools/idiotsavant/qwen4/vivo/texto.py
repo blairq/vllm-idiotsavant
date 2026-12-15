@@ -115,7 +115,8 @@ def evaluar(ctx: Rp.Contexto, estado, sel: np.ndarray,
                               np.zeros((1, *cand.shape)), cand, pares, ctx.tau_orden,
                               forzar=forz, delta=ctx.delta,
                               cuentas=info.setdefault("delta_texto", {}),
-                              cand_base=cb, pares_base=pb, sin_nuevos=ctx.sin_nuevos)
+                              cand_base=cb, pares_base=pb, sin_nuevos=ctx.sin_nuevos,
+                              minp_m=Rp.minp_de(ctx, estado, filas))
         lq, s = lq[0], s[0]
         i, hay = B._busca(cand, forz)
         if ajuste is not None:

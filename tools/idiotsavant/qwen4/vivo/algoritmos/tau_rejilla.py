@@ -15,7 +15,8 @@ en los ultimos ``ventana_s``:
 * el mejor NO se aplica: queda pendiente y se vuelve a medir en el ciclo siguiente
   solo con filas posteriores a la propuesta; si sigue pasando la misma regla, va la
   orden ``/vivo/temperatura``; si no, se descarta (motivo en ``decisiones``);
-* todo queda en ``[tau_min, tau_max]`` (los del servidor: 0,5-2,0) y cada orden mueve
+* todo queda en ``[TAU_MIN, TAU_MAX]`` de ``vivo.estado`` (los del servidor: 0,1-2,0;
+  no se configuran aparte) y cada orden mueve
   a lo sumo ``paso`` por posicion.
 """
 
@@ -27,7 +28,7 @@ import numpy as np
 
 from vivo import reproducir as Rp
 from vivo.algoritmos import Algoritmo, Historia
-from vivo.estado import TRAMOS, Orden
+from vivo.estado import TAU_MAX, TAU_MIN, TRAMOS, Orden
 
 
 def candidatos(actual: np.ndarray, paso: float, forma: str, lo: float,
@@ -79,8 +80,11 @@ class TauRejilla(Algoritmo):
         self.ventana_s = float(c.get("ventana_s", 600))
         self.cada_s = float(c.get("cada_s", 120))
         self.paso_tau = float(c.get("paso", 0.05))
-        self.tau_min = float(c.get("tau_min", 0.5))
-        self.tau_max = float(c.get("tau_max", 2.0))
+        if "tau_min" in c or "tau_max" in c:
+            raise ValueError("[tau_rejilla] tau_min/tau_max: el rango sale de "
+                             "vivo.estado (TAU_MIN, TAU_MAX, los del servidor); "
+                             "sacalos de la configuracion")
+        self.tau_min, self.tau_max = TAU_MIN, TAU_MAX
         self.min_pasos = int(c.get("min_pasos", 500))
         self.margen = float(c.get("margen", 0.01))
         self.exigir_ic = bool(c.get("exigir_ic", True))

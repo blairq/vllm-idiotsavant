@@ -231,10 +231,14 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
             control_cada: int = 4, *, posiciones: int,
             largo_medio: int | None = None,
             dim_h: int | None = DIM_H, capa: tuple | None = None,
-            capa_fijo: bool = False) -> pathlib.Path:
+            capa_fijo: bool = False,
+            minp_alterno: float | None = None) -> pathlib.Path:
     """``largo_medio``: pasos medios por pedido (por defecto filas / pedidos);
     ``dim_h``: dimension del subespacio de ``h5`` (None = isotropo en H, el caso
-    dificil: un adaptador no tiene de donde generalizar)."""
+    dificil: un adaptador no tiene de donde generalizar). ``minp_alterno``: los
+    pedidos impares del grupo vivo recorren el borrador con ese multiplicador del
+    min_p (``min(min_p * m, 1)`` antes de tau, como el servidor) y se registra en
+    ``minp_m``; los demas con 1. Sin esto ``minp_m`` queda sin registrar (NaN)."""
     from vllm.idiotsavant.vivo import captura
 
     P = int(posiciones)
@@ -314,6 +318,9 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
             pares = cab.selector(leer.bf16_a_f32(hd)[None], cand[None], un[None],
                                  np.array([ult[p]]))[0]
             # recorrido
+            mult = (minp_alterno if minp_alterno is not None and p % 2 == 1
+                    and p % control_cada != 0 else 1.0)
+            mp_j = B.minp_efectivo(np.array([min_p]), np.full((1, P), mult))[0]
             borr = np.zeros(P, np.int64)
             punt = np.zeros((P, K), np.float32)
             q = np.zeros((P, K))
@@ -325,7 +332,7 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
                 s = B.penalizar(s, cu > 0, cu, np.array([rep]), np.array([frec]),
                                 np.array([pres]))
                 s = B.filtrar(s, np.array([temp]), np.array([top_k]),
-                              np.array([top_p]), np.array([min_p]))[0]
+                              np.array([top_p]), mp_j[j:j + 1])[0]
                 lq = B.log_softmax(s / temp)
                 g = rng.gumbel(size=K)
                 e = int(np.argmax(np.where(np.isfinite(lq), lq + g, -np.inf)))
@@ -368,6 +375,8 @@ def generar(salida, filas: int = 3000, pedidos: int = 8, V: int = 2048,
                     "tau": np.ones(P, np.float32), "temp": temp,
                     "top_k": top_k, "top_p": top_p, "min_p": min_p, "rep": rep,
                     "frec": frec, "pres": pres}
+            if minp_alterno is not None:
+                prop["minp_m"] = np.full(P, mult, np.float32)
             fila = captura.unir(prop, P, acept + 1, np.array(emit),
                                 oi.astype(np.int32), ol)
             fila.update(_del_rechazo(pfull, cand, punt, temp, emit, cs, Rs, us))

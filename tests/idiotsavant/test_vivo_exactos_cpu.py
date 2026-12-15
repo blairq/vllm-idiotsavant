@@ -272,6 +272,15 @@ def test_sesion(corrida, tmp_path):
     assert "pensamiento" in res["objetivo_comparacion"], res["objetivo_comparacion"]
     for tn, d in res["rejilla"]["control_tau_registrada"].items():
         assert d["dif"] == 0.0, (tn, d)
+    # comparacion con inversa: la sintetica tiene tau 1 y min_p x1 registrados
+    assert res["contra_inversa"] and set(res["contra_inversa"]) <= set(
+        res["afilado"]), res["contra_inversa"]
+    for tn, d in res["contra_inversa"].items():
+        assert d["registrada_contra_tau_1"]["dif"] == 0.0, (tn, d)
+        for nom, x in d.items():
+            if nom != "registrada_contra_tau_1":
+                assert x["contra_tau_1"]["dif"] == x["contra_registrada"]["dif"], (
+                    tn, nom, x)
     fila("vivo sesion P=7: " + "; ".join(
         f"{obj} {tn} alfa 1 entrenada {gr['1']['entrenada']['dif']:+.4f}, nula "
         f"{gr['1']['nula']['dif']:+.4f}" for obj, tab in res["tabla"].items()
@@ -329,11 +338,134 @@ def test_inversa(corrida):
     res = Fl.inversa(Fl.argumentos(["inversa", str(corrida), "--nombre", "inv",
                                     "--taus-uniformes", "1,0.5"]))
     assert res["rechazo"]["regla"]["discrepancias"] == 0
+    assert res["tramos"]
     for tn, d in res["tramos"].items():
         assert d["identica"]["dif"] == 0.0, (tn, d["identica"])
-        assert d["uniformes"]["1"]["dif"] == 0.0, (tn, d["uniformes"]["1"])
+        v1 = d["variantes"]["tau 1 uniforme"]
+        assert v1["dif"] == 0.0, (tn, v1)
+        # la sintetica sin minp_m registrado: no hay variante neutra aparte
+        assert "neutro (tau 1, min_p x1)" not in d["variantes"], d["variantes"]
     fila("vivo inversa P=7: identica y tau 1 = 0 exacto; tau 0.5 " + "; ".join(
-        f"{tn} {d['uniformes']['0.5']['dif']:+.4f}" for tn, d in res["tramos"].items()))
+        f"{tn} {d['variantes']['tau 0.5 uniforme']['dif']:+.4f}"
+        for tn, d in res["tramos"].items()))
+
+
+def test_rangos_del_servidor(tmp_path):
+    """Los rangos de tau y del multiplicador del min_p salen de un solo lugar del
+    lado de las herramientas (``vivo.estado``) y son los del servidor; la rejilla no
+    acepta una copia en la configuracion; ``Estado.aplicar`` recorta la orden
+    ``minp`` como el servidor."""
+    import tomllib
+    from vivo import estado as Es
+    from vivo.algoritmos.tau_rejilla import TauRejilla
+
+    from vllm.idiotsavant.vivo import opciones
+
+    assert (Es.TAU_MIN, Es.TAU_MAX) == (opciones.TAU_MIN, opciones.TAU_MAX)
+    assert (Es.MINP_MIN, Es.MINP_MAX) == (opciones.MINP_MIN, opciones.MINP_MAX)
+    toml = tomllib.loads((RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo"
+                          / "algoritmos.toml").read_text())
+    assert "tau_min" not in toml["tau_rejilla"] and "tau_max" not in toml[
+        "tau_rejilla"], toml["tau_rejilla"]
+    with pytest.raises(ValueError, match="tau_min"):
+        TauRejilla({"tau_min": 0.5}, Entorno(tmp_path / "r", None))
+    e = Estado(4)
+    assert (e.minp_tramo == 1.0).all()
+    antes, despues = e.aplicar(Orden("/vivo/minp", {"tramos": ["respuesta", 2],
+                                                    "valores": [0.5, 2, 16, 40]}))
+    assert despues["minp"]["respuesta"] == [1.0, 2.0, 16.0, 16.0], despues
+    assert (e.minp_tramo[0] == 1).all() and (e.minp_tramo[2] == e.minp_tramo[1]).all()
+    e.aplicar(Orden("/vivo/temperatura", {"tramo": 0, "valores": [0.05, 0.1, 1, 3]}))
+    assert e.tau_tramo[0].tolist() == pytest.approx([0.1, 0.1, 1.0, 2.0])
+    e2 = Estado.de_json(e.a_json())
+    assert np.array_equal(e2.minp_tramo, e.minp_tramo)
+    fila(f"vivo rangos: tau [{Es.TAU_MIN}, {Es.TAU_MAX}] y min_p x[{Es.MINP_MIN}, "
+         f"{Es.MINP_MAX}] = los del servidor; la configuracion no los copia; orden "
+         f"minp recortada {despues['minp']['respuesta']}")
+
+
+@pytest.fixture(scope="module")
+def corrida_minp(tmp_path_factory):
+    """Sintetica (P = 5) con min_p x4 en los pedidos impares del grupo vivo."""
+    return sintetica.generar(tmp_path_factory.mktemp("vivominp") / "20261215-130000",
+                             filas=400, pedidos=8, frag_filas=150, dt=0.25,
+                             posiciones=5, largo_medio=40, minp_alterno=4.0)
+
+
+def test_minp_registrado(corrida_minp):
+    """Multiplicador del min_p del borrador: con 1 el min_p efectivo son los bits
+    de siempre; la q del recorrido sin delta con el multiplicador registrado por
+    fila queda sobre la de ``punt`` (TV < 0,01; con 1, al menos 5 veces mas lejos);
+    el registrado como variante da 0 exacto y
+    quitarlo cambia la q; ``inversa --por-condicion`` separa las condiciones."""
+    from vivo import borrador as B
+
+    lote = leer.Corrida(corrida_minp).lote(Rp.SIN_H5)
+    m = lote.meta
+    mm = lote.minp_m()
+    assert set(np.unique(mm).tolist()) == {1.0, 4.0}, np.unique(mm)
+    con4 = (mm == 4.0).all(1)
+    assert (m["grupo"][con4] == 0).all() and (m["pedido"][con4] % 2 == 1).all()
+    mp = m["min_p"].astype(np.float32)
+    assert np.array_equal(B.minp_efectivo(mp, np.ones((len(m), 5))),
+                          np.repeat(mp[:, None], 5, 1))
+    assert (B.minp_efectivo(np.array([0.3, 0.0]), np.full((2, 1), 4.0)).ravel()
+            == np.array([1.0, 0.0], np.float32)).all()
+    ctx = Rp.Contexto(lote)
+    # reconstruccion sin delta (la cabeza en fp16): con el multiplicador registrado
+    # la q del recorrido queda sobre la de ``punt``; con 1 en las filas x4, no
+    f4 = np.flatnonzero(con4 & ctx.valido & (m["temp"] > 0))
+    borr = lote["borr"][f4].astype(np.int64)
+    q_reg = np.exp(B.q_de_puntajes(lote["punt"][f4], m["temp"][f4]))
+    tv = {}
+    for nom, mm_ in (("registrado", None), ("x1", np.ones((len(f4), 5)))):
+        _, lq_, _ = B.recorrer(lote, ctx.penal, f4, m["tau"][f4].astype(np.float32),
+                               np.zeros((1, len(f4), 5, 16)), forzar=borr,
+                               minp_m=mm_)
+        tv[nom] = float(0.5 * np.nan_to_num(np.abs(np.exp(lq_[0]) - q_reg))
+                        .sum(-1).mean())
+    assert tv["registrado"] < 0.01 and tv["x1"] > 5 * tv["registrado"], tv
+    vivo = (m["grupo"] == 0) & ctx.valido & (m["pedido"] >= 0)
+    t0 = Tx.evaluar(ctx, None, vivo)
+    e4 = Estado(5)
+    e4.minp_tramo[:] = 4.0
+    e1 = Estado(5)
+    t4, t1 = Tx.evaluar(ctx, e4, vivo), Tx.evaluar(ctx, e1, vivo)
+    s4, s1 = vivo & con4, vivo & ~con4
+    assert s4.any() and s1.any()
+    assert np.array_equal(t4["block"][s4], t0["block"][s4], equal_nan=True)
+    assert np.array_equal(t1["block"][s1], t0["block"][s1], equal_nan=True)
+    cambia = ~np.isclose(t1["block"][s4], t0["block"][s4], equal_nan=True)
+    assert cambia.any(), "quitar min_p x4 no cambio ninguna q"
+    inv = Fl.inversa(Fl.argumentos(["inversa", str(corrida_minp), "--nombre", "inv",
+                                    "--taus-uniformes", "1", "--por-condicion"]))
+    assert inv["por_condicion"]
+    claves = list(inv["tramos"])
+    assert any("min_p x[4.0" in k for k in claves) and any(
+        "min_p x[1.0" in k for k in claves), claves
+    for gn, d in inv["tramos"].items():
+        assert d["identica"]["dif"] == 0.0, (gn, d["identica"])
+        neutro = d["variantes"]["neutro (tau 1, min_p x1)"]
+        if "min_p x[1.0" in gn:
+            assert neutro["dif"] == 0.0, (gn, neutro)
+        # tau 1 uniforme con el min_p registrado: la sintetica tiene tau 1
+        assert d["variantes"]["tau 1 uniforme"]["dif"] == 0.0, (gn, d["variantes"])
+    fila(f"vivo minp registrado: {int(con4.sum())} filas con x4; TV de la q contra "
+         f"punt {tv['registrado']:.2e} (con x1 {tv['x1']:.2e}); x4 como variante = "
+         f"0 exacto; quitarlo cambia "
+         f"{int(cambia.sum())} posiciones; inversa por condicion "
+         f"{len(claves)} grupos")
+
+
+def test_juntar_neutro():
+    """Un fragmento sin ``minp_m`` junto a uno con: se completa con 1 (neutro)."""
+    meta = np.zeros(2, [("tau", np.float32, (3,))])
+    a = leer.Lote({"meta": meta, "minp_m": np.full((2, 3), 4.0, np.float32)},
+                  np.zeros((2, 2), np.int64))
+    b = leer.Lote({"meta": meta}, np.ones((2, 2), np.int64))
+    j = leer.Lote.juntar([a, b])
+    assert j["minp_m"].tolist() == [[4.0] * 3] * 2 + [[1.0] * 3] * 2
+    assert leer.Lote.juntar([b, b]).minp_m().tolist() == [[1.0] * 3] * 4
 
 
 def test_perdida_juez_gradiente():

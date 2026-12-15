@@ -1,8 +1,8 @@
 """Estado del borrador vivo visto desde afuera y las ordenes que lo cambian.
 
 Una ``Orden`` es exactamente lo que se manda a una ruta del servidor (seccion 2 de
-BORRADOR_VIVO.md): ``ruta`` (``/vivo/temperatura``, ``/vivo/ranura``, ``/vivo/alfa``,
-``/vivo/externo``, ``/vivo/captura``) y ``cuerpo`` (el JSON). ``Estado.aplicar``
+BORRADOR_VIVO.md): ``ruta`` (``/vivo/temperatura``, ``/vivo/minp``, ``/vivo/ranura``,
+``/vivo/alfa``, ``/vivo/externo``, ``/vivo/captura``) y ``cuerpo`` (el JSON). ``Estado.aplicar``
 replica lo que el servidor hace con cada una (para la simulacion sin servidor) y
 ``Estado.de_json`` lee ``GET /vivo/estado``.
 
@@ -22,9 +22,13 @@ import numpy as np
 
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
 NT, RANURAS, RANGO = 3, 8, 32
-TAU_MIN, TAU_MAX = 0.5, 2.0
+# Rangos del servidor (``vllm/idiotsavant/vivo/opciones.py``; una prueba de la tanda
+# ``vivo`` exige que coincidan). Del lado de las herramientas se leen SOLO de aca.
+TAU_MIN, TAU_MAX = 0.1, 2.0
+# multiplicador del min_p del borrador por tramo y posicion; 1 = el min_p del pedido
+MINP_MIN, MINP_MAX = 1.0, 16.0
 RUTAS = ("/vivo/temperatura", "/vivo/ranura", "/vivo/alfa", "/vivo/externo",
-         "/vivo/captura")
+         "/vivo/captura", "/vivo/minp")
 
 
 @dataclass
@@ -78,6 +82,7 @@ class Estado:
 
     posiciones: int
     tau_tramo: np.ndarray | None = None
+    minp_tramo: np.ndarray | None = None
     alfa_tramo: np.ndarray = field(default_factory=lambda: np.zeros(NT, np.float32))
     ranura_tramo: np.ndarray = field(default_factory=lambda: np.zeros(NT, np.int64))
     version_ranura: np.ndarray = field(default_factory=lambda: np.zeros(
@@ -92,6 +97,8 @@ class Estado:
             raise ValueError(f"posiciones {self.posiciones}")
         if self.tau_tramo is None:
             self.tau_tramo = np.ones((NT, int(self.posiciones)), np.float32)
+        if self.minp_tramo is None:
+            self.minp_tramo = np.ones((NT, int(self.posiciones)), np.float32)
 
     @staticmethod
     def de_ficha(ficha: dict) -> Estado:
@@ -116,6 +123,7 @@ class Estado:
             "posiciones": int(self.posiciones),
             "tramos": list(TRAMOS),
             "tau_tramo": self.tau_tramo.round(6).tolist(),
+            "minp_tramo": self.minp_tramo.round(6).tolist(),
             "alfa_tramo": self.alfa_tramo.round(6).tolist(),
             "ranura_tramo": self.ranura_tramo.tolist(),
             "version_ranura": self.version_ranura.tolist(),
@@ -138,6 +146,9 @@ class Estado:
         if posiciones is not None and e.posiciones != int(posiciones):
             raise ValueError(f"el servidor tiene {e.posiciones} posiciones y la "
                              f"corrida {posiciones}")
+        if "minp_tramo" in d:
+            e.minp_tramo = np.asarray(d["minp_tramo"], np.float32).reshape(
+                NT, e.posiciones)
         if "alfa_tramo" in d:
             e.alfa_tramo = np.asarray(d["alfa_tramo"], np.float32).reshape(NT)
         if "ranura_tramo" in d:
@@ -159,6 +170,18 @@ class Estado:
             antes = {"tau": self.tau_tramo[t].round(6).tolist()}
             self.tau_tramo[t] = np.clip(v, TAU_MIN, TAU_MAX)
             return antes, {"tau": self.tau_tramo[t].round(6).tolist()}
+        if o.tipo == "minp":
+            ts = ([_tramo({"tramo": x}) for x in c["tramos"]] if "tramos" in c
+                  else [_tramo(c)])
+            v = np.asarray(c["valores"], np.float32)
+            if v.shape != (self.posiciones,) or not (np.isfinite(v) & (v > 0)).all():
+                raise ValueError(f"valores: van {self.posiciones} numeros > 0")
+            antes = {"minp": {TRAMOS[t]: self.minp_tramo[t].round(6).tolist()
+                              for t in ts}}
+            for t in ts:
+                self.minp_tramo[t] = np.clip(v, MINP_MIN, MINP_MAX)
+            return antes, {"minp": {TRAMOS[t]: self.minp_tramo[t].round(6).tolist()
+                                    for t in ts}}
         if o.tipo == "ranura":
             r = int(c["ranura"])
             if not 1 <= r < RANURAS:
@@ -190,7 +213,8 @@ class Estado:
 
 
 def _tramo(c: dict) -> int:
-    t = int(c["tramo"])
+    t = c["tramo"]
+    t = TRAMOS.index(t) if isinstance(t, str) and t in TRAMOS else int(t)
     if not 0 <= t < NT:
         raise ValueError(f"tramo {t}: va de 0 a {NT - 1}")
     return t
