@@ -2226,6 +2226,26 @@ def test_opencode_aislado():
         r = corre(f"curl -s -o /dev/null -w '%{{http_code}}' "
                   f"http://127.0.0.1:{srv.server_address[1]}/")
         assert r.returncode == 0 and r.stdout == "200", (r.stdout, r.stderr)
+        # secreto de opencode: en su ruta se lee el archivo de la sesion (600), no el
+        # del usuario (se comparan hashes: ningun contenido va al registro)
+        import hashlib
+        import stat
+
+        sec = ve.secreto_sesion(raiz.parent / f"{raiz.name}.sec", f"prueba-{marca}")
+        try:
+            assert stat.S_IMODE(sec.stat().st_mode) == 0o600
+            r = subprocess.run(ve.comando_aislado(
+                ["cat", str(home / ve.SECRETO_OPENCODE)], raiz, d, secreto=sec),
+                capture_output=True, text=True, timeout=60)
+            h, rc = hashlib.sha256(r.stdout.encode()).hexdigest(), r.returncode
+            del r
+            assert rc == 0
+            assert h == hashlib.sha256(f"prueba-{marca}".encode()).hexdigest()
+            real = home / ve.SECRETO_OPENCODE
+            if real.is_file():
+                assert h != hashlib.sha256(real.read_bytes()).hexdigest()
+        finally:
+            sec.unlink(missing_ok=True)
         # el DNS del sistema se ve (el engine va por su nombre publico)
         r = corre("cat /etc/resolv.conf")
         assert r.returncode == 0 and "nameserver" in r.stdout, r.stderr

@@ -960,6 +960,17 @@ def eventos_opencode(ruta: pathlib.Path) -> dict[str, int]:
 # /run vacios (sin el socket de docker ni el bus del usuario: no lanza corridas del
 # panel ni toca contenedores); la red abierta (el engine).
 SESIONES_OPENCODE = pathlib.Path.home() / "q4_vivo_opencode"
+# donde la configuracion de opencode del usuario lee la clave de sus proveedores
+# (``{file:...}``); en la sesion aislada va la del engine de prueba
+SECRETO_OPENCODE = ".config/opencode/.secrets/llm_saitama_key"
+
+
+def secreto_sesion(destino: pathlib.Path, clave_: str) -> pathlib.Path:
+    """La clave en ``destino`` con permisos 600 (creado asi, sin ventana)."""
+    fd = os.open(destino, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(clave_)
+    return destino
 
 
 def sesion_opencode(raiz: pathlib.Path, home: pathlib.Path | None = None,
@@ -978,8 +989,11 @@ def sesion_opencode(raiz: pathlib.Path, home: pathlib.Path | None = None,
 
 
 def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Path],
-                    home: pathlib.Path | None = None) -> list[str]:
-    """``cmd`` dentro de bwrap, en ``d["trabajo"]``, escribiendo solo en ``raiz``."""
+                    home: pathlib.Path | None = None,
+                    secreto: pathlib.Path | None = None) -> list[str]:
+    """``cmd`` dentro de bwrap, en ``d["trabajo"]``, escribiendo solo en ``raiz``.
+    ``secreto``: archivo (fuera de ``raiz``) que se monta en solo lectura en
+    ``SECRETO_OPENCODE`` en lugar del secreto de opencode del usuario."""
     home = home or pathlib.Path.home()
     bwrap = shutil.which("bwrap")
     if bwrap is None:
@@ -994,6 +1008,8 @@ def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Pat
         out += ["--ro-bind", str(resolve), str(resolve)]
     for x in ro:
         out += ["--ro-bind", str(x), str(x)]
+    if secreto is not None:
+        out += ["--ro-bind", str(secreto), str(home / SECRETO_OPENCODE)]
     out += ["--bind", str(raiz), str(raiz), "--remount-ro", str(home),
             "--unshare-pid", "--die-with-parent", "--chdir", str(d["trabajo"]),
             "--setenv", "HOME", str(home),
@@ -1038,9 +1054,15 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     cond, bloque0 = "con", ini
     if a.captura:
         captura(p, k, "iniciar", a.captura)
+    # la clave del engine de prueba (la del .env de su compose) en un archivo de la
+    # sesion fuera de lo que ve el sandbox, montado donde opencode lee su secreto;
+    # se borra al cerrar
+    secreto = secreto_sesion(base / ".clave_sesion", k)
     cmd = comando_aislado(
         [str(OPENCODE), "run", "--standalone", "--agent", a.agente, "--format",
-         "json", a.pedido or PEDIDO_RPG], raiz, dirs)
+         "json", a.pedido or PEDIDO_RPG], raiz, dirs, secreto=secreto)
+    p.anotar("secreto      clave del engine de prueba montada en la ruta del secreto "
+             "de opencode (solo lectura, archivo 600 de la sesion)")
     t0 = time.time()
     with eventos.open("wb") as fo, errores.open("wb") as fe:
         proc = subprocess.Popen(cmd, cwd=juego, stdin=subprocess.DEVNULL, stdout=fo,
@@ -1079,6 +1101,8 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
             p.etapa("corte y cierre", 120)
             p.anotar(f"opencode     {cortar_grupo(proc)} a los "
                      f"{mmss(time.time() - t0)}")
+            secreto.unlink(missing_ok=True)
+            p.anotar("secreto      archivo de la sesion borrado")
             if a.captura:
                 time.sleep(3)
                 captura(p, k, "parar")
@@ -1132,10 +1156,62 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     p.anotar(f"adjunto      {adj} (eventos de opencode y stderr)")
 
 
+DASHBOARD = "spark-dashboard"
+
+
+def _estado_http(ruta: str, k: str) -> int:
+    import urllib.error
+
+    req = urllib.request.Request(URL + ruta,
+                                 headers={"Authorization": f"Bearer {k}"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def _lineas_401(contenedor: str, desde: str) -> tuple[int, int]:
+    """(lineas, lineas con 401 o unauthorized) del registro de ``contenedor`` desde
+    ``desde``; no se imprime ninguna linea."""
+    r = subprocess.run(["docker", "logs", "--since", desde, contenedor],
+                       capture_output=True, text=True, timeout=120)
+    lineas = (r.stdout + r.stderr).splitlines()
+    malas = [x for x in lineas if re.search(r"401|unauthori", x, re.I)]
+    return len(lineas), len(malas)
+
+
+def modo_clave(a: argparse.Namespace, p: Panel) -> None:
+    """La clave del engine de prueba: un pedido con la del .env del compose da 200 y
+    uno con otra cualquiera 401; el dashboard sano y sin 401 en su registro; los
+    401 del engine desde ``--desde`` (clientes que todavia usan otra clave). Ninguna
+    clave se imprime."""
+    import secrets
+
+    k = exigir_arriba(p)
+    otra = secrets.token_hex(32)
+    bien, mal = _estado_http("/v1/models", k), _estado_http("/v1/models", otra)
+    ok = bien == 200 and mal == 401
+    p.anotar(f"clave        {'ok ' if ok else 'MAL'} con la clave del compose "
+             f"{bien}; con otra al azar {mal} (van 200 y 401)")
+    salud = subprocess.run(["docker", "inspect", "-f", "{{.State.Health.Status}}",
+                            DASHBOARD], capture_output=True, text=True,
+                           timeout=60).stdout.strip()
+    n, n401 = _lineas_401(DASHBOARD, a.desde)
+    ok_d = salud == "healthy" and n401 == 0
+    p.anotar(f"dashboard    {'ok ' if ok_d else 'MAL'} {salud}; desde {a.desde}: "
+             f"{n} lineas de registro, {n401} con 401 o unauthorized")
+    n, n401 = _lineas_401(CONTENEDOR, a.desde)
+    p.anotar(f"ajenos       {n401} lineas con 401 en el registro del engine desde "
+             f"{a.desde} (de {n}): pedidos con otra clave")
+    if not (ok and ok_d):
+        raise SystemExit("clave: MAL")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
-                                     "opencode", "actuadores", "guardia"))
+                                     "opencode", "actuadores", "guardia", "clave"))
     ap.add_argument("--pedidos", type=int, default=2,
                     help="actuadores: ids por grupo (cada uno corre cada caso)")
     ap.add_argument("--agente", default="build_high",
@@ -1162,6 +1238,9 @@ def main() -> None:
                     help="opencode: multiplicador del min_p del borrador del grupo "
                          "vivo, TRAMO=m0,...,mP-1 (1 a 16; repetible; al final, "
                          "neutro)")
+    ap.add_argument("--desde", default="10m",
+                    help="clave: desde cuando se leen los registros (docker logs "
+                         "--since)")
     ap.add_argument("--salida", type=pathlib.Path)
     a = ap.parse_args()
     if a.modo == "guardia":
@@ -1170,9 +1249,10 @@ def main() -> None:
     p = Panel(f"vivo_engine {a.modo}", SALIDA / f"avance_{a.modo}.log")
     try:
         fn = {"subir": subir, "seguir": seguir, "bajar": bajar, "comprobar": comprobar,
-              "carga": carga, "opencode": opencode, "actuadores": actuadores}[a.modo]
+              "carga": carga, "opencode": opencode, "actuadores": actuadores,
+              "clave": modo_clave}[a.modo]
         # todo modo que manda pedidos al engine mide: marca MIDIENDO mientras dura
-        if a.modo in ("subir", "seguir", "bajar"):
+        if a.modo in ("subir", "seguir", "bajar", "clave"):
             fn(a, p)
         else:
             with Midiendo(a.modo, p):
