@@ -147,6 +147,48 @@ def contador_ok(filas: int, acept: int, d_filas: float, d_pasos: float,
     return filas <= d_pasos <= filas + d_perdidas and acept <= d_acept
 
 
+def cruce_por_pedido(ruta: pathlib.Path, caps: list,
+                     filas_por_pedido: dict[int, tuple[int, int]]) -> list[str]:
+    """Filas y ``n_acept`` de la captura por clase de pedido, contra
+    ``pedidos.jsonl``: ``api`` (con indice, de /v1/chat/completions), ``sin indice``
+    (-1: chequeos de salud y lo que no entra por chat) y ``otros`` (indice que no esta
+    en ``pedidos.jsonl``). Cuenta los pedidos de cada clase que tocaron alguna
+    ventana de captura y cuantos de esos tienen filas (los ``sin indice`` van todos
+    juntos con -1, asi que solo se sabe si hay filas con -1). Informativa."""
+    pedidos = []
+    if ruta.is_file():
+        for linea in ruta.read_text().splitlines():
+            try:
+                pedidos.append(json.loads(linea))
+            except ValueError:
+                continue
+
+    def en_captura(x: dict) -> bool:
+        e, f = x.get("entrada") or 0, x.get("fin") or 0
+        return any(e <= (cp["fin"] or f) and f >= cp["inicio"] for cp in caps)
+
+    tocan = [x for x in pedidos if en_captura(x)]
+    api = [x for x in tocan if x.get("indice", -1) >= 0]
+    salud = [x for x in tocan if x.get("indice", -1) < 0]
+    con_filas = [x for x in api if filas_por_pedido.get(x["indice"], (0, 0))[0]]
+    indices = {x.get("indice") for x in pedidos}
+    otros = {i: v for i, v in filas_por_pedido.items() if i >= 0 and i not in indices}
+    f_api = sum(filas_por_pedido.get(x["indice"], (0, 0))[0] for x in api)
+    a_api = sum(filas_por_pedido.get(x["indice"], (0, 0))[1] for x in api)
+    f_m1, a_m1 = filas_por_pedido.get(-1, (0, 0))
+    sin = sorted(x["indice"] for x in api if x not in con_filas)
+    return [
+        f"pedidos api: {len(api)} tocaron la captura, {len(con_filas)} con filas; "
+        f"{f_api} filas, {a_api} n_acept" + (f"; sin filas {sin[:10]}" if sin else ""),
+        f"pedidos sin indice (salud y otros): {len(salud)} tocaron la captura ("
+        + ", ".join(sorted({f"{x.get('tokens_prompt')}+{x.get('tokens_salida')} "
+                            f"{x.get('motivo')}" for x in salud}))
+        + f"); filas con pedido -1: {f_m1}, n_acept {a_m1}",
+        f"pedidos otros (indice fuera de pedidos.jsonl): "
+        f"{sum(v[0] for v in otros.values())} filas en {len(otros)} indices",
+    ]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("corrida", type=pathlib.Path)
@@ -206,6 +248,7 @@ def main() -> None:
                  nacept_mal=0, pares_tramo=0, tramo_mal=0, fc=0, bytes=0,
                  bytes_fc=0, con_transicion=0)
     por_tramo = np.zeros(3, np.int64)
+    filas_por_pedido: dict[int, tuple[int, int]] = {}
     h5_abs, h5_max, h5_nofin = [], 0.0, 0
     for p in cerrados:
         arr, malos = leer_fragmento(p, P)
@@ -220,6 +263,12 @@ def main() -> None:
             b = ruta.stat().st_size
             total["bytes_fc" if ruta.stem.startswith("fc") else "bytes"] += b
         total["fc"] += arr["fc"].shape[0] if "fc" in arr else 0
+        ped = np.asarray(arr["meta"]["pedido"])
+        acp = np.asarray(arr["meta"]["n_acept"]).astype(np.int64)
+        for i, c, s in zip(*np.unique(ped, return_counts=True),
+                           [int(acp[ped == x].sum()) for x in np.unique(ped)]):
+            f, s0 = filas_por_pedido.get(int(i), (0, 0))
+            filas_por_pedido[int(i)] = (f + int(c), s0 + s)
         k = min(n, a.max_filas)
         m = np.asarray(arr["meta"][:k])
         borr = np.asarray(arr["borr"][:k])
@@ -315,6 +364,8 @@ def main() -> None:
              f"pasos) {d_tirado:.0f}; descartes en total {d_desc:.0f}")
     else:
         fila("contador ··· sin serie o sin capturas en la ficha")
+    for x in cruce_por_pedido(c / "pedidos.jsonl", caps, filas_por_pedido):
+        fila(x)
     for nombre in ("pedidos.jsonl", "eventos.jsonl"):
         ruta = c / nombre
         k = len(ruta.read_text().splitlines()) if ruta.is_file() else 0
