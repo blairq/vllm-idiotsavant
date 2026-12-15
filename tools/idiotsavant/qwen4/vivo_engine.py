@@ -1704,10 +1704,67 @@ def modo_clave(a: argparse.Namespace, p: Panel) -> None:
         raise SystemExit("clave: MAL")
 
 
+def sesiones_opencode_vivas() -> list[int]:
+    """Procesos ``vivo_engine.py opencode`` en marcha (no este)."""
+    out = []
+    for d in pathlib.Path("/proc").iterdir():
+        if not d.name.isdigit() or int(d.name) == os.getpid():
+            continue
+        try:
+            args = (d / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        nombres = [pathlib.Path(x.decode(errors="replace")).name for x in args]
+        if "vivo_engine.py" in nombres and "opencode" in nombres:
+            out.append(int(d.name))
+    return out
+
+
+def modo_cortar(a: argparse.Namespace, p: Panel) -> None:
+    """Corta la sesion ``opencode`` en marcha como un Ctrl-C (SIGINT): su cierre
+    normal corre (corte del grupo de opencode, borrado del secreto, parar la
+    captura, neutro). ``--sin-copia``: la copia final no se hace (la carpeta de
+    ``--copiar-a`` se crea vacia antes, la copia la encuentra y no pisa, y despues
+    se borra si sigue vacia)."""
+    import signal
+
+    pids = sesiones_opencode_vivas()
+    p.anotar(f"cortar       sesiones opencode en marcha: {pids}")
+    if len(pids) != 1:
+        raise SystemExit(f"cortar: hay {len(pids)} sesiones, se corta solo con una")
+    destino = pathlib.Path(a.copiar_a) if a.copiar_a else None
+    creada = False
+    if a.sin_copia:
+        if destino is None:
+            raise SystemExit("--sin-copia va con --copiar-a (la de la sesion)")
+        if not destino.exists():
+            destino.mkdir(parents=True)
+            creada = True
+    t0 = time.time()
+    os.kill(pids[0], signal.SIGINT)
+    p.etapa("esperando el cierre de la sesion", 300)
+    while time.time() - t0 < 300 and pids[0] in sesiones_opencode_vivas():
+        time.sleep(2)
+    sigue = pids[0] in sesiones_opencode_vivas()
+    p.anotar(f"cortar       {'MAL sigue viva' if sigue else 'ok cerrada'} a los "
+             f"{mmss(time.time() - t0)} del SIGINT")
+    if creada:
+        if destino.is_dir() and not any(destino.iterdir()):
+            destino.rmdir()
+            p.anotar(f"copia        no se hizo; {destino} borrada (estaba vacia)")
+        else:
+            p.anotar(f"copia        MAL {destino} no quedo vacia: no se borra")
+    if sigue:
+        raise SystemExit("cortar: MAL")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
-                                     "opencode", "actuadores", "guardia", "clave"))
+                                     "opencode", "actuadores", "guardia", "clave",
+                                     "cortar"))
+    ap.add_argument("--sin-copia", action="store_true",
+                    help="cortar: sin la copia final de la sesion (con --copiar-a)")
     ap.add_argument("--pedidos", type=int, default=2,
                     help="actuadores: ids por grupo (cada uno corre cada caso)")
     ap.add_argument("--agente", default="build_high",
@@ -1764,9 +1821,9 @@ def main() -> None:
     try:
         fn = {"subir": subir, "seguir": seguir, "bajar": bajar, "comprobar": comprobar,
               "carga": carga, "opencode": opencode, "actuadores": actuadores,
-              "clave": modo_clave}[a.modo]
+              "clave": modo_clave, "cortar": modo_cortar}[a.modo]
         # todo modo que manda pedidos al engine mide: marca MIDIENDO mientras dura
-        if a.modo in ("subir", "seguir", "bajar", "clave"):
+        if a.modo in ("subir", "seguir", "bajar", "clave", "cortar"):
             fn(a, p)
         else:
             with Midiendo(a.modo, p):
