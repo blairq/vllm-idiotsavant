@@ -1625,6 +1625,168 @@ def inversa(a) -> dict:
     return res
 
 
+def _modelo_h(forma: str, H: int, semilla: int):
+    """Transformacion de h5 para las cotas: ``capaR`` (h + (h A) B, rango R; R = H es
+    rango completo) o ``mlpN`` (h + W2 gelu(W1 h + b1), N ocultas). Arranca en la
+    identidad (B = 0, W2 = 0)."""
+    import torch
+
+    g = torch.Generator().manual_seed(semilla)
+    if forma.startswith("capa"):
+        r = int(forma[4:])
+
+        class Capa(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.A = torch.nn.Parameter(torch.randn(H, r, generator=g) / H ** 0.5
+                                            * 0.1)
+                self.B = torch.nn.Parameter(torch.zeros(r, H))
+
+            def forward(self, h):
+                return h + (h @ self.A) @ self.B
+        return Capa()
+    if forma.startswith("mlp"):
+        n = int(forma[3:])
+
+        class Mlp(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.W1 = torch.nn.Parameter(torch.randn(H, n, generator=g) / H ** 0.5)
+                self.b1 = torch.nn.Parameter(torch.zeros(n))
+                self.W2 = torch.nn.Parameter(torch.zeros(n, H))
+
+            def forward(self, h):
+                return h + torch.nn.functional.gelu(h @ self.W1 + self.b1) @ self.W2
+        return Mlp()
+    raise SystemExit(f"--formas: {forma!r} (capaR o mlpN)")
+
+
+def _como_capa(modelo):
+    """El modelo como ``A_`` llamable de ``reproducir.variante``: bits bf16 ->
+    bits bf16 con ``h + alfa (modelo(h) - h)`` en float32."""
+    import torch
+
+    def f(h_bits, alfa):
+        h = leer.bf16_a_f32(h_bits)
+        with torch.no_grad():
+            d = modelo(torch.from_numpy(h)).numpy() - h
+        al = np.asarray(alfa, np.float32)
+        if al.ndim:
+            al = al.reshape(-1, *([1] * (h.ndim - 1)))
+        return leer.f32_a_bf16(h + al * d)
+    return f
+
+
+def cota(a) -> dict:
+    """Cuanto del techo se alcanza con la informacion de h5, sin restricciones del
+    servidor: por tramo, para cada forma de ``--formas`` (``capa8``, ``capa32``,
+    ``capa2048`` = rango completo, ``mlp512``), se entrena con el objetivo juez
+    (``--objetivo``) en las filas de elegir (``--fragmentos`` con
+    ``--fragmentos-juicio``, o el 70 % de cada tramo) y se juzga en las otras a
+    alfa 1 contra sin capa con el juez del texto, en cada punto de ``--cortes``
+    (pasos); con ``--fracciones`` se repite la primera forma con menos filas de
+    entrenamiento. Al final el techo (oraculo q = p en los 16) en las mismas filas."""
+    import torch
+
+    from vivo import cabeza as C
+    from vivo import texto as Tx
+    from vivo.algoritmos import Entorno, crear
+
+    c = _corrida(a)
+    P = c.posiciones
+    lote = c.lote()
+    _separar_pedidos(a, lote)
+    m = lote.meta
+    cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
+    anc = C.anclas(m, lote["emit"])
+    prim = _entrena(a, lote)
+    ent_i, pru_i = np.flatnonzero(prim), np.flatnonzero(~prim)
+    v_ent = _ventana(lote.tomar(ent_i), anc[ent_i])
+    v_pru = _ventana(lote.tomar(pru_i), anc[pru_i])
+    del lote
+    H = v_ent.lote["h5"].shape[-1]
+    ctx_e = Rp.Contexto(v_ent.lote, a.tau_orden, anclas_=v_ent.anclas)
+    ctx = Rp.Contexto(v_pru.lote, a.tau_orden, cab, "reducido", anclas_=v_pru.anclas)
+    ctx.tau_registrada = True
+    cfg = _config(a)["adaptador_rapido"]
+    cfg.update({"objetivo": a.objetivo or "juez", "tope_distancia": 1e9})
+    salida = c.ruta / "reproducciones" / a.nombre
+    alg = crear("adaptador_rapido", {"adaptador_rapido": cfg},
+                Entorno(salida / "alg", lambda: cab, semilla=a.semilla, cota="texto"))
+    alg._xt = Tx.texto(ctx_e)[:2]
+    tau = v_ent.lote.meta["tau"].astype(np.float32)
+    cortes = sorted(int(x) for x in a.cortes.split(","))
+    formas = a.formas.split(",")
+    fracs = [float(x) for x in a.fracciones.split(",")] if a.fracciones else []
+    _fila(f"cota {c.ruta.name}: entrena {len(ent_i)} filas, juzga {len(pru_i)}; "
+          f"formas {formas}, cortes {cortes}, fracciones {fracs}; objetivo "
+          f"{cfg['objetivo']}; lote {alg.lote}, lr {a.lr}")
+    sel_j = ctx.valido & (v_pru.lote.meta["pedido"] >= 0) & (v_pru.lote.meta["grupo"]
+                                                             == 0)
+    xt_j = Tx.texto(ctx)
+    mp = v_pru.lote.meta
+    dentro = np.arange(P)[None] < mp["n_prop"].astype(np.int64)[:, None]
+    r0 = Tx.evaluar(ctx, None, sel_j, xt_j)
+    grupos = {tn: sel_j & (mp["tramo"] == t) for t, tn in enumerate(TRAMOS)}
+    res: dict = {"techo": _cotas(v_pru.lote, xt_j, r0["block"], dentro, grupos,
+                                 "cota"), "corridas": {}}
+    rng = np.random.default_rng(a.semilla)
+    pruebas = [(f, 1.0) for f in formas] + [(formas[0], fr) for fr in fracs]
+    for t, tn in enumerate(TRAMOS):
+        entren, valid, _ = alg._datos(v_ent, ctx_e, t)
+        if len(entren) < alg.min_filas or len(valid) < alg.min_validacion:
+            _fila(f"cota {tn}: pocas filas ({len(entren)}, validacion {len(valid)})")
+            continue
+        tr = alg._tramo(t)
+        for forma, fr in pruebas:
+            torch.manual_seed(a.semilla)
+            mod = _modelo_h(forma, H, a.semilla)
+            opt = torch.optim.Adam(mod.parameters(), lr=a.lr)
+            ent_f = (np.sort(rng.choice(entren, max(int(len(entren) * fr), 1),
+                                        replace=False)) if fr < 1 else entren)
+            nom = f"{forma}" + (f" con {fr:g} de las filas" if fr < 1 else "")
+            curva = {}
+            t0 = time.time()
+            paso = 0
+            for corte_ in cortes:
+                while paso < corte_:
+                    lote_ = rng.choice(ent_f, min(alg.lote, len(ent_f)), replace=False)
+                    perd = alg.perdida(tr, v_ent.lote, lote_, ctx_e.obj,
+                                       ctx_e.anclas[lote_], tau, transf=mod)
+                    paso += 1
+                    if perd is None:
+                        continue
+                    opt.zero_grad()
+                    perd.backward()
+                    opt.step()
+                tot = n_ = 0.0
+                with torch.no_grad():
+                    for i in range(0, len(valid), 256):
+                        f_ = valid[i:i + 256]
+                        p_ = alg.perdida(tr, v_ent.lote, f_, ctx_e.obj,
+                                         ctx_e.anclas[f_], tau, transf=mod)
+                        if p_ is not None:
+                            tot += float(p_) * len(f_)
+                            n_ += len(f_)
+                val = tot / n_ if n_ else float("nan")
+                e1 = Estado(P)
+                e1.tau_registrada = True
+                e1.pesos[1 + t] = (_como_capa(mod), None)
+                e1.ranura_tramo[t] = 1 + t
+                e1.alfa_tramo[t] = 1.0
+                s = grupos[tn]
+                r1 = Tx.evaluar(ctx, e1, s, xt_j)
+                S1 = np.where(dentro, r1["block"], 0.0).sum(1)
+                S0 = np.where(dentro, r0["block"], 0.0).sum(1)
+                d = Rp.dif_pareada(S1[s], S0[s], mp["pedido"][s].astype(np.int64))
+                curva[str(corte_)] = {"validacion": val, "juez": d,
+                                      "segundos": round(time.time() - t0, 1)}
+                _fila(f"cota {tn} {nom} {corte_} pasos ({time.time() - t0:.0f} s): "
+                      f"validacion -E[L] {val:.4f}; juez en el juicio {_fmt_d(d)}")
+            res["corridas"][f"{tn}/{nom}"] = curva
+    return res
+
+
 def sesion(a) -> dict:
     """Todo lo de una corrida real en una pasada: ``adaptador`` con controles
     (entrena en el primer ``--entrenar`` de cada tramo; juzga en el resto nula, azar,
@@ -1816,7 +1978,7 @@ def argumentos(argv=None):
     ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
                                      "posicion0", "rechazo", "aproximaciones",
                                      "validar", "calibrar", "real", "sesion",
-                                     "filtros", "inversa"))
+                                     "filtros", "inversa", "cota"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.01,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,"
@@ -1856,6 +2018,13 @@ def argumentos(argv=None):
     ap.add_argument("--fragmentos-juicio", default=None,
                     help="elegir y entrenar con --fragmentos y juzgar en estos "
                     "(entre sesiones); sin esto, 70/30 por tiempo")
+    ap.add_argument("--formas", default="capa8,capa32,capa2048,mlp512",
+                    help="cota: capaR (R = 2048: rango completo) o mlpN")
+    ap.add_argument("--cortes", default="250,500,1000,2000",
+                    help="cota: pasos donde se juzga (curva)")
+    ap.add_argument("--fracciones", default="",
+                    help="cota: fracciones de filas de entrenamiento (primera forma)")
+    ap.add_argument("--lr", type=float, default=1e-3, help="cota: Adam")
     ap.add_argument("--config", default=None,
                     help="TOML que pisa algoritmos.toml (rejilla y adaptador)")
     ap.add_argument("--generar", type=int, default=0,
@@ -1880,7 +2049,8 @@ def main(argv=None) -> None:
            "rechazo": rechazo, "aproximaciones": aproximaciones,
            "validar": validar, "calibrar": calibrar,
            "real": real, "sesion": sesion,
-           "filtros": filtros, "inversa": inversa}[a.modo](a)
+           "filtros": filtros, "inversa": inversa,
+           "cota": cota}[a.modo](a)
     _sin_privados(res)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre

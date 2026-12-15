@@ -226,7 +226,10 @@ def variante(ctx: Contexto, estado: Estado | None, filas: np.ndarray, info: dict
 
             fc = filas[con]
             A_, B_, alfa = capa
-            h2 = C.aplicar_capa(ctx.lote["h5"][fc], A_, B_, alfa)
+            # A_ llamable: una transformacion cualquiera de h5 (cotas fuera de linea:
+            # rango completo, MLP), A_(h5 bits, alfa) -> bits; si no, la capa (A, B)
+            h2 = (A_(ctx.lote["h5"][fc], alfa) if callable(A_)
+                  else C.aplicar_capa(ctx.lote["h5"][fc], A_, B_, alfa))
             if ctx.conjunto == "fijo":
                 # la capa solo reordena los 16 registrados: pares registrados
                 # + (selector(h') - selector(h)) sobre esos ids; nunca entra un

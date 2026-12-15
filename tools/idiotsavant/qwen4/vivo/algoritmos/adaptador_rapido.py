@@ -215,7 +215,9 @@ class AdaptadorRapido(Algoritmo):
 
     # --- perdida ----------------------------------------------------------------------
     def perdida(self, tr: _Tramo, v: leer.Lote, filas: np.ndarray, obj: B.Objetivo,
-                anclas: np.ndarray, tau: np.ndarray, A=None, B_=None):
+                anclas: np.ndarray, tau: np.ndarray, A=None, B_=None, transf=None):
+        """La perdida del objetivo con la capa (A, B), o con ``transf`` (modulo de
+        torch h -> h', para las cotas fuera de linea) si se da."""
         pz = self._piezas()
         A = tr.A if A is None else A
         B_ = tr.B if B_ is None else B_
@@ -242,7 +244,8 @@ class AdaptadorRapido(Algoritmo):
         valida &= prev >= 0
         if not valida.any():
             return None
-        h2 = h + (h @ A) @ B_
+        h2 = transf(h) if transf is not None else h + (h @ A) @ B_
+        delta = h2 - h
         x = h2 @ pz["H"]
         extra = np.concatenate([v["cand"][filas].reshape(R, -1),
                                 v["obj_ids"][filas].reshape(R, -1), emit], 1)
@@ -262,7 +265,8 @@ class AdaptadorRapido(Algoritmo):
         div = torch.from_numpy(temp[:, None] * tau[filas])[:, :, None]
         logq = torch.log_softmax(s / div, -1)
         if self.objetivo == "juez":
-            return self._perdida_juez(logq, cand, xs, lpx, valida, h, A, B_)
+            return self._perdida_juez(logq, cand, xs, lpx, valida, h, A, B_,
+                                      delta=delta)
         q = logq.exp()
         pid = torch.from_numpy(obj.ids[filas][:, :NP])      # [R, P, K]
         pp = torch.from_numpy(obj.p[filas][:, :NP]).to(torch.float32)
@@ -283,10 +287,10 @@ class AdaptadorRapido(Algoritmo):
                 ce = -(logq * en).sum(-1)
                 perd = perd + self.ce_erra * (ce * hay).sum()
         perd = perd / w.sum().clamp(min=1e-6)
-        perd = perd + self.l2 * ((h @ A) @ B_).pow(2).mean()
+        perd = perd + self.l2 * delta.pow(2).mean()
         return perd
 
-    def _perdida_juez(self, logq, cand, xs, lpx, valida, h, A, B_):
+    def _perdida_juez(self, logq, cand, xs, lpx, valida, h, A, B_, delta=None):
         """-E[L] por fila del juez con la regla token a token: G_j = prod_{m<=j}
         min(1, rho_m), rho_m = q'(x*_m) / p(x*_m). El valor es -sum_j G_j (medio por
         fila); el gradiente, el exacto: d sum_j G_j / d log q'_m(x*_m) =
@@ -307,7 +311,9 @@ class AdaptadorRapido(Algoritmo):
         R = logq.shape[0]
         sur = (W * torch.where(hay, lqx, torch.zeros_like(lqx))).sum()
         perd = -(G.sum() + sur - sur.detach()) / R
-        return perd + self.l2 * ((h @ A) @ B_).pow(2).mean()
+        if delta is None:
+            delta = (h @ A) @ B_
+        return perd + self.l2 * delta.pow(2).mean()
 
     # --- entrenamiento ----------------------------------------------------------------
     def perdida_media(self, t: int, lote: leer.Lote, filas: np.ndarray, obj,

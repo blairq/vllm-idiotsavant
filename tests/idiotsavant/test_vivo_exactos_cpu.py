@@ -302,6 +302,25 @@ def test_sesion_entre_fragmentos(corrida, tmp_path):
          f"{nums[-1]}; nula y tau 1 = 0 exacto")
 
 
+def test_cota(corrida, tmp_path):
+    """Modo ``cota``: con 0 pasos (capa y MLP en la identidad) el juez da 0 exacto;
+    la curva tiene cada corte y el techo esta en las mismas filas."""
+    if leer.Corrida(corrida).posiciones != 7:
+        pytest.skip("una sola P alcanza para el recorrido del modo")
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text("[adaptador_rapido]\nmin_filas = 30\nmin_validacion = 10\n"
+                   "validacion_pct = 50.0\n")
+    res = Fl.cota(Fl.argumentos(["cota", str(corrida), "--nombre", "cota",
+                                 "--formas", "capa4,mlp16", "--cortes", "0,5",
+                                 "--fracciones", "0.5", "--config", str(cfg)]))
+    assert res["techo"], res
+    assert any(k.startswith("pensamiento/") for k in res["corridas"]), res["corridas"]
+    for k, curva in res["corridas"].items():
+        assert set(curva) == {"0", "5"}, (k, curva)
+        assert curva["0"]["juez"]["dif"] == 0.0, (k, curva["0"])
+    fila("vivo cota P=7: identidad = 0 exacto en " + ", ".join(res["corridas"]))
+
+
 def test_inversa(corrida):
     """Modo ``inversa``: la regla del kernel cierra, la tau registrada como variante
     da 0 exacto y (sintetica con tau 1) tau 1 uniforme tambien."""
