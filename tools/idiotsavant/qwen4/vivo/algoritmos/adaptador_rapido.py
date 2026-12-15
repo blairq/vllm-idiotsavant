@@ -91,6 +91,7 @@ class _Tramo:
         self.ultimo_publicado = -np.inf
         self.vigente: tuple[np.ndarray, np.ndarray] | None = None
         self.val = float("nan")
+        self.curva: list[tuple[int, float]] = []   # (pasos, validacion)
         self.mejor_A = self.A_ema.numpy().copy()
         self.mejor_B = self.B_ema.numpy().copy()
 
@@ -315,6 +316,7 @@ class AdaptadorRapido(Algoritmo):
             if (i + 1) % self.evaluar_cada and i + 1 < self.pasos_por_tanda:
                 continue
             pv = self._val(t, v, ctx, valid, tau, tr.A_ema.numpy(), tr.B_ema.numpy())
+            tr.curva.append((tr.pasos, pv))
             if pv < mejor[0]:
                 mejor = (pv, tr.A_ema.clone(), tr.B_ema.clone())
                 sin_mejora = 0

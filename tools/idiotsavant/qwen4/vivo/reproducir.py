@@ -114,6 +114,8 @@ class Contexto:
 
         # variantes como diferencia sobre la q registrada (``B.recorrer``)
         self.delta = delta
+        # candidatos que la variante agrega (sin referencia registrada): -inf
+        self.sin_nuevos = False
         cfg = _config_reproductor() if tope_peso is None or min_ess is None else {}
         self.tope_peso = float(tope_peso if tope_peso is not None
                                else cfg.get("tope_peso", TOPE_PESO))
@@ -182,6 +184,7 @@ def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
         cand = ctx.lote["cand"][filas].astype(np.int64)
         NP = cand.shape[1]
         pares = ctx.lote["pares"][filas].astype(np.float32)
+        cb, pb = cand.copy(), pares.copy()   # base de la delta: lo registrado
         metodo = np.ones(len(filas), np.int64)
         if estado is not None:
             for t in range(NT):
@@ -205,9 +208,16 @@ def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
                 c2, u2 = C.candidatos(ctx.cabeza, h2, ctx.vocab, _extra(ctx.lote, fc))
                 p2 = ctx.cabeza.selector(leer.bf16_a_f32(h2), c2, u2, ctx.anclas[fc])
                 cand[con], pares[con] = c2, p2
+                # la base de la delta con capa: la misma cabeza emulada sobre el h5
+                # sin capa (el error de emular se cancela)
+                c0, u0 = C.candidatos(ctx.cabeza, ctx.lote["h5"][fc], ctx.vocab,
+                                      _extra(ctx.lote, fc))
+                cb[con] = c0
+                pb[con] = ctx.cabeza.selector(leer.bf16_a_f32(ctx.lote["h5"][fc]),
+                                              c0, u0, ctx.anclas[fc])
                 metodo[con] = 2
         met[filas] = metodo
-        peso[filas], el_v[filas] = importancia(ctx, filas, tau, cand, pares,
+        peso[filas], el_v[filas] = importancia(ctx, filas, tau, cand, pares, cb, pb,
                                                info.setdefault("delta_camino", {}))
         if M == 0:  # solo importancia: las cotas del recorrido quedan en nan
             el[filas] = elr[filas] = dv[filas] = np.nan
@@ -216,7 +226,8 @@ def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
         g = B.gumbel(semilla, m["paso"][filas], m["pedido"][filas], M, NP,
                      cand.shape[2])
         x, logq, _ = B.recorrer(ctx.lote, ctx.penal, filas, tau, g, cand, pares,
-                                ctx.tau_orden, delta=ctx.delta,
+                                ctx.tau_orden, delta=ctx.delta, cand_base=cb,
+                                pares_base=pb, sin_nuevos=ctx.sin_nuevos,
                                 cuentas=info.setdefault("delta", {}))
         R = len(filas)
         borr = ctx.lote["borr"][filas].astype(np.int64)
@@ -243,7 +254,8 @@ def _valor(ids, val, tok):
     return v, hay
 
 
-def importancia(ctx: Contexto, filas, tau, cand, pares, cuentas=None):
+def importancia(ctx: Contexto, filas, tau, cand, pares, cand_base=None,
+                pares_base=None, cuentas=None):
     """Valor de una variante sobre el camino REGISTRADO (los tokens que el borrador
     sorteo de verdad, con la p del modelo condicionada a ese prefijo, conocida).
 
@@ -273,7 +285,8 @@ def importancia(ctx: Contexto, filas, tau, cand, pares, cuentas=None):
     n = m["n_prop"][filas].astype(np.int64)
     _, lqv, sv = B.recorrer(ctx.lote, ctx.penal, filas, tau, np.zeros((1, R, NP, K)),
                             cand, pares, ctx.tau_orden, forzar=borr,
-                            delta=ctx.delta, cuentas=cuentas)
+                            delta=ctx.delta, cuentas=cuentas, cand_base=cand_base,
+                            pares_base=pares_base, sin_nuevos=ctx.sin_nuevos)
     lqv, sv = lqv[0], sv[0]
     candr = ctx.lote["cand"][filas].astype(np.int64)
     lqr = B.q_de_puntajes(ctx.lote["punt"][filas], m["temp"][filas])
