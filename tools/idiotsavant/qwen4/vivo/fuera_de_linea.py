@@ -72,7 +72,11 @@ def _corrida(a) -> leer.Corrida:
     """La corrida con solo los fragmentos de ``--fragmentos`` (todos si no se da),
     con una fila por fragmento usado: filas, tiempo y pedidos."""
     sel = getattr(a, "fragmentos", None)
-    c = leer.Corrida(a.corrida, None if not sel else sel.split(","))
+    fj = getattr(a, "fragmentos_juicio", None)
+    if fj and not sel:
+        raise SystemExit("--fragmentos-juicio pide --fragmentos (los de elegir)")
+    lista = None if not sel else sel.split(",") + (fj.split(",") if fj else [])
+    c = leer.Corrida(a.corrida, lista)
     for fr in c.fragmentos():
         mm = c.lote(("meta",), [fr], opcionales=False).meta if fr.n else None
         _fila(f"fragmento {fr.carpeta.name}: {fr.n} filas"
@@ -83,6 +87,30 @@ def _corrida(a) -> leer.Corrida:
     if not c.fragmentos():
         raise SystemExit(f"--fragmentos {sel}: ninguno en {c.ruta}")
     return c
+
+
+def _separar_pedidos(a, lote) -> None:
+    """Con ``--fragmentos-juicio`` (dos capturas en la misma corrida) el numero de
+    pedido de las filas de juicio se corre 10 000 000: el indice de pedido puede
+    repetirse entre capturas, y el texto emitido y el error agrupado van por pedido."""
+    fj = getattr(a, "fragmentos_juicio", None)
+    if not fj:
+        return
+    m = lote.meta.copy()
+    j = np.isin(lote.origen[:, 0], [int(x) for x in fj.split(",")])
+    m["pedido"] = np.where(j & (m["pedido"] >= 0), m["pedido"] + 10_000_000,
+                           m["pedido"])
+    lote.datos["meta"] = m
+
+
+def _entrena(a, lote) -> np.ndarray:
+    """[N] bool: filas para entrenar y elegir. Con ``--fragmentos-juicio``, las de
+    ``--fragmentos`` (y se juzga en las otras: entre sesiones); si no, el primer
+    ``--entrenar`` del tiempo de cada tramo."""
+    fj = getattr(a, "fragmentos_juicio", None)
+    if fj:
+        return ~np.isin(lote.origen[:, 0], [int(x) for x in fj.split(",")])
+    return _primero(lote.meta, a.entrenar)
 
 
 def _primero(m, frac: float) -> np.ndarray:
@@ -131,14 +159,16 @@ def rejilla(a) -> dict:
     c = _corrida(a)
     P = c.posiciones
     lote = c.lote(Rp.SIN_H5)
+    _separar_pedidos(a, lote)
     m = lote.meta
     ctx = Rp.Contexto(lote, a.tau_orden)
     base = Rp.evaluar_real(ctx)
     r0, i0 = Rp.evaluar(ctx, None, 0, a.semilla, base=base)
     ped = m["pedido"].astype(np.int64)
-    tau0, aparte = _tau_registrada(m, P)
-    # se elige en el primer ``entrenar`` del tiempo de cada tramo y se mide en el resto
-    elegir = _primero(m, a.entrenar)
+    # se elige en el primer ``entrenar`` del tiempo de cada tramo (o en los
+    # fragmentos de elegir) y se mide en el resto
+    elegir = _entrena(a, lote)
+    tau0, aparte = _tau_registrada(m[elegir], P)
     _fila(f"rejilla {c.ruta.name}: {len(lote)} filas, P = {P}; elige en el primer "
           f"{a.entrenar:.0%} del tiempo de cada tramo ({int(elegir.sum())} filas), "
           f"mide en el resto"
@@ -156,7 +186,7 @@ def rejilla(a) -> dict:
     rc, ic = Rp.evaluar(ctx, e, 0, a.semilla, base=base)
     res["control_tau_registrada"] = {}
     for t, tn in enumerate(TRAMOS):
-        sel = (m["tramo"] == t) & (m["grupo"] == 0) & ctx.valido
+        sel = (m["tramo"] == t) & (m["grupo"] == 0) & ctx.valido & elegir
         if sel.any():
             res["control_tau_registrada"][tn] = _dif(rc, r0, sel, ped, tn)
     _fila("rejilla control tau registrada contra sin cambios (tiene que dar 0): "
@@ -271,6 +301,8 @@ def _juzgar(alg, t, ctx, v_pru, A, B_, gradas, descomponer: bool) -> dict:
     e0 = Estado(len(mp["tau"][0]))
     if getattr(ctx, "tau_base", None) is not None:
         e0.tau_tramo = np.asarray(ctx.tau_base, np.float32).copy()
+    if getattr(ctx, "tau_registrada", False):
+        e0.tau_registrada = True     # base: la tau registrada de cada fila
     r0, _ = Rp.evaluar(ctx, e0, alg.mc, alg.semilla, sel=sel, base=base)
 
     def con(alfa):
@@ -386,10 +418,11 @@ def adaptador(a) -> dict:
     c = _corrida(a)
     P = c.posiciones
     lote = c.lote()
+    _separar_pedidos(a, lote)
     m = lote.meta
     cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
     anc = C.anclas(m, lote["emit"])
-    prim = _primero(m, a.entrenar)
+    prim = _entrena(a, lote)
     ent_i, pru_i = np.flatnonzero(prim), np.flatnonzero(~prim)
     v_ent = _ventana(lote.tomar(ent_i), anc[ent_i])
     v_pru = _ventana(lote.tomar(pru_i), anc[pru_i])
@@ -419,6 +452,7 @@ def adaptador(a) -> dict:
     ctx = Rp.Contexto(v_pru.lote, a.tau_orden, cab, "reducido", anclas_=v_pru.anclas)
     ctx.tau_base = getattr(a, "tau_base", None)
     ctx.combo = getattr(a, "combo", None)
+    ctx.tau_registrada = bool(getattr(a, "fragmentos_juicio", None))
     pref = f"{a.objetivo}_" if getattr(a, "objetivo", None) else ""
     res: dict = {"entrena": int(len(v_ent.lote)), "juzga": int(len(pru_i)),
                  "configuraciones": {}}
@@ -521,10 +555,11 @@ def juzgar(a) -> dict:
 
     c = _corrida(a)
     lote = c.lote()
+    _separar_pedidos(a, lote)
     m = lote.meta
     cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
     anc = C.anclas(m, lote["emit"])
-    pru_i = np.flatnonzero(~_primero(m, a.entrenar))
+    pru_i = np.flatnonzero(~_entrena(a, lote))
     v_pru = _ventana(lote.tomar(pru_i), anc[pru_i])
     del lote
     ctx = Rp.Contexto(v_pru.lote, a.tau_orden, cab, "reducido", anclas_=v_pru.anclas)
@@ -1603,12 +1638,13 @@ def sesion(a) -> dict:
     c = _corrida(a)
     P = c.posiciones
     lote = c.lote(Rp.SIN_H5)
+    _separar_pedidos(a, lote)
     m = lote.meta
     ctx = Rp.Contexto(lote, a.tau_orden)
     fuentes_sesion = _fila_fuentes(ctx, "sesion")
     xt = T.texto(ctx)
     ped = m["pedido"].astype(np.int64)
-    elegir = _primero(m, a.entrenar)
+    elegir = _entrena(a, lote)
     sel = ctx.valido & (m["pedido"] >= 0) & (m["grupo"] == 0) & (m["n_prop"] >= 1)
     dentro = np.arange(P)[None] < m["n_prop"].astype(np.int64)[:, None]
     tau_min = float(_config(a)["tau_rejilla"].get("tau_min", 0.5))
@@ -1674,6 +1710,8 @@ def sesion(a) -> dict:
     # ademas encima de la mejor tau x min_p del tramo; un adaptador por objetivo
     a.tau_base = tau_base
     a.combo = combo
+    base_txt = ("la tau registrada de cada fila"
+                if getattr(a, "fragmentos_juicio", None) else "la tau base")
     ads: dict = {}
     entrenadas: dict = {}
     for obj in a.objetivos.split(","):
@@ -1728,7 +1766,7 @@ def sesion(a) -> dict:
             for g in gradas:
                 tabla[obj][tn][g] = {k: (j["gradas"][g] if j else None)
                                      for k, j in fuentes_.items()}
-                _fila(f"sesion {obj} {tn} alfa {g} (contra la tau base): " + "; ".join(
+                _fila(f"sesion {obj} {tn} alfa {g} (contra {base_txt}): " + "; ".join(
                     f"{k} " + (_fmt(d) if d else "sin capa") for k, d in
                     tabla[obj][tn][g].items())
                     + f"; filas del entrenamiento {ent.get('filas')}"
@@ -1815,6 +1853,9 @@ def argumentos(argv=None):
     ap.add_argument("--semilla", type=int, default=0)
     ap.add_argument("--fragmentos", default=None,
                     help="numeros de fragmento a usar, p. ej. 1 o 1,2 (una captura)")
+    ap.add_argument("--fragmentos-juicio", default=None,
+                    help="elegir y entrenar con --fragmentos y juzgar en estos "
+                    "(entre sesiones); sin esto, 70/30 por tiempo")
     ap.add_argument("--config", default=None,
                     help="TOML que pisa algoritmos.toml (rejilla y adaptador)")
     ap.add_argument("--generar", type=int, default=0,

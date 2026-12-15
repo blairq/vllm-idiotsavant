@@ -200,7 +200,9 @@ def variante(ctx: Contexto, estado: Estado | None, filas: np.ndarray, info: dict
     (None = la tau registrada por fila, sin capa)."""
     m = ctx.meta
     tr = m["tramo"][filas].astype(np.int64)
-    tau = (m["tau"][filas].astype(np.float32) if estado is None
+    # ``tau_registrada``: el estado lleva capa pero la tau de cada fila es la suya
+    tau = (m["tau"][filas].astype(np.float32)
+           if estado is None or getattr(estado, "tau_registrada", False)
            else estado.tau_tramo[tr].astype(np.float32))
     cand = ctx.lote["cand"][filas].astype(np.int64)
     pares = ctx.lote["pares"][filas].astype(np.float32)
