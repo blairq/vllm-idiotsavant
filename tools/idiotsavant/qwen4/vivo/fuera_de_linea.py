@@ -1,15 +1,17 @@
 """Algoritmos del borrador vivo FUERA DE LINEA sobre una corrida capturada (solo
 lee la corrida; escribe en ``CORRIDA/reproducciones/NOMBRE/``).
 
-    fuera_de_linea.py rejilla CORRIDA [--taus 0.7,0.8,...] [--nombre N]
+    fuera_de_linea.py rejilla CORRIDA [--taus 0.4,0.5,...] [--entrenar 0.7] [--nombre N]
     fuera_de_linea.py adaptador CORRIDA [--entrenar 0.7] [--tandas 10] [--nombre N]
 
-``rejilla``: por tramo y posicion j, cada tau de la lista solo en j (el resto, la
-registrada) contra sin cambios, con importancia sobre el camino registrado y la
-variante como diferencia sobre la q registrada (``B.recorrer(delta=True)``): valor,
-IC95 agrupado por pedido y ESS. La tau propuesta por (tramo, j) es la de mayor
-ganancia con IC95 > 0 y ESS concluyente (si no, la registrada); al final, la
-combinacion propuesta medida entera.
+``rejilla``: con las filas del primer ``--entrenar`` del tiempo, por tramo y
+posicion j, cada tau de la lista solo en j (el resto, la registrada) contra sin
+cambios, con importancia sobre el camino registrado y la variante como diferencia
+sobre la q registrada (``B.recorrer(delta=True)``): valor, IC95 agrupado por pedido
+y ESS; el optimo de la celda (y si cae en el borde de la rejilla). Se propone un
+cambio solo con la regla de ``tau_rejilla`` (``margen``, ``exigir_ic``) y ESS
+concluyente; la combinacion propuesta se mide en las filas de la eleccion
+(optimista) y en el resto del tiempo (no visto al elegir).
 
 ``adaptador``: ``adaptador_rapido`` entrenado con las filas del primer ``--entrenar``
 del tiempo (validacion interna, parada temprana, regla de no proponer sin mejorar)
@@ -72,6 +74,11 @@ def _cuentas(info) -> dict:
 
 
 def rejilla(a) -> dict:
+    from vivo.algoritmos import leer_config
+
+    cfg = leer_config()["tau_rejilla"]
+    margen = float(cfg.get("margen", 0.01))
+    exigir_ic = bool(cfg.get("exigir_ic", True))
     c = leer.Corrida(a.corrida)
     P = c.posiciones
     lote = c.lote(Rp.SIN_H5)
@@ -81,52 +88,73 @@ def rejilla(a) -> dict:
     r0, i0 = Rp.evaluar(ctx, None, 0, a.semilla, base=base)
     ped = m["pedido"].astype(np.int64)
     tau0, aparte = _tau_registrada(m, P)
-    _fila(f"rejilla {c.ruta.name}: {len(lote)} filas, P = {P}; tau registrada por "
-          f"tramo {tau0.tolist()}; filas con otra tau {aparte}; sin cambios: "
-          f"posiciones {_cuentas(i0)}")
+    # se elige en el primer ``entrenar`` del tiempo y se mide en el resto
+    orden = np.argsort(m["t_ns"], kind="stable")
+    elegir = np.zeros(len(m), bool)
+    elegir[orden[:int(len(orden) * a.entrenar)]] = True
+    _fila(f"rejilla {c.ruta.name}: {len(lote)} filas, P = {P}; elige en el primer "
+          f"{a.entrenar:.0%} del tiempo ({int(elegir.sum())} filas), mide en el resto"
+          f"; regla: concluyente, ganancia >= {margen}"
+          + (" e IC95 > 0" if exigir_ic else "") + f"; tau registrada por tramo "
+          f"{tau0.tolist()}; filas con otra tau {aparte}; sin cambios: posiciones "
+          f"{_cuentas(i0)}")
     taus = [float(x) for x in a.taus.split(",")]
-    res: dict = {"taus": taus, "tau_registrada": tau0.tolist(), "celdas": {}}
+    res: dict = {"taus": taus, "tau_registrada": tau0.tolist(), "margen": margen,
+                 "exigir_ic": exigir_ic, "celdas": {}, "optimo": {}}
     propuesta = tau0.copy()
     t0 = time.time()
     for t, tn in enumerate(TRAMOS):
-        sel = (m["tramo"] == t) & (m["grupo"] == 0) & ctx.valido
+        sel = (m["tramo"] == t) & (m["grupo"] == 0) & ctx.valido & elegir
         if not sel.any():
             continue
         for j in range(P):
-            mejor = None
             celdas = {}
             for v in taus:
                 if abs(v - tau0[t, j]) < 1e-6:
                     continue
                 e = Estado(P)
-                e.tau_tramo = np.tile(tau0, 1)
+                e.tau_tramo = tau0.copy()
                 e.tau_tramo[t, j] = v
                 r1, i1 = Rp.evaluar(ctx, e, 0, a.semilla, sel=sel, base=base)
                 d = _dif(r1, r0, sel, ped, tn)
                 d["posiciones"] = _cuentas(i1)
                 celdas[f"{v:g}"] = d
-                if d["n"] and d["concluyente"] and d["ic95"][0] > 0 and (
-                        mejor is None or d["dif"] > celdas[mejor]["dif"]):
-                    mejor = f"{v:g}"
-            res["celdas"][f"{tn}/{j}"] = celdas
+            con = {k: d for k, d in celdas.items() if d["n"]}
+            opt = max(con, key=lambda k: con[k]["dif"]) if con else None
+            borde = opt is not None and float(opt) in (min(taus), max(taus))
+            buenas = [k for k, d in con.items() if d["concluyente"]
+                      and d["dif"] >= margen and (not exigir_ic or d["ic95"][0] > 0)]
+            mejor = max(buenas, key=lambda k: con[k]["dif"]) if buenas else None
             if mejor is not None:
                 propuesta[t, j] = float(mejor)
+            res["celdas"][f"{tn}/{j}"] = celdas
+            res["optimo"][f"{tn}/{j}"] = {"tau": opt, "en_el_borde": borde,
+                                         "propuesta": float(propuesta[t, j])}
             _fila(f"rejilla {tn} posicion {j}: " + "; ".join(
                 f"tau {k} {_fmt(d)}" for k, d in celdas.items())
-                + f" -> propuesta {propuesta[t, j]:g}")
+                + f" -> optimo {opt}" + (" (BORDE de la rejilla)" if borde else "")
+                + f", propuesta {propuesta[t, j]:g}")
     e = Estado(P)
     e.tau_tramo = propuesta
     r1, i1 = Rp.evaluar(ctx, e, 0, a.semilla, base=base)
     res["propuesta"] = propuesta.tolist()
-    res["combinada"] = {}
-    for t, tn in enumerate(TRAMOS):
-        sel = (m["tramo"] == t) & (m["grupo"] == 0) & ctx.valido
-        if sel.any():
-            res["combinada"][tn] = _dif(r1, r0, sel, ped, tn)
-    _fila(f"rejilla propuesta {propuesta.tolist()}; combinada contra sin cambios "
-          "(importancia): " + "; ".join(f"{tn} {_fmt(d)}" for tn, d in
-                                         res["combinada"].items())
-          + f"; posiciones {_cuentas(i1)}; {time.time() - t0:.0f} s")
+    for parte, mask in (("eleccion", elegir), ("medicion", ~elegir)):
+        res[f"combinada_{parte}"] = {}
+        for t, tn in enumerate(TRAMOS):
+            sel = (m["tramo"] == t) & (m["grupo"] == 0) & ctx.valido & mask
+            if sel.any():
+                # la ESS de r1 es de todas las filas del tramo: la de la parte sale
+                # de evaluar solo esa parte
+                r1p, _ = Rp.evaluar(ctx, e, 0, a.semilla, sel=sel, base=base)
+                res[f"combinada_{parte}"][tn] = _dif(r1p, r0, sel, ped, tn)
+        _fila(f"rejilla propuesta {propuesta.tolist()}; combinada contra sin cambios "
+              f"(importancia) en {parte} "
+              + ("(los mismos datos con que se eligio: optimista)" if parte ==
+                 "eleccion" else "(30 % final, no visto al elegir)") + ": "
+              + "; ".join(f"{tn} {_fmt(d)}" for tn, d in
+                          res[f"combinada_{parte}"].items()))
+    _fila(f"rejilla posiciones de la combinada {_cuentas(i1)}; "
+          f"{time.time() - t0:.0f} s")
     return res
 
 
@@ -204,9 +232,10 @@ def argumentos(argv=None):
     ap.add_argument("modo", choices=("rejilla", "adaptador"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
-    ap.add_argument("--taus", default="0.7,0.8,0.9,1.0,1.1,1.25,1.5")
+    ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
     ap.add_argument("--entrenar", type=float, default=0.7,
-                    help="fraccion inicial del tiempo para entrenar")
+                    help="fraccion inicial del tiempo para entrenar (adaptador) o "
+                    "elegir tau (rejilla); se mide en el resto")
     ap.add_argument("--tandas", type=int, default=10)
     ap.add_argument("--semilla", type=int, default=0)
     ap.add_argument("--tau-orden", choices=("despues", "antes"), default="despues")
