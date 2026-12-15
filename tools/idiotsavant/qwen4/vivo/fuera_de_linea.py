@@ -490,6 +490,68 @@ def _barajar(lote, ent_mask_tramo, semilla):
     return leer.Lote(datos, lote.origen)
 
 
+PUESTOS = ((1, 16), (17, 32), (33, 100), (101, 1000), (1001, None))
+
+
+def fuera16(a) -> dict:
+    """En cada rechazo (posicion ``n_acept < n_prop``) la palabra correcta es la
+    que emitio el modelo ahi (``emit[n_acept]``): si estaba entre los 16
+    candidatos registrados y, con la cabeza servida (``cabeza.Cabeza.logits``:
+    int8, bf16), en que puesto del vocabulario completo estaba. Por tramo y
+    posicion; ``--muestra`` filas al azar (0: todas)."""
+    import torch
+
+    c = _corrida(a)
+    lote = c.lote(("meta", "h5", "cand", "emit"))
+    m = lote.meta
+    j = m["n_acept"].astype(np.int64)
+    rech = np.flatnonzero((m["n_prop"] > 0) & (j < m["n_prop"]))
+    if a.muestra and len(rech) > a.muestra:
+        rech = np.sort(np.random.default_rng(a.semilla).choice(rech, a.muestra,
+                                                                replace=False))
+    jj = j[rech]
+    x = lote["emit"][rech, jj].astype(np.int64)
+    ok = x >= 0
+    rech, jj, x = rech[ok], jj[ok], x[ok]
+    dentro = (lote["cand"][rech, jj] == x[:, None]).any(-1)
+    cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
+    h = lote["h5"][rech, jj]
+    puesto = np.zeros(len(rech), np.int64)
+    t0 = time.time()
+    for i in range(0, len(rech), 256):
+        lg = cab.logits(h[i:i + 256])
+        xi = torch.from_numpy(x[i:i + 256])
+        v = lg.gather(1, xi[:, None])
+        puesto[i:i + 256] = ((lg > v).sum(1) + 1).numpy()
+        if i // 256 % 40 == 0:
+            _fila(f"fuera16 {i + 256}/{len(rech)} rechazos ({time.time() - t0:.0f} s)")
+    tr = m["tramo"][rech]
+    res: dict = {"rechazos": int(len(rech)), "tramos": {}}
+    for t, tn in enumerate(TRAMOS):
+        d: dict = {}
+        for p in [None, *range(c.posiciones)]:
+            s = (tr == t) & ((jj == p) if p is not None else True)
+            n = int(s.sum())
+            if not n:
+                continue
+            fila = {"rechazos": n,
+                    "fuera_de_los_16_registrados": float((~dentro[s]).mean())}
+            for lo, hi in PUESTOS:
+                en = (puesto[s] >= lo) & ((puesto[s] <= hi) if hi else True)
+                fila[f"{lo}-{hi or 'mas'}"] = float(en.mean())
+            d["todas" if p is None else str(p)] = fila
+            _fila(f"fuera16 {tn} posicion {'todas' if p is None else p}: {n} "
+                  f"rechazos; fuera de los 16 registrados "
+                  f"{fila['fuera_de_los_16_registrados']:.3f}; puesto en la cabeza "
+                  + ", ".join(f"{k} {fila[k]:.3f}" for k in fila
+                              if k[0].isdigit()))
+        res["tramos"][tn] = d
+    res["coincide_registro_cabeza"] = float(((puesto <= 16) == dentro).mean())
+    _fila(f"fuera16: dentro de los 16 segun la cabeza = segun lo registrado en "
+          f"{res['coincide_registro_cabeza']:.4f} de los rechazos")
+    return res
+
+
 def adaptador(a) -> dict:
     from vivo import cabeza as C
 
@@ -2313,7 +2375,7 @@ def argumentos(argv=None):
     ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto",
                                      "posicion0", "rechazo", "aproximaciones",
                                      "validar", "calibrar", "real", "sesion",
-                                     "filtros", "inversa", "cota"))
+                                     "filtros", "inversa", "cota", "fuera16"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.01,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,"
@@ -2359,6 +2421,8 @@ def argumentos(argv=None):
     ap.add_argument("--extra", default=None,
                     help="otra corrida entera para entrenar (se juzga igual)")
     ap.add_argument("--semilla", type=int, default=0)
+    ap.add_argument("--muestra", type=int, default=0,
+                    help="fuera16: rechazos al azar (0: todos)")
     ap.add_argument("--fragmentos", default=None,
                     help="numeros de fragmento a usar, p. ej. 1 o 1,2 (una captura)")
     ap.add_argument("--fragmentos-juicio", default=None,
@@ -2433,7 +2497,7 @@ def main(argv=None) -> None:
            "validar": validar, "calibrar": calibrar,
            "real": real, "sesion": sesion,
            "filtros": filtros, "inversa": inversa,
-           "cota": cota}[a.modo](a)
+           "cota": cota, "fuera16": fuera16}[a.modo](a)
     _sin_privados(res)
     res["segundos_total"] = time.time() - t0
     res["hilos"] = hilos
