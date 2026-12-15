@@ -673,29 +673,41 @@ def taus(textos: list[str] | None) -> list[tuple[str, list[float]]]:
     return out
 
 
+def cuerpos(a: argparse.Namespace, neutros: bool = False) -> list[tuple[str, dict]]:
+    """(tipo, cuerpo) de ``--tau``, ``--minp``, ``--beta-par`` y ``--beta-uno``;
+    ``neutros``: los mismos tramos con tau 1, minp 1 y beta 0."""
+    out = []
+    for tipo, campo, textos, neutro in (
+            ("temperatura", "valores", a.tau, 1.0),
+            ("minp", "valores", a.minp, 1.0),
+            ("memoria", "par", getattr(a, "beta_par", None), 0.0),
+            ("memoria", "uno", getattr(a, "beta_uno", None), 0.0)):
+        for tramo, valores in taus(textos):
+            v = [neutro] * len(valores) if neutros else valores
+            out.append((tipo, {"tramo": tramo, campo: v}))
+    return out
+
+
 def poner_ordenes(p: Panel, k: str, a: argparse.Namespace) -> None:
-    """Las ordenes de ``--tau`` y ``--minp`` al grupo vivo; si una se corta, neutro."""
+    """Las ordenes de ``--tau``, ``--minp`` y beta al grupo vivo; si una se corta,
+    neutro."""
     try:
-        for tipo, textos in (("temperatura", a.tau), ("minp", a.minp)):
-            for tramo, valores in taus(textos):
-                orden(p, k, tipo, {"tramo": tramo, "valores": valores},
-                      "vivo_engine opencode")
+        for tipo, cuerpo in cuerpos(a):
+            orden(p, k, tipo, cuerpo, "vivo_engine opencode")
     except (SystemExit, Exception):
-        volver_neutro(p, k, a, "vivo_engine opencode (tau o minp cortada)")
+        volver_neutro(p, k, a, "vivo_engine opencode (tau, minp o beta cortada)")
         raise
 
 
 def volver_neutro(p: Panel, k: str, a: argparse.Namespace, motivo: str) -> None:
-    """Sin ``--respetar-capa``: ``neutro`` (alfa 0, tau 1 y minp 1 en todo). Con
-    ``--respetar-capa``: solo tau 1 y minp 1 en los tramos de ``--tau``/``--minp``;
-    alfa y ranuras no se tocan."""
+    """Sin ``--respetar-capa``: ``neutro`` (alfa 0, tau 1, minp 1 y beta 0 en todo).
+    Con ``--respetar-capa``: solo tau 1, minp 1 y beta 0 en los tramos de
+    ``--tau``/``--minp``/``--beta-*``; alfa y ranuras no se tocan."""
     if not getattr(a, "respetar_capa", False):
         orden(p, k, "neutro", {}, motivo)
         return
-    for tipo, textos in (("temperatura", a.tau), ("minp", a.minp)):
-        for tramo, valores in taus(textos):
-            orden(p, k, tipo, {"tramo": tramo, "valores": [1.0] * len(valores)},
-                  motivo)
+    for tipo, cuerpo in cuerpos(a, neutros=True):
+        orden(p, k, tipo, cuerpo, motivo)
 
 
 def texto_capa(est: dict) -> str:
@@ -710,9 +722,14 @@ def texto_capa(est: dict) -> str:
         v_ = vers[s_] if isinstance(s_, int) and 0 <= s_ < len(vers) else None
         tau = (est.get("tau_tramo") or [[]] * 3)[i] if i < 3 else []
         mp = (est.get("minp_tramo") or [[]] * 3)[i] if i < 3 else []
+        beta = ""
+        if est.get("beta_par_tramo") is not None:
+            bp = est["beta_par_tramo"][i] if i < 3 else []
+            bu = (est.get("beta_uno_tramo") or [[]] * 3)[i] if i < 3 else []
+            beta = f" beta par {bp} uno {bu}"
         partes.append(f"{t} alfa {a_} ranura {s_} v{v_} tau "
                       f"{sorted(set(tau)) if tau else '?'} minp "
-                      f"{sorted(set(mp)) if mp else '?'}")
+                      f"{sorted(set(mp)) if mp else '?'}{beta}")
     return "; ".join(partes) + f"; control {est.get('control_por_ciento_api')} %"
 
 
@@ -1419,10 +1436,11 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
              f"aislado con bwrap: escribe solo en {raiz}; eventos en {base})")
     # tau y multiplicador de min_p del grupo vivo por tramo antes de la sesion (el
     # control queda en 1); al final, neutro
-    tocar = bool(a.tau or a.minp)
+    beta = bool(a.beta_par or a.beta_uno)
+    tocar = bool(a.tau or a.minp or beta)
     alternar = int(a.alternar_minutos or 0)
     if alternar and not tocar:
-        raise SystemExit("--alternar-minutos va con --tau o --minp")
+        raise SystemExit("--alternar-minutos va con --tau, --minp o --beta-*")
     control_antes = None
     if a.control is not None:
         control_antes = http("/vivo/estado", k).get("control_por_ciento_api")
@@ -1442,6 +1460,11 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
                  f"{json.dumps(est.get('tau_tramo'), ensure_ascii=False)}")
         p.anotar(f"minp         pedido {a.minp}; /vivo/estado minp_tramo "
                  f"{json.dumps(est.get('minp_tramo'), ensure_ascii=False)}")
+        if beta:
+            p.anotar(f"beta         pedido par {a.beta_par} uno {a.beta_uno}; "
+                     f"/vivo/estado par "
+                     f"{json.dumps(est.get('beta_par_tramo'), ensure_ascii=False)} "
+                     f"uno {json.dumps(est.get('beta_uno_tramo'), ensure_ascii=False)}")
     antes = ini = vivo_carga.metricas(URL)
     # bloques alternados: con la orden puesta y en neutro, sumados por condicion
     acum: dict[str, dict] = {"con": {}, "neutro": {}}
@@ -1527,7 +1550,7 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
                             else:
                                 volver_neutro(p, k, a, "vivo_engine opencode")
                             p.anotar(f"alternar     minuto {minuto}: pasa a {cond}")
-                    if a.respetar_capa:
+                    if a.respetar_capa or beta:
                         bloque = cond if alternar else "con"
                         p.anotar(f"capa         minuto {minuto} ({bloque}): "
                                  + texto_capa(http("/vivo/estado", k)))
@@ -1934,6 +1957,12 @@ def main() -> None:
                     help="opencode: multiplicador del min_p del borrador del grupo "
                          "vivo, TRAMO=m0,...,mP-1 (1 a 16; repetible; al final, "
                          "neutro)")
+    ap.add_argument("--beta-par", action="append",
+                    help="opencode: empujon de la memoria corta por par de palabras, "
+                         "grupo vivo, TRAMO=b0,...,bP-1 (0 a 8; repetible; al "
+                         "final, beta 0; pide VLLM_Q4_VIVO_MEMORIA)")
+    ap.add_argument("--beta-uno", action="append",
+                    help="opencode: lo mismo con la palabra sola")
     ap.add_argument("--desde", default="10m",
                     help="clave: desde cuando se leen los registros (docker logs "
                          "--since)")
