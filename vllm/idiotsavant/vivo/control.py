@@ -13,7 +13,7 @@ grafos, entre pasos:
 * ``grupo_req`` int32: 0 vivo, 1 control (``VLLM_Q4_VIVO_CONTROL`` por ciento, por
   el hash del id externo). Fijo desde que entra el pedido. **A2 lo lee** para
   forzar alfa = 0 y tau = 1 en el grupo de control.
-* ``ranura_req`` int32, ``alfa_req`` float32, ``tau_req`` ``[.., 5]`` float32: los
+* ``ranura_req`` int32, ``alfa_req`` float32, ``tau_req`` ``[.., P]`` float32: los
   llena A2 (en A1 quedan en 0, 0 y 1, y se reponen a eso al entrar cada pedido). La
   captura ya los lee de aca para ``meta.npy`` (``ranura``, ``alfa``, ``tau``).
 
@@ -51,7 +51,7 @@ log = init_logger(__name__)
 
 ACTIVO = opciones.activo()
 
-P, K, NV = opciones.POSICIONES, opciones.CANDIDATOS, opciones.FILAS_VERIF
+K = opciones.CANDIDATOS
 # Columnas de ``muestreo_np``.
 MUESTREO = ("temp", "top_k", "top_p", "min_p", "rep", "frec", "pres")
 # Ranuras de cada anillo de copias.
@@ -67,21 +67,21 @@ def preparar_borrador(spec) -> None:
     """Buffers de direccion fija para sacar del grafo el estado final y los
     puntajes. Los crea ``DFlash2Speculator.__init__`` (antes de grabar grafos)."""
     n, p, k = spec.max_num_reqs, spec.num_speculative_steps, spec.selector_top_k
-    if (p, k) != (P, K):
+    if not 1 <= p <= opciones.POSICIONES_MAX or k != K:
         raise RuntimeError(
-            f"VLLM_Q4_VIVO: el formato de la captura es de {P} posiciones y {K} "
-            f"candidatos; el borrador tiene {p} y {k}")
+            f"VLLM_Q4_VIVO: la captura admite de 1 a {opciones.POSICIONES_MAX} "
+            f"posiciones y {K} candidatos; el borrador tiene {p} y {k}")
     dev = spec.device
     spec._q4_vivo = {
-        "h5": torch.zeros(n, P, spec.hidden_size, dtype=torch.bfloat16, device=dev),
-        "cand": torch.zeros(n, P, K, dtype=torch.int32, device=dev),
-        "unario": torch.zeros(n, P, K, dtype=torch.float16, device=dev),
-        "pares": torch.zeros(n, P, K, K, dtype=torch.float16, device=dev),
+        "h5": torch.zeros(n, p, spec.hidden_size, dtype=torch.bfloat16, device=dev),
+        "cand": torch.zeros(n, p, K, dtype=torch.int32, device=dev),
+        "unario": torch.zeros(n, p, K, dtype=torch.float16, device=dev),
+        "pares": torch.zeros(n, p, K, K, dtype=torch.float16, device=dev),
     }
 
 
 def copiar_estado(spec, h: torch.Tensor, num_reqs: int) -> None:
-    """``h`` ``[num_reqs, 5, H]``: el estado final ANTES del adaptador de A2."""
+    """``h`` ``[num_reqs, P, H]``: el estado final ANTES del adaptador de A2."""
     spec._q4_vivo["h5"][:num_reqs].copy_(h)
 
 
@@ -89,9 +89,10 @@ def copiar_puntajes(spec, cand: torch.Tensor, unario: torch.Tensor,
                     pares: torch.Tensor, num_reqs: int) -> None:
     """Candidatos, puntajes unarios y por pares (los que lee el recorrido)."""
     b = spec._q4_vivo
-    b["cand"][:num_reqs].copy_(cand.reshape(num_reqs, P, K))
-    b["unario"][:num_reqs].copy_(unario.reshape(num_reqs, P, K))
-    b["pares"][:num_reqs].copy_(pares.reshape(num_reqs, P, K, K))
+    p = b["cand"].shape[1]
+    b["cand"][:num_reqs].copy_(cand.reshape(num_reqs, p, K))
+    b["unario"][:num_reqs].copy_(unario.reshape(num_reqs, p, K))
+    b["pares"][:num_reqs].copy_(pares.reshape(num_reqs, p, K, K))
 
 
 # --- estado del worker -------------------------------------------------------------
@@ -106,10 +107,24 @@ def _rango() -> int:
         return 0
 
 
+def posiciones(speculator=None, vllm_config=None) -> int:
+    """P del servidor: los pasos del borrador o, sin el, ``num_speculative_tokens``."""
+    p = getattr(speculator, "num_speculative_steps", None)
+    if p is None:
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        p = getattr(spec_cfg, "num_speculative_tokens", None)
+    if p is None or not 1 <= int(p) <= opciones.POSICIONES_MAX:
+        raise RuntimeError(f"VLLM_Q4_VIVO: posiciones del borrador {p} (van de 1 a "
+                           f"{opciones.POSICIONES_MAX}; hace falta DFlash2)")
+    return int(p)
+
+
 class Vivo:
     def __init__(self, max_num_reqs: int, device: torch.device, rango: int,
                  speculator=None, vllm_config=None) -> None:
         n = max_num_reqs + 1
+        self.P = P = posiciones(speculator, vllm_config)
+        self.NV = P + 1
         self.max_num_reqs = max_num_reqs
         self.device = device
         self.rango = rango
@@ -155,9 +170,9 @@ class Vivo:
             mr = max_num_reqs
             self.copias.anillo("verif", {
                 "tramo": ((mr,), torch.int32), "ns": ((mr,), torch.int32),
-                "smp": ((mr, NV), torch.int32),
-                "obj_ids": ((mr * NV, K), torch.int32),
-                "obj_logits": ((mr * NV, K), torch.float32),
+                "smp": ((mr, self.NV), torch.int32),
+                "obj_ids": ((mr * self.NV, K), torch.int32),
+                "obj_logits": ((mr * self.NV, K), torch.float32),
             }, RANURAS_COPIA)
             self.escribir_ficha()
             atexit.register(self.cerrar)
@@ -195,12 +210,12 @@ class Vivo:
             "tp": getattr(getattr(cfg, "parallel_config", None),
                           "tensor_parallel_size", None),
             "max_num_reqs": self.max_num_reqs,
-            "posiciones": P, "candidatos": K, "oculto": self.oculto(),
+            "posiciones": self.P, "candidatos": K, "oculto": self.oculto(),
             "tramos": list(opciones.TRAMOS), "grupos": list(opciones.GRUPOS),
             "control_por_ciento": self.por_ciento,
-            "arreglos": captura.formas_ficha(self.oculto()),
+            "arreglos": captura.formas_ficha(self.oculto(), self.P),
             "meta": [list(x) if len(x) == 2 else [x[0], x[1], list(x[2])]
-                     for x in captura.META.descr],
+                     for x in captura.meta(self.P).descr],
             "inicio": self.inicio, "fin": time.time(),
             "capturas": self.capturas,
         })
@@ -274,7 +289,7 @@ class Vivo:
             return
         self.paso += 1
         idx = input_batch.idx_mapping[:n]
-        cols = min(sampled.shape[1], NV)
+        cols = min(sampled.shape[1], self.NV)
         smp = sampled[:n, :cols]
         ns = num_sampled[:n]
         if self.principal:
@@ -467,7 +482,7 @@ class Vivo:
                 raise RuntimeError("captura: hace falta el borrador DFlash2 con "
                                    "VLLM_Q4_VIVO=1")
             o = self.oculto()
-            mr = self.max_num_reqs
+            mr, P = self.max_num_reqs, self.P
             self.copias.anillo("prop", {
                 "h5": ((mr, P, o), torch.int16), "cand": ((mr, P, K), torch.int32),
                 "unario": ((mr, P, K), torch.float16),
@@ -481,7 +496,7 @@ class Vivo:
                 self.copias.anillo("fc", {"fc": ((filas, o), torch.int16)},
                                    RANURAS_FC)
             if self.escritor is None:
-                self.escritor = captura.Escritor(corrida.carpeta(), o)
+                self.escritor = captura.Escritor(corrida.carpeta(), o, P)
                 self.capturas.append({"inicio": time.time(), "fin": None,
                                       "nivel": nivel})
             elif self.capturas:
@@ -512,7 +527,8 @@ class Vivo:
             "grupos": list(opciones.GRUPOS),
             "control_por_ciento": self.por_ciento,
             # A1: sin adaptador ni temperatura (A2 los llena)
-            "tau_tramo": [[1.0] * P for _ in range(nt)],
+            "posiciones": self.P,
+            "tau_tramo": [[1.0] * self.P for _ in range(nt)],
             "alfa_tramo": [0.0] * nt,
             "ranura_tramo": [0] * nt,
             "version_ranura": [0] * opciones.RANURAS,

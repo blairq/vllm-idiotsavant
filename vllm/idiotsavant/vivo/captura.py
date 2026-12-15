@@ -20,13 +20,15 @@ Tres piezas, ninguna frena el paso:
   (formato npy 1.0 valido, ``np.load`` lo lee).
 
 Arreglos de un fragmento (primera dimension N, un paso = una propuesta para un pedido
-unida con su verificacion): ``meta.npy`` (estructurado, ``META``), ``h5.npy``
-``[N,5,H]`` int16 (bits bf16 del estado final del borrador antes del adaptador),
-``cand.npy`` ``[N,5,16]`` i4, ``unario.npy`` ``[N,5,16]`` f2, ``pares.npy``
-``[N,5,16,16]`` f2 (puntajes del selector que lee el recorrido, despues del
-corrector), ``punt.npy`` ``[N,5,16]`` f4 (``realized_scores``), ``borr.npy`` ``[N,5]``
-i4, ``emit.npy`` ``[N,6]`` i4 (-1 de relleno), ``obj_ids.npy`` ``[N,6,16]`` i4 y
-``obj_logits.npy`` ``[N,6,16]`` f4 (16 mayores logits del modelo antes de
+unida con su verificacion; P = posiciones del borrador, ``num_speculative_tokens``,
+hasta 16, en ``ficha.json`` como ``posiciones``): ``meta.npy`` (estructurado,
+``meta(P)``, ``tau`` [P]), ``h5.npy``
+``[N,P,H]`` int16 (bits bf16 del estado final del borrador antes del adaptador),
+``cand.npy`` ``[N,P,16]`` i4, ``unario.npy`` ``[N,P,16]`` f2, ``pares.npy``
+``[N,P,16,16]`` f2 (puntajes del selector que lee el recorrido, despues del
+corrector), ``punt.npy`` ``[N,P,16]`` f4 (``realized_scores``), ``borr.npy`` ``[N,P]``
+i4, ``emit.npy`` ``[N,P+1]`` i4 (-1 de relleno), ``obj_ids.npy`` ``[N,P+1,16]`` i4 y
+``obj_logits.npy`` ``[N,P+1,16]`` f4 (16 mayores logits del modelo antes de
 penalizaciones por fila verificada; relleno -1 y -inf). Nivel 2: ``fc.npy`` ``[M,H]``
 int16 (bits bf16 de la salida del ``fc``, filas que quedaron: en un paso con
 borradores, las ``num_sampled`` primeras de cada pedido; sin borradores, todas) y
@@ -35,6 +37,7 @@ borradores, las ``num_sampled`` primeras de cada pedido; sin borradores, todas) 
 
 from __future__ import annotations
 
+import functools
 import pathlib
 import queue
 import shutil
@@ -52,38 +55,51 @@ from vllm.logger import init_logger
 
 log = init_logger(__name__)
 
-NP_, NK, NV = opciones.POSICIONES, opciones.CANDIDATOS, opciones.FILAS_VERIF
-META = np.dtype([
-    ("t_ns", "<i8"), ("paso", "<i8"), ("pedido", "<i4"), ("tramo", "u1"),
-    ("grupo", "u1"), ("ranura", "u1"), ("alfa", "<f4"), ("tau", "<f4", (NP_,)),
-    ("temp", "<f4"), ("top_k", "<i4"), ("top_p", "<f4"), ("min_p", "<f4"),
-    ("rep", "<f4"), ("frec", "<f4"), ("pres", "<f4"), ("n_prop", "u1"),
-    ("n_acept", "u1"), ("n_emit", "u1"),
-])
+NK = opciones.CANDIDATOS
+
+
+@functools.cache
+def meta(posiciones: int) -> np.dtype:
+    """dtype de ``meta.npy`` para un borrador de ``posiciones`` (``tau`` [P])."""
+    return np.dtype([
+        ("t_ns", "<i8"), ("paso", "<i8"), ("pedido", "<i4"), ("tramo", "u1"),
+        ("grupo", "u1"), ("ranura", "u1"), ("alfa", "<f4"),
+        ("tau", "<f4", (posiciones,)),
+        ("temp", "<f4"), ("top_k", "<i4"), ("top_p", "<f4"), ("min_p", "<f4"),
+        ("rep", "<f4"), ("frec", "<f4"), ("pres", "<f4"), ("n_prop", "u1"),
+        ("n_acept", "u1"), ("n_emit", "u1"),
+    ])
+
+
+# El de 5 posiciones (lo que sirven los compose por defecto). El servidor usa
+# ``meta(P)`` con el P del borrador; quien lee una corrida, ``ficha["posiciones"]``.
+META = meta(5)
 # Pasos que una propuesta puede esperar su verificacion.
 VENCE = 1000
 # Cada cuanto (s) se reescriben las cabeceras de un fragmento abierto.
 CABECERA_CADA = 5.0
 
 
-def formas(oculto: int) -> dict[str, tuple[tuple[int, ...], np.dtype]]:
-    """{arreglo: (forma de una fila, dtype)} de un fragmento."""
+def formas(oculto: int, posiciones: int) -> dict[str, tuple[tuple[int, ...], np.dtype]]:
+    """{arreglo: (forma de una fila, dtype)} de un fragmento: P = ``posiciones``
+    del borrador, filas verificadas P + 1."""
+    p, nv = posiciones, posiciones + 1
     return {
-        "meta": ((), META),
-        "h5": ((NP_, oculto), np.dtype("<i2")), "cand": ((NP_, NK), np.dtype("<i4")),
-        "unario": ((NP_, NK), np.dtype("<f2")),
-        "pares": ((NP_, NK, NK), np.dtype("<f2")),
-        "punt": ((NP_, NK), np.dtype("<f4")), "borr": ((NP_,), np.dtype("<i4")),
-        "emit": ((NV,), np.dtype("<i4")), "obj_ids": ((NV, NK), np.dtype("<i4")),
-        "obj_logits": ((NV, NK), np.dtype("<f4")),
+        "meta": ((), meta(p)),
+        "h5": ((p, oculto), np.dtype("<i2")), "cand": ((p, NK), np.dtype("<i4")),
+        "unario": ((p, NK), np.dtype("<f2")),
+        "pares": ((p, NK, NK), np.dtype("<f2")),
+        "punt": ((p, NK), np.dtype("<f4")), "borr": ((p,), np.dtype("<i4")),
+        "emit": ((nv,), np.dtype("<i4")), "obj_ids": ((nv, NK), np.dtype("<i4")),
+        "obj_logits": ((nv, NK), np.dtype("<f4")),
         "fc": ((oculto,), np.dtype("<i2")), "fc_idx": ((2,), np.dtype("<i8")),
     }
 
 
-def formas_ficha(oculto: int) -> dict[str, dict]:
+def formas_ficha(oculto: int, posiciones: int) -> dict[str, dict]:
     """Lo mismo para ``ficha.json``: forma por fila y ``descr`` de numpy."""
     return {k: {"fila": list(f), "dtype": np.lib.format.dtype_to_descr(dt)}
-            for k, (f, dt) in formas(oculto).items()}
+            for k, (f, dt) in formas(oculto, posiciones).items()}
 
 
 # --- npy de a pedazos -----------------------------------------------------------
@@ -237,13 +253,13 @@ _NUMEROS_CANDADO = threading.Lock()
 class Escritor:
     """Hilo que escribe los lotes. ``poner`` nunca bloquea."""
 
-    def __init__(self, base: pathlib.Path, oculto: int,
+    def __init__(self, base: pathlib.Path, oculto: int, posiciones: int,
                  cola_max: int = opciones.COLA_MAX,
                  pasos: int = opciones.FRAGMENTO_PASOS,
                  segundos: float = opciones.FRAGMENTO_SEGUNDOS,
                  min_libre_gb: float = opciones.MIN_LIBRE_GB) -> None:
         self.base = base / "pasos"
-        self.formas = formas(oculto)
+        self.formas = formas(oculto, posiciones)
         self.cola_max, self.pasos, self.segundos = cola_max, pasos, segundos
         self.min_libre_gb = min_libre_gb
         self._q: queue.Queue = queue.Queue()
@@ -488,7 +504,7 @@ class Union:
 
 
 def fila_meta(prop: dict, n_prop: int, n_acept: int, n_emit: int) -> np.ndarray:
-    m = np.zeros(1, dtype=META)
+    m = np.zeros(1, dtype=meta(len(prop["borr"])))
     for k in ("t_ns", "paso", "pedido", "tramo", "grupo", "ranura", "alfa", "tau",
               "temp", "top_k", "top_p", "min_p", "rep", "frec", "pres"):
         m[k] = prop[k]
@@ -502,7 +518,7 @@ def unir(prop: dict, n_prop: int, n_emit: int, emitidos: np.ndarray,
 
     Args:
         prop: la propuesta (``h5``, ``cand``, ``unario``, ``pares``, ``punt``,
-            ``borr`` y los campos de ``META``).
+            ``borr`` [P] y los campos de ``meta(P)``).
         n_prop: borradores de esta propuesta que se verificaron.
         n_emit: tokens que emitio la verificacion (``num_sampled``).
         emitidos: ``[>= n_emit]`` los tokens emitidos.
@@ -510,11 +526,12 @@ def unir(prop: dict, n_prop: int, n_emit: int, emitidos: np.ndarray,
             verificada.
     """
     n_acept = max(0, min(n_emit - 1, n_prop))
-    emit = np.full((1, NV), -1, np.int32)
+    nv = len(prop["borr"]) + 1
+    emit = np.full((1, nv), -1, np.int32)
     emit[0, :n_emit] = emitidos[:n_emit]
-    ids = np.full((1, NV, NK), -1, np.int32)
-    lg = np.full((1, NV, NK), -np.inf, np.float32)
-    k = min(obj_ids.shape[0], NV)
+    ids = np.full((1, nv, NK), -1, np.int32)
+    lg = np.full((1, nv, NK), -np.inf, np.float32)
+    k = min(obj_ids.shape[0], nv)
     ids[0, :k] = obj_ids[:k]
     lg[0, :k] = obj_logits[:k]
     return {

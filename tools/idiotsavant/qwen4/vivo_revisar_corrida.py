@@ -37,19 +37,27 @@ import sys
 
 import numpy as np
 
-P, K, NV, H = 5, 16, 6, 2048
-CONTRATO = {
-    "h5": ((P, H), "<i2"), "cand": ((P, K), "<i4"), "unario": ((P, K), "<f2"),
-    "pares": ((P, K, K), "<f2"), "punt": ((P, K), "<f4"), "borr": ((P,), "<i4"),
-    "emit": ((NV,), "<i4"), "obj_ids": ((NV, K), "<i4"),
-    "obj_logits": ((NV, K), "<f4"),
-}
-META = [("t_ns", "<i8", ()), ("paso", "<i8", ()), ("pedido", "<i4", ()),
-        ("tramo", "|u1", ()), ("grupo", "|u1", ()), ("ranura", "|u1", ()),
-        ("alfa", "<f4", ()), ("tau", "<f4", (P,)), ("temp", "<f4", ()),
-        ("top_k", "<i4", ()), ("top_p", "<f4", ()), ("min_p", "<f4", ()),
-        ("rep", "<f4", ()), ("frec", "<f4", ()), ("pres", "<f4", ()),
-        ("n_prop", "|u1", ()), ("n_acept", "|u1", ()), ("n_emit", "|u1", ())]
+# P (posiciones del borrador) sale de ficha.json, de 1 a P_MAX; K y H son fijos.
+P_MAX, K, H = 16, 16, 2048
+
+
+def contrato(p: int) -> dict:
+    nv = p + 1
+    return {
+        "h5": ((p, H), "<i2"), "cand": ((p, K), "<i4"), "unario": ((p, K), "<f2"),
+        "pares": ((p, K, K), "<f2"), "punt": ((p, K), "<f4"), "borr": ((p,), "<i4"),
+        "emit": ((nv,), "<i4"), "obj_ids": ((nv, K), "<i4"),
+        "obj_logits": ((nv, K), "<f4"),
+    }
+
+
+def meta_contrato(p: int) -> list:
+    return [("t_ns", "<i8", ()), ("paso", "<i8", ()), ("pedido", "<i4", ()),
+            ("tramo", "|u1", ()), ("grupo", "|u1", ()), ("ranura", "|u1", ()),
+            ("alfa", "<f4", ()), ("tau", "<f4", (p,)), ("temp", "<f4", ()),
+            ("top_k", "<i4", ()), ("top_p", "<f4", ()), ("min_p", "<f4", ()),
+            ("rep", "<f4", ()), ("frec", "<f4", ()), ("pres", "<f4", ()),
+            ("n_prop", "|u1", ()), ("n_acept", "|u1", ()), ("n_emit", "|u1", ())]
 FC = {"fc": ((H,), "<i2"), "fc_idx": ((2,), "<i8")}
 DESTINO = {248069: 1, 248058: 2, 248059: 1, 248068: 0}
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
@@ -69,17 +77,18 @@ def transicion(tramo: int, toks) -> int:
     return tramo
 
 
-def leer_fragmento(carpeta: pathlib.Path) -> tuple[dict, list[str]]:
+def leer_fragmento(carpeta: pathlib.Path, p: int) -> tuple[dict, list[str]]:
     malos, a = [], {}
     for ruta in sorted(carpeta.glob("*.npy")):
         a[ruta.stem] = np.load(ruta, mmap_mode="r")
     m = a.get("meta")
     if m is None:
         return a, ["sin meta.npy"]
-    esperado = np.dtype([(n, d, f) if f else (n, d) for n, d, f in META])
+    esperado = np.dtype([(n, d, f) if f else (n, d) for n, d, f in meta_contrato(p)])
     if m.dtype != esperado:
         malos.append(f"meta dtype {m.dtype.descr}")
     n = m.shape[0]
+    CONTRATO = contrato(p)
     for k, (forma, dt) in CONTRATO.items():
         x = a.get(k)
         if x is None:
@@ -133,17 +142,24 @@ def main() -> None:
     bien = True
     try:
         ficha = json.loads((c / "ficha.json").read_text())
-        ok = ficha.get("formato") == 1 and ficha.get("oculto") == H
+        P = ficha.get("posiciones")
+        ok = (ficha.get("formato") == 1 and ficha.get("oculto") == H
+              and isinstance(P, int) and 1 <= P <= P_MAX
+              and ficha.get("candidatos") == K)
         caps = ficha.get("capturas", [])
         fila(f"ficha {'ok ' if ok else 'MAL'} formato {ficha.get('formato')}, "
              f"commit {ficha.get('commit')} {ficha.get('rama')}, oculto "
-             f"{ficha.get('oculto')}, capturas "
+             f"{ficha.get('oculto')}, posiciones {P}, candidatos "
+             f"{ficha.get('candidatos')}, capturas "
              + "; ".join(f"nivel {x['nivel']} {x['inicio']:.0f}-"
                          f"{x['fin'] or 0:.0f}" for x in caps))
         bien &= ok
     except (OSError, ValueError, KeyError) as e:
         fila(f"ficha MAL {type(e).__name__}: {e}")
         raise SystemExit(1) from None
+    if not ok:
+        raise SystemExit(1)
+    NV = P + 1
     base = c / "pasos"
     frags = sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
     if a.recuperar:
@@ -173,7 +189,7 @@ def main() -> None:
     por_tramo = np.zeros(3, np.int64)
     h5_abs, h5_max, h5_nofin = [], 0.0, 0
     for p in cerrados:
-        arr, malos = leer_fragmento(p)
+        arr, malos = leer_fragmento(p, P)
         n = arr["meta"].shape[0] if "meta" in arr else 0
         fila(f"frag {p.name} {'ok ' if not malos else 'MAL'} {n} filas"
              + (f", fc {arr['fc'].shape[0]}" if "fc" in arr else "")

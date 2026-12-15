@@ -492,8 +492,11 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         if envs.VLLM_Q4_VIVO:
             from vllm.idiotsavant.vivo import metricas as _vivo_metricas
 
+            spec = vllm_config.speculative_config
             self.vivo_prom = _vivo_metricas.instalar_prom(
-                self._gauge_cls, self._counter_cls
+                self._gauge_cls,
+                self._counter_cls,
+                spec.num_speculative_tokens if spec is not None else 0,
             )
 
         #

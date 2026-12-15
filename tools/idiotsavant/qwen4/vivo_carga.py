@@ -284,7 +284,16 @@ def revisar_metricas(m: dict) -> tuple[list[str], bool]:
         bien &= ok
         filas.append(f"suma {vivo} {'ok ' if ok else 'MAL'} vivo {a:.0f} (tramo x "
                      f"grupo) contra {base} {b:.0f}")
-    for j in range(5):
+    # las posiciones que publica el servidor (P = num_speculative_tokens)
+    pos_spec = {int(dict(et)["position"]) for (n, et) in m
+                if n == "vllm:spec_decode_num_accepted_tokens_per_pos_total"}
+    pos_vivo = {int(dict(et)["posicion"]) for (n, et) in m
+                if n == f"{PREFIJO}aceptados_pos_total"}
+    ok = pos_spec == pos_vivo
+    bien &= ok
+    filas.append(f"posiciones {'ok ' if ok else 'MAL'} vivo {len(pos_vivo)} contra "
+                 f"spec_decode {len(pos_spec)}")
+    for j in sorted(pos_spec | pos_vivo):
         a = suma(m, f"{PREFIJO}aceptados_pos_total", posicion=str(j))
         b = suma(m, "vllm:spec_decode_num_accepted_tokens_per_pos_total",
                  position=str(j))

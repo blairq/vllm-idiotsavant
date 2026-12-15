@@ -213,14 +213,14 @@ def test_tramos_con_secuencias():
 # --- ida y vuelta de la corrida ------------------------------------------------
 
 
-def _borrador_falso(max_reqs=4, oculto=8, max_tokens=64):
+def _borrador_falso(max_reqs=4, oculto=8, max_tokens=64, p=5):
     from vllm.idiotsavant.vivo import control
 
     spec = types.SimpleNamespace(
-        max_num_reqs=max_reqs, num_speculative_steps=5, selector_top_k=16,
+        max_num_reqs=max_reqs, num_speculative_steps=p, selector_top_k=16,
         hidden_size=oculto, device=torch.device("cpu"), max_num_tokens=max_tokens,
-        _selector_scores=torch.zeros(max_reqs, 5, 16),
-        draft_tokens=torch.zeros(max_reqs, 5, dtype=torch.int64),
+        _selector_scores=torch.zeros(max_reqs, p, 16),
+        draft_tokens=torch.zeros(max_reqs, p, dtype=torch.int64),
         hidden_states=torch.zeros(max_tokens, oculto, dtype=torch.bfloat16))
     control.preparar_borrador(spec)
     return spec
@@ -244,22 +244,22 @@ def _proponer(v, spec, ib, g, vivos):
     """Llena los buffers como lo haria el grafo y llama al enganche."""
     from vllm.idiotsavant.vivo import control
 
-    n = ib.num_reqs
-    h = torch.randn(n, 5, spec.hidden_size, generator=g).to(torch.bfloat16)
-    cand = torch.randint(0, 1000, (n * 5, 16), generator=g)
-    un = torch.randn(n * 5, 16, generator=g)
-    pares = torch.randn(n * 5, 16, 16, generator=g)
+    n, p = ib.num_reqs, spec.num_speculative_steps
+    h = torch.randn(n, p, spec.hidden_size, generator=g).to(torch.bfloat16)
+    cand = torch.randint(0, 1000, (n * p, 16), generator=g)
+    un = torch.randn(n * p, 16, generator=g)
+    pares = torch.randn(n * p, 16, 16, generator=g)
     control.copiar_estado(spec, h, n)
     control.copiar_puntajes(spec, cand, un, pares, n)
-    spec._selector_scores[:n] = torch.randn(n, 5, 16, generator=g)
-    spec.draft_tokens[:n] = torch.randint(0, 1000, (n, 5), generator=g)
+    spec._selector_scores[:n] = torch.randn(n, p, 16, generator=g)
+    spec.draft_tokens[:n] = torch.randint(0, 1000, (n, p), generator=g)
     spec.hidden_states[:ib.num_tokens] = torch.randn(
         ib.num_tokens, spec.hidden_size, generator=g).to(torch.bfloat16)
     v.propuesto(ib, vivos)
     return {"h5": h.view(torch.int16).numpy().copy(),
-            "cand": cand.view(n, 5, 16).numpy().astype(np.int32),
-            "unario": un.view(n, 5, 16).to(torch.float16).numpy(),
-            "pares": pares.view(n, 5, 16, 16).to(torch.float16).numpy(),
+            "cand": cand.view(n, p, 16).numpy().astype(np.int32),
+            "unario": un.view(n, p, 16).to(torch.float16).numpy(),
+            "pares": pares.view(n, p, 16, 16).to(torch.float16).numpy(),
             "punt": spec._selector_scores[:n].numpy().copy(),
             "borr": spec.draft_tokens[:n].numpy().astype(np.int32),
             "fc": spec.hidden_states[:ib.num_tokens].view(torch.int16).numpy().copy()}
@@ -271,13 +271,15 @@ def _sp(**extra):
                                  presence_penalty=1.5, extra_args=extra or None)
 
 
-def test_ida_y_vuelta_de_la_corrida(vivo_env):
+@pytest.mark.parametrize("P", [5, 7])
+def test_ida_y_vuelta_de_la_corrida(vivo_env, P):
     from vllm.idiotsavant.vivo import captura, control, corrida, opciones
     from vllm.idiotsavant.vivo.metricas import NG, NP
 
     g = torch.Generator().manual_seed(1)
-    spec = _borrador_falso()
+    spec = _borrador_falso(p=P)
     v = control.Vivo(4, torch.device("cpu"), 0, spec, None)
+    assert v.P == P
     carpeta = corrida.carpeta(crear=False)
     assert carpeta.parent == vivo_env / "corridas"
     v.captura("iniciar", 2)
@@ -292,21 +294,23 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env):
     ib1 = _lote([A, B], [0, 2], [0, 0], [0, 0], [3, 3])
     v.verificado(ib1, torch.tensor([[11], [21]]), torch.tensor([1, 1]), vivos)
     p1 = _proponer(v, spec, ib1, g, vivos)
-    # paso 2: verifica 5 de cada uno; A acepta 2 (y cierra el pensamiento), B 5
-    ib2 = _lote([A, B], [0, 2], [5, 5], [3, 3], [6, 6])
-    logits2 = torch.randn(12, 40, generator=g)
+    # paso 2: verifica P de cada uno; A acepta 2 (y cierra el pensamiento), B todos
+    V = P + 1
+    ib2 = _lote([A, B], [0, 2], [P, P], [3, 3], [V, V])
+    logits2 = torch.randn(2 * V, 40, generator=g)
     v.logits(logits2)
-    smp2 = torch.tensor([[12, CIERRA, 13, -1, -1, -1], [22, 23, ABRE_H, 24, 25, 26]])
-    v.verificado(ib2, smp2, torch.tensor([3, 6]), vivos)
+    emit_a = [12, CIERRA, 13] + [-1] * (V - 3)
+    emit_b = [22, 23, ABRE_H] + list(range(24, 24 + V - 3))
+    smp2 = torch.tensor([emit_a, emit_b])
+    v.verificado(ib2, smp2, torch.tensor([3, V]), vivos)
     p2 = _proponer(v, spec, ib2, g, vivos)
     # paso 3: B termino (su propuesta del paso 2 queda cortada); A rechaza todo
     del vivos[B]
     v.quitar(B)
-    ib3 = _lote([A], [0], [5], [6], [6])
-    logits3 = torch.randn(6, 40, generator=g)
+    ib3 = _lote([A], [0], [P], [6], [V])
+    logits3 = torch.randn(V, 40, generator=g)
     v.logits(logits3)
-    v.verificado(ib3, torch.tensor([[14, -1, -1, -1, -1, -1]]), torch.tensor([1]),
-                 vivos)
+    v.verificado(ib3, torch.tensor([[14] + [-1] * P]), torch.tensor([1]), vivos)
     p3 = _proponer(v, spec, ib3, g, vivos)
     assert v.tramo_req[0].item() == 1 and v.tramo_req[2].item() == 2
     est = v.estadisticas()
@@ -320,48 +324,52 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env):
     assert set(a) == {"meta", "h5", "cand", "unario", "pares", "punt", "borr", "emit",
                       "obj_ids", "obj_logits", "fc", "fc_idx"}
     m = a["meta"]
-    assert m.dtype == captura.META and len(m) == 3
+    assert m.dtype == captura.meta(P) and len(m) == 3
     assert all(a[k].shape[0] == 3 for k in a if not k.startswith("fc"))
+    assert a["h5"].shape[1:] == (P, 8) and a["pares"].shape[1:] == (P, 16, 16)
+    assert a["emit"].shape[1:] == (V,) and a["obj_ids"].shape[1:] == (V, 16)
     # filas en orden: A y B del paso 1 (verificadas en el 2) y A del paso 2 (en el 3)
     assert list(m["pedido"]) == [7, -1, 7]
     assert list(m["tramo"]) == [0, 1, 1] and list(m["grupo"]) == [ga, gb, ga]
-    assert list(m["n_prop"]) == [5, 5, 5] and list(m["n_acept"]) == [2, 5, 0]
-    assert list(m["n_emit"]) == [3, 6, 1]
+    assert list(m["n_prop"]) == [P, P, P] and list(m["n_acept"]) == [2, P, 0]
+    assert list(m["n_emit"]) == [3, V, 1]
     assert list(m["paso"]) == [1, 1, 2] and (np.diff(m["t_ns"]) >= 0).all()
     assert np.allclose(m["temp"], 0.6) and list(m["top_k"]) == [20, 20, 20]
     assert np.allclose(m["rep"], 1.05) and np.allclose(m["pres"], 1.5)
     assert list(m["ranura"]) == [0, 0, 0] and np.all(m["alfa"] == 0)
-    assert np.all(m["tau"] == 1) and m["tau"].shape == (3, 5)
+    assert np.all(m["tau"] == 1) and m["tau"].shape == (3, P)
     for k in ("h5", "cand", "unario", "pares", "punt", "borr"):
         assert np.array_equal(a[k][0], p1[k][0]), k
         assert np.array_equal(a[k][1], p1[k][1]), k
         assert np.array_equal(a[k][2], p2[k][0]), k
-    assert a["emit"][0].tolist() == [12, CIERRA, 13, -1, -1, -1]
-    assert a["emit"][1].tolist() == [22, 23, ABRE_H, 24, 25, 26]
-    assert a["emit"][2].tolist() == [14, -1, -1, -1, -1, -1]
+    assert a["emit"][0].tolist() == emit_a
+    assert a["emit"][1].tolist() == emit_b
+    assert a["emit"][2].tolist() == [14] + [-1] * P
     top2 = torch.topk(logits2, 16, dim=-1)
-    assert np.array_equal(a["obj_ids"][0], top2.indices[:6].numpy())
-    assert np.array_equal(a["obj_ids"][1], top2.indices[6:].numpy())
-    assert np.allclose(a["obj_logits"][1], top2.values[6:].numpy())
+    assert np.array_equal(a["obj_ids"][0], top2.indices[:V].numpy())
+    assert np.array_equal(a["obj_ids"][1], top2.indices[V:].numpy())
+    assert np.allclose(a["obj_logits"][1], top2.values[V:].numpy())
     top3 = torch.topk(logits3, 16, dim=-1)
     assert np.array_equal(a["obj_logits"][2], top3.values.numpy())
     # nivel 2: paso 1 todas las filas (sin borradores: 3 + 3); paso 2 las que
-    # quedaron (3 de A, 6 de B); paso 3 una de A
-    fc_esperado = np.concatenate([p1["fc"], p2["fc"][0:3], p2["fc"][6:12],
+    # quedaron (3 de A, V de B); paso 3 una de A
+    fc_esperado = np.concatenate([p1["fc"], p2["fc"][0:3], p2["fc"][V:2 * V],
                                   p3["fc"][0:1]])
-    assert a["fc"].shape[0] == a["fc_idx"].shape[0] == 16
+    assert a["fc"].shape[0] == a["fc_idx"].shape[0] == 10 + V
     assert np.array_equal(a["fc"], fc_esperado)
     assert a["fc_idx"].tolist() == (
         [[7, 0], [7, 1], [7, 2], [-1, 0], [-1, 1], [-1, 2], [7, 3], [7, 4], [7, 5]]
-        + [[-1, k] for k in range(3, 9)] + [[7, 6]])
+        + [[-1, k] for k in range(3, 3 + V)] + [[7, 6]])
     # metricas: paso 2 (A en pensamiento, B en respuesta) y paso 3 (A en respuesta)
     assert est is not None
-    assert est.pasos[0 * NG + ga] == 1 and est.propuestos[0 * NG + ga] == 5
+    assert est.pasos[0 * NG + ga] == 1 and est.propuestos[0 * NG + ga] == P
     assert est.aceptados[0 * NG + ga] == 2
-    assert est.aceptados[1 * NG + gb] >= 5
+    assert est.aceptados[1 * NG + gb] >= P
     assert est.aceptados_pos[(0 * NG + ga) * NP + 1] == 1
     assert est.aceptados_pos[(0 * NG + ga) * NP + 2] == 0
-    assert est.tokens == [1 + 3, 1 + 6 + 1, 0]
+    assert est.aceptados_pos[(1 * NG + gb) * NP + P - 1] == 1
+    assert sum(est.aceptados_pos[(1 * NG + gb) * NP + P:(1 * NG + gb + 1) * NP]) == 0
+    assert est.tokens == [1 + 3, 1 + V + 1, 0]
     # descartes: B del paso 2 (cortado) y A del paso 3 (parada)
     _, _, d = escritor.tomar_cuentas()
     d2 = v.estadisticas()
@@ -373,20 +381,22 @@ def test_ida_y_vuelta_de_la_corrida(vivo_env):
         descartes[k] = descartes.get(k, 0) + x
     assert descartes.get("cortado") == 2, descartes
     ficha = json.loads((carpeta / "ficha.json").read_text())
-    assert ficha["formato"] == 1 and ficha["posiciones"] == 5
-    assert ficha["arreglos"]["pares"] == {"fila": [5, 16, 16], "dtype": "<f2"}
+    assert ficha["formato"] == 1 and ficha["posiciones"] == P
+    assert ficha["candidatos"] == 16
+    assert ficha["arreglos"]["pares"] == {"fila": [P, 16, 16], "dtype": "<f2"}
+    assert ficha["arreglos"]["emit"] == {"fila": [V], "dtype": "<i4"}
     assert ficha["capturas"][0]["nivel"] == 2 and ficha["capturas"][0]["fin"]
     assert np.dtype([tuple(x) if len(x) == 2 else (x[0], x[1], tuple(x[2]))
-                     for x in ficha["meta"]]) == captura.META
-    fila(f"vivo corrida ok  3 pasos unidos y releidos (h5, cand, unario, pares, punt, "
-         f"borr, emit, obj), 16 filas de fc, 2 cortados; meta {len(captura.META)} "
-         "campos; ficha releida")
+                     for x in ficha["meta"]]) == captura.meta(P)
+    fila(f"vivo corrida ok  P={P}: 3 pasos unidos y releidos (h5, cand, unario, "
+         f"pares, punt, borr, emit, obj), {10 + V} filas de fc, 2 cortados; meta "
+         f"{len(captura.meta(P))} campos; ficha releida con posiciones {P}")
 
 
 def test_fragmentos_cola_y_npy(tmp_path):
     from vllm.idiotsavant.vivo import captura
 
-    e = captura.Escritor(tmp_path, 4, cola_max=6, pasos=3, segundos=3600,
+    e = captura.Escritor(tmp_path, 4, 5, cola_max=6, pasos=3, segundos=3600,
                          min_libre_gb=0)
     filas = []
     for i in range(7):
@@ -413,7 +423,7 @@ def test_fragmentos_cola_y_npy(tmp_path):
     assert list(pasos[1]["pedido"]) == [3, 4, 5]
     assert np.load(tmp_path / "pasos" / "000001" / "h5.npy")[2, 0, 0] == 5
     # cola llena: se descarta y se cuenta, sin bloquear
-    e2 = captura.Escritor(tmp_path / "otra", 4, cola_max=1, pasos=10,
+    e2 = captura.Escritor(tmp_path / "otra", 4, 5, cola_max=1, pasos=10,
                           min_libre_gb=0)
     with e2._candado:
         e2._en_cola = 1   # como si una fila esperara
@@ -424,7 +434,7 @@ def test_fragmentos_cola_y_npy(tmp_path):
     _, _, d = e2.tomar_cuentas()
     assert d == {"cola": 1}
     # disco: con un minimo imposible, descarta
-    e3 = captura.Escritor(tmp_path / "lleno", 4, min_libre_gb=1e12)
+    e3 = captura.Escritor(tmp_path / "lleno", 4, 5, min_libre_gb=1e12)
     e3.poner(filas[0], 1)
     e3.parar(10)
     assert e3.tomar_cuentas()[2] == {"disco": 1}
@@ -438,8 +448,8 @@ def test_fragmentos_cola_y_npy(tmp_path):
     # parar e iniciar seguido: el escritor viejo todavia abre su fragmento con lo
     # que le quedo en la cola y el nuevo no puede repetir el numero
     base = tmp_path / "seguido"
-    viejo = captura.Escritor(base, 4, pasos=10, segundos=3600, min_libre_gb=0)
-    nuevo = captura.Escritor(base, 4, pasos=10, segundos=3600, min_libre_gb=0)
+    viejo = captura.Escritor(base, 4, 5, pasos=10, segundos=3600, min_libre_gb=0)
+    nuevo = captura.Escritor(base, 4, 5, pasos=10, segundos=3600, min_libre_gb=0)
     nuevo.poner(filas[0], 1)
     viejo.poner(filas[1], 1)
     viejo.parar(10)
@@ -448,7 +458,7 @@ def test_fragmentos_cola_y_npy(tmp_path):
     assert sorted(p.name for p in (base / "pasos").iterdir()) == ["000000", "000001"]
     # corte abrupto: el .parcial queda con la cabecera al dia (cada CABECERA_CADA)
     # y recuperar_parcial lo recorta a filas completas y lo cierra
-    frag = captura.Fragmento(tmp_path / "corte", 0, captura.formas(4))
+    frag = captura.Fragmento(tmp_path / "corte", 0, captura.formas(4, 5))
     frag.agregar(captura.juntar(filas[:2]))
     frag.al_dia()
     frag.agregar(captura.juntar(filas[2:3]))
@@ -472,8 +482,9 @@ def test_planificacion_asincrona_tira_el_paso_en_vuelo(vivo_env):
     termino no lo cuenta el planificador (vllm:spec_decode_*): tampoco aca."""
     from vllm.idiotsavant.vivo import control
 
-    cfg = types.SimpleNamespace(scheduler_config=types.SimpleNamespace(
-        async_scheduling=True))
+    cfg = types.SimpleNamespace(
+        scheduler_config=types.SimpleNamespace(async_scheduling=True),
+        speculative_config=types.SimpleNamespace(num_speculative_tokens=5))
     v = control.Vivo(4, torch.device("cpu"), 0, None, cfg)
     assert v.asincrono
     A = "chatcmpl-aaa-0123abcd"
@@ -558,7 +569,8 @@ def test_metricas_y_planificador(vivo_env):
     ac.paso(2, 0, 0, 0, 1)
     ac.captura(2, 100, {"cola": 1})
     s = ac.tomar(cola=4, nivel=1)
-    assert s.pasos[0 * 2 + 1] == 1 and s.aceptados_pos[(0 * 2 + 1) * 5 + 2] == 1
+    NP = metricas.NP
+    assert s.pasos[0 * 2 + 1] == 1 and s.aceptados_pos[(0 * 2 + 1) * NP + 2] == 1
     assert ac.tomar(cola=4, nivel=1) is None
     # del worker al planificador (pickle) y del planificador a la API (msgspec)
     import pickle
@@ -572,7 +584,7 @@ def test_metricas_y_planificador(vivo_env):
     assert vuelta.scheduler_stats.vivo_stats == s
     reg = pc.CollectorRegistry()
     prom = metricas.instalar_prom(functools.partial(pc.Gauge, registry=reg),
-                                  functools.partial(pc.Counter, registry=reg))
+                                  functools.partial(pc.Counter, registry=reg), 7)
     prom.observar(vuelta.scheduler_stats.vivo_stats)
     prom.orden("captura")
     texto = pc.generate_latest(reg).decode()
@@ -609,7 +621,11 @@ def test_metricas_y_planificador(vivo_env):
     assert valor("aceptados_pos_total", tramo="pensamiento", grupo="control",
                  posicion="2") == 1.0
     assert valor("tokens_total", tramo="herramienta") == 1.0
-    assert valor("temperatura", tramo="herramienta", posicion="4") == 1.0
+    assert valor("temperatura", tramo="herramienta", posicion="6") == 1.0
+    # las series de posicion son las P del servidor (7), de 0 a P - 1
+    pos = {dict(et)["posicion"] for (n, et) in muestras
+           if n == PREFIJO + "aceptados_pos_total"}
+    assert pos == {str(j) for j in range(7)}, pos
     assert valor("ordenes_total", tipo="captura") == 1.0
     assert valor("captura_descartes_total", motivo="cola") == 1.0
     assert valor("captura_cola") == 4.0
@@ -617,7 +633,7 @@ def test_metricas_y_planificador(vivo_env):
     assert foto["pasos{tramo=pensamiento,grupo=control}"] == 1
     assert foto["captura_descartes{motivo=cola}"] == 1
     fila(f"vivo metricas ok  {len(nombres)} nombres de la seccion 3; VivoStats ida y "
-         "vuelta por pickle y msgspec")
+         "vuelta por pickle y msgspec; 7 posiciones del servidor en las series")
 
 
 def test_rutas(vivo_env):
@@ -725,8 +741,15 @@ def test_ordenes_del_worker(vivo_env):
     assert v0.captura("parar")["despues"] == {"nivel": 0} and v0.escritor is None
     e._hilo.join(10)
     assert not e._hilo.is_alive()
+    with pytest.raises(RuntimeError):  # sin borrador no hay posiciones
+        control.Vivo(4, torch.device("cpu"), 0, None, None)
+    sin_borrador = types.SimpleNamespace(
+        speculative_config=types.SimpleNamespace(num_speculative_tokens=5))
     with pytest.raises(RuntimeError):
-        control.Vivo(4, torch.device("cpu"), 0, None, None).captura("iniciar", 1)
+        control.Vivo(4, torch.device("cpu"), 0, None, sin_borrador).captura(
+            "iniciar", 1)
+    with pytest.raises(RuntimeError):  # mas de 16 posiciones
+        _borrador_falso(p=17)
     fila("vivo ordenes ok  iniciar, rotar, parar y estado; el rango 1 no captura")
 
 

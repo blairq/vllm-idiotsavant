@@ -22,12 +22,15 @@ from dataclasses import dataclass, field
 
 from vllm.idiotsavant.vivo.opciones import (
     GRUPOS,
-    POSICIONES,
+    POSICIONES_MAX,
     RANURAS,
     TRAMOS,
 )
 
-NT, NG, NP = len(TRAMOS), len(GRUPOS), POSICIONES
+# ``aceptados_pos`` va siempre con ``POSICIONES_MAX`` lugares por tramo y grupo (las
+# del borrador primero, el resto en cero): ``VivoStats`` no depende de P. Las series
+# de Prometheus son solo las P del servidor.
+NT, NG, NP = len(TRAMOS), len(GRUPOS), POSICIONES_MAX
 PREFIJO = "vllm:q4_vivo_"
 TIPOS_ORDEN = ("temperatura", "ranura", "alfa", "captura", "externo")
 MOTIVOS_DESCARTE = ("sin_verificacion", "cortado", "vencido", "cola", "disco",
@@ -116,7 +119,11 @@ class PromVivo:
     """Del lado de la API: las metricas de la seccion 3 y un espejo en un dict
     (``valores``) con lo mismo, para la serie por segundo y ``/vivo/estado``."""
 
-    def __init__(self, gauge_cls, counter_cls, codigo: str, rama: str) -> None:
+    def __init__(self, gauge_cls, counter_cls, codigo: str, rama: str,
+                 posiciones: int) -> None:
+        if not 1 <= posiciones <= NP:
+            raise ValueError(f"VLLM_Q4_VIVO: {posiciones} posiciones (1 a {NP})")
+        self.posiciones = posiciones
         g = lambda n, doc, et=(): gauge_cls(  # noqa: E731
             name=PREFIJO + n, documentation=doc, labelnames=list(et),
             multiprocess_mode="mostrecent")
@@ -164,11 +171,11 @@ class PromVivo:
                 for m, n in ((self.pasos, "pasos"), (self.propuestos, "propuestos"),
                              (self.aceptados, "aceptados")):
                     self._inc(m, n, 0, tramo=t, grupo=gr)
-                for j in range(NP):
+                for j in range(posiciones):
                     self._inc(self.aceptados_pos, "aceptados_pos", 0, tramo=t,
                               grupo=gr, posicion=str(j))
             self._inc(self.tokens, "tokens", 0, tramo=t)
-            for j in range(NP):
+            for j in range(posiciones):
                 self.fijar(self.temperatura, "temperatura", 1.0, tramo=t,
                            posicion=str(j))
             for m, n in ((self.alfa, "alfa"), (self.ranura_activa, "ranura_activa"),
@@ -217,7 +224,7 @@ class PromVivo:
                 if s.aceptados[i]:
                     self._inc(self.aceptados, "aceptados", s.aceptados[i], tramo=tn,
                               grupo=gn)
-                for j in range(NP):
+                for j in range(self.posiciones):
                     v = s.aceptados_pos[i * NP + j]
                     if v:
                         self._inc(self.aceptados_pos, "aceptados_pos", v, tramo=tn,
@@ -239,14 +246,14 @@ class PromVivo:
 _prom: PromVivo | None = None
 
 
-def instalar_prom(gauge_cls, counter_cls) -> PromVivo:
-    """Lo llama ``PrometheusStatLogger.__init__`` (solo con ``VLLM_Q4_VIVO=1``). Arranca
-    tambien la serie por segundo de la corrida."""
+def instalar_prom(gauge_cls, counter_cls, posiciones: int) -> PromVivo:
+    """Lo llama ``PrometheusStatLogger.__init__`` (solo con ``VLLM_Q4_VIVO=1``) con
+    ``num_speculative_tokens``. Arranca tambien la serie por segundo de la corrida."""
     global _prom
     from vllm.idiotsavant.vivo import corrida
 
     codigo, rama = corrida.codigo()
-    _prom = PromVivo(gauge_cls, counter_cls, codigo, rama)
+    _prom = PromVivo(gauge_cls, counter_cls, codigo, rama, posiciones)
     corrida.registro_api().arrancar_serie(_prom.foto)
     return _prom
 

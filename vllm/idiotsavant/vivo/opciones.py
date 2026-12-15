@@ -34,11 +34,11 @@ VIVO, CONTROL = range(2)
 # Adaptador (A2): ranuras de la tabla (la 0 es el ancla, siempre en cero) y rango.
 RANURAS = 8
 RANGO = 32
-# Posiciones del borrador en cadena y candidatos del selector (DFlash2 del Qwen4).
-POSICIONES = 5
+# Posiciones del borrador en cadena: las del servidor (``num_speculative_tokens``),
+# hasta ``POSICIONES_MAX``; cada paso verifica P + 1 filas. Candidatos del selector
+# (DFlash2 del Qwen4): fijos.
+POSICIONES_MAX = 16
 CANDIDATOS = 16
-# Filas verificadas por paso: el token de entrada y las 5 posiciones.
-FILAS_VERIF = POSICIONES + 1
 
 # Tokens del Qwen4 que mueven el tramo.
 ABRE_PENSAR = 248068     # <think> (lo pone la plantilla en el prompt)

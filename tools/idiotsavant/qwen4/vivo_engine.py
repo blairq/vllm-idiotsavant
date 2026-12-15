@@ -317,8 +317,13 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         raise SystemExit("ya existe")
     tomar_candado(p)
     p.etapa("ai up", 300)
+    env = dict(os.environ)
+    env.pop("Q4_BORRADOR_TOKENS", None)
+    if a.tokens:
+        env["Q4_BORRADOR_TOKENS"] = str(a.tokens)
+    p.anotar(f"tokens       del borrador {a.tokens or 'los del compose (5)'}")
     r = subprocess.run([ai(), "up", *ENGINE], capture_output=True, text=True,
-                       timeout=300, cwd="/home/usuario/Proyectos/ai")
+                       timeout=300, cwd="/home/usuario/Proyectos/ai", env=env)
     texto = "\n".join(x for x in (r.stdout + r.stderr).splitlines()
                       if "API Key" not in x)
     adj = guardar_adjunto(texto, "vivo_engine_ai_up")
@@ -494,6 +499,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
                                      "guardia"))
+    ap.add_argument("--tokens", type=int, choices=range(1, 17), metavar="1..16",
+                    help="subir: tokens del borrador (Q4_BORRADOR_TOKENS del compose; "
+                         "sin la opcion, 5)")
     ap.add_argument("--captura-minutos", type=float, default=4)
     ap.add_argument("--nivel", type=int, default=1, choices=(1, 2))
     ap.add_argument("--nivel2-minutos", type=float, default=0)
