@@ -159,6 +159,66 @@ def _extra(lote, filas):
                            lote["emit"][filas]], 1).astype(np.int64)
 
 
+def variante(ctx: Contexto, estado: Estado | None, filas: np.ndarray, info: dict):
+    """(tau, cand, pares, cand_base, pares_base, metodo) de la variante en ``filas``
+    (None = la tau registrada por fila, sin capa)."""
+    m = ctx.meta
+    tr = m["tramo"][filas].astype(np.int64)
+    tau = (m["tau"][filas].astype(np.float32) if estado is None
+           else estado.tau_tramo[tr].astype(np.float32))
+    cand = ctx.lote["cand"][filas].astype(np.int64)
+    pares = ctx.lote["pares"][filas].astype(np.float32)
+    cb, pb = cand.copy(), pares.copy()   # base de la delta: lo registrado
+    metodo = np.ones(len(filas), np.int64)
+    if estado is not None:
+        for t in range(NT):
+            capa = estado.capa_de_tramo(t)
+            if capa is None:
+                continue
+            es_t = tr == t
+            con = es_t & (ctx.anclas[filas] >= 0)
+            info["sin_ancla"] = info.get("sin_ancla", 0) + int((es_t & ~con).sum())
+            if not con.any():
+                continue
+            if ctx.cabeza is None:
+                raise SystemExit("una capa pide la cabeza (--modelo/--borrador)")
+            if "h5" not in ctx.lote.datos:
+                raise SystemExit("una capa pide h5 en el lote")
+            from vivo import cabeza as C
+
+            fc = filas[con]
+            A_, B_, alfa = capa
+            h2 = C.aplicar_capa(ctx.lote["h5"][fc], A_, B_, alfa)
+            if ctx.conjunto == "fijo":
+                # la capa solo reordena los 16 registrados: pares registrados
+                # + (selector(h') - selector(h)) sobre esos ids; nunca entra un
+                # candidato sin q registrada (la importancia sigue valiendo)
+                h0 = ctx.lote["h5"][fc]
+                creg = cand[con]
+                an = ctx.anclas[fc]
+                p0 = ctx.cabeza.selector(leer.bf16_a_f32(h0), creg, C.unario_de(
+                    ctx.cabeza, h0, creg), an)
+                p2 = ctx.cabeza.selector(leer.bf16_a_f32(h2), creg, C.unario_de(
+                    ctx.cabeza, h2, creg), an)
+                with np.errstate(invalid="ignore"):
+                    d = np.where(p2 == p0, np.float32(0.0), p2 - p0)
+                pares[con] = pares[con] + np.nan_to_num(d, nan=0.0)
+                metodo[con] = 2
+                continue
+            c2, u2 = C.candidatos(ctx.cabeza, h2, ctx.vocab, _extra(ctx.lote, fc))
+            p2 = ctx.cabeza.selector(leer.bf16_a_f32(h2), c2, u2, ctx.anclas[fc])
+            cand[con], pares[con] = c2, p2
+            # la base de la delta con capa: la misma cabeza emulada sobre el h5
+            # sin capa (el error de emular se cancela)
+            c0, u0 = C.candidatos(ctx.cabeza, ctx.lote["h5"][fc], ctx.vocab,
+                                  _extra(ctx.lote, fc))
+            cb[con] = c0
+            pb[con] = ctx.cabeza.selector(leer.bf16_a_f32(ctx.lote["h5"][fc]),
+                                          c0, u0, ctx.anclas[fc])
+            metodo[con] = 2
+    return tau, cand, pares, cb, pb, metodo
+
+
 def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
             trozo: int = 4000, sel: np.ndarray | None = None,
             base: Res | None = None) -> tuple[Res, dict]:
@@ -182,60 +242,8 @@ def evaluar(ctx: Contexto, estado: Estado | None, M: int, semilla: int,
         filas = np.flatnonzero(vivo[i0:i0 + trozo]) + i0
         if not len(filas):
             continue
-        tr = m["tramo"][filas].astype(np.int64)
-        tau = (m["tau"][filas].astype(np.float32) if estado is None
-               else estado.tau_tramo[tr].astype(np.float32))
-        cand = ctx.lote["cand"][filas].astype(np.int64)
+        tau, cand, pares, cb, pb, metodo = variante(ctx, estado, filas, info)
         NP = cand.shape[1]
-        pares = ctx.lote["pares"][filas].astype(np.float32)
-        cb, pb = cand.copy(), pares.copy()   # base de la delta: lo registrado
-        metodo = np.ones(len(filas), np.int64)
-        if estado is not None:
-            for t in range(NT):
-                capa = estado.capa_de_tramo(t)
-                if capa is None:
-                    continue
-                es_t = tr == t
-                con = es_t & (ctx.anclas[filas] >= 0)
-                info["sin_ancla"] += int((es_t & ~con).sum())
-                if not con.any():
-                    continue
-                if ctx.cabeza is None:
-                    raise SystemExit("una capa pide la cabeza (--modelo/--borrador)")
-                if "h5" not in ctx.lote.datos:
-                    raise SystemExit("una capa pide h5 en el lote")
-                from vivo import cabeza as C
-
-                fc = filas[con]
-                A_, B_, alfa = capa
-                h2 = C.aplicar_capa(ctx.lote["h5"][fc], A_, B_, alfa)
-                if ctx.conjunto == "fijo":
-                    # la capa solo reordena los 16 registrados: pares registrados
-                    # + (selector(h') - selector(h)) sobre esos ids; nunca entra un
-                    # candidato sin q registrada (la importancia sigue valiendo)
-                    h0 = ctx.lote["h5"][fc]
-                    creg = cand[con]
-                    an = ctx.anclas[fc]
-                    p0 = ctx.cabeza.selector(leer.bf16_a_f32(h0), creg, C.unario_de(
-                        ctx.cabeza, h0, creg), an)
-                    p2 = ctx.cabeza.selector(leer.bf16_a_f32(h2), creg, C.unario_de(
-                        ctx.cabeza, h2, creg), an)
-                    with np.errstate(invalid="ignore"):
-                        d = np.where(p2 == p0, np.float32(0.0), p2 - p0)
-                    pares[con] = pares[con] + np.nan_to_num(d, nan=0.0)
-                    metodo[con] = 2
-                    continue
-                c2, u2 = C.candidatos(ctx.cabeza, h2, ctx.vocab, _extra(ctx.lote, fc))
-                p2 = ctx.cabeza.selector(leer.bf16_a_f32(h2), c2, u2, ctx.anclas[fc])
-                cand[con], pares[con] = c2, p2
-                # la base de la delta con capa: la misma cabeza emulada sobre el h5
-                # sin capa (el error de emular se cancela)
-                c0, u0 = C.candidatos(ctx.cabeza, ctx.lote["h5"][fc], ctx.vocab,
-                                      _extra(ctx.lote, fc))
-                cb[con] = c0
-                pb[con] = ctx.cabeza.selector(leer.bf16_a_f32(ctx.lote["h5"][fc]),
-                                              c0, u0, ctx.anclas[fc])
-                metodo[con] = 2
         met[filas] = metodo
         peso[filas], el_v[filas] = importancia(ctx, filas, tau, cand, pares, cb, pb,
                                                info.setdefault("delta_camino", {}))

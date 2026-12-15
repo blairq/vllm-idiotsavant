@@ -10,7 +10,9 @@ tau_min = 0.5
 tau_max = 2.0
 min_pasos = 500        # pasos del grupo vivo del tramo en la ventana
 margen = 0.01          # ganancia minima en aceptados por paso
-exigir_ic = true       # ademas, limite inferior del IC 95 % > 0
+exigir_ic = true       # ademas, limite inferior del IC 95 % (Bonferroni) > 0
+forma = "escala_pendiente"  # escala | escala_pendiente | posicion
+validar_despues = true # la propuesta se aplica solo si se sostiene en filas nuevas
 mc = 4                 # muestras del recorrido por fila
 max_filas = 60000
 

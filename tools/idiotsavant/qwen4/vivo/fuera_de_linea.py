@@ -84,6 +84,8 @@ def rejilla(a) -> dict:
     cfg = leer_config()["tau_rejilla"]
     margen = float(cfg.get("margen", 0.01))
     exigir_ic = bool(cfg.get("exigir_ic", True))
+    tau_min = float(cfg.get("tau_min", 0.5))
+    tau_max = float(cfg.get("tau_max", 2.0))
     c = leer.Corrida(a.corrida)
     P = c.posiciones
     lote = c.lote(Rp.SIN_H5)
@@ -140,7 +142,9 @@ def rejilla(a) -> dict:
             con = {k: d for k, d in celdas.items() if d["n"]}
             opt = max(con, key=lambda k: con[k]["dif"]) if con else None
             borde = opt is not None and float(opt) in (min(taus), max(taus))
+            # solo dentro de lo que el servidor acepta (fuera: diagnostico)
             buenas = [k for k, d in con.items() if d["concluyente"]
+                      and tau_min <= float(k) <= tau_max
                       and d["dif"] >= margen and (not exigir_ic or d["ic95"][0] > 0)]
             mejor = max(buenas, key=lambda k: con[k]["dif"]) if buenas else None
             if mejor is not None:
@@ -469,9 +473,106 @@ def juzgar(a) -> dict:
     return res
 
 
+def texto_modo(a) -> dict:
+    """Evaluador condicionado al texto emitido (``vivo/texto.py``): sin cambios
+    contra lo real por tramo y posicion (reglas token a token y ``block``), y las
+    capas de ``--capa`` (mas la nula y una al azar) contra sin cambios."""
+    from vivo import cabeza as C
+    from vivo import texto as T
+
+    c = leer.Corrida(a.corrida)
+    P = c.posiciones
+    lote = c.lote() if a.capa else c.lote(Rp.SIN_H5)
+    m = lote.meta
+    cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)])) if a.capa else None
+    anc = C.anclas(m, lote["emit"])
+    ctx = Rp.Contexto(lote, a.tau_orden, cab, "reducido", anclas_=anc)
+    ctx.conjunto = a.conjunto
+    ped = m["pedido"].astype(np.int64)
+    t0 = time.time()
+    xt = T.texto(ctx)
+    vivo = (m["grupo"] == 0) & ctx.valido & (m["pedido"] >= 0)
+    r0 = T.evaluar(ctx, None, vivo, xt)
+    real = np.stack([(m["n_acept"] > j) for j in range(P)], 1).astype(np.float64)
+    n = m["n_prop"].astype(np.int64)
+    dentro = np.arange(P)[None] < n[:, None]
+    completa = ~np.isnan(r0["block"]).any(1)
+    res: dict = {"filas": int(vivo.sum()), "cobertura": {}, "sin_cambios": {}}
+    for t, tn in enumerate(TRAMOS):
+        s = vivo & (m["tramo"] == t)
+        if not s.any():
+            continue
+        sc = s & completa
+        res["cobertura"][tn] = {"filas": int(s.sum()), "completas": int(sc.sum()),
+                                "fin_de_pedido": int((s & ~completa
+                                                      & xt[2]).sum())}
+        d = {}
+        for regla in ("token", "block"):
+            est = np.where(dentro, r0[regla], 0.0)[sc]
+            d[regla] = {
+                "total": Rp.dif_pareada(est.sum(1), real[sc].sum(1), ped[sc]),
+                "por_posicion": [round(float(est[:, j].mean() - real[sc, j].mean()),
+                                       4) for j in range(P)]}
+        d["real_por_posicion"] = [round(float(real[sc, j].mean()), 4)
+                                  for j in range(P)]
+        res["sin_cambios"][tn] = d
+        _fila(f"texto sin cambios {tn}: {int(sc.sum())}/{int(s.sum())} filas con "
+              f"texto completo; real {real[sc].sum(1).mean():.4f} "
+              f"{d['real_por_posicion']}; block "
+              f"{d['block']['total']['media_a']:.4f} dif "
+              f"{d['block']['total']['dif']:+.4f} "
+              f"[{d['block']['total']['ic95'][0]:+.4f}"
+              f", {d['block']['total']['ic95'][1]:+.4f}] por posicion "
+              f"{d['block']['por_posicion']}; token a token dif "
+              f"{d['token']['total']['dif']:+.4f} por posicion "
+              f"{d['token']['por_posicion']}")
+    _fila(f"texto info {r0['info']}; {time.time() - t0:.0f} s")
+    if not a.capa:
+        return res
+    t = TRAMOS.index(a.tramo)
+    capas = {}
+    for x in a.capa:
+        nom, ruta = x.split("=", 1)
+        capas[nom] = leer_capa(ruta)
+    A0, B0 = next(iter(capas.values()))
+    fs = np.flatnonzero((m["tramo"] == t) & (m["grupo"] == 0))[:2000]
+    pruebas = {"nula (B = 0)": (A0, np.zeros_like(B0)),
+               "azar (norma de " + next(iter(capas)) + ")": _capa_aleatoria(
+                   A0, B0, lote["h5"][fs], a.semilla)}
+    pruebas.update(capas)
+    orden = np.argsort(m["t_ns"], kind="stable")
+    final = np.zeros(len(m), bool)
+    final[orden[int(len(orden) * a.entrenar):]] = True
+    sel = vivo & (m["tramo"] == t) & completa & final & (anc >= 0)
+    res["capas"] = {}
+    for nom, (A, B_) in pruebas.items():
+        out = {}
+        for al in [float(x) for x in a.gradas.split(",")]:
+            e = Estado(P)
+            e.pesos[1 + t] = (A, B_)
+            e.ranura_tramo[t] = 1 + t
+            e.alfa_tramo[t] = al
+            r1 = T.evaluar(ctx, e, sel, xt)
+            d = {}
+            for regla in ("token", "block"):
+                v1 = np.where(dentro, r1[regla], 0.0)[sel].sum(1)
+                v0 = np.where(dentro, r0[regla], 0.0)[sel].sum(1)
+                d[regla] = Rp.dif_pareada(v1, v0, ped[sel])
+            d["posiciones"] = r1["info"].get("delta_texto")
+            out[f"{al:g}"] = d
+        res["capas"][nom] = out
+        _fila(f"texto capa {nom} ({a.tramo}, 30 % final, {int(sel.sum())} filas): "
+              + "; ".join(f"alfa {k} block {d['block']['dif']:+.4f} "
+                          f"[{d['block']['ic95'][0]:+.4f}, "
+                          f"{d['block']['ic95'][1]:+.4f}]"
+                          f" token {d['token']['dif']:+.4f} pos {d['posiciones']}"
+                          for k, d in out.items()))
+    return res
+
+
 def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar"))
+    ap.add_argument("modo", choices=("rejilla", "adaptador", "juzgar", "texto"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.1,1.25,1.5")
@@ -505,7 +606,8 @@ def main(argv=None) -> None:
     a = argumentos(argv)
     a.nombre = a.nombre or f"fuera_{a.modo}"
     t0 = time.time()
-    res = {"rejilla": rejilla, "adaptador": adaptador, "juzgar": juzgar}[a.modo](a)
+    res = {"rejilla": rejilla, "adaptador": adaptador, "juzgar": juzgar,
+           "texto": texto_modo}[a.modo](a)
     res["segundos_total"] = time.time() - t0
     sal = pathlib.Path(a.corrida) / "reproducciones" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)
