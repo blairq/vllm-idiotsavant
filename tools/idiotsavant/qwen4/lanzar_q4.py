@@ -341,6 +341,13 @@ def _cpu_puede(dueno: str | None) -> tuple[bool, str]:
     return False, f"la placa la tiene {dueno}"
 
 
+def vivo_conviven() -> tuple[str, ...]:
+    """Herramientas que conviven con una medicion del engine de prueba."""
+    import vivo_engine
+
+    return vivo_engine.CONVIVEN
+
+
 def esperar_candado(panel: Panel, espera: float) -> None:
     """``--cpu``: espera mientras ``_cpu_puede`` diga que no."""
     t0 = time.time()
@@ -469,6 +476,13 @@ def correr_herramienta(a: argparse.Namespace) -> None:
             env = {}
         elif h.candado_propio:
             panel.anotar(f"candado      lo maneja {a.nombre} (candado ahora: "
+                         f"{candado_gpu.quien() or 'libre'})")
+            env = {"CUDA_VISIBLE_DEVICES": ""}
+        elif a.nombre in vivo_conviven():
+            # el controlador del borrador vivo es parte de la medicion: no espera
+            # a que termine (ni la medicion lo espera a el, vivo_engine.CONVIVEN)
+            panel.anotar(f"espera       ok  {a.nombre} convive con las mediciones del "
+                         f"engine de prueba: arranca ya (candado: "
                          f"{candado_gpu.quien() or 'libre'})")
             env = {"CUDA_VISIBLE_DEVICES": ""}
         else:

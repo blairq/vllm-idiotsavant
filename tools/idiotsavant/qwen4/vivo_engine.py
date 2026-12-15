@@ -408,10 +408,17 @@ def midiendo_ahora() -> dict | None:
 ESPERA_CPU = 1800.0
 
 
+# Corridas del panel que conviven con una medicion: las de vivo_engine y el
+# controlador del borrador vivo (manda ordenes al engine durante la sesion; es
+# parte de lo que se mide, no ruido de CPU). lanzar_q4.py no las hace esperar.
+CONVIVEN = ("vivo_engine", "vivo_controlador")
+
+
 def corridas_cpu() -> list[str]:
     """Corridas del panel andando con tope de memoria (pytest y herramientas de
-    ``lanzar_q4.py``, ``candado_gpu.scopes_con_tope``), menos las de vivo_engine."""
-    return [x for x in candado_gpu.scopes_con_tope() if "vivo_engine" not in x]
+    ``lanzar_q4.py``, ``candado_gpu.scopes_con_tope``), menos las de ``CONVIVEN``."""
+    return [x for x in candado_gpu.scopes_con_tope()
+            if not any(f"q4-{n}" in x for n in CONVIVEN)]
 
 
 class Midiendo:
@@ -1206,7 +1213,7 @@ def es_credencial(x: pathlib.Path) -> bool:
     return bool(NOMBRE_CREDENCIAL.search(x.name)) or not st.st_mode & 0o077
 
 
-def tapar(raices: list[pathlib.Path]) -> list[pathlib.Path]:
+def tapar_credenciales(raices: list[pathlib.Path]) -> list[pathlib.Path]:
     """Lo que se tapa bajo ``raices`` (ver ``NOMBRE_CREDENCIAL``); de una carpeta
     tapada no se listan sus hijos."""
     out = []
@@ -1322,7 +1329,7 @@ def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Pat
     # lo que parece credencial, tapado (carpetas vacias, archivos vacios)
     vacio, vacio_json = archivos_vacios(raiz.parent)
     vacias = []
-    for x in tapar(ro):
+    for x in tapar_credenciales(ro):
         if x.is_dir():
             out += ["--tmpfs", str(x)]
             vacias.append(x)
@@ -1434,7 +1441,7 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
              f"{hashlib.sha256(pedido.encode()).hexdigest()[:12]}: "
              f"{pedido[:100]}{'...' if len(pedido) > 100 else ''}")
     home = pathlib.Path.home()
-    tap = tapar(raices_montadas(home))
+    tap = tapar_credenciales(raices_montadas(home))
     p.anotar(f"tapados      {len(tap)} rutas que parecen credencial (por nombre o "
              f"permisos 600/700), vacias en el aislamiento: "
              + ", ".join(str(x.relative_to(home)) if home in x.parents else str(x)

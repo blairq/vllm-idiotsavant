@@ -2308,7 +2308,8 @@ def test_opencode_fases_pedido_y_copia(tmp_path):
         (arbol / rel).write_text("x")
     (arbol / "privado.json").chmod(0o600)
     (arbol / "enlace_token").symlink_to(arbol / "ok.jsonc")
-    assert sorted(x.relative_to(arbol).as_posix() for x in ve.tapar([arbol])) == [
+    assert sorted(x.relative_to(arbol).as_posix()
+                  for x in ve.tapar_credenciales([arbol])) == [
         ".git", ".secrets", "certs", "privado.json", "sub/.env.local"]
 
     # el plan: caracteres de texto de la fase (partes text), no de herramientas
@@ -2455,7 +2456,9 @@ def test_opencode_aislado():
             assert corre(f"test -e {x}").returncode != 0, x
         # lo que parece credencial en lo montado: carpetas vacias, archivos vacios
         # ({} los .json); las conocidas de la configuracion de opencode, entre ellas
-        tapados = ve.tapar(ve.raices_montadas(home))
+        tapados = ve.tapar_credenciales(ve.raices_montadas(home))
+        # la otra, la de los adjuntos: texto con la clave tapada (no la pisa nadie)
+        assert ve.tapar("sin clave") == "sin clave"
         conocidas = [home / ".config/opencode" / n for n in (
             ".secrets", "service.json", "antigravity-accounts.json", "codemap/certs")]
         assert all(x in tapados for x in conocidas if x.exists())
