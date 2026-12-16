@@ -283,13 +283,16 @@ def _modulo():
 PERDIDAS = ("ce", "acept", "mezcla")
 
 
-def perdida(lg, g, y, p=None, tipo: str = "ce", lam: float = 0.1):
+def perdida(lg, g, y, p=None, tipo: str = "ce", lam: float = 0.1, peso=None):
     """``ce``: entropia cruzada contra el emitido (con «ninguno»). ``acept``: menos
     la aceptacion esperada del token, sum_k min(p_k, q_k) con p la registrada del
     Qwen4 sobre los 16 y q = softmax(lg) SIN filtros (derivable); solo filas con p
     registrada; la masa de p fuera de los 16 no se puede ganar y no entra.
-    ``mezcla``: ``acept + lam * ce``."""
+    ``mezcla``: ``acept + lam * ce``. ``peso``: peso por fila (promedio pesado)."""
     import torch
+
+    if peso is None:
+        peso = torch.ones(len(y), dtype=lg.dtype, device=lg.device)
 
     def ce():
         dentro = y < NINGUNO
@@ -297,13 +300,13 @@ def perdida(lg, g, y, p=None, tipo: str = "ce", lam: float = 0.1):
         ly = ls.gather(1, torch.clamp(y, max=K - 1)[:, None])[:, 0]
         nll = torch.where(dentro, -ly - torch.nn.functional.logsigmoid(-g),
                           -torch.nn.functional.logsigmoid(g))
-        return nll.mean()
+        return (nll * peso).sum() / peso.sum().clamp(min=1e-6)
 
     if tipo == "ce":
         return ce()
     q = torch.softmax(lg, -1)
-    w = (p.sum(-1) > 0).to(q.dtype)
-    a = (torch.minimum(p, q).sum(-1) * w).sum() / w.sum().clamp(min=1.0)
+    w = (p.sum(-1) > 0).to(q.dtype) * peso
+    a = (torch.minimum(p, q).sum(-1) * w).sum() / w.sum().clamp(min=1e-6)
     if tipo == "acept":
         return -a
     if tipo == "mezcla":
@@ -361,7 +364,7 @@ def entrenar(modelo, T: dict, pasos: int, lote: int, lr: float, semilla: int,
         idx = torch.randint(0, n, (min(lote, n),), generator=g).to(T["y"].device)
         b = _tomar(T, idx)
         _, lg, gg = modelo(b)
-        loss = perdida(lg, gg, b["y"], b["p"], tipo, lam)
+        loss = perdida(lg, gg, b["y"], b["p"], tipo, lam, b.get("peso"))
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -582,6 +585,56 @@ def puestos(d, sv, S, Ms: dict, nom_p: str) -> dict:
     return out
 
 
+def recuperables(d, sel, j) -> np.ndarray:
+    """Rechazos recuperables: la posicion del rechazo (j = n_acept, dentro de lo
+    propuesto, verificada) con el correcto entre los 16."""
+    return (d["verificada"][sel] & (j == d["n_acept"][sel]) & (j < d["n_prop"][sel])
+            & (d["y"][sel] < NINGUNO))
+
+
+def ganados_perdidos(d, sv, S, Ms: dict, nom_p: str) -> dict:
+    """Por entrenado, contra ``sin`` y contra su base: en los rechazos recuperables,
+    cuantos pasan a tener el correcto primero (por el puntaje); en las aceptadas,
+    cuantas dejan de tenerlo primero. Conteos crudos por tramo."""
+    j = S["j"]
+    rec = recuperables(d, sv, j)
+    acc = d["verificada"][sv] & (j < d["n_acept"][sv]) & (j < d["n_prop"][sv]) \
+        & (d["y"][sv] < NINGUNO)
+    out: dict = {}
+    for k, M in Ms.items():
+        if k in ("sin", "beta", "beta_T", "servido"):
+            continue
+        base = k.split("_", 2)[2].split("_r")[0]
+        refs = ["sin"] + ([base] if base != "cero" else [])
+        for rn in refs:
+            v1, r1 = M["puesto_y"] == 0, Ms[rn]["puesto_y"] == 0
+            for t, tn in enumerate([*TRAMOS, "todos"]):
+                st = (S["tramo"] == t) if tn != "todos" else np.ones(len(j), bool)
+                a_, c_ = rec & st, acc & st
+                x = {"rechazos_n": int(a_.sum()),
+                     "rech_primero_ref": int((a_ & r1).sum()),
+                     "rech_primero": int((a_ & v1).sum()),
+                     "rech_ganan": int((a_ & ~r1 & v1).sum()),
+                     "rech_pierden": int((a_ & r1 & ~v1).sum()),
+                     "acept_n": int(c_.sum()),
+                     "acept_primero_ref": int((c_ & r1).sum()),
+                     "acept_primero": int((c_ & v1).sum()),
+                     "acept_pierden": int((c_ & r1 & ~v1).sum()),
+                     "acept_ganan": int((c_ & ~r1 & v1).sum())}
+                x["neto"] = (x["rech_ganan"] - x["rech_pierden"]
+                             + x["acept_ganan"] - x["acept_pierden"])
+                out[f"{k}/{rn}/{tn}"] = x
+                _fila(f"{nom_p} GANADOS {k} contra {rn} {tn}: rechazos "
+                      f"recuperables n {x['rechazos_n']}, correcto primero "
+                      f"{x['rech_primero_ref']} -> {x['rech_primero']} (pasan a "
+                      f"primero {x['rech_ganan']}, dejan {x['rech_pierden']}); "
+                      f"aceptadas n {x['acept_n']}, primero {x['acept_primero_ref']}"
+                      f" -> {x['acept_primero']} (dejan de tenerlo "
+                      f"{x['acept_pierden']}, lo ganan {x['acept_ganan']}); neto "
+                      f"{x['neto']:+d}")
+    return out
+
+
 def pesos_lineal(mod, P: int, beta_base, nom_p: str, imprimir: bool = True
                  ) -> dict:
     """Pesos del lineal por senal, tramo y posicion (en unidades del logit; el de
@@ -736,6 +789,10 @@ def main(argv=None) -> None:
                     help=f"perdidas a entrenar, de {', '.join(PERDIDAS)}")
     ap.add_argument("--lambda-ce", type=float, default=0.1,
                     help="peso de la entropia cruzada en la perdida 'mezcla'")
+    ap.add_argument("--rechazos", default="1",
+                    help="por cada valor, entrenar con los rechazos recuperables: "
+                         "'solo' (solo ellos) o un peso (3, 10) en esas filas; "
+                         "'1' = normal")
     ap.add_argument("--sin-mitades", dest="mitades", action="store_false",
                     help="sin las particiones mitad -> mitad dentro de cada dominio")
     ap.add_argument("--entrenar", default=None, help="capturas (nombre o indice)")
@@ -847,35 +904,44 @@ def main(argv=None) -> None:
             rep["inicial_menos_base_max"][ib] = dif0
         rep["lineal_pesos"] = {}
         entrenados = []
-        for tipo in [x for x in a.modelos.split(",") if x]:
-            for per in perdidas:
-                for ini_ in inicios:
-                    nom = f"{tipo}_{per}_{ini_}"
-                    bb = [0.0] * NT if ini_ == "cero" else beta
-                    mod = crear(tipo, P, bb, a.oculta, b0, a.semilla, a.dispositivo,
-                                ini_ == "beta_T")
-                    t1 = time.time()
-                    hist = entrenar(mod, Te, a.pasos, a.lote, a.lr, a.semilla,
-                                    tipo=per, lam=a.lambda_ce)
-                    dl, pn = predecir(mod, Tv)
-                    variantes[nom] = (Sv["s"] + dl, pn)
-                    entrenados.append(nom)
-                    guardar(mod, sal / f"{nom_p}_{nom}", {
-                        "particion": nom_p, "inicio": ini_, "perdida": per,
-                        "lambda_ce": a.lambda_ce, "pasos": a.pasos, "lote": a.lote,
-                        "lr": a.lr, "conjunto": str(ruta),
-                        "perdida_cada_100": hist})
-                    _fila(f"{nom_p} {nom}: {a.pasos} pasos en "
-                          f"{time.time() - t1:.0f} s; perdida "
-                          f"{hist[0] if hist else '-'} -> "
-                          f"{hist[-1] if hist else '-'}")
-                    if tipo == "lineal":
-                        # en_lista con la base sumada: en log q es exacto con
-                        # beta_T y tau = 1 (beta * T / (tau T)); con beta, solo
-                        # a tau T = 1
-                        rep["lineal_pesos"][nom] = pesos_lineal(
-                            mod, P, bb, f"{nom_p} {nom}",
-                            imprimir=per != "ce")
+        # rechazos recuperables del entrenamiento: el correcto estaba entre los 16
+        rec_e = torch.from_numpy(recuperables(d, se, Se["j"])).to(a.dispositivo)
+        configs = [(t_, p_, i_, r_) for t_ in a.modelos.split(",") if t_
+                   for p_ in perdidas for i_ in inicios
+                   for r_ in a.rechazos.split(",") if r_]
+        for tipo, per, ini_, rch in configs:
+            nom = f"{tipo}_{per}_{ini_}" + ("" if rch == "1" else
+                                            f"_r{rch}")
+            if rch == "solo":
+                Tt = _tomar(Te, rec_e.nonzero()[:, 0])
+            else:
+                Tt = dict(Te)
+                Tt["peso"] = 1.0 + (float(rch) - 1.0) * rec_e.float()
+            bb = [0.0] * NT if ini_ == "cero" else beta
+            mod = crear(tipo, P, bb, a.oculta, b0, a.semilla, a.dispositivo,
+                        ini_ == "beta_T")
+            t1 = time.time()
+            hist = entrenar(mod, Tt, a.pasos, a.lote, a.lr, a.semilla,
+                            tipo=per, lam=a.lambda_ce)
+            dl, pn = predecir(mod, Tv)
+            variantes[nom] = (Sv["s"] + dl, pn)
+            entrenados.append(nom)
+            guardar(mod, sal / f"{nom_p}_{nom}", {
+                "particion": nom_p, "inicio": ini_, "perdida": per,
+                "lambda_ce": a.lambda_ce, "pasos": a.pasos, "lote": a.lote,
+                "lr": a.lr, "conjunto": str(ruta),
+                "perdida_cada_100": hist})
+            _fila(f"{nom_p} {nom}: {a.pasos} pasos en "
+                  f"{time.time() - t1:.0f} s; perdida "
+                  f"{hist[0] if hist else '-'} -> "
+                  f"{hist[-1] if hist else '-'}")
+            if tipo == "lineal":
+                # en_lista con la base sumada: en log q es exacto con
+                # beta_T y tau = 1 (beta * T / (tau T)); con beta, solo
+                # a tau T = 1
+                rep["lineal_pesos"][nom] = pesos_lineal(
+                    mod, P, bb, f"{nom_p} {nom}",
+                    imprimir=per != "ce")
         Ms = {k: metricas(d, sv, Sv, sp, pn) for k, (sp, pn) in variantes.items()}
         rep["variantes"] = {}
         if "prop" in d:
@@ -895,6 +961,7 @@ def main(argv=None) -> None:
             if r is None:
                 r = resumen_variante(d, sv, Sv, M, None, "sin")
             rep["variantes"][k] = r
+        rep["ganados"] = ganados_perdidos(d, sv, Sv, Ms, nom_p)
         rep["puestos"] = puestos(d, sv, Sv, {
             k: M for k, M in Ms.items() if k in ("sin", "beta", "beta_T")
             or "_acept_" in k}, nom_p)
