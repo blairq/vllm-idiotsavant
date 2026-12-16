@@ -119,7 +119,7 @@ def sk90_capa(emb, input_ids, query_start_loc, ngram_context, buf) -> None:
     sk90_cuda(input_ids, query_start_loc, ngram_context,
               tabla, salida, esc, emb.sk90_consts,
               si.org_vocab_start_index, si.org_vocab_end_index,
-              formatos(["int4g32m"] * NH))
+              formatos(["int4g32m"] * NH), **_arbol(T, input_ids.device))
     if not getattr(emb, "sk90_buscada", False):
         # La fila ``llave PLE4`` del panel pide esta linea en los dos rangos.
         emb.sk90_buscada = True
@@ -151,22 +151,35 @@ def buscar(emb, input_ids, query_start_loc, ngram_context) -> torch.Tensor:
     return (salida.float() * esc.float()[..., None]).flatten(-2)
 
 
-def _kernel(defs: tuple[str, ...]):
-    clave = (torch.cuda.current_device(), defs)
+def _arbol(T: int, dev: torch.device) -> dict:
+    """Con VLLM_Q4_ARBOL y los padres del paso llenos: SK-99 (copia de SK-90) con el
+    ``padre`` de cada fila del lote. Si no, nada: SK-90 con NULL, como siempre."""
+    from vllm.idiotsavant import arbol_q4
+
+    a = arbol_q4.placa(dev)
+    if a is None or not a.lleno:
+        return {}
+    return {"padre": a.padre_fila[:T], "entrada": "sk99_ple_i4"}
+
+
+def _kernel(defs: tuple[str, ...], entrada: str = "sk90_ple_i4"):
+    clave = (torch.cuda.current_device(), defs, entrada)
     if clave not in _k:
         assert not torch.cuda.is_current_stream_capturing(), \
             "ple_i4_q4: SK-90 se compila dentro de una captura de grafo"
         from vllm.idiotsavant.kernels.ptx_lab import Kernel
 
-        k = Kernel("sk90_ple_i4.cu", "sk90_ple_i4", defs=list(defs), warps=4)
+        k = Kernel(f"{entrada}.cu", entrada, defs=list(defs), warps=4)
         k.cargar()
         _k[clave] = k
     return _k[clave]
 
 
 def sk90_cuda(input_ids, qsl, ctx, tabla, salida, esc, consts, inicio: int, fin: int,
-              fmt: int = 0, padre: torch.Tensor | None = None) -> None:
-    """Llena ``salida`` [T, 16, 128] int8 y ``esc`` [T, 16] (bits fp16 de S')."""
+              fmt: int = 0, padre: torch.Tensor | None = None,
+              entrada: str = "sk90_ple_i4") -> None:
+    """Llena ``salida`` [T, 16, 128] int8 y ``esc`` [T, 16] (bits fp16 de S').
+    ``entrada``: sk90_ple_i4 o su copia de arbol sk99_ple_i4 (VLLM_Q4_ARBOL)."""
     from vllm.idiotsavant.ple_q4 import defines
 
     x = input_ids.reshape(-1)
@@ -189,7 +202,8 @@ def sk90_cuda(input_ids, qsl, ctx, tabla, salida, esc, consts, inicio: int, fin:
     d = defines(mult, primos, desp, eos, x.dtype == torch.int64,
                 ctx.dtype == torch.int64, False)
     d = tuple(s for s in d if not s.startswith("-DESCRIBIR_IDS"))
-    _kernel(d).lanzar(
+    assert entrada in ("sk90_ple_i4", "sk99_ple_i4")
+    _kernel(d, entrada).lanzar(
         (T, 1),
         [x, qsl, ctx, padre if padre is not None else ctypes.c_uint64(0), tabla,
          ctypes.c_uint32(fmt), salida, esc, R, inicio, fin])

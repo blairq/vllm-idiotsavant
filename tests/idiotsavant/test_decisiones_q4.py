@@ -645,7 +645,8 @@ ARBOL_27B = ("arbol_borrador", "arbol_runner", "arbol_conv", "arbol_logprobs",
 # nombre que lleva el original a la copia)
 ARBOL_COPIAS = {
     "sk71_gdn_verif": ("sk97_gdn_arbol", "sk71_gdn_verif", "sk97_gdn_arbol"),
-    "sk59_ple_conv": ("sk98_ple_conv", "sk59_", "sk98_")}
+    "sk59_ple_conv": ("sk98_ple_conv", "sk59_", "sk98_"),
+    "sk90_ple_i4": ("sk99_ple_i4", "sk90_ple_i4", "sk99_ple_i4")}
 
 
 def test_arbol_q4_apagado_y_sin_tocar_el_27b():
@@ -690,6 +691,9 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     assert re.search(r"a = arbol_q4\.placa\(dev\) if spec else None\n +if a is None:\n"
                      r" +return _k\(\), ctypes\.c_uint64\(0\), ctypes\.c_uint64\(0\)",
                      cuerpo)
+    i4 = _cuerpo((py / "ple_i4_q4.py").read_text(), "_arbol")
+    assert re.search(r"a = arbol_q4\.placa\(dev\)\n +if a is None or not a\.lleno:\n"
+                     r" +return \{\}", i4)
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 81 |")]
     assert fila and "desactivada por defecto" in fila[0]
     assert "no romper el codigo que hace funcionar al 27b" in fila[0]
