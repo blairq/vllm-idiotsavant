@@ -751,7 +751,7 @@ def test_cross_term_reorders_candidates_and_learns_from_zero(tmp_path,
     assert out["Q"].any() and set(out) == set(wz)
 
 
-def test_load_file_and_zero_order_modes(tmp_path, engine):
+def test_load_file_and_zero_order_modes(tmp_path, engine, capsys):
     """``--cargar-archivo`` rewrites trained weights with the next version the
     engine knows and puts them in the free slot; ``--orden-cero`` sends the zero
     order and is ok only if the mark was written and the engine is back at 0."""
@@ -779,6 +779,11 @@ def test_load_file_and_zero_order_modes(tmp_path, engine):
     engine.marca_ok = False
     with pytest.raises(SystemExit):
         CV.orden_cero(CV.argumentos(["--orden-cero"]), tmp_path / "o3", srv)
+    # the expected MAL row stays in the test (captured): the panel counts any MAL
+    filas = capsys.readouterr().out
+    assert "orden cero ok: antes en servicio v2 ranura 2" in filas
+    assert "orden cero MAL: antes en servicio v3 ranura 1" in filas
+    assert "marca ok False" in filas
 
 
 def test_contrast_real_expected_and_gain(tmp_path):
