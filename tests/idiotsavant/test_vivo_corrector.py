@@ -201,10 +201,12 @@ def test_training_recovers_push():
     assert abs(pn.mean() - 0.1) < 0.02
 
 
-def test_acceptance_loss_trains():
-    """The acceptance loss (sum_k min(p, q) against the registered target p)
-    raises the expected acceptance on unseen rows when p carries the list push
-    the draft lacks, starting from zero."""
+@pytest.mark.parametrize("loss", ["acept", "kl", "valor"])
+def test_acceptance_loss_trains(loss):
+    """The acceptance loss (sum_k min(p, q) against the registered target p), the
+    soft-target KL and the per-candidate log p regression all raise the expected
+    acceptance on unseen rows when p carries the list push the draft lacks,
+    starting from zero."""
     beta = (0.5, 1.5, 2.5)
     d, lg = _synthetic_set(30000, 2, beta, 0.0, 3)
     lp = lg - lg.max(-1, keepdims=True)
@@ -216,7 +218,7 @@ def test_acceptance_loss_trains():
     b0 = np.zeros(6, np.float32)
     m = CE.crear("lineal", 2, [0.0] * 3, 8, b0, 0, "cpu")
     hist = CE.entrenar(m, CE._tensores(Se, d["y"][tr], "cpu"), 300, 4096, 0.05, 0,
-                       tipo="acept")
+                       tipo=loss)
     assert hist[-1] < hist[0]
     dl, _ = CE.predecir(m, CE._tensores(Sv, d["y"][ev], "cpu"))
     lq0 = CE._log_softmax(Sv["s"])

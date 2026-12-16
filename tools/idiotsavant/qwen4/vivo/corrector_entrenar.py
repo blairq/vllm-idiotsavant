@@ -37,8 +37,18 @@ ellos y, mas adelante, para decidir cuantas posiciones proponer).
 ``--perdidas`` (se entrena cada una): ``ce`` la de arriba; ``acept`` menos la
 aceptacion esperada por posicion, sum_k min(p_k, q_k), con p la registrada del
 Qwen4 sobre los 16 (``obj_cand_lp``) y q SIN filtros (derivable; se evalua con
-filtros); ``mezcla`` = ``acept + lambda * ce`` (``--lambda-ce``). La entropia
+filtros); ``mezcla`` = ``acept + lambda * ce`` (``--lambda-ce``); ``kl``:
+KL(p || q) de 17 clases contra la p completa registrada (los 16 y la masa fuera
+como «ninguno»; q17 = ((1 - P(ninguno)) q_16, P(ninguno))); ``valor``: regresion
+por candidato de log p con log q17 (error cuadratico, los dos recortados en -12).
+``kl`` y ``valor`` usan solo las filas con los 16 registrados. La entropia
 cruzada castiga fuerte el error confiado y aplana q; la aceptacion no.
+``--rechazos solo,3,10`` agrega entrenados (``--rechazos-modelos``, perdida
+``--rechazos-perdida``) solo con los rechazos recuperables o con ese peso en
+ellos; filas ``GANADOS`` cuentan, contra ``sin`` y contra su base, cuantos
+rechazos recuperables pasan a tener el correcto primero y cuantas aceptadas lo
+dejan de tener. Filas ``VALOR``: correlacion y error entre q17 y la p registrada
+por candidato; ``P REGISTRADA``: fraccion de posiciones con los 16 registrados.
 
 Senales por candidato (``SENALES``, en este orden; normalizacion fija, sin
 estadisticas de los datos):
@@ -209,11 +219,18 @@ def senales(d: dict, sel: np.ndarray) -> dict[str, np.ndarray]:
     tr = d["tramo"][sel].astype(np.int64)
     j = d["j"][sel].astype(np.int64)
     P = int(d["_P"])
-    p = (p_registrada(d["cand_lp"][sel], d["cand"][sel]).astype(np.float32)
-         if "cand_lp" in d else np.zeros_like(s))
+    if "cand_lp" in d:
+        clp, cand = d["cand_lp"][sel], d["cand"][sel]
+        p = p_registrada(clp, cand).astype(np.float32)
+        pm = (p > 0).astype(np.float32)
+        pfull = np.isfinite(clp).all(-1)
+    else:
+        p = pm = np.zeros_like(s)
+        pfull = np.zeros(len(s), bool)
     return {"X": X.astype(np.float32), "R": R.astype(np.float32), "en": en,
             "s": s, "esc": esc, "tramo": tr, "j": j, "ctx": tr * P + j,
-            "puesto": puesto, "temp": d["temp"][sel].astype(np.float32), "p": p}
+            "puesto": puesto, "temp": d["temp"][sel].astype(np.float32), "p": p,
+            "pm": pm, "pfull": pfull}
 
 
 def p_registrada(clp: np.ndarray, cand: np.ndarray) -> np.ndarray:
@@ -280,10 +297,12 @@ def _modulo():
     return Corrector
 
 
-PERDIDAS = ("ce", "acept", "mezcla")
+PERDIDAS = ("ce", "acept", "mezcla", "kl", "valor")
+PISO_LOG = -12.0
 
 
-def perdida(lg, g, y, p=None, tipo: str = "ce", lam: float = 0.1, peso=None):
+def perdida(lg, g, y, p=None, tipo: str = "ce", lam: float = 0.1, peso=None,
+            pm=None, pfull=None):
     """``ce``: entropia cruzada contra el emitido (con «ninguno»). ``acept``: menos
     la aceptacion esperada del token, sum_k min(p_k, q_k) con p la registrada del
     Qwen4 sobre los 16 y q = softmax(lg) SIN filtros (derivable); solo filas con p
@@ -304,6 +323,18 @@ def perdida(lg, g, y, p=None, tipo: str = "ce", lam: float = 0.1, peso=None):
 
     if tipo == "ce":
         return ce()
+    if tipo in ("kl", "valor"):
+        # q de 17 clases: (1 - P(ninguno)) q_16 y P(ninguno); solo filas con la p
+        # de los 16 registrada completa
+        lq17 = torch.log_softmax(lg, -1) + torch.nn.functional.logsigmoid(-g)[:, None]
+        wf = pfull.to(lg.dtype) * peso
+        if tipo == "kl":
+            fuera = (1.0 - p.sum(-1)).clamp(min=0.0)
+            xe = -(p * lq17).sum(-1) - fuera * torch.nn.functional.logsigmoid(g)
+            return (xe * wf).sum() / wf.sum().clamp(min=1e-6)
+        obj = torch.log(p.clamp(min=1e-30)).clamp(min=PISO_LOG)
+        err = (lq17.clamp(min=PISO_LOG) - obj) ** 2 * pm
+        return (err.sum(-1) * wf).sum() / (pm.sum(-1) * wf).sum().clamp(min=1e-6)
     q = torch.softmax(lg, -1)
     w = (p.sum(-1) > 0).to(q.dtype) * peso
     a = (torch.minimum(p, q).sum(-1) * w).sum() / w.sum().clamp(min=1e-6)
@@ -318,7 +349,8 @@ def _tensores(S: dict, y: np.ndarray, disp: str) -> dict:
     import torch
 
     t = {k: torch.from_numpy(np.ascontiguousarray(S[k])).to(disp)
-         for k in ("X", "R", "en", "s", "esc", "ctx", "tramo", "j", "temp", "p")}
+         for k in ("X", "R", "en", "s", "esc", "ctx", "tramo", "j", "temp", "p", "pm",
+                   "pfull")}
     t["y"] = torch.from_numpy(y.astype(np.int64)).to(disp)
     return t
 
@@ -364,7 +396,8 @@ def entrenar(modelo, T: dict, pasos: int, lote: int, lr: float, semilla: int,
         idx = torch.randint(0, n, (min(lote, n),), generator=g).to(T["y"].device)
         b = _tomar(T, idx)
         _, lg, gg = modelo(b)
-        loss = perdida(lg, gg, b["y"], b["p"], tipo, lam, b.get("peso"))
+        loss = perdida(lg, gg, b["y"], b["p"], tipo, lam, b.get("peso"), b["pm"],
+                       b["pfull"])
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -585,6 +618,39 @@ def puestos(d, sv, S, Ms: dict, nom_p: str) -> dict:
     return out
 
 
+def prediccion_valor(d, sv, S, variantes: dict, nom_p: str) -> dict:
+    """Que tan bien predice cada variante el valor del Qwen4 por candidato: q de 17
+    clases ((1 - P(ninguno)) softmax_16) contra la p registrada, en las filas con
+    los 16 registrados (primera aparicion de cada id). Por tramo: correlacion en p,
+    correlacion en log (recortado en PISO_LOG), error medio |q - p| y |log q - log
+    p|."""
+    ok = S["pfull"][:, None] & (S["pm"] > 0)
+    p = S["p"].astype(np.float64)
+    lp = np.maximum(np.log(np.maximum(p, 1e-300)), PISO_LOG)
+    out: dict = {}
+    for k, (sp, pn) in variantes.items():
+        if k in ("beta", "servido"):
+            continue
+        lq = _log_softmax(sp / S["esc"][:, None]) + np.log1p(-pn)[:, None]
+        lq = np.maximum(lq, PISO_LOG)
+        q = np.exp(lq)
+        for t, tn in enumerate([*TRAMOS, "todos"]):
+            st = ok & ((S["tramo"] == t)[:, None] if tn != "todos" else True)
+            if not st.any():
+                continue
+            a, b, la, lb = q[st], p[st], lq[st], lp[st]
+            x = {"candidatos": int(st.sum()),
+                 "corr_p": float(np.corrcoef(a, b)[0, 1]),
+                 "corr_log": float(np.corrcoef(la, lb)[0, 1]),
+                 "err_p": float(np.abs(a - b).mean()),
+                 "err_log": float(np.abs(la - lb).mean())}
+            out[f"{k}/{tn}"] = x
+            _fila(f"{nom_p} VALOR {k} {tn}: {x['candidatos']} candidatos; corr p "
+                  f"{x['corr_p']:.4f}, corr log {x['corr_log']:.4f}; error medio "
+                  f"|q-p| {x['err_p']:.4f}, |log q - log p| {x['err_log']:.3f}")
+    return out
+
+
 def recuperables(d, sel, j) -> np.ndarray:
     """Rechazos recuperables: la posicion del rechazo (j = n_acept, dentro de lo
     propuesto, verificada) con el correcto entre los 16."""
@@ -793,6 +859,9 @@ def main(argv=None) -> None:
                     help="por cada valor, entrenar con los rechazos recuperables: "
                          "'solo' (solo ellos) o un peso (3, 10) en esas filas; "
                          "'1' = normal")
+    ap.add_argument("--rechazos-modelos", default="lineal",
+                    help="modelos que se entrenan con --rechazos")
+    ap.add_argument("--rechazos-perdida", default="acept", choices=PERDIDAS)
     ap.add_argument("--sin-mitades", dest="mitades", action="store_false",
                     help="sin las particiones mitad -> mitad dentro de cada dominio")
     ap.add_argument("--entrenar", default=None, help="capturas (nombre o indice)")
@@ -868,6 +937,20 @@ def main(argv=None) -> None:
             _fila(f"TEMPERATURA {cap} {tn}: " + ", ".join(
                 f"T {v:g} n {c}" for v, c in zip(vals, n))
                 + f"; tau {', '.join(f'{x:g}' for x in taus)}")
+    # p del Qwen4 registrada: en que fraccion de las posiciones verificadas estan
+    # los 16 completos
+    informe["p_registrada"] = {}
+    fin = np.isfinite(d["cand_lp"])
+    for ic, cap in enumerate(caps):
+        for it, tn in enumerate(TRAMOS):
+            m = (d["captura"] == ic) & (d["tramo"] == it) & d["verificada"]
+            if not m.any():
+                continue
+            x = {"n": int(m.sum()), "completa": float(fin[m].all(-1).mean()),
+                 "alguna": float(fin[m].any(-1).mean())}
+            informe["p_registrada"][f"{cap}/{tn}"] = x
+            _fila(f"P REGISTRADA {cap} {tn}: {x['n']} verificadas; los 16 "
+                  f"completos {x['completa']:.4f}, alguno {x['alguna']:.4f}")
     for nom_p, m_e, m_v in particiones(a, caps, d):
         m_e = m_e & validas & (d["verificada"] | a.con_texto)
         m_v = m_v & validas
@@ -906,9 +989,12 @@ def main(argv=None) -> None:
         entrenados = []
         # rechazos recuperables del entrenamiento: el correcto estaba entre los 16
         rec_e = torch.from_numpy(recuperables(d, se, Se["j"])).to(a.dispositivo)
-        configs = [(t_, p_, i_, r_) for t_ in a.modelos.split(",") if t_
-                   for p_ in perdidas for i_ in inicios
-                   for r_ in a.rechazos.split(",") if r_]
+        configs = [(t_, p_, i_, "1") for t_ in a.modelos.split(",") if t_
+                   for p_ in perdidas for i_ in inicios]
+        configs += [(t_, a.rechazos_perdida, i_, r_)
+                    for t_ in a.rechazos_modelos.split(",") if t_
+                    for i_ in inicios for r_ in a.rechazos.split(",")
+                    if r_ and r_ != "1"]
         for tipo, per, ini_, rch in configs:
             nom = f"{tipo}_{per}_{ini_}" + ("" if rch == "1" else
                                             f"_r{rch}")
@@ -941,7 +1027,7 @@ def main(argv=None) -> None:
                 # a tau T = 1
                 rep["lineal_pesos"][nom] = pesos_lineal(
                     mod, P, bb, f"{nom_p} {nom}",
-                    imprimir=per != "ce")
+                    imprimir=per == "acept" and rch == "1")
         Ms = {k: metricas(d, sv, Sv, sp, pn) for k, (sp, pn) in variantes.items()}
         rep["variantes"] = {}
         if "prop" in d:
@@ -962,6 +1048,7 @@ def main(argv=None) -> None:
                 r = resumen_variante(d, sv, Sv, M, None, "sin")
             rep["variantes"][k] = r
         rep["ganados"] = ganados_perdidos(d, sv, Sv, Ms, nom_p)
+        rep["valor"] = prediccion_valor(d, sv, Sv, variantes, nom_p)
         rep["puestos"] = puestos(d, sv, Sv, {
             k: M for k, M in Ms.items() if k in ("sin", "beta", "beta_T")
             or "_acept_" in k}, nom_p)
