@@ -1274,6 +1274,29 @@ def servido(a) -> dict:
     return res
 
 
+def tabla(a) -> dict:
+    """Tabla corta de un ``resumen.json`` de ``ventana`` (``a.corrida`` es el
+    archivo): por variante y tramo/grupo, la ganancia contra beta 0 y la diferencia
+    apareada contra su referencia, con IC; ``*`` si el IC no toca el cero."""
+    r = json.loads(pathlib.Path(a.corrida).read_text())
+
+    def f(d):
+        if not d or not d.get("n"):
+            return "-"
+        lo, hi = d["ic95"]
+        return (f"{d['dif']:+.4f} [{lo:+.4f},{hi:+.4f}]"
+                + ("*" if lo > 0 or hi < 0 else ""))
+
+    for clave, v in r.get("variantes", {}).items():
+        for tg, x in v.items():
+            if tg.endswith("/control"):
+                continue
+            cr = x.get("contra_ref") or {}
+            _fila(f"T {clave} {tg}: vs b0 {f(x.get('ganancia'))}"
+                  + (f"; vs {cr.get('ref')} {f(cr.get('ganancia'))}" if cr else ""))
+    return {}
+
+
 def _atribuir(clave, dr, em, dn, tramo, rango, tok) -> dict:
     """Reparto de la ganancia del juez entre palabras: la diferencia por posicion
     (empujado menos beta 0) se carga a la palabra correcta de esa posicion (la
@@ -4043,7 +4066,7 @@ def argumentos(argv=None):
                                      "validar", "calibrar", "real", "sesion",
                                      "filtros", "inversa", "cota", "fuera16",
                                      "analisis", "memoria", "ventana", "rama",
-                                     "pares", "servido"))
+                                     "pares", "servido", "tabla"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.01,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,"
@@ -4230,6 +4253,9 @@ def main(argv=None) -> None:
     hilos = _fijar_hilos(a.hilos)
     a.nombre = a.nombre or f"fuera_{a.modo}"
     t0 = time.time()
+    if a.modo == "tabla":
+        tabla(a)
+        return
     res = {"rejilla": rejilla, "adaptador": adaptador, "juzgar": juzgar,
            "texto": texto_modo, "posicion0": posicion0,
            "rechazo": rechazo, "aproximaciones": aproximaciones,
