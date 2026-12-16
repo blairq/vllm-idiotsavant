@@ -267,9 +267,13 @@ def test_control_bound_covers_f16_input_rounding():
     _, sin_cota = CV.control_g(servida, calc)
     _, con_cota = CV.control_g(servida, calc, cota)
     assert sin_cota > 0 and con_cota == 0, (sin_cota, con_cota)
-    _, mal = CV.control_g((servida.astype(np.float32) + 0.05).astype(np.float16),
-                          calc, cota)
-    assert mal > 0
+    # a real mismatch, beyond each cell's bound, in the first 50 rows only: exactly
+    # those cells are counted
+    s32 = servida.astype(np.float32)
+    delta = cota[:50] + 0.05 + 0.01 * (np.abs(s32[:50]) + cota[:50])
+    s32[:50] += delta
+    _, mal = CV.control_g(s32.astype(np.float16), calc, cota)
+    assert mal == 50 * K, (mal, 50 * K)
 
 
 def test_clip_follows_the_engine_cap(tmp_path):
@@ -357,7 +361,9 @@ def test_service_read_from_engine_and_free_slot(tmp_path, engine):
     assert r["version"] == ciclo.version_serv == 8 and ciclo.ranura_serv == 1
     load = engine.posts[-1]
     assert load["ranura"] == 1 and load["version"] == 8 and load["usar"] is True
-    assert set(load["prueba"]) == {"nueva", "anterior", "filas", "margen"}
+    assert set(load["prueba"]) == {"nueva", "anterior", "filas", "margen",
+                                   "superior", "pedidos", "posiciones", "contra"}
+    assert load["prueba"]["contra"] == 7 and load["prueba"]["pedidos"] >= 5
     assert engine.corrector["usar"] == 1
 
 
