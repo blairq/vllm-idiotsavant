@@ -268,20 +268,51 @@ def escribir_fragmento(raiz: str | pathlib.Path, numero: int,
     return fin
 
 
-def rotar(raiz: str | pathlib.Path, tope_gb: float = DISCO_TOPE_GB) -> tuple[int, int]:
-    """Borra los fragmentos mas viejos hasta que la raiz quede bajo ``tope_gb``.
-    Devuelve (fragmentos borrados, bytes borrados)."""
-    fr = fragmentos(raiz)
-    tam = [sum(f.stat().st_size for f in d.iterdir()) for d in fr]
-    total, tope = sum(tam), int(tope_gb * (1 << 30))
-    borrados = bytes_b = 0
-    for d, t in zip(fr, tam, strict=True):
+def _tam(d: pathlib.Path) -> int:
+    return sum(f.stat().st_size for f in d.iterdir() if f.is_file())
+
+
+def _borrar(d: pathlib.Path) -> None:
+    for f in d.iterdir():
+        f.unlink()
+    d.rmdir()
+
+
+def rotar(base: str | pathlib.Path, tope_gb: float = DISCO_TOPE_GB,
+          en_curso: str | pathlib.Path | None = None) -> dict[str, int]:
+    """Tope de disco de la captura liviana sobre ``base`` (una carpeta por arranque,
+    ``base/<arranque>/NNNNNN``): borra los ``.parcial`` huerfanos (de arranques
+    anteriores o caidas; ``en_curso``, el que se esta escribiendo, se respeta) y
+    despues los fragmentos cerrados mas viejos (por fecha de cierre, de todos los
+    arranques) hasta quedar bajo ``tope_gb``. Devuelve los borrados: ``fragmentos``,
+    ``bytes``, ``parciales`` y ``bytes_parciales``."""
+    base = pathlib.Path(base)
+    out = {"fragmentos": 0, "bytes": 0, "parciales": 0, "bytes_parciales": 0}
+    if not base.is_dir():
+        return out
+    actual = pathlib.Path(en_curso).resolve() if en_curso is not None else None
+    cerrados = []
+    for arr in sorted(d for d in base.iterdir() if d.is_dir()):
+        for d in arr.iterdir():
+            if not d.is_dir():
+                continue
+            if d.name.endswith(PARCIAL):
+                if actual is not None and d.resolve() == actual:
+                    continue
+                t = _tam(d)
+                _borrar(d)
+                out["parciales"] += 1
+                out["bytes_parciales"] += t
+            elif d.name.isdigit() and (d / "meta.npy").exists():
+                cerrados.append(((d / "meta.npy").stat().st_mtime, d))
+    cerrados.sort()
+    tams = [_tam(d) for _, d in cerrados]
+    total, tope = sum(tams), int(tope_gb * (1 << 30))
+    for (_, d), t in zip(cerrados, tams, strict=True):
         if total <= tope:
             break
-        for f in d.iterdir():
-            f.unlink()
-        d.rmdir()
+        _borrar(d)
         total -= t
-        borrados += 1
-        bytes_b += t
-    return borrados, bytes_b
+        out["fragmentos"] += 1
+        out["bytes"] += t
+    return out
