@@ -2891,13 +2891,16 @@ def _capas_nuevas(a, pos: dict, XN: np.ndarray, ent: np.ndarray, ap: np.ndarray,
 
     Pa0 = con(None, ap)
     M = int(ap.sum())
-    fuera = ~np.isfinite(_filtrar_partes(Pa0, np.zeros((M, K), np.float32),
-                                         np.arange(M)))
+    lq0 = _filtrar_partes(Pa0, np.zeros((M, K), np.float32), np.arange(M))
+    fuera = ~np.isfinite(lq0)
     pa = Pa0["p"].astype(np.float64)
     ped = Pa0["pedido"]
     cortes = _cortes(np.asarray(Pa0["tramo"]), np.asarray(Pa0["j"]))
     an = ancho_filtro(con(None, ent), None)
-    out: dict = {"ancho_gf": an, "variantes": list(variantes)}
+    a_cero = np.minimum(pa, np.exp(lq0.astype(np.float64))).sum(1)
+    out: dict = {"ancho_gf": an, "variantes": list(variantes),
+                 "cero": {"aceptacion": float(a_cero.mean()),
+                          "posiciones": M, "pedidos": int(len(np.unique(ped)))}}
     for modo in ("G0", "GF"):
         acep, res = {}, {}
         for nom, cols in variantes.items():
@@ -2918,6 +2921,9 @@ def _capas_nuevas(a, pos: dict, XN: np.ndarray, ent: np.ndarray, ap: np.ndarray,
             res[nom]["contra_17"] = {
                 c: dif_pareada(acep[nom][m_], acep["17"][m_], ped[m_])
                 for c, m_ in cortes.items() if m_.sum() > 1}
+        res["17"]["contra_cero"] = {
+            c: dif_pareada(acep["17"][m_], a_cero[m_], ped[m_])
+            for c, m_ in cortes.items() if m_.sum() > 1}
         out[modo] = res
     return out
 
@@ -3006,7 +3012,12 @@ def nuevas(a, salida: pathlib.Path) -> dict:
                   + ("" if "contra_17" not in x else
                      " - 17: " + ", ".join(f"{c} {_ic_txt(v)}"
                                            for c, v in x["contra_17"].items()))
-                  for n, x in res.items()))
+                  for n, x in res.items() if isinstance(x, dict)))
+        c0 = r["capas"]["cero"]
+        _fila(f"nuevas capa {modo} cero: en los mismos apartados ({c0['posiciones']} "
+              f"posiciones, {c0['pedidos']} pedidos) sin capa {c0['aceptacion']:.4f}; "
+              "17 - cero: " + ", ".join(f"{c} {_ic_txt(v)}" for c, v in
+                                        res["17"]["contra_cero"].items()))
     r["segundos"] = round(time.time() - t0, 1)
     (salida / "nuevas.json").write_text(json.dumps(r, indent=1, default=float))
     return r
