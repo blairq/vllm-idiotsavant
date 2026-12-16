@@ -1834,14 +1834,17 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
                "decaimiento": [1.0, float("nan"), 0.0]},
               {"tipo": "memoria", "tramos": [3], "beta": [1.0] * P},
               {"tipo": "memoria", "tramos": [0], "forma": "otra"},
-              {"tipo": "memoria", "tramos": [0], "vida": -1.0}):
+              {"tipo": "memoria", "tramos": [0], "vida": -1.0},
+              {"tipo": "memoria", "tramos": [0], "siembra": -1},
+              {"tipo": "memoria", "tramos": [0], "siembra": 2.5}):
         assert "rechazo" in a_los_dos(o), o
     assert rangos[0].suma() == suma0
     r = a_los_dos({"tipo": "memoria", "tramos": [2], "beta": [9.0, 2.0, 0.0],
                    "decaimiento": [16.0, 0.0, 5000.0], "forma": "lista",
-                   "vida": 100000.0, "id": "b1"})
+                   "vida": 100000.0, "siembra": 5000, "id": "b1"})
     assert r["despues"]["recortados"] == {"beta": [0], "decaimiento": [2],
-                                          "forma": [], "vida": [0]}
+                                          "forma": [], "vida": [0], "siembra": [0]}
+    assert r["tablas"]["siembra_tramo"] == [0, 0, opciones.MEMORIA_N_MAX]
     assert r["tablas"]["beta_tramo"][2] == [8.0, 2.0, 0.0]
     assert r["tablas"]["decaimiento_tramo"][2] == [16.0, 0.0, 2048.0]
     assert r["tablas"]["forma_tramo"] == ["decae", "decae", "lista"]
@@ -1865,10 +1868,20 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
     assert rangos[0].suma() == suma0 == rangos[1].suma()
     a_los_dos({"tipo": "memoria", "tramos": [0, 1], "beta": [3.0] * P,
                "forma": "plana", "vida": 50})
+    # agregar con la siembra (la misma en los tres tramos): el vivo siembra las
+    # ultimas palabras distintas del prompt, el control no; igual en los dos rangos
+    a_los_dos({"tipo": "memoria", "tramos": [0, 1, 2], "siembra": 4})
+    for v in rangos:
+        v.agregar(1, viv1, [11, 12, 13, 12, 14, 15], 6, _sp())
+        v.agregar(2, con, [11, 12, 13, 12, 14, 15], 6, _sp())
+    assert m0.ventana(1)[0] == [13, 12, 14, 15] and m0.ventana(2)[0] == []
+    for a_ in ("ids", "ult", "punt"):   # las ranuras 1 y 2, iguales en los dos
+        assert torch.equal(getattr(m0, a_)[1:3], getattr(rangos[1].mem, a_)[1:3]), a_
     r = a_los_dos({"tipo": "neutro"})
     assert r["despues"]["beta_tramo"] == [[0.0] * P] * NT
     assert r["despues"]["forma_tramo"] == ["decae"] * NT
     assert r["tablas"]["vida_tramo"] == [0.0] * NT
+    assert r["tablas"]["siembra_tramo"] == [0] * NT
     rangos[0].armar()
     assert not m0.beta_req.any() and not m0.dec_req.any() and not m0.vida_req.any()
     from vllm.idiotsavant.vivo import rutas
@@ -1881,7 +1894,8 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
     for malo in ({"tramo": 0}, {"tramo": 0, "decaimiento": [-1]},
                  {"tramo": 0, "beta": []}, {"tramo": 0, "beta": [True]},
                  {"tramo": 0, "forma": "x"}, {"tramo": 0, "vida": -2},
-                 {"tramo": 0, "vida": True}):
+                 {"tramo": 0, "vida": True}, {"tramo": 0, "siembra": -1},
+                 {"tramo": 0, "siembra": 1.5}):
         with pytest.raises(ValueError):
             rutas.ORDENES["memoria"](malo)
     fila(f"vivo memoria ok  N={N} P={P}: ventana = ultimas palabras distintas de lo "
@@ -1889,6 +1903,75 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
          "puntaje; vuelta de un desalojo; cuentas aceptada/rechazo (emitidas, en "
          "ventana, en 16, con beta, cota de por beta); beta, decaimiento, forma y vida "
          "con recorte, deshacer y neutro")
+
+
+def test_memoria_siembra_y_lista():
+    """Siembra (``memoria.reiniciar`` con el prompt): las ultimas palabras distintas
+    del prompt, sin tokens agregados del tokenizador, con la ultima aparicion en
+    negativo (mas viejas que lo emitido) y puntaje 1; despues lo emitido las renueva
+    con la distancia desde el prompt; el peso decae con esa distancia; lo emitido al
+    volver de un desalojo va primero y la siembra no pasa de N; el grupo de control
+    no siembra. ``lista``: palabras, llenas, caidas y sembradas al reiniciar la
+    ranura, y los pedidos abiertos en ``resumen``."""
+    from vllm.idiotsavant.vivo import memoria, opciones
+
+    N = 32
+    m = memoria.Memoria(4, 3, N, torch.device("cpu"))
+    FIN, PIENSA = opciones.FIN, opciones.ABRE_PENSAR
+    m.reiniciar(1, [], prompt=[5, FIN, 7, 5, 9, PIENSA, 9], siembra=3, grupo=0)
+    assert m.ventana(1) == ([7, 5, 9], [-5, -4, -1], [1.0, 1.0, 1.0])
+    assert int(m.largo[1]) == 0
+    # peso con decaimiento 4: d = largo - 1 - ult (7: 4 -> beta / 2)
+    m.beta_req[1] = 2.0
+    m.dec_req[1] = 4.0
+    m.forma_req[1] = 1
+    _, _, ids, w = m.pesos(torch.tensor([1, 1, 1], dtype=torch.int32))
+    pesos = dict(zip(ids[0].tolist(), w[0].tolist()))
+    assert pesos[7] == 1.0 and pesos[9] == 2.0 and abs(pesos[5] - 2 * 2 ** -0.75) < 1e-6
+    # lo emitido: 9 se renueva (d = 1 desde el prompt), 11 entra
+    m.vida_req[1] = 10.0
+    cero = torch.zeros(5, dtype=torch.int32)
+    m.anotar(torch.tensor([1], dtype=torch.int32), torch.tensor([[9, 11, 0, 0]]),
+             torch.tensor([2], dtype=torch.int32), cero, cero)
+    ids_, ult, punt = m.ventana(1)
+    assert ids_ == [7, 5, 9, 11] and ult == [-5, -4, 0, 1]
+    assert abs(punt[2] - (2 ** -0.1 + 1)) < 1e-6 and punt[3] == 1.0
+    # vuelta de un desalojo: lo emitido primero; la siembra no pasa de N
+    gen = list(range(100, 140))
+    m.reiniciar(2, gen, prompt=[1, 2, 3], siembra=5, grupo=0)
+    ids_, ult, _ = m.ventana(2)
+    assert ids_ == gen[-N:] and ult == list(range(40 - N, 40))
+    m.reiniciar(2, gen[:30], prompt=[1, 2, 3, 2], siembra=5, grupo=0)
+    ids_, ult, _ = m.ventana(2)
+    assert ids_ == [3, 2] + gen[:30] and ult[:2] == [-2, -1]   # 30 + 2 = N
+    # control no siembra; la siembra se recorta a N
+    m.siembra[:] = [3, 0, 4000]
+    assert m.siembra_de(opciones.CONTROL, 0) == 0
+    assert m.siembra_de(opciones.VIVO, 0) == 3 and m.siembra_de(opciones.VIVO, 2) == N
+
+    # lista: 40 palabras distintas en una ventana de 32 -> 8 caidas, llena
+    m2 = memoria.Memoria(4, 3, N, torch.device("cpu"))
+    m2.reiniciar(3, [], prompt=[1, 2], siembra=2, grupo=opciones.VIVO)
+    m2.reiniciar(0, [], grupo=opciones.CONTROL)
+    toks = list(range(200, 238))
+    for i in range(0, len(toks), 4):
+        tr = toks[i:i + 4]
+        m2.anotar(torch.tensor([3], dtype=torch.int32),
+                  torch.tensor([tr + [0] * (4 - len(tr))]),
+                  torch.tensor([len(tr)], dtype=torch.int32), cero, cero)
+    assert int(m2.caidas[3]) == 40 - N
+    res = m2.resumen()["lista"]
+    assert res["campos"] == list(memoria.LISTA)
+    assert res["vivo"]["abiertos"] == [1, N, 1, 8, 2]
+    assert res["control"]["abiertos"] == [1, 0, 0, 0, 0]
+    m2.reiniciar(3, [], grupo=opciones.VIVO)   # el pedido siguiente cierra el anterior
+    res = m2.resumen()["lista"]
+    assert res["vivo"]["cerrados"] == [1, N, 1, 8, 2]
+    assert res["vivo"]["abiertos"] == [1, 0, 0, 0, 0]
+    fila(f"vivo memoria siembra ok  N={N}: ultimas palabras distintas del prompt sin "
+         "tokens agregados, ultima aparicion en negativo, peso por distancia, "
+         "renovadas por lo emitido; desalojo primero lo emitido; control sin "
+         "siembra; lista con palabras, llenas, caidas y sembradas")
 
 
 def test_memoria_kernels_interprete():
@@ -1914,8 +1997,13 @@ def test_memoria_kernels_interprete():
         m_.forma_req.copy_(torch.tensor([1, 1, 2, 0, 0], dtype=torch.int32))
         m_.vida_req.copy_(torch.tensor([0.0, 0.0, 7.0, 30.0, 0.0]))
 
+    # el pedido 0 arranca con siembra del prompt (las del prompt van en negativo)
+    prompt = torch.randint(0, V, (60,), generator=g).tolist() + [248046]
+    for m_ in (ref, ker):
+        m_.reiniciar(0, [], prompt=prompt, siembra=20, grupo=0)
+
     def igual(paso):
-        for a in ("ids", "ult", "largo", "cuentas", "cand_req"):
+        for a in ("ids", "ult", "largo", "cuentas", "cand_req", "caidas"):
             assert torch.equal(getattr(ref, a), getattr(ker, a)), (paso, a)
         assert torch.allclose(ref.punt, ker.punt, rtol=1e-5, atol=0.0), paso
 
@@ -1936,6 +2024,7 @@ def test_memoria_kernels_interprete():
         igual(f"anotar {paso}")
     assert int(ref.cuentas[..., 4].sum()) > 0 and int(ref.cuentas[..., 1].sum()) > 0
     assert int((ref.ids[:4] >= 0).sum(1).max()) == N     # hubo desalojos
+    assert int(ref.caidas.sum()) > 0
 
     # empujar: logits float32 (el kernel no depende del tipo); filas de los pedidos
     # 0 y 2, uno sin beta (1) y relleno (R x P filas, como en la cabeza)

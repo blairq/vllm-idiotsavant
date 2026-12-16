@@ -26,7 +26,9 @@ A2 (actuadores, misma clave de administrador):
   ``VLLM_Q4_VIVO_TOPE_NORMA``; rechazada si un tramo la usa con alfa > 0.
 * ``POST /vivo/neutro``: alfa 0, tau 1, minp 1 y beta 0 en todo (la vuelta atras).
 * ``POST /vivo/memoria`` ``{"tramo"|"tramos", "beta"?: [P], "decaimiento"?: [P],
-  "forma"?: "plana"|"decae"|"lista", "vida"?: x}``: empujon de la memoria corta,
+  "forma"?: "plana"|"decae"|"lista", "vida"?: x, "siembra"?: n}``: empujon de la
+  memoria corta (``siembra``: ultimas palabras distintas del prompt con las que
+  arranca la lista de cada pedido nuevo del grupo vivo, por tramo, 0 sin siembra),
   beta y decaimiento por posicion (beta recorta a [0; 8]; decaimiento, vida media en
   tokens, 0 = plano, recorta a [0; 2048]), forma del peso y vida del puntaje por
   palabra (tokens, 0 = sin memoria de repeticiones) por tramo; solo con
@@ -168,10 +170,16 @@ def _validar_memoria(cuerpo: dict) -> dict:
         if _numero(cuerpo["vida"], "vida") < 0:
             raise ValueError(f"vida {cuerpo['vida']!r}: va >= 0")
         orden["vida"] = cuerpo["vida"]
+    if cuerpo.get("siembra") is not None:
+        s = cuerpo["siembra"]
+        if isinstance(s, bool) or not isinstance(s, int) or s < 0:
+            raise ValueError(f"siembra {s!r}: va un entero >= 0")
+        orden["siembra"] = s
     if len(orden) == 2:
         raise ValueError(f"va beta (0 a {opciones.BETA_MAX}) y/o decaimiento "
                          "(tokens de vida media; 0 plano) por posicion, forma "
-                         f"({'/'.join(opciones.FORMAS)}) y/o vida (tokens) por tramo")
+                         f"({'/'.join(opciones.FORMAS)}), vida (tokens) y/o siembra "
+                         "(palabras del prompt) por tramo")
     return orden
 
 

@@ -706,6 +706,9 @@ def cuerpos(a: argparse.Namespace, neutros: bool = False) -> list[tuple[str, dic
                 raise SystemExit(f"--{campo} {t!r}: va TRAMO=valor")
             out.append(("memoria", {"tramo": tramo.strip(),
                                     campo: neutro if neutros else leer(val.strip())}))
+    if getattr(a, "siembra", None) is not None:
+        out.append(("memoria", {"tramos": [0, 1, 2],
+                                "siembra": 0 if neutros else int(a.siembra)}))
     return out
 
 
@@ -847,7 +850,8 @@ def _ajenos(antes: dict, despues: dict) -> int:
 
 def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
           etiqueta: str, semilla: int = 4321, por_pedido: bool = False,
-          solo: set[str] | None = None) -> dict:
+          solo: set[str] | None = None,
+          dados: dict[str, tuple[dict, dict]] | None = None) -> dict:
     """Cada caso con cada id de cada grupo, de a uno, con semilla fija (con
     ``por_pedido``, distinta para el j-esimo id de cada grupo: la misma serie en
     los dos grupos). Devuelve {(grupo, caso, id): {huella, tg, tramo: (pasos,
@@ -865,8 +869,9 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                 # (misma semilla e id) hasta que el intervalo sea solo suyo.
                 for intento in range(1, 6):
                     antes = vivo_carga.metricas(URL)
-                    r, motivo = vivo_carga.un_pedido(URL, k, caso, base + i,
-                                                     cabeceras={"X-Request-Id": x})
+                    r, motivo = vivo_carga.un_pedido(
+                        URL, k, caso, base + i, cabeceras={"X-Request-Id": x},
+                        cuerpo_caso=(dados or {}).get(caso))
                     despues = vivo_carga.metricas(URL)
                     ajenos = _ajenos(antes, despues)
                     if not ajenos:
@@ -1145,6 +1150,101 @@ def cuentas_memoria(p: Panel, nombre: str, antes: dict, despues: dict) -> bool:
     return ok
 
 
+def _lista(antes: dict, despues: dict, grupo: str) -> dict:
+    """Lo de ``lista`` de ``/vivo/estado`` ``memoria`` de los pedidos cerrados en el
+    intervalo (mas los que siguen abiertos al final, menos los que ya estaban
+    abiertos al principio, que se cierran en el intervalo), por campo."""
+    la, ld = antes.get("lista", {}), despues.get("lista", {})
+    campos = ld.get("campos", [])
+    cero = [0] * len(campos)
+    ca = la.get(grupo, {}).get("cerrados", cero)
+    aa = la.get(grupo, {}).get("abiertos", cero)
+    cd = ld.get(grupo, {}).get("cerrados", cero)
+    ad = ld.get(grupo, {}).get("abiertos", cero)
+    return {c: cd[i] - ca[i] + ad[i] - aa[i] for i, c in enumerate(campos)}
+
+
+def fase_siembra(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
+                 P: int) -> int:
+    """Conversacion de agente (``vivo_carga.conversacion``: 8 vueltas, salidas
+    cortas, cada prompt con las vueltas anteriores), solo grupo vivo, mismas
+    semillas, tres pasadas: beta 0; beta plana (``--beta`` o 1/1/2 por tramo
+    pensamiento/respuesta/herramienta en todas las posiciones) sin siembra; la
+    misma con ``--siembra``; un id solo. Aceptados por paso total y por tramo,
+    tok/s y la lista al cerrar cada pedido (palabras, llenas, caidas, sembradas).
+    Con ``--captura``, al final los casos largos (``--pedidos`` ids) con beta plana,
+    sin siembra, capturados."""
+    if a.siembra is None or a.siembra <= 0:
+        raise SystemExit("--fase siembra va con --siembra N (N > 0)")
+    vueltas = vivo_carga.conversacion()
+    casos = [f"vuelta{i + 1}" for i in range(len(vueltas))]
+    dados = dict(zip(casos, vueltas))
+    uno = {"vivo": viv[:1]}
+
+    def beta_plana() -> None:
+        if a.beta:
+            for _, cuerpo in cuerpos(a):
+                if "beta" in cuerpo:
+                    orden(p, k, "memoria", cuerpo)
+        else:
+            for t, b in enumerate((1.0, 1.0, 2.0)):
+                orden(p, k, "memoria", {"tramos": [t], "beta": [b] * P})
+        orden(p, k, "memoria", {"tramos": [0, 1, 2], "forma": "plana"})
+
+    pasadas = (("beta 0", []), ("plana", [beta_plana]),
+               (f"siembra {a.siembra}", [beta_plana, lambda: orden(
+                   p, k, "memoria", {"tramos": [0, 1, 2], "siembra": a.siembra})]))
+    malos, res = 0, {}
+    for nombre, poner in pasadas:
+        p.etapa(nombre, 300)
+        orden(p, k, "neutro", {})
+        for f in poner:
+            f()
+        est = http("/vivo/estado", k)
+        p.anotar(f"ordenes      {nombre}: beta {json.dumps(est.get('beta_tramo'))} "
+                 f"forma {json.dumps(est.get('forma_tramo'))} siembra "
+                 f"{json.dumps(est.get('siembra_tramo'))}")
+        antes = est["memoria"]
+        t = tanda(p, k, uno, casos, nombre, por_pedido=True, dados=dados)
+        orden(p, k, "neutro", {})
+        # cierra el ultimo pedido en la lista (su ranura la reinicia el siguiente:
+        # se cuenta como abierto)
+        despues = http("/vivo/estado", k)["memoria"]
+        malos += sum(1 for v in t.values() if v["mal"])
+        res[nombre] = t
+        m = _medida(t, lambda x: True)
+        p.anotar(f"aceptados    {nombre}: {m['acept_paso']:.3f} por paso, "
+                 f"{m['tok_s']:.1f} tok/s, {m['tokens']} tokens, entrada minima "
+                 f"{m['entrada']}")
+        p.anotar(f"por tramo    {nombre}: {_por_tramo(t, 'vivo')}")
+        li = _lista(antes, despues, "vivo")
+        p.anotar(f"lista        {nombre}: {li.get('pedidos', 0)} pedidos, palabras "
+                 f"{li.get('palabras', 0)}, llenas {li.get('llenas', 0)}, caidas "
+                 f"{li.get('caidas', 0)}, sembradas {li.get('sembradas', 0)}")
+    (SALIDA / "memoria_siembra.json").write_text(json.dumps(
+        {n: {"|".join(x): v for x, v in t.items()} for n, t in res.items()},
+        ensure_ascii=False))
+    if a.captura:
+        # casos largos con beta plana y sin siembra, capturados (para el juez)
+        p.etapa("largos captura", 600)
+        orden(p, k, "neutro", {})
+        beta_plana()
+        captura(p, k, "iniciar", a.captura)
+        est = http("/vivo/estado", k)
+        t = tanda(p, k, {"vivo": viv}, CASOS_MEMORIA, "largos", por_pedido=True)
+        time.sleep(3)
+        captura(p, k, "parar")
+        orden(p, k, "neutro", {})
+        malos += sum(1 for v in t.values() if v["mal"])
+        m = _medida(t, lambda x: True)
+        p.anotar(f"aceptados    largos beta plana: {m['acept_paso']:.3f} por paso, "
+                 f"{m['tok_s']:.1f} tok/s, {m['tokens']} tokens")
+        p.anotar(f"por tramo    largos beta plana: {_por_tramo(t, 'vivo')}")
+        p.anotar(f"captura      corrida {est.get('carpeta')} (casos largos, beta "
+                 "plana, siembra 0)")
+    return malos
+
+
 def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     """Memoria corta en el engine (pedidos de a uno, ids fijos por grupo, misma
     semilla; casos largos de ``vivo_carga.casos_largos``: contexto de agente >= 5
@@ -1193,6 +1293,11 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
         raise SystemExit("--fase con va con el engine subido con --memoria N")
     N = int(est["memoria"].get("N"))
     p.anotar(f"memoria      {N} palabras de ventana; beta {est.get('beta_tramo')}")
+    if a.fase == "siembra":
+        malos = fase_siembra(a, p, k, viv, P)
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
+        return
     if a.fase == "beta":
         # una pasada con beta en el grupo vivo; contra el neutro (memoria_con.json)
         # y las pasadas con beta de otros N, en los mismos pedidos
@@ -1217,7 +1322,7 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
                      f"segunda {h2} ({cual(h2)}); con {hc}, hoy {hh}")
         p.etapa("beta", 900)
         for _, cuerpo in cuerpos(a):
-            if {"beta", "decaimiento", "forma", "vida"} & cuerpo.keys():
+            if {"beta", "decaimiento", "forma", "vida", "siembra"} & cuerpo.keys():
                 orden(p, k, "memoria", cuerpo)
         t = tanda(p, k, {"vivo": viv}, CASOS_MEMORIA, "beta", por_pedido=True)
         orden(p, k, "neutro", {})
@@ -1250,7 +1355,7 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     if not a.beta:
         orden(p, k, "memoria", {"tramos": [0, 1, 2], "beta": [a.beta_valor] * P})
     for _, cuerpo in cuerpos(a):
-        if {"beta", "decaimiento", "forma", "vida"} & cuerpo.keys():
+        if {"beta", "decaimiento", "forma", "vida", "siembra"} & cuerpo.keys():
             orden(p, k, "memoria", cuerpo)
     est = http("/vivo/estado", k)
     p.anotar(f"beta         {json.dumps(est.get('beta_tramo'))} decaimiento "
@@ -1757,7 +1862,8 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
              f"aislado con bwrap: escribe solo en {raiz}; eventos en {base})")
     # tau y multiplicador de min_p del grupo vivo por tramo antes de la sesion (el
     # control queda en 1); al final, neutro
-    beta = bool(a.beta or a.decaimiento or a.forma or a.vida)
+    beta = bool(a.beta or a.decaimiento or a.forma or a.vida
+                or a.siembra is not None)
     tocar = bool(a.tau or a.minp or beta)
     alternar = int(a.alternar_minutos or 0)
     if alternar and not tocar:
@@ -2223,14 +2329,19 @@ def main() -> None:
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
                                      "opencode", "actuadores", "guardia", "clave",
                                      "cortar", "memoria"))
-    ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta"),
+    ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta", "siembra"),
                     default="con",
                     help="memoria: con (engine con --memoria; primero), hoy (engine "
                          "sin la memoria, la referencia y la comparacion), comparar "
-                         "(los dos archivos, sin engine) o beta (engine con --memoria "
+                         "(los dos archivos, sin engine), beta (engine con --memoria "
                          "N: primeros pedidos en frio en neutro dos veces y una "
                          "pasada con beta del grupo vivo contra el neutro y los otros "
-                         "N)")
+                         "N) o siembra (conversacion de agente de 8 vueltas cortas, "
+                         "grupo vivo: beta 0, beta plana, beta plana con --siembra)")
+    ap.add_argument("--siembra", type=int,
+                    help="opencode y memoria: palabras distintas del final del prompt "
+                         "con las que arranca la lista de cada pedido nuevo del grupo "
+                         "vivo, en los tres tramos (0 sin siembra; al final, 0)")
     ap.add_argument("--beta-valor", type=float, default=2.0,
                     help="memoria: beta en todos los tramos y posiciones del grupo "
                          "vivo para la carga corta")

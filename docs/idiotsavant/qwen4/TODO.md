@@ -448,6 +448,16 @@ DFlash2 hoy es error al arrancar (`prefijo_q4.motivos`). Lo que falta, en orden:
    del trozo en el mismo paso del trozo (si fuera al paso siguiente, el borde del
    acierto cambiaría bits). La prueba que cierra es `prefijo_turnos_q4.py dflash`.
 
+## Borrador vivo: la caché de prefijos cambia la salida (15-12, anotado)
+
+- Comportamiento del engine, no de la memoria corta: el mismo pedido (misma semilla,
+  mismo id, beta 0) sale con una huella o con otra según el estado de la caché de
+  prefijos. Fila `frio` de `vivo_engine memoria --fase beta` (N=512): `modulo`, la
+  primera vez tras el arranque, da la huella de `--fase hoy`; la repetición, la de
+  `--fase con`; `razonar`, las dos veces la de hoy. Las dos huellas distintas de la
+  fase hoy contra la con vienen de ahí: comparar fases siempre con la caché en el
+  mismo estado (o mirando solo pedidos repetidos).
+
 ## Borrador vivo: costo de la captura (15-12, medido, sin arreglar)
 
 - `carga --minutos 5` en el mismo arranque, captura 0 contra captura 1: chat 341,5 →

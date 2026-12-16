@@ -390,7 +390,8 @@ class Vivo:
         self.tau_req[req_index] = 1.0
         self.minp_req[req_index] = 1.0
         if self.mem is not None:
-            self.mem.reiniciar(req_index, ids[prompt_len:])
+            self.mem.reiniciar(req_index, ids[prompt_len:], prompt=ids[:prompt_len],
+                               siembra=self.mem.siembra_de(g, t), grupo=g)
         self.grupo_np[req_index] = g
         sp = sampling_params
         extra = getattr(sp, "extra_args", None) or {}

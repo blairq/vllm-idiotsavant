@@ -74,7 +74,7 @@ def registrar_kernel(req_ptr, ids_ptr, val_ptr, cand_ptr, vreq_ptr, P,
 @triton.jit
 def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                   cand_ptr, val_ptr, beta_ptr, dec_ptr, forma_ptr, vida_ptr,
-                  ids_ptr, ult_ptr, punt_ptr, largo_ptr, cuentas_ptr,
+                  ids_ptr, ult_ptr, punt_ptr, largo_ptr, cuentas_ptr, caidas_ptr,
                   KMAX, P, N, NT, NG,
                   TOPE: tl.constexpr, K: tl.constexpr, BLOCK_N: tl.constexpr,
                   BLOCK_P: tl.constexpr):
@@ -127,6 +127,7 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
         tl.store(cand_ptr + (r * P + poffs) * K, -1, mask=poffs < P)
         # ventana: cada emitida renueva su palabra o entra en lugar de la vacia o de
         # la de menor puntaje decaido (empate: la menos reciente)
+        caidas = largo * 0
         for j in range(0, ns):
             tok = tl.load(smp + j).to(tl.int32)
             gi = largo + j
@@ -143,6 +144,8 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
             minimo = tl.min(clave, 0)
             reciente = tl.where(m & (clave == minimo), wult, 2147483647)
             s = tl.argmin(reciente, 0)
+            ocupado = tl.max((m & (offs == s) & (wid >= 0)).to(tl.int32), 0) > 0
+            caidas += ((~hallada) & ocupado).to(tl.int64)
             sel = tl.where(hallada, hit, offs == s)
             wid = tl.where(sel, tok, wid)
             wpunt = tl.where(sel, tl.where(hallada, renovado, 1.0), wpunt)
@@ -151,3 +154,4 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
         tl.store(ult_ptr + r * N + offs, wult, mask=m)
         tl.store(punt_ptr + r * N + offs, wpunt, mask=m)
         tl.store(largo_ptr + r, largo + ns)
+        tl.store(caidas_ptr + r, tl.load(caidas_ptr + r) + caidas)

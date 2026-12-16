@@ -209,6 +209,66 @@ def casos_largos() -> dict[str, tuple[dict, dict]]:
     }
 
 
+CONVERSACION_SALIDA = 400
+
+
+def _llamada(i: int, nombre: str, args: dict, resultado: str) -> list[dict]:
+    ident = f"call_c{i}"
+    return [{"role": "assistant", "content": "", "tool_calls": [
+        {"id": ident, "type": "function",
+         "function": {"name": nombre, "arguments": json.dumps(args)}}]},
+        {"role": "tool", "tool_call_id": ident, "content": resultado}]
+
+
+@functools.cache
+def conversacion() -> list[tuple[dict, dict]]:
+    """Ocho vueltas de agente con salidas cortas (hasta ``CONVERSACION_SALIDA``
+    tokens: una llamada a una herramienta o un cambio chico), como opencode: el
+    prompt de cada vuelta lleva las anteriores. Lo previo de cada vuelta es fijo
+    (llamadas y resultados armados aca, archivos en ``CONTEXTO_COMMIT``), asi dos
+    fases mandan lo mismo; solo lo que responde el modelo en cada vuelta cambia."""
+    leer = _leido
+    tarea = ("In vllm/idiotsavant/vivo/memoria.py, `leer_orden` should reject a "
+             "`vida` given as a string with a clear message. Make the smallest "
+             "change. Use the tools; keep every answer short.")
+    previo: list[list[dict]] = [
+        [],
+        leer(["vllm/idiotsavant/vivo/opciones.py"]),
+        leer(["vllm/idiotsavant/vivo/memoria.py"]),
+        _llamada(3, "edit_file", {
+            "path": "vllm/idiotsavant/vivo/memoria.py",
+            "old_string": "        if isinstance(x, bool) or not isinstance(x, int | "
+                          "float) or not (",
+            "new_string": "        if isinstance(x, str):\n            raise "
+                          "ValueError(f\"vida {x!r}: va un numero, no texto\")\n"
+                          "        if "
+                          "isinstance(x, bool) or not isinstance(x, int | float) or "
+                          "not ("}, "ok: 1 replacement"),
+        _llamada(4, "bash", {"command": "python -m pytest -q "
+                             "tests/idiotsavant/test_vivo_cpu.py -k memoria"},
+                 "....F\nFAILED test_memoria_ordenes - AssertionError: assert "
+                 "'vida' in str(e)\n1 failed, 4 passed in 3.12s"),
+        [{"role": "user", "content": "The test expects the word 'vida' first in "
+          "the message and the same wording as the other errors. Fix it."}],
+        leer(["vllm/idiotsavant/vivo/rutas.py"]),
+        [*_llamada(7, "edit_file", {
+            "path": "vllm/idiotsavant/vivo/rutas.py",
+            "old_string": "orden[\"vida\"] = cuerpo[\"vida\"]",
+            "new_string": "orden[\"vida\"] = cuerpo[\"vida\"]  # validated later"},
+            "ok: 1 replacement"),
+         {"role": "user", "content": "Now summarize all the changes in three "
+          "short bullet points and propose a one-line commit message."}],
+    ]
+    vueltas, msgs = [], [{"role": "system", "content": SISTEMA_AGENTE},
+                         {"role": "user", "content": tarea}]
+    for extra in previo:
+        msgs = [*msgs, *extra]
+        vueltas.append(({"messages": msgs, "tools": HERRAMIENTAS_AGENTE,
+                         "tool_choice": "auto", "reasoning_effort": "low",
+                         "max_tokens": CONVERSACION_SALIDA}, AGENTE))
+    return vueltas
+
+
 def leer_clave(ruta: pathlib.Path) -> str:
     for linea in ruta.read_text().splitlines():
         m = re.match(r"\s*VLLM_API_KEY=(.*)", linea)
@@ -292,9 +352,15 @@ def pedir(url: str, clave: str, cuerpo: dict, tope: float,
 
 def un_pedido(url: str, clave: str, caso: str, semilla: int,
               modelo: str = "q4", tope: float = 600,
-              cabeceras: dict | None = None) -> tuple[dict, list[str]]:
-    largo = caso not in CASOS
-    base, muestreo = casos_largos()[caso] if largo else CASOS[caso]
+              cabeceras: dict | None = None,
+              cuerpo_caso: tuple[dict, dict] | None = None) -> tuple[dict, list[str]]:
+    """``cuerpo_caso``: (cuerpo, muestreo) dado (las vueltas de ``conversacion``;
+    sin los minimos de entrada y salida de los casos largos)."""
+    largo = cuerpo_caso is None and caso not in CASOS
+    if cuerpo_caso is not None:
+        base, muestreo = cuerpo_caso
+    else:
+        base, muestreo = casos_largos()[caso] if largo else CASOS[caso]
     cuerpo = {**base, **muestreo, "model": modelo, "stream": True,
               "stream_options": {"include_usage": True}, "seed": semilla}
     antes = metricas(url)

@@ -58,6 +58,7 @@ POSICIONES_MAX = 16
 CANDIDATOS = 16
 
 # Tokens del Qwen4 que mueven el tramo.
+ESPECIALES = 248044      # desde aca, los tokens agregados del tokenizador
 ABRE_PENSAR = 248068     # <think> (lo pone la plantilla en el prompt)
 CIERRA_PENSAR = 248069   # </think>
 ABRE_HERRAMIENTA = 248058  # <tool_call>
