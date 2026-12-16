@@ -209,6 +209,69 @@ def casos_largos() -> dict[str, tuple[dict, dict]]:
     }
 
 
+# Casos extra largos (``vivo_engine memoria --extra``): pensar el diseno Y escribir
+# codigo largo, con el esfuerzo y el muestreo del agente ``build`` de opencode del
+# duenio (proveedor ``llm_saitama_primary`` de ~/.config/opencode/opencode.jsonc:
+# reasoning_effort high, thinking_token_budget 8192, temperature 1.0, top_p 0.95,
+# top_k 20, min_p 0.08, presence_penalty 0.5, repetition_penalty 1.05).
+EXTRA_MAX = 10000
+EXTRA_MIN = 6000
+EXTRA_TRAMO_MIN = 1500
+BUILD = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.08,
+         "presence_penalty": 0.5, "repetition_penalty": 1.05,
+         "frequency_penalty": 0.0}
+BUILD_ESFUERZO = "high"
+BUILD_PRESUPUESTO = 8192
+
+
+@functools.cache
+def casos_extra() -> dict[str, tuple[dict, dict, str]]:
+    """(cuerpo, muestreo, tramo del codigo) de los casos extra largos: el pedido
+    obliga a pensar el diseno y despues a escribir varios archivos completos, en la
+    respuesta (``extra_respuesta``) o con llamadas a write_file
+    (``extra_herramienta``); salida de 6 a 10 mil tokens."""
+    escribir = [h for h in HERRAMIENTAS_AGENTE
+                if h["function"]["name"] == "write_file"]
+    rutas = ["vllm/idiotsavant/vivo/memoria.py",
+             "vllm/idiotsavant/vivo/opciones.py"]
+
+    def caso(pedido, herramientas):
+        msgs = [{"role": "system", "content": SISTEMA_AGENTE},
+                {"role": "user", "content": "Read the files you need first."},
+                *_leido(rutas), {"role": "user", "content": pedido}]
+        cuerpo = {"messages": msgs,     # como lo manda opencode
+                  "chat_template_kwargs": {"reasoning_effort": BUILD_ESFUERZO},
+                  "thinking_token_budget": BUILD_PRESUPUESTO,
+                  "max_tokens": EXTRA_MAX}
+        if herramientas:
+            cuerpo.update(tools=herramientas, tool_choice="auto")
+        return cuerpo, BUILD
+
+    plan = ("First think carefully about the design: data structures, invariants, "
+            "edge cases and how the pieces fit (take your time). Then implement "
+            "it. ")
+    return {
+        "extra_respuesta": (*caso(
+            plan + "Write a complete standalone Python package `lista_lab` that "
+            "reimplements the short memory you just read in pure NumPy, with a "
+            "token-stream simulator and a benchmark CLI. Files: lista_lab/"
+            "__init__.py, lista_lab/core.py, lista_lab/kernels_ref.py, lista_lab/"
+            "sim.py, lista_lab/bench.py, lista_lab/cli.py, tests/test_core.py (at "
+            "least 40 tests) and tests/test_sim.py. Do not call tools: answer with "
+            "every file in full, each in its own fenced code block preceded by its "
+            "path, with no placeholders.", None), "respuesta"),
+        "extra_herramienta": (*caso(
+            plan + "Create the package `lista_tools` with the write_file tool, ONE "
+            "call per file, each with the complete content: lista_tools/__init__."
+            "py, lista_tools/store.py (three independent per-section lists with "
+            "quota and eviction), lista_tools/boost.py (logit boost with max over "
+            "lists), lista_tools/report.py (statistics and JSON/text output), "
+            "lista_tools/cli.py (argparse with subcommands) and tests/"
+            "test_store.py (at least 30 tests). No placeholders.", escribir),
+            "herramienta"),
+    }
+
+
 CONVERSACION_SALIDA = 400
 
 
@@ -356,9 +419,12 @@ def un_pedido(url: str, clave: str, caso: str, semilla: int,
               cuerpo_caso: tuple[dict, dict] | None = None) -> tuple[dict, list[str]]:
     """``cuerpo_caso``: (cuerpo, muestreo) dado (las vueltas de ``conversacion``;
     sin los minimos de entrada y salida de los casos largos)."""
-    largo = cuerpo_caso is None and caso not in CASOS
+    extra = cuerpo_caso is None and caso.startswith("extra_")
+    largo = cuerpo_caso is None and caso not in CASOS and not extra
     if cuerpo_caso is not None:
         base, muestreo = cuerpo_caso
+    elif extra:
+        base, muestreo, tramo_codigo = casos_extra()[caso]
     else:
         base, muestreo = casos_largos()[caso] if largo else CASOS[caso]
     cuerpo = {**base, **muestreo, "model": modelo, "stream": True,
@@ -398,7 +464,15 @@ def un_pedido(url: str, clave: str, caso: str, semilla: int,
                               "vllm:spec_decode_num_accepted_tokens_total"))
     motivo = []
     # un caso largo puede llegar a max_tokens pensando todavia
-    if not (r["contenido"] or r["llamadas"] or (largo and r["razonamiento"])):
+    if extra:
+        if r["tokens"] < EXTRA_MIN:
+            motivo.append(f"salida de {r['tokens']} tokens (van >= {EXTRA_MIN})")
+        for t in ("pensamiento", tramo_codigo):
+            if tramos[t]["tokens"] < EXTRA_TRAMO_MIN:
+                motivo.append(f"{t} con {tramos[t]['tokens']:.0f} tokens (van >= "
+                              f"{EXTRA_TRAMO_MIN})")
+    if not (r["contenido"] or r["llamadas"]
+            or ((largo or extra) and r["razonamiento"])):
         motivo.append("sin respuesta")
     if caso == "razonamiento" and not (r["razonamiento"]
                                        and tramos["pensamiento"]["tokens"] > 0):

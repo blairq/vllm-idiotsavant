@@ -1878,7 +1878,7 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
         assert torch.equal(getattr(m0, a_)[1:3], getattr(rangos[1].mem, a_)[1:3]), a_
     # n en caliente: los pedidos que entran despues usan esos lugares (los dos
     # grupos); fuera de [16, N] rechazada; con suma y deshacer
-    assert [int(x) for x in m0.n_req[1:3]] == [N, N]
+    assert m0.n_req[1:3, 0].tolist() == [N, N]
     for malo in (15, N + 1, 20.0, True):
         o = {"tipo": "memoria", "tramos": [0], "n": malo}
         assert "rechazo" in a_los_dos(o), malo
@@ -1889,14 +1889,39 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
     for v in rangos:
         v.agregar(1, viv1, [11, 12], 2, _sp())
         v.agregar(2, con, [11, 12], 2, _sp())
-    assert [int(x) for x in m0.n_req[1:3]] == [20, 20]
-    assert [int(x) for x in rangos[1].mem.n_req[1:3]] == [20, 20]
+    assert m0.n_req[1:3, 0].tolist() == [20, 20]
+    assert rangos[1].mem.n_req[1:3, 0].tolist() == [20, 20]
     for v in rangos:
         assert v.deshacer("n1")["deshecho"] is True
     assert rangos[0].suma() == suma_n and m0.n_uso.tolist() == [N] * NT
     a_los_dos({"tipo": "memoria", "tramos": [0, 1, 2], "n": 20})
     r = a_los_dos({"tipo": "neutro"})
     assert r["tablas"]["n_tramo"] == [N] * NT
+    # listas por tramo y cruce: por tramo de entrada (listas) y de la propuesta
+    # (cruce, por armar); rechazos; suma, deshacer y neutro
+    for malo in ({"listas": "otra"}, {"cruce": 1.5}, {"cruce": -0.1},
+                 {"cruce": True}):
+        assert "rechazo" in a_los_dos({"tipo": "memoria", "tramos": [0], **malo})
+    # n por tramo: con listas por tramo, cada lista con el n de su tramo
+    a_los_dos({"tipo": "memoria", "tramos": [2], "n": 16})
+    suma_l = rangos[0].suma()
+    r = a_los_dos({"tipo": "memoria", "tramos": [0, 1, 2], "listas": "por_tramo",
+                   "cruce": 0.25, "id": "l1"})
+    assert r["tablas"]["listas_tramo"] == ["por_tramo"] * NT
+    assert r["tablas"]["cruce_tramo"] == [0.25] * NT
+    for v in rangos:
+        v.agregar(1, viv1, [11, 12], 2, _sp())
+        v.armar()
+    assert m0.n_req[1].tolist() == [N, N, 16]
+    assert int(m0.modo_req[1]) == 1 and int(rangos[1].mem.modo_req[1]) == 1
+    assert float(m0.cruce_req[1]) == 0.25
+    assert int(m0.tramo_m[1]) == int(rangos[0].tramo_req[1])
+    for v in rangos:
+        assert v.deshacer("l1")["deshecho"] is True
+    assert rangos[0].suma() == suma_l
+    r = a_los_dos({"tipo": "neutro"})
+    assert r["tablas"]["listas_tramo"] == ["compartida"] * NT
+    assert r["tablas"]["cruce_tramo"] == [0.0] * NT
     assert r["despues"]["beta_tramo"] == [[0.0] * P] * NT
     assert r["despues"]["forma_tramo"] == ["decae"] * NT
     assert r["tablas"]["vida_tramo"] == [0.0] * NT
@@ -1915,7 +1940,8 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
                  {"tramo": 0, "forma": "x"}, {"tramo": 0, "vida": -2},
                  {"tramo": 0, "vida": True}, {"tramo": 0, "siembra": -1},
                  {"tramo": 0, "siembra": 1.5}, {"tramo": 0, "n": 0},
-                 {"tramo": 0, "n": 2.0}):
+                 {"tramo": 0, "n": 2.0}, {"tramo": 0, "listas": 1},
+                 {"tramo": 0, "cruce": "x"}, {"tramo": 0, "cruce": 2}):
         with pytest.raises(ValueError):
             rutas.ORDENES["memoria"](malo)
     fila(f"vivo memoria ok  N={N} P={P}: ventana = ultimas palabras distintas de lo "
@@ -1959,6 +1985,103 @@ def test_memoria_un_parametro(monkeypatch):
     fila("vivo memoria un parametro ok  VLLM_Q4_VIVO_MEMORIA_N: 0 apagada, 32-2048 "
          "prendida con ese tope, pide VLLM_Q4_VIVO; arranca en beta 0, siembra 0, n = "
          "tope")
+
+
+def test_memoria_listas_por_tramo():
+    """Listas por tramo (orden ``memoria`` ``listas``/``cruce``): con ``por_tramo``
+    tres listas independientes; lo emitido entra a la del tramo vigente y se queda
+    ahi (puede estar en varias), cada una con cupo n y su desalojo; el empujon de la
+    propuesta en el tramo t va entero a la lista de t y por ``cruce`` a las otras,
+    con el maximo si la palabra esta en varias. La lista compartida, como siempre.
+    Referencia en torch y kernels (interprete de Triton) iguales; ``lista`` por
+    tramo en ``resumen``."""
+    from vllm.idiotsavant.vivo import memoria, opciones
+
+    N, P = 32, 3
+    PEN, HER = opciones.PENSAMIENTO, opciones.HERRAMIENTA
+    NT = memoria.NT
+    ref = memoria.Memoria(4, P, N, torch.device("cpu"))
+    ker = memoria.Memoria(4, P, N, torch.device("cpu"))
+    ker.kernels = True
+    cero = torch.zeros(5, dtype=torch.int32)
+    idx = torch.tensor([1, 2], dtype=torch.int32)
+    for m_ in (ref, ker):
+        m_.reiniciar(1, [], grupo=opciones.VIVO, n=4, listas=1, tramo_=PEN)
+        m_.reiniciar(2, [], grupo=opciones.VIVO, n=4, listas=0, tramo_=PEN)
+
+    def emitir(toks, tramo_):
+        tr = torch.full((5,), tramo_, dtype=torch.int32)
+        for i in range(0, len(toks), 3):
+            parte = toks[i:i + 3]
+            fila_ = parte + [0] * (4 - len(parte))
+            for m_ in (ref, ker):
+                m_.anotar(idx, torch.tensor([fila_, fila_]),
+                          torch.tensor([len(parte)] * 2, dtype=torch.int32), cero, tr)
+
+    emitir([10, 11, 12, 13, 14, 15], PEN)   # 6 distintas en pensamiento: cupo 4
+    emitir([20, 21, 22, 12], HER)            # 12 tambien en herramienta
+    for a_ in ("ids3", "ult3", "punt3", "caidas", "largo"):
+        assert torch.equal(getattr(ref, a_), getattr(ker, a_)), a_
+    pal = {t: sorted(ref.ventana(1, t)[0]) for t in range(NT)}
+    assert pal == {PEN: [12, 13, 14, 15], opciones.RESPUESTA: [],
+                   HER: [12, 20, 21, 22]}
+    # 12 en pensamiento conserva su ultima aparicion de alli (indice 2)
+    assert dict(zip(*ref.ventana(1, PEN)[:2]))[12] == 2
+    assert dict(zip(*ref.ventana(1, HER)[:2]))[12] == 9
+    assert ref.caidas[1].tolist() == [2, 0, 0]
+    # compartida con n = 4: las ultimas 4 de todo, sin mirar el tramo
+    assert sorted(ref.ventana(2)[0]) == [12, 20, 21, 22]
+    assert ref.caidas[2].tolist() == [2, 0, 4]
+    # empujon: propuesta en herramienta, beta 1 plana; cruce 0 y 0,5
+    for cruce in (0.0, 0.5):
+        for m_ in (ref, ker):
+            m_.beta_req[1:3] = 1.0
+            m_.forma_req[1:3] = 0
+            m_.tramo_m[1:3] = HER
+            m_.cruce_req[1:3] = cruce
+        rs = torch.tensor([1] * P + [2] * P, dtype=torch.int32)
+        _, _, ids, w = ref.pesos(rs)
+
+        def maximo(fila_):
+            out: dict = {}
+            for i, x in zip(ids[fila_].tolist(), w[fila_].tolist()):
+                if i >= 0:
+                    out[i] = max(out.get(i, 0.0), x)
+            return out
+
+        pesos = maximo(0)
+        assert all(pesos[x] == 1.0 for x in pal[HER])        # 12 incluida
+        assert all(pesos[x] == cruce for x in (13, 14, 15))
+        assert all(maximo(P)[x] == 1.0 for x in (12, 20, 21, 22))
+        # logits en multiplos de 1/16 en [-2, 2]: L + w (w en {1, 0,5}) es exacto
+        # en bf16. El interprete de Triton baja fp32 -> bf16 truncando
+        # (cast_impl sin rounding_mode) y la placa redondea al par mas cercano:
+        # con sumas inexactas difieren en un ulp sin que el kernel este mal.
+        L = torch.randint(-32, 33, (2 * P, 64),
+                          generator=torch.Generator().manual_seed(5)) / 16
+        L = L.to(torch.bfloat16)
+        a, b = L.clone(), L.clone()
+        ref.empujar(a, rs, 0, 64)
+        ker.empujar(b, rs, 0, 64)
+        dif = (a != b).nonzero().tolist()
+        assert not dif, (cruce, [(f, c, float(L[f, c]), float(a[f, c]),
+                                  float(b[f, c])) for f, c in dif[:12]])
+        esperado = (L.float() + torch.tensor(1.0)).to(torch.bfloat16)
+        assert a[0, 12] == esperado[0, 12] and a[0, 20] == esperado[0, 20]
+        if cruce == 0:
+            assert a[0, 13] == L[0, 13]
+    # lista por tramo al cerrar (el pedido siguiente reinicia la ranura)
+    ref.reiniciar(1, [], grupo=opciones.VIVO)
+    res = ref.resumen()["lista"]
+    assert res["campos_tramo"] == list(memoria.LISTA_TRAMO)
+    pt = res["vivo"]["por_tramo"]
+    assert pt["pensamiento"]["cerrados"] == [4, 1, 2]
+    assert pt["herramienta"]["cerrados"] == [4, 1, 0]
+    assert res["vivo"]["cerrados"][:4] == [1, 8, 1, 2]
+    fila("vivo memoria listas por tramo ok  cupo n por tramo con desalojo dentro del "
+         "tramo, empujon entero en el tramo de la propuesta y por cruce en los "
+         "otros, compartida sin mirar el tramo; referencia = kernels; lista por "
+         "tramo")
 
 
 def test_memoria_siembra_y_lista():
@@ -2015,7 +2138,7 @@ def test_memoria_siembra_y_lista():
         m2.anotar(torch.tensor([3], dtype=torch.int32),
                   torch.tensor([tr + [0] * (4 - len(tr))]),
                   torch.tensor([len(tr)], dtype=torch.int32), cero, cero)
-    assert int(m2.caidas[3]) == 40 - N
+    assert int(m2.caidas[3].sum()) == 40 - N
     res = m2.resumen()["lista"]
     assert res["campos"] == list(memoria.LISTA)
     assert res["vivo"]["abiertos"] == [1, N, 1, 8, 2]
@@ -2061,7 +2184,7 @@ def test_memoria_kernels_interprete():
         m_.reiniciar(2, [], grupo=0, n=12)
 
     def igual(paso):
-        for a in ("ids", "ult", "largo", "cuentas", "cand_req", "caidas", "n_req"):
+        for a in ("ids3", "ult3", "largo", "cuentas", "cand_req", "caidas", "n_req"):
             assert torch.equal(getattr(ref, a), getattr(ker, a)), (paso, a)
         assert torch.allclose(ref.punt, ker.punt, rtol=1e-5, atol=0.0), paso
 
@@ -2085,7 +2208,7 @@ def test_memoria_kernels_interprete():
     assert int(ref.caidas.sum()) > 0
     # el pedido 2 no pasa de sus 12 lugares (los demas, vacios) y desalojo
     assert int((ref.ids[2] >= 0).sum()) == 12 and bool((ref.ids[2, 12:] == -1).all())
-    assert int(ref.caidas[2]) > 0
+    assert int(ref.caidas[2].sum()) > 0
 
     # empujar: logits float32 (el kernel no depende del tipo); filas de los pedidos
     # 0 y 2, uno sin beta (1) y relleno (R x P filas, como en la cabeza)

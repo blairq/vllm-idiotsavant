@@ -392,7 +392,8 @@ class Vivo:
         if self.mem is not None:
             self.mem.reiniciar(req_index, ids[prompt_len:], prompt=ids[:prompt_len],
                                siembra=self.mem.siembra_de(g, t), grupo=g,
-                               n=self.mem.n_de(t))
+                               n=self.mem.n_de(t, self.mem.listas_de(t)),
+                               listas=self.mem.listas_de(t), tramo_=t)
         self.grupo_np[req_index] = g
         sp = sampling_params
         extra = getattr(sp, "extra_args", None) or {}

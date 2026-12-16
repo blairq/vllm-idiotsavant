@@ -32,7 +32,9 @@ A2 (actuadores, misma clave de administrador):
   beta y decaimiento por posicion (beta recorta a [0; 8]; decaimiento, vida media en
   tokens, 0 = plano, recorta a [0; 2048]), forma del peso y vida del puntaje por
   palabra (tokens, 0 = sin memoria de repeticiones) por tramo; solo con
-  ``VLLM_Q4_VIVO_MEMORIA_N``; ``"n"``: lugares en uso de la lista, de 16 al tope.
+  ``VLLM_Q4_VIVO_MEMORIA_N``; ``"n"``: lugares en uso de la lista, de 16 al tope;
+  ``"listas"``: ``compartida`` o ``por_tramo`` (tres listas independientes);
+  ``"cruce"``: 0 a 1, beta de las otras listas con listas por tramo.
 * ``POST /vivo/externo`` ``{"origen", "tramo", "valores"}``: solo metricas y evento.
 * ``POST /vivo/control`` ``{"por_ciento": 0..100}`` o ``{"deshacer": true}``: por
   ciento de control de los pedidos que entren desde ahora (en la API; ``neutro`` no
@@ -180,11 +182,23 @@ def _validar_memoria(cuerpo: dict) -> dict:
         if isinstance(s, bool) or not isinstance(s, int) or s < 1:
             raise ValueError(f"n {s!r}: va un entero (de 16 al tope del arranque)")
         orden["n"] = s
+    if cuerpo.get("listas") is not None:
+        if cuerpo["listas"] not in ("compartida", "por_tramo"):
+            raise ValueError(f"listas {cuerpo['listas']!r}: va compartida o "
+                             "por_tramo")
+        orden["listas"] = cuerpo["listas"]
+    if cuerpo.get("cruce") is not None:
+        s = cuerpo["cruce"]
+        if isinstance(s, bool) or not isinstance(s, int | float) or not (
+                0 <= s <= 1):
+            raise ValueError(f"cruce {s!r}: va un numero de 0 a 1")
+        orden["cruce"] = s
     if len(orden) == 2:
         raise ValueError(f"va beta (0 a {opciones.BETA_MAX}) y/o decaimiento "
                          "(tokens de vida media; 0 plano) por posicion, forma "
                          f"({'/'.join(opciones.FORMAS)}), vida (tokens), siembra "
-                         "(palabras del prompt) y/o n (lugares en uso) por tramo")
+                         "(palabras del prompt), n (lugares en uso), listas "
+                         "(compartida/por_tramo) y/o cruce (0 a 1) por tramo")
     return orden
 
 

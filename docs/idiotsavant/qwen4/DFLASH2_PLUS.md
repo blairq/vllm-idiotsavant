@@ -71,8 +71,12 @@ Hecho y medido (15-12, engine de prueba, rama `borrador-vivo`; registro: fila 75
 - Siembra desde el prompt (las últimas palabras distintas del prompt al entrar el
   pedido): queda en el código como opción, en 0 por defecto y sin usarse; el dueño
   prefiere la lista vacía al empezar, sin ruido.
-- Falta: la medición por tamaño (n = 64, 128, 256 contra 512 y β 0) para fijar los
-  valores por defecto.
+- Listas por tramo (`"listas": "por_tramo"`, en caliente): tres listas
+  independientes, una por tramo, cada una con su cupo n; el pensamiento no se
+  llena de lo de código. `"cruce"` (0–1) suma β·cruce desde las otras listas, con el
+  máximo si la palabra está en varias.
+- Falta: la medición por tamaño (n = 64, 128, 256 contra 512 y β 0) y la de listas
+  por tramo (n = 512, 128, 64, cruce 0) para fijar los valores por defecto.
 
 ### Etapa 2 — Un decisor chico sobre la ventana
 
