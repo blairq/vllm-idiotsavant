@@ -1071,8 +1071,13 @@ def filas_velocidad(p: Panel, etiqueta: str, t: dict) -> dict:
 def comparar_hoy_con(p: Panel, hoy: dict, con: dict) -> int:
     """Huellas del neutro con la pieza iguales a las de hoy (los dos grupos), y el
     costo: ms por paso y tok/s, por caso y total."""
-    malos = 0
-    for g in ("vivo", "control"):
+    comunes = set(hoy) & set(con)
+    hoy = {x: v for x, v in hoy.items() if x in comunes}
+    con = {x: v for x, v in con.items() if x in comunes}
+    p.anotar(f"comparacion  {len(comunes)} pedidos en los dos archivos (grupo, caso, "
+             f"id con la misma semilla)")
+    malos = 0 if comunes else 1
+    for g in sorted({x[0] for x in comunes}):
         malos += not comparar(p, "neutro", hoy, con, g, True)
     for c in sorted({x[1] for x in hoy}) + [None]:
         def sel(x, c=c):
@@ -1166,7 +1171,8 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
         if instalada:
             raise SystemExit("--fase hoy va con el engine sin la memoria")
         orden(p, k, "neutro", {})
-        t = tanda(p, k, ids, CASOS_MEMORIA, "hoy", por_pedido=True)
+        # sin la pieza los dos grupos corren igual: basta el vivo
+        t = tanda(p, k, {"vivo": viv}, CASOS_MEMORIA, "hoy", por_pedido=True)
         _guardar(MEMORIA_HOY, t)
         filas_velocidad(p, "hoy", t)
         malos += sum(1 for v in t.values() if v["mal"])
