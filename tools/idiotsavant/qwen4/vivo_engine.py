@@ -915,12 +915,14 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
           solo: set[str] | None = None,
           dados: dict[str, tuple[dict, dict]] | None = None,
           lista: bool = False, alternar: bool = False,
-          forma_dato: bool = False) -> dict:
+          forma_dato: bool = False, repetir_salud: bool = False) -> dict:
     """Cada caso con cada id de cada grupo, de a uno, con semilla fija (con
     ``por_pedido``, distinta para el j-esimo id de cada grupo: la misma serie en
     los dos grupos). Devuelve {(grupo, caso, id): {huella, tg, tramo: (pasos,
     aceptados, propuestos)}} con las cuentas de ``vllm:q4_vivo_*`` de ese pedido
-    solo (su grupo)."""
+    solo (su grupo). ``repetir_salud``: un chequeo de salud en el intervalo repite
+    el pedido (solo donde se comparan huellas de pedidos cortos: el chequeo
+    comparte el lote y cambia los bits; un pedido largo lo cruza casi siempre)."""
     out = {}
     for grupo, xs in ids.items():
         for j, x in enumerate(xs):
@@ -948,12 +950,14 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                     salud = _salud_real(antes, despues, r.get("tokens"))
                     ajenos = _ajenos(antes, despues, salud)
                     if salud:
-                        # se repite: el chequeo comparte el lote con el pedido medido
-                        # y cambia sus bits (16-12: una huella distinta en costo)
+                        # con repetir_salud se repite: el chequeo comparte el lote
+                        # con el pedido medido y cambia sus bits (16-12: una huella
+                        # distinta en costo); si no, es dato (apenas toca las cuentas)
                         p.anotar(f"salud        {etiqueta} {grupo} {caso} {x}: "
-                                 f"{salud} del chequeo de salud en el intervalo "
-                                 f"(intento {intento}); se repite")
-                    if not ajenos and not salud:
+                                 f"{salud} del chequeo de salud en el intervalo"
+                                 + (f" (intento {intento}); se repite"
+                                    if repetir_salud else " (dato)"))
+                    if not ajenos and not (salud and repetir_salud):
                         break
                     if ajenos:
                         p.anotar(f"ajenos       {etiqueta} {grupo} {caso} {x}: "
@@ -1066,27 +1070,27 @@ def actuadores(a: argparse.Namespace, p: Panel) -> None:
     casos = ["razonamiento", "chat", "herramienta"]
     p.etapa("base (neutro)", 1800)
     orden(p, k, "neutro", {})
-    base = tanda(p, k, ids, casos, "base")
+    base = tanda(p, k, ids, casos, "base", repetir_salud=True)
     p.etapa("2: tau en respuesta", 1800)
     orden(p, k, "temperatura", {"tramo": "respuesta", "valores": [0.6] * P})
-    tau = tanda(p, k, ids, casos, "tau")
+    tau = tanda(p, k, ids, casos, "tau", repetir_salud=True)
     malos += not comparar(p, "tau", base, tau, "vivo", False, "tramo:respuesta")
     malos += not comparar(p, "tau", base, tau, "vivo", True, "tramo:pensamiento")
     malos += not comparar(p, "tau", base, tau, "control", True)
     p.etapa("1: neutro", 1800)
     orden(p, k, "neutro", {})
-    neutro = tanda(p, k, ids, casos, "neutro")
+    neutro = tanda(p, k, ids, casos, "neutro", repetir_salud=True)
     for g in ids:
         malos += not comparar(p, "neutro", base, neutro, g, True)
     p.etapa("3: capa de prueba", 2400)
     capa = capa_de_prueba(oculto, "prueba_r8_n05")
     orden(p, k, "ranura", {"ranura": 1, "version": 1, "archivo": capa})
     orden(p, k, "alfa", {"tramos": [0, 1, 2], "alfa": 1.0, "ranura": 1})
-    con_capa = tanda(p, k, ids, casos, "capa")
+    con_capa = tanda(p, k, ids, casos, "capa", repetir_salud=True)
     malos += not comparar(p, "capa", base, con_capa, "vivo", False)
     malos += not comparar(p, "capa", base, con_capa, "control", True)
     orden(p, k, "alfa", {"tramos": [0, 1, 2], "alfa": 0.0})
-    sin_capa = tanda(p, k, ids, casos, "alfa 0")
+    sin_capa = tanda(p, k, ids, casos, "alfa 0", repetir_salud=True)
     for g in ids:
         malos += not comparar(p, "alfa 0", base, sin_capa, g, True)
     p.etapa("5: costo de la capa", 60 * 60)
@@ -1243,7 +1247,7 @@ def fase_neutro(p: Panel, k: str, ids: dict, est: dict, cortos: bool = False) ->
              + (" con cambios sin commitear" if sucio else "")
              + f"; casos {'cortos' if cortos else 'largos'}")
     if cortos:
-        t = tanda(p, k, ids, CASOS_CORTOS, "neutro")
+        t = tanda(p, k, ids, CASOS_CORTOS, "neutro", repetir_salud=True)
     else:
         t = tanda(p, k, ids, CASOS_MEMORIA, "neutro", por_pedido=True)
     for v in t.values():
@@ -1326,7 +1330,8 @@ def fase_costo(p: Panel, k: str, ids: dict, est: dict, vueltas: int = 2) -> int:
                 if not medir or any(x != m for x in medir):
                     p.anotar(f"costo        MAL orden medir {m}: quedo {medir}")
                     return malos + 1
-                t = tanda(p, k, viv, CASOS_CORTOS, f"costo {nombre} {v + 1}")
+                t = tanda(p, k, viv, CASOS_CORTOS, f"costo {nombre} {v + 1}",
+                          repetir_salud=True)
                 malos += sum(1 for x in t.values() if x["mal"])
                 medidas[nombre].append(_medida(t, lambda x: True))
                 for x, val in t.items():
@@ -1644,7 +1649,8 @@ def fase_extra(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
     # neutro (un caso corto, los dos grupos) antes y despues: mismas huellas
     corto = {"vivo": viv[:1], "control": con[:1]}
     orden(p, k, "neutro", {})
-    neutro_antes = tanda(p, k, corto, ["chat"], "neutro antes", por_pedido=True)
+    neutro_antes = tanda(p, k, corto, ["chat"], "neutro antes", por_pedido=True,
+                         repetir_salud=True)
     if not a.sin_extra:
         por_t = a.listas == "por_tramo"
         nom = f"extra {'por_tramo ' if por_t else ''}n={n}"
@@ -1673,7 +1679,8 @@ def fase_extra(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
         _guardar(SALIDA / f"memoria_captura_t_{nt}.json", t)
         malos += m_
     orden(p, k, "neutro", {})
-    neutro_despues = tanda(p, k, corto, ["chat"], "neutro despues", por_pedido=True)
+    neutro_despues = tanda(p, k, corto, ["chat"], "neutro despues", por_pedido=True,
+                           repetir_salud=True)
     for g in corto:
         malos += not comparar(p, "neutro", neutro_antes, neutro_despues, g, True)
     return malos
@@ -2017,7 +2024,8 @@ def fase_alternar(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
                  f"({est.get('alternar')!r})")
         return 1
     p.etapa("neutro antes", 60)
-    neutro_antes = tanda(p, k, corto, ["chat"], "neutro antes", por_pedido=True)
+    neutro_antes = tanda(p, k, corto, ["chat"], "neutro antes", por_pedido=True,
+                         repetir_salud=True)
     try:
         p.etapa("alternar beta 0", 120)
         _, suma0, m_ = _alt_pasada(a, p, k, "alternar beta 0", viv, CASOS_MEMORIA,
@@ -2064,7 +2072,8 @@ def fase_alternar(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
     finally:
         orden(p, k, "neutro", {})
     p.etapa("neutro despues", 60)
-    neutro_despues = tanda(p, k, corto, ["chat"], "neutro despues", por_pedido=True)
+    neutro_despues = tanda(p, k, corto, ["chat"], "neutro despues", por_pedido=True,
+                           repetir_salud=True)
     for g in corto:
         malos += not comparar(p, "neutro", neutro_antes, neutro_despues, g, True)
     return malos
@@ -4076,6 +4085,15 @@ def main() -> None:
     if a.modo == "guardia":
         guardia(a)
         return
+    if a.modo == "memoria":
+        # el tope del lanzador manda SIGTERM al grupo (SIGKILL a los 60 s): como
+        # salida, asi los ``finally`` de las fases reponen control y memoria
+        import signal
+
+        def _cortar(signum, _frame):
+            raise SystemExit(f"cortado con la senal {signum} (tope del lanzador)")
+
+        signal.signal(signal.SIGTERM, _cortar)
     p = Panel(f"vivo_engine {a.modo}", SALIDA / f"avance_{a.modo}.log")
     try:
         fn = {"subir": subir, "seguir": seguir, "bajar": bajar, "comprobar": comprobar,
