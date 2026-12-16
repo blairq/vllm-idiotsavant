@@ -723,6 +723,9 @@ def ordenes_lista(p: Panel, k: str, n: int | tuple[int, ...], P: int | None = No
     if P is None:
         P = int(http("/vivo/estado", k)["posiciones"])
     ns = (n,) * len(BETA_LISTA) if isinstance(n, int) else tuple(n)
+    if listas == "compartida" and len(set(ns)) > 1:
+        raise SystemExit(f"n {ns} distintos por tramo van con listas por_tramo (en "
+                         "la compartida vale el n del tramo de entrada)")
     for t, b in enumerate(BETA_LISTA):
         orden(p, k, "memoria", {"tramos": [t], "beta": [b] * P, "n": int(ns[t])})
     cuerpo = {"tramos": [0, 1, 2], "forma": "plana", "siembra": 0}
@@ -859,20 +862,34 @@ def _huella(r: dict) -> str:
                           .encode()).hexdigest()[:16]
 
 
+# El chequeo de salud del contenedor (``POST /v1/completions`` con max_tokens 16,
+# ~1 por minuto): pedidos terminados con <= SALUD_TOKENS tokens generados
+# (``vllm:request_generation_tokens`` cubeta le=20); los medidos generan miles.
+SALUD_TOKENS = 20
+
+
+def _salud(antes: dict, despues: dict) -> int:
+    """Pedidos cortos (el chequeo de salud) terminados en el intervalo."""
+    return int(vivo_carga.delta(antes, despues,
+                                "vllm:request_generation_tokens_bucket",
+                                le=f"{float(SALUD_TOKENS)}"))
+
+
 def _ajenos(antes: dict, despues: dict) -> int:
-    """Pedidos que no son el medido y tocaron el intervalo: los que terminaron en
-    el (``vllm:request_success`` menos el propio) y los que estaban corriendo al
-    empezar o al terminar."""
+    """Pedidos que no son el medido ni el chequeo de salud y tocaron el intervalo:
+    los que terminaron en el (``vllm:request_success`` menos el propio y los de
+    salud) y los que estaban corriendo al empezar o al terminar."""
     hechos = vivo_carga.delta(antes, despues, "vllm:request_success_total")
     corriendo = (vivo_carga.suma(antes, "vllm:num_requests_running")
                  + vivo_carga.suma(despues, "vllm:num_requests_running"))
-    return int(max(hechos - 1, 0) + corriendo)
+    return int(max(hechos - 1 - _salud(antes, despues), 0) + corriendo)
 
 
 def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
           etiqueta: str, semilla: int = 4321, por_pedido: bool = False,
           solo: set[str] | None = None,
-          dados: dict[str, tuple[dict, dict]] | None = None) -> dict:
+          dados: dict[str, tuple[dict, dict]] | None = None,
+          lista: bool = False) -> dict:
     """Cada caso con cada id de cada grupo, de a uno, con semilla fija (con
     ``por_pedido``, distinta para el j-esimo id de cada grupo: la misma serie en
     los dos grupos). Devuelve {(grupo, caso, id): {huella, tg, tramo: (pasos,
@@ -895,6 +912,12 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                         cuerpo_caso=(dados or {}).get(caso))
                     despues = vivo_carga.metricas(URL)
                     ajenos = _ajenos(antes, despues)
+                    salud = _salud(antes, despues)
+                    if salud:
+                        # no se repite: un pedido de <= 16 tokens apenas toca las
+                        # cuentas del intervalo (unos pasos de su grupo)
+                        p.anotar(f"salud        {etiqueta} {grupo} {caso} {x}: "
+                                 f"{salud} del chequeo de salud en el intervalo")
                     if not ajenos:
                         break
                     p.anotar(f"ajenos       {etiqueta} {grupo} {caso} {x}: {ajenos} "
@@ -917,6 +940,12 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                                          "prompt": r.get("prompt", 0)}
                 tok_tr = {t: int(v["tokens"])
                           for t, v in (r.get("tramos") or {}).items()}
+                if lista:
+                    # la lista de este pedido, por su id, recien terminado (el
+                    # siguiente con el mismo id la empieza de nuevo)
+                    mem = http("/vivo/estado", k).get("memoria") or {}
+                    out[(grupo, caso, x)]["lista"] = mem.get("lista", {}).get(
+                        "pedidos", {}).get(f"chatcmpl-{x}")
                 p.anotar(f"pedido       {etiqueta} {grupo} {caso} {x}: huella "
                          f"{_huella(r)}, entrada {r.get('prompt')} tokens, "
                          f"{r.get('tokens')} tokens, fin {r.get('fin')}, llamadas "
@@ -1173,6 +1202,44 @@ def cuentas_memoria(p: Panel, nombre: str, antes: dict, despues: dict) -> bool:
     return ok
 
 
+def filas_lista_pedidos(p: Panel, nom: str, t: dict, grupo: str = "vivo") -> int:
+    """Filas ``lista`` de los pedidos medidos (``t``, de ``tanda`` con ``lista``)
+    del ``grupo``: la lista de cada pedido leida por su id justo despues de
+    terminar (``/vivo/estado`` ``memoria`` ``lista`` ``pedidos``: sin pedidos
+    ajenos, reintentos ni ranuras de otros); por pedido, palabras al cerrar, llena,
+    caidas, segmentos y por tramo; y el promedio de los medidos. Devuelve los MAL
+    (pedido sin su lista)."""
+    vistos, malos = [], 0
+    for (g, caso, x), v in sorted(t.items()):
+        if g != grupo:
+            continue
+        d = v.get("lista")
+        if d is None:
+            p.anotar(f"lista        MAL {nom} {caso} {x}: sin la lista del pedido "
+                     "en el engine")
+            malos += 1
+            continue
+        vistos.append(d)
+        pt = {tr: (w["palabras"], w["caidas"]) for tr, w in d["por_tramo"].items()}
+        # ningun token especial en las listas al cerrar
+        esp = d.get("especiales")
+        mal_esp = esp is None or esp > 0
+        malos += mal_esp
+        p.anotar(f"lista pedido {nom} {caso} {x}: "
+                 + (f"MAL especiales en la lista {esp}; " if mal_esp else "")
+                 + f"palabras al cerrar {d['palabras']}, llena {d['llenas']}, caidas "
+                 f"{d['caidas']}, segmentos {d['segmentos']}"
+                 f"{' (abierto)' if d['abierto'] else ''}, especiales {esp}; por "
+                 f"tramo (palabras, caidas) {pt}")
+    if vistos:
+        k = len(vistos)
+        p.anotar(f"lista        {nom}: {k} pedidos medidos, palabras al cerrar "
+                 f"{sum(d['palabras'] for d in vistos) / k:.0f} por pedido, llenas "
+                 f"{sum(d['llenas'] for d in vistos)}, caidas "
+                 f"{sum(d['caidas'] for d in vistos) / k:.0f} por pedido")
+    return malos
+
+
 def _lista(antes: dict, despues: dict, grupo: str) -> dict:
     """Lo de ``lista`` de ``/vivo/estado`` ``memoria`` de los pedidos cerrados en el
     intervalo (mas los que siguen abiertos al final, menos los que ya estaban
@@ -1300,7 +1367,8 @@ def _pasada_capturada(a: argparse.Namespace, p: Panel, k: str, nom: str,
     if a.captura:
         captura(p, k, "iniciar", a.captura)
         carpeta = http("/vivo/estado", k).get("carpeta")
-    t = tanda(p, k, {"vivo": ids["vivo"]}, casos, nom, por_pedido=True)
+    t = tanda(p, k, {"vivo": ids["vivo"]}, casos, nom, por_pedido=True,
+              lista=True)
     if ids.get("control"):
         t.update(tanda(p, k, {"control": ids["control"]}, casos, nom,
                        por_pedido=True, solo=solo_control))
@@ -1315,17 +1383,25 @@ def _pasada_capturada(a: argparse.Namespace, p: Panel, k: str, nom: str,
     p.anotar(f"aceptados    {nom}: {m['acept_paso']:.3f} por paso, {m['tok_s']:.1f} "
              f"tok/s, {m['ms_paso']:.2f} ms por paso, {m['tokens']} tokens")
     p.anotar(f"por tramo    {nom}: {_por_tramo(t, 'vivo')}")
-    li = _lista(antes, despues, "vivo")
-    pedidos = max(li.get("pedidos", 0), 1)
-    p.anotar(f"lista        {nom}: {li.get('pedidos', 0)} pedidos, palabras al "
-             f"cerrar {li.get('palabras', 0) / pedidos:.0f} por pedido, llenas "
-             f"{li.get('llenas', 0)}, caidas {li.get('caidas', 0)}")
-    for tr, lt in _lista_tramo(antes, despues, "vivo").items():
-        p.anotar(f"lista tramo  {nom} {tr}: palabras al cerrar "
-                 f"{lt.get('palabras', 0) / pedidos:.0f} por pedido, llenas "
-                 f"{lt.get('llenas', 0)}, caidas {lt.get('caidas', 0)}")
+    malos += filas_lista_pedidos(p, nom, t)
     if ids.get("control"):
         malos += not cuentas_memoria(p, "empujon", antes, despues)
+        # el costo: borrador rechazado que estaba empujado (vivo > 0, control 0)
+        nombres = despues.get("cuentas", [])
+        if "rechazo_borrador_empujado" in nombres:
+            i_ = nombres.index("rechazo_borrador_empujado")
+            cuenta = {g: sum(despues[c]["total"][i_] - antes[c]["total"][i_]
+                             for c in despues if c.startswith(g + "/"))
+                      for g in ("vivo", "control")}
+            ok = cuenta["vivo"] > 0 and cuenta["control"] == 0
+            p.anotar(f"costo        {'ok ' if ok else 'MAL'} {nom}: borrador "
+                     f"rechazado que estaba empujado: vivo {cuenta['vivo']}, control "
+                     f"{cuenta['control']} (se esperan > 0 y 0)")
+            malos += not ok
+        else:
+            p.anotar(f"costo        MAL {nom}: el engine no trae "
+                     "rechazo_borrador_empujado")
+            malos += 1
     return t, malos
 
 
@@ -1342,15 +1418,20 @@ def fase_extra(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
     if not 16 <= n <= N:
         raise SystemExit(f"--lista {n}: de 16 a {N} (tope del arranque)")
     malos = 0
-    nom = f"extra n={n}"
-    p.etapa(nom, 900)
+    # neutro (un caso corto, los dos grupos) antes y despues: mismas huellas
+    corto = {"vivo": viv[:1], "control": con[:1]}
     orden(p, k, "neutro", {})
-    ordenes_lista(p, k, n, P)
-    t, m_ = _pasada_capturada(a, p, k, nom, {"vivo": viv},
-                              list(vivo_carga.casos_extra()))
-    orden(p, k, "neutro", {})
-    _guardar(SALIDA / f"memoria_extra_n_{n}.json", t)
-    malos += m_
+    neutro_antes = tanda(p, k, corto, ["chat"], "neutro antes", por_pedido=True)
+    if not a.sin_extra:
+        nom = f"extra n={n}"
+        p.etapa(nom, 900)
+        orden(p, k, "neutro", {})
+        ordenes_lista(p, k, n, P)
+        t, m_ = _pasada_capturada(a, p, k, nom, {"vivo": viv},
+                                  list(vivo_carga.casos_extra()))
+        orden(p, k, "neutro", {})
+        _guardar(SALIDA / f"memoria_extra_n_{n}.json", t)
+        malos += m_
     if a.por_tramo:
         nt = a.por_tramo
         if not 16 <= nt <= N:
@@ -1364,12 +1445,17 @@ def fase_extra(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
         orden(p, k, "neutro", {})
         _guardar(SALIDA / f"memoria_captura_t_{nt}.json", t)
         malos += m_
-        vacios = [tr for tr, lt in _lista_tramo(
-            {}, http("/vivo/estado", k)["memoria"], "vivo").items()
-            if not lt.get("palabras")]
+        # cada tramo con palabras en su lista en algun pedido medido del vivo
+        con_pal = {tr for x, v in t.items() if x[0] == "vivo" and v.get("lista")
+                   for tr, w in v["lista"]["por_tramo"].items() if w["palabras"]}
+        vacios = [tr for tr in vivo_carga.TRAMOS if tr not in con_pal]
         p.anotar(f"listas       {'ok ' if not vacios else 'MAL'} por tramo: tramos "
-                 f"sin palabras acumuladas en el engine {vacios}")
+                 f"sin palabras en ningun pedido medido {vacios}")
         malos += bool(vacios)
+    orden(p, k, "neutro", {})
+    neutro_despues = tanda(p, k, corto, ["chat"], "neutro despues", por_pedido=True)
+    for g in corto:
+        malos += not comparar(p, "neutro", neutro_antes, neutro_despues, g, True)
     return malos
 
 
@@ -1438,6 +1524,13 @@ def fase_tamanos(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
     tamanos = [n[0] if len(n) == 1 else n for n in tamanos]
     por_t = a.listas == "por_tramo"
     pref = "t" if por_t else "n"
+    if not por_t and any(not isinstance(n, int) and len(set(n)) > 1
+                         for n in tamanos):
+        # con la lista compartida vale el n del tramo de ENTRADA del pedido para
+        # toda la lista: p/r/h distintos no hacen lo que parecen
+        raise SystemExit(f"--tamanos {a.tamanos!r}: p/r/h distintos van con "
+                         "--listas por_tramo")
+    hechos: dict[str, pathlib.Path] = {}
 
     def texto(n) -> str:
         return str(n) if isinstance(n, int) else "/".join(map(str, n))
@@ -1468,41 +1561,33 @@ def fase_tamanos(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
                  f"{json.dumps(est.get('cruce_tramo'))} beta "
                  f"{json.dumps(est.get('beta_tramo'))} siembra "
                  f"{json.dumps(est.get('siembra_tramo'))}")
-        antes = est["memoria"]
-        t = tanda(p, k, {"vivo": viv}, casos, nom, por_pedido=True)
+        t = tanda(p, k, {"vivo": viv}, casos, nom, por_pedido=True,
+                  lista=n != 0)
         orden(p, k, "neutro", {})
-        despues = http("/vivo/estado", k)["memoria"]
         _guardar(archivo_de(n), t)
+        hechos[nom] = archivo_de(n)
         malos += sum(1 for v in t.values() if v["mal"])
         m = _medida(t, lambda x: True)
         p.anotar(f"aceptados    {nom}: {m['acept_paso']:.3f} por paso, "
                  f"{m['tok_s']:.1f} tok/s, {m['ms_paso']:.2f} ms por paso, "
-                 f"{m['tokens']} tokens")
+                 f"{m['tokens']} tokens (media de textos distintos: lo apareado "
+                 "sale del juez sobre capturas)")
         p.anotar(f"por tramo    {nom}: {_por_tramo(t, 'vivo')}")
-        li = _lista(antes, despues, "vivo")
-        pedidos = max(li.get("pedidos", 0), 1)
-        p.anotar(f"lista        {nom}: {li.get('pedidos', 0)} pedidos, palabras al "
-                 f"cerrar {li.get('palabras', 0) / pedidos:.0f} por pedido, llenas "
-                 f"{li.get('llenas', 0)}, caidas {li.get('caidas', 0)}")
-        for tr, lt in _lista_tramo(antes, despues, "vivo").items():
-            p.anotar(f"lista tramo  {nom} {tr}: palabras al cerrar "
-                     f"{lt.get('palabras', 0) / pedidos:.0f} por pedido, llenas "
-                     f"{lt.get('llenas', 0)}, caidas {lt.get('caidas', 0)}")
-    if extra:
-        b0 = SALIDA / f"{raiz}_beta0.json"
-        if not b0.exists():
-            p.anotar("tabla        MAL extra: falta la pasada beta 0 (--tamanos 0)")
-            return malos + 1
-        series = {"beta 0": _leer(b0)}
-    else:
-        series = {"beta 0": _leer(MEMORIA_CON)}
-        for ruta in sorted(SALIDA.glob("memoria_beta_*.json")):
-            series[f"N={ruta.stem.rsplit('_', 1)[1]}"] = _leer(ruta)
-    for ruta in sorted(SALIDA.glob(f"{raiz}_[nt]_*.json")):
-        partes = ruta.stem.removeprefix(raiz).split("_")
-        series[("por_tramo " if partes[1] == "t" else "")
-               + f"n={partes[2].replace('-', '/')}"
-               + (f" cruce {partes[3][1:]}" if len(partes) > 3 else "")] = _leer(ruta)
+        if n != 0:
+            malos += filas_lista_pedidos(p, nom, t)
+    # la tabla, solo con las pasadas de ESTA corrida contra la base beta 0 (con la
+    # fecha de su archivo: puede ser de otra sesion)
+    b0 = SALIDA / f"{raiz}_beta0.json" if extra else MEMORIA_CON
+    if "extra beta 0" in hechos:
+        b0 = hechos.pop("extra beta 0")
+    if not b0.exists():
+        p.anotar(f"tabla        MAL falta la base beta 0 ({b0.name})")
+        return malos + 1
+    p.anotar(f"tabla        base beta 0: {b0.name} del "
+             f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(b0.stat().st_mtime))}")
+    series = {"beta 0": _leer(b0)}
+    for nom, ruta in hechos.items():
+        series[nom] = _leer(ruta)
     comunes = None
     for s in series.values():
         ks = {x for x in s if x[0] == "vivo"}
@@ -2627,6 +2712,9 @@ def main() -> None:
                     help="memoria --fase tamanos: lugares en uso de la lista a medir "
                          "(orden n en caliente, hasta el tope del arranque); cada "
                          "uno un entero o p/r/h por tramo, p. ej. 512,512/512/128")
+    ap.add_argument("--sin-extra", action="store_true",
+                    help="memoria --fase extra: sin la pasada de los casos extra "
+                         "(solo neutro antes/despues y --por-tramo)")
     ap.add_argument("--por-tramo", type=int, default=0, metavar="N",
                     help="memoria --fase extra: ademas los casos largos de 3 mil con "
                          "listas por tramo de N lugares y un id de control, "

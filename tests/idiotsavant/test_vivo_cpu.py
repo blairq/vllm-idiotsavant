@@ -1797,17 +1797,23 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
     idx = torch.tensor([1, 2], dtype=torch.int32)
     smp = torch.tensor([[7, 8, 1, 1], [3, 0, 0, 0]])
     ns = torch.tensor([2, 1], dtype=torch.int32)
-    m0.anotar(idx, smp, ns, rangos[0].grupo_req, rangos[0].tramo_req)
+    # el borrador propuso 7 (aceptada, en la ventana: empujada) y 9 (rechazada,
+    # en la ventana: empujada, el costo)
+    borr = torch.full((m0.ids3.shape[0], P), -1, dtype=torch.int64)
+    borr[1, 0], borr[1, 1] = 7, 9
+    m0.anotar(idx, smp, ns, rangos[0].grupo_req, rangos[0].tramo_req, borr)
     c = m0.cuentas
-    # [aceptada | rechazo]: emitidas, en_ventana, en_16, con_beta, por_beta
-    assert c[opciones.VIVO, t1, 0, 0].tolist() == [1, 1, 1, 1, 1]
-    assert c[opciones.VIVO, t1, 1, 1].tolist() == [1, 1, 0, 0, 0]
-    assert int(c.sum()) == 7
+    # [aceptada | rechazo]: emitidas, en_ventana, en_16, con_beta, por_beta,
+    # borrador_empujado
+    assert c[opciones.VIVO, t1, 0, 0].tolist() == [1, 1, 1, 1, 1, 1]
+    assert c[opciones.VIVO, t1, 1, 1].tolist() == [1, 1, 0, 0, 0, 1]
+    assert int(c.sum()) == 9
     assert (m0.cand_req[1:3, :, 0] == -1).all()   # verificados: propuesta consumida
     res = m0.resumen()
     assert res["cuentas"][3] == "aceptada_con_beta"
-    assert res[f"vivo/{opciones.TRAMOS[t1]}"]["total"] == [1, 1, 1, 1, 1,
-                                                           1, 1, 0, 0, 0]
+    assert res["cuentas"][11] == "rechazo_borrador_empujado"
+    assert res[f"vivo/{opciones.TRAMOS[t1]}"]["total"] == [1, 1, 1, 1, 1, 1,
+                                                           1, 1, 0, 0, 0, 1]
     m0.beta_req.zero_()
     m0.forma_req.zero_()
 
@@ -2078,10 +2084,44 @@ def test_memoria_listas_por_tramo():
     assert pt["pensamiento"]["cerrados"] == [4, 1, 2]
     assert pt["herramienta"]["cerrados"] == [4, 1, 0]
     assert res["vivo"]["cerrados"][:4] == [1, 8, 1, 2]
+    # en un mismo paso: 30 en pensamiento, </think> (no entra; pasa a respuesta),
+    # 31 en respuesta, <|im_end|> no entra
+    RES = opciones.RESPUESTA
+    for m_ in (ref, ker):
+        m_.reiniciar(1, [], grupo=opciones.VIVO, n=4, listas=1, tramo_=PEN,
+                     pedido="p1")
+        m_.anotar(torch.tensor([1], dtype=torch.int32),
+                  torch.tensor([[30, opciones.CIERRA_PENSAR, 31, 248046]]),
+                  torch.tensor([4], dtype=torch.int32), cero,
+                  torch.full((5,), PEN, dtype=torch.int32))
+    for a_ in ("ids3", "ult3", "punt3", "caidas", "largo"):
+        assert torch.equal(getattr(ref, a_), getattr(ker, a_)), a_
+    assert [ref.ventana(1, t)[0] for t in range(NT)] == [[30], [31], []]
+    assert int(ref.largo[1]) == 4
+    # lista por pedido (id externo): abierta; ``cerrar`` solo si la ranura es suya
+    p1 = ref.resumen()["lista"]["pedidos"]["p1"]
+    assert p1["abierto"] and p1["segmentos"] == 1 and p1["palabras"] == 2
+    ref.cerrar(1, "otro")
+    assert ref.resumen()["lista"]["pedidos"]["p1"]["abierto"]
+    ref.cerrar(1, "p1")
+    p1 = ref.resumen()["lista"]["pedidos"]["p1"]
+    assert not p1["abierto"] and p1["palabras"] == 2
+    assert p1["por_tramo"]["respuesta"]["palabras"] == 1
+    assert ref.resumen()["lista"]["vivo"]["abiertos"][0] == 0
+    # vuelta de un desalojo: suma un segmento; lo emitido va a la lista del tramo
+    # en que salio (sin especiales)
+    ref.reiniciar(1, [40, opciones.CIERRA_PENSAR, 41], prompt=[opciones.ABRE_PENSAR],
+                  grupo=opciones.VIVO, n=4, listas=1, tramo_=RES, pedido="p1")
+    assert [ref.ventana(1, t)[0] for t in range(NT)] == [[40], [41], []]
+    p1 = ref.resumen()["lista"]["pedidos"]["p1"]
+    assert p1["segmentos"] == 2 and p1["abierto"]
+    # un pedido nuevo con el mismo id empieza de cero
+    ref.reiniciar(1, [], grupo=opciones.VIVO, pedido="p1")
+    assert ref.resumen()["lista"]["pedidos"]["p1"]["segmentos"] == 1
     fila("vivo memoria listas por tramo ok  cupo n por tramo con desalojo dentro del "
          "tramo, empujon entero en el tramo de la propuesta y por cruce en los "
-         "otros, compartida sin mirar el tramo; referencia = kernels; lista por "
-         "tramo")
+         "otros, compartida sin mirar el tramo; especiales fuera y tramo por token "
+         "dentro del paso; referencia = kernels; lista por tramo y por pedido")
 
 
 def test_memoria_siembra_y_lista():
@@ -2158,8 +2198,10 @@ def test_memoria_kernels_interprete():
     contra la referencia en torch de ``memoria.py``: ``anotar`` (ventana, puntajes,
     desalojo, largo, cuentas por clase y propuesta consumida) en 40 pasos con las
     tres formas y vida 0 y > 0; ``empujar`` (beta 0 y relleno sin tocar la fila) y
-    ``registrar``."""
-    from vllm.idiotsavant.vivo import memoria
+    ``registrar``. Con tokens especiales (no entran a la lista; los de tramo
+    cambian la lista a mitad del paso), un pedido con listas por tramo y cruce y la
+    propuesta del borrador (``borrador_empujado``)."""
+    from vllm.idiotsavant.vivo import memoria, opciones
 
     R, P, N, KK, V = 4, 3, 32, 16, 64
     g = torch.Generator().manual_seed(23)
@@ -2182,6 +2224,13 @@ def test_memoria_kernels_interprete():
         m_.reiniciar(0, [], prompt=prompt, siembra=20, grupo=0)
         # el pedido 2 con 12 lugares en uso (orden n en caliente)
         m_.reiniciar(2, [], grupo=0, n=12)
+        # el pedido 3 con listas por tramo (n 12/N/8) y cruce 0,5
+        m_.reiniciar(3, [], grupo=1, n=[12, N, 8], listas=1, tramo_=1)
+        m_.cruce_req[3] = 0.5
+    # tokens especiales en lo emitido (no entran; los de tramo lo cambian a mitad
+    # del paso) y la propuesta del borrador
+    esp = torch.tensor([opciones.CIERRA_PENSAR, opciones.ABRE_HERRAMIENTA,
+                        opciones.CIERRA_HERRAMIENTA, opciones.ABRE_PENSAR, 248046])
 
     def igual(paso):
         for a in ("ids3", "ult3", "largo", "cuentas", "cand_req", "caidas", "n_req"):
@@ -2199,11 +2248,19 @@ def test_memoria_kernels_interprete():
         igual(f"registrar {paso}")
         idx = torch.tensor([3, -1, 0, 2], dtype=torch.int32)
         smp = torch.randint(0, V, (4, P + 1), generator=g)
+        pone = torch.rand(4, P + 1, generator=g) < 0.15
+        smp = torch.where(pone, esp[torch.randint(0, 5, (4, P + 1), generator=g)],
+                          smp)
         ns = torch.randint(0, P + 2, (4,), generator=g, dtype=torch.int32)
+        borr = torch.randint(-1, V, (R + 1, P), generator=g)
         for m_ in (ref, ker):
-            m_.anotar(idx, smp, ns, grupo, tramo)
+            m_.anotar(idx, smp, ns, grupo, tramo, borr)
         igual(f"anotar {paso}")
     assert int(ref.cuentas[..., 4].sum()) > 0 and int(ref.cuentas[..., 1].sum()) > 0
+    assert int(ref.cuentas[:, :, :, 1, 5].sum()) > 0     # rechazadas empujadas
+    assert int((ref.ids3 >= memoria.opciones.ESPECIALES).sum()) == 0
+    # el pedido 3 (por tramo) tiene palabras en mas de una lista
+    assert int(((ref.ids3[3] >= 0).sum(1) > 0).sum()) >= 2
     assert int((ref.ids[:4] >= 0).sum(1).max()) == N     # hubo desalojos
     assert int(ref.caidas.sum()) > 0
     # el pedido 2 no pasa de sus 12 lugares (los demas, vacios) y desalojo

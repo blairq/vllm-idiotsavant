@@ -67,12 +67,13 @@ con la captura prendida.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from collections.abc import Sequence
 
 import numpy as np
 import torch
 
-from vllm.idiotsavant.vivo import opciones
+from vllm.idiotsavant.vivo import opciones, tramo
 from vllm.logger import init_logger
 
 log = init_logger(__name__)
@@ -81,7 +82,12 @@ NT = len(opciones.TRAMOS)
 NG = len(opciones.GRUPOS)
 K = opciones.CANDIDATOS
 CLASES = ("aceptada", "rechazo")
-CUENTAS = ("emitidas", "en_ventana", "en_16", "con_beta", "por_beta")
+# borrador_empujado: la palabra del borrador en esa posicion tenia empujon; en
+# ``aceptada``, la aceptada; en ``rechazo``, la rechazada (el costo del empujon)
+CUENTAS = ("emitidas", "en_ventana", "en_16", "con_beta", "por_beta",
+           "borrador_empujado")
+# pedidos con su lista en ``resumen`` (los ultimos, por id externo)
+PEDIDOS_MAX = 256
 BETA_MIN, BETA_MAX = opciones.BETA_MIN, opciones.BETA_MAX
 DEC_MIN, DEC_MAX = 0.0, float(opciones.MEMORIA_N_MAX)
 FORMAS = opciones.FORMAS
@@ -238,6 +244,10 @@ class Memoria:
         # grupo y sembradas del pedido que ocupa cada ranura (-1: libre)
         self._grupo_ranura = np.full(filas, -1, np.int64)
         self._sembradas = np.zeros(filas, np.int64)
+        # id externo del pedido de cada ranura y la lista de los ultimos
+        # ``PEDIDOS_MAX`` pedidos por id (``resumen``)
+        self._pedido_ranura: list[str | None] = [None] * filas
+        self.pedidos: OrderedDict[str, dict] = OrderedDict()
         self.tabla_siembra = torch.zeros(2 * NT, dtype=torch.int32, device=dev)
         self.siembra = np.zeros(NT, np.int32)
         # lugares en uso (orden ``n``, por tramo de entrada; por defecto el tope) y
@@ -263,6 +273,9 @@ class Memoria:
         # escala ni tope suave)
         self.cand_req = torch.full((filas, P, K), -1, dtype=torch.int32, device=dev)
         self.val_req = torch.zeros(filas, P, K, dtype=torch.float32, device=dev)
+        # sin la propuesta del borrador (``anotar`` sin ``borradores``)
+        self._sin_borrador = torch.full((filas, P), -1, dtype=torch.int64,
+                                        device=dev)
         self.cuentas = torch.zeros((NG, NT, P, len(CLASES), len(CUENTAS)),
                                    dtype=torch.int64, device=dev)
         # posicion de cada fila de la cabeza (filas = pedidos x P, por pedido)
@@ -319,20 +332,44 @@ class Memoria:
         self.lista[g] += torch.stack([uno, tot[0], tot[1], tot[2],
                                       uno * int(self._sembradas[r])])
         self.lista_tramo[g] += por_t
+        pedido = self._pedido_ranura[r]
+        if pedido is not None and pedido in self.pedidos:
+            # un tramo (segmento) del pedido: hasta el fin o hasta un desalojo; en
+            # la placa, se lee en ``resumen``
+            self.pedidos[pedido]["tramos"].append(
+                (self._segmento(r, tot, por_t), int(self._sembradas[r])))
         self._grupo_ranura[r] = -1
+        self._pedido_ranura[r] = None
+
+    def _segmento(self, r: int, tot: torch.Tensor,
+                  por_t: torch.Tensor) -> torch.Tensor:
+        """[palabras, llena, caidas, (palabras, llenas, caidas) por tramo,
+        especiales en las listas] de la ranura ``r`` (en la placa)."""
+        esp = (self.ids3[r] >= opciones.ESPECIALES).sum().reshape(1)
+        return torch.cat([tot, por_t.reshape(-1), esp.to(tot.dtype)])
+
+    def cerrar(self, r: int, pedido: str) -> None:
+        """El pedido ``pedido`` dejo la ranura ``r`` (termino o se desalojo): se
+        cierra su lista si la ranura sigue siendo suya (si no, ya la cerro el
+        pedido que entro despues)."""
+        if self._pedido_ranura[r] == pedido:
+            self._cerrar_ranura(r)
 
     def reiniciar(self, r: int, generados: Sequence[int] = (),
                   prompt: Sequence[int] = (), siembra: int = 0,
                   grupo: int = -1, n: int | Sequence[int] | None = None,
-                  listas: int = 0, tramo_: int = opciones.RESPUESTA) -> None:
+                  listas: int = 0, tramo_: int = opciones.RESPUESTA,
+                  pedido: str | None = None) -> None:
         """Ranura ``r`` vacia; ``generados``: lo ya emitido si vuelve de un desalojo
-        (quedan las ultimas n palabras distintas, puntaje 1); ``siembra``: ademas las
-        ultimas palabras distintas de ``prompt`` (ver arriba). ``grupo``: el del
-        pedido que entra (para ``lista``; -1 no lo cuenta). ``n``: lugares en uso
-        (None: el tope N; un entero para todas las listas o uno por lista).
-        ``listas``: 0 compartida, 1 por tramo; con listas por tramo lo que se carga
-        aca va a la lista del tramo de entrada ``tramo_`` (lo emitido antes de un
-        desalojo no guarda su tramo)."""
+        (quedan las ultimas n palabras distintas de cada lista, sin especiales,
+        puntaje 1); ``siembra``: ademas las ultimas palabras distintas de ``prompt``
+        (ver arriba). ``grupo``: el del pedido que entra (para ``lista``; -1 no lo
+        cuenta). ``n``: lugares en uso (None: el tope N; un entero para todas las
+        listas o uno por lista). ``listas``: 0 compartida, 1 por tramo; con listas
+        por tramo lo emitido va a la lista del tramo en que salio y la siembra a la
+        del tramo de entrada ``tramo_``. ``pedido``: id externo, para la lista por
+        pedido de ``resumen`` (un pedido nuevo con el mismo id la empieza de nuevo;
+        la vuelta de un desalojo le suma un tramo)."""
         self._cerrar_ranura(r)
         ns = ([self.N] * NT if n is None else [int(n)] * NT if isinstance(n, int)
               else [int(x) for x in n])
@@ -345,14 +382,25 @@ class Memoria:
         self.n_req[r] = torch.tensor(ns, dtype=torch.int32)
         self.modo_req[r] = int(listas)
         b = min(max(int(tramo_), 0), NT - 1) if listas == 1 else 0
-        n_r = ns[b]
         gen = list(generados)
         self.largo[r] = len(gen)
-        ultima: dict[int, int] = {}
+        # lo ya emitido (vuelta de un desalojo), sin especiales: con listas por
+        # tramo cada palabra a la lista del tramo en que salio (las transiciones de
+        # ``tramo`` desde el estado del prompt)
+        por_b: list[dict[int, int]] = [{} for _ in range(NT)]
+        tr_gen = [b] * len(gen)
+        if listas == 1 and gen:
+            tt = tramo.inicial(prompt)
+            for i, x in enumerate(gen):
+                tr_gen[i] = tt
+                tt = tramo.DESTINO.get(int(x), tt)
         for i in range(len(gen) - 1, -1, -1):
-            if len(ultima) == n_r:
-                break
-            ultima.setdefault(int(gen[i]), i)
+            x, bb = int(gen[i]), tr_gen[i]
+            if x >= opciones.ESPECIALES or x < 0 or len(por_b[bb]) == ns[bb]:
+                continue
+            por_b[bb].setdefault(x, i)
+        ultima = por_b[b]
+        n_r = ns[b]
         sembradas = 0
         if siembra > 0:
             n_p = len(prompt)
@@ -366,29 +414,45 @@ class Memoria:
                 sembradas += 1
         self._grupo_ranura[r] = grupo
         self._sembradas[r] = sembradas
-        if ultima:
-            orden = sorted(ultima.items(), key=lambda x: x[1])
+        self._pedido_ranura[r] = pedido
+        if pedido is not None and grupo >= 0:
+            reg = self.pedidos.pop(pedido, None)
+            if reg is None or not gen:
+                reg = {"grupo": grupo, "tramos": []}
+            self.pedidos[pedido] = reg
+            while len(self.pedidos) > PEDIDOS_MAX:
+                self.pedidos.popitem(last=False)
+        dev = self.ids.device
+        for bb, ult_b in enumerate(por_b):
+            if not ult_b:
+                continue
+            orden = sorted(ult_b.items(), key=lambda x: x[1])
             k = len(orden)
-            dev = self.ids.device
-            self.ids3[r, b, :k] = torch.tensor([x[0] for x in orden],
-                                               dtype=torch.int32, device=dev)
-            self.ult3[r, b, :k] = torch.tensor([x[1] for x in orden],
-                                               dtype=torch.int32, device=dev)
-            self.punt3[r, b, :k] = 1.0
+            self.ids3[r, bb, :k] = torch.tensor([x[0] for x in orden],
+                                                dtype=torch.int32, device=dev)
+            self.ult3[r, bb, :k] = torch.tensor([x[1] for x in orden],
+                                                dtype=torch.int32, device=dev)
+            self.punt3[r, bb, :k] = 1.0
 
     def anotar(self, idx_mapping: torch.Tensor, muestreados: torch.Tensor,
                num_muestreados: torch.Tensor, grupo_req: torch.Tensor,
-               tramo_req: torch.Tensor) -> None:
+               tramo_req: torch.Tensor,
+               borradores: torch.Tensor | None = None) -> None:
         """Despues de verificar (los dos rangos, sin sincronizar): cuenta lo que
-        eligio la cabeza en la propuesta anterior contra lo emitido y pasa lo emitido
-        a la ventana. ``tramo_req`` es el de ANTES de este paso. Las filas sin pedido
-        (-1) no tocan nada."""
+        eligio la cabeza en la propuesta anterior y lo que propuso el borrador
+        (``borradores`` [ranuras, >= P], la propuesta verificada de cada ranura;
+        None: sin ``borrador_empujado``) contra lo emitido y pasa lo emitido a la
+        ventana (sin los tokens especiales; con listas por tramo, cada palabra a la
+        lista de su tramo). ``tramo_req`` es el de ANTES de este paso. Las filas
+        sin pedido (-1) no tocan nada."""
         n = idx_mapping.shape[0]
         if n == 0:
             return
+        if borradores is None:
+            borradores = self._sin_borrador
         if not self.kernels:
             self._anotar_ref(idx_mapping, muestreados, num_muestreados, grupo_req,
-                             tramo_req)
+                             tramo_req, borradores)
             return
         from vllm.idiotsavant.vivo.memoria_kernels import anotar_kernel
 
@@ -397,14 +461,18 @@ class Memoria:
             smp = smp.contiguous()
         anotar_kernel[(n,)](
             idx_mapping, smp, smp.stride(0), num_muestreados, grupo_req, tramo_req,
-            self.cand_req, self.val_req, self.beta_req, self.dec_req, self.forma_req,
-            self.vida_req, self.ids3, self.ult3, self.punt3, self.largo, self.cuentas,
-            self.caidas, self.n_req, self.modo_req,
-            min(smp.shape[1], self.P), self.P, self.N, NT, NG, TOPE=TOPE, K=K,
+            borradores, borradores.stride(0), self.cand_req, self.val_req,
+            self.beta_req, self.dec_req, self.forma_req, self.vida_req, self.ids3,
+            self.ult3, self.punt3, self.largo, self.cuentas, self.caidas, self.n_req,
+            self.modo_req, self.cruce_req, min(smp.shape[1], self.P), self.P,
+            self.N, NG, NT=NT, NC=len(CUENTAS), ESPECIALES=opciones.ESPECIALES,
+            ABRE_PENSAR=opciones.ABRE_PENSAR, CIERRA_PENSAR=opciones.CIERRA_PENSAR,
+            ABRE_HERR=opciones.ABRE_HERRAMIENTA,
+            CIERRA_HERR=opciones.CIERRA_HERRAMIENTA, TOPE=TOPE, K=K,
             BLOCK_N=self._bloque_n, BLOCK_P=self._bloque_p, num_warps=4)
 
     def _anotar_ref(self, idx_mapping, muestreados, num_muestreados, grupo_req,
-                    tramo_req) -> None:
+                    tramo_req, borradores) -> None:
         """``anotar_kernel`` en torch (CPU), fila por fila."""
         n = idx_mapping.shape[0]
         idx = idx_mapping[:n].tolist()
@@ -419,32 +487,67 @@ class Memoria:
             forma, vida = self.forma_req[r], self.vida_req[r]
             g = min(max(int(grupo_req[r]), 0), NG - 1)
             t = min(max(int(tramo_req[r]), 0), NT - 1)
-            # la lista del tramo vigente (por tramo) o la compartida
-            b = t if int(self.modo_req[r]) == 1 else 0
-            wid, wult, wpunt = (self.ids3[r, b].clone(), self.ult3[r, b].clone(),
-                                self.punt3[r, b].clone())
-            d = (largo - 1 - wult.to(torch.int64)).float()
+            modo = int(self.modo_req[r])
+            cruce = float(self.cruce_req[r])
+            factor = ([1.0 if bb == t else cruce for bb in range(NT)] if modo == 1
+                      else [1.0] + [0.0] * (NT - 1))
+            d3 = (largo - 1 - self.ult3[r].to(torch.int64)).float()
             for j in range(min(c, self.P)):
                 e = int(smp[i][j])
                 if not (j < ns and int(self.cand_req[r, j, 0]) >= 0):
                     continue
-                w = peso(self.beta_req[r, j], self.dec_req[r, j], forma, vida, wpunt,
-                         d)
-                hit = wid == e
-                w_e = torch.where(hit, w, 0.0).max()
+                dft = int(borradores[r, j])
+                # en float32, como el kernel
+                en_ven = False
+                w_e = torch.zeros((), dtype=torch.float32)
+                w_d = torch.zeros((), dtype=torch.float32)
+                for bb in range(NT):
+                    if factor[bb] <= 0:
+                        continue
+                    f = torch.tensor(factor[bb], dtype=torch.float32)
+                    w = peso(self.beta_req[r, j], self.dec_req[r, j], forma, vida,
+                             self.punt3[r, bb], d3[bb])
+                    hit = self.ids3[r, bb] == e
+                    en_ven = en_ven or bool(hit.any())
+                    w_e = torch.maximum(w_e, torch.where(hit, w, 0.0).max() * f)
+                    hd = self.ids3[r, bb] == dft
+                    w_d = torch.maximum(w_d, torch.where(hd, w, 0.0).max() * f)
                 eq = self.cand_req[r, j] == e
                 v_e = torch.where(eq, self.val_req[r, j], 0.0).sum()
                 en16 = bool(eq.any())
                 con_beta = en16 and bool(w_e > 0)
                 por_beta = con_beta and bool(v_e - w_e < self.val_req[r, j, K - 1])
                 clase = int(j >= ns - 1)
+                emp = dft >= 0 and w_d > 0 and (dft == e) == (clase == 0)
                 self.cuentas[g, t, j, clase] += torch.tensor(
-                    [1, int(hit.any()), int(en16), int(con_beta), int(por_beta)])
+                    [1, int(en_ven), int(en16), int(con_beta), int(por_beta),
+                     int(emp)])
             self.cand_req[r, :, 0] = -1
+            tt = t
+            b = t if modo == 1 else 0
+            wid, wult, wpunt = (self.ids3[r, b].clone(), self.ult3[r, b].clone(),
+                                self.punt3[r, b].clone())
             caidas = 0
             en_uso = torch.arange(self.N, device=wid.device) < int(self.n_req[r, b])
             for j in range(ns):
                 tok, gi = int(smp[i][j]), largo + j
+                nt_ = tramo.DESTINO.get(tok, tt)
+                if nt_ != tt:
+                    self.caidas[r, tt] += caidas
+                    caidas = 0
+                    nb = nt_ if modo == 1 else 0
+                    if nb != b:
+                        self.ids3[r, b], self.ult3[r, b], self.punt3[r, b] = (
+                            wid, wult, wpunt)
+                        b = nb
+                        wid, wult, wpunt = (self.ids3[r, b].clone(),
+                                            self.ult3[r, b].clone(),
+                                            self.punt3[r, b].clone())
+                        en_uso = (torch.arange(self.N, device=wid.device)
+                                  < int(self.n_req[r, b]))
+                    tt = nt_
+                if tok >= opciones.ESPECIALES:
+                    continue
                 hit = wid == tok
                 if hit.any():
                     s = int(hit.nonzero()[0])
@@ -467,7 +570,7 @@ class Memoria:
                 wult[s] = gi
             self.ids3[r, b], self.ult3[r, b], self.punt3[r, b] = wid, wult, wpunt
             self.largo[r] = largo + ns
-            self.caidas[r, t] += caidas
+            self.caidas[r, tt] += caidas
 
     def ventana(self, r: int, b: int = 0
                 ) -> tuple[list[int], list[int], list[float]]:
@@ -687,6 +790,38 @@ class Memoria:
                 "abiertos": [int(x) for x in abiertos],
                 "por_tramo": {tn: {"cerrados": [int(x) for x in cerrados_t[gi, ti]],
                                    "abiertos": [int(x) for x in abiertos_t[ti]]}
+                              for ti, tn in enumerate(opciones.TRAMOS)}}
+        out["lista"]["pedidos"] = self._lista_pedidos()
+        return out
+
+    def _lista_pedidos(self) -> dict:
+        """La lista de cada uno de los ultimos pedidos, por id externo (sincroniza):
+        palabras y llenas al cerrar (las del ultimo tramo del pedido: hasta el fin
+        o, si sigue en curso, ahora), caidas y sembradas sumadas sobre sus tramos
+        (``segmentos``: 1 + vueltas de desalojo); ``abierto``: todavia ocupa
+        ranura."""
+        ranura = {p: r for r, p in enumerate(self._pedido_ranura) if p is not None}
+        out = {}
+        for pedido, reg in self.pedidos.items():
+            segs = [(x.cpu().tolist(), s) for x, s in reg["tramos"]]
+            if pedido in ranura:
+                r = ranura[pedido]
+                tot, por_t = self._lista_ranura(r)
+                segs.append((self._segmento(r, tot, por_t).cpu().tolist(),
+                             int(self._sembradas[r])))
+            if not segs:
+                continue
+            ult = segs[-1][0]
+            caidas = [sum(x[0][2 + 3 * k] for x in segs) for k in range(NT + 1)]
+            out[pedido] = {
+                "grupo": opciones.GRUPOS[reg["grupo"]],
+                "abierto": pedido in ranura, "segmentos": len(segs),
+                "palabras": ult[0], "llenas": ult[1], "caidas": caidas[0],
+                "sembradas": sum(s for _, s in segs),
+                "especiales": max(x[0][-1] for x in segs),
+                "por_tramo": {tn: {"palabras": ult[3 + 3 * ti],
+                                   "llenas": ult[4 + 3 * ti],
+                                   "caidas": caidas[ti + 1]}
                               for ti, tn in enumerate(opciones.TRAMOS)}}
         return out
 

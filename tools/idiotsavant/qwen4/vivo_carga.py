@@ -261,13 +261,14 @@ def casos_extra() -> dict[str, tuple[dict, dict, str]]:
             "every file in full, each in its own fenced code block preceded by its "
             "path, with no placeholders.", None), "respuesta"),
         "extra_herramienta": (*caso(
-            plan + "Create the package `lista_tools` with the write_file tool, ONE "
-            "call per file, each with the complete content: lista_tools/__init__."
-            "py, lista_tools/store.py (three independent per-section lists with "
-            "quota and eviction), lista_tools/boost.py (logit boost with max over "
-            "lists), lista_tools/report.py (statistics and JSON/text output), "
-            "lista_tools/cli.py (argparse with subcommands) and tests/"
-            "test_store.py (at least 30 tests). No placeholders.", escribir),
+            # una sola llamada: el turno termina en la primera llamada a una
+            # herramienta (con una por archivo salian ~400 tokens de codigo)
+            plan + "Then make exactly ONE write_file call that creates "
+            "`lista_tools.py`, a single complete module (at least 1500 lines) "
+            "with: three independent per-section lists with quota and eviction, "
+            "logit boost with max over lists, statistics with JSON/text output, "
+            "an argparse CLI with subcommands, and at least 30 unittest test "
+            "cases at the end. No placeholders.", escribir),
             "herramienta"),
     }
 

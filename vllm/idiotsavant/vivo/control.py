@@ -315,6 +315,8 @@ class Vivo:
         # La cosecha corre en el hilo del paso y en el de la salida
         # (``AsyncOutput.get_output``): las dos bajo este candado.
         self._candado = threading.RLock()
+        # ranura de cada pedido en curso (para cerrar su lista en ``quitar``)
+        self._ranura_de: dict[str, int] = {}
         self.inicio = time.time()
         if self.principal:
             mr = max_num_reqs
@@ -393,7 +395,9 @@ class Vivo:
             self.mem.reiniciar(req_index, ids[prompt_len:], prompt=ids[:prompt_len],
                                siembra=self.mem.siembra_de(g, t), grupo=g,
                                n=self.mem.n_de(t, self.mem.listas_de(t)),
-                               listas=self.mem.listas_de(t), tramo_=t)
+                               listas=self.mem.listas_de(t), tramo_=t,
+                               pedido=opciones.id_externo(req_id))
+            self._ranura_de[req_id] = req_index
         self.grupo_np[req_index] = g
         sp = sampling_params
         extra = getattr(sp, "extra_args", None) or {}
@@ -407,6 +411,11 @@ class Vivo:
         """El pedido termino (``contados``: salidas con borradores verificados que
         le conto el planificador) o se desalojo (``contados`` None: sigue despues y
         el planificador cuenta tambien la salida que estaba en vuelo)."""
+        r = self._ranura_de.pop(req_id, None)
+        if self.mem is not None and r is not None:
+            # su lista se cierra ya (en la placa, en orden detras de sus anotar),
+            # si la ranura sigue siendo suya
+            self.mem.cerrar(r, opciones.id_externo(req_id))
         if not self.principal:
             return
         with self._candado:
@@ -595,7 +604,11 @@ class Vivo:
         self._rechazo.append(r)
 
     def verificado(self, input_batch, sampled: torch.Tensor,
-                   num_sampled: torch.Tensor, vivos) -> None:
+                   num_sampled: torch.Tensor, vivos,
+                   borradores: torch.Tensor | None = None) -> None:
+        """``borradores``: [ranuras, pasos] la propuesta que se acaba de verificar
+        de cada ranura (``req_states.draft_tokens``), para las cuentas de la
+        memoria."""
         n = input_batch.num_reqs
         if n == 0:
             return
@@ -642,7 +655,10 @@ class Vivo:
                         r for r, d in zip(info["req_ids"], info["draft"]) if d > 0)
         if self.mem is not None:
             # con el tramo de antes de este paso (el de cuando se propuso)
-            self.mem.anotar(idx, smp, ns, self.grupo_req, self.tramo_req)
+            if borradores is not None and borradores.shape[1] < self.P:
+                borradores = None
+            self.mem.anotar(idx, smp, ns, self.grupo_req, self.tramo_req,
+                            borradores)
         tramo.actualizar(self.tramo_req, idx, smp, ns)
         if self.principal:
             self.cosechar(vivos)
@@ -1298,7 +1314,8 @@ def rechazo(*args) -> None:
 def verificado(runner, input_batch, sampler_output) -> None:
     de(runner).verificado(input_batch, sampler_output.sampled_token_ids,
                           sampler_output.num_sampled,
-                          runner.req_states.req_id_to_index)
+                          runner.req_states.req_id_to_index,
+                          getattr(runner.req_states, "draft_tokens", None))
 
 
 def armar(runner) -> None:
