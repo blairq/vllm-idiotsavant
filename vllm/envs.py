@@ -206,7 +206,7 @@ if TYPE_CHECKING:
     VLLM_Q4_VIVO_CORRECTOR_TOPE: float = 3.0
     VLLM_Q4_VIVO_CORRECTOR_OCULTA: int = 64
     VLLM_Q4_VIVO_CORRECTOR_ESTADO: int = 0
-    VLLM_Q4_VIVO_LARGO_N: int = 262144
+    VLLM_Q4_VIVO_LARGO_N: int = 1048576
     VLLM_Q4_VIVO_CORRECTOR_DISCO_GB: float = 20.0
     VLLM_Q4_BORRADOR_W8: str = ""
     VLLM_ISV_PN172_DESALOJO_SESION: str = ""
@@ -1691,8 +1691,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 2 de la capa); 0 = apagado (la capa de 19 senales, mismos bits)
     "VLLM_Q4_VIVO_CORRECTOR_ESTADO": lambda: int(
         os.getenv("VLLM_Q4_VIVO_CORRECTOR_ESTADO", "0") or 0),
-    "VLLM_Q4_VIVO_LARGO_N": lambda: int(os.getenv("VLLM_Q4_VIVO_LARGO_N", "262144")
-                                        or 262144),
+    # LARGO_N: lugares de la tabla de n-gramas por pedido (hasta 8 claves por token
+    # emitido, sondeo de 8): 1M alcanza para ~90 mil tokens con carga 0,7 (12 MB por
+    # ranura y rango); las perdidas se cuentan en desbordes_ngramas
+    "VLLM_Q4_VIVO_LARGO_N": lambda: int(os.getenv("VLLM_Q4_VIVO_LARGO_N", "1048576")
+                                        or 1048576),
     "VLLM_Q4_VIVO_CORRECTOR_DISCO_GB": lambda: float(
         os.getenv("VLLM_Q4_VIVO_CORRECTOR_DISCO_GB", "20") or 20),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
