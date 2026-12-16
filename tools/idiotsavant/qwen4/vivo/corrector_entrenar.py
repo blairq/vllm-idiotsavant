@@ -108,10 +108,11 @@ Variantes: ``sin`` (delta 0), ``beta`` (empujon fijo ``--beta``), ``beta_T`` (el
 mismo multiplicado por la T de la fila), ``beta_tauT`` (por tau T: igual a beta en
 log q en todas las filas; tambien como base de los entrenados), ``servido`` (s_sin + el
 empujon servido ya penalizado: lo que sorteo el servidor, solo capturas con
-memoria) y los entrenados ``MODELO_PERDIDA_BASE``. Con ``--apilada MODELO``, el corrector
-apilado (``apilada1_acept_BASE`` y, con una vuelta mas, ``apilada2_acept_BASE``;
-ver ``apilada``). Las filas ``inicial - beta`` e
-``inicial - beta_T`` (el corrector sin entrenar contra su base) tienen que dar 0.
+memoria) y los entrenados ``MODELO_PERDIDA_BASE``. Con ``--apilada MODELO``,
+el corrector apilado (``apilada1_acept_BASE`` y, con una vuelta mas,
+``apilada2_acept_BASE``; ver ``apilada``). Las filas ``inicial - beta``,
+``inicial - beta_T`` e ``inicial - beta_tauT`` (el corrector sin entrenar contra
+su base) tienen que dar 0.
 Particiones: por captura (Pagoda -> resto y al reves) y, salvo
 ``--sin-mitades``, mitad de los pedidos -> la otra mitad dentro de Pagoda y dentro
 del resto (separa lo que es la capa del cambio de dominio). Por variante y tramo:
