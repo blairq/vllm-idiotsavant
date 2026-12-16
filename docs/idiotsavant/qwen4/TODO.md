@@ -597,3 +597,41 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
   prefijos con distinto largo de acierto cambia el prellenado y los bits. No se
   usan más para comparar bits; la prueba de mismos bits va con `--fase neutro
   --casos cortos` (los cortos del 15-12 sí repetían, 8 de 8).
+
+## DFlash2-plus: capa correctora, lo medido el 2026-12-16 y lo pendiente (sin decisiones nuevas)
+
+Carpetas bajo `datos/t/borrador_vivo/corrector_vivo_pesos/`. Ganancia = aceptación
+esperada con la capa servida − en cero, en la placa (`--contrastar`, IC95 por
+pedido, fila «todos»).
+
+Medido:
+- Ganancia en la placa por corrida: v19 +0,029 [+0,021, +0,038] (`contraste_vivo1`);
+  v33 +0,048 [+0,016, +0,081], intervalo ancho (`contraste_cola1`); v42 +0,028
+  [+0,016, +0,040] (`contraste_norm1`); sin puesto entre los 16 (fila 80), v1
+  +0,017 [+0,013, +0,020] (`contraste_162308`) y v18 / v19 / v22 +0,030 / +0,033 /
+  +0,0265 (`contraste-1359`; v22 +0,0265 [+0,024, +0,029], 65 pedidos). Sacar el
+  puesto no costó ganancia.
+- Lo que no movió la aceptación: el estado (A y a saturados y en escala); la cola
+  r+1 / r+2 (+0,002–0,003 en algunos ciclos); tope 6 contra 3; la derivada por el
+  filtro (GF − G0 entre −0,007 y −0,018 en los 29 ciclos de `20261216-132810` y
+  `20261216-135930`, y por debajo también en la placa); la derivada por el tope (GT
+  − G0 ≈ 0, `20261216-135930`); la mezcla (≈ 0, `20261216-132810`); las señales
+  N1…N5 fuera de línea: 17+N − 17 = +0,0046 [+0,0036, +0,0056] (`nuevas-162308-cero`,
+  240.200 posiciones, 38 pedidos apartados; sin capa 0,6818, 17 − cero +0,0249).
+- Techos (`filtro_capa_hoy`, `filtro_162308`): libre ≈ 0,90–0,91; con el conjunto
+  filtrado fijo ≈ 0,81–0,82; sin capa ≈ 0,66–0,68; 9,3–9,5 puntos de p en
+  candidatos filtrados; subida para que entre el filtrado de mayor p, p50
+  0,22–0,24 topes.
+
+Pendiente:
+- [ ] Costo del camino por memoria de `largo`: +0,48 ms por paso (señales + MLP
+  0,44 ms), la fila 77 no se cumple; rediseño en 2 lanzamientos o retiro: lo decide
+  el dueño.
+- [ ] La primera carga con apartado «final de cada pedido» sobrestima ≈ 0,025
+  (v18: +0,054 estimado contra +0,030 en la placa; v19 y v22, ≈ +0,056 / +0,058
+  acumulado contra +0,033 / +0,0265): volver a pedidos enteros apenas alcancen, o
+  margen mayor.
+- [ ] El engine no registra la versión de las señales al arrancar.
+- [ ] `--nuevas`: las filas de la línea base sin capa no tienen prueba de CPU.
+- [ ] En espera de decisión del dueño: adelantar el reentrenamiento del DFlash2 con
+  la captura de uso real (lp de las 7 posiciones).
