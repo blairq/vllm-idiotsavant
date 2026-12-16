@@ -73,7 +73,7 @@ from collections.abc import Sequence
 import numpy as np
 import torch
 
-from vllm.idiotsavant.vivo import opciones, tramo
+from vllm.idiotsavant.vivo import alternar, calibracion, opciones, tramo
 from vllm.logger import init_logger
 
 log = init_logger(__name__)
@@ -191,9 +191,10 @@ def leer_orden(o: dict, posiciones: int,
             raise ValueError(f"cruce {x!r}: va un numero de 0 a 1 (beta de las "
                              "palabras de las otras listas, con listas por tramo)")
         nuevos["cruce"], recortados["cruce"] = np.float32(x), []
-    if not nuevos:
+    if not nuevos and not alternar.leer(o) and not calibracion.leer(o):
         raise ValueError("memoria: va beta y/o decaimiento (por posicion), forma, "
-                         "vida, siembra, n, listas y/o cruce (por tramo)")
+                         "vida, siembra, n, listas y/o cruce (por tramo), o "
+                         "alternar/alternar_semilla/calibrar")
     return nuevos, recortados
 
 
@@ -285,6 +286,10 @@ class Memoria:
         # kernels de Triton en la placa; en la CPU la referencia en torch (la prueba
         # de CPU los prende para correrlos en el interprete de Triton)
         self.kernels = dev.type == "cuda"
+        # medicion alternando el empujon por bloques (``alternar.py``)
+        self.alt = alternar.Alternar(filas, P, dev)
+        # masa de la lista en el borrador contra lo emitido (``calibracion.py``)
+        self.cal = calibracion.Calibracion(filas, P, dev)
         self.subir()
 
     # --- ventana ---------------------------------------------------------------------
@@ -338,6 +343,9 @@ class Memoria:
             # la placa, se lee en ``resumen``
             self.pedidos[pedido]["tramos"].append(
                 (self._segmento(r, tot, por_t), int(self._sembradas[r])))
+            alt = self.alt.cerrar(r)
+            if alt is not None:
+                self.pedidos[pedido].setdefault("alt", []).append(alt)
         self._grupo_ranura[r] = -1
         self._pedido_ranura[r] = None
 
@@ -422,6 +430,7 @@ class Memoria:
             self.pedidos[pedido] = reg
             while len(self.pedidos) > PEDIDOS_MAX:
                 self.pedidos.popitem(last=False)
+        self.alt.reiniciar(r, pedido)
         dev = self.ids.device
         for bb, ult_b in enumerate(por_b):
             if not ult_b:
@@ -690,6 +699,8 @@ class Memoria:
         torch.index_select(self.tabla_vida, 0, fila, out=self.vida_req)
         torch.index_select(self.tabla_cruce, 0, fila, out=self.cruce_req)
         torch.remainder(fila, NT, out=self.tramo_m)
+        if self.alt.activa:
+            self.alt.armar(self.beta_req)
 
     def host(self) -> dict[str, np.ndarray]:
         return {"beta": self.beta, "decaimiento": self.dec, "forma": self.forma,
@@ -697,10 +708,12 @@ class Memoria:
                 "listas": self.listas, "cruce": self.cruce}
 
     def guardar(self) -> tuple:
-        return tuple(v.copy() for v in self.host().values())
+        return tuple(v.copy() for v in (*self.host().values(), self.alt.host,
+                                        self.cal.host))
 
     def restaurar(self, g: tuple) -> None:
-        for v, copia in zip(self.host().values(), g):
+        for v, copia in zip((*self.host().values(), self.alt.host, self.cal.host), g,
+                            strict=True):
             v[...] = copia
 
     def neutro(self) -> None:
@@ -712,6 +725,8 @@ class Memoria:
         self.n_uso[:] = self.N
         self.listas[:] = 0
         self.cruce[:] = 0.0
+        self.alt.neutro()
+        self.cal.neutro()
 
     def subir(self) -> None:
         self.tabla_beta[:NT].copy_(torch.from_numpy(self.beta))
@@ -723,6 +738,8 @@ class Memoria:
         self.tabla_n[:NT].copy_(torch.from_numpy(self.n_uso))
         self.tabla_listas[:NT].copy_(torch.from_numpy(self.listas))
         self.tabla_cruce[:NT].copy_(torch.from_numpy(self.cruce))
+        self.alt.subir(self._pedido_ranura)
+        self.cal.subir()
 
     def espejo_ok(self) -> bool:
         ok = True
@@ -744,15 +761,17 @@ class Memoria:
                 "cruce_tramo": [float(x) for x in cruce]}
 
     def foto(self) -> dict:
-        return self._foto(self.beta, self.dec, self.forma, self.vida, self.siembra,
-                          self.n_uso, self.listas, self.cruce)
+        return {**self._foto(self.beta, self.dec, self.forma, self.vida,
+                             self.siembra, self.n_uso, self.listas, self.cruce),
+                **self.alt.foto(), **self.cal.foto()}
 
     def foto_neutra(self) -> dict:
-        return self._foto(np.zeros_like(self.beta), np.zeros_like(self.dec),
-                          np.full_like(self.forma, DECAE), np.zeros_like(self.vida),
-                          np.zeros_like(self.siembra),
-                          np.full_like(self.n_uso, self.N),
-                          np.zeros_like(self.listas), np.zeros_like(self.cruce))
+        return {**self._foto(np.zeros_like(self.beta), np.zeros_like(self.dec),
+                             np.full_like(self.forma, DECAE),
+                             np.zeros_like(self.vida), np.zeros_like(self.siembra),
+                             np.full_like(self.n_uso, self.N),
+                             np.zeros_like(self.listas), np.zeros_like(self.cruce)),
+                "alternar": 0, "alternar_semilla": 0, "calibrar": 0}
 
     def tablas(self) -> tuple[torch.Tensor, ...]:
         return (self.tabla_beta, self.tabla_dec, self.tabla_forma, self.tabla_vida,
@@ -792,6 +811,9 @@ class Memoria:
                                    "abiertos": [int(x) for x in abiertos_t[ti]]}
                               for ti, tn in enumerate(opciones.TRAMOS)}}
         out["lista"]["pedidos"] = self._lista_pedidos()
+        ranura = {p: r for r, p in enumerate(self._pedido_ranura) if p is not None}
+        out["alternar"] = self.alt.resumen(self.pedidos, ranura)
+        out["calibracion"] = self.cal.resumen()
         return out
 
     def _lista_pedidos(self) -> dict:

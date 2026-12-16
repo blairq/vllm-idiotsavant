@@ -56,6 +56,8 @@ import torch
 
 from vllm.idiotsavant.vivo import (
     adaptador,
+    alternar,
+    calibracion,
     captura,
     corrida,
     memoria,
@@ -654,6 +656,12 @@ class Vivo:
                     self._desalineados.update(
                         r for r, d in zip(info["req_ids"], info["draft"]) if d > 0)
         if self.mem is not None:
+            if self.mem.alt.activa:  # antes de anotar, que borra cand_req
+                self.mem.alt.contar(idx, ns, self.grupo_req, self.tramo_req,
+                                    self.mem.cand_req)
+            if self.mem.cal.activa and self.spec is not None:  # idem
+                self.mem.cal.contar(self.mem, self.spec, idx, smp, ns,
+                                    self.grupo_req, self.tramo_req)
             # con el tramo de antes de este paso (el de cuando se propuso)
             if borradores is not None and borradores.shape[1] < self.P:
                 borradores = None
@@ -663,10 +671,18 @@ class Vivo:
         if self.principal:
             self.cosechar(vivos)
 
-    def propuesto(self, input_batch, vivos, pen=None) -> None:
+    def propuesto(self, input_batch, vivos, pen=None,
+                  temperatura: torch.Tensor | None = None) -> None:
         """``pen``: ``PenaltiesState`` del muestreador (``prompt_bin_mask`` y
-        ``output_bin_counts``), o None."""
+        ``output_bin_counts``), o None; ``temperatura`` [ranuras] del muestreador
+        (para la calibracion de la memoria)."""
         n = input_batch.num_reqs
+        if (self.mem is not None and self.mem.cal.activa and n
+                and self.spec is not None and temperatura is not None):
+            # los dos rangos (all-gather adentro), fuera del grafo
+            h = adaptar(self.spec, self.spec._q4_vivo["h5"][:n], n)
+            self.mem.cal.propuesta(self.mem, self.spec, h.flatten(0, 1), n,
+                                   self.tau_req, temperatura)
         if not (self.principal and self.nivel) or n == 0 or self.spec is None:
             return
         spec = self.spec
@@ -1101,22 +1117,31 @@ class Vivo:
                 raise Rechazo("memoria: la memoria corta no esta instalada "
                               "(VLLM_Q4_VIVO_MEMORIA_N=N con el borrador "
                               "DFlash2)")
-            ts = self._tramos(o)
             try:
                 nuevos, recortados = memoria.leer_orden(o, self.P, mem.N)
+                alt = {**alternar.leer(o), **calibracion.leer(o)}
             except ValueError as e:
                 raise Rechazo(str(e)) from None
+            # ``alternar`` es global: sin otros campos, ``tramos`` no hace falta
+            ts = self._tramos(o) if nuevos or o.get("tramos") is not None else []
             host = mem.host()
             antes = {k: {opciones.TRAMOS[t]: host[k][t].tolist() for t in ts}
                      for k in nuevos}
             despues = {k: {opciones.TRAMOS[t]: v.tolist() for t in ts}
                        for k, v in nuevos.items()}
             despues["recortados"] = recortados
+            if alt:
+                antes.update({k: v for k, v in {**mem.alt.foto(),
+                                                **mem.cal.foto()}.items()
+                              if k in alt})
+                despues.update(alt)
 
             def cambio() -> None:
                 for k, v in nuevos.items():
                     for t in ts:
                         host[k][t] = v
+                mem.alt.poner(alt)
+                mem.cal.poner(alt)
 
             return cambio, antes, despues
         if tipo == "ranura":
@@ -1323,8 +1348,11 @@ def armar(runner) -> None:
 
 
 def propuesto(runner, input_batch) -> None:
-    pen = getattr(getattr(runner, "sampler", None), "penalties_state", None)
-    de(runner).propuesto(input_batch, runner.req_states.req_id_to_index, pen)
+    muestreo = getattr(runner, "sampler", None)
+    pen = getattr(muestreo, "penalties_state", None)
+    temp = getattr(getattr(muestreo, "sampling_states", None), "temperature", None)
+    de(runner).propuesto(input_batch, runner.req_states.req_id_to_index, pen,
+                         getattr(temp, "gpu", None))
 
 
 def estadisticas(runner) -> VivoStats | None:

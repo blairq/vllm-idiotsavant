@@ -59,6 +59,7 @@ import argparse
 import collections
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -889,7 +890,7 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
           etiqueta: str, semilla: int = 4321, por_pedido: bool = False,
           solo: set[str] | None = None,
           dados: dict[str, tuple[dict, dict]] | None = None,
-          lista: bool = False) -> dict:
+          lista: bool = False, alternar: bool = False) -> dict:
     """Cada caso con cada id de cada grupo, de a uno, con semilla fija (con
     ``por_pedido``, distinta para el j-esimo id de cada grupo: la misma serie en
     los dos grupos). Devuelve {(grupo, caso, id): {huella, tg, tramo: (pasos,
@@ -941,12 +942,15 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                 tok_tr = {t: int(v["tokens"])
                           for t, v in (r.get("tramos") or {}).items()}
                 out[(grupo, caso, x)]["tokens_tramo"] = tok_tr
-                if lista:
-                    # la lista de este pedido, por su id, recien terminado (el
-                    # siguiente con el mismo id la empieza de nuevo)
+                if lista or alternar:
+                    # la lista (y lo alternado) de este pedido, por su id, recien
+                    # terminado (el siguiente con el mismo id la empieza de nuevo)
                     mem = http("/vivo/estado", k).get("memoria") or {}
                     out[(grupo, caso, x)]["lista"] = mem.get("lista", {}).get(
                         "pedidos", {}).get(f"chatcmpl-{x}")
+                    out[(grupo, caso, x)]["alternar"] = (
+                        mem.get("alternar") or {}).get("pedidos", {}).get(
+                        f"chatcmpl-{x}")
                 p.anotar(f"pedido       {etiqueta} {grupo} {caso} {x}: huella "
                          f"{_huella(r)}, entrada {r.get('prompt')} tokens, "
                          f"{r.get('tokens')} tokens, fin {r.get('fin')}, llamadas "
@@ -1612,6 +1616,429 @@ def fase_brazos(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
     return malos
 
 
+ALT_TRAMOS = (*vivo_carga.TRAMOS, "total")
+# balance (c): pasos con contra sin dentro de +-5 %, en los tramos con al menos
+# ALT_PASOS_MIN pasos (con los cortos, un par incompleto pesa mas que el 5 %)
+ALT_BALANCE = 0.05
+ALT_PASOS_MIN = 1000
+
+
+def _alt_sumar(bloques: list[dict]) -> dict:
+    """Suma de bloques de ``memoria.alternar`` (por tramo: con, sin, pares)."""
+    out = {}
+    for t in ALT_TRAMOS:
+        c, s, pr = [0] * 4, [0] * 4, [0.0] * 3
+        for b in bloques:
+            x = b.get(t) or {}
+            c = [u + v for u, v in zip(c, x.get("con", [0] * 4))]
+            s = [u + v for u, v in zip(s, x.get("sin", [0] * 4))]
+            pr = [u + v for u, v in zip(pr, x.get("pares", [0.0] * 3))]
+        out[t] = {"con": c, "sin": s, "pares": pr}
+    return out
+
+
+def _alt_medidas(x: dict) -> dict:
+    """Aceptados por paso con y sin, diferencia por pares de bloques (media de las
+    diferencias apareadas), su error estandar e intervalo del 95 %."""
+    c, s, (n, sd, sd2) = x["con"], x["sin"], x["pares"]
+    m = {"pasos_con": c[0], "pasos_sin": s[0], "pares": int(n),
+         "con": c[1] / c[0] if c[0] else None, "sin": s[1] / s[0] if s[0] else None,
+         "dif": None, "ee": None}
+    if n >= 1:
+        m["dif"] = sd / n
+    if n >= 2:
+        var = max(sd2 - n * m["dif"] ** 2, 0.0) / (n - 1)
+        m["ee"] = math.sqrt(var / n)
+    return m
+
+
+def _alt_texto(m: dict) -> str:
+    dif, ee = m["dif"], m["ee"]
+    txt = (f"con {_f(m['con'])}, sin {_f(m['sin'])} aceptados por paso; diferencia "
+           f"por pares {'-' if dif is None else f'{dif:+.3f}'}")
+    if ee is not None:
+        txt += (f" (ee {ee:.3f}, IC95 {dif - 1.96 * ee:+.3f} a "
+                f"{dif + 1.96 * ee:+.3f})")
+    if dif is not None and m["sin"]:
+        txt += f", {100 * dif / m['sin']:+.1f} %"
+    return (txt + f"; pasos con {m['pasos_con']}, sin {m['pasos_sin']}, "
+            f"{m['pares']} pares")
+
+
+def _alt_pasada(a: argparse.Namespace, p: Panel, k: str, nom: str, viv: list[str],
+                casos: list[str], semilla: int, P: int, n: int | None
+                ) -> tuple[dict, dict, int]:
+    """Neutro, la lista (``n``; None: beta 0 en todo) y ``alternar``; los casos de a
+    uno en el grupo vivo. Devuelve (tanda, suma de los bloques por pedido, malos);
+    filas por pedido y por tramo."""
+    orden(p, k, "neutro", {})
+    if n is not None:
+        ordenes_lista(p, k, n, P)
+        if getattr(a, "beta_archivo", ""):
+            poner_betas(p, k, _betas_de_archivo(a.beta_archivo, P))
+    orden(p, k, "memoria", {"alternar": a.alternar_k,
+                            "alternar_semilla": semilla})
+    est = http("/vivo/estado", k)
+    p.anotar(f"ordenes      {nom}: n {json.dumps(est.get('n_tramo'))} listas "
+             f"{json.dumps(est.get('listas_tramo'))} beta "
+             f"{json.dumps(est.get('beta_tramo'))} alternar "
+             f"{est.get('alternar')} semilla {est.get('alternar_semilla')}")
+    t = tanda(p, k, {"vivo": viv[:1]}, casos, nom, semilla=semilla,
+              por_pedido=True, lista=True, alternar=True)
+    glob = (http("/vivo/estado", k).get("memoria") or {}).get("alternar") or {}
+    orden(p, k, "neutro", {})
+    malos = sum(1 for v in t.values() if v["mal"])
+    bloques = []
+    for (_, caso, x), v in t.items():
+        b = v.get("alternar")
+        if not b:
+            p.anotar(f"alternar     MAL {nom} {caso} {x}: el pedido no trae su "
+                     "bloque alternar")
+            malos += 1
+            continue
+        bloques.append(b)
+        m = _alt_medidas(_alt_sumar([b])["total"])
+        p.anotar(f"pedido alt   {nom} {caso}: {v['tokens']} tokens; " + _alt_texto(m)
+                 + "; por tramo " + ", ".join(
+                     f"{tr} {_f(mt['con'])}/{_f(mt['sin'])}"
+                     for tr in vivo_carga.TRAMOS
+                     for mt in [_alt_medidas(_alt_sumar([b])[tr])]
+                     if mt["pasos_con"] + mt["pasos_sin"]))
+    suma = _alt_sumar(bloques)
+    for tr in ALT_TRAMOS:
+        m = _alt_medidas(suma[tr])
+        if m["pasos_con"] + m["pasos_sin"] == 0:
+            continue
+        p.anotar(f"alternar     {nom} {tr}: " + _alt_texto(m)
+                 + " (todas las posiciones: aceptados REALES por paso)")
+    # lo global del engine (incluye el chequeo de salud si cayo en el grupo vivo)
+    if glob:
+        g = _alt_medidas(_alt_sumar([glob])["total"])
+        p.anotar(f"global       {nom}: pasos con {g['pasos_con']}, sin "
+                 f"{g['pasos_sin']}, {g['pares']} pares (engine, todos los pedidos "
+                 f"del grupo vivo; los pedidos medidos suman "
+                 f"{suma['total']['con'][0]}/{suma['total']['sin'][0]})")
+    # (d) especiales fuera de las listas
+    esp = [v["lista"].get("especiales") for v in t.values() if v.get("lista")]
+    ok = bool(esp) and all(e == 0 for e in esp)
+    p.anotar(f"especiales   {'ok ' if ok else 'MAL'} {nom}: {esp} (se espera 0)")
+    malos += not ok
+    m = _medida(t, lambda x: True)
+    p.anotar(f"velocidad    {nom}: {m['acept_paso']:.3f} aceptados por paso, "
+             f"{m['ms_paso']:.2f} ms por paso, {m['tok_s']:.1f} tok/s (dato, con la "
+             "opcion activada)")
+    return t, suma, malos
+
+
+def fase_alternar(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
+                  con: list[str], P: int, N: int) -> int:
+    """El empujon alternado por bloques dentro de cada pedido (``alternar``): mismo
+    texto, mismo pedido, aceptados reales por paso con y sin, apareados por par de
+    bloques. Neutro (``chat``, los dos grupos) antes y despues con las mismas
+    huellas (b); pasada corta con beta 0 (los tres casos largos de 3 mil): con -
+    sin dentro de 3 ee (a); pasada medida: los dos extra de 16 mil y los tres de 3
+    mil, lista compartida n = ``--lista`` (o N), beta plana 1/1/2, K =
+    ``--alternar-k``, captura ``--captura``; balance de pasos (c) y especiales 0
+    (d)."""
+    n = a.lista or N
+    if not 16 <= n <= N:
+        raise SystemExit(f"--lista {n}: de 16 a {N} (tope del arranque)")
+    if a.alternar_k < 1:
+        raise SystemExit("--alternar-k: va >= 1")
+    malos = 0
+    corto = {"vivo": viv[:1], "control": con[:1]}
+    orden(p, k, "neutro", {})
+    est = http("/vivo/estado", k)
+    if est.get("alternar") != 0:
+        p.anotar(f"alternar     MAL el estado no trae alternar 0 tras neutro "
+                 f"({est.get('alternar')!r})")
+        return 1
+    p.etapa("neutro antes", 60)
+    neutro_antes = tanda(p, k, corto, ["chat"], "neutro antes", por_pedido=True)
+    try:
+        p.etapa("alternar beta 0", 120)
+        _, suma0, m_ = _alt_pasada(a, p, k, "alternar beta 0", viv, CASOS_MEMORIA,
+                                   a.alternar_semilla, P, None)
+        malos += m_
+        m0 = _alt_medidas(suma0["total"])
+        ok = (m0["ee"] is not None and m0["ee"] > 0
+              and abs(m0["dif"]) <= 3 * m0["ee"])
+        dif0 = "-" if m0["dif"] is None else f"{m0['dif']:+.3f}"
+        p.anotar(f"sesgo        {'ok ' if ok else 'MAL'} beta 0: con - sin {dif0} "
+                 f"con ee {_f(m0['ee'])} en {m0['pares']} pares (se espera dentro "
+                 "de 3 ee: alternar no sesga)")
+        malos += not ok
+        nom = f"alternar n={n}"
+        p.etapa(nom, 360)
+        if a.captura:
+            captura(p, k, "iniciar", a.captura)
+            carpeta = http("/vivo/estado", k).get("carpeta")
+        try:
+            t, suma, m_ = _alt_pasada(a, p, k, nom, viv,
+                                      list(vivo_carga.casos_extra()) + CASOS_MEMORIA,
+                                      a.alternar_semilla + 1, P, n)
+        finally:
+            if a.captura:
+                time.sleep(3)
+                captura(p, k, "parar")
+                p.anotar(f"captura      {nom}: corrida {carpeta}")
+        malos += m_
+        _guardar(SALIDA / f"memoria_alternar_n_{n}.json", t)
+        for tr in ALT_TRAMOS:
+            m = _alt_medidas(suma[tr])
+            tot = m["pasos_con"] + m["pasos_sin"]
+            if tot < ALT_PASOS_MIN:
+                p.anotar(f"balance      {nom} {tr}: {m['pasos_con']} con, "
+                         f"{m['pasos_sin']} sin (menos de {ALT_PASOS_MIN} pasos: "
+                         "sin chequeo)")
+                continue
+            r = abs(m["pasos_con"] - m["pasos_sin"]) / (tot / 2)
+            ok = r <= ALT_BALANCE
+            p.anotar(f"balance      {'ok ' if ok else 'MAL'} {nom} {tr}: "
+                     f"{m['pasos_con']} con, {m['pasos_sin']} sin ({100 * r:.1f} %, "
+                     f"tope {100 * ALT_BALANCE:.0f} %)")
+            malos += not ok
+    finally:
+        orden(p, k, "neutro", {})
+    p.etapa("neutro despues", 60)
+    neutro_despues = tanda(p, k, corto, ["chat"], "neutro despues", por_pedido=True)
+    for g in corto:
+        malos += not comparar(p, "neutro", neutro_antes, neutro_despues, g, True)
+    return malos
+
+
+BETA_CAL_MAX = 4.0
+BETA_CAL_ARCHIVO = SALIDA / "memoria_beta_calibrado.json"
+# por tramo y posicion, con menos emitidos contados no se calibra (queda el beta)
+CAL_N_MIN = 50
+
+
+def _betas_de_archivo(ruta: str, P: int) -> dict[str, list[float]]:
+    """{tramo: [P betas]} de un json (``memoria_beta_calibrado.json``)."""
+    d = json.loads(pathlib.Path(ruta).read_text())
+    b = d.get("beta", d)
+    out = {}
+    for t in vivo_carga.TRAMOS:
+        v = b.get(t)
+        if (not isinstance(v, list) or len(v) != P
+                or any(not isinstance(x, int | float) or not 0 <= x <= 8 for x in v)):
+            raise SystemExit(f"{ruta}: {t} va una lista de {P} betas de 0 a 8")
+        out[t] = [float(x) for x in v]
+    return out
+
+
+def poner_betas(p: Panel, k: str, betas: dict[str, list[float]]) -> None:
+    for ti, t in enumerate(vivo_carga.TRAMOS):
+        orden(p, k, "memoria", {"tramos": [ti], "beta": betas[t]})
+
+
+def _logit(x: float) -> float:
+    return math.log(x / (1 - x))
+
+
+def _cal_celda(v: list[float]) -> dict | None:
+    """De las sumas de una celda (``calibracion.CAMPOS``): f, m_sin, m_con_vocab,
+    m_con, beta medio, palanca y los dos beta*: ``formula`` (logit f - logit
+    m_sin) / c (la del dueno con c = escala / (tau T)) y ``paso`` beta + (logit f -
+    logit m_con) / palanca (lleva la masa REAL sorteada a f; palanca medida con
+    beta > 0, c sin beta), con su error estandar por delta (pasos independientes)."""
+    n, ms, ms2, mv, mc, mc2, f, c, b = v
+    if n < 1:
+        return None
+    r = {"n": int(n), "f": f / n, "m_sin": ms / n, "m_con_vocab": mv / n,
+         "m_con": mc / n, "beta": b / n, "c": c / n}
+    fr, ms_, mv_, mc_ = r["f"], r["m_sin"], r["m_con_vocab"], r["m_con"]
+    r["beta_formula"] = r["beta_paso"] = r["ee_formula"] = r["ee_paso"] = None
+    r["palanca"] = None
+    if not all(0 < x < 1 for x in (fr, ms_, mc_)) or r["c"] <= 0:
+        return r
+    r["palanca"] = ((_logit(mv_) - _logit(ms_)) / r["beta"]
+                    if r["beta"] > 0.05 and 0 < mv_ < 1 else r["c"])
+    var_f = fr * (1 - fr) / n
+    var_ms = max(ms2 / n - ms_ ** 2, 0.0) / n
+    var_mc = max(mc2 / n - mc_ ** 2, 0.0) / n
+    lf = var_f / (fr * (1 - fr)) ** 2
+    r["beta_formula"] = (_logit(fr) - _logit(ms_)) / r["c"]
+    r["ee_formula"] = math.sqrt(lf + var_ms / (ms_ * (1 - ms_)) ** 2) / r["c"]
+    if r["palanca"] > 0:
+        r["beta_paso"] = r["beta"] + (_logit(fr) - _logit(mc_)) / r["palanca"]
+        r["ee_paso"] = (math.sqrt(lf + var_mc / (mc_ * (1 - mc_)) ** 2)
+                        / r["palanca"])
+    return r
+
+
+def _cal_filas(p: Panel, nom: str, cal: dict, P: int) -> dict:
+    """Filas por tramo y posicion (grupo vivo) y la tabla de cubetas; devuelve
+    {tramo: [celda por posicion]}."""
+    out = {}
+    for t in vivo_carga.TRAMOS:
+        b = cal.get(f"vivo/{t}") or {}
+        celdas = [_cal_celda(v) for v in (b.get("por_posicion") or [])]
+        out[t] = celdas
+        for j, r in enumerate(celdas):
+            if not r:
+                continue
+
+            def be(x, e):
+                return "-" if x is None else f"{x:.2f} (ee {e:.2f})"
+
+            p.anotar(f"calibracion  {nom} {t} pos {j}: n {r['n']}, f {r['f']:.3f}, "
+                     f"m_sin {r['m_sin']:.3f}, m_con_vocab {r['m_con_vocab']:.3f}, "
+                     f"m_con {r['m_con']:.3f}, beta {r['beta']:.2f}, palanca "
+                     f"{_f(r['palanca'])}; beta* formula "
+                     f"{be(r['beta_formula'], r['ee_formula'] or 0)}, paso "
+                     f"{be(r['beta_paso'], r['ee_paso'] or 0)}")
+        cub = b.get("cubetas") or []
+        partes = []
+        for i, v in enumerate(cub):
+            n = v[0]
+            if n < 1:
+                continue
+            partes.append(f"[{i / 10:.1f},{(i + 1) / 10:.1f}) n {int(n)} m_sin "
+                          f"{v[1] / n:.3f} m_con {v[3] / n:.3f} f {v[4] / n:.3f}")
+        if partes:
+            p.anotar(f"cubetas      {nom} {t}: " + "; ".join(partes))
+    return out
+
+
+def _cal_tramo(celdas: list) -> tuple[int, float, float, float]:
+    """(n, f, m_con, |m_con - f| pesado por n) sumando las posiciones."""
+    n = sum(r["n"] for r in celdas if r)
+    if not n:
+        return 0, 0.0, 0.0, 0.0
+    f = sum(r["f"] * r["n"] for r in celdas if r) / n
+    mc = sum(r["m_con"] * r["n"] for r in celdas if r) / n
+    d = sum(abs(r["m_con"] - r["f"]) * r["n"] for r in celdas if r) / n
+    return n, f, mc, d
+
+
+def _empuje_pct(antes: dict, despues: dict) -> dict[str, tuple[float, ...]]:
+    """Por tramo (grupo vivo), en % de emitidos del intervalo: entradas por
+    empujon aceptadas y de rechazo (``por_beta``) y borrador rechazado que estaba
+    empujado."""
+    nombres = despues.get("cuentas", [])
+    out = {}
+    for t in vivo_carga.TRAMOS:
+        c = f"vivo/{t}"
+        if c not in despues:
+            continue
+        d = [y - x for x, y in zip((antes.get(c) or {}).get("total")
+                                   or [0] * len(nombres), despues[c]["total"])]
+        v = dict(zip(nombres, d))
+        em = v.get("aceptada_emitidas", 0) + v.get("rechazo_emitidas", 0)
+        if not em:
+            continue
+        out[t] = (em, 100 * v.get("aceptada_por_beta", 0) / em,
+                  100 * v.get("rechazo_por_beta", 0) / em,
+                  100 * v.get("rechazo_borrador_empujado", 0) / em)
+    return out
+
+
+def fase_calibrar(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
+                  P: int, N: int) -> int:
+    """beta calibrado de la memoria corta (``calibrar``): (a) los casos con la lista
+    compartida de n = ``--lista`` (o N) y beta plana 1/1/2, con las cuentas de
+    masa de la lista; beta* por tramo y posicion (``--calibrar-con paso`` o
+    ``formula``), recortado a [0, ``BETA_CAL_MAX``] y guardado en
+    ``BETA_CAL_ARCHIVO`` (para ``--fase alternar --beta-archivo``); (c) los mismos
+    pedidos (mismas semillas) con beta*. Filas por tramo y posicion, cubetas, y
+    antes/despues: f, m_con, |m_con - f|, entradas por empujon y rechazadas
+    empujadas en % de emitidos. Chequeo: |m_con - f| con beta* menor que con el
+    beta de antes. Los aceptados de (a) y (c) son textos distintos: no se
+    comparan (eso es ``--fase alternar``)."""
+    n = a.lista or N
+    if not 16 <= n <= N:
+        raise SystemExit(f"--lista {n}: de 16 a {N} (tope del arranque)")
+    casos = list(vivo_carga.casos_extra())
+    if a.calibrar_casos == "todos":
+        casos += CASOS_MEMORIA
+    malos = 0
+    res: dict[str, dict] = {}
+    betas: dict[str, list[float]] = {}
+    try:
+        for paso_, nom in (("a", "calibrar beta 1/1/2"), ("c", "calibrar beta*")):
+            p.etapa(nom, 420)
+            orden(p, k, "neutro", {})
+            ordenes_lista(p, k, n, P)
+            if paso_ == "c":
+                poner_betas(p, k, betas)
+            orden(p, k, "memoria", {"calibrar": 1})
+            antes = http("/vivo/estado", k)["memoria"]
+            p.anotar(f"ordenes      {nom}: beta "
+                     f"{json.dumps(http('/vivo/estado', k).get('beta_tramo'))} "
+                     "calibrar 1")
+            t = tanda(p, k, {"vivo": viv[:1]}, casos, nom, semilla=a.alternar_semilla,
+                      por_pedido=True, lista=True)
+            despues = http("/vivo/estado", k)["memoria"]
+            orden(p, k, "neutro", {})
+            malos += sum(1 for v in t.values() if v["mal"])
+            cal = despues.get("calibracion") or {}
+            if not cal.get("activa"):
+                p.anotar(f"calibracion  MAL {nom}: el engine no trae el bloque "
+                         "calibracion activo")
+                return malos + 1
+            celdas = _cal_filas(p, nom, cal, P)
+            m = _medida(t, lambda x: True)
+            p.anotar(f"velocidad    {nom}: {m['ms_paso']:.2f} ms por paso, "
+                     f"{m['tok_s']:.1f} tok/s (dato, con calibrar activada)")
+            res[paso_] = {"celdas": celdas, "empuje": _empuje_pct(antes, despues)}
+            if paso_ == "a":
+                recortes = []
+                for ti, tr in enumerate(vivo_carga.TRAMOS):
+                    fila_ = []
+                    for j in range(P):
+                        r = celdas[tr][j] if j < len(celdas[tr]) else None
+                        b0 = BETA_LISTA[ti]
+                        x = None if not r or r["n"] < CAL_N_MIN else r[
+                            "beta_paso" if a.calibrar_con == "paso"
+                            else "beta_formula"]
+                        if x is None:
+                            fila_.append(b0)
+                            recortes.append(f"{tr} pos {j} sin dato (queda {b0:g})")
+                            continue
+                        y = min(max(x, 0.0), BETA_CAL_MAX)
+                        if y != x:
+                            recortes.append(f"{tr} pos {j} {x:.2f} -> {y:g}")
+                        fila_.append(round(y, 3))
+                    betas[tr] = fila_
+                _guardar(BETA_CAL_ARCHIVO, {"beta": betas,
+                                            "metodo": a.calibrar_con, "n": n})
+                p.anotar(f"beta*        {a.calibrar_con}: {json.dumps(betas)}; "
+                         f"recortes {recortes or 'ninguno'}; archivo "
+                         f"{BETA_CAL_ARCHIVO.name}")
+    finally:
+        orden(p, k, "neutro", {})
+    sum_a = sum_c = 0.0
+    n_a = n_c = 0
+    for tr in vivo_carga.TRAMOS:
+        na, fa, ma, da = _cal_tramo(res["a"]["celdas"][tr])
+        nc, fc, mc, dc = _cal_tramo(res["c"]["celdas"][tr])
+        if na and nc:
+            sum_a += da * na
+            sum_c += dc * nc
+            n_a += na
+            n_c += nc
+        ea, ec = res["a"]["empuje"].get(tr), res["c"]["empuje"].get(tr)
+
+        def emp(e):
+            return ("-" if not e else f"entradas por empujon aceptadas {e[1]:.2f} % "
+                    f"y de rechazo {e[2]:.2f} %, rechazadas empujadas {e[3]:.2f} % "
+                    f"de {e[0]} emitidos")
+        p.anotar(f"antes/despues {tr}: beta 1/1/2 f {fa:.3f} m_con {ma:.3f} "
+                 f"|m_con - f| {da:.3f} ({emp(ea)}); beta* f {fc:.3f} m_con "
+                 f"{mc:.3f} |m_con - f| {dc:.3f} ({emp(ec)})")
+    if not (n_a and n_c):
+        p.anotar("calibrado    MAL sin emitidos contados en alguna pasada")
+        return malos + 1
+    da, dc = sum_a / n_a, sum_c / n_c
+    ok = dc < da
+    p.anotar(f"calibrado    {'ok ' if ok else 'MAL'} |m_con - f| pesado por emitidos: "
+             f"{da:.4f} con beta 1/1/2, {dc:.4f} con beta* (se espera menor); los "
+             "aceptados de las dos pasadas son textos distintos: la comparacion "
+             "de aceptados va por --fase alternar --beta-archivo")
+    return malos + (not ok)
+
+
 SEMILLA_RUIDO = 9876
 
 
@@ -1817,6 +2244,16 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     p.anotar(f"memoria      {N} palabras de ventana; beta {est.get('beta_tramo')}")
     if a.fase == "tamanos":
         malos = fase_tamanos(a, p, k, viv, P, N)
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
+        return
+    if a.fase == "calibrar":
+        malos = fase_calibrar(a, p, k, viv, P, N)
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
+        return
+    if a.fase == "alternar":
+        malos = fase_alternar(a, p, k, viv, con, P, N)
         if malos:
             raise SystemExit(f"{malos} chequeos MAL")
         return
@@ -2896,7 +3333,8 @@ def main() -> None:
                          "vivo: n lugares, beta plana 1/1/2 por tramo, siembra 0 (al "
                          "final, neutro)")
     ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta", "siembra",
-                                       "tamanos", "extra", "brazos"),
+                                       "tamanos", "extra", "brazos", "alternar",
+                                       "calibrar"),
                     default="con",
                     help="memoria: con (engine con --memoria; primero), hoy (engine "
                          "sin la memoria, la referencia y la comparacion), comparar "
@@ -2967,6 +3405,22 @@ def main() -> None:
     ap.add_argument("--tau", action="append",
                     help="opencode: tau del grupo vivo antes de la sesion, "
                          "TRAMO=v0,...,vP-1 (repetible; al final, neutro)")
+    ap.add_argument("--alternar-k", type=int, default=64, metavar="K",
+                    help="memoria --fase alternar: pasos por bloque (pares de "
+                         "bloques con y sin empujon dentro de cada pedido)")
+    ap.add_argument("--alternar-semilla", type=int, default=7,
+                    help="memoria --fase alternar: semilla del orden de los bloques "
+                         "(la pasada medida usa la siguiente)")
+    ap.add_argument("--beta-archivo", default="",
+                    help="memoria --fase alternar: los beta por tramo y posicion de "
+                         "este json (p. ej. memoria_beta_calibrado.json) en lugar de "
+                         "1/1/2")
+    ap.add_argument("--calibrar-con", choices=("paso", "formula"), default="paso",
+                    help="memoria --fase calibrar: beta* que se aplica (paso: lleva "
+                         "la masa sorteada a f; formula: (logit f - logit m_sin) / c)")
+    ap.add_argument("--calibrar-casos", choices=("extra", "todos"), default="extra",
+                    help="memoria --fase calibrar: los dos extra (~5,5 min la fase) "
+                         "o ademas los tres largos (~7,5 min)")
     ap.add_argument("--alternar-minutos", type=int, default=0,
                     help="opencode: M minutos con --tau/--minp puestos, M en neutro, "
                          "y asi; al final aceptados por paso y posicion de cada "

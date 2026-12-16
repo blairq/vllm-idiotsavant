@@ -34,7 +34,12 @@ A2 (actuadores, misma clave de administrador):
   palabra (tokens, 0 = sin memoria de repeticiones) por tramo; solo con
   ``VLLM_Q4_VIVO_MEMORIA_N``; ``"n"``: lugares en uso de la lista, de 16 al tope;
   ``"listas"``: ``compartida`` o ``por_tramo`` (tres listas independientes);
-  ``"cruce"``: 0 a 1, beta de las otras listas con listas por tramo.
+  ``"cruce"``: 0 a 1, beta de las otras listas con listas por tramo;
+  ``"alternar"``: K pasos por bloque (0, por defecto, desactivada) y
+  ``"alternar_semilla"``: la medicion que alterna el empujon por bloques dentro de
+  cada pedido (``vivo/alternar.py``); ``"calibrar"``: 1 prende las cuentas de
+  masa de la lista contra lo emitido (``vivo/calibracion.py``; 0, por defecto,
+  desactivada); globales, sin ``tramo`` si van solos.
 * ``POST /vivo/externo`` ``{"origen", "tramo", "valores"}``: solo metricas y evento.
 * ``POST /vivo/control`` ``{"por_ciento": 0..100}`` o ``{"deshacer": true}``: por
   ciento de control de los pedidos que entren desde ahora (en la API; ``neutro`` no
@@ -151,8 +156,23 @@ def _validar_neutro(cuerpo: dict) -> dict:
     return {"tipo": "neutro"}
 
 
+_CAMPOS_TRAMO = ("beta", "decaimiento", "forma", "vida", "siembra", "n", "listas",
+                 "cruce")
+
+
 def _validar_memoria(cuerpo: dict) -> dict:
-    orden = {"tipo": "memoria", "tramos": _tramos(cuerpo)}
+    alt = {}
+    for k in ("alternar", "alternar_semilla"):
+        if cuerpo.get(k) is not None:
+            alt[k] = _entero(cuerpo[k], k, 0, 2 ** 63 - 1)
+    if cuerpo.get("calibrar") is not None:
+        alt["calibrar"] = _entero(cuerpo["calibrar"], "calibrar", 0, 1)
+    if alt and "tramo" not in cuerpo and "tramos" not in cuerpo:
+        orden = {"tipo": "memoria", **alt}
+        if any(cuerpo.get(k) is not None for k in _CAMPOS_TRAMO):
+            raise ValueError("los campos por tramo van con tramo o tramos")
+        return orden
+    orden = {"tipo": "memoria", "tramos": _tramos(cuerpo), **alt}
     for k in ("beta", "decaimiento"):
         v = cuerpo.get(k)
         if v is None:
@@ -193,7 +213,7 @@ def _validar_memoria(cuerpo: dict) -> dict:
                 0 <= s <= 1):
             raise ValueError(f"cruce {s!r}: va un numero de 0 a 1")
         orden["cruce"] = s
-    if len(orden) == 2:
+    if len(orden) == 2 + len(alt) and not alt:
         raise ValueError(f"va beta (0 a {opciones.BETA_MAX}) y/o decaimiento "
                          "(tokens de vida media; 0 plano) por posicion, forma "
                          f"({'/'.join(opciones.FORMAS)}), vida (tokens), siembra "

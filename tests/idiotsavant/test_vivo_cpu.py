@@ -1993,6 +1993,120 @@ def test_memoria_un_parametro(monkeypatch):
          "tope")
 
 
+def test_memoria_alternar():
+    """Orden ``memoria`` ``alternar`` K (0 desactivada): por pares de bloques de K
+    pasos con propuesta, uno con empujon y otro sin (orden por par de
+    ``alternar.orden_de(semilla, crc32(id))``); en los «sin» ``beta_req`` del pedido
+    queda en 0 (el camino de beta 0); cuentas por tramo y brazo y la diferencia
+    apareada por par. Desactivada no toca ``beta_req``. ``neutro`` la desactiva y
+    cambiarla pone todo en cero."""
+    from vllm.idiotsavant.vivo import alternar, memoria, opciones
+
+    P, K = 3, 2
+    m = memoria.Memoria(4, P, 32, torch.device("cpu"))
+    filas = 5
+    m.beta[:] = 1.0
+    m.subir()
+    tabla = torch.full((filas,), opciones.CONTROL * memoria.NT, dtype=torch.int64)
+    tabla[0] = opciones.VIVO * memoria.NT
+    grupo = torch.full((filas,), opciones.CONTROL, dtype=torch.int64)
+    grupo[0] = opciones.VIVO
+    tramo_ = torch.zeros(filas, dtype=torch.int64)
+    # desactivada: armar no toca beta_req
+    m.reiniciar(0, grupo=opciones.VIVO, pedido="chatcmpl-a")
+    m.armar(tabla)
+    assert torch.equal(m.beta_req[0], torch.ones(P))
+    assert not m.alt.activa and m.foto()["alternar"] == 0
+    m.alt.poner(alternar.leer({"alternar": K, "alternar_semilla": 5}))
+    m.subir()
+    assert m.alt.activa and m.foto()["alternar"] == K
+    m.reiniciar(0, grupo=opciones.VIVO, pedido="chatcmpl-a")
+    orden = alternar.orden_de(5, alternar.clave("chatcmpl-a", 0))
+    acept = {1: 3, 0: 1}
+    pares = 4
+    for paso in range(2 * K * pares):
+        m.armar(tabla)
+        blq = paso // K
+        con = int(blq % 2 == 0) if orden[blq // 2] else int(blq % 2 == 1)
+        assert torch.equal(m.beta_req[0], torch.full((P,), float(con))), paso
+        assert not m.beta_req[1:].any()
+        m.cand_req[0, :, 0] = 7
+        m.alt.contar(torch.tensor([0]), torch.tensor([acept[con] + 1]), grupo,
+                     tramo_, m.cand_req)
+        m.cand_req[0, :, 0] = -1
+    r = m.resumen()["alternar"]
+    n = 2 * K * pares // 2
+    for t in (opciones.TRAMOS[0], "total"):
+        assert r[t]["con"] == [n, 3 * n, P * n, 9 * n], r[t]
+        assert r[t]["sin"] == [n, n, P * n, n], r[t]
+        assert r[t]["pares"] == [float(pares), 2.0 * pares, 4.0 * pares], r[t]
+    assert r["pedidos"]["chatcmpl-a"]["total"]["pares"] == [float(pares),
+                                                            2.0 * pares,
+                                                            4.0 * pares]
+    # guardar/restaurar y neutro: lo vigente vuelve y las cuentas se reinician
+    g = m.guardar()
+    m.neutro()
+    m.subir()
+    assert not m.alt.activa and m.resumen()["alternar"]["total"]["con"] == [0] * 4
+    m.restaurar(g)
+    m.subir()
+    assert m.alt.activa and m.alt.k == K
+    with pytest.raises(ValueError):
+        alternar.leer({"alternar": -1})
+    fila("vivo memoria alternar ok  bloques de K pasos por pares con/sin, beta 0 en "
+         "los sin, cuentas y diferencia apareada, neutro la desactiva")
+
+
+def test_memoria_calibracion_cuentas():
+    """Orden ``memoria`` ``calibrar`` 1: por token emitido en una posicion con
+    propuesta (no especiales, no la bonificacion), ``f`` = estaba en la lista y
+    ``m_con`` = masa de la lista en la distribucion sorteada (``draft_logits`` / T
+    sobre los 16 candidatos); ``m_sin`` es la de la propuesta (aca puesta a mano).
+    Desactivada no cuenta; ``neutro`` la apaga."""
+    import types
+
+    from vllm.idiotsavant.vivo import calibracion, memoria, opciones
+
+    P, R, V = 3, 4, 64
+    m = memoria.Memoria(R, P, 32, torch.device("cpu"))
+    m.reiniciar(0, grupo=opciones.VIVO, pedido="chatcmpl-c")
+    m.ids3[0, 0, :2] = torch.tensor([5, 9], dtype=torch.int32)
+    assert not m.cal.activa
+    m.cal.poner(calibracion.leer({"calibrar": 1}))
+    m.subir()
+    assert m.cal.activa and m.foto()["calibrar"] == 1
+    dl = torch.full((R, P, V), float("-inf"))
+    cache = torch.zeros(R, P, memoria.K, dtype=torch.int64)
+    cache[0, :, :] = torch.arange(memoria.K)
+    dl[0, :, :memoria.K] = 0.0           # q uniforme sobre los 16
+    spec = types.SimpleNamespace(draft_logits=dl, _cached_candidate_ids=cache)
+    m.cal._temp = torch.ones(R)
+    m.cal.msin_req[0] = 0.25
+    m.cal.mvoc_req[0] = 0.5
+    m.cal.c_req[0] = 1.0
+    m.cand_req[0, :, 0] = 3
+    grupo = torch.full((R + 1,), opciones.VIVO, dtype=torch.int32)
+    tramo_ = torch.zeros(R + 1, dtype=torch.int32)
+    # emitidos 5 (en la lista), 7 (no) y la correccion 9 (en la lista)
+    smp = torch.tensor([[5, 7, 9, 11]])
+    m.cal.contar(m, spec, torch.tensor([0]), smp, torch.tensor([3]), grupo, tramo_)
+    r = m.resumen()["calibracion"]
+    pos = r[f"{opciones.GRUPOS[opciones.VIVO]}/{opciones.TRAMOS[0]}"]["por_posicion"]
+    i = {c: k for k, c in enumerate(calibracion.CAMPOS)}
+    assert [x[i["n"]] for x in pos] == [1.0, 1.0, 1.0]
+    assert [x[i["f"]] for x in pos] == [1.0, 0.0, 1.0]
+    for x in pos:
+        assert x[i["m_con"]] == pytest.approx(2 / 16)
+        assert x[i["m_sin"]] == pytest.approx(0.25)
+    m.neutro()
+    m.subir()
+    assert not m.cal.activa
+    assert not m.resumen()["calibracion"][
+        f"{opciones.GRUPOS[opciones.VIVO]}/{opciones.TRAMOS[0]}"]["por_posicion"][0][0]
+    fila("vivo memoria calibracion ok  f, m_con sobre los 16 sorteados y m_sin por "
+         "token emitido y posicion; neutro la apaga")
+
+
 def test_memoria_listas_por_tramo():
     """Listas por tramo (orden ``memoria`` ``listas``/``cruce``): con ``por_tramo``
     tres listas independientes; lo emitido entra a la del tramo vigente y se queda
