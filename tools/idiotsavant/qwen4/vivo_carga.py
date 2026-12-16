@@ -94,7 +94,7 @@ CASOS = {
 CONTEXTO_COMMIT = "ae4bc9e020"
 ENTRADA_MIN = 5000
 SALIDA_MIN = 2000
-SALIDA_MAX = 4000
+SALIDA_MAX = 3000
 SISTEMA_AGENTE = (
     "You are a coding agent working in the vllm-idiotsavant repository (a fork of "
     "vLLM with custom speculative decoding code under vllm/idiotsavant/). You can "
@@ -147,13 +147,18 @@ def casos_largos() -> dict[str, tuple[dict, dict]]:
     """``modulo`` (un paquete completo en la respuesta), ``archivo`` (una llamada a
     write_file con un archivo largo) y ``razonar`` (esfuerzo alto, ~25 mil tokens de
     contexto)."""
-    def caso(rutas, pedido, esfuerzo, eleccion):
+    def caso(rutas, pedido, esfuerzo, herramientas):
         msgs = [{"role": "system", "content": SISTEMA_AGENTE},
                 {"role": "user", "content": "Read the files you need first."},
                 *_leido(rutas), {"role": "user", "content": pedido}]
-        return ({"messages": msgs, "tools": HERRAMIENTAS_AGENTE,
-                 "tool_choice": eleccion, "reasoning_effort": esfuerzo,
-                 "max_tokens": SALIDA_MAX}, AGENTE)
+        cuerpo = {"messages": msgs, "reasoning_effort": esfuerzo,
+                  "max_tokens": SALIDA_MAX}
+        if herramientas:
+            cuerpo.update(tools=herramientas, tool_choice="auto")
+        return cuerpo, AGENTE
+
+    escribir = [h for h in HERRAMIENTAS_AGENTE
+                if h["function"]["name"] == "write_file"]
 
     return {
         "modulo": caso(
@@ -171,7 +176,7 @@ def casos_largos() -> dict[str, tuple[dict, dict]]:
             "ventana_lab/cli.py (argparse command line) and tests/test_core.py with "
             "at least 30 pytest tests. Do not call tools: answer with every file "
             "in full, each in its own fenced code block preceded by its path.",
-            "low", "none"),
+            "low", None),
         "archivo": caso(
             ["vllm/idiotsavant/vivo/captura.py", "vllm/idiotsavant/vivo/rutas.py"],
             "Create tools/idiotsavant/qwen4/leer_captura.py with the write_file "
@@ -180,9 +185,11 @@ def casos_largos() -> dict[str, tuple[dict, dict]]:
             "fragments, partial fragments, fc arrays), with a class per concept, "
             "full docstrings, a summary report per run, per-request statistics, "
             "JSON and text output and an argparse command line with subcommands. "
-            "It must be a single long file (at least 400 lines). Call write_file "
-            "once with the full content.",
-            "low", "auto"),
+            "It must be a single long file (at least 400 lines). You already have "
+            "all the context you need: do not read anything else. Your only action "
+            "is ONE call to write_file whose content argument is the complete file, "
+            "from the first import to the main guard, with no placeholders.",
+            "low", escribir),
         "razonar": caso(
             ["vllm/idiotsavant/vivo/control.py", "vllm/idiotsavant/vivo/memoria.py"],
             "Think very carefully, step by step, about how a request flows through "
@@ -191,10 +198,14 @@ def casos_largos() -> dict[str, tuple[dict, dict]]:
             "out when it is written and read, on which rank, inside or outside the "
             "CUDA graph, and find every case where the two ranks could diverge or "
             "where a slot could read stale data (preemption, reordering of the "
-            "batch, padding rows, requests without draft). Then write a detailed "
-            "report with each finding, the exact functions involved and a proposed "
-            "fix.",
-            "high", "none"),
+            "batch, padding rows, requests without draft). Then write a long, "
+            "detailed report (at least 1,500 words) with these sections: 1. Request "
+            "lifecycle, function by function; 2. Table of every per-slot tensor "
+            "(writer, reader, rank, inside or outside the graph); 3. Each finding "
+            "with the exact functions involved, a concrete scenario and a proposed "
+            "fix as code; 4. Tests that would catch each finding. You have no tools: "
+            "answer only with the report.",
+            "high", None),
     }
 
 

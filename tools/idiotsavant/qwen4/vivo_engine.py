@@ -846,20 +846,23 @@ def _ajenos(antes: dict, despues: dict) -> int:
 
 
 def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
-          etiqueta: str, semilla: int = 4321) -> dict:
-    """Cada caso con cada id de cada grupo, de a uno, con semilla fija. Devuelve
-    {(grupo, caso, id): {huella, tg, tramo: (pasos, aceptados, propuestos)}} con las
-    cuentas de ``vllm:q4_vivo_*`` de ese pedido solo (su grupo)."""
+          etiqueta: str, semilla: int = 4321, por_pedido: bool = False) -> dict:
+    """Cada caso con cada id de cada grupo, de a uno, con semilla fija (con
+    ``por_pedido``, distinta para el j-esimo id de cada grupo: la misma serie en
+    los dos grupos). Devuelve {(grupo, caso, id): {huella, tg, tramo: (pasos,
+    aceptados, propuestos)}} con las cuentas de ``vllm:q4_vivo_*`` de ese pedido
+    solo (su grupo)."""
     out = {}
     for grupo, xs in ids.items():
-        for x in xs:
+        for j, x in enumerate(xs):
+            base = semilla + (100 * j if por_pedido else 0)
             for i, caso in enumerate(casos):
                 # Las cuentas son las del intervalo: un pedido ajeno en el medio
                 # (chequeo de salud, otro cliente) las ensucia. Se repite el pedido
                 # (misma semilla e id) hasta que el intervalo sea solo suyo.
                 for intento in range(1, 6):
                     antes = vivo_carga.metricas(URL)
-                    r, motivo = vivo_carga.un_pedido(URL, k, caso, semilla + i,
+                    r, motivo = vivo_carga.un_pedido(URL, k, caso, base + i,
                                                      cabeceras={"X-Request-Id": x})
                     despues = vivo_carga.metricas(URL)
                     ajenos = _ajenos(antes, despues)
@@ -885,7 +888,9 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                                          "prompt": r.get("prompt", 0)}
                 p.anotar(f"pedido       {etiqueta} {grupo} {caso} {x}: huella "
                          f"{_huella(r)}, entrada {r.get('prompt')} tokens, "
-                         f"{r.get('tokens')} tokens, tg "
+                         f"{r.get('tokens')} tokens, fin {r.get('fin')}, llamadas "
+                         f"{[c.get('nombre') for c in r.get('llamadas') or []]}, "
+                         f"semilla {base + i}, tg "
                          f"{r.get('tg') or 0:.1f} tok/s, (pasos, aceptados, "
                          f"propuestos) por tramo {tr}"
                          + (f"; MAL {motivo}" if motivo else ""))
@@ -1161,7 +1166,7 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
         if instalada:
             raise SystemExit("--fase hoy va con el engine sin la memoria")
         orden(p, k, "neutro", {})
-        t = tanda(p, k, ids, CASOS_MEMORIA, "hoy")
+        t = tanda(p, k, ids, CASOS_MEMORIA, "hoy", por_pedido=True)
         _guardar(MEMORIA_HOY, t)
         filas_velocidad(p, "hoy", t)
         malos += sum(1 for v in t.values() if v["mal"])
@@ -1176,7 +1181,7 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
              f"beta {est.get('beta_tramo')}")
     p.etapa("neutro", 1800)
     orden(p, k, "neutro", {})
-    neutro = tanda(p, k, ids, CASOS_MEMORIA, "neutro")
+    neutro = tanda(p, k, ids, CASOS_MEMORIA, "neutro", por_pedido=True)
     _guardar(MEMORIA_CON, neutro)
     filas_velocidad(p, "neutro", neutro)
     hoy = neutro   # referencia de las huellas del control en esta fase
@@ -1194,7 +1199,7 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
              f"{json.dumps(est.get('vida_tramo'))}")
     if a.captura:
         captura(p, k, "iniciar", a.captura)
-    con_beta = tanda(p, k, ids, CASOS_MEMORIA, "beta")
+    con_beta = tanda(p, k, ids, CASOS_MEMORIA, "beta", por_pedido=True)
     if a.captura:
         time.sleep(3)
         captura(p, k, "parar")
@@ -1210,9 +1215,9 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     filas_velocidad(p, "beta", con_beta)
     for g in ids:
         p.anotar(f"aceptados    {g}: por paso {_aceptados_por_paso(neutro, g):.3f} "
-                 f"en neutro, {_aceptados_por_paso(con_beta, g):.3f} con beta; por "
-                 f"tramo neutro {_por_tramo(neutro, g)}; con beta "
-                 f"{_por_tramo(con_beta, g)}")
+                 f"en neutro, {_aceptados_por_paso(con_beta, g):.3f} con beta")
+        p.anotar(f"por tramo    {g} neutro: {_por_tramo(neutro, g)}")
+        p.anotar(f"por tramo    {g} beta: {_por_tramo(con_beta, g)}")
     malos += not cuentas_memoria(p, "empujon", antes, despues)
     tandas = [neutro, con_beta]
     if a.lista_vida is not None:
@@ -1224,12 +1229,13 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
         est = http("/vivo/estado", k)
         p.anotar(f"lista        forma {json.dumps(est.get('forma_tramo'))} vida "
                  f"{json.dumps(est.get('vida_tramo'))}")
-        lista = tanda(p, k, ids, CASOS_MEMORIA, "lista")
+        lista = tanda(p, k, ids, CASOS_MEMORIA, "lista", por_pedido=True)
         despues = http("/vivo/estado", k)["memoria"]
         malos += not comparar(p, "lista", hoy, lista, "control", True)
         for g in ids:
             p.anotar(f"aceptados    {g}: por paso {_aceptados_por_paso(lista, g):.3f} "
-                     f"con la lista; por tramo {_por_tramo(lista, g)}")
+                     f"con la lista")
+            p.anotar(f"por tramo    {g} lista: {_por_tramo(lista, g)}")
         malos += not cuentas_memoria(p, "lista", antes, despues)
         filas_velocidad(p, "lista", lista)
         tandas.append(lista)
