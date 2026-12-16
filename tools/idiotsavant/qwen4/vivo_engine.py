@@ -2138,8 +2138,12 @@ def _tasas_filas(p: Panel, nom: str, d: dict, pd: dict, t: dict) -> None:
         r_em = v.get("rechazo_emitidas", 0)
         pasos = sum(x["tramos"][tr][0] for x in t.values() if tr in x["tramos"])
         acep = sum(x["tramos"][tr][1] for x in t.values() if tr in x["tramos"])
+        prop_ = sum(x["tramos"][tr][2] for x in t.values() if tr in x["tramos"])
         p.anotar(
-            f"tasas        {nom} {tr}: acierto de las propuestas empujadas "
+            f"tasas        {nom} {tr}: ACEPTACION POR PROPUESTA "
+            f"{_tasa(a_b, a_b + r_b)} (aceptadas de las propuestas verificadas; "
+            f"metricas: {_tasa(acep, prop_)} de las propuestas hechas); acierto de "
+            "las propuestas empujadas "
             f"{_tasa(a_emp, a_emp + r_emp)}, de las no empujadas "
             f"{_tasa(a_b - a_emp, (a_b - a_emp) + (r_b - r_emp))}; aprovechamiento "
             f"de las entradas por empujon {_tasa(a_pb, a_pb + r_pb)}; dano (propuesta "
