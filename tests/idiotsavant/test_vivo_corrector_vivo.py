@@ -855,7 +855,7 @@ def test_forced_cap_for_new_layer_reference_at_captured(tmp_path):
     assert d["contra_referencia"]["dif"] != 0.0
 
 
-def _relation_case(tmp_path, monkeypatch, seed, cross: float):
+def _relation_case(tmp_path, monkeypatch, seed, cross: float, suc: bool = False):
     """Fragment with h where the Qwen4 p is softmax(s + 2.5 flag + cross * flag *
     h_0): the draft q0 = softmax(s) never sees the flag nor h."""
     monkeypatch.setattr(CV, "CODEBOOK", torch.from_numpy(
@@ -863,6 +863,11 @@ def _relation_case(tmp_path, monkeypatch, seed, cross: float):
     ).to(torch.bfloat16))
     fr = _fragment(1500, seed, True, 0, H=8)
     h = FMT.h_float32(fr["h"])
+    if suc:
+        # a pair seen on half of the listed candidates: p only depends on the
+        # list flag, so the pair adds nothing of its own
+        half = np.random.default_rng(seed + 1).random(fr["x"].shape[:-1]) < 0.5
+        fr["x"][..., FMT.SENALES_VIVO.index("suc")] = fr["x"][..., 1] * half
     flag = fr["x"][..., 1].astype(np.float32)
     lg = fr["s"] + 2.5 * flag + cross * flag * h[..., :1]
     fr["lp"] = (lg - np.log(np.exp(lg).sum(-1, keepdims=True))).astype(np.float32)
@@ -874,19 +879,22 @@ def test_relation_finds_a_known_h_cross(tmp_path, monkeypatch):
     """y = p - q0 depends on flag x h_0: the H x L cross has a clear own
     contribution and the formula with it explains more than without."""
     r = _relation_case(tmp_path, monkeypatch, 61, 3.0)
-    hl = r["y_aporte"]["HxL"]
+    hl = r["y_aporte"]["HxL1"]
     assert hl["ic95"][0] > 0.05, hl
-    assert r["y_r2"]["todos"]["S+L+HxL"] > r["y_r2"]["todos"]["S+L"] + 0.05
+    assert r["y_r2"]["todos"]["S+L+HxL1"] > r["y_r2"]["todos"]["S+L1+L2"] + 0.05
     assert abs(r["y_aporte"]["HxE"]["dif"]) < 0.02
 
 
 def test_relation_h_without_signal_adds_nothing(tmp_path, monkeypatch):
     """p does not depend on h: the h groups add about nothing to y and to a(j),
-    while the list (L) carries the signal."""
-    r = _relation_case(tmp_path, monkeypatch, 62, 0.0)
-    for g in ("HxS", "HxL", "HxE"):
+    while the list (L1) carries the signal and a pair seen only on listed
+    candidates (L2) adds nothing of its own."""
+    r = _relation_case(tmp_path, monkeypatch, 62, 0.0, suc=True)
+    for g in ("HxS", "HxL1", "HxL2", "HxE"):
         assert abs(r["y_aporte"][g]["dif"]) < 0.01, (g, r["y_aporte"][g])
-    assert r["y_aporte"]["L"]["ic95"][0] > 0.05
+    assert r["y_aporte"]["L1"]["ic95"][0] > 0.05
+    assert abs(r["y_aporte"]["L2"]["dif"]) < 0.01, r["y_aporte"]["L2"]
+    assert set(r["y_aporte_tramo"]) == set(CV.TRAMOS)
     assert abs(r["a_aporte_H"]["dif"]) < 0.03, r["a_aporte_H"]
     assert set(r["fuera_por_puesto"]) == {"sig_pri", "sig_pri2"}
     # ceiling: the synthetic p lives on the 16 and nothing is filtered
@@ -894,6 +902,16 @@ def test_relation_h_without_signal_adds_nothing(tmp_path, monkeypatch):
     assert tt["techo_16"] == pytest.approx(1.0, abs=1e-5)
     assert tt["p_filtrada"] == 0.0
     assert 0.0 < tt["sin_capa"] < tt["techo_16"]
+    # pair table: the listed candidates (with or without the pair) get more p
+    # than q0, the rest less; half of the listed ones carry the pair
+    pa = r["pares"]["todos"]
+    for g in ("suc", "par_alguno", "lista_sin_par"):
+        assert pa[g]["p_sobre_q0"] > 1.5, (g, pa[g])
+    assert pa["ninguno"]["p_sobre_q0"] < 0.8, pa["ninguno"]
+    assert pa["suc"]["frac_cand"] == pytest.approx(0.15, abs=0.01)
+    assert pa["largo_1"]["frac_cand"] == 0.0
+    assert pa["lista_sin_par"]["cubre_mayor_p"] + pa["suc"]["cubre_mayor_p"] \
+        + pa["ninguno"]["cubre_mayor_p"] == pytest.approx(1.0, abs=1e-9)
 
 
 def test_state_normalized_init_and_fold(tmp_path):

@@ -1390,19 +1390,27 @@ def contrastar(a, salida: pathlib.Path) -> list[dict]:
 # --- relacion (``--relacion``): que explica lo que no se puede calcular ----------
 # Con g = 0 (el DFlash2 sin capa): y(j, k) = p - q0 por candidato (centrado por
 # posicion), a(j) = sum_k min(p, q0) y el resultado real (j < ns - 1). Grupos: S (lo
-# que sale del borrador), L (lo que estuvo bien: lista y pares), H (h_j en sus
-# componentes principales) y los cruces H x S, H x L, H x E (E: successor_codebook
-# [cand] en sus componentes principales). sig_pri y sig_pri2 usan el puesto entre
-# los 16 (el primero de la fila siguiente): quedan afuera.
+# que sale del borrador, con ``par``: la matriz de pares del propio borrador), L1 (la
+# lista del pedido: un token emitido), L2 (pares de lo emitido: dos tokens seguidos,
+# tabla de sucesores y n-gramas), H (h_j en sus componentes principales) y los cruces
+# H x S, H x L1, H x L2, H x E (E: successor_codebook[cand] en sus componentes
+# principales). sig_pri y sig_pri2 usan el puesto entre los 16 (el primero de la fila
+# siguiente): quedan afuera.
 S_CAND = ("lq_sin", "par", "sig_qmax", "sig_ent", "sig_lse")
-L_CAND = ("en_lista", "veces", "lejania", "qwen", "suc", "lista_lq", "lista_masa",
-          "lista_lmasa", "largo", "veces_par", "sig_n")
+L1_CAND = ("en_lista", "veces", "lejania", "qwen", "lista_lq", "lista_masa",
+           "lista_lmasa")
+L2_CAND = ("suc", "largo", "veces_par", "sig_n")
 FUERA_PUESTO = ("sig_pri", "sig_pri2")
 REL_NH, REL_NE, REL_NHE = 32, 16, 16
-GRUPOS_Y = ("S", "L", "HxS", "HxL", "HxE")
-MODELOS_Y = {"S": ("S",), "S+L": ("S", "L"), "S+L+HxS": ("S", "L", "HxS"),
-             "S+L+HxL": ("S", "L", "HxL"), "S+L+HxE": ("S", "L", "HxE"),
-             "todo": GRUPOS_Y}
+GRUPOS_Y = ("S", "L1", "L2", "HxS", "HxL1", "HxL2", "HxE")
+_BASE = ("S", "L1", "L2")
+MODELOS_Y = {"S": ("S",), "S+L1": ("S", "L1"), "S+L2": ("S", "L2"),
+             "S+L1+L2": _BASE, "S+L+HxS": (*_BASE, "HxS"),
+             "S+L+HxL1": (*_BASE, "HxL1"), "S+L+HxL2": (*_BASE, "HxL2"),
+             "S+L+HxE": (*_BASE, "HxE"), "todo": GRUPOS_Y}
+# tabla condicional de pares en lo apartado (largo L = 8 * x_largo)
+GRUPOS_PAR = ("suc", "largo_1", "largo_2_3", "largo_4_8", "par_alguno",
+              "lista_sin_par", "ninguno")
 LAMBDAS = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0)
 NT_REL = len(TRAMOS)
 
@@ -1465,11 +1473,12 @@ class Relacion:
             self.e = _pca(e, REL_NE)
         self.nhe = min(REL_NHE, self.nh)
         self.iS = [_col(n) for n in S_CAND]
-        self.iL = [_col(n) for n in L_CAND]
+        self.iL1 = [_col(n) for n in L1_CAND]
+        self.iL2 = [_col(n) for n in L2_CAND]
         ne = 0 if self.e is None else self.e["V"].shape[1]
-        tam = {"S": 1 + len(S_CAND), "L": len(L_CAND),
-               "HxS": self.nh * (1 + len(S_CAND)), "HxL": self.nh * len(L_CAND),
-               "HxE": self.nhe * ne}
+        tam = {"S": 1 + len(S_CAND), "L1": len(L1_CAND), "L2": len(L2_CAND),
+               "HxS": self.nh * (1 + len(S_CAND)), "HxL1": self.nh * len(L1_CAND),
+               "HxL2": self.nh * len(L2_CAND), "HxE": self.nhe * ne}
         self.rangos, o = {}, 0
         for gname in GRUPOS_Y:
             self.rangos[gname] = np.arange(o, o + tam[gname])
@@ -1487,10 +1496,11 @@ class Relacion:
         x = b["x"].astype(np.float32)
         lq0 = np.maximum(np.log(np.maximum(q0, 1e-30)), -30.0) / 10.0
         Sc = np.concatenate([lq0[..., None], x[..., self.iS]], -1)
-        Lc = x[..., self.iL]
-        partes = [Sc, Lc,
+        L1, L2 = x[..., self.iL1], x[..., self.iL2]
+        partes = [Sc, L1, L2,
                   (hp[:, None, :, None] * Sc[:, :, None, :]).reshape(m, K, -1),
-                  (hp[:, None, :, None] * Lc[:, :, None, :]).reshape(m, K, -1)]
+                  (hp[:, None, :, None] * L1[:, :, None, :]).reshape(m, K, -1),
+                  (hp[:, None, :, None] * L2[:, :, None, :]).reshape(m, K, -1)]
         if self.e is not None:
             import torch
 
@@ -1503,6 +1513,69 @@ class Relacion:
         y = (b["p"] - q0).astype(np.float32)
         y -= y.mean(1, keepdims=True)
         return X.reshape(m * K, -1), y.reshape(-1)
+
+
+def _grupos_par(x: np.ndarray) -> dict[str, np.ndarray]:
+    """Mascaras [m, 16] de la tabla condicional: un par visto (``suc``, ``largo``
+    por tramos de L) contra la lista sola (un token) y ninguno."""
+    suc = x[..., _col("suc")] > 0.5
+    L = np.rint(x[..., _col("largo")].astype(np.float32) * 8).astype(np.int64)
+    lista = x[..., _col("en_lista")] > 0.5
+    par = suc | (L > 0)
+    return {"suc": suc, "largo_1": L == 1, "largo_2_3": (L >= 2) & (L <= 3),
+            "largo_4_8": L >= 4, "par_alguno": par, "lista_sin_par": lista & ~par,
+            "ninguno": ~lista & ~par}
+
+
+class TablaPares:
+    """Acumula, por tramo y grupo de ``_grupos_par``: candidatos y posiciones con
+    la marca, suma de p y de q0 en esos candidatos, cuantos de ellos son el de
+    mayor p de su posicion, y en cuantas posiciones el de mayor p tiene la marca."""
+
+    CAMPOS = ("cand", "pos", "p", "q0", "mayor", "cubre")
+
+    def __init__(self) -> None:
+        self.n = {t: {g: dict.fromkeys(self.CAMPOS, 0.0) for g in GRUPOS_PAR}
+                  for t in ("todos", *TRAMOS)}
+        self.pos = dict.fromkeys(("todos", *TRAMOS), 0)
+
+    def sumar(self, b: dict, q0: np.ndarray) -> None:
+        x = b["x"]
+        p = b["p"].astype(np.float64)
+        top = p == p.max(-1, keepdims=True)
+        tr = np.asarray(b["tramo"])
+        imax = p.argmax(-1)
+        for gname, mk in _grupos_par(x).items():
+            mt = np.take_along_axis(mk, imax[:, None], -1)[:, 0]
+            for t, sel in (("todos", slice(None)),
+                           *((t, tr == i) for i, t in enumerate(TRAMOS))):
+                m_ = mk[sel]
+                d = self.n[t][gname]
+                d["cand"] += float(m_.sum())
+                d["pos"] += float(m_.any(-1).sum())
+                d["p"] += float((p[sel] * m_).sum())
+                d["q0"] += float((q0[sel] * m_).sum())
+                d["mayor"] += float((top[sel] & m_).sum())
+                d["cubre"] += float(mt[sel].sum())
+        self.pos["todos"] += len(p)
+        for i, t in enumerate(TRAMOS):
+            self.pos[t] += int((tr == i).sum())
+
+    def resultado(self) -> dict:
+        out = {}
+        for t, gs in self.n.items():
+            n = self.pos[t]
+            if not n:
+                continue
+            out[t] = {"posiciones": n}
+            for gname, d in gs.items():
+                c = max(d["cand"], 1.0)
+                out[t][gname] = {
+                    "frac_cand": d["cand"] / (n * K), "frac_pos": d["pos"] / n,
+                    "p": d["p"] / c, "q0": d["q0"] / c,
+                    "p_sobre_q0": (None if d["q0"] == 0 else d["p"] / d["q0"]),
+                    "es_mayor_p": d["mayor"] / c, "cubre_mayor_p": d["cubre"] / n}
+        return out
 
 
 def _gram(X: np.ndarray, y: np.ndarray) -> list:
@@ -1635,6 +1708,7 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
     se = {n: [] for n in pesos_y}
     sst, ped, tr = [], [], []
     techo_p, techo_f = [], []
+    tabla_par = TablaPares()
     filas_a = []
     nombres_c = ["lq0", *FMT.SENALES_VIVO]
     acc_c = np.zeros((len(nombres_c), 3))      # sum xy, sum xx, sum yy (centrados)
@@ -1658,6 +1732,7 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
         if len(muestra_c) < 40:
             muestra_c.append(np.concatenate([lq0[..., None],
                                              b["x"].astype(np.float32)], -1))
+        tabla_par.sumar(b, q0)
         techo_p.append(b["p"].astype(np.float64).sum(-1))
         techo_f.append(np.where(q0 > 0, 0.0, b["p"]).astype(np.float64).sum(-1))
         filas_a.append((_fila_rel(b, q0), hp, np.minimum(b["p"], q0).sum(-1),
@@ -1690,6 +1765,18 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
         n = f"todo-{g_}"
         if n in se and "todo" in se:
             out["y_aporte"][g_] = dif_pareada(se[n] / escala, se["todo"] / escala, ped)
+    # el mismo aporte propio dentro de cada tramo (R2 del tramo)
+    out["y_aporte_tramo"] = {}
+    for i, t in enumerate(TRAMOS):
+        m_ = tr == i
+        if not m_.any() or "todo" not in se:
+            continue
+        esc_t = max(sst[m_].mean(), 1e-30)
+        out["y_aporte_tramo"][t] = {
+            g_: dif_pareada(se[f"todo-{g_}"][m_] / esc_t, se["todo"][m_] / esc_t,
+                            ped[m_])
+            for g_ in GRUPOS_Y if f"todo-{g_}" in se}
+    out["pares"] = tabla_par.resultado()
     out["lambdas"] = {n: v[2] for n, v in pesos_y.items()}
     # techo: sin capa, la aceptacion esperada; con q = p restringida a los 16, sum p;
     # y la masa de p en candidatos que el filtro del borrador deja con q0 = 0
@@ -1774,6 +1861,19 @@ def filas_relacion(r: dict) -> None:
     _fila("relacion aporte propio a y (R2 de todo menos sin el grupo, IC95 por "
           "pedido): "
           + ", ".join(f"{g} {_ic_txt(x)}" for g, x in r["y_aporte"].items()))
+    for t, d in r["y_aporte_tramo"].items():
+        _fila(f"relacion aporte propio a y ({t}): "
+              + ", ".join(f"{g} {_ic_txt(x)}" for g, x in d.items()))
+    for t, d in r["pares"].items():
+        def g_txt(n, v):
+            pq = "-" if v["p_sobre_q0"] is None else f"{v['p_sobre_q0']:.2f}"
+            return (f"{n}: cand {100 * v['frac_cand']:.2f} %, pos "
+                    f"{100 * v['frac_pos']:.1f} %, p {v['p']:.4f} q0 {v['q0']:.4f} "
+                    f"(p/q0 {pq}), es el de mayor p {100 * v['es_mayor_p']:.1f} %, "
+                    f"el de mayor p la tiene en {100 * v['cubre_mayor_p']:.1f} % "
+                    "de las posiciones")
+        _fila(f"relacion pares ({t}, {d['posiciones']} posiciones): "
+              + "; ".join(g_txt(n, v) for n, v in d.items() if n != "posiciones"))
     for n, d in r["a_r2"].items():
         _fila(f"relacion a(j) R2 en lo apartado con {n}: "
               + ", ".join(f"{t} {v:.4f}" for t, v in d.items())
