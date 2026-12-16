@@ -254,11 +254,24 @@ def _tomar(pos: dict, sel) -> dict:
     return {k: v[sel] for k, v in pos.items()}
 
 
-def apartar(pos: dict, frac: float) -> tuple[np.ndarray, np.ndarray]:
+def apartar(pos: dict, frac: float, min_pedidos: int = 0
+            ) -> tuple[np.ndarray, np.ndarray]:
     """(entrenar, apartadas): los pedidos mas recientes (por su ultima fila) van
-    apartados, al menos uno; el resto a entrenar."""
+    apartados, al menos uno; el resto a entrenar. Con menos de ``2 * min_pedidos``
+    pedidos distintos, en cambio, el final de cada pedido: sus ultimas
+    round(frac * filas) filas (por orden de captura; una fila no se parte)."""
     ped = pos["pedido"]
     u, inv = np.unique(ped, return_inverse=True)
+    if min_pedidos and len(u) < 2 * min_pedidos:
+        ap = np.zeros(len(ped), bool)
+        for i in range(len(u)):
+            m_ = inv == i
+            filas = np.unique(pos["orden"][m_])
+            k = int(round(frac * len(filas)))
+            if k:
+                ap |= m_ & (pos["orden"] > filas[-k - 1] if k < len(filas)
+                            else m_)
+        return ~ap, ap
     ultimo = np.zeros(len(u), np.int64)
     np.maximum.at(ultimo, inv, pos["orden"])
     k = max(1, int(round(frac * len(u))))
@@ -908,7 +921,11 @@ class Ciclo:
         pos = concatenar([p for _, p in self.bloques])
         r["memoria_mb"] = round(sum(bytes_de(p) for _, p in self.bloques) / 2 ** 20, 1)
         M = len(pos.get("p", ()))
-        ent, ap = apartar(pos, a.apartar) if M else (np.zeros(0, bool),) * 2
+        ent, ap = (apartar(pos, a.apartar, a.min_pedidos) if M
+                   else (np.zeros(0, bool),) * 2)
+        n_ped = len(np.unique(pos["pedido"])) if M else 0
+        r["apartado_modo"] = ("final de cada pedido" if n_ped < 2 * a.min_pedidos
+                              else "pedidos enteros")
         r.update({"verificadas": int(M), "entrenar": int(ent.sum()),
                   "apartadas": int(ap.sum()),
                   "pedidos": int(len(np.unique(pos["pedido"]))) if M else 0,
@@ -958,7 +975,9 @@ class Ciclo:
             # pesos medidos
             w_cola, medida = pesos_cola(self.filas_cola, a.cola)
             cola_v = concatenar(self.colas)
-            fuera = np.isin(cola_v["pedido"], np.unique(pos["pedido"][ap]))
+            fuera = np.isin(cola_v["orden"], pos["orden"][ap])
+            if r["apartado_modo"] == "pedidos enteros":
+                fuera |= np.isin(cola_v["pedido"], np.unique(pos["pedido"][ap]))
             Pc = _tomar(cola_v, ~fuera)
             wm = w_cola[np.asarray(Pc["tramo"], np.int64),
                         np.asarray(Pc["d"], np.int64) - 1]
@@ -1106,7 +1125,8 @@ class Ciclo:
             f"ciclo {r['ciclo']}: filas nuevas {r['filas_nuevas']} (ventana "
             f"{r['filas_ventana']}, {r['memoria_mb']} MB); posiciones verificadas "
             f"{r['verificadas']} (entrenar {r['entrenar']}, apartadas "
-            f"{r['apartadas']} de {r['pedidos_apartados']} pedidos; pedidos distintos "
+            f"{r['apartadas']} de {r['pedidos_apartados']} pedidos, "
+            f"{r.get('apartado_modo', 'pedidos enteros')}; pedidos distintos "
             f"{r['pedidos']}; sin pedido "
             f"{r['sin_pedido']}); por tramo (entrenar/apartadas) "
             + ", ".join(f"{n} {x['entrenar']}/{x['apartadas']}"

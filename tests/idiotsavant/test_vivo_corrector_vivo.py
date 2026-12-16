@@ -590,12 +590,15 @@ def test_engine_back_to_zero_restarts_the_candidate(tmp_path, engine):
 
 def test_few_held_out_requests_never_load_and_send_finite_numbers(tmp_path, engine):
     """With fewer held-out requests than ``--min-pedidos`` the cycle does not load
-    (the per-request interval is not reliable with few groups); a single held-out
+    (the per-request interval is not reliable with few groups; with one request
+    its final rows are held out, see ``apartar``); a single held-out
     request gives an infinite interval, sent to the engine as null (the API only
     takes finite numbers); the test carries the held-out requests and positions and
     the version compared against. Live mode asks for 0.2 points by default."""
     src = tmp_path / "frag"
-    FMT.escribir_fragmento(src, 1, _fragment(100, 3, True, 0))
+    fr = _fragment(100, 3, True, 0)
+    fr["meta"]["pedido"] = 0
+    FMT.escribir_fragmento(src, 1, fr)
     a = CV.argumentos(["--salida", str(tmp_path / "out"), "--pasos", "50",
                        "--lote", "512", "--minimo", "50"])
     (tmp_path / "out").mkdir()
@@ -603,7 +606,8 @@ def test_few_held_out_requests_never_load_and_send_finite_numbers(tmp_path, engi
     assert ciclo.margen == CV.MARGEN_VIVO == 0.002
     assert CV.Ciclo(a, tmp_path / "out", None).margen == 0.0
     r = ciclo.correr(ciclo.agregar(CV.Lector(src).nuevos()))
-    assert r["pedidos"] == 2 and r["pedidos_apartados"] == 1
+    assert r["pedidos"] == 1 and r["pedidos_apartados"] == 1
+    assert r["apartado_modo"] == "final de cada pedido"
     assert r["decision"] == "descartado (pocos pedidos apartados: 1 < 5)", r
     p = engine.posts[-1]["descartado"]
     assert p["margen"] is None and p["superior"] is None
@@ -981,3 +985,22 @@ def test_discarded_tail_against_later_text():
     assert (c["2"]["n"], c["2"]["mismo_lugar"], c["2"]["corrido_1"]) == (1, 0.0, 1.0)
     assert (c["3+"]["n"], c["3+"]["mismo_lugar"], c["3+"]["corrido_1"]) == (2, 0.5, 0.0)
     assert r["por_tramo"][CV.TRAMOS[0]] == c
+
+
+def test_hold_out_request_ends_with_few_requests(tmp_path):
+    """With fewer than 2 x ``--min-pedidos`` requests the held-out part is the end
+    of every request (its last rows, never splitting a row); with enough requests
+    it is the same as always (whole recent requests)."""
+    pos, _ = _pos(tmp_path / "a", _fragment(150, 91, True, 0))       # 3 requests
+    ent, ap = CV.apartar(pos, 0.2, 5)
+    assert set(np.unique(pos["pedido"][ap])) == set(np.unique(pos["pedido"]))
+    for p_ in np.unique(pos["pedido"]):
+        m_ = pos["pedido"] == p_
+        filas = np.unique(pos["orden"][m_])
+        held = np.unique(pos["orden"][m_ & ap])
+        assert np.array_equal(held, filas[-10:])          # round(0.2 * 50) rows
+        assert pos["orden"][m_ & ent].max() < held.min()
+    assert not np.isin(pos["orden"][ent], pos["orden"][ap]).any()
+    pos2, _ = _pos(tmp_path / "b", _fragment(600, 92, True, 0))      # 12 requests
+    for x, y in zip(CV.apartar(pos2, 0.2, 5), CV.apartar(pos2, 0.2)):
+        assert np.array_equal(x, y)
