@@ -125,6 +125,7 @@ CAMPOS = {
     "top_p": ((), np.float32), "min_p": ((), np.float32),
     "logp_x": ((), np.float32), "fila": ((), np.int64), "pedido": ((), np.int64),
     "captura": ((), np.uint8), "n_prop": ((), np.uint8), "n_acept": ((), np.uint8),
+    "prop": ((), np.int8),
 }
 
 
@@ -392,6 +393,9 @@ def _posiciones(lote, c, ic, filas, x, src, sen, sig_a, exacto, cuentas, autoc):
     lpx = np.where(s_[..., 0] >= 0, oe[s_[..., 0], np.maximum(s_[..., 1], 0)]
                    - ol[s_[..., 0], np.maximum(s_[..., 1], 0)], np.nan)
     mp = B.minp_efectivo(pp.min_p, lote.minp_m(filas))
+    # el propuesto por el borrador (indice entre los 16; -1 si no hay)
+    pi, ph = _indice(cand, lote["borr"][filas].astype(np.int64))
+    prop = np.where(ph & (jj < n_prop[:, None]), pi, -1)
     r, j = np.nonzero(vale)
     f_ = filas[r]
     pedido = m["pedido"][f_].astype(np.int64) + ic * 10_000_000
@@ -406,7 +410,7 @@ def _posiciones(lote, c, ic, filas, x, src, sen, sig_a, exacto, cuentas, autoc):
         "top_k": pp.top_k[r], "top_p": pp.top_p[r], "min_p": mp[r, j],
         "logp_x": lpx[r, j], "fila": f_.astype(np.int64) + ic * 100_000_000,
         "pedido": pedido, "captura": np.full(len(r), ic), "n_prop": n_prop[r],
-        "n_acept": n_ac[r],
+        "n_acept": n_ac[r], "prop": prop[r, j],
     }
     return {k: np.asarray(v).astype(CAMPOS[k][1]) for k, v in out.items()}
 

@@ -42,6 +42,10 @@ lejania     log2(1 + d) / 11 (d: tokens desde su ultima aparicion al ancla), 0
 qwen        1 si la ultima vez la emitio el Qwen4 por su cuenta, 0 afuera
 suc         1 si siguio al token anterior la ultima vez
 lista_lq    en_lista * lq_sin
+lista_masa  en_lista * masa (masa: probabilidad que el borrador SIN empujon da a
+            la lista en ese paso, sum_k q_k en_lista_k sobre los 16)
+lista_lmasa en_lista * max(log(masa), -10) / 10 (con masa < 10 % la lista acierta
+            de 5 a 7 veces mas de lo que el borrador cree: medicion del 16-12)
 ==========  ===============================================================
 
 Senales de la fila para «ninguno» (``SENALES_FILA``): q_max y entropia/log 16 de
@@ -62,9 +66,10 @@ Por paso y por pedido con borrador (P = 7 posiciones, 16 candidatos):
 2. Dentro del recorrido (``_walk_q4_kernel``), en la posicion j, con el anterior
    elegido p: ``s = pen(pares[j, p, :])`` como hoy; ``lq_sin`` y ``puesto`` de s
    (16 valores: un max, un lse y un orden por fila); ``suc = cand[j, :] ==
-   sig[j - 1, p]`` (``sig_ancla`` en j = 0); ``x`` [16, 8]; ``delta = beta[t] *
-   en + g(x)``: lineal, 8 multiplicaciones por candidato con ``W[c]``; mlp, [16,
-   18] x [18, 16] + ReLU + [16] por posicion. ``s + delta`` sigue a los filtros, tau
+   sig[j - 1, p]`` (``sig_ancla`` en j = 0); ``masa`` = sum de softmax(s) en la
+   lista (una suma por fila); ``x`` [16, 10]; ``delta = beta[t] * en + g(x)``:
+   lineal, 10 multiplicaciones por candidato con ``W[c]``; mlp, [16, 20] x [20,
+   16] + ReLU + [16] por posicion. ``s + delta`` sigue a los filtros, tau
    y el sorteo, y es lo que se guarda en ``realized_scores`` (la q del rechazo
    exacta). Se suma DESPUES de las penalizaciones (asi se entreno; el empujon de hoy
    va antes, en el logit). En el lineal todo menos ``suc`` (por pares) y el termino
@@ -72,8 +77,8 @@ Por paso y por pedido con borrador (P = 7 posiciones, 16 candidatos):
    sumar a ``pares`` antes del recorrido, sin tocar el kernel, con el error de
    sumarlo antes de la repeticion multiplicativa (x 1/1,05 en las palabras
    penalizadas).
-3. Pesos: lineal ``W`` [21, 8] = 168 floats; mlp ``l1`` [16, 18] + 16 + ``w2`` [16]
-   = 320 floats; «ninguno»: ``b0`` [21] + ``u`` [4]. Menos de 2 KB, en tablas de
+3. Pesos: lineal ``W`` [21, 10] = 210 floats; mlp ``l1`` [16, 20] + 16 + ``w2``
+   [16] = 352 floats; «ninguno»: ``b0`` [21] + ``u`` [4]. Menos de 2 KB, en tablas de
    direccion fija como ``tabla_beta`` (cambiables en caliente con una orden).
 
 Evaluacion (en pedidos no vistos; particion por PEDIDO via capturas)
@@ -125,7 +130,7 @@ K = 16
 NINGUNO = K
 NT = len(TRAMOS)
 SENALES = ("lq_sin", "puesto", "en_lista", "veces", "lejania", "qwen", "suc",
-           "lista_lq")
+           "lista_lq", "lista_masa", "lista_lmasa")
 SENALES_FILA = ("q_max", "entropia", "frac_lista", "masa_lista")
 NORMALIZACION = {
     "lq_sin": "max(log_softmax_16(s_sin / (tau * T)), -30) / 10",
@@ -136,6 +141,9 @@ NORMALIZACION = {
     "qwen": "qwen * en_lista",
     "suc": "1 si siguio al token anterior la ultima vez",
     "lista_lq": "en_lista * lq_sin",
+    "lista_masa": "en_lista * masa; masa = sum_k softmax_16(s_sin / (tau * T))_k "
+                  "* en_lista_k",
+    "lista_lmasa": "en_lista * max(log(masa), -10) / 10",
     "q_max": "max_k softmax_16(s_sin / (tau * T))",
     "entropia": "entropia de esa q / log(16)",
     "frac_lista": "candidatos en la lista / 16",
@@ -168,10 +176,14 @@ def senales(d: dict, sel: np.ndarray) -> dict[str, np.ndarray]:
     en = d["en_lista"][sel].astype(np.float32)
     veces = np.log2(1.0 + d["veces"][sel].astype(np.float32)) / 4.0 * en
     lej = np.log2(1.0 + np.maximum(d["d"][sel], 0).astype(np.float32)) / 11.0 * en
+    q = np.exp(lq)
+    masa = (q * en).sum(-1, keepdims=True)
+    with np.errstate(divide="ignore"):
+        lmasa = np.maximum(np.log(masa), -10.0) / 10.0
     X = np.stack([lqn, puesto.astype(np.float32) / 15.0, en, veces, lej,
                   d["qwen"][sel].astype(np.float32) * en,
-                  d["suc"][sel].astype(np.float32), en * lqn], -1)
-    q = np.exp(lq)
+                  d["suc"][sel].astype(np.float32), en * lqn, en * masa,
+                  en * lmasa], -1)
     with np.errstate(divide="ignore", invalid="ignore"):
         ent = -(np.where(q > 0, q * lq, 0.0)).sum(-1) / np.log(K)
     R = np.stack([q.max(-1), ent, en.mean(-1), (q * en).sum(-1)], -1)
@@ -179,7 +191,8 @@ def senales(d: dict, sel: np.ndarray) -> dict[str, np.ndarray]:
     j = d["j"][sel].astype(np.int64)
     P = int(d["_P"])
     return {"X": X.astype(np.float32), "R": R.astype(np.float32), "en": en,
-            "s": s, "esc": esc, "tramo": tr, "j": j, "ctx": tr * P + j}
+            "s": s, "esc": esc, "tramo": tr, "j": j, "ctx": tr * P + j,
+            "puesto": puesto}
 
 
 # --- modelo ----------------------------------------------------------------------
@@ -341,26 +354,34 @@ def acept0(lq, clp, cand) -> np.ndarray:
 
 def juez_block(fila, j, lqx, logp_x, y, n_prop):
     """E[L] por fila de paso con la regla ``block`` sobre el texto emitido; solo
-    filas completas (llegan a n_prop - 1 o cortan con x* fuera de los 16) y con p
-    del emitido. Devuelve (filas, E[L]) con las filas en el orden de ``fila``."""
-    o = np.lexsort((j, fila))
-    f, jj = fila[o], j[o]
-    lr = np.where(np.isfinite(lqx[o]), lqx[o] - logp_x[o], -np.inf)
-    cortes = np.flatnonzero(np.diff(f)) + 1
-    ini = np.concatenate([[0], cortes])
-    fin = np.concatenate([cortes, [len(f)]])
-    filas, el = [], []
-    for a, b in zip(ini, fin):
-        if jj[a] != 0 or (jj[a:b] != np.arange(b - a)).any():
-            continue
-        if not (jj[b - 1] == n_prop[o][b - 1] - 1 or y[o][b - 1] == NINGUNO):
-            continue
-        if np.isnan(logp_x[o][a:b]).any():
-            continue
-        c = np.cumsum(lr[a:b])
-        filas.append(f[a])
-        el.append(float(np.exp(np.minimum(np.minimum.accumulate(c), 0.0)).sum()))
-    return np.asarray(filas, np.int64), np.asarray(el)
+    filas completas (posiciones 0..L seguidas que llegan a n_prop - 1 o cortan con
+    x* fuera de los 16) y con p del emitido. Devuelve (filas, E[L]), filas en orden
+    creciente."""
+    uf, inv = np.unique(fila, return_inverse=True)
+    P = int(j.max()) + 1 if len(j) else 1
+    lr = np.where(np.isfinite(lqx), lqx - logp_x, -np.inf)
+    M = np.full((len(uf), P), np.nan)
+    M[inv, j] = lr
+    hay = np.zeros((len(uf), P), bool)
+    hay[inv, j] = True
+    largo = hay.sum(1)
+    seguidas = hay.cumsum(1)[np.arange(len(uf)), np.maximum(largo - 1, 0)] == largo
+    seguidas &= hay[:, 0] & (hay.cumprod(1).sum(1) == largo)
+    ult = np.zeros(len(uf), np.int64)
+    np.maximum.at(ult, inv, j)
+    yl = np.full(len(uf), -1, np.int64)
+    np_ = np.zeros(len(uf), np.int64)
+    sel_u = j == ult[inv]
+    yl[inv[sel_u]] = y[sel_u]
+    np_[inv] = n_prop
+    pnan = np.zeros(len(uf), bool)
+    np.logical_or.at(pnan, inv, np.isnan(logp_x))
+    ok = seguidas & ((ult == np_ - 1) | (yl == NINGUNO)) & ~pnan
+    with np.errstate(invalid="ignore"):
+        c = np.cumsum(np.where(hay, M, 0.0), 1)
+        r = np.exp(np.minimum(np.minimum.accumulate(c, 1), 0.0))
+    el = np.where(hay, r, 0.0).sum(1)
+    return uf[ok], el[ok]
 
 
 def _ece(masa, real, bins=10) -> float:
@@ -395,13 +416,31 @@ def metricas(d: dict, sel: np.ndarray, S: dict, sp: np.ndarray, pn: np.ndarray
     a0[s0] = acept0(lqf[s0], d["cand_lp"][sel][s0], d["cand"][sel][s0])
     fl, el = juez_block(d["fila"][sel], S["j"], lqx, d["logp_x"][sel].astype(
         np.float64), y, d["n_prop"][sel].astype(np.int64))
+    # tasas directas: aceptacion por token min(1, p/q) de lo propuesto, segun venga
+    # de la lista (empujado) o no, con la q filtrada y p registrada (verificadas)
+    qf = np.exp(lqf)
+    clp = d["cand_lp"][sel]
+    vp = d["verificada"][sel] & np.isfinite(clp).any(-1)
+    p_ = np.where(np.isfinite(clp), np.exp(clp), 0.0)
+    acc = np.minimum(qf, p_)
+    en = S["en"] > 0
+    emp = {"num_emp": np.where(vp, (acc * en).sum(-1), np.nan),
+           "den_emp": np.where(vp, (qf * en).sum(-1), np.nan),
+           "num_no": np.where(vp, (acc * ~en).sum(-1), np.nan),
+           "den_no": np.where(vp, (qf * ~en).sum(-1), np.nan)}
+    # correcto en la lista y en puestos bajos (9 a 16) de los 16 sin empujon
+    bajo = dentro & (S["puesto"][np.arange(len(y)), yy] >= 8) & \
+        en[np.arange(len(y)), yy]
+    q_bajo = np.where(bajo, q[np.arange(len(y)), yy], np.nan)
+    qf_bajo = np.where(bajo, qf[np.arange(len(y)), yy], np.nan)
     fs = d["fila"][sel]
     o = np.argsort(fs, kind="stable")
     ped_juez = d["pedido"][sel][o][np.searchsorted(fs[o], fl)]
     return {"nll16": nll16, "nll17": nll17, "masa_lista": np.where(dentro, masa,
                                                                     np.nan),
             "real_lista": np.where(dentro, real, np.nan), "acept0": a0,
-            "fila_juez": fl, "el_juez": el, "ped_juez": ped_juez}
+            "fila_juez": fl, "el_juez": el, "ped_juez": ped_juez,
+            "q_bajo": q_bajo, "qf_bajo": qf_bajo, **emp}
 
 
 def resumen_variante(d, sel, S, M: dict, ref: dict | None, nombre_ref: str) -> dict:
@@ -414,6 +453,20 @@ def resumen_variante(d, sel, S, M: dict, ref: dict | None, nombre_ref: str) -> d
         st = (S["tramo"] == t) if tn != "todos" else np.ones(len(ped), bool)
         sv = st & ver
         x: dict = {"posiciones": int(sv.sum())}
+        de, dn = np.nansum(M["den_emp"][sv]), np.nansum(M["den_no"][sv])
+        x["tasas"] = {
+            "posiciones_con_p": int(np.isfinite(M["den_emp"][sv]).sum()),
+            "propuestas_empujadas": float(de) if de else 0.0,
+            "propuestas_no_empujadas": float(dn) if dn else 0.0,
+            "acierto_empujadas": float(np.nansum(M["num_emp"][sv]) / de) if de
+            else None,
+            "acierto_no_empujadas": float(np.nansum(M["num_no"][sv]) / dn) if dn
+            else None,
+            "bajos_en_lista_n": int(np.isfinite(M["q_bajo"][sv]).sum()),
+            "bajos_q": float(np.nanmean(M["q_bajo"][sv]))
+            if np.isfinite(M["q_bajo"][sv]).any() else None,
+            "bajos_q_filtrada": float(np.nanmean(M["qf_bajo"][sv]))
+            if np.isfinite(M["qf_bajo"][sv]).any() else None}
         for k in ("nll16", "nll17", "acept0"):
             v = M[k][sv]
             x[k] = float(np.nanmean(v)) if np.isfinite(v).any() else None
@@ -433,6 +486,39 @@ def resumen_variante(d, sel, S, M: dict, ref: dict | None, nombre_ref: str) -> d
                 M["el_juez"][fsel], ref["el_juez"][fsel],
                 M["ped_juez"][fsel]) if fsel.any() else None
         out[tn] = x
+    return out
+
+
+def real_servido(d, sv, S) -> dict:
+    """Lo que paso de verdad en lo servido (sin modelo): aceptacion real de lo que el
+    borrador propuso, segun lo propuesto tuviera empujon servido o estuviera en la
+    lista reconstruida, por tramo, con su n."""
+    prop = d["prop"][sv].astype(np.int64)
+    j, na = S["j"], d["n_acept"][sv].astype(np.int64)
+    ok = d["verificada"][sv] & (prop >= 0) & (j < d["n_prop"][sv])
+    acept = j < na
+    ii = np.arange(len(prop))
+    pi = np.maximum(prop, 0)
+    emp = d["emp_serv"][sv][ii, pi] > 0
+    enl = S["en"][ii, pi] > 0
+    out = {}
+    for t, tn in enumerate([*TRAMOS, "todos"]):
+        st = ok & ((S["tramo"] == t) if tn != "todos" else True)
+        x = {}
+        for nom, m in (("empujon_servido", emp), ("en_lista", enl)):
+            a, b = st & m, st & ~m
+            x[nom] = {"si_n": int(a.sum()), "si_acierto": float(acept[a].mean())
+                      if a.any() else None, "no_n": int(b.sum()),
+                      "no_acierto": float(acept[b].mean()) if b.any() else None}
+        out[tn] = x
+        _fila(f"TASAS real servido {tn}: propuestas con empujon servido "
+              f"{_fmt(x['empujon_servido']['si_acierto'])} (n "
+              f"{x['empujon_servido']['si_n']}) contra sin "
+              f"{_fmt(x['empujon_servido']['no_acierto'])} (n "
+              f"{x['empujon_servido']['no_n']}); en la lista reconstruida "
+              f"{_fmt(x['en_lista']['si_acierto'])} (n {x['en_lista']['si_n']}) "
+              f"contra afuera {_fmt(x['en_lista']['no_acierto'])} (n "
+              f"{x['en_lista']['no_n']})")
     return out
 
 
@@ -505,13 +591,13 @@ def main(argv=None) -> None:
     ap.add_argument("--con-texto", action="store_true",
                     help="entrenar tambien con las posiciones mas alla del rechazo")
     ap.add_argument("--incluir-inexactos", action="store_true")
-    ap.add_argument("--pasos", type=int, default=2000)
+    ap.add_argument("--pasos", type=int, default=1000)
     ap.add_argument("--lote", type=int, default=8192)
     ap.add_argument("--lr", type=float, default=0.01)
     ap.add_argument("--oculta", type=int, default=16)
-    ap.add_argument("--curva", default="0.1,0.25,0.5,1",
+    ap.add_argument("--curva", default="0.25,1",
                     help="fracciones de pedidos de entrenamiento ('' sin curva)")
-    ap.add_argument("--curva-puntos", default="0,100,300,1000,2000")
+    ap.add_argument("--curva-puntos", default="0,300,1000")
     ap.add_argument("--curva-modelo", default="lineal")
     ap.add_argument("--semilla", type=int, default=0)
     ap.add_argument("--hilos", type=int, default=None)
@@ -600,6 +686,8 @@ def main(argv=None) -> None:
                     for c in range(C)}
         Ms = {k: metricas(d, sv, Sv, sp, pn) for k, (sp, pn) in variantes.items()}
         rep["variantes"] = {}
+        if "prop" in d:
+            rep["real_servido"] = real_servido(d, sv, Sv)
         for k, M in Ms.items():
             r = resumen_variante(d, sv, Sv, M, None if k in ("sin",) else Ms["sin"],
                                  "sin")
@@ -609,6 +697,18 @@ def main(argv=None) -> None:
                     r[tn].update({kk: vv for kk, vv in rb[tn].items()
                                   if kk.endswith("_menos_beta")})
             rep["variantes"][k] = r
+        for k, r in rep["variantes"].items():
+            for tn, x in r.items():
+                t_ = x["tasas"]
+                _fila(f"{nom_p} TASAS {k} {tn}: aciertos por token de lo propuesto, "
+                      f"empujadas {_fmt(t_['acierto_empujadas'])} (n "
+                      f"{t_['propuestas_empujadas']:.0f}) contra no empujadas "
+                      f"{_fmt(t_['acierto_no_empujadas'])} (n "
+                      f"{t_['propuestas_no_empujadas']:.0f}) en "
+                      f"{t_['posiciones_con_p']} posiciones; correcto en la lista y en "
+                      f"puestos 9-16: q {_fmt(t_['bajos_q'])}, q filtrada "
+                      f"{_fmt(t_['bajos_q_filtrada'])} (n {t_['bajos_en_lista_n']})")
+        for k, r in rep["variantes"].items():
             for tn, x in r.items():
                 _fila(f"{nom_p} {k} {tn}: {x['posiciones']} pos; nll16 "
                       f"{_fmt(x['nll16'])} nll17 {_fmt(x['nll17'])}; lista q "
