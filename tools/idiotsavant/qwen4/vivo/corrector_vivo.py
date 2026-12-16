@@ -854,6 +854,12 @@ class Ciclo:
                 r["entrenado"] = False
                 r["decision"] = f"estado ilegible: {codigo_de(e)}"
                 return self._fin(r, t0)
+        if self.serv is not None and not a.seguir_candidata:
+            # acumula: cada ciclo parte de la capa en servicio (no de la candidata
+            # descartada); con la ranura 0 sigue la candidata (de cero la primera)
+            partida, _ = desde_servida(self.serv, self.E, self.H, a.semilla)
+            if partida is not None:
+                self.cand = partida
         Pe, Pa = _tomar(pos, ent), _tomar(pos, ap)
         semilla = a.semilla + len(self.historia)
         nuevo, hist = entrenar(self.cand, Pe, a.pasos, a.lote, a.lr, semilla,
@@ -1102,6 +1108,16 @@ def argumentos(argv=None):
                          "el diagnostico da la diferencia pareada en lo apartado")
     ap.add_argument("--G", type=float, default=G_DEFECTO,
                     help="recorte de g si ni la fila ni el engine traen el suyo")
+    ap.add_argument("--tope", type=float, default=None,
+                    help="en vivo: manda la orden tope con este G al empezar y "
+                         "verifica que el engine la tomo (fila tope ok/MAL)")
+    ap.add_argument("--desde-ahora", action="store_true",
+                    help="en vivo: no lee los fragmentos ya cerrados al empezar, solo "
+                         "los que la captura cierre desde ahora")
+    ap.add_argument("--seguir-candidata", action="store_true",
+                    help="cada ciclo sigue la candidata del ciclo anterior aunque "
+                         "se haya descartado (lo de antes); por defecto, con una "
+                         "capa en servicio, cada ciclo parte de la servida")
     ap.add_argument("--tope-forzado", type=float, default=None,
                     help="fuera de linea: entrena y evalua la capa nueva con este "
                          "recorte G en lugar del de la captura (la referencia, con el "
@@ -1357,6 +1373,19 @@ def main(argv=None) -> list[dict]:
         return ciclo.historia
     mapa = [tuple(x.split("=", 1)) for x in a.ruta_servidor]
     servidor = Servidor(a.servidor, mapa)
+    if a.tope is not None:
+        servidor.cli._pedido("POST", "/vivo/corrector",
+                             {"accion": "tope", "tope": float(a.tope)})
+        s = servidor.servicio()
+        # con una capa en servicio el tope nuevo le cambiaria la g sin cambiar de
+        # version: solo con la ranura 0
+        ok = (s["tope"] is not None and abs(s["tope"] - a.tope) < 1e-6
+              and s["ranura"] == 0)
+        _fila(f"tope {'ok' if ok else 'MAL'}: pedido {a.tope:g}, el engine dice "
+              f"{s['tope']} (ranura en servicio {s['ranura']}, version "
+              f"{s['version']})")
+        if not ok:
+            raise SystemExit(2)
     ciclo = Ciclo(a, salida, servidor)
     fin = time.time() + 60 * a.minutos
     # la carpeta del arranque en curso: la que publica el engine (se espera)
@@ -1376,6 +1405,10 @@ def main(argv=None) -> list[dict]:
         _fila("fin: la captura del engine no aparecio")
         return ciclo.historia
     lector = Lector(raiz)
+    if a.desde_ahora:
+        # solo lo que la captura cierre desde ahora (la sesion en curso)
+        lector.vistos = {d.name for d in FMT.fragmentos(raiz)}
+        _fila(f"desde ahora: {len(lector.vistos)} fragmentos ya cerrados no se leen")
     _fila(f"en vivo: {raiz}; salida {salida}; {a.minutos} min; "
           f"{'sin cargar' if a.sin_cargar else 'carga lo que mejora'}")
     pendientes = 0
