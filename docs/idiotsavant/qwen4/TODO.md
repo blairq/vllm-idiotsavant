@@ -510,13 +510,25 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
   envío: la versión por fila reconstruida es aproximada.
 - `--hilos` del controlador fija solo torch (no BLAS de numpy).
 
-## DFlash2-plus: capa correctora en el engine (16-12, código escrito, sin placa)
+## DFlash2-plus: capa correctora en el engine (16-12; placa y engine de prueba con la ranura 0)
 
 - [x] Capa de 19 señales en el grafo antes del recorrido, tabla de n-gramas, ranuras
   sin pausa con oculta máxima, captura liviana con tope de disco, orden
   `/vivo/corrector` (con `prueba` y `descartado`) y bloque `corrector` de
   `/vivo/estado` (fila 76 de DECISIONES); intérprete contra referencia.
 - [x] Estado del DFlash2 como entrada (`VLLM_Q4_VIVO_CORRECTOR_ESTADO`, formato 2).
+- [x] Costo de la capa bajo 0,2 ms por paso (fila 77 de DECISIONES): captura en dos
+  bloques en la placa, formato 2 con `nb`, señales en dos kernels, kernels de
+  captura y de la log p del rechazo, calentamiento al arrancar. Medido el 16-12
+  (ranura 0): todo +0,17 ms contra «nada» (captura 0,03, señales + MLP 0,10,
+  anotar 0,04); +0,24 contra la pasada sin la capa de las 04:07; largos 13,48 ms
+  por paso contra ~13,25 sin la capa.
+- [ ] Costo fijo del camino apagado («nada» 12,05 contra 11,98 sin la capa, otro
+  arranque): subida sin `--corrector` y una pasada de cortos el mismo día.
+- [ ] Costo por paso con una capa cargada en la ranura 1 (`--fase costo` mide con
+  la ranura 0).
+- [ ] Correr en la placa los asserts de N ulp de `test_split_signals_same_bits`
+  (5f201360cd: g 1 ulp, out 4e-06), escritos con lo medido y todavía sin correr.
 - [ ] Revisión externa del código nuevo y sus mejoras (orden del dueño del 16-12).
 - [ ] Plan de placa (6 corridas, ~21 min): pruebas de kernel en la placa; `bajar` +
   `subir` con la opción apagada; huellas apagada = mismos bits; `subir --corrector`;
