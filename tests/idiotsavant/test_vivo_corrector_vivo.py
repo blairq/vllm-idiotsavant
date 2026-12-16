@@ -1578,3 +1578,30 @@ def test_hold_out_by_whole_requests_once_a_layer_is_served(tmp_path, engine, cap
     assert r["pedidos_apartados"] == 1
     assert r["decision"] == "descartado (pocos pedidos apartados: 1 < 5)", r
     assert "estimacion PROVISIONAL" not in capsys.readouterr().out
+
+
+def test_push_rebuilt_and_four_conditions(tmp_path):
+    """``--empujon``: w is beta of the position's tramo on list members plus
+    beta_pares on stored successors at j = 0 only; with beta 0 the four conditions
+    coincide, and with a push towards the tokens the Qwen4 prefers, removing it
+    lowers the expected acceptance (served g is 0 here, so (i) = (ii))."""
+    pos = {"x": np.zeros((2, K, D), np.float16), "tramo": np.array([0, 2], np.uint8),
+           "j": np.array([0, 1], np.uint8)}
+    pos["x"][:, 0, CV._col("en_lista")] = 1
+    pos["x"][:, 1, CV._col("suc")] = 1
+    w = CV.empujon_w(pos, (1.0, 1.0, 2.0), 2.0)
+    assert w[0, 0] == 1.0 and w[0, 1] == 2.0 and w[1, 0] == 2.0 and w[1, 1] == 0.0
+    assert not w[:, 2:].any()
+    src = tmp_path / "frag"
+    FMT.escribir_fragmento(src, 1, _fragment(600, 5, True, 0))
+    cero = CV.main(["--empujon", str(src), "--salida", str(tmp_path / "a"),
+                    "--beta-lista", "0,0,0"])[0]
+    a = cero["aceptacion"]
+    assert a["i"] == a["ii"] == a["iii"] == a["iv"]
+    r = CV.main(["--empujon", str(src), "--salida", str(tmp_path / "b"),
+                 "--beta-lista", "1,1,1"])[0]
+    assert r["aceptacion"]["i"] == r["aceptacion"]["ii"]
+    assert r["difs"]["ii-iv (empujon solo)"]["todos"]["dif"] > 0
+    assert r["candidatos"]["con_w"] > 0
+    with pytest.raises(SystemExit):
+        CV.main(["--empujon", str(src), "--salida", str(tmp_path / "c")])

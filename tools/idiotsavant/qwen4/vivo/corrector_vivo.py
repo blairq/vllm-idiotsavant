@@ -1636,6 +1636,15 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
+    ap.add_argument("--empujon", default=None,
+                    help="carpeta de captura (senales version 3) servida con el "
+                         "empujon: aceptacion esperada servida, sin capa, sin "
+                         "empujon y sin los dos en las mismas posiciones, con "
+                         "--beta-lista y --beta-pares del arranque; termina")
+    ap.add_argument("--beta-lista", default=None, metavar="P,R,H",
+                    help="--empujon: beta plana por tramo con la que se sirvio")
+    ap.add_argument("--beta-pares", type=float, default=0.0,
+                    help="--empujon: beta_pares con la que se sirvio")
     ap.add_argument("--palancas", default=None,
                     help="carpeta de captura (senales version 2): P1 largo en j>=2, "
                          "P2 varios candidatos verificados, P3 filtro del borrador, "
@@ -3249,6 +3258,144 @@ def palancas(a, salida: pathlib.Path) -> dict:
     return r
 
 
+def empujon_w(pos: dict, beta: tuple[float, ...], beta_pares: float) -> np.ndarray:
+    """w [M, 16] del empujon de cada candidato reconstruido de lo capturado: la beta
+    plana del tramo de la posicion si esta en la lista (senal ``en_lista``) y, en
+    j = 0, ``beta_pares`` si es sucesor guardado del ultimo emitido (senal ``suc``);
+    sumados, como en ``Memoria.empujar`` (lista y despues pares)."""
+    x = pos["x"]
+    en = x[:, :, _col("en_lista")].astype(np.float32) > 0.5
+    suc = x[:, :, _col("suc")].astype(np.float32) > 0.5
+    b = np.asarray(beta, np.float32)[np.asarray(pos["tramo"], np.int64)]
+    j0 = (np.asarray(pos["j"]) == 0)[:, None]
+    return (b[:, None] * en + np.float32(beta_pares) * (suc & j0)).astype(np.float32)
+
+
+def _lq_sin(pos: dict, w_lista: np.ndarray) -> np.ndarray:
+    """La senal ``lq_sin`` recalculada con s - w de la lista (sin pares), en f16
+    como se sirve: control de que w es el del engine."""
+    esc = (pos["tau"] * np.where(pos["temp"] > 0, pos["temp"], 1.0)).astype(
+        np.float32)
+    lq = B.log_softmax((pos["s"] - w_lista) / esc[:, None])
+    return (np.maximum(lq, -30.0) / 10.0).astype(np.float16).astype(np.float32)
+
+
+def empujon(a, salida: pathlib.Path) -> dict:
+    """``--empujon DIR``: aceptacion esperada sobre las mismas posiciones
+    verificadas en cuatro condiciones (i) como se sirvio (empujon y la g servida),
+    (ii) empujon sin capa, (iii) capa sin empujon (s - w), (iv) ni empujon ni capa;
+    diferencias pareadas por pedido. Los 16 candidatos son los elegidos CON empujon
+    (sin el, otros podrian haber entrado)."""
+    t0 = time.time()
+    beta = beta_de(a.beta_lista)
+    bp = float(a.beta_pares or 0.0)
+    lector = Lector(pathlib.Path(a.empujon))
+    frs = []
+    while True:
+        nuevos_ = lector.nuevos(tope=1)
+        if not nuevos_:
+            break
+        for fr in nuevos_:
+            fr.pop(FMT.CAMPO_H, None)
+        frs.extend(nuevos_)
+    if not frs:
+        _fila(f"empujon {a.empujon}: sin fragmentos (salteados {lector.salteados})")
+        raise SystemExit(2)
+    pos, _ = posiciones(juntar(frs), a.G)
+    M = len(pos["p"])
+    ped = pos["pedido"]
+    cortes = _cortes(np.asarray(pos["tramo"]), np.asarray(pos["j"]))
+    conds = ("i", "ii", "iii", "iv")
+    acc = {c: [] for c in conds}
+    ctrl_max = ctrl_n = ctrl_fuera = 0.0
+    n_w = n_pos_w = n_binada = n_fuera16 = n_pos_fuera16 = 0
+    for i in range(0, M, PALANCAS_PARTE):
+        b = _tomar(pos, slice(i, i + PALANCAS_PARTE))
+        m = len(b["s"])
+        w = empujon_w(b, beta, bp)
+        w_lista = empujon_w(b, beta, 0.0)
+        sin = {**b, "s": (b["s"] - w).astype(np.float32)}
+        g = b["g_serv"].astype(np.float32)
+        z = np.zeros((m, K), np.float32)
+        acc["i"].append(aceptacion(b, g))
+        acc["ii"].append(aceptacion(b, z))
+        acc["iii"].append(aceptacion(sin, g))
+        acc["iv"].append(aceptacion(sin, z))
+        # control: lq_sin del engine (s - w de la lista) contra el recalculado
+        d_ = np.abs(_lq_sin(b, w_lista) - b["x"][:, :, _col("lq_sin")].astype(
+            np.float32))
+        ctrl_max = max(ctrl_max, float(d_.max()))
+        ctrl_fuera += float((d_ > 2e-3).sum())
+        ctrl_n += d_.size
+        # unario = s - par * 10 (la senal par); el valor sin empujon cruza de binada
+        # de bf16: ahi w puede diferir hasta medio paso del resultado
+        u = b["s"] - 10.0 * b["x"][:, :, _col("par")].astype(np.float32)
+        con = w > 0
+        n_w += int(con.sum())
+        n_pos_w += int(con.any(1).sum())
+        e1 = np.floor(np.log2(np.maximum(np.abs(u), 1e-30)))
+        e0 = np.floor(np.log2(np.maximum(np.abs(u - w), 1e-30)))
+        n_binada += int((con & (e1 != e0)).sum())
+        # cota de los que entraron solo por el empujon: su valor sin w queda debajo
+        # del 16.o con empujon (la misma cuenta que por_beta del engine)
+        fuera = con & ((u - w) < u.min(1, keepdims=True))
+        n_fuera16 += int(fuera.sum())
+        n_pos_fuera16 += int(fuera.any(1).sum())
+    A = {c: np.concatenate(v) for c, v in acc.items()}
+    r: dict = {"carpeta": str(a.empujon), "posiciones": M,
+               "pedidos": int(len(np.unique(ped))), "beta_lista": list(beta),
+               "beta_pares": bp,
+               "aceptacion": {c: _por_corte(A[c], cortes) for c in conds}}
+    difs = {"ii-iv (empujon solo)": ("ii", "iv"),
+            "i-iii (empujon con la capa)": ("i", "iii"),
+            "i-ii (capa con empujon)": ("i", "ii"),
+            "iii-iv (capa sin empujon)": ("iii", "iv"),
+            "i-iv (los dos)": ("i", "iv")}
+    r["difs"] = {n: {c: dif_pareada(A[x][m_], A[y][m_], ped[m_])
+                     for c, m_ in cortes.items() if m_.sum() > 1}
+                 for n, (x, y) in difs.items()}
+    r["control_lq_sin"] = {"max": ctrl_max, "fuera_2e-3": int(ctrl_fuera),
+                           "n": int(ctrl_n)}
+    r["candidatos"] = {"con_w": n_w, "posiciones_con_w": n_pos_w,
+                       "cruzan_binada_bf16": n_binada,
+                       "pudieron_entrar_solo_por_w": n_fuera16,
+                       "posiciones_con_alguno": n_pos_fuera16}
+    _fila(f"empujon {a.empujon}: {M} posiciones verificadas, {r['pedidos']} pedidos; "
+          f"beta por tramo {'/'.join(f'{x:g}' for x in beta)}, beta_pares {bp:g} "
+          "(los del arranque: la captura no los trae)")
+    nombres = {"i": "(i) servido", "ii": "(ii) empujon sin capa",
+               "iii": "(iii) capa sin empujon", "iv": "(iv) ni empujon ni capa"}
+    _fila("empujon aceptacion esperada: " + "; ".join(
+        f"{nombres[c]} {_txt_cortes(r['aceptacion'][c])}" for c in conds))
+    for n, d in r["difs"].items():
+        _fila(f"empujon {n}: " + ", ".join(f"{c} {_ic_txt(v)}" for c, v in d.items()))
+    c_ = r["candidatos"]
+    cl = r["control_lq_sin"]
+    _fila(f"empujon candidatos: {c_['con_w']} con w > 0 en {c_['posiciones_con_w']} "
+          f"de {M} posiciones; w puede diferir hasta medio paso de bf16 (cruce de "
+          f"binada) en {c_['cruzan_binada_bf16']}; control lq_sin recalculado contra "
+          f"el servido: max {cl['max']:.2e}, {cl['fuera_2e-3']} de {cl['n']} sobre "
+          "2e-3")
+    _fila(f"empujon limitacion: los 16 son los elegidos con empujon; sin el, a lo "
+          f"sumo {c_['pudieron_entrar_solo_por_w']} candidatos en "
+          f"{c_['posiciones_con_alguno']} posiciones pudieron no estar (su valor sin "
+          "w queda debajo del 16.o con w; cota, como por_beta del engine) y el que "
+          "los habria reemplazado no se conoce: (iii) y (iv) son sobre los mismos 16")
+    r["segundos"] = round(time.time() - t0, 1)
+    _fila(f"empujon fin: {r['segundos']} s")
+    (salida / "empujon.json").write_text(json.dumps(r, indent=1, default=float))
+    return r
+
+
+def beta_de(texto: str | None) -> tuple[float, ...]:
+    if texto is None:
+        raise SystemExit("--empujon va con --beta-lista P,R,H (los del arranque)")
+    b = tuple(float(x) for x in str(texto).split(","))
+    if len(b) != len(TRAMOS) or any(x < 0 for x in b):
+        raise SystemExit(f"--beta-lista {texto!r}: tres numeros >= 0")
+    return b
+
+
 def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
@@ -3285,6 +3432,8 @@ def main(argv=None) -> list[dict]:
         _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
               "--salida con una carpeta propia")
         raise SystemExit(2) from None
+    if a.empujon:
+        return [empujon(a, salida)]
     if a.palancas:
         return [palancas(a, salida)]
     if a.nuevas:
