@@ -37,6 +37,8 @@ corrector uses on the CPU:
 * ``test_trainer_bodies``: the bodies the live trainer sends go through the API
   validator and the worker order; a file outside ``datos/t/borrador_vivo`` is
   refused.
+* ``test_engine_fragment_check``: the ``vivo_engine`` fragment row (finite log p
+  where verified).
 * ``test_rotate_disk_cap``: orphan partial fragments are removed, the one being
   written is kept, and the oldest closed fragments go first until under the cap.
 
@@ -536,3 +538,34 @@ def test_trainer_bodies(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         rutas._validar_corrector({**cuerpos[0], "archivo": str(afuera)})
     afuera.unlink()
+
+
+def test_engine_fragment_check(tmp_path):
+    """``vivo_engine`` row ``fragmentos``: ok with closed fragments whose log p is
+    finite where verified (j < ns; NaN beyond is fine), MAL with a NaN in a verified
+    position or with no fragment at all."""
+    import pathlib
+    import sys
+
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"
+                           / "idiotsavant" / "qwen4"))
+    import vivo_engine as ve
+
+    filas_ = []
+    panel = types.SimpleNamespace(anotar=filas_.append)
+    raiz = tmp_path / "arranque"
+    assert not ve._corrector_fragmentos(panel, "t", {"carpeta": str(raiz)})
+    filas = 4
+    arr = {"meta": np.zeros(filas, F.META)}
+    for k, (forma, dt) in F.CAMPOS.items():
+        arr[k] = np.zeros((filas, *forma), dt)
+    arr["meta"]["ns"] = [1, 3, P + 1, 2]
+    arr["lp"][:] = -1.5
+    arr["lp"][0, 1:] = np.nan                      # beyond ns: not checked
+    F.escribir_fragmento(raiz, 0, arr)
+    assert ve._corrector_fragmentos(panel, "t", {"carpeta": str(raiz)}), filas_[-1]
+    assert "1 cerrados" in filas_[-1] and "4 filas" in filas_[-1]
+    arr["lp"][1, 2, 5] = np.nan                    # j = 2 < ns = 3: verified
+    F.escribir_fragmento(raiz, 1, arr)
+    assert not ve._corrector_fragmentos(panel, "t", {"carpeta": str(raiz)})
+    assert "MAL" in filas_[-1]

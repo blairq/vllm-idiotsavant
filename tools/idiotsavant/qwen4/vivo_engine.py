@@ -2267,14 +2267,14 @@ def _tasas_filas(p: Panel, nom: str, d: dict, pd: dict, t: dict) -> None:
             f"los rechazos; sucesor guardado {_tasa(suc, em0)} de las emitidas")
 
 
-def _corrector_filas(p: Panel, nom: str, c: dict | None) -> None:
+def _corrector_filas(p: Panel, nom: str, c: dict | None) -> int:
     """Filas de la capa correctora (``/vivo/estado`` ``corrector``): version en
     servicio, aceptacion por propuesta medida de la version en servicio y de la
     anterior (crudas, grupo vivo, desde que cada una entro), cargas, descartes y la
     captura liviana. Sin la capa instalada, una fila que lo dice."""
     if not c:
         p.anotar(f"tasas capa   {nom}: sin capa correctora (subir --corrector)")
-        return
+        return 0
 
     def acep(x):
         if not x or not x.get("verificadas"):
@@ -2297,6 +2297,39 @@ def _corrector_filas(p: Panel, nom: str, c: dict | None) -> None:
             f"por fila), descartadas {cap.get('descartadas')}, borradas por el tope "
             f"{cap.get('borrados')}, {cap.get('costo_ms_por_llamada', 0):.3f} ms "
             "por paso en el host (dato)")
+        return int(not _corrector_fragmentos(p, nom, cap))
+    return 0
+
+
+def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
+    """Los fragmentos cerrados de la captura liviana de este arranque (la carpeta
+    de ``/vivo/estado``, misma ruta en el host): formas y tipos (``leer_fragmento``),
+    ``lp`` finita en las posiciones verificadas (j < ns) y g finita; ok con al menos
+    un fragmento y todo finito."""
+    import numpy as np
+
+    F = formato_corrector()
+    frags = F.fragmentos(cap.get("carpeta") or "")
+    filas = malas_lp = malas_g = total_lp = 0
+    try:
+        for d in frags:
+            a = F.leer_fragmento(d)
+            n = len(a["meta"])
+            filas += n
+            ns = np.minimum(a["meta"]["ns"].astype(np.int64), F.P)
+            ver = np.arange(F.P)[None, :] < ns[:, None]           # [n, P]
+            lp = a["lp"][ver]                                      # [m, K]
+            total_lp += lp.size
+            malas_lp += int((~np.isfinite(lp)).sum())
+            malas_g += int((~np.isfinite(a["g"].astype(np.float32))).sum())
+    except (OSError, ValueError) as e:
+        p.anotar(f"fragmentos   MAL {nom}: {type(e).__name__}: {e}")
+        return False
+    ok = bool(frags) and malas_lp == 0 and malas_g == 0 and total_lp > 0
+    p.anotar(f"fragmentos   {'ok ' if ok else 'MAL'} {nom}: {len(frags)} cerrados en "
+             f"{cap.get('carpeta')}, {filas} filas; lp en posiciones verificadas: "
+             f"{total_lp - malas_lp} finitas de {total_lp}; g no finitas {malas_g}")
+    return ok
 
 
 CAMBIOS_DIR = pathlib.Path(
@@ -2450,7 +2483,7 @@ def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
         p.anotar("tasas        MAL --beta-pares sin pares instalados (subir --pares)")
         malos += 1
     _tasas_filas(p, nom, d, pd, t)
-    _corrector_filas(p, nom, http("/vivo/estado", k).get("corrector"))
+    malos += _corrector_filas(p, nom, http("/vivo/estado", k).get("corrector"))
     m = _medida(t, lambda x: True)
     p.anotar(f"velocidad    {nom}: {m['acept_paso']:.3f} aceptados por paso, "
              f"{m['ms_paso']:.2f} ms por paso, {m['tok_s']:.1f} tok/s en "
