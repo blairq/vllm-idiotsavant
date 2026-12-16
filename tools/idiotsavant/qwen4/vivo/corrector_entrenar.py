@@ -1097,19 +1097,58 @@ def senales_anterior(d: dict) -> np.ndarray:
     return X
 
 
+BLOQUES_EXTRA = ("conf", "par", "largo", "largov", "sig")
+
+
 def _extra_anterior(d: dict, Xa: np.ndarray, sel: np.ndarray,
                     que: str = "ant") -> np.ndarray:
-    """[n, 16, F] para las variantes _ant: SENALES_ANTERIOR repetidas por candidato
-    y, si el conjunto trae ``par`` (pares[j, prev, k] - unario[j, k] del selector),
-    ese termino / 10 por candidato (NaN en 0). ``que``: "ant" las dos, "conf" solo
-    la confianza de j - 1, "par" solo el termino de par."""
-    x = np.repeat(Xa[sel][:, None, :], K, 1)
-    if que == "par":
-        x = x[..., :0]
-    if que != "conf" and "par" in d and np.isfinite(d["par"]).any():
-        par = np.nan_to_num(d["par"][sel].astype(np.float32)) / 10.0
-        x = np.concatenate([x, par[..., None]], -1)
-    return x
+    """[n, 16, F] de senales extra por candidato. ``que``: bloques unidos con «+»
+    (o "ant" = conf+par):
+
+    * conf: SENALES_ANTERIOR (confianza de j - 1) repetidas por candidato;
+    * par: pares[j, prev, k] - unario[j, k] del selector / 10 (NaN en 0);
+    * largo: largo de coincidencia L(k) / 8 (todo el pedido) y log(1 + veces que se
+      vio el par (anterior, k)) / 5;
+    * largov: L(k) / 8 con ventana 1024;
+    * sig: la posicion siguiente si se elige k (solo lo del borrador): q maxima,
+      entropia / log 16 y log-suma centrada / 10 de pares[j + 1, k, :], cuantos de
+      los 16 de j + 1 ya vinieron despues de k / 16, si el primero de esa fila ya
+      vino despues de k y despues de (anterior, k), y si hay posicion siguiente.
+    """
+    partes = {"ant": ("conf", "par")}.get(que, tuple(que.split("+")))
+    cols = []
+    for b in partes:
+        if b not in BLOQUES_EXTRA:
+            raise SystemExit(f"--anterior-versiones: bloque {b}?")
+        if b == "conf":
+            cols.append(np.repeat(Xa[sel][:, None, :], K, 1))
+            continue
+        if b == "par":
+            if "par" not in d or not np.isfinite(d["par"]).any():
+                continue
+            cols.append(np.nan_to_num(d["par"][sel].astype(np.float32))[..., None]
+                        / 10.0)
+            continue
+        falta = {"largo": "veces_par", "largov": "largo_v", "sig": "sig_qmax"}[b]
+        if falta not in d:
+            raise SystemExit(f"el conjunto no trae {falta}: rearmarlo para «{b}»")
+        if b == "largo":
+            cols.append(np.stack([
+                d["largo"][sel].astype(np.float32) / 8.0,
+                np.log1p(d["veces_par"][sel].astype(np.float32)) / 5.0], -1))
+        elif b == "largov":
+            cols.append(d["largo_v"][sel].astype(np.float32)[..., None] / 8.0)
+        else:
+            hay = np.repeat(d["sig_hay"][sel].astype(np.float32)[:, None], K, 1)
+            cols.append(np.stack([
+                d["sig_qmax"][sel], d["sig_ent"][sel],
+                np.clip(d["sig_lse"][sel], -30, 30) / 10.0,
+                d["sig_n"][sel].astype(np.float32) / 16.0,
+                d["sig_pri"][sel].astype(np.float32),
+                d["sig_pri2"][sel].astype(np.float32), hay], -1).astype(np.float32))
+    if not cols:
+        return np.zeros((len(sel), K, 0), np.float32)
+    return np.concatenate(cols, -1).astype(np.float32)
 
 
 def sucesor_emitidas(d, caps, validas, P) -> dict:
@@ -1222,6 +1261,13 @@ def refs_capas(nombre: str, variantes) -> list[str]:
         out += [unica, f"{unica}_p0", f"{unica}_p012", f"lineal_{resto}"]
         if nombre.endswith("_ant"):
             out.append(unica + "_ant")
+    # bloques de senales extra (p. ej. _par_largo_sig): contra la base y contra _par
+    b = base_de(nombre)
+    if b:
+        i = nombre.rfind(f"_{b}") + len(b) + 1
+        cola = nombre[i:].strip("_").split("_")
+        if len(cola) > 1 and all(c in BLOQUES_EXTRA for c in cola):
+            out += [nombre[:i], nombre[:i] + "_par"]
     return [r for r in dict.fromkeys(out) if r != nombre and r in variantes]
 
 
@@ -1642,10 +1688,10 @@ def main(argv=None) -> None:
             xe = _extra_anterior(d, Xa, se, que)
             xv = _extra_anterior(d, Xa, sv, que)
             if not xe.shape[-1]:
-                _fila(f"{nom_p} _{que}: sin senales (el conjunto no trae par)")
+                _fila(f"{nom_p} _{que}: sin senales")
                 continue
-            versiones.append((f"_{que}", _con_extra(Te, xe), _con_extra(Tv, xv),
-                              xe.shape[-1]))
+            versiones.append(("_" + que.replace("+", "_"), _con_extra(Te, xe),
+                              _con_extra(Tv, xv), xe.shape[-1]))
         for (suf, Teu, Tvu, ext), (tipo, per, ini_, rch) in itertools.product(
                 versiones, configs):
             if suf and (rch != "1" or tipo not in a.anterior_modelos.split(",")):

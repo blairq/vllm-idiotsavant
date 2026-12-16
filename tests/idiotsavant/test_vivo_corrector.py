@@ -328,7 +328,8 @@ def test_main_runs_position_layers(tmp_path):
     CE.main([str(tmp_path / "conjunto.npz"), "--nombre", "t", "--modelos",
              "lineal,mlp", "--perdidas", "acept", "--inicios", "beta_tauT",
              "--pasos", "3", "--lote", "64", "--sin-mitades", "--sin-terminos",
-             "--anterior", "--por-j", "--anterior-versiones", "ant,conf,par",
+             "--anterior", "--por-j", "--anterior-versiones",
+             "ant,conf,par,par+largo+largov+sig",
              "--por-posicion-perdidas", "acept",
              "--por-posicion-cortes", "0,1/1,2:bu", "--por-posicion-cadena",
              "no,si", "--anterior-cortes", "1,2:bu", "--solo-particiones", "0"])
@@ -336,8 +337,8 @@ def test_main_runs_position_layers(tmp_path):
         (tmp_path / "entrenos" / "t" / "informe.json").read_text())
     var = inf["particiones"]["a_a_resto"]["variantes"]
     u = "mlp_acept_beta_tauT"
-    for k in (u, u + "_ant", u + "_conf", u + "_par", u + "_p01", u + "_p01_cad",
-              u + "_p12b",
+    for k in (u, u + "_ant", u + "_conf", u + "_par", u + "_par_largo_largov_sig",
+              u + "_p01", u + "_p01_cad", u + "_p12b",
               u + "_p12u_cad_ant", "lineal_acept_beta_tauT"):
         assert k in var, k
     assert "resto_a_a" not in inf["particiones"]
@@ -361,6 +362,32 @@ def test_match_length_by_hand():
     L2, Lv2 = CD.largos(np.append(texto, 0), np.array([11]),
                         np.array([[9, 4, 5]]), ventana=5)
     assert L2[0].tolist() == [3, 3, 0] and Lv2[0].tolist() == [0, 3, 0]
+
+
+def test_next_position_signals_by_hand():
+    """Pair counts and what follows each candidate, from earlier text only; the
+    real tokens at and after the position do not change them (no leak)."""
+    texto = np.array([1, 2, 3, 9, 1, 2, 3, 4, 1, 2, 3, 5, 6])
+    args = (np.array([10]), np.array([[3, 9]]))
+    kw = {"siguientes": np.array([[4, 9, 7]]), "primeros": np.array([[9, 2]])}
+    L, _, ex = CD.largos(texto, *args, **kw)
+    assert L[0].tolist() == [2, 0]
+    assert ex["veces"][0].tolist() == [2, 0]      # (2, 3) seen at 2 and 6
+    assert ex["sig_n"][0].tolist() == [2, 0]      # 3 was followed by 9 and 4
+    assert ex["sig_pri"][0].tolist() == [True, False]
+    assert ex["sig_pri2"][0].tolist() == [True, False]   # (2, 3) then 9
+    otro = texto.copy()
+    otro[10:] = [7, 7, 7]
+    L2, _, ex2 = CD.largos(otro, *args, **kw)
+    assert np.array_equal(L, L2)
+    for k in ex:
+        assert np.array_equal(ex[k], ex2[k]), k
+    pa = np.zeros((2, 3, K, K), np.float16)
+    qm, en, ls = CD.senales_siguiente(pa, np.ones((2, 3), np.float32),
+                                      np.ones(2, np.float32))
+    np.testing.assert_allclose(qm[:, :2], 1 / K, rtol=1e-6)
+    np.testing.assert_allclose(en[:, :2], 1.0, rtol=1e-6)
+    assert not ls.any() and not qm[:, 2].any()
 
 
 def test_match_length_counts(tmp_path):
