@@ -431,6 +431,13 @@ def metricas(d: dict, sel: np.ndarray, S: dict, sp: np.ndarray, pn: np.ndarray
     # correcto en la lista y en puestos bajos (9 a 16) de los 16 sin empujon
     bajo = dentro & (S["puesto"][np.arange(len(y)), yy] >= 8) & \
         en[np.arange(len(y)), yy]
+    # puesto (0..15) del correcto por el puntaje de esta variante; 16 = fuera
+    ii = np.arange(len(y))
+    sy = sp[ii, yy]
+    mayores = (sp > sy[:, None]).sum(-1) + ((sp == sy[:, None])
+                                           & (np.arange(K)[None] < yy[:, None])).sum(-1)
+    puesto_y = np.where(dentro, mayores, NINGUNO)
+    acept_prop = np.where(vp, acc.sum(-1), np.nan)
     q_bajo = np.where(bajo, q[np.arange(len(y)), yy], np.nan)
     qf_bajo = np.where(bajo, qf[np.arange(len(y)), yy], np.nan)
     fs = d["fila"][sel]
@@ -440,7 +447,8 @@ def metricas(d: dict, sel: np.ndarray, S: dict, sp: np.ndarray, pn: np.ndarray
                                                                     np.nan),
             "real_lista": np.where(dentro, real, np.nan), "acept0": a0,
             "fila_juez": fl, "el_juez": el, "ped_juez": ped_juez,
-            "q_bajo": q_bajo, "qf_bajo": qf_bajo, **emp}
+            "q_bajo": q_bajo, "qf_bajo": qf_bajo, "puesto_y": puesto_y,
+            "acept_prop": acept_prop, **emp}
 
 
 def resumen_variante(d, sel, S, M: dict, ref: dict | None, nombre_ref: str) -> dict:
@@ -454,7 +462,10 @@ def resumen_variante(d, sel, S, M: dict, ref: dict | None, nombre_ref: str) -> d
         sv = st & ver
         x: dict = {"posiciones": int(sv.sum())}
         de, dn = np.nansum(M["den_emp"][sv]), np.nansum(M["den_no"][sv])
+        ap_ = M["acept_prop"][sv]
         x["tasas"] = {
+            "acept_por_propuesta": float(np.nanmean(ap_)) if np.isfinite(ap_).any()
+            else None,
             "posiciones_con_p": int(np.isfinite(M["den_emp"][sv]).sum()),
             "propuestas_empujadas": float(de) if de else 0.0,
             "propuestas_no_empujadas": float(dn) if dn else 0.0,
@@ -489,6 +500,48 @@ def resumen_variante(d, sel, S, M: dict, ref: dict | None, nombre_ref: str) -> d
     return out
 
 
+def puestos(d, sv, S, Ms: dict, nom_p: str) -> dict:
+    """Conteos crudos del puesto del correcto (1 a 16 y «fuera») por tramo, en las
+    posiciones verificadas, separados en aceptadas (j < n_acept) y rechazos (j =
+    n_acept): por el borrador sin empujon y por cada variante."""
+    j = S["j"]
+    na = d["n_acept"][sv].astype(np.int64)
+    ver = d["verificada"][sv] & (j < d["n_prop"][sv])
+    out: dict = {}
+    for t, tn in enumerate([*TRAMOS, "todos"]):
+        st = ver & ((S["tramo"] == t) if tn != "todos" else True)
+        for clase, m in (("aceptadas", j < na), ("rechazos", j == na)):
+            sc = st & m
+            for k, M in Ms.items():
+                c = np.bincount(M["puesto_y"][sc], minlength=K + 1).tolist()
+                out[f"{tn}/{clase}/{k}"] = c
+                _fila(f"{nom_p} PUESTOS {tn} {clase} {k} (n {int(sc.sum())}): "
+                      f"1-16 {' '.join(str(x) for x in c[:K])} | fuera {c[K]}")
+    return out
+
+
+def pesos_lineal(mod, P: int, beta_base, nom_p: str) -> dict:
+    """Pesos del lineal por senal, tramo y posicion (en unidades del logit; el de
+    en_lista con el beta fijo sumado), y la cabeza de «ninguno»."""
+    W = mod.W.detach().cpu().numpy()
+    out: dict = {}
+    for f, nom in enumerate(SENALES):
+        fil = {}
+        for t, tn in enumerate(TRAMOS):
+            v = W[t * P:(t + 1) * P, f] + (beta_base[t] if nom == "en_lista" else 0.0)
+            fil[tn] = [round(float(x), 4) for x in v]
+        out[nom] = fil
+        _fila(f"{nom_p} PESOS lineal {nom}"
+              + (" (con beta)" if nom == "en_lista" else "") + ": "
+              + "; ".join(f"{tn} " + " ".join(f"{x:+.3f}" for x in v)
+                          for tn, v in fil.items()))
+    u = mod.u.detach().cpu().numpy()
+    out["ninguno_u"] = dict(zip(SENALES_FILA, (float(x) for x in u)))
+    _fila(f"{nom_p} PESOS lineal ninguno u: " + ", ".join(
+        f"{k} {v:+.3f}" for k, v in out["ninguno_u"].items()))
+    return out
+
+
 def real_servido(d, sv, S) -> dict:
     """Lo que paso de verdad en lo servido (sin modelo): aceptacion real de lo que el
     borrador propuso, segun lo propuesto tuviera empujon servido o estuviera en la
@@ -505,12 +558,30 @@ def real_servido(d, sv, S) -> dict:
     for t, tn in enumerate([*TRAMOS, "todos"]):
         st = ok & ((S["tramo"] == t) if tn != "todos" else True)
         x = {}
-        for nom, m in (("empujon_servido", emp), ("en_lista", enl)):
+        x["todas"] = {"n": int(st.sum()), "aceptadas": int(acept[st].sum()),
+                      "acierto": float(acept[st].mean()) if st.any() else None}
+        s0 = st & (j == 0)
+        sucp = S["X"][ii, pi, SENALES.index("suc")] > 0
+        for nom, m in (("empujon_servido", emp), ("en_lista", enl),
+                       ("sucesor_pos0", sucp)):
+            if nom == "sucesor_pos0":
+                a, b = s0 & m, s0 & ~m
+                x[nom] = {"si_n": int(a.sum()), "si_acierto": float(acept[a].mean())
+                          if a.any() else None, "no_n": int(b.sum()),
+                          "no_acierto": float(acept[b].mean()) if b.any() else None}
+                continue
             a, b = st & m, st & ~m
             x[nom] = {"si_n": int(a.sum()), "si_acierto": float(acept[a].mean())
                       if a.any() else None, "no_n": int(b.sum()),
                       "no_acierto": float(acept[b].mean()) if b.any() else None}
         out[tn] = x
+        _fila(f"TASAS real servido {tn}: aceptacion por propuesta "
+              f"{_fmt(x['todas']['acierto'])} ({x['todas']['aceptadas']} de "
+              f"{x['todas']['n']}); sucesor en posicion 0 "
+              f"{_fmt(x['sucesor_pos0']['si_acierto'])} (n "
+              f"{x['sucesor_pos0']['si_n']}) contra los demas "
+              f"{_fmt(x['sucesor_pos0']['no_acierto'])} (n "
+              f"{x['sucesor_pos0']['no_n']})")
         _fila(f"TASAS real servido {tn}: propuestas con empujon servido "
               f"{_fmt(x['empujon_servido']['si_acierto'])} (n "
               f"{x['empujon_servido']['si_n']}) contra sin "
@@ -680,6 +751,7 @@ def main(argv=None) -> None:
                   f"perdida {hist[0] if hist else '-'} -> {hist[-1] if hist else '-'}")
             if tipo == "lineal":
                 W = mod.W.detach().cpu().numpy()
+                rep["lineal_pesos"] = pesos_lineal(mod, P, beta_base, nom_p)
                 ie = SENALES.index("en_lista")
                 rep["lineal_en_lista_total"] = {
                     f"{TRAMOS[c // P]}/{c % P}": float(beta_base[c // P] + W[c, ie])
@@ -697,10 +769,13 @@ def main(argv=None) -> None:
                     r[tn].update({kk: vv for kk, vv in rb[tn].items()
                                   if kk.endswith("_menos_beta")})
             rep["variantes"][k] = r
+        rep["puestos"] = puestos(d, sv, Sv, Ms, nom_p)
         for k, r in rep["variantes"].items():
             for tn, x in r.items():
                 t_ = x["tasas"]
-                _fila(f"{nom_p} TASAS {k} {tn}: aciertos por token de lo propuesto, "
+                _fila(f"{nom_p} TASAS {k} {tn}: aceptacion por propuesta esperada "
+                      f"{_fmt(t_['acept_por_propuesta'])} (n "
+                      f"{t_['posiciones_con_p']}); aciertos por token de lo propuesto, "
                       f"empujadas {_fmt(t_['acierto_empujadas'])} (n "
                       f"{t_['propuestas_empujadas']:.0f}) contra no empujadas "
                       f"{_fmt(t_['acierto_no_empujadas'])} (n "
