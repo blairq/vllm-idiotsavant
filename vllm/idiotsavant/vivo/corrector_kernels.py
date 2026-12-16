@@ -73,7 +73,7 @@ def _buscar(nkey_ptr, ncnt_ptr, base, clave, NL):
     return esta, cnt
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["stride_s", "KMAX"])
 def ngramas_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, nkey_ptr, ncnt_ptr,
                    hist_ptr, nh_ptr, desb_ptr, NL, KMAX):
     i = tl.program_id(0)
@@ -477,7 +477,9 @@ def senales_prev_kernel(
 # --- captura liviana (``corrector.CapturaLiviana``), fuera del grafo ------------------
 
 
-@triton.jit(do_not_specialize=["g0"])
+@triton.jit(do_not_specialize=[
+    "cs0", "cs1", "bs0", "bs1", "NTEMP", "ms0", "cts0", "prs0", "NPAR", "BI", "B32",
+    "B16", "g0", "MAXR", "SOBRA"])
 def captura_propuesta_kernel(
         idx_ptr, cand_ptr, cs0, cs1, borr_ptr, bs0, bs1,
         ssrv_ptr, x_ptr, g_ptr,
@@ -570,7 +572,7 @@ def captura_propuesta_kernel(
         tl.store(fila_de_ptr + seguro, tl.where(r >= 0, fg, SOBRA))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ss0", "NCOL", "BI", "MAXR"])
 def captura_emitido_kernel(idx_ptr, smp_ptr, ss0, NCOL, ns_ptr, fila_de_ptr, bi_ptr,
                            BI, MAXR, O_EMIT: tl.constexpr, P: tl.constexpr,
                            PB: tl.constexpr):
@@ -602,7 +604,7 @@ def _fila_borrador(j, cu_ptr, NREQ, est_ptr, paso_ptr, P: tl.constexpr,
     return (p < n - 1) & (p < P) & (e >= 0), e, p
 
 
-@triton.jit(do_not_specialize=["NREQ"])
+@triton.jit(do_not_specialize=["xs0", "V", "CH", "NREQ"])
 def rechazo_lse_kernel(x_ptr, xs0, V, CH, cu_ptr, NREQ, est_ptr, paso_ptr, part_ptr,
                        P: tl.constexpr, NPART: tl.constexpr, BR: tl.constexpr,
                        BV: tl.constexpr):
@@ -631,7 +633,7 @@ def rechazo_lse_kernel(x_ptr, xs0, V, CH, cu_ptr, NREQ, est_ptr, paso_ptr, part_
         tl.store(part_ptr + (j * NPART + t) * 2 + 1, S)
 
 
-@triton.jit(do_not_specialize=["NREQ"])
+@triton.jit(do_not_specialize=["xs0", "V", "NREQ", "ks0", "ks1", "LS"])
 def rechazo_lp_kernel(x_ptr, xs0, V, cu_ptr, NREQ, est_ptr, paso_ptr, part_ptr,
                       cache_ptr, ks0, ks1, fila_de_ptr, lp_ptr, LS,
                       O_LP: tl.constexpr, P: tl.constexpr, K: tl.constexpr,

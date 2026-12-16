@@ -17,6 +17,8 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
   per closed block on its own stream) gives the rows the corrector served.
 * ``test_rejection_log_p_on_gpu``: the rejection log p kernels with a full-size
   vocabulary give the log softmax of the 16 candidates in the capture row.
+* ``test_warmup_on_gpu``: the startup warm-up compiles the kernels outside the
+  graph without changing the state.
 * ``test_split_signals_same_bits``: the two signals kernels give the bits of the
   one-piece kernel (``vivo_senales_unido.py``) with slot 0, a layer and the state.
 * ``test_kernels_compiled_not_interpreted``: the kernels are compiled for the
@@ -138,6 +140,7 @@ def test_light_capture_on_gpu(tmp_path, monkeypatch):
     c = T._corrector_principal(tmp_path, monkeypatch, 60, dev=DEV)
     assert c.cap.corriente is not None and c.cap.host[0]["i"].is_pinned()
     T._comprobar_captura(c, DEV)
+    assert not c.cap.no_contiguo
 
 
 def test_rejection_log_p_on_gpu(tmp_path, monkeypatch):
@@ -175,6 +178,15 @@ def test_rejection_log_p_on_gpu(tmp_path, monkeypatch):
     otras = [i for i in range(c.cap.sobra) if i not in fila_de.values()]
     assert bool(torch.isnan(lp[otras]).all())
     assert bool(torch.isnan(lp[10, 3]).all()) and bool(torch.isnan(lp[20, 2]).all())
+    assert not c.cap.no_contiguo
+
+
+def test_warmup_on_gpu(tmp_path, monkeypatch):
+    """The startup warm-up compiles every kernel outside the graph on the card
+    without changing the n-gram table, the capture rows or the slot -> row map."""
+    c = T._corrector_principal(tmp_path, monkeypatch, 85, dev=DEV)
+    r = T._comprobar_calentar(c, DEV)
+    print(f"calentado: {r}")
 
 
 @pytest.mark.parametrize("caso", ["ranura0", "capa", "estado"])

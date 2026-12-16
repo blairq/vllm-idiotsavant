@@ -243,6 +243,7 @@ def fases(texto: str) -> dict:
                       r"(?:, planificacion (\w+))?"),
         "rutas": todas(r"\[Q4 VIVO\] rutas: (.*)$"),
         "memoria": todas(r"\[Q4 VIVO\] memoria corta: (.*)$"),
+        "calentado": todas(r"\[Q4 VIVO\] corrector calentado: (.*)$"),
         "arriba": todas(r"Application startup complete"),
     }
 
@@ -320,6 +321,11 @@ def seguir_arranque(p: Panel) -> None:
                 mem = sorted({m.group(1) for _, m in f["memoria"]})
                 p.anotar("memoria      " + (" | ".join(mem) if mem else
                                             "apagada (sin lineas [Q4 VIVO] memoria)"))
+                cal = [m.group(1) for _, m in f["calentado"]]
+                # kernels de la capa fuera del grafo compilados al arrancar, uno por
+                # rango (en servicio no se compila nada)
+                p.anotar("calentado    " + ("; ".join(cal) if cal else
+                                            "sin lineas (capa correctora apagada)"))
             elif k == "sano":
                 ini, api = f["inicio"], f["arriba"][0][0]
                 desde = (f"API arriba a los {mmss(api - ini)} de la primera linea del "
@@ -2398,7 +2404,9 @@ def _corrector_filas(p: Panel, nom: str, c: dict | None) -> int:
             f"tasas captura {nom}: filas {cap.get('filas')} en "
             f"{cap.get('fragmentos')} fragmentos ({cap.get('bytes_por_fila')} bytes "
             f"por fila), descartadas {cap.get('descartadas')}, borradas por el tope "
-            f"{cap.get('borrados')} (dato)")
+            f"{cap.get('borrados')}; camino de referencia por entrada no contigua "
+            f"{cap.get('no_contiguo') or 0}; calentado al arrancar "
+            f"{cap.get('calentado')} (dato)")
         hm = cap.get("host_ms_por_llamada") or {}
         p.anotar(f"tasas host   {nom}: ms de CPU por llamada de la captura (si una "
                  "parte sincroniza con la placa, aca se ve el paso entero): "

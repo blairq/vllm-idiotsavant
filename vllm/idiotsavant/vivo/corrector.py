@@ -300,6 +300,71 @@ class Corrector:
             PARES=mem.NK > 0, S=mem.S, num_warps=4)
         return out
 
+    def calentar(self, vivo, spec=None) -> dict:
+        """Al arrancar: compila los kernels que corren fuera del grafo (tabla de
+        n-gramas y, en el rango 0, los de la captura y la log p del rechazo) con los
+        tipos del engine (los buffers del borrador ``spec`` si estan; tokens
+        muestreados int32 e int64, logits float32 y bf16, todas las combinaciones
+        de penalizaciones y parametros del borrador), sin tocar nada del estado:
+        la ranura de sobra con ns = 0, la fila de sobra de la captura y una fila
+        de logits que no es del borrador. Los de las senales se compilan al grabar
+        el grafo. Los enteros de forma no especializan (``do_not_specialize``):
+        en servicio no se compila nada mas."""
+        if not self.kernels:
+            return {}
+        t0 = time.monotonic()
+        dev = self.nkey.device
+        i32 = torch.int32
+        nada = torch.zeros(1, dtype=i32, device=dev)
+        sobra = torch.tensor([self.max_num_reqs], dtype=i32, device=dev)
+        sin = torch.full((1,), -1, dtype=i32, device=dev)
+        lanz = 0
+        for dt in (torch.int32, torch.int64):
+            self.anotar(sobra, torch.zeros(1, P + 1, dtype=dt, device=dev), nada)
+            lanz += 1
+        cap = self.cap
+        if cap is not None:
+            q = getattr(spec, "_q4_vivo", None) or {}
+            cand = torch.zeros_like(q["cand"][:1]) if "cand" in q else torch.zeros(
+                1, P, K, dtype=i32, device=dev)
+            dt_b = getattr(getattr(spec, "draft_tokens", None), "dtype", torch.int64)
+            borr = torch.zeros(1, P, dtype=dt_b, device=dev)
+            temp = getattr(spec, "temperature", None)
+            if temp is None:
+                temp = torch.ones(self.max_num_reqs + 1, device=dev)
+            cero = torch.zeros(1, 1, dtype=i32, device=dev)
+            params = torch.zeros(5, self.max_num_reqs + 1, device=dev)
+            top_k = torch.zeros(self.max_num_reqs + 1, dtype=i32, device=dev)
+            if cap._rv is None:
+                cap._rv = torch.zeros(1, 2, dtype=i32, device=dev)
+            for pen in (False, True):
+                for pens, filt in ((False, False), (True, False), (False, True),
+                                   (True, True)):
+                    cap._lanzar_propuesta(sin, cand, borr, temp, cero, cero, params,
+                                          top_k, vivo, cap.sobra, 1, pen, pens, filt)
+                    lanz += 1
+            for dt in (torch.int32, torch.int64):
+                cap._lanzar_emitido(sin, torch.zeros(1, P + 1, dtype=dt, device=dev),
+                                    nada, 1)
+                lanz += 1
+            cache = getattr(spec, "_cached_candidate_ids", None)
+            cache = (torch.zeros(1, P, K, dtype=torch.int64, device=dev)
+                     if cache is None else torch.zeros_like(cache[:1]))
+            cu = torch.tensor([0, 1], dtype=i32, device=dev)
+            for dt in (torch.float32, torch.bfloat16):
+                cap.rechazo_vocab(torch.zeros(1, 64, dtype=dt, device=dev), cu, sin,
+                                  nada, cache)
+                lanz += 2
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        r = {"lanzamientos": lanz, "s": round(time.monotonic() - t0, 2)}
+        if cap is not None:
+            cap.calentado = r
+        log.info("[Q4 VIVO] corrector calentado: %d lanzamientos en %.1f s (%s)",
+                 lanz, r["s"], "n-gramas y captura" if cap is not None
+                 else "n-gramas")
+        return r
+
     def _estado(self, h5: torch.Tensor, num_reqs: int) -> None:
         """r [num_reqs, P, E] = relu(A h + a) con la ranura en servicio (dentro del
         grafo: la ranura sale del entero ``uso``, sin sincronizar)."""
@@ -779,6 +844,9 @@ class CapturaLiviana:
         self.cola: queue.Queue = queue.Queue(maxsize=4)
         self.filas = 0
         self.descartadas = collections.Counter()
+        self.no_contiguo = collections.Counter()
+        # kernels de la captura compilados al arrancar (``Corrector.calentar``)
+        self.calentado: dict | None = None
         self.fragmentos = 0
         self.borrados = collections.Counter()
         # tiempo de host por parte (ns) y llamadas
@@ -835,9 +903,8 @@ class CapturaLiviana:
         if self._rv_clave != clave:
             self._rv = torch.tensor([clave], dtype=torch.int32, device=self.dev)
             self._rv_clave = clave
-        if corr.kernels:
-            self._propuesto_kernel(spec, vivo, idx, pen, st, g0, n)
-        else:
+        if not (corr.kernels and self._propuesto_kernel(spec, vivo, idx, pen, st,
+                                                        g0, n)):
             self._propuesto_ref(spec, vivo, idx, pen, st, g0, n)
         if self.h is not None:
             self.h[g0:g0 + n] = b["h5"][:n]
@@ -845,25 +912,42 @@ class CapturaLiviana:
         self.fila_np[idx_np[v]] = g0 + np.nonzero(v)[0]
         self._host("propuesto", t0)
 
-    def _propuesto_kernel(self, spec, vivo, idx, pen, st, g0: int, n: int) -> None:
-        from vllm.idiotsavant.vivo.corrector_kernels import captura_propuesta_kernel
+    def _no_contiguo(self, nombre: str) -> bool:
+        """Una entrada con la ultima dimension no contigua: el paso va por el
+        camino de referencia (contado en ``resumen``)."""
+        self.no_contiguo[nombre] += 1
+        return False
 
-        corr = self.corr
+    def _propuesto_kernel(self, spec, vivo, idx, pen, st, g0: int, n: int) -> bool:
+        """False: alguna entrada no contigua (lo hace ``_propuesto_ref``)."""
         cand = spec._q4_vivo["cand"][:n]
-        borr = spec.draft_tokens[:n]
         if cand.stride(2) != 1:
             cand = cand.contiguous()
         temp = spec.temperature
         if pen is not None:
             mask, cuentas = pen.prompt_bin_mask, pen.output_bin_counts
-            assert mask.stride(1) == 1 and cuentas.stride(1) == 1
+            if mask.stride(1) != 1 or cuentas.stride(1) != 1:
+                return self._no_contiguo("penalizaciones")
         else:
             mask = cuentas = idx
         if st is not None:
             params, top_k = st.params, st.top_k
-            assert params.stride(1) == 1
+            if params.stride(1) != 1:
+                return self._no_contiguo("params")
         else:
             params, top_k = temp, idx
+        self._lanzar_propuesta(
+            idx, cand, spec.draft_tokens[:n], temp, mask, cuentas, params, top_k,
+            vivo, g0, n, pen is not None, st is not None and bool(st.penalties),
+            st is not None and bool(st.filters))
+        return True
+
+    def _lanzar_propuesta(self, idx, cand, borr, temp, mask, cuentas, params, top_k,
+                          vivo, g0: int, n: int, pen: bool, pens: bool,
+                          filt: bool) -> None:
+        from vllm.idiotsavant.vivo.corrector_kernels import captura_propuesta_kernel
+
+        corr = self.corr
         oi, o32, o16 = self.oi, self.o32, self.o16
         captura_propuesta_kernel[(n, P)](
             idx, cand, cand.stride(0), cand.stride(1), borr, borr.stride(0),
@@ -879,9 +963,7 @@ class CapturaLiviana:
             O_GRUPO=oi["grupo"][0], O_RV=oi["ranura"][0], O_S=o32["s"][0],
             O_LP=o32["lp"][0], O_TAU=o32["tau"][0], O_MINP=o32["minp_mult"][0],
             O_MP=o32["mp"][0], O_X=o16["x"][0], O_G=o16["g"][0],
-            P=P, K=K, D=D, KD=KD_P, PEN=pen is not None,
-            PENS=st is not None and bool(st.penalties),
-            FILT=st is not None and bool(st.filters), num_warps=2)
+            P=P, K=K, D=D, KD=KD_P, PEN=pen, PENS=pens, FILT=filt, num_warps=2)
 
     def _propuesto_ref(self, spec, vivo, idx, pen, st, g0: int, n: int) -> None:
         corr = self.corr
@@ -947,20 +1029,25 @@ class CapturaLiviana:
         self._host("rechazo", t0)
 
     def rechazo_vocab(self, x: torch.Tensor, cu: torch.Tensor, estado: torch.Tensor,
-                      paso: torch.Tensor, cache: torch.Tensor) -> None:
+                      paso: torch.Tensor, cache: torch.Tensor) -> bool:
         """Con los kernels: la log p del Qwen4 (``x``: los logits procesados del
         rechazo, [filas, vocabulario], en su tipo) en los K candidatos de cada fila
         del borrador, directo a la fila de la propuesta de su ranura: log sum exp en
         float32 por tramos del vocabulario y la resta, en dos lanzamientos, sin
         copiar los logits. ``estado``, ``paso``: ranura y posicion de cada fila;
-        ``cu``: [pedidos + 1] filas acumuladas por pedido."""
+        ``cu``: [pedidos + 1] filas acumuladas por pedido. False: logits no
+        contiguos en el vocabulario (lo hace la referencia en torch)."""
         from vllm.idiotsavant.vivo.corrector_kernels import (rechazo_lp_kernel,
                                                              rechazo_lse_kernel)
 
         filas, vocab = x.shape
         if filas == 0:
-            return
-        assert x.stride(1) == 1 and cache.stride(2) == 1
+            return True
+        if x.stride(1) != 1:
+            return self._no_contiguo("logits")
+        if cache.stride(2) != 1:
+            self.no_contiguo["candidatos"] += 1
+            cache = cache.contiguous()
         if self._part is None or self._part.shape[0] < filas:
             self._part = torch.empty(max(filas, 64), NPART, 2, dtype=torch.float32,
                                      device=x.device)
@@ -975,6 +1062,15 @@ class CapturaLiviana:
             cache, cache.stride(0), cache.stride(1), self.fila_de, self.b32,
             self.b32.stride(0), O_LP=self.o32["lp"][0], P=P, K=K, NPART=NPART,
             BR=br, num_warps=1)
+        return True
+
+    def _lanzar_emitido(self, idx, smp, ns, n: int) -> None:
+        from vllm.idiotsavant.vivo.corrector_kernels import captura_emitido_kernel
+
+        captura_emitido_kernel[(n,)](
+            idx, smp, smp.stride(0), smp.shape[1], ns, self.fila_de, self.bi,
+            self.bi.stride(0), self.corr.max_num_reqs, O_EMIT=self.ni, P=P,
+            PB=1 << (P + 1).bit_length(), num_warps=1)
 
     def verificado(self, idx: torch.Tensor, idx_np: np.ndarray, smp: torch.Tensor,
                    ns: torch.Tensor, pedidos: np.ndarray, paso: int,
@@ -987,15 +1083,10 @@ class CapturaLiviana:
         t0 = time.perf_counter_ns()
         n = idx.shape[0]
         if self.corr.kernels:
-            from vllm.idiotsavant.vivo.corrector_kernels import (
-                captura_emitido_kernel)
-
             if smp.stride(1) != 1:
+                self.no_contiguo["emitidos"] += 1
                 smp = smp.contiguous()
-            captura_emitido_kernel[(n,)](
-                idx, smp, smp.stride(0), smp.shape[1], ns, self.fila_de, self.bi,
-                self.bi.stride(0), self.corr.max_num_reqs, O_EMIT=self.ni, P=P,
-                PB=1 << (P + 1).bit_length(), num_warps=1)
+            self._lanzar_emitido(idx, smp, ns, n)
         else:
             seguro = torch.where(idx >= 0, idx,
                                  self.corr.max_num_reqs).to(torch.int64)
@@ -1188,6 +1279,9 @@ class CapturaLiviana:
     def resumen(self) -> dict:
         return {"carpeta": str(self.carpeta), "filas": self.filas,
                 "descartadas": dict(self.descartadas),
+                # pasos por el camino de referencia (entrada no contigua)
+                "no_contiguo": dict(self.no_contiguo),
+                "calentado": self.calentado,
                 "fragmentos": self.fragmentos, "borrados": dict(self.borrados),
                 "en_vuelo": sum(not x for x in self.libre),
                 "bloque": self.BL, "bloques_copiados": self.llamadas,

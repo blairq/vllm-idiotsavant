@@ -39,7 +39,10 @@ corrector uses on the CPU:
   block discarded (and counted) while the other is not harvested, steps with no
   draft (nb = 0) not kept.
 * ``test_capture_kernels_match_reference``: the capture kernels (proposal fields,
-  emitted tokens, slot -> row map) write the bits of the torch path.
+  emitted tokens, slot -> row map) write the bits of the torch path; a
+  non-contiguous penalty table goes through the torch path, counted.
+* ``test_warmup_leaves_state_untouched``: the startup warm-up runs every kernel
+  outside the graph once without changing the n-gram table or the capture.
 * ``test_trainer_bodies``: the bodies the live trainer sends go through the API
   validator and the worker order; a file outside ``datos/t/borrador_vivo`` is
   refused.
@@ -505,8 +508,11 @@ def test_light_capture_path(tmp_path, monkeypatch):
     assert c.resumen()["captura"]["carpeta"] == str(cap.carpeta)
 
 
-@pytest.mark.parametrize("kernels", [False, True])
-def test_light_rejection_hook(tmp_path, monkeypatch, kernels):
+@pytest.mark.parametrize("kernels,contiguo", [(False, True), (True, True),
+                                              (True, False)])
+def test_light_rejection_hook(tmp_path, monkeypatch, kernels, contiguo):
+    """``contiguo`` False: logits not contiguous along the vocabulary go through
+    the torch path (counted), with the same result."""
     from vllm.idiotsavant.vivo import control
 
     c = _corrector_principal(tmp_path, monkeypatch, 70)
@@ -527,7 +533,9 @@ def test_light_rejection_hook(tmp_path, monkeypatch, kernels):
     # masked logits (top-k, top-p): a whole vocabulary part at -inf in row 0
     x[0, :8] = float("-inf")
     x[4, 3:9] = float("-inf")
-    control.Vivo._rechazo_corrector(vivo, x[:, :40], cu, req_state, paso)
+    xs = x if contiguo else x.t().contiguous().t()
+    control.Vivo._rechazo_corrector(vivo, xs[:, :40], cu, req_state, paso)
+    assert c.cap.no_contiguo == ({} if contiguo or not kernels else {"logits": 1})
     ls = torch.log_softmax(x[:, :40], -1)
     for fila, (r, j) in enumerate(zip(req_state.tolist(), paso.tolist(),
                                       strict=True)):
@@ -575,12 +583,13 @@ def test_capture_blocks(tmp_path, monkeypatch):
     assert cap.cola.empty()
 
 
-@pytest.mark.parametrize("muestreo", [False, True])
+@pytest.mark.parametrize("muestreo", ["no", "si", "no_contiguo"])
 def test_capture_kernels_match_reference(tmp_path, monkeypatch, muestreo):
     """The capture kernels (proposal fields and emitted tokens) write the same bits
     into the block rows and the slot -> row map as the torch path, with and without
     penalties and draft filters, a batch row with no request and a proposed token
-    that is not among the candidates."""
+    that is not among the candidates. A penalty table not contiguous along the
+    vocabulary goes through the torch path, counted."""
     c = _corrector_principal(tmp_path, monkeypatch, 95)
     cap = c.cap
     _anotar_pasos((c,), 96)
@@ -590,10 +599,11 @@ def test_capture_kernels_match_reference(tmp_path, monkeypatch, muestreo):
     spec.draft_tokens[1, 2] = V + 5
     g = torch.Generator().manual_seed(99)
     pen = st = None
-    if muestreo:
+    if muestreo != "no":
+        mask = torch.randint(-2 ** 31, 2 ** 31 - 1, (FILAS, 4), generator=g,
+                             dtype=torch.int32)
         pen = types.SimpleNamespace(
-            prompt_bin_mask=torch.randint(-2 ** 31, 2 ** 31 - 1, (FILAS, 2),
-                                          generator=g, dtype=torch.int32),
+            prompt_bin_mask=mask[:, ::2] if muestreo == "no_contiguo" else mask,
             output_bin_counts=torch.randint(0, 40000, (FILAS, V), generator=g,
                                             dtype=torch.int32))
         st = types.SimpleNamespace(
@@ -621,6 +631,39 @@ def test_capture_kernels_match_reference(tmp_path, monkeypatch, muestreo):
     assert int(bi[3:7].abs().sum()) > 0
     assert int(bi[7:cap.sobra].abs().sum()) == 0
     assert salida[1][3].tolist()[:4] == [3, 5, cap.sobra, 6]
+    assert cap.no_contiguo == ({"penalizaciones": 1} if muestreo == "no_contiguo"
+                               else {})
+
+
+def _comprobar_calentar(c: Corrector, dev: str = "cpu") -> dict:
+    """``calentar`` runs every kernel outside the graph once and leaves the n-gram
+    table, the capture rows and the slot -> row map as they were."""
+    spec, vivo, _, _ = _paso(110, dev=dev)
+    _anotar_pasos((c,), 111)
+    cap = c.cap
+    so = cap.sobra
+    enteros = {torch.float32: torch.int32, torch.float16: torch.int16}
+
+    def foto():
+        t = [c.nkey, c.ncnt, c.hist, c.nh, c.desbordes, cap.bi[:so], cap.b32[:so],
+             cap.b16[:so], cap.fila_de]
+        return [x.clone().view(enteros.get(x.dtype, x.dtype)) for x in t]
+
+    antes = foto()
+    r = c.calentar(vivo, spec)
+    # n-grams x2, proposal x8 (penalties x parameters), emitted x2, log p 2 x2
+    assert r["lanzamientos"] == 16 and cap.calentado == r
+    for a, b in zip(antes, foto(), strict=True):
+        assert torch.equal(a, b)
+    assert not cap.no_contiguo
+    return r
+
+
+def test_warmup_leaves_state_untouched(tmp_path, monkeypatch):
+    c = _corrector_principal(tmp_path, monkeypatch, 105)
+    assert c.calentar(None) == {}            # torch path: nothing to compile
+    c.kernels = True
+    _comprobar_calentar(c)
 
 
 def test_trainer_bodies(tmp_path, monkeypatch):

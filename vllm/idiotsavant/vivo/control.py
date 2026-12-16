@@ -264,6 +264,7 @@ class Vivo:
             self.corr = Corrector(max_num_reqs, P, device, cfg_corr, self.mem,
                                   self.principal,
                                   H=int(getattr(speculator, "hidden_size", 0) or 0))
+            self.corr.calentar(self, speculator)
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
         self.pedido_np = np.full(n, -1, np.int32)
@@ -628,8 +629,8 @@ class Vivo:
         cache = getattr(self.spec, "_cached_candidate_ids", None)
         if cache is None:
             return
-        if self.corr.kernels:
-            self.corr.cap.rechazo_vocab(x, cu, req_state, paso, cache)
+        if self.corr.kernels and self.corr.cap.rechazo_vocab(x, cu, req_state, paso,
+                                                             cache):
             self.corr.cap._host("rechazo_lp", t0)
             return
         filas = x.shape[0]
