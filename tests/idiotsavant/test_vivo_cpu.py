@@ -2226,7 +2226,8 @@ def test_memoria_listas_por_tramo():
     p1 = ref.resumen()["lista"]["pedidos"]["p1"]
     assert not p1["abierto"] and p1["palabras"] == 2
     assert p1["por_tramo"]["respuesta"]["palabras"] == 1
-    assert ref.resumen()["lista"]["vivo"]["abiertos"][0] == 0
+    # la ranura 1 ya no cuenta como abierta; la 2 (vivo, sin cerrar) si
+    assert ref.resumen()["lista"]["vivo"]["abiertos"][0] == 1
     # vuelta de un desalojo: suma un segmento; lo emitido va a la lista del tramo
     # en que salio (sin especiales)
     ref.reiniciar(1, [40, opciones.CIERRA_PENSAR, 41], prompt=[opciones.ABRE_PENSAR],
@@ -2394,7 +2395,9 @@ def test_memoria_kernels_interprete():
         a, b = L.clone(), L.clone()
         ref.empujar(a, rs, ini, fin)
         ker.empujar(b, rs, ini, fin)
-        assert torch.allclose(a, b, rtol=1e-6, atol=0.0)
+        # w difiere en el redondeo (exp2 del kernel y de torch, y punt con rtol
+        # 1e-5 arriba): en logits cerca de 0 un rtol puro no alcanza
+        assert torch.allclose(a, b, rtol=1e-5, atol=1e-5)
         assert torch.equal(b[6:12], L[6:12])
         assert not torch.equal(b[:6], L[:6])
     fila(f"vivo memoria kernels ok  N={N} P={P}: anotar, empujar y registrar en el "
