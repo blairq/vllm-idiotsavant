@@ -205,8 +205,17 @@ def _validar_corrector(cuerpo: dict) -> dict:
         archivo = cuerpo.get("archivo")
         if not isinstance(archivo, str) or not archivo.startswith("/"):
             raise ValueError("archivo: va una ruta absoluta (dentro del contenedor)")
+        # solo bajo datos/t/borrador_vivo/ y de tamano acotado
+        base = opciones.carpeta_base().parent.resolve()
+        ruta = pathlib.Path(archivo).resolve()
+        if not ruta.is_relative_to(base):
+            raise ValueError(f"archivo: va dentro de {base}")
         try:
-            datos = pathlib.Path(archivo).read_bytes()
+            tam = ruta.stat().st_size
+            if not 0 < tam <= cf.PESOS_MAX_BYTES:
+                raise ValueError(f"archivo: {tam} bytes (de 1 a "
+                                 f"{cf.PESOS_MAX_BYTES})")
+            datos = ruta.read_bytes()
         except OSError as e:
             raise ValueError(f"archivo: {type(e).__name__}: {e}") from None
         leido = cf.leer_pesos(datos)
@@ -354,7 +363,7 @@ def _sumas_iguales(resultados: list) -> str | None:
             return f"rango {r.get('rango')}: la placa no coincide con el host"
         if not s.get("ranura0_cero"):
             return f"rango {r.get('rango')}: la ranura 0 no esta en cero"
-        sumas.append((s.get("tablas"), s.get("ranuras")))
+        sumas.append((s.get("tablas"), s.get("ranuras"), s.get("corrector")))
     if any(x != sumas[0] for x in sumas[1:]):
         return "las sumas de verificacion de los rangos no coinciden"
     return None
@@ -380,15 +389,32 @@ async def mandar(request: Request, tipo: str, cuerpo: dict) -> dict:
         return await _mandar(request, tipo, orden, motivo, reg)
 
 
+async def _corrector_a_cero(request: Request) -> str:
+    """Tras un error de la orden ``corrector``: todos los rangos a la ranura 0 (g =
+    0, el borrador de siempre) y se verifica que quedaron iguales."""
+    try:
+        rs = await _rpc(request, {"tipo": "corrector", "accion": "usar",
+                                  "ranura": 0})
+    except Exception as e:  # noqa: BLE001 - el motivo va en la respuesta
+        return f"la vuelta a la ranura 0 fallo ({type(e).__name__}: {e})"
+    fotos = [r.get("despues") or {} for r in rs]
+    if (rs and all(f.get("usar") == 0 for f in fotos)
+            and len({repr(f) for f in fotos}) == 1):
+        return "todos los rangos volvieron a la ranura 0"
+    return f"la vuelta a la ranura 0 no dejo los rangos iguales: {fotos}"
+
+
 async def _mandar(request: Request, tipo: str, orden: dict, motivo: str,
                   reg) -> dict:
     try:
         resultados = await _rpc(request, orden)
     except Exception as e:  # noqa: BLE001 - se devuelve el error, no se cae la API
+        vuelta = (await _corrector_a_cero(request)) if tipo == "corrector" else None
         reg.evento("api", tipo, None, None, motivo,
-                   {"error": f"{type(e).__name__}: {e}"})
+                   {"error": f"{type(e).__name__}: {e}", "vuelta": vuelta})
         raise HTTPException(status_code=500,
-                            detail=f"{type(e).__name__}: {e}") from None
+                            detail=f"{type(e).__name__}: {e}"
+                            + (f"; {vuelta}" if vuelta else "")) from None
     if tipo in TABLAS:
         rechazos = [r["rechazo"] for r in resultados if "rechazo" in r]
         error = None if rechazos else _sumas_iguales(resultados)
@@ -414,10 +440,13 @@ async def _mandar(request: Request, tipo: str, orden: dict, motivo: str,
                        {"rechazo": rechazos[0], "resultados": resultados})
             raise HTTPException(status_code=400, detail=rechazos[0])
         if len({repr(r.get("despues")) for r in resultados}) > 1:
+            vuelta = await _corrector_a_cero(request)
             reg.evento("api", tipo, None, None, motivo,
-                       {"error": "rangos distintos", "resultados": resultados})
+                       {"error": "rangos distintos", "resultados": resultados,
+                        "vuelta": vuelta})
             raise HTTPException(status_code=500,
-                                detail="corrector: los rangos quedaron distintos")
+                                detail=f"corrector: los rangos quedaron distintos; "
+                                       f"{vuelta}")
     r0 = resultados[0] if resultados else {}
     reg.evento("api", tipo, r0.get("antes"), r0.get("despues"), motivo, resultados)
     p = metricas.prom()
