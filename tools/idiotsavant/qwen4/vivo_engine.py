@@ -2121,7 +2121,7 @@ def fase_calibrar(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
 
 
 def _tasa(a: int, b: int) -> str:
-    return f"{100 * a / b:.2f} % (n {b})" if b else "- (n 0)"
+    return f"{100 * a / b:.2f} % ({a} de {b})" if b else "- (0 de 0)"
 
 
 def _tasas_filas(p: Panel, nom: str, d: dict, pd: dict, t: dict) -> None:
