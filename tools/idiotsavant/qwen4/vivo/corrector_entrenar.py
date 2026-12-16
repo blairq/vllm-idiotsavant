@@ -86,7 +86,8 @@ Por paso y por pedido con borrador (P = 7 posiciones, 16 candidatos):
 
 Evaluacion (en pedidos no vistos; particion por PEDIDO via capturas)
 --------------------------------------------------------------------
-Variantes: ``sin`` (delta 0), ``beta`` (empujon fijo ``--beta``), ``inicial`` (el
+Variantes: ``sin`` (delta 0), ``beta`` (empujon fijo ``--beta``), ``beta_T`` (el
+mismo multiplicado por la T de la fila: parejo en log q), ``inicial`` (el
 corrector sin entrenar: igual a ``beta``; la fila ``inicial - beta`` tiene que dar
 0), ``servido`` (s_sin + el empujon servido ya penalizado: lo que sorteo el
 servidor, solo capturas con memoria) y los modelos entrenados. Por variante y tramo:
@@ -721,6 +722,20 @@ def main(argv=None) -> None:
             "solo_servida": float((~e & w).mean())}
         _fila(f"lista reconstruida contra empujon servido: "
               f"{informe['lista_contra_servida']}")
+    informe["temperaturas"] = {}
+    for ic, cap in enumerate(caps):
+        for it, tn in enumerate(TRAMOS):
+            m = (d["captura"] == ic) & (d["tramo"] == it)
+            if not m.any():
+                continue
+            vals, n = np.unique(np.round(d["temp"][m], 3), return_counts=True)
+            taus = np.unique(np.round(d["tau"][m], 3))
+            informe["temperaturas"][f"{cap}/{tn}"] = {
+                "temp": {f"{v:g}": int(c) for v, c in zip(vals, n)},
+                "tau": [float(x) for x in taus]}
+            _fila(f"TEMPERATURA {cap} {tn}: " + ", ".join(
+                f"T {v:g} n {c}" for v, c in zip(vals, n))
+                + f"; tau {', '.join(f'{x:g}' for x in taus)}")
     for nom_p, m_e, m_v in particiones(a, caps, d):
         m_e = m_e & validas & (d["verificada"] | a.con_texto)
         m_v = m_v & validas
@@ -740,6 +755,9 @@ def main(argv=None) -> None:
         en_v = Sv["en"]
         bt = np.asarray(beta, np.float32)[Sv["tramo"]][:, None]
         variantes = {"sin": (Sv["s"], pn_base), "beta": (Sv["s"] + bt * en_v, pn_base)}
+        # beta por T: el empujon parejo en log q (beta / tau), no beta / (tau T)
+        tv = d["temp"][sv].astype(np.float32)[:, None]
+        variantes["beta_T"] = (Sv["s"] + bt * tv * en_v, pn_base)
         if (d["emp_serv"][sv] != 0).any():
             variantes["servido"] = (Sv["s"] + d["emp_serv"][sv], pn_base)
         ini = crear("lineal", P, beta, a.oculta, b0, a.semilla, a.dispositivo)
