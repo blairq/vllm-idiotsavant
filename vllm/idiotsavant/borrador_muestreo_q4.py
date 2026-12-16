@@ -697,6 +697,10 @@ def install(sampler, vllm_config) -> None:
                     raise RuntimeError("VLLM_Q4_VIVO: the draft walk runs before "
                                        "the borrador vivo state exists")
                 tau, minp = v.tau_req, v.minp_req
+                if v.corr is not None:
+                    # [Q4 vivo] capa correctora: pares + tau T g (float32), mismos
+                    # valores con la ranura 0 (vivo/corrector.py)
+                    scores = v.corr.aplicar(self, v, candidate_ids, scores, num_reqs)
             walk(scores, candidate_ids, self.sample_pos, self.sample_idx_mapping,
                  self.temperature, self.seeds, self.draft_tokens,
                  self._selector_scores, st.params, st.top_k, ps.prompt_bin_mask,

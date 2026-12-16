@@ -255,6 +255,14 @@ class Vivo:
         n_mem = opciones.memoria()
         self.mem = (memoria.Memoria(max_num_reqs, P, n_mem, device,
                                     pares=opciones.pares()) if n_mem else None)
+        # capa correctora (VLLM_Q4_VIVO_CORRECTOR; pide la memoria)
+        cfg_corr = opciones.corrector()
+        self.corr = None
+        if cfg_corr is not None:
+            from vllm.idiotsavant.vivo.corrector import Corrector
+
+            self.corr = Corrector(max_num_reqs, P, device, cfg_corr, self.mem,
+                                  self.principal)
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
         self.pedido_np = np.full(n, -1, np.int32)
@@ -400,6 +408,8 @@ class Vivo:
                                listas=self.mem.listas_de(t), tramo_=t,
                                pedido=opciones.id_externo(req_id))
             self._ranura_de[req_id] = req_index
+        if self.corr is not None:
+            self.corr.reiniciar(req_index)
         self.grupo_np[req_index] = g
         sp = sampling_params
         extra = getattr(sp, "extra_args", None) or {}
@@ -570,6 +580,9 @@ class Vivo:
         - ``rch_c``, ``rch_r``, ``rch_u``: c, R y u del paso (``rechazo_kernel``).
         Las filas que no verifican un borrador (la extra) llevan NaN e ids -1 en
         los campos del borrador."""
+        if (self.corr is not None and self.corr.cap is not None
+                and draft_logits is not None and not self.nivel):
+            self._rechazo_corrector(procesados[:, :vocab], cu, req_state, paso)
         if not (self.principal and self.nivel):
             return
         from vllm.idiotsavant.vivo import rechazo_kernel
@@ -604,6 +617,29 @@ class Vivo:
             r["obj_cand_ids"] = torch.where(borr[:, None], ids, -1).to(torch.int32)
             r["bor_lse"] = torch.where(borr, m["lse_q"], nan)
         self._rechazo.append(r)
+        if self.corr is not None and self.corr.cap is not None and "obj_cand_lp" in r:
+            self.corr.cap.rechazo(r["obj_cand_lp"], estado.clamp(min=0),
+                                  paso.to(torch.int64).clamp(0, self.P - 1), borr)
+
+    def _rechazo_corrector(self, x: torch.Tensor, cu: torch.Tensor,
+                           req_state: torch.Tensor, paso: torch.Tensor) -> None:
+        """Solo la log p del Qwen4 en los 16 de cada fila verificada del borrador,
+        para la captura liviana (sin la captura completa)."""
+        cache = getattr(self.spec, "_cached_candidate_ids", None)
+        if cache is None:
+            return
+        filas = x.shape[0]
+        cu64 = cu.to(torch.int64)
+        j = torch.arange(filas, device=x.device)
+        req = torch.searchsorted(cu64[1:], j, right=True)
+        estado = req_state.to(torch.int64)
+        p = paso.to(torch.int64)
+        borr = (p < cu64[req + 1] - cu64[req] - 1) & (p < self.P) & (estado >= 0)
+        e, s = estado.clamp(min=0), p.clamp(0, self.P - 1)
+        ids = cache[e, s].clamp(0, x.shape[1] - 1)
+        lse = torch.logsumexp(x.float(), dim=-1)
+        lp = x.gather(1, ids).float() - lse[:, None]
+        self.corr.cap.rechazo(lp, e, s, borr)
 
     def verificado(self, input_batch, sampled: torch.Tensor,
                    num_sampled: torch.Tensor, vivos,
@@ -667,6 +703,15 @@ class Vivo:
                 borradores = None
             self.mem.anotar(idx, smp, ns, self.grupo_req, self.tramo_req,
                             borradores)
+        if self.corr is not None:
+            # la captura liviana antes de correr la tabla de n-gramas (no la usa)
+            if self.corr.cap is not None:
+                self.corr.cap.verificado(
+                    idx, np.asarray(input_batch.idx_mapping_np[:n]), smp, ns,
+                    self.pedido_np[np.clip(np.asarray(input_batch.idx_mapping_np[:n]),
+                                           0, self.max_num_reqs)].astype(np.int64),
+                    self.paso)
+            self.corr.anotar(idx, smp, ns)
         tramo.actualizar(self.tramo_req, idx, smp, ns)
         if self.principal:
             self.cosechar(vivos)
@@ -683,6 +728,14 @@ class Vivo:
             h = adaptar(self.spec, self.spec._q4_vivo["h5"][:n], n)
             self.mem.cal.propuesta(self.mem, self.spec, h.flatten(0, 1), n,
                                    self.tau_req, temperatura)
+        if (self.corr is not None and self.corr.cap is not None and n
+                and self.spec is not None):
+            from vllm.idiotsavant import borrador_muestreo_q4
+
+            st = borrador_muestreo_q4._state
+            self.corr.cap.propuesto(self.spec, self, input_batch.idx_mapping[:n], pen,
+                                    None if st is None else st.params,
+                                    None if st is None else st.top_k)
         if not (self.principal and self.nivel) or n == 0 or self.spec is None:
             return
         spec = self.spec
@@ -1255,6 +1308,7 @@ class Vivo:
             "suma": self.suma(),
             "tau_instalada": _tau_instalada() if self.spec is not None else False,
             "memoria": self.mem.resumen() if self.mem is not None else None,
+            "corrector": self.corr.resumen() if self.corr is not None else None,
             "tope_norma": opciones.tope_norma(),
             "pasos": self.paso,
             "planificacion": "asincrona" if self.asincrono else "sincrona",
@@ -1393,5 +1447,10 @@ def orden(worker, orden_: dict) -> dict:
         return v.aplicar(orden_)
     if tipo == "deshacer":
         return v.deshacer(orden_.get("id"))
+    if tipo == "corrector":
+        if v.corr is None:
+            return {"rango": v.rango, "rechazo": "corrector: la capa no esta "
+                    "instalada (VLLM_Q4_VIVO_CORRECTOR)"}
+        return {"rango": v.rango, **v.corr.orden(orden_)}
     raise ValueError(f"orden {tipo!r}: van estado, captura, deshacer y "
                      f"{', '.join(ORDENES_TABLAS)}")

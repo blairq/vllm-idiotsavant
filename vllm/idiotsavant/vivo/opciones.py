@@ -155,6 +155,37 @@ def pares() -> int:
     return n
 
 
+# Capa correctora (``VLLM_Q4_VIVO_CORRECTOR``): tabla de n-gramas por pedido.
+LARGO_N_MIN, LARGO_N_MAX = 4096, 1 << 22
+
+
+def corrector() -> dict | None:
+    """La capa correctora del borrador o None si esta apagada
+    (``VLLM_Q4_VIVO_CORRECTOR``): ``{"tope", "largo_n", "disco_gb"}``. Pide la
+    memoria corta."""
+    from vllm import envs
+
+    if not envs.VLLM_Q4_VIVO_CORRECTOR:
+        return None
+    if not memoria():
+        raise ValueError("VLLM_Q4_VIVO_CORRECTOR: pide VLLM_Q4_VIVO_MEMORIA_N")
+    tope = float(envs.VLLM_Q4_VIVO_CORRECTOR_TOPE)
+    if not 0 < tope < float("inf"):
+        raise ValueError(f"VLLM_Q4_VIVO_CORRECTOR_TOPE={tope}: va un numero > 0")
+    n = int(envs.VLLM_Q4_VIVO_LARGO_N)
+    if not LARGO_N_MIN <= n <= LARGO_N_MAX or n & (n - 1):
+        raise ValueError(f"VLLM_Q4_VIVO_LARGO_N={n}: potencia de 2 de {LARGO_N_MIN} "
+                         f"a {LARGO_N_MAX}")
+    disco = float(envs.VLLM_Q4_VIVO_CORRECTOR_DISCO_GB)
+    if not disco > 0:
+        raise ValueError(f"VLLM_Q4_VIVO_CORRECTOR_DISCO_GB={disco}: va > 0")
+    oc = int(envs.VLLM_Q4_VIVO_CORRECTOR_OCULTA)
+    if not 16 <= oc <= 256 or oc & (oc - 1):
+        raise ValueError(f"VLLM_Q4_VIVO_CORRECTOR_OCULTA={oc}: potencia de 2 de 16 "
+                         "a 256")
+    return {"tope": tope, "largo_n": n, "disco_gb": disco, "oculta": oc}
+
+
 def tope_norma() -> float:
     """``VLLM_Q4_VIVO_TOPE_NORMA`` (vacia: ``TOPE_NORMA``): tope de la norma
     espectral de ``A @ B`` de una capa que se carga en una ranura."""

@@ -202,6 +202,11 @@ if TYPE_CHECKING:
     VLLM_Q4_VIVO_TOPE_NORMA: str = ""
     VLLM_Q4_VIVO_MEMORIA_N: int = 0
     VLLM_Q4_VIVO_PARES_N: int = 0
+    VLLM_Q4_VIVO_CORRECTOR: bool = False
+    VLLM_Q4_VIVO_CORRECTOR_TOPE: float = 3.0
+    VLLM_Q4_VIVO_CORRECTOR_OCULTA: int = 64
+    VLLM_Q4_VIVO_LARGO_N: int = 262144
+    VLLM_Q4_VIVO_CORRECTOR_DISCO_GB: float = 20.0
     VLLM_Q4_BORRADOR_W8: str = ""
     VLLM_ISV_PN172_DESALOJO_SESION: str = ""
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
@@ -1668,6 +1673,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # de sucesores de cada token emitido. 0 o sin definir: apagada (sin memoria ni
     # costo); potencia de 2 de 256 a 65536: claves de la tabla. Pide la memoria.
     "VLLM_Q4_VIVO_PARES_N": lambda: int(os.getenv("VLLM_Q4_VIVO_PARES_N", "0") or 0),
+    # Capa correctora del borrador en vivo (vllm/idiotsavant/vivo/corrector.py):
+    # 0 o sin definir, apagada (nada instalado); 1, prendida con g = 0 hasta que se
+    # carguen pesos. Pide la memoria corta. TOPE: recorte de g; LARGO_N: entradas de
+    # la tabla de n-gramas por pedido (potencia de 2); DISCO_GB: tope de disco de su
+    # captura liviana (borra los fragmentos mas viejos).
+    "VLLM_Q4_VIVO_CORRECTOR": lambda: os.getenv("VLLM_Q4_VIVO_CORRECTOR", "0")
+    not in ("", "0"),
+    "VLLM_Q4_VIVO_CORRECTOR_TOPE": lambda: float(
+        os.getenv("VLLM_Q4_VIVO_CORRECTOR_TOPE", "3") or 3),
+    # OCULTA: unidades ocultas maximas de las ranuras (potencia de 2, hasta 256);
+    # una capa mas chica entra rellenada con ceros, sin reiniciar.
+    "VLLM_Q4_VIVO_CORRECTOR_OCULTA": lambda: int(
+        os.getenv("VLLM_Q4_VIVO_CORRECTOR_OCULTA", "64") or 64),
+    "VLLM_Q4_VIVO_LARGO_N": lambda: int(os.getenv("VLLM_Q4_VIVO_LARGO_N", "262144")
+                                        or 262144),
+    "VLLM_Q4_VIVO_CORRECTOR_DISCO_GB": lambda: float(
+        os.getenv("VLLM_Q4_VIVO_CORRECTOR_DISCO_GB", "20") or 20),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
     # suma propia con menos de 64 filas (vllm/idiotsavant/borrador_w8_q4.py).
     # Prendido con el Qwen4 sin definirla; "0" la apaga. El valor crudo entra en la

@@ -1,0 +1,718 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Capa correctora del borrador en vivo (DFlash2-plus; ``VLLM_Q4_VIVO_CORRECTOR``).
+
+Formato (senales, normalizacion, pesos, captura) en ``corrector_formato.py``;
+kernels en ``corrector_kernels.py``; aca el estado, la referencia en torch de cada
+kernel (la que corre en la CPU), las ranuras de pesos, la orden ``corrector`` y la
+captura liviana para entrenar en vivo.
+
+* En el paso (``aplicar``, dentro del grafo, desde el envoltorio del Qwen4
+  ``borrador_muestreo_q4._sample_path``): ``out = pares + tau_j T clip(g, -G, G)``
+  en float32, que es lo que recorre el recorrido. Con la ranura 0 en servicio (la
+  de arranque: ceros) ``out`` es ``pares`` convertido, los mismos valores. Las
+  senales y g se calculan igual (tambien con la ranura 0) para la captura.
+* Despues de verificar (``anotar``, los dos rangos): la tabla de n-gramas de cada
+  pedido (todo lo emitido, especiales incluidos).
+* Captura liviana (solo el rango 0): ``propuesto`` deja por ranura lo de la
+  propuesta (la fila que recorrio el recorrido en cada j), ``rechazo`` la log p del
+  Qwen4 en los 16 de cada posicion verificada y ``verificado`` arma la fila con lo
+  emitido y la copia a la memoria fijada sin esperar; un hilo escribe los
+  fragmentos (``corrector_formato.escribir_fragmento``) y rota con el tope de disco.
+
+Orden ``corrector`` (``POST /vivo/corrector``, los dos rangos, en el mismo hueco
+entre pasos, como las demas ordenes del vivo): ``{"accion": "cargar", "pesos",
+"version", "archivo", "sha256", "usar"?, "prueba"?}``, ``{"accion": "usar",
+"ranura"}``, ``{"accion": "tope", "tope"}`` y ``{"accion": "descartado",
+"version", "prueba"}``. ``prueba``: ``{"nueva", "anterior", "filas", "margen"}``
+(aceptacion esperada sobre filas apartadas).
+
+Cambio sin pausas: tres ranuras de direccion fija (0: ceros; 1 y 2 de trabajo)
+que el grafo lee siempre; la carga escribe en la de trabajo que NO esta en
+servicio (los pesos, < 4 KB, viajan en la orden ya validados por la API: el worker
+no lee disco ni calcula sumas, copia cuatro tensores chicos) y poner en servicio
+es cambiar un entero (``uso``). Nada se recaptura ni se recompila, no se espera a
+que terminen los pedidos (el rechazo lee la q del paso: exacto a mitad de un
+pedido) y volver atras es ``usar`` la otra ranura, sin recargar.
+"""
+
+from __future__ import annotations
+
+import collections
+import queue
+import threading
+import time
+
+import numpy as np
+import torch
+
+from vllm.idiotsavant.vivo import corrector_formato as F
+from vllm.idiotsavant.vivo import opciones
+from vllm.logger import init_logger
+
+log = init_logger(__name__)
+
+K, P, D, NT, ENT = F.K, F.P, F.D, F.NT, F.ENTRADA
+HIST = 8
+SONDEO = 8
+MUL = 1099511628211
+C1 = -7046029254386353131
+C2 = -4658895280553007687
+C3 = -7723592293110705685
+ANILLO = 16
+RANURAS = 3          # 0: ceros (g = 0); 1 y 2: de trabajo
+# campos de ``meta`` que vienen de la placa (float32 en ``pend_meta``)
+META_PLACA = ("temp", "rep", "frec", "pres", "min_p", "top_k", "top_p")
+
+
+# --- referencia en torch del hash (int64 con vuelta) -------------------------------
+def _i64(x) -> torch.Tensor:
+    return torch.as_tensor(x, dtype=torch.int64)
+
+
+def mezcla(h: torch.Tensor, n) -> torch.Tensor:
+    z = h + (_i64(n) + 1) * C1
+    z = (z ^ (z >> 30)) * C2
+    z = (z ^ (z >> 27)) * C3
+    z = z ^ (z >> 31)
+    return z | 1
+
+
+def buscar(nkey: torch.Tensor, ncnt: torch.Tensor, clave: torch.Tensor
+           ) -> tuple[torch.Tensor, torch.Tensor]:
+    """(esta, conteo) de cada clave en la tabla [NL] de un pedido."""
+    nl = nkey.shape[0]
+    b0 = (clave ^ (clave >> 33)) & (nl - 1)
+    esta = torch.zeros_like(clave, dtype=torch.bool)
+    cnt = torch.zeros_like(clave, dtype=torch.int32)
+    alto = torch.zeros_like(esta)
+    for i in range(SONDEO):
+        b = (b0 + i) & (nl - 1)
+        kk = nkey[b]
+        hit = (kk == clave) & ~alto
+        cnt = torch.where(hit, ncnt[b], cnt)
+        esta |= hit
+        alto |= hit | (kk == 0)
+    return esta, cnt
+
+
+class Corrector:
+    def __init__(self, max_num_reqs: int, P_: int, device: torch.device,
+                 cfg: dict, mem, principal: bool) -> None:
+        if P_ != P:
+            raise ValueError(f"VLLM_Q4_VIVO_CORRECTOR: el formato es de {P} "
+                             f"posiciones; el borrador tiene {P_}")
+        filas = max_num_reqs + 1
+        dev = torch.device(device)
+        self.mem = mem
+        self.max_num_reqs = max_num_reqs
+        self.NL = int(cfg["largo_n"])
+        # oculta maxima de las ranuras: una capa mas chica va rellenada con ceros
+        self.OC = OC = int(cfg.get("oculta", 64))
+        self.disco_gb = float(cfg["disco_gb"])
+        self.kernels = dev.type == "cuda"
+        self.principal = principal
+        mem.para_corrector = True
+        # tabla de n-gramas y ultimos tokens por pedido
+        self.nkey = torch.zeros(filas, self.NL, dtype=torch.int64, device=dev)
+        self.ncnt = torch.zeros(filas, self.NL, dtype=torch.int32, device=dev)
+        self.hist = torch.zeros(filas, HIST, dtype=torch.int32, device=dev)
+        self.nh = torch.zeros(filas, dtype=torch.int32, device=dev)
+        self.desbordes = torch.zeros(1, dtype=torch.int64, device=dev)
+        # ranuras de pesos (la 0: ceros, g = 0)
+        R = RANURAS
+        self.W1 = torch.zeros(R, OC, ENT, dtype=torch.float32, device=dev)
+        self.b1 = torch.zeros(R, OC, dtype=torch.float32, device=dev)
+        self.w2 = torch.zeros(R, OC, dtype=torch.float32, device=dev)
+        self.b2 = torch.zeros(R, dtype=torch.float32, device=dev)
+        self.uso = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.tope_t = torch.tensor([float(cfg["tope"])], dtype=torch.float32,
+                                   device=dev)
+        self.tope = float(cfg["tope"])
+        self.usar = 0
+        self.ranuras: dict[int, dict] = {0: {"version": 0, "archivo": "",
+                                             "sha256": "", "prueba": None,
+                                             "ranura": 0}}
+        self.cargados = 0
+        self.descartados = 0
+        self.historia: list[dict] = []     # cargas y descartes (los ultimos 64)
+        self.aceptacion: dict = {}         # por version: crudos desde que se uso
+        self._base: dict | None = None
+        # salida del paso (por fila del lote; dentro del grafo)
+        n = max_num_reqs
+        self.out = torch.zeros(n, P, K, K, dtype=torch.float32, device=dev)
+        self.x = torch.zeros(n, P, K, K, D, dtype=torch.float16, device=dev)
+        self.g = torch.zeros(n, P, K, K, dtype=torch.float16, device=dev)
+        self.cap = CapturaLiviana(self, filas, dev) if principal else None
+
+    # --- por pedido ------------------------------------------------------------------
+    def reiniciar(self, r: int) -> None:
+        self.nkey[r] = 0
+        self.ncnt[r] = 0
+        self.hist[r] = 0
+        self.nh[r] = 0
+        if self.cap is not None:
+            self.cap.reiniciar(r)
+
+    def anotar(self, idx: torch.Tensor, smp: torch.Tensor, ns: torch.Tensor) -> None:
+        """Lo emitido de cada fila entra a la tabla de n-gramas de su pedido."""
+        n = idx.shape[0]
+        if n == 0:
+            return
+        if not self.kernels:
+            self._anotar_ref(idx, smp, ns)
+            return
+        from vllm.idiotsavant.vivo.corrector_kernels import ngramas_kernel
+
+        smp = smp[:n]
+        if smp.stride(1) != 1:
+            smp = smp.contiguous()
+        ngramas_kernel[(n,)](idx, smp, smp.stride(0), ns, self.nkey, self.ncnt,
+                             self.hist, self.nh, self.desbordes, self.NL,
+                             smp.shape[1], num_warps=1)
+
+    def _anotar_ref(self, idx, smp, ns) -> None:
+        for i, r in enumerate(idx.tolist()):
+            if r < 0:
+                continue
+            hist = self.hist[r].to(torch.int64).tolist()
+            nh = int(self.nh[r])
+            for j in range(int(ns[i])):
+                tok = int(smp[i, j])
+                a = _i64(0)
+                pw = _i64(1)
+                for n_ in range(1, min(nh, HIST) + 1):
+                    pw = pw * MUL
+                    a = a + _i64(hist[n_ - 1] + 1) * pw
+                    clave = mezcla(a + tok + 1, n_)
+                    if not self._insertar(r, clave):
+                        self.desbordes += 1
+                hist = [tok] + hist[:-1]
+                nh = min(nh + 1, HIST)
+            self.hist[r] = torch.tensor(hist, dtype=torch.int32)
+            self.nh[r] = nh
+
+    def _insertar(self, r: int, clave: torch.Tensor) -> bool:
+        b0 = int((clave ^ (clave >> 33)) & (self.NL - 1))
+        for s in range(SONDEO):
+            b = (b0 + s) & (self.NL - 1)
+            kk = int(self.nkey[r, b])
+            if kk == int(clave):
+                self.ncnt[r, b] += 1
+                return True
+            if kk == 0:
+                self.nkey[r, b] = clave
+                self.ncnt[r, b] = 1
+                return True
+        return False
+
+    # --- en el paso (dentro del grafo) ------------------------------------------------
+    def aplicar(self, spec, vivo, candidate_ids: torch.Tensor, scores: torch.Tensor,
+                num_reqs: int) -> torch.Tensor:
+        """La matriz que recorre el recorrido (float32) con g sumada."""
+        mem = self.mem
+        cand = candidate_ids.reshape(num_reqs, P, K)
+        pares = scores.reshape(num_reqs, P, K, K)
+        if pares.stride(-1) != 1 or not pares.is_contiguous():
+            pares = pares.contiguous()
+        ancla = spec.input_buffers.input_ids[spec._anchor_indices[:num_reqs]]
+        unario = spec._q4_vivo["unario"][:num_reqs]
+        out = self.out[:num_reqs]
+        args = (pares, out, unario, cand.contiguous(), ancla, spec.sample_idx_mapping,
+                spec.temperature, vivo.tau_req, vivo.tramo_req, vivo.grupo_req)
+        if not self.kernels:
+            self._senales_ref(*args, num_reqs=num_reqs)
+            return out
+        from vllm.idiotsavant.vivo.corrector_kernels import senales_kernel
+        from vllm.idiotsavant.vivo.memoria import TOPE
+
+        senales_kernel[(num_reqs, P)](
+            *args,
+            mem.ids3, mem.ult3, mem.punt3, mem.veces3, mem.corr3, mem.beta_req,
+            mem.dec_req, mem.forma_req, mem.vida_req, mem.largo, mem.modo_req,
+            mem.cruce_req, mem.pkey, mem.psuc, max(mem.NK, 1),
+            self.nkey, self.ncnt, self.hist, self.nh, self.NL,
+            self.W1, self.b1, self.w2, self.b2, self.uso, self.tope_t,
+            self.x, self.g, mem.N, opciones.VIVO,
+            P=P, K=K, NT=NT, D=D, OC=self.OC, ENT=ENT, BLOCK_C=128, TOPE=TOPE,
+            ESPECIALES=opciones.ESPECIALES, PARES=mem.NK > 0, S=mem.S, num_warps=4)
+        return out
+
+    def _lista_ref(self, rs: int, j: int, t: int, cand: torch.Tensor):
+        """(en, veces, qwen, dmin, w) [K] de la lista del pedido, como el kernel."""
+        from vllm.idiotsavant.vivo.memoria import peso
+
+        mem = self.mem
+        modo = int(mem.modo_req[rs])
+        cruce = float(mem.cruce_req[rs])
+        en = torch.zeros(K, dtype=torch.int32)
+        veces = torch.zeros(K, dtype=torch.int32)
+        qwen = torch.zeros(K, dtype=torch.int32)
+        dmin = torch.full((K,), 3.0e38)
+        w = torch.zeros(K)
+        largo = int(mem.largo[rs])
+        for bb in range(NT):
+            f = (1.0 if t == bb else cruce) if modo == 1 else (1.0 if bb == 0 else 0.0)
+            if f <= 0:
+                continue
+            ids = mem.ids3[rs, bb].to(torch.int64)
+            hit = (ids[None, :] == cand[:, None]) & (ids[None, :] >= 0)
+            hay = hit.any(1)
+            u = torch.where(hit, mem.ult3[rs, bb][None, :].to(torch.int64), 0).sum(1)
+            p_ = torch.where(hit, mem.punt3[rs, bb][None, :], 0.0).sum(1)
+            v = torch.where(hit, mem.veces3[rs, bb][None, :], 0).sum(1)
+            c = torch.where(hit, mem.corr3[rs, bb][None, :].to(torch.int32), 0).sum(1)
+            d = (largo - 1 - u).float()
+            wk = peso(mem.beta_req[rs, j], mem.dec_req[rs, j], mem.forma_req[rs],
+                      mem.vida_req[rs], p_, d) * f
+            en = torch.maximum(en, hay.to(torch.int32))
+            veces = torch.where(hay, torch.maximum(veces, v.to(torch.int32)), veces)
+            qwen = torch.where(hay, torch.maximum(qwen, c.to(torch.int32)), qwen)
+            dmin = torch.where(hay, torch.minimum(dmin, d), dmin)
+            w = torch.where(hay, torch.maximum(w, wk.float()), w)
+        return en, veces, qwen, dmin, w
+
+    def _senales_ref(self, pares, out, unario, cand, ancla, req, temp_t, tau_t,
+                     tramo_t, grupo_t, num_reqs: int) -> None:
+        mem = self.mem
+        for r in range(num_reqs):
+            for j in range(P):
+                sc = pares[r, j].float()
+                out[r, j] = sc
+                rs = int(req[r * P])
+                if rs < 0 or int(grupo_t[rs]) != opciones.VIVO:
+                    continue
+                self._fila_ref(r, j, rs, pares, out, unario, cand, ancla, temp_t,
+                               tau_t, tramo_t, mem)
+
+    def _fila_ref(self, r, j, rs, pares, out, unario, cand_t, ancla, temp_t, tau_t,
+                  tramo_t, mem) -> None:
+        uso = int(self.uso[0])
+        tope = float(self.tope_t[0])
+        t = min(max(int(tramo_t[rs]), 0), NT - 1)
+        temp = float(temp_t[rs])
+        tsafe = temp if temp != 0.0 else 1.0
+        tau = float(tau_t[rs, j])
+        esc = torch.tensor(tau, dtype=torch.float32) * tsafe
+        cand = cand_t[r, j].to(torch.int64)
+        en, veces, qwen, dmin, w = self._lista_ref(rs, j, t, cand)
+        enf = en.float()
+        x_veces = torch.log2(1.0 + veces.float()) / 4.0 * enf
+        x_lej = torch.where(en > 0, torch.log2(1.0 + dmin.clamp(min=0.0)) / 11.0, 0.0)
+        x_qwen = (qwen > 0).float() * enf
+        hist = self.hist[rs].to(torch.int64)
+        nh = int(self.nh[rs])
+        nkey, ncnt = self.nkey[rs], self.ncnt[rs]
+        zero = torch.zeros(K)
+        s_qmax = s_ent = s_lse = s_n = s_pri = s_hay = zero
+        prim = torch.zeros(K, dtype=torch.int64)
+        if j < P - 1:
+            tau2 = float(tau_t[rs, j + 1])
+            nx = pares[r, j + 1].float() / (torch.tensor(tau2) * tsafe)
+            mx = nx.max(1).values
+            lse = mx + torch.log(torch.exp(nx - mx[:, None]).sum(1))
+            lq2 = nx - lse[:, None]
+            q2 = torch.exp(lq2)
+            s_qmax = q2.max(1).values
+            s_ent = -(q2 * lq2).sum(1) / 2.772588722239781
+            s_lse = (lse - lse.sum() / K).clamp(-30.0, 30.0) / 10.0
+            cand2 = cand_t[r, j + 1].to(torch.int64)
+            ip = torch.where(nx == mx[:, None], torch.arange(K)[None, :],
+                             K).min(1).values
+            prim = cand2[ip]
+            a1 = (cand + 1) * MUL
+            e2, _ = buscar(nkey, ncnt, mezcla(a1[:, None] + cand2[None, :] + 1, 1))
+            s_n = e2.float().sum(1) / 16.0
+            ep, _ = buscar(nkey, ncnt, mezcla(a1 + prim + 1, 1))
+            s_pri = ep.float()
+            s_hay = zero + 1.0
+        camino = [0] * HIST
+        fila = 0
+        for i in range(j - 1):
+            rv = pares[r, i, fila].float()
+            ix = int(torch.where(rv == rv.max(), torch.arange(K), K).min())
+            camino[i] = int(cand_t[r, i, ix])
+            fila = ix
+        unar = unario[r, j].float()
+        for p in range(1 if j == 0 else K):
+            s = pares[r, j, p].float()
+            prev = int(ancla[r]) if j == 0 else int(cand_t[r, j - 1, p])
+            xq = (s - w) / esc
+            lq = xq - torch.logsumexp(xq, 0)
+            x_lq = lq.clamp(min=-30.0) / 10.0
+            masa = (torch.exp(lq) * enf).sum()
+            x_llq = enf * x_lq
+            x_lmasa = enf * masa
+            x_llmasa = enf * torch.log(masa).clamp(min=-10.0) / 10.0
+            x_suc = zero
+            if mem.NK:
+                nk = mem.NK
+                hp = ((max(prev, 0) * 2654435761) % 4294967296) & (nk - 1)
+                key = int(mem.pkey[rs, hp])
+                sucv = mem.psuc[rs, hp].to(torch.int64)
+                vale = 0 <= prev < opciones.ESPECIALES and key == prev
+                x_suc = ((sucv[None, :] == cand[:, None]).any(1) & vale).float()
+            x_par = (s - unar) / 10.0
+            if j == 0:
+                ctx = [int(hist[m]) for m in range(HIST)]
+                nc = nh
+            else:
+                ctx = [prev] + [camino[j - 1 - m] for m in range(1, j)]
+                ctx = (ctx + [int(hist[m]) for m in range(HIST)])[:HIST]
+                nc = min(j + nh, HIST)
+            a = torch.zeros(K, dtype=torch.int64)
+            pw = torch.ones(K, dtype=torch.int64)
+            vivo_l = torch.ones(K, dtype=torch.bool)
+            largo_k = torch.zeros(K, dtype=torch.int32)
+            vp = torch.zeros(K, dtype=torch.int32)
+            for n_ in range(1, HIST + 1):
+                pw = pw * MUL
+                a = a + _i64(ctx[n_ - 1] + 1) * pw
+                e_n, c_n = buscar(nkey, ncnt, mezcla(a + cand + 1, n_))
+                vivo_l &= e_n & (n_ <= nc)
+                largo_k += vivo_l.to(torch.int32)
+                if n_ == 1:
+                    vp = torch.where(e_n & (n_ <= nc), c_n, 0)
+            x_largo = largo_k.float() / 8.0
+            x_vpar = torch.log(1.0 + vp.float()) / 5.0
+            x_pri2 = zero
+            if j < P - 1:
+                a2 = (cand + 1) * MUL + _i64(prev + 1) * MUL * MUL
+                e3, _ = buscar(nkey, ncnt, mezcla(a2 + prim + 1, 2))
+                x_pri2 = (e3 & (nc >= 1)).float()
+            x = torch.stack([x_lq, enf, x_veces, x_lej, x_qwen, x_suc, x_llq, x_lmasa,
+                             x_llmasa, x_par, x_largo, x_vpar, s_qmax, s_ent, s_lse,
+                             s_n, s_pri, x_pri2, s_hay], -1)
+            W1 = self.W1[uso]
+            h = (x @ W1[:, :D].T + self.b1[uso] + W1[:, D + t] + W1[:, D + NT + j])
+            gk = torch.relu(h) @ self.w2[uso] + self.b2[uso]
+            gk = gk.clamp(-tope, tope)
+            if uso > 0:
+                out[r, j, p] = s + tau * temp * gk
+            else:
+                gk = torch.zeros_like(gk)
+            self.g[r, j, p] = gk.half()
+            self.x[r, j, p] = x.half()
+
+    # --- orden ------------------------------------------------------------------------
+    def orden(self, o: dict) -> dict:
+        """La orden ``corrector`` en este rango; ``{"rechazo": motivo}`` si no se
+        puede (sin tocar nada)."""
+        accion = o.get("accion")
+        antes = self.foto()
+        if accion == "cargar":
+            # siempre en la ranura de trabajo que no esta en servicio
+            s = 2 if self.usar == 1 else 1
+            if o.get("ranura") not in (None, s):
+                return {"rechazo": f"ranura {o['ranura']}: la libre es {s} (la "
+                                   f"{self.usar} esta en servicio)"}
+            try:
+                h = int(o["oculta"])
+                pw = {k: np.asarray(o["pesos"][k], np.float32).reshape(forma)
+                      for k, forma in F.formas(h).items()}
+                F.validar_pesos(pw, self.OC)
+                version = int(o["version"])
+            except (KeyError, TypeError, ValueError) as e:
+                return {"rechazo": f"pesos: {type(e).__name__}: {e}"}
+            # rellenada con ceros hasta la oculta del arranque
+            w1 = np.zeros((self.OC, ENT), np.float32)
+            b1 = np.zeros(self.OC, np.float32)
+            w2 = np.zeros(self.OC, np.float32)
+            w1[:h], b1[:h], w2[:h] = pw["W1"], pw["b1"], pw["w2"]
+            self.W1[s].copy_(torch.from_numpy(w1))
+            self.b1[s].copy_(torch.from_numpy(b1))
+            self.w2[s].copy_(torch.from_numpy(w2))
+            self.b2[s:s + 1].copy_(torch.from_numpy(pw["b2"]))
+            self.ranuras[s] = {"version": version, "archivo": o.get("archivo", ""),
+                               "sha256": o.get("sha256", ""), "oculta": h,
+                               "prueba": o.get("prueba"), "ranura": s}
+            self.cargados += 1
+            self._anotar_historia("cargado", version, o.get("prueba"), s)
+            if o.get("usar"):
+                self._usar(s)
+        elif accion == "usar":
+            s = o.get("ranura")
+            if isinstance(s, bool) or not isinstance(s, int) or s not in self.ranuras:
+                return {"rechazo": f"ranura {s!r}: no esta cargada"}
+            self._usar(s)
+        elif accion == "tope":
+            x = o.get("tope")
+            if isinstance(x, bool) or not isinstance(x, int | float) or not 0 < x < 1e6:
+                return {"rechazo": f"tope {x!r}: va un numero > 0"}
+            self.tope = float(x)
+            self.tope_t.fill_(self.tope)
+        elif accion == "descartado":
+            self.descartados += 1
+            self._anotar_historia("descartado", o.get("version"), o.get("prueba"), None)
+        else:
+            return {"rechazo": f"accion {accion!r}: va cargar, usar, tope o "
+                               "descartado"}
+        return {"antes": antes, "despues": self.foto()}
+
+    def _anotar_historia(self, que, version, prueba, ranura) -> None:
+        self.historia.append({"que": que, "version": version, "prueba": prueba,
+                              "ranura": ranura, "t": time.time()})
+        del self.historia[:-64]
+
+    def _crudos(self) -> tuple[int, int]:
+        """(aceptadas, verificadas) de las propuestas del borrador del grupo vivo
+        (las cuentas de la memoria, sumadas tramos y posiciones; sincroniza)."""
+        from vllm.idiotsavant.vivo.memoria import CUENTAS
+
+        c = self.mem.cuentas[opciones.VIVO]
+        i = CUENTAS.index("borrador")
+        a = int(c[..., 0, i].sum())
+        return a, a + int(c[..., 1, i].sum())
+
+    def _usar(self, s: int) -> None:
+        a, v = self._crudos()
+        ver = self.ranuras[self.usar]["version"]
+        if self._base is not None:
+            reg = self.aceptacion.setdefault(ver, {"aceptadas": 0, "verificadas": 0})
+            reg["aceptadas"] += a - self._base["a"]
+            reg["verificadas"] += v - self._base["v"]
+        self.anterior = ver
+        self.usar = s
+        self.uso.fill_(s)
+        self._base = {"a": a, "v": v, "version": self.ranuras[s]["version"]}
+
+    def foto(self) -> dict:
+        return {"usar": self.usar, "version": self.ranuras[self.usar]["version"],
+                "tope": self.tope}
+
+    def resumen(self) -> dict:
+        """El bloque ``corrector`` de ``/vivo/estado`` (sincroniza)."""
+        a, v = self._crudos()
+        ver = self.ranuras[self.usar]["version"]
+        acept = {str(k): dict(x) for k, x in self.aceptacion.items()}
+        if self._base is not None:
+            reg = acept.setdefault(str(ver), {"aceptadas": 0, "verificadas": 0})
+            reg["aceptadas"] += a - self._base["a"]
+            reg["verificadas"] += v - self._base["v"]
+        for x in acept.values():
+            x["aceptacion"] = (x["aceptadas"] / x["verificadas"]
+                               if x["verificadas"] else None)
+        ant = getattr(self, "anterior", None)
+        return {
+            "usar": self.usar, "version": ver, "tope": self.tope,
+            "ranuras": {str(s): dict(x) for s, x in self.ranuras.items()},
+            "cargados": self.cargados, "descartados": self.descartados,
+            "historia": list(self.historia),
+            "aceptacion_por_version": acept,
+            "en_servicio": acept.get(str(ver)),
+            "anterior": None if ant is None else {"version": ant,
+                                                  **acept.get(str(ant), {})},
+            "desbordes_ngramas": int(self.desbordes.item()),
+            "largo_n": self.NL, "oculta_max": self.OC,
+            "captura": None if self.cap is None else self.cap.resumen(),
+        }
+
+
+class CapturaLiviana:
+    """Filas para entrenar en vivo (solo el rango 0): lo de la propuesta queda por
+    ranura (``pend_*``), la log p del rechazo en ``lp`` y al verificar se copia la
+    fila completa a la memoria fijada sin esperar (anillo de ``ANILLO``); un hilo
+    escribe fragmentos de ``FRAGMENTO_FILAS`` y rota con el tope de disco."""
+
+    def __init__(self, corr: Corrector, filas: int, dev: torch.device) -> None:
+        self.corr = corr
+        self.dev = dev
+        f = filas
+        self.ok = torch.zeros(f, dtype=torch.bool, device=dev)
+        self.cand = torch.zeros(f, P, K, dtype=torch.int32, device=dev)
+        self.idx = torch.zeros(f, P, dtype=torch.int8, device=dev)
+        self.s = torch.zeros(f, P, K, dtype=torch.float32, device=dev)
+        self.x = torch.zeros(f, P, K, D, dtype=torch.float16, device=dev)
+        self.g = torch.zeros(f, P, K, dtype=torch.float16, device=dev)
+        self.pc = torch.zeros(f, P, K, dtype=torch.int16, device=dev)
+        self.pp = torch.zeros(f, P, K, dtype=torch.uint8, device=dev)
+        self.lp = torch.full((f, P, K), float("nan"), dtype=torch.float32,
+                             device=dev)
+        self.tau = torch.ones(f, P, dtype=torch.float32, device=dev)
+        self.minp_m = torch.ones(f, P, dtype=torch.float32, device=dev)
+        self.tramo = torch.zeros(f, P, dtype=torch.uint8, device=dev)
+        self.grupo = torch.zeros(f, dtype=torch.uint8, device=dev)
+        self.mp = torch.zeros(f, len(META_PLACA), dtype=torch.float32, device=dev)
+        self.ranura = torch.zeros(f, dtype=torch.uint8, device=dev)
+        self.version = torch.zeros(f, dtype=torch.int32, device=dev)
+        self.en_vuelo: collections.deque = collections.deque()
+        self.cola: queue.Queue = queue.Queue(maxsize=64)
+        self.filas = 0
+        self.descartadas = collections.Counter()
+        self.fragmentos = 0
+        self.borrados = collections.Counter()
+        self.costo_ns = 0
+        self.llamadas = 0
+        self.raiz = (opciones.datos() / "t" / "borrador_vivo" / "corrector_vivo")
+        self.carpeta = self.raiz / time.strftime("%Y%m%d-%H%M%S")
+        self._hilo = threading.Thread(target=self._escritor, daemon=True,
+                                      name="q4-corrector-captura")
+        self._hilo.start()
+
+    def reiniciar(self, r: int) -> None:
+        self.ok[r] = False
+        self.lp[r] = float("nan")
+
+    def propuesto(self, spec, vivo, idx: torch.Tensor, pen, params,
+                  top_k: torch.Tensor | None) -> None:
+        """Despues del recorrido (fuera del grafo): lo de la fila recorrida de cada
+        pedido del lote, en su ranura."""
+        t0 = time.perf_counter_ns()
+        n = idx.shape[0]
+        corr = self.corr
+        b = spec._q4_vivo
+        cand = b["cand"][:n].to(torch.int64)
+        borr = spec.draft_tokens[:n].to(torch.int64)
+        pos = (cand == borr[:, :, None]).to(torch.int8).argmax(-1)   # [n, P]
+        fila = torch.cat([torch.zeros(n, 1, dtype=torch.int64, device=cand.device),
+                          pos[:, :-1].to(torch.int64)], 1)
+        ar = torch.arange(n, device=cand.device)[:, None]
+        aj = torch.arange(P, device=cand.device)[None, :]
+        seguro = torch.where(idx >= 0, idx, corr.max_num_reqs).to(torch.int64)
+        from vllm.idiotsavant.vivo.control import penalizaciones
+
+        pp, pc = penalizaciones(pen, idx, b["cand"][:n])
+        self.cand[seguro] = b["cand"][:n]
+        self.idx[seguro] = pos
+        self.s[seguro] = b["pares"][:n][ar, aj, fila].float()
+        self.x[seguro] = corr.x[:n][ar, aj, fila]
+        self.g[seguro] = corr.g[:n][ar, aj, fila]
+        self.pc[seguro] = pc
+        self.pp[seguro] = pp
+        self.tau[seguro] = vivo.tau_req[seguro]
+        self.minp_m[seguro] = vivo.minp_req[seguro]
+        self.tramo[seguro] = vivo.tramo_req[seguro].to(torch.uint8)[:, None].expand(
+            -1, P)
+        self.grupo[seguro] = vivo.grupo_req[seguro].to(torch.uint8)
+        temp = spec.temperature[seguro.clamp(max=spec.temperature.shape[0] - 1)]
+        if params is not None:
+            sg = seguro.clamp(max=params.shape[1] - 1)
+            pr = params[:, sg]
+            tk = (top_k[sg].clamp(max=2 ** 24).float() if top_k is not None
+                  else torch.full_like(temp, float(K)))
+            # REP, FREQ, PRES, TOP_P, MIN_P de borrador_muestreo_q4
+            mp = torch.stack([temp, pr[0], pr[1], pr[2], pr[4], tk, pr[3]], 1)
+        else:
+            cero = torch.zeros_like(temp)
+            mp = torch.stack([temp, cero + 1, cero, cero, cero, cero, cero + 1], 1)
+        self.mp[seguro] = mp
+        self.ranura[seguro] = corr.usar
+        self.version[seguro] = int(corr.ranuras[corr.usar]["version"])
+        self.lp[seguro] = float("nan")
+        self.ok[seguro] = idx >= 0
+        self.ok[corr.max_num_reqs] = False
+        self.costo_ns += time.perf_counter_ns() - t0
+
+    def rechazo(self, lp: torch.Tensor, estado: torch.Tensor, paso: torch.Tensor,
+                borr: torch.Tensor) -> None:
+        """log p del Qwen4 en los 16 de cada fila verificada del borrador."""
+        # sin mascara booleana (no sincroniza): lo que no es del borrador va a la
+        # fila de sobra
+        e = torch.where(borr, estado, self.corr.max_num_reqs)
+        self.lp[e, paso] = lp.float()
+
+    def verificado(self, idx: torch.Tensor, idx_np: np.ndarray, smp: torch.Tensor,
+                   ns: torch.Tensor, pedidos: np.ndarray, paso: int) -> None:
+        t0 = time.perf_counter_ns()
+        self.cosechar()
+        n = idx.shape[0]
+        seguro = torch.where(idx >= 0, idx, self.corr.max_num_reqs).to(torch.int64)
+        ok = self.ok[seguro]
+        emit = torch.full((n, P + 1), -1, dtype=torch.int32, device=smp.device)
+        cols = min(smp.shape[1], P + 1)
+        ar = torch.arange(cols, device=smp.device)[None, :]
+        emit[:, :cols] = torch.where(ar < ns[:n, None], smp[:n, :cols].to(torch.int32),
+                                     -1)
+        datos = {"ok": ok, "cand": self.cand[seguro], "idx": self.idx[seguro],
+                 "s": self.s[seguro], "x": self.x[seguro], "g": self.g[seguro],
+                 "pen_cuenta": self.pc[seguro], "pen_prompt": self.pp[seguro],
+                 "lp": self.lp[seguro], "emit": emit, "ns": ns[:n].to(torch.int32),
+                 "tau": self.tau[seguro], "minp_mult": self.minp_m[seguro],
+                 "tramo": self.tramo[seguro], "grupo": self.grupo[seguro],
+                 "mp": self.mp[seguro], "ranura": self.ranura[seguro],
+                 "version": self.version[seguro]}
+        self.ok[seguro] = False
+        if len(self.en_vuelo) >= ANILLO:
+            self.descartadas["anillo"] += n
+            return
+        host = {k: torch.empty(v.shape, dtype=v.dtype, pin_memory=self.dev.type ==
+                               "cuda") for k, v in datos.items()}
+        for k, v in datos.items():
+            host[k].copy_(v, non_blocking=True)
+        ev = None
+        if self.dev.type == "cuda":
+            ev = torch.cuda.Event()
+            ev.record()
+        self.en_vuelo.append((ev, host, pedidos.copy(), paso, time.time_ns()))
+        self.llamadas += 1
+        self.costo_ns += time.perf_counter_ns() - t0
+
+    def cosechar(self) -> None:
+        while self.en_vuelo and (self.en_vuelo[0][0] is None
+                                 or self.en_vuelo[0][0].query()):
+            _, host, pedidos, paso, t_ns = self.en_vuelo.popleft()
+            ok = host["ok"].numpy()
+            if not ok.any():
+                continue
+            m = int(ok.sum())
+            meta = np.zeros(m, F.META)
+            meta["t_ns"] = t_ns
+            meta["paso"] = paso
+            meta["pedido"] = pedidos[ok]
+            meta["tramo"] = host["tramo"].numpy()[ok]
+            meta["grupo"] = host["grupo"].numpy()[ok]
+            meta["ns"] = host["ns"].numpy()[ok]
+            mp = host["mp"].numpy()[ok]
+            for i, k in enumerate(META_PLACA):
+                meta[k] = mp[:, i]
+            meta["tau"] = host["tau"].numpy()[ok]
+            meta["minp_mult"] = host["minp_mult"].numpy()[ok]
+            meta["ranura"] = host["ranura"].numpy()[ok]
+            meta["version"] = host["version"].numpy()[ok]
+            filas = {"meta": meta}
+            for k in F.CAMPOS:
+                filas[k] = np.ascontiguousarray(host[k].numpy()[ok]).astype(
+                    F.CAMPOS[k][1], copy=False)
+            try:
+                self.cola.put_nowait(filas)
+                self.filas += m
+            except queue.Full:
+                self.descartadas["cola"] += m
+
+    def _escritor(self) -> None:
+        pend: list[dict] = []
+        n = 0
+        ultimo = time.monotonic()
+        try:   # al arrancar: .parcial huerfanos y tope de disco
+            self.borrados.update(F.rotar(self.raiz, self.corr.disco_gb))
+        except OSError as e:
+            log.warning("[Q4 VIVO] corrector captura: rotar: %s", e)
+        while True:
+            try:
+                f = self.cola.get(timeout=5.0)
+                pend.append(f)
+                n += len(f["meta"])
+            except queue.Empty:
+                pass
+            if n and (n >= F.FRAGMENTO_FILAS or time.monotonic() - ultimo > 600):
+                try:
+                    todo = {k: np.concatenate([p[k] for p in pend])
+                            for k in pend[0]}
+                    self.carpeta.mkdir(parents=True, exist_ok=True)
+                    F.escribir_fragmento(self.carpeta, self.fragmentos, todo)
+                    self.fragmentos += 1
+                    b = F.rotar(self.raiz, self.corr.disco_gb)
+                    self.borrados.update(b)
+                except Exception as e:  # noqa: BLE001 - la captura no frena el paso
+                    log.warning("[Q4 VIVO] corrector captura: %s: %s",
+                                type(e).__name__, e)
+                    self.descartadas["escritura"] += n
+                pend, n = [], 0
+                ultimo = time.monotonic()
+
+    def resumen(self) -> dict:
+        return {"carpeta": str(self.carpeta), "filas": self.filas,
+                "descartadas": dict(self.descartadas),
+                "fragmentos": self.fragmentos, "borrados": dict(self.borrados),
+                "en_vuelo": len(self.en_vuelo),
+                "costo_ms_por_llamada": (self.costo_ns / 1e6 / max(self.llamadas, 1)),
+                "bytes_por_fila": F.bytes_por_fila()}

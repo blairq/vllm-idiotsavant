@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import pathlib
 import uuid
 from collections.abc import Callable
 
@@ -164,6 +165,82 @@ _CAMPOS_TRAMO = ("beta", "decaimiento", "forma", "vida", "siembra", "n", "listas
                  "cruce", "corr", "beta_pares")
 
 
+def _prueba(x) -> dict | None:
+    """``prueba``: {nueva, anterior, filas, margen} (aceptacion esperada de los pesos
+    nuevos y de los en servicio sobre las mismas filas apartadas)."""
+    if x is None:
+        return None
+    if not isinstance(x, dict):
+        raise ValueError("prueba: va un objeto {nueva, anterior, filas, margen}")
+    out = {}
+    for k in ("nueva", "anterior", "margen"):
+        if x.get(k) is not None:
+            out[k] = _numero(x[k], f"prueba.{k}")
+    if x.get("filas") is not None:
+        out["filas"] = _entero(x["filas"], "prueba.filas", 0, 2 ** 62)
+    return out
+
+
+def _validar_corrector(cuerpo: dict) -> dict:
+    """``POST /vivo/corrector`` (capa correctora, ``vivo/corrector.py``):
+    ``{"accion": "cargar", "archivo", "usar"?, "prueba"?}`` (el archivo se lee y se
+    valida aca; los pesos viajan en la orden y el worker no lee disco),
+    ``{"accion": "usar", "ranura": 0..2}``, ``{"accion": "tope", "tope"}`` o
+    ``{"accion": "descartado", "version", "prueba"}``."""
+    from vllm.idiotsavant.vivo import corrector_formato as cf
+
+    accion = cuerpo.get("accion")
+    # las formas del entrenador en vivo (``corrector_vivo.Servidor``), sin accion
+    if accion is None and isinstance(cuerpo.get("descartado"), dict):
+        d = dict(cuerpo["descartado"])
+        cuerpo = {"accion": "descartado", "version": d.pop("version", None),
+                  "prueba": d}
+        accion = "descartado"
+    elif accion is None and "archivo" in cuerpo:
+        accion = "cargar"
+    elif accion is None and "usar" in cuerpo:
+        cuerpo = {"accion": "usar", "ranura": cuerpo["usar"]}
+        accion = "usar"
+    if accion == "cargar":
+        archivo = cuerpo.get("archivo")
+        if not isinstance(archivo, str) or not archivo.startswith("/"):
+            raise ValueError("archivo: va una ruta absoluta (dentro del contenedor)")
+        try:
+            datos = pathlib.Path(archivo).read_bytes()
+        except OSError as e:
+            raise ValueError(f"archivo: {type(e).__name__}: {e}") from None
+        leido = cf.leer_pesos(datos)
+        if cuerpo.get("sha256") not in (None, leido["sha256"]):
+            raise ValueError("sha256: no es el del archivo")
+        if cuerpo.get("version") not in (None, leido["version"]):
+            raise ValueError(f"version {cuerpo['version']!r}: el archivo dice "
+                             f"{leido['version']}")
+        ranura = cuerpo.get("ranura")
+        if ranura is not None:
+            ranura = _entero(ranura, "ranura", 1, 2)
+        return {"tipo": "corrector", "accion": "cargar", "archivo": archivo,
+                "ranura": ranura,
+                "version": leido["version"], "oculta": leido["oculta"],
+                "sha256": leido["sha256"],
+                "pesos": {k: v.reshape(-1).tolist()
+                          for k, v in leido["pesos"].items()},
+                "usar": cuerpo.get("usar") is True,
+                "prueba": _prueba(cuerpo.get("prueba"))}
+    if accion == "usar":
+        return {"tipo": "corrector", "accion": "usar",
+                "ranura": _entero(cuerpo.get("ranura"), "ranura", 0, 2)}
+    if accion == "tope":
+        t = _numero(cuerpo.get("tope"), "tope")
+        if not t > 0:
+            raise ValueError(f"tope {t}: va > 0")
+        return {"tipo": "corrector", "accion": "tope", "tope": t}
+    if accion == "descartado":
+        return {"tipo": "corrector", "accion": "descartado",
+                "version": _entero(cuerpo.get("version"), "version", 0, 2 ** 62),
+                "prueba": _prueba(cuerpo.get("prueba"))}
+    raise ValueError(f"accion {accion!r}: va cargar, usar, tope o descartado")
+
+
 def _validar_memoria(cuerpo: dict) -> dict:
     alt = {}
     for k in ("alternar", "alternar_semilla"):
@@ -241,7 +318,7 @@ ORDENES: dict[str, Callable[[dict], dict]] = {
     "captura": _validar_captura, "temperatura": _validar_temperatura,
     "minp": _validar_minp,
     "alfa": _validar_alfa, "ranura": _validar_ranura, "neutro": _validar_neutro,
-    "memoria": _validar_memoria}
+    "memoria": _validar_memoria, "corrector": _validar_corrector}
 # ordenes que cambian las tablas: id, suma de verificacion y deshacer
 TABLAS = ("temperatura", "minp", "alfa", "ranura", "neutro", "memoria")
 # ``/vivo/externo``: lo ultimo de cada origen y tramo (no va a los rangos)
@@ -329,6 +406,19 @@ async def _mandar(request: Request, tipo: str, orden: dict, motivo: str,
                        {"error": error, "resultados": resultados,
                         "deshecho": deshecho})
             raise HTTPException(status_code=500, detail=f"{error}: deshecha")
+    if tipo == "corrector":
+        # la validacion es la misma en los dos rangos: un rechazo es de todos y el
+        # estado despues tiene que coincidir (ranura en servicio, version, tope)
+        rechazos = [r["rechazo"] for r in resultados if "rechazo" in r]
+        if rechazos:
+            reg.evento("api", tipo, None, None, motivo,
+                       {"rechazo": rechazos[0], "resultados": resultados})
+            raise HTTPException(status_code=400, detail=rechazos[0])
+        if len({repr(r.get("despues")) for r in resultados}) > 1:
+            reg.evento("api", tipo, None, None, motivo,
+                       {"error": "rangos distintos", "resultados": resultados})
+            raise HTTPException(status_code=500,
+                                detail="corrector: los rangos quedaron distintos")
     r0 = resultados[0] if resultados else {}
     reg.evento("api", tipo, r0.get("antes"), r0.get("despues"), motivo, resultados)
     p = metricas.prom()
@@ -458,6 +548,8 @@ def _ruta_tablas(tipo: str):
 for _tipo in TABLAS:
     router.add_api_route(f"/{_tipo}", _ruta_tablas(_tipo), methods=["POST"],
                          dependencies=_ADMIN)
+router.add_api_route("/corrector", _ruta_tablas("corrector"), methods=["POST"],
+                     dependencies=_ADMIN)
 router.add_api_route("/externo", _externo, methods=["POST"], dependencies=_ADMIN)
 router.add_api_route("/control", _control, methods=["POST"], dependencies=_ADMIN)
 
