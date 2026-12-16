@@ -40,6 +40,7 @@ from __future__ import annotations
 import collections
 import queue
 import shutil
+import zlib
 import threading
 import time
 
@@ -147,8 +148,16 @@ class Corrector:
         self.cargados = 0
         self.descartados = 0
         self.historia: list[dict] = []     # cargas y descartes (los ultimos 64)
-        self.aceptacion: dict = {}         # por version: crudos desde que se uso
-        self._base: dict | None = None
+        # por version: [aceptadas, rechazadas] desde que se uso, en la placa (sin
+        # sincronizar al cambiar; ``resumen`` las lee)
+        self._acum: dict[int, torch.Tensor] = {}
+        self._base: torch.Tensor | None = None
+        # la carga pasa por memoria fijada y se copia sin esperar; antes de volver a
+        # escribirla se espera la copia anterior
+        n_st = OC * self.ENT + 2 * OC + 1 + (DE * self.H + DE if DE else 0)
+        self._stage = torch.zeros(n_st, dtype=torch.float32,
+                                  pin_memory=dev.type == "cuda")
+        self._ev_carga = None
         # tiempos de los pasos (host, al verificar) y los cambios de ranura: para
         # medir que el cambio no frena el paso (``cambios`` de ``resumen``)
         self.pasos_ns: collections.deque = collections.deque(maxlen=8192)
@@ -164,13 +173,22 @@ class Corrector:
         # fila recorrida, en la precision que leyo el recorrido)
         self.s_srv = torch.zeros(n, P, K, K, dtype=torch.float32, device=dev)
         self.cap = CapturaLiviana(self, filas, dev) if principal else None
+        self._base = self._sumas()     # la version 0 cuenta desde el arranque
 
     # --- por pedido ------------------------------------------------------------------
-    def reiniciar(self, r: int) -> None:
+    def reiniciar(self, r: int, generados=()) -> None:
+        """Ranura ``r`` vacia; ``generados``: lo ya emitido por el pedido (vuelta
+        de un desalojo), que se vuelve a anotar en la tabla de n-gramas."""
         self.nkey[r] = 0
         self.ncnt[r] = 0
         self.hist[r] = 0
         self.nh[r] = 0
+        gen = [int(x) for x in generados]
+        if gen:
+            dev = self.nkey.device
+            self.anotar(torch.tensor([r], dtype=torch.int32, device=dev),
+                        torch.tensor([gen], dtype=torch.int32, device=dev),
+                        torch.tensor([len(gen)], dtype=torch.int32, device=dev))
         if self.cap is not None:
             self.cap.reiniciar(r)
 
@@ -452,29 +470,15 @@ class Corrector:
                     raise ValueError(f"estado E={e} H={H}; el engine tiene E <= "
                                      f"{self.DE} y H = {self.H}")
                 version = int(o["version"])
+                if version < 1:
+                    raise ValueError(f"version {version}: va >= 1 (la 0 es la de "
+                                     "arranque, g = 0)")
             except (KeyError, TypeError, ValueError) as ex:
                 return {"rechazo": f"pesos: {type(ex).__name__}: {ex}"}
-            # rellenada con ceros hasta la oculta y el E del arranque (una capa de
-            # formato 1 en un engine con estado: A, a y las columnas de r en cero)
-            w1 = np.zeros((self.OC, self.ENT), np.float32)
-            b1 = np.zeros(self.OC, np.float32)
-            w2 = np.zeros(self.OC, np.float32)
-            w1[:h, :pw["W1"].shape[1]] = pw["W1"]
-            b1[:h], w2[:h] = pw["b1"], pw["w2"]
-            self.W1[s].copy_(torch.from_numpy(w1))
-            self.b1[s].copy_(torch.from_numpy(b1))
-            self.w2[s].copy_(torch.from_numpy(w2))
-            self.b2[s:s + 1].copy_(torch.from_numpy(pw["b2"]))
-            if self.DE:
-                A = np.zeros(tuple(self.A.shape[1:]), np.float32)
-                a_ = np.zeros(self.DE, np.float32)
-                if e:
-                    A[:e], a_[:e] = pw["A"], pw["a"]
-                self.A[s].copy_(torch.from_numpy(A))
-                self.a[s].copy_(torch.from_numpy(a_))
+            crc = self._copiar(s, pw, h, e)
             self.ranuras[s] = {"version": version, "archivo": o.get("archivo", ""),
                                "sha256": o.get("sha256", ""), "oculta": h,
-                               "estado": e,
+                               "estado": e, "crc32": crc,
                                "prueba": o.get("prueba"), "ranura": s}
             self.cargados += 1
             self._anotar_historia("cargado", version, o.get("prueba"), s)
@@ -504,15 +508,57 @@ class Corrector:
                               "ranura": ranura, "t": time.time()})
         del self.historia[:-64]
 
-    def _crudos(self) -> tuple[int, int]:
-        """(aceptadas, verificadas) de las propuestas del borrador del grupo vivo
-        (las cuentas de la memoria, sumadas tramos y posiciones; sincroniza)."""
+    def _copiar(self, s: int, pw: dict, h: int, e: int) -> int:
+        """Los pesos a la ranura ``s`` (rellenados con ceros hasta la oculta y el E
+        del arranque; una capa de formato 1 en un engine con estado lleva A, a y
+        las columnas de r en cero) por la memoria fijada, sin esperar. Devuelve el
+        crc32 de lo cargado."""
+        if self._ev_carga is not None:
+            self._ev_carga.synchronize()
+        st = self._stage.numpy()
+        st[:] = 0.0
+        OC, ENT, o = self.OC, self.ENT, 0
+        w1 = st[o:o + OC * ENT].reshape(OC, ENT)
+        w1[:h, :pw["W1"].shape[1]] = pw["W1"]
+        o += OC * ENT
+        st[o:o + h] = pw["b1"]
+        st[o + OC:o + OC + h] = pw["w2"]
+        o += 2 * OC
+        st[o] = pw["b2"][0]
+        o += 1
+        if self.DE:
+            A = st[o:o + self.DE * self.H].reshape(self.DE, self.H)
+            if e:
+                A[:e] = pw["A"]
+                st[o + self.DE * self.H:o + self.DE * self.H + e] = pw["a"]
+        crc = zlib.crc32(st.tobytes())
+        t, o = self._stage, 0
+        nb = self.W1.device.type == "cuda"
+        self.W1[s].copy_(t[o:o + OC * ENT].view(OC, ENT), non_blocking=nb)
+        o += OC * ENT
+        self.b1[s].copy_(t[o:o + OC], non_blocking=nb)
+        self.w2[s].copy_(t[o + OC:o + 2 * OC], non_blocking=nb)
+        o += 2 * OC
+        self.b2[s:s + 1].copy_(t[o:o + 1], non_blocking=nb)
+        o += 1
+        if self.DE:
+            dh = self.DE * self.H
+            self.A[s].copy_(t[o:o + dh].view(self.DE, self.H), non_blocking=nb)
+            self.a[s].copy_(t[o + dh:o + dh + self.DE], non_blocking=nb)
+        if nb:
+            self._ev_carga = torch.cuda.Event()
+            self._ev_carga.record()
+        return crc
+
+    def _sumas(self) -> torch.Tensor:
+        """[aceptadas, rechazadas] de las propuestas del borrador del grupo vivo
+        (las cuentas de la memoria, sumadas tramos y posiciones), en la placa: no
+        sincroniza."""
         from vllm.idiotsavant.vivo.memoria import CUENTAS
 
         c = self.mem.cuentas[opciones.VIVO]
         i = CUENTAS.index("borrador")
-        a = int(c[..., 0, i].sum())
-        return a, a + int(c[..., 1, i].sum())
+        return c[..., :, i].sum(dim=(0, 1))
 
     def marcar_paso(self) -> None:
         """Un paso verificado (host): su tiempo, para ``cambios``."""
@@ -541,35 +587,37 @@ class Corrector:
         return out
 
     def _usar(self, s: int) -> None:
-        a, v = self._crudos()
+        cur = self._sumas()
         ver = self.ranuras[self.usar]["version"]
         if self._base is not None:
-            reg = self.aceptacion.setdefault(ver, {"aceptadas": 0, "verificadas": 0})
-            reg["aceptadas"] += a - self._base["a"]
-            reg["verificadas"] += v - self._base["v"]
+            d = cur - self._base
+            self._acum[ver] = self._acum[ver] + d if ver in self._acum else d
         self.anterior = ver
         self.cambios.append({"paso": self.n_pasos, "de": self.usar, "a": s,
                              "version": self.ranuras[s]["version"]})
         self.usar = s
         self.uso.fill_(s)
-        self._base = {"a": a, "v": v, "version": self.ranuras[s]["version"]}
+        self._base = cur
 
     def foto(self) -> dict:
+        """Lo que tiene que coincidir entre rangos despues de una orden."""
         return {"usar": self.usar, "version": self.ranuras[self.usar]["version"],
-                "tope": self.tope}
+                "tope": self.tope,
+                "crc32": {str(k): x.get("crc32", 0) for k, x in self.ranuras.items()},
+                "cambios": [c["paso"] for c in self.cambios]}
 
     def resumen(self) -> dict:
         """El bloque ``corrector`` de ``/vivo/estado`` (sincroniza)."""
-        a, v = self._crudos()
         ver = self.ranuras[self.usar]["version"]
-        acept = {str(k): dict(x) for k, x in self.aceptacion.items()}
+        acum = dict(self._acum)
         if self._base is not None:
-            reg = acept.setdefault(str(ver), {"aceptadas": 0, "verificadas": 0})
-            reg["aceptadas"] += a - self._base["a"]
-            reg["verificadas"] += v - self._base["v"]
-        for x in acept.values():
-            x["aceptacion"] = (x["aceptadas"] / x["verificadas"]
-                               if x["verificadas"] else None)
+            d = self._sumas() - self._base
+            acum[ver] = acum[ver] + d if ver in acum else d
+        acept = {}
+        for k, t in acum.items():
+            a, r = (int(x) for x in t.tolist())
+            acept[str(k)] = {"aceptadas": a, "verificadas": a + r,
+                             "aceptacion": a / (a + r) if a + r else None}
         ant = getattr(self, "anterior", None)
         return {
             "usar": self.usar, "version": ver, "tope": self.tope,

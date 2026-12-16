@@ -410,7 +410,8 @@ class Vivo:
                                pedido=opciones.id_externo(req_id))
             self._ranura_de[req_id] = req_index
         if self.corr is not None:
-            self.corr.reiniciar(req_index)
+            # lo ya emitido (vuelta de un desalojo) vuelve a la tabla de n-gramas
+            self.corr.reiniciar(req_index, ids[prompt_len:])
         self.grupo_np[req_index] = g
         sp = sampling_params
         extra = getattr(sp, "extra_args", None) or {}
@@ -1043,6 +1044,9 @@ class Vivo:
             "espejo": (self.temp.espejo_ok() and self.adap.espejo_ok()
                        and (self.mem is None or self.mem.espejo_ok())),
             "ranura0_cero": cero,
+            # capa correctora: ranura en servicio, version, tope, crc32 de las
+            # ranuras y el paso en que entro cada cambio (iguales en los rangos)
+            "corrector": self.corr.foto() if self.corr is not None else None,
         }
 
     def _subir(self) -> None:
