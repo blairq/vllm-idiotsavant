@@ -2833,6 +2833,17 @@ def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
         p.anotar("tasas        MAL --beta-pares sin pares instalados (subir --pares)")
         malos += 1
     _tasas_filas(p, nom, d, pd, t)
+    # la capa en servicio no cambia durante la pasada (ni otra carga en el medio)
+    c0 = est0.get("corrector")
+    if c0:
+        c1 = http("/vivo/estado", k).get("corrector") or {}
+        foto = [(c.get("version"), c.get("usar"), c.get("cargados")) for c in (c0, c1)]
+        igual = foto[0] == foto[1]
+        p.anotar(f"tasas capa   {'ok ' if igual else 'MAL'} {nom}: en servicio "
+                 f"v{foto[0][0]} ranura {foto[0][1]} al empezar y v{foto[1][0]} "
+                 f"ranura {foto[1][1]} al terminar; cargadas {foto[0][2]} -> "
+                 f"{foto[1][2]}")
+        malos += int(not igual)
     malos += _corrector_filas(p, nom, http("/vivo/estado", k).get("corrector"),
                               captura_apagada=sin_cap)
     if http("/vivo/estado", k).get("corrector"):

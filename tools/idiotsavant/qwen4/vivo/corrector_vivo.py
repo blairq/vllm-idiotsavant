@@ -1016,6 +1016,10 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
+    ap.add_argument("--cargar-archivo", default=None,
+                    help="carga esos pesos ya entrenados (formato del engine) en la "
+                         "ranura libre, los pone en servicio con una version nueva y "
+                         "termina (sin entrenar)")
     ap.add_argument("--oculta", type=int, default=FMT.OCULTA,
                     help="unidades de la capa oculta (hasta la oculta maxima del "
                          "engine)")
@@ -1031,6 +1035,43 @@ def argumentos(argv=None):
     ap.add_argument("--prioridad", type=int, default=10,
                     help="nice del proceso (mas alto = menos prioridad)")
     return ap.parse_args(argv)
+
+
+def cargar_archivo(a, salida: pathlib.Path) -> dict:
+    """``--cargar-archivo``: los pesos de un entrenamiento ya hecho, reescritos con
+    la version siguiente a la mayor que conoce el engine (la historia del tablero
+    va por version), a la ranura libre y en servicio. Fila con el antes y el
+    despues."""
+    import hashlib
+
+    fuente = pathlib.Path(a.cargar_archivo)
+    datos = fuente.read_bytes()
+    pesos = FMT.leer_pesos(datos)["pesos"]
+    servidor = Servidor(a.servidor, [tuple(x.split("=", 1))
+                                     for x in a.ruta_servidor])
+    s0 = servidor.servicio()
+    version = max(s0["version_max"], s0["version"]) + 1
+    ranura = 2 if s0["ranura"] == 1 else 1
+    ruta = salida / "pesos" / f"v{version:06d}.safetensors"
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    sha = FMT.escribir_pesos(ruta, pesos, version)
+    servidor.cargar(version, ruta, sha, None, ranura)
+    s1 = servidor.servicio()
+    ok = s1["version"] == version and s1["ranura"] == ranura
+    r = {"fuente": str(fuente), "fuente_sha256": hashlib.sha256(datos).hexdigest(),
+         "version": version, "ranura": ranura, "archivo": str(ruta), "sha256": sha,
+         "antes": {"version": s0["version"], "ranura": s0["ranura"]},
+         "despues": {"version": s1["version"], "ranura": s1["ranura"]}, "ok": ok}
+    _fila(f"cargar archivo {'ok' if ok else 'MAL'}: {fuente} (sha256 "
+          f"{r['fuente_sha256'][:16]}, "
+          f"{sum(np.asarray(v).size for v in pesos.values())}"
+          f" pesos) como version {version} en la ranura {ranura}; antes en servicio "
+          f"v{s0['version']} ranura {s0['ranura']}, despues v{s1['version']} ranura "
+          f"{s1['ranura']}")
+    (salida / "cargar.json").write_text(json.dumps(r, indent=1))
+    if not ok:
+        raise SystemExit(2)
+    return r
 
 
 def main(argv=None) -> list[dict]:
@@ -1065,6 +1106,8 @@ def main(argv=None) -> list[dict]:
         _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
               "--salida con una carpeta propia")
         raise SystemExit(2) from None
+    if a.cargar_archivo:
+        return [cargar_archivo(a, salida)]
     if a.fragmentos:
         lector = Lector(pathlib.Path(a.fragmentos))
         ciclo = Ciclo(a, salida, None)
