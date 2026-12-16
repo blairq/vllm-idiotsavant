@@ -829,8 +829,13 @@ def test_forced_cap_for_new_layer_reference_at_captured(tmp_path):
     src = tmp_path / "frag"
     FMT.escribir_fragmento(src, 1, _fragment(300, 57, True, 0))
     ref = CV.inicial(4, 16)
-    ref["w2"][:] = 2.0
-    ref["b2"][:] = 2.0
+    # g = 5 where the list flag (signal 1) is on, 0 elsewhere: the cap (3 or 6)
+    # changes the gap between candidates, not just a common shift
+    ref["W1"][:] = 0.0
+    ref["W1"][:, 1] = 1.0
+    ref["b1"][:] = 0.0
+    ref["w2"][:] = 5.0 / len(ref["w2"])
+    ref["b2"][:] = 0.0
     a = CV.argumentos(["--fragmentos", str(src), "--tope-forzado", "6",
                        "--salida", str(tmp_path / "o")])
     ciclo = CV.Ciclo(a, tmp_path / "o", None)
