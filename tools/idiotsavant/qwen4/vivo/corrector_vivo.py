@@ -1,45 +1,53 @@
 """Entrenador en vivo de la capa correctora del borrador (DFlash2-plus).
 
-La capa empieza en cero (``w2`` = 0, ``b2`` = 0, ``W1`` al azar chico: g = 0, el
-borrador de siempre) y se entrena de cero con lo que el engine va capturando. No
-carga nada fuera de linea.
+Al arrancar parte de la capa en servicio (lee su archivo); sin capa en servicio o
+con ``--desde-cero``, de cero (``w2`` = 0, ``b2`` = 0, ``W1`` al azar chico: g = 0,
+el borrador de siempre). Se entrena con lo que el engine va capturando; no carga
+nada fuera de linea.
 
 Ciclo:
 
-1. lee los fragmentos cerrados nuevos de la captura liviana
-   (``datos/t/borrador_vivo/corrector_vivo/<arranque>/NNNNNN/``); un fragmento que
-   desaparece (rotacion) o no se puede leer se saltea;
-2. con las ultimas ``--ventana`` filas arma las posiciones verificadas del grupo
-   vivo (j < ns, con la p del Qwen4 registrada) y aparta por pedido los mas recientes
-   (``--apartar``) para comparar;
+1. lee los fragmentos cerrados nuevos de la captura liviana del arranque en curso
+   (la carpeta que publica ``corrector.captura.carpeta`` en ``/vivo/estado``; se
+   espera a que aparezca); un fragmento que desaparece (rotacion) o no se puede leer
+   se saltea. Las posiciones se arman una vez por fragmento y se guardan;
+2. con las ultimas ``--ventana`` filas junta las posiciones verificadas del grupo
+   vivo (j < ns, con la p del Qwen4 registrada; -inf = p 0) de pedidos con
+   identificador (las de pedido -1 se dejan y se cuentan) y aparta por pedido los
+   mas recientes (``--apartar``) para comparar;
 3. entrena con la aceptacion esperada sum_k min(p_k, q_k), reproduciendo el orden
-   del servicio: ``s' = s + tau_j T clip(g, -G, G)`` (g antes de penalizaciones),
-   penalizaciones (repeticion multiplicativa, frecuencia, presencia; la cuenta suma
-   lo que el recorrido ya eligio antes de j), filtros (min_p por j, top_k, top_p
-   sobre s'/T) y q = softmax(s'' / (T tau_j)); sigue desde los pesos anteriores;
+   del servicio: ``s' = s + tau_j T clip(g, -G, G)`` (g antes de penalizaciones; G
+   el tope de la fila o el del engine), penalizaciones (repeticion multiplicativa,
+   frecuencia, presencia; la cuenta suma lo que el recorrido ya eligio antes de j),
+   filtros (min_p por j, top_k, top_p sobre s'/T) y q = softmax(s'' / (T tau_j));
+   sigue desde los pesos anteriores. Con verificacion por bloque, sum_k min(p, q)
+   es una aproximacion de la aceptacion real;
 4. compara en lo apartado la aceptacion esperada de los pesos nuevos contra la de
    los que estan en servicio (recalculada con sus pesos; la g capturada se usa de
-   control: tiene que coincidir con la tolerancia de f16);
-   diferencia apareada por pedido con IC95;
-5. si mejora (el extremo inferior del IC sobre ``--margen``) escribe el archivo,
-   lo carga en la ranura libre (la que no esta en servicio segun el bloque
-   ``corrector`` de ``/vivo/estado``, leido al arrancar y antes de cada carga) y
-   lo pone en servicio; si la carga falla, lo servido y la version no cambian;
-   si no, lo descarta (los pesos entrenados siguen siendo el punto de partida del
-   proximo ciclo);
+   control: tiene que coincidir con la tolerancia de f16); diferencia apareada por
+   pedido con IC95. Pedidos consecutivos de una sesion comparten contenido: el IC
+   por pedido queda angosto;
+5. si mejora (el extremo inferior del IC sobre ``--margen``) escribe el archivo con
+   la version siguiente a todas las que el engine conoce (ranuras e historia; >= 1)
+   y lo carga en servicio con una sola orden (``POST /vivo/corrector`` con ``usar``);
+   si la carga falla, lo servido y la version no cambian; si no mejora, lo descarta
+   (los pesos entrenados siguen siendo el punto de partida del proximo ciclo);
 6. una fila por ciclo.
 
 Formato 2: si los fragmentos traen ``h`` (el estado del DFlash2) y el engine informa
 ``estado_max`` > 0 (o ``--estado`` fuera de linea), la capa lleva r_j = relu(A h_j +
-a), ``A`` al azar chica y la ultima capa en cero al arrancar. Corre con ``--hilos``
-(4) y ``--prioridad`` (nice 10) para no competir con el engine.
+a), ``A`` al azar chica y la ultima capa en cero al arrancar. ``--crecer``: con al
+menos ``--crecer-min`` posiciones verificadas en la ventana entrena aparte una capa
+de ``--crecer-oculta`` unidades (hasta la oculta maxima del engine) y la carga solo
+si le gana a la servida en la misma comparacion y supera a la chica. Corre con
+``--hilos`` (4) y ``--prioridad`` (nice 10) para no competir con el engine.
 
 Modo fuera de linea (``--fragmentos DIR``): el mismo ciclo sobre fragmentos ya
 escritos, de a ``--cada`` filas, sin servidor (lo que mejora pasa a ser el
 servido de la simulacion). ``--sin-cargar``: en vivo, solo entrena y compara.
 
 Uso (por el panel): ``lanzar_q4.py herramienta vivo_corrector_vivo --fondo --
-[--minutos 30] [--cada 4000] [--ventana 200000] [--sin-cargar]`` o ``--
+[--minutos 30] [--cada 4000] [--ventana 30000] [--sin-cargar]`` o ``--
 --fragmentos DIR``.
 """
 
@@ -95,6 +103,10 @@ G_DEFECTO = 3.0
 # el grupo vivo de la captura (``opciones.VIVO``): las filas de otro grupo traen x y g
 # viejos del buffer y no se usan
 GRUPO_VIVO = 0
+# regla de tamano medida en c3 (16-12): la oculta 256 le gana a la 16 recien entre
+# ~37 mil y ~89 mil posiciones verificadas de entrenamiento
+CRECER_MIN = 90_000
+ERRORES = (RuntimeError, OSError, ValueError)
 
 
 def _fila(texto: str) -> None:
@@ -143,10 +155,12 @@ def juntar(frs: list[dict]) -> dict:
     return d
 
 
-def posiciones(d: dict) -> dict:
-    """Las posiciones verificadas del grupo vivo (j < ns, temperatura > 0, alguna p
-    registrada), con todo lo que la reproduccion necesita, aplanadas a [M, ...]; con
-    el campo ``h``, tambien ``h`` [M, H] en float32."""
+def posiciones(d: dict, G: float = G_DEFECTO) -> tuple[dict, int]:
+    """(posiciones, dejadas por pedido -1). Las posiciones verificadas del grupo vivo
+    (j < ns, temperatura > 0, la p registrada: no todas NaN; -inf es p 0) de pedidos
+    con identificador, con lo que la reproduccion necesita, aplanadas a [M, ...]:
+    las senales ``x`` en f16 (``z_base`` arma la entrada) y, con el campo ``h``,
+    sus bits bf16. ``G``: el recorte de g (el de la fila si la captura lo trae)."""
     m = d["meta"]
     N = len(m)
     cand = d["cand"].astype(np.int64)
@@ -160,33 +174,61 @@ def posiciones(d: dict) -> dict:
         n[:, j] += (cand[:, j, :, None] == elegido[:, None, :j]).sum(-1)
     flag = (d["pen_prompt"] != 0) | (n > 0)
     jj = np.broadcast_to(np.arange(P), (N, P))
-    lp = d["lp"].astype(np.float64)
-    ok = (jj < m["ns"][:, None]) & (m["temp"][:, None] > 0) \
-        & np.isfinite(lp).any(-1) & (m["grupo"] == GRUPO_VIVO)[:, None]
-    r, j = np.nonzero(ok)
+    lp = d["lp"]
+    base = (jj < m["ns"][:, None]) & (m["temp"][:, None] > 0) \
+        & ~np.isnan(lp).all(-1) & (m["grupo"] == GRUPO_VIVO)[:, None]
+    con_pedido = (m["pedido"] >= 0)[:, None]
+    sin_pedido = int((base & ~con_pedido).sum())
+    r, j = np.nonzero(base & con_pedido)
     # p por candidato: primera aparicion de cada id; NaN y -inf -> 0
     c = cand[r, j]
     prim = np.ones(c.shape, bool)
     for i in range(1, K):
         prim[:, i] = (c[:, i:i + 1] != c[:, :i]).all(-1)
-    p = np.where(prim, np.nan_to_num(np.exp(lp[r, j]), nan=0.0), 0.0)
+    with np.errstate(over="ignore"):
+        p = np.where(prim, np.nan_to_num(np.exp(lp[r, j].astype(np.float64)),
+                                         nan=0.0), 0.0)
     mp = B.minp_efectivo(m["min_p"], m["minp_mult"])
-    extra = ({"h": FMT.h_float32(d[FMT.CAMPO_H][r, j])} if FMT.CAMPO_H in d
-             else {})
+    # el tope de la fila (si la captura lo trae y es valido; 0 = sin dato)
+    tope = np.full(len(r), G, np.float32)
+    if "tope" in (m.dtype.names or ()):
+        t_ = m["tope"][r].astype(np.float32)
+        tope = np.where(np.isfinite(t_) & (t_ > 0), t_, tope)
+    extra = {"h": d[FMT.CAMPO_H][r, j]} if FMT.CAMPO_H in d else {}
     return {
         **extra,
-        "s": d["s"][r, j].astype(np.float32),
-        "z": FMT.entrada(d["x"][r, j], np.repeat(m["tramo"][r, j][:, None], K, 1),
-                         np.full((len(r), K), 0) + j[:, None]),
-        "g_serv": d["g"][r, j].astype(np.float32),
-        "n": n[r, j], "flag": flag[r, j], "p": p.astype(np.float32),
+        "x": d["x"][r, j], "s": d["s"][r, j].astype(np.float32),
+        "g_serv": d["g"][r, j],
+        "n": np.minimum(n[r, j], np.iinfo(np.int16).max).astype(np.int16),
+        "flag": flag[r, j], "p": p.astype(np.float32),
         "temp": m["temp"][r].astype(np.float32),
         "tau": m["tau"][r, j].astype(np.float32),
         "rep": m["rep"][r], "frec": m["frec"][r], "pres": m["pres"][r],
         "min_p": mp[r, j], "top_k": m["top_k"][r], "top_p": m["top_p"][r],
         "pedido": m["pedido"][r].astype(np.int64), "orden": d["orden"][r],
-        "version": m["version"][r], "j": j, "tramo": m["tramo"][r, j],
-    }
+        "version": m["version"][r], "j": j.astype(np.uint8),
+        "tramo": m["tramo"][r, j], "G": tope,
+    }, sin_pedido
+
+
+def concatenar(lista: list[dict]) -> dict:
+    claves = set.intersection(*(set(p) for p in lista)) if lista else set()
+    return {k: np.concatenate([p[k] for p in lista]) for k in claves}
+
+
+def bytes_de(pos: dict) -> int:
+    return int(sum(v.nbytes for v in pos.values()))
+
+
+def z_base(pos: dict) -> np.ndarray:
+    """z [M, 16, 29] (senales, tramo y j uno-calientes) en float32."""
+    M = len(pos["x"])
+    return FMT.entrada(pos["x"], np.broadcast_to(pos["tramo"][:, None], (M, K)),
+                       np.broadcast_to(pos["j"][:, None], (M, K)))
+
+
+def h_de(pos: dict) -> np.ndarray | None:
+    return FMT.h_float32(pos["h"]) if "h" in pos else None
 
 
 def _tomar(pos: dict, sel) -> dict:
@@ -208,7 +250,7 @@ def apartar(pos: dict, frac: float) -> tuple[np.ndarray, np.ndarray]:
     return ~ap, ap
 
 
-# --- reproduccion del servicio (numpy) -----------------------------------------------
+# --- pesos ---------------------------------------------------------------------------
 
 
 def inicial(semilla: int, oculta: int, E: int = 0, H: int = 0,
@@ -226,6 +268,35 @@ def inicial(semilla: int, oculta: int, E: int = 0, H: int = 0,
     return w
 
 
+def ampliar(pesos: dict, E: int, H: int, semilla: int) -> dict[str, np.ndarray]:
+    """Una capa de formato 1 como formato 2 con la misma g: las columnas de r de
+    ``W1`` en cero, ``A`` al azar chica y ``a`` en cero."""
+    w = {k: np.array(v, np.float32) for k, v in pesos.items()}
+    ini = inicial(semilla, FMT.oculta_de(w), E, H)
+    w["W1"] = np.concatenate([w["W1"], np.zeros((w["W1"].shape[0], E), np.float32)],
+                             1)
+    w["A"], w["a"] = ini["A"], ini["a"]
+    return w
+
+
+def desde_servida(serv: dict | None, E: int, H: int, semilla: int
+                  ) -> tuple[dict | None, str]:
+    """(punto de partida desde la capa en servicio, motivo); None si no sirve."""
+    if serv is None:
+        return None, "sin capa en servicio"
+    e_s, H_s = FMT.estado_de(serv)
+    if not E and e_s:
+        return None, "la servida tiene estado y la captura no trae h"
+    if E and not e_s:
+        return ampliar(serv, E, H, semilla), "la servida ampliada al formato 2"
+    if E and (e_s, H_s) != (E, H):
+        return None, f"la servida tiene E {e_s} H {H_s}; van E {E} H {H}"
+    return {k: np.array(v, np.float32) for k, v in serv.items()}, "la servida"
+
+
+# --- reproduccion del servicio (numpy) -----------------------------------------------
+
+
 def z_de(pesos: dict, z: np.ndarray, h: np.ndarray | None) -> np.ndarray:
     """La entrada de unos pesos: ``z`` [M, 16, 29] y, en el formato 2, r = relu(A h +
     a) [M, E] repetido en los 16."""
@@ -238,12 +309,14 @@ def z_de(pesos: dict, z: np.ndarray, h: np.ndarray | None) -> np.ndarray:
                                                              r.shape[-1]))], -1)
 
 
-def g_de(pesos: dict | None, z: np.ndarray, G: float,
-         h: np.ndarray | None = None) -> np.ndarray:
-    """g servida (recortada): 0 sin pesos."""
+def g_de(pesos: dict | None, pos: dict) -> np.ndarray:
+    """g servida (recortada con el G de cada fila): 0 sin pesos."""
+    M = len(pos["s"])
     if pesos is None:
-        return np.zeros(z.shape[:-1], np.float32)
-    return np.clip(FMT.g(pesos, z_de(pesos, z, h)), -G, G).astype(np.float32)
+        return np.zeros((M, K), np.float32)
+    g = FMT.g(pesos, z_de(pesos, z_base(pos), h_de(pos)))
+    G = pos["G"][:, None]
+    return np.clip(g, -G, G).astype(np.float32)
 
 
 def log_q(pos: dict, g: np.ndarray) -> np.ndarray:
@@ -264,7 +337,7 @@ def aceptacion(pos: dict, g: np.ndarray) -> np.ndarray:
 # --- entrenamiento (torch) -----------------------------------------------------------
 
 
-def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float, G: float,
+def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
              semilla: int) -> tuple[dict, list[float]]:
     """Adam sobre -sum_k min(p, q) con el mismo orden que ``log_q`` (la mascara de
     los filtros sale de los puntajes sin gradiente). Devuelve (pesos, perdida cada
@@ -280,12 +353,13 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float, G: float,
     hist, acum = [], 0.0
     for paso in range(1, pasos + 1):
         b = _tomar(pos, rng.integers(0, M, min(lote, M)))
-        z = torch.from_numpy(b["z"])
+        z = torch.from_numpy(z_base(b))
         if "A" in W:
-            r = torch.relu(torch.from_numpy(b["h"]) @ W["A"].T + W["a"])
+            r = torch.relu(torch.from_numpy(h_de(b)) @ W["A"].T + W["a"])
             z = torch.cat([z, r[:, None, :].expand(-1, z.shape[1], -1)], -1)
         h = torch.relu(z @ W["W1"].T + W["b1"])
-        g = torch.clamp(h @ W["w2"] + W["b2"][0], -G, G)
+        G = torch.from_numpy(b["G"])[:, None]
+        g = torch.maximum(torch.minimum(h @ W["w2"] + W["b2"][0], G), -G)
         esc = torch.from_numpy((b["tau"] * b["temp"]).astype(np.float32))[:, None]
         s1 = torch.from_numpy(b["s"]) + esc * g
         rep = torch.from_numpy(b["rep"].astype(np.float32))[:, None]
@@ -330,17 +404,16 @@ class Servidor:
         self.cli._clave = clave
 
     def servicio(self) -> dict:
-        """El bloque ``corrector`` de ``/vivo/estado``: ``{"ranura", "version",
-        "archivo"}`` de lo que esta en servicio (ranura 0 = g = 0)."""
+        """El bloque ``corrector`` de ``/vivo/estado`` (``servicio_de``)."""
         return servicio_de(self.cli.estado(), self.cli.al_host)
 
-    def cargar(self, ranura: int, version: int, archivo: pathlib.Path,
-               sha: str, prueba: dict) -> None:
+    def cargar(self, version: int, archivo: pathlib.Path, sha: str,
+               prueba: dict, ranura: int) -> None:
+        """Una sola orden: carga en la ranura libre y la pone en servicio."""
         self.cli._pedido("POST", "/vivo/corrector", {
             "ranura": ranura, "version": version,
             "archivo": self.cli.al_servidor(str(archivo)), "sha256": sha,
-            "prueba": prueba})
-        self.cli._pedido("POST", "/vivo/corrector", {"usar": ranura})
+            "prueba": prueba, "usar": True})
 
     def descartar(self, prueba: dict, version: int) -> None:
         self.cli._pedido("POST", "/vivo/corrector",
@@ -348,27 +421,37 @@ class Servidor:
 
 
 def servicio_de(estado: dict, al_host=str) -> dict:
-    """De ``/vivo/estado``: ``corrector = {"usar": ranura en servicio, "ranuras":
-    {ranura: {"version", "archivo"}}}`` (las ranuras como dict con claves texto o
-    numero, o lista con su campo ``ranura``)."""
+    """De ``/vivo/estado``: ``corrector = {"usar", "ranuras": {ranura: {"version",
+    "archivo"}}, "historia", "tope", "oculta_max", "estado_max", "captura":
+    {"carpeta"}}`` (las ranuras como dict con claves texto o numero, o lista con su
+    campo ``ranura``). Devuelve la ranura, version y archivo en servicio, los topes
+    del arranque, el recorte ``tope``, la carpeta de la captura y ``version_max`` (la
+    mayor version que el engine conoce, en ranuras e historia)."""
     c = estado.get("corrector")
     if not isinstance(c, dict) or "usar" not in c:
         raise RuntimeError("/vivo/estado sin el bloque corrector (o sin usar)")
     ranura = int(c["usar"])
-    # topes del arranque del engine: oculta maxima y E maximo (0 = sin estado)
-    topes = {"oculta_max": c.get("oculta_max"),
-             "estado_max": int(c.get("estado_max") or 0)}
-    if ranura == 0:
-        return {"ranura": 0, "version": 0, "archivo": None, **topes}
     rs = c.get("ranuras") or {}
     if isinstance(rs, list):
         rs = {int(x["ranura"]): x for x in rs}
+    versiones = [int(x.get("version") or 0) for x in rs.values()]
+    versiones += [int(x.get("version") or 0) for x in c.get("historia") or ()
+                  if isinstance(x, dict) and isinstance(x.get("version"), int)]
+    cap = c.get("captura")
+    carpeta = cap.get("carpeta") if isinstance(cap, dict) else None
+    out = {"oculta_max": c.get("oculta_max"),
+           "estado_max": int(c.get("estado_max") or 0),
+           "tope": None if c.get("tope") is None else float(c["tope"]),
+           "carpeta": al_host(carpeta) if carpeta else None,
+           "version_max": max(versiones, default=0)}
+    if ranura == 0:
+        return {"ranura": 0, "version": 0, "archivo": None, **out}
     info = rs.get(ranura) or rs.get(str(ranura))
     if not info or "version" not in info:
         raise RuntimeError(f"/vivo/estado: ranura {ranura} en servicio sin version")
     arch = info.get("archivo")
     return {"ranura": ranura, "version": int(info["version"]),
-            "archivo": al_host(arch) if arch else None, **topes}
+            "archivo": al_host(arch) if arch else None, **out}
 
 
 def codigo_de(e: Exception) -> str:
@@ -400,28 +483,42 @@ class Ciclo:
         # punto de partida del entrenamiento: se arma con los primeros fragmentos
         # (formato 2 si traen h y hay E > 0: el del engine o ``--estado``)
         self.cand: dict | None = None
+        self.grande: dict | None = None        # ``--crecer``: la capa mayor aparte
+        self.crecio = False
         self.E: int | None = None
+        self.H = 0
         self.estado_max = a.estado
+        self.oculta_max: int | None = None
+        self.G = a.G
+        self.carpeta: str | None = None
         self.sin_h = 0                         # fragmentos dejados por no traer h
+        self.sin_pedido = 0                    # posiciones dejadas por pedido -1
         self.serv: dict | None = None          # pesos en servicio (None = g = 0)
         self.ranura_serv = 0
         self.version_serv = 0
-        self.version = 0                       # la ultima escrita y en servicio
-        self.filas: list[dict] = []
+        self.version_max = 0                   # la mayor version conocida
+        self.bloques: list[tuple[int, dict]] = []   # (filas, posiciones) por fragmento
         self.n = 0
         self.historia: list[dict] = []
         if servidor is not None:
             self.sincronizar()
 
     def sincronizar(self) -> None:
-        """Toma del engine la ranura y la version en servicio; si la version no es
-        la que se tiene en memoria, lee sus pesos del archivo que informa."""
+        """Toma del engine la ranura y la version en servicio, sus topes y la
+        carpeta de la captura; si la version no es la que se tiene en memoria, lee
+        sus pesos del archivo que informa."""
         s = self.servidor.servicio()
         om = s.get("oculta_max")
-        if om is not None and self.a.oculta > int(om):
-            raise SystemExit(f"--oculta {self.a.oculta}: el engine admite hasta {om}")
+        if om is not None:
+            self.oculta_max = int(om)
+            for o in (self.a.oculta, self.a.crecer_oculta if self.a.crecer else 0):
+                if o > self.oculta_max:
+                    raise SystemExit(f"oculta {o}: el engine admite hasta {om}")
         self.estado_max = (min(self.a.estado, s["estado_max"]) if self.a.estado
                            else s["estado_max"])
+        if s["tope"] is not None:
+            self.G = s["tope"]
+        self.carpeta = s["carpeta"] or self.carpeta
         if s["version"] != self.version_serv or s["ranura"] == 0:
             if s["ranura"] == 0:
                 self.serv = None
@@ -432,44 +529,65 @@ class Ciclo:
                 self.serv = FMT.leer_pesos(
                     pathlib.Path(s["archivo"]).read_bytes())["pesos"]
         self.ranura_serv, self.version_serv = s["ranura"], s["version"]
-        self.version = max(self.version, self.version_serv)
+        self.version_max = max(self.version_max, s["version_max"], s["version"])
+
+    def _arrancar(self, frs: list[dict]) -> None:
+        """Formato (2 si los primeros fragmentos traen h y hay E > 0) y punto de
+        partida: la capa en servicio salvo ``--desde-cero``."""
+        con_h = all(FMT.CAMPO_H in f for f in frs)
+        self.E = int(self.estado_max) if con_h and self.estado_max else 0
+        self.H = frs[0][FMT.CAMPO_H].shape[-1] if self.E else 0
+        motivo = "--desde-cero"
+        if not self.a.desde_cero:
+            self.cand, motivo = desde_servida(self.serv, self.E, self.H,
+                                              self.a.semilla)
+        if self.cand is None:
+            self.cand = inicial(self.a.semilla, self.a.oculta, self.E, self.H)
+            desde = f"de cero ({motivo})"
+        else:
+            desde = f"desde la version {self.version_serv} ({motivo})"
+        _fila(f"formato {2 if self.E else 1}: oculta {FMT.oculta_de(self.cand)}"
+              + (f", estado E {self.E} sobre H {self.H}" if self.E else "")
+              + f"; {desde}")
 
     def agregar(self, frs: list[dict]) -> int:
         if frs and self.E is None:
-            # el formato se decide con los primeros fragmentos: formato 2 si traen h
-            # y hay E > 0
-            con_h = all(FMT.CAMPO_H in f for f in frs)
-            self.E = int(self.estado_max) if con_h and self.estado_max else 0
-            H = frs[0][FMT.CAMPO_H].shape[-1] if self.E else 0
-            self.cand = inicial(self.a.semilla, self.a.oculta, self.E, H)
-            _fila(f"formato {2 if self.E else 1}: oculta {self.a.oculta}"
-                  + (f", estado E {self.E} sobre H {H}" if self.E else ""))
+            self._arrancar(frs)
         if self.E:
             antes = len(frs)
             frs = [f for f in frs if FMT.CAMPO_H in f]
             self.sin_h += antes - len(frs)
         else:
             frs = [{k: v for k, v in f.items() if k != FMT.CAMPO_H} for f in frs]
-        nuevas = sum(len(f["meta"]) for f in frs)
-        self.filas.extend(frs)
-        self.n += nuevas
+        nuevas = 0
+        for f in frs:
+            pos, sp = posiciones(juntar([f]), self.G)
+            self.sin_pedido += sp
+            self.bloques.append((len(f["meta"]), pos))
+            self.n += len(f["meta"])
+            nuevas += len(f["meta"])
         # ventana: se tiran los fragmentos mas viejos que sobran
-        while len(self.filas) > 1 and self.n - len(self.filas[0]["meta"]) \
-                >= self.a.ventana:
-            self.n -= len(self.filas.pop(0)["meta"])
+        while len(self.bloques) > 1 and self.n - self.bloques[0][0] >= self.a.ventana:
+            self.n -= self.bloques.pop(0)[0]
         return nuevas
+
+    def _comparar(self, w: dict, Pa: dict, a_srv: np.ndarray) -> dict:
+        a_w = aceptacion(Pa, g_de(w, Pa))
+        return {"a": a_w, "dif": dif_pareada(a_w, a_srv, Pa["pedido"])}
 
     def correr(self, nuevas: int) -> dict:
         a = self.a
         t0 = time.time()
         r: dict = {"ciclo": len(self.historia) + 1, "filas_nuevas": int(nuevas),
-                   "filas_ventana": int(self.n)}
-        pos = posiciones(juntar(self.filas))
-        M = len(pos["p"])
+                   "filas_ventana": int(self.n), "sin_pedido": self.sin_pedido}
+        pos = concatenar([p for _, p in self.bloques])
+        r["memoria_mb"] = round(sum(bytes_de(p) for _, p in self.bloques) / 2 ** 20, 1)
+        M = len(pos.get("p", ()))
         ent, ap = apartar(pos, a.apartar) if M else (np.zeros(0, bool),) * 2
         r.update({"verificadas": int(M), "entrenar": int(ent.sum()),
                   "apartadas": int(ap.sum()),
-                  "pedidos_apartados": int(len(np.unique(pos["pedido"][ap])))})
+                  "pedidos_apartados": int(len(np.unique(pos["pedido"][ap])))
+                  if M else 0})
         if ent.sum() < a.minimo or ap.sum() < a.minimo:
             r["entrenado"] = False
             r["decision"] = "pocas posiciones"
@@ -478,20 +596,20 @@ class Ciclo:
             # lo servido se compara con lo que el engine tiene ahora
             try:
                 self.sincronizar()
-            except (RuntimeError, OSError) as e:
+            except ERRORES as e:
                 r["entrenado"] = False
                 r["decision"] = f"estado ilegible: {codigo_de(e)}"
                 return self._fin(r, t0)
         Pe, Pa = _tomar(pos, ent), _tomar(pos, ap)
-        nuevo, hist = entrenar(self.cand, Pe, a.pasos, a.lote, a.lr, a.G,
-                               a.semilla + len(self.historia))
+        semilla = a.semilla + len(self.historia)
+        nuevo, hist = entrenar(self.cand, Pe, a.pasos, a.lote, a.lr, semilla)
         self.cand = nuevo
         r["entrenado"] = True
         r["perdida_cada_100"] = hist
-        g_new = g_de(nuevo, Pa["z"], a.G, Pa.get("h"))
-        g_srv = g_de(self.serv, Pa["z"], a.G, Pa.get("h"))
-        a_new, a_srv = aceptacion(Pa, g_new), aceptacion(Pa, g_srv)
-        dif = dif_pareada(a_new, a_srv, Pa["pedido"])
+        g_srv = g_de(self.serv, Pa)
+        a_srv = aceptacion(Pa, g_srv)
+        chica = self._comparar(nuevo, Pa, a_srv)
+        a_new, dif = chica["a"], chica["dif"]
         r["aceptacion_nueva"] = float(a_new.mean())
         r["aceptacion_servida"] = float(a_srv.mean())
         r["suma_nueva"], r["suma_servida"] = float(a_new.sum()), float(a_srv.sum())
@@ -501,49 +619,69 @@ class Ciclo:
         r["control_n"] = int(ctl.sum())
         r["control_max"], r["control_fuera"] = control_g(Pa["g_serv"][ctl],
                                                          g_srv[ctl])
+        elegido, cual = nuevo, "chica"
         mejora = dif["ic95"] is not None and dif["ic95"][0] > a.margen
+        if a.crecer and not self.crecio and a.crecer_min <= M:
+            if self.grande is None:
+                self.grande = inicial(a.semilla + 7, a.crecer_oculta, self.E, self.H)
+            self.grande, _ = entrenar(self.grande, Pe, a.pasos, a.lote, a.lr, semilla)
+            gr = self._comparar(self.grande, Pa, a_srv)
+            r["grande"] = {"oculta": a.crecer_oculta,
+                           "aceptacion": float(gr["a"].mean()), "dif": gr["dif"]}
+            gana = gr["dif"]["ic95"] is not None and gr["dif"]["ic95"][0] > a.margen
+            if gana and float(gr["a"].mean()) > float(a_new.mean()):
+                elegido, cual, dif, a_new, mejora = (self.grande, "grande",
+                                                     gr["dif"], gr["a"], True)
+        r["elegida"] = cual
         # la medicion previa, tambien para el engine (Prometheus); margen: el extremo
         # inferior del IC95 de la diferencia (lo que decide la carga; un numero)
-        prueba = {"nueva": r["aceptacion_nueva"], "anterior": r["aceptacion_servida"],
+        prueba = {"nueva": float(a_new.mean()), "anterior": r["aceptacion_servida"],
                   "filas": int(ap.sum()),
                   "margen": None if dif["ic95"] is None else float(dif["ic95"][0])}
         cargar = self.servidor is not None and not a.sin_cargar
+        version = max(self.version_max, self.version_serv) + 1
         if not mejora:
             r["decision"] = "descartado"
             if cargar:
                 try:
-                    self.servidor.descartar(prueba, self.version + 1)
-                except (RuntimeError, OSError) as e:
+                    self.servidor.descartar(prueba, version)
+                except ERRORES as e:
                     r["decision"] += f" (aviso al engine fallido: {codigo_de(e)})"
             return self._fin(r, t0)
         if self.servidor is None:
             # fuera de linea: lo que mejora pasa a ser lo servido de la simulacion
-            self.version += 1
-            self.serv, self.version_serv = nuevo, self.version
-            r["archivo"] = str(self._escribir(nuevo, self.version)[0])
-            r["decision"] = "mejora (simulado: pasa a servido)"
+            self.serv, self.version_serv = elegido, version
+            self.version_max = version
+            r["archivo"] = str(self._escribir(elegido, version)[0])
+            self._crecio(cual)
+            r["decision"] = f"mejora (simulado: pasa a servido; {cual})"
             return self._fin(r, t0)
         if not cargar:
-            r["decision"] = "mejora (sin cargar)"
+            r["decision"] = f"mejora (sin cargar; {cual})"
             return self._fin(r, t0)
         try:
             self.sincronizar()
-        except (RuntimeError, OSError) as e:
+        except ERRORES as e:
             r["decision"] = f"carga fallida: estado {codigo_de(e)}"
             return self._fin(r, t0)
-        version = self.version + 1
+        version = max(self.version_max, self.version_serv) + 1
         ranura = 2 if self.ranura_serv == 1 else 1
-        ruta, sha = self._escribir(nuevo, version)
+        ruta, sha = self._escribir(elegido, version)
         r["archivo"] = str(ruta)
         try:
-            self.servidor.cargar(ranura, version, ruta, sha, prueba)
-        except (RuntimeError, OSError) as e:
+            self.servidor.cargar(version, ruta, sha, prueba, ranura)
+        except ERRORES as e:
             r["decision"] = f"carga fallida: {codigo_de(e)} (ranura {ranura})"
             return self._fin(r, t0)
-        self.version = self.version_serv = version
-        self.serv, self.ranura_serv = nuevo, ranura
-        r["decision"] = f"cargado en la ranura {ranura}"
+        self.version_serv = self.version_max = version
+        self.serv, self.ranura_serv = elegido, ranura
+        self._crecio(cual)
+        r["decision"] = f"cargado en la ranura {ranura} ({cual})"
         return self._fin(r, t0)
+
+    def _crecio(self, cual: str) -> None:
+        if cual == "grande":
+            self.cand, self.grande, self.crecio = self.grande, None, True
 
     def _escribir(self, pesos: dict, version: int) -> tuple[pathlib.Path, str]:
         ruta = self.salida / "pesos" / f"v{version:06d}.safetensors"
@@ -556,21 +694,23 @@ class Ciclo:
         self.historia.append(r)
         d = r.get("dif") or {}
         ic = d.get("ic95")
+        gr = r.get("grande")
         _fila(
             f"ciclo {r['ciclo']}: filas nuevas {r['filas_nuevas']} (ventana "
-            f"{r['filas_ventana']}); posiciones verificadas {r['verificadas']} "
-            f"(entrenar {r['entrenar']}, apartadas {r['apartadas']} de "
-            f"{r['pedidos_apartados']} pedidos); entrenamiento "
-            f"{'si' if r.get('entrenado') else 'no'}"
+            f"{r['filas_ventana']}, {r['memoria_mb']} MB); posiciones verificadas "
+            f"{r['verificadas']} (entrenar {r['entrenar']}, apartadas "
+            f"{r['apartadas']} de {r['pedidos_apartados']} pedidos; sin pedido "
+            f"{r['sin_pedido']}); entrenamiento {'si' if r.get('entrenado') else 'no'}"
             + (f"; aceptacion esperada nueva {r['aceptacion_nueva']:.4f} "
                f"({r['suma_nueva']:.1f} de {r['apartadas']}) servida "
                f"{r['aceptacion_servida']:.4f} ({r['suma_servida']:.1f} de "
                f"{r['apartadas']}); dif {d.get('dif'):+.4f} "
                f"[{ic[0]:+.4f}, {ic[1]:+.4f}] ({d.get('grupos')} pedidos); "
                f"control g dif max {r['control_max']:.2e} (fuera de f16 "
-               f"{r['control_fuera']} de "
-               f"{r['control_n']})"
+               f"{r['control_fuera']} de {r['control_n']})"
                if r.get("entrenado") and ic else "")
+            + (f"; grande (oculta {gr['oculta']}) {gr['aceptacion']:.4f}"
+               if gr else "")
             + f"; {r['decision']}; version en servicio {r['version']}"
             f" ({r['segundos']} s)")
         (self.salida / "ciclos.json").write_text(json.dumps(
@@ -578,30 +718,25 @@ class Ciclo:
         return r
 
 
-def raiz_en_vivo(base: pathlib.Path) -> pathlib.Path:
-    """El arranque mas reciente bajo ``base``."""
-    hijos = sorted(d for d in base.iterdir() if d.is_dir()) if base.is_dir() else []
-    if not hijos:
-        raise SystemExit(f"{base}: sin arranques de la captura liviana")
-    return hijos[-1]
-
-
 def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--fragmentos", default="",
                     help="modo fuera de linea: carpeta con fragmentos ya escritos")
     ap.add_argument("--raiz", default="",
-                    help="raiz de la captura en vivo (por defecto el arranque mas "
-                         "reciente de datos/t/borrador_vivo/corrector_vivo)")
+                    help="carpeta de la captura en vivo (por defecto la que publica "
+                         "el engine en corrector.captura.carpeta)")
     ap.add_argument("--salida", default="",
                     help="carpeta de pesos y ciclos.json (por defecto "
-                         "datos/t/borrador_vivo/corrector_vivo_entrenos/<sello>)")
+                         "datos/t/borrador_vivo/corrector_vivo_entrenos/<sello>; "
+                         "el engine solo carga archivos bajo datos/t/borrador_vivo)")
     ap.add_argument("--minutos", type=float, default=30.0)
     ap.add_argument("--espera", type=float, default=10.0,
                     help="segundos entre revisiones de fragmentos nuevos")
     ap.add_argument("--cada", type=int, default=4000,
                     help="filas nuevas para entrenar un ciclo")
-    ap.add_argument("--ventana", type=int, default=200_000)
+    ap.add_argument("--ventana", type=int, default=30_000,
+                    help="filas de captura que se guardan (posiciones armadas por "
+                         "fragmento; la fila del ciclo dice cuanto ocupan)")
     ap.add_argument("--apartar", type=float, default=0.2)
     ap.add_argument("--minimo", type=int, default=200,
                     help="posiciones minimas para entrenar y para comparar")
@@ -609,8 +744,11 @@ def argumentos(argv=None):
     ap.add_argument("--pasos", type=int, default=300)
     ap.add_argument("--lote", type=int, default=4096)
     ap.add_argument("--lr", type=float, default=0.01)
-    ap.add_argument("--G", type=float, default=G_DEFECTO)
+    ap.add_argument("--G", type=float, default=G_DEFECTO,
+                    help="recorte de g si ni la fila ni el engine traen el suyo")
     ap.add_argument("--semilla", type=int, default=0)
+    ap.add_argument("--desde-cero", action="store_true",
+                    help="no partir de la capa en servicio")
     ap.add_argument("--sin-cargar", action="store_true")
     ap.add_argument("--servidor", default=os.environ.get("VLLM_Q4_VIVO_URL",
                                                          "http://127.0.0.1:8360"))
@@ -622,6 +760,10 @@ def argumentos(argv=None):
     ap.add_argument("--estado", type=int, default=0,
                     help="E del formato 2 (r_j = relu(A h_j + a)); 0: el estado_max "
                          "del engine en vivo, formato 1 fuera de linea")
+    ap.add_argument("--crecer", action="store_true",
+                    help="probar aparte una capa mayor con suficientes posiciones")
+    ap.add_argument("--crecer-min", type=int, default=CRECER_MIN)
+    ap.add_argument("--crecer-oculta", type=int, default=256)
     ap.add_argument("--hilos", type=int, default=4,
                     help="hilos de CPU (numpy y torch); no competir con el engine")
     ap.add_argument("--prioridad", type=int, default=10,
@@ -656,15 +798,29 @@ def main(argv=None) -> list[dict]:
               f"{lector.salteados}; sin h {ciclo.sin_h}; version "
               f"{ciclo.version_serv}")
         return ciclo.historia
-    raiz = pathlib.Path(a.raiz) if a.raiz else raiz_en_vivo(
-        datos / "t" / "borrador_vivo" / "corrector_vivo")
     mapa = [tuple(x.split("=", 1)) for x in a.ruta_servidor]
     servidor = Servidor(a.servidor, mapa)
-    lector = Lector(raiz)
     ciclo = Ciclo(a, salida, servidor)
+    fin = time.time() + 60 * a.minutos
+    # la carpeta del arranque en curso: la que publica el engine (se espera)
+    raiz = pathlib.Path(a.raiz) if a.raiz else None
+    while raiz is None and time.time() < fin:
+        if ciclo.carpeta and pathlib.Path(ciclo.carpeta).is_dir():
+            raiz = pathlib.Path(ciclo.carpeta)
+            break
+        _fila("esperando la carpeta de la captura del engine "
+              f"({ciclo.carpeta or 'sin publicar'})")
+        time.sleep(min(a.espera, max(0.0, fin - time.time())))
+        try:
+            ciclo.sincronizar()
+        except ERRORES as e:
+            _fila(f"estado ilegible: {codigo_de(e)}")
+    if raiz is None:
+        _fila("fin: la captura del engine no aparecio")
+        return ciclo.historia
+    lector = Lector(raiz)
     _fila(f"en vivo: {raiz}; salida {salida}; {a.minutos} min; "
           f"{'sin cargar' if a.sin_cargar else 'carga lo que mejora'}")
-    fin = time.time() + 60 * a.minutos
     pendientes = 0
     while time.time() < fin:
         frs = lector.nuevos()

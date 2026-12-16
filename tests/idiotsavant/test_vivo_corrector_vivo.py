@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import pathlib
 import sys
 import threading
@@ -54,6 +55,8 @@ def _fragment(n: int, seed: int, signal: bool, first_request: int, H: int = 0,
     meta["minp_mult"] = 1.0
     meta["top_k"] = -1
     meta["top_p"] = 1.0
+    if "tope" in meta.dtype.names:
+        meta["tope"] = 3.0
     s = rng.standard_normal((n, P, K)).astype(np.float32)
     flag = (rng.random((n, P, K)) < 0.3).astype(np.float32)
     x = np.zeros((n, P, K, D), np.float16)
@@ -127,15 +130,56 @@ def test_q_matches_hand():
     np.testing.assert_allclose(lq[0], want, rtol=1e-5)
 
 
+
+def _pos(tmp_path, fr, G=3.0):
+    FMT.escribir_fragmento(tmp_path, 1, fr)
+    return CV.posiciones(CV.juntar(CV.Lector(tmp_path).nuevos()), G)
+
+
 def test_zero_layer_is_draft_q(tmp_path):
-    FMT.escribir_fragmento(tmp_path, 1, _fragment(40, 1, True, 0))
-    pos = CV.posiciones(CV.juntar(CV.Lector(tmp_path).nuevos()))
-    g = CV.g_de(FMT.cero(5), pos["z"], 3.0)
+    pos, _ = _pos(tmp_path, _fragment(40, 1, True, 0))
+    g = CV.g_de(FMT.cero(5), pos)
     assert not g.any()
     lq = CV.log_q(pos, g)
     x = pos["s"].astype(np.float64)
     np.testing.assert_allclose(lq, x - np.log(np.exp(x).sum(-1, keepdims=True)),
                                atol=1e-5)
+
+
+@pytest.mark.parametrize("top_k", [-1, 0])
+def test_neutral_penalties_and_filters_change_nothing(tmp_path, top_k):
+    """Neutral values (repetition 1, frequency and presence 0, top_k off, top_p 1,
+    min_p 0), as the engine writes when it does not apply them, leave the layer's
+    scores untouched even with counts and prompt bits set."""
+    fr = _fragment(40, 2, True, 0)
+    fr["meta"]["top_k"] = top_k
+    fr["pen_cuenta"][:] = 3
+    fr["pen_prompt"][:] = 1
+    pos, _ = _pos(tmp_path, fr)
+    g = np.random.default_rng(0).standard_normal(pos["s"].shape).astype(np.float32)
+    lq = CV.log_q(pos, g)
+    x = (pos["s"] + g).astype(np.float64)
+    np.testing.assert_allclose(lq, x - np.log(np.exp(x).sum(-1, keepdims=True)),
+                               atol=1e-5)
+
+
+def test_filtered_out_positions_are_kept_unregistered_dropped(tmp_path):
+    """A position whose 16 were all filtered by the Qwen4 (log p = -inf, p = 0) is a
+    real position with zero acceptance; all-NaN (not registered) is dropped."""
+    fr = _fragment(10, 3, True, 0)
+    fr["lp"][0, 0] = -np.inf
+    fr["lp"][1, 0] = np.nan
+    pos, _ = _pos(tmp_path, fr)
+    assert len(pos["p"]) == 10 * P - 1
+    first = (pos["pedido"] == 0) & (pos["j"] == 0)
+    assert (pos["p"][first].sum(-1) == 0).sum() == 1
+
+
+def test_requests_without_id_are_dropped_and_counted(tmp_path):
+    fr = _fragment(100, 4, True, 0)
+    fr["meta"]["pedido"][:30] = -1
+    pos, sin = _pos(tmp_path, fr)
+    assert (pos["pedido"] >= 0).all() and len(pos["p"]) == 70 * P and sin == 30 * P
 
 
 @pytest.mark.parametrize("signal", [True, False])
@@ -145,7 +189,7 @@ def test_cycle_accepts_signal_discards_noise(tmp_path, signal):
         FMT.escribir_fragmento(src, i + 1, _fragment(1000, 10 + i, signal, 100 * i))
     hist = CV.main(["--fragmentos", str(src), "--salida", str(tmp_path / "out"),
                     "--cada", "3000", "--pasos", "300", "--lote", "2048",
-                    "--minimo", "50", "--lr", "0.03"])
+                    "--minimo", "50", "--lr", "0.03", "--prioridad", "0"])
     assert len(hist) == 1 and hist[0]["entrenado"]
     r = hist[0]
     if signal:
@@ -157,6 +201,24 @@ def test_cycle_accepts_signal_discards_noise(tmp_path, signal):
         assert r["decision"] == "descartado", r
     # control: served g (zero) recomputed equals the captured g
     assert r["control_max"] == 0.0 and r["control_fuera"] == 0 and r["control_n"] > 0
+    assert 0 < r["memoria_mb"] < 100
+
+
+def test_grow_trains_a_bigger_layer_apart(tmp_path):
+    """``--crecer``: with enough verified positions a bigger layer is trained on
+    the same rows and compared against the served one; without it, no."""
+    src = tmp_path / "frag"
+    for i in range(3):
+        FMT.escribir_fragmento(src, i + 1, _fragment(1000, 40 + i, True, 100 * i))
+    base = ["--fragmentos", str(src), "--cada", "3000", "--pasos", "200",
+            "--lote", "2048", "--minimo", "50", "--lr", "0.03", "--prioridad", "0"]
+    r = CV.main([*base, "--salida", str(tmp_path / "a"), "--crecer",
+                 "--crecer-min", "1000", "--crecer-oculta", "32"])[0]
+    assert r["grande"]["oculta"] == 32 and r["elegida"] in ("chica", "grande")
+    w = FMT.leer_pesos(pathlib.Path(r["archivo"]).read_bytes())
+    assert w["oculta"] == (32 if r["elegida"] == "grande" else 16)
+    r = CV.main([*base, "--salida", str(tmp_path / "b")])[0]
+    assert "grande" not in r
 
 
 def test_partial_and_rotated_fragments_are_skipped(tmp_path):
@@ -175,11 +237,21 @@ def test_control_tolerates_f16_only():
     w["w2"][:] = 0.7
     w["b2"][:] = 0.3
     z = np.random.default_rng(0).standard_normal((500, K, FMT.ENTRADA))
-    g = CV.g_de(w, z.astype(np.float32), 3.0)
+    g = np.clip(FMT.g(w, z.astype(np.float32)), -3, 3).astype(np.float32)
     biggest, out = CV.control_g(g.astype(np.float16), g)
     assert 0 < biggest < 5e-3 and out == 0
     _, out = CV.control_g((g + 0.05).astype(np.float16), g)
     assert out > 0
+
+
+def test_clip_follows_the_engine_cap(tmp_path):
+    fr = _fragment(20, 5, True, 0)
+    if "tope" in fr["meta"].dtype.names:
+        fr["meta"]["tope"] = 0.0             # no per-row cap: the engine one
+    pos, _ = _pos(tmp_path, fr, G=1.0)
+    w = FMT.cero(4, escala=1.0)
+    w["b2"][:] = 5.0
+    assert np.allclose(CV.g_de(w, pos), 1.0)
 
 
 class _Engine:
@@ -214,8 +286,8 @@ class _Engine:
                         return self._reply(eng.falla, {"error": "no"})
                     eng.corrector["ranuras"][str(body["ranura"])] = {
                         "version": body["version"], "archivo": body["archivo"]}
-                elif "usar" in body:
-                    eng.corrector["usar"] = body["usar"]
+                    if body.get("usar") is True:
+                        eng.corrector["usar"] = body["ranura"]
                 self._reply(200, {})
 
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -230,20 +302,22 @@ def engine():
     e.srv.shutdown()
 
 
-def _live_cycle(tmp_path, engine, H=0, extra=()):
+def _live_cycle(tmp_path, engine, H=0, extra=(), url=None):
     src = tmp_path / "frag"
     for i in range(3):
         FMT.escribir_fragmento(src, i + 1, _fragment(1000, 20 + i, True, 100 * i, H))
     a = CV.argumentos(["--salida", str(tmp_path / "out"), "--pasos", "300",
                        "--lote", "2048", "--minimo", "50", "--lr", "0.03", *extra])
     (tmp_path / "out").mkdir()
-    ciclo = CV.Ciclo(a, tmp_path / "out", CV.Servidor(engine.url, [], clave="x"))
+    ciclo = CV.Ciclo(a, tmp_path / "out",
+                     CV.Servidor(url or engine.url, [], clave="x"))
     return ciclo, CV.Lector(src).nuevos()
 
 
 def test_service_read_from_engine_and_free_slot(tmp_path, engine):
     """The served version/slot come from /vivo/estado (also when the engine changes
-    it between cycles); the new weights go to the slot not in service."""
+    it between cycles); the new weights go to the slot not in service, loaded and
+    put in service with a single order."""
     ciclo, frs = _live_cycle(tmp_path, engine)
     assert (ciclo.ranura_serv, ciclo.version_serv, ciclo.serv) == (0, 0, None)
     w7 = FMT.cero(9)
@@ -251,12 +325,23 @@ def test_service_read_from_engine_and_free_slot(tmp_path, engine):
     engine.corrector = {"usar": 2, "ranuras": {"2": {
         "version": 7, "archivo": str(tmp_path / "v7.safetensors")}}}
     r = ciclo.correr(ciclo.agregar(frs))
-    assert r["decision"] == "cargado en la ranura 1", r
+    assert r["decision"].startswith("cargado en la ranura 1"), r
     assert r["version"] == ciclo.version_serv == 8 and ciclo.ranura_serv == 1
-    load, use = engine.posts[-2:]
-    assert load["ranura"] == 1 and load["version"] == 8
+    load = engine.posts[-1]
+    assert load["ranura"] == 1 and load["version"] == 8 and load["usar"] is True
     assert set(load["prueba"]) == {"nueva", "anterior", "filas", "margen"}
-    assert use == {"usar": 1} and engine.corrector["usar"] == 1
+    assert engine.corrector["usar"] == 1
+
+
+def test_version_follows_everything_the_engine_knows(tmp_path, engine):
+    """With slot 0 in service the next version is still above every version in the
+    slots and the history (never reused, never below 1)."""
+    engine.corrector = {"usar": 0, "ranuras": {"1": {"version": 4, "archivo": ""}},
+                        "historia": [{"que": "descartado", "version": 6}]}
+    ciclo, frs = _live_cycle(tmp_path, engine)
+    r = ciclo.correr(ciclo.agregar(frs))
+    assert r["decision"].startswith("cargado"), r
+    assert engine.posts[-1]["version"] == 7
 
 
 def test_failed_load_keeps_service_and_version(tmp_path, engine):
@@ -268,16 +353,46 @@ def test_failed_load_keeps_service_and_version(tmp_path, engine):
     assert r["version"] == 0 and engine.corrector["usar"] == 0
     engine.falla = None
     r = ciclo.correr(0)
-    assert r["decision"] == "cargado en la ranura 1", r
-    assert engine.posts[-2]["version"] == 1 and ciclo.version_serv == 1
-    assert isinstance(engine.posts[-2]["prueba"]["margen"], float)
+    assert r["decision"].startswith("cargado en la ranura 1"), r
+    assert engine.posts[-1]["version"] == 1 and ciclo.version_serv == 1
+    assert isinstance(engine.posts[-1]["prueba"]["margen"], float)
+
+
+def test_unreadable_served_weights_do_not_kill_the_cycle(tmp_path, engine):
+    ciclo, frs = _live_cycle(tmp_path, engine)
+    (tmp_path / "roto.safetensors").write_bytes(b"no es un safetensors")
+    engine.corrector = {"usar": 1, "ranuras": {"1": {
+        "version": 3, "archivo": str(tmp_path / "roto.safetensors")}}}
+    r = ciclo.correr(ciclo.agregar(frs))
+    assert r["decision"] == "estado ilegible: ValueError", r
+
+
+def test_restart_starts_from_the_served_layer(tmp_path, engine):
+    w = FMT.cero(11, escala=1.0)
+    w["w2"][:] = 0.25
+    FMT.escribir_pesos(tmp_path / "v5.safetensors", w, 5)
+    engine.corrector = {"usar": 1, "ranuras": {"1": {
+        "version": 5, "archivo": str(tmp_path / "v5.safetensors")}}}
+    ciclo, frs = _live_cycle(tmp_path / "a", engine)
+    ciclo.agregar(frs)
+    assert all(np.array_equal(ciclo.cand[k], w[k]) for k in w)
+    ciclo, frs = _live_cycle(tmp_path / "b", engine, extra=("--desde-cero",))
+    ciclo.agregar(frs)
+    assert not ciclo.cand["w2"].any()
+
+
+def test_state_block_parsing():
+    s = CV.servicio_de({"corrector": {
+        "usar": 0, "ranuras": {"0": {"version": 0}}, "tope": 2.5,
+        "captura": {"carpeta": "/c/x/20261216"}, "historia": [{"version": 9}]}},
+        lambda p: p.replace("/c", "/h"))
+    assert (s["tope"], s["carpeta"], s["version_max"]) == (2.5, "/h/x/20261216", 9)
 
 
 def test_other_group_rows_are_dropped(tmp_path):
     """Rows outside the live group carry stale x and g: they never reach training."""
     fr = _fragment(200, 4, True, 0, other_group=0.5)
-    FMT.escribir_fragmento(tmp_path, 1, fr)
-    pos = CV.posiciones(CV.juntar(CV.Lector(tmp_path).nuevos()))
+    pos, _ = _pos(tmp_path, fr)
     assert len(pos["p"]) == P * int((fr["meta"]["grupo"] == 0).sum())
 
 
@@ -299,11 +414,14 @@ def test_state_format_offline(tmp_path, estado, formato):
     assert (w["estado"], w["H"]) == ((4, 8) if estado else (0, 0))
 
 
-def test_state_layer_starts_at_zero():
+def test_state_layer_starts_at_zero(tmp_path):
+    pos, _ = _pos(tmp_path, _fragment(20, 6, True, 0, H=8))
     w = CV.inicial(0, 16, 4, 8)
-    z = np.ones((5, K, FMT.ENTRADA), np.float32)
-    h = np.ones((5, 8), np.float32)
-    assert w["A"].any() and not CV.g_de(w, z, 3.0, h).any()
+    assert w["A"].any() and not CV.g_de(w, pos).any()
+    w1 = FMT.cero(2, escala=1.0)
+    w1["w2"][:] = 0.3
+    wide = CV.ampliar(w1, 4, 8, 0)
+    np.testing.assert_allclose(CV.g_de(wide, pos), CV.g_de(w1, pos), atol=1e-6)
 
 
 def test_live_state_from_engine_and_hidden_cap(tmp_path, engine):
@@ -312,8 +430,92 @@ def test_live_state_from_engine_and_hidden_cap(tmp_path, engine):
     engine.corrector = {"usar": 0, "ranuras": {}, "estado_max": 4, "oculta_max": 64}
     ciclo, frs = _live_cycle(tmp_path, engine, H=8)
     r = ciclo.correr(ciclo.agregar(frs))
-    assert r["decision"] == "cargado en la ranura 1", r
+    assert r["decision"].startswith("cargado en la ranura 1"), r
     w = FMT.leer_pesos(pathlib.Path(r["archivo"]).read_bytes())
     assert (w["formato"], w["estado"], w["H"]) == (2, 4, 8)
     with pytest.raises(SystemExit):
         _live_cycle(tmp_path / "b", engine, extra=("--oculta", "128"))
+
+
+class _RealEngine:
+    """The engine's own order validator (``rutas._validar_corrector``) and
+    ``Corrector.orden`` / ``resumen`` behind HTTP: the bodies the trainer sends must
+    pass the real contract, not only the fake one."""
+
+    def __init__(self, estado=0, H=0):
+        os.environ.setdefault("TRITON_INTERPRET", "1")
+        from vllm.idiotsavant.vivo import rutas
+        from vllm.idiotsavant.vivo.corrector import Corrector
+        from vllm.idiotsavant.vivo.memoria import Memoria
+
+        mem = Memoria(4, P, 64, torch.device("cpu"), pares=256)
+        cfg = {"tope": 3.0, "largo_n": 64, "disco_gb": 1.0, "oculta": 64,
+               "estado": estado}
+        self.corr = Corrector(4, P, torch.device("cpu"), cfg, mem, False, H)
+        self.respuestas: list[tuple[int, dict]] = []
+        eng = self
+
+        class Hd(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _reply(self, code, body):
+                eng.respuestas.append((code, body))
+                data = json.dumps(body, default=str).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._reply(200, {"corrector": eng.corr.resumen()})
+
+            def do_POST(self):
+                n = int(self.headers["Content-Length"])
+                try:
+                    o = rutas._validar_corrector(json.loads(self.rfile.read(n)))
+                except ValueError as e:
+                    return self._reply(400, {"error": str(e)})
+                res = eng.corr.orden(o)
+                self._reply(400 if "rechazo" in res else 200, res)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hd)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+
+@pytest.mark.parametrize("H", [0, 8])
+def test_bodies_pass_the_real_engine_contract(tmp_path, monkeypatch, H):
+    """Load (with ``usar``) and discard orders go through the engine's validator and
+    order handler, in format 1 and in format 2. The engine only loads files under
+    its data folder (``VLLM_Q4_VIVO_DIR``'s parent): the weights go there."""
+    base = tmp_path / "borrador_vivo"
+    monkeypatch.setenv("VLLM_Q4_VIVO_DIR", str(base / "corridas"))
+    real = _RealEngine(estado=4 if H else 0, H=H)
+    try:
+        ciclo, frs = _live_cycle(base / "entreno", None, H=H, url=real.url)
+        r = ciclo.correr(ciclo.agregar(frs))
+        assert r["decision"].startswith("cargado en la ranura 1"), (r, real.respuestas)
+        assert real.corr.usar == 1 and real.corr.ranuras[1]["version"] == 1
+        assert real.corr.ranuras[1]["estado"] == (4 if H else 0)
+        ciclo.servidor.descartar({"nueva": 0.5, "anterior": 0.6, "filas": 10,
+                                  "margen": -0.1}, 2)
+        assert real.corr.descartados == 1
+    finally:
+        real.srv.shutdown()
+
+
+def test_row_cap_wins_over_the_engine_cap(tmp_path):
+    """The G stored per row (``META.tope``) is used; 0 means no data."""
+    if "tope" not in FMT.META.names:
+        pytest.skip("META without tope")
+    fr = _fragment(20, 7, True, 0)
+    fr["meta"]["tope"][:10] = 0.5
+    fr["meta"]["tope"][10:] = 0.0
+    pos, _ = _pos(tmp_path, fr, G=2.0)
+    w = FMT.cero(4, escala=1.0)
+    w["b2"][:] = 5.0
+    g = CV.g_de(w, pos)
+    rows = fr["meta"]["paso"][:10]
+    first = np.isin(pos["orden"] % 100_000, rows)
+    assert np.allclose(g[first], 0.5) and np.allclose(g[~first], 2.0)
