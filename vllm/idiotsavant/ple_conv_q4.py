@@ -16,8 +16,8 @@ anota al cargar. Con la llave prendida, lo que el kernel no puede hacer es error
 - un lote que mezcla decode sin especulacion y verificacion;
 - metadatos con otro dtype que int32.
 
-El arbol (``padre`` por fila y ``ventana`` del camino aceptado) ya esta en el kernel y
-en la emulacion; nadie lo pasa todavia (segunda etapa).
+El arbol (``padre`` por fila y ``ventana`` del camino aceptado) va, con VLLM_Q4_ARBOL
+(desactivada por defecto), por SK-98, la copia de SK-59: ``_arbol``.
 """
 
 from __future__ import annotations
@@ -43,6 +43,28 @@ def _k():
 
         _kernel = Kernel("sk59_ple_conv.cu", "sk59_ple_conv", warps=4)
     return _kernel
+
+
+_kernel98 = None
+
+
+def _arbol(spec: bool, R: int, dev: torch.device):
+    """(kernel, ventana, padre) de la verificacion: SK-98 (copia de SK-59) solo con
+    VLLM_Q4_ARBOL; con los padres y la ventana si el armado del paso los lleno, si no
+    NULL (la cadena). Sin la opcion o en decode, SK-59 con NULL."""
+    global _kernel98
+    from vllm.idiotsavant import arbol_q4
+
+    a = arbol_q4.placa(dev) if spec else None
+    if a is None:
+        return _k(), ctypes.c_uint64(0), ctypes.c_uint64(0)
+    if _kernel98 is None:
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        _kernel98 = Kernel("sk98_ple_conv.cu", "sk98_ple_conv", warps=4)
+    if not a.lleno:
+        return _kernel98, ctypes.c_uint64(0), ctypes.c_uint64(0)
+    return _kernel98, a.ventana[:R], a.padre_fila
 
 
 def comprobar(layer) -> None:
@@ -125,13 +147,14 @@ def conv(layer, inputs: torch.Tensor, output: torch.Tensor) -> bool:
             inicial = inicial[:R].view(torch.uint8)
     if R == 0:
         return True
-    _k().lanzar(
+    k, ventana, padre = _arbol(spec, R, inputs.device)
+    k.lanzar(
         (-(-D // 128), R),
         [inputs, ctypes.c_int64(inputs.stride(0)), output,
          ctypes.c_int64(output.stride(0)), estado, ctypes.c_int64(estado.stride(0)),
          ctypes.c_int64(estado.stride(1)), ctypes.c_int64(estado.stride(2)), w,
          _i32(qsl, "query_start_loc"), _i32(sidx, "indices de estado"),
-         sidx.stride(0), _i32(nacc, "num_accepted_tokens"), ctypes.c_uint64(0),
-         ctypes.c_uint64(0), inicial if inicial is not None else ctypes.c_uint64(0),
+         sidx.stride(0), _i32(nacc, "num_accepted_tokens"), ventana, padre,
+         inicial if inicial is not None else ctypes.c_uint64(0),
          R, D, maxl])
     return True

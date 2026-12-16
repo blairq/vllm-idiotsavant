@@ -9,6 +9,7 @@
 """
 
 import argparse
+import difflib
 import pathlib
 import re
 import sys
@@ -640,8 +641,11 @@ def test_el_codigo_de_la_candidata_no_cambio():
 ARBOL_BASE = "37a986e934"
 ARBOL_27B = ("arbol_borrador", "arbol_runner", "arbol_conv", "arbol_logprobs",
              "arbol_bad_words", "arbol_min_tokens", "gdn_cinta", "sk18_attn", "dcoco")
-# los kernels que hoy sirven la cadena del Qwen4 y su copia de arbol
-ARBOL_COPIAS = {"sk71_gdn_verif": "sk97_gdn_arbol"}
+# los kernels que hoy sirven la cadena del Qwen4: (su copia de arbol, el cambio de
+# nombre que lleva el original a la copia)
+ARBOL_COPIAS = {
+    "sk71_gdn_verif": ("sk97_gdn_arbol", "sk71_gdn_verif", "sk97_gdn_arbol"),
+    "sk59_ple_conv": ("sk98_ple_conv", "sk59_", "sk98_")}
 
 
 def test_arbol_q4_apagado_y_sin_tocar_el_27b():
@@ -656,7 +660,8 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     kernels = set(ARBOL_COPIAS)
     for n in ARBOL_27B:
         texto = (py / f"{n}.py").read_text()
-        for nuevo in ("arbol_q4", "VLLM_Q4_ARBOL", *ARBOL_COPIAS.values()):
+        copias = [c[0] for c in ARBOL_COPIAS.values()]
+        for nuevo in ("arbol_q4", "VLLM_Q4_ARBOL", *copias):
             assert nuevo not in texto, (n, nuevo)
         kernels |= set(re.findall(r"(\w+)\.cu\b", texto))
     cambiados = _git("diff", "--name-only", ARBOL_BASE).split()
@@ -665,16 +670,26 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
                or pathlib.Path(c).suffix == ".cu" and pathlib.Path(c).stem in kernels]
     assert not tocados, tocados
     cuda = py / "kernels" / "cuda"
-    for viejo, nuevo in ARBOL_COPIAS.items():
+    for viejo, (nuevo, de, a_) in ARBOL_COPIAS.items():
         a = (cuda / f"{viejo}.cu").read_text().splitlines()
-        b = (cuda / f"{nuevo}.cu").read_text().replace(nuevo, viejo).splitlines()
-        assert b[:4] == a[:4] and b[9:] == a[4:], nuevo
+        b = (cuda / f"{nuevo}.cu").read_text().replace(a_, de).splitlines()
+        # la copia es el original con otro nombre y lineas de comentario agregadas
+        ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+        for op, i1, i2, j1, j2 in ops:
+            assert op in ("equal", "insert"), (nuevo, op, a[i1:i2], b[j1:j2])
+            assert op == "equal" or all(x.startswith("//") for x in b[j1:j2]), nuevo
     gdn = (py / "gdn_sk70_q4.py").read_text()
     carga = gdn[gdn.index('d["arbol"] = arbol_q4.reservar('):]
     assert re.match(r'd\["arbol"\] = arbol_q4\.reservar\(pedidos, dev\)\n'
                     r' +if d\["arbol"\] is not None:\n +k97 = Kernel\("sk97_gdn_arbol',
                     carga)
     assert gdn.count("sk97_gdn_arbol") == 2
+    ple = (py / "ple_conv_q4.py").read_text()
+    assert ple.count("sk98_ple_conv") == 2
+    cuerpo = _cuerpo(ple, "_arbol")
+    assert re.search(r"a = arbol_q4\.placa\(dev\) if spec else None\n +if a is None:\n"
+                     r" +return _k\(\), ctypes\.c_uint64\(0\), ctypes\.c_uint64\(0\)",
+                     cuerpo)
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 81 |")]
     assert fila and "desactivada por defecto" in fila[0]
     assert "no romper el codigo que hace funcionar al 27b" in fila[0]

@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: Apache-2.0
+"""sk98_ple_conv (copia de SK-59 para el arbol reducido del Qwen4) en la placa.
+
+Que garantiza, contra sk59_ple_conv sin tocar (``padre`` y ``ventana`` nulos: cadena):
+
+- ``padre`` explicito con forma de cadena y ``ventana`` = las columnas r..r+8 que SK-59
+  toma de ``nacc`` dan los mismos bits (salida y estado) que SK-59 en cadena.
+- Arbol reducido (cadena 0..5, hojas 6 y 7 colgadas de 2 y 4): las filas de la cadena
+  dan los bits de SK-59 con la cadena de 6 filas y cada hoja los de la ultima fila de
+  SK-59 con la cadena de su camino, con la misma ventana.
+- El arbol reducido con una ventana de camino aceptado: salida a 1 ulp de ``sk59_emu``
+  y estado bit a bit (la tolerancia de SK-59: exp y division de fast-math).
+
+Como correr (por el panel, con la placa libre):
+    .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
+        tests/idiotsavant/test_sk98.py --fondo
+"""
+
+import os
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_sk59_gpu as g59  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="necesita GPU")
+
+E, D, MAXL, CAP = g59.E, g59.D, g59.MAXL, g59.CAP
+REDUCIDO = [-1, 0, 1, 2, 3, 4, 2, 4]
+
+
+def _camino(padre, hoja):
+    c = [hoja]
+    while padre[c[-1]] >= 0:
+        c.append(padre[c[-1]])
+    return c[::-1]
+
+
+@pytest.fixture(scope="module")
+def k59():
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    return Kernel("sk59_ple_conv.cu", "sk59_ple_conv", warps=4)
+
+
+@pytest.fixture(scope="module")
+def k98():
+    from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+    return Kernel("sk98_ple_conv.cu", "sk98_ple_conv", warps=4)
+
+
+def _datos(semilla, filas):
+    rng = np.random.default_rng(semilla)
+    return (g59._azar(rng, (filas, D)), g59._azar(rng, (D, 4), 0.5),
+            g59._azar(rng, (2, D, CAP)))
+
+
+def _qsl(n):
+    return np.array([0, n], np.int32)
+
+
+def test_cadena_explicita_igual_a_sk59(k59, k98):
+    x, w, estado = _datos(98, MAXL)
+    nacc = np.array([3], np.int32)
+    ven = np.arange(2, 2 + E.VEN, dtype=np.int32)[None]
+    a = g59._lanzar(k59, x, estado, w, [1], qsl=_qsl(MAXL), nacc=nacc)
+    b = g59._lanzar(k98, x, estado, w, [1], qsl=_qsl(MAXL), nacc=nacc, ventana=ven,
+                    padre=np.arange(-1, MAXL - 1, dtype=np.int32))
+    assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+
+
+def test_hoja_igual_a_sk59_con_la_cadena_de_su_camino(k59, k98):
+    x, w, estado = _datos(99, MAXL)
+    ven = np.array([E.ventana_siguiente([0, 2, 5])], np.int32)
+    y, _ = g59._lanzar(k98, x, estado, w, [1], qsl=_qsl(MAXL), ventana=ven,
+                       padre=np.array(REDUCIDO, np.int32))
+    yc, _ = g59._lanzar(k59, x[:6], estado, w, [1], qsl=_qsl(6),
+                        ventana=ven)
+    assert np.array_equal(y[:6], yc)
+    for hoja in (6, 7):
+        cam = _camino(REDUCIDO, hoja)
+        yh, _ = g59._lanzar(k59, x[cam], estado, w, [1], qsl=_qsl(len(cam)),
+                            ventana=ven)
+        assert np.array_equal(y[hoja], yh[-1]), hoja
+
+
+def test_arbol_reducido_contra_la_emulacion(k98):
+    x, w, estado = _datos(100, MAXL)
+    ven = np.array([E.ventana_siguiente([0, 1, 4])], np.int32)
+    args = dict(qsl=_qsl(MAXL), ventana=ven, padre=np.array(REDUCIDO, np.int32))
+    ref, ref_est = E.sk59_emu(x, estado, w, [1], maxl=MAXL, **args)
+    out, est = g59._lanzar(k98, x, estado, w, [1], **args)
+    assert g59._ulp(out, ref) <= 1.0 and np.array_equal(est, ref_est)

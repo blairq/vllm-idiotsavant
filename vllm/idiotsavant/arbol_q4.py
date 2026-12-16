@@ -33,6 +33,12 @@ class _Placa:
         self.camino = torch.cat([torch.arange(1, T, dtype=torch.int32),
                                  torch.zeros(1, dtype=torch.int32)]).to(dev).repeat(
             pedidos, 1).contiguous()
+        # SK-98 (= SK-59): padre local de cada fila del lote [pedidos * 8] y las 9
+        # columnas de la ventana del camino aceptado [pedidos, 9]. Solo se pasan con
+        # ``lleno`` (los escribio el armado del paso); si no, NULL: la cadena.
+        self.padre_fila = self.padre.view(-1)
+        self.ventana = torch.zeros(pedidos, 9, dtype=torch.int32, device=dev)
+        self.lleno = False
 
 
 _placas: dict[int, _Placa] = {}
@@ -47,3 +53,15 @@ def reservar(pedidos: int, dev: torch.device) -> _Placa | None:
     if i not in _placas:
         _placas[i] = _Placa(pedidos, torch.device(dev))
     return _placas[i]
+
+
+def placa(dev: torch.device) -> _Placa | None:
+    """Los buffers ya reservados de la placa (por la carga de SK-97); None sin la
+    opcion. Con la opcion y sin reservar es error: el arbol pide SK-71/SK-97."""
+    if not activo():
+        return None
+    p = _placas.get(torch.device(dev).index or 0)
+    if p is None:
+        raise RuntimeError("VLLM_Q4_ARBOL=1 pide VLLM_Q4_GDN_SK71=1 (SK-97 reserva "
+                           "los padres y el camino del arbol)")
+    return p
