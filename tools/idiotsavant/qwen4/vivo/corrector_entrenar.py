@@ -52,6 +52,14 @@ y otra para el resto. Filas ``TERMINOS`` por dominio, tramo y posicion: a_j real
 c_j, m_j = a_j / c_j, z_j, w_j, rechazos por puesto del correcto y «proponer el
 primero». Por grupo de posiciones (0, 1-2, 3-6), la diferencia de la aceptacion
 por propuesta contra cada referencia.
+``cuantilN`` (p. ej. ``cuantil0.5``): perdida pinball de nivel N entre p_i y q_i por
+candidato. ``--llenar MODELO``: dos capas por separado, ``pi`` (p_i > 0, entropia
+cruzada binaria) y ``v`` (log p_i donde p_i > 0), y q por la regla de llenar
+(``llenar``: ordenar por pi y dar v hasta completar 1) y su forma suave; filas
+COTA (con la p real, la regla tiene que dar c), PI y V. Filas ``P QWEN``: que tan
+casi determinista es la p del Qwen4 por dominio, tramo y posicion. Nota: ``acept``
+ya maximiza la aceptacion esperada sum min(p, q) sobre los datos, que es el
+mismo objetivo; ``llenar`` y ``cuantil`` son otras formas de llegar a esa q.
 ``--rechazos solo,3,10`` agrega entrenados (``--rechazos-modelos``, perdida
 ``--rechazos-perdida``) solo con los rechazos recuperables o con ese peso en
 ellos; filas ``GANADOS`` cuentan, contra ``sin`` y contra su base, cuantos
@@ -369,7 +377,32 @@ def perdida(lg, g, y, p=None, tipo: str = "ce", lam: float = 0.1, peso=None,
         obj = torch.log(p.clamp(min=1e-30)).clamp(min=PISO_LOG)
         err = (lq17.clamp(min=PISO_LOG) - obj) ** 2 * pm
         return (err.sum(-1) * wf).sum() / (pm.sum(-1) * wf).sum().clamp(min=1e-6)
+    if tipo in ("pi", "v"):
+        # por candidato sobre log q_16 (log_softmax del puntaje corregido): ``pi``
+        # entropia cruzada binaria de p > 0 con logit log q_i + g (g, la salida de
+        # fila, da el corrimiento); ``v`` error cuadratico de log p donde p > 0
+        # (recortados en PISO_LOG); candidatos registrados (primera aparicion)
+        z = torch.log_softmax(lg, -1)
+        if tipo == "pi":
+            z = z + g[:, None]
+        m = pm * peso[:, None]
+        if tipo == "pi":
+            obj = (p > 0).to(lg.dtype)
+            err = torch.nn.functional.binary_cross_entropy_with_logits(
+                z, obj, reduction="none")
+        else:
+            m = m * (p > 0).to(lg.dtype)
+            err = (z.clamp(min=PISO_LOG)
+                   - torch.log(p.clamp(min=1e-30)).clamp(min=PISO_LOG)) ** 2
+        return (err * m).sum() / m.sum().clamp(min=1e-6)
     q = torch.softmax(lg, -1)
+    if tipo.startswith("cuantil"):
+        # perdida pinball del nivel dado entre p_i y q_i por candidato registrado
+        nivel = float(tipo[len("cuantil"):])
+        dif = p - q
+        err = torch.maximum(nivel * dif, (nivel - 1.0) * dif)
+        m = pm * peso[:, None]
+        return (err * m).sum() / m.sum().clamp(min=1e-6)
     w = (p.sum(-1) > 0).to(q.dtype) * peso
     a = (torch.minimum(p, q).sum(-1) * w).sum() / w.sum().clamp(min=1e-6)
     if tipo in ("acept", "pasos"):
@@ -884,6 +917,120 @@ def terminos(d, caps, validas, P: int) -> dict:
     return out
 
 
+def llenar(pi: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Regla de llenar: con p_i = 0 (prob. 1 - pi_i) o p_i = v_i (prob. pi_i),
+    E[sum min(p_i, q_i)] = sum pi_i min(v_i, q_i) se maximiza ordenando por pi y
+    dando a cada uno q_i = v_i hasta completar 1 (el ultimo, lo que quede). Si
+    sum v < 1, lo que sobra va al de mayor pi. [m, 16] -> q [m, 16]."""
+    orden = np.argsort(-pi, -1, kind="stable")
+    vs = np.take_along_axis(np.maximum(v, 0.0), orden, -1)
+    antes = np.cumsum(vs, -1) - vs
+    qs = np.clip(np.minimum(vs, 1.0 - antes), 0.0, None)
+    qs[:, 0] += np.maximum(1.0 - qs.sum(-1), 0.0)
+    q = np.empty_like(qs)
+    np.put_along_axis(q, orden, qs, -1)
+    return q
+
+
+def p_qwen(d, caps, validas, P: int) -> dict:
+    """Que tan «casi determinista» es la p del Qwen4 (con sus filtros) sobre los 16,
+    por dominio, tramo y posicion: candidatos con p > 0, p maxima, entropia de p
+    renormalizada en los 16 (nats), fraccion con p maxima >= 0,9 y >= 0,99 y con un
+    solo candidato con p > 0."""
+    out: dict = {}
+    for dom, m in ((caps[0], d["captura"] == 0), ("resto", d["captura"] != 0)):
+        sel = np.flatnonzero(m & validas)
+        j = d["j"][sel].astype(np.int64)
+        t = d["tramo"][sel].astype(np.int64)
+        ver = d["verificada"][sel] & (j < d["n_prop"][sel])
+        p = p_registrada(d["cand_lp"][sel], d["cand"][sel])
+        cnt = (p > 0).sum(-1)
+        mx = p.max(-1)
+        c = p.sum(-1)
+        pn = p / np.maximum(c, 1e-30)[:, None]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ent = -np.where(pn > 0, pn * np.log(pn), 0.0).sum(-1)
+        for it, tn in enumerate(TRAMOS):
+            for jj in range(P):
+                s_ = ver & (t == it) & (j == jj)
+                if not s_.any():
+                    continue
+                x = {"n": int(s_.sum()), "con_p": float(cnt[s_].mean()),
+                     "uno_solo": float((cnt[s_] == 1).mean()),
+                     "p_max": float(mx[s_].mean()),
+                     "entropia": float(ent[s_ & (c > 0)].mean()),
+                     "max_09": float((mx[s_] >= 0.9).mean()),
+                     "max_099": float((mx[s_] >= 0.99).mean())}
+                out[f"{dom}/{tn}/{jj}"] = x
+                _fila(f"P QWEN {dom} {tn} j{jj}: n {x['n']}; con p > 0 "
+                      f"{x['con_p']:.2f} (uno solo {x['uno_solo']:.4f}); p max "
+                      f"{x['p_max']:.4f}; entropia {x['entropia']:.3f}; p max >= 0,9 "
+                      f"{x['max_09']:.4f}, >= 0,99 {x['max_099']:.4f}")
+    return out
+
+
+def variantes_llenar(a, Te, Tv, Sv, b0, P, beta, ini_, nom_p, variantes,
+                     pn_base) -> dict:
+    """Entrena por separado pi (¿p_i > 0?) y v (p_i si p_i > 0) con el modelo
+    ``--llenar`` y arma q por la regla de llenar (``llenar``) y su forma suave q_i
+    prop. v_i sigmoid((pi_i - 0,5) / 0,1). La q va a las metricas como puntaje
+    log(q) tau T, asi que pasa por los filtros del servidor como cualquier otra.
+    Filas COTA (con la p real: a maxima = c y la de llenar con pi y v perfectos),
+    PI (acierto y calibracion) y V (error de log v)."""
+    bb = [0.0] * NT if ini_ == "cero" else beta
+    esc = Sv["esc"][:, None]
+    mods = {}
+    for per in ("pi", "v"):
+        mod = crear(a.llenar, P, bb, a.oculta, b0, a.semilla, a.dispositivo,
+                    ESCALA[ini_])
+        entrenar(mod, Te, a.pasos, a.lote, a.lr, a.semilla, tipo=per)
+        mods[per] = predecir(mod, Tv)
+    dl, pn = mods["pi"]
+    with np.errstate(divide="ignore"):
+        zpi = _log_softmax((Sv["s"] + dl) / esc) + np.log(pn / (1 - pn))[:, None]
+    pi = 1.0 / (1.0 + np.exp(-zpi))
+    v = np.exp(_log_softmax((Sv["s"] + mods["v"][0]) / esc))
+    out: dict = {}
+    for nom, q in (("llenar", llenar(pi, v)),
+                   ("llenar_suave", v / (1.0 + np.exp(-(pi - 0.5) / 0.1)))):
+        q = q / np.maximum(q.sum(-1, keepdims=True), 1e-30)
+        variantes[f"{a.llenar}_{nom}_{ini_}"] = (
+            np.log(np.maximum(q, 1e-12)) * esc, pn_base)
+    p = Sv["p"].astype(np.float64)
+    ok = Sv["pfull"][:, None] & (Sv["pm"] > 0)
+    q_perf = llenar((p > 0).astype(np.float64), p)
+    a_perf = np.minimum(p, q_perf).sum(-1)
+    q_sin = np.exp(_log_softmax(Sv["s"] / esc))
+    for t, tn in enumerate([*TRAMOS, "todos"]):
+        st = Sv["pfull"] & ((Sv["tramo"] == t) if tn != "todos" else True)
+        if not st.any():
+            continue
+        c = p[st].sum(-1)
+        x = {"c": float(c.mean()), "llenar_perfecto": float(a_perf[st].mean()),
+             "dif_max": float(np.abs(a_perf[st] - c).max())}
+        so = ok & st[:, None]
+        obj = p[so] > 0
+        pr = pi[so]
+        x["pi_acierto"] = float(((pr > 0.5) == obj).mean())
+        x["pi_base"] = float(obj.mean())
+        x["pi_ece"] = _ece(pr, obj.astype(np.float64))
+        sv_ = so & (p > 0)
+        lp = np.maximum(np.log(np.maximum(p[sv_], 1e-300)), PISO_LOG)
+        x["v_err_log"] = float(np.abs(np.maximum(np.log(np.maximum(v[sv_], 1e-300)),
+                                                 PISO_LOG) - lp).mean())
+        x["sin_err_log"] = float(np.abs(np.maximum(np.log(np.maximum(
+            q_sin[sv_], 1e-300)), PISO_LOG) - lp).mean())
+        out[tn] = x
+        _fila(f"{nom_p} COTA {tn}: a maxima con la p real (c) {x['c']:.4f}; llenar "
+              f"con pi y v perfectos {x['llenar_perfecto']:.4f} (max |dif| "
+              f"{x['dif_max']:.2g})")
+        _fila(f"{nom_p} PI {tn}: acierto {x['pi_acierto']:.4f} (fraccion con p > 0 "
+              f"{x['pi_base']:.4f}); calibracion ece {x['pi_ece']:.4f}; V {tn}: "
+              f"|log v - log p| {x['v_err_log']:.3f} (borrador sin empujon "
+              f"{x['sin_err_log']:.3f})")
+    return out
+
+
 def recuperables(d, sel, j) -> np.ndarray:
     """Rechazos recuperables: la posicion del rechazo (j = n_acept, dentro de lo
     propuesto, verificada) con el correcto entre los 16."""
@@ -1102,6 +1249,9 @@ def main(argv=None) -> None:
     ap.add_argument("--por-posicion-perdidas", default="",
                     help="perdidas con capa propia para la posicion 0 y otra para "
                          "el resto (variante _p0), p. ej. 'pasos'")
+    ap.add_argument("--llenar", default="", choices=("", "lineal", "mlp"),
+                    help="variantes llenar y llenar_suave con ese modelo para pi y v"
+                         " (vacio: no)")
     ap.add_argument("--apilada", default="", choices=("", "lineal", "mlp"),
                     help="corrector apilado de dos etapas y dos vueltas con ese modelo"
                          " (vacio: no)")
@@ -1151,7 +1301,7 @@ def main(argv=None) -> None:
         if x not in ESCALA:
             raise SystemExit(f"--inicios: {x}?")
     for x in perdidas:
-        if x not in PERDIDAS:
+        if x not in PERDIDAS and not x.startswith("cuantil"):
             raise SystemExit(f"--perdidas: {x}?")
     sal = ruta.parent / "entrenos" / a.nombre
     sal.mkdir(parents=True, exist_ok=True)
@@ -1199,6 +1349,7 @@ def main(argv=None) -> None:
             _fila(f"P REGISTRADA {cap} {tn}: {x['n']} verificadas; los 16 "
                   f"completos {x['completa']:.4f}, alguno {x['alguna']:.4f}")
     informe["terminos"] = terminos(d, caps, validas, P)
+    informe["p_qwen"] = p_qwen(d, caps, validas, P)
     for nom_p, m_e, m_v in particiones(a, caps, d):
         m_e = m_e & validas & (d["verificada"] | a.con_texto)
         m_v = m_v & validas
@@ -1318,6 +1469,9 @@ def main(argv=None) -> None:
                     variantes[nom] = (Sv["s"] + dl, pn)
                     _fila(f"{nom_p} {nom}: dos capas (j = 0 y j > 0) de {a.pasos} "
                           f"pasos en {time.time() - t1:.0f} s")
+        if a.llenar:
+            rep["llenar"] = variantes_llenar(a, Te, Tv, Sv, b0, P, beta, inicios[0],
+                                             nom_p, variantes, pn_base)
         if a.apilada:
             ini_ = a.apilada_inicio or inicios[0]
             rep["apilada"] = apilada(a, d, se, Te, Tv, Sv, b0, P, beta, ini_, nom_p,
@@ -1332,10 +1486,16 @@ def main(argv=None) -> None:
             if k.startswith("apilada2_"):
                 refs[k] = ("sin", "beta", "beta_T", "beta_tauT",
                            "apilada1_" + k[len("apilada2_"):])
-            elif "_pasos_" in k:
-                ra = k.replace("_pasos_", "_acept_").removesuffix("_p0")
-                if ra in variantes:
-                    refs[k] = ("sin", "beta", "beta_T", "beta_tauT", ra)
+            elif k not in refs and "_acept_" not in k:
+                # contra el modelo acept del mismo tipo y base, si esta
+                partes = k.split("_", 2)
+                if len(partes) == 3:
+                    base = max((b for b in ESCALA if partes[2] == b
+                                or partes[2].startswith(b + "_")), key=len,
+                               default=None)
+                    ra = f"{partes[0]}_acept_{base}"
+                    if base and ra in variantes:
+                        refs[k] = ("sin", "beta", "beta_T", "beta_tauT", ra)
         for k, M in Ms.items():
             r = None
             for rn in refs.get(k, ("sin", "beta", "beta_T", "beta_tauT")):

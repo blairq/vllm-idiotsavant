@@ -241,6 +241,40 @@ def test_beta_times_t_base():
     np.testing.assert_allclose(dl, want * S["en"], rtol=1e-6)
 
 
+def test_fill_rule_by_hand():
+    """Fill rule: sort by pi, give each candidate q = v until the sum reaches 1
+    (the last one gets what is left); leftover mass goes to the highest pi. With
+    the true p (pi = 1 where p > 0, v = p) the acceptance equals the p mass."""
+    q = CE.llenar(np.array([[0.9, 0.5, 0.2, 0.1]]),
+                  np.array([[0.5, 0.3, 0.4, 0.1]]))
+    np.testing.assert_allclose(q, [[0.5, 0.3, 0.2, 0.0]])
+    q = CE.llenar(np.array([[0.2, 0.8]]), np.array([[0.3, 0.4]]))
+    np.testing.assert_allclose(q, [[0.3, 0.7]])
+    rng = np.random.default_rng(9)
+    p = rng.dirichlet(np.ones(K), 50) * rng.uniform(0.5, 1.0, (50, 1))
+    p[p < 0.03] = 0.0
+    q = CE.llenar((p > 0).astype(float), p)
+    np.testing.assert_allclose(q.sum(-1), 1.0)
+    np.testing.assert_allclose(np.minimum(p, q).sum(-1), p.sum(-1), atol=1e-12)
+
+
+def test_pi_v_quantile_losses_train():
+    """The per-candidate losses (``pi``, ``v``, ``cuantil0.5``) go down when
+    training on rows whose registered p carries the list push."""
+    d, lg = _synthetic_set(8000, 2, (0.5, 1.5, 2.5), 0.0, 10)
+    lp = lg - lg.max(-1, keepdims=True)
+    lp = lp - np.log(np.exp(lp).sum(-1, keepdims=True))
+    lp[np.exp(lp) < 0.01] = -np.inf          # filtered by the target
+    d["cand_lp"] = lp.astype(np.float32)
+    d["cand"] = np.tile(np.arange(K), (len(lg), 1))
+    S = CE.senales(d, np.arange(8000))
+    for loss in ("pi", "v", "cuantil0.5"):
+        m = CE.crear("mlp", 2, [0.0] * 3, 8, np.zeros(6, np.float32), 0, "cpu")
+        hist = CE.entrenar(m, CE._tensores(S, d["y"], "cpu"), 300, 2048, 0.05, 0,
+                           tipo=loss)
+        assert hist[-1] < hist[0], (loss, hist)
+
+
 def test_position_value_matches_equation():
     """w_j times the probability of reaching j is the derivative of tokens per
     step, 1 + sum_k prod_{j<=k} a_j, with respect to a_j."""
