@@ -25,7 +25,8 @@ contenedor del dashboard.
 uso (``~/Proyectos/spark-dashboard``; limpia y, con ``--commit``, en ese commit, si no
 no hace nada) corre ``ai rebuild spark dashboard``; salida en un adjunto con las
 lineas que podrian tener una clave tapadas. Filas: ``arbol`` (commit), ``rebuild``,
-``contenedor`` (sano, hasta 5 min), ``healthz`` y ``lista``: la historia del borrador
+``contenedor`` (sano, hasta 5 min), ``healthz`` (200), ``frontend`` (los
+``assets/*.js`` servidos tienen «Lista de tokens») y ``lista``: la historia del borrador
 vivo (``/api/borrador-vivo/historia``, solo GET) trae el bloque ``memoria`` y su
 ``tope`` es ``--tope-esperado``. No toca el compose, el ``.env`` ni el engine.
 """
@@ -56,6 +57,8 @@ DASHBOARD = pathlib.Path("~/Proyectos/spark-dashboard").expanduser()
 CONTENEDOR = "spark-dashboard"
 URL_DASHBOARD = "http://172.20.0.231:3000"
 ENGINE_DASHBOARD = "http://vllm-server:8320"
+# texto de la seccion de la lista en el tab del borrador vivo
+TEXTO_TAB = "Lista de tokens"
 
 
 def fila(texto: str) -> None:
@@ -156,9 +159,27 @@ def _git(arbol: pathlib.Path, *args: str) -> str:
                           text=True).stdout.strip()
 
 
-def _get_json(url: str, tope: float = 10.0):
+def _get_texto(url: str, tope: float = 10.0) -> tuple[int, str]:
     with urllib.request.urlopen(url, timeout=tope) as r:  # noqa: S310 - IP fija
-        return r.status, json.loads(r.read().decode() or "null")
+        return r.status, r.read().decode(errors="replace")
+
+
+def _get_json(url: str, tope: float = 10.0):
+    st, texto = _get_texto(url, tope)
+    return st, json.loads(texto or "null")
+
+
+def _frontend_con(url: str, texto: str) -> tuple[bool, str]:
+    """Si el frontend servido (los ``assets/*.js`` que carga ``index.html``)
+    contiene ``texto``."""
+    _, html = _get_texto(f"{url}/")
+    scripts = re.findall(r'src="(/assets/[^"]+\.js)"', html)
+    if not scripts:
+        return False, "index.html sin assets/*.js"
+    for s in scripts:
+        if texto in _get_texto(f"{url}{s}", 30.0)[1]:
+            return True, s
+    return False, ", ".join(scripts)
 
 
 def _estado_contenedor() -> str:
@@ -226,11 +247,21 @@ def reconstruir(a: argparse.Namespace) -> int:
         est = _estado_contenedor()
     fila(f"contenedor   ok  {CONTENEDOR}: {est}")
     try:
-        st, _ = _get_json(f"{a.url}/healthz")
-    except (OSError, ValueError) as e:
+        st, cuerpo = _get_texto(f"{a.url}/healthz")
+    except OSError as e:
         fila(f"healthz      MAL {type(e).__name__}: {e}")
         return 1
-    fila(f"healthz      {'ok ' if st == 200 else 'MAL'} {st}")
+    fila(f"healthz      {'ok ' if st == 200 else 'MAL'} {st} {cuerpo.strip()[:60]}")
+    if st != 200:
+        return 1
+    try:
+        hay, donde = _frontend_con(a.url, TEXTO_TAB)
+    except OSError as e:
+        hay, donde = False, f"{type(e).__name__}: {e}"
+    fila(f"frontend     {'ok ' if hay else 'MAL'} «{TEXTO_TAB}» "
+         f"{'en' if hay else 'no esta en'} {donde}")
+    if not hay:
+        return 1
 
     # la historia del borrador vivo con el bloque de la lista (hasta 3 min: la
     # primera ventana se cierra 5 s despues de la primera lectura)
