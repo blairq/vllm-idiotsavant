@@ -241,6 +241,46 @@ def test_beta_times_t_base():
     np.testing.assert_allclose(dl, want * S["en"], rtol=1e-6)
 
 
+def test_beta_times_tau_t_base():
+    """With scale ``tauT`` the untrained corrector's push is beta in log q units
+    in every row (beta * tau * T added to the score, then divided by tau * T)."""
+    d, _ = _synthetic_set(300, 2, (1.0, 1.0, 2.0), 0.1, 5)
+    d["temp"] = np.full(300, 0.5, np.float32)
+    d["tau"] = np.full(300, 0.4, np.float32)
+    S = CE.senales(d, np.arange(300))
+    m = CE.crear("lineal", 2, [1.0, 1.0, 2.0], 8, np.zeros(6, np.float32), 0,
+                 "cpu", "tauT")
+    dl, _ = CE.predecir(m, CE._tensores(S, d["y"], "cpu"))
+    want = np.asarray([1.0, 1.0, 2.0], np.float32)[S["tramo"]][:, None] * S["en"]
+    np.testing.assert_allclose(dl / S["esc"][:, None], want, rtol=1e-5)
+
+
+def test_stacked_corrector_runs():
+    """The two-stage, two-round stacked corrector trains on disjoint request
+    halves and adds both rounds as variants with one score per candidate."""
+    d, lg = _synthetic_set(4000, 2, (0.5, 1.5, 2.5), 0.0, 6)
+    lp = lg - lg.max(-1, keepdims=True)
+    d["cand_lp"] = (lp - np.log(np.exp(lp).sum(-1, keepdims=True))).astype(
+        np.float32)
+    d["cand"] = np.tile(np.arange(K), (len(lg), 1))
+    d["pedido"] = np.arange(4000) // 100
+    se, sv = np.arange(3000), np.arange(3000, 4000)
+    Se, Sv = CE.senales(d, se), CE.senales(d, sv)
+    Te = CE._tensores(Se, d["y"][se], "cpu")
+    Tv = CE._tensores(Sv, d["y"][sv], "cpu")
+    a = types.SimpleNamespace(semilla=0, apilada="mlp", oculta=8, pasos=50,
+                              lote=512, lr=0.05, lambda_ce=0.1,
+                              dispositivo="cpu", apilada_prediccion="kl")
+    var: dict = {}
+    rep = CE.apilada(a, d, se, Te, Tv, Sv, np.zeros(6, np.float32), 2,
+                     [1.0, 1.0, 2.0], "beta_tauT", "t", var)
+    assert set(var) == {"apilada1_acept_beta_tauT", "apilada2_acept_beta_tauT"}
+    assert rep["mitad1"] + rep["mitad2"] == len(se)
+    for sp, pn in var.values():
+        assert sp.shape == (len(sv), K) and np.isfinite(sp).all()
+        assert pn.shape == (len(sv),)
+
+
 def test_acceptance_helpers():
     p = np.log(np.full((1, K), 1.0 / K))
     cand = np.arange(K)[None]

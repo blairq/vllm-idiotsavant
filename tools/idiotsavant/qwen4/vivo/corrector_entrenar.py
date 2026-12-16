@@ -105,9 +105,12 @@ Por paso y por pedido con borrador (P = 7 posiciones, 16 candidatos):
 Evaluacion (en pedidos no vistos; particion por PEDIDO via capturas)
 --------------------------------------------------------------------
 Variantes: ``sin`` (delta 0), ``beta`` (empujon fijo ``--beta``), ``beta_T`` (el
-mismo multiplicado por la T de la fila: parejo en log q), ``servido`` (s_sin + el
+mismo multiplicado por la T de la fila), ``beta_tauT`` (por tau T: igual a beta en
+log q en todas las filas; tambien como base de los entrenados), ``servido`` (s_sin + el
 empujon servido ya penalizado: lo que sorteo el servidor, solo capturas con
-memoria) y los entrenados ``MODELO_PERDIDA_BASE``. Las filas ``inicial - beta`` e
+memoria) y los entrenados ``MODELO_PERDIDA_BASE``. Con ``--apilada MODELO``, el corrector
+apilado (``apilada1_acept_BASE`` y, con una vuelta mas, ``apilada2_acept_BASE``;
+ver ``apilada``). Las filas ``inicial - beta`` e
 ``inicial - beta_T`` (el corrector sin entrenar contra su base) tienen que dar 0.
 Particiones: por captura (Pagoda -> resto y al reves) y, salvo
 ``--sin-mitades``, mitad de los pedidos -> la otra mitad dentro de Pagoda y dentro
@@ -252,10 +255,15 @@ def _modulo():
 
     class Corrector(nn.Module):
         def __init__(self, tipo: str, P: int, beta, oculta: int = 16,
-                     por_t: bool = False) -> None:
+                     por_t=False, extra: int = 0) -> None:
             super().__init__()
+            # escala del empujon fijo: "" (beta), "T" (beta T) o "tauT" (beta tau T)
+            por_t = {True: "T", False: ""}.get(por_t, por_t)
+            if por_t not in ("", "T", "tauT"):
+                raise ValueError(f"escala {por_t}?")
             self.tipo, self.P, self.oculta, self.por_t = tipo, P, oculta, por_t
-            F, C = len(SENALES), NT * P
+            self.extra = extra
+            F, C = len(SENALES) + extra, NT * P
             self.register_buffer("beta", torch.tensor(beta, dtype=torch.float32))
             if tipo == "lineal":
                 self.W = nn.Parameter(torch.zeros(C, F))
@@ -283,12 +291,15 @@ def _modulo():
             DESPUES de dividir por tau T: sus senales (lq_sin, masa) ya estan en
             esa escala, y sumado antes su efecto cambiaria con T (con lo aprendido
             a T = 1, en pedidos a T = 0,3 el termino de lq_sin daba vuelta el orden
-            del borrador). Con ``por_t`` el empujon fijo va multiplicado por la T
-            de la fila (parejo en log q: beta / tau)."""
+            del borrador). Con ``por_t`` "T" el empujon fijo va multiplicado por la T
+            de la fila (en log q: beta / tau); con "tauT", por tau T (en log q:
+            beta, parejo en todas las filas)."""
             esc = b["esc"][:, None]
             base = self.beta[b["tramo"]][:, None] * b["en"]
-            if self.por_t:
+            if self.por_t == "T":
                 base = base * b["temp"][:, None]
+            elif self.por_t == "tauT":
+                base = base * esc
             ap = self.aprendido(b["X"], b["ctx"], b["tramo"], b["j"])
             lg = (b["s"] + base) / esc + ap
             g = self.b0[b["ctx"]] + b["R"] @ self.u
@@ -299,6 +310,8 @@ def _modulo():
 
 PERDIDAS = ("ce", "acept", "mezcla", "kl", "valor")
 PISO_LOG = -12.0
+# escala del empujon fijo por base: beta, beta T o beta tau T (parejo en log q)
+ESCALA = {"cero": "", "beta": "", "beta_T": "T", "beta_tauT": "tauT"}
 
 
 def perdida(lg, g, y, p=None, tipo: str = "ce", lam: float = 0.1, peso=None,
@@ -368,11 +381,11 @@ def tasa_ninguno(y: np.ndarray, ctx: np.ndarray, C: int) -> np.ndarray:
 
 
 def crear(tipo: str, P: int, beta, oculta: int, b0: np.ndarray, semilla: int,
-          disp: str, por_t: bool = False):
+          disp: str, por_t=False, extra: int = 0):
     import torch
 
     torch.manual_seed(semilla)
-    m = _modulo()(tipo, P, beta, oculta, por_t)
+    m = _modulo()(tipo, P, beta, oculta, por_t, extra)
     with torch.no_grad():
         m.b0.copy_(torch.from_numpy(b0))
     return m.to(disp)
@@ -651,6 +664,99 @@ def prediccion_valor(d, sv, S, variantes: dict, nom_p: str) -> dict:
     return out
 
 
+def _salida_capa(mod, T):
+    """(log q_16, entropia / log 16, q maxima) de una capa sobre ``T``."""
+    dl, _ = predecir(mod, T)
+    s, esc = T["s"].cpu().numpy(), T["esc"].cpu().numpy()
+    lq = _log_softmax((s + dl) / esc[:, None])
+    q = np.exp(lq)
+    return lq, -(q * lq).sum(-1) / np.log(K), q.max(-1)
+
+
+def _rasgos(salidas, dif: bool) -> np.ndarray:
+    """Senales nuevas [m, 16, e] desde salidas de capas: por candidato su log q
+    (recortado y / 10, como lq_sin) y, con ``dif``, la diferencia de las dos; por
+    posicion la entropia y el maximo de cada una (repetidos en los 16)."""
+    cols = [np.maximum(lq, -30.0) / 10.0 for lq, _, _ in salidas]
+    if dif:
+        cols.append(cols[0] - cols[1])
+    for _, ent, mx in salidas:
+        cols += [np.repeat(ent[:, None], K, 1), np.repeat(mx[:, None], K, 1)]
+    return np.stack(cols, -1).astype(np.float32)
+
+
+def _con_extra(T: dict, Xe: np.ndarray | None) -> dict:
+    import torch
+
+    if Xe is None:
+        return T
+    t = dict(T)
+    t["X"] = torch.cat([T["X"], torch.from_numpy(Xe).to(T["X"].device)], -1)
+    return t
+
+
+def apilada(a, d, se, Te, Tv, Sv, b0, P, beta, ini_, nom_p, variantes) -> dict:
+    """Corrector apilado. Etapa 1: dos capas sobre las mismas senales, una
+    entrenada a predecir la p del Qwen4 (``--apilada-prediccion``, ``kl`` por
+    defecto) y otra a aceptar (``acept``), con la primera mitad de los pedidos de
+    entrenamiento. Etapa 2: una capa con las senales mas las salidas de las dos
+    (por candidato los dos log q y su diferencia; por posicion entropia y maximo de
+    cada una), entrenada a aceptar con la otra mitad (salidas de la etapa 1 fuera
+    de muestra). Segunda vuelta: las dos de la etapa 1 de nuevo (mitad 1) con la
+    salida de la etapa 2 como senal mas (log q, entropia, maximo; en la mitad 1 la
+    etapa 2 esta fuera de muestra), y otra etapa 2 (mitad 2) sobre ellas. La salida
+    de la etapa 2 que entra en la mitad 2 de la segunda vuelta es en muestra.
+    Agrega ``apilada1_acept_BASE`` y ``apilada2_acept_BASE`` a ``variantes``."""
+    import torch
+
+    rng = np.random.default_rng(a.semilla + 1)
+    peds = rng.permutation(np.unique(d["pedido"][se]))
+    m1 = np.isin(d["pedido"][se], peds[:len(peds) // 2])
+    dev = Te["y"].device
+    T1 = _tomar(Te, torch.from_numpy(np.flatnonzero(m1)).to(dev))
+    T2 = _tomar(Te, torch.from_numpy(np.flatnonzero(~m1)).to(dev))
+    bb = [0.0] * NT if ini_ == "cero" else beta
+    t0 = time.time()
+
+    def capa(per, T, extra):
+        mod = crear(a.apilada, P, bb, a.oculta, b0, a.semilla, a.dispositivo,
+                    ESCALA[ini_], extra)
+        entrenar(mod, T, a.pasos, a.lote, a.lr, a.semilla, tipo=per,
+                 lam=a.lambda_ce)
+        return mod
+
+    def de_ab(A, B, T, ce=None):
+        T_ = _con_extra(T, ce)
+        return _rasgos([_salida_capa(A, T_), _salida_capa(B, T_)], True)
+
+    pred = a.apilada_prediccion
+    A = capa(pred, T1, 0)
+    B = capa("acept", T1, 0)
+    F2, Fv = de_ab(A, B, T2), de_ab(A, B, Tv)
+    Cm = capa("acept", _con_extra(T2, F2), F2.shape[-1])
+    dl, pn = predecir(Cm, _con_extra(Tv, Fv))
+    n1 = f"apilada1_acept_{ini_}"
+    variantes[n1] = (Sv["s"] + dl, pn)
+    # segunda vuelta
+    F1 = de_ab(A, B, T1)
+    c1 = _rasgos([_salida_capa(Cm, _con_extra(T1, F1))], False)
+    c2 = _rasgos([_salida_capa(Cm, _con_extra(T2, F2))], False)
+    cv = _rasgos([_salida_capa(Cm, _con_extra(Tv, Fv))], False)
+    A2 = capa(pred, _con_extra(T1, c1), c1.shape[-1])
+    B2 = capa("acept", _con_extra(T1, c1), c1.shape[-1])
+    F2b, Fvb = de_ab(A2, B2, T2, c2), de_ab(A2, B2, Tv, cv)
+    C2 = capa("acept", _con_extra(T2, F2b), F2b.shape[-1])
+    dl, pn = predecir(C2, _con_extra(Tv, Fvb))
+    n2 = f"apilada2_acept_{ini_}"
+    variantes[n2] = (Sv["s"] + dl, pn)
+    seg = time.time() - t0
+    _fila(f"{nom_p} apilada ({a.apilada}, prediccion {pred}, base {ini_}): 6 capas "
+          f"de {a.pasos} pasos en {seg:.0f} s; mitades de entrenamiento "
+          f"{int(m1.sum())} y {int((~m1).sum())} posiciones")
+    return {"modelo": a.apilada, "prediccion": pred, "base": ini_,
+            "mitad1": int(m1.sum()), "mitad2": int((~m1).sum()), "segundos": seg}
+
+
 def recuperables(d, sel, j) -> np.ndarray:
     """Rechazos recuperables: la posicion del rechazo (j = n_acept, dentro de lo
     propuesto, verificada) con el correcto entre los 16."""
@@ -668,7 +774,7 @@ def ganados_perdidos(d, sv, S, Ms: dict, nom_p: str) -> dict:
         & (d["y"][sv] < NINGUNO)
     out: dict = {}
     for k, M in Ms.items():
-        if k in ("sin", "beta", "beta_T", "servido"):
+        if k in ("sin", "beta", "beta_T", "beta_tauT", "servido"):
             continue
         base = k.split("_", 2)[2].split("_r")[0]
         refs = ["sin"] + ([base] if base != "cero" else [])
@@ -799,14 +905,15 @@ def guardar(modelo, ruta: pathlib.Path, extra: dict) -> None:
         "senales": list(SENALES), "senales_fila": list(SENALES_FILA),
         "normalizacion": NORMALIZACION, "tramos": list(TRAMOS),
         "contexto": "c = tramo * P + j", "beta_fijo": modelo.beta.tolist(),
-        "beta_por_T": modelo.por_t,
-        "logit": ("(s_sin + beta[tramo] * T * en_lista) / (tau * T) + g(x)"
-                  if modelo.por_t else
-                  "(s_sin + beta[tramo] * en_lista) / (tau * T) + g(x)"),
+        "beta_por": modelo.por_t or "1",
+        "logit": "(s_sin + beta[tramo] * " + {"": "", "T": "T * ", "tauT":
+                                              "tau * T * "}[modelo.por_t]
+                 + "en_lista) / (tau * T) + g(x)",
+        "senales_extra": modelo.extra,
         "g": ("sum_f W[c, f] x_f" if modelo.tipo == "lineal" else
               "relu(l1([x, onehot(tramo), onehot(j)])) @ w2"),
-        "puntaje": "en el recorrido: s + beta * (T si beta_por_T) * en + tau * T * "
-                   "g(x), con s penalizado, antes de filtros y tau",
+        "puntaje": "en el recorrido: s + beta * beta_por * en + tau * T * g(x), "
+                   "con s penalizado, antes de filtros y tau",
         "ninguno": "sigmoid(b0[c] + u . senales_fila)",
         "tensores": {k: list(v.shape) for k, v in t.items()}, **extra}
     ruta.with_suffix(".json").write_text(json.dumps(desc, indent=1,
@@ -850,7 +957,8 @@ def main(argv=None) -> None:
                     help="empujon fijo por tramo (pensamiento,respuesta,herramienta)")
     ap.add_argument("--inicios", default="cero,beta_T",
                     help="bases fijas de los entrenados, de 'cero', 'beta' (el "
-                         "empujon --beta) y 'beta_T' (el empujon por la T de la fila)")
+                         "empujon --beta), 'beta_T' (el empujon por la T de la fila) y "
+                         "'beta_tauT' (por tau T: beta en log q)")
     ap.add_argument("--perdidas", default="ce,acept",
                     help=f"perdidas a entrenar, de {', '.join(PERDIDAS)}")
     ap.add_argument("--lambda-ce", type=float, default=0.1,
@@ -862,6 +970,13 @@ def main(argv=None) -> None:
     ap.add_argument("--rechazos-modelos", default="lineal",
                     help="modelos que se entrenan con --rechazos")
     ap.add_argument("--rechazos-perdida", default="acept", choices=PERDIDAS)
+    ap.add_argument("--apilada", default="", choices=("", "lineal", "mlp"),
+                    help="corrector apilado de dos etapas y dos vueltas con ese modelo"
+                         " (vacio: no)")
+    ap.add_argument("--apilada-inicio", default="",
+                    help="base de la apilada (por defecto la primera de --inicios)")
+    ap.add_argument("--apilada-prediccion", default="kl", choices=("kl", "ce"),
+                    help="perdida de la capa que predice")
     ap.add_argument("--sin-mitades", dest="mitades", action="store_false",
                     help="sin las particiones mitad -> mitad dentro de cada dominio")
     ap.add_argument("--entrenar", default=None, help="capturas (nombre o indice)")
@@ -901,7 +1016,7 @@ def main(argv=None) -> None:
     inicios = [x for x in a.inicios.split(",") if x]
     perdidas = [x for x in a.perdidas.split(",") if x]
     for x in inicios:
-        if x not in ("cero", "beta", "beta_T"):
+        if x not in ESCALA:
             raise SystemExit(f"--inicios: {x}?")
     for x in perdidas:
         if x not in PERDIDAS:
@@ -973,11 +1088,14 @@ def main(argv=None) -> None:
         # beta por T: el empujon parejo en log q (beta / tau), no beta / (tau T)
         tv = d["temp"][sv].astype(np.float32)[:, None]
         variantes["beta_T"] = (Sv["s"] + bt * tv * en_v, pn_base)
+        # beta por tau T: el empujon igual a beta en log q en todas las filas
+        variantes["beta_tauT"] = (Sv["s"] + bt * Sv["esc"][:, None] * en_v, pn_base)
         if (d["emp_serv"][sv] != 0).any():
             variantes["servido"] = (Sv["s"] + d["emp_serv"][sv], pn_base)
         # sin entrenar, el corrector tiene que dar exactamente su base fija
         rep["inicial_menos_base_max"] = {}
-        for ib, pt in (("beta", False), ("beta_T", True)):
+        for ib in ("beta", "beta_T", "beta_tauT"):
+            pt = ESCALA[ib]
             ini = crear("lineal", P, beta, a.oculta, b0, a.semilla, a.dispositivo,
                         pt)
             dl0, _ = predecir(ini, Tv)
@@ -1005,7 +1123,7 @@ def main(argv=None) -> None:
                 Tt["peso"] = 1.0 + (float(rch) - 1.0) * rec_e.float()
             bb = [0.0] * NT if ini_ == "cero" else beta
             mod = crear(tipo, P, bb, a.oculta, b0, a.semilla, a.dispositivo,
-                        ini_ == "beta_T")
+                        ESCALA[ini_])
             t1 = time.time()
             hist = entrenar(mod, Tt, a.pasos, a.lote, a.lr, a.semilla,
                             tipo=per, lam=a.lambda_ce)
@@ -1028,15 +1146,23 @@ def main(argv=None) -> None:
                 rep["lineal_pesos"][nom] = pesos_lineal(
                     mod, P, bb, f"{nom_p} {nom}",
                     imprimir=per == "acept" and rch == "1")
+        if a.apilada:
+            ini_ = a.apilada_inicio or inicios[0]
+            rep["apilada"] = apilada(a, d, se, Te, Tv, Sv, b0, P, beta, ini_, nom_p,
+                                     variantes)
         Ms = {k: metricas(d, sv, Sv, sp, pn) for k, (sp, pn) in variantes.items()}
         rep["variantes"] = {}
         if "prop" in d:
             rep["real_servido"] = real_servido(d, sv, Sv)
         refs = {"sin": (), "beta": ("sin",), "beta_T": ("sin", "beta"),
-                "servido": ("sin",)}
+                "beta_tauT": ("sin", "beta"), "servido": ("sin",)}
+        for k in variantes:
+            if k.startswith("apilada2_"):
+                refs[k] = ("sin", "beta", "beta_T", "beta_tauT",
+                           "apilada1_" + k[len("apilada2_"):])
         for k, M in Ms.items():
             r = None
-            for rn in refs.get(k, ("sin", "beta", "beta_T")):
+            for rn in refs.get(k, ("sin", "beta", "beta_T", "beta_tauT")):
                 rr = resumen_variante(d, sv, Sv, M, Ms[rn], rn)
                 if r is None:
                     r = rr
@@ -1050,7 +1176,7 @@ def main(argv=None) -> None:
         rep["ganados"] = ganados_perdidos(d, sv, Sv, Ms, nom_p)
         rep["valor"] = prediccion_valor(d, sv, Sv, variantes, nom_p)
         rep["puestos"] = puestos(d, sv, Sv, {
-            k: M for k, M in Ms.items() if k in ("sin", "beta", "beta_T")
+            k: M for k, M in Ms.items() if k in ("sin", "beta", "beta_T", "beta_tauT")
             or "_acept_" in k}, nom_p)
         for k, r in rep["variantes"].items():
             for tn, x in r.items():
