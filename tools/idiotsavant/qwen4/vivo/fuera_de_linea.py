@@ -1185,6 +1185,7 @@ def ventana(a) -> dict:
              *([40000] if a.pedido_top else [])])
     orden = np.lexsort((m["paso"], m["pedido"]))
     win: list[tuple] = [None] * R
+    largo = np.zeros(R, np.int64)      # tokens emitidos del pedido antes de la fila
     t0 = time.time()
     for p_ in np.unique(ped[idx]):
         filas = orden[ped[orden] == p_]
@@ -1207,6 +1208,7 @@ def ventana(a) -> dict:
                 srv = {k_: np.where(sl_[i0 - 1 - d] >= i0, s_[i0 - 1 - d]
                                     * 0.5 ** (d / k_[1]), 0.0).astype(np.float32)
                        for k_, (s_, sl_) in s_srv.items()}
+                largo[pos_de[f]] = i0
                 win[pos_de[f]] = (
                     ids, d, {N: np.bincount(inv[:N], minlength=nn) for N in ns},
                     np.bincount(inv, minlength=nn),
@@ -1380,6 +1382,20 @@ def ventana(a) -> dict:
     acep = (jj < na[:, None]) & (em >= 0)
     in0 = (top_i == em[..., None]).any(-1)
     grupos = {"todas": np.ones(R, bool), "control": m["grupo"][idx] == 1}
+    if a.por_largo:
+        grupos |= {"largo<200": largo < 200,
+                   "largo200-1000": (largo >= 200) & (largo <= 1000),
+                   "largo>1000": largo > 1000}
+        nd = (wid >= 0).sum(1)
+        for t, tn in enumerate(TRAMOS):
+            for gn in ("largo<200", "largo200-1000", "largo>1000"):
+                g_ = grupos[gn] & (m["tramo"][idx] == t)
+                _fila(f"ventana: {tn} {gn}: {g_.sum()} filas "
+                      f"({g_.sum() / max(1, (m['tramo'][idx] == t).sum()):.3f}), "
+                      f"palabras distintas en la historia "
+                      f"{nd[g_].mean() if g_.any() else 0:.0f} de media")
+        _fila(f"ventana: largo del pedido en la muestra: mediana "
+              f"{np.median(largo):.0f}, p90 {np.percentile(largo, 90):.0f}")
     res: dict = {"filas": R, "control": int(k), "W": W, "variantes": {}}
     _fila(f"ventana: {R} filas ({k} de control), ventana de hasta {W} palabras; "
           f"la correcta esta en el top-16 emulado en {in0[rech].mean():.3f} de los "
@@ -1514,7 +1530,7 @@ def ventana(a) -> dict:
                     continue
                 d = Rp.dif_pareada(s1[fs], s0[fs], ped[fs])
                 rr_, aa_ = rech[fs_r], acep[fs_r]
-                x = {"ganancia": d,
+                x = {"ganancia": d, "base": float(np.nanmean(s0[fs])),
                      "por_posicion": [float(np.nanmean(r1[fs, j] - r0[fs, j]))
                                       for j in range(P)],
                      "entra": float((in1[fs_r] & ~in0[fs_r])[rr_].mean())
@@ -1537,7 +1553,8 @@ def ventana(a) -> dict:
                     txt_ref = (f"; contra {ref}: {_fd(cr['ganancia'])}, entra "
                                f"{cr['entra'] or 0:.3f} sale {cr['sale'] or 0:.3f}")
                 d_v[f"{tn}/{gn}"] = x
-                _fila(f"ventana {clave} {tn} {gn}: {_fd(d)}; rechazos: entra "
+                _fila(f"ventana {clave} {tn} {gn}: base {x['base']:.3f} aceptados "
+                      f"por paso; {_fd(d)}; rechazos: entra "
                       f"{x['entra'] or 0:.3f} sale {x['sale'] or 0:.3f}; "
                       f"aceptadas: sale {x['sale_aceptadas'] or 0:.4f}; pos "
                       + " ".join(f"{v:+.3f}" for v in x["por_posicion"]) + txt_ref)
@@ -3799,6 +3816,9 @@ def argumentos(argv=None):
     ap.add_argument("--pedido-top", type=lambda s: [int(x) for x in s.split(",")],
                     default=None, help="ventana: empujon a las K mas repetidas del "
                     "pedido, esten o no en la ventana reciente")
+    ap.add_argument("--por-largo", action="store_true",
+                    help="ventana: ademas por largo del pedido (tokens emitidos antes "
+                    "de la fila: < 200, 200-1000, > 1000)")
     ap.add_argument("--atribuir", type=lambda s: s.split(","), default=None,
                     help="ventana: claves cuya ganancia se reparte por palabra")
     ap.add_argument("--lista-min2", action="store_true",
