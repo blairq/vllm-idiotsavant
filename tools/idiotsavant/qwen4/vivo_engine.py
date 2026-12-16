@@ -733,23 +733,39 @@ def cuerpos(a: argparse.Namespace, neutros: bool = False) -> list[tuple[str, dic
     return out
 
 
-BETA_LISTA = (1.0, 1.0, 2.0)   # beta plana por tramo de ``--lista``
+# beta plana por tramo de las fases viejas de la memoria (alternar, calibrar,
+# tamanos, ruido); ``tasas`` y ``opencode`` van con ``--beta-lista`` (por defecto
+# 0/0/0: el empujon fijo ya no va en el servicio)
+BETA_LISTA = (1.0, 1.0, 2.0)
+
+
+def beta_lista(a: argparse.Namespace) -> tuple[float, ...]:
+    """``--beta-lista`` (p/r/h separados por coma) como tupla de tres."""
+    try:
+        b = tuple(float(x) for x in str(a.beta_lista).split(","))
+    except ValueError:
+        b = ()
+    if len(b) != len(BETA_LISTA) or any(not 0 <= x < 100 for x in b):
+        raise SystemExit(f"--beta-lista {a.beta_lista!r}: tres numeros >= 0 "
+                         "(pensamiento,respuesta,herramienta)")
+    return b
 
 
 def ordenes_lista(p: Panel, k: str, n: int | tuple[int, ...], P: int | None = None,
-                  listas: str = "compartida", cruce: float = 0.0) -> None:
+                  listas: str = "compartida", cruce: float = 0.0,
+                  beta: tuple[float, ...] = BETA_LISTA) -> None:
     """``--lista N``: la memoria corta prendida de una vez en el grupo vivo: ``n``
     lugares en uso (un entero, o uno por tramo pensamiento/respuesta/herramienta;
     con ``listas`` por_tramo, el cupo de la lista de cada tramo), beta plana
-    ``BETA_LISTA`` (en todas las posiciones), siembra 0 (lista vacia al empezar
+    ``beta`` por tramo (en todas las posiciones), siembra 0 (lista vacia al empezar
     cada pedido) y ``cruce``."""
     if P is None:
         P = int(http("/vivo/estado", k)["posiciones"])
-    ns = (n,) * len(BETA_LISTA) if isinstance(n, int) else tuple(n)
+    ns = (n,) * len(beta) if isinstance(n, int) else tuple(n)
     if listas == "compartida" and len(set(ns)) > 1:
         raise SystemExit(f"n {ns} distintos por tramo van con listas por_tramo (en "
                          "la compartida vale el n del tramo de entrada)")
-    for t, b in enumerate(BETA_LISTA):
+    for t, b in enumerate(beta):
         orden(p, k, "memoria", {"tramos": [t], "beta": [b] * P, "n": int(ns[t])})
     cuerpo = {"tramos": [0, 1, 2], "forma": "plana", "siembra": 0}
     if listas != "compartida" or cruce:
@@ -762,7 +778,10 @@ def poner_ordenes(p: Panel, k: str, a: argparse.Namespace) -> None:
     neutro."""
     try:
         if getattr(a, "lista", None):
-            ordenes_lista(p, k, a.lista, listas=a.listas, cruce=a.cruce)
+            b = beta_lista(a)
+            ordenes_lista(p, k, a.lista, listas=a.listas, cruce=a.cruce, beta=b)
+            p.anotar(f"lista        n {a.lista}, beta por tramo "
+                     f"{'/'.join(f'{x:g}' for x in b)} (--beta-lista), siembra 0")
         for tipo, cuerpo in cuerpos(a):
             orden(p, k, tipo, cuerpo, "vivo_engine opencode")
     except (SystemExit, Exception):
@@ -2376,11 +2395,13 @@ def _tasas_filas(p: Panel, nom: str, d: dict, pd: dict, t: dict) -> None:
             f"los rechazos; sucesor guardado {_tasa(suc, em0)} de las emitidas")
 
 
-def _corrector_filas(p: Panel, nom: str, c: dict | None) -> int:
+def _corrector_filas(p: Panel, nom: str, c: dict | None,
+                     captura_apagada: bool = False) -> int:
     """Filas de la capa correctora (``/vivo/estado`` ``corrector``): version en
     servicio, aceptacion por propuesta medida de la version en servicio y de la
     anterior (crudas, grupo vivo, desde que cada una entro), cargas, descartes y la
-    captura liviana. Sin la capa instalada, una fila que lo dice."""
+    captura liviana. Sin la capa instalada, una fila que lo dice. Con
+    ``captura_apagada`` (a proposito), la fila de fragmentos es dato."""
     if not c:
         p.anotar(f"tasas capa   {nom}: sin capa correctora (subir --corrector)")
         return 0
@@ -2413,16 +2434,19 @@ def _corrector_filas(p: Panel, nom: str, c: dict | None) -> int:
                  + ", ".join(f"{k} {v:.3f} ms ({(cap.get('llamadas') or {}).get(k)}"
                              " llamadas)" for k, v in sorted(hm.items()))
                  + " (dato)")
-        return int(not _corrector_fragmentos(p, nom, cap))
+        return int(not _corrector_fragmentos(p, nom, cap, captura_apagada))
     return 0
 
 
-def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
+def _corrector_fragmentos(p: Panel, nom: str, cap: dict,
+                          captura_apagada: bool = False) -> bool:
     """Los fragmentos cerrados de la captura liviana de este arranque (la carpeta
     de ``/vivo/estado``, misma ruta en el host): formas y tipos (``leer_fragmento``),
     ``lp`` sin NaN en las posiciones verificadas (j < min(ns, nb); -inf: p = 0
     con los filtros del Qwen4) y g finita; ok con al menos un fragmento y nada de
-    eso. Dato: candidatos con p > 0 y posiciones con alguno."""
+    eso. Dato: candidatos con p > 0 y posiciones con alguno. Con la captura apagada
+    a proposito, la fila (y la falta de fragmentos) es dato: el resultado es ok
+    salvo un error de lectura o un NaN en lo que ya habia."""
     import numpy as np
 
     F = formato_corrector()
@@ -2460,8 +2484,12 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
     except (OSError, ValueError) as e:
         p.anotar(f"fragmentos   MAL {nom}: {type(e).__name__}: {e}")
         return False
-    ok = bool(frags) and nan_lp == 0 and malas_g == 0 and total_lp > 0
-    p.anotar(f"fragmentos   {'ok ' if ok else 'MAL'} {nom}: {len(frags)} cerrados en "
+    sano = nan_lp == 0 and malas_g == 0
+    ok = sano if captura_apagada else (bool(frags) and sano and total_lp > 0)
+    marca = "ok " if ok else "MAL"
+    if captura_apagada and ok:
+        marca = "dato (captura apagada a proposito)"
+    p.anotar(f"fragmentos   {marca} {nom}: {len(frags)} cerrados en "
              f"{cap.get('carpeta')}, {filas} filas; lp en posiciones verificadas: "
              f"NaN {nan_lp} de {total_lp}; g no finitas {malas_g}; dato: candidatos "
              f"con p > 0 {_tasa(vivos, total_lp)}, posiciones verificadas con alguno "
@@ -2561,31 +2589,50 @@ def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
     """Tasas por token de UNA configuracion de la memoria corta (sin alternar y con
     el grupo de control en 0 %: todos los pedidos con lo medido; al final se
     repone el por ciento de antes y neutro): la lista de n = ``--lista`` (o N) con
-    beta 1/1/2 (o ``--beta-archivo``), ``--corr G`` y ``--beta-pares B`` en los
-    tres tramos (0: apagados); los dos extra y los tres largos de a uno. Filas por
-    tramo de las cuentas por nombre del intervalo (grupo vivo); la forma del pedido
-    es dato. Chequeos: el engine trae las cuentas por nombre, y con
-    ``--beta-pares`` los pares instalados."""
+    beta ``--beta-lista`` (por defecto 0/0/0; o ``--beta-archivo``), ``--corr G`` y
+    ``--beta-pares B`` en los tres tramos (0: apagados); los dos extra y los tres
+    largos de a uno. Con ``--sin-captura``, la captura de la capa apagada durante la
+    medicion y prendida al final (fila ``captura``). Filas por tramo de las cuentas
+    por nombre del intervalo (grupo vivo); la forma del pedido es dato. Chequeos: el
+    engine trae las cuentas por nombre, y con ``--beta-pares`` los pares
+    instalados."""
     n = a.lista or N
     if not 16 <= n <= N:
         raise SystemExit(f"--lista {n}: de 16 a {N} (tope del arranque)")
     corr = float(a.corr or 0.0)
     bpar = float(a.beta_pares or 0.0)
+    beta = beta_lista(a)
+    sin_cap = bool(getattr(a, "sin_captura", False))
     casos = list(vivo_carga.casos_extra()) + CASOS_MEMORIA
     nom = (f"tasas lista {n}"
            + (f" beta {pathlib.Path(a.beta_archivo).name}" if a.beta_archivo
-              else " beta 1/1/2")
-           + f" corr {corr:g} beta_pares {bpar:g}")
+              else " beta " + "/".join(f"{x:g}" for x in beta))
+           + f" corr {corr:g} beta_pares {bpar:g}"
+           + (" sin captura" if sin_cap else ""))
     malos = 0
-    control_antes = http("/vivo/estado", k).get("control_por_ciento_api")
+    est0 = http("/vivo/estado", k)
+    control_antes = est0.get("control_por_ciento_api")
+    if sin_cap and not est0.get("corrector"):
+        raise SystemExit("--sin-captura: el engine no trae la capa (subir "
+                         "--corrector)")
+    filas_cap0 = ((est0.get("corrector") or {}).get("captura") or {}).get("filas")
     p.etapa(nom, 300)
     try:
         r = http("/vivo/control", k, {"por_ciento": 0,
                                       "motivo": "vivo_engine memoria --fase tasas"})
         p.anotar(f"control      {r.get('antes')} -> {r.get('despues')} % (todos los "
                  f"pedidos con lo medido; al final vuelve a {control_antes})")
+        if sin_cap:
+            r = http("/vivo/corrector", k, {"accion": "medir", "captura": False})
+            medir = [x.get("despues", {}).get("medir")
+                     for x in r.get("resultados", [])]
+            if not medir or any(not x or x.get("captura") is not False
+                                for x in medir):
+                raise SystemExit(f"--sin-captura: la captura no se apago ({medir})")
+            p.anotar(f"captura      apagada para la medicion: medir {medir}; filas "
+                     f"escritas hasta aca {filas_cap0} (dato)")
         orden(p, k, "neutro", {})
-        ordenes_lista(p, k, n, P)
+        ordenes_lista(p, k, n, P, beta=beta)
         if a.beta_archivo:
             poner_betas(p, k, _betas_de_archivo(a.beta_archivo, P))
         if corr:
@@ -2607,6 +2654,17 @@ def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
         if control_antes is not None:
             http("/vivo/control", k, {"por_ciento": int(control_antes),
                                       "motivo": "vivo_engine memoria --fase tasas"})
+        if sin_cap:
+            r = http("/vivo/corrector", k, {"accion": "medir", "captura": True})
+            medir = [x.get("despues", {}).get("medir")
+                     for x in r.get("resultados", [])]
+            ok = bool(medir) and all(x and x.get("captura") is True for x in medir)
+            c1 = http("/vivo/estado", k).get("corrector") or {}
+            filas_cap1 = (c1.get("captura") or {}).get("filas")
+            p.anotar(f"captura      {'ok ' if ok else 'MAL'} prendida de vuelta: "
+                     f"medir {medir}; filas escritas {filas_cap0} antes y "
+                     f"{filas_cap1} despues de la medicion (dato)")
+            malos += int(not ok)
     malos += sum(1 for v in t.values() if v["mal"])
     d, pd = {}, {}
     for tr in vivo_carga.TRAMOS:
@@ -2625,7 +2683,8 @@ def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
         p.anotar("tasas        MAL --beta-pares sin pares instalados (subir --pares)")
         malos += 1
     _tasas_filas(p, nom, d, pd, t)
-    malos += _corrector_filas(p, nom, http("/vivo/estado", k).get("corrector"))
+    malos += _corrector_filas(p, nom, http("/vivo/estado", k).get("corrector"),
+                              captura_apagada=sin_cap)
     m = _medida(t, lambda x: True)
     p.anotar(f"velocidad    {nom}: {m['acept_paso']:.3f} aceptados por paso, "
              f"{m['ms_paso']:.2f} ms por paso, {m['tok_s']:.1f} tok/s en "
@@ -3469,6 +3528,12 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
                  "neutro ni toca alfa ni ranuras): " + texto_capa(http("/vivo/estado",
                                                                      k)))
     poner_ordenes(p, k, a)
+    est = http("/vivo/estado", k)
+    de_lista = "--lista" if getattr(a, "lista", None) else "sin --lista"
+    p.anotar(f"memoria      al empezar ({de_lista}): /vivo/estado n "
+             f"{json.dumps(est.get('n_tramo'))} beta {json.dumps(est.get('beta_tramo'))} beta_pares "
+             f"{json.dumps(est.get('beta_pares_tramo'))} siembra "
+             f"{json.dumps(est.get('siembra_tramo'))} (dato)")
     if tocar:
         est = http("/vivo/estado", k)
         p.anotar(f"tau          pedida {a.tau}; /vivo/estado tau_tramo "
@@ -3944,8 +4009,15 @@ def main() -> None:
                          "palabras de los otros tramos")
     ap.add_argument("--lista", type=int,
                     help="opencode: la memoria corta prendida de una vez en el grupo "
-                         "vivo: n lugares, beta plana 1/1/2 por tramo, siembra 0 (al "
+                         "vivo: n lugares, beta plana de --beta-lista, siembra 0 (al "
                          "final, neutro)")
+    ap.add_argument("--beta-lista", default="0,0,0", metavar="P,R,H",
+                    help="opencode --lista y memoria --fase tasas: beta plana por "
+                         "tramo (por defecto 0,0,0: sin empujon; 1,1,2 repite las "
+                         "fases viejas)")
+    ap.add_argument("--sin-captura", action="store_true",
+                    help="memoria --fase tasas: la captura de la capa apagada "
+                         "durante la medicion (orden medir) y prendida al final")
     ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta", "siembra",
                                        "tamanos", "extra", "brazos", "alternar",
                                        "calibrar", "tasas", "cambios", "neutro", "costo"),

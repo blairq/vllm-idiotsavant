@@ -23,11 +23,17 @@ toma como reinicio y se suma el valor nuevo). Con la memoria apagada
 Tolerante a campos que falten o aparezcan en el resumen (``rechazada_empujada``,
 cuentas nuevas o quitadas): las cuentas van con las etiquetas ``clase`` y
 ``cuenta`` tal como las nombra ``resumen()["cuentas"]``.
+
+La misma lectura trae la capa correctora (``Corrector.capa_metricas``):
+``vllm:q4_vivo_capa_version{rol}`` y ``vllm:q4_vivo_capa_aceptacion{rol}``, con
+``rol`` actual (en servicio) o anterior, de las mismas cuentas que el bloque
+``corrector`` de ``/vivo/estado``. Sin anterior o sin propuestas, la serie no sale.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 
 from vllm.idiotsavant.vivo.opciones import GRUPOS, TRAMOS
@@ -36,6 +42,9 @@ from vllm.logger import init_logger
 log = init_logger(__name__)
 
 PREFIJO = "vllm:q4_vivo_memoria_"
+# la capa correctora va en la misma lectura (la capa pide la memoria)
+PREFIJO_CAPA = "vllm:q4_vivo_capa_"
+ROLES_CAPA = ("actual", "anterior")
 TIPO_ORDEN = "memoria_metricas"
 INTERVALO_S = 10.0
 INTERVALO_MIN_S = 5.0
@@ -62,10 +71,13 @@ def del_worker(worker) -> dict:
     if not getattr(v, "principal", rango == 0):
         return {"rango": rango}
     mem = getattr(v, "mem", None)
+    corr = getattr(v, "corr", None)
+    capa = corr.capa_metricas() if corr is not None else None
     if mem is None:
-        return {"rango": rango, "N": 0, "memoria": None, "config": None}
+        return {"rango": rango, "N": 0, "memoria": None, "config": None,
+                "capa": capa}
     return {"rango": rango, "N": int(getattr(mem, "N", 0)), "config": mem.foto(),
-            "memoria": mem.resumen()}
+            "memoria": mem.resumen(), "capa": capa}
 
 
 def del_rango0(resultados) -> dict | None:
@@ -164,6 +176,16 @@ class PromMemoria:
                         "en_16, con_beta, por_beta, ...)",
                         ("grupo", "tramo", "clase", "cuenta"))
         self.lectura_ok.set(0)
+        self.capa_version = gauge_cls(
+            name=PREFIJO_CAPA + "version", documentation="Version de la capa "
+            "correctora: la en servicio (actual) y la anterior; 0 = capa en cero",
+            labelnames=["rol"], multiprocess_mode="mostrecent")
+        self.capa_aceptacion = gauge_cls(
+            name=PREFIJO_CAPA + "aceptacion", documentation="Aceptadas sobre "
+            "propuestas (0 a 1) de la version de la capa mientras estuvo en "
+            "servicio: la actual y la anterior", labelnames=["rol"],
+            multiprocess_mode="mostrecent")
+        self._capa_series: set[tuple[str, str]] = set()
 
     # --- ayudas ---
     def _acum(self, metrica, nombre: str, valor, **et) -> None:
@@ -198,8 +220,30 @@ class PromMemoria:
         with self._candado:
             self._config(r.get("config") or {})
             self._resumen(r["memoria"])
+            self._capa(r.get("capa"))
             self.lecturas += 1
         self.lectura_ok.set(1)
+
+    def _capa(self, c) -> None:
+        """``vllm:q4_vivo_capa_*`` desde ``Corrector.capa_metricas`` (sin capa,
+        None: no sale ninguna serie). Una serie sin dato (sin anterior, version sin
+        propuestas) se quita."""
+        quedan = set()
+        for rol in ROLES_CAPA:
+            x = c.get(rol) if isinstance(c, dict) else None
+            if not isinstance(x, dict):
+                continue
+            for nombre, m in (("version", self.capa_version),
+                              ("aceptacion", self.capa_aceptacion)):
+                v = _num(x.get(nombre))
+                if v is not None:
+                    m.labels(rol=rol).set(v)
+                    quedan.add((nombre, rol))
+        for nombre, rol in self._capa_series - quedan:
+            m = self.capa_version if nombre == "version" else self.capa_aceptacion
+            with contextlib.suppress(KeyError):
+                m.remove(rol)
+        self._capa_series = quedan
 
     def _config(self, f: dict) -> None:
         def por_tramo(clave):

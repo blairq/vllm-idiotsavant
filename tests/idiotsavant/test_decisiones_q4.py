@@ -504,6 +504,19 @@ def test_toda_prueba_por_el_panel():
     assert fila and "todo todo todo test va siempre por el panel" in fila[0]
 
 
+def test_sin_empujon_fijo_por_defecto():
+    """Fila 75 (16-12): el empujon fijo de la lista ya no va en el servicio; la
+    memoria arranca en beta 0 y ``vivo_engine`` (``tasas``, ``opencode --lista``) va
+    por defecto con beta 0/0/0."""
+    ve = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo_engine.py").read_text()
+    assert re.search(r'"--beta-lista", default="0,0,0"', ve)
+    mem = (RAIZ / "vllm" / "idiotsavant" / "vivo" / "memoria.py").read_text()
+    assert re.search(r"self\.beta = np\.zeros\(", mem)
+    assert re.search(r"self\.beta_pares = np\.zeros\(", mem)
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 75 |")]
+    assert fila and "no se usaba mas eso" in fila[0]
+
+
 # --- Codigo congelado (DECISIONES, fila 43) ---
 
 

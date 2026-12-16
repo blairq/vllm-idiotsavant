@@ -230,6 +230,69 @@ def test_formato_nuevo_borrador_empujado_y_pedidos(registro, monkeypatch):
     fila("memoria metricas formato nuevo ok")
 
 
+def test_capa_version_y_aceptacion(registro, monkeypatch):
+    """``vllm:q4_vivo_capa_*{rol}``: sin anterior no sale ``anterior``; una version
+    sin propuestas no publica aceptacion (y la quita si la tenia); sin capa, nada."""
+    reg, p = _prom(registro, monkeypatch, 512)
+    base = {"rango": 0, "config": CONFIG, "memoria": resumen_ejemplo()}
+    ver, ac = "vllm:q4_vivo_capa_version", "vllm:q4_vivo_capa_aceptacion"
+
+    def series():
+        texto = generate_latest(reg).decode()
+        return sorted(ln.rsplit(" ", 1)[0] for ln in texto.splitlines()
+                      if ln.startswith("vllm:q4_vivo_capa_"))
+
+    p.actualizar(base | {"capa": None})
+    assert series() == []
+    p.actualizar(base | {"capa": {"actual": {"version": 0, "aceptacion": None},
+                                  "anterior": None}})
+    assert series() == [f'{ver}{{rol="actual"}}']
+    assert valor(reg, ver, rol="actual") == 0
+    p.actualizar(base | {"capa": {"actual": {"version": 0, "aceptacion": 0.25},
+                                  "anterior": None}})
+    assert valor(reg, ac, rol="actual") == 0.25
+    assert valor(reg, ver, rol="anterior") is None
+    p.actualizar(base | {"capa": {"actual": {"version": 3, "aceptacion": None},
+                                  "anterior": {"version": 0, "aceptacion": 0.25}}})
+    assert series() == sorted([f'{ac}{{rol="anterior"}}', f'{ver}{{rol="actual"}}',
+                               f'{ver}{{rol="anterior"}}'])
+    assert valor(reg, ver, rol="actual") == 3
+    assert valor(reg, ac, rol="anterior") == 0.25
+    p.actualizar(base | {"capa": {"actual": {"version": 3, "aceptacion": 0.5},
+                                  "anterior": {"version": 0, "aceptacion": 0.25}}})
+    assert valor(reg, ac, rol="actual") == 0.5
+    fila("memoria metricas capa version y aceptacion ok")
+
+
+def test_capa_del_worker(monkeypatch):
+    """``del_worker`` lleva ``Corrector.capa_metricas`` (None sin capa)."""
+    from vllm.idiotsavant.vivo import control
+
+    capa = {"actual": {"version": 2, "aceptacion": 0.4}, "anterior": None}
+
+    class Mem:
+        N = 64
+
+        def resumen(self):
+            return {}
+
+        def foto(self):
+            return {}
+
+    class Corr:
+        def capa_metricas(self):
+            return capa
+
+    class V:
+        rango, principal, mem, corr = 0, True, Mem(), Corr()
+
+    monkeypatch.setattr(control, "de", lambda runner: V())
+    assert mm.del_worker(object())["capa"] == capa
+    V.corr = None
+    assert mm.del_worker(object())["capa"] is None
+    fila("memoria metricas capa del worker ok")
+
+
 def test_apagada(registro, monkeypatch):
     reg, p = _prom(registro, monkeypatch, 0)
     p.actualizar({"rango": 0, "memoria": resumen_ejemplo()})

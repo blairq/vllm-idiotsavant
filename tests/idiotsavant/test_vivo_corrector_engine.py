@@ -680,11 +680,18 @@ def test_trainer_bodies(tmp_path, monkeypatch):
                 "prueba": prueba},
                {"usar": 1},
                {"descartado": {**prueba, "version": 6}}]
+    assert c.capa_metricas()["anterior"] is None
     for cuerpo in cuerpos:
         o = rutas._validar_corrector(cuerpo)
         r = c.orden(o)
         assert "rechazo" not in r, (cuerpo, r)
     assert c.usar == 1 and c.ranuras[1]["version"] == 5
+    # the Prometheus gauges read the same counters as /vivo/estado
+    m, res = c.capa_metricas(), c.resumen()
+    assert m["actual"]["version"] == res["version"] == 5
+    assert m["anterior"]["version"] == res["anterior"]["version"] == 0
+    for rol, bloque in (("actual", res["en_servicio"]), ("anterior", res["anterior"])):
+        assert m[rol]["aceptacion"] == (bloque or {}).get("aceptacion")
     assert c.ranuras[1]["prueba"] == prueba and c.descartados == 1
     np.testing.assert_array_equal(c.W1[1, :16, :F.ENTRADA].numpy(), pw["W1"])
     # wrong version or sha, a slot that is not the free one, a file outside
@@ -750,6 +757,21 @@ def test_engine_fragment_check(tmp_path):
     assert "MAL" in filas_[-2]
     # the detail row: where the NaN falls
     assert "fragmentos   nan" in filas_[-1] and "j 2, ns 3, nb 7" in filas_[-1]
+    # capture off on purpose (tasas --sin-captura): no fragment is a dato, a NaN
+    # in what was already written is still MAL
+    vacio = {"carpeta": str(tmp_path / "vacio")}
+    assert ve._corrector_fragmentos(panel, "t", vacio, captura_apagada=True)
+    assert "dato (captura apagada" in filas_[-1]
+    assert not ve._corrector_fragmentos(panel, "t", {"carpeta": str(raiz)},
+                                        captura_apagada=True)
+    assert "MAL" in filas_[-2]
+    # tasas and opencode: beta 0/0/0 unless --beta-lista says otherwise
+    ap = types.SimpleNamespace
+    assert ve.beta_lista(ap(beta_lista="0,0,0")) == (0.0, 0.0, 0.0)
+    assert ve.beta_lista(ap(beta_lista="1,1,2")) == ve.BETA_LISTA
+    for malo in ("1,1", "a,b,c", "-1,0,0"):
+        with pytest.raises(SystemExit):
+            ve.beta_lista(ap(beta_lista=malo))
 
 
 def test_fragment_version1_and_verified_positions(tmp_path):

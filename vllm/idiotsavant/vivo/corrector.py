@@ -710,8 +710,9 @@ class Corrector:
                 "crc32": {str(k): x.get("crc32", 0) for k, x in self.ranuras.items()},
                 "cambios": [c["paso"] for c in self.cambios], "medir": self.medir}
 
-    def resumen(self) -> dict:
-        """El bloque ``corrector`` de ``/vivo/estado`` (sincroniza)."""
+    def _aceptacion_por_version(self) -> dict[str, dict]:
+        """Aceptadas y verificadas de cada version mientras estuvo en servicio (las
+        cuentas del borrador del grupo vivo; sincroniza)."""
         ver = self.ranuras[self.usar]["version"]
         acum = dict(self._acum)
         if self._base is not None:
@@ -722,6 +723,25 @@ class Corrector:
             a, r = (int(x) for x in t.tolist())
             acept[str(k)] = {"aceptadas": a, "verificadas": a + r,
                              "aceptacion": a / (a + r) if a + r else None}
+        return acept
+
+    def capa_metricas(self) -> dict:
+        """Para Prometheus (``vllm:q4_vivo_capa_*``): version y aceptacion de la capa
+        en servicio y de la anterior (None: sin anterior; aceptacion None: sin
+        propuestas)."""
+        acept = self._aceptacion_por_version()
+        ver = self.ranuras[self.usar]["version"]
+        ant = getattr(self, "anterior", None)
+
+        def rol(v):
+            return {"version": int(v),
+                    "aceptacion": (acept.get(str(v)) or {}).get("aceptacion")}
+        return {"actual": rol(ver), "anterior": None if ant is None else rol(ant)}
+
+    def resumen(self) -> dict:
+        """El bloque ``corrector`` de ``/vivo/estado`` (sincroniza)."""
+        ver = self.ranuras[self.usar]["version"]
+        acept = self._aceptacion_por_version()
         ant = getattr(self, "anterior", None)
         return {
             "usar": self.usar, "version": ver, "tope": self.tope,
