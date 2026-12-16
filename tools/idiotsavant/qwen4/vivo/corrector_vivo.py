@@ -9,8 +9,8 @@ Ciclo:
 1. lee los fragmentos cerrados nuevos de la captura liviana
    (``datos/t/borrador_vivo/corrector_vivo/<arranque>/NNNNNN/``); un fragmento que
    desaparece (rotacion) o no se puede leer se saltea;
-2. con las ultimas ``--ventana`` filas arma las posiciones verificadas (j < ns, con
-   la p del Qwen4 registrada) y aparta por pedido los mas recientes
+2. con las ultimas ``--ventana`` filas arma las posiciones verificadas del grupo
+   vivo (j < ns, con la p del Qwen4 registrada) y aparta por pedido los mas recientes
    (``--apartar``) para comparar;
 3. entrena con la aceptacion esperada sum_k min(p_k, q_k), reproduciendo el orden
    del servicio: ``s' = s + tau_j T clip(g, -G, G)`` (g antes de penalizaciones),
@@ -28,6 +28,11 @@ Ciclo:
    si no, lo descarta (los pesos entrenados siguen siendo el punto de partida del
    proximo ciclo);
 6. una fila por ciclo.
+
+Formato 2: si los fragmentos traen ``h`` (el estado del DFlash2) y el engine informa
+``estado_max`` > 0 (o ``--estado`` fuera de linea), la capa lleva r_j = relu(A h_j +
+a), ``A`` al azar chica y la ultima capa en cero al arrancar. Corre con ``--hilos``
+(4) y ``--prioridad`` (nice 10) para no competir con el engine.
 
 Modo fuera de linea (``--fragmentos DIR``): el mismo ciclo sobre fragmentos ya
 escritos, de a ``--cada`` filas, sin servidor (lo que mejora pasa a ser el
@@ -49,7 +54,22 @@ import re
 import sys
 import time
 
-import numpy as np
+
+def _hilos_de(argv: list[str], defecto: int = 4) -> int:
+    for i, x in enumerate(argv):
+        if x == "--hilos" and i + 1 < len(argv):
+            return int(argv[i + 1])
+        if x.startswith("--hilos="):
+            return int(x.split("=", 1)[1])
+    return defecto
+
+
+if __name__ == "__main__":
+    # los hilos de numpy se fijan antes de importarlo (no compite con el engine)
+    for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(_v, str(_hilos_de(sys.argv)))
+
+import numpy as np  # noqa: E402
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
@@ -72,6 +92,9 @@ def _cargar_formato():
 FMT = _cargar_formato()
 K, P, NT = FMT.K, FMT.P, FMT.NT
 G_DEFECTO = 3.0
+# el grupo vivo de la captura (``opciones.VIVO``): las filas de otro grupo traen x y g
+# viejos del buffer y no se usan
+GRUPO_VIVO = 0
 
 
 def _fila(texto: str) -> None:
@@ -110,7 +133,10 @@ class Lector:
 
 
 def juntar(frs: list[dict]) -> dict:
+    """Los fragmentos en un solo juego de arreglos; ``h`` solo si todos lo traen."""
     claves = ["meta", *FMT.CAMPOS]
+    if frs and all(FMT.CAMPO_H in f for f in frs):
+        claves.append(FMT.CAMPO_H)
     d = {k: np.concatenate([f[k] for f in frs]) for k in claves}
     d["orden"] = np.concatenate([f["_numero"] * 100_000 + np.arange(len(f["meta"]))
                                  for f in frs])
@@ -118,8 +144,9 @@ def juntar(frs: list[dict]) -> dict:
 
 
 def posiciones(d: dict) -> dict:
-    """Las posiciones verificadas (j < ns, temperatura > 0, alguna p registrada),
-    con todo lo que la reproduccion necesita, aplanadas a [M, ...]."""
+    """Las posiciones verificadas del grupo vivo (j < ns, temperatura > 0, alguna p
+    registrada), con todo lo que la reproduccion necesita, aplanadas a [M, ...]; con
+    el campo ``h``, tambien ``h`` [M, H] en float32."""
     m = d["meta"]
     N = len(m)
     cand = d["cand"].astype(np.int64)
@@ -135,7 +162,7 @@ def posiciones(d: dict) -> dict:
     jj = np.broadcast_to(np.arange(P), (N, P))
     lp = d["lp"].astype(np.float64)
     ok = (jj < m["ns"][:, None]) & (m["temp"][:, None] > 0) \
-        & np.isfinite(lp).any(-1)
+        & np.isfinite(lp).any(-1) & (m["grupo"] == GRUPO_VIVO)[:, None]
     r, j = np.nonzero(ok)
     # p por candidato: primera aparicion de cada id; NaN y -inf -> 0
     c = cand[r, j]
@@ -144,7 +171,10 @@ def posiciones(d: dict) -> dict:
         prim[:, i] = (c[:, i:i + 1] != c[:, :i]).all(-1)
     p = np.where(prim, np.nan_to_num(np.exp(lp[r, j]), nan=0.0), 0.0)
     mp = B.minp_efectivo(m["min_p"], m["minp_mult"])
+    extra = ({"h": FMT.h_float32(d[FMT.CAMPO_H][r, j])} if FMT.CAMPO_H in d
+             else {})
     return {
+        **extra,
         "s": d["s"][r, j].astype(np.float32),
         "z": FMT.entrada(d["x"][r, j], np.repeat(m["tramo"][r, j][:, None], K, 1),
                          np.full((len(r), K), 0) + j[:, None]),
@@ -181,11 +211,39 @@ def apartar(pos: dict, frac: float) -> tuple[np.ndarray, np.ndarray]:
 # --- reproduccion del servicio (numpy) -----------------------------------------------
 
 
-def g_de(pesos: dict | None, z: np.ndarray, G: float) -> np.ndarray:
+def inicial(semilla: int, oculta: int, E: int = 0, H: int = 0,
+            escala: float = 0.1) -> dict[str, np.ndarray]:
+    """Pesos de arranque: la ultima capa en cero (g = 0) y lo demas al azar chico;
+    con ``E`` > 0, formato 2 (``A`` [E, H] al azar chica, ``a`` en cero)."""
+    w = FMT.cero(semilla, escala, oculta)
+    if E:
+        r = np.random.default_rng(semilla + 1)
+        n = FMT.ENTRADA + E
+        w["W1"] = (r.standard_normal((oculta, n)) * escala / np.sqrt(n)).astype(
+            np.float32)
+        w["A"] = (r.standard_normal((E, H)) * escala / np.sqrt(H)).astype(np.float32)
+        w["a"] = np.zeros(E, np.float32)
+    return w
+
+
+def z_de(pesos: dict, z: np.ndarray, h: np.ndarray | None) -> np.ndarray:
+    """La entrada de unos pesos: ``z`` [M, 16, 29] y, en el formato 2, r = relu(A h +
+    a) [M, E] repetido en los 16."""
+    if "A" not in pesos:
+        return z
+    if h is None:
+        raise ValueError("pesos con estado y filas sin h")
+    r = FMT.estado_r(pesos, h)
+    return np.concatenate([z, np.broadcast_to(r[:, None, :], (*z.shape[:2],
+                                                             r.shape[-1]))], -1)
+
+
+def g_de(pesos: dict | None, z: np.ndarray, G: float,
+         h: np.ndarray | None = None) -> np.ndarray:
     """g servida (recortada): 0 sin pesos."""
     if pesos is None:
         return np.zeros(z.shape[:-1], np.float32)
-    return np.clip(FMT.g(pesos, z), -G, G).astype(np.float32)
+    return np.clip(FMT.g(pesos, z_de(pesos, z, h)), -G, G).astype(np.float32)
 
 
 def log_q(pos: dict, g: np.ndarray) -> np.ndarray:
@@ -223,6 +281,9 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float, G: float,
     for paso in range(1, pasos + 1):
         b = _tomar(pos, rng.integers(0, M, min(lote, M)))
         z = torch.from_numpy(b["z"])
+        if "A" in W:
+            r = torch.relu(torch.from_numpy(b["h"]) @ W["A"].T + W["a"])
+            z = torch.cat([z, r[:, None, :].expand(-1, z.shape[1], -1)], -1)
         h = torch.relu(z @ W["W1"].T + W["b1"])
         g = torch.clamp(h @ W["w2"] + W["b2"][0], -G, G)
         esc = torch.from_numpy((b["tau"] * b["temp"]).astype(np.float32))[:, None]
@@ -294,8 +355,11 @@ def servicio_de(estado: dict, al_host=str) -> dict:
     if not isinstance(c, dict) or "usar" not in c:
         raise RuntimeError("/vivo/estado sin el bloque corrector (o sin usar)")
     ranura = int(c["usar"])
+    # topes del arranque del engine: oculta maxima y E maximo (0 = sin estado)
+    topes = {"oculta_max": c.get("oculta_max"),
+             "estado_max": int(c.get("estado_max") or 0)}
     if ranura == 0:
-        return {"ranura": 0, "version": 0, "archivo": None}
+        return {"ranura": 0, "version": 0, "archivo": None, **topes}
     rs = c.get("ranuras") or {}
     if isinstance(rs, list):
         rs = {int(x["ranura"]): x for x in rs}
@@ -304,7 +368,7 @@ def servicio_de(estado: dict, al_host=str) -> dict:
         raise RuntimeError(f"/vivo/estado: ranura {ranura} en servicio sin version")
     arch = info.get("archivo")
     return {"ranura": ranura, "version": int(info["version"]),
-            "archivo": al_host(arch) if arch else None}
+            "archivo": al_host(arch) if arch else None, **topes}
 
 
 def codigo_de(e: Exception) -> str:
@@ -333,7 +397,12 @@ class Ciclo:
         self.a = a
         self.salida = salida
         self.servidor = servidor
-        self.cand = FMT.cero(a.semilla)        # punto de partida del entrenamiento
+        # punto de partida del entrenamiento: se arma con los primeros fragmentos
+        # (formato 2 si traen h y hay E > 0: el del engine o ``--estado``)
+        self.cand: dict | None = None
+        self.E: int | None = None
+        self.estado_max = a.estado
+        self.sin_h = 0                         # fragmentos dejados por no traer h
         self.serv: dict | None = None          # pesos en servicio (None = g = 0)
         self.ranura_serv = 0
         self.version_serv = 0
@@ -348,6 +417,11 @@ class Ciclo:
         """Toma del engine la ranura y la version en servicio; si la version no es
         la que se tiene en memoria, lee sus pesos del archivo que informa."""
         s = self.servidor.servicio()
+        om = s.get("oculta_max")
+        if om is not None and self.a.oculta > int(om):
+            raise SystemExit(f"--oculta {self.a.oculta}: el engine admite hasta {om}")
+        self.estado_max = (min(self.a.estado, s["estado_max"]) if self.a.estado
+                           else s["estado_max"])
         if s["version"] != self.version_serv or s["ranura"] == 0:
             if s["ranura"] == 0:
                 self.serv = None
@@ -361,6 +435,21 @@ class Ciclo:
         self.version = max(self.version, self.version_serv)
 
     def agregar(self, frs: list[dict]) -> int:
+        if frs and self.E is None:
+            # el formato se decide con los primeros fragmentos: formato 2 si traen h
+            # y hay E > 0
+            con_h = all(FMT.CAMPO_H in f for f in frs)
+            self.E = int(self.estado_max) if con_h and self.estado_max else 0
+            H = frs[0][FMT.CAMPO_H].shape[-1] if self.E else 0
+            self.cand = inicial(self.a.semilla, self.a.oculta, self.E, H)
+            _fila(f"formato {2 if self.E else 1}: oculta {self.a.oculta}"
+                  + (f", estado E {self.E} sobre H {H}" if self.E else ""))
+        if self.E:
+            antes = len(frs)
+            frs = [f for f in frs if FMT.CAMPO_H in f]
+            self.sin_h += antes - len(frs)
+        else:
+            frs = [{k: v for k, v in f.items() if k != FMT.CAMPO_H} for f in frs]
         nuevas = sum(len(f["meta"]) for f in frs)
         self.filas.extend(frs)
         self.n += nuevas
@@ -399,8 +488,8 @@ class Ciclo:
         self.cand = nuevo
         r["entrenado"] = True
         r["perdida_cada_100"] = hist
-        g_new = g_de(nuevo, Pa["z"], a.G)
-        g_srv = g_de(self.serv, Pa["z"], a.G)
+        g_new = g_de(nuevo, Pa["z"], a.G, Pa.get("h"))
+        g_srv = g_de(self.serv, Pa["z"], a.G, Pa.get("h"))
         a_new, a_srv = aceptacion(Pa, g_new), aceptacion(Pa, g_srv)
         dif = dif_pareada(a_new, a_srv, Pa["pedido"])
         r["aceptacion_nueva"] = float(a_new.mean())
@@ -413,9 +502,11 @@ class Ciclo:
         r["control_max"], r["control_fuera"] = control_g(Pa["g_serv"][ctl],
                                                          g_srv[ctl])
         mejora = dif["ic95"] is not None and dif["ic95"][0] > a.margen
-        # la medicion previa, tambien para el engine (Prometheus)
+        # la medicion previa, tambien para el engine (Prometheus); margen: el extremo
+        # inferior del IC95 de la diferencia (lo que decide la carga; un numero)
         prueba = {"nueva": r["aceptacion_nueva"], "anterior": r["aceptacion_servida"],
-                  "filas": int(ap.sum()), "margen": dif["ic95"]}
+                  "filas": int(ap.sum()),
+                  "margen": None if dif["ic95"] is None else float(dif["ic95"][0])}
         cargar = self.servidor is not None and not a.sin_cargar
         if not mejora:
             r["decision"] = "descartado"
@@ -525,16 +616,26 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
-    ap.add_argument("--hilos", type=int, default=None)
+    ap.add_argument("--oculta", type=int, default=FMT.OCULTA,
+                    help="unidades de la capa oculta (hasta la oculta maxima del "
+                         "engine)")
+    ap.add_argument("--estado", type=int, default=0,
+                    help="E del formato 2 (r_j = relu(A h_j + a)); 0: el estado_max "
+                         "del engine en vivo, formato 1 fuera de linea")
+    ap.add_argument("--hilos", type=int, default=4,
+                    help="hilos de CPU (numpy y torch); no competir con el engine")
+    ap.add_argument("--prioridad", type=int, default=10,
+                    help="nice del proceso (mas alto = menos prioridad)")
     return ap.parse_args(argv)
 
 
 def main(argv=None) -> list[dict]:
     a = argumentos(argv)
-    if a.hilos:
-        import torch
+    import torch
 
-        torch.set_num_threads(a.hilos)
+    torch.set_num_threads(a.hilos)
+    if a.prioridad:
+        os.nice(a.prioridad)
     import candado_gpu
 
     datos = candado_gpu.datos()
@@ -552,7 +653,8 @@ def main(argv=None) -> list[dict]:
                 break
             ciclo.correr(ciclo.agregar(frs))
         _fila(f"fin: {len(ciclo.historia)} ciclos; fragmentos salteados "
-              f"{lector.salteados}; version {ciclo.version_serv}")
+              f"{lector.salteados}; sin h {ciclo.sin_h}; version "
+              f"{ciclo.version_serv}")
         return ciclo.historia
     raiz = pathlib.Path(a.raiz) if a.raiz else raiz_en_vivo(
         datos / "t" / "borrador_vivo" / "corrector_vivo")
@@ -573,7 +675,8 @@ def main(argv=None) -> list[dict]:
             continue
         time.sleep(min(a.espera, max(0.0, fin - time.time())))
     _fila(f"fin: {len(ciclo.historia)} ciclos; fragmentos salteados "
-          f"{lector.salteados}; version en servicio {ciclo.version_serv}")
+          f"{lector.salteados}; sin h {ciclo.sin_h}; version en servicio "
+          f"{ciclo.version_serv}")
     return ciclo.historia
 
 

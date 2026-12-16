@@ -36,9 +36,12 @@ FMT = CV.FMT
 K, P, D = FMT.K, FMT.P, FMT.D
 
 
-def _fragment(n: int, seed: int, signal: bool, first_request: int) -> dict:
+def _fragment(n: int, seed: int, signal: bool, first_request: int, H: int = 0,
+              other_group: float = 0.0) -> dict:
     """Steps with s ~ N(0, 1) and one list flag (signal 1, ``en_lista``); the Qwen4 p
-    is softmax(s + 2.5 * flag) with signal, or with an unrelated random flag."""
+    is softmax(s + 2.5 * flag) with signal, or with an unrelated random flag. ``H``:
+    adds the draft state field ``h`` (bf16 bits); ``other_group``: that fraction of
+    rows comes from the control group."""
     rng = np.random.default_rng(seed)
     meta = np.zeros(n, FMT.META)
     meta["pedido"] = first_request + np.arange(n) // 50
@@ -58,7 +61,13 @@ def _fragment(n: int, seed: int, signal: bool, first_request: int) -> dict:
     other = (rng.random((n, P, K)) < 0.3).astype(np.float32)
     lg = s + 2.5 * (flag if signal else other)
     lp = lg - np.log(np.exp(lg).sum(-1, keepdims=True))
+    meta["grupo"] = rng.random(n) < other_group
+    extra = {}
+    if H:
+        h = rng.standard_normal((n, P, H)).astype(np.float32)
+        extra["h"] = (h.view(np.int32) >> 16).astype(np.int16)
     return {
+        **extra,
         "meta": meta,
         "cand": np.broadcast_to(np.arange(100, 100 + K, dtype=np.int32),
                                 (n, P, K)).copy(),
@@ -221,12 +230,12 @@ def engine():
     e.srv.shutdown()
 
 
-def _live_cycle(tmp_path, engine):
+def _live_cycle(tmp_path, engine, H=0, extra=()):
     src = tmp_path / "frag"
     for i in range(3):
-        FMT.escribir_fragmento(src, i + 1, _fragment(1000, 20 + i, True, 100 * i))
+        FMT.escribir_fragmento(src, i + 1, _fragment(1000, 20 + i, True, 100 * i, H))
     a = CV.argumentos(["--salida", str(tmp_path / "out"), "--pasos", "300",
-                       "--lote", "2048", "--minimo", "50", "--lr", "0.03"])
+                       "--lote", "2048", "--minimo", "50", "--lr", "0.03", *extra])
     (tmp_path / "out").mkdir()
     ciclo = CV.Ciclo(a, tmp_path / "out", CV.Servidor(engine.url, [], clave="x"))
     return ciclo, CV.Lector(src).nuevos()
@@ -261,3 +270,50 @@ def test_failed_load_keeps_service_and_version(tmp_path, engine):
     r = ciclo.correr(0)
     assert r["decision"] == "cargado en la ranura 1", r
     assert engine.posts[-2]["version"] == 1 and ciclo.version_serv == 1
+    assert isinstance(engine.posts[-2]["prueba"]["margen"], float)
+
+
+def test_other_group_rows_are_dropped(tmp_path):
+    """Rows outside the live group carry stale x and g: they never reach training."""
+    fr = _fragment(200, 4, True, 0, other_group=0.5)
+    FMT.escribir_fragmento(tmp_path, 1, fr)
+    pos = CV.posiciones(CV.juntar(CV.Lector(tmp_path).nuevos()))
+    assert len(pos["p"]) == P * int((fr["meta"]["grupo"] == 0).sum())
+
+
+@pytest.mark.parametrize("estado,formato", [(4, 2), (0, 1)])
+def test_state_format_offline(tmp_path, estado, formato):
+    """Fragments with h and ``--estado`` > 0 train a format 2 layer (r = relu(A h +
+    a), last layer at zero at start); without ``--estado``, format 1 ignoring h."""
+    src = tmp_path / "frag"
+    for i in range(3):
+        FMT.escribir_fragmento(src, i + 1, _fragment(1000, 30 + i, True, 100 * i, 8))
+    hist = CV.main(["--fragmentos", str(src), "--salida", str(tmp_path / "out"),
+                    "--cada", "3000", "--pasos", "300", "--lote", "2048",
+                    "--minimo", "50", "--lr", "0.03", "--oculta", "32",
+                    "--estado", str(estado), "--prioridad", "0"])
+    r = hist[0]
+    assert r["decision"].startswith("mejora"), r
+    w = FMT.leer_pesos(pathlib.Path(r["archivo"]).read_bytes())
+    assert (w["formato"], w["oculta"]) == (formato, 32)
+    assert (w["estado"], w["H"]) == ((4, 8) if estado else (0, 0))
+
+
+def test_state_layer_starts_at_zero():
+    w = CV.inicial(0, 16, 4, 8)
+    z = np.ones((5, K, FMT.ENTRADA), np.float32)
+    h = np.ones((5, 8), np.float32)
+    assert w["A"].any() and not CV.g_de(w, z, 3.0, h).any()
+
+
+def test_live_state_from_engine_and_hidden_cap(tmp_path, engine):
+    """The engine's ``estado_max`` turns on format 2 with h in the capture; a hidden
+    size above the engine's maximum stops the trainer."""
+    engine.corrector = {"usar": 0, "ranuras": {}, "estado_max": 4, "oculta_max": 64}
+    ciclo, frs = _live_cycle(tmp_path, engine, H=8)
+    r = ciclo.correr(ciclo.agregar(frs))
+    assert r["decision"] == "cargado en la ranura 1", r
+    w = FMT.leer_pesos(pathlib.Path(r["archivo"]).read_bytes())
+    assert (w["formato"], w["estado"], w["H"]) == (2, 4, 8)
+    with pytest.raises(SystemExit):
+        _live_cycle(tmp_path / "b", engine, extra=("--oculta", "128"))
