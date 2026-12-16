@@ -1097,12 +1097,16 @@ def senales_anterior(d: dict) -> np.ndarray:
     return X
 
 
-def _extra_anterior(d: dict, Xa: np.ndarray, sel: np.ndarray) -> np.ndarray:
+def _extra_anterior(d: dict, Xa: np.ndarray, sel: np.ndarray,
+                    que: str = "ant") -> np.ndarray:
     """[n, 16, F] para las variantes _ant: SENALES_ANTERIOR repetidas por candidato
     y, si el conjunto trae ``par`` (pares[j, prev, k] - unario[j, k] del selector),
-    ese termino / 10 por candidato (NaN en 0)."""
+    ese termino / 10 por candidato (NaN en 0). ``que``: "ant" las dos, "conf" solo
+    la confianza de j - 1, "par" solo el termino de par."""
     x = np.repeat(Xa[sel][:, None, :], K, 1)
-    if "par" in d and np.isfinite(d["par"]).any():
+    if que == "par":
+        x = x[..., :0]
+    if que != "conf" and "par" in d and np.isfinite(d["par"]).any():
         par = np.nan_to_num(d["par"][sel].astype(np.float32)) / 10.0
         x = np.concatenate([x, par[..., None]], -1)
     return x
@@ -1205,10 +1209,12 @@ def refs_capas(nombre: str, variantes) -> list[str]:
     y perdida (con y sin _ant); _p0 y _p012; el lineal con la misma perdida."""
     out = []
     raiz = nombre
-    for cola in ("_ant", "_cad"):
+    for cola in ("_ant", "_conf", "_par", "_cad"):
         if raiz.endswith(cola):
             raiz = raiz[:-len(cola)]
             out.append(nombre.replace(cola, "", 1))
+            if cola in ("_conf", "_par"):
+                out.append(nombre.replace(cola, "_ant", 1))
     partes = raiz.rsplit("_", 1)
     if len(partes) == 2 and partes[1][:1] == "p" and partes[1][1:2].isdigit():
         unica = partes[0]
@@ -1450,6 +1456,9 @@ def main(argv=None) -> None:
                          "posicion anterior (SENALES_ANTERIOR) y la fila "
                          "TERCIL ANTERIOR")
     ap.add_argument("--anterior-modelos", default="mlp")
+    ap.add_argument("--anterior-versiones", default="ant",
+                    help="con --anterior: ant (confianza de j - 1 y par), conf (solo "
+                         "la confianza, _conf), par (solo el termino de par, _par)")
     ap.add_argument("--anterior-cortes", default="0,1,2",
                     help="cortes de --por-posicion-cortes que tambien van con _ant")
     ap.add_argument("--por-j", action="store_true",
@@ -1629,9 +1638,13 @@ def main(argv=None) -> None:
                     for i_ in inicios for r_ in a.rechazos.split(",")
                     if r_ and r_ != "1"]
         versiones = [("", Te, Tv, 0)]
-        if a.anterior:
-            xe, xv = _extra_anterior(d, Xa, se), _extra_anterior(d, Xa, sv)
-            versiones.append(("_ant", _con_extra(Te, xe), _con_extra(Tv, xv),
+        for que in (a.anterior_versiones.split(",") if a.anterior else []):
+            xe = _extra_anterior(d, Xa, se, que)
+            xv = _extra_anterior(d, Xa, sv, que)
+            if not xe.shape[-1]:
+                _fila(f"{nom_p} _{que}: sin senales (el conjunto no trae par)")
+                continue
+            versiones.append((f"_{que}", _con_extra(Te, xe), _con_extra(Tv, xv),
                               xe.shape[-1]))
         for (suf, Teu, Tvu, ext), (tipo, per, ini_, rch) in itertools.product(
                 versiones, configs):

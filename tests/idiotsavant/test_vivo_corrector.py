@@ -281,6 +281,13 @@ def test_previous_position_signals():
     assert not X[3].any()
     d2 = dict(d, y=np.array([5, 5, 5, 5], np.uint8))
     assert np.array_equal(CE.senales_anterior(d2), X)
+    d["par"] = np.full((4, K), 2.0, np.float32)
+    sel = np.arange(4)
+    full = CE._extra_anterior(d, X, sel)
+    assert full.shape == (4, K, len(CE.SENALES_ANTERIOR) + 1)
+    assert np.array_equal(CE._extra_anterior(d, X, sel, "conf"), full[..., :-1])
+    assert np.array_equal(CE._extra_anterior(d, X, sel, "par"), full[..., -1:])
+    np.testing.assert_allclose(full[..., -1], 0.2)
 
 
 def test_layer_comparisons():
@@ -315,14 +322,16 @@ def test_main_runs_position_layers(tmp_path):
     CE.main([str(tmp_path / "conjunto.npz"), "--nombre", "t", "--modelos",
              "lineal,mlp", "--perdidas", "acept", "--inicios", "beta_tauT",
              "--pasos", "3", "--lote", "64", "--sin-mitades", "--sin-terminos",
-             "--anterior", "--por-j", "--por-posicion-perdidas", "acept",
+             "--anterior", "--por-j", "--anterior-versiones", "ant,conf,par",
+             "--por-posicion-perdidas", "acept",
              "--por-posicion-cortes", "0,1/1,2:bu", "--por-posicion-cadena",
              "no,si", "--anterior-cortes", "1,2:bu", "--solo-particiones", "0"])
     inf = __import__("json").loads(
         (tmp_path / "entrenos" / "t" / "informe.json").read_text())
     var = inf["particiones"]["a_a_resto"]["variantes"]
     u = "mlp_acept_beta_tauT"
-    for k in (u, u + "_ant", u + "_p01", u + "_p01_cad", u + "_p12b",
+    for k in (u, u + "_ant", u + "_conf", u + "_par", u + "_p01", u + "_p01_cad",
+              u + "_p12b",
               u + "_p12u_cad_ant", "lineal_acept_beta_tauT"):
         assert k in var, k
     assert "resto_a_a" not in inf["particiones"]
