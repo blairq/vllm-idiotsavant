@@ -894,3 +894,60 @@ def test_measure_order(tmp_path, monkeypatch, kernels):
     c.orden({"accion": "medir", "captura": True})
     assert c.medir == {"senales": True, "anotar": True, "captura": True, "cada": 1}
     assert int(c.apag[0]) == 0
+
+
+def test_zero_order_marks_and_plain_use_zero_does_not(tmp_path, monkeypatch):
+    """``{"accion": "cero"}`` (the dashboard button): strict body, sent to the
+    ranks as ``usar`` 0, and leaves the ``cero.json`` mark with the version that was
+    in service; a mark that cannot be written still answers (ok false). A plain
+    ``usar`` 0 never writes the mark."""
+    import asyncio
+    import json as js
+    import pathlib
+
+    from fastapi import HTTPException
+
+    from vllm.idiotsavant.vivo import rutas
+
+    monkeypatch.setenv("VLLM_Q4_VIVO_DIR", str(tmp_path / "borrador_vivo" / "corridas"))
+    mandadas = []
+
+    async def mandar(request, tipo, cuerpo):
+        mandadas.append((tipo, cuerpo))
+        return {"tipo": tipo, "id": None,
+                "resultados": [{"antes": {"version": 3}, "despues": {"version": 0}}]}
+
+    monkeypatch.setattr(rutas, "mandar", mandar)
+
+    class Pedido:
+        def __init__(self, cuerpo):
+            self._c = cuerpo
+
+        async def json(self):
+            return self._c
+
+    def post(cuerpo):
+        return asyncio.run(rutas._corrector(Pedido(cuerpo)))
+
+    marca = rutas.marca_cero()
+    r = post({"accion": "cero"})
+    assert mandadas[-1][0] == "corrector"
+    assert {k: v for k, v in mandadas[-1][1].items() if k != "motivo"} == {
+        "accion": "usar", "ranura": 0}
+    assert r["marca"]["ok"] and pathlib.Path(r["marca"]["ruta"]) == marca
+    m = js.loads(marca.read_text())
+    assert m["anterior"] == 3 and m["motivo"] == "orden cero" and m["t"] > 0
+    for malo in ({"accion": "cero", "ranura": 0}, {"accion": "cero", "motivo": 1}):
+        with pytest.raises(HTTPException) as e:
+            post(malo)
+        assert e.value.status_code == 400
+    # plain usar 0 (tools, error fallback): no mark
+    marca.unlink()
+    post({"usar": 0})
+    assert not marca.exists()
+    # the mark cannot be written: the layer still goes to zero, the answer says so
+    marca.parent.rmdir()
+    marca.parent.write_text("no es carpeta")
+    n = len(mandadas)
+    r = post({"accion": "cero"})
+    assert len(mandadas) == n + 1 and r["marca"]["ok"] is False

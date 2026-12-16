@@ -119,22 +119,11 @@ def _fila(texto: str) -> None:
 # --- datos ---------------------------------------------------------------------------
 
 
-# fragmentos por arranque (``corrector_formato.FRAGMENTO_FILAS`` filas cada uno):
-# el numero de un fragmento de otro arranque se corre en este paso para que el orden
-# (``juntar``: ``orden``) siga la hora, y su pedido en ``PEDIDO_PASO`` (los ids se
-# repiten entre arranques)
-NUMERO_PASO = 1_000_000
-PEDIDO_PASO = 1 << 48
-
-
 class Lector:
-    """Lee los fragmentos cerrados nuevos de una raiz, una sola vez cada uno.
-    ``turno``: el lugar del arranque (0 el mas viejo leido); corre el numero y el
-    pedido de sus fragmentos para que no se mezclen con los de otro arranque."""
+    """Lee los fragmentos cerrados nuevos de una raiz, una sola vez cada uno."""
 
-    def __init__(self, raiz: pathlib.Path, turno: int = 0) -> None:
+    def __init__(self, raiz: pathlib.Path) -> None:
         self.raiz = pathlib.Path(raiz)
-        self.turno = int(turno)
         self.vistos: set[str] = set()
         self.salteados = 0
 
@@ -150,27 +139,12 @@ class Lector:
                 self.vistos.add(d.name)
                 self.salteados += 1
                 continue
-            fr["_numero"] = int(d.name) + self.turno * NUMERO_PASO
-            if self.turno:
-                ped = fr["meta"]["pedido"]
-                ped[ped >= 0] += self.turno * PEDIDO_PASO
+            fr["_numero"] = int(d.name)
             self.vistos.add(d.name)
             out.append(fr)
             if tope is not None and sum(len(f["meta"]) for f in out) >= tope:
                 break
         return out
-
-
-def arranques_previos(raiz: pathlib.Path, n: int) -> list[pathlib.Path]:
-    """Las ``n`` carpetas de captura de arranques anteriores a ``raiz`` (hermanas,
-    nombre de sello ``AAAAMMDD-HHMMSS`` menor), de la mas vieja a la mas nueva."""
-    if n <= 0:
-        return []
-    raiz = pathlib.Path(raiz)
-    previas = sorted(d for d in raiz.parent.iterdir()
-                     if d.is_dir() and re.fullmatch(r"\d{8}-\d{6}", d.name)
-                     and d.name < raiz.name)
-    return previas[-n:]
 
 
 def juntar(frs: list[dict]) -> dict:
@@ -563,6 +537,15 @@ class Ciclo:
         if s["version"] != self.version_serv or s["ranura"] == 0:
             if s["ranura"] == 0:
                 self.serv = None
+                # el engine volvio a cero (orden ``cero``, ``usar`` 0 o vuelta por
+                # error): la candidata que seguia a la servida arranca de cero
+                if (self.ranura_serv != 0 and self.cand is not None
+                        and not self.a.desde_cero):
+                    self.cand = inicial(self.a.semilla, self.a.oculta, self.E or 0,
+                                        self.H)
+                    _fila(f"el engine paso de la version {self.version_serv} a la "
+                          "ranura 0: la candidata vuelve a empezar de cero y se "
+                          "compara contra cero")
             else:
                 if not s["archivo"]:
                     raise RuntimeError(f"version {s['version']} en servicio sin "
@@ -771,10 +754,6 @@ def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--fragmentos", default="",
                     help="modo fuera de linea: carpeta con fragmentos ya escritos")
-    ap.add_argument("--arranques-previos", type=int, default=0, metavar="N",
-                    help="en vivo: ademas de la captura del arranque en curso, la de "
-                         "los N arranques anteriores (carpetas hermanas), una vez al "
-                         "empezar; la ventana sigue mandando")
     ap.add_argument("--raiz", default="",
                     help="carpeta de la captura en vivo (por defecto la que publica "
                          "el engine en corrector.captura.carpeta)")
@@ -871,20 +850,10 @@ def main(argv=None) -> list[dict]:
     if raiz is None:
         _fila("fin: la captura del engine no aparecio")
         return ciclo.historia
-    previas = arranques_previos(raiz, a.arranques_previos)
-    lector = Lector(raiz, turno=len(previas))
+    lector = Lector(raiz)
     _fila(f"en vivo: {raiz}; salida {salida}; {a.minutos} min; "
           f"{'sin cargar' if a.sin_cargar else 'carga lo que mejora'}")
     pendientes = 0
-    # arranques anteriores (``--arranques-previos``): sus fragmentos entran una vez,
-    # antes que los del arranque en curso, y cuentan para el primer ciclo
-    for t, d in enumerate(previas):
-        prev = Lector(d, turno=t)
-        frs = prev.nuevos()
-        n = ciclo.agregar(frs) if frs else 0
-        pendientes += n
-        _fila(f"arranque previo {d.name}: {len(frs)} fragmentos, {n} filas "
-              f"(salteados {prev.salteados})")
     while time.time() < fin:
         frs = lector.nuevos()
         pendientes += ciclo.agregar(frs) if frs else 0

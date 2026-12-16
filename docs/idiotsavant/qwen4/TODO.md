@@ -534,8 +534,14 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
   para que la capa converja. `tasas --sin-captura` para medir con la captura
   apagada; gauges `vllm:q4_vivo_capa_version{rol}`, `_aceptacion{rol}` y
   `_datos{tramo}` para el tablero; filas `metricas capa`, `lista` (opencode) y
-  `en_lista` en `fragmentos`; entrenador con posiciones por tramo y
-  `--arranques-previos`.
+  `en_lista` en `fragmentos`; entrenador con posiciones por tramo.
+- [x] Fila 79: el entrenador solo con la captura del arranque en curso (fuera
+  `--arranques-previos`); orden `{"accion": "cero"}` del tablero con marca
+  `cero.json`; el entrenador reinicia su candidata si el engine vuelve a cero;
+  `vivo_corrector_vivo` en `CONVIVEN`.
+- [ ] `--retomar` (fila 79, opción desactivada por defecto): el entrenador escribe
+  `ultima.json` tras cada carga buena y al empezar la retoma si es posterior a la
+  marca de cero (sha256; si falla, fila y sigue en cero). Commit aparte.
 - [x] A confirmar por el dueño (16-12), resuelto por él el mismo día (fila 78):
   `test_decisiones_q4.py` fallaba por (1) opciones `VLLM_Q4_VIVO_*` de la rama sin
   llave en el embudo → excepciones con fecha; (2) la guarda del código congelado

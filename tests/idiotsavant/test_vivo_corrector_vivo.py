@@ -522,22 +522,31 @@ def test_row_cap_wins_over_the_engine_cap(tmp_path):
     assert np.allclose(g[first], 0.5) and np.allclose(g[~first], 2.0)
 
 
-def test_previous_startups_shift_order_and_requests(tmp_path):
-    """``--arranques-previos``: the sibling folders before the current one, oldest
-    first; a later startup's fragments sort after an earlier one's and the same
-    request id in two startups stays two requests."""
-    base = tmp_path / "corrector_vivo"
-    for nombre in ("20261216-090000", "20261216-100000", "20261216-110000"):
-        FMT.escribir_fragmento(base / nombre, 0, _fragment(20, 4, True, 7))
-    (base / "otra").mkdir()
-    actual = base / "20261216-110000"
-    assert [d.name for d in CV.arranques_previos(actual, 5)] == [
-        "20261216-090000", "20261216-100000"]
-    assert CV.arranques_previos(actual, 0) == []
-    viejo = CV.Lector(base / "20261216-090000", turno=0).nuevos()[0]
-    nuevo = CV.Lector(actual, turno=2).nuevos()[0]
-    assert nuevo["_numero"] > viejo["_numero"]
-    assert not set(viejo["meta"]["pedido"]) & set(nuevo["meta"]["pedido"])
+def test_engine_back_to_zero_restarts_the_candidate(tmp_path, engine):
+    """The engine goes from a served version to slot 0 (the ``cero`` order, a plain
+    ``usar`` 0 or the error fallback): the candidate that followed the served layer
+    starts from zero again and is compared against zero; with ``--desde-cero`` the
+    candidate is its own line and is kept."""
+    w = FMT.cero(11, escala=1.0)
+    w["w2"][:] = 0.25
+    FMT.escribir_pesos(tmp_path / "v5.safetensors", w, 5)
+    servida = {"usar": 1, "ranuras": {"1": {
+        "version": 5, "archivo": str(tmp_path / "v5.safetensors")}}}
+    engine.corrector = servida
+    ciclo, frs = _live_cycle(tmp_path / "a", engine)
+    ciclo.agregar(frs)
+    assert ciclo.cand["w2"].any() and ciclo.serv is not None
+    engine.corrector = {"usar": 0, "ranuras": servida["ranuras"]}
+    ciclo.sincronizar()
+    assert ciclo.serv is None and (ciclo.ranura_serv, ciclo.version_serv) == (0, 0)
+    assert not ciclo.cand["w2"].any()
+    engine.corrector = servida
+    ciclo, frs = _live_cycle(tmp_path / "b", engine, extra=("--desde-cero",))
+    ciclo.agregar(frs)
+    ciclo.cand["w2"][:] = 0.1
+    engine.corrector = {"usar": 0, "ranuras": servida["ranuras"]}
+    ciclo.sincronizar()
+    assert ciclo.serv is None and np.allclose(ciclo.cand["w2"], 0.1)
 
 
 def test_cycle_row_counts_positions_per_segment(tmp_path):

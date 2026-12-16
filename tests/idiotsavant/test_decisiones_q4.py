@@ -517,6 +517,22 @@ def test_sin_empujon_fijo_por_defecto():
     assert fila and "no se usaba mas eso" in fila[0]
 
 
+def test_entrenador_solo_con_el_arranque_en_curso():
+    """Fila 79 (16-12): el entrenador en vivo no lee capturas de arranques
+    anteriores (ni la opcion ni carpetas hermanas) y la orden ``cero`` deja su
+    marca con la credencial de administracion."""
+    cv = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo" / "corrector_vivo.py"
+          ).read_text()
+    assert "--arranques-previos" not in cv
+    assert not re.search(r"\.parent\.iterdir\(\)", cv)
+    rutas = (RAIZ / "vllm" / "idiotsavant" / "vivo" / "rutas.py").read_text()
+    assert re.search(r'"/corrector", _corrector,[^)]*dependencies=_ADMIN', rutas)
+    assert '"cero.json"' in rutas
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 79 |")]
+    assert fila and "al iniciar que arranque de cero" in fila[0]
+    assert "mantenga la capa que tenia en cache" in fila[0]
+
+
 # --- Codigo congelado (DECISIONES, fila 43) ---
 
 

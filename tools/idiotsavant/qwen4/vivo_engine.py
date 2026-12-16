@@ -442,8 +442,10 @@ ESPERA_CPU = 1800.0
 
 # Corridas del panel que conviven con una medicion: las de vivo_engine y el
 # controlador del borrador vivo (manda ordenes al engine durante la sesion; es
-# parte de lo que se mide, no ruido de CPU). lanzar_q4.py no las hace esperar.
-CONVIVEN = ("vivo_engine", "vivo_controlador")
+# parte de lo que se mide, no ruido de CPU) y el entrenador en vivo de la capa
+# (``vivo_corrector_vivo``: entrena con la carga de la sesion; su CPU es parte del
+# engine en vivo). lanzar_q4.py no las hace esperar.
+CONVIVEN = ("vivo_engine", "vivo_controlador", "vivo_corrector_vivo")
 
 
 def corridas_cpu() -> list[str]:

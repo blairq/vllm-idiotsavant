@@ -588,11 +588,58 @@ def _ruta_tablas(tipo: str):
 for _tipo in TABLAS:
     router.add_api_route(f"/{_tipo}", _ruta_tablas(_tipo), methods=["POST"],
                          dependencies=_ADMIN)
+def marca_cero() -> pathlib.Path:
+    """La marca de la orden ``cero`` (la capa puesta en cero a pedido): el
+    entrenador con ``--retomar`` no retoma una capa guardada antes."""
+    return (opciones.carpeta_base().parent / "corrector_vivo_entrenos"
+            / "cero.json")
+
+
+def _escribir_marca_cero(anterior) -> dict:
+    """Escribe la marca (temporal + renombre); un fallo no deshace la orden: queda
+    en la respuesta."""
+    import json
+    import os
+    import time
+
+    ruta = marca_cero()
+    try:
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ruta.with_name(f".{ruta.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"t": time.time(), "fecha": time.strftime(
+            "%Y-%m-%d %H:%M:%S"), "anterior": anterior, "motivo": "orden cero"}))
+        os.replace(tmp, ruta)
+    except OSError as e:
+        return {"ruta": str(ruta), "ok": False, "error": f"{type(e).__name__}: {e}"}
+    return {"ruta": str(ruta), "ok": True}
+
+
+def validar_cero(cuerpo: dict) -> dict:
+    """``{"accion": "cero"}`` (y ``motivo`` opcional, texto): nada mas."""
+    if cuerpo.get("accion") != "cero" or not set(cuerpo) <= {"accion", "motivo"}:
+        raise ValueError('va {"accion": "cero"} (y "motivo" opcional) y nada mas')
+    if not isinstance(cuerpo.get("motivo", ""), str):
+        raise ValueError("motivo: va texto")
+    return {"accion": "usar", "ranura": 0,
+            "motivo": cuerpo.get("motivo") or "orden cero"}
+
+
 async def _corrector(request: Request) -> dict:
     """``POST /vivo/corrector``: las ordenes de la capa van a los rangos; el informe
     del entrenador en vivo (``{"entrenador": {"nuevas", "cada"}}``, para
-    ``vllm:q4_vivo_capa_avance``) queda en la API."""
+    ``vllm:q4_vivo_capa_avance``) queda en la API. ``{"accion": "cero"}`` (la del
+    tablero): lo mismo que ``usar`` 0 y ademas la marca ``cero.json``; el ``usar`` 0
+    de las herramientas y la vuelta a cero por error no la dejan."""
     cuerpo = await _cuerpo(request)
+    if cuerpo.get("accion") == "cero":
+        try:
+            orden = validar_cero(cuerpo)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
+        r = await mandar(request, "corrector", orden)
+        resultados = r.get("resultados") or [{}]
+        antes = (resultados[0].get("antes") or {}).get("version")
+        return {**r, "marca": _escribir_marca_cero(antes)}
     if "entrenador" in cuerpo:
         from vllm.idiotsavant.vivo import metricas_memoria
 
