@@ -2403,7 +2403,7 @@ def _corrector_filas(p: Panel, nom: str, c: dict | None) -> int:
 def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
     """Los fragmentos cerrados de la captura liviana de este arranque (la carpeta
     de ``/vivo/estado``, misma ruta en el host): formas y tipos (``leer_fragmento``),
-    ``lp`` sin NaN en las posiciones verificadas (j < ns; -inf es legitimo: p = 0
+    ``lp`` sin NaN en las posiciones verificadas (j < min(ns, nb); -inf: p = 0
     con los filtros del Qwen4) y g finita; ok con al menos un fragmento y nada de
     eso. Dato: candidatos con p > 0 y posiciones con alguno."""
     import numpy as np
@@ -2420,8 +2420,7 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
             a = F.leer_fragmento(d)
             n = len(a["meta"])
             filas += n
-            ns = np.minimum(a["meta"]["ns"].astype(np.int64), F.P)
-            ver = np.arange(F.P)[None, :] < ns[:, None]           # [n, P]
+            ver = F.verificadas(a["meta"])                         # [n, P]
             malas = ver & np.isnan(a["lp"]).any(-1)                # [n, P]
             if malas.any():
                 nan_frag[pathlib.Path(str(d)).name] = int(malas.sum())
@@ -2432,7 +2431,7 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
                     if len(nan_ej) < 12:
                         nan_ej.append(f"(pedido {int(a['meta']['pedido'][r])}, paso "
                                       f"{int(a['meta']['paso'][r])}, j {int(j)}, ns "
-                                      f"{ns_r})")
+                                      f"{ns_r}, nb {int(a['meta']['nb'][r])})")
             lp = a["lp"][ver]                                      # [m, K]
             total_lp += lp.size
             nan_lp += int(np.isnan(lp).sum())

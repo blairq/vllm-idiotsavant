@@ -12,7 +12,7 @@ Ciclo:
    espera a que aparezca); un fragmento que desaparece (rotacion) o no se puede leer
    se saltea. Las posiciones se arman una vez por fragmento y se guardan;
 2. con las ultimas ``--ventana`` filas junta las posiciones verificadas del grupo
-   vivo (j < ns, con la p del Qwen4 registrada; -inf = p 0) de pedidos con
+   vivo (j < min(ns, nb), con la p del Qwen4 registrada; -inf = p 0) de pedidos con
    identificador (las de pedido -1 se dejan y se cuentan) y aparta por pedido los
    mas recientes (``--apartar``) para comparar;
 3. entrena con la aceptacion esperada sum_k min(p_k, q_k), reproduciendo el orden
@@ -157,12 +157,12 @@ def juntar(frs: list[dict]) -> dict:
 
 def posiciones(d: dict, G: float = G_DEFECTO) -> tuple[dict, int]:
     """(posiciones, dejadas por pedido -1). Las posiciones verificadas del grupo vivo
-    (j < ns, temperatura > 0, la p registrada: no todas NaN; -inf es p 0) de pedidos
-    con identificador, con lo que la reproduccion necesita, aplanadas a [M, ...]:
+    (j < min(ns, nb), temperatura > 0, la p registrada: no todas NaN; -inf es p 0)
+    de pedidos con identificador, con lo que la reproduccion necesita, aplanadas a
+    [M, ...]:
     las senales ``x`` en f16 (``z_base`` arma la entrada) y, con el campo ``h``,
     sus bits bf16. ``G``: el recorte de g (el de la fila si la captura lo trae)."""
     m = d["meta"]
-    N = len(m)
     cand = d["cand"].astype(np.int64)
     idx = d["idx"].astype(np.int64)
     elegido = np.where(idx >= 0, np.take_along_axis(cand, np.maximum(idx, 0)[..., None],
@@ -173,9 +173,9 @@ def posiciones(d: dict, G: float = G_DEFECTO) -> tuple[dict, int]:
     for j in range(1, P):
         n[:, j] += (cand[:, j, :, None] == elegido[:, None, :j]).sum(-1)
     flag = (d["pen_prompt"] != 0) | (n > 0)
-    jj = np.broadcast_to(np.arange(P), (N, P))
     lp = d["lp"]
-    base = (jj < m["ns"][:, None]) & (m["temp"][:, None] > 0) \
+    # verificadas contra una propuesta (j < min(ns, nb)); las 16 NaN, de defensa
+    base = FMT.verificadas(m) & (m["temp"][:, None] > 0) \
         & ~np.isnan(lp).all(-1) & (m["grupo"] == GRUPO_VIVO)[:, None]
     con_pedido = (m["pedido"] >= 0)[:, None]
     sin_pedido = int((base & ~con_pedido).sum())

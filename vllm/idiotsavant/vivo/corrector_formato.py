@@ -270,13 +270,18 @@ def leer_pesos(datos: bytes, oculta_max: int = OCULTA_MAX) -> dict:
 
 # --- captura liviana ------------------------------------------------------------------
 # Una fila = una propuesta de un pedido unida con su verificacion (solo el rango 0).
-META = np.dtype([
+# Version 1: sin ``nb``. Version 2 (16-12): ``nb``, el largo del borrador verificado
+# en ese paso (el planificador lo recorta cerca del fin; 0 = paso sin borrador).
+CAPTURA_VERSION = 2
+_META_CAMPOS = [
     ("t_ns", "<i8"), ("paso", "<i8"), ("pedido", "<i8"), ("tramo", "u1", (P,)),
     ("grupo", "u1"), ("ns", "u1"), ("temp", "<f4"), ("tau", "<f4", (P,)),
     ("ranura", "u1"), ("version", "<i4"), ("rep", "<f4"), ("frec", "<f4"),
     ("pres", "<f4"), ("min_p", "<f4"), ("minp_mult", "<f4", (P,)), ("top_k", "<i4"),
     ("top_p", "<f4"), ("tope", "<f4"),   # tope: el G servido en ese paso
-])
+]
+META_V1 = np.dtype(_META_CAMPOS)
+META = np.dtype(_META_CAMPOS + [("nb", "u1")])
 # {archivo: (forma de una fila, dtype)} de un fragmento (ademas de ``meta.npy``)
 CAMPOS = {
     "cand": ((P, K), np.dtype("<i4")),        # candidatos
@@ -303,6 +308,15 @@ def bytes_por_fila(H: int = 0) -> int:
                                 for f, d in CAMPOS.values()) + 2 * P * H)
 
 
+def verificadas(meta: np.ndarray) -> np.ndarray:
+    """[n, P] bool: las posiciones verificadas CONTRA UNA PROPUESTA del borrador, j <
+    min(ns, nb). La posicion j = nb (todo el borrador aceptado: el token extra del
+    Qwen4) no tuvo propuesta verificada y queda afuera; un paso sin borrador (nb =
+    0) no tiene ninguna."""
+    lim = np.minimum(meta["ns"].astype(np.int64), meta["nb"].astype(np.int64))
+    return np.arange(P)[None, :] < np.minimum(lim, P)[:, None]
+
+
 def h_float32(h: np.ndarray) -> np.ndarray:
     """Los bits bf16 (int16) del campo ``h`` como float32."""
     return (np.asarray(h, np.int16).astype(np.int32) << 16).view(np.float32)
@@ -320,10 +334,17 @@ def fragmentos(raiz: str | pathlib.Path) -> list[pathlib.Path]:
 
 def leer_fragmento(d: str | pathlib.Path) -> dict[str, np.ndarray]:
     """Los arreglos de un fragmento cerrado (``meta`` y ``CAMPOS``), con las formas
-    y tipos comprobados."""
+    y tipos comprobados. Un ``meta`` de la version 1 (sin ``nb``) se lee con ``nb``
+    = P (lo que se suponia entonces: el chequeo de los 16 NaN sigue de defensa)."""
     d = pathlib.Path(d)
     out = {"meta": np.load(d / "meta.npy")}
-    if out["meta"].dtype != META:
+    if out["meta"].dtype == META_V1:
+        m = np.zeros(len(out["meta"]), META)
+        for k in META_V1.names:
+            m[k] = out["meta"][k]
+        m["nb"] = P
+        out["meta"] = m
+    elif out["meta"].dtype != META:
         raise ValueError(f"{d}: meta.npy con otro dtype")
     n = len(out["meta"])
     for k, (forma, dt) in CAMPOS.items():

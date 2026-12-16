@@ -38,7 +38,9 @@ corrector uses on the CPU:
   validator and the worker order; a file outside ``datos/t/borrador_vivo`` is
   refused.
 * ``test_engine_fragment_check``: the ``vivo_engine`` fragment row (no NaN log p
-  where verified).
+  where verified against a proposal, j < min(ns, nb)) and its NaN detail row.
+* ``test_fragment_version1_and_verified_positions``: a version-1 fragment (no
+  ``nb``) is read with nb = P; verified positions are j < min(ns, nb, P).
 * ``test_measure_order``: the ``medir`` order switches signals, n-gram table and
   light capture (1 of every N) off and on, only to measure their cost.
 * ``test_rotate_disk_cap``: orphan partial fragments are removed, the one being
@@ -563,6 +565,7 @@ def test_engine_fragment_check(tmp_path):
     for k, (forma, dt) in F.CAMPOS.items():
         arr[k] = np.zeros((filas, *forma), dt)
     arr["meta"]["ns"] = [1, 3, P + 1, 2]
+    arr["meta"]["nb"] = P
     arr["lp"][:] = -1.5
     arr["lp"][0, 1:] = np.nan                      # beyond ns: not checked
     arr["lp"][1, 0, 3:] = -np.inf                  # p = 0 (filters): legitimate
@@ -574,10 +577,45 @@ def test_engine_fragment_check(tmp_path):
     n_pos = 1 + 3 + P + 2
     assert f"({n_pos - 1} de {n_pos})" in filas_[-1]
     assert f"({n_pos * K - K - (K - 3)} de {n_pos * K})" in filas_[-1]
+    # a trimmed draft (nb = 2) all accepted (ns = 3): j = 2 is the Qwen4's extra
+    # token, with no proposal verified, and its NaN log p is not checked; a step
+    # with no draft (nb = 0, ns = 1) has no verified position at all
+    corto = {k: v.copy() for k, v in arr.items()}
+    corto["meta"]["ns"] = [3, 1, P + 1, 2]
+    corto["meta"]["nb"] = [2, 0, P, P]
+    corto["lp"][0] = -1.5
+    corto["lp"][0, 2:] = np.nan
+    corto["lp"][1] = np.nan
+    F.escribir_fragmento(tmp_path / "corto", 0, corto)
+    assert ve._corrector_fragmentos(panel, "t", {"carpeta": str(tmp_path / "corto")})
     arr["lp"][1, 2, 5] = np.nan                    # j = 2 < ns = 3: verified
     F.escribir_fragmento(raiz, 1, arr)
     assert not ve._corrector_fragmentos(panel, "t", {"carpeta": str(raiz)})
-    assert "MAL" in filas_[-1]
+    assert "MAL" in filas_[-2]
+    # the detail row: where the NaN falls
+    assert "fragmentos   nan" in filas_[-1] and "j 2, ns 3, nb 7" in filas_[-1]
+
+
+def test_fragment_version1_and_verified_positions(tmp_path):
+    """A version-1 fragment (no ``nb``) is read with nb = P; ``verificadas`` is
+    j < min(ns, nb, P)."""
+    filas = 3
+    arr = {"meta": np.zeros(filas, F.META)}
+    for k, (forma, dt) in F.CAMPOS.items():
+        arr[k] = np.zeros((filas, *forma), dt)
+    arr["meta"]["ns"] = [2, P + 1, 4]
+    arr["meta"]["nb"] = [P, P, 3]
+    d = F.escribir_fragmento(tmp_path, 0, arr)
+    ver = F.verificadas(F.leer_fragmento(d)["meta"])
+    assert ver.sum(1).tolist() == [2, P, 3]
+    viejo = np.zeros(filas, F.META_V1)
+    for k in F.META_V1.names:
+        viejo[k] = arr["meta"][k]
+    np.save(d / "meta.npy", viejo)
+    back = F.leer_fragmento(d)["meta"]
+    assert back.dtype == F.META and back["nb"].tolist() == [P] * filas
+    assert F.verificadas(back).sum(1).tolist() == [2, P, 4]
+    assert F.CAPTURA_VERSION == 2
 
 
 @pytest.mark.parametrize("kernels", [False, True])

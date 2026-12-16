@@ -49,6 +49,7 @@ def _fragment(n: int, seed: int, signal: bool, first_request: int, H: int = 0,
     meta["paso"] = np.arange(n)
     meta["tramo"] = rng.integers(0, 3, (n, P))
     meta["ns"] = P
+    meta["nb"] = P
     meta["temp"] = 1.0
     meta["tau"] = 1.0
     meta["rep"] = 1.0
