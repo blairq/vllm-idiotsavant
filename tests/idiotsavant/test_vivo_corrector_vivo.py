@@ -631,3 +631,66 @@ def test_cycle_row_counts_positions_per_segment(tmp_path):
     assert set(pt) == set(CV.TRAMOS)
     assert sum(x["entrenar"] for x in pt.values()) == r["entrenar"]
     assert sum(x["apartadas"] for x in pt.values()) == r["apartadas"]
+
+
+def test_offline_diagnostic_matches_direct_computation(tmp_path, capsys):
+    """Offline the cycle adds a diagnostic: trainable weights, new against served
+    per segment on the held-out part (per-request interval), expected acceptance on
+    everything trained and on the held-out part, and the gap between the two gains;
+    all equal to the direct computation (the chunked pass included). Live, no
+    diagnostic."""
+    pos, _ = _pos(tmp_path / "f", _fragment(600, 41, True, 0, H=8))
+    ent, ap = CV.apartar(pos, 0.2)
+    Pe, Pa = CV._tomar(pos, ent), CV._tomar(pos, ap)
+    w = CV.inicial(3, 16, 4, 8)
+    w["w2"][:] = np.random.default_rng(2).standard_normal(16).astype(np.float32)
+    a_new = CV.aceptacion(Pa, CV.g_de(w, Pa))
+    a_srv = CV.aceptacion(Pa, CV.g_de(None, Pa))
+    dg = CV.diagnostico(w, None, Pe, Pa, a_new, a_srv)
+    assert dg["pesos"] == sum(v.size for v in w.values())
+    tr = Pa["tramo"]
+    for i, n in enumerate(CV.TRAMOS):
+        m = tr == i
+        d = dg["por_tramo"][n]
+        assert d["posiciones"] == int(m.sum()) > 0
+        assert np.isclose(d["dif"], float((a_new[m] - a_srv[m]).mean()))
+        assert d["ic95"][0] <= d["dif"] <= d["ic95"][1]
+    np.testing.assert_allclose(CV.aceptacion_por_partes(w, Pe, parte=37),
+                               CV.aceptacion(Pe, CV.g_de(w, Pe)), rtol=1e-6)
+    e_new = float(CV.aceptacion(Pe, CV.g_de(w, Pe)).mean())
+    e_srv = float(CV.aceptacion(Pe, CV.g_de(None, Pe)).mean())
+    assert np.isclose(dg["entrenado"]["nueva"], e_new)
+    assert np.isclose(dg["entrenado"]["servida"], e_srv)
+    assert np.isclose(dg["brecha"], (e_new - e_srv) - (a_new.mean() - a_srv.mean()))
+    # through the offline cycle: the row is printed and kept in the history
+    src = tmp_path / "frag"
+    for i in range(3):
+        FMT.escribir_fragmento(src, i + 1, _fragment(1000, 10 + i, True, 100 * i))
+    hist = CV.main(["--fragmentos", str(src), "--salida", str(tmp_path / "out"),
+                    "--cada", "3000", "--pasos", "100", "--lote", "1024",
+                    "--minimo", "50", "--prioridad", "0"])
+    assert "diagnostico" in hist[0]
+    assert "ciclo 1 diagnostico: pesos entrenables" in capsys.readouterr().out
+
+
+def test_live_cycle_has_no_diagnostic(tmp_path, engine):
+    ciclo, frs = _live_cycle(tmp_path, engine)
+    assert "diagnostico" not in ciclo.correr(ciclo.agregar(frs))
+
+
+def test_state_weight_decay_only_on_the_projection(tmp_path):
+    """``--decaimiento-a``: off (0) is the same Adam as always (same bits); on a
+    format 1 layer it changes nothing (no A); on format 2 it keeps A smaller than
+    training without it."""
+    pos, _ = _pos(tmp_path, _fragment(400, 43, True, 0, H=8))
+    w1 = CV.inicial(4, 16)
+    base, _ = CV.entrenar(w1, pos, 60, 256, 0.03, 9)
+    for dec in (0.0, 5.0):
+        otra, _ = CV.entrenar(w1, pos, 60, 256, 0.03, 9, dec)
+        assert all(np.array_equal(base[k], otra[k]) for k in base)
+    w2 = CV.inicial(4, 16, 4, 8)
+    sin, _ = CV.entrenar(w2, pos, 60, 256, 0.03, 9)
+    cero, _ = CV.entrenar(w2, pos, 60, 256, 0.03, 9, 0.0)
+    con, _ = CV.entrenar(w2, pos, 60, 256, 0.03, 9, 5.0)
+    assert all(np.array_equal(sin[k], cero[k]) for k in sin)
+    assert np.linalg.norm(con["A"]) < np.linalg.norm(sin["A"])
