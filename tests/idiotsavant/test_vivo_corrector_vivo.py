@@ -17,8 +17,11 @@ Run through the panel: ``lanzar_q4.py pruebas --tanda vivo_corrector --cpu --fon
 
 from __future__ import annotations
 
+import http.server
+import json
 import pathlib
 import sys
+import threading
 
 import numpy as np
 import pytest
@@ -144,7 +147,7 @@ def test_cycle_accepts_signal_discards_noise(tmp_path, signal):
     else:
         assert r["decision"] == "descartado", r
     # control: served g (zero) recomputed equals the captured g
-    assert r["control_max"] == 0.0 and r["control_n"] > 0
+    assert r["control_max"] == 0.0 and r["control_fuera"] == 0 and r["control_n"] > 0
 
 
 def test_partial_and_rotated_fragments_are_skipped(tmp_path):
@@ -156,3 +159,105 @@ def test_partial_and_rotated_fragments_are_skipped(tmp_path):
     frs = lec.nuevos()
     assert [f["_numero"] for f in frs] == [1] and lec.salteados == 1
     assert lec.nuevos() == []
+
+
+def test_control_tolerates_f16_only():
+    w = FMT.cero(4, escala=1.0)
+    w["w2"][:] = 0.7
+    w["b2"][:] = 0.3
+    z = np.random.default_rng(0).standard_normal((500, K, FMT.ENTRADA))
+    g = CV.g_de(w, z.astype(np.float32), 3.0)
+    biggest, out = CV.control_g(g.astype(np.float16), g)
+    assert 0 < biggest < 5e-3 and out == 0
+    _, out = CV.control_g((g + 0.05).astype(np.float16), g)
+    assert out > 0
+
+
+class _Engine:
+    """Fake ``/vivo/estado`` + ``/vivo/corrector`` (loads fail with ``falla``)."""
+
+    def __init__(self):
+        self.corrector = {"usar": 0, "ranuras": {}}
+        self.posts: list[dict] = []
+        self.falla: int | None = None
+        eng = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _reply(self, code, body):
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._reply(200, {"corrector": eng.corrector})
+
+            def do_POST(self):
+                n = int(self.headers["Content-Length"])
+                body = json.loads(self.rfile.read(n))
+                eng.posts.append(body)
+                if "ranura" in body:
+                    if eng.falla:
+                        return self._reply(eng.falla, {"error": "no"})
+                    eng.corrector["ranuras"][str(body["ranura"])] = {
+                        "version": body["version"], "archivo": body["archivo"]}
+                elif "usar" in body:
+                    eng.corrector["usar"] = body["usar"]
+                self._reply(200, {})
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+
+@pytest.fixture
+def engine():
+    e = _Engine()
+    yield e
+    e.srv.shutdown()
+
+
+def _live_cycle(tmp_path, engine):
+    src = tmp_path / "frag"
+    for i in range(3):
+        FMT.escribir_fragmento(src, i + 1, _fragment(1000, 20 + i, True, 100 * i))
+    a = CV.argumentos(["--salida", str(tmp_path / "out"), "--pasos", "300",
+                       "--lote", "2048", "--minimo", "50", "--lr", "0.03"])
+    (tmp_path / "out").mkdir()
+    ciclo = CV.Ciclo(a, tmp_path / "out", CV.Servidor(engine.url, [], clave="x"))
+    return ciclo, CV.Lector(src).nuevos()
+
+
+def test_service_read_from_engine_and_free_slot(tmp_path, engine):
+    """The served version/slot come from /vivo/estado (also when the engine changes
+    it between cycles); the new weights go to the slot not in service."""
+    ciclo, frs = _live_cycle(tmp_path, engine)
+    assert (ciclo.ranura_serv, ciclo.version_serv, ciclo.serv) == (0, 0, None)
+    w7 = FMT.cero(9)
+    FMT.escribir_pesos(tmp_path / "v7.safetensors", w7, 7)
+    engine.corrector = {"usar": 2, "ranuras": {"2": {
+        "version": 7, "archivo": str(tmp_path / "v7.safetensors")}}}
+    r = ciclo.correr(ciclo.agregar(frs))
+    assert r["decision"] == "cargado en la ranura 1", r
+    assert r["version"] == ciclo.version_serv == 8 and ciclo.ranura_serv == 1
+    load, use = engine.posts[-2:]
+    assert load["ranura"] == 1 and load["version"] == 8
+    assert set(load["prueba"]) == {"nueva", "anterior", "filas", "margen"}
+    assert use == {"usar": 1} and engine.corrector["usar"] == 1
+
+
+def test_failed_load_keeps_service_and_version(tmp_path, engine):
+    ciclo, frs = _live_cycle(tmp_path, engine)
+    engine.falla = 500
+    r = ciclo.correr(ciclo.agregar(frs))
+    assert r["decision"] == "carga fallida: 500 (ranura 1)", r
+    assert (ciclo.version_serv, ciclo.ranura_serv, ciclo.serv) == (0, 0, None)
+    assert r["version"] == 0 and engine.corrector["usar"] == 0
+    engine.falla = None
+    r = ciclo.correr(0)
+    assert r["decision"] == "cargado en la ranura 1", r
+    assert engine.posts[-2]["version"] == 1 and ciclo.version_serv == 1

@@ -19,9 +19,12 @@ Ciclo:
    sobre s'/T) y q = softmax(s'' / (T tau_j)); sigue desde los pesos anteriores;
 4. compara en lo apartado la aceptacion esperada de los pesos nuevos contra la de
    los que estan en servicio (recalculada con sus pesos; la g capturada se usa de
-   control: tiene que coincidir); diferencia apareada por pedido con IC95;
+   control: tiene que coincidir con la tolerancia de f16);
+   diferencia apareada por pedido con IC95;
 5. si mejora (el extremo inferior del IC sobre ``--margen``) escribe el archivo,
-   lo carga en una ranura libre (``POST /vivo/corrector``) y lo pone en servicio;
+   lo carga en la ranura libre (la que no esta en servicio segun el bloque
+   ``corrector`` de ``/vivo/estado``, leido al arrancar y antes de cada carga) y
+   lo pone en servicio; si la carga falla, lo servido y la version no cambian;
    si no, lo descarta (los pesos entrenados siguen siendo el punto de partida del
    proximo ciclo);
 6. una fila por ciclo.
@@ -42,6 +45,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 
@@ -250,29 +254,75 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float, G: float,
 
 
 class Servidor:
-    """Carga y pone en servicio por ``POST /vivo/corrector``; la clave se lee como
-    la leen las herramientas ``vivo_engine`` y no se escribe ni se imprime."""
+    """Lee el servicio y carga por ``/vivo/corrector``; la clave se lee como la leen
+    las herramientas ``vivo_engine`` y no se escribe ni se imprime."""
 
-    def __init__(self, url: str, mapa: list[tuple[str, str]]) -> None:
-        import vivo_engine
-
+    def __init__(self, url: str, mapa: list[tuple[str, str]],
+                 clave: str | None = None) -> None:
         from vivo.controlador import Cliente
 
+        if clave is None:
+            import vivo_engine
+
+            clave = vivo_engine.clave()
         self.cli = Cliente(url, "VLLM_API_KEY", mapa)
-        self.cli._clave = vivo_engine.clave()
+        self.cli._clave = clave
+
+    def servicio(self) -> dict:
+        """El bloque ``corrector`` de ``/vivo/estado``: ``{"ranura", "version",
+        "archivo"}`` de lo que esta en servicio (ranura 0 = g = 0)."""
+        return servicio_de(self.cli.estado(), self.cli.al_host)
 
     def cargar(self, ranura: int, version: int, archivo: pathlib.Path,
-               sha: str, prueba: dict) -> dict:
-        r1 = self.cli._pedido("POST", "/vivo/corrector", {
+               sha: str, prueba: dict) -> None:
+        self.cli._pedido("POST", "/vivo/corrector", {
             "ranura": ranura, "version": version,
             "archivo": self.cli.al_servidor(str(archivo)), "sha256": sha,
             "prueba": prueba})
-        r2 = self.cli._pedido("POST", "/vivo/corrector", {"usar": ranura})
-        return {"cargar": r1, "usar": r2}
+        self.cli._pedido("POST", "/vivo/corrector", {"usar": ranura})
 
-    def descartar(self, prueba: dict, version: int) -> dict:
-        return self.cli._pedido("POST", "/vivo/corrector",
-                                {"descartado": {**prueba, "version": version}})
+    def descartar(self, prueba: dict, version: int) -> None:
+        self.cli._pedido("POST", "/vivo/corrector",
+                         {"descartado": {**prueba, "version": version}})
+
+
+def servicio_de(estado: dict, al_host=str) -> dict:
+    """De ``/vivo/estado``: ``corrector = {"usar": ranura en servicio, "ranuras":
+    {ranura: {"version", "archivo"}}}`` (las ranuras como dict con claves texto o
+    numero, o lista con su campo ``ranura``)."""
+    c = estado.get("corrector")
+    if not isinstance(c, dict) or "usar" not in c:
+        raise RuntimeError("/vivo/estado sin el bloque corrector (o sin usar)")
+    ranura = int(c["usar"])
+    if ranura == 0:
+        return {"ranura": 0, "version": 0, "archivo": None}
+    rs = c.get("ranuras") or {}
+    if isinstance(rs, list):
+        rs = {int(x["ranura"]): x for x in rs}
+    info = rs.get(ranura) or rs.get(str(ranura))
+    if not info or "version" not in info:
+        raise RuntimeError(f"/vivo/estado: ranura {ranura} en servicio sin version")
+    arch = info.get("archivo")
+    return {"ranura": ranura, "version": int(info["version"]),
+            "archivo": al_host(arch) if arch else None}
+
+
+def codigo_de(e: Exception) -> str:
+    m = re.search(r"HTTP (\d+)", str(e))
+    return m.group(1) if m else type(e).__name__
+
+
+# tolerancia del control: la g capturada viaja en f16 (eps 2^-10 relativo)
+TOL_ABS, TOL_REL = 1e-3, 2e-3
+
+
+def control_g(capturada: np.ndarray, calculada: np.ndarray) -> tuple[float, int]:
+    """(diferencia maxima, cuantas fuera de la tolerancia de f16)."""
+    if capturada.size == 0:
+        return 0.0, 0
+    d = np.abs(capturada.astype(np.float32) - calculada)
+    fuera = d > TOL_ABS + TOL_REL * np.abs(calculada)
+    return float(d.max()), int(fuera.sum())
 
 
 # --- ciclo ---------------------------------------------------------------------------
@@ -284,12 +334,31 @@ class Ciclo:
         self.salida = salida
         self.servidor = servidor
         self.cand = FMT.cero(a.semilla)        # punto de partida del entrenamiento
-        self.serv: dict | None = None          # en servicio (None = g = 0)
+        self.serv: dict | None = None          # pesos en servicio (None = g = 0)
         self.ranura_serv = 0
-        self.version = a.version_inicial
+        self.version_serv = 0
+        self.version = 0                       # la ultima escrita y en servicio
         self.filas: list[dict] = []
         self.n = 0
         self.historia: list[dict] = []
+        if servidor is not None:
+            self.sincronizar()
+
+    def sincronizar(self) -> None:
+        """Toma del engine la ranura y la version en servicio; si la version no es
+        la que se tiene en memoria, lee sus pesos del archivo que informa."""
+        s = self.servidor.servicio()
+        if s["version"] != self.version_serv or s["ranura"] == 0:
+            if s["ranura"] == 0:
+                self.serv = None
+            else:
+                if not s["archivo"]:
+                    raise RuntimeError(f"version {s['version']} en servicio sin "
+                                       "archivo: no se puede recalcular su g")
+                self.serv = FMT.leer_pesos(
+                    pathlib.Path(s["archivo"]).read_bytes())["pesos"]
+        self.ranura_serv, self.version_serv = s["ranura"], s["version"]
+        self.version = max(self.version, self.version_serv)
 
     def agregar(self, frs: list[dict]) -> int:
         nuevas = sum(len(f["meta"]) for f in frs)
@@ -316,6 +385,14 @@ class Ciclo:
             r["entrenado"] = False
             r["decision"] = "pocas posiciones"
             return self._fin(r, t0)
+        if self.servidor is not None:
+            # lo servido se compara con lo que el engine tiene ahora
+            try:
+                self.sincronizar()
+            except (RuntimeError, OSError) as e:
+                r["entrenado"] = False
+                r["decision"] = f"estado ilegible: {codigo_de(e)}"
+                return self._fin(r, t0)
         Pe, Pa = _tomar(pos, ent), _tomar(pos, ap)
         nuevo, hist = entrenar(self.cand, Pe, a.pasos, a.lote, a.lr, a.G,
                                a.semilla + len(self.historia))
@@ -331,47 +408,59 @@ class Ciclo:
         r["suma_nueva"], r["suma_servida"] = float(a_new.sum()), float(a_srv.sum())
         r["dif"] = dif
         # control: la g capturada en las filas servidas con la version vigente
-        ctl = Pa["version"] == self.version_serv()
+        ctl = Pa["version"] == self.version_serv
         r["control_n"] = int(ctl.sum())
-        r["control_max"] = (float(np.abs(Pa["g_serv"][ctl] - g_srv[ctl]).max())
-                            if ctl.any() else None)
+        r["control_max"], r["control_fuera"] = control_g(Pa["g_serv"][ctl],
+                                                         g_srv[ctl])
         mejora = dif["ic95"] is not None and dif["ic95"][0] > a.margen
         # la medicion previa, tambien para el engine (Prometheus)
         prueba = {"nueva": r["aceptacion_nueva"], "anterior": r["aceptacion_servida"],
                   "filas": int(ap.sum()), "margen": dif["ic95"]}
+        cargar = self.servidor is not None and not a.sin_cargar
         if not mejora:
             r["decision"] = "descartado"
-            if self.servidor is not None:
+            if cargar:
                 try:
                     self.servidor.descartar(prueba, self.version + 1)
                 except (RuntimeError, OSError) as e:
-                    r["decision"] += f" (aviso al engine fallo: {str(e)[:200]})"
+                    r["decision"] += f" (aviso al engine fallido: {codigo_de(e)})"
             return self._fin(r, t0)
-        self.version += 1
-        ruta = self.salida / "pesos" / f"v{self.version:06d}.safetensors"
-        ruta.parent.mkdir(parents=True, exist_ok=True)
-        sha = FMT.escribir_pesos(ruta, nuevo, self.version)
-        r["archivo"], r["version"] = str(ruta), self.version
         if self.servidor is None:
-            r["decision"] = "mejora (sin cargar)" if not a.fragmentos \
-                else "mejora (simulado: pasa a servido)"
-            if a.fragmentos:
-                self.serv = nuevo
+            # fuera de linea: lo que mejora pasa a ser lo servido de la simulacion
+            self.version += 1
+            self.serv, self.version_serv = nuevo, self.version
+            r["archivo"] = str(self._escribir(nuevo, self.version)[0])
+            r["decision"] = "mejora (simulado: pasa a servido)"
             return self._fin(r, t0)
-        ranura = 2 if self.ranura_serv == 1 else 1
+        if not cargar:
+            r["decision"] = "mejora (sin cargar)"
+            return self._fin(r, t0)
         try:
-            self.servidor.cargar(ranura, self.version, ruta, sha, prueba)
+            self.sincronizar()
         except (RuntimeError, OSError) as e:
-            r["decision"] = f"error al cargar: {str(e)[:200]}"
+            r["decision"] = f"carga fallida: estado {codigo_de(e)}"
             return self._fin(r, t0)
+        version = self.version + 1
+        ranura = 2 if self.ranura_serv == 1 else 1
+        ruta, sha = self._escribir(nuevo, version)
+        r["archivo"] = str(ruta)
+        try:
+            self.servidor.cargar(ranura, version, ruta, sha, prueba)
+        except (RuntimeError, OSError) as e:
+            r["decision"] = f"carga fallida: {codigo_de(e)} (ranura {ranura})"
+            return self._fin(r, t0)
+        self.version = self.version_serv = version
         self.serv, self.ranura_serv = nuevo, ranura
         r["decision"] = f"cargado en la ranura {ranura}"
         return self._fin(r, t0)
 
-    def version_serv(self) -> int:
-        return self.version if self.serv is not None else self.a.version_inicial
+    def _escribir(self, pesos: dict, version: int) -> tuple[pathlib.Path, str]:
+        ruta = self.salida / "pesos" / f"v{version:06d}.safetensors"
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        return ruta, FMT.escribir_pesos(ruta, pesos, version)
 
     def _fin(self, r: dict, t0: float) -> dict:
+        r["version"] = self.version_serv
         r["segundos"] = round(time.time() - t0, 1)
         self.historia.append(r)
         d = r.get("dif") or {}
@@ -386,10 +475,12 @@ class Ciclo:
                f"({r['suma_nueva']:.1f} de {r['apartadas']}) servida "
                f"{r['aceptacion_servida']:.4f} ({r['suma_servida']:.1f} de "
                f"{r['apartadas']}); dif {d.get('dif'):+.4f} "
-               f"[{ic[0]:+.4f}, {ic[1]:+.4f}] ({d.get('grupos')} pedidos); control "
-               f"g {r['control_max']} en {r['control_n']}"
+               f"[{ic[0]:+.4f}, {ic[1]:+.4f}] ({d.get('grupos')} pedidos); "
+               f"control g dif max {r['control_max']:.2e} (fuera de f16 "
+               f"{r['control_fuera']} de "
+               f"{r['control_n']})"
                if r.get("entrenado") and ic else "")
-            + f"; {r['decision']}; version {r.get('version', self.version_serv())}"
+            + f"; {r['decision']}; version en servicio {r['version']}"
             f" ({r['segundos']} s)")
         (self.salida / "ciclos.json").write_text(json.dumps(
             self.historia, indent=1, ensure_ascii=False, default=float))
@@ -429,8 +520,6 @@ def argumentos(argv=None):
     ap.add_argument("--lr", type=float, default=0.01)
     ap.add_argument("--G", type=float, default=G_DEFECTO)
     ap.add_argument("--semilla", type=int, default=0)
-    ap.add_argument("--version-inicial", type=int, default=0,
-                    help="version de la capa en servicio al empezar (0 = g = 0)")
     ap.add_argument("--sin-cargar", action="store_true")
     ap.add_argument("--servidor", default=os.environ.get("VLLM_Q4_VIVO_URL",
                                                          "http://127.0.0.1:8360"))
@@ -463,12 +552,12 @@ def main(argv=None) -> list[dict]:
                 break
             ciclo.correr(ciclo.agregar(frs))
         _fila(f"fin: {len(ciclo.historia)} ciclos; fragmentos salteados "
-              f"{lector.salteados}; version {ciclo.version_serv()}")
+              f"{lector.salteados}; version {ciclo.version_serv}")
         return ciclo.historia
     raiz = pathlib.Path(a.raiz) if a.raiz else raiz_en_vivo(
         datos / "t" / "borrador_vivo" / "corrector_vivo")
     mapa = [tuple(x.split("=", 1)) for x in a.ruta_servidor]
-    servidor = None if a.sin_cargar else Servidor(a.servidor, mapa)
+    servidor = Servidor(a.servidor, mapa)
     lector = Lector(raiz)
     ciclo = Ciclo(a, salida, servidor)
     _fila(f"en vivo: {raiz}; salida {salida}; {a.minutos} min; "
@@ -484,7 +573,7 @@ def main(argv=None) -> list[dict]:
             continue
         time.sleep(min(a.espera, max(0.0, fin - time.time())))
     _fila(f"fin: {len(ciclo.historia)} ciclos; fragmentos salteados "
-          f"{lector.salteados}; version en servicio {ciclo.version_serv()}")
+          f"{lector.salteados}; version en servicio {ciclo.version_serv}")
     return ciclo.historia
 
 
