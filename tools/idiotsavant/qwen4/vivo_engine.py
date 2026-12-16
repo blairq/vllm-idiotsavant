@@ -2222,6 +2222,88 @@ def _corrector_filas(p: Panel, nom: str, c: dict | None) -> None:
             "por paso en el host (dato)")
 
 
+CAMBIOS_DIR = pathlib.Path(
+    "/home/usuario/proyectos/vllm-IdiotSavant/datos/t/borrador_vivo/corrector_cambios")
+
+
+def formato_corrector():
+    """``vivo/corrector_formato.py`` de ESTE arbol, cargado por ruta (numpy y
+    safetensors)."""
+    import importlib.util
+
+    ruta = AQUI.parents[2] / "vllm" / "idiotsavant" / "vivo" / "corrector_formato.py"
+    spec = importlib.util.spec_from_file_location("_formato_vivo_engine", ruta)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def fase_cambios(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
+                 P: int, N: int) -> int:
+    """Cambio de capa sin pausa: durante la generacion, ``--cambios`` cargas con
+    puesta en servicio (capas con g = 0, versiones nuevas; cada una va a la ranura
+    libre) cada ``--cambios-cada`` s. Fila por cambio de ``/vivo/estado``
+    ``corrector.cambios``: el hueco entre pasos en que entro contra la mediana de
+    los 20 vecinos y el mayor hueco en +-5 pasos; criterio: hueco <= 1,5 x mediana
+    + 2 ms (indistinguible del ruido normal entre pasos)."""
+    import threading
+    import urllib.error
+
+    est = http("/vivo/estado", k)
+    c0 = est.get("corrector")
+    if not c0:
+        p.anotar("cambios      MAL el engine no trae la capa (subir --corrector)")
+        return 1
+    F = formato_corrector()
+    CAMBIOS_DIR.mkdir(parents=True, exist_ok=True)
+    v0 = int(time.time()) * 100
+    archivos = []
+    for i in range(a.cambios):
+        ruta = CAMBIOS_DIR / f"v{v0 + i}.safetensors"
+        F.escribir_pesos(ruta, F.cero(semilla=i), v0 + i)
+        archivos.append((v0 + i, ruta))
+    hechos, fallos = [], []
+
+    def cambiar():
+        time.sleep(4.0)
+        for v, ruta in archivos:
+            try:
+                http("/vivo/corrector", k, {"accion": "cargar", "archivo": str(ruta),
+                                            "usar": True,
+                                            "motivo": "vivo_engine cambios"})
+                hechos.append(v)
+            except urllib.error.HTTPError as e:
+                fallos.append(f"v{v}: {e.code} {e.read()[:200]!r}")
+            time.sleep(a.cambios_cada)
+
+    hilo = threading.Thread(target=cambiar, daemon=True)
+    hilo.start()
+    casos = list(vivo_carga.casos_extra())[:1] + CASOS_MEMORIA[:2]
+    t = tanda(p, k, {"vivo": viv[:1]}, casos, "cambios", por_pedido=True)
+    hilo.join(timeout=a.cambios * a.cambios_cada + 30)
+    malos = sum(1 for v in t.values() if v["mal"]) + len(fallos)
+    for f in fallos:
+        p.anotar(f"cambios      MAL carga rechazada {f}")
+    c = http("/vivo/estado", k).get("corrector") or {}
+    medidos = [x for x in c.get("cambios", []) if x.get("version") in hechos
+               and x.get("medido")]
+    for x in medidos:
+        lim = 1.5 * x["mediana_vecinos_ms"] + 2.0
+        ok = x["hueco_ms"] <= lim
+        malos += not ok
+        p.anotar(f"cambios      {'ok ' if ok else 'MAL'} v{x['version']} ranura "
+                 f"{x['de']} -> {x['a']} en el paso {x['paso']}: hueco "
+                 f"{x['hueco_ms']:.2f} ms, mediana de los 20 vecinos "
+                 f"{x['mediana_vecinos_ms']:.2f} ms, maximo en +-5 pasos "
+                 f"{x['max_5_ms']:.2f} ms (tope {lim:.2f})")
+    ok = len(medidos) >= max(1, len(hechos) // 2)
+    malos += not ok
+    p.anotar(f"cambios      {'ok ' if ok else 'MAL'} {len(hechos)} de {a.cambios} "
+             f"cargas hechas, {len(medidos)} medidas (las que cayeron sin 10 pasos "
+             "de cada lado no se miden)")
+    return malos
+
+
 def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
                N: int) -> int:
     """Tasas por token de UNA configuracion de la memoria corta (sin alternar y con
@@ -2509,6 +2591,11 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
         return
     if a.fase == "tasas":
         malos = fase_tasas(a, p, k, viv, P, N)
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
+        return
+    if a.fase == "cambios":
+        malos = fase_cambios(a, p, k, viv, P, N)
         if malos:
             raise SystemExit(f"{malos} chequeos MAL")
         return
@@ -3599,7 +3686,7 @@ def main() -> None:
                          "final, neutro)")
     ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta", "siembra",
                                        "tamanos", "extra", "brazos", "alternar",
-                                       "calibrar", "tasas"),
+                                       "calibrar", "tasas", "cambios"),
                     default="con",
                     help="memoria: con (engine con --memoria; primero), hoy (engine "
                          "sin la memoria, la referencia y la comparacion), comparar "
@@ -3661,6 +3748,10 @@ def main() -> None:
     ap.add_argument("--corrector", action="store_true",
                     help="subir: con la capa correctora (VLLM_Q4_VIVO_CORRECTOR; "
                          "pide --memoria)")
+    ap.add_argument("--cambios", type=int, default=8,
+                    help="memoria --fase cambios: cargas con puesta en servicio")
+    ap.add_argument("--cambios-cada", type=float, default=2.0,
+                    help="memoria --fase cambios: segundos entre cargas")
     ap.add_argument("--corrector-oculta", type=int, default=64,
                     help="subir --corrector: oculta maxima de las ranuras")
     ap.add_argument("--corrector-estado", type=int, default=0,

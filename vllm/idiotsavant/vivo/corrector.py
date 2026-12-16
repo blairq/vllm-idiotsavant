@@ -148,6 +148,11 @@ class Corrector:
         self.historia: list[dict] = []     # cargas y descartes (los ultimos 64)
         self.aceptacion: dict = {}         # por version: crudos desde que se uso
         self._base: dict | None = None
+        # tiempos de los pasos (host, al verificar) y los cambios de ranura: para
+        # medir que el cambio no frena el paso (``cambios`` de ``resumen``)
+        self.pasos_ns: collections.deque = collections.deque(maxlen=8192)
+        self.n_pasos = 0
+        self.cambios: collections.deque = collections.deque(maxlen=64)
         # salida del paso (por fila del lote; dentro del grafo)
         n = max_num_reqs
         self.out = torch.zeros(n, P, K, K, dtype=torch.float32, device=dev)
@@ -504,6 +509,32 @@ class Corrector:
         a = int(c[..., 0, i].sum())
         return a, a + int(c[..., 1, i].sum())
 
+    def marcar_paso(self) -> None:
+        """Un paso verificado (host): su tiempo, para ``cambios``."""
+        self.pasos_ns.append(time.perf_counter_ns())
+        self.n_pasos += 1
+
+    def _medir_cambios(self) -> list[dict]:
+        """Por cambio de ranura: el hueco entre pasos en el que entro contra la
+        mediana de los 20 vecinos (10 antes y 10 despues) y el mayor hueco en +-5
+        pasos; los que todavia no tienen los vecinos de despues quedan sin medir."""
+        t = np.asarray(self.pasos_ns, np.int64)
+        primero = self.n_pasos - len(t)
+        out = []
+        for c in self.cambios:
+            i = c["paso"] - primero          # el primer paso con la ranura nueva
+            fila = {k: c[k] for k in ("paso", "de", "a", "version")}
+            if i < 11 or i + 11 > len(t):
+                out.append(fila | {"medido": False})
+                continue
+            huecos = np.diff(t[i - 11:i + 11]) / 1e6        # ms
+            el = float(huecos[10])            # de i - 1 a i
+            vecinos = np.concatenate([huecos[:10], huecos[11:]])
+            out.append(fila | {"medido": True, "hueco_ms": el,
+                               "mediana_vecinos_ms": float(np.median(vecinos)),
+                               "max_5_ms": float(huecos[5:16].max())})
+        return out
+
     def _usar(self, s: int) -> None:
         a, v = self._crudos()
         ver = self.ranuras[self.usar]["version"]
@@ -512,6 +543,8 @@ class Corrector:
             reg["aceptadas"] += a - self._base["a"]
             reg["verificadas"] += v - self._base["v"]
         self.anterior = ver
+        self.cambios.append({"paso": self.n_pasos, "de": self.usar, "a": s,
+                             "version": self.ranuras[s]["version"]})
         self.usar = s
         self.uso.fill_(s)
         self._base = {"a": a, "v": v, "version": self.ranuras[s]["version"]}
@@ -545,6 +578,7 @@ class Corrector:
             "desbordes_ngramas": int(self.desbordes.item()),
             "largo_n": self.NL, "oculta_max": self.OC, "estado_max": self.DE,
             "captura": None if self.cap is None else self.cap.resumen(),
+            "cambios": self._medir_cambios(),
         }
 
 

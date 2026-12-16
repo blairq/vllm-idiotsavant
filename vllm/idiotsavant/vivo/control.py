@@ -713,6 +713,7 @@ class Vivo:
                                            0, self.max_num_reqs)].astype(np.int64),
                     self.paso)
             self.corr.anotar(idx, smp, ns)
+            self.corr.marcar_paso()
         tramo.actualizar(self.tramo_req, idx, smp, ns)
         if self.principal:
             self.cosechar(vivos)
