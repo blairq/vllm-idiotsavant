@@ -84,6 +84,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="reconstruir: commit que tiene que tener el arbol")
     ap.add_argument("--tope-esperado", type=float, default=None,
                     help="reconstruir: memoria.tope que tiene que traer la historia")
+    ap.add_argument("--texto-frontend", default=TEXTO_TAB,
+                    help="reconstruir: texto que tiene que estar en el js servido "
+                    "(marca de que corre el frontend nuevo)")
     ap.add_argument("--engine", default=ENGINE_DASHBOARD)
     ap.add_argument("--url", default=URL_DASHBOARD)
     a = ap.parse_args(argv)
@@ -255,10 +258,10 @@ def reconstruir(a: argparse.Namespace) -> int:
     if st != 200:
         return 1
     try:
-        hay, donde = _frontend_con(a.url, TEXTO_TAB)
+        hay, donde = _frontend_con(a.url, a.texto_frontend)
     except OSError as e:
         hay, donde = False, f"{type(e).__name__}: {e}"
-    fila(f"frontend     {'ok ' if hay else 'MAL'} «{TEXTO_TAB}» "
+    fila(f"frontend     {'ok ' if hay else 'MAL'} «{a.texto_frontend}» "
          f"{'en' if hay else 'no esta en'} {donde}")
     if not hay:
         return 1
