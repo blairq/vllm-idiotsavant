@@ -201,6 +201,7 @@ if TYPE_CHECKING:
     VLLM_Q4_VIVO_CONTROL: int = 10
     VLLM_Q4_VIVO_TOPE_NORMA: str = ""
     VLLM_Q4_VIVO_MEMORIA_N: int = 0
+    VLLM_Q4_VIVO_PARES_N: int = 0
     VLLM_Q4_BORRADOR_W8: str = ""
     VLLM_ISV_PN172_DESALOJO_SESION: str = ""
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
@@ -1663,6 +1664,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # apagada; 32 a 2048: prendida con ese tope de palabras. Pide VLLM_Q4_VIVO.
     "VLLM_Q4_VIVO_MEMORIA_N": lambda: int(os.getenv("VLLM_Q4_VIVO_MEMORIA_N", "0")
                                           or 0),
+    # Pares de la memoria corta (vllm/idiotsavant/vivo/memoria.py): tabla por pedido
+    # de sucesores de cada token emitido. 0 o sin definir: apagada (sin memoria ni
+    # costo); potencia de 2 de 256 a 65536: claves de la tabla. Pide la memoria.
+    "VLLM_Q4_VIVO_PARES_N": lambda: int(os.getenv("VLLM_Q4_VIVO_PARES_N", "0") or 0),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
     # suma propia con menos de 64 filas (vllm/idiotsavant/borrador_w8_q4.py).
     # Prendido con el Qwen4 sin definirla; "0" la apaga. El valor crudo entra en la

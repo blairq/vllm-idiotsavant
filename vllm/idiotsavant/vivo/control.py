@@ -253,8 +253,8 @@ class Vivo:
         tablas = getattr(speculator, "_q4_vivo", None) or {}
         self.adap = adaptador.Adaptador(device, tablas.get("A"), tablas.get("B"))
         n_mem = opciones.memoria()
-        self.mem = (memoria.Memoria(max_num_reqs, P, n_mem, device) if n_mem
-                    else None)
+        self.mem = (memoria.Memoria(max_num_reqs, P, n_mem, device,
+                                    pares=opciones.pares()) if n_mem else None)
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
         self.pedido_np = np.full(n, -1, np.int32)
@@ -1122,6 +1122,11 @@ class Vivo:
                 alt = {**alternar.leer(o), **calibracion.leer(o)}
             except ValueError as e:
                 raise Rechazo(str(e)) from None
+            if "beta_pares" in nuevos and not mem.NK:
+                raise Rechazo("beta_pares: los pares no estan instalados "
+                              "(VLLM_Q4_VIVO_PARES_N)")
+            if alt.get("alternar_que") == alternar.QUE.index("pares") and not mem.NK:
+                raise Rechazo("alternar_que pares: los pares no estan instalados")
             # ``alternar`` es global: sin otros campos, ``tramos`` no hace falta
             ts = self._tramos(o) if nuevos or o.get("tramos") is not None else []
             host = mem.host()
@@ -1134,7 +1139,8 @@ class Vivo:
                 antes.update({k: v for k, v in {**mem.alt.foto(),
                                                 **mem.cal.foto()}.items()
                               if k in alt})
-                despues.update(alt)
+                despues.update({k: alternar.QUE[v] if k == "alternar_que" else v
+                                for k, v in alt.items()})
 
             def cambio() -> None:
                 for k, v in nuevos.items():

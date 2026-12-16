@@ -133,6 +133,28 @@ def memoria() -> int:
     return n
 
 
+# Pares (sucesores por token anterior, ``VLLM_Q4_VIVO_PARES_N``): claves de la tabla
+# por pedido y sucesores por clave.
+PARES_N_MIN, PARES_N_MAX = 256, 65536
+PARES_S = 4
+
+
+def pares() -> int:
+    """Claves de la tabla de pares por pedido, o 0 si esta apagada
+    (``VLLM_Q4_VIVO_PARES_N``: 0 o sin definir). Pide la memoria corta."""
+    from vllm import envs
+
+    n = int(envs.VLLM_Q4_VIVO_PARES_N)
+    if n == 0:
+        return 0
+    if not memoria():
+        raise ValueError("VLLM_Q4_VIVO_PARES_N: pide VLLM_Q4_VIVO_MEMORIA_N")
+    if not PARES_N_MIN <= n <= PARES_N_MAX or n & (n - 1):
+        raise ValueError(f"VLLM_Q4_VIVO_PARES_N={n}: potencia de 2 de "
+                         f"{PARES_N_MIN} a {PARES_N_MAX}")
+    return n
+
+
 def tope_norma() -> float:
     """``VLLM_Q4_VIVO_TOPE_NORMA`` (vacia: ``TOPE_NORMA``): tope de la norma
     espectral de ``A @ B`` de una capa que se carga en una ranura."""

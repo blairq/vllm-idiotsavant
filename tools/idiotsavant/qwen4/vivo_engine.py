@@ -354,6 +354,11 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         env["Q4_VIVO_MEMORIA_N"] = str(a.memoria)
     que = f"lista de hasta {a.memoria} palabras" if a.memoria else "apagada"
     p.anotar(f"memoria      {que} (VLLM_Q4_VIVO_MEMORIA_N del compose)")
+    env.pop("Q4_VIVO_PARES_N", None)
+    if a.pares:
+        env["Q4_VIVO_PARES_N"] = str(a.pares)
+    p.anotar(f"pares        {a.pares or 'apagados'} (VLLM_Q4_VIVO_PARES_N del "
+             "compose)")
     r = subprocess.run([ai(), "up", *ENGINE], capture_output=True, text=True,
                        timeout=300, cwd="/home/usuario/Proyectos/ai", env=env)
     texto = "\n".join(x for x in (r.stdout + r.stderr).splitlines()
@@ -890,7 +895,8 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
           etiqueta: str, semilla: int = 4321, por_pedido: bool = False,
           solo: set[str] | None = None,
           dados: dict[str, tuple[dict, dict]] | None = None,
-          lista: bool = False, alternar: bool = False) -> dict:
+          lista: bool = False, alternar: bool = False,
+          forma_dato: bool = False) -> dict:
     """Cada caso con cada id de cada grupo, de a uno, con semilla fija (con
     ``por_pedido``, distinta para el j-esimo id de cada grupo: la misma serie en
     los dos grupos). Devuelve {(grupo, caso, id): {huella, tg, tramo: (pasos,
@@ -912,6 +918,13 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                         URL, k, caso, base + i, cabeceras={"X-Request-Id": x},
                         cuerpo_caso=(dados or {}).get(caso))
                     despues = vivo_carga.metricas(URL)
+                    forma = []
+                    if (alternar or forma_dato) and motivo and not r.get("error"):
+                        # con alternar o en las tasas, la forma del pedido (largo
+                        # minimo, tokens por tramo, sin respuesta) es dato: las
+                        # cuentas por token no dependen de como termino
+                        forma, motivo = motivo, []
+                        r["mal"] = False
                     ajenos = _ajenos(antes, despues)
                     salud = _salud(antes, despues)
                     if salud:
@@ -958,7 +971,9 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                          f"semilla {base + i}, tg "
                          f"{r.get('tg') or 0:.1f} tok/s, (pasos, aceptados, "
                          f"propuestos) por tramo {tr}, tokens por tramo "
-                         f"{tok_tr}" + (f"; MAL {motivo}" if motivo else ""))
+                         f"{tok_tr}" + (f"; MAL {motivo}" if motivo else "")
+                         + (f"; forma (dato, no cuenta como MAL) {forma}" if forma
+                            else ""))
     return out
 
 
@@ -1665,6 +1680,59 @@ def _alt_texto(m: dict) -> str:
             f"{m['pares']} pares")
 
 
+def _alt_empuje(p: Panel, nom: str, mem: dict, pares0: dict) -> None:
+    """Por tramo y brazo, en % de emitidos del grupo vivo: entradas por empujon
+    (``por_beta``, aceptadas y de rechazo), rechazadas empujadas, emitidas marcadas
+    como correccion; y en la posicion 0 los pares (sucesor, con empujon de pares,
+    entro por pares, rechazada con empujon de pares)."""
+    cm = (mem.get("alternar") or {}).get("cuentas_memoria") or {}
+    nombres = mem.get("cuentas") or []
+    campos = [x.split("_", 1)[1] for x in nombres[:len(nombres) // 2]]
+    for tr in vivo_carga.TRAMOS:
+        partes = []
+        for br in ("con", "sin"):
+            cl = (cm.get(tr) or {}).get(br)
+            if not cl:
+                continue
+            ac, re_ = dict(zip(campos, cl[0])), dict(zip(campos, cl[1]))
+            em = ac.get("emitidas", 0) + re_.get("emitidas", 0)
+            if not em:
+                continue
+            marc = ac.get("marcado_corr", 0) + re_.get("marcado_corr", 0)
+            partes.append(
+                f"{br}: {em} emitidas, entradas por empujon aceptadas "
+                f"{100 * ac.get('por_beta', 0) / em:.2f} % y de rechazo "
+                f"{100 * re_.get('por_beta', 0) / em:.2f} %, rechazadas empujadas "
+                f"{100 * re_.get('borrador_empujado', 0) / em:.2f} %, marcadas "
+                f"correccion {100 * marc / em:.2f} %")
+        if partes:
+            p.anotar(f"empuje       {nom} {tr}: " + "; ".join(partes))
+    pc = mem.get("pares") or {}
+    if not pc.get("N"):
+        return
+    cps = pc.get("cuentas") or []
+    for tr in vivo_carga.TRAMOS:
+        partes = []
+        for br in ("con", "sin"):
+            d1 = (pc.get(f"vivo/{tr}") or {}).get(br) or []
+            d0 = (pares0.get(f"vivo/{tr}") or {}).get(br) or [[0] * len(cps)] * 2
+            tot = [sum(y - x for x, y in zip(c0, c1)) for c0, c1 in
+                   zip(zip(*d0), zip(*d1))]
+            v = dict(zip(cps, tot))
+            rech = dict(zip(cps, [y - x for x, y in zip(d0[1], d1[1])])) if d1 else {}
+            em = v.get("emitidas", 0)
+            if not em:
+                continue
+            partes.append(
+                f"{br}: {em} emitidas en pos 0, sucesor guardado "
+                f"{100 * v['sucesor'] / em:.2f} %, con empujon de pares "
+                f"{100 * v['con_pares'] / em:.2f} %, entro por pares "
+                f"{100 * v['por_pares'] / em:.2f} %, rechazada con empujon de pares "
+                f"{100 * rech.get('borrador_pares', 0) / em:.2f} %")
+        if partes:
+            p.anotar(f"pares        {nom} {tr}: " + "; ".join(partes))
+
+
 def _alt_pasada(a: argparse.Namespace, p: Panel, k: str, nom: str, viv: list[str],
                 casos: list[str], semilla: int, P: int, n: int | None
                 ) -> tuple[dict, dict, int]:
@@ -1676,16 +1744,29 @@ def _alt_pasada(a: argparse.Namespace, p: Panel, k: str, nom: str, viv: list[str
         ordenes_lista(p, k, n, P)
         if getattr(a, "beta_archivo", ""):
             poner_betas(p, k, _betas_de_archivo(a.beta_archivo, P))
-    orden(p, k, "memoria", {"alternar": a.alternar_k,
-                            "alternar_semilla": semilla})
+    que = getattr(a, "que", "beta") if n is not None else "beta"
+    if que == "corr":
+        orden(p, k, "memoria", {"tramos": [0, 1, 2],
+                                "corr": 1.0 if a.corr is None else a.corr})
+    elif que == "pares":
+        orden(p, k, "memoria", {"tramos": [0, 1, 2], "beta_pares": 2.0
+                                if a.beta_pares is None else a.beta_pares})
+    orden(p, k, "memoria", {"alternar": a.alternar_k, "alternar_semilla": semilla,
+                            "alternar_que": que})
     est = http("/vivo/estado", k)
     p.anotar(f"ordenes      {nom}: n {json.dumps(est.get('n_tramo'))} listas "
              f"{json.dumps(est.get('listas_tramo'))} beta "
-             f"{json.dumps(est.get('beta_tramo'))} alternar "
-             f"{est.get('alternar')} semilla {est.get('alternar_semilla')}")
+             f"{json.dumps(est.get('beta_tramo'))} corr "
+             f"{json.dumps(est.get('corr_tramo'))} beta_pares "
+             f"{json.dumps(est.get('beta_pares_tramo'))} alternar "
+             f"{est.get('alternar')} ({est.get('alternar_que')}) semilla "
+             f"{est.get('alternar_semilla')}")
+    pares0 = (http("/vivo/estado", k).get("memoria") or {}).get("pares") or {}
     t = tanda(p, k, {"vivo": viv[:1]}, casos, nom, semilla=semilla,
               por_pedido=True, lista=True, alternar=True)
-    glob = (http("/vivo/estado", k).get("memoria") or {}).get("alternar") or {}
+    mem_fin = http("/vivo/estado", k).get("memoria") or {}
+    glob = mem_fin.get("alternar") or {}
+    _alt_empuje(p, nom, mem_fin, pares0)
     orden(p, k, "neutro", {})
     malos = sum(1 for v in t.values() if v["mal"])
     bloques = []
@@ -2039,6 +2120,130 @@ def fase_calibrar(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
     return malos + (not ok)
 
 
+def _tasa(a: int, b: int) -> str:
+    return f"{100 * a / b:.2f} % (n {b})" if b else "- (n 0)"
+
+
+def _tasas_filas(p: Panel, nom: str, d: dict, pd: dict, t: dict) -> None:
+    """Filas por tramo de ``--fase tasas`` con las cuentas por nombre del intervalo
+    (``d`` lista, ``pd`` pares en la posicion 0; grupo vivo)."""
+    for tr in vivo_carga.TRAMOS:
+        v = d.get(tr) or {}
+        a_emp, r_emp = v.get("aceptada_borrador_empujado", 0), v.get(
+            "rechazo_borrador_empujado", 0)
+        a_b, r_b = v.get("aceptada_borrador", 0), v.get("rechazo_borrador", 0)
+        a_pb, r_pb = v.get("aceptada_por_beta", 0), v.get("rechazo_por_beta", 0)
+        a_bp, r_bp = (v.get("aceptada_borrador_por_beta", 0),
+                      v.get("rechazo_borrador_por_beta", 0))
+        r_em = v.get("rechazo_emitidas", 0)
+        pasos = sum(x["tramos"][tr][0] for x in t.values() if tr in x["tramos"])
+        acep = sum(x["tramos"][tr][1] for x in t.values() if tr in x["tramos"])
+        p.anotar(
+            f"tasas        {nom} {tr}: acierto de las propuestas empujadas "
+            f"{_tasa(a_emp, a_emp + r_emp)}, de las no empujadas "
+            f"{_tasa(a_b - a_emp, (a_b - a_emp) + (r_b - r_emp))}; aprovechamiento "
+            f"de las entradas por empujon {_tasa(a_pb, a_pb + r_pb)}; dano (propuesta "
+            f"solo por el empujon y rechazada) {_tasa(r_bp, a_bp + r_bp)}; correcto "
+            f"en la lista fuera de los 16 {_tasa(v.get('rechazo_fuera_16', 0), r_em)} "
+            f"de los rechazos; {acep / pasos if pasos else 0:.3f} aceptados por paso "
+            f"({pasos} pasos, dato)")
+        w = pd.get(tr)
+        if not w:
+            continue
+        a_p, r_p = w.get("aceptada_borrador_pares", 0), w.get(
+            "rechazo_borrador_pares", 0)
+        a_b0, r_b0 = w.get("aceptada_borrador", 0), w.get("rechazo_borrador", 0)
+        a_pp, r_pp = w.get("aceptada_por_pares", 0), w.get("rechazo_por_pares", 0)
+        a_bpp, r_bpp = (w.get("aceptada_borrador_por_pares", 0),
+                        w.get("rechazo_borrador_por_pares", 0))
+        em0 = w.get("aceptada_emitidas", 0) + w.get("rechazo_emitidas", 0)
+        suc = w.get("aceptada_sucesor", 0) + w.get("rechazo_sucesor", 0)
+        p.anotar(
+            f"tasas pares  {nom} {tr} (posicion 0): acierto de las propuestas "
+            f"empujadas por pares {_tasa(a_p, a_p + r_p)}, de las no empujadas "
+            f"{_tasa(a_b0 - a_p, (a_b0 - a_p) + (r_b0 - r_p))}; aprovechamiento "
+            f"{_tasa(a_pp, a_pp + r_pp)}; dano {_tasa(r_bpp, a_bpp + r_bpp)}; "
+            f"correcto sucesor fuera de los 16 "
+            f"{_tasa(w.get('rechazo_fuera_16', 0), w.get('rechazo_emitidas', 0))} de "
+            f"los rechazos; sucesor guardado {_tasa(suc, em0)} de las emitidas")
+
+
+def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
+               N: int) -> int:
+    """Tasas por token de UNA configuracion de la memoria corta (sin alternar y con
+    el grupo de control en 0 %: todos los pedidos con lo medido; al final se
+    repone el por ciento de antes y neutro): la lista de n = ``--lista`` (o N) con
+    beta 1/1/2 (o ``--beta-archivo``), ``--corr G`` y ``--beta-pares B`` en los
+    tres tramos (0: apagados); los dos extra y los tres largos de a uno. Filas por
+    tramo de las cuentas por nombre del intervalo (grupo vivo); la forma del pedido
+    es dato. Chequeos: el engine trae las cuentas por nombre, y con
+    ``--beta-pares`` los pares instalados."""
+    n = a.lista or N
+    if not 16 <= n <= N:
+        raise SystemExit(f"--lista {n}: de 16 a {N} (tope del arranque)")
+    corr = float(a.corr or 0.0)
+    bpar = float(a.beta_pares or 0.0)
+    casos = list(vivo_carga.casos_extra()) + CASOS_MEMORIA
+    nom = (f"tasas lista {n}"
+           + (f" beta {pathlib.Path(a.beta_archivo).name}" if a.beta_archivo
+              else " beta 1/1/2")
+           + f" corr {corr:g} beta_pares {bpar:g}")
+    malos = 0
+    control_antes = http("/vivo/estado", k).get("control_por_ciento_api")
+    p.etapa(nom, 300)
+    try:
+        r = http("/vivo/control", k, {"por_ciento": 0,
+                                      "motivo": "vivo_engine memoria --fase tasas"})
+        p.anotar(f"control      {r.get('antes')} -> {r.get('despues')} % (todos los "
+                 f"pedidos con lo medido; al final vuelve a {control_antes})")
+        orden(p, k, "neutro", {})
+        ordenes_lista(p, k, n, P)
+        if a.beta_archivo:
+            poner_betas(p, k, _betas_de_archivo(a.beta_archivo, P))
+        if corr:
+            orden(p, k, "memoria", {"tramos": [0, 1, 2], "corr": corr})
+        if bpar:
+            orden(p, k, "memoria", {"tramos": [0, 1, 2], "beta_pares": bpar})
+        est = http("/vivo/estado", k)
+        p.anotar(f"ordenes      {nom}: n {json.dumps(est.get('n_tramo'))} beta "
+                 f"{json.dumps(est.get('beta_tramo'))} corr "
+                 f"{json.dumps(est.get('corr_tramo'))} beta_pares "
+                 f"{json.dumps(est.get('beta_pares_tramo'))} alternar "
+                 f"{est.get('alternar')} (apagada)")
+        antes = est["memoria"]
+        t = tanda(p, k, {"vivo": viv[:1]}, casos, nom, semilla=a.alternar_semilla,
+                  por_pedido=True, lista=True, forma_dato=True)
+        despues = http("/vivo/estado", k)["memoria"]
+    finally:
+        orden(p, k, "neutro", {})
+        if control_antes is not None:
+            http("/vivo/control", k, {"por_ciento": int(control_antes),
+                                      "motivo": "vivo_engine memoria --fase tasas"})
+    malos += sum(1 for v in t.values() if v["mal"])
+    d, pd = {}, {}
+    for tr in vivo_carga.TRAMOS:
+        c = f"vivo/{tr}"
+        if "por_nombre" not in (despues.get(c) or {}):
+            p.anotar("tasas        MAL el engine no trae las cuentas por nombre "
+                     "(memoria.<grupo>/<tramo>.por_nombre)")
+            return malos + 1
+        a0 = (antes.get(c) or {}).get("por_nombre") or {}
+        d[tr] = {x: y - a0.get(x, 0) for x, y in despues[c]["por_nombre"].items()}
+        pc1 = ((despues.get("pares") or {}).get(c) or {}).get("por_nombre")
+        if pc1 and (despues.get("pares") or {}).get("N"):
+            pc0 = ((antes.get("pares") or {}).get(c) or {}).get("por_nombre") or {}
+            pd[tr] = {x: y - pc0.get(x, 0) for x, y in pc1.items()}
+    if bpar and not pd:
+        p.anotar("tasas        MAL --beta-pares sin pares instalados (subir --pares)")
+        malos += 1
+    _tasas_filas(p, nom, d, pd, t)
+    m = _medida(t, lambda x: True)
+    p.anotar(f"velocidad    {nom}: {m['acept_paso']:.3f} aceptados por paso, "
+             f"{m['ms_paso']:.2f} ms por paso, {m['tok_s']:.1f} tok/s en "
+             f"{m['pasos']} pasos (dato)")
+    return malos
+
+
 SEMILLA_RUIDO = 9876
 
 
@@ -2244,6 +2449,11 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     p.anotar(f"memoria      {N} palabras de ventana; beta {est.get('beta_tramo')}")
     if a.fase == "tamanos":
         malos = fase_tamanos(a, p, k, viv, P, N)
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
+        return
+    if a.fase == "tasas":
+        malos = fase_tasas(a, p, k, viv, P, N)
         if malos:
             raise SystemExit(f"{malos} chequeos MAL")
         return
@@ -3334,7 +3544,7 @@ def main() -> None:
                          "final, neutro)")
     ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta", "siembra",
                                        "tamanos", "extra", "brazos", "alternar",
-                                       "calibrar"),
+                                       "calibrar", "tasas"),
                     default="con",
                     help="memoria: con (engine con --memoria; primero), hoy (engine "
                          "sin la memoria, la referencia y la comparacion), comparar "
@@ -3390,6 +3600,20 @@ def main() -> None:
     ap.add_argument("--copiar-a", default="",
                     help="opencode: al terminar, copia de la carpeta de trabajo (sin "
                          "node_modules) en esta ruta, que no puede existir")
+    ap.add_argument("--pares", type=int, default=0, metavar="N",
+                    help="subir: con la tabla de pares de la memoria (N claves por "
+                         "pedido, potencia de 2; pide --memoria)")
+    ap.add_argument("--que", choices=("beta", "corr", "pares"), default="beta",
+                    help="memoria --fase alternar: lo que se apaga en los bloques "
+                         "sin (beta: el empujon entero; corr: el extra de las "
+                         "correcciones; pares: el empujon de pares)")
+    ap.add_argument("--corr", type=float,
+                    help="memoria --fase tasas (0 por defecto) y --fase alternar --que "
+                         "corr (1 por defecto): g (empujon de las correcciones "
+                         "beta * (1 + g)) en los tres tramos")
+    ap.add_argument("--beta-pares", type=float,
+                    help="memoria --fase tasas (0 por defecto) y --fase alternar --que "
+                         "pares (2 por defecto): beta_pares en los tres tramos")
     ap.add_argument("--memoria", type=int, default=0, metavar="N",
                     help="subir: con la memoria corta, ventana de N tokens (32 a "
                          "2048; Q4_VIVO_MEMORIA y Q4_VIVO_MEMORIA_N del compose)")

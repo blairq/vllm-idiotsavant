@@ -39,7 +39,11 @@ A2 (actuadores, misma clave de administrador):
   ``"alternar_semilla"``: la medicion que alterna el empujon por bloques dentro de
   cada pedido (``vivo/alternar.py``); ``"calibrar"``: 1 prende las cuentas de
   masa de la lista contra lo emitido (``vivo/calibracion.py``; 0, por defecto,
-  desactivada); globales, sin ``tramo`` si van solos.
+  desactivada); ``"alternar_que"``: beta, corr o pares (lo que se apaga en los
+  bloques «sin»); globales, sin ``tramo`` si van solos. Por tramo: ``"corr"`` g >= 0
+  (el empujon de las palabras marcadas como correccion es beta * (1 + g); 0 por
+  defecto) y ``"beta_pares"`` (empujon de los sucesores del ultimo token en la
+  posicion 0; solo con ``VLLM_Q4_VIVO_PARES_N``).
 * ``POST /vivo/externo`` ``{"origen", "tramo", "valores"}``: solo metricas y evento.
 * ``POST /vivo/control`` ``{"por_ciento": 0..100}`` o ``{"deshacer": true}``: por
   ciento de control de los pedidos que entren desde ahora (en la API; ``neutro`` no
@@ -157,7 +161,7 @@ def _validar_neutro(cuerpo: dict) -> dict:
 
 
 _CAMPOS_TRAMO = ("beta", "decaimiento", "forma", "vida", "siembra", "n", "listas",
-                 "cruce")
+                 "cruce", "corr", "beta_pares")
 
 
 def _validar_memoria(cuerpo: dict) -> dict:
@@ -165,6 +169,11 @@ def _validar_memoria(cuerpo: dict) -> dict:
     for k in ("alternar", "alternar_semilla"):
         if cuerpo.get(k) is not None:
             alt[k] = _entero(cuerpo[k], k, 0, 2 ** 63 - 1)
+    if cuerpo.get("alternar_que") is not None:
+        if cuerpo["alternar_que"] not in ("beta", "corr", "pares"):
+            raise ValueError(f"alternar_que {cuerpo['alternar_que']!r}: va beta, corr "
+                             "o pares")
+        alt["alternar_que"] = cuerpo["alternar_que"]
     if cuerpo.get("calibrar") is not None:
         alt["calibrar"] = _entero(cuerpo["calibrar"], "calibrar", 0, 1)
     if alt and "tramo" not in cuerpo and "tramos" not in cuerpo:
@@ -207,6 +216,11 @@ def _validar_memoria(cuerpo: dict) -> dict:
             raise ValueError(f"listas {cuerpo['listas']!r}: va compartida o "
                              "por_tramo")
         orden["listas"] = cuerpo["listas"]
+    for k in ("corr", "beta_pares"):
+        if cuerpo.get(k) is not None:
+            if _numero(cuerpo[k], k) < 0:
+                raise ValueError(f"{k} {cuerpo[k]!r}: va >= 0")
+            orden[k] = cuerpo[k]
     if cuerpo.get("cruce") is not None:
         s = cuerpo["cruce"]
         if isinstance(s, bool) or not isinstance(s, int | float) or not (

@@ -1804,16 +1804,20 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
     m0.anotar(idx, smp, ns, rangos[0].grupo_req, rangos[0].tramo_req, borr)
     c = m0.cuentas
     # [aceptada | rechazo]: emitidas, en_ventana, en_16, con_beta, por_beta,
-    # borrador_empujado
-    assert c[opciones.VIVO, t1, 0, 0].tolist() == [1, 1, 1, 1, 1, 1]
-    assert c[opciones.VIVO, t1, 1, 1].tolist() == [1, 1, 0, 0, 0, 1]
-    assert int(c.sum()) == 9
+    # borrador_empujado, marcado_corr (0: corr apagada), borrador,
+    # borrador_por_beta (7 estaba en los 16 solo por el empujon), fuera_16 (8 en la
+    # lista y fuera de los 16)
+    assert c[opciones.VIVO, t1, 0, 0].tolist() == [1, 1, 1, 1, 1, 1, 0, 1, 1, 0]
+    assert c[opciones.VIVO, t1, 1, 1].tolist() == [1, 1, 0, 0, 0, 1, 0, 1, 0, 1]
+    assert int(c.sum()) == 13
     assert (m0.cand_req[1:3, :, 0] == -1).all()   # verificados: propuesta consumida
     res = m0.resumen()
     assert res["cuentas"][3] == "aceptada_con_beta"
-    assert res["cuentas"][11] == "rechazo_borrador_empujado"
-    assert res[f"vivo/{opciones.TRAMOS[t1]}"]["total"] == [1, 1, 1, 1, 1, 1,
-                                                           1, 1, 0, 0, 0, 1]
+    assert res["cuentas"][15] == "rechazo_borrador_empujado"
+    assert res[f"vivo/{opciones.TRAMOS[t1]}"]["total"] == [
+        1, 1, 1, 1, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 0, 1]
+    por = res[f"vivo/{opciones.TRAMOS[t1]}"]["por_nombre"]
+    assert por["aceptada_borrador_por_beta"] == 1 and por["rechazo_fuera_16"] == 1
     m0.beta_req.zero_()
     m0.forma_req.zero_()
 
@@ -2395,6 +2399,94 @@ def test_memoria_kernels_interprete():
     fila(f"vivo memoria kernels ok  N={N} P={P}: anotar, empujar y registrar en el "
          "interprete de Triton iguales a la referencia en torch (40 pasos, formas "
          "plana, decae y lista, vida 0 y > 0, desalojos)")
+
+
+def test_memoria_corr_y_pares_interprete():
+    """Correcciones, pares y cuentas por brazo en el interprete de Triton contra la
+    referencia en torch: ``anotar`` lleva las marcas (correccion = la emitida en la
+    posicion del rechazo con propuesta; aceptada la borra), la tabla de pares (cada
+    emitida normal como sucesor de la anterior, tambien entre pasos), las cuentas
+    ``marcado_corr``, por brazo y de pares en la posicion 0; ``empujar`` con g > 0
+    (w * (1 + g) en las marcadas) y beta_pares (sumado a los sucesores del ultimo
+    token, solo en la posicion 0). Con g 0 y sin pares, los mismos bits que antes."""
+    from vllm.idiotsavant.vivo import alternar, memoria, opciones
+
+    R, P, N, KK, V, NK = 4, 3, 32, 16, 64, 256
+    g = torch.Generator().manual_seed(29)
+    ref = memoria.Memoria(R, P, N, torch.device("cpu"), pares=NK)
+    ker = memoria.Memoria(R, P, N, torch.device("cpu"), pares=NK)
+    ker.kernels = True
+    grupo = torch.tensor([0, 1, 0, 0, 1], dtype=torch.int32)
+    tramo = torch.tensor([0, 1, 2, 1, 0], dtype=torch.int32)
+    for m_ in (ref, ker):
+        m_.alt.poner(alternar.leer({"alternar": 2}))
+        m_.alt.subir([None] * (R + 1))
+        m_._corr_on = True
+        m_.beta_req.copy_(torch.tensor([[1.0, 0.5, 2.5], [0.0] * 3, [3.0, 1.0, 0.5],
+                                        [4.0, 4.0, 4.0], [0.0] * 3]))
+        m_.forma_req.copy_(torch.tensor([0, 1, 2, 0, 0], dtype=torch.int32))
+        m_.corr_req.copy_(torch.tensor([1.0, 0.0, 0.5, 2.0, 0.0]))
+        m_.bp_req.copy_(torch.tensor([2.0, 0.0, 1.0, 3.0, 0.0]))
+        m_.reiniciar(0, [], prompt=[5, 6, 7], grupo=0)
+        m_.reiniciar(2, [], prompt=[9], grupo=0)
+        m_.reiniciar(3, [], grupo=0, listas=1, tramo_=1)
+    esp = torch.tensor([opciones.CIERRA_PENSAR, opciones.ABRE_HERRAMIENTA, 248046])
+
+    def igual(paso):
+        for a in ("ids3", "ult3", "largo", "cuentas", "cuentas_brazo",
+                  "cuentas_pares", "corr3", "pkey", "psuc", "pult", "prev_req",
+                  "cand_req"):
+            assert torch.equal(getattr(ref, a), getattr(ker, a)), (paso, a)
+
+    for paso in range(30):
+        cand = torch.stack([torch.randperm(V, generator=g)[:KK] for _ in range(R * P)])
+        val = torch.sort(torch.randn(R * P, KK, generator=g) * 3, -1,
+                         descending=True).values
+        rs = torch.tensor([0, 0, 0, 2, 2, 2, -1, -1, -1, 3, 3, 3], dtype=torch.int32)
+        brazo = torch.randint(0, 2, (R + 1,), generator=g)
+        for m_ in (ref, ker):
+            m_.registrar(rs, cand, val)
+            m_.alt.brazo_req.copy_(brazo)
+        idx = torch.tensor([3, -1, 0, 2], dtype=torch.int32)
+        # pocas palabras distintas: hay repeticiones, sucesores y marcas
+        smp = torch.randint(0, 12, (4, P + 1), generator=g)
+        pone = torch.rand(4, P + 1, generator=g) < 0.1
+        smp = torch.where(pone, esp[torch.randint(0, 3, (4, P + 1), generator=g)],
+                          smp)
+        ns = torch.randint(1, P + 2, (4,), generator=g, dtype=torch.int32)
+        borr = torch.randint(-1, 12, (R + 1, P), generator=g)
+        for m_ in (ref, ker):
+            m_.anotar(idx, smp, ns, grupo, tramo, borr)
+        igual(f"anotar {paso}")
+    assert int(ref.corr3.sum()) > 0 and int(ref.cuentas[..., 6].sum()) > 0
+    assert int(ref.cuentas[..., 8].sum()) > 0 and int(ref.cuentas[..., 9].sum()) > 0
+    assert int((ref.pkey >= 0).sum()) > 0 and int(ref.cuentas_pares[..., 1].sum()) > 0
+    assert int(ref.cuentas_brazo[0].sum()) > 0 and int(ref.cuentas_brazo[1].sum()) > 0
+    rs = torch.tensor([0, 0, 0, 2, 2, 2, 1, 1, 1, -1, -1, -1], dtype=torch.int32)
+    for ini, fin in ((0, V // 2), (V // 2, V)):
+        L = torch.randn(rs.shape[0], fin - ini, generator=g)
+        a, b = L.clone(), L.clone()
+        ref.empujar(a, rs, ini, fin)
+        ker.empujar(b, rs, ini, fin)
+        assert torch.allclose(a, b, rtol=1e-6, atol=0.0)
+        assert torch.equal(b[6:12], L[6:12])
+    # g 0 y beta_pares 0: lo mismo que sin correcciones ni pares
+    for m_ in (ref, ker):
+        m_.corr_req.zero_()
+        m_.bp_req.zero_()
+    base = memoria.Memoria(R, P, N, torch.device("cpu"))
+    for a_ in ("ids3", "ult3", "punt3", "largo", "beta_req", "dec_req", "forma_req",
+               "vida_req", "modo_req", "cruce_req", "tramo_m"):
+        getattr(base, a_).copy_(getattr(ker, a_))
+    base.kernels = True
+    L = torch.randn(rs.shape[0], V, generator=g)
+    a, b = L.clone(), L.clone()
+    base.empujar(a, rs, 0, V)
+    ker.empujar(b, rs, 0, V)
+    assert torch.equal(a, b)
+    fila("vivo memoria corr y pares ok  marcas de correccion, tabla de pares, "
+         "cuentas por brazo y de pares, empujon con g y beta_pares: interprete = "
+         "referencia; g 0 y beta_pares 0 dan los mismos bits")
 
 
 def test_memoria_cabeza_dos_rangos(monkeypatch):

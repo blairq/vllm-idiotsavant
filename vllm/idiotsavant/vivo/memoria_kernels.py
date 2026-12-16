@@ -12,6 +12,18 @@ de cada uno esta en ``memoria.py`` (es la que corre en la CPU).
   la fila del pedido.
 * ``anotar``: despues de verificar, cuenta lo emitido contra la propuesta anterior y
   actualiza la ventana (sin repetidos, puntaje por palabra, desalojo).
+
+Correcciones (``corr`` g por tramo): cada lugar de la lista lleva una marca (``corr3``
+int8) «la ultima vez salio como correccion del rechazo»; ``empujar`` multiplica su w por
+1 + g. Con g 0 la marca no se lee (carga con mascara apagada) y w * 1 = w: los mismos
+bits; ``anotar`` solo lleva las marcas con ``CORR`` (constante: con g 0 en todo, el
+kernel de antes mas una cuenta).
+
+Pares (``PARES``, constante del arranque ``VLLM_Q4_VIVO_PARES_N``): por pedido una
+tabla de dispersion directa (clave = token anterior, ``S`` sucesores con su ultima
+aparicion); ``anotar`` agrega cada emitido como sucesor del anterior y ``empujar``,
+solo en la posicion 0, suma ``beta_pares`` a los sucesores del ultimo token emitido,
+DESPUES del empujon de la lista (se suman: son dos evidencias distintas).
 """
 
 from vllm.triton_utils import tl, triton
@@ -29,8 +41,14 @@ def _peso(beta, dec, forma, vida, punt, d, TOPE: tl.constexpr):
 
 
 @triton.jit
-def _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr, ult_ptr, punt_ptr, base,
-                   ini, fin, N, beta, dec, forma, vida, largo,
+def _hash(x, NK):
+    """Lugar de la clave ``x`` (token >= 0) en una tabla de ``NK`` (potencia de 2)."""
+    return ((x.to(tl.int64) * 2654435761) % 4294967296) & (NK - 1)
+
+
+@triton.jit
+def _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr, ult_ptr, punt_ptr, corr_ptr,
+                   base, ini, fin, N, beta, dec, forma, vida, largo, g,
                    TOPE: tl.constexpr, BLOCK_N: tl.constexpr):
     """(mascara, punteros a los logits, w sin el factor de cruce) de la lista que
     empieza en ``base`` (``empujar_kernel`` con listas por tramo y cruce)."""
@@ -39,8 +57,9 @@ def _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr, ult_ptr, punt_ptr, base,
     wid = tl.load(ids_ptr + base + offs, mask=m, other=-1)
     wult = tl.load(ult_ptr + base + offs, mask=m, other=0)
     wpunt = tl.load(punt_ptr + base + offs, mask=m, other=0.0)
+    wc = tl.load(corr_ptr + base + offs, mask=m & (g > 0), other=0).to(tl.float32)
     d = (largo - 1 - wult).to(tl.float32)
-    w = _peso(beta, dec, forma, vida, wpunt, d, TOPE)
+    w = _peso(beta, dec, forma, vida, wpunt, d, TOPE) * (1.0 + g * wc)
     ok = m & (wid >= ini) & (wid < fin) & (w > 0)
     loc = tl.where(ok, wid - ini, 0).to(tl.int64)
     return ok, logits_ptr + fila.to(tl.int64) * stride_l + loc, w
@@ -49,13 +68,16 @@ def _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr, ult_ptr, punt_ptr, base,
 @triton.jit
 def empujar_kernel(logits_ptr, stride_l, req_ptr, beta_ptr, dec_ptr, forma_ptr,
                    vida_ptr, ids_ptr, ult_ptr, punt_ptr, largo_ptr, modo_ptr,
-                   cruce_ptr, tramo_ptr, ini, fin, P, N, NT: tl.constexpr,
-                   TOPE: tl.constexpr, BLOCK_N: tl.constexpr):
+                   cruce_ptr, tramo_ptr, corr_ptr, g_ptr, bp_ptr, prev_ptr, pkey_ptr,
+                   psuc_ptr, ini, fin, P, N, NK, NT: tl.constexpr,
+                   TOPE: tl.constexpr, BLOCK_N: tl.constexpr, PARES: tl.constexpr,
+                   S: tl.constexpr):
     fila = tl.program_id(0)
     r = tl.load(req_ptr + fila).to(tl.int64)
     rs = tl.where(r >= 0, r, 0)
     j = fila % P
     beta = tl.load(beta_ptr + rs * P + j)
+    g = tl.load(g_ptr + rs)
     if (r >= 0) & (beta > 0):
         dec = tl.load(dec_ptr + rs * P + j)
         forma = tl.load(forma_ptr + rs)
@@ -72,17 +94,17 @@ def empujar_kernel(logits_ptr, stride_l, req_ptr, beta_ptr, dec_ptr, forma_ptr,
             # empujon de las tres listas; despues se escribe lista por lista
             # max(lo que hay, antes + w) (w >= 0: lo que hay es >= antes).
             ok0, p0, w0 = _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr,
-                                         ult_ptr, punt_ptr, (rs * NT + 0) * N, ini,
-                                         fin, N, beta, dec, forma, vida, largo,
-                                         TOPE, BLOCK_N)
+                                         ult_ptr, punt_ptr, corr_ptr,
+                                         (rs * NT + 0) * N, ini, fin, N, beta, dec,
+                                         forma, vida, largo, g, TOPE, BLOCK_N)
             ok1, p1, w1 = _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr,
-                                         ult_ptr, punt_ptr, (rs * NT + 1) * N, ini,
-                                         fin, N, beta, dec, forma, vida, largo,
-                                         TOPE, BLOCK_N)
+                                         ult_ptr, punt_ptr, corr_ptr,
+                                         (rs * NT + 1) * N, ini, fin, N, beta, dec,
+                                         forma, vida, largo, g, TOPE, BLOCK_N)
             ok2, p2, w2 = _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr,
-                                         ult_ptr, punt_ptr, (rs * NT + 2) * N, ini,
-                                         fin, N, beta, dec, forma, vida, largo,
-                                         TOPE, BLOCK_N)
+                                         ult_ptr, punt_ptr, corr_ptr,
+                                         (rs * NT + 2) * N, ini, fin, N, beta, dec,
+                                         forma, vida, largo, g, TOPE, BLOCK_N)
             w0 = w0 * tl.where(propia == 0, 1.0, cruce)
             w1 = w1 * tl.where(propia == 1, 1.0, cruce)
             w2 = w2 * tl.where(propia == 2, 1.0, cruce)
@@ -111,14 +133,33 @@ def empujar_kernel(logits_ptr, stride_l, req_ptr, beta_ptr, dec_ptr, forma_ptr,
             wid = tl.load(ids_ptr + base + offs, mask=m, other=-1)
             wult = tl.load(ult_ptr + base + offs, mask=m, other=0)
             wpunt = tl.load(punt_ptr + base + offs, mask=m, other=0.0)
+            # marca de correccion: solo con g > 0 (si no, w * 1 = w)
+            wc = tl.load(corr_ptr + base + offs, mask=m & (g > 0),
+                         other=0).to(tl.float32)
             d = (largo - 1 - wult).to(tl.float32)
-            w = _peso(beta, dec, forma, vida, wpunt, d, TOPE)
+            w = _peso(beta, dec, forma, vida, wpunt, d, TOPE) * (1.0 + g * wc)
             ok = m & (wid >= ini) & (wid < fin) & (w > 0)
             loc = tl.where(ok, wid - ini, 0).to(tl.int64)
             ptr = logits_ptr + fila.to(tl.int64) * stride_l + loc
             orig = tl.load(ptr, mask=ok, other=0.0)
             nuevo = (orig.to(tl.float32) + w).to(logits_ptr.dtype.element_ty)
             tl.store(ptr, nuevo, mask=ok)
+    if PARES:
+        bp = tl.load(bp_ptr + rs)
+        if (r >= 0) & (bp > 0) & (j == 0):
+            # despues de lo escrito por la lista (se suma encima)
+            tl.debug_barrier()
+            prev = tl.load(prev_ptr + rs)
+            h = _hash(tl.maximum(prev, 0), NK)
+            key = tl.load(pkey_ptr + rs * NK + h)
+            soffs = tl.arange(0, S)
+            suc = tl.load(psuc_ptr + (rs * NK + h) * S + soffs)
+            ok = (prev >= 0) & (key == prev) & (suc >= ini) & (suc < fin)
+            loc = tl.where(ok, suc - ini, 0).to(tl.int64)
+            ptr = logits_ptr + fila.to(tl.int64) * stride_l + loc
+            orig = tl.load(ptr, mask=ok, other=0.0)
+            tl.store(ptr, (orig.to(tl.float32) + bp).to(logits_ptr.dtype.element_ty),
+                     mask=ok)
 
 
 @triton.jit
@@ -138,33 +179,61 @@ def registrar_kernel(req_ptr, ids_ptr, val_ptr, cand_ptr, vreq_ptr, P,
 
 
 @triton.jit
-def _busca(ids_ptr, ult_ptr, punt_ptr, base, N, e, dft, beta, dec, forma, vida,
-           largo, TOPE: tl.constexpr, BLOCK_N: tl.constexpr):
-    """En la lista que empieza en ``base``: (``e`` esta, w de ``e``, w de ``dft``)
-    con el peso de antes del paso."""
+def _busca(ids_ptr, ult_ptr, punt_ptr, corr_ptr, base, N, e, dft, beta, dec, forma,
+           vida, largo, g, TOPE: tl.constexpr, BLOCK_N: tl.constexpr,
+           CORR: tl.constexpr):
+    """En la lista que empieza en ``base``: (``e`` esta, w de ``e``, w de ``dft``,
+    ``e`` marcada como correccion) con el peso y las marcas de antes del paso."""
     offs = tl.arange(0, BLOCK_N)
     m = offs < N
     wid = tl.load(ids_ptr + base + offs, mask=m, other=-1)
     wult = tl.load(ult_ptr + base + offs, mask=m, other=0)
     wpunt = tl.load(punt_ptr + base + offs, mask=m, other=0.0)
+    if CORR:
+        wc = tl.load(corr_ptr + base + offs, mask=m, other=0).to(tl.int32)
+    else:
+        wc = (offs * 0).to(tl.int32)
     d = (largo - 1 - wult).to(tl.float32)
-    w = _peso(beta, dec, forma, vida, wpunt, d, TOPE)
+    w = _peso(beta, dec, forma, vida, wpunt, d, TOPE) * (1.0 + g * wc.to(tl.float32))
     hit = m & (wid == e)
     hd = m & (wid == dft)
     return (tl.max(hit.to(tl.int32), 0), tl.max(tl.where(hit, w, 0.0), 0),
-            tl.max(tl.where(hd, w, 0.0), 0))
+            tl.max(tl.where(hd, w, 0.0), 0), tl.max(tl.where(hit, wc, 0), 0))
+
+
+@triton.jit
+def _sumar(ptr, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9):
+    """Las 10 cuentas de ``CUENTAS`` (en ese orden) a partir de ``ptr``."""
+    tl.atomic_add(ptr, a0.to(tl.int64))
+    tl.atomic_add(ptr + 1, a1.to(tl.int64))
+    tl.atomic_add(ptr + 2, a2.to(tl.int64))
+    tl.atomic_add(ptr + 3, a3.to(tl.int64))
+    tl.atomic_add(ptr + 4, a4.to(tl.int64))
+    tl.atomic_add(ptr + 5, a5.to(tl.int64))
+    tl.atomic_add(ptr + 6, a6.to(tl.int64))
+    tl.atomic_add(ptr + 7, a7.to(tl.int64))
+    tl.atomic_add(ptr + 8, a8.to(tl.int64))
+    tl.atomic_add(ptr + 9, a9.to(tl.int64))
 
 
 @triton.jit
 def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                   borr_ptr, stride_b, cand_ptr, val_ptr, beta_ptr, dec_ptr,
                   forma_ptr, vida_ptr, ids_ptr, ult_ptr, punt_ptr, largo_ptr,
-                  cuentas_ptr, caidas_ptr, n_ptr, modo_ptr, cruce_ptr, KMAX, P, N,
-                  NG, NT: tl.constexpr, NC: tl.constexpr, ESPECIALES: tl.constexpr,
+                  cuentas_ptr, caidas_ptr, n_ptr, modo_ptr, cruce_ptr, corr_ptr,
+                  g_ptr, brazo_ptr, cbr_ptr, bp_ptr, prev_ptr, pkey_ptr, psuc_ptr,
+                  pult_ptr, cpar_ptr, KMAX, P, N, NK,
+                  NG, NT: tl.constexpr, NC: tl.constexpr, NCP: tl.constexpr,
+                  ESPECIALES: tl.constexpr,
                   ABRE_PENSAR: tl.constexpr, CIERRA_PENSAR: tl.constexpr,
                   ABRE_HERR: tl.constexpr, CIERRA_HERR: tl.constexpr,
                   TOPE: tl.constexpr, K: tl.constexpr, BLOCK_N: tl.constexpr,
-                  BLOCK_P: tl.constexpr):
+                  BLOCK_P: tl.constexpr, CORR: tl.constexpr, ALT: tl.constexpr,
+                  PARES: tl.constexpr, S: tl.constexpr):
+    """``CORR``: lleva las marcas de correccion (si no, no las toca y la cuenta
+    ``marcado_corr`` queda en 0); ``ALT``: tambien cuenta por brazo de ``alternar``
+    (``cbr``); ``PARES``: cuentas de la posicion 0 contra la tabla de pares y
+    anotacion de cada emitido como sucesor del anterior."""
     i = tl.program_id(0)
     r = tl.load(idx_ptr + i).to(tl.int64)
     if r >= 0:
@@ -174,8 +243,23 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
         vida = tl.load(vida_ptr + r)
         modo = tl.load(modo_ptr + r)
         cruce = tl.load(cruce_ptr + r)
+        if CORR:
+            gc = tl.load(g_ptr + r)
+            # hubo propuesta (antes de consumirla, abajo)
+            hay = (tl.load(cand_ptr + r * P * K) >= 0).to(tl.int32)
+        else:
+            gc = tl.load(cruce_ptr + r) * 0.0
+            hay = r.to(tl.int32) * 0
+        if PARES:
+            prev0 = tl.load(prev_ptr + r)
+        else:
+            prev0 = r.to(tl.int32) * 0 - 1
         g = tl.minimum(tl.maximum(tl.load(grupo_ptr + r).to(tl.int32), 0), NG - 1)
         t = tl.minimum(tl.maximum(tl.load(tramo_ptr + r).to(tl.int32), 0), NT - 1)
+        if ALT:
+            brazo = tl.load(brazo_ptr + r).to(tl.int32)
+        else:
+            brazo = t * 0 + 1
         koffs = tl.arange(0, K)
         smp = smp_ptr + i.to(tl.int64) * stride_s
         # cuentas: lo emitido y la propuesta del borrador contra las listas de
@@ -191,18 +275,21 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                 dec = tl.load(dec_ptr + r * P + j)
                 dft = tl.load(borr_ptr + r * stride_b + j).to(tl.int32)
                 en_ven = e * 0
+                marca = e * 0
                 w_e = beta * 0.0
                 w_d = beta * 0.0
                 for bb in tl.static_range(NT):
                     f = tl.where(modo == 1, tl.where(t == bb, 1.0, cruce),
                                  tl.where(bb == 0, 1.0, 0.0))
                     if f > 0:
-                        h, we, wd = _busca(ids_ptr, ult_ptr, punt_ptr,
-                                           (r * NT + bb) * N, N, e, dft, beta, dec,
-                                           forma, vida, largo, TOPE, BLOCK_N)
+                        h, we, wd, mc = _busca(ids_ptr, ult_ptr, punt_ptr, corr_ptr,
+                                               (r * NT + bb) * N, N, e, dft, beta,
+                                               dec, forma, vida, largo, gc, TOPE,
+                                               BLOCK_N, CORR)
                         en_ven = tl.maximum(en_ven, h)
                         w_e = tl.maximum(w_e, we * f)
                         w_d = tl.maximum(w_d, wd * f)
+                        marca = tl.maximum(marca, mc)
                 cands = tl.load(cand_ptr + fila_c + koffs)
                 vals = tl.load(val_ptr + fila_c + koffs)
                 eq = cands == e
@@ -216,13 +303,59 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                 # (igual a la emitida) o rechazada (distinta: el costo)
                 emp = ((dft >= 0) & (w_d > 0)
                        & ((dft == e) == (clase == 0))).to(tl.int32)
+                # la emitida estaba en la lista marcada como correccion
+                marcado = (en_ven * marca).to(tl.int32)
+                # la palabra del borrador en esta posicion (aceptada en la clase
+                # aceptada, rechazada en la de rechazo), y si estaba entre los 16
+                # SOLO por el empujon (sin su w quedaba debajo del 16.o)
+                prop = ((dft >= 0) & ((dft == e) == (clase == 0))).to(tl.int32)
+                eqd = cands == dft
+                v_d = tl.sum(tl.where(eqd, vals, 0.0), 0)
+                prop_pb = (prop * tl.max(eqd.to(tl.int32), 0)
+                           * (w_d > 0).to(tl.int32) * ((v_d - w_d) < v16).to(tl.int32))
+                # la emitida estaba en la lista pero no entre los 16
+                fuera = en_ven * (1 - en16)
                 ic = ((((g * NT + t) * P + j) * 2 + clase) * NC).to(tl.int64)
-                tl.atomic_add(cuentas_ptr + ic, (c0 * 0 + 1).to(tl.int64))
-                tl.atomic_add(cuentas_ptr + ic + 1, en_ven.to(tl.int64))
-                tl.atomic_add(cuentas_ptr + ic + 2, en16.to(tl.int64))
-                tl.atomic_add(cuentas_ptr + ic + 3, con_beta.to(tl.int64))
-                tl.atomic_add(cuentas_ptr + ic + 4, por_beta.to(tl.int64))
-                tl.atomic_add(cuentas_ptr + ic + 5, emp.to(tl.int64))
+                _sumar(cuentas_ptr + ic, c0 * 0 + 1, en_ven, en16, con_beta, por_beta,
+                       emp, marcado, prop, prop_pb, fuera)
+                if ALT:
+                    if g == 0:
+                        # por brazo (solo el grupo vivo): [brazo, tramo, clase, NC]
+                        ib = (((brazo * NT + t) * 2 + clase) * NC).to(tl.int64)
+                        _sumar(cbr_ptr + ib, c0 * 0 + 1, en_ven, en16, con_beta,
+                               por_beta, emp, marcado, prop, prop_pb, fuera)
+                if PARES:
+                    if j == 0:
+                        # posicion 0: el anterior es el ultimo token emitido
+                        bp = tl.load(bp_ptr + r)
+                        hp = _hash(tl.maximum(prev0, 0), NK)
+                        key = tl.load(pkey_ptr + r * NK + hp)
+                        soffs = tl.arange(0, S)
+                        suc = tl.load(psuc_ptr + (r * NK + hp) * S + soffs)
+                        vale = (prev0 >= 0) & (prev0 < ESPECIALES) & (key == prev0)
+                        es_suc = (tl.max((suc == e).to(tl.int32), 0)
+                                  * vale.to(tl.int32))
+                        d_suc = (tl.max((suc == dft).to(tl.int32), 0)
+                                 * vale.to(tl.int32))
+                        empuje = (bp > 0).to(tl.int32)
+                        con_p = en16 * es_suc * empuje
+                        por_p = con_p * ((v_e - bp) < v16).to(tl.int32)
+                        borr_p = ((dft >= 0) & (d_suc > 0) & (empuje > 0)
+                                  & ((dft == e) == (clase == 0))).to(tl.int32)
+                        # la del borrador entre los 16 solo por el empujon de pares
+                        borr_pp = (borr_p * tl.max(eqd.to(tl.int32), 0)
+                                   * ((v_d - bp) < v16).to(tl.int32))
+                        fuera_p = es_suc * (1 - en16)
+                        ip = ((((g * 2 + brazo) * NT + t) * 2 + clase)
+                              * NCP).to(tl.int64)
+                        tl.atomic_add(cpar_ptr + ip, (c0 * 0 + 1).to(tl.int64))
+                        tl.atomic_add(cpar_ptr + ip + 1, es_suc.to(tl.int64))
+                        tl.atomic_add(cpar_ptr + ip + 2, con_p.to(tl.int64))
+                        tl.atomic_add(cpar_ptr + ip + 3, por_p.to(tl.int64))
+                        tl.atomic_add(cpar_ptr + ip + 4, borr_p.to(tl.int64))
+                        tl.atomic_add(cpar_ptr + ip + 5, prop.to(tl.int64))
+                        tl.atomic_add(cpar_ptr + ip + 6, borr_pp.to(tl.int64))
+                        tl.atomic_add(cpar_ptr + ip + 7, fuera_p.to(tl.int64))
         # propuesta consumida
         poffs = tl.arange(0, BLOCK_P)
         tl.store(cand_ptr + (r * P + poffs) * K, -1, mask=poffs < P)
@@ -238,8 +371,11 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
         wid = tl.load(ids_ptr + base + offs, mask=m, other=-1)
         wult = tl.load(ult_ptr + base + offs, mask=m, other=0)
         wpunt = tl.load(punt_ptr + base + offs, mask=m, other=0.0)
+        if CORR:
+            wcor = tl.load(corr_ptr + base + offs, mask=m, other=0)
         mu = offs < tl.load(n_ptr + r * NT + b)
         caidas = largo * 0
+        prev = prev0
         for j in range(0, ns):
             tok = tl.load(smp + j).to(tl.int32)
             gi = largo + j
@@ -255,11 +391,15 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                     tl.store(ids_ptr + base + offs, wid, mask=m)
                     tl.store(ult_ptr + base + offs, wult, mask=m)
                     tl.store(punt_ptr + base + offs, wpunt, mask=m)
+                    if CORR:
+                        tl.store(corr_ptr + base + offs, wcor, mask=m)
                     b = nb
                     base = (r * NT + b) * N
                     wid = tl.load(ids_ptr + base + offs, mask=m, other=-1)
                     wult = tl.load(ult_ptr + base + offs, mask=m, other=0)
                     wpunt = tl.load(punt_ptr + base + offs, mask=m, other=0.0)
+                    if CORR:
+                        wcor = tl.load(corr_ptr + base + offs, mask=m, other=0)
                     mu = offs < tl.load(n_ptr + r * NT + b)
                 tt = nt_
             normal = tok < ESPECIALES
@@ -282,8 +422,45 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
             wid = tl.where(sel, tok, wid)
             wpunt = tl.where(sel, tl.where(hallada, renovado, 1.0), wpunt)
             wult = tl.where(sel, gi.to(tl.int32), wult)
+            if CORR:
+                # correccion: la emitida en la posicion del rechazo (j = ns - 1 < P,
+                # con propuesta); aceptada: la borra; la bonificacion (j = P) y los
+                # pasos sin propuesta no la cambian (una nueva entra sin marca)
+                es_corr = (hay > 0) & (j == ns - 1) & (j < P)
+                es_acept = (hay > 0) & (j < ns - 1)
+                nueva = tl.where(es_corr, 1, tl.where(es_acept, 0, wcor))
+                wcor = tl.where(sel, tl.where(hallada, nueva,
+                                              es_corr.to(wcor.dtype)),
+                                wcor).to(wcor.dtype)
+            if PARES:
+                # tok como sucesor de prev (los dos normales)
+                if (prev >= 0) & (prev < ESPECIALES) & normal:
+                    hp = _hash(prev, NK)
+                    kp = pkey_ptr + r * NK + hp
+                    sb = (r * NK + hp) * S
+                    soffs = tl.arange(0, S)
+                    key = tl.load(kp)
+                    suc = tl.load(psuc_ptr + sb + soffs)
+                    pu = tl.load(pult_ptr + sb + soffs)
+                    otra = key != prev
+                    suc = tl.where(otra, -1, suc)
+                    pu = tl.where(otra, 0, pu)
+                    hs = suc == tok
+                    ya = tl.max(hs.to(tl.int32), 0) > 0
+                    lugar = tl.argmin(tl.where(suc < 0, -1, pu), 0)
+                    sel_s = tl.where(ya, hs, soffs == lugar)
+                    suc = tl.where(sel_s, tok, suc)
+                    pu = tl.where(sel_s, gi.to(tl.int32), pu)
+                    tl.store(kp, prev)
+                    tl.store(psuc_ptr + sb + soffs, suc)
+                    tl.store(pult_ptr + sb + soffs, pu)
+                prev = tok
         tl.store(ids_ptr + base + offs, wid, mask=m)
         tl.store(ult_ptr + base + offs, wult, mask=m)
         tl.store(punt_ptr + base + offs, wpunt, mask=m)
+        if CORR:
+            tl.store(corr_ptr + base + offs, wcor, mask=m)
+        if PARES:
+            tl.store(prev_ptr + r, prev)
         tl.store(largo_ptr + r, largo + ns)
         tl.store(caidas_ptr + r * NT + tt, tl.load(caidas_ptr + r * NT + tt) + caidas)

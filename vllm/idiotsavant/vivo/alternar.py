@@ -5,6 +5,12 @@ Opcion de la orden ``memoria`` (``POST /vivo/memoria``): ``alternar`` K (pasos p
 bloque; 0, por defecto, desactivada) y ``alternar_semilla`` (entero >= 0). Global, no
 por tramo.
 
+``alternar_que`` elige lo que se apaga en los bloques «sin» (``QUE``): ``beta`` (el
+empujon de la lista entero: beta 0), ``corr`` (solo el extra de las correcciones: g 0
+con el mismo beta) o ``pares`` (solo el empujon de pares: beta_pares 0 con la lista
+igual). Todo lo demas queda identico, incluida la anotacion de la lista, de las
+marcas y de los pares.
+
 Activada, los pasos con propuesta de cada pedido se parten en bloques de K y los
 bloques en pares (2j, 2j + 1); en cada par uno lleva el empujon («con») y el otro no
 («sin»), en el orden que da el bit ``orden[pedido, j]``: una sucesion de bits al azar
@@ -34,6 +40,7 @@ cero todas las cuentas y los bloques: cada medicion empieza limpia.
 
 from __future__ import annotations
 
+import time
 import zlib
 
 import numpy as np
@@ -45,6 +52,7 @@ NT = len(opciones.TRAMOS)
 CAMPOS = ("pasos", "aceptados", "propuestos", "aceptados2")
 CAMPOS_PARES = ("pares", "suma_d", "suma_d2")
 BRAZOS = ("sin", "con")
+QUE = ("beta", "corr", "pares")
 # pares de bloques con orden propio por pedido (despues se repite)
 PARES = 4096
 K_MAX = 1 << 20
@@ -61,6 +69,11 @@ def leer(o: dict) -> dict:
             raise ValueError(f"alternar {x!r}: va un entero de 0 (desactivada) a "
                              f"{K_MAX} (pasos por bloque)")
         out["alternar"] = int(x)
+    if o.get("alternar_que") is not None:
+        x = o["alternar_que"]
+        if x not in QUE:
+            raise ValueError(f"alternar_que {x!r}: va una de {list(QUE)}")
+        out["alternar_que"] = QUE.index(x)
     if o.get("alternar_semilla") is not None:
         x = o["alternar_semilla"]
         if isinstance(x, bool) or not isinstance(x, int) or not 0 <= x <= SEMILLA_MAX:
@@ -85,9 +98,12 @@ class Alternar:
         self.P = posiciones
         self.descarte = filas - 1
         # lo pedido (host; ``guardar``/``restaurar`` de la memoria) y lo vigente
-        self.host = np.zeros(2, np.int64)          # [k, semilla]
+        self.host = np.zeros(3, np.int64)          # [k, semilla, que]
         self.k = 0
+        self.desde = 0.0
+        self.pedidos_desde = 0
         self.semilla = 0
+        self.que = 0
         self.pasos_req = torch.zeros(filas, dtype=torch.int64, device=dev)
         self.brazo_req = torch.ones(filas, dtype=torch.int64, device=dev)
         self.orden_req = torch.zeros(filas, PARES, dtype=torch.int64, device=dev)
@@ -116,20 +132,30 @@ class Alternar:
             self.host[0] = nuevos["alternar"]
         if "alternar_semilla" in nuevos:
             self.host[1] = nuevos["alternar_semilla"]
+        if "alternar_que" in nuevos:
+            self.host[2] = nuevos["alternar_que"]
 
     def neutro(self) -> None:
         self.host[:] = 0
 
     def foto(self) -> dict:
-        return {"alternar": int(self.host[0]), "alternar_semilla": int(self.host[1])}
+        return {"alternar": int(self.host[0]), "alternar_semilla": int(self.host[1]),
+                "alternar_que": QUE[int(self.host[2])]}
 
-    def subir(self, pedidos: list[str | None]) -> None:
+    @staticmethod
+    def foto_neutra() -> dict:
+        return {"alternar": 0, "alternar_semilla": 0, "alternar_que": QUE[0]}
+
+    def subir(self, pedidos: list[str | None]) -> bool:
         """Despues de cada orden: si cambio lo vigente, todo a cero y el orden de los
-        pedidos que ya ocupan ranura."""
-        k, s = int(self.host[0]), int(self.host[1])
-        if (k, s) == (self.k, self.semilla):
-            return
-        self.k, self.semilla = k, s
+        pedidos que ya ocupan ranura (True)."""
+        k, s, q = int(self.host[0]), int(self.host[1]), int(self.host[2])
+        if (k, s, q) == (self.k, self.semilla, self.que):
+            return False
+        self.k, self.semilla, self.que = k, s, q
+        # el acumulado global (``cuentas``, ``pares``) va desde aca
+        self.desde = time.time() if k else 0.0
+        self.pedidos_desde = 0
         for t in (self.pasos_req, self.par_req, self.ped, self.ped_pares,
                   self.cuentas, self.pares):
             t.zero_()
@@ -140,11 +166,13 @@ class Alternar:
                     self._claves[r] = clave(p, r)
                     self.orden_req[r].copy_(torch.from_numpy(
                         orden_de(s, self._claves[r]).astype(np.int64)))
+        return True
 
     def reiniciar(self, r: int, pedido: str | None) -> None:
         """Pedido nuevo en la ranura ``r`` (host, una vez por pedido)."""
         if not self.activa:
             return
+        self.pedidos_desde += 1
         self.pasos_req[r] = 0
         self.par_req[r] = 0
         self.ped[r] = 0
@@ -161,15 +189,22 @@ class Alternar:
         return self.ped[r].clone(), self.ped_pares[r].clone()
 
     # --- en el paso (placa, sin sincronizar) ---------------------------------------
-    def armar(self, beta_req: torch.Tensor) -> None:
-        """Despues de copiar ``beta_req``: el brazo de la propuesta que viene y, en
-        los pasos «sin», beta 0 en toda la fila."""
+    def armar(self, mem) -> None:
+        """Despues de copiar las tablas de la memoria (``Memoria.armar``): el brazo
+        de la propuesta que viene y, en los pasos «sin», 0 en lo que se alterna
+        (``beta_req`` entero, ``corr_req`` o ``bp_req``)."""
         blq = torch.div(self.pasos_req, self.k, rounding_mode="floor")
         par = torch.div(blq, 2, rounding_mode="floor").remainder_(PARES)
         o = self.orden_req.gather(1, par[:, None]).squeeze(1)
         # 1: con (el primero del par si o == 1, el segundo si o == 0)
         torch.bitwise_xor(blq.remainder(2), o, out=self.brazo_req)
-        beta_req.mul_(self.brazo_req[:, None].to(beta_req.dtype))
+        b = self.brazo_req.to(torch.float32)
+        if self.que == 0:
+            mem.beta_req.mul_(b[:, None])
+        elif self.que == 1:
+            mem.corr_req.mul_(b)
+        else:
+            mem.bp_req.mul_(b)
 
     def contar(self, idx: torch.Tensor, ns: torch.Tensor, grupo_req: torch.Tensor,
                tramo_req: torch.Tensor, cand_req: torch.Tensor) -> None:
@@ -224,6 +259,8 @@ class Alternar:
         """Cuentas totales y por pedido (sincroniza). ``pedidos``: los registros de
         ``Memoria.pedidos``; ``ranura``: pedido -> ranura de los abiertos."""
         out = {"alternar": self.k, "alternar_semilla": self.semilla,
+               "alternar_que": QUE[self.que],
+               "desde": self.desde, "pedidos_desde": self.pedidos_desde,
                "activa": self.activa, "campos": list(CAMPOS),
                "campos_pares": list(CAMPOS_PARES), "brazos": list(BRAZOS),
                **self.bloque(self.cuentas.cpu().numpy(), self.pares.cpu().numpy())}
