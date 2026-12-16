@@ -15,6 +15,8 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
   with the reference, and a format-1 layer gives the same bits with the state on.
 * ``test_light_capture_on_gpu``: the light capture (device blocks, one pinned copy
   per closed block on its own stream) gives the rows the corrector served.
+* ``test_rejection_log_p_on_gpu``: the rejection log p kernels with a full-size
+  vocabulary give the log softmax of the 16 candidates in the capture row.
 * ``test_split_signals_same_bits``: the two signals kernels give the bits of the
   one-piece kernel (``vivo_senales_unido.py``) with slot 0, a layer and the state.
 * ``test_kernels_compiled_not_interpreted``: the kernels are compiled for the
@@ -138,6 +140,43 @@ def test_light_capture_on_gpu(tmp_path, monkeypatch):
     T._comprobar_captura(c, DEV)
 
 
+def test_rejection_log_p_on_gpu(tmp_path, monkeypatch):
+    """The rejection log p kernels on the card with a full-size vocabulary (masked
+    logits included): the log softmax of the 16 candidates of each draft row in the
+    capture row of its slot; the bonus rows and the other rows untouched."""
+    import types
+
+    from vllm.idiotsavant.vivo import control
+
+    c = T._corrector_principal(tmp_path, monkeypatch, 80, dev=DEV)
+    g = torch.Generator().manual_seed(81)
+    vocab = 248320
+    cache = torch.randint(0, vocab, (T.FILAS, P, K), generator=g).to(DEV)
+    vivo = types.SimpleNamespace(
+        spec=types.SimpleNamespace(_cached_candidate_ids=cache), P=P, corr=c)
+    fila_de = {2: 10, 0: 20}
+    for r, f in fila_de.items():
+        c.cap.fila_de[r] = f
+    req_state = torch.tensor([2, 2, 2, 2, 0, 0, 0], device=DEV)
+    paso = torch.tensor([0, 1, 2, 3, 0, 1, 2], device=DEV)
+    cu = torch.tensor([0, 4, 7], dtype=torch.int32, device=DEV)
+    x = torch.randn(7, vocab + 64, generator=g).to(DEV) * 4
+    x[0, :50000] = float("-inf")
+    x[1, cache[2, 1, :4]] = float("-inf")
+    control.Vivo._rechazo_corrector(vivo, x[:, :vocab], cu, req_state, paso)
+    ls = torch.log_softmax(x[:, :vocab].double(), -1)
+    lp = _cpu(c.cap.lp)
+    for fila, (r, j) in enumerate(zip(req_state.tolist(), paso.tolist(),
+                                      strict=True)):
+        if j < (3 if r == 2 else 2):
+            esperado = _cpu(ls[fila, cache[r, j]]).float()
+            torch.testing.assert_close(lp[fila_de[r], j], esperado, atol=2e-5,
+                                       rtol=1e-5)
+    otras = [i for i in range(c.cap.sobra) if i not in fila_de.values()]
+    assert bool(torch.isnan(lp[otras]).all())
+    assert bool(torch.isnan(lp[10, 3]).all()) and bool(torch.isnan(lp[20, 2]).all())
+
+
 @pytest.mark.parametrize("caso", ["ranura0", "capa", "estado"])
 def test_split_signals_same_bits(caso):
     """The two signals kernels (per position, then per prev in parallel) give the
@@ -191,7 +230,9 @@ def test_kernels_compiled_not_interpreted():
 
     from vllm.idiotsavant.vivo import corrector_kernels as CK
 
-    for nombre in ("ngramas_kernel", "senales_pos_kernel", "senales_prev_kernel"):
+    for nombre in ("ngramas_kernel", "senales_pos_kernel", "senales_prev_kernel",
+                   "captura_propuesta_kernel", "captura_emitido_kernel",
+                   "rechazo_lse_kernel", "rechazo_lp_kernel"):
         k = getattr(CK, nombre)
         assert isinstance(k, JITFunction), f"{nombre}: {type(k).__name__}"
         compilados = sum(len(c[0]) for c in k.device_caches.values())

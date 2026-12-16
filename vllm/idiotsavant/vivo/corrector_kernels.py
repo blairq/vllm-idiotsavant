@@ -21,6 +21,12 @@
   ``corrector.Corrector._estado``) a la entrada de la oculta; sin ``ESTADO`` ese
   codigo no se compila. Las mismas cuentas que el kernel de un solo lanzamiento
   (que recorria los 16 prev en serie): los mismos bits.
+* Captura liviana, fuera del grafo, un lanzamiento por parte en vez de una cadena
+  de operaciones de torch: ``captura_propuesta_kernel`` (lo de la propuesta a la
+  fila del bloque, los mismos bits que ``CapturaLiviana._propuesto_ref``),
+  ``captura_emitido_kernel`` (lo emitido y ``ns``) y ``rechazo_lse_kernel`` +
+  ``rechazo_lp_kernel`` (log p del Qwen4 en los K candidatos: log sum exp en
+  float32 por tramos del vocabulario, sin copiar los logits).
 
 Clave de un n-grama (n tokens de contexto, el mas nuevo c_1, y el token k): ``A_n =
 sum_{m=1..n} (c_m + 1) * MUL^m`` (aritmetica int64 con vuelta), ``h = A_n + k + 1``
@@ -466,3 +472,185 @@ def senales_prev_kernel(
         _guardar(x_ptr, xb, s_pri, 16, D, K)
         _guardar(x_ptr, xb, x_pri2, 17, D, K)
         _guardar(x_ptr, xb, s_hay, 18, D, K)
+
+
+# --- captura liviana (``corrector.CapturaLiviana``), fuera del grafo ------------------
+
+
+@triton.jit(do_not_specialize=["g0"])
+def captura_propuesta_kernel(
+        idx_ptr, cand_ptr, cs0, cs1, borr_ptr, bs0, bs1,
+        ssrv_ptr, x_ptr, g_ptr,
+        tramo_ptr, grupo_ptr, tau_ptr, minp_ptr, temp_ptr, NTEMP,
+        mask_ptr, ms0, cuentas_ptr, cts0, params_ptr, prs0, NPAR, topk_ptr,
+        rv_ptr, tope,
+        bi_ptr, BI, b32_ptr, B32, b16_ptr, B16, fila_de_ptr, g0, MAXR, SOBRA,
+        O_CAND: tl.constexpr, O_IDX: tl.constexpr, O_PC: tl.constexpr,
+        O_PP: tl.constexpr, O_TRAMO: tl.constexpr, O_GRUPO: tl.constexpr,
+        O_RV: tl.constexpr, O_S: tl.constexpr, O_LP: tl.constexpr,
+        O_TAU: tl.constexpr, O_MINP: tl.constexpr, O_MP: tl.constexpr,
+        O_X: tl.constexpr, O_G: tl.constexpr,
+        P: tl.constexpr, K: tl.constexpr, D: tl.constexpr, KD: tl.constexpr,
+        PEN: tl.constexpr, PENS: tl.constexpr, FILT: tl.constexpr):
+    """Por (fila i del lote, j): lo de la propuesta a la fila ``g0 + i`` del
+    bloque (campos de ``corrector._I32/_F32/_F16``); el programa j = 0 pone ademas
+    lo de la fila entera y la ranura -> fila en ``fila_de``."""
+    i = tl.program_id(0).to(tl.int64)
+    j = tl.program_id(1)
+    ok = tl.arange(0, K)
+    r = tl.load(idx_ptr + i).to(tl.int64)
+    seguro = tl.where(r >= 0, r, MAXR)
+    fg = g0 + i
+    cand = tl.load(cand_ptr + i * cs0 + j * cs1 + ok)
+    borr = tl.load(borr_ptr + i * bs0 + j * bs1).to(tl.int64)
+    pos = tl.min(tl.where(cand.to(tl.int64) == borr, ok, K), 0)
+    pos = tl.where(pos == K, 0, pos)
+    # la fila recorrida en j: la elegida en j - 1 (en j = 0, la 0)
+    ja = tl.maximum(j - 1, 0)
+    ca = tl.load(cand_ptr + i * cs0 + ja * cs1 + ok)
+    ba = tl.load(borr_ptr + i * bs0 + ja * bs1).to(tl.int64)
+    fila = tl.min(tl.where(ca.to(tl.int64) == ba, ok, K), 0)
+    fila = tl.where((fila == K) | (j == 0), 0, fila)
+    bi = bi_ptr + fg * BI
+    tl.store(bi + O_CAND + j * K + ok, cand.to(tl.int32))
+    tl.store(bi + O_IDX + j, pos.to(tl.int32))
+    if PEN:
+        rr = tl.where(r >= 0, r, 0)
+        ids = cand.to(tl.int64)
+        palabra = tl.load(mask_ptr + rr * ms0 + ids // 32)
+        bit = (palabra >> (ids % 32).to(palabra.dtype)) & 1
+        cnt = tl.minimum(tl.load(cuentas_ptr + rr * cts0 + ids), 32767)
+        tl.store(bi + O_PC + j * K + ok, cnt.to(tl.int32))
+        tl.store(bi + O_PP + j * K + ok, bit.to(tl.int32))
+    else:
+        tl.store(bi + O_PC + j * K + ok, ok * 0 - 1)
+        tl.store(bi + O_PP + j * K + ok, ok * 0 + 255)
+    tl.store(bi + O_TRAMO + j, tl.load(tramo_ptr + seguro).to(tl.int32))
+    b32 = b32_ptr + fg * B32
+    base = ((i * P + j) * K + fila) * K
+    tl.store(b32 + O_S + j * K + ok, tl.load(ssrv_ptr + base + ok))
+    tl.store(b32 + O_LP + j * K + ok, (ok * 0).to(tl.float32) + float("nan"))
+    tl.store(b32 + O_TAU + j, tl.load(tau_ptr + seguro * P + j).to(tl.float32))
+    tl.store(b32 + O_MINP + j, tl.load(minp_ptr + seguro * P + j).to(tl.float32))
+    b16 = b16_ptr + fg * B16
+    okd = tl.arange(0, KD)
+    mx = okd < K * D
+    tl.store(b16 + O_X + j * K * D + okd, tl.load(x_ptr + base * D + okd, mask=mx),
+             mask=mx)
+    tl.store(b16 + O_G + j * K + ok, tl.load(g_ptr + base + ok))
+    if j == 0:
+        tl.store(bi + O_GRUPO, tl.load(grupo_ptr + seguro).to(tl.int32))
+        tl.store(bi + O_RV, tl.load(rv_ptr))
+        tl.store(bi + O_RV + 1, tl.load(rv_ptr + 1))
+        temp = tl.load(temp_ptr + tl.minimum(seguro, NTEMP - 1)).to(tl.float32)
+        rep = 1.0
+        frec = 0.0
+        pres = 0.0
+        min_p = 0.0
+        top_k = 16777216.0
+        top_p = 1.0
+        sg = tl.minimum(seguro, NPAR - 1)
+        if PENS:
+            rep = tl.load(params_ptr + sg)
+            frec = tl.load(params_ptr + prs0 + sg)
+            pres = tl.load(params_ptr + 2 * prs0 + sg)
+        if FILT:
+            top_p = tl.load(params_ptr + 3 * prs0 + sg)
+            min_p = tl.load(params_ptr + 4 * prs0 + sg)
+            top_k = tl.minimum(tl.load(topk_ptr + sg), 16777216).to(tl.float32)
+        mp = b32 + O_MP
+        tl.store(mp, temp)
+        tl.store(mp + 1, rep)
+        tl.store(mp + 2, frec)
+        tl.store(mp + 3, pres)
+        tl.store(mp + 4, min_p)
+        tl.store(mp + 5, top_k)
+        tl.store(mp + 6, top_p)
+        tl.store(mp + 7, tope)
+        tl.store(fila_de_ptr + seguro, tl.where(r >= 0, fg, SOBRA))
+
+
+@triton.jit
+def captura_emitido_kernel(idx_ptr, smp_ptr, ss0, NCOL, ns_ptr, fila_de_ptr, bi_ptr,
+                           BI, MAXR, O_EMIT: tl.constexpr, P: tl.constexpr,
+                           PB: tl.constexpr):
+    """Por fila del lote: lo emitido ([P + 1], -1 despues de ``ns``) y ``ns`` a la
+    fila de la propuesta de su ranura."""
+    i = tl.program_id(0).to(tl.int64)
+    r = tl.load(idx_ptr + i).to(tl.int64)
+    fila = tl.load(fila_de_ptr + tl.where(r >= 0, r, MAXR))
+    ns = tl.load(ns_ptr + i).to(tl.int32)
+    o = tl.arange(0, PB)
+    cols = tl.minimum(NCOL, P + 1)
+    v = tl.load(smp_ptr + i * ss0 + o, mask=o < cols, other=-1).to(tl.int32)
+    emit = tl.where((o < cols) & (o < ns), v, -1)
+    emit = tl.where(o == P + 1, ns, emit)
+    tl.store(bi_ptr + fila * BI + O_EMIT + o, emit, mask=o < P + 2)
+
+
+@triton.jit
+def _fila_borrador(j, cu_ptr, NREQ, est_ptr, paso_ptr, P: tl.constexpr,
+                   BR: tl.constexpr):
+    """(borrador, ranura, paso) de la fila j de los logits: si es una posicion del
+    borrador (no la del token extra) de un pedido con ranura."""
+    o = tl.arange(0, BR)
+    cu1 = tl.load(cu_ptr + 1 + o, mask=o < NREQ, other=0)
+    req = tl.sum(((cu1 <= j) & (o < NREQ)).to(tl.int32), 0)
+    n = tl.load(cu_ptr + req + 1) - tl.load(cu_ptr + req)
+    p = tl.load(paso_ptr + j).to(tl.int64)
+    e = tl.load(est_ptr + j).to(tl.int64)
+    return (p < n - 1) & (p < P) & (e >= 0), e, p
+
+
+@triton.jit(do_not_specialize=["NREQ"])
+def rechazo_lse_kernel(x_ptr, xs0, V, CH, cu_ptr, NREQ, est_ptr, paso_ptr, part_ptr,
+                       P: tl.constexpr, NPART: tl.constexpr, BR: tl.constexpr,
+                       BV: tl.constexpr):
+    """Por (fila de los logits, tramo del vocabulario de ``CH``): maximo y suma de
+    exp en float32 del tramo (solo las filas del borrador)."""
+    j = tl.program_id(0).to(tl.int64)
+    t = tl.program_id(1)
+    borr, _, _ = _fila_borrador(j, cu_ptr, NREQ, est_ptr, paso_ptr, P, BR)
+    if borr:
+        ov = tl.arange(0, BV)
+        mv = tl.full([BV], float("-inf"), tl.float32)
+        sv = tl.zeros([BV], tl.float32)
+        lo = t * CH
+        hi = tl.minimum(lo + CH, V)
+        for c0 in range(lo, hi, BV):
+            m = c0 + ov < hi
+            v = tl.load(x_ptr + j * xs0 + c0 + ov, mask=m,
+                        other=float("-inf")).to(tl.float32)
+            nm = tl.maximum(mv, v)
+            vale = nm > float("-inf")
+            sv = tl.where(vale, sv * tl.exp(mv - nm) + tl.exp(v - nm), 0.0)
+            mv = nm
+        M = tl.max(mv, 0)
+        S = tl.sum(tl.where(mv > float("-inf"), sv * tl.exp(mv - M), 0.0), 0)
+        tl.store(part_ptr + (j * NPART + t) * 2, M)
+        tl.store(part_ptr + (j * NPART + t) * 2 + 1, S)
+
+
+@triton.jit(do_not_specialize=["NREQ"])
+def rechazo_lp_kernel(x_ptr, xs0, V, cu_ptr, NREQ, est_ptr, paso_ptr, part_ptr,
+                      cache_ptr, ks0, ks1, fila_de_ptr, lp_ptr, LS,
+                      O_LP: tl.constexpr, P: tl.constexpr, K: tl.constexpr,
+                      NPART: tl.constexpr, BR: tl.constexpr):
+    """Por fila de los logits del borrador: lse = log sum exp de los tramos de
+    ``rechazo_lse_kernel`` y la log p de los K candidatos de su posicion
+    (``logits[id] - lse``) a la fila de la propuesta de su ranura."""
+    j = tl.program_id(0).to(tl.int64)
+    borr, e, p = _fila_borrador(j, cu_ptr, NREQ, est_ptr, paso_ptr, P, BR)
+    if borr:
+        ot = tl.arange(0, NPART)
+        m = tl.load(part_ptr + (j * NPART + ot) * 2)
+        s = tl.load(part_ptr + (j * NPART + ot) * 2 + 1)
+        M = tl.max(m, 0)
+        S = tl.sum(tl.where(m > float("-inf"), s * tl.exp(m - M), 0.0), 0)
+        lse = M + tl.log(S)
+        ok = tl.arange(0, K)
+        ids = tl.load(cache_ptr + e * ks0 + p * ks1 + ok).to(tl.int64)
+        ids = tl.minimum(tl.maximum(ids, 0), V - 1)
+        v = tl.load(x_ptr + j * xs0 + ids).to(tl.float32)
+        fila = tl.load(fila_de_ptr + e)
+        tl.store(lp_ptr + fila * LS + O_LP + p * K + ok, v - lse)

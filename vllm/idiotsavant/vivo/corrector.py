@@ -64,6 +64,8 @@ C3 = -7723592293110705685
 RANURAS = 3          # 0: ceros (g = 0); 1 y 2: de trabajo
 BLOQUE = 2048        # filas de cada uno de los dos bloques de la captura en la placa
 CIERRE_S = 60.0      # un bloque con filas se cierra a lo sumo a este tiempo
+KD_P = 1 << (K * D - 1).bit_length()   # x de una posicion (K * D) en un bloque
+NPART = 16           # tramos del vocabulario del log sum exp de la captura
 # campos de ``meta`` que vienen de la placa (float32 en ``pend_meta``)
 META_PLACA = ("temp", "rep", "frec", "pres", "min_p", "top_k", "top_p", "tope")
 
@@ -747,6 +749,10 @@ class CapturaLiviana:
                                device=dev)
         self._rv: torch.Tensor | None = None
         self._rv_clave: tuple[int, int] | None = None
+        # log sum exp por tramos del vocabulario (rechazo_vocab) y el bloque de
+        # los acumulados por pedido (>= ranuras)
+        self._part: torch.Tensor | None = None
+        self._br = max(16, 1 << (filas - 1).bit_length())
         # ranura -> fila de su ultima propuesta (la sobra: ninguna)
         self.fila_de = torch.full((filas,), self.sobra, dtype=torch.int64,
                                   device=dev)
@@ -825,6 +831,61 @@ class CapturaLiviana:
         self.base += n
         corr = self.corr
         b = spec._q4_vivo
+        clave = (int(corr.usar), int(corr.ranuras[corr.usar]["version"]))
+        if self._rv_clave != clave:
+            self._rv = torch.tensor([clave], dtype=torch.int32, device=self.dev)
+            self._rv_clave = clave
+        if corr.kernels:
+            self._propuesto_kernel(spec, vivo, idx, pen, st, g0, n)
+        else:
+            self._propuesto_ref(spec, vivo, idx, pen, st, g0, n)
+        if self.h is not None:
+            self.h[g0:g0 + n] = b["h5"][:n]
+        v = idx_np >= 0
+        self.fila_np[idx_np[v]] = g0 + np.nonzero(v)[0]
+        self._host("propuesto", t0)
+
+    def _propuesto_kernel(self, spec, vivo, idx, pen, st, g0: int, n: int) -> None:
+        from vllm.idiotsavant.vivo.corrector_kernels import captura_propuesta_kernel
+
+        corr = self.corr
+        cand = spec._q4_vivo["cand"][:n]
+        borr = spec.draft_tokens[:n]
+        if cand.stride(2) != 1:
+            cand = cand.contiguous()
+        temp = spec.temperature
+        if pen is not None:
+            mask, cuentas = pen.prompt_bin_mask, pen.output_bin_counts
+            assert mask.stride(1) == 1 and cuentas.stride(1) == 1
+        else:
+            mask = cuentas = idx
+        if st is not None:
+            params, top_k = st.params, st.top_k
+            assert params.stride(1) == 1
+        else:
+            params, top_k = temp, idx
+        oi, o32, o16 = self.oi, self.o32, self.o16
+        captura_propuesta_kernel[(n, P)](
+            idx, cand, cand.stride(0), cand.stride(1), borr, borr.stride(0),
+            borr.stride(1), corr.s_srv, corr.x, corr.g,
+            vivo.tramo_req, vivo.grupo_req, vivo.tau_req, vivo.minp_req, temp,
+            temp.shape[0], mask, mask.stride(0), cuentas, cuentas.stride(0),
+            params, params.stride(0), params.shape[-1], top_k, self._rv,
+            float(corr.tope), self.bi, self.bi.stride(0), self.b32,
+            self.b32.stride(0), self.b16, self.b16.stride(0), self.fila_de, g0,
+            corr.max_num_reqs, self.sobra,
+            O_CAND=oi["cand"][0], O_IDX=oi["idx"][0], O_PC=oi["pen_cuenta"][0],
+            O_PP=oi["pen_prompt"][0], O_TRAMO=oi["tramo"][0],
+            O_GRUPO=oi["grupo"][0], O_RV=oi["ranura"][0], O_S=o32["s"][0],
+            O_LP=o32["lp"][0], O_TAU=o32["tau"][0], O_MINP=o32["minp_mult"][0],
+            O_MP=o32["mp"][0], O_X=o16["x"][0], O_G=o16["g"][0],
+            P=P, K=K, D=D, KD=KD_P, PEN=pen is not None,
+            PENS=st is not None and bool(st.penalties),
+            FILT=st is not None and bool(st.filters), num_warps=2)
+
+    def _propuesto_ref(self, spec, vivo, idx, pen, st, g0: int, n: int) -> None:
+        corr = self.corr
+        b = spec._q4_vivo
         cand_i = b["cand"][:n]
         cand = cand_i.to(torch.int64)
         borr = spec.draft_tokens[:n].to(torch.int64)
@@ -854,10 +915,6 @@ class CapturaLiviana:
                 top_k = st.top_k[sg].clamp(max=2 ** 24).float()
         mp = torch.stack([temp, rep, frec, pres, min_p, top_k, top_p,
                           cero + corr.tope], 1)
-        clave = (int(corr.usar), int(corr.ranuras[corr.usar]["version"]))
-        if self._rv_clave != clave:
-            self._rv = torch.tensor([clave], dtype=torch.int32, device=cand.device)
-            self._rv_clave = clave
         filas = slice(g0, g0 + n)
         # tres escrituras empaquetadas, en el orden de _I32, _F32 y _F16
         i32 = torch.int32
@@ -873,13 +930,8 @@ class CapturaLiviana:
         self.b16[filas] = torch.cat([
             corr.x[:n][ar, aj, fila].reshape(n, -1),
             corr.g[:n][ar, aj, fila].reshape(n, -1)], 1)
-        if self.h is not None:
-            self.h[filas] = b["h5"][:n]
         self.fila_de[seguro] = torch.where(idx >= 0, self.ar[g0:g0 + n],
                                            self.sobra)
-        v = idx_np >= 0
-        self.fila_np[idx_np[v]] = g0 + np.nonzero(v)[0]
-        self._host("propuesto", t0)
 
     def rechazo(self, lp: torch.Tensor, estado: torch.Tensor, paso: torch.Tensor,
                 borr: torch.Tensor) -> None:
@@ -894,6 +946,36 @@ class CapturaLiviana:
         self.lp[e, paso] = lp.float()
         self._host("rechazo", t0)
 
+    def rechazo_vocab(self, x: torch.Tensor, cu: torch.Tensor, estado: torch.Tensor,
+                      paso: torch.Tensor, cache: torch.Tensor) -> None:
+        """Con los kernels: la log p del Qwen4 (``x``: los logits procesados del
+        rechazo, [filas, vocabulario], en su tipo) en los K candidatos de cada fila
+        del borrador, directo a la fila de la propuesta de su ranura: log sum exp en
+        float32 por tramos del vocabulario y la resta, en dos lanzamientos, sin
+        copiar los logits. ``estado``, ``paso``: ranura y posicion de cada fila;
+        ``cu``: [pedidos + 1] filas acumuladas por pedido."""
+        from vllm.idiotsavant.vivo.corrector_kernels import (rechazo_lp_kernel,
+                                                             rechazo_lse_kernel)
+
+        filas, vocab = x.shape
+        if filas == 0:
+            return
+        assert x.stride(1) == 1 and cache.stride(2) == 1
+        if self._part is None or self._part.shape[0] < filas:
+            self._part = torch.empty(max(filas, 64), NPART, 2, dtype=torch.float32,
+                                     device=x.device)
+        nreq = cu.shape[0] - 1
+        br = self._br
+        ch = -(-vocab // NPART)
+        rechazo_lse_kernel[(filas, NPART)](
+            x, x.stride(0), vocab, ch, cu, nreq, estado, paso, self._part,
+            P=P, NPART=NPART, BR=br, BV=1024, num_warps=4)
+        rechazo_lp_kernel[(filas,)](
+            x, x.stride(0), vocab, cu, nreq, estado, paso, self._part,
+            cache, cache.stride(0), cache.stride(1), self.fila_de, self.b32,
+            self.b32.stride(0), O_LP=self.o32["lp"][0], P=P, K=K, NPART=NPART,
+            BR=br, num_warps=1)
+
     def verificado(self, idx: torch.Tensor, idx_np: np.ndarray, smp: torch.Tensor,
                    ns: torch.Tensor, pedidos: np.ndarray, paso: int,
                    nb: np.ndarray | None = None) -> None:
@@ -904,15 +986,27 @@ class CapturaLiviana:
             return
         t0 = time.perf_counter_ns()
         n = idx.shape[0]
-        seguro = torch.where(idx >= 0, idx, self.corr.max_num_reqs).to(torch.int64)
-        ns_ = ns[:n].to(torch.int32)
-        emit = torch.full((n, P + 2), -1, dtype=torch.int32, device=smp.device)
-        cols = min(smp.shape[1], P + 1)
-        ar = torch.arange(cols, device=smp.device)[None, :]
-        emit[:, :cols] = torch.where(ar < ns_[:, None], smp[:n, :cols].to(torch.int32),
-                                     -1)
-        emit[:, P + 1] = ns_
-        self.bi[self.fila_de[seguro], self.ni:] = emit
+        if self.corr.kernels:
+            from vllm.idiotsavant.vivo.corrector_kernels import (
+                captura_emitido_kernel)
+
+            if smp.stride(1) != 1:
+                smp = smp.contiguous()
+            captura_emitido_kernel[(n,)](
+                idx, smp, smp.stride(0), smp.shape[1], ns, self.fila_de, self.bi,
+                self.bi.stride(0), self.corr.max_num_reqs, O_EMIT=self.ni, P=P,
+                PB=1 << (P + 1).bit_length(), num_warps=1)
+        else:
+            seguro = torch.where(idx >= 0, idx,
+                                 self.corr.max_num_reqs).to(torch.int64)
+            ns_ = ns[:n].to(torch.int32)
+            emit = torch.full((n, P + 2), -1, dtype=torch.int32, device=smp.device)
+            cols = min(smp.shape[1], P + 1)
+            ar = torch.arange(cols, device=smp.device)[None, :]
+            emit[:, :cols] = torch.where(ar < ns_[:, None],
+                                         smp[:n, :cols].to(torch.int32), -1)
+            emit[:, P + 1] = ns_
+            self.bi[self.fila_de[seguro], self.ni:] = emit
         t1 = time.perf_counter_ns()
         i_np = np.asarray(idx_np)[:n]
         filas = self.fila_np[np.where(i_np >= 0, i_np, self.corr.max_num_reqs)]

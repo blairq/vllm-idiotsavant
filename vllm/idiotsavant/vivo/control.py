@@ -628,6 +628,10 @@ class Vivo:
         cache = getattr(self.spec, "_cached_candidate_ids", None)
         if cache is None:
             return
+        if self.corr.kernels:
+            self.corr.cap.rechazo_vocab(x, cu, req_state, paso, cache)
+            self.corr.cap._host("rechazo_lp", t0)
+            return
         filas = x.shape[0]
         cu64 = cu.to(torch.int64)
         j = torch.arange(filas, device=x.device)

@@ -38,6 +38,8 @@ corrector uses on the CPU:
 * ``test_capture_blocks``: the two device blocks: one copy per full block, a full
   block discarded (and counted) while the other is not harvested, steps with no
   draft (nb = 0) not kept.
+* ``test_capture_kernels_match_reference``: the capture kernels (proposal fields,
+  emitted tokens, slot -> row map) write the bits of the torch path.
 * ``test_trainer_bodies``: the bodies the live trainer sends go through the API
   validator and the worker order; a file outside ``datos/t/borrador_vivo`` is
   refused.
@@ -503,10 +505,12 @@ def test_light_capture_path(tmp_path, monkeypatch):
     assert c.resumen()["captura"]["carpeta"] == str(cap.carpeta)
 
 
-def test_light_rejection_hook(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kernels", [False, True])
+def test_light_rejection_hook(tmp_path, monkeypatch, kernels):
     from vllm.idiotsavant.vivo import control
 
     c = _corrector_principal(tmp_path, monkeypatch, 70)
+    c.kernels = kernels
     g = torch.Generator().manual_seed(71)
     cache = torch.randint(0, 40, (FILAS, P, K), generator=g)
     vivo = types.SimpleNamespace(
@@ -520,6 +524,9 @@ def test_light_rejection_hook(tmp_path, monkeypatch):
     paso = torch.tensor([0, 1, 2, 3, 0, 1, 2])
     cu = torch.tensor([0, 4, 7], dtype=torch.int32)
     x = torch.randn(7, 50, generator=g)
+    # masked logits (top-k, top-p): a whole vocabulary part at -inf in row 0
+    x[0, :8] = float("-inf")
+    x[4, 3:9] = float("-inf")
     control.Vivo._rechazo_corrector(vivo, x[:, :40], cu, req_state, paso)
     ls = torch.log_softmax(x[:, :40], -1)
     for fila, (r, j) in enumerate(zip(req_state.tolist(), paso.tolist(),
@@ -527,7 +534,8 @@ def test_light_rejection_hook(tmp_path, monkeypatch):
         esperado = ls[fila, cache[r, j]]
         borr = j < (3 if r == 2 else 2)
         if borr:
-            torch.testing.assert_close(c.cap.lp[fila_de[r], j], esperado)
+            torch.testing.assert_close(c.cap.lp[fila_de[r], j], esperado,
+                                       atol=1e-5, rtol=1e-5)
     assert bool(torch.isnan(c.cap.lp[10, 3]).all())    # the bonus row: not written
     assert bool(torch.isnan(c.cap.lp[20, 2]).all())
     # nothing else touched but the spare row
@@ -565,6 +573,54 @@ def test_capture_blocks(tmp_path, monkeypatch):
     assert filas["meta"]["pedido"].tolist() == [10, 13] * 2
     assert cap.descartadas["sin_borrador"] == 2
     assert cap.cola.empty()
+
+
+@pytest.mark.parametrize("muestreo", [False, True])
+def test_capture_kernels_match_reference(tmp_path, monkeypatch, muestreo):
+    """The capture kernels (proposal fields and emitted tokens) write the same bits
+    into the block rows and the slot -> row map as the torch path, with and without
+    penalties and draft filters, a batch row with no request and a proposed token
+    that is not among the candidates."""
+    c = _corrector_principal(tmp_path, monkeypatch, 95)
+    cap = c.cap
+    _anotar_pasos((c,), 96)
+    assert "rechazo" not in c.orden(_orden_cargar(_pesos(16, 97), 3))
+    spec, vivo, cand, scores = _paso(98)
+    c.aplicar(spec, vivo, cand, scores, 4)
+    spec.draft_tokens[1, 2] = V + 5
+    g = torch.Generator().manual_seed(99)
+    pen = st = None
+    if muestreo:
+        pen = types.SimpleNamespace(
+            prompt_bin_mask=torch.randint(-2 ** 31, 2 ** 31 - 1, (FILAS, 2),
+                                          generator=g, dtype=torch.int32),
+            output_bin_counts=torch.randint(0, 40000, (FILAS, V), generator=g,
+                                            dtype=torch.int32))
+        st = types.SimpleNamespace(
+            params=torch.rand(5, FILAS, generator=g), penalties=True, filters=True,
+            top_k=torch.tensor([20, 2 ** 30, 5, 7, 1], dtype=torch.int32))
+    idx = torch.tensor([0, -1, 1, 3], dtype=torch.int32)
+    smp = torch.randint(0, V, (4, P + 1), generator=g, dtype=torch.int32)
+    ns = torch.tensor([3, 2, 8, 0], dtype=torch.int32)
+    pedidos = np.array([10, 12, 11, 13], np.int64)
+    salida = []
+    for kernels in (False, True):
+        c.kernels = kernels
+        for buf in (cap.bi, cap.b32, cap.b16):
+            buf.zero_()
+        cap.fila_de.fill_(cap.sobra)
+        cap.base = 3
+        cap.propuesto(spec, vivo, idx, pen, st, idx_np=idx.numpy())
+        cap.verificado(idx, idx.numpy(), smp, ns, pedidos, 5, np.full(4, P))
+        salida.append([t.clone() for t in (cap.bi, cap.b32, cap.b16, cap.fila_de)])
+    enteros = {torch.float32: torch.int32, torch.float16: torch.int16}
+    for a, b in zip(*salida, strict=True):
+        assert torch.equal(a.view(enteros.get(a.dtype, a.dtype)),
+                           b.view(enteros.get(b.dtype, b.dtype)))
+    bi = salida[1][0]
+    assert int(bi[3:7].abs().sum()) > 0
+    assert int(bi[7:cap.sobra].abs().sum()) == 0
+    assert salida[1][3].tolist()[:4] == [3, 5, cap.sobra, 6]
 
 
 def test_trainer_bodies(tmp_path, monkeypatch):
