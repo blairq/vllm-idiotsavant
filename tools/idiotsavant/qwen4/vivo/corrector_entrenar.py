@@ -5,7 +5,7 @@ Modelo
 ------
 Para cada uno de los 16 candidatos de una posicion, una correccion a su puntaje:
 
-    delta_k = beta[tramo] * en_lista_k + g(x_k, tramo, j)
+    logit_k = (s_sin_k + beta[tramo] * en_lista_k) / (tau T) + g(x_k, tramo, j)
 
 ``beta`` es el empujon de hoy (por opcion, 1/1/2 por defecto; ``--inicio cero`` lo
 pone en 0) y queda FIJO; ``g`` es lo aprendido, con los pesos finales en cero al
@@ -18,8 +18,11 @@ empezar: sin entrenar, el corrector da exactamente el empujon fijo (fila
 * ``mlp``: una capa oculta chica (``--oculta``, 16) sobre [x, tramo en uno-caliente,
   j en uno-caliente], ReLU, y un vector de salida (en cero al empezar).
 
-Puntaje del candidato para el sorteo: ``(s_sin + delta) / (tau T)``, softmax sobre
-los 16 (la q del borrador). Aparte, «ninguno de los 16»: ``P(ninguno) =
+Lo aprendido va DESPUES de dividir por tau T (en unidades de log q), el empujon
+antes (como el servido): con lo aprendido antes de T su efecto cambiaba con T y,
+entrenado a T = 1 (pedidos de la noche) y evaluado a T 0,3-0,7 (Pagoda), daba
+vuelta el orden del borrador (corrida e1 del 16-12). Softmax sobre los 16 = la q
+del borrador. Aparte, «ninguno de los 16»: ``P(ninguno) =
 sigmoid(b0[c] + u . r)`` con ``r`` senales de la fila; ``b0`` arranca en la tasa de
 ninguno del entrenamiento por contexto y ``u`` en 0. Perdida: entropia cruzada
 contra la etiqueta (el token que emitio el Qwen4): ``-log(1 - P(ninguno)) - log
@@ -67,7 +70,7 @@ Por paso y por pedido con borrador (P = 7 posiciones, 16 candidatos):
    elegido p: ``s = pen(pares[j, p, :])`` como hoy; ``lq_sin`` y ``puesto`` de s
    (16 valores: un max, un lse y un orden por fila); ``suc = cand[j, :] ==
    sig[j - 1, p]`` (``sig_ancla`` en j = 0); ``masa`` = sum de softmax(s) en la
-   lista (una suma por fila); ``x`` [16, 10]; ``delta = beta[t] * en + g(x)``:
+   lista (una suma por fila); ``x`` [16, 10]; ``s' = s + beta[t] * en + tau T g(x)``:
    lineal, 10 multiplicaciones por candidato con ``W[c]``; mlp, [16, 20] x [20,
    16] + ReLU + [16] por posicion. ``s + delta`` sigue a los filtros, tau
    y el sorteo, y es lo que se guarda en ``realized_scores`` (la q del rechazo
@@ -218,20 +221,29 @@ def _modulo():
             self.b0 = nn.Parameter(torch.zeros(C))
             self.u = nn.Parameter(torch.zeros(len(SENALES_FILA)))
 
-        def delta(self, X, en, ctx, tramo, j):
-            base = self.beta[tramo][:, None] * en
+        def aprendido(self, X, ctx, tramo, j):
+            """g(x) en unidades de log q (despues de dividir por tau T)."""
             if self.tipo == "lineal":
-                return base + (X * self.W[ctx][:, None, :]).sum(-1)
+                return (X * self.W[ctx][:, None, :]).sum(-1)
             oh = torch.cat([nn.functional.one_hot(tramo, NT),
                             nn.functional.one_hot(j, self.P)], -1).to(X.dtype)
             inp = torch.cat([X, oh[:, None, :].expand(-1, X.shape[1], -1)], -1)
-            return base + torch.relu(self.l1(inp)) @ self.w2
+            return torch.relu(self.l1(inp)) @ self.w2
 
         def forward(self, b):
-            dl = self.delta(b["X"], b["en"], b["ctx"], b["tramo"], b["j"])
-            lg = (b["s"] + dl) / b["esc"][:, None]
+            """(delta en unidades del puntaje: s + delta, dividido por tau T, da el
+            logit; logits [m, 16]; g de «ninguno»). El empujon fijo va en unidades
+            del puntaje (como el servido, antes de dividir por T); lo aprendido va
+            DESPUES de dividir por tau T: sus senales (lq_sin, masa) ya estan en
+            esa escala, y sumado antes su efecto cambiaria con T (con lo aprendido
+            a T = 1, en pedidos a T = 0,3 el termino de lq_sin daba vuelta el orden
+            del borrador)."""
+            esc = b["esc"][:, None]
+            base = self.beta[b["tramo"]][:, None] * b["en"]
+            ap = self.aprendido(b["X"], b["ctx"], b["tramo"], b["j"])
+            lg = (b["s"] + base) / esc + ap
             g = self.b0[b["ctx"]] + b["R"] @ self.u
-            return dl, lg, g
+            return base + ap * esc, lg, g
 
     return Corrector
 
@@ -300,7 +312,7 @@ def entrenar(modelo, T: dict, pasos: int, lote: int, lr: float, semilla: int,
         opt.zero_grad()
         loss.backward()
         opt.step()
-        acum += float(loss)
+        acum += float(loss.detach())
         if paso % 100 == 0:
             hist.append(acum / 100)
             acum = 0.0
@@ -617,11 +629,11 @@ def guardar(modelo, ruta: pathlib.Path, extra: dict) -> None:
         "senales": list(SENALES), "senales_fila": list(SENALES_FILA),
         "normalizacion": NORMALIZACION, "tramos": list(TRAMOS),
         "contexto": "c = tramo * P + j", "beta_fijo": modelo.beta.tolist(),
-        "delta": "beta[tramo] * en_lista + g(x)",
+        "logit": "(s_sin + beta[tramo] * en_lista) / (tau * T) + g(x)",
         "g": ("sum_f W[c, f] x_f" if modelo.tipo == "lineal" else
               "relu(l1([x, onehot(tramo), onehot(j)])) @ w2"),
-        "puntaje": "(s_sin + delta) / (tau * T); s_sin penalizado, antes de "
-                   "filtros y tau",
+        "puntaje": "en el recorrido: s + beta * en + tau * T * g(x), con s "
+                   "penalizado, antes de filtros y tau",
         "ninguno": "sigmoid(b0[c] + u . senales_fila)",
         "tensores": {k: list(v.shape) for k, v in t.items()}, **extra}
     ruta.with_suffix(".json").write_text(json.dumps(desc, indent=1,
@@ -821,23 +833,35 @@ def curva(a, d, se, Se, Tv, sv, b0, P, beta, nom_p) -> dict:
         sub = np.isin(d["pedido"][se], tom)
         Ts = _tensores({k: v[sub] for k, v in Se.items()}, d["y"][se][sub],
                        a.dispositivo)
+        # nll de entrenamiento: hasta 100 mil posiciones fijas del mismo subconjunto
+        im = np.flatnonzero(sub)
+        im = np.sort(rng.choice(im, min(len(im), 100_000), replace=False))
+        ym = d["y"][se][im].astype(np.int64)
+        Tm = _tensores({k: v[im] for k, v in Se.items()}, ym, a.dispositivo)
         for inicio, bb in (("cero", [0.0] * NT), ("beta", beta)):
             mod = crear(a.curva_modelo, P, bb, a.oculta, b0, a.semilla, a.dispositivo)
             vals: dict = {}
 
-            def al_punto(p, mod=mod, vals=vals):
+            vals_e: dict = {}
+
+            def al_punto(p, mod=mod, vals=vals, vals_e=vals_e, Tm=Tm, ym=ym):
                 dl, _ = predecir(mod, Tv)
                 n = _nll16(Tv["s"].cpu().numpy() + dl, Tv["esc"].cpu().numpy(), yv)
                 vals[p] = float(np.nanmean(n[dentro & ver]))
+                dle, _ = predecir(mod, Tm)
+                ne = _nll16(Tm["s"].cpu().numpy() + dle, Tm["esc"].cpu().numpy(), ym)
+                vals_e[p] = float(np.nanmean(ne))
 
             entrenar(mod, Ts, pasos, a.lote, a.lr, a.semilla, pts, al_punto)
             clave = f"{f:g}/{inicio}"
             out[clave] = {"pedidos": int(len(tom)), "posiciones": int(sub.sum()),
-                          "nll16_por_paso": vals}
+                          "nll16_por_paso": vals, "nll16_entrenamiento": vals_e}
             _fila(f"{nom_p} curva fraccion {f:g} desde {inicio}: {len(tom)} pedidos, "
                   f"{int(sub.sum())} pos; nll16 no vistos " + ", ".join(
-                      f"paso {p} {v:.4f}" for p, v in vals.items()))
-        del Ts
+                      f"paso {p} {v:.4f}" for p, v in vals.items())
+                  + "; entrenamiento " + ", ".join(
+                      f"paso {p} {v:.4f}" for p, v in vals_e.items()))
+        del Ts, Tm
         if a.dispositivo == "cuda":
             torch.cuda.empty_cache()
     return out
