@@ -241,6 +241,21 @@ def test_beta_times_t_base():
     np.testing.assert_allclose(dl, want * S["en"], rtol=1e-6)
 
 
+def test_registered_p_filtered_is_zero():
+    """A candidate the target's filters removed (log p = -inf) is registered with
+    p = 0; only NaN means not registered."""
+    d, _ = _synthetic_set(3, 2, (1.0, 1.0, 2.0), 0.0, 7)
+    clp = np.full((3, K), np.log(1.0 / 32), np.float32)
+    clp[0, 5] = -np.inf
+    clp[1, :] = np.nan
+    clp[2, 3] = np.nan
+    d["cand_lp"], d["cand"] = clp, np.tile(np.arange(K), (3, 1))
+    S = CE.senales(d, np.arange(3))
+    assert S["pfull"].tolist() == [True, False, False]
+    assert S["p"][0, 5] == 0 and S["pm"][0, 5] == 1
+    assert S["pm"][1].sum() == 0 and S["pm"][2, 3] == 0
+
+
 def test_beta_times_tau_t_base():
     """With scale ``tauT`` the untrained corrector's push is beta in log q units
     in every row (beta * tau * T added to the score, then divided by tau * T)."""

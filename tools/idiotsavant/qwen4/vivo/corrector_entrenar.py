@@ -226,8 +226,10 @@ def senales(d: dict, sel: np.ndarray) -> dict[str, np.ndarray]:
     if "cand_lp" in d:
         clp, cand = d["cand_lp"][sel], d["cand"][sel]
         p = p_registrada(clp, cand).astype(np.float32)
-        pm = (p > 0).astype(np.float32)
-        pfull = np.isfinite(clp).all(-1)
+        # registrada = no NaN; -inf es p = 0 registrada (filtrada por el top-k,
+        # top-p o min-p del Qwen4)
+        pm = (_primera(cand) & ~np.isnan(clp)).astype(np.float32)
+        pfull = (~np.isnan(clp)).all(-1)
     else:
         p = pm = np.zeros_like(s)
         pfull = np.zeros(len(s), bool)
@@ -237,12 +239,19 @@ def senales(d: dict, sel: np.ndarray) -> dict[str, np.ndarray]:
             "pm": pm, "pfull": pfull}
 
 
-def p_registrada(clp: np.ndarray, cand: np.ndarray) -> np.ndarray:
-    """p del Qwen4 sobre los 16 (``obj_cand_lp``), en la primera aparicion de cada
-    id (los repetidos y los sin registrar en 0)."""
+def _primera(cand: np.ndarray) -> np.ndarray:
+    """Primera aparicion de cada id entre los 16."""
     primera = np.ones(cand.shape, bool)
     for k in range(1, K):
         primera[:, k] = ~(cand[:, :k] == cand[:, k:k + 1]).any(-1)
+    return primera
+
+
+def p_registrada(clp: np.ndarray, cand: np.ndarray) -> np.ndarray:
+    """p del Qwen4 sobre los 16 (``obj_cand_lp``: log p procesada, -inf donde el
+    filtro del Qwen4 lo saco, NaN sin registrar), en la primera aparicion de cada
+    id (los repetidos, los filtrados y los sin registrar en 0)."""
+    primera = _primera(cand)
     with np.errstate(invalid="ignore"):
         return np.where(primera & np.isfinite(clp), np.exp(clp), 0.0)
 
@@ -1056,7 +1065,7 @@ def main(argv=None) -> None:
     # p del Qwen4 registrada: en que fraccion de las posiciones verificadas estan
     # los 16 completos
     informe["p_registrada"] = {}
-    fin = np.isfinite(d["cand_lp"])
+    fin = ~np.isnan(d["cand_lp"])
     for ic, cap in enumerate(caps):
         for it, tn in enumerate(TRAMOS):
             m = (d["captura"] == ic) & (d["tramo"] == it) & d["verificada"]
