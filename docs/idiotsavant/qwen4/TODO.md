@@ -633,5 +633,5 @@ Pendiente:
   margen mayor.
 - [ ] El engine no registra la versión de las señales al arrancar.
 - [ ] `--nuevas`: las filas de la línea base sin capa no tienen prueba de CPU.
-- [ ] En espera de decisión del dueño: adelantar el reentrenamiento del DFlash2 con
-  la captura de uso real (lp de las 7 posiciones).
+- Reentrenar el DFlash2 con la captura de uso real (lp de las 7 posiciones):
+  descartado por el dueño el 16-12.

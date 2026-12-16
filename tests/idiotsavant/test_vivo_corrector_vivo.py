@@ -1390,3 +1390,147 @@ def test_new_signals_measure_runs_on_a_capture(tmp_path, capsys):
     z = CV.inicial(0, 16)
     assert np.array_equal(w["W1"][:, :z["W1"].shape[1]], z["W1"])
     assert not w["W1"][:, z["W1"].shape[1]:].any()
+
+
+# --- ``--palancas`` (P1..P4) ----------------------------------------------------------
+
+from vivo import corrector_palancas as CP  # noqa: E402
+
+
+def _dist(rng, m, zeros=0.0, mass=1.0):
+    x = rng.random((m, K)) ** 3
+    x[rng.random((m, K)) < zeros] = 0.0
+    x[:, 0] += 1e-3
+    return x / x.sum(-1, keepdims=True) * mass
+
+
+def test_palancas_multi_draft_by_hand():
+    """P2 by hand: p = (1, 0, ...), q = (0.5, 0.5, 0, ...). One candidate: 0.5. If
+    candidate 1 came first (p 0, always rejected), the residual is still p and the
+    second proposal is candidate 0 alone: accepted. Two or three: 1."""
+    p = np.zeros((1, K))
+    p[0, 0] = 1.0
+    q = np.zeros((1, K))
+    q[0, :2] = 0.5
+    acc, e = CP.multi_borrador(p, q, q, 3, emitida=True)
+    np.testing.assert_allclose(acc[0], [0.5, 1.0, 1.0], atol=1e-15)
+    np.testing.assert_allclose(e[0], CP.con_fuera(p)[0], atol=1e-15)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3])
+@pytest.mark.parametrize("variant", ["a", "b"])
+def test_palancas_multi_draft_emits_exactly_p(n, variant):
+    """Recursive rejection without replacement, enumerated: what is emitted
+    (accepted candidates plus the final residual, including the mass outside the
+    16) is exactly p, with filtered drafts (zeros, a single candidate, p = q) and
+    unfiltered later proposals; acceptance grows with the number of candidates
+    and one candidate gives sum min(p, q)."""
+    rng = np.random.default_rng(10 + n)
+    p = _dist(rng, 40, 0.3, 0.9)
+    q = _dist(rng, 40, 0.6)
+    q[0] = 0.0
+    q[0, 3] = 1.0                                  # one candidate only
+    p[1] = q[1]                                    # p = q on the 16
+    qu = _dist(rng, 40)
+    acc, e = CP.multi_borrador(p, q, q if variant == "a" else qu, n, emitida=True)
+    np.testing.assert_allclose(e, CP.con_fuera(p), atol=1e-12)
+    np.testing.assert_allclose(acc[:, 0], np.minimum(p, q).sum(-1), atol=1e-12)
+    assert (np.diff(acc, axis=1) >= -1e-15).all() and (acc <= 1 + 1e-12).all()
+    if variant == "a" and n > 1:
+        assert np.allclose(acc[0], acc[0, 0])      # nothing left to propose
+
+
+def test_palancas_relaxed_by_hand():
+    """P4: p = (0.5, 0.5), q = (0.9, 0.1). lam 1: acceptance 0.6 and the output is
+    p (distance 0). lam 0.5: everything is accepted, the output is q: distance
+    0.4."""
+    p = np.zeros((1, K))
+    p[0, :2] = 0.5
+    q = np.zeros((1, K))
+    q[0, :2] = [0.9, 0.1]
+    A, tv = CP.relajada(p, q, 1.0)
+    assert A[0] == pytest.approx(0.6) and tv[0] == pytest.approx(0.0, abs=1e-15)
+    A, tv = CP.relajada(p, q, 0.5)
+    assert A[0] == pytest.approx(1.0) and tv[0] == pytest.approx(0.4)
+
+
+def _pos_filtro():
+    s = np.zeros((2, K), np.float32)
+    s[:, 0] = 4.0
+    p = np.full((2, K), 0.2 / 14, np.float32)
+    p[:, 0], p[:, 5] = 0.5, 0.3
+    uno = np.ones(2, np.float32)
+    return {"s": s, "p": p, "flag": np.zeros((2, K), bool),
+            "n": np.zeros((2, K), np.int16), "temp": uno, "tau": uno, "G": 3 * uno,
+            "rep": uno, "frec": 0 * uno, "pres": 0 * uno, "min_p": 0.1 * uno,
+            "min_p_ped": 0.1 * uno, "top_k": np.full(2, -1, np.int32),
+            "top_p": uno, "pedido": np.array([1, 2], np.int64)}
+
+
+def test_palancas_draft_filter_by_hand():
+    """P3: with min_p 0.1 at T = 1 only candidate 0 (s 4) passes: q0 = (1, 0, ...),
+    acceptance 0.5. With the multiplier at 0 and top_p 1 nothing is filtered:
+    q0 = softmax(s) and the acceptance is sum min(p, softmax(s)). The current
+    setting is the engine's q0."""
+    pos = _pos_filtro()
+    q = CV.q_filtro(pos, None, None)
+    np.testing.assert_allclose(q, np.exp(CV.log_q(pos, np.zeros((2, K), np.float32))),
+                               atol=1e-7)
+    assert q[0, 0] == pytest.approx(1.0) and not q[0, 1:].any()
+    assert np.minimum(pos["p"], q).sum(-1)[0] == pytest.approx(0.5)
+    q = CV.q_filtro(pos, 1.0, 0.0)
+    sm = np.exp(pos["s"][0] - pos["s"][0].max())
+    sm /= sm.sum()
+    np.testing.assert_allclose(q[0], sm, rtol=1e-5)
+    assert np.minimum(pos["p"], q).sum(-1)[0] == pytest.approx(
+        float(np.minimum(pos["p"][0], sm).sum()), rel=1e-5)
+    q = CV.q_filtro(pos, None, 0.5)                # min_p 0.05: cut 4 + log 0.05
+    assert (q[0] > 0).sum() == 1                   # 1.004 > 0: still only one
+
+
+def test_palancas_largo_off_only_far(tmp_path):
+    """P1: only ``largo`` at j >= 2 goes to 0; with ``largo`` already 0 the two
+    paired layers are the same bits (difference exactly 0)."""
+    fr = _fragment(300, 72, True, 0)
+    fr["x"][..., CV._col("largo")] = 0.5
+    pos, _ = _pos(tmp_path / "a", fr)
+    off = CV.sin_largo_lejos(pos)
+    far = pos["j"] >= 2
+    col = CV._col("largo")
+    assert not off["x"][far][..., col].any() and (off["x"][~far][..., col] == 0.5).all()
+    keep = np.ones(FMT.D, bool)
+    keep[col] = False
+    assert np.array_equal(off["x"][..., keep], pos["x"][..., keep])
+    fr["x"][..., col] = 0
+    pos, _ = _pos(tmp_path / "b", fr)
+    a = CV.argumentos(["--pasos", "20", "--lote", "256"])
+    ent, ap = CV._apartar_pedidos(pos, 0.2)
+    acc = CV._pareadas(a, {"17": pos, "sin": CV.sin_largo_lejos(pos)}, ent, ap)
+    assert np.array_equal(acc["17"], acc["sin"])
+
+
+def test_palancas_mode_runs_on_a_capture(tmp_path, capsys):
+    """``--palancas DIR``: the rows of P1..P4 come out; one candidate in P2 is the
+    expected acceptance with the captured g, and lam 1 in P4 is that same
+    acceptance with distance 0."""
+    src = tmp_path / "frag"
+    for i in range(2):
+        fr = _fragment(300, 33 + i, True, 100 * i)
+        fr["meta"]["min_p"] = 0.1
+        FMT.escribir_fragmento(src, i + 1, fr)
+    r = CV.main(["--palancas", str(src), "--salida", str(tmp_path / "o"),
+                 "--pasos", "20", "--lote", "256", "--prioridad", "0"])[0]
+    out = capsys.readouterr().out
+    for row in ("palancas P1 largo j>=2", "palancas P2a", "palancas P2b",
+                "palancas P2 candidatos", "palancas P3 filtro", "palancas P3 las tres",
+                "palancas P4 lam 0.5"):
+        assert row in out, row
+    pos, _ = CV.posiciones(CV.juntar(CV.Lector(src).nuevos()))
+    want = float(CV.aceptacion(pos, pos["g_serv"].astype(np.float32)).mean())
+    assert r["p2"]["a"]["todos"]["uno"] == pytest.approx(want, rel=1e-5)
+    assert r["p4"]["1.0"]["aceptacion"]["todos"] == pytest.approx(want, rel=1e-5)
+    assert r["p4"]["1.0"]["tv_media"]["todos"] < 1e-9
+    assert len(r["p3"]["mejores"]) == 3
+    for v in ("a", "b"):
+        x = r["p2"][v]["todos"]
+        assert x["uno"] <= x["dos"] + 1e-12 <= x["tres"] + 2e-12

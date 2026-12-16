@@ -242,6 +242,7 @@ def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0) -> tuple[dict, int]
         "tau": m["tau"][r, j].astype(np.float32),
         "rep": m["rep"][r], "frec": m["frec"][r], "pres": m["pres"][r],
         "min_p": mp[r, j], "top_k": m["top_k"][r], "top_p": m["top_p"][r],
+        "min_p_ped": m["min_p"][r].astype(np.float32),
         "pedido": m["pedido"][r].astype(np.int64), "orden": d["orden"][r],
         "fila": r.astype(np.int64),
         "ns": m["ns"][r],
@@ -1618,6 +1619,10 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
+    ap.add_argument("--palancas", default=None,
+                    help="carpeta de captura (senales version 2): P1 largo en j>=2, "
+                         "P2 varios candidatos verificados, P3 filtro del borrador, "
+                         "P4 aceptacion relajada; termina")
     ap.add_argument("--nuevas", default=None,
                     help="carpeta de captura (senales version 2): las senales "
                          "candidatas N1..N5 (corrector_nuevas): cobertura, aporte al "
@@ -3023,6 +3028,210 @@ def nuevas(a, salida: pathlib.Path) -> dict:
     return r
 
 
+# --- --palancas: cuatro mediciones fuera de linea ---------------------------------
+PALANCAS_TOP_P = (None, 0.9, 0.95, 0.99, 1.0)        # None = el del pedido
+PALANCAS_MINP = (None, 0.5, 0.25, 0.0)  # None = el multiplicador capturado
+PALANCAS_LAM = (1.0, 0.9, 0.8, 0.7, 0.5)
+PALANCAS_PARTE = 512
+
+
+def _cp():
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from vivo import corrector_palancas as CP
+
+    return CP
+
+
+def sin_largo_lejos(pos: dict) -> dict:
+    """P1: la misma ``pos`` con ``largo`` en 0 para j >= 2 (el resto igual)."""
+    x = pos["x"].copy()
+    x[np.asarray(pos["j"]) >= 2, :, _col("largo")] = 0
+    return {**pos, "x": x}
+
+
+def log_q_libre(pos: dict, g: np.ndarray) -> np.ndarray:
+    """log q [M, 16] sin los filtros del borrador (capa y penalizaciones igual)."""
+    esc = (pos["tau"] * pos["temp"]).astype(np.float32)
+    s1 = (pos["s"] + esc[:, None] * g).astype(np.float32)
+    sp = B.penalizar(s1, pos["flag"], pos["n"], pos["rep"], pos["frec"], pos["pres"])
+    return B.log_softmax(sp / esc[:, None])
+
+
+def q_filtro(pos: dict, top_p: float | None, minp: float | None) -> np.ndarray:
+    """P3: q0 (sin capa) con el top_p del borrador (None: el del pedido) y el
+    multiplicador del min_p (None: el capturado; si no, min(min_p * m, 1) con m
+    fijo en todos los j)."""
+    b = dict(pos)
+    if top_p is not None:
+        b["top_p"] = np.full(len(pos["s"]), top_p, np.float32)
+    if minp is not None:
+        b["min_p"] = np.minimum(pos["min_p_ped"] * np.float32(minp),
+                                np.float32(1.0)).astype(np.float32)
+    M = len(pos["s"])
+    return np.nan_to_num(np.exp(_filtrar_partes(b, np.zeros((M, K), np.float32),
+                                                np.arange(M)).astype(np.float64)))
+
+
+def _pareadas(a, variantes: dict[str, dict], ent: np.ndarray, ap: np.ndarray
+              ) -> dict[str, np.ndarray]:
+    """Aceptacion esperada en lo apartado de una capa de formato 1 por variante,
+    todas desde los mismos pesos iniciales, con la misma particion, pasos y lotes."""
+    out = {}
+    for nom, P_ in variantes.items():
+        Pe_, Pa_ = _tomar(P_, ent), _tomar(P_, ap)
+        w, _ = entrenar(inicial(a.semilla, a.oculta), Pe_, a.pasos, a.lote, a.lr,
+                        a.semilla)
+        out[nom] = aceptacion_por_partes(w, Pa_)
+    return out
+
+
+def _por_corte(v: np.ndarray, cortes: dict) -> dict:
+    return {c: float(v[m_].mean()) for c, m_ in cortes.items() if m_.any()}
+
+
+def _txt_cortes(d: dict, f: str = "{:.4f}") -> str:
+    return ", ".join(f"{c} {f.format(x)}" for c, x in d.items())
+
+
+def palancas(a, salida: pathlib.Path) -> dict:
+    """``--palancas DIR`` (P1..P4, ver ``corrector_palancas`` y COMO_PROBAR)."""
+    CP = _cp()
+    t0 = time.time()
+    lector = Lector(pathlib.Path(a.palancas))
+    frs = []
+    while True:
+        nuevos_ = lector.nuevos(tope=1)
+        if not nuevos_:
+            break
+        for fr in nuevos_:
+            fr.pop(FMT.CAMPO_H, None)
+        frs.extend(nuevos_)
+    if not frs:
+        _fila(f"palancas {a.palancas}: sin fragmentos (salteados {lector.salteados})")
+        raise SystemExit(2)
+    pos, _ = posiciones(juntar(frs), a.G)
+    M = len(pos["p"])
+    ped = pos["pedido"]
+    cortes = _cortes(np.asarray(pos["tramo"]), np.asarray(pos["j"]))
+    r: dict = {"posiciones": M, "pedidos": int(len(np.unique(ped)))}
+    _fila(f"palancas {a.palancas}: {M} posiciones verificadas, {r['pedidos']} pedidos")
+    # P1: largo en j >= 2
+    ent, ap = _apartar_pedidos(pos, a.apartar)
+    cap = _cortes(np.asarray(pos["tramo"])[ap], np.asarray(pos["j"])[ap])
+    acc = _pareadas(a, {"17": pos, "17 sin largo j>=2": sin_largo_lejos(pos)},
+                    ent, ap)
+    cero = aceptacion(_tomar(pos, ap), np.zeros((int(ap.sum()), K), np.float32))
+    pa = ped[ap]
+    r["p1"] = {"apartadas": int(ap.sum()), "pedidos_apartados":
+               int(len(np.unique(pa))),
+               "aceptacion": {n: _por_corte(v, cap) for n, v in acc.items()},
+               "cero": _por_corte(cero, cap),
+               "con_menos_sin": {c: dif_pareada(acc["17"][m_],
+                                                acc["17 sin largo j>=2"][m_], pa[m_])
+                                 for c, m_ in cap.items() if m_.sum() > 1},
+               "17_menos_cero": {c: dif_pareada(acc["17"][m_], cero[m_], pa[m_])
+                                 for c, m_ in cap.items() if m_.sum() > 1}}
+    p1 = r["p1"]
+    _fila(f"palancas P1 largo j>=2 (capas de formato 1 pareadas, {a.pasos} pasos, "
+          f"{p1['apartadas']} posiciones apartadas de {p1['pedidos_apartados']} "
+          f"pedidos enteros): 17 {_txt_cortes(p1['aceptacion']['17'])}; sin largo "
+          f"en j>=2 {_txt_cortes(p1['aceptacion']['17 sin largo j>=2'])}; cero "
+          f"{_txt_cortes(p1['cero'])}; 17 - sin largo: "
+          + ", ".join(f"{c} {_ic_txt(v)}" for c, v in p1["con_menos_sin"].items())
+          + "; 17 - cero: "
+          + ", ".join(f"{c} {_ic_txt(v)}" for c, v in p1["17_menos_cero"].items()))
+    # P2 y P4: con la q del engine (la g capturada) sobre todas las verificadas
+    acc2 = {"a": [], "b": []}
+    relaj = {lam: ([], []) for lam in PALANCAS_LAM}
+    ncand = []
+    for i in range(0, M, PALANCAS_PARTE):
+        b = _tomar(pos, slice(i, i + PALANCAS_PARTE))
+        g = b["g_serv"].astype(np.float32)
+        q = np.nan_to_num(np.exp(log_q(b, g).astype(np.float64)))
+        qu = np.exp(log_q_libre(b, g).astype(np.float64))
+        p = b["p"].astype(np.float64)
+        acc2["a"].append(CP.multi_borrador(p, q, q, 3)[0])
+        acc2["b"].append(CP.multi_borrador(p, q, qu, 3)[0])
+        ncand.append((q > 0).sum(-1))
+        for lam in PALANCAS_LAM:
+            A, tv = CP.relajada(p, q, lam)
+            relaj[lam][0].append(A)
+            relaj[lam][1].append(tv)
+    ncand = np.concatenate(ncand)
+    r["p2"] = {"candidatos_en_q": {"media": float(ncand.mean()),
+                                   "uno": float((ncand == 1).mean()),
+                                   "dos": float((ncand == 2).mean()),
+                                   "tres_o_mas": float((ncand >= 3).mean())}}
+    for var, nombre in (("a", "todos de la q del engine"),
+                        ("b", "primero de la q del engine, siguientes de la q sin "
+                              "filtrar")):
+        A = np.concatenate(acc2[var])
+        res = {}
+        for c, m_ in cortes.items():
+            if not m_.any():
+                continue
+            s = A[m_].sum(0)
+            res[c] = {"uno": s[0] / m_.sum(), "dos": s[1] / m_.sum(),
+                      "tres": s[2] / m_.sum(),
+                      "alt_si_rechazo_1": float((s[1] - s[0])
+                                                / max(m_.sum() - s[0], 1e-12)),
+                      "tercero_si_rechazo_2": float((s[2] - s[1])
+                                                    / max(m_.sum() - s[1], 1e-12))}
+        r["p2"][var] = res
+        _fila(f"palancas P2{var} ({nombre}; exacto por enumeracion, verificadas con "
+              "la del rechazo): " + "; ".join(
+                  f"{c} 1/2/3 {x['uno']:.4f}/{x['dos']:.4f}/{x['tres']:.4f}, "
+                  f"P(acepta el 2.o | rechazo el 1.o) {x['alt_si_rechazo_1']:.4f}, "
+                  f"P(el 3.o | rechazo 2) {x['tercero_si_rechazo_2']:.4f}"
+                  for c, x in res.items()))
+    c_ = r["p2"]["candidatos_en_q"]
+    _fila(f"palancas P2 candidatos con q > 0 por posicion: media {c_['media']:.2f}, "
+          f"uno {100 * c_['uno']:.1f} %, dos {100 * c_['dos']:.1f} %, tres o mas "
+          f"{100 * c_['tres_o_mas']:.1f} %")
+    r["p4"] = {}
+    for lam in PALANCAS_LAM:
+        A, tv = np.concatenate(relaj[lam][0]), np.concatenate(relaj[lam][1])
+        r["p4"][str(lam)] = {
+            "aceptacion": _por_corte(A, cortes),
+            "tv_media": _por_corte(tv, cortes),
+            "tv_p90": {c: float(np.percentile(tv[m_], 90))
+                       for c, m_ in cortes.items() if m_.any()}}
+        x = r["p4"][str(lam)]
+        _fila(f"palancas P4 lam {lam} (NO exacta; residuo de siempre): aceptacion "
+              f"{_txt_cortes(x['aceptacion'])}; variacion total media "
+              f"{_txt_cortes(x['tv_media'])}; p90 {_txt_cortes(x['tv_p90'])}")
+    # P3: el filtro del borrador, global y sin capa
+    tr = np.asarray(pos["tramo"])
+    cortes_t = {"todos": np.ones(M, bool)} | {t: tr == i for i, t in enumerate(TRAMOS)}
+    p = pos["p"].astype(np.float64)
+    tabla, accs = {}, {}
+    for tp in PALANCAS_TOP_P:
+        for mm in PALANCAS_MINP:
+            nom = (f"top_p {'pedido' if tp is None else tp} / min_p x "
+                   f"{'capturado' if mm is None else mm}")
+            accs[nom] = np.minimum(p, q_filtro(pos, tp, mm)).sum(-1)
+            tabla[nom] = _por_corte(accs[nom], cortes_t)
+    actual = "top_p pedido / min_p x capturado"
+    mejores = sorted((n for n in tabla if n != actual),
+                     key=lambda n: -tabla[n]["todos"])[:3]
+    r["p3"] = {"tabla": tabla, "actual": actual, "mejores": mejores,
+               "contra_actual": {n: {c: dif_pareada(accs[n][m_], accs[actual][m_],
+                                                    ped[m_])
+                                     for c, m_ in cortes_t.items() if m_.sum() > 1}
+                                 for n in mejores}}
+    _fila("palancas P3 filtro del borrador sin capa (aceptacion esperada; total, "
+          + ", ".join(TRAMOS) + "): " + "; ".join(
+              f"{n} " + "/".join(f"{x[c]:.4f}" for c in cortes_t if c in x)
+              for n, x in tabla.items()))
+    _fila("palancas P3 las tres mejores contra la actual: " + "; ".join(
+        f"{n}: " + ", ".join(f"{c} {_ic_txt(v)}" for c, v in d.items())
+        for n, d in r["p3"]["contra_actual"].items()))
+    r["segundos"] = round(time.time() - t0, 1)
+    _fila(f"palancas fin: {r['segundos']} s")
+    (salida / "palancas.json").write_text(json.dumps(r, indent=1, default=float))
+    return r
+
+
 def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
@@ -3059,6 +3268,8 @@ def main(argv=None) -> list[dict]:
         _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
               "--salida con una carpeta propia")
         raise SystemExit(2) from None
+    if a.palancas:
+        return [palancas(a, salida)]
     if a.nuevas:
         return [nuevas(a, salida)]
     if a.filtro:
