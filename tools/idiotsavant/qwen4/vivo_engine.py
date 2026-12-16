@@ -1188,18 +1188,31 @@ def comparar_hoy_con(p: Panel, hoy: dict, con: dict) -> int:
     return malos
 
 
-def fase_neutro(p: Panel, k: str, ids: dict, est: dict) -> int:
-    """Huellas en neutro contra la referencia, sin pisarla: los casos de
-    ``CASOS_MEMORIA`` en los dos grupos (``--pedidos`` ids por grupo) con todo en
-    neutro, contra ``MEMORIA_CON`` (neutro con la memoria) y, el grupo vivo,
-    contra ``MEMORIA_HOY`` (sin la memoria); mismos bits = huellas iguales. Con la
+# Casos cortos del 15-12 (vivo_engine 265b31beee: semilla 4321 + i en este orden,
+# sin semilla por pedido). Repiten entre pasadas; huellas de avance_memoria.log del
+# 15-12 20:12 y 20:52 («neutro ok ... 8 de 8 iguales»), las mismas en los dos
+# grupos y en cada id. Los largos no repiten entre pasadas (TODO.md).
+CASOS_CORTOS = ["razonamiento", "chat", "herramienta", "codigo"]
+HUELLAS_CORTAS_1512 = {"razonamiento": "11963888b2bc76be",
+                       "chat": "c41402d8cb1cbb4b",
+                       "herramienta": "d2387d38e0935483",
+                       "codigo": "37c170fa7b097733"}
+
+
+def fase_neutro(p: Panel, k: str, ids: dict, est: dict, cortos: bool = False) -> int:
+    """Huellas en neutro, sin pisar ninguna referencia, contra la pasada anterior
+    de la misma fase (repetibilidad) y: con ``cortos`` (``--casos cortos``, la
+    prueba de mismos bits), los cuatro casos cortos con la semilla del 15-12 contra
+    ``HUELLAS_CORTAS_1512``; si no, los largos de ``CASOS_MEMORIA`` contra
+    ``MEMORIA_CON`` y ``MEMORIA_HOY`` (no repiten entre pasadas: solo dato). Con la
     capa correctora, fila ``capa`` con la ranura en servicio (tiene que ser 0)."""
     orden(p, k, "neutro", {})
     c = est.get("corrector")
     if c is not None:
         p.anotar(f"capa         {'ok ' if int(c.get('usar', -1)) == 0 else 'MAL'} "
                  f"ranura en servicio {c.get('usar')}, version {c.get('version')}")
-    previas = sorted(SALIDA.glob("memoria_neutro_*.json"))
+    nombre_f = "memoria_neutro_cortos_" if cortos else "memoria_neutro_"
+    previas = sorted(SALIDA.glob(f"{nombre_f}{'' if cortos else '2'}*.json"))
     # el arranque del contenedor (solo StartedAt) y el codigo montado: la pasada
     # cuenta las de esta fase desde ese arranque
     arranque = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}",
@@ -1215,31 +1228,40 @@ def fase_neutro(p: Panel, k: str, ids: dict, est: dict) -> int:
                      if next(iter(json.loads(r.read_text()).values()),
                              {}).get("arranque") == arranque)
     p.anotar(f"pasada       {pasada} desde el arranque {arranque}; codigo {commit}"
-             + (" con cambios sin commitear" if sucio else ""))
-    t = tanda(p, k, ids, CASOS_MEMORIA, "neutro", por_pedido=True)
+             + (" con cambios sin commitear" if sucio else "")
+             + f"; casos {'cortos' if cortos else 'largos'}")
+    if cortos:
+        t = tanda(p, k, ids, CASOS_CORTOS, "neutro")
+    else:
+        t = tanda(p, k, ids, CASOS_MEMORIA, "neutro", por_pedido=True)
     for v in t.values():
         v.update(arranque=arranque, pasada=pasada, commit=commit, sucio=bool(sucio))
-    _guardar(SALIDA / f"memoria_neutro_{time.strftime('%Y%m%d-%H%M%S')}.json", t)
+    _guardar(SALIDA / f"{nombre_f}{time.strftime('%Y%m%d-%H%M%S')}.json", t)
     filas_velocidad(p, "neutro", t)
     malos = sum(1 for v in t.values() if v["mal"])
     if c is not None:
         malos += int(c.get("usar", -1)) != 0
     # la pasada anterior de esta misma fase: si no repite, la prueba no es
-    # determinista como esta y las otras dos comparaciones no dicen nada
-    refs = [("con", MEMORIA_CON), ("hoy", MEMORIA_HOY)]
+    # determinista como esta y las otras comparaciones no dicen nada
+    refs: list[tuple[str, dict]] = []
     if previas:
-        refs.insert(0, ("anterior", previas[-1]))
-    for nombre, ruta in refs:
-        ref = _leer(ruta)
+        refs.append((f"anterior {previas[-1].name}", _leer(previas[-1])))
+    if cortos:
+        refs.append(("15-12 huellas cortas",
+                     {x: {"huella": HUELLAS_CORTAS_1512[x[1]]} for x in t}))
+    else:
+        refs += [(f"con {MEMORIA_CON.name}", _leer(MEMORIA_CON)),
+                 (f"hoy {MEMORIA_HOY.name}", _leer(MEMORIA_HOY))]
+    for nombre, ref in refs:
         comunes = set(ref) & set(t)
-        p.anotar(f"referencia   {nombre} ({ruta.name}): {len(comunes)} pedidos comunes")
+        p.anotar(f"referencia   {nombre}: {len(comunes)} pedidos comunes")
         if not comunes:
             malos += 1
             continue
         r = {x: v for x, v in ref.items() if x in comunes}
         n = {x: v for x, v in t.items() if x in comunes}
         for g in sorted({x[0] for x in comunes}):
-            malos += not comparar(p, f"neutro {nombre}", r, n, g, True)
+            malos += not comparar(p, f"neutro {nombre.split()[0]}", r, n, g, True)
     return malos
 
 
@@ -2638,7 +2660,7 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     if not instalada:
         raise SystemExit("--fase con va con el engine subido con --memoria N")
     if a.fase == "neutro":
-        malos = fase_neutro(p, k, ids, est)
+        malos = fase_neutro(p, k, ids, est, cortos=a.casos == "cortos")
         if malos:
             raise SystemExit(f"{malos} chequeos MAL")
         return
@@ -3770,6 +3792,9 @@ def main() -> None:
                          "forma lista y esta vida (tokens) en los tres tramos")
     ap.add_argument("--sin-copia", action="store_true",
                     help="cortar: sin la copia final de la sesion (con --copiar-a)")
+    ap.add_argument("--casos", choices=("largos", "cortos"), default="largos",
+                    help="memoria --fase neutro: cortos (los cuatro del 15-12, la "
+                         "prueba de mismos bits) o largos (no repiten: solo dato)")
     ap.add_argument("--pedidos", type=int, default=2,
                     help="actuadores: ids por grupo (cada uno corre cada caso)")
     ap.add_argument("--agente", default="build_high",

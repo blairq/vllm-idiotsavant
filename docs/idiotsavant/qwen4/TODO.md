@@ -533,3 +533,13 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
   1e-6, atol 0; la fila publica la diferencia máxima real);
   `test_memoria_corr_y_pares_interprete` ya no exige `cuentas[..., 8] > 0`
   (`borrador_por_beta` no sale con esa semilla).
+- [ ] A revisar por el dueño (16-12): los casos LARGOS de `vivo_engine memoria`
+  (`modulo`, `archivo`, `razonar`; 13–26 mil tokens de entrada, 3.000 de salida) no
+  repiten huellas entre pasadas del mismo código en el mismo engine, desde antes de
+  esta noche: `datos/t/vivo_engine/avance_memoria.log:985` (15-12, `hoy` contra
+  `con`: 4 de 6) y `:1023-1025` (15-12, fase `beta`: `modulo` primera ≠ segunda en
+  frío); el 16-12 tres pasadas seguidas de `--fase neutro` (casos largos) no
+  repiten entre sí (1 a 3 de 6 iguales). Hipótesis sin verificar: la caché de
+  prefijos con distinto largo de acierto cambia el prellenado y los bits. No se
+  usan más para comparar bits; la prueba de mismos bits va con `--fase neutro
+  --casos cortos` (los cortos del 15-12 sí repetían, 8 de 8).
