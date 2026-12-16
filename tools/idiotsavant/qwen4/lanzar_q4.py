@@ -117,7 +117,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
                         "test_huella_27b.py", "test_todas_las_llaves_q4_cpu.py"),
     "vivo": ("test_vivo_cpu.py", "test_vivo_exactos_cpu.py"),
     "vivo_estadistico": ("test_vivo_estadisticos_cpu.py",),
-    "vivo_corrector": ("test_vivo_corrector.py",),
+    "vivo_corrector": ("test_vivo_corrector.py", "test_vivo_corrector_vivo.py"),
 }
 
 
@@ -279,6 +279,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "vivo_corrector_largos": Herramienta("vivo/corrector_largos.py", False,
                                          "borrador vivo: conteo de coincidencias "
                                          "por largo sobre las capturas (CPU)"),
+    "vivo_corrector_vivo": Herramienta("vivo/corrector_vivo.py", False,
+                                       "borrador vivo: entrenador en vivo de la "
+                                       "capa correctora (CPU; carga por HTTP)"),
 }
 
 
