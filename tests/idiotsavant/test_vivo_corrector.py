@@ -241,6 +241,42 @@ def test_beta_times_t_base():
     np.testing.assert_allclose(dl, want * S["en"], rtol=1e-6)
 
 
+def test_position_value_matches_equation():
+    """w_j times the probability of reaching j is the derivative of tokens per
+    step, 1 + sum_k prod_{j<=k} a_j, with respect to a_j."""
+    a = np.array([0.6, 0.7, 0.5, 0.8, 0.4, 0.9, 0.3])
+
+    def tokens(a):
+        return 1.0 + sum(np.prod(a[:k + 1]) for k in range(len(a)))
+
+    w = CE.valor_posiciones(a)
+    reach = np.concatenate([[1.0], np.cumprod(a)[:-1]])
+    eps = 1e-6
+    for j in range(len(a)):
+        b = a.copy()
+        b[j] += eps
+        assert (tokens(b) - tokens(a)) / eps == pytest.approx(reach[j] * w[j],
+                                                              rel=1e-4)
+    np.testing.assert_allclose(CE.valor_posiciones(np.full(3, 0.5)),
+                               [1.75, 1.5, 1.0])
+
+
+def test_steps_loss_is_weighted_acceptance():
+    """The ``pasos`` loss is minus the w-weighted mean of sum_k min(p, q)."""
+    import torch
+
+    rng = np.random.default_rng(8)
+    lg = torch.tensor(rng.normal(size=(5, K)), dtype=torch.float32)
+    p = torch.tensor(rng.dirichlet(np.ones(K), 5) * 0.9, dtype=torch.float32)
+    p[4] = 0.0                              # all 16 filtered: no weight
+    w = torch.tensor([2.5, 1.5, 0.9, 0.3, 7.0])
+    y = torch.zeros(5, dtype=torch.int64)
+    got = CE.perdida(lg, torch.zeros(5), y, p, "pasos", peso=w)
+    acc = torch.minimum(p, torch.softmax(lg, -1)).sum(-1)
+    want = -(acc[:4] * w[:4]).sum() / w[:4].sum()
+    assert float(got) == pytest.approx(float(want), rel=1e-6)
+
+
 def test_registered_p_filtered_is_zero():
     """A candidate the target's filters removed (log p = -inf) is registered with
     p = 0; only NaN means not registered."""

@@ -43,6 +43,15 @@ como «ninguno»; q17 = ((1 - P(ninguno)) q_16, P(ninguno))); ``valor``: regresi
 por candidato de log p con log q17 (error cuadratico, los dos recortados en -12).
 ``kl`` y ``valor`` usan solo las filas con los 16 registrados. La entropia
 cruzada castiga fuerte el error confiado y aplana q; la aceptacion no.
+``pasos``: maximizar los tokens por paso de la ecuacion 1 + sum_k prod_{j<=k} a_j:
+la aceptacion de ``acept`` pesada por w_j(tramo) = 1 + sum_{k>j} prod a_i
+(``valor_posiciones``, con las a_j reales del entrenamiento); las posiciones ya
+verificadas son las alcanzadas, asi que la probabilidad de llegar va en los datos.
+``--por-posicion-perdidas`` agrega la variante ``_p0``: una capa solo para j = 0
+y otra para el resto. Filas ``TERMINOS`` por dominio, tramo y posicion: a_j real,
+c_j, m_j = a_j / c_j, z_j, w_j, rechazos por puesto del correcto y «proponer el
+primero». Por grupo de posiciones (0, 1-2, 3-6), la diferencia de la aceptacion
+por propuesta contra cada referencia.
 ``--rechazos solo,3,10`` agrega entrenados (``--rechazos-modelos``, perdida
 ``--rechazos-perdida``) solo con los rechazos recuperables o con ese peso en
 ellos; filas ``GANADOS`` cuentan, contra ``sin`` y contra su base, cuantos
@@ -318,7 +327,9 @@ def _modulo():
     return Corrector
 
 
-PERDIDAS = ("ce", "acept", "mezcla", "kl", "valor")
+PERDIDAS = ("ce", "acept", "mezcla", "kl", "valor", "pasos")
+# grupos de posiciones para separar la ganancia
+GRUPOS_POS = {"0": (0, 0), "1-2": (1, 2), "3-6": (3, 6)}
 PISO_LOG = -12.0
 # escala del empujon fijo por base: beta, beta T o beta tau T (parejo en log q)
 ESCALA = {"cero": "", "beta": "", "beta_T": "T", "beta_tauT": "tauT"}
@@ -361,7 +372,7 @@ def perdida(lg, g, y, p=None, tipo: str = "ce", lam: float = 0.1, peso=None,
     q = torch.softmax(lg, -1)
     w = (p.sum(-1) > 0).to(q.dtype) * peso
     a = (torch.minimum(p, q).sum(-1) * w).sum() / w.sum().clamp(min=1e-6)
-    if tipo == "acept":
+    if tipo in ("acept", "pasos"):
         return -a
     if tipo == "mezcla":
         return -a + lam * ce()
@@ -614,6 +625,12 @@ def resumen_variante(d, sel, S, M: dict, ref: dict | None, nombre_ref: str) -> d
             for k in ("nll16", "acept0", "acept_prop"):
                 x[f"{k}_menos_{nombre_ref}"] = dif_pareada(M[k][sv], ref[k][sv],
                                                            ped[sv])
+            if tn == "todos":
+                # ganancia por grupo de posiciones (aceptacion por propuesta)
+                for g, (lo, hi) in GRUPOS_POS.items():
+                    sg = sv & (S["j"] >= lo) & (S["j"] <= hi)
+                    x[f"acept_prop_pos{g}_menos_{nombre_ref}"] = dif_pareada(
+                        M["acept_prop"][sg], ref["acept_prop"][sg], ped[sg])
             x[f"el_juez_menos_{nombre_ref}"] = dif_pareada(
                 M["el_juez"][fsel], ref["el_juez"][fsel],
                 M["ped_juez"][fsel]) if fsel.any() else None
@@ -767,6 +784,106 @@ def apilada(a, d, se, Te, Tv, Sv, b0, P, beta, ini_, nom_p, variantes) -> dict:
             "mitad1": int(m1.sum()), "mitad2": int((~m1).sum()), "segundos": seg}
 
 
+def valor_posiciones(a: np.ndarray) -> np.ndarray:
+    """Con la ecuacion tokens por paso = 1 + sum_k prod_{j<=k} a_j: lo que vale
+    subir a_j en una posicion ya alcanzada, w_j = 1 + sum_{k>j} prod_{j<i<=k} a_i
+    (la probabilidad de llegar ya esta en las posiciones verificadas)."""
+    P = len(a)
+    w = np.ones(P)
+    for j in range(P):
+        acum = 1.0
+        for k in range(j + 1, P):
+            acum *= a[k]
+            w[j] += acum
+    return w
+
+
+def tasas_pos(d, sel, P: int) -> tuple[np.ndarray, np.ndarray]:
+    """a_j real (aceptadas / verificadas dentro de lo propuesto) y su n, [NT, P]."""
+    j = d["j"][sel].astype(np.int64)
+    t = d["tramo"][sel].astype(np.int64)
+    ver = d["verificada"][sel] & (j < d["n_prop"][sel])
+    acc = ver & (j < d["n_acept"][sel])
+    n = np.zeros((NT, P))
+    k = np.zeros((NT, P))
+    np.add.at(n, (t[ver], j[ver]), 1)
+    np.add.at(k, (t[acc], j[acc]), 1)
+    return k / np.maximum(n, 1), n
+
+
+def tabla_valor(d, sel, P: int) -> np.ndarray:
+    """w_j por tramo [NT, P] con las a_j reales de ``sel``."""
+    a, _ = tasas_pos(d, sel, P)
+    return np.stack([valor_posiciones(a[t]) for t in range(NT)])
+
+
+def terminos(d, caps, validas, P: int) -> dict:
+    """Los terminos de la ecuacion por dominio (Pagoda / resto), tramo y posicion,
+    con crudos: a_j real, c_j (masa de la p registrada dentro de los 16), m_j =
+    a_j / c_j, z_j (fraccion con las 16 p en cero), w_j (valor de la posicion),
+    los rechazos por puesto del correcto en el orden servido (1, 2-8, 9-16, fuera)
+    y «proponer siempre el primero» del orden servido: P(emitido = primero) y la p
+    media que el Qwen4 le da a ese primero (lo que aceptaria por token)."""
+    out: dict = {}
+    for dom, m in ((caps[0], d["captura"] == 0), ("resto", d["captura"] != 0)):
+        sel = np.flatnonzero(m & validas)
+        a, n = tasas_pos(d, sel, P)
+        w = np.stack([valor_posiciones(a[t]) for t in range(NT)])
+        j = d["j"][sel].astype(np.int64)
+        t = d["tramo"][sel].astype(np.int64)
+        ver = d["verificada"][sel] & (j < d["n_prop"][sel])
+        rech = ver & (j == d["n_acept"][sel])
+        p = p_registrada(d["cand_lp"][sel], d["cand"][sel])
+        c = p.sum(-1)
+        y = d["y"][sel].astype(np.int64)
+        sp = d["s_sin"][sel].astype(np.float32) + d["emp_serv"][sel]
+        top = sp.argmax(-1)
+        yy = np.clip(y, 0, K - 1)
+        sy = sp[np.arange(len(y)), yy]
+        puesto = (sp > sy[:, None]).sum(-1) + ((sp == sy[:, None])
+                                               & (np.arange(K)[None] < yy[:, None])
+                                               ).sum(-1)
+        puesto = np.where(y < NINGUNO, puesto, NINGUNO)
+        p_top = p[np.arange(len(y)), top]
+        for it, tn in enumerate(TRAMOS):
+            filas = []
+            for jj in range(P):
+                s_ = ver & (t == it) & (j == jj)
+                if not s_.any():
+                    continue
+                r_ = rech & (t == it) & (j == jj)
+                pr = puesto[r_]
+                x = {"n": int(n[it, jj]),
+                     "aceptadas": int(round(a[it, jj] * n[it, jj])),
+                     "a": float(a[it, jj]), "c": float(c[s_].mean()),
+                     "z": float((c[s_] == 0).mean()), "w": float(w[it, jj]),
+                     "rechazos": int(r_.sum()),
+                     "rech_1": int((pr == 0).sum()),
+                     "rech_2_8": int(((pr >= 1) & (pr <= 7)).sum()),
+                     "rech_9_16": int(((pr >= 8) & (pr <= 15)).sum()),
+                     "rech_fuera": int((pr == NINGUNO).sum()),
+                     "emitido_primero": float((y[s_] == top[s_]).mean()),
+                     "p_primero": float(p_top[s_].mean())}
+                x["m"] = x["a"] / x["c"] if x["c"] > 0 else None
+                filas.append(x)
+                out[f"{dom}/{tn}/{jj}"] = x
+                _fila(f"TERMINOS {dom} {tn} j{jj}: n {x['n']} aceptadas "
+                      f"{x['aceptadas']} a {x['a']:.4f}; c {x['c']:.4f} m "
+                      f"{_fmt(x['m'])} z {x['z']:.4f}; w {x['w']:.3f}; rechazos "
+                      f"{x['rechazos']}: correcto 1o {x['rech_1']}, 2-8 "
+                      f"{x['rech_2_8']}, 9-16 {x['rech_9_16']}, fuera "
+                      f"{x['rech_fuera']}; proponer el primero: emitido = primero "
+                      f"{x['emitido_primero']:.4f}, p del primero "
+                      f"{x['p_primero']:.4f}")
+            if filas:
+                av = [f["a"] for f in filas]
+                e = 1.0 + sum(np.prod(av[:k + 1]) for k in range(len(av)))
+                out[f"{dom}/{tn}/tokens_por_paso"] = float(e)
+                _fila(f"TERMINOS {dom} {tn}: tokens por paso con las a_j reales "
+                      f"1 + sum prod = {e:.3f}")
+    return out
+
+
 def recuperables(d, sel, j) -> np.ndarray:
     """Rechazos recuperables: la posicion del rechazo (j = n_acept, dentro de lo
     propuesto, verificada) con el correcto entre los 16."""
@@ -786,7 +903,9 @@ def ganados_perdidos(d, sv, S, Ms: dict, nom_p: str) -> dict:
     for k, M in Ms.items():
         if k in ("sin", "beta", "beta_T", "beta_tauT", "servido"):
             continue
-        base = k.split("_", 2)[2].split("_r")[0]
+        resto = k.split("_", 2)[2]
+        base = max((b for b in ESCALA if resto == b or resto.startswith(b + "_")),
+                   key=len)
         refs = ["sin"] + ([base] if base != "cero" else [])
         for rn in refs:
             v1, r1 = M["puesto_y"] == 0, Ms[rn]["puesto_y"] == 0
@@ -980,6 +1099,9 @@ def main(argv=None) -> None:
     ap.add_argument("--rechazos-modelos", default="lineal",
                     help="modelos que se entrenan con --rechazos")
     ap.add_argument("--rechazos-perdida", default="acept", choices=PERDIDAS)
+    ap.add_argument("--por-posicion-perdidas", default="",
+                    help="perdidas con capa propia para la posicion 0 y otra para "
+                         "el resto (variante _p0), p. ej. 'pasos'")
     ap.add_argument("--apilada", default="", choices=("", "lineal", "mlp"),
                     help="corrector apilado de dos etapas y dos vueltas con ese modelo"
                          " (vacio: no)")
@@ -1076,6 +1198,7 @@ def main(argv=None) -> None:
             informe["p_registrada"][f"{cap}/{tn}"] = x
             _fila(f"P REGISTRADA {cap} {tn}: {x['n']} verificadas; los 16 "
                   f"completos {x['completa']:.4f}, alguno {x['alguna']:.4f}")
+    informe["terminos"] = terminos(d, caps, validas, P)
     for nom_p, m_e, m_v in particiones(a, caps, d):
         m_e = m_e & validas & (d["verificada"] | a.con_texto)
         m_v = m_v & validas
@@ -1117,6 +1240,15 @@ def main(argv=None) -> None:
         entrenados = []
         # rechazos recuperables del entrenamiento: el correcto estaba entre los 16
         rec_e = torch.from_numpy(recuperables(d, se, Se["j"])).to(a.dispositivo)
+        # valor de cada posicion (ecuacion de tokens por paso) con las a_j reales del
+        # entrenamiento, para la perdida «pasos»
+        wpos = tabla_valor(d, se, P)
+        wpos_t = torch.from_numpy(wpos.astype(np.float32)).to(a.dispositivo)
+        rep["valor_posicion"] = {tn: [float(x) for x in wpos[it]]
+                                 for it, tn in enumerate(TRAMOS)}
+        _fila(f"{nom_p} valor por posicion (entrenamiento): " + "; ".join(
+            f"{tn} " + " ".join(f"{x:.2f}" for x in wpos[it])
+            for it, tn in enumerate(TRAMOS)))
         configs = [(t_, p_, i_, "1") for t_ in a.modelos.split(",") if t_
                    for p_ in perdidas for i_ in inicios]
         configs += [(t_, a.rechazos_perdida, i_, r_)
@@ -1131,6 +1263,9 @@ def main(argv=None) -> None:
             else:
                 Tt = dict(Te)
                 Tt["peso"] = 1.0 + (float(rch) - 1.0) * rec_e.float()
+            if per == "pasos":
+                Tt = dict(Tt)
+                Tt["peso"] = Tt.get("peso", 1.0) * wpos_t[Tt["tramo"], Tt["j"]]
             bb = [0.0] * NT if ini_ == "cero" else beta
             mod = crear(tipo, P, bb, a.oculta, b0, a.semilla, a.dispositivo,
                         ESCALA[ini_])
@@ -1156,6 +1291,33 @@ def main(argv=None) -> None:
                 rep["lineal_pesos"][nom] = pesos_lineal(
                     mod, P, bb, f"{nom_p} {nom}",
                     imprimir=per == "acept" and rch == "1")
+        # capa propia para la posicion 0 (prefijo real, «sucesor» exacto) y otra
+        # para el resto: variante MODELO_PERDIDA_BASE_p0
+        je = Te["j"]
+        for tipo in [x for x in a.modelos.split(",") if x]:
+            for per in [x for x in a.por_posicion_perdidas.split(",") if x]:
+                for ini_ in inicios:
+                    nom = f"{tipo}_{per}_{ini_}_p0"
+                    bb = [0.0] * NT if ini_ == "cero" else beta
+                    t1 = time.time()
+                    dls, pns = [], []
+                    for parte in (je == 0, je > 0):
+                        Tt = _tomar(Te, parte.nonzero()[:, 0])
+                        if per == "pasos":
+                            Tt["peso"] = wpos_t[Tt["tramo"], Tt["j"]]
+                        mod = crear(tipo, P, bb, a.oculta, b0, a.semilla,
+                                    a.dispositivo, ESCALA[ini_])
+                        entrenar(mod, Tt, a.pasos, a.lote, a.lr, a.semilla,
+                                 tipo=per, lam=a.lambda_ce)
+                        dl, pn = predecir(mod, Tv)
+                        dls.append(dl)
+                        pns.append(pn)
+                    v0 = Sv["j"] == 0
+                    dl = np.where(v0[:, None], dls[0], dls[1])
+                    pn = np.where(v0, pns[0], pns[1])
+                    variantes[nom] = (Sv["s"] + dl, pn)
+                    _fila(f"{nom_p} {nom}: dos capas (j = 0 y j > 0) de {a.pasos} "
+                          f"pasos en {time.time() - t1:.0f} s")
         if a.apilada:
             ini_ = a.apilada_inicio or inicios[0]
             rep["apilada"] = apilada(a, d, se, Te, Tv, Sv, b0, P, beta, ini_, nom_p,
@@ -1170,6 +1332,10 @@ def main(argv=None) -> None:
             if k.startswith("apilada2_"):
                 refs[k] = ("sin", "beta", "beta_T", "beta_tauT",
                            "apilada1_" + k[len("apilada2_"):])
+            elif "_pasos_" in k:
+                ra = k.replace("_pasos_", "_acept_").removesuffix("_p0")
+                if ra in variantes:
+                    refs[k] = ("sin", "beta", "beta_T", "beta_tauT", ra)
         for k, M in Ms.items():
             r = None
             for rn in refs.get(k, ("sin", "beta", "beta_T", "beta_tauT")):
