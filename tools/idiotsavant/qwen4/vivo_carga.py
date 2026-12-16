@@ -25,6 +25,7 @@ commit y rama, y que la suma por tramo y grupo de ``aceptados``, ``propuestos``,
 
 from __future__ import annotations
 
+import functools
 import json
 import pathlib
 import re
@@ -84,6 +85,117 @@ CASOS = {
                              "Write two paragraphs about why rivers meander."}],
                "reasoning_effort": "low", "max_tokens": 900}, PROSA),
 }
+
+
+# Casos largos (medicion de velocidad de ``vivo_engine memoria`` y ``carga
+# --largos``): contexto real de agente (prompt de sistema, herramientas y archivos
+# del repositorio leidos con read_file, fijados en ``CONTEXTO_COMMIT`` para que dos
+# fases manden lo mismo) y salidas de al menos ``SALIDA_MIN`` tokens.
+CONTEXTO_COMMIT = "ae4bc9e020"
+ENTRADA_MIN = 5000
+SALIDA_MIN = 2000
+SALIDA_MAX = 4000
+SISTEMA_AGENTE = (
+    "You are a coding agent working in the vllm-idiotsavant repository (a fork of "
+    "vLLM with custom speculative decoding code under vllm/idiotsavant/). You can "
+    "read and write files and run shell commands with the provided tools. Be "
+    "thorough and complete: never abbreviate code, never leave placeholders or "
+    "'...' and never say 'the rest is similar'. Follow the existing code style.")
+
+
+def _funcion(nombre: str, descripcion: str, props: dict, req: list[str]) -> dict:
+    return {"type": "function", "function": {
+        "name": nombre, "description": descripcion,
+        "parameters": {"type": "object", "properties": props, "required": req}}}
+
+
+HERRAMIENTAS_AGENTE = [
+    _funcion("read_file", "Read a file of the repository.",
+             {"path": {"type": "string"}}, ["path"]),
+    _funcion("write_file", "Create or overwrite a file with the given full content.",
+             {"path": {"type": "string"}, "content": {"type": "string"}},
+             ["path", "content"]),
+    _funcion("edit_file", "Replace an exact string in a file.",
+             {"path": {"type": "string"}, "old_string": {"type": "string"},
+              "new_string": {"type": "string"}}, ["path", "old_string",
+                                                   "new_string"]),
+    _funcion("bash", "Run a shell command in the repository.",
+             {"command": {"type": "string"}}, ["command"]),
+]
+
+
+def _leido(rutas: list[str]) -> list[dict]:
+    """Mensajes de un agente que leyo ``rutas`` (contenido en ``CONTEXTO_COMMIT``)."""
+    import subprocess
+
+    raiz = pathlib.Path(__file__).resolve().parents[3]
+    llamadas, resultados = [], []
+    for i, ruta in enumerate(rutas):
+        texto = subprocess.run(["git", "-C", str(raiz), "show",
+                                f"{CONTEXTO_COMMIT}:{ruta}"], capture_output=True,
+                               text=True, check=True).stdout
+        ident = f"call_{i}"
+        llamadas.append({"id": ident, "type": "function", "function": {
+            "name": "read_file", "arguments": json.dumps({"path": ruta})}})
+        resultados.append({"role": "tool", "tool_call_id": ident, "content": texto})
+    return [{"role": "assistant", "content": "", "tool_calls": llamadas},
+            *resultados]
+
+
+@functools.cache
+def casos_largos() -> dict[str, tuple[dict, dict]]:
+    """``modulo`` (un paquete completo en la respuesta), ``archivo`` (una llamada a
+    write_file con un archivo largo) y ``razonar`` (esfuerzo alto, ~25 mil tokens de
+    contexto)."""
+    def caso(rutas, pedido, esfuerzo, eleccion):
+        msgs = [{"role": "system", "content": SISTEMA_AGENTE},
+                {"role": "user", "content": "Read the files you need first."},
+                *_leido(rutas), {"role": "user", "content": pedido}]
+        return ({"messages": msgs, "tools": HERRAMIENTAS_AGENTE,
+                 "tool_choice": eleccion, "reasoning_effort": esfuerzo,
+                 "max_tokens": SALIDA_MAX}, AGENTE)
+
+    return {
+        "modulo": caso(
+            ["vllm/idiotsavant/vivo/memoria.py",
+             "vllm/idiotsavant/vivo/memoria_kernels.py",
+             "vllm/idiotsavant/vivo/opciones.py"],
+            "Write a complete standalone Python package `ventana_lab` that "
+            "reimplements, in pure NumPy, the short memory you just read (window of "
+            "distinct tokens, last appearance, per-word score with half-life, "
+            "eviction by decayed score then recency, the three weight shapes "
+            "plana/decae/lista, and the accepted/rejected counters). Files: "
+            "ventana_lab/__init__.py, ventana_lab/core.py (full implementation with "
+            "docstrings), ventana_lab/sim.py (a simulator of token streams with "
+            "configurable repetition that reports window statistics), "
+            "ventana_lab/cli.py (argparse command line) and tests/test_core.py with "
+            "at least 30 pytest tests. Do not call tools: answer with every file "
+            "in full, each in its own fenced code block preceded by its path.",
+            "low", "none"),
+        "archivo": caso(
+            ["vllm/idiotsavant/vivo/captura.py", "vllm/idiotsavant/vivo/rutas.py"],
+            "Create tools/idiotsavant/qwen4/leer_captura.py with the write_file "
+            "tool: a complete reader and validator for the capture format written "
+            "by captura.py (every array, shape and dtype, the meta record, "
+            "fragments, partial fragments, fc arrays), with a class per concept, "
+            "full docstrings, a summary report per run, per-request statistics, "
+            "JSON and text output and an argparse command line with subcommands. "
+            "It must be a single long file (at least 400 lines). Call write_file "
+            "once with the full content.",
+            "low", "auto"),
+        "razonar": caso(
+            ["vllm/idiotsavant/vivo/control.py", "vllm/idiotsavant/vivo/memoria.py"],
+            "Think very carefully, step by step, about how a request flows through "
+            "Vivo (agregar, armar, propose, verificado, propuesto, quitar) together "
+            "with the short memory: for every tensor indexed by request slot, work "
+            "out when it is written and read, on which rank, inside or outside the "
+            "CUDA graph, and find every case where the two ranks could diverge or "
+            "where a slot could read stale data (preemption, reordering of the "
+            "batch, padding rows, requests without draft). Then write a detailed "
+            "report with each finding, the exact functions involved and a proposed "
+            "fix.",
+            "high", "none"),
+    }
 
 
 def leer_clave(ruta: pathlib.Path) -> str:
@@ -161,6 +273,8 @@ def pedir(url: str, clave: str, cuerpo: dict, tope: float,
           if primero and ultimo and ultimo > primero and n > 1 else None)
     return {"contenido": "".join(texto), "razonamiento": "".join(razon),
             "llamadas": list(llamadas.values()), "tokens": n, "tg": tg,
+            "prompt": (uso or {}).get("prompt_tokens", 0),
+            "decode_s": (ultimo - primero) if primero and ultimo else 0.0,
             "ttft": (primero - t0) if primero else None, "fin": fin,
             "segundos": time.perf_counter() - t0}
 
@@ -168,7 +282,8 @@ def pedir(url: str, clave: str, cuerpo: dict, tope: float,
 def un_pedido(url: str, clave: str, caso: str, semilla: int,
               modelo: str = "q4", tope: float = 600,
               cabeceras: dict | None = None) -> tuple[dict, list[str]]:
-    base, muestreo = CASOS[caso]
+    largo = caso not in CASOS
+    base, muestreo = casos_largos()[caso] if largo else CASOS[caso]
     cuerpo = {**base, **muestreo, "model": modelo, "stream": True,
               "stream_options": {"include_usage": True}, "seed": semilla}
     antes = metricas(url)
@@ -205,14 +320,19 @@ def un_pedido(url: str, clave: str, caso: str, semilla: int,
              base_acept=delta(antes, despues,
                               "vllm:spec_decode_num_accepted_tokens_total"))
     motivo = []
-    if not (r["contenido"] or r["llamadas"]):
+    # un caso largo puede llegar a max_tokens pensando todavia
+    if not (r["contenido"] or r["llamadas"] or (largo and r["razonamiento"])):
         motivo.append("sin respuesta")
     if caso == "razonamiento" and not (r["razonamiento"]
                                        and tramos["pensamiento"]["tokens"] > 0):
         motivo.append("sin pensamiento")
-    if caso == "herramienta" and not (r["llamadas"]
-                                      and tramos["herramienta"]["tokens"] > 0):
+    if caso in ("herramienta", "archivo") and not (
+            r["llamadas"] and tramos["herramienta"]["tokens"] > 0):
         motivo.append("sin llamada")
+    if largo and r["prompt"] < ENTRADA_MIN:
+        motivo.append(f"entrada de {r['prompt']} tokens (van >= {ENTRADA_MIN})")
+    if largo and r["tokens"] < SALIDA_MIN:
+        motivo.append(f"salida de {r['tokens']} tokens (van >= {SALIDA_MIN})")
     r["mal"] = bool(motivo)
     return r, motivo
 

@@ -617,7 +617,8 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
         captura(p, k, "iniciar", a.captura)
     p.etapa(f"carga {a.minutos} min", 60 * a.minutos + 900)
     try:
-        rs = rondas(p, k, a.minutos, list(vivo_carga.CASOS), a.etiqueta or "carga")
+        casos = list(vivo_carga.casos_largos() if a.largos else vivo_carga.CASOS)
+        rs = rondas(p, k, a.minutos, casos, a.etiqueta or "carga")
     finally:
         if a.captura:
             time.sleep(3)
@@ -878,9 +879,13 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                         antes, despues, f"{vivo_carga.PREFIJO}{n}_total", tramo=t,
                         grupo=grupo)) for n in ("pasos", "aceptados", "propuestos"))
                 out[(grupo, caso, x)] = {"huella": _huella(r), "tg": r.get("tg"),
-                                         "tramos": tr, "mal": r["mal"]}
+                                         "tramos": tr, "mal": r["mal"],
+                                         "tokens": r.get("tokens", 0),
+                                         "decode_s": r.get("decode_s", 0.0),
+                                         "prompt": r.get("prompt", 0)}
                 p.anotar(f"pedido       {etiqueta} {grupo} {caso} {x}: huella "
-                         f"{_huella(r)}, {r.get('tokens')} tokens, tg "
+                         f"{_huella(r)}, entrada {r.get('prompt')} tokens, "
+                         f"{r.get('tokens')} tokens, tg "
                          f"{r.get('tg') or 0:.1f} tok/s, (pasos, aceptados, "
                          f"propuestos) por tramo {tr}"
                          + (f"; MAL {motivo}" if motivo else ""))
@@ -1009,7 +1014,72 @@ def actuadores(a: argparse.Namespace, p: Panel) -> None:
 
 
 MEMORIA_HOY = SALIDA / "memoria_hoy.json"
-CASOS_MEMORIA = ["razonamiento", "chat", "herramienta", "codigo"]
+MEMORIA_CON = SALIDA / "memoria_con.json"
+# casos largos de vivo_carga (contexto de agente >= 5 mil tokens, salida >= 2 mil)
+CASOS_MEMORIA = ["modulo", "archivo", "razonar"]
+
+
+def _guardar(ruta: pathlib.Path, t: dict) -> None:
+    ruta.write_text(json.dumps({"|".join(x): v for x, v in t.items()},
+                               ensure_ascii=False))
+
+
+def _leer(ruta: pathlib.Path) -> dict:
+    t = {tuple(x.split("|")): v for x, v in json.loads(ruta.read_text()).items()}
+    for v in t.values():
+        v["tramos"] = {tr: tuple(c) for tr, c in v["tramos"].items()}
+    return t
+
+
+def _medida(t: dict, sel) -> dict:
+    """Tokens, segundos de generacion, pasos y aceptados de los pedidos ``sel``."""
+    xs = [v for x, v in t.items() if sel(x)]
+    pasos = sum(c[0] for v in xs for c in v["tramos"].values())
+    acept = sum(c[1] for v in xs for c in v["tramos"].values())
+    tok = sum(v.get("tokens", 0) for v in xs)
+    seg = sum(v.get("decode_s", 0.0) for v in xs)
+    return {"n": len(xs), "tokens": tok, "seg": seg, "pasos": pasos, "acept": acept,
+            "tok_s": tok / seg if seg else 0.0,
+            "ms_paso": 1000 * seg / pasos if pasos else 0.0,
+            "acept_paso": acept / pasos if pasos else 0.0,
+            "entrada": min((v.get("prompt", 0) for v in xs), default=0)}
+
+
+def filas_velocidad(p: Panel, etiqueta: str, t: dict) -> dict:
+    """tok/s por caso y total (tokens sobre segundos de generacion), ms por paso y
+    aceptados por paso."""
+    casos = sorted({x[1] for x in t})
+    for c in casos:
+        m = _medida(t, lambda x, c=c: x[1] == c)
+        p.anotar(f"velocidad    {etiqueta} {c}: {m['n']} pedidos, entrada minima "
+                 f"{m['entrada']} tokens, {m['tokens']} tokens en {m['seg']:.1f} s = "
+                 f"{m['tok_s']:.1f} tok/s, {m['pasos']} pasos, "
+                 f"{m['acept_paso']:.3f} aceptados por paso, {m['ms_paso']:.2f} ms "
+                 "por paso")
+    m = _medida(t, lambda x: True)
+    p.anotar(f"velocidad    {etiqueta} total: {m['tokens']} tokens en {m['seg']:.1f} s "
+             f"= {m['tok_s']:.1f} tok/s, {m['ms_paso']:.2f} ms por paso, "
+             f"{m['acept_paso']:.3f} aceptados por paso")
+    return m
+
+
+def comparar_hoy_con(p: Panel, hoy: dict, con: dict) -> int:
+    """Huellas del neutro con la pieza iguales a las de hoy (los dos grupos), y el
+    costo: ms por paso y tok/s, por caso y total."""
+    malos = 0
+    for g in ("vivo", "control"):
+        malos += not comparar(p, "neutro", hoy, con, g, True)
+    for c in sorted({x[1] for x in hoy}) + [None]:
+        def sel(x, c=c):
+            return c is None or x[1] == c
+        a, b = _medida(hoy, sel), _medida(con, sel)
+        ms = 100 * (b["ms_paso"] / a["ms_paso"] - 1) if a["ms_paso"] else 0.0
+        ts = 100 * (b["tok_s"] / a["tok_s"] - 1) if a["tok_s"] else 0.0
+        p.anotar(f"costo        {c or 'total'}: {b['ms_paso']:.2f} ms por paso con la "
+                 f"pieza en neutro contra {a['ms_paso']:.2f} hoy ({ms:+.2f} %); "
+                 f"{b['tok_s']:.1f} contra {a['tok_s']:.1f} tok/s ({ts:+.2f} %); "
+                 f"pasos {b['pasos']} y {a['pasos']}")
+    return malos
 
 
 def _aceptados_por_paso(t: dict, grupo: str) -> float:
@@ -1049,15 +1119,24 @@ def cuentas_memoria(p: Panel, nombre: str, antes: dict, despues: dict) -> bool:
 
 def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     """Memoria corta en el engine (pedidos de a uno, ids fijos por grupo, misma
-    semilla):
+    semilla; casos largos de ``vivo_carga.casos_largos``: contexto de agente >= 5
+    mil tokens y salida >= 2 mil, MAL si no llegan):
 
-    * ``--fase hoy`` (engine sin la memoria): huellas y tok/s de referencia, en
-      ``MEMORIA_HOY``;
-    * ``--fase con`` (engine con ``subir --memoria N``): en neutro, las huellas
-      iguales a las de hoy y tok/s contra hoy; con ``--beta-valor`` en todos los
-      tramos y posiciones del grupo vivo: el control con las huellas de hoy, el vivo
-      sin pedidos MAL, aceptados por paso de cada grupo y las cuentas de
-      ``/vivo/estado`` ``memoria`` del intervalo; al final, neutro."""
+    * ``--fase con`` (engine con ``subir --memoria N``): neutro (velocidad por caso
+      y total, en ``MEMORIA_CON``); con beta en el grupo vivo: el control con las
+      huellas del neutro, aceptados por paso y las cuentas de ``/vivo/estado``
+      ``memoria`` del intervalo; con ``--lista-vida``, lo mismo con la forma lista;
+      al final, neutro;
+    * ``--fase hoy`` (engine sin la memoria): la referencia en ``MEMORIA_HOY`` y,
+      si ya hay ``MEMORIA_CON``, la comparacion;
+    * ``--fase comparar``: solo la comparacion de los dos archivos (sin engine):
+      huellas del neutro iguales a las de hoy en los dos grupos y costo en ms por
+      paso y tok/s por caso y total."""
+    if a.fase == "comparar":
+        malos = comparar_hoy_con(p, _leer(MEMORIA_HOY), _leer(MEMORIA_CON))
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
+        return
     k = exigir_arriba(p)
     est = http("/vivo/estado", k)
     P = int(est["posiciones"])
@@ -1065,36 +1144,32 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     viv, con = ids_por_grupo(int(est["control_por_ciento"]), a.pedidos)
     ids = {"vivo": viv, "control": con}
     p.anotar(f"estado       ok  P {P}, memoria {'instalada' if instalada else 'no'}; "
-             f"ids vivo {viv}, control {con}")
+             f"ids vivo {viv}, control {con}; casos {CASOS_MEMORIA} (entrada >= "
+             f"{vivo_carga.ENTRADA_MIN}, salida >= {vivo_carga.SALIDA_MIN} tokens)")
     malos = 0
     if a.fase == "hoy":
         if instalada:
             raise SystemExit("--fase hoy va con el engine sin la memoria")
         orden(p, k, "neutro", {})
         t = tanda(p, k, ids, CASOS_MEMORIA, "hoy")
-        MEMORIA_HOY.write_text(json.dumps(
-            {"|".join(x): v for x, v in t.items()}, ensure_ascii=False))
-        p.anotar(f"hoy          ok  {len(t)} pedidos, {_tg(t):.1f} tok/s; en "
-                 f"{MEMORIA_HOY}")
-        if any(v["mal"] for v in t.values()):
-            raise SystemExit("pedidos MAL")
+        _guardar(MEMORIA_HOY, t)
+        filas_velocidad(p, "hoy", t)
+        malos += sum(1 for v in t.values() if v["mal"])
+        if MEMORIA_CON.exists():
+            malos += comparar_hoy_con(p, t, _leer(MEMORIA_CON))
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
         return
     if not instalada:
         raise SystemExit("--fase con va con el engine subido con --memoria N")
-    hoy = {tuple(x.split("|")): v for x, v in
-           json.loads(MEMORIA_HOY.read_text()).items()}
-    for v in hoy.values():
-        v["tramos"] = {t: tuple(c) for t, c in v["tramos"].items()}
     p.anotar(f"memoria      {json.dumps(est['memoria'].get('N'))} tokens de ventana; "
              f"beta {est.get('beta_tramo')}")
-    p.etapa("neutro contra hoy", 1800)
+    p.etapa("neutro", 1800)
     orden(p, k, "neutro", {})
     neutro = tanda(p, k, ids, CASOS_MEMORIA, "neutro")
-    for g in ids:
-        malos += not comparar(p, "neutro", hoy, neutro, g, True)
-    rel = 100 * (_tg(neutro) / _tg(hoy) - 1) if _tg(hoy) else 0.0
-    p.anotar(f"velocidad    neutro {_tg(neutro):.1f} tok/s contra hoy {_tg(hoy):.1f} "
-             f"({rel:+.1f} %), {len(neutro)} pedidos de a uno")
+    _guardar(MEMORIA_CON, neutro)
+    filas_velocidad(p, "neutro", neutro)
+    hoy = neutro   # referencia de las huellas del control en esta fase
     p.etapa("con beta", 1800)
     antes = http("/vivo/estado", k)["memoria"]
     if not a.beta:
@@ -1120,8 +1195,9 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     dif = sum(hoy[x]["huella"] != con_beta[x]["huella"] for x in con_beta
               if x[0] == "vivo")
     p.anotar(f"beta         vivo: {dif} de {len(viv) * len(CASOS_MEMORIA)} huellas "
-             "distintas a las de hoy (el empujon cambia el borrador y con el el "
+             "distintas a las del neutro (el empujon cambia el borrador y con el el "
              "camino del sorteo)")
+    filas_velocidad(p, "beta", con_beta)
     for g in ids:
         p.anotar(f"aceptados    {g}: por paso {_aceptados_por_paso(neutro, g):.3f} "
                  f"en neutro, {_aceptados_por_paso(con_beta, g):.3f} con beta")
@@ -1143,6 +1219,7 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
             p.anotar(f"aceptados    {g}: por paso {_aceptados_por_paso(lista, g):.3f} "
                      f"con la lista")
         malos += not cuentas_memoria(p, "lista", antes, despues)
+        filas_velocidad(p, "lista", lista)
         tandas.append(lista)
     orden(p, k, "neutro", {})
     malos += sum(1 for t in tandas for x in t.values() if x["mal"])
@@ -2067,12 +2144,16 @@ def main() -> None:
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
                                      "opencode", "actuadores", "guardia", "clave",
                                      "cortar", "memoria"))
-    ap.add_argument("--fase", choices=("hoy", "con"), default="con",
-                    help="memoria: hoy (engine sin la memoria, guarda la referencia) "
-                         "o con (engine con --memoria)")
+    ap.add_argument("--fase", choices=("hoy", "con", "comparar"), default="con",
+                    help="memoria: con (engine con --memoria; primero), hoy (engine "
+                         "sin la memoria, la referencia y la comparacion) o comparar "
+                         "(los dos archivos, sin engine)")
     ap.add_argument("--beta-valor", type=float, default=2.0,
                     help="memoria: beta en todos los tramos y posiciones del grupo "
                          "vivo para la carga corta")
+    ap.add_argument("--largos", action="store_true",
+                    help="carga: los casos largos (contexto de agente >= 5 mil "
+                         "tokens, salida >= 2 mil) en lugar de los cortos")
     ap.add_argument("--lista-vida", type=float,
                     help="memoria --fase con: segunda pasada con los mismos beta, "
                          "forma lista y esta vida (tokens) en los tres tramos")
