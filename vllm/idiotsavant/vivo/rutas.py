@@ -32,7 +32,7 @@ A2 (actuadores, misma clave de administrador):
   beta y decaimiento por posicion (beta recorta a [0; 8]; decaimiento, vida media en
   tokens, 0 = plano, recorta a [0; 2048]), forma del peso y vida del puntaje por
   palabra (tokens, 0 = sin memoria de repeticiones) por tramo; solo con
-  ``VLLM_Q4_VIVO_MEMORIA``.
+  ``VLLM_Q4_VIVO_MEMORIA_N``; ``"n"``: lugares en uso de la lista, de 16 al tope.
 * ``POST /vivo/externo`` ``{"origen", "tramo", "valores"}``: solo metricas y evento.
 * ``POST /vivo/control`` ``{"por_ciento": 0..100}`` o ``{"deshacer": true}``: por
   ciento de control de los pedidos que entren desde ahora (en la API; ``neutro`` no
@@ -175,11 +175,16 @@ def _validar_memoria(cuerpo: dict) -> dict:
         if isinstance(s, bool) or not isinstance(s, int) or s < 0:
             raise ValueError(f"siembra {s!r}: va un entero >= 0")
         orden["siembra"] = s
+    if cuerpo.get("n") is not None:
+        s = cuerpo["n"]
+        if isinstance(s, bool) or not isinstance(s, int) or s < 1:
+            raise ValueError(f"n {s!r}: va un entero (de 16 al tope del arranque)")
+        orden["n"] = s
     if len(orden) == 2:
         raise ValueError(f"va beta (0 a {opciones.BETA_MAX}) y/o decaimiento "
                          "(tokens de vida media; 0 plano) por posicion, forma "
-                         f"({'/'.join(opciones.FORMAS)}), vida (tokens) y/o siembra "
-                         "(palabras del prompt) por tramo")
+                         f"({'/'.join(opciones.FORMAS)}), vida (tokens), siembra "
+                         "(palabras del prompt) y/o n (lugares en uso) por tramo")
     return orden
 
 

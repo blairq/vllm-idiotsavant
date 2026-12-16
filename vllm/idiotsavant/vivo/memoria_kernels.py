@@ -75,7 +75,7 @@ def registrar_kernel(req_ptr, ids_ptr, val_ptr, cand_ptr, vreq_ptr, P,
 def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                   cand_ptr, val_ptr, beta_ptr, dec_ptr, forma_ptr, vida_ptr,
                   ids_ptr, ult_ptr, punt_ptr, largo_ptr, cuentas_ptr, caidas_ptr,
-                  KMAX, P, N, NT, NG,
+                  n_ptr, KMAX, P, N, NT, NG,
                   TOPE: tl.constexpr, K: tl.constexpr, BLOCK_N: tl.constexpr,
                   BLOCK_P: tl.constexpr):
     i = tl.program_id(0)
@@ -89,6 +89,9 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
         t = tl.minimum(tl.maximum(tl.load(tramo_ptr + r).to(tl.int32), 0), NT - 1)
         offs = tl.arange(0, BLOCK_N)
         m = offs < N
+        # lugares en uso de este pedido (``n`` de la orden al entrar): los de mas
+        # quedan vacios
+        mu = offs < tl.load(n_ptr + r)
         wid = tl.load(ids_ptr + r * N + offs, mask=m, other=-1)
         wult = tl.load(ult_ptr + r * N + offs, mask=m, other=0)
         wpunt = tl.load(punt_ptr + r * N + offs, mask=m, other=0.0)
@@ -139,12 +142,12 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
             dv = (gi - 1 - wult).to(tl.float32)
             decaido = tl.where(vida > 0, wpunt * tl.exp2(-dv / tl.maximum(vida, 1e-6)),
                                1.0)
-            clave = tl.where(m & (wid < 0), -1.0, decaido)
-            clave = tl.where(m, clave, float("inf"))
+            clave = tl.where(mu & (wid < 0), -1.0, decaido)
+            clave = tl.where(mu, clave, float("inf"))
             minimo = tl.min(clave, 0)
-            reciente = tl.where(m & (clave == minimo), wult, 2147483647)
+            reciente = tl.where(mu & (clave == minimo), wult, 2147483647)
             s = tl.argmin(reciente, 0)
-            ocupado = tl.max((m & (offs == s) & (wid >= 0)).to(tl.int32), 0) > 0
+            ocupado = tl.max((mu & (offs == s) & (wid >= 0)).to(tl.int32), 0) > 0
             caidas += ((~hallada) & ocupado).to(tl.int64)
             sel = tl.where(hallada, hit, offs == s)
             wid = tl.where(sel, tok, wid)

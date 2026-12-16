@@ -52,6 +52,28 @@ herramienta acierta el 6,9 % de los rechazos y propone otra palabra en el 14,7 %
 los pasos aceptados; en pensamiento acierta 1,7 %. Además obliga a tocar el kernel
 del recorrido y a inventar el puntaje de la palabra que entra.
 
+Hecho y medido (15-12, engine de prueba, rama `borrador-vivo`; registro: fila 75 de
+`DECISIONES.md`):
+
+- Queda como pieza fija: `VLLM_Q4_VIVO_MEMORIA_N` (0 apagada; 32–2.048, el tope) la
+  prende; el tamaño en uso se baja en caliente con `"n"` en la orden `memoria`.
+  Arranca en β 0 y la lista vacía en cada pedido; `vivo_engine --lista N` la prende
+  con β plana 1/1/2 (pensamiento/respuesta/herramienta).
+- Lista de palabras distintas con la última aparición y un puntaje por palabra;
+  llena, sale la de menor puntaje decaído (a igual, la menos reciente). Kernels de
+  Triton para anotar (sin sincronizar) y para el empujón (salida temprana con β 0).
+- Costo con β 0, casos largos (entrada ≥ 5 mil, salida 2–3 mil tokens): +0,31 % por
+  paso (13,34 contra 13,30 ms).
+- Con β plana, en los mismos casos largos: +16 % de aceptados por paso (1,561 →
+  1,817) y +10 % tok/s (192 → 211), igual con N = 512 que con N = 2.048.
+- La forma `lista` (empujón proporcional al puntaje de repeticiones) salió peor que
+  la plana.
+- Siembra desde el prompt (las últimas palabras distintas del prompt al entrar el
+  pedido): queda en el código como opción, en 0 por defecto y sin usarse; el dueño
+  prefiere la lista vacía al empezar, sin ruido.
+- Falta: la medición por tamaño (n = 64, 128, 256 contra 512 y β 0) para fijar los
+  valores por defecto.
+
 ### Etapa 2 — Un decisor chico sobre la ventana
 
 En lugar del empujón igual para todas, una pieza entrenada que evalúa el estado del

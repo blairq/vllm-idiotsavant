@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Memoria corta del borrador (DFlash2-plus etapa 1, ``VLLM_Q4_VIVO_MEMORIA``).
+"""Memoria corta del borrador (DFlash2-plus etapa 1, ``VLLM_Q4_VIVO_MEMORIA_N``).
 
 Ventana por pedido de hasta N palabras DISTINTAS de lo emitido (y, con ``siembra``,
 de las ultimas del prompt), en la placa, en los dos rangos, indexada por la ranura del
@@ -127,11 +127,13 @@ def recortar(valores: list[float], nombre: str = "beta"
     return r, [j for j in range(len(v)) if r[j] != v[j]]
 
 
-def leer_orden(o: dict, posiciones: int) -> tuple[dict, dict]:
+def leer_orden(o: dict, posiciones: int,
+               tope: int = opciones.MEMORIA_N_MAX) -> tuple[dict, dict]:
     """De la orden ``memoria``: (valores nuevos por campo, lo recortado por campo).
-    ``beta``/``decaimiento`` por posicion, ``forma`` (``FORMAS``) y ``vida`` (tokens,
-    recorta a [0, ``VIDA_MAX``]) por tramo. ``ValueError`` si no hay ninguno o uno
-    esta mal."""
+    ``beta``/``decaimiento`` por posicion, ``forma`` (``FORMAS``), ``vida`` (tokens,
+    recorta a [0, ``VIDA_MAX``]), ``siembra`` y ``n`` (lugares en uso, de
+    ``MEMORIA_N_USO_MIN`` a ``tope``, fuera de rango rechazada) por tramo.
+    ``ValueError`` si no hay ninguno o uno esta mal."""
     nuevos: dict = {}
     recortados: dict = {}
     for k in CAMPOS:
@@ -157,9 +159,16 @@ def leer_orden(o: dict, posiciones: int) -> tuple[dict, dict]:
                              "del prompt; 0 sin siembra)")
         v = np.int32(min(x, opciones.MEMORIA_N_MAX))
         nuevos["siembra"], recortados["siembra"] = v, ([] if v == x else [0])
+    if o.get("n") is not None:
+        x = o["n"]
+        lo = opciones.MEMORIA_N_USO_MIN
+        if isinstance(x, bool) or not isinstance(x, int) or not lo <= x <= tope:
+            raise ValueError(f"n {x!r}: va un entero de {lo} a {tope} (el tope del "
+                             "arranque, VLLM_Q4_VIVO_MEMORIA_N)")
+        nuevos["n"], recortados["n"] = np.int32(x), []
     if not nuevos:
         raise ValueError("memoria: va beta y/o decaimiento (por posicion), forma, "
-                         "vida y/o siembra (por tramo)")
+                         "vida, siembra y/o n (por tramo)")
     return nuevos, recortados
 
 
@@ -195,6 +204,11 @@ class Memoria:
         self._sembradas = np.zeros(filas, np.int64)
         self.tabla_siembra = torch.zeros(2 * NT, dtype=torch.int32, device=dev)
         self.siembra = np.zeros(NT, np.int32)
+        # lugares en uso (orden ``n``, por tramo de entrada; por defecto el tope) y
+        # los del pedido de cada ranura
+        self.tabla_n = torch.zeros(2 * NT, dtype=torch.int32, device=dev)
+        self.n_uso = np.full(NT, n, np.int32)
+        self.n_req = torch.full((filas,), n, dtype=torch.int32, device=dev)
         self.punt = torch.zeros(filas, n, dtype=torch.float32, device=dev)
         self.largo = torch.zeros(filas, dtype=torch.int64, device=dev)
         self.tabla_beta = torch.zeros(2 * NT, P, dtype=torch.float32, device=dev)
@@ -231,6 +245,10 @@ class Memoria:
             return 0
         return int(min(self.siembra[min(max(tramo_, 0), NT - 1)], self.N))
 
+    def n_de(self, tramo_: int) -> int:
+        """Lugares en uso para un pedido que entra en ``tramo_`` (los dos grupos)."""
+        return int(min(self.n_uso[min(max(tramo_, 0), NT - 1)], self.N))
+
     def _cerrar_ranura(self, r: int) -> None:
         """Suma a ``lista`` lo del pedido que ocupaba la ranura (en la placa)."""
         g = int(self._grupo_ranura[r])
@@ -238,36 +256,40 @@ class Memoria:
             return
         palabras = (self.ids[r] >= 0).sum()
         fila = torch.stack([torch.ones_like(palabras), palabras,
-                            (palabras == self.N).to(palabras.dtype), self.caidas[r],
+                            (palabras == self.n_req[r]).to(palabras.dtype),
+                            self.caidas[r],
                             torch.full_like(palabras, int(self._sembradas[r]))])
         self.lista[g] += fila
         self._grupo_ranura[r] = -1
 
     def reiniciar(self, r: int, generados: Sequence[int] = (),
                   prompt: Sequence[int] = (), siembra: int = 0,
-                  grupo: int = -1) -> None:
+                  grupo: int = -1, n: int | None = None) -> None:
         """Ranura ``r`` vacia; ``generados``: lo ya emitido si vuelve de un desalojo
-        (quedan las ultimas N palabras distintas, puntaje 1); ``siembra``: ademas las
+        (quedan las ultimas n palabras distintas, puntaje 1); ``siembra``: ademas las
         ultimas palabras distintas de ``prompt`` (ver arriba). ``grupo``: el del
-        pedido que entra (para ``lista``; -1 no lo cuenta)."""
+        pedido que entra (para ``lista``; -1 no lo cuenta). ``n``: lugares en uso
+        del pedido (None: el tope N)."""
         self._cerrar_ranura(r)
+        n_r = self.N if n is None else max(1, min(int(n), self.N))
         self.ids[r] = -1
         self.ult[r] = VACIO
         self.punt[r] = 0.0
         self.cand_req[r] = -1
         self.caidas[r] = 0
+        self.n_req[r] = n_r
         gen = list(generados)
         self.largo[r] = len(gen)
         ultima: dict[int, int] = {}
         for i in range(len(gen) - 1, -1, -1):
-            if len(ultima) == self.N:
+            if len(ultima) == n_r:
                 break
             ultima.setdefault(int(gen[i]), i)
         sembradas = 0
         if siembra > 0:
             n_p = len(prompt)
             for i in range(n_p - 1, -1, -1):
-                if sembradas == siembra or len(ultima) == self.N:
+                if sembradas == siembra or len(ultima) == n_r:
                     break
                 t = int(prompt[i])
                 if t >= opciones.ESPECIALES or t < 0 or t in ultima:
@@ -309,7 +331,7 @@ class Memoria:
             idx_mapping, smp, smp.stride(0), num_muestreados, grupo_req, tramo_req,
             self.cand_req, self.val_req, self.beta_req, self.dec_req, self.forma_req,
             self.vida_req, self.ids, self.ult, self.punt, self.largo, self.cuentas,
-            self.caidas,
+            self.caidas, self.n_req,
             min(smp.shape[1], self.P), self.P, self.N, NT, NG, TOPE=TOPE, K=K,
             BLOCK_N=self._bloque_n, BLOCK_P=self._bloque_p, num_warps=4)
 
@@ -350,6 +372,7 @@ class Memoria:
                     [1, int(hit.any()), int(en16), int(con_beta), int(por_beta)])
             self.cand_req[r, :, 0] = -1
             caidas = 0
+            en_uso = torch.arange(self.N, device=wid.device) < int(self.n_req[r])
             for j in range(ns):
                 tok, gi = int(smp[i][j]), largo + j
                 hit = wid == tok
@@ -363,8 +386,9 @@ class Memoria:
                     dec_ = (wpunt * torch.exp2(-dv / vida.clamp(min=1e-6))
                             if vida > 0 else torch.ones_like(wpunt))
                     clave = torch.where(wid < 0, -1.0, dec_)
-                    reciente = torch.where(clave == clave.min(), wult.to(torch.int64),
-                                           2 ** 31 - 1)
+                    clave = torch.where(en_uso, clave, float("inf"))
+                    reciente = torch.where(en_uso & (clave == clave.min()),
+                                           wult.to(torch.int64), 2 ** 31 - 1)
                     s = int(torch.argmin(reciente))
                     if int(wid[s]) >= 0:
                         caidas += 1
@@ -475,7 +499,7 @@ class Memoria:
 
     def host(self) -> dict[str, np.ndarray]:
         return {"beta": self.beta, "decaimiento": self.dec, "forma": self.forma,
-                "vida": self.vida, "siembra": self.siembra}
+                "vida": self.vida, "siembra": self.siembra, "n": self.n_uso}
 
     def guardar(self) -> tuple:
         return tuple(v.copy() for v in self.host().values())
@@ -490,6 +514,7 @@ class Memoria:
         self.forma[:] = DECAE
         self.vida[:] = 0.0
         self.siembra[:] = 0
+        self.n_uso[:] = self.N
 
     def subir(self) -> None:
         self.tabla_beta[:NT].copy_(torch.from_numpy(self.beta))
@@ -498,6 +523,7 @@ class Memoria:
         self.tabla_vida[:NT].copy_(torch.from_numpy(self.vida))
         # siembra: solo para la suma y el espejo (se usa en el host, en reiniciar)
         self.tabla_siembra[:NT].copy_(torch.from_numpy(self.siembra))
+        self.tabla_n[:NT].copy_(torch.from_numpy(self.n_uso))
 
     def espejo_ok(self) -> bool:
         ok = True
@@ -508,24 +534,27 @@ class Memoria:
         return bool(ok)
 
     @staticmethod
-    def _foto(beta, dec, forma, vida, siembra) -> dict:
+    def _foto(beta, dec, forma, vida, siembra, n) -> dict:
         return {"beta_tramo": [[float(x) for x in f] for f in beta],
                 "decaimiento_tramo": [[float(x) for x in f] for f in dec],
                 "forma_tramo": [FORMAS[int(x)] for x in forma],
                 "vida_tramo": [float(x) for x in vida],
-                "siembra_tramo": [int(x) for x in siembra]}
+                "siembra_tramo": [int(x) for x in siembra],
+                "n_tramo": [int(x) for x in n]}
 
     def foto(self) -> dict:
-        return self._foto(self.beta, self.dec, self.forma, self.vida, self.siembra)
+        return self._foto(self.beta, self.dec, self.forma, self.vida, self.siembra,
+                          self.n_uso)
 
     def foto_neutra(self) -> dict:
         return self._foto(np.zeros_like(self.beta), np.zeros_like(self.dec),
                           np.full_like(self.forma, DECAE), np.zeros_like(self.vida),
-                          np.zeros_like(self.siembra))
+                          np.zeros_like(self.siembra),
+                          np.full_like(self.n_uso, self.N))
 
     def tablas(self) -> tuple[torch.Tensor, ...]:
         return (self.tabla_beta, self.tabla_dec, self.tabla_forma, self.tabla_vida,
-                self.tabla_siembra)
+                self.tabla_siembra, self.tabla_n)
 
     def resumen(self) -> dict:
         """Cuentas por grupo y tramo (sumadas las posiciones) y por posicion
@@ -544,11 +573,12 @@ class Memoria:
         cerrados = self.lista.cpu().numpy()
         palabras = (self.ids >= 0).sum(1).cpu().numpy()
         caidas = self.caidas.cpu().numpy()
+        n_req = self.n_req.cpu().numpy()
         out["lista"] = {"campos": list(LISTA)}
         for gi, gn in enumerate(opciones.GRUPOS):
             sel = np.flatnonzero(self._grupo_ranura == gi)
             abiertos = [len(sel), int(palabras[sel].sum()),
-                        int((palabras[sel] == self.N).sum()),
+                        int((palabras[sel] == n_req[sel]).sum()),
                         int(caidas[sel].sum()), int(self._sembradas[sel].sum())]
             out["lista"][gn] = {"cerrados": [int(x) for x in cerrados[gi]],
                                 "abiertos": abiertos}
@@ -584,7 +614,7 @@ def _memoria() -> Memoria:
 
     v = control.actual()
     if v is None or v.mem is None:
-        raise RuntimeError("VLLM_Q4_VIVO_MEMORIA: la cabeza del borrador corre antes "
+        raise RuntimeError("VLLM_Q4_VIVO_MEMORIA_N: la cabeza del borrador corre antes "
                            "de que exista la memoria corta")
     return v.mem
 
@@ -628,7 +658,7 @@ def top_k(spec, proc, lm_head, h: torch.Tensor, k: int):
     int64 y valores fp32), con el empujon de la memoria."""
     global _primera
     if k != K:
-        raise RuntimeError(f"VLLM_Q4_VIVO_MEMORIA: {k} candidatos (van {K})")
+        raise RuntimeError(f"VLLM_Q4_VIVO_MEMORIA_N: {k} candidatos (van {K})")
     mem = _memoria()
     if _primera:
         _primera = False

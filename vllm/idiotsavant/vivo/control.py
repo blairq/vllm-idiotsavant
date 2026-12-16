@@ -391,7 +391,8 @@ class Vivo:
         self.minp_req[req_index] = 1.0
         if self.mem is not None:
             self.mem.reiniciar(req_index, ids[prompt_len:], prompt=ids[:prompt_len],
-                               siembra=self.mem.siembra_de(g, t), grupo=g)
+                               siembra=self.mem.siembra_de(g, t), grupo=g,
+                               n=self.mem.n_de(t))
         self.grupo_np[req_index] = g
         sp = sampling_params
         extra = getattr(sp, "extra_args", None) or {}
@@ -1081,10 +1082,11 @@ class Vivo:
             mem = self.mem
             if mem is None or not _memoria_instalada():
                 raise Rechazo("memoria: la memoria corta no esta instalada "
-                              "(VLLM_Q4_VIVO_MEMORIA=1 con el borrador DFlash2)")
+                              "(VLLM_Q4_VIVO_MEMORIA_N=N con el borrador "
+                              "DFlash2)")
             ts = self._tramos(o)
             try:
-                nuevos, recortados = memoria.leer_orden(o, self.P)
+                nuevos, recortados = memoria.leer_orden(o, self.P, mem.N)
             except ValueError as e:
                 raise Rechazo(str(e)) from None
             host = mem.host()

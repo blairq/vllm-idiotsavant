@@ -343,7 +343,7 @@ def top_k(proc, lm_head, hidden_states: torch.Tensor, k: int):
             return EMPUJE(proc, lm_head, hidden_states, k)
         return proc.get_top_k_tokens(lm_head, hidden_states, k)
     if EMPUJE is not None:
-        raise RuntimeError("VLLM_Q4_VIVO_MEMORIA: no con el vocabulario recortado")
+        raise RuntimeError("VLLM_Q4_VIVO_MEMORIA_N: no con el vocabulario recortado")
     from vllm.distributed import tensor_model_parallel_all_gather
     from vllm.model_executor.layers.logits_processor import _topk
 

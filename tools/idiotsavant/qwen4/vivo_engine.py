@@ -348,13 +348,11 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
     if a.tokens:
         env["Q4_BORRADOR_TOKENS"] = str(a.tokens)
     p.anotar(f"tokens       del borrador {a.tokens or 'los del compose (5)'}")
-    env.pop("Q4_VIVO_MEMORIA", None)
     env.pop("Q4_VIVO_MEMORIA_N", None)
     if a.memoria:
-        env["Q4_VIVO_MEMORIA"] = "1"
         env["Q4_VIVO_MEMORIA_N"] = str(a.memoria)
-    que = f"ventana de {a.memoria} tokens" if a.memoria else "apagada"
-    p.anotar(f"memoria      {que} (VLLM_Q4_VIVO_MEMORIA del compose)")
+    que = f"lista de hasta {a.memoria} palabras" if a.memoria else "apagada"
+    p.anotar(f"memoria      {que} (VLLM_Q4_VIVO_MEMORIA_N del compose)")
     r = subprocess.run([ai(), "up", *ENGINE], capture_output=True, text=True,
                        timeout=300, cwd="/home/usuario/Proyectos/ai", env=env)
     texto = "\n".join(x for x in (r.stdout + r.stderr).splitlines()
@@ -712,10 +710,27 @@ def cuerpos(a: argparse.Namespace, neutros: bool = False) -> list[tuple[str, dic
     return out
 
 
+BETA_LISTA = (1.0, 1.0, 2.0)   # beta plana por tramo de ``--lista``
+
+
+def ordenes_lista(p: Panel, k: str, n: int, P: int | None = None) -> None:
+    """``--lista N``: la memoria corta prendida de una vez en el grupo vivo: ``n``
+    lugares en uso, beta plana ``BETA_LISTA`` (pensamiento/respuesta/herramienta, en
+    todas las posiciones) y siembra 0 (lista vacia al empezar cada pedido)."""
+    if P is None:
+        P = int(http("/vivo/estado", k)["posiciones"])
+    for t, b in enumerate(BETA_LISTA):
+        orden(p, k, "memoria", {"tramos": [t], "beta": [b] * P})
+    orden(p, k, "memoria", {"tramos": [0, 1, 2], "forma": "plana", "siembra": 0,
+                            "n": int(n)})
+
+
 def poner_ordenes(p: Panel, k: str, a: argparse.Namespace) -> None:
     """Las ordenes de ``--tau``, ``--minp`` y beta al grupo vivo; si una se corta,
     neutro."""
     try:
+        if getattr(a, "lista", None):
+            ordenes_lista(p, k, a.lista)
         for tipo, cuerpo in cuerpos(a):
             orden(p, k, tipo, cuerpo, "vivo_engine opencode")
     except (SystemExit, Exception):
@@ -1245,6 +1260,65 @@ def fase_siembra(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
     return malos
 
 
+def fase_tamanos(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
+                 P: int, N: int) -> int:
+    """Casos largos (``CASOS_MEMORIA``, ``--pedidos`` ids del grupo vivo, mismas
+    semillas que las otras fases) con ``--lista n`` (beta plana, siembra 0, lista
+    vacia al empezar) para cada n de ``--tamanos``, sin reiniciar (n en caliente,
+    hasta el tope N del arranque). Filas ``aceptados``, ``por tramo`` y ``lista``
+    por tamano, guardado en ``memoria_n_<n>.json``, y la tabla contra beta 0
+    (``memoria_con.json``) y las pasadas con beta de ``memoria_beta_<N>.json``."""
+    tamanos = [int(x) for x in a.tamanos.split(",") if x.strip()]
+    if not tamanos or any(not 16 <= n <= N for n in tamanos):
+        raise SystemExit(f"--tamanos {a.tamanos!r}: enteros de 16 a {N}")
+    malos = 0
+    for n in tamanos:
+        p.etapa(f"n {n}", 300)
+        orden(p, k, "neutro", {})
+        ordenes_lista(p, k, n, P)
+        est = http("/vivo/estado", k)
+        p.anotar(f"ordenes      n {n}: n {json.dumps(est.get('n_tramo'))} beta "
+                 f"{json.dumps(est.get('beta_tramo'))} siembra "
+                 f"{json.dumps(est.get('siembra_tramo'))}")
+        antes = est["memoria"]
+        t = tanda(p, k, {"vivo": viv}, CASOS_MEMORIA, f"n {n}", por_pedido=True)
+        orden(p, k, "neutro", {})
+        despues = http("/vivo/estado", k)["memoria"]
+        _guardar(SALIDA / f"memoria_n_{n}.json", t)
+        malos += sum(1 for v in t.values() if v["mal"])
+        m = _medida(t, lambda x: True)
+        p.anotar(f"aceptados    n {n}: {m['acept_paso']:.3f} por paso, "
+                 f"{m['tok_s']:.1f} tok/s, {m['tokens']} tokens")
+        p.anotar(f"por tramo    n {n}: {_por_tramo(t, 'vivo')}")
+        li = _lista(antes, despues, "vivo")
+        pedidos = max(li.get("pedidos", 0), 1)
+        p.anotar(f"lista        n {n}: {li.get('pedidos', 0)} pedidos, palabras al "
+                 f"cerrar {li.get('palabras', 0) / pedidos:.0f} por pedido, llenas "
+                 f"{li.get('llenas', 0)}, caidas {li.get('caidas', 0)}")
+    series = {"beta 0": _leer(MEMORIA_CON)}
+    for ruta in sorted(SALIDA.glob("memoria_beta_*.json")):
+        series[f"N={ruta.stem.rsplit('_', 1)[1]}"] = _leer(ruta)
+    for n in tamanos:
+        series[f"n={n}"] = _leer(SALIDA / f"memoria_n_{n}.json")
+    comunes = None
+    for s in series.values():
+        ks = {x for x in s if x[0] == "vivo"}
+        comunes = ks if comunes is None else comunes & ks
+    comunes = comunes or set()
+    p.anotar(f"tabla        {len(comunes)} pedidos comunes a {list(series)}")
+    base = _medida({x: v for x, v in series["beta 0"].items() if x in comunes},
+                   lambda x: True)
+    for nombre, s in series.items():
+        s = {x: v for x, v in s.items() if x in comunes}
+        m = _medida(s, lambda x: True)
+        da = (100 * (m["acept_paso"] / base["acept_paso"] - 1)
+              if base["acept_paso"] else 0.0)
+        dt = 100 * (m["tok_s"] / base["tok_s"] - 1) if base["tok_s"] else 0.0
+        p.anotar(f"tabla        {nombre}: {m['acept_paso']:.3f} aceptados por paso "
+                 f"({da:+.1f} %), {m['tok_s']:.1f} tok/s ({dt:+.1f} %)")
+    return malos + (0 if comunes else 1)
+
+
 def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     """Memoria corta en el engine (pedidos de a uno, ids fijos por grupo, misma
     semilla; casos largos de ``vivo_carga.casos_largos``: contexto de agente >= 5
@@ -1293,6 +1367,11 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
         raise SystemExit("--fase con va con el engine subido con --memoria N")
     N = int(est["memoria"].get("N"))
     p.anotar(f"memoria      {N} palabras de ventana; beta {est.get('beta_tramo')}")
+    if a.fase == "tamanos":
+        malos = fase_tamanos(a, p, k, viv, P, N)
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
+        return
     if a.fase == "siembra":
         malos = fase_siembra(a, p, k, viv, P)
         if malos:
@@ -1863,7 +1942,7 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     # tau y multiplicador de min_p del grupo vivo por tramo antes de la sesion (el
     # control queda en 1); al final, neutro
     beta = bool(a.beta or a.decaimiento or a.forma or a.vida
-                or a.siembra is not None)
+                or a.siembra is not None or a.lista)
     tocar = bool(a.tau or a.minp or beta)
     alternar = int(a.alternar_minutos or 0)
     if alternar and not tocar:
@@ -2329,7 +2408,15 @@ def main() -> None:
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
                                      "opencode", "actuadores", "guardia", "clave",
                                      "cortar", "memoria"))
-    ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta", "siembra"),
+    ap.add_argument("--tamanos", default="64,128,256",
+                    help="memoria --fase tamanos: lugares en uso de la lista a medir "
+                         "(orden n en caliente, hasta el tope del arranque)")
+    ap.add_argument("--lista", type=int,
+                    help="opencode: la memoria corta prendida de una vez en el grupo "
+                         "vivo: n lugares, beta plana 1/1/2 por tramo, siembra 0 (al "
+                         "final, neutro)")
+    ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta", "siembra",
+                                       "tamanos"),
                     default="con",
                     help="memoria: con (engine con --memoria; primero), hoy (engine "
                          "sin la memoria, la referencia y la comparacion), comparar "
@@ -2411,7 +2498,7 @@ def main() -> None:
     ap.add_argument("--beta", action="append",
                     help="opencode: empujon de la memoria corta a las palabras de la "
                          "ventana, grupo vivo, TRAMO=b0,...,bP-1 (0 a 8; repetible; "
-                         "al final, 0; pide VLLM_Q4_VIVO_MEMORIA)")
+                         "al final, 0; pide VLLM_Q4_VIVO_MEMORIA_N)")
     ap.add_argument("--decaimiento", action="append",
                     help="opencode: vida media en tokens del empujon por distancia, "
                          "TRAMO=d0,...,dP-1 (0 plano)")

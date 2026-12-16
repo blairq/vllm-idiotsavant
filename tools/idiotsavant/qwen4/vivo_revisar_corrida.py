@@ -66,7 +66,7 @@ def opcionales_minp(p: int) -> dict:
 
 
 def opcionales_memoria(p: int) -> dict:
-    """Memoria corta del borrador (solo con VLLM_Q4_VIVO_MEMORIA): w sumado a cada
+    """Memoria corta del borrador (solo con VLLM_Q4_VIVO_MEMORIA_N): w sumado a cada
     candidato y, en capturas anteriores al cambio de costo, el 16.o valor sin
     empujon de cada posicion (``mem_umbral``, opcional)."""
     return {"mem_beta": ((p, K), "<f4"), "mem_umbral": ((p,), "<f4")}

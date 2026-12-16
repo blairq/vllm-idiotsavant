@@ -1714,7 +1714,6 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
     assert apagada.mem is None
     assert "rechazo" in apagada.aplicar({"tipo": "memoria", "tramos": [0],
                                          "beta": [1.0] * P})
-    monkeypatch.setenv("VLLM_Q4_VIVO_MEMORIA", "1")
     monkeypatch.setenv("VLLM_Q4_VIVO_MEMORIA_N", str(N))
     rangos = [control.Vivo(4, torch.device("cpu"), r, _borrador_falso(p=P), None)
               for r in (0, 1)]
@@ -1877,7 +1876,27 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
     assert m0.ventana(1)[0] == [13, 12, 14, 15] and m0.ventana(2)[0] == []
     for a_ in ("ids", "ult", "punt"):   # las ranuras 1 y 2, iguales en los dos
         assert torch.equal(getattr(m0, a_)[1:3], getattr(rangos[1].mem, a_)[1:3]), a_
+    # n en caliente: los pedidos que entran despues usan esos lugares (los dos
+    # grupos); fuera de [16, N] rechazada; con suma y deshacer
+    assert [int(x) for x in m0.n_req[1:3]] == [N, N]
+    for malo in (15, N + 1, 20.0, True):
+        o = {"tipo": "memoria", "tramos": [0], "n": malo}
+        assert "rechazo" in a_los_dos(o), malo
+    suma_n = rangos[0].suma()
+    r = a_los_dos({"tipo": "memoria", "tramos": [0, 1, 2], "n": 20, "id": "n1"})
+    assert r["tablas"]["n_tramo"] == [20] * NT
+    assert rangos[0].suma() != suma_n and rangos[0].suma() == rangos[1].suma()
+    for v in rangos:
+        v.agregar(1, viv1, [11, 12], 2, _sp())
+        v.agregar(2, con, [11, 12], 2, _sp())
+    assert [int(x) for x in m0.n_req[1:3]] == [20, 20]
+    assert [int(x) for x in rangos[1].mem.n_req[1:3]] == [20, 20]
+    for v in rangos:
+        assert v.deshacer("n1")["deshecho"] is True
+    assert rangos[0].suma() == suma_n and m0.n_uso.tolist() == [N] * NT
+    a_los_dos({"tipo": "memoria", "tramos": [0, 1, 2], "n": 20})
     r = a_los_dos({"tipo": "neutro"})
+    assert r["tablas"]["n_tramo"] == [N] * NT
     assert r["despues"]["beta_tramo"] == [[0.0] * P] * NT
     assert r["despues"]["forma_tramo"] == ["decae"] * NT
     assert r["tablas"]["vida_tramo"] == [0.0] * NT
@@ -1895,7 +1914,8 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
                  {"tramo": 0, "beta": []}, {"tramo": 0, "beta": [True]},
                  {"tramo": 0, "forma": "x"}, {"tramo": 0, "vida": -2},
                  {"tramo": 0, "vida": True}, {"tramo": 0, "siembra": -1},
-                 {"tramo": 0, "siembra": 1.5}):
+                 {"tramo": 0, "siembra": 1.5}, {"tramo": 0, "n": 0},
+                 {"tramo": 0, "n": 2.0}):
         with pytest.raises(ValueError):
             rutas.ORDENES["memoria"](malo)
     fila(f"vivo memoria ok  N={N} P={P}: ventana = ultimas palabras distintas de lo "
@@ -1903,6 +1923,42 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
          "puntaje; vuelta de un desalojo; cuentas aceptada/rechazo (emitidas, en "
          "ventana, en 16, con beta, cota de por beta); beta, decaimiento, forma y vida "
          "con recorte, deshacer y neutro")
+
+
+def test_memoria_un_parametro(monkeypatch):
+    """Guarda de DECISIONES (lista de lo emitido en la cabeza del DFlash2): UN
+    parametro de arranque la prende y le da el tope (``VLLM_Q4_VIVO_MEMORIA_N``: 0
+    o sin definir, apagada; 32-2048), pide ``VLLM_Q4_VIVO``; arranca con beta 0,
+    siembra 0 y n = tope, y el control sin empujon."""
+    import importlib
+
+    from vllm.idiotsavant.vivo import memoria, opciones
+
+    monkeypatch.setenv("VLLM_Q4_VIVO", "1")
+    monkeypatch.delenv("VLLM_Q4_VIVO_MEMORIA_N", raising=False)
+    assert opciones.memoria() == 0
+    monkeypatch.setenv("VLLM_Q4_VIVO_MEMORIA_N", "0")
+    assert opciones.memoria() == 0
+    monkeypatch.setenv("VLLM_Q4_VIVO_MEMORIA_N", "512")
+    assert opciones.memoria() == 512
+    for malo in ("8", "4096"):
+        monkeypatch.setenv("VLLM_Q4_VIVO_MEMORIA_N", malo)
+        with pytest.raises(ValueError):
+            opciones.memoria()
+    monkeypatch.setenv("VLLM_Q4_VIVO_MEMORIA_N", "512")
+    monkeypatch.setenv("VLLM_Q4_VIVO", "0")
+    with pytest.raises(ValueError):
+        opciones.memoria()
+    envs = importlib.import_module("vllm.envs")
+    assert "VLLM_Q4_VIVO_MEMORIA" not in envs.environment_variables
+    m = memoria.Memoria(4, 3, 512, torch.device("cpu"))
+    assert m.foto() == m.foto_neutra()
+    assert m.foto()["n_tramo"] == [512] * memoria.NT
+    assert not m.beta.any() and not m.siembra.any()
+    assert m.siembra_de(opciones.CONTROL, 0) == 0
+    fila("vivo memoria un parametro ok  VLLM_Q4_VIVO_MEMORIA_N: 0 apagada, 32-2048 "
+         "prendida con ese tope, pide VLLM_Q4_VIVO; arranca en beta 0, siembra 0, n = "
+         "tope")
 
 
 def test_memoria_siembra_y_lista():
@@ -2001,9 +2057,11 @@ def test_memoria_kernels_interprete():
     prompt = torch.randint(0, V, (60,), generator=g).tolist() + [248046]
     for m_ in (ref, ker):
         m_.reiniciar(0, [], prompt=prompt, siembra=20, grupo=0)
+        # el pedido 2 con 12 lugares en uso (orden n en caliente)
+        m_.reiniciar(2, [], grupo=0, n=12)
 
     def igual(paso):
-        for a in ("ids", "ult", "largo", "cuentas", "cand_req", "caidas"):
+        for a in ("ids", "ult", "largo", "cuentas", "cand_req", "caidas", "n_req"):
             assert torch.equal(getattr(ref, a), getattr(ker, a)), (paso, a)
         assert torch.allclose(ref.punt, ker.punt, rtol=1e-5, atol=0.0), paso
 
@@ -2025,6 +2083,9 @@ def test_memoria_kernels_interprete():
     assert int(ref.cuentas[..., 4].sum()) > 0 and int(ref.cuentas[..., 1].sum()) > 0
     assert int((ref.ids[:4] >= 0).sum(1).max()) == N     # hubo desalojos
     assert int(ref.caidas.sum()) > 0
+    # el pedido 2 no pasa de sus 12 lugares (los demas, vacios) y desalojo
+    assert int((ref.ids[2] >= 0).sum()) == 12 and bool((ref.ids[2, 12:] == -1).all())
+    assert int(ref.caidas[2]) > 0
 
     # empujar: logits float32 (el kernel no depende del tipo); filas de los pedidos
     # 0 y 2, uno sin beta (1) y relleno (R x P filas, como en la cabeza)
