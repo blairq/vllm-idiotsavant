@@ -14,13 +14,16 @@ Ciclo:
 2. con las ultimas ``--ventana`` filas junta las posiciones verificadas del grupo
    vivo (j < min(ns, nb), con la p del Qwen4 registrada; -inf = p 0) de pedidos con
    identificador (las de pedido -1 se dejan y se cuentan) y aparta por pedido los
-   mas recientes (``--apartar``) para comparar;
+   mas recientes (``--apartar``) para comparar, o el final de cada pedido si asi
+   quedarian menos de ``--min-pedidos`` pedidos o mas del 40 % de la ventana;
 3. entrena con la aceptacion esperada sum_k min(p_k, q_k), reproduciendo el orden
    del servicio: ``s' = s + tau_j T clip(g, -G, G)`` (g antes de penalizaciones; G
    el tope de la fila o el del engine), penalizaciones (repeticion multiplicativa,
    frecuencia, presencia; la cuenta suma lo que el recorrido ya eligio antes de j),
    filtros (min_p por j, top_k, top_p sobre s'/T) y q = softmax(s'' / (T tau_j));
-   sigue desde los pesos anteriores. Con verificacion por bloque, sum_k min(p, q)
+   parte de la capa en servicio (de cero sin capa en servicio); ``--filtro-gradiente``
+   y ``--mezcla`` entrenan gemelas con los mismos lotes (fila ``ciclo N gemelas``).
+   Con verificacion por bloque, sum_k min(p, q)
    es una aproximacion de la aceptacion real;
 4. compara en lo apartado la aceptacion esperada de los pesos nuevos contra la de
    los que estan en servicio (recalculada con sus pesos; la g capturada se usa de
@@ -88,6 +91,11 @@ from vivo.reproducir import dif_pareada  # noqa: E402
 # indices de ``tramo`` en la captura (``vllm/idiotsavant/vivo/opciones.TRAMOS``)
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
 MARGEN_VIVO = 0.002
+# ``--mezcla auto``: el termino de -sum p log q suma esta fraccion del empuje
+# (norma del gradiente) de la aceptacion, medida en la ventana cada ciclo
+MEZCLA_FRACCION = 0.1
+# apartar pedidos enteros no puede llevarse mas que esta fraccion de la ventana
+APARTAR_MAX = 0.4
 
 RAIZ_REPO = pathlib.Path(__file__).resolve().parents[4]
 
@@ -266,15 +274,41 @@ def _tomar(pos: dict, sel) -> dict:
     return {k: v[sel] for k, v in pos.items()}
 
 
+def apartar_modo(pos: dict, frac: float, min_pedidos: int = 0) -> str:
+    """"pedidos enteros" o "final de cada pedido": este ultimo cuando apartar
+    pedidos enteros daria menos de ``min_pedidos`` pedidos (round(frac * n)) o se
+    llevaria mas de ``APARTAR_MAX`` de las posiciones de la ventana."""
+    u = np.unique(pos["pedido"])
+    if min_pedidos and int(round(frac * len(u))) < min_pedidos:
+        return "final de cada pedido"
+    _, ap = _apartar_pedidos(pos, frac)
+    if len(ap) and ap.mean() > APARTAR_MAX:
+        return "final de cada pedido"
+    return "pedidos enteros"
+
+
+def _apartar_pedidos(pos: dict, frac: float) -> tuple[np.ndarray, np.ndarray]:
+    ped = pos["pedido"]
+    u, inv = np.unique(ped, return_inverse=True)
+    if len(u) < 2:
+        return np.zeros(len(ped), bool), np.ones(len(ped), bool)
+    ultimo = np.zeros(len(u), np.int64)
+    np.maximum.at(ultimo, inv, pos["orden"])
+    k = max(1, int(round(frac * len(u))))
+    recientes = set(u[np.argsort(ultimo)[-k:]].tolist())
+    ap = np.isin(ped, list(recientes))
+    return ~ap, ap
+
+
 def apartar(pos: dict, frac: float, min_pedidos: int = 0
             ) -> tuple[np.ndarray, np.ndarray]:
     """(entrenar, apartadas): los pedidos mas recientes (por su ultima fila) van
-    apartados, al menos uno; el resto a entrenar. Con menos de ``2 * min_pedidos``
-    pedidos distintos, en cambio, el final de cada pedido: sus ultimas
+    apartados, al menos uno; el resto a entrenar. En el modo «final de cada
+    pedido» (``apartar_modo``), en cambio, el final de cada pedido: sus ultimas
     round(frac * filas) filas (por orden de captura; una fila no se parte)."""
     ped = pos["pedido"]
     u, inv = np.unique(ped, return_inverse=True)
-    if min_pedidos and len(u) < 2 * min_pedidos:
+    if apartar_modo(pos, frac, min_pedidos) == "final de cada pedido":
         ap = np.zeros(len(ped), bool)
         for i in range(len(u)):
             m_ = inv == i
@@ -284,14 +318,7 @@ def apartar(pos: dict, frac: float, min_pedidos: int = 0
                 ap |= m_ & (pos["orden"] > filas[-k - 1] if k < len(filas)
                             else m_)
         return ~ap, ap
-    ultimo = np.zeros(len(u), np.int64)
-    np.maximum.at(ultimo, inv, pos["orden"])
-    k = max(1, int(round(frac * len(u))))
-    if len(u) < 2:
-        return np.zeros(len(ped), bool), np.ones(len(ped), bool)
-    recientes = set(u[np.argsort(ultimo)[-k:]].tolist())
-    ap = np.isin(ped, list(recientes))
-    return ~ap, ap
+    return _apartar_pedidos(pos, frac)
 
 
 # --- pesos ---------------------------------------------------------------------------
@@ -462,11 +489,215 @@ def aceptacion(pos: dict, g: np.ndarray) -> np.ndarray:
 # --- entrenamiento (torch) -----------------------------------------------------------
 
 
+# Recorte que deja pasar la derivada hacia adentro (``--filtro-gradiente``): el
+# valor es el de siempre; con g fuera del tope, la derivada pasa solo si el paso
+# (en contra del gradiente) la acerca al tope.
+_RECORTE = None
+
+
+def _recorte(g, G, pasa: bool):
+    import torch
+
+    if not pasa:
+        return torch.maximum(torch.minimum(g, G), -G)
+    global _RECORTE
+    if _RECORTE is None:
+        class Recorte(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, g_, G_):
+                ctx.save_for_backward(g_, G_)
+                return torch.maximum(torch.minimum(g_, G_), -G_)
+
+            @staticmethod
+            def backward(ctx, d):
+                g_, G_ = ctx.saved_tensors
+                adentro = ((g_.abs() < G_) | ((g_ >= G_) & (d > 0))
+                           | ((g_ <= -G_) & (d < 0)))
+                return d * adentro, None
+
+        _RECORTE = Recorte
+    return _RECORTE.apply(g, G)
+
+
+def margen_al_corte(x: np.ndarray, queda: np.ndarray) -> tuple[np.ndarray,
+                                                               np.ndarray]:
+    """(margen [M, 16], filas con algo filtrado [M]): x - corte en unidades de s/T,
+    con el corte a mitad de camino entre el menor x que pasa los filtros y el
+    mayor que no (min_p, top_k y top_p dejan pasar los de x mas alto)."""
+    with np.errstate(invalid="ignore"):
+        kmin = np.where(queda, x, np.inf).min(1)
+        fmax = np.where(queda, -np.inf, x).max(1)
+        hay = np.isfinite(fmax)
+        corte = np.where(hay, (kmin + fmax) / 2, 0.0)
+    return (x - corte[:, None]).astype(np.float32), hay
+
+
+def ancho_filtro(pos: dict, pesos: dict | None, parte: int = 8192) -> dict:
+    """El ancho de la relajacion del filtro, de la ventana: el desvio del margen al
+    corte (``margen_al_corte``, en s/T) de los candidatos filtrados con p > 0, con
+    la g de la partida."""
+    ms = []
+    for i in range(0, len(pos["p"]), parte):
+        b = _tomar(pos, slice(i, i + parte))
+        esc = (b["tau"] * b["temp"]).astype(np.float32)
+        s1 = (b["s"] + esc[:, None] * g_de(pesos, b)).astype(np.float32)
+        sp = B.penalizar(s1, b["flag"], b["n"], b["rep"], b["frec"], b["pres"])
+        sf = B.filtrar(sp, b["temp"], b["top_k"], b["top_p"], b["min_p"])
+        queda = np.isfinite(sf)
+        m, hay = margen_al_corte(sp / b["temp"][:, None], queda)
+        ms.append(m[~queda & hay[:, None] & (b["p"] > 0)])
+    m = np.concatenate(ms) if ms else np.zeros(0, np.float32)
+    ancho = float(m.std()) if len(m) > 1 else 0.0
+    return {"ancho": ancho if ancho > 0 else 1.0, "n": int(len(m)),
+            "medido": bool(ancho > 0),
+            "p50": float(np.median(m)) if len(m) else None}
+
+
+def r_fijo(pesos: dict, pos: dict, parte: int = 8192) -> np.ndarray:
+    """``--estado-fijo``: r = relu(A h + a) [M, E] de todas las posiciones, una vez
+    por ciclo."""
+    out = [FMT.estado_r(pesos, FMT.h_float32(pos["h"][i:i + parte]))
+           for i in range(0, len(pos["p"]), parte)]
+    return (np.concatenate(out) if out else np.zeros((0, pesos["A"].shape[0]))
+            ).astype(np.float32)
+
+
+def _adelante(W: dict, b: dict, pliegue: dict, se: float, sh: float, op: dict,
+              rb=None, t: dict | None = None):
+    """(aceptacion [B], -sum_k p log q sin filtrar [B] o None, peso [B] o None):
+    el mismo orden que ``log_q``. ``op``: ``ancho`` (None: solo la mascara dura),
+    ``tope_pasa``, ``mezcla``; ``rb``: r fijo del lote (``--estado-fijo``)."""
+    import torch
+
+    def marca(clave, t0):
+        if t is not None:
+            t[clave] = t.get(clave, 0.0) + time.perf_counter() - t0
+        return time.perf_counter()
+
+    t0 = time.perf_counter()
+    z = torch.from_numpy(z_base(b))
+    hb = None
+    if "Q" in W or ("A" in W and rb is None):
+        hb = torch.from_numpy(h_de(b))
+    t0 = marca("convertir", t0)
+    if rb is not None:
+        r = torch.from_numpy(rb)
+        z = torch.cat([z, r[:, None, :].expand(-1, z.shape[1], -1)], -1)
+    elif "A" in W:
+        hA = hb / pliegue["A"] if pliegue.get("A", 1.0) != 1.0 else hb
+        r = torch.relu(hA @ W["A"].T + W["a"])
+        z = torch.cat([z, r[:, None, :].expand(-1, z.shape[1], -1)], -1)
+    h = torch.relu(z @ W["W1"].T + W["b1"])
+    G = torch.from_numpy(b["G"])[:, None]
+    g = h @ W["w2"] + W["b2"][0]
+    if "Q" in W:
+        g = g + ds_torch(W["P"], W["Q"], torch.from_numpy(b["cand"]), hb, se, sh)
+    g = _recorte(g, G, op.get("tope_pasa", False))
+    temp = torch.from_numpy(b["temp"].astype(np.float32))[:, None]
+    esc = torch.from_numpy((b["tau"] * b["temp"]).astype(np.float32))[:, None]
+    s1 = torch.from_numpy(b["s"]) + esc * g
+    rep = torch.from_numpy(b["rep"].astype(np.float32))[:, None]
+    fl = torch.from_numpy(b["flag"]) & (rep != 1.0)
+    sp = torch.where(fl, torch.where(s1 > 0, s1 / rep, s1 * rep), s1)
+    nn_ = torch.from_numpy(b["n"].astype(np.float32))
+    sp = sp - torch.from_numpy(b["frec"].astype(np.float32))[:, None] * nn_ \
+        - torch.from_numpy(b["pres"].astype(np.float32))[:, None] * (nn_ > 0)
+    t0 = marca("ida", t0)
+    with torch.no_grad():
+        sf = B.filtrar(sp.numpy(), b["temp"], b["top_k"], b["top_p"], b["min_p"])
+    queda = np.isfinite(sf)
+    t0 = marca("filtro", t0)
+    vivo = torch.from_numpy(queda)
+    q = torch.softmax(torch.where(vivo, sp / esc, torch.tensor(-float("inf"))), -1)
+    if op.get("ancho") is not None:
+        # la derivada de una mascara blanda (sigmoide del margen al corte, en
+        # s/T); el valor sigue siendo el de la mascara dura, igual al engine
+        m, hay = margen_al_corte((sp / temp).detach().numpy(), queda)
+        x = sp / temp
+        corte = x.detach() - torch.from_numpy(m)
+        blanda = torch.where(torch.from_numpy(hay)[:, None],
+                             torch.nn.functional.logsigmoid((x - corte) / op["ancho"]),
+                             torch.zeros_like(x))
+        qb = torch.softmax(sp / esc + blanda, -1)
+        q = q.detach() + (qb - qb.detach())
+    pt = torch.from_numpy(b["p"])
+    acep = torch.minimum(pt, q).sum(-1)
+    ce = None
+    if op.get("mezcla"):
+        ce = -(pt * torch.log_softmax(sp / esc, -1)).sum(-1)
+    marca("ida", t0)
+    return acep, ce, (torch.from_numpy(b["peso"]) if "peso" in b else None)
+
+
+def _perdida(acep, ce, wb, mezcla: float):
+    if wb is None:
+        val = -acep.mean() + (mezcla * ce.mean() if ce is not None else 0.0)
+    else:
+        den = wb.sum().clamp(min=1e-12)
+        val = -(wb * acep).sum() / den
+        if ce is not None:
+            val = val + mezcla * (wb * ce).sum() / den
+    return val
+
+
+def _pesos_torch(pesos: dict, pos: dict, semilla: int, normalizar: bool,
+                 normalizar_estado: bool, estado_fijo: bool):
+    import torch
+
+    se = sh = 1.0
+    if normalizar and "Q" in pesos:
+        se, sh = escala_e(), escala_h(pos, semilla=semilla)
+    pliegue = {"P": se, "Q": sh}
+    if normalizar_estado and "A" in pesos and not estado_fijo:
+        # A se entrena sobre h / RMS(h): A' = A * RMS; se pliega al devolver
+        pliegue["A"] = escala_h(pos, semilla=semilla)
+    fijos = {"A", "a"} if estado_fijo and "A" in pesos else set()
+    W = {k: torch.tensor(np.asarray(v, np.float32) * pliegue.get(k, 1.0),
+                         requires_grad=True)
+         for k, v in pesos.items() if k not in fijos}
+    return W, pliegue, se, sh, fijos
+
+
+def mezcla_auto(pesos: dict, pos: dict, lote: int, semilla: int,
+                op: dict, fraccion: float = MEZCLA_FRACCION,
+                normalizar_estado: bool = False, estado_fijo: bool = False,
+                rf: np.ndarray | None = None) -> dict:
+    """ALFA de ``--mezcla auto``, medido en la ventana con los pesos de partida: la
+    norma del gradiente de -A y la de -sum p log q (sin filtrar) en un lote, y
+    ALFA = ``fraccion`` * |grad A| / |grad CE| (el termino suma esa fraccion del
+    empuje de la aceptacion)."""
+    import torch
+
+    W, pliegue, se, sh, _ = _pesos_torch(pesos, pos, semilla, False,
+                                         normalizar_estado, estado_fijo)
+    rng = np.random.default_rng(semilla + 99)
+    M = len(pos["p"])
+    idx = rng.integers(0, M, min(lote, M))
+    b = _tomar(pos, idx)
+    acep, ce, wb = _adelante(W, b, pliegue, se, sh, dict(op, mezcla=1.0),
+                             None if rf is None else rf[idx])
+    ps = list(W.values())
+    ga = torch.autograd.grad(_perdida(acep, None, wb, 0.0), ps, retain_graph=True,
+                             allow_unused=True)
+    gc = torch.autograd.grad(_perdida(acep * 0, ce, wb, 1.0), ps, allow_unused=True)
+
+    def norma(gs):
+        return float(torch.sqrt(sum((x ** 2).sum() for x in gs if x is not None)))
+
+    na, nc = norma(ga), norma(gc)
+    return {"alfa": fraccion * na / nc if nc > 0 else 0.0, "grad_a": na,
+            "grad_ce": nc, "fraccion": fraccion,
+            "a": float(acep.mean()), "ce": float(ce.mean())}
+
+
 def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
              semilla: int, decaimiento_a: float = 0.0,
              decaimiento_cruzado: float = 0.0, lr_cruzado: float = 1.0,
              normalizar: bool = False, lr_estado: float = 1.0,
-             normalizar_estado: bool = False) -> tuple[dict, list[float]]:
+             normalizar_estado: bool = False, ancho: float | None = None,
+             tope_pasa: bool = False, mezcla: float = 0.0,
+             estado_fijo: bool = False, rf: np.ndarray | None = None,
+             tiempos: dict | None = None) -> tuple[dict, list[float]]:
     """Adam sobre -sum_k min(p, q) con el mismo orden que ``log_q`` (la mascara de
     los filtros sale de los puntajes sin gradiente). ``decaimiento_a`` > 0: AdamW
     con ese decaimiento de pesos solo sobre la proyeccion del estado (A y a);
@@ -475,22 +706,24 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
     P y Q se entrenan sobre e_k / RMS(codebook) y h / RMS(h) y la escala se pliega
     al devolverlos (el termino es el mismo con las entradas crudas). ``lr_estado``:
     factor del lr de A y a; ``normalizar_estado``: A se entrena sobre h / RMS(h) y la
-    escala se pliega al devolverla (r = relu(A h + a) sobre h crudo). Devuelve
-    (pesos, perdida cada 100 pasos)."""
+    escala se pliega al devolverla (r = relu(A h + a) sobre h crudo).
+
+    ``--filtro-gradiente``: ``ancho`` (en s/T) da la derivada de una mascara de los
+    filtros blanda y ``tope_pasa`` deja pasar la derivada del recorte hacia
+    adentro; el valor de q y de g no cambia. ``mezcla``: suma ``mezcla * (-sum_k p
+    log q)`` con q sin filtrar (mismas posiciones y pesos). ``estado_fijo``: A y a
+    no se entrenan; ``rf`` [M, E], r de todas las posiciones (``r_fijo``). Los
+    lotes salen solo de ``semilla`` y del numero de posiciones (mismos indices con
+    las mismas filas). ``tiempos``: suma los segundos por parte. Devuelve (pesos,
+    perdida cada 100 pasos)."""
     import torch
 
     torch.manual_seed(semilla)
     rng = np.random.default_rng(semilla)
-    se = sh = 1.0
-    if normalizar and "Q" in pesos:
-        se, sh = escala_e(), escala_h(pos, semilla=semilla)
-    pliegue = {"P": se, "Q": sh}
-    if normalizar_estado and "A" in pesos:
-        # A se entrena sobre h / RMS(h): A' = A * RMS; se pliega al devolver
-        pliegue["A"] = escala_h(pos, semilla=semilla)
-    W = {k: torch.tensor(np.asarray(v, np.float32) * pliegue.get(k, 1.0),
-                         requires_grad=True)
-         for k, v in pesos.items()}
+    W, pliegue, se, sh, fijos = _pesos_torch(pesos, pos, semilla, normalizar,
+                                             normalizar_estado, estado_fijo)
+    if fijos and rf is None:
+        rf = r_fijo(pesos, pos)
     grupos = [(("A", "a"), decaimiento_a), (("P", "Q"), decaimiento_cruzado)]
     grupos = [(ks, d) for ks, d in grupos
               if ks[0] in W and (d > 0 or (ks[0] == "P" and lr_cruzado != 1.0)
@@ -506,54 +739,34 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
             lr=lr)
     else:
         opt = torch.optim.Adam(W.values(), lr=lr)
+    op = {"ancho": ancho, "tope_pasa": tope_pasa, "mezcla": mezcla}
     M = len(pos["p"])
     hist, acum = [], 0.0
+    t = tiempos if tiempos is not None else {}
     for paso in range(1, pasos + 1):
-        b = _tomar(pos, rng.integers(0, M, min(lote, M)))
-        z = torch.from_numpy(z_base(b))
-        if "A" in W:
-            hb = torch.from_numpy(h_de(b))
-            if pliegue.get("A", 1.0) != 1.0:
-                hb = hb / pliegue["A"]
-            r = torch.relu(hb @ W["A"].T + W["a"])
-            z = torch.cat([z, r[:, None, :].expand(-1, z.shape[1], -1)], -1)
-        h = torch.relu(z @ W["W1"].T + W["b1"])
-        G = torch.from_numpy(b["G"])[:, None]
-        g = h @ W["w2"] + W["b2"][0]
-        if "Q" in W:
-            g = g + ds_torch(W["P"], W["Q"], torch.from_numpy(b["cand"]),
-                             torch.from_numpy(h_de(b)), se, sh)
-        g = torch.maximum(torch.minimum(g, G), -G)
-        esc = torch.from_numpy((b["tau"] * b["temp"]).astype(np.float32))[:, None]
-        s1 = torch.from_numpy(b["s"]) + esc * g
-        rep = torch.from_numpy(b["rep"].astype(np.float32))[:, None]
-        fl = torch.from_numpy(b["flag"]) & (rep != 1.0)
-        sp = torch.where(fl, torch.where(s1 > 0, s1 / rep, s1 * rep), s1)
-        nn_ = torch.from_numpy(b["n"].astype(np.float32))
-        sp = sp - torch.from_numpy(b["frec"].astype(np.float32))[:, None] * nn_ \
-            - torch.from_numpy(b["pres"].astype(np.float32))[:, None] * (nn_ > 0)
-        with torch.no_grad():
-            sf = B.filtrar(sp.numpy(), b["temp"], b["top_k"], b["top_p"],
-                           b["min_p"])
-        vivo = torch.from_numpy(np.isfinite(sf))
-        lg = torch.where(vivo, sp / esc, torch.tensor(-float("inf")))
-        q = torch.softmax(lg, -1)
-        acep = torch.minimum(torch.from_numpy(b["p"]), q).sum(-1)
-        if "peso" in b:
-            # ``--cola``: cada posicion pesa w (1 en las verificadas)
-            wb = torch.from_numpy(b["peso"])
-            loss = -(wb * acep).sum() / wb.sum().clamp(min=1e-12)
-        else:
-            loss = -acep.mean()
+        t0 = time.perf_counter()
+        idx = rng.integers(0, M, min(lote, M))
+        b = _tomar(pos, idx)
+        t["juntar"] = t.get("juntar", 0.0) + time.perf_counter() - t0
+        acep, ce, wb = _adelante(W, b, pliegue, se, sh, op,
+                                 None if rf is None else rf[idx], t)
+        loss = _perdida(acep, ce, wb, mezcla)
+        t0 = time.perf_counter()
         opt.zero_grad()
         loss.backward()
+        t1 = time.perf_counter()
         opt.step()
+        t2 = time.perf_counter()
+        t["vuelta"] = t.get("vuelta", 0.0) + t1 - t0
+        t["optimizador"] = t.get("optimizador", 0.0) + t2 - t1
         acum += float(loss.detach())
         if paso % 100 == 0:
             hist.append(round(acum / 100, 5))
             acum = 0.0
-    return {k: (v.detach().numpy() / pliegue.get(k, 1.0)).astype(np.float32)
-            for k, v in W.items()}, hist
+    out = {k: (v.detach().numpy() / pliegue.get(k, 1.0)).astype(np.float32)
+           for k, v in W.items()}
+    out.update({k: np.array(pesos[k], np.float32) for k in fijos})
+    return {k: out[k] for k in pesos}, hist
 
 
 def aceptacion_por_partes(pesos: dict | None, pos: dict,
@@ -584,7 +797,7 @@ def iniciar_estado(pesos: dict, pos: dict, semilla: int, n: int = 20000) -> dict
 def escalas_estado(pesos: dict, pos: dict, parte: int = 4096) -> dict:
     """Formato 2: RMS de A h + a, fraccion de r > 0 y de |g| en el tope."""
     M = len(pos["s"])
-    s2 = act = tope = 0.0
+    s2 = act = tope = lado = 0.0
     for i in range(0, M, parte):
         b = _tomar(pos, slice(i, i + parte))
         pre = FMT.h_float32(b["h"]) @ pesos["A"].T + pesos["a"]
@@ -592,10 +805,12 @@ def escalas_estado(pesos: dict, pos: dict, parte: int = 4096) -> dict:
         act += float((pre > 0).sum())
         g = FMT.g(pesos, z_de(pesos, z_base(b), h_de(b)))
         tope += float((np.abs(g) >= b["G"][:, None]).sum())
+        Gb = b["G"][:, None]
+        lado += float(((g >= Gb).all(1) | (g <= -Gb).all(1)).sum())
     E = pesos["A"].shape[0]
     n = max(M, 1)
     return {"rms_pre": float(np.sqrt(s2 / (n * E))), "activas": act / (n * E),
-            "tope": tope / (n * K)}
+            "tope": tope / (n * K), "mismo_lado": lado / n}
 
 
 def escalas(pesos: dict, pos: dict, ref: dict | None = None,
@@ -933,11 +1148,12 @@ class Ciclo:
         pos = concatenar([p for _, p in self.bloques])
         r["memoria_mb"] = round(sum(bytes_de(p) for _, p in self.bloques) / 2 ** 20, 1)
         M = len(pos.get("p", ()))
+        tj = time.perf_counter()
         ent, ap = (apartar(pos, a.apartar, a.min_pedidos) if M
                    else (np.zeros(0, bool),) * 2)
-        n_ped = len(np.unique(pos["pedido"])) if M else 0
-        r["apartado_modo"] = ("final de cada pedido" if n_ped < 2 * a.min_pedidos
+        r["apartado_modo"] = (apartar_modo(pos, a.apartar, a.min_pedidos) if M
                               else "pedidos enteros")
+        r["apartado_pc"] = float(ap.mean()) if M else 0.0
         r.update({"verificadas": int(M), "entrenar": int(ent.sum()),
                   "apartadas": int(ap.sum()),
                   "pedidos": int(len(np.unique(pos["pedido"]))) if M else 0,
@@ -960,13 +1176,25 @@ class Ciclo:
                 r["entrenado"] = False
                 r["decision"] = f"estado ilegible: {codigo_de(e)}"
                 return self._fin(r, t0)
-        if self.serv is not None and not a.seguir_candidata:
-            # acumula: cada ciclo parte de la capa en servicio (no de la candidata
-            # descartada); con la ranura 0 sigue la candidata (de cero la primera)
-            partida, _ = desde_servida(self.serv, self.E, self.H, a.semilla)
-            if partida is not None:
-                self.a_iniciada = True
-                self.cand = partida
+        if not a.seguir_candidata:
+            # cada ciclo parte de la capa en servicio y, sin capa en servicio, de
+            # cero (nunca de la candidata descartada)
+            partida, motivo = (desde_servida(self.serv, self.E, self.H, a.semilla)
+                               if self.serv is not None and not a.desde_cero
+                               else (None, "sin capa en servicio"))
+            if partida is None:
+                partida = inicial(a.semilla, FMT.oculta_de(self.cand), self.E or 0,
+                                  self.H)
+                if a.cruzado:
+                    partida = con_cruzado(
+                        partida, a.cruzado, self.H, a.semilla,
+                        se=escala_e() if a.cruzado_normalizar else 1.0)
+            # A y a son de la servida solo si la servida los trae (una de formato
+            # 1 ampliada trae A al azar)
+            self.a_iniciada = motivo == "la servida"
+            self.cand = partida
+            r["partida"] = (f"version {self.version_serv}" if motivo == "la servida"
+                            else f"cero ({motivo})")
         Pe, Pa = _tomar(pos, ent), _tomar(pos, ap)
         if a.estado_normalizar and "A" in self.cand and not self.a_iniciada:
             # A y a desde las direcciones principales de h en lo que se entrena
@@ -974,33 +1202,65 @@ class Ciclo:
             self.a_iniciada = True
             r["estado_iniciado"] = True
         semilla = a.semilla + len(self.historia)
-
-        def entrenar_desde(partida, P_):
-            return entrenar(partida, P_, a.pasos, a.lote, a.lr, semilla,
-                            a.decaimiento_a, a.decaimiento_cruzado,
-                            a.lr_cruzado, a.cruzado_normalizar,
-                            a.lr_estado, a.estado_normalizar)
-        gemelas = None
+        datos = Pe
+        gemelas: dict = {}
         if a.cola and self.colas:
-            # tres gemelas desde el mismo punto, mismos pasos y semilla: sin cola,
-            # con la cola y los pesos medidos en la ventana, y con peso 1; va la de
-            # pesos medidos
-            w_cola, medida = pesos_cola(self.filas_cola, a.cola)
-            cola_v = concatenar(self.colas)
-            fuera = np.isin(cola_v["orden"], pos["orden"][ap])
+            # la cola con los pesos medidos en las filas de entrenamiento
+            fuera = np.isin(np.concatenate([f["orden"] for f in self.filas_cola]),
+                            pos["orden"][ap])
+            ped_ap = np.unique(pos["pedido"][ap])
             if r["apartado_modo"] == "pedidos enteros":
-                fuera |= np.isin(cola_v["pedido"], np.unique(pos["pedido"][ap]))
-            Pc = _tomar(cola_v, ~fuera)
+                fuera |= np.isin(np.concatenate([f["meta"]["pedido"]
+                                                 for f in self.filas_cola]), ped_ap)
+            w_cola, medida = pesos_cola(self.filas_cola, a.cola, fuera)
+            cola_v = concatenar(self.colas)
+            fuera_c = np.isin(cola_v["orden"], pos["orden"][ap])
+            if r["apartado_modo"] == "pedidos enteros":
+                fuera_c |= np.isin(cola_v["pedido"], ped_ap)
+            Pc = _tomar(cola_v, ~fuera_c)
             wm = w_cola[np.asarray(Pc["tramo"], np.int64),
                         np.asarray(Pc["d"], np.int64) - 1]
-            partida = self.cand
-            sin_c, _ = entrenar_desde(partida, Pe)
-            nuevo, hist = entrenar_desde(partida, con_cola(Pe, Pc, wm))
-            uno, _ = entrenar_desde(partida, con_cola(Pe, Pc, np.ones_like(wm)))
-            gemelas = {"w": w_cola, "medida": medida, "Pc": Pc, "sin": sin_c,
-                       "uno": uno}
-        else:
-            nuevo, hist = entrenar_desde(self.cand, Pe)
+            datos = con_cola(Pe, Pc, wm)
+            r["cola"] = {"w": w_cola.tolist(), "usadas": int(len(Pc["p"])),
+                         "usadas_d": [int((np.asarray(Pc["d"]) == d).sum())
+                                      for d in range(1, a.cola + 1)],
+                         "comparadas": medida["cola_comparadas"]}
+        tiempos: dict = {"juntar": time.perf_counter() - tj}
+        rf = None
+        if a.estado_fijo and "A" in self.cand:
+            t1 = time.perf_counter()
+            rf = r_fijo(self.cand, datos)
+            tiempos["convertir"] = time.perf_counter() - t1
+        partida = self.cand
+        op0: dict = {}
+        ops = {"G0": op0}
+        if a.filtro_gradiente:
+            # el ancho de la relajacion, de la ventana con la g de la partida
+            an = ancho_filtro(Pe, partida)
+            r["filtro_ancho"] = an
+            ops["G1"] = {"ancho": an["ancho"], "tope_pasa": True}
+            if a.mezcla is not None:
+                if a.mezcla == "auto":
+                    mz = mezcla_auto(partida, datos, a.lote, semilla, ops["G1"],
+                                     normalizar_estado=a.estado_normalizar,
+                                     estado_fijo=a.estado_fijo, rf=rf)
+                else:
+                    mz = {"alfa": float(a.mezcla), "fijo": True}
+                r["mezcla"] = mz
+                ops["G2"] = dict(ops["G1"], mezcla=mz["alfa"])
+        hists = {}
+        for nom, op in ops.items():
+            # las gemelas: mismo punto, mismos datos, pasos y semilla (mismos lotes)
+            gemelas[nom], hists[nom] = entrenar(
+                partida, datos, a.pasos, a.lote, a.lr, semilla, a.decaimiento_a,
+                a.decaimiento_cruzado, a.lr_cruzado, a.cruzado_normalizar,
+                a.lr_estado, a.estado_normalizar, ancho=op.get("ancho"),
+                tope_pasa=op.get("tope_pasa", False), mezcla=op.get("mezcla", 0.0),
+                estado_fijo=a.estado_fijo, rf=rf, tiempos=tiempos)
+        va = "G1" if "G1" in gemelas else "G0"
+        nuevo, hist = gemelas[va], hists[va]
+        r["va_al_engine"] = va
+        r["tiempos"] = {k: round(v, 2) for k, v in tiempos.items()}
         self.cand = nuevo
         r["entrenado"] = True
         r["perdida_cada_100"] = hist
@@ -1012,8 +1272,8 @@ class Ciclo:
         r["aceptacion_servida"] = float(a_srv.mean())
         r["suma_nueva"], r["suma_servida"] = float(a_new.sum()), float(a_srv.sum())
         r["dif"] = dif
-        if gemelas is not None:
-            r["cola"] = comparar_cola(gemelas, a_new, Pa, a.cola)
+        if len(gemelas) > 1:
+            r["gemelas"] = comparar_gemelas(gemelas, Pa)
         if self.servidor is None:
             # fuera de linea (comparar formatos y entrenamientos con las mismas filas
             # y el mismo apartado): por tramo, y lo entrenado contra lo apartado
@@ -1138,7 +1398,8 @@ class Ciclo:
             f"{r['filas_ventana']}, {r['memoria_mb']} MB); posiciones verificadas "
             f"{r['verificadas']} (entrenar {r['entrenar']}, apartadas "
             f"{r['apartadas']} de {r['pedidos_apartados']} pedidos, "
-            f"{r.get('apartado_modo', 'pedidos enteros')}; pedidos distintos "
+            f"{r.get('apartado_modo', 'pedidos enteros')}, "
+            f"{100 * r.get('apartado_pc', 0.0):.1f} % apartado; pedidos distintos "
             f"{r['pedidos']}; sin pedido "
             f"{r['sin_pedido']}); por tramo (entrenar/apartadas) "
             + ", ".join(f"{n} {x['entrenar']}/{x['apartadas']}"
@@ -1185,24 +1446,54 @@ class Ciclo:
             w_txt = "; ".join(
                 f"{t} " + "/".join(f"{v:.3f}" for v in rc["w"][i])
                 for i, t in enumerate(TRAMOS))
-            _fila(f"ciclo {r['ciclo']} cola: w por distancia (medidos en la ventana, "
-                  f"{rc['comparadas']} tokens comparados) {w_txt}; posiciones de "
-                  f"cola entrenadas {rc['usadas']} (por distancia "
-                  + "/".join(str(x) for x in rc["usadas_d"])
-                  + f"); sin cola {rc['aceptacion_sin']:.4f} en lo apartado; con "
-                  "cola y pesos medidos - sin cola: "
-                  + ", ".join(f"{c} {_ic_txt(x)}" for c, x in rc["medidos"].items())
-                  + "; con cola y peso 1 - sin cola: "
-                  + ", ".join(f"{c} {_ic_txt(x)}" for c, x in rc["uno"].items())
-                  + "; al engine va la de pesos medidos (regla de carga de siempre)")
+            _fila(f"ciclo {r['ciclo']} cola: w por distancia (medidos en las filas de "
+                  f"entrenamiento de la ventana, {rc['comparadas']} tokens "
+                  f"comparados) {w_txt}; posiciones de cola entrenadas "
+                  f"{rc['usadas']} (por distancia "
+                  + "/".join(str(x) for x in rc["usadas_d"]) + ")")
+        rg = r.get("gemelas")
+        if rg:
+            an, mz = r.get("filtro_ancho") or {}, r.get("mezcla")
+            an_txt = (f"ancho de la relajacion {an['ancho']:.3f} en s/T (desvio del "
+                      f"margen al corte de {an['n']} filtrados con p > 0 en lo que se "
+                      "entrena, con la g de la partida"
+                      + ("" if an.get("medido") else "; sin medida: 1") + ")")
+            if mz is None:
+                mz_txt = "sin G2"
+            elif mz.get("fijo"):
+                mz_txt = f"ALFA {mz['alfa']:.4g} (dado)"
+            else:
+                mz_txt = (f"ALFA {mz['alfa']:.4g} = {mz['fraccion']} x |grad A| "
+                          f"{mz['grad_a']:.3g} / |grad CE| {mz['grad_ce']:.3g} (en un "
+                          f"lote de la ventana, con la partida; A {mz['a']:.3f}, CE "
+                          f"{mz['ce']:.3f})")
+            _fila(f"ciclo {r['ciclo']} gemelas (con cola y pesos medidos, mismos "
+                  "lotes; G1 = G0 + derivada por el filtro y el tope, G2 = G1 + "
+                  f"mezcla): {an_txt}; {mz_txt}; "
+                  + "; ".join(f"{k}: " + ", ".join(f"{c} {_ic_txt(x)}"
+                                                   for c, x in d.items())
+                              for k, d in rg["difs"].items())
+                  + "; " + "; ".join(
+                      f"{k} aceptacion {x['aceptacion']:.4f}, min(p, q) en q0 = 0 "
+                      f"{x['min_pq_filtrados']:.4f}, posiciones con un filtrado "
+                      f"adentro {100 * x['con_rescate']:.1f} %, |g| en el tope "
+                      f"{100 * x['tope']:.1f} %" for k, x in rg["por_gemela"].items())
+                  + f"; al engine va {r.get('va_al_engine')} (regla de carga de "
+                  "siempre)")
+        if r.get("tiempos"):
+            _fila(f"ciclo {r['ciclo']} tiempos (s): "
+                  + ", ".join(f"{k} {v}" for k, v in r["tiempos"].items())
+                  + f"; partida {r.get('partida', '-')}")
         ee = r.get("escalas_estado")
         if ee:
             _fila(f"ciclo {r['ciclo']} estado: "
                   + ("A y a iniciadas desde las direcciones principales de h; "
                      if r.get("estado_iniciado") else "")
+                  + ("A y a fijas; " if self.a.estado_fijo else "")
                   + f"RMS de A h + a {ee['rms_pre']:.3f}, r > 0 en "
                   f"{100 * ee['activas']:.1f} %; |g| en el tope "
-                  f"{100 * ee['tope']:.2f} %")
+                  f"{100 * ee['tope']:.2f} %; posiciones con los 16 del mismo lado "
+                  f"del tope {100 * ee['mismo_lado']:.2f} %")
         es = r.get("escalas")
         if es:
             ref = ("" if es["tope_ref"] is None
@@ -1263,6 +1554,19 @@ def argumentos(argv=None):
                     help="formato 2: A se entrena sobre h / RMS(h) (escala plegada "
                          "en A al devolverla) y, en una candidata nueva, A y a parten "
                          "de las E primeras direcciones principales de h en la ventana")
+    ap.add_argument("--filtro-gradiente", action="store_true",
+                    help="entrena tambien la gemela G1: la derivada pasa por los "
+                         "filtros (mascara blanda, ancho medido en la ventana) y por "
+                         "el recorte hacia adentro; el valor de q y g no cambia; al "
+                         "engine va G1")
+    ap.add_argument("--mezcla", default=None,
+                    help="ALFA (o auto: medido en la ventana) de la gemela G2 = G1 + "
+                         "ALFA * (-sum p log q) con q sin filtrar; pide "
+                         "--filtro-gradiente")
+    ap.add_argument("--estado-fijo", action="store_true",
+                    help="formato 2: A y a quedan en las direcciones principales "
+                         "(pide --estado-normalizar) y no se entrenan; r una vez "
+                         "por ciclo")
     ap.add_argument("--lr-estado", type=float, default=1.0,
                     help="factor del lr de A y a (1: el mismo)")
     ap.add_argument("--lr-cruzado", type=float, default=1.0,
@@ -1309,9 +1613,8 @@ def argumentos(argv=None):
                          "contra el texto emitido despues en el mismo lugar; termina")
     ap.add_argument("--cola", type=int, default=0,
                     help="entrenar tambien con las N (<= 2) posiciones tras el "
-                         "rechazo, pesadas por la coincidencia medida en la ventana; "
-                         "cada ciclo entrena gemelas sin cola y con peso 1 para "
-                         "comparar (fila ciclo N cola); 0: como siempre")
+                         "rechazo, pesadas por la coincidencia medida en las filas "
+                         "de entrenamiento de la ventana; 0: como siempre")
     ap.add_argument("--relacion", default=None,
                     help="carpeta de captura con h: que explica p - q0 y la aceptacion "
                          "sin capa (senales, lista, h y sus cruces); termina")
@@ -1340,7 +1643,20 @@ def argumentos(argv=None):
                     help="hilos de CPU (numpy y torch); no competir con el engine")
     ap.add_argument("--prioridad", type=int, default=10,
                     help="nice del proceso (mas alto = menos prioridad)")
-    return ap.parse_args(argv)
+    a = ap.parse_args(argv)
+    if a.mezcla is not None:
+        if not a.filtro_gradiente:
+            ap.error("--mezcla pide --filtro-gradiente (G2 = G1 + mezcla)")
+        if a.mezcla != "auto":
+            try:
+                if float(a.mezcla) < 0:
+                    raise ValueError
+            except ValueError:
+                ap.error(f"--mezcla {a.mezcla!r}: un numero >= 0 o auto")
+    if a.estado_fijo and not a.estado_normalizar:
+        ap.error("--estado-fijo pide --estado-normalizar (A y a en las direcciones "
+                 "principales)")
+    return a
 
 
 def cargar_archivo(a, salida: pathlib.Path, servidor: Servidor | None = None
@@ -2164,9 +2480,13 @@ FILAS_COLA = ("meta", "cand", "idx", "emit", "lp", "orden")
 COLA_MIN = 200
 
 
-def pesos_cola(filas: list[dict], n: int) -> tuple[np.ndarray, dict]:
-    """(w [tramos, n], la medicion de ``cola`` sobre las filas de la ventana)."""
+def pesos_cola(filas: list[dict], n: int, fuera: np.ndarray | None = None
+               ) -> tuple[np.ndarray, dict]:
+    """(w [tramos, n], la medicion de ``cola`` sobre las filas de la ventana);
+    ``fuera``: bool por fila (las apartadas), que no entran a la medicion."""
     d = {k: np.concatenate([f[k] for f in filas]) for k in FILAS_COLA}
+    if fuera is not None:
+        d = {k: v[~fuera] for k, v in d.items()}
     cm = cola(d)
     w = np.zeros((len(TRAMOS), n), np.float32)
     for i, t in enumerate(TRAMOS):
@@ -2186,26 +2506,39 @@ def con_cola(Pe: dict, Pc: dict, w: np.ndarray) -> dict:
     return concatenar([a, b])
 
 
-def comparar_cola(gem: dict, a_med: np.ndarray, Pa: dict, n: int) -> dict:
-    """Las gemelas en lo apartado verificado: con cola (pesos medidos y peso 1)
-    menos sin cola, con IC95 por pedido, en total y por corte de j."""
-    a_sin = aceptacion(Pa, g_de(gem["sin"], Pa))
-    a_uno = aceptacion(Pa, g_de(gem["uno"], Pa))
+def comparar_gemelas(gem: dict, Pa: dict) -> dict:
+    """Las gemelas en lo apartado verificado: cada una contra la anterior (G1 - G0,
+    G2 - G1) con IC95 por pedido, en total y por corte de j; y por gemela, la
+    aceptacion, min(p, q) en los candidatos que el filtro deja afuera sin capa
+    (q0 = 0), el % de posiciones con alguno de ellos adentro y el % de |g| en el
+    tope."""
     ped = Pa["pedido"]
     jj = np.asarray(Pa["j"], np.int64)
-    Pc = gem["Pc"]
-    out = {"w": gem["w"].tolist(),
-           "usadas": int(len(Pc["p"])),
-           "usadas_d": [int((np.asarray(Pc["d"]) == d).sum()) for d in range(1, n + 1)],
-           "comparadas": gem["medida"]["cola_comparadas"],
-           "medidos": {}, "uno": {},
-           "aceptacion_sin": float(a_sin.mean())}
-    for nom, a_x in (("medidos", a_med), ("uno", a_uno)):
-        out[nom]["todos"] = dif_pareada(a_x, a_sin, ped)
+    M = len(Pa["p"])
+    fuera = ~np.isfinite(_filtrar_partes(Pa, np.zeros((M, K), np.float32),
+                                         np.arange(M)))
+    p = Pa["p"].astype(np.float64)
+    out: dict = {"por_gemela": {}, "difs": {}}
+    acep = {}
+    for nom, w in gem.items():
+        g = g_de(w, Pa)
+        q = np.exp(_filtrar_partes(Pa, g, np.arange(M)).astype(np.float64))
+        acep[nom] = np.minimum(p, q).sum(1)
+        out["por_gemela"][nom] = {
+            "aceptacion": float(acep[nom].mean()),
+            "min_pq_filtrados": float(np.where(fuera, np.minimum(p, q), 0.0)
+                                      .sum(1).mean()),
+            "con_rescate": float((fuera & (q > 0)).any(1).mean()),
+            "tope": float((np.abs(g) >= Pa["G"][:, None]).mean()),
+        }
+    noms = list(gem)
+    for x, y in zip(noms[1:], noms[:-1]):
+        d = {"todos": dif_pareada(acep[x], acep[y], ped)}
         for c, (lo, hi) in CORTES_J.items():
             m_ = (jj >= lo) & (jj <= hi)
             if m_.any():
-                out[nom][c] = dif_pareada(a_x[m_], a_sin[m_], ped[m_])
+                d[c] = dif_pareada(acep[x][m_], acep[y][m_], ped[m_])
+        out["difs"][f"{x} - {y}"] = d
     return out
 
 
@@ -2242,6 +2575,8 @@ def colas(a, salida: pathlib.Path) -> dict:
 # --- --filtro: lo que cortan los filtros del borrador --------------------------------
 FILTRO_TOPES = 64.0     # hasta cuantos topes se busca la subida que hace entrar
 FILTRO_PARTE = 20_000   # filas por parte (los filtros arman [m, 16, 16])
+CLAVES_FILTRO = ("s", "p", "g_serv", "flag", "n", "temp", "tau", "G", "rep", "frec",
+                 "pres", "min_p", "top_k", "top_p", "version", "pedido")
 
 
 def _filtrar_partes(pos: dict, g: np.ndarray, sel: np.ndarray) -> np.ndarray:
@@ -2344,16 +2679,20 @@ def filtros(a, salida: pathlib.Path) -> dict:
     """``--filtro DIR``: ``filtro`` sobre los fragmentos de la carpeta (tambien
     capturados con otra version de las senales: no las usa)."""
     lector = Lector(pathlib.Path(a.filtro), x_otra_version=True)
-    frs = []
+    # fragmento por fragmento, sin h ni x: solo lo que la medicion usa
+    partes = []
     while True:
-        nuevos = lector.nuevos(tope=1_000_000)
+        nuevos = lector.nuevos(tope=1)
         if not nuevos:
             break
-        frs.extend(nuevos)
-    if not frs:
+        for fr in nuevos:
+            fr.pop(FMT.CAMPO_H, None)
+            p_, _ = posiciones(juntar([fr]), a.G)
+            partes.append({k: p_[k] for k in CLAVES_FILTRO})
+    if not partes:
         _fila(f"filtro {a.filtro}: sin fragmentos")
         raise SystemExit(2)
-    pos, _ = posiciones(juntar(frs), a.G)
+    pos = concatenar(partes)
     r = filtro(pos)
 
     def pc(x):
