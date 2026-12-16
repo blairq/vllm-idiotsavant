@@ -711,7 +711,9 @@ class CapturaLiviana:
         self.descartadas = collections.Counter()
         self.fragmentos = 0
         self.borrados = collections.Counter()
-        self.costo_ns = 0
+        # tiempo de host por parte (ns) y llamadas: propuesto, verificado, cosechar
+        self.host_ns = collections.Counter()
+        self.host_n = collections.Counter()
         self.llamadas = 0
         # captura 1 de cada ``cada`` propuestas (orden medir); lo decidido en la
         # propuesta vale para su rechazo y su verificacion (el paso siguiente)
@@ -791,17 +793,19 @@ class CapturaLiviana:
         self.lp[seguro] = float("nan")
         self.ok[seguro] = idx >= 0
         self.ok[corr.max_num_reqs] = False
-        self.costo_ns += time.perf_counter_ns() - t0
+        self._host("propuesto", t0)
 
     def rechazo(self, lp: torch.Tensor, estado: torch.Tensor, paso: torch.Tensor,
                 borr: torch.Tensor) -> None:
         """log p del Qwen4 en los 16 de cada fila verificada del borrador."""
         if not self._este:
             return
+        t0 = time.perf_counter_ns()
         # sin mascara booleana (no sincroniza): lo que no es del borrador va a la
         # fila de sobra
         e = torch.where(borr, estado, self.corr.max_num_reqs)
         self.lp[e, paso] = lp.float()
+        self._host("rechazo", t0)
 
     def verificado(self, idx: torch.Tensor, idx_np: np.ndarray, smp: torch.Tensor,
                    ns: torch.Tensor, pedidos: np.ndarray, paso: int) -> None:
@@ -839,7 +843,7 @@ class CapturaLiviana:
             ev.record()
         self.en_vuelo.append((ev, host, pedidos.copy(), paso, time.time_ns()))
         self.llamadas += 1
-        self.costo_ns += time.perf_counter_ns() - t0
+        self._host("verificado", t0)
 
     @staticmethod
     def _col(a: np.ndarray, offs: dict, nombre: str) -> np.ndarray:
@@ -847,7 +851,18 @@ class CapturaLiviana:
         x = a[:, o:o + n]
         return x.reshape(len(a), *forma) if forma else x[:, 0]
 
+    def _host(self, parte: str, t0: int) -> None:
+        self.host_ns[parte] += time.perf_counter_ns() - t0
+        self.host_n[parte] += 1
+
     def cosechar(self) -> None:
+        t0 = time.perf_counter_ns()
+        try:
+            self._cosechar()
+        finally:
+            self._host("cosechar", t0)
+
+    def _cosechar(self) -> None:
         while self.en_vuelo and (self.en_vuelo[0][0] is None
                                  or self.en_vuelo[0][0].query()):
             _, host, pedidos, paso, t_ns = self.en_vuelo.popleft()
@@ -934,6 +949,10 @@ class CapturaLiviana:
                 "descartadas": dict(self.descartadas),
                 "fragmentos": self.fragmentos, "borrados": dict(self.borrados),
                 "en_vuelo": len(self.en_vuelo),
-                "costo_ms_por_llamada": (self.costo_ns / 1e6 / max(self.llamadas, 1)),
+                # ms de host por llamada de cada parte (sin la placa: si una
+                # sincroniza, aca se ve el paso entero)
+                "host_ms_por_llamada": {k: self.host_ns[k] / 1e6 / self.host_n[k]
+                                        for k in self.host_n},
+                "llamadas": dict(self.host_n),
                 "bytes_por_fila": F.bytes_por_fila(self.corr.H if self.h is not None
                                                    else 0)}

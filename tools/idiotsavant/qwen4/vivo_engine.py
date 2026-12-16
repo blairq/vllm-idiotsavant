@@ -2377,8 +2377,13 @@ def _corrector_filas(p: Panel, nom: str, c: dict | None) -> int:
             f"tasas captura {nom}: filas {cap.get('filas')} en "
             f"{cap.get('fragmentos')} fragmentos ({cap.get('bytes_por_fila')} bytes "
             f"por fila), descartadas {cap.get('descartadas')}, borradas por el tope "
-            f"{cap.get('borrados')}, {cap.get('costo_ms_por_llamada', 0):.3f} ms "
-            "por paso en el host (dato)")
+            f"{cap.get('borrados')} (dato)")
+        hm = cap.get("host_ms_por_llamada") or {}
+        p.anotar(f"tasas host   {nom}: ms de CPU por llamada de la captura (si una "
+                 "parte sincroniza con la placa, aca se ve el paso entero): "
+                 + ", ".join(f"{k} {v:.3f} ms ({(cap.get('llamadas') or {}).get(k)}"
+                             " llamadas)" for k, v in sorted(hm.items()))
+                 + " (dato)")
         return int(not _corrector_fragmentos(p, nom, cap))
     return 0
 
@@ -2386,13 +2391,14 @@ def _corrector_filas(p: Panel, nom: str, c: dict | None) -> int:
 def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
     """Los fragmentos cerrados de la captura liviana de este arranque (la carpeta
     de ``/vivo/estado``, misma ruta en el host): formas y tipos (``leer_fragmento``),
-    ``lp`` finita en las posiciones verificadas (j < ns) y g finita; ok con al menos
-    un fragmento y todo finito."""
+    ``lp`` sin NaN en las posiciones verificadas (j < ns; -inf es legitimo: p = 0
+    con los filtros del Qwen4) y g finita; ok con al menos un fragmento y nada de
+    eso. Dato: candidatos con p > 0 y posiciones con alguno."""
     import numpy as np
 
     F = formato_corrector()
     frags = F.fragmentos(cap.get("carpeta") or "")
-    filas = malas_lp = malas_g = total_lp = 0
+    filas = nan_lp = malas_g = total_lp = vivos = pos = pos_vivas = 0
     try:
         for d in frags:
             a = F.leer_fragmento(d)
@@ -2402,15 +2408,21 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
             ver = np.arange(F.P)[None, :] < ns[:, None]           # [n, P]
             lp = a["lp"][ver]                                      # [m, K]
             total_lp += lp.size
-            malas_lp += int((~np.isfinite(lp)).sum())
+            nan_lp += int(np.isnan(lp).sum())
+            fin = np.isfinite(lp)
+            vivos += int(fin.sum())
+            pos += len(lp)
+            pos_vivas += int(fin.any(1).sum())
             malas_g += int((~np.isfinite(a["g"].astype(np.float32))).sum())
     except (OSError, ValueError) as e:
         p.anotar(f"fragmentos   MAL {nom}: {type(e).__name__}: {e}")
         return False
-    ok = bool(frags) and malas_lp == 0 and malas_g == 0 and total_lp > 0
+    ok = bool(frags) and nan_lp == 0 and malas_g == 0 and total_lp > 0
     p.anotar(f"fragmentos   {'ok ' if ok else 'MAL'} {nom}: {len(frags)} cerrados en "
              f"{cap.get('carpeta')}, {filas} filas; lp en posiciones verificadas: "
-             f"{total_lp - malas_lp} finitas de {total_lp}; g no finitas {malas_g}")
+             f"NaN {nan_lp} de {total_lp}; g no finitas {malas_g}; dato: candidatos "
+             f"con p > 0 {_tasa(vivos, total_lp)}, posiciones verificadas con alguno "
+             f"{_tasa(pos_vivas, pos)}")
     return ok
 
 

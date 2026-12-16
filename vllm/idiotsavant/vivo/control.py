@@ -624,6 +624,7 @@ class Vivo:
                            req_state: torch.Tensor, paso: torch.Tensor) -> None:
         """Solo la log p del Qwen4 en los 16 de cada fila verificada del borrador,
         para la captura liviana (sin la captura completa)."""
+        t0 = time.perf_counter_ns()
         cache = getattr(self.spec, "_cached_candidate_ids", None)
         if cache is None:
             return
@@ -639,6 +640,7 @@ class Vivo:
         lse = torch.logsumexp(x.float(), dim=-1)
         lp = x.gather(1, ids).float() - lse[:, None]
         self.corr.cap.rechazo(lp, e, s, borr)
+        self.corr.cap._host("rechazo_lp", t0)
 
     def verificado(self, input_batch, sampled: torch.Tensor,
                    num_sampled: torch.Tensor, vivos,
