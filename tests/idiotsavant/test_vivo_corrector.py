@@ -380,6 +380,26 @@ def test_main_hidden_sizes_and_overfit_judge(tmp_path):
     assert x["filas"] > 0 and x["juez_base"] is not None
 
 
+def test_train_judge_uses_whole_steps(tmp_path):
+    """The train-set judge takes every valid row of the chosen requests: with only
+    the verified rows (cut at the rejection) the judge keeps just the fully
+    accepted steps, a biased sample."""
+    _tiny_set(tmp_path)
+    d = dict(np.load(tmp_path / "conjunto.npz"))
+    d["_P"] = int(d["j"].max()) + 1
+    valid = d["exacto"] & (d["captura"] == 0)
+    se = np.flatnonzero(valid & d["verificada"])
+    a = types.SimpleNamespace(semilla=0, juez_entrenamiento=5, dispositivo="cpu")
+    jz = CE.juez_entrenamiento_prep(a, d, se, valid, [1.0, 1.0, 1.0])
+    assert (~d["verificada"][jz["sel"]]).any()
+    S = jz["S"]
+    _, n_all = CE._juez(d, jz["sel"], S, S["s"])
+    ver = d["verificada"][jz["sel"]]
+    _, n_ver = CE._juez(d, jz["sel"][ver], {k: v[ver] for k, v in S.items()},
+                        S["s"][ver])
+    assert n_all > n_ver
+
+
 def test_match_length_by_hand():
     """L only looks at earlier text; the window keeps only recent occurrences."""
     texto = np.array([1, 2, 3, 9, 1, 2, 3, 4, 1, 2, 3])

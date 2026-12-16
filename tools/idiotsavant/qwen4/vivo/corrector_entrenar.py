@@ -688,28 +688,33 @@ def _juez(d, sel, S, sp) -> tuple[float | None, int]:
     return (float(M["el_juez"].mean()) if n else None), n
 
 
-def juez_entrenamiento_prep(a, d, se, Se, beta) -> dict:
+def juez_entrenamiento_prep(a, d, se, todas, beta, Xa=None, ques=()) -> dict:
     """Pedidos fijos del entrenamiento (``--juez-entrenamiento``) y el juez de las
-    bases fijas en ellos."""
+    bases fijas en ellos. El juez necesita el paso entero: se toman TODAS las filas
+    validas de esos pedidos (``todas``), no solo las verificadas con que se entrena
+    (cortadas en el rechazo, solo quedaban los pasos aceptados enteros o cortados
+    con «ninguno», y el juez daba una muestra sesgada). ``ques``: las versiones de
+    senales extra (``--anterior-versiones``) para armar sus entradas."""
     peds = np.unique(d["pedido"][se])
     rng = np.random.default_rng(a.semilla + 1)
     tom = rng.choice(peds, min(len(peds), a.juez_entrenamiento), replace=False)
-    sub = np.flatnonzero(np.isin(d["pedido"][se], tom))
-    S = {k: v[sub] for k, v in Se.items()}
-    sel = se[sub]
+    sel = np.flatnonzero(todas & np.isin(d["pedido"], tom))
+    S = senales(d, sel)
+    T0 = _tensores(S, d["y"][sel], a.dispositivo)
+    T = {"": T0}
+    for que in ques:
+        T["_" + que.replace("+", "_")] = _con_extra(T0, _extra_anterior(d, Xa, sel,
+                                                                        que))
     bt = np.asarray(beta, np.float32)[S["tramo"]][:, None] * S["en"]
     tv = d["temp"][sel].astype(np.float32)[:, None]
     bases = {"beta": S["s"] + bt, "beta_T": S["s"] + bt * tv,
              "beta_tauT": S["s"] + bt * S["esc"][:, None]}
-    return {"sub": sub, "sel": sel, "S": S, "pedidos": int(len(tom)),
+    return {"sel": sel, "S": S, "T": T, "pedidos": int(len(tom)),
             "base": {k: _juez(d, sel, S, sp)[0] for k, sp in bases.items()}}
 
 
-def juez_entrenamiento_de(d, jz: dict, mod, Te: dict) -> dict:
-    import torch
-
-    T = _tomar(Te, torch.as_tensor(jz["sub"], device=Te["y"].device))
-    dl, _ = predecir(mod, T)
+def juez_entrenamiento_de(d, jz: dict, mod, suf: str) -> dict:
+    dl, _ = predecir(mod, jz["T"][suf])
     j_, n = _juez(d, jz["sel"], jz["S"], jz["S"]["s"] + dl)
     return {"juez": j_, "filas": n}
 
@@ -1702,6 +1707,7 @@ def main(argv=None) -> None:
     for ip, (nom_p, m_e, m_v) in enumerate(particiones(a, caps, d)):
         if elegidas and ip not in elegidas:
             continue
+        todas_e = m_e & validas
         m_e = m_e & validas & (d["verificada"] | a.con_texto)
         m_v = m_v & validas
         se, sv = np.flatnonzero(m_e), np.flatnonzero(m_v)
@@ -1779,7 +1785,10 @@ def main(argv=None) -> None:
         # juez en pedidos fijos del entrenamiento (sobreajuste)
         jz = None
         if a.juez_entrenamiento:
-            jz = juez_entrenamiento_prep(a, d, se, Se, beta)
+            jz = juez_entrenamiento_prep(
+                a, d, se, todas_e, beta, Xa,
+                [q for q in a.anterior_versiones.split(",") if q] if a.anterior
+                else [])
             rep["sobreajuste"] = {}
         ref16: dict = {}
         for (suf, Teu, Tvu, ext), (tipo, per, ini_, rch), (otxt, oc) in \
@@ -1811,7 +1820,7 @@ def main(argv=None) -> None:
             dl, pn = predecir(mod, Tvu)
             variantes[nom] = (Sv["s"] + dl, pn)
             if jz is not None:
-                rep["sobreajuste"][nom] = juez_entrenamiento_de(d, jz, mod, Teu)
+                rep["sobreajuste"][nom] = juez_entrenamiento_de(d, jz, mod, suf)
             entrenados.append(nom)
             guardar(mod, sal / f"{nom_p}_{nom}", {
                 "particion": nom_p, "inicio": ini_, "perdida": per,

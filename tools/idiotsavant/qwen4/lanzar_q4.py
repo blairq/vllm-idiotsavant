@@ -30,6 +30,7 @@ ARCHIVO::PRUEBA`` por cada prueba que falla; al final ``pruebas ok|MAL``. Regist
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import pathlib
 import re
@@ -424,6 +425,14 @@ def correr_pruebas(a: argparse.Namespace) -> None:
     panel = Panel(f"pruebas {nombre}", avance)
     malos: list[str] = []
     try:
+        # dos pasadas de la misma tanda pisan los mismos registros (la salida de
+        # pytest de una se trunca con la otra y la fila de la falla se pierde)
+        corriendo = open(carpeta / ".corriendo", "w")  # noqa: SIM115
+        try:
+            fcntl.flock(corriendo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"{nombre}: ya corre otra pasada de esta tanda; "
+                             "esperar su aviso") from None
         llaves_q4.revisar_codigo(panel, a.exigir_limpio)
         if a.cpu:
             esperar_candado(panel, a.espera)
