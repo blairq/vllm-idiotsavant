@@ -142,7 +142,7 @@ def senales_kernel(
         forma_ptr, vida_ptr, largo_ptr, modo_ptr, cruce_ptr,
         pkey_ptr, psuc_ptr, NKP,
         nkey_ptr, ncnt_ptr, hist_ptr, nh_ptr, NL,
-        w1_ptr, b1_ptr, w2_ptr, b2_ptr, uso_ptr, tope_ptr,
+        w1_ptr, b1_ptr, w2_ptr, b2_ptr, uso_ptr, tope_ptr, apag_ptr,
         x_ptr, g_ptr, r_ptr,
         N, VIVO,
         P: tl.constexpr, K: tl.constexpr, NT: tl.constexpr, D: tl.constexpr,
@@ -158,7 +158,9 @@ def senales_kernel(
     tl.store(out_ptr + base_sc + m2, sc)
     rs = tl.load(req_ptr + r * P).to(tl.int64)
     rs0 = tl.maximum(rs, 0)
-    vivo = (rs >= 0) & (tl.load(grupo_ptr + rs0).to(tl.int32) == VIVO)
+    # apag: la orden medir {"senales": false} (solo para medir el costo)
+    vivo = ((rs >= 0) & (tl.load(grupo_ptr + rs0).to(tl.int32) == VIVO)
+            & (tl.load(apag_ptr) == 0))
     if vivo:
         uso = tl.load(uso_ptr)
         tope = tl.load(tope_ptr)

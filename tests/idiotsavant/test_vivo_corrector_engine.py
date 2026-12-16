@@ -39,6 +39,8 @@ corrector uses on the CPU:
   refused.
 * ``test_engine_fragment_check``: the ``vivo_engine`` fragment row (finite log p
   where verified).
+* ``test_measure_order``: the ``medir`` order switches signals, n-gram table and
+  light capture (1 of every N) off and on, only to measure their cost.
 * ``test_rotate_disk_cap``: orphan partial fragments are removed, the one being
   written is kept, and the oldest closed fragments go first until under the cap.
 
@@ -569,3 +571,56 @@ def test_engine_fragment_check(tmp_path):
     F.escribir_fragmento(raiz, 1, arr)
     assert not ve._corrector_fragmentos(panel, "t", {"carpeta": str(raiz)})
     assert "MAL" in filas_[-1]
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+def test_measure_order(tmp_path, monkeypatch, kernels):
+    """Order ``medir`` (only to measure each part's cost): validated in the API;
+    ``senales`` false skips signals and MLP (scores bit for bit even with a layer in
+    service), ``anotar`` false leaves the n-gram table as it was, ``captura`` false
+    or ``cada`` N skip the light capture of the other proposals; back to all on."""
+    from vllm.idiotsavant.vivo import rutas
+
+    o = rutas._validar_corrector({"accion": "medir", "senales": False, "cada": 4})
+    assert o == {"tipo": "corrector", "accion": "medir", "senales": False, "cada": 4}
+    for mal in ({"accion": "medir", "senales": 1}, {"accion": "medir", "cada": 0}):
+        with pytest.raises(ValueError):
+            rutas._validar_corrector(mal)
+    c = _corrector_principal(tmp_path, monkeypatch, 70)
+    c.kernels = kernels
+    _anotar_pasos((c,), 71)
+    assert "rechazo" not in c.orden(_orden_cargar(_pesos(16, 72), 1))
+    assert "rechazo" in c.orden({"accion": "medir", "anotar": "no"})
+    r = c.orden({"accion": "medir", "senales": False, "anotar": False})
+    assert r["despues"]["medir"]["senales"] is False and int(c.apag[0]) == 1
+    spec, vivo, cand, scores = _paso(73)
+    c.x.zero_()
+    out = c.aplicar(spec, vivo, cand, scores, 4)
+    assert torch.equal(out, scores.reshape(4, P, K, K).float())
+    assert int(c.x.abs().max()) == 0
+    antes = (c.nkey.clone(), c.ncnt.clone(), c.nh.clone())
+    _anotar_pasos((c,), 74, pasos=2)
+    assert all(torch.equal(a, b) for a, b in zip(antes, (c.nkey, c.ncnt, c.nh)))
+    # capture 1 of every 2 proposals: the skipped one leaves nothing to harvest
+    c.orden({"accion": "medir", "senales": True, "anotar": True, "cada": 2})
+    idx = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
+    smp = torch.randint(0, V, (4, P + 1), dtype=torch.int32)
+    ns = torch.tensor([3, 2, 4, 1], dtype=torch.int32)
+    pedidos = np.array([10, 12, 11, 13], np.int64)
+    filas = []
+    for paso in range(4):
+        c.aplicar(spec, vivo, cand, scores, 4)
+        c.cap.propuesto(spec, vivo, idx, None, None)
+        c.cap.verificado(idx, idx.numpy(), smp, ns, pedidos, paso)
+        c.cap.cosechar()
+        while not c.cap.cola.empty():
+            filas.append(int(c.cap.cola.get_nowait()["meta"]["paso"][0]))
+    assert filas == [1, 3]
+    c.orden({"accion": "medir", "captura": False, "cada": 1})
+    c.cap.propuesto(spec, vivo, idx, None, None)
+    c.cap.verificado(idx, idx.numpy(), smp, ns, pedidos, 9)
+    c.cap.cosechar()
+    assert c.cap.cola.empty()
+    c.orden({"accion": "medir", "captura": True})
+    assert c.medir == {"senales": True, "anotar": True, "captura": True, "cada": 1}
+    assert int(c.apag[0]) == 0

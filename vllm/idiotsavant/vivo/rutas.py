@@ -246,7 +246,19 @@ def _validar_corrector(cuerpo: dict) -> dict:
         return {"tipo": "corrector", "accion": "descartado",
                 "version": _entero(cuerpo.get("version"), "version", 0, 2 ** 62),
                 "prueba": _prueba(cuerpo.get("prueba"))}
-    raise ValueError(f"accion {accion!r}: va cargar, usar, tope o descartado")
+    if accion == "medir":
+        # solo para medir el costo de cada parte (senales y MLP en el grafo, tabla
+        # de n-gramas, captura liviana y 1 de cada N pasos capturado)
+        o = {"tipo": "corrector", "accion": "medir"}
+        for k in ("senales", "anotar", "captura"):
+            if k in cuerpo:
+                if not isinstance(cuerpo[k], bool):
+                    raise ValueError(f"{k}: va true o false")
+                o[k] = cuerpo[k]
+        if "cada" in cuerpo:
+            o["cada"] = _entero(cuerpo["cada"], "cada", 1, 10 ** 6)
+        return o
+    raise ValueError(f"accion {accion!r}: va cargar, usar, tope, descartado o medir")
 
 
 def _validar_memoria(cuerpo: dict) -> dict:

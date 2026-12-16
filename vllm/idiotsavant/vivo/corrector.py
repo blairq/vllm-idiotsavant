@@ -141,6 +141,10 @@ class Corrector:
         self.tope_t = torch.tensor([float(cfg["tope"])], dtype=torch.float32,
                                    device=dev)
         self.tope = float(cfg["tope"])
+        # orden medir (solo para medir el costo de cada parte; todo prendido por
+        # defecto): apag != 0 saltea las senales y la MLP en el grafo
+        self.apag = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.medir = {"senales": True, "anotar": True, "captura": True, "cada": 1}
         self.usar = 0
         self.ranuras: dict[int, dict] = {0: {"version": 0, "archivo": "",
                                              "sha256": "", "prueba": None,
@@ -195,7 +199,7 @@ class Corrector:
     def anotar(self, idx: torch.Tensor, smp: torch.Tensor, ns: torch.Tensor) -> None:
         """Lo emitido de cada fila entra a la tabla de n-gramas de su pedido."""
         n = idx.shape[0]
-        if n == 0:
+        if n == 0 or not self.medir["anotar"]:
             return
         if not self.kernels:
             self._anotar_ref(idx, smp, ns)
@@ -273,7 +277,7 @@ class Corrector:
             mem.dec_req, mem.forma_req, mem.vida_req, mem.largo, mem.modo_req,
             mem.cruce_req, mem.pkey, mem.psuc, max(mem.NK, 1),
             self.nkey, self.ncnt, self.hist, self.nh, self.NL,
-            self.W1, self.b1, self.w2, self.b2, self.uso, self.tope_t,
+            self.W1, self.b1, self.w2, self.b2, self.uso, self.tope_t, self.apag,
             self.x, self.g, self.r, mem.N, opciones.VIVO,
             P=P, K=K, NT=NT, D=D, OC=self.OC, ENT=self.ENT, BLOCK_C=128, TOPE=TOPE,
             ESPECIALES=opciones.ESPECIALES, PARES=mem.NK > 0, S=mem.S,
@@ -331,7 +335,8 @@ class Corrector:
                 sc = pares[r, j].float()
                 out[r, j] = sc
                 rs = int(req[r * P])
-                if rs < 0 or int(grupo_t[rs]) != opciones.VIVO:
+                if (rs < 0 or int(grupo_t[rs]) != opciones.VIVO
+                        or int(self.apag[0])):
                     continue
                 self._fila_ref(r, j, rs, pares, out, unario, cand, ancla, temp_t,
                                tau_t, tramo_t, mem)
@@ -498,9 +503,27 @@ class Corrector:
         elif accion == "descartado":
             self.descartados += 1
             self._anotar_historia("descartado", o.get("version"), o.get("prueba"), None)
+        elif accion == "medir":
+            # partes prendidas o apagadas, solo para medir su costo (la tabla de
+            # n-gramas sin anotar queda vieja: no para servir)
+            m = dict(self.medir)
+            for k in ("senales", "anotar", "captura"):
+                if k in o:
+                    if not isinstance(o[k], bool):
+                        return {"rechazo": f"{k} {o[k]!r}: va true o false"}
+                    m[k] = o[k]
+            if "cada" in o:
+                c = o["cada"]
+                if isinstance(c, bool) or not isinstance(c, int) or not 1 <= c <= 10**6:
+                    return {"rechazo": f"cada {c!r}: va un entero >= 1"}
+                m["cada"] = c
+            self.medir = m
+            self.apag.fill_(0 if m["senales"] else 1)
+            if self.cap is not None:
+                self.cap.activa, self.cap.cada = m["captura"], m["cada"]
         else:
-            return {"rechazo": f"accion {accion!r}: va cargar, usar, tope o "
-                               "descartado"}
+            return {"rechazo": f"accion {accion!r}: va cargar, usar, tope, "
+                               "descartado o medir"}
         return {"antes": antes, "despues": self.foto()}
 
     def _anotar_historia(self, que, version, prueba, ranura) -> None:
@@ -604,7 +627,7 @@ class Corrector:
         return {"usar": self.usar, "version": self.ranuras[self.usar]["version"],
                 "tope": self.tope,
                 "crc32": {str(k): x.get("crc32", 0) for k, x in self.ranuras.items()},
-                "cambios": [c["paso"] for c in self.cambios]}
+                "cambios": [c["paso"] for c in self.cambios], "medir": self.medir}
 
     def resumen(self) -> dict:
         """El bloque ``corrector`` de ``/vivo/estado`` (sincroniza)."""
@@ -690,6 +713,9 @@ class CapturaLiviana:
         self.borrados = collections.Counter()
         self.costo_ns = 0
         self.llamadas = 0
+        # captura 1 de cada ``cada`` propuestas (orden medir); lo decidido en la
+        # propuesta vale para su rechazo y su verificacion (el paso siguiente)
+        self.activa, self.cada, self._n, self._este = True, 1, 0, True
         # al lado de las corridas (datos/t/borrador_vivo/, montada en el engine);
         # la carpeta del arranque existe desde el arranque (la lee el entrenador)
         self.raiz = opciones.carpeta_base().parent / "corrector_vivo"
@@ -711,6 +737,10 @@ class CapturaLiviana:
         pedido del lote, en su ranura. ``st``: el estado del muestreo del borrador
         (``borrador_muestreo_q4._state``) o None; sin penalizaciones o sin filtros
         compilados en el recorrido, sus parametros van neutros (no actuaron)."""
+        self._n += 1
+        self._este = self.activa and self._n % self.cada == 0
+        if not self._este:
+            return
         t0 = time.perf_counter_ns()
         n = idx.shape[0]
         corr = self.corr
@@ -766,6 +796,8 @@ class CapturaLiviana:
     def rechazo(self, lp: torch.Tensor, estado: torch.Tensor, paso: torch.Tensor,
                 borr: torch.Tensor) -> None:
         """log p del Qwen4 en los 16 de cada fila verificada del borrador."""
+        if not self._este:
+            return
         # sin mascara booleana (no sincroniza): lo que no es del borrador va a la
         # fila de sobra
         e = torch.where(borr, estado, self.corr.max_num_reqs)
@@ -773,8 +805,10 @@ class CapturaLiviana:
 
     def verificado(self, idx: torch.Tensor, idx_np: np.ndarray, smp: torch.Tensor,
                    ns: torch.Tensor, pedidos: np.ndarray, paso: int) -> None:
-        t0 = time.perf_counter_ns()
         self.cosechar()
+        if not self._este:
+            return
+        t0 = time.perf_counter_ns()
         n = idx.shape[0]
         seguro = torch.where(idx >= 0, idx, self.corr.max_num_reqs).to(torch.int64)
         ns_ = ns[:n].to(torch.int32)

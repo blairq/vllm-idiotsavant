@@ -1405,7 +1405,7 @@ def rechazo_liviano() -> bool:
     v = _vivo
     corr = getattr(v, "corr", None)
     return (corr is not None and getattr(corr, "cap", None) is not None
-            and bool(v.principal) and not v.nivel)
+            and corr.cap._este and bool(v.principal) and not v.nivel)
 
 
 def rechazo_corrector(procesados: torch.Tensor, cu: torch.Tensor, vocab: int,

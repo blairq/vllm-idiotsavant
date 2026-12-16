@@ -1235,7 +1235,8 @@ def fase_neutro(p: Panel, k: str, ids: dict, est: dict, cortos: bool = False) ->
     else:
         t = tanda(p, k, ids, CASOS_MEMORIA, "neutro", por_pedido=True)
     for v in t.values():
-        v.update(arranque=arranque, pasada=pasada, commit=commit, sucio=bool(sucio))
+        v.update(arranque=arranque, pasada=pasada, commit=commit, sucio=bool(sucio),
+                 capa=c is not None)
     _guardar(SALIDA / f"{nombre_f}{time.strftime('%Y%m%d-%H%M%S')}.json", t)
     filas_velocidad(p, "neutro", t)
     malos = sum(1 for v in t.values() if v["mal"])
@@ -1263,6 +1264,87 @@ def fase_neutro(p: Panel, k: str, ids: dict, est: dict, cortos: bool = False) ->
         for g in sorted({x[0] for x in comunes}):
             malos += not comparar(p, f"neutro {nombre.split()[0]}", r, n, g, True)
     return malos
+
+
+# (nombre, orden medir): de todo prendido a todo apagado; la capa en la ranura 0
+COSTO_PARTES = [
+    ("todo", {"senales": True, "anotar": True, "captura": True, "cada": 1}),
+    ("sin captura", {"senales": True, "anotar": True, "captura": False, "cada": 1}),
+    ("sin captura ni anotar", {"senales": True, "anotar": False, "captura": False,
+                               "cada": 1}),
+    ("nada", {"senales": False, "anotar": False, "captura": False, "cada": 1}),
+    ("captura 1 de 8", {"senales": True, "anotar": True, "captura": True,
+                        "cada": 8}),
+]
+
+
+def fase_costo(p: Panel, k: str, ids: dict, est: dict, vueltas: int = 2) -> int:
+    """Costo por paso de cada parte de la capa correctora (engine con
+    ``--corrector``, ranura 0): los casos cortos del grupo vivo con cada
+    configuracion de ``COSTO_PARTES`` (orden ``medir``), ``vueltas`` veces
+    intercaladas; fila ``costo`` por configuracion (ms por paso, mediana de las
+    vueltas, contra ``nada``) y huellas iguales en todas (ranura 0 = mismos bits);
+    contra la pasada sin la capa de ``memoria_neutro_cortos_*`` (la ultima sin
+    ``capa``) si esta. Al final todo prendido."""
+    import numpy as np
+
+    c = est.get("corrector")
+    if c is None:
+        p.anotar("costo        MAL el engine no trae la capa (subir --corrector)")
+        return 1
+    if int(c.get("usar", -1)) != 0:
+        p.anotar(f"costo        MAL la ranura en servicio es {c.get('usar')}: va 0")
+        return 1
+    orden(p, k, "neutro", {})
+    viv = {"vivo": ids["vivo"]}
+    medidas: dict[str, list[dict]] = {n: [] for n, _ in COSTO_PARTES}
+    huellas: dict[str, set] = {}
+    malos = 0
+    try:
+        for v in range(vueltas):
+            for nombre, m in COSTO_PARTES:
+                try:
+                    r = http("/vivo/corrector", k, {"accion": "medir", **m})
+                except urllib.error.HTTPError as e:
+                    p.anotar(f"costo        MAL orden medir {m}: {e.code} "
+                             f"{e.read()[:300]!r}")
+                    return malos + 1
+                medir = [x.get("despues", {}).get("medir")
+                         for x in r.get("resultados", [])]
+                if not medir or any(x != m for x in medir):
+                    p.anotar(f"costo        MAL orden medir {m}: quedo {medir}")
+                    return malos + 1
+                t = tanda(p, k, viv, CASOS_CORTOS, f"costo {nombre} {v + 1}")
+                malos += sum(1 for x in t.values() if x["mal"])
+                medidas[nombre].append(_medida(t, lambda x: True))
+                for x, val in t.items():
+                    huellas.setdefault(x, set()).add(val["huella"])
+    finally:
+        http("/vivo/corrector", k, {"accion": "medir", **COSTO_PARTES[0][1]})
+    base = float(np.median([m["ms_paso"] for m in medidas["nada"]]))
+    for nombre, _ in COSTO_PARTES:
+        ms = [m["ms_paso"] for m in medidas[nombre]]
+        med = float(np.median(ms))
+        p.anotar(f"costo        {nombre}: {med:.2f} ms por paso (vueltas "
+                 f"{', '.join(f'{x:.2f}' for x in ms)}), {med - base:+.2f} ms contra "
+                 f"nada; {medidas[nombre][0]['acept_paso']:.3f} aceptados por paso")
+    # la ultima pasada de los cortos sin la capa (las de antes del campo capa:
+    # la primera, 16-12 04:07, fue sin la capa)
+    sin = sorted(SALIDA.glob("memoria_neutro_cortos_*.json"))
+    for r in [*reversed(sin), *sin[:1]]:
+        t0 = {x: v for x, v in _leer(r).items() if x[0] == "vivo"}
+        primero = next(iter(t0.values()), {})
+        if t0 and (primero.get("capa") is False
+                   or ("capa" not in primero and r == sin[0])):
+            m0 = _medida(t0, lambda x: True)
+            p.anotar(f"costo        sin la capa ({r.name}, vivo): {m0['ms_paso']:.2f} "
+                     f"ms por paso; nada {base - m0['ms_paso']:+.2f} ms contra eso")
+            break
+    distintas = {x[1:]: h for x, h in huellas.items() if len(h) > 1}
+    p.anotar(f"huellas      {'ok ' if not distintas else 'MAL'} las mismas en todas "
+             f"las configuraciones ({len(huellas)} pedidos)"
+             + (f"; distintas {list(distintas)}" if distintas else ""))
+    return malos + bool(distintas)
 
 
 def _aceptados_por_paso(t: dict, grupo: str) -> float:
@@ -2692,6 +2774,11 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
         return
     if not instalada:
         raise SystemExit("--fase con va con el engine subido con --memoria N")
+    if a.fase == "costo":
+        malos = fase_costo(p, k, ids, est)
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
+        return
     if a.fase == "neutro":
         malos = fase_neutro(p, k, ids, est, cortos=a.casos == "cortos")
         if malos:
@@ -3801,7 +3888,7 @@ def main() -> None:
                          "final, neutro)")
     ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta", "siembra",
                                        "tamanos", "extra", "brazos", "alternar",
-                                       "calibrar", "tasas", "cambios", "neutro"),
+                                       "calibrar", "tasas", "cambios", "neutro", "costo"),
                     default="con",
                     help="memoria: con (engine con --memoria; primero), hoy (engine "
                          "sin la memoria, la referencia y la comparacion), comparar "
