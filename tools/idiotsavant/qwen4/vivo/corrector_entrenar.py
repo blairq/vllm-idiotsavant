@@ -978,7 +978,10 @@ def p_qwen(d, caps, validas, P: int) -> dict:
 
 def variantes_llenar(a, Te, Tv, Sv, b0, P, beta, ini_, nom_p, variantes,
                      pn_base) -> dict:
-    """Entrena por separado pi (¿p_i > 0?) y v (p_i si p_i > 0) con el modelo
+    """Sin explicar (e7, 16-12): la regla dura baja el juez de 1,89 a 0,49 en
+    Pagoda -> noche (primero acertado 0,70 -> 0,33); no se sigue.
+
+    Entrena por separado pi (¿p_i > 0?) y v (p_i si p_i > 0) con el modelo
     ``--llenar`` y arma q por la regla de llenar (``llenar``) y su forma suave q_i
     prop. v_i sigmoid((pi_i - 0,5) / 0,1). La q va a las metricas como puntaje
     log(q) tau T, asi que pasa por los filtros del servidor como cualquier otra.
