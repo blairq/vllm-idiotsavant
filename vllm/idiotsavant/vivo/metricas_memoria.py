@@ -45,6 +45,8 @@ LISTAS = ("compartida", "por_tramo")
 # campos de ``resumen()["lista"]`` si el resumen no trae ``campos``
 CAMPOS_LISTA = ("pedidos", "palabras", "llenas", "caidas", "sembradas")
 CAMPOS_LISTA_TRAMO = ("palabras", "llenas", "caidas")
+# ``palabras_pedido`` deja afuera los pedidos con menos que esto (``_pedido_largo``)
+PEDIDO_MIN = 32
 
 
 # --- del lado del worker ---------------------------------------------------------
@@ -82,6 +84,18 @@ def _clase_cuenta(nombre: str) -> tuple[str, str]:
         if nombre.startswith(c + "_"):
             return c, nombre[len(c) + 1:]
     return "todas", nombre
+
+
+def _pedido_largo(p: dict, palabras: float) -> bool:
+    """Si un pedido de ``lista.pedidos`` entra en ``palabras_pedido``: los cortos
+    (chequeos de salud del contenedor, 16 tokens) quedan afuera. Con un campo de
+    tokens emitidos (``emitidos``) se usa ese; el resumen de hoy no lo trae, asi que
+    se usa ``palabras + caidas`` (palabras distintas que pasaron por la lista, cota
+    inferior de lo emitido)."""
+    em = _num(p.get("emitidos"))
+    if em is None:
+        em = palabras + (_num(p.get("caidas")) or 0)
+    return em >= PEDIDO_MIN
 
 
 def _num(v) -> float | None:
@@ -220,14 +234,19 @@ class PromMemoria:
         if not isinstance(pedidos, dict):
             return
         por_grupo: dict[str, list[float]] = {gn: [] for gn in GRUPOS}
+        excluidos = dict.fromkeys(GRUPOS, 0)
         for p in pedidos.values():
             if not isinstance(p, dict):
                 continue
             gn, v = p.get("grupo"), _num(p.get("palabras"))
             if isinstance(gn, int) and 0 <= gn < len(GRUPOS):
                 gn = GRUPOS[gn]
-            if gn in por_grupo and v is not None:
-                por_grupo[gn].append(v)
+            if gn not in por_grupo or v is None:
+                continue
+            if not _pedido_largo(p, v):
+                excluidos[gn] += 1
+                continue
+            por_grupo[gn].append(v)
         for gn, vals in por_grupo.items():
             vals.sort()
             n = len(vals)
@@ -235,7 +254,7 @@ class PromMemoria:
             def q(f, vals=vals, n=n):
                 return vals[min(n - 1, int(f * n))]
 
-            est = {"pedidos": n}
+            est = {"pedidos": n, "excluidos": excluidos[gn]}
             if n:
                 est.update(media=sum(vals) / n, p50=q(0.5), p90=q(0.9), max=vals[-1])
             else:

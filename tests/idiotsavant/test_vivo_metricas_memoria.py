@@ -204,11 +204,15 @@ def test_formato_nuevo_borrador_empujado_y_pedidos(registro, monkeypatch):
     for g in ("vivo", "control"):
         for t in ("pensamiento", "respuesta", "herramienta"):
             m[f"{g}/{t}"]["total"] = list(range(100, 112))
+    def ped(grupo, palabras, caidas=0):
+        return {"grupo": grupo, "abierto": False, "segmentos": 1,
+                "palabras": palabras, "llenas": 0, "caidas": caidas,
+                "sembradas": 0, "por_tramo": {}}
+
+    # un chequeo de salud (16 tokens) queda afuera; 16 palabras con 30 caidas no
     m["lista"]["pedidos"] = {
-        f"ped-{i}": {"grupo": "vivo" if i < 4 else "control", "abierto": i % 2 == 0,
-                     "segmentos": 1, "palabras": 10 * (i + 1), "llenas": 0,
-                     "caidas": 0, "sembradas": 0, "por_tramo": {}}
-        for i in range(5)}
+        "salud": ped("vivo", 16), "a": ped("vivo", 40), "b": ped("vivo", 16, 30),
+        "c": ped("vivo", 64), "d": ped("control", 50)}
     p.actualizar({"rango": 0, "memoria": m})
     v = functools.partial(valor, reg)
     assert v("vllm:q4_vivo_memoria_tokens_total", grupo="vivo", tramo="respuesta",
@@ -216,12 +220,13 @@ def test_formato_nuevo_borrador_empujado_y_pedidos(registro, monkeypatch):
     assert v("vllm:q4_vivo_memoria_tokens_total", grupo="vivo", tramo="respuesta",
              clase="aceptada", cuenta="borrador_empujado") == 105
     pp = "vllm:q4_vivo_memoria_palabras_pedido"
-    assert v(pp, grupo="vivo", estadistica="pedidos") == 4
-    assert v(pp, grupo="vivo", estadistica="media") == 25
-    assert v(pp, grupo="vivo", estadistica="max") == 40
+    assert v(pp, grupo="vivo", estadistica="pedidos") == 3
+    assert v(pp, grupo="vivo", estadistica="excluidos") == 1
+    assert v(pp, grupo="vivo", estadistica="media") == 40
+    assert v(pp, grupo="vivo", estadistica="max") == 64
     assert v(pp, grupo="control", estadistica="pedidos") == 1
     assert v(pp, grupo="control", estadistica="p90") == 50
-    assert "ped-" not in generate_latest(reg).decode()
+    assert "salud" not in generate_latest(reg).decode()
     fila("memoria metricas formato nuevo ok")
 
 

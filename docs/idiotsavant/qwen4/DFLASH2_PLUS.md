@@ -136,7 +136,7 @@ Con `VLLM_Q4_VIVO_MEMORIA_N` = 0 solo sale `memoria_tope` en 0.
 | `palabras` | gauge | grupo | palabras en las listas abiertas (suma) |
 | `llenas` | gauge | grupo | listas abiertas llenas |
 | `palabras_tramo` / `llenas_tramo` | gauge | grupo, tramo | lo mismo por lista de tramo (solo con listas por tramo) |
-| `palabras_pedido` | gauge | grupo, estadistica | palabras en la lista por pedido sobre los últimos pedidos que guarda el resumen (`lista.pedidos`, hasta 256): `pedidos`, `media`, `p50`, `p90`, `max` (cuantil por rango más cercano); sin etiqueta por pedido |
+| `palabras_pedido` | gauge | grupo, estadistica | palabras en la lista por pedido sobre los últimos pedidos que guarda el resumen (`lista.pedidos`, hasta 256), sin los cortos: entra un pedido con `emitidos` ≥ 32 o, como el resumen no trae ese campo, con `palabras + caidas` ≥ 32 (deja afuera los chequeos de salud de 16 tokens); `pedidos`, `excluidos`, `media`, `p50`, `p90`, `max` (cuantil por rango más cercano); sin etiqueta por pedido |
 | `pedidos_total` | contador | grupo | pedidos con lista (cerrados más abiertos) |
 | `caidas_total` | contador | grupo | palabras desalojadas |
 | `caidas_tramo_total` | contador | grupo, tramo | desalojos por tramo de la emisión que los causó |
