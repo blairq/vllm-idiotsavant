@@ -1478,6 +1478,140 @@ def fase_extra(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
     return malos
 
 
+def _par(p: Panel, k: str, caso: str, semilla: int, viv: str, con: str
+         ) -> tuple[dict, dict, dict, dict]:
+    """El mismo pedido (caso y semilla) a la vez al grupo vivo (id ``viv``) y al de
+    control (id ``con``): (respuesta vivo, respuesta control, metricas antes,
+    despues). Con un pedido por grupo las cuentas por grupo y tramo del intervalo
+    son las de cada pedido."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    antes = vivo_carga.metricas(URL)
+    with ThreadPoolExecutor(2) as ex:
+        fs = [ex.submit(vivo_carga.un_pedido, URL, k, caso, semilla,
+                        cabeceras={"X-Request-Id": x}) for x in (viv, con)]
+        (rv, _), (rc, _) = (f.result() for f in fs)
+    despues = vivo_carga.metricas(URL)
+    return rv, rc, antes, despues
+
+
+def _cuentas_grupo(antes: dict, despues: dict, grupo: str) -> dict:
+    """{tramo: (pasos, aceptados, propuestos)} del grupo en el intervalo."""
+    return {t: tuple(int(vivo_carga.delta(
+        antes, despues, f"{vivo_carga.PREFIJO}{n}_total", tramo=t, grupo=grupo))
+        for n in ("pasos", "aceptados", "propuestos")) for t in vivo_carga.TRAMOS}
+
+
+def _app(c: tuple) -> float | None:
+    return c[1] / c[0] if c[0] else None
+
+
+def _f(x: float | None) -> str:
+    return "-" if x is None else f"{x:.3f}"
+
+
+def fase_brazos(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
+                con: list[str], P: int, N: int) -> int:
+    """Brazos en la misma pasada (en el engine, sin juez): los casos extra largos,
+    cada uno mandado A LA VEZ al grupo vivo (con la lista) y al de control (nunca
+    recibe empujon: el brazo sin empujon, mismo prompt y semilla, engine en el
+    mismo estado); los casos de a uno (un pedido por grupo: las cuentas por grupo
+    y tramo son las de cada pedido). Pasadas (A) lista compartida y (B) listas por
+    tramo, n = ``--lista`` (o N), beta plana 1/1/2, lista vacia al empezar,
+    semillas distintas entre A y B; captura con ``--captura``. Filas por pedido y
+    tramo (aceptados por paso de vivo y control y la diferencia: textos
+    distintos entre brazos), y por brazo y tramo los valores de cada pedido, media
+    y rango (cuanto es ruido de texto); tok/s solo como dato."""
+    n = a.lista or N
+    if not 16 <= n <= N:
+        raise SystemExit(f"--lista {n}: de 16 a {N} (tope del arranque)")
+    casos = list(vivo_carga.casos_extra())
+    pasadas = (("A compartida", "compartida", 4321),
+               ("B por_tramo", "por_tramo", 5321))
+    malos = 0
+    brazos: dict[str, list[dict]] = collections.defaultdict(list)
+    orden(p, k, "neutro", {})
+    if a.captura:
+        captura(p, k, "iniciar", a.captura)
+        carpeta = http("/vivo/estado", k).get("carpeta")
+    try:
+        for nom, listas, semilla in pasadas:
+            p.etapa(nom, 360)
+            orden(p, k, "neutro", {})
+            ordenes_lista(p, k, n, P, listas=listas)
+            est = http("/vivo/estado", k)
+            p.anotar(f"ordenes      {nom}: n {json.dumps(est.get('n_tramo'))} listas "
+                     f"{json.dumps(est.get('listas_tramo'))} beta "
+                     f"{json.dumps(est.get('beta_tramo'))} siembra "
+                     f"{json.dumps(est.get('siembra_tramo'))}")
+            for i, caso in enumerate(casos):
+                s = semilla + i
+                rv, rc, antes, despues = _par(p, k, caso, s, viv[0], con[0])
+                ajenos = int(max(vivo_carga.delta(
+                    antes, despues, "vllm:request_success_total") - 2
+                    - _salud(antes, despues), 0))
+                if ajenos:
+                    p.anotar(f"ajenos       MAL {nom} {caso}: {ajenos} pedidos ajenos "
+                             "en el intervalo (no se repite)")
+                    malos += 1
+                cv = _cuentas_grupo(antes, despues, "vivo")
+                cc = _cuentas_grupo(antes, despues, "control")
+                for g, r, c in (("vivo", rv, cv), ("control", rc, cc)):
+                    tok_tr = {t: x[0] + x[1] for t, x in c.items()}
+                    mal = r.get("error") or r.get("tokens", 0) < vivo_carga.EXTRA_MIN
+                    malos += bool(mal)
+                    total = tuple(sum(x[j] for x in c.values()) for j in range(3))
+                    p.anotar(f"pedido       {nom} {caso} {g}: semilla {s}, "
+                             f"{r.get('tokens')} tokens, fin {r.get('fin')}, "
+                             f"aceptados por paso {_f(_app(total))} ("
+                             + ", ".join(f"{t} {_f(_app(x))} en {x[0]} pasos"
+                                         for t, x in c.items())
+                             + f"), tokens por tramo ~{tok_tr}, tg "
+                             f"{r.get('tg') or 0:.1f} tok/s (dato: 2 a la vez)"
+                             + (f"; MAL {r.get('error') or 'salida corta'}"
+                                if mal else ""))
+                    brazos[f"{g} {listas}" if g == "vivo" else g].append(
+                        {"caso": caso, "pasada": nom, "total": total, **c})
+                p.anotar(f"diferencia   {nom} {caso}: vivo - control "
+                         + ", ".join(
+                             f"{t} {_f(_app(cv[t]))} - {_f(_app(cc[t]))}"
+                             + (f" = {_app(cv[t]) - _app(cc[t]):+.3f}"
+                                if cv[t][0] and cc[t][0] else "")
+                             for t in vivo_carga.TRAMOS)
+                         + " (textos distintos entre brazos)")
+                mem = http("/vivo/estado", k).get("memoria") or {}
+                d = mem.get("lista", {}).get("pedidos", {}).get(f"chatcmpl-{viv[0]}")
+                if d:
+                    pt = {tr: (w["palabras"], w["llenas"], w["caidas"])
+                          for tr, w in d["por_tramo"].items()}
+                    p.anotar(f"lista pedido {nom} {caso}: palabras {d['palabras']}, "
+                             f"llena {d['llenas']}, caidas {d['caidas']}, especiales "
+                             f"{d.get('especiales')}; por tramo (palabras, llenas, "
+                             f"caidas) {pt}")
+                    malos += bool(d.get("especiales"))
+            orden(p, k, "neutro", {})
+    finally:
+        orden(p, k, "neutro", {})
+        if a.captura:
+            time.sleep(3)
+            captura(p, k, "parar")
+            p.anotar(f"captura      brazos: corrida {carpeta}")
+    # por brazo y tramo: cada pedido, media y rango
+    for brazo, filas in brazos.items():
+        for t in ("total", *vivo_carga.TRAMOS):
+            xs = [(f["caso"], f["pasada"][0], _app(f[t])) for f in filas]
+            vals = [x for _, _, x in xs if x is not None]
+            if not vals:
+                continue
+            p.anotar(f"brazo        {brazo} {t}: "
+                     + ", ".join(f"{c} {ps} {_f(x)}" for c, ps, x in xs)
+                     + f"; media {sum(vals) / len(vals):.3f}, rango "
+                     f"{min(vals):.3f}-{max(vals):.3f} ({len(vals)} pedidos)")
+    _guardar(SALIDA / "memoria_brazos.json",
+             {(b, f["caso"], f["pasada"]): f for b, fs in brazos.items() for f in fs})
+    return malos
+
+
 SEMILLA_RUIDO = 9876
 
 
@@ -1683,6 +1817,11 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     p.anotar(f"memoria      {N} palabras de ventana; beta {est.get('beta_tramo')}")
     if a.fase == "tamanos":
         malos = fase_tamanos(a, p, k, viv, P, N)
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
+        return
+    if a.fase == "brazos":
+        malos = fase_brazos(a, p, k, viv, con, P, N)
         if malos:
             raise SystemExit(f"{malos} chequeos MAL")
         return
@@ -2757,7 +2896,7 @@ def main() -> None:
                          "vivo: n lugares, beta plana 1/1/2 por tramo, siembra 0 (al "
                          "final, neutro)")
     ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta", "siembra",
-                                       "tamanos", "extra"),
+                                       "tamanos", "extra", "brazos"),
                     default="con",
                     help="memoria: con (engine con --memoria; primero), hoy (engine "
                          "sin la memoria, la referencia y la comparacion), comparar "
