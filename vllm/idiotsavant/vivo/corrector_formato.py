@@ -275,7 +275,7 @@ def rotar(raiz: str | pathlib.Path, tope_gb: float = DISCO_TOPE_GB) -> tuple[int
     tam = [sum(f.stat().st_size for f in d.iterdir()) for d in fr]
     total, tope = sum(tam), int(tope_gb * (1 << 30))
     borrados = bytes_b = 0
-    for d, t in zip(fr, tam):
+    for d, t in zip(fr, tam, strict=True):
         if total <= tope:
             break
         for f in d.iterdir():
