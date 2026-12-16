@@ -1058,6 +1058,39 @@ def _pesos_ventana(forma: str, d: np.ndarray, cnt: np.ndarray, N: int) -> np.nda
     return np.where(dentro, w, 0.0).astype(np.float32)
 
 
+def _lista_sale(t: list[int], N: int, politica: str = "recencia", vida: float = 0.0
+                ) -> np.ndarray:
+    """Lista de hasta N ids unicos recorrida sobre ``t``; con la lista llena, una
+    palabra nueva entra en lugar de: ``recencia`` la menos reciente; ``conteo`` la
+    de menos apariciones desde que entro (empate: la menos reciente); ``puntaje``
+    la de menor puntaje decaido con vida media ``vida`` (empate: la menos
+    reciente; ``_puntaje_servidor``). Devuelve, por posicion q, el indice en que la
+    palabra de q sale de la lista antes de volver a aparecer (len(t) si no)."""
+    import heapq
+
+    if politica == "puntaje":
+        return _puntaje_servidor(t, N, vida)[1]
+    n = len(t)
+    sale = [n] * n
+    ult: dict[int, int] = {}
+    cnt: dict[int, int] = {}
+    cola: list = []
+    for b, w in enumerate(t):
+        if w in ult:
+            cnt[w] += 1
+        else:
+            while len(ult) >= N:
+                _, q2, w2 = heapq.heappop(cola)
+                if ult.get(w2) == q2:
+                    del ult[w2], cnt[w2]
+                    sale[q2] = b
+            cnt[w] = 1
+        ult[w] = b
+        clave = b if politica == "recencia" else cnt[w] * (n + 1) + b
+        heapq.heappush(cola, (clave, b, w))
+    return np.asarray(sale, np.int64)
+
+
 def _puntaje_servidor(t: list[int], N: int, vida: int):
     """La ventana del servidor recorrida sobre el texto ``t``: hasta N ids unicos
     con puntaje; al aparecer una palabra que esta, puntaje <- puntaje * 2^(-d /
@@ -1296,6 +1329,17 @@ def ventana(a) -> dict:
     # (la lista con vida media v mira 4 v hacia atras: lo anterior pesa < 6 %)
     H = max([*ns, *(min(40000, 4 * v) for v in [*vidas, *pvidas])])
     pares_sp: dict = {v: [] for v in pvidas}   # (fila, j, lugar, conteo)
+    # listas de ids unicos: cN (compartida), tN o tNp-Nr-Nh (una por tramo), con
+    # :conteo o :puntajeVIDA para el desalojo (sin nada: el menos reciente)
+    listas: dict = {}
+    for sp in a.listas or []:
+        base, _, pol = sp.partition(":")
+        Ns = [int(x) for x in base[1:].split("-")]
+        vi = 0.0
+        if pol.startswith("puntaje"):
+            vi, pol = float(pol[7:]), "puntaje"
+        listas[sp] = (base[0] == "t", Ns * 3 if len(Ns) == 1 else Ns,
+                      pol or "recencia", vi)
     srv_n = a.servidor_n or []
     srv_v = (a.servidor_vidas or [200, 1000, 5000]) if srv_n else []
     H = max([H, *(min(40000, 4 * v) for v in srv_v),
@@ -1314,6 +1358,22 @@ def ventana(a) -> dict:
             tl = texto.tolist()
             s_srv = {(N, v): _puntaje_servidor(tl, N, v) for N in srv_n
                      for v in srv_v}
+        # listas de ids unicos (compartida o una por tramo): cuando sale cada
+        # aparicion; las de tramo solo ven lo emitido en filas de ese tramo
+        sale_l: dict = {}
+        if listas:
+            tram = np.concatenate([np.zeros(0, np.int64)] + [
+                np.full(int((lote["emit"][f, :int(m["n_emit"][f])] >= 0).sum()),
+                        int(m["tramo"][f]), np.int64) for f in filas])
+            for sp, (pt, Ns, pol, vi) in listas.items():
+                if not pt:
+                    sale_l[sp] = _lista_sale(texto.tolist(), Ns[0], pol, vi)
+                    continue
+                sale_l[sp] = {}
+                for t_ in range(len(TRAMOS)):
+                    pos_t = np.flatnonzero(tram == t_)
+                    sl = _lista_sale(texto[pos_t].tolist(), Ns[t_], pol, vi)
+                    sale_l[sp][t_] = (pos_t, sl)
         i0 = 0
         for f in filas:
             if pos_de[f] >= 0:
@@ -1325,6 +1385,22 @@ def ventana(a) -> dict:
                 srv = {k_: np.where(sl_[i0 - 1 - d] >= i0, s_[i0 - 1 - d]
                                     * 0.5 ** (d / k_[1]), 0.0).astype(np.float32)
                        for k_, (s_, sl_) in s_srv.items()}
+                tr = int(m["tramo"][f])
+                for sp, (pt, Ns, pol, vi) in listas.items():
+                    if not pt:
+                        q = i0 - 1 - d
+                        srv["L", sp] = (sale_l[sp][q] >= i0).astype(np.float32)
+                        continue
+                    pos_t, sale_t = sale_l[sp][tr]
+                    k_ = int(np.searchsorted(pos_t, i0))
+                    seq = texto[pos_t[:k_]][::-1]
+                    mem = np.zeros(nn, np.float32)
+                    if k_:
+                        ids_t, d_t = np.unique(seq, return_index=True)
+                        x_ = ids_t[(sale_t[k_ - 1 - d_t] >= k_)
+                                   & np.isin(ids_t, ids)]
+                        mem[np.searchsorted(ids, x_)] = 1.0
+                    srv["L", sp] = mem
                 largo[pos_de[f]] = i0
                 win[pos_de[f]] = (
                     ids, d, {N: np.bincount(inv[:N], minlength=nn) for N in ns},
@@ -1358,6 +1434,7 @@ def ventana(a) -> dict:
     wtot = np.zeros((R, W), np.int32)
     wsc = {v: np.zeros((R, W), np.float32) for v in vidas}
     wsrv = {(N, v): np.zeros((R, W), np.float32) for N in srv_n for v in srv_v}
+    wsrv |= {("L", sp): np.zeros((R, W), np.float32) for sp in listas}
     for r, (ids, d, cn, tot, sc, srv) in enumerate(win):
         n_ = len(ids)
         wid[r, :n_], wd[r, :n_], wtot[r, :n_] = ids, d, tot
@@ -1544,7 +1621,7 @@ def ventana(a) -> dict:
                            if ra != "no"]
                 combos += [de_ventana(formas[0], N, b, "no", du) for du in dudas
                            if du]
-    else:
+    elif not listas:
         combos = [de_ventana(fo, N, b, ra, du) for fo in formas for N in ns
                   for b in betas for ra in raras for du in dudas]
     for v in vidas:
@@ -1591,6 +1668,12 @@ def ventana(a) -> dict:
             cn = np.where(cn >= np.maximum(kth, 1), cn, 0)
         return (cn > 0).astype(np.float32)
 
+    tr_fila = m["tramo"][idx].astype(np.int64)
+    for sp in listas:
+        for bt in a.betas_tramo or ["1/1/2"]:
+            bv = np.array([float(x) for x in bt.split("/")], np.float32)
+            combos.append((f"lista_{sp}/b{bt}", lambda sp=sp, bv=bv:
+                           bv[tr_fila][:, None] * wsrv["L", sp], 0.0, ""))
     for K_ in a.pedido_top or []:
         for b in betas:
             combos.append((f"pedido/top{K_}/b{b:g}", lambda K_=K_, b=b: b
@@ -1638,9 +1721,9 @@ def ventana(a) -> dict:
         if any(c_[3] == clave for c_ in combos):
             refs[clave] = (s1, in1)
         d_v: dict = {}
-        for t, tn in enumerate(TRAMOS):
+        for t, tn in enumerate([*TRAMOS, "todos"]):
             for gn, gm in grupos.items():
-                fs_r = (m["tramo"][idx] == t) & gm
+                fs_r = ((m["tramo"][idx] == t) if tn != "todos" else True) & gm
                 fs = np.zeros(len(m), bool)
                 fs[idx[fs_r]] = True
                 if not fs.any():
@@ -3933,6 +4016,11 @@ def argumentos(argv=None):
     ap.add_argument("--pedido-top", type=lambda s: [int(x) for x in s.split(",")],
                     default=None, help="ventana: empujon a las K mas repetidas del "
                     "pedido, esten o no en la ventana reciente")
+    ap.add_argument("--listas", type=lambda s: s.split(","), default=None,
+                    help="ventana: listas de ids unicos, p. ej. c512, t512, "
+                    "t512-512-128, c64:conteo, c64:puntaje1000")
+    ap.add_argument("--betas-tramo", type=lambda s: s.split(","), default=None,
+                    help="ventana: beta plano por tramo para --listas, p. ej. 1/1/2")
     ap.add_argument("--por-largo", action="store_true",
                     help="ventana: ademas por largo del pedido (tokens emitidos antes "
                     "de la fila: < 200, 200-1000, > 1000)")
