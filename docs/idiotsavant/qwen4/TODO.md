@@ -642,3 +642,41 @@ Pendiente:
 - [ ] `--nuevas`: las filas de la línea base sin capa no tienen prueba de CPU.
 - Reentrenar el DFlash2 con la captura de uso real (lp de las 7 posiciones):
   descartado por el dueño el 16-12.
+
+## DFlash2-plus: lo medido el 2026-12-16 a la tarde (sin decisiones nuevas)
+
+Carpetas bajo `datos/t/borrador_vivo/corrector_vivo_pesos/` salvo que se diga otra.
+
+- Costo de la capa sin camino por memoria (`largo` en j ≥ 2 solo con prev, señales
+  versión 3), sobre 4275a87e27: todo +0,15 ms por paso contra «nada» (12,30 contra
+  12,15), sin captura +0,13, sin captura ni anotar +0,10, captura 1 de 8 +0,18;
+  huellas iguales en las 8 (`vivo_engine memoria --fase costo`, registro
+  `datos/t/estado/vivo_engine memoria-959024.json`). Bajo la cota de 0,2 ms.
+- Sesión con el empujón (β 1/1/2, `beta_pares` 2; tres sesiones de opencode y
+  entrenador de 12 minutos sobre a420b7ed25; captura
+  `corrector_vivo/20261216-183226`, entrenador `20261216-153649`): `--contrastar`
+  (`contraste-empujon`) con v0 real 0,6959; ganancia contra cero v1 +0,0116 [+0,0084,
+  +0,0148], v5 +0,0225 [+0,0107, +0,0343], v8 +0,0246 [+0,0184, +0,0308].
+  `--empujon` (`empujon-183226`, 4665ec02b9): empujón solo +0,0069, empujón con la
+  capa +0,0038, los dos +0,0235. Limitación: los 16 candidatos son los elegidos con
+  el empujón (sin él otros podrían haber entrado; la fila da la cota) y β y
+  `beta_pares` van por argumento (la captura no los trae).
+- `--palancas` (`palancas-162308`, captura de la versión 2): P1 `largo` en j ≥ 2
+  +0,0019 [+0,0007, +0,0032]; P2 con 1/2/3 candidatos verificados 0,6951 / 0,7642 /
+  0,7840 (todos de la q del engine) y 0,6951 / 0,7845 / 0,8232 (siguientes de la q
+  sin filtrar), 64,4 % de las posiciones con un solo candidato con q > 0; P3 mejor
+  top_p 0,9, +0,0030; P4 λ 0,5 +0,024 con variación total 0,024 (no exacta).
+- 4 contra 8 filas por paso (sin la capa, casos cortos, mismas semillas;
+  `datos/t/vivo_engine/memoria_neutro_cortos_20261216-194126.json` y `-194207` con
+  `--tokens 3`, `-194522` y `-194613` con `--tokens 7`): 9,18 / 9,21 ms por paso
+  (2,281 aceptados, ~357 tok/s) contra 12,06 / 12,06 ms (3,701 aceptados, 389
+  tok/s): +2,86 ms (+31 %), borrador y verificación juntos (el DFlash2 procesa
+  1 + tokens posiciones; el perfil guardado del 08-12 da 1,38 ms de borrador sobre
+  10,74 con 7, solo para 7). 16 filas hoy no corren: el borrador tiene bloque de 8
+  (7 posiciones), SK-71 y SK-59 van de 1 a 8 filas (error al cargar con más) y el
+  árbol está sin cablear (etapa 2). Por la extrapolación, un árbol de 16 filas no
+  paga (la cota era menos de ~10 % sobre 8). SK-81 suelta: 39,5 → 60,9 µs de 8 a 16
+  filas (`datos/t/tiempos/tiempos.tsv`, 07-12).
+- Reentrenar el DFlash2: descartado por el dueño el 16-12.
+- Pruebas de CPU de 4275a87e27 y 4665ec02b9 escritas y sin correr, por orden del
+  dueño (a420b7ed25, solo `tools/` y documentos, no trae pruebas nuevas).
