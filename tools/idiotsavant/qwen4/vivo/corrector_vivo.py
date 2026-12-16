@@ -160,13 +160,15 @@ def juntar(frs: list[dict]) -> dict:
     return d
 
 
-def posiciones(d: dict, G: float = G_DEFECTO) -> tuple[dict, int]:
+def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0) -> tuple[dict, int]:
     """(posiciones, dejadas por pedido -1). Las posiciones verificadas del grupo vivo
     (j < min(ns, nb), temperatura > 0, la p registrada: no todas NaN; -inf es p 0)
     de pedidos con identificador, con lo que la reproduccion necesita, aplanadas a
     [M, ...]:
     las senales ``x`` en f16 (``z_base`` arma la entrada) y, con el campo ``h``,
-    sus bits bf16. ``G``: el recorte de g (el de la fila si la captura lo trae)."""
+    sus bits bf16. ``G``: el recorte de g (el de la fila si la captura lo trae).
+    ``cola`` > 0: en lugar de las verificadas, las posiciones r + 1 .. r + cola
+    despues del rechazo (con ``d``, la distancia al rechazo)."""
     m = d["meta"]
     cand = d["cand"].astype(np.int64)
     idx = d["idx"].astype(np.int64)
@@ -180,7 +182,15 @@ def posiciones(d: dict, G: float = G_DEFECTO) -> tuple[dict, int]:
     flag = (d["pen_prompt"] != 0) | (n > 0)
     lp = d["lp"]
     # verificadas contra una propuesta (j < min(ns, nb)); las 16 NaN, de defensa
-    base = FMT.verificadas(m) & (m["temp"][:, None] > 0) \
+    vista = FMT.verificadas(m)
+    if cola:
+        # la cola: r + 1 .. r + cola (r = ns - 1, el rechazo), sin pasar de nb; la p
+        # del Qwen4 ahi esta condicionada al prefijo del borrador
+        jj = np.arange(P)[None, :]
+        ns_ = m["ns"].astype(np.int64)[:, None]
+        vista = (jj >= ns_) & (jj < ns_ + cola) \
+            & (jj < np.minimum(m["nb"].astype(np.int64), P)[:, None])
+    base = vista & (m["temp"][:, None] > 0) \
         & ~np.isnan(lp).all(-1) & (m["grupo"] == GRUPO_VIVO)[:, None]
     con_pedido = (m["pedido"] >= 0)[:, None]
     sin_pedido = int((base & ~con_pedido).sum())
@@ -215,6 +225,8 @@ def posiciones(d: dict, G: float = G_DEFECTO) -> tuple[dict, int]:
         "ns": m["ns"][r],
         "version": m["version"][r], "j": j.astype(np.uint8),
         "tramo": m["tramo"][r, j], "G": tope,
+        **({"d": (j - (m["ns"][r].astype(np.int64) - 1)).astype(np.uint8)} if cola
+           else {}),
     }, sin_pedido
 
 
@@ -501,7 +513,13 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
         vivo = torch.from_numpy(np.isfinite(sf))
         lg = torch.where(vivo, sp / esc, torch.tensor(-float("inf")))
         q = torch.softmax(lg, -1)
-        loss = -torch.minimum(torch.from_numpy(b["p"]), q).sum(-1).mean()
+        acep = torch.minimum(torch.from_numpy(b["p"]), q).sum(-1)
+        if "peso" in b:
+            # ``--cola``: cada posicion pesa w (1 en las verificadas)
+            wb = torch.from_numpy(b["peso"])
+            loss = -(wb * acep).sum() / wb.sum().clamp(min=1e-12)
+        else:
+            loss = -acep.mean()
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -764,6 +782,8 @@ class Ciclo:
         self.version_serv = 0
         self.version_max = 0                   # la mayor version conocida
         self.bloques: list[tuple[int, dict]] = []   # (filas, posiciones) por fragmento
+        self.colas: list[dict] = []        # ``--cola``: su cola por fragmento
+        self.filas_cola: list[dict] = []   # y lo de cada fila para medir los pesos
         self.n = 0
         self.historia: list[dict] = []
         # ``--referencia``: la capa contra la que el diagnostico da la diferencia
@@ -850,11 +870,20 @@ class Ciclo:
             frs = [{k: v for k, v in f.items() if k != FMT.CAMPO_H} for f in frs]
         nuevas = 0
         for f in frs:
-            pos, sp = posiciones(juntar([f]), self.G)
+            jf = juntar([f])
+            pos, sp = posiciones(jf, self.G)
             if self.a.tope_forzado:
                 # el G de la capa nueva; la referencia se evalua con el capturado
                 pos["G_captura"] = pos["G"]
                 pos["G"] = np.full_like(pos["G"], self.a.tope_forzado)
+            if self.a.cola:
+                # la cola (para entrenar) y lo justo por fila para medir sus pesos
+                pc, _ = posiciones(jf, self.G, self.a.cola)
+                if self.a.tope_forzado:
+                    pc["G_captura"] = pc["G"]
+                    pc["G"] = np.full_like(pc["G"], self.a.tope_forzado)
+                self.colas.append(pc)
+                self.filas_cola.append({k: jf[k] for k in FILAS_COLA})
             self.sin_pedido += sp
             self.bloques.append((len(f["meta"]), pos))
             self.n += len(f["meta"])
@@ -862,6 +891,9 @@ class Ciclo:
         # ventana: se tiran los fragmentos mas viejos que sobran
         while len(self.bloques) > 1 and self.n - self.bloques[0][0] >= self.a.ventana:
             self.n -= self.bloques.pop(0)[0]
+            if self.a.cola:
+                self.colas.pop(0)
+                self.filas_cola.pop(0)
         return nuevas
 
     def _comparar(self, w: dict, Pa: dict, a_srv: np.ndarray) -> dict:
@@ -913,10 +945,31 @@ class Ciclo:
             self.a_iniciada = True
             r["estado_iniciado"] = True
         semilla = a.semilla + len(self.historia)
-        nuevo, hist = entrenar(self.cand, Pe, a.pasos, a.lote, a.lr, semilla,
-                               a.decaimiento_a, a.decaimiento_cruzado,
-                               a.lr_cruzado, a.cruzado_normalizar,
-                               a.lr_estado, a.estado_normalizar)
+
+        def entrenar_desde(partida, P_):
+            return entrenar(partida, P_, a.pasos, a.lote, a.lr, semilla,
+                            a.decaimiento_a, a.decaimiento_cruzado,
+                            a.lr_cruzado, a.cruzado_normalizar,
+                            a.lr_estado, a.estado_normalizar)
+        gemelas = None
+        if a.cola and self.colas:
+            # tres gemelas desde el mismo punto, mismos pasos y semilla: sin cola,
+            # con la cola y los pesos medidos en la ventana, y con peso 1; va la de
+            # pesos medidos
+            w_cola, medida = pesos_cola(self.filas_cola, a.cola)
+            cola_v = concatenar(self.colas)
+            fuera = np.isin(cola_v["pedido"], np.unique(pos["pedido"][ap]))
+            Pc = _tomar(cola_v, ~fuera)
+            wm = w_cola[np.asarray(Pc["tramo"], np.int64),
+                        np.asarray(Pc["d"], np.int64) - 1]
+            partida = self.cand
+            sin_c, _ = entrenar_desde(partida, Pe)
+            nuevo, hist = entrenar_desde(partida, con_cola(Pe, Pc, wm))
+            uno, _ = entrenar_desde(partida, con_cola(Pe, Pc, np.ones_like(wm)))
+            gemelas = {"w": w_cola, "medida": medida, "Pc": Pc, "sin": sin_c,
+                       "uno": uno}
+        else:
+            nuevo, hist = entrenar_desde(self.cand, Pe)
         self.cand = nuevo
         r["entrenado"] = True
         r["perdida_cada_100"] = hist
@@ -928,6 +981,8 @@ class Ciclo:
         r["aceptacion_servida"] = float(a_srv.mean())
         r["suma_nueva"], r["suma_servida"] = float(a_new.sum()), float(a_srv.sum())
         r["dif"] = dif
+        if gemelas is not None:
+            r["cola"] = comparar_cola(gemelas, a_new, Pa, a.cola)
         if self.servidor is None:
             # fuera de linea (comparar formatos y entrenamientos con las mismas filas
             # y el mismo apartado): por tramo, y lo entrenado contra lo apartado
@@ -1093,6 +1148,21 @@ class Ciclo:
                 + (f"; contra la referencia en lo apartado "
                    f"{ic(dg['contra_referencia'])}"
                    if "contra_referencia" in dg else ""))
+        rc = r.get("cola")
+        if rc:
+            w_txt = "; ".join(
+                f"{t} " + "/".join(f"{v:.3f}" for v in rc["w"][i])
+                for i, t in enumerate(TRAMOS))
+            _fila(f"ciclo {r['ciclo']} cola: w por distancia (medidos en la ventana, "
+                  f"{rc['comparadas']} tokens comparados) {w_txt}; posiciones de "
+                  f"cola entrenadas {rc['usadas']} (por distancia "
+                  + "/".join(str(x) for x in rc["usadas_d"])
+                  + f"); sin cola {rc['aceptacion_sin']:.4f} en lo apartado; con "
+                  "cola y pesos medidos - sin cola: "
+                  + ", ".join(f"{c} {_ic_txt(x)}" for c, x in rc["medidos"].items())
+                  + "; con cola y peso 1 - sin cola: "
+                  + ", ".join(f"{c} {_ic_txt(x)}" for c, x in rc["uno"].items())
+                  + "; al engine va la de pesos medidos (regla de carga de siempre)")
         ee = r.get("escalas_estado")
         if ee:
             _fila(f"ciclo {r['ciclo']} estado: "
@@ -1198,9 +1268,14 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
-    ap.add_argument("--cola", default=None,
+    ap.add_argument("--medir-cola", default=None,
                     help="carpeta de captura: la cola descartada tras el rechazo "
                          "contra el texto emitido despues en el mismo lugar; termina")
+    ap.add_argument("--cola", type=int, default=0,
+                    help="entrenar tambien con las N (<= 2) posiciones tras el "
+                         "rechazo, pesadas por la coincidencia medida en la ventana; "
+                         "cada ciclo entrena gemelas sin cola y con peso 1 para "
+                         "comparar (fila ciclo N cola); 0: como siempre")
     ap.add_argument("--relacion", default=None,
                     help="carpeta de captura con h: que explica p - q0 y la aceptacion "
                          "sin capa (senales, lista, h y sus cruces); termina")
@@ -2048,9 +2123,63 @@ def cola(d: dict) -> dict:
     return out
 
 
+# ``--cola N`` en el entrenador: las posiciones r + 1 .. r + N tras el rechazo entran a
+# lo que se entrena con w_d = la coincidencia medida (``cola``, en la ventana) del
+# token del borrador a distancia d con el texto real en el mismo lugar, por tramo
+# (con menos de COLA_MIN tokens en el tramo, la del total). Lo apartado y la
+# comparacion contra la servida siguen solo con posiciones verificadas.
+FILAS_COLA = ("meta", "cand", "idx", "emit", "lp", "orden")
+COLA_MIN = 200
+
+
+def pesos_cola(filas: list[dict], n: int) -> tuple[np.ndarray, dict]:
+    """(w [tramos, n], la medicion de ``cola`` sobre las filas de la ventana)."""
+    d = {k: np.concatenate([f[k] for f in filas]) for k in FILAS_COLA}
+    cm = cola(d)
+    w = np.zeros((len(TRAMOS), n), np.float32)
+    for i, t in enumerate(TRAMOS):
+        for dd in range(1, n + 1):
+            clave = DIST_COLA[min(dd, 3) - 1]
+            v = cm["por_tramo"][t][clave]
+            if v["n"] < COLA_MIN:
+                v = cm["por_tramo"]["todos"][clave]
+            w[i, dd - 1] = v["mismo_lugar"]
+    return w, cm
+
+
+def con_cola(Pe: dict, Pc: dict, w: np.ndarray) -> dict:
+    """Lo que se entrena: las verificadas con peso 1 y la cola con ``w``."""
+    a = {**Pe, "peso": np.ones(len(Pe["p"]), np.float32)}
+    b = {**{k: Pc[k] for k in Pe}, "peso": np.asarray(w, np.float32)}
+    return concatenar([a, b])
+
+
+def comparar_cola(gem: dict, a_med: np.ndarray, Pa: dict, n: int) -> dict:
+    """Las gemelas en lo apartado verificado: con cola (pesos medidos y peso 1)
+    menos sin cola, con IC95 por pedido, en total y por corte de j."""
+    a_sin = aceptacion(Pa, g_de(gem["sin"], Pa))
+    a_uno = aceptacion(Pa, g_de(gem["uno"], Pa))
+    ped = Pa["pedido"]
+    jj = np.asarray(Pa["j"], np.int64)
+    Pc = gem["Pc"]
+    out = {"w": gem["w"].tolist(),
+           "usadas": int(len(Pc["p"])),
+           "usadas_d": [int((np.asarray(Pc["d"]) == d).sum()) for d in range(1, n + 1)],
+           "comparadas": gem["medida"]["cola_comparadas"],
+           "medidos": {}, "uno": {},
+           "aceptacion_sin": float(a_sin.mean())}
+    for nom, a_x in (("medidos", a_med), ("uno", a_uno)):
+        out[nom]["todos"] = dif_pareada(a_x, a_sin, ped)
+        for c, (lo, hi) in CORTES_J.items():
+            m_ = (jj >= lo) & (jj <= hi)
+            if m_.any():
+                out[nom][c] = dif_pareada(a_x[m_], a_sin[m_], ped[m_])
+    return out
+
+
 def colas(a, salida: pathlib.Path) -> dict:
-    """``--cola DIR``: ``cola`` sobre los fragmentos de la carpeta."""
-    lector = Lector(pathlib.Path(a.cola))
+    """``--medir-cola DIR``: ``cola`` sobre los fragmentos de la carpeta."""
+    lector = Lector(pathlib.Path(a.medir_cola))
     frs = []
     while True:
         nuevos = lector.nuevos(tope=1_000_000)
@@ -2058,11 +2187,11 @@ def colas(a, salida: pathlib.Path) -> dict:
             break
         frs.extend(nuevos)
     if not frs:
-        _fila(f"cola {a.cola}: sin fragmentos")
+        _fila(f"cola {a.medir_cola}: sin fragmentos")
         raise SystemExit(2)
     r = cola(juntar(frs))
     lp_c = "-" if r["lp_en_cola"] is None else f"{100 * r['lp_en_cola']:.1f} %"
-    _fila(f"cola {a.cola}: {r['filas']} pasos; posiciones verificadas por paso "
+    _fila(f"cola {a.medir_cola}: {r['filas']} pasos; posiciones verificadas por paso "
           f"{r['verificadas_por_paso']:.2f}, propuestas sin verificar (cola) por paso "
           f"{r['sin_usar_por_paso']:.2f}; pasos con cola "
           f"{100 * r['pasos_con_cola']:.1f} %; log p del Qwen4 presente en la cola "
@@ -2084,6 +2213,8 @@ def main(argv=None) -> list[dict]:
 
     if a.tope_forzado is not None and not (a.fragmentos and a.tope_forzado > 0):
         raise SystemExit("--tope-forzado es solo fuera de linea y > 0")
+    if not 0 <= a.cola <= 2:
+        raise SystemExit("--cola va de 0 a 2")
     if a.cruzado and not a.fragmentos:
         raise SystemExit("--cruzado es solo fuera de linea (--fragmentos)")
     if a.cruzado:
@@ -2112,7 +2243,7 @@ def main(argv=None) -> list[dict]:
         _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
               "--salida con una carpeta propia")
         raise SystemExit(2) from None
-    if a.cola:
+    if a.medir_cola:
         return [colas(a, salida)]
     if a.relacion:
         return relacionar(a, salida)
