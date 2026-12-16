@@ -509,3 +509,20 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
 - Las órdenes se anotan con el `t` de los datos de la ventana, no con la hora del
   envío: la versión por fila reconstruida es aproximada.
 - `--hilos` del controlador fija solo torch (no BLAS de numpy).
+
+## DFlash2-plus: capa correctora en el engine (16-12, código escrito, sin placa)
+
+- [x] Capa de 19 señales en el grafo antes del recorrido, tabla de n-gramas, ranuras
+  sin pausa con oculta máxima, captura liviana con tope de disco, orden
+  `/vivo/corrector` (con `prueba` y `descartado`) y bloque `corrector` de
+  `/vivo/estado` (fila 76 de DECISIONES); intérprete contra referencia.
+- [x] Estado del DFlash2 como entrada (`VLLM_Q4_VIVO_CORRECTOR_ESTADO`, formato 2).
+- [ ] Revisión externa del código nuevo y sus mejoras (orden del dueño del 16-12).
+- [ ] Plan de placa (6 corridas, ~21 min): pruebas de kernel en la placa; `bajar` +
+  `subir` con la opción apagada; huellas apagada = mismos bits; `subir --corrector`;
+  huellas + `tasas` (ranura 0 = mismos bits, costo de la captura); entrenador en vivo
+  + `tasas`.
+- [ ] Fila de la corrida 6: tiempo del paso en que entra un cambio de ranura contra
+  la mediana de los vecinos, con N cambios seguidos (no escrita todavía).
+- [ ] Aceptación de la capa a Prometheus: los datos están en `/vivo/estado`
+  `corrector`; `metricas.py` es de otro agente.
