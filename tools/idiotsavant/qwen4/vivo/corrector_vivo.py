@@ -1016,6 +1016,9 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
+    ap.add_argument("--orden-cero", action="store_true",
+                    help="manda la orden cero (ranura 0, g = 0 en todos los rangos, "
+                         "con su marca) y termina")
     ap.add_argument("--cargar-archivo", default=None,
                     help="carga esos pesos ya entrenados (formato del engine) en la "
                          "ranura libre, los pone en servicio con una version nueva y "
@@ -1074,6 +1077,37 @@ def cargar_archivo(a, salida: pathlib.Path) -> dict:
     return r
 
 
+def orden_cero(a, salida: pathlib.Path) -> dict:
+    """``--orden-cero``: ``POST /vivo/corrector {"accion": "cero"}``; ok si todos
+    los rangos quedan en la ranura 0 con la version 0, la marca se escribio y
+    ``/vivo/estado`` lo confirma."""
+    servidor = Servidor(a.servidor, [tuple(x.split("=", 1))
+                                     for x in a.ruta_servidor])
+    s0 = servidor.servicio()
+    r = servidor.cli._pedido("POST", "/vivo/corrector",
+                             {"accion": "cero",
+                              "motivo": "corrector_vivo --orden-cero"})
+    fotos = [x.get("despues") or {} for x in r.get("resultados") or []]
+    marca = r.get("marca") or {}
+    s1 = servidor.servicio()
+    ok = (bool(fotos) and all(x.get("usar") == 0 and x.get("version") == 0
+                              for x in fotos)
+          and marca.get("ok") is True and s1["ranura"] == 0 and s1["version"] == 0)
+    out = {"antes": {"version": s0["version"], "ranura": s0["ranura"]},
+           "rangos": [{"usar": x.get("usar"), "version": x.get("version")}
+                      for x in fotos],
+           "marca": marca, "despues": {"version": s1["version"],
+                                       "ranura": s1["ranura"]}, "ok": ok}
+    _fila(f"orden cero {'ok' if ok else 'MAL'}: antes en servicio v{s0['version']} "
+          f"ranura {s0['ranura']}; rangos {out['rangos']}; marca ok "
+          f"{marca.get('ok')} ({marca.get('ruta')}); despues v{s1['version']} "
+          f"ranura {s1['ranura']}")
+    (salida / "orden_cero.json").write_text(json.dumps(out, indent=1))
+    if not ok:
+        raise SystemExit(2)
+    return out
+
+
 def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
@@ -1106,6 +1140,8 @@ def main(argv=None) -> list[dict]:
         _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
               "--salida con una carpeta propia")
         raise SystemExit(2) from None
+    if a.orden_cero:
+        return [orden_cero(a, salida)]
     if a.cargar_archivo:
         return [cargar_archivo(a, salida)]
     if a.fragmentos:
