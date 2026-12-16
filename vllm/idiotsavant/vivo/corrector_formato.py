@@ -22,9 +22,14 @@ captura completa; uno por posicion, el mismo en las 16 x 16 celdas), ``A`` [E, H
 ``A``, ``a`` y las columnas de ``r`` de ``W1`` en cero (g igual en bits).
 
 Senales ``x`` por (j, prev, k), en el orden de ``SENALES_VIVO``. Notacion:
-``s_sin = pares[j, prev, :] - w`` (w: el empujon de la lista de cada candidato en
-j), ``q = softmax_16(s_sin / (tau_j T))`` (T = 1 si T = 0), sin penalizaciones ni
-filtros. Para j >= 1 el contexto mas alla de ``prev`` sale del camino de mayor
+``s_sin = pares[j, prev, :] - w`` con w el peso de la lista de cada candidato en j
+(beta, forma, decaimiento y factor de cruce; el maximo entre listas), y ``q =
+softmax_16(s_sin / (tau_j T))`` (T = 1 si T = 0), sin penalizaciones ni filtros.
+``s_sin`` es una aproximacion de «sin empujon», no el puntaje sin empujon: w no
+lleva el factor de las correcciones ``(1 + g corr)`` ni el empujon de pares de la
+posicion 0, y se resta en las unidades de ``pares`` cuando el empujon se sumo a los
+logits de la cabeza antes de la escala y del tope suave (exacto solo con escala 1
+y sin tope suave). Para j >= 1 el contexto mas alla de ``prev`` sale del camino de mayor
 puntaje (``CAMINO``).
 """
 
@@ -40,6 +45,9 @@ K = 16                 # candidatos por posicion
 P = 7                  # posiciones del borrador (7 tokens por paso)
 NT = 3                 # tramos: pensamiento, respuesta, herramienta
 OCULTA = 16            # unidades de la capa oculta por defecto (las de cero())
+# version de la definicion de las senales (NORMALIZACION y CAMINO): unos pesos
+# entrenados con otra no se cargan
+SENALES_VERSION = 1
 ESTADO_MAX = 128       # E (unidades de r_j) maximo del formato 2
 FORMATO_SIN, FORMATO_ESTADO = 1, 2
 OCULTA_MAX = 256       # tope del arranque (VLLM_Q4_VIVO_CORRECTOR_OCULTA, 64 por
@@ -76,7 +84,7 @@ D = len(SENALES_VIVO)          # 19
 ENTRADA = D + NT + P           # 29: [x, tramo uno-caliente, j uno-caliente]
 
 NORMALIZACION = {
-    "lq_sin": "max(log q_k, -30) / 10",
+    "lq_sin": "max(log q_k, -30) / 10 (q de s_sin: aproximado, ver arriba)",
     "en_lista": "1 si k esta en la lista del pedido (la de su tramo o la compartida)",
     "veces": "log2(1 + veces) / 4 * en_lista; veces: apariciones desde que entro",
     "lejania": "log2(1 + d) / 11 * en_lista; d = tokens desde su ultima aparicion "
@@ -175,6 +183,7 @@ def estado_de(pesos: dict[str, np.ndarray]) -> tuple[int, int]:
 def metadatos(version: int, oculta: int = OCULTA, estado: int = 0,
               H: int = 0) -> dict[str, str]:
     m = {"senales": ",".join(SENALES_VIVO), "contexto": f"tramo{NT},j{P}",
+         "senales_version": str(SENALES_VERSION),
          "P": str(P), "oculta": str(int(oculta)), "version": str(int(version)),
          "formato": str(FORMATO_ESTADO if estado else FORMATO_SIN)}
     if estado:
