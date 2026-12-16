@@ -2399,6 +2399,10 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
     F = formato_corrector()
     frags = F.fragmentos(cap.get("carpeta") or "")
     filas = nan_lp = malas_g = total_lp = vivos = pos = pos_vivas = 0
+    # posiciones verificadas con alguna lp NaN: por fragmento y ejemplos
+    nan_frag: dict[str, int] = {}
+    nan_ej: list[str] = []
+    nan_todas = nan_ultima = 0
     try:
         for d in frags:
             a = F.leer_fragmento(d)
@@ -2406,6 +2410,17 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
             filas += n
             ns = np.minimum(a["meta"]["ns"].astype(np.int64), F.P)
             ver = np.arange(F.P)[None, :] < ns[:, None]           # [n, P]
+            malas = ver & np.isnan(a["lp"]).any(-1)                # [n, P]
+            if malas.any():
+                nan_frag[pathlib.Path(str(d)).name] = int(malas.sum())
+                nan_todas += int((malas & np.isnan(a["lp"]).all(-1)).sum())
+                for r, j in zip(*np.nonzero(malas)):
+                    ns_r = int(a["meta"]["ns"][r])
+                    nan_ultima += int(j == ns_r - 1)
+                    if len(nan_ej) < 12:
+                        nan_ej.append(f"(pedido {int(a['meta']['pedido'][r])}, paso "
+                                      f"{int(a['meta']['paso'][r])}, j {int(j)}, ns "
+                                      f"{ns_r})")
             lp = a["lp"][ver]                                      # [m, K]
             total_lp += lp.size
             nan_lp += int(np.isnan(lp).sum())
@@ -2423,6 +2438,11 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict) -> bool:
              f"NaN {nan_lp} de {total_lp}; g no finitas {malas_g}; dato: candidatos "
              f"con p > 0 {_tasa(vivos, total_lp)}, posiciones verificadas con alguno "
              f"{_tasa(pos_vivas, pos)}")
+    if nan_frag:
+        p.anotar(f"fragmentos   nan {nom}: {sum(nan_frag.values())} posiciones "
+                 f"verificadas con NaN ({nan_todas} con los 16 NaN, {nan_ultima} en "
+                 f"la ultima verificada j = ns - 1) por fragmento {nan_frag}; "
+                 f"ejemplos {', '.join(nan_ej)} (dato)")
     return ok
 
 
