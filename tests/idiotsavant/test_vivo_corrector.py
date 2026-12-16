@@ -241,6 +241,18 @@ def test_beta_times_t_base():
     np.testing.assert_allclose(dl, want * S["en"], rtol=1e-6)
 
 
+def test_base_from_variant_name():
+    """The fixed base is read from any trained variant name, with or without
+    extra words in the loss part and suffixes after the base."""
+    assert CE.base_de("mlp_acept_beta_tauT") == "beta_tauT"
+    assert CE.base_de("mlp_llenar_suave_beta_tauT") == "beta_tauT"
+    assert CE.base_de("lineal_acept_beta_T_r3") == "beta_T"
+    assert CE.base_de("mlp_pasos_beta_tauT_p0") == "beta_tauT"
+    assert CE.base_de("mlp_cuantil0.3_beta") == "beta"
+    assert CE.base_de("lineal_ce_cero") == "cero"
+    assert CE.base_de("sin") is None
+
+
 def test_fill_rule_by_hand():
     """Fill rule: sort by pi, give each candidate q = v until the sum reaches 1
     (the last one gets what is left); leftover mass goes to the highest pi. With

@@ -1031,6 +1031,13 @@ def variantes_llenar(a, Te, Tv, Sv, b0, P, beta, ini_, nom_p, variantes,
     return out
 
 
+def base_de(nombre: str) -> str | None:
+    """Base fija de un entrenado por su nombre (MODELO_PERDIDA[_MAS]_BASE[_SUFIJO]):
+    la clave mas larga de ESCALA que aparece como _BASE al final o seguida de _."""
+    hay = [b for b in ESCALA if nombre.endswith("_" + b) or f"_{b}_" in nombre]
+    return max(hay, key=len) if hay else None
+
+
 def recuperables(d, sel, j) -> np.ndarray:
     """Rechazos recuperables: la posicion del rechazo (j = n_acept, dentro de lo
     propuesto, verificada) con el correcto entre los 16."""
@@ -1050,10 +1057,8 @@ def ganados_perdidos(d, sv, S, Ms: dict, nom_p: str) -> dict:
     for k, M in Ms.items():
         if k in ("sin", "beta", "beta_T", "beta_tauT", "servido"):
             continue
-        resto = k.split("_", 2)[2]
-        base = max((b for b in ESCALA if resto == b or resto.startswith(b + "_")),
-                   key=len)
-        refs = ["sin"] + ([base] if base != "cero" else [])
+        base = base_de(k)
+        refs = ["sin"] + ([base] if base not in (None, "cero") else [])
         for rn in refs:
             v1, r1 = M["puesto_y"] == 0, Ms[rn]["puesto_y"] == 0
             for t, tn in enumerate([*TRAMOS, "todos"]):
@@ -1488,14 +1493,10 @@ def main(argv=None) -> None:
                            "apilada1_" + k[len("apilada2_"):])
             elif k not in refs and "_acept_" not in k:
                 # contra el modelo acept del mismo tipo y base, si esta
-                partes = k.split("_", 2)
-                if len(partes) == 3:
-                    base = max((b for b in ESCALA if partes[2] == b
-                                or partes[2].startswith(b + "_")), key=len,
-                               default=None)
-                    ra = f"{partes[0]}_acept_{base}"
-                    if base and ra in variantes:
-                        refs[k] = ("sin", "beta", "beta_T", "beta_tauT", ra)
+                base = base_de(k)
+                ra = f"{k.split('_', 1)[0]}_acept_{base}"
+                if base and ra in variantes:
+                    refs[k] = ("sin", "beta", "beta_T", "beta_tauT", ra)
         for k, M in Ms.items():
             r = None
             for rn in refs.get(k, ("sin", "beta", "beta_T", "beta_tauT")):
