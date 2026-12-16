@@ -545,6 +545,14 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
   el entrenador en `corrector_vivo_pesos/<sello>` con falla clara; `margen` no
   finito como null; `--min-pedidos 5` y `--margen` 0,002 en vivo; control de g con
   la cota del redondeo f16 de las señales. Pendiente de CPU y de placa.
+- [ ] La fase `costo` de `vivo_engine` no debe dejar filas de entrenamiento: hoy
+  sus casos cortos corren con la captura prendida y quedan en la carpeta del
+  arranque (16-12: 1.029 filas que el entrenador usó). Apagar la captura en las
+  configuraciones que no la miden, o marcarlas para que el entrenador las deje.
+- [ ] Próximo cambio del engine (aceptado, no ahora): `x` en f32 en la captura
+  (formato 3 del fragmento, +4.256 bytes por fila sobre 34.998) para que el control
+  de g del entrenador compare casi exacto; hoy la cota del redondeo f16 de `x`
+  llega a ~0,07 con una capa entrenada y el control es débil.
 - [ ] `--retomar` (fila 79, opción desactivada por defecto): el entrenador escribe
   `ultima.json` tras cada carga buena y al empezar la retoma si es posterior a la
   marca de cero (sha256; si falla, fila y sigue en cero). Commit aparte.

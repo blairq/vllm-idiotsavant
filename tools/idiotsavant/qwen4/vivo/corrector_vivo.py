@@ -343,17 +343,26 @@ def aceptacion(pos: dict, g: np.ndarray) -> np.ndarray:
 
 
 def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
-             semilla: int) -> tuple[dict, list[float]]:
+             semilla: int, decaimiento_a: float = 0.0) -> tuple[dict, list[float]]:
     """Adam sobre -sum_k min(p, q) con el mismo orden que ``log_q`` (la mascara de
-    los filtros sale de los puntajes sin gradiente). Devuelve (pesos, perdida cada
-    100 pasos)."""
+    los filtros sale de los puntajes sin gradiente). ``decaimiento_a`` > 0: AdamW
+    con ese decaimiento de pesos solo sobre la proyeccion del estado (A y a; el
+    resto sin decaimiento). Devuelve (pesos, perdida cada 100 pasos)."""
     import torch
 
     torch.manual_seed(semilla)
     rng = np.random.default_rng(semilla)
     W = {k: torch.tensor(np.asarray(v, np.float32), requires_grad=True)
          for k, v in pesos.items()}
-    opt = torch.optim.Adam(W.values(), lr=lr)
+    if decaimiento_a > 0 and "A" in W:
+        estado = ("A", "a")
+        opt = torch.optim.AdamW(
+            [{"params": [v for k, v in W.items() if k not in estado],
+              "weight_decay": 0.0},
+             {"params": [W[k] for k in estado], "weight_decay": decaimiento_a}],
+            lr=lr)
+    else:
+        opt = torch.optim.Adam(W.values(), lr=lr)
     M = len(pos["p"])
     hist, acum = [], 0.0
     for paso in range(1, pasos + 1):
@@ -388,6 +397,39 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
             hist.append(round(acum / 100, 5))
             acum = 0.0
     return {k: v.detach().numpy().astype(np.float32) for k, v in W.items()}, hist
+
+
+def aceptacion_por_partes(pesos: dict | None, pos: dict,
+                          parte: int = 8192) -> np.ndarray:
+    """``aceptacion(pos, g_de(pesos, pos))`` por partes (con el estado, h en
+    float32 de todo de una vez no entra comodo)."""
+    M = len(pos["p"])
+    out = [aceptacion(b, g_de(pesos, b)) for b in
+           (_tomar(pos, slice(i, i + parte)) for i in range(0, M, parte))]
+    return np.concatenate(out) if out else np.zeros(0, np.float32)
+
+
+def diagnostico(nuevo: dict, servida: dict | None, Pe: dict, Pa: dict,
+                a_new: np.ndarray, a_srv: np.ndarray) -> dict:
+    """Fuera de linea: pesos entrenables; nueva contra servida por tramo en lo
+    apartado (IC95 por pedido); aceptacion esperada en todo lo entrenado y en lo
+    apartado (nueva y servida en los dos) y la brecha: la mejora en lo entrenado
+    menos la mejora en lo apartado (sobreajuste si es grande)."""
+    tr = np.asarray(Pa["tramo"])
+    por_tramo = {}
+    for i, n in enumerate(TRAMOS):
+        m = tr == i
+        por_tramo[n] = (dif_pareada(a_new[m], a_srv[m], Pa["pedido"][m])
+                        | {"posiciones": int(m.sum())})
+    e_new = aceptacion_por_partes(nuevo, Pe)
+    e_srv = aceptacion_por_partes(servida, Pe)
+    ent = {"nueva": float(e_new.mean()), "servida": float(e_srv.mean())}
+    apa = {"nueva": float(a_new.mean()), "servida": float(a_srv.mean())}
+    mej_e, mej_a = ent["nueva"] - ent["servida"], apa["nueva"] - apa["servida"]
+    return {"pesos": int(sum(np.asarray(v).size for v in nuevo.values())),
+            "por_tramo": por_tramo, "entrenado": ent, "apartado": apa,
+            "mejora_entrenado": mej_e, "mejora_apartado": mej_a,
+            "brecha": mej_e - mej_a}
 
 
 # --- servidor ------------------------------------------------------------------------
@@ -655,7 +697,8 @@ class Ciclo:
                 return self._fin(r, t0)
         Pe, Pa = _tomar(pos, ent), _tomar(pos, ap)
         semilla = a.semilla + len(self.historia)
-        nuevo, hist = entrenar(self.cand, Pe, a.pasos, a.lote, a.lr, semilla)
+        nuevo, hist = entrenar(self.cand, Pe, a.pasos, a.lote, a.lr, semilla,
+                               a.decaimiento_a)
         self.cand = nuevo
         r["entrenado"] = True
         r["perdida_cada_100"] = hist
@@ -667,6 +710,10 @@ class Ciclo:
         r["aceptacion_servida"] = float(a_srv.mean())
         r["suma_nueva"], r["suma_servida"] = float(a_new.sum()), float(a_srv.sum())
         r["dif"] = dif
+        if self.servidor is None:
+            # fuera de linea (comparar formatos y entrenamientos con las mismas filas
+            # y el mismo apartado): por tramo, y lo entrenado contra lo apartado
+            r["diagnostico"] = diagnostico(nuevo, self.serv, Pe, Pa, a_new, a_srv)
         # control: la g capturada en las filas servidas con la version vigente
         ctl = Pa["version"] == self.version_serv
         r["control_n"] = int(ctl.sum())
@@ -682,7 +729,8 @@ class Ciclo:
         if a.crecer and not self.crecio and a.crecer_min <= M:
             if self.grande is None:
                 self.grande = inicial(a.semilla + 7, a.crecer_oculta, self.E, self.H)
-            self.grande, _ = entrenar(self.grande, Pe, a.pasos, a.lote, a.lr, semilla)
+            self.grande, _ = entrenar(self.grande, Pe, a.pasos, a.lote, a.lr, semilla,
+                                      a.decaimiento_a)
             gr = self._comparar(self.grande, Pa, a_srv)
             r["grande"] = {"oculta": a.crecer_oculta,
                            "aceptacion": float(gr["a"].mean()), "dif": gr["dif"]}
@@ -796,6 +844,23 @@ class Ciclo:
                if gr else "")
             + f"; {r['decision']}; version en servicio {r['version']}"
             f" ({r['segundos']} s)")
+        dg = r.get("diagnostico")
+        if dg:
+            def ic(x):
+                c = x.get("ic95")
+                return ("sin posiciones" if x.get("dif") is None else
+                        f"{x['dif']:+.4f} [{c[0]:+.4f}, {c[1]:+.4f}] "
+                        f"({x.get('grupos')} pedidos, {x['posiciones']} posiciones)")
+            _fila(
+                f"ciclo {r['ciclo']} diagnostico: pesos entrenables {dg['pesos']}; "
+                "nueva contra servida en lo apartado por tramo: "
+                + ", ".join(f"{n} {ic(x)}" for n, x in dg["por_tramo"].items())
+                + f"; entrenado nueva {dg['entrenado']['nueva']:.4f} servida "
+                f"{dg['entrenado']['servida']:.4f} (mejora "
+                f"{dg['mejora_entrenado']:+.4f}); apartado nueva "
+                f"{dg['apartado']['nueva']:.4f} servida "
+                f"{dg['apartado']['servida']:.4f} (mejora "
+                f"{dg['mejora_apartado']:+.4f}); brecha {dg['brecha']:+.4f}")
         (self.salida / "ciclos.json").write_text(json.dumps(
             self.historia, indent=1, ensure_ascii=False, default=float))
         return r
@@ -833,6 +898,9 @@ def argumentos(argv=None):
     ap.add_argument("--pasos", type=int, default=300)
     ap.add_argument("--lote", type=int, default=4096)
     ap.add_argument("--lr", type=float, default=0.01)
+    ap.add_argument("--decaimiento-a", type=float, default=0.0,
+                    help="formato 2: decaimiento de pesos (AdamW) solo sobre A y a; "
+                         "0 (por defecto): Adam sin decaimiento, como siempre")
     ap.add_argument("--G", type=float, default=G_DEFECTO,
                     help="recorte de g si ni la fila ni el engine traen el suyo")
     ap.add_argument("--semilla", type=int, default=0)
