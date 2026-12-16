@@ -201,6 +201,44 @@ def test_training_recovers_push():
     assert abs(pn.mean() - 0.1) < 0.02
 
 
+def test_acceptance_loss_trains():
+    """The acceptance loss (sum_k min(p, q) against the registered target p)
+    raises the expected acceptance on unseen rows when p carries the list push
+    the draft lacks, starting from zero."""
+    beta = (0.5, 1.5, 2.5)
+    d, lg = _synthetic_set(30000, 2, beta, 0.0, 3)
+    lp = lg - lg.max(-1, keepdims=True)
+    d["cand_lp"] = (lp - np.log(np.exp(lp).sum(-1, keepdims=True))).astype(
+        np.float32)
+    d["cand"] = np.tile(np.arange(K), (len(lg), 1))
+    tr, ev = np.arange(20000), np.arange(20000, 30000)
+    Se, Sv = CE.senales(d, tr), CE.senales(d, ev)
+    b0 = np.zeros(6, np.float32)
+    m = CE.crear("lineal", 2, [0.0] * 3, 8, b0, 0, "cpu")
+    hist = CE.entrenar(m, CE._tensores(Se, d["y"][tr], "cpu"), 300, 4096, 0.05, 0,
+                       tipo="acept")
+    assert hist[-1] < hist[0]
+    dl, _ = CE.predecir(m, CE._tensores(Sv, d["y"][ev], "cpu"))
+    lq0 = CE._log_softmax(Sv["s"])
+    lq1 = CE._log_softmax(Sv["s"] + dl)
+    a0 = CE.acept0(lq0, d["cand_lp"][ev], d["cand"][ev]).mean()
+    a1 = CE.acept0(lq1, d["cand_lp"][ev], d["cand"][ev]).mean()
+    best = CE.acept0(d["cand_lp"][ev], d["cand_lp"][ev], d["cand"][ev]).mean()
+    assert a1 > a0 + 0.5 * (best - a0), (a0, a1, best)
+
+
+def test_beta_times_t_base():
+    """With ``por_t`` the untrained corrector adds beta * T to in-list scores."""
+    d, _ = _synthetic_set(500, 2, (1.0, 1.0, 2.0), 0.1, 4)
+    d["temp"] = np.full(500, 0.5, np.float32)
+    S = CE.senales(d, np.arange(500))
+    m = CE.crear("lineal", 2, [1.0, 1.0, 2.0], 8, np.zeros(6, np.float32), 0,
+                 "cpu", True)
+    dl, _ = CE.predecir(m, CE._tensores(S, d["y"], "cpu"))
+    want = 0.5 * np.asarray([1.0, 1.0, 2.0], np.float32)[S["tramo"]][:, None]
+    np.testing.assert_allclose(dl, want * S["en"], rtol=1e-6)
+
+
 def test_acceptance_helpers():
     p = np.log(np.full((1, K), 1.0 / K))
     cand = np.arange(K)[None]
