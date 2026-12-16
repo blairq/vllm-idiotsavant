@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import collections
 import queue
+import shutil
 import threading
 import time
 
@@ -61,7 +62,7 @@ C3 = -7723592293110705685
 ANILLO = 16
 RANURAS = 3          # 0: ceros (g = 0); 1 y 2: de trabajo
 # campos de ``meta`` que vienen de la placa (float32 en ``pend_meta``)
-META_PLACA = ("temp", "rep", "frec", "pres", "min_p", "top_k", "top_p")
+META_PLACA = ("temp", "rep", "frec", "pres", "min_p", "top_k", "top_p", "tope")
 
 
 # --- referencia en torch del hash (int64 con vuelta) -------------------------------
@@ -159,6 +160,9 @@ class Corrector:
         self.x = torch.zeros(n, P, K, K, D, dtype=torch.float16, device=dev)
         self.g = torch.zeros(n, P, K, K, dtype=torch.float16, device=dev)
         self.r = torch.zeros(n, P, max(DE, 1), dtype=torch.float32, device=dev)
+        # la matriz de puntajes del paso en float32 sin g (la captura lee de aca la
+        # fila recorrida, en la precision que leyo el recorrido)
+        self.s_srv = torch.zeros(n, P, K, K, dtype=torch.float32, device=dev)
         self.cap = CapturaLiviana(self, filas, dev) if principal else None
 
     # --- por pedido ------------------------------------------------------------------
@@ -234,6 +238,7 @@ class Corrector:
         ancla = spec.input_buffers.input_ids[spec._anchor_indices[:num_reqs]]
         unario = spec._q4_vivo["unario"][:num_reqs]
         out = self.out[:num_reqs]
+        self.s_srv[:num_reqs].copy_(pares)
         if self.DE:
             self._estado(spec._q4_vivo["h5"][:num_reqs], num_reqs)
         args = (pares, out, unario, cand.contiguous(), ancla, spec.sample_idx_mapping,
@@ -582,33 +587,50 @@ class Corrector:
         }
 
 
+# filas empaquetadas de la captura: (nombre, forma por fila) en tres buffers por
+# tipo (int32, float32, float16); ``verificado`` junta cada uno con un solo gather
+_I32 = (("cand", (P, K)), ("idx", (P,)), ("pen_cuenta", (P, K)),
+        ("pen_prompt", (P, K)), ("tramo", (P,)), ("grupo", ()), ("ranura", ()),
+        ("version", ()))
+_F32 = (("s", (P, K)), ("lp", (P, K)), ("tau", (P,)), ("minp_mult", (P,)),
+        ("mp", (len(META_PLACA),)))
+_F16 = (("x", (P, K, D)), ("g", (P, K)))
+
+
+def _offsets(campos) -> tuple[dict[str, tuple[int, int, tuple]], int]:
+    out, o = {}, 0
+    for nombre, forma in campos:
+        n = int(np.prod(forma)) if forma else 1
+        out[nombre] = (o, n, forma)
+        o += n
+    return out, o
+
+
 class CapturaLiviana:
     """Filas para entrenar en vivo (solo el rango 0): lo de la propuesta queda por
-    ranura (``pend_*``), la log p del rechazo en ``lp`` y al verificar se copia la
-    fila completa a la memoria fijada sin esperar (anillo de ``ANILLO``); un hilo
-    escribe fragmentos de ``FRAGMENTO_FILAS`` y rota con el tope de disco."""
+    ranura en tres buffers empaquetados, la log p del rechazo en ``lp`` y al
+    verificar se juntan con un gather por buffer y se copian a la memoria fijada sin
+    esperar (anillo de ``ANILLO``); un hilo escribe fragmentos de
+    ``FRAGMENTO_FILAS`` y rota con el tope de disco. Solo filas del grupo vivo con
+    algo verificado."""
 
     def __init__(self, corr: Corrector, filas: int, dev: torch.device) -> None:
         self.corr = corr
         self.dev = dev
         f = filas
         self.ok = torch.zeros(f, dtype=torch.bool, device=dev)
-        self.cand = torch.zeros(f, P, K, dtype=torch.int32, device=dev)
-        self.idx = torch.zeros(f, P, dtype=torch.int8, device=dev)
-        self.s = torch.zeros(f, P, K, dtype=torch.float32, device=dev)
-        self.x = torch.zeros(f, P, K, D, dtype=torch.float16, device=dev)
-        self.g = torch.zeros(f, P, K, dtype=torch.float16, device=dev)
-        self.pc = torch.zeros(f, P, K, dtype=torch.int16, device=dev)
-        self.pp = torch.zeros(f, P, K, dtype=torch.uint8, device=dev)
-        self.lp = torch.full((f, P, K), float("nan"), dtype=torch.float32,
-                             device=dev)
-        self.tau = torch.ones(f, P, dtype=torch.float32, device=dev)
-        self.minp_m = torch.ones(f, P, dtype=torch.float32, device=dev)
-        self.tramo = torch.zeros(f, P, dtype=torch.uint8, device=dev)
-        self.grupo = torch.zeros(f, dtype=torch.uint8, device=dev)
-        self.mp = torch.zeros(f, len(META_PLACA), dtype=torch.float32, device=dev)
-        self.ranura = torch.zeros(f, dtype=torch.uint8, device=dev)
-        self.version = torch.zeros(f, dtype=torch.int32, device=dev)
+        self.o32, n32 = _offsets(_F32)
+        self.oi, ni = _offsets(_I32)
+        self.o16, n16 = _offsets(_F16)
+        self.b32 = torch.zeros(f, n32, dtype=torch.float32, device=dev)
+        self.bi = torch.zeros(f, ni, dtype=torch.int32, device=dev)
+        self.b16 = torch.zeros(f, n16, dtype=torch.float16, device=dev)
+        for buf, offs in ((self.b32, self.o32), (self.bi, self.oi),
+                          (self.b16, self.o16)):
+            for nombre, (o, n, forma) in offs.items():
+                v = buf[:, o:o + n]
+                setattr(self, nombre, v.unflatten(1, forma) if forma else v[:, 0])
+        self.lp.fill_(float("nan"))
         # el estado del DFlash2 de cada posicion (formato 2), bits bf16
         self.h = (torch.zeros(f, P, corr.H, dtype=torch.bfloat16, device=dev)
                   if corr.DE else None)
@@ -620,9 +642,14 @@ class CapturaLiviana:
         self.borrados = collections.Counter()
         self.costo_ns = 0
         self.llamadas = 0
-        # al lado de las corridas (datos/t/borrador_vivo/, montada en el engine)
+        # al lado de las corridas (datos/t/borrador_vivo/, montada en el engine);
+        # la carpeta del arranque existe desde el arranque (la lee el entrenador)
         self.raiz = opciones.carpeta_base().parent / "corrector_vivo"
         self.carpeta = self.raiz / time.strftime("%Y%m%d-%H%M%S")
+        try:
+            self.carpeta.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            log.warning("[Q4 VIVO] corrector captura: carpeta %s: %s", self.carpeta, e)
         self._hilo = threading.Thread(target=self._escritor, daemon=True,
                                       name="q4-corrector-captura")
         self._hilo.start()
@@ -631,10 +658,11 @@ class CapturaLiviana:
         self.ok[r] = False
         self.lp[r] = float("nan")
 
-    def propuesto(self, spec, vivo, idx: torch.Tensor, pen, params,
-                  top_k: torch.Tensor | None) -> None:
+    def propuesto(self, spec, vivo, idx: torch.Tensor, pen, st) -> None:
         """Despues del recorrido (fuera del grafo): lo de la fila recorrida de cada
-        pedido del lote, en su ranura."""
+        pedido del lote, en su ranura. ``st``: el estado del muestreo del borrador
+        (``borrador_muestreo_q4._state``) o None; sin penalizaciones o sin filtros
+        compilados en el recorrido, sus parametros van neutros (no actuaron)."""
         t0 = time.perf_counter_ns()
         n = idx.shape[0]
         corr = self.corr
@@ -650,32 +678,36 @@ class CapturaLiviana:
         from vllm.idiotsavant.vivo.control import penalizaciones
 
         pp, pc = penalizaciones(pen, idx, b["cand"][:n])
-        self.cand[seguro] = b["cand"][:n]
-        self.idx[seguro] = pos
-        self.s[seguro] = b["pares"][:n][ar, aj, fila].float()
+        self.cand[seguro] = b["cand"][:n].to(torch.int32)
+        self.idx[seguro] = pos.to(torch.int32)
+        # la fila recorrida en float32, como la leyo el recorrido (sin g)
+        self.s[seguro] = corr.s_srv[:n][ar, aj, fila]
         self.x[seguro] = corr.x[:n][ar, aj, fila]
         if self.h is not None:
             self.h[seguro] = b["h5"][:n]
         self.g[seguro] = corr.g[:n][ar, aj, fila]
-        self.pc[seguro] = pc
-        self.pp[seguro] = pp
+        self.pen_cuenta[seguro] = pc.to(torch.int32)
+        self.pen_prompt[seguro] = pp.to(torch.int32)
         self.tau[seguro] = vivo.tau_req[seguro]
-        self.minp_m[seguro] = vivo.minp_req[seguro]
-        self.tramo[seguro] = vivo.tramo_req[seguro].to(torch.uint8)[:, None].expand(
+        self.minp_mult[seguro] = vivo.minp_req[seguro]
+        self.tramo[seguro] = vivo.tramo_req[seguro].to(torch.int32)[:, None].expand(
             -1, P)
-        self.grupo[seguro] = vivo.grupo_req[seguro].to(torch.uint8)
+        self.grupo[seguro] = vivo.grupo_req[seguro].to(torch.int32)
         temp = spec.temperature[seguro.clamp(max=spec.temperature.shape[0] - 1)]
-        if params is not None:
-            sg = seguro.clamp(max=params.shape[1] - 1)
-            pr = params[:, sg]
-            tk = (top_k[sg].clamp(max=2 ** 24).float() if top_k is not None
-                  else torch.full_like(temp, float(K)))
+        cero = torch.zeros_like(temp)
+        rep, frec, pres = cero + 1, cero, cero
+        min_p, top_k, top_p = cero, cero + float(2 ** 24), cero + 1
+        if st is not None:
+            sg = seguro.clamp(max=st.params.shape[1] - 1)
+            pr = st.params[:, sg]
             # REP, FREQ, PRES, TOP_P, MIN_P de borrador_muestreo_q4
-            mp = torch.stack([temp, pr[0], pr[1], pr[2], pr[4], tk, pr[3]], 1)
-        else:
-            cero = torch.zeros_like(temp)
-            mp = torch.stack([temp, cero + 1, cero, cero, cero, cero, cero + 1], 1)
-        self.mp[seguro] = mp
+            if st.penalties:
+                rep, frec, pres = pr[0], pr[1], pr[2]
+            if st.filters:
+                min_p, top_p = pr[4], pr[3]
+                top_k = st.top_k[sg].clamp(max=2 ** 24).float()
+        self.mp[seguro] = torch.stack([temp, rep, frec, pres, min_p, top_k, top_p,
+                                       cero + corr.tope], 1)
         self.ranura[seguro] = corr.usar
         self.version[seguro] = int(corr.ranuras[corr.usar]["version"])
         self.lp[seguro] = float("nan")
@@ -697,22 +729,20 @@ class CapturaLiviana:
         self.cosechar()
         n = idx.shape[0]
         seguro = torch.where(idx >= 0, idx, self.corr.max_num_reqs).to(torch.int64)
-        ok = self.ok[seguro]
+        ns_ = ns[:n].to(torch.int32)
+        gi = self.bi[seguro]
+        ok = (self.ok[seguro] & (gi[:, self.oi["grupo"][0]] == opciones.VIVO)
+              & (ns_ > 0))
         emit = torch.full((n, P + 1), -1, dtype=torch.int32, device=smp.device)
         cols = min(smp.shape[1], P + 1)
         ar = torch.arange(cols, device=smp.device)[None, :]
-        emit[:, :cols] = torch.where(ar < ns[:n, None], smp[:n, :cols].to(torch.int32),
+        emit[:, :cols] = torch.where(ar < ns_[:, None], smp[:n, :cols].to(torch.int32),
                                      -1)
-        datos = {"ok": ok, "cand": self.cand[seguro], "idx": self.idx[seguro],
-                 "s": self.s[seguro], "x": self.x[seguro], "g": self.g[seguro],
-                 "pen_cuenta": self.pc[seguro], "pen_prompt": self.pp[seguro],
-                 "lp": self.lp[seguro], "emit": emit, "ns": ns[:n].to(torch.int32),
-                 "tau": self.tau[seguro], "minp_mult": self.minp_m[seguro],
-                 "tramo": self.tramo[seguro], "grupo": self.grupo[seguro],
-                 "mp": self.mp[seguro], "ranura": self.ranura[seguro],
-                 "version": self.version[seguro]}
+        datos = {"i": torch.cat([gi, emit, ns_[:, None], ok.to(torch.int32)[:, None]],
+                                1),
+                 "f32": self.b32[seguro], "f16": self.b16[seguro]}
         if self.h is not None:
-            datos[F.CAMPO_H] = self.h[seguro].view(torch.int16)
+            datos["h"] = self.h[seguro].view(torch.int16)
         self.ok[seguro] = False
         if len(self.en_vuelo) >= ANILLO:
             self.descartadas["anillo"] += n
@@ -729,39 +759,64 @@ class CapturaLiviana:
         self.llamadas += 1
         self.costo_ns += time.perf_counter_ns() - t0
 
+    @staticmethod
+    def _col(a: np.ndarray, offs: dict, nombre: str) -> np.ndarray:
+        o, n, forma = offs[nombre]
+        x = a[:, o:o + n]
+        return x.reshape(len(a), *forma) if forma else x[:, 0]
+
     def cosechar(self) -> None:
         while self.en_vuelo and (self.en_vuelo[0][0] is None
                                  or self.en_vuelo[0][0].query()):
             _, host, pedidos, paso, t_ns = self.en_vuelo.popleft()
-            ok = host["ok"].numpy()
+            ai = host["i"].numpy()
+            ok = ai[:, -1] > 0
             if not ok.any():
                 continue
+            ai, a32, a16 = ai[ok], host["f32"].numpy()[ok], host["f16"].numpy()[ok]
             m = int(ok.sum())
+            ni = sum(x[1] for x in self.oi.values())
             meta = np.zeros(m, F.META)
             meta["t_ns"] = t_ns
             meta["paso"] = paso
             meta["pedido"] = pedidos[ok]
-            meta["tramo"] = host["tramo"].numpy()[ok]
-            meta["grupo"] = host["grupo"].numpy()[ok]
-            meta["ns"] = host["ns"].numpy()[ok]
-            mp = host["mp"].numpy()[ok]
+            meta["tramo"] = self._col(ai, self.oi, "tramo")
+            meta["grupo"] = self._col(ai, self.oi, "grupo")
+            meta["ns"] = ai[:, ni + P + 1]
+            mp = self._col(a32, self.o32, "mp")
             for i, k in enumerate(META_PLACA):
                 meta[k] = mp[:, i]
-            meta["tau"] = host["tau"].numpy()[ok]
-            meta["minp_mult"] = host["minp_mult"].numpy()[ok]
-            meta["ranura"] = host["ranura"].numpy()[ok]
-            meta["version"] = host["version"].numpy()[ok]
-            filas = {"meta": meta}
+            meta["tau"] = self._col(a32, self.o32, "tau")
+            meta["minp_mult"] = self._col(a32, self.o32, "minp_mult")
+            meta["ranura"] = self._col(ai, self.oi, "ranura")
+            meta["version"] = self._col(ai, self.oi, "version")
+            filas = {"meta": meta, "emit": np.ascontiguousarray(ai[:, ni:ni + P + 1])}
             for k in F.CAMPOS:
-                filas[k] = np.ascontiguousarray(host[k].numpy()[ok]).astype(
-                    F.CAMPOS[k][1], copy=False)
-            if F.CAMPO_H in host:
-                filas[F.CAMPO_H] = np.ascontiguousarray(host[F.CAMPO_H].numpy()[ok])
+                if k == "emit":
+                    continue
+                src = (ai, self.oi) if k in self.oi else (
+                    (a32, self.o32) if k in self.o32 else (a16, self.o16))
+                filas[k] = np.ascontiguousarray(self._col(src[0], src[1], k)).astype(
+                    F.CAMPOS[k][1])
+            if "h" in host:
+                filas[F.CAMPO_H] = np.ascontiguousarray(host["h"].numpy()[ok])
             try:
                 self.cola.put_nowait(filas)
                 self.filas += m
             except queue.Full:
                 self.descartadas["cola"] += m
+
+    def _escribir(self, pend: list[dict]) -> None:
+        todo = {k: np.concatenate([p[k] for p in pend]) for k in pend[0]}
+        self.carpeta.mkdir(parents=True, exist_ok=True)
+        try:
+            F.escribir_fragmento(self.carpeta, self.fragmentos, todo)
+        except Exception:
+            # sin dejar el .parcial (si no, el mismo numero falla siempre)
+            parcial = self.carpeta / f"{self.fragmentos:06d}{F.PARCIAL}"
+            shutil.rmtree(parcial, ignore_errors=True)
+            raise
+        self.fragmentos += 1
 
     def _escritor(self) -> None:
         pend: list[dict] = []
@@ -780,17 +835,15 @@ class CapturaLiviana:
                 pass
             if n and (n >= F.FRAGMENTO_FILAS or time.monotonic() - ultimo > 600):
                 try:
-                    todo = {k: np.concatenate([p[k] for p in pend])
-                            for k in pend[0]}
-                    self.carpeta.mkdir(parents=True, exist_ok=True)
-                    F.escribir_fragmento(self.carpeta, self.fragmentos, todo)
-                    self.fragmentos += 1
-                    b = F.rotar(self.raiz, self.corr.disco_gb)
-                    self.borrados.update(b)
+                    self._escribir(pend)
                 except Exception as e:  # noqa: BLE001 - la captura no frena el paso
                     log.warning("[Q4 VIVO] corrector captura: %s: %s",
                                 type(e).__name__, e)
                     self.descartadas["escritura"] += n
+                try:
+                    self.borrados.update(F.rotar(self.raiz, self.corr.disco_gb))
+                except OSError as e:
+                    log.warning("[Q4 VIVO] corrector captura: rotar: %s", e)
                 pend, n = [], 0
                 ultimo = time.monotonic()
 

@@ -266,7 +266,7 @@ META = np.dtype([
     ("grupo", "u1"), ("ns", "u1"), ("temp", "<f4"), ("tau", "<f4", (P,)),
     ("ranura", "u1"), ("version", "<i4"), ("rep", "<f4"), ("frec", "<f4"),
     ("pres", "<f4"), ("min_p", "<f4"), ("minp_mult", "<f4", (P,)), ("top_k", "<i4"),
-    ("top_p", "<f4"),
+    ("top_p", "<f4"), ("tope", "<f4"),   # tope: el G servido en ese paso
 ])
 # {archivo: (forma de una fila, dtype)} de un fragmento (ademas de ``meta.npy``)
 CAMPOS = {
