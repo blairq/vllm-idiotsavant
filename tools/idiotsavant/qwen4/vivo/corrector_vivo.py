@@ -203,6 +203,7 @@ def posiciones(d: dict, G: float = G_DEFECTO) -> tuple[dict, int]:
     return {
         **extra,
         "x": d["x"][r, j], "s": d["s"][r, j].astype(np.float32),
+        "cand": c.astype(np.int32),
         "g_serv": d["g"][r, j],
         "n": np.minimum(n[r, j], np.iinfo(np.int16).max).astype(np.int16),
         "flag": flag[r, j], "p": p.astype(np.float32),
@@ -299,6 +300,61 @@ def desde_servida(serv: dict | None, E: int, H: int, semilla: int
     return {k: np.array(v, np.float32) for k, v in serv.items()}, "la servida"
 
 
+# --- termino cruzado (``--cruzado r``, solo fuera de linea) --------------------------
+# Correccion de bajo rango del termino estado x token del selector del borrador:
+# ds(j, k) = (P e_k) . (Q h_j), con e_k = successor_codebook[cand_k] (256, el mismo
+# codebook que usa el selector del engine, indexado con los ids globales de
+# ``cand``) y h_j el estado del borrador; se suma a g antes del recorte.
+CODEBOOK = None          # torch bf16 [vocab, 256], ``cargar_codebook``
+CRUZADO_PARTE = 4096
+
+
+def cargar_codebook(dir_borrador: str | pathlib.Path):
+    """``candidate_selector.successor_codebook`` del ``model.safetensors`` del
+    borrador (tal cual: bf16 [vocab, 256])."""
+    global CODEBOOK
+    from safetensors import safe_open
+
+    ruta = pathlib.Path(dir_borrador) / "model.safetensors"
+    with safe_open(str(ruta), framework="pt") as f:
+        CODEBOOK = f.get_tensor("candidate_selector.successor_codebook")
+    return CODEBOOK
+
+
+def con_cruzado(pesos: dict, r: int, H: int, semilla: int,
+                escala: float = 0.1) -> dict[str, np.ndarray]:
+    """Suma P [r, d] al azar chica y Q [r, H] en cero (ds = 0: arranca igual)."""
+    d = int(CODEBOOK.shape[1])
+    rng = np.random.default_rng(semilla + 2)
+    w = dict(pesos)
+    w["P"] = (rng.standard_normal((r, d)) * escala / np.sqrt(d)).astype(np.float32)
+    w["Q"] = np.zeros((r, H), np.float32)
+    return w
+
+
+def ds_torch(P, Q, cand, h):
+    """ds [M, 16] (torch): ``cand`` [M, 16] ids, ``h`` [M, H] float32."""
+    import torch
+
+    e = CODEBOOK[cand.to(torch.int64)].float()                  # [M, 16, d]
+    return ((e @ P.T) * (h @ Q.T)[:, None, :]).sum(-1)
+
+
+def ds_de(pesos: dict, pos: dict) -> np.ndarray:
+    """ds [M, 16] en float32, por partes."""
+    import torch
+
+    M = len(pos["s"])
+    out = np.zeros((M, K), np.float32)
+    P, Q = torch.from_numpy(pesos["P"]), torch.from_numpy(pesos["Q"])
+    with torch.no_grad():
+        for i in range(0, M, CRUZADO_PARTE):
+            sl = slice(i, i + CRUZADO_PARTE)
+            out[sl] = ds_torch(P, Q, torch.from_numpy(pos["cand"][sl]),
+                               torch.from_numpy(FMT.h_float32(pos["h"][sl]))).numpy()
+    return out
+
+
 # --- reproduccion del servicio (numpy) -----------------------------------------------
 
 
@@ -320,6 +376,8 @@ def g_de(pesos: dict | None, pos: dict) -> np.ndarray:
     if pesos is None:
         return np.zeros((M, K), np.float32)
     g = FMT.g(pesos, z_de(pesos, z_base(pos), h_de(pos)))
+    if "Q" in pesos:
+        g = g + ds_de(pesos, pos)
     G = pos["G"][:, None]
     return np.clip(g, -G, G).astype(np.float32)
 
@@ -343,23 +401,27 @@ def aceptacion(pos: dict, g: np.ndarray) -> np.ndarray:
 
 
 def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
-             semilla: int, decaimiento_a: float = 0.0) -> tuple[dict, list[float]]:
+             semilla: int, decaimiento_a: float = 0.0,
+             decaimiento_cruzado: float = 0.0) -> tuple[dict, list[float]]:
     """Adam sobre -sum_k min(p, q) con el mismo orden que ``log_q`` (la mascara de
     los filtros sale de los puntajes sin gradiente). ``decaimiento_a`` > 0: AdamW
-    con ese decaimiento de pesos solo sobre la proyeccion del estado (A y a; el
-    resto sin decaimiento). Devuelve (pesos, perdida cada 100 pasos)."""
+    con ese decaimiento de pesos solo sobre la proyeccion del estado (A y a);
+    ``decaimiento_cruzado`` > 0, lo mismo sobre P y Q del termino cruzado; el
+    resto sin decaimiento. Devuelve (pesos, perdida cada 100 pasos)."""
     import torch
 
     torch.manual_seed(semilla)
     rng = np.random.default_rng(semilla)
     W = {k: torch.tensor(np.asarray(v, np.float32), requires_grad=True)
          for k, v in pesos.items()}
-    if decaimiento_a > 0 and "A" in W:
-        estado = ("A", "a")
+    grupos = [(("A", "a"), decaimiento_a), (("P", "Q"), decaimiento_cruzado)]
+    grupos = [(ks, d) for ks, d in grupos if d > 0 and ks[0] in W]
+    if grupos:
+        con = {k for ks, _ in grupos for k in ks}
         opt = torch.optim.AdamW(
-            [{"params": [v for k, v in W.items() if k not in estado],
-              "weight_decay": 0.0},
-             {"params": [W[k] for k in estado], "weight_decay": decaimiento_a}],
+            [{"params": [v for k, v in W.items() if k not in con],
+              "weight_decay": 0.0}]
+            + [{"params": [W[k] for k in ks], "weight_decay": d} for ks, d in grupos],
             lr=lr)
     else:
         opt = torch.optim.Adam(W.values(), lr=lr)
@@ -373,7 +435,11 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
             z = torch.cat([z, r[:, None, :].expand(-1, z.shape[1], -1)], -1)
         h = torch.relu(z @ W["W1"].T + W["b1"])
         G = torch.from_numpy(b["G"])[:, None]
-        g = torch.maximum(torch.minimum(h @ W["w2"] + W["b2"][0], G), -G)
+        g = h @ W["w2"] + W["b2"][0]
+        if "Q" in W:
+            g = g + ds_torch(W["P"], W["Q"], torch.from_numpy(b["cand"]),
+                             torch.from_numpy(h_de(b)))
+        g = torch.maximum(torch.minimum(g, G), -G)
         esc = torch.from_numpy((b["tau"] * b["temp"]).astype(np.float32))[:, None]
         s1 = torch.from_numpy(b["s"]) + esc * g
         rep = torch.from_numpy(b["rep"].astype(np.float32))[:, None]
@@ -410,11 +476,14 @@ def aceptacion_por_partes(pesos: dict | None, pos: dict,
 
 
 def diagnostico(nuevo: dict, servida: dict | None, Pe: dict, Pa: dict,
-                a_new: np.ndarray, a_srv: np.ndarray) -> dict:
+                a_new: np.ndarray, a_srv: np.ndarray, ref: dict | None = None
+                ) -> dict:
     """Fuera de linea: pesos entrenables; nueva contra servida por tramo en lo
     apartado (IC95 por pedido); aceptacion esperada en todo lo entrenado y en lo
     apartado (nueva y servida en los dos) y la brecha: la mejora en lo entrenado
-    menos la mejora en lo apartado (sobreajuste si es grande)."""
+    menos la mejora en lo apartado (sobreajuste si es grande). Con ``ref``
+    (``--referencia``), la nueva contra esa capa en las mismas posiciones
+    apartadas (IC95 por pedido)."""
     tr = np.asarray(Pa["tramo"])
     por_tramo = {}
     for i, n in enumerate(TRAMOS):
@@ -429,7 +498,10 @@ def diagnostico(nuevo: dict, servida: dict | None, Pe: dict, Pa: dict,
     return {"pesos": int(sum(np.asarray(v).size for v in nuevo.values())),
             "por_tramo": por_tramo, "entrenado": ent, "apartado": apa,
             "mejora_entrenado": mej_e, "mejora_apartado": mej_a,
-            "brecha": mej_e - mej_a}
+            "brecha": mej_e - mej_a} | ({} if ref is None else {
+        "contra_referencia": dif_pareada(a_new, aceptacion_por_partes(ref, Pa),
+                                         Pa["pedido"])
+        | {"posiciones": int(len(a_new))}})
 
 
 # --- servidor ------------------------------------------------------------------------
@@ -580,6 +652,9 @@ class Ciclo:
         self.bloques: list[tuple[int, dict]] = []   # (filas, posiciones) por fragmento
         self.n = 0
         self.historia: list[dict] = []
+        # ``--referencia``: la capa contra la que el diagnostico da la diferencia
+        self.ref = (FMT.leer_pesos(pathlib.Path(a.referencia).read_bytes())["pesos"]
+                    if a.referencia and servidor is None else None)
         if servidor is not None:
             self.sincronizar()
 
@@ -625,7 +700,10 @@ class Ciclo:
         partida: la capa en servicio salvo ``--desde-cero``."""
         con_h = all(FMT.CAMPO_H in f for f in frs)
         self.E = int(self.estado_max) if con_h and self.estado_max else 0
-        self.H = frs[0][FMT.CAMPO_H].shape[-1] if self.E else 0
+        if self.a.cruzado and not con_h:
+            raise SystemExit("--cruzado pide fragmentos con h")
+        self.H = (frs[0][FMT.CAMPO_H].shape[-1] if self.E or self.a.cruzado
+                  else 0)
         motivo = "--desde-cero"
         if not self.a.desde_cero:
             self.cand, motivo = desde_servida(self.serv, self.E, self.H,
@@ -635,14 +713,18 @@ class Ciclo:
             desde = f"de cero ({motivo})"
         else:
             desde = f"desde la version {self.version_serv} ({motivo})"
+        if self.a.cruzado:
+            self.cand = con_cruzado(self.cand, self.a.cruzado, self.H, self.a.semilla)
         _fila(f"formato {2 if self.E else 1}: oculta {FMT.oculta_de(self.cand)}"
               + (f", estado E {self.E} sobre H {self.H}" if self.E else "")
+              + (f", cruzado r {self.a.cruzado} sobre H {self.H}" if self.a.cruzado
+                 else "")
               + f"; {desde}")
 
     def agregar(self, frs: list[dict]) -> int:
         if frs and self.E is None:
             self._arrancar(frs)
-        if self.E:
+        if self.E or self.a.cruzado:
             antes = len(frs)
             frs = [f for f in frs if FMT.CAMPO_H in f]
             self.sin_h += antes - len(frs)
@@ -698,7 +780,7 @@ class Ciclo:
         Pe, Pa = _tomar(pos, ent), _tomar(pos, ap)
         semilla = a.semilla + len(self.historia)
         nuevo, hist = entrenar(self.cand, Pe, a.pasos, a.lote, a.lr, semilla,
-                               a.decaimiento_a)
+                               a.decaimiento_a, a.decaimiento_cruzado)
         self.cand = nuevo
         r["entrenado"] = True
         r["perdida_cada_100"] = hist
@@ -713,7 +795,8 @@ class Ciclo:
         if self.servidor is None:
             # fuera de linea (comparar formatos y entrenamientos con las mismas filas
             # y el mismo apartado): por tramo, y lo entrenado contra lo apartado
-            r["diagnostico"] = diagnostico(nuevo, self.serv, Pe, Pa, a_new, a_srv)
+            r["diagnostico"] = diagnostico(nuevo, self.serv, Pe, Pa, a_new, a_srv,
+                                           self.ref)
         # control: la g capturada en las filas servidas con la version vigente
         ctl = Pa["version"] == self.version_serv
         r["control_n"] = int(ctl.sum())
@@ -730,7 +813,7 @@ class Ciclo:
             if self.grande is None:
                 self.grande = inicial(a.semilla + 7, a.crecer_oculta, self.E, self.H)
             self.grande, _ = entrenar(self.grande, Pe, a.pasos, a.lote, a.lr, semilla,
-                                      a.decaimiento_a)
+                                      a.decaimiento_a, a.decaimiento_cruzado)
             gr = self._comparar(self.grande, Pa, a_srv)
             r["grande"] = {"oculta": a.crecer_oculta,
                            "aceptacion": float(gr["a"].mean()), "dif": gr["dif"]}
@@ -807,6 +890,12 @@ class Ciclo:
             self.cand, self.grande, self.crecio = self.grande, None, True
 
     def _escribir(self, pesos: dict, version: int) -> tuple[pathlib.Path, str]:
+        if "Q" in pesos:
+            # termino cruzado (solo fuera de linea): el engine no lo lee; npz aparte
+            ruta = self.salida / "pesos" / f"v{version:06d}_cruzado.npz"
+            ruta.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(ruta, **pesos)
+            return ruta, ""
         ruta = self.salida / "pesos" / f"v{version:06d}.safetensors"
         ruta.parent.mkdir(parents=True, exist_ok=True)
         return ruta, FMT.escribir_pesos(ruta, pesos, version)
@@ -860,7 +949,10 @@ class Ciclo:
                 f"{dg['mejora_entrenado']:+.4f}); apartado nueva "
                 f"{dg['apartado']['nueva']:.4f} servida "
                 f"{dg['apartado']['servida']:.4f} (mejora "
-                f"{dg['mejora_apartado']:+.4f}); brecha {dg['brecha']:+.4f}")
+                f"{dg['mejora_apartado']:+.4f}); brecha {dg['brecha']:+.4f}"
+                + (f"; contra la referencia en lo apartado "
+                   f"{ic(dg['contra_referencia'])}"
+                   if "contra_referencia" in dg else ""))
         (self.salida / "ciclos.json").write_text(json.dumps(
             self.historia, indent=1, ensure_ascii=False, default=float))
         return r
@@ -901,6 +993,19 @@ def argumentos(argv=None):
     ap.add_argument("--decaimiento-a", type=float, default=0.0,
                     help="formato 2: decaimiento de pesos (AdamW) solo sobre A y a; "
                          "0 (por defecto): Adam sin decaimiento, como siempre")
+    ap.add_argument("--cruzado", type=int, default=0,
+                    help="solo fuera de linea: rango r del termino cruzado ds = (P e_k)"
+                         " . (Q h_j) (e_k del successor_codebook del borrador, h_j el "
+                         "estado; Q arranca en cero); pide fragmentos con h y "
+                         "--borrador; 0 (por defecto): sin termino")
+    ap.add_argument("--decaimiento-cruzado", type=float, default=0.0,
+                    help="decaimiento de pesos (AdamW) solo sobre P y Q")
+    ap.add_argument("--borrador", default=None,
+                    help="carpeta del checkpoint del borrador que carga el engine "
+                         "(su model.safetensors trae el successor_codebook)")
+    ap.add_argument("--referencia", default=None,
+                    help="fuera de linea: pesos (formato del engine) contra los que "
+                         "el diagnostico da la diferencia pareada en lo apartado")
     ap.add_argument("--G", type=float, default=G_DEFECTO,
                     help="recorte de g si ni la fila ni el engine traen el suyo")
     ap.add_argument("--semilla", type=int, default=0)
@@ -932,6 +1037,14 @@ def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
 
+    if a.cruzado and not a.fragmentos:
+        raise SystemExit("--cruzado es solo fuera de linea (--fragmentos)")
+    if a.cruzado:
+        if not a.borrador:
+            raise SystemExit("--cruzado pide --borrador")
+        cb = cargar_codebook(a.borrador)
+        _fila(f"termino cruzado r {a.cruzado}: successor_codebook "
+              f"{list(cb.shape)} de {a.borrador}")
     torch.set_num_threads(a.hilos)
     if a.prioridad:
         os.nice(a.prioridad)

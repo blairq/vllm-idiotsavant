@@ -694,3 +694,52 @@ def test_state_weight_decay_only_on_the_projection(tmp_path):
     con, _ = CV.entrenar(w2, pos, 60, 256, 0.03, 9, 5.0)
     assert all(np.array_equal(sin[k], cero[k]) for k in sin)
     assert np.linalg.norm(con["A"]) < np.linalg.norm(sin["A"])
+
+
+def _cross_setup(tmp_path, monkeypatch, r=3):
+    """Fragment with h, a format 1 layer with nonzero g, and a small codebook for
+    the candidate ids (100..115)."""
+    pos, _ = _pos(tmp_path, _fragment(60, 47, True, 0, H=8))
+    monkeypatch.setattr(CV, "CODEBOOK", torch.from_numpy(
+        np.random.default_rng(3).standard_normal((128, 4)).astype(np.float32)
+    ).to(torch.bfloat16))
+    w = CV.inicial(4, 16)
+    w["w2"][:] = np.random.default_rng(5).standard_normal(16).astype(np.float32)
+    return pos, w, CV.con_cruzado(w, r, 8, 4)
+
+
+def test_cross_term_with_zero_q_is_bit_identical(tmp_path, monkeypatch):
+    """``--cruzado`` starts with Q = 0: g and the acceptance are the same bits as
+    the layer without the term."""
+    pos, w, wc = _cross_setup(tmp_path, monkeypatch)
+    assert not wc["Q"].any() and wc["P"].any()
+    g, gc = CV.g_de(w, pos), CV.g_de(wc, pos)
+    assert g.any()
+    assert np.array_equal(g.view(np.uint32), gc.view(np.uint32))
+    a, ac = CV.aceptacion(pos, g), CV.aceptacion(pos, gc)
+    assert np.array_equal(a.view(np.uint32), ac.view(np.uint32))
+
+
+def test_cross_term_reorders_candidates_and_learns_from_zero(tmp_path,
+                                                             monkeypatch):
+    """A constructed term that only rewards candidate id 105 (k = 5) moves it to
+    the top of every position; training from Q = 0 moves Q (the gradient reaches
+    it)."""
+    pos, w, wc = _cross_setup(tmp_path, monkeypatch, r=1)
+    cb = torch.zeros((128, 4), dtype=torch.bfloat16)
+    cb[105, 0] = 1.0
+    monkeypatch.setattr(CV, "CODEBOOK", cb)
+    wc["P"] = np.array([[1.0, 0.0, 0.0, 0.0]], np.float32)
+    pos = dict(pos, h=np.full_like(pos["h"], 0x3F80))     # h = 1.0 (bf16 bits)
+    wc["Q"] = np.full((1, 8), 10.0, np.float32)
+    ds = CV.ds_de(wc, pos)
+    assert (ds[:, 5] == 80.0).all() and not np.delete(ds, 5, 1).any()
+    big = dict(pos, G=np.full(len(pos["G"]), 1e4, np.float32))
+    esc = (pos["tau"] * pos["temp"])[:, None]
+    top0 = np.argmax(pos["s"] + esc * CV.g_de(w, big), -1)
+    top1 = np.argmax(pos["s"] + esc * CV.g_de(wc, big), -1)
+    assert (top0 != 5).any() and (top1 == 5).all()
+    (tmp_path / "b").mkdir()
+    pos, _, wz = _cross_setup(tmp_path / "b", monkeypatch)
+    out, _ = CV.entrenar(wz, pos, 20, 128, 0.03, 9, 0.0, 1.0)
+    assert out["Q"].any() and set(out) == set(wz)
