@@ -14,6 +14,7 @@ Synthetic data with known answers:
 * ``test_training_recovers_push``: labels sampled from ``softmax(s + beta_t *
   in_list)`` plus a 10 % "none" rate; training from zero recovers the push per
   segment, the none rate and the oracle likelihood.
+* ``test_list_mass_signal``: the list-mass signals on a hand-computed case.
 * ``test_acceptance_helpers``: first-token acceptance and the block-rule judge on
   hand-computed cases.
 
@@ -216,3 +217,28 @@ def test_acceptance_helpers():
     # a row whose text stops before n_prop - 1 without leaving the 16 is skipped
     f, _ = CE.juez_block(fila[:3], j[:3], lqx[:3], lpx[:3], y[:3], np.full(3, 2))
     assert f.tolist() == [0]
+
+
+def test_list_mass_signal():
+    """``lista_masa`` is the draft probability (no push) on in-list candidates,
+    only on those candidates; ``lista_lmasa`` is its clipped log / 10."""
+    s = np.zeros((2, K), np.float32)
+    s[0, 0] = np.log(3.0)          # row 0: q = 3/18 on cand 0, 1/18 on the rest
+    s[1, 0] = 30.0                 # row 1: almost all mass outside the list
+    en = np.zeros((2, K), bool)
+    en[0, [0, 1]] = True
+    en[1, 5] = True
+    d = {"s_sin": s, "tau": np.ones(2, np.float32), "temp": np.ones(2, np.float32),
+         "en_lista": en, "veces": np.zeros((2, K), np.uint16),
+         "d": np.zeros((2, K), np.int32), "qwen": np.zeros((2, K), bool),
+         "suc": np.zeros((2, K), bool), "tramo": np.zeros(2, np.uint8),
+         "j": np.zeros(2, np.uint8), "_P": 1}
+    X = CE.senales(d, np.arange(2))["X"]
+    im = CE.SENALES.index("lista_masa")
+    il = CE.SENALES.index("lista_lmasa")
+    np.testing.assert_allclose(X[0, [0, 1], im], 4.0 / 18.0, rtol=1e-5)
+    assert (X[0, 2:, im] == 0).all() and (X[0, 2:, il] == 0).all()
+    np.testing.assert_allclose(X[0, 0, il], np.log(4.0 / 18.0) / 10, rtol=1e-5)
+    # row 1: mass ~ e^-30, the log is clipped at -10
+    np.testing.assert_allclose(X[1, 5, il], -1.0, rtol=1e-6)
+    assert X[1, 5, im] < 1e-10

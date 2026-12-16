@@ -320,6 +320,15 @@ def armar_captura(c: leer.Corrida, ic: int, a, cuentas: Counter,
             # tokens de salida que no estan en las filas: el del prefill (1) y los
             # de pasos sin fila; mas de 1 con el pedido terminado = hueco
             cuentas[f"faltan_tokens_{min(int(tok_sal) - len(texto), 5)}"] += 1
+            # el planificador corta lo emitido despues de la parada
+            # (``Scheduler._update_request_with_output``: ``del new_token_ids[...]``)
+            # y ``tokens_salida`` (``num_generation_tokens``) no lo cuenta; la fila
+            # del worker si (``num_sampled``). Esos tokens no son texto del pedido:
+            # quedan afuera como x* (la lista ya no se usa despues de ellos).
+            limite = int(tok_sal) - 1
+            if len(texto) > limite >= 0:
+                cuentas["tokens_tras_la_parada"] += len(texto) - limite
+                texto, fuente = texto[:limite], fuente[:limite]
         usar[us], exacto[us], sig_a[us] = True, ex, sa
         for k_, v in s.items():
             sen[k_][us] = v
