@@ -707,11 +707,15 @@ class Vivo:
         if self.corr is not None:
             # la captura liviana antes de correr la tabla de n-gramas (no la usa)
             if self.corr.cap is not None:
+                # nb: el largo del borrador verificado de cada pedido en este paso
+                # (None: sin borradores en el lote)
+                nbs = input_batch.num_draft_tokens_per_req
                 self.corr.cap.verificado(
                     idx, np.asarray(input_batch.idx_mapping_np[:n]), smp, ns,
                     self.pedido_np[np.clip(np.asarray(input_batch.idx_mapping_np[:n]),
                                            0, self.max_num_reqs)].astype(np.int64),
-                    self.paso)
+                    self.paso,
+                    np.zeros(n, np.int64) if nbs is None else np.asarray(nbs[:n]))
             self.corr.anotar(idx, smp, ns)
             self.corr.marcar_paso()
         tramo.actualizar(self.tramo_req, idx, smp, ns)
@@ -735,7 +739,8 @@ class Vivo:
             from vllm.idiotsavant import borrador_muestreo_q4
 
             self.corr.cap.propuesto(self.spec, self, input_batch.idx_mapping[:n], pen,
-                                    borrador_muestreo_q4._state)
+                                    borrador_muestreo_q4._state,
+                                    idx_np=np.asarray(input_batch.idx_mapping_np[:n]))
         if not (self.principal and self.nivel) or n == 0 or self.spec is None:
             return
         spec = self.spec

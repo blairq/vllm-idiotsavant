@@ -13,6 +13,8 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
   untouched.
 * ``test_state_kernel_on_gpu``: with the DFlash2 state (format 2) the layer agrees
   with the reference, and a format-1 layer gives the same bits with the state on.
+* ``test_light_capture_on_gpu``: the light capture (device blocks, one pinned copy
+  per closed block on its own stream) gives the rows the corrector served.
 * ``test_kernels_compiled_not_interpreted``: both kernels are compiled for the
   card (``JITFunction`` with compiled variants), not interpreted.
 
@@ -122,6 +124,16 @@ def test_state_kernel_on_gpu():
         outs.append((_cpu(c.aplicar(*T._paso(33, dev=DEV), 4)), _cpu(c.g)))
     assert torch.equal(outs[0][0], outs[1][0])
     assert torch.equal(outs[0][1], outs[1][1])
+
+
+def test_light_capture_on_gpu(tmp_path, monkeypatch):
+    """The light capture on the card: proposal, rejection log p and verification
+    written device to device into the block, one pinned copy on its own stream with
+    an event when the block closes, and the rows equal to the corrector's own
+    buffers (same checks as the CPU test)."""
+    c = T._corrector_principal(tmp_path, monkeypatch, 60, dev=DEV)
+    assert c.cap.corriente is not None and c.cap.host[0]["i"].is_pinned()
+    T._comprobar_captura(c, DEV)
 
 
 def test_kernels_compiled_not_interpreted():

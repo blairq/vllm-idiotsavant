@@ -29,11 +29,15 @@ corrector uses on the CPU:
   last layer at zero, in a work slot, gives the scores bit for bit; a batch row with
   no request (``req_state`` -1) is left untouched.
 * ``test_light_capture_path``: proposal -> rejection log p -> verification ->
-  fragment, through ``CapturaLiviana`` (rank 0), with the walked row, neutral
-  sampling parameters, only live-group rows with something verified, and a failed
-  write that leaves no ``.parcial`` behind.
+  closed block -> fragment, through ``CapturaLiviana`` (rank 0), with the walked
+  row, neutral sampling parameters, only live-group rows with something verified,
+  and a failed write that leaves no ``.parcial`` behind.
 * ``test_light_rejection_hook``: without the full capture, the rejection gives the
-  log p of the 16 candidates of each verified draft row.
+  log p of the 16 candidates of each verified draft row, in the capture row of its
+  slot's proposal.
+* ``test_capture_blocks``: the two device blocks: one copy per full block, a full
+  block discarded (and counted) while the other is not harvested, steps with no
+  draft (nb = 0) not kept.
 * ``test_trainer_bodies``: the bodies the live trainer sends go through the API
   validator and the worker order; a file outside ``datos/t/borrador_vivo`` is
   refused.
@@ -417,61 +421,75 @@ def test_zero_last_layer_is_bitwise_identity(kernels):
     assert int(c.x[2].abs().max()) == 0 and float(c.g[2].min()) == 1.0
 
 
-def _corrector_principal(tmp_path, monkeypatch, seed: int) -> Corrector:
+def _corrector_principal(tmp_path, monkeypatch, seed: int,
+                         dev: str = "cpu") -> Corrector:
     from vllm.idiotsavant.vivo import corrector as C
 
     monkeypatch.setenv("VLLM_Q4_VIVO_DIR", str(tmp_path / "corridas"))
     monkeypatch.setattr(C.CapturaLiviana, "_escritor", lambda self: None)
-    c = Corrector(FILAS - 1, P, torch.device("cpu"), _cfg(), _memoria(seed),
+    c = Corrector(FILAS - 1, P, torch.device(dev), _cfg(), _memoria(seed, dev),
                   principal=True, H=H)
     return c
 
 
-def test_light_capture_path(tmp_path, monkeypatch):
-    c = _corrector_principal(tmp_path, monkeypatch, 60)
+def _comprobar_captura(c: Corrector, dev: str = "cpu") -> dict:
+    """One proposal -> rejection log p -> verification -> closed block -> rows,
+    checked against the corrector's own buffers; returns the rows."""
     cap = c.cap
-    assert cap.carpeta.is_dir()                       # from startup (A4)
     _anotar_pasos((c,), 61)
     assert "rechazo" not in c.orden(_orden_cargar(_pesos(16, 62), 4))
-    spec, vivo, cand, scores = _paso(63)
+    spec, vivo, cand, scores = _paso(63, dev=dev)
     c.aplicar(spec, vivo, cand, scores, 4)
-    idx = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
-    cap.propuesto(spec, vivo, idx, None, None)
+    idx_c = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
+    idx = idx_c.to(dev)
+    cap.propuesto(spec, vivo, idx, None, None, idx_np=idx_c.numpy())
     # rejection: one verified row per (request, j < P) with its log p
     estado = idx.to(torch.int64).repeat_interleave(P)
-    paso = torch.arange(P).repeat(4)
-    lp = torch.randn(4 * P, K)
-    cap.rechazo(lp, estado, paso, torch.ones(4 * P, dtype=torch.bool))
-    smp = torch.randint(0, V, (4, P + 1), dtype=torch.int32)
-    ns = torch.tensor([3, 2, 4, 0], dtype=torch.int32)   # slot 3: nothing verified
+    paso = torch.arange(P, device=dev).repeat(4)
+    lp = torch.randn(4 * P, K).to(dev)
+    cap.rechazo(lp, estado, paso, torch.ones(4 * P, dtype=torch.bool, device=dev))
+    smp = torch.randint(0, V, (4, P + 1), dtype=torch.int32).to(dev)
+    ns = torch.tensor([3, 2, 4, 0], dtype=torch.int32, device=dev)  # slot 3: none
     pedidos = np.array([10, 12, 11, 13], np.int64)
-    cap.verificado(idx, idx.numpy(), smp, ns, pedidos, 7)
-    cap.cosechar()
-    filas = cap.cola.get_nowait()
+    cap.verificado(idx, idx_c.numpy(), smp, ns, pedidos, 7,
+                   np.array([P, P, P, P]))
+    cap.cerrar()
+    filas = cap._armar(cap.cola.get_nowait())
+    assert cap.libre == [True, True]
     # only the live group (slot 1 is control) with something verified (slot 3 not)
     assert filas["meta"]["pedido"].tolist() == [10, 12]
     m = filas["meta"]
     assert m["ns"].tolist() == [3, 2] and m["paso"].tolist() == [7, 7]
+    assert m["nb"].tolist() == [P, P]
     assert m["version"].tolist() == [4, 4] and m["ranura"].tolist() == [1, 1]
     assert np.allclose(m["tope"], 3.0) and np.allclose(m["rep"], 1.0)
     assert np.all(m["top_k"] == 2 ** 24) and np.allclose(m["top_p"], 1.0)
     assert np.allclose(m["min_p"], 0.0) and np.allclose(m["temp"], [0.7, 1.0])
     for i, b in enumerate((0, 1)):                   # batch rows 0 and 1
         # the walked index: the first candidate equal to the proposed token
-        c3 = spec._q4_vivo["cand"][b]
-        el = (c3 == spec.draft_tokens[b][:, None]).to(torch.int8).argmax(-1).numpy()
+        c3 = spec._q4_vivo["cand"][b].cpu()
+        el = (c3 == spec.draft_tokens[b].cpu()[:, None]).to(torch.int8).argmax(-1)
+        el = el.numpy()
         assert filas["idx"][i].tolist() == el.tolist()
         fila = [0] + el[:-1].tolist()
         for j in range(P):
-            s_ = c.s_srv[b, j, fila[j]].numpy()
+            s_ = c.s_srv[b, j, fila[j]].cpu().numpy()
             assert np.array_equal(filas["s"][i, j], s_)
-            assert np.array_equal(filas["x"][i, j], c.x[b, j, fila[j]].numpy())
-            assert np.array_equal(filas["g"][i, j], c.g[b, j, fila[j]].numpy())
-        assert np.array_equal(filas["lp"][i], lp[b * P:(b + 1) * P].numpy())
+            assert np.array_equal(filas["x"][i, j], c.x[b, j, fila[j]].cpu().numpy())
+            assert np.array_equal(filas["g"][i, j], c.g[b, j, fila[j]].cpu().numpy())
+        assert np.array_equal(filas["lp"][i], lp[b * P:(b + 1) * P].cpu().numpy())
         n_ = int(ns[b])
         assert filas["emit"][i, :n_].tolist() == smp[b, :n_].tolist()
         assert (filas["emit"][i, n_:] == -1).all()
     assert filas["pen_prompt"].dtype == np.uint8 and (filas["pen_prompt"] == 255).all()
+    return filas
+
+
+def test_light_capture_path(tmp_path, monkeypatch):
+    c = _corrector_principal(tmp_path, monkeypatch, 60)
+    cap = c.cap
+    assert cap.carpeta.is_dir()                       # from startup (A4)
+    filas = _comprobar_captura(c)
     # a failed write leaves no .parcial and the next one works (B6)
     estorbo = cap.carpeta / f"{cap.fragmentos:06d}{F.PARCIAL}"
     estorbo.mkdir()
@@ -493,6 +511,10 @@ def test_light_rejection_hook(tmp_path, monkeypatch):
     cache = torch.randint(0, 40, (FILAS, P, K), generator=g)
     vivo = types.SimpleNamespace(
         spec=types.SimpleNamespace(_cached_candidate_ids=cache), P=P, corr=c)
+    # slots 2 and 0 proposed into capture rows 10 and 20
+    fila_de = {2: 10, 0: 20}
+    for r, f in fila_de.items():
+        c.cap.fila_de[r] = f
     # two requests (slots 2 and 0): 3 and 2 draft rows plus the bonus row each
     req_state = torch.tensor([2, 2, 2, 2, 0, 0, 0])
     paso = torch.tensor([0, 1, 2, 3, 0, 1, 2])
@@ -505,9 +527,44 @@ def test_light_rejection_hook(tmp_path, monkeypatch):
         esperado = ls[fila, cache[r, j]]
         borr = j < (3 if r == 2 else 2)
         if borr:
-            torch.testing.assert_close(c.cap.lp[r, j], esperado)
-    assert bool(torch.isnan(c.cap.lp[2, 3]).all())     # the bonus row: not written
-    assert bool(torch.isnan(c.cap.lp[0, 2]).all())
+            torch.testing.assert_close(c.cap.lp[fila_de[r], j], esperado)
+    assert bool(torch.isnan(c.cap.lp[10, 3]).all())    # the bonus row: not written
+    assert bool(torch.isnan(c.cap.lp[20, 2]).all())
+    # nothing else touched but the spare row
+    otras = [i for i in range(c.cap.sobra) if i not in fila_de.values()]
+    assert bool(torch.isnan(c.cap.lp[otras]).all())
+
+
+def test_capture_blocks(tmp_path, monkeypatch):
+    """Two blocks on the device: a full block is copied once on switching and its
+    rows come out in order; with the other block still not harvested the full one is
+    discarded and counted; a step with no draft (nb = 0) is not kept and counted."""
+    from vllm.idiotsavant.vivo import corrector as C
+
+    monkeypatch.setattr(C, "BLOQUE", 8)
+    c = _corrector_principal(tmp_path, monkeypatch, 90)
+    cap = c.cap
+    spec, vivo, cand, scores = _paso(91)
+    c.aplicar(spec, vivo, cand, scores, 4)
+    idx = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
+    smp = torch.randint(0, V, (4, P + 1), dtype=torch.int32)
+    ns = torch.tensor([3, 2, 4, 1], dtype=torch.int32)
+    pedidos = np.array([10, 12, 11, 13], np.int64)
+    nb = np.array([P, 0, P, P])            # slot 2: a step with no draft
+    for paso in range(1, 6):
+        cap.propuesto(spec, vivo, idx, None, None)
+        cap.verificado(idx, idx.numpy(), smp, ns, pedidos, paso, nb)
+        if paso == 3:     # the third proposal did not fit: block 0 copied
+            assert cap.b == 1 and cap.libre == [False, True] and cap.llamadas == 1
+    # the fifth did not fit in block 1 and block 0 was not harvested: block 1 is
+    # discarded (its rows counted: the 4 verified rows of steps 3 and 4) and reused
+    assert cap.descartadas["bloque"] == 2 * 4 and cap.b == 1 and cap.base == 4
+    filas = cap._armar(cap.cola.get_nowait())
+    assert cap.libre == [True, True]
+    assert filas["meta"]["paso"].tolist() == [1, 1, 2, 2]
+    assert filas["meta"]["pedido"].tolist() == [10, 13] * 2
+    assert cap.descartadas["sin_borrador"] == 2
+    assert cap.cola.empty()
 
 
 def test_trainer_bodies(tmp_path, monkeypatch):
@@ -652,20 +709,19 @@ def test_measure_order(tmp_path, monkeypatch, kernels):
     smp = torch.randint(0, V, (4, P + 1), dtype=torch.int32)
     ns = torch.tensor([3, 2, 4, 1], dtype=torch.int32)
     pedidos = np.array([10, 12, 11, 13], np.int64)
-    filas = []
     for paso in range(4):
         c.aplicar(spec, vivo, cand, scores, 4)
         c.cap.propuesto(spec, vivo, idx, None, None)
         c.cap.verificado(idx, idx.numpy(), smp, ns, pedidos, paso)
-        c.cap.cosechar()
-        while not c.cap.cola.empty():
-            filas.append(int(c.cap.cola.get_nowait()["meta"]["paso"][0]))
-    assert filas == [1, 3]
+    c.cap.cerrar()
+    filas = c.cap._armar(c.cap.cola.get_nowait())
+    assert sorted(set(filas["meta"]["paso"].tolist())) == [1, 3]
+    assert c.cap.cola.empty()
     c.orden({"accion": "medir", "captura": False, "cada": 1})
     c.cap.propuesto(spec, vivo, idx, None, None)
     c.cap.verificado(idx, idx.numpy(), smp, ns, pedidos, 9)
-    c.cap.cosechar()
-    assert c.cap.cola.empty()
+    c.cap.cerrar()
+    assert c.cap.cola.empty() and c.cap.base == 0
     c.orden({"accion": "medir", "captura": True})
     assert c.medir == {"senales": True, "anotar": True, "captura": True, "cada": 1}
     assert int(c.apag[0]) == 0

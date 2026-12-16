@@ -13,10 +13,11 @@ captura liviana para entrenar en vivo.
   senales y g se calculan igual (tambien con la ranura 0) para la captura.
 * Despues de verificar (``anotar``, los dos rangos): la tabla de n-gramas de cada
   pedido (todo lo emitido, especiales incluidos).
-* Captura liviana (solo el rango 0): ``propuesto`` deja por ranura lo de la
-  propuesta (la fila que recorrio el recorrido en cada j), ``rechazo`` la log p del
-  Qwen4 en los 16 de cada posicion verificada y ``verificado`` arma la fila con lo
-  emitido y la copia a la memoria fijada sin esperar; un hilo escribe los
+* Captura liviana (solo el rango 0): ``propuesto`` escribe lo de la propuesta (la
+  fila que recorrio el recorrido en cada j) en la fila siguiente de un bloque en la
+  placa, ``rechazo`` la log p del Qwen4 en los 16 de cada posicion verificada y
+  ``verificado`` lo emitido, todo placa a placa; al llenarse el bloque se copia
+  entero a la memoria fijada (una copia por bloque) y un hilo escribe los
   fragmentos (``corrector_formato.escribir_fragmento``) y rota con el tope de disco.
 
 Orden ``corrector`` (``POST /vivo/corrector``, los dos rangos, en el mismo hueco
@@ -60,8 +61,9 @@ MUL = 1099511628211
 C1 = -7046029254386353131
 C2 = -4658895280553007687
 C3 = -7723592293110705685
-ANILLO = 16
 RANURAS = 3          # 0: ceros (g = 0); 1 y 2: de trabajo
+BLOQUE = 2048        # filas de cada uno de los dos bloques de la captura en la placa
+CIERRE_S = 60.0      # un bloque con filas se cierra a lo sumo a este tiempo
 # campos de ``meta`` que vienen de la placa (float32 en ``pend_meta``)
 META_PLACA = ("temp", "rep", "frec", "pres", "min_p", "top_k", "top_p", "tope")
 
@@ -666,6 +668,9 @@ _I32 = (("cand", (P, K)), ("idx", (P,)), ("pen_cuenta", (P, K)),
 _F32 = (("s", (P, K)), ("lp", (P, K)), ("tau", (P,)), ("minp_mult", (P,)),
         ("mp", (len(META_PLACA),)))
 _F16 = (("x", (P, K, D)), ("g", (P, K)))
+# lo de cada fila que esta en el host (``verificado``): nada de eso pasa por la placa
+_META_HOST = np.dtype([("verif", "?"), ("pedido", "<i8"), ("paso", "<i8"),
+                       ("t_ns", "<i8"), ("nb", "u1")])
 
 
 def _offsets(campos) -> tuple[dict[str, tuple[int, int, tuple]], int]:
@@ -678,24 +683,44 @@ def _offsets(campos) -> tuple[dict[str, tuple[int, int, tuple]], int]:
 
 
 class CapturaLiviana:
-    """Filas para entrenar en vivo (solo el rango 0): lo de la propuesta queda por
-    ranura en tres buffers empaquetados, la log p del rechazo en ``lp`` y al
-    verificar se juntan con un gather por buffer y se copian a la memoria fijada sin
-    esperar (anillo de ``ANILLO``); un hilo escribe fragmentos de
-    ``FRAGMENTO_FILAS`` y rota con el tope de disco. Solo filas del grupo vivo con
-    algo verificado."""
+    """Filas para entrenar en vivo (solo el rango 0), sin tocar el host en el paso.
+
+    Dos bloques de ``BLOQUE`` filas en la placa (campos empaquetados en tres buffers
+    por tipo, mas ``h``) y una fila de sobra. ``propuesto`` toma las filas
+    siguientes del bloque en uso (un contador en el host) y escribe ahi lo de la
+    propuesta; un mapa ranura -> fila (en la placa y su copia en el host) dice a
+    ``rechazo`` y a ``verificado`` donde completar la log p, lo emitido y ``ns``,
+    con escrituras placa a placa. Lo del host (pedido, paso, hora, ``nb``) va a un
+    arreglo numpy por fila. Cuando el bloque se llena (o pasan ``CIERRE_S`` con
+    filas) ``propuesto`` cambia al otro bloque y recien ahi lanza UNA copia del
+    lleno a su memoria fijada (corriente propia y un evento); el hilo escritor
+    espera ese evento, se queda con las filas del grupo vivo con algo verificado
+    contra una propuesta (``ns`` > 0 y ``nb`` > 0) y libera el bloque. Si el otro
+    bloque todavia no se libero, el lleno se descarta y se reescribe
+    (``descartadas["bloque"]``). Las filas propuestas y nunca verificadas no se
+    guardan.
+
+    El cambio va en ``propuesto``: en el paso, ``verificado`` (las propuestas del
+    paso anterior) corre antes que ``propuesto``, asi que al cambiar ya no queda
+    nada del bloque lleno por verificar; el mapa vuelve a la sobra."""
 
     def __init__(self, corr: Corrector, filas: int, dev: torch.device) -> None:
         self.corr = corr
         self.dev = dev
-        f = filas
-        self.ok = torch.zeros(f, dtype=torch.bool, device=dev)
+        self.cuda = dev.type == "cuda"
+        self.BL = BL = BLOQUE
+        if BL < filas:
+            raise ValueError(f"captura: bloque de {BL} filas < {filas} ranuras")
+        R = 2 * BL + 1
+        self.sobra = 2 * BL
         self.o32, n32 = _offsets(_F32)
         self.oi, ni = _offsets(_I32)
         self.o16, n16 = _offsets(_F16)
-        self.b32 = torch.zeros(f, n32, dtype=torch.float32, device=dev)
-        self.bi = torch.zeros(f, ni, dtype=torch.int32, device=dev)
-        self.b16 = torch.zeros(f, n16, dtype=torch.float16, device=dev)
+        self.ni = ni
+        # i32: lo de la propuesta, emit [P + 1] y ns (los dos de ``verificado``)
+        self.bi = torch.zeros(R, ni + P + 2, dtype=torch.int32, device=dev)
+        self.b32 = torch.zeros(R, n32, dtype=torch.float32, device=dev)
+        self.b16 = torch.zeros(R, n16, dtype=torch.float16, device=dev)
         for buf, offs in ((self.b32, self.o32), (self.bi, self.oi),
                           (self.b16, self.o16)):
             for nombre, (o, n, forma) in offs.items():
@@ -703,18 +728,45 @@ class CapturaLiviana:
                 setattr(self, nombre, v.unflatten(1, forma) if forma else v[:, 0])
         self.lp.fill_(float("nan"))
         # el estado del DFlash2 de cada posicion (formato 2), bits bf16
-        self.h = (torch.zeros(f, P, corr.H, dtype=torch.bfloat16, device=dev)
+        self.h = (torch.zeros(R, P, corr.H, dtype=torch.bfloat16, device=dev)
                   if corr.DE else None)
-        self.en_vuelo: collections.deque = collections.deque()
-        self.cola: queue.Queue = queue.Queue(maxsize=64)
+        self.ar = torch.arange(R, dtype=torch.int64, device=dev)
+        self._nan = torch.full((filas, P * K), float("nan"), dtype=torch.float32,
+                               device=dev)
+        self._rv: torch.Tensor | None = None
+        self._rv_clave: tuple[int, int] | None = None
+        # ranura -> fila de su ultima propuesta (la sobra: ninguna)
+        self.fila_de = torch.full((filas,), self.sobra, dtype=torch.int64,
+                                  device=dev)
+        self.fila_np = np.full(filas, self.sobra, np.int64)
+        self.meta_np = np.zeros(R, _META_HOST)
+        # memoria fijada (una por bloque, preasignada), su evento y la corriente
+        pin = self.cuda
+        self.host = []
+        for _ in range(2):
+            hb = {"i": torch.empty(BL, ni + P + 2, dtype=torch.int32,
+                                   pin_memory=pin),
+                  "f32": torch.empty(BL, n32, dtype=torch.float32, pin_memory=pin),
+                  "f16": torch.empty(BL, n16, dtype=torch.float16, pin_memory=pin)}
+            if self.h is not None:
+                hb["h"] = torch.empty(BL, P, corr.H, dtype=torch.int16,
+                                      pin_memory=pin)
+            self.host.append(hb)
+        self.ev = [torch.cuda.Event() if self.cuda else None for _ in range(2)]
+        self.corriente = torch.cuda.Stream(device=dev) if self.cuda else None
+        self.libre = [True, True]       # el escritor ya se llevo lo del bloque
+        self.b = 0                      # bloque en uso
+        self.base = 0                   # filas ya tomadas del bloque en uso
+        self.abierto = time.monotonic()
+        self.cola: queue.Queue = queue.Queue(maxsize=4)
         self.filas = 0
         self.descartadas = collections.Counter()
         self.fragmentos = 0
         self.borrados = collections.Counter()
-        # tiempo de host por parte (ns) y llamadas: propuesto, verificado, cosechar
+        # tiempo de host por parte (ns) y llamadas
         self.host_ns = collections.Counter()
         self.host_n = collections.Counter()
-        self.llamadas = 0
+        self.llamadas = 0               # bloques copiados
         # captura 1 de cada ``cada`` propuestas (orden medir); lo decidido en la
         # propuesta vale para su rechazo y su verificacion (el paso siguiente)
         self.activa, self.cada, self._n, self._este = True, 1, 0, True
@@ -731,23 +783,38 @@ class CapturaLiviana:
         self._hilo.start()
 
     def reiniciar(self, r: int) -> None:
-        self.ok[r] = False
-        self.lp[r] = float("nan")
+        self.fila_de[r] = self.sobra
+        self.fila_np[r] = self.sobra
 
-    def propuesto(self, spec, vivo, idx: torch.Tensor, pen, st) -> None:
+    # --- en el paso -------------------------------------------------------------------
+    def propuesto(self, spec, vivo, idx: torch.Tensor, pen, st,
+                  idx_np: np.ndarray | None = None) -> None:
         """Despues del recorrido (fuera del grafo): lo de la fila recorrida de cada
-        pedido del lote, en su ranura. ``st``: el estado del muestreo del borrador
-        (``borrador_muestreo_q4._state``) o None; sin penalizaciones o sin filtros
-        compilados en el recorrido, sus parametros van neutros (no actuaron)."""
+        pedido del lote, en las filas siguientes del bloque. ``st``: el estado del
+        muestreo del borrador (``borrador_muestreo_q4._state``) o None; sin
+        penalizaciones o sin filtros compilados en el recorrido, sus parametros van
+        neutros (no actuaron). ``idx_np``: ``idx`` en el host (en la CPU, si falta,
+        se lee de ``idx``)."""
         self._n += 1
         self._este = self.activa and self._n % self.cada == 0
         if not self._este:
             return
         t0 = time.perf_counter_ns()
         n = idx.shape[0]
+        if idx_np is None:
+            if self.cuda:
+                raise ValueError("captura: propuesto sin idx_np en la placa")
+            idx_np = idx.numpy()
+        idx_np = np.asarray(idx_np)[:n]
+        if (self.base + n > self.BL
+                or (self.base and time.monotonic() - self.abierto > CIERRE_S)):
+            self._cambiar()
+        g0 = self.b * self.BL + self.base
+        self.base += n
         corr = self.corr
         b = spec._q4_vivo
-        cand = b["cand"][:n].to(torch.int64)
+        cand_i = b["cand"][:n]
+        cand = cand_i.to(torch.int64)
         borr = spec.draft_tokens[:n].to(torch.int64)
         pos = (cand == borr[:, :, None]).to(torch.int8).argmax(-1)   # [n, P]
         fila = torch.cat([torch.zeros(n, 1, dtype=torch.int64, device=cand.device),
@@ -757,22 +824,9 @@ class CapturaLiviana:
         seguro = torch.where(idx >= 0, idx, corr.max_num_reqs).to(torch.int64)
         from vllm.idiotsavant.vivo.control import penalizaciones
 
-        pp, pc = penalizaciones(pen, idx, b["cand"][:n])
-        self.cand[seguro] = b["cand"][:n].to(torch.int32)
-        self.idx[seguro] = pos.to(torch.int32)
-        # la fila recorrida en float32, como la leyo el recorrido (sin g)
-        self.s[seguro] = corr.s_srv[:n][ar, aj, fila]
-        self.x[seguro] = corr.x[:n][ar, aj, fila]
-        if self.h is not None:
-            self.h[seguro] = b["h5"][:n]
-        self.g[seguro] = corr.g[:n][ar, aj, fila]
-        self.pen_cuenta[seguro] = pc.to(torch.int32)
-        self.pen_prompt[seguro] = pp.to(torch.int32)
-        self.tau[seguro] = vivo.tau_req[seguro]
-        self.minp_mult[seguro] = vivo.minp_req[seguro]
-        self.tramo[seguro] = vivo.tramo_req[seguro].to(torch.int32)[:, None].expand(
-            -1, P)
-        self.grupo[seguro] = vivo.grupo_req[seguro].to(torch.int32)
+        t1 = time.perf_counter_ns()
+        pp, pc = penalizaciones(pen, idx, cand_i)
+        self._host("propuesto_pen", t1)
         temp = spec.temperature[seguro.clamp(max=spec.temperature.shape[0] - 1)]
         cero = torch.zeros_like(temp)
         rep, frec, pres = cero + 1, cero, cero
@@ -786,97 +840,169 @@ class CapturaLiviana:
             if st.filters:
                 min_p, top_p = pr[4], pr[3]
                 top_k = st.top_k[sg].clamp(max=2 ** 24).float()
-        self.mp[seguro] = torch.stack([temp, rep, frec, pres, min_p, top_k, top_p,
-                                       cero + corr.tope], 1)
-        self.ranura[seguro] = corr.usar
-        self.version[seguro] = int(corr.ranuras[corr.usar]["version"])
-        self.lp[seguro] = float("nan")
-        self.ok[seguro] = idx >= 0
-        self.ok[corr.max_num_reqs] = False
+        mp = torch.stack([temp, rep, frec, pres, min_p, top_k, top_p,
+                          cero + corr.tope], 1)
+        clave = (int(corr.usar), int(corr.ranuras[corr.usar]["version"]))
+        if self._rv_clave != clave:
+            self._rv = torch.tensor([clave], dtype=torch.int32, device=cand.device)
+            self._rv_clave = clave
+        filas = slice(g0, g0 + n)
+        # tres escrituras empaquetadas, en el orden de _I32, _F32 y _F16
+        i32 = torch.int32
+        self.bi[filas, :self.ni] = torch.cat([
+            cand_i.reshape(n, -1).to(i32), pos.to(i32), pc.reshape(n, -1).to(i32),
+            pp.reshape(n, -1).to(i32),
+            vivo.tramo_req[seguro].to(i32)[:, None].expand(-1, P),
+            vivo.grupo_req[seguro].to(i32)[:, None], self._rv.expand(n, 2)], 1)
+        self.b32[filas] = torch.cat([
+            corr.s_srv[:n][ar, aj, fila].reshape(n, -1), self._nan[:n],
+            vivo.tau_req[seguro].float(), vivo.minp_req[seguro].float(),
+            mp.float()], 1)
+        self.b16[filas] = torch.cat([
+            corr.x[:n][ar, aj, fila].reshape(n, -1),
+            corr.g[:n][ar, aj, fila].reshape(n, -1)], 1)
+        if self.h is not None:
+            self.h[filas] = b["h5"][:n]
+        self.fila_de[seguro] = torch.where(idx >= 0, self.ar[g0:g0 + n],
+                                           self.sobra)
+        v = idx_np >= 0
+        self.fila_np[idx_np[v]] = g0 + np.nonzero(v)[0]
         self._host("propuesto", t0)
 
     def rechazo(self, lp: torch.Tensor, estado: torch.Tensor, paso: torch.Tensor,
                 borr: torch.Tensor) -> None:
-        """log p del Qwen4 en los 16 de cada fila verificada del borrador."""
+        """log p del Qwen4 en los 16 de cada fila verificada del borrador, en la fila
+        de la propuesta de su ranura."""
         if not self._este:
             return
         t0 = time.perf_counter_ns()
         # sin mascara booleana (no sincroniza): lo que no es del borrador va a la
         # fila de sobra
-        e = torch.where(borr, estado, self.corr.max_num_reqs)
+        e = torch.where(borr, self.fila_de[estado], self.sobra)
         self.lp[e, paso] = lp.float()
         self._host("rechazo", t0)
 
     def verificado(self, idx: torch.Tensor, idx_np: np.ndarray, smp: torch.Tensor,
-                   ns: torch.Tensor, pedidos: np.ndarray, paso: int) -> None:
-        self.cosechar()
+                   ns: torch.Tensor, pedidos: np.ndarray, paso: int,
+                   nb: np.ndarray | None = None) -> None:
+        """Lo emitido y ``ns`` a la fila de la propuesta (placa a placa) y lo del
+        host (pedido, paso, hora, ``nb``: largo del borrador verificado; None = P)
+        al arreglo de la fila."""
         if not self._este:
             return
         t0 = time.perf_counter_ns()
         n = idx.shape[0]
         seguro = torch.where(idx >= 0, idx, self.corr.max_num_reqs).to(torch.int64)
         ns_ = ns[:n].to(torch.int32)
-        gi = self.bi[seguro]
-        ok = (self.ok[seguro] & (gi[:, self.oi["grupo"][0]] == opciones.VIVO)
-              & (ns_ > 0))
-        emit = torch.full((n, P + 1), -1, dtype=torch.int32, device=smp.device)
+        emit = torch.full((n, P + 2), -1, dtype=torch.int32, device=smp.device)
         cols = min(smp.shape[1], P + 1)
         ar = torch.arange(cols, device=smp.device)[None, :]
         emit[:, :cols] = torch.where(ar < ns_[:, None], smp[:n, :cols].to(torch.int32),
                                      -1)
-        datos = {"i": torch.cat([gi, emit, ns_[:, None], ok.to(torch.int32)[:, None]],
-                                1),
-                 "f32": self.b32[seguro], "f16": self.b16[seguro]}
-        if self.h is not None:
-            datos["h"] = self.h[seguro].view(torch.int16)
-        self.ok[seguro] = False
-        if len(self.en_vuelo) >= ANILLO:
-            self.descartadas["anillo"] += n
-            return
-        host = {k: torch.empty(v.shape, dtype=v.dtype, pin_memory=self.dev.type ==
-                               "cuda") for k, v in datos.items()}
-        for k, v in datos.items():
-            host[k].copy_(v, non_blocking=True)
-        ev = None
-        if self.dev.type == "cuda":
-            ev = torch.cuda.Event()
-            ev.record()
-        self.en_vuelo.append((ev, host, pedidos.copy(), paso, time.time_ns()))
-        self.llamadas += 1
+        emit[:, P + 1] = ns_
+        self.bi[self.fila_de[seguro], self.ni:] = emit
+        t1 = time.perf_counter_ns()
+        i_np = np.asarray(idx_np)[:n]
+        filas = self.fila_np[np.where(i_np >= 0, i_np, self.corr.max_num_reqs)]
+        m = self.meta_np
+        m["verif"][filas] = (i_np >= 0) & (filas != self.sobra)
+        m["pedido"][filas] = pedidos[:n]
+        m["paso"][filas] = paso
+        m["t_ns"][filas] = time.time_ns()
+        m["nb"][filas] = P if nb is None else np.asarray(nb)[:n]
+        m["verif"][self.sobra] = False
+        self._host("verificado_host", t1)
         self._host("verificado", t0)
 
+    def cerrar(self) -> None:
+        """Cierra el bloque en uso ya (lo que ``propuesto`` hace al llenarlo)."""
+        self._cambiar()
+
+    def _cambiar(self) -> None:
+        t0 = time.perf_counter_ns()
+        b, nfil, otro = self.b, self.base, 1 - self.b
+        # todo lo propuesto en este bloque ya paso por ``verificado``
+        self.fila_de.fill_(self.sobra)
+        self.fila_np.fill(self.sobra)
+        lo = b * self.BL
+        if self.libre[otro]:
+            if nfil:
+                self._copiar(b, nfil)
+            self.b = otro
+        else:
+            self.descartadas["bloque"] += int(self.meta_np["verif"][lo:lo + nfil].sum())
+        lo = self.b * self.BL
+        self.meta_np[lo:lo + self.BL] = np.zeros(self.BL, _META_HOST)
+        self.base = 0
+        self.abierto = time.monotonic()
+        self._host("cambiar", t0)
+
+    def _copiar(self, b: int, nfil: int) -> None:
+        lo = b * self.BL
+        src = {"i": self.bi[lo:lo + nfil], "f32": self.b32[lo:lo + nfil],
+               "f16": self.b16[lo:lo + nfil]}
+        if self.h is not None:
+            src["h"] = self.h[lo:lo + nfil].view(torch.int16)
+        dst = self.host[b]
+        if self.cuda:
+            cs = self.corriente
+            cs.wait_stream(torch.cuda.current_stream(self.dev))
+            with torch.cuda.stream(cs):
+                for k, v in src.items():
+                    dst[k][:nfil].copy_(v, non_blocking=True)
+                self.ev[b].record(cs)
+        else:
+            for k, v in src.items():
+                dst[k][:nfil].copy_(v)
+        self.libre[b] = False
+        try:
+            self.cola.put_nowait((b, nfil))
+            self.llamadas += 1
+        except queue.Full:
+            self.libre[b] = True
+            self.descartadas["cola"] += int(
+                self.meta_np["verif"][lo:lo + nfil].sum())
+
+    def _host(self, parte: str, t0: int) -> None:
+        self.host_ns[parte] += time.perf_counter_ns() - t0
+        self.host_n[parte] += 1
+
+    # --- fuera del paso (hilo escritor) -----------------------------------------------
     @staticmethod
     def _col(a: np.ndarray, offs: dict, nombre: str) -> np.ndarray:
         o, n, forma = offs[nombre]
         x = a[:, o:o + n]
         return x.reshape(len(a), *forma) if forma else x[:, 0]
 
-    def _host(self, parte: str, t0: int) -> None:
-        self.host_ns[parte] += time.perf_counter_ns() - t0
-        self.host_n[parte] += 1
-
-    def cosechar(self) -> None:
-        t0 = time.perf_counter_ns()
+    def _armar(self, item: tuple[int, int]) -> dict | None:
+        """Las filas guardables de un bloque copiado (espera su copia); libera el
+        bloque."""
+        b, nfil = item
         try:
-            self._cosechar()
-        finally:
-            self._host("cosechar", t0)
-
-    def _cosechar(self) -> None:
-        while self.en_vuelo and (self.en_vuelo[0][0] is None
-                                 or self.en_vuelo[0][0].query()):
-            _, host, pedidos, paso, t_ns = self.en_vuelo.popleft()
-            ai = host["i"].numpy()
-            ok = ai[:, -1] > 0
+            if self.ev[b] is not None:
+                self.ev[b].synchronize()
+            hb = self.host[b]
+            lo = b * self.BL
+            mh = self.meta_np[lo:lo + nfil]
+            ai = hb["i"][:nfil].numpy()
+            ni = self.ni
+            grupo = self._col(ai, self.oi, "grupo")
+            ns = ai[:, ni + P + 1]
+            vivas = mh["verif"] & (grupo == opciones.VIVO) & (ns > 0)
+            ok = vivas & (mh["nb"] > 0)
+            self.descartadas["sin_borrador"] += int((vivas & ~ok).sum())
             if not ok.any():
-                continue
-            ai, a32, a16 = ai[ok], host["f32"].numpy()[ok], host["f16"].numpy()[ok]
+                return None
+            ai = ai[ok]
+            a32 = hb["f32"][:nfil].numpy()[ok]
+            a16 = hb["f16"][:nfil].numpy()[ok]
+            mh = mh[ok]
             m = int(ok.sum())
-            ni = sum(x[1] for x in self.oi.values())
             meta = np.zeros(m, F.META)
-            meta["t_ns"] = t_ns
-            meta["paso"] = paso
-            meta["pedido"] = pedidos[ok]
+            meta["t_ns"] = mh["t_ns"]
+            meta["paso"] = mh["paso"]
+            meta["pedido"] = mh["pedido"]
+            meta["nb"] = mh["nb"]
             meta["tramo"] = self._col(ai, self.oi, "tramo")
             meta["grupo"] = self._col(ai, self.oi, "grupo")
             meta["ns"] = ai[:, ni + P + 1]
@@ -887,7 +1013,8 @@ class CapturaLiviana:
             meta["minp_mult"] = self._col(a32, self.o32, "minp_mult")
             meta["ranura"] = self._col(ai, self.oi, "ranura")
             meta["version"] = self._col(ai, self.oi, "version")
-            filas = {"meta": meta, "emit": np.ascontiguousarray(ai[:, ni:ni + P + 1])}
+            filas = {"meta": meta,
+                     "emit": np.ascontiguousarray(ai[:, ni:ni + P + 1])}
             for k in F.CAMPOS:
                 if k == "emit":
                     continue
@@ -895,13 +1022,12 @@ class CapturaLiviana:
                     (a32, self.o32) if k in self.o32 else (a16, self.o16))
                 filas[k] = np.ascontiguousarray(self._col(src[0], src[1], k)).astype(
                     F.CAMPOS[k][1])
-            if "h" in host:
-                filas[F.CAMPO_H] = np.ascontiguousarray(host["h"].numpy()[ok])
-            try:
-                self.cola.put_nowait(filas)
-                self.filas += m
-            except queue.Full:
-                self.descartadas["cola"] += m
+            if "h" in hb:
+                filas[F.CAMPO_H] = np.ascontiguousarray(hb["h"][:nfil].numpy()[ok])
+            self.filas += m
+            return filas
+        finally:
+            self.libre[b] = True
 
     def _escribir(self, pend: list[dict]) -> None:
         todo = {k: np.concatenate([p[k] for p in pend]) for k in pend[0]}
@@ -925,11 +1051,20 @@ class CapturaLiviana:
             log.warning("[Q4 VIVO] corrector captura: rotar: %s", e)
         while True:
             try:
-                f = self.cola.get(timeout=5.0)
-                pend.append(f)
-                n += len(f["meta"])
+                item = self.cola.get(timeout=5.0)
             except queue.Empty:
-                pass
+                item = None
+            if item is not None:
+                try:
+                    f = self._armar(item)
+                except Exception as e:  # noqa: BLE001 - la captura no frena el paso
+                    log.warning("[Q4 VIVO] corrector captura: %s: %s",
+                                type(e).__name__, e)
+                    self.descartadas["armar"] += 1
+                    f = None
+                if f is not None:
+                    pend.append(f)
+                    n += len(f["meta"])
             if n and (n >= F.FRAGMENTO_FILAS or time.monotonic() - ultimo > 600):
                 try:
                     self._escribir(pend)
@@ -948,7 +1083,8 @@ class CapturaLiviana:
         return {"carpeta": str(self.carpeta), "filas": self.filas,
                 "descartadas": dict(self.descartadas),
                 "fragmentos": self.fragmentos, "borrados": dict(self.borrados),
-                "en_vuelo": len(self.en_vuelo),
+                "en_vuelo": sum(not x for x in self.libre),
+                "bloque": self.BL, "bloques_copiados": self.llamadas,
                 # ms de host por llamada de cada parte (sin la placa: si una
                 # sincroniza, aca se ve el paso entero)
                 "host_ms_por_llamada": {k: self.host_ns[k] / 1e6 / self.host_n[k]
