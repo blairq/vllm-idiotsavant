@@ -82,6 +82,15 @@ def _placa(dev: torch.device, sk70: bool, filas: int, pedidos: int = 0) -> dict:
             k = Kernel("sk71_gdn_verif.cu", "sk71_gdn_verif", warps=8)
             k.cargar()
             d["k"], d["pedidos"] = k, pedidos
+            # [arbol del Qwen4, VLLM_Q4_ARBOL] SK-97 (copia de SK-71) con padres y
+            # camino por fila del lote; sin la opcion no se carga
+            from vllm.idiotsavant import arbol_q4
+
+            d["arbol"] = arbol_q4.reservar(pedidos, dev)
+            if d["arbol"] is not None:
+                k97 = Kernel("sk97_gdn_arbol.cu", "sk97_gdn_arbol", warps=8)
+                k97.cargar()
+                d["k97"] = k97
             # T = 1 va por el cuerpo de SK-70 (mas rapido; misma cuenta, mismos bits)
             k70 = Kernel("sk70_gdn_decode1.cu", "sk70_gdn_decode1", warps=8)
             k70.cargar()
@@ -312,6 +321,15 @@ def _mal71(capa, motivo: str) -> RuntimeError:
     return RuntimeError(f"VLLM_Q4_GDN_SK71=1 pero {capa.prefix}: {motivo}")
 
 
+def _kernel_verif(d: dict, spec: bool) -> tuple:
+    """(kernel, camino, padre) de la verificacion: SK-97 con los buffers del arbol
+    solo con VLLM_Q4_ARBOL y en verificacion; si no, SK-71 con NULL (la cadena)."""
+    a = d.get("arbol")
+    if a is None or not spec:
+        return d["k"], ctypes.c_uint64(0), ctypes.c_uint64(0)
+    return d["k97"], a.camino, a.padre
+
+
 def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool, q8=None) -> None:
     """La familia SK-71 sobre los pedidos del paso: decode (T = 1, por el cuerpo de
     SK-70 si son a lo sumo NMAX pedidos) o verificacion (T = K + 1, sk71_gdn_verif).
@@ -383,10 +401,11 @@ def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool, q8=None) -> None:
             d["o32_70"], d["cnt70"], core_attn_out,
         ])
         return
-    d["k"].lanzar((H, 8, n), [
+    k, camino, padre = _kernel_verif(d, spec)
+    k.lanzar((H, 8, n), [
         juntas, juntas[:, n0:], juntas.stride(0), cu, cw, cs, cs.stride(0),
         cs.stride(1), cs.stride(2), st, st.stride(0), sidx, sidx.stride(0), nacc,
-        ctypes.c_uint64(0), ctypes.c_uint64(0), slots, cinta, cin_slot, nega, dtb, nw,
+        camino, padre, slots, cinta, cin_slot, nega, dtb, nw,
         d["o32"], d["cnt"], core_attn_out,
         *((ctypes.c_uint64(0),) * 5 if q8 is None else (
             capa.out_proj._q4a8_signos, q8[0], q8[1],

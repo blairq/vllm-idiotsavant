@@ -633,3 +633,48 @@ def test_el_codigo_de_la_candidata_no_cambio():
     assert not cambiados + nuevos, (
         f"vllm/ cambio desde {commit} (fila {fila}: sin orden del dueno no se toca): "
         f"{', '.join(cambiados + nuevos)}")
+
+
+# --- Arbol reducido del Qwen4 (fila 81) ---
+
+ARBOL_BASE = "37a986e934"
+ARBOL_27B = ("arbol_borrador", "arbol_runner", "arbol_conv", "arbol_logprobs",
+             "arbol_bad_words", "arbol_min_tokens", "gdn_cinta", "sk18_attn", "dcoco")
+# los kernels que hoy sirven la cadena del Qwen4 y su copia de arbol
+ARBOL_COPIAS = {"sk71_gdn_verif": "sk97_gdn_arbol"}
+
+
+def test_arbol_q4_apagado_y_sin_tocar_el_27b():
+    """Fila 81 (16-12): el arbol del Qwen4 va con ``VLLM_Q4_ARBOL``, desactivada por
+    defecto; desde ``ARBOL_BASE`` no cambian los archivos del 27B ni los kernels que
+    cargan, ni los que sirven la cadena del Qwen4; los del 27B no nombran el codigo
+    nuevo; cada copia de arbol es su original con otro nombre (mas su cabecera) y
+    el engine solo la carga con la opcion."""
+    py = RAIZ / "vllm" / "idiotsavant"
+    arbol = (py / "arbol_q4.py").read_text()
+    assert 'os.environ.get("VLLM_Q4_ARBOL", "0") == "1"' in arbol
+    kernels = set(ARBOL_COPIAS)
+    for n in ARBOL_27B:
+        texto = (py / f"{n}.py").read_text()
+        for nuevo in ("arbol_q4", "VLLM_Q4_ARBOL", *ARBOL_COPIAS.values()):
+            assert nuevo not in texto, (n, nuevo)
+        kernels |= set(re.findall(r"(\w+)\.cu\b", texto))
+    cambiados = _git("diff", "--name-only", ARBOL_BASE).split()
+    tocados = [c for c in cambiados
+               if pathlib.Path(c).stem in ARBOL_27B and c.startswith("vllm/")
+               or pathlib.Path(c).suffix == ".cu" and pathlib.Path(c).stem in kernels]
+    assert not tocados, tocados
+    cuda = py / "kernels" / "cuda"
+    for viejo, nuevo in ARBOL_COPIAS.items():
+        a = (cuda / f"{viejo}.cu").read_text().splitlines()
+        b = (cuda / f"{nuevo}.cu").read_text().replace(nuevo, viejo).splitlines()
+        assert b[:4] == a[:4] and b[9:] == a[4:], nuevo
+    gdn = (py / "gdn_sk70_q4.py").read_text()
+    carga = gdn[gdn.index('d["arbol"] = arbol_q4.reservar('):]
+    assert re.match(r'd\["arbol"\] = arbol_q4\.reservar\(pedidos, dev\)\n'
+                    r' +if d\["arbol"\] is not None:\n +k97 = Kernel\("sk97_gdn_arbol',
+                    carga)
+    assert gdn.count("sk97_gdn_arbol") == 2
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 81 |")]
+    assert fila and "desactivada por defecto" in fila[0]
+    assert "no romper el codigo que hace funcionar al 27b" in fila[0]

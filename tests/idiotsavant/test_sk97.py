@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+"""sk97_gdn_arbol (copia de SK-71 para el arbol reducido del Qwen4) en la GPU.
+
+Que garantiza, contra sk71_gdn_verif sin tocar (padre NULL, la cadena de hoy):
+
+- ``padre`` explicito con forma de cadena da los mismos bits (salida, estado de la
+  conv, estado y cinta) que SK-71 en cadena.
+- Arbol reducido (cadena 0..5, hojas 6 y 7 colgadas de 2 y 4): cada fila de la cadena
+  da los bits de SK-71 con la cadena de 6 filas y cada hoja los de la ultima fila de
+  SK-71 con la cadena de su camino, desde el mismo estado.
+- Un paso en arbol y el siguiente con el camino de una hoja aceptado: bit a bit con
+  ``sk71_emu`` (el rollback por la cinta sigue el camino, no la cadena).
+
+Como correr (por el panel, con la placa libre):
+    .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
+        tests/idiotsavant/test_sk97.py --fondo
+"""
+
+import os
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_sk70_emu as b70  # noqa: E402
+import test_sk71 as p71  # noqa: E402
+import test_sk71_emu as b71  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="necesita GPU")
+
+T = 8
+REDUCIDO = [-1, 0, 1, 2, 3, 4, 2, 4]
+
+
+class Placa97(p71.Placa):
+    def __init__(self, par, nega, mundo):
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        super().__init__(par, nega, mundo)
+        self.k = Kernel("sk97_gdn_arbol.cu", "sk97_gdn_arbol", warps=8)
+
+
+def _correr(clase, par, nega, mundo, pedidos, con_padre):
+    p = clase(par, nega, tuple(m.copy() for m in mundo))
+    a = p.preparar(pedidos, con_padre)
+    p.lanzar(a)
+    torch.cuda.synchronize()
+    assert not p.cnt.any()
+    return p71._np16(p.y[:a["filas"]]), p
+
+
+def _inicio(semilla):
+    rng = np.random.default_rng(semilla)
+    par, nega = b71._par(rng)
+    return rng, par, nega, p71._mundo(rng, T)
+
+
+def test_cadena_explicita_igual_a_sk71():
+    rng, par, nega, mundo = _inicio(97)
+    x = b70.fila(rng, T)
+    y0, q0 = _correr(p71.Placa, par, nega, mundo, [(x, 2, 1, [], None)], False)
+    y1, q1 = _correr(Placa97, par, nega, mundo,
+                     [(x, 2, 1, [], list(range(-1, T - 1)))], True)
+    assert np.array_equal(y0, y1)
+    assert torch.equal(q0.cs_sd, q1.cs_sd) and torch.equal(q0.st, q1.st)
+    assert torch.equal(q0.cinta, q1.cinta)
+
+
+def test_hoja_igual_a_sk71_con_la_cadena_de_su_camino():
+    rng, par, nega, mundo = _inicio(98)
+    x = b70.fila(rng, T)
+    y, _ = _correr(Placa97, par, nega, mundo, [(x, 2, 1, [], REDUCIDO)], True)
+    yc, _ = _correr(p71.Placa, par, nega, mundo, [(x[:6], 2, 1, [], None)], False)
+    assert np.array_equal(y[:6], yc)
+    for hoja in (6, 7):
+        cam = b71._camino_hasta(REDUCIDO, hoja)
+        yh, _ = _correr(p71.Placa, par, nega, mundo, [(x[cam], 2, 1, [], None)], False)
+        assert np.array_equal(y[hoja], yh[-1]), hoja
+
+
+def test_hoja_aceptada_bit_a_bit_con_la_emulacion():
+    rng, par, nega, mundo = _inicio(99)
+    p = Placa97(par, nega, mundo)
+    p.igual(par, nega, mundo, [(b70.fila(rng, T), 2, 1, [], REDUCIDO)], True)
+    p.igual(par, nega, mundo, [(b70.fila(rng, T), 2, 1,
+                                b71._camino_hasta(REDUCIDO, 7)[1:], REDUCIDO)], True)
