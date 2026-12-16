@@ -1211,8 +1211,7 @@ def _extra_anterior(d: dict, Xa: np.ndarray, sel: np.ndarray,
                 d["sig_qmax"][sel], d["sig_ent"][sel],
                 np.clip(d["sig_lse"][sel], -30, 30) / 10.0,
                 d["sig_n"][sel].astype(np.float32) / 16.0,
-                d["sig_pri"][sel].astype(np.float32),
-                d["sig_pri2"][sel].astype(np.float32), hay], -1).astype(np.float32))
+                hay], -1).astype(np.float32))
     if not cols:
         return np.zeros((len(sel), K, 0), np.float32)
     return np.concatenate(cols, -1).astype(np.float32)

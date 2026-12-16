@@ -124,10 +124,13 @@ def _fila(texto: str) -> None:
 class Lector:
     """Lee los fragmentos cerrados nuevos de una raiz, una sola vez cada uno."""
 
-    def __init__(self, raiz: pathlib.Path) -> None:
+    def __init__(self, raiz: pathlib.Path, x_otra_version: bool = False) -> None:
         self.raiz = pathlib.Path(raiz)
         self.vistos: set[str] = set()
         self.salteados = 0
+        self.otra_version = 0      # de esos, por senales de otra version
+        # solo para medir lo que no usa las senales (``--filtro``); nunca al entrenar
+        self.x_otra_version = x_otra_version
 
     def nuevos(self, tope: int | None = None) -> list[dict]:
         out = []
@@ -135,7 +138,16 @@ class Lector:
             if d.name in self.vistos:
                 continue
             try:
-                fr = FMT.leer_fragmento(d)
+                fr = FMT.leer_fragmento(d, self.x_otra_version)
+            except FMT.SenalesDeOtraVersion as e:
+                # capturado con otra version de las senales: no se lee ni se
+                # convierte (la fila sale con el primero)
+                self.vistos.add(d.name)
+                self.salteados += 1
+                self.otra_version += 1
+                if self.otra_version == 1:
+                    _fila(f"fragmento salteado: {e}")
+                continue
             except (OSError, ValueError, EOFError):
                 # borrado por la rotacion mientras se leia, o ilegible: se saltea
                 self.vistos.add(d.name)
@@ -240,7 +252,7 @@ def bytes_de(pos: dict) -> int:
 
 
 def z_base(pos: dict) -> np.ndarray:
-    """z [M, 16, 29] (senales, tramo y j uno-calientes) en float32."""
+    """z [M, 16, ENTRADA] (senales, tramo y j uno-calientes) en float32."""
     M = len(pos["x"])
     return FMT.entrada(pos["x"], np.broadcast_to(pos["tramo"][:, None], (M, K)),
                        np.broadcast_to(pos["j"][:, None], (M, K)))
@@ -1288,6 +1300,10 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
+    ap.add_argument("--filtro", default=None,
+                    help="carpeta de captura: lo que cortan los filtros del borrador "
+                         "(techo con el conjunto fijo, masa que las capas servidas "
+                         "hicieron entrar, cuanto falta subir); termina")
     ap.add_argument("--medir-cola", default=None,
                     help="carpeta de captura: la cola descartada tras el rechazo "
                          "contra el texto emitido despues en el mismo lugar; termina")
@@ -1492,13 +1508,11 @@ def contrastar(a, salida: pathlib.Path) -> list[dict]:
 # lista del pedido: un token emitido), L2 (pares de lo emitido: dos tokens seguidos,
 # tabla de sucesores y n-gramas), H (h_j en sus componentes principales) y los cruces
 # H x S, H x L1, H x L2, H x E (E: successor_codebook[cand] en sus componentes
-# principales). sig_pri y sig_pri2 usan el puesto entre los 16 (el primero de la fila
-# siguiente): quedan afuera.
+# principales).
 S_CAND = ("lq_sin", "par", "sig_qmax", "sig_ent", "sig_lse")
 L1_CAND = ("en_lista", "veces", "lejania", "qwen", "lista_lq", "lista_masa",
            "lista_lmasa")
 L2_CAND = ("suc", "largo", "veces_par", "sig_n")
-FUERA_PUESTO = ("sig_pri", "sig_pri2")
 REL_NH, REL_NE, REL_NHE = 32, 16, 16
 GRUPOS_Y = ("S", "L1", "L2", "HxS", "HxL1", "HxL2", "HxE")
 _BASE = ("S", "L1", "L2")
@@ -1536,17 +1550,16 @@ def _q0(b: dict) -> np.ndarray:
 
 
 def _fila_rel(b: dict, q0: np.ndarray) -> np.ndarray:
-    """Senales de fila [m, 29]: q_max y entropia/log 16 de q0, j y tramo
-    uno-calientes y el promedio con q0 de las 17 senales (sin las del puesto)."""
+    """Senales de fila [m, 2 + P + tramos + D]: q_max y entropia/log 16 de q0, j y tramo
+    uno-calientes y el promedio con q0 de las senales."""
     x = b["x"].astype(np.float32)
-    usar = [i for i, n in enumerate(FMT.SENALES_VIVO) if n not in FUERA_PUESTO]
     with np.errstate(divide="ignore", invalid="ignore"):
         ent = -np.where(q0 > 0, q0 * np.log(q0), 0.0).sum(-1) / np.log(K)
     return np.concatenate([
         q0.max(-1, keepdims=True), ent[:, None],
         np.eye(P, dtype=np.float32)[b["j"].astype(np.int64)],
         np.eye(NT_REL, dtype=np.float32)[b["tramo"].astype(np.int64)],
-        np.einsum("mk,mkd->md", q0, x[..., usar])], -1).astype(np.float32)
+        np.einsum("mk,mkd->md", q0, x)], -1).astype(np.float32)
 
 
 
@@ -1860,7 +1873,7 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
                  "e_varianza_16": (None if R.e is None
                                    else float(R.e["acum"][min(16, len(R.e["acum"]))
                                                           - 1])),
-                 "fuera_por_puesto": list(FUERA_PUESTO), "lambdas": {}}
+                 "lambdas": {}}
 
     def r2y(n, m_=None):
         m_ = slice(None) if m_ is None else m_
@@ -1933,7 +1946,7 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
                                     (aa - pred_a["fila+H"]) ** 2 / va, ped)
     nombres_f = (["q_max", "entropia"] + [f"j{i}" for i in range(P)]
                  + [f"tramo_{t}" for t in TRAMOS]
-                 + [f"media_{n}" for n in FMT.SENALES_VIVO if n not in FUERA_PUESTO])
+                 + [f"media_{n}" for n in FMT.SENALES_VIVO])
     out["fila_corr"] = {n: {"a": _corr(Fa[:, i], aa), "real": _corr(Fa[:, i], ra)}
                         for i, n in enumerate(nombres_f)}
     out["h_corr"] = {f"pc{i}": {"a": _corr(Ha[:, i], aa), "real": _corr(Ha[:, i], ra)}
@@ -1970,8 +1983,7 @@ def filas_relacion(r: dict) -> None:
           f"apartadas {r['apartadas']} ({r['pedidos_apartados']} pedidos); h: "
           f"varianza explicada por 8/32/64 componentes "
           + "/".join(f"{r['h_varianza'][k]:.3f}" for k in ("8", "32", "64"))
-          + f"; successor_codebook[cand] por 16: {f4(r['e_varianza_16'])}; afuera "
-          f"por usar el puesto: {', '.join(r['fuera_por_puesto'])}")
+          + f"; successor_codebook[cand] por 16: {f4(r['e_varianza_16'])}")
     for t, d in r["y_r2"].items():
         _fila(f"relacion y = p - q0 por candidato, R2 en lo apartado ({t}): "
               + ", ".join(f"{n} {v:.4f}" for n, v in d.items()))
@@ -2227,6 +2239,152 @@ def colas(a, salida: pathlib.Path) -> dict:
     (salida / "cola.json").write_text(json.dumps(r, indent=1, default=float))
     return r
 
+# --- --filtro: lo que cortan los filtros del borrador --------------------------------
+FILTRO_TOPES = 64.0     # hasta cuantos topes se busca la subida que hace entrar
+FILTRO_PARTE = 20_000   # filas por parte (los filtros arman [m, 16, 16])
+
+
+def _filtrar_partes(pos: dict, g: np.ndarray, sel: np.ndarray) -> np.ndarray:
+    """log q [m, 16] de las filas ``sel`` con g [m, 16], por partes."""
+    out = []
+    for i in range(0, len(sel), FILTRO_PARTE):
+        s_ = sel[i:i + FILTRO_PARTE]
+        out.append(log_q(_tomar(pos, s_), g[i:i + FILTRO_PARTE]))
+    return np.concatenate(out) if out else np.zeros((0, K), np.float32)
+
+
+def _entra(pos: dict, k: np.ndarray, delta: np.ndarray) -> np.ndarray:
+    """bool [m]: el candidato ``k`` de cada fila pasa los filtros si su s' sube
+    ``delta`` (el resto igual; penalizaciones y filtros como el servicio)."""
+    s = pos["s"].copy()
+    s[np.arange(len(k)), k] += delta
+    sp = B.penalizar(s, pos["flag"], pos["n"], pos["rep"], pos["frec"], pos["pres"])
+    sf = B.filtrar(sp, pos["temp"], pos["top_k"], pos["top_p"], pos["min_p"])
+    return np.isfinite(sf[np.arange(len(k)), k])
+
+
+def filtro(pos: dict) -> dict:
+    """Lo que los filtros del borrador (min_p por j, top_k, top_p sobre s'/T)
+    dejan afuera, en las posiciones verificadas:
+
+    * techo libre (sum p en los 16) contra techo con el conjunto que deja pasar
+      el filtro sin capa fijo (sum p en los de q0 > 0);
+    * por version servida (``meta.version``, con la g capturada): la masa de q en
+      los candidatos con q0 = 0 (los que la capa hizo entrar) y la p que habia;
+    * por posicion con algun candidato filtrado con p > 0: cuanto tendria que
+      subir el s' del filtrado de mayor p (solo el, el resto igual) para pasar
+      los filtros, en topes (tau T G: lo maximo que la capa mueve un puntaje)."""
+    M = len(pos["s"])
+    todas = np.arange(M)
+    lq0 = _filtrar_partes(pos, np.zeros((M, K), np.float32), todas)
+    fuera = ~np.isfinite(lq0)
+    p = pos["p"].astype(np.float64)
+    q0 = np.exp(lq0.astype(np.float64))
+    a0 = np.minimum(p, q0).sum(1)
+    out: dict = {
+        "posiciones": M, "pedidos": int(len(np.unique(pos["pedido"]))),
+        "techo_libre": float(p.sum(1).mean()),
+        "techo_fijo": float(np.where(fuera, 0.0, p).sum(1).mean()),
+        "p_filtrada": float(np.where(fuera, p, 0.0).sum(1).mean()),
+        "con_filtrado": float(fuera.any(1).mean()),
+        "aceptacion_sin": float(a0.mean()),
+        "usa_min_p": float((pos["min_p"] > 0).mean()),
+        "usa_top_p": float((pos["top_p"] < 1).mean()),
+        "usa_top_k": float(((pos["top_k"] > 0) & (pos["top_k"] < K)).mean()),
+    }
+    gs = pos["g_serv"].astype(np.float32)
+    q = np.exp(_filtrar_partes(pos, gs, todas).astype(np.float64))
+    out["versiones"] = {}
+    for v in np.unique(pos["version"]).tolist():
+        m_ = pos["version"] == v
+        fu, qv, pv = fuera[m_], q[m_], p[m_]
+        out["versiones"][int(v)] = {
+            "posiciones": int(m_.sum()),
+            "pedidos": int(len(np.unique(pos["pedido"][m_]))),
+            "q_en_filtrados": float(np.where(fu, qv, 0.0).sum(1).mean()),
+            "p_en_filtrados": float(np.where(fu, pv, 0.0).sum(1).mean()),
+            "p_en_rescatados": float(np.where(fu & (qv > 0), pv, 0.0).sum(1).mean()),
+            "min_pq_en_filtrados": float(np.where(fu, np.minimum(pv, qv), 0.0)
+                                         .sum(1).mean()),
+            "con_rescate": float((fu & (qv > 0)).any(1).mean()),
+            "aceptacion_servida": float(np.minimum(pv, qv).sum(1).mean()),
+            "aceptacion_sin": float(a0[m_].mean()),
+            "g_max": float(np.abs(gs[m_]).max()) if m_.any() else 0.0,
+        }
+    # cuanto tendria que subir el filtrado de mayor p
+    sel = np.nonzero((fuera & (p > 0)).any(1))[0]
+    us, llegan = [], 0
+    for i in range(0, len(sel), FILTRO_PARTE):
+        s_ = sel[i:i + FILTRO_PARTE]
+        ps = _tomar(pos, s_)
+        k = np.argmax(np.where(fuera[s_], p[s_], -1.0), 1)
+        unidad = (ps["tau"] * ps["temp"] * ps["G"]).astype(np.float32)
+        lo = np.zeros(len(s_), np.float32)
+        hi = unidad * np.float32(FILTRO_TOPES)
+        llega = _entra(ps, k, hi)
+        for _ in range(30):
+            mid = (lo + hi) / np.float32(2)
+            e = _entra(ps, k, mid)
+            hi, lo = np.where(e, mid, hi), np.where(e, lo, mid)
+        us.append((hi / unidad)[llega])
+        llegan += int(llega.sum())
+    u = np.concatenate(us) if us else np.zeros(0, np.float32)
+    out["subir"] = {
+        "posiciones": int(len(sel)), "llegan": llegan,
+        "p_del_filtrado": float(np.where(fuera, p, -1.0)[sel].max(1).mean())
+        if len(sel) else None,
+        "p50": float(np.percentile(u, 50)) if len(u) else None,
+        "p90": float(np.percentile(u, 90)) if len(u) else None,
+        "hasta_1_tope": float((u <= 1).mean()) if len(u) else None,
+    }
+    return out
+
+
+def filtros(a, salida: pathlib.Path) -> dict:
+    """``--filtro DIR``: ``filtro`` sobre los fragmentos de la carpeta (tambien
+    capturados con otra version de las senales: no las usa)."""
+    lector = Lector(pathlib.Path(a.filtro), x_otra_version=True)
+    frs = []
+    while True:
+        nuevos = lector.nuevos(tope=1_000_000)
+        if not nuevos:
+            break
+        frs.extend(nuevos)
+    if not frs:
+        _fila(f"filtro {a.filtro}: sin fragmentos")
+        raise SystemExit(2)
+    pos, _ = posiciones(juntar(frs), a.G)
+    r = filtro(pos)
+
+    def pc(x):
+        return "-" if x is None else f"{100 * x:.1f} %"
+
+    _fila(f"filtro {a.filtro}: {r['posiciones']} posiciones, {r['pedidos']} pedidos; "
+          f"techo libre {r['techo_libre']:.4f}, con lo que deja pasar el filtro sin "
+          f"capa fijo {r['techo_fijo']:.4f} (p filtrada {r['p_filtrada']:.4f}, "
+          f"posiciones con algo filtrado {pc(r['con_filtrado'])}); aceptacion sin "
+          f"capa {r['aceptacion_sin']:.4f}; pedidos con min_p {pc(r['usa_min_p'])}, "
+          f"top_p {pc(r['usa_top_p'])}, top_k < 16 {pc(r['usa_top_k'])}")
+    for v, x in r["versiones"].items():
+        _fila(f"filtro version {v}: {x['posiciones']} posiciones, {x['pedidos']} "
+              f"pedidos; q en los filtrados sin capa {x['q_en_filtrados']:.4f} (p "
+              f"ahi {x['p_en_filtrados']:.4f}, en los que entraron "
+              f"{x['p_en_rescatados']:.4f}, min(p, q) {x['min_pq_en_filtrados']:.4f}; "
+              f"posiciones con alguno adentro {pc(x['con_rescate'])}); aceptacion "
+              f"servida {x['aceptacion_servida']:.4f} contra sin capa "
+              f"{x['aceptacion_sin']:.4f}; |g| max {x['g_max']:.2f}")
+    s = r["subir"]
+    p50 = "-" if s["p50"] is None else f"{s['p50']:.2f}"
+    p90 = "-" if s["p90"] is None else f"{s['p90']:.2f}"
+    _fila(f"filtro subir: {s['posiciones']} posiciones con un filtrado con p > 0 "
+          f"(p del de mayor p {s['p_del_filtrado'] or 0:.4f}); para que entre, su s' "
+          f"tiene que subir p50 {p50} topes, p90 {p90} (tope = tau T G); hasta 1 "
+          f"tope {pc(s['hasta_1_tope'])}; no entran con {FILTRO_TOPES:.0f} topes "
+          f"{s['posiciones'] - s['llegan']}")
+    (salida / "filtro.json").write_text(json.dumps(r, indent=1, default=float))
+    return r
+
+
 def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
@@ -2263,6 +2421,8 @@ def main(argv=None) -> list[dict]:
         _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
               "--salida con una carpeta propia")
         raise SystemExit(2) from None
+    if a.filtro:
+        return [filtros(a, salida)]
     if a.medir_cola:
         return [colas(a, salida)]
     if a.relacion:
@@ -2285,7 +2445,8 @@ def main(argv=None) -> list[dict]:
                 break
             ciclo.correr(ciclo.agregar(frs))
         _fila(f"fin: {len(ciclo.historia)} ciclos; fragmentos salteados "
-              f"{lector.salteados}; sin h {ciclo.sin_h}; version "
+              f"{lector.salteados} (de senales de otra version "
+              f"{lector.otra_version}); sin h {ciclo.sin_h}; version "
               f"{ciclo.version_serv}")
         return ciclo.historia
     mapa = [tuple(x.split("=", 1)) for x in a.ruta_servidor]
@@ -2342,7 +2503,8 @@ def main(argv=None) -> list[dict]:
             continue
         time.sleep(min(a.espera, max(0.0, fin - time.time())))
     _fila(f"fin: {len(ciclo.historia)} ciclos; fragmentos salteados "
-          f"{lector.salteados}; sin h {ciclo.sin_h}; version en servicio "
+          f"{lector.salteados} (de senales de otra version "
+          f"{lector.otra_version}); sin h {ciclo.sin_h}; version en servicio "
           f"{ciclo.version_serv}")
     return ciclo.historia
 

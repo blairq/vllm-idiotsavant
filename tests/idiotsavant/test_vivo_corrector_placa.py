@@ -5,7 +5,7 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
 
 * ``test_ngram_kernel_on_gpu``: the n-gram table (keys, counts, last tokens,
   overflow counter) is identical, also with a tiny table that overflows.
-* ``test_signals_kernel_on_gpu``: the 19 signals, g (MLP) and the walked matrix
+* ``test_signals_kernel_on_gpu``: the 17 signals, g (MLP) and the walked matrix
   agree with a loaded layer (hidden 16 padded into 64, and a full 64); the request
   outside the live group and T = 0 give the scores bit for bit.
 * ``test_identity_on_gpu``: slot 0, and a layer with its last layer at zero, give
@@ -17,11 +17,10 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
   per closed block on its own stream) gives the rows the corrector served.
 * ``test_rejection_log_p_on_gpu``: the rejection log p kernels with a full-size
   vocabulary give the log softmax of the 16 candidates in the capture row.
+* ``test_largo_follows_memory_path_on_gpu``: for j >= 2 ``largo`` follows the path
+  chosen by the chain in memory, not the best-score path (synthetic request).
 * ``test_warmup_on_gpu``: the startup warm-up compiles the kernels outside the
   graph without changing the state.
-* ``test_split_signals_same_bits``: the two signals kernels against the
-  one-piece kernel (``vivo_senales_unido.py``): x same bits; slot 0 all same bits;
-  with a layer, g within 1 ulp and out within 4e-06 (measured MLP rounding).
 * ``test_kernels_compiled_not_interpreted``: the kernels are compiled for the
   card (``JITFunction`` with compiled variants), not interpreted.
 
@@ -190,82 +189,12 @@ def test_warmup_on_gpu(tmp_path, monkeypatch):
     print(f"calentado: {r}")
 
 
-@pytest.mark.parametrize("caso", ["ranura0", "capa", "estado"])
-def test_split_signals_same_bits(caso):
-    """The two signals kernels (per position, then per prev in parallel) against
-    the one-piece kernel that walked the 16 prev rows in a loop: the signals x with
-    the same bits always; with slot 0 also out and g; with a loaded layer (with and
-    without the DFlash2 state) g within 1 ulp and out within 4e-06 (the MLP
-    rounds by an ulp, measured); one row per output with what differs. Same bits
-    run after run."""
-    from vivo_senales_unido import senales_unido_kernel
+def test_largo_follows_memory_path_on_gpu():
+    """For j >= 2 ``largo`` follows the path chosen by the chain in memory, not
+    the best-score path: L = 4 where the best-score path gives 1."""
+    _, c = T._par(13, dev=DEV)
+    print(f"largo por la memoria: {T._comprobar_camino_memoria(c, DEV)}")
 
-    from vllm.idiotsavant.vivo import opciones
-    from vllm.idiotsavant.vivo.memoria import TOPE
-
-    estado = 8 if caso == "estado" else 0
-    _, c = T._par(40, estado=estado, dev=DEV)
-    T._anotar_pasos((c,), 41)
-    if caso != "ranura0":
-        pw = T._pesos(16, 42, estado=4 if estado else 0)
-        assert "rechazo" not in c.orden(T._orden_cargar(pw, 1))
-    spec, vivo, cand, scores = T._paso(43, dev=DEV)
-    n = 4
-    out = c.aplicar(spec, vivo, cand, scores, n).clone()
-    x, g = c.x.clone(), c.g.clone()
-    mem = c.mem
-    out1 = torch.zeros_like(out)
-    x1, g1 = torch.zeros_like(c.x), torch.zeros_like(c.g)
-    senales_unido_kernel[(n, P)](
-        scores.reshape(n, P, K, K).contiguous(), out1, spec._q4_vivo["unario"][:n],
-        cand.reshape(n, P, K).contiguous(),
-        spec.input_buffers.input_ids[spec._anchor_indices[:n]],
-        spec.sample_idx_mapping, spec.temperature, vivo.tau_req, vivo.tramo_req,
-        vivo.grupo_req,
-        mem.ids3, mem.ult3, mem.punt3, mem.veces3, mem.corr3, mem.beta_req,
-        mem.dec_req, mem.forma_req, mem.vida_req, mem.largo, mem.modo_req,
-        mem.cruce_req, mem.pkey, mem.psuc, max(mem.NK, 1),
-        c.nkey, c.ncnt, c.hist, c.nh, c.NL,
-        c.W1, c.b1, c.w2, c.b2, c.uso, c.tope_t, c.apag,
-        x1, g1, c.r, mem.N, opciones.VIVO,
-        P=P, K=K, NT=T.NT, D=T.F.D, OC=c.OC, ENT=c.ENT, BLOCK_C=128, TOPE=TOPE,
-        ESPECIALES=opciones.ESPECIALES, PARES=mem.NK > 0, S=mem.S,
-        DE=max(c.DE, 1), ESTADO=c.DE > 0, num_warps=4)
-    # one row per output: elements that differ, max |difference|, max ulp (same
-    # sign: distance between the bit patterns)
-    for nombre, a, b in (("out", out, out1), ("x", x, x1), ("g", g, g1)):
-        print(f"{caso} {nombre}: {_dif(a, b)}")
-    # the signals do not depend on the layer: same bits always
-    assert torch.equal(x, x1)
-    if caso == "ranura0":
-        assert torch.equal(out, out1) and torch.equal(g, g1)
-    else:
-        # the MLP rounds differently (sum order, fma) by an ulp. Measured on the
-        # card (5b39742f86): g (f16) 0 and 3 of 7168 differ, by 1 ulp; out (f32)
-        # 741 and 720 of 7168 differ, max |dif| 9.54e-07 (1 ulp at |out| in
-        # [8, 16); the large ulp counts are values near 0). Allowed: g 1 ulp, out
-        # 4e-06 absolute (2 ulp at |out| < 32, above the scores here)
-        ulp_g = (g.view(torch.int16).int() - g1.view(torch.int16).int()).abs()
-        assert int(ulp_g.max()) <= 1
-        assert float((out - out1).abs().max()) <= 4e-6
-        assert float(out.abs().max()) < 32
-        assert not torch.equal(out, scores.reshape(n, P, K, K).float())
-    # the same kernels on the same inputs (both ranks): same bits run after run
-    out2 = c.aplicar(spec, vivo, cand, scores, n).clone()
-    assert torch.equal(out, out2) and torch.equal(x, c.x) and torch.equal(g, c.g)
-    assert float(x.abs().amax()) > 0
-
-
-def _dif(a: torch.Tensor, b: torch.Tensor) -> str:
-    entero = {torch.float32: torch.int32, torch.float16: torch.int16}[a.dtype]
-    distintos = a != b
-    n = int(distintos.sum())
-    if n == 0:
-        return "0 distintos"
-    d = (a.float() - b.float()).abs()[distintos]
-    ulp = (a.view(entero).long() - b.view(entero).long()).abs()[distintos]
-    return (f"{n} distintos de {a.numel()}, max |dif| {float(d.max()):.3g}, "
-            f"max ulp {int(ulp.max())}, mediana ulp {int(ulp.median())}")
 
 
 def test_kernels_compiled_not_interpreted():

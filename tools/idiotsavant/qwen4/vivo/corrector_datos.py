@@ -132,7 +132,6 @@ CAMPOS = {
     "largo": ((K,), np.int8), "largo_v": ((K,), np.int8),
     "largo_x": ((), np.int8), "largo_xv": ((), np.int8),
     "veces_par": ((K,), np.uint16), "sig_n": ((K,), np.uint8),
-    "sig_pri": ((K,), np.bool_), "sig_pri2": ((K,), np.bool_),
     "sig_qmax": ((K,), np.float32), "sig_ent": ((K,), np.float32),
     "sig_lse": ((K,), np.float32), "sig_hay": ((), np.bool_),
 }
@@ -260,8 +259,7 @@ def recorrer_pedido(filas: np.ndarray, m, emit: np.ndarray, cand: np.ndarray,
 
 def largos(texto: np.ndarray, t_q: np.ndarray, cands: np.ndarray,
            n_max: int = LARGO_MAX, ventana: int = VENTANA_LARGO,
-           siguientes: np.ndarray | None = None,
-           primeros: np.ndarray | None = None):
+           siguientes: np.ndarray | None = None):
     """Largo de coincidencia por consulta y candidato, exacto (sin hash).
 
     Para la consulta q (el token en la posicion ``t_q[q]`` del texto) y el candidato
@@ -270,12 +268,10 @@ def largos(texto: np.ndarray, t_q: np.ndarray, cands: np.ndarray,
     nunca vino despues de ``texto[t-1]``. ``Lv``: lo mismo con k a lo sumo
     ``ventana`` tokens antes de t.
 
-    Con ``siguientes`` [Q, S] (los candidatos de la posicion siguiente; -1 = no hay)
-    y ``primeros`` [Q, C] (el primero de la posicion siguiente si se elige cada
-    candidato), tambien, solo con texto < t: ``veces`` (cuantas veces se vio el par
+    Con ``siguientes`` [Q, S] (los candidatos de la posicion siguiente; -1 = no hay),
+    tambien, solo con texto < t: ``veces`` (cuantas veces se vio el par
     (texto[t-1], k)), ``sig_n`` (cuantos de ``siguientes`` ya vinieron despues de
-    k), ``sig_pri`` (el primero ya vino despues de k) y ``sig_pri2`` (ya vino despues
-    de (texto[t-1], k)).
+    k).
 
     Args:
         texto: [T] tokens del pedido (todo lo emitido, especiales incluidos).
@@ -292,10 +288,8 @@ def largos(texto: np.ndarray, t_q: np.ndarray, cands: np.ndarray,
     con_sig = siguientes is not None
     if con_sig:
         ext = {"veces": np.zeros((Q, C), np.uint16),
-               "sig_n": np.zeros((Q, C), np.uint8),
-               "sig_pri": np.zeros((Q, C), bool), "sig_pri2": np.zeros((Q, C), bool)}
+               "sig_n": np.zeros((Q, C), np.uint8)}
         sl = [set(v for v in fila if v >= 0) for fila in siguientes.tolist()]
-        pl = primeros.tolist()
     veces: dict = {}
     tabla: list[dict] = [{} for _ in range(n_max + 1)]
     hecho = 0
@@ -329,14 +323,8 @@ def largos(texto: np.ndarray, t_q: np.ndarray, cands: np.ndarray,
             if prev is not None:
                 ext["veces"][q, c] = min(veces.get((prev, k), 0), 65535)
             seg = tabla[1].get((k,))
-            if seg:
-                if sq:
-                    ext["sig_n"][q, c] = len(sq.intersection(seg))
-                ext["sig_pri"][q, c] = pl[q][c] in seg
-            if prev is not None and n_max >= 2:
-                seg2 = tabla[2].get((prev, k))
-                if seg2:
-                    ext["sig_pri2"][q, c] = pl[q][c] in seg2
+            if seg and sq:
+                ext["sig_n"][q, c] = len(sq.intersection(seg))
     return (L, Lv, ext) if con_sig else (L, Lv)
 
 
@@ -413,9 +401,6 @@ def armar_captura(c: leer.Corrida, ic: int, a, cuentas: Counter,
         sen[k_] = np.zeros((R, P), np.int8)
     sen["veces_par"] = np.zeros((R, P, K), np.uint16)
     sen["sig_n"] = np.zeros((R, P, K), np.uint8)
-    for k_ in ("sig_pri", "sig_pri2"):
-        sen[k_] = np.zeros((R, P, K), bool)
-    pares_all = lote["pares"]
     sig_a = np.full(R, -1, np.int64)
     for grupo in np.split(orden, cortes):
         if not len(grupo):
@@ -466,17 +451,12 @@ def armar_captura(c: leer.Corrida, ic: int, a, cuentas: Counter,
             tt = tq[rr, jj_]
             ur = us[rr]
             cs = np.concatenate([cand[ur, jj_], texto[tt][:, None]], 1)
-            # la posicion siguiente (solo lo del borrador): sus 16 y, por candidato
-            # de j, el primero de pares[j + 1, k, :]
+            # la posicion siguiente (solo lo del borrador): sus 16
             hay_s = jj_ + 1 < P
             js = np.minimum(jj_ + 1, P - 1)
             sgt = np.where(hay_s[:, None], cand[ur, js], -1)
-            arg = pares_all[ur, js].astype(np.float32).argmax(-1)
-            pri = np.take_along_axis(cand[ur, js], arg, 1)
-            pri = np.where(hay_s[:, None], pri, -1)
-            pri = np.concatenate([pri, np.full((len(ur), 1), -1)], 1)
-            L_, Lv_, ex_ = largos(texto, tt, cs, siguientes=sgt, primeros=pri)
-            for k_ in ("sig_n", "sig_pri", "sig_pri2"):
+            L_, Lv_, ex_ = largos(texto, tt, cs, siguientes=sgt)
+            for k_ in ("sig_n",):
                 sen[k_][ur, jj_] = ex_[k_][:, :K]
             sen["veces_par"][ur, jj_] = ex_["veces"][:, :K]
             sen["largo"][ur, jj_], sen["largo_v"][ur, jj_] = L_[:, :K], Lv_[:, :K]
@@ -574,7 +554,6 @@ def _posiciones(lote, c, ic, filas, x, src, sen, sig_a, exacto, cuentas, autoc):
         "largo": sen["largo"][f_, j], "largo_v": sen["largo_v"][f_, j],
         "largo_x": sen["largo_x"][f_, j], "largo_xv": sen["largo_xv"][f_, j],
         "veces_par": sen["veces_par"][f_, j], "sig_n": sen["sig_n"][f_, j],
-        "sig_pri": sen["sig_pri"][f_, j], "sig_pri2": sen["sig_pri2"][f_, j],
         "sig_qmax": sq_[r, j], "sig_ent": se_[r, j], "sig_lse": sl_[r, j],
         "sig_hay": j + 1 < P,
     }

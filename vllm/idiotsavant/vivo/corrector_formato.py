@@ -29,8 +29,8 @@ softmax_16(s_sin / (tau_j T))`` (T = 1 si T = 0), sin penalizaciones ni filtros.
 lleva el factor de las correcciones ``(1 + g corr)`` ni el empujon de pares de la
 posicion 0, y se resta en las unidades de ``pares`` cuando el empujon se sumo a los
 logits de la cabeza antes de la escala y del tope suave (exacto solo con escala 1
-y sin tope suave). Para j >= 1 el contexto mas alla de ``prev`` sale del camino de mayor
-puntaje (``CAMINO``).
+y sin tope suave). Para j >= 1 el contexto mas alla de ``prev`` sale del camino de
+``prev`` elegido por la memoria (``CAMINO``).
 """
 
 from __future__ import annotations
@@ -46,8 +46,10 @@ P = 7                  # posiciones del borrador (7 tokens por paso)
 NT = 3                 # tramos: pensamiento, respuesta, herramienta
 OCULTA = 16            # unidades de la capa oculta por defecto (las de cero())
 # version de la definicion de las senales (NORMALIZACION y CAMINO): unos pesos
-# entrenados con otra no se cargan
-SENALES_VERSION = 1
+# entrenados con otra no se cargan. Version 2 (16-12): sin sig_pri ni sig_pri2
+# (usaban el puesto entre los 16; ninguna senal de la capa lo usa)
+SENALES_VERSION = 2
+D_POR_VERSION = {1: 19, 2: 17}   # senales por candidato de cada version
 ESTADO_MAX = 128       # E (unidades de r_j) maximo del formato 2
 FORMATO_SIN, FORMATO_ESTADO = 1, 2
 OCULTA_MAX = 256       # tope del arranque (VLLM_Q4_VIVO_CORRECTOR_OCULTA, 64 por
@@ -76,12 +78,10 @@ SENALES_VIVO = (
     "sig_ent",      # 13
     "sig_lse",      # 14
     "sig_n",        # 15
-    "sig_pri",      # 16
-    "sig_pri2",     # 17
-    "sig_hay",      # 18
+    "sig_hay",      # 16
 )
-D = len(SENALES_VIVO)          # 19
-ENTRADA = D + NT + P           # 29: [x, tramo uno-caliente, j uno-caliente]
+D = len(SENALES_VIVO)          # 17
+ENTRADA = D + NT + P           # 27: [x, tramo uno-caliente, j uno-caliente]
 
 NORMALIZACION = {
     "lq_sin": "max(log q_k, -30) / 10 (q de s_sin: aproximado, ver arriba)",
@@ -107,15 +107,14 @@ NORMALIZACION = {
                "pares[j + 1, k, :] / (tau_{j+1} T); 0 si j = P - 1",
     "sig_n": "cuantos de los 16 de la fila pares[j + 1, k, :] ya vinieron despues de "
              "k / 16",
-    "sig_pri": "1 si el primero de esa fila ya vino despues de k",
-    "sig_pri2": "1 si el primero de esa fila ya vino despues de (anterior, k)",
     "sig_hay": "1 si hay posicion siguiente (j < P - 1)",
 }
 
 CAMINO = ("j >= 1: la fila (j, prev = p) es exacta en p; lo anterior a p es el camino "
-          "de mayor puntaje c*_i = argmax_k pares[i, c*_{i-1}, k] desde la fila del "
-          "ancla (c*_{-1}: fila 0), sin penalizaciones: contexto = ultimos tokens "
-          "emitidos + c*_0 .. c*_{j-2} + cand[j - 1, p]")
+          "de p elegido por la memoria, no por el puntaje: camino(0, c) = vacio; "
+          "mejor(j, k) = el prev que maximiza L(j, prev, k) (empate: el de menor id "
+          "de token), camino(j, k) = camino(j - 1, mejor) + [mejor]; contexto de "
+          "(j, p) = ultimos tokens emitidos + camino(j - 1, p) + [p]")
 
 # --- pesos ---------------------------------------------------------------------------
 def formas(oculta: int, estado: int = 0, H: int = 0) -> dict[str, tuple[int, ...]]:
@@ -252,6 +251,11 @@ def leer_pesos(datos: bytes, oculta_max: int = OCULTA_MAX) -> dict:
     for k in t:
         if t[k].dtype != np.float32:
             raise ValueError(f"pesos: {k} en {t[k].dtype}; va float32")
+    sv = meta.get("senales_version")
+    if sv != str(SENALES_VERSION):
+        raise ValueError(f"pesos: version de senales {sv!r}; va {SENALES_VERSION!r} "
+                         f"({D} senales: {','.join(SENALES_VIVO)}); una capa de "
+                         "otra version no se convierte, se entrena de cero")
     h = validar_pesos(t, oculta_max)
     try:
         version = int(meta.get("version", ""))
@@ -332,10 +336,18 @@ def fragmentos(raiz: str | pathlib.Path) -> list[pathlib.Path]:
                   if d.is_dir() and d.name.isdigit() and (d / "meta.npy").exists())
 
 
-def leer_fragmento(d: str | pathlib.Path) -> dict[str, np.ndarray]:
+class SenalesDeOtraVersion(ValueError):
+    """Un fragmento capturado con otra version de las senales (otro D)."""
+
+
+def leer_fragmento(d: str | pathlib.Path,
+                   x_otra_version: bool = False) -> dict[str, np.ndarray]:
     """Los arreglos de un fragmento cerrado (``meta`` y ``CAMPOS``), con las formas
-    y tipos comprobados. Un ``meta`` de la version 1 (sin ``nb``) se lee con ``nb``
-    = P (lo que se suponia entonces: el chequeo de los 16 NaN sigue de defensa)."""
+    y tipos comprobados (``x`` de otra version de las senales:
+    ``SenalesDeOtraVersion``; con ``x_otra_version``, solo para medir lo que no usa
+    las senales, se lee igual). Un ``meta`` de la version 1 (sin ``nb``) se lee con
+    ``nb`` = P (lo que se suponia entonces: el chequeo de los 16 NaN sigue de
+    defensa)."""
     d = pathlib.Path(d)
     out = {"meta": np.load(d / "meta.npy")}
     if out["meta"].dtype == META_V1:
@@ -349,6 +361,14 @@ def leer_fragmento(d: str | pathlib.Path) -> dict[str, np.ndarray]:
     n = len(out["meta"])
     for k, (forma, dt) in CAMPOS.items():
         a = np.load(d / f"{k}.npy")
+        if k == "x" and a.ndim == 4 and a.shape[-1] != D and x_otra_version:
+            forma = (*forma[:2], a.shape[-1])
+        elif k == "x" and a.ndim == 4 and a.shape[-1] != D:
+            ver = [v for v, d_ in D_POR_VERSION.items() if d_ == a.shape[-1]]
+            raise SenalesDeOtraVersion(
+                f"{d}: senales de la version {ver[0] if ver else '?'} "
+                f"({a.shape[-1]} por candidato); van {D} (version "
+                f"{SENALES_VERSION}): no se lee")
         if a.shape != (n, *forma) or a.dtype != dt:
             raise ValueError(f"{d}: {k}.npy {a.shape} {a.dtype}; va {(n, *forma)} "
                              f"{dt}")

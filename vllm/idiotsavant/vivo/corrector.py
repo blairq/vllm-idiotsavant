@@ -55,6 +55,8 @@ from vllm.logger import init_logger
 log = init_logger(__name__)
 
 K, P, D, NT, ENT = F.K, F.P, F.D, F.NT, F.ENTRADA
+FA = 10        # filas [K] de senales_pos_kernel a senales_prev_kernel (las de
+               # corrector_kernels.FA)
 HIST = 8
 SONDEO = 8
 MUL = 1099511628211
@@ -70,6 +72,26 @@ HISTORIA_SERVICIO = 8  # versiones que entraron en servicio en ``capa_historia``
 # campos de ``meta`` que vienen de la placa (float32 en ``pend_meta``)
 META_PLACA = ("temp", "rep", "frec", "pres", "min_p", "top_k", "top_p", "tope")
 
+
+
+def _caminos(lg_ant: torch.Tensor, tok_ant: torch.Tensor,
+             caminos_ant: list[list[int]]) -> list[list[int]]:
+    """camino(j - 1, k) de cada candidato k de j - 1 (el mas nuevo primero): el
+    prev de la fila j - 1 con la cadena mas larga hasta k (``lg_ant`` [prev, k] =
+    L(j - 1, prev, k)); empate: el de menor id de token (``tok_ant``: los de j -
+    2), y entre ids iguales el primero; seguido de su propio camino
+    (``caminos_ant``). Lo mismo que ``senales_prev_kernel``."""
+    tok = tok_ant.to(torch.int64).cpu()
+    ok = torch.arange(K)
+    out = []
+    for k in range(K):
+        col = lg_ant[:, k].cpu()
+        mx = col.max()
+        empate = col == mx
+        tmin = int(torch.where(empate, tok, 2**62).min())
+        ist = int(torch.where(empate & (tok == tmin), ok, K).min())
+        out.append(([tmin] + caminos_ant[ist])[:HIST])
+    return out
 
 # --- referencia en torch del hash (int64 con vuelta) -------------------------------
 def _i64(x) -> torch.Tensor:
@@ -185,8 +207,11 @@ class Corrector:
         # fila recorrida, en la precision que leyo el recorrido)
         self.s_srv = torch.zeros(n, P, K, K, dtype=torch.float32, device=dev)
         # de senales_pos_kernel a senales_prev_kernel (corrector_kernels.FA)
-        self.fa = torch.zeros(n, P, 11, K, dtype=torch.float32, device=dev)
-        self.ia = torch.zeros(n, P, K + 8, dtype=torch.int64, device=dev)
+        self.fa = torch.zeros(n, P, FA, K, dtype=torch.float32, device=dev)
+        # L(j, prev, k) y el camino (por la memoria) de cada candidato, de una pasada
+        # de senales_prev_kernel a las siguientes
+        self.lg = torch.zeros(n, P, K, K, dtype=torch.int32, device=dev)
+        self.cam = torch.zeros(n, P, K, HIST, dtype=torch.int64, device=dev)
         self.ha = torch.zeros(n, P, self.OC, dtype=torch.float32, device=dev)
         self.cap = CapturaLiviana(self, filas, dev) if principal else None
         self._base = self._sumas()     # la version 0 cuenta desde el arranque
@@ -291,17 +316,20 @@ class Corrector:
             mem.dec_req, mem.forma_req, mem.vida_req, mem.largo, mem.modo_req,
             mem.cruce_req, self.nkey, self.ncnt, self.NL,
             self.W1, self.b1, self.uso, self.apag, self.r,
-            self.fa, self.ia, self.ha, mem.N, opciones.VIVO,
+            self.fa, self.ha, mem.N, opciones.VIVO,
             P=P, K=K, NT=NT, D=D, OC=self.OC, ENT=self.ENT, BLOCK_C=128, TOPE=TOPE,
             DE=max(self.DE, 1), ESTADO=self.DE > 0, num_warps=4)
-        senales_prev_kernel[(num_reqs, P, K)](
-            pares, out, unario, cand, ancla, req, temp_t, tau_t, grupo_t,
-            mem.pkey, mem.psuc, max(mem.NK, 1),
-            self.nkey, self.ncnt, self.hist, self.nh, self.NL,
-            self.W1, self.w2, self.b2, self.uso, self.tope_t, self.apag,
-            self.x, self.g, self.fa, self.ia, self.ha, opciones.VIVO,
-            P=P, K=K, D=D, OC=self.OC, ENT=self.ENT, ESPECIALES=opciones.ESPECIALES,
-            PARES=mem.NK > 0, S=mem.S, num_warps=4)
+        for jj in range(P):
+            senales_prev_kernel[(num_reqs, 1, K)](
+                pares, out, unario, cand, ancla, req, temp_t, tau_t, grupo_t,
+                mem.pkey, mem.psuc, max(mem.NK, 1),
+                self.nkey, self.ncnt, self.hist, self.nh, self.NL,
+                self.W1, self.w2, self.b2, self.uso, self.tope_t, self.apag,
+                self.x, self.g, self.fa, self.ha, self.lg, self.cam, jj,
+                opciones.VIVO,
+                P=P, K=K, D=D, OC=self.OC, ENT=self.ENT,
+                ESPECIALES=opciones.ESPECIALES, PARES=mem.NK > 0, S=mem.S,
+                num_warps=4)
         return out
 
     def calentar(self, vivo, spec=None) -> dict:
@@ -416,6 +444,10 @@ class Corrector:
                      tramo_t, grupo_t, num_reqs: int) -> None:
         mem = self.mem
         for r in range(num_reqs):
+            # camino(j - 1, p) por candidato p de j - 1 (el mas nuevo primero) y
+            # L(j - 1, prev, p) de la fila anterior
+            caminos: list[list[int]] = [[] for _ in range(K)]
+            lg_ant = None
             for j in range(P):
                 sc = pares[r, j].float()
                 out[r, j] = sc
@@ -423,11 +455,16 @@ class Corrector:
                 if (rs < 0 or int(grupo_t[rs]) != opciones.VIVO
                         or int(self.apag[0])):
                     continue
-                self._fila_ref(r, j, rs, pares, out, unario, cand, ancla, temp_t,
-                               tau_t, tramo_t, mem)
+                if j >= 2:
+                    caminos = _caminos(lg_ant, cand[r, j - 2], caminos)
+                lg_ant = self._fila_ref(r, j, rs, pares, out, unario, cand, ancla,
+                                        temp_t, tau_t, tramo_t, mem, caminos)
 
     def _fila_ref(self, r, j, rs, pares, out, unario, cand_t, ancla, temp_t, tau_t,
-                  tramo_t, mem) -> None:
+                  tramo_t, mem, caminos) -> torch.Tensor:
+        """La fila (r, j) de la referencia; ``caminos[p]``: camino(j - 1, p).
+        Devuelve L(j, prev, k) [16, 16] (en j = 0 solo la fila 0)."""
+        lg = torch.zeros(K, K, dtype=torch.int32)
         uso = int(self.uso[0])
         tope = float(self.tope_t[0])
         t = min(max(int(tramo_t[rs]), 0), NT - 1)
@@ -445,8 +482,7 @@ class Corrector:
         nh = int(self.nh[rs])
         nkey, ncnt = self.nkey[rs], self.ncnt[rs]
         zero = torch.zeros(K)
-        s_qmax = s_ent = s_lse = s_n = s_pri = s_hay = zero
-        prim = torch.zeros(K, dtype=torch.int64)
+        s_qmax = s_ent = s_lse = s_n = s_hay = zero
         if j < P - 1:
             tau2 = float(tau_t[rs, j + 1])
             nx = pares[r, j + 1].float() / (torch.tensor(tau2) * tsafe)
@@ -458,22 +494,10 @@ class Corrector:
             s_ent = -(q2 * lq2).sum(1) / 2.772588722239781
             s_lse = (lse - lse.sum() / K).clamp(-30.0, 30.0) / 10.0
             cand2 = cand_t[r, j + 1].to(torch.int64)
-            ip = torch.where(nx == mx[:, None], torch.arange(K)[None, :],
-                             K).min(1).values
-            prim = cand2[ip]
             a1 = (cand + 1) * MUL
             e2, _ = buscar(nkey, ncnt, mezcla(a1[:, None] + cand2[None, :] + 1, 1))
             s_n = e2.float().sum(1) / 16.0
-            ep, _ = buscar(nkey, ncnt, mezcla(a1 + prim + 1, 1))
-            s_pri = ep.float()
             s_hay = zero + 1.0
-        camino = [0] * HIST
-        fila = 0
-        for i in range(j - 1):
-            rv = pares[r, i, fila].float()
-            ix = int(torch.where(rv == rv.max(), torch.arange(K), K).min())
-            camino[i] = int(cand_t[r, i, ix])
-            fila = ix
         unar = unario[r, j].float()
         for p in range(1 if j == 0 else K):
             s = pares[r, j, p].float()
@@ -498,7 +522,7 @@ class Corrector:
                 ctx = [int(hist[m]) for m in range(HIST)]
                 nc = nh
             else:
-                ctx = [prev] + [camino[j - 1 - m] for m in range(1, j)]
+                ctx = [prev] + caminos[p][:j - 1]
                 ctx = (ctx + [int(hist[m]) for m in range(HIST)])[:HIST]
                 nc = min(j + nh, HIST)
             a = torch.zeros(K, dtype=torch.int64)
@@ -516,14 +540,9 @@ class Corrector:
                     vp = torch.where(e_n & (n_ <= nc), c_n, 0)
             x_largo = largo_k.float() / 8.0
             x_vpar = torch.log(1.0 + vp.float()) / 5.0
-            x_pri2 = zero
-            if j < P - 1:
-                a2 = (cand + 1) * MUL + _i64(prev + 1) * MUL * MUL
-                e3, _ = buscar(nkey, ncnt, mezcla(a2 + prim + 1, 2))
-                x_pri2 = (e3 & (nc >= 1)).float()
             x = torch.stack([x_lq, enf, x_veces, x_lej, x_qwen, x_suc, x_llq, x_lmasa,
                              x_llmasa, x_par, x_largo, x_vpar, s_qmax, s_ent, s_lse,
-                             s_n, s_pri, x_pri2, s_hay], -1)
+                             s_n, s_hay], -1)
             W1 = self.W1[uso]
             h = (x @ W1[:, :D].T + self.b1[uso] + W1[:, D + t] + W1[:, D + NT + j])
             if self.DE:
@@ -536,6 +555,8 @@ class Corrector:
                 gk = torch.zeros_like(gk)
             self.g[r, j, p] = gk.half()
             self.x[r, j, p] = x.half()
+            lg[p] = largo_k
+        return lg
 
     # --- orden ------------------------------------------------------------------------
     def orden(self, o: dict) -> dict:

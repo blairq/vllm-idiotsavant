@@ -421,13 +421,12 @@ def test_next_position_signals_by_hand():
     real tokens at and after the position do not change them (no leak)."""
     texto = np.array([1, 2, 3, 9, 1, 2, 3, 4, 1, 2, 3, 5, 6])
     args = (np.array([10]), np.array([[3, 9]]))
-    kw = {"siguientes": np.array([[4, 9, 7]]), "primeros": np.array([[9, 2]])}
+    kw = {"siguientes": np.array([[4, 9, 7]])}
     L, _, ex = CD.largos(texto, *args, **kw)
     assert L[0].tolist() == [2, 0]
     assert ex["veces"][0].tolist() == [2, 0]      # (2, 3) seen at 2 and 6
     assert ex["sig_n"][0].tolist() == [2, 0]      # 3 was followed by 9 and 4
-    assert ex["sig_pri"][0].tolist() == [True, False]
-    assert ex["sig_pri2"][0].tolist() == [True, False]   # (2, 3) then 9
+    assert set(ex) == {"veces", "sig_n"}           # no rank signal (sig_pri*)
     otro = texto.copy()
     otro[10:] = [7, 7, 7]
     L2, _, ex2 = CD.largos(otro, *args, **kw)

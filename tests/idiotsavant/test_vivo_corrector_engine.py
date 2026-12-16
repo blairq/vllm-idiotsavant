@@ -8,9 +8,11 @@ corrector uses on the CPU:
 * ``test_ngram_kernel_matches_reference``: the per-request n-gram table (keys,
   counts, last tokens, overflow counter) is identical after several steps, also with
   a tiny table that overflows.
-* ``test_signals_kernel_matches_reference``: the 19 signals, g and the walked
+* ``test_signals_kernel_matches_reference``: the 17 signals, g and the walked
   matrix agree for every (request, j, prev, k), with a layer loaded (hidden 16 padded
   into a 64-wide slot, and a full 64).
+* ``test_largo_follows_memory_path``: for j >= 2 ``largo`` follows the path chosen
+  by the chain in memory, not the best-score path (synthetic request).
 * ``test_slot_zero_is_bitwise_identity``: with slot 0 in service the walked matrix
   is the draft scores converted to float32, bit for bit, and g is 0.
 * ``test_padded_layer_equals_format_reference``: a smaller layer padded with zeros
@@ -241,6 +243,41 @@ def test_signals_kernel_matches_reference(oculta):
     # the layer moved the live rows
     assert not torch.equal(o_ker[0], scores.reshape(4, P, K, K)[0].float())
     assert float(ker.g.abs().max()) <= 3.0
+
+
+def _comprobar_camino_memoria(c: Corrector, dev: str = "cpu") -> float:
+    """One request whose emitted text is 20 21 22 23 24 30 31 25 20 21. At j = 0
+    the best score is 30 (index 0) and 22 (index 3) is lower; at j = 1 the
+    candidates are 23 and 31. The row (j = 2, prev = 23) gets for k = 24 the chain
+    of the path chosen by memory (22: 20 21 22 23 -> 24, L = 4), not that of the
+    best-score path (30: 30 23 -> 24 never appeared, L = 1). Returns that x."""
+    idx = torch.tensor([0], dtype=torch.int32, device=dev)
+    texto = [[20, 21, 22, 23, 24, 30, 31, 25], [20, 21, 0, 0, 0, 0, 0, 0]]
+    for fila, ns in zip(texto, (8, 2)):
+        c.anotar(idx, torch.tensor([fila + [0] * (P + 1 - 8)], dtype=torch.int32,
+                                   device=dev), torch.tensor([ns], dtype=torch.int32,
+                                                             device=dev))
+    spec, vivo, _, _ = _paso(12, num_reqs=1, dev=dev)
+    cand = torch.arange(100, 100 + P * K, dtype=torch.int32).reshape(P, K)
+    cand[0, 0], cand[0, 3] = 30, 22
+    cand[1, 0], cand[1, 1] = 23, 31
+    cand[2, 0] = 24
+    scores = torch.zeros(P, K, K)
+    scores[0, 0, 0], scores[0, 0, 3] = 5.0, 1.0      # best score at j = 0: 30
+    pares = scores.half().to(dev)
+    out = c.aplicar(spec, vivo, cand.reshape(P, K).to(dev), pares, 1)
+    assert int(cand[0, int(out[0, 0, 0].argmax())]) == 30
+    x = float(c.x[0, 2, 0, 0, F.SENALES_VIVO.index("largo")])
+    assert x == 4 / 8, x
+    return x
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+def test_largo_follows_memory_path(kernels):
+    """``largo`` for j >= 2 follows the path chosen by the chain in memory, not the
+    best-score path (``corrector_formato.CAMINO``); reference and kernel."""
+    ref, ker = _par(13)
+    _comprobar_camino_memoria(ker if kernels else ref)
 
 
 @pytest.mark.parametrize("kernels", [False, True])

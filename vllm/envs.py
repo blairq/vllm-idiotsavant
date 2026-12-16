@@ -1688,7 +1688,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_Q4_VIVO_CORRECTOR_OCULTA": lambda: int(
         os.getenv("VLLM_Q4_VIVO_CORRECTOR_OCULTA", "64") or 64),
     # ESTADO: E maximo de r_j = relu(A h_j + a) sobre el estado del DFlash2 (formato
-    # 2 de la capa); 0 = apagado (la capa de 19 senales, mismos bits)
+    # 2 de la capa); 0 = apagado (la capa de 17 senales, mismos bits)
     "VLLM_Q4_VIVO_CORRECTOR_ESTADO": lambda: int(
         os.getenv("VLLM_Q4_VIVO_CORRECTOR_ESTADO", "0") or 0),
     # LARGO_N: lugares de la tabla de n-gramas por pedido (hasta 8 claves por token

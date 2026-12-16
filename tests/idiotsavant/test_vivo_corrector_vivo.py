@@ -233,6 +233,33 @@ def test_partial_and_rotated_fragments_are_skipped(tmp_path):
     assert lec.nuevos() == []
 
 
+def test_signals_version1_rejected(tmp_path, capsys):
+    """Signals version 1 (19 signals, with the rank ones): a layer is refused at
+    load with the reason, and a captured fragment is skipped by the trainer and
+    counted, with a row; no conversion."""
+    from safetensors.numpy import save
+
+    assert FMT.SENALES_VERSION == 2 and FMT.D == 17 and FMT.ENTRADA == 27
+    w = {k: np.asarray(v, np.float32) for k, v in FMT.cero(3).items()}
+    w["W1"] = np.zeros((w["W1"].shape[0], 19 + FMT.NT + P), np.float32)
+    meta = dict(FMT.metadatos(3, w["W1"].shape[0]), senales_version="1")
+    with pytest.raises(ValueError, match="version de senales '1'"):
+        FMT.leer_pesos(save(w, metadata=meta))
+    FMT.escribir_fragmento(tmp_path, 1, _fragment(20, 2, True, 0))
+    FMT.escribir_fragmento(tmp_path, 2, _fragment(20, 3, True, 10))
+    x = np.load(tmp_path / "000001" / "x.npy")
+    np.save(tmp_path / "000001" / "x.npy",
+            np.zeros((*x.shape[:3], FMT.D_POR_VERSION[1]), np.float16))
+    with pytest.raises(FMT.SenalesDeOtraVersion, match="version 1"):
+        FMT.leer_fragmento(tmp_path / "000001")
+    lec = CV.Lector(tmp_path)
+    frs = lec.nuevos()
+    assert [f["_numero"] for f in frs] == [2]
+    assert lec.salteados == 1 and lec.otra_version == 1
+    fila = capsys.readouterr().out
+    assert "fragmento salteado" in fila and "version 1" in fila
+
+
 def test_control_tolerates_f16_only():
     w = FMT.cero(4, escala=1.0)
     w["w2"][:] = 0.7
@@ -900,7 +927,7 @@ def test_relation_h_without_signal_adds_nothing(tmp_path, monkeypatch):
     assert abs(r["y_aporte"]["L2"]["dif"]) < 0.01, r["y_aporte"]["L2"]
     assert set(r["y_aporte_tramo"]) == set(CV.TRAMOS)
     assert abs(r["a_aporte_H"]["dif"]) < 0.03, r["a_aporte_H"]
-    assert set(r["fuera_por_puesto"]) == {"sig_pri", "sig_pri2"}
+    assert not {"sig_pri", "sig_pri2"} & set(FMT.SENALES_VIVO)
     # ceiling: the synthetic p lives on the 16 and nothing is filtered
     tt = r["techo"]["todos"]
     assert tt["techo_16"] == pytest.approx(1.0, abs=1e-5)
@@ -953,6 +980,37 @@ def test_state_normalized_init_and_fold(tmp_path):
     b, _ = CV.entrenar(w, pos, 20, 128, 0.03, 9, lr_estado=1.0,
                        normalizar_estado=False)
     assert all(np.array_equal(a[k], b[k]) for k in a)
+
+
+def test_filter_measure_by_hand():
+    """``--filtro``: two equal positions with min_p 0.1 at T = 1 (cut at 4 + log
+    0.1 = 1.697); candidate 0 (s 4, p 0.5) passes, candidate 5 (s 0, p 0.3) and
+    the rest (p 0.2 over 14) are filtered. The one served by version 7 has g = G
+    = 3 on candidate 5, which lets it in. Ceilings 1.0 free and 0.5 with the set
+    fixed; candidate 5 has to rise 1.697 / 3 = 0.566 caps."""
+    s = np.zeros((2, K), np.float32)
+    s[:, 0] = 4.0
+    p = np.full((2, K), 0.2 / 14, np.float32)
+    p[:, 0], p[:, 5] = 0.5, 0.3
+    g = np.zeros((2, K), np.float16)
+    g[1, 5] = 3.0
+    uno = np.ones(2, np.float32)
+    pos = {"s": s, "p": p, "g_serv": g, "flag": np.zeros((2, K), bool),
+           "n": np.zeros((2, K), np.int16), "temp": uno, "tau": uno,
+           "G": 3 * uno, "rep": uno, "frec": 0 * uno, "pres": 0 * uno,
+           "min_p": 0.1 * uno, "top_k": np.full(2, -1, np.int32),
+           "top_p": uno, "version": np.array([0, 7], np.int32),
+           "pedido": np.array([1, 2], np.int64)}
+    r = CV.filtro(pos)
+    assert r["techo_libre"] == pytest.approx(1.0, abs=1e-6)
+    assert r["techo_fijo"] == pytest.approx(0.5, abs=1e-6)
+    assert r["p_filtrada"] == pytest.approx(0.5, abs=1e-6)
+    v0, v7 = r["versiones"][0], r["versiones"][7]
+    assert v0["q_en_filtrados"] == 0 and v0["con_rescate"] == 0
+    assert v7["q_en_filtrados"] > 0 and v7["con_rescate"] == 1
+    assert v7["p_en_rescatados"] == pytest.approx(0.3, abs=1e-6)
+    assert r["subir"]["posiciones"] == 2 and r["subir"]["llegan"] == 2
+    assert r["subir"]["p50"] == pytest.approx((4 + np.log(0.1)) / 3, abs=1e-3)
 
 
 def test_discarded_tail_against_later_text():

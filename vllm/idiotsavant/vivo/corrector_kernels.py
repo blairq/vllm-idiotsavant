@@ -10,17 +10,18 @@
   lugares: clave int64 (0 = vacio) y conteo int32; sin lugar, la insercion se
   pierde y suma ``desbordes``.
 * ``senales_pos_kernel`` y ``senales_prev_kernel``: dentro del grafo, antes del
-  recorrido, en dos lanzamientos: el primero por (pedido, posicion j) copia
-  ``out = pares`` y calcula lo que no depende de prev (la lista del pedido, la
-  posicion siguiente, el camino y la entrada de la oculta sin las senales); el
-  segundo por (pedido, j, prev), en paralelo, las 19 senales de ``SENALES_VIVO``
-  de cada (prev, k), la MLP y la fila de ``out = pares + tau_j * T * clip(g, -G,
-  G)`` en float32 (con la ranura 0 en servicio, ``out = pares`` convertido: los
-  mismos valores que lee el recorrido). Guarda x (f16) y g (f16) por fila para la
-  captura. Con ``ESTADO`` (formato 2) suma ``W1[:, ENT - DE:] . r_j`` (r de
-  ``corrector.Corrector._estado``) a la entrada de la oculta; sin ``ESTADO`` ese
-  codigo no se compila. Las mismas cuentas que el kernel de un solo lanzamiento
-  (que recorria los 16 prev en serie): los mismos bits.
+  recorrido. El primero, un lanzamiento por (pedido, posicion j), copia ``out =
+  pares`` y calcula lo que no depende de prev (la lista del pedido, la posicion
+  siguiente y la entrada de la oculta sin las senales). El segundo, un lanzamiento
+  por j en orden (j = 0 .. P - 1) y en paralelo por (pedido, prev), las 17 senales
+  de ``SENALES_VIVO`` de cada (prev, k), la MLP y la fila de ``out = pares + tau_j
+  * T * clip(g, -G, G)`` en float32 (con la ranura 0 en servicio, ``out = pares``
+  convertido: los mismos valores que lee el recorrido). El camino de prev para
+  ``largo`` sale de la memoria (``corrector_formato.CAMINO``): cada pasada guarda
+  L(j, prev, k) y el camino de los candidatos de j - 1, que lee la siguiente.
+  Guarda x (f16) y g (f16) por fila para la captura. Con ``ESTADO`` (formato 2)
+  suma ``W1[:, ENT - DE:] . r_j`` (r de ``corrector.Corrector._estado``) a la
+  entrada de la oculta; sin ``ESTADO`` ese codigo no se compila.
 * Captura liviana, fuera del grafo, un lanzamiento por parte en vez de una cadena
   de operaciones de torch: ``captura_propuesta_kernel`` (lo de la propuesta a la
   fila del bloque, los mismos bits que ``CapturaLiviana._propuesto_ref``),
@@ -145,10 +146,10 @@ def _guardar(x_ptr, base, x, f, D: tl.constexpr, K: tl.constexpr):
     tl.store(x_ptr + base + ok * D + f, x.to(tl.float16))
 
 
-# lo de ``senales_pos_kernel`` para ``senales_prev_kernel``, por (pedido, j): 11
-# filas [K] float32 (``fa``), prim y el camino int64 (``ia``, K + 8) y la entrada
+# lo de ``senales_pos_kernel`` para ``senales_prev_kernel``, por (pedido, j): 10
+# filas [K] float32 (``fa``) y la entrada
 # de la oculta sin las senales (``ha``, OC)
-FA = tl.constexpr(11)
+FA = tl.constexpr(10)
 
 
 @triton.jit
@@ -159,14 +160,14 @@ def senales_pos_kernel(
         forma_ptr, vida_ptr, largo_ptr, modo_ptr, cruce_ptr,
         nkey_ptr, ncnt_ptr, NL,
         w1_ptr, b1_ptr, uso_ptr, apag_ptr, r_ptr,
-        fa_ptr, ia_ptr, ha_ptr,
+        fa_ptr, ha_ptr,
         N, VIVO,
         P: tl.constexpr, K: tl.constexpr, NT: tl.constexpr, D: tl.constexpr,
         OC: tl.constexpr, ENT: tl.constexpr, BLOCK_C: tl.constexpr,
         TOPE: tl.constexpr, DE: tl.constexpr, ESTADO: tl.constexpr):
     """Por (pedido, j): ``out = pares`` y lo que no depende de prev (la lista del
-    pedido, la posicion siguiente, el camino y la entrada de la oculta) a
-    ``fa``/``ia``/``ha``."""
+    pedido, la posicion siguiente y la entrada de la oculta) a
+    ``fa``/``ha``."""
     r = tl.program_id(0).to(tl.int64)
     j = tl.program_id(1)
     ok = tl.arange(0, K)
@@ -231,16 +232,13 @@ def senales_pos_kernel(
         x_lej = tl.where(en > 0, tl.log2(1.0 + tl.maximum(dmin, 0.0)) / 11.0, 0.0)
         x_qwen = (qwen > 0).to(tl.float32) * enf
         # --- la posicion siguiente ----------------------------------------------
-        o8 = tl.arange(0, 8)
         nbase = rs0 * NL
         zero = (ok * 0).to(tl.float32)
         s_qmax = zero
         s_ent = zero
         s_lse = zero
         s_n = zero
-        s_pri = zero
         s_hay = zero
-        prim = cand * 0
         if j < P - 1:
             tau2 = tl.load(tau_ptr + rs0 * P + j + 1)
             nx = tl.load(pares_ptr + base_sc + K * K + m2).to(tl.float32) / (
@@ -254,29 +252,11 @@ def senales_pos_kernel(
             lc = lse - tl.sum(lse, 0) / K
             s_lse = tl.minimum(tl.maximum(lc, -30.0), 30.0) / 10.0
             cand2 = tl.load(cand_ptr + (r * P + j + 1) * K + ok).to(tl.int64)
-            # el primero de la fila de cada k (empates: el menor indice)
-            es_max = nx == mx[:, None]
-            ip = tl.min(tl.where(es_max, ok[None, :], K), 1)
-            prim = tl.sum(tl.where(ok[None, :] == ip[:, None], cand2[None, :], 0), 1)
             a1 = (cand + 1) * MUL
             cl = _mezcla(a1[:, None] + cand2[None, :] + 1, a1[:, None] * 0 + 1)
             e2, _ = _buscar(nkey_ptr, ncnt_ptr, nbase, cl, NL)
             s_n = tl.sum(e2.to(tl.float32), 1) / 16.0
-            ep, _ = _buscar(nkey_ptr, ncnt_ptr, nbase,
-                            _mezcla(a1 + prim + 1, a1 * 0 + 1), NL)
-            s_pri = ep.to(tl.float32)
             s_hay = zero + 1.0
-        # --- camino de mayor puntaje hasta j - 2 -------------------------------
-        camino = o8.to(tl.int64) * 0
-        fila = 0
-        for i in range(0, j - 1):
-            rv = tl.load(pares_ptr + (r * P + i) * K * K + fila * K + ok).to(
-                tl.float32)
-            mv = tl.max(rv, 0)
-            ix = tl.min(tl.where(rv == mv, ok, K), 0)
-            ci = tl.load(cand_ptr + (r * P + i) * K + ix).to(tl.int64)
-            camino = tl.where(o8 == i, ci, camino)
-            fila = ix
         # --- la entrada de la oculta sin las senales; con el estado (formato 2),
         # mas W1[:, ENT - DE:] . r_j
         ws = uso.to(tl.int64) * OC
@@ -299,11 +279,7 @@ def senales_pos_kernel(
         tl.store(fa + 6 * K, s_ent)
         tl.store(fa + 7 * K, s_lse)
         tl.store(fa + 8 * K, s_n)
-        tl.store(fa + 9 * K, s_pri)
-        tl.store(fa + 10 * K, s_hay)
-        ia = ia_ptr + (r * P + j) * (K + 8)
-        tl.store(ia + ok, prim)
-        tl.store(ia + K + o8, camino)
+        tl.store(fa + 9 * K, s_hay)
         tl.store(ha_ptr + (r * P + j) * OC + oo, base_h)
 
 
@@ -314,16 +290,18 @@ def senales_prev_kernel(
         pkey_ptr, psuc_ptr, NKP,
         nkey_ptr, ncnt_ptr, hist_ptr, nh_ptr, NL,
         w1_ptr, w2_ptr, b2_ptr, uso_ptr, tope_ptr, apag_ptr,
-        x_ptr, g_ptr, fa_ptr, ia_ptr, ha_ptr,
+        x_ptr, g_ptr, fa_ptr, ha_ptr, lg_ptr, cam_ptr, J,
         VIVO,
         P: tl.constexpr, K: tl.constexpr, D: tl.constexpr, OC: tl.constexpr,
         ENT: tl.constexpr, ESPECIALES: tl.constexpr, PARES: tl.constexpr,
         S: tl.constexpr):
-    """Por (pedido, j, prev) (con j = 0, solo prev 0: el ancla): las 19 senales,
-    la MLP, g, x y la fila ``prev`` de ``out`` (despues de ``senales_pos_kernel``,
-    en la misma corriente)."""
+    """Por (pedido, prev) en la posicion ``J`` (un lanzamiento por j, en orden: el
+    camino de prev sale de las pasadas de j - 1 y j - 2; con j = 0, solo prev 0: el
+    ancla): las 17 senales, la MLP, g, x y la fila ``prev`` de ``out`` (despues
+    de ``senales_pos_kernel``, en la misma corriente). Guarda L(j, prev, k) en
+    ``lg`` y el camino de cada candidato de j - 1 en ``cam``."""
     r = tl.program_id(0).to(tl.int64)
-    j = tl.program_id(1)
+    j = J
     p = tl.program_id(2)
     ok = tl.arange(0, K)
     base_sc = (r * P + j) * K * K
@@ -349,12 +327,24 @@ def senales_prev_kernel(
         s_ent = tl.load(fa + 6 * K)
         s_lse = tl.load(fa + 7 * K)
         s_n = tl.load(fa + 8 * K)
-        s_pri = tl.load(fa + 9 * K)
-        s_hay = tl.load(fa + 10 * K)
+        s_hay = tl.load(fa + 9 * K)
         o8 = tl.arange(0, 8)
-        ia = ia_ptr + (r * P + j) * (K + 8)
-        prim = tl.load(ia + ok)
-        camino = tl.load(ia + K + o8)
+        # --- el camino de prev, por la memoria (no por el puntaje) ----------------
+        # camino(j - 1, p), el mas nuevo primero: el prev de la fila j - 1 con la
+        # cadena mas larga hasta p (L(j - 1, p', p), de la pasada de j - 1; empate:
+        # el de menor id de token) seguido de su propio camino (de la pasada de
+        # j - 2); con j - 1 = 0 el camino es vacio
+        cam_p = o8.to(tl.int64) * 0
+        if j >= 2:
+            lcol = tl.load(lg_ptr + ((r * P + j - 1) * K + ok) * K + p)
+            tokp = tl.load(cand_ptr + (r * P + j - 2) * K + ok).to(tl.int64)
+            lmx = tl.max(lcol, 0)
+            tmin = tl.min(tl.where(lcol == lmx, tokp, 4611686018427387904), 0)
+            ist = tl.min(tl.where((lcol == lmx) & (tokp == tmin), ok, K), 0)
+            antes = tl.load(cam_ptr + ((r * P + j - 2) * K + ist) * 8 + o8 - 1,
+                            mask=o8 >= 1, other=0)
+            cam_p = tl.where(o8 == 0, tmin, antes)
+            tl.store(cam_ptr + ((r * P + j - 1) * K + p) * 8 + o8, cam_p)
         hist = tl.load(hist_ptr + rs0 * 8 + o8).to(tl.int64)
         nh = tl.load(nh_ptr + rs0)
         nbase = rs0 * NL
@@ -390,12 +380,11 @@ def senales_prev_kernel(
             x_suc = (tl.max((sucv[None, :] == cand[:, None]).to(tl.int32), 1)
                      * vale.to(tl.int32)).to(tl.float32)
         x_par = (s - unar) / 10.0
-        # contexto, el mas nuevo primero: j = 0, hist; j >= 1, prev, el camino
-        # (c*_{j-2} .. c*_0) y hist
+        # contexto, el mas nuevo primero: j = 0, hist; j >= 1, prev, su camino
+        # (camino(j - 1, p)) y hist
         ih = o8 - tl.where(j == 0, 0, j)
         hv = tl.sum(tl.where(o8[None, :] == ih[:, None], hist[None, :], 0), 1)
-        cv = tl.sum(tl.where(o8[None, :] == (j - 1 - o8)[:, None],
-                             camino[None, :], 0), 1)
+        cv = tl.sum(tl.where(o8[None, :] == (o8 - 1)[:, None], cam_p[None, :], 0), 1)
         ctx = tl.where(j == 0, hv,
                        tl.where(o8 == 0, prev, tl.where(o8 <= j - 1, cv, hv)))
         nc = tl.where(j == 0, nh, tl.minimum(j + nh, 8))
@@ -415,13 +404,8 @@ def senales_prev_kernel(
             if n == 1:
                 vp = tl.where(e_n & (n <= nc), c_n, 0)
         x_largo = largo_k.to(tl.float32) / 8.0
+        tl.store(lg_ptr + ((r * P + j) * K + p) * K + ok, largo_k)
         x_vpar = tl.log(1.0 + vp.to(tl.float32)) / 5.0
-        x_pri2 = zero
-        if j < P - 1:
-            a2 = (cand + 1) * MUL + (prev + 1) * MUL * MUL
-            e3, _ = _buscar(nkey_ptr, ncnt_ptr, nbase,
-                            _mezcla(a2 + prim + 1, a2 * 0 + 2), NL)
-            x_pri2 = (e3 & (nc >= 1)).to(tl.float32)
         # --- MLP ----------------------------------------------------------------
         acc = base_h[None, :] + zero[:, None]
         acc = _capa(acc, x_lq, w1, 0, ENT, OC)
@@ -440,9 +424,7 @@ def senales_prev_kernel(
         acc = _capa(acc, s_ent, w1, 13, ENT, OC)
         acc = _capa(acc, s_lse, w1, 14, ENT, OC)
         acc = _capa(acc, s_n, w1, 15, ENT, OC)
-        acc = _capa(acc, s_pri, w1, 16, ENT, OC)
-        acc = _capa(acc, x_pri2, w1, 17, ENT, OC)
-        acc = _capa(acc, s_hay, w1, 18, ENT, OC)
+        acc = _capa(acc, s_hay, w1, 16, ENT, OC)
         h = tl.maximum(acc, 0.0)
         gk = tl.sum(h * tl.load(w2_ptr + ws + oo)[None, :], 1) + tl.load(
             b2_ptr + uso)
@@ -469,9 +451,7 @@ def senales_prev_kernel(
         _guardar(x_ptr, xb, s_ent, 13, D, K)
         _guardar(x_ptr, xb, s_lse, 14, D, K)
         _guardar(x_ptr, xb, s_n, 15, D, K)
-        _guardar(x_ptr, xb, s_pri, 16, D, K)
-        _guardar(x_ptr, xb, x_pri2, 17, D, K)
-        _guardar(x_ptr, xb, s_hay, 18, D, K)
+        _guardar(x_ptr, xb, s_hay, 16, D, K)
 
 
 # --- captura liviana (``corrector.CapturaLiviana``), fuera del grafo ------------------
