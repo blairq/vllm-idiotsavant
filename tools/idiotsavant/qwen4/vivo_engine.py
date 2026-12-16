@@ -784,6 +784,12 @@ def poner_ordenes(p: Panel, k: str, a: argparse.Namespace) -> None:
             ordenes_lista(p, k, a.lista, listas=a.listas, cruce=a.cruce, beta=b)
             p.anotar(f"lista        n {a.lista}, beta por tramo "
                      f"{'/'.join(f'{x:g}' for x in b)} (--beta-lista), siembra 0")
+            if a.beta_pares:
+                orden(p, k, "memoria", {"tramos": [0, 1, 2],
+                                        "beta_pares": float(a.beta_pares)},
+                      "vivo_engine opencode")
+                p.anotar(f"lista        beta_pares {a.beta_pares:g} en los tres "
+                         f"tramos (--beta-pares)")
         for tipo, cuerpo in cuerpos(a):
             orden(p, k, tipo, cuerpo, "vivo_engine opencode")
     except (SystemExit, Exception):
@@ -4315,7 +4321,8 @@ def main() -> None:
                          "beta * (1 + g)) en los tres tramos")
     ap.add_argument("--beta-pares", type=float,
                     help="memoria --fase tasas (0 por defecto) y --fase alternar --que "
-                         "pares (2 por defecto): beta_pares en los tres tramos")
+                         "pares (2 por defecto), y opencode con --lista (0 por "
+                         "defecto): beta_pares en los tres tramos")
     ap.add_argument("--memoria", type=int, default=0, metavar="N",
                     help="subir: con la memoria corta, ventana de N tokens (32 a "
                          "2048; Q4_VIVO_MEMORIA y Q4_VIVO_MEMORIA_N del compose)")
