@@ -327,6 +327,9 @@ def test_main_runs_position_layers(tmp_path):
         assert k in var, k
     assert "resto_a_a" not in inf["particiones"]
     assert "tercil_anterior" in inf
+    pr = inf["particiones"]["a_a_resto"]["primero"]
+    assert pr["cota/todos"]["todas"]["exactitud"] == 1.0
+    assert pr[u + "_p12b/todos"]["todas"]["n"] > 0
 
 
 def test_fill_rule_by_hand():

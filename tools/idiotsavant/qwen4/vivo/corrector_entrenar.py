@@ -1127,6 +1127,46 @@ def sucesor_emitidas(d, caps, validas, P) -> dict:
     return out
 
 
+def primero(d, sv, S, variantes: dict, nom_p: str, P: int) -> dict:
+    """Proponer siempre el primero de cada variante (q = 1 en su argmax), en las
+    posiciones verificadas con los 16 p registrados: exactitud (su argmax es el de
+    mayor p del Qwen4, entre las que tienen algun p > 0) y aceptacion p[argmax],
+    por tramo y j. ``cota``: proponer el de mayor p."""
+    ok = d["verificada"][sv] & S["pfull"]
+    p = S["p"].astype(np.float64)
+    hay = p.max(-1) > 0
+    ap = p.argmax(-1)
+    filas = {"cota": None, **{k: sp for k, (sp, _) in variantes.items()
+                               if k not in ("beta", "servido")}}
+    out: dict = {}
+    ii = np.arange(len(p))
+    for k, sp in filas.items():
+        am = ap if sp is None else sp.argmax(-1)
+        exacto = am == ap
+        acept = p[ii, am]
+        for t, tn in enumerate([*TRAMOS, "todos"]):
+            st = ok & ((S["tramo"] == t) if tn != "todos" else True)
+            partes, x = [], {}
+            for j in [None, *range(P)]:
+                s_ = st if j is None else st & (S["j"] == j)
+                se = s_ & hay
+                n, ne = int(s_.sum()), int(se.sum())
+                if not n:
+                    continue
+                e_ = float(exacto[se].mean()) if ne else float("nan")
+                a_ = float(acept[s_].mean())
+                x["todas" if j is None else f"j{j}"] = {
+                    "n": n, "n_con_p": ne, "exactitud": e_, "aceptacion": a_}
+                partes.append(("todas" if j is None else f"j{j}")
+                              + f" {e_:.4f}/{a_:.4f}")
+            out[f"{k}/{tn}"] = x
+            if partes:
+                _fila(f"{nom_p} PRIMERO {k} {tn} (exactitud del primero / "
+                      f"aceptacion proponiendo solo el primero; n "
+                      f"{x.get('todas', {}).get('n', 0)}): " + "; ".join(partes))
+    return out
+
+
 def tercil_anterior(d, caps, validas, Xa) -> dict:
     """Aceptacion real en j >= 1 segun el tercil de log q del elegido en j - 1
     (terciles por dominio y tramo), con crudos."""
@@ -1746,6 +1786,7 @@ def main(argv=None) -> None:
                 r = resumen_variante(d, sv, Sv, M, None, "sin")
             rep["variantes"][k] = r
         rep["valor"] = prediccion_valor(d, sv, Sv, variantes, nom_p, a.por_j)
+        rep["primero"] = primero(d, sv, Sv, variantes, nom_p, P)
         for k, r in rep["variantes"].items():
             for tn, x in r.items():
                 _fila(f"{nom_p} {k} {tn}: {x['posiciones']} pos; nll16 "
