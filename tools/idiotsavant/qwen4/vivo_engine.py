@@ -1188,6 +1188,37 @@ def comparar_hoy_con(p: Panel, hoy: dict, con: dict) -> int:
     return malos
 
 
+def fase_neutro(p: Panel, k: str, ids: dict, est: dict) -> int:
+    """Huellas en neutro contra la referencia, sin pisarla: los casos de
+    ``CASOS_MEMORIA`` en los dos grupos (``--pedidos`` ids por grupo) con todo en
+    neutro, contra ``MEMORIA_CON`` (neutro con la memoria) y, el grupo vivo,
+    contra ``MEMORIA_HOY`` (sin la memoria); mismos bits = huellas iguales. Con la
+    capa correctora, fila ``capa`` con la ranura en servicio (tiene que ser 0)."""
+    orden(p, k, "neutro", {})
+    c = est.get("corrector")
+    if c is not None:
+        p.anotar(f"capa         {'ok ' if int(c.get('usar', -1)) == 0 else 'MAL'} "
+                 f"ranura en servicio {c.get('usar')}, version {c.get('version')}")
+    t = tanda(p, k, ids, CASOS_MEMORIA, "neutro", por_pedido=True)
+    _guardar(SALIDA / f"memoria_neutro_{time.strftime('%Y%m%d-%H%M%S')}.json", t)
+    filas_velocidad(p, "neutro", t)
+    malos = sum(1 for v in t.values() if v["mal"])
+    if c is not None:
+        malos += int(c.get("usar", -1)) != 0
+    for nombre, ruta in (("con", MEMORIA_CON), ("hoy", MEMORIA_HOY)):
+        ref = _leer(ruta)
+        comunes = set(ref) & set(t)
+        p.anotar(f"referencia   {nombre} ({ruta.name}): {len(comunes)} pedidos comunes")
+        if not comunes:
+            malos += 1
+            continue
+        r = {x: v for x, v in ref.items() if x in comunes}
+        n = {x: v for x, v in t.items() if x in comunes}
+        for g in sorted({x[0] for x in comunes}):
+            malos += not comparar(p, f"neutro {nombre}", r, n, g, True)
+    return malos
+
+
 def _aceptados_por_paso(t: dict, grupo: str) -> float:
     pasos = sum(v["tramos"][tr][0] for x, v in t.items() if x[0] == grupo
                 for tr in v["tramos"])
@@ -2582,6 +2613,11 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
         return
     if not instalada:
         raise SystemExit("--fase con va con el engine subido con --memoria N")
+    if a.fase == "neutro":
+        malos = fase_neutro(p, k, ids, est)
+        if malos:
+            raise SystemExit(f"{malos} chequeos MAL")
+        return
     N = int(est["memoria"].get("N"))
     p.anotar(f"memoria      {N} palabras de ventana; beta {est.get('beta_tramo')}")
     if a.fase == "tamanos":
@@ -3686,7 +3722,7 @@ def main() -> None:
                          "final, neutro)")
     ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta", "siembra",
                                        "tamanos", "extra", "brazos", "alternar",
-                                       "calibrar", "tasas", "cambios"),
+                                       "calibrar", "tasas", "cambios", "neutro"),
                     default="con",
                     help="memoria: con (engine con --memoria; primero), hoy (engine "
                          "sin la memoria, la referencia y la comparacion), comparar "
