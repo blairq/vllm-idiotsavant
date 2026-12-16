@@ -214,7 +214,7 @@ def casos_largos() -> dict[str, tuple[dict, dict]]:
 # duenio (proveedor ``llm_saitama_primary`` de ~/.config/opencode/opencode.jsonc:
 # reasoning_effort high, thinking_token_budget 8192, temperature 1.0, top_p 0.95,
 # top_k 20, min_p 0.08, presence_penalty 0.5, repetition_penalty 1.05).
-EXTRA_MAX = 10000
+EXTRA_MAX = 16000   # pensamiento hasta 8192 (presupuesto) y codigo despues
 EXTRA_MIN = 6000
 EXTRA_TRAMO_MIN = 1500
 BUILD = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.08,
@@ -229,7 +229,7 @@ def casos_extra() -> dict[str, tuple[dict, dict, str]]:
     """(cuerpo, muestreo, tramo del codigo) de los casos extra largos: el pedido
     obliga a pensar el diseno y despues a escribir varios archivos completos, en la
     respuesta (``extra_respuesta``) o con llamadas a write_file
-    (``extra_herramienta``); salida de 6 a 10 mil tokens."""
+    (``extra_herramienta``); salida de 6 a 16 mil tokens."""
     escribir = [h for h in HERRAMIENTAS_AGENTE
                 if h["function"]["name"] == "write_file"]
     rutas = ["vllm/idiotsavant/vivo/memoria.py",

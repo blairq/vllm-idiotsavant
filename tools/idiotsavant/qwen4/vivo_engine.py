@@ -1506,7 +1506,7 @@ def fase_tamanos(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
         return fase_ruido(a, p, k, viv, P, N)
     # cada tamano: un entero para los tres tramos, o p/r/h (pensamiento, respuesta,
     # herramienta) como 512/512/128
-    # con ``--extra``: los casos extra largos (``vivo_carga.casos_extra``, 6 a 10 mil
+    # con ``--extra``: los casos extra largos (``vivo_carga.casos_extra``, 6 a 16 mil
     # tokens de salida) con sus archivos aparte; el tamano 0 es la pasada beta 0
     extra = getattr(a, "extra", False)
     casos = list(vivo_carga.casos_extra()) if extra else CASOS_MEMORIA
@@ -2721,7 +2721,7 @@ def main() -> None:
                          "capturados")
     ap.add_argument("--extra", action="store_true",
                     help="memoria --fase tamanos: los casos extra largos (pensar y "
-                         "escribir codigo, 6 a 10 mil tokens de salida, muestreo del "
+                         "escribir codigo, 6 a 16 mil tokens de salida, muestreo del "
                          "agente build de opencode); el tamano 0 es beta 0")
     ap.add_argument("--ruido", action="store_true",
                     help="memoria --fase tamanos: en lugar de los tamanos, beta 0 y "
