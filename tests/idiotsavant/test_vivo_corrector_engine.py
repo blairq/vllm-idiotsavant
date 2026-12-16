@@ -390,7 +390,13 @@ def test_zero_last_layer_is_bitwise_identity(kernels):
     c.g.fill_(1.0)
     out = c.aplicar(spec, vivo, cand, scores, 4)
     assert torch.equal(out, scores.reshape(4, P, K, K).float())
-    assert int(c.g[[0, 1, 3]].abs().max()) == 0
+    # g is written only where the layer computes: j = 0 has a single row (p = 0),
+    # j >= 1 all K rows; the other positions keep the 1.0 filled above
+    escrito = torch.ones(P, K, dtype=torch.bool)
+    escrito[0, 1:] = False
+    for r in (0, 1, 3):
+        assert int(c.g[r][escrito].abs().max()) == 0
+        assert float(c.g[r][~escrito].min()) == 1.0
     # the empty row: neither signals nor g written
     assert int(c.x[2].abs().max()) == 0 and float(c.g[2].min()) == 1.0
 

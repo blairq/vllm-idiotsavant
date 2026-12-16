@@ -1401,9 +1401,11 @@ def rechazo_liviano() -> bool:
     """Si el rechazo tiene que dar solo la log p de los 16 para la captura liviana
     de la capa correctora (rango principal, capa con captura, captura completa
     apagada: con ella la log p llega por ``rechazo``)."""
+    # sin capa (o un ``_vivo`` que no la trae) el rechazo queda como estaba
     v = _vivo
-    return (v is not None and v.principal and v.corr is not None
-            and v.corr.cap is not None and not v.nivel)
+    corr = getattr(v, "corr", None)
+    return (corr is not None and getattr(corr, "cap", None) is not None
+            and bool(v.principal) and not v.nivel)
 
 
 def rechazo_corrector(procesados: torch.Tensor, cu: torch.Tensor, vocab: int,
