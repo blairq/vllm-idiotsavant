@@ -1090,6 +1090,16 @@ def _aceptados_por_paso(t: dict, grupo: str) -> float:
     return acept / pasos if pasos else 0.0
 
 
+def _por_tramo(t: dict, grupo: str) -> str:
+    """Aceptados por paso de ``grupo`` en cada tramo (y sus pasos)."""
+    partes = []
+    for tr in vivo_carga.TRAMOS:
+        pasos = sum(v["tramos"][tr][0] for x, v in t.items() if x[0] == grupo)
+        acept = sum(v["tramos"][tr][1] for x, v in t.items() if x[0] == grupo)
+        partes.append(f"{tr} {acept / pasos if pasos else 0.0:.3f} ({pasos} pasos)")
+    return ", ".join(partes)
+
+
 def _tg(t: dict) -> float:
     v = [x["tg"] for x in t.values() if x["tg"]]
     return sum(v) / len(v) if v else 0.0
@@ -1200,7 +1210,9 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     filas_velocidad(p, "beta", con_beta)
     for g in ids:
         p.anotar(f"aceptados    {g}: por paso {_aceptados_por_paso(neutro, g):.3f} "
-                 f"en neutro, {_aceptados_por_paso(con_beta, g):.3f} con beta")
+                 f"en neutro, {_aceptados_por_paso(con_beta, g):.3f} con beta; por "
+                 f"tramo neutro {_por_tramo(neutro, g)}; con beta "
+                 f"{_por_tramo(con_beta, g)}")
     malos += not cuentas_memoria(p, "empujon", antes, despues)
     tandas = [neutro, con_beta]
     if a.lista_vida is not None:
@@ -1217,7 +1229,7 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
         malos += not comparar(p, "lista", hoy, lista, "control", True)
         for g in ids:
             p.anotar(f"aceptados    {g}: por paso {_aceptados_por_paso(lista, g):.3f} "
-                     f"con la lista")
+                     f"con la lista; por tramo {_por_tramo(lista, g)}")
         malos += not cuentas_memoria(p, "lista", antes, despues)
         filas_velocidad(p, "lista", lista)
         tandas.append(lista)
