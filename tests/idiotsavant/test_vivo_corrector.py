@@ -174,12 +174,12 @@ def _synthetic_set(M, P, beta, none_rate, seed):
     return d, lg
 
 
-@pytest.mark.parametrize("tipo", ["lineal", "mlp"])
-def test_initial_equals_fixed_push(tipo):
+@pytest.mark.parametrize("tipo,oculta", [("lineal", 8), ("mlp", 8), ("mlp", (8, 4))])
+def test_initial_equals_fixed_push(tipo, oculta):
     d, _ = _synthetic_set(2000, 2, (1.0, 1.0, 2.0), 0.1, 1)
     S = CE.senales(d, np.arange(2000))
     T = CE._tensores(S, d["y"], "cpu")
-    m = CE.crear(tipo, 2, [1.0, 1.0, 2.0], 8, np.zeros(6, np.float32), 0, "cpu")
+    m = CE.crear(tipo, 2, [1.0, 1.0, 2.0], oculta, np.zeros(6, np.float32), 0, "cpu")
     dl, pn = CE.predecir(m, T)
     want = np.asarray([1.0, 1.0, 2.0], np.float32)[S["tramo"]][:, None] * S["en"]
     assert np.array_equal(dl, want)
@@ -307,10 +307,7 @@ def test_layer_comparisons():
     assert CE.base_de(u + "_p12u_cad_ant") == "beta_tauT"
 
 
-def test_main_runs_position_layers(tmp_path):
-    """End to end on a tiny tiled set: per-position layers (rest from the fixed
-    base, from the single layer, shared), chained or not, with and without the
-    previous-position signals; every variant reaches the report."""
+def _tiny_set(tmp_path):
     run, _, _ = _synthetic_run()
     args = types.SimpleNamespace(min_tokens=1, incluir_inexactos=False, n_lista=3)
     d0 = CD.armar_captura(run, 0, args, __import__("collections").Counter(), [])
@@ -325,6 +322,13 @@ def test_main_runs_position_layers(tmp_path):
     d = {k: np.concatenate([p[k] for p in partes]) for k in d0}
     np.savez(tmp_path / "conjunto.npz", **d)
     (tmp_path / "resumen.json").write_text('{"capturas": ["a", "b", "c"]}')
+
+
+def test_main_runs_position_layers(tmp_path):
+    """End to end on a tiny tiled set: per-position layers (rest from the fixed
+    base, from the single layer, shared), chained or not, with and without the
+    previous-position signals; every variant reaches the report."""
+    _tiny_set(tmp_path)
     CE.main([str(tmp_path / "conjunto.npz"), "--nombre", "t", "--modelos",
              "lineal,mlp", "--perdidas", "acept", "--inicios", "beta_tauT",
              "--pasos", "3", "--lote", "64", "--sin-mitades", "--sin-terminos",
@@ -346,6 +350,34 @@ def test_main_runs_position_layers(tmp_path):
     pr = inf["particiones"]["a_a_resto"]["primero"]
     assert pr["cota/todos"]["todas"]["exactitud"] == 1.0
     assert pr[u + "_p12b/todos"]["todas"]["n"] > 0
+
+
+def test_main_hidden_sizes_and_overfit_judge(tmp_path):
+    """``--ocultas``: each size is its own variant compared against the default
+    hidden size (same loss, base and signals); the lineal one too. The train-set
+    judge is reported next to the unseen one, and ``--fraccion-pedidos`` trains on
+    fewer requests."""
+    _tiny_set(tmp_path)
+    CE.main([str(tmp_path / "conjunto.npz"), "--nombre", "t", "--modelos",
+             "lineal,mlp", "--perdidas", "acept", "--inicios", "beta_tauT",
+             "--pasos", "3", "--lote", "64", "--sin-mitades", "--sin-terminos",
+             "--anterior", "--anterior-modelos", "lineal,mlp",
+             "--anterior-versiones", "par", "--sin-base-sola",
+             "--oculta", "8", "--ocultas", "8,4-4", "--juez-entrenamiento", "5",
+             "--fraccion-pedidos", "0.5", "--solo-particiones", "0"])
+    inf = __import__("json").loads(
+        (tmp_path / "entrenos" / "t" / "informe.json").read_text())
+    rep = inf["particiones"]["a_a_resto"]
+    u = "mlp_acept_beta_tauT_par"
+    assert set(rep["sobreajuste"]) == {u, u + "_o4x4", "lineal_acept_beta_tauT_par"}
+    assert "mlp_acept_beta_tauT" not in rep["variantes"]
+    for k in (u + "_o4x4", "lineal_acept_beta_tauT_par"):
+        assert f"el_juez_menos_{u}" in rep["variantes"][k]["todos"], k
+    d = np.load(tmp_path / "conjunto.npz")
+    full = (d["captura"] == 0) & d["exacto"] & d["verificada"]
+    assert 2 * rep["entrenar"] == full.sum()
+    x = rep["sobreajuste"][u + "_o4x4"]
+    assert x["filas"] > 0 and x["juez_base"] is not None
 
 
 def test_match_length_by_hand():

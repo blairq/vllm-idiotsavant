@@ -18,7 +18,10 @@ empezar: sin entrenar, el corrector da exactamente el empujon fijo (fila
   7). Es la generalizacion directa de beta: ``W[c, en_lista]`` es un beta por tramo
   y posicion.
 * ``mlp``: una capa oculta chica (``--oculta``, 16) sobre [x, tramo en uno-caliente,
-  j en uno-caliente], ReLU, y un vector de salida (en cero al empezar).
+  j en uno-caliente], ReLU, y un vector de salida (en cero al empezar). Con
+  ``--ocultas 16,64,256,64-64`` se entrenan varios tamanos (``64-64``: dos capas
+  ocultas); los distintos de 16 llevan el sufijo ``_oN`` (``_o64x64``) y se comparan
+  contra la de 16 del mismo modelo, perdida, base y senales.
 
 Lo aprendido va DESPUES de dividir por tau T (en unidades de log q), el empujon
 antes (como el servido): con lo aprendido antes de T su efecto cambiaba con T y,
@@ -289,15 +292,19 @@ def _modulo():
             por_t = {True: "T", False: ""}.get(por_t, por_t)
             if por_t not in ("", "T", "tauT"):
                 raise ValueError(f"escala {por_t}?")
-            self.tipo, self.P, self.oculta, self.por_t = tipo, P, oculta, por_t
+            capas = (oculta,) if isinstance(oculta, int) else tuple(oculta)
+            self.tipo, self.P, self.por_t = tipo, P, por_t
+            self.oculta = capas[0] if len(capas) == 1 else list(capas)
             self.extra = extra
             F, C = len(SENALES) + extra, NT * P
             self.register_buffer("beta", torch.tensor(beta, dtype=torch.float32))
             if tipo == "lineal":
                 self.W = nn.Parameter(torch.zeros(C, F))
             elif tipo == "mlp":
-                self.l1 = nn.Linear(F + NT + P, oculta)
-                self.w2 = nn.Parameter(torch.zeros(oculta))
+                self.l1 = nn.Linear(F + NT + P, capas[0])
+                self.l_mas = nn.ModuleList(nn.Linear(a_, b_) for a_, b_ in
+                                           zip(capas[:-1], capas[1:]))
+                self.w2 = nn.Parameter(torch.zeros(capas[-1]))
             else:
                 raise ValueError(f"modelo {tipo}?")
             self.b0 = nn.Parameter(torch.zeros(C))
@@ -310,7 +317,10 @@ def _modulo():
             oh = torch.cat([nn.functional.one_hot(tramo, NT),
                             nn.functional.one_hot(j, self.P)], -1).to(X.dtype)
             inp = torch.cat([X, oh[:, None, :].expand(-1, X.shape[1], -1)], -1)
-            return torch.relu(self.l1(inp)) @ self.w2
+            h = torch.relu(self.l1(inp))
+            for capa in self.l_mas:
+                h = torch.relu(capa(h))
+            return h @ self.w2
 
         def forward(self, b):
             """(delta en unidades del puntaje: s + delta, dividido por tau T, da el
@@ -670,6 +680,58 @@ def resumen_variante(d, sel, S, M: dict, ref: dict | None, nombre_ref: str) -> d
                 M["ped_juez"][fsel]) if fsel.any() else None
         out[tn] = x
     return out
+
+
+def _juez(d, sel, S, sp) -> tuple[float | None, int]:
+    M = metricas(d, sel, S, sp, np.full(len(sel), 0.5, np.float32))
+    n = len(M["el_juez"])
+    return (float(M["el_juez"].mean()) if n else None), n
+
+
+def juez_entrenamiento_prep(a, d, se, Se, beta) -> dict:
+    """Pedidos fijos del entrenamiento (``--juez-entrenamiento``) y el juez de las
+    bases fijas en ellos."""
+    peds = np.unique(d["pedido"][se])
+    rng = np.random.default_rng(a.semilla + 1)
+    tom = rng.choice(peds, min(len(peds), a.juez_entrenamiento), replace=False)
+    sub = np.flatnonzero(np.isin(d["pedido"][se], tom))
+    S = {k: v[sub] for k, v in Se.items()}
+    sel = se[sub]
+    bt = np.asarray(beta, np.float32)[S["tramo"]][:, None] * S["en"]
+    tv = d["temp"][sel].astype(np.float32)[:, None]
+    bases = {"beta": S["s"] + bt, "beta_T": S["s"] + bt * tv,
+             "beta_tauT": S["s"] + bt * S["esc"][:, None]}
+    return {"sub": sub, "sel": sel, "S": S, "pedidos": int(len(tom)),
+            "base": {k: _juez(d, sel, S, sp)[0] for k, sp in bases.items()}}
+
+
+def juez_entrenamiento_de(d, jz: dict, mod, Te: dict) -> dict:
+    import torch
+
+    T = _tomar(Te, torch.as_tensor(jz["sub"], device=Te["y"].device))
+    dl, _ = predecir(mod, T)
+    j_, n = _juez(d, jz["sel"], jz["S"], jz["S"]["s"] + dl)
+    return {"juez": j_, "filas": n}
+
+
+def filas_sobreajuste(rep: dict, jz: dict, nom_p: str) -> None:
+    """Ganancia del juez sobre la base fija en entrenamiento y en no vistos."""
+    for nom, x in rep["sobreajuste"].items():
+        b = base_de(nom)
+        te = rep["variantes"].get(nom, {}).get("todos", {})
+        teb = rep["variantes"].get(b, {}).get("todos", {})
+        tr, trb = x["juez"], jz["base"].get(b)
+        x["juez_base"] = trb
+        x["ganancia_entrenamiento"] = (tr - trb) if None not in (tr, trb) else None
+        x["juez_no_vistos"] = te.get("el_juez")
+        x["ganancia_no_vistos"] = (te["el_juez"] - teb["el_juez"]) if None not in (
+            te.get("el_juez"), teb.get("el_juez")) else None
+        g1, g2 = x["ganancia_entrenamiento"], x["ganancia_no_vistos"]
+        _fila(f"{nom_p} SOBREAJUSTE {nom}: juez entrenamiento {_fmt(tr)} (base "
+              f"{_fmt(trb)}, ganancia {_fmt(g1)}; {x['filas']} filas de "
+              f"{jz['pedidos']} pedidos) no vistos {_fmt(te.get('el_juez'))} (base "
+              f"{_fmt(teb.get('el_juez'))}, ganancia {_fmt(g2)}; "
+              f"{te.get('filas_juez')} filas)")
 
 
 def puestos(d, sv, S, Ms: dict, nom_p: str) -> dict:
@@ -1536,6 +1598,18 @@ def main(argv=None) -> None:
     ap.add_argument("--lote", type=int, default=8192)
     ap.add_argument("--lr", type=float, default=0.01)
     ap.add_argument("--oculta", type=int, default=16)
+    ap.add_argument("--ocultas", default="",
+                    help="tamanos del mlp a entrenar, p. ej. 16,64,256,64-64 (64-64: "
+                         "dos capas ocultas); los distintos de --oculta llevan _oN y "
+                         "se comparan contra el de --oculta")
+    ap.add_argument("--sin-base-sola", action="store_true",
+                    help="con --anterior, no entrena la version sin senales extra")
+    ap.add_argument("--juez-entrenamiento", type=int, default=0,
+                    help="N pedidos fijos del entrenamiento donde se mide tambien el "
+                         "juez (sobreajuste: juez en entrenamiento contra no vistos)")
+    ap.add_argument("--fraccion-pedidos", type=float, default=1.0,
+                    help="entrena con esta fraccion de los pedidos de entrenamiento "
+                         "(subconjuntos anidados por la semilla)")
     ap.add_argument("--curva", default="",
                     help="fracciones de pedidos de entrenamiento ('' sin curva)")
     ap.add_argument("--curva-puntos", default="0,300,1000")
@@ -1631,6 +1705,12 @@ def main(argv=None) -> None:
         m_e = m_e & validas & (d["verificada"] | a.con_texto)
         m_v = m_v & validas
         se, sv = np.flatnonzero(m_e), np.flatnonzero(m_v)
+        if a.fraccion_pedidos < 1 and len(se):
+            # subconjuntos anidados: la misma permutacion para toda fraccion
+            peds = np.random.default_rng(a.semilla).permutation(
+                np.unique(d["pedido"][se]))
+            tom = peds[:max(1, int(round(a.fraccion_pedidos * len(peds))))]
+            se = se[np.isin(d["pedido"][se], tom)]
         if not len(se) or not len(sv):
             _fila(f"{nom_p}: sin filas (entrenar {len(se)}, evaluar {len(sv)})")
             continue
@@ -1692,12 +1772,28 @@ def main(argv=None) -> None:
                 continue
             versiones.append(("_" + que.replace("+", "_"), _con_extra(Te, xe),
                               _con_extra(Tv, xv), xe.shape[-1]))
-        for (suf, Teu, Tvu, ext), (tipo, per, ini_, rch) in itertools.product(
-                versiones, configs):
+        if a.anterior and a.sin_base_sola:
+            versiones = [v for v in versiones if v[0]]
+        ocultas = [(x, tuple(int(c) for c in x.split("-")))
+                   for x in (a.ocultas or str(a.oculta)).split(",") if x]
+        # juez en pedidos fijos del entrenamiento (sobreajuste)
+        jz = None
+        if a.juez_entrenamiento:
+            jz = juez_entrenamiento_prep(a, d, se, Se, beta)
+            rep["sobreajuste"] = {}
+        ref16: dict = {}
+        for (suf, Teu, Tvu, ext), (tipo, per, ini_, rch), (otxt, oc) in \
+                itertools.product(versiones, configs, ocultas):
             if suf and (rch != "1" or tipo not in a.anterior_modelos.split(",")):
                 continue
+            if tipo != "mlp" and otxt != ocultas[0][0]:
+                continue
+            suf_o = ("" if tipo != "mlp" or otxt == str(a.oculta)
+                     else "_o" + otxt.replace("-", "x"))
             nom = f"{tipo}_{per}_{ini_}" + ("" if rch == "1" else
-                                            f"_r{rch}") + suf
+                                            f"_r{rch}") + suf + suf_o
+            if len(ocultas) > 1:
+                ref16[nom] = f"mlp_{per}_{ini_}" + suf
             if rch == "solo":
                 Tt = _tomar(Teu, rec_e.nonzero()[:, 0])
             else:
@@ -1707,13 +1803,15 @@ def main(argv=None) -> None:
                 Tt = dict(Tt)
                 Tt["peso"] = Tt.get("peso", 1.0) * wpos_t[Tt["tramo"], Tt["j"]]
             bb = [0.0] * NT if ini_ == "cero" else beta
-            mod = crear(tipo, P, bb, a.oculta, b0, a.semilla, a.dispositivo,
+            mod = crear(tipo, P, bb, oc, b0, a.semilla, a.dispositivo,
                         ESCALA[ini_], ext)
             t1 = time.time()
             hist = entrenar(mod, Tt, a.pasos, a.lote, a.lr, a.semilla,
                             tipo=per, lam=a.lambda_ce)
             dl, pn = predecir(mod, Tvu)
             variantes[nom] = (Sv["s"] + dl, pn)
+            if jz is not None:
+                rep["sobreajuste"][nom] = juez_entrenamiento_de(d, jz, mod, Teu)
             entrenados.append(nom)
             guardar(mod, sal / f"{nom_p}_{nom}", {
                 "particion": nom_p, "inicio": ini_, "perdida": per,
@@ -1828,6 +1926,10 @@ def main(argv=None) -> None:
                 ra = f"{k.split('_', 1)[0]}_acept_{base}"
                 if base and ra in variantes:
                     refs[k] = ("sin", "beta", "beta_T", "beta_tauT", ra)
+        for k, r16 in ref16.items():
+            if r16 != k and r16 in variantes:
+                refs[k] = (*refs.get(k, ("sin", "beta", "beta_T", "beta_tauT")),
+                           r16)
         for k in variantes:
             extra = refs_capas(k, variantes)
             if extra:
@@ -1847,6 +1949,8 @@ def main(argv=None) -> None:
             if r is None:
                 r = resumen_variante(d, sv, Sv, M, None, "sin")
             rep["variantes"][k] = r
+        if jz is not None:
+            filas_sobreajuste(rep, jz, nom_p)
         rep["valor"] = prediccion_valor(d, sv, Sv, variantes, nom_p, a.por_j)
         rep["primero"] = primero(d, sv, Sv, variantes, nom_p, P)
         for k, r in rep["variantes"].items():
