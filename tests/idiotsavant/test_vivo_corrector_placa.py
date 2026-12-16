@@ -21,7 +21,7 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
   graph without changing the state.
 * ``test_split_signals_same_bits``: the two signals kernels against the
   one-piece kernel (``vivo_senales_unido.py``): x same bits; slot 0 all same bits;
-  with a layer, g and out within the reference tolerance.
+  with a layer, g within 1 ulp and out within 4e-06 (measured MLP rounding).
 * ``test_kernels_compiled_not_interpreted``: the kernels are compiled for the
   card (``JITFunction`` with compiled variants), not interpreted.
 
@@ -195,9 +195,9 @@ def test_split_signals_same_bits(caso):
     """The two signals kernels (per position, then per prev in parallel) against
     the one-piece kernel that walked the 16 prev rows in a loop: the signals x with
     the same bits always; with slot 0 also out and g; with a loaded layer (with and
-    without the DFlash2 state) g and out within the tolerance of the torch
-    reference (the MLP may round differently); one row per output with what
-    differs. Same bits run after run."""
+    without the DFlash2 state) g within 1 ulp and out within 4e-06 (the MLP
+    rounds by an ulp, measured); one row per output with what differs. Same bits
+    run after run."""
     from vivo_senales_unido import senales_unido_kernel
 
     from vllm.idiotsavant.vivo import opciones
@@ -240,10 +240,15 @@ def test_split_signals_same_bits(caso):
     if caso == "ranura0":
         assert torch.equal(out, out1) and torch.equal(g, g1)
     else:
-        # the MLP may round differently (sum order, fma): within the tolerance
-        # of the torch reference (test_signals_kernel_on_gpu)
-        torch.testing.assert_close(g.float(), g1.float(), atol=5e-3, rtol=5e-3)
-        torch.testing.assert_close(out, out1, atol=5e-3, rtol=1e-3)
+        # the MLP rounds differently (sum order, fma) by an ulp. Measured on the
+        # card (5b39742f86): g (f16) 0 and 3 of 7168 differ, by 1 ulp; out (f32)
+        # 741 and 720 of 7168 differ, max |dif| 9.54e-07 (1 ulp at |out| in
+        # [8, 16); the large ulp counts are values near 0). Allowed: g 1 ulp, out
+        # 4e-06 absolute (2 ulp at |out| < 32, above the scores here)
+        ulp_g = (g.view(torch.int16).int() - g1.view(torch.int16).int()).abs()
+        assert int(ulp_g.max()) <= 1
+        assert float((out - out1).abs().max()) <= 4e-6
+        assert float(out.abs().max()) < 32
         assert not torch.equal(out, scores.reshape(n, P, K, K).float())
     # the same kernels on the same inputs (both ranks): same bits run after run
     out2 = c.aplicar(spec, vivo, cand, scores, n).clone()
