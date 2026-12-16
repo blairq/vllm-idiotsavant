@@ -1130,6 +1130,9 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
+    ap.add_argument("--relacion", default=None,
+                    help="carpeta de captura con h: que explica p - q0 y la aceptacion "
+                         "sin capa (senales, lista, h y sus cruces); termina")
     ap.add_argument("--contrastar", default=None,
                     help="carpeta de captura: aceptacion real del engine contra la "
                          "esperada con la capa servida y en cero, en las mismas "
@@ -1316,6 +1319,432 @@ def contrastar(a, salida: pathlib.Path) -> list[dict]:
     return filas
 
 
+# --- relacion (``--relacion``): que explica lo que no se puede calcular ----------
+# Con g = 0 (el DFlash2 sin capa): y(j, k) = p - q0 por candidato (centrado por
+# posicion), a(j) = sum_k min(p, q0) y el resultado real (j < ns - 1). Grupos: S (lo
+# que sale del borrador), L (lo que estuvo bien: lista y pares), H (h_j en sus
+# componentes principales) y los cruces H x S, H x L, H x E (E: successor_codebook
+# [cand] en sus componentes principales). sig_pri y sig_pri2 usan el puesto entre
+# los 16 (el primero de la fila siguiente): quedan afuera.
+S_CAND = ("lq_sin", "par", "sig_qmax", "sig_ent", "sig_lse")
+L_CAND = ("en_lista", "veces", "lejania", "qwen", "suc", "lista_lq", "lista_masa",
+          "lista_lmasa", "largo", "veces_par", "sig_n")
+FUERA_PUESTO = ("sig_pri", "sig_pri2")
+REL_NH, REL_NE, REL_NHE = 32, 16, 16
+GRUPOS_Y = ("S", "L", "HxS", "HxL", "HxE")
+MODELOS_Y = {"S": ("S",), "S+L": ("S", "L"), "S+L+HxS": ("S", "L", "HxS"),
+             "S+L+HxL": ("S", "L", "HxL"), "S+L+HxE": ("S", "L", "HxE"),
+             "todo": GRUPOS_Y}
+LAMBDAS = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0)
+NT_REL = len(TRAMOS)
+
+
+def _col(nombre: str) -> int:
+    return FMT.SENALES_VIVO.index(nombre)
+
+
+def _pca(X: np.ndarray, n: int) -> dict:
+    """Media, componentes [D, n] y desvio de cada una, y la fraccion de varianza
+    acumulada (float64)."""
+    X = np.asarray(X, np.float64)
+    mu = X.mean(0)
+    C = (X - mu).T @ (X - mu) / max(len(X) - 1, 1)
+    ev, V = np.linalg.eigh(C)
+    ev, V = ev[::-1].clip(min=0), V[:, ::-1]
+    n = min(n, X.shape[1])
+    return {"mu": mu, "V": V[:, :n], "sd": np.sqrt(ev[:n]) + 1e-12,
+            "acum": np.cumsum(ev) / max(ev.sum(), 1e-30)}
+
+
+def _q0(b: dict) -> np.ndarray:
+    q = np.exp(log_q(b, np.zeros((len(b["s"]), K), np.float32)))
+    return np.nan_to_num(q, nan=0.0)
+
+
+def _fila_rel(b: dict, q0: np.ndarray) -> np.ndarray:
+    """Senales de fila [m, 29]: q_max y entropia/log 16 de q0, j y tramo
+    uno-calientes y el promedio con q0 de las 17 senales (sin las del puesto)."""
+    x = b["x"].astype(np.float32)
+    usar = [i for i, n in enumerate(FMT.SENALES_VIVO) if n not in FUERA_PUESTO]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ent = -np.where(q0 > 0, q0 * np.log(q0), 0.0).sum(-1) / np.log(K)
+    return np.concatenate([
+        q0.max(-1, keepdims=True), ent[:, None],
+        np.eye(P, dtype=np.float32)[b["j"].astype(np.int64)],
+        np.eye(NT_REL, dtype=np.float32)[b["tramo"].astype(np.int64)],
+        np.einsum("mk,mkd->md", q0, x[..., usar])], -1).astype(np.float32)
+
+
+
+
+class Relacion:
+    """Arma los terminos por partes con las PCA ajustadas en entrenar."""
+
+    def __init__(self, pos: dict, ent: np.ndarray, semilla: int,
+                 n_pca: int = 20000) -> None:
+        rng = np.random.default_rng(semilla)
+        idx = np.flatnonzero(ent)
+        sel = np.sort(rng.choice(idx, min(n_pca, len(idx)), replace=False))
+        self.h = _pca(FMT.h_float32(pos["h"][sel]), REL_NH)
+        self.nh = self.h["V"].shape[1]
+        self.e = None
+        if CODEBOOK is not None:
+            import torch
+
+            ids = np.unique(pos["cand"][sel].reshape(-1))
+            ids = rng.choice(ids, min(50000, len(ids)), replace=False)
+            e = CODEBOOK[torch.from_numpy(ids.astype(np.int64))].float().numpy()
+            self.e = _pca(e, REL_NE)
+        self.nhe = min(REL_NHE, self.nh)
+        self.iS = [_col(n) for n in S_CAND]
+        self.iL = [_col(n) for n in L_CAND]
+        ne = 0 if self.e is None else self.e["V"].shape[1]
+        tam = {"S": 1 + len(S_CAND), "L": len(L_CAND),
+               "HxS": self.nh * (1 + len(S_CAND)), "HxL": self.nh * len(L_CAND),
+               "HxE": self.nhe * ne}
+        self.rangos, o = {}, 0
+        for gname in GRUPOS_Y:
+            self.rangos[gname] = np.arange(o, o + tam[gname])
+            o += tam[gname]
+        self.F = o
+
+    def hp(self, b: dict) -> np.ndarray:
+        h = FMT.h_float32(b["h"]).astype(np.float64)
+        return ((h - self.h["mu"]) @ self.h["V"] / self.h["sd"]).astype(np.float32)
+
+    def candidatos(self, b: dict, q0: np.ndarray, hp: np.ndarray
+                   ) -> tuple[np.ndarray, np.ndarray]:
+        """(X [m*16, F] centrado por posicion, y [m*16] centrado por posicion)."""
+        m = len(b["s"])
+        x = b["x"].astype(np.float32)
+        lq0 = np.maximum(np.log(np.maximum(q0, 1e-30)), -30.0) / 10.0
+        Sc = np.concatenate([lq0[..., None], x[..., self.iS]], -1)
+        Lc = x[..., self.iL]
+        partes = [Sc, Lc,
+                  (hp[:, None, :, None] * Sc[:, :, None, :]).reshape(m, K, -1),
+                  (hp[:, None, :, None] * Lc[:, :, None, :]).reshape(m, K, -1)]
+        if self.e is not None:
+            import torch
+
+            e = CODEBOOK[torch.from_numpy(b["cand"].astype(np.int64))].float().numpy()
+            ep = ((e - self.e["mu"]) @ self.e["V"] / self.e["sd"]).astype(np.float32)
+            partes.append((hp[:, None, :self.nhe, None] * ep[:, :, None, :])
+                          .reshape(m, K, -1))
+        X = np.concatenate(partes, -1)
+        X -= X.mean(1, keepdims=True)
+        y = (b["p"] - q0).astype(np.float32)
+        y -= y.mean(1, keepdims=True)
+        return X.reshape(m * K, -1), y.reshape(-1)
+
+
+def _gram(X: np.ndarray, y: np.ndarray) -> list:
+    X64 = X.astype(np.float64)
+    return [X64.T @ X64, X64.T @ y.astype(np.float64),
+            float((y.astype(np.float64) ** 2).sum()), len(y)]
+
+
+def _sumar(a: list | None, b: list) -> list:
+    return b if a is None else [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+
+
+def _ridge(G: list, idx: np.ndarray, lam: float) -> np.ndarray:
+    """w (crudo) del ridge sobre las columnas ``idx`` estandarizadas (las columnas ya
+    estan centradas); lam relativo a la diagonal estandarizada (1 por columna)."""
+    A, b, n = G[0][np.ix_(idx, idx)], G[1][idx], max(G[3], 1)
+    sd = np.sqrt(np.maximum(np.diag(A) / n, 1e-24))
+    As = A / np.outer(sd, sd) / n
+    v = np.linalg.solve(As + lam * np.eye(len(idx)), b / sd / n)
+    return v / sd
+
+
+def _sse(G: list, idx: np.ndarray, w: np.ndarray) -> float:
+    return G[2] - 2 * w @ G[1][idx] + w @ G[0][np.ix_(idx, idx)] @ w
+
+
+def _elegir(Gf: list, Gv: list, idx: np.ndarray) -> float:
+    return min(LAMBDAS, key=lambda lam: _sse(Gv, idx, _ridge(Gf, idx, lam)))
+
+
+def _con_intercepto(X: np.ndarray) -> np.ndarray:
+    return np.concatenate([X, np.ones((len(X), 1), X.dtype)], -1)
+
+
+def _ajuste_pos(Xf, yf, Xv, yv, Xa, ya):
+    """Ridge con intercepto (sin penalizar el intercepto: columnas centradas con las
+    medias del ajuste); lam elegido en la particion interna. Devuelve la prediccion
+    en lo apartado."""
+    mu, my = Xf.mean(0), yf.mean()
+
+    def G(X, y):
+        Z = np.asarray(X - mu, np.float64)
+        yy = np.asarray(y - my, np.float64)
+        return [Z.T @ Z, Z.T @ yy, float((yy ** 2).sum()), len(y)]
+    idx = np.arange(Xf.shape[1])
+    lam = _elegir(G(Xf, yf), G(Xv, yv), idx)
+    Xt, yt = np.concatenate([Xf, Xv]), np.concatenate([yf, yv])
+    mu, my = Xt.mean(0), yt.mean()
+    w = _ridge(G(Xt, yt), idx, lam)
+    return (Xa - mu) @ w + my, lam
+
+
+def _r2(y: np.ndarray, pred: np.ndarray) -> float:
+    return float(1 - ((y - pred) ** 2).sum() / max(((y - y.mean()) ** 2).sum(), 1e-30))
+
+
+def _auc(y01: np.ndarray, score: np.ndarray) -> float | None:
+    pos_, neg = score[y01 > 0.5], score[y01 <= 0.5]
+    if not len(pos_) or not len(neg):
+        return None
+    r = np.argsort(np.argsort(np.concatenate([pos_, neg]))) + 1
+    return float((r[:len(pos_)].sum() - len(pos_) * (len(pos_) + 1) / 2)
+                 / (len(pos_) * len(neg)))
+
+
+def _corr(a: np.ndarray, b: np.ndarray) -> float | None:
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    if a.std() == 0 or b.std() == 0:
+        return None
+    return float(np.corrcoef(a, b)[0, 1])
+
+
+def _dist(v: np.ndarray) -> dict:
+    v = np.asarray(v, np.float64).reshape(-1)
+    q = np.percentile(v, [1, 25, 50, 75, 99])
+    return {"media": float(v.mean()), "desvio": float(v.std()),
+            "p1": float(q[0]), "p25": float(q[1]), "p50": float(q[2]),
+            "p75": float(q[3]), "p99": float(q[4]),
+            "no_cero": float((v != 0).mean())}
+
+
+def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
+             n_ajuste: int = 60000, parte: int = 1024) -> dict:
+    """El analisis de ``--relacion`` sobre posiciones con ``h`` (ver arriba)."""
+    rng = np.random.default_rng(semilla)
+    M = len(pos["s"])
+    ent, ap = apartar(pos, frac)
+    R = Relacion(pos, ent, semilla)
+    # ajuste: una muestra de entrenar, partida por pedido (los mas recientes de la
+    # muestra validan lam)
+    i_ent = np.flatnonzero(ent)
+    i_aj = np.sort(rng.choice(i_ent, min(n_ajuste, len(i_ent)), replace=False))
+    sub = _tomar(pos, i_aj)
+    f_in, v_in = apartar(sub, 0.2)
+    i_ap = np.flatnonzero(ap)
+
+    def recorrer(indices):
+        for i in range(0, len(indices), parte):
+            sl = indices[i:i + parte]
+            b = _tomar(pos, sl)
+            q0 = _q0(b)
+            yield sl, b, q0, R.hp(b)
+
+    # 1) Gram de los candidatos y filas de posicion para el ajuste
+    Gf = Gv = None
+    filas = {"f": [], "v": []}
+    for parte_, idx_ in (("f", i_aj[f_in]), ("v", i_aj[v_in])):
+        for sl, b, q0, hp in recorrer(idx_):
+            X, y = R.candidatos(b, q0, hp)
+            g = _gram(X, y)
+            if parte_ == "f":
+                Gf = _sumar(Gf, g)
+            else:
+                Gv = _sumar(Gv, g)
+            filas[parte_].append((_fila_rel(b, q0), hp,
+                                  np.minimum(b["p"], q0).sum(-1),
+                                  (b["j"].astype(np.int64)
+                                   < b["ns"].astype(np.int64) - 1).astype(np.float32)))
+    pesos_y = {}
+    for nombre, gr in {**MODELOS_Y, **{f"todo-{x}": tuple(z for z in GRUPOS_Y
+                                                        if z != x)
+                                       for x in GRUPOS_Y}}.items():
+        idx = np.concatenate([R.rangos[z] for z in gr])
+        if not len(idx):
+            continue
+        lam = _elegir(Gf, Gv, idx)
+        Gt = _sumar(Gf, Gv)
+        pesos_y[nombre] = (idx, _ridge(Gt, idx, lam), lam)
+    # 2) lo apartado: error por posicion de cada modelo, correlaciones y filas
+    se = {n: [] for n in pesos_y}
+    sst, ped, tr = [], [], []
+    filas_a = []
+    nombres_c = ["lq0", *FMT.SENALES_VIVO]
+    acc_c = np.zeros((len(nombres_c), 3))      # sum xy, sum xx, sum yy (centrados)
+    muestra_c = []
+    for sl, b, q0, hp in recorrer(i_ap):
+        X, y = R.candidatos(b, q0, hp)
+        m = len(sl)
+        for n, (idx, w, _) in pesos_y.items():
+            r_ = (y - X[:, idx] @ w).reshape(m, K)
+            se[n].append((r_.astype(np.float64) ** 2).sum(-1))
+        sst.append((y.reshape(m, K).astype(np.float64) ** 2).sum(-1))
+        ped.append(b["pedido"])
+        tr.append(np.asarray(b["tramo"]))
+        lq0 = np.maximum(np.log(np.maximum(q0, 1e-30)), -30.0) / 10.0
+        xc = np.concatenate([lq0[..., None], b["x"].astype(np.float32)], -1)
+        xc = xc - xc.mean(1, keepdims=True)
+        yc = y.reshape(m, K, 1)
+        acc_c[:, 0] += (xc * yc).sum((0, 1))
+        acc_c[:, 1] += (xc ** 2).sum((0, 1))
+        acc_c[:, 2] += float((yc ** 2).sum())
+        if len(muestra_c) < 40:
+            muestra_c.append(np.concatenate([lq0[..., None],
+                                             b["x"].astype(np.float32)], -1))
+        filas_a.append((_fila_rel(b, q0), hp, np.minimum(b["p"], q0).sum(-1),
+                        (b["j"].astype(np.int64)
+                         < b["ns"].astype(np.int64) - 1).astype(np.float32)))
+    se = {n: np.concatenate(v) for n, v in se.items()}
+    sst, ped, tr = np.concatenate(sst), np.concatenate(ped), np.concatenate(tr)
+    out: dict = {"posiciones": int(M), "entrenar": int(ent.sum()),
+                 "apartadas": int(ap.sum()),
+                 "pedidos_apartados": int(len(np.unique(ped))),
+                 "h_varianza": {str(n): float(R.h["acum"][min(n, len(R.h["acum"]))
+                                                          - 1]) for n in (8, 32, 64)},
+                 "h_desvio_pc": R.h["sd"].tolist(),
+                 "e_varianza_16": (None if R.e is None
+                                   else float(R.e["acum"][min(16, len(R.e["acum"]))
+                                                          - 1])),
+                 "fuera_por_puesto": list(FUERA_PUESTO), "lambdas": {}}
+
+    def r2y(n, m_=None):
+        m_ = slice(None) if m_ is None else m_
+        return float(1 - se[n][m_].sum() / max(sst[m_].sum(), 1e-30))
+    out["y_r2"] = {"todos": {n: r2y(n) for n in MODELOS_Y if n in se}}
+    for i, t in enumerate(TRAMOS):
+        m_ = tr == i
+        if m_.any():
+            out["y_r2"][t] = {n: r2y(n, m_) for n in MODELOS_Y if n in se}
+    escala = max(sst.mean(), 1e-30)
+    out["y_aporte"] = {}
+    for g_ in GRUPOS_Y:
+        n = f"todo-{g_}"
+        if n in se and "todo" in se:
+            out["y_aporte"][g_] = dif_pareada(se[n] / escala, se["todo"] / escala, ped)
+    out["lambdas"] = {n: v[2] for n, v in pesos_y.items()}
+    out["y_corr"] = {n: (None if acc_c[i, 1] == 0 else
+                         float(acc_c[i, 0] / np.sqrt(acc_c[i, 1] * acc_c[i, 2])))
+                     for i, n in enumerate(nombres_c)}
+    # 3) a(j) y el resultado real por posicion
+    Ff, Hf, af, rf = (np.concatenate([x[i] for x in filas["f"]]) for i in range(4))
+    Fv, Hv, av, rv = (np.concatenate([x[i] for x in filas["v"]]) for i in range(4))
+    Fa, Ha, aa, ra = (np.concatenate([x[i] for x in filas_a]) for i in range(4))
+    conj = {"fila": (Ff, Fv, Fa), "H": (Hf, Hv, Ha),
+            "fila+H": (np.concatenate([Ff, Hf], 1), np.concatenate([Fv, Hv], 1),
+                       np.concatenate([Fa, Ha], 1))}
+    out["a_r2"], out["real_auc"], pred_a = {}, {}, {}
+    for n, (xf, xv, xa) in conj.items():
+        pa, lam = _ajuste_pos(xf, af, xv, av, xa)
+        pred_a[n] = pa
+        out["a_r2"][n] = {"todos": _r2(aa, pa)}
+        for i, t in enumerate(TRAMOS):
+            m_ = tr == i
+            if m_.sum() > 1:
+                out["a_r2"][n][t] = _r2(aa[m_], pa[m_])
+        pr, _ = _ajuste_pos(xf, rf, xv, rv, xa)
+        out["real_auc"][n] = _auc(ra, pr)
+    va = max(aa.var(), 1e-30)
+    out["a_aporte_H"] = dif_pareada((aa - pred_a["fila"]) ** 2 / va,
+                                    (aa - pred_a["fila+H"]) ** 2 / va, ped)
+    nombres_f = (["q_max", "entropia"] + [f"j{i}" for i in range(P)]
+                 + [f"tramo_{t}" for t in TRAMOS]
+                 + [f"media_{n}" for n in FMT.SENALES_VIVO if n not in FUERA_PUESTO])
+    out["fila_corr"] = {n: {"a": _corr(Fa[:, i], aa), "real": _corr(Fa[:, i], ra)}
+                        for i, n in enumerate(nombres_f)}
+    out["h_corr"] = {f"pc{i}": {"a": _corr(Ha[:, i], aa), "real": _corr(Ha[:, i], ra)}
+                     for i in range(Ha.shape[1])}
+    # 4) redundancia: las 8 primeras componentes desde las senales de fila, y q_max
+    # y entropia desde H
+    out["pc_desde_fila"] = {}
+    for i in range(min(8, Ha.shape[1])):
+        p_, _ = _ajuste_pos(Ff, Hf[:, i], Fv, Hv[:, i], Fa)
+        out["pc_desde_fila"][f"pc{i}"] = _r2(Ha[:, i], p_)
+    out["fila_desde_h"] = {}
+    for i, n in ((0, "q_max"), (1, "entropia")):
+        p_, _ = _ajuste_pos(Hf, Ff[:, i], Hv, Fv[:, i], Ha)
+        out["fila_desde_h"][n] = _r2(Fa[:, i], p_)
+    # 5) distribuciones (muestra de lo apartado)
+    mc = np.concatenate(muestra_c).reshape(-1, len(nombres_c))
+    out["dist_candidato"] = {n: _dist(mc[:, i]) for i, n in enumerate(nombres_c)}
+    out["dist_fila"] = {n: _dist(Fa[:, i]) for i, n in enumerate(nombres_f)}
+    hn = np.linalg.norm(FMT.h_float32(pos["h"][i_ap[:20000]]), axis=-1)
+    out["dist_h_norma"] = _dist(hn)
+    return out
+
+
+def _ic_txt(x: dict) -> str:
+    c = x.get("ic95")
+    return (f"{x['dif']:+.4f} [{c[0]:+.4f}, {c[1]:+.4f}]" if c and x.get("dif")
+            is not None else "-")
+
+
+def filas_relacion(r: dict) -> None:
+    def f4(v):
+        return "-" if v is None else f"{v:.4f}"
+    _fila(f"relacion datos: {r['posiciones']} posiciones, entrenar {r['entrenar']}, "
+          f"apartadas {r['apartadas']} ({r['pedidos_apartados']} pedidos); h: "
+          f"varianza explicada por 8/32/64 componentes "
+          + "/".join(f"{r['h_varianza'][k]:.3f}" for k in ("8", "32", "64"))
+          + f"; successor_codebook[cand] por 16: {f4(r['e_varianza_16'])}; afuera "
+          f"por usar el puesto: {', '.join(r['fuera_por_puesto'])}")
+    for t, d in r["y_r2"].items():
+        _fila(f"relacion y = p - q0 por candidato, R2 en lo apartado ({t}): "
+              + ", ".join(f"{n} {v:.4f}" for n, v in d.items()))
+    _fila("relacion aporte propio a y (R2 de todo menos sin el grupo, IC95 por "
+          "pedido): "
+          + ", ".join(f"{g} {_ic_txt(x)}" for g, x in r["y_aporte"].items()))
+    for n, d in r["a_r2"].items():
+        _fila(f"relacion a(j) R2 en lo apartado con {n}: "
+              + ", ".join(f"{t} {v:.4f}" for t, v in d.items())
+              + f"; AUC del resultado real {f4(r['real_auc'][n])}")
+    _fila(f"relacion aporte propio de H a a(j): {_ic_txt(r['a_aporte_H'])}")
+    _fila("relacion redundancia: R2 de las componentes de H desde las senales de fila "
+          + ", ".join(f"{n} {v:.3f}" for n, v in r["pc_desde_fila"].items())
+          + "; desde H: " + ", ".join(f"{n} {v:.3f}"
+                                     for n, v in r["fila_desde_h"].items()))
+    top = sorted(((n, v) for n, v in r["y_corr"].items() if v is not None),
+                 key=lambda x: -abs(x[1]))[:8]
+    _fila("relacion correlacion con y (centrado por posicion), las mayores: "
+          + ", ".join(f"{n} {v:+.3f}" for n, v in top))
+    th = sorted(((n, v["a"], v["real"]) for n, v in r["h_corr"].items()
+                 if v["a"] is not None), key=lambda x: -abs(x[1]))[:6]
+    _fila("relacion componentes de H con a(j) / real, las mayores: "
+          + ", ".join(f"{n} {a:+.3f}/{'-' if b is None else f'{b:+.3f}'}"
+                      for n, a, b in th))
+    dist = {**r["dist_candidato"], **r["dist_fila"]}
+    casi = [n for n, d in dist.items() if d["no_cero"] < 0.01 or d["desvio"] < 1e-3]
+    des = sorted((d["desvio"], n) for n, d in dist.items() if d["desvio"] > 0)
+    _fila(f"relacion distribuciones: casi constantes {casi or 'ninguna'}; desvio "
+          f"menor {des[0][1]} {des[0][0]:.3g}, mayor {des[-1][1]} {des[-1][0]:.3g}; "
+          f"norma de h por posicion p1 {r['dist_h_norma']['p1']:.1f} p50 "
+          f"{r['dist_h_norma']['p50']:.1f} p99 {r['dist_h_norma']['p99']:.1f}; "
+          f"desvio de las componentes de H {r['h_desvio_pc'][0]:.2f} .. "
+          f"{r['h_desvio_pc'][-1]:.2f} (tabla en relacion.json)")
+
+
+def relacionar(a, salida: pathlib.Path) -> dict:
+    """``--relacion DIR``: ``relacion`` sobre los fragmentos con h de la carpeta."""
+    if a.borrador:
+        cargar_codebook(a.borrador)
+    lector = Lector(pathlib.Path(a.relacion))
+    bloques, sin_h = [], 0
+    while True:
+        frs = lector.nuevos(tope=1_000_000)
+        if not frs:
+            break
+        for fr in frs:
+            if FMT.CAMPO_H not in fr:
+                sin_h += 1
+                continue
+            bloques.append(posiciones(juntar([fr]), a.G)[0])
+    pos = concatenar(bloques)
+    _fila(f"relacion {a.relacion}: {len(pos.get('p', ()))} posiciones verificadas con "
+          f"pedido y h; fragmentos sin h {sin_h}; successor_codebook "
+          f"{'de ' + a.borrador if a.borrador else 'sin cargar (sin H x E)'}")
+    if not len(pos.get("p", ())):
+        raise SystemExit(2)
+    r = relacion(pos, a.apartar, a.semilla)
+    filas_relacion(r)
+    (salida / "relacion.json").write_text(json.dumps(r, indent=1, default=float))
+    return r
 def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
@@ -1350,6 +1779,8 @@ def main(argv=None) -> list[dict]:
         _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
               "--salida con una carpeta propia")
         raise SystemExit(2) from None
+    if a.relacion:
+        return relacionar(a, salida)
     if a.contrastar:
         return contrastar(a, salida)
     if a.orden_cero:

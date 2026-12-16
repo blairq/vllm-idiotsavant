@@ -853,3 +853,39 @@ def test_forced_cap_for_new_layer_reference_at_captured(tmp_path):
                          CV.g_de(ref, dict(pos, G=pos["G_captura"])))
     assert d["contra_referencia"]["media_b"] == pytest.approx(cap3.mean())
     assert d["contra_referencia"]["dif"] != 0.0
+
+
+def _relation_case(tmp_path, monkeypatch, seed, cross: float):
+    """Fragment with h where the Qwen4 p is softmax(s + 2.5 flag + cross * flag *
+    h_0): the draft q0 = softmax(s) never sees the flag nor h."""
+    monkeypatch.setattr(CV, "CODEBOOK", torch.from_numpy(
+        np.random.default_rng(3).standard_normal((128, 4)).astype(np.float32)
+    ).to(torch.bfloat16))
+    fr = _fragment(1500, seed, True, 0, H=8)
+    h = FMT.h_float32(fr["h"])
+    flag = fr["x"][..., 1].astype(np.float32)
+    lg = fr["s"] + 2.5 * flag + cross * flag * h[..., :1]
+    fr["lp"] = (lg - np.log(np.exp(lg).sum(-1, keepdims=True))).astype(np.float32)
+    pos, _ = _pos(tmp_path, fr)
+    return CV.relacion(pos, semilla=1)
+
+
+def test_relation_finds_a_known_h_cross(tmp_path, monkeypatch):
+    """y = p - q0 depends on flag x h_0: the H x L cross has a clear own
+    contribution and the formula with it explains more than without."""
+    r = _relation_case(tmp_path, monkeypatch, 61, 3.0)
+    hl = r["y_aporte"]["HxL"]
+    assert hl["ic95"][0] > 0.05, hl
+    assert r["y_r2"]["todos"]["S+L+HxL"] > r["y_r2"]["todos"]["S+L"] + 0.05
+    assert abs(r["y_aporte"]["HxE"]["dif"]) < 0.02
+
+
+def test_relation_h_without_signal_adds_nothing(tmp_path, monkeypatch):
+    """p does not depend on h: the h groups add about nothing to y and to a(j),
+    while the list (L) carries the signal."""
+    r = _relation_case(tmp_path, monkeypatch, 62, 0.0)
+    for g in ("HxS", "HxL", "HxE"):
+        assert abs(r["y_aporte"][g]["dif"]) < 0.01, (g, r["y_aporte"][g])
+    assert r["y_aporte"]["L"]["ic95"][0] > 0.05
+    assert abs(r["a_aporte_H"]["dif"]) < 0.03, r["a_aporte_H"]
+    assert set(r["fuera_por_puesto"]) == {"sig_pri", "sig_pri2"}
