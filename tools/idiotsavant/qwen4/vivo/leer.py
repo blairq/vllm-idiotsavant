@@ -36,7 +36,7 @@ PASOS = ("meta", "h5", "cand", "unario", "pares", "punt", "borr", "emit", "obj_i
 # ``Corrida.lote`` los trae si estan): lo que leen las penalizaciones del walk, y lo
 # que usa el muestreo por rechazo del servidor (``sintetica.formas_rechazo``).
 OPCIONALES = ("pen_prompt", "pen_cuenta", "obj_lse", "obj_emit", "obj_cand_lp",
-              "rch_c", "rch_r", "rch_u", "bor_lse", "minp_m")
+              "rch_c", "rch_r", "rch_u", "bor_lse", "minp_m", "mem_beta")
 # Opcionales con valor neutro: un fragmento que no los tiene se completa con ese
 # valor al juntar (``minp_m``: multiplicador del min_p del borrador, 1 = sin cambio).
 NEUTROS = {"minp_m": 1.0}

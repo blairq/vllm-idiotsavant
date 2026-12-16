@@ -1090,6 +1090,83 @@ def _puntaje_servidor(t: list[int], N: int, vida: int):
     return np.asarray(s, np.float64), np.asarray(sale, np.int64)
 
 
+def servido(a) -> dict:
+    """Juez del texto sobre una captura CON el empujon de la memoria (``mem_beta``:
+    el w que llevo cada candidato, ya incluido en ``unario``). Aceptados por paso
+    esperados, por tramo: ``registrada`` (q de lo servido, desde ``pares``);
+    ``fijo_con`` (los 16 servidos con su unario y el selector recalculado);
+    ``fijo_sin`` (los mismos 16 con unario - mem_beta); ``emulado_sin`` (top-16 de
+    la cabeza emulada sin empujon). Mas la media real de n_acept."""
+    import torch
+
+    from vivo import texto as Tx
+    from vivo.cabeza import K
+
+    c = _corrida(a)
+    lote = c.lote()
+    if "mem_beta" not in lote.datos:
+        raise SystemExit("la captura no trae mem_beta")
+    m = lote.meta
+    P = c.posiciones
+    ped = m["pedido"].astype(np.int64)
+    cab = Rp.cabeza_de(c, Rp.argumentos([str(c.ruta)]))
+    ctx = Rp.Contexto(lote, a.tau_orden, cab, "completo", delta=False)
+    xt = Tx.texto(ctx)
+    ok = (m["n_prop"] > 0) & (ped >= 0) & (ctx.anclas >= 0)
+    dn = np.arange(P)[None] < m["n_prop"].astype(np.int64)[:, None]
+    cand = lote["cand"].astype(np.int64)
+    un = lote["unario"].astype(np.float32)
+    mb = np.nan_to_num(lote["mem_beta"].astype(np.float32))
+    filas = np.flatnonzero(ok)
+    t0 = time.time()
+    top_i = np.zeros((len(m), P, K), np.int64)
+    top_v = np.zeros((len(m), P, K), np.float32)
+    for i in range(0, len(filas), 32):
+        ff = filas[i:i + 32]
+        h = lote["h5"][ff]
+        lg = cab.logits(h.reshape(-1, h.shape[-1])).reshape(len(ff), P, -1)
+        v, k_ = torch.topk(lg, K, dim=-1)
+        top_i[ff], top_v[ff] = k_.numpy(), v.numpy()
+    _fila(f"servido: cabeza emulada en {len(filas)} filas ({time.time() - t0:.0f} s); "
+          f"mem_beta > 0 en {(mb > 0).mean():.3f} de los candidatos; los 16 "
+          f"emulados sin empujon iguales a los servidos en "
+          f"{np.mean(np.sort(top_i[filas], -1) == np.sort(cand[filas], -1)):.3f}")
+    variantes = {
+        "registrada": None,
+        "fijo_con": lambda f, base: (cand[f], un[f]),
+        "fijo_sin": lambda f, base: (cand[f], un[f] - mb[f]),
+        "emulado_sin": lambda f, base: (top_i[f], top_v[f]),
+    }
+    sel = np.zeros(len(m), bool)
+    sel[filas] = True
+    s: dict = {}
+    for nom, fn in variantes.items():
+        ctx.candidatos_fn = fn
+        r = Tx.evaluar(ctx, None, sel, xt)["block"]
+        s[nom] = np.where(dn, r, 0.0).sum(1)
+    ctx.candidatos_fn = None
+    res: dict = {}
+    for t, tn in enumerate([*TRAMOS, "todos"]):
+        fs = sel & ((m["tramo"] == t) if tn != "todos" else True)
+        if not fs.any():
+            continue
+        real = float(m["n_acept"][fs].mean())
+        x = {"filas": int(fs.sum()), "n_acept_real": real}
+        for nom in variantes:
+            x[nom] = float(np.nanmean(s[nom][fs]))
+        x["fijo_con_menos_sin"] = Rp.dif_pareada(s["fijo_con"][fs], s["fijo_sin"][fs],
+                                                 ped[fs])
+        x["registrada_menos_emulado_sin"] = Rp.dif_pareada(
+            s["registrada"][fs], s["emulado_sin"][fs], ped[fs])
+        res[tn] = x
+        _fila(f"servido {tn}: {x['filas']} pasos; n_acept real {real:.3f}; juez: "
+              f"registrada {x['registrada']:.3f}, fijo con {x['fijo_con']:.3f}, fijo "
+              f"sin {x['fijo_sin']:.3f}, emulado sin {x['emulado_sin']:.3f}; con - sin "
+              f"(fijo) {_fd(x['fijo_con_menos_sin'])}; registrada - emulado sin "
+              f"{_fd(x['registrada_menos_emulado_sin'])}")
+    return res
+
+
 def _atribuir(clave, dr, em, dn, tramo, rango, tok) -> dict:
     """Reparto de la ganancia del juez entre palabras: la diferencia por posicion
     (empujado menos beta 0) se carga a la palabra correcta de esa posicion (la
@@ -3732,7 +3809,7 @@ def argumentos(argv=None):
                                      "validar", "calibrar", "real", "sesion",
                                      "filtros", "inversa", "cota", "fuera16",
                                      "analisis", "memoria", "ventana", "rama",
-                                     "pares"))
+                                     "pares", "servido"))
     ap.add_argument("corrida")
     ap.add_argument("--nombre", default=None)
     ap.add_argument("--taus", default="0.01,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0,"
@@ -3909,7 +3986,7 @@ def main(argv=None) -> None:
            "filtros": filtros, "inversa": inversa,
            "cota": cota, "fuera16": fuera16, "analisis": analisis,
            "memoria": memoria, "ventana": ventana,
-           "rama": rama, "pares": pares}[a.modo](a)
+           "rama": rama, "pares": pares, "servido": servido}[a.modo](a)
     _sin_privados(res)
     res["segundos_total"] = time.time() - t0
     res["hilos"] = hilos
