@@ -246,6 +246,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                                "borrador vivo: engine de prueba subir, seguir, "
                                "bajar, comprobar y carga (su panel y su candado)",
                                candado_propio=True),
+    "dashboard_q4": Herramienta("dashboard_q4.py", False,
+                                "dashboard (spark-dashboard): cargo fmt, clippy y "
+                                "test, build y pruebas del frontend, sin instalar"),
     "vivo_revisar_corrida": Herramienta("vivo_revisar_corrida.py", False,
                                         "borrador vivo: formas, union y coherencia "
                                         "de una corrida capturada"),
