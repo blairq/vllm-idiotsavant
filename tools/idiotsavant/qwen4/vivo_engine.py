@@ -2443,6 +2443,36 @@ def _corrector_filas(p: Panel, nom: str, c: dict | None,
 CAPA_METRICAS_S = 25.0   # la API lee la capa cada 10 s (``metricas_memoria``)
 
 
+# datos de ``vllm:q4_vivo_capa_historia`` que se mueven mientras la version esta en
+# servicio (la lectura de la API es cada 10 s): en la de ``orden`` 0 son dato
+HISTORIA_MOVILES = ("aceptadas", "propuestas")
+
+
+def _historia_esperada(servicio) -> dict:
+    """{(version, dato): valor} del bloque ``servicio`` de ``/vivo/estado`` (los
+    datos ausentes o no finitos no salen, como en ``/metrics``)."""
+    out = {}
+    for x in servicio if isinstance(servicio, list) else ():
+        if not isinstance(x, dict) or x.get("version") is None:
+            continue
+        for dato, v in x.items():
+            if dato == "version" or not isinstance(v, int | float) or isinstance(
+                    v, bool) or not math.isfinite(v):
+                continue
+            out[(str(int(x["version"])), dato)] = float(v)
+    return out
+
+
+def _historia_ok(g: dict, esperado: dict) -> bool:
+    """Las mismas series; iguales (1e-6 relativo) salvo las cuentas de la version
+    en servicio, que se mueven entre lecturas."""
+    if set(g) != set(esperado):
+        return False
+    actual = {v for (v, d), x in esperado.items() if d == "orden" and x == 0}
+    return all(abs(g[s] - x) <= 1e-6 * max(1.0, abs(x)) for s, x in esperado.items()
+               if not (s[0] in actual and s[1] in HISTORIA_MOVILES))
+
+
 def _capa_metricas(p: Panel, nom: str, k: str) -> int:
     """``vllm:q4_vivo_capa_version{rol}`` y ``_aceptacion{rol}`` de ``/metrics``
     contra el bloque ``corrector`` de ``/vivo/estado`` leido en el mismo momento:
@@ -2473,10 +2503,15 @@ def _capa_metricas(p: Panel, nom: str, k: str) -> int:
             a = (bloque or {}).get("aceptacion")
             if a is not None:
                 esperado[("aceptacion", rol)] = float(a)
+        hist = {(dict(et).get("version"), dict(et).get("dato")): v
+                for (n, et), v in m.items() if n == pre + "historia"}
+        hist_esp = _historia_esperada(c.get("servicio"))
+        ok_hist = "servicio" not in c or _historia_ok(hist, hist_esp)
         filas = (c.get("captura") or {}).get("filas")
+        sin_ped = (c.get("captura") or {}).get("filas_sin_pedido", 0)
         ok_datos = not datos or (filas is not None
-                                 and sum(datos.values()) == float(filas))
-        ok = ok_datos and (set(g) == set(esperado) and all(
+                                 and sum(datos.values()) == float(filas - sin_ped))
+        ok = ok_datos and ok_hist and (set(g) == set(esperado) and all(
             abs(g[x] - v) <= (0 if x[0] == "version" else 1e-3)
             for x, v in esperado.items()))
         if ok or time.monotonic() > fin:
@@ -2489,14 +2524,29 @@ def _capa_metricas(p: Panel, nom: str, k: str) -> int:
     if datos:
         tx_datos = (", ".join(f"{t} {v:.0f}" for t, v in sorted(datos.items()))
                     + f" (suma {sum(datos.values()):.0f} contra filas de la captura "
-                    f"{filas})")
+                    f"con pedido {filas - sin_ped} = {filas} - {sin_ped} sin pedido"
+                    ")")
     else:
         tx_datos = "sin la familia (engine anterior; dato)"
+    if "servicio" in c:
+        versiones = sorted({v for v, _ in hist_esp},
+                           key=lambda v: hist_esp.get((v, "orden"), 99))
+        tx_hist = "; ".join(
+            f"v{v} " + ", ".join(f"{d} {hist.get((v, d), float('nan')):.4g}"
+                                 for d in ("orden", "contra", "prueba_inferior",
+                                           "prueba_superior", "prueba_pedidos",
+                                           "aceptadas", "propuestas")
+                                 if (v, d) in hist_esp)
+            for v in versiones)
+        tx_hist = (f"{'ok' if ok_hist else 'MAL'} {len(hist)} series contra "
+                   f"{len(hist_esp)} de /vivo/estado ({tx_hist or '-'})")
+    else:
+        tx_hist = "sin el bloque servicio (engine anterior; dato)"
     tx_avance = (f"{avance[0]:.3f}" if avance
                  else "no sale (ningun entrenador informando)")
     p.anotar(f"metricas capa {'ok ' if ok else 'MAL'} {nom}: /metrics {texto(g)}; "
              f"/vivo/estado {texto(esperado)}; datos {tx_datos}; avance "
-             f"{tx_avance} (dato)")
+             f"{tx_avance} (dato); historia {tx_hist}")
     return int(not ok)
 
 

@@ -707,6 +707,43 @@ def test_trainer_bodies(tmp_path, monkeypatch):
     afuera.unlink()
 
 
+def test_service_history_and_no_false_previous():
+    """``usar`` toward what is already in service moves nothing (no false
+    ``anterior``, no slot change); ``anterior`` only after a real version change;
+    the service history (``vllm:q4_vivo_capa_historia``) keeps one entry per
+    version, the one in service first, its load test and its counters, and only the
+    last ``HISTORIA_SERVICIO`` versions."""
+    from vllm.idiotsavant.vivo import corrector as C
+
+    _, c = _par(90)
+    c.orden({"accion": "usar", "ranura": 0})          # cero on cero
+    m = c.capa_metricas()
+    assert m["anterior"] is None and len(c.cambios) == 0
+    assert [(x["version"], x["orden"]) for x in m["historia"]] == [(0, 0)]
+    prueba = {"nueva": 0.6, "anterior": 0.55, "margen": 0.01, "superior": 0.03,
+              "pedidos": 7, "posiciones": 900, "filas": 900, "contra": 0}
+    c.orden({**_orden_cargar(_pesos(16, 91), 1), "prueba": prueba})
+    c.orden({"accion": "usar", "ranura": 0})          # back to zero: anterior 1
+    c.orden({"accion": "usar", "ranura": 0})          # again: nothing moves
+    m = c.capa_metricas()
+    assert m["actual"]["version"] == 0 and m["anterior"]["version"] == 1
+    assert len(c.cambios) == 2
+    h = {x["version"]: x for x in m["historia"]}
+    assert [x["version"] for x in m["historia"]] == [0, 1]
+    assert h[1]["orden"] == 1 and h[1]["contra"] == 0
+    assert (h[1]["prueba_inferior"], h[1]["prueba_superior"]) == (0.01, 0.03)
+    assert (h[1]["prueba_pedidos"], h[1]["prueba_posiciones"]) == (7, 900)
+    assert h[0]["prueba_nueva"] is None and h[0]["cargada_s"] >= h[1]["cargada_s"]
+    acept = c.resumen()["aceptacion_por_version"]
+    assert h[1]["propuestas"] == acept["1"]["verificadas"]
+    assert c.resumen()["servicio"] == c.historia_servicio()
+    for v in range(2, 2 + C.HISTORIA_SERVICIO):
+        c.orden(_orden_cargar(_pesos(16, 91 + v), v))
+    vers = [x["version"] for x in c.capa_metricas()["historia"]]
+    assert len(vers) == C.HISTORIA_SERVICIO and vers[0] == 1 + C.HISTORIA_SERVICIO
+    assert 0 not in vers and 1 not in vers
+
+
 def test_engine_fragment_check(tmp_path, monkeypatch):
     """``vivo_engine`` row ``fragmentos``: ok with closed fragments whose log p has
     no NaN where verified (j < ns; -inf is p = 0, fine; NaN beyond is fine), MAL
@@ -793,6 +830,28 @@ def test_engine_fragment_check(tmp_path, monkeypatch):
         monkeypatch.setattr(ve.vivo_carga, "metricas", lambda url, m=m: m)
         assert ve._capa_metricas(panel, "t", "k") == malos, filas_[-1]
     assert "avance" in filas_[-2] and "0.250" in filas_[-2]
+    # _historia{version, dato} against the servicio block of /vivo/estado: the
+    # counters of the version in service move between reads (a dato), the rest
+    # must match; a version left out of /metrics is MAL
+    corr["servicio"] = [
+        {"version": 3, "orden": 0, "cargada_s": 200.0, "contra": 0,
+         "prueba_inferior": 0.004, "prueba_superior": None, "aceptadas": 90,
+         "propuestas": 120},
+        {"version": 0, "orden": 1, "cargada_s": 100.0, "contra": None,
+         "aceptadas": 50, "propuestas": 80}]
+    hi = {(pre + "historia", (("dato", d), ("version", v))): x
+          for v, d, x in (("3", "orden", 0.0), ("3", "cargada_s", 200.0),
+                          ("3", "contra", 0.0), ("3", "prueba_inferior", 0.004),
+                          ("3", "aceptadas", 88.0), ("3", "propuestas", 118.0),
+                          ("0", "orden", 1.0), ("0", "cargada_s", 100.0),
+                          ("0", "aceptadas", 50.0), ("0", "propuestas", 80.0))}
+    sin_v0 = {x: v for x, v in hi.items() if ("version", "0") not in x[1]}
+    for m, malos in (({**bien, **datos, **hi}, 0), ({**bien, **datos, **sin_v0}, 1),
+                     ({**bien, **datos, **hi, (pre + "historia", (
+                         ("dato", "aceptadas"), ("version", "0"))): 49.0}, 1)):
+        monkeypatch.setattr(ve.vivo_carga, "metricas", lambda url, m=m: m)
+        assert ve._capa_metricas(panel, "t", "k") == malos, filas_[-1]
+    assert "historia MAL" in filas_[-1]
     # row "orden cero" (tasas --cero): the dashboard order against the engine
     def respuesta(marca_ok, usar=(0, 0), estado=0):
         def h(ruta, k, cuerpo=None):
@@ -889,7 +948,7 @@ def test_measure_order(tmp_path, monkeypatch, kernels):
     idx = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
     smp = torch.randint(0, V, (4, P + 1), dtype=torch.int32)
     ns = torch.tensor([3, 2, 4, 1], dtype=torch.int32)
-    pedidos = np.array([10, 12, 11, 13], np.int64)
+    pedidos = np.array([10, -1, 11, 13], np.int64)    # -1: a health check
     for paso in range(4):
         c.aplicar(spec, vivo, cand, scores, 4)
         c.cap.propuesto(spec, vivo, idx, None, None)
@@ -898,10 +957,14 @@ def test_measure_order(tmp_path, monkeypatch, kernels):
     filas = c.cap._armar(c.cap.cola.get_nowait())
     assert sorted(set(filas["meta"]["paso"].tolist())) == [1, 3]
     assert c.cap.cola.empty()
-    # the rows the trainer can use, by segment (vllm:q4_vivo_capa_datos)
-    tr = filas["meta"]["tramo"][:, 0]
+    # the rows the trainer can use, by segment (vllm:q4_vivo_capa_datos): the
+    # rows with request -1 (health checks) are saved but not counted
+    con = filas["meta"]["pedido"] >= 0
+    assert 0 < int((~con).sum()) == c.cap.filas_sin_pedido
+    tr = filas["meta"]["tramo"][con, 0]
     datos = c.capa_metricas()["datos"]
-    assert sum(datos.values()) == c.cap.filas == len(tr)
+    assert sum(datos.values()) == c.cap.filas - c.cap.filas_sin_pedido == len(tr)
+    assert c.cap.resumen()["filas_sin_pedido"] == c.cap.filas_sin_pedido
     assert [datos[t] for t in ("pensamiento", "respuesta", "herramienta")] == [
         int((tr == i).sum()) for i in range(3)]
     c.orden({"accion": "medir", "captura": False, "cada": 1})

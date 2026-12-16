@@ -166,18 +166,22 @@ _CAMPOS_TRAMO = ("beta", "decaimiento", "forma", "vida", "siembra", "n", "listas
 
 
 def _prueba(x) -> dict | None:
-    """``prueba``: {nueva, anterior, filas, margen} (aceptacion esperada de los pesos
-    nuevos y de los en servicio sobre las mismas filas apartadas)."""
+    """``prueba``: {nueva, anterior, filas, margen, superior, pedidos, posiciones,
+    contra} (aceptacion esperada de los pesos nuevos y de los en servicio sobre las
+    mismas posiciones apartadas, el IC95 de la diferencia, los pedidos y posiciones
+    apartados y la version contra la que se comparo). Numeros finitos o ausentes."""
     if x is None:
         return None
     if not isinstance(x, dict):
-        raise ValueError("prueba: va un objeto {nueva, anterior, filas, margen}")
+        raise ValueError("prueba: va un objeto {nueva, anterior, filas, margen, "
+                         "superior, pedidos, posiciones, contra}")
     out = {}
-    for k in ("nueva", "anterior", "margen"):
+    for k in ("nueva", "anterior", "margen", "superior"):
         if x.get(k) is not None:
             out[k] = _numero(x[k], f"prueba.{k}")
-    if x.get("filas") is not None:
-        out["filas"] = _entero(x["filas"], "prueba.filas", 0, 2 ** 62)
+    for k in ("filas", "pedidos", "posiciones", "contra"):
+        if x.get(k) is not None:
+            out[k] = _entero(x[k], f"prueba.{k}", 0, 2 ** 62)
     return out
 
 
@@ -589,10 +593,10 @@ for _tipo in TABLAS:
     router.add_api_route(f"/{_tipo}", _ruta_tablas(_tipo), methods=["POST"],
                          dependencies=_ADMIN)
 def marca_cero() -> pathlib.Path:
-    """La marca de la orden ``cero`` (la capa puesta en cero a pedido): el
-    entrenador con ``--retomar`` no retoma una capa guardada antes."""
-    return (opciones.carpeta_base().parent / "corrector_vivo_entrenos"
-            / "cero.json")
+    """La marca de la orden ``cero`` (la capa puesta en cero a pedido), en la raiz
+    de la captura del engine (``corrector_vivo``, la misma que ``CapturaLiviana``),
+    no donde escribe el entrenador: el entrenador con ``--retomar`` solo la lee."""
+    return opciones.carpeta_base().parent / "corrector_vivo" / "cero.json"
 
 
 def _escribir_marca_cero(anterior) -> dict:
@@ -604,10 +608,11 @@ def _escribir_marca_cero(anterior) -> dict:
 
     ruta = marca_cero()
     try:
-        ruta.parent.mkdir(parents=True, exist_ok=True)
+        corrida.crear_carpeta(ruta.parent)
         tmp = ruta.with_name(f".{ruta.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps({"t": time.time(), "fecha": time.strftime(
             "%Y-%m-%d %H:%M:%S"), "anterior": anterior, "motivo": "orden cero"}))
+        corrida.ajustar_dueno(tmp)
         os.replace(tmp, ruta)
     except OSError as e:
         return {"ruta": str(ruta), "ok": False, "error": f"{type(e).__name__}: {e}"}

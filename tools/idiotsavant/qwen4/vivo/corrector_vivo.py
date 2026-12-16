@@ -56,6 +56,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -86,6 +87,7 @@ from vivo.reproducir import dif_pareada  # noqa: E402
 
 # indices de ``tramo`` en la captura (``vllm/idiotsavant/vivo/opciones.TRAMOS``)
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
+MARGEN_VIVO = 0.002
 
 RAIZ_REPO = pathlib.Path(__file__).resolve().parents[4]
 
@@ -478,13 +480,30 @@ def codigo_de(e: Exception) -> str:
 TOL_ABS, TOL_REL = 1e-3, 2e-3
 
 
-def control_g(capturada: np.ndarray, calculada: np.ndarray) -> tuple[float, int]:
-    """(diferencia maxima, cuantas fuera de la tolerancia de f16)."""
+def control_g(capturada: np.ndarray, calculada: np.ndarray,
+              cota: np.ndarray | float = 0.0) -> tuple[float, int]:
+    """(diferencia maxima, cuantas fuera de la tolerancia de f16 de la salida mas
+    ``cota``, lo que puede mover g el redondeo f16 de la entrada: ``cota_entrada``)."""
     if capturada.size == 0:
         return 0.0, 0
     d = np.abs(capturada.astype(np.float32) - calculada)
-    fuera = d > TOL_ABS + TOL_REL * np.abs(calculada)
+    fuera = d > TOL_ABS + TOL_REL * np.abs(calculada) + cota
     return float(d.max()), int(fuera.sum())
+
+
+def cota_entrada(pesos: dict | None, pos: dict) -> np.ndarray:
+    """Cota de |g(x) - g(x16)| [M, 16]: el engine calcula g con las senales ``x`` en
+    float32 y la captura las guarda en f16 (error <= 2^-11 relativo, 2^-24 en los
+    subnormales; el relativo, sobre el valor ya redondeado, con un margen de
+    2^-10). Con la ReLU 1-Lipschitz: |w2| . (|W1_x| . |x| 2^-11). El tramo, j y el
+    estado h (bits bf16 del engine) entran exactos. 0 sin pesos."""
+    M = len(pos["s"])
+    if pesos is None:
+        return np.zeros((M, K), np.float32)
+    x = (np.abs(np.asarray(pos["x"], np.float32)) * (2.0 ** -11 * (1 + 2.0 ** -10))
+         + 2.0 ** -24)                                             # [M, K, D]
+    dz = x @ np.abs(pesos["W1"][:, :x.shape[-1]]).T                 # [M, K, O]
+    return (dz @ np.abs(pesos["w2"])).astype(np.float32)
 
 
 # --- ciclo ---------------------------------------------------------------------------
@@ -495,6 +514,10 @@ class Ciclo:
         self.a = a
         self.salida = salida
         self.servidor = servidor
+        # en vivo cada carga es un cambio de capa en el engine: por defecto pide
+        # 0,2 puntos de mejora (extremo inferior del IC95)
+        self.margen = (a.margen if a.margen is not None
+                       else MARGEN_VIVO if servidor is not None else 0.0)
         # punto de partida del entrenamiento: se arma con los primeros fragmentos
         # (formato 2 si traen h y hay E > 0: el del engine o ``--estado``)
         self.cand: dict | None = None
@@ -610,6 +633,7 @@ class Ciclo:
         ent, ap = apartar(pos, a.apartar) if M else (np.zeros(0, bool),) * 2
         r.update({"verificadas": int(M), "entrenar": int(ent.sum()),
                   "apartadas": int(ap.sum()),
+                  "pedidos": int(len(np.unique(pos["pedido"]))) if M else 0,
                   "pedidos_apartados": int(len(np.unique(pos["pedido"][ap])))
                   if M else 0})
         tr = np.asarray(pos.get("tramo", np.zeros(0, np.int64)))
@@ -646,10 +670,15 @@ class Ciclo:
         # control: la g capturada en las filas servidas con la version vigente
         ctl = Pa["version"] == self.version_serv
         r["control_n"] = int(ctl.sum())
+        # la tolerancia suma lo que puede mover g el redondeo f16 de las senales
+        # (``cota_entrada``); sin esa cota, el conteo queda como dato
+        cota = cota_entrada(self.serv, Pa)[ctl]
+        r["control_cota_max"] = float(cota.max()) if cota.size else 0.0
+        _, r["control_fuera_sin_cota"] = control_g(Pa["g_serv"][ctl], g_srv[ctl])
         r["control_max"], r["control_fuera"] = control_g(Pa["g_serv"][ctl],
-                                                         g_srv[ctl])
+                                                         g_srv[ctl], cota)
         elegido, cual = nuevo, "chica"
-        mejora = dif["ic95"] is not None and dif["ic95"][0] > a.margen
+        mejora = dif["ic95"] is not None and dif["ic95"][0] > self.margen
         if a.crecer and not self.crecio and a.crecer_min <= M:
             if self.grande is None:
                 self.grande = inicial(a.semilla + 7, a.crecer_oculta, self.E, self.H)
@@ -657,20 +686,37 @@ class Ciclo:
             gr = self._comparar(self.grande, Pa, a_srv)
             r["grande"] = {"oculta": a.crecer_oculta,
                            "aceptacion": float(gr["a"].mean()), "dif": gr["dif"]}
-            gana = gr["dif"]["ic95"] is not None and gr["dif"]["ic95"][0] > a.margen
+            gana = (gr["dif"]["ic95"] is not None
+                    and gr["dif"]["ic95"][0] > self.margen)
             if gana and float(gr["a"].mean()) > float(a_new.mean()):
                 elegido, cual, dif, a_new, mejora = (self.grande, "grande",
                                                      gr["dif"], gr["a"], True)
         r["elegida"] = cual
-        # la medicion previa, tambien para el engine (Prometheus); margen: el extremo
-        # inferior del IC95 de la diferencia (lo que decide la carga; un numero)
+        # con pocos pedidos apartados el intervalo agrupado por pedido no es de
+        # fiar (pocos grupos): no se carga
+        pocos = r["pedidos_apartados"] < a.min_pedidos
+        if pocos:
+            mejora = False
+
+        def finito(x):
+            return None if x is None or not math.isfinite(x) else float(x)
+
+        # la medicion previa, tambien para el engine (Prometheus): margen y superior,
+        # los extremos del IC95 de la diferencia (margen decide la carga; un
+        # intervalo infinito, con un pedido, va como null); contra: la version
+        # servida con la que se comparo
+        ic = dif["ic95"] or (None, None)
         prueba = {"nueva": float(a_new.mean()), "anterior": r["aceptacion_servida"],
-                  "filas": int(ap.sum()),
-                  "margen": None if dif["ic95"] is None else float(dif["ic95"][0])}
+                  "filas": int(ap.sum()), "posiciones": int(ap.sum()),
+                  "pedidos": r["pedidos_apartados"],
+                  "margen": finito(ic[0]), "superior": finito(ic[1]),
+                  "contra": int(self.version_serv)}
         cargar = self.servidor is not None and not a.sin_cargar
         version = max(self.version_max, self.version_serv) + 1
         if not mejora:
-            r["decision"] = "descartado"
+            r["decision"] = ("descartado" + (
+                f" (pocos pedidos apartados: {r['pedidos_apartados']} < "
+                f"{a.min_pedidos})" if pocos else ""))
             if cargar:
                 try:
                     self.servidor.descartar(prueba, version)
@@ -728,7 +774,8 @@ class Ciclo:
             f"ciclo {r['ciclo']}: filas nuevas {r['filas_nuevas']} (ventana "
             f"{r['filas_ventana']}, {r['memoria_mb']} MB); posiciones verificadas "
             f"{r['verificadas']} (entrenar {r['entrenar']}, apartadas "
-            f"{r['apartadas']} de {r['pedidos_apartados']} pedidos; sin pedido "
+            f"{r['apartadas']} de {r['pedidos_apartados']} pedidos; pedidos distintos "
+            f"{r['pedidos']}; sin pedido "
             f"{r['sin_pedido']}); por tramo (entrenar/apartadas) "
             + ", ".join(f"{n} {x['entrenar']}/{x['apartadas']}"
                         for n, x in (r.get("por_tramo") or {}).items())
@@ -737,9 +784,13 @@ class Ciclo:
                f"({r['suma_nueva']:.1f} de {r['apartadas']}) servida "
                f"{r['aceptacion_servida']:.4f} ({r['suma_servida']:.1f} de "
                f"{r['apartadas']}); dif {d.get('dif'):+.4f} "
-               f"[{ic[0]:+.4f}, {ic[1]:+.4f}] ({d.get('grupos')} pedidos); "
-               f"control g dif max {r['control_max']:.2e} (fuera de f16 "
-               f"{r['control_fuera']} de {r['control_n']})"
+               f"[{ic[0]:+.4f}, {ic[1]:+.4f}] ({d.get('grupos')} pedidos; se carga si "
+               f"el extremo inferior supera {self.margen:+.4f} con al menos "
+               f"{self.a.min_pedidos} pedidos apartados); "
+               f"control g dif max {r['control_max']:.2e} (fuera de f16 de la salida "
+               f"y del redondeo de la entrada, cota max {r['control_cota_max']:.2e}: "
+               f"{r['control_fuera']} de {r['control_n']}; sin la cota de la entrada "
+               f"{r['control_fuera_sin_cota']}, dato)"
                if r.get("entrenado") and ic else "")
             + (f"; grande (oculta {gr['oculta']}) {gr['aceptacion']:.4f}"
                if gr else "")
@@ -759,7 +810,7 @@ def argumentos(argv=None):
                          "el engine en corrector.captura.carpeta)")
     ap.add_argument("--salida", default="",
                     help="carpeta de pesos y ciclos.json (por defecto "
-                         "datos/t/borrador_vivo/corrector_vivo_entrenos/<sello>; "
+                         "datos/t/borrador_vivo/corrector_vivo_pesos/<sello>; "
                          "el engine solo carga archivos bajo datos/t/borrador_vivo)")
     ap.add_argument("--minutos", type=float, default=30.0)
     ap.add_argument("--espera", type=float, default=10.0,
@@ -772,7 +823,13 @@ def argumentos(argv=None):
     ap.add_argument("--apartar", type=float, default=0.2)
     ap.add_argument("--minimo", type=int, default=200,
                     help="posiciones minimas para entrenar y para comparar")
-    ap.add_argument("--margen", type=float, default=0.0)
+    ap.add_argument("--margen", type=float, default=None,
+                    help="el extremo inferior del IC95 de la diferencia tiene que "
+                         "superarlo para cargar (por defecto 0.002 en vivo, 0 fuera "
+                         "de linea)")
+    ap.add_argument("--min-pedidos", type=int, default=5,
+                    help="pedidos apartados minimos para cargar (con menos, el "
+                         "intervalo agrupado por pedido no es de fiar)")
     ap.add_argument("--pasos", type=int, default=300)
     ap.add_argument("--lote", type=int, default=4096)
     ap.add_argument("--lr", type=float, default=0.01)
@@ -815,8 +872,18 @@ def main(argv=None) -> list[dict]:
     datos = candado_gpu.datos()
     sello = time.strftime("%Y%m%d-%H%M%S")
     salida = pathlib.Path(a.salida) if a.salida else (
-        datos / "t" / "borrador_vivo" / "corrector_vivo_entrenos" / sello)
-    salida.mkdir(parents=True, exist_ok=True)
+        datos / "t" / "borrador_vivo" / "corrector_vivo_pesos" / sello)
+    # carpeta propia del entrenador (la del engine, corrector_vivo, es de root en el
+    # contenedor): si no se puede escribir, una fila clara y se termina
+    try:
+        salida.mkdir(parents=True, exist_ok=True)
+        prueba = salida / f".escritura.{os.getpid()}"
+        prueba.write_bytes(b"")
+        prueba.unlink()
+    except OSError as e:
+        _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
+              "--salida con una carpeta propia")
+        raise SystemExit(2) from None
     if a.fragmentos:
         lector = Lector(pathlib.Path(a.fragmentos))
         ciclo = Ciclo(a, salida, None)

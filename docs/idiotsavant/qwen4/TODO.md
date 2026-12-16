@@ -539,6 +539,12 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
   `--arranques-previos`); orden `{"accion": "cero"}` del tablero con marca
   `cero.json`; el entrenador reinicia su candidata si el engine vuelve a cero;
   `vivo_corrector_vivo` en `CONVIVEN`.
+- [x] Cambio agrupado del 16-12 (dashboard y entrenador): `capa_historia{version,
+  dato}`; `usar` a la ranura en servicio sin «anterior» falsa; `capa_datos` sin
+  pedido −1; marca `cero.json` en la raíz de la captura con el dueño de la base y
+  el entrenador en `corrector_vivo_pesos/<sello>` con falla clara; `margen` no
+  finito como null; `--min-pedidos 5` y `--margen` 0,002 en vivo; control de g con
+  la cota del redondeo f16 de las señales. Pendiente de CPU y de placa.
 - [ ] `--retomar` (fila 79, opción desactivada por defecto): el entrenador escribe
   `ultima.json` tras cada carga buena y al empezar la retoma si es posterior a la
   marca de cero (sha256; si falla, fila y sigue en cero). Commit aparte.

@@ -66,6 +66,7 @@ BLOQUE = 2048        # filas de cada uno de los dos bloques de la captura en la 
 CIERRE_S = 60.0      # un bloque con filas se cierra a lo sumo a este tiempo
 KD_P = 1 << (K * D - 1).bit_length()   # x de una posicion (K * D) en un bloque
 NPART = 16           # tramos del vocabulario del log sum exp de la captura
+HISTORIA_SERVICIO = 8  # versiones que entraron en servicio en ``capa_historia``
 # campos de ``meta`` que vienen de la placa (float32 en ``pend_meta``)
 META_PLACA = ("temp", "rep", "frec", "pres", "min_p", "top_k", "top_p", "tope")
 
@@ -160,6 +161,9 @@ class Corrector:
         # sincronizar al cambiar; ``resumen`` las lee)
         self._acum: dict[int, torch.Tensor] = {}
         self._base: torch.Tensor | None = None
+        # versiones que entraron en servicio (la 0 desde el arranque), una entrada
+        # por version, de la mas vieja a la de ahora: hora de la ultima entrada
+        self.servicio: dict[int, float] = {0: time.time()}
         # la carga pasa por memoria fijada y se copia sin esperar; antes de volver a
         # escribirla se espera la copia anterior
         n_st = OC * self.ENT + 2 * OC + 1 + (DE * self.H + DE if DE else 0)
@@ -691,12 +695,23 @@ class Corrector:
         return out
 
     def _usar(self, s: int) -> None:
+        """Pone en servicio la ranura ``s``. Hacia la que ya esta en servicio no
+        mueve nada (ni ``anterior`` ni las cuentas); ``anterior`` cambia solo si
+        cambia la version."""
+        if s == self.usar:
+            return
         cur = self._sumas()
         ver = self.ranuras[self.usar]["version"]
         if self._base is not None:
             d = cur - self._base
             self._acum[ver] = self._acum[ver] + d if ver in self._acum else d
-        self.anterior = ver
+        nueva = self.ranuras[s]["version"]
+        if nueva != ver:
+            self.anterior = ver
+            self.servicio.pop(nueva, None)
+            self.servicio[nueva] = time.time()
+            while len(self.servicio) > HISTORIA_SERVICIO:
+                self.servicio.pop(next(iter(self.servicio)))
         self.cambios.append({"paso": self.n_pasos, "de": self.usar, "a": s,
                              "version": self.ranuras[s]["version"]})
         self.usar = s
@@ -725,6 +740,33 @@ class Corrector:
                              "aceptacion": a / (a + r) if a + r else None}
         return acept
 
+    def historia_servicio(self, acept: dict | None = None) -> list[dict]:
+        """Las ultimas ``HISTORIA_SERVICIO`` versiones que entraron en servicio
+        (``vllm:q4_vivo_capa_historia``), la de ahora primero (``orden`` 0): hora
+        de su ultima entrada, cuentas en servicio (sumadas entre estadias) y la
+        prueba con la que se cargo (la 0 no tiene). Un dato ausente: None."""
+        if acept is None:
+            acept = self._aceptacion_por_version()
+        pruebas = {int(x["version"]): x.get("prueba") or {} for x in self.historia
+                   if x["que"] == "cargado" and x.get("version") is not None}
+        for r in self.ranuras.values():
+            if r.get("prueba"):
+                pruebas[int(r["version"])] = r["prueba"]
+        out = []
+        for i, (v, t) in enumerate(reversed(list(self.servicio.items()))):
+            p = pruebas.get(v) or {}
+            a = acept.get(str(v)) or {}
+            out.append({
+                "version": int(v), "orden": i, "cargada_s": float(t),
+                "contra": p.get("contra"), "prueba_nueva": p.get("nueva"),
+                "prueba_servida": p.get("anterior"),
+                "prueba_inferior": p.get("margen"),
+                "prueba_superior": p.get("superior"),
+                "prueba_pedidos": p.get("pedidos"),
+                "prueba_posiciones": p.get("posiciones", p.get("filas")),
+                "aceptadas": a.get("aceptadas"), "propuestas": a.get("verificadas")})
+        return out
+
     def capa_metricas(self) -> dict:
         """Para Prometheus (``vllm:q4_vivo_capa_*``): version y aceptacion de la capa
         en servicio y de la anterior (None: sin anterior; aceptacion None: sin
@@ -740,7 +782,7 @@ class Corrector:
         datos = (None if cap is None else
                  dict(zip(opciones.TRAMOS, (int(x) for x in cap.datos_tramo))))
         return {"actual": rol(ver), "anterior": None if ant is None else rol(ant),
-                "datos": datos}
+                "datos": datos, "historia": self.historia_servicio(acept)}
 
     def resumen(self) -> dict:
         """El bloque ``corrector`` de ``/vivo/estado`` (sincroniza)."""
@@ -760,6 +802,7 @@ class Corrector:
             "largo_n": self.NL, "oculta_max": self.OC, "estado_max": self.DE,
             "captura": None if self.cap is None else self.cap.resumen(),
             "cambios": self._medir_cambios(),
+            "servicio": self.historia_servicio(acept),
         }
 
 
@@ -867,6 +910,7 @@ class CapturaLiviana:
         self.abierto = time.monotonic()
         self.cola: queue.Queue = queue.Queue(maxsize=4)
         self.filas = 0
+        self.filas_sin_pedido = 0      # guardadas con pedido -1 (fuera de ``datos``)
         # filas guardables por tramo (las que el entrenador puede usar), en el hilo
         # escritor
         self.datos_tramo = np.zeros(len(opciones.TRAMOS), np.int64)
@@ -1249,9 +1293,13 @@ class CapturaLiviana:
             if "h" in hb:
                 filas[F.CAMPO_H] = np.ascontiguousarray(hb["h"][:nfil].numpy()[ok])
             self.filas += m
-            # por tramo (el de la primera posicion), para ``vllm:q4_vivo_capa_datos``
+            # por tramo (el de la primera posicion), para ``vllm:q4_vivo_capa_datos``:
+            # solo las filas que el entrenador puede usar (con pedido; las de pedido
+            # -1, los chequeos de salud, las descarta)
+            con = meta["pedido"] >= 0
+            self.filas_sin_pedido += int((~con).sum())
             np.add.at(self.datos_tramo,
-                      np.minimum(meta["tramo"][:, 0], len(opciones.TRAMOS) - 1), 1)
+                      np.minimum(meta["tramo"][con, 0], len(opciones.TRAMOS) - 1), 1)
             return filas
         finally:
             self.libre[b] = True
@@ -1308,6 +1356,7 @@ class CapturaLiviana:
 
     def resumen(self) -> dict:
         return {"carpeta": str(self.carpeta), "filas": self.filas,
+                "filas_sin_pedido": self.filas_sin_pedido,
                 "descartadas": dict(self.descartadas),
                 # pasos por el camino de referencia (entrada no contigua)
                 "no_contiguo": dict(self.no_contiguo),

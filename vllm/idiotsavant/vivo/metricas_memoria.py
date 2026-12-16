@@ -28,12 +28,16 @@ La misma lectura trae la capa correctora (``Corrector.capa_metricas``):
 ``vllm:q4_vivo_capa_version{rol}`` y ``vllm:q4_vivo_capa_aceptacion{rol}``, con
 ``rol`` actual (en servicio) o anterior, de las mismas cuentas que el bloque
 ``corrector`` de ``/vivo/estado``. Sin anterior o sin propuestas, la serie no sale.
+``vllm:q4_vivo_capa_historia{version, dato}``: las ultimas versiones que entraron en
+servicio (``Corrector.historia_servicio``); un dato ausente o no finito no sale y
+la version que sale de la lista pierde sus series.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import threading
 
 from vllm.idiotsavant.vivo.opciones import GRUPOS, TRAMOS
@@ -46,6 +50,10 @@ PREFIJO = "vllm:q4_vivo_memoria_"
 PREFIJO_CAPA = "vllm:q4_vivo_capa_"
 ROLES_CAPA = ("actual", "anterior")
 AVANCE_VIGENCIA_S = 60.0
+# ``vllm:q4_vivo_capa_historia{version, dato}``: los datos de cada version
+DATOS_HISTORIA = ("orden", "contra", "prueba_nueva", "prueba_servida",
+                  "prueba_inferior", "prueba_superior", "prueba_pedidos",
+                  "prueba_posiciones", "cargada_s", "aceptadas", "propuestas")
 
 
 class AvanceEntrenador:
@@ -240,6 +248,14 @@ class PromMemoria:
             "guardadas desde el arranque (grupo vivo, con borrador y algo "
             "verificado: las que el entrenador puede usar), por tramo",
             labelnames=["tramo"], multiprocess_mode="mostrecent")
+        self.capa_historia = gauge_cls(
+            name=PREFIJO_CAPA + "historia", documentation="Ultimas versiones de la "
+            "capa que entraron en servicio: orden (0 = en servicio), contra (version "
+            "con la que se comparo), prueba_* (aceptacion esperada nueva y servida, "
+            "IC95 de la diferencia, pedidos y posiciones apartados), cargada_s "
+            "(unix de la ultima entrada), aceptadas y propuestas en servicio",
+            labelnames=["version", "dato"], multiprocess_mode="mostrecent")
+        self._historia_series: set[tuple[str, str]] = set()
         # avance hacia el proximo ciclo del entrenador en vivo: lo informa el
         # entrenador (``POST /vivo/corrector {"entrenador": ...}``) y queda en la API;
         # sin informe en ``AVANCE_VIGENCIA_S``, la serie no sale (gauge sin
@@ -311,6 +327,21 @@ class PromMemoria:
             with contextlib.suppress(KeyError):
                 m.remove(rol)
         self._capa_series = quedan
+        hist = c.get("historia") if isinstance(c, dict) else None
+        series = set()
+        for x in hist if isinstance(hist, list) else ():
+            if not isinstance(x, dict) or _num(x.get("version")) is None:
+                continue
+            ver = str(int(x["version"]))
+            for dato in DATOS_HISTORIA:
+                v = _num(x.get(dato))
+                if v is not None and math.isfinite(v):
+                    self.capa_historia.labels(version=ver, dato=dato).set(v)
+                    series.add((ver, dato))
+        for ver, dato in self._historia_series - series:
+            with contextlib.suppress(KeyError):
+                self.capa_historia.remove(ver, dato)
+        self._historia_series = series
 
     def _config(self, f: dict) -> None:
         def por_tramo(clave):

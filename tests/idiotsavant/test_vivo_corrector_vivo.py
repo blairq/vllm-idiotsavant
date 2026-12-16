@@ -245,6 +245,33 @@ def test_control_tolerates_f16_only():
     assert out > 0
 
 
+def test_control_bound_covers_f16_input_rounding():
+    """The engine computes g from the signals in float32 and the capture keeps them
+    in f16: with a trained-size layer that rounding alone can exceed the output f16
+    tolerance; ``cota_entrada`` bounds it, so only a real mismatch between kernel
+    and reference stays outside."""
+    rng = np.random.default_rng(5)
+    w = FMT.cero(6, escala=1.0)
+    w["W1"] *= 8.0
+    w["w2"][:] = rng.standard_normal(w["w2"].shape).astype(np.float32) * 2.0
+    M = 400
+    x32 = (rng.standard_normal((M, K, D)) * 3.0).astype(np.float32)
+    pos = {"s": np.zeros((M, K), np.float32), "x": x32.astype(np.float16),
+           "tramo": rng.integers(0, 3, M), "j": rng.integers(0, P, M),
+           "G": np.full(M, 3.0, np.float32)}
+    z32 = FMT.entrada(x32, np.broadcast_to(pos["tramo"][:, None], (M, K)),
+                      np.broadcast_to(pos["j"][:, None], (M, K)))
+    servida = np.clip(FMT.g(w, z32), -3, 3).astype(np.float16)    # the engine
+    calc = CV.g_de(w, pos)                                         # the trainer
+    cota = CV.cota_entrada(w, pos)
+    _, sin_cota = CV.control_g(servida, calc)
+    _, con_cota = CV.control_g(servida, calc, cota)
+    assert sin_cota > 0 and con_cota == 0, (sin_cota, con_cota)
+    _, mal = CV.control_g((servida.astype(np.float32) + 0.05).astype(np.float16),
+                          calc, cota)
+    assert mal > 0
+
+
 def test_clip_follows_the_engine_cap(tmp_path):
     fr = _fragment(20, 5, True, 0)
     if "tope" in fr["meta"].dtype.names:
@@ -547,6 +574,41 @@ def test_engine_back_to_zero_restarts_the_candidate(tmp_path, engine):
     engine.corrector = {"usar": 0, "ranuras": servida["ranuras"]}
     ciclo.sincronizar()
     assert ciclo.serv is None and np.allclose(ciclo.cand["w2"], 0.1)
+
+
+def test_few_held_out_requests_never_load_and_send_finite_numbers(tmp_path, engine):
+    """With fewer held-out requests than ``--min-pedidos`` the cycle does not load
+    (the per-request interval is not reliable with few groups); a single held-out
+    request gives an infinite interval, sent to the engine as null (the API only
+    takes finite numbers); the test carries the held-out requests and positions and
+    the version compared against. Live mode asks for 0.2 points by default."""
+    src = tmp_path / "frag"
+    FMT.escribir_fragmento(src, 1, _fragment(100, 3, True, 0))
+    a = CV.argumentos(["--salida", str(tmp_path / "out"), "--pasos", "50",
+                       "--lote", "512", "--minimo", "50"])
+    (tmp_path / "out").mkdir()
+    ciclo = CV.Ciclo(a, tmp_path / "out", CV.Servidor(engine.url, [], clave="x"))
+    assert ciclo.margen == CV.MARGEN_VIVO == 0.002
+    assert CV.Ciclo(a, tmp_path / "out", None).margen == 0.0
+    r = ciclo.correr(ciclo.agregar(CV.Lector(src).nuevos()))
+    assert r["pedidos"] == 2 and r["pedidos_apartados"] == 1
+    assert r["decision"] == "descartado (pocos pedidos apartados: 1 < 5)", r
+    p = engine.posts[-1]["descartado"]
+    assert p["margen"] is None and p["superior"] is None
+    assert p["pedidos"] == 1 and p["posiciones"] == r["apartadas"] and p["contra"] == 0
+    assert json.dumps(engine.posts[-1], allow_nan=False)
+
+
+def test_unwritable_output_is_a_clear_row(tmp_path, capsys):
+    """An output folder the trainer cannot write (the engine's, owned by root in
+    the container) ends with a clear row, not a traceback."""
+    malo = tmp_path / "archivo"
+    malo.write_text("")
+    with pytest.raises(SystemExit) as e:
+        CV.main(["--fragmentos", str(tmp_path), "--salida", str(malo / "sub"),
+                 "--prioridad", "0"])
+    assert e.value.code == 2
+    assert "fila corrector_vivo fin: no puedo escribir en" in capsys.readouterr().out
 
 
 def test_cycle_row_counts_positions_per_segment(tmp_path):

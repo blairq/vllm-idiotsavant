@@ -264,6 +264,34 @@ def test_capa_version_y_aceptacion(registro, monkeypatch):
     fila("memoria metricas capa version y aceptacion ok")
 
 
+def test_capa_historia(registro, monkeypatch):
+    """``vllm:q4_vivo_capa_historia{version, dato}`` desde ``capa.historia``: un
+    dato ausente o no finito no sale; la version que deja la lista pierde todas
+    sus series."""
+    reg, p = _prom(registro, monkeypatch, 512)
+    base = {"rango": 0, "config": CONFIG, "memoria": resumen_ejemplo()}
+    h = "vllm:q4_vivo_capa_historia"
+    v0 = {"version": 0, "orden": 1, "cargada_s": 100.0, "contra": None,
+          "prueba_nueva": None, "aceptadas": 50, "propuestas": 80}
+    v2 = {"version": 2, "orden": 0, "cargada_s": 200.0, "contra": 0,
+          "prueba_nueva": 0.75, "prueba_servida": 0.7, "prueba_inferior": 0.01,
+          "prueba_superior": float("inf"), "prueba_pedidos": 6,
+          "prueba_posiciones": 900, "aceptadas": 5, "propuestas": 7}
+    p.actualizar(base | {"capa": {"actual": {"version": 2, "aceptacion": None},
+                                  "anterior": None, "historia": [v2, v0]}})
+    assert valor(reg, h, version="2", dato="prueba_inferior") == 0.01
+    assert valor(reg, h, version="2", dato="contra") == 0
+    assert valor(reg, h, version="2", dato="prueba_superior") is None
+    assert valor(reg, h, version="0", dato="propuestas") == 80
+    assert valor(reg, h, version="0", dato="contra") is None
+    p.actualizar(base | {"capa": {"actual": {"version": 2, "aceptacion": None},
+                                  "anterior": None, "historia": [v2]}})
+    assert valor(reg, h, version="0", dato="orden") is None
+    assert 'version="0"' not in generate_latest(reg).decode()
+    assert valor(reg, h, version="2", dato="orden") == 0
+    fila("memoria metricas capa historia ok")
+
+
 def test_capa_datos_y_avance(registro, monkeypatch):
     """``vllm:q4_vivo_capa_datos{tramo}`` desde ``capa.datos``; ``_avance``: el
     informe del entrenador (validado, solo en la API), que deja de salir a los
