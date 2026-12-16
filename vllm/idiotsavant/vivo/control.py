@@ -581,9 +581,6 @@ class Vivo:
         - ``rch_c``, ``rch_r``, ``rch_u``: c, R y u del paso (``rechazo_kernel``).
         Las filas que no verifican un borrador (la extra) llevan NaN e ids -1 en
         los campos del borrador."""
-        if (self.corr is not None and self.corr.cap is not None
-                and draft_logits is not None and not self.nivel):
-            self._rechazo_corrector(procesados[:, :vocab], cu, req_state, paso)
         if not (self.principal and self.nivel):
             return
         from vllm.idiotsavant.vivo import rechazo_kernel
@@ -734,10 +731,8 @@ class Vivo:
                 and self.spec is not None):
             from vllm.idiotsavant import borrador_muestreo_q4
 
-            st = borrador_muestreo_q4._state
             self.corr.cap.propuesto(self.spec, self, input_batch.idx_mapping[:n], pen,
-                                    None if st is None else st.params,
-                                    None if st is None else st.top_k)
+                                    borrador_muestreo_q4._state)
         if not (self.principal and self.nivel) or n == 0 or self.spec is None:
             return
         spec = self.spec
@@ -1396,6 +1391,21 @@ def capturando() -> bool:
 def rechazo(*args) -> None:
     if _vivo is not None:
         _vivo.rechazo(*args)
+
+
+def rechazo_liviano() -> bool:
+    """Si el rechazo tiene que dar solo la log p de los 16 para la captura liviana
+    de la capa correctora (rango principal, capa con captura, captura completa
+    apagada: con ella la log p llega por ``rechazo``)."""
+    v = _vivo
+    return (v is not None and v.principal and v.corr is not None
+            and v.corr.cap is not None and not v.nivel)
+
+
+def rechazo_corrector(procesados: torch.Tensor, cu: torch.Tensor, vocab: int,
+                      req_state: torch.Tensor, paso: torch.Tensor) -> None:
+    if _vivo is not None:
+        _vivo._rechazo_corrector(procesados[:, :vocab], cu, req_state, paso)
 
 
 def verificado(runner, input_batch, sampler_output) -> None:

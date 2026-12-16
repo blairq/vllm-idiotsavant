@@ -262,6 +262,17 @@ class RejectionSampler:
                     self.sampler.sampling_states.seeds.gpu,
                     self.use_block_verification,
                 )
+            elif (_vivo.ACTIVO and draft_logits is not None
+                  and _vivo.rechazo_liviano()):
+                # [Q4 vivo] capa correctora sin captura completa: solo la log p del
+                # Qwen4 en los 16 candidatos (el vocabulario, como rejection_sample)
+                _vivo.rechazo_corrector(
+                    processed_logits,
+                    chunk_cu_num_logits,
+                    min(processed_logits.shape[-1], draft_logits.size(-1)),
+                    input_batch.expanded_idx_mapping[lo:hi],
+                    input_batch.expanded_local_pos[lo:hi],
+                )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,
                 num_sampled,
