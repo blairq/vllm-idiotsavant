@@ -57,9 +57,10 @@ Hecho y medido (15-12, engine de prueba, rama `borrador-vivo`; registro: fila 75
 
 - Queda como pieza fija: `VLLM_Q4_VIVO_MEMORIA_N` (0 apagada; 32–2.048, el tope) la
   prende; el tamaño en uso se baja en caliente con `"n"` en la orden `memoria`.
-  Arranca en β 0 y la lista vacía en cada pedido. Desde el 16-12 el empujón fijo
-  no va en el servicio (β 0 en todo): la lista queda como fuente de señales de la
-  capa correctora. `vivo_engine --lista N` la prende con β 0/0/0; `--beta-lista
+  Arranca en β 0 y la lista vacía en cada pedido. Desde el 16-12 se prueba la capa
+  pura: el empujón queda en 0 por defecto. Suma (medido abajo) y queda como opción,
+  posible ayuda para que la capa converja, a usar cuando el dueño lo pida; la lista
+  sigue como fuente de señales de la capa correctora. `vivo_engine --lista N` la prende con β 0/0/0; `--beta-lista
   1,1,2` (pensamiento/respuesta/herramienta) repite las mediciones de abajo.
 - Lista de palabras distintas con la última aparición y un puntaje por palabra;
   llena, sale la de menor puntaje decaído (a igual, la menos reciente). Kernels de

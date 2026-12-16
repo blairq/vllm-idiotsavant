@@ -2446,7 +2446,9 @@ def _capa_metricas(p: Panel, nom: str, k: str) -> int:
     contra el bloque ``corrector`` de ``/vivo/estado`` leido en el mismo momento:
     version en servicio y anterior (sin anterior, sin serie), aceptacion de cada una
     (sin propuestas, sin serie; a 1e-3, por los chequeos de salud entre las dos
-    lecturas). Reintenta hasta ``CAPA_METRICAS_S`` (la lectura de la API es cada
+    lecturas); ``_datos{tramo}`` sumado contra las filas de la captura (un engine
+    sin la familia: dato) y ``_avance`` como dato (solo sale con un entrenador
+    informando). Reintenta hasta ``CAPA_METRICAS_S`` (la lectura de la API es cada
     10 s)."""
     pre = "vllm:q4_vivo_capa_"
     fin = time.monotonic() + CAPA_METRICAS_S
@@ -2454,7 +2456,11 @@ def _capa_metricas(p: Panel, nom: str, k: str) -> int:
         c = http("/vivo/estado", k).get("corrector") or {}
         m = vivo_carga.metricas(URL)
         g = {(n.removeprefix(pre), dict(et).get("rol")): v for (n, et), v in m.items()
-             if n.startswith(pre)}
+             if n.startswith(pre)
+             and n.removeprefix(pre) in ("version", "aceptacion")}
+        datos = {dict(et).get("tramo"): v for (n, et), v in m.items()
+                 if n == pre + "datos"}
+        avance = [v for (n, _), v in m.items() if n == pre + "avance"]
         esperado = {}
         ant = c.get("anterior")
         for rol, ver, bloque in (("actual", c.get("version"), c.get("en_servicio")),
@@ -2465,17 +2471,30 @@ def _capa_metricas(p: Panel, nom: str, k: str) -> int:
             a = (bloque or {}).get("aceptacion")
             if a is not None:
                 esperado[("aceptacion", rol)] = float(a)
-        ok = (set(g) == set(esperado) and all(
+        filas = (c.get("captura") or {}).get("filas")
+        ok_datos = not datos or (filas is not None
+                                 and sum(datos.values()) == float(filas))
+        ok = ok_datos and (set(g) == set(esperado) and all(
             abs(g[x] - v) <= (0 if x[0] == "version" else 1e-3)
             for x, v in esperado.items()))
         if ok or time.monotonic() > fin:
             break
         time.sleep(2.0)
+
     def texto(d):
         return ", ".join(f"{n}{{rol={r}}} {v:.4g}"
                          for (n, r), v in sorted(d.items())) or "-"
+    if datos:
+        tx_datos = (", ".join(f"{t} {v:.0f}" for t, v in sorted(datos.items()))
+                    + f" (suma {sum(datos.values()):.0f} contra filas de la captura "
+                    f"{filas})")
+    else:
+        tx_datos = "sin la familia (engine anterior; dato)"
+    tx_avance = (f"{avance[0]:.3f}" if avance
+                 else "no sale (ningun entrenador informando)")
     p.anotar(f"metricas capa {'ok ' if ok else 'MAL'} {nom}: /metrics {texto(g)}; "
-             f"/vivo/estado {texto(esperado)}")
+             f"/vivo/estado {texto(esperado)}; datos {tx_datos}; avance "
+             f"{tx_avance} (dato)")
     return int(not ok)
 
 
@@ -2493,6 +2512,9 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict,
     F = formato_corrector()
     frags = F.fragmentos(cap.get("carpeta") or "")
     filas = nan_lp = malas_g = total_lp = vivos = pos = pos_vivas = 0
+    # la senal en_lista de los candidatos verificados: prueba que la lista se llena
+    i_lista = F.SENALES_VIVO.index("en_lista")
+    en_lista = pos_lista = 0
     # posiciones verificadas con alguna lp NaN: por fragmento y ejemplos
     nan_frag: dict[str, int] = {}
     nan_ej: list[str] = []
@@ -2521,6 +2543,9 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict,
             vivos += int(fin.sum())
             pos += len(lp)
             pos_vivas += int(fin.any(1).sum())
+            lista = a["x"][ver][..., i_lista] > 0                  # [m, K]
+            en_lista += int(lista.sum())
+            pos_lista += int(lista.any(1).sum())
             malas_g += int((~np.isfinite(a["g"].astype(np.float32))).sum())
     except (OSError, ValueError) as e:
         p.anotar(f"fragmentos   MAL {nom}: {type(e).__name__}: {e}")
@@ -2534,7 +2559,9 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict,
              f"{cap.get('carpeta')}, {filas} filas; lp en posiciones verificadas: "
              f"NaN {nan_lp} de {total_lp}; g no finitas {malas_g}; dato: candidatos "
              f"con p > 0 {_tasa(vivos, total_lp)}, posiciones verificadas con alguno "
-             f"{_tasa(pos_vivas, pos)}")
+             f"{_tasa(pos_vivas, pos)}; candidatos en la lista (en_lista > 0) "
+             f"{_tasa(en_lista, total_lp)}, posiciones con alguno "
+             f"{_tasa(pos_lista, pos)}")
     if nan_frag:
         p.anotar(f"fragmentos   nan {nom}: {sum(nan_frag.values())} posiciones "
                  f"verificadas con NaN ({nan_todas} con los 16 NaN, {nan_ultima} en "
@@ -3506,6 +3533,42 @@ def comando_aislado(cmd: list[str], raiz: pathlib.Path, d: dict[str, pathlib.Pat
     return out + ["--"] + list(cmd)
 
 
+def fila_lista(antes: dict | None, despues: dict | None) -> str:
+    """Fila ``lista`` de una sesion: con la lista del grupo vivo de ``/vivo/estado``
+    (``memoria.lista``) al empezar y al final, los pedidos cerrados en la sesion, sus
+    palabras (media por pedido) y cuantos cerraron con la lista llena; los pedidos
+    que siguen abiertos y la distribucion de palabras por pedido de los ultimos que
+    guarda el engine (``lista.pedidos``, solo los de 32 tokens o mas). ok si se
+    cerro algun pedido con palabras."""
+    if not isinstance(despues, dict) or not isinstance(despues.get("vivo"), dict):
+        return "lista        MAL /vivo/estado no trae memoria.lista (memoria apagada?)"
+    campos = despues.get("campos") or ["pedidos", "palabras", "llenas", "caidas",
+                                       "sembradas"]
+
+    def de(lst, clave, cual):
+        g = (lst or {}).get("vivo") or {}
+        return dict(zip(campos, g.get(cual) or ())).get(clave, 0)
+
+    d = {c: de(despues, c, "cerrados") - de(antes, c, "cerrados")
+         for c in ("pedidos", "palabras", "llenas", "caidas")}
+    ab = {c: de(despues, c, "abiertos") for c in ("pedidos", "palabras", "llenas")}
+    vals = sorted(float(x["palabras"]) for x in (despues.get("pedidos") or {}).values()
+                  if isinstance(x, dict) and x.get("grupo") in ("vivo", 0)
+                  and x.get("palabras") is not None
+                  and float(x["palabras"]) + float(x.get("caidas") or 0) >= 32)
+    dist = (f"{len(vals)} pedidos: p50 {vals[len(vals) // 2]:.0f}, p90 "
+            f"{vals[min(len(vals) - 1, int(0.9 * len(vals)))]:.0f}, max {vals[-1]:.0f}"
+            if vals else "ninguno")
+    ok = d["pedidos"] > 0 and d["palabras"] > 0
+    media = d["palabras"] / d["pedidos"] if d["pedidos"] else 0.0
+    return (f"lista        {'ok ' if ok else 'MAL'} grupo vivo en la sesion: "
+            f"{d['pedidos']} pedidos cerrados, {d['palabras']} palabras al cerrar "
+            f"(media {media:.0f} por pedido), {d['llenas']} con la lista llena, "
+            f"{d['caidas']} desalojadas; abiertos ahora {ab['pedidos']} con "
+            f"{ab['palabras']} palabras ({ab['llenas']} llenas); palabras por pedido "
+            f"de los ultimos del engine (32 tokens o mas): {dist}")
+
+
 def opencode(a: argparse.Namespace, p: Panel) -> None:
     """Sesion real de agente: ``opencode run`` con ``--agente`` (por defecto
     build_high, el de la config de opencode del usuario) en una carpeta vacia nueva,
@@ -3574,9 +3637,11 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     est = http("/vivo/estado", k)
     de_lista = "--lista" if getattr(a, "lista", None) else "sin --lista"
     p.anotar(f"memoria      al empezar ({de_lista}): /vivo/estado n "
-             f"{json.dumps(est.get('n_tramo'))} beta {json.dumps(est.get('beta_tramo'))} beta_pares "
+             f"{json.dumps(est.get('n_tramo'))} beta "
+             f"{json.dumps(est.get('beta_tramo'))} beta_pares "
              f"{json.dumps(est.get('beta_pares_tramo'))} siembra "
              f"{json.dumps(est.get('siembra_tramo'))} (dato)")
+    lista0 = (est.get("memoria") or {}).get("lista")
     if tocar:
         est = http("/vivo/estado", k)
         p.anotar(f"tau          pedida {a.tau}; /vivo/estado tau_tramo "
@@ -3772,6 +3837,7 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     for x in vivo_carga.revisar_intervalo(ini, fin)[0]:
         p.anotar(f"intervalo    {x}")
     est = http("/vivo/estado", k)
+    p.anotar(fila_lista(lista0, (est.get("memoria") or {}).get("lista")))
     carpeta = pathlib.Path(est.get("carpeta", ""))
     if carpeta.is_dir():
         tam = tam_carpeta(carpeta)

@@ -45,6 +45,55 @@ PREFIJO = "vllm:q4_vivo_memoria_"
 # la capa correctora va en la misma lectura (la capa pide la memoria)
 PREFIJO_CAPA = "vllm:q4_vivo_capa_"
 ROLES_CAPA = ("actual", "anterior")
+AVANCE_VIGENCIA_S = 60.0
+
+
+class AvanceEntrenador:
+    """``vllm:q4_vivo_capa_avance`` (gauge, 0 a 1): filas juntadas para el proximo
+    ciclo del entrenador en vivo sobre las que lo disparan, tal como las informa el
+    entrenador. Colector propio: sin informe en los ultimos ``AVANCE_VIGENCIA_S``
+    no da muestra. Vive solo en el proceso de la API (no va a los rangos)."""
+
+    _name = PREFIJO_CAPA + "avance"   # ``unregister_vllm_metrics`` lo reconoce
+
+    def __init__(self, reloj=None) -> None:
+        import time
+
+        self._reloj = reloj or time.monotonic
+        self._candado = threading.Lock()
+        self._ultimo: tuple[float, float, int, int] | None = None
+
+    def informar(self, nuevas: int, cada: int) -> float:
+        v = min(1.0, max(0.0, nuevas / cada))
+        with self._candado:
+            self._ultimo = (self._reloj(), v, int(nuevas), int(cada))
+        return v
+
+    def valor(self) -> float | None:
+        with self._candado:
+            u = self._ultimo
+        if u is None or self._reloj() - u[0] > AVANCE_VIGENCIA_S:
+            return None
+        return u[1]
+
+    def describe(self):
+        from prometheus_client.core import GaugeMetricFamily
+
+        return [GaugeMetricFamily(self._name, self._doc())]
+
+    @staticmethod
+    def _doc() -> str:
+        return ("Avance del entrenador en vivo hacia su proximo ciclo (filas nuevas "
+                "sobre las que lo disparan, 0 a 1); sin entrenador informando en "
+                f"{AVANCE_VIGENCIA_S:.0f} s no sale")
+
+    def collect(self):
+        from prometheus_client.core import GaugeMetricFamily
+
+        v = self.valor()
+        if v is None:
+            return []
+        return [GaugeMetricFamily(self._name, self._doc(), value=v)]
 TIPO_ORDEN = "memoria_metricas"
 INTERVALO_S = 10.0
 INTERVALO_MIN_S = 5.0
@@ -186,6 +235,20 @@ class PromMemoria:
             "servicio: la actual y la anterior", labelnames=["rol"],
             multiprocess_mode="mostrecent")
         self._capa_series: set[tuple[str, str]] = set()
+        self.capa_datos = gauge_cls(
+            name=PREFIJO_CAPA + "datos", documentation="Filas de la captura liviana "
+            "guardadas desde el arranque (grupo vivo, con borrador y algo "
+            "verificado: las que el entrenador puede usar), por tramo",
+            labelnames=["tramo"], multiprocess_mode="mostrecent")
+        # avance hacia el proximo ciclo del entrenador en vivo: lo informa el
+        # entrenador (``POST /vivo/corrector {"entrenador": ...}``) y queda en la API;
+        # sin informe en ``AVANCE_VIGENCIA_S``, la serie no sale (gauge sin
+        # etiquetas: va por un colector propio, que puede no dar muestra)
+        self.avance = AvanceEntrenador()
+        registro = getattr(gauge_cls, "keywords", {}).get("registry")
+        if registro is None:
+            from prometheus_client import REGISTRY as registro
+        registro.register(self.avance)
 
     # --- ayudas ---
     def _acum(self, metrica, nombre: str, valor, **et) -> None:
@@ -229,6 +292,10 @@ class PromMemoria:
         None: no sale ninguna serie). Una serie sin dato (sin anterior, version sin
         propuestas) se quita."""
         quedan = set()
+        datos = c.get("datos") if isinstance(c, dict) else None
+        if isinstance(datos, dict):
+            for tn in TRAMOS:
+                self._fijar(self.capa_datos, datos.get(tn), tramo=tn)
         for rol in ROLES_CAPA:
             x = c.get(rol) if isinstance(c, dict) else None
             if not isinstance(x, dict):
@@ -431,3 +498,31 @@ def arrancar(engine_client, intervalo: float = INTERVALO_S) -> asyncio.Task | No
         _bucle(engine_client, p, intervalo))
     log.info("[Q4 VIVO] memoria: metricas cada %.0f s (rango 0)", intervalo)
     return _tarea
+
+
+def validar_entrenador(cuerpo: dict) -> tuple[int, int]:
+    """``POST /vivo/corrector`` ``{"entrenador": {"nuevas": n, "cada": c}}`` (el
+    informe del entrenador en vivo): enteros, 0 <= n y 1 <= c <= 10**9."""
+    if set(cuerpo) != {"entrenador"} or not isinstance(cuerpo["entrenador"], dict):
+        raise ValueError('va {"entrenador": {"nuevas": n, "cada": c}} y nada mas')
+    e = cuerpo["entrenador"]
+    if set(e) != {"nuevas", "cada"}:
+        raise ValueError("entrenador: van nuevas y cada")
+    n, c = e["nuevas"], e["cada"]
+    for k, v, lo in (("nuevas", n, 0), ("cada", c, 1)):
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= 10 ** 9:
+            raise ValueError(f"entrenador.{k} {v!r}: entero de {lo} a 10**9")
+    return n, c
+
+
+def informar_entrenador(cuerpo: dict) -> dict:
+    """El informe del entrenador, solo en la API (no va a los rangos). Sin
+    metricas de la memoria (memoria apagada o sin Prometheus) se acepta y no
+    publica nada."""
+    n, c = validar_entrenador(cuerpo)
+    p = _prom
+    if p is None or not p.tope_n:
+        return {"tipo": "corrector", "entrenador": {"nuevas": n, "cada": c},
+                "avance": None}
+    return {"tipo": "corrector", "entrenador": {"nuevas": n, "cada": c},
+            "avance": p.avance.informar(n, c)}

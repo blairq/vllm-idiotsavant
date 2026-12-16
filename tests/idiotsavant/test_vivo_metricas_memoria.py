@@ -264,6 +264,37 @@ def test_capa_version_y_aceptacion(registro, monkeypatch):
     fila("memoria metricas capa version y aceptacion ok")
 
 
+def test_capa_datos_y_avance(registro, monkeypatch):
+    """``vllm:q4_vivo_capa_datos{tramo}`` desde ``capa.datos``; ``_avance``: el
+    informe del entrenador (validado, solo en la API), que deja de salir a los
+    ``AVANCE_VIGENCIA_S`` sin informe."""
+    reg, p = _prom(registro, monkeypatch, 512)
+    datos = {"pensamiento": 7, "respuesta": 0, "herramienta": 30}
+    p.actualizar({"rango": 0, "config": CONFIG, "memoria": resumen_ejemplo(),
+                  "capa": {"actual": {"version": 0, "aceptacion": None},
+                           "anterior": None, "datos": datos}})
+    for t, n in datos.items():
+        assert valor(reg, "vllm:q4_vivo_capa_datos", tramo=t) == n
+    av = "vllm:q4_vivo_capa_avance"
+    assert valor(reg, av) is None                       # nadie informo
+    ahora = [100.0]
+    p.avance._reloj = lambda: ahora[0]
+    r = mm.informar_entrenador({"entrenador": {"nuevas": 1000, "cada": 4000}})
+    assert r["avance"] == 0.25 and valor(reg, av) == 0.25
+    mm.informar_entrenador({"entrenador": {"nuevas": 9000, "cada": 4000}})
+    assert valor(reg, av) == 1.0
+    ahora[0] += mm.AVANCE_VIGENCIA_S + 1
+    assert valor(reg, av) is None                       # vencido: no sale
+    for malo in ({"entrenador": {"nuevas": -1, "cada": 4}},
+                 {"entrenador": {"nuevas": 1, "cada": 0}},
+                 {"entrenador": {"nuevas": 1.5, "cada": 4}},
+                 {"entrenador": {"nuevas": 1}},
+                 {"entrenador": {"nuevas": 1, "cada": 4}, "accion": "usar"}):
+        with pytest.raises(ValueError):
+            mm.informar_entrenador(malo)
+    fila("memoria metricas capa datos y avance ok")
+
+
 def test_capa_del_worker(monkeypatch):
     """``del_worker`` lleva ``Corrector.capa_metricas`` (None sin capa)."""
     from vllm.idiotsavant.vivo import control

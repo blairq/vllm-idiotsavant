@@ -520,3 +520,37 @@ def test_row_cap_wins_over_the_engine_cap(tmp_path):
     rows = fr["meta"]["paso"][:10]
     first = np.isin(pos["orden"] % 100_000, rows)
     assert np.allclose(g[first], 0.5) and np.allclose(g[~first], 2.0)
+
+
+def test_previous_startups_shift_order_and_requests(tmp_path):
+    """``--arranques-previos``: the sibling folders before the current one, oldest
+    first; a later startup's fragments sort after an earlier one's and the same
+    request id in two startups stays two requests."""
+    base = tmp_path / "corrector_vivo"
+    for nombre in ("20261216-090000", "20261216-100000", "20261216-110000"):
+        FMT.escribir_fragmento(base / nombre, 0, _fragment(20, 4, True, 7))
+    (base / "otra").mkdir()
+    actual = base / "20261216-110000"
+    assert [d.name for d in CV.arranques_previos(actual, 5)] == [
+        "20261216-090000", "20261216-100000"]
+    assert CV.arranques_previos(actual, 0) == []
+    viejo = CV.Lector(base / "20261216-090000", turno=0).nuevos()[0]
+    nuevo = CV.Lector(actual, turno=2).nuevos()[0]
+    assert nuevo["_numero"] > viejo["_numero"]
+    assert not set(viejo["meta"]["pedido"]) & set(nuevo["meta"]["pedido"])
+
+
+def test_cycle_row_counts_positions_per_segment(tmp_path):
+    """The cycle record splits trained and held-out verified positions by
+    segment (pensamiento / respuesta / herramienta)."""
+    src = tmp_path / "frag"
+    for i in range(2):
+        FMT.escribir_fragmento(src, i + 1, _fragment(300, 20 + i, True, 100 * i))
+    hist = CV.main(["--fragmentos", str(src), "--salida", str(tmp_path / "out"),
+                    "--cada", "600", "--pasos", "5", "--minimo", "10",
+                    "--prioridad", "0"])
+    r = hist[0]
+    pt = r["por_tramo"]
+    assert set(pt) == set(CV.TRAMOS)
+    assert sum(x["entrenar"] for x in pt.values()) == r["entrenar"]
+    assert sum(x["apartadas"] for x in pt.values()) == r["apartadas"]

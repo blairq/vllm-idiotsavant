@@ -534,10 +534,24 @@ def test_el_codigo_de_la_candidata_no_cambio():
     registro (cambiar la huella pide su fila)."""
     bloque = dict(x.split(":", 1) for x in _bloque("congelado"))
     commit, fila = bloque["commit"].strip(), bloque["fila"].strip()
-    filas = [x for x in DECISIONES.read_text().splitlines()
-             if x.startswith(f"| {fila} |")]
+    registro = DECISIONES.read_text().splitlines()
+    filas = [x for x in registro if x.startswith(f"| {fila} |")]
     assert filas and commit in filas[0], f"la fila {fila} no nombra {commit}"
     _git("cat-file", "-e", f"{commit}^{{commit}}")
+    # una sola rama de desarrollo puede quedar afuera, con fecha y su fila (orden
+    # del dueno); en cualquier otra rama (main incluida) la guarda aplica
+    if "sin_aplicar_en" in bloque:
+        rama_dev, fecha, fila_dev = (x.strip() for x in
+                                     bloque["sin_aplicar_en"].split("|"))
+        assert rama_dev not in ("main", "master", "HEAD"), rama_dev
+        assert re.fullmatch(r"\d{4}-\d\d-\d\d", fecha), fecha
+        n = fila_dev.removeprefix("fila ").strip()
+        dev = [x for x in registro if x.startswith(f"| {n} |")]
+        assert dev and rama_dev in dev[0], f"la fila {n} no nombra {rama_dev}"
+        rama = _git("rev-parse", "--abbrev-ref", "HEAD").strip()
+        if rama == rama_dev:
+            pytest.skip(f"rama de desarrollo {rama_dev}: guarda sin aplicar desde "
+                        f"{fecha} (fila {n}); vuelve a aplicar al fusionar")
     cambiados = _git("diff", "--name-only", commit, "--", "vllm/").split()
     nuevos = _git("ls-files", "--others", "--exclude-standard", "--", "vllm/").split()
     assert not cambiados + nuevos, (

@@ -84,6 +84,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from vivo import borrador as B  # noqa: E402
 from vivo.reproducir import dif_pareada  # noqa: E402
 
+# indices de ``tramo`` en la captura (``vllm/idiotsavant/vivo/opciones.TRAMOS``)
+TRAMOS = ("pensamiento", "respuesta", "herramienta")
+
 RAIZ_REPO = pathlib.Path(__file__).resolve().parents[4]
 
 
@@ -116,11 +119,22 @@ def _fila(texto: str) -> None:
 # --- datos ---------------------------------------------------------------------------
 
 
-class Lector:
-    """Lee los fragmentos cerrados nuevos de una raiz, una sola vez cada uno."""
+# fragmentos por arranque (``corrector_formato.FRAGMENTO_FILAS`` filas cada uno):
+# el numero de un fragmento de otro arranque se corre en este paso para que el orden
+# (``juntar``: ``orden``) siga la hora, y su pedido en ``PEDIDO_PASO`` (los ids se
+# repiten entre arranques)
+NUMERO_PASO = 1_000_000
+PEDIDO_PASO = 1 << 48
 
-    def __init__(self, raiz: pathlib.Path) -> None:
+
+class Lector:
+    """Lee los fragmentos cerrados nuevos de una raiz, una sola vez cada uno.
+    ``turno``: el lugar del arranque (0 el mas viejo leido); corre el numero y el
+    pedido de sus fragmentos para que no se mezclen con los de otro arranque."""
+
+    def __init__(self, raiz: pathlib.Path, turno: int = 0) -> None:
         self.raiz = pathlib.Path(raiz)
+        self.turno = int(turno)
         self.vistos: set[str] = set()
         self.salteados = 0
 
@@ -136,12 +150,27 @@ class Lector:
                 self.vistos.add(d.name)
                 self.salteados += 1
                 continue
-            fr["_numero"] = int(d.name)
+            fr["_numero"] = int(d.name) + self.turno * NUMERO_PASO
+            if self.turno:
+                ped = fr["meta"]["pedido"]
+                ped[ped >= 0] += self.turno * PEDIDO_PASO
             self.vistos.add(d.name)
             out.append(fr)
             if tope is not None and sum(len(f["meta"]) for f in out) >= tope:
                 break
         return out
+
+
+def arranques_previos(raiz: pathlib.Path, n: int) -> list[pathlib.Path]:
+    """Las ``n`` carpetas de captura de arranques anteriores a ``raiz`` (hermanas,
+    nombre de sello ``AAAAMMDD-HHMMSS`` menor), de la mas vieja a la mas nueva."""
+    if n <= 0:
+        return []
+    raiz = pathlib.Path(raiz)
+    previas = sorted(d for d in raiz.parent.iterdir()
+                     if d.is_dir() and re.fullmatch(r"\d{8}-\d{6}", d.name)
+                     and d.name < raiz.name)
+    return previas[-n:]
 
 
 def juntar(frs: list[dict]) -> dict:
@@ -415,6 +444,18 @@ class Servidor:
             "archivo": self.cli.al_servidor(str(archivo)), "sha256": sha,
             "prueba": prueba, "usar": True})
 
+    def informar(self, nuevas: int, cada: int) -> None:
+        """El avance hacia el proximo ciclo (``vllm:q4_vivo_capa_avance``; queda en
+        la API). Un engine sin la ruta o caido no corta el entrenador: el primer
+        fallo deja una fila."""
+        try:
+            self.cli._pedido("POST", "/vivo/corrector",
+                             {"entrenador": {"nuevas": int(nuevas), "cada": int(cada)}})
+        except ERRORES as e:
+            if not getattr(self, "_aviso_informe", False):
+                self._aviso_informe = True
+                _fila(f"avance: informe al engine fallido ({codigo_de(e)}); sigue")
+
     def descartar(self, prueba: dict, version: int) -> None:
         self.cli._pedido("POST", "/vivo/corrector",
                          {"descartado": {**prueba, "version": version}})
@@ -588,6 +629,11 @@ class Ciclo:
                   "apartadas": int(ap.sum()),
                   "pedidos_apartados": int(len(np.unique(pos["pedido"][ap])))
                   if M else 0})
+        tr = np.asarray(pos.get("tramo", np.zeros(0, np.int64)))
+        r["por_tramo"] = {
+            n: {"entrenar": int((ent & (tr == i)).sum()) if M else 0,
+                "apartadas": int((ap & (tr == i)).sum()) if M else 0}
+            for i, n in enumerate(TRAMOS)}
         if ent.sum() < a.minimo or ap.sum() < a.minimo:
             r["entrenado"] = False
             r["decision"] = "pocas posiciones"
@@ -700,7 +746,10 @@ class Ciclo:
             f"{r['filas_ventana']}, {r['memoria_mb']} MB); posiciones verificadas "
             f"{r['verificadas']} (entrenar {r['entrenar']}, apartadas "
             f"{r['apartadas']} de {r['pedidos_apartados']} pedidos; sin pedido "
-            f"{r['sin_pedido']}); entrenamiento {'si' if r.get('entrenado') else 'no'}"
+            f"{r['sin_pedido']}); por tramo (entrenar/apartadas) "
+            + ", ".join(f"{n} {x['entrenar']}/{x['apartadas']}"
+                        for n, x in (r.get("por_tramo") or {}).items())
+            + f"; entrenamiento {'si' if r.get('entrenado') else 'no'}"
             + (f"; aceptacion esperada nueva {r['aceptacion_nueva']:.4f} "
                f"({r['suma_nueva']:.1f} de {r['apartadas']}) servida "
                f"{r['aceptacion_servida']:.4f} ({r['suma_servida']:.1f} de "
@@ -722,6 +771,10 @@ def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--fragmentos", default="",
                     help="modo fuera de linea: carpeta con fragmentos ya escritos")
+    ap.add_argument("--arranques-previos", type=int, default=0, metavar="N",
+                    help="en vivo: ademas de la captura del arranque en curso, la de "
+                         "los N arranques anteriores (carpetas hermanas), una vez al "
+                         "empezar; la ventana sigue mandando")
     ap.add_argument("--raiz", default="",
                     help="carpeta de la captura en vivo (por defecto la que publica "
                          "el engine en corrector.captura.carpeta)")
@@ -818,16 +871,30 @@ def main(argv=None) -> list[dict]:
     if raiz is None:
         _fila("fin: la captura del engine no aparecio")
         return ciclo.historia
-    lector = Lector(raiz)
+    previas = arranques_previos(raiz, a.arranques_previos)
+    lector = Lector(raiz, turno=len(previas))
     _fila(f"en vivo: {raiz}; salida {salida}; {a.minutos} min; "
           f"{'sin cargar' if a.sin_cargar else 'carga lo que mejora'}")
     pendientes = 0
+    # arranques anteriores (``--arranques-previos``): sus fragmentos entran una vez,
+    # antes que los del arranque en curso, y cuentan para el primer ciclo
+    for t, d in enumerate(previas):
+        prev = Lector(d, turno=t)
+        frs = prev.nuevos()
+        n = ciclo.agregar(frs) if frs else 0
+        pendientes += n
+        _fila(f"arranque previo {d.name}: {len(frs)} fragmentos, {n} filas "
+              f"(salteados {prev.salteados})")
     while time.time() < fin:
         frs = lector.nuevos()
         pendientes += ciclo.agregar(frs) if frs else 0
+        # el ciclo se dispara con ``pendientes >= --cada`` (las filas que ya estaban
+        # cuentan en el primero): ese es el avance que se informa
+        servidor.informar(pendientes, a.cada)
         if pendientes >= a.cada:
             ciclo.correr(pendientes)
             pendientes = 0
+            servidor.informar(pendientes, a.cada)
             continue
         time.sleep(min(a.espera, max(0.0, fin - time.time())))
     _fila(f"fin: {len(ciclo.historia)} ciclos; fragmentos salteados "

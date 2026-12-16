@@ -728,7 +728,7 @@ class Corrector:
     def capa_metricas(self) -> dict:
         """Para Prometheus (``vllm:q4_vivo_capa_*``): version y aceptacion de la capa
         en servicio y de la anterior (None: sin anterior; aceptacion None: sin
-        propuestas)."""
+        propuestas) y las filas guardables de la captura por tramo (``datos``)."""
         acept = self._aceptacion_por_version()
         ver = self.ranuras[self.usar]["version"]
         ant = getattr(self, "anterior", None)
@@ -736,7 +736,11 @@ class Corrector:
         def rol(v):
             return {"version": int(v),
                     "aceptacion": (acept.get(str(v)) or {}).get("aceptacion")}
-        return {"actual": rol(ver), "anterior": None if ant is None else rol(ant)}
+        cap = getattr(self, "cap", None)
+        datos = (None if cap is None else
+                 dict(zip(opciones.TRAMOS, (int(x) for x in cap.datos_tramo))))
+        return {"actual": rol(ver), "anterior": None if ant is None else rol(ant),
+                "datos": datos}
 
     def resumen(self) -> dict:
         """El bloque ``corrector`` de ``/vivo/estado`` (sincroniza)."""
@@ -863,6 +867,9 @@ class CapturaLiviana:
         self.abierto = time.monotonic()
         self.cola: queue.Queue = queue.Queue(maxsize=4)
         self.filas = 0
+        # filas guardables por tramo (las que el entrenador puede usar), en el hilo
+        # escritor
+        self.datos_tramo = np.zeros(len(opciones.TRAMOS), np.int64)
         self.descartadas = collections.Counter()
         self.no_contiguo = collections.Counter()
         # kernels de la captura compilados al arrancar (``Corrector.calentar``)
@@ -1242,6 +1249,9 @@ class CapturaLiviana:
             if "h" in hb:
                 filas[F.CAMPO_H] = np.ascontiguousarray(hb["h"][:nfil].numpy()[ok])
             self.filas += m
+            # por tramo (el de la primera posicion), para ``vllm:q4_vivo_capa_datos``
+            np.add.at(self.datos_tramo,
+                      np.minimum(meta["tramo"][:, 0], len(opciones.TRAMOS) - 1), 1)
             return filas
         finally:
             self.libre[b] = True

@@ -782,6 +782,31 @@ def test_engine_fragment_check(tmp_path, monkeypatch):
         monkeypatch.setattr(ve.vivo_carga, "metricas", lambda url, m=m: m)
         assert ve._capa_metricas(panel, "t", "k") == malos, filas_[-1]
     assert filas_[-1].startswith("metricas capa MAL")
+    # _datos{tramo} adds up to the capture rows; _avance is only a dato
+    corr["captura"] = {"filas": 37}
+    datos = {(pre + "datos", (("tramo", t),)): v
+             for t, v in (("pensamiento", 7.0), ("respuesta", 0.0),
+                          ("herramienta", 30.0))}
+    for m, malos in (({**bien, **datos, (pre + "avance", ()): 0.25}, 0),
+                     ({**bien, **datos, (pre + "datos", (("tramo", "respuesta"),)):
+                       1.0}, 1)):
+        monkeypatch.setattr(ve.vivo_carga, "metricas", lambda url, m=m: m)
+        assert ve._capa_metricas(panel, "t", "k") == malos, filas_[-1]
+    assert "avance" in filas_[-2] and "0.250" in filas_[-2]
+    # opencode row "lista": closed requests and words during the session
+    campos = ["pedidos", "palabras", "llenas", "caidas", "sembradas"]
+    antes = {"campos": campos, "vivo": {"cerrados": [2, 100, 0, 5, 0],
+                                        "abiertos": [0, 0, 0, 0, 0]}}
+    despues = {"campos": campos, "vivo": {"cerrados": [6, 2500, 1, 45, 0],
+                                          "abiertos": [1, 300, 0, 0, 0]},
+               "pedidos": {"a": {"grupo": "vivo", "palabras": 600, "caidas": 0},
+                           "b": {"grupo": "vivo", "palabras": 10, "caidas": 0},
+                           "c": {"grupo": "control", "palabras": 900}}}
+    x = ve.fila_lista(antes, despues)
+    assert x.startswith("lista        ok ") and "4 pedidos cerrados" in x
+    assert "2400 palabras" in x and "media 600" in x and "1 pedidos: p50 600" in x
+    assert ve.fila_lista(despues, despues).startswith("lista        MAL")
+    assert ve.fila_lista(None, None).startswith("lista        MAL")
     # tasas and opencode: beta 0/0/0 unless --beta-lista says otherwise
     ap = types.SimpleNamespace
     assert ve.beta_lista(ap(beta_lista="0,0,0")) == (0.0, 0.0, 0.0)
@@ -855,6 +880,12 @@ def test_measure_order(tmp_path, monkeypatch, kernels):
     filas = c.cap._armar(c.cap.cola.get_nowait())
     assert sorted(set(filas["meta"]["paso"].tolist())) == [1, 3]
     assert c.cap.cola.empty()
+    # the rows the trainer can use, by segment (vllm:q4_vivo_capa_datos)
+    tr = filas["meta"]["tramo"][:, 0]
+    datos = c.capa_metricas()["datos"]
+    assert sum(datos.values()) == c.cap.filas == len(tr)
+    assert [datos[t] for t in ("pensamiento", "respuesta", "herramienta")] == [
+        int((tr == i).sum()) for i in range(3)]
     c.orden({"accion": "medir", "captura": False, "cada": 1})
     c.cap.propuesto(spec, vivo, idx, None, None)
     c.cap.verificado(idx, idx.numpy(), smp, ns, pedidos, 9)

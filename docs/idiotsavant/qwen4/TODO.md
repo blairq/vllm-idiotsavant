@@ -522,17 +522,27 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
   captura y de la log p del rechazo, calentamiento al arrancar. Medido el 16-12
   (ranura 0): todo +0,17 ms contra «nada» (captura 0,03, señales + MLP 0,10,
   anotar 0,04); +0,24 contra la pasada sin la capa de las 04:07; largos (con el
-  empujón 1/1/2, que ya no va) 13,48 ms por paso contra ~13,25 sin la capa.
+  empujón 1/1/2, hoy en 0 por defecto) 13,48 ms por paso contra ~13,25 sin la capa.
 - [ ] Costo fijo del camino apagado («nada» 12,05 contra 11,98 sin la capa, otro
   arranque): subida sin `--corrector` y una pasada de cortos el mismo día.
 - [ ] Costo por paso con una capa cargada en la ranura 1 (`--fase costo` mide con
   la ranura 0).
 - [x] Correr en la placa los asserts de N ulp de `test_split_signals_same_bits`
   (5f201360cd: g 1 ulp, out 4e-06): 13 passed en la placa sobre 1350d4f40c.
-- [x] Empujón fijo fuera del servicio (fila 75): `tasas` y `opencode --lista` con
-  β 0/0/0 por defecto (`--beta-lista`); `tasas --sin-captura` para medir con la
-  captura apagada; gauges `vllm:q4_vivo_capa_version{rol}` y
-  `vllm:q4_vivo_capa_aceptacion{rol}` para el tablero.
+- [x] Capa pura (fila 75): `tasas` y `opencode --lista` con el empujón en 0 por
+  defecto; el empujón suma y queda como opción (`--beta-lista`), posible ayuda
+  para que la capa converja. `tasas --sin-captura` para medir con la captura
+  apagada; gauges `vllm:q4_vivo_capa_version{rol}`, `_aceptacion{rol}` y
+  `_datos{tramo}` para el tablero; filas `metricas capa`, `lista` (opencode) y
+  `en_lista` en `fragmentos`; entrenador con posiciones por tramo y
+  `--arranques-previos`.
+- [x] A confirmar por el dueño (16-12), resuelto por él el mismo día (fila 78):
+  `test_decisiones_q4.py` fallaba por (1) opciones `VLLM_Q4_VIVO_*` de la rama sin
+  llave en el embudo → excepciones con fecha; (2) la guarda del código congelado
+  aplicada a la rama de desarrollo → `sin_aplicar_en: borrador-vivo` (vuelve a
+  aplicar al fusionar).
+- [ ] Entrenar sobre la capa anterior (tipo RSI, dueño 16-12) contra rehacer de
+  cero con todos los datos: comparar las dos formas en los ciclos siguientes.
 - [ ] Revisión externa del código nuevo y sus mejoras (orden del dueño del 16-12).
 - [ ] Plan de placa (6 corridas, ~21 min): pruebas de kernel en la placa; `bajar` +
   `subir` con la opción apagada; huellas apagada = mismos bits; `subir --corrector`;

@@ -588,7 +588,22 @@ def _ruta_tablas(tipo: str):
 for _tipo in TABLAS:
     router.add_api_route(f"/{_tipo}", _ruta_tablas(_tipo), methods=["POST"],
                          dependencies=_ADMIN)
-router.add_api_route("/corrector", _ruta_tablas("corrector"), methods=["POST"],
+async def _corrector(request: Request) -> dict:
+    """``POST /vivo/corrector``: las ordenes de la capa van a los rangos; el informe
+    del entrenador en vivo (``{"entrenador": {"nuevas", "cada"}}``, para
+    ``vllm:q4_vivo_capa_avance``) queda en la API."""
+    cuerpo = await _cuerpo(request)
+    if "entrenador" in cuerpo:
+        from vllm.idiotsavant.vivo import metricas_memoria
+
+        try:
+            return metricas_memoria.informar_entrenador(cuerpo)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
+    return await mandar(request, "corrector", cuerpo)
+
+
+router.add_api_route("/corrector", _corrector, methods=["POST"],
                      dependencies=_ADMIN)
 router.add_api_route("/externo", _externo, methods=["POST"], dependencies=_ADMIN)
 router.add_api_route("/control", _control, methods=["POST"], dependencies=_ADMIN)
