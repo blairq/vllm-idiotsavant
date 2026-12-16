@@ -902,6 +902,16 @@ def test_relation_h_without_signal_adds_nothing(tmp_path, monkeypatch):
     assert tt["techo_16"] == pytest.approx(1.0, abs=1e-5)
     assert tt["p_filtrada"] == 0.0
     assert 0.0 < tt["sin_capa"] < tt["techo_16"]
+    # the available mass splits into "the top-p is another candidate" and "the
+    # same one with less mass"; the j cuts cover every verified position
+    for d in r["techo"].values():
+        assert d["disp_otro"] + d["disp_mismo"] == pytest.approx(
+            d["techo_16"] - d["sin_capa"], abs=1e-9)
+    assert 0.0 < tt["frac_otro"] < 1.0
+    cj = ("j=0", "j=1", "j=2-3", "j=4-6")
+    assert sum(r["techo"][c]["posiciones"] for c in cj) == tt["posiciones"]
+    assert sum(r["pares"][c]["posiciones"] for c in cj) == tt["posiciones"]
+    assert r["techo"]["j=0"]["posiciones"] * 7 == tt["posiciones"]
     # pair table: the listed candidates (with or without the pair) get more p
     # than q0, the rest less; half of the listed ones carry the pair
     pa = r["pares"]["todos"]
@@ -939,3 +949,35 @@ def test_state_normalized_init_and_fold(tmp_path):
     b, _ = CV.entrenar(w, pos, 20, 128, 0.03, 9, lr_estado=1.0,
                        normalizar_estado=False)
     assert all(np.array_equal(a[k], b[k]) for k in a)
+
+
+def test_discarded_tail_against_later_text():
+    """``--cola``: the draft's walked tokens after a rejection are compared with the
+    text emitted later at the same place (and one place off); a step-number gap
+    cuts the chain and those tail tokens are not compared."""
+    d = _fragment(4, 81, True, 0)
+    m = d["meta"]
+    m["paso"] = [10, 11, 12, 20]
+    m["ns"] = [3, 8, 2, 8]
+    m["nb"] = P
+    m["tramo"] = 0
+    T = 1000 + np.arange(30)
+    starts = [0, 3, 11, 13]
+    d["emit"][:] = -1
+    for i, (b0, n) in enumerate(zip(starts, m["ns"])):
+        d["emit"][i, :n] = T[b0:b0 + n]
+    d["idx"][:] = 0
+    d["cand"][0, 3:, 0] = [T[3], T[5], 5, T[6]]
+    d["lp"][0, 5:] = np.nan
+    d["orden"] = np.arange(4)
+    r = CV.cola(d)
+    assert r["verificadas_por_paso"] == pytest.approx(4.75)
+    assert r["sin_usar_por_paso"] == pytest.approx(2.25)
+    assert r["pasos_con_cola"] == pytest.approx(0.5)
+    assert r["lp_en_cola"] == pytest.approx(7 / 9)
+    assert (r["cola_comparadas"], r["cola_cortadas"], r["cola_sin_texto"]) == (4, 5, 0)
+    c = r["por_tramo"]["todos"]
+    assert (c["1"]["n"], c["1"]["mismo_lugar"], c["1"]["corrido_1"]) == (1, 1.0, 0.0)
+    assert (c["2"]["n"], c["2"]["mismo_lugar"], c["2"]["corrido_1"]) == (1, 0.0, 1.0)
+    assert (c["3+"]["n"], c["3+"]["mismo_lugar"], c["3+"]["corrido_1"]) == (2, 0.5, 0.0)
+    assert r["por_tramo"][CV.TRAMOS[0]] == c

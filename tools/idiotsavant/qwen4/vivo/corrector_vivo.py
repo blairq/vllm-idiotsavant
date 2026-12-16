@@ -1198,6 +1198,9 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
+    ap.add_argument("--cola", default=None,
+                    help="carpeta de captura: la cola descartada tras el rechazo "
+                         "contra el texto emitido despues en el mismo lugar; termina")
     ap.add_argument("--relacion", default=None,
                     help="carpeta de captura con h: que explica p - q0 y la aceptacion "
                          "sin capa (senales, lista, h y sus cruces); termina")
@@ -1527,28 +1530,40 @@ def _grupos_par(x: np.ndarray) -> dict[str, np.ndarray]:
             "ninguno": ~lista & ~par}
 
 
+CORTES_J = {"j=0": (0, 0), "j=1": (1, 1), "j=2-3": (2, 3), "j=4-6": (4, 6)}
+CORTES_REL = ("todos", *TRAMOS, *CORTES_J)
+
+
+def _cortes(tr: np.ndarray, j: np.ndarray) -> dict[str, np.ndarray]:
+    """Mascaras por posicion: todas, cada tramo y cada corte de j."""
+    out = {"todos": np.ones(len(tr), bool)}
+    out |= {t: tr == i for i, t in enumerate(TRAMOS)}
+    out |= {n: (j >= a) & (j <= b) for n, (a, b) in CORTES_J.items()}
+    return out
+
+
 class TablaPares:
-    """Acumula, por tramo y grupo de ``_grupos_par``: candidatos y posiciones con
-    la marca, suma de p y de q0 en esos candidatos, cuantos de ellos son el de
-    mayor p de su posicion, y en cuantas posiciones el de mayor p tiene la marca."""
+    """Acumula, por corte (``_cortes``) y grupo de ``_grupos_par``: candidatos y
+    posiciones con la marca, suma de p y de q0 en esos candidatos, cuantos de ellos
+    son el de mayor p de su posicion, y en cuantas posiciones el de mayor p tiene la
+    marca."""
 
     CAMPOS = ("cand", "pos", "p", "q0", "mayor", "cubre")
 
     def __init__(self) -> None:
         self.n = {t: {g: dict.fromkeys(self.CAMPOS, 0.0) for g in GRUPOS_PAR}
-                  for t in ("todos", *TRAMOS)}
-        self.pos = dict.fromkeys(("todos", *TRAMOS), 0)
+                  for t in CORTES_REL}
+        self.pos = dict.fromkeys(CORTES_REL, 0)
 
     def sumar(self, b: dict, q0: np.ndarray) -> None:
         x = b["x"]
         p = b["p"].astype(np.float64)
         top = p == p.max(-1, keepdims=True)
-        tr = np.asarray(b["tramo"])
         imax = p.argmax(-1)
+        cortes = _cortes(np.asarray(b["tramo"]), np.asarray(b["j"]))
         for gname, mk in _grupos_par(x).items():
             mt = np.take_along_axis(mk, imax[:, None], -1)[:, 0]
-            for t, sel in (("todos", slice(None)),
-                           *((t, tr == i) for i, t in enumerate(TRAMOS))):
+            for t, sel in cortes.items():
                 m_ = mk[sel]
                 d = self.n[t][gname]
                 d["cand"] += float(m_.sum())
@@ -1557,9 +1572,8 @@ class TablaPares:
                 d["q0"] += float((q0[sel] * m_).sum())
                 d["mayor"] += float((top[sel] & m_).sum())
                 d["cubre"] += float(mt[sel].sum())
-        self.pos["todos"] += len(p)
-        for i, t in enumerate(TRAMOS):
-            self.pos[t] += int((tr == i).sum())
+        for t, sel in cortes.items():
+            self.pos[t] += int(sel.sum())
 
     def resultado(self) -> dict:
         out = {}
@@ -1707,7 +1721,7 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
     # 2) lo apartado: error por posicion de cada modelo, correlaciones y filas
     se = {n: [] for n in pesos_y}
     sst, ped, tr = [], [], []
-    techo_p, techo_f = [], []
+    techo_p, techo_f, techo_otro, techo_j = [], [], [], []
     tabla_par = TablaPares()
     filas_a = []
     nombres_c = ["lq0", *FMT.SENALES_VIVO]
@@ -1735,6 +1749,8 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
         tabla_par.sumar(b, q0)
         techo_p.append(b["p"].astype(np.float64).sum(-1))
         techo_f.append(np.where(q0 > 0, 0.0, b["p"]).astype(np.float64).sum(-1))
+        techo_otro.append(b["p"].argmax(-1) != q0.argmax(-1))
+        techo_j.append(np.asarray(b["j"]))
         filas_a.append((_fila_rel(b, q0), hp, np.minimum(b["p"], q0).sum(-1),
                         (b["j"].astype(np.int64)
                          < b["ns"].astype(np.int64) - 1).astype(np.float32)))
@@ -1780,16 +1796,22 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
     out["lambdas"] = {n: v[2] for n, v in pesos_y.items()}
     # techo: sin capa, la aceptacion esperada; con q = p restringida a los 16, sum p;
     # y la masa de p en candidatos que el filtro del borrador deja con q0 = 0
+    # (los disponibles, sum p - sum min(p, q0), partidos por si el de mayor p es otro
+    # que el de mayor q0 o el mismo con menos masa; las dos partes suman el total)
     sp_, pf_ = np.concatenate(techo_p), np.concatenate(techo_f)
+    otro_ = np.concatenate(techo_otro)
     a0_ = np.concatenate([x[2] for x in filas_a])
+    disp_ = sp_ - a0_
     out["techo"] = {}
-    for t, m_ in [("todos", np.ones(len(tr), bool)),
-                  *((t, tr == i) for i, t in enumerate(TRAMOS))]:
+    for t, m_ in _cortes(tr, np.concatenate(techo_j)).items():
         if m_.any():
             out["techo"][t] = {"posiciones": int(m_.sum()),
                                "sin_capa": float(a0_[m_].mean()),
                                "techo_16": float(sp_[m_].mean()),
-                               "p_filtrada": float(pf_[m_].mean())}
+                               "p_filtrada": float(pf_[m_].mean()),
+                               "frac_otro": float(otro_[m_].mean()),
+                               "disp_otro": float((disp_ * otro_)[m_].mean()),
+                               "disp_mismo": float((disp_ * ~otro_)[m_].mean())}
     out["y_corr"] = {n: (None if acc_c[i, 1] == 0 else
                          float(acc_c[i, 0] / np.sqrt(acc_c[i, 1] * acc_c[i, 2])))
                      for i, n in enumerate(nombres_c)}
@@ -1883,7 +1905,10 @@ def filas_relacion(r: dict) -> None:
               f"{d['sin_capa']:.4f}; techo entre los 16 (q = p en los 16) "
               f"{d['techo_16']:.4f}: disponibles {d['techo_16'] - d['sin_capa']:+.4f}; "
               f"masa de p en candidatos con q0 = 0 (filtrados por el borrador) "
-              f"{d['p_filtrada']:.4f}")
+              f"{d['p_filtrada']:.4f}; el de mayor p no es el de mayor q0 en "
+              f"{100 * d['frac_otro']:.1f} % de las posiciones: disponibles ahi "
+              f"{d['disp_otro']:+.4f}, donde es el mismo con menos masa "
+              f"{d['disp_mismo']:+.4f}")
     _fila(f"relacion aporte propio de H a a(j): {_ic_txt(r['a_aporte_H'])}")
     _fila("relacion redundancia: R2 de las componentes de H desde las senales de fila "
           + ", ".join(f"{n} {v:.3f}" for n, v in r["pc_desde_fila"].items())
@@ -1934,6 +1959,125 @@ def relacionar(a, salida: pathlib.Path) -> dict:
     filas_relacion(r)
     (salida / "relacion.json").write_text(json.dumps(r, indent=1, default=float))
     return r
+
+
+# --- cola descartada (``--cola``) ----------------------------------------------------
+# En un paso con rechazo en r (= ns - 1 < nb - 1) el borrador recorrio r + 1 .. nb - 1
+# y eso se descarta. Con lo emitido de los pasos siguientes del mismo pedido (emit[:ns],
+# aceptados + correccion o bonificacion) se rearma el texto y se compara cada token de
+# la cola con el del mismo lugar y con los de un lugar antes o despues. Solo cuentan
+# los pasos seguidos de una cadena sin huecos: el paso siguiente del pedido es el
+# paso del engine + 1 (un paso sin borrador o una fila descartada por la captura no
+# tienen fila y cortan la cadena).
+DIST_COLA = ("1", "2", "3+")
+
+
+def cola(d: dict) -> dict:
+    """La medicion de ``--cola`` sobre los arreglos de ``juntar``."""
+    m = d["meta"]
+    nb = np.minimum(m["nb"].astype(np.int64), P)
+    ns = m["ns"].astype(np.int64)
+    cand = d["cand"].astype(np.int64)
+    idx = d["idx"].astype(np.int64)
+    eleg = np.where(idx >= 0, np.take_along_axis(cand, np.maximum(idx, 0)[..., None],
+                                                 2)[..., 0], -1)
+    vivas = (m["grupo"] == GRUPO_VIVO) & (m["pedido"] >= 0)
+    lim = np.minimum(ns, nb)
+    lp_ok = ~np.isnan(d["lp"]).all(-1)                     # [n, P]
+    jj = np.arange(P)[None, :]
+    cola_m = vivas[:, None] & (jj >= ns[:, None]) & (jj < nb[:, None])
+    out: dict = {
+        "filas": int(vivas.sum()),
+        "verificadas_por_paso": float(lim[vivas].mean()) if vivas.any() else 0.0,
+        "sin_usar_por_paso": float((nb - lim)[vivas].mean()) if vivas.any() else 0.0,
+        "pasos_con_cola": float((vivas & (ns < nb)).mean()) if len(m) else 0.0,
+        "lp_en_cola": (float(lp_ok[cola_m].mean()) if cola_m.any() else None),
+        "lp_en_verificadas": float(lp_ok[vivas[:, None] & (jj < lim[:, None])].mean())
+        if vivas.any() else None,
+    }
+    cuenta = {t: {dd: [0, 0, 0] for dd in DIST_COLA} for t in ("todos", *TRAMOS)}
+    seguidas = cortadas = sin_texto = 0
+    for ped in np.unique(m["pedido"][vivas]):
+        filas = np.flatnonzero(vivas & (m["pedido"] == ped))
+        filas = filas[np.lexsort((d["orden"][filas], m["paso"][filas]))]
+        texto: list[int] = []
+        base = np.zeros(len(filas), np.int64)
+        tramo_ok = np.ones(len(filas), bool)    # la cadena sigue sin huecos
+        for i, f in enumerate(filas):
+            base[i] = len(texto)
+            texto.extend(int(t) for t in d["emit"][f, :ns[f]])
+            if i and m["paso"][f] != m["paso"][filas[i - 1]] + 1:
+                tramo_ok[i] = False
+        # fin de la cadena sin huecos que empieza en cada fila
+        fin = np.zeros(len(filas), np.int64)
+        hasta = len(texto)
+        for i in range(len(filas) - 1, -1, -1):
+            fin[i] = hasta
+            if not tramo_ok[i]:
+                hasta = base[i]
+        for i, f in enumerate(filas):
+            r = ns[f] - 1
+            if not (0 <= r < nb[f] - 1):
+                continue
+            for j in range(r + 1, nb[f]):
+                pos_ = base[i] + j
+                if pos_ + 1 >= fin[i]:
+                    # sin texto siguiente: corta un hueco o se acaba lo capturado
+                    if fin[i] < len(texto):
+                        cortadas += 1
+                    else:
+                        sin_texto += 1
+                    continue
+                seguidas += 1
+                tok = int(eleg[f, j])
+                dd = DIST_COLA[min(j - r, 3) - 1]
+                igual = tok == texto[pos_]
+                corrido = tok in (texto[pos_ - 1], texto[pos_ + 1])
+                for t in ("todos", TRAMOS[int(m["tramo"][f, j])]):
+                    c = cuenta[t][dd]
+                    c[0] += 1
+                    c[1] += int(igual)
+                    c[2] += int(corrido)
+    out["cola_comparadas"] = seguidas
+    out["cola_sin_texto"] = sin_texto
+    out["cola_cortadas"] = cortadas
+    out["por_tramo"] = {t: {dd: {"n": c[0], "mismo_lugar": c[1] / max(c[0], 1),
+                                 "corrido_1": c[2] / max(c[0], 1)}
+                            for dd, c in ds.items()}
+                        for t, ds in cuenta.items()}
+    return out
+
+
+def colas(a, salida: pathlib.Path) -> dict:
+    """``--cola DIR``: ``cola`` sobre los fragmentos de la carpeta."""
+    lector = Lector(pathlib.Path(a.cola))
+    frs = []
+    while True:
+        nuevos = lector.nuevos(tope=1_000_000)
+        if not nuevos:
+            break
+        frs.extend(nuevos)
+    if not frs:
+        _fila(f"cola {a.cola}: sin fragmentos")
+        raise SystemExit(2)
+    r = cola(juntar(frs))
+    lp_c = "-" if r["lp_en_cola"] is None else f"{100 * r['lp_en_cola']:.1f} %"
+    _fila(f"cola {a.cola}: {r['filas']} pasos; posiciones verificadas por paso "
+          f"{r['verificadas_por_paso']:.2f}, propuestas sin verificar (cola) por paso "
+          f"{r['sin_usar_por_paso']:.2f}; pasos con cola "
+          f"{100 * r['pasos_con_cola']:.1f} %; log p del Qwen4 presente en la cola "
+          f"{lp_c} (en las verificadas "
+          f"{100 * (r['lp_en_verificadas'] or 0):.1f} %); posiciones de cola "
+          f"comparadas {r['cola_comparadas']}, sin texto siguiente "
+          f"{r['cola_sin_texto']}, con un hueco de captura {r['cola_cortadas']}")
+    for t, ds in r["por_tramo"].items():
+        _fila(f"cola ({t}): " + "; ".join(
+            f"distancia {dd}: {v['n']} tokens, mismo lugar "
+            f"{100 * v['mismo_lugar']:.1f} %, corrido un lugar "
+            f"{100 * v['corrido_1']:.1f} %" for dd, v in ds.items()))
+    (salida / "cola.json").write_text(json.dumps(r, indent=1, default=float))
+    return r
+
 def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
@@ -1968,6 +2112,8 @@ def main(argv=None) -> list[dict]:
         _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
               "--salida con una carpeta propia")
         raise SystemExit(2) from None
+    if a.cola:
+        return [colas(a, salida)]
     if a.relacion:
         return relacionar(a, salida)
     if a.contrastar:
