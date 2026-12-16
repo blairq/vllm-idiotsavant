@@ -535,6 +535,8 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
   iguales en todas. Fuera de la cota de 0,2 ms: este kernel no queda como
   definitivo (la fila 77 no se toca). Va el camino por memoria en 2 lanzamientos,
   rediseñado una sola vez junto con las señales nuevas si alguna entra al engine.
+  El 16-12 se retiró el camino (versión 3, un lanzamiento): falta medir el costo en
+  la placa (pendiente de la nota del 16-12).
 - [x] Correr en la placa los asserts de N ulp de `test_split_signals_same_bits`
   (5f201360cd: g 1 ulp, out 4e-06): 13 passed en la placa sobre 1350d4f40c.
 - [x] Capa pura (fila 75): `tasas` y `opencode --lista` con el empujón en 0 por
@@ -624,14 +626,17 @@ Medido:
   0,22–0,24 topes.
 
 Pendiente:
-- [ ] Costo del camino por memoria de `largo`: +0,48 ms por paso (señales + MLP
-  0,44 ms), la fila 77 no se cumple; rediseño en 2 lanzamientos o retiro: lo decide
-  el dueño.
+- [ ] Camino por memoria de `largo` retirado en el código (16-12, versión 3 de las
+  señales: j ≥ 2 solo con prev, un lanzamiento de `senales_prev_kernel` por paso;
+  fila 80): falta correr `test_vivo_corrector_placa.py` y medir el costo en la
+  placa (`vivo_engine memoria --fase costo`) contra la cota de 0,2 ms de la fila 77.
 - [ ] La primera carga con apartado «final de cada pedido» sobrestima ≈ 0,025
   (v18: +0,054 estimado contra +0,030 en la placa; v19 y v22, ≈ +0,056 / +0,058
-  acumulado contra +0,033 / +0,0265): volver a pedidos enteros apenas alcancen, o
-  margen mayor.
-- [ ] El engine no registra la versión de las señales al arrancar.
+  acumulado contra +0,033 / +0,0265). En el código (16-12): ese apartado solo sin
+  capa en servicio, con la estimación marcada provisional en la fila; con capa en
+  servicio, siempre pedidos enteros. Falta verlo en una corrida de placa.
+- [ ] El engine escribe al arrancar la versión de las señales, cuántas son y la
+  entrada de la capa (código del 16-12): falta verla en el registro de un arranque.
 - [ ] `--nuevas`: las filas de la línea base sin capa no tienen prueba de CPU.
 - Reentrenar el DFlash2 con la captura de uso real (lp de las 7 posiciones):
   descartado por el dueño el 16-12.

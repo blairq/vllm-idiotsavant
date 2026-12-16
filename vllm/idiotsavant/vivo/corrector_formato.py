@@ -29,8 +29,7 @@ softmax_16(s_sin / (tau_j T))`` (T = 1 si T = 0), sin penalizaciones ni filtros.
 lleva el factor de las correcciones ``(1 + g corr)`` ni el empujon de pares de la
 posicion 0, y se resta en las unidades de ``pares`` cuando el empujon se sumo a los
 logits de la cabeza antes de la escala y del tope suave (exacto solo con escala 1
-y sin tope suave). Para j >= 1 el contexto mas alla de ``prev`` sale del camino de
-``prev`` elegido por la memoria (``CAMINO``).
+y sin tope suave). El contexto de ``largo`` es ``CONTEXTO_LARGO``.
 """
 
 from __future__ import annotations
@@ -45,11 +44,14 @@ K = 16                 # candidatos por posicion
 P = 7                  # posiciones del borrador (7 tokens por paso)
 NT = 3                 # tramos: pensamiento, respuesta, herramienta
 OCULTA = 16            # unidades de la capa oculta por defecto (las de cero())
-# version de la definicion de las senales (NORMALIZACION y CAMINO): unos pesos
-# entrenados con otra no se cargan. Version 2 (16-12): sin sig_pri ni sig_pri2
-# (usaban el puesto entre los 16; ninguna senal de la capa lo usa)
-SENALES_VERSION = 2
-D_POR_VERSION = {1: 19, 2: 17}   # senales por candidato de cada version
+# version de la definicion de las senales (NORMALIZACION y CONTEXTO_LARGO): unos
+# pesos o una captura de otra no se usan. Version 2 (16-12): sin sig_pri ni sig_pri2
+# (usaban el puesto entre los 16). Version 3 (16-12): ``largo`` en j >= 2 solo con
+# prev (sin el camino por la memoria). Desde la 3 cada fragmento la anota en
+# ``SENALES_ARCHIVO``; sin el archivo se deduce de la cantidad de senales
+SENALES_VERSION = 3
+D_POR_VERSION = {1: 19, 2: 17, 3: 17}   # senales por candidato de cada version
+SENALES_ARCHIVO = "senales.txt"
 ESTADO_MAX = 128       # E (unidades de r_j) maximo del formato 2
 FORMATO_SIN, FORMATO_ESTADO = 1, 2
 OCULTA_MAX = 256       # tope del arranque (VLLM_Q4_VIVO_CORRECTOR_OCULTA, 64 por
@@ -98,7 +100,8 @@ NORMALIZACION = {
     "lista_lmasa": "en_lista * max(log(masa), -10) / 10",
     "par": "(pares[j, prev, k] - unario[j, k]) / 10 (en j = 0, el del ancla)",
     "largo": "L / 8: el mayor n <= 8 tal que los n tokens anteriores seguidos de k "
-             "ya aparecieron en todo lo emitido del pedido (contexto: CAMINO)",
+             "ya aparecieron en todo lo emitido del pedido (contexto: "
+             "CONTEXTO_LARGO)",
     "veces_par": "log(1 + veces que se vio (anterior, k)) / 5",
     "sig_qmax": "max de q' = softmax_16(pares[j + 1, k, :] / (tau_{j+1} T)); 0 si "
                 "j = P - 1",
@@ -110,11 +113,9 @@ NORMALIZACION = {
     "sig_hay": "1 si hay posicion siguiente (j < P - 1)",
 }
 
-CAMINO = ("j >= 1: la fila (j, prev = p) es exacta en p; lo anterior a p es el camino "
-          "de p elegido por la memoria, no por el puntaje: camino(0, c) = vacio; "
-          "mejor(j, k) = el prev que maximiza L(j, prev, k) (empate: el de menor id "
-          "de token), camino(j, k) = camino(j - 1, mejor) + [mejor]; contexto de "
-          "(j, p) = ultimos tokens emitidos + camino(j - 1, p) + [p]")
+CONTEXTO_LARGO = ("contexto de (j, prev = p), el mas nuevo primero: j = 0, lo emitido "
+                  "(hasta 8 tokens); j = 1, p y lo emitido (exacto); j >= 2, solo p "
+                  "(un token: L en {0, 1}; sin camino ni historia detras)")
 
 # --- pesos ---------------------------------------------------------------------------
 def formas(oculta: int, estado: int = 0, H: int = 0) -> dict[str, tuple[int, ...]]:
@@ -340,6 +341,19 @@ class SenalesDeOtraVersion(ValueError):
     """Un fragmento capturado con otra version de las senales (otro D)."""
 
 
+def version_de_fragmento(d: str | pathlib.Path, n_senales: int) -> int | None:
+    """La version de las senales de un fragmento: la de ``SENALES_ARCHIVO`` o, sin
+    el archivo (anteriores a la 3), la de la cantidad de senales (17: la 2; 19: la
+    1); None si no se sabe."""
+    ruta = pathlib.Path(d) / SENALES_ARCHIVO
+    if ruta.exists():
+        try:
+            return int(ruta.read_text().strip())
+        except ValueError:
+            return None
+    return {19: 1, 17: 2}.get(int(n_senales))
+
+
 def leer_fragmento(d: str | pathlib.Path,
                    x_otra_version: bool = False) -> dict[str, np.ndarray]:
     """Los arreglos de un fragmento cerrado (``meta`` y ``CAMPOS``), con las formas
@@ -361,14 +375,15 @@ def leer_fragmento(d: str | pathlib.Path,
     n = len(out["meta"])
     for k, (forma, dt) in CAMPOS.items():
         a = np.load(d / f"{k}.npy")
-        if k == "x" and a.ndim == 4 and a.shape[-1] != D and x_otra_version:
-            forma = (*forma[:2], a.shape[-1])
-        elif k == "x" and a.ndim == 4 and a.shape[-1] != D:
-            ver = [v for v, d_ in D_POR_VERSION.items() if d_ == a.shape[-1]]
-            raise SenalesDeOtraVersion(
-                f"{d}: senales de la version {ver[0] if ver else '?'} "
-                f"({a.shape[-1]} por candidato); van {D} (version "
-                f"{SENALES_VERSION}): no se lee")
+        if k == "x" and a.ndim == 4:
+            ver = version_de_fragmento(d, a.shape[-1])
+            if ver != SENALES_VERSION and x_otra_version:
+                forma = (*forma[:2], a.shape[-1])
+            elif ver != SENALES_VERSION:
+                raise SenalesDeOtraVersion(
+                    f"{d}: senales de la version {ver if ver else '?'} "
+                    f"({a.shape[-1]} por candidato); va la {SENALES_VERSION} "
+                    f"({D} senales): no se lee")
         if a.shape != (n, *forma) or a.dtype != dt:
             raise ValueError(f"{d}: {k}.npy {a.shape} {a.dtype}; va {(n, *forma)} "
                              f"{dt}")
@@ -392,6 +407,7 @@ def escribir_fragmento(raiz: str | pathlib.Path, numero: int,
     if arreglos["meta"].dtype != META:
         raise ValueError("meta: otro dtype")
     np.save(tmp / "meta.npy", arreglos["meta"])
+    (tmp / SENALES_ARCHIVO).write_text(f"{SENALES_VERSION}\n")
     for k, (forma, dt) in CAMPOS.items():
         a = np.ascontiguousarray(arreglos[k])
         if a.shape != (n, *forma) or a.dtype != dt:

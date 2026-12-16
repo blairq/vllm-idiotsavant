@@ -11,8 +11,8 @@ corrector uses on the CPU:
 * ``test_signals_kernel_matches_reference``: the 17 signals, g and the walked
   matrix agree for every (request, j, prev, k), with a layer loaded (hidden 16 padded
   into a 64-wide slot, and a full 64).
-* ``test_largo_follows_memory_path``: for j >= 2 ``largo`` follows the path chosen
-  by the chain in memory, not the best-score path (synthetic request).
+* ``test_largo_context_rule``: ``largo`` uses the exact context at j = 0 and 1 and
+  only prev for j >= 2 (synthetic request).
 * ``test_slot_zero_is_bitwise_identity``: with slot 0 in service the walked matrix
   is the draft scores converted to float32, bit for bit, and g is 0.
 * ``test_padded_layer_equals_format_reference``: a smaller layer padded with zeros
@@ -245,12 +245,15 @@ def test_signals_kernel_matches_reference(oculta):
     assert float(ker.g.abs().max()) <= 3.0
 
 
-def _comprobar_camino_memoria(c: Corrector, dev: str = "cpu") -> float:
-    """One request whose emitted text is 20 21 22 23 24 30 31 25 20 21. At j = 0
-    the best score is 30 (index 0) and 22 (index 3) is lower; at j = 1 the
-    candidates are 23 and 31. The row (j = 2, prev = 23) gets for k = 24 the chain
-    of the path chosen by memory (22: 20 21 22 23 -> 24, L = 4), not that of the
-    best-score path (30: 30 23 -> 24 never appeared, L = 1). Returns that x."""
+def _comprobar_largo(c: Corrector, dev: str = "cpu") -> dict:
+    """One request whose emitted text is 20 21 22 23 24 30 31 25 20 21
+    (``corrector_formato.CONTEXTO_LARGO``). j = 0 (context: the emitted text),
+    k = 22: 21 -> 22 and 20 21 -> 22 appeared, 25 20 21 -> 22 did not: L = 2.
+    j = 1, prev 22 (context: prev and the emitted text), k = 23: 20 21 22 -> 23
+    appeared: L = 3. j = 2, prev 23 (context: prev only), k = 24: L = 1 (with the
+    memory path it was 4: 20 21 22 23 -> 24); k = 25 never followed 23: L = 0.
+    j = 3, prev 24, k = 30: L = 1. No row of j >= 2 has L above 1. Returns the
+    four x."""
     idx = torch.tensor([0], dtype=torch.int32, device=dev)
     texto = [[20, 21, 22, 23, 24, 30, 31, 25], [20, 21, 0, 0, 0, 0, 0, 0]]
     for fila, ns in zip(texto, (8, 2)):
@@ -259,25 +262,29 @@ def _comprobar_camino_memoria(c: Corrector, dev: str = "cpu") -> float:
                                                              device=dev))
     spec, vivo, _, _ = _paso(12, num_reqs=1, dev=dev)
     cand = torch.arange(100, 100 + P * K, dtype=torch.int32).reshape(P, K)
-    cand[0, 0], cand[0, 3] = 30, 22
-    cand[1, 0], cand[1, 1] = 23, 31
-    cand[2, 0] = 24
-    scores = torch.zeros(P, K, K)
-    scores[0, 0, 0], scores[0, 0, 3] = 5.0, 1.0      # best score at j = 0: 30
-    pares = scores.half().to(dev)
-    out = c.aplicar(spec, vivo, cand.reshape(P, K).to(dev), pares, 1)
-    assert int(cand[0, int(out[0, 0, 0].argmax())]) == 30
-    x = float(c.x[0, 2, 0, 0, F.SENALES_VIVO.index("largo")])
-    assert x == 4 / 8, x
-    return x
+    cand[0, 3] = 22
+    cand[1, 0] = 23
+    cand[2, 0], cand[2, 1] = 24, 25
+    cand[3, 0] = 30
+    pares = torch.zeros(P, K, K).half().to(dev)
+    c.aplicar(spec, vivo, cand.to(dev), pares, 1)
+    col = F.SENALES_VIVO.index("largo")
+    x = c.x[0, ..., col].float().cpu()                    # [j, prev, k]
+    got = {"j0 22": float(x[0, 0, 3]), "j1 22->23": float(x[1, 3, 0]),
+           "j2 23->24": float(x[2, 0, 0]), "j2 23->25": float(x[2, 0, 1]),
+           "j3 24->30": float(x[3, 0, 0])}
+    assert got == {"j0 22": 2 / 8, "j1 22->23": 3 / 8, "j2 23->24": 1 / 8,
+                   "j2 23->25": 0.0, "j3 24->30": 1 / 8}, got
+    assert float(x[2:].max()) <= 1 / 8
+    return got
 
 
 @pytest.mark.parametrize("kernels", [False, True])
-def test_largo_follows_memory_path(kernels):
-    """``largo`` for j >= 2 follows the path chosen by the chain in memory, not the
-    best-score path (``corrector_formato.CAMINO``); reference and kernel."""
+def test_largo_context_rule(kernels):
+    """``largo``: exact context at j = 0 and j = 1, only prev for j >= 2
+    (``corrector_formato.CONTEXTO_LARGO``); reference and kernel."""
     ref, ker = _par(13)
-    _comprobar_camino_memoria(ker if kernels else ref)
+    _comprobar_largo(ker if kernels else ref)
 
 
 @pytest.mark.parametrize("kernels", [False, True])

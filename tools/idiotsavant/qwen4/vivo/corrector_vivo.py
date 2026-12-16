@@ -14,7 +14,8 @@ Ciclo:
 2. con las ultimas ``--ventana`` filas junta las posiciones verificadas del grupo
    vivo (j < min(ns, nb), con la p del Qwen4 registrada; -inf = p 0) de pedidos con
    identificador (las de pedido -1 se dejan y se cuentan) y aparta por pedido los
-   mas recientes (``--apartar``) para comparar, o el final de cada pedido si asi
+   mas recientes (``--apartar``) para comparar; sin capa en servicio (la primera
+   carga, estimacion provisional) el final de cada pedido si asi
    quedarian menos de ``--min-pedidos`` pedidos o mas del 40 % de la ventana;
 3. entrena con la aceptacion esperada sum_k min(p_k, q_k), reproduciendo el orden
    del servicio: ``s' = s + tau_j T clip(g, -G, G)`` (g antes de penalizaciones; G
@@ -281,10 +282,15 @@ def _tomar(pos: dict, sel) -> dict:
     return {k: v[sel] for k, v in pos.items()}
 
 
-def apartar_modo(pos: dict, frac: float, min_pedidos: int = 0) -> str:
-    """"pedidos enteros" o "final de cada pedido": este ultimo cuando apartar
-    pedidos enteros daria menos de ``min_pedidos`` pedidos (round(frac * n)) o se
-    llevaria mas de ``APARTAR_MAX`` de las posiciones de la ventana."""
+def apartar_modo(pos: dict, frac: float, min_pedidos: int = 0,
+                 con_servida: bool = False) -> str:
+    """"pedidos enteros" o "final de cada pedido": este ultimo solo sin capa en
+    servicio (``con_servida`` False: la primera carga, estimacion provisional) y
+    cuando apartar pedidos enteros daria menos de ``min_pedidos`` pedidos
+    (round(frac * n)) o se llevaria mas de ``APARTAR_MAX`` de las posiciones de la
+    ventana. Con capa en servicio, siempre pedidos enteros."""
+    if con_servida:
+        return "pedidos enteros"
     u = np.unique(pos["pedido"])
     if min_pedidos and int(round(frac * len(u))) < min_pedidos:
         return "final de cada pedido"
@@ -307,7 +313,7 @@ def _apartar_pedidos(pos: dict, frac: float) -> tuple[np.ndarray, np.ndarray]:
     return ~ap, ap
 
 
-def apartar(pos: dict, frac: float, min_pedidos: int = 0
+def apartar(pos: dict, frac: float, min_pedidos: int = 0, con_servida: bool = False
             ) -> tuple[np.ndarray, np.ndarray]:
     """(entrenar, apartadas): los pedidos mas recientes (por su ultima fila) van
     apartados, al menos uno; el resto a entrenar. En el modo «final de cada
@@ -315,7 +321,7 @@ def apartar(pos: dict, frac: float, min_pedidos: int = 0
     round(frac * filas) filas (por orden de captura; una fila no se parte)."""
     ped = pos["pedido"]
     u, inv = np.unique(ped, return_inverse=True)
-    if apartar_modo(pos, frac, min_pedidos) == "final de cada pedido":
+    if apartar_modo(pos, frac, min_pedidos, con_servida) == "final de cada pedido":
         ap = np.zeros(len(ped), bool)
         for i in range(len(u)):
             m_ = inv == i
@@ -1157,10 +1163,22 @@ class Ciclo:
         r["memoria_mb"] = round(sum(bytes_de(p) for _, p in self.bloques) / 2 ** 20, 1)
         M = len(pos.get("p", ()))
         tj = time.perf_counter()
-        ent, ap = (apartar(pos, a.apartar, a.min_pedidos) if M
+        error_estado = None
+        if self.servidor is not None and M:
+            # lo servido se compara con lo que el engine tiene ahora (y decide el
+            # apartado: con capa en servicio, siempre pedidos enteros)
+            try:
+                self.sincronizar()
+            except ERRORES as e:
+                error_estado = e
+        con_servida = self.serv is not None
+        ent, ap = (apartar(pos, a.apartar, a.min_pedidos, con_servida) if M
                    else (np.zeros(0, bool),) * 2)
-        r["apartado_modo"] = (apartar_modo(pos, a.apartar, a.min_pedidos) if M
-                              else "pedidos enteros")
+        r["apartado_modo"] = (apartar_modo(pos, a.apartar, a.min_pedidos, con_servida)
+                              if M else "pedidos enteros")
+        # el final de cada pedido sobrestima (16-12: ~0,025 en la primera carga):
+        # solo sin capa en servicio y la estimacion queda como provisional
+        r["provisional"] = r["apartado_modo"] == "final de cada pedido"
         r["apartado_pc"] = float(ap.mean()) if M else 0.0
         r.update({"verificadas": int(M), "entrenar": int(ent.sum()),
                   "apartadas": int(ap.sum()),
@@ -1172,18 +1190,14 @@ class Ciclo:
             n: {"entrenar": int((ent & (tr == i)).sum()) if M else 0,
                 "apartadas": int((ap & (tr == i)).sum()) if M else 0}
             for i, n in enumerate(TRAMOS)}
+        if error_estado is not None:
+            r["entrenado"] = False
+            r["decision"] = f"estado ilegible: {codigo_de(error_estado)}"
+            return self._fin(r, t0)
         if ent.sum() < a.minimo or ap.sum() < a.minimo:
             r["entrenado"] = False
             r["decision"] = "pocas posiciones"
             return self._fin(r, t0)
-        if self.servidor is not None:
-            # lo servido se compara con lo que el engine tiene ahora
-            try:
-                self.sincronizar()
-            except ERRORES as e:
-                r["entrenado"] = False
-                r["decision"] = f"estado ilegible: {codigo_de(e)}"
-                return self._fin(r, t0)
         if not a.seguir_candidata:
             # cada ciclo parte de la capa en servicio y, sin capa en servicio, de
             # cero (nunca de la candidata descartada)
@@ -1430,6 +1444,9 @@ class Ciclo:
                if r.get("entrenado") and ic else "")
             + (f"; grande (oculta {gr['oculta']}) {gr['aceptacion']:.4f}"
                if gr else "")
+            + ("; estimacion PROVISIONAL (apartado del final de cada pedido, sin "
+               "capa en servicio: sobrestima)" if r.get("provisional")
+               and r.get("entrenado") else "")
             + f"; {r['decision']}; version en servicio {r['version']}"
             f" ({r['segundos']} s)")
         dg = r.get("diagnostico")

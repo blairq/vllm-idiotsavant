@@ -234,28 +234,41 @@ def test_partial_and_rotated_fragments_are_skipped(tmp_path):
 
 
 def test_signals_version1_rejected(tmp_path, capsys):
-    """Signals version 1 (19 signals, with the rank ones): a layer is refused at
-    load with the reason, and a captured fragment is skipped by the trainer and
-    counted, with a row; no conversion."""
+    """Signals of another version: a layer of version 1 (19 signals, with the rank
+    ones) or 2 (``largo`` by the memory path) is refused at load with the reason;
+    a captured fragment of version 1 (19 signals, no version file) or 2 (17
+    signals, no version file: written before version 3) is skipped by the trainer
+    and counted, with a row; no conversion. A fragment written now carries the
+    version file."""
     from safetensors.numpy import save
 
-    assert FMT.SENALES_VERSION == 2 and FMT.D == 17 and FMT.ENTRADA == 27
+    assert FMT.SENALES_VERSION == 3 and FMT.D == 17 and FMT.ENTRADA == 27
     w = {k: np.asarray(v, np.float32) for k, v in FMT.cero(3).items()}
     w["W1"] = np.zeros((w["W1"].shape[0], 19 + FMT.NT + P), np.float32)
     meta = dict(FMT.metadatos(3, w["W1"].shape[0]), senales_version="1")
     with pytest.raises(ValueError, match="version de senales '1'"):
         FMT.leer_pesos(save(w, metadata=meta))
+    w = {k: np.asarray(v, np.float32) for k, v in FMT.cero(3).items()}
+    meta = dict(FMT.metadatos(3, w["W1"].shape[0]), senales_version="2")
+    with pytest.raises(ValueError, match="version de senales '2'"):
+        FMT.leer_pesos(save(w, metadata=meta))
     FMT.escribir_fragmento(tmp_path, 1, _fragment(20, 2, True, 0))
     FMT.escribir_fragmento(tmp_path, 2, _fragment(20, 3, True, 10))
+    FMT.escribir_fragmento(tmp_path, 3, _fragment(20, 4, True, 20))
+    assert (tmp_path / "000002" / FMT.SENALES_ARCHIVO).read_text().strip() == "3"
     x = np.load(tmp_path / "000001" / "x.npy")
     np.save(tmp_path / "000001" / "x.npy",
             np.zeros((*x.shape[:3], FMT.D_POR_VERSION[1]), np.float16))
+    (tmp_path / "000001" / FMT.SENALES_ARCHIVO).unlink()
+    (tmp_path / "000003" / FMT.SENALES_ARCHIVO).unlink()
     with pytest.raises(FMT.SenalesDeOtraVersion, match="version 1"):
         FMT.leer_fragmento(tmp_path / "000001")
+    with pytest.raises(FMT.SenalesDeOtraVersion, match="version 2"):
+        FMT.leer_fragmento(tmp_path / "000003")
     lec = CV.Lector(tmp_path)
     frs = lec.nuevos()
     assert [f["_numero"] for f in frs] == [2]
-    assert lec.salteados == 1 and lec.otra_version == 1
+    assert lec.salteados == 2 and lec.otra_version == 2
     fila = capsys.readouterr().out
     assert "fragmento salteado" in fila and "version 1" in fila
 
@@ -1534,3 +1547,34 @@ def test_palancas_mode_runs_on_a_capture(tmp_path, capsys):
     for v in ("a", "b"):
         x = r["p2"][v]["todos"]
         assert x["uno"] <= x["dos"] + 1e-12 <= x["tres"] + 2e-12
+
+
+def test_hold_out_by_whole_requests_once_a_layer_is_served(tmp_path, engine, capsys):
+    """The end of each request is held out only while no layer is in service (the
+    first load), and that estimate is marked provisional in the row; with a layer
+    in service the split is always by whole requests, and with too few held-out
+    requests the cycle is discarded as before."""
+    src = tmp_path / "frag"
+    FMT.escribir_fragmento(src, 1, _fragment(300, 3, True, 0))          # 6 requests
+    args = ["--pasos", "20", "--lote", "512", "--minimo", "50"]
+
+    def ciclo_en(nombre):
+        out = tmp_path / nombre
+        out.mkdir()
+        a = CV.argumentos(["--salida", str(out), *args])
+        c = CV.Ciclo(a, out, CV.Servidor(engine.url, [], clave="x"))
+        return c.correr(c.agregar(CV.Lector(src).nuevos()))
+
+    r = ciclo_en("sin")
+    assert r["apartado_modo"] == "final de cada pedido" and r["provisional"]
+    assert r["entrenado"] and r["pedidos_apartados"] == 6
+    assert "estimacion PROVISIONAL" in capsys.readouterr().out
+    w = FMT.cero(11, escala=1.0)
+    FMT.escribir_pesos(tmp_path / "v5.safetensors", w, 5)
+    engine.corrector = {"usar": 1, "ranuras": {"1": {
+        "version": 5, "archivo": str(tmp_path / "v5.safetensors")}}}
+    r = ciclo_en("con")
+    assert r["apartado_modo"] == "pedidos enteros" and not r["provisional"]
+    assert r["pedidos_apartados"] == 1
+    assert r["decision"] == "descartado (pocos pedidos apartados: 1 < 5)", r
+    assert "estimacion PROVISIONAL" not in capsys.readouterr().out

@@ -17,8 +17,8 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
   per closed block on its own stream) gives the rows the corrector served.
 * ``test_rejection_log_p_on_gpu``: the rejection log p kernels with a full-size
   vocabulary give the log softmax of the 16 candidates in the capture row.
-* ``test_largo_follows_memory_path_on_gpu``: for j >= 2 ``largo`` follows the path
-  chosen by the chain in memory, not the best-score path (synthetic request).
+* ``test_largo_context_rule_on_gpu``: ``largo`` with the exact context at j = 0 and 1
+  and only prev for j >= 2 (synthetic request).
 * ``test_warmup_on_gpu``: the startup warm-up compiles the kernels outside the
   graph without changing the state.
 * ``test_kernels_compiled_not_interpreted``: the kernels are compiled for the
@@ -189,11 +189,11 @@ def test_warmup_on_gpu(tmp_path, monkeypatch):
     print(f"calentado: {r}")
 
 
-def test_largo_follows_memory_path_on_gpu():
-    """For j >= 2 ``largo`` follows the path chosen by the chain in memory, not
-    the best-score path: L = 4 where the best-score path gives 1."""
+def test_largo_context_rule_on_gpu():
+    """``largo`` on the card: exact context at j = 0 and 1, only prev for j >= 2
+    (the same hand case as the interpreter test)."""
     _, c = T._par(13, dev=DEV)
-    print(f"largo por la memoria: {T._comprobar_camino_memoria(c, DEV)}")
+    print(f"largo: {T._comprobar_largo(c, DEV)}")
 
 
 

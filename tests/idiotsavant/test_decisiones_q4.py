@@ -549,48 +549,48 @@ def _cuerpo(texto: str, nombre: str) -> str:
 def test_senales_sin_puesto_entre_los_16():
     """Fila 80 (16-12): ninguna senal de la capa usa el puesto entre los 16. Mira
     los nombres de ``SENALES_VIVO`` y el codigo que arma las senales (los dos
-    kernels, la referencia en torch con el camino de ``largo`` y las candidatas
-    fuera de linea N1..N5 de ``corrector_nuevas``): sin ordenar
-    (argmax, argsort, sort, topk) y sin comparar un vector con su propio maximo,
-    salvo el de la cadena en memoria L (``lg``), que elige el camino de ``largo``.
+    kernels, la referencia en torch y las candidatas fuera de linea N1..N5 de
+    ``corrector_nuevas``): sin ordenar (argmax, argsort, sort, topk) y sin comparar
+    un vector con su propio maximo. ``largo`` (version 3): contexto exacto en j = 0
+    y 1, solo prev en j >= 2, sin camino (ni ``lg`` ni ``cam``) y un solo
+    lanzamiento de ``senales_prev_kernel`` por (pedido, j, prev).
     """
     sys.path.insert(0, str(RAIZ))
     from vllm.idiotsavant.vivo import corrector_formato as F
 
     nombres = list(F.SENALES_VIVO)
     assert len(nombres) == F.D == 17 and F.ENTRADA == 27
-    assert F.SENALES_VERSION == 2 and F.D_POR_VERSION[1] != F.D
+    assert F.SENALES_VERSION == 3 and F.D_POR_VERSION[1] != F.D
+    assert not hasattr(F, "CAMINO") and "solo p" in F.CONTEXTO_LARGO
     assert not [x for x in nombres if re.search(r"pri|puesto|rank|orden", x)]
     viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
     ker = (viv / "corrector_kernels.py").read_text()
     ref = (viv / "corrector.py").read_text()
     cuerpos = {n: _cuerpo(ker, n) for n in ("senales_pos_kernel",
                                             "senales_prev_kernel")}
-    cuerpos.update({n: _cuerpo(ref, n) for n in ("_fila_ref", "_caminos",
-                                                 "_senales_ref")})
+    cuerpos.update({n: _cuerpo(ref, n) for n in ("_fila_ref", "_senales_ref",
+                                                 "aplicar")})
     nue = RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo" / "corrector_nuevas.py"
     cuerpos["senales_nuevas"] = _cuerpo(nue.read_text(), "senales_nuevas")
     for n, c in cuerpos.items():
         assert not re.search(r"arg(max|min|sort)|\bsort(ed)?\(|topk|\brank",
                              c), n
-        # un vector contra su propio maximo: solo L (lg) puede
+        # un vector contra su propio maximo: ninguno
         maximos = dict(re.findall(r"(\w+) = (?:tl\.)?max\((\w+)", c))
         maximos.update(re.findall(r"(\w+) = (\w+)\.max\(\)", c))
         for a, b in re.findall(r"(\w+) == (\w+)", c):
-            if b in maximos:
-                assert maximos[b] == a, (n, a, b)
-                origen = re.search(rf"\b{a} = (.*)", c)
-                assert origen and re.search(r"lg_ptr|lg_ant", origen.group(1)), (
-                    n, a, origen and origen.group(1))
+            assert b not in maximos, (n, a, b)
         assert not re.search(r"(\w+) == \1\.max\(|== tl\.max\(", c), n
-    # el camino de largo sale de la memoria, no de los puntajes
-    camino = cuerpos["senales_prev_kernel"].split("el camino de prev")[1].split(
-        "hist = tl.load")[0]
-    assert "lg_ptr" in camino and "pares_ptr" not in camino
-    assert "pares" not in cuerpos["_caminos"]
-    assert "camino" not in cuerpos["senales_pos_kernel"]
+    # sin camino: ni los buffers ni la funcion; j sale de la grilla, un lanzamiento
+    assert "_caminos" not in ref and "self.lg" not in ref and "self.cam" not in ref
+    prev = cuerpos["senales_prev_kernel"]
+    assert not re.search(r"\blg_ptr|\bcam_ptr|\bJ\b", prev)
+    assert "j = tl.program_id(1)" in prev
+    assert "for jj in range(P)" not in cuerpos["aplicar"]
+    assert "senales_prev_kernel[(num_reqs, P, K)]" in cuerpos["aplicar"]
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 80 |")]
     assert fila and "el puesto entre los 16" in fila[0]
+    assert "CONTEXTO_LARGO" in fila[0] and "versión 3" in fila[0]
 
 
 # --- Codigo congelado (DECISIONES, fila 43) ---
