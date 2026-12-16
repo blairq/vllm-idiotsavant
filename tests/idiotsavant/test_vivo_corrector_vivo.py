@@ -1046,7 +1046,7 @@ def test_discarded_tail_against_later_text():
 
 
 def test_hold_out_request_ends_with_few_requests(tmp_path):
-    """With fewer than 2 x ``--min-pedidos`` requests the held-out part is the end
+    """With round(0.2 x requests) < ``--min-pedidos`` the held-out part is the end
     of every request (its last rows, never splitting a row); with enough requests
     it is the same as always (whole recent requests)."""
     pos, _ = _pos(tmp_path / "a", _fragment(150, 91, True, 0))       # 3 requests
@@ -1059,6 +1059,334 @@ def test_hold_out_request_ends_with_few_requests(tmp_path):
         assert np.array_equal(held, filas[-10:])          # round(0.2 * 50) rows
         assert pos["orden"][m_ & ent].max() < held.min()
     assert not np.isin(pos["orden"][ent], pos["orden"][ap]).any()
-    pos2, _ = _pos(tmp_path / "b", _fragment(600, 92, True, 0))      # 12 requests
+    pos2, _ = _pos(tmp_path / "b", _fragment(1500, 92, True, 0))     # 30 requests
     for x, y in zip(CV.apartar(pos2, 0.2, 5), CV.apartar(pos2, 0.2)):
         assert np.array_equal(x, y)
+    assert CV.apartar_modo(pos2, 0.2, 5) == "pedidos enteros"
+
+
+def test_hold_out_ends_when_whole_requests_take_too_much(tmp_path):
+    """Enough requests for whole ones (round(0.2 x 25) = 5), but the 5 most recent
+    hold 2500 of 3500 positions (> 40 %): the held-out part is the end of every
+    request instead."""
+    src = tmp_path / "f"
+    FMT.escribir_fragmento(src, 1, _fragment(1000, 93, True, 0))     # 20 x 50
+    big = _fragment(2500, 94, True, 0)
+    big["meta"]["pedido"] = 100 + np.arange(2500) // 500                # 5 x 500
+    FMT.escribir_fragmento(src, 2, big)
+    pos, _ = CV.posiciones(CV.juntar(CV.Lector(src).nuevos()))
+    assert len(np.unique(pos["pedido"])) == 25
+    _, whole = CV._apartar_pedidos(pos, 0.2)
+    assert whole.mean() > CV.APARTAR_MAX
+    assert CV.apartar_modo(pos, 0.2, 5) == "final de cada pedido"
+    ent, ap = CV.apartar(pos, 0.2, 5)
+    assert set(np.unique(pos["pedido"][ap])) == set(np.unique(pos["pedido"]))
+    assert ap.mean() < CV.APARTAR_MAX and not (ent & ap).any()
+
+
+def _offline(tmp_path, name, extra=(), pasos="100"):
+    src = tmp_path / "frag"
+    if not src.exists():
+        for i in range(3):
+            fr = _fragment(1000, 60 + i, True, 100 * i)
+            fr["meta"]["min_p"] = 0.1
+            FMT.escribir_fragmento(src, i + 1, fr)
+    return CV.main(["--fragmentos", str(src), "--salida", str(tmp_path / name),
+                    "--cada", "3000", "--pasos", pasos, "--lote", "1024",
+                    "--minimo", "50", "--lr", "0.03", "--prioridad", "0", *extra])
+
+
+def test_twins_are_split_and_g0_goes_to_the_engine(tmp_path, capsys):
+    """``--filtro-gradiente`` and ``--tope-gradiente`` each add one twin trained on
+    the same rows and batches (GF, GT); G0 is the one compared and sent, and it is
+    bit for bit the layer trained without the options. ``--mezcla`` alone adds no
+    twin."""
+    plain = _offline(tmp_path, "a")[0]
+    both = _offline(tmp_path, "b", ("--filtro-gradiente", "--tope-gradiente"))[0]
+    assert "gemelas" not in plain
+    assert both["va_al_engine"] == "G0"
+    assert set(both["gemelas"]["por_gemela"]) == {"G0", "GF", "GT"}
+    assert set(both["gemelas"]["difs"]) == {"GF - G0", "GT - G0"}
+    for k in ("aceptacion_nueva", "dif", "perdida_cada_100"):
+        assert both[k] == plain[k], k
+    assert both["filtro_ancho"]["n"] > 0
+    assert "ciclo 1 gemelas (mismos datos y lotes; GF = G0" in capsys.readouterr().out
+    only_f = _offline(tmp_path, "c", ("--filtro-gradiente",))[0]
+    assert set(only_f["gemelas"]["por_gemela"]) == {"G0", "GF"}
+    mz = _offline(tmp_path, "d", ("--mezcla", "0.5"))[0]
+    assert "gemelas" not in mz and mz["mezcla"]["alfa"] == 0.5
+    assert mz["perdida_cada_100"] != plain["perdida_cada_100"]
+
+
+def test_gradient_options_keep_the_value_of_q_and_g(tmp_path):
+    """The soft filter mask and the inward clip change only the derivative: the
+    expected acceptance of a batch is the same bits with and without them, and the
+    derivative differs (filtered candidates with p > 0; every g over the cap)."""
+    fr = _fragment(200, 71, True, 0)
+    fr["meta"]["min_p"] = 0.1
+    pos, _ = _pos(tmp_path, fr)
+    w = FMT.cero(5, escala=1.0)
+    w["w2"][:] = np.random.default_rng(1).standard_normal(len(w["w2"]))
+    b = CV._tomar(pos, np.arange(512))
+    assert not np.isfinite(CV.log_q(b, CV.g_de(w, b))).all()
+
+    def run(op, ww):
+        W, pl, se, sh, _ = CV._pesos_torch(ww, b, 0, False, False, False)
+        acep, _, _ = CV._adelante(W, b, pl, se, sh, op)
+        (-acep.mean()).backward()
+        return acep.detach(), W["w2"].grad.clone()
+
+    a0, d0 = run({}, w)
+    a1, d1 = run({"ancho": 1.0}, w)
+    assert torch.equal(a0, a1) and not torch.allclose(d0, d1)
+    over = dict(w, b2=np.full_like(w["b2"], 10.0))
+    a0, d0 = run({}, over)
+    a1, d1 = run({"tope_pasa": True}, over)
+    assert torch.equal(a0, a1)
+    assert not d0.any() and d1.any()
+
+
+def test_tail_weights_use_training_rows_only():
+    """``pesos_cola`` with ``fuera`` measures on the training rows alone: changing
+    the emitted text of a held-out row does not move the weights, and they equal
+    the measure on the training rows taken apart."""
+    rng = np.random.default_rng(5)
+    d = _fragment(40, 82, True, 0)
+    d["meta"]["ns"] = rng.integers(1, P, 40)
+    d["meta"]["tramo"] = 0
+    d["idx"][:] = rng.integers(0, 3, (40, P))
+    d["emit"][:] = 100 + rng.integers(0, 3, (40, P + 1))
+    d["orden"] = np.arange(40)
+    fuera = np.zeros(40, bool)
+    fuera[30:] = True
+    w1, m1 = CV.pesos_cola([d], 2, fuera)
+    d2 = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in d.items()}
+    d2["emit"][30:] = 100 + rng.integers(0, 3, (10, P + 1))
+    w2, _ = CV.pesos_cola([d2], 2, fuera)
+    w3, m3 = CV.pesos_cola([{k: d[k][:30] for k in CV.FILAS_COLA}], 2)
+    assert np.array_equal(w1, w2) and np.array_equal(w1, w3)
+    assert m1["filas"] == 30 and m1 == m3
+
+
+def test_tail_positions_enter_training_not_the_held_out(tmp_path):
+    """``--cola 2``: the cycle trains on the verified rows plus the tail positions
+    (with their weights), and the held-out part is verified positions only."""
+    src = tmp_path / "frag"
+    rng = np.random.default_rng(6)
+    for i in range(3):
+        fr = _fragment(1000, 50 + i, True, 100 * i)
+        fr["meta"]["ns"] = rng.integers(1, P, 1000)
+        fr["emit"][:] = 100 + rng.integers(0, K, (1000, P + 1))
+        fr["idx"][:] = rng.integers(0, K, (1000, P))
+        FMT.escribir_fragmento(src, i + 1, fr)
+    r = CV.main(["--fragmentos", str(src), "--salida", str(tmp_path / "o"),
+                 "--cada", "3000", "--pasos", "20", "--lote", "512", "--minimo",
+                 "50", "--prioridad", "0", "--cola", "2"])[0]
+    assert r["cola"]["usadas"] > 0 and sum(r["cola"]["usadas_d"]) == r["cola"]["usadas"]
+    assert all(0.0 <= x <= 1.0 for t in r["cola"]["w"] for x in t)
+    ver = r["entrenar"] + r["apartadas"]
+    assert ver == r["verificadas"]
+
+
+def test_each_cycle_starts_from_the_served_layer(tmp_path, engine):
+    """With ``--pasos 0`` the trained layer is the starting point: the served one
+    (whatever the candidate held before) or, with nothing served, the zero start;
+    ``--seguir-candidata`` keeps the candidate."""
+    w = FMT.cero(11, escala=1.0)
+    w["w2"][:] = 0.25
+    FMT.escribir_pesos(tmp_path / "v5.safetensors", w, 5)
+    engine.corrector = {"usar": 1, "ranuras": {"1": {
+        "version": 5, "archivo": str(tmp_path / "v5.safetensors")}}}
+    ciclo, frs = _live_cycle(tmp_path / "a", engine, extra=("--pasos", "0"))
+    n = ciclo.agregar(frs)
+    ciclo.cand = {k: np.full_like(v, 9.0) for k, v in ciclo.cand.items()}
+    r = ciclo.correr(n)
+    assert r["partida"] == "version 5"
+    assert all(np.array_equal(ciclo.cand[k], w[k]) for k in w)
+    ciclo, frs = _live_cycle(tmp_path / "b", engine,
+                             extra=("--pasos", "0", "--seguir-candidata"))
+    n = ciclo.agregar(frs)
+    ciclo.cand = {k: np.full_like(v, 9.0) for k, v in ciclo.cand.items()}
+    r = ciclo.correr(n)
+    assert "partida" not in r and all((v == 9.0).all() for v in ciclo.cand.values())
+    engine.corrector = {"usar": 0, "ranuras": {}}
+    ciclo, frs = _live_cycle(tmp_path / "c", engine, extra=("--pasos", "0"))
+    n = ciclo.agregar(frs)
+    ciclo.cand = {k: np.full_like(v, 9.0) for k, v in ciclo.cand.items()}
+    r = ciclo.correr(n)
+    assert r["partida"] == "cero (sin capa en servicio)"
+    z = CV.inicial(0, FMT.OCULTA)
+    assert all(np.array_equal(ciclo.cand[k], z[k]) for k in z)
+
+
+# --- the candidate signals N1..N5 (``corrector_nuevas``) ---------------------------
+
+from vivo import corrector_nuevas as CN  # noqa: E402
+
+
+def _nd(n: int) -> dict:
+    """Rows of one request (pedido 0), steps 0..n-1 in a chain, every slot with the
+    candidates 100..115, the draft picking candidate 0, no tail log p."""
+    meta = np.zeros(n, FMT.META)
+    meta["paso"] = np.arange(n)
+    meta["ns"] = P
+    meta["nb"] = P
+    return {"meta": meta,
+            "cand": np.broadcast_to(np.arange(100, 100 + K), (n, P, K)).copy(),
+            "idx": np.zeros((n, P), np.int8),
+            "emit": np.full((n, P + 1), -1, np.int64),
+            "lp": np.full((n, P, K), np.nan, np.float32), "orden": np.arange(n)}
+
+
+def _col_n(name: str) -> int:
+    return CN.NUEVAS.index(name)
+
+
+def _causal(d: dict, fila, j, p, q0, t: int) -> None:
+    """Rows after step ``t`` and rows of another request, scrambled: the signals
+    of the positions of request 0 up to step ``t`` do not move."""
+    fila, j = np.asarray(fila), np.asarray(j)
+    out = CN.senales_nuevas(d, fila, j, p, q0)
+    rng = np.random.default_rng(0)
+    e = {k: v.copy() for k, v in d.items()}
+    m = e["meta"]
+    otros = (m["paso"] > t) | (m["pedido"] != 0)
+    nn = int(otros.sum())
+    e["cand"][otros] = rng.integers(100, 100 + K, (nn, P, K))
+    e["idx"][otros] = rng.integers(0, K, (nn, P))
+    e["emit"][otros] = rng.integers(100, 100 + K, (nn, P + 1))
+    e["lp"][otros] = np.log(rng.random((nn, P, K)))
+    m["ns"][otros] = rng.integers(1, P + 1, nn)
+    p2, q2 = p.copy(), q0.copy()
+    mv = otros[fila]
+    p2[mv] = rng.random((int(mv.sum()), K))
+    q2[mv] = rng.random((int(mv.sum()), K))
+    out2 = CN.senales_nuevas(e, fila, j, p2, q2)
+    keep = ~mv
+    assert keep.any() and np.array_equal(out[keep], out2[keep])
+
+
+def _req1(d: dict, n_other: int = 2) -> dict:
+    """``d`` plus ``n_other`` rows of request 1 interleaved by step."""
+    o = _nd(n_other)
+    o["meta"]["pedido"] = 1
+    o["meta"]["paso"] = np.arange(n_other)
+    out = {k: np.concatenate([d[k], o[k]]) for k in d}
+    out["orden"] = np.arange(len(out["meta"]))
+    return out
+
+
+def test_new_signals_n1_n2_by_hand():
+    """N1 (key: previous token, k) and N2 (key: k) average p and p - q0 over the
+    earlier verified positions of the request; the row itself never counts."""
+    d = _req1(_nd(3))
+    d["emit"][0, 0] = 7
+    d["emit"][1, :2] = [7, 8]
+    fila, j = np.array([0, 1, 1, 2]), np.array([1, 1, 2, 1])
+    p = np.full((4, K), 0.01, np.float32)
+    q0 = np.full((4, K), 0.02, np.float32)
+    p[0, 3], q0[0, 3] = 0.4, 0.1
+    p[1, 3], q0[1, 3] = 0.2, 0.2
+    out = CN.senales_nuevas(d, fila, j, p, q0)
+    assert not out[0].any()                       # first row: nothing before
+    o = out[1, 3]                                 # prev 7 (emit[1, 0]), k = 103
+    assert o[_col_n("n1_p")] == pytest.approx(0.4)
+    assert o[_col_n("n1_pq")] == pytest.approx(0.3)
+    assert o[_col_n("n1_n")] == pytest.approx(np.log(2))
+    assert o[_col_n("n2_p")] == pytest.approx(0.4)
+    o = out[2, 3]                                 # prev 8: no N1, N2 from row 0
+    assert o[_col_n("n1_n")] == 0
+    assert o[_col_n("n2_p")] == pytest.approx(0.4)
+    assert o[_col_n("n2_n")] == pytest.approx(np.log(2))
+    o = out[3, 3]                                 # row 2, j = 1, prev emit[2, 0]
+    assert o[_col_n("n2_p")] == pytest.approx(np.mean([0.4, 0.2, 0.01]))
+    assert o[_col_n("n2_n")] == pytest.approx(np.log(4))
+    _causal(d, fila, j, p, q0, 1)
+
+
+def test_new_signals_n3_n4_by_hand():
+    """N3 counts the walked tokens rejected (j = ns - 1 < nb) and accepted, by
+    (previous token, k) and by k; N4 marks k when the Qwen4 emitted it in place of
+    a rejected token after the same previous token."""
+    d = _req1(_nd(3))
+    d["meta"]["ns"][0] = 3
+    d["idx"][0, :3] = [1, 2, 3]                   # walked 101, 102, 103
+    d["emit"][0, :3] = [101, 102, 555]            # 103 rejected, 555 instead
+    d["emit"][1, :2] = [102, 999]
+    d["cand"][1, 1, 5] = 555
+    fila, j = np.array([1, 1]), np.array([1, 2])
+    p = np.full((2, K), 1 / K, np.float32)
+    out = CN.senales_nuevas(d, fila, j, p, p)
+    o = out[0]                                    # prev 102
+    assert o[3, _col_n("n3_rech_prev")] == pytest.approx(np.log(2))
+    assert o[3, _col_n("n3_acep_prev")] == 0
+    assert o[3, _col_n("n3_rech")] == pytest.approx(np.log(2))
+    assert o[2, _col_n("n3_acep")] == pytest.approx(np.log(2))
+    assert o[2, _col_n("n3_rech")] == 0 and o[2, _col_n("n3_acep_prev")] == 0
+    assert o[5, _col_n("n4_si")] == 1 and o[5, _col_n("n4_n")] == pytest.approx(
+        np.log(2))
+    o = out[1]                                    # prev 999
+    assert o[3, _col_n("n3_rech_prev")] == 0
+    assert o[3, _col_n("n3_rech")] == pytest.approx(np.log(2))
+    assert not o[:, _col_n("n4_si")].any()
+    _causal(d, np.array([0, 1, 1]), np.array([0, 1, 2]),
+            np.full((3, K), 1 / K, np.float32), np.full((3, K), 1 / K, np.float32), 1)
+
+
+def test_new_signals_n5_by_hand():
+    """N5: the Qwen4 p in the previous step's discarded tail at the same text place
+    (ns_prev + j), matched by token id (not by slot), NaN = absent, -inf = p 0;
+    beyond the walked tail or after a step gap, nothing."""
+    d = _req1(_nd(3))
+    d["meta"]["ns"][0] = 2
+    d["meta"]["paso"][:3] = [0, 1, 5]             # row 2 after a gap
+    d["meta"]["ns"][1] = 2
+    d["cand"][0, 2] = np.arange(100, 100 + K)[::-1]
+    lp = np.log((np.arange(K) + 1) / 136.0).astype(np.float32)
+    lp[K - 1 - 4] = np.nan                        # token 104 absent
+    lp[K - 1 - 6] = -np.inf                       # token 106: p 0
+    d["lp"][0, 2] = lp
+    d["lp"][1, 2] = 0.0
+    fila, j = np.array([1, 1, 2]), np.array([0, P - 2, 0])
+    p = np.full((3, K), 1 / K, np.float32)
+    out = CN.senales_nuevas(d, fila, j, p, p)
+    o = out[0]
+    c5p, c5s = _col_n("n5_p"), _col_n("n5_si")
+    for c in range(K):
+        if c == 4:
+            assert o[c, c5s] == 0 and o[c, c5p] == 0
+        elif c == 6:
+            assert o[c, c5s] == 1 and o[c, c5p] == 0
+        else:
+            assert o[c, c5s] == 1 and o[c, c5p] == pytest.approx((K - c) / 136.0)
+    assert not out[1, :, c5s].any()               # 2 + P - 2 = P: past the tail
+    assert not out[2, :, c5s].any()               # step gap
+    _causal(d, fila, j, p, p, 1)
+
+
+def test_new_signals_measure_runs_on_a_capture(tmp_path, capsys):
+    """``--nuevas DIR``: the rows come out (coverage, R2 per cut, the three tables,
+    the paired layers with G0 and GF) and the 17-signal layer equals one trained
+    with zero extra columns."""
+    src = tmp_path / "frag"
+    rng = np.random.default_rng(8)
+    for i in range(2):
+        fr = _fragment(600, 30 + i, True, 100 * i)
+        fr["meta"]["min_p"] = 0.1
+        fr["meta"]["ns"] = rng.integers(1, P + 1, 600)
+        fr["emit"][:] = 100 + rng.integers(0, K, (600, P + 1))
+        fr["idx"][:] = rng.integers(0, K, (600, P))
+        FMT.escribir_fragmento(src, i + 1, fr)
+    r = CV.main(["--nuevas", str(src), "--salida", str(tmp_path / "o"),
+                 "--pasos", "20", "--lote", "512", "--prioridad", "0"])[0]
+    out = capsys.readouterr().out
+    for row in ("fila corrector_vivo nuevas ", "nuevas r2 (todos)",
+                "nuevas tabla (filtrados", "nuevas capa G0", "nuevas capa GF"):
+        assert row in out, row
+    assert set(r["cobertura"]) == set(CN.GRUPOS_N)
+    assert 0 < r["cobertura"]["N2"]["posiciones"] <= 1
+    assert set(r["capas"]["G0"]) >= {"17", "17+N"}
+    w = CV.inicial_ext(0, 16, 3)
+    z = CV.inicial(0, 16)
+    assert np.array_equal(w["W1"][:, :z["W1"].shape[1]], z["W1"])
+    assert not w["W1"][:, z["W1"].shape[1]:].any()

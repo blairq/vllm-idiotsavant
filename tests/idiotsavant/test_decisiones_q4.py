@@ -549,7 +549,8 @@ def _cuerpo(texto: str, nombre: str) -> str:
 def test_senales_sin_puesto_entre_los_16():
     """Fila 80 (16-12): ninguna senal de la capa usa el puesto entre los 16. Mira
     los nombres de ``SENALES_VIVO`` y el codigo que arma las senales (los dos
-    kernels y la referencia en torch, con el camino de ``largo``): sin ordenar
+    kernels, la referencia en torch con el camino de ``largo`` y las candidatas
+    fuera de linea N1..N5 de ``corrector_nuevas``): sin ordenar
     (argmax, argsort, sort, topk) y sin comparar un vector con su propio maximo,
     salvo el de la cadena en memoria L (``lg``), que elige el camino de ``largo``.
     """
@@ -567,6 +568,8 @@ def test_senales_sin_puesto_entre_los_16():
                                             "senales_prev_kernel")}
     cuerpos.update({n: _cuerpo(ref, n) for n in ("_fila_ref", "_caminos",
                                                  "_senales_ref")})
+    nue = RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo" / "corrector_nuevas.py"
+    cuerpos["senales_nuevas"] = _cuerpo(nue.read_text(), "senales_nuevas")
     for n, c in cuerpos.items():
         assert not re.search(r"arg(max|min|sort)|\bsort(ed)?\(|topk|\brank",
                              c), n

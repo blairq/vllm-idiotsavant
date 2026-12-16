@@ -22,7 +22,8 @@ Ciclo:
    frecuencia, presencia; la cuenta suma lo que el recorrido ya eligio antes de j),
    filtros (min_p por j, top_k, top_p sobre s'/T) y q = softmax(s'' / (T tau_j));
    parte de la capa en servicio (de cero sin capa en servicio); ``--filtro-gradiente``
-   y ``--mezcla`` entrenan gemelas con los mismos lotes (fila ``ciclo N gemelas``).
+   y ``--tope-gradiente`` entrenan las gemelas GF y GT (al engine va G0) con los
+   mismos lotes (fila ``ciclo N gemelas``).
    Con verificacion por bloque, sum_k min(p, q)
    es una aproximacion de la aceptacion real;
 4. compara en lo apartado la aceptacion esperada de los pesos nuevos contra la de
@@ -242,6 +243,7 @@ def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0) -> tuple[dict, int]
         "rep": m["rep"][r], "frec": m["frec"][r], "pres": m["pres"][r],
         "min_p": mp[r, j], "top_k": m["top_k"][r], "top_p": m["top_p"][r],
         "pedido": m["pedido"][r].astype(np.int64), "orden": d["orden"][r],
+        "fila": r.astype(np.int64),
         "ns": m["ns"][r],
         "version": m["version"][r], "j": j.astype(np.uint8),
         "tramo": m["tramo"][r, j], "G": tope,
@@ -260,10 +262,14 @@ def bytes_de(pos: dict) -> int:
 
 
 def z_base(pos: dict) -> np.ndarray:
-    """z [M, 16, ENTRADA] (senales, tramo y j uno-calientes) en float32."""
+    """z [M, 16, ENTRADA] (senales, tramo y j uno-calientes) en float32; con
+    ``pos["xn"]`` (solo fuera de linea, ``--nuevas``) esas columnas van al final."""
     M = len(pos["x"])
-    return FMT.entrada(pos["x"], np.broadcast_to(pos["tramo"][:, None], (M, K)),
-                       np.broadcast_to(pos["j"][:, None], (M, K)))
+    z = FMT.entrada(pos["x"], np.broadcast_to(pos["tramo"][:, None], (M, K)),
+                    np.broadcast_to(pos["j"][:, None], (M, K)))
+    if "xn" in pos:
+        z = np.concatenate([z, np.asarray(pos["xn"], np.float32)], -1)
+    return z
 
 
 def h_de(pos: dict) -> np.ndarray | None:
@@ -708,8 +714,9 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
     factor del lr de A y a; ``normalizar_estado``: A se entrena sobre h / RMS(h) y la
     escala se pliega al devolverla (r = relu(A h + a) sobre h crudo).
 
-    ``--filtro-gradiente``: ``ancho`` (en s/T) da la derivada de una mascara de los
-    filtros blanda y ``tope_pasa`` deja pasar la derivada del recorte hacia
+    ``ancho`` (``--filtro-gradiente``, en s/T) da la derivada de una mascara de los
+    filtros blanda y ``tope_pasa`` (``--tope-gradiente``) deja pasar la derivada del
+    recorte hacia
     adentro; el valor de q y de g no cambia. ``mezcla``: suma ``mezcla * (-sum_k p
     log q)`` con q sin filtrar (mismas posiciones y pesos). ``estado_fijo``: A y a
     no se entrenan; ``rf`` [M, E], r de todas las posiciones (``r_fijo``). Los
@@ -1232,22 +1239,25 @@ class Ciclo:
             rf = r_fijo(self.cand, datos)
             tiempos["convertir"] = time.perf_counter() - t1
         partida = self.cand
-        op0: dict = {}
-        ops = {"G0": op0}
+        mez = 0.0
+        if a.mezcla is not None:
+            # suelta, sin gemela: el mismo termino en todas las que se entrenan
+            if a.mezcla == "auto":
+                mz = mezcla_auto(partida, datos, a.lote, semilla, {},
+                                 normalizar_estado=a.estado_normalizar,
+                                 estado_fijo=a.estado_fijo, rf=rf)
+            else:
+                mz = {"alfa": float(a.mezcla), "fijo": True}
+            r["mezcla"] = mz
+            mez = mz["alfa"]
+        ops: dict = {"G0": {"mezcla": mez}}
         if a.filtro_gradiente:
             # el ancho de la relajacion, de la ventana con la g de la partida
             an = ancho_filtro(Pe, partida)
             r["filtro_ancho"] = an
-            ops["G1"] = {"ancho": an["ancho"], "tope_pasa": True}
-            if a.mezcla is not None:
-                if a.mezcla == "auto":
-                    mz = mezcla_auto(partida, datos, a.lote, semilla, ops["G1"],
-                                     normalizar_estado=a.estado_normalizar,
-                                     estado_fijo=a.estado_fijo, rf=rf)
-                else:
-                    mz = {"alfa": float(a.mezcla), "fijo": True}
-                r["mezcla"] = mz
-                ops["G2"] = dict(ops["G1"], mezcla=mz["alfa"])
+            ops["GF"] = {"ancho": an["ancho"], "mezcla": mez}
+        if a.tope_gradiente:
+            ops["GT"] = {"tope_pasa": True, "mezcla": mez}
         hists = {}
         for nom, op in ops.items():
             # las gemelas: mismo punto, mismos datos, pasos y semilla (mismos lotes)
@@ -1257,7 +1267,7 @@ class Ciclo:
                 a.lr_estado, a.estado_normalizar, ancho=op.get("ancho"),
                 tope_pasa=op.get("tope_pasa", False), mezcla=op.get("mezcla", 0.0),
                 estado_fijo=a.estado_fijo, rf=rf, tiempos=tiempos)
-        va = "G1" if "G1" in gemelas else "G0"
+        va = "G0"
         nuevo, hist = gemelas[va], hists[va]
         r["va_al_engine"] = va
         r["tiempos"] = {k: round(v, 2) for k, v in tiempos.items()}
@@ -1453,23 +1463,24 @@ class Ciclo:
                   + "/".join(str(x) for x in rc["usadas_d"]) + ")")
         rg = r.get("gemelas")
         if rg:
-            an, mz = r.get("filtro_ancho") or {}, r.get("mezcla")
-            an_txt = (f"ancho de la relajacion {an['ancho']:.3f} en s/T (desvio del "
-                      f"margen al corte de {an['n']} filtrados con p > 0 en lo que se "
-                      "entrena, con la g de la partida"
-                      + ("" if an.get("medido") else "; sin medida: 1") + ")")
+            an, mz = r.get("filtro_ancho"), r.get("mezcla")
+            an_txt = ("" if not an else
+                      f"GF: ancho de la relajacion {an['ancho']:.3f} en s/T (desvio "
+                      f"del margen al corte de {an['n']} filtrados con p > 0 en lo que "
+                      "se entrena, con la g de la partida"
+                      + ("" if an.get("medido") else "; sin medida: 1") + "); ")
             if mz is None:
-                mz_txt = "sin G2"
+                mz_txt = "sin mezcla"
             elif mz.get("fijo"):
-                mz_txt = f"ALFA {mz['alfa']:.4g} (dado)"
+                mz_txt = f"mezcla en todas ALFA {mz['alfa']:.4g} (dado)"
             else:
-                mz_txt = (f"ALFA {mz['alfa']:.4g} = {mz['fraccion']} x |grad A| "
-                          f"{mz['grad_a']:.3g} / |grad CE| {mz['grad_ce']:.3g} (en un "
-                          f"lote de la ventana, con la partida; A {mz['a']:.3f}, CE "
-                          f"{mz['ce']:.3f})")
-            _fila(f"ciclo {r['ciclo']} gemelas (con cola y pesos medidos, mismos "
-                  "lotes; G1 = G0 + derivada por el filtro y el tope, G2 = G1 + "
-                  f"mezcla): {an_txt}; {mz_txt}; "
+                mz_txt = (f"mezcla en todas ALFA {mz['alfa']:.4g} = {mz['fraccion']} "
+                          f"x |grad A| {mz['grad_a']:.3g} / |grad CE| "
+                          f"{mz['grad_ce']:.3g} (en un lote de la ventana, con la "
+                          f"partida; A {mz['a']:.3f}, CE {mz['ce']:.3f})")
+            _fila(f"ciclo {r['ciclo']} gemelas (mismos datos y lotes; GF = G0 + "
+                  "derivada por el filtro, GT = G0 + derivada por el tope): "
+                  f"{an_txt}{mz_txt}; "
                   + "; ".join(f"{k}: " + ", ".join(f"{c} {_ic_txt(x)}"
                                                    for c, x in d.items())
                               for k, d in rg["difs"].items())
@@ -1555,14 +1566,17 @@ def argumentos(argv=None):
                          "en A al devolverla) y, en una candidata nueva, A y a parten "
                          "de las E primeras direcciones principales de h en la ventana")
     ap.add_argument("--filtro-gradiente", action="store_true",
-                    help="entrena tambien la gemela G1: la derivada pasa por los "
-                         "filtros (mascara blanda, ancho medido en la ventana) y por "
-                         "el recorte hacia adentro; el valor de q y g no cambia; al "
-                         "engine va G1")
+                    help="entrena tambien la gemela GF = G0 con la derivada por los "
+                         "filtros (mascara blanda, ancho medido en la ventana); el "
+                         "valor de q no cambia; al engine va G0")
+    ap.add_argument("--tope-gradiente", action="store_true",
+                    help="entrena tambien la gemela GT = G0 con la derivada por el "
+                         "recorte hacia adentro; el valor de g no cambia; al engine "
+                         "va G0")
     ap.add_argument("--mezcla", default=None,
-                    help="ALFA (o auto: medido en la ventana) de la gemela G2 = G1 + "
-                         "ALFA * (-sum p log q) con q sin filtrar; pide "
-                         "--filtro-gradiente")
+                    help="ALFA (o auto: medido en la ventana): suma ALFA * (-sum p "
+                         "log q) con q sin filtrar a la perdida de todas las que se "
+                         "entrenan (sin gemela)")
     ap.add_argument("--estado-fijo", action="store_true",
                     help="formato 2: A y a quedan en las direcciones principales "
                          "(pide --estado-normalizar) y no se entrenan; r una vez "
@@ -1604,6 +1618,10 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
+    ap.add_argument("--nuevas", default=None,
+                    help="carpeta de captura (senales version 2): las senales "
+                         "candidatas N1..N5 (corrector_nuevas): cobertura, aporte al "
+                         "R2 de p - q0, tabla condicional y capas pareadas; termina")
     ap.add_argument("--filtro", default=None,
                     help="carpeta de captura: lo que cortan los filtros del borrador "
                          "(techo con el conjunto fijo, masa que las capas servidas "
@@ -1644,15 +1662,12 @@ def argumentos(argv=None):
     ap.add_argument("--prioridad", type=int, default=10,
                     help="nice del proceso (mas alto = menos prioridad)")
     a = ap.parse_args(argv)
-    if a.mezcla is not None:
-        if not a.filtro_gradiente:
-            ap.error("--mezcla pide --filtro-gradiente (G2 = G1 + mezcla)")
-        if a.mezcla != "auto":
-            try:
-                if float(a.mezcla) < 0:
-                    raise ValueError
-            except ValueError:
-                ap.error(f"--mezcla {a.mezcla!r}: un numero >= 0 o auto")
+    if a.mezcla is not None and a.mezcla != "auto":
+        try:
+            if float(a.mezcla) < 0:
+                raise ValueError
+        except ValueError:
+            ap.error(f"--mezcla {a.mezcla!r}: un numero >= 0 o auto")
     if a.estado_fijo and not a.estado_normalizar:
         ap.error("--estado-fijo pide --estado-normalizar (A y a en las direcciones "
                  "principales)")
@@ -2507,8 +2522,8 @@ def con_cola(Pe: dict, Pc: dict, w: np.ndarray) -> dict:
 
 
 def comparar_gemelas(gem: dict, Pa: dict) -> dict:
-    """Las gemelas en lo apartado verificado: cada una contra la anterior (G1 - G0,
-    G2 - G1) con IC95 por pedido, en total y por corte de j; y por gemela, la
+    """Las gemelas en lo apartado verificado: cada una contra la primera (GF - G0,
+    GT - G0) con IC95 por pedido, en total y por corte de j; y por gemela, la
     aceptacion, min(p, q) en los candidatos que el filtro deja afuera sin capa
     (q0 = 0), el % de posiciones con alguno de ellos adentro y el % de |g| en el
     tope."""
@@ -2532,7 +2547,7 @@ def comparar_gemelas(gem: dict, Pa: dict) -> dict:
             "tope": float((np.abs(g) >= Pa["G"][:, None]).mean()),
         }
     noms = list(gem)
-    for x, y in zip(noms[1:], noms[:-1]):
+    for x, y in ((x, noms[0]) for x in noms[1:]):
         d = {"todos": dif_pareada(acep[x], acep[y], ped)}
         for c, (lo, hi) in CORTES_J.items():
             m_ = (jj >= lo) & (jj <= hi)
@@ -2724,6 +2739,279 @@ def filtros(a, salida: pathlib.Path) -> dict:
     return r
 
 
+# --- --nuevas: senales candidatas nuevas (``corrector_nuevas``) --------------------
+NUEVAS_PARTE = 2048
+
+
+def _cn():
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from vivo import corrector_nuevas as CN
+
+    return CN
+
+
+def _x_base(x: np.ndarray, q0: np.ndarray) -> np.ndarray:
+    """[m, 16, F] de S + L1 + L2 (como ``Relacion.candidatos`` sin h)."""
+    lq0 = np.maximum(np.log(np.maximum(q0, 1e-30)), -30.0) / 10.0
+    cols = [_col(n) for n in (*S_CAND, *L1_CAND, *L2_CAND)]
+    return np.concatenate([lq0[..., None], x[..., cols].astype(np.float32)], -1)
+
+
+def _gram_y(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Centrados por posicion y aplanados a [m*16, F] y [m*16]."""
+    X = X - X.mean(1, keepdims=True)
+    y = y - y.mean(1, keepdims=True)
+    return X.reshape(-1, X.shape[-1]), y.reshape(-1)
+
+
+def tabla_marcas(p: np.ndarray, q0: np.ndarray, marcas: dict[str, np.ndarray],
+                 sel_pos: np.ndarray, sel_cand: np.ndarray | None = None) -> dict:
+    """Por marca [m, 16]: candidatos marcados (de los ``sel_cand``) en las
+    posiciones ``sel_pos``: fraccion, p media, q0 media, fraccion que son el de
+    mayor p de su posicion y fraccion de posiciones cuyo mayor p esta marcado."""
+    p = p[sel_pos].astype(np.float64)
+    q0 = q0[sel_pos].astype(np.float64)
+    sc = (np.ones(p.shape, bool) if sel_cand is None else sel_cand[sel_pos])
+    top = p == p.max(-1, keepdims=True)
+    imax = p.argmax(-1)
+    n = max(len(p), 1)
+    out = {"posiciones": int(len(p)), "candidatos": int(sc.sum())}
+    for g, mk in marcas.items():
+        mk = mk[sel_pos] & sc
+        c = max(float(mk.sum()), 1.0)
+        out[g] = {"frac_cand": float(mk.sum()) / max(float(sc.sum()), 1.0),
+                  "p": float((p * mk).sum()) / c, "q0": float((q0 * mk).sum()) / c,
+                  "es_mayor_p": float((top & mk).sum()) / c,
+                  "cubre_mayor_p": float(np.take_along_axis(mk, imax[:, None], -1)
+                                         .sum()) / n}
+    return out
+
+
+def _r2_nuevas(pos: dict, q0: np.ndarray, XN: np.ndarray, ent: np.ndarray,
+               ap: np.ndarray, semilla: int, n_ajuste: int = 60000) -> dict:
+    """R^2 de y = p - q0 por candidato (centrado por posicion) en lo apartado: S +
+    L1 + L2, mas todos los N, mas cada grupo, y todos menos cada grupo (ridge con
+    lam elegido en una particion por pedido del entrenamiento). Aporte de todos
+    (base contra base + N) y propio de cada grupo (base + N - Ni contra base + N),
+    diferencias pareadas por pedido del error por posicion, en total, por tramo y
+    por corte de j."""
+    CN = _cn()
+    rng = np.random.default_rng(semilla)
+    i_ent = np.flatnonzero(ent)
+    i_aj = np.sort(rng.choice(i_ent, min(n_ajuste, len(i_ent)), replace=False))
+    sub = _tomar(pos, i_aj)
+    f_in, v_in = _apartar_pedidos(sub, 0.2)
+    nb_ = 1 + len(S_CAND) + len(L1_CAND) + len(L2_CAND)
+    rb = np.arange(nb_)
+    rn = {g: nb_ + np.array(c) for g, c in CN.GRUPOS_N.items()}
+    todos_n = np.concatenate(list(rn.values()))
+    modelos = {"base": rb, "base+N": np.concatenate([rb, todos_n])}
+    for g in rn:
+        modelos[f"base+{g}"] = np.concatenate([rb, rn[g]])
+        modelos[f"base+N-{g}"] = np.concatenate(
+            [rb] + [rn[x] for x in rn if x != g])
+
+    def X_de(sl):
+        b = _tomar(pos, sl)
+        X = np.concatenate([_x_base(b["x"], q0[sl]), XN[sl]], -1)
+        return _gram_y(X, (b["p"] - q0[sl]).astype(np.float32))
+
+    G = {}
+    for nom, idx_ in (("f", i_aj[f_in]), ("v", i_aj[v_in])):
+        for i in range(0, len(idx_), NUEVAS_PARTE):
+            X, y = X_de(idx_[i:i + NUEVAS_PARTE])
+            G[nom] = _sumar(G.get(nom), _gram(X, y))
+    pesos = {}
+    for n, idx in modelos.items():
+        lam = _elegir(G["f"], G["v"], idx)
+        pesos[n] = (idx, _ridge(_sumar(G["f"], G["v"]), idx, lam), lam)
+    i_ap = np.flatnonzero(ap)
+    se = {n: [] for n in modelos}
+    sst = []
+    for i in range(0, len(i_ap), NUEVAS_PARTE):
+        sl = i_ap[i:i + NUEVAS_PARTE]
+        X, y = X_de(sl)
+        m = len(sl)
+        for n, (idx, w, _) in pesos.items():
+            se[n].append(((y - X[:, idx] @ w).reshape(m, K).astype(np.float64)
+                          ** 2).sum(-1))
+        sst.append((y.reshape(m, K).astype(np.float64) ** 2).sum(-1))
+    se = {n: np.concatenate(v) for n, v in se.items()}
+    sst = np.concatenate(sst)
+    ped = pos["pedido"][i_ap]
+    cortes = _cortes(np.asarray(pos["tramo"])[i_ap], np.asarray(pos["j"])[i_ap])
+    out: dict = {"lambdas": {n: v[2] for n, v in pesos.items()}, "r2": {},
+                 "aporte_todos": {}, "aporte_propio": {g: {} for g in rn},
+                 "aporte_solo": {g: {} for g in rn}}
+    for c, m_ in cortes.items():
+        if m_.sum() < 2:
+            continue
+        esc = max(sst[m_].mean(), 1e-30)
+        out["r2"][c] = {n: float(1 - se[n][m_].sum() / max(sst[m_].sum(), 1e-30))
+                        for n in modelos}
+        out["aporte_todos"][c] = dif_pareada(se["base"][m_] / esc,
+                                             se["base+N"][m_] / esc, ped[m_])
+        for g in rn:
+            out["aporte_propio"][g][c] = dif_pareada(
+                se[f"base+N-{g}"][m_] / esc, se["base+N"][m_] / esc, ped[m_])
+            out["aporte_solo"][g][c] = dif_pareada(
+                se["base"][m_] / esc, se[f"base+{g}"][m_] / esc, ped[m_])
+    return out
+
+
+def inicial_ext(semilla: int, oculta: int, extra: int) -> dict:
+    """``inicial`` de formato 1 con ``extra`` columnas mas en W1 (en cero): las
+    columnas comunes, iguales a las de la capa sin extras de la misma semilla."""
+    w = inicial(semilla, oculta)
+    if extra:
+        w["W1"] = np.concatenate(
+            [w["W1"], np.zeros((w["W1"].shape[0], extra), np.float32)], 1)
+    return w
+
+
+def _capas_nuevas(a, pos: dict, XN: np.ndarray, ent: np.ndarray, ap: np.ndarray,
+                  grupos: list[str]) -> dict:
+    """Entrenamiento fuera de linea pareado (misma particion, pasos, lotes y
+    semilla): la capa con las 17 senales contra 17 + todos los N y contra 17 + cada
+    grupo de ``grupos``; sin las opciones de gradiente (G0) y con la derivada por
+    el filtro (GF). Aceptacion esperada en lo apartado, diferencia pareada por
+    pedido contra la de 17 (total, tramo, j) y min(p, q) en los candidatos con q0 =
+    0."""
+    CN = _cn()
+    variantes = {"17": None, "17+N": tuple(range(len(CN.NUEVAS)))}
+    for g in grupos:
+        variantes[f"17+{g}"] = CN.GRUPOS_N[g]
+    base = {k: v for k, v in pos.items() if k != "xn"}
+
+    def con(cols, sel):
+        b = _tomar(base, sel)
+        if cols is not None:
+            b["xn"] = XN[sel][..., list(cols)]
+        return b
+
+    Pa0 = con(None, ap)
+    M = int(ap.sum())
+    fuera = ~np.isfinite(_filtrar_partes(Pa0, np.zeros((M, K), np.float32),
+                                         np.arange(M)))
+    pa = Pa0["p"].astype(np.float64)
+    ped = Pa0["pedido"]
+    cortes = _cortes(np.asarray(Pa0["tramo"]), np.asarray(Pa0["j"]))
+    an = ancho_filtro(con(None, ent), None)
+    out: dict = {"ancho_gf": an, "variantes": list(variantes)}
+    for modo in ("G0", "GF"):
+        acep, res = {}, {}
+        for nom, cols in variantes.items():
+            Pe_, Pa_ = con(cols, ent), con(cols, ap)
+            w0 = inicial_ext(a.semilla, a.oculta, 0 if cols is None else len(cols))
+            w, _ = entrenar(w0, Pe_, a.pasos, a.lote, a.lr, a.semilla,
+                            ancho=an["ancho"] if modo == "GF" else None)
+            g = g_de(w, Pa_)
+            q = np.exp(_filtrar_partes(Pa_, g, np.arange(M)).astype(np.float64))
+            acep[nom] = np.minimum(pa, q).sum(1)
+            res[nom] = {"aceptacion": float(acep[nom].mean()),
+                        "min_pq_filtrados": float(np.where(fuera, np.minimum(pa, q),
+                                                           0.0).sum(1).mean()),
+                        "con_rescate": float((fuera & (q > 0)).any(1).mean())}
+        for nom in variantes:
+            if nom == "17":
+                continue
+            res[nom]["contra_17"] = {
+                c: dif_pareada(acep[nom][m_], acep["17"][m_], ped[m_])
+                for c, m_ in cortes.items() if m_.sum() > 1}
+        out[modo] = res
+    return out
+
+
+def nuevas(a, salida: pathlib.Path) -> dict:
+    """``--nuevas DIR``: las senales N1..N5 sobre la captura (sin h): cobertura,
+    aporte al R^2 de p - q0 sobre S + L1 + L2, tabla condicional y capas pareadas
+    con y sin ellas."""
+    CN = _cn()
+    t0 = time.time()
+    lector = Lector(pathlib.Path(a.nuevas))
+    frs = []
+    while True:
+        nuevos_ = lector.nuevos(tope=1)
+        if not nuevos_:
+            break
+        for fr in nuevos_:
+            fr.pop(FMT.CAMPO_H, None)
+        frs.extend(nuevos_)
+    if not frs:
+        _fila(f"nuevas {a.nuevas}: sin fragmentos (salteados {lector.salteados}, "
+              f"de otra version de las senales {lector.otra_version})")
+        raise SystemExit(2)
+    d = juntar(frs)
+    pos, _ = posiciones(d, a.G)
+    M = len(pos["p"])
+    q0 = np.nan_to_num(np.exp(_filtrar_partes(pos, np.zeros((M, K), np.float32),
+                                              np.arange(M)).astype(np.float64)))
+    XN = CN.senales_nuevas(d, pos["fila"], pos["j"], pos["p"], q0, GRUPO_VIVO)
+    t_sen = time.time() - t0
+    ent, ap = _apartar_pedidos(pos, a.apartar)
+    r: dict = {"posiciones": M, "pedidos": int(len(np.unique(pos["pedido"]))),
+               "pedidos_apartados": int(len(np.unique(pos["pedido"][ap]))),
+               "apartadas": int(ap.sum()), "segundos_senales": round(t_sen, 1)}
+    act = {g: (XN[..., list(c)] != 0).any(-1) for g, c in CN.ACTIVA_N.items()}
+    r["cobertura"] = {g: {"posiciones": float(m_.any(-1).mean()),
+                          "candidatos": float(m_.mean())} for g, m_ in act.items()}
+    _fila(f"nuevas {a.nuevas}: {M} posiciones, {r['pedidos']} pedidos (apartados "
+          f"{r['pedidos_apartados']}, {r['apartadas']} posiciones); senales en "
+          f"{t_sen:.0f} s; cobertura (posiciones / candidatos con la senal activa) "
+          + ", ".join(f"{g} {100 * x['posiciones']:.1f} % / "
+                      f"{100 * x['candidatos']:.2f} %"
+                      for g, x in r["cobertura"].items()))
+    r["r2"] = _r2_nuevas(pos, q0, XN, ent, ap, a.semilla)
+    rr = r["r2"]
+    for c in CORTES_REL:
+        if c not in rr["r2"]:
+            continue
+        _fila(f"nuevas r2 ({c}): R2 de p - q0 en lo apartado S+L1+L2 "
+              f"{rr['r2'][c]['base']:.4f}, + N1..N5 {rr['r2'][c]['base+N']:.4f}; "
+              f"aporte de todos {_ic_txt(rr['aporte_todos'][c])}; propio "
+              + ", ".join(f"{g} {_ic_txt(rr['aporte_propio'][g][c])}"
+                          for g in CN.GRUPOS_N)
+              + "; solo (sobre S+L1+L2) "
+              + ", ".join(f"{g} {_ic_txt(rr['aporte_solo'][g][c])}"
+                          for g in CN.GRUPOS_N))
+    p = pos["p"]
+    otro = p.argmax(-1) != q0.argmax(-1)
+    r["tabla"] = {
+        "todas": tabla_marcas(p, q0, act, np.ones(M, bool)),
+        "mayor_p_no_es_mayor_q0": tabla_marcas(p, q0, act, otro),
+        "filtrados": tabla_marcas(p, q0, act, np.ones(M, bool), q0 == 0)}
+    for ctx, t in r["tabla"].items():
+        _fila(f"nuevas tabla ({ctx}; {t['posiciones']} posiciones, {t['candidatos']} "
+              "candidatos): " + "; ".join(
+                  f"{g} {100 * x['frac_cand']:.2f} % de los candidatos, p "
+                  f"{x['p']:.4f} q0 {x['q0']:.4f}, es el de mayor p "
+                  f"{100 * x['es_mayor_p']:.1f} %, cubre el mayor p "
+                  f"{100 * x['cubre_mayor_p']:.1f} %"
+                  for g, x in t.items() if isinstance(x, dict)))
+    con_aporte = [g for g in CN.GRUPOS_N
+                  if (rr["aporte_propio"][g].get("todos", {}).get("ic95") or
+                      (0, 0))[0] > 0]
+    r["capas"] = _capas_nuevas(a, pos, XN, ent, ap, con_aporte)
+    an = r["capas"]["ancho_gf"]
+    for modo in ("G0", "GF"):
+        res = r["capas"][modo]
+        _fila(f"nuevas capa {modo}"
+              + (f" (ancho {an['ancho']:.3f} en s/T, de {an['n']} filtrados)"
+                 if modo == "GF" else "")
+              + f": grupos con aporte propio {', '.join(con_aporte) or 'ninguno'}; "
+              + "; ".join(
+                  f"{n} aceptacion {x['aceptacion']:.4f}, min(p, q) en q0 = 0 "
+                  f"{x['min_pq_filtrados']:.4f}, con un filtrado adentro "
+                  f"{100 * x['con_rescate']:.1f} %"
+                  + ("" if "contra_17" not in x else
+                     " - 17: " + ", ".join(f"{c} {_ic_txt(v)}"
+                                           for c, v in x["contra_17"].items()))
+                  for n, x in res.items()))
+    r["segundos"] = round(time.time() - t0, 1)
+    (salida / "nuevas.json").write_text(json.dumps(r, indent=1, default=float))
+    return r
+
+
 def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
@@ -2760,6 +3048,8 @@ def main(argv=None) -> list[dict]:
         _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
               "--salida con una carpeta propia")
         raise SystemExit(2) from None
+    if a.nuevas:
+        return [nuevas(a, salida)]
     if a.filtro:
         return [filtros(a, salida)]
     if a.medir_cola:
