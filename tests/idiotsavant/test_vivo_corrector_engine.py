@@ -25,6 +25,18 @@ corrector uses on the CPU:
   walked matrix, bit for bit, in an engine with the state switched on.
 * ``test_format2_files_and_fragments``: format-2 weights and the optional ``h``
   capture field round-trip; a format-2 layer is refused without the state.
+* ``test_zero_last_layer_is_bitwise_identity``: a trained-shape layer with the
+  last layer at zero, in a work slot, gives the scores bit for bit; a batch row with
+  no request (``req_state`` -1) is left untouched.
+* ``test_light_capture_path``: proposal -> rejection log p -> verification ->
+  fragment, through ``CapturaLiviana`` (rank 0), with the walked row, neutral
+  sampling parameters, only live-group rows with something verified, and a failed
+  write that leaves no ``.parcial`` behind.
+* ``test_light_rejection_hook``: without the full capture, the rejection gives the
+  log p of the 16 candidates of each verified draft row.
+* ``test_trainer_bodies``: the bodies the live trainer sends go through the API
+  validator and the worker order; a file outside ``datos/t/borrador_vivo`` is
+  refused.
 * ``test_rotate_disk_cap``: orphan partial fragments are removed, the one being
   written is kept, and the oldest closed fragments go first until under the cap.
 
@@ -150,9 +162,17 @@ def _paso(seed: int, num_reqs: int = 4):
     grupo = torch.full((FILAS,), opciones.VIVO, dtype=torch.int32)
     grupo[1] = 1 - opciones.VIVO          # one request outside the live group
     vivo = types.SimpleNamespace(
+        minp_req=1.0 + torch.rand(FILAS, P, generator=g),
         tau_req=0.5 + torch.rand(FILAS, P, generator=g),
         tramo_req=torch.tensor([0, 1, 2, 1, 0], dtype=torch.int32),
         grupo_req=grupo)
+    # lo que deja el borrador fuera del grafo: candidatos, pares (f16) y lo propuesto
+    c3 = cand.reshape(num_reqs, P, K)
+    spec._q4_vivo["cand"] = c3.clone()
+    spec._q4_vivo["pares"] = scores.reshape(num_reqs, P, K, K).clone()
+    elegido = torch.randint(0, K, (num_reqs, P), generator=g)
+    spec.draft_tokens = c3.gather(2, elegido[:, :, None])[:, :, 0].clone()
+    spec._elegido = elegido
     return spec, vivo, cand, scores
 
 
@@ -188,8 +208,11 @@ def test_signals_kernel_matches_reference(oculta):
     torch.testing.assert_close(ker.x.float(), ref.x.float(), atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(ker.g.float(), ref.g.float(), atol=5e-3, rtol=5e-3)
     torch.testing.assert_close(o_ker, o_ref, atol=5e-3, rtol=1e-3)
-    # the request outside the live group (batch row 2 -> slot 1) is untouched
+    # the request outside the live group (batch row 2 -> slot 1) is untouched, and
+    # T = 0 (batch row 3 -> slot 3) gives the scores exactly with a layer loaded
     assert torch.equal(o_ker[2], scores.reshape(4, P, K, K)[2].float())
+    assert torch.equal(o_ker[3], scores.reshape(4, P, K, K)[3].float())
+    assert torch.equal(o_ref[3], scores.reshape(4, P, K, K)[3].float())
     # the layer moved the live rows
     assert not torch.equal(o_ker[0], scores.reshape(4, P, K, K)[0].float())
     assert float(ker.g.abs().max()) <= 3.0
@@ -352,3 +375,148 @@ def test_format2_files_and_fragments(tmp_path):
     back = F.leer_fragmento(d)
     assert np.array_equal(F.h_float32(back[F.CAMPO_H]), h.float().numpy())
     assert F.bytes_por_fila(H) - F.bytes_por_fila() == 2 * P * H
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+def test_zero_last_layer_is_bitwise_identity(kernels):
+    ref, ker = _par(50)
+    c = ker if kernels else ref
+    _anotar_pasos((c,), 51)
+    assert "rechazo" not in c.orden(_orden_cargar(F.cero(semilla=3, oculta=32), 1))
+    assert c.usar == 1
+    spec, vivo, cand, scores = _paso(52)
+    spec.sample_idx_mapping[2 * P:3 * P] = -1      # a batch row with no request
+    c.x.zero_()
+    c.g.fill_(1.0)
+    out = c.aplicar(spec, vivo, cand, scores, 4)
+    assert torch.equal(out, scores.reshape(4, P, K, K).float())
+    assert int(c.g[[0, 1, 3]].abs().max()) == 0
+    # the empty row: neither signals nor g written
+    assert int(c.x[2].abs().max()) == 0 and float(c.g[2].min()) == 1.0
+
+
+def _corrector_principal(tmp_path, monkeypatch, seed: int) -> Corrector:
+    from vllm.idiotsavant.vivo import corrector as C
+
+    monkeypatch.setenv("VLLM_Q4_VIVO_DIR", str(tmp_path / "corridas"))
+    monkeypatch.setattr(C.CapturaLiviana, "_escritor", lambda self: None)
+    c = Corrector(FILAS - 1, P, torch.device("cpu"), _cfg(), _memoria(seed),
+                  principal=True, H=H)
+    return c
+
+
+def test_light_capture_path(tmp_path, monkeypatch):
+    c = _corrector_principal(tmp_path, monkeypatch, 60)
+    cap = c.cap
+    assert cap.carpeta.is_dir()                       # from startup (A4)
+    _anotar_pasos((c,), 61)
+    assert "rechazo" not in c.orden(_orden_cargar(_pesos(16, 62), 4))
+    spec, vivo, cand, scores = _paso(63)
+    c.aplicar(spec, vivo, cand, scores, 4)
+    idx = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
+    cap.propuesto(spec, vivo, idx, None, None)
+    # rejection: one verified row per (request, j < P) with its log p
+    estado = idx.to(torch.int64).repeat_interleave(P)
+    paso = torch.arange(P).repeat(4)
+    lp = torch.randn(4 * P, K)
+    cap.rechazo(lp, estado, paso, torch.ones(4 * P, dtype=torch.bool))
+    smp = torch.randint(0, V, (4, P + 1), dtype=torch.int32)
+    ns = torch.tensor([3, 2, 4, 0], dtype=torch.int32)   # slot 3: nothing verified
+    pedidos = np.array([10, 12, 11, 13], np.int64)
+    cap.verificado(idx, idx.numpy(), smp, ns, pedidos, 7)
+    cap.cosechar()
+    filas = cap.cola.get_nowait()
+    # only the live group (slot 1 is control) with something verified (slot 3 not)
+    assert filas["meta"]["pedido"].tolist() == [10, 12]
+    m = filas["meta"]
+    assert m["ns"].tolist() == [3, 2] and m["paso"].tolist() == [7, 7]
+    assert m["version"].tolist() == [4, 4] and m["ranura"].tolist() == [1, 1]
+    assert np.allclose(m["tope"], 3.0) and np.allclose(m["rep"], 1.0)
+    assert np.all(m["top_k"] == 2 ** 24) and np.allclose(m["top_p"], 1.0)
+    assert np.allclose(m["min_p"], 0.0) and np.allclose(m["temp"], [0.7, 1.0])
+    for i, b in enumerate((0, 1)):                   # batch rows 0 and 1
+        # the walked index: the first candidate equal to the proposed token
+        c3 = spec._q4_vivo["cand"][b]
+        el = (c3 == spec.draft_tokens[b][:, None]).to(torch.int8).argmax(-1).numpy()
+        assert filas["idx"][i].tolist() == el.tolist()
+        fila = [0] + el[:-1].tolist()
+        for j in range(P):
+            s_ = c.s_srv[b, j, fila[j]].numpy()
+            assert np.array_equal(filas["s"][i, j], s_)
+            assert np.array_equal(filas["x"][i, j], c.x[b, j, fila[j]].numpy())
+            assert np.array_equal(filas["g"][i, j], c.g[b, j, fila[j]].numpy())
+        assert np.array_equal(filas["lp"][i], lp[b * P:(b + 1) * P].numpy())
+        n_ = int(ns[b])
+        assert filas["emit"][i, :n_].tolist() == smp[b, :n_].tolist()
+        assert (filas["emit"][i, n_:] == -1).all()
+    assert filas["pen_prompt"].dtype == np.uint8 and (filas["pen_prompt"] == 255).all()
+    # a failed write leaves no .parcial and the next one works (B6)
+    estorbo = cap.carpeta / f"{cap.fragmentos:06d}{F.PARCIAL}"
+    estorbo.mkdir()
+    with pytest.raises(FileExistsError):
+        cap._escribir([filas])
+    assert not estorbo.exists()
+    cap._escribir([filas])
+    back = F.leer_fragmento(F.fragmentos(cap.carpeta)[0])
+    for k in F.CAMPOS:
+        assert np.array_equal(back[k], filas[k], equal_nan=True), k
+    assert c.resumen()["captura"]["carpeta"] == str(cap.carpeta)
+
+
+def test_light_rejection_hook(tmp_path, monkeypatch):
+    from vllm.idiotsavant.vivo import control
+
+    c = _corrector_principal(tmp_path, monkeypatch, 70)
+    g = torch.Generator().manual_seed(71)
+    cache = torch.randint(0, 40, (FILAS, P, K), generator=g)
+    vivo = types.SimpleNamespace(
+        spec=types.SimpleNamespace(_cached_candidate_ids=cache), P=P, corr=c)
+    # two requests (slots 2 and 0): 3 and 2 draft rows plus the bonus row each
+    req_state = torch.tensor([2, 2, 2, 2, 0, 0, 0])
+    paso = torch.tensor([0, 1, 2, 3, 0, 1, 2])
+    cu = torch.tensor([0, 4, 7], dtype=torch.int32)
+    x = torch.randn(7, 50, generator=g)
+    control.Vivo._rechazo_corrector(vivo, x[:, :40], cu, req_state, paso)
+    ls = torch.log_softmax(x[:, :40], -1)
+    for fila, (r, j) in enumerate(zip(req_state.tolist(), paso.tolist(),
+                                      strict=True)):
+        esperado = ls[fila, cache[r, j]]
+        borr = j < (3 if r == 2 else 2)
+        if borr:
+            torch.testing.assert_close(c.cap.lp[r, j], esperado)
+    assert bool(torch.isnan(c.cap.lp[2, 3]).all())     # the bonus row: not written
+    assert bool(torch.isnan(c.cap.lp[0, 2]).all())
+
+
+def test_trainer_bodies(tmp_path, monkeypatch):
+    from vllm.idiotsavant.vivo import rutas
+
+    monkeypatch.setenv("VLLM_Q4_VIVO_DIR", str(tmp_path / "corridas"))
+    _, c = _par(80)
+    ruta = tmp_path / "entrenos" / "v5.safetensors"
+    ruta.parent.mkdir()
+    pw = _pesos(16, 81)
+    sha = F.escribir_pesos(ruta, pw, 5)
+    prueba = {"nueva": 0.52, "anterior": 0.48, "filas": 120, "margen": 0.01}
+    cuerpos = [{"ranura": 1, "version": 5, "archivo": str(ruta), "sha256": sha,
+                "prueba": prueba},
+               {"usar": 1},
+               {"descartado": {**prueba, "version": 6}}]
+    for cuerpo in cuerpos:
+        o = rutas._validar_corrector(cuerpo)
+        r = c.orden(o)
+        assert "rechazo" not in r, (cuerpo, r)
+    assert c.usar == 1 and c.ranuras[1]["version"] == 5
+    assert c.ranuras[1]["prueba"] == prueba and c.descartados == 1
+    np.testing.assert_array_equal(c.W1[1, :16, :F.ENTRADA].numpy(), pw["W1"])
+    # wrong version or sha, a slot that is not the free one, a file outside
+    with pytest.raises(ValueError):
+        rutas._validar_corrector({**cuerpos[0], "version": 9})
+    with pytest.raises(ValueError):
+        rutas._validar_corrector({**cuerpos[0], "sha256": "0" * 64})
+    assert "rechazo" in c.orden(rutas._validar_corrector(cuerpos[0]))  # 1 in service
+    afuera = tmp_path.parent / f"{tmp_path.name}_afuera.safetensors"
+    F.escribir_pesos(afuera, pw, 5)
+    with pytest.raises(ValueError):
+        rutas._validar_corrector({**cuerpos[0], "archivo": str(afuera)})
+    afuera.unlink()

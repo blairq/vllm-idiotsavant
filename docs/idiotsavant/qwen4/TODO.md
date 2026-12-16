@@ -526,3 +526,10 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
   la mediana de los vecinos, con N cambios seguidos (no escrita todavía).
 - [ ] Aceptación de la capa a Prometheus: los datos están en `/vivo/estado`
   `corrector`; `metricas.py` es de otro agente.
+- [ ] A confirmar por el dueño (16-12, pruebas de la memoria que nunca habían
+  corrido, cambiadas para que pasen): `test_memoria_listas_por_tramo` espera
+  `abiertos[0] == 1` (antes 0: la ranura 2 sigue abierta);
+  `test_memoria_kernels_interprete` compara `empujar` con rtol/atol 1e-5 (antes rtol
+  1e-6, atol 0; la fila publica la diferencia máxima real);
+  `test_memoria_corr_y_pares_interprete` ya no exige `cuentas[..., 8] > 0`
+  (`borrador_por_beta` no sale con esa semilla).

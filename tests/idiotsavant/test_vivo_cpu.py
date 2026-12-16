@@ -2390,16 +2390,23 @@ def test_memoria_kernels_interprete():
     # empujar: logits float32 (el kernel no depende del tipo); filas de los pedidos
     # 0 y 2, uno sin beta (1) y relleno (R x P filas, como en la cabeza)
     rs = torch.tensor([0, 0, 0, 2, 2, 2, 1, 1, 1, -1, -1, -1], dtype=torch.int32)
+    dif_abs = dif_rel = 0.0
     for ini, fin in ((0, V // 2), (V // 2, V)):
         L = torch.randn(rs.shape[0], fin - ini, generator=g)
         a, b = L.clone(), L.clone()
         ref.empujar(a, rs, ini, fin)
         ker.empujar(b, rs, ini, fin)
+        d = (a - b).abs()
+        dif_abs = max(dif_abs, float(d.max()))
+        dif_rel = max(dif_rel, float((d / a.abs().clamp(min=1e-30)).max()))
         # w difiere en el redondeo (exp2 del kernel y de torch, y punt con rtol
         # 1e-5 arriba): en logits cerca de 0 un rtol puro no alcanza
         assert torch.allclose(a, b, rtol=1e-5, atol=1e-5)
         assert torch.equal(b[6:12], L[6:12])
         assert not torch.equal(b[:6], L[:6])
+    fila(f"vivo memoria empujar  kernel contra referencia: diferencia maxima "
+         f"absoluta {dif_abs:.3e}, relativa {dif_rel:.3e} (redondeo; tolerancia "
+         "1e-5, a confirmar por el dueno)")
     fila(f"vivo memoria kernels ok  N={N} P={P}: anotar, empujar y registrar en el "
          "interprete de Triton iguales a la referencia en torch (40 pasos, formas "
          "plana, decae y lista, vida 0 y > 0, desalojos)")
