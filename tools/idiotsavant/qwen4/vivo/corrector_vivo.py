@@ -569,7 +569,8 @@ def diagnostico(nuevo: dict, servida: dict | None, Pe: dict, Pa: dict,
             "por_tramo": por_tramo, "entrenado": ent, "apartado": apa,
             "mejora_entrenado": mej_e, "mejora_apartado": mej_a,
             "brecha": mej_e - mej_a} | ({} if ref is None else {
-        "contra_referencia": dif_pareada(a_new, aceptacion_por_partes(ref, Pa),
+        "contra_referencia": dif_pareada(a_new, aceptacion_por_partes(
+            ref, dict(Pa, G=Pa["G_captura"]) if "G_captura" in Pa else Pa),
                                          Pa["pedido"])
         | {"posiciones": int(len(a_new))}})
 
@@ -805,6 +806,10 @@ class Ciclo:
         nuevas = 0
         for f in frs:
             pos, sp = posiciones(juntar([f]), self.G)
+            if self.a.tope_forzado:
+                # el G de la capa nueva; la referencia se evalua con el capturado
+                pos["G_captura"] = pos["G"]
+                pos["G"] = np.full_like(pos["G"], self.a.tope_forzado)
             self.sin_pedido += sp
             self.bloques.append((len(f["meta"]), pos))
             self.n += len(f["meta"])
@@ -1097,6 +1102,10 @@ def argumentos(argv=None):
                          "el diagnostico da la diferencia pareada en lo apartado")
     ap.add_argument("--G", type=float, default=G_DEFECTO,
                     help="recorte de g si ni la fila ni el engine traen el suyo")
+    ap.add_argument("--tope-forzado", type=float, default=None,
+                    help="fuera de linea: entrena y evalua la capa nueva con este "
+                         "recorte G en lugar del de la captura (la referencia, con el "
+                         "capturado)")
     ap.add_argument("--semilla", type=int, default=0)
     ap.add_argument("--desde-cero", action="store_true",
                     help="no partir de la capa en servicio")
@@ -1293,6 +1302,8 @@ def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
 
+    if a.tope_forzado is not None and not (a.fragmentos and a.tope_forzado > 0):
+        raise SystemExit("--tope-forzado es solo fuera de linea y > 0")
     if a.cruzado and not a.fragmentos:
         raise SystemExit("--cruzado es solo fuera de linea (--fragmentos)")
     if a.cruzado:
@@ -1330,7 +1341,9 @@ def main(argv=None) -> list[dict]:
     if a.fragmentos:
         lector = Lector(pathlib.Path(a.fragmentos))
         ciclo = Ciclo(a, salida, None)
-        _fila(f"fuera de linea: {a.fragmentos}; salida {salida}")
+        _fila(f"fuera de linea: {a.fragmentos}; salida {salida}"
+              + (f"; tope forzado {a.tope_forzado:g} (la referencia con el de la "
+                 "captura)" if a.tope_forzado else ""))
         while True:
             frs = lector.nuevos(tope=a.cada)
             if not frs:
