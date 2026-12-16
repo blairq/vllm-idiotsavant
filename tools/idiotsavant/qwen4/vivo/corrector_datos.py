@@ -109,6 +109,8 @@ from vivo import leer  # noqa: E402
 ESPECIALES = 248044     # = vllm/idiotsavant/vivo/opciones.py ESPECIALES
 K = 16
 NINGUNO = K
+LARGO_MAX = 8         # largo de coincidencia: tope (8 = 8 o mas)
+VENTANA_LARGO = 1024  # ventana de la lista del engine
 CAPTURAS = ("20261215-210031", "20261216-010658", "20261216-014412",
             "20261216-015921")
 # lo que se lee de cada captura (sin h5: no hace falta y pesa 28 KB por fila)
@@ -127,6 +129,8 @@ CAMPOS = {
     "captura": ((), np.uint8), "n_prop": ((), np.uint8), "n_acept": ((), np.uint8),
     "prop": ((), np.int8),
     "par": ((K,), np.float32),
+    "largo": ((K,), np.int8), "largo_v": ((K,), np.int8),
+    "largo_x": ((), np.int8), "largo_xv": ((), np.int8),
 }
 
 
@@ -250,6 +254,52 @@ def recorrer_pedido(filas: np.ndarray, m, emit: np.ndarray, cand: np.ndarray,
             np.asarray(fuente, np.int64).reshape(-1, 2))
 
 
+def largos(texto: np.ndarray, t_q: np.ndarray, cands: np.ndarray,
+           n_max: int = LARGO_MAX, ventana: int = VENTANA_LARGO):
+    """Largo de coincidencia por consulta y candidato, exacto (sin hash).
+
+    Para la consulta q (el token en la posicion ``t_q[q]`` del texto) y el candidato
+    k, L = el mayor n <= ``n_max`` tal que ``texto[t-n:t]`` seguido de k ya aparecio
+    como secuencia contigua con k en una posicion < t (solo texto anterior); 0 si k
+    nunca vino despues de ``texto[t-1]``. ``Lv``: lo mismo con k a lo sumo
+    ``ventana`` tokens antes de t.
+
+    Args:
+        texto: [T] tokens del pedido (todo lo emitido, especiales incluidos).
+        t_q: [Q] posicion de cada consulta (0 <= t < T).
+        cands: [Q, C] candidatos de cada consulta.
+
+    Returns:
+        (L, Lv) [Q, C] int8.
+    """
+    T = [int(v) for v in texto]
+    Q, C = cands.shape
+    L = np.zeros((Q, C), np.int8)
+    Lv = np.zeros((Q, C), np.int8)
+    tabla: list[dict] = [{} for _ in range(n_max + 1)]
+    hecho = 0
+    cl = cands.tolist()
+    for q in np.argsort(t_q, kind="stable").tolist():
+        t = int(t_q[q])
+        while hecho < t:
+            i, tok = hecho, T[hecho]
+            for n in range(1, min(n_max, i) + 1):
+                tabla[n].setdefault(tuple(T[i - n:i]), {})[tok] = i
+            hecho += 1
+        cs = cl[q]
+        for n in range(1, min(n_max, t) + 1):
+            dd = tabla[n].get(tuple(T[t - n:t]))
+            if dd is None:
+                break
+            for c, k in enumerate(cs):
+                i = dd.get(k)
+                if i is not None:
+                    L[q, c] = n
+                    if t - i <= ventana:
+                        Lv[q, c] = n
+    return L, Lv
+
+
 def puntaje_sin(pares_prev, mb, flag, n, rep, frec, pres, punt_reg, tau_j, usa_reg):
     """(s_sin, emp_serv, diferencia del autocontrol) [R, K] (ver el docstring)."""
     s_con = B.penalizar(pares_prev, flag, n, rep, frec, pres)
@@ -295,6 +345,10 @@ def armar_captura(c: leer.Corrida, ic: int, a, cuentas: Counter,
            "veces": np.zeros((R, P, K), np.uint16),
            "d": np.full((R, P, K), -1, np.int32), "qwen": np.zeros((R, P, K), bool),
            "sig": np.full((R, P, K), -1, np.int64)}
+    for k_ in ("largo", "largo_v"):
+        sen[k_] = np.zeros((R, P, K), np.int8)
+    for k_ in ("largo_x", "largo_xv"):
+        sen[k_] = np.zeros((R, P), np.int8)
     sig_a = np.full(R, -1, np.int64)
     for grupo in np.split(orden, cortes):
         if not len(grupo):
@@ -338,6 +392,16 @@ def armar_captura(c: leer.Corrida, ic: int, a, cuentas: Counter,
             hay = t < len(texto)
             x[us[hay], j] = texto[t[hay]]
             src[us[hay], j] = fuente[t[hay]]
+        # largo de coincidencia de los 16 y del token real (texto anterior)
+        tq = an[:, None] + 1 + np.arange(P)[None]
+        rr, jj_ = np.nonzero((tq >= 0) & (tq < len(texto)))
+        if len(rr):
+            tt = tq[rr, jj_]
+            cs = np.concatenate([cand[us[rr], jj_], texto[tt][:, None]], 1)
+            L_, Lv_ = largos(texto, tt, cs)
+            ur = us[rr]
+            sen["largo"][ur, jj_], sen["largo_v"][ur, jj_] = L_[:, :K], Lv_[:, :K]
+            sen["largo_x"][ur, jj_], sen["largo_xv"][ur, jj_] = L_[:, K], Lv_[:, K]
     filas = np.flatnonzero(usar)
     cuentas["filas_usadas"] += len(filas)
     greedy = m["temp"][filas] == 0
@@ -426,6 +490,8 @@ def _posiciones(lote, c, ic, filas, x, src, sen, sig_a, exacto, cuentas, autoc):
         "logp_x": lpx[r, j], "fila": f_.astype(np.int64) + ic * 100_000_000,
         "pedido": pedido, "captura": np.full(len(r), ic), "n_prop": n_prop[r],
         "n_acept": n_ac[r], "prop": prop[r, j], "par": par[r, j],
+        "largo": sen["largo"][f_, j], "largo_v": sen["largo_v"][f_, j],
+        "largo_x": sen["largo_x"][f_, j], "largo_xv": sen["largo_xv"][f_, j],
     }
     return {k: np.asarray(v).astype(CAMPOS[k][1]) for k, v in out.items()}
 
@@ -470,24 +536,9 @@ def resumir(dat: dict[str, np.ndarray], capturas: list[str], cuentas: Counter,
     return res
 
 
-def main(argv=None) -> None:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--salida", required=True, help="carpeta del conjunto")
-    ap.add_argument("--base", default=None, help="carpeta de las corridas "
-                    "(por defecto la de informe.base_corridas)")
-    ap.add_argument("--capturas", default=",".join(CAPTURAS))
-    ap.add_argument("--n-lista", type=int, default=512,
-                    help="palabras distintas de la lista (como VLLM_Q4_VIVO_MEMORIA_N)")
-    ap.add_argument("--min-tokens", type=int, default=100)
-    ap.add_argument("--incluir-inexactos", action="store_true")
-    a = ap.parse_args(argv)
-    from vivo.informe import base_corridas
-
-    base = pathlib.Path(a.base) if a.base else base_corridas()
-    capturas = [x for x in a.capturas.split(",") if x]
-    sal = pathlib.Path(a.salida)
-    sal.mkdir(parents=True, exist_ok=True)
-    t0 = time.time()
+def armar(base: pathlib.Path, capturas: list[str], a):
+    """(conjunto, cuentas, autocontrol) de las ``capturas`` con las opciones ``a``
+    (``n_lista``, ``min_tokens``, ``incluir_inexactos``)."""
     partes: list[dict] = []
     cuentas: Counter = Counter()
     autoc: list = []
@@ -505,7 +556,33 @@ def main(argv=None) -> None:
     if not partes:
         raise SystemExit("ninguna posicion")
     dat = {k: np.concatenate([p[k] for p in partes]) for k in CAMPOS}
-    ac = np.concatenate(autoc) if autoc else np.zeros(0)
+    return dat, cuentas, (np.concatenate(autoc) if autoc else np.zeros(0))
+
+
+def opciones(ap: argparse.ArgumentParser) -> None:
+    """Opciones de que capturas y pedidos entran (compartidas con corrector_largos)."""
+    ap.add_argument("--base", default=None, help="carpeta de las corridas "
+                    "(por defecto la de informe.base_corridas)")
+    ap.add_argument("--capturas", default=",".join(CAPTURAS))
+    ap.add_argument("--n-lista", type=int, default=512,
+                    help="palabras distintas de la lista (como VLLM_Q4_VIVO_MEMORIA_N)")
+    ap.add_argument("--min-tokens", type=int, default=100)
+    ap.add_argument("--incluir-inexactos", action="store_true")
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--salida", required=True, help="carpeta del conjunto")
+    opciones(ap)
+    a = ap.parse_args(argv)
+    from vivo.informe import base_corridas
+
+    base = pathlib.Path(a.base) if a.base else base_corridas()
+    capturas = [x for x in a.capturas.split(",") if x]
+    sal = pathlib.Path(a.salida)
+    sal.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    dat, cuentas, ac = armar(base, capturas, a)
     res = resumir(dat, capturas, cuentas, ac)
     res.update({"capturas": capturas, "n_lista": a.n_lista,
                 "min_tokens": a.min_tokens, "incluir_inexactos": a.incluir_inexactos,

@@ -276,6 +276,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "vivo_corrector_entrenar": Herramienta("vivo/corrector_entrenar.py", False,
                                            "borrador vivo: entrena y evalua el "
                                            "corrector de candidatos (CPU)"),
+    "vivo_corrector_largos": Herramienta("vivo/corrector_largos.py", False,
+                                         "borrador vivo: conteo de coincidencias "
+                                         "por largo sobre las capturas (CPU)"),
 }
 
 

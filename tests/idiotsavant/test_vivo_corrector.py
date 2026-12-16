@@ -143,6 +143,12 @@ def test_dataset_rows():
     assert d["qwen"][6, 4] and d["veces"][6, 2] == 1
     # pair term of the selector: pares - unario (both carry the push), zero here
     assert np.array_equal(d["par"], np.zeros_like(d["par"]))
+    # match length: text 101 105 101 102 ...; row 1 j 1 (after 101): only 105
+    # ever followed 101 before, so L = 1 for candidate 105 and 0 for the rest
+    want_l = np.zeros(K, np.int8)
+    want_l[5] = 1
+    assert np.array_equal(d["largo"][4], want_l) and d["largo_x"][4] == 0
+    assert not d["largo"][3].any() and not d["largo"][0].any()
     # p registered only on the verified prefix
     assert np.isnan(d["cand_lp"][2]).all() and np.isfinite(d["cand_lp"][0]).all()
 
@@ -339,6 +345,35 @@ def test_main_runs_position_layers(tmp_path):
     pr = inf["particiones"]["a_a_resto"]["primero"]
     assert pr["cota/todos"]["todas"]["exactitud"] == 1.0
     assert pr[u + "_p12b/todos"]["todas"]["n"] > 0
+
+
+def test_match_length_by_hand():
+    """L only looks at earlier text; the window keeps only recent occurrences."""
+    texto = np.array([1, 2, 3, 9, 1, 2, 3, 4, 1, 2, 3])
+    L, Lv = CD.largos(texto, np.array([10, 7, 8]),
+                      np.array([[9, 4, 3], [9, 1, 4], [1, 9, 4]]), ventana=5)
+    # t = 10 (context 4 1 2): 3 followed (1, 2) before, (4, 1, 2) never
+    assert L[0].tolist() == [0, 0, 2]
+    # t = 7 (context 9 1 2 3): 9 followed (1, 2, 3) at 3, 4 tokens back
+    assert L[1].tolist() == [3, 0, 0] and Lv[1].tolist() == [3, 0, 0]
+    # t = 8 (context ... 4): 4 had never been followed before t = 8
+    assert not L[2].any()
+    L2, Lv2 = CD.largos(np.append(texto, 0), np.array([11]),
+                        np.array([[9, 4, 5]]), ventana=5)
+    assert L2[0].tolist() == [3, 3, 0] and Lv2[0].tolist() == [0, 3, 0]
+
+
+def test_match_length_counts(tmp_path):
+    """The counting tool runs end to end and every stored successor has L >= 1."""
+    from vivo import corrector_largos as CL
+
+    run, _, _ = _synthetic_run()
+    args = types.SimpleNamespace(min_tokens=1, incluir_inexactos=False, n_lista=3)
+    d = CD.armar_captura(run, 0, args, __import__("collections").Counter(), [])
+    out = CL.contar(d, ["a"])
+    x = out["a todos j0"]
+    assert x["control_l1"]["suc_sin_L1"] == 0
+    assert sum(r["n"] for r in x["precision"].values()) == x["posiciones"]
 
 
 def test_fill_rule_by_hand():
