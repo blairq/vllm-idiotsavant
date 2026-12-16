@@ -1469,7 +1469,7 @@ def _con_intercepto(X: np.ndarray) -> np.ndarray:
     return np.concatenate([X, np.ones((len(X), 1), X.dtype)], -1)
 
 
-def _ajuste_pos(Xf, yf, Xv, yv, Xa, ya):
+def _ajuste_pos(Xf, yf, Xv, yv, Xa):
     """Ridge con intercepto (sin penalizar el intercepto: columnas centradas con las
     medias del ajuste); lam elegido en la particion interna. Devuelve la prediccion
     en lo apartado."""
