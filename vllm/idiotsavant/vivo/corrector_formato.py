@@ -32,7 +32,10 @@ import numpy as np
 K = 16                 # candidatos por posicion
 P = 7                  # posiciones del borrador (7 tokens por paso)
 NT = 3                 # tramos: pensamiento, respuesta, herramienta
-OCULTA = 16            # unidades de la capa oculta
+OCULTA = 16            # unidades de la capa oculta por defecto (las de cero())
+OCULTA_MAX = 256       # tope del arranque (VLLM_Q4_VIVO_CORRECTOR_OCULTA, 64 por
+                       # defecto): una capa de oculta <= la del arranque entra en
+                       # una ranura rellenada con ceros (w2 = 0 no aporta)
 LARGO_MAX = 8          # largo de coincidencia: tope
 
 SENALES_VIVO = (
@@ -98,8 +101,13 @@ CAMINO = ("j >= 1: la fila (j, prev = p) es exacta en p; lo anterior a p es el c
           "emitidos + c*_0 .. c*_{j-2} + cand[j - 1, p]")
 
 # --- pesos ---------------------------------------------------------------------------
-PESOS = {"W1": (OCULTA, ENTRADA), "b1": (OCULTA,), "w2": (OCULTA,), "b2": (1,)}
-PESOS_MAX_BYTES = 64 << 10
+def formas(oculta: int) -> dict[str, tuple[int, ...]]:
+    """Formas de los pesos de una capa con ``oculta`` unidades."""
+    return {"W1": (oculta, ENTRADA), "b1": (oculta,), "w2": (oculta,), "b2": (1,)}
+
+
+PESOS = formas(OCULTA)      # nombres y formas por defecto
+PESOS_MAX_BYTES = 256 << 10
 
 
 def entrada(x: np.ndarray, tramo: np.ndarray, j: np.ndarray) -> np.ndarray:
@@ -117,20 +125,26 @@ def g(pesos: dict[str, np.ndarray], z: np.ndarray) -> np.ndarray:
     return h @ pesos["w2"] + pesos["b2"][0]
 
 
-def cero(semilla: int = 0, escala: float = 0.1) -> dict[str, np.ndarray]:
+def cero(semilla: int = 0, escala: float = 0.1,
+         oculta: int = OCULTA) -> dict[str, np.ndarray]:
     """Pesos iniciales: la ultima capa en cero (g = 0, el borrador de siempre) y la
     primera al azar chica (para que el entrenamiento pueda moverla)."""
     r = np.random.default_rng(semilla)
-    return {"W1": (r.standard_normal(PESOS["W1"]) * escala / np.sqrt(ENTRADA))
+    f = formas(oculta)
+    return {"W1": (r.standard_normal(f["W1"]) * escala / np.sqrt(ENTRADA))
             .astype(np.float32),
-            "b1": np.zeros(PESOS["b1"], np.float32),
-            "w2": np.zeros(PESOS["w2"], np.float32),
-            "b2": np.zeros(PESOS["b2"], np.float32)}
+            "b1": np.zeros(f["b1"], np.float32),
+            "w2": np.zeros(f["w2"], np.float32),
+            "b2": np.zeros(f["b2"], np.float32)}
 
 
-def metadatos(version: int) -> dict[str, str]:
+def oculta_de(pesos: dict[str, np.ndarray]) -> int:
+    return int(np.asarray(pesos["W1"]).shape[0])
+
+
+def metadatos(version: int, oculta: int = OCULTA) -> dict[str, str]:
     return {"senales": ",".join(SENALES_VIVO), "contexto": f"tramo{NT},j{P}",
-            "P": str(P), "oculta": str(OCULTA), "version": str(int(version))}
+            "P": str(P), "oculta": str(int(oculta)), "version": str(int(version))}
 
 
 def escribir_pesos(ruta: str | pathlib.Path, pesos: dict[str, np.ndarray],
@@ -141,7 +155,7 @@ def escribir_pesos(ruta: str | pathlib.Path, pesos: dict[str, np.ndarray],
 
     validar_pesos(pesos)
     datos = save({k: np.ascontiguousarray(pesos[k], np.float32) for k in PESOS},
-                 metadata=metadatos(version))
+                 metadata=metadatos(version, oculta_de(pesos)))
     ruta = pathlib.Path(ruta)
     tmp = ruta.with_name(ruta.name + ".tmp")
     tmp.write_bytes(datos)
@@ -149,21 +163,32 @@ def escribir_pesos(ruta: str | pathlib.Path, pesos: dict[str, np.ndarray],
     return hashlib.sha256(datos).hexdigest()
 
 
-def validar_pesos(pesos: dict[str, np.ndarray]) -> None:
+def validar_pesos(pesos: dict[str, np.ndarray],
+                  oculta_max: int = OCULTA_MAX) -> int:
+    """Claves, formas (oculta de 1 a ``oculta_max``) y valores finitos; devuelve la
+    oculta."""
     if set(pesos) != set(PESOS):
         raise ValueError(f"pesos: claves {sorted(pesos)}; van {sorted(PESOS)}")
-    for k, forma in PESOS.items():
+    w1 = np.asarray(pesos["W1"])
+    if w1.ndim != 2:
+        raise ValueError(f"pesos: W1 {w1.shape}; va (oculta, {ENTRADA})")
+    h = int(w1.shape[0])
+    if not 1 <= h <= oculta_max:
+        raise ValueError(f"pesos: oculta {h}; va de 1 a {oculta_max}")
+    for k, forma in formas(h).items():
         a = np.asarray(pesos[k])
         if a.shape != forma:
             raise ValueError(f"pesos: {k} {a.shape}; va {forma}")
         if not np.isfinite(a).all():
             raise ValueError(f"pesos: {k} con valores no finitos")
+    return h
 
 
-def leer_pesos(datos: bytes) -> dict:
+def leer_pesos(datos: bytes, oculta_max: int = OCULTA_MAX) -> dict:
     """De los bytes de un safetensors: ``{"pesos": {..float32..}, "version",
-    "sha256"}``; ``ValueError`` con el motivo si no sirve (claves, formas, tipo,
-    metadatos distintos de ``metadatos``, valores no finitos)."""
+    "oculta", "sha256"}``; ``ValueError`` con el motivo si no sirve (claves, formas,
+    tipo, oculta > ``oculta_max``, metadatos distintos de ``metadatos``, valores no
+    finitos)."""
     from safetensors.numpy import load
 
     if not 0 < len(datos) <= PESOS_MAX_BYTES:
@@ -178,17 +203,18 @@ def leer_pesos(datos: bytes) -> dict:
     for k in PESOS:
         if k in t and t[k].dtype != np.float32:
             raise ValueError(f"pesos: {k} en {t[k].dtype}; va float32")
-    validar_pesos(t)
+    h = validar_pesos(t, oculta_max)
     try:
         version = int(meta.get("version", ""))
     except ValueError:
         raise ValueError("pesos: metadato version ausente o no entero") from None
-    esperado = metadatos(version)
+    esperado = metadatos(version, h)
     for k, v in esperado.items():
         if meta.get(k) != v:
             raise ValueError(f"pesos: metadato {k} {meta.get(k)!r}; va {v!r}")
     return {"pesos": {k: np.asarray(t[k], np.float32) for k in PESOS},
-            "version": version, "sha256": hashlib.sha256(datos).hexdigest()}
+            "version": version, "oculta": h,
+            "sha256": hashlib.sha256(datos).hexdigest()}
 
 
 # --- captura liviana ------------------------------------------------------------------
