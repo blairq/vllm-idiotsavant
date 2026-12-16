@@ -117,6 +117,7 @@ TANDAS: dict[str, tuple[str, ...]] = {
                         "test_huella_27b.py", "test_todas_las_llaves_q4_cpu.py"),
     "vivo": ("test_vivo_cpu.py", "test_vivo_exactos_cpu.py"),
     "vivo_estadistico": ("test_vivo_estadisticos_cpu.py",),
+    "vivo_corrector": ("test_vivo_corrector.py",),
 }
 
 
@@ -269,6 +270,12 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "vivo_sintetica": Herramienta("vivo/sintetica.py", False,
                                   "borrador vivo: corrida sintetica con el formato "
                                   "real"),
+    "vivo_corrector_datos": Herramienta("vivo/corrector_datos.py", False,
+                                        "borrador vivo: conjunto del corrector de "
+                                        "candidatos desde capturas de nivel 1"),
+    "vivo_corrector_entrenar": Herramienta("vivo/corrector_entrenar.py", False,
+                                           "borrador vivo: entrena y evalua el "
+                                           "corrector de candidatos (CPU)"),
 }
 
 

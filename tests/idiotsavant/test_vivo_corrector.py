@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU tests for the draft candidate corrector (DFlash2-plus stage 2).
+
+Synthetic data with known answers:
+
+* ``test_list_signals``: the per-request list (LRU of N distinct tokens, special
+  tokens skipped) gives the expected in-list flag, count, distance, Qwen4 flag and
+  successor.
+* ``test_dataset_rows``: a three-step request through ``armar_captura`` yields the
+  expected positions, labels, list signals at proposal time and the score without
+  the served push (``s_sin`` equals the penalized unary exactly).
+* ``test_initial_equals_fixed_push``: before training, the corrector delta is
+  exactly ``beta[segment] * in_list`` (linear and MLP).
+* ``test_training_recovers_push``: labels sampled from ``softmax(s + beta_t *
+  in_list)`` plus a 10 % "none" rate; training from zero recovers the push per
+  segment, the none rate and the oracle likelihood.
+* ``test_acceptance_helpers``: first-token acceptance and the block-rule judge on
+  hand-computed cases.
+
+Run through the panel: ``lanzar_q4.py pruebas --tanda vivo_corrector --cpu --fondo``.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+import types
+
+import numpy as np
+import pytest
+
+RAIZ = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(RAIZ / "tools" / "idiotsavant" / "qwen4"))
+
+from vivo import corrector_datos as CD  # noqa: E402
+from vivo import corrector_entrenar as CE  # noqa: E402
+from vivo import leer  # noqa: E402
+
+torch = pytest.importorskip("torch")
+
+K = 16
+
+
+def test_list_signals():
+    lst = CD.Lista(3)
+    text = [101, 105, 101, CD.ESPECIALES + 3, 102, 103]
+    for t, tok in enumerate(text):
+        lst.emitir(tok, t, qwen=(t == 1))
+    # LRU with N = 3 over distinct non-special tokens: 105 was evicted
+    assert list(lst.d) == [101, 102, 103]
+    en, veces, d, qw, sig = lst.mirar(np.array([[101, 105, 103, 102]]), a=5)
+    assert en.tolist() == [[True, False, True, True]]
+    assert veces.tolist() == [[2, 0, 1, 1]]
+    assert d.tolist() == [[3, -1, 0, 1]]
+    assert qw.tolist() == [[False, False, False, False]]
+    # 101 was last followed by the special token, 102 by 103; 103 not followed yet
+    assert sig.tolist() == [[CD.ESPECIALES + 3, -1, -1, 103]]
+
+
+def _synthetic_run():
+    P = 3
+    R = 3
+    meta_dt = [("t_ns", "<i8"), ("paso", "<i8"), ("pedido", "<i4"), ("tramo", "u1"),
+               ("grupo", "u1"), ("tau", "<f4", (P,)), ("temp", "<f4"),
+               ("top_k", "<i4"), ("top_p", "<f4"), ("min_p", "<f4"), ("rep", "<f4"),
+               ("frec", "<f4"), ("pres", "<f4"), ("n_prop", "u1"), ("n_acept", "u1"),
+               ("n_emit", "u1")]
+    meta = np.zeros(R, meta_dt)
+    meta["t_ns"] = 2_000_000_000
+    meta["paso"] = [10, 11, 12]
+    meta["tramo"] = 2
+    meta["tau"] = 1.0
+    meta["temp"] = 0.5
+    meta["top_k"] = -1
+    meta["top_p"] = 1.0
+    meta["rep"] = 1.05
+    meta["n_prop"] = P
+    meta["n_acept"] = [1, 3, 0]
+    meta["n_emit"] = [2, 4, 1]
+    emit = np.full((R, P + 1), -1, np.int32)
+    emit[0, :2] = [101, 105]
+    emit[1, :4] = [101, 102, 103, 104]
+    emit[2, :1] = [200]
+    cand = np.broadcast_to(np.arange(100, 116, dtype=np.int32), (R, P, K)).copy()
+    u = np.linspace(4.0, 0.25, K).astype(np.float32)            # fp16 exact
+    unary = np.broadcast_to(u, (R, P, K)).copy()
+    mb = np.zeros((R, P, K), np.float32)
+    mb[:, :, [1, 5]] = 0.5                                       # served push
+    pen_prompt = np.zeros((R, P, K), np.uint8)
+    pen_prompt[:, :, :6] = 1   # every emitted candidate
+    pares = np.broadcast_to((unary + mb)[:, :, None, :], (R, P, K, K)) \
+        .astype(np.float16)
+    flag = pen_prompt != 0
+    punt = np.where(flag, (unary + mb) / np.float32(1.05), unary + mb) \
+        .astype(np.float32)
+    datos = {
+        "meta": meta, "cand": cand, "pares": pares, "punt": punt,
+        "borr": np.full((R, P), 101, np.int32), "emit": emit,
+        "pen_prompt": pen_prompt, "pen_cuenta": np.zeros((R, P, K), np.int16),
+        "mem_beta": mb, "obj_emit": np.zeros((R, P + 1), np.float32),
+        "obj_lse": np.ones((R, P + 1), np.float32),
+        "obj_cand_lp": np.full((R, P, K), -3.0, np.float32),
+    }
+    lote = leer.Lote(datos, np.stack([np.zeros(R), np.arange(R)], 1).astype(np.int64))
+    run = types.SimpleNamespace(
+        posiciones=P, ruta=pathlib.Path("synthetic"),
+        ficha={"capturas": [{"inicio": 0.0, "fin": 1e12}]},
+        lote=lambda nombres: lote,
+        pedidos=lambda: [{"indice": 0, "tokens_salida": 8, "entrada": 1.0}])
+    return run, unary, flag
+
+
+def test_dataset_rows():
+    run, unary, flag = _synthetic_run()
+    args = types.SimpleNamespace(min_tokens=1, incluir_inexactos=False, n_lista=3)
+    cuentas: dict = __import__("collections").Counter()
+    d = CD.armar_captura(run, 0, args, cuentas, [])
+    # row 0: j 0,1 verified, j 2 from row 1's text; row 1: j 0..2; row 2: j 0 (none)
+    assert d["fila"].tolist() == [0, 0, 0, 1, 1, 1, 2]
+    assert d["j"].tolist() == [0, 1, 2, 0, 1, 2, 0]
+    assert d["verificada"].tolist() == [True, True, False, True, True, True, True]
+    assert d["y"].tolist() == [1, 5, 1, 1, 2, 3, CD.NINGUNO]
+    assert d["exacto"].all()
+    # score without push: the penalized unary, exactly
+    want = CD.B.penalizar(unary[0, 0][None], flag[0, 0][None],
+                          np.zeros((1, K), np.int64), np.float32([1.05]),
+                          np.float32([0.0]), np.float32([0.0]))[0]
+    np.testing.assert_allclose(d["s_sin"], np.broadcast_to(want, (7, K)), rtol=0,
+                               atol=1e-5)
+    assert (d["emp_serv"][:, [1, 5]] > 0).all()
+    # row 1 (anchor 105): 101 in list at distance 1, 105 at 0 and emitted by Qwen4
+    r1 = 3
+    assert d["en_lista"][r1].nonzero()[0].tolist() == [1, 5]
+    assert d["d"][r1, 1] == 1 and d["d"][r1, 5] == 0
+    assert d["qwen"][r1, 5] and not d["qwen"][r1, 1]
+    # row 1, j 1: previous true token 101 was last followed by 105
+    assert d["suc"][r1 + 1].nonzero()[0].tolist() == [5]
+    assert not d["suc"][r1].any()
+    # row 2 (anchor 104), N = 3: list holds 102, 103, 104
+    assert d["en_lista"][6].nonzero()[0].tolist() == [2, 3, 4]
+    assert d["qwen"][6, 4] and d["veces"][6, 2] == 1
+    # p registered only on the verified prefix
+    assert np.isnan(d["cand_lp"][2]).all() and np.isfinite(d["cand_lp"][0]).all()
+
+
+def _synthetic_set(M, P, beta, none_rate, seed):
+    rng = np.random.default_rng(seed)
+    d = {
+        "s_sin": rng.normal(0, 2, (M, K)).astype(np.float32),
+        "tau": np.ones(M, np.float32), "temp": np.ones(M, np.float32),
+        "en_lista": rng.random((M, K)) < 0.3,
+        "veces": rng.integers(0, 5, (M, K)).astype(np.uint16),
+        "d": rng.integers(0, 300, (M, K)).astype(np.int32),
+        "qwen": rng.random((M, K)) < 0.5, "suc": rng.random((M, K)) < 0.05,
+        "tramo": rng.integers(0, 3, M).astype(np.uint8),
+        "j": rng.integers(0, P, M).astype(np.uint8), "_P": P,
+    }
+    lg = d["s_sin"] + np.asarray(beta)[d["tramo"]][:, None] * d["en_lista"]
+    q = np.exp(lg - lg.max(-1, keepdims=True))
+    q /= q.sum(-1, keepdims=True)
+    y = (q.cumsum(-1) > rng.random(M)[:, None]).argmax(-1)
+    y = np.where(rng.random(M) < none_rate, CE.NINGUNO, y)
+    d["y"] = y.astype(np.uint8)
+    return d, lg
+
+
+@pytest.mark.parametrize("tipo", ["lineal", "mlp"])
+def test_initial_equals_fixed_push(tipo):
+    d, _ = _synthetic_set(2000, 2, (1.0, 1.0, 2.0), 0.1, 1)
+    S = CE.senales(d, np.arange(2000))
+    T = CE._tensores(S, d["y"], "cpu")
+    m = CE.crear(tipo, 2, [1.0, 1.0, 2.0], 8, np.zeros(6, np.float32), 0, "cpu")
+    dl, pn = CE.predecir(m, T)
+    want = np.asarray([1.0, 1.0, 2.0], np.float32)[S["tramo"]][:, None] * S["en"]
+    assert np.array_equal(dl, want)
+    np.testing.assert_allclose(pn, 0.5)
+
+
+def test_training_recovers_push():
+    beta = (0.5, 1.5, 2.5)
+    d, lg = _synthetic_set(60000, 2, beta, 0.1, 2)
+    tr, ev = np.arange(40000), np.arange(40000, 60000)
+    Se, Sv = CE.senales(d, tr), CE.senales(d, ev)
+    b0 = CE.tasa_ninguno(d["y"][tr].astype(np.int64), Se["ctx"], 6)
+    m = CE.crear("lineal", 2, [0.0] * 3, 8, b0, 0, "cpu")
+    CE.entrenar(m, CE._tensores(Se, d["y"][tr], "cpu"), 800, 8192, 0.05, 0)
+    dl, pn = CE.predecir(m, CE._tensores(Sv, d["y"][ev], "cpu"))
+    y = d["y"][ev].astype(np.int64)
+    fit = np.nanmean(CE._nll16(Sv["s"] + dl, Sv["esc"], y))
+    oracle = np.nanmean(CE._nll16(lg[ev], Sv["esc"], y))
+    base = np.nanmean(CE._nll16(Sv["s"], Sv["esc"], y))
+    assert fit - oracle < 0.01 < base - oracle
+    # push recovered per segment: in-list minus not-in-list delta in each row
+    en = Sv["en"] > 0
+    for t, b in enumerate(beta):
+        s = (Sv["tramo"] == t) & en.any(-1) & (~en).any(-1)
+        dif = (np.where(en, dl, 0).sum(-1) / np.maximum(en.sum(-1), 1)
+               - np.where(~en, dl, 0).sum(-1) / np.maximum((~en).sum(-1), 1))[s]
+        assert abs(dif.mean() - b) < 0.2, (t, dif.mean(), b)
+    assert abs(pn.mean() - 0.1) < 0.02
+
+
+def test_acceptance_helpers():
+    p = np.log(np.full((1, K), 1.0 / K))
+    cand = np.arange(K)[None]
+    assert CE.acept0(p, p, cand)[0] == pytest.approx(1.0)
+    # block rule: rho = 1, 1 -> E[L] = 2; rho = 0.5 then 1 -> 0.5 + 0.5
+    fila = np.array([0, 0, 1, 1])
+    j = np.array([0, 1, 0, 1])
+    lqx = np.log(np.array([0.4, 0.2, 0.2, 0.3]))
+    lpx = np.log(np.array([0.4, 0.2, 0.4, 0.3]))
+    y = np.zeros(4, np.int64)
+    f, el = CE.juez_block(fila, j, lqx, lpx, y, np.full(4, 2))
+    assert f.tolist() == [0, 1]
+    np.testing.assert_allclose(el, [2.0, 1.0])
+    # a row whose text stops before n_prop - 1 without leaving the 16 is skipped
+    f, _ = CE.juez_block(fila[:3], j[:3], lqx[:3], lpx[:3], y[:3], np.full(3, 2))
+    assert f.tolist() == [0]
