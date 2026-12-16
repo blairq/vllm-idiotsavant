@@ -892,14 +892,22 @@ def _salud(antes: dict, despues: dict) -> int:
                                 le=f"{float(SALUD_TOKENS)}"))
 
 
-def _ajenos(antes: dict, despues: dict) -> int:
+def _salud_real(antes: dict, despues: dict, tokens_propios) -> int:
+    """Chequeos de salud terminados en el intervalo, sin contar el pedido medido
+    cuando el mismo genero <= SALUD_TOKENS (cae en la misma cubeta)."""
+    propio = int(tokens_propios is not None and 0 < tokens_propios <= SALUD_TOKENS)
+    return max(_salud(antes, despues) - propio, 0)
+
+
+def _ajenos(antes: dict, despues: dict, salud: int) -> int:
     """Pedidos que no son el medido ni el chequeo de salud y tocaron el intervalo:
-    los que terminaron en el (``vllm:request_success`` menos el propio y los de
-    salud) y los que estaban corriendo al empezar o al terminar."""
+    los que terminaron en el (``vllm:request_success`` menos el propio y los
+    ``salud`` chequeos reales) y los que estaban corriendo al empezar o al
+    terminar."""
     hechos = vivo_carga.delta(antes, despues, "vllm:request_success_total")
     corriendo = (vivo_carga.suma(antes, "vllm:num_requests_running")
                  + vivo_carga.suma(despues, "vllm:num_requests_running"))
-    return int(max(hechos - 1 - _salud(antes, despues), 0) + corriendo)
+    return int(max(hechos - 1 - salud, 0) + corriendo)
 
 
 def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
@@ -921,8 +929,9 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                 if solo is not None and caso not in solo:
                     continue   # misma semilla por posicion en ``casos``
                 # Las cuentas son las del intervalo: un pedido ajeno en el medio
-                # (chequeo de salud, otro cliente) las ensucia. Se repite el pedido
-                # (misma semilla e id) hasta que el intervalo sea solo suyo.
+                # (chequeo de salud, otro cliente) las ensucia, y comparte el lote
+                # (otros bits: la huella cambia). Se repite el pedido (misma semilla
+                # e id) hasta que el intervalo sea solo suyo.
                 for intento in range(1, 6):
                     antes = vivo_carga.metricas(URL)
                     r, motivo = vivo_carga.un_pedido(
@@ -936,22 +945,25 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
                         # cuentas por token no dependen de como termino
                         forma, motivo = motivo, []
                         r["mal"] = False
-                    ajenos = _ajenos(antes, despues)
-                    salud = _salud(antes, despues)
+                    salud = _salud_real(antes, despues, r.get("tokens"))
+                    ajenos = _ajenos(antes, despues, salud)
                     if salud:
-                        # no se repite: un pedido de <= 16 tokens apenas toca las
-                        # cuentas del intervalo (unos pasos de su grupo)
+                        # se repite: el chequeo comparte el lote con el pedido medido
+                        # y cambia sus bits (16-12: una huella distinta en costo)
                         p.anotar(f"salud        {etiqueta} {grupo} {caso} {x}: "
-                                 f"{salud} del chequeo de salud en el intervalo")
-                    if not ajenos:
+                                 f"{salud} del chequeo de salud en el intervalo "
+                                 f"(intento {intento}); se repite")
+                    if not ajenos and not salud:
                         break
-                    p.anotar(f"ajenos       {etiqueta} {grupo} {caso} {x}: {ajenos} "
-                             f"pedidos ajenos en el intervalo (intento {intento}); "
-                             "se repite")
+                    if ajenos:
+                        p.anotar(f"ajenos       {etiqueta} {grupo} {caso} {x}: "
+                                 f"{ajenos} pedidos ajenos en el intervalo (intento "
+                                 f"{intento}); se repite")
                     time.sleep(2)
                 else:
                     p.anotar(f"ajenos       MAL {etiqueta} {grupo} {caso} {x}: 5 "
-                             "intentos con pedidos ajenos en el intervalo")
+                             "intentos con pedidos ajenos o chequeos de salud en el "
+                             "intervalo")
                     r["mal"], motivo = True, "pedidos ajenos en el intervalo"
                 tr = {}
                 for t in vivo_carga.TRAMOS:
