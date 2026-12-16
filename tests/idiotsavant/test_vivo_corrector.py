@@ -98,6 +98,7 @@ def _synthetic_run():
         "meta": meta, "cand": cand, "pares": pares, "punt": punt,
         "borr": np.full((R, P), 101, np.int32), "emit": emit,
         "pen_prompt": pen_prompt, "pen_cuenta": np.zeros((R, P, K), np.int16),
+        "unario": (unary + mb).astype(np.float16),
         "mem_beta": mb, "obj_emit": np.zeros((R, P + 1), np.float32),
         "obj_lse": np.ones((R, P + 1), np.float32),
         "obj_cand_lp": np.full((R, P, K), -3.0, np.float32),
@@ -140,6 +141,8 @@ def test_dataset_rows():
     # row 2 (anchor 104), N = 3: list holds 102, 103, 104
     assert d["en_lista"][6].nonzero()[0].tolist() == [2, 3, 4]
     assert d["qwen"][6, 4] and d["veces"][6, 2] == 1
+    # pair term of the selector: pares - unario (both carry the push), zero here
+    assert np.array_equal(d["par"], np.zeros_like(d["par"]))
     # p registered only on the verified prefix
     assert np.isnan(d["cand_lp"][2]).all() and np.isfinite(d["cand_lp"][0]).all()
 
@@ -251,6 +254,79 @@ def test_base_from_variant_name():
     assert CE.base_de("mlp_cuantil0.3_beta") == "beta"
     assert CE.base_de("lineal_ce_cero") == "cero"
     assert CE.base_de("sin") is None
+
+
+def test_previous_position_signals():
+    """Signals at j come from the draft's own choice (prop) at j - 1 of the same
+    step, never from the label; j = 0 is the neutral real-prefix row."""
+    s = np.zeros((4, K), np.float32)
+    s[0, 3] = np.log(8.0)  # q at j 0: 8/23 on candidate 3, 1/23 elsewhere
+    s[1, 2] = 50.0
+    d = {"s_sin": s, "tau": np.ones(4, np.float32), "temp": np.ones(4, np.float32),
+         "prop": np.array([3, 2, 0, 0], np.int8),
+         "en_lista": np.zeros((4, K), bool), "suc": np.zeros((4, K), bool),
+         "j": np.array([0, 1, 2, 1], np.uint8),
+         "fila": np.array([7, 7, 7, 9], np.int64),
+         "y": np.array([0, 0, 0, 0], np.uint8)}
+    d["en_lista"][0, 3] = True
+    X = CE.senales_anterior(d)
+    lq0 = np.log(8 / 23)
+    assert X[0].tolist() == [0, 0, 0, 0, 0, 0, 1]
+    np.testing.assert_allclose(X[1, [0, 3, 5, 6]], [lq0 / 10, 1, lq0 / 10, 0],
+                               rtol=1e-5)
+    np.testing.assert_allclose(X[1, 1], 8 / 23, rtol=1e-5)
+    # j 2: chosen at j 1 had q ~ 1, the chain sum keeps log q of j 0
+    np.testing.assert_allclose(X[2, [0, 1, 5]], [0, 1, lq0 / 10], atol=1e-5)
+    # step 9 has no j 0 row: everything zero
+    assert not X[3].any()
+    d2 = dict(d, y=np.array([5, 5, 5, 5], np.uint8))
+    assert np.array_equal(CE.senales_anterior(d2), X)
+
+
+def test_layer_comparisons():
+    u = "mlp_acept_beta_tauT"
+    v = {k: None for k in (u, u + "_ant", u + "_p0", u + "_p012", u + "_p12b_ant",
+                           u + "_p12b_cad", "lineal_acept_beta_tauT")}
+    assert CE.refs_capas(u + "_p12b_cad_ant", v) == [
+        u + "_p12b_cad", u + "_p12b_ant", u, u + "_p0", u + "_p012",
+        "lineal_acept_beta_tauT", u + "_ant"]
+    assert CE.refs_capas(u + "_ant", v) == [u]
+    assert CE.base_de(u + "_p12u_cad_ant") == "beta_tauT"
+
+
+def test_main_runs_position_layers(tmp_path):
+    """End to end on a tiny tiled set: per-position layers (rest from the fixed
+    base, from the single layer, shared), chained or not, with and without the
+    previous-position signals; every variant reaches the report."""
+    run, _, _ = _synthetic_run()
+    args = types.SimpleNamespace(min_tokens=1, incluir_inexactos=False, n_lista=3)
+    d0 = CD.armar_captura(run, 0, args, __import__("collections").Counter(), [])
+    partes = []
+    for i in range(60):
+        x = {k: v.copy() for k, v in d0.items()}
+        x["fila"] += 10 * i
+        x["pedido"][:] = i
+        x["captura"][:] = i % 3
+        x["prop"] = np.where(x["prop"] < 0, 1, x["prop"]).astype(np.int8)
+        partes.append(x)
+    d = {k: np.concatenate([p[k] for p in partes]) for k in d0}
+    np.savez(tmp_path / "conjunto.npz", **d)
+    (tmp_path / "resumen.json").write_text('{"capturas": ["a", "b", "c"]}')
+    CE.main([str(tmp_path / "conjunto.npz"), "--nombre", "t", "--modelos",
+             "lineal,mlp", "--perdidas", "acept", "--inicios", "beta_tauT",
+             "--pasos", "3", "--lote", "64", "--sin-mitades", "--sin-terminos",
+             "--anterior", "--por-j", "--por-posicion-perdidas", "acept",
+             "--por-posicion-cortes", "0,1/1,2:bu", "--por-posicion-cadena",
+             "no,si", "--anterior-cortes", "1,2:bu", "--solo-particiones", "0"])
+    inf = __import__("json").loads(
+        (tmp_path / "entrenos" / "t" / "informe.json").read_text())
+    var = inf["particiones"]["a_a_resto"]["variantes"]
+    u = "mlp_acept_beta_tauT"
+    for k in (u, u + "_ant", u + "_p01", u + "_p01_cad", u + "_p12b",
+              u + "_p12u_cad_ant", "lineal_acept_beta_tauT"):
+        assert k in var, k
+    assert "resto_a_a" not in inf["particiones"]
+    assert "tercil_anterior" in inf
 
 
 def test_fill_rule_by_hand():

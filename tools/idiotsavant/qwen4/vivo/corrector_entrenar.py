@@ -164,6 +164,7 @@ contextos, beta, forma). Filas ``fila corrector ...``.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import pathlib
 import sys
@@ -691,7 +692,8 @@ def puestos(d, sv, S, Ms: dict, nom_p: str) -> dict:
     return out
 
 
-def prediccion_valor(d, sv, S, variantes: dict, nom_p: str) -> dict:
+def prediccion_valor(d, sv, S, variantes: dict, nom_p: str,
+                     por_j: bool = False) -> dict:
     """Que tan bien predice cada variante el valor del Qwen4 por candidato: q de 17
     clases ((1 - P(ninguno)) softmax_16) contra la p registrada, en las filas con
     los 16 registrados (primera aparicion de cada id). Por tramo: correlacion en p,
@@ -707,8 +709,13 @@ def prediccion_valor(d, sv, S, variantes: dict, nom_p: str) -> dict:
         lq = _log_softmax(sp / S["esc"][:, None]) + np.log1p(-pn)[:, None]
         lq = np.maximum(lq, PISO_LOG)
         q = np.exp(lq)
-        for t, tn in enumerate([*TRAMOS, "todos"]):
-            st = ok & ((S["tramo"] == t)[:, None] if tn != "todos" else True)
+        grupos = [(tn, (S["tramo"] == t)[:, None]) for t, tn in enumerate(TRAMOS)]
+        grupos.append(("todos", True))
+        if por_j:
+            grupos += [(f"todos j{i}", (S["j"] == i)[:, None])
+                       for i in range(int(S["j"].max()) + 1)]
+        for tn, g in grupos:
+            st = ok & g
             if not st.any():
                 continue
             a, b, la, lb = q[st], p[st], lq[st], lp[st]
@@ -1038,6 +1045,137 @@ def base_de(nombre: str) -> str | None:
     return max(hay, key=len) if hay else None
 
 
+SENALES_ANTERIOR = ("lq_elegido_ant", "q_max_ant", "entropia_ant", "lista_ant",
+                    "suc_ant", "lq_acumulada", "prefijo_real")
+
+
+def senales_anterior(d: dict) -> np.ndarray:
+    """Confianza del borrador sin empujon en la posicion anterior, por fila [N, 7]:
+    log q del candidato que el recorrido ELIGIO en j - 1 (``prop``, lo propuesto,
+    nunca la etiqueta) / 10, q maxima y entropia / log 16 de esa q, si el elegido
+    estaba en la lista y si era sucesor, la suma de log q de los elegidos de 0 a
+    j - 1 / 10 (recortados en -3) y «prefijo real» (1 en j = 0, con las demas en 0).
+    q = softmax_16(s_sin / (tau T)) de la fila j - 1 del mismo paso. Si falta la
+    fila anterior o lo propuesto en ella, todo en 0."""
+    n = len(d["j"])
+    esc = (d["tau"] * d["temp"]).astype(np.float64)
+    ls = _log_softmax(d["s_sin"].astype(np.float64) / esc[:, None])
+    q = np.exp(ls)
+    prop = d["prop"].astype(np.int64)
+    ok = prop >= 0
+    ii = np.arange(n)
+    pi = np.maximum(prop, 0)
+    lqc = np.where(ok, ls[ii, pi], np.nan)
+    qmax = q.max(-1)
+    ent = -(q * ls).sum(-1) / np.log(K)
+    enc = d["en_lista"][ii, pi].astype(np.float64)
+    suc = d["suc"][ii, pi].astype(np.float64)
+    j = d["j"].astype(np.int64)
+    clave = d["fila"].astype(np.int64) * 8 + j
+    orden = np.argsort(clave, kind="stable")
+    pos = np.searchsorted(clave[orden], clave - 1)
+    pos = np.minimum(pos, n - 1)
+    ant = np.where((j > 0) & (clave[orden][pos] == clave - 1), orden[pos], -1)
+    hay = (ant >= 0) & ok[np.maximum(ant, 0)]
+    a_ = np.maximum(ant, 0)
+    acum = np.full(n, np.nan)
+    acum[j == 0] = 0.0
+    for jj in range(1, int(j.max()) + 1):
+        s_ = (j == jj) & hay
+        acum[s_] = acum[a_[s_]] + lqc[a_[s_]]
+    X = np.zeros((n, len(SENALES_ANTERIOR)), np.float32)
+    X[:, 0] = np.where(hay, np.maximum(lqc[a_], -30.0) / 10.0, 0.0)
+    X[:, 1] = np.where(hay, qmax[a_], 0.0)
+    X[:, 2] = np.where(hay, ent[a_], 0.0)
+    X[:, 3] = np.where(hay, enc[a_], 0.0)
+    X[:, 4] = np.where(hay, suc[a_], 0.0)
+    X[:, 5] = np.where(hay & np.isfinite(acum), np.maximum(acum, -30.0) / 10.0, 0.0)
+    X[:, 6] = (j == 0).astype(np.float32)
+    return X
+
+
+def _extra_anterior(d: dict, Xa: np.ndarray, sel: np.ndarray) -> np.ndarray:
+    """[n, 16, F] para las variantes _ant: SENALES_ANTERIOR repetidas por candidato
+    y, si el conjunto trae ``par`` (pares[j, prev, k] - unario[j, k] del selector),
+    ese termino / 10 por candidato (NaN en 0)."""
+    x = np.repeat(Xa[sel][:, None, :], K, 1)
+    if "par" in d and np.isfinite(d["par"]).any():
+        par = np.nan_to_num(d["par"][sel].astype(np.float32)) / 10.0
+        x = np.concatenate([x, par[..., None]], -1)
+    return x
+
+
+def sucesor_emitidas(d, caps, validas, P) -> dict:
+    """Por dominio y j: de las posiciones verificadas con el correcto entre los 16,
+    cuantas tenian al correcto marcado como «sucesor» guardado (crudos)."""
+    out: dict = {}
+    y = d["y"].astype(np.int64)
+    hay = y != NINGUNO
+    es = np.zeros(len(y), bool)
+    es[hay] = d["suc"][hay.nonzero()[0], y[hay]]
+    alguno = d["suc"].any(-1)
+    for dom, m in ((caps[0], d["captura"] == 0), ("resto", d["captura"] != 0)):
+        base = m & validas & d["verificada"] & hay
+        partes = []
+        for j in range(P):
+            s_ = base & (d["j"] == j)
+            n, k, g = int(s_.sum()), int(es[s_].sum()), int(alguno[s_].sum())
+            out[f"{dom}/j{j}"] = {"n": n, "correcto_sucesor": k, "hay_sucesor": g}
+            partes.append(f"j{j} {k}/{n} = {k / max(n, 1):.4f} (algun sucesor {g})")
+        _fila(f"SUCESOR {dom}: el correcto era el sucesor guardado; " +
+              "; ".join(partes))
+    return out
+
+
+def tercil_anterior(d, caps, validas, Xa) -> dict:
+    """Aceptacion real en j >= 1 segun el tercil de log q del elegido en j - 1
+    (terciles por dominio y tramo), con crudos."""
+    out: dict = {}
+    for dom, m in ((caps[0], d["captura"] == 0), ("resto", d["captura"] != 0)):
+        j = d["j"]
+        ver = m & validas & d["verificada"] & (j < d["n_prop"]) & (j >= 1) \
+            & (Xa[:, 6] == 0) & (Xa[:, 1] > 0)
+        acc = j < d["n_acept"]
+        for it, tn in enumerate(TRAMOS):
+            s_ = ver & (d["tramo"] == it)
+            if not s_.any():
+                continue
+            v = Xa[s_, 0]
+            c1, c2 = np.quantile(v, [1 / 3, 2 / 3])
+            grupos = (v <= c1, (v > c1) & (v <= c2), v > c2)
+            filas = []
+            for g, nombre in zip(grupos, ("bajo", "medio", "alto")):
+                n = int(g.sum())
+                k = int(acc[s_][g].sum())
+                filas.append((nombre, n, k))
+                out[f"{dom}/{tn}/{nombre}"] = {"n": n, "aceptadas": k,
+                                               "a": k / max(n, 1)}
+            _fila(f"TERCIL ANTERIOR {dom} {tn} (log q del elegido en j-1, cortes "
+                  f"{c1 * 10:.2f} y {c2 * 10:.2f}): " + "; ".join(
+                      f"{nm} {k}/{n} = {k / max(n, 1):.4f}" for nm, n, k in filas))
+    return out
+
+
+def refs_capas(nombre: str, variantes) -> list[str]:
+    """Comparaciones extra de una variante con capas por posicion o senales de la
+    posicion anterior: la misma sin _ant y sin _cad; la capa unica del mismo modelo
+    y perdida (con y sin _ant); _p0 y _p012; el lineal con la misma perdida."""
+    out = []
+    raiz = nombre
+    for cola in ("_ant", "_cad"):
+        if raiz.endswith(cola):
+            raiz = raiz[:-len(cola)]
+            out.append(nombre.replace(cola, "", 1))
+    partes = raiz.rsplit("_", 1)
+    if len(partes) == 2 and partes[1][:1] == "p" and partes[1][1:2].isdigit():
+        unica = partes[0]
+        resto = unica.split("_", 1)[1]
+        out += [unica, f"{unica}_p0", f"{unica}_p012", f"lineal_{resto}"]
+        if nombre.endswith("_ant"):
+            out.append(unica + "_ant")
+    return [r for r in dict.fromkeys(out) if r != nombre and r in variantes]
+
+
 def recuperables(d, sel, j) -> np.ndarray:
     """Rechazos recuperables: la posicion del rechazo (j = n_acept, dentro de lo
     propuesto, verificada) con el correcto entre los 16."""
@@ -1254,6 +1392,31 @@ def main(argv=None) -> None:
     ap.add_argument("--por-posicion-perdidas", default="",
                     help="perdidas con capa propia para la posicion 0 y otra para "
                          "el resto (variante _p0), p. ej. 'pasos'")
+    ap.add_argument("--por-posicion-cortes", default="0",
+                    help="posiciones con capa propia, separadas por coma; varias "
+                         "particiones con / (p. ej. '0/0,1,2'); el resto comparte "
+                         "una; con :b al final el resto va con la base fija y con :u "
+                         "con la capa unica (p. ej. '1,2:bu' da _p12b y _p12u); "
+                         "con todas las posiciones la variante se llama _p0a6")
+    ap.add_argument("--por-posicion-cadena", default="no",
+                    help="'no', 'si' o 'no,si': con si, cada capa "
+                         "arranca de la anterior ya entrenada (sufijo _cad)")
+    ap.add_argument("--por-posicion-modelos", default="mlp")
+    ap.add_argument("--anterior", action="store_true",
+                    help="agrega variantes _ant con las senales de confianza de la "
+                         "posicion anterior (SENALES_ANTERIOR) y la fila "
+                         "TERCIL ANTERIOR")
+    ap.add_argument("--anterior-modelos", default="mlp")
+    ap.add_argument("--anterior-cortes", default="0,1,2",
+                    help="cortes de --por-posicion-cortes que tambien van con _ant")
+    ap.add_argument("--por-j", action="store_true",
+                    help="diferencias y error de valor tambien por cada posicion j")
+    ap.add_argument("--con-orden", action="store_true",
+                    help="imprime al final las filas GANADOS y PUESTOS")
+    ap.add_argument("--solo-particiones", default="",
+                    help="indices de las particiones a correr (p. ej. '0,1')")
+    ap.add_argument("--sin-terminos", action="store_true",
+                    help="sin las filas TERMINOS y P QWEN (ahorra tiempo)")
     ap.add_argument("--llenar", default="", choices=("", "lineal", "mlp"),
                     help="variantes llenar y llenar_suave con ese modelo para pi y v"
                          " (vacio: no)")
@@ -1353,9 +1516,20 @@ def main(argv=None) -> None:
             informe["p_registrada"][f"{cap}/{tn}"] = x
             _fila(f"P REGISTRADA {cap} {tn}: {x['n']} verificadas; los 16 "
                   f"completos {x['completa']:.4f}, alguno {x['alguna']:.4f}")
-    informe["terminos"] = terminos(d, caps, validas, P)
-    informe["p_qwen"] = p_qwen(d, caps, validas, P)
-    for nom_p, m_e, m_v in particiones(a, caps, d):
+    if not a.sin_terminos:
+        informe["terminos"] = terminos(d, caps, validas, P)
+        informe["p_qwen"] = p_qwen(d, caps, validas, P)
+    Xa = None
+    if a.anterior:
+        Xa = senales_anterior(d)
+        informe["tercil_anterior"] = tercil_anterior(d, caps, validas, Xa)
+        informe["sucesor"] = sucesor_emitidas(d, caps, validas, P)
+    if a.por_j:
+        GRUPOS_POS.update({f"j{i}": (i, i) for i in range(P)})
+    elegidas = {int(x) for x in a.solo_particiones.split(",") if x}
+    for ip, (nom_p, m_e, m_v) in enumerate(particiones(a, caps, d)):
+        if elegidas and ip not in elegidas:
+            continue
         m_e = m_e & validas & (d["verificada"] | a.con_texto)
         m_v = m_v & validas
         se, sv = np.flatnonzero(m_e), np.flatnonzero(m_v)
@@ -1411,24 +1585,32 @@ def main(argv=None) -> None:
                     for t_ in a.rechazos_modelos.split(",") if t_
                     for i_ in inicios for r_ in a.rechazos.split(",")
                     if r_ and r_ != "1"]
-        for tipo, per, ini_, rch in configs:
+        versiones = [("", Te, Tv, 0)]
+        if a.anterior:
+            xe, xv = _extra_anterior(d, Xa, se), _extra_anterior(d, Xa, sv)
+            versiones.append(("_ant", _con_extra(Te, xe), _con_extra(Tv, xv),
+                              xe.shape[-1]))
+        for (suf, Teu, Tvu, ext), (tipo, per, ini_, rch) in itertools.product(
+                versiones, configs):
+            if suf and (rch != "1" or tipo not in a.anterior_modelos.split(",")):
+                continue
             nom = f"{tipo}_{per}_{ini_}" + ("" if rch == "1" else
-                                            f"_r{rch}")
+                                            f"_r{rch}") + suf
             if rch == "solo":
-                Tt = _tomar(Te, rec_e.nonzero()[:, 0])
+                Tt = _tomar(Teu, rec_e.nonzero()[:, 0])
             else:
-                Tt = dict(Te)
+                Tt = dict(Teu)
                 Tt["peso"] = 1.0 + (float(rch) - 1.0) * rec_e.float()
             if per == "pasos":
                 Tt = dict(Tt)
                 Tt["peso"] = Tt.get("peso", 1.0) * wpos_t[Tt["tramo"], Tt["j"]]
             bb = [0.0] * NT if ini_ == "cero" else beta
             mod = crear(tipo, P, bb, a.oculta, b0, a.semilla, a.dispositivo,
-                        ESCALA[ini_])
+                        ESCALA[ini_], ext)
             t1 = time.time()
             hist = entrenar(mod, Tt, a.pasos, a.lote, a.lr, a.semilla,
                             tipo=per, lam=a.lambda_ce)
-            dl, pn = predecir(mod, Tv)
+            dl, pn = predecir(mod, Tvu)
             variantes[nom] = (Sv["s"] + dl, pn)
             entrenados.append(nom)
             guardar(mod, sal / f"{nom_p}_{nom}", {
@@ -1447,33 +1629,80 @@ def main(argv=None) -> None:
                 rep["lineal_pesos"][nom] = pesos_lineal(
                     mod, P, bb, f"{nom_p} {nom}",
                     imprimir=per == "acept" and rch == "1")
-        # capa propia para la posicion 0 (prefijo real, «sucesor» exacto) y otra
-        # para el resto: variante MODELO_PERDIDA_BASE_p0
+        # capas propias por posicion (``--por-posicion-cortes``): ver ayuda
         je = Te["j"]
-        for tipo in [x for x in a.modelos.split(",") if x]:
+        for tipo in [x for x in a.por_posicion_modelos.split(",") if x]:
             for per in [x for x in a.por_posicion_perdidas.split(",") if x]:
-                for ini_ in inicios:
-                    nom = f"{tipo}_{per}_{ini_}_p0"
-                    bb = [0.0] * NT if ini_ == "cero" else beta
-                    t1 = time.time()
-                    dls, pns = [], []
-                    for parte in (je == 0, je > 0):
-                        Tt = _tomar(Te, parte.nonzero()[:, 0])
-                        if per == "pasos":
-                            Tt["peso"] = wpos_t[Tt["tramo"], Tt["j"]]
-                        mod = crear(tipo, P, bb, a.oculta, b0, a.semilla,
-                                    a.dispositivo, ESCALA[ini_])
-                        entrenar(mod, Tt, a.pasos, a.lote, a.lr, a.semilla,
-                                 tipo=per, lam=a.lambda_ce)
-                        dl, pn = predecir(mod, Tv)
-                        dls.append(dl)
-                        pns.append(pn)
-                    v0 = Sv["j"] == 0
-                    dl = np.where(v0[:, None], dls[0], dls[1])
-                    pn = np.where(v0, pns[0], pns[1])
-                    variantes[nom] = (Sv["s"] + dl, pn)
-                    _fila(f"{nom_p} {nom}: dos capas (j = 0 y j > 0) de {a.pasos} "
-                          f"pasos en {time.time() - t1:.0f} s")
+                for corte, (suf, Teu, Tvu, ext), cad in itertools.product(
+                        [c for c in a.por_posicion_cortes.split("/") if c],
+                        versiones,
+                        [c == "si" for c in a.por_posicion_cadena.split(",")]):
+                    if suf and (corte not in a.anterior_cortes.split("/")
+                                or tipo not in a.anterior_modelos.split(",")):
+                        continue
+                    pos_txt, _, restos = corte.partition(":")
+                    cs = sorted(int(x) for x in pos_txt.split(","))
+                    resto = [i for i in range(P) if i not in cs]
+                    grupos = [(c, c) for c in cs]
+                    if not restos and resto:
+                        grupos.append((resto[0], resto[-1]))
+                    pn_ = ("p0a6" if cs == list(range(P))
+                           else "p" + "".join(map(str, cs)))
+                    for ini_ in inicios:
+                        bb = [0.0] * NT if ini_ == "cero" else beta
+                        t1 = time.time()
+                        dl = np.zeros_like(Sv["s"])
+                        pn = np.zeros(len(Sv["s"]), np.float32)
+                        cuantas = []
+                        previo = None
+                        for lo, hi in grupos:
+                            parte = (je >= lo) & (je <= hi)
+                            cuantas.append(int(parte.sum()))
+                            Tt = _tomar(Teu, parte.nonzero()[:, 0])
+                            if per == "pasos":
+                                Tt["peso"] = wpos_t[Tt["tramo"], Tt["j"]]
+                            mod = crear(tipo, P, bb, a.oculta, b0, a.semilla,
+                                        a.dispositivo, ESCALA[ini_], ext)
+                            if cad and previo is not None:
+                                # en cadena: la capa de j arranca de la anterior
+                                mod.load_state_dict(previo)
+                            if len(Tt["y"]):
+                                entrenar(mod, Tt, a.pasos, a.lote, a.lr, a.semilla,
+                                         tipo=per, lam=a.lambda_ce)
+                            previo = {kk: vv.detach().clone()
+                                      for kk, vv in mod.state_dict().items()}
+                            d_, p_ = predecir(mod, Tvu)
+                            v_ = (Sv["j"] >= lo) & (Sv["j"] <= hi)
+                            dl[v_], pn[v_] = d_[v_], p_[v_]
+                        nom0 = f"{tipo}_{per}_{ini_}_{pn_}"
+                        cola = ("_cad" if cad else "") + suf
+                        unica = f"{tipo}_{per}_{ini_}" + suf
+                        r_ = np.isin(Sv["j"], resto)
+                        salidas = {}
+                        if not restos:
+                            salidas[nom0 + cola] = (Sv["s"] + dl, pn)
+                        for r in restos:
+                            # resto de las posiciones: b = base fija, u = la capa
+                            # unica del mismo modelo, perdida y senales
+                            ref = ini_ if r == "b" else unica
+                            if ref not in variantes:
+                                _fila(f"{nom_p} {nom0}{r}{cola}: falta {ref}")
+                                continue
+                            sp_r, pn_r = variantes[ref]
+                            salidas[nom0 + r + cola] = (
+                                np.where(r_[:, None], sp_r, Sv["s"] + dl),
+                                np.where(r_, pn_r, pn))
+                        variantes.update(salidas)
+                        txt_c = ", ".join(
+                            f"j {lo}" + (f"-{hi}" if hi > lo else "") + f" {n}"
+                            for (lo, hi), n in zip(grupos, cuantas))
+                        for nom in salidas:
+                            rep.setdefault("por_posicion", {})[nom] = {
+                                f"{lo}-{hi}": n
+                                for (lo, hi), n in zip(grupos, cuantas)}
+                            _fila(f"{nom_p} {nom}: {len(grupos)} capas de {a.pasos} "
+                                  f"pasos en {time.time() - t1:.0f} s; posiciones "
+                                  f"de entrenamiento por capa {txt_c}")
         if a.llenar:
             rep["llenar"] = variantes_llenar(a, Te, Tv, Sv, b0, P, beta, inicios[0],
                                              nom_p, variantes, pn_base)
@@ -1497,6 +1726,12 @@ def main(argv=None) -> None:
                 ra = f"{k.split('_', 1)[0]}_acept_{base}"
                 if base and ra in variantes:
                     refs[k] = ("sin", "beta", "beta_T", "beta_tauT", ra)
+        for k in variantes:
+            extra = refs_capas(k, variantes)
+            if extra:
+                refs[k] = tuple(dict.fromkeys(
+                    (*refs.get(k, ("sin", "beta", "beta_T", "beta_tauT")),
+                     *extra)))
         for k, M in Ms.items():
             r = None
             for rn in refs.get(k, ("sin", "beta", "beta_T", "beta_tauT")):
@@ -1510,11 +1745,16 @@ def main(argv=None) -> None:
             if r is None:
                 r = resumen_variante(d, sv, Sv, M, None, "sin")
             rep["variantes"][k] = r
-        rep["ganados"] = ganados_perdidos(d, sv, Sv, Ms, nom_p)
-        rep["valor"] = prediccion_valor(d, sv, Sv, variantes, nom_p)
-        rep["puestos"] = puestos(d, sv, Sv, {
-            k: M for k, M in Ms.items() if k in ("sin", "beta", "beta_T", "beta_tauT")
-            or "_acept_" in k}, nom_p)
+        rep["valor"] = prediccion_valor(d, sv, Sv, variantes, nom_p, a.por_j)
+        for k, r in rep["variantes"].items():
+            for tn, x in r.items():
+                _fila(f"{nom_p} {k} {tn}: {x['posiciones']} pos; nll16 "
+                      f"{_fmt(x['nll16'])} nll17 {_fmt(x['nll17'])}; lista q "
+                      f"{_fmt(x['lista_q'])} real {_fmt(x['lista_real'])} ece "
+                      f"{_fmt(x['lista_ece'])}; acept0 {_fmt(x['acept0'])}; juez "
+                      f"{_fmt(x['el_juez'])} ({x['filas_juez']} filas)"
+                      + "".join(f"; {kk.replace('_menos_', '-')} {_fd(vv)}"
+                                for kk, vv in x.items() if "_menos_" in kk))
         for k, r in rep["variantes"].items():
             for tn, x in r.items():
                 t_ = x["tasas"]
@@ -1528,15 +1768,12 @@ def main(argv=None) -> None:
                       f"{t_['posiciones_con_p']} posiciones; correcto en la lista y en "
                       f"puestos 9-16: q {_fmt(t_['bajos_q'])}, q filtrada "
                       f"{_fmt(t_['bajos_q_filtrada'])} (n {t_['bajos_en_lista_n']})")
-        for k, r in rep["variantes"].items():
-            for tn, x in r.items():
-                _fila(f"{nom_p} {k} {tn}: {x['posiciones']} pos; nll16 "
-                      f"{_fmt(x['nll16'])} nll17 {_fmt(x['nll17'])}; lista q "
-                      f"{_fmt(x['lista_q'])} real {_fmt(x['lista_real'])} ece "
-                      f"{_fmt(x['lista_ece'])}; acept0 {_fmt(x['acept0'])}; juez "
-                      f"{_fmt(x['el_juez'])} ({x['filas_juez']} filas)"
-                      + "".join(f"; {kk.replace('_menos_', '-')} {_fd(vv)}"
-                                for kk, vv in x.items() if "_menos_" in kk))
+        if a.con_orden:
+            rep["ganados"] = ganados_perdidos(d, sv, Sv, Ms, nom_p)
+            rep["puestos"] = puestos(d, sv, Sv, {
+                k: M for k, M in Ms.items()
+                if k in ("sin", "beta", "beta_T", "beta_tauT")
+                or "_acept_" in k}, nom_p)
         if a.curva:
             rep["curva"] = curva(a, d, se, Se, Tv, sv, b0, P, beta, nom_p)
         informe["particiones"][nom_p] = rep

@@ -112,7 +112,7 @@ NINGUNO = K
 CAPTURAS = ("20261215-210031", "20261216-010658", "20261216-014412",
             "20261216-015921")
 # lo que se lee de cada captura (sin h5: no hace falta y pesa 28 KB por fila)
-LEER = ("meta", "cand", "pares", "punt", "borr", "emit")
+LEER = ("meta", "cand", "unario", "pares", "punt", "borr", "emit")
 # columnas del conjunto: nombre -> (forma por fila, dtype)
 CAMPOS = {
     "cand": ((K,), np.int32), "s_sin": ((K,), np.float32),
@@ -126,6 +126,7 @@ CAMPOS = {
     "logp_x": ((), np.float32), "fila": ((), np.int64), "pedido": ((), np.int64),
     "captura": ((), np.uint8), "n_prop": ((), np.uint8), "n_acept": ((), np.uint8),
     "prop": ((), np.int8),
+    "par": ((K,), np.float32),
 }
 
 
@@ -367,6 +368,11 @@ def _posiciones(lote, c, ic, filas, x, src, sen, sig_a, exacto, cuentas, autoc):
     pa = lote["pares"][filas]
     pares_prev = np.take_along_axis(pa, prev[:, :, None, None], 2)[:, :, 0] \
         .astype(np.float32)
+    # termino de par del selector: pares[j, prev, k] - unario[j, k] (el empujon
+    # de la memoria va en los dos y se cancela; sin unario, NaN)
+    par = (pares_prev - lote["unario"][filas].astype(np.float32)
+           if "unario" in lote.datos else np.full(pares_prev.shape, np.nan,
+                                                    np.float32))
     mb = (np.nan_to_num(lote["mem_beta"][filas].astype(np.float32))
           if "mem_beta" in lote.datos else np.zeros(cand.shape, np.float32))
     pp = B.Params.de(m).fila(filas)
@@ -419,7 +425,7 @@ def _posiciones(lote, c, ic, filas, x, src, sen, sig_a, exacto, cuentas, autoc):
         "top_k": pp.top_k[r], "top_p": pp.top_p[r], "min_p": mp[r, j],
         "logp_x": lpx[r, j], "fila": f_.astype(np.int64) + ic * 100_000_000,
         "pedido": pedido, "captura": np.full(len(r), ic), "n_prop": n_prop[r],
-        "n_acept": n_ac[r], "prop": prop[r, j],
+        "n_acept": n_ac[r], "prop": prop[r, j], "par": par[r, j],
     }
     return {k: np.asarray(v).astype(CAMPOS[k][1]) for k, v in out.items()}
 
