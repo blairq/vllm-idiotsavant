@@ -1199,13 +1199,19 @@ def fase_neutro(p: Panel, k: str, ids: dict, est: dict) -> int:
     if c is not None:
         p.anotar(f"capa         {'ok ' if int(c.get('usar', -1)) == 0 else 'MAL'} "
                  f"ranura en servicio {c.get('usar')}, version {c.get('version')}")
+    previas = sorted(SALIDA.glob("memoria_neutro_*.json"))
     t = tanda(p, k, ids, CASOS_MEMORIA, "neutro", por_pedido=True)
     _guardar(SALIDA / f"memoria_neutro_{time.strftime('%Y%m%d-%H%M%S')}.json", t)
     filas_velocidad(p, "neutro", t)
     malos = sum(1 for v in t.values() if v["mal"])
     if c is not None:
         malos += int(c.get("usar", -1)) != 0
-    for nombre, ruta in (("con", MEMORIA_CON), ("hoy", MEMORIA_HOY)):
+    # la pasada anterior de esta misma fase: si no repite, la prueba no es
+    # determinista como esta y las otras dos comparaciones no dicen nada
+    refs = [("con", MEMORIA_CON), ("hoy", MEMORIA_HOY)]
+    if previas:
+        refs.insert(0, ("anterior", previas[-1]))
+    for nombre, ruta in refs:
         ref = _leer(ruta)
         comunes = set(ref) & set(t)
         p.anotar(f"referencia   {nombre} ({ruta.name}): {len(comunes)} pedidos comunes")
