@@ -323,22 +323,46 @@ def cargar_codebook(dir_borrador: str | pathlib.Path):
 
 
 def con_cruzado(pesos: dict, r: int, H: int, semilla: int,
-                escala: float = 0.1) -> dict[str, np.ndarray]:
-    """Suma P [r, d] al azar chica y Q [r, H] en cero (ds = 0: arranca igual)."""
+                escala: float = 0.1, se: float = 1.0) -> dict[str, np.ndarray]:
+    """Suma P [r, d] al azar chica y Q [r, H] en cero (ds = 0: arranca igual); con
+    ``se`` (normalizar), P chica sobre e_k / se."""
     d = int(CODEBOOK.shape[1])
     rng = np.random.default_rng(semilla + 2)
     w = dict(pesos)
-    w["P"] = (rng.standard_normal((r, d)) * escala / np.sqrt(d)).astype(np.float32)
+    w["P"] = (rng.standard_normal((r, d)) * escala / np.sqrt(d) / se).astype(
+        np.float32)
     w["Q"] = np.zeros((r, H), np.float32)
     return w
 
 
-def ds_torch(P, Q, cand, h):
-    """ds [M, 16] (torch): ``cand`` [M, 16] ids, ``h`` [M, H] float32."""
+def ds_torch(P, Q, cand, h, se: float = 1.0, sh: float = 1.0):
+    """ds [M, 16] (torch): ``cand`` [M, 16] ids, ``h`` [M, H] float32; ``se`` y
+    ``sh`` dividen e_k y h (``--cruzado-normalizar``; 1: tal cual)."""
     import torch
 
     e = CODEBOOK[cand.to(torch.int64)].float()                  # [M, 16, d]
+    if se != 1.0:
+        e = e / se
+    if sh != 1.0:
+        h = h / sh
     return ((e @ P.T) * (h @ Q.T)[:, None, :]).sum(-1)
+
+
+def escala_e() -> float:
+    """RMS por elemento del ``successor_codebook`` entero."""
+    import torch
+
+    return float(torch.cat([CODEBOOK[i:i + 65536].float().pow(2).sum()[None]
+                            for i in range(0, CODEBOOK.shape[0], 65536)]).sum()
+                 .div(CODEBOOK.numel()).sqrt())
+
+
+def escala_h(pos: dict, n: int = 8192, semilla: int = 0) -> float:
+    """RMS por elemento de h en hasta ``n`` posiciones al azar."""
+    M = len(pos["s"])
+    sel = np.random.default_rng(semilla).choice(M, min(n, M), replace=False)
+    h = FMT.h_float32(pos["h"][np.sort(sel)]).astype(np.float64)
+    return float(np.sqrt((h ** 2).mean()))
 
 
 def ds_de(pesos: dict, pos: dict) -> np.ndarray:
@@ -403,26 +427,38 @@ def aceptacion(pos: dict, g: np.ndarray) -> np.ndarray:
 
 def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
              semilla: int, decaimiento_a: float = 0.0,
-             decaimiento_cruzado: float = 0.0) -> tuple[dict, list[float]]:
+             decaimiento_cruzado: float = 0.0, lr_cruzado: float = 1.0,
+             normalizar: bool = False) -> tuple[dict, list[float]]:
     """Adam sobre -sum_k min(p, q) con el mismo orden que ``log_q`` (la mascara de
     los filtros sale de los puntajes sin gradiente). ``decaimiento_a`` > 0: AdamW
     con ese decaimiento de pesos solo sobre la proyeccion del estado (A y a);
     ``decaimiento_cruzado`` > 0, lo mismo sobre P y Q del termino cruzado; el
-    resto sin decaimiento. Devuelve (pesos, perdida cada 100 pasos)."""
+    resto sin decaimiento. ``lr_cruzado``: factor del lr de P y Q. ``normalizar``:
+    P y Q se entrenan sobre e_k / RMS(codebook) y h / RMS(h) y la escala se pliega
+    al devolverlos (el termino es el mismo con las entradas crudas). Devuelve
+    (pesos, perdida cada 100 pasos)."""
     import torch
 
     torch.manual_seed(semilla)
     rng = np.random.default_rng(semilla)
-    W = {k: torch.tensor(np.asarray(v, np.float32), requires_grad=True)
+    se = sh = 1.0
+    if normalizar and "Q" in pesos:
+        se, sh = escala_e(), escala_h(pos, semilla=semilla)
+    pliegue = {"P": se, "Q": sh}
+    W = {k: torch.tensor(np.asarray(v, np.float32) * pliegue.get(k, 1.0),
+                         requires_grad=True)
          for k, v in pesos.items()}
     grupos = [(("A", "a"), decaimiento_a), (("P", "Q"), decaimiento_cruzado)]
-    grupos = [(ks, d) for ks, d in grupos if d > 0 and ks[0] in W]
+    grupos = [(ks, d) for ks, d in grupos
+              if ks[0] in W and (d > 0 or (ks[0] == "P" and lr_cruzado != 1.0))]
     if grupos:
         con = {k for ks, _ in grupos for k in ks}
         opt = torch.optim.AdamW(
             [{"params": [v for k, v in W.items() if k not in con],
               "weight_decay": 0.0}]
-            + [{"params": [W[k] for k in ks], "weight_decay": d} for ks, d in grupos],
+            + [{"params": [W[k] for k in ks], "weight_decay": d,
+                "lr": lr * (lr_cruzado if ks[0] == "P" else 1.0)}
+               for ks, d in grupos],
             lr=lr)
     else:
         opt = torch.optim.Adam(W.values(), lr=lr)
@@ -439,7 +475,7 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
         g = h @ W["w2"] + W["b2"][0]
         if "Q" in W:
             g = g + ds_torch(W["P"], W["Q"], torch.from_numpy(b["cand"]),
-                             torch.from_numpy(h_de(b)))
+                             torch.from_numpy(h_de(b)), se, sh)
         g = torch.maximum(torch.minimum(g, G), -G)
         esc = torch.from_numpy((b["tau"] * b["temp"]).astype(np.float32))[:, None]
         s1 = torch.from_numpy(b["s"]) + esc * g
@@ -463,7 +499,8 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
         if paso % 100 == 0:
             hist.append(round(acum / 100, 5))
             acum = 0.0
-    return {k: v.detach().numpy().astype(np.float32) for k, v in W.items()}, hist
+    return {k: (v.detach().numpy() / pliegue.get(k, 1.0)).astype(np.float32)
+            for k, v in W.items()}, hist
 
 
 def aceptacion_por_partes(pesos: dict | None, pos: dict,
@@ -474,6 +511,38 @@ def aceptacion_por_partes(pesos: dict | None, pos: dict,
     out = [aceptacion(b, g_de(pesos, b)) for b in
            (_tomar(pos, slice(i, i + parte)) for i in range(0, M, parte))]
     return np.concatenate(out) if out else np.zeros(0, np.float32)
+
+
+def escalas(pesos: dict, pos: dict, ref: dict | None = None,
+            parte: int = 4096) -> dict:
+    """Fuera de linea, con el termino cruzado: norma media de h y de
+    successor_codebook[cand], RMS de ds y fraccion de (posicion, candidato) con |g|
+    en el tope G, sin el termino (solo el MLP de la misma capa) y con el; con
+    ``ref``, la de esa capa."""
+    import torch
+
+    M = len(pos["s"])
+    acc = dict.fromkeys(("nh", "ne", "ds2", "sin", "con", "ref"), 0.0)
+    for i in range(0, M, parte):
+        b = _tomar(pos, slice(i, i + parte))
+        h = FMT.h_float32(b["h"])
+        acc["nh"] += float(np.linalg.norm(h, axis=-1).sum())
+        e = CODEBOOK[torch.from_numpy(b["cand"]).to(torch.int64)].float()
+        acc["ne"] += float(e.norm(dim=-1).sum())
+        ds = ds_de(pesos, b)
+        acc["ds2"] += float((ds.astype(np.float64) ** 2).sum())
+        G = b["G"][:, None]
+        gm = FMT.g(pesos, z_de(pesos, z_base(b), h_de(b)))
+        acc["sin"] += float((np.abs(gm) >= G).sum())
+        acc["con"] += float((np.abs(gm + ds) >= G).sum())
+        if ref is not None:
+            gr = FMT.g(ref, z_de(ref, z_base(b), h_de(b)))
+            acc["ref"] += float((np.abs(gr) >= G).sum())
+    n = max(M, 1)
+    return {"norma_h": acc["nh"] / n, "norma_e": acc["ne"] / (n * K),
+            "rms_ds": float(np.sqrt(acc["ds2"] / (n * K))),
+            "tope_sin": acc["sin"] / (n * K), "tope_con": acc["con"] / (n * K),
+            "tope_ref": acc["ref"] / (n * K) if ref is not None else None}
 
 
 def diagnostico(nuevo: dict, servida: dict | None, Pe: dict, Pa: dict,
@@ -715,7 +784,9 @@ class Ciclo:
         else:
             desde = f"desde la version {self.version_serv} ({motivo})"
         if self.a.cruzado:
-            self.cand = con_cruzado(self.cand, self.a.cruzado, self.H, self.a.semilla)
+            self.cand = con_cruzado(
+                self.cand, self.a.cruzado, self.H, self.a.semilla,
+                se=escala_e() if self.a.cruzado_normalizar else 1.0)
         _fila(f"formato {2 if self.E else 1}: oculta {FMT.oculta_de(self.cand)}"
               + (f", estado E {self.E} sobre H {self.H}" if self.E else "")
               + (f", cruzado r {self.a.cruzado} sobre H {self.H}" if self.a.cruzado
@@ -781,7 +852,8 @@ class Ciclo:
         Pe, Pa = _tomar(pos, ent), _tomar(pos, ap)
         semilla = a.semilla + len(self.historia)
         nuevo, hist = entrenar(self.cand, Pe, a.pasos, a.lote, a.lr, semilla,
-                               a.decaimiento_a, a.decaimiento_cruzado)
+                               a.decaimiento_a, a.decaimiento_cruzado,
+                               a.lr_cruzado, a.cruzado_normalizar)
         self.cand = nuevo
         r["entrenado"] = True
         r["perdida_cada_100"] = hist
@@ -798,6 +870,8 @@ class Ciclo:
             # y el mismo apartado): por tramo, y lo entrenado contra lo apartado
             r["diagnostico"] = diagnostico(nuevo, self.serv, Pe, Pa, a_new, a_srv,
                                            self.ref)
+            if "Q" in nuevo:
+                r["escalas"] = escalas(nuevo, Pa, self.ref)
         # control: la g capturada en las filas servidas con la version vigente
         ctl = Pa["version"] == self.version_serv
         r["control_n"] = int(ctl.sum())
@@ -954,6 +1028,15 @@ class Ciclo:
                 + (f"; contra la referencia en lo apartado "
                    f"{ic(dg['contra_referencia'])}"
                    if "contra_referencia" in dg else ""))
+        es = r.get("escalas")
+        if es:
+            ref = ("" if es["tope_ref"] is None
+                   else f"; la referencia {100 * es['tope_ref']:.2f} %")
+            _fila(f"ciclo {r['ciclo']} escalas: norma media de h {es['norma_h']:.3f}, "
+                  f"de successor_codebook[cand] {es['norma_e']:.4f}; RMS de ds "
+                  f"{es['rms_ds']:.4f}; |g| en el tope: sin el termino "
+                  f"{100 * es['tope_sin']:.2f} %, con el termino "
+                  f"{100 * es['tope_con']:.2f} %{ref}")
         (self.salida / "ciclos.json").write_text(json.dumps(
             self.historia, indent=1, ensure_ascii=False, default=float))
         return r
@@ -1001,6 +1084,11 @@ def argumentos(argv=None):
                          "--borrador; 0 (por defecto): sin termino")
     ap.add_argument("--decaimiento-cruzado", type=float, default=0.0,
                     help="decaimiento de pesos (AdamW) solo sobre P y Q")
+    ap.add_argument("--lr-cruzado", type=float, default=1.0,
+                    help="factor del lr para P y Q del termino cruzado (1: el mismo)")
+    ap.add_argument("--cruzado-normalizar", action="store_true",
+                    help="entrena P y Q sobre e_k y h divididos por su RMS medido; la "
+                         "escala se pliega en P y Q (el termino no cambia de forma)")
     ap.add_argument("--borrador", default=None,
                     help="carpeta del checkpoint del borrador que carga el engine "
                          "(su model.safetensors trae el successor_codebook)")
