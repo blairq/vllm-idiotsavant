@@ -1200,7 +1200,25 @@ def fase_neutro(p: Panel, k: str, ids: dict, est: dict) -> int:
         p.anotar(f"capa         {'ok ' if int(c.get('usar', -1)) == 0 else 'MAL'} "
                  f"ranura en servicio {c.get('usar')}, version {c.get('version')}")
     previas = sorted(SALIDA.glob("memoria_neutro_*.json"))
+    # el arranque del contenedor (solo StartedAt) y el codigo montado: la pasada
+    # cuenta las de esta fase desde ese arranque
+    arranque = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}",
+                               CONTENEDOR], capture_output=True, text=True,
+                              timeout=60).stdout.strip()
+    raiz = AQUI.parents[2]
+    commit = subprocess.run(["git", "-C", str(raiz), "rev-parse", "--short=10",
+                             "HEAD"], capture_output=True, text=True).stdout.strip()
+    sucio = subprocess.run(["git", "-C", str(raiz), "status", "--porcelain",
+                            "--untracked-files=no"], capture_output=True,
+                           text=True).stdout.strip()
+    pasada = 1 + sum(1 for r in previas
+                     if next(iter(json.loads(r.read_text()).values()),
+                             {}).get("arranque") == arranque)
+    p.anotar(f"pasada       {pasada} desde el arranque {arranque}; codigo {commit}"
+             + (" con cambios sin commitear" if sucio else ""))
     t = tanda(p, k, ids, CASOS_MEMORIA, "neutro", por_pedido=True)
+    for v in t.values():
+        v.update(arranque=arranque, pasada=pasada, commit=commit, sucio=bool(sucio))
     _guardar(SALIDA / f"memoria_neutro_{time.strftime('%Y%m%d-%H%M%S')}.json", t)
     filas_velocidad(p, "neutro", t)
     malos = sum(1 for v in t.values() if v["mal"])
