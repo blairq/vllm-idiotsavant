@@ -212,6 +212,7 @@ def posiciones(d: dict, G: float = G_DEFECTO) -> tuple[dict, int]:
         "rep": m["rep"][r], "frec": m["frec"][r], "pres": m["pres"][r],
         "min_p": mp[r, j], "top_k": m["top_k"][r], "top_p": m["top_p"][r],
         "pedido": m["pedido"][r].astype(np.int64), "orden": d["orden"][r],
+        "ns": m["ns"][r],
         "version": m["version"][r], "j": j.astype(np.uint8),
         "tramo": m["tramo"][r, j], "G": tope,
     }, sin_pedido
@@ -1016,6 +1017,10 @@ def argumentos(argv=None):
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
                     help="HOST=CONTENEDOR: prefijo de rutas (por defecto iguales)")
+    ap.add_argument("--contrastar", default=None,
+                    help="carpeta de captura: aceptacion real del engine contra la "
+                         "esperada con la capa servida y en cero, en las mismas "
+                         "posiciones, por version y tramo; termina")
     ap.add_argument("--orden-cero", action="store_true",
                     help="manda la orden cero (ranura 0, g = 0 en todos los rangos, "
                          "con su marca) y termina")
@@ -1108,6 +1113,94 @@ def orden_cero(a, salida: pathlib.Path) -> dict:
     return out
 
 
+def _por_partes(pos: dict, g: np.ndarray, parte: int = 8192) -> np.ndarray:
+    M = len(pos["p"])
+    return (np.concatenate([aceptacion(_tomar(pos, slice(i, i + parte)),
+                                       g[i:i + parte]) for i in range(0, M, parte)])
+            if M else np.zeros(0, np.float32))
+
+
+def _corr_por_pedido(a: np.ndarray, b: np.ndarray, pedido: np.ndarray
+                     ) -> tuple[float | None, int]:
+    """Pearson entre las medias por pedido de ``a`` y ``b`` (None con < 3)."""
+    u, inv = np.unique(pedido, return_inverse=True)
+    if len(u) < 3:
+        return None, int(len(u))
+    n = np.bincount(inv).astype(np.float64)
+    ma, mb = np.bincount(inv, a) / n, np.bincount(inv, b) / n
+    if ma.std() == 0 or mb.std() == 0:
+        return None, int(len(u))
+    return float(np.corrcoef(ma, mb)[0, 1]), int(len(u))
+
+
+def contraste(pos: dict) -> list[dict]:
+    """En las mismas posiciones verificadas, por version servida y por tramo (y
+    todos los tramos): aceptacion REAL del engine (la propuesta j aceptada: j <
+    ns - 1), ESPERADA con la capa servida (la g capturada, ya recortada) y
+    ESPERADA en cero; sesgo esperada(servida) - real y ganancia esperada(servida)
+    - esperada(cero), con IC95 por pedido, y la correlacion por pedido entre
+    esperada(servida) y real."""
+    real = (pos["j"].astype(np.int64) < pos["ns"].astype(np.int64) - 1
+            ).astype(np.float64)
+    e_srv = _por_partes(pos, pos["g_serv"].astype(np.float32)).astype(np.float64)
+    e_cero = _por_partes(pos, np.zeros((len(real), K), np.float32)).astype(
+        np.float64)
+    ver, tr, ped = np.asarray(pos["version"]), np.asarray(pos["tramo"]), pos["pedido"]
+    out = []
+    for v in np.unique(ver):
+        for t, nombre in [(None, "todos"), *enumerate(TRAMOS)]:
+            m = (ver == v) & (True if t is None else tr == t)
+            if not m.any():
+                continue
+            rho, n_ped = _corr_por_pedido(e_srv[m], real[m], ped[m])
+            out.append({
+                "version": int(v), "tramo": nombre, "posiciones": int(m.sum()),
+                "pedidos": n_ped, "real": float(real[m].mean()),
+                "esperada_servida": float(e_srv[m].mean()),
+                "esperada_cero": float(e_cero[m].mean()),
+                "sesgo": dif_pareada(e_srv[m], real[m], ped[m]),
+                "ganancia": dif_pareada(e_srv[m], e_cero[m], ped[m]),
+                "corr_pedido": rho})
+    return out
+
+
+def contrastar(a, salida: pathlib.Path) -> list[dict]:
+    """``--contrastar DIR``: ``contraste`` sobre todos los fragmentos de una
+    carpeta de captura (sin el campo h), una fila por version y tramo."""
+    lector = Lector(pathlib.Path(a.contrastar))
+    bloques, sin_pedido = [], 0
+    while True:
+        frs = lector.nuevos(tope=1_000_000)
+        if not frs:
+            break
+        for fr in frs:
+            p_, sp = posiciones(juntar([{k: v for k, v in fr.items()
+                                         if k != FMT.CAMPO_H}]), a.G)
+            bloques.append(p_)
+            sin_pedido += sp
+    pos = concatenar(bloques)
+    _fila(f"contraste {a.contrastar}: {len(pos.get('p', ()))} posiciones "
+          f"verificadas con pedido; dejadas por pedido -1 {sin_pedido}; fragmentos "
+          f"salteados {lector.salteados}")
+    if not len(pos.get("p", ())):
+        raise SystemExit(2)
+    filas = contraste(pos)
+
+    def ic(x):
+        c = x.get("ic95")
+        return (f"{x['dif']:+.4f} [{c[0]:+.4f}, {c[1]:+.4f}]" if c else "-")
+    for r in filas:
+        rho = "-" if r["corr_pedido"] is None else f"{r['corr_pedido']:+.3f}"
+        _fila(f"contraste v{r['version']} {r['tramo']}: {r['posiciones']} posiciones, "
+              f"{r['pedidos']} pedidos; real {r['real']:.4f}, esperada servida "
+              f"{r['esperada_servida']:.4f}, esperada cero {r['esperada_cero']:.4f}; "
+              f"sesgo (esperada servida - real) {ic(r['sesgo'])}; ganancia "
+              f"(servida - cero) {ic(r['ganancia'])}; correlacion por pedido "
+              f"esperada-real {rho}")
+    (salida / "contraste.json").write_text(json.dumps(filas, indent=1, default=float))
+    return filas
+
+
 def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
@@ -1140,6 +1233,8 @@ def main(argv=None) -> list[dict]:
         _fila(f"fin: no puedo escribir en {salida} ({type(e).__name__}: {e}); "
               "--salida con una carpeta propia")
         raise SystemExit(2) from None
+    if a.contrastar:
+        return contrastar(a, salida)
     if a.orden_cero:
         return [orden_cero(a, salida)]
     if a.cargar_archivo:
