@@ -1164,6 +1164,46 @@ def servido(a) -> dict:
               f"sin {x['fijo_sin']:.3f}, emulado sin {x['emulado_sin']:.3f}; con - sin "
               f"(fijo) {_fd(x['fijo_con_menos_sin'])}; registrada - emulado sin "
               f"{_fd(x['registrada_menos_emulado_sin'])}")
+    # por pedido, con lo que dice pedidos.jsonl
+    info: dict = {}
+    pj = pathlib.Path(c.ruta) / "pedidos.jsonl"
+    if pj.exists():
+        for linea in pj.read_text().splitlines():
+            if linea.strip():
+                d_ = json.loads(linea)
+                info[int(d_.get("indice", -1))] = d_
+    largos = []
+    res["por_pedido"] = {}
+    for p_ in np.unique(ped[sel]):
+        fs = sel & (ped == p_)
+        d_ = info.get(int(p_), {})
+        x = {"pasos": int(fs.sum()), "tokens": int(m["n_emit"][fs].sum()),
+             "n_acept_real": float(m["n_acept"][fs].mean()),
+             **{nom: float(np.nanmean(s[nom][fs])) for nom in variantes},
+             "hash": d_.get("hash"), "tokens_prompt": d_.get("tokens_prompt"),
+             "tokens_salida": d_.get("tokens_salida"), "motivo": d_.get("motivo"),
+             "tramos": {tn: int((fs & (m["tramo"] == t)).sum())
+                        for t, tn in enumerate(TRAMOS)}}
+        res["por_pedido"][int(p_)] = x
+        if (d_.get("tokens_salida") or 0) >= 2900:
+            largos.append(int(p_))
+        _fila(f"servido pedido {int(p_)} ({x['hash']}, prompt {x['tokens_prompt']}, "
+              f"salida {x['tokens_salida']}, {x['motivo']}): {x['pasos']} pasos, "
+              f"{x['tokens']} tokens; n_acept real {x['n_acept_real']:.3f}; juez "
+              f"registrada {x['registrada']:.3f}, emulado sin {x['emulado_sin']:.3f}, "
+              f"dif {x['registrada'] - x['emulado_sin']:+.3f}")
+    if largos:
+        fs = sel & np.isin(ped, largos)
+        x = {"pedidos": largos, "pasos": int(fs.sum()),
+             "n_acept_real": float(m["n_acept"][fs].mean()),
+             **{nom: float(np.nanmean(s[nom][fs])) for nom in variantes},
+             "dif": Rp.dif_pareada(s["registrada"][fs], s["emulado_sin"][fs],
+                                   ped[fs])}
+        res["largos"] = x
+        _fila(f"servido pedidos de 3000 de salida {largos}: {x['pasos']} pasos; "
+              f"n_acept real {x['n_acept_real']:.3f}; juez registrada "
+              f"{x['registrada']:.3f}, emulado sin {x['emulado_sin']:.3f}; "
+              f"{_fd(x['dif'])}")
     return res
 
 
