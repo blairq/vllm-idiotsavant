@@ -2438,6 +2438,47 @@ def _corrector_filas(p: Panel, nom: str, c: dict | None,
     return 0
 
 
+CAPA_METRICAS_S = 25.0   # la API lee la capa cada 10 s (``metricas_memoria``)
+
+
+def _capa_metricas(p: Panel, nom: str, k: str) -> int:
+    """``vllm:q4_vivo_capa_version{rol}`` y ``_aceptacion{rol}`` de ``/metrics``
+    contra el bloque ``corrector`` de ``/vivo/estado`` leido en el mismo momento:
+    version en servicio y anterior (sin anterior, sin serie), aceptacion de cada una
+    (sin propuestas, sin serie; a 1e-3, por los chequeos de salud entre las dos
+    lecturas). Reintenta hasta ``CAPA_METRICAS_S`` (la lectura de la API es cada
+    10 s)."""
+    pre = "vllm:q4_vivo_capa_"
+    fin = time.monotonic() + CAPA_METRICAS_S
+    while True:
+        c = http("/vivo/estado", k).get("corrector") or {}
+        m = vivo_carga.metricas(URL)
+        g = {(n.removeprefix(pre), dict(et).get("rol")): v for (n, et), v in m.items()
+             if n.startswith(pre)}
+        esperado = {}
+        ant = c.get("anterior")
+        for rol, ver, bloque in (("actual", c.get("version"), c.get("en_servicio")),
+                                 ("anterior", (ant or {}).get("version"), ant)):
+            if ver is None:
+                continue
+            esperado[("version", rol)] = float(ver)
+            a = (bloque or {}).get("aceptacion")
+            if a is not None:
+                esperado[("aceptacion", rol)] = float(a)
+        ok = (set(g) == set(esperado) and all(
+            abs(g[x] - v) <= (0 if x[0] == "version" else 1e-3)
+            for x, v in esperado.items()))
+        if ok or time.monotonic() > fin:
+            break
+        time.sleep(2.0)
+    def texto(d):
+        return ", ".join(f"{n}{{rol={r}}} {v:.4g}"
+                         for (n, r), v in sorted(d.items())) or "-"
+    p.anotar(f"metricas capa {'ok ' if ok else 'MAL'} {nom}: /metrics {texto(g)}; "
+             f"/vivo/estado {texto(esperado)}")
+    return int(not ok)
+
+
 def _corrector_fragmentos(p: Panel, nom: str, cap: dict,
                           captura_apagada: bool = False) -> bool:
     """Los fragmentos cerrados de la captura liviana de este arranque (la carpeta
@@ -2685,6 +2726,8 @@ def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
     _tasas_filas(p, nom, d, pd, t)
     malos += _corrector_filas(p, nom, http("/vivo/estado", k).get("corrector"),
                               captura_apagada=sin_cap)
+    if http("/vivo/estado", k).get("corrector"):
+        malos += _capa_metricas(p, nom, k)
     m = _medida(t, lambda x: True)
     p.anotar(f"velocidad    {nom}: {m['acept_paso']:.3f} aceptados por paso, "
              f"{m['ms_paso']:.2f} ms por paso, {m['tok_s']:.1f} tok/s en "

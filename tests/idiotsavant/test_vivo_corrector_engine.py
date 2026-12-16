@@ -707,7 +707,7 @@ def test_trainer_bodies(tmp_path, monkeypatch):
     afuera.unlink()
 
 
-def test_engine_fragment_check(tmp_path):
+def test_engine_fragment_check(tmp_path, monkeypatch):
     """``vivo_engine`` row ``fragmentos``: ok with closed fragments whose log p has
     no NaN where verified (j < ns; -inf is p = 0, fine; NaN beyond is fine), MAL
     with a NaN in a verified
@@ -765,6 +765,23 @@ def test_engine_fragment_check(tmp_path):
     assert not ve._corrector_fragmentos(panel, "t", {"carpeta": str(raiz)},
                                         captura_apagada=True)
     assert "MAL" in filas_[-2]
+    # row "metricas capa": the gauges against the corrector block of /vivo/estado
+    corr = {"version": 3, "en_servicio": {"aceptacion": 0.6},
+            "anterior": {"version": 0, "aceptacion": 0.5}}
+    pre = "vllm:q4_vivo_capa_"
+    bien = {(pre + "version", (("rol", "actual"),)): 3.0,
+            (pre + "version", (("rol", "anterior"),)): 0.0,
+            (pre + "aceptacion", (("rol", "actual"),)): 0.6004,
+            (pre + "aceptacion", (("rol", "anterior"),)): 0.5}
+    monkeypatch.setattr(ve, "http", lambda ruta, k, *a: {"corrector": corr})
+    monkeypatch.setattr(ve, "CAPA_METRICAS_S", 0.0)
+    for m, malos in ((bien, 0), ({**bien, (pre + "version", (("rol", "actual"),)):
+                                  2.0}, 1),
+                     ({x: v for x, v in bien.items() if "anterior" not in x[1][0]},
+                      1)):
+        monkeypatch.setattr(ve.vivo_carga, "metricas", lambda url, m=m: m)
+        assert ve._capa_metricas(panel, "t", "k") == malos, filas_[-1]
+    assert filas_[-1].startswith("metricas capa MAL")
     # tasas and opencode: beta 0/0/0 unless --beta-lista says otherwise
     ap = types.SimpleNamespace
     assert ve.beta_lista(ap(beta_lista="0,0,0")) == (0.0, 0.0, 0.0)
