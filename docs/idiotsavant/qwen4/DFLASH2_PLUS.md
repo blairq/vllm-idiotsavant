@@ -109,6 +109,46 @@ proyecto cuando el contexto ya lo olvidó. Pendiente de esta etapa:
   margen de error). Hay que sortear por paso dentro del pedido, o comparar por
   bloques y acumular.
 
+## Métricas de la lista de tokens (`/metrics`)
+
+`vllm/idiotsavant/vivo/metricas_memoria.py`. El proceso de la API pide cada 10 s la
+orden `memoria_metricas` por `collective_rpc`; solo el rango 0 llama a
+`Memoria.resumen()` y `Memoria.foto()` (el rango 1 contesta sin tocar la placa) y la
+API usa solo esa respuesta: con TP=2 no se cuenta dos veces. Con varios procesos de
+API lee solo el 0. `resumen()` sincroniza la placa (las cuentas y, por cada pedido
+con ranura, sus listas): una vez cada 10 s, entre dos pasos; el raspado de
+`/metrics` no sincroniza nada (lee lo último guardado). Los acumulados del resumen
+salen como contadores (sufijo `_total`); si un acumulado baja se toma como reinicio.
+Con `VLLM_Q4_VIVO_MEMORIA_N` = 0 solo sale `memoria_tope` en 0.
+
+| Serie (`vllm:q4_vivo_memoria_…`) | Tipo | Etiquetas | Qué mide |
+| --- | --- | --- | --- |
+| `tope` | gauge | — | N del arranque (0: apagada) |
+| `lectura_ok` | gauge | — | 1 si la última lectura anduvo; 0 si falló (engine caído u ocupado) |
+| `n` | gauge | tramo | lugares en uso de la lista (por tramo de entrada) |
+| `listas` | gauge | tramo | 0 compartida, 1 por tramo |
+| `cruce` | gauge | tramo | factor de β de las otras listas (por tramo) |
+| `beta` / `beta_pos0` | gauge | tramo | β: el máximo sobre las posiciones / el de la posición 0 |
+| `forma` | gauge | tramo | 0 plana, 1 decae, 2 lista |
+| `vida` | gauge | tramo | vida media del puntaje por palabra (tokens) |
+| `siembra` | gauge | tramo | palabras del prompt que siembran la lista (grupo vivo) |
+| `abiertos` | gauge | grupo | pedidos con lista abierta (con ranura) |
+| `palabras` | gauge | grupo | palabras en las listas abiertas (suma) |
+| `llenas` | gauge | grupo | listas abiertas llenas |
+| `palabras_tramo` / `llenas_tramo` | gauge | grupo, tramo | lo mismo por lista de tramo (solo con listas por tramo) |
+| `palabras_pedido` | gauge | grupo, estadistica | palabras en la lista por pedido sobre los últimos pedidos que guarda el resumen (`lista.pedidos`, hasta 256): `pedidos`, `media`, `p50`, `p90`, `max` (cuantil por rango más cercano); sin etiqueta por pedido |
+| `pedidos_total` | contador | grupo | pedidos con lista (cerrados más abiertos) |
+| `caidas_total` | contador | grupo | palabras desalojadas |
+| `caidas_tramo_total` | contador | grupo, tramo | desalojos por tramo de la emisión que los causó |
+| `sembradas_total` | contador | grupo | palabras sembradas del prompt |
+| `cerrados_pedidos_total` / `cerrados_palabras_total` / `cerrados_llenas_total` | contador | grupo | pedidos cerrados, palabras en su lista al cerrar y cuántos cerraron llenos (palabras por pedido al cerrar = Δpalabras / Δpedidos) |
+| `tokens_total` | contador | grupo, tramo, clase, cuenta | posiciones con borrador y token emitido: `clase` aceptada o rechazo (las cuentas sin clase en su nombre van con `todas`), `cuenta` como en `resumen()["cuentas"]`: `emitidas`, `en_ventana` (estaba en la lista), `en_16`, `con_beta` (entre los 16 con empujón), `por_beta` (entró por el empujón, cota superior), `borrador_empujado` (con clase `rechazo`: el costo, el borrador propuso por el empujón y se rechazó) y las que se agreguen |
+
+Tasas (las arma el tablero): % de emitidas en la lista = Δ`en_ventana` / Δ`emitidas`;
+% con empujón = Δ`con_beta` / Δ`emitidas`; entradas por el empujón = Δ`por_beta` de
+la clase aceptada; caídas por minuto = Δ`caidas_total` / Δt. Como se lee cada 10 s,
+las tasas se toman sobre lapsos de un minuto o más.
+
 ## Lo aprendido de la primera corrida en vivo (2026-12-15, Pagoda, 56 min)
 
 - El circuito anduvo: capa identidad con peso 1, 9 a 13 versiones encadenadas

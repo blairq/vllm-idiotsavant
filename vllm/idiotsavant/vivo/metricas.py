@@ -380,6 +380,10 @@ def instalar_prom(gauge_cls, counter_cls, posiciones: int) -> PromVivo:
 
     codigo, rama = corrida.codigo()
     _prom = PromVivo(gauge_cls, counter_cls, codigo, rama, posiciones)
+    from vllm.idiotsavant.vivo import metricas_memoria
+
+    # lista de tokens: las lee una tarea de la API (``metricas_memoria.arrancar``)
+    metricas_memoria.instalar(gauge_cls, counter_cls)
     corrida.registro_api().arrancar_serie(_prom.foto)
     return _prom
 

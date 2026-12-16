@@ -1319,6 +1319,10 @@ class Worker(WorkerBase):
 
         if not control.ACTIVO:
             raise RuntimeError("vivo_orden: VLLM_Q4_VIVO no esta prendido")
+        from vllm.idiotsavant.vivo import metricas_memoria
+
+        if orden.get("tipo") == metricas_memoria.TIPO_ORDEN:
+            return metricas_memoria.del_worker(self)
         return control.orden(self, orden)
 
     def save_sharded_state(

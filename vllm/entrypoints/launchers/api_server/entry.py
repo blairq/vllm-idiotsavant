@@ -135,6 +135,10 @@ async def build_and_serve(
     logger.info("Supported tasks: %s", supported_tasks)
     app = build_app(args, supported_tasks, model_config)
     await init_app_state(engine_client, app.state, args, supported_tasks)
+    if envs.VLLM_Q4_VIVO:  # [Q4 vivo] metricas de la lista de tokens, cada 10 s
+        from vllm.idiotsavant.vivo import metricas_memoria as _vivo_mm
+
+        _vivo_mm.arrancar(engine_client)
 
     logger.info("Starting vLLM server on %s", listen_address)
 

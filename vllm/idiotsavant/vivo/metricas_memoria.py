@@ -1,0 +1,370 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Metricas Prometheus de la lista de tokens (memoria corta, DFlash2-plus etapa 1).
+
+Nada en el camino de cada paso: el proceso de la API pide cada ``INTERVALO_S``
+segundos (``arrancar``, una tarea de asyncio) la orden ``memoria_metricas`` por
+``collective_rpc``; el worker la contesta en ``del_worker`` (desde
+``Worker.vivo_orden``, entre dos pasos). Solo el rango principal (TP 0) llama a
+``Memoria.resumen()`` y ``Memoria.foto()``; los demas rangos contestan
+``{"rango": r}`` sin tocar la placa. La API usa solo la respuesta del rango 0: las
+cuentas no se duplican con TP=2. Con varios procesos de API solo lee el 0.
+
+``resumen()`` sincroniza la placa (copia las cuentas, por cada pedido con ranura sus
+listas y, con el registro de pedidos ``lista.pedidos``, una copia por registro): una
+lectura cada ``INTERVALO_S`` (10 s, nunca menos de
+``INTERVALO_MIN_S``) y el raspado de ``/metrics`` lee lo ultimo guardado, sin
+sincronizar nada.
+
+Los contadores del resumen son acumulados desde el arranque; aca se pasan a
+``Counter`` sumando la diferencia con la lectura anterior (si un valor baja, se
+toma como reinicio y se suma el valor nuevo). Con la memoria apagada
+(``VLLM_Q4_VIVO_MEMORIA_N`` = 0) solo sale ``memoria_tope`` en 0.
+
+Tolerante a campos que falten o aparezcan en el resumen (``rechazada_empujada``,
+cuentas nuevas o quitadas): las cuentas van con las etiquetas ``clase`` y
+``cuenta`` tal como las nombra ``resumen()["cuentas"]``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+
+from vllm.idiotsavant.vivo.opciones import GRUPOS, TRAMOS
+from vllm.logger import init_logger
+
+log = init_logger(__name__)
+
+PREFIJO = "vllm:q4_vivo_memoria_"
+TIPO_ORDEN = "memoria_metricas"
+INTERVALO_S = 10.0
+INTERVALO_MIN_S = 5.0
+CLASES = ("aceptada", "rechazo")
+FORMAS = ("plana", "decae", "lista")
+LISTAS = ("compartida", "por_tramo")
+# campos de ``resumen()["lista"]`` si el resumen no trae ``campos``
+CAMPOS_LISTA = ("pedidos", "palabras", "llenas", "caidas", "sembradas")
+CAMPOS_LISTA_TRAMO = ("palabras", "llenas", "caidas")
+
+
+# --- del lado del worker ---------------------------------------------------------
+
+
+def del_worker(worker) -> dict:
+    """La orden ``memoria_metricas``: el resumen y la configuracion de la memoria,
+    solo en el rango principal (los demas no sincronizan nada)."""
+    from vllm.idiotsavant.vivo import control
+
+    v = control.de(getattr(worker, "model_runner", worker))
+    rango = getattr(v, "rango", None)
+    if not getattr(v, "principal", rango == 0):
+        return {"rango": rango}
+    mem = getattr(v, "mem", None)
+    if mem is None:
+        return {"rango": rango, "N": 0, "memoria": None, "config": None}
+    return {"rango": rango, "N": int(getattr(mem, "N", 0)), "config": mem.foto(),
+            "memoria": mem.resumen()}
+
+
+def del_rango0(resultados) -> dict | None:
+    """De las respuestas de los rangos, la del rango 0 (None si no hay)."""
+    for r in resultados or ():
+        if isinstance(r, dict) and r.get("rango") == 0:
+            return r
+    return None
+
+
+# --- del lado de la API ----------------------------------------------------------
+
+
+def _clase_cuenta(nombre: str) -> tuple[str, str]:
+    for c in CLASES:
+        if nombre.startswith(c + "_"):
+            return c, nombre[len(c) + 1:]
+    return "todas", nombre
+
+
+def _num(v) -> float | None:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if x == x else None
+
+
+class PromMemoria:
+    """Las metricas de la lista. ``actualizar`` con la respuesta del rango 0."""
+
+    def __init__(self, gauge_cls, counter_cls, tope: int) -> None:
+        g = lambda n, doc, et=(): gauge_cls(  # noqa: E731
+            name=PREFIJO + n, documentation=doc, labelnames=list(et),
+            multiprocess_mode="mostrecent")
+        c = lambda n, doc, et=(): counter_cls(  # noqa: E731
+            name=PREFIJO + n, documentation=doc, labelnames=list(et))
+        self.tope_n = int(tope)
+        self._candado = threading.Lock()
+        # ultimo acumulado visto por serie (para pasar a Counter)
+        self._previo: dict[tuple, float] = {}
+        self.lecturas = 0
+        self.tope = g("tope", "Tope de palabras por lista del arranque "
+                      "(VLLM_Q4_VIVO_MEMORIA_N; 0 apagada)")
+        self.tope.set(self.tope_n)
+        if not self.tope_n:
+            return
+        t, gr, gt = ("tramo",), ("grupo",), ("grupo", "tramo")
+        self.lectura_ok = g("lectura_ok", "1 si la ultima lectura del resumen "
+                            "anduvo, 0 si fallo (engine ocupado o caido)")
+        self.n = g("n", "Lugares en uso de la lista, por tramo de entrada", t)
+        self.listas = g("listas", "Modo de listas por tramo de entrada "
+                        "(0 compartida, 1 por_tramo)", t)
+        self.cruce = g("cruce", "Factor de beta de las otras listas (por_tramo)", t)
+        self.beta = g("beta", "Beta del empujon: el maximo sobre las posiciones", t)
+        self.beta0 = g("beta_pos0", "Beta del empujon en la posicion 0", t)
+        self.forma = g("forma", "Forma del peso (0 plana, 1 decae, 2 lista)", t)
+        self.vida = g("vida", "Vida media del puntaje por palabra (tokens)", t)
+        self.siembra = g("siembra", "Palabras del prompt que siembran la lista", t)
+        self.abiertos = g("abiertos", "Pedidos con lista abierta (con ranura)", gr)
+        self.palabras = g("palabras", "Palabras en las listas abiertas", gr)
+        self.llenas = g("llenas", "Listas abiertas llenas", gr)
+        self.palabras_tramo = g("palabras_tramo", "Palabras en las listas "
+                                "abiertas, por tramo (listas por tramo)", gt)
+        self.llenas_tramo = g("llenas_tramo", "Listas abiertas llenas, por tramo "
+                              "(listas por tramo)", gt)
+        self.pedidos = c("pedidos", "Pedidos con lista (cerrados y abiertos)", gr)
+        self.caidas = c("caidas", "Palabras desalojadas de la lista", gr)
+        self.caidas_tramo = c("caidas_tramo", "Palabras desalojadas, por tramo de "
+                              "la emision que las desalojo", gt)
+        self.sembradas = c("sembradas", "Palabras sembradas del prompt", gr)
+        self.cerrados_pedidos = c("cerrados_pedidos", "Pedidos con lista cerrados",
+                                  gr)
+        self.cerrados_palabras = c("cerrados_palabras", "Palabras en la lista al "
+                                   "cerrar el pedido (suma)", gr)
+        self.cerrados_llenas = c("cerrados_llenas", "Pedidos cerrados con la lista "
+                                 "llena", gr)
+        self.palabras_pedido = g(
+            "palabras_pedido", "Palabras en la lista por pedido, sobre los ultimos "
+            "pedidos que guarda el resumen (lista.pedidos): pedidos, media, p50, p90 "
+            "y max", ("grupo", "estadistica"))
+        self.tokens = c("tokens", "Tokens emitidos en posiciones con borrador, por "
+                        "clase (aceptada, rechazo) y cuenta (emitidas, en_ventana, "
+                        "en_16, con_beta, por_beta, ...)",
+                        ("grupo", "tramo", "clase", "cuenta"))
+        self.lectura_ok.set(0)
+
+    # --- ayudas ---
+    def _acum(self, metrica, nombre: str, valor, **et) -> None:
+        """Counter desde un acumulado: suma la diferencia con el anterior."""
+        v = _num(valor)
+        if v is None:
+            return
+        k = (nombre, *sorted(et.items()))
+        previo = self._previo.get(k)
+        d = v if previo is None or v < previo else v - previo
+        self._previo[k] = v
+        (metrica.labels(**et) if et else metrica).inc(d)
+
+    @staticmethod
+    def _fijar(metrica, valor, **et) -> None:
+        v = _num(valor)
+        if v is not None:
+            (metrica.labels(**et) if et else metrica).set(v)
+
+    def fallo(self) -> None:
+        if self.tope_n:
+            self.lectura_ok.set(0)
+
+    # --- lectura ---
+    def actualizar(self, r: dict | None) -> None:
+        """Con la respuesta del rango 0 de ``del_worker`` (None: no hubo)."""
+        if not self.tope_n:
+            return
+        if not isinstance(r, dict) or not isinstance(r.get("memoria"), dict):
+            self.lectura_ok.set(0)
+            return
+        with self._candado:
+            self._config(r.get("config") or {})
+            self._resumen(r["memoria"])
+            self.lecturas += 1
+        self.lectura_ok.set(1)
+
+    def _config(self, f: dict) -> None:
+        def por_tramo(clave):
+            v = f.get(clave)
+            return v if isinstance(v, list) else []
+
+        for i, tn in enumerate(TRAMOS):
+            def de(clave, i=i):
+                v = por_tramo(clave)
+                return v[i] if i < len(v) else None
+
+            self._fijar(self.n, de("n_tramo"), tramo=tn)
+            lt = de("listas_tramo")
+            if lt in LISTAS:
+                self.listas.labels(tramo=tn).set(LISTAS.index(lt))
+            self._fijar(self.cruce, de("cruce_tramo"), tramo=tn)
+            b = de("beta_tramo")
+            if isinstance(b, list) and b:
+                vals = [x for x in (_num(y) for y in b) if x is not None]
+                if vals:
+                    self.beta.labels(tramo=tn).set(max(vals))
+                    self.beta0.labels(tramo=tn).set(vals[0])
+            fo = de("forma_tramo")
+            if fo in FORMAS:
+                self.forma.labels(tramo=tn).set(FORMAS.index(fo))
+            self._fijar(self.vida, de("vida_tramo"), tramo=tn)
+            self._fijar(self.siembra, de("siembra_tramo"), tramo=tn)
+
+    def _por_pedido(self, pedidos) -> None:
+        """Distribucion de palabras por pedido de ``lista.pedidos`` (``{id: {grupo,
+        palabras, ...}}``), sin etiquetar por pedido."""
+        if not isinstance(pedidos, dict):
+            return
+        por_grupo: dict[str, list[float]] = {gn: [] for gn in GRUPOS}
+        for p in pedidos.values():
+            if not isinstance(p, dict):
+                continue
+            gn, v = p.get("grupo"), _num(p.get("palabras"))
+            if isinstance(gn, int) and 0 <= gn < len(GRUPOS):
+                gn = GRUPOS[gn]
+            if gn in por_grupo and v is not None:
+                por_grupo[gn].append(v)
+        for gn, vals in por_grupo.items():
+            vals.sort()
+            n = len(vals)
+
+            def q(f, vals=vals, n=n):
+                return vals[min(n - 1, int(f * n))]
+
+            est = {"pedidos": n}
+            if n:
+                est.update(media=sum(vals) / n, p50=q(0.5), p90=q(0.9), max=vals[-1])
+            else:
+                est.update(media=0, p50=0, p90=0, max=0)
+            for k, v in est.items():
+                self.palabras_pedido.labels(grupo=gn, estadistica=k).set(v)
+
+    def _resumen(self, m: dict) -> None:
+        nombres = m.get("cuentas")
+        if isinstance(nombres, list):
+            for gn in GRUPOS:
+                for tn in TRAMOS:
+                    tot = (m.get(f"{gn}/{tn}") or {}).get("total")
+                    if not isinstance(tot, list):
+                        continue
+                    for nombre, v in zip(nombres, tot):
+                        clase, cuenta = _clase_cuenta(str(nombre))
+                        self._acum(self.tokens, "tokens", v, grupo=gn, tramo=tn,
+                                   clase=clase, cuenta=cuenta)
+        lista = m.get("lista")
+        if not isinstance(lista, dict):
+            return
+        self._por_pedido(lista.get("pedidos"))
+        campos = lista.get("campos") or list(CAMPOS_LISTA)
+        campos_t = lista.get("campos_tramo") or list(CAMPOS_LISTA_TRAMO)
+        for gn in GRUPOS:
+            lg = lista.get(gn)
+            if not isinstance(lg, dict):
+                continue
+            ab = dict(zip(campos, lg.get("abiertos") or ()))
+            ce = dict(zip(campos, lg.get("cerrados") or ()))
+            self._fijar(self.abiertos, ab.get("pedidos"), grupo=gn)
+            self._fijar(self.palabras, ab.get("palabras"), grupo=gn)
+            self._fijar(self.llenas, ab.get("llenas"), grupo=gn)
+
+            def suma(k, ab=ab, ce=ce):
+                a, c = _num(ab.get(k)), _num(ce.get(k))
+                return None if a is None and c is None else (a or 0) + (c or 0)
+
+            self._acum(self.pedidos, "pedidos", suma("pedidos"), grupo=gn)
+            self._acum(self.caidas, "caidas", suma("caidas"), grupo=gn)
+            self._acum(self.sembradas, "sembradas", suma("sembradas"), grupo=gn)
+            self._acum(self.cerrados_pedidos, "cerrados_pedidos", ce.get("pedidos"),
+                       grupo=gn)
+            self._acum(self.cerrados_palabras, "cerrados_palabras",
+                       ce.get("palabras"), grupo=gn)
+            self._acum(self.cerrados_llenas, "cerrados_llenas", ce.get("llenas"),
+                       grupo=gn)
+            pt = lg.get("por_tramo")
+            if not isinstance(pt, dict):
+                continue
+            for tn in TRAMOS:
+                x = pt.get(tn)
+                if not isinstance(x, dict):
+                    continue
+                abt = dict(zip(campos_t, x.get("abiertos") or ()))
+                cet = dict(zip(campos_t, x.get("cerrados") or ()))
+                self._fijar(self.palabras_tramo, abt.get("palabras"), grupo=gn,
+                            tramo=tn)
+                self._fijar(self.llenas_tramo, abt.get("llenas"), grupo=gn, tramo=tn)
+                a, c = _num(abt.get("caidas")), _num(cet.get("caidas"))
+                if a is not None or c is not None:
+                    self._acum(self.caidas_tramo, "caidas_tramo", (a or 0) + (c or 0),
+                               grupo=gn, tramo=tn)
+
+
+_prom: PromMemoria | None = None
+_tarea: asyncio.Task | None = None
+
+
+def instalar(gauge_cls, counter_cls) -> PromMemoria:
+    """Desde ``metricas.instalar_prom`` (proceso de la API)."""
+    global _prom
+    from vllm.idiotsavant.vivo import opciones
+
+    try:
+        tope = opciones.memoria()
+    except ValueError:
+        tope = 0
+    _prom = PromMemoria(gauge_cls, counter_cls, tope)
+    return _prom
+
+
+def prom() -> PromMemoria | None:
+    return _prom
+
+
+def _rango_api(engine_client) -> int:
+    pc = getattr(getattr(engine_client, "vllm_config", None), "parallel_config",
+                 None)
+    return int(getattr(pc, "_api_process_rank", 0) or 0)
+
+
+async def leer_una_vez(engine_client, p: PromMemoria) -> None:
+    try:
+        res = await engine_client.collective_rpc(
+            "vivo_orden", timeout=60.0, args=({"tipo": TIPO_ORDEN},))
+    except Exception as e:  # noqa: BLE001 - la API no se cae por una lectura
+        p.fallo()
+        log.debug("[Q4 VIVO] memoria: lectura fallida: %s: %s", type(e).__name__, e)
+        return
+    p.actualizar(del_rango0(res))
+
+
+async def _bucle(engine_client, p: PromMemoria, intervalo: float) -> None:
+    errores = 0
+    while True:
+        await asyncio.sleep(intervalo)
+        try:
+            await leer_una_vez(engine_client, p)
+            errores = 0
+        except Exception as e:  # noqa: BLE001
+            errores += 1
+            if errores == 1:
+                log.warning("[Q4 VIVO] memoria: metricas: %s: %s", type(e).__name__,
+                            e)
+
+
+def arrancar(engine_client, intervalo: float = INTERVALO_S) -> asyncio.Task | None:
+    """Desde ``build_and_serve`` (con el bucle de asyncio andando). No hace nada
+    con la memoria apagada, sin metricas de Prometheus o fuera de la API 0."""
+    global _tarea
+    p = _prom
+    if p is None or not p.tope_n or _tarea is not None:
+        return None
+    if _rango_api(engine_client) != 0:
+        return None
+    intervalo = max(float(intervalo), INTERVALO_MIN_S)
+    _tarea = asyncio.get_running_loop().create_task(
+        _bucle(engine_client, p, intervalo))
+    log.info("[Q4 VIVO] memoria: metricas cada %.0f s (rango 0)", intervalo)
+    return _tarea
