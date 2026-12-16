@@ -354,6 +354,17 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         env["Q4_VIVO_MEMORIA_N"] = str(a.memoria)
     que = f"lista de hasta {a.memoria} palabras" if a.memoria else "apagada"
     p.anotar(f"memoria      {que} (VLLM_Q4_VIVO_MEMORIA_N del compose)")
+    for v in ("Q4_VIVO_CORRECTOR", "Q4_VIVO_CORRECTOR_ESTADO",
+              "Q4_VIVO_CORRECTOR_OCULTA"):
+        env.pop(v, None)
+    if a.corrector:
+        env["Q4_VIVO_CORRECTOR"] = "1"
+        env["Q4_VIVO_CORRECTOR_OCULTA"] = str(a.corrector_oculta)
+        env["Q4_VIVO_CORRECTOR_ESTADO"] = str(a.corrector_estado)
+    p.anotar(f"corrector    {'prendida' if a.corrector else 'apagada'}"
+             + (f" (oculta max {a.corrector_oculta}, estado "
+                f"{a.corrector_estado or 'apagado'})" if a.corrector else "")
+             + " (VLLM_Q4_VIVO_CORRECTOR* del compose)")
     env.pop("Q4_VIVO_PARES_N", None)
     if a.pares:
         env["Q4_VIVO_PARES_N"] = str(a.pares)
@@ -2179,6 +2190,38 @@ def _tasas_filas(p: Panel, nom: str, d: dict, pd: dict, t: dict) -> None:
             f"los rechazos; sucesor guardado {_tasa(suc, em0)} de las emitidas")
 
 
+def _corrector_filas(p: Panel, nom: str, c: dict | None) -> None:
+    """Filas de la capa correctora (``/vivo/estado`` ``corrector``): version en
+    servicio, aceptacion por propuesta medida de la version en servicio y de la
+    anterior (crudas, grupo vivo, desde que cada una entro), cargas, descartes y la
+    captura liviana. Sin la capa instalada, una fila que lo dice."""
+    if not c:
+        p.anotar(f"tasas capa   {nom}: sin capa correctora (subir --corrector)")
+        return
+
+    def acep(x):
+        if not x or not x.get("verificadas"):
+            return "- (0 de 0)"
+        return _tasa(int(x["aceptadas"]), int(x["verificadas"]))
+    ant = c.get("anterior") or {}
+    p.anotar(
+        f"tasas capa   {nom}: version {c.get('version')} en la ranura {c.get('usar')} "
+        f"(oculta max {c.get('oculta_max')}, estado max {c.get('estado_max')}, tope "
+        f"{c.get('tope')}); ACEPTACION POR PROPUESTA de la version en servicio "
+        f"{acep(c.get('en_servicio'))}, de la anterior (v{ant.get('version', '-')}) "
+        f"{acep(ant)}; cargadas {c.get('cargados')}, descartadas "
+        f"{c.get('descartados')}; desbordes de n-gramas "
+        f"{c.get('desbordes_ngramas')} (dato)")
+    cap = c.get("captura") or {}
+    if cap:
+        p.anotar(
+            f"tasas captura {nom}: filas {cap.get('filas')} en "
+            f"{cap.get('fragmentos')} fragmentos ({cap.get('bytes_por_fila')} bytes "
+            f"por fila), descartadas {cap.get('descartadas')}, borradas por el tope "
+            f"{cap.get('borrados')}, {cap.get('costo_ms_por_llamada', 0):.3f} ms "
+            "por paso en el host (dato)")
+
+
 def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
                N: int) -> int:
     """Tasas por token de UNA configuracion de la memoria corta (sin alternar y con
@@ -2248,6 +2291,7 @@ def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
         p.anotar("tasas        MAL --beta-pares sin pares instalados (subir --pares)")
         malos += 1
     _tasas_filas(p, nom, d, pd, t)
+    _corrector_filas(p, nom, http("/vivo/estado", k).get("corrector"))
     m = _medida(t, lambda x: True)
     p.anotar(f"velocidad    {nom}: {m['acept_paso']:.3f} aceptados por paso, "
              f"{m['ms_paso']:.2f} ms por paso, {m['tok_s']:.1f} tok/s en "
@@ -3614,6 +3658,13 @@ def main() -> None:
     ap.add_argument("--pares", type=int, default=0, metavar="N",
                     help="subir: con la tabla de pares de la memoria (N claves por "
                          "pedido, potencia de 2; pide --memoria)")
+    ap.add_argument("--corrector", action="store_true",
+                    help="subir: con la capa correctora (VLLM_Q4_VIVO_CORRECTOR; "
+                         "pide --memoria)")
+    ap.add_argument("--corrector-oculta", type=int, default=64,
+                    help="subir --corrector: oculta maxima de las ranuras")
+    ap.add_argument("--corrector-estado", type=int, default=0,
+                    help="subir --corrector: E del estado del DFlash2 (0 apagado)")
     ap.add_argument("--que", choices=("beta", "corr", "pares"), default="beta",
                     help="memoria --fase alternar: lo que se apaga en los bloques "
                          "sin (beta: el empujon entero; corr: el extra de las "

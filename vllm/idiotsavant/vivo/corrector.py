@@ -586,7 +586,8 @@ class CapturaLiviana:
         self.borrados = collections.Counter()
         self.costo_ns = 0
         self.llamadas = 0
-        self.raiz = (opciones.datos() / "t" / "borrador_vivo" / "corrector_vivo")
+        # al lado de las corridas (datos/t/borrador_vivo/, montada en el engine)
+        self.raiz = opciones.carpeta_base().parent / "corrector_vivo"
         self.carpeta = self.raiz / time.strftime("%Y%m%d-%H%M%S")
         self._hilo = threading.Thread(target=self._escritor, daemon=True,
                                       name="q4-corrector-captura")
