@@ -2208,8 +2208,8 @@ def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
         p.anotar(f"ordenes      {nom}: n {json.dumps(est.get('n_tramo'))} beta "
                  f"{json.dumps(est.get('beta_tramo'))} corr "
                  f"{json.dumps(est.get('corr_tramo'))} beta_pares "
-                 f"{json.dumps(est.get('beta_pares_tramo'))} alternar "
-                 f"{est.get('alternar')} (apagada)")
+                 f"{json.dumps(est.get('beta_pares_tramo'))} pares_n "
+                 f"{est.get('pares_n')} alternar {est.get('alternar')} (apagada)")
         antes = est["memoria"]
         t = tanda(p, k, {"vivo": viv[:1]}, casos, nom, semilla=a.alternar_semilla,
                   por_pedido=True, lista=True, forma_dato=True)
