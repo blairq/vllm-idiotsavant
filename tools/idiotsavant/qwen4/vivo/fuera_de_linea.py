@@ -1058,37 +1058,71 @@ def _pesos_ventana(forma: str, d: np.ndarray, cnt: np.ndarray, N: int) -> np.nda
     return np.where(dentro, w, 0.0).astype(np.float32)
 
 
-def _lista_sale(t: list[int], N: int, politica: str = "recencia", vida: float = 0.0
-                ) -> np.ndarray:
+def _lista_sale(t: list[int], N: int, politica: str = "recencia", vida: float = 0.0,
+                corr: list[bool] | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Lista de hasta N ids unicos recorrida sobre ``t``; con la lista llena, una
-    palabra nueva entra en lugar de: ``recencia`` la menos reciente; ``conteo`` la
-    de menos apariciones desde que entro (empate: la menos reciente); ``puntaje``
-    la de menor puntaje decaido con vida media ``vida`` (empate: la menos
-    reciente; ``_puntaje_servidor``). Devuelve, por posicion q, el indice en que la
-    palabra de q sale de la lista antes de volver a aparecer (len(t) si no)."""
+    palabra nueva entra en lugar de:
+
+    * ``recencia``: la menos reciente (ultima aparicion);
+    * ``conteo``: la de menos apariciones desde que entro (empate: la menos
+      reciente). Es lo mismo que «por acierto previo»: cada aparicion de una
+      palabra que ya estaba es una vez que el empujon le habria tocado;
+    * ``proteg``: protegida por repeticion: primero las vistas una sola vez desde
+      que entraron, la menos reciente; si no queda ninguna, la menos reciente;
+    * ``correccion``: primero las que nunca aparecieron como correccion (``corr``:
+      el objetivo puso esa palabra donde el borrador propuso otra) desde que
+      entraron, la menos reciente; despues la menos reciente;
+    * ``puntaje``: la de menor puntaje decaido con vida media ``vida`` (empate: la
+      menos reciente; ``_puntaje_servidor``).
+
+    Devuelve, por posicion q: el indice en que la palabra de q sale de la lista
+    antes de volver a aparecer (len(t) si no), y si desde que entro aparecio
+    alguna vez como correccion (hasta q incluido)."""
     import heapq
 
-    if politica == "puntaje":
-        return _puntaje_servidor(t, N, vida)[1]
     n = len(t)
+    corr = corr if corr is not None else [False] * n
+    marca_q = [False] * n
+    if politica == "puntaje":
+        sale_p = _puntaje_servidor(t, N, vida)[1]
+        ultp: dict[int, int] = {}
+        for b, w in enumerate(t):
+            q = ultp.get(w)
+            sigue = q is not None and sale_p[q] > b
+            marca_q[b] = bool(corr[b]) or (sigue and marca_q[q])
+            ultp[w] = b
+        return sale_p, np.asarray(marca_q, bool)
     sale = [n] * n
     ult: dict[int, int] = {}
     cnt: dict[int, int] = {}
+    mc: dict[int, bool] = {}
     cola: list = []
     for b, w in enumerate(t):
         if w in ult:
             cnt[w] += 1
+            mc[w] = mc[w] or bool(corr[b])
         else:
             while len(ult) >= N:
                 _, q2, w2 = heapq.heappop(cola)
                 if ult.get(w2) == q2:
-                    del ult[w2], cnt[w2]
+                    del ult[w2], cnt[w2], mc[w2]
                     sale[q2] = b
             cnt[w] = 1
+            mc[w] = bool(corr[b])
         ult[w] = b
-        clave = b if politica == "recencia" else cnt[w] * (n + 1) + b
+        marca_q[b] = mc[w]
+        if politica == "recencia":
+            clave = b
+        elif politica == "conteo":
+            clave = cnt[w] * (n + 1) + b
+        elif politica == "proteg":
+            clave = min(cnt[w], 2) * (n + 1) + b
+        elif politica == "correccion":
+            clave = int(mc[w]) * (n + 1) + b
+        else:
+            raise SystemExit(f"desalojo {politica}?")
         heapq.heappush(cola, (clave, b, w))
-    return np.asarray(sale, np.int64)
+    return np.asarray(sale, np.int64), np.asarray(marca_q, bool)
 
 
 def _puntaje_servidor(t: list[int], N: int, vida: int):
@@ -1300,6 +1334,20 @@ def ventana(a) -> dict:
 
     c = _corrida(a)
     lote = c.lote()
+    rutas = [(pathlib.Path(c.ruta), 0)]
+    if a.extra:
+        # otra captura: sus pedidos van corridos en OFF para no mezclarse
+        OFF = 1_000_000
+        c2 = leer.Corrida(a.extra)
+        if c2.posiciones != c.posiciones:
+            raise SystemExit("--extra con otro P")
+        l2 = c2.lote()
+        m2 = l2.datos["meta"].copy()
+        m2["pedido"] = np.where(m2["pedido"] >= 0, m2["pedido"] + OFF, m2["pedido"])
+        l2.datos["meta"] = m2
+        l2.origen = l2.origen + np.array([1000, 0])
+        lote = leer.Lote.juntar([lote, l2])
+        rutas.append((pathlib.Path(c2.ruta), OFF))
     m = lote.meta
     P = c.posiciones
     ped = m["pedido"].astype(np.int64)
@@ -1309,11 +1357,13 @@ def ventana(a) -> dict:
     ok = (m["n_prop"] > 0) & (ped >= 0) & (ctx.anclas >= 0)
     if a.salida_min:
         largos_p = set()
-        for linea in (pathlib.Path(c.ruta) / "pedidos.jsonl").read_text().splitlines():
-            if linea.strip():
-                d_ = json.loads(linea)
-                if (d_.get("tokens_salida") or 0) >= a.salida_min:
-                    largos_p.add(int(d_.get("indice", -1)))
+        for ruta, off in rutas:
+            for linea in (ruta / "pedidos.jsonl").read_text().splitlines():
+                if linea.strip():
+                    d_ = json.loads(linea)
+                    if ((d_.get("tokens_salida") or 0) >= a.salida_min
+                            and int(d_.get("indice", -1)) >= 0):
+                        largos_p.add(int(d_["indice"]) + off)
         ok &= np.isin(ped, sorted(largos_p))
         _fila(f"ventana: pedidos con >= {a.salida_min} tokens de salida: "
               f"{sorted(largos_p)}; {int(ok.sum())} pasos (pensamiento "
@@ -1347,13 +1397,18 @@ def ventana(a) -> dict:
     # :conteo o :puntajeVIDA para el desalojo (sin nada: el menos reciente)
     listas: dict = {}
     for sp in a.listas or []:
+        # tN[xC]: por tramo, con las listas de los otros tramos a peso C;
+        # :pesocorr: beta x1,5 a las que entraron como correccion
         base, _, pol = sp.partition(":")
-        Ns = [int(x) for x in base[1:].split("-")]
-        vi = 0.0
+        tam, _, cz = base[1:].partition("x")
+        Ns = [int(x) for x in tam.split("-")]
+        vi, pc = 0.0, 1.0
         if pol.startswith("puntaje"):
             vi, pol = float(pol[7:]), "puntaje"
+        elif pol == "pesocorr":
+            pol, pc = "recencia", 1.5
         listas[sp] = (base[0] == "t", Ns * 3 if len(Ns) == 1 else Ns,
-                      pol or "recencia", vi)
+                      pol or "recencia", vi, float(cz or 0.0), pc)
     srv_n = a.servidor_n or []
     srv_v = (a.servidor_vidas or [200, 1000, 5000]) if srv_n else []
     H = max([H, *(min(40000, 4 * v) for v in srv_v),
@@ -1376,18 +1431,28 @@ def ventana(a) -> dict:
         # aparicion; las de tramo solo ven lo emitido en filas de ese tramo
         sale_l: dict = {}
         if listas:
-            tram = np.concatenate([np.zeros(0, np.int64)] + [
-                np.full(int((lote["emit"][f, :int(m["n_emit"][f])] >= 0).sum()),
-                        int(m["tramo"][f]), np.int64) for f in filas])
-            for sp, (pt, Ns, pol, vi) in listas.items():
+            tram_l: list[int] = []
+            corr_l: list[bool] = []
+            for f in filas:
+                e_ = lote["emit"][f, :int(m["n_emit"][f])]
+                na_f, np_f = int(m["n_acept"][f]), int(m["n_prop"][f])
+                for k_, y in enumerate(e_):
+                    if y >= 0:
+                        tram_l.append(int(m["tramo"][f]))
+                        corr_l.append(k_ == na_f and na_f < np_f)
+            tram = np.asarray(tram_l, np.int64)
+            corr_a = np.asarray(corr_l, bool)
+            for sp, (pt, Ns, pol, vi, _cz, _pc) in listas.items():
                 if not pt:
-                    sale_l[sp] = _lista_sale(texto.tolist(), Ns[0], pol, vi)
+                    sale_l[sp] = _lista_sale(texto.tolist(), Ns[0], pol, vi,
+                                             corr_l)
                     continue
                 sale_l[sp] = {}
                 for t_ in range(len(TRAMOS)):
                     pos_t = np.flatnonzero(tram == t_)
-                    sl = _lista_sale(texto[pos_t].tolist(), Ns[t_], pol, vi)
-                    sale_l[sp][t_] = (pos_t, sl)
+                    sl = _lista_sale(texto[pos_t].tolist(), Ns[t_], pol, vi,
+                                     corr_a[pos_t].tolist())
+                    sale_l[sp][t_] = (pos_t, *sl)
         i0 = 0
         for f in filas:
             if pos_de[f] >= 0:
@@ -1400,20 +1465,32 @@ def ventana(a) -> dict:
                                     * 0.5 ** (d / k_[1]), 0.0).astype(np.float32)
                        for k_, (s_, sl_) in s_srv.items()}
                 tr = int(m["tramo"][f])
-                for sp, (pt, Ns, pol, vi) in listas.items():
+                for sp, (pt, Ns, pol, vi, cz, pc) in listas.items():
                     if not pt:
                         q = i0 - 1 - d
-                        srv["L", sp] = (sale_l[sp][q] >= i0).astype(np.float32)
+                        sale_q, marca_q = sale_l[sp]
+                        mem = (sale_q[q] >= i0).astype(np.float32)
+                        if pc != 1.0:
+                            mem *= np.where(marca_q[q], pc, 1.0).astype(np.float32)
+                        srv["L", sp] = mem
                         continue
-                    pos_t, sale_t = sale_l[sp][tr]
-                    k_ = int(np.searchsorted(pos_t, i0))
-                    seq = texto[pos_t[:k_]][::-1]
                     mem = np.zeros(nn, np.float32)
-                    if k_:
-                        ids_t, d_t = np.unique(seq, return_index=True)
-                        x_ = ids_t[(sale_t[k_ - 1 - d_t] >= k_)
-                                   & np.isin(ids_t, ids)]
-                        mem[np.searchsorted(ids, x_)] = 1.0
+                    for t2 in range(len(TRAMOS)):
+                        w_t = 1.0 if t2 == tr else cz
+                        if not w_t:
+                            continue
+                        pos_t, sale_t, marca_t = sale_l[sp][t2]
+                        k_ = int(np.searchsorted(pos_t, i0))
+                        if not k_:
+                            continue
+                        ids_t, d_t = np.unique(texto[pos_t[:k_]][::-1],
+                                               return_index=True)
+                        dentro = (sale_t[k_ - 1 - d_t] >= k_) & np.isin(ids_t, ids)
+                        lug = np.searchsorted(ids, ids_t[dentro])
+                        v_ = np.full(len(lug), w_t, np.float32)
+                        if pc != 1.0:
+                            v_ *= np.where(marca_t[k_ - 1 - d_t][dentro], pc, 1.0)
+                        mem[lug] = np.maximum(mem[lug], v_)
                     srv["L", sp] = mem
                 largo[pos_de[f]] = i0
                 win[pos_de[f]] = (
@@ -1702,8 +1779,12 @@ def ventana(a) -> dict:
     for sp in listas:
         for bt in a.betas_tramo or ["1/1/2"]:
             bv = np.array([float(x) for x in bt.split("/")], np.float32)
+            ref_map = dict(x.split("=", 1) for x in a.lista_ref or [] if "=" in x)
+            ref_sp = ref_map.get(sp, sp.partition(":")[0] if ":" in sp else "")
             combos.append((f"lista_{sp}/b{bt}", lambda sp=sp, bv=bv:
-                           bv[tr_fila][:, None] * wsrv["L", sp], 0.0, ""))
+                           bv[tr_fila][:, None] * wsrv["L", sp], 0.0,
+                           f"lista_{ref_sp}/b{bt}" if ref_sp and ref_sp != sp
+                           else ""))
     for K_ in a.pedido_top or []:
         for b in betas:
             combos.append((f"pedido/top{K_}/b{b:g}", lambda K_=K_, b=b: b
@@ -4049,6 +4130,11 @@ def argumentos(argv=None):
     ap.add_argument("--listas", type=lambda s: s.split(","), default=None,
                     help="ventana: listas de ids unicos, p. ej. c512, t512, "
                     "t512-512-128, c64:conteo, c64:puntaje1000")
+    ap.add_argument("--lista-ref", type=lambda s: s.split(","), default=None,
+                    help="ventana: LISTA=REF, la diferencia apareada de cada lista "
+                    "contra otra (por defecto, la de N igual sin :politica)")
+    ap.add_argument("--extra", default=None,
+                    help="ventana: otra captura que se suma (pedidos aparte)")
     ap.add_argument("--betas-tramo", type=lambda s: s.split(","), default=None,
                     help="ventana: beta plano por tramo para --listas, p. ej. 1/1/2")
     ap.add_argument("--salida-min", type=int, default=0,
