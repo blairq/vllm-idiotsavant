@@ -1335,10 +1335,10 @@ def ventana(a) -> dict:
     c = _corrida(a)
     lote = c.lote()
     rutas = [(pathlib.Path(c.ruta), 0)]
-    if a.extra:
+    if a.otra_captura:
         # otra captura: sus pedidos van corridos en OFF para no mezclarse
         OFF = 1_000_000
-        c2 = leer.Corrida(a.extra)
+        c2 = leer.Corrida(a.otra_captura)
         if c2.posiciones != c.posiciones:
             raise SystemExit("--extra con otro P")
         l2 = c2.lote()
@@ -4133,7 +4133,7 @@ def argumentos(argv=None):
     ap.add_argument("--lista-ref", type=lambda s: s.split(","), default=None,
                     help="ventana: LISTA=REF, la diferencia apareada de cada lista "
                     "contra otra (por defecto, la de N igual sin :politica)")
-    ap.add_argument("--extra", default=None,
+    ap.add_argument("--otra-captura", default=None,
                     help="ventana: otra captura que se suma (pedidos aparte)")
     ap.add_argument("--betas-tramo", type=lambda s: s.split(","), default=None,
                     help="ventana: beta plano por tramo para --listas, p. ej. 1/1/2")
