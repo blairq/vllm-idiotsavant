@@ -15,7 +15,9 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
   with the reference, and a format-1 layer gives the same bits with the state on.
 * ``test_light_capture_on_gpu``: the light capture (device blocks, one pinned copy
   per closed block on its own stream) gives the rows the corrector served.
-* ``test_kernels_compiled_not_interpreted``: both kernels are compiled for the
+* ``test_split_signals_same_bits``: the two signals kernels give the bits of the
+  one-piece kernel (``vivo_senales_unido.py``) with slot 0, a layer and the state.
+* ``test_kernels_compiled_not_interpreted``: the kernels are compiled for the
   card (``JITFunction`` with compiled variants), not interpreted.
 
 Run through the panel: ``lanzar_q4.py pruebas test_vivo_corrector_placa.py --fondo``.
@@ -136,6 +138,52 @@ def test_light_capture_on_gpu(tmp_path, monkeypatch):
     T._comprobar_captura(c, DEV)
 
 
+@pytest.mark.parametrize("caso", ["ranura0", "capa", "estado"])
+def test_split_signals_same_bits(caso):
+    """The two signals kernels (per position, then per prev in parallel) give the
+    same bits as the one-piece kernel that walked the 16 prev rows in a loop: out,
+    x and g, with slot 0, a loaded layer and a layer with the DFlash2 state."""
+    from vivo_senales_unido import senales_unido_kernel
+
+    from vllm.idiotsavant.vivo import opciones
+    from vllm.idiotsavant.vivo.memoria import TOPE
+
+    estado = 8 if caso == "estado" else 0
+    _, c = T._par(40, estado=estado, dev=DEV)
+    T._anotar_pasos((c,), 41)
+    if caso != "ranura0":
+        pw = T._pesos(16, 42, estado=4 if estado else 0)
+        assert "rechazo" not in c.orden(T._orden_cargar(pw, 1))
+    spec, vivo, cand, scores = T._paso(43, dev=DEV)
+    n = 4
+    out = c.aplicar(spec, vivo, cand, scores, n).clone()
+    x, g = c.x.clone(), c.g.clone()
+    mem = c.mem
+    out1 = torch.zeros_like(out)
+    x1, g1 = torch.zeros_like(c.x), torch.zeros_like(c.g)
+    senales_unido_kernel[(n, P)](
+        scores.reshape(n, P, K, K).contiguous(), out1, spec._q4_vivo["unario"][:n],
+        cand.reshape(n, P, K).contiguous(),
+        spec.input_buffers.input_ids[spec._anchor_indices[:n]],
+        spec.sample_idx_mapping, spec.temperature, vivo.tau_req, vivo.tramo_req,
+        vivo.grupo_req,
+        mem.ids3, mem.ult3, mem.punt3, mem.veces3, mem.corr3, mem.beta_req,
+        mem.dec_req, mem.forma_req, mem.vida_req, mem.largo, mem.modo_req,
+        mem.cruce_req, mem.pkey, mem.psuc, max(mem.NK, 1),
+        c.nkey, c.ncnt, c.hist, c.nh, c.NL,
+        c.W1, c.b1, c.w2, c.b2, c.uso, c.tope_t, c.apag,
+        x1, g1, c.r, mem.N, opciones.VIVO,
+        P=P, K=K, NT=T.NT, D=T.F.D, OC=c.OC, ENT=c.ENT, BLOCK_C=128, TOPE=TOPE,
+        ESPECIALES=opciones.ESPECIALES, PARES=mem.NK > 0, S=mem.S,
+        DE=max(c.DE, 1), ESTADO=c.DE > 0, num_warps=4)
+    assert torch.equal(out, out1)
+    assert torch.equal(x, x1)
+    assert torch.equal(g, g1)
+    assert float(x.abs().amax()) > 0
+    if caso != "ranura0":
+        assert not torch.equal(out, scores.reshape(n, P, K, K).float())
+
+
 def test_kernels_compiled_not_interpreted():
     """Runs last: the kernels above went through the compiler for the card (a
     JITFunction with compiled variants), not through the interpreter."""
@@ -143,7 +191,7 @@ def test_kernels_compiled_not_interpreted():
 
     from vllm.idiotsavant.vivo import corrector_kernels as CK
 
-    for nombre in ("ngramas_kernel", "senales_kernel"):
+    for nombre in ("ngramas_kernel", "senales_pos_kernel", "senales_prev_kernel"):
         k = getattr(CK, nombre)
         assert isinstance(k, JITFunction), f"{nombre}: {type(k).__name__}"
         compilados = sum(len(c[0]) for c in k.device_caches.values())

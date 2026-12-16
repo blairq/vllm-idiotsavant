@@ -178,6 +178,10 @@ class Corrector:
         # la matriz de puntajes del paso en float32 sin g (la captura lee de aca la
         # fila recorrida, en la precision que leyo el recorrido)
         self.s_srv = torch.zeros(n, P, K, K, dtype=torch.float32, device=dev)
+        # de senales_pos_kernel a senales_prev_kernel (corrector_kernels.FA)
+        self.fa = torch.zeros(n, P, 11, K, dtype=torch.float32, device=dev)
+        self.ia = torch.zeros(n, P, K + 8, dtype=torch.int64, device=dev)
+        self.ha = torch.zeros(n, P, self.OC, dtype=torch.float32, device=dev)
         self.cap = CapturaLiviana(self, filas, dev) if principal else None
         self._base = self._sumas()     # la version 0 cuenta desde el arranque
 
@@ -270,20 +274,28 @@ class Corrector:
         if not self.kernels:
             self._senales_ref(*args, num_reqs=num_reqs)
             return out
-        from vllm.idiotsavant.vivo.corrector_kernels import senales_kernel
+        from vllm.idiotsavant.vivo.corrector_kernels import (senales_pos_kernel,
+                                                             senales_prev_kernel)
         from vllm.idiotsavant.vivo.memoria import TOPE
 
-        senales_kernel[(num_reqs, P)](
-            *args,
+        (pares, out, unario, cand, ancla, req, temp_t, tau_t, tramo_t, grupo_t) = args
+        senales_pos_kernel[(num_reqs, P)](
+            pares, out, cand, req, temp_t, tau_t, tramo_t, grupo_t,
             mem.ids3, mem.ult3, mem.punt3, mem.veces3, mem.corr3, mem.beta_req,
             mem.dec_req, mem.forma_req, mem.vida_req, mem.largo, mem.modo_req,
-            mem.cruce_req, mem.pkey, mem.psuc, max(mem.NK, 1),
-            self.nkey, self.ncnt, self.hist, self.nh, self.NL,
-            self.W1, self.b1, self.w2, self.b2, self.uso, self.tope_t, self.apag,
-            self.x, self.g, self.r, mem.N, opciones.VIVO,
+            mem.cruce_req, self.nkey, self.ncnt, self.NL,
+            self.W1, self.b1, self.uso, self.apag, self.r,
+            self.fa, self.ia, self.ha, mem.N, opciones.VIVO,
             P=P, K=K, NT=NT, D=D, OC=self.OC, ENT=self.ENT, BLOCK_C=128, TOPE=TOPE,
-            ESPECIALES=opciones.ESPECIALES, PARES=mem.NK > 0, S=mem.S,
             DE=max(self.DE, 1), ESTADO=self.DE > 0, num_warps=4)
+        senales_prev_kernel[(num_reqs, P, K)](
+            pares, out, unario, cand, ancla, req, temp_t, tau_t, grupo_t,
+            mem.pkey, mem.psuc, max(mem.NK, 1),
+            self.nkey, self.ncnt, self.hist, self.nh, self.NL,
+            self.W1, self.w2, self.b2, self.uso, self.tope_t, self.apag,
+            self.x, self.g, self.fa, self.ia, self.ha, opciones.VIVO,
+            P=P, K=K, D=D, OC=self.OC, ENT=self.ENT, ESPECIALES=opciones.ESPECIALES,
+            PARES=mem.NK > 0, S=mem.S, num_warps=4)
         return out
 
     def _estado(self, h5: torch.Tensor, num_reqs: int) -> None:
