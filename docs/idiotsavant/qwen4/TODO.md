@@ -527,6 +527,14 @@ probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
   arranque): subida sin `--corrector` y una pasada de cortos el mismo día.
 - [ ] Costo por paso con una capa cargada en la ranura 1 (`--fase costo` mide con
   la ranura 0).
+- [ ] **Fila 77 incumplida desde d0636c15ca (16-12):** `largo` por el camino de la
+  memoria (fila 80) va en 7 lanzamientos de `senales_prev_kernel` por paso;
+  `--fase costo` sobre d2daa5af00: todo +0,48 ms contra «nada» (antes +0,17),
+  señales + MLP 0,44 ms (antes 0,10), sin captura +0,48, sin captura ni anotar
+  +0,44, captura 1 de 8 +0,52; «nada» 12,14 contra 11,98 sin la capa; huellas
+  iguales en todas. Fuera de la cota de 0,2 ms: este kernel no queda como
+  definitivo (la fila 77 no se toca). Va el camino por memoria en 2 lanzamientos,
+  rediseñado una sola vez junto con las señales nuevas si alguna entra al engine.
 - [x] Correr en la placa los asserts de N ulp de `test_split_signals_same_bits`
   (5f201360cd: g 1 ulp, out 4e-06): 13 passed en la placa sobre 1350d4f40c.
 - [x] Capa pura (fila 75): `tasas` y `opencode --lista` con el empujón en 0 por
