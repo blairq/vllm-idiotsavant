@@ -293,6 +293,7 @@ class _Engine:
         self.corrector = {"usar": 0, "ranuras": {}}
         self.posts: list[dict] = []
         self.falla: int | None = None
+        self.marca_ok = True
         eng = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -313,6 +314,11 @@ class _Engine:
                 n = int(self.headers["Content-Length"])
                 body = json.loads(self.rfile.read(n))
                 eng.posts.append(body)
+                if body.get("accion") == "cero":
+                    eng.corrector["usar"] = 0
+                    return self._reply(200, {
+                        "resultados": [{"despues": {"usar": 0, "version": 0}}],
+                        "marca": {"ok": eng.marca_ok, "ruta": "cero.json"}})
                 if "ranura" in body:
                     if eng.falla:
                         return self._reply(eng.falla, {"error": "no"})
@@ -743,3 +749,97 @@ def test_cross_term_reorders_candidates_and_learns_from_zero(tmp_path,
     pos, _, wz = _cross_setup(tmp_path / "b", monkeypatch)
     out, _ = CV.entrenar(wz, pos, 20, 128, 0.03, 9, 0.0, 1.0)
     assert out["Q"].any() and set(out) == set(wz)
+
+
+def test_load_file_and_zero_order_modes(tmp_path, engine):
+    """``--cargar-archivo`` rewrites trained weights with the next version the
+    engine knows and puts them in the free slot; ``--orden-cero`` sends the zero
+    order and is ok only if the mark was written and the engine is back at 0."""
+    src = tmp_path / "w.safetensors"
+    w = CV.inicial(4, 16)
+    w["w2"][:] = 0.25
+    FMT.escribir_pesos(src, w, 1)
+    srv = CV.Servidor(engine.url, [], clave="x")
+    a = CV.argumentos(["--cargar-archivo", str(src)])
+    for version, ranura in ((1, 1), (2, 2)):
+        out = tmp_path / f"o{version}"
+        r = CV.cargar_archivo(a, out, srv)
+        assert r["ok"] and (r["version"], r["ranura"]) == (version, ranura)
+        assert engine.posts[-1]["version"] == version
+        assert engine.posts[-1]["usar"] is True
+        back = FMT.leer_pesos(pathlib.Path(r["archivo"]).read_bytes())
+        assert back["version"] == version
+        assert all(np.array_equal(back["pesos"][k], w[k]) for k in w)
+    z = CV.orden_cero(CV.argumentos(["--orden-cero"]), tmp_path / "o2", srv)
+    assert z["ok"] and z["antes"] == {"version": 2, "ranura": 2}
+    assert z["despues"] == {"version": 0, "ranura": 0}
+    assert engine.posts[-1]["accion"] == "cero"
+    r = CV.cargar_archivo(a, tmp_path / "o3", srv)
+    assert (r["version"], r["ranura"]) == (3, 1)
+    engine.marca_ok = False
+    with pytest.raises(SystemExit):
+        CV.orden_cero(CV.argumentos(["--orden-cero"]), tmp_path / "o3", srv)
+
+
+def test_contrast_real_expected_and_gain(tmp_path):
+    """``--contrastar``: real acceptance is j < ns - 1 over the verified positions
+    (hand count from the fragment); the gain is 0 where the served g is 0 and the
+    expected acceptance with the captured g where it is not."""
+    fr = _fragment(100, 53, True, 0)
+    rng = np.random.default_rng(1)
+    fr["meta"]["ns"] = rng.integers(1, P + 1, 100)
+    fr["meta"]["version"] = np.where(np.arange(100) < 50, 0, 4)
+    fr["g"][50:, :, 0] = 1.5
+    pos, _ = _pos(tmp_path, fr)
+    ns = fr["meta"]["ns"].astype(np.int64)
+    assert len(pos["p"]) == ns.sum()
+    out = {(r["version"], r["tramo"]): r for r in CV.contraste(pos)}
+    for v, rows in ((0, slice(0, 50)), (4, slice(50, 100))):
+        r = out[(v, "todos")]
+        assert r["posiciones"] == ns[rows].sum()
+        assert r["real"] == pytest.approx((ns[rows] - 1).sum() / ns[rows].sum())
+        m = pos["version"] == v
+        sub = CV._tomar(pos, m)
+        e = CV.aceptacion(sub, sub["g_serv"].astype(np.float32)).mean()
+        assert r["esperada_servida"] == pytest.approx(e, rel=1e-6)
+    assert out[(0, "todos")]["ganancia"]["dif"] == 0.0
+    assert out[(4, "todos")]["ganancia"]["dif"] != 0.0
+    assert out[(0, "todos")]["esperada_cero"] == out[(0, "todos")]["esperada_servida"]
+
+
+def test_cross_normalized_fold(tmp_path, monkeypatch):
+    """With ``--cruzado-normalizar`` the returned P and Q, on raw inputs, give the
+    term the training saw on normalized inputs."""
+    pos, _, wz = _cross_setup(tmp_path, monkeypatch)
+    out, _ = CV.entrenar(wz, pos, 20, 128, 0.03, 9, 0.0, 1.0, 0.1, True)
+    assert out["Q"].any()
+    se, sh = CV.escala_e(), CV.escala_h(pos, semilla=9)
+    assert se != 1.0 and sh != 1.0
+    cand = torch.from_numpy(pos["cand"])
+    h = torch.from_numpy(CV.h_de(pos))
+    raw = CV.ds_de(out, pos)
+    norm = CV.ds_torch(torch.from_numpy(out["P"] * se), torch.from_numpy(out["Q"] * sh),
+                       cand, h, se, sh).numpy()
+    np.testing.assert_allclose(raw, norm, rtol=1e-4, atol=1e-5)
+
+
+def test_forced_cap_for_new_layer_reference_at_captured(tmp_path):
+    """``--tope-forzado``: the new layer's positions carry the forced G and the
+    reference is compared with the capture's G (3), as it was served."""
+    src = tmp_path / "frag"
+    FMT.escribir_fragmento(src, 1, _fragment(300, 57, True, 0))
+    ref = CV.inicial(4, 16)
+    ref["w2"][:] = 2.0
+    ref["b2"][:] = 2.0
+    a = CV.argumentos(["--fragmentos", str(src), "--tope-forzado", "6",
+                       "--salida", str(tmp_path / "o")])
+    ciclo = CV.Ciclo(a, tmp_path / "o", None)
+    ciclo.agregar(CV.Lector(src).nuevos())
+    pos = ciclo.bloques[0][1]
+    assert (pos["G"] == 6).all() and (pos["G_captura"] == 3).all()
+    a_new = CV.aceptacion(pos, CV.g_de(ref, pos))
+    d = CV.diagnostico(ref, None, pos, pos, a_new, a_new, ref)
+    cap3 = CV.aceptacion(dict(pos, G=pos["G_captura"]),
+                         CV.g_de(ref, dict(pos, G=pos["G_captura"])))
+    assert d["contra_referencia"]["media_b"] == pytest.approx(cap3.mean())
+    assert d["contra_referencia"]["dif"] != 0.0

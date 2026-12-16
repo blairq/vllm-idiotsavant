@@ -1142,7 +1142,8 @@ def argumentos(argv=None):
     return ap.parse_args(argv)
 
 
-def cargar_archivo(a, salida: pathlib.Path) -> dict:
+def cargar_archivo(a, salida: pathlib.Path, servidor: Servidor | None = None
+                   ) -> dict:
     """``--cargar-archivo``: los pesos de un entrenamiento ya hecho, reescritos con
     la version siguiente a la mayor que conoce el engine (la historia del tablero
     va por version), a la ranura libre y en servicio. Fila con el antes y el
@@ -1152,8 +1153,8 @@ def cargar_archivo(a, salida: pathlib.Path) -> dict:
     fuente = pathlib.Path(a.cargar_archivo)
     datos = fuente.read_bytes()
     pesos = FMT.leer_pesos(datos)["pesos"]
-    servidor = Servidor(a.servidor, [tuple(x.split("=", 1))
-                                     for x in a.ruta_servidor])
+    servidor = servidor or Servidor(a.servidor, [tuple(x.split("=", 1))
+                                                 for x in a.ruta_servidor])
     s0 = servidor.servicio()
     version = max(s0["version_max"], s0["version"]) + 1
     ranura = 2 if s0["ranura"] == 1 else 1
@@ -1179,12 +1180,13 @@ def cargar_archivo(a, salida: pathlib.Path) -> dict:
     return r
 
 
-def orden_cero(a, salida: pathlib.Path) -> dict:
+def orden_cero(a, salida: pathlib.Path, servidor: Servidor | None = None
+               ) -> dict:
     """``--orden-cero``: ``POST /vivo/corrector {"accion": "cero"}``; ok si todos
     los rangos quedan en la ranura 0 con la version 0, la marca se escribio y
     ``/vivo/estado`` lo confirma."""
-    servidor = Servidor(a.servidor, [tuple(x.split("=", 1))
-                                     for x in a.ruta_servidor])
+    servidor = servidor or Servidor(a.servidor, [tuple(x.split("=", 1))
+                                                 for x in a.ruta_servidor])
     s0 = servidor.servicio()
     r = servidor.cli._pedido("POST", "/vivo/corrector",
                              {"accion": "cero",

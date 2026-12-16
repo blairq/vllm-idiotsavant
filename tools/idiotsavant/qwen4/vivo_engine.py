@@ -2734,6 +2734,18 @@ def fase_cambios(a: argparse.Namespace, p: Panel, k: str, viv: list[str],
     return malos
 
 
+def _capa_en_pasada(p: Panel, nom: str, c0: dict, c1: dict) -> int:
+    """Fila ``tasas capa``: la version, la ranura y las cargas de la capa al empezar
+    (``c0``) y al terminar (``c1``) la pasada; MAL si algo cambio."""
+    foto = [(c.get("version"), c.get("usar"), c.get("cargados")) for c in (c0, c1)]
+    igual = foto[0] == foto[1]
+    p.anotar(f"tasas capa   {'ok ' if igual else 'MAL'} {nom}: en servicio "
+             f"v{foto[0][0]} ranura {foto[0][1]} al empezar y v{foto[1][0]} "
+             f"ranura {foto[1][1]} al terminar; cargadas {foto[0][2]} -> "
+             f"{foto[1][2]}")
+    return int(not igual)
+
+
 def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
                N: int) -> int:
     """Tasas por token de UNA configuracion de la memoria corta (sin alternar y con
@@ -2834,16 +2846,9 @@ def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
         malos += 1
     _tasas_filas(p, nom, d, pd, t)
     # la capa en servicio no cambia durante la pasada (ni otra carga en el medio)
-    c0 = est0.get("corrector")
-    if c0:
-        c1 = http("/vivo/estado", k).get("corrector") or {}
-        foto = [(c.get("version"), c.get("usar"), c.get("cargados")) for c in (c0, c1)]
-        igual = foto[0] == foto[1]
-        p.anotar(f"tasas capa   {'ok ' if igual else 'MAL'} {nom}: en servicio "
-                 f"v{foto[0][0]} ranura {foto[0][1]} al empezar y v{foto[1][0]} "
-                 f"ranura {foto[1][1]} al terminar; cargadas {foto[0][2]} -> "
-                 f"{foto[1][2]}")
-        malos += int(not igual)
+    if est0.get("corrector"):
+        malos += _capa_en_pasada(p, nom, est0["corrector"],
+                                 http("/vivo/estado", k).get("corrector") or {})
     malos += _corrector_filas(p, nom, http("/vivo/estado", k).get("corrector"),
                               captura_apagada=sin_cap)
     if http("/vivo/estado", k).get("corrector"):

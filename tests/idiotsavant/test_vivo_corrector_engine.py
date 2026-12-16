@@ -1032,3 +1032,23 @@ def test_zero_order_marks_and_plain_use_zero_does_not(tmp_path, monkeypatch):
     n = len(mandadas)
     r = post({"accion": "cero"})
     assert len(mandadas) == n + 1 and r["marca"]["ok"] is False
+
+
+def test_tasas_layer_row_same_layer_whole_pass():
+    """``tasas`` row ``capa``: ok only if version, slot and loads are the same at
+    the start and at the end of the pass."""
+    import pathlib
+    import sys
+
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"
+                           / "idiotsavant" / "qwen4"))
+    import vivo_engine as ve
+
+    filas_ = []
+    panel = types.SimpleNamespace(anotar=filas_.append)
+    c = {"version": 9, "usar": 2, "cargados": 2}
+    assert ve._capa_en_pasada(panel, "t", c, dict(c)) == 0
+    assert "ok" in filas_[-1] and "v9 ranura 2 al empezar y v9 ranura 2" in filas_[-1]
+    for cambio in ({"version": 10}, {"usar": 1}, {"cargados": 3}):
+        assert ve._capa_en_pasada(panel, "t", c, c | cambio) == 1
+        assert "MAL" in filas_[-1]
