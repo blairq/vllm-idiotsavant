@@ -13,6 +13,8 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
   untouched.
 * ``test_state_kernel_on_gpu``: with the DFlash2 state (format 2) the layer agrees
   with the reference, and a format-1 layer gives the same bits with the state on.
+* ``test_kernels_compiled_not_interpreted``: both kernels are compiled for the
+  card (``JITFunction`` with compiled variants), not interpreted.
 
 Run through the panel: ``lanzar_q4.py pruebas test_vivo_corrector_placa.py --fondo``.
 """
@@ -120,3 +122,18 @@ def test_state_kernel_on_gpu():
         outs.append((_cpu(c.aplicar(*T._paso(33, dev=DEV), 4)), _cpu(c.g)))
     assert torch.equal(outs[0][0], outs[1][0])
     assert torch.equal(outs[0][1], outs[1][1])
+
+
+def test_kernels_compiled_not_interpreted():
+    """Runs last: the kernels above went through the compiler for the card (a
+    JITFunction with compiled variants), not through the interpreter."""
+    from triton.runtime.jit import JITFunction
+
+    from vllm.idiotsavant.vivo import corrector_kernels as CK
+
+    for nombre in ("ngramas_kernel", "senales_kernel"):
+        k = getattr(CK, nombre)
+        assert isinstance(k, JITFunction), f"{nombre}: {type(k).__name__}"
+        compilados = sum(len(c[0]) for c in k.device_caches.values())
+        print(f"{nombre}: compilado para la placa, {compilados} variantes")
+        assert compilados > 0, nombre

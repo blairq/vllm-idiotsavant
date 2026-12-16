@@ -26,12 +26,14 @@ aritmeticos, los mismos en torch). Lugar inicial ``(clave ^ (clave >> 33)) & (NL
 
 from vllm.triton_utils import tl, triton
 
-MUL = 1099511628211
-C1 = -7046029254386353131   # 0x9E3779B97F4A7C15 en int64
-C2 = -4658895280553007687   # 0xBF58476D1CE4E5B9
-C3 = -7723592293110705685   # 0x94D049BB133111EB
-HIST = 8
-SONDEO = 8
+# constexpr: un kernel compilado para la placa no lee globales comunes (el
+# interprete si, por eso la prueba de CPU no lo veia)
+MUL = tl.constexpr(1099511628211)
+C1 = tl.constexpr(-7046029254386353131)   # 0x9E3779B97F4A7C15 en int64
+C2 = tl.constexpr(-4658895280553007687)   # 0xBF58476D1CE4E5B9
+C3 = tl.constexpr(-7723592293110705685)   # 0x94D049BB133111EB
+HIST = tl.constexpr(8)
+SONDEO = tl.constexpr(8)
 
 
 @triton.jit
