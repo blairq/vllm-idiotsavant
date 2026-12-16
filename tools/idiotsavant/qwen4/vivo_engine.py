@@ -846,7 +846,8 @@ def _ajenos(antes: dict, despues: dict) -> int:
 
 
 def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
-          etiqueta: str, semilla: int = 4321, por_pedido: bool = False) -> dict:
+          etiqueta: str, semilla: int = 4321, por_pedido: bool = False,
+          solo: set[str] | None = None) -> dict:
     """Cada caso con cada id de cada grupo, de a uno, con semilla fija (con
     ``por_pedido``, distinta para el j-esimo id de cada grupo: la misma serie en
     los dos grupos). Devuelve {(grupo, caso, id): {huella, tg, tramo: (pasos,
@@ -857,6 +858,8 @@ def tanda(p: Panel, k: str, ids: dict[str, list[str]], casos: list[str],
         for j, x in enumerate(xs):
             base = semilla + (100 * j if por_pedido else 0)
             for i, caso in enumerate(casos):
+                if solo is not None and caso not in solo:
+                    continue   # misma semilla por posicion en ``casos``
                 # Las cuentas son las del intervalo: un pedido ajeno en el medio
                 # (chequeo de salud, otro cliente) las ensucia. Se repite el pedido
                 # (misma semilla e id) hasta que el intervalo sea solo suyo.
@@ -1024,6 +1027,11 @@ MEMORIA_CON = SALIDA / "memoria_con.json"
 CASOS_MEMORIA = ["modulo", "archivo", "razonar"]
 
 
+def _archivo_beta(n: int) -> pathlib.Path:
+    """Pasada con beta del grupo vivo con la ventana de ``n`` palabras."""
+    return SALIDA / f"memoria_beta_{n}.json"
+
+
 def _guardar(ruta: pathlib.Path, t: dict) -> None:
     ruta.write_text(json.dumps({"|".join(x): v for x, v in t.items()},
                                ensure_ascii=False))
@@ -1183,8 +1191,54 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
         return
     if not instalada:
         raise SystemExit("--fase con va con el engine subido con --memoria N")
-    p.anotar(f"memoria      {json.dumps(est['memoria'].get('N'))} tokens de ventana; "
-             f"beta {est.get('beta_tramo')}")
+    N = int(est["memoria"].get("N"))
+    p.anotar(f"memoria      {N} palabras de ventana; beta {est.get('beta_tramo')}")
+    if a.fase == "beta":
+        # una pasada con beta en el grupo vivo; contra el neutro (memoria_con.json)
+        # y las pasadas con beta de otros N, en los mismos pedidos
+        p.etapa("frio", 600)
+        orden(p, k, "neutro", {})
+        # primeros pedidos del arranque (cache de prefijos fria) y su repeticion,
+        # contra las huellas con la pieza (memoria_con.json) y sin ella (hoy)
+        con_ref, hoy_ref = _leer(MEMORIA_CON), _leer(MEMORIA_HOY)
+        uno = {"vivo": viv[:1]}
+        frios = [tanda(p, k, uno, CASOS_MEMORIA, f"frio {n}", por_pedido=True,
+                       solo={"modulo", "razonar"}) for n in (1, 2)]
+        for x in frios[0]:
+            h1, h2 = frios[0][x]["huella"], frios[1][x]["huella"]
+            hc = con_ref.get(x, {}).get("huella")
+            hh = hoy_ref.get(x, {}).get("huella")
+
+            def cual(h, hc=hc, hh=hh):
+                es = [n for n, r in (("con", hc), ("hoy", hh)) if h == r]
+                return "igual a " + " y ".join(es) if es else "otra"
+
+            p.anotar(f"frio         {x[1]} {x[2]}: primera {h1} ({cual(h1)}), "
+                     f"segunda {h2} ({cual(h2)}); con {hc}, hoy {hh}")
+        p.etapa("beta", 900)
+        for _, cuerpo in cuerpos(a):
+            if {"beta", "decaimiento", "forma", "vida"} & cuerpo.keys():
+                orden(p, k, "memoria", cuerpo)
+        t = tanda(p, k, {"vivo": viv}, CASOS_MEMORIA, "beta", por_pedido=True)
+        orden(p, k, "neutro", {})
+        _guardar(_archivo_beta(N), t)
+        malos = sum(1 for v in t.values() if v["mal"])
+        series = {"neutro": _leer(MEMORIA_CON)}
+        for ruta in sorted(SALIDA.glob("memoria_beta_*.json")):
+            series[f"beta N={ruta.stem.rsplit('_', 1)[1]}"] = _leer(ruta)
+        comunes = set(t)
+        for s in series.values():
+            comunes &= set(s)
+        p.anotar(f"comparacion  {len(comunes)} pedidos comunes a {list(series)}")
+        for nombre, s in series.items():
+            s = {x: v for x, v in s.items() if x in comunes}
+            m = _medida(s, lambda x: True)
+            p.anotar(f"aceptados    {nombre}: {m['acept_paso']:.3f} por paso, "
+                     f"{m['tok_s']:.1f} tok/s, {m['tokens']} tokens")
+            p.anotar(f"por tramo    {nombre}: {_por_tramo(s, 'vivo')}")
+        if malos or not comunes:
+            raise SystemExit(f"{malos} pedidos MAL, {len(comunes)} comunes")
+        return
     p.etapa("neutro", 1800)
     orden(p, k, "neutro", {})
     neutro = tanda(p, k, ids, CASOS_MEMORIA, "neutro", por_pedido=True)
@@ -1206,6 +1260,7 @@ def modo_memoria(a: argparse.Namespace, p: Panel) -> None:
     if a.captura:
         captura(p, k, "iniciar", a.captura)
     con_beta = tanda(p, k, ids, CASOS_MEMORIA, "beta", por_pedido=True)
+    _guardar(_archivo_beta(N), {x: v for x, v in con_beta.items() if x[0] == "vivo"})
     if a.captura:
         time.sleep(3)
         captura(p, k, "parar")
@@ -2168,10 +2223,14 @@ def main() -> None:
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
                                      "opencode", "actuadores", "guardia", "clave",
                                      "cortar", "memoria"))
-    ap.add_argument("--fase", choices=("hoy", "con", "comparar"), default="con",
+    ap.add_argument("--fase", choices=("hoy", "con", "comparar", "beta"),
+                    default="con",
                     help="memoria: con (engine con --memoria; primero), hoy (engine "
-                         "sin la memoria, la referencia y la comparacion) o comparar "
-                         "(los dos archivos, sin engine)")
+                         "sin la memoria, la referencia y la comparacion), comparar "
+                         "(los dos archivos, sin engine) o beta (engine con --memoria "
+                         "N: primeros pedidos en frio en neutro dos veces y una "
+                         "pasada con beta del grupo vivo contra el neutro y los otros "
+                         "N)")
     ap.add_argument("--beta-valor", type=float, default=2.0,
                     help="memoria: beta en todos los tramos y posiciones del grupo "
                          "vivo para la carga corta")
