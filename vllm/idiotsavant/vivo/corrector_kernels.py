@@ -13,7 +13,9 @@
   j): las 19 senales de ``SENALES_VIVO`` de cada (prev, k), la MLP y la salida
   ``out = pares + tau_j * T * clip(g, -G, G)`` en float32 (con la ranura 0 en
   servicio, ``out = pares`` convertido: los mismos valores que lee el recorrido).
-  Guarda x (f16) y g (f16) por fila para la captura.
+  Guarda x (f16) y g (f16) por fila para la captura. Con ``ESTADO`` (formato 2)
+  suma ``W1[:, ENT - DE:] . r_j`` (r de ``corrector.Corrector._estado``) a la
+  entrada de la oculta; sin ``ESTADO`` ese codigo no se compila.
 
 Clave de un n-grama (n tokens de contexto, el mas nuevo c_1, y el token k): ``A_n =
 sum_{m=1..n} (c_m + 1) * MUL^m`` (aritmetica int64 con vuelta), ``h = A_n + k + 1``
@@ -139,12 +141,12 @@ def senales_kernel(
         pkey_ptr, psuc_ptr, NKP,
         nkey_ptr, ncnt_ptr, hist_ptr, nh_ptr, NL,
         w1_ptr, b1_ptr, w2_ptr, b2_ptr, uso_ptr, tope_ptr,
-        x_ptr, g_ptr,
+        x_ptr, g_ptr, r_ptr,
         N, VIVO,
         P: tl.constexpr, K: tl.constexpr, NT: tl.constexpr, D: tl.constexpr,
         OC: tl.constexpr, ENT: tl.constexpr, BLOCK_C: tl.constexpr,
         TOPE: tl.constexpr, ESPECIALES: tl.constexpr, PARES: tl.constexpr,
-        S: tl.constexpr):
+        S: tl.constexpr, DE: tl.constexpr, ESTADO: tl.constexpr):
     r = tl.program_id(0).to(tl.int64)
     j = tl.program_id(1)
     ok = tl.arange(0, K)
@@ -261,6 +263,18 @@ def senales_kernel(
         ancla = tl.load(ancla_ptr + r).to(tl.int64)
         unar = tl.load(unario_ptr + (r * P + j) * K + ok).to(tl.float32)
         npv = tl.where(j == 0, 1, K)
+        # --- el estado de la posicion (formato 2): W1[:, ENT - DE:] . r_j, uno por
+        # (pedido, j), el mismo en las celdas
+        ws = uso.to(tl.int64) * OC
+        oo = tl.arange(0, OC)
+        w1 = w1_ptr + ws * ENT
+        base_h = tl.load(b1_ptr + ws + oo) + tl.load(w1 + oo * ENT + D + t) + tl.load(
+            w1 + oo * ENT + D + NT + j)
+        if ESTADO:
+            oe = tl.arange(0, DE)
+            rv = tl.load(r_ptr + (r * P + j) * DE + oe)
+            wr = tl.load(w1 + oo[:, None] * ENT + (ENT - DE) + oe[None, :])
+            base_h = base_h + tl.sum(wr * rv[None, :], 1)
         # --- por prev -----------------------------------------------------------
         for p in range(0, npv):
             s = tl.load(pares_ptr + base_sc + p * K + ok).to(tl.float32)
@@ -320,12 +334,7 @@ def senales_kernel(
                                 _mezcla(a2 + prim + 1, a2 * 0 + 2), NL)
                 x_pri2 = (e3 & (nc >= 1)).to(tl.float32)
             # --- MLP ------------------------------------------------------------
-            ws = uso.to(tl.int64) * OC
-            oo = tl.arange(0, OC)
-            w1 = w1_ptr + ws * ENT
-            acc = (tl.load(b1_ptr + ws + oo)[None, :]
-                   + tl.load(w1 + oo * ENT + D + t)[None, :]
-                   + tl.load(w1 + oo * ENT + D + NT + j)[None, :]) + zero[:, None]
+            acc = base_h[None, :] + zero[:, None]
             acc = _capa(acc, x_lq, w1, 0, ENT, OC)
             acc = _capa(acc, enf, w1, 1, ENT, OC)
             acc = _capa(acc, x_veces, w1, 2, ENT, OC)

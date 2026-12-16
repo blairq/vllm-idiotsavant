@@ -262,7 +262,8 @@ class Vivo:
             from vllm.idiotsavant.vivo.corrector import Corrector
 
             self.corr = Corrector(max_num_reqs, P, device, cfg_corr, self.mem,
-                                  self.principal)
+                                  self.principal,
+                                  H=int(getattr(speculator, "hidden_size", 0) or 0))
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
         self.pedido_np = np.full(n, -1, np.int32)

@@ -183,7 +183,12 @@ def corrector() -> dict | None:
     if not 16 <= oc <= 256 or oc & (oc - 1):
         raise ValueError(f"VLLM_Q4_VIVO_CORRECTOR_OCULTA={oc}: potencia de 2 de 16 "
                          "a 256")
-    return {"tope": tope, "largo_n": n, "disco_gb": disco, "oculta": oc}
+    e = int(envs.VLLM_Q4_VIVO_CORRECTOR_ESTADO)
+    if e and (not 8 <= e <= 128 or e & (e - 1)):
+        raise ValueError(f"VLLM_Q4_VIVO_CORRECTOR_ESTADO={e}: 0 (apagado) o potencia "
+                         "de 2 de 8 a 128")
+    return {"tope": tope, "largo_n": n, "disco_gb": disco, "oculta": oc,
+            "estado": e}
 
 
 def tope_norma() -> float:

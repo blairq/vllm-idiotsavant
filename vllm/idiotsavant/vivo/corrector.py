@@ -97,7 +97,7 @@ def buscar(nkey: torch.Tensor, ncnt: torch.Tensor, clave: torch.Tensor
 
 class Corrector:
     def __init__(self, max_num_reqs: int, P_: int, device: torch.device,
-                 cfg: dict, mem, principal: bool) -> None:
+                 cfg: dict, mem, principal: bool, H: int = 0) -> None:
         if P_ != P:
             raise ValueError(f"VLLM_Q4_VIVO_CORRECTOR: el formato es de {P} "
                              f"posiciones; el borrador tiene {P_}")
@@ -108,6 +108,13 @@ class Corrector:
         self.NL = int(cfg["largo_n"])
         # oculta maxima de las ranuras: una capa mas chica va rellenada con ceros
         self.OC = OC = int(cfg.get("oculta", 64))
+        # estado del DFlash2 (formato 2): E maximo de r_j; 0 = apagado
+        self.DE = DE = int(cfg.get("estado", 0))
+        self.H = int(H)
+        if DE and self.H <= 0:
+            raise ValueError("VLLM_Q4_VIVO_CORRECTOR_ESTADO: sin el tamano del "
+                             "estado del borrador")
+        self.ENT = ENT + DE
         self.disco_gb = float(cfg["disco_gb"])
         self.kernels = dev.type == "cuda"
         self.principal = principal
@@ -120,7 +127,11 @@ class Corrector:
         self.desbordes = torch.zeros(1, dtype=torch.int64, device=dev)
         # ranuras de pesos (la 0: ceros, g = 0)
         R = RANURAS
-        self.W1 = torch.zeros(R, OC, ENT, dtype=torch.float32, device=dev)
+        self.W1 = torch.zeros(R, OC, self.ENT, dtype=torch.float32, device=dev)
+        # r_j = relu(A h_j + a) (formato 2); con el estado apagado, de relleno
+        self.A = torch.zeros(R, max(DE, 1), max(self.H, 1) if DE else 1,
+                             dtype=torch.float32, device=dev)
+        self.a = torch.zeros(R, max(DE, 1), dtype=torch.float32, device=dev)
         self.b1 = torch.zeros(R, OC, dtype=torch.float32, device=dev)
         self.w2 = torch.zeros(R, OC, dtype=torch.float32, device=dev)
         self.b2 = torch.zeros(R, dtype=torch.float32, device=dev)
@@ -142,6 +153,7 @@ class Corrector:
         self.out = torch.zeros(n, P, K, K, dtype=torch.float32, device=dev)
         self.x = torch.zeros(n, P, K, K, D, dtype=torch.float16, device=dev)
         self.g = torch.zeros(n, P, K, K, dtype=torch.float16, device=dev)
+        self.r = torch.zeros(n, P, max(DE, 1), dtype=torch.float32, device=dev)
         self.cap = CapturaLiviana(self, filas, dev) if principal else None
 
     # --- por pedido ------------------------------------------------------------------
@@ -217,6 +229,8 @@ class Corrector:
         ancla = spec.input_buffers.input_ids[spec._anchor_indices[:num_reqs]]
         unario = spec._q4_vivo["unario"][:num_reqs]
         out = self.out[:num_reqs]
+        if self.DE:
+            self._estado(spec._q4_vivo["h5"][:num_reqs], num_reqs)
         args = (pares, out, unario, cand.contiguous(), ancla, spec.sample_idx_mapping,
                 spec.temperature, vivo.tau_req, vivo.tramo_req, vivo.grupo_req)
         if not self.kernels:
@@ -232,10 +246,20 @@ class Corrector:
             mem.cruce_req, mem.pkey, mem.psuc, max(mem.NK, 1),
             self.nkey, self.ncnt, self.hist, self.nh, self.NL,
             self.W1, self.b1, self.w2, self.b2, self.uso, self.tope_t,
-            self.x, self.g, mem.N, opciones.VIVO,
-            P=P, K=K, NT=NT, D=D, OC=self.OC, ENT=ENT, BLOCK_C=128, TOPE=TOPE,
-            ESPECIALES=opciones.ESPECIALES, PARES=mem.NK > 0, S=mem.S, num_warps=4)
+            self.x, self.g, self.r, mem.N, opciones.VIVO,
+            P=P, K=K, NT=NT, D=D, OC=self.OC, ENT=self.ENT, BLOCK_C=128, TOPE=TOPE,
+            ESPECIALES=opciones.ESPECIALES, PARES=mem.NK > 0, S=mem.S,
+            DE=max(self.DE, 1), ESTADO=self.DE > 0, num_warps=4)
         return out
+
+    def _estado(self, h5: torch.Tensor, num_reqs: int) -> None:
+        """r [num_reqs, P, E] = relu(A h + a) con la ranura en servicio (dentro del
+        grafo: la ranura sale del entero ``uso``, sin sincronizar)."""
+        u = self.uso.to(torch.int64)
+        A = self.A.index_select(0, u)[0]
+        a = self.a.index_select(0, u)[0]
+        r = torch.relu(h5.float() @ A.T + a)
+        self.r[:num_reqs].copy_(r)
 
     def _lista_ref(self, rs: int, j: int, t: int, cand: torch.Tensor):
         """(en, veces, qwen, dmin, w) [K] de la lista del pedido, como el kernel."""
@@ -384,6 +408,8 @@ class Corrector:
                              s_n, s_pri, x_pri2, s_hay], -1)
             W1 = self.W1[uso]
             h = (x @ W1[:, :D].T + self.b1[uso] + W1[:, D + t] + W1[:, D + NT + j])
+            if self.DE:
+                h = h + W1[:, ENT:] @ self.r[r, j]
             gk = torch.relu(h) @ self.w2[uso] + self.b2[uso]
             gk = gk.clamp(-tope, tope)
             if uso > 0:
@@ -406,24 +432,39 @@ class Corrector:
                 return {"rechazo": f"ranura {o['ranura']}: la libre es {s} (la "
                                    f"{self.usar} esta en servicio)"}
             try:
-                h = int(o["oculta"])
-                pw = {k: np.asarray(o["pesos"][k], np.float32).reshape(forma)
-                      for k, forma in F.formas(h).items()}
-                F.validar_pesos(pw, self.OC)
+                pw = F.pesos_de_orden(o["pesos"])
+                h = F.validar_pesos(pw, self.OC, max(self.DE, 1))
+                e, H = F.estado_de(pw)
+                if e and not self.DE:
+                    raise ValueError("capa con estado (formato 2) y el engine sin "
+                                     "VLLM_Q4_VIVO_CORRECTOR_ESTADO")
+                if e and (e > self.DE or H != self.H):
+                    raise ValueError(f"estado E={e} H={H}; el engine tiene E <= "
+                                     f"{self.DE} y H = {self.H}")
                 version = int(o["version"])
-            except (KeyError, TypeError, ValueError) as e:
-                return {"rechazo": f"pesos: {type(e).__name__}: {e}"}
-            # rellenada con ceros hasta la oculta del arranque
-            w1 = np.zeros((self.OC, ENT), np.float32)
+            except (KeyError, TypeError, ValueError) as ex:
+                return {"rechazo": f"pesos: {type(ex).__name__}: {ex}"}
+            # rellenada con ceros hasta la oculta y el E del arranque (una capa de
+            # formato 1 en un engine con estado: A, a y las columnas de r en cero)
+            w1 = np.zeros((self.OC, self.ENT), np.float32)
             b1 = np.zeros(self.OC, np.float32)
             w2 = np.zeros(self.OC, np.float32)
-            w1[:h], b1[:h], w2[:h] = pw["W1"], pw["b1"], pw["w2"]
+            w1[:h, :pw["W1"].shape[1]] = pw["W1"]
+            b1[:h], w2[:h] = pw["b1"], pw["w2"]
             self.W1[s].copy_(torch.from_numpy(w1))
             self.b1[s].copy_(torch.from_numpy(b1))
             self.w2[s].copy_(torch.from_numpy(w2))
             self.b2[s:s + 1].copy_(torch.from_numpy(pw["b2"]))
+            if self.DE:
+                A = np.zeros(tuple(self.A.shape[1:]), np.float32)
+                a_ = np.zeros(self.DE, np.float32)
+                if e:
+                    A[:e], a_[:e] = pw["A"], pw["a"]
+                self.A[s].copy_(torch.from_numpy(A))
+                self.a[s].copy_(torch.from_numpy(a_))
             self.ranuras[s] = {"version": version, "archivo": o.get("archivo", ""),
                                "sha256": o.get("sha256", ""), "oculta": h,
+                               "estado": e,
                                "prueba": o.get("prueba"), "ranura": s}
             self.cargados += 1
             self._anotar_historia("cargado", version, o.get("prueba"), s)
@@ -502,7 +543,7 @@ class Corrector:
             "anterior": None if ant is None else {"version": ant,
                                                   **acept.get(str(ant), {})},
             "desbordes_ngramas": int(self.desbordes.item()),
-            "largo_n": self.NL, "oculta_max": self.OC,
+            "largo_n": self.NL, "oculta_max": self.OC, "estado_max": self.DE,
             "captura": None if self.cap is None else self.cap.resumen(),
         }
 
@@ -534,6 +575,9 @@ class CapturaLiviana:
         self.mp = torch.zeros(f, len(META_PLACA), dtype=torch.float32, device=dev)
         self.ranura = torch.zeros(f, dtype=torch.uint8, device=dev)
         self.version = torch.zeros(f, dtype=torch.int32, device=dev)
+        # el estado del DFlash2 de cada posicion (formato 2), bits bf16
+        self.h = (torch.zeros(f, P, corr.H, dtype=torch.bfloat16, device=dev)
+                  if corr.DE else None)
         self.en_vuelo: collections.deque = collections.deque()
         self.cola: queue.Queue = queue.Queue(maxsize=64)
         self.filas = 0
@@ -575,6 +619,8 @@ class CapturaLiviana:
         self.idx[seguro] = pos
         self.s[seguro] = b["pares"][:n][ar, aj, fila].float()
         self.x[seguro] = corr.x[:n][ar, aj, fila]
+        if self.h is not None:
+            self.h[seguro] = b["h5"][:n]
         self.g[seguro] = corr.g[:n][ar, aj, fila]
         self.pc[seguro] = pc
         self.pp[seguro] = pp
@@ -630,6 +676,8 @@ class CapturaLiviana:
                  "tramo": self.tramo[seguro], "grupo": self.grupo[seguro],
                  "mp": self.mp[seguro], "ranura": self.ranura[seguro],
                  "version": self.version[seguro]}
+        if self.h is not None:
+            datos[F.CAMPO_H] = self.h[seguro].view(torch.int16)
         self.ok[seguro] = False
         if len(self.en_vuelo) >= ANILLO:
             self.descartadas["anillo"] += n
@@ -672,6 +720,8 @@ class CapturaLiviana:
             for k in F.CAMPOS:
                 filas[k] = np.ascontiguousarray(host[k].numpy()[ok]).astype(
                     F.CAMPOS[k][1], copy=False)
+            if F.CAMPO_H in host:
+                filas[F.CAMPO_H] = np.ascontiguousarray(host[F.CAMPO_H].numpy()[ok])
             try:
                 self.cola.put_nowait(filas)
                 self.filas += m
@@ -715,4 +765,5 @@ class CapturaLiviana:
                 "fragmentos": self.fragmentos, "borrados": dict(self.borrados),
                 "en_vuelo": len(self.en_vuelo),
                 "costo_ms_por_llamada": (self.costo_ns / 1e6 / max(self.llamadas, 1)),
-                "bytes_por_fila": F.bytes_por_fila()}
+                "bytes_por_fila": F.bytes_por_fila(self.corr.H if self.h is not None
+                                                   else 0)}

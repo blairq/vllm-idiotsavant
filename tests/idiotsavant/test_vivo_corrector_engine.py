@@ -19,6 +19,12 @@ corrector uses on the CPU:
   buffers keep their addresses, switching back needs no reload, bad weights are
   rejected without touching anything and the status block has the shape the live
   trainer reads.
+* ``test_state_kernel_matches_reference``: with the DFlash2 state (format 2),
+  ``r_j = relu(A h_j + a)`` enters the layer and kernel and reference agree.
+* ``test_format1_in_state_engine_same_bits``: a format-1 layer gives the same g and
+  walked matrix, bit for bit, in an engine with the state switched on.
+* ``test_format2_files_and_fragments``: format-2 weights and the optional ``h``
+  capture field round-trip; a format-2 layer is refused without the state.
 * ``test_rotate_disk_cap``: orphan partial fragments are removed, the one being
   written is kept, and the oldest closed fragments go first until under the cap.
 
@@ -48,8 +54,12 @@ FILAS = 5           # max_num_reqs = 4 plus the spare row
 V = 12              # small vocabulary: lots of repeated n-grams and list hits
 
 
-def _cfg(largo_n=1024, oculta=64):
-    return {"tope": 3.0, "largo_n": largo_n, "disco_gb": 1.0, "oculta": oculta}
+H = 32              # DFlash2 state width in the tests (2048 in the engine)
+
+
+def _cfg(largo_n=1024, oculta=64, estado=0):
+    return {"tope": 3.0, "largo_n": largo_n, "disco_gb": 1.0, "oculta": oculta,
+            "estado": estado}
 
 
 def _memoria(seed: int) -> Memoria:
@@ -78,12 +88,14 @@ def _memoria(seed: int) -> Memoria:
     return m
 
 
-def _par(seed: int, largo_n=1024, oculta=64) -> tuple[Corrector, Corrector]:
+def _par(seed: int, largo_n=1024, oculta=64,
+         estado=0) -> tuple[Corrector, Corrector]:
     """(reference, interpreter) correctors over identical memories."""
-    ref = Corrector(FILAS - 1, P, torch.device("cpu"), _cfg(largo_n, oculta),
-                    _memoria(seed), principal=False)
-    ker = Corrector(FILAS - 1, P, torch.device("cpu"), _cfg(largo_n, oculta),
-                    _memoria(seed), principal=False)
+    cfg = _cfg(largo_n, oculta, estado)
+    ref = Corrector(FILAS - 1, P, torch.device("cpu"), cfg, _memoria(seed),
+                    principal=False, H=H)
+    ker = Corrector(FILAS - 1, P, torch.device("cpu"), cfg, _memoria(seed),
+                    principal=False, H=H)
     ref.kernels = False
     ker.kernels = True
     return ref, ker
@@ -131,7 +143,8 @@ def _paso(seed: int, num_reqs: int = 4):
             input_ids=torch.randint(0, V, (num_reqs * 2,), generator=g,
                                     dtype=torch.int32)),
         _anchor_indices=torch.arange(num_reqs, dtype=torch.int64) * 2,
-        _q4_vivo={"unario": (torch.randn(num_reqs, P, K, generator=g) * 3).half()},
+        _q4_vivo={"unario": (torch.randn(num_reqs, P, K, generator=g) * 3).half(),
+                  "h5": torch.randn(num_reqs, P, H, generator=g).bfloat16()},
         sample_idx_mapping=idx.repeat_interleave(P),
         temperature=torch.tensor([0.7, 0.3, 1.0, 0.0, 0.5]))
     grupo = torch.full((FILAS,), opciones.VIVO, dtype=torch.int32)
@@ -143,17 +156,22 @@ def _paso(seed: int, num_reqs: int = 4):
     return spec, vivo, cand, scores
 
 
-def _pesos(oculta: int, seed: int) -> dict:
+def _pesos(oculta: int, seed: int, estado: int = 0) -> dict:
     r = np.random.default_rng(seed)
-    return {"W1": (r.standard_normal((oculta, F.ENTRADA)) * 0.5).astype(np.float32),
-            "b1": (r.standard_normal(oculta) * 0.1).astype(np.float32),
-            "w2": (r.standard_normal(oculta) * 0.5).astype(np.float32),
-            "b2": np.array([0.05], np.float32)}
+    pw = {"W1": (r.standard_normal((oculta, F.ENTRADA + estado)) * 0.5)
+          .astype(np.float32),
+          "b1": (r.standard_normal(oculta) * 0.1).astype(np.float32),
+          "w2": (r.standard_normal(oculta) * 0.5).astype(np.float32),
+          "b2": np.array([0.05], np.float32)}
+    if estado:
+        pw["A"] = (r.standard_normal((estado, H)) / np.sqrt(H)).astype(np.float32)
+        pw["a"] = (r.standard_normal(estado) * 0.1).astype(np.float32)
+    return pw
 
 
 def _orden_cargar(pesos: dict, version: int) -> dict:
-    return {"accion": "cargar", "version": version, "oculta": F.oculta_de(pesos),
-            "pesos": {k: v.reshape(-1).tolist() for k, v in pesos.items()},
+    return {"accion": "cargar", "version": version,
+            "pesos": F.pesos_a_orden(pesos),
             "archivo": f"/x/v{version}.safetensors", "sha256": "0" * 64,
             "usar": True}
 
@@ -277,3 +295,60 @@ def test_rotate_disk_cap(tmp_path):
     # a second pass with room changes nothing; without en_curso it is an orphan
     assert F.rotar(tmp_path, 1.0, en_curso=en_curso)["fragmentos"] == 0
     assert F.rotar(tmp_path, 1.0)["parciales"] == 1
+
+
+def test_state_kernel_matches_reference():
+    ref, ker = _par(20, estado=8)
+    _anotar_pasos((ref, ker), 21)
+    for c in (ref, ker):
+        assert "rechazo" not in c.orden(_orden_cargar(_pesos(16, 22, estado=4), 1))
+    spec, vivo, cand, scores = _paso(23)
+    o_ref = ref.aplicar(spec, vivo, cand, scores, 4).clone()
+    o_ker = ker.aplicar(spec, vivo, cand, scores, 4).clone()
+    assert torch.equal(ref.r, ker.r) and float(ker.r[:4, :, :4].abs().max()) > 0
+    assert int(ker.r[:4, :, 4:].abs().max()) == 0      # E = 4 padded into 8
+    torch.testing.assert_close(ker.g.float(), ref.g.float(), atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(o_ker, o_ref, atol=5e-3, rtol=1e-3)
+
+
+def test_format1_in_state_engine_same_bits():
+    _, sin = _par(30)
+    _, con = _par(30, estado=8)
+    pw = _pesos(16, 31)
+    outs = []
+    for c in (sin, con):
+        _anotar_pasos((c,), 32)
+        assert "rechazo" not in c.orden(_orden_cargar(pw, 1))
+        spec, vivo, cand, scores = _paso(33)
+        outs.append((c.aplicar(spec, vivo, cand, scores, 4).clone(), c.g.clone()))
+    assert torch.equal(outs[0][0], outs[1][0])
+    assert torch.equal(outs[0][1], outs[1][1])
+
+
+def test_format2_files_and_fragments(tmp_path):
+    pw = _pesos(16, 40, estado=8)
+    sha = F.escribir_pesos(tmp_path / "v3.safetensors", pw, 3)
+    leido = F.leer_pesos((tmp_path / "v3.safetensors").read_bytes())
+    assert leido["sha256"] == sha and leido["formato"] == F.FORMATO_ESTADO
+    assert (leido["estado"], leido["H"], leido["oculta"]) == (8, H, 16)
+    for k in pw:
+        assert np.array_equal(leido["pesos"][k], pw[k])
+    assert F.pesos_de_orden(F.pesos_a_orden(pw)).keys() == pw.keys()
+    F.escribir_pesos(tmp_path / "v1.safetensors", _pesos(16, 41), 1)
+    uno = F.leer_pesos((tmp_path / "v1.safetensors").read_bytes())
+    assert uno["formato"] == F.FORMATO_SIN and uno["estado"] == 0
+    _, sin = _par(42)
+    assert "rechazo" in sin.orden(_orden_cargar(pw, 3))
+    _, chico = _par(42, estado=8)
+    assert "rechazo" in chico.orden(_orden_cargar(_pesos(16, 43, estado=16), 4))
+    # optional h field
+    filas = 3
+    arr = {"meta": np.zeros(filas, F.META)}
+    for k, (forma, dt) in F.CAMPOS.items():
+        arr[k] = np.zeros((filas, *forma), dt)
+    h = torch.randn(filas, P, H).bfloat16()
+    arr[F.CAMPO_H] = h.view(torch.int16).numpy()
+    d = F.escribir_fragmento(tmp_path / "c", 0, arr)
+    back = F.leer_fragmento(d)
+    assert np.array_equal(F.h_float32(back[F.CAMPO_H]), h.float().numpy())
+    assert F.bytes_por_fila(H) - F.bytes_por_fila() == 2 * P * H

@@ -221,9 +221,8 @@ def _validar_corrector(cuerpo: dict) -> dict:
         return {"tipo": "corrector", "accion": "cargar", "archivo": archivo,
                 "ranura": ranura,
                 "version": leido["version"], "oculta": leido["oculta"],
-                "sha256": leido["sha256"],
-                "pesos": {k: v.reshape(-1).tolist()
-                          for k, v in leido["pesos"].items()},
+                "estado": leido["estado"], "sha256": leido["sha256"],
+                "pesos": cf.pesos_a_orden(leido["pesos"]),
                 "usar": cuerpo.get("usar") is True,
                 "prueba": _prueba(cuerpo.get("prueba"))}
     if accion == "usar":

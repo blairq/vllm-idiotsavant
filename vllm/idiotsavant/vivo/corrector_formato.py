@@ -14,6 +14,13 @@ sumado en la cabeza; g va ANTES de las penalizaciones, los filtros y tau (que
 siguen en el recorrido). En j = 0 solo la fila del ancla (prev = 0) cuenta.
 Con ``w2`` y ``b2`` en cero, g = 0 y el borrador es el de siempre (bit a bit).
 
+Formato 2 (con el estado del DFlash2; ``VLLM_Q4_VIVO_CORRECTOR_ESTADO`` en el
+engine): ``z = [x (D), tramo (3), j (P), r_j (E)]`` con ``r_j = relu(A h_j + a)``,
+``h_j`` [H] el estado final de la posicion j antes de la cabeza (el ``h5`` de la
+captura completa; uno por posicion, el mismo en las 16 x 16 celdas), ``A`` [E, H] y
+``a`` [E]. Una capa de formato 1 en un engine con estado es la de formato 2 con
+``A``, ``a`` y las columnas de ``r`` de ``W1`` en cero (g igual en bits).
+
 Senales ``x`` por (j, prev, k), en el orden de ``SENALES_VIVO``. Notacion:
 ``s_sin = pares[j, prev, :] - w`` (w: el empujon de la lista de cada candidato en
 j), ``q = softmax_16(s_sin / (tau_j T))`` (T = 1 si T = 0), sin penalizaciones ni
@@ -33,6 +40,8 @@ K = 16                 # candidatos por posicion
 P = 7                  # posiciones del borrador (7 tokens por paso)
 NT = 3                 # tramos: pensamiento, respuesta, herramienta
 OCULTA = 16            # unidades de la capa oculta por defecto (las de cero())
+ESTADO_MAX = 128       # E (unidades de r_j) maximo del formato 2
+FORMATO_SIN, FORMATO_ESTADO = 1, 2
 OCULTA_MAX = 256       # tope del arranque (VLLM_Q4_VIVO_CORRECTOR_OCULTA, 64 por
                        # defecto): una capa de oculta <= la del arranque entra en
                        # una ranura rellenada con ceros (w2 = 0 no aporta)
@@ -101,22 +110,35 @@ CAMINO = ("j >= 1: la fila (j, prev = p) es exacta en p; lo anterior a p es el c
           "emitidos + c*_0 .. c*_{j-2} + cand[j - 1, p]")
 
 # --- pesos ---------------------------------------------------------------------------
-def formas(oculta: int) -> dict[str, tuple[int, ...]]:
-    """Formas de los pesos de una capa con ``oculta`` unidades."""
-    return {"W1": (oculta, ENTRADA), "b1": (oculta,), "w2": (oculta,), "b2": (1,)}
+def formas(oculta: int, estado: int = 0, H: int = 0) -> dict[str, tuple[int, ...]]:
+    """Formas de los pesos de una capa con ``oculta`` unidades (y, en el formato 2,
+    ``estado`` = E unidades de r_j sobre un estado de ``H``)."""
+    f = {"W1": (oculta, ENTRADA + estado), "b1": (oculta,), "w2": (oculta,),
+         "b2": (1,)}
+    if estado:
+        f |= {"A": (estado, H), "a": (estado,)}
+    return f
 
 
 PESOS = formas(OCULTA)      # nombres y formas por defecto
-PESOS_MAX_BYTES = 256 << 10
+PESOS_MAX_BYTES = 4 << 20   # con A [E, H]: 32 x 2048 float32 = 256 KB
 
 
-def entrada(x: np.ndarray, tramo: np.ndarray, j: np.ndarray) -> np.ndarray:
-    """z [..., ENTRADA] de las senales ``x`` [..., D], el tramo y la posicion
-    (enteros con la forma de ``x[..., 0]``)."""
+def entrada(x: np.ndarray, tramo: np.ndarray, j: np.ndarray,
+            r: np.ndarray | None = None) -> np.ndarray:
+    """z [..., ENTRADA (+ E)] de las senales ``x`` [..., D], el tramo y la posicion
+    (enteros con la forma de ``x[..., 0]``) y, en el formato 2, ``r`` [..., E]
+    (``estado_r``, ya repetido en las celdas)."""
     x = np.asarray(x, np.float32)
     t = np.eye(NT, dtype=np.float32)[np.asarray(tramo, np.int64)]
     p = np.eye(P, dtype=np.float32)[np.asarray(j, np.int64)]
-    return np.concatenate([x, t, p], -1)
+    partes = [x, t, p] + ([] if r is None else [np.asarray(r, np.float32)])
+    return np.concatenate(partes, -1)
+
+
+def estado_r(pesos: dict[str, np.ndarray], h: np.ndarray) -> np.ndarray:
+    """r = relu(A h + a) (float32): ``h`` [..., H] -> [..., E]."""
+    return np.maximum(np.asarray(h, np.float32) @ pesos["A"].T + pesos["a"], 0.0)
 
 
 def g(pesos: dict[str, np.ndarray], z: np.ndarray) -> np.ndarray:
@@ -142,9 +164,22 @@ def oculta_de(pesos: dict[str, np.ndarray]) -> int:
     return int(np.asarray(pesos["W1"]).shape[0])
 
 
-def metadatos(version: int, oculta: int = OCULTA) -> dict[str, str]:
-    return {"senales": ",".join(SENALES_VIVO), "contexto": f"tramo{NT},j{P}",
-            "P": str(P), "oculta": str(int(oculta)), "version": str(int(version))}
+def estado_de(pesos: dict[str, np.ndarray]) -> tuple[int, int]:
+    """(E, H) de unos pesos; (0, 0) en el formato 1."""
+    if "A" not in pesos:
+        return 0, 0
+    a = np.asarray(pesos["A"])
+    return (int(a.shape[0]), int(a.shape[1])) if a.ndim == 2 else (-1, -1)
+
+
+def metadatos(version: int, oculta: int = OCULTA, estado: int = 0,
+              H: int = 0) -> dict[str, str]:
+    m = {"senales": ",".join(SENALES_VIVO), "contexto": f"tramo{NT},j{P}",
+         "P": str(P), "oculta": str(int(oculta)), "version": str(int(version)),
+         "formato": str(FORMATO_ESTADO if estado else FORMATO_SIN)}
+    if estado:
+        m |= {"estado": str(int(estado)), "H": str(int(H))}
+    return m
 
 
 def escribir_pesos(ruta: str | pathlib.Path, pesos: dict[str, np.ndarray],
@@ -154,8 +189,8 @@ def escribir_pesos(ruta: str | pathlib.Path, pesos: dict[str, np.ndarray],
     from safetensors.numpy import save
 
     validar_pesos(pesos)
-    datos = save({k: np.ascontiguousarray(pesos[k], np.float32) for k in PESOS},
-                 metadata=metadatos(version, oculta_de(pesos)))
+    datos = save({k: np.ascontiguousarray(pesos[k], np.float32) for k in pesos},
+                 metadata=metadatos(version, oculta_de(pesos), *estado_de(pesos)))
     ruta = pathlib.Path(ruta)
     tmp = ruta.with_name(ruta.name + ".tmp")
     tmp.write_bytes(datos)
@@ -163,19 +198,24 @@ def escribir_pesos(ruta: str | pathlib.Path, pesos: dict[str, np.ndarray],
     return hashlib.sha256(datos).hexdigest()
 
 
-def validar_pesos(pesos: dict[str, np.ndarray],
-                  oculta_max: int = OCULTA_MAX) -> int:
-    """Claves, formas (oculta de 1 a ``oculta_max``) y valores finitos; devuelve la
-    oculta."""
-    if set(pesos) != set(PESOS):
-        raise ValueError(f"pesos: claves {sorted(pesos)}; van {sorted(PESOS)}")
+def validar_pesos(pesos: dict[str, np.ndarray], oculta_max: int = OCULTA_MAX,
+                  estado_max: int = ESTADO_MAX) -> int:
+    """Claves, formas (oculta de 1 a ``oculta_max``; en el formato 2, E de 1 a
+    ``estado_max``) y valores finitos; devuelve la oculta."""
+    claves = set(PESOS) | ({"A", "a"} if "A" in pesos or "a" in pesos else set())
+    if set(pesos) != claves:
+        raise ValueError(f"pesos: claves {sorted(pesos)}; van {sorted(claves)}")
     w1 = np.asarray(pesos["W1"])
     if w1.ndim != 2:
         raise ValueError(f"pesos: W1 {w1.shape}; va (oculta, {ENTRADA})")
     h = int(w1.shape[0])
     if not 1 <= h <= oculta_max:
         raise ValueError(f"pesos: oculta {h}; va de 1 a {oculta_max}")
-    for k, forma in formas(h).items():
+    e, H = estado_de(pesos)
+    if "A" in pesos and not (1 <= e <= estado_max and H >= 1):
+        raise ValueError(f"pesos: A {np.asarray(pesos['A']).shape}; va (E, H) con E "
+                         f"de 1 a {estado_max}")
+    for k, forma in formas(h, e, H).items():
         a = np.asarray(pesos[k])
         if a.shape != forma:
             raise ValueError(f"pesos: {k} {a.shape}; va {forma}")
@@ -200,20 +240,22 @@ def leer_pesos(datos: bytes, oculta_max: int = OCULTA_MAX) -> dict:
     except Exception as e:  # noqa: BLE001 - el motivo va en el rechazo
         raise ValueError(f"pesos: no es un safetensors legible ({type(e).__name__}: "
                          f"{e})") from None
-    for k in PESOS:
-        if k in t and t[k].dtype != np.float32:
+    for k in t:
+        if t[k].dtype != np.float32:
             raise ValueError(f"pesos: {k} en {t[k].dtype}; va float32")
     h = validar_pesos(t, oculta_max)
     try:
         version = int(meta.get("version", ""))
     except ValueError:
         raise ValueError("pesos: metadato version ausente o no entero") from None
-    esperado = metadatos(version, h)
+    e, H = estado_de(t)
+    esperado = metadatos(version, h, e, H)
     for k, v in esperado.items():
         if meta.get(k) != v:
             raise ValueError(f"pesos: metadato {k} {meta.get(k)!r}; va {v!r}")
-    return {"pesos": {k: np.asarray(t[k], np.float32) for k in PESOS},
-            "version": version, "oculta": h,
+    return {"pesos": {k: np.asarray(t[k], np.float32) for k in t},
+            "version": version, "oculta": h, "estado": e, "H": H,
+            "formato": FORMATO_ESTADO if e else FORMATO_SIN,
             "sha256": hashlib.sha256(datos).hexdigest()}
 
 
@@ -238,13 +280,23 @@ CAMPOS = {
     "lp": ((P, K), np.dtype("<f4")),          # log p del Qwen4 en cand (NaN: no)
     "emit": ((P + 1,), np.dtype("<i4")),      # emitidos (-1 de relleno)
 }
+# opcional, solo con el estado (formato 2): h [P, H] en bf16 guardado como sus bits
+# int16 (como el ``h5`` de la captura completa; ``h_float32`` lo pasa a float32)
+CAMPO_H = "h"
 FRAGMENTO_FILAS = 2000
 DISCO_TOPE_GB = 20.0
 PARCIAL = ".parcial"
 
 
-def bytes_por_fila() -> int:
-    return META.itemsize + sum(int(np.prod(f)) * d.itemsize for f, d in CAMPOS.values())
+def bytes_por_fila(H: int = 0) -> int:
+    """Bytes de una fila; con ``H`` > 0, con el campo ``h`` [P, H] (2 bytes)."""
+    return (META.itemsize + sum(int(np.prod(f)) * d.itemsize
+                                for f, d in CAMPOS.values()) + 2 * P * H)
+
+
+def h_float32(h: np.ndarray) -> np.ndarray:
+    """Los bits bf16 (int16) del campo ``h`` como float32."""
+    return (np.asarray(h, np.int16).astype(np.int32) << 16).view(np.float32)
 
 
 def fragmentos(raiz: str | pathlib.Path) -> list[pathlib.Path]:
@@ -271,6 +323,12 @@ def leer_fragmento(d: str | pathlib.Path) -> dict[str, np.ndarray]:
             raise ValueError(f"{d}: {k}.npy {a.shape} {a.dtype}; va {(n, *forma)} "
                              f"{dt}")
         out[k] = a
+    if (d / f"{CAMPO_H}.npy").exists():
+        a = np.load(d / f"{CAMPO_H}.npy")
+        if a.ndim != 3 or a.shape[:2] != (n, P) or a.dtype != np.dtype("<i2"):
+            raise ValueError(f"{d}: h.npy {a.shape} {a.dtype}; va {(n, P, 'H')} "
+                             "int16")
+        out[CAMPO_H] = a
     return out
 
 
@@ -289,6 +347,11 @@ def escribir_fragmento(raiz: str | pathlib.Path, numero: int,
         if a.shape != (n, *forma) or a.dtype != dt:
             raise ValueError(f"{k}: {a.shape} {a.dtype}; va {(n, *forma)} {dt}")
         np.save(tmp / f"{k}.npy", a)
+    if CAMPO_H in arreglos:
+        a = np.ascontiguousarray(arreglos[CAMPO_H])
+        if a.ndim != 3 or a.shape[:2] != (n, P) or a.dtype != np.dtype("<i2"):
+            raise ValueError(f"h: {a.shape} {a.dtype}; va {(n, P, 'H')} int16")
+        np.save(tmp / f"{CAMPO_H}.npy", a)
     fin = raiz / f"{numero:06d}"
     tmp.rename(fin)
     return fin
@@ -341,4 +404,23 @@ def rotar(base: str | pathlib.Path, tope_gb: float = DISCO_TOPE_GB,
         total -= t
         out["fragmentos"] += 1
         out["bytes"] += t
+    return out
+
+
+def pesos_a_orden(pesos: dict[str, np.ndarray]) -> dict[str, dict]:
+    """Los pesos como viajan en la orden a los rangos (float32 exactos en base64)."""
+    import base64
+
+    return {k: {"forma": list(np.shape(v)),
+                "b64": base64.b64encode(np.ascontiguousarray(v, "<f4").tobytes())
+                .decode()} for k, v in pesos.items()}
+
+
+def pesos_de_orden(d: dict) -> dict[str, np.ndarray]:
+    import base64
+
+    out = {}
+    for k, v in d.items():
+        a = np.frombuffer(base64.b64decode(v["b64"]), "<f4")
+        out[k] = a.reshape([int(x) for x in v["forma"]]).copy()
     return out
