@@ -1307,6 +1307,20 @@ def ventana(a) -> dict:
     ctx = Rp.Contexto(lote, a.tau_orden, cab, "completo", delta=False)
     xt = Tx.texto(ctx)
     ok = (m["n_prop"] > 0) & (ped >= 0) & (ctx.anclas >= 0)
+    if a.salida_min:
+        largos_p = set()
+        for linea in (pathlib.Path(c.ruta) / "pedidos.jsonl").read_text().splitlines():
+            if linea.strip():
+                d_ = json.loads(linea)
+                if (d_.get("tokens_salida") or 0) >= a.salida_min:
+                    largos_p.add(int(d_.get("indice", -1)))
+        ok &= np.isin(ped, sorted(largos_p))
+        _fila(f"ventana: pedidos con >= {a.salida_min} tokens de salida: "
+              f"{sorted(largos_p)}; {int(ok.sum())} pasos (pensamiento "
+              f"{int((ok & (m['tramo'] == 0)).sum())}, respuesta "
+              f"{int((ok & (m['tramo'] == 1)).sum())}, herramienta "
+              f"{int((ok & (m['tramo'] == 2)).sum())}); n_acept real "
+              f"{m['n_acept'][ok].mean():.3f}")
     rng = np.random.default_rng(a.semilla)
     ctrl = np.flatnonzero(ok & (m["grupo"] == 1))
     resto = np.flatnonzero(ok & (m["grupo"] != 1))
@@ -1567,6 +1581,19 @@ def ventana(a) -> dict:
     dn = np.arange(P)[None] < m["n_prop"].astype(np.int64)[:, None]
     r0 = Tx.evaluar(ctx, None, elegida, xt)["block"]
     s0 = np.where(dn, r0, 0.0).sum(1)
+    if a.chequeo:
+        # el juez con lo servido (q de pares, sin emular) contra la n_acept real
+        ctx.candidatos_fn = None
+        rr = Tx.evaluar(ctx, None, elegida, xt)["block"]
+        ctx.candidatos_fn = fn
+        sr = np.where(dn, rr, 0.0).sum(1)
+        for t, tn in enumerate([*TRAMOS, "todos"]):
+            fs = elegida & ((m["tramo"] == t) if tn != "todos" else True)
+            if fs.any():
+                _fila(f"ventana chequeo {tn}: {int(fs.sum())} pasos; n_acept real "
+                      f"{m['n_acept'][fs].mean():.3f}, juez registrada "
+                      f"{np.nanmean(sr[fs]):.3f}, juez emulado sin empujon "
+                      f"{np.nanmean(s0[fs]):.3f}")
     # rechazos y aceptadas registradas en la muestra
     na = m["n_acept"][idx].astype(np.int64)
     npr = m["n_prop"][idx].astype(np.int64)
@@ -1577,12 +1604,15 @@ def ventana(a) -> dict:
     in0 = (top_i == em[..., None]).any(-1)
     grupos = {"todas": np.ones(R, bool), "control": m["grupo"][idx] == 1}
     if a.por_largo:
-        grupos |= {"largo<200": largo < 200,
-                   "largo200-1000": (largo >= 200) & (largo <= 1000),
-                   "largo>1000": largo > 1000}
+        bordes = [0, *(a.largos or [200, 1000]), None]
+        nombres_l = []
+        for lo, hi in zip(bordes[:-1], bordes[1:], strict=True):
+            gn = f"largo{lo}-{hi}" if hi else f"largo>{lo}"
+            grupos[gn] = (largo >= lo) & ((largo < hi) if hi else True)
+            nombres_l.append(gn)
         nd = (wid >= 0).sum(1)
         for t, tn in enumerate(TRAMOS):
-            for gn in ("largo<200", "largo200-1000", "largo>1000"):
+            for gn in nombres_l:
                 g_ = grupos[gn] & (m["tramo"][idx] == t)
                 _fila(f"ventana: {tn} {gn}: {g_.sum()} filas "
                       f"({g_.sum() / max(1, (m['tramo'][idx] == t).sum()):.3f}), "
@@ -4021,6 +4051,14 @@ def argumentos(argv=None):
                     "t512-512-128, c64:conteo, c64:puntaje1000")
     ap.add_argument("--betas-tramo", type=lambda s: s.split(","), default=None,
                     help="ventana: beta plano por tramo para --listas, p. ej. 1/1/2")
+    ap.add_argument("--salida-min", type=int, default=0,
+                    help="ventana: solo pedidos con al menos estos tokens de salida "
+                    "(pedidos.jsonl)")
+    ap.add_argument("--largos", type=lambda s: [int(x) for x in s.split(",")],
+                    default=None, help="ventana: bordes de --por-largo "
+                    "(200,1000 por defecto)")
+    ap.add_argument("--chequeo", action="store_true",
+                    help="ventana: juez con lo servido contra la n_acept real")
     ap.add_argument("--por-largo", action="store_true",
                     help="ventana: ademas por largo del pedido (tokens emitidos antes "
                     "de la fila: < 200, 200-1000, > 1000)")
