@@ -2136,6 +2136,13 @@ def _tasas_filas(p: Panel, nom: str, d: dict, pd: dict, t: dict) -> None:
         a_bp, r_bp = (v.get("aceptada_borrador_por_beta", 0),
                       v.get("rechazo_borrador_por_beta", 0))
         r_em = v.get("rechazo_emitidas", 0)
+        a_mc, r_mc = (v.get("aceptada_borrador_marcado_corr", 0),
+                      v.get("rechazo_borrador_marcado_corr", 0))
+        if a_mc + r_mc:
+            p.anotar(
+                f"tasas corr   {nom} {tr}: acierto de las propuestas marcadas como "
+                f"correccion {_tasa(a_mc, a_mc + r_mc)}; de las empujadas sin marca "
+                f"{_tasa(a_emp - a_mc, (a_emp - a_mc) + (r_emp - r_mc))}")
         pasos = sum(x["tramos"][tr][0] for x in t.values() if tr in x["tramos"])
         acep = sum(x["tramos"][tr][1] for x in t.values() if tr in x["tramos"])
         prop_ = sum(x["tramos"][tr][2] for x in t.values() if tr in x["tramos"])

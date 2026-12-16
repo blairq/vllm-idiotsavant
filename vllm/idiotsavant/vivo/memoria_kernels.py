@@ -183,7 +183,8 @@ def _busca(ids_ptr, ult_ptr, punt_ptr, corr_ptr, base, N, e, dft, beta, dec, for
            vida, largo, g, TOPE: tl.constexpr, BLOCK_N: tl.constexpr,
            CORR: tl.constexpr):
     """En la lista que empieza en ``base``: (``e`` esta, w de ``e``, w de ``dft``,
-    ``e`` marcada como correccion) con el peso y las marcas de antes del paso."""
+    ``e`` marcada como correccion, ``dft`` marcada) con el peso y las marcas de
+    antes del paso."""
     offs = tl.arange(0, BLOCK_N)
     m = offs < N
     wid = tl.load(ids_ptr + base + offs, mask=m, other=-1)
@@ -198,12 +199,13 @@ def _busca(ids_ptr, ult_ptr, punt_ptr, corr_ptr, base, N, e, dft, beta, dec, for
     hit = m & (wid == e)
     hd = m & (wid == dft)
     return (tl.max(hit.to(tl.int32), 0), tl.max(tl.where(hit, w, 0.0), 0),
-            tl.max(tl.where(hd, w, 0.0), 0), tl.max(tl.where(hit, wc, 0), 0))
+            tl.max(tl.where(hd, w, 0.0), 0), tl.max(tl.where(hit, wc, 0), 0),
+            tl.max(tl.where(hd, wc, 0), 0))
 
 
 @triton.jit
-def _sumar(ptr, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9):
-    """Las 10 cuentas de ``CUENTAS`` (en ese orden) a partir de ``ptr``."""
+def _sumar(ptr, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10):
+    """Las 11 cuentas de ``CUENTAS`` (en ese orden) a partir de ``ptr``."""
     tl.atomic_add(ptr, a0.to(tl.int64))
     tl.atomic_add(ptr + 1, a1.to(tl.int64))
     tl.atomic_add(ptr + 2, a2.to(tl.int64))
@@ -214,6 +216,7 @@ def _sumar(ptr, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9):
     tl.atomic_add(ptr + 7, a7.to(tl.int64))
     tl.atomic_add(ptr + 8, a8.to(tl.int64))
     tl.atomic_add(ptr + 9, a9.to(tl.int64))
+    tl.atomic_add(ptr + 10, a10.to(tl.int64))
 
 
 @triton.jit
@@ -222,18 +225,19 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                   forma_ptr, vida_ptr, ids_ptr, ult_ptr, punt_ptr, largo_ptr,
                   cuentas_ptr, caidas_ptr, n_ptr, modo_ptr, cruce_ptr, corr_ptr,
                   g_ptr, brazo_ptr, cbr_ptr, bp_ptr, prev_ptr, pkey_ptr, psuc_ptr,
-                  pult_ptr, cpar_ptr, KMAX, P, N, NK,
+                  pult_ptr, cpar_ptr, veces_ptr, KMAX, P, N, NK,
                   NG, NT: tl.constexpr, NC: tl.constexpr, NCP: tl.constexpr,
                   ESPECIALES: tl.constexpr,
                   ABRE_PENSAR: tl.constexpr, CIERRA_PENSAR: tl.constexpr,
                   ABRE_HERR: tl.constexpr, CIERRA_HERR: tl.constexpr,
                   TOPE: tl.constexpr, K: tl.constexpr, BLOCK_N: tl.constexpr,
                   BLOCK_P: tl.constexpr, CORR: tl.constexpr, ALT: tl.constexpr,
-                  PARES: tl.constexpr, S: tl.constexpr):
+                  PARES: tl.constexpr, S: tl.constexpr, VECES: tl.constexpr):
     """``CORR``: lleva las marcas de correccion (si no, no las toca y la cuenta
     ``marcado_corr`` queda en 0); ``ALT``: tambien cuenta por brazo de ``alternar``
     (``cbr``); ``PARES``: cuentas de la posicion 0 contra la tabla de pares y
-    anotacion de cada emitido como sucesor del anterior."""
+    anotacion de cada emitido como sucesor del anterior; ``VECES``: lleva por lugar
+    las apariciones desde que entro (``veces3``, para la capa correctora)."""
     i = tl.program_id(0)
     r = tl.load(idx_ptr + i).to(tl.int64)
     if r >= 0:
@@ -276,13 +280,14 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                 dft = tl.load(borr_ptr + r * stride_b + j).to(tl.int32)
                 en_ven = e * 0
                 marca = e * 0
+                marca_d = e * 0
                 w_e = beta * 0.0
                 w_d = beta * 0.0
                 for bb in tl.static_range(NT):
                     f = tl.where(modo == 1, tl.where(t == bb, 1.0, cruce),
                                  tl.where(bb == 0, 1.0, 0.0))
                     if f > 0:
-                        h, we, wd, mc = _busca(ids_ptr, ult_ptr, punt_ptr, corr_ptr,
+                        h, we, wd, mc, md = _busca(ids_ptr, ult_ptr, punt_ptr, corr_ptr,
                                                (r * NT + bb) * N, N, e, dft, beta,
                                                dec, forma, vida, largo, gc, TOPE,
                                                BLOCK_N, CORR)
@@ -290,6 +295,9 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                         w_e = tl.maximum(w_e, we * f)
                         w_d = tl.maximum(w_d, wd * f)
                         marca = tl.maximum(marca, mc)
+                        # solo donde la palabra del borrador tiene w (esta en esa
+                        # lista con factor > 0)
+                        marca_d = tl.maximum(marca_d, md * (wd * f > 0).to(tl.int32))
                 cands = tl.load(cand_ptr + fila_c + koffs)
                 vals = tl.load(val_ptr + fila_c + koffs)
                 eq = cands == e
@@ -315,15 +323,19 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                            * (w_d > 0).to(tl.int32) * ((v_d - w_d) < v16).to(tl.int32))
                 # la emitida estaba en la lista pero no entre los 16
                 fuera = en_ven * (1 - en16)
+                # la propuesta del borrador estaba en la lista marcada como
+                # correccion (y empujada)
+                prop_marc = (prop * (w_d > 0).to(tl.int32) * marca_d).to(tl.int32)
                 ic = ((((g * NT + t) * P + j) * 2 + clase) * NC).to(tl.int64)
                 _sumar(cuentas_ptr + ic, c0 * 0 + 1, en_ven, en16, con_beta, por_beta,
-                       emp, marcado, prop, prop_pb, fuera)
+                       emp, marcado, prop, prop_pb, fuera, prop_marc)
                 if ALT:
                     if g == 0:
                         # por brazo (solo el grupo vivo): [brazo, tramo, clase, NC]
                         ib = (((brazo * NT + t) * 2 + clase) * NC).to(tl.int64)
                         _sumar(cbr_ptr + ib, c0 * 0 + 1, en_ven, en16, con_beta,
-                               por_beta, emp, marcado, prop, prop_pb, fuera)
+                               por_beta, emp, marcado, prop, prop_pb, fuera,
+                               prop_marc)
                 if PARES:
                     if j == 0:
                         # posicion 0: el anterior es el ultimo token emitido
@@ -373,6 +385,8 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
         wpunt = tl.load(punt_ptr + base + offs, mask=m, other=0.0)
         if CORR:
             wcor = tl.load(corr_ptr + base + offs, mask=m, other=0)
+        if VECES:
+            wvec = tl.load(veces_ptr + base + offs, mask=m, other=0)
         mu = offs < tl.load(n_ptr + r * NT + b)
         caidas = largo * 0
         prev = prev0
@@ -393,6 +407,8 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                     tl.store(punt_ptr + base + offs, wpunt, mask=m)
                     if CORR:
                         tl.store(corr_ptr + base + offs, wcor, mask=m)
+                    if VECES:
+                        tl.store(veces_ptr + base + offs, wvec, mask=m)
                     b = nb
                     base = (r * NT + b) * N
                     wid = tl.load(ids_ptr + base + offs, mask=m, other=-1)
@@ -400,6 +416,8 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
                     wpunt = tl.load(punt_ptr + base + offs, mask=m, other=0.0)
                     if CORR:
                         wcor = tl.load(corr_ptr + base + offs, mask=m, other=0)
+                    if VECES:
+                        wvec = tl.load(veces_ptr + base + offs, mask=m, other=0)
                     mu = offs < tl.load(n_ptr + r * NT + b)
                 tt = nt_
             normal = tok < ESPECIALES
@@ -422,6 +440,8 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
             wid = tl.where(sel, tok, wid)
             wpunt = tl.where(sel, tl.where(hallada, renovado, 1.0), wpunt)
             wult = tl.where(sel, gi.to(tl.int32), wult)
+            if VECES:
+                wvec = tl.where(sel, tl.where(hallada, wvec + 1, 1), wvec)
             if CORR:
                 # correccion: la emitida en la posicion del rechazo (j = ns - 1 < P,
                 # con propuesta); aceptada: la borra; la bonificacion (j = P) y los
@@ -460,6 +480,8 @@ def anotar_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, grupo_ptr, tramo_ptr,
         tl.store(punt_ptr + base + offs, wpunt, mask=m)
         if CORR:
             tl.store(corr_ptr + base + offs, wcor, mask=m)
+        if VECES:
+            tl.store(veces_ptr + base + offs, wvec, mask=m)
         if PARES:
             tl.store(prev_ptr + r, prev)
         tl.store(largo_ptr + r, largo + ns)

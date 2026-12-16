@@ -1807,15 +1807,16 @@ def test_memoria_ventana_cuentas_y_ordenes(vivo_env, monkeypatch):
     # borrador_empujado, marcado_corr (0: corr apagada), borrador,
     # borrador_por_beta (7 estaba en los 16 solo por el empujon), fuera_16 (8 en la
     # lista y fuera de los 16)
-    assert c[opciones.VIVO, t1, 0, 0].tolist() == [1, 1, 1, 1, 1, 1, 0, 1, 1, 0]
-    assert c[opciones.VIVO, t1, 1, 1].tolist() == [1, 1, 0, 0, 0, 1, 0, 1, 0, 1]
+    # y borrador_marcado_corr (0: corr apagada)
+    assert c[opciones.VIVO, t1, 0, 0].tolist() == [1, 1, 1, 1, 1, 1, 0, 1, 1, 0, 0]
+    assert c[opciones.VIVO, t1, 1, 1].tolist() == [1, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0]
     assert int(c.sum()) == 13
     assert (m0.cand_req[1:3, :, 0] == -1).all()   # verificados: propuesta consumida
     res = m0.resumen()
     assert res["cuentas"][3] == "aceptada_con_beta"
-    assert res["cuentas"][15] == "rechazo_borrador_empujado"
+    assert res["cuentas"][16] == "rechazo_borrador_empujado"
     assert res[f"vivo/{opciones.TRAMOS[t1]}"]["total"] == [
-        1, 1, 1, 1, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 0, 1]
+        1, 1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0]
     por = res[f"vivo/{opciones.TRAMOS[t1]}"]["por_nombre"]
     assert por["aceptada_borrador_por_beta"] == 1 and por["rechazo_fuera_16"] == 1
     m0.beta_req.zero_()
@@ -2460,6 +2461,7 @@ def test_memoria_corr_y_pares_interprete():
         igual(f"anotar {paso}")
     assert int(ref.corr3.sum()) > 0 and int(ref.cuentas[..., 6].sum()) > 0
     assert int(ref.cuentas[..., 8].sum()) > 0 and int(ref.cuentas[..., 9].sum()) > 0
+    assert int(ref.cuentas[:, :, :, 1, 10].sum()) > 0   # propuestas marcadas rechazadas
     assert int((ref.pkey >= 0).sum()) > 0 and int(ref.cuentas_pares[..., 1].sum()) > 0
     assert int(ref.cuentas_brazo[0].sum()) > 0 and int(ref.cuentas_brazo[1].sum()) > 0
     rs = torch.tensor([0, 0, 0, 2, 2, 2, 1, 1, 1, -1, -1, -1], dtype=torch.int32)

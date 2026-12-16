@@ -89,10 +89,11 @@ CLASES = ("aceptada", "rechazo")
 # borrador: la palabra del borrador en la posicion (aceptada en la clase aceptada,
 # rechazada en la de rechazo); borrador_por_beta: esa palabra estaba entre los 16
 # SOLO por el empujon de la lista; fuera_16: la emitida estaba en la lista pero no
-# entre los 16
+# entre los 16; borrador_marcado_corr: la palabra del borrador estaba en la lista
+# marcada como correccion y empujada (solo con ``corr`` > 0)
 CUENTAS = ("emitidas", "en_ventana", "en_16", "con_beta", "por_beta",
            "borrador_empujado", "marcado_corr", "borrador", "borrador_por_beta",
-           "fuera_16")
+           "fuera_16", "borrador_marcado_corr")
 # pares, en la posicion 0: emitidas, la emitida era sucesor guardado del anterior,
 # con empujon de pares entre los 16, entro a los 16 por ese empujon, y la palabra
 # del borrador tenia empujon de pares (aceptada o rechazada, segun la clase)
@@ -313,6 +314,10 @@ class Memoria:
         self.kernels = dev.type == "cuda"
         # correcciones: marca por lugar de la lista, g por tramo (``corr``)
         self.corr3 = torch.zeros(filas, NT, n, dtype=torch.int8, device=dev)
+        # capa correctora (``corrector.py``): apariciones por lugar desde que entro
+        # y las marcas de correccion llevadas siempre (aunque g sea 0)
+        self.veces3 = torch.zeros(filas, NT, n, dtype=torch.int32, device=dev)
+        self.para_corrector = False
         self.tabla_corr = torch.zeros(2 * NT, dtype=torch.float32, device=dev)
         self.corr = np.zeros(NT, np.float32)
         self.corr_req = torch.zeros(filas, dtype=torch.float32, device=dev)
@@ -436,6 +441,7 @@ class Memoria:
         self.punt3[r] = 0.0
         self.cand_req[r] = -1
         self.corr3[r] = 0
+        self.veces3[r] = 0
         if self.NK:
             self.pkey[r] = -1
             self.psuc[r] = -1
@@ -498,6 +504,7 @@ class Memoria:
             self.ult3[r, bb, :k] = torch.tensor([x[1] for x in orden],
                                                 dtype=torch.int32, device=dev)
             self.punt3[r, bb, :k] = 1.0
+            self.veces3[r, bb, :k] = 1
 
     def anotar(self, idx_mapping: torch.Tensor, muestreados: torch.Tensor,
                num_muestreados: torch.Tensor, grupo_req: torch.Tensor,
@@ -531,14 +538,21 @@ class Memoria:
             self.ult3, self.punt3, self.largo, self.cuentas, self.caidas, self.n_req,
             self.modo_req, self.cruce_req, self.corr3, self.corr_req,
             self.alt.brazo_req, self.cuentas_brazo, self.bp_req, self.prev_req,
-            self.pkey, self.psuc, self.pult, self.cuentas_pares,
+            self.pkey, self.psuc, self.pult, self.cuentas_pares, self.veces3,
             min(smp.shape[1], self.P), self.P, self.N, max(self.NK, 1), NG, NT=NT,
             NC=len(CUENTAS), NCP=len(CUENTAS_PARES), ESPECIALES=opciones.ESPECIALES,
             ABRE_PENSAR=opciones.ABRE_PENSAR, CIERRA_PENSAR=opciones.CIERRA_PENSAR,
             ABRE_HERR=opciones.ABRE_HERRAMIENTA,
             CIERRA_HERR=opciones.CIERRA_HERRAMIENTA, TOPE=TOPE, K=K,
-            BLOCK_N=self._bloque_n, BLOCK_P=self._bloque_p, CORR=self._corr_on,
-            ALT=self.alt.activa, PARES=self.NK > 0, S=self.S, num_warps=4)
+            BLOCK_N=self._bloque_n, BLOCK_P=self._bloque_p, CORR=self._marcas,
+            ALT=self.alt.activa, PARES=self.NK > 0, S=self.S,
+            VECES=self.para_corrector, num_warps=4)
+
+    @property
+    def _marcas(self) -> bool:
+        """Se llevan las marcas de correccion: con ``corr`` > 0 en algun tramo o con
+        la capa correctora (que las usa como senal)."""
+        return self._corr_on or self.para_corrector
 
     def _anotar_ref(self, idx_mapping, muestreados, num_muestreados, grupo_req,
                     tramo_req, borradores) -> None:
@@ -548,7 +562,8 @@ class Memoria:
         smp = muestreados[:n].tolist()
         nss = num_muestreados[:n].tolist()
         c = len(smp[0]) if smp else 0
-        corr_on, alt_on, pares_on = self._corr_on, self.alt.activa, self.NK > 0
+        corr_on, alt_on, pares_on = self._marcas, self.alt.activa, self.NK > 0
+        veces_on = self.para_corrector
         for i, r in enumerate(idx):
             if r < 0:
                 continue
@@ -574,6 +589,7 @@ class Memoria:
                 # en float32, como el kernel
                 en_ven = False
                 marca = 0
+                marca_d = 0
                 w_e = torch.zeros((), dtype=torch.float32)
                 w_d = torch.zeros((), dtype=torch.float32)
                 for bb in range(NT):
@@ -587,6 +603,9 @@ class Memoria:
                     en_ven = en_ven or bool(hit.any())
                     if hit.any():
                         marca = max(marca, int(self.corr3[r, bb][hit].max()))
+                    hd_ = (self.ids3[r, bb] == dft) & (w * f > 0)
+                    if hd_.any():
+                        marca_d = max(marca_d, int(self.corr3[r, bb][hd_].max()))
                     w_e = torch.maximum(w_e, torch.where(hit, w, 0.0).max() * f)
                     hd = self.ids3[r, bb] == dft
                     w_d = torch.maximum(w_d, torch.where(hd, w, 0.0).max() * f)
@@ -606,7 +625,8 @@ class Memoria:
                 fila_c = torch.tensor(
                     [1, int(en_ven), int(en16), int(con_beta), int(por_beta),
                      int(emp), int(en_ven and marca > 0), int(prop), int(prop_pb),
-                     int(en_ven and not en16)])
+                     int(en_ven and not en16),
+                     int(prop and bool(w_d > 0) and marca_d > 0)])
                 self.cuentas[g, t, j, clase] += fila_c
                 if alt_on and g == 0:
                     self.cuentas_brazo[brazo, t, clase] += fila_c
@@ -629,6 +649,7 @@ class Memoria:
             wid, wult, wpunt = (self.ids3[r, b].clone(), self.ult3[r, b].clone(),
                                 self.punt3[r, b].clone())
             wcor = self.corr3[r, b].clone()
+            wvec = self.veces3[r, b].clone()
             caidas = 0
             en_uso = torch.arange(self.N, device=wid.device) < int(self.n_req[r, b])
             prev = prev0
@@ -644,11 +665,14 @@ class Memoria:
                             wid, wult, wpunt)
                         if corr_on:
                             self.corr3[r, b] = wcor
+                        if veces_on:
+                            self.veces3[r, b] = wvec
                         b = nb
                         wid, wult, wpunt = (self.ids3[r, b].clone(),
                                             self.ult3[r, b].clone(),
                                             self.punt3[r, b].clone())
                         wcor = self.corr3[r, b].clone()
+                        wvec = self.veces3[r, b].clone()
                         en_uso = (torch.arange(self.N, device=wid.device)
                                   < int(self.n_req[r, b]))
                     tt = nt_
@@ -670,6 +694,7 @@ class Memoria:
                         wcor[s] = 1
                     elif es_acept:
                         wcor[s] = 0
+                    wvec[s] += 1
                 else:
                     dv = (gi - 1 - wult.to(torch.int64)).float()
                     dec_ = (wpunt * torch.exp2(-dv / vida.clamp(min=1e-6))
@@ -684,10 +709,13 @@ class Memoria:
                     wid[s] = tok
                     wpunt[s] = 1.0
                     wcor[s] = int(es_corr)
+                    wvec[s] = 1
                 wult[s] = gi
             self.ids3[r, b], self.ult3[r, b], self.punt3[r, b] = wid, wult, wpunt
             if corr_on:
                 self.corr3[r, b] = wcor
+            if veces_on:
+                self.veces3[r, b] = wvec
             if pares_on:
                 self.prev_req[r] = prev
             self.largo[r] = largo + ns
@@ -916,9 +944,10 @@ class Memoria:
         self.tabla_bp[:NT].copy_(torch.from_numpy(self.beta_pares))
         corr_on = bool(self.corr.any())
         if corr_on != self._corr_on:
-            # al prender, las marcas de antes no valen (no se llevaban); al
-            # apagar, g 0 en todas las ranuras
-            self.corr3.zero_()
+            # al prender, las marcas de antes no valen (no se llevaban, salvo con
+            # la capa correctora, que las lleva siempre); al apagar, g 0
+            if not self.para_corrector:
+                self.corr3.zero_()
             self.corr_req.zero_()
             self._corr_on = corr_on
         bp_on = bool(self.beta_pares.any())
