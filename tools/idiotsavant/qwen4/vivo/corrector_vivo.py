@@ -428,14 +428,17 @@ def aceptacion(pos: dict, g: np.ndarray) -> np.ndarray:
 def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
              semilla: int, decaimiento_a: float = 0.0,
              decaimiento_cruzado: float = 0.0, lr_cruzado: float = 1.0,
-             normalizar: bool = False) -> tuple[dict, list[float]]:
+             normalizar: bool = False, lr_estado: float = 1.0,
+             normalizar_estado: bool = False) -> tuple[dict, list[float]]:
     """Adam sobre -sum_k min(p, q) con el mismo orden que ``log_q`` (la mascara de
     los filtros sale de los puntajes sin gradiente). ``decaimiento_a`` > 0: AdamW
     con ese decaimiento de pesos solo sobre la proyeccion del estado (A y a);
     ``decaimiento_cruzado`` > 0, lo mismo sobre P y Q del termino cruzado; el
     resto sin decaimiento. ``lr_cruzado``: factor del lr de P y Q. ``normalizar``:
     P y Q se entrenan sobre e_k / RMS(codebook) y h / RMS(h) y la escala se pliega
-    al devolverlos (el termino es el mismo con las entradas crudas). Devuelve
+    al devolverlos (el termino es el mismo con las entradas crudas). ``lr_estado``:
+    factor del lr de A y a; ``normalizar_estado``: A se entrena sobre h / RMS(h) y la
+    escala se pliega al devolverla (r = relu(A h + a) sobre h crudo). Devuelve
     (pesos, perdida cada 100 pasos)."""
     import torch
 
@@ -445,19 +448,23 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
     if normalizar and "Q" in pesos:
         se, sh = escala_e(), escala_h(pos, semilla=semilla)
     pliegue = {"P": se, "Q": sh}
+    if normalizar_estado and "A" in pesos:
+        # A se entrena sobre h / RMS(h): A' = A * RMS; se pliega al devolver
+        pliegue["A"] = escala_h(pos, semilla=semilla)
     W = {k: torch.tensor(np.asarray(v, np.float32) * pliegue.get(k, 1.0),
                          requires_grad=True)
          for k, v in pesos.items()}
     grupos = [(("A", "a"), decaimiento_a), (("P", "Q"), decaimiento_cruzado)]
     grupos = [(ks, d) for ks, d in grupos
-              if ks[0] in W and (d > 0 or (ks[0] == "P" and lr_cruzado != 1.0))]
+              if ks[0] in W and (d > 0 or (ks[0] == "P" and lr_cruzado != 1.0)
+                                 or (ks[0] == "A" and lr_estado != 1.0))]
     if grupos:
         con = {k for ks, _ in grupos for k in ks}
         opt = torch.optim.AdamW(
             [{"params": [v for k, v in W.items() if k not in con],
               "weight_decay": 0.0}]
             + [{"params": [W[k] for k in ks], "weight_decay": d,
-                "lr": lr * (lr_cruzado if ks[0] == "P" else 1.0)}
+                "lr": lr * {"P": lr_cruzado, "A": lr_estado}[ks[0]]}
                for ks, d in grupos],
             lr=lr)
     else:
@@ -468,7 +475,10 @@ def entrenar(pesos: dict, pos: dict, pasos: int, lote: int, lr: float,
         b = _tomar(pos, rng.integers(0, M, min(lote, M)))
         z = torch.from_numpy(z_base(b))
         if "A" in W:
-            r = torch.relu(torch.from_numpy(h_de(b)) @ W["A"].T + W["a"])
+            hb = torch.from_numpy(h_de(b))
+            if pliegue.get("A", 1.0) != 1.0:
+                hb = hb / pliegue["A"]
+            r = torch.relu(hb @ W["A"].T + W["a"])
             z = torch.cat([z, r[:, None, :].expand(-1, z.shape[1], -1)], -1)
         h = torch.relu(z @ W["W1"].T + W["b1"])
         G = torch.from_numpy(b["G"])[:, None]
@@ -511,6 +521,38 @@ def aceptacion_por_partes(pesos: dict | None, pos: dict,
     out = [aceptacion(b, g_de(pesos, b)) for b in
            (_tomar(pos, slice(i, i + parte)) for i in range(0, M, parte))]
     return np.concatenate(out) if out else np.zeros(0, np.float32)
+
+
+def iniciar_estado(pesos: dict, pos: dict, semilla: int, n: int = 20000) -> dict:
+    """A y a desde las E primeras direcciones principales de h (medidas en ``pos``):
+    A h + a = las E componentes de h centradas y divididas por su desvio (escala 1,
+    media 0); en crudo, como siempre en el formato 2."""
+    E = pesos["A"].shape[0]
+    M = len(pos["s"])
+    sel = np.sort(np.random.default_rng(semilla).choice(M, min(n, M), replace=False))
+    pc = _pca(FMT.h_float32(pos["h"][sel]), E)
+    A = (pc["V"] / pc["sd"]).T
+    w = dict(pesos)
+    w["A"] = A.astype(np.float32)
+    w["a"] = (-A @ pc["mu"]).astype(np.float32)
+    return w
+
+
+def escalas_estado(pesos: dict, pos: dict, parte: int = 4096) -> dict:
+    """Formato 2: RMS de A h + a, fraccion de r > 0 y de |g| en el tope."""
+    M = len(pos["s"])
+    s2 = act = tope = 0.0
+    for i in range(0, M, parte):
+        b = _tomar(pos, slice(i, i + parte))
+        pre = FMT.h_float32(b["h"]) @ pesos["A"].T + pesos["a"]
+        s2 += float((pre.astype(np.float64) ** 2).sum())
+        act += float((pre > 0).sum())
+        g = FMT.g(pesos, z_de(pesos, z_base(b), h_de(b)))
+        tope += float((np.abs(g) >= b["G"][:, None]).sum())
+    E = pesos["A"].shape[0]
+    n = max(M, 1)
+    return {"rms_pre": float(np.sqrt(s2 / (n * E))), "activas": act / (n * E),
+            "tope": tope / (n * K)}
 
 
 def escalas(pesos: dict, pos: dict, ref: dict | None = None,
@@ -715,6 +757,7 @@ class Ciclo:
         self.G = a.G
         self.carpeta: str | None = None
         self.sin_h = 0                         # fragmentos dejados por no traer h
+        self.a_iniciada = False                # A y a ya iniciadas (o de la servida)
         self.sin_pedido = 0                    # posiciones dejadas por pedido -1
         self.serv: dict | None = None          # pesos en servicio (None = g = 0)
         self.ranura_serv = 0
@@ -752,6 +795,7 @@ class Ciclo:
                 # error): la candidata que seguia a la servida arranca de cero
                 if (self.ranura_serv != 0 and self.cand is not None
                         and not self.a.desde_cero):
+                    self.a_iniciada = False
                     self.cand = inicial(self.a.semilla, self.a.oculta, self.E or 0,
                                         self.H)
                     _fila(f"el engine paso de la version {self.version_serv} a la "
@@ -784,6 +828,7 @@ class Ciclo:
             desde = f"de cero ({motivo})"
         else:
             desde = f"desde la version {self.version_serv} ({motivo})"
+        self.a_iniciada = motivo == "la servida"
         if self.a.cruzado:
             self.cand = con_cruzado(
                 self.cand, self.a.cruzado, self.H, self.a.semilla,
@@ -859,12 +904,19 @@ class Ciclo:
             # descartada); con la ranura 0 sigue la candidata (de cero la primera)
             partida, _ = desde_servida(self.serv, self.E, self.H, a.semilla)
             if partida is not None:
+                self.a_iniciada = True
                 self.cand = partida
         Pe, Pa = _tomar(pos, ent), _tomar(pos, ap)
+        if a.estado_normalizar and "A" in self.cand and not self.a_iniciada:
+            # A y a desde las direcciones principales de h en lo que se entrena
+            self.cand = iniciar_estado(self.cand, Pe, a.semilla)
+            self.a_iniciada = True
+            r["estado_iniciado"] = True
         semilla = a.semilla + len(self.historia)
         nuevo, hist = entrenar(self.cand, Pe, a.pasos, a.lote, a.lr, semilla,
                                a.decaimiento_a, a.decaimiento_cruzado,
-                               a.lr_cruzado, a.cruzado_normalizar)
+                               a.lr_cruzado, a.cruzado_normalizar,
+                               a.lr_estado, a.estado_normalizar)
         self.cand = nuevo
         r["entrenado"] = True
         r["perdida_cada_100"] = hist
@@ -881,8 +933,10 @@ class Ciclo:
             # y el mismo apartado): por tramo, y lo entrenado contra lo apartado
             r["diagnostico"] = diagnostico(nuevo, self.serv, Pe, Pa, a_new, a_srv,
                                            self.ref)
-            if "Q" in nuevo:
-                r["escalas"] = escalas(nuevo, Pa, self.ref)
+        if "A" in nuevo:
+            r["escalas_estado"] = escalas_estado(nuevo, Pa)
+        if self.servidor is None and "Q" in nuevo:
+            r["escalas"] = escalas(nuevo, Pa, self.ref)
         # control: la g capturada en las filas servidas con la version vigente
         ctl = Pa["version"] == self.version_serv
         r["control_n"] = int(ctl.sum())
@@ -1039,6 +1093,14 @@ class Ciclo:
                 + (f"; contra la referencia en lo apartado "
                    f"{ic(dg['contra_referencia'])}"
                    if "contra_referencia" in dg else ""))
+        ee = r.get("escalas_estado")
+        if ee:
+            _fila(f"ciclo {r['ciclo']} estado: "
+                  + ("A y a iniciadas desde las direcciones principales de h; "
+                     if r.get("estado_iniciado") else "")
+                  + f"RMS de A h + a {ee['rms_pre']:.3f}, r > 0 en "
+                  f"{100 * ee['activas']:.1f} %; |g| en el tope "
+                  f"{100 * ee['tope']:.2f} %")
         es = r.get("escalas")
         if es:
             ref = ("" if es["tope_ref"] is None
@@ -1095,6 +1157,12 @@ def argumentos(argv=None):
                          "--borrador; 0 (por defecto): sin termino")
     ap.add_argument("--decaimiento-cruzado", type=float, default=0.0,
                     help="decaimiento de pesos (AdamW) solo sobre P y Q")
+    ap.add_argument("--estado-normalizar", action="store_true",
+                    help="formato 2: A se entrena sobre h / RMS(h) (escala plegada "
+                         "en A al devolverla) y, en una candidata nueva, A y a parten "
+                         "de las E primeras direcciones principales de h en la ventana")
+    ap.add_argument("--lr-estado", type=float, default=1.0,
+                    help="factor del lr de A y a (1: el mismo)")
     ap.add_argument("--lr-cruzado", type=float, default=1.0,
                     help="factor del lr para P y Q del termino cruzado (1: el mismo)")
     ap.add_argument("--cruzado-normalizar", action="store_true",
@@ -1566,6 +1634,7 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
     # 2) lo apartado: error por posicion de cada modelo, correlaciones y filas
     se = {n: [] for n in pesos_y}
     sst, ped, tr = [], [], []
+    techo_p, techo_f = [], []
     filas_a = []
     nombres_c = ["lq0", *FMT.SENALES_VIVO]
     acc_c = np.zeros((len(nombres_c), 3))      # sum xy, sum xx, sum yy (centrados)
@@ -1589,6 +1658,8 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
         if len(muestra_c) < 40:
             muestra_c.append(np.concatenate([lq0[..., None],
                                              b["x"].astype(np.float32)], -1))
+        techo_p.append(b["p"].astype(np.float64).sum(-1))
+        techo_f.append(np.where(q0 > 0, 0.0, b["p"]).astype(np.float64).sum(-1))
         filas_a.append((_fila_rel(b, q0), hp, np.minimum(b["p"], q0).sum(-1),
                         (b["j"].astype(np.int64)
                          < b["ns"].astype(np.int64) - 1).astype(np.float32)))
@@ -1620,6 +1691,18 @@ def relacion(pos: dict, frac: float = 0.2, semilla: int = 0,
         if n in se and "todo" in se:
             out["y_aporte"][g_] = dif_pareada(se[n] / escala, se["todo"] / escala, ped)
     out["lambdas"] = {n: v[2] for n, v in pesos_y.items()}
+    # techo: sin capa, la aceptacion esperada; con q = p restringida a los 16, sum p;
+    # y la masa de p en candidatos que el filtro del borrador deja con q0 = 0
+    sp_, pf_ = np.concatenate(techo_p), np.concatenate(techo_f)
+    a0_ = np.concatenate([x[2] for x in filas_a])
+    out["techo"] = {}
+    for t, m_ in [("todos", np.ones(len(tr), bool)),
+                  *((t, tr == i) for i, t in enumerate(TRAMOS))]:
+        if m_.any():
+            out["techo"][t] = {"posiciones": int(m_.sum()),
+                               "sin_capa": float(a0_[m_].mean()),
+                               "techo_16": float(sp_[m_].mean()),
+                               "p_filtrada": float(pf_[m_].mean())}
     out["y_corr"] = {n: (None if acc_c[i, 1] == 0 else
                          float(acc_c[i, 0] / np.sqrt(acc_c[i, 1] * acc_c[i, 2])))
                      for i, n in enumerate(nombres_c)}
@@ -1695,6 +1778,12 @@ def filas_relacion(r: dict) -> None:
         _fila(f"relacion a(j) R2 en lo apartado con {n}: "
               + ", ".join(f"{t} {v:.4f}" for t, v in d.items())
               + f"; AUC del resultado real {f4(r['real_auc'][n])}")
+    for t, d in r["techo"].items():
+        _fila(f"relacion techo ({t}, {d['posiciones']} posiciones): sin capa "
+              f"{d['sin_capa']:.4f}; techo entre los 16 (q = p en los 16) "
+              f"{d['techo_16']:.4f}: disponibles {d['techo_16'] - d['sin_capa']:+.4f}; "
+              f"masa de p en candidatos con q0 = 0 (filtrados por el borrador) "
+              f"{d['p_filtrada']:.4f}")
     _fila(f"relacion aporte propio de H a a(j): {_ic_txt(r['a_aporte_H'])}")
     _fila("relacion redundancia: R2 de las componentes de H desde las senales de fila "
           + ", ".join(f"{n} {v:.3f}" for n, v in r["pc_desde_fila"].items())

@@ -889,3 +889,35 @@ def test_relation_h_without_signal_adds_nothing(tmp_path, monkeypatch):
     assert r["y_aporte"]["L"]["ic95"][0] > 0.05
     assert abs(r["a_aporte_H"]["dif"]) < 0.03, r["a_aporte_H"]
     assert set(r["fuera_por_puesto"]) == {"sig_pri", "sig_pri2"}
+    # ceiling: the synthetic p lives on the 16 and nothing is filtered
+    tt = r["techo"]["todos"]
+    assert tt["techo_16"] == pytest.approx(1.0, abs=1e-5)
+    assert tt["p_filtrada"] == 0.0
+    assert 0.0 < tt["sin_capa"] < tt["techo_16"]
+
+
+def test_state_normalized_init_and_fold(tmp_path):
+    """``--estado-normalizar``: A and a start from h's principal directions (A h + a
+    centered, unit scale on the data); the scale trained on h / RMS(h) folds back
+    so r = relu(A h + a) on raw h is what training saw. Without the option the
+    call is the same as always."""
+    pos, _ = _pos(tmp_path, _fragment(400, 71, True, 0, H=8))
+    h = CV.h_de(pos)
+    w = CV.inicial(4, 16, 4, 8)
+    wi = CV.iniciar_estado(w, pos, 0)
+    pre = h @ wi["A"].T + wi["a"]
+    np.testing.assert_allclose(pre.mean(0), 0.0, atol=1e-4)
+    np.testing.assert_allclose(pre.std(0, ddof=1), 1.0, rtol=1e-3)
+    out, _ = CV.entrenar(wi, pos, 20, 128, 0.03, 9, lr_estado=0.1,
+                         normalizar_estado=True)
+    assert not np.array_equal(out["A"], wi["A"])
+    sha = CV.escala_h(pos, semilla=9)
+    assert sha > 0 and sha != 1.0
+    np.testing.assert_allclose(
+        FMT.estado_r(out, h),
+        np.maximum((h / sha) @ (out["A"] * sha).T + out["a"], 0.0),
+        rtol=1e-4, atol=1e-5)
+    a, _ = CV.entrenar(w, pos, 20, 128, 0.03, 9)
+    b, _ = CV.entrenar(w, pos, 20, 128, 0.03, 9, lr_estado=1.0,
+                       normalizar_estado=False)
+    assert all(np.array_equal(a[k], b[k]) for k in a)
