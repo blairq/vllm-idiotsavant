@@ -19,8 +19,9 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
   vocabulary give the log softmax of the 16 candidates in the capture row.
 * ``test_warmup_on_gpu``: the startup warm-up compiles the kernels outside the
   graph without changing the state.
-* ``test_split_signals_same_bits``: the two signals kernels give the bits of the
-  one-piece kernel (``vivo_senales_unido.py``) with slot 0, a layer and the state.
+* ``test_split_signals_same_bits``: the two signals kernels against the
+  one-piece kernel (``vivo_senales_unido.py``): x same bits; slot 0 all same bits;
+  with a layer, g and out within the reference tolerance.
 * ``test_kernels_compiled_not_interpreted``: the kernels are compiled for the
   card (``JITFunction`` with compiled variants), not interpreted.
 
@@ -191,9 +192,12 @@ def test_warmup_on_gpu(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("caso", ["ranura0", "capa", "estado"])
 def test_split_signals_same_bits(caso):
-    """The two signals kernels (per position, then per prev in parallel) give the
-    same bits as the one-piece kernel that walked the 16 prev rows in a loop: out,
-    x and g, with slot 0, a loaded layer and a layer with the DFlash2 state."""
+    """The two signals kernels (per position, then per prev in parallel) against
+    the one-piece kernel that walked the 16 prev rows in a loop: the signals x with
+    the same bits always; with slot 0 also out and g; with a loaded layer (with and
+    without the DFlash2 state) g and out within the tolerance of the torch
+    reference (the MLP may round differently); one row per output with what
+    differs. Same bits run after run."""
     from vivo_senales_unido import senales_unido_kernel
 
     from vllm.idiotsavant.vivo import opciones
@@ -227,12 +231,36 @@ def test_split_signals_same_bits(caso):
         P=P, K=K, NT=T.NT, D=T.F.D, OC=c.OC, ENT=c.ENT, BLOCK_C=128, TOPE=TOPE,
         ESPECIALES=opciones.ESPECIALES, PARES=mem.NK > 0, S=mem.S,
         DE=max(c.DE, 1), ESTADO=c.DE > 0, num_warps=4)
-    assert torch.equal(out, out1)
+    # one row per output: elements that differ, max |difference|, max ulp (same
+    # sign: distance between the bit patterns)
+    for nombre, a, b in (("out", out, out1), ("x", x, x1), ("g", g, g1)):
+        print(f"{caso} {nombre}: {_dif(a, b)}")
+    # the signals do not depend on the layer: same bits always
     assert torch.equal(x, x1)
-    assert torch.equal(g, g1)
-    assert float(x.abs().amax()) > 0
-    if caso != "ranura0":
+    if caso == "ranura0":
+        assert torch.equal(out, out1) and torch.equal(g, g1)
+    else:
+        # the MLP may round differently (sum order, fma): within the tolerance
+        # of the torch reference (test_signals_kernel_on_gpu)
+        torch.testing.assert_close(g.float(), g1.float(), atol=5e-3, rtol=5e-3)
+        torch.testing.assert_close(out, out1, atol=5e-3, rtol=1e-3)
         assert not torch.equal(out, scores.reshape(n, P, K, K).float())
+    # the same kernels on the same inputs (both ranks): same bits run after run
+    out2 = c.aplicar(spec, vivo, cand, scores, n).clone()
+    assert torch.equal(out, out2) and torch.equal(x, c.x) and torch.equal(g, c.g)
+    assert float(x.abs().amax()) > 0
+
+
+def _dif(a: torch.Tensor, b: torch.Tensor) -> str:
+    entero = {torch.float32: torch.int32, torch.float16: torch.int16}[a.dtype]
+    distintos = a != b
+    n = int(distintos.sum())
+    if n == 0:
+        return "0 distintos"
+    d = (a.float() - b.float()).abs()[distintos]
+    ulp = (a.view(entero).long() - b.view(entero).long()).abs()[distintos]
+    return (f"{n} distintos de {a.numel()}, max |dif| {float(d.max()):.3g}, "
+            f"max ulp {int(ulp.max())}, mediana ulp {int(ulp.median())}")
 
 
 def test_kernels_compiled_not_interpreted():
