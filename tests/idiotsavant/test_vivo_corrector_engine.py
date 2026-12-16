@@ -48,7 +48,8 @@ from __future__ import annotations
 
 import os
 
-os.environ["TRITON_INTERPRET"] = "1"
+# the GPU file (test_vivo_corrector_placa.py) sets "0" before importing these helpers
+os.environ.setdefault("TRITON_INTERPRET", "1")
 
 import types  # noqa: E402
 
@@ -74,9 +75,9 @@ def _cfg(largo_n=1024, oculta=64, estado=0):
             "estado": estado}
 
 
-def _memoria(seed: int) -> Memoria:
+def _memoria(seed: int, dev: str = "cpu") -> Memoria:
     g = torch.Generator().manual_seed(seed)
-    m = Memoria(FILAS - 1, P, 64, torch.device("cpu"), pares=256)
+    m = Memoria(FILAS - 1, P, 64, torch.device(dev), pares=256)
     n = m.N
     m.ids3.copy_(torch.randint(-1, V, (FILAS, NT, n), generator=g, dtype=torch.int32))
     m.ult3.copy_(torch.randint(0, 90, (FILAS, NT, n), generator=g, dtype=torch.int32))
@@ -100,13 +101,14 @@ def _memoria(seed: int) -> Memoria:
     return m
 
 
-def _par(seed: int, largo_n=1024, oculta=64,
-         estado=0) -> tuple[Corrector, Corrector]:
-    """(reference, interpreter) correctors over identical memories."""
+def _par(seed: int, largo_n=1024, oculta=64, estado=0,
+         dev: str = "cpu") -> tuple[Corrector, Corrector]:
+    """(reference on the CPU, kernels on ``dev``) correctors over identical
+    memories."""
     cfg = _cfg(largo_n, oculta, estado)
     ref = Corrector(FILAS - 1, P, torch.device("cpu"), cfg, _memoria(seed),
                     principal=False, H=H)
-    ker = Corrector(FILAS - 1, P, torch.device("cpu"), cfg, _memoria(seed),
+    ker = Corrector(FILAS - 1, P, torch.device(dev), cfg, _memoria(seed, dev),
                     principal=False, H=H)
     ref.kernels = False
     ker.kernels = True
@@ -120,7 +122,8 @@ def _anotar_pasos(corrs, seed: int, pasos: int = 6) -> None:
         smp = torch.randint(0, V, (4, P + 1), generator=g, dtype=torch.int32)
         ns = torch.randint(0, P + 2, (4,), generator=g, dtype=torch.int32)
         for c in corrs:
-            c.anotar(idx, smp, ns)
+            d = c.nkey.device
+            c.anotar(idx.to(d), smp.to(d), ns.to(d))
 
 
 def _comparar_tablas(a: Corrector, b: Corrector) -> None:
@@ -145,7 +148,7 @@ def test_ngram_kernel_matches_reference(largo_n):
     assert int(ker.nh[2]) == 0 and int(ker.ncnt[2].sum()) == 0
 
 
-def _paso(seed: int, num_reqs: int = 4):
+def _paso(seed: int, num_reqs: int = 4, dev: str = "cpu"):
     g = torch.Generator().manual_seed(seed)
     idx = torch.tensor([0, 2, 1, 3], dtype=torch.int32)[:num_reqs]
     cand = torch.randint(0, V, (num_reqs * P, K), generator=g, dtype=torch.int32)
@@ -173,6 +176,13 @@ def _paso(seed: int, num_reqs: int = 4):
     elegido = torch.randint(0, K, (num_reqs, P), generator=g)
     spec.draft_tokens = c3.gather(2, elegido[:, :, None])[:, :, 0].clone()
     spec._elegido = elegido
+    if dev != "cpu":
+        for ns_ in (spec, spec.input_buffers, vivo):
+            for k, v in vars(ns_).items():
+                if isinstance(v, torch.Tensor):
+                    setattr(ns_, k, v.to(dev))
+        spec._q4_vivo = {k: v.to(dev) for k, v in spec._q4_vivo.items()}
+        cand, scores = cand.to(dev), scores.to(dev)
     return spec, vivo, cand, scores
 
 

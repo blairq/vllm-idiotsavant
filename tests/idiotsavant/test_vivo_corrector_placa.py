@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: Apache-2.0
+"""GPU tests for the corrector layer kernels (``corrector_kernels.py``): the compiled
+Triton kernels on the card against the torch reference on the CPU, with the same
+inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
+
+* ``test_ngram_kernel_on_gpu``: the n-gram table (keys, counts, last tokens,
+  overflow counter) is identical, also with a tiny table that overflows.
+* ``test_signals_kernel_on_gpu``: the 19 signals, g (MLP) and the walked matrix
+  agree with a loaded layer (hidden 16 padded into 64, and a full 64); the request
+  outside the live group and T = 0 give the scores bit for bit.
+* ``test_identity_on_gpu``: slot 0, and a layer with its last layer at zero, give
+  the draft scores converted to float32 bit for bit; a row with no request is left
+  untouched.
+* ``test_state_kernel_on_gpu``: with the DFlash2 state (format 2) the layer agrees
+  with the reference, and a format-1 layer gives the same bits with the state on.
+
+Run through the panel: ``lanzar_q4.py pruebas test_vivo_corrector_placa.py --fondo``.
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ["TRITON_INTERPRET"] = "0"
+
+import pathlib  # noqa: E402
+import sys  # noqa: E402
+
+import pytest  # noqa: E402
+import torch  # noqa: E402
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import test_vivo_corrector_engine as T  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+DEV = "cuda"
+P, K = T.P, T.K
+
+
+def _cpu(t: torch.Tensor) -> torch.Tensor:
+    return t.detach().cpu()
+
+
+@pytest.mark.parametrize("largo_n", [1024, 16])
+def test_ngram_kernel_on_gpu(largo_n):
+    ref, ker = T._par(0, largo_n, dev=DEV)
+    T._anotar_pasos((ref, ker), 1)
+    for a in ("nkey", "ncnt", "hist", "nh"):
+        assert torch.equal(getattr(ref, a), _cpu(getattr(ker, a))), a
+    assert int(ref.desbordes) == int(ker.desbordes)
+    if largo_n == 16:
+        assert int(ref.desbordes) > 0
+
+
+@pytest.mark.parametrize("oculta", [16, 64])
+def test_signals_kernel_on_gpu(oculta):
+    ref, ker = T._par(3, dev=DEV)
+    T._anotar_pasos((ref, ker), 4)
+    for c in (ref, ker):
+        assert "rechazo" not in c.orden(T._orden_cargar(T._pesos(oculta, 5), 7))
+    o_ref = ref.aplicar(*T._paso(6), 4).clone()
+    spec, vivo, cand, scores = T._paso(6, dev=DEV)
+    o_ker = _cpu(ker.aplicar(spec, vivo, cand, scores, 4))
+    s = _cpu(scores).reshape(4, P, K, K).float()
+    torch.testing.assert_close(_cpu(ker.x).float(), ref.x.float(), atol=2e-3,
+                               rtol=2e-3)
+    torch.testing.assert_close(_cpu(ker.g).float(), ref.g.float(), atol=5e-3,
+                               rtol=5e-3)
+    torch.testing.assert_close(o_ker, o_ref, atol=5e-3, rtol=1e-3)
+    assert torch.equal(o_ker[2], s[2]) and torch.equal(o_ker[3], s[3])
+    assert not torch.equal(o_ker[0], s[0])
+
+
+def test_identity_on_gpu():
+    _, ker = T._par(8, dev=DEV)
+    T._anotar_pasos((ker,), 9)
+    spec, vivo, cand, scores = T._paso(10, dev=DEV)
+    s = _cpu(scores).reshape(4, P, K, K).float()
+    assert torch.equal(_cpu(ker.aplicar(spec, vivo, cand, scores, 4)), s)
+    assert int(ker.g.abs().max()) == 0
+    # last layer at zero in a work slot, and a batch row with no request
+    pw = T.F.cero(semilla=3, oculta=32)
+    assert "rechazo" not in ker.orden(T._orden_cargar(pw, 1))
+    spec, vivo, cand, scores = T._paso(52, dev=DEV)
+    spec.sample_idx_mapping[2 * P:3 * P] = -1
+    ker.x.zero_()
+    ker.g.fill_(1.0)
+    s = _cpu(scores).reshape(4, P, K, K).float()
+    assert torch.equal(_cpu(ker.aplicar(spec, vivo, cand, scores, 4)), s)
+    escrito = torch.ones(P, K, dtype=torch.bool)
+    escrito[0, 1:] = False
+    g = _cpu(ker.g)
+    for r in (0, 1, 3):
+        assert int(g[r][escrito].abs().max()) == 0
+    assert int(_cpu(ker.x[2]).abs().max()) == 0 and float(g[2].min()) == 1.0
+
+
+def test_state_kernel_on_gpu():
+    ref, ker = T._par(20, estado=8, dev=DEV)
+    T._anotar_pasos((ref, ker), 21)
+    for c in (ref, ker):
+        assert "rechazo" not in c.orden(
+            T._orden_cargar(T._pesos(16, 22, estado=4), 1))
+    o_ref = ref.aplicar(*T._paso(23), 4).clone()
+    o_ker = _cpu(ker.aplicar(*T._paso(23, dev=DEV), 4))
+    # A h on the card and on the CPU round differently: close, not equal
+    torch.testing.assert_close(_cpu(ker.r), ref.r, atol=1e-4, rtol=1e-4)
+    assert int(_cpu(ker.r)[:4, :, 4:].abs().max()) == 0
+    torch.testing.assert_close(_cpu(ker.g).float(), ref.g.float(), atol=5e-3,
+                               rtol=5e-3)
+    torch.testing.assert_close(o_ker, o_ref, atol=5e-3, rtol=1e-3)
+    # a format-1 layer: same bits with and without the state
+    outs = []
+    for estado in (0, 8):
+        _, c = T._par(30, estado=estado, dev=DEV)
+        T._anotar_pasos((c,), 32)
+        assert "rechazo" not in c.orden(T._orden_cargar(T._pesos(16, 31), 1))
+        outs.append((_cpu(c.aplicar(*T._paso(33, dev=DEV), 4)), _cpu(c.g)))
+    assert torch.equal(outs[0][0], outs[1][0])
+    assert torch.equal(outs[0][1], outs[1][1])
