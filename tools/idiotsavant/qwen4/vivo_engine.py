@@ -2500,6 +2500,36 @@ def _capa_metricas(p: Panel, nom: str, k: str) -> int:
     return int(not ok)
 
 
+def _orden_cero(p: Panel, nom: str, k: str) -> int:
+    """``tasas --cero``: la orden del boton del tablero, ``POST /vivo/corrector
+    {"accion": "cero"}``, contra el engine. ok si responde con todos los rangos en
+    la ranura 0 y version 0 (iguales entre si), la marca escrita (``marca.ok``) y
+    ``/vivo/estado`` en la ranura 0 despues."""
+    try:
+        r = http("/vivo/corrector", k,
+                 {"accion": "cero", "motivo": "vivo_engine tasas"})
+    except (OSError, ValueError) as e:
+        p.anotar(f"orden cero   MAL {nom}: {type(e).__name__}: {e}")
+        return 1
+    fotos = [x.get("despues") or {} for x in r.get("resultados") or []]
+    antes = [(x.get("antes") or {}).get("version") for x in r.get("resultados") or []]
+    marca = r.get("marca") or {}
+    c = http("/vivo/estado", k).get("corrector") or {}
+    iguales = len(fotos) >= 1 and len({json.dumps(x, sort_keys=True)
+                                       for x in fotos}) == 1
+    en_cero = all(x.get("usar") == 0 and x.get("version") == 0 for x in fotos)
+    ok = (iguales and en_cero and marca.get("ok") is True
+          and c.get("usar") == 0)
+    p.anotar(f"orden cero   {'ok ' if ok else 'MAL'} {nom}: {len(fotos)} rangos "
+             f"{'iguales' if iguales else 'DISTINTOS'}, version antes {antes} -> "
+             f"usar {[x.get('usar') for x in fotos]} version "
+             f"{[x.get('version') for x in fotos]}; marca ok {marca.get('ok')} "
+             f"({marca.get('ruta')}"
+             f"{'; ' + marca['error'] if marca.get('error') else ''}"
+             f"); /vivo/estado usar {c.get('usar')} version {c.get('version')}")
+    return int(not ok)
+
+
 def _corrector_fragmentos(p: Panel, nom: str, cap: dict,
                           captura_apagada: bool = False) -> bool:
     """Los fragmentos cerrados de la captura liviana de este arranque (la carpeta
@@ -2757,6 +2787,8 @@ def fase_tasas(a: argparse.Namespace, p: Panel, k: str, viv: list[str], P: int,
                               captura_apagada=sin_cap)
     if http("/vivo/estado", k).get("corrector"):
         malos += _capa_metricas(p, nom, k)
+        if getattr(a, "cero", False):
+            malos += _orden_cero(p, nom, k)
     m = _medida(t, lambda x: True)
     p.anotar(f"velocidad    {nom}: {m['acept_paso']:.3f} aceptados por paso, "
              f"{m['ms_paso']:.2f} ms por paso, {m['tok_s']:.1f} tok/s en "
@@ -4126,6 +4158,9 @@ def main() -> None:
                     help="opencode --lista y memoria --fase tasas: beta plana por "
                          "tramo (por defecto 0,0,0: sin empujon; 1,1,2 repite las "
                          "fases viejas)")
+    ap.add_argument("--cero", action="store_true",
+                    help="memoria --fase tasas: al final, la orden cero del tablero "
+                         "(POST /vivo/corrector {\"accion\": \"cero\"}) con su fila")
     ap.add_argument("--sin-captura", action="store_true",
                     help="memoria --fase tasas: la captura de la capa apagada "
                          "durante la medicion (orden medir) y prendida al final")

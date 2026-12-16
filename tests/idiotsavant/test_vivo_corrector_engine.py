@@ -793,6 +793,24 @@ def test_engine_fragment_check(tmp_path, monkeypatch):
         monkeypatch.setattr(ve.vivo_carga, "metricas", lambda url, m=m: m)
         assert ve._capa_metricas(panel, "t", "k") == malos, filas_[-1]
     assert "avance" in filas_[-2] and "0.250" in filas_[-2]
+    # row "orden cero" (tasas --cero): the dashboard order against the engine
+    def respuesta(marca_ok, usar=(0, 0), estado=0):
+        def h(ruta, k, cuerpo=None):
+            if cuerpo is None:
+                return {"corrector": {"usar": estado, "version": 0}}
+            assert cuerpo["accion"] == "cero"
+            return {"resultados": [{"antes": {"version": 3},
+                                    "despues": {"usar": u, "version": u}}
+                                   for u in usar],
+                    "marca": {"ok": marca_ok, "ruta": "/x/cero.json"}}
+        return h
+
+    for h, malos in ((respuesta(True), 0), (respuesta(False), 1),
+                     (respuesta(True, usar=(0, 1)), 1),
+                     (respuesta(True, estado=1), 1)):
+        monkeypatch.setattr(ve, "http", h)
+        assert ve._orden_cero(panel, "t", "k") == malos, filas_[-1]
+    assert filas_[-1].startswith("orden cero   MAL")
     # opencode row "lista": closed requests and words during the session
     campos = ["pedidos", "palabras", "llenas", "caidas", "sembradas"]
     antes = {"campos": campos, "vivo": {"cerrados": [2, 100, 0, 5, 0],
