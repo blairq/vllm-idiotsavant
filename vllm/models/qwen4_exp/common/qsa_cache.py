@@ -652,7 +652,8 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
                 logical_positions.device, logical_positions,
                 slot_mapping
                 if self.is_circular_buffer or self.compress_ratio != 1 else None,
-                posiciones=not self.is_circular_buffer and self.compress_ratio != 1)
+                posiciones=not self.is_circular_buffer and self.compress_ratio != 1,
+                capas=self.layer_names)
         return QSAForwardMetadata(
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=slot_mapping,

@@ -14,8 +14,9 @@ paginadas, al azar):
   determinista, bit a bit si la cadena repite y si no el mismo conjunto de indices y
   la salida dentro de 2e-2;
 - ``arbol_q4.ajustar_qsa`` (el paso que la opcion agrega al metadato de QSA): con el
-  retro de la cadena (cero) no cambia nada; con hojas, posicion = base + profundidad,
-  ranura del anillo y comprimida en -1 en las hojas y la ranura propia = base + fila;
+  retro de la cadena (cero) no cambia nada; con hojas, en la comprimida posicion =
+  base + profundidad y ranura -1 en las hojas; en el anillo posicion y ranura por
+  fila, guardadas por grupo de capas; la ranura propia = base + fila;
 - ``arbol_q4.forma``: ninguna hoja en una posicion que cierre un grupo de 4 y todas
   colgadas de la cadena.
 
@@ -179,11 +180,15 @@ def test_ajustar_qsa(monkeypatch):
     assert torch.equal(slots, torch.where(hoja, -1, slots0))
     assert torch.equal(a.propio[:8], log0)
     assert torch.equal(arbol_q4.propio_qsa(log.device, 8), log0)
-    # anillo: la posicion queda por fila (el preindexador saca el tramo de la ultima)
+    # anillo: la posicion y las ranuras quedan por fila (el preindexador saca el
+    # tramo de la ultima; la hoja escribe su clave en la ranura de su fila) y las
+    # ranuras quedan guardadas por grupo de capas para la compactacion
     log, slots = log0.clone(), slots0.clone()
-    arbol_q4.ajustar_qsa(log.device, log, slots, posiciones=False)
-    assert torch.equal(log, log0)
-    assert torch.equal(slots, torch.where(hoja, -1, slots0))
+    arbol_q4.ajustar_qsa(log.device, log, slots, posiciones=False,
+                         capas=["c.0", "c.1"])
+    assert torch.equal(log, log0) and torch.equal(slots, slots0)
+    nombres, guardadas = a.anillos["c.0"]
+    assert nombres == ["c.0", "c.1"] and guardadas is slots
 
 
 @pytest.mark.parametrize("base", range(0, 12))

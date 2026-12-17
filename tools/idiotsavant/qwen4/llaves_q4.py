@@ -329,6 +329,12 @@ LLAVES = (
           "prende --gdn-sk71)",
           "llave_arbol_q4.revisar_arbol", ("log", "panel"), pide=("gdn_sk71",),
           modos=("dflash",)),
+    Llave("--arbol-hojas", "VLLM_Q4_ARBOL_HOJAS", "arbol_hojas",
+          "servir con VLLM_Q4_ARBOL_HOJAS=0,1 (forma fija a mano: una hoja colgada "
+          "del ancla y otra del nodo 1, en los pasos greedy; prende --arbol): en "
+          "greedy, los mismos hashes que la cadena y hojas aceptadas > 0",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"), pide=("arbol",),
+          entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
     Llave("--moe-generico", "VLLM_Q4_MOE_GENERICO", "moe_generico",
           "servir con VLLM_Q4_MOE_GENERICO=1 (a sabiendas: un MoE que no va por el "
           "propio del Qwen4 va por el de vLLM, orden por atomicAdd, no determinista; "

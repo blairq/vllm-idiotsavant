@@ -1485,7 +1485,7 @@ def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
 
 
 def borrador_pedido(a, datos: pathlib.Path) -> pathlib.Path | None:
-    """El borrador que se sirve con dflash: ``--borrador`` (o ``datos/q4-dflash2``) y,
+    """El borrador que se sirve con dflash: ``--borrador`` (o el del engine de prueba) y,
     con ``--tap-hc``, su copia con el tap; None si no se pidio ninguno de los dos."""
     origen = pathlib.Path(a.borrador) if getattr(a, "borrador", None) else None
     if getattr(a, "tap_hc", None):
@@ -1501,7 +1501,8 @@ def borrador_con_tap(datos: pathlib.Path, tap: str,
     el config de origen (clave: sha1 del config de origen y el tap, en ``.fuente``)."""
     if tap not in TAPS_HC:
         raise SystemExit(f"--tap-hc {tap}: no es de {TAPS_HC}")
-    origen = (origen or datos / "q4-dflash2").resolve()
+    origen = (origen or pathlib.Path(
+        "/home/usuario/Proyectos/hf/qwen4-35b-a3b-idiotsavant/dflash2")).resolve()
     destino = datos / "t" / f"{origen.name}-{tap}"
     if destino.resolve() == origen:
         raise SystemExit(f"el borrador {origen} ya se llama como su copia con el tap")
@@ -2464,6 +2465,11 @@ def main() -> None:
                 llave_rapidas_q4.revisar_borrador_contadores(
                     log, panel, getattr(a, "borrador_penal", False),
                     getattr(a, "borrador_filtros", False))
+            if not a.ya_arriba and getattr(a, "arbol_hojas", False):
+                # arbol con hojas a mano (DECISIONES 81): hojas aceptadas > 0
+                import llave_arbol_q4
+
+                llave_arbol_q4.revisar_hojas(log, panel)
             if a.autotune:
                 revisar_autotune(log, panel, a, fila)
         if not a.ya_arriba and not revisar_barreras(log, panel):

@@ -12,9 +12,10 @@ profundidad; seleccion estable, la de la candidata):
 - preindexador fusionado (``qsa_pre_indexer``) con los metadatos de la opcion
   (``arbol_q4.ajustar_qsa`` sobre las ranuras del anillo y de la cache comprimida que
   arma upstream por fila): la q de cada nodo da los bits de la fila de su profundidad
-  en la cadena de su camino, y el anillo de claves crudas y la cache comprimida quedan
-  bit a bit como despues de la cadena de 6 filas sola (las hojas no escriben el anillo
-  ni cierran grupo).
+  en la cadena de su camino; la cache comprimida queda bit a bit como despues de la
+  cadena de 6 filas sola (una hoja no cierra grupo) y el anillo de claves crudas
+  tambien, salvo las ranuras de las filas de las hojas (base + fila, despues del final
+  de la cadena), donde cada hoja deja su clave para la compactacion.
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -213,8 +214,13 @@ def test_preindexador_fusionado_con_el_arbol(monkeypatch):
         filas = torch.cat([pre.filas[cam], pre.relleno[len(cam):]])
         qc, _, _ = pre.correr(filas, 8)
         assert torch.equal(q[f], qc[prof[f]]), f
-    # el anillo y la cache comprimida: como despues de la cadena 0..5 sola
+    # el anillo y la cache comprimida: como despues de la cadena 0..5 sola, salvo
+    # las ranuras de las filas de las hojas (6 y 7), que tienen su clave
     _, anillo6, comp6 = pre.correr(pre.filas[:6], 6)
-    assert torch.equal(anillo.view(torch.int16), anillo6.view(torch.int16))
+    hojas = [(BASE + f) % ANILLO for f in (6, 7)]
+    otras = [i for i in range(ANILLO) if i not in hojas]
+    assert torch.equal(anillo[:, otras].view(torch.int16),
+                       anillo6[:, otras].view(torch.int16))
+    assert not torch.equal(anillo[:, hojas], anillo6[:, hojas])
     assert torch.equal(comp.view(torch.int16), comp6.view(torch.int16))
     assert not torch.equal(comp6, pre.comp)  # el paso cerro al menos un grupo

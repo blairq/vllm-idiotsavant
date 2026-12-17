@@ -43,11 +43,17 @@ class _Placa:
         self.camino = torch.arange(1, T + 1, **i32).repeat(pedidos, 1).contiguous()
         self.salto = torch.ones(filas, **i32)
         self.ventana = torch.arange(VEN, **i32).repeat(pedidos, 1).contiguous()
+        self.camino_cadena = torch.arange(1, T + 1, **i32)
+        self.ventana_cadena = torch.arange(VEN, **i32)
         # QSA: fila - profundidad de cada fila del lote (0 en la cadena; > 0 en una
         # hoja) y la ranura logica propia de cada fila (la posicion por fila que arma
         # el metadato de QSA antes de restarle ``retro``)
         self.retro = torch.zeros(filas, dtype=torch.int64, device=dev)
         self.propio = torch.zeros(filas, dtype=torch.int64, device=dev)
+        # ranuras del anillo de claves crudas del paso, por grupo de capas (las arma
+        # el metadato de QSA); la compactacion copia ahi la entrada de la hoja
+        # aceptada a la de su profundidad
+        self.anillos: dict[str, tuple[list[str], torch.Tensor]] = {}
 
 
 _placas: dict[int, _Placa] = {}
@@ -77,23 +83,33 @@ def placa(dev: torch.device) -> _Placa | None:
 
 
 def ajustar_qsa(dev: torch.device, logical: torch.Tensor,
-                slots: torch.Tensor | None, posiciones: bool) -> None:
+                slots: torch.Tensor | None, posiciones: bool,
+                capas: list[str] | None = None) -> None:
     """Despues de armar el metadato de una cache lateral de QSA (posicion logica por
-    fila: base + fila): guarda esa posicion como la ranura propia de cada fila y, con
-    ``slots`` (anillo de claves crudas o claves comprimidas), pone -1 en las hojas:
-    una hoja no escribe el anillo ni cierra grupo. Con ``posiciones`` (solo el de la
-    cache comprimida, que da las ``query_positions`` de la seleccion) deja en
-    ``logical`` base + profundidad; el del anillo queda por fila, porque el
-    preindexador fusionado y el compresor sacan de el el tramo del paso (la ultima
-    fila del pedido). Con ``retro`` en cero (la cadena) no cambia nada."""
+    fila: base + fila): guarda esa posicion como la ranura propia de cada fila.
+
+    - Con ``posiciones`` (la cache comprimida, que da las ``query_positions`` de la
+      seleccion): deja en ``logical`` base + profundidad y pone -1 en las ranuras de
+      las hojas (una hoja no cierra grupo).
+    - Sin ``posiciones`` y con ``slots`` (el anillo de claves crudas): ``logical`` y
+      las ranuras quedan por fila, porque el preindexador fusionado y el compresor
+      sacan de ahi el tramo del paso (la ultima fila del pedido). Una hoja escribe su
+      clave en la ranura de su fila (base + fila: despues del final de la cadena,
+      dentro de lo que una cadena de 8 ya escribe; ningun grupo que cierre en el paso
+      la lee) y, si se acepta, la compactacion la copia a la de su profundidad. Las
+      ranuras se guardan por grupo de ``capas`` para eso.
+
+    Con ``retro`` en cero (la cadena) no cambia nada."""
     a = placa(dev)
     n = logical.shape[0]
     a.propio[:n].copy_(logical)
     r = a.retro[:n]
     if posiciones:
         logical.sub_(r)
-    if slots is not None:
-        slots.masked_fill_(r > 0, -1)
+        if slots is not None:
+            slots.masked_fill_(r > 0, -1)
+    elif slots is not None and capas:
+        a.anillos[capas[0]] = (list(capas), slots)
 
 
 def propio_qsa(dev: torch.device, n: int) -> torch.Tensor | None:

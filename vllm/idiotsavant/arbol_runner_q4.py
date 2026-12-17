@@ -1,28 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 """El arbol reducido del Qwen4 en el model runner v2 (``VLLM_Q4_ARBOL``, desactivada por
 defecto). No toca ``arbol_runner.py`` (el del 27B) ni ``opciones.py``: lo instala
-``gdn_sk70_q4.al_cargar`` al cargar el modelo, solo con la opcion, envolviendo
-``MambaHybridModelState`` (``prepare_attn`` y ``prepare_inputs``).
+``gdn_sk70_q4`` al cargar SK-97, solo con la opcion.
 
-Cada paso, antes de armar los metadatos de atencion (``prepare_attn``, donde
-``arbol_q4.ajustar_qsa`` lee ``retro``):
+Forma: ``VLLM_Q4_ARBOL_HOJAS`` (los nodos de la cadena de los que cuelga una hoja, en
+orden; vacia = la cadena) fijada a mano hasta la etapa B; ``arbol_q4.forma`` la ajusta
+por pedido a su base. Sin hojas solo se instala el armado de los buffers (que deja la
+cadena): mismos bits y mismo costo que sin la opcion.
 
-- paso de verificacion uniforme (todos los pedidos con 8 filas, sin prefill): la forma
-  de cada pedido sale de ``arbol_q4.forma(base, HOJAS)`` (``VLLM_Q4_ARBOL_HOJAS``: los
-  nodos de la cadena de los que cuelga una hoja, en orden; vacia = la cadena) y se
-  escriben ``padre`` (SK-97), ``salto`` (SK-98/SK-99) y ``retro`` (QSA y RoPE) de sus
-  filas;
-- cualquier otro paso: si el anterior escribio un arbol, se reponen esas filas a la
-  cadena. Asi toda fila que un kernel lee en el paso tiene el contenido del paso.
+Por paso, antes de armar los metadatos de atencion (``prepare_attn``):
+
+- paso de verificacion uniforme (8 filas por pedido, sin prefill) y elegible (todos
+  los pedidos en greedy, sin penalidades ni salida estructurada): se escriben
+  ``padre`` (SK-97), ``salto`` (SK-98/SK-99) y ``retro`` (QSA y RoPE) y el token de
+  cada hoja (el mejor candidato del borrador en la profundidad de la hoja que no es
+  el de la cadena, guardado al proponer);
+- cualquier otro paso: si el anterior escribio un arbol, esas filas vuelven a la
+  cadena;
+- ``camino`` (SK-97) y ``ventana`` (SK-98) de cada pedido: los que dejo la aceptacion
+  del paso anterior (por ranura del pedido), y la ranura vuelve a la cadena.
 
 Despues de ``prepare_inputs``: posiciones de RoPE (``rope_state``, mrope de la
-candidata) = base + profundidad. Las ranuras de la KV siguen por fila
-(``input_batch.positions`` no se toca).
+candidata) = base + profundidad. Las ranuras de la KV siguen por fila.
 
-Lo que falta (etapas siguientes): ``camino`` y ``ventana`` tras aceptar una hoja (la
-compactacion), la aceptacion por recorrido y la eleccion de las hojas (etapa B). Hasta
-entonces una forma con hojas solo sirve para mirar el forward; la aceptacion de la
-cadena trata las hojas como filas siguientes.
+Aceptacion (``rejection_sample``, solo en un paso con hojas): recorrido greedy, la
+cadena primero y despues las hojas del nodo donde se corto, en orden de fila. Una
+hoja aceptada termina el paso: su token, y el bono sale de su fila.
+
+Compactacion (despues de muestrear, antes de proponer): para la hoja aceptada de fila
+L y profundidad d, la fila L pasa a la d en los estados ocultos (los que lee el
+borrador), la KV int8 de la atencion (516 B por token, con sus escalas) y el anillo
+de claves crudas de QSA (con sus posiciones mrope); el GDN y la conv de la PLE la
+toman en el paso siguiente por ``camino`` y ``ventana``. La cache comprimida no se
+toca: una hoja nunca cierra grupo.
 """
 
 from __future__ import annotations
@@ -40,6 +50,8 @@ log = init_logger(__name__)
 HOJAS = tuple(int(x) for x in os.environ.get("VLLM_Q4_ARBOL_HOJAS", "").split(",")
               if x.strip())
 T = arbol_q4.T
+VEN = arbol_q4.VEN
+INFORME = 256  # pasos con hojas entre lineas del contador
 
 
 class _E:
@@ -48,13 +60,28 @@ class _E:
     pasos_arbol = 0
     sucias = 0          # filas [0, sucias) con contenido de arbol del paso anterior
     pedidos_sucios = 0
-    en_arbol = False    # el paso en curso es de arbol (para RoPE)
+    en_arbol = False    # el paso en curso tiene hojas
     filas = 0
     h_salto = None      # copias fijadas en CPU de lo que se sube por paso
     h_retro = None
     h_padre = None
+    h_hojas = None      # [3, filas]: fila del lote, pedido y paso del borrador
+    d_hojas = None
     subida = None       # evento tras las copias del paso: antes de reescribir las
     #                     copias fijadas se espera (si la placa va atrasada)
+    runner = None
+    aux = None
+    slots = None
+    alt = None          # [ranuras, K] candidato alternativo por paso del borrador
+    pend_camino = None  # [ranuras, 8] y [ranuras, 9]: lo que lee el paso siguiente
+    pend_ventana = None
+    pend_sucio = False  # la ultima aceptacion fue en arbol
+    cam_sucias = 0      # filas de camino/ventana de la placa con contenido de arbol
+    res = None          # (hay hoja, fila L, profundidad d) por pedido del paso
+    capas_kv = None
+    hojas_gpu = None    # [2] int64: hojas aceptadas, pasos con hojas
+    h_cont = None
+    ev_cont = None
 
 
 E = _E()
@@ -67,12 +94,48 @@ def _uniforme(ib) -> bool:
     return bool((ib.num_scheduled_tokens[:R] == T).all())
 
 
+def _elegible(ib) -> bool:
+    """Greedy, sin penalidades ni gramatica: el recorrido greedy es exacto ahi (las
+    penalidades de upstream cuentan los borradores de las filas anteriores como
+    salida, o sea que asumen cadena)."""
+    r = E.runner
+    if not HOJAS or r is None or E.alt is None or ib.has_structured_output_reqs:
+        return False
+    R = int(ib.num_reqs)
+    idx = ib.idx_mapping_np[:R]
+    ss = r.sampler.sampling_states
+    if bool((ss.temperature.np[idx] != 0).any()):
+        return False
+    usa = r.sampler.penalties_state.use_penalty
+    return not bool(np.asarray(usa)[idx].any())
+
+
 def _staging(a) -> None:
     if E.h_salto is None:
         n, p = a.salto.shape[0], a.padre.shape[0]
         E.h_salto = torch.ones(n, dtype=torch.int32, pin_memory=True)
         E.h_retro = torch.zeros(n, dtype=torch.int64, pin_memory=True)
         E.h_padre = torch.zeros(p, T, dtype=torch.int32, pin_memory=True)
+        E.h_hojas = torch.zeros(3, n, dtype=torch.int64, pin_memory=True)
+        E.d_hojas = torch.zeros(3, n, dtype=torch.int64, device=a.salto.device)
+
+
+def _caminos(ib, a, R: int) -> None:
+    """``camino`` y ``ventana`` del paso: los que dejo la aceptacion anterior."""
+    if E.pend_sucio and E.pend_camino is not None and R:
+        sl = ib.idx_mapping[:R].long()
+        a.camino[:R] = E.pend_camino[sl]
+        a.ventana[:R] = E.pend_ventana[sl]
+        E.pend_camino[sl] = a.camino_cadena
+        E.pend_ventana[sl] = a.ventana_cadena
+        if E.cam_sucias > R:
+            a.camino[R:E.cam_sucias] = a.camino_cadena
+            a.ventana[R:E.cam_sucias] = a.ventana_cadena
+        E.cam_sucias, E.pend_sucio = R, False
+    elif E.cam_sucias:
+        a.camino[:E.cam_sucias] = a.camino_cadena
+        a.ventana[:E.cam_sucias] = a.ventana_cadena
+        E.cam_sucias = 0
 
 
 def armar(ib, a) -> None:
@@ -85,21 +148,26 @@ def armar(ib, a) -> None:
     R = int(ib.num_reqs)
     E.pasos += 1
     E.en_arbol = False
+    _caminos(ib, a, R)
     if _uniforme(ib) and a.padre.shape[0] >= R:
         n = R * T
         salto, retro, padre = E.h_salto[:n].numpy(), E.h_retro[:n].numpy(), \
             E.h_padre[:R].numpy()
-        hay_hojas = False
+        hojas = E.h_hojas.numpy()
+        nh = 0
+        hojas_paso = list(HOJAS) if _elegible(ib) else []
+        f = np.arange(T)
         for r in range(R):
-            base = int(ib.num_computed_tokens_np[r])
-            pr = arbol_q4.forma(base, list(HOJAS))
+            pr = arbol_q4.forma(int(ib.num_computed_tokens_np[r]), hojas_paso)
             prof = arbol_q4.profundidades(pr)
-            f = np.arange(T)
             padre[r] = pr
             salto[r * T:(r + 1) * T] = f - np.asarray(pr)
             retro[r * T:(r + 1) * T] = f - np.asarray(prof)
-            hay_hojas |= pr != list(range(-1, T - 1))
-        if hay_hojas or E.sucias:
+            for fila in range(T):
+                if fila - prof[fila] > 0:  # hoja: el alternativo del paso de su padre
+                    hojas[:, nh] = (r * T + fila, r, pr[fila])
+                    nh += 1
+        if nh or E.sucias:
             m = max(n, E.sucias)
             if m > n:  # filas del paso anterior que este no cubre: a la cadena
                 E.h_salto[n:m].fill_(1)
@@ -110,11 +178,16 @@ def armar(ib, a) -> None:
             if mp > R:
                 E.h_padre[R:mp] = torch.arange(-1, T - 1, dtype=torch.int32)
             a.padre[:mp].copy_(E.h_padre[:mp], non_blocking=True)
+            if nh:
+                d = E.d_hojas[:, :nh]
+                d.copy_(E.h_hojas[:, :nh], non_blocking=True)
+                alt = E.alt[ib.idx_mapping[d[1]].long(), d[2]]
+                ib.input_ids[d[0]] = alt.to(ib.input_ids.dtype)
             E.subida = torch.cuda.Event()
             E.subida.record()
-        E.sucias, E.pedidos_sucios = (n, R) if hay_hojas else (0, 0)
-        E.en_arbol, E.filas = hay_hojas, n
-        if hay_hojas:
+        E.sucias, E.pedidos_sucios = (n, R) if nh else (0, 0)
+        E.en_arbol, E.filas = nh > 0, n
+        if nh:
             E.pasos_arbol += 1
     elif E.sucias:  # paso sin arbol despues de uno con arbol: a la cadena
         E.h_salto[:E.sucias].fill_(1)
@@ -144,6 +217,200 @@ def rope(out: dict, a) -> None:
     pos[..., :E.filas] -= a.retro[:E.filas].to(pos.dtype)
 
 
+# ───────────────────────────── aceptacion ─────────────────────────────
+
+
+def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor):
+    """Recorrido greedy del arbol reducido, en la placa y sin sincronizar.
+
+    ``tok`` [R, T]: el token de entrada de cada fila (el borrador; la fila 0 es el
+    ancla); ``objetivo`` [R, T]: el argmax del target en cada fila; ``padre`` [R, T]:
+    la forma (cadena 0..c-1 y hojas al final). Devuelve ``sampled`` [R, T] int64 (los
+    aceptados y el bono; el resto en 0), ``num_sampled`` [R] int32 y, por pedido,
+    (hay hoja, fila L de la hoja, profundidad d de la hoja).
+    """
+    R = tok.shape[0]
+    f = torch.arange(T, device=tok.device)
+    padre = padre.long()
+    cadena = padre == f - 1  # la fila 0 (padre -1) cuenta como cadena
+    coincide = tok == objetivo.gather(1, padre.clamp_min(0))
+    k = torch.cumprod((coincide & cadena)[:, 1:].int(), 1).sum(1)  # nodos aceptados
+    hoja_ok = ~cadena & (padre == k[:, None]) & coincide
+    hay = hoja_ok.any(1)
+    L = hoja_ok.int().argmax(1)
+    d = torch.where(hay, k + 1, torch.zeros_like(k))
+    sig = torch.cat([tok[:, 1:], tok.new_zeros(R, 1)], 1).long()
+    sampled = torch.where(f < k[:, None], sig, torch.zeros_like(sig))
+    tok_l = tok.gather(1, L[:, None]).squeeze(1).long()
+    obj_l = objetivo.gather(1, L[:, None]).squeeze(1).long()
+    obj_k = objetivo.gather(1, k[:, None]).squeeze(1).long()
+    sampled = torch.where(f == k[:, None],
+                          torch.where(hay, tok_l, obj_k)[:, None], sampled)
+    sampled = torch.where((f == (k + 1)[:, None]) & hay[:, None], obj_l[:, None],
+                          sampled)
+    num = (k + 1 + hay.long()).to(torch.int32)
+    return sampled, num, (hay, L, d)
+
+
+def pendientes(hay, L, d):
+    """``camino`` [R, 8] y ``ventana`` [R, 9] del paso siguiente (relativa a
+    nacc - 1 = d): la cadena, con la fila de la hoja en el ultimo lugar del camino."""
+    R = hay.shape[0]
+    dev = hay.device
+    camino = torch.arange(1, T + 1, dtype=torch.int32, device=dev).repeat(R, 1)
+    ventana = torch.arange(VEN, dtype=torch.int32, device=dev).repeat(R, 1)
+    i = torch.where(hay, d - 1, torch.zeros_like(d))
+    camino.scatter_(1, i[:, None], torch.where(hay, L, torch.ones_like(L))[:, None]
+                    .to(torch.int32))
+    ventana[:, VEN - 1] = torch.where(hay, VEN - 1 + L - d,
+                                      torch.full_like(d, VEN - 1)).to(torch.int32)
+    return camino, ventana
+
+
+_rejection0 = None
+
+
+def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits, pos,
+                      idx_mapping, *args, **kw):
+    if not E.en_arbol:
+        return _rejection0(target_logits, draft_logits, draft_sampled, cu_num_logits,
+                           pos, idx_mapping, *args, **kw)
+    R = cu_num_logits.shape[0] - 1
+    if target_logits.shape[0] != R * T or E.filas != R * T:
+        raise RuntimeError(
+            f"VLLM_Q4_ARBOL: paso con hojas partido ({target_logits.shape[0]} filas "
+            f"de logits, {E.filas} del arbol): la aceptacion de la cadena trataria las "
+            "hojas como filas siguientes")
+    a = arbol_q4.placa(target_logits.device)
+    objetivo = target_logits.argmax(-1).view(R, T)
+    sampled, num, E.res = aceptar(draft_sampled.view(R, T), objetivo, a.padre[:R])
+    return sampled, num
+
+
+# ───────────────────────────── compactacion ─────────────────────────────
+
+
+def copiar_ranuras(kv: torch.Tensor, src: torch.Tensor, dst: torch.Tensor,
+                   eje: int) -> None:
+    """Copia el token de la ranura ``src`` a la ``dst`` en un cache paginado:
+    ``eje`` 1 = [bloques, tokens, ...] (anillo de QSA), 2 = [bloques, 1, tokens, B]
+    (KV int8)."""
+    n = kv.shape[eje]
+    if eje == 1:
+        kv[dst // n, dst % n] = kv[src // n, src % n]
+    else:
+        kv[dst // n, :, dst % n] = kv[src // n, :, src % n]
+
+
+def _capas_kv(runner) -> list[tuple[str, torch.Tensor]]:
+    if E.capas_kv is None:
+        ctx = runner.vllm_config.compilation_config.static_forward_context
+        capas = []
+        for nm, capa in ctx.items():
+            if not hasattr(capa, "_q4_ek") or getattr(capa, "_q4_es_mtp", False):
+                continue
+            kv = capa.kv_cache
+            kv = kv[0] if isinstance(kv, list | tuple) else kv
+            if kv.dtype != torch.int8 or kv.ndim != 4:
+                raise RuntimeError(f"VLLM_Q4_ARBOL: la compactacion es para la KV "
+                                   f"int8 de la candidata; {nm} es {kv.dtype}")
+            capas.append((nm, kv))
+        if not capas:
+            raise RuntimeError("VLLM_Q4_ARBOL: con hojas pide VLLM_Q4_KV_INT8=1 (la "
+                               "compactacion de la KV)")
+        E.capas_kv = capas
+        log.info("[Q4 ARBOL] compactacion sobre %d capas de atencion KV int8",
+                 len(capas))
+    return E.capas_kv
+
+
+def compactar(runner, hidden_states: torch.Tensor, ib) -> None:
+    hay, L, d = E.res
+    E.res = None
+    R = hay.shape[0]
+    dev = hidden_states.device
+    a = arbol_q4.placa(dev)
+    base = torch.arange(R, device=dev) * T
+    src = base + torch.where(hay, L, torch.zeros_like(L))
+    dst = base + d
+    for h in [hidden_states, *(E.aux or ())]:
+        if h is not None and h.shape[0] >= R * T:
+            h[dst] = h[src]
+    slots = E.slots or {}
+    for nm, kv in _capas_kv(runner):
+        sm = slots.get(nm)
+        if sm is None:
+            raise RuntimeError(f"VLLM_Q4_ARBOL: sin slot mapping de {nm}")
+        copiar_ranuras(kv, sm[src], sm[dst], 2)
+    ctx = runner.vllm_config.compilation_config.static_forward_context
+    for nombres, sm in a.anillos.values():
+        for nm in nombres:
+            copiar_ranuras(ctx[nm].kv_cache, sm[src], sm[dst], 1)
+    camino, ventana = pendientes(hay, L, d)
+    sl = ib.idx_mapping[:R].long()
+    E.pend_camino[sl] = camino
+    E.pend_ventana[sl] = ventana
+    E.pend_sucio = True
+    E.hojas_gpu[0] += hay.sum()
+    E.hojas_gpu[1] += 1
+    _informar()
+
+
+def _informar() -> None:
+    """Linea del contador de hojas aceptadas, sin esperar a la placa: copia cada
+    INFORME pasos con hojas y la escribe cuando el evento de esa copia termino."""
+    if E.ev_cont is not None and E.ev_cont.query():
+        h, p = (int(x) for x in E.h_cont)
+        log.warning("[Q4 ARBOL] hojas aceptadas %d en %d pasos con hojas (forma %s)",
+                    h, p, list(HOJAS))
+        E.ev_cont = None
+    if E.ev_cont is None and E.pasos_arbol % INFORME == 1:
+        E.h_cont.copy_(E.hojas_gpu, non_blocking=True)
+        E.ev_cont = torch.cuda.Event()
+        E.ev_cont.record()
+
+
+# ───────────────────────────── borrador ─────────────────────────────
+
+
+def alternativos(puntajes: torch.Tensor, candidatos: torch.Tensor,
+                 elegidos: torch.Tensor) -> torch.Tensor:
+    """[R, K]: por paso del borrador, el candidato de mayor puntaje que no es el
+    elegido (el hermano natural de la fila de la cadena). Con un solo candidato, el
+    elegido (la hoja nunca se acepta: la cadena va primero)."""
+    p = puntajes.masked_fill(candidatos == elegidos[..., None], float("-inf"))
+    j = p.argmax(-1, keepdim=True)
+    alt = candidatos.gather(-1, j).squeeze(-1)
+    return torch.where(torch.isinf(p.gather(-1, j).squeeze(-1)), elegidos, alt)
+
+
+def _guardar_alternativos(spec, ib, draft) -> None:
+    if torch.cuda.is_current_stream_capturing():
+        return
+    R = int(ib.num_reqs)
+    if E.alt is None:
+        n, K = spec.max_num_reqs, spec.num_speculative_steps
+        dev = draft.device
+        E.alt = torch.zeros(n, K, dtype=torch.int64, device=dev)
+        E.pend_camino = torch.arange(1, T + 1, dtype=torch.int32,
+                                     device=dev).repeat(n, 1)
+        E.pend_ventana = torch.arange(VEN, dtype=torch.int32, device=dev).repeat(n, 1)
+        E.hojas_gpu = torch.zeros(2, dtype=torch.int64, device=dev)
+        E.h_cont = torch.zeros(2, dtype=torch.int64, pin_memory=True)
+        if spec.draft_logits is None:
+            raise RuntimeError("VLLM_Q4_ARBOL_HOJAS: las hojas salen de los candidatos "
+                               "que guarda el borrador probabilistico "
+                               "(draft_sample_method='probabilistic')")
+    if R == 0:
+        return
+    sl = ib.idx_mapping[:R].long()
+    E.alt[sl] = alternativos(spec._selector_scores[:R],
+                             spec._cached_candidate_ids[sl], draft[:R].long())
+
+
+# ───────────────────────────── instalacion ─────────────────────────────
+
+
 def instalar() -> None:
     if not arbol_q4.ACTIVO or E.instalado:
         return
@@ -163,6 +430,49 @@ def instalar() -> None:
         return out
 
     msc.prepare_attn, msc.prepare_inputs = prepare_attn, prepare_inputs
+    if HOJAS:
+        _instalar_hojas()
     E.instalado = True
     log.info("[Q4 ARBOL] instalado en el runner v2: forma con hojas de %s",
              list(HOJAS) or "ninguna (la cadena)")
+
+
+def _instalar_hojas() -> None:
+    global _rejection0
+    from vllm.v1.worker.gpu import model_runner as mr
+    from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rs
+    from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as d2
+
+    _rejection0 = rs.rejection_sample
+    rs.rejection_sample = _rejection_sample
+
+    cls = mr.GPUModelRunner
+    sample0, tokens0 = cls.sample, cls.sample_tokens
+
+    def sample_tokens(self, grammar_output):
+        st = self.execute_model_state
+        if st is not None:
+            E.aux, E.slots = st.aux_hidden_states, st.slot_mappings_by_layer
+        try:
+            return tokens0(self, grammar_output)
+        finally:
+            E.aux = E.slots = None
+
+    def sample(self, hidden_states, input_batch, grammar_output):
+        E.runner = self
+        out = sample0(self, hidden_states, input_batch, grammar_output)
+        if E.res is not None:
+            compactar(self, hidden_states, input_batch)
+        return out
+
+    cls.sample, cls.sample_tokens = sample, sample_tokens
+
+    spc = d2.DFlash2Speculator
+    propose0 = spc.propose
+
+    def propose(self, input_batch, *args, **kw):
+        draft = propose0(self, input_batch, *args, **kw)
+        _guardar_alternativos(self, input_batch, draft)
+        return draft
+
+    spc.propose = propose

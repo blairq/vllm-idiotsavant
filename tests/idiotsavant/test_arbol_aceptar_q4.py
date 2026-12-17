@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Aceptacion del arbol reducido del Qwen4 (``arbol_runner_q4``), en la placa.
+
+Que garantiza:
+
+- ``aceptar`` (recorrido greedy en la placa, sin sincronizar) da lo mismo que el
+  recorrido escrito en Python (la cadena primero, despues las hojas del nodo donde se
+  corto, en orden de fila; una hoja termina el paso y el bono sale de su fila), en
+  formas de ``arbol_q4.forma`` con varias bases y listas de hojas;
+- con la forma de la cadena, lo mismo que ``rejection_sample`` de upstream en greedy
+  (con logits del borrador y verificacion por bloque, como se sirve): los aceptados,
+  el bono y la cantidad;
+- ``pendientes`` (lo que lee el paso siguiente): ``camino`` = el camino de la hoja
+  sin la raiz (el de ``test_sk97``) y ``ventana`` = ``sk59_emu.ventana_siguiente``
+  del camino, relativa a nacc - 1 = d;
+- ``alternativos``: el candidato de mayor puntaje que no es el elegido.
+
+Como correr (por el panel, con la placa libre):
+    .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
+        tests/idiotsavant/test_arbol_aceptar_q4.py --fondo
+"""
+
+import os
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_sk59_gpu as g59  # noqa: E402
+import test_sk71_emu as b71  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="necesita GPU")
+
+DEV = "cuda"
+T = 8
+V = 64
+
+
+def _recorrido(tok, obj, padre):
+    """(salida, fila final, profundidad final): la referencia en Python."""
+    cur, prof, salida = 0, 0, []
+    while True:
+        hijos = [j for j in range(1, T) if padre[j] == cur]
+        sig = next((j for j in hijos if tok[j] == obj[cur]), None)
+        if sig is None:
+            salida.append(obj[cur])
+            return salida, cur, prof
+        salida.append(tok[sig])
+        cur, prof = sig, prof + 1
+
+
+def _formas():
+    from vllm.idiotsavant import arbol_q4
+
+    for base in range(8):
+        for hojas in ([], [0, 1], [1, 3], [0, 2, 4], [2], [0, 1, 2, 3, 4, 5]):
+            yield arbol_q4.forma(base, hojas)
+
+
+def test_aceptar_igual_al_recorrido():
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    g = torch.Generator().manual_seed(91)
+    formas = list(_formas())
+    for vuelta in range(20):
+        R = len(formas)
+        padre = torch.tensor(formas, dtype=torch.int32)
+        obj = torch.randint(0, 4, (R, T), generator=g)
+        tok = torch.randint(0, 4, (R, T), generator=g)
+        # mas coincidencias: la mitad de las filas toma el objetivo de su padre
+        planta = torch.rand(R, T, generator=g) < 0.5
+        tok = torch.where(planta, obj.gather(1, padre.long().clamp_min(0)), tok)
+        s, n, (hay, L, d) = ar.aceptar(tok.to(DEV).int(), obj.to(DEV),
+                                       padre.to(DEV))
+        s, n = s.cpu(), n.cpu()
+        for r in range(R):
+            sal, fin, prof = _recorrido(tok[r].tolist(), obj[r].tolist(), formas[r])
+            assert int(n[r]) == len(sal), (vuelta, r, formas[r])
+            assert s[r, :len(sal)].tolist() == sal, (vuelta, r, formas[r])
+            hoja = fin - prof > 0
+            assert bool(hay[r]) == hoja
+            if hoja:
+                assert int(L[r]) == fin and int(d[r]) == prof
+
+
+@pytest.mark.parametrize("bloque", [True, False])
+def test_cadena_igual_a_upstream_greedy(bloque):
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+        rejection_sample,
+    )
+
+    g = torch.Generator().manual_seed(92)
+    R, K = 6, T - 1
+    logits = torch.randn(R * T, V, generator=g).to(DEV)
+    obj = logits.argmax(-1).view(R, T).cpu()
+    tok = torch.randint(0, V, (R, T), generator=g)
+    for r in range(R):  # el pedido r acepta r borradores y falla el siguiente
+        for j in range(1, T):
+            tok[r, j] = obj[r, j - 1] if j <= r else (obj[r, j - 1] + 1) % V
+    idx = torch.arange(R, dtype=torch.int32, device=DEV)
+    cu = torch.arange(R + 1, dtype=torch.int32, device=DEV) * T
+    borr = torch.randn(R, K, V, generator=g).to(DEV)
+    up, nup = rejection_sample(
+        logits, borr, tok.flatten().to(DEV).int(), cu,
+        torch.arange(R * T, dtype=torch.int64, device=DEV), idx,
+        idx.repeat_interleave(T), torch.arange(T, dtype=torch.int32,
+                                               device=DEV).repeat(R),
+        torch.zeros(R, dtype=torch.float32, device=DEV),
+        torch.zeros(R, dtype=torch.int64, device=DEV), K,
+        use_block_verification=bloque)
+    cadena = torch.arange(-1, T - 1, dtype=torch.int32).repeat(R, 1).to(DEV)
+    s, n, (hay, _, _) = ar.aceptar(tok.to(DEV).int(), obj.to(DEV), cadena)
+    assert torch.equal(n, nup.int()) and not hay.any()
+    for r in range(R):
+        m = int(n[r])
+        assert m == r + 1
+        assert torch.equal(s[r, :m], up[r, :m].long()), r
+
+
+@pytest.mark.parametrize("hoja", [6, 7])
+def test_pendientes_igual_a_las_emulaciones(hoja):
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    reducido = [-1, 0, 1, 2, 3, 4, 2, 4]
+    camino = b71._camino_hasta(reducido, hoja)
+    d = len(camino) - 1
+    hay = torch.tensor([True, False], device=DEV)
+    L = torch.tensor([hoja, 0], device=DEV)
+    dd = torch.tensor([d, 0], device=DEV)
+    cam, ven = ar.pendientes(hay, L, dd)
+    assert cam[0, :d].tolist() == camino[1:]
+    assert cam[0, d:].tolist() == list(range(d + 1, T + 1))
+    absoluta = g59.E.ventana_siguiente(camino)
+    assert ven[0].tolist() == [c - d for c in absoluta]
+    # sin hoja: la cadena (lo de siempre)
+    assert cam[1].tolist() == list(range(1, T + 1))
+    assert ven[1].tolist() == list(range(9))
+    for m in range(1, T):  # una cadena de m aceptados: la ventana de upstream
+        assert [c - (m - 1) for c in g59.E.ventana_siguiente(list(range(m)))] == \
+            list(range(9))
+
+
+def test_alternativos():
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    cand = torch.tensor([[[5, 7, 9], [1, 2, 3]], [[4, 4, 4], [8, 6, 2]]], device=DEV)
+    punt = torch.tensor([[[3.0, 2.0, 1.0], [0.5, 2.5, 1.5]],
+                         [[1.0, 1.0, 1.0], [-np.inf, 1.0, -np.inf]]], device=DEV)
+    eleg = torch.tensor([[5, 2], [4, 6]], device=DEV)
+    alt = ar.alternativos(punt, cand, eleg)
+    # el mejor que no es el elegido; si no hay otro (todo el elegido o -inf), el
+    # elegido
+    assert alt.tolist() == [[7, 3], [4, 6]]

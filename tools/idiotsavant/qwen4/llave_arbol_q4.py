@@ -27,3 +27,26 @@ def revisar_arbol(log: pathlib.Path, panel) -> None:
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_ARBOL=1 no llego a los dos rangos: ver {log}")
+
+
+_HOJAS = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL\] hojas aceptadas (\d+) en (\d+) "
+                    r"pasos con hojas")
+
+
+def revisar_texto_hojas(texto: str) -> tuple[bool, str]:
+    """Fila ``arbol hojas`` (``--arbol-hojas``): la ultima cuenta de cada rango;
+    MAL si un rango no acepto ninguna hoja (el camino de la hoja no se ejercito)."""
+    ultimas = {int(r): (int(h), int(p)) for r, h, p in _HOJAS.findall(texto)}
+    ok = (sorted(ultimas) == list(range(TP))
+          and all(h > 0 for h, _ in ultimas.values()))
+    partes = "; ".join(f"r{r}: {h} hojas en {p} pasos con hojas"
+                       for r, (h, p) in sorted(ultimas.items()))
+    return ok, (f"arbol hojas {'ok ' if ok else 'MAL'} aceptadas: "
+                + (partes or "sin la linea [Q4 ARBOL] hojas aceptadas"))
+
+
+def revisar_hojas(log: pathlib.Path, panel) -> None:
+    ok, fila = revisar_texto_hojas(registro_servidor.leer(log))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_ARBOL_HOJAS: ninguna hoja aceptada: ver {log}")
