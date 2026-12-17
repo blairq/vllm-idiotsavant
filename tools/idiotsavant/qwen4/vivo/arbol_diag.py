@@ -488,7 +488,9 @@ def politicas(raiz: pathlib.Path, tramo_nom: str) -> int:
     partes = []
     for dd in FMT.fragmentos(raiz):
         fr = FMT.leer_fragmento(dd, x_otra_version=True)
-        x = filas_politicas(fr, t_sel)
+        fr["_numero"] = int(dd.name)
+        # como lo arma el entrenador (``orden`` de cada fila para ``posiciones``)
+        x = filas_politicas(CV.juntar([fr]), t_sel)
         if x is not None:
             partes.append(x)
     if not partes:
