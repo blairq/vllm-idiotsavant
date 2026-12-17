@@ -3184,6 +3184,61 @@ def test_vivo_engine_tau_queda_puesta(monkeypatch, recorta):
          + ("la tabla recortada da MAL" if recorta else "fila ok con la tabla leida"))
 
 
+def test_vivo_engine_carga_con_presupuesto(monkeypatch):
+    """``carga --presupuesto``: cada pedido lleva solo ``thinking_token_budget`` en
+    rotacion (sin valores, 4096/8192/16384/24576) y la fila cuenta cuantos; sin la
+    opcion el cuerpo es el de siempre."""
+    import argparse
+
+    import vivo_carga
+    import vivo_engine as ve
+
+    cuerpos = []
+
+    def pedir(url, clave, cuerpo, tope, cabeceras):
+        cuerpos.append(dict(cuerpo))
+        return {"tokens": 1, "contenido": "x", "llamadas": [], "razonamiento": "y",
+                "tg": 1.0, "fin": "stop", "prompt": 10}
+
+    monkeypatch.setattr(vivo_carga, "pedir", pedir)
+    monkeypatch.setattr(vivo_carga, "metricas", lambda url: {})
+    monkeypatch.setattr(vivo_carga.time, "sleep", lambda x: None)
+    monkeypatch.setattr(vivo_carga.time, "time",
+                        iter(range(0, 10 ** 6, 1000)).__next__)
+    caso = next(iter(vivo_carga.CASOS))
+    p = _PanelFalso()
+    rot = ve.presupuestos(ve.PRESUPUESTOS_CARGA)
+    assert rot == [4096, 8192, 16384, 24576]
+    rs = ve.rondas(p, "clave", 0, [caso] * 5, "carga", presupuesto=rot)
+    assert [c["thinking_token_budget"] for c in cuerpos] == rot + rot[:1]
+    assert ve.fila_presupuesto(rs).startswith("presupuesto  5 de 5 pedidos")
+    base = vivo_carga.un_pedido("u", "clave", caso, 7)
+    cuerpos.clear()
+    ve.rondas(p, "clave", 0, [caso], "carga")
+    assert "thinking_token_budget" not in cuerpos[0]
+    assert base[0]["presupuesto"] is None
+    assert ve.fila_presupuesto([base[0]]).startswith("presupuesto  0 de 1")
+    con = vivo_carga.un_pedido("u", "clave", caso, 7, presupuesto=64)
+    assert con[0]["presupuesto"] == 64
+    assert ve.presupuestos("64,128") == [64, 128] and ve.presupuestos(None) is None
+    for malo in ("0", "x", "-3"):
+        with pytest.raises(SystemExit):
+            ve.presupuestos(malo)
+    ap_args = argparse.Namespace(arbol_presupuesto=True, sin_arbol=False)
+    env = {"Q4_ARBOL_PRESUPUESTO": "0"}
+    assert "prendido" in ve.env_arbol_presupuesto(env, ap_args)
+    assert env["Q4_ARBOL_PRESUPUESTO"] == "1"
+    env = {"Q4_ARBOL_PRESUPUESTO": "1"}
+    assert "apagado" in ve.env_arbol_presupuesto(
+        env, argparse.Namespace(arbol_presupuesto=False, sin_arbol=False))
+    assert "Q4_ARBOL_PRESUPUESTO" not in env
+    with pytest.raises(SystemExit):
+        ve.env_arbol_presupuesto({}, argparse.Namespace(arbol_presupuesto=True,
+                                                        sin_arbol=True))
+    fila("vivo presupuesto ok  carga en rotacion, fila con la cuenta, cuerpo de "
+         "siempre sin la opcion; subir --arbol-presupuesto pone Q4_ARBOL_PRESUPUESTO")
+
+
 def test_clave_origenes_401():
     """``vivo_engine clave``: los 401 del registro del engine por origen (ip) y ruta;
     las lineas sin forma de acceso van aparte; un 1401 en otra linea no cuenta."""

@@ -365,6 +365,21 @@ def seguir_arranque(p: Panel) -> None:
 ARBOL_VARIABLES = ("Q4_ARBOL", "Q4_ARBOL_FORMA", "Q4_ARBOL_RESIDUO")
 
 
+def env_arbol_presupuesto(env: dict, a: argparse.Namespace) -> str:
+    """``--arbol-presupuesto``: ``Q4_ARBOL_PRESUPUESTO=1`` (el compose la trae en 0):
+    el arbol tambien en los pasos con pedidos que traen ``thinking_token_budget``.
+    Devuelve la fila."""
+    env.pop("Q4_ARBOL_PRESUPUESTO", None)
+    prender = bool(getattr(a, "arbol_presupuesto", False))
+    if prender:
+        if a.sin_arbol:
+            raise SystemExit("--arbol-presupuesto pide el arbol")
+        env["Q4_ARBOL_PRESUPUESTO"] = "1"
+    return (f"presupuesto  arbol con thinking_token_budget "
+            f"{'prendido' if prender else 'apagado'} "
+            "(VLLM_Q4_ARBOL_PRESUPUESTO del compose)")
+
+
 def subir(a: argparse.Namespace, p: Panel) -> None:
     if estado() is not None:
         p.anotar(f"subir        MAL el contenedor {CONTENEDOR} ya existe: seguir o "
@@ -422,6 +437,7 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         env["Q4_ARBOL_HOJA_UNICA"] = "1"
     p.anotar(f"hoja unica   {'prendida' if a.hoja_unica else 'apagada'} "
              "(VLLM_Q4_ARBOL_HOJA_UNICA del compose)")
+    p.anotar(env_arbol_presupuesto(env, a))
     r = subprocess.run([ai(), "up", *ENGINE], capture_output=True, text=True,
                        timeout=300, cwd="/home/usuario/Proyectos/ai", env=env)
     texto = "\n".join(x for x in (r.stdout + r.stderr).splitlines()
@@ -634,14 +650,45 @@ def captura(p: Panel, k: str, accion: str, nivel: int | None = None) -> dict:
     return r
 
 
+PRESUPUESTOS_CARGA = "4096,8192,16384,24576"
+
+
+def presupuestos(texto: str | None) -> list[int] | None:
+    """``--presupuesto N[,N...]`` -> la rotacion (None sin la opcion)."""
+    if texto is None:
+        return None
+    try:
+        out = [int(x) for x in str(texto).split(",")]
+    except ValueError:
+        raise SystemExit(f"--presupuesto {texto!r}: enteros separados por coma") \
+            from None
+    if not out or any(x <= 0 for x in out):
+        raise SystemExit(f"--presupuesto {texto!r}: enteros > 0")
+    return out
+
+
+def fila_presupuesto(rs: list[dict]) -> str:
+    """Cuantos pedidos de la carga llevaron ``thinking_token_budget`` y con cuanto."""
+    con = collections.Counter(r["presupuesto"] for r in rs
+                              if r.get("presupuesto") is not None)
+    return (f"presupuesto  {sum(con.values())} de {len(rs)} pedidos con "
+            f"thinking_token_budget"
+            + (": " + ", ".join(f"{v} x{n}" for v, n in sorted(con.items()))
+               if con else ""))
+
+
 def rondas(p: Panel, k: str, minutos: float, casos: list[str], etiqueta: str,
-           semilla: int = 1234) -> list[dict]:
-    """Pedidos uno por vez hasta ``minutos`` (al menos una ronda). Fila por pedido."""
+           semilla: int = 1234, presupuesto: list[int] | None = None) -> list[dict]:
+    """Pedidos uno por vez hasta ``minutos`` (al menos una ronda). Fila por pedido.
+    ``presupuesto``: ``thinking_token_budget`` de cada pedido, en rotacion."""
     t_fin = time.time() + 60 * minutos
     out, ronda = [], 0
     while ronda == 0 or time.time() < t_fin:
         for i, caso in enumerate(casos):
-            r, motivo = vivo_carga.un_pedido(URL, k, caso, semilla + 100 * ronda + i)
+            extra = ({} if presupuesto is None else
+                     {"presupuesto": presupuesto[len(out) % len(presupuesto)]})
+            r, motivo = vivo_carga.un_pedido(URL, k, caso, semilla + 100 * ronda + i,
+                                             **extra)
             r["ronda"] = ronda
             out.append(r)
             p.anotar(vivo_carga.texto_pedido(r, motivo, etiqueta))
@@ -726,6 +773,7 @@ def comprobar(a: argparse.Namespace, p: Panel) -> None:
 
 
 def carga(a: argparse.Namespace, p: Panel) -> None:
+    rot = presupuestos(getattr(a, "presupuesto", None))
     k = exigir_arriba(p)
     antes = vivo_carga.metricas(URL)
     if a.captura:
@@ -738,13 +786,15 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
         p.anotar(f"salida       tope {vivo_carga.SALIDA_MAX} tokens por pedido")
     try:
         casos = list(vivo_carga.casos_largos() if a.largos else vivo_carga.CASOS)
-        rs = rondas(p, k, a.minutos, casos, a.etiqueta or "carga")
+        rs = rondas(p, k, a.minutos, casos, a.etiqueta or "carga",
+                    presupuesto=rot)
     finally:
         if a.captura:
             time.sleep(3)
             captura(p, k, "parar")
     despues = vivo_carga.metricas(URL)
     anotar_medias(p, rs, a.etiqueta or "carga")
+    p.anotar(fila_presupuesto(rs))
     p.anotar("captura      " + vivo_carga.texto_captura(antes, despues))
     # acumuladas desde el arranque del engine (incluye salud y corridas previas)
     filas_m, _ = vivo_carga.revisar_metricas(despues)
@@ -4508,6 +4558,15 @@ def main() -> None:
                     help="subir: hoja determinista donde el filtro del borrador deja "
                          "un solo candidato (Q4_ARBOL_HOJA_UNICA=1; el compose la "
                          "trae en 0)")
+    ap.add_argument("--arbol-presupuesto", action="store_true",
+                    help="subir: el arbol tambien con pedidos que traen "
+                         "thinking_token_budget (Q4_ARBOL_PRESUPUESTO=1; el compose "
+                         "la trae en 0)")
+    ap.add_argument("--presupuesto", nargs="?", const=PRESUPUESTOS_CARGA,
+                    default=None, metavar="N[,N...]",
+                    help="carga: thinking_token_budget en cada pedido, en rotacion "
+                         f"(sin valores: {PRESUPUESTOS_CARGA}); sin la opcion, los "
+                         "pedidos de siempre")
     ap.add_argument("--sin-arbol", action="store_true",
                     help="subir: sin el arbol (Q4_ARBOL, Q4_ARBOL_FORMA y "
                          "Q4_ARBOL_RESIDUO en 0; el compose los trae en 1)")

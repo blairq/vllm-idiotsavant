@@ -296,6 +296,10 @@ def test_motivo_de_ir_por_la_cadena(monkeypatch):
     assert motivo([0, 1], agendados=[T, 1]) == "sin_borrador"
     assert motivo([0, 1], gramatica=True) == "gramatica"
     assert motivo(list(range(7))) == "lote_grande"
+    # VLLM_Q4_ARBOL_PRESUPUESTO: el presupuesto deja de llevar el paso a la cadena
+    monkeypatch.setattr(ar, "PRESUPUESTO", True, raising=False)
+    assert motivo([0, 7]) is None
+    assert motivo([0, 6]) == "bad_words"
     monkeypatch.setattr(ar.E, "forma", None)
     assert motivo([0]) == "sin_forma"
     monkeypatch.setattr(ar.E, "forma", torch.zeros(1))

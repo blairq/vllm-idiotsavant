@@ -417,9 +417,12 @@ def pedir(url: str, clave: str, cuerpo: dict, tope: float,
 def un_pedido(url: str, clave: str, caso: str, semilla: int,
               modelo: str = "q4", tope: float = 600,
               cabeceras: dict | None = None,
-              cuerpo_caso: tuple[dict, dict] | None = None) -> tuple[dict, list[str]]:
+              cuerpo_caso: tuple[dict, dict] | None = None,
+              presupuesto: int | None = None) -> tuple[dict, list[str]]:
     """``cuerpo_caso``: (cuerpo, muestreo) dado (las vueltas de ``conversacion``;
-    sin los minimos de entrada y salida de los casos largos)."""
+    sin los minimos de entrada y salida de los casos largos). ``presupuesto``:
+    ``thinking_token_budget`` del pedido (lo unico que agrega; None: el cuerpo de
+    siempre)."""
     extra = cuerpo_caso is None and caso.startswith("extra_")
     largo = cuerpo_caso is None and caso not in CASOS and not extra
     if cuerpo_caso is not None:
@@ -430,13 +433,16 @@ def un_pedido(url: str, clave: str, caso: str, semilla: int,
         base, muestreo = casos_largos()[caso] if largo else CASOS[caso]
     cuerpo = {**base, **muestreo, "model": modelo, "stream": True,
               "stream_options": {"include_usage": True}, "seed": semilla}
+    if presupuesto is not None:
+        cuerpo["thinking_token_budget"] = int(presupuesto)
     antes = metricas(url)
     try:
         r = pedir(url, clave, cuerpo, tope, cabeceras)
     except Exception as e:  # noqa: BLE001 - la fila lo dice
         return ({"caso": caso, "mal": True, "error": f"{type(e).__name__}: {e}",
                  "tokens": 0, "tg": None, "pasos": 0, "aceptados": 0,
-                 "tramos": {}}, ["error"])
+                 "tramos": {}, "presupuesto": cuerpo.get("thinking_token_budget")},
+                ["error"])
     # Las estadisticas de los ultimos pasos llegan a /metrics un poco despues: se
     # espera (hasta 5 s) a que los tokens de vivo alcancen a los generados, asi no
     # se cuentan en el pedido siguiente.
@@ -459,6 +465,7 @@ def un_pedido(url: str, clave: str, caso: str, semilla: int,
     pasos = sum(x["pasos"] for x in tramos.values())
     acep = sum(x["aceptados"] for x in tramos.values())
     r.update(caso=caso, semilla=semilla, pasos=pasos, aceptados=acep, tramos=tramos,
+             presupuesto=cuerpo.get("thinking_token_budget"),
              tpp=(1 + acep / pasos) if pasos else None,
              base_pasos=delta(antes, despues, "vllm:spec_decode_num_drafts_total"),
              base_acept=delta(antes, despues,
