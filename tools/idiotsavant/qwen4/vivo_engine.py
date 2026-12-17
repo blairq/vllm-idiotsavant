@@ -416,6 +416,9 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
     if a.hoja_unica:
         if a.sin_arbol:
             raise SystemExit("--hoja-unica pide el arbol con el residuo")
+        if not a.recalibrar:
+            raise SystemExit("--hoja-unica pide --recalibrar (sin ella SK-101 no "
+                             "cuelga la hoja en un nodo con un solo candidato)")
         env["Q4_ARBOL_HOJA_UNICA"] = "1"
     p.anotar(f"hoja unica   {'prendida' if a.hoja_unica else 'apagada'} "
              "(VLLM_Q4_ARBOL_HOJA_UNICA del compose)")

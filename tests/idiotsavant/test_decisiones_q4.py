@@ -963,6 +963,10 @@ def test_hoja_unica_fila_85():
     assert "UNICA: tl.constexpr = False):" in av
     llaves = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
     assert "arbol_residuo" in llaves["arbol_hoja_unica"].pide
+    assert "arbol_forma_recalibrar" in llaves["arbol_hoja_unica"].pide
+    assert "if HOJA_UNICA and not RECALIBRAR:" in _cuerpo(runner, "instalar")
+    assert "E.G0[:, 0] = hoja_unica_q4.G_TRAMO0" in _cuerpo(runner, "_preparar_forma")
+    assert "// PTX-FP _sk104_paso_unica:" in sk
     assert "arbol_hoja_unica" not in llaves_q4.CANDIDATA["llaves"]
     assert not _git("diff", "--name-only", "9dfe276992", "--",
                     "vllm/idiotsavant/kernels/cuda/sk101_arbol_forma.cu").split()

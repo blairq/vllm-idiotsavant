@@ -392,13 +392,15 @@ LLAVES = (
                                       "vivo_captura")),
     Llave("--arbol-hoja-unica", "VLLM_Q4_ARBOL_HOJA_UNICA", "arbol_hoja_unica",
           "servir con VLLM_Q4_ARBOL_HOJA_UNICA=1 (desactivada por defecto; prende "
-          "--arbol-residuo y --borrador-filtros): donde el filtro del borrador deja "
+          "--arbol-residuo, --arbol-forma-recalibrar y --borrador-filtros): donde el "
+          "filtro del borrador deja "
           "vivo solo el token de la cadena, la hoja es el segundo candidato por el "
           "puntaje antes de los filtros (con la capa y las penalizaciones), una "
           "propuesta determinista que SK-104 acepta con r(x2) "
           "(vllm/idiotsavant/hoja_unica_q4.py)",
           "llave_arbol_q4.revisar_hoja_unica", ("log", "panel"),
-          pide=("arbol_residuo", "borrador_filtros", "arbol_forma", "arbol",
+          pide=("arbol_residuo", "arbol_forma_recalibrar", "borrador_filtros",
+                "arbol_forma", "arbol",
                 "gdn_sk71", "gdn_suelta_sk71"),
           modos=("dflash",), excluye=("aceptar_coincidencia", "arbol_hojas",
                                       "vivo_captura")),

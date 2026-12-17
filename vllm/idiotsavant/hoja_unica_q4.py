@@ -38,6 +38,15 @@ from vllm.triton_utils import tl, triton
 # leida una vez al importar: apagada no hay costo por paso
 ACTIVA = os.environ.get("VLLM_Q4_ARBOL_HOJA_UNICA", "0") == "1"
 KMAX = 32  # pasos del borrador por ranura en ``alt2``
+# Valor inicial del tramo 0 de g de SK-101 con la opcion. Con la regla medible ese
+# tramo (qm = m2 / (1 - m1) < 1 / NB) solo lo alcanza un nodo con un solo candidato
+# vivo (qm = 0; con dos o mas, qm >= 1 / 15 con 16 candidatos): el inicial de siempre
+# (el centro, 0,025) no deja colgar la hoja ahi y la recalibracion nunca junta
+# muestras. 0,24: aceptacion esperada de la hoja determinista en esos cortes, fuera
+# de linea, captura 20261217-173438 (``vivo_arbol_diag --politicas``, 9dfe276992):
+# respuesta 0,2407 (v0) / 0,2595 (v4), pensamiento 0,2151 / 0,2427. La recalibracion
+# (que la opcion exige) lo reemplaza al juntar MIN_MUESTRAS (DECISIONES 85).
+G_TRAMO0 = 0.24
 
 _alt2: dict = {}  # por placa: [ranuras, KMAX] int64
 

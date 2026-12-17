@@ -166,6 +166,50 @@ def _segundo_sin_filtro(lq_cruda, X, cand):
     return out
 
 
+def _control_unica(cont, lpd, lqd, X, tok, padre, base, num, acep, aq) -> None:
+    """Por corte con la hoja determinista evaluada (la regla de SK-104, en fp64 y
+    aparte): r'(x2) = max(p_tau p(x2) - q(x2), 0) / Z con q(x2) = 0; suma a
+    ``cont`` los cortes, sus aceptadas (de SK-104), la suma de r'(x2) y la de
+    r'(1 - r') (varianza de la cuenta)."""
+    R = X.shape[0]
+    f = torch.arange(T, device=DEV)
+    pl = padre.long()
+    cad = (pl == f - 1) | (f == 0)
+    c = cad.sum(1)
+    a = acep.bool()
+    tau = num.long() - 1 - a.long()
+    hoja = (~cad) & (pl == tau[:, None])
+    hay = hoja.any(1)
+    L = hoja.int().argmax(1)
+    cierra = (base.long() + tau + 2) % aq.RATIO == 0
+    tc = tau.clamp(0, K - 1)
+    filas = torch.arange(R, device=DEV)
+    x2 = tok[filas, L]
+    x1 = tok[filas, (tau + 1).clamp(max=T - 1)]
+    lq2 = lqd[X[filas, tc], x2]
+    det = (x2 != x1) & (lq2 == float("-inf"))
+    # p_tau: el producto acumulado del bloque hasta tau (como ``residuo_q4``)
+    lpd64, lqd64 = lpd.double(), lqd.double()
+    log_p = torch.zeros(R, dtype=torch.float64, device=DEV)
+    log_tau = torch.zeros_like(log_p)
+    for i in range(K):
+        x = tok[:, i + 1]
+        lp_i = lpd64[tok[:, i], x]
+        lq_i = lqd64[X[:, i], x]
+        log_p = torch.minimum(log_p + lp_i - lq_i, torch.zeros_like(log_p))
+        log_tau = torch.where(tau == i + 1, log_p, log_tau)
+    P = torch.exp(lpd64[X[filas, tc]] + log_tau[:, None])
+    q = torch.exp(lqd64[X[filas, tc]])
+    res = (P - q).clamp_min(0)
+    Z = res.sum(1)
+    ev = (tau < c - 1) & hay & ~cierra & det & (Z > 0)
+    r2 = res[filas, x2] / Z.clamp_min(1e-300)
+    cont["cortes_det"] += int(ev.sum())
+    cont["acept_det"] += int((ev & a).sum())
+    cont["suma_r"] += float(r2[ev].sum())
+    cont["var_r"] += float((r2 * (1 - r2))[ev].sum())
+
+
 def _paso(regla, lp, lq, gen, aq, ar, rq, rsu, semilla0, cont=None):
     """Un lote de LOTE pasos: los tokens emitidos [LOTE, 7] (completados con p).
     ``medible_unica``: el borrador con el min_p ``MIN_P_UNICA`` (a veces deja un solo
@@ -198,7 +242,7 @@ def _paso(regla, lp, lq, gen, aq, ar, rq, rsu, semilla0, cont=None):
     # ``medible_g_baja``: g = 0,05 en todo tramo: la cadena de 7, una hoja (6) o dos
     # (5) segun f de los pasos 0..3, o sea segun X<=3
     G = torch.full_like(F, 0.05) if regla == "medible_g_baja" else F.clone()
-    if regla == "medible_tabla":
+    if regla in ("medible_tabla", "medible_unica"):
         # tablas medidas (RECALIBRAR): las de j0 de la version 4 de la capa en
         # respuesta (captura 20261217-170102, ``vivo_arbol_diag``), en tramos de 0,1
         # repetidos a los NB = 20 de SK-101, para todas las posiciones
@@ -206,15 +250,21 @@ def _paso(regla, lp, lq, gen, aq, ar, rq, rsu, semilla0, cont=None):
             aq.NB // 10).repeat(K, 1).contiguous()
         G = torch.tensor(TABLA_G_V4, device=DEV).repeat_interleave(
             aq.NB // 10).repeat(K, 1).contiguous()
+    if unica:
+        from vllm.idiotsavant import hoja_unica_q4
+
+        # el tramo 0 de g (un solo candidato vivo) como lo deja el engine con la
+        # opcion (``arbol_runner_q4._preparar_forma``)
+        G[:, 0] = hoja_unica_q4.G_TRAMO0
     ar.elegir_forma(sc, cand, draft, idx, base, temp, F, G, tab["hojas"], alt,
                     forma, banda, medible=True)
     rq.sortear_hojas(sc, cand, draft, idx, base, temp, seeds, alt)
     if unica:
-        from vllm.idiotsavant import hoja_unica_q4
-
+        antes_alt = alt.clone()
         hoja_unica_q4.corregir(sc, cand, draft, idx, temp,
                                _segundo_sin_filtro(lq_cruda, X, cand), alt)
         if cont is not None:
+            cont["corregidas"] += int((alt != antes_alt).sum())
             vivos = ((sc > float("-inf")) & (cand != draft[..., None])).sum(-1)
             cont["un_solo"] += int((vivos == 0).sum())
             cont["pasos"] += R * K
@@ -236,7 +286,7 @@ def _paso(regla, lp, lq, gen, aq, ar, rq, rsu, semilla0, cont=None):
     antes = sk._cuenta["kernel"]
     clave = torch.device(DEV, torch.cuda.current_device())
     c0 = sk._contador[clave].clone() if clave in sk._contador else None
-    sampled, num, _, desc = sk.aceptar_residuo(
+    sampled, num, (acep, _, _), desc = sk.aceptar_residuo(
         rsu.rejection_sample, logits, lqd[X[:, :K]].contiguous(), tok.reshape(-1),
         cu, pos, idx, padre, T, args, {"use_block_verification": True}, unica=unica)
     assert sk._cuenta["kernel"] == antes + 1  # por el kernel, no por la referencia
@@ -244,6 +294,7 @@ def _paso(regla, lp, lq, gen, aq, ar, rq, rsu, semilla0, cont=None):
         d = (sk._contador[clave] - (c0 if c0 is not None else 0)).tolist()
         cont["evaluadas"] += d[3]
         cont["aceptadas"] += d[4]
+        _control_unica(cont, lpd, lqd, X, tok, padre, base, num, acep, aq)
     out = torch.empty(R, 7, dtype=torch.long, device=DEV)
     n = num.long()
     for j in range(7):
@@ -306,7 +357,9 @@ def test_exacto_en_distribucion(regimen, regla, pasa):
     c67 = torch.zeros(V * V, dtype=torch.float64)
     descartadas = 0
     formas = set()
-    cont = {"un_solo": 0, "pasos": 0, "evaluadas": 0, "aceptadas": 0}
+    cont = {"un_solo": 0, "pasos": 0, "evaluadas": 0, "aceptadas": 0,
+            "corregidas": 0, "cortes_det": 0, "acept_det": 0, "suma_r": 0.0,
+            "var_r": 0.0}
     for v in range(VUELTAS):
         out, desc, forma = _paso(regla, lp, lq, gen, aq, ar, rq, rsu,
                                  1_000_003 * (v + 1), cont)
@@ -331,11 +384,18 @@ def test_exacto_en_distribucion(regimen, regla, pasa):
     if regla == "medible_unica":
         # el min_p deja un solo candidato en buena parte de los pasos y la hoja
         # determinista se evalua y a veces se acepta en esos cortes
+        de = (cont["acept_det"] - cont["suma_r"]) / max(cont["var_r"], 1e-12) ** 0.5
         print(f"un solo candidato en {cont['un_solo']} de {cont['pasos']} pasos; "
-              f"hojas deterministas evaluadas {cont['evaluadas']}, aceptadas "
-              f"{cont['aceptadas']}")
+              f"alt corregido {cont['corregidas']}; hojas deterministas evaluadas "
+              f"{cont['evaluadas']}, aceptadas {cont['aceptadas']} (contador de "
+              f"SK-104); control por corte: {cont['cortes_det']} cortes, aceptadas "
+              f"{cont['acept_det']} contra la suma de r'(x2) {cont['suma_r']:.1f} "
+              f"(+- {cont['var_r'] ** 0.5:.1f}; {de:+.2f} errores estandar)")
         assert cont["un_solo"] > 0.2 * cont["pasos"], cont
         assert cont["evaluadas"] > 1000 and cont["aceptadas"] > 100, cont
+        assert cont["cortes_det"] == cont["evaluadas"], cont
+        assert cont["acept_det"] == cont["aceptadas"], cont
+        assert abs(de) <= 3.0, cont
     if regla in ("medible", "medible_tabla"):
         # las hojas cambian con X<=3. Con ``medible_tabla`` se esperan exactamente
         # tres formas, las de indice 5, 6 y 7 de FORMAS ((0,1), (0,2), (1,2): dos

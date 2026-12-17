@@ -81,7 +81,10 @@ con logit -inf en la fila del borrador: q'(x2) = 1 en la prueba de aceptacion, q
 queda u <= r(x2), y q' = delta(x2) en el remuestreo (r sin x2). Suma una carga del
 logit de x2, una comparacion con -inf, los ``where`` de q' y dos contadores
 (``_contador`` 3 y 4: evaluadas y aceptadas). Contrato de esa variante (medido en la
-primera corrida de la prueba de placa con la opcion):
+primera corrida de la prueba de placa con la opcion, cb06bc9fbf: las mismas
+aritmetica y conversion que ``_sk104_paso`` y 6 comparaciones mas):
+
+// PTX-FP _sk104_paso_unica: aritmetica=613 conversion=41 comparacion=194
 """
 
 from __future__ import annotations

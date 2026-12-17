@@ -1335,6 +1335,11 @@ def _preparar_forma(spec, n: int, K: int, dev) -> None:
     centro = (torch.arange(NB, dtype=torch.float32, device=dev) + 0.5) / NB
     E.F0 = centro.repeat(K, 1).contiguous()
     E.G0 = E.F0.clone()
+    if HOJA_UNICA:
+        from vllm.idiotsavant import hoja_unica_q4
+
+        # el tramo 0 de g es el de un solo candidato vivo (ver ``G_TRAMO0``)
+        E.G0[:, 0] = hoja_unica_q4.G_TRAMO0
     E.F, E.G = E.F0.clone(), E.G0.clone()
     m = 4 * K * NB + 2 * len(arbol_q4.FORMAS) + 3
     E.cnt_forma = torch.zeros(m, dtype=torch.int64, device=dev)
@@ -1484,6 +1489,11 @@ def instalar() -> None:
                          "=1 (son dos aceptaciones distintas)")
     if HOJA_UNICA and not RESIDUO:
         raise ValueError("VLLM_Q4_ARBOL_HOJA_UNICA=1 pide VLLM_Q4_ARBOL_RESIDUO=1")
+    if HOJA_UNICA and not RECALIBRAR:
+        raise ValueError(
+            "VLLM_Q4_ARBOL_HOJA_UNICA=1 pide VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1: sin "
+            "ella el tramo alto de f queda en el inicial (0,975) y SK-101 no cuelga "
+            "nunca la hoja en un nodo con un solo candidato")
     msc.prepare_attn, msc.prepare_inputs = prepare_attn, prepare_inputs
     if CON_HOJAS:
         _instalar_hojas()
