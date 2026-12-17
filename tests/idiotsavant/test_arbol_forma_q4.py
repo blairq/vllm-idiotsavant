@@ -499,8 +499,10 @@ def test_cola_de_arranque_con_residuo(monkeypatch):
     NB, C = aq.NB, ar.COLA
     _preparar(ar, monkeypatch, residuo=True)
     F1 = ar.E.F.clone()
-    centro = (torch.arange(NB, dtype=torch.float32) + 0.5) / NB
-    assert torch.equal(ar.E.F0.cpu(), centro.repeat(K, 1))
+    # armado como en el modulo: en la placa (la division de la placa puede diferir
+    # en el ultimo bit de la de la CPU)
+    centro = (torch.arange(NB, dtype=torch.float32, device=DEV) + 0.5) / NB
+    assert torch.equal(ar.E.F0, centro.repeat(K, 1))
     assert torch.equal(ar.E.G.cpu(), ar.E.G0.cpu())
     assert torch.equal(ar.E.F[:C].cpu(), ar.E.F0[:C].cpu())
     for s in range(C, K):
