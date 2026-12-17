@@ -6,7 +6,7 @@ candidata (SK-42bfr, router SK-43bfm con ``router_m``, Marlin MoE W4A8 en las do
 etapas, SK-23bf entre ellas, ``moe_sum``), con los 257 expertos sinteticos de
 ``test_a8_q4._Moe`` (formas de un rango con TP=2; los mismos que ``test_sk94.py``).
 
-Un lote de 8 filas: las filas 0..5 fijas, las 6 y 7 cambian en 4 variantes. Se exige:
+Lotes de 8 a 64 filas: las filas 0..5 fijas, las demas cambian en 4 variantes. Se exige:
 
 * Cada lote repetido da los mismos bits (determinista con las mismas entradas).
 * En las filas 0..5, el ruteo (ids y pesos) y la entrada int8 (q1, e1) son iguales en
@@ -58,12 +58,12 @@ def _x(filas, semilla):
     return x.bfloat16()
 
 
-def _lotes():
+def _lotes(filas: int = 8):
     base = _x(FIJAS, 77)
-    return [torch.cat([base, _x(8 - FIJAS, s)]).contiguous() for s in VARIANTES]
+    return [torch.cat([base, _x(filas - FIJAS, s)]).contiguous() for s in VARIANTES]
 
 
-def _correr(moe, monkeypatch, entero: bool):
+def _correr(moe, monkeypatch, entero: bool, filas: int = 8):
     from vllm.idiotsavant import a8_q4, moe_entero_q4, moe_q4
 
     monkeypatch.setattr(moe_q4, "_ROUTER_M", [True])  # como la candidata (router_m)
@@ -72,7 +72,7 @@ def _correr(moe, monkeypatch, entero: bool):
             moe_entero_q4._kernel(e)
     monkeypatch.setattr(moe_entero_q4, "_ACTIVO", [True] if entero else [])
     salidas, entradas = [], []
-    for x in _lotes():
+    for x in _lotes(filas):
         xr, q1, e1 = a8_q4.q8r_cuda(x, moe.sg, moe.g1)
         ids, pesos, _, _, npp = moe_q4.router_sk(xr, moe.wr, a8_q4.LB_INT8)
         torch.cuda.synchronize()
@@ -95,15 +95,28 @@ def _correr(moe, monkeypatch, entero: bool):
     return distintos, npps, salidas[0][:FIJAS].numel()
 
 
-def test_marlin_filas_0_a_5_cambian_con_las_filas_6_y_7(moe, monkeypatch):
-    distintos, npps, n = _correr(moe, monkeypatch, entero=False)
-    print(f"\nMOE LOTE marlin: filas 0..5 distintas contra la variante 0: {distintos} "
-          f"de {n} elementos; npp por variante {npps}")
-    assert max(distintos) > 0, "Marlin no cambio las filas 0..5: hipotesis refutada"
+# lotes de 8 (la verificacion de un pedido), 16, 32 y 64 filas: con mas filas varian
+# mas los bloques por experto (npp) y con ellos el reparto de K de Marlin
+LOTES_MARLIN = (8, 16, 32, 64)
 
 
-def test_sk94_filas_0_a_5_no_cambian(moe, monkeypatch):
-    distintos, npps, n = _correr(moe, monkeypatch, entero=True)
-    print(f"\nMOE LOTE sk94: filas 0..5 distintas contra la variante 0: {distintos} "
-          f"de {n} elementos; npp por variante {npps}")
+def test_marlin_filas_0_a_5_cambian_con_las_otras_filas(moe, monkeypatch):
+    """Guarda de por que ``--moe-entero`` es el criterio de «mismo texto»: con Marlin
+    la salida de las filas 0..5 cambia con el resto del lote en al menos uno de los
+    tamanos. Con lotes de 8 solos no cambio (16aa42e342, npp 864..928)."""
+    por_lote = {}
+    for filas in LOTES_MARLIN:
+        distintos, npps, n = _correr(moe, monkeypatch, False, filas)
+        por_lote[filas] = distintos
+        print(f"\nMOE LOTE marlin {filas} filas: filas 0..5 distintas contra la "
+              f"variante 0: {distintos} de {n} elementos; npp por variante {npps}")
+    assert any(max(d) > 0 for d in por_lote.values()), (
+        f"Marlin no cambio las filas 0..5 con ningun lote: {por_lote}")
+
+
+@pytest.mark.parametrize("filas", [8, 16])
+def test_sk94_filas_0_a_5_no_cambian(moe, monkeypatch, filas):
+    distintos, npps, n = _correr(moe, monkeypatch, True, filas)
+    print(f"\nMOE LOTE sk94 {filas} filas: filas 0..5 distintas contra la variante 0: "
+          f"{distintos} de {n} elementos; npp por variante {npps}")
     assert max(distintos) == 0

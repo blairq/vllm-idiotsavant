@@ -463,11 +463,21 @@ def _tensores(x) -> list[torch.Tensor]:
 
 def _plan(capas: dict, kv_cache_config, block_tables) -> list[tuple]:
     """[(gid, mamba, entera, nombre, tensores, kbs, nesp)] comprobando las formas."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        MambaSpec,
+        UniformTypeKVCacheSpecs,
+    )
 
     plan = []
     for gid, g in enumerate(kv_cache_config.kv_cache_groups):
         spec = g.kv_cache_spec
+        # un grupo de capas del mismo tipo viene envuelto: el tipo es el de adentro
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            spec = spec.first_spec
+        _estado.setdefault("tipos", {})
+        _estado["tipos"][type(spec).__name__] = (
+            _estado["tipos"].get(type(spec).__name__, 0) + len(g.layer_names))
         kbs = int(block_tables.kernel_block_sizes[gid])
         nkb = kv_cache_config.num_blocks * (spec.block_size // kbs)
         mamba = isinstance(spec, MambaSpec)
@@ -516,9 +526,10 @@ def estado_tronco(capas: dict, kv_cache_config, block_tables, seq_lens: torch.Te
         plan = _estado["plan"]
         # el dispositivo de los datos ("cuda:N" en la placa), sin llamar a CUDA
         log.info("[Q4 DIAG HUELLAS ESTADO] dispositivo %s paso %d: %d capas de "
-                 "atencion y %d de estado (mamba), ventana %d-%d",
+                 "atencion y %d de estado (mamba), ventana %d-%d (tipos de cache: %s)",
                  largo.device, paso_actual,
-                 sum(not m for _, m, *_ in plan), sum(m for _, m, *_ in plan), *v)
+                 sum(not m for _, m, *_ in plan), sum(m for _, m, *_ in plan), *v,
+                 _estado.get("tipos"))
     for r, n in enumerate(largo.tolist()):
         for gid, mamba, entera, nombre, ts, kbs, nesp in _estado["plan"]:
             tabla = block_tables.input_block_tables[gid][r]

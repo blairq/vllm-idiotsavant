@@ -895,7 +895,9 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
         fila[f"tg_{tipo}"] = round(r["tg"], 1) if r["tg"] else ""
         fila[f"tpp_{tipo}"] = round(r["tpp"], 2)
         fila[f"ms_paso_{tipo}"] = round(r["ms_paso"], 2) if r["ms_paso"] else ""
-        fila[f"hash_{tipo}"] = huella(r["ids"])
+        # una generacion cortada (tope de la bateria) no es la completa: el hash
+        # lleva la marca y ``igual-que`` no lo compara como si lo fuera
+        fila[f"hash_{tipo}"] = huella(r["ids"]) + (CORTADO if r["cortado"] else "")
         if tipo == "prosa":
             fila["_ids_prosa"] = r["ids"]
             adjunto(a, "prosa", json.dumps({"ids": r["ids"], "texto": r["texto"]}))
@@ -2205,16 +2207,23 @@ def fila_de_referencia(registro: pathlib.Path, clave: str) -> dict:
     return ref
 
 
+CORTADO = "~cortado"  # sufijo del hash de una generacion cortada por el tope
+
+
 def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     """Fila ``igual-que``: mismos textos generados (hash de prosa y de codigo) y la
-    misma consistencia que la corrida de referencia; MAL si algo difiere."""
+    misma consistencia que la corrida de referencia; MAL si algo difiere. Un hash de
+    una generacion cortada (``CORTADO``, de este lado o de la referencia) no se
+    compara: la fila es MAL y lo dice ("cortado, sin comparar"), no "distinto"."""
     pares = [(k, str(fila.get(k, "")), str(ref.get(k, "")))
              for k in ("hash_prosa", "hash_codigo", "no_argmax_300")]
-    ok = all(a == b for _, a, b in pares)
+    cortados = {k for k, a, b in pares if CORTADO in a or CORTADO in b}
+    ok = not cortados and all(a == b for _, a, b in pares)
     marca = "ok " if ok else "MAL"
     panel.anotar(f"igual-que    {marca} mismas respuestas que la corrida "
                  f"{ref.get('fecha')} ({ref.get('commit')}): "
-                 + ", ".join(f"{k} {a}{'' if a == b else f' (ref {b})'}"
+                 + ", ".join(f"{k} {a}" + (" (cortado, sin comparar)" if k in cortados
+                                          else "" if a == b else f" (ref {b})")
                              for k, a, b in pares))
     return ok
 
