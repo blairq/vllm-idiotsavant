@@ -149,12 +149,23 @@ def test_tau_grid_rows_and_identity(tmp_path, capsys):
     fr = FMT.leer_fragmento(tmp_path / "000001")
     fr["_numero"] = 1
     x = AD._posiciones_tau(fr, (1.0,))
-    pos, _ = AD.CV.posiciones(AD.CV.juntar([fr]))
-    cad = pos["origen"] != FMT.ORIGEN_BONO
+    d = AD.CV.juntar([fr])
+    pos, _ = AD.CV.posiciones(d)
+    nh = (d["hoja_tok"] >= 0).sum(1)
+    cad = (pos["origen"] != FMT.ORIGEN_BONO) & (pos["j"] < P - nh[pos["fila"]])
     ref = AD.CV.aceptacion({k: v[cad] for k, v in pos.items()},
                            pos["g_serv"][cad].astype(np.float32))
     np.testing.assert_allclose(x["acc"][:, 0], ref, rtol=1e-6)
+    np.testing.assert_allclose(x["servida"], ref, rtol=1e-6)
+    # the ceiling over the 16 bounds the served acceptance and q = delta
+    assert (x["suma_p"] >= x["servida"] - 1e-6).all()
+    assert (x["suma_p"] >= x["p_primero"] - 1e-6).all()
     assert "tau cadena esperada por paso (solo cadena, sin hojas" in out
+    assert AD.main([str(tmp_path), "--techo"]) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"v0 respuesta techo j0: \d+ posiciones; servida [0-9.]+; q = "
+                     r"delta en el primero \(su p\) [0-9.]+; techo sobre los 16 "
+                     r"[0-9.]+; argmax de p en el puesto del borrador 1 ", out), out
 
 
 def test_filtered_signals_are_what_sk101_reads():

@@ -945,7 +945,12 @@ def _posiciones_tau(fr: dict, taus) -> dict | None:
     aceptacion esperada sum min(p, q_tau) con cada tau (``CV.aceptacion``: la q del
     engine, g servida escalada por tau T, penalizaciones y filtros sobre s / T y la
     division por tau T despues) y si la cadena se acepto en j (j < ns - 1 - hoja
-    aceptada)."""
+    aceptada); solo los nodos que existen en la forma servida (la cadena tiene P -
+    hojas; la captura escribe nb = P). Para ``--techo``: sum p del Qwen4 en los 16
+    (por token), la p del primero del borrador (el de mayor q servida), la
+    aceptacion servida (tau registrada) y el puesto en el orden del borrador del
+    argmax de p entre los 16 (0 si no es seguro que sea el del vocabulario: max p
+    de los 16 < 1 - sum p)."""
     d = CV.juntar([fr])
     pos, _ = CV.posiciones(d)
     if not len(pos.get("p", ())):
@@ -954,17 +959,81 @@ def _posiciones_tau(fr: dict, taus) -> dict | None:
     bono = (d["hoja_origen"] == FMT.HOJA_BONO).any(1) if "hoja_origen" in d \
         else np.zeros(len(m), bool)
     tau_fila = m["ns"].astype(np.int64) - 1 - bono
-    cad = pos["origen"] != FMT.ORIGEN_BONO
+    nh = (d["hoja_tok"] >= 0).sum(1) if "hoja_tok" in d else np.zeros(len(m), int)
+    cad = (pos["origen"] != FMT.ORIGEN_BONO) & (pos["j"] < P - nh[pos["fila"]])
     pos = {k: v[cad] for k, v in pos.items()}
+    if not len(pos["p"]):
+        return None
     g = pos["g_serv"].astype(np.float32)
     acc = np.stack([CV.aceptacion({**pos, "tau": np.full(len(pos["tau"]), t,
                                                           np.float32)}, g)
                     for t in taus], 1)
+    # techo: p por token (la de la primera aparicion), orden del borrador por q
+    p = pos["p"].astype(np.float64)
+    c = pos["cand"]
+    p_tok = ((c[:, :, None] == c[:, None, :]) * p[:, None, :]).sum(-1)
+    lq = CV.log_q(pos, g)
+    orden = np.argsort(-np.where(np.isfinite(lq), lq, -np.inf), axis=1,
+                       kind="stable")
+    p_orden = np.take_along_axis(p_tok, orden, 1)
+    suma = p.sum(-1)
+    k_max = p_orden.argmax(1)
+    seguro = p_orden.max(1) > 1.0 - suma
     return {"version": pos["version"].astype(np.int64),
             "tramo": pos["tramo"].astype(np.int64),
             "j": pos["j"].astype(np.int64), "pedido": pos["pedido"],
             "acc": acc, "real": (pos["j"] < tau_fila[pos["fila"]]).astype(np.float64),
-            "tau_reg": pos["tau"].astype(np.float64)}
+            "tau_reg": pos["tau"].astype(np.float64),
+            "suma_p": suma, "p_primero": p_orden[:, 0],
+            "servida": CV.aceptacion(pos, g),
+            "puesto": np.where(seguro, k_max + 1, 0).astype(np.int64)}
+
+
+PUESTOS = (("1", 1, 1), ("2", 2, 2), ("3-4", 3, 4), ("5-16", 5, K))
+
+
+def techo(raiz: pathlib.Path) -> int:
+    """``--techo``: por version, tramo y j, en las posiciones de ``--tau``: sum p del
+    Qwen4 en los 16 (el maximo de sum min(p, q) con q libre sobre ellos), la p del
+    primero del borrador (q = delta en el primero), la aceptacion servida y donde
+    cae el argmax de p en el orden del borrador."""
+    partes = []
+    for dd in FMT.fragmentos(raiz):
+        fr = FMT.leer_fragmento(dd, x_otra_version=True)
+        fr["_numero"] = int(dd.name)
+        x = _posiciones_tau(fr, (1.0,))
+        if x is not None:
+            partes.append(x)
+    if not partes:
+        _fila(f"{raiz.name} techo MAL sin posiciones verificadas con T > 0")
+        return 1
+    d = {k: np.concatenate([p[k] for p in partes]) for k in partes[0]}
+    _fila(f"{raiz.name} techo: {len(d['j'])} posiciones verificadas de la cadena con "
+          f"T > 0; sum p en los 16 = lo maximo que da cualquier q sobre esos 16 "
+          f"(reordenar, lo que puede aprender una capa); 1 - sum p = lo que queda "
+          f"fuera de ellos (ninguna correccion de los 16 lo alcanza); el argmax de p "
+          f"cuenta como entre los 16 solo si su p supera 1 - sum p (si no, "
+          f"'sin saber')")
+    for v in np.unique(d["version"]):
+        for t in np.unique(d["tramo"]):
+            sel = (d["version"] == v) & (d["tramo"] == t)
+            pre = f"{raiz.name} v{v} {TRAMOS[min(int(t), len(TRAMOS) - 1)]}"
+            for j in range(P):
+                s = sel & (d["j"] == j)
+                n = int(s.sum())
+                if not n:
+                    continue
+                pu = d["puesto"][s]
+                reparto = ", ".join(
+                    f"{nom} {100.0 * ((pu >= a) & (pu <= b)).mean():.1f}%"
+                    for nom, a, b in PUESTOS)
+                _fila(f"{pre} techo j{j}: {n} posiciones; servida "
+                      f"{d['servida'][s].mean():.4f}; q = delta en el primero (su p) "
+                      f"{d['p_primero'][s].mean():.4f}; techo sobre los 16 "
+                      f"{d['suma_p'][s].mean():.4f}; argmax de p en el puesto del "
+                      f"borrador {reparto}, sin saber "
+                      f"{100.0 * (pu == 0).mean():.1f}%")
+    return 0
 
 
 def _cadena(a: np.ndarray) -> float:
@@ -1059,6 +1128,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tau", nargs="?", const=",".join(f"{t:g}" for t in TAUS),
                     help="rejilla de la temperatura del borrador (lista con comas; "
                          "sin valor: " + ",".join(f"{t:g}" for t in TAUS) + ")")
+    ap.add_argument("--techo", action="store_true",
+                    help="techo de una correccion sobre los 16 candidatos por tramo y "
+                         "posicion")
     a = ap.parse_args(argv)
     malos = 0
     for c in a.carpetas:
@@ -1068,8 +1140,11 @@ def main(argv: list[str] | None = None) -> int:
             _fila(f"{raiz.name} MAL sin fragmentos en {raiz}")
             malos += 1
             continue
-        if a.tau:
-            malos += rejilla_tau(raiz, [float(x) for x in a.tau.split(",")])
+        if a.tau or a.techo:
+            if a.tau:
+                malos += rejilla_tau(raiz, [float(x) for x in a.tau.split(",")])
+            if a.techo:
+                malos += techo(raiz)
             continue
         if a.politicas:
             malos += sum(politicas(raiz, t) for t in a.politicas)
