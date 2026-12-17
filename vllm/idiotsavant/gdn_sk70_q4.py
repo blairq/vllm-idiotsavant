@@ -91,6 +91,9 @@ def _placa(dev: torch.device, sk70: bool, filas: int, pedidos: int = 0) -> dict:
                 k97 = Kernel("sk97_gdn_arbol.cu", "sk97_gdn_arbol", warps=8)
                 k97.cargar()
                 d["k97"] = k97
+                from vllm.idiotsavant import arbol_runner_q4
+
+                arbol_runner_q4.instalar()
             # T = 1 va por el cuerpo de SK-70 (mas rapido; misma cuenta, mismos bits)
             k70 = Kernel("sk70_gdn_decode1.cu", "sk70_gdn_decode1", warps=8)
             k70.cargar()

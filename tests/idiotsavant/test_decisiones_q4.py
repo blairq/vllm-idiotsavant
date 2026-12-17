@@ -676,7 +676,7 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     for n in ARBOL_27B:
         texto = (py / f"{n}.py").read_text()
         copias = [c[0] for c in ARBOL_COPIAS.values()]
-        for nuevo in ("arbol_q4", "VLLM_Q4_ARBOL", *copias):
+        for nuevo in ("arbol_q4", "arbol_runner_q4", "VLLM_Q4_ARBOL", *copias):
             assert nuevo not in texto, (n, nuevo)
         kernels |= set(re.findall(r"(\w+)\.cu\b", texto))
     cambiados = _git("diff", "--name-only", ARBOL_BASE).split()
@@ -699,7 +699,7 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
             assert op == "equal" or all(x.startswith("//") for x in b[j1:j2]), nuevo
     gdn = (py / "gdn_sk70_q4.py").read_text()
     carga = gdn[gdn.index('d["arbol"] = arbol_q4.reservar('):]
-    assert re.match(r'd\["arbol"\] = arbol_q4\.reservar\(pedidos, dev\)\n'
+    assert re.match(r'd\["arbol"\] = arbol_q4\.reservar\(pedidos, dev, filas\)\n'
                     r' +if d\["arbol"\] is not None:\n +k97 = Kernel\("sk97_gdn_arbol',
                     carga)
     assert gdn.count("sk97_gdn_arbol") == 2
@@ -760,6 +760,12 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
             None, viejo, nuevo, autojunk=False).get_opcodes():
         assert op == "equal" or (op == "insert" and set(nuevo[j1:j2]) <= agregadas), (
             op, viejo[i1:i2], nuevo[j1:j2])
+    # el runner del arbol del Qwen4: instalado solo al cargar SK-97 (con la opcion) y
+    # sin pasar por opciones.py ni arbol_runner.py (los del 27B)
+    assert "arbol_runner_q4.instalar()" in carga.split("\n\n\n")[0]
+    runner = (py / "arbol_runner_q4.py").read_text()
+    assert re.search(r"def instalar\(\) -> None:\n    if not arbol_q4\.ACTIVO", runner)
+    assert "arbol_runner_q4" not in (py / "opciones.py").read_text()
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 81 |")]
     assert fila and "desactivada por defecto" in fila[0]
     assert "no romper el codigo que hace funcionar al 27b" in fila[0]

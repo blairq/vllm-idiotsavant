@@ -322,6 +322,13 @@ LLAVES = (
           "persistent_topk, que reparte los empates del corte por atomicAdd; "
           "DECISIONES 56 y 61)",
           "llave_determinismo_q4.revisar_qsa_topk", ("log", "panel")),
+    Llave("--arbol", "VLLM_Q4_ARBOL", "arbol",
+          "servir con VLLM_Q4_ARBOL=1 (arbol reducido del borrador, DECISIONES 81: "
+          "SK-97/98/99 y la expansion de QSA del arbol con sus buffers; sin hojas la "
+          "forma es la cadena y tiene que dar los mismos hashes que sin la opcion; "
+          "prende --gdn-sk71)",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"), pide=("gdn_sk71",),
+          modos=("dflash",)),
     Llave("--moe-generico", "VLLM_Q4_MOE_GENERICO", "moe_generico",
           "servir con VLLM_Q4_MOE_GENERICO=1 (a sabiendas: un MoE que no va por el "
           "propio del Qwen4 va por el de vLLM, orden por atomicAdd, no determinista; "
