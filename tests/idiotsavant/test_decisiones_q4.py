@@ -711,6 +711,42 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
                      cuerpo)
     i4 = _cuerpo((py / "ple_i4_q4.py").read_text(), "_arbol")
     assert re.search(r"a = arbol_q4\.placa\(dev\)\n +if a is None:\n +return \{\}", i4)
+    # QSA (sirve la cadena del Qwen4): una sola bifurcacion bajo la opcion en cada
+    # llamador; apagada, los mismos argumentos y la expansion de siempre
+    q4 = RAIZ / "vllm" / "models" / "qwen4_exp"
+    qsa = (q4 / "nvidia" / "ops" / "qsa.py").read_text()
+    sel = _cuerpo(qsa, "qsa_select_paged_tokens")
+    assert qsa.count("qsa_arbol_q4") == 3 and sel.count("qsa_arbol_q4") == 3
+    assert re.search(r"        if propio is None:\n            "
+                     r"expand_qsa_block_indices_cuda\(\n", sel)
+    assert sel.index("if propio is None:") < sel.index("qsa_arbol_q4.expandir(")
+    assert "propio: torch.Tensor | None = None," in sel
+    indexer = (q4 / "nvidia" / "indexer_qsa.py").read_text()
+    assert indexer.count("arbol_q4") == 2
+    assert "propio=arbol_q4.propio_qsa(q.device, q.shape[0])," in indexer
+    assert re.search(r"a = placa\(dev\)\n +return None if a is None else ",
+                     _cuerpo(arbol, "propio_qsa"))
+    assert re.search(r"if not activo\(\):\n +return None", _cuerpo(arbol, "placa"))
+    cache = (q4 / "common" / "qsa_cache.py").read_text()
+    assert cache.count("arbol_q4") == 5
+    assert "self.arbol_q4 = arbol_q4.activo()" in cache
+    assert "        if self.arbol_q4:  # [arbol del Qwen4]" in cache
+    # la expansion del arbol es la de siempre mas las lineas declaradas
+    viejo = _cuerpo(qsa, "_expand_qsa_indices_kernel").replace(
+        "_expand_qsa_indices_kernel", "_expandir_arbol_kernel").replace(
+        "token = tl.where(is_expanded, expanded, tail_start + tail_offset)",
+        "token = tl.where(is_expanded, expanded, cola)").splitlines()
+    nuevo = _cuerpo((py / "qsa_arbol_q4.py").read_text(),
+                    "_expandir_arbol_kernel").splitlines()
+    agregadas = {"    propio_ptr,", "    propio = tl.load(propio_ptr + row)",
+                 "    # [arbol] el token propio (la ultima de la cola) va a su ranura: "
+                 "la de su fila",
+                 "    cola = tl.where(tail_offset == tail_count - 1, propio, "
+                 "tail_start + tail_offset)"}
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            None, viejo, nuevo, autojunk=False).get_opcodes():
+        assert op == "equal" or (op == "insert" and set(nuevo[j1:j2]) <= agregadas), (
+            op, viejo[i1:i2], nuevo[j1:j2])
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 81 |")]
     assert fila and "desactivada por defecto" in fila[0]
     assert "no romper el codigo que hace funcionar al 27b" in fila[0]

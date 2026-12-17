@@ -599,6 +599,9 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         )
         max_requests = vllm_config.scheduler_config.max_num_seqs
         self.request_capacity = max_requests
+        from vllm.idiotsavant import arbol_q4
+
+        self.arbol_q4 = arbol_q4.activo()
         if not self.is_circular_buffer and self.compress_ratio != 1:
             max_k_work = (
                 max_tokens + (self.compress_ratio - 1) * max_requests
@@ -642,6 +645,13 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             k_work_metadata_buffer=k_work_metadata if build_k_work else None,
             request_capacity=request_capacity,
         )
+        if self.arbol_q4:  # [arbol del Qwen4] VLLM_Q4_ARBOL: base + profundidad
+            from vllm.idiotsavant import arbol_q4
+
+            arbol_q4.ajustar_qsa(
+                logical_positions.device, logical_positions,
+                slot_mapping
+                if self.is_circular_buffer or self.compress_ratio != 1 else None)
         return QSAForwardMetadata(
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=slot_mapping,

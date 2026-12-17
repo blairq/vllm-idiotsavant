@@ -39,6 +39,11 @@ class _Placa:
         self.camino = torch.arange(1, T + 1, **i32).repeat(pedidos, 1).contiguous()
         self.salto = torch.ones(filas, **i32)
         self.ventana = torch.arange(VEN, **i32).repeat(pedidos, 1).contiguous()
+        # QSA: fila - profundidad de cada fila del lote (0 en la cadena; > 0 en una
+        # hoja) y la ranura logica propia de cada fila (la posicion por fila que arma
+        # el metadato de QSA antes de restarle ``retro``)
+        self.retro = torch.zeros(filas, dtype=torch.int64, device=dev)
+        self.propio = torch.zeros(filas, dtype=torch.int64, device=dev)
 
 
 _placas: dict[int, _Placa] = {}
@@ -65,3 +70,51 @@ def placa(dev: torch.device) -> _Placa | None:
         raise RuntimeError("VLLM_Q4_ARBOL=1 pide VLLM_Q4_GDN_SK71=1 (SK-97 reserva "
                            "los buffers del arbol)")
     return p
+
+
+def ajustar_qsa(dev: torch.device, logical: torch.Tensor,
+                slots: torch.Tensor | None) -> None:
+    """Despues de armar el metadato de una cache lateral de QSA (posicion logica por
+    fila: base + fila): guarda esa posicion como la ranura propia de cada fila,
+    deja en ``logical`` base + profundidad y, con ``slots`` (anillo de claves crudas
+    o claves comprimidas), -1 en las hojas: una hoja no escribe el anillo ni cierra
+    grupo. Con ``retro`` en cero (la cadena) no cambia nada."""
+    a = placa(dev)
+    n = logical.shape[0]
+    a.propio[:n].copy_(logical)
+    r = a.retro[:n]
+    logical.sub_(r)
+    if slots is not None:
+        slots.masked_fill_(r > 0, -1)
+
+
+def propio_qsa(dev: torch.device, n: int) -> torch.Tensor | None:
+    """La ranura logica propia de las ``n`` filas para la expansion de QSA del arbol;
+    None sin la opcion (la expansion de siempre)."""
+    a = placa(dev)
+    return None if a is None else a.propio[:n]
+
+
+def forma(base: int, hojas: list[int], filas: int = T, ratio: int = 4) -> list[int]:
+    """Padres del arbol reducido de un pedido: la cadena 0..filas - len(hojas) - 1 y
+    una hoja por cada nodo de ``hojas`` (en orden de prioridad), al final de las filas.
+    ``base`` es la posicion de la fila 0 (el ancla). Se descarta la hoja que colgaria
+    de un nodo fuera de la cadena o cuya posicion (base + profundidad) cerraria un
+    grupo de ``ratio`` de QSA; las filas que quedan libres alargan la cadena."""
+    elegidas: list[int] = []
+    for d in hojas:
+        c = filas - len(elegidas) - 1  # largo de la cadena si se agrega esta hoja
+        # todas las hojas (las ya elegidas tambien) cuelgan de la cadena acortada y
+        # no de su ultimo nodo (eso seria alargar la cadena)
+        if (d >= 0 and (base + d + 2) % ratio
+                and all(x < c - 1 for x in [*elegidas, d])):
+            elegidas.append(d)
+    c = filas - len(elegidas)
+    return list(range(-1, c - 1)) + elegidas
+
+
+def profundidades(padre: list[int]) -> list[int]:
+    prof = [0] * len(padre)
+    for f, p in enumerate(padre):
+        prof[f] = 0 if p < 0 else prof[p] + 1
+    return prof

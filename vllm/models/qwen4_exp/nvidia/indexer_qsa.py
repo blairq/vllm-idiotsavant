@@ -224,6 +224,8 @@ class QSAIndexer(nn.Module):
                 return out
             return result
 
+        from vllm.idiotsavant import arbol_q4
+
         from .ops.qsa import (
             qsa_compress_groups_with_ratio,
             qsa_select_paged_tokens,
@@ -362,6 +364,7 @@ class QSAIndexer(nn.Module):
             self.token_topk,
             self.compress_ratio,
             out,
+            propio=arbol_q4.propio_qsa(q.device, q.shape[0]),
         )
         if _volcado.ACTIVO:  # [Q4 volcado] corre dentro del op opaco de QSA
             _volcado.registrar(self.layer_id, "qsa_ids", elegidos)
