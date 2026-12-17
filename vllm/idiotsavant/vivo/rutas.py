@@ -262,7 +262,11 @@ def _validar_corrector(cuerpo: dict) -> dict:
         if "cada" in cuerpo:
             o["cada"] = _entero(cuerpo["cada"], "cada", 1, 10 ** 6)
         return o
-    raise ValueError(f"accion {accion!r}: va cargar, usar, tope, descartado o medir")
+    if accion == "volcar":
+        # la captura liviana de la capa a disco ya (el panel, antes de bajar)
+        return {"tipo": "corrector", "accion": "volcar"}
+    raise ValueError(f"accion {accion!r}: va cargar, usar, tope, descartado, medir "
+                     "o volcar")
 
 
 def _validar_memoria(cuerpo: dict) -> dict:

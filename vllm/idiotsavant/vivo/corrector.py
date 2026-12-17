@@ -68,6 +68,7 @@ RANURAS = 3          # 0: ceros (g = 0); 1 y 2: de trabajo
 BLOQUE = 2048        # filas de cada uno de los dos bloques de la captura en la placa
 CIERRE_S = 60.0      # un bloque con filas se cierra a lo sumo a este tiempo
 _FIN = object()      # en la cola del escritor: vuelca lo pendiente y termina
+_VOLCAR = object()   # en la cola del escritor (con un Event): vuelca lo pendiente
 KD_P = 1 << (K * D - 1).bit_length()   # x de una posicion (K * D) en un bloque
 NPART = 16           # tramos del vocabulario del log sum exp de la captura
 HISTORIA_SERVICIO = 8  # versiones que entraron en servicio en ``capa_historia``
@@ -609,9 +610,13 @@ class Corrector:
             self.apag.fill_(0 if m["senales"] else 1)
             if self.cap is not None:
                 self.cap.activa, self.cap.cada = m["captura"], m["cada"]
+        elif accion == "volcar":
+            # solo el rango con la captura; en los otros no hay nada que volcar
+            if self.cap is not None and not self.cap.volcar():
+                return {"rechazo": "volcar: el escritor no termino a tiempo"}
         else:
             return {"rechazo": f"accion {accion!r}: va cargar, usar, tope, "
-                               "descartado o medir"}
+                               "descartado, medir o volcar"}
         return {"antes": antes, "despues": self.foto()}
 
     def _anotar_historia(self, que, version, prueba, ranura) -> None:
@@ -1220,16 +1225,33 @@ class CapturaLiviana:
         """Cierra el bloque en uso ya (lo que ``propuesto`` hace al llenarlo)."""
         self._cambiar()
 
-    def vaciar(self, espera: float = 10.0) -> None:
-        """Al bajar el engine (``Vivo.cerrar``, sin pasos en curso): el bloque abierto
-        al escritor y lo que el escritor tiene pendiente a disco, sin esperar a que
-        se llene ni a ``CIERRE_S``. Con trafico continuo no se llama."""
-        fin = time.monotonic() + espera
+    def _cerrar_abierto(self, fin: float) -> None:
         if self.base:
             # el otro bloque, libre (el escritor ya se lo llevo) para no descartarlo
             while not self.libre[1 - self.b] and time.monotonic() < fin:
                 time.sleep(0.01)
             self._cambiar()
+
+    def volcar(self, espera: float = 30.0) -> bool:
+        """La orden ``volcar`` (entre pasos, en el hilo del paso): el bloque abierto
+        y lo pendiente del escritor a disco ya, y espera a que esten escritos. La
+        pide el panel antes de bajar el engine (el SIGTERM al grupo no pasa por
+        ``atexit``). True: escrito."""
+        fin = time.monotonic() + espera
+        self._cerrar_abierto(fin)
+        listo = threading.Event()
+        try:
+            self.cola.put((_VOLCAR, listo), timeout=max(fin - time.monotonic(), 0.1))
+        except queue.Full:
+            return False
+        return listo.wait(max(fin - time.monotonic(), 0.1))
+
+    def vaciar(self, espera: float = 10.0) -> None:
+        """Al bajar el engine (``Vivo.cerrar``, sin pasos en curso): el bloque abierto
+        al escritor y lo que el escritor tiene pendiente a disco, sin esperar a que
+        se llene ni a ``CIERRE_S``. Con trafico continuo no se llama."""
+        fin = time.monotonic() + espera
+        self._cerrar_abierto(fin)
         try:
             self.cola.put(_FIN, timeout=max(fin - time.monotonic(), 0.1))
         except queue.Full:
@@ -1396,7 +1418,10 @@ class CapturaLiviana:
             except queue.Empty:
                 item = None
             final = item is _FIN
-            if final:
+            listo = None
+            if isinstance(item, tuple) and item[0] is _VOLCAR:
+                listo = item[1]
+            if final or listo is not None:
                 item = None
             if item is not None:
                 try:
@@ -1409,7 +1434,7 @@ class CapturaLiviana:
                 if f is not None:
                     pend.append(f)
                     n += len(f["meta"])
-            if n and (final or n >= F.FRAGMENTO_FILAS
+            if n and (final or listo is not None or n >= F.FRAGMENTO_FILAS
                       or time.monotonic() - ultimo > 600):
                 try:
                     self._escribir(pend)
@@ -1423,6 +1448,8 @@ class CapturaLiviana:
                     log.warning("[Q4 VIVO] corrector captura: rotar: %s", e)
                 pend, n = [], 0
                 ultimo = time.monotonic()
+            if listo is not None:
+                listo.set()
             if final:
                 return
 

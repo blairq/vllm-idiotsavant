@@ -1137,6 +1137,20 @@ PEDIDO_VIVO = "q4_vivo_pedido"
 PEDIDO_OPENCODE = 900_001
 
 
+def volcar_capa(s: Servidor, panel: Panel) -> None:
+    """Con ``--vivo-corrector``, despues de la bateria: la captura de la capa a disco
+    (``POST /vivo/corrector`` ``volcar``: el bloque abierto y lo pendiente del
+    escritor). El SIGTERM de ``bajar`` no pasa por el ``atexit`` del worker y sin
+    esto lo ultimo de la corrida no llega al disco."""
+    try:
+        r = s._post("/vivo/corrector", {"accion": "volcar"}, 60)
+        ok = not any("rechazo" in x for x in r.get("resultados") or [{}])
+        panel.anotar(f"vivo volcado {'ok ' if ok else 'MAL'} la captura de la capa a "
+                     f"disco antes de bajar ({len(r.get('resultados') or [])} rangos)")
+    except (OSError, ValueError) as e:
+        panel.anotar(f"vivo volcado MAL {type(e).__name__}: {e}")
+
+
 def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
     """``--muestreo opencode-corto`` (etapa T1 de DECISIONES 81): el prompt de codigo
     con el perfil ``PERFIL_CORTO``, ``SEMILLA_OPENCODE`` y hasta ``TOKENS_CORTO``
@@ -2594,6 +2608,8 @@ def main() -> None:
                 medir_banco_apartado(s, a, borrador)
             if referencia is not None:
                 comparar_respuestas(referencia, fila, panel)
+            if any(ll.sufijo == "vivo_corrector" for ll in llaves_q4.prendidas(a)):
+                volcar_capa(s, panel)
             if not a.ya_arriba:
                 revisar_jit(log, panel, a.jit_detalle)
             if not a.ya_arriba and (getattr(a, "borrador_penal", False)
