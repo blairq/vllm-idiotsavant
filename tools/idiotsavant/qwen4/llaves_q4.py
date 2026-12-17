@@ -49,7 +49,7 @@ CANDIDATA = {
                "gdn_sin_ceros", "gdn_sk71", "ar_att", "qsa_sig", "suma_slots",
                "router_m", "meta_sin_espera", "ar_ll", "lm_head_sk56b",
                "qsa_topk_estable", "ple_vram", "soltar_carga", "emb_p2p",
-               "ple_p2p", "borrador_penal", "borrador_filtros"),
+               "ple_p2p", "borrador_penal", "borrador_filtros", "topk_sk"),
     "modelo": "q4-w4r368-ple4",
     "huella": "789d3ac0b932",
     "lm_head": "int8rg",
@@ -395,7 +395,7 @@ LLAVES = (
           "upstream; top_k de 1 a 64, el resto por upstream), en la cadena y en el "
           "arbol; linea [Q4 TOPK SK-103] con las filas por ruta",
           "llave_arbol_q4.revisar_topk", ("log", "panel"),
-          pide=("gdn_sk71",), modos=("dflash",)),
+          pide=("gdn_sk71",)),
     Llave("--arbol-sin-aceptar", "VLLM_Q4_ARBOL_SIN_ACEPTAR", "arbol_sin_aceptar",
           "diagnostico: servir con VLLM_Q4_ARBOL_SIN_ACEPTAR=1 (las hojas de "
           "--arbol-hojas se calculan y escriben su KV y su anillo, pero ninguna se "

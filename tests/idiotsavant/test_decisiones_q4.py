@@ -859,3 +859,27 @@ def test_gdn_suelta_por_sk71():
     _hojas_piden_la_suelta()
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 82 |")]
     assert fila and "desactivada por defecto" in fila[0]
+
+
+def test_topk_sk103_en_la_candidata():
+    """Fila 83 (17-12): ``--topk-sk`` en la candidata; ``VLLM_Q4_TOPK_SK`` desactivada
+    por defecto en el codigo y el instalador sale sin ella; el top-k/top-p de upstream
+    sin tocar; lo que no entra (top_k fuera de 1..64, menos de 8 filas, no fp32) va
+    entero a upstream."""
+    assert "topk_sk" in llaves_q4.CANDIDATA["llaves"]
+    sk = (RAIZ / "vllm" / "idiotsavant" / "topk_sk103_q4.py").read_text()
+    assert 'ACTIVO = os.environ.get("VLLM_Q4_TOPK_SK", "0") == "1"' in sk
+    assert "if not ACTIVO or _instalado:\n        return" in _cuerpo(sk, "instalar")
+    assert re.search(r"^KMAX = 64\b", sk, re.M) and re.search(r"^FILAS_MIN = 8\b", sk,
+                                                             re.M)
+    alcance = _cuerpo(sk, "en_alcance")
+    for cond in ("logits.dtype == torch.float32", "logits.shape[0] >= FILAS_MIN",
+                 "(k_np > 0).all()", "(k_np <= KMAX).all()"):
+        assert cond in alcance, cond
+    assert "sst.apply_top_k_top_p(logits, top_k, top_p)" in _cuerpo(sk, "instalar")
+    assert not _git("diff", "--name-only", ARBOL_BASE, "--",
+                    "vllm/v1/sample/ops/topk_topp_sampler.py",
+                    "vllm/v1/sample/ops/topk_topp_triton.py",
+                    "vllm/v1/worker/gpu/sample/states.py").split()
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 83 |")]
+    assert fila and "desactivada por defecto" in fila[0]
