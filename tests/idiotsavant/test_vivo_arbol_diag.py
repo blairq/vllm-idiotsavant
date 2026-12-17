@@ -132,6 +132,31 @@ def test_policies_run_and_the_control_closes(tmp_path, capsys):
                      r"que llego j4 [0-9.]+ \(\d+ de \d+\); j5 ", out), out
 
 
+def test_tau_grid_rows_and_identity(tmp_path, capsys):
+    """``--tau``: rows per version, segment and position with sum min(p, q_tau) for
+    every tau, the best one with its gain against 1, the control against the real
+    acceptance and the expected chain per step; at tau = 1 the expected acceptance
+    is the one ``CV.aceptacion`` gives with the registered tau (1 here)."""
+    FMT.escribir_fragmento(tmp_path, 1, _tree_fragment(400, 0))
+    assert AD.main([str(tmp_path), "--tau", "0.5,1"]) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"tau: \d+ posiciones verificadas de la cadena con T > 0 .*"
+                     r"distinta de 1 en 0\); taus 0.5, 1; limites", out), out
+    m = re.search(r"v0 respuesta tau j0: (\d+) posiciones; sum min\(p, q_tau\) "
+                  r"0.5=([0-9.]+) 1=([0-9.]+); mejor tau (\S+) ganancia contra 1 "
+                  r"\S+.*; control tau 1 contra la aceptada real ([0-9.]+)", out)
+    assert m and int(m.group(1)) > 0, out
+    fr = FMT.leer_fragmento(tmp_path / "000001")
+    fr["_numero"] = 1
+    x = AD._posiciones_tau(fr, (1.0,))
+    pos, _ = AD.CV.posiciones(AD.CV.juntar([fr]))
+    cad = pos["origen"] != FMT.ORIGEN_BONO
+    ref = AD.CV.aceptacion({k: v[cad] for k, v in pos.items()},
+                           pos["g_serv"][cad].astype(np.float32))
+    np.testing.assert_allclose(x["acc"][:, 0], ref, rtol=1e-6)
+    assert "tau cadena esperada por paso (solo cadena, sin hojas" in out
+
+
 def test_filtered_signals_are_what_sk101_reads():
     """(c'): without draft filters or penalties the filtered signals equal the read
     ones; with a min_p that leaves only the top candidate, p1 / m1 are 1 where the

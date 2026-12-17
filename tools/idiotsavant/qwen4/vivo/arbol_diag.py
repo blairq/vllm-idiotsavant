@@ -936,6 +936,116 @@ def valor_politicas(AQ, d: dict, nombre: str, tramo_nom: str, etiqueta: str) -> 
               f"hojas en el corte {dif:+.4f} por paso")
 
 
+TAUS = (0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1)
+
+
+def _posiciones_tau(fr: dict, taus) -> dict | None:
+    """Por posicion verificada del grupo vivo con T > 0 (``CV.posiciones``) de la
+    cadena (fuera las filas de la hoja aceptada): version, tramo, j, pedido, la
+    aceptacion esperada sum min(p, q_tau) con cada tau (``CV.aceptacion``: la q del
+    engine, g servida escalada por tau T, penalizaciones y filtros sobre s / T y la
+    division por tau T despues) y si la cadena se acepto en j (j < ns - 1 - hoja
+    aceptada)."""
+    d = CV.juntar([fr])
+    pos, _ = CV.posiciones(d)
+    if not len(pos.get("p", ())):
+        return None
+    m = d["meta"]
+    bono = (d["hoja_origen"] == FMT.HOJA_BONO).any(1) if "hoja_origen" in d \
+        else np.zeros(len(m), bool)
+    tau_fila = m["ns"].astype(np.int64) - 1 - bono
+    cad = pos["origen"] != FMT.ORIGEN_BONO
+    pos = {k: v[cad] for k, v in pos.items()}
+    g = pos["g_serv"].astype(np.float32)
+    acc = np.stack([CV.aceptacion({**pos, "tau": np.full(len(pos["tau"]), t,
+                                                          np.float32)}, g)
+                    for t in taus], 1)
+    return {"version": pos["version"].astype(np.int64),
+            "tramo": pos["tramo"].astype(np.int64),
+            "j": pos["j"].astype(np.int64), "pedido": pos["pedido"],
+            "acc": acc, "real": (pos["j"] < tau_fila[pos["fila"]]).astype(np.float64),
+            "tau_reg": pos["tau"].astype(np.float64)}
+
+
+def _cadena(a: np.ndarray) -> float:
+    """Cadena esperada por paso con tasas condicionales a_j: 1 + sum prod a_<=k."""
+    return 1.0 + float(np.cumprod(a).sum())
+
+
+def rejilla_tau(raiz: pathlib.Path, taus) -> int:
+    """``--tau``: por version, tramo y j, sum min(p, q_tau) medio en las posiciones
+    verificadas para cada tau (absoluta: reemplaza la registrada), el tau que la
+    maximiza con su ganancia contra tau = 1 (IC por pedido) y la cadena esperada por
+    paso con esas tasas; control con tau = 1 contra la aceptacion real de la cadena
+    en las mismas posiciones."""
+    taus = tuple(taus)
+    if 1.0 not in taus:
+        taus = tuple(sorted(taus + (1.0,)))
+    i1 = taus.index(1.0)
+    partes = []
+    for dd in FMT.fragmentos(raiz):
+        fr = FMT.leer_fragmento(dd, x_otra_version=True)
+        fr["_numero"] = int(dd.name)
+        x = _posiciones_tau(fr, taus)
+        if x is not None:
+            partes.append(x)
+    if not partes:
+        _fila(f"{raiz.name} tau MAL sin posiciones verificadas con T > 0")
+        return 1
+    d = {k: np.concatenate([p[k] for p in partes]) for k in partes[0]}
+    otra = int((np.abs(d["tau_reg"] - 1.0) > 1e-6).sum())
+    _fila(f"{raiz.name} tau: {len(d['j'])} posiciones verificadas de la cadena con "
+          f"T > 0 (grupo vivo; la tau registrada distinta de 1 en {otra}); taus "
+          + ", ".join(f"{t:g}" for t in taus) + "; limites: (1) solo los 16 "
+          "candidatos: la q del borrador solo pone masa en ellos, asi que la suma "
+          "sobre los 16 es la aceptacion entera si la p capturada es la del Qwen4 "
+          "en todo el vocabulario (lo dice el control con tau 1); un token repetido "
+          "entre los 16 cuenta la q de su primera aparicion sola (subestima, mas "
+          "con tau alto, que reparte q entre mas filas); (2) solo las posiciones "
+          "alcanzadas con la tau servida: tasas condicionales, el reparto de las "
+          "posiciones que llegan a j cambiaria con otra tau")
+    malos = 0
+    for v in np.unique(d["version"]):
+        for t in np.unique(d["tramo"]):
+            sel = (d["version"] == v) & (d["tramo"] == t)
+            if not sel.any():
+                continue
+            pre = f"{raiz.name} v{v} {TRAMOS[min(int(t), len(TRAMOS) - 1)]}"
+            medias = np.zeros((P, len(taus)))
+            reales = np.zeros(P)
+            for j in range(P):
+                s = sel & (d["j"] == j)
+                n = int(s.sum())
+                if not n:
+                    medias[j] = np.nan
+                    reales[j] = np.nan
+                    continue
+                medias[j] = d["acc"][s].mean(0)
+                reales[j] = d["real"][s].mean()
+                ped = d["pedido"][s]
+                # control: con tau = 1 la esperada contra la aceptada real
+                dif = d["acc"][s, i1] - d["real"][s]
+                ic = _media_ic(dif, ped)
+                k = int(np.argmax(medias[j]))
+                _fila(f"{pre} tau j{j}: {n} posiciones; sum min(p, q_tau) "
+                      + " ".join(f"{tt:g}={medias[j, i]:.4f}"
+                                 for i, tt in enumerate(taus))
+                      + f"; mejor tau {taus[k]:g} ganancia contra 1 "
+                      + _media_ic(d["acc"][s, k] - d["acc"][s, i1], ped)
+                      + f"; control tau 1 contra la aceptada real {reales[j]:.4f}: "
+                        f"esperada menos real {ic}")
+            ok = np.isfinite(medias).all(1)
+            nok = int(np.argmin(ok)) if not ok.all() else P
+            mej = np.nanmax(medias[:nok], 1) if nok else np.zeros(0)
+            _fila(f"{pre} tau cadena esperada por paso (solo cadena, sin hojas; "
+                  f"posiciones 0..{nok - 1}): "
+                  + " ".join(f"{tt:g}={_cadena(medias[:nok, i]):.3f}"
+                             for i, tt in enumerate(taus))
+                  + f"; con el mejor tau de cada posicion {_cadena(mej):.3f}; con "
+                    f"las tasas reales {_cadena(reales[:nok]):.3f}")
+    return malos
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("carpetas", nargs="+")
@@ -946,6 +1056,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="en ese tramo (repetible): f de j0 y j1 por tramo fino de la "
                          "p1 leida y de la cruda, y el valor fuera de linea de otras "
                          "politicas de la forma")
+    ap.add_argument("--tau", nargs="?", const=",".join(f"{t:g}" for t in TAUS),
+                    help="rejilla de la temperatura del borrador (lista con comas; "
+                         "sin valor: " + ",".join(f"{t:g}" for t in TAUS) + ")")
     a = ap.parse_args(argv)
     malos = 0
     for c in a.carpetas:
@@ -954,6 +1067,9 @@ def main(argv: list[str] | None = None) -> int:
         if not frs:
             _fila(f"{raiz.name} MAL sin fragmentos en {raiz}")
             malos += 1
+            continue
+        if a.tau:
+            malos += rejilla_tau(raiz, [float(x) for x in a.tau.split(",")])
             continue
         if a.politicas:
             malos += sum(politicas(raiz, t) for t in a.politicas)
