@@ -49,15 +49,19 @@ def _modulos():
 
 def _filas(gen, cfg):
     """[R, V] fp32: ruido + picos (los que sobreviven al min_p), / temperatura, y el
-    min_p de upstream. ``cfg`` por fila: (temp, min_p, picos, en_b0, tope)."""
+    min_p de upstream. ``cfg`` por fila: (temp, min_p, picos, en_b0, tope, mayor_b0);
+    con ``mayor_b0`` el mayor de la fila va en el primer bloque (como en el modelo: con
+    min_p el primer bloque suele tener un solo sobreviviente, el mas probable)."""
     x = torch.randn(R, V, generator=gen, device=DEV) * 2.5
-    for r, (temp, _, picos, en_b0, tope) in enumerate(cfg):
+    for r, (temp, _, picos, en_b0, tope, mayor_b0) in enumerate(cfg):
         n0 = int(round(picos * en_b0))
         pos = torch.cat([
             torch.randint(0, B0, (n0,), generator=gen, device=DEV),
             torch.randint(B0, V, (picos - n0,), generator=gen, device=DEV)])
         val = tope - torch.rand(picos, generator=gen, device=DEV) * 2.0
         x[r, pos] = val
+        if mayor_b0:
+            x[r, torch.randint(0, B0, (1,), generator=gen, device=DEV)] = tope + 0.5
         x[r] /= temp
     _, _, apply_min_p = _modulos()
     mp = torch.tensor([c[1] for c in cfg], dtype=torch.float32, device=DEV)
@@ -89,7 +93,7 @@ def test_misma_mascara_al_azar():
     """300 lotes de 8 filas: la mascara de SK-103 es la de upstream, bit a bit."""
     gen = torch.Generator(device=DEV).manual_seed(20261217)
     rng = np.random.default_rng(20261217)
-    vistas = {}
+    vistas, con_min_p = {}, {}
     malas = []
     for lote in range(300):
         cfg = []
@@ -97,8 +101,9 @@ def test_misma_mascara_al_azar():
             cfg.append((float(rng.choice([0.35, 0.7, 1.0])),
                         float(rng.choice([0.08, 0.06, 0.02, 0.0], p=[.4, .3, .2, .1])),
                         int(rng.integers(1, 16)),
-                        float(rng.choice([0.0, 0.3, 1.0])),
-                        float(rng.uniform(8.0, 40.0))))
+                        float(rng.choice([0.0, 0.0, 0.0, 0.3, 1.0])),
+                        float(rng.uniform(8.0, 40.0)),
+                        bool(rng.random() < 0.85)))
         x = _filas(gen, cfg)
         # 100: sobre el tope, la fila va a upstream con su k (ruta 0)
         k = torch.tensor(rng.choice([1, 5, 20, 40, 64, 100], size=R,
@@ -114,15 +119,23 @@ def test_misma_mascara_al_azar():
                                             rng.uniform(0.3, 0.999)])))
         p = torch.tensor(ps, dtype=torch.float32, device=DEV)
         distintas, rutas, _, _ = _comparar(x, k, p)
-        for ru in rutas:
+        kl = k.tolist()
+        for r, ru in enumerate(rutas):
             vistas[ru] = vistas.get(ru, 0) + 1
+            if cfg[r][1] > 0 and ps[r] < 1.0 and kl[r] <= 64:
+                con_min_p[ru] = con_min_p.get(ru, 0) + 1
         if distintas:
             malas.append((lote, distintas, [rutas[r] for r in distintas],
                           [cfg[r] for r in distintas], [ps[r] for r in distintas]))
-    print(f"rutas por fila: {sorted(vistas.items())}")
-    assert not malas, f"mascara distinta de upstream: {malas[:5]}"
-    for ru in (0, 1, 4):
-        assert vistas.get(ru, 0) > 0, f"ruta {ru} sin ejercitar: {vistas}"
+    resumen = (f"rutas por fila: {sorted(vistas.items())}; con min_p, p < 1 y "
+               f"k <= 64: {sorted(con_min_p.items())}")
+    assert not malas, f"mascara distinta de upstream: {malas[:5]}; {resumen}"
+    for ru in (0, 1, 4, 5):
+        assert vistas.get(ru, 0) > 0, f"ruta {ru} sin ejercitar: {resumen}"
+    assert vistas.get(3, 0) == 0, resumen
+    # la biseccion sobre todo el vocabulario propia, en la mayoria de las filas con
+    # min_p (en el modelo, 81 %)
+    assert con_min_p.get(5, 0) * 2 > sum(con_min_p.values()), resumen
 
 
 def _fila(pos, val):
@@ -147,9 +160,9 @@ def test_rutas_construidas():
         # 4: 12 sobrevivientes en un mismo bloque (la suma del bloque en su orden)
         (_fila(list(range(40000, 40012)),
                (L - torch.linspace(0, 2.4, 12)).tolist()), 20, 0.9, 4),
-        # 3: el mayor solo en el primer bloque: max_sample = el, ninguno atipico, la
-        # biseccion sobre todo el vocabulario (upstream sin top-k)
-        (_fila([100, 20000, 90000, 150000, 240000], empates), 20, 0.6, 3),
+        # 5: el mayor solo en el primer bloque: max_sample = el, ninguno atipico, la
+        # biseccion sobre todo el vocabulario (propia, solo los bloques con finitos)
+        (_fila([100, 20000, 90000, 150000, 240000], empates), 20, 0.6, 5),
         # 2: exp desborda (nada en el primer bloque: max_sample = 0, logits > 88)
         (_fila([20000, 30000, 40000], [100.0, 99.0, 98.5]), 20, 0.95, 2),
         # 1: p = 1

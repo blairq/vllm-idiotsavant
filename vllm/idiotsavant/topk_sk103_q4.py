@@ -32,8 +32,11 @@ sumo 12 (16) valores: con top_k 20 es siempre ese caso. Aca, por fila:
     mascara (su pivote sale NaN): la fila no cambia; si la masa atipica supera p, la
     biseccion de upstream sobre el buffer de atipicos (su mismo codigo) y la pasada
     final (mayor que el pivote y los empates en orden de vocabulario) sobre los finitos;
-    si no (la biseccion sobre todo el vocabulario), upstream con k = vocabulario (la
-    busqueda de top-k de esa fila no cambia nada) y su p.
+    si no, la biseccion de upstream sobre todo el vocabulario, recorriendo solo los
+    bloques con algun finito (los vacios no cambian ninguna cuenta: ver el
+    comentario en el kernel), y la misma pasada final. Con min_p el primer bloque
+    suele tener un solo sobreviviente: media = el, desvio 0, el pivote atipico es
+    su logit y, si es el mayor, no hay atipicos (17-12: 81 % de las filas).
 - al final, ``apply_top_k_top_p_triton`` de upstream con k = vocabulario y p = 1 en
   las filas resueltas (no hace nada en ellas) y lo de cada fila en las demas.
 
@@ -83,7 +86,9 @@ NUM_WARPS = 8
 FILAS_MIN = 8  # con menos filas upstream va por la version de torch (sort)
 INFORME = 256  # llamadas entre lineas del contador (cada una lee la placa)
 # rutas por fila (``ruta``): las cuenta la linea [Q4 TOPK SK-103]
-RUTAS = ("upstream", "sin_top_p", "desborde", "upstream_p", "propia")
+# 3 (upstream con k = vocabulario) ya no se usa: la biseccion sobre todo el
+# vocabulario es la 5
+RUTAS = ("upstream", "sin_top_p", "desborde", "upstream_p", "propia", "propia_vocab")
 
 _compilados: dict = {}
 _tablas: dict = {}
@@ -222,7 +227,8 @@ def _sk103_atipicos(LOGITS, LOGITS_STRIDE_0, K, P, TCNT, TRARA, B0, PEXP, POUT, 
 def _sk103_resolver(LOGITS, LOGITS_STRIDE_0, K, P, KUP, PUP, RUTA, CUENTA, TMAX, TMIN,
                     TCNT, TRARA, FPOS, FVAL, B0, PEXP, POUT, COUT, OVAL, BUF, TABLE,
                     VOCAB_SIZE: tl.constexpr, NT: tl.constexpr, NT_P2: tl.constexpr,
-                    KMAX_: tl.constexpr, BLOCK_SIZE_TRUNC: tl.constexpr,
+                    KMAX_: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+                    BLOCK_SIZE_TRUNC: tl.constexpr,
                     HAS_P: tl.constexpr, MASK_VALUE: tl.constexpr):
     row_id = tl.program_id(0)
     en, k, p = _alcance(row_id, K, P, TCNT, TRARA, NT, NT_P2, KMAX_, HAS_P)
@@ -261,11 +267,17 @@ def _sk103_resolver(LOGITS, LOGITS_STRIDE_0, K, P, KUP, PUP, RUTA, CUENTA, TMAX,
                     num_outliers += tl.load(COUT + row_id * NT + t).to(tl.uint32)
                 max_range = tl.exp(max_logit - max_sample) / sum_exp_logits
                 min_range = tl.exp(min_logit - max_sample) / sum_exp_logits
+                jj = tl.arange(0, KMAX_)
+                LOGITS_ROW = LOGITS + row_id.to(tl.int64) * LOGITS_STRIDE_0
+                p_pivot = 1.0
+                num_iters = 0
+                min_larger_prob = 1.0
+                num_min_larger = tl.zeros((), dtype=tl.uint32)
+                p_pivots_sum = 0.0
+                p_up = 1.0
                 if sum_outlier_probs > p:
                     ruta = 4
-                    p_up = 1.0
                     BUFFER_ROW = BUF + row_id * BLOCK_SIZE_TRUNC
-                    jj = tl.arange(0, KMAX_)
                     off = 0
                     for t in range(NT):
                         c = tl.load(COUT + row_id * NT + t)
@@ -276,11 +288,6 @@ def _sk103_resolver(LOGITS, LOGITS_STRIDE_0, K, P, KUP, PUP, RUTA, CUENTA, TMAX,
                     tl.debug_barrier()
 
                     # --- de upstream (top-p solo, rama de atipicos), tal cual ---
-                    p_pivot = 1.0
-                    num_iters = 0
-                    min_larger_prob = 1.0
-                    num_min_larger = tl.zeros((), dtype=tl.uint32)
-                    p_pivots_sum = 0.0
                     min_range = outlier_prob
                     search_range = tl.cast(num_outliers, tl.int32)
                     search_iters = tl.cast(
@@ -330,49 +337,113 @@ def _sk103_resolver(LOGITS, LOGITS_STRIDE_0, K, P, KUP, PUP, RUTA, CUENTA, TMAX,
                             num_min_larger = num_min_larger_0
                             p_pivots_sum = p_pivots_sum_0
                             found_pivot = 1
-                    duplicate_logit = (
-                        tl.log(min_larger_prob * sum_exp_logits) + max_sample
-                    )
-                    num_duplicate_logit = num_min_larger
-                    num_keep = num_duplicate_logit - tl.cast(
-                        (p_pivots_sum - p) / min_larger_prob, tl.uint32
-                    )
-                    num_kept = tl.zeros((), dtype=tl.uint32)
-                    final_pivot = tl.log(p_pivot * sum_exp_logits) + max_sample
-                    # --- pasada final de upstream, solo sobre los finitos (los -inf
-                    # quedan -inf) y en orden de vocabulario ---
-                    if final_pivot < max_logit:
-                        if final_pivot != -float("inf"):
-                            LOGITS_ROW = LOGITS + row_id.to(tl.int64) * LOGITS_STRIDE_0
-                            for t in range(NT):
-                                c = tl.load(TCNT + row_id * NT + t)
-                                m = jj < c
-                                o = (row_id * NT + t) * KMAX_ + jj
-                                logits_blk = tl.load(FVAL + o, mask=m,
-                                                     other=-float("inf"))
-                                pos = tl.load(FPOS + o, mask=m, other=0)
-                                keep_mask = (logits_blk > final_pivot) & m
-                                if num_keep < num_duplicate_logit:
-                                    duplicate_mask = (
-                                        tl.abs(logits_blk - duplicate_logit) < 1e-9
-                                    ) & m
-                                    duplicate_count = (
-                                        tl.cumsum(duplicate_mask) + num_kept
-                                    )
-                                    duplicate_keep_mask = (
-                                        duplicate_count <= num_keep
-                                    ) & duplicate_mask
-                                    duplicate_remove_mask = (
-                                        duplicate_mask & ~duplicate_keep_mask
-                                    )
-                                    num_kept += tl.sum(duplicate_keep_mask)
-                                    keep_mask = keep_mask & (~duplicate_remove_mask)
-                                tl.store(LOGITS_ROW + pos,
-                                         tl.full([KMAX_], MASK_VALUE, tl.float32),
-                                         mask=m & ~keep_mask)
                 else:
-                    # la biseccion sobre todo el vocabulario: upstream, sin top-k
-                    ruta = 3
+                    # --- de upstream (top-p solo, biseccion sobre todo el vocabulario
+                    # con el buffer de probs completo), solo en los bloques con algun
+                    # finito: en uno sin finitos todas las probs son 0, ninguna supera
+                    # el pivote (>= min_range >= 0), suma 0,0 exacto y su minimo es el
+                    # centinela 1,0, que no cambia (min_larger_0 <= 1). Bloque con 1 o
+                    # 2 finitos: la suma del bloque es la de esos 1 o 2 (sumar ceros
+                    # es exacto y a + b no depende del orden), con los finitos
+                    # compactados; con 3 o mas, el bloque entero con el codigo de
+                    # upstream (su misma reduccion) ---
+                    ruta = 5
+                    found_pivot = 0
+                    while found_pivot == 0:
+                        p_pivot_0 = (max_range - min_range) * 0.5 + min_range
+                        p_pivots_sum_0 = 0.0
+                        min_larger_0 = 1.0
+                        num_min_larger_0 = tl.zeros((), dtype=tl.uint32)
+                        for t in range(NT):
+                            c = tl.load(TCNT + row_id * NT + t)
+                            if c >= 3:
+                                offs_n = t * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                                mask_n = offs_n < VOCAB_SIZE
+                                probs_blk = tl.load(LOGITS_ROW + offs_n, mask=mask_n,
+                                                    other=-float("inf"))
+                                probs_blk = tl.exp(probs_blk - max_sample)
+                                probs_blk = probs_blk / sum_exp_logits
+                                above_0 = probs_blk > p_pivot_0
+                                p_pivots_sum_0 += tl.sum(probs_blk * above_0)
+                                min_larger_0, num_min_larger_0 = (
+                                    _update_min_larger_stats(
+                                        probs_blk,
+                                        above_0,
+                                        min_larger_0,
+                                        num_min_larger_0,
+                                        1.0,
+                                    )
+                                )
+                            elif c > 0:
+                                probs_c = tl.load(
+                                    FVAL + (row_id * NT + t) * KMAX_ + jj,
+                                    mask=jj < c, other=-float("inf"))
+                                probs_c = tl.exp(probs_c - max_sample)
+                                probs_c = probs_c / sum_exp_logits
+                                above_c = probs_c > p_pivot_0
+                                p_pivots_sum_0 += tl.sum(probs_c * above_c)
+                                min_larger_0, num_min_larger_0 = (
+                                    _update_min_larger_stats(
+                                        probs_c,
+                                        above_c,
+                                        min_larger_0,
+                                        num_min_larger_0,
+                                        1.0,
+                                    )
+                                )
+                        if (
+                            p_pivots_sum_0 >= p
+                            and p_pivots_sum_0 - (min_larger_0 * num_min_larger_0) < p
+                        ):
+                            p_pivot = p_pivot_0
+                            min_larger_prob = min_larger_0
+                            num_min_larger = num_min_larger_0
+                            p_pivots_sum = p_pivots_sum_0
+                            found_pivot = 1
+                        if p_pivots_sum_0 > p:
+                            min_range = p_pivot_0
+                        elif p_pivots_sum_0 < p:
+                            max_range = p_pivot_0
+                        num_iters += 1
+                        if (max_range - min_range) < 1e-9 or num_iters >= 18:
+                            p_pivot = (max_range + min_range) / 2.0
+                            min_larger_prob = min_larger_0
+                            num_min_larger = num_min_larger_0
+                            p_pivots_sum = p_pivots_sum_0
+                            found_pivot = 1
+                duplicate_logit = tl.log(min_larger_prob * sum_exp_logits) + max_sample
+                num_duplicate_logit = num_min_larger
+                num_keep = num_duplicate_logit - tl.cast(
+                    (p_pivots_sum - p) / min_larger_prob, tl.uint32
+                )
+                num_kept = tl.zeros((), dtype=tl.uint32)
+                final_pivot = tl.log(p_pivot * sum_exp_logits) + max_sample
+                # --- pasada final de upstream, solo sobre los finitos (los -inf
+                # quedan -inf) y en orden de vocabulario ---
+                if (final_pivot < max_logit) & (final_pivot != -float("inf")):
+                    for t in range(NT):
+                        c = tl.load(TCNT + row_id * NT + t)
+                        m = jj < c
+                        o = (row_id * NT + t) * KMAX_ + jj
+                        logits_blk = tl.load(FVAL + o, mask=m, other=-float("inf"))
+                        pos = tl.load(FPOS + o, mask=m, other=0)
+                        keep_mask = (logits_blk > final_pivot) & m
+                        if num_keep < num_duplicate_logit:
+                            duplicate_mask = (
+                                tl.abs(logits_blk - duplicate_logit) < 1e-9
+                            ) & m
+                            duplicate_count = tl.cumsum(duplicate_mask) + num_kept
+                            duplicate_keep_mask = (
+                                duplicate_count <= num_keep
+                            ) & duplicate_mask
+                            duplicate_remove_mask = (
+                                duplicate_mask & ~duplicate_keep_mask
+                            )
+                            num_kept += tl.sum(duplicate_keep_mask)
+                            keep_mask = keep_mask & (~duplicate_remove_mask)
+                        tl.store(LOGITS_ROW + pos,
+                                 tl.full([KMAX_], MASK_VALUE, tl.float32),
+                                 mask=m & ~keep_mask)
         else:
             ruta = 1
             p_up = 1.0
@@ -460,7 +531,7 @@ def aplicar(logits: torch.Tensor, k: torch.Tensor,
         rutas(dev), e["tmax"], e["tmin"], e["tcnt"], e["trara"], e["fpos"], e["fval"],
         e["b0"], e["pexp"], e["pout"], e["cout"], e["oval"], e["buf"], tabla,
         VOCAB_SIZE=V, NT=NT, NT_P2=NT_P2, KMAX_=KMAX,
-        BLOCK_SIZE_TRUNC=BLOCK_SIZE_TRUNC, HAS_P=pp is not None,
+        BLOCK_SIZE=BLOCK_SIZE, BLOCK_SIZE_TRUNC=BLOCK_SIZE_TRUNC, HAS_P=pp is not None,
         MASK_VALUE=float("-inf"), num_warps=NUM_WARPS)
     return apply_top_k_top_p_triton(logits, e["kup"][:R],
                                     e["pup"][:R] if pp is not None else None)
