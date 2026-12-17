@@ -251,6 +251,8 @@ def preparar(modulo: torch.nn.Module) -> None:
             raise RuntimeError(
                 "VLLM_Q4_DIAG_HUELLAS_CAPAS=1 sin VLLM_Q4_DIAG_HUELLAS=1")
         etapas = ["lect_att", "att", "lect_moe", "moe"]
+        if os.environ.get("VLLM_Q4_AR_ATT", "0") == "1":  # q4_ar_att se prende al cargar
+            etapas.insert(etapas.index("att"), "att_pre")
         if getattr(modulo, "layer_type", "") == "full_attention":
             etapas.insert(1, "qsa_ids")
         if getattr(modulo, "ple", None) is not None:

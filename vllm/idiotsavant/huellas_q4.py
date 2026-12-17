@@ -69,7 +69,7 @@ PUNTOS = (
 # antes de cualquier captura. Van antes que ``PUNTOS`` en el paso (el tronco corre
 # antes que su lm_head).
 ETAPAS_CAPA = ("entrada", "ple", "lect_att", "gdn_juntas", "gdn_nucleo", "gdn_q8",
-               "gdn_esc8", "gdn_sal", "qsa_ids", "att", "lect_moe", "moe")
+               "gdn_esc8", "gdn_sal", "qsa_ids", "att_pre", "att", "lect_moe", "moe")
 _declarados: list[str] = []
 # Puntos de estado (``estado_tronco``): fuera de todo grafo, al final del paso.
 ESTADO = ("estado.", "relleno.")

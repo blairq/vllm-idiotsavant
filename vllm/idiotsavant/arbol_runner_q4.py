@@ -430,6 +430,12 @@ def _pares_linea(dev) -> None:
         e = p.split(".")[2]
         m, t = etapas.get(e, (0, 0))
         etapas[e] = (m + (n > 0), t + 1)
+    # anotaciones de cada punto de la capa 0 (el contador de su anillo): un punto con
+    # 0 diferencias y 0 anotaciones no se midio
+    anot = {p.split(".")[2]: int(H._anillos[(k, p)][1])
+            for (k, p) in H._anillos if k == dev.index and p.startswith("tronco.capa00.")}
+    log.warning("[Q4 ARBOL PARES] anotaciones de la capa 0: %s",
+                " ".join(f"{e}={anot[e]}" for e in H.ETAPAS_CAPA if e in anot))
     log.warning(
         "[Q4 ARBOL PARES] pasos %d; primera: %s; por etapa: %s", _esp["pasos"],
         f"{malos[0]} pasos {c[malos[0]][0]} elementos {c[malos[0]][1]}" if malos
