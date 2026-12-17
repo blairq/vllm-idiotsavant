@@ -126,3 +126,31 @@ def revisar_texto_pares(texto: str) -> tuple[bool, str]:
 def revisar_pares(log: pathlib.Path, panel) -> None:
     """Solo anota: es diagnostico y la corrida tiene que dejar su fila."""
     panel.anotar(revisar_texto_pares(registro_servidor.leer(log))[1])
+
+
+_LEIDO = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL LEIDO\] paso (\d+) .*?\| armar padre "
+                    r"(\[.*?\]) \| placa padre (\[.*?\]) salto (\[.*?\]) .*?capas GDN con "
+                    r"estos buffers: (\d+) de (\d+)", re.M)
+
+
+def revisar_texto_leido(texto: str) -> tuple[bool, str]:
+    """Fila ``arbol leido`` (``--arbol-espejo``): en los primeros pasos con hojas, lo
+    que hay en la placa justo antes del forward. Bien si el ``padre`` de la placa es
+    el que armo ``armar`` y todas las capas GDN leen los buffers de ``placa``."""
+    por = {}
+    for r, paso, pa, pp, salto, k, m in _LEIDO.findall(texto):
+        por.setdefault(int(r), []).append(
+            (int(paso), pa == pp, int(k) == int(m) > 0, salto))
+    ok = sorted(por) == list(range(TP)) and all(
+        a and b for v in por.values() for _, a, b, _ in v)
+    partes = "; ".join(
+        f"r{r}: {len(v)} pasos, padre igual {sum(a for _, a, _, _ in v)}, buffers "
+        f"GDN iguales {sum(b for _, _, b, _ in v)}, primer salto {v[0][3]}"
+        for r, v in sorted(por.items()))
+    return ok, (f"arbol leido {'ok ' if ok else 'MAL'} placa antes del forward: "
+                + (partes or "sin la linea [Q4 ARBOL LEIDO]"))
+
+
+def revisar_leido(log: pathlib.Path, panel) -> None:
+    """Solo anota: es diagnostico y la corrida tiene que dejar su fila."""
+    panel.anotar(revisar_texto_leido(registro_servidor.leer(log))[1])

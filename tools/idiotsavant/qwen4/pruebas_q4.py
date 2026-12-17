@@ -2485,6 +2485,7 @@ def main() -> None:
                     log, panel, getattr(a, "arbol_sin_aceptar", False))
                 if getattr(a, "arbol_espejo", False):
                     llave_arbol_q4.revisar_espejo_dif(log, panel)
+                    llave_arbol_q4.revisar_leido(log, panel)
                 if getattr(a, "diag_pares", False):
                     llave_arbol_q4.revisar_pares(log, panel)
             if a.autotune:

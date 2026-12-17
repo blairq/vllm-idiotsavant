@@ -87,6 +87,8 @@ class _E:
     res = None          # (hay hoja, fila L, profundidad d) por pedido del paso
     num = None          # [R] tokens del paso (aceptados y bono), de ``aceptar``
     pares = ()          # [diag pares] (fila hoja, fila gemela) del pedido 0 del paso
+    leidos = 0          # [diag espejo] pasos mostrados por ``_leer_placa``
+    ptr_gdn = None
     capas_kv = None
     hojas_gpu = None    # [2] int64: hojas aceptadas, pasos con hojas
     h_cont = None
@@ -436,6 +438,38 @@ def _pares_linea(dev) -> None:
                  sorted(etapas.items(), key=lambda x: H.ETAPAS_CAPA.index(x[0]))))
 
 
+LEIDOS = 8  # pasos con hojas que ``_leer_placa`` muestra en modo espejo
+
+
+def _leer_placa(model_state, ib, out) -> None:
+    """Diagnostico del espejo, justo antes del forward de un paso con hojas
+    (sincroniza): lo que hay en la placa en los buffers que leen SK-97, SK-98 y SK-99
+    (los mismos tensores, por los mismos indices) contra lo que ``armar`` quiso
+    escribir, y si cada capa GDN tiene los buffers de ``arbol_q4.placa``."""
+    E.leidos += 1
+    torch.cuda.synchronize()
+    a = arbol_q4.placa(ib.idx_mapping.device)
+    R, n = int(ib.num_reqs), E.filas
+    if E.ptr_gdn is None:
+        ptrs = set()
+        for m in model_state.model.modules():
+            d = getattr(m, "_q4_gdn_placa", None)
+            if d is not None and d.get("arbol") is not None:
+                ptrs.add((d["arbol"].padre.data_ptr(), d["arbol"].camino.data_ptr()))
+        E.ptr_gdn = ptrs
+    pos = out.get("positions")
+    log.warning(
+        "[Q4 ARBOL LEIDO] paso %d R %d base %s ranura %s | armar padre %s | placa "
+        "padre %s salto %s retro %s camino %s ventana %s | posiciones %s | "
+        "input_ids %s | capas GDN con estos buffers: %s de %d", E.pasos, R,
+        ib.num_computed_tokens_np[:R].tolist(), ib.idx_mapping[:R].tolist(),
+        E.h_padre[:R].tolist(), a.padre[:R].tolist(), a.salto[:n].tolist(),
+        a.retro[:n].tolist(), a.camino[:R].tolist(), a.ventana[:R].tolist(),
+        None if pos is None else pos[..., :n].tolist(), ib.input_ids[:n].tolist(),
+        sum(p == (a.padre.data_ptr(), a.camino.data_ptr()) for p in E.ptr_gdn),
+        len(E.ptr_gdn))
+
+
 def _espejo_linea() -> None:
     c = _esp["cuenta"]
     pr = _esp["primera"]
@@ -628,6 +662,8 @@ def instalar() -> None:
     def prepare_inputs(self, input_batch, req_states):
         out = inp0(self, input_batch, req_states)
         rope(out, arbol_q4.placa(input_batch.idx_mapping.device))
+        if ESPEJO and E.en_arbol and E.leidos < LEIDOS:
+            _leer_placa(self, input_batch, out)
         return out
 
     msc.prepare_attn, msc.prepare_inputs = prepare_attn, prepare_inputs
