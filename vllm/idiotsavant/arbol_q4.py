@@ -27,8 +27,12 @@ T = 8  # filas por pedido: ancla + 7 nodos
 VEN = 9  # ventana de la conv corta de la PLE
 
 
+# leida una vez al importar: apagada no hay costo por paso (ni lectura del entorno)
+ACTIVO = os.environ.get("VLLM_Q4_ARBOL", "0") == "1"
+
+
 def activo() -> bool:
-    return os.environ.get("VLLM_Q4_ARBOL", "0") == "1"
+    return ACTIVO
 
 
 class _Placa:

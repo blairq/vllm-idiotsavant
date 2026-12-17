@@ -9,8 +9,10 @@ paginadas, al azar):
   base + profundidad; la KV de cada fila en la ranura de su fila) da los mismos bits
   que la fila de su profundidad en una cadena de 8 filas que pasa por su camino (sus
   ancestros y el, mas relleno detras): las 8 filas en los dos lados, porque el reparto
-  en tajadas de la atencion depende del numero de filas; con el top-k de siempre y con
-  el estable (SK-95);
+  en tajadas de la atencion depende del numero de filas; bit a bit con la
+  seleccion estable (SK-95), la de la candidata; con el top-k de siempre, que no es
+  determinista, bit a bit si la cadena repite y si no el mismo conjunto de indices y
+  la salida dentro de 2e-2;
 - ``arbol_q4.ajustar_qsa`` (el paso que la opcion agrega al metadato de QSA): con el
   retro de la cadena (cero) no cambia nada; con hojas, posicion = base + profundidad,
   ranura del anillo y comprimida en -1 en las hojas y la ranura propia = base + fila;
@@ -94,33 +96,72 @@ class Mundo:
         return out, idx
 
 
-@pytest.mark.parametrize("estable", [False, True])
-def test_cada_nodo_igual_a_su_camino_en_cadena(espacio, monkeypatch, estable):
+def _filas_del_camino(m, f):
+    """Las 8 filas de la cadena que pasa por el camino de ``f`` (relleno detras)."""
+    cam = _camino(REDUCIDO, f)
+    rk, rv, rq, rqi = m.relleno
+    kv = [(m.kf[x], m.vf[x]) for x in cam] + [
+        (rk[i], rv[i]) for i in range(len(cam), 8)]
+    qs = [m.q[x] for x in cam] + [rq[i] for i in range(len(cam), 8)]
+    qis = [m.qi[x] for x in cam] + [rqi[i] for i in range(len(cam), 8)]
+    return kv, qs, qis, [BASE + i for i in range(8)], None
+
+
+def _arbol(m, prof):
+    return m.correr([(m.kf[f], m.vf[f]) for f in range(8)],
+                    [m.q[f] for f in range(8)], [m.qi[f] for f in range(8)],
+                    [BASE + d for d in prof], [BASE + f for f in range(8)])
+
+
+def test_cada_nodo_igual_a_su_camino_en_cadena(espacio, monkeypatch):
+    """Con la seleccion estable (SK-95), la de la candidata (DECISIONES filas 56 y
+    61: ``--qsa-topk-estable``), bit a bit."""
     from vllm.idiotsavant import arbol_q4
 
-    monkeypatch.setenv("VLLM_Q4_QSA_TOPK_ESTABLE", "1" if estable else "0")
+    monkeypatch.setenv("VLLM_Q4_QSA_TOPK_ESTABLE", "1")
     m = Mundo(torch.Generator().manual_seed(81))
     prof = arbol_q4.profundidades(REDUCIDO)
     assert all((BASE + prof[f] + 1) % RATIO for f in (6, 7))
-    arbol, _ = m.correr([(m.kf[f], m.vf[f]) for f in range(8)],
-                        [m.q[f] for f in range(8)], [m.qi[f] for f in range(8)],
-                        [BASE + d for d in prof], [BASE + f for f in range(8)])
-    rk, rv, rq, rqi = m.relleno
+    arbol, _ = _arbol(m, prof)
     for f in range(8):
-        cam = _camino(REDUCIDO, f)
-        # el camino del nodo y relleno detras, hasta 8 filas
-        kv = [(m.kf[x], m.vf[x]) for x in cam] + [
-            (rk[i], rv[i]) for i in range(len(cam), 8)]
-        qs = [m.q[x] for x in cam] + [rq[i] for i in range(len(cam), 8)]
-        qis = [m.qi[x] for x in cam] + [rqi[i] for i in range(len(cam), 8)]
-        cadena, _ = m.correr(kv, qs, qis, [BASE + i for i in range(8)], None)
+        cadena, _ = m.correr(*_filas_del_camino(m, f))
         assert torch.equal(arbol[f], cadena[prof[f]]), f
+
+
+def test_cada_nodo_con_el_topk_de_siempre(espacio, monkeypatch):
+    """Con el top-k de siempre (``persistent_topk``/``cooperative_topk``, que la
+    candidata no usa: DECISIONES fila 56, su orden no es determinista). Primero se
+    corre dos veces la misma cadena: si repite bit a bit, el nodo tiene que dar los
+    bits de su camino (si no, el fallo es del arbol); si no repite, la diferencia es
+    del orden de la seleccion y se compara lo invariante: el mismo conjunto de indices
+    (la ranura propia de la hoja en lugar de la de su profundidad) y la salida dentro
+    de la tolerancia de la atencion de QSA (la prueba de upstream: 2e-2)."""
+    from vllm.idiotsavant import arbol_q4
+
+    monkeypatch.setenv("VLLM_Q4_QSA_TOPK_ESTABLE", "0")
+    m = Mundo(torch.Generator().manual_seed(81))
+    prof = arbol_q4.profundidades(REDUCIDO)
+    arbol, ia = _arbol(m, prof)
+    repite = []
+    for f in range(8):
+        d = prof[f]
+        cadena, ic = m.correr(*_filas_del_camino(m, f))
+        otra, ic2 = m.correr(*_filas_del_camino(m, f))
+        repite.append(torch.equal(cadena, otra) and torch.equal(ic, ic2))
+        if repite[-1]:
+            assert torch.equal(arbol[f], cadena[d]), f
+            continue
+        propia = torch.where(ia[f] == BASE + f, BASE + d, ia[f])
+        assert torch.equal(propia.sort().values, ic[d].sort().values), f
+        torch.testing.assert_close(arbol[f], cadena[d], rtol=2e-2, atol=2e-2)
+    print(f"[arbol QSA] top-k de siempre: la cadena repite bit a bit en {sum(repite)}"
+          f" de 8 nodos ({repite})")
 
 
 def test_ajustar_qsa(monkeypatch):
     from vllm.idiotsavant import arbol_q4
 
-    monkeypatch.setenv("VLLM_Q4_ARBOL", "1")
+    monkeypatch.setattr(arbol_q4, "ACTIVO", True)
     monkeypatch.setattr(arbol_q4, "_placas", {})
     a = arbol_q4.reservar(1, torch.device(DEV), 64)
     log0 = torch.arange(BASE, BASE + 8, dtype=torch.int64, device=DEV)

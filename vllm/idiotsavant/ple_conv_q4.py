@@ -26,6 +26,7 @@ import ctypes
 
 import torch
 
+from vllm.idiotsavant import arbol_q4
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -53,7 +54,6 @@ def _arbol(spec: bool, R: int, dev: torch.device):
     buffers del arbol, siempre, solo con VLLM_Q4_ARBOL (su contenido por defecto es la
     cadena). Sin la opcion o en decode, SK-59 con NULL."""
     global _kernel98
-    from vllm.idiotsavant import arbol_q4
 
     a = arbol_q4.placa(dev) if spec else None
     if a is None:
@@ -145,7 +145,8 @@ def conv(layer, inputs: torch.Tensor, output: torch.Tensor) -> bool:
             inicial = inicial[:R].view(torch.uint8)
     if R == 0:
         return True
-    k, ventana, padre = _arbol(spec, R, inputs.device)
+    k, ventana, padre = (_arbol(spec, R, inputs.device) if arbol_q4.ACTIVO
+                         else (_k(), ctypes.c_uint64(0), ctypes.c_uint64(0)))
     k.lanzar(
         (-(-D // 128), R),
         [inputs, ctypes.c_int64(inputs.stride(0)), output,

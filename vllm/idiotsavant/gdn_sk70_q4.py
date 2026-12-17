@@ -401,7 +401,8 @@ def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool, q8=None) -> None:
             d["o32_70"], d["cnt70"], core_attn_out,
         ])
         return
-    k, camino, padre = _kernel_verif(d, spec)
+    k, camino, padre = (_kernel_verif(d, spec) if d["arbol"] is not None
+                        else (d["k"], ctypes.c_uint64(0), ctypes.c_uint64(0)))
     k.lanzar((H, 8, n), [
         juntas, juntas[:, n0:], juntas.stride(0), cu, cw, cs, cs.stride(0),
         cs.stride(1), cs.stride(2), st, st.stride(0), sidx, sidx.stride(0), nacc,

@@ -26,6 +26,8 @@ import ctypes
 
 import torch
 
+from vllm.idiotsavant import arbol_q4
+
 NH, FILA_I4, FILA_SALIDA = 16, 72, 128
 # Solo pruebas: la busqueda de referencia en torch en lugar de SK-90.
 ORACULO = False
@@ -119,7 +121,8 @@ def sk90_capa(emb, input_ids, query_start_loc, ngram_context, buf) -> None:
     sk90_cuda(input_ids, query_start_loc, ngram_context,
               tabla, salida, esc, emb.sk90_consts,
               si.org_vocab_start_index, si.org_vocab_end_index,
-              formatos(["int4g32m"] * NH), **_arbol(T, input_ids.device))
+              formatos(["int4g32m"] * NH),
+              **(_arbol(T, input_ids.device) if arbol_q4.ACTIVO else {}))
     if not getattr(emb, "sk90_buscada", False):
         # La fila ``llave PLE4`` del panel pide esta linea en los dos rangos.
         emb.sk90_buscada = True
@@ -155,8 +158,6 @@ def _arbol(T: int, dev: torch.device) -> dict:
     """Con VLLM_Q4_ARBOL: SK-99 (copia de SK-90) con el salto de cada fila del lote,
     siempre (por defecto 1, la cadena, en cualquier lote). Sin la opcion, nada: SK-90
     con NULL, como siempre."""
-    from vllm.idiotsavant import arbol_q4
-
     a = arbol_q4.placa(dev)
     if a is None:
         return {}

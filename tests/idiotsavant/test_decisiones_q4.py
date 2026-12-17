@@ -722,8 +722,21 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     assert sel.index("if propio is None:") < sel.index("qsa_arbol_q4.expandir(")
     assert "propio: torch.Tensor | None = None," in sel
     indexer = (q4 / "nvidia" / "indexer_qsa.py").read_text()
-    assert indexer.count("arbol_q4") == 2
-    assert "propio=arbol_q4.propio_qsa(q.device, q.shape[0])," in indexer
+    assert "self.arbol_q4 = arbol_q4.activo()  # [arbol del Qwen4]" in indexer
+    assert "propio=_propio_arbol(q) if self.arbol_q4 else None," in indexer
+    # apagada, sin costo nuevo por paso: el entorno se lee una vez al importar y
+    # cada llamador por paso decide con esa constante, con los argumentos de hoy
+    assert re.search(r'^ACTIVO = os\.environ\.get\("VLLM_Q4_ARBOL", "0"\) == "1"$',
+                     arbol, re.M)
+    assert re.search(r"def activo\(\) -> bool:\n    return ACTIVO\n", arbol)
+    assert ("(_arbol(spec, R, inputs.device) if arbol_q4.ACTIVO\n"
+            "                         else (_k(), ctypes.c_uint64(0), "
+            "ctypes.c_uint64(0)))") in ple
+    assert ("**(_arbol(T, input_ids.device) if arbol_q4.ACTIVO else {})"
+            in (py / "ple_i4_q4.py").read_text())
+    assert ('(_kernel_verif(d, spec) if d["arbol"] is not None\n'
+            '                        else (d["k"], ctypes.c_uint64(0), '
+            'ctypes.c_uint64(0)))') in gdn
     assert re.search(r"a = placa\(dev\)\n +return None if a is None else ",
                      _cuerpo(arbol, "propio_qsa"))
     assert re.search(r"if not activo\(\):\n +return None", _cuerpo(arbol, "placa"))
