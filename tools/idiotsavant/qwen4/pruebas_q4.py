@@ -1313,6 +1313,9 @@ def muestreo_opencode(s: Servidor, tk, a, fila: dict, datos: pathlib.Path) -> No
                         col = _col_hash(f"opencode {perfil}")
                         fila[col] = r["hash"]
                         fila[f"{col}_todo"] = huella_todo(r["ids"])
+                        # los ids generados, como los de guardar_ids (comparar_ids)
+                        adjunto(a, f"ids_oc_{perfil}_codigo", json.dumps(
+                            {"ids": r["ids"], "cortado": bool(r["cortado"])}))
                 todos.setdefault((perfil, caso), []).append(r)
                 p.anotar(f"opencode     {'ok ' if ok else 'MAL'} {perfil:9s} "
                          f"{caso:8s} prompt {r['prompt']}  gen {r['generados']}"
