@@ -164,18 +164,22 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
         acepta[b] = bool(ac)
         pos[b] = base + torch.arange(T)
     temp = spec.temperature
+    # the kernels against their torch reference, same inputs, from the same state
+    campos = ("padre", "tok", "tau", "acepta", "evalua", "base")
+    dev_ = num.to(DEV).device
+    previo = AV._estados.get(dev_)
+    foto = None if previo is None else {k: getattr(previo, k).clone() for k in campos}
     AV.anotar_paso(idx, pos.view(-1).to(DEV), padre.to(torch.int32).to(DEV),
                    tokens.view(-1).to(DEV), num.to(DEV), acepta.to(DEV), temp,
                    residuo, T)
-    # the kernels against their torch reference, same inputs, on a copy of the state
-    st = AV._estados[torch.device(DEV)]
-    ref = AV._Estado(st.padre.shape[0], T, torch.device(DEV))
-    for k in ("padre", "tok", "tau", "acepta", "evalua", "base"):
-        getattr(ref, k).copy_(getattr(st, k))
+    st = AV._estados[dev_]
+    ref = AV._Estado(st.padre.shape[0], T, st.padre.device)
+    for k in campos if foto else ():
+        getattr(ref, k).copy_(foto[k])
     AV._anotar_paso_torch(ref, idx, pos.view(-1).to(DEV),
                           padre.to(torch.int32).to(DEV), tokens.view(-1).to(DEV),
                           num.to(DEV), acepta.to(DEV), temp, residuo, T)
-    for k in ("padre", "tok", "tau", "acepta", "evalua", "base"):
+    for k in campos:
         assert torch.equal(getattr(st, k), getattr(ref, k)), k
     for est_dt, paso_dt in ((torch.int32, torch.int32), (torch.int64, torch.int64)):
         e_ = torch.cat([idx, torch.tensor([-1], device=DEV)]).to(est_dt)
