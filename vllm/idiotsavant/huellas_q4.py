@@ -87,21 +87,27 @@ VENTANA = "Q4_DIAG_HUELLAS_VENTANA"
 # pedido de 8 filas, la cadena de un arbol con 8 - N hojas: compara la cadena de un
 # arbol con la de una cadena entera, que solo coinciden en esas filas). Leida una vez.
 FILAS = int(os.environ.get("Q4_DIAG_HUELLAS_FILAS", "0") or 0)
-# Q4_DIAG_HUELLAS_PARES=1 (``--diag-pares``, con ``--arbol-espejo`` y la forma [0, 1]):
-# en cada punto por capa, la fila 6 contra la 1 y la 7 contra la 2 del mismo paso
-# (hoja espejo contra su nodo gemelo), en la placa y sin sincronizar: por punto,
-# [pasos con diferencia, elementos distintos]. Solo cuenta en los pasos que el runner
-# marca con ``fijar_pares`` (los que tienen hojas). Leida una vez.
+# Q4_DIAG_HUELLAS_PARES=1 (``--diag-pares``, con ``--arbol-espejo``): en cada punto
+# por capa, cada fila hoja contra su nodo gemelo del mismo paso (la fila de la cadena
+# de su profundidad; con la forma [0, 1] completa, 6 contra 1 y 7 contra 2, pero la
+# forma cambia con la base), en la placa y sin sincronizar: por punto, [pasos con
+# diferencia, elementos distintos]. Los pares y la marca del paso los pone el runner
+# con ``fijar_pares`` antes del forward (sin hojas no cuenta). Leida una vez.
 PARES = os.environ.get("Q4_DIAG_HUELLAS_PARES", "0") == "1"
-PAR = ((6, 1), (7, 2))
+NPARES = 2
 _pares: dict[tuple[int, str], torch.Tensor] = {}
 _pares_flag: dict[int, torch.Tensor] = {}
+_pares_idx: dict[int, torch.Tensor] = {}   # [NPARES, 2] (hoja, gemelo); (0, 0) vacio
 
 
-def fijar_pares(d: torch.device, activo: bool) -> None:
-    """Desde el runner, antes del forward del paso: cuenta (1) o no (0)."""
-    if d.index in _pares_flag:
-        _pares_flag[d.index].fill_(1 if activo else 0)
+def fijar_pares(d: torch.device, pares: list[tuple[int, int]]) -> None:
+    """Desde el runner, antes del forward del paso: los pares (hoja, gemelo) del
+    pedido 0; sin pares el paso no cuenta."""
+    if d.index not in _pares_flag:
+        return
+    p = (list(pares) + [(0, 0)] * NPARES)[:NPARES]
+    _pares_idx[d.index].copy_(torch.tensor(p, dtype=torch.int64))
+    _pares_flag[d.index].fill_(1 if pares else 0)
 
 
 def _distintos(punto: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -117,7 +123,9 @@ def _contar_pares(punto: str, t: torch.Tensor) -> None:
     clave = (t.device.index, punto)
     if clave not in _pares or t.shape[0] < 8:
         return
-    n = sum(_distintos(punto, t[i], t[j]) for i, j in PAR)
+    idx = _pares_idx[t.device.index]
+    a, b = t[idx[:, 0]], t[idx[:, 1]]
+    n = sum(_distintos(punto, a[k], b[k]) for k in range(NPARES))
     f = _pares_flag[t.device.index]
     c = _pares[clave]
     c[0] += (n > 0).long() * f
@@ -230,6 +238,7 @@ def _preparar(d: torch.device) -> None:
         _relojes[d.index] = torch.zeros(1, dtype=torch.int64, device=d)
     if PARES and d.index not in _pares_flag:
         _pares_flag[d.index] = torch.zeros((), dtype=torch.int64, device=d)
+        _pares_idx[d.index] = torch.zeros((NPARES, 2), dtype=torch.int64, device=d)
     for p in PUNTOS + tuple(_declarados):
         _crear(d, p)
 

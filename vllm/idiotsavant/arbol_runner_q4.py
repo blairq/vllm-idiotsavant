@@ -86,6 +86,7 @@ class _E:
     cam_sucias = 0      # filas de camino/ventana de la placa con contenido de arbol
     res = None          # (hay hoja, fila L, profundidad d) por pedido del paso
     num = None          # [R] tokens del paso (aceptados y bono), de ``aceptar``
+    pares = ()          # [diag pares] (fila hoja, fila gemela) del pedido 0 del paso
     capas_kv = None
     hojas_gpu = None    # [2] int64: hojas aceptadas, pasos con hojas
     h_cont = None
@@ -163,6 +164,7 @@ def armar(ib, a) -> None:
             E.h_padre[:R].numpy()
         hojas = E.h_hojas.numpy()
         nh = 0
+        pares = []  # [diag pares] (hoja, gemelo) del pedido 0
         hojas_paso = list(HOJAS) if _elegible(ib) else []
         f = np.arange(T)
         for r in range(R):
@@ -175,6 +177,8 @@ def armar(ib, a) -> None:
                 if fila - prof[fila] > 0:  # hoja: el alternativo del paso de su padre
                     hojas[:, nh] = (r * T + fila, r, pr[fila])
                     nh += 1
+                    if r == 0:
+                        pares.append((fila, pr[fila] + 1))
         if nh or E.sucias:
             m = max(n, E.sucias)
             if m > n:  # filas del paso anterior que este no cubre: a la cadena
@@ -198,6 +202,7 @@ def armar(ib, a) -> None:
             E.subida.record()
         E.sucias, E.pedidos_sucios = (n, R) if nh else (0, 0)
         E.en_arbol, E.filas = nh > 0, n
+        E.pares = pares
         if nh:
             E.pasos_arbol += 1
     elif E.sucias:  # paso sin arbol despues de uno con arbol: a la cadena
@@ -214,7 +219,7 @@ def armar(ib, a) -> None:
     from vllm.idiotsavant import huellas_q4
 
     if huellas_q4.PARES:  # [diag pares] cuenta solo en los pasos con hojas
-        huellas_q4.fijar_pares(a.salto.device, E.en_arbol)
+        huellas_q4.fijar_pares(a.salto.device, E.pares if E.en_arbol else [])
     if E.pasos % 2000 == 0:
         log.warning("[Q4 ARBOL] %d pasos, %d con hojas (forma %s)", E.pasos,
                     E.pasos_arbol, list(HOJAS))

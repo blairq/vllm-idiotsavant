@@ -359,9 +359,9 @@ LLAVES = (
           pide=("arbol_hojas", "arbol", "gdn_sk71"),
           entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
     Llave("--diag-pares", "Q4_DIAG_HUELLAS_PARES", "diag_pares",
-          "diagnostico: con --arbol-espejo y la forma [0, 1], en cada punto por capa "
-          "(entrada, ple, lect_att, qsa_ids, att, lect_moe, moe) la fila 6 contra la 1 "
-          "y la 7 contra la 2 del mismo paso, en los pasos con hojas; linea "
+          "diagnostico: con --arbol-espejo, en cada punto por capa "
+          "(entrada, ple, lect_att, qsa_ids, att, lect_moe, moe) cada hoja contra su "
+          "nodo gemelo del mismo paso, en los pasos con hojas; linea "
           "[Q4 ARBOL PARES] con el primer punto distinto (prende --diag-huellas-capas)",
           "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
           pide=("diag_huellas_capas", "diag_huellas"), modos=("dflash",)),

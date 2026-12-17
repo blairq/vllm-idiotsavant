@@ -278,13 +278,16 @@ def test_comparacion_del_espejo(monkeypatch):
 
 
 def test_pares_de_huellas(monkeypatch):
-    """``--diag-pares``: ``huellas_q4._contar_pares`` en la placa, fila 6 contra 1 y 7
-    contra 2, solo con la marca del paso; ``qsa_ids`` como conjunto descontando uno."""
+    """``--diag-pares``: ``huellas_q4._contar_pares`` en la placa, con los pares del paso
+    (``fijar_pares``: 6 contra 1 y 7 contra 2, o los de otra forma)
+    y solo con la marca del paso; ``qsa_ids`` como conjunto descontando uno."""
     from vllm.idiotsavant import huellas_q4 as H
 
     dev = torch.device(DEV)
     flag = torch.zeros((), dtype=torch.int64, device=DEV)
     monkeypatch.setattr(H, "_pares_flag", {dev.index or 0: flag})
+    idx = torch.zeros((H.NPARES, 2), dtype=torch.int64, device=DEV)
+    monkeypatch.setattr(H, "_pares_idx", {dev.index or 0: idx})
     c_att = torch.zeros(2, dtype=torch.int64, device=DEV)
     c_ids = torch.zeros(2, dtype=torch.int64, device=DEV)
     monkeypatch.setattr(H, "_pares", {(dev.index or 0, "tronco.capa03.att"): c_att,
@@ -300,9 +303,17 @@ def test_pares_de_huellas(monkeypatch):
     ids[7, :2] = torch.tensor([500, 501], device=DEV)  # dos fuera: cuenta 1
     H._contar_pares("tronco.capa03.att", x)          # sin la marca: nada
     assert c_att.tolist() == [0, 0]
-    H.fijar_pares(dev if dev.index is not None else torch.device("cuda", 0), True)
-    flag.fill_(1)
+    d0 = torch.device("cuda", 0)
+    H.fijar_pares(d0, [(6, 1), (7, 2)])
     H._contar_pares("tronco.capa03.att", x)
     H._contar_pares("tronco.capa03.qsa_ids", ids)
     assert c_att.tolist() == [1, 1]
     assert c_ids.tolist() == [1, 1]
+    # otra forma (una sola hoja, la del nodo 0, en la fila 7): solo ese par
+    x[7] = x[1]
+    H.fijar_pares(d0, [(7, 1)])
+    H._contar_pares("tronco.capa03.att", x)
+    assert c_att.tolist() == [1, 1]
+    H.fijar_pares(d0, [])                            # paso sin hojas: no cuenta
+    H._contar_pares("tronco.capa03.att", torch.randn(8, 3, device=DEV))
+    assert c_att.tolist() == [1, 1]
