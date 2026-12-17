@@ -147,8 +147,8 @@ class _E:
     h_padre = None
     h_hojas = None      # [3, filas]: fila del lote, pedido y paso del borrador
     d_hojas = None
-    subida = None       # evento tras las copias del paso: antes de reescribir las
-    #                     copias fijadas se espera (si la placa va atrasada)
+    juegos = None       # VUELTAS juegos de copias fijadas, cada uno con el evento
+    juego = None        # de su ultima subida; el del paso en curso
     runner = None
     aux = None
     slots = None
@@ -166,6 +166,9 @@ class _E:
     hojas_gpu = None    # [2] int64: hojas aceptadas, pasos con hojas
     h_cont = None
     ev_cont = None
+    k100 = None         # SK-100 (la compactacion en un lanzamiento)
+    tabla100 = None
+    clave100 = None
 
 
 E = _E()
@@ -194,14 +197,29 @@ def _elegible(ib) -> bool:
     return not bool(np.asarray(usa)[idx].any())
 
 
+VUELTAS = 4  # juegos de copias fijadas en CPU que rotan (uno por paso)
+
+
 def _staging(a) -> None:
-    if E.h_salto is None:
+    """Elige el juego de copias fijadas del paso. Rotan ``VUELTAS`` juegos: antes de
+    reescribir uno se espera a la subida que lo leyo, que es de ``VUELTAS`` pasos atras
+    (ya termino: la espera no frena al planificador adelantado, que con un solo juego
+    esperaba en cada paso a la subida del paso anterior)."""
+    if E.juegos is None:
         n, p = a.salto.shape[0], a.padre.shape[0]
-        E.h_salto = torch.ones(n, dtype=torch.int32, pin_memory=True)
-        E.h_retro = torch.zeros(n, dtype=torch.int64, pin_memory=True)
-        E.h_padre = torch.zeros(p, T, dtype=torch.int32, pin_memory=True)
-        E.h_hojas = torch.zeros(3, n, dtype=torch.int64, pin_memory=True)
+        E.juegos = [dict(salto=torch.ones(n, dtype=torch.int32, pin_memory=True),
+                         retro=torch.zeros(n, dtype=torch.int64, pin_memory=True),
+                         padre=torch.zeros(p, T, dtype=torch.int32, pin_memory=True),
+                         hojas=torch.zeros(3, n, dtype=torch.int64, pin_memory=True),
+                         ev=None) for _ in range(VUELTAS)]
         E.d_hojas = torch.zeros(3, n, dtype=torch.int64, device=a.salto.device)
+    j = E.juegos[E.pasos % VUELTAS]
+    if j["ev"] is not None:
+        j["ev"].synchronize()
+        j["ev"] = None
+    E.juego = j
+    E.h_salto, E.h_retro, E.h_padre, E.h_hojas = (j["salto"], j["retro"], j["padre"],
+                                                  j["hojas"])
 
 
 def _caminos(ib, a, R: int) -> None:
@@ -226,9 +244,6 @@ def armar(ib, a) -> None:
     """Escribe los buffers del paso en ``a`` (arbol_q4._Placa). Sin sincronizar: lo
     de la CPU sale de arreglos que el runner ya tiene en numpy."""
     _staging(a)
-    if E.subida is not None:
-        E.subida.synchronize()
-        E.subida = None
     R = int(ib.num_reqs)
     E.pasos += 1
     E.en_arbol = False
@@ -277,8 +292,8 @@ def armar(ib, a) -> None:
                 else:
                     alt = E.alt[ib.idx_mapping[d[1]].long(), d[2]]
                     ib.input_ids[d[0]] = alt.to(ib.input_ids.dtype)
-            E.subida = torch.cuda.Event()
-            E.subida.record()
+            E.juego["ev"] = torch.cuda.Event()
+            E.juego["ev"].record()
         E.sucias, E.pedidos_sucios = (n, R) if nh else (0, 0)
         E.en_arbol, E.filas = nh > 0, n
         E.pares = pares
@@ -292,8 +307,8 @@ def armar(ib, a) -> None:
         a.retro[:E.sucias].copy_(E.h_retro[:E.sucias], non_blocking=True)
         a.padre[:E.pedidos_sucios].copy_(E.h_padre[:E.pedidos_sucios],
                                          non_blocking=True)
-        E.subida = torch.cuda.Event()
-        E.subida.record()
+        E.juego["ev"] = torch.cuda.Event()
+        E.juego["ev"].record()
         E.sucias = E.pedidos_sucios = 0
     from vllm.idiotsavant import huellas_q4
 
@@ -659,37 +674,97 @@ def _capas_kv(runner) -> list[tuple[str, torch.Tensor]]:
     return E.capas_kv
 
 
+def _ranuras(sm: torch.Tensor) -> None:
+    if sm.dtype != torch.int64 or sm.stride(-1) != 1:
+        raise RuntimeError(f"VLLM_Q4_ARBOL: SK-100 pide ranuras int64 contiguas, no "
+                           f"{sm.dtype} {tuple(sm.stride())}")
+
+
+def zonas_kv8(kv: torch.Tensor, sm: torch.Tensor) -> list[tuple]:
+    """Las tres zonas de SK-100 de una capa con KV int8 (vista [bloques, 1, BS, 516]):
+    K, V y escalas, cada una en su lugar de la pagina (lo que copia ``copiar_kv8``)."""
+    from vllm.idiotsavant import qsa_kv_int8_q4 as K8
+
+    _ranuras(sm)
+    bs, qd = kv.shape[2], K8.QD
+    b, s, pb = kv.data_ptr(), sm.data_ptr(), kv.stride(0) * kv.element_size()
+    return [(b, s, pb, 0, qd, bs, qd), (b, s, pb, bs * qd, qd, bs, qd),
+            (b, s, pb, 2 * bs * qd, 4, bs, 4)]
+
+
+def zona_anillo(kv: torch.Tensor, sm: torch.Tensor) -> tuple:
+    """La zona de SK-100 de un cache paginado [bloques, tokens, ...] con cada token
+    contiguo (el anillo de QSA; lo que copia ``copiar_ranuras``)."""
+    _ranuras(sm)
+    e = kv.element_size()
+    fila = kv[0, 0]
+    if not fila.is_contiguous():
+        raise RuntimeError("VLLM_Q4_ARBOL: anillo con el token no contiguo")
+    return (kv.data_ptr(), sm.data_ptr(), kv.stride(0) * e, 0, kv.stride(1) * e,
+            kv.shape[1], fila.numel() * e)
+
+
+def zona_filas(h: torch.Tensor) -> tuple:
+    """La zona de SK-100 de un tensor por fila [N, ...] (estados ocultos): sin ranuras,
+    la fila es la del lote."""
+    if not h[0].is_contiguous():
+        raise RuntimeError("VLLM_Q4_ARBOL: estado oculto con la fila no contigua")
+    e = h.element_size()
+    return (h.data_ptr(), 0, 0, 0, h.stride(0) * e, 1 << 40, h[0].numel() * e)
+
+
+def _k100():
+    if E.k100 is None:
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        E.k100 = Kernel("sk100_arbol_copia.cu", "sk100_arbol_copia", warps=8)
+    return E.k100
+
+
+def copiar_hoja(zonas: list[tuple], res, idx: torch.Tensor, camino: torch.Tensor,
+                ventana: torch.Tensor, cnt: torch.Tensor) -> None:
+    """SK-100: las copias de la hoja aceptada de cada pedido (fila L -> profundidad d)
+    en todas las ``zonas``, el ``camino``/``ventana`` del paso siguiente en la ranura
+    ``idx`` de cada pedido y los contadores; sin hoja, nada que copiar. Un lanzamiento,
+    sin leer la placa. La tabla de zonas se sube solo cuando cambia algun puntero."""
+    hay, L, d = res
+    R = hay.shape[0]
+    if (hay.dtype, L.dtype, d.dtype, idx.dtype) != (
+            torch.bool, torch.int64, torch.int64, torch.int32):
+        raise RuntimeError(f"VLLM_Q4_ARBOL: SK-100 con {hay.dtype} {L.dtype} "
+                           f"{d.dtype} {idx.dtype}")
+    clave = tuple(zonas)
+    if clave != E.clave100:
+        E.tabla100 = torch.tensor(zonas, dtype=torch.int64).reshape(-1, 7).to(
+            hay.device)
+        E.clave100 = clave
+    _k100().lanzar((len(zonas) + 1, R), [
+        E.tabla100, len(zonas), hay, L, d, T, idx, camino, ventana, cnt])
+
+
 def compactar(runner, hidden_states: torch.Tensor, ib) -> None:
     hay, L, d = E.res
     E.res = None
     R = hay.shape[0]
     dev = hidden_states.device
     a = arbol_q4.placa(dev)
-    base = torch.arange(R, device=dev) * T
-    src = base + torch.where(hay, L, torch.zeros_like(L))
-    dst = base + d
     if ESPEJO:
         _espejo_estado(runner, hidden_states, a, E.slots or {}, (hay, L, d))
-    for h in [hidden_states, *(E.aux or ())]:
-        if h is not None and h.shape[0] >= R * T:
-            h[dst] = h[src]
+    zonas = [zona_filas(h) for h in [hidden_states, *(E.aux or ())]
+             if h is not None and h.shape[0] >= R * T]
     slots = E.slots or {}
     for nm, kv in _capas_kv(runner):
         sm = slots.get(nm)
         if sm is None:
             raise RuntimeError(f"VLLM_Q4_ARBOL: sin slot mapping de {nm}")
-        copiar_kv8(kv, sm[src], sm[dst])
+        zonas += zonas_kv8(kv, sm)
     ctx = runner.vllm_config.compilation_config.static_forward_context
     for nombres, sm in a.anillos.values():
-        for nm in nombres:
-            copiar_ranuras(ctx[nm].kv_cache, sm[src], sm[dst])
-    camino, ventana = pendientes(hay, L, d)
-    sl = ib.idx_mapping[:R].long()
-    E.pend_camino[sl] = camino
-    E.pend_ventana[sl] = ventana
+        zonas += [zona_anillo(ctx[nm].kv_cache, sm) for nm in nombres]
+    idx = ib.idx_mapping[:R]
+    copiar_hoja(zonas, (hay, L, d), idx if idx.dtype == torch.int32 else idx.int(),
+                E.pend_camino, E.pend_ventana, E.hojas_gpu)
     E.pend_sucio = True
-    E.hojas_gpu[0] += hay.sum()
-    E.hojas_gpu[1] += 1
     _informar()
 
 

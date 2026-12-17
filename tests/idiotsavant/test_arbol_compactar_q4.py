@@ -18,6 +18,11 @@ El GDN (``camino``, ``test_sk97``) y la conv de la PLE (``ventana``,
 ``test_sk98``) ya tienen su prueba del paso siguiente; ``pendientes`` arma esos
 buffers (``test_arbol_aceptar_q4``).
 
+- SK-100 (la compactacion en un lanzamiento, 17-12): los mismos bytes que la copia de
+  antes en KV int8, anillo, estado oculto y aux, y los mismos ``camino``/``ventana``
+  y contadores, con pedidos con y sin hoja; sin hoja no cambia nada; una ranura < 0
+  no se toca.
+
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
         tests/idiotsavant/test_arbol_compactar_q4.py --fondo
@@ -124,3 +129,107 @@ def test_anillo_hoja_compactada_igual_a_su_camino(monkeypatch):
                 bloque = int(pre.tabla_c[0, g // I8.COMP_PAGE])
                 assert torch.equal(comp[bloque, g % I8.COMP_PAGE],
                                    compc[bloque, g % I8.COMP_PAGE]), (L, p)
+
+
+def _mundo100(semilla: int, R: int):
+    """KV int8 [bloques, 1, BS, 516], anillo [bloques, 16, 2, 72] bf16, estado oculto y
+    dos aux [R*8, ...], ranuras (permutaciones distintas por cache) y pendientes."""
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    g = torch.Generator(device=DEV).manual_seed(semilla)
+    n = R * ar.T
+    kv = torch.randint(-128, 128, (9, 1, 16, 516), generator=g, device=DEV,
+                       dtype=torch.int8)
+    anillo = torch.randn((7, 16, 2, 72), generator=g, device=DEV).bfloat16()
+    ocultos = [torch.randn((n, d), generator=g, device=DEV).bfloat16()
+               for d in (256, 96, 40)]
+    sm_kv = torch.randperm(9 * 16, generator=g, device=DEV)[:n].contiguous()
+    sm_an = torch.randperm(7 * 16, generator=g, device=DEV)[:n].contiguous()
+    cam = torch.randint(0, 9, (5, 8), generator=g, device=DEV, dtype=torch.int32)
+    ven = torch.randint(0, 9, (5, 9), generator=g, device=DEV, dtype=torch.int32)
+    cnt = torch.zeros(3, dtype=torch.int64, device=DEV)
+    return dict(kv=kv, anillo=anillo, ocultos=ocultos, sm_kv=sm_kv, sm_an=sm_an,
+                cam=cam, ven=ven, cnt=cnt)
+
+
+def _clonar(m):
+    return {k: [x.clone() for x in v] if isinstance(v, list) else v.clone()
+            for k, v in m.items()}
+
+
+def _a_mano(m, res, idx):
+    """La compactacion de antes (``copiar_kv8``, ``copiar_ranuras``, ``h[dst] = h[src]``,
+    ``pendientes`` y los contadores)."""
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    hay, L, d = res
+    R = hay.shape[0]
+    base = torch.arange(R, device=DEV) * ar.T
+    src = base + torch.where(hay, L, torch.zeros_like(L))
+    dst = base + d
+    for h in m["ocultos"]:
+        h[dst] = h[src]
+    ar.copiar_kv8(m["kv"], m["sm_kv"][src], m["sm_kv"][dst])
+    ar.copiar_ranuras(m["anillo"], m["sm_an"][src], m["sm_an"][dst])
+    camino, ventana = ar.pendientes(hay, L, d)
+    m["cam"][idx.long()] = camino
+    m["ven"][idx.long()] = ventana
+    m["cnt"][0] += hay.sum()
+    m["cnt"][1] += 1
+
+
+def _sk100(m, res, idx):
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    zonas = [ar.zona_filas(h) for h in m["ocultos"]]
+    zonas += ar.zonas_kv8(m["kv"], m["sm_kv"])
+    zonas.append(ar.zona_anillo(m["anillo"], m["sm_an"]))
+    ar.copiar_hoja(zonas, res, idx, m["cam"], m["ven"], m["cnt"])
+
+
+def _iguales(a, b):
+    for k in a:
+        xs = a[k] if isinstance(a[k], list) else [a[k]]
+        ys = b[k] if isinstance(b[k], list) else [b[k]]
+        for x, y in zip(xs, ys):
+            assert torch.equal(x.view(torch.uint8) if x.dtype != torch.int64 else x,
+                               y.view(torch.uint8) if y.dtype != torch.int64 else y), k
+
+
+@pytest.mark.parametrize("caso", ["mezcla", "ninguna", "todas"])
+def test_sk100_igual_a_la_copia_de_antes(caso):
+    """SK-100 (la compactacion en un lanzamiento) deja los mismos bytes que la copia
+    de antes en la KV int8 (K, V, escalas), el anillo, el estado oculto y los aux, y
+    los mismos ``camino``/``ventana`` del paso siguiente y contadores, con 3 pedidos
+    con y sin hoja aceptada (ranuras de pedido 4, 0, 2); sin ninguna hoja aceptada,
+    ningun cache cambia."""
+    hay = {"mezcla": [True, False, True], "ninguna": [False] * 3,
+           "todas": [True] * 3}[caso]
+    hay = torch.tensor(hay, device=DEV)
+    L = torch.tensor([6, 7, 7], device=DEV)
+    d = torch.where(hay, torch.tensor([3, 2, 5], device=DEV), 0)
+    idx = torch.tensor([4, 0, 2], dtype=torch.int32, device=DEV)
+    m = _mundo100(100, 3)
+    antes, nuevo = _clonar(m), _clonar(m)
+    _a_mano(antes, (hay, L, d), idx)
+    _sk100(nuevo, (hay, L, d), idx)
+    torch.cuda.synchronize()
+    _iguales(antes, nuevo)
+    if caso == "ninguna":
+        for k in ("kv", "anillo", "ocultos"):
+            _iguales({k: m[k]}, {k: nuevo[k]})
+
+
+def test_sk100_ranura_negativa_no_se_copia():
+    """Una ranura < 0 (relleno) no se escribe ni se lee."""
+    hay = torch.tensor([True], device=DEV)
+    L, d = torch.tensor([6], device=DEV), torch.tensor([3], device=DEV)
+    idx = torch.tensor([1], dtype=torch.int32, device=DEV)
+    m = _mundo100(101, 1)
+    m["sm_kv"][3] = -1
+    m["sm_an"][6] = -1
+    nuevo = _clonar(m)
+    _sk100(nuevo, (hay, L, d), idx)
+    torch.cuda.synchronize()
+    for k in ("kv", "anillo"):
+        _iguales({k: m[k]}, {k: nuevo[k]})
