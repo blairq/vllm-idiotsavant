@@ -107,6 +107,8 @@ def test_policies_run_and_the_control_closes(tmp_path, capsys):
                 "(i) fina leida", "(ii) fina cruda", "(iii) 20 tramos cruda"):
         assert f"politica {nom}: tok/paso esperado" in out, nom
     assert "fino j0 p1 leida por SK-101" in out and "fino j0 p1 cruda" in out
+    assert "corte q1 < 1 hoja sin filtro" in out
+    assert "techo con la hoja sin filtro donde q1 = 1 politica servida" in out
     m = re.search(r"control: tok/paso emitido real ([0-9.]+), esperado con la "
                   r"servida ([0-9.]+)", out)
     assert m and m.group(1) == m.group(2), out
@@ -139,6 +141,11 @@ def test_served_leaves_at_the_cut_enter_and_explain_the_control(tmp_path):
     serv = np.array([AQ.FORMAS.index(tuple(np.nonzero(h)[0].tolist()))
                      for h in d["hojas"]])
     f = np.full((600, P), 0.5)
+    # without draft filters the unfiltered leaf is today's leaf
+    hecha = d["mot"] == 0
+    assert hecha.sum() > 100
+    np.testing.assert_allclose(d["e_sin_filtro"][hecha], d["e"][hecha], atol=1e-6)
+    assert not np.nansum(d["q1_solo_min_p"])
     v, imp = AD.valor_politica(AQ, d, serv, f, f)
     assert not imp.any()
     np.testing.assert_allclose(v - d["ns"],

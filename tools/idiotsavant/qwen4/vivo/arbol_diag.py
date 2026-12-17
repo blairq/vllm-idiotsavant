@@ -304,15 +304,16 @@ MOTIVOS = ("calculada", "sin la fila verificada", "sin el indice de la cadena",
 SIN_CORTE = -1
 
 
-def esperada_en_el_corte(fr: dict, tau: np.ndarray,
-                         nb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def esperada_en_el_corte(fr: dict, tau: np.ndarray, nb: np.ndarray,
+                         extra: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """([n] aceptacion esperada de una hoja sorteada en el nodo del corte tau (< nb,
     el largo de la cadena servida), colgada o no: la regla del residuo
     (``corrector_vivo.regla_hoja``) con la p del Qwen4 de la fila verificada del
     corte, la q servida y p_tau = prod min(p/q, 1) de la cadena aceptada antes (como
     ``corrector_vivo.hojas_residuo``); [n] el motivo, indice de ``MOTIVOS`` o
     ``SIN_CORTE``). NaN sin corte o sin la fila; 0 si la regla no evalua (Z = 0, o q
-    del token de la cadena = 1: no hay hoja que sortear)."""
+    del token de la cadena = 1: no hay hoja que sortear). ``extra``: {medida: [n]}
+    de ``MEDIDAS``, que se llenan en cada corte con la fila (``_medir_corte``)."""
     n = len(fr["meta"])
     out = np.full(n, np.nan)
     mot = np.full(n, SIN_CORTE, np.int64)
@@ -323,6 +324,7 @@ def esperada_en_el_corte(fr: dict, tau: np.ndarray,
     mapa = np.full((n, P), -1, np.int64)
     mapa[pos["fila"], pos["j"]] = np.arange(len(pos["p"]))
     q_s = np.exp(CV.log_q(pos, pos["g_serv"].astype(np.float32)))
+    q_mas = _q_variantes(pos) if extra is not None else None
     icad = fr.get(FMT.CAMPO_IDX_CADENA)
     for r_ in np.nonzero(tau < nb)[0].tolist():
         j_ = int(tau[r_])
@@ -349,15 +351,98 @@ def esperada_en_el_corte(fr: dict, tau: np.ndarray,
         c = pos["cand"][u]
         prim1 = int(np.argmax(c == c[k1]))
         qs = CV._por_token(c, q_s[u])
-        regla = CV.regla_hoja(float(np.exp(log_tau)), CV._por_token(c, pos["p"][u]),
-                              qs, qs, prim1)
+        p_u = CV._por_token(c, pos["p"][u])
+        p_tau = float(np.exp(log_tau))
+        regla = CV.regla_hoja(p_tau, p_u, qs, qs, prim1)
         if regla is None:
             out[r_] = 0.0
             mot[r_] = 4 if qs[prim1] >= 1 else 3
         else:
             out[r_] = regla[0]
             mot[r_] = 0
+        if extra is not None:
+            _medir_corte(extra, r_, u, c, prim1, p_tau, p_u, qs, pos, q_mas)
     return out, mot
+
+
+# medidas por corte de ``esperada_en_el_corte(..., extra)`` (NaN sin corte o sin fila)
+MEDIDAS = ("e_sin_filtro", "otros_vivos", "l1m_filtrada", "l1m_srv", "l1m_cruda",
+           "q1_cruda_filtrada",
+           "q1_solo_min_p", "q1_solo_top_k", "q1_solo_top_p", "temp", "min_p",
+           "top_k", "tope", "tau_capa", "dg")
+
+
+def _q_variantes(pos: dict) -> dict:
+    """q de las posiciones (exp de ``corrector_vivo.log_q``) sin los filtros (con
+    la g servida y con g = 0), con la cruda filtrada y con un solo filtro a la vez
+    (g servida)."""
+    M = len(pos["s"])
+    g_s = pos["g_serv"].astype(np.float32)
+    g_0 = np.zeros_like(pos["s"])
+    sin = {"min_p": np.zeros(M, np.float32), "top_k": np.full(M, -1, np.int32),
+           "top_p": np.ones(M, np.float32)}
+    with np.errstate(divide="ignore"):
+        return {
+            "f_s": CV.log_q(pos, g_s),
+            "nf_s": CV.log_q({**pos, **sin}, g_s),
+            "nf_0": CV.log_q({**pos, **sin}, g_0),
+            "f_0": np.exp(CV.log_q(pos, g_0)),
+            "solo_min_p": np.exp(CV.log_q({**pos, "top_k": sin["top_k"],
+                                           "top_p": sin["top_p"]}, g_s)),
+            "solo_top_k": np.exp(CV.log_q({**pos, "min_p": sin["min_p"],
+                                           "top_p": sin["top_p"]}, g_s)),
+            "solo_top_p": np.exp(CV.log_q({**pos, "min_p": sin["min_p"],
+                                           "top_k": sin["top_k"]}, g_s)),
+        }
+
+
+def _lse(x: np.ndarray) -> float:
+    x = x[np.isfinite(x)]
+    if not len(x):
+        return -np.inf
+    m = x.max()
+    return float(m + np.log(np.exp(x - m).sum()))
+
+
+def _medir_corte(ex: dict, r_: int, u: int, c: np.ndarray, prim1: int, p_tau: float,
+                 p_u: np.ndarray, qs: np.ndarray, pos: dict, qm: dict) -> None:
+    """Las ``MEDIDAS`` de un corte: la esperada de una hoja sorteada de q sin filtros
+    (g servida y penalizaciones; sin el token de la cadena), contra el mismo residuo
+    r del bloque (con la q filtrada servida, la del sorteo de la cadena); log(1 - q1)
+    sin filtros en logaritmos (servida y cruda); si q1 = 1 con la cruda filtrada y
+    con un solo filtro; candidatos fuera de la cadena que el filtro deja y log(1 -
+    q1) filtrada; temperatura, min_p efectivo, top_k, tope, tau de la capa y g del
+    primero menos g del segundo por el puntaje crudo."""
+    otros = c != c[prim1]
+    # candidatos fuera de la cadena que el filtro deja (log q finito): con alguno y
+    # q1 = 1 en float32, el 1 es redondeo
+    ex["otros_vivos"][r_] = float(np.isfinite(qm["f_s"][u][otros]).sum())
+    ex["l1m_filtrada"][r_] = _lse(qm["f_s"][u][otros]) - _lse(qm["f_s"][u])
+    ex["l1m_srv"][r_] = _lse(qm["nf_s"][u][otros]) - _lse(qm["nf_s"][u])
+    ex["l1m_cruda"][r_] = _lse(qm["nf_0"][u][otros]) - _lse(qm["nf_0"][u])
+    for k, q in (("q1_cruda_filtrada", qm["f_0"]), ("q1_solo_min_p", qm["solo_min_p"]),
+                 ("q1_solo_top_k", qm["solo_top_k"]),
+                 ("q1_solo_top_p", qm["solo_top_p"])):
+        ex[k][r_] = float(CV._por_token(c, q[u])[prim1] >= 1)
+    # la hoja de q sin filtros (cualquier propuesta para el segundo candidato deja
+    # la ley r); r con la q filtrada servida
+    res = np.maximum(p_tau * p_u - qs, 0.0)
+    Z = res.sum() + p_tau * max(1.0 - float(p_u.sum()), 0.0)
+    q2 = CV._por_token(c, np.exp(qm["nf_s"][u]))
+    q2[prim1] = 0.0
+    if Z > 0 and q2.sum() > 0:
+        ex["e_sin_filtro"][r_] = float(np.minimum(q2 / q2.sum(), res / Z).sum())
+    else:
+        ex["e_sin_filtro"][r_] = 0.0
+    ex["temp"][r_] = pos["temp"][u]
+    ex["min_p"][r_] = pos["min_p"][u]
+    ex["top_k"][r_] = pos["top_k"][u]
+    ex["tope"][r_] = pos["G"][u]
+    ex["tau_capa"][r_] = pos["tau"][u]
+    # q = softmax(s / (tau T) + g) (``corrector_vivo.log_q``): g ya esta en nats
+    orden = np.argsort(-pos["s"][u], kind="stable")
+    g = pos["g_serv"][u].astype(np.float64)
+    ex["dg"][r_] = g[orden[0]] - g[orden[1]]
 
 
 CUENTAS = ("descartadas", "tramo", "nb_P", "nb_cadena", "nb_otro")
@@ -386,7 +471,8 @@ def filas_politicas(fr: dict, tramo_sel: int) -> dict | None:
         return None
     fl, gl = _senales(fr, True)
     fc, gc = _senales(fr, False)
-    e, mot = esperada_en_el_corte(fr, tau, nb)
+    ex = {k: np.full(len(m), np.nan) for k in MEDIDAS}
+    e, mot = esperada_en_el_corte(fr, tau, nb, ex)
     filas = np.arange(len(m))
     tt = np.minimum(tau, P - 1)
     ev = (fr["hoja_eval"][filas, tt] != 0) & (tau < nb)
@@ -396,6 +482,7 @@ def filas_politicas(fr: dict, tramo_sel: int) -> dict | None:
             "tau": tau[sel], "hojas": hojas[sel], "ns": ns[sel],
             "fl": fl[sel], "gl": gl[sel], "fc": fc[sel], "gc": gc[sel], "e": e[sel],
             "mot": mot[sel], "ev": ev[sel], "ac": ac[sel],
+            **{k: x[sel] for k, x in ex.items()},
             "tramo": int(en_tramo.sum()), "descartadas": int((en_tramo & ~sel).sum()),
             "nb_P": int((sel & (nb_cap == P)).sum()),
             "nb_cadena": int((sel & (nb_cap == nb) & (nb_cap < P)).sum()),
@@ -587,12 +674,71 @@ def politicas(raiz: pathlib.Path, tramo_nom: str) -> int:
               f"{int(cut.sum())} cortes; en j0 "
               f"{d['e'][cut & (d['tau'] == 0)].mean():.4f} "
               f"({int((cut & (d['tau'] == 0)).sum())})")
-    # (4): valor de cada politica, dos mitades por pedido (ajusta en una, evalua en la
-    # otra); la parte de mas alla de la cadena servida se imputa igual en todas con
-    # las tablas finas de la p1 leida
+    corte_q1(d, raiz.name, tramo_nom)
+    valor_politicas(AQ, d, f"{raiz.name}", tramo_nom, "")
+    # el techo: con la hoja sorteada de q sin filtros donde la q filtrada de la
+    # cadena es 1 (hoy no se evalua ahi)
+    techo = dict(d, e=np.where(d["mot"] == 4, d["e_sin_filtro"], d["e"]))
+    valor_politicas(AQ, techo, f"{raiz.name}", tramo_nom,
+                    " techo con la hoja sin filtro donde q1 = 1")
+    return 0
+
+
+def _cuantiles(x: np.ndarray) -> str:
+    x = x[np.isfinite(x)]
+    if not len(x):
+        return "-"
+    p10, p50, p90 = np.percentile(x, [10, 50, 90])
+    return f"mediana {p50:.4g} (p10 {p10:.4g}, p90 {p90:.4g}; {len(x)})"
+
+
+def corte_q1(d: dict, nombre: str, tramo_nom: str) -> None:
+    """Filas de los cortes con q (filtrada) del token de la cadena = 1 contra los
+    demas: que filtro lo deja en 1, si la cruda filtrada tambien, log10(1 - q1) sin
+    filtros, temperatura, min_p, top_k, tope, tau de la capa y la diferencia de g
+    entre los dos primeros por puntaje crudo; y la esperada de la hoja sin filtro."""
+    cortes = (d["tau"] < d["nb"]) & np.isfinite(d["l1m_srv"])
+    q1 = d["mot"] == 4
+    for v in np.unique(d["version"]):
+        pre = f"{nombre} v{v} {tramo_nom}"
+        sv = (d["version"] == v) & cortes
+        for nom, m in (("q1 = 1", sv & q1), ("q1 < 1", sv & ~q1)):
+            n = int(m.sum())
+            if not n:
+                continue
+            filtros = ", ".join(
+                f"{k[3:]} {int(np.nansum(d[k][m]))}" for k in
+                ("q1_solo_min_p", "q1_solo_top_k", "q1_solo_top_p"))
+            topk = collections.Counter(d["top_k"][m].astype(np.int64).tolist())
+            _fila(f"{pre} corte {nom}: {n} cortes ({100.0 * n / max(sv.sum(), 1):.1f} "
+                  f"%); en 1 con un solo filtro: {filtros}; en 1 con la cruda "
+                  f"filtrada {int(np.nansum(d['q1_cruda_filtrada'][m]))}; con otros "
+                  f"candidatos que el filtro deja (q1 = 1 por redondeo) "
+                  f"{int((d['otros_vivos'][m] > 0).sum())}, log10(1 - q1) filtrada "
+                  f"{_cuantiles(d['l1m_filtrada'][m] / np.log(10))}; "
+                  f"log10(1 - q1) sin filtros, servida "
+                  f"{_cuantiles(d['l1m_srv'][m] / np.log(10))}, cruda "
+                  f"{_cuantiles(d['l1m_cruda'][m] / np.log(10))}")
+            _fila(f"{pre} corte {nom} parametros: T {_cuantiles(d['temp'][m])}; min_p "
+                  f"efectivo {_cuantiles(d['min_p'][m])}; top_k "
+                  + ", ".join(f"{k} {c}" for k, c in topk.most_common(4))
+                  + f"; tope {_cuantiles(d['tope'][m])}; tau de la capa "
+                  f"{_cuantiles(d['tau_capa'][m])}; g del primero menos g del "
+                  f"segundo (nats) {_cuantiles(d['dg'][m])}")
+            _fila(f"{pre} corte {nom} hoja sin filtro: esperada "
+                  f"{np.nanmean(d['e_sin_filtro'][m]):.4f}, con la regla de hoy "
+                  f"{np.nanmean(d['e'][m]):.4f}; en j0 "
+                  f"{np.nanmean(d['e_sin_filtro'][m & (d['tau'] == 0)]):.4f} "
+                  f"({int((m & (d['tau'] == 0)).sum())})")
+
+
+def valor_politicas(AQ, d: dict, nombre: str, tramo_nom: str, etiqueta: str) -> None:
+    """(4): valor de cada politica, dos mitades por pedido (ajusta en una, evalua en
+    la otra); la parte de mas alla de la cadena servida se imputa igual en todas con
+    las tablas finas de la p1 leida."""
     for v in np.unique(d["version"]):
         sv = d["version"] == v
-        pre = f"{raiz.name} v{v} {tramo_nom}"
+        pre = f"{nombre} v{v} {tramo_nom}{etiqueta}"
         nom_pol = ["servida", "cadena", "mejor fija", "SK-101 20 tramos leida",
                    "(i) fina leida", "(ii) fina cruda", "(iii) 20 tramos cruda"]
         vals = {k: np.zeros(int(sv.sum())) for k in nom_pol}
@@ -646,7 +792,6 @@ def politicas(raiz: pathlib.Path, tramo_nom: str) -> int:
         _fila(f"{pre} control: tok/paso emitido real {real:.4f}, esperado con la "
               f"servida {vals['servida'].mean():.4f}; esperada menos aceptada de las "
               f"hojas en el corte {dif:+.4f} por paso")
-    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
