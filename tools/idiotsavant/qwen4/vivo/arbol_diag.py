@@ -25,8 +25,20 @@ TRAMO]``), sobre todas las filas guardables de la carpeta:
   ``origen`` la marca en tau + 1; y pasos, hojas evaluadas y aceptadas, que se
   comparan con ``[Q4 VIVO TRAMO]``.
 
+Con ``--politicas TRAMO`` (solo ese tramo, filas con temperatura > 0): la cadena
+aceptada en j0 y j1 por tramo fino de la p1 que lee SK-101 y de la cruda, la
+aceptacion esperada de una hoja sorteada en el corte (regla del residuo con la fila
+verificada del Qwen4, colgada o no) y, por version, el valor fuera de linea de
+politicas de la forma (la servida, la cadena, la mejor fija y SK-101 con tablas de 20
+tramos o finas sobre la senal leida o la cruda, con la regla medible), con tablas
+ajustadas en una mitad de los pedidos y evaluadas en la otra. Supuestos: la cadena
+se acepta igual con cualquier forma (mismo corte tau mientras quepa); la hoja vale
+su esperada en el corte; lo de mas alla de la cadena servida (tau = nb) se imputa
+con las tablas finas de la p1 leida en todas las politicas; sin la regla del cierre
+de grupo de QSA (la base no esta en la captura).
+
 Uso (por el panel): ``lanzar_q4.py herramienta vivo_arbol_diag --fondo -- DIR
-[DIR ...]``.
+[DIR ...] [--resumen | --politicas respuesta]``.
 """
 
 from __future__ import annotations
@@ -231,12 +243,351 @@ def informe(acc: dict, nombre: str, resumen: bool = False) -> None:
               f"{a['eval']} aceptadas {a['eval_acep']}")
 
 
+# --- --politicas: resolucion de la senal de SK-101 y valor de otras politicas ---------
+
+# tramos finos de p1 (y de m1 en j = 3): los de 0,05 de SK-101 parten 0,95-1,0 en uno
+FINOS = np.array([0.0, 0.5, 0.7, 0.8, 0.9, 0.95, 0.97, 0.99, 0.997, 0.999, 1.0])
+NB_SK = 20  # arbol_q4.NB
+
+
+def _arbol_q4():
+    """``vllm/idiotsavant/arbol_q4.py`` cargado por ruta (FORMAS y valor_forma, la
+    referencia de SK-101) sin el paquete ``vllm`` entero."""
+    import importlib.util
+    ruta = CV.RAIZ_REPO / "vllm" / "idiotsavant" / "arbol_q4.py"
+    spec = importlib.util.spec_from_file_location("_arbol_q4_diag", ruta)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _logits(fr: dict, corregido: bool) -> np.ndarray:
+    """[n, P, K] puntaje / T (los que lee SK-101 o los crudos), -inf los no finitos."""
+    m = fr["meta"]
+    temp = m["temp"].astype(np.float64)
+    T_ = np.where(temp != 0, temp, 1.0)
+    s = fr["s"].astype(np.float64)
+    if corregido:
+        tope = m["tope"].astype(np.float64)
+        G = np.where(np.isfinite(tope) & (tope > 0), tope, np.inf)[:, None, None]
+        g = np.clip(fr["g"].astype(np.float64), -G, G)
+        s = s + (m["tau"].astype(np.float64) * T_[:, None])[..., None] * g
+    x = s / T_[:, None, None]
+    return np.where(np.isfinite(x), x, -np.inf)
+
+
+def _senales(fr: dict, corregido: bool) -> tuple[np.ndarray, np.ndarray]:
+    """([n, P] la senal de f de SK-101 con la regla medible: p1 de la cadena en j < 3,
+    m1 = max de q en j = 3, nada (NaN) en j > 3; [n, P] la de g: m2 / (1 - m1))."""
+    x = _logits(fr, corregido)
+    xs = -np.sort(-x, axis=-1)
+    x1, x2 = xs[..., 0:1], xs[..., 1:2]
+    with np.errstate(invalid="ignore", over="ignore"):
+        m1 = 1.0 / np.exp(x - np.where(np.isfinite(x1), x1, 0.0)).sum(-1)
+        resto = np.exp(xs[..., 1:] - np.where(np.isfinite(x2), x2, 0.0)).sum(-1)
+        qm = np.where(np.isfinite(xs[..., 1]), np.minimum(1.0, 1.0 / resto), 0.0)
+    p1 = p1_cadena(fr, corregido)
+    p1 = p1[0] if corregido else p1
+    f = np.full(p1.shape, np.nan)
+    f[:, :3] = p1[:, :3]
+    f[:, 3] = m1[:, 3]
+    return f, qm
+
+
+def esperada_en_el_corte(fr: dict, tau: np.ndarray, nb: np.ndarray) -> np.ndarray:
+    """[n] aceptacion esperada de una hoja sorteada en el nodo del corte tau (< nb),
+    colgada o no: la regla del residuo (``corrector_vivo.regla_hoja``) con la p del
+    Qwen4 de la fila verificada del corte, la q servida y p_tau = prod min(p/q, 1) de
+    la cadena aceptada antes (como ``corrector_vivo.hojas_residuo``). NaN sin corte o
+    sin la fila; 0 si la regla no evalua (Z = 0 o q del token de la cadena = 1)."""
+    n = len(fr["meta"])
+    out = np.full(n, np.nan)
+    pos, _ = CV.posiciones(fr)
+    if not len(pos.get("p", ())):
+        return out
+    mapa = np.full((n, P), -1, np.int64)
+    mapa[pos["fila"], pos["j"]] = np.arange(len(pos["p"]))
+    q_s = np.exp(CV.log_q(pos, pos["g_serv"].astype(np.float32)))
+    icad = fr.get(FMT.CAMPO_IDX_CADENA)
+    for r_ in np.nonzero(tau < nb)[0].tolist():
+        j_ = int(tau[r_])
+        us = mapa[r_, :j_ + 1]
+        if (us < 0).any():
+            continue
+        acept = int(fr["hoja_origen"][r_, j_]) == FMT.HOJA_BONO
+        k1 = int(icad[r_, j_]) if acept and icad is not None else (
+            -1 if acept else int(fr["idx"][r_, j_]))
+        if k1 < 0:
+            continue
+        log_tau = 0.0
+        for i in range(j_):
+            u = int(us[i])
+            c = pos["cand"][u]
+            igual = c == c[int(fr["idx"][r_, i])]
+            px, qx = float(pos["p"][u][igual].sum()), float(q_s[u][igual].sum())
+            if px <= 0 or qx <= 0:
+                log_tau = -np.inf
+                break
+            log_tau = min(log_tau + np.log(px) - np.log(qx), 0.0)
+        u = int(us[j_])
+        c = pos["cand"][u]
+        prim1 = int(np.argmax(c == c[k1]))
+        qs = CV._por_token(c, q_s[u])
+        regla = CV.regla_hoja(float(np.exp(log_tau)), CV._por_token(c, pos["p"][u]),
+                              qs, qs, prim1)
+        out[r_] = 0.0 if regla is None else regla[0]
+    return out
+
+
+def filas_politicas(fr: dict, tramo_sel: int) -> dict | None:
+    """Por fila del tramo (posicion 0) con temperatura > 0 y nb = P - hojas servidas:
+    version, pedido, nb, tau, hojas servidas, emitidos, senales leidas y crudas y la
+    esperada de la hoja en el corte."""
+    m = fr["meta"]
+    if not len(m) or "hoja_tok" not in fr:
+        return None
+    ns = m["ns"].astype(np.int64)
+    nb = np.minimum(m["nb"].astype(np.int64), P)
+    bono = fr["hoja_origen"] == FMT.HOJA_BONO
+    tau = np.minimum(np.clip(ns - 1 - bono.any(1), 0, None), nb)
+    hojas = fr["hoja_tok"] >= 0
+    tramo = np.minimum(m["tramo"][:, 0].astype(np.int64), len(TRAMOS) - 1)
+    sel = (tramo == tramo_sel) & (m["temp"] > 0) & (nb == P - hojas.sum(1))
+    if not sel.any():
+        return None
+    fl, gl = _senales(fr, True)
+    fc, gc = _senales(fr, False)
+    e = esperada_en_el_corte(fr, tau, nb)
+    return {"version": m["version"][sel].astype(np.int64),
+            "pedido": m["pedido"][sel].astype(np.int64), "nb": nb[sel],
+            "tau": tau[sel], "hojas": hojas[sel], "ns": ns[sel],
+            "fl": fl[sel], "gl": gl[sel], "fc": fc[sel], "gc": gc[sel], "e": e[sel],
+            "descartadas": int(((tramo == tramo_sel) & ~sel).sum())}
+
+
+def _bins(x: np.ndarray, fino: bool) -> np.ndarray:
+    if fino:
+        return np.clip(np.searchsorted(FINOS, np.nan_to_num(x), side="right") - 1,
+                       0, len(FINOS) - 2)
+    return np.clip(np.nan_to_num(x * NB_SK).astype(np.int64), 0, NB_SK - 1)
+
+
+def ajustar(d: dict, sel: np.ndarray, senal: str, fino: bool) -> dict:
+    """Tablas f [P][tramo] (cadena aceptada en j dado que llego, j < nb, por tramo de
+    la senal de j; j > 3: la media de la posicion) y g [P][tramo de q] (la esperada
+    de la hoja en el corte j); los tramos vacios toman la media de la posicion."""
+    nbf = len(FINOS) - 1 if fino else NB_SK
+    fs, gs = d["f" + senal], d["g" + senal]
+    F = np.zeros((P, nbf))
+    G = np.zeros((P, NB_SK))
+    for j in range(P):
+        ll = sel & (d["tau"] >= j) & (j < d["nb"])
+        ac = ll & (d["tau"] > j)
+        fm = ac.sum() / max(ll.sum(), 1)
+        F[j] = fm
+        if j <= 3:
+            b = _bins(fs[:, j], fino)
+            nn = np.bincount(b[ll], minlength=nbf)
+            aa = np.bincount(b[ac], minlength=nbf)
+            F[j] = np.where(nn > 0, aa / np.maximum(nn, 1), fm)
+        cut = sel & (d["tau"] == j) & (j < d["nb"]) & np.isfinite(d["e"])
+        gm = d["e"][cut].mean() if cut.any() else 0.0
+        b = _bins(gs[:, j], False)
+        nn = np.bincount(b[cut], minlength=NB_SK)
+        ss = np.bincount(b[cut], weights=d["e"][cut], minlength=NB_SK)
+        G[j] = np.where(nn > 0, ss / np.maximum(nn, 1), gm)
+    return {"F": F, "G": G, "senal": senal, "fino": fino}
+
+
+def fg_de(d: dict, t: dict) -> tuple[np.ndarray, np.ndarray]:
+    """[n, P] f y g de cada fila con las tablas ``t``."""
+    fs, gs = d["f" + t["senal"]], d["g" + t["senal"]]
+    n = len(d["tau"])
+    f = np.empty((n, P))
+    g = np.empty((n, P))
+    for j in range(P):
+        f[:, j] = (t["F"][j][_bins(fs[:, j], t["fino"])] if j <= 3
+                   else t["F"][j][0])
+        g[:, j] = t["G"][j][_bins(gs[:, j], False)]
+    return f, g
+
+
+def valores_formas(AQ, f: np.ndarray, g: np.ndarray) -> np.ndarray:
+    """[n, S] aceptados esperados de cada forma (``arbol_q4.valor_forma``)."""
+    n = len(f)
+    llegar = np.ones((n, P + 1))
+    for s in range(P):
+        llegar[:, s + 1] = llegar[:, s] * f[:, s]
+    out = np.zeros((n, len(AQ.FORMAS)))
+    for k, h in enumerate(AQ.FORMAS):
+        c = AQ.T - len(h)
+        v = llegar[:, 1:c].sum(1)
+        for j in h:
+            v = v + llegar[:, j] * (1.0 - f[:, j]) * g[:, j]
+        out[:, k] = v
+    return out
+
+
+def valor_politica(AQ, d: dict, forma: np.ndarray, f_imp: np.ndarray,
+                   g_imp: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """([n] tokens esperados por paso con la forma ``forma`` [n] (indice de FORMAS),
+    [n] la parte imputada). Con el corte visto (tau < nb servido) y la cadena de la
+    forma mas larga que tau: tau + la esperada de la hoja si la forma cuelga una en
+    tau; con la cadena de la forma mas corta: toda su cadena. Con la cadena servida
+    aceptada entera (tau = nb) y la de la forma mas larga: lo de mas con ``f_imp`` y
+    ``g_imp`` de la fila. Mas el token del Qwen4."""
+    n = len(forma)
+    v = np.zeros(n)
+    imp = np.zeros(n)
+    tau, nb, e = d["tau"], d["nb"], d["e"]
+    for k, h in enumerate(AQ.FORMAS):
+        m = forma == k
+        if not m.any():
+            continue
+        nbp = P - len(h)
+        visto = m & (tau < nb)
+        corto = visto & (tau >= nbp)
+        v[corto] = nbp
+        dentro = visto & (tau < nbp)
+        hoja = np.zeros(n, bool)
+        for j in h:
+            hoja |= tau == j
+        ee = np.where(np.isfinite(e), e, g_imp[np.arange(n), np.minimum(tau, P - 1)])
+        v[dentro] = tau[dentro] + np.where(hoja, ee, 0.0)[dentro]
+        todo = m & (tau >= nb)
+        v[todo & (nbp <= nb)] = nbp
+        for r_ in np.nonzero(todo & (nbp > nb))[0].tolist():
+            L, x = 1.0, 0.0
+            for i in range(int(nb[r_]), nbp):
+                if i in h:
+                    x += L * (1.0 - f_imp[r_, i]) * g_imp[r_, i]
+                L *= f_imp[r_, i]
+                x += L
+            v[r_] = nb[r_] + x
+            imp[r_] = x
+    return v + 1.0, imp
+
+
+def _media_ic(x: np.ndarray, ped: np.ndarray) -> str:
+    """Media y error estandar por pedido (sumas por pedido)."""
+    if not len(x):
+        return "-"
+    u, inv = np.unique(ped, return_inverse=True)
+    sx = np.bincount(inv, weights=x)
+    sn = np.bincount(inv).astype(np.float64)
+    mu = sx.sum() / sn.sum()
+    if len(u) < 2:
+        return f"{mu:+.4f}"
+    se = np.sqrt(len(u) / (len(u) - 1) * ((sx - mu * sn) ** 2).sum()) / sn.sum()
+    return f"{mu:+.4f} (+- {1.96 * se:.4f}, {len(u)} pedidos)"
+
+
+def politicas(raiz: pathlib.Path, tramo_nom: str) -> int:
+    AQ = _arbol_q4()
+    t_sel = TRAMOS.index(tramo_nom)
+    partes = []
+    for dd in FMT.fragmentos(raiz):
+        fr = FMT.leer_fragmento(dd, x_otra_version=True)
+        x = filas_politicas(fr, t_sel)
+        if x is not None:
+            partes.append(x)
+    if not partes:
+        _fila(f"{raiz.name} MAL sin filas del arbol en {tramo_nom}")
+        return 1
+    d = {k: (np.concatenate([p[k] for p in partes]) if k != "descartadas"
+             else sum(p[k] for p in partes)) for k in partes[0]}
+    _fila(f"{raiz.name} politicas {tramo_nom}: filas {len(d['tau'])} (descartadas "
+          f"{d['descartadas']}: nb distinto de P - hojas servidas); con la esperada de "
+          f"la hoja en el corte {int(np.isfinite(d['e']).sum())} de "
+          f"{int((d['tau'] < d['nb']).sum())} cortes")
+    # (a) y (b): f de j0 por tramo fino de la p1 leida y de la cruda
+    for v in np.unique(d["version"]):
+        sv = d["version"] == v
+        pre = f"{raiz.name} v{v} {tramo_nom}"
+        for j in range(2):
+            for senal, nom in (("l", "leida por SK-101"), ("c", "cruda")):
+                ll = sv & (d["tau"] >= j) & (j < d["nb"])
+                b = _bins(d["f" + senal][:, j], True)
+                txt = []
+                for k in range(len(FINOS) - 1):
+                    mb = ll & (b == k)
+                    if mb.any():
+                        txt.append(f"{FINOS[k]:g}-{FINOS[k + 1]:g} "
+                                   f"{(mb & (d['tau'] > j)).sum() / mb.sum():.3f} "
+                                   f"({100.0 * mb.sum() / max(ll.sum(), 1):.1f} %)")
+                _fila(f"{pre} fino j{j} p1 {nom}: cadena aceptada por tramo (parte de "
+                      f"los que llegan, {int(ll.sum())}): " + " | ".join(txt))
+        cut = sv & (d["tau"] < d["nb"]) & np.isfinite(d["e"])
+        _fila(f"{pre} hoja en el corte: esperada media {d['e'][cut].mean():.4f} en "
+              f"{int(cut.sum())} cortes; en j0 "
+              f"{d['e'][cut & (d['tau'] == 0)].mean():.4f} "
+              f"({int((cut & (d['tau'] == 0)).sum())})")
+    # (4): valor de cada politica, dos mitades por pedido (ajusta en una, evalua en la
+    # otra); la parte de mas alla de la cadena servida se imputa igual en todas con
+    # las tablas finas de la p1 leida
+    for v in np.unique(d["version"]):
+        sv = d["version"] == v
+        pre = f"{raiz.name} v{v} {tramo_nom}"
+        nom_pol = ["servida", "cadena", "mejor fija", "SK-101 20 tramos leida",
+                   "(i) fina leida", "(ii) fina cruda", "(iii) 20 tramos cruda"]
+        vals = {k: np.zeros(int(sv.sum())) for k in nom_pol}
+        imps = {k: np.zeros(int(sv.sum())) for k in nom_pol}
+        reparto = {k: collections.Counter() for k in nom_pol}
+        idx_v = np.nonzero(sv)[0]
+        ped = d["pedido"][idx_v]
+        serv = np.array([AQ.FORMAS.index(tuple(np.nonzero(h)[0].tolist()))
+                         for h in d["hojas"][idx_v]])
+        for mitad in (0, 1):
+            ev = (ped % 2) == mitad
+            aj = np.zeros(len(d["tau"]), bool)
+            aj[idx_v[~ev]] = True
+            de = {k: x[idx_v[ev]] for k, x in d.items() if k != "descartadas"}
+            t_imp = ajustar(d, aj, "l", True)
+            f_imp, g_imp = fg_de(de, t_imp)
+            tablas = {"SK-101 20 tramos leida": ajustar(d, aj, "l", False),
+                      "(i) fina leida": t_imp,
+                      "(ii) fina cruda": ajustar(d, aj, "c", True),
+                      "(iii) 20 tramos cruda": ajustar(d, aj, "c", False)}
+            ne = int(ev.sum())
+            elegidas = {"servida": serv[ev], "cadena": np.zeros(ne, np.int64)}
+            # la mejor forma fija, elegida en la mitad de ajuste
+            de_aj = {k: x[idx_v[~ev]] for k, x in d.items() if k != "descartadas"}
+            fa, ga = fg_de(de_aj, t_imp)
+            mf = [valor_politica(AQ, de_aj, np.full(len(de_aj["tau"]), k), fa, ga)[0]
+                  .mean() for k in range(len(AQ.FORMAS))]
+            elegidas["mejor fija"] = np.full(ne, int(np.argmax(mf)))
+            for nom, t in tablas.items():
+                f, g = fg_de(de, t)
+                elegidas[nom] = valores_formas(AQ, f, g).argmax(1)
+            for nom, fo in elegidas.items():
+                val, im = valor_politica(AQ, de, fo, f_imp, g_imp)
+                vals[nom][ev] = val
+                imps[nom][ev] = im
+                reparto[nom].update(fo.tolist())
+        real = d["ns"][idx_v].mean()
+        base = vals["SK-101 20 tramos leida"]
+        for nom in nom_pol:
+            rep = ", ".join(f"{'+'.join(map(str, AQ.FORMAS[k])) or 'c'} "
+                            f"{100.0 * c / len(idx_v):.1f}%"
+                            for k, c in reparto[nom].most_common(4))
+            _fila(f"{pre} politica {nom}: tok/paso esperado {vals[nom].mean():.4f} "
+                  f"(imputado {imps[nom].mean():.4f}); contra SK-101 20 tramos leida "
+                  f"{_media_ic(vals[nom] - base, ped)}; formas {rep}")
+        _fila(f"{pre} control: tok/paso emitido real {real:.4f}, esperado con la "
+              f"servida {vals['servida'].mean():.4f}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("carpetas", nargs="+")
     ap.add_argument("--resumen", action="store_true",
                     help="una fila por version y tramo (la del cierre de "
                          "vivo_engine carga)")
+    ap.add_argument("--politicas", default=None, choices=TRAMOS,
+                    help="en ese tramo: f de j0 y j1 por tramo fino de la p1 leida y "
+                         "de la cruda, y el valor fuera de linea de otras politicas "
+                         "de la forma")
     a = ap.parse_args(argv)
     malos = 0
     for c in a.carpetas:
@@ -245,6 +596,9 @@ def main(argv: list[str] | None = None) -> int:
         if not frs:
             _fila(f"{raiz.name} MAL sin fragmentos en {raiz}")
             malos += 1
+            continue
+        if a.politicas:
+            malos += politicas(raiz, a.politicas)
             continue
         acc: dict = collections.defaultdict(
             lambda: collections.defaultdict(float, forma=collections.Counter()))

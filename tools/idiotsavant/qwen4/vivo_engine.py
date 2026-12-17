@@ -760,9 +760,12 @@ def resumen_arbol(p: Panel, k: str) -> bool:
     """Con el arbol: ``vivo/arbol_diag.py --resumen`` sobre la captura del arranque
     en curso (CPU), una fila por version y tramo (pasos solo cadena, hoja y rescate
     en j0, p1 que lee SK-101 contra la cadena real)."""
-    carpeta = http("/vivo/estado", k).get("carpeta")
+    # la captura de la capa (``corrector.captura``), no la de las corridas
+    cap = (http("/vivo/estado", k).get("corrector") or {}).get("captura")
+    carpeta = cap.get("carpeta") if isinstance(cap, dict) else None
     if not carpeta:
-        p.anotar("forma arbol  MAL el engine no publica la carpeta de la captura")
+        p.anotar("forma arbol  MAL el engine no publica la carpeta de la captura "
+                 "de la capa")
         return False
     p.etapa("resumen de la forma del arbol", 600)
     r = subprocess.run([sys.executable, str(AQUI / "vivo" / "arbol_diag.py"),
@@ -778,6 +781,9 @@ def resumen_arbol(p: Panel, k: str) -> bool:
 
 _RESIDUO = re.compile(r"\[Q4 RESIDUO SK-104\][^\n]*")
 _PASOS_ARBOL = re.compile(r"\[Q4 ARBOL\] \d+ pasos[^\n]*")
+# el estado de las tablas de la forma (iniciales o recalibradas, reinicios, version)
+_CALIBRACION = re.compile(
+    r"\[Q4 ARBOL CALIBRACION\] tablas (iniciales|recalibradas [^)]*\))")
 
 
 def anotar_arbol(p: Panel) -> bool:
@@ -800,6 +806,9 @@ def anotar_arbol(p: Panel) -> bool:
     ok = ok and bool(tramo)
     pasos = _PASOS_ARBOL.findall(texto)
     p.anotar(f"arbol pasos  {pasos[-1] if pasos else '- (menos de 2000 pasos)'}")
+    calib = _CALIBRACION.findall(texto)
+    p.anotar("arbol calib  " + (calib[-1] if calib
+                                else "- (sin linea [Q4 ARBOL CALIBRACION])"))
     residuo = _RESIDUO.findall(texto)
     p.anotar(f"residuo      {'ok ' if residuo else 'MAL'} lineas {len(residuo)}; "
              f"{residuo[-1] if residuo else 'sin linea [Q4 RESIDUO SK-104]'}")
