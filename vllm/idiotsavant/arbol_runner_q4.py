@@ -1335,12 +1335,14 @@ def _preparar_forma(spec, n: int, K: int, dev) -> None:
     centro = (torch.arange(NB, dtype=torch.float32, device=dev) + 0.5) / NB
     E.F0 = centro.repeat(K, 1).contiguous()
     E.G0 = E.F0.clone()
+    E.F, E.G = E.F0.clone(), E.G0.clone()
     if HOJA_UNICA:
         from vllm.idiotsavant import hoja_unica_q4
 
-        # el tramo 0 de g es el de un solo candidato vivo (ver ``G_TRAMO0``)
-        E.G0[:, 0] = hoja_unica_q4.G_TRAMO0
-    E.F, E.G = E.F0.clone(), E.G0.clone()
+        # el tramo 0 de g es el de un solo candidato vivo (ver ``G_TRAMO0``); solo en
+        # la tabla de los lotes de sorteo (la recalibracion lo reemplaza al juntar
+        # muestras): ``E.G0``, la de un lote con algun greedy, queda como siempre
+        E.G[:, 0] = hoja_unica_q4.G_TRAMO0
     m = 4 * K * NB + 2 * len(arbol_q4.FORMAS) + 3
     E.cnt_forma = torch.zeros(m, dtype=torch.int64, device=dev)
     if RECALIBRAR:
