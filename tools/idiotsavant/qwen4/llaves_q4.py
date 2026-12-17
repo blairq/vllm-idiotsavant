@@ -350,6 +350,14 @@ LLAVES = (
           "llave_arbol_q4.revisar_sin_aceptar", ("log", "panel"),
           pide=("arbol_hojas", "arbol", "gdn_sk71"),
           entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
+    Llave("--arbol-espejo", "VLLM_Q4_ARBOL_ESPEJO", "arbol_espejo",
+          "diagnostico: servir con VLLM_Q4_ARBOL_ESPEJO=1 (cada hoja de "
+          "--arbol-hojas lleva el token del nodo de la cadena de su profundidad y se "
+          "acepta en su lugar; prende --arbol-hojas): mismos hashes que la cadena y "
+          "hojas aceptadas > 0",
+          "llave_arbol_q4.revisar_espejo", ("log", "panel"),
+          pide=("arbol_hojas", "arbol", "gdn_sk71"),
+          entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
     Llave("--moe-generico", "VLLM_Q4_MOE_GENERICO", "moe_generico",
           "servir con VLLM_Q4_MOE_GENERICO=1 (a sabiendas: un MoE que no va por el "
           "propio del Qwen4 va por el de vLLM, orden por atomicAdd, no determinista; "

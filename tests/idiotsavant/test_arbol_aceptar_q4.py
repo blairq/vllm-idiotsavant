@@ -200,3 +200,47 @@ def test_bono_de_la_hoja_token_y_logprob():
             fila = r * T + (int(L[r]) if hay[r] and i == int(d[r]) else i)
             esperado = float(ref[fila, int(s[r, i])])
             assert abs(float(lp[r * T + i]) - esperado) < 1e-5, (r, i, formas[r])
+
+
+def test_espejo_acepta_la_hoja_en_lugar_del_nodo():
+    """``espejo`` (``--arbol-espejo``): cada hoja lleva el token del nodo de la cadena
+    de su profundidad. Si ese nodo se acepta, se acepta la primera hoja (la del padre
+    mas bajo) en su lugar: los mismos tokens que la cadena hasta su profundidad, el
+    bono de la fila de la hoja y el paso termina ahi. ``sin_hojas``: la cadena."""
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    g = torch.Generator().manual_seed(94)
+    formas = [f for f in _formas() if any(p != i - 1 for i, p in enumerate(f))]
+    R = len(formas)
+    padre = torch.tensor(formas, dtype=torch.int32)
+    vistos = 0
+    for _ in range(10):
+        obj = torch.randint(0, 6, (R, T), generator=g)
+        tok = torch.randint(0, 6, (R, T), generator=g)
+        tok = torch.where(torch.rand(R, T, generator=g) < 0.8,
+                          obj.gather(1, padre.long().clamp_min(0)), tok)
+        for r in range(R):  # la hoja copia el token del nodo de su profundidad
+            for j in range(T):
+                if formas[r][j] != j - 1:
+                    tok[r, j] = tok[r, formas[r][j] + 1]
+        args = (tok.to(DEV).int(), obj.to(DEV), padre.to(DEV))
+        s, n, (hay, L, d) = ar.aceptar(*args, espejo=True)
+        sc, nc, (hc, _, _) = ar.aceptar(*args, sin_hojas=True)
+        s, n, hay, L, d = s.cpu(), n.cpu(), hay.cpu(), L.cpu(), d.cpu()
+        assert not hc.any()
+        for r in range(R):
+            f = formas[r]
+            k = 0
+            while k + 1 < T and f[k + 1] == k and tok[r, k + 1] == obj[r, k]:
+                k += 1
+            hojas = sorted((f[j], j) for j in range(T) if f[j] != j - 1 and f[j] < k)
+            if not hojas:
+                assert not hay[r] and int(n[r]) == int(nc[r]), (r, f)
+                continue
+            p, fila = hojas[0]
+            vistos += 1
+            assert hay[r] and int(L[r]) == fila and int(d[r]) == p + 1, (r, f)
+            assert int(n[r]) == p + 2
+            assert s[r, :p + 1].tolist() == tok[r, 1:p + 2].tolist()
+            assert int(s[r, p + 1]) == int(obj[r, fila])
+    assert vistos >= 20

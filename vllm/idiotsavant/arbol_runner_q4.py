@@ -52,6 +52,10 @@ HOJAS = tuple(int(x) for x in os.environ.get("VLLM_Q4_ARBOL_HOJAS", "").split(",
 # Diagnostico (VLLM_Q4_ARBOL_SIN_ACEPTAR=1, ``--arbol-sin-aceptar``): las hojas se
 # calculan y escriben su KV y su anillo, pero ninguna se acepta (la cadena acortada).
 SIN_ACEPTAR = os.environ.get("VLLM_Q4_ARBOL_SIN_ACEPTAR", "0") == "1"
+# Diagnostico (VLLM_Q4_ARBOL_ESPEJO=1, ``--arbol-espejo``): cada hoja lleva el token
+# del nodo de la cadena de su profundidad y, si ese nodo se acepta, se acepta la hoja
+# en su lugar (el paso termina ahi; el bono sale de la fila de la hoja).
+ESPEJO = os.environ.get("VLLM_Q4_ARBOL_ESPEJO", "0") == "1"
 T = arbol_q4.T
 VEN = arbol_q4.VEN
 INFORME = 256  # pasos con hojas entre lineas del contador
@@ -185,8 +189,11 @@ def armar(ib, a) -> None:
             if nh:
                 d = E.d_hojas[:, :nh]
                 d.copy_(E.h_hojas[:, :nh], non_blocking=True)
-                alt = E.alt[ib.idx_mapping[d[1]].long(), d[2]]
-                ib.input_ids[d[0]] = alt.to(ib.input_ids.dtype)
+                if ESPEJO:  # el token del nodo de la cadena de su profundidad
+                    ib.input_ids[d[0]] = ib.input_ids[d[1] * T + d[2] + 1]
+                else:
+                    alt = E.alt[ib.idx_mapping[d[1]].long(), d[2]]
+                    ib.input_ids[d[0]] = alt.to(ib.input_ids.dtype)
             E.subida = torch.cuda.Event()
             E.subida.record()
         E.sucias, E.pedidos_sucios = (n, R) if nh else (0, 0)
@@ -225,7 +232,7 @@ def rope(out: dict, a) -> None:
 
 
 def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor,
-            sin_hojas: bool = False):
+            sin_hojas: bool = False, espejo: bool = False):
     """Recorrido greedy del arbol reducido, en la placa y sin sincronizar.
 
     ``tok`` [R, T]: el token de entrada de cada fila (el borrador; la fila 0 es el
@@ -233,7 +240,9 @@ def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor,
     la forma (cadena 0..c-1 y hojas al final). Devuelve ``sampled`` [R, T] int64 (los
     aceptados y el bono; el resto en 0), ``num_sampled`` [R] int32 y, por pedido,
     (hay hoja, fila L de la hoja, profundidad d de la hoja). Con ``sin_hojas`` (el
-    diagnostico ``SIN_ACEPTAR``) ninguna hoja se acepta: la cadena de ``padre``.
+    diagnostico ``SIN_ACEPTAR``) ninguna hoja se acepta: la cadena de ``padre``. Con
+    ``espejo`` (``ESPEJO``) la cadena se corta en el padre de la primera hoja que
+    coincide colgada de un nodo aceptado, y esa hoja se acepta.
     """
     R = tok.shape[0]
     f = torch.arange(T, device=tok.device)
@@ -241,6 +250,10 @@ def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor,
     cadena = padre == f - 1  # la fila 0 (padre -1) cuenta como cadena
     coincide = tok == objetivo.gather(1, padre.clamp_min(0))
     k = torch.cumprod((coincide & cadena)[:, 1:].int(), 1).sum(1)  # nodos aceptados
+    if espejo:
+        antes = ~cadena & coincide & (padre < k[:, None])
+        k = torch.minimum(k, torch.where(antes, padre, torch.full_like(padre, T))
+                          .min(1).values)
     hoja_ok = ~cadena & (padre == k[:, None]) & coincide
     if sin_hojas:
         hoja_ok = torch.zeros_like(hoja_ok)
@@ -292,7 +305,7 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
     a = arbol_q4.placa(target_logits.device)
     objetivo = target_logits.argmax(-1).view(R, T)
     sampled, num, E.res = aceptar(draft_sampled.view(R, T), objetivo, a.padre[:R],
-                                  SIN_ACEPTAR)
+                                  SIN_ACEPTAR, ESPEJO)
     E.num = num
     return sampled, num
 
@@ -485,6 +498,7 @@ def instalar() -> None:
     E.instalado = True
     log.info("[Q4 ARBOL] instalado en el runner v2: forma con hojas de %s",
              f"{list(HOJAS)}{' sin aceptar (diagnostico)' if SIN_ACEPTAR else ''}"
+             f"{' espejo (diagnostico)' if ESPEJO else ''}"
              if HOJAS else "ninguna (la cadena)")
 
 
