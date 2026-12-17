@@ -7,9 +7,12 @@
 // cada forma), en fp32 y sin atomicos (mismo resultado en cada corrida).
 //
 // PTX-FP sk101_arbol_forma: aritmetica=151 conversion=5 comparacion=66 movimiento=126
+// SASS-FP sk101_arbol_forma: aritmetica=603 conversion=5
 //
-// Contado en el PTX de esta fuente (sm_86, -O3, --use_fast_math; 17-12, una sola entrada y
-// sin llamadas), todo f32, nada en f64. Aritmetica: el softmax de los puntajes con la
+// Medido con ptx_kernel_q4.py (sm_86, -O3, --use_fast_math; 17-12, una sola entrada y sin
+// llamadas; PTX en docs/idiotsavant/qwen4/ptx/sk101_arbol_forma_sm86.ptx), todo f32, nada en
+// f64. SASS: FADD 203, FMUL 179, FSETP 102, MUFU.EX2 70, FMNMX 31, FSEL 12, MUFU.RCP 6,
+// F2I 4, I2FP 1. Aritmetica: el softmax de los puntajes con la
 // temperatura (ex2.approx 22, rcp/div.approx 6, max/min 7, mul/sub/add .ftz 91) y el valor de
 // cada forma con redondeo fijado (__fadd_rn / __fmul_rn / __fsub_rn: add.rn 14, mul.rn 9,
 // sub.rn 2); comparacion: maximo, alternativo y la forma ganadora (setp 54, selp 12);
