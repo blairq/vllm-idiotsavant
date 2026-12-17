@@ -107,12 +107,20 @@ def uniforme(idx: torch.Tensor, seeds: torch.Tensor, pos: torch.Tensor,
 
 
 def aceptar_residuo(rejection0, target_logits, draft_logits, draft_sampled,
-                    cu_num_logits, pos, idx_mapping, padre, T: int, args, kw):
+                    cu_num_logits, pos, idx_mapping, padre, T: int, args, kw,
+                    tramo=None):
     """El paso con arbol y temperatura (ver el docstring del modulo). ``padre`` [R, T]
     la forma (cadena primero, hojas al final). Devuelve ``sampled`` [R, n],
     ``num`` [R] int32, (hay hoja aceptada, fila L, profundidad d) y cuantas hojas
-    del nodo de corte no se probaron por cerrar grupo (deben ser 0)."""
+    del nodo de corte no se probaron por cerrar grupo (deben ser 0). ``tramo``:
+    ``tramo(nombre)`` mide cada parte (``--arbol-tiempos``)."""
+    from contextlib import nullcontext
+
     from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+    if tramo is None:
+        def tramo(nombre):
+            return nullcontext()
 
     temperature, seeds = args[2], args[3]
     use_fp64 = kw.get("use_fp64", False)
@@ -146,44 +154,48 @@ def aceptar_residuo(rejection0, target_logits, draft_logits, draft_sampled,
     activa = corte & hay & ~cierra & (temp > 0)
     filas = torch.arange(R, device=dev) * T
     # p_tau: el producto acumulado del bloque, min(p_{i-1} * p(X_i) / q(X_i), 1)
-    lg = target_logits.float()
-    lse = torch.logsumexp(lg, -1).view(R, T)
-    K = draft_logits.shape[1]
-    tq = torch.where(temp > 0, temp, torch.ones_like(temp))
-    dl = draft_logits[sl].float() / tq[:, None, None]  # [R, K, V]
-    lse_d = torch.logsumexp(dl, -1)  # [R, K]
-    log_p = torch.zeros(R, device=dev)
-    log_tau = torch.zeros(R, device=dev)
-    for i in range(min(K, T - 1)):
-        x = ds[:, i + 1].long().clamp_min(0)
-        lp = lg[filas + i].gather(1, x[:, None]).squeeze(1) - lse[:, i]
-        lq = dl[:, i].gather(1, x[:, None]).squeeze(1) - lse_d[:, i]
-        log_p = torch.minimum(log_p + lp - lq, torch.zeros_like(log_p))
-        log_tau = torch.where(tau == i + 1, log_p, log_tau)
-    t_ix = tau.clamp(max=K - 1)
-    fila_tau = filas + tau
-    P = torch.exp(lg[fila_tau] - lse.gather(1, tau[:, None]) + log_tau[:, None])
-    q = torch.softmax(dl[torch.arange(R, device=dev), t_ix], -1)
-    res = (P - q).clamp_min(0)
-    Z = res.sum(1, keepdim=True)
-    r = res / Z.clamp_min(1e-30)
-    x1 = ds.gather(1, (tau + 1).clamp(max=T - 1)[:, None]).long().clamp_min(0)
-    x2 = ds.gather(1, L[:, None].long()).long().clamp_min(0)
-    q1 = q.gather(1, x1).squeeze(1)
-    qp = q.scatter(1, x1, 0.0) / (1 - q1).clamp_min(1e-30)[:, None]
-    qp2 = qp.gather(1, x2).squeeze(1)
-    activa &= (Z.squeeze(1) > 0) & (q1 < 1) & (qp2 > 0)
-    pos_hoja = base + tau + 1
-    u = uniforme(sl.to(torch.int32), seeds, pos_hoja, SAL_U)
-    acepta = activa & (u * qp2 <= r.gather(1, x2).squeeze(1))
-    res2 = (r - qp).clamp_min(0)
-    log2 = torch.where(res2 > 0, res2.log(), torch.full_like(res2, float("-inf")))
-    y = gumbel_sample(log2, sl.to(torch.int32), temperature, seeds,
-                      base + tau + SAL_REMUESTREO, apply_temperature=False,
-                      is_drafting=False, use_fp64=use_fp64)
-    bono = gumbel_sample(lg[filas + L.long()], sl.to(torch.int32), temperature, seeds,
-                         pos_hoja + SAL_BONO, apply_temperature=False,
-                         is_drafting=False, use_fp64=use_fp64)
+    with tramo("res_p"):
+        lg = target_logits.float()
+        lse = torch.logsumexp(lg, -1).view(R, T)
+        K = draft_logits.shape[1]
+        tq = torch.where(temp > 0, temp, torch.ones_like(temp))
+        dl = draft_logits[sl].float() / tq[:, None, None]  # [R, K, V]
+        lse_d = torch.logsumexp(dl, -1)  # [R, K]
+        log_p = torch.zeros(R, device=dev)
+        log_tau = torch.zeros(R, device=dev)
+        for i in range(min(K, T - 1)):
+            x = ds[:, i + 1].long().clamp_min(0)
+            lp = lg[filas + i].gather(1, x[:, None]).squeeze(1) - lse[:, i]
+            lq = dl[:, i].gather(1, x[:, None]).squeeze(1) - lse_d[:, i]
+            log_p = torch.minimum(log_p + lp - lq, torch.zeros_like(log_p))
+            log_tau = torch.where(tau == i + 1, log_p, log_tau)
+    with tramo("res_dist"):
+        t_ix = tau.clamp(max=K - 1)
+        fila_tau = filas + tau
+        P = torch.exp(lg[fila_tau] - lse.gather(1, tau[:, None]) + log_tau[:, None])
+        q = torch.softmax(dl[torch.arange(R, device=dev), t_ix], -1)
+        res = (P - q).clamp_min(0)
+        Z = res.sum(1, keepdim=True)
+        r = res / Z.clamp_min(1e-30)
+        x1 = ds.gather(1, (tau + 1).clamp(max=T - 1)[:, None]).long().clamp_min(0)
+        x2 = ds.gather(1, L[:, None].long()).long().clamp_min(0)
+        q1 = q.gather(1, x1).squeeze(1)
+        qp = q.scatter(1, x1, 0.0) / (1 - q1).clamp_min(1e-30)[:, None]
+        qp2 = qp.gather(1, x2).squeeze(1)
+        activa &= (Z.squeeze(1) > 0) & (q1 < 1) & (qp2 > 0)
+    with tramo("res_hoja"):
+        pos_hoja = base + tau + 1
+        u = uniforme(sl.to(torch.int32), seeds, pos_hoja, SAL_U)
+        acepta = activa & (u * qp2 <= r.gather(1, x2).squeeze(1))
+        res2 = (r - qp).clamp_min(0)
+        log2 = torch.where(res2 > 0, res2.log(), torch.full_like(res2, float("-inf")))
+        y = gumbel_sample(log2, sl.to(torch.int32), temperature, seeds,
+                          base + tau + SAL_REMUESTREO, apply_temperature=False,
+                          is_drafting=False, use_fp64=use_fp64)
+    with tramo("bono"):
+        bono = gumbel_sample(lg[filas + L.long()], sl.to(torch.int32), temperature,
+                             seeds, pos_hoja + SAL_BONO, apply_temperature=False,
+                             is_drafting=False, use_fp64=use_fp64)
     n = sampled.shape[1]
     cols = torch.arange(n, device=dev)
     en_tau = cols[None, :] == tau[:, None]

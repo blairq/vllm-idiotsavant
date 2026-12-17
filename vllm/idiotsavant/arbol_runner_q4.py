@@ -92,8 +92,20 @@ INFORME = 256  # pasos con hojas entre lineas del contador
 # sincroniza.
 TIEMPOS = os.environ.get("VLLM_Q4_ARBOL_TIEMPOS", "0") == "1"
 TRAMOS = ("armar", "rope", "aceptar", "compactar", "alternativos", "borrador")
+# dentro de ``aceptar`` (el ``sample`` del runner), por paso: ``logits`` (lm_head),
+# ``procesar`` (``apply_sampling_params``: copia a fp32, ``penal``, ``temp_minp``,
+# ``topk_topp``), ``rechazo`` (el gancho: ``bloque`` de upstream y, con
+# ``RESIDUO``, ``residuo``: ``res_p``, ``res_dist``, ``res_hoja``, ``bono``)
+SUBTRAMOS = ("logits", "procesar", "penal", "temp_minp", "topk_topp", "rechazo",
+             "bloque", "residuo", "res_p", "res_dist", "res_hoja", "bono")
+TIPOS = ("cadena", "cadenaT", "arbol", "arbolT")  # T: algun pedido con temperatura
 _tie: dict = {"cpu": {}, "gpu": {}, "n": {}, "pend": [], "paso": {}, "npaso": {},
-              "t_armar": None, "tipo": None, "arbol": 0}
+              "t_armar": None, "tipo": None, "arbol": 0, "temp": False,
+              "runner": None}
+
+
+def _tipo() -> str:
+    return ("arbol" if E.en_arbol else "cadena") + ("T" if _tie["temp"] else "")
 
 
 class _Tramo:
@@ -115,7 +127,7 @@ class _Tramo:
             return
         fin = torch.cuda.Event(enable_timing=True)
         fin.record()
-        clave = (self.nombre, "arbol" if E.en_arbol else "cadena")
+        clave = (self.nombre, _tipo())
         _tie["cpu"][clave] = _tie["cpu"].get(clave, 0.0) + (
             time.perf_counter() - self.t0) * 1e6
         _tie["n"][clave] = _tie["n"].get(clave, 0) + 1
@@ -130,6 +142,19 @@ def _tiempos_paso() -> None:
         _tie["paso"][tipo] = _tie["paso"].get(tipo, 0.0) + (ahora - _tie["t_armar"]) * 1e6
         _tie["npaso"][tipo] = _tie["npaso"].get(tipo, 0) + 1
     _tie["t_armar"] = ahora
+
+
+def _con_temperatura(ib) -> bool:
+    r = _tie["runner"]
+    if r is None or r.sampler is None:
+        return False
+    idx = ib.idx_mapping_np[:int(ib.num_reqs)]
+    return bool((r.sampler.sampling_states.temperature.np[idx] != 0).any())
+
+
+def _bloque(*args, **kw):
+    with _Tramo("bloque"):
+        return _rejection0(*args, **kw)
 
 
 def _tiempos_linea() -> None:
@@ -150,15 +175,25 @@ def _tiempos_linea() -> None:
             f"{t}={d.get((t, tipo), 0.0) / max(_tie['n'].get((t, tipo), 0), 1):.0f}"
             for t in TRAMOS)
 
+    def sub(d, tipo):
+        # por paso: dividido por las llamadas a ``aceptar`` (una por paso)
+        n = max(_tie["n"].get(("aceptar", tipo), 0), 1)
+        v = {t: d.get((t, tipo), 0.0) / n for t in SUBTRAMOS + ("aceptar",)}
+        resto = v["aceptar"] - v["logits"] - v["procesar"] - v["rechazo"]
+        return " ".join(f"{t}={v[t]:.0f}" for t in SUBTRAMOS) + f" resto={resto:.0f}"
+
     np_ = _tie["npaso"]
-    log.warning(
-        "[Q4 ARBOL TIEMPOS] pasos cadena %d arbol %d; paso us cadena %.0f arbol %.0f; "
-        "cpu us por llamada cadena: %s | arbol: %s; placa us cadena: %s | arbol: %s",
-        np_.get("cadena", 0), np_.get("arbol", 0),
-        _tie["paso"].get("cadena", 0.0) / max(np_.get("cadena", 0), 1),
-        _tie["paso"].get("arbol", 0.0) / max(np_.get("arbol", 0), 1),
-        us(_tie["cpu"], "cadena"), us(_tie["cpu"], "arbol"),
-        us(_tie["gpu"], "cadena"), us(_tie["gpu"], "arbol"))
+    partes = []
+    for tipo in TIPOS:
+        if not np_.get(tipo, 0):
+            continue
+        partes.append(
+            f"{tipo}: pasos {np_[tipo]} paso us "
+            f"{_tie['paso'].get(tipo, 0.0) / np_[tipo]:.0f}; cpu us por llamada "
+            f"{us(_tie['cpu'], tipo)}; placa us por llamada {us(_tie['gpu'], tipo)}; "
+            f"aceptar por paso cpu {sub(_tie['cpu'], tipo)}; placa "
+            f"{sub(_tie['gpu'], tipo)}")
+    log.warning("[Q4 ARBOL TIEMPOS] %s", " | ".join(partes))
 
 
 class _E:
@@ -598,8 +633,9 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
         if COINCIDENCIA:
             return _coincidencia(target_logits, draft_sampled, cu_num_logits, pos,
                                  args, kw)
-        return _rejection0(target_logits, draft_logits, draft_sampled, cu_num_logits,
-                           pos, idx_mapping, *args, **kw)
+        return (_bloque if TIEMPOS else _rejection0)(
+            target_logits, draft_logits, draft_sampled, cu_num_logits, pos,
+            idx_mapping, *args, **kw)
     R = cu_num_logits.shape[0] - 1
     if target_logits.shape[0] != R * T or E.filas != R * T:
         raise RuntimeError(
@@ -610,9 +646,11 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
     if RESIDUO and E.sorteo:
         from vllm.idiotsavant import residuo_q4
 
-        sampled, num, E.res, desc = residuo_q4.aceptar_residuo(
-            _rejection0, target_logits, draft_logits, draft_sampled, cu_num_logits,
-            pos, idx_mapping, a.padre, T, args, kw)
+        with _Tramo("residuo"):
+            sampled, num, E.res, desc = residuo_q4.aceptar_residuo(
+                _bloque if TIEMPOS else _rejection0, target_logits, draft_logits,
+                draft_sampled, cu_num_logits, pos, idx_mapping, a.padre, T, args, kw,
+                tramo=_Tramo if TIEMPOS else None)
         if E.hojas_gpu is not None:
             E.hojas_gpu[2] += desc
         E.num = num
@@ -1214,10 +1252,11 @@ def instalar() -> None:
         if not kw.get("for_capture", False):
             if TIEMPOS:
                 _tiempos_paso()
+                _tie["temp"] = _con_temperatura(input_batch)
             with _Tramo("armar"):
                 armar(input_batch, arbol_q4.placa(input_batch.idx_mapping.device))
             if TIEMPOS:
-                _tie["tipo"] = "arbol" if E.en_arbol else "cadena"
+                _tie["tipo"] = _tipo()
                 _tiempos_linea()
         return attn0(self, input_batch, *args, **kw)
 
@@ -1260,6 +1299,8 @@ def instalar() -> None:
         _instalar_tiempos_cadena()
     if COINCIDENCIA or RESIDUO:
         _instalar_coincidencia()
+    if TIEMPOS:
+        _instalar_tiempos_muestreo()
     E.instalado = True
     coinc = (" aceptacion por coincidencia (diagnostico)" if COINCIDENCIA else
              " hoja contra el residuo del bloque con temperatura" if RESIDUO else "")
@@ -1303,6 +1344,45 @@ def _instalar_coincidencia() -> None:
         return None
 
     pn.PenaltiesState.apply_penalties = apply_penalties
+
+
+def _instalar_tiempos_muestreo() -> None:
+    """``--arbol-tiempos``: los subtramos de ``aceptar`` (``SUBTRAMOS``), envolviendo lo
+    que ya este puesto (va despues de los demas ganchos). Solo mide."""
+    from vllm.v1.worker.gpu import model_runner as mr
+    from vllm.v1.worker.gpu.sample import penalties as pn
+    from vllm.v1.worker.gpu.sample import sampler as smp
+    from vllm.v1.worker.gpu.sample import states as sst
+    from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rs
+
+    def medir(nombre, f):
+        def g(*args, **kw):
+            with _Tramo(nombre):
+                return f(*args, **kw)
+        return g
+
+    smp.Sampler.apply_sampling_params = medir(
+        "procesar", smp.Sampler.apply_sampling_params)
+    pn.PenaltiesState.apply_penalties = medir(
+        "penal", pn.PenaltiesState.apply_penalties)
+    ss = sst.SamplingStates
+    ss.apply_temperature = medir("temp_minp", ss.apply_temperature)
+    ss.apply_min_p = medir("temp_minp", ss.apply_min_p)
+    ss.apply_top_k_top_p = medir("topk_topp", ss.apply_top_k_top_p)
+    if _rejection0 is None:  # sin gancho propio: el de upstream es el bloque
+        rs.rejection_sample = medir("bloque", rs.rejection_sample)
+    rs.rejection_sample = medir("rechazo", rs.rejection_sample)
+
+    cls = mr.GPUModelRunner
+    sample0 = cls.sample
+
+    def sample(self, hidden_states, input_batch, grammar_output):
+        if _tie["runner"] is None:
+            _tie["runner"] = self
+            self.model.compute_logits = medir("logits", self.model.compute_logits)
+        return sample0(self, hidden_states, input_batch, grammar_output)
+
+    cls.sample = sample
 
 
 def _instalar_tiempos_cadena() -> None:
