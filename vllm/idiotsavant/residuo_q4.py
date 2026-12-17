@@ -20,7 +20,14 @@ dentro o fuera ni de x2 (la regla medible de SK-101, ``medible``).
 Claves: las del bloque son ``tl_rand32(seed, pos)`` (u) y ``randint(seed, pos)`` (la
 semilla del Gumbel del remuestreo); el borrador suma ``_DRAFT_NOISE_SALT`` = 2**30.
 Las de aca suman a la posicion real una sal de 0x50000000 en adelante, de a 2**27:
-ninguna posicion llega a 2**27, asi que no se cruzan entre si ni con esas.
+cada sal es mayor que cualquier posicion posible (el contexto llega a ~450.000 <
+2**19; el margen es 2**27), asi que el desplazamiento de cada sorteo cae en su propia
+franja, [sal, sal + 2**27), disjunta de [0, 2**27) (u y semilla del Gumbel del
+bloque, y el sorteo del modelo), de [2**30, 2**30 + 2**27) (el borrador) y de las
+otras sales; todas quedan bajo 2**31 (el desplazamiento de philox es de 32 bits). El
+bono tras una hoja aceptada lleva su sal: con la clave de su posicion sin sal
+reusaria la uniforme que el bloque ya gasto ahi (``tl_rand32(seed, pos)`` y
+``randint(seed, pos)`` son el mismo numero de philox).
 """
 
 from __future__ import annotations
@@ -111,6 +118,12 @@ def aceptar_residuo(rejection0, target_logits, draft_logits, draft_sampled,
     use_fp64 = kw.get("use_fp64", False)
     R = cu_num_logits.shape[0] - 1
     dev = target_logits.device
+    if (target_logits.shape[0] != R * T or draft_sampled.numel() != R * T
+            or padre.shape[1] != T or padre.shape[0] < R or pos.numel() != R * T):
+        raise RuntimeError(
+            f"residuo_q4: paso de {R} pedidos de {T} filas con logits "
+            f"{tuple(target_logits.shape)}, borrador {tuple(draft_sampled.shape)}, "
+            f"padre {tuple(padre.shape)}, pos {tuple(pos.shape)}")
     f = torch.arange(T, device=dev)
     padre = padre[:R].long()
     cadena = (padre == f - 1) | (f == 0)
@@ -175,7 +188,11 @@ def aceptar_residuo(rejection0, target_logits, draft_logits, draft_sampled,
     cols = torch.arange(n, device=dev)
     en_tau = cols[None, :] == tau[:, None]
     tras = cols[None, :] == (tau + 1)[:, None]
-    nuevo = torch.where(acepta, x2, y).to(sampled.dtype)
+    for t, nombre in ((acepta, "acepta"), (activa, "activa"), (y, "y"), (bono, "bono"),
+                      (tau, "tau"), (qp2, "qp2"), (u, "u")):
+        if t.shape != (R,):
+            raise RuntimeError(f"residuo_q4: {nombre} con forma {tuple(t.shape)}")
+    nuevo = torch.where(acepta, x2.squeeze(1), y).to(sampled.dtype)
     sampled = torch.where(en_tau & activa[:, None], nuevo[:, None], sampled)
     sampled = torch.where(tras & acepta[:, None], bono.to(sampled.dtype)[:, None],
                           sampled)
