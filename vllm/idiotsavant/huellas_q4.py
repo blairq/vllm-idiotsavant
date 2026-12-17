@@ -68,7 +68,8 @@ PUNTOS = (
 # ``volcado_capas_q4.preparar`` al construir cada capa, para que sus anillos se creen
 # antes de cualquier captura. Van antes que ``PUNTOS`` en el paso (el tronco corre
 # antes que su lm_head).
-ETAPAS_CAPA = ("entrada", "ple", "lect_att", "qsa_ids", "att", "lect_moe", "moe")
+ETAPAS_CAPA = ("entrada", "ple", "lect_att", "gdn_juntas", "gdn_nucleo", "gdn_q8",
+               "gdn_esc8", "gdn_sal", "qsa_ids", "att", "lect_moe", "moe")
 _declarados: list[str] = []
 # Puntos de estado (``estado_tronco``): fuera de todo grafo, al final del paso.
 ESTADO = ("estado.", "relleno.")

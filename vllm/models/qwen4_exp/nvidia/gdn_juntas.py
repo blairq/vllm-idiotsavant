@@ -63,7 +63,13 @@ class Qwen4GDNJuntas(Qwen4GDN):
                 juntas, core_attn_out, q8, esc8,
                 layer_name=_encode_layer_name(self.prefix),
             )
-            return gdn_sk70_q4.out_proj_q8(self.out_proj, q8, esc8)
+            salida = gdn_sk70_q4.out_proj_q8(self.out_proj, q8, esc8)
+            if _volcado.HUELLAS and self._q4_capa == 0:  # [diag huellas] dentro de GDN 0
+                for etapa, x in (("gdn_juntas", juntas), ("gdn_nucleo", core_attn_out),
+                                 ("gdn_q8", q8), ("gdn_esc8", esc8),
+                                 ("gdn_sal", salida)):
+                    torch.ops.vllm.q4_huella(x, 0, etapa, self.q4_testigo)
+            return salida
         if use_fused_gdn_decode and self._q4_gdn_sal is not None:
             # [SK-70] sin rellenos; en decode, sk70 o los tres Triton de siempre
             core_attn_out = self._q4_gdn_sal[:num_tokens]
@@ -71,6 +77,10 @@ class Qwen4GDNJuntas(Qwen4GDN):
                 juntas, core_attn_out, layer_name=_encode_layer_name(self.prefix)
             )
             output, _ = self.out_proj(core_attn_out.flatten(-2))
+            if _volcado.HUELLAS and self._q4_capa == 0:  # [diag huellas] dentro de GDN 0
+                for etapa, x in (("gdn_juntas", juntas), ("gdn_nucleo", core_attn_out),
+                                 ("gdn_sal", output)):
+                    torch.ops.vllm.q4_huella(x, 0, etapa, self.q4_testigo)
             return output
         if use_fused_gdn_decode:
             core_attn_out = torch.zeros(

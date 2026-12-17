@@ -257,6 +257,12 @@ def preparar(modulo: torch.nn.Module) -> None:
             etapas.insert(0, "ple")
         if modulo.layer_idx == 0:
             etapas.insert(0, "entrada")
+            if getattr(modulo, "layer_type", "") == "linear_attention":
+                # dentro de la GDN de la capa 0 (gdn_juntas.py); con la salida sin
+                # int8 de out_proj, gdn_q8 y gdn_esc8 quedan sin anotar
+                i = etapas.index("lect_att") + 1
+                etapas[i:i] = ["gdn_juntas", "gdn_nucleo", "gdn_q8", "gdn_esc8",
+                               "gdn_sal"]
         for e in etapas:
             huellas_q4.declarar(huellas_q4.punto_capa(modulo.layer_idx, e))
 
