@@ -319,7 +319,7 @@ LLAVES = (
           "--diag-huellas-capas: los puntos por capa con sus 6 primeras filas, la "
           "cadena del arbol de --arbol-hojas; con --arbol compara la misma cadena)",
           "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
-          pide=("diag_huellas_capas",),
+          pide=("diag_huellas_capas", "diag_huellas"),
           entorno=(("Q4_DIAG_HUELLAS_FILAS", "6"),), modos=("dflash",)),
     # Determinismo (fila 17 del TODO). --qsa-topk-estable es de la candidata desde
     # DECISIONES 56; las demas, diagnostico.
@@ -340,7 +340,7 @@ LLAVES = (
           "servir con VLLM_Q4_ARBOL_HOJAS=0,1 (forma fija a mano: una hoja colgada "
           "del ancla y otra del nodo 1, en los pasos greedy; prende --arbol): en "
           "greedy, los mismos hashes que la cadena y hojas aceptadas > 0",
-          "llave_arbol_q4.revisar_arbol", ("log", "panel"), pide=("arbol",),
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"), pide=("arbol", "gdn_sk71"),
           entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
     Llave("--moe-generico", "VLLM_Q4_MOE_GENERICO", "moe_generico",
           "servir con VLLM_Q4_MOE_GENERICO=1 (a sabiendas: un MoE que no va por el "
