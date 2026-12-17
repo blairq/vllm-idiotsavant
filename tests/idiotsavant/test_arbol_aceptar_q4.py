@@ -244,3 +244,34 @@ def test_espejo_acepta_la_hoja_en_lugar_del_nodo():
             assert s[r, :p + 1].tolist() == tok[r, 1:p + 2].tolist()
             assert int(s[r, p + 1]) == int(obj[r, fila])
     assert vistos >= 20
+
+
+def test_comparacion_del_espejo(monkeypatch):
+    """Diagnostico de ``--arbol-espejo``: ``_bytes`` acepta 0-dim (argmax), tensores no
+    contiguos y cualquier dtype; ``_espejo_logits`` cuenta un paso por rubro con
+    diferencias entre la fila hoja y su nodo gemelo y guarda la primera."""
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    x = torch.randn(4, 6, device=DEV).bfloat16()
+    for t in (torch.tensor(3, device=DEV), x[:, ::2], x.int().to(torch.int8),
+              torch.randn(3, device=DEV).argmax()):
+        assert ar._bytes(t).dtype == torch.uint8
+    monkeypatch.setattr(ar, "_esp", {"pasos": 0, "visto": -1,
+                                     "cuenta": dict.fromkeys(ar.RUBROS, 0),
+                                     "marcado": set(), "primera": None})
+    R = 3
+    logits = torch.randn(R * T, V, device=DEV)
+    logits[0 * T + 6] = logits[0 * T + 1]          # pedido 0: hoja igual a su nodo
+    hay = torch.tensor([True, True, False], device=DEV)
+    L = torch.tensor([6, 7, 0], device=DEV)
+    d = torch.tensor([1, 2, 0], device=DEV)
+    monkeypatch.setattr(ar.E, "pasos", 5)
+    ar._espejo_logits(logits, (hay, L, d), R)
+    assert ar._esp["pasos"] == 1
+    assert ar._esp["cuenta"]["logits"] == 1     # solo el pedido 1 difiere
+    assert ar._esp["primera"][:5] == ("logits", 5, 1, 7, 2)
+    logits[1 * T + 7] = logits[1 * T + 2]
+    monkeypatch.setattr(ar.E, "pasos", 6)
+    ar._espejo_logits(logits, (hay, L, d), R)
+    assert ar._esp["pasos"] == 2 and ar._esp["cuenta"]["logits"] == 1
+    ar._espejo_linea()

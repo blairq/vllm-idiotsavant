@@ -321,7 +321,7 @@ _esp: dict = {"pasos": 0, "visto": -1, "cuenta": dict.fromkeys(RUBROS, 0),
 
 
 def _bytes(t: torch.Tensor) -> torch.Tensor:
-    return t.contiguous().view(torch.uint8)
+    return t.contiguous().reshape(-1).view(torch.uint8)  # tambien 0-dim (argmax)
 
 
 def _comparar(rubro: str, x: torch.Tensor, y: torch.Tensor, r: int, L: int,
@@ -377,6 +377,8 @@ def _espejo_estado(runner, hidden_states, a, slots, res) -> None:
         for nm, kv in _capas_kv(runner):
             sm = slots[nm]
             bs = kv.shape[2]
+            if int(sm[i]) < 0 or int(sm[j]) < 0:
+                continue
             p = pagina_kv8(kv)
             fi = p[int(sm[i]) // bs, columnas_kv8(bs, sm[i:i + 1] % bs)[0]]
             fj = p[int(sm[j]) // bs, columnas_kv8(bs, sm[j:j + 1] % bs)[0]]
@@ -391,6 +393,8 @@ def _espejo_estado(runner, hidden_states, a, slots, res) -> None:
                 capa = ctx[nm]
                 kv = capa.kv_cache
                 n = kv.shape[1]
+                if int(sm[i]) < 0 or int(sm[j]) < 0:
+                    continue
                 xi = kv[int(sm[i]) // n, int(sm[i]) % n]
                 xj = kv[int(sm[j]) // n, int(sm[j]) % n]
                 kh = int(capa.key_head_size)
