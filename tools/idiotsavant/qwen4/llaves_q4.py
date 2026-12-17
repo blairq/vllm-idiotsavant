@@ -314,6 +314,13 @@ LLAVES = (
           "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
           pide=("diag_huellas",),
           entorno=(("Q4_DIAG_HUELLAS_VENTANA", "600-700"),), modos=("dflash",)),
+    Llave("--diag-huellas-filas", "Q4_DIAG_HUELLAS_FILAS", "huellas_6filas",
+          "servir con Q4_DIAG_HUELLAS_FILAS=6 (diagnostico del arbol, prende "
+          "--diag-huellas-capas: los puntos por capa con sus 6 primeras filas, la "
+          "cadena del arbol de --arbol-hojas; con --arbol compara la misma cadena)",
+          "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
+          pide=("diag_huellas_capas",),
+          entorno=(("Q4_DIAG_HUELLAS_FILAS", "6"),), modos=("dflash",)),
     # Determinismo (fila 17 del TODO). --qsa-topk-estable es de la candidata desde
     # DECISIONES 56; las demas, diagnostico.
     Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",

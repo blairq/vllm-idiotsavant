@@ -2354,6 +2354,10 @@ def main() -> None:
         if a.kl:
             ap.error("--igual-que va sin --kl")
         referencia = fila_de_referencia(datos / "t" / "pruebas.tsv", a.igual_que)
+    if getattr(a, "arbol_hojas", False) and not a.igual_que:
+        # el arbol con hojas tiene que dar el texto de la cadena: fila igual-que
+        ap.error("--arbol-hojas pide --igual-que FECHA (la corrida en cadena con las "
+                 "mismas llaves, sin --arbol-hojas)")
     if a.fondo:
         candado_gpu.antes_del_fondo(cola=True)
     al_fondo(datos / "t" / f"avance_{para_archivo(nombre)}.log")
