@@ -849,6 +849,35 @@ def test_igual_que_elige_una_fila_y_compara_hashes_y_consistencia(tmp_path):
     assert not pq.comparar_respuestas(ref, igual | {"no_argmax_300": 16}, p)
 
 
+def test_igual_que_compara_cada_perfil_de_opencode():
+    """Con ``--muestreo opencode`` cada perfil (coder, coder_pp0, primary sobre el
+    prompt de codigo) es un caso de igual-que, con su huella completa: el 17-12 la
+    fila decia «4 casos» y los perfiles se comparaban a mano. Uno distinto es MAL y
+    lo nombra; una referencia sin perfiles los deja «sin referencia»."""
+    base = {"fecha": "f", "commit": "c", "modo": "dflash", "no_argmax_300": 7,
+            "hash_prosa": "a1", "hash_codigo": "b2"}
+    hashes = {"coder": "9150e3fa14", "coder_pp0": "e8b3675fcb",
+              "primary": "162de200f6"}
+    perf = {}
+    for n, h in hashes.items():
+        perf[f"hash_oc_{n}_codigo"] = h
+        perf[f"hash_oc_{n}_codigo_todo"] = f"{h[::-1]}/1200"
+    assert set(hashes) == set(pq.PERFILES_OPENCODE)
+    p = PanelFalso()
+    assert pq.comparar_respuestas(base | perf, base | perf, p)
+    assert "5 casos" in p.filas[-1]
+    for n in hashes:
+        assert any(f.startswith("igual-que    ok  opencode " + n) and "completa"
+                   in f for f in p.filas)
+    otro = perf | {"hash_oc_coder_pp0_codigo_todo": "ffff/1200"}
+    p = PanelFalso()
+    assert not pq.comparar_respuestas(base | perf, base | otro, p)
+    assert "opencode coder_pp0 ffff/1200" in p.filas[-1]
+    p = PanelFalso()
+    assert pq.comparar_respuestas(base, base | perf, p)
+    assert sum("sin referencia" in f for f in p.filas) == 3
+
+
 def test_motivo_de_la_coherencia_de_codigo():
     assert pq.por_que_no_compila("```python\ndef f(): pass\n```") == "compila"
     assert pq.por_que_no_compila("```python\ndef f(:\n```").startswith(

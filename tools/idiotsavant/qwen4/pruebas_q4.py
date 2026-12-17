@@ -1308,6 +1308,11 @@ def muestreo_opencode(s: Servidor, tk, a, fila: dict, datos: pathlib.Path) -> No
                 r["hash"] = huella(r["ids"])
                 if semilla == SEMILLA_OPENCODE:
                     hechos[(perfil, caso)] = r
+                    if caso == "codigo":
+                        # para --igual-que: un caso por perfil (300 y completa)
+                        col = _col_hash(f"opencode {perfil}")
+                        fila[col] = r["hash"]
+                        fila[f"{col}_todo"] = huella_todo(r["ids"])
                 todos.setdefault((perfil, caso), []).append(r)
                 p.anotar(f"opencode     {'ok ' if ok else 'MAL'} {perfil:9s} "
                          f"{caso:8s} prompt {r['prompt']}  gen {r['generados']}"
@@ -2371,6 +2376,15 @@ def _aceptacion(fila: dict) -> str:
     return "bloque"
 
 
+def _col_hash(caso: str) -> str:
+    """Columna del hash de ``caso``: ``hash_<caso>``; un perfil de ``--muestreo
+    opencode`` (``opencode PERFIL``, prompt de codigo, semilla fija) va en
+    ``hash_oc_<perfil>_codigo``."""
+    if caso.startswith("opencode "):
+        return f"hash_oc_{caso.split()[1]}_codigo"
+    return f"hash_{caso}"
+
+
 def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     """Fila ``igual-que``: mismos textos generados (hash de prosa y de codigo) y la
     misma consistencia que la corrida de referencia; MAL si algo difiere. Un hash de
@@ -2393,25 +2407,27 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
 
     ok = True
     malos: list[str] = []
-    casos = ["prosa", "codigo"] + [c for c in ("funcion", "10k", "opencode")
-                                   if v(fila, f"hash_{c}") or v(ref, f"hash_{c}")
-                                   or v(fila, f"hash_{c}_todo")
-                                   or v(ref, f"hash_{c}_todo")]
+    perfiles = [f"opencode {p}" for p in PERFILES_OPENCODE]
+    casos = ["prosa", "codigo"] + [c for c in ("funcion", "10k", "opencode",
+                                               *perfiles)
+                                   if v(fila, _col_hash(c)) or v(ref, _col_hash(c))
+                                   or v(fila, f"{_col_hash(c)}_todo")
+                                   or v(ref, f"{_col_hash(c)}_todo")]
     for c in casos:
-        a, b = v(fila, f"hash_{c}"), v(ref, f"hash_{c}")
-        ta, tb = v(fila, f"hash_{c}_todo"), v(ref, f"hash_{c}_todo")
+        a, b = v(fila, _col_hash(c)), v(ref, _col_hash(c))
+        ta, tb = v(fila, f"{_col_hash(c)}_todo"), v(ref, f"{_col_hash(c)}_todo")
         if not (b or tb):
             panel.anotar(f"igual-que    --  {c:8s} sin referencia (la fila "
                          f"{ref.get('fecha')} no tiene este caso): {ta or a}")
             continue
-        if c == "opencode" and _aceptacion(fila) != _aceptacion(ref):
+        if c.startswith("opencode") and _aceptacion(fila) != _aceptacion(ref):
             # con sorteo, el texto depende de la regla de aceptacion (misma ley,
             # otra muestra): bloque, coincidencia y hoja contra el residuo no se
             # comparan entre si
             panel.anotar(f"igual-que    --  {c:8s} sin comparar: aceptacion "
                          f"{_aceptacion(fila)} contra {_aceptacion(ref)}: {ta or a}")
             continue
-        if c != "opencode" and (CORTADO in a or CORTADO in b):
+        if not c.startswith("opencode") and (CORTADO in a or CORTADO in b):
             igual, texto = False, f"{a} (ref {b}) cortado, sin comparar"
         elif ta and tb:
             igual = ta == tb
@@ -2772,7 +2788,9 @@ def main() -> None:
                 "tpp_agente", "tg_agente", "acep_agente", "tpp_agente_1",
                 "tpp_agente_2", "tpp_agente_3", "hash_opencode", "tpp_opencode",
                 "sello", "hash_prosa_todo", "hash_codigo_todo", "hash_funcion_todo",
-                "hash_10k_todo", "hash_opencode_todo"]
+                "hash_10k_todo", "hash_opencode_todo",
+                *(f"{_col_hash(f'opencode {p}')}{s}" for p in PERFILES_OPENCODE
+                  for s in ("", "_todo"))]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 
