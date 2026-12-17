@@ -393,7 +393,9 @@ def precompilar(target_logits, draft_logits, draft_sampled, pos, idx_mapping, pa
             or draft_sampled.numel() == 0):
         return
     num = torch.zeros(1, dtype=torch.int32, device=dev)
-    sampled = draft_sampled.new_empty(1, draft_logits.shape[1] + 1)
+    # como lo arma ``rejection_sample`` de upstream: int64, [pedidos, pasos + 1] (con
+    # el tipo de ``draft_sampled`` el paso se compilaba otra vez en el primer pedido)
+    sampled = torch.empty(1, int(args[4]) + 1, dtype=torch.int64, device=dev)
     _lanzar(target_logits, draft_logits, draft_sampled.contiguous(), num, sampled,
             padre[:1], idx_mapping, args[2], args[3], pos.contiguous(), T, 1, None)
     _precompilado.add(dev)
