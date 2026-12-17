@@ -522,6 +522,10 @@ def agregar(ap: argparse.ArgumentParser, con_borrador: bool = False) -> None:
     ap.add_argument("--candidata", action="store_true",
                     help="lo decidido (CANDIDATA, DECISIONES.md): sus llaves y su "
                     "checkpoint, y la fila receta con el servidor arriba")
+    ap.add_argument("--candidata-sin", action="append", default=[], metavar="LLAVE",
+                    help="con --candidata: deja apagada esa llave de la candidata "
+                    "(su sufijo, p. ej. topk_sk), para medir la candidata con y sin "
+                    "ella; la receta compara contra lo pedido")
     ap.add_argument("--llaves-candidata", action="store_true",
                     help="las llaves de la candidata sobre OTRO checkpoint "
                     "(--modelo, obligatorio): sin la fila receta, que compara "
@@ -568,12 +572,21 @@ def aplicar_candidata(a: argparse.Namespace,
             ll = next(x for x in LLAVES if x.sufijo == sufijo)
             setattr(a, destino(ll), True)
         return
+    sin = set(getattr(a, "candidata_sin", None) or ())
     if not getattr(a, "candidata", False):
+        if sin:
+            raise SystemExit("--candidata-sin va con --candidata")
         return
     if getattr(a, "moe_generico", False):
         raise SystemExit("--candidata no va con --moe-generico: el MoE de vLLM no es "
                          "determinista (DECISIONES fila 41)")
-    for sufijo in candidata_para(getattr(a, "modo", None)):
+    propias = candidata_para(getattr(a, "modo", None))
+    if sin - set(propias):
+        raise SystemExit(f"--candidata-sin: {', '.join(sorted(sin - set(propias)))} "
+                         "no es llave de la candidata en este modo")
+    for sufijo in propias:
+        if sufijo in sin:
+            continue
         ll = next(x for x in LLAVES if x.sufijo == sufijo)
         setattr(a, destino(ll), True)
     import candado_gpu

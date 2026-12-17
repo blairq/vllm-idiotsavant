@@ -1412,6 +1412,24 @@ def test_el_comando_con_la_candidata_se_acepta(linea, tmp_path):
         llaves_q4.candidata_para(a.modo))
 
 
+def test_candidata_sin_una_llave(tmp_path):
+    """``--candidata-sin topk_sk``: la candidata entera menos esa llave (para medirla
+    con y sin ella); una que no es de la candidata, o sin --candidata, corta."""
+    import llaves_q4
+
+    datos = _datos_con_la_candidata(tmp_path)
+    ap = pq.parser()
+    a = ap.parse_args("dflash --candidata --candidata-sin topk_sk --fondo".split())
+    pq.revisar_args(ap, a, datos)
+    prendidas = {ll.sufijo for ll in llaves_q4.prendidas(a)}
+    assert "topk_sk" not in prendidas
+    assert prendidas >= set(llaves_q4.candidata_para(a.modo)) - {"topk_sk"}
+    for linea in ("dflash --candidata --candidata-sin arbol --fondo",
+                  "dflash --candidata-sin topk_sk --fondo"):
+        with pytest.raises(SystemExit):
+            pq.revisar_args(ap, ap.parse_args(linea.split()), datos)
+
+
 def test_verif_exacta_con_la_candidata_se_acepta(tmp_path):
     import llaves_q4
     import verif_exacta_q4
