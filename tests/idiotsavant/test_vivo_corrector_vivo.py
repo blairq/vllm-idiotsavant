@@ -262,8 +262,8 @@ def test_signals_version1_rejected(tmp_path, capsys):
     6) is refused at load with the reason; a captured fragment of version 1 (19
     signals, no version file), 2 (17 signals, no version file: written before
     version 3) or 3 (17 signals, version file) is skipped by the trainer and
-    counted, with a row; no conversion. A fragment written now carries the version
-    file."""
+    counted, with a row for the first one; no conversion. A fragment written now
+    carries the version file."""
     from safetensors.numpy import save
 
     assert FMT.SENALES_VERSION == 4 and FMT.D == 6 and FMT.ENTRADA == 16
@@ -296,8 +296,8 @@ def test_signals_version1_rejected(tmp_path, capsys):
     assert [f["_numero"] for f in frs] == [2]
     assert lec.salteados == 3 and lec.otra_version == 3
     fila = capsys.readouterr().out
-    assert "fragmento salteado" in fila and "version 1" in fila
-    assert "version 3" in fila
+    # one row, with the first skipped fragment (the others are counted)
+    assert fila.count("fragmento salteado") == 1 and "version 1" in fila
 
 
 def test_control_tolerates_f16_only():
