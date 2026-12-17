@@ -375,7 +375,8 @@ LLAVES = (
           pide=("diag_huellas_capas", "diag_huellas"), modos=("dflash",)),
     Llave("--arbol-tiempos", "VLLM_Q4_ARBOL_TIEMPOS", "arbol_tiempos",
           "diagnostico: servir con VLLM_Q4_ARBOL_TIEMPOS=1 (tiempo de CPU y de la "
-          "placa de cada tramo del runner del arbol, en pasos con hojas y de cadena, "
+          "placa de cada tramo del runner del arbol, en pasos con hojas y de cadena "
+          "(sin hojas: el muestreo y el borrador de la cadena), "
           "y el paso entero; linea [Q4 ARBOL TIEMPOS] cada 256 pasos con hojas; no "
           "sincroniza; prende --arbol)",
           "llave_arbol_q4.revisar_tiempos_carga", ("panel",),

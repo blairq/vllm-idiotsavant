@@ -114,9 +114,10 @@ def _tiempos_linea() -> None:
         else:
             pend.append((clave, a, b))
     _tie["pend"] = pend
-    if E.pasos_arbol % INFORME != 1 or _tie["arbol"] == E.pasos_arbol:
+    cuenta = E.pasos_arbol if HOJAS else E.pasos  # sin hojas: todos los pasos
+    if cuenta % INFORME != 1 or _tie["arbol"] == cuenta:
         return
-    _tie["arbol"] = E.pasos_arbol
+    _tie["arbol"] = cuenta
 
     def us(d, tipo):
         return " ".join(
@@ -854,11 +855,34 @@ def instalar() -> None:
     msc.prepare_attn, msc.prepare_inputs = prepare_attn, prepare_inputs
     if HOJAS:
         _instalar_hojas()
+    elif TIEMPOS:
+        _instalar_tiempos_cadena()
     E.instalado = True
     log.info("[Q4 ARBOL] instalado en el runner v2: forma con hojas de %s",
              f"{list(HOJAS)}{' sin aceptar (diagnostico)' if SIN_ACEPTAR else ''}"
              f"{' espejo (diagnostico)' if ESPEJO else ''}"
              if HOJAS else "ninguna (la cadena)")
+
+
+def _instalar_tiempos_cadena() -> None:
+    """``--arbol-tiempos`` sin hojas: los tramos del muestreo y del borrador de la
+    cadena (la base contra la que se miden los del arbol), sin cambiar nada mas."""
+    from vllm.v1.worker.gpu import model_runner as mr
+    from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as d2
+
+    cls = mr.GPUModelRunner
+    sample0 = cls.sample
+    propose0 = d2.DFlash2Speculator.propose
+
+    def sample(self, hidden_states, input_batch, grammar_output):
+        with _Tramo("aceptar"):
+            return sample0(self, hidden_states, input_batch, grammar_output)
+
+    def propose(self, input_batch, *args, **kw):
+        with _Tramo("borrador"):
+            return propose0(self, input_batch, *args, **kw)
+
+    cls.sample, d2.DFlash2Speculator.propose = sample, propose
 
 
 def _instalar_hojas() -> None:
