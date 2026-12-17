@@ -239,19 +239,21 @@ ORIGENES_POS = (("cadena", FMT.ORIGEN_CADENA), ("bono", FMT.ORIGEN_BONO),
                 ("fuera", ORIGEN_POS_FUERA))
 
 
-def por_origen(pos: dict, ap: np.ndarray, a_srv: np.ndarray | None = None,
-               a_new: np.ndarray | None = None) -> dict:
+def por_origen(pos: dict, ap: np.ndarray, a_antes: np.ndarray | None = None,
+               a_despues: np.ndarray | None = None,
+               nombres: tuple[str, str] = ("servida", "nueva")) -> dict:
     """Por origen de la posicion: posiciones (T > 0, las que se usan), apartadas y,
-    con las aceptaciones de lo apartado, la esperada servida y la nueva."""
+    con las aceptaciones de lo apartado, la esperada de cada una con su nombre
+    (``nombres``: servida y nueva; cruda y servida en la fila de la cruda)."""
     og = np.asarray(pos.get("origen", np.zeros(0, np.uint8)))
     oa = og[ap] if len(og) else og
     out = {}
     for nom, v in ORIGENES_POS:
         s = oa == v
         x = {"posiciones": int((og == v).sum()), "apartadas": int(s.sum())}
-        if a_srv is not None and s.any():
-            x["servida"] = float(a_srv[s].mean())
-            x["nueva"] = float(a_new[s].mean())
+        if a_antes is not None and s.any():
+            x[nombres[0]] = float(a_antes[s].mean())
+            x[nombres[1]] = float(a_despues[s].mean())
         out[nom] = x
     return out
 
@@ -276,8 +278,8 @@ def _texto_cruda(c: dict) -> str:
          + (f"{d['dif']:+.4f} [{ic[0]:+.4f}, {ic[1]:+.4f}] ({d.get('grupos')} "
             "pedidos)" if ic else "sin intervalo"))
     po = c.get("por_origen") or {}
-    partes = [f"{n} {x['servida']:.4f} -> {x['nueva']:.4f}" for n, x in po.items()
-              if "servida" in x]
+    partes = [f"{n} {x['cruda']:.4f} -> {x['servida']:.4f}" for n, x in po.items()
+              if "cruda" in x]
     return t + (" (por origen: " + ", ".join(partes) + ")" if partes else "")
 
 
@@ -1585,7 +1587,8 @@ class Ciclo:
             a_cero = aceptacion(Pa, np.zeros_like(g_srv))
             r["cruda"] = {"cruda": float(a_cero.mean()), "servida": float(a_srv.mean()),
                           "dif": dif_pareada(a_srv, a_cero, Pa["pedido"]),
-                          "por_origen": por_origen(pos, ap, a_cero, a_srv)
+                          "por_origen": por_origen(pos, ap, a_cero, a_srv,
+                                                   ("cruda", "servida"))
                           if r.get("origenes") else None}
         chica = self._comparar(nuevo, Pa, a_srv)
         a_new, dif = chica["a"], chica["dif"]
@@ -2146,13 +2149,21 @@ def contraste(pos: dict) -> list[dict]:
     ns - 1), ESPERADA con la capa servida (la g capturada, ya recortada) y
     ESPERADA en cero; sesgo esperada(servida) - real y ganancia esperada(servida)
     - esperada(cero), con IC95 por pedido, y la correlacion por pedido entre
-    esperada(servida) y real."""
-    real = (pos["j"].astype(np.int64) < pos["ns"].astype(np.int64) - 1
-            ).astype(np.float64)
+    esperada(servida) y real. ``por_posicion``: lo mismo en cada posicion j de la
+    propuesta (la aceptacion de j dado que se llego a j), con la ganancia apareada
+    por pedido."""
+    jj = pos["j"].astype(np.int64)
+    real = (jj < pos["ns"].astype(np.int64) - 1).astype(np.float64)
     e_srv = _por_partes(pos, pos["g_serv"].astype(np.float32)).astype(np.float64)
     e_cero = _por_partes(pos, np.zeros((len(real), K), np.float32)).astype(
         np.float64)
     ver, tr, ped = np.asarray(pos["version"]), np.asarray(pos["tramo"]), pos["pedido"]
+    # por posicion, solo pedidos enteros de la version: ninguna fila del pedido con
+    # otra (la capa no vio nada de ese pedido al entrenarse antes de servirse)
+    mezclados = {int(p) for p in np.unique(ped)
+                 if len(np.unique(ver[ped == p])) > 1}
+    otro = np.isin(ped, np.array(sorted(mezclados), np.int64))
+    entero = {int(v): (ver == v) & ~otro for v in np.unique(ver)}
     out = []
     for v in np.unique(ver):
         for t, nombre in [(None, "todos"), *enumerate(TRAMOS)]:
@@ -2167,7 +2178,16 @@ def contraste(pos: dict) -> list[dict]:
                 "esperada_cero": float(e_cero[m].mean()),
                 "sesgo": dif_pareada(e_srv[m], real[m], ped[m]),
                 "ganancia": dif_pareada(e_srv[m], e_cero[m], ped[m]),
-                "corr_pedido": rho})
+                "corr_pedido": rho,
+                "pedidos_enteros": int(len(np.unique(ped[m & entero[v]]))),
+                "por_posicion": [
+                    {"j": int(j), "posiciones": int(mj.sum()),
+                     "real": float(real[mj].mean()),
+                     "esperada_servida": float(e_srv[mj].mean()),
+                     "esperada_cero": float(e_cero[mj].mean()),
+                     "ganancia": dif_pareada(e_srv[mj], e_cero[mj], ped[mj])}
+                    for j in range(P) for mj in [m & entero[v] & (jj == j)]
+                    if mj.any()]})
     return out
 
 
@@ -2204,6 +2224,13 @@ def contrastar(a, salida: pathlib.Path) -> list[dict]:
               f"sesgo (esperada servida - real) {ic(r['sesgo'])}; ganancia "
               f"(servida - cero) {ic(r['ganancia'])}; correlacion por pedido "
               f"esperada-real {rho}")
+        _fila(f"contraste v{r['version']} {r['tramo']} por posicion, solo pedidos "
+              f"enteros de la version ({r['pedidos_enteros']}; posiciones, real, "
+              f"esperada cero -> servida, ganancia con IC95 por pedido): "
+              + "; ".join(f"j{x['j']} {x['posiciones']}, real {x['real']:.4f}, "
+                          f"{x['esperada_cero']:.4f} -> "
+                          f"{x['esperada_servida']:.4f} {ic(x['ganancia'])}"
+                          for x in r["por_posicion"]))
     (salida / "contraste.json").write_text(json.dumps(filas, indent=1, default=float))
     return filas
 

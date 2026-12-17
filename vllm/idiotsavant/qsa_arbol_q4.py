@@ -15,8 +15,9 @@ los bloques comprimidos que ve son todos de la cadena o de pasos anteriores.
   ``query_positions`` da los mismos bits que la expansion de siempre.
 - ``calentar``: al reservar los buffers del arbol (carga), la expansion con las
   (compresion, presupuesto) que anotaron los indexadores, en las variantes que Triton
-  compila aparte (filas y pedidos 1, multiplo de 16 u otro), con los tipos del paso:
-  sin compilacion en el primer pedido.
+  compila aparte (filas y pedidos 1, multiplo de 16 u otro; punteros alineados a 16
+  bytes o no, segun la fila donde empieza el trozo), con los tipos del paso: sin
+  compilacion en el primer pedido.
 """
 
 from __future__ import annotations
@@ -158,7 +159,8 @@ def anotar(compress_ratio: int, token_topk: int) -> None:
 
 def calentar(dev: torch.device) -> int:
     """La expansion en cada variante que Triton especializa aparte (enteros 1,
-    multiplo de 16 u otro: filas y pedidos), con los tipos del paso (top-k int32,
+    multiplo de 16 u otro: filas y pedidos; alineacion de los punteros que el
+    llamador corta por trozo de filas), con los tipos del paso (top-k int32,
     posiciones y ranura propia int64, largos y pedido de cada fila int32). Una vez
     por placa; devuelve los lanzamientos."""
     i = torch.device(dev).index or 0
@@ -166,15 +168,25 @@ def calentar(dev: torch.device) -> int:
         return 0
     n = 0
     for ratio, topk in sorted(_PARES):
+        ancho = topk + ratio - 1
         for filas in (1, 3, 16):
             for pedidos in (1, 3, 16):
-                expandir(
-                    torch.zeros((filas, topk // ratio), dtype=torch.int32, device=dev),
-                    torch.zeros(filas, dtype=torch.int64, device=dev),
-                    torch.zeros(filas, dtype=torch.int64, device=dev),
-                    torch.ones(pedidos, dtype=torch.int32, device=dev),
-                    torch.zeros(filas, dtype=torch.int32, device=dev), ratio, topk)
-                n += 1
+                # el llamador parte las filas en trozos: desde la fila d del trozo,
+                # las posiciones (int64) quedan alineadas a 16 bytes si d es par, y
+                # el pedido de cada fila y la salida (int32, ancho impar) si d es
+                # multiplo de 4; d = 0, 1 y 2 cubren las tres variantes
+                for d in (0, 1, 2):
+                    expandir(
+                        torch.zeros((filas, topk // ratio), dtype=torch.int32,
+                                    device=dev),
+                        torch.zeros(d + filas, dtype=torch.int64, device=dev)[d:],
+                        torch.zeros(d + filas, dtype=torch.int64, device=dev)[d:],
+                        torch.ones(pedidos, dtype=torch.int32, device=dev),
+                        torch.zeros(d + filas, dtype=torch.int32, device=dev)[d:],
+                        ratio, topk,
+                        torch.empty((d + filas, ancho), dtype=torch.int32,
+                                    device=dev)[d:])
+                    n += 1
     torch.cuda.synchronize(dev)
     # los tensores chicos dejan un segmento de 2 MiB en la cache del asignador: se
     # devuelve (con 2 MiB menos libres, los logprobs del prompt van en trozos de

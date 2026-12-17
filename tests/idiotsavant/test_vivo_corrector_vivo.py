@@ -861,6 +861,36 @@ def test_contrast_real_expected_and_gain(tmp_path):
     assert out[(0, "todos")]["esperada_cero"] == out[(0, "todos")]["esperada_servida"]
 
 
+def test_contrast_by_position_on_whole_requests(tmp_path):
+    """``--contrastar`` per position j: only requests served whole by one version
+    (a request that crossed a layer load is left out of both), real acceptance of j
+    given j was reached by hand, and the paired gain with the captured g."""
+    fr = _fragment(100, 53, True, 0)
+    rng = np.random.default_rng(2)
+    fr["meta"]["ns"] = rng.integers(1, P + 1, 100)
+    fr["meta"]["pedido"] = np.arange(100) // 10
+    fr["meta"]["version"] = np.where(np.arange(100) < 45, 0, 4)
+    fr["g"][45:, :, 0] = 1.5
+    pos, _ = _pos(tmp_path, fr)
+    ns = fr["meta"]["ns"].astype(np.int64)
+    out = {(r["version"], r["tramo"]): r for r in CV.contraste(pos)}
+    for v, rows in ((0, np.arange(0, 40)), (4, np.arange(50, 100))):
+        r = out[(v, "todos")]
+        assert r["pedidos_enteros"] == len(rows) // 10
+        pp = r["por_posicion"]
+        assert sum(x["posiciones"] for x in pp) == ns[rows].sum()
+        for x in pp:
+            j = x["j"]
+            got = ns[rows] > j
+            assert x["posiciones"] == got.sum()
+            assert x["real"] == pytest.approx((ns[rows][got] - 1 > j).mean())
+            m = (pos["version"] == v) & (pos["j"] == j) & (pos["pedido"] != 4)
+            sub = CV._tomar(pos, m)
+            assert x["esperada_servida"] == pytest.approx(
+                CV.aceptacion(sub, sub["g_serv"].astype(np.float32)).mean(), rel=1e-6)
+            assert (x["ganancia"]["dif"] == 0.0) == (v == 0)
+
+
 def test_cross_normalized_fold(tmp_path, monkeypatch):
     """With ``--cruzado-normalizar`` the returned P and Q, on raw inputs, give the
     term the training saw on normalized inputs."""
@@ -1769,6 +1799,23 @@ def test_raw_against_served_and_load_delay(tmp_path, engine, capsys):
     out = capsys.readouterr().out
     assert "cruda (g = 0) -> servida en lo apartado" in out
     assert "en servicio la version 7" in out
+
+
+def test_by_origin_fields_are_named_after_what_they_hold():
+    """The saved per-origin fields carry the name of what each one is: raw and
+    served in the raw row, served and new in the candidate row."""
+    pos = {"origen": np.array([0, 0, 1, 1], np.uint8)}
+    ap = np.array([True, True, True, False])
+    a, b = np.array([0.1, 0.3, 0.5]), np.array([0.2, 0.4, 0.9])
+    po = CV.por_origen(pos, ap, a, b, ("cruda", "servida"))
+    assert po["cadena"] == {"posiciones": 2, "apartadas": 2,
+                            "cruda": pytest.approx(0.2),
+                            "servida": pytest.approx(0.3)}
+    assert po["bono"]["cruda"] == 0.5 and po["bono"]["servida"] == 0.9
+    assert "nueva" not in po["cadena"]
+    assert set(CV.por_origen(pos, ap, a, b)["cadena"]) >= {"servida", "nueva"}
+    assert "cadena 0.2000 -> 0.3000" in CV._texto_cruda(
+        {"cruda": 0.2, "servida": 0.3, "dif": {"dif": 0.1}, "por_origen": po})
 
 
 def test_trainer_waits_while_engine_is_down(tmp_path, monkeypatch, capsys):
