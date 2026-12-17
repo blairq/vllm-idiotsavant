@@ -185,10 +185,13 @@ def acumular(fr: dict, acc: dict) -> None:
                                    & (horig == FMT.HOJA_BONO)).sum())
             a["emitidos"] += int(ns[sel].sum())
             # la cola (j >= JMAX) con sorteo: cadena aceptada en j dado que llego,
-            # como la cuenta SK-102 para la tasa conjunta de la posicion
+            # como la cuenta SK-102 para la tasa conjunta de la posicion: solo los
+            # nodos que existen en la forma servida (la cadena tiene P - hojas; la
+            # captura escribe nb = P)
             sorteo = sel & (m["temp"] > 0)
+            nb_forma = np.minimum(nb, P - (htok >= 0).sum(1))
             for j in range(JMAX, P):
-                llega = sorteo & (tau >= j) & (j < nb)
+                llega = sorteo & (tau >= j) & (j < nb_forma)
                 a[f"cola_llega_{j}"] += int(llega.sum())
                 a[f"cola_cadena_{j}"] += int((llega & (tau > j)).sum())
 
