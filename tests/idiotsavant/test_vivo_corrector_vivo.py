@@ -1832,6 +1832,22 @@ def test_trainer_waits_while_engine_is_down(tmp_path, monkeypatch, capsys):
     assert "fin: el engine no respondio" in out
 
 
+def test_no_minutes_runs_until_the_engine_stops_answering(
+        tmp_path, engine, monkeypatch, capsys):
+    """``--minutos 0`` has no time limit: the live loop ends when the flush of
+    every round has failed for ``CAIDO_MIN`` minutes in a row, after training on
+    what is on disk; without flushing it refuses to start."""
+    monkeypatch.setattr(CV, "CAIDO_MIN", 0.005)
+    engine.falla_volcar = 500
+    hist = _live_main(tmp_path, engine, monkeypatch, ("--minutos", "0"))
+    out = capsys.readouterr().out
+    assert "mientras el engine conteste" in out
+    assert "fin: el engine no contesta hace 0.005 min (500)" in out
+    assert len(hist) == 1
+    with pytest.raises(SystemExit):
+        _live_main(tmp_path, engine, monkeypatch, ("--minutos", "0", "--sin-volcar"))
+
+
 def test_disk_rows_for_the_shutdown_check(tmp_path):
     """``vivo_engine bajar`` counts the rows of the fragments on disk (and the
     empty ones) to compare with the rows the capture assembled."""

@@ -131,6 +131,9 @@ GRUPO_VIVO = 0
 # ~37 mil y ~89 mil posiciones verificadas de entrenamiento
 CRECER_MIN = 90_000
 ERRORES = (RuntimeError, OSError, ValueError)
+# ``--minutos 0``: minutos sin respuesta del engine (al arrancar, o con el volcado de
+# cada vuelta fallando seguido) para darlo por bajado y terminar
+CAIDO_MIN = 3.0
 # ``volcar`` del modo en vivo: el de cada vuelta (sin espera) y el ultimo, al recibir
 # SIGTERM/SIGINT (con espera); tiempos maximos del pedido HTTP
 VOLCAR_TOPE_S = 10.0
@@ -1882,7 +1885,10 @@ def argumentos(argv=None):
                     help="carpeta de pesos y ciclos.json (por defecto "
                          "datos/t/borrador_vivo/corrector_vivo_pesos/<sello>; "
                          "el engine solo carga archivos bajo datos/t/borrador_vivo)")
-    ap.add_argument("--minutos", type=float, default=30.0)
+    ap.add_argument("--minutos", type=float, default=30.0,
+                    help="0: mientras el engine conteste (termina cuando el volcado "
+                         f"de cada vuelta falla {CAIDO_MIN:g} min seguidos; pide "
+                         "volcar y un --tope del lanzador que alcance)")
     ap.add_argument("--espera", type=float, default=10.0,
                     help="segundos entre revisiones de fragmentos nuevos")
     ap.add_argument("--cada", type=int, default=4000,
@@ -3773,7 +3779,7 @@ class Salida(BaseException):
     ``KeyboardInterrupt``, no la toma un ``except Exception``."""
 
 
-def pedir_volcado(servidor: Servidor, ciclo: Ciclo) -> None:
+def pedir_volcado(servidor: Servidor, ciclo: Ciclo) -> bool:
     """Al empezar cada vuelta, antes de leer fragmentos: ``volcar`` sin espera (el
     engine cierra el bloque abierto y el escritor lo escribe; se lee en esta vuelta
     o en la siguiente). Un engine caido o que responde con error no corta: se cuenta
@@ -3781,9 +3787,11 @@ def pedir_volcado(servidor: Servidor, ciclo: Ciclo) -> None:
     try:
         servidor.volcar(False, VOLCAR_TOPE_S)
         ciclo.volcado["ok"] += 1
+        return True
     except ERRORES as e:
         ciclo.volcado["error"] += 1
         ciclo.volcado_error = codigo_de(e)
+        return False
 
 
 def al_salir(servidor: Servidor):
@@ -3885,34 +3893,42 @@ def main(argv=None) -> list[dict]:
               f"{s['version']})")
         if not ok:
             raise SystemExit(2)
-    fin = time.time() + 60 * a.minutos
+    sin_fin = a.minutos <= 0
+    if sin_fin and a.sin_volcar:
+        _fila("--minutos 0 pide volcar (el volcado de cada vuelta dice si el engine "
+              "sigue arriba)")
+        raise SystemExit(2)
+    fin = math.inf if sin_fin else time.time() + 60 * a.minutos
     # con el engine abajo (o arrancando) no se cae: espera y reintenta hasta el fin
-    # de los minutos; ``--cargar-desde`` cuenta desde que el engine respondio
+    # de los minutos (con --minutos 0, hasta CAIDO_MIN); ``--cargar-desde`` cuenta
+    # desde que el engine respondio
+    fin_arranque = time.time() + 60 * CAIDO_MIN if sin_fin else fin
     ciclo, intentos = None, 0
     while ciclo is None:
         try:
             ciclo = Ciclo(a, salida, servidor)
         except ERRORES as e:
             intentos += 1
-            if time.time() >= fin:
+            if time.time() >= fin_arranque:
                 _fila(f"fin: el engine no respondio en {intentos} intentos "
                       f"({codigo_de(e)})")
                 return []
             if intentos == 1:
                 _fila(f"engine sin respuesta al arrancar ({codigo_de(e)}): espero y "
                       f"reintento cada {a.espera:g} s")
-            time.sleep(min(a.espera, max(0.0, fin - time.time())))
+            time.sleep(min(a.espera, max(0.0, fin_arranque - time.time())))
     if intentos:
         _fila(f"engine respondio despues de {intentos} intentos")
     # la carpeta del arranque en curso: la que publica el engine (se espera)
     raiz = pathlib.Path(a.raiz) if a.raiz else None
-    while raiz is None and time.time() < fin:
+    fin_carpeta = time.time() + 60 * CAIDO_MIN if sin_fin else fin
+    while raiz is None and time.time() < fin_carpeta:
         if ciclo.carpeta and pathlib.Path(ciclo.carpeta).is_dir():
             raiz = pathlib.Path(ciclo.carpeta)
             break
         _fila("esperando la carpeta de la captura del engine "
               f"({ciclo.carpeta or 'sin publicar'})")
-        time.sleep(min(a.espera, max(0.0, fin - time.time())))
+        time.sleep(min(a.espera, max(0.0, fin_carpeta - time.time())))
         try:
             ciclo.sincronizar()
         except ERRORES as e:
@@ -3925,7 +3941,9 @@ def main(argv=None) -> list[dict]:
         # solo lo que la captura cierre desde ahora (la sesion en curso)
         lector.vistos = {d.name for d in FMT.fragmentos(raiz)}
         _fila(f"desde ahora: {len(lector.vistos)} fragmentos ya cerrados no se leen")
-    _fila(f"en vivo: {raiz}; salida {salida}; {a.minutos} min; "
+    dur = (f"mientras el engine conteste (sin respuesta {CAIDO_MIN:g} min: fin)"
+           if sin_fin else f"{a.minutos} min")
+    _fila(f"en vivo: {raiz}; salida {salida}; {dur}; "
           f"{'sin cargar' if a.sin_cargar else 'carga lo que mejora'}; "
           f"{'sin volcar' if a.sin_volcar else 'volcar en cada vuelta y al salir'}")
     previas = {}
@@ -3933,10 +3951,18 @@ def main(argv=None) -> list[dict]:
         previas = {s: signal.signal(s, al_salir(servidor))
                    for s in (signal.SIGTERM, signal.SIGINT)}
     pendientes = 0
+    caido_desde = None
     try:
         while time.time() < fin:
             if not a.sin_volcar:
-                pedir_volcado(servidor, ciclo)
+                if pedir_volcado(servidor, ciclo):
+                    caido_desde = None
+                else:
+                    caido_desde = caido_desde or time.time()
+                    if sin_fin and time.time() - caido_desde >= 60 * CAIDO_MIN:
+                        _fila(f"fin: el engine no contesta hace {CAIDO_MIN:g} min "
+                              f"({ciclo.volcado_error})")
+                        break
             frs = lector.nuevos()
             pendientes += ciclo.agregar(frs) if frs else 0
             # el ciclo se dispara con ``pendientes >= --cada`` (las filas que ya

@@ -16,6 +16,10 @@ Que garantiza:
 - (d) Arbol contra cadena: lo que emite ``aceptar`` (con hojas) es lo que emite la
   cadena por coincidencia armada con las filas del camino aceptado (logits, borrador
   y posiciones): mismo texto, incluido el bono tras una hoja.
+- (e) Que paso va entero por la cadena y por que (``motivo_cadena``, el contador
+  ``cadena_por``), con los estados de muestreo de upstream.
+- (f) El kernel de (c) se compila en el primer rechazo y un paso de verdad despues no
+  lo compila otra vez.
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -209,3 +213,141 @@ def test_arbol_igual_a_la_cadena_del_camino():
             assert int(nc[0]) == n
             assert sc[0, :n].cpu().tolist() == sampled[r, :n].tolist(), (r, cam)
     assert hojas_aceptadas > 0
+
+
+def _paso(slots, prefill=(), agendados=None, gramatica=False):
+    from types import SimpleNamespace as N
+
+    import numpy as np
+
+    R = len(slots)
+    pre = np.zeros(R, dtype=bool)
+    pre[list(prefill)] = True
+    return N(num_reqs=R, is_prefilling_np=pre, has_structured_output_reqs=gramatica,
+             num_scheduled_tokens=np.array(agendados or [T] * R),
+             idx_mapping_np=np.array(slots))
+
+
+def test_motivo_de_ir_por_la_cadena(monkeypatch):
+    """(e) Que paso va entero por la cadena y por que (``motivo_cadena``), con los
+    estados de muestreo de upstream llenados por ``add_request`` con
+    ``SamplingParams`` de verdad: allowed_token_ids, logit_bias y min_tokens con token
+    de parada van por ``use_logit_bias``; palabras prohibidas y presupuesto de
+    pensamiento, por sus estados; prefill, pedido sin borrador y gramatica, por el
+    lote. Con ``RESIDUO`` siguen con hojas los pedidos con temperatura, top_k, top_p,
+    min_p y penalidades, y el lote de greedy y sorteo mezclados. Sin ``RESIDUO`` ni
+    ``COINCIDENCIA``, solo greedy sin penalidades."""
+    from types import SimpleNamespace as N
+
+    import numpy as np
+
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
+    from vllm.v1.worker.gpu.sample.penalties import use_penalty
+    from vllm.v1.worker.gpu.sample.states import SamplingStates
+
+    _, ar = _mods()
+    pedidos = [
+        SamplingParams(temperature=0.7, top_p=0.95, top_k=20, min_p=0.06,
+                       presence_penalty=1.5),                 # 0 como opencode
+        SamplingParams(temperature=0.0),                      # 1 greedy
+        SamplingParams(temperature=0.7, allowed_token_ids=[1, 2, 3]),  # 2
+        SamplingParams(temperature=0.7, logit_bias={3: 1.0}),          # 3
+        SamplingParams(temperature=0.7, min_tokens=5, stop_token_ids=[7]),  # 4
+        SamplingParams(temperature=0.0, repetition_penalty=1.05),      # 5
+        SamplingParams(temperature=0.7),                      # 6 palabras prohibidas
+        SamplingParams(temperature=0.7),                      # 7 presupuesto
+        SamplingParams(temperature=0.7, min_tokens=5),        # 8 sin token de parada
+    ]
+    n = len(pedidos)
+    ss = SamplingStates(n, V)
+    lb = LogitBiasState(n, torch.device(DEV))
+    for i, sp in enumerate(pedidos):
+        ss.add_request(i, sp)
+        lb.add_request(i, 10, sp)
+    malas = np.zeros(n, dtype=np.int32)
+    malas[6] = 1
+    presupuesto = np.zeros(n, dtype=bool)
+    presupuesto[7] = True
+    sm = N(sampling_states=ss, logit_bias_state=lb,
+           bad_words_state=N(num_bad_words=N(np=malas)),
+           thinking_budget_state=N(enabled=True, use_thinking_budget=presupuesto),
+           penalties_state=N(use_penalty=np.array([use_penalty(p) for p in pedidos])))
+    monkeypatch.setattr(ar.E, "runner", N(sampler=sm))
+    monkeypatch.setattr(ar.E, "alt", torch.zeros(1))
+    monkeypatch.setattr(ar.E, "forma", torch.zeros(1))
+    monkeypatch.setattr(ar.E, "sorteo", False)
+    monkeypatch.setattr(ar, "CON_HOJAS", True)
+    monkeypatch.setattr(ar, "COINCIDENCIA", False)
+    monkeypatch.setattr(ar, "RESIDUO", True)
+    a = N(padre=torch.zeros(6, T))
+
+    def motivo(slots, **kw):
+        return ar.motivo_cadena(_paso(slots, **kw), a)
+
+    assert motivo([0]) is None
+    assert motivo([0, 1]) is None and ar.E.sorteo  # greedy y sorteo mezclados
+    assert motivo([1, 5]) is None and not ar.E.sorteo  # greedy con penalidades
+    assert motivo([8]) is None  # min_tokens sin parada no prohibe nada
+    for s, m in ((2, "logit_bias"), (3, "logit_bias"), (4, "logit_bias"),
+                 (6, "bad_words"), (7, "presupuesto")):
+        assert motivo([0, s]) == m, s  # uno solo lleva el paso entero a la cadena
+    assert motivo([0, 1], prefill=[1]) == "prefill"
+    assert motivo([0, 1], agendados=[T, 1]) == "sin_borrador"
+    assert motivo([0, 1], gramatica=True) == "gramatica"
+    assert motivo(list(range(7))) == "lote_grande"
+    monkeypatch.setattr(ar.E, "forma", None)
+    assert motivo([0]) == "sin_forma"
+    monkeypatch.setattr(ar.E, "forma", torch.zeros(1))
+    monkeypatch.setattr(ar, "RESIDUO", False)
+    assert motivo([0]) == "temperatura"
+    assert motivo([5]) == "penalidades"
+    assert motivo([1]) is None
+
+
+def test_penalidades_compiladas_en_el_arranque(monkeypatch):
+    """(f) ``penal_arbol_q4.precompilar`` (el primer rechazo del engine) compila el
+    kernel de las penalidades por rama con lo que Triton especializa en un paso de
+    verdad, sin tocar el estado de las penalidades: despues, un paso con arbol de
+    varios pedidos (logits fp32 nuevos, mapeo y tokens nuevos, ``padre`` de la placa)
+    no compila otra vez. Una vez por placa."""
+    aq, _ = _mods()
+    from types import SimpleNamespace as N
+
+    from vllm.idiotsavant import penal_arbol_q4 as pq
+
+    monkeypatch.setattr(pq, "_precompilado", set())
+    V2 = 4096  # otro vocabulario que el de (c): otra especializacion
+    slots = 6
+    g = torch.Generator().manual_seed(815)
+    ps = N(repetition_penalty=N(gpu=torch.full((slots,), 1.1, device=DEV)),
+           frequency_penalty=N(gpu=torch.full((slots,), 0.2, device=DEV)),
+           presence_penalty=N(gpu=torch.full((slots,), 1.5, device=DEV)),
+           prompt_bin_mask=torch.randint(0, 2**30, (slots, V2 // 32), generator=g,
+                                         dtype=torch.int32).to(DEV),
+           output_bin_counts=torch.randint(0, 3, (slots, V2), generator=g,
+                                           dtype=torch.int32).to(DEV))
+    copia = [t.clone() for t in (ps.prompt_bin_mask, ps.output_bin_counts)]
+    padre = aq.tablas_formas("cpu")["padre"].to(DEV).int().contiguous()
+    k = pq._penal_arbol_kernel
+
+    def compilados():
+        return sum(len(c[0]) for c in k.device_caches.values())
+
+    n0 = compilados()
+    assert pq.precompilar(ps, V2, torch.int32, torch.int32, padre, T)
+    n1 = compilados()
+    assert n1 == n0 + 1
+    assert not pq.precompilar(ps, V2, torch.int32, torch.int32, padre, T)
+    R = 3
+    logits = torch.randn(R * T, V2, generator=g).to(DEV)
+    proc = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+    idx = torch.repeat_interleave(torch.tensor([4, 0, 2]), T).int().to(DEV)
+    tok = torch.randint(0, 40, (R * T,), generator=g, dtype=torch.int32).to(DEV)
+    pq.penalidades_arbol(proc, idx, tok, padre, T, ps.repetition_penalty.gpu,
+                         ps.frequency_penalty.gpu, ps.presence_penalty.gpu,
+                         ps.prompt_bin_mask, ps.output_bin_counts)
+    assert compilados() == n1
+    assert not torch.equal(proc, logits)
+    assert torch.equal(copia[0], ps.prompt_bin_mask)
+    assert torch.equal(copia[1], ps.output_bin_counts)

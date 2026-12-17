@@ -254,43 +254,77 @@ class _E:
     recalibradas = 0    # veces que se rehicieron f y g (RECALIBRAR)
     sorteo = False      # el paso tiene algun pedido con temperatura > 0 (RESIDUO)
 
+    def __init__(self) -> None:
+        self.cadena_por: dict[str, int] = {}  # FORMA: pasos por la cadena, por motivo
+
 
 E = _E()
 
 
-def _uniforme(ib) -> bool:
+def _no_uniforme(ib) -> str | None:
+    """Por que el paso no es uniforme (``prefill``: algun pedido con prefill o vacio;
+    ``sin_borrador``: algun pedido sin T tokens agendados); None si lo es."""
     R = int(ib.num_reqs)
     if R == 0 or bool(ib.is_prefilling_np[:R].any()):
-        return False
-    return bool((ib.num_scheduled_tokens[:R] == T).all())
+        return "prefill"
+    if not bool((ib.num_scheduled_tokens[:R] == T).all()):
+        return "sin_borrador"
+    return None
 
 
-def _elegible(ib) -> bool:
-    """Greedy, sin penalidades ni gramatica: el recorrido greedy es exacto ahi (las
+def _uniforme(ib) -> bool:
+    return _no_uniforme(ib) is None
+
+
+def _no_elegible(ib) -> str | None:
+    """Por que el paso va entero por la cadena aunque sea uniforme; None si puede ir
+    con hojas. Sin ``RESIDUO`` ni ``COINCIDENCIA``: greedy y sin penalidades (las
     penalidades de upstream cuentan los borradores de las filas anteriores como
     salida, o sea que asumen cadena)."""
     r = E.runner
-    if not CON_HOJAS or r is None or E.alt is None or ib.has_structured_output_reqs:
-        return False
+    if not CON_HOJAS or r is None or E.alt is None:
+        return "sin_hojas"
+    if ib.has_structured_output_reqs:
+        return "gramatica"
     R = int(ib.num_reqs)
     idx = ib.idx_mapping_np[:R]
     sm = r.sampler
     E.sorteo = bool((sm.sampling_states.temperature.np[idx] != 0).any())
     if COINCIDENCIA or RESIDUO:
         # con sorteo: penalidades por rama (``penal_arbol_q4``) y filtros por fila;
-        # fuera lo que cuenta posiciones o tokens con la cadena (logit bias /
-        # min_tokens, palabras prohibidas, presupuesto de pensamiento)
+        # fuera lo que cuenta posiciones o tokens con la cadena. ``use_logit_bias``
+        # cubre logit_bias, allowed_token_ids y min_tokens con tokens de parada.
         # ``ThinkingBudgetState`` solo tiene ``use_thinking_budget`` con ``enabled``
+        if bool(sm.logit_bias_state.use_logit_bias[idx].any()):
+            return "logit_bias"
+        if bool((sm.bad_words_state.num_bad_words.np[idx] > 0).any()):
+            return "bad_words"
         tb = sm.thinking_budget_state
-        presupuesto = tb.enabled and bool(tb.use_thinking_budget[idx].any())
-        return not (bool(sm.logit_bias_state.use_logit_bias[idx].any())
-                    or bool((sm.bad_words_state.num_bad_words.np[idx] > 0).any())
-                    or presupuesto)
-    ss = sm.sampling_states
-    if bool((ss.temperature.np[idx] != 0).any()):
-        return False
-    usa = sm.penalties_state.use_penalty
-    return not bool(np.asarray(usa)[idx].any())
+        if tb.enabled and bool(tb.use_thinking_budget[idx].any()):
+            return "presupuesto"
+        return None
+    if bool((sm.sampling_states.temperature.np[idx] != 0).any()):
+        return "temperatura"
+    if bool(np.asarray(sm.penalties_state.use_penalty)[idx].any()):
+        return "penalidades"
+    return None
+
+
+def _elegible(ib) -> bool:
+    return _no_elegible(ib) is None
+
+
+def motivo_cadena(ib, a) -> str | None:
+    """Por que el paso va entero por la cadena con ``FORMA`` (lo cuenta
+    ``E.cadena_por``); None si va con hojas."""
+    if E.forma is None:
+        return "sin_forma"
+    m = _no_uniforme(ib)
+    if m is not None:
+        return m
+    if a.padre.shape[0] < int(ib.num_reqs):
+        return "lote_grande"
+    return _no_elegible(ib)
 
 
 VUELTAS = 4  # juegos de copias fijadas en CPU que rotan (uno por paso)
@@ -427,8 +461,12 @@ def _cierre_armar(a) -> None:
         else:
             huellas_q4.fijar_pares(a.salto.device, E.pares if E.en_arbol else [])
     if E.pasos % 2000 == 0:
-        log.warning("[Q4 ARBOL] %d pasos, %d con hojas (forma %s)", E.pasos,
-                    E.pasos_arbol, _nombre_forma())
+        log.warning("[Q4 ARBOL] %d pasos, %d con hojas (forma %s); por la cadena: %s",
+                    E.pasos, E.pasos_arbol, _nombre_forma(), texto_cadena_por())
+
+
+def texto_cadena_por() -> str:
+    return ", ".join(f"{k} {v}" for k, v in sorted(E.cadena_por.items())) or "-"
 
 
 def _kernel(campo: str, archivo: str, entrada: str):
@@ -451,8 +489,10 @@ def _armar_forma(ib, a, R: int) -> None:
     este no cubre vuelven a la cadena. La CPU solo sabe que el paso es de arbol: la
     forma puede ser la cadena, que ``aceptar`` recorre igual que el muestreo greedy."""
     P = E.pedidos_sucios
-    arbol = (E.forma is not None and _uniforme(ib) and a.padre.shape[0] >= R
-             and _elegible(ib))
+    motivo = motivo_cadena(ib, a)
+    arbol = motivo is None
+    if not arbol:
+        E.cadena_por[motivo] = E.cadena_por.get(motivo, 0) + 1
     if not arbol and not P:
         return
     if arbol and ib.input_ids.dtype != torch.int32:
@@ -642,6 +682,15 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
                                      idx_mapping,
                                      arbol_q4.placa(target_logits.device).padre, T,
                                      args, kw)
+    if CON_HOJAS and (COINCIDENCIA or RESIDUO) and E.runner is not None:
+        from vllm.idiotsavant import penal_arbol_q4
+
+        # la primera vez (calentamiento del engine) compila las penalidades por rama
+        if penal_arbol_q4.precompilar(
+                E.runner.sampler.penalties_state, target_logits.shape[1],
+                args[0].dtype, draft_sampled.dtype,
+                arbol_q4.placa(target_logits.device).padre, T):
+            log.info("[Q4 ARBOL] penalidades por rama compiladas en el arranque")
     if not E.en_arbol:
         if COINCIDENCIA:
             return _coincidencia(target_logits, draft_sampled, cu_num_logits, pos,

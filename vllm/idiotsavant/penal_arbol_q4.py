@@ -95,6 +95,33 @@ def _penal_arbol_kernel(
     tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
 
 
+_precompilado: set[torch.device] = set()
+
+
+def precompilar(ps, vocab_size: int, idx_dtype: torch.dtype, tok_dtype: torch.dtype,
+                padre: torch.Tensor, T: int) -> bool:
+    """Compila ``_penal_arbol_kernel`` en el primer rechazo (el calentamiento del
+    engine), para que el primer pedido con penalidades en un paso con arbol no pague la
+    compilacion. ``ps``: el ``PenaltiesState`` del engine (sus tensores, con sus pasos);
+    ``padre`` el de la placa. Lo que Triton especializa sale igual que en un paso de
+    verdad: logits fp32 contiguos [filas, vocab] (la copia de
+    ``apply_sampling_params``), mapeo y tokens de los mismos tipos en tensores propios
+    (alineados a 16 bytes, como los del paso: el rechazo va en una sola parte que
+    empieza en la fila 0), los mismos pasos y el mismo vocabulario. Escribe solo en sus
+    logits propios. Una vez por placa; devuelve si compilo."""
+    dev = padre.device
+    if dev in _precompilado:
+        return False
+    logits = torch.zeros(T, vocab_size, dtype=torch.float32, device=dev)
+    idx = torch.zeros(T, dtype=idx_dtype, device=dev)
+    tok = torch.zeros(T, dtype=tok_dtype, device=dev)
+    penalidades_arbol(logits, idx, tok, padre[:1], T, ps.repetition_penalty.gpu,
+                      ps.frequency_penalty.gpu, ps.presence_penalty.gpu,
+                      ps.prompt_bin_mask, ps.output_bin_counts)
+    _precompilado.add(dev)
+    return True
+
+
 def penalidades_arbol(logits: torch.Tensor, expanded_idx_mapping: torch.Tensor,
                       token_ids: torch.Tensor, padre: torch.Tensor, T: int,
                       repetition_penalty: torch.Tensor,

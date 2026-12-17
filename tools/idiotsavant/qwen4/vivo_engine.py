@@ -343,6 +343,9 @@ def seguir_arranque(p: Panel) -> None:
     p.anotar(f"adjunto      {adj} (clave tapada)")
 
 
+ARBOL_VARIABLES = ("Q4_ARBOL", "Q4_ARBOL_FORMA", "Q4_ARBOL_RESIDUO")
+
+
 def subir(a: argparse.Namespace, p: Panel) -> None:
     if estado() is not None:
         p.anotar(f"subir        MAL el contenedor {CONTENEDOR} ya existe: seguir o "
@@ -376,6 +379,13 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         env["Q4_VIVO_PARES_N"] = str(a.pares)
     p.anotar(f"pares        {a.pares or 'apagados'} (VLLM_Q4_VIVO_PARES_N del "
              "compose)")
+    for v in ARBOL_VARIABLES:
+        env.pop(v, None)
+        if a.sin_arbol:
+            env[v] = "0"
+    p.anotar(f"arbol        {'apagado: ' if a.sin_arbol else 'el del compose: '}"
+             f"{', '.join(ARBOL_VARIABLES)} "
+             f"{'en 0' if a.sin_arbol else 'sin tocar'}")
     r = subprocess.run([ai(), "up", *ENGINE], capture_output=True, text=True,
                        timeout=300, cwd="/home/usuario/Proyectos/ai", env=env)
     texto = "\n".join(x for x in (r.stdout + r.stderr).splitlines()
@@ -386,7 +396,15 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
     if not ok:
         raise SystemExit("ai up fallo")
     seguir_arranque(p)
+    instalado = "[Q4 ARBOL] instalado" in registro_contenedor()
+    ok = instalado != a.sin_arbol
+    p.anotar(f"arbol        {'ok ' if ok else 'MAL'} "
+             f"{'con' if instalado else 'sin'} la linea [Q4 ARBOL] instalado en el "
+             f"registro del contenedor ({'sin' if a.sin_arbol else 'con'} el arbol "
+             "pedido)")
     lanzar_guardia(p)
+    if not ok:
+        raise SystemExit("el arbol no quedo como se pidio")
 
 
 def seguir(a: argparse.Namespace, p: Panel) -> None:
@@ -710,6 +728,7 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
 
 
 _RESIDUO = re.compile(r"\[Q4 RESIDUO SK-104\][^\n]*")
+_PASOS_ARBOL = re.compile(r"\[Q4 ARBOL\] \d+ pasos[^\n]*")
 
 
 def anotar_arbol(p: Panel) -> bool:
@@ -730,6 +749,8 @@ def anotar_arbol(p: Panel) -> bool:
     p.anotar(f"vivo tramo   {'ok ' if tramo else 'MAL'} lineas {len(tramo)}; "
              f"{tramo[-1] if tramo else 'sin linea [Q4 VIVO TRAMO]'}")
     ok = ok and bool(tramo)
+    pasos = _PASOS_ARBOL.findall(texto)
+    p.anotar(f"arbol pasos  {pasos[-1] if pasos else '- (menos de 2000 pasos)'}")
     residuo = _RESIDUO.findall(texto)
     p.anotar(f"residuo      {'ok ' if residuo else 'MAL'} lineas {len(residuo)}; "
              f"{residuo[-1] if residuo else 'sin linea [Q4 RESIDUO SK-104]'}")
@@ -4378,6 +4399,9 @@ def main() -> None:
     ap.add_argument("--corrector", action="store_true",
                     help="subir: con la capa correctora (VLLM_Q4_VIVO_CORRECTOR; "
                          "pide --memoria)")
+    ap.add_argument("--sin-arbol", action="store_true",
+                    help="subir: sin el arbol (Q4_ARBOL, Q4_ARBOL_FORMA y "
+                         "Q4_ARBOL_RESIDUO en 0; el compose los trae en 1)")
     ap.add_argument("--cambios", type=int, default=8,
                     help="memoria --fase cambios: cargas con puesta en servicio")
     ap.add_argument("--cambios-cada", type=float, default=2.0,
