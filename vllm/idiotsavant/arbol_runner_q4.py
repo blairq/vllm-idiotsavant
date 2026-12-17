@@ -197,6 +197,7 @@ class _E:
     h_forma = None
     pares_forma = None  # [diag pares] por forma: pares del pedido 0 y bandera
     idx_paso = None     # idx_mapping int32 del paso con arbol en curso
+    muestreo = None     # el runner dentro de ``sample_tokens`` (None fuera)
 
 
 E = _E()
@@ -1042,14 +1043,20 @@ def _preparar_forma(spec, n: int, K: int, dev) -> None:
 
 def _elegir_forma(spec, ib, draft, R: int) -> None:
     """SK-101: alternativos, tramos y forma del paso siguiente de cada pedido, con la
-    base real (``num_computed_tokens`` de la placa, ya con este paso)."""
+    base real (``num_computed_tokens`` de la placa, ya con este paso). Solo en el
+    ``propose`` de un ``sample_tokens`` (el runner de ese paso): en el calentamiento y
+    en las corridas de relleno no se elige y la ranura queda con lo que tenia (al
+    reservar, la cadena)."""
+    runner = E.muestreo
+    if runner is None:
+        return
     sc, cand = spec._selector_scores, spec._cached_candidate_ids
     if (sc.dtype, cand.dtype, draft.dtype) != (torch.float32, torch.int64,
                                                torch.int64) or draft.stride(0) != \
             draft.shape[1] or not sc.is_contiguous() or not cand.is_contiguous():
         raise RuntimeError("VLLM_Q4_ARBOL_FORMA: SK-101 con puntajes, candidatos o "
                            "borrador en otro formato")
-    ncomp = E.runner.req_states.num_computed_tokens.gpu
+    ncomp = runner.req_states.num_computed_tokens.gpu
     if ncomp.dtype != torch.int32:
         raise RuntimeError(f"VLLM_Q4_ARBOL_FORMA: num_computed_tokens {ncomp.dtype}")
     elegir_forma(sc, cand, draft, _idx32(ib, R), ncomp, E.F, E.G, E.tab["hojas"],
@@ -1182,10 +1189,11 @@ def _instalar_hojas() -> None:
         st = self.execute_model_state
         if st is not None:
             E.aux, E.slots = st.aux_hidden_states, st.slot_mappings_by_layer
+        E.muestreo = self  # el propose de este paso es el de un paso de verdad
         try:
             return tokens0(self, grammar_output)
         finally:
-            E.aux = E.slots = None
+            E.aux = E.slots = E.muestreo = None
 
     def sample(self, hidden_states, input_batch, grammar_output):
         E.runner = self
