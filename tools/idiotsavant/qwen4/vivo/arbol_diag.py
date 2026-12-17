@@ -1093,16 +1093,20 @@ def techo(raiz: pathlib.Path) -> int:
     return 0
 
 
-def cuentas_rinde(fr: dict) -> dict[tuple[int, int], np.ndarray]:
+def cuentas_rinde(fr: dict, entrenador: bool = False
+                  ) -> dict[tuple[int, int], np.ndarray]:
     """Por (version, tramo de la posicion 0): [pasos, pasos con el arbol, cadena
     aceptada en j (P), hoja aceptada en el nodo j (P), sum (ns - 1)]. Solo conteos:
     el corte tau = ns - 1 - hoja aceptada (tope nb); la cadena se acepto en j si j <
-    tau; la hoja de j, si ``hoja_origen`` es BONO."""
+    tau; la hoja de j, si ``hoja_origen`` es BONO. ``entrenador``: solo los pasos con
+    T > 0 del grupo vivo (los que usa el entrenador)."""
     m = fr["meta"]
     n = len(m)
     out: dict = {}
     if not n:
         return out
+    usa = ((m["temp"] > 0) & (m["grupo"] == CV.GRUPO_VIVO) if entrenador
+           else np.ones(n, bool))
     ns = m["ns"].astype(np.int64)
     nb = np.minimum(m["nb"].astype(np.int64), P)
     bono = (fr["hoja_origen"] == FMT.HOJA_BONO) if "hoja_origen" in fr \
@@ -1113,7 +1117,7 @@ def cuentas_rinde(fr: dict) -> dict[tuple[int, int], np.ndarray]:
     tramo = np.minimum(m["tramo"][:, 0].astype(np.int64), len(TRAMOS) - 1)
     for v in np.unique(m["version"]):
         for t in np.unique(tramo):
-            s = (m["version"] == v) & (tramo == t)
+            s = (m["version"] == v) & (tramo == t) & usa
             if s.any():
                 out[(int(v), int(t))] = np.concatenate([
                     [s.sum(), (s & arbol).sum()], cad[s].sum(0), bono[s].sum(0),
@@ -1126,23 +1130,35 @@ def rinde(raiz: pathlib.Path) -> int:
     y tramo (y todas las versiones juntas): la cadena aceptada en j por paso (la
     fraccion de pasos con j aceptado), la hoja aceptada en el nodo j por paso con el
     arbol, la suma de las dos por paso y, de control, la media de ns - 1 (los
-    aceptados registrados): tienen que coincidir."""
-    acc: dict = collections.defaultdict(lambda: np.zeros(2 + 2 * P + 1, np.int64))
+    aceptados registrados): tienen que coincidir. Dos tablas: todos los pasos
+    capturados y solo los de T > 0 del grupo vivo (los del entrenador)."""
+    tablas = {False: collections.defaultdict(
+        lambda: np.zeros(2 + 2 * P + 1, np.int64)), True: collections.defaultdict(
+        lambda: np.zeros(2 + 2 * P + 1, np.int64))}
     for dd in FMT.fragmentos(raiz):
         fr = FMT.leer_fragmento(dd, x_otra_version=True)
-        for k, c in cuentas_rinde(fr).items():
-            acc[k] += c
-            acc[("todas", k[1])] += c
-    if not acc:
+        for ent, acc in tablas.items():
+            for k, c in cuentas_rinde(fr, ent).items():
+                acc[k] += c
+                acc[("todas", k[1])] += c
+    if not tablas[False]:
         _fila(f"{raiz.name} rinde MAL sin pasos")
         return 1
     malos = 0
+    for ent, acc in tablas.items():
+        malos += _filas_rinde(raiz, acc, "T > 0 grupo vivo" if ent
+                              else "todos los pasos")
+    return 1 if malos else 0
+
+
+def _filas_rinde(raiz: pathlib.Path, acc: dict, que: str) -> int:
+    malos = 0
     total = sum(c[0] for k, c in acc.items() if k[0] == "todas")
-    _fila(f"{raiz.name} rinde: {total} pasos; por paso: cadena aceptada en j = "
-          f"fraccion de pasos con la propuesta de la cadena en j aceptada (j < ns - 1 "
-          f"- hoja aceptada); hoja en el nodo j = aceptadas por paso con el arbol "
-          f"(alguna hoja verificada, evaluada o aceptada); suma = cadena + hojas por "
-          f"paso (todos los pasos); control = media de ns - 1")
+    _fila(f"{raiz.name} rinde ({que}): {total} pasos; por paso: cadena aceptada en "
+          f"j = fraccion de pasos con la propuesta de la cadena en j aceptada (j < "
+          f"ns - 1 - hoja aceptada); hoja en el nodo j = aceptadas por paso con el "
+          f"arbol (alguna hoja verificada, evaluada o aceptada); suma = cadena + "
+          f"hojas por paso (todos los pasos de la tabla); control = media de ns - 1")
     orden = sorted(acc, key=lambda k: (k[0] == "todas", str(k[0]), k[1]))
     for k in orden:
         c = acc[k]
@@ -1153,14 +1169,15 @@ def rinde(raiz: pathlib.Path) -> int:
         ok = abs(suma - ctl) < 1e-9
         malos += not ok
         v = "todas las versiones" if k[0] == "todas" else f"v{k[0]}"
-        _fila(f"{raiz.name} rinde {v} {TRAMOS[k[1]]}: pasos {n} (con el arbol {na}); "
+        _fila(f"{raiz.name} rinde ({que}) {v} {TRAMOS[k[1]]}: pasos {n} (con el "
+              f"arbol {na}); "
               f"cadena j0..j{P - 1} " + "/".join(f"{x:.3f}" for x in cad)
               + f" (suma {cad.sum():.3f}); hoja j0..j{P - 1} por paso con el arbol "
               + "/".join(f"{x / max(na, 1):.3f}" for x in hoj)
               + f" (suma {hoj.sum() / max(na, 1):.3f}; por paso de todos "
               f"{hoj.sum() / max(n, 1):.3f}); aceptados por paso {suma:.3f}; control "
-              f"{'ok ' if ok else 'MAL'} media de ns - 1 {ctl:.3f}")
-    return 1 if malos else 0
+              f"{'ok' if ok else 'MAL'} media de ns - 1 {ctl:.3f}")
+    return malos
 
 
 def _cadena(a: np.ndarray) -> float:
