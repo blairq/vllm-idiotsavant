@@ -283,6 +283,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "vivo_corrector_largos": Herramienta("vivo/corrector_largos.py", False,
                                          "borrador vivo: conteo de coincidencias "
                                          "por largo sobre las capturas (CPU)"),
+    "vivo_arbol_diag": Herramienta("vivo/arbol_diag.py", False,
+                                   "borrador vivo: forma, corte y rescate de la "
+                                   "hoja por version y tramo de una captura (CPU)"),
     "vivo_corrector_vivo": Herramienta("vivo/corrector_vivo.py", False,
                                        "borrador vivo: entrenador en vivo de la "
                                        "capa correctora (CPU; carga por HTTP)"),
