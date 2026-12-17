@@ -1131,6 +1131,10 @@ def casos_opencode(tk, a, datos: pathlib.Path, esfuerzo: str
 
 PERFIL_CORTO = "primary"  # repeticion 1.05 y presencia 1.5: las dos penalidades
 TOKENS_CORTO = 2000
+# extra_args del numero de pedido del borrador vivo (vivo/opciones.CLAVE_PEDIDO) y
+# el de los dos pedidos de opencode-corto (lejos de los indices de la API de chat)
+PEDIDO_VIVO = "q4_vivo_pedido"
+PEDIDO_OPENCODE = 900_001
 
 
 def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
@@ -1148,9 +1152,15 @@ def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
     p.anotar(f"muestreo     {fila['muestreo']} (la bateria de arriba: greedy)")
     ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + PEDIDOS["codigo"], d["esfuerzo"])
     hashes = []
-    for vez in ("", " otra vez"):
+    vivo = any(ll.sufijo == "vivo" for ll in llaves_q4.prendidas(a))
+    for n, vez in enumerate(("", " otra vez")):
+        # con el borrador vivo, el numero de pedido que /chat/completions pone en
+        # extra_args (corrida.entrada_chat): sin el, la captura de la capa los deja
+        # sin pedido y el entrenador no los usa; no cambia el muestreo
+        m_ = ({**muestreo, "vllm_xargs": {PEDIDO_VIVO: PEDIDO_OPENCODE + n}}
+              if vivo else muestreo)
         r = medido(s, f"opencode-corto {PERFIL_CORTO} codigo{vez}", ids, TOKENS_CORTO,
-                   limite, muestreo)
+                   limite, m_)
         if r["pp"] is None:
             p.anotar(f"opencode-corto MAL {PERFIL_CORTO} codigo{vez}: sin tiempo")
             return
