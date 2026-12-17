@@ -25,6 +25,7 @@ import torch
 
 T = 8  # filas por pedido: ancla + 7 nodos
 VEN = 9  # ventana de la conv corta de la PLE
+RATIO = 4  # filas por grupo de la cache comprimida de QSA
 
 
 # leida una vez al importar: apagada no hay costo por paso (ni lectura del entorno)
@@ -119,7 +120,8 @@ def propio_qsa(dev: torch.device, n: int) -> torch.Tensor | None:
     return None if a is None else a.propio[:n]
 
 
-def forma(base: int, hojas: list[int], filas: int = T, ratio: int = 4) -> list[int]:
+def forma(base: int, hojas: list[int], filas: int = T,
+          ratio: int = RATIO) -> list[int]:
     """Padres del arbol reducido de un pedido: la cadena 0..filas - len(hojas) - 1 y
     una hoja por cada nodo de ``hojas`` (en orden de prioridad), al final de las filas.
     ``base`` es la posicion de la fila 0 (el ancla). Se descarta la hoja que colgaria

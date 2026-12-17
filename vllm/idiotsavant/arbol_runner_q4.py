@@ -170,6 +170,10 @@ def armar(ib, a) -> None:
         hojas_paso = list(HOJAS) if _elegible(ib) else []
         f = np.arange(T)
         for r in range(R):
+            # base de la CPU: con el planificador asincrono es la optimista (cuenta
+            # aceptados los borradores del paso en vuelo); solo elige la forma, que no
+            # depende de la posicion salvo por la regla del grupo, que ``aceptar``
+            # vuelve a aplicar con la base real de la placa
             pr = arbol_q4.forma(int(ib.num_computed_tokens_np[r]), hojas_paso)
             prof = arbol_q4.profundidades(pr)
             padre[r] = pr
@@ -243,7 +247,8 @@ def rope(out: dict, a) -> None:
 
 
 def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor,
-            sin_hojas: bool = False, espejo: bool = False):
+            sin_hojas: bool = False, espejo: bool = False,
+            base: torch.Tensor | None = None):
     """Recorrido greedy del arbol reducido, en la placa y sin sincronizar.
 
     ``tok`` [R, T]: el token de entrada de cada fila (el borrador; la fila 0 es el
@@ -254,6 +259,13 @@ def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor,
     diagnostico ``SIN_ACEPTAR``) ninguna hoja se acepta: la cadena de ``padre``. Con
     ``espejo`` (``ESPEJO``) la cadena se corta en el padre de la primera hoja que
     coincide colgada de un nodo aceptado, y esa hoja se acepta.
+
+    ``base`` [R]: la posicion REAL de la fila 0 de cada pedido (la de la placa). Una
+    hoja cuya posicion real (base + profundidad) cierra un grupo de QSA no se acepta:
+    su ranura de la cache comprimida va en -1 y la entrada del grupo es la del nodo de
+    la cadena. ``armar`` elige la forma con la base de la CPU, que con el planificador
+    asincrono es la optimista (cuenta los borradores del paso en vuelo como aceptados).
+    Devuelve ademas cuantas hojas que coincidian se descartaron asi.
     """
     R = tok.shape[0]
     f = torch.arange(T, device=tok.device)
@@ -261,11 +273,18 @@ def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor,
     cadena = padre == f - 1  # la fila 0 (padre -1) cuenta como cadena
     coincide = tok == objetivo.gather(1, padre.clamp_min(0))
     k = torch.cumprod((coincide & cadena)[:, 1:].int(), 1).sum(1)  # nodos aceptados
+    apta = ~cadena & coincide
+    if base is not None:
+        cierra = (base.long()[:, None] + padre + 2) % arbol_q4.RATIO == 0
+        descartadas = (apta & cierra & (padre == k[:, None])).sum()
+        apta = apta & ~cierra
+    else:
+        descartadas = torch.zeros((), dtype=torch.int64, device=tok.device)
     if espejo:
-        antes = ~cadena & coincide & (padre < k[:, None])
+        antes = apta & (padre < k[:, None])
         k = torch.minimum(k, torch.where(antes, padre, torch.full_like(padre, T))
                           .min(1).values)
-    hoja_ok = ~cadena & (padre == k[:, None]) & coincide
+    hoja_ok = apta & (padre == k[:, None])
     if sin_hojas:
         hoja_ok = torch.zeros_like(hoja_ok)
     hay = hoja_ok.any(1)
@@ -281,7 +300,7 @@ def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor,
     sampled = torch.where((f == (k + 1)[:, None]) & hay[:, None], obj_l[:, None],
                           sampled)
     num = (k + 1 + hay.long()).to(torch.int32)
-    return sampled, num, (hay, L, d)
+    return sampled, num, (hay, L, d), descartadas
 
 
 def pendientes(hay, L, d):
@@ -315,8 +334,12 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
             "hojas como filas siguientes")
     a = arbol_q4.placa(target_logits.device)
     objetivo = target_logits.argmax(-1).view(R, T)
-    sampled, num, E.res = aceptar(draft_sampled.view(R, T), objetivo, a.padre[:R],
-                                  SIN_ACEPTAR, ESPEJO)
+    # pos: la posicion real (1D, por fila) de cada fila de logits; la fila 0 = base
+    sampled, num, E.res, desc = aceptar(draft_sampled.view(R, T), objetivo,
+                                        a.padre[:R], SIN_ACEPTAR, ESPEJO,
+                                        pos.view(R, T)[:, 0])
+    if E.hojas_gpu is not None:
+        E.hojas_gpu[2] += desc
     E.num = num
     if ESPEJO:
         _espejo_logits(target_logits, E.res, R)
@@ -601,9 +624,10 @@ def _informar() -> None:
     """Linea del contador de hojas aceptadas, sin esperar a la placa: copia cada
     INFORME pasos con hojas y la escribe cuando el evento de esa copia termino."""
     if E.ev_cont is not None and E.ev_cont.query():
-        h, p = (int(x) for x in E.h_cont)
-        log.warning("[Q4 ARBOL] hojas aceptadas %d en %d pasos con hojas (forma %s)",
-                    h, p, list(HOJAS))
+        h, p, c = (int(x) for x in E.h_cont)
+        log.warning("[Q4 ARBOL] hojas aceptadas %d en %d pasos con hojas, %d "
+                    "descartadas por cerrar grupo de QSA en su posicion real (forma "
+                    "%s)", h, p, c, list(HOJAS))
         E.ev_cont = None
     if E.ev_cont is None and E.pasos_arbol % INFORME == 1:
         E.h_cont.copy_(E.hojas_gpu, non_blocking=True)
@@ -636,8 +660,8 @@ def _guardar_alternativos(spec, ib, draft) -> None:
         E.pend_camino = torch.arange(1, T + 1, dtype=torch.int32,
                                      device=dev).repeat(n, 1)
         E.pend_ventana = torch.arange(VEN, dtype=torch.int32, device=dev).repeat(n, 1)
-        E.hojas_gpu = torch.zeros(2, dtype=torch.int64, device=dev)
-        E.h_cont = torch.zeros(2, dtype=torch.int64, pin_memory=True)
+        E.hojas_gpu = torch.zeros(3, dtype=torch.int64, device=dev)
+        E.h_cont = torch.zeros(3, dtype=torch.int64, pin_memory=True)
         if spec.draft_logits is None:
             raise RuntimeError("VLLM_Q4_ARBOL_HOJAS: las hojas salen de los candidatos "
                                "que guarda el borrador probabilistico "

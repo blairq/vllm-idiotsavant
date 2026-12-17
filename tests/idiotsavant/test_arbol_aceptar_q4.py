@@ -17,6 +17,8 @@ Que garantiza:
   sin la raiz (el de ``test_sk97``) y ``ventana`` = ``sk59_emu.ventana_siguiente``
   del camino, relativa a nacc - 1 = d;
 - ``alternativos``: el candidato de mayor puntaje que no es el elegido.
+- una hoja cuya posicion REAL (la base de la placa, no la de la CPU con la que se
+  eligio la forma) cierra un grupo de QSA no se acepta (DECISIONES 81).
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -75,7 +77,7 @@ def test_aceptar_igual_al_recorrido():
         # mas coincidencias: la mitad de las filas toma el objetivo de su padre
         planta = torch.rand(R, T, generator=g) < 0.5
         tok = torch.where(planta, obj.gather(1, padre.long().clamp_min(0)), tok)
-        s, n, (hay, L, d) = ar.aceptar(tok.to(DEV).int(), obj.to(DEV),
+        s, n, (hay, L, d), _ = ar.aceptar(tok.to(DEV).int(), obj.to(DEV),
                                        padre.to(DEV))
         s, n = s.cpu(), n.cpu()
         for r in range(R):
@@ -115,12 +117,51 @@ def test_cadena_igual_a_upstream_greedy(bloque):
         torch.zeros(R, dtype=torch.int64, device=DEV), K,
         use_block_verification=bloque)
     cadena = torch.arange(-1, T - 1, dtype=torch.int32).repeat(R, 1).to(DEV)
-    s, n, (hay, _, _) = ar.aceptar(tok.to(DEV).int(), obj.to(DEV), cadena)
+    s, n, (hay, _, _), _ = ar.aceptar(tok.to(DEV).int(), obj.to(DEV), cadena)
     assert torch.equal(n, nup.int()) and not hay.any()
     for r in range(R):
         m = int(n[r])
         assert m == r + 1
         assert torch.equal(s[r, :m], up[r, :m].long()), r
+
+
+def test_hoja_en_cierre_real_no_se_acepta():
+    """La forma se elige con la base de la CPU (con el planificador asincrono, la
+    optimista); ``aceptar`` decide con la base real de la placa: una hoja que coincide
+    colgada del ultimo nodo aceptado no se acepta si su posicion real (base +
+    profundidad) cierra un grupo de QSA (la cadena sigue: el bono es el objetivo del
+    nodo), y se cuenta como descartada; si no cierra, se acepta. Sin ``base``, lo de
+    antes (se acepta)."""
+    from vllm.idiotsavant import arbol_q4
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    vistos = set()
+    for b_cpu in range(8):
+        padre = arbol_q4.forma(b_cpu, [0, 1])
+        hojas = [j for j in range(1, T) if padre[j] != j - 1]
+        for b_real in range(8):
+            for j in hojas:
+                p = padre[j]
+                obj = torch.arange(100, 100 + T).view(1, T)
+                tok = torch.full((1, T), 999)
+                tok[0, 1:p + 1] = obj[0, :p]   # la cadena acepta hasta el nodo p
+                tok[0, j] = obj[0, p]          # y la hoja j coincide colgada de p
+                args = (tok.to(DEV).int(), obj.to(DEV),
+                        torch.tensor([padre], dtype=torch.int32, device=DEV))
+                s, n, (hay, L, d), desc = ar.aceptar(
+                    *args, base=torch.tensor([b_real], device=DEV))
+                cierra = (b_real + p + 2) % arbol_q4.RATIO == 0
+                vistos.add(cierra)
+                assert bool(hay[0]) is not cierra, (b_cpu, b_real, j)
+                assert int(desc) == int(cierra)
+                if cierra:
+                    assert int(n[0]) == p + 1 and int(s[0, p]) == int(obj[0, p])
+                else:
+                    assert int(L[0]) == j and int(d[0]) == p + 1
+                    assert int(n[0]) == p + 2 and int(s[0, p]) == int(obj[0, p])
+                sv, nv, (hv, _, _), dv = ar.aceptar(*args)
+                assert bool(hv[0]) and int(dv) == 0
+    assert vistos == {True, False}
 
 
 @pytest.mark.parametrize("hoja", [6, 7])
@@ -179,7 +220,7 @@ def test_bono_de_la_hoja_token_y_logprob():
     tok = torch.where(torch.rand(R, T, generator=g) < 0.7,
                       obj.gather(1, padre.long().clamp_min(0)), tok)
     logits = logits.to(DEV)
-    s, n, res = ar.aceptar(tok.to(DEV).int(), obj.to(DEV), padre.to(DEV))
+    s, n, res, _ = ar.aceptar(tok.to(DEV).int(), obj.to(DEV), padre.to(DEV))
     hay, L, d = (x.cpu() for x in res)
     assert int(hay.sum()) >= 5
     vistos = 0
@@ -224,8 +265,8 @@ def test_espejo_acepta_la_hoja_en_lugar_del_nodo():
                 if formas[r][j] != j - 1:
                     tok[r, j] = tok[r, formas[r][j] + 1]
         args = (tok.to(DEV).int(), obj.to(DEV), padre.to(DEV))
-        s, n, (hay, L, d) = ar.aceptar(*args, espejo=True)
-        sc, nc, (hc, _, _) = ar.aceptar(*args, sin_hojas=True)
+        s, n, (hay, L, d), _ = ar.aceptar(*args, espejo=True)
+        sc, nc, (hc, _, _), _ = ar.aceptar(*args, sin_hojas=True)
         s, n, hay, L, d = s.cpu(), n.cpu(), hay.cpu(), L.cpu(), d.cpu()
         assert not hc.any()
         for r in range(R):

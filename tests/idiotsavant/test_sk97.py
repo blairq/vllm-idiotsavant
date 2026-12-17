@@ -16,6 +16,8 @@ Que garantiza, contra sk71_gdn_verif sin tocar (padre NULL, la cadena de hoy):
 - Capa GDN sin juntar (DECISIONES 82): con [qkvz | ba] de sus dos proyecciones
   (``gdn_sk70_q4.juntas_suelta``) los mismos bits que SK-71 con las juntas de siempre,
   y la hoja espejo igual a su gemelo.
+- El paso siguiente a una hoja aceptada con el ``camino`` que arma el runner
+  (``pendientes``, con la cola d + 1..8) da los bits del camino a mano.
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -128,6 +130,37 @@ def test_capa_sin_juntar_igual_a_sk71_con_las_mismas_juntas():
         cam = b71._camino_hasta(REDUCIDO, hoja)
         yh, _ = _correr(p71.Placa, par, nega, mundo, [(x[cam], 2, 1, [], None)], False)
         assert np.array_equal(y[hoja], yh[-1]), hoja
+
+
+def test_camino_de_pendientes_igual_al_camino_a_mano():
+    """El paso siguiente a una hoja aceptada con el ``camino`` tal como lo arma el
+    runner (``pendientes``: el camino de la hoja y despues d + 1..8, nacc = d + 1) da
+    los mismos bits (salida, conv, estado y cinta) que con el camino a mano de
+    ``test_hoja_aceptada_bit_a_bit_con_la_emulacion`` (igual a ``sk71_emu``)."""
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    rng, par, nega, mundo = _inicio(397)
+    x1, x2 = b70.fila(rng, T), b70.fila(rng, T)
+    camino = b71._camino_hasta(REDUCIDO, 7)
+    d = len(camino) - 1
+    cam, _ = ar.pendientes(torch.tensor([True], device="cuda"),
+                           torch.tensor([7], device="cuda"),
+                           torch.tensor([d], device="cuda"))
+    salidas = []
+    for del_runner in (False, True):
+        p = Placa97(par, nega, tuple(m.copy() for m in mundo))
+        p.lanzar(p.preparar([(x1, 2, 1, [], REDUCIDO)], True))
+        a = p.preparar([(x2, 2, 1, camino[1:], REDUCIDO)], True)
+        if del_runner:
+            a["cam"][0] = cam[0]
+        p.lanzar(a)
+        torch.cuda.synchronize()
+        assert not p.cnt.any()
+        salidas.append((p71._np16(p.y[:T]), p.cs_sd.clone(), p.st.clone(),
+                        p.cinta.clone()))
+    (y0, c0, s0, t0), (y1, c1, s1, t1) = salidas
+    assert np.array_equal(y0, y1)
+    assert torch.equal(c0, c1) and torch.equal(s0, s1) and torch.equal(t0, t1)
 
 
 ESPEJOS = ([-1, 0, 1, 2, 3, 4, 0, 1], [-1, 0, 1, 2, 3, 4, 5, 1])

@@ -30,20 +30,23 @@ def revisar_arbol(log: pathlib.Path, panel) -> None:
 
 
 _HOJAS = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL\] hojas aceptadas (\d+) en (\d+) "
-                    r"pasos con hojas")
+                    r"pasos con hojas(?:, (\d+) descartadas)?")
 
 
 def revisar_texto_hojas(texto: str, sin_aceptar: bool = False) -> tuple[bool, str]:
     """Fila ``arbol hojas`` (``--arbol-hojas``): la ultima cuenta de cada rango;
     MAL si un rango no acepto ninguna hoja (el camino de la hoja no se ejercito).
     Con ``sin_aceptar`` (``--arbol-sin-aceptar``): MAL si acepto alguna o si no hubo
-    pasos con hojas."""
-    ultimas = {int(r): (int(h), int(p)) for r, h, p in _HOJAS.findall(texto)}
+    pasos con hojas. Anota tambien las hojas que coincidian y se descartaron por
+    cerrar grupo de QSA en su posicion real."""
+    ultimas = {int(r): (int(h), int(p), c)
+               for r, h, p, c in _HOJAS.findall(texto)}
     ok = (sorted(ultimas) == list(range(TP))
           and all((h == 0 and p > 0) if sin_aceptar else h > 0
-                  for h, p in ultimas.values()))
+                  for h, p, _ in ultimas.values()))
     partes = "; ".join(f"r{r}: {h} hojas en {p} pasos con hojas"
-                       for r, (h, p) in sorted(ultimas.items()))
+                       + (f", {c} descartadas por cerrar grupo" if c else "")
+                       for r, (h, p, c) in sorted(ultimas.items()))
     return ok, (f"arbol hojas {'ok ' if ok else 'MAL'} aceptadas: "
                 + (partes or "sin la linea [Q4 ARBOL] hojas aceptadas"))
 

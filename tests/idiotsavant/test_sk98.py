@@ -10,6 +10,8 @@ Que garantiza, contra sk59_ple_conv sin tocar (``padre`` y ``ventana`` nulos: ca
   SK-59 con la cadena de su camino, con la misma ventana.
 - El arbol reducido con una ventana de camino aceptado: salida a 1 ulp de ``sk59_emu``
   y estado bit a bit (la tolerancia de SK-59: exp y division de fast-math).
+- La ventana que arma el runner para el paso siguiente (``pendientes``, relativa a
+  nacc - 1) da los bits de la ventana absoluta del camino de la hoja.
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -107,3 +109,28 @@ def test_arbol_reducido_contra_la_emulacion(k98):
     # sin nacc la ventana relativa es la absoluta (nacc - 1 = 0)
     out, est = g59._lanzar(k98, x, estado, w, [1], padre=_salto(REDUCIDO), **args)
     assert g59._ulp(out, ref) <= 1.0 and np.array_equal(est, ref_est)
+
+
+def test_ventana_de_pendientes_igual_a_la_absoluta(k98):
+    """La ventana del paso siguiente tal como la arma el runner (``pendientes``:
+    relativa a nacc - 1 = d, con nacc = d + 1) da los bits de la ventana absoluta del
+    camino de la hoja (``ventana_siguiente``) con nacc = 1, en el arbol reducido."""
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+
+    x, w, estado = _datos(101, MAXL)
+    dev = "cuda"
+    for hoja in (6, 7):
+        cam = _camino(REDUCIDO, hoja)
+        d = len(cam) - 1
+        _, ven = ar.pendientes(torch.tensor([True], device=dev),
+                               torch.tensor([hoja], device=dev),
+                               torch.tensor([d], device=dev))
+        rel = ven.cpu().numpy().astype(np.int32)
+        a = g59._lanzar(k98, x, estado, w, [1], qsl=_qsl(MAXL),
+                        nacc=np.array([d + 1], np.int32), ventana=rel,
+                        padre=_salto(REDUCIDO))
+        b = g59._lanzar(k98, x, estado, w, [1], qsl=_qsl(MAXL),
+                        nacc=np.array([1], np.int32),
+                        ventana=np.array([E.ventana_siguiente(cam)], np.int32),
+                        padre=_salto(REDUCIDO))
+        assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1]), hoja

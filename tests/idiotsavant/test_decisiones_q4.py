@@ -771,6 +771,10 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     assert "no romper el codigo que hace funcionar al 27b" in fila[0]
     # fila 82: con hojas, toda capa GDN por SK-71/97 (la sin juntar tambien)
     _hojas_piden_la_suelta()
+    # la regla del grupo de QSA se decide con la posicion real (la de la placa)
+    assert "pos.view(R, T)[:, 0])" in _cuerpo(runner, "_rejection_sample")
+    assert ("cierra = (base.long()[:, None] + padre + 2) % arbol_q4.RATIO == 0"
+            in _cuerpo(runner, "aceptar"))
 
 
 def _hojas_piden_la_suelta():
