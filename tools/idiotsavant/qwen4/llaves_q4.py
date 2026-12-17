@@ -358,6 +358,13 @@ LLAVES = (
           "llave_arbol_q4.revisar_espejo", ("log", "panel"),
           pide=("arbol_hojas", "arbol", "gdn_sk71"),
           entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
+    Llave("--diag-pares", "Q4_DIAG_HUELLAS_PARES", "diag_pares",
+          "diagnostico: con --arbol-espejo y la forma [0, 1], en cada punto por capa "
+          "(entrada, ple, lect_att, qsa_ids, att, lect_moe, moe) la fila 6 contra la 1 "
+          "y la 7 contra la 2 del mismo paso, en los pasos con hojas; linea "
+          "[Q4 ARBOL PARES] con el primer punto distinto (prende --diag-huellas-capas)",
+          "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
+          pide=("diag_huellas_capas", "diag_huellas"), modos=("dflash",)),
     Llave("--moe-generico", "VLLM_Q4_MOE_GENERICO", "moe_generico",
           "servir con VLLM_Q4_MOE_GENERICO=1 (a sabiendas: un MoE que no va por el "
           "propio del Qwen4 va por el de vLLM, orden por atomicAdd, no determinista; "

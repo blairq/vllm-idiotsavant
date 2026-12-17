@@ -103,3 +103,26 @@ def revisar_texto_espejo_dif(texto: str) -> tuple[bool, str]:
 def revisar_espejo_dif(log: pathlib.Path, panel) -> None:
     """Solo anota: es diagnostico y la corrida tiene que dejar su fila."""
     panel.anotar(revisar_texto_espejo_dif(registro_servidor.leer(log))[1])
+
+
+_PARES = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL PARES\] pasos (\d+); primera: "
+                    r"(.*?); por etapa: (.*)$", re.M)
+
+
+def revisar_texto_pares(texto: str) -> tuple[bool, str]:
+    """Fila ``arbol pares`` (``--diag-pares`` con ``--arbol-espejo``): la ultima linea
+    de cada rango: el primer punto por capa donde la fila hoja difiere de su nodo
+    gemelo y, por etapa, capas con diferencia / capas. Bien si no hay ninguno."""
+    ultimas = {int(r): (int(p), pr.strip(), e.strip())
+               for r, p, pr, e in _PARES.findall(texto)}
+    ok = sorted(ultimas) == list(range(TP)) and all(
+        p > 0 and pr == "ninguna" for p, pr, _ in ultimas.values())
+    partes = "; ".join(f"r{r}: {p} pasos, primera {pr}, por etapa {e}"
+                       for r, (p, pr, e) in sorted(ultimas.items()))
+    return ok, (f"arbol pares {'ok ' if ok else 'MAL'} hoja contra su nodo por capa: "
+                + (partes or "sin la linea [Q4 ARBOL PARES]"))
+
+
+def revisar_pares(log: pathlib.Path, panel) -> None:
+    """Solo anota: es diagnostico y la corrida tiene que dejar su fila."""
+    panel.anotar(revisar_texto_pares(registro_servidor.leer(log))[1])

@@ -275,3 +275,34 @@ def test_comparacion_del_espejo(monkeypatch):
     ar._espejo_logits(logits, (hay, L, d), R)
     assert ar._esp["pasos"] == 2 and ar._esp["cuenta"]["logits"] == 1
     ar._espejo_linea()
+
+
+def test_pares_de_huellas(monkeypatch):
+    """``--diag-pares``: ``huellas_q4._contar_pares`` en la placa, fila 6 contra 1 y 7
+    contra 2, solo con la marca del paso; ``qsa_ids`` como conjunto descontando uno."""
+    from vllm.idiotsavant import huellas_q4 as H
+
+    dev = torch.device(DEV)
+    flag = torch.zeros((), dtype=torch.int64, device=DEV)
+    monkeypatch.setattr(H, "_pares_flag", {dev.index or 0: flag})
+    c_att = torch.zeros(2, dtype=torch.int64, device=DEV)
+    c_ids = torch.zeros(2, dtype=torch.int64, device=DEV)
+    monkeypatch.setattr(H, "_pares", {(dev.index or 0, "tronco.capa03.att"): c_att,
+                                      (dev.index or 0, "tronco.capa03.qsa_ids"): c_ids})
+    x = torch.randn(8, 2, 5, device=DEV).bfloat16()
+    x[6] = x[1]
+    x[7] = x[2]
+    x[7, 1, 3] += 1
+    ids = torch.arange(8 * 4, device=DEV, dtype=torch.int32).view(8, 4)
+    ids[6] = ids[1].flip(0)
+    ids[6, 0] = 999                      # la ranura propia: se descuenta
+    ids[7] = ids[2]
+    ids[7, :2] = torch.tensor([500, 501], device=DEV)  # dos fuera: cuenta 1
+    H._contar_pares("tronco.capa03.att", x)          # sin la marca: nada
+    assert c_att.tolist() == [0, 0]
+    H.fijar_pares(dev if dev.index is not None else torch.device("cuda", 0), True)
+    flag.fill_(1)
+    H._contar_pares("tronco.capa03.att", x)
+    H._contar_pares("tronco.capa03.qsa_ids", ids)
+    assert c_att.tolist() == [1, 1]
+    assert c_ids.tolist() == [1, 1]

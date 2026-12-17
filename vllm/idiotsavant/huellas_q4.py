@@ -68,7 +68,7 @@ PUNTOS = (
 # ``volcado_capas_q4.preparar`` al construir cada capa, para que sus anillos se creen
 # antes de cualquier captura. Van antes que ``PUNTOS`` en el paso (el tronco corre
 # antes que su lm_head).
-ETAPAS_CAPA = ("ple", "qsa_ids", "att", "moe")
+ETAPAS_CAPA = ("entrada", "ple", "lect_att", "qsa_ids", "att", "lect_moe", "moe")
 _declarados: list[str] = []
 # Puntos de estado (``estado_tronco``): fuera de todo grafo, al final del paso.
 ESTADO = ("estado.", "relleno.")
@@ -87,6 +87,47 @@ VENTANA = "Q4_DIAG_HUELLAS_VENTANA"
 # pedido de 8 filas, la cadena de un arbol con 8 - N hojas: compara la cadena de un
 # arbol con la de una cadena entera, que solo coinciden en esas filas). Leida una vez.
 FILAS = int(os.environ.get("Q4_DIAG_HUELLAS_FILAS", "0") or 0)
+# Q4_DIAG_HUELLAS_PARES=1 (``--diag-pares``, con ``--arbol-espejo`` y la forma [0, 1]):
+# en cada punto por capa, la fila 6 contra la 1 y la 7 contra la 2 del mismo paso
+# (hoja espejo contra su nodo gemelo), en la placa y sin sincronizar: por punto,
+# [pasos con diferencia, elementos distintos]. Solo cuenta en los pasos que el runner
+# marca con ``fijar_pares`` (los que tienen hojas). Leida una vez.
+PARES = os.environ.get("Q4_DIAG_HUELLAS_PARES", "0") == "1"
+PAR = ((6, 1), (7, 2))
+_pares: dict[tuple[int, str], torch.Tensor] = {}
+_pares_flag: dict[int, torch.Tensor] = {}
+
+
+def fijar_pares(d: torch.device, activo: bool) -> None:
+    """Desde el runner, antes del forward del paso: cuenta (1) o no (0)."""
+    if d.index in _pares_flag:
+        _pares_flag[d.index].fill_(1 if activo else 0)
+
+
+def _distintos(punto: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if punto.endswith(".qsa_ids"):
+        # como conjunto: los de ``a`` que no estan en ``b``, descontando uno (la
+        # ranura propia: base + L en la hoja, base + d en el nodo)
+        fuera = ~(a.reshape(-1, 1) == b.reshape(1, -1)).any(1)
+        return torch.clamp(fuera.sum() - 1, min=0)
+    return (palabras(a) != palabras(b)).sum()
+
+
+def _contar_pares(punto: str, t: torch.Tensor) -> None:
+    clave = (t.device.index, punto)
+    if clave not in _pares or t.shape[0] < 8:
+        return
+    n = sum(_distintos(punto, t[i], t[j]) for i, j in PAR)
+    f = _pares_flag[t.device.index]
+    c = _pares[clave]
+    c[0] += (n > 0).long() * f
+    c[1] += n * f
+
+
+def leer_pares(d: torch.device) -> dict[str, tuple[int, int]]:
+    """{punto: (pasos con diferencia, elementos distintos)} (sincroniza)."""
+    return {p: tuple(int(x) for x in c.tolist())
+            for (i, p), c in _pares.items() if i == d.index}
 
 
 def por_fila(punto: str) -> bool:
@@ -187,6 +228,8 @@ def huella(t: torch.Tensor) -> torch.Tensor:
 def _preparar(d: torch.device) -> None:
     if d.index not in _relojes:
         _relojes[d.index] = torch.zeros(1, dtype=torch.int64, device=d)
+    if PARES and d.index not in _pares_flag:
+        _pares_flag[d.index] = torch.zeros((), dtype=torch.int64, device=d)
     for p in PUNTOS + tuple(_declarados):
         _crear(d, p)
 
@@ -197,6 +240,8 @@ def _crear(d: torch.device, p: str) -> None:
             torch.zeros((PASOS, 4), dtype=torch.int64, device=d),
             torch.zeros(1, dtype=torch.int64, device=d),
         )
+        if PARES and p.startswith("tronco.capa"):
+            _pares[(d.index, p)] = torch.zeros(2, dtype=torch.int64, device=d)
 
 
 def anotar(punto: str, t: torch.Tensor) -> None:
@@ -212,6 +257,8 @@ def anotar(punto: str, t: torch.Tensor) -> None:
         _preparar(t.device)
         _crear(t.device, punto)
     anillo, contador = _anillos[(t.device.index, punto)]
+    if PARES and punto.startswith("tronco.capa"):
+        _contar_pares(punto, t)
     if FILAS and por_fila(punto) and t.shape[0] > FILAS:
         t = t[:FILAS]
     fila = torch.cat([huella(t), _relojes[t.device.index]])

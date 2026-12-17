@@ -211,6 +211,10 @@ def armar(ib, a) -> None:
         E.subida = torch.cuda.Event()
         E.subida.record()
         E.sucias = E.pedidos_sucios = 0
+    from vllm.idiotsavant import huellas_q4
+
+    if huellas_q4.PARES:  # [diag pares] cuenta solo en los pasos con hojas
+        huellas_q4.fijar_pares(a.salto.device, E.en_arbol)
     if E.pasos % 2000 == 0:
         log.warning("[Q4 ARBOL] %d pasos, %d con hojas (forma %s)", E.pasos,
                     E.pasos_arbol, list(HOJAS))
@@ -402,6 +406,29 @@ def _espejo_estado(runner, hidden_states, a, slots, res) -> None:
                 _comparar("anillo_pos", xi[..., kh:], xj[..., kh:], r, L, d)
     if _esp["pasos"] % INFORME == 1:
         _espejo_linea()
+        _pares_linea(hidden_states.device)
+
+
+def _pares_linea(dev) -> None:
+    """``[Q4 ARBOL PARES]``: el primer punto por capa (orden de capa y etapa) donde la
+    fila hoja difiere de su nodo gemelo, y por etapa cuantas capas difieren."""
+    from vllm.idiotsavant import huellas_q4 as H
+
+    if not H.PARES:
+        return
+    c = H.leer_pares(dev)
+    malos = [p for p in sorted(c, key=H.orden) if c[p][0] > 0]
+    etapas = {}
+    for p, (n, _) in c.items():
+        e = p.split(".")[2]
+        m, t = etapas.get(e, (0, 0))
+        etapas[e] = (m + (n > 0), t + 1)
+    log.warning(
+        "[Q4 ARBOL PARES] pasos %d; primera: %s; por etapa: %s", _esp["pasos"],
+        f"{malos[0]} pasos {c[malos[0]][0]} elementos {c[malos[0]][1]}" if malos
+        else "ninguna",
+        " ".join(f"{e}={m}/{t}" for e, (m, t) in
+                 sorted(etapas.items(), key=lambda x: H.ETAPAS_CAPA.index(x[0]))))
 
 
 def _espejo_linea() -> None:

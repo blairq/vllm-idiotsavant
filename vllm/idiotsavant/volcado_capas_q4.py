@@ -250,11 +250,13 @@ def preparar(modulo: torch.nn.Module) -> None:
         if not huellas_q4.carpeta():
             raise RuntimeError(
                 "VLLM_Q4_DIAG_HUELLAS_CAPAS=1 sin VLLM_Q4_DIAG_HUELLAS=1")
-        etapas = ["att", "moe"]
+        etapas = ["lect_att", "att", "lect_moe", "moe"]
+        if getattr(modulo, "layer_type", "") == "full_attention":
+            etapas.insert(1, "qsa_ids")
         if getattr(modulo, "ple", None) is not None:
             etapas.insert(0, "ple")
-        if getattr(modulo, "layer_type", "") == "full_attention":
-            etapas.insert(-2, "qsa_ids")
+        if modulo.layer_idx == 0:
+            etapas.insert(0, "entrada")
         for e in etapas:
             huellas_q4.declarar(huellas_q4.punto_capa(modulo.layer_idx, e))
 
@@ -300,7 +302,7 @@ def _registrar_op() -> None:
     _estado["op"] = True
 
 
-ETAPAS_HUELLA = ("ple", "att", "moe")
+ETAPAS_HUELLA = ("entrada", "ple", "lect_att", "att", "lect_moe", "moe")
 
 
 def marcar(modulo: torch.nn.Module, capa: int, etapa: str, x) -> None:
