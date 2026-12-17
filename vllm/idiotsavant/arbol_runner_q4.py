@@ -1061,7 +1061,7 @@ def elegir_forma(sc, cand, draft, idx, ncomp, F, G, hojas, alt, forma,
     """SK-101 sobre los R = len(idx) pedidos (ver la cabecera del .cu)."""
     K = alt.shape[1]
     _kernel("k101", "sk101_arbol_forma.cu", "sk101_arbol_forma").lanzar(
-        (idx.shape[0],), [sc, cand, draft, idx, ncomp, F, G, hojas, hojas.shape[0], K,
+        (idx.shape[0], 1), [sc, cand, draft, idx, ncomp, F, G, hojas, hojas.shape[0], K,
                           sc.shape[2], F.shape[1], alt, forma, banda])
 
 
@@ -1069,7 +1069,7 @@ def aplicar_forma(forma, idx, R: int, P: int, tab, alt, espejo: bool, padre, sal
                   retro, input_ids) -> None:
     """SK-102 (aplicar) sobre max(R, P) pedidos (ver la cabecera del .cu)."""
     _kernel("k102a", "sk102_arbol_aplicar.cu", "sk102_arbol_aplicar").lanzar(
-        (max(R, P),), [forma, idx, R, T, tab["padre"], tab["salto"], tab["retro"], alt,
+        (max(R, P), 1), [forma, idx, R, T, tab["padre"], tab["salto"], tab["retro"], alt,
                        alt.shape[1], int(espejo), padre, salto, retro, input_ids])
 
 
@@ -1078,7 +1078,7 @@ def contar_forma(forma, idx, banda, hojas, num, hay, d, K: int, NB: int,
     """SK-102 (cuenta) sobre los R = len(idx) pedidos (ver la cabecera del .cu)."""
     R = idx.shape[0]
     _kernel("k102c", "sk102_arbol_aplicar.cu", "sk102_arbol_cuenta").lanzar(
-        ((R + 31) // 32,), [forma, idx, R, banda, hojas, num, hay, d, K, NB,
+        ((R + 31) // 32, 1), [forma, idx, R, banda, hojas, num, hay, d, K, NB,
                             hojas.shape[0], cnt])
 
 
