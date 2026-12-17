@@ -1258,8 +1258,15 @@ def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
                  f"  prompt {r['prompt']}  gen {r['generados']}"
                  f"{' (cortado)' if r['cortado'] else ''}  tg {r['tg'] or 0:6.1f} "
                  f"tok/s  {texto_paso(r)}  hash {h}")
-    p.anotar(f"opencode-corto repite {'ok ' if hashes[0] == hashes[1] else 'MAL'} "
-             f"misma semilla: hash {hashes[1]} (medido {hashes[0]})")
+    if "arbol_forma_recalibrar" in prendidas:
+        # las tablas de SK-101 se rehacen con los pasos de este arranque: la segunda
+        # pasada puede elegir otras formas (otras hojas); no se espera el mismo hash
+        p.anotar(f"opencode-corto repite -   misma semilla, no se espera igual con "
+                 f"--arbol-forma-recalibrar: hash {hashes[1]} (medido {hashes[0]}, "
+                 f"{'igual' if hashes[0] == hashes[1] else 'distinto'})")
+    else:
+        p.anotar(f"opencode-corto repite {'ok ' if hashes[0] == hashes[1] else 'MAL'} "
+                 f"misma semilla: hash {hashes[1]} (medido {hashes[0]})")
     if mitad is not None:
         p.anotar(mitad.fila(tgs))
     p.prueba = "terminada"
@@ -2747,6 +2754,8 @@ def main() -> None:
                 llave_arbol_q4.revisar_forma(log, panel)
                 llave_arbol_q4.revisar_pasos(log, panel)
                 llave_arbol_q4.revisar_hojas(log, panel)
+                if getattr(a, "arbol_residuo", False):
+                    llave_arbol_q4.revisar_residuo(log, panel)
             if not a.ya_arriba and getattr(a, "arbol_tiempos", False):
                 import llave_arbol_q4
 

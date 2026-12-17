@@ -70,6 +70,7 @@ log = init_logger(__name__)
 P, K, D = F.P, F.K, F.D
 ACTIVO = (opciones.activo() and os.environ.get("VLLM_Q4_ARBOL", "0") == "1"
           and os.environ.get("VLLM_Q4_ARBOL_FORMA", "0") == "1")
+HOJA_UNICA = (ACTIVO and os.environ.get("VLLM_Q4_ARBOL_HOJA_UNICA", "0") == "1")
 SIN = P  # paso de una fila que no es del borrador (el rechazo liviano la saltea)
 LINEA_CADA = 1  # la linea [Q4 VIVO ARBOL] cada tantos bloques de la captura
 # columnas de los buffers de la captura del arbol
@@ -109,9 +110,13 @@ def en_arbol() -> bool:
 
 def anotar_paso(idx_mapping: torch.Tensor, pos: torch.Tensor, padre: torch.Tensor,
                 draft_sampled: torch.Tensor, num: torch.Tensor, acepta: torch.Tensor,
-                temperature: torch.Tensor, residuo: bool, T: int) -> None:
+                temperature: torch.Tensor, residuo: bool, T: int,
+                draft_logits: torch.Tensor | None = None) -> None:
     """Despues de la aceptacion de un paso con arbol (en la placa): un lanzamiento
-    (``_anotar_kernel``); en la CPU, ``_anotar_paso_torch``."""
+    (``_anotar_kernel``); en la CPU, ``_anotar_paso_torch``. ``draft_logits``
+    (solo con ``VLLM_Q4_ARBOL_HOJA_UNICA``): una hoja evaluada cuyo token tiene logit
+    -inf en la fila del borrador de su nodo es la determinista (``hoja_unica_q4``) y
+    se anota con ``UNICA_EV`` sumado a ``evalua`` (``hoja_eval`` = 2 en la captura)."""
     from vllm.idiotsavant import arbol_q4
 
     R = num.shape[0]
@@ -123,18 +128,55 @@ def anotar_paso(idx_mapping: torch.Tensor, pos: torch.Tensor, padre: torch.Tenso
         st = _estados[dev] = _Estado(temperature.shape[0], T, dev)
     if dev.type != "cuda":
         _anotar_paso_torch(st, idx_mapping, pos, padre, draft_sampled, num, acepta,
-                           temperature, residuo, T)
+                           temperature, residuo, T, draft_logits)
         return
     # los tipos del kernel (compilado al arrancar): sin copia si ya lo son
     def c(x, dt):
         return x.to(dt).contiguous()
 
+    idx = c(idx_mapping[:R], torch.int64)
     _anotar_kernel[(R,)](
-        c(idx_mapping[:R], torch.int64), c(pos, torch.int64), c(padre[:R], torch.int32),
+        idx, c(pos, torch.int64), c(padre[:R], torch.int32),
         c(draft_sampled, torch.int64), c(num, torch.int32), c(acepta, torch.int32),
         c(temperature, torch.float32), st.padre, st.tok, st.tau, st.acepta,
         st.evalua, st.base, T=T, TB=triton.next_power_of_2(T),
         RATIO=arbol_q4.RATIO, RESIDUO=bool(residuo), num_warps=1)
+    if draft_logits is not None:
+        _unica_ev_kernel[(R,)](idx, st.padre, st.tok, st.evalua, draft_logits,
+                               draft_logits.stride(0), draft_logits.stride(1),
+                               T=T, TB=triton.next_power_of_2(T),
+                               K=draft_logits.shape[1], EV=UNICA_EV, num_warps=1)
+
+
+# ``evalua`` + UNICA_EV: la hoja evaluada es la determinista (``hoja_unica_q4``)
+UNICA_EV = 16
+_UNICA_EV_C = tl.constexpr(UNICA_EV)
+
+
+@triton.jit
+def _unica_ev_kernel(idx_ptr, st_padre, st_tok, st_evalua, dl_ptr, dl_s0, dl_s1,
+                     T: tl.constexpr, TB: tl.constexpr, K: tl.constexpr,
+                     EV: tl.constexpr):
+    """Con ``VLLM_Q4_ARBOL_HOJA_UNICA``, despues de ``_anotar_kernel``: suma ``EV``
+    a ``evalua`` si la hoja del nodo del corte tiene logit -inf en la fila del
+    borrador de ese nodo (la hoja determinista; la misma condicion que SK-104)."""
+    i = tl.program_id(0).to(tl.int64)
+    sl = tl.load(idx_ptr + i)
+    ev = tl.load(st_evalua + sl)
+    if ev >= 0:
+        f = tl.arange(0, TB)
+        mf = f < T
+        pad = tl.load(st_padre + sl * T + f, mask=mf, other=-2)
+        tok = tl.load(st_tok + sl * T + f, mask=mf, other=-1)
+        cad = ((pad == f - 1) | (f == 0)) & mf
+        hoja = (~cad) & mf & (pad == ev)
+        L = tl.min(tl.where(hoja, f, TB), 0)
+        x2 = tl.sum(tl.where(f == L, tok, 0), 0)
+        x1 = tl.sum(tl.where(f == ev + 1, tok, 0), 0)
+        fila = tl.minimum(ev, K - 1).to(tl.int64)
+        lx2 = tl.load(dl_ptr + sl * dl_s0 + fila * dl_s1 + x2).to(tl.float32)
+        if (x2 != x1) & (lx2 == float("-inf")):
+            tl.store(st_evalua + sl, ev + EV)
 
 
 @triton.jit
@@ -168,8 +210,10 @@ def _anotar_kernel(idx_ptr, pos_ptr, padre_ptr, draft_ptr, num_ptr, acepta_ptr,
 
 
 def _anotar_paso_torch(st, idx_mapping, pos, padre, draft_sampled, num, acepta,
-                       temperature, residuo: bool, T: int) -> None:
-    """La referencia (y el camino de la CPU) de ``_anotar_kernel``."""
+                       temperature, residuo: bool, T: int,
+                       draft_logits: torch.Tensor | None = None) -> None:
+    """La referencia (y el camino de la CPU) de ``_anotar_kernel`` y, con
+    ``draft_logits``, de ``_unica_ev_kernel``."""
     from vllm.idiotsavant import arbol_q4
 
     R = num.shape[0]
@@ -189,7 +233,19 @@ def _anotar_paso_torch(st, idx_mapping, pos, padre, draft_sampled, num, acepta,
     st.tok[sl] = draft_sampled.view(R, T).long()
     st.tau[sl] = tau.to(torch.int32)
     st.acepta[sl] = acepta.to(torch.int8)
-    st.evalua[sl] = torch.where(ev, tau, torch.full_like(tau, -1)).to(torch.int32)
+    evalua = torch.where(ev, tau, torch.full_like(tau, -1))
+    if draft_logits is not None:
+        t_c = tau.clamp(0, T - 1)
+        hoja = (~cad) & (pl == t_c[:, None])
+        L = hoja.int().argmax(1)
+        tok = draft_sampled.view(R, T).long()
+        x2 = tok.gather(1, L[:, None]).squeeze(1).clamp_min(0)
+        x1 = tok.gather(1, (t_c + 1).clamp(max=T - 1)[:, None]).squeeze(1)
+        fila = t_c.clamp(max=draft_logits.shape[1] - 1)
+        lx2 = draft_logits[sl, fila, x2].float()
+        det = ev & (x2 != x1) & (lx2 == float("-inf"))
+        evalua = torch.where(det, evalua + UNICA_EV, evalua)
+    st.evalua[sl] = evalua.to(torch.int32)
     st.base[sl] = base
 
 
@@ -301,7 +357,7 @@ def _verif_kernel(idx_ptr, fila_de_ptr, sobra, padre_ptr, tok_ptr, tau_ptr, acep
                   D_: tl.constexpr, KDB: tl.constexpr, RATIO: tl.constexpr,
                   BONO: tl.constexpr, FUERA: tl.constexpr, SIN_PADRE: tl.constexpr,
                   CIERRE: tl.constexpr, SIN_CORR: tl.constexpr,
-                  ORIGEN_BONO: tl.constexpr):
+                  ORIGEN_BONO: tl.constexpr, UNICA: tl.constexpr = False):
     """Por pedido del lote verificado: el origen de cada hoja del paso y, con la
     hoja aceptada, su fila en j + 1 de la fila de captura (ver el modulo)."""
     i = tl.program_id(0)
@@ -332,7 +388,14 @@ def _verif_kernel(idx_ptr, fila_de_ptr, sobra, padre_ptr, tok_ptr, tau_ptr, acep
                 orig = tl.where(cierra, CIERRE, tl.where(
                     bono, BONO, tl.where(j <= tau, FUERA, SIN_PADRE)))
                 tl.store(fi + 2 * P_ + j, orig)
-                tl.store(fi + 3 * P_ + j, (ev == j).to(tl.int32))
+                if UNICA:
+                    # 2: la hoja determinista (``_unica_ev_kernel``)
+                    unica = ev >= _UNICA_EV_C
+                    evj = tl.where(unica, ev - _UNICA_EV_C, ev)
+                    tl.store(fi + 3 * P_ + j,
+                             tl.where(evj == j, 1 + unica.to(tl.int32), 0))
+                else:
+                    tl.store(fi + 3 * P_ + j, (ev == j).to(tl.int32))
                 if bono:
                     q = j + 1
                     h32 = a32_ptr + f * a32_s0
@@ -406,7 +469,7 @@ class CapturaArbol:
             RATIO=arbol_q4.RATIO, BONO=F.HOJA_BONO, FUERA=F.HOJA_FUERA,
             SIN_PADRE=F.HOJA_SIN_PADRE, CIERRE=F.HOJA_CIERRE,
             SIN_CORR=F.HOJA_SIN_CORRESPONDENCIA, ORIGEN_BONO=F.ORIGEN_BONO,
-            num_warps=2)
+            UNICA=HOJA_UNICA, num_warps=2)
 
     def calentar(self, corr, cap, cand, cache, cu, sin) -> int:
         """Compila al arrancar (``Corrector.calentar``) los kernels del arbol y las
@@ -450,7 +513,10 @@ class CapturaArbol:
                         torch.zeros(T_, dtype=i64, device=dev),
                         torch.ones(1, dtype=i32, device=dev),
                         torch.zeros(1, dtype=i32, device=dev),
-                        torch.ones(n, dtype=torch.float32, device=dev), res, T_)
+                        torch.ones(n, dtype=torch.float32, device=dev), res, T_,
+                        # la cadena sola: evalua = -1, ``_unica_ev_kernel`` no lee
+                        draft_logits=(torch.zeros(1, P, 64, device=dev)
+                                      if res and HOJA_UNICA else None))
             lanz += 1
         pasos_rechazo(sin.long(), torch.zeros(1, dtype=i64, device=dev))
         lanz += 1
@@ -546,6 +612,8 @@ def contar(filas: dict) -> dict:
     cambio_h = (np.argsort(-corr[rh, jh], 1, kind="stable")[:, :2]
                 != np.argsort(-s[rh, jh], 1, kind="stable")[:, :2]).any(1)
     acept_h = horig[rh, jh] == F.HOJA_BONO
+    # 2: la hoja determinista con un solo candidato vivo (VLLM_Q4_ARBOL_HOJA_UNICA)
+    unica_h = filas["hoja_eval"][rh, jh] == 2
     with _candado:
         for v, t in {(int(a), int(b)) for a, b in zip(m["version"], tramo,
                                                       strict=True)}:
@@ -560,6 +628,9 @@ def contar(filas: dict) -> dict:
             ct["hojas_acept_cambio"] += int((sh & cambio_h & acept_h).sum())
             ct["hojas_eval_igual"] += int((sh & ~cambio_h).sum())
             ct["hojas_acept_igual"] += int((sh & ~cambio_h & acept_h).sum())
+            if HOJA_UNICA:
+                ct["hojas_eval_unica"] += int((sh & unica_h).sum())
+                ct["hojas_acept_unica"] += int((sh & unica_h & acept_h).sum())
         for v in np.unique(m["version"]):
             sel = m["version"] == v
             c = _cuentas[int(v)]
@@ -631,5 +702,8 @@ def linea_tramo(pt: dict) -> str:
             + "/".join(f"{c.get(f'acept_{j}', 0) / p:.3f}" for j in range(P))
             + f"; hojas evaluadas/aceptadas cambiando el orden "
             f"{c.get('hojas_eval_cambio', 0)}/{c.get('hojas_acept_cambio', 0)}, sin "
-            f"cambiarlo {c.get('hojas_eval_igual', 0)}/{c.get('hojas_acept_igual', 0)}")
+            f"cambiarlo {c.get('hojas_eval_igual', 0)}/{c.get('hojas_acept_igual', 0)}"
+            + (f"; de ellas con un solo candidato vivo (hoja determinista) "
+               f"{c.get('hojas_eval_unica', 0)}/{c.get('hojas_acept_unica', 0)}"
+               if HOJA_UNICA else ""))
     return "[Q4 VIVO TRAMO] " + " | ".join(partes)

@@ -73,6 +73,15 @@ polinomios de exp y log de libdevice.
 
 // PTX-FP _sk104_filas: aritmetica=388 conversion=34 comparacion=37
 // PTX-FP _sk104_paso: aritmetica=613 conversion=41 comparacion=188
+
+Con ``unica`` (``VLLM_Q4_ARBOL_HOJA_UNICA``, ``hoja_unica_q4``; constante de
+compilacion ``UNICA``: apagada, el PTX de ``_sk104_paso`` es el de siempre) el paso
+trata como propuesta determinista delta(x2) una hoja distinta del token de la cadena
+con logit -inf en la fila del borrador: q'(x2) = 1 en la prueba de aceptacion, que
+queda u <= r(x2), y q' = delta(x2) en el remuestreo (r sin x2). Suma una carga del
+logit de x2, una comparacion con -inf, los ``where`` de q' y dos contadores
+(``_contador`` 3 y 4: evaluadas y aceptadas). Contrato de esa variante (medido en la
+primera corrida de la prueba de placa con la opcion):
 """
 
 from __future__ import annotations
@@ -211,7 +220,8 @@ def _sk104_paso(tgt_ptr, tgt_s0, dr_ptr, dr_s0, dr_s1, ds_ptr, num_ptr, smp_ptr,
                 max_ptr, sum_ptr, cnt_ptr, lista_ptr, acepta_ptr, l_ptr, d_ptr,
                 desc_ptr, cont_ptr, V, T: tl.constexpr, TP: tl.constexpr,
                 K: tl.constexpr, NI: tl.constexpr, CAP_: tl.constexpr,
-                SAL_U: tl.constexpr, SAL_REM: tl.constexpr, SAL_BONO: tl.constexpr):
+                SAL_U: tl.constexpr, SAL_REM: tl.constexpr, SAL_BONO: tl.constexpr,
+                UNICA: tl.constexpr = False):
     r = tl.program_id(0)
     tau, hay, L, sl, temp, base, corte, cierra = _estado(
         r, num_ptr, padre_ptr, padre_s0, idx_ptr, temp_ptr, pos_ptr, T, TP)
@@ -265,7 +275,15 @@ def _sk104_paso(tgt_ptr, tgt_s0, dr_ptr, dr_s0, dr_s1, ds_ptr, num_ptr, smp_ptr,
         tl.div_rn(tl.load(fila_d + x2).to(tl.float32), tq) - md), sd)
     den = tl.maximum(1.0 - q1, 1e-30)
     qp2 = tl.div_rn(tl.where(x2 == x1, 0.0, qx2), den)
-    activa = (Z > 0.0) & (q1 < 1.0) & (qp2 > 0.0)
+    if UNICA:
+        # la hoja determinista (hoja_unica_q4): x2 != x1 y con logit -inf en el
+        # borrador filtrado (no pudo salir del sorteo): propuesta delta(x2), se
+        # acepta con r(x2) y el remuestreo es r sin x2
+        det = (x2 != x1) & (tl.load(fila_d + x2).to(tl.float32) == float("-inf"))
+        activa = (Z > 0.0) & (det | ((q1 < 1.0) & (qp2 > 0.0)))
+        qp2 = tl.where(det, 1.0, qp2)
+    else:
+        activa = (Z > 0.0) & (q1 < 1.0) & (qp2 > 0.0)
     P2 = tldevice.exp(tl.load(fila_t + x2) - lt + log_tau)
     r_x2 = tl.div_rn(tl.maximum(P2 - qx2, 0.0), Zc)
     seed = tl.load(seed_ptr + sl)
@@ -282,6 +300,8 @@ def _sk104_paso(tgt_ptr, tgt_s0, dr_ptr, dr_s0, dr_s1, ds_ptr, num_ptr, smp_ptr,
         P, q = _p_q(fila_t, fila_d, p, mk, lt, log_tau, tq, md, sd)
         rv = tl.div_rn(tl.maximum(P - q, 0.0), Zc)
         qp = tl.div_rn(tl.where(p.to(tl.int64) == x1, 0.0, q), den)
+        if UNICA:
+            qp = tl.where(det, tl.where(p.to(tl.int64) == x2, 1.0, 0.0), qp)
         res2 = tl.maximum(rv - qp, 0.0)
         log2 = tl.where(res2 > 0.0, tldevice.log(res2), float("-inf"))
         v, k = gumbel_noised_argmax(log2, p, mk, seed, pos_rem, temp,
@@ -319,6 +339,10 @@ def _sk104_paso(tgt_ptr, tgt_s0, dr_ptr, dr_s0, dr_s1, ds_ptr, num_ptr, smp_ptr,
     tl.atomic_add(cont_ptr + 0, 1)
     tl.atomic_add(cont_ptr + 1, denso.to(tl.int64))
     tl.atomic_add(cont_ptr + 2, (acepta & denso_l).to(tl.int64))
+    if UNICA:
+        # hojas deterministas evaluadas (con un solo candidato vivo) y aceptadas
+        tl.atomic_add(cont_ptr + 3, (activa & det).to(tl.int64))
+        tl.atomic_add(cont_ptr + 4, (acepta & det).to(tl.int64))
     tl.store(d_ptr + r, tl.where(acepta, tau + 1, 0).to(tl.int64))
 
 
@@ -336,14 +360,16 @@ def en_alcance(target_logits: torch.Tensor, draft_logits: torch.Tensor | None, k
 
 def aceptar_residuo(rejection0, target_logits, draft_logits, draft_sampled,
                     cu_num_logits, pos, idx_mapping, padre, T: int, args, kw,
-                    tramo=None):
+                    tramo=None, unica: bool = False):
     """``residuo_q4.aceptar_residuo`` por SK-104: mismos argumentos y mismas salidas
-    (ver el docstring del modulo); fuera de alcance, la referencia."""
+    (ver el docstring del modulo); fuera de alcance, la referencia. ``unica``: la
+    hoja determinista (``hoja_unica_q4``; contadores 3 y 4 de ``_contador``)."""
     if not en_alcance(target_logits, draft_logits, kw, T):
         _cuenta["torch"] += 1
         return residuo_q4.aceptar_residuo(rejection0, target_logits, draft_logits,
                                           draft_sampled, cu_num_logits, pos,
-                                          idx_mapping, padre, T, args, kw, tramo)
+                                          idx_mapping, padre, T, args, kw, tramo,
+                                          unica=unica)
     if tramo is None:
         def tramo(nombre):
             return nullcontext()
@@ -371,17 +397,19 @@ def aceptar_residuo(rejection0, target_logits, draft_logits, draft_sampled,
                               idx_mapping, *args, **kw)
     out = _lanzar(target_logits, draft_logits, draft_sampled.contiguous(), num,
                   sampled, pd, idx_mapping, temperature, seeds, pos.contiguous(), T, R,
-                  tramo)
+                  tramo, unica)
     if _cuenta["kernel"] % INFORME == 0:
-        a, t, h = _contador[dev].tolist()
+        a, t, h, ue, ua = _contador[dev].tolist()
         log.info("[Q4 RESIDUO SK-104] llamadas %d: pedidos con hoja en el corte %d, "
-                 "filas densas (> %d finitos) del corte %d y de la hoja aceptada %d",
-                 _cuenta["kernel"], a, CAP, t, h)
+                 "filas densas (> %d finitos) del corte %d y de la hoja aceptada %d%s",
+                 _cuenta["kernel"], a, CAP, t, h,
+                 f"; con un solo candidato vivo: hojas deterministas evaluadas {ue}, "
+                 f"aceptadas {ua}" if unica else "")
     return out
 
 
 def precompilar(target_logits, draft_logits, draft_sampled, pos, idx_mapping, padre,
-                T: int, args, kw) -> None:
+                T: int, args, kw, unica: bool = False) -> None:
     """Compila los dos kernels con los tensores del engine (mismos tipos, pasos y
     alineacion), sin efecto: ``num`` = 0 (tau = -1), asi que todo pedido sale antes
     de leer los logits, y las salidas van a buffers propios. Una vez por placa, en
@@ -397,13 +425,14 @@ def precompilar(target_logits, draft_logits, draft_sampled, pos, idx_mapping, pa
     # el tipo de ``draft_sampled`` el paso se compilaba otra vez en el primer pedido)
     sampled = torch.empty(1, int(args[4]) + 1, dtype=torch.int64, device=dev)
     _lanzar(target_logits, draft_logits, draft_sampled.contiguous(), num, sampled,
-            padre[:1], idx_mapping, args[2], args[3], pos.contiguous(), T, 1, None)
+            padre[:1], idx_mapping, args[2], args[3], pos.contiguous(), T, 1, None,
+            unica)
     _precompilado.add(dev)
     log.info("[Q4 RESIDUO SK-104] kernels compilados en el arranque")
 
 
 def _lanzar(target_logits, draft_logits, ds_c, num, sampled, pd, idx_mapping,
-            temperature, seeds, pos_c, T, R, tramo):
+            temperature, seeds, pos_c, T, R, tramo, unica: bool = False):
     if tramo is None:
         def tramo(nombre):
             return nullcontext()
@@ -412,7 +441,9 @@ def _lanzar(target_logits, draft_logits, ds_c, num, sampled, pd, idx_mapping,
     if pd.stride(1) != 1:
         pd = pd.contiguous()
     if dev not in _contador:
-        _contador[dev] = torch.zeros(3, dtype=torch.int64, device=dev)
+        # pedidos con hoja en el corte, filas densas del corte y de la hoja
+        # aceptada; con ``unica``, hojas deterministas evaluadas y aceptadas
+        _contador[dev] = torch.zeros(5, dtype=torch.int64, device=dev)
     K = draft_logits.shape[1]
     V = target_logits.shape[1]
     TP = triton.next_power_of_2(T)
@@ -433,7 +464,7 @@ def _lanzar(target_logits, draft_logits, ds_c, num, sampled, pd, idx_mapping,
         d = torch.empty(R, dtype=torch.int64, device=dev)
         desc_r = torch.empty(R, dtype=torch.int64, device=dev)
         if R:
-            _compilados["paso"] = _sk104_paso[(R,)](
+            _compilados["paso_unica" if unica else "paso"] = _sk104_paso[(R,)](
                 target_logits, target_logits.stride(0), draft_logits,
                 draft_logits.stride(0), draft_logits.stride(1), ds_c, num, sampled,
                 sampled.stride(0), sampled.shape[1], pd, pd.stride(0), idx_mapping,
@@ -441,7 +472,7 @@ def _lanzar(target_logits, draft_logits, ds_c, num, sampled, pd, idx_mapping,
                 desc_r, _contador[dev], V, T=T, TP=TP, K=K, NI=min(K, T - 1),
                 CAP_=CAP,
                 SAL_U=residuo_q4.SAL_U, SAL_REM=residuo_q4.SAL_REMUESTREO,
-                SAL_BONO=residuo_q4.SAL_BONO, num_warps=4)
+                SAL_BONO=residuo_q4.SAL_BONO, UNICA=unica, num_warps=4)
         desc = desc_r.sum()
     return sampled, num, (acepta.view(torch.bool), L, d), desc
 

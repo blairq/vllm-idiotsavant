@@ -486,12 +486,14 @@ def filas_politicas(fr: dict, tramo_sel: int) -> dict | None:
     filas = np.arange(len(m))
     tt = np.minimum(tau, P - 1)
     ev = (fr["hoja_eval"][filas, tt] != 0) & (tau < nb)
+    # 2: la hoja determinista con un solo candidato (VLLM_Q4_ARBOL_HOJA_UNICA)
+    ev_unica = (fr["hoja_eval"][filas, tt] == 2) & (tau < nb)
     ac = ev & bono[filas, tt]
     return {"version": m["version"][sel].astype(np.int64),
             "pedido": m["pedido"][sel].astype(np.int64), "nb": nb[sel],
             "tau": tau[sel], "hojas": hojas[sel], "ns": ns[sel],
             "fl": fl[sel], "gl": gl[sel], "fc": fc[sel], "gc": gc[sel], "e": e[sel],
-            "mot": mot[sel], "ev": ev[sel], "ac": ac[sel],
+            "mot": mot[sel], "ev": ev[sel], "ev_unica": ev_unica[sel], "ac": ac[sel],
             **{k: x[sel] for k, x in ex.items()},
             "tramo": int(en_tramo.sum()), "descartadas": int((en_tramo & ~sel).sum()),
             "nb_P": int((sel & (nb_cap == P)).sum()),
@@ -662,6 +664,20 @@ def politicas(raiz: pathlib.Path, tramo_nom: str) -> int:
                   f", aceptadas {ac} ({ac / max(int(ev.sum()), 1):.4f}), esperada "
                   f"{d['e'][ev].sum():.1f} ({d['e'][ev].mean() if ev.any() else 0:.4f})"
                   f"; sin la esperada {int((sv & d['ev'] & mj).sum() - ev.sum())}")
+        # con la hoja determinista (VLLM_Q4_ARBOL_HOJA_UNICA): las evaluadas con un
+        # solo candidato vivo (q de la cadena = 1) contra su esperada r(x2), y las
+        # demas contra la de la hoja sorteada
+        if d["ev_unica"][sv].any():
+            for nom, mk, e_ in (
+                    ("un solo candidato", d["ev_unica"], d["e_determinista"]),
+                    ("con otros candidatos", d["ev"] & ~d["ev_unica"], d["e"])):
+                ev = sv & mk & np.isfinite(e_)
+                ac = int((ev & d["ac"]).sum())
+                _fila(f"{pre} control de la esperada {nom}: hojas evaluadas "
+                      f"{int(ev.sum())}, aceptadas {ac} "
+                      f"({ac / max(int(ev.sum()), 1):.4f}), esperada "
+                      f"{e_[ev].sum():.1f} ({e_[ev].mean() if ev.any() else 0:.4f})"
+                      f"; sin la esperada {int((sv & mk).sum() - ev.sum())}")
     # (a) y (b): f de j0 por tramo fino de la p1 leida y de la cruda
     for v in np.unique(d["version"]):
         sv = d["version"] == v

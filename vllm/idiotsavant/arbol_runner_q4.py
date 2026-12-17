@@ -87,6 +87,11 @@ COINCIDENCIA = os.environ.get("VLLM_Q4_ARBOL_COINCIDENCIA", "0") == "1"
 # que SK-104 no resuelve); SK-101 con la regla medible y la hoja sorteada de q'. No va
 # con la coincidencia.
 RESIDUO = os.environ.get("VLLM_Q4_ARBOL_RESIDUO", "0") == "1"
+# VLLM_Q4_ARBOL_HOJA_UNICA=1 (``--arbol-hoja-unica``, desactivada por defecto; pide el
+# residuo y los filtros del borrador): donde el filtro deja solo el token de la
+# cadena, la hoja es el segundo candidato por el puntaje antes de los filtros, una
+# propuesta determinista que SK-104 acepta con r(x2) (``hoja_unica_q4``)
+HOJA_UNICA = os.environ.get("VLLM_Q4_ARBOL_HOJA_UNICA", "0") == "1"
 MIN_MUESTRAS = 32  # propuestas por tramo para recalibrar (si no, el valor inicial)
 T = arbol_q4.T
 VEN = arbol_q4.VEN
@@ -251,6 +256,7 @@ class _E:
     F = G = F0 = G0 = None  # [K, NB] f32: aceptacion por posicion y tramo
     cnt_forma = None    # contadores de SK-102 (int64) y su copia fijada
     h_forma = None
+    h_cal = h_FG = None  # RECALIBRAR: copias fijadas de ``cnt_cal`` y de F, G
     pares_forma = None  # [diag pares] por forma: pares del pedido 0 y bandera
     idx_paso = None     # idx_mapping int32 del paso con arbol en curso
     muestreo = None     # el runner dentro de ``sample_tokens`` (None fuera)
@@ -284,6 +290,19 @@ def _uniforme(ib) -> bool:
     return _no_uniforme(ib) is None
 
 
+def _sorteo_del_lote(ib) -> None:
+    """La unica fuente de ``E.sorteo`` / ``E.todo_sorteo`` del paso (algun pedido /
+    todos con temperatura > 0): la leen el rechazo (``RESIDUO``) y, en el
+    ``propose`` del mismo paso, las tablas de ``_elegir_forma``."""
+    r = E.runner if E.runner is not None else E.muestreo
+    if r is None:
+        E.sorteo = E.todo_sorteo = False
+        return
+    R = int(ib.num_reqs)
+    con_t = r.sampler.sampling_states.temperature.np[ib.idx_mapping_np[:R]] != 0
+    E.sorteo, E.todo_sorteo = bool(con_t.any()), bool(con_t.all())
+
+
 def _no_elegible(ib) -> str | None:
     """Por que el paso va entero por la cadena aunque sea uniforme; None si puede ir
     con hojas. Sin ``RESIDUO`` ni ``COINCIDENCIA``: greedy y sin penalidades (las
@@ -297,8 +316,7 @@ def _no_elegible(ib) -> str | None:
     R = int(ib.num_reqs)
     idx = ib.idx_mapping_np[:R]
     sm = r.sampler
-    con_t = sm.sampling_states.temperature.np[idx] != 0
-    E.sorteo, E.todo_sorteo = bool(con_t.any()), bool(con_t.all())
+    _sorteo_del_lote(ib)
     if COINCIDENCIA or RESIDUO:
         # con sorteo: penalidades por rama (``penal_arbol_q4``) y filtros por fila;
         # fuera lo que cuenta posiciones o tokens con la cadena. ``use_logit_bias``
@@ -498,6 +516,9 @@ def _armar_forma(ib, a, R: int) -> None:
     este no cubre vuelven a la cadena. La CPU solo sabe que el paso es de arbol: la
     forma puede ser la cadena, que ``aceptar`` recorre igual que el muestreo greedy."""
     P = E.pedidos_sucios
+    # antes de cualquier salida de ``motivo_cadena``: el ``propose`` de este paso
+    # (``_elegir_forma``) lee ``E.todo_sorteo``
+    _sorteo_del_lote(ib)
     motivo = motivo_cadena(ib, a)
     arbol = motivo is None
     if not arbol:
@@ -690,7 +711,7 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
         residuo_sk104_q4.precompilar(target_logits, draft_logits, draft_sampled, pos,
                                      idx_mapping,
                                      arbol_q4.placa(target_logits.device).padre, T,
-                                     args, kw)
+                                     args, kw, unica=HOJA_UNICA)
     if CON_HOJAS and (COINCIDENCIA or RESIDUO) and E.runner is not None:
         from vllm.idiotsavant import penal_arbol_q4
 
@@ -721,11 +742,12 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
             sampled, num, E.res, desc = residuo_sk104_q4.aceptar_residuo(
                 _bloque if TIEMPOS else _rejection0, target_logits, draft_logits,
                 draft_sampled, cu_num_logits, pos, idx_mapping, a.padre, T, args, kw,
-                tramo=_Tramo if TIEMPOS else None)
+                tramo=_Tramo if TIEMPOS else None, unica=HOJA_UNICA)
         if E.hojas_gpu is not None:
             E.hojas_gpu[2] += desc
         E.num = num
-        _anotar_vivo(idx_mapping, pos, a.padre, draft_sampled, num, args, True, R)
+        _anotar_vivo(idx_mapping, pos, a.padre, draft_sampled, num, args, True, R,
+                     draft_logits if HOJA_UNICA else None)
         return sampled, num
     if COINCIDENCIA:
         # la clave del sorteo de cada fila es su posicion real: base + profundidad
@@ -748,14 +770,16 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
 
 
 def _anotar_vivo(idx_mapping, pos, padre, draft_sampled, num, args, residuo: bool,
-                 R: int) -> None:
-    """Con la capa en vivo (``arbol_vivo``): lo del paso para su captura."""
+                 R: int, draft_logits=None) -> None:
+    """Con la capa en vivo (``arbol_vivo``): lo del paso para su captura.
+    ``draft_logits``: solo con ``HOJA_UNICA`` (marca la hoja determinista)."""
     from vllm.idiotsavant.vivo import arbol_vivo
 
     if arbol_vivo.ACTIVO:
         with _Tramo("vivo_arbol"):
             arbol_vivo.anotar_paso(idx_mapping, pos, padre[:R], draft_sampled, num,
-                                   E.res[0], args[2], residuo, T)
+                                   E.res[0], args[2], residuo, T,
+                                   draft_logits=draft_logits)
 
 
 # ─────────────── diagnostico del espejo: la fila hoja contra su nodo ───────────────
@@ -1148,6 +1172,10 @@ def _informar() -> None:
             E.h_forma.copy_(E.cnt_forma, non_blocking=True)
             if RECALIBRAR and E.pasos_arbol > 1:
                 _recalibrar()
+            if RECALIBRAR:
+                E.h_cal.copy_(E.cnt_cal, non_blocking=True)
+                E.h_FG[0].copy_(E.F, non_blocking=True)
+                E.h_FG[1].copy_(E.G, non_blocking=True)
         E.ev_cont = torch.cuda.Event()
         E.ev_cont.record()
 
@@ -1237,6 +1265,20 @@ def _lineas_forma(descartadas: int) -> None:
         f"capa, version {E.version_cal})"
         if RECALIBRAR else "iniciales",
         tasas(pf, af, 1), tasas(pg, ag, 1), tasas(pf, af, 0), tasas(pg, ag, 0))
+    if RECALIBRAR:
+        # lo que SK-101 usa en los lotes de sorteo: las tablas vigentes (tramo de
+        # arriba por posicion) y las muestras de la calibracion (pasos de sorteo
+        # desde el arranque o el ultimo cambio de version)
+        cf, _, cg, _, _, _ = _vistas(E.h_cal.clone(), K)
+        FG = E.h_FG.clone()
+        log.warning(
+            "[Q4 ARBOL CALIBRACION] vigentes: f tramo de arriba por posicion %s; g "
+            "tramo de arriba por posicion %s; muestras de la calibracion f "
+            "(propuestos) %s, g (evaluadas) %s",
+            " ".join(f"{j}={float(FG[0, j, -1]):.3f}" for j in range(K)),
+            " ".join(f"{j}={float(FG[1, j, -1]):.3f}" for j in range(K)),
+            " ".join(f"{j}={int(x)}" for j, x in enumerate(cf.sum(1))),
+            " ".join(f"{j}={int(x)}" for j, x in enumerate(cg.sum(1))))
 
 
 # ───────────────────────────── borrador ─────────────────────────────
@@ -1298,6 +1340,10 @@ def _preparar_forma(spec, n: int, K: int, dev) -> None:
     E.cnt_forma = torch.zeros(m, dtype=torch.int64, device=dev)
     if RECALIBRAR:
         E.cnt_cal = torch.zeros(m, dtype=torch.int64, device=dev)
+        # copias fijadas para la linea de la calibracion (sin esperar a la placa):
+        # los contadores de los pasos de sorteo y las tablas vigentes f y g
+        E.h_cal = torch.zeros(m, dtype=torch.int64, pin_memory=True)
+        E.h_FG = torch.zeros((2, *E.F.shape), dtype=torch.float32, pin_memory=True)
     E.h_forma = torch.zeros(m, dtype=torch.int64, pin_memory=True)
 
 
@@ -1328,9 +1374,9 @@ def _elegir_forma(spec, ib, draft, R: int) -> None:
     if RECALIBRAR:
         reiniciar_si_cambio(version_capa())
         # las tablas medidas solo en un lote todo de sorteo (con algun greedy, las
-        # iniciales: lo que se mide es la aceptacion con temperatura)
-        t_np = runner.sampler.sampling_states.temperature.np[ib.idx_mapping_np[:R]]
-        if bool((t_np != 0).all()):
+        # iniciales: lo que se mide es la aceptacion con temperatura); la misma
+        # fuente que la recalibracion (``_sorteo_del_lote`` de este paso)
+        if E.todo_sorteo:
             F, G = E.F, E.G
     elegir_forma(sc, cand, draft, idx, ncomp, temp, F, G,
                  E.tab["hojas"], E.alt, E.forma, E.banda, medible=RESIDUO)
@@ -1339,6 +1385,11 @@ def _elegir_forma(spec, ib, draft, R: int) -> None:
 
         residuo_q4.sortear_hojas(sc, cand, draft, idx, ncomp, temp,
                                  runner.sampler.sampling_states.seeds.gpu, E.alt)
+        if HOJA_UNICA:
+            from vllm.idiotsavant import hoja_unica_q4
+
+            hoja_unica_q4.corregir(sc, cand, draft, idx, temp,
+                                   hoja_unica_q4.alt2(sc.device), E.alt)
 
 
 def elegir_forma(sc, cand, draft, idx, ncomp, temp, F, G, hojas, alt, forma,
@@ -1431,6 +1482,8 @@ def instalar() -> None:
     if RESIDUO and COINCIDENCIA:
         raise ValueError("VLLM_Q4_ARBOL_RESIDUO=1 no va con VLLM_Q4_ARBOL_COINCIDENCIA"
                          "=1 (son dos aceptaciones distintas)")
+    if HOJA_UNICA and not RESIDUO:
+        raise ValueError("VLLM_Q4_ARBOL_HOJA_UNICA=1 pide VLLM_Q4_ARBOL_RESIDUO=1")
     msc.prepare_attn, msc.prepare_inputs = prepare_attn, prepare_inputs
     if CON_HOJAS:
         _instalar_hojas()
@@ -1442,7 +1495,9 @@ def instalar() -> None:
         _instalar_tiempos_muestreo()
     E.instalado = True
     coinc = (" aceptacion por coincidencia (diagnostico)" if COINCIDENCIA else
-             " hoja contra el residuo del bloque con temperatura" if RESIDUO else "")
+             " hoja contra el residuo del bloque con temperatura"
+             + (" y hoja determinista con un solo candidato" if HOJA_UNICA else "")
+             if RESIDUO else "")
     log.info("[Q4 ARBOL] instalado en el runner v2: forma con hojas de %s",
              f"{_nombre_forma()}"
              f"{' recalibrada cada %d pasos' % INFORME if RECALIBRAR else ''}"

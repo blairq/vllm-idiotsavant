@@ -317,7 +317,9 @@ CAMPOS_ARBOL = {
     "hoja_idx": ((P,), np.dtype("i1")),       # indice de la hoja en cand[j] (-1)
     "hoja_tok": ((P,), np.dtype("<i4")),      # token de la hoja (-1: sin hoja)
     "hoja_origen": ((P,), np.dtype("u1")),    # HOJA_* (SIN: no se verifico)
-    "hoja_eval": ((P,), np.dtype("u1")),      # 1: el paso la evaluo (corte en j)
+    # 1: el paso la evaluo (corte en j); 2: la evaluo y era la hoja determinista
+    # con un solo candidato (VLLM_Q4_ARBOL_HOJA_UNICA)
+    "hoja_eval": ((P,), np.dtype("u1")),
     "origen": ((P,), np.dtype("u1")),         # ORIGEN_* de cada posicion
     "lp_hoja": ((P, K), np.dtype("<f4")),     # log p del Qwen4 de la fila de la hoja
     "s_hoja": ((P, K), np.dtype("<f4")),      # pares con anterior = la hoja, sin g

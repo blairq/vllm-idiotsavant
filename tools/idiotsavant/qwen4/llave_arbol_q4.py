@@ -79,6 +79,44 @@ def revisar_sin_aceptar(log: pathlib.Path, panel) -> None:
                   "sin aceptar (diagnostico)")
 
 
+_RESIDUO = re.compile(r"Worker_TP(\d+).*?\[Q4 RESIDUO SK-104\] (llamadas .*)$", re.M)
+
+
+def revisar_texto_hoja_unica(texto: str) -> tuple[bool, str]:
+    """Fila ``llave arbol hoja unica`` (``--arbol-hoja-unica``): los dos rangos
+    instalaron el arbol con la hoja determinista; anota la ultima linea ``[Q4 RESIDUO
+    SK-104]`` de cada rango (hojas deterministas evaluadas y aceptadas)."""
+    vistos = {int(r): f.strip() for r, f in _INSTALADO.findall(texto)}
+    ok = (sorted(vistos) == list(range(TP)) and all(
+        "hoja determinista con un solo candidato" in f for f in vistos.values()))
+    res = {int(r): t.strip() for r, t in _RESIDUO.findall(texto)}
+    return ok, (f"llave arbol hoja unica {'ok ' if ok else 'MAL'} "
+                f"VLLM_Q4_ARBOL_HOJA_UNICA=1: "
+                + ("; ".join(f"r{r}: {f}" for r, f in sorted(vistos.items()))
+                   or "sin la linea [Q4 ARBOL] instalado")
+                + "; residuo: "
+                + ("; ".join(f"r{r}: {t}" for r, t in sorted(res.items()))
+                   or "sin la linea [Q4 RESIDUO SK-104] todavia"))
+
+
+def revisar_residuo(log: pathlib.Path, panel) -> None:
+    """Fila ``arbol residuo`` (``--arbol-residuo``, despues de la bateria): la ultima
+    linea ``[Q4 RESIDUO SK-104]`` de cada rango (cada 256 llamadas; con
+    ``--arbol-hoja-unica``, tambien las hojas deterministas). Solo anota."""
+    res = {int(r): t.strip() for r, t in _RESIDUO.findall(registro_servidor.leer(log))}
+    panel.anotar("arbol residuo " + ("; ".join(f"r{r}: {t}" for r, t in
+                                               sorted(res.items()))
+                                     or "- (menos de 256 llamadas)"))
+
+
+def revisar_hoja_unica(log: pathlib.Path, panel) -> None:
+    ok, fila = revisar_texto_hoja_unica(registro_servidor.leer(log))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_ARBOL_HOJA_UNICA=1 no llego a los dos rangos: ver "
+                         f"{log}")
+
+
 def revisar_espejo(log: pathlib.Path, panel) -> None:
     """Fila ``llave arbol espejo`` (``--arbol-espejo``): lo mismo con el espejo."""
     _revisar_diag(log, panel, "arbol espejo", "VLLM_Q4_ARBOL_ESPEJO",
@@ -230,18 +268,23 @@ def revisar_pasos(log: pathlib.Path, panel) -> None:
                                    or "- (menos de 2000 pasos)"))
 
 
-_CALIB = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL CALIBRACION\] (.*)$", re.M)
+_CALIB = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL CALIBRACION\] (tablas .*)$", re.M)
+_CALIB_VIG = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL CALIBRACION\] (vigentes: .*)$",
+                        re.M)
 
 
 def revisar_calibracion(log: pathlib.Path, panel) -> None:
     """Fila ``arbol calibracion`` (``--arbol-forma``): la ultima linea de cada rango
     (tablas iniciales o recalibradas; f y g por posicion y por tramo, aceptados /
-    propuestos). Solo anota."""
-    ultimas = {int(r): t.strip() for r, t in _CALIB.findall(
-        registro_servidor.leer(log))}
+    propuestos) y, con ``--arbol-forma-recalibrar``, la ultima de las tablas
+    vigentes y las muestras de la calibracion. Solo anota."""
+    texto = registro_servidor.leer(log)
+    ultimas = {int(r): t.strip() for r, t in _CALIB.findall(texto)}
+    vig = {int(r): t.strip() for r, t in _CALIB_VIG.findall(texto)}
     ok = sorted(ultimas) == list(range(TP))
     panel.anotar(f"arbol calibracion {'ok ' if ok else 'MAL'} "
-                 + ("; ".join(f"r{r}: {t}" for r, t in sorted(ultimas.items()))
+                 + ("; ".join(f"r{r}: {t}" + (f"; {vig[r]}" if r in vig else "")
+                              for r, t in sorted(ultimas.items()))
                     or "sin la linea [Q4 ARBOL CALIBRACION]"))
 
 

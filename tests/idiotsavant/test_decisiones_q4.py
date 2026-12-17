@@ -933,3 +933,38 @@ def test_capa_en_vivo_con_el_arbol_fila_84():
                     "vllm/idiotsavant/vivo/corrector_kernels.py").split()
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 84 |")]
     assert fila and "desactivada por defecto" in fila[0]
+
+
+def test_hoja_unica_fila_85():
+    """Fila 85 (17-12): la hoja determinista con un solo candidato
+    (``VLLM_Q4_ARBOL_HOJA_UNICA``), desactivada por defecto. Apagada, el recorrido
+    del borrador, SK-101 y SK-104 son los de siempre: el segundo candidato y la
+    correccion de ``alt`` solo se lanzan con la opcion, SK-104 la lleva como
+    constante de compilacion (apagada, el mismo PTX) y la captura marca la hoja solo
+    con la opcion; ``sk101_arbol_forma.cu`` sin tocar."""
+    py = RAIZ / "vllm" / "idiotsavant"
+    hu = (py / "hoja_unica_q4.py").read_text()
+    assert 'ACTIVA = os.environ.get("VLLM_Q4_ARBOL_HOJA_UNICA", "0") == "1"' in hu
+    runner = (py / "arbol_runner_q4.py").read_text()
+    assert 'HOJA_UNICA = os.environ.get("VLLM_Q4_ARBOL_HOJA_UNICA", "0") == "1"' \
+        in runner
+    assert re.search(r"if HOJA_UNICA:\n.*\n\n +hoja_unica_q4\.corregir\(",
+                     _cuerpo(runner, "_elegir_forma"))
+    bm = (py / "borrador_muestreo_q4.py").read_text()
+    assert "if st.alt2 is not None:" in bm and "self.alt2: torch.Tensor | None = None" \
+        in bm
+    assert "if hoja_unica_q4.activa():" in bm
+    sk = (py / "residuo_sk104_q4.py").read_text()
+    assert "UNICA: tl.constexpr = False):" in sk
+    assert "// PTX-FP _sk104_paso: aritmetica=613 conversion=41 comparacion=188" in sk
+    av = (py / "vivo" / "arbol_vivo.py").read_text()
+    assert 'HOJA_UNICA = (ACTIVO and os.environ.get("VLLM_Q4_ARBOL_HOJA_UNICA", "0")' \
+        in av
+    assert "UNICA: tl.constexpr = False):" in av
+    llaves = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
+    assert "arbol_residuo" in llaves["arbol_hoja_unica"].pide
+    assert "arbol_hoja_unica" not in llaves_q4.CANDIDATA["llaves"]
+    assert not _git("diff", "--name-only", "9dfe276992", "--",
+                    "vllm/idiotsavant/kernels/cuda/sk101_arbol_forma.cu").split()
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 85 |")]
+    assert fila and "desactivada por defecto" in fila[0]

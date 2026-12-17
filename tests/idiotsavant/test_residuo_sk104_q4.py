@@ -88,8 +88,10 @@ def _ruido(seed: int, pos: int, toks: list[int]) -> list[float]:
     return out.tolist()
 
 
-def _paso(gen, aq, tab):
-    """Las entradas de un paso con la forma del modelo."""
+def _paso(gen, aq, tab, unica=False):
+    """Las entradas de un paso con la forma del modelo. ``unica``: la mitad de las
+    hojas sale del borrador (logit -inf en la fila de su nodo), como la hoja
+    determinista de ``hoja_unica_q4``."""
     forma = torch.randint(0, len(aq.FORMAS), (R,), generator=gen, device=DEV)
     padre = tab["padre"][forma].contiguous()
     f = torch.arange(T, device=DEV)
@@ -125,6 +127,11 @@ def _paso(gen, aq, tab):
     qh = qh.scatter(2, X.gather(1, (p_hoja + 1).clamp(max=T - 1))[..., None], 0.0)
     hoja_tok = sorteo(qh.clamp_min(1e-30))
     tok = torch.where(cadena, X, hoja_tok)
+    det = torch.zeros(R, T, dtype=torch.bool, device=DEV)
+    if unica:
+        det = (~cadena) & (torch.rand(R, T, generator=gen, device=DEV) < 0.5)
+        rr, ff = det.nonzero(as_tuple=True)
+        dl[sl[rr], p_hoja[rr, ff], tok[rr, ff]] = float("-inf")
     # objetivo: los candidatos de su paso arriba, con ruido; algunos tokens propios
     ruido = torch.tensor([0.0, 0.3, 1.0], device=DEV)[
         torch.randint(0, 3, (R,), generator=gen, device=DEV)]
@@ -157,7 +164,7 @@ def _paso(gen, aq, tab):
     args = (exp, local, temperature, seeds, K)
     return dict(logits=logits, dl=dl, tok=tok.reshape(-1).contiguous(), cu=cu, pos=pos,
                 idx=idx, padre=padre, args=args, denso=denso, base=base,
-                temperature=temperature, seeds=seeds)
+                temperature=temperature, seeds=seeds, det=det)
 
 
 def _f64(e, r, tau, L, rq):
@@ -188,6 +195,10 @@ def _f64(e, r, tau, L, rq):
     qp = q.clone()
     qp[x1] = 0.0
     qp = qp / max(1 - q1, 1e-30)
+    if bool(e["det"][r, L]):
+        # la hoja determinista: q' = delta(x2)
+        qp = torch.zeros_like(qp)
+        qp[x2] = 1.0
     base = int(e["base"][r])
     u = float(rq.uniforme(torch.tensor([sl], dtype=torch.int32, device=DEV),
                           e["seeds"], torch.tensor([base + tau + 1], device=DEV),
@@ -226,7 +237,11 @@ def _clasificar(e, r, ref, sk, rq):
     return "empate", abs(punt[0] - punt[1]), escala
 
 
-def test_igual_a_la_referencia_con_la_forma_real():
+@pytest.mark.parametrize("unica", [False, True])
+def test_igual_a_la_referencia_con_la_forma_real(unica):
+    """``unica`` (``VLLM_Q4_ARBOL_HOJA_UNICA``): la mitad de las hojas fuera del
+    borrador (propuesta determinista); ademas, los contadores 3 y 4 de la placa
+    cuentan esas hojas evaluadas y aceptadas."""
     aq, rq, sk, rsu = _mods()
     tab = aq.tablas_formas(DEV)
     gen = torch.Generator(device=DEV).manual_seed(20261217)
@@ -234,15 +249,16 @@ def test_igual_a_la_referencia_con_la_forma_real():
     antes = sk._cuenta["kernel"]
     clave = torch.device(DEV, torch.cuda.current_device())
     cont0 = (sk._contador[clave].cpu() if clave in sk._contador
-             else torch.zeros(3, dtype=torch.int64))
-    cuentas = dict(activos=0, aceptadas=0, rechazadas=0, densos=0, t0=0, desc=0)
+             else torch.zeros(5, dtype=torch.int64))
+    cuentas = dict(activos=0, aceptadas=0, rechazadas=0, densos=0, t0=0, desc=0,
+                   det=0, det_aceptadas=0)
     taus, casos, malos = set(), [], []
     for paso in range(PASOS):
-        e = _paso(gen, aq, tab)
+        e = _paso(gen, aq, tab, unica)
         entrada = (e["logits"], e["dl"], e["tok"], e["cu"], e["pos"], e["idx"],
                    e["padre"], T, e["args"], kw)
-        ref = rq.aceptar_residuo(rsu.rejection_sample, *entrada)
-        nuevo = sk.aceptar_residuo(rsu.rejection_sample, *entrada)
+        ref = rq.aceptar_residuo(rsu.rejection_sample, *entrada, unica=unica)
+        nuevo = sk.aceptar_residuo(rsu.rejection_sample, *entrada, unica=unica)
         _, n0 = rsu.rejection_sample(
             e["logits"], e["dl"], torch.where(
                 (e["padre"].long() == torch.arange(T, device=DEV) - 1)
@@ -267,6 +283,9 @@ def test_igual_a_la_referencia_con_la_forma_real():
         cuentas["densos"] += int((pre & e["denso"]).sum())
         cuentas["t0"] += int((temp == 0).sum())
         cuentas["desc"] += int(desc_ref)
+        det = pre & e["det"].gather(1, L_ref.long()[:, None]).squeeze(1)
+        cuentas["det"] += int(det.sum())
+        cuentas["det_aceptadas"] += int((det & a_ref).sum())
         taus.update(tau[pre].tolist())
         for r in range(R):
             n = int(n_ref[r])
@@ -293,6 +312,11 @@ def test_igual_a_la_referencia_con_la_forma_real():
             - cont0).tolist()
     print(f"contador SK-104: {cont}")
     assert cont[0] == cuentas["activos"] and cont[1] == cuentas["densos"], cont
+    if unica:
+        assert cont[3] == cuentas["det"], (cont, cuentas)
+        assert cuentas["det"] >= 200 and cuentas["det_aceptadas"] >= 30, cuentas
+    else:
+        assert cont[3] == 0 and cont[4] == 0, cont
     assert not malos, malos[:5]
     assert cuentas["activos"] >= 600 and cuentas["aceptadas"] >= 100
     assert cuentas["rechazadas"] >= 100 and cuentas["densos"] >= 3
@@ -334,11 +358,13 @@ def test_fuera_de_alcance_va_a_la_referencia():
 def test_contratos_ptx_fp():
     """El punto flotante del PTX de cada kernel no supera su contrato."""
     aq, _, sk, rsu = _mods()
-    if "filas" not in sk._compilados:
-        e = _paso(torch.Generator(device=DEV).manual_seed(5), aq, aq.tablas_formas(DEV))
-        sk.aceptar_residuo(rsu.rejection_sample, e["logits"], e["dl"], e["tok"],
-                           e["cu"], e["pos"], e["idx"], e["padre"], T, e["args"],
-                           {"use_block_verification": True})
+    for unica, clave in ((False, "paso"), (True, "paso_unica")):
+        if clave not in sk._compilados:
+            e = _paso(torch.Generator(device=DEV).manual_seed(5), aq,
+                      aq.tablas_formas(DEV), unica)
+            sk.aceptar_residuo(rsu.rejection_sample, e["logits"], e["dl"], e["tok"],
+                               e["cu"], e["pos"], e["idx"], e["padre"], T, e["args"],
+                               {"use_block_verification": True}, unica=unica)
     raiz = pathlib.Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location(
         "ptx_sin_fp", raiz / "tools/idiotsavant/ptx_sin_fp.py")
@@ -346,9 +372,11 @@ def test_contratos_ptx_fp():
     spec.loader.exec_module(psf)
     pactos = psf.contratos(inspect.getsource(sk))
     medidos, faltan = {}, []
-    for clave in ("filas", "paso"):
+    # ``paso_unica``: el mismo kernel con UNICA (``hoja_unica_q4``), contrato aparte
+    for clave in ("filas", "paso", "paso_unica"):
         nombre = f"_sk104_{clave}"
-        m = psf.auditar(sk._compilados[clave].asm["ptx"])[nombre]
+        m = psf.auditar(sk._compilados[clave].asm["ptx"])[
+            nombre.removesuffix("_unica")]
         medidos[nombre] = {c: m[c] for c in psf.CLASES if m[c]}
         texto, falla = psf.veredicto(m, pactos.get(nombre), psf.CLASES, True)
         if falla:

@@ -108,12 +108,15 @@ def uniforme(idx: torch.Tensor, seeds: torch.Tensor, pos: torch.Tensor,
 
 def aceptar_residuo(rejection0, target_logits, draft_logits, draft_sampled,
                     cu_num_logits, pos, idx_mapping, padre, T: int, args, kw,
-                    tramo=None):
+                    tramo=None, unica: bool = False):
     """El paso con arbol y temperatura (ver el docstring del modulo). ``padre`` [R, T]
     la forma (cadena primero, hojas al final). Devuelve ``sampled`` [R, n],
     ``num`` [R] int32, (hay hoja aceptada, fila L, profundidad d) y cuantas hojas
     del nodo de corte no se probaron por cerrar grupo (deben ser 0). ``tramo``:
-    ``tramo(nombre)`` mide cada parte (``--arbol-tiempos``)."""
+    ``tramo(nombre)`` mide cada parte (``--arbol-tiempos``). ``unica``
+    (``VLLM_Q4_ARBOL_HOJA_UNICA``, ``hoja_unica_q4``): una hoja distinta del token de
+    la cadena con logit -inf en el borrador (no pudo salir del sorteo) es la propuesta
+    determinista delta(x2): se acepta con r(x2) y, si no, el token sale de r sin x2."""
     from contextlib import nullcontext
 
     from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
@@ -182,7 +185,16 @@ def aceptar_residuo(rejection0, target_logits, draft_logits, draft_sampled,
         q1 = q.gather(1, x1).squeeze(1)
         qp = q.scatter(1, x1, 0.0) / (1 - q1).clamp_min(1e-30)[:, None]
         qp2 = qp.gather(1, x2).squeeze(1)
-        activa &= (Z.squeeze(1) > 0) & (q1 < 1) & (qp2 > 0)
+        if unica:
+            # la hoja determinista: x2 != x1 y fuera del borrador filtrado
+            lx2 = dl[torch.arange(R, device=dev), t_ix].gather(1, x2).squeeze(1)
+            det = (x2 != x1).squeeze(1) & (lx2 == float("-inf"))
+            activa &= (Z.squeeze(1) > 0) & (det | ((q1 < 1) & (qp2 > 0)))
+            qp = torch.where(det[:, None], torch.zeros_like(qp).scatter(1, x2, 1.0),
+                             qp)
+            qp2 = torch.where(det, torch.ones_like(qp2), qp2)
+        else:
+            activa &= (Z.squeeze(1) > 0) & (q1 < 1) & (qp2 > 0)
     with tramo("res_hoja"):
         pos_hoja = base + tau + 1
         u = uniforme(sl.to(torch.int32), seeds, pos_hoja, SAL_U)

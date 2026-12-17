@@ -557,6 +557,9 @@ class _State:
         self.calls = 0
         self.logged: list[int] | None = None
         self.vivo = False
+        # VLLM_Q4_ARBOL_HOJA_UNICA: [ranuras, KMAX] del segundo candidato sin
+        # filtros (hoja_unica_q4); None sin la opcion
+        self.alt2: torch.Tensor | None = None
 
 
 # Every how many propose calls the counters are copied back (no sync: the copy is
@@ -661,6 +664,17 @@ def install(sampler, vllm_config) -> None:
     device = sampler.penalties_state.output_bin_counts.device
     _state = _State(sampler, penalties, filters, device)
     _state.vivo = vivo
+    from vllm.idiotsavant import hoja_unica_q4
+
+    if hoja_unica_q4.activa():
+        if not filters:
+            raise RuntimeError("VLLM_Q4_ARBOL_HOJA_UNICA: pide los filtros del "
+                               "borrador (VLLM_Q4_BORRADOR_FILTROS=1): sin ellos "
+                               "ningun paso queda con un solo candidato")
+        _state.alt2 = hoja_unica_q4.reservar(
+            sampler.sampling_states.max_num_reqs, device)
+        logger.info("[Q4 BORRADOR MUESTREO] dispositivo %s: segundo candidato sin "
+                    "filtros por paso (VLLM_Q4_ARBOL_HOJA_UNICA)", device.index)
 
     from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as m
 
@@ -708,6 +722,16 @@ def install(sampler, vllm_config) -> None:
                  self.num_speculative_steps,
                  self.selector_top_k, self.draft_logits is not None,
                  self.use_fp64_gumbel, st.penalties, st.filters, tau, minp)
+            if st.alt2 is not None:
+                # [Q4 arbol] VLLM_Q4_ARBOL_HOJA_UNICA: el segundo candidato de cada
+                # paso por el puntaje antes de los filtros (hoja_unica_q4)
+                from vllm.idiotsavant import hoja_unica_q4
+
+                hoja_unica_q4.segundo(
+                    scores, candidate_ids, self.draft_tokens,
+                    self.sample_idx_mapping, st.params, ps.prompt_bin_mask,
+                    ps.output_bin_counts, st.alt2, num_reqs,
+                    self.num_speculative_steps, self.selector_top_k, st.penalties)
 
         cls.propose, cls._sample_path = propose, _sample_path
         cls._q4_walk = True

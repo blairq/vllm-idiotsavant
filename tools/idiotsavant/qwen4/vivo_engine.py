@@ -412,6 +412,13 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         env["Q4_ARBOL_FORMA_RECALIBRAR"] = "1"
     p.anotar(f"recalibrar   {'prendida' if a.recalibrar else 'apagada'} "
              "(VLLM_Q4_ARBOL_FORMA_RECALIBRAR del compose)")
+    env.pop("Q4_ARBOL_HOJA_UNICA", None)
+    if a.hoja_unica:
+        if a.sin_arbol:
+            raise SystemExit("--hoja-unica pide el arbol con el residuo")
+        env["Q4_ARBOL_HOJA_UNICA"] = "1"
+    p.anotar(f"hoja unica   {'prendida' if a.hoja_unica else 'apagada'} "
+             "(VLLM_Q4_ARBOL_HOJA_UNICA del compose)")
     r = subprocess.run([ai(), "up", *ENGINE], capture_output=True, text=True,
                        timeout=300, cwd="/home/usuario/Proyectos/ai", env=env)
     texto = "\n".join(x for x in (r.stdout + r.stderr).splitlines()
@@ -784,6 +791,8 @@ _PASOS_ARBOL = re.compile(r"\[Q4 ARBOL\] \d+ pasos[^\n]*")
 # el estado de las tablas de la forma (iniciales o recalibradas, reinicios, version)
 _CALIBRACION = re.compile(
     r"\[Q4 ARBOL CALIBRACION\] tablas (iniciales|recalibradas [^)]*\))")
+# con la recalibracion: las tablas vigentes y las muestras (``arbol_runner_q4``)
+_CALIBRACION_VIG = re.compile(r"\[Q4 ARBOL CALIBRACION\] (vigentes: [^\n]*)")
 
 
 def anotar_arbol(p: Panel) -> bool:
@@ -807,8 +816,10 @@ def anotar_arbol(p: Panel) -> bool:
     pasos = _PASOS_ARBOL.findall(texto)
     p.anotar(f"arbol pasos  {pasos[-1] if pasos else '- (menos de 2000 pasos)'}")
     calib = _CALIBRACION.findall(texto)
+    vig = _CALIBRACION_VIG.findall(texto)
     p.anotar("arbol calib  " + (calib[-1] if calib
-                                else "- (sin linea [Q4 ARBOL CALIBRACION])"))
+                                else "- (sin linea [Q4 ARBOL CALIBRACION])")
+             + (f"; {vig[-1]}" if vig else ""))
     residuo = _RESIDUO.findall(texto)
     p.anotar(f"residuo      {'ok ' if residuo else 'MAL'} lineas {len(residuo)}; "
              f"{residuo[-1] if residuo else 'sin linea [Q4 RESIDUO SK-104]'}")
@@ -4460,6 +4471,10 @@ def main() -> None:
     ap.add_argument("--recalibrar", action="store_true",
                     help="subir: tablas de la forma medidas en linea "
                          "(Q4_ARBOL_FORMA_RECALIBRAR=1; el compose la trae en 0)")
+    ap.add_argument("--hoja-unica", action="store_true",
+                    help="subir: hoja determinista donde el filtro del borrador deja "
+                         "un solo candidato (Q4_ARBOL_HOJA_UNICA=1; el compose la "
+                         "trae en 0)")
     ap.add_argument("--sin-arbol", action="store_true",
                     help="subir: sin el arbol (Q4_ARBOL, Q4_ARBOL_FORMA y "
                          "Q4_ARBOL_RESIDUO en 0; el compose los trae en 1)")
