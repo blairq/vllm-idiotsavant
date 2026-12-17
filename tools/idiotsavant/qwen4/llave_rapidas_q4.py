@@ -247,23 +247,36 @@ _ESTADO = re.compile(
     r"atencion y (\d+) de estado \(mamba\), ventana (\d+)-(\d+)")
 
 
-def revisar_diag_huellas_capas_texto(texto: str) -> tuple[bool, str]:
-    """Bien si cada rango declaro los mismos puntos por capa (mas de cero) y anoto
-    el estado (atencion y mamba, mas de cero de cada uno) en la ventana."""
+def revisar_diag_huellas_capas_texto(texto: str,
+                                     estado_pedido: bool = True) -> tuple[bool, str]:
+    """Bien si cada rango declaro los mismos puntos por capa (mas de cero) y, con
+    ``estado_pedido``, anoto el estado (atencion y mamba, mas de cero de cada uno) en
+    la ventana. El estado se anota en los pasos de la ventana (600-700): al arrancar
+    todavia no hay linea, se pide despues de la bateria."""
     capas = {int(d): int(n) for d, n in _CAPAS.findall(texto)}
     estado = {int(m[0]): tuple(int(x) for x in m[1:]) for m in _ESTADO.findall(texto)}
-    ok = (sorted(capas) == list(range(TP)) and len(set(capas.values())) == 1
-          and min(capas.values()) > 0 and sorted(estado) == list(range(TP))
-          and len({e[1:] for e in estado.values()}) == 1
-          and all(e[1] > 0 and e[2] > 0 and e[3] <= e[0] <= e[4]
-                  for e in estado.values()))
-    return ok, (f"llave diag huellas capas {'ok ' if ok else 'MAL'} "
+    ok_capas = (sorted(capas) == list(range(TP)) and len(set(capas.values())) == 1
+                and min(capas.values()) > 0)
+    ok_estado = (sorted(estado) == list(range(TP))
+                 and len({e[1:] for e in estado.values()}) == 1
+                 and all(e[1] > 0 and e[2] > 0 and e[3] <= e[0] <= e[4]
+                         for e in estado.values()))
+    ok = ok_capas and (ok_estado or not estado_pedido)
+    fila = "llave diag huellas capas" if not estado_pedido else "diag huellas estado"
+    falta = "sin linea" if estado_pedido else "despues de la bateria"
+    return ok, (f"{fila} {'ok ' if ok else 'MAL'} "
                 f"VLLM_Q4_DIAG_HUELLAS_CAPAS: puntos por capa {capas or 'sin linea'}; "
-                "estado (paso, atencion, mamba, ventana) "
-                f"{estado or 'sin linea'}")
+                f"estado (paso, atencion, mamba, ventana) {estado or falta}")
 
 
 def revisar_diag_huellas_capas(log: pathlib.Path, panel) -> None:
+    """Al arrancar: los puntos por capa."""
+    _revisar(lambda t: revisar_diag_huellas_capas_texto(t, False), log, panel,
+             "VLLM_Q4_DIAG_HUELLAS_CAPAS")
+
+
+def revisar_diag_huellas_estado(log: pathlib.Path, panel) -> None:
+    """Despues de la bateria: los puntos por capa y el estado de la ventana."""
     _revisar(revisar_diag_huellas_capas_texto, log, panel,
              "VLLM_Q4_DIAG_HUELLAS_CAPAS")
 

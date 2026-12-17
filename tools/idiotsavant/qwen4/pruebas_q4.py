@@ -2469,6 +2469,12 @@ def main() -> None:
                 llave_rapidas_q4.revisar_borrador_contadores(
                     log, panel, getattr(a, "borrador_penal", False),
                     getattr(a, "borrador_filtros", False))
+            if not a.ya_arriba and any(ll.sufijo == "diag_huellas_capas"
+                                       for ll in llaves_q4.prendidas(a)):
+                # el estado se anota en los pasos de la ventana: despues de la bateria
+                import llave_rapidas_q4
+
+                llave_rapidas_q4.revisar_diag_huellas_estado(log, panel)
             if not a.ya_arriba and getattr(a, "arbol_hojas", False):
                 # arbol con hojas a mano (DECISIONES 81): hojas aceptadas > 0
                 import llave_arbol_q4
