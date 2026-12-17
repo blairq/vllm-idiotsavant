@@ -207,6 +207,41 @@ def origenes(d: dict) -> dict[str, int]:
                                        .sum())}
 
 
+# ``origen`` de las posiciones armadas (``posiciones``): los FMT.ORIGEN_* y, para las
+# copias de ``fuera_de_camino`` (no estan en la captura), uno propio
+ORIGEN_POS_FUERA = 2
+ORIGENES_POS = (("cadena", FMT.ORIGEN_CADENA), ("bono", FMT.ORIGEN_BONO),
+                ("fuera", ORIGEN_POS_FUERA))
+
+
+def por_origen(pos: dict, ap: np.ndarray, a_srv: np.ndarray | None = None,
+               a_new: np.ndarray | None = None) -> dict:
+    """Por origen de la posicion: posiciones (T > 0, las que se usan), apartadas y,
+    con las aceptaciones de lo apartado, la esperada servida y la nueva."""
+    og = np.asarray(pos.get("origen", np.zeros(0, np.uint8)))
+    oa = og[ap] if len(og) else og
+    out = {}
+    for nom, v in ORIGENES_POS:
+        s = oa == v
+        x = {"posiciones": int((og == v).sum()), "apartadas": int(s.sum())}
+        if a_srv is not None and s.any():
+            x["servida"] = float(a_srv[s].mean())
+            x["nueva"] = float(a_new[s].mean())
+        out[nom] = x
+    return out
+
+
+def _texto_por_origen(po: dict) -> str:
+    partes = []
+    for nom, x in po.items():
+        t = f"{nom} {x['posiciones']}/{x['apartadas']}"
+        if "servida" in x:
+            t += f" {x['servida']:.4f} -> {x['nueva']:.4f}"
+        partes.append(t)
+    return ("; por origen con T > 0 (posiciones/apartadas, aceptacion esperada "
+            "servida -> nueva): " + ", ".join(partes))
+
+
 def fuera_de_camino(d: dict) -> tuple[dict, np.ndarray]:
     """(filas, solo): por cada hoja de origen FUERA (padre aceptado, hoja no) en el
     nodo j, una copia de su fila con el camino de la hoja: ``idx[j]`` = la hoja y en
@@ -298,6 +333,9 @@ def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0,
         "ns": m["ns"][r],
         "version": m["version"][r], "j": j.astype(np.uint8),
         "tramo": m["tramo"][r, j], "G": tope,
+        # FMT.ORIGEN_* de la posicion (sin el arbol, todas de la cadena)
+        "origen": (d["origen"][r, j] if "origen" in d
+                   else np.full(len(r), FMT.ORIGEN_CADENA)).astype(np.uint8),
         **({"d": (j - (m["ns"][r].astype(np.int64) - 1)).astype(np.uint8)} if cola
            else {}),
     }, sin_pedido
@@ -1184,6 +1222,7 @@ class Ciclo:
                 df, solo = fuera_de_camino(jf)
                 if len(df["meta"]):
                     pf, spf = posiciones(df, self.G, solo=solo)
+                    pf["origen"] = np.full(len(pf["p"]), ORIGEN_POS_FUERA, np.uint8)
                     self.origenes["fuera_usadas"] += len(pf["p"])
                     pos = concatenar([pos, pf])
                     sp += spf
@@ -1248,6 +1287,8 @@ class Ciclo:
                   "pedidos": int(len(np.unique(pos["pedido"]))) if M else 0,
                   "pedidos_apartados": int(len(np.unique(pos["pedido"][ap])))
                   if M else 0})
+        if r.get("origenes"):
+            r["por_origen"] = por_origen(pos, ap)
         tr = np.asarray(pos.get("tramo", np.zeros(0, np.int64)))
         r["por_tramo"] = {
             n: {"entrenar": int((ent & (tr == i)).sum()) if M else 0,
@@ -1360,6 +1401,8 @@ class Ciclo:
         r["aceptacion_servida"] = float(a_srv.mean())
         r["suma_nueva"], r["suma_servida"] = float(a_new.sum()), float(a_srv.sum())
         r["dif"] = dif
+        if r.get("origenes"):
+            r["por_origen"] = por_origen(pos, ap, a_srv, a_new)
         if len(gemelas) > 1:
             r["gemelas"] = comparar_gemelas(gemelas, Pa)
         if self.servidor is None:
@@ -1498,6 +1541,7 @@ class Ciclo:
                 "correspondencia {sin_correspondencia}").format_map(
                     collections.defaultdict(int, r["origenes"]))
                if r.get("origenes") else "")
+            + (_texto_por_origen(r["por_origen"]) if r.get("por_origen") else "")
             + f"; entrenamiento {'si' if r.get('entrenado') else 'no'}"
             + (f"; aceptacion esperada nueva {r['aceptacion_nueva']:.4f} "
                f"({r['suma_nueva']:.1f} de {r['apartadas']}) servida "
