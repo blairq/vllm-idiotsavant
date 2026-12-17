@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// FORMA sk99_ple_i4: tp=2 dtype=int4g32m filas=1-8 estado=ninguno
+// FORMA sk99_ple_i4: tp=2 dtype=int4g32m filas=cualquiera estado=ninguno
 //
 // SK-99: copia de sk90_ple_i4 (SK-90) para el arbol reducido del borrador del Qwen4
-// (VLLM_Q4_ARBOL, desactivada por defecto): el mismo cuerpo, con el host pasando ``padre`` por
-// fila del lote (vllm/idiotsavant/arbol_q4.py) cuando el armado del paso lo lleno. Sin la opcion
-// el engine no la carga ni la llama y la busqueda sigue por SK-90. Sigue la cabecera de SK-90.
+// (VLLM_Q4_ARBOL, desactivada por defecto). Dos lineas cambian (marcadas [arbol]): ``padre``
+// es el SALTO de cada fila del lote, fila - padre (1 = la cadena; c + 1 en la raiz), asi el
+// host lo pasa SIEMPRE (vllm/idiotsavant/arbol_q4.py), con 1 por defecto en cualquier lote
+// (prefill, decode, verificacion), sin ramas por paso. Sin la opcion el engine no carga esta
+// copia. Abajo, donde la cabecera de SK-90 dice padre, aca es lo que da el salto.
 //
 // SK-90: la busqueda de la tabla PLE del Qwen4 con la tabla en int4g32 (copia de SK-51,
 // que no se toca; VLLM_Q4_PLE_I4). Mismos ids de 2 y 3-gramas (multiplicadores, primos,
@@ -180,8 +182,8 @@ sk99_ple_i4(const ids_t* __restrict__ ids,       // [T]
         a1 = c >= 1 ? (int64_t)ids[t - 1] : (int64_t)ctx[2 * r + 1];
         a2 = c >= 2 ? (int64_t)ids[t - 2] : (int64_t)ctx[2 * r + (c > 0 ? 1 : 0)];
     } else {
-        const int p1 = padre[t];
-        const int p2 = p1 >= 0 ? padre[q0 + p1] : -1;
+        const int p1 = c - padre[t];  // [arbol] salto
+        const int p2 = p1 >= 0 ? p1 - padre[q0 + p1] : -1;
         a1 = p1 >= 0 ? (int64_t)ids[q0 + p1] : (int64_t)ctx[2 * r + 1];
         a2 = p1 < 0 ? (int64_t)ctx[2 * r]
            : p2 >= 0 ? (int64_t)ids[q0 + p2] : (int64_t)ctx[2 * r + 1];

@@ -4,7 +4,8 @@
 Que garantiza, contra sk90_ple_i4 sin tocar (``padre`` nulo, la cadena), en los dos
 rangos de TP=2:
 
-- ``padre`` explicito con forma de cadena da los mismos bits (int8 y S').
+- el salto por defecto de la opcion (1 en todas las filas) da los mismos bits (int8
+  y S') en verificacion, decode y prefill, con varios pedidos.
 - Arbol reducido (cadena 0..5, hojas 6 y 7 colgadas de 2 y 4): las filas de la cadena
   dan los bits de SK-90 con la cadena de 6 filas y cada hoja los de la ultima fila de
   SK-90 con la cadena de su camino (mismo contexto del pedido).
@@ -39,12 +40,16 @@ def _camino(padre, hoja):
     return c[::-1]
 
 
-def _correr(entrada, ids, ctx, padre=None):
-    """[(int8, S') por rango] de un pedido con las filas ``ids``."""
+def _correr(entrada, ids, ctx, padre=None, qsl=None, salto=None):
+    """[(int8, S') por rango] de las filas ``ids`` (un pedido si no hay ``qsl``).
+    SK-99 toma el salto (fila - padre): de ``padre`` local o dado."""
     from vllm.idiotsavant import ple_i4_q4 as H
 
     T = len(ids)
-    qsl = np.array([0, T], np.int32)
+    qsl = np.array([0, T], np.int32) if qsl is None else qsl
+    if padre is not None:
+        salto = np.arange(T) - np.asarray(padre)
+    padre = salto
     out = []
     for inicio, fin in g90._rangos(K):
         _, sal, esc = H.salida_y_escala(T, DEV)
@@ -66,10 +71,13 @@ def _lote(semilla):
     return ids, ctx
 
 
-def test_cadena_explicita_igual_a_sk90():
-    ids, ctx = _lote(97)
-    a = _correr("sk90_ple_i4", ids, ctx)
-    b = _correr("sk99_ple_i4", ids, ctx, list(range(-1, 7)))
+@pytest.mark.parametrize("largos", [[8], [8, 3, 1, 8], [1, 1, 1], [40], [2048]])
+def test_salto_por_defecto_igual_a_sk90(largos):
+    """Salto 1 en todas las filas (lo que la opcion pasa siempre por defecto) da los
+    bits de SK-90 con NULL en verificacion, decode y prefill, con varios pedidos."""
+    ids, qsl, ctx = g90._lote(np.random.default_rng(len(largos) + sum(largos)), largos)
+    a = _correr("sk90_ple_i4", ids, ctx, qsl=qsl)
+    b = _correr("sk99_ple_i4", ids, ctx, qsl=qsl, salto=np.ones(len(ids)))
     for (q0, s0), (q1, s1) in zip(a, b):
         assert np.array_equal(q0, q1) and np.array_equal(s0, s1)
 

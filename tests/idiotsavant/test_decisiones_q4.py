@@ -647,6 +647,19 @@ ARBOL_COPIAS = {
     "sk71_gdn_verif": ("sk97_gdn_arbol", "sk71_gdn_verif", "sk97_gdn_arbol"),
     "sk59_ple_conv": ("sk98_ple_conv", "sk59_", "sk98_"),
     "sk90_ple_i4": ("sk99_ple_i4", "sk90_ple_i4", "sk99_ple_i4")}
+# las unicas lineas de codigo que cambian en una copia (marcadas [arbol]): el salto y
+# la ventana relativa, para que la opcion pase siempre sus buffers sin ramas por paso
+ARBOL_LINEAS = {
+    "sk59_ple_conv": [
+        ("const int col = ventana ? ventana[r * VEN + j] : off + j;",
+         "const int col = off + (ventana ? ventana[r * VEN + j] : j);  "
+         "// [arbol] relativa"),
+        ("h = h > VEN ? VEN + padre[q0 + h - VEN] : max(h - 1, 0);",
+         "h = h > VEN ? h - padre[q0 + h - VEN] : max(h - 1, 0);  // [arbol] salto")],
+    "sk90_ple_i4": [
+        ("const int p1 = padre[t];", "const int p1 = c - padre[t];  // [arbol] salto"),
+        ("const int p2 = p1 >= 0 ? padre[q0 + p1] : -1;",
+         "const int p2 = p1 >= 0 ? p1 - padre[q0 + p1] : -1;")]}
 
 
 def test_arbol_q4_apagado_y_sin_tocar_el_27b():
@@ -658,6 +671,7 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     py = RAIZ / "vllm" / "idiotsavant"
     arbol = (py / "arbol_q4.py").read_text()
     assert 'os.environ.get("VLLM_Q4_ARBOL", "0") == "1"' in arbol
+    assert "lleno" not in arbol  # nada de banderas de Python por paso (grafos CUDA)
     kernels = set(ARBOL_COPIAS)
     for n in ARBOL_27B:
         texto = (py / f"{n}.py").read_text()
@@ -672,7 +686,11 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     assert not tocados, tocados
     cuda = py / "kernels" / "cuda"
     for viejo, (nuevo, de, a_) in ARBOL_COPIAS.items():
-        a = (cuda / f"{viejo}.cu").read_text().splitlines()
+        original = (cuda / f"{viejo}.cu").read_text()
+        for antes, despues in ARBOL_LINEAS.get(viejo, []):
+            assert original.count(antes) == 1, (viejo, antes)
+            original = original.replace(antes, despues)
+        a = original.splitlines()
         b = (cuda / f"{nuevo}.cu").read_text().replace(a_, de).splitlines()
         # la copia es el original con otro nombre y lineas de comentario agregadas
         ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
@@ -692,8 +710,7 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
                      r" +return _k\(\), ctypes\.c_uint64\(0\), ctypes\.c_uint64\(0\)",
                      cuerpo)
     i4 = _cuerpo((py / "ple_i4_q4.py").read_text(), "_arbol")
-    assert re.search(r"a = arbol_q4\.placa\(dev\)\n +if a is None or not a\.lleno:\n"
-                     r" +return \{\}", i4)
+    assert re.search(r"a = arbol_q4\.placa\(dev\)\n +if a is None:\n +return \{\}", i4)
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 81 |")]
     assert fila and "desactivada por defecto" in fila[0]
     assert "no romper el codigo que hace funcionar al 27b" in fila[0]

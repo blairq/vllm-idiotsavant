@@ -152,14 +152,17 @@ def buscar(emb, input_ids, query_start_loc, ngram_context) -> torch.Tensor:
 
 
 def _arbol(T: int, dev: torch.device) -> dict:
-    """Con VLLM_Q4_ARBOL y los padres del paso llenos: SK-99 (copia de SK-90) con el
-    ``padre`` de cada fila del lote. Si no, nada: SK-90 con NULL, como siempre."""
+    """Con VLLM_Q4_ARBOL: SK-99 (copia de SK-90) con el salto de cada fila del lote,
+    siempre (por defecto 1, la cadena, en cualquier lote). Sin la opcion, nada: SK-90
+    con NULL, como siempre."""
     from vllm.idiotsavant import arbol_q4
 
     a = arbol_q4.placa(dev)
-    if a is None or not a.lleno:
+    if a is None:
         return {}
-    return {"padre": a.padre_fila[:T], "entrada": "sk99_ple_i4"}
+    if a.salto.shape[0] < T:
+        raise RuntimeError(f"VLLM_Q4_ARBOL=1: {T} filas > {a.salto.shape[0]} del salto")
+    return {"padre": a.salto[:T], "entrada": "sk99_ple_i4"}
 
 
 def _kernel(defs: tuple[str, ...], entrada: str = "sk90_ple_i4"):
@@ -179,7 +182,8 @@ def sk90_cuda(input_ids, qsl, ctx, tabla, salida, esc, consts, inicio: int, fin:
               fmt: int = 0, padre: torch.Tensor | None = None,
               entrada: str = "sk90_ple_i4") -> None:
     """Llena ``salida`` [T, 16, 128] int8 y ``esc`` [T, 16] (bits fp16 de S').
-    ``entrada``: sk90_ple_i4 o su copia de arbol sk99_ple_i4 (VLLM_Q4_ARBOL)."""
+    ``entrada``: sk90_ple_i4 o su copia de arbol sk99_ple_i4 (VLLM_Q4_ARBOL), que
+    toma en ``padre`` el salto de cada fila (fila - padre)."""
     from vllm.idiotsavant.ple_q4 import defines
 
     x = input_ids.reshape(-1)

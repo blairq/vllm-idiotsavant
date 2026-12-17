@@ -3,9 +3,13 @@
 // FORMA sk98_ple_conv: tp=2 dtype=bf16 filas=1-8 estado=bf16 canales=8192
 //
 // SK-98: copia de sk59_ple_conv (SK-59) para el arbol reducido del borrador del Qwen4
-// (VLLM_Q4_ARBOL, desactivada por defecto): el mismo cuerpo, con el host pasando ``padre`` por
-// fila y ``ventana`` del camino aceptado (vllm/idiotsavant/arbol_q4.py). Sin la opcion el engine
-// no la carga ni la llama y la conv sigue por SK-59. Lo que sigue es la cabecera de SK-59.
+// (VLLM_Q4_ARBOL, desactivada por defecto). Dos lineas cambian (marcadas [arbol]), asi el
+// host pasa SIEMPRE sus buffers (vllm/idiotsavant/arbol_q4.py) y el contenido por defecto
+// es la cadena, en cualquier lote, sin ramas por paso:
+//   ``padre`` es el SALTO de cada fila del lote: fila - padre (1 = la anterior, la cadena;
+//   i + 1 en la raiz); ``ventana`` es RELATIVA a nacc - 1 (0..8 = la cadena). Abajo,
+//   donde la cabecera de SK-59 dice padre[i] o columnas de la ventana, aca es lo que
+//   dan el salto y nacc - 1 + ventana. Sin la opcion el engine no carga esta copia.
 //
 // SK-59 - conv corta dilatada de la PLE de Qwen4 en decode y en verificacion (1 a 8
 // filas por pedido), con la vuelta atras de los rechazos y el estado corrido en su
@@ -29,7 +33,7 @@
 //   fila anterior (lista); con ``padre``, padre[i] (arbol, -1 = la raiz: la fila 0 sigue
 //   en el estado); al salir del paso sigue por la ventana de 9 del estado.
 //   acc = fma(w0, h0, fma ... ) en fp32 en el orden k = 0..3 (los productos de dos bf16
-//   son exactos en fp32: la suma es la de sk98_emu bit a bit), v = bf16(acc),
+//   son exactos en fp32: la suma es la de sk59_emu bit a bit), v = bf16(acc),
 //   salida = bf16(v / (1 + exp(-v))) (exp y division de fast-math: 1 ulp de bf16 de
 //   tolerancia contra la emulacion).
 // Estado: la ventana de 9 que se lee es la de las columnas r..r+8 con r = nacc - 1
@@ -84,7 +88,7 @@ sk98_ple_conv(const unsigned short* x, long long sx,          // [N][D]
     const int off = nacc ? min(max(nacc[r] - 1, 0), MAXL - 1) : 0;
 #pragma unroll
     for (int j = 0; j < VEN; ++j) {
-        const int col = ventana ? ventana[r * VEN + j] : off + j;
+        const int col = off + (ventana ? ventana[r * VEN + j] : j);  // [arbol] relativa
         hb[j] = con_estado ? eb[static_cast<long long>(col) * sc] : 0;
     }
 #pragma unroll
@@ -113,7 +117,7 @@ sk98_ple_conv(const unsigned short* x, long long sx,          // [N][D]
             for (int k = 2; k >= 0; --k) {
 #pragma unroll
                 for (int p = 0; p < DIL; ++p)
-                    h = h > VEN ? VEN + padre[q0 + h - VEN] : max(h - 1, 0);
+                    h = h > VEN ? h - padre[q0 + h - VEN] : max(h - 1, 0);  // [arbol] salto
                 lugar[k] = h;
             }
             t0 = hist[lugar[0]];

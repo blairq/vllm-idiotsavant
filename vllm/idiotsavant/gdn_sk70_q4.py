@@ -86,7 +86,7 @@ def _placa(dev: torch.device, sk70: bool, filas: int, pedidos: int = 0) -> dict:
             # camino por fila del lote; sin la opcion no se carga
             from vllm.idiotsavant import arbol_q4
 
-            d["arbol"] = arbol_q4.reservar(pedidos, dev)
+            d["arbol"] = arbol_q4.reservar(pedidos, dev, filas)
             if d["arbol"] is not None:
                 k97 = Kernel("sk97_gdn_arbol.cu", "sk97_gdn_arbol", warps=8)
                 k97.cargar()

@@ -3,8 +3,8 @@
 
 Que garantiza, contra sk59_ple_conv sin tocar (``padre`` y ``ventana`` nulos: cadena):
 
-- ``padre`` explicito con forma de cadena y ``ventana`` = las columnas r..r+8 que SK-59
-  toma de ``nacc`` dan los mismos bits (salida y estado) que SK-59 en cadena.
+- los buffers por defecto de la opcion (salto 1, ventana relativa 0..8), con varios
+  pedidos, rechazos y bloque nulo: los mismos bits (salida y estado) que SK-59.
 - Arbol reducido (cadena 0..5, hojas 6 y 7 colgadas de 2 y 4): las filas de la cadena
   dan los bits de SK-59 con la cadena de 6 filas y cada hoja los de la ultima fila de
   SK-59 con la cadena de su camino, con la misma ventana.
@@ -63,13 +63,23 @@ def _qsl(n):
     return np.array([0, n], np.int32)
 
 
-def test_cadena_explicita_igual_a_sk59(k59, k98):
-    x, w, estado = _datos(98, MAXL)
-    nacc = np.array([3], np.int32)
-    ven = np.arange(2, 2 + E.VEN, dtype=np.int32)[None]
-    a = g59._lanzar(k59, x, estado, w, [1], qsl=_qsl(MAXL), nacc=nacc)
-    b = g59._lanzar(k98, x, estado, w, [1], qsl=_qsl(MAXL), nacc=nacc, ventana=ven,
-                    padre=np.arange(-1, MAXL - 1, dtype=np.int32))
+def _salto(padre):
+    return (np.arange(len(padre)) - np.asarray(padre)).astype(np.int32)
+
+
+def test_buffers_por_defecto_igual_a_sk59(k59, k98):
+    """Salto 1 en todas las filas y ventana relativa 0..8 (lo que la opcion pasa
+    siempre por defecto) dan los bits de SK-59 con NULL, con pedidos de 8, 5 y 1 filas,
+    rechazos y el bloque nulo."""
+    rng = np.random.default_rng(98)
+    largos, nacc, sidx = [8, 5, 1], np.array([3, 1, 8], np.int32), [1, 0, 2]
+    qsl = np.concatenate([[0], np.cumsum(largos)]).astype(np.int32)
+    x, w = g59._azar(rng, (qsl[-1], D)), g59._azar(rng, (D, 4), 0.5)
+    estado = g59._azar(rng, (3, D, CAP))
+    ven = np.tile(np.arange(E.VEN, dtype=np.int32), (3, 1))
+    a = g59._lanzar(k59, x, estado, w, sidx, qsl=qsl, nacc=nacc)
+    b = g59._lanzar(k98, x, estado, w, sidx, qsl=qsl, nacc=nacc, ventana=ven,
+                    padre=np.ones(qsl[-1], np.int32))
     assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
 
 
@@ -77,7 +87,7 @@ def test_hoja_igual_a_sk59_con_la_cadena_de_su_camino(k59, k98):
     x, w, estado = _datos(99, MAXL)
     ven = np.array([E.ventana_siguiente([0, 2, 5])], np.int32)
     y, _ = g59._lanzar(k98, x, estado, w, [1], qsl=_qsl(MAXL), ventana=ven,
-                       padre=np.array(REDUCIDO, np.int32))
+                       padre=_salto(REDUCIDO))
     yc, _ = g59._lanzar(k59, x[:6], estado, w, [1], qsl=_qsl(6),
                         ventana=ven)
     assert np.array_equal(y[:6], yc)
@@ -91,7 +101,9 @@ def test_hoja_igual_a_sk59_con_la_cadena_de_su_camino(k59, k98):
 def test_arbol_reducido_contra_la_emulacion(k98):
     x, w, estado = _datos(100, MAXL)
     ven = np.array([E.ventana_siguiente([0, 1, 4])], np.int32)
-    args = dict(qsl=_qsl(MAXL), ventana=ven, padre=np.array(REDUCIDO, np.int32))
-    ref, ref_est = E.sk59_emu(x, estado, w, [1], maxl=MAXL, **args)
-    out, est = g59._lanzar(k98, x, estado, w, [1], **args)
+    args = dict(qsl=_qsl(MAXL), ventana=ven)
+    ref, ref_est = E.sk59_emu(x, estado, w, [1], maxl=MAXL,
+                              padre=np.array(REDUCIDO, np.int32), **args)
+    # sin nacc la ventana relativa es la absoluta (nacc - 1 = 0)
+    out, est = g59._lanzar(k98, x, estado, w, [1], padre=_salto(REDUCIDO), **args)
     assert g59._ulp(out, ref) <= 1.0 and np.array_equal(est, ref_est)

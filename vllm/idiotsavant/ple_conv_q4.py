@@ -49,9 +49,9 @@ _kernel98 = None
 
 
 def _arbol(spec: bool, R: int, dev: torch.device):
-    """(kernel, ventana, padre) de la verificacion: SK-98 (copia de SK-59) solo con
-    VLLM_Q4_ARBOL; con los padres y la ventana si el armado del paso los lleno, si no
-    NULL (la cadena). Sin la opcion o en decode, SK-59 con NULL."""
+    """(kernel, ventana, salto) de la verificacion: SK-98 (copia de SK-59) con los
+    buffers del arbol, siempre, solo con VLLM_Q4_ARBOL (su contenido por defecto es la
+    cadena). Sin la opcion o en decode, SK-59 con NULL."""
     global _kernel98
     from vllm.idiotsavant import arbol_q4
 
@@ -62,9 +62,7 @@ def _arbol(spec: bool, R: int, dev: torch.device):
         from vllm.idiotsavant.kernels.ptx_lab import Kernel
 
         _kernel98 = Kernel("sk98_ple_conv.cu", "sk98_ple_conv", warps=4)
-    if not a.lleno:
-        return _kernel98, ctypes.c_uint64(0), ctypes.c_uint64(0)
-    return _kernel98, a.ventana[:R], a.padre_fila
+    return _kernel98, a.ventana[:R], a.salto
 
 
 def comprobar(layer) -> None:
