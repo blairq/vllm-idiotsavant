@@ -233,10 +233,12 @@ def _elegible(ib) -> bool:
         # con sorteo: penalidades por rama (``penal_arbol_q4``) y filtros por fila;
         # fuera lo que cuenta posiciones o tokens con la cadena (logit bias /
         # min_tokens, palabras prohibidas, presupuesto de pensamiento)
-        return not (bool(np.asarray(sm.logit_bias_state.use_logit_bias)[idx].any())
+        # ``ThinkingBudgetState`` solo tiene ``use_thinking_budget`` con ``enabled``
+        tb = sm.thinking_budget_state
+        presupuesto = tb.enabled and bool(tb.use_thinking_budget[idx].any())
+        return not (bool(sm.logit_bias_state.use_logit_bias[idx].any())
                     or bool((sm.bad_words_state.num_bad_words.np[idx] > 0).any())
-                    or bool(np.asarray(
-                        sm.thinking_budget_state.use_thinking_budget)[idx].any()))
+                    or presupuesto)
     ss = sm.sampling_states
     if bool((ss.temperature.np[idx] != 0).any()):
         return False
