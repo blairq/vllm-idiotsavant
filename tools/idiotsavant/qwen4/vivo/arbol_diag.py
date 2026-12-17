@@ -298,6 +298,64 @@ def _senales(fr: dict, corregido: bool) -> tuple[np.ndarray, np.ndarray]:
     return f, qm
 
 
+def _logits_filtrados(fr: dict) -> np.ndarray:
+    """[n, P, K] lo que lee SK-101 en el engine (``_selector_scores`` / T): s + tau T
+    g (g recortada al tope), las penalizaciones del recorrido (lo capturado mas lo
+    sorteado antes de j en el paso, como ``corrector_vivo.posiciones``), los filtros
+    del borrador sobre eso / T (min_p efectivo, top_k, top_p: ``borrador.filtrar``),
+    dividido por tau T; -inf lo filtrado. Filas con T = 0: sin filtros."""
+    m = fr["meta"]
+    n = len(m)
+    temp = m["temp"].astype(np.float32)
+    T_ = np.where(temp != 0, temp, np.float32(1.0)).astype(np.float32)
+    tope = m["tope"].astype(np.float32)
+    G = np.where(np.isfinite(tope) & (tope > 0), tope, np.inf)[:, None, None]
+    g = np.clip(fr["g"].astype(np.float32), -G, G)
+    esc = (m["tau"].astype(np.float32) * T_[:, None]).astype(np.float32)  # [n, P]
+    s1 = (fr["s"].astype(np.float32) + esc[..., None] * g).astype(np.float32)
+    cand = fr["cand"].astype(np.int64)
+    idx = fr["idx"].astype(np.int64)
+    elegido = np.where(idx >= 0, np.take_along_axis(
+        cand, np.maximum(idx, 0)[..., None], 2)[..., 0], -1)
+    cuenta = fr["pen_cuenta"].astype(np.int64).copy()
+    for j in range(1, P):
+        cuenta[:, j] += (cand[:, j, :, None] == elegido[:, None, :j]).sum(-1)
+    flag = (fr["pen_prompt"] != 0) | (cuenta > 0)
+    sp = CV.B.penalizar(s1, flag, cuenta, m["rep"], m["frec"], m["pres"])
+    mp = CV.B.minp_efectivo(m["min_p"], m["minp_mult"])  # [n, P]
+    rep = lambda x: np.repeat(np.asarray(x), P)  # noqa: E731
+    sf = CV.B.filtrar(sp.reshape(n * P, -1), rep(temp), rep(m["top_k"]),
+                      rep(m["top_p"]), mp.reshape(-1)).reshape(sp.shape)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        x = sf.astype(np.float64) / esc[..., None].astype(np.float64)
+    return np.where(np.isfinite(x), x, -np.inf)
+
+
+def _senales_filtradas(fr: dict) -> tuple[np.ndarray, np.ndarray]:
+    """``_senales`` con lo que lee SK-101 en el engine (``_logits_filtrados``): p1 de
+    la cadena en j < 3, m1 en j = 3 y qm = m2 / (1 - m1) de los candidatos vivos
+    (con un solo candidato vivo p1 = m1 = 1 y qm = 0: tramo 0 de g), como
+    ``sk101_arbol_forma.cu`` con la regla medible."""
+    x = _logits_filtrados(fr)
+    xs = -np.sort(-x, axis=-1)
+    x1, x2 = xs[..., 0:1], xs[..., 1:2]
+    with np.errstate(invalid="ignore", over="ignore"):
+        e = np.exp(x - np.where(np.isfinite(x1), x1, 0.0))
+        m1 = 1.0 / e.sum(-1)
+        resto = np.exp(xs[..., 1:] - np.where(np.isfinite(x2), x2, 0.0)).sum(-1)
+        qm = np.where(np.isfinite(xs[..., 1]), np.minimum(1.0, 1.0 / resto), 0.0)
+        q = e / e.sum(-1, keepdims=True)
+    idx = fr["idx"].astype(np.int64)
+    if FMT.CAMPO_IDX_CADENA in fr:
+        bono = fr["hoja_origen"] == FMT.HOJA_BONO
+        idx = np.where(bono, fr[FMT.CAMPO_IDX_CADENA].astype(np.int64), idx)
+    p1 = np.take_along_axis(q, np.clip(idx, 0, K - 1)[..., None], -1)[..., 0]
+    f = np.full(p1.shape, np.nan)
+    f[:, :3] = p1[:, :3]
+    f[:, 3] = m1[:, 3]
+    return f, qm
+
+
 # por que una fila con corte tiene o no la esperada de la hoja
 MOTIVOS = ("calculada", "sin la fila verificada", "sin el indice de la cadena",
            "Z = 0", "q de la cadena = 1")
@@ -456,6 +514,9 @@ def _medir_corte(ex: dict, r_: int, u: int, c: np.ndarray, prim1: int, p_tau: fl
 
 
 CUENTAS = ("descartadas", "tramo", "nb_P", "nb_cadena", "nb_otro")
+# (c'): SK-101 de 20 tramos con la p1 y la q' de los puntajes filtrados (lo que lee
+# el kernel en el engine, ``_senales_filtradas``)
+FILTRADA = "(c') 20 tramos filtrada"
 
 
 def filas_politicas(fr: dict, tramo_sel: int) -> dict | None:
@@ -481,6 +542,7 @@ def filas_politicas(fr: dict, tramo_sel: int) -> dict | None:
         return None
     fl, gl = _senales(fr, True)
     fc, gc = _senales(fr, False)
+    fF, gF = _senales_filtradas(fr)
     ex = {k: np.full(len(m), np.nan) for k in MEDIDAS}
     e, mot = esperada_en_el_corte(fr, tau, nb, ex)
     filas = np.arange(len(m))
@@ -492,7 +554,8 @@ def filas_politicas(fr: dict, tramo_sel: int) -> dict | None:
     return {"version": m["version"][sel].astype(np.int64),
             "pedido": m["pedido"][sel].astype(np.int64), "nb": nb[sel],
             "tau": tau[sel], "hojas": hojas[sel], "ns": ns[sel],
-            "fl": fl[sel], "gl": gl[sel], "fc": fc[sel], "gc": gc[sel], "e": e[sel],
+            "fl": fl[sel], "gl": gl[sel], "fc": fc[sel], "gc": gc[sel],
+            "fF": fF[sel], "gF": gF[sel], "e": e[sel],
             "mot": mot[sel], "ev": ev[sel], "ev_unica": ev_unica[sel], "ac": ac[sel],
             **{k: x[sel] for k, x in ex.items()},
             "tramo": int(en_tramo.sum()), "descartadas": int((en_tramo & ~sel).sum()),
@@ -775,8 +838,11 @@ def valor_politicas(AQ, d: dict, nombre: str, tramo_nom: str, etiqueta: str) -> 
         sv = d["version"] == v
         pre = f"{nombre} v{v} {tramo_nom}{etiqueta}"
         nom_pol = ["servida", "cadena", "mejor fija", "SK-101 20 tramos leida",
-                   "(i) fina leida", "(ii) fina cruda", "(iii) 20 tramos cruda"]
+                   "(i) fina leida", "(ii) fina cruda", "(iii) 20 tramos cruda",
+                   FILTRADA]
         vals = {k: np.zeros(int(sv.sum())) for k in nom_pol}
+        # la forma elegida por cada politica en cada paso (para la coincidencia)
+        elec = {k: np.zeros(int(sv.sum()), np.int64) for k in nom_pol}
         imps = {k: np.zeros(int(sv.sum())) for k in nom_pol}
         reparto = {k: collections.Counter() for k in nom_pol}
         idx_v = np.nonzero(sv)[0]
@@ -792,7 +858,8 @@ def valor_politicas(AQ, d: dict, nombre: str, tramo_nom: str, etiqueta: str) -> 
             tablas = {"SK-101 20 tramos leida": ajustar(d, aj, "l", False),
                       "(i) fina leida": t_imp,
                       "(ii) fina cruda": ajustar(d, aj, "c", True),
-                      "(iii) 20 tramos cruda": ajustar(d, aj, "c", False)}
+                      "(iii) 20 tramos cruda": ajustar(d, aj, "c", False),
+                      FILTRADA: ajustar(d, aj, "F", False)}
             ne = int(ev.sum())
             elegidas = {"servida": serv[ev], "cadena": np.zeros(ne, np.int64)}
             # la mejor forma fija, elegida en la mitad de ajuste
@@ -809,6 +876,7 @@ def valor_politicas(AQ, d: dict, nombre: str, tramo_nom: str, etiqueta: str) -> 
                 val, im = valor_politica(AQ, de, fo, f_imp, g_imp)
                 vals[nom][ev] = val
                 imps[nom][ev] = im
+                elec[nom][ev] = fo
                 reparto[nom].update(fo.tolist())
         real = d["ns"][idx_v].mean()
         base = vals["SK-101 20 tramos leida"]
@@ -819,6 +887,18 @@ def valor_politicas(AQ, d: dict, nombre: str, tramo_nom: str, etiqueta: str) -> 
             _fila(f"{pre} politica {nom}: tok/paso esperado {vals[nom].mean():.4f} "
                   f"(imputado {imps[nom].mean():.4f}); contra SK-101 20 tramos leida "
                   f"{_media_ic(vals[nom] - base, ped)}; formas {rep}")
+        # paso por paso: la forma servida contra la que eligen (c) y (c') con las tablas
+        # ajustadas en la otra mitad
+        nombre_f = ["+".join(map(str, h)) or "c" for h in AQ.FORMAS]
+        for nom in ("SK-101 20 tramos leida", FILTRADA) if not etiqueta else ():
+            igual = elec[nom] == serv
+            cruz = collections.Counter(zip(serv.tolist(), elec[nom].tolist()))
+            tabla = ", ".join(f"{nombre_f[a]}->{nombre_f[b]} "
+                              f"{100.0 * c / len(serv):.1f}%"
+                              for (a, b), c in cruz.most_common(8))
+            _fila(f"{pre} coincidencia servida con {nom}: "
+                  f"{_pc(igual.sum(), len(serv))}; servida->elegida mas frecuentes: "
+                  f"{tabla}")
         # el esperado de la servida difiere del real solo en las hojas evaluadas en el
         # corte (esperada en lugar de la aceptacion sorteada)
         hc = d["ev"][idx_v]

@@ -104,8 +104,11 @@ def test_policies_run_and_the_control_closes(tmp_path, capsys):
     assert AD.main([str(tmp_path), "--politicas", "respuesta"]) == 0
     out = capsys.readouterr().out
     for nom in ("servida", "cadena", "mejor fija", "SK-101 20 tramos leida",
-                "(i) fina leida", "(ii) fina cruda", "(iii) 20 tramos cruda"):
+                "(i) fina leida", "(ii) fina cruda", "(iii) 20 tramos cruda",
+                AD.FILTRADA):
         assert f"politica {nom}: tok/paso esperado" in out, nom
+    for nom in ("SK-101 20 tramos leida", AD.FILTRADA):
+        assert f"coincidencia servida con {nom}: " in out, nom
     assert "fino j0 p1 leida por SK-101" in out and "fino j0 p1 cruda" in out
     assert "corte q1 < 1 hoja sin filtro" in out
     assert "corte q1 < 1 hoja determinista" in out
@@ -122,6 +125,25 @@ def test_policies_run_and_the_control_closes(tmp_path, capsys):
                   r"Z = 0 (\d+), q de la cadena = 1 (\d+)", out)
     assert m and int(m.group(2)) > 0, out
     assert int(m.group(1)) == sum(int(m.group(i)) for i in (2, 3, 4)), out
+
+
+def test_filtered_signals_are_what_sk101_reads():
+    """(c'): without draft filters or penalties the filtered signals equal the read
+    ones; with a min_p that leaves only the top candidate, p1 / m1 are 1 where the
+    chain token is that candidate and qm is 0 (g bin 0), as in the kernel."""
+    fr = _tree_fragment(200, 3)
+    fl, gl = AD._senales(fr, True)
+    fF, gF = AD._senales_filtradas(fr)
+    np.testing.assert_allclose(fF[:, :4], fl[:, :4], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(gF, gl, rtol=1e-5, atol=1e-6)
+    fr["meta"]["min_p"] = 0.999
+    fF, gF = AD._senales_filtradas(fr)
+    x = AD._logits(fr, True)
+    top = x.argmax(-1)
+    es_top = fr["idx"].astype(np.int64) == top
+    assert es_top[:, :3].any() and (gF == 0).all()
+    np.testing.assert_allclose(fF[:, :3][es_top[:, :3]], 1.0)
+    np.testing.assert_allclose(fF[:, 3], 1.0)
 
 
 def test_served_leaves_at_the_cut_enter_and_explain_the_control(tmp_path):
