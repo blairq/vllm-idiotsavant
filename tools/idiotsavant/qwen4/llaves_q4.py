@@ -484,17 +484,23 @@ LLAVES = (
           "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
           entorno=(("VLLM_Q4_VIVO_DIR", "{datos}/t/borrador_vivo/pruebas"),),
           modos=("dflash",)),
+    Llave("--vivo-corrector-dir-prueba", "VLLM_Q4_VIVO_CORRECTOR_DIR",
+          "vivo_corr_dir_prueba",
+          "servir con VLLM_Q4_VIVO_CORRECTOR_DIR=datos/t/borrador_vivo/pruebas/"
+          "corrector_vivo (la captura de la capa de una prueba aparte de la del "
+          "engine; solo una ruta; prende --vivo)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
+          entorno=(("VLLM_Q4_VIVO_CORRECTOR_DIR",
+                    "{datos}/t/borrador_vivo/pruebas/corrector_vivo"),),
+          modos=("dflash",)),
     Llave("--vivo-corrector", "VLLM_Q4_VIVO_CORRECTOR", "vivo_corrector",
           "servir con VLLM_Q4_VIVO_CORRECTOR=1 (capa correctora en vivo con su "
           "captura liviana, en la ranura 0: g = 0 hasta que el entrenador cargue "
-          "una; prende --vivo, --vivo-memoria y --vivo-dir-prueba; con --arbol-forma, "
-          "la captura del arbol y la fila 'vivo arbol' al final; captura en "
-          "datos/t/borrador_vivo/pruebas/corrector_vivo, no en la del engine; "
-          "DECISIONES 84)",
+          "una; prende --vivo, --vivo-memoria, --vivo-dir-prueba y "
+          "--vivo-corrector-dir-prueba; con --arbol-forma, la captura del arbol y "
+          "la fila 'vivo arbol' al final; DECISIONES 84)",
           "llave_rapidas_q4.revisar_vivo_corrector", ("log", "panel"),
-          pide=("vivo", "vivo_memoria", "vivo_dir_prueba"),
-          entorno=(("VLLM_Q4_VIVO_CORRECTOR_DIR",
-                    "{datos}/t/borrador_vivo/pruebas/corrector_vivo"),),
+          pide=("vivo", "vivo_memoria", "vivo_dir_prueba", "vivo_corr_dir_prueba"),
           modos=("dflash",)),
 )
 
