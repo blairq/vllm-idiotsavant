@@ -11,15 +11,17 @@ Que garantiza:
   sorteo de la hoja, el bloque de upstream y el paso de rechazo recursivo de
   ``residuo_q4.aceptar_residuo``) con un modelo de Markov chico (8 tokens, p y q por
   token anterior; q es la distribucion de la que sale el borrador): 204.800 pasos por
-  caso, y la distribucion conjunta de los tokens emitidos (1.o-3.o, 4.o-5.o y
-  6.o-7.o; despues del paso se sigue con p) contra la exacta, con chi cuadrado
-  (celdas con esperado < 5 juntas): pasa con p-valor > 1e-4. Casos: p = q (el bloque
-  acepta todo: el largo de la cadena es lo que se mide) y p != q (cortes y hojas), con
-  la forma de SK-101 medible (el largo K cambia con X<=3 y la aceptacion pasa del nodo
-  4) y con la forma fija [0, 1] (calibracion). Controles negativos, que la prueba
-  tiene que ver (p-valor < 1e-6): la hoja colgada solo si el sorteo de la hoja es el
-  mejor alternativo (p != q) y el largo de la cadena segun la probabilidad del propio
-  nodo 6 (p = q).
+  caso, y la marginal del 1.er token emitido y la conjunta de los tokens 1.o-3.o,
+  4.o-5.o y 6.o-7.o (despues del paso se sigue con p) contra la exacta, con chi
+  cuadrado (celdas con esperado < 5 juntas): pasa con el menor p-valor > 1e-4. Casos:
+  p = q (el bloque acepta todo: el largo de la cadena es lo que se mide) y p != q
+  (cortes y hojas), con la forma de SK-101 medible (tablas iniciales: siempre dos
+  hojas, K = 5; con g = 0,05: la cadena de 7, de 6 o de 5 segun X<=3, y se afirma
+  que se usaron K = 7 y alguna menor) y con la forma fija [0, 1] (calibracion).
+  Controles negativos, que la prueba tiene que ver (p-valor < 1e-6): la hoja colgada
+  solo si su sorteo es el mejor alternativo, o solo si q'(x2) del x2 sorteado supera
+  0,2 (p != q), y el largo de la cadena segun la probabilidad del propio nodo 6
+  (p = q).
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -118,6 +120,12 @@ def _forma_control(regla, aq, Q, X, alt):
         q0.scatter_(1, X[:, 1:2], -1.0)
         mejor = q0.argmax(1)
         return torch.where(alt[:, 0] == mejor, i0, 0).to(torch.int32)
+    if regla == "p2_umbral":
+        # la hoja en 0 solo si q'(x2) del x2 sorteado supera 0,2
+        q0 = Q[X[:, 0]]
+        x1p = q0.gather(1, X[:, 1:2]).squeeze(1)
+        qp = q0.gather(1, alt[:, 0:1]).squeeze(1) / (1 - x1p).clamp_min(1e-12)
+        return torch.where(qp > 0.2, i0, 0).to(torch.int32)
     if regla == "f_cola":
         p6 = Q[X[:, 5]].gather(1, X[:, 6:7]).squeeze(1)
         return torch.where(p6 < 0.3, i01, 0).to(torch.int32)
@@ -146,10 +154,13 @@ def _paso(regla, lp, lq, gen, aq, ar, rq, rsu, semilla0):
     banda = torch.zeros(R, 2 * K, dtype=torch.int32, device=DEV)
     centro = (torch.arange(aq.NB, dtype=torch.float32, device=DEV) + 0.5) / aq.NB
     F = centro.repeat(K, 1).contiguous()
-    ar.elegir_forma(sc, cand, draft, idx, base, temp, F, F.clone(), tab["hojas"], alt,
+    # ``medible_g_baja``: g = 0,05 en todo tramo: la cadena de 7, una hoja (6) o dos
+    # (5) segun f de los pasos 0..3, o sea segun X<=3
+    G = torch.full_like(F, 0.05) if regla == "medible_g_baja" else F.clone()
+    ar.elegir_forma(sc, cand, draft, idx, base, temp, F, G, tab["hojas"], alt,
                     forma, banda, medible=True)
     rq.sortear_hojas(sc, cand, draft, idx, base, temp, seeds, alt)
-    if regla != "medible":
+    if not regla.startswith("medible"):
         forma = _forma_control(regla, aq, Q, X, alt)
     padre = tab["padre"][forma.long()].contiguous()  # [R, T]
     f = torch.arange(T, device=DEV)
@@ -209,11 +220,15 @@ def _exactas(lp):
     ("p!=q", "medible", True),
     ("p!=q", "fija", True),
     ("p!=q", "p2_realizado", False),
+    ("p!=q", "p2_umbral", False),
+    ("p=q", "medible_g_baja", True),
+    ("p!=q", "medible_g_baja", True),
 ])
 def test_exacto_en_distribucion(regimen, regla, pasa):
     aq, ar, rq, rsu = _mods()
     lp, lq = _tablas(regimen)
     gen = torch.Generator(device=DEV).manual_seed(4242)
+    c1 = torch.zeros(V, dtype=torch.float64)
     c3 = torch.zeros(V ** 3, dtype=torch.float64)
     c45 = torch.zeros(V * V, dtype=torch.float64)
     c67 = torch.zeros(V * V, dtype=torch.float64)
@@ -225,16 +240,26 @@ def test_exacto_en_distribucion(regimen, regla, pasa):
         descartadas += desc
         formas.update(forma.unique().tolist())
         o = out.cpu()
+        c1 += torch.bincount(o[:, 0], minlength=V).double()
         c3 += torch.bincount(o[:, 0] * V * V + o[:, 1] * V + o[:, 2],
                              minlength=V ** 3).double()
         c45 += torch.bincount(o[:, 3] * V + o[:, 4], minlength=V * V).double()
         c67 += torch.bincount(o[:, 5] * V + o[:, 6], minlength=V * V).double()
     tri, p45, p67 = _exactas(lp)
-    pv = min(_chi2(c3, tri), _chi2(c45, p45), _chi2(c67, p67))
-    print(f"{regimen} {regla}: p-valor minimo {pv:.3g}, formas {sorted(formas)}, "
-          f"descartadas por cierre {descartadas}")
+    p1 = lp[A0].double().exp()
+    pvs = {"t1": _chi2(c1, p1), "t1-3": _chi2(c3, tri), "t4-5": _chi2(c45, p45),
+           "t6-7": _chi2(c67, p67)}
+    pv = min(pvs.values())
+    nh = [len(aq.FORMAS[t]) for t in sorted(formas)]
+    print(f"{regimen} {regla}: p-valor minimo {pv:.3g} "
+          f"({', '.join(f'{k} {v:.3g}' for k, v in pvs.items())}), formas "
+          f"{sorted(formas)} (K = {sorted({K - h for h in nh})}), descartadas por "
+          f"cierre {descartadas}")
     if regla == "medible":
-        assert len(formas) > 2  # el largo y las hojas cambian con X<=3
+        assert len(formas) > 2  # las hojas cambian con X<=3
+    if regla == "medible_g_baja":
+        # el largo de la cadena cambia con X<=3: la cadena de 7 y alguna de 6 o 5
+        assert 0 in nh and any(h > 0 for h in nh), sorted(formas)
     if pasa:
         assert pv > 1e-4, (regimen, regla, pv)
     else:
