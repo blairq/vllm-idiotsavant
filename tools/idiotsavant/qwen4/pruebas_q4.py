@@ -2280,16 +2280,27 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     generados) cuando las dos filas la tienen ("completa N/N"); si no, la de los
     primeros 300 ("solo 300: ..."). ``opencode`` (``--muestreo opencode-corto``)
     corta siempre en el mismo tope: se compara aunque este cortado. Una linea por
-    caso y una de resumen."""
+    caso y una de resumen. Un caso que la referencia no tiene (ni la huella de 300 ni
+    la completa; por ejemplo 10k u opencode en una fila vieja) dice "sin referencia"
+    y no cuenta como MAL. Las filas viejas de ``pruebas.tsv`` son cortas: sus columnas
+    nuevas llegan como None o vacias, y valen lo mismo que ausentes."""
+
+    def v(d: dict, k: str) -> str:
+        x = d.get(k)
+        return "" if x is None else str(x)
+
     ok = True
     casos = ["prosa", "codigo"] + [c for c in ("funcion", "10k", "opencode")
-                                   if fila.get(f"hash_{c}") or ref.get(f"hash_{c}")
-                                   or fila.get(f"hash_{c}_todo")
-                                   or ref.get(f"hash_{c}_todo")]
+                                   if v(fila, f"hash_{c}") or v(ref, f"hash_{c}")
+                                   or v(fila, f"hash_{c}_todo")
+                                   or v(ref, f"hash_{c}_todo")]
     for c in casos:
-        a, b = str(fila.get(f"hash_{c}", "")), str(ref.get(f"hash_{c}", ""))
-        ta, tb = str(fila.get(f"hash_{c}_todo", "")), str(ref.get(f"hash_{c}_todo",
-                                                                  ""))
+        a, b = v(fila, f"hash_{c}"), v(ref, f"hash_{c}")
+        ta, tb = v(fila, f"hash_{c}_todo"), v(ref, f"hash_{c}_todo")
+        if not (b or tb):
+            panel.anotar(f"igual-que    --  {c:8s} sin referencia (la fila "
+                         f"{ref.get('fecha')} no tiene este caso): {ta or a}")
+            continue
         if c != "opencode" and (CORTADO in a or CORTADO in b):
             igual, texto = False, f"{a} (ref {b}) cortado, sin comparar"
         elif ta and tb:
@@ -2303,7 +2314,7 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
                      + ("" if igual else f" (ref {b})"))
         ok &= igual
         panel.anotar(f"igual-que    {'ok ' if igual else 'MAL'} {c:8s} {texto}")
-    na, nb = str(fila.get("no_argmax_300", "")), str(ref.get("no_argmax_300", ""))
+    na, nb = v(fila, "no_argmax_300"), v(ref, "no_argmax_300")
     ok &= na == nb
     marca = "ok " if ok else "MAL"
     panel.anotar(f"igual-que    {marca} mismas respuestas que la corrida "
