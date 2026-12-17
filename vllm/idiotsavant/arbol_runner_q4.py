@@ -633,6 +633,14 @@ def _coincidencia(target_logits, draft_sampled, cu_num_logits, pos, args, kw):
 
 def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits, pos,
                       idx_mapping, *args, **kw):
+    if RESIDUO:
+        from vllm.idiotsavant import residuo_sk104_q4
+
+        # la primera vez (calentamiento del engine) compila SK-104, sin efecto
+        residuo_sk104_q4.precompilar(target_logits, draft_logits, draft_sampled, pos,
+                                     idx_mapping,
+                                     arbol_q4.placa(target_logits.device).padre, T,
+                                     args, kw)
     if not E.en_arbol:
         if COINCIDENCIA:
             return _coincidencia(target_logits, draft_sampled, cu_num_logits, pos,

@@ -92,8 +92,12 @@ CAP = 256  # finitos por fila que se guardan (con top_k 20 sobran)
 BLK = 4096  # bloque de la pasada por fila
 TMAX = 64
 
+INFORME = 256  # llamadas entre lineas del contador (cada una lee la placa)
+
 _compilados: dict = {}
 _cuenta = {"kernel": 0, "torch": 0}
+_contador: dict = {}  # por placa: [pedidos con hoja en el corte, tau densas, L densas]
+_precompilado: set = set()
 
 
 @triton.jit
@@ -205,9 +209,9 @@ def _p_q(fila_t, fila_d, p, mk, lt, log_tau, tq, md, sd):
 def _sk104_paso(tgt_ptr, tgt_s0, dr_ptr, dr_s0, dr_s1, ds_ptr, num_ptr, smp_ptr, smp_s0,
                 n_cols, padre_ptr, padre_s0, idx_ptr, temp_ptr, seed_ptr, pos_ptr,
                 max_ptr, sum_ptr, cnt_ptr, lista_ptr, acepta_ptr, l_ptr, d_ptr,
-                desc_ptr, V, T: tl.constexpr, TP: tl.constexpr, K: tl.constexpr,
-                NI: tl.constexpr, CAP_: tl.constexpr, SAL_U: tl.constexpr,
-                SAL_REM: tl.constexpr, SAL_BONO: tl.constexpr):
+                desc_ptr, cont_ptr, V, T: tl.constexpr, TP: tl.constexpr,
+                K: tl.constexpr, NI: tl.constexpr, CAP_: tl.constexpr,
+                SAL_U: tl.constexpr, SAL_REM: tl.constexpr, SAL_BONO: tl.constexpr):
     r = tl.program_id(0)
     tau, hay, L, sl, temp, base, corte, cierra = _estado(
         r, num_ptr, padre_ptr, padre_s0, idx_ptr, temp_ptr, pos_ptr, T, TP)
@@ -310,6 +314,11 @@ def _sk104_paso(tgt_ptr, tgt_s0, dr_ptr, dr_s0, dr_s1, ds_ptr, num_ptr, smp_ptr,
              mask=acepta & (tau + 1 < n_cols))
     tl.store(num_ptr + r, (tau + 2).to(num_ptr.dtype.element_ty), mask=acepta)
     tl.store(acepta_ptr + r, acepta.to(tl.int8))
+    # contador: pedidos con hoja en el corte, filas tau densas, filas L densas con
+    # la hoja aceptada (las que recorren el vocabulario)
+    tl.atomic_add(cont_ptr + 0, 1)
+    tl.atomic_add(cont_ptr + 1, denso.to(tl.int64))
+    tl.atomic_add(cont_ptr + 2, (acepta & denso_l).to(tl.int64))
     tl.store(d_ptr + r, tl.where(acepta, tau + 1, 0).to(tl.int64))
 
 
@@ -360,13 +369,51 @@ def aceptar_residuo(rejection0, target_logits, draft_logits, draft_sampled,
     dmod = torch.where(cadena, ds, torch.full_like(ds, -1)).reshape(-1)
     sampled, num = rejection0(target_logits, draft_logits, dmod, cu_num_logits, pos,
                               idx_mapping, *args, **kw)
+    out = _lanzar(target_logits, draft_logits, draft_sampled.contiguous(), num,
+                  sampled, pd, idx_mapping, temperature, seeds, pos.contiguous(), T, R,
+                  tramo)
+    if _cuenta["kernel"] % INFORME == 0:
+        a, t, h = _contador[dev].tolist()
+        log.info("[Q4 RESIDUO SK-104] llamadas %d: pedidos con hoja en el corte %d, "
+                 "filas densas (> %d finitos) del corte %d y de la hoja aceptada %d",
+                 _cuenta["kernel"], a, CAP, t, h)
+    return out
+
+
+def precompilar(target_logits, draft_logits, draft_sampled, pos, idx_mapping, padre,
+                T: int, args, kw) -> None:
+    """Compila los dos kernels con los tensores del engine (mismos tipos, pasos y
+    alineacion), sin efecto: ``num`` = 0 (tau = -1), asi que todo pedido sale antes
+    de leer los logits, y las salidas van a buffers propios. Una vez por placa, en
+    el primer rechazo (el calentamiento del engine), para que el primer pedido con
+    temperatura no pague la compilacion."""
+    dev = target_logits.device
+    if (dev in _precompilado or not en_alcance(target_logits, draft_logits, kw, T)
+            or idx_mapping.numel() == 0 or pos.numel() == 0
+            or draft_sampled.numel() == 0):
+        return
+    num = torch.zeros(1, dtype=torch.int32, device=dev)
+    sampled = draft_sampled.new_empty(1, draft_logits.shape[1] + 1)
+    _lanzar(target_logits, draft_logits, draft_sampled.contiguous(), num, sampled,
+            padre[:1], idx_mapping, args[2], args[3], pos.contiguous(), T, 1, None)
+    _precompilado.add(dev)
+    log.info("[Q4 RESIDUO SK-104] kernels compilados en el arranque")
+
+
+def _lanzar(target_logits, draft_logits, ds_c, num, sampled, pd, idx_mapping,
+            temperature, seeds, pos_c, T, R, tramo):
+    if tramo is None:
+        def tramo(nombre):
+            return nullcontext()
+
+    dev = target_logits.device
     if pd.stride(1) != 1:
         pd = pd.contiguous()
+    if dev not in _contador:
+        _contador[dev] = torch.zeros(3, dtype=torch.int64, device=dev)
     K = draft_logits.shape[1]
     V = target_logits.shape[1]
     TP = triton.next_power_of_2(T)
-    pos_c = pos.contiguous()
-    ds_c = draft_sampled.contiguous()
     with tramo("sk104_filas"):
         maxs = torch.empty(R, T + K, dtype=torch.float32, device=dev)
         sums = torch.empty(R, T + K, dtype=torch.float32, device=dev)
@@ -389,8 +436,10 @@ def aceptar_residuo(rejection0, target_logits, draft_logits, draft_sampled,
                 draft_logits.stride(0), draft_logits.stride(1), ds_c, num, sampled,
                 sampled.stride(0), sampled.shape[1], pd, pd.stride(0), idx_mapping,
                 temperature, seeds, pos_c, maxs, sums, cnt, lista, acepta, L, d,
-                desc_r, V, T=T, TP=TP, K=K, NI=min(K, T - 1), CAP_=CAP,
+                desc_r, _contador[dev], V, T=T, TP=TP, K=K, NI=min(K, T - 1),
+                CAP_=CAP,
                 SAL_U=residuo_q4.SAL_U, SAL_REM=residuo_q4.SAL_REMUESTREO,
                 SAL_BONO=residuo_q4.SAL_BONO, num_warps=4)
         desc = desc_r.sum()
     return sampled, num, (acepta.view(torch.bool), L, d), desc
+

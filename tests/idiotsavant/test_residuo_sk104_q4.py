@@ -232,6 +232,9 @@ def test_igual_a_la_referencia_con_la_forma_real():
     gen = torch.Generator(device=DEV).manual_seed(20261217)
     kw = {"use_block_verification": True}
     antes = sk._cuenta["kernel"]
+    clave = torch.device(DEV, torch.cuda.current_device())
+    cont0 = (sk._contador[clave].cpu() if clave in sk._contador
+             else torch.zeros(3, dtype=torch.int64))
     cuentas = dict(activos=0, aceptadas=0, rechazadas=0, densos=0, t0=0, desc=0)
     taus, casos, malos = set(), [], []
     for paso in range(PASOS):
@@ -285,11 +288,35 @@ def test_igual_a_la_referencia_con_la_forma_real():
     for c in casos + malos:
         print(c)
     assert sk._cuenta["kernel"] - antes == PASOS
+    # el contador de la placa (linea [Q4 RESIDUO SK-104] del engine) cuenta lo mismo
+    cont = (sk._contador[torch.device(DEV, torch.cuda.current_device())].cpu()
+            - cont0).tolist()
+    print(f"contador SK-104: {cont}")
+    assert cont[0] == cuentas["activos"] and cont[1] == cuentas["densos"], cont
     assert not malos, malos[:5]
     assert cuentas["activos"] >= 600 and cuentas["aceptadas"] >= 100
     assert cuentas["rechazadas"] >= 100 and cuentas["densos"] >= 3
     assert cuentas["desc"] > 0 and cuentas["t0"] > 0
     assert {0, 1, 2, 3} <= taus
+
+
+def test_precompilar_sin_efecto():
+    """La compilacion del arranque (``precompilar``, con los tensores del engine) no
+    escribe en ellos ni cuenta pedidos, y queda hecha para esa placa."""
+    aq, _, sk, _ = _mods()
+    e = _paso(torch.Generator(device=DEV).manual_seed(9), aq, aq.tablas_formas(DEV))
+    copia = {k: v.clone() for k, v in e.items() if isinstance(v, torch.Tensor)}
+    clave = torch.device(DEV, torch.cuda.current_device())
+    sk._precompilado.discard(clave)
+    antes = sk._contador[clave].clone() if clave in sk._contador else None
+    sk.precompilar(e["logits"], e["dl"], e["tok"], e["pos"], e["idx"], e["padre"], T,
+                   e["args"], {"use_block_verification": True})
+    assert clave in sk._precompilado
+    assert "filas" in sk._compilados and "paso" in sk._compilados
+    for k, v in copia.items():
+        assert torch.equal(v, e[k]), k
+    if antes is not None:
+        assert torch.equal(antes, sk._contador[clave])
 
 
 def test_fuera_de_alcance_va_a_la_referencia():
