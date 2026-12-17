@@ -82,10 +82,18 @@ _quien = ["tronco"]
 
 CARPETA = "Q4_DIAG_HUELLAS_DIR"
 VENTANA = "Q4_DIAG_HUELLAS_VENTANA"
-# Q4_DIAG_HUELLAS_FILAS=N: los puntos por capa solo con sus N primeras filas (con un
+# Q4_DIAG_HUELLAS_FILAS=N: los puntos por fila del tronco (``por_fila``: por capa,
+# lm_head, hidden y taps) solo con sus N primeras filas (con un
 # pedido de 8 filas, la cadena de un arbol con 8 - N hojas: compara la cadena de un
 # arbol con la de una cadena entera, que solo coinciden en esas filas). Leida una vez.
 FILAS = int(os.environ.get("Q4_DIAG_HUELLAS_FILAS", "0") or 0)
+
+
+def por_fila(punto: str) -> bool:
+    """Los puntos del tronco con una fila por token del paso (los que corta
+    ``Q4_DIAG_HUELLAS_FILAS``); los de una fila por pedido no se cortan."""
+    return punto.startswith(("tronco.capa", "tronco.tap")) or punto in (
+        "tronco.lm_xq", "tronco.lm_sx", "tronco.lm_logits", "tronco.hidden")
 
 
 def punto_capa(capa: int, etapa: str) -> str:
@@ -204,7 +212,7 @@ def anotar(punto: str, t: torch.Tensor) -> None:
         _preparar(t.device)
         _crear(t.device, punto)
     anillo, contador = _anillos[(t.device.index, punto)]
-    if FILAS and punto.startswith("tronco.capa") and t.shape[0] > FILAS:
+    if FILAS and por_fila(punto) and t.shape[0] > FILAS:
         t = t[:FILAS]
     fila = torch.cat([huella(t), _relojes[t.device.index]])
     anillo.index_copy_(0, torch.remainder(contador, PASOS), fila.view(1, 4))
