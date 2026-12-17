@@ -201,7 +201,10 @@ def origenes(d: dict) -> dict[str, int]:
             "bono": int((FMT.verificadas(m) & vivo
                          & (d["origen"] == FMT.ORIGEN_BONO)).sum()),
             "fuera": int((vivo & (ho == FMT.HOJA_FUERA)).sum()),
-            "sin_padre": int((vivo & (ho == FMT.HOJA_SIN_PADRE)).sum())}
+            "sin_padre": int((vivo & (ho == FMT.HOJA_SIN_PADRE)).sum()),
+            "cierre": int((vivo & (ho == FMT.HOJA_CIERRE)).sum()),
+            "sin_correspondencia": int((vivo & (ho == FMT.HOJA_SIN_CORRESPONDENCIA))
+                                       .sum())}
 
 
 def fuera_de_camino(d: dict) -> tuple[dict, np.ndarray]:
@@ -1491,7 +1494,8 @@ class Ciclo:
                         for n, x in (r.get("por_tramo") or {}).items())
             + (("; arbol: posiciones de la cadena {cadena}, bono de hoja aceptada "
                 "{bono}, fuera de camino con padre aceptado {fuera} (usadas "
-                "{fuera_usadas}), sin padre {sin_padre}").format_map(
+                "{fuera_usadas}), sin padre {sin_padre}, cierre {cierre}, sin "
+                "correspondencia {sin_correspondencia}").format_map(
                     collections.defaultdict(int, r["origenes"]))
                if r.get("origenes") else "")
             + f"; entrenamiento {'si' if r.get('entrenado') else 'no'}"

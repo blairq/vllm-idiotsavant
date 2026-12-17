@@ -98,10 +98,11 @@ TRAMOS = ("armar", "rope", "aceptar", "compactar", "alternativos", "borrador")
 # ``procesar`` (``apply_sampling_params``: copia a fp32, ``penal``, ``temp_minp``,
 # ``topk_topp``), ``rechazo`` (el gancho: ``bloque`` de upstream y, con
 # ``RESIDUO``, ``residuo``: ``sk104_filas`` y ``sk104_paso``, o en la referencia
-# ``res_p``, ``res_dist``, ``res_hoja``, ``bono``)
+# ``res_p``, ``res_dist``, ``res_hoja``, ``bono``) y, con la capa en vivo,
+# ``vivo_arbol`` (``arbol_vivo.anotar_paso`` y ``pasos_rechazo``)
 SUBTRAMOS = ("logits", "procesar", "penal", "temp_minp", "topk_topp", "rechazo",
              "bloque", "residuo", "sk104_filas", "sk104_paso", "res_p", "res_dist",
-             "res_hoja", "bono")
+             "res_hoja", "bono", "vivo_arbol")
 TIPOS = ("cadena", "cadenaT", "arbol", "arbolT")  # T: algun pedido con temperatura
 _tie: dict = {"cpu": {}, "gpu": {}, "n": {}, "pend": [], "paso": {}, "npaso": {},
               "t_armar": None, "tipo": None, "arbol": 0, "temp": False,
@@ -694,8 +695,9 @@ def _anotar_vivo(idx_mapping, pos, padre, draft_sampled, num, args, residuo: boo
     from vllm.idiotsavant.vivo import arbol_vivo
 
     if arbol_vivo.ACTIVO:
-        arbol_vivo.anotar_paso(idx_mapping, pos, padre[:R], draft_sampled, num,
-                               E.res[0], args[2], residuo, T)
+        with _Tramo("vivo_arbol"):
+            arbol_vivo.anotar_paso(idx_mapping, pos, padre[:R], draft_sampled, num,
+                                   E.res[0], args[2], residuo, T)
 
 
 # ─────────────── diagnostico del espejo: la fila hoja contra su nodo ───────────────

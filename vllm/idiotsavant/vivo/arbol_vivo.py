@@ -31,7 +31,11 @@ Por paso, todo en la placa, sin lecturas al host:
   - BONO: hoja aceptada. Su fila reemplaza la de la cadena en j + 1 (``idx[j]``,
     ``s``, ``x``, ``g``, ``lp``), y el camino de la fila de captura es el emitido;
   - FUERA: padre aceptado, hoja no;
-  - SIN_PADRE: el padre no se acepto.
+  - SIN_PADRE: el padre no se acepto;
+  - CIERRE: la posicion real de la hoja (base + nodo + 1) cierra un grupo de 4 de
+    QSA (``aceptar`` nunca la acepta; antes que BONO/FUERA/SIN_PADRE);
+  - SIN_CORRESPONDENCIA: la fila de hoja del paso no es la capturada al proponer
+    (otro token, o no esta entre los 16 de su nodo): no se usa y se cuenta.
   Tambien marca si el paso la evaluo.
 
 ``contar`` (hilo escritor de la captura, con las filas ya en el host) lleva los
@@ -63,7 +67,7 @@ P, K, D = F.P, F.K, F.D
 ACTIVO = (opciones.activo() and os.environ.get("VLLM_Q4_ARBOL", "0") == "1"
           and os.environ.get("VLLM_Q4_ARBOL_FORMA", "0") == "1")
 SIN = P  # paso de una fila que no es del borrador (el rechazo liviano la saltea)
-LINEA_CADA = 4  # la linea [Q4 VIVO ARBOL] cada tantos bloques de la captura
+LINEA_CADA = 1  # la linea [Q4 VIVO ARBOL] cada tantos bloques de la captura
 # columnas de los buffers de la captura del arbol
 O_HIDX, O_HTOK, O_HORIG, O_HEVAL, O_ORIG = 0, P, 2 * P, 3 * P, 4 * P
 NI = 5 * P
@@ -83,6 +87,7 @@ class _Estado:
         self.tau = torch.zeros(ranuras, dtype=torch.int32, device=dev)
         self.acepta = torch.zeros(ranuras, dtype=torch.int8, device=dev)
         self.evalua = torch.full((ranuras,), -1, dtype=torch.int32, device=dev)
+        self.base = torch.zeros(ranuras, dtype=torch.int64, device=dev)  # real
 
 
 _estados: dict = {}
@@ -126,6 +131,7 @@ def anotar_paso(idx_mapping: torch.Tensor, pos: torch.Tensor, padre: torch.Tenso
     st.tau[sl] = tau.to(torch.int32)
     st.acepta[sl] = acepta.to(torch.int8)
     st.evalua[sl] = torch.where(ev, tau, torch.full_like(tau, -1)).to(torch.int32)
+    st.base[sl] = base
 
 
 def pasos_rechazo(req_state: torch.Tensor, paso: torch.Tensor):
@@ -197,11 +203,13 @@ def _propuesta_kernel(idx_ptr, forma_ptr, hojas_ptr, alt_ptr, alt_s0, cand_ptr, 
                                 "a32_s0", "a16_s0", "O_IDX", "O_S", "O_LP", "O_X",
                                 "O_G"])
 def _verif_kernel(idx_ptr, fila_de_ptr, sobra, padre_ptr, tok_ptr, tau_ptr, acepta_ptr,
-                  evalua_ptr, bi_ptr, bi_s0, b32_ptr, b32_s0, b16_ptr, b16_s0, ai_ptr,
-                  ai_s0, a32_ptr, a32_s0, a16_ptr, a16_s0, O_IDX, O_S, O_LP, O_X, O_G,
-                  T: tl.constexpr, P_: tl.constexpr, K_: tl.constexpr,
-                  D_: tl.constexpr, KDB: tl.constexpr, BONO: tl.constexpr,
-                  FUERA: tl.constexpr, SIN_PADRE: tl.constexpr):
+                  evalua_ptr, base_ptr, bi_ptr, bi_s0, b32_ptr, b32_s0, b16_ptr, b16_s0,
+                  ai_ptr, ai_s0, a32_ptr, a32_s0, a16_ptr, a16_s0, O_IDX, O_S, O_LP,
+                  O_X, O_G, T: tl.constexpr, P_: tl.constexpr, K_: tl.constexpr,
+                  D_: tl.constexpr, KDB: tl.constexpr, RATIO: tl.constexpr,
+                  BONO: tl.constexpr, FUERA: tl.constexpr, SIN_PADRE: tl.constexpr,
+                  CIERRE: tl.constexpr, SIN_CORR: tl.constexpr,
+                  ORIGEN_BONO: tl.constexpr):
     """Por pedido del lote verificado: el origen de cada hoja del paso y, con la
     hoja aceptada, su fila en j + 1 de la fila de captura (ver el modulo)."""
     i = tl.program_id(0)
@@ -212,6 +220,7 @@ def _verif_kernel(idx_ptr, fila_de_ptr, sobra, padre_ptr, tok_ptr, tau_ptr, acep
     tau = tl.load(tau_ptr + sl)
     ac = tl.load(acepta_ptr + sl) != 0
     ev = tl.load(evalua_ptr + sl)
+    base = tl.load(base_ptr + sl)
     fi = ai_ptr + f * ai_s0
     kk = tl.arange(0, K_)
     r = tl.arange(0, KDB)
@@ -221,9 +230,15 @@ def _verif_kernel(idx_ptr, fila_de_ptr, sobra, padre_ptr, tok_ptr, tau_ptr, acep
             htok = tl.load(fi + P_ + j)
             hidx = tl.load(fi + j)
             tok = tl.load(tok_ptr + sl * T + t)
-            if (htok.to(tl.int64) == tok) & (hidx >= 0):
-                bono = ac & (j == tau)
-                orig = tl.where(bono, BONO, tl.where(j <= tau, FUERA, SIN_PADRE))
+            if (htok.to(tl.int64) != tok) | (hidx < 0):
+                tl.store(fi + 2 * P_ + j, SIN_CORR)
+            else:
+                # la posicion real de la hoja cierra un grupo de QSA: no se acepta
+                # ni se entrena (la misma regla que ``aceptar``)
+                cierra = (base + j + 2) % RATIO == 0
+                bono = ac & (j == tau) & (cierra == 0)
+                orig = tl.where(cierra, CIERRE, tl.where(
+                    bono, BONO, tl.where(j <= tau, FUERA, SIN_PADRE)))
                 tl.store(fi + 2 * P_ + j, orig)
                 tl.store(fi + 3 * P_ + j, (ev == j).to(tl.int32))
                 if bono:
@@ -240,7 +255,7 @@ def _verif_kernel(idx_ptr, fila_de_ptr, sobra, padre_ptr, tok_ptr, tau_ptr, acep
                     tl.store(b16_ptr + f * b16_s0 + O_X + q * K_ * D_ + r,
                              tl.load(h16 + q * K_ * D_ + r, mask=m), mask=m)
                     tl.store(bi_ptr + f * bi_s0 + O_IDX + j, hidx)
-                    tl.store(fi + 4 * P_ + q, 1)
+                    tl.store(fi + 4 * P_ + q, ORIGEN_BONO)
 
 
 class CapturaArbol:
@@ -284,14 +299,18 @@ class CapturaArbol:
         st = _estados.get(idx.device)
         if st is None or n == 0:
             return
+        from vllm.idiotsavant import arbol_q4
+
         _verif_kernel[(n,)](
             idx, cap.fila_de, cap.sobra, st.padre, st.tok, st.tau, st.acepta,
-            st.evalua, cap.bi, cap.bi.stride(0), cap.b32, cap.b32.stride(0), cap.b16,
-            cap.b16.stride(0), self.ai, self.ai.stride(0), self.a32,
+            st.evalua, st.base, cap.bi, cap.bi.stride(0), cap.b32, cap.b32.stride(0),
+            cap.b16, cap.b16.stride(0), self.ai, self.ai.stride(0), self.a32,
             self.a32.stride(0), self.a16, self.a16.stride(0), cap.oi["idx"][0],
             cap.o32["s"][0], cap.o32["lp"][0], cap.o16["x"][0], cap.o16["g"][0],
             T=st.T, P_=P, K_=K, D_=D, KDB=triton.next_power_of_2(K * D),
-            BONO=F.HOJA_BONO, FUERA=F.HOJA_FUERA, SIN_PADRE=F.HOJA_SIN_PADRE,
+            RATIO=arbol_q4.RATIO, BONO=F.HOJA_BONO, FUERA=F.HOJA_FUERA,
+            SIN_PADRE=F.HOJA_SIN_PADRE, CIERRE=F.HOJA_CIERRE,
+            SIN_CORR=F.HOJA_SIN_CORRESPONDENCIA, ORIGEN_BONO=F.ORIGEN_BONO,
             num_warps=2)
 
     def calentar(self, corr, cap, cand, cache, cu, sin) -> int:
@@ -355,7 +374,8 @@ class CapturaArbol:
 # --- contadores (hilo escritor) ---------------------------------------------------
 CLAVES = ("pasos", "emitidos", "primer", "hojas_eval_cambio", "hojas_acept_cambio",
           "hojas_eval_igual", "hojas_acept_igual", "pos_cadena", "pos_bono",
-          "hojas_fuera", "hojas_sin_padre", "corr_1", "corr_2", "corr_otro",
+          "hojas_fuera", "hojas_sin_padre", "hojas_cierre", "hojas_sin_corr",
+          "pasos_arbol_t", "corr_1", "corr_2", "corr_otro",
           "crudo_1", "crudo_2", "crudo_otro")
 _cuentas: dict = collections.defaultdict(collections.Counter)
 _candado = threading.Lock()
@@ -401,6 +421,12 @@ def contar(filas: dict) -> dict:
             c["hojas_fuera"] += int(((horig == F.HOJA_FUERA) & sel[:, None]).sum())
             c["hojas_sin_padre"] += int(((horig == F.HOJA_SIN_PADRE)
                                          & sel[:, None]).sum())
+            c["hojas_cierre"] += int(((horig == F.HOJA_CIERRE) & sel[:, None]).sum())
+            c["hojas_sin_corr"] += int(((horig == F.HOJA_SIN_CORRESPONDENCIA)
+                                        & sel[:, None]).sum())
+            # pasos con alguna hoja verificada y temperatura > 0
+            c["pasos_arbol_t"] += int((sel & (temp > 0)
+                                       & (horig != F.HOJA_SIN).any(1)).sum())
             # puesto del emitido en el camino (fila recorrida de cada posicion)
             r, j = np.nonzero(cam)
             if len(r):
@@ -438,7 +464,10 @@ def linea(acum: dict) -> str:
             f"cambiarlo {c.get('hojas_eval_igual', 0)}/{c.get('hojas_acept_igual', 0)}"
             f"; posiciones cadena {c.get('pos_cadena', 0)}, bono de hoja "
             f"{c.get('pos_bono', 0)}, fuera de camino con padre "
-            f"{c.get('hojas_fuera', 0)}, sin padre {c.get('hojas_sin_padre', 0)}; "
+            f"{c.get('hojas_fuera', 0)}, sin padre {c.get('hojas_sin_padre', 0)}, "
+            f"cierre {c.get('hojas_cierre', 0)}, sin correspondencia "
+            f"{c.get('hojas_sin_corr', 0)}; pasos con arbol y T > 0 "
+            f"{c.get('pasos_arbol_t', 0)}; "
             f"puesto del emitido corregido 1/2/otro {c.get('corr_1', 0)}/"
             f"{c.get('corr_2', 0)}/{c.get('corr_otro', 0)}, crudo "
             f"{c.get('crudo_1', 0)}/{c.get('crudo_2', 0)}/{c.get('crudo_otro', 0)}")

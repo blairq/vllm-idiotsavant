@@ -306,8 +306,12 @@ CAMPOS = {
 # aceptada (origen BONO) la captura ya puso en ``idx[j]`` la hoja y en ``s``, ``x``,
 # ``g`` y ``lp`` de j + 1 su fila, y ``origen[j + 1]`` = BONO: el camino de la fila
 # es el emitido. Las de origen FUERA (padre aceptado, hoja no) y SIN_PADRE quedan
-# solo en ``*_hoja``.
+# solo en ``*_hoja``. CIERRE: la posicion real de la hoja cierra un grupo de 4 de QSA
+# (``aceptar`` no la acepta; no se entrena). SIN_CORRESPONDENCIA: la fila de hoja del
+# paso no es la capturada al proponer (token distinto o fuera de los 16): no se usa y
+# se cuenta (``[Q4 VIVO ARBOL]``).
 HOJA_SIN, HOJA_BONO, HOJA_FUERA, HOJA_SIN_PADRE = 0, 1, 2, 3  # hoja_origen
+HOJA_CIERRE, HOJA_SIN_CORRESPONDENCIA = 4, 5
 ORIGEN_CADENA, ORIGEN_BONO = 0, 1                             # origen
 CAMPOS_ARBOL = {
     "hoja_idx": ((P,), np.dtype("i1")),       # indice de la hoja en cand[j] (-1)

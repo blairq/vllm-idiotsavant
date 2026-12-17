@@ -256,14 +256,19 @@ def revisar_vivo_arbol_texto(texto: str) -> tuple[bool, str]:
     """Al final de la prueba del modelo con la capa y el arbol: la ultima linea
     ``[Q4 VIVO ARBOL]`` (contadores por version de la capa de lo capturado) y los
     errores de la captura (``KeyError``, avisos ``corrector captura: ...Error``).
-    Bien si hay linea, con hojas evaluadas, y ningun error."""
+    Bien si hay linea, ningun error, ninguna hoja sin correspondencia (la fila de
+    hoja del paso distinta de la capturada al proponer) y, si hubo pasos con arbol
+    y temperatura > 0, alguna hoja evaluada (sumado sobre las versiones)."""
     lineas = _VIVO_ARBOL.findall(texto)
     errores = len(_ERRORES_CAPA.findall(texto))
     ultima = lineas[-1] if lineas else ""
-    evaluadas = re.findall(r"cambiando el orden (\d+)/\d+, sin cambiarlo (\d+)/",
-                           ultima)
-    hay_hojas = any(int(a) + int(b) > 0 for a, b in evaluadas)
-    ok = bool(lineas) and hay_hojas and errores == 0
+    evaluadas = sum(int(a) + int(b) for a, b in re.findall(
+        r"cambiando el orden (\d+)/\d+, sin cambiarlo (\d+)/", ultima))
+    sin_corr = sum(int(x) for x in re.findall(r"sin correspondencia (\d+)", ultima))
+    arbol_t = sum(int(x) for x in re.findall(r"pasos con arbol y T > 0 (\d+)",
+                                             ultima))
+    ok = (bool(lineas) and errores == 0 and sin_corr == 0
+          and not (arbol_t > 0 and evaluadas == 0))
     return ok, (f"vivo arbol {'ok ' if ok else 'MAL'} lineas {len(lineas)}, errores "
                 f"de la captura {errores}; " + (ultima or "sin linea [Q4 VIVO ARBOL]"))
 

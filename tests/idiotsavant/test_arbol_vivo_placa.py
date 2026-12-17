@@ -12,14 +12,15 @@ block is assembled as the writer thread does.
 
 * ``test_tree_capture_on_gpu[residuo]`` (residual acceptance: a greedy request does
   not evaluate its leaf): leaf accepted at node 1 (T > 0, bonus row swapped in),
-  leaf at the cut rejected (evaluated) plus a leaf before the cut, cut at a node
+  leaf at the cut rejected (evaluated) plus a leaf before the cut whose step row
+  carries another token than the proposed one (no correspondence), cut at a node
   with no leaf (the leaf hangs below: no parent), and a greedy request whose leaf
   sits at the cut (not evaluated).
 * ``test_tree_capture_on_gpu[greedy]`` (greedy tree acceptance, all requests
-  evaluate): whole chain accepted, a leaf at the cut dropped by the QSA group close,
-  a leaf at the cut rejected (evaluated) plus one before it, and a greedy request
-  with its leaf accepted at node 0. Greedy and T > 0 requests share the step in
-  both cases.
+  evaluate): whole chain accepted, a leaf at the cut dropped by the QSA group close
+  (origin CIERRE, never FUERA), a leaf at the cut rejected (evaluated) plus one
+  before it at a closing position (CIERRE), and a greedy request with its leaf
+  accepted at node 0. Greedy and T > 0 requests share the step in both cases.
 
 Checked per request: leaf index / token / origin / evaluated flag, the leaf row
 (``lp_hoja``, ``s_hoja``, ``x_hoja``, ``g_hoja``) at the position after its node,
@@ -76,6 +77,8 @@ CASOS = {
     "greedy": {0: ((), 7, 0, 0), 2: ((2,), 2, 0, 0), 1: ((0, 1), 1, 0, 2),
                3: ((0,), 0, 1, 1)},
 }
+# (slot, node): the step's leaf row carries a token other than the proposed one
+OTRO_TOKEN = {"residuo": {(2, 0)}, "greedy": set()}
 
 
 def _cpu(t):
@@ -90,10 +93,18 @@ def _preparar(tmp_path, monkeypatch, seed):
     return c
 
 
-def _esperado_origen(j, tau, acepta):
+def _esperado_origen(j, tau, acepta, base, otro=False):
+    if otro:
+        return F.HOJA_SIN_CORRESPONDENCIA
+    if (base + j + 2) % arbol_q4.RATIO == 0:    # the leaf's real position closes
+        return F.HOJA_CIERRE
     if acepta and j == tau:
         return F.HOJA_BONO
     return F.HOJA_FUERA if j <= tau else F.HOJA_SIN_PADRE
+
+
+NOMBRE = {F.HOJA_BONO: "bono", F.HOJA_FUERA: "fuera", F.HOJA_SIN_PADRE: "sin_padre",
+          F.HOJA_CIERRE: "cierre", F.HOJA_SIN_CORRESPONDENCIA: "sin_corr"}
 
 
 @pytest.mark.parametrize("caso", ["residuo", "greedy"])
@@ -106,7 +117,7 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
     spec, vivo, cand, scores = TE._paso(143, dev=DEV)
     vivo.grupo_req[:] = opciones.VIVO
     c.aplicar(spec, vivo, cand, scores, 4)
-    casos = CASOS[caso]
+    casos, otros_tok = CASOS[caso], OTRO_TOKEN[caso]
     g = torch.Generator().manual_seed(144)
     cand3 = _cpu(spec._q4_vivo["cand"]).long()          # [b, P, K]
     draft = _cpu(spec.draft_tokens).long()               # [b, P]
@@ -144,6 +155,8 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
         for t in range(1, T):
             j = int(padre[b, t])
             tokens[b, t] = draft[b, t - 1] if j == t - 1 else alt[sl, j]
+            if j != t - 1 and (sl, j) in otros_tok:
+                tokens[b, t] = (alt[sl, j] + 1) % TE.V
         num[b] = tau + 1 + ac
         acepta[b] = bool(ac)
         pos[b] = base + torch.arange(T)
@@ -176,7 +189,8 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
         assert filas[k].dtype == F.CAMPOS_ARBOL[k][1], k
 
     s_srv, xs, gs = _cpu(c.s_srv), _cpu(c.x), _cpu(c.g)
-    esperado = {"bono": 0, "fuera": 0, "sin_padre": 0, "eval": 0, "eval_ac": 0}
+    esperado = {"bono": 0, "fuera": 0, "sin_padre": 0, "cierre": 0, "sin_corr": 0,
+                "eval": 0, "eval_ac": 0, "arbol_t": 0}
     for b, sl in enumerate(IDX):
         hojas, tau, ac, base = casos[sl]
         cad = T - len(hojas)
@@ -192,16 +206,16 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
             L = next(t for t in range(cad, T) if int(padre[b, t]) == j)
             assert filas["hoja_idx"][b, j] == kh
             assert filas["hoja_tok"][b, j] == alt[sl, j]
-            orig = _esperado_origen(j, tau, ac)
+            otro = (sl, j) in otros_tok
+            orig = _esperado_origen(j, tau, ac, base, otro)
             assert filas["hoja_origen"][b, j] == orig, (nombre, j)
             cierra = (base + tau + 2) % arbol_q4.RATIO == 0
-            ev = (j == tau and not cierra and tau < cad - 1
+            ev = (j == tau and not cierra and tau < cad - 1 and not otro
                   and not (residuo and float(temp[sl]) == 0))
             assert bool(filas["hoja_eval"][b, j]) == ev, (nombre, j)
             esperado["eval"] += ev
             esperado["eval_ac"] += ev and orig == F.HOJA_BONO
-            esperado[{F.HOJA_BONO: "bono", F.HOJA_FUERA: "fuera",
-                      F.HOJA_SIN_PADRE: "sin_padre"}[orig]] += 1
+            esperado[NOMBRE[orig]] += 1
             # the leaf row: Qwen4 log p of row L and the draft row with prev = leaf
             lp_h = _cpu(ls[b * T + L, cache[sl, q]]).float().numpy()
             np.testing.assert_allclose(filas["lp_hoja"][b, q], lp_h, atol=2e-5,
@@ -218,7 +232,10 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
             else:
                 assert filas["idx"][b, j] == idx_cad[j]
         # chain rows: log p at its own position; no other row of the step there
-        bonos = {j + 1 for j in hojas if _esperado_origen(j, tau, ac) == F.HOJA_BONO}
+        esperado["arbol_t"] += bool(hojas) and float(temp[sl]) > 0
+        bonos = {j + 1 for j in hojas
+                 if _esperado_origen(j, tau, ac, base, (sl, j) in otros_tok)
+                 == F.HOJA_BONO}
         for p in range(P):
             if p in bonos:
                 continue
@@ -240,6 +257,9 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
     assert cuenta["pos_bono"] == esperado["bono"]
     assert cuenta["hojas_fuera"] == esperado["fuera"]
     assert cuenta["hojas_sin_padre"] == esperado["sin_padre"]
+    assert cuenta["hojas_cierre"] == esperado["cierre"]
+    assert cuenta["hojas_sin_corr"] == esperado["sin_corr"]
+    assert cuenta["pasos_arbol_t"] == esperado["arbol_t"]
     assert cuenta["hojas_eval_cambio"] + cuenta["hojas_eval_igual"] == esperado["eval"]
     assert (cuenta["hojas_acept_cambio"] + cuenta["hojas_acept_igual"]
             == esperado["eval_ac"])
@@ -255,11 +275,14 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
     o = CV.origenes(d)
     assert o["bono"] == esperado["bono"] and o["fuera"] == esperado["fuera"]
     assert o["sin_padre"] == esperado["sin_padre"]
+    assert o["cierre"] == esperado["cierre"]
+    assert o["sin_correspondencia"] == esperado["sin_corr"]
     df, solo = CV.fuera_de_camino(d)
     assert len(df["meta"]) == esperado["fuera"] and solo.sum() == esperado["fuera"]
     pf, _ = CV.posiciones(df, solo=solo)
     usables = sum(1 for b, sl in enumerate(IDX) for j in casos[sl][0]
-                  if _esperado_origen(j, casos[sl][1], casos[sl][2]) == F.HOJA_FUERA
+                  if _esperado_origen(j, casos[sl][1], casos[sl][2], casos[sl][3],
+                                      (sl, j) in otros_tok) == F.HOJA_FUERA
                   and float(temp[sl]) > 0)
     assert len(pf["p"]) == usables
     for i, (r, j) in enumerate(zip(*np.nonzero(solo), strict=True)):

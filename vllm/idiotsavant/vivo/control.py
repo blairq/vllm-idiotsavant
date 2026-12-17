@@ -634,7 +634,10 @@ class Vivo:
         arbol = None
         if arbol_vivo.en_arbol():
             # paso con arbol: las filas de hoja van a ``lp_hoja`` (arbol_vivo)
-            arbol = arbol_vivo.pasos_rechazo(req_state, paso)
+            from vllm.idiotsavant.arbol_runner_q4 import _Tramo
+
+            with _Tramo("vivo_arbol"):
+                arbol = arbol_vivo.pasos_rechazo(req_state, paso)
             if arbol is None or self.corr.cap.arbol is None:
                 return
         if self.corr.kernels and self.corr.cap.rechazo_vocab(x, cu, req_state, paso,
