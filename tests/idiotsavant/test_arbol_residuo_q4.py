@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Hoja contra el residuo del bloque, con temperatura (``VLLM_Q4_ARBOL_RESIDUO``,
+DECISIONES 81, etapa T2), en la placa.
+
+Que garantiza:
+
+- La cadena cortada con -1 en las filas de hoja: ``rejection_sample`` de upstream
+  (bloque) sobre las T filas del paso da lo mismo, bit a bit, que sobre solo las c
+  filas de la cadena de cada pedido (c de 1 a 8, uno greedy).
+- Exactitud en distribucion de todo el camino (SK-101 con la regla medible, el
+  sorteo de la hoja, el bloque de upstream y el paso de rechazo recursivo de
+  ``residuo_q4.aceptar_residuo``) con un modelo de Markov chico (8 tokens, p y q por
+  token anterior; q es la distribucion de la que sale el borrador): 204.800 pasos por
+  caso, y la distribucion conjunta de los tokens emitidos (1.o-3.o, 4.o-5.o y
+  6.o-7.o; despues del paso se sigue con p) contra la exacta, con chi cuadrado
+  (celdas con esperado < 5 juntas): pasa con p-valor > 1e-4. Casos: p = q (el bloque
+  acepta todo: el largo de la cadena es lo que se mide) y p != q (cortes y hojas), con
+  la forma de SK-101 medible (el largo K cambia con X<=3 y la aceptacion pasa del nodo
+  4) y con la forma fija [0, 1] (calibracion). Controles negativos, que la prueba
+  tiene que ver (p-valor < 1e-6): la hoja colgada solo si el sorteo de la hoja es el
+  mejor alternativo (p != q) y el largo de la cadena segun la probabilidad del propio
+  nodo 6 (p = q).
+
+Como correr (por el panel, con la placa libre):
+    .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
+        tests/idiotsavant/test_arbol_residuo_q4.py --fondo
+"""
+
+import pytest
+import torch
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="necesita GPU")
+
+DEV = "cuda"
+T = 8
+K = 7
+V = 8
+
+
+def _mods():
+    from vllm.idiotsavant import arbol_q4, arbol_runner_q4, residuo_q4
+    from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils as rsu
+
+    return arbol_q4, arbol_runner_q4, residuo_q4, rsu
+
+
+def test_cadena_cortada_igual_a_upstream_con_c_filas():
+    _, _, _, rsu = _mods()
+    g = torch.Generator().manual_seed(1001)
+    R, Vb = 48, 64
+    c = torch.randint(1, T + 1, (R,), generator=g)
+    c[0], c[1] = 1, T
+    temp = (torch.rand(R, generator=g) + 0.4).float()
+    temp[2] = 0.0
+    seeds = torch.randint(0, 2**40, (R,), generator=g)
+    base = torch.randint(100, 9000, (R,), generator=g)
+    logits = torch.randn(R * T, Vb, generator=g) * 2
+    dl = torch.randn(R, K, Vb, generator=g) * 2
+    tok = torch.randint(0, Vb, (R, T), generator=g)
+    # que el bloque acepte a veces: el borrador = el argmax del objetivo en la mitad
+    tgt = (logits.view(R, T, Vb)).argmax(-1)
+    mitad = torch.rand(R, T, generator=g) < 0.6
+    tok[:, 1:] = torch.where(mitad[:, 1:], tgt[:, :-1], tok[:, 1:])
+    f = torch.arange(T)
+    pad = torch.where(f[None] < c[:, None], tok, torch.full_like(tok, -1))
+    slots = torch.arange(R, dtype=torch.int32)
+
+    def correr(filas, n):
+        cu = torch.cat([torch.zeros(1, dtype=torch.long), n.cumsum(0)])
+        exp = torch.repeat_interleave(slots, n)
+        local = torch.cat([torch.arange(int(k)) for k in n])
+        pos = torch.cat([base[r] + torch.arange(int(n[r])) for r in range(R)])
+        return rsu.rejection_sample(
+            logits[filas].to(DEV).contiguous(), dl.to(DEV).contiguous(),
+            pad.reshape(-1)[filas].to(DEV).contiguous(), cu.to(DEV), pos.to(DEV),
+            slots.to(DEV), exp.to(DEV), local.to(DEV), temp.to(DEV), seeds.to(DEV),
+            K, use_block_verification=True)
+
+    todas = torch.arange(R * T)
+    s1, n1 = correr(todas, torch.full((R,), T))
+    compactas = torch.cat([r * T + torch.arange(int(c[r])) for r in range(R)])
+    s2, n2 = correr(compactas, c)
+    s1, n1, s2, n2 = s1.cpu(), n1.cpu(), s2.cpu(), n2.cpu()
+    assert torch.equal(n1, n2)
+    for r in range(R):
+        k = int(n1[r])
+        assert s1[r, :k].tolist() == s2[r, :k].tolist(), r
+    assert int((n1 > 1).sum()) > R // 4  # se acepto algo
+
+
+# ───────────────────────── exactitud en distribucion ─────────────────────────
+
+A0 = 3  # token de la raiz
+LOTE = 4096
+VUELTAS = 50  # 204.800 pasos
+
+
+def _tablas(regimen: str):
+    g = torch.Generator().manual_seed(77)
+    lq = torch.log_softmax(torch.randn(V, V, generator=g) * 1.2, -1)
+    if regimen == "p=q":
+        return lq.clone(), lq
+    lp = torch.log_softmax(lq + torch.randn(V, V, generator=g) * 0.9, -1)
+    return lp, lq
+
+
+def _forma_control(regla, aq, Q, X, alt):
+    """Formas por pedido de los controles (en Python): ``fija`` [0, 1];
+    ``p2_realizado``: hoja en 0 solo si su sorteo es el mejor alternativo del paso 0;
+    ``f_cola``: [0, 1] (cadena de 5) si q(X_6) < 0,3, si no la cadena de 7."""
+    i01 = aq.FORMAS.index((0, 1))
+    i0 = aq.FORMAS.index((0,))
+    R = X.shape[0]
+    if regla == "fija":
+        return torch.full((R,), i01, dtype=torch.int32, device=DEV)
+    if regla == "p2_realizado":
+        q0 = Q[X[:, 0]].clone()  # paso 0: de la raiz
+        q0.scatter_(1, X[:, 1:2], -1.0)
+        mejor = q0.argmax(1)
+        return torch.where(alt[:, 0] == mejor, i0, 0).to(torch.int32)
+    if regla == "f_cola":
+        p6 = Q[X[:, 5]].gather(1, X[:, 6:7]).squeeze(1)
+        return torch.where(p6 < 0.3, i01, 0).to(torch.int32)
+    raise ValueError(regla)
+
+
+def _paso(regla, lp, lq, gen, aq, ar, rq, rsu, semilla0):
+    """Un lote de LOTE pasos: los tokens emitidos [LOTE, 7] (completados con p)."""
+    R = LOTE
+    P, Q = lp.exp().to(DEV), lq.exp().to(DEV)
+    lpd, lqd = lp.to(DEV), lq.to(DEV)
+    X = torch.empty(R, T, dtype=torch.long, device=DEV)  # X[:, 0] = raiz
+    X[:, 0] = A0
+    for s in range(1, T):
+        X[:, s] = torch.multinomial(Q[X[:, s - 1]], 1, generator=gen).squeeze(1)
+    sc = lqd[X[:, :K]].contiguous()  # [R, K, V]: paso s de la fila s
+    cand = torch.arange(V, device=DEV).repeat(R, K, 1).contiguous()
+    draft = X[:, 1:].contiguous()
+    idx = torch.arange(R, dtype=torch.int32, device=DEV)
+    base = torch.randint(100, 9000, (R,), generator=gen, device=DEV).to(torch.int32)
+    temp = torch.ones(R, device=DEV)
+    seeds = torch.arange(R, device=DEV, dtype=torch.long) + semilla0
+    tab = aq.tablas_formas(DEV)
+    alt = torch.zeros(R, K, dtype=torch.long, device=DEV)
+    forma = torch.zeros(R, dtype=torch.int32, device=DEV)
+    banda = torch.zeros(R, 2 * K, dtype=torch.int32, device=DEV)
+    centro = (torch.arange(aq.NB, dtype=torch.float32, device=DEV) + 0.5) / aq.NB
+    F = centro.repeat(K, 1).contiguous()
+    ar.elegir_forma(sc, cand, draft, idx, base, temp, F, F.clone(), tab["hojas"], alt,
+                    forma, banda, medible=True)
+    rq.sortear_hojas(sc, cand, draft, idx, base, temp, seeds, alt)
+    if regla != "medible":
+        forma = _forma_control(regla, aq, Q, X, alt)
+    padre = tab["padre"][forma.long()].contiguous()  # [R, T]
+    f = torch.arange(T, device=DEV)
+    cadena = (padre == f - 1) | (f == 0)
+    hoja_tok = alt.gather(1, padre.long().clamp(0, K - 1))
+    tok = torch.where(cadena, X, hoja_tok)  # cadena primero, hojas al final
+    logits = lpd[tok].reshape(R * T, V).contiguous()
+    pos = (base.long()[:, None] + f).reshape(-1).contiguous()
+    exp = idx.repeat_interleave(T)
+    local = f.repeat(R)
+    cu = torch.arange(R + 1, device=DEV) * T
+    args = (exp, local, temp, seeds, K)
+    sampled, num, _, desc = rq.aceptar_residuo(
+        rsu.rejection_sample, logits, lqd[X[:, :K]].contiguous(), tok.reshape(-1),
+        cu, pos, idx, padre, T, args, {"use_block_verification": True})
+    out = torch.empty(R, 7, dtype=torch.long, device=DEV)
+    n = num.long()
+    for j in range(7):
+        prev = out[:, j - 1] if j else torch.full((R,), A0, device=DEV)
+        sig = torch.multinomial(P[prev], 1, generator=gen).squeeze(1)
+        out[:, j] = torch.where(j < n, sampled[:, min(j, sampled.shape[1] - 1)].long(),
+                                sig)
+    return out, int(desc), forma
+
+
+def _chi2(cuentas: torch.Tensor, prob: torch.Tensor) -> float:
+    n = cuentas.sum()
+    esp = prob * n
+    chicas = esp < 5
+    c = torch.cat([cuentas[~chicas], cuentas[chicas].sum()[None]])
+    e = torch.cat([esp[~chicas], esp[chicas].sum()[None]])
+    keep = e > 0
+    x2 = (((c - e) ** 2) / e)[keep].sum()
+    gl = int(keep.sum()) - 1
+    return float(torch.special.gammaincc(torch.tensor(gl / 2, dtype=torch.float64),
+                                         x2.double() / 2))
+
+
+def _exactas(lp):
+    P = lp.double().exp()
+    pi = torch.zeros(V, dtype=torch.float64)
+    pi[A0] = 1
+    marg = [pi]
+    for _ in range(7):
+        marg.append(marg[-1] @ P)
+    tri = (marg[0][:, None, None, None] * P[:, :, None, None]
+           * P[None, :, :, None] * P[None, None, :, :]).sum(0).reshape(-1)
+    par45 = (marg[4][:, None] * P).reshape(-1)  # (t4, t5): t4 ~ marg[4]
+    par67 = (marg[6][:, None] * P).reshape(-1)
+    return tri, par45, par67
+
+
+@pytest.mark.parametrize("regimen,regla,pasa", [
+    ("p=q", "medible", True),
+    ("p=q", "fija", True),
+    ("p=q", "f_cola", False),
+    ("p!=q", "medible", True),
+    ("p!=q", "fija", True),
+    ("p!=q", "p2_realizado", False),
+])
+def test_exacto_en_distribucion(regimen, regla, pasa):
+    aq, ar, rq, rsu = _mods()
+    lp, lq = _tablas(regimen)
+    gen = torch.Generator(device=DEV).manual_seed(4242)
+    c3 = torch.zeros(V ** 3, dtype=torch.float64)
+    c45 = torch.zeros(V * V, dtype=torch.float64)
+    c67 = torch.zeros(V * V, dtype=torch.float64)
+    descartadas = 0
+    formas = set()
+    for v in range(VUELTAS):
+        out, desc, forma = _paso(regla, lp, lq, gen, aq, ar, rq, rsu,
+                                 1_000_003 * (v + 1))
+        descartadas += desc
+        formas.update(forma.unique().tolist())
+        o = out.cpu()
+        c3 += torch.bincount(o[:, 0] * V * V + o[:, 1] * V + o[:, 2],
+                             minlength=V ** 3).double()
+        c45 += torch.bincount(o[:, 3] * V + o[:, 4], minlength=V * V).double()
+        c67 += torch.bincount(o[:, 5] * V + o[:, 6], minlength=V * V).double()
+    tri, p45, p67 = _exactas(lp)
+    pv = min(_chi2(c3, tri), _chi2(c45, p45), _chi2(c67, p67))
+    print(f"{regimen} {regla}: p-valor minimo {pv:.3g}, formas {sorted(formas)}, "
+          f"descartadas por cierre {descartadas}")
+    if regla == "medible":
+        assert len(formas) > 2  # el largo y las hojas cambian con X<=3
+    if pasa:
+        assert pv > 1e-4, (regimen, regla, pv)
+    else:
+        assert pv < 1e-6, (regimen, regla, pv)

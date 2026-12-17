@@ -2269,6 +2269,16 @@ def fila_de_referencia(registro: pathlib.Path, clave: str) -> dict:
 CORTADO = "~cortado"  # sufijo del hash de una generacion cortada por el tope
 
 
+def _aceptacion(fila: dict) -> str:
+    """La regla de aceptacion con muestreo de una fila, por su ``modo``."""
+    modo = str(fila.get("modo") or "").split("+")
+    if "aceptar_coincidencia" in modo:
+        return "coincidencia"
+    if "arbol_residuo" in modo:
+        return "residuo"
+    return "bloque"
+
+
 def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     """Fila ``igual-que``: mismos textos generados (hash de prosa y de codigo) y la
     misma consistencia que la corrida de referencia; MAL si algo difiere. Un hash de
@@ -2300,6 +2310,13 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
         if not (b or tb):
             panel.anotar(f"igual-que    --  {c:8s} sin referencia (la fila "
                          f"{ref.get('fecha')} no tiene este caso): {ta or a}")
+            continue
+        if c == "opencode" and _aceptacion(fila) != _aceptacion(ref):
+            # con sorteo, el texto depende de la regla de aceptacion (misma ley,
+            # otra muestra): bloque, coincidencia y hoja contra el residuo no se
+            # comparan entre si
+            panel.anotar(f"igual-que    --  {c:8s} sin comparar: aceptacion "
+                         f"{_aceptacion(fila)} contra {_aceptacion(ref)}: {ta or a}")
             continue
         if c != "opencode" and (CORTADO in a or CORTADO in b):
             igual, texto = False, f"{a} (ref {b}) cortado, sin comparar"

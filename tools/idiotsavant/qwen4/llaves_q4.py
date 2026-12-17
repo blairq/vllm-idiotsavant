@@ -380,6 +380,15 @@ LLAVES = (
           "bloque: no es para produccion",
           "llave_arbol_q4.revisar_arbol", ("log", "panel"),
           pide=("arbol",), modos=("dflash",), excluye=("vivo",)),
+    Llave("--arbol-residuo", "VLLM_Q4_ARBOL_RESIDUO", "arbol_residuo",
+          "servir con VLLM_Q4_ARBOL_RESIDUO=1 (desactivada por defecto; etapa T2 de la "
+          "fila 81; prende --arbol-forma): con temperatura, la cadena por el bloque de "
+          "upstream y la hoja del nodo de corte contra el residuo del bloque (un paso "
+          "de rechazo recursivo), SK-101 con la regla medible y la hoja sorteada de "
+          "q'. En greedy, lo mismo que --arbol-forma (mismos hashes que la cadena)",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"),
+          pide=("arbol_forma", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
+          modos=("dflash",), excluye=("aceptar_coincidencia", "arbol_hojas", "vivo")),
     Llave("--arbol-sin-aceptar", "VLLM_Q4_ARBOL_SIN_ACEPTAR", "arbol_sin_aceptar",
           "diagnostico: servir con VLLM_Q4_ARBOL_SIN_ACEPTAR=1 (las hojas de "
           "--arbol-hojas se calculan y escriben su KV y su anillo, pero ninguna se "

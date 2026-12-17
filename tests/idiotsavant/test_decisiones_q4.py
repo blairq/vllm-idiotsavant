@@ -806,12 +806,22 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     pen = (RAIZ / "vllm" / "v1" / "worker" / "gpu" / "sample" / "penalties.py"
            ).read_text()
     assert "arbol" not in pen
+    # T2 (17-12): la hoja contra el residuo del bloque, desactivada por defecto; la
+    # cadena sigue por el bloque de upstream (sin tocar); SK-101 con la regla medible
+    assert 'RESIDUO = os.environ.get("VLLM_Q4_ARBOL_RESIDUO", "0") == "1"' in runner
+    for s in ("aceptar_coincidencia", "vivo"):
+        assert s in llaves["arbol_residuo"].excluye, s
+    assert "arbol_forma" in llaves["arbol_residuo"].pide
+    assert "medible=RESIDUO" in _cuerpo(runner, "_elegir_forma")
+    rsu = (RAIZ / "vllm" / "v1" / "worker" / "gpu" / "spec_decode"
+           / "rejection_sampler_utils.py").read_text()
+    assert "residuo_q4" not in rsu and "arbol" not in rsu
 
 
 def _hojas_piden_la_suelta():
     llaves = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
     for s in ("arbol_hojas", "arbol_sin_aceptar", "arbol_espejo", "arbol_forma",
-              "arbol_forma_recalibrar"):
+              "arbol_forma_recalibrar", "arbol_residuo"):
         assert "gdn_suelta_sk71" in llaves[s].pide, s
     assert "gdn_suelta_sk71" not in llaves["arbol"].pide
     gdn = (RAIZ / "vllm" / "idiotsavant" / "gdn_sk70_q4.py").read_text()

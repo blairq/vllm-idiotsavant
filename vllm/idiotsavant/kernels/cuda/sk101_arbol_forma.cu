@@ -31,6 +31,14 @@
 //
 // y una forma con una hoja j en cierre de grupo de QSA ((base + j + 2) % 4 == 0) no se elige. La
 // mayor gana; en empate, la de indice menor (la 0 es la cadena). Escribe forma[sl].
+//
+// ``medible`` != 0 (VLLM_Q4_ARBOL_RESIDUO, etapa T2) y temperatura > 0: la verificacion p/q del
+// bloque se sesga si un nodo entra o sale segun su propio token sorteado o si la hoja cuelga
+// segun la suya. Entonces la decision usa solo X_1..X_3 y las distribuciones q_1..q_4: f de los
+// pasos 0..2 con p1 realizado, f del paso 3 con el tramo de m1 = max de q, f de los pasos 4..
+// con el promedio de la tabla de su posicion, y g con el tramo de m2 / (1 - m1) de la
+// distribucion (segundo maximo), no del alternativo. La banda de f escrita sigue siendo la de
+// p1 realizado (la cuenta de SK-102 calibra F con ella); la de g, la de m2 / (1 - m1).
 
 #define KMAX 32
 
@@ -38,7 +46,7 @@ extern "C" __global__ void __launch_bounds__(32)
 sk101_arbol_forma(const float* scores, const long long* cand, const long long* draft,
                   const int* idx, const int* ncomp, const float* temp, const float* F,
                   const float* G,
-                  const int* hojas, int S, int K, int TK, int NB,
+                  const int* hojas, int S, int K, int TK, int NB, int medible,
                   long long* alt, int* forma, int* banda)
 {
     __shared__ float fs[KMAX];
@@ -92,8 +100,37 @@ sk101_arbol_forma(const float* scores, const long long* cand, const long long* d
             q = fminf(1.f, 1.f / otros);
         }
         const int b1 = min(static_cast<int>(p1 * NB), NB - 1);
-        const int b2 = min(static_cast<int>(q * NB), NB - 1);
-        fs[s] = F[s * NB + b1];
+        int b2 = min(static_cast<int>(q * NB), NB - 1);
+        float fv = F[s * NB + b1];
+        if (medible && temp[sl] > 0.f) {
+            // [residuo] regla medible: nada de lo sorteado en el paso s >= 3 ni de la
+            // hoja. Paso 3 (nodo 4): tramo de m1 = max de q; pasos 4.. (cola): promedio
+            // de la tabla de la posicion; g: tramo de m2 / (1 - m1) de la distribucion
+            // (segundo maximo), no del alternativo realizado
+            int i1 = -1;
+            for (int i = 0; i < TK; ++i)
+                if (sc[i] > -INFINITY && (i1 < 0 || sc[i] > sc[i1])) i1 = i;
+            int i2 = -1;
+            for (int i = 0; i < TK; ++i)
+                if (i != i1 && sc[i] > -INFINITY && (i2 < 0 || sc[i] > sc[i2])) i2 = i;
+            float qm = 0.f;
+            if (i2 >= 0) {
+                float otros = 0.f;
+                for (int i = 0; i < TK; ++i)
+                    if (i != i1 && sc[i] > -INFINITY) otros += __expf((sc[i] - sc[i2]) * inv);
+                qm = fminf(1.f, 1.f / otros);
+            }
+            b2 = min(static_cast<int>(qm * NB), NB - 1);
+            if (s == 3) {
+                const float m1 = suma > 0.f ? 1.f / suma : 0.f;
+                fv = F[s * NB + min(static_cast<int>(m1 * NB), NB - 1)];
+            } else if (s > 3) {
+                float acc = 0.f;
+                for (int b = 0; b < NB; ++b) acc = __fadd_rn(acc, F[s * NB + b]);
+                fv = acc / NB;
+            }
+        }
+        fs[s] = fv;
         gs[s] = G[s * NB + b2];
         alt[static_cast<long long>(sl) * K + s] = a;
         banda[static_cast<long long>(sl) * 2 * K + s] = b1;
