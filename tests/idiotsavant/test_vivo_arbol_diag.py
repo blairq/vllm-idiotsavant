@@ -168,6 +168,38 @@ def test_tau_grid_rows_and_identity(tmp_path, capsys):
                      r"[0-9.]+; argmax de p en el puesto del borrador 1 ", out), out
 
 
+def test_sample_rows_are_written_whole(tmp_path, monkeypatch):
+    """``--muestra`` picks an answer row at T > 0 cut at j = 1 or 2 with the leaf
+    evaluated (accepted and not) and writes every field: META, the [P, K] fields
+    one line per position, x one per position and signal, p = exp(lp)."""
+    import csv
+
+    import candado_gpu
+
+    cap = tmp_path / "cap"
+    FMT.escribir_fragmento(cap, 1, _tree_fragment(600, 2, leaf_at_cut=True))
+    monkeypatch.setattr(candado_gpu, "datos", lambda *a: tmp_path / "datos")
+    monkeypatch.setattr(AD, "_tokenizador", lambda: None)
+    assert AD.main([str(cap), "--muestra"]) == 0
+    fr = FMT.leer_fragmento(cap / "000001")
+    for nombre, acept in (("hoja_aceptada", True), ("hoja_no_aceptada", False)):
+        ruta = tmp_path / "datos" / "t" / "adj" / f"arbol_muestra_cap_{nombre}.csv"
+        with ruta.open(newline="") as f:
+            filas = {r[0]: r[1:] for r in csv.reader(f)}
+        i = int(filas["#fila"][0])
+        assert fr["meta"]["temp"][i] > 0 and fr["meta"]["tramo"][i, 0] == RESPUESTA
+        corte = int(re.search(r"j = (\d)", filas["#eleccion"][0]).group(1))
+        assert corte in (1, 2) and fr["hoja_eval"][i, corte]
+        assert (fr["hoja_origen"][i, corte] == FMT.HOJA_BONO) == acept
+        assert all(f"meta.{k}" in filas for k in FMT.META.names)
+        for k in [*FMT.CAMPOS, *FMT.CAMPOS_ARBOL]:
+            assert any(c == k or c.startswith(f"{k}[") for c in filas), k
+        assert len(filas["cand[0]"]) == K
+        assert f"x[{P - 1}][{FMT.SENALES_VIVO[-1]}]" in filas
+        lp0 = fr["lp"][i, 0, 0]
+        assert filas["p[0]"][0] == f"{np.exp(lp0):.4f}"
+
+
 def test_filtered_signals_are_what_sk101_reads():
     """(c'): without draft filters or penalties the filtered signals equal the read
     ones; with a min_p that leaves only the top candidate, p1 / m1 are 1 where the

@@ -1115,6 +1115,136 @@ def rejilla_tau(raiz: pathlib.Path, taus) -> int:
     return malos
 
 
+MUESTRA_TRAMO = 1  # respuesta
+MUESTRA_CORTES = (1, 2)
+CAMPOS_TOKEN = ("cand", "emit", "hoja_tok")
+
+
+def _tokenizador():
+    """El tokenizador oficial (sin placa) o None con su fila."""
+    try:
+        import candado_gpu
+        from transformers import AutoTokenizer
+
+        return AutoTokenizer.from_pretrained(candado_gpu.datos() / "q4-tok-oficial",
+                                             trust_remote_code=True)
+    except Exception as e:  # noqa: BLE001 - la muestra sigue con los ids
+        _fila(f"muestra tokenizador no cargado ({type(e).__name__}: {e}); solo ids")
+        return None
+
+
+def _elegir_muestras(raiz: pathlib.Path) -> dict:
+    """{aceptada: (carpeta, fila, corte)}: la primera fila con T > 0, tramo
+    respuesta, corte de la cadena en j = 1 o 2 (j < nb) y la hoja de j evaluada, con
+    la hoja aceptada (True) y sin (False)."""
+    out: dict = {}
+    for dd in FMT.fragmentos(raiz):
+        fr = FMT.leer_fragmento(dd, x_otra_version=True)
+        if "hoja_tok" not in fr:
+            continue
+        m = fr["meta"]
+        hay_bono = (fr["hoja_origen"] == FMT.HOJA_BONO).any(1)
+        tau = np.minimum(np.clip(m["ns"].astype(np.int64) - 1 - hay_bono, 0, None),
+                         np.minimum(m["nb"].astype(np.int64), P))
+        for i in np.nonzero((m["temp"] > 0) & (m["tramo"][:, 0] == MUESTRA_TRAMO)
+                            & np.isin(tau, MUESTRA_CORTES)
+                            & (tau < m["nb"]))[0]:
+            c = int(tau[i])
+            if not fr["hoja_eval"][i, c]:
+                continue
+            acept = bool(fr["hoja_origen"][i, c] == FMT.HOJA_BONO)
+            out.setdefault(acept, (dd, int(i), c))
+        if len(out) == 2:
+            break
+    return out
+
+
+def _texto_token(tok, t: int) -> str:
+    return "" if t < 0 else tok.decode([int(t)])
+
+
+def escribir_muestra(dd: pathlib.Path, i: int, corte: int, ruta: pathlib.Path,
+                     tok) -> None:
+    """La fila ``i`` del fragmento ``dd`` entera en CSV: ``campo,valores``; los
+    [P, K] una linea por posicion; ``x`` y ``x_hoja`` una por posicion y senal."""
+    import csv
+
+    fr = FMT.leer_fragmento(dd, x_otra_version=True)
+    m = fr["meta"][i]
+    D = fr["x"].shape[-1]
+    nombres = (FMT.SENALES_VIVO if len(FMT.SENALES_VIVO) == D
+               else tuple(f"senal{k}" for k in range(D)))
+    acept = fr["hoja_origen"][i, corte] == FMT.HOJA_BONO
+
+    def num(v) -> str:
+        v = float(v)
+        return "nan" if np.isnan(v) else f"{v:.6g}"
+
+    with ruta.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["#captura", str(dd.parent)])
+        w.writerow(["#fragmento", dd.name])
+        w.writerow(["#fila", i])
+        w.writerow(["#eleccion", f"T > 0, tramo respuesta, corte de la cadena en "
+                    f"j = {corte}, hoja de j {corte} evaluada y "
+                    f"{'aceptada' if acept else 'no aceptada'}"])
+        w.writerow(["#formas", f"P {P}, K {K}, senales {D}"])
+        for k in FMT.META.names:
+            w.writerow([f"meta.{k}", *np.atleast_1d(m[k]).tolist()])
+        claves = [*FMT.CAMPOS, *(k for k in FMT.CAMPOS_ARBOL if k in fr),
+                  *(k for k in (FMT.CAMPO_IDX_CADENA, FMT.CAMPO_H) if k in fr)]
+        for k in claves:
+            a = fr[k][i]
+            if a.ndim == 3 and k in ("x", "x_hoja"):
+                for j in range(a.shape[0]):
+                    for s, nom in enumerate(nombres):
+                        w.writerow([f"{k}[{j}][{nom}]", *map(num, a[j, :, s])])
+            elif a.ndim == 2:
+                for j in range(a.shape[0]):
+                    w.writerow([f"{k}[{j}]", *(map(num, a[j]) if a.dtype.kind == "f"
+                                               else a[j].tolist())])
+                    if k in ("lp", "lp_hoja"):
+                        w.writerow([f"p{k[2:]}[{j}]",
+                                    *("nan" if np.isnan(x) else f"{np.exp(x):.4f}"
+                                      for x in a[j])])
+                    if k in CAMPOS_TOKEN and tok is not None:
+                        w.writerow([f"{k}_texto[{j}]",
+                                    *(_texto_token(tok, t) for t in a[j])])
+            else:
+                w.writerow([k, *(map(num, a) if a.dtype.kind == "f" else a.tolist())])
+                if k in CAMPOS_TOKEN and tok is not None:
+                    w.writerow([f"{k}_texto", *(_texto_token(tok, t) for t in a)])
+
+
+def muestra(raiz: pathlib.Path) -> int:
+    """``--muestra``: una fila con la hoja aceptada y otra sin, enteras en CSV en
+    ``datos/t/adj``."""
+    import candado_gpu
+
+    elegidas = _elegir_muestras(raiz)
+    if not elegidas:
+        _fila(f"{raiz.name} muestra MAL ninguna fila con T > 0, respuesta, corte en "
+              f"j = 1 o 2 y la hoja evaluada")
+        return 1
+    tok = _tokenizador()
+    adj = candado_gpu.datos() / "t" / "adj"
+    adj.mkdir(parents=True, exist_ok=True)
+    for acept in (True, False):
+        if acept not in elegidas:
+            _fila(f"{raiz.name} muestra sin fila con la hoja "
+                  f"{'aceptada' if acept else 'no aceptada'}")
+            continue
+        dd, i, c = elegidas[acept]
+        ruta = adj / (f"arbol_muestra_{raiz.name}_"
+                      f"{'hoja_aceptada' if acept else 'hoja_no_aceptada'}.csv")
+        escribir_muestra(dd, i, c, ruta, tok)
+        _fila(f"{raiz.name} muestra hoja {'aceptada' if acept else 'no aceptada'}: "
+              f"fragmento {dd.name} fila {i}, corte en j = {c}, tramo respuesta, "
+              f"T > 0; {sum(1 for _ in ruta.open())} lineas"
+              f"{'' if tok is not None else ' (sin textos)'} -> {ruta}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("carpetas", nargs="+")
@@ -1131,6 +1261,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--techo", action="store_true",
                     help="techo de una correccion sobre los 16 candidatos por tramo y "
                          "posicion")
+    ap.add_argument("--muestra", action="store_true",
+                    help="una fila de respuesta con corte en j = 1 o 2 y la hoja "
+                         "evaluada (aceptada y no), entera en CSV en datos/t/adj")
     a = ap.parse_args(argv)
     malos = 0
     for c in a.carpetas:
@@ -1139,6 +1272,9 @@ def main(argv: list[str] | None = None) -> int:
         if not frs:
             _fila(f"{raiz.name} MAL sin fragmentos en {raiz}")
             malos += 1
+            continue
+        if a.muestra:
+            malos += muestra(raiz)
             continue
         if a.tau or a.techo:
             if a.tau:
