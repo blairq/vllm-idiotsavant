@@ -58,7 +58,14 @@ biseccion de upstream.
 // PTX-FP _sk103_estad: aritmetica=163 conversion=1 comparacion=162
 // PTX-FP _sk103_sumexp: aritmetica=136 comparacion=30
 // PTX-FP _sk103_atipicos: aritmetica=208 conversion=33 comparacion=33
-// PTX-FP _sk103_resolver: aritmetica=179 conversion=5 comparacion=95
+``resolver`` crecio (17-12, 0e9fb4f513; antes 179 / 5 / 95) con la biseccion sobre
+todo el vocabulario: el bloque entero (exp, division, comparacion con el pivote,
+suma, minimo del bloque y su conteo) y los finitos compactados (lo mismo sobre 64),
+y una segunda copia del ``num_min_larger * min_larger`` de upstream; las 16
+conversiones nuevas son, por el codigo, la mascara (bool) y los conteos (uint32) a
+float de esas dos copias (no revisado instruccion por instruccion).
+
+// PTX-FP _sk103_resolver: aritmetica=490 conversion=21 comparacion=221
 """
 
 from __future__ import annotations
