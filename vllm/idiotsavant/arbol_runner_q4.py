@@ -93,6 +93,7 @@ RESIDUO = os.environ.get("VLLM_Q4_ARBOL_RESIDUO", "0") == "1"
 # propuesta determinista que SK-104 acepta con r(x2) (``hoja_unica_q4``)
 HOJA_UNICA = os.environ.get("VLLM_Q4_ARBOL_HOJA_UNICA", "0") == "1"
 MIN_MUESTRAS = 32  # propuestas por tramo para recalibrar (si no, el valor inicial)
+COLA = 4  # SK-101 ``medible``: desde este paso f es el promedio de la fila de F
 T = arbol_q4.T
 VEN = arbol_q4.VEN
 INFORME = 256  # pasos con hojas entre lineas del contador
@@ -1197,9 +1198,29 @@ def _recalibrar() -> None:
     queda el valor vigente (al arrancar, el inicial). En la placa, sin esperar."""
     E.recalibradas += 1
     pf, af, pg, ag, _, _ = _vistas(E.cnt_cal, E.F.shape[0])
+    cola_antes = E.F[COLA:].mean(1)
     for tab, p, a in ((E.F, pf, af), (E.G, pg, ag)):
         tab.copy_(torch.where(p >= MIN_MUESTRAS, a.float() / p.clamp_min(1).float(),
                               tab))
+    if RESIDUO:
+        _cola_conjunta(pf, af, cola_antes)
+
+
+def _cola_conjunta(pf: torch.Tensor, af: torch.Tensor,
+                   cola_antes: torch.Tensor) -> None:
+    """RESIDUO (regla ``medible`` de SK-101): desde el paso COLA, f es el promedio
+    simple de los NB tramos de la fila, asi que cada fila s >= COLA de ``E.F`` va
+    entera a la tasa conjunta de la posicion (aceptados / propuestos de todos los
+    tramos). Con menos de MIN_MUESTRAS hereda la de s - 1 (la de COLA, su valor
+    vigente): una posicion que deja de recibir muestras (la ultima, que solo las junta
+    con la cadena entera) no queda trabada en un valor bajo. Solo ``E.F``."""
+    n = pf[COLA:].sum(1)
+    tasa = af[COLA:].sum(1).float() / n.clamp_min(1).float()
+    previa = cola_antes[0]
+    for i in range(n.shape[0]):
+        v = torch.where(n[i] >= MIN_MUESTRAS, tasa[i], previa)
+        E.F[COLA + i].copy_(v.expand(E.F.shape[1]))
+        previa = v
 
 
 def version_capa() -> int | None:
@@ -1271,11 +1292,16 @@ def _lineas_forma(descartadas: int) -> None:
         # desde el arranque o el ultimo cambio de version)
         cf, _, cg, _, _, _ = _vistas(E.h_cal.clone(), K)
         FG = E.h_FG.clone()
+        # con RESIDUO, desde COLA lo que lee SK-101: el promedio de la fila
+        f_vig = [float(FG[0, j].mean() if RESIDUO and j >= COLA else FG[0, j, -1])
+                 for j in range(K)]
         log.warning(
-            "[Q4 ARBOL CALIBRACION] vigentes: f tramo de arriba por posicion %s; g "
+            "[Q4 ARBOL CALIBRACION] vigentes: f tramo de arriba por posicion (con *, "
+            "el promedio de la fila, que es lo que lee SK-101) %s; g "
             "tramo de arriba por posicion %s; muestras de la calibracion f "
             "(propuestos) %s, g (evaluadas) %s",
-            " ".join(f"{j}={float(FG[0, j, -1]):.3f}" for j in range(K)),
+            " ".join(f"{j}={v:.3f}" + ("*" if RESIDUO and j >= COLA else "")
+                     for j, v in enumerate(f_vig)),
             " ".join(f"{j}={float(FG[1, j, -1]):.3f}" for j in range(K)),
             " ".join(f"{j}={int(x)}" for j, x in enumerate(cf.sum(1))),
             " ".join(f"{j}={int(x)}" for j, x in enumerate(cg.sum(1))))

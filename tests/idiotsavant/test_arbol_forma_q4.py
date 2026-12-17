@@ -18,6 +18,10 @@ Que garantiza:
   ``aceptar`` sobre lo aplicado da el recorrido de referencia.
 - SK-102 (cuenta): los contadores de f, g, formas y hojas iguales a los de una
   referencia en Python sobre lo que devuelve ``aceptar``.
+- Recalibracion con RESIDUO: la cola (pasos >= COLA, donde SK-101 ``medible`` lee el
+  promedio de la fila) a la tasa conjunta de la posicion, heredada de la anterior sin
+  muestras; con las tablas del engine del 17-12 vuelve la cadena entera, y un cambio
+  de version no la mueve.
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -381,3 +385,79 @@ def test_recalibrar_reinicia_con_otra_version_y_conserva_la_tabla(monkeypatch):
     sin_tocar[0, b1] = sin_tocar[0, b2] = False
     assert torch.equal(F[sin_tocar], F0.cpu()[sin_tocar])
     assert ar.version_capa() is None  # sin capa en este proceso
+
+
+def _sk101_medible(F, G, bases):
+    """SK-101 con la regla ``medible`` (T > 0 en todas las ranuras): las formas."""
+    aq, ar = _mods()
+    g = torch.Generator().manual_seed(105)
+    R = len(bases)
+    sc, cand, draft, idx = _entradas(g, R, R, codicioso=False)
+    ncomp = torch.zeros(R, dtype=torch.int32)
+    ncomp[idx.long()] = torch.tensor(bases, dtype=torch.int32)
+    tab = aq.tablas_formas(DEV)
+    alt = torch.zeros(R, K, dtype=torch.int64, device=DEV)
+    forma = torch.full((R,), -1, dtype=torch.int32, device=DEV)
+    banda = torch.zeros(R, 2 * K, dtype=torch.int32, device=DEV)
+    ar.elegir_forma(sc.to(DEV).contiguous(), cand.to(DEV).contiguous(),
+                    draft.to(DEV).contiguous(), idx.to(DEV), ncomp.to(DEV),
+                    torch.full((R,), 0.7, device=DEV), F.contiguous(),
+                    G.contiguous(), tab["hojas"], alt, forma, banda, medible=True)
+    torch.cuda.synchronize()
+    return forma.cpu()[idx.long()].tolist()
+
+
+def test_recalibrar_cola_conjunta_con_residuo(monkeypatch):
+    """RESIDUO: SK-101 lee en los pasos >= COLA el promedio simple de la fila de F,
+    asi que ``_recalibrar`` pone cada fila de la cola entera a la tasa conjunta de la
+    posicion; con menos de MIN_MUESTRAS hereda la de la posicion anterior. Caso del
+    engine del 17-12 (tablas vigentes de la v4): f 0,72/0,756/0,792/0,854 en los
+    pasos 0..3, g 0,307, la cola medida a 0,8 en 4 y 5 y la posicion 6 sin muestras.
+    Con la cola en el promedio de los centros (0,5) SK-101 nunca elige la cadena
+    entera; con la cola conjunta la elige siempre (0,19 contra 0,09 de la mejor
+    hoja). Con otra version (contadores en cero) las tablas y la forma no cambian.
+    ``E.G`` y ``E.F0`` no se tocan; sin RESIDUO, la cola queda por tramo."""
+    aq, ar = _mods()
+    NB, MIN, C = aq.NB, ar.MIN_MUESTRAS, ar.COLA
+    centro = (torch.arange(NB, dtype=torch.float32, device=DEV) + 0.5) / NB
+    F0 = centro.repeat(K, 1).contiguous()
+    F = F0.clone()
+    for s, v in enumerate((0.72, 0.756, 0.792, 0.854)):
+        F[s] = v
+    G = torch.full((K, NB), 0.307, device=DEV)
+    m = 4 * K * NB + 2 * len(aq.FORMAS) + 3
+    for campo, valor in (("F0", F0), ("G0", F0.clone()), ("F", F), ("G", G),
+                         ("version_cal", None), ("reinicios", 0), ("recalibradas", 0),
+                         ("cnt_cal", torch.zeros(m, dtype=torch.int64, device=DEV))):
+        monkeypatch.setattr(ar.E, campo, valor)
+    bases = [400, 401, 402, 403] * 4
+    antes = _sk101_medible(ar.E.F, ar.E.G, bases)
+    assert 0 not in antes, antes  # la cola en 0,5: siempre alguna hoja
+    pf, af, _, _, _, _ = ar._vistas(ar.E.cnt_cal, K)
+    # repartidas en tramos con menos de MIN cada uno: solo la conjunta las junta
+    for s in (C, C + 1):
+        pf[s, :10], af[s, :10] = 20, 16
+    pf[C + 2, 3], af[C + 2, 3] = MIN - 1, 0  # pocas en la ultima: hereda
+    G_antes, F0_antes = ar.E.G.clone(), ar.E.F0.clone()
+    monkeypatch.setattr(ar, "RESIDUO", False)
+    ar._recalibrar()
+    assert torch.equal(ar.E.F[C:].cpu(), F0[C:].cpu())  # sin RESIDUO: por tramo
+    monkeypatch.setattr(ar, "RESIDUO", True)
+    assert not ar.reiniciar_si_cambio(0)
+    ar._recalibrar()
+    Fc = ar.E.F.cpu()
+    for s in range(C, K):
+        assert torch.allclose(Fc[s], torch.full((NB,), 0.8)), (s, Fc[s])
+    assert torch.equal(Fc[:C], F[:C].cpu())
+    assert torch.equal(ar.E.G, G_antes) and torch.equal(ar.E.F0, F0_antes)
+    despues = _sk101_medible(ar.E.F, ar.E.G, bases)
+    assert despues == [0] * len(bases), despues
+    # otra version: contadores en cero, la tabla y la forma quedan
+    assert ar.reiniciar_si_cambio(4) and int(ar.E.cnt_cal.sum()) == 0
+    ar._recalibrar()
+    assert torch.equal(ar.E.F.cpu(), Fc)
+    assert _sk101_medible(ar.E.F, ar.E.G, bases) == despues
+    # la ultima posicion vuelve a juntar muestras: toma su propia tasa
+    pf[C + 2, 0], af[C + 2, 0] = MIN, MIN // 2
+    ar._recalibrar()
+    assert torch.allclose(ar.E.F[C + 2].cpu(), torch.full((NB,), 0.5))

@@ -973,3 +973,19 @@ def test_hoja_unica_fila_85():
                     "vllm/idiotsavant/kernels/cuda/sk101_arbol_forma.cu").split()
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 85 |")]
     assert fila and "desactivada por defecto" in fila[0]
+
+
+def test_cola_conjunta_fila_86():
+    """Fila 86 (17-12): con RESIDUO, ``_recalibrar`` pone la cola de ``E.F`` a la
+    tasa conjunta de la posicion (``_cola_conjunta``); sin RESIDUO, igual que
+    antes; ``E.F0`` y el kernel sin tocar."""
+    runner = (RAIZ / "vllm" / "idiotsavant" / "arbol_runner_q4.py").read_text()
+    recal = _cuerpo(runner, "_recalibrar")
+    assert "if RESIDUO:\n        _cola_conjunta(pf, af, cola_antes)" in recal
+    cola = _cuerpo(runner, "_cola_conjunta")
+    assert "E.F0" not in cola and "E.G" not in cola
+    assert "COLA = 4" in runner
+    assert not _git("diff", "--name-only", "9dfe276992", "--",
+                    "vllm/idiotsavant/kernels/cuda/sk101_arbol_forma.cu").split()
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 86 |")]
+    assert fila and "Hallazgo aparte" in fila[0]
