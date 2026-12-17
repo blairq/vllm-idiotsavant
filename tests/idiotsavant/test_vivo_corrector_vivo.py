@@ -2011,6 +2011,36 @@ def test_ablation_columns_and_filtered_signal(tmp_path):
     assert (xn[..., 0][~vivo] == -3.0).all()
 
 
+def test_ablation_zeroed_columns_never_move_so_it_is_the_reduced_layer(tmp_path):
+    """A zeroed input column gets exactly zero gradient, so Adam leaves its W1
+    column at the initial value and the layer is the reduced one (W1 restricted to
+    the kept columns, same start): variant (k) after training keeps the dropped
+    signal columns bit-identical to the start, and g equals the reduced layer's."""
+    pos, _ = _pos(tmp_path, _fragment(300, 6, True, 0))
+    cero = dict((c, z) for c, _n, z, _e in CA.VARIANTES)["k"]
+    P_ = CA.sin_columnas(pos, cero)
+    w0 = CV.inicial(0, FMT.OCULTA)
+    w0["W1"] = w0["W1"] + 0.3        # the dropped columns are not zero at the start
+    w, _ = CV.entrenar(w0, P_, 40, 256, 0.03, 0)
+    quita = [FMT.SENALES_VIVO.index(n) for n in cero]
+    assert np.array_equal(w["W1"][:, quita], w0["W1"][:, quita])
+    assert not np.array_equal(w["W1"], w0["W1"])
+    queda = np.setdiff1d(np.arange(FMT.ENTRADA), quita)
+    z = CV.z_base(P_)
+    h = np.maximum(z[..., queda] @ w["W1"][:, queda].T + w["b1"], 0.0)
+    np.testing.assert_allclose(FMT.g(w, z), h @ w["w2"] + w["b2"][0], atol=1e-5)
+
+
+def test_ablation_holds_out_the_k_most_recent_requests(tmp_path):
+    """``--apartar-pedidos K``: exactly the K requests with the latest rows, whole."""
+    pos, _ = _pos(tmp_path, _fragment(500, 8, True, 0))
+    ent, ap = CA.apartar_k(pos, 3)
+    assert set(np.unique(pos["pedido"][ap]).tolist()) == {7, 8, 9}
+    assert not np.isin(pos["pedido"][ent], [7, 8, 9]).any()
+    with pytest.raises(SystemExit):
+        CA.apartar_k(pos, 10)
+
+
 def test_ablation_runs_on_a_capture(tmp_path, capsys):
     """The whole ablation on a capture: only rows served with version >= 9 and
     positions with draft tau 1 enter (hand count); the parameter-free rows are
@@ -2059,7 +2089,7 @@ def test_ablation_runs_on_a_capture(tmp_path, capsys):
     assert v["d"]["contra_a"]["ic95"][1] < 0, v["d"]
     assert v["a"]["aceptacion"] > v["0"]["aceptacion"]
     assert v["0"]["distinto"] == 0.0 and v["0"]["acierta_variante"] is None
-    for clave in ("a", "b", "c", "d", "e", "f", "j", "0", "g", "h x2", "h x4",
+    for clave in ("a", "b", "c", "d", "e", "f", "j", "k", "l", "0", "g", "h x2", "h x4",
                   "h x8", "i tau 0.5", "i tau 0.7", "servida"):
         assert f"fila corrector_ablacion ({clave}) " in out, clave
     assert ("fila corrector_ablacion control (a) reentrenada desde cero contra la "

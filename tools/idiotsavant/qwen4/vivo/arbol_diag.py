@@ -1093,6 +1093,76 @@ def techo(raiz: pathlib.Path) -> int:
     return 0
 
 
+def cuentas_rinde(fr: dict) -> dict[tuple[int, int], np.ndarray]:
+    """Por (version, tramo de la posicion 0): [pasos, pasos con el arbol, cadena
+    aceptada en j (P), hoja aceptada en el nodo j (P), sum (ns - 1)]. Solo conteos:
+    el corte tau = ns - 1 - hoja aceptada (tope nb); la cadena se acepto en j si j <
+    tau; la hoja de j, si ``hoja_origen`` es BONO."""
+    m = fr["meta"]
+    n = len(m)
+    out: dict = {}
+    if not n:
+        return out
+    ns = m["ns"].astype(np.int64)
+    nb = np.minimum(m["nb"].astype(np.int64), P)
+    bono = (fr["hoja_origen"] == FMT.HOJA_BONO) if "hoja_origen" in fr \
+        else np.zeros((n, P), bool)
+    tau = np.minimum(np.clip(ns - 1 - bono.any(1), 0, None), nb)
+    cad = np.arange(P)[None, :] < tau[:, None]
+    arbol = con_arbol(fr)
+    tramo = np.minimum(m["tramo"][:, 0].astype(np.int64), len(TRAMOS) - 1)
+    for v in np.unique(m["version"]):
+        for t in np.unique(tramo):
+            s = (m["version"] == v) & (tramo == t)
+            if s.any():
+                out[(int(v), int(t))] = np.concatenate([
+                    [s.sum(), (s & arbol).sum()], cad[s].sum(0), bono[s].sum(0),
+                    [(ns[s] - 1).sum()]]).astype(np.int64)
+    return out
+
+
+def rinde(raiz: pathlib.Path) -> int:
+    """``--rinde``: tokens que rinde cada fila de verificacion por paso, por version
+    y tramo (y todas las versiones juntas): la cadena aceptada en j por paso (la
+    fraccion de pasos con j aceptado), la hoja aceptada en el nodo j por paso con el
+    arbol, la suma de las dos por paso y, de control, la media de ns - 1 (los
+    aceptados registrados): tienen que coincidir."""
+    acc: dict = collections.defaultdict(lambda: np.zeros(2 + 2 * P + 1, np.int64))
+    for dd in FMT.fragmentos(raiz):
+        fr = FMT.leer_fragmento(dd, x_otra_version=True)
+        for k, c in cuentas_rinde(fr).items():
+            acc[k] += c
+            acc[("todas", k[1])] += c
+    if not acc:
+        _fila(f"{raiz.name} rinde MAL sin pasos")
+        return 1
+    malos = 0
+    total = sum(c[0] for k, c in acc.items() if k[0] == "todas")
+    _fila(f"{raiz.name} rinde: {total} pasos; por paso: cadena aceptada en j = "
+          f"fraccion de pasos con la propuesta de la cadena en j aceptada (j < ns - 1 "
+          f"- hoja aceptada); hoja en el nodo j = aceptadas por paso con el arbol "
+          f"(alguna hoja verificada, evaluada o aceptada); suma = cadena + hojas por "
+          f"paso (todos los pasos); control = media de ns - 1")
+    orden = sorted(acc, key=lambda k: (k[0] == "todas", str(k[0]), k[1]))
+    for k in orden:
+        c = acc[k]
+        n, na = int(c[0]), int(c[1])
+        cad, hoj = c[2:2 + P] / max(n, 1), c[2 + P:2 + 2 * P]
+        suma = (c[2:2 + P].sum() + hoj.sum()) / max(n, 1)
+        ctl = c[-1] / max(n, 1)
+        ok = abs(suma - ctl) < 1e-9
+        malos += not ok
+        v = "todas las versiones" if k[0] == "todas" else f"v{k[0]}"
+        _fila(f"{raiz.name} rinde {v} {TRAMOS[k[1]]}: pasos {n} (con el arbol {na}); "
+              f"cadena j0..j{P - 1} " + "/".join(f"{x:.3f}" for x in cad)
+              + f" (suma {cad.sum():.3f}); hoja j0..j{P - 1} por paso con el arbol "
+              + "/".join(f"{x / max(na, 1):.3f}" for x in hoj)
+              + f" (suma {hoj.sum() / max(na, 1):.3f}; por paso de todos "
+              f"{hoj.sum() / max(n, 1):.3f}); aceptados por paso {suma:.3f}; control "
+              f"{'ok ' if ok else 'MAL'} media de ns - 1 {ctl:.3f}")
+    return 1 if malos else 0
+
+
 def _cadena(a: np.ndarray) -> float:
     """Cadena esperada por paso con tasas condicionales a_j: 1 + sum prod a_<=k."""
     return 1.0 + float(np.cumprod(a).sum())
@@ -1315,6 +1385,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tau", nargs="?", const=",".join(f"{t:g}" for t in TAUS),
                     help="rejilla de la temperatura del borrador (lista con comas; "
                          "sin valor: " + ",".join(f"{t:g}" for t in TAUS) + ")")
+    ap.add_argument("--rinde", action="store_true",
+                    help="tokens que rinde cada fila de verificacion por paso (cadena "
+                         "por j y hoja por nodo), por version y tramo; solo conteos")
     ap.add_argument("--techo", action="store_true",
                     help="techo de una correccion sobre los 16 candidatos por tramo y "
                          "posicion")
@@ -1332,6 +1405,9 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if a.muestra:
             malos += muestra(raiz)
+            continue
+        if a.rinde:
+            malos += rinde(raiz)
             continue
         if a.tau or a.techo:
             if a.tau:

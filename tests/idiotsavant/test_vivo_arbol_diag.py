@@ -313,6 +313,37 @@ def test_leaves_count_only_in_tree_steps(tmp_path, capsys):
     assert int(m.group(2)) == int((~x["arbol"]).sum())
 
 
+def test_yield_per_verification_row_by_hand(tmp_path, capsys):
+    """``--rinde``: per step, the chain accepted at j (j < ns - 1 - accepted leaf)
+    and the leaf accepted at node j per tree step, counted row by row by hand; the
+    sum per step equals the mean of ns - 1 (control ok)."""
+    fr = _tree_fragment(400, 4, leaf_at_cut=True)
+    FMT.escribir_fragmento(tmp_path, 1, fr)
+    ns = fr["meta"]["ns"].astype(int)
+    cad = np.zeros(P)
+    hoja = np.zeros(P)
+    arbol = 0
+    for r in range(400):
+        b = int((fr["hoja_origen"][r] == FMT.HOJA_BONO).any())
+        for j in range(P):
+            cad[j] += j < ns[r] - 1 - b
+            hoja[j] += fr["hoja_origen"][r, j] == FMT.HOJA_BONO
+        arbol += bool((fr["hoja_origen"][r] != FMT.HOJA_SIN).any()
+                      or fr["hoja_eval"][r].any())
+    assert AD.main([str(tmp_path), "--rinde"]) == 0
+    out = capsys.readouterr().out
+    m = re.search(r"rinde v0 respuesta: pasos 400 \(con el arbol (\d+)\); cadena "
+                  r"j0\.\.j6 (\S+) \(suma [0-9.]+\); hoja j0\.\.j6 por paso con el "
+                  r"arbol (\S+) \(.*aceptados por paso ([0-9.]+); control ok media "
+                  r"de ns - 1 ([0-9.]+)", out)
+    assert m, out
+    assert int(m.group(1)) == arbol
+    assert m.group(2) == "/".join(f"{x / 400:.3f}" for x in cad)
+    assert m.group(3) == "/".join(f"{x / arbol:.3f}" for x in hoja)
+    assert m.group(4) == m.group(5) == f"{(ns - 1).mean():.3f}"
+    assert "rinde todas las versiones respuesta: pasos 400" in out
+
+
 def test_value_past_a_fully_accepted_served_chain():
     """Served shape (0,) accepted whole (tau = nb = 6); the chain-only shape adds one
     node at f = 0.5: 6 + 0.5 + 1, with 0.5 imputed. Shape (2,) has the same 6-node

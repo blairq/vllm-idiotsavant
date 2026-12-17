@@ -13,7 +13,12 @@ que la variante saca van en cero al entrenar y al evaluar:
   las 7 de la lista; (e) todas menos ``suc``, ``largo``, ``veces_par``, ``sig_n``;
   (f) todas menos ``largo``; (j) las 17 y dos columnas calculadas aca: log q del
   candidato despues de penalizaciones y filtros (sin capa, como ``lq_sin``:
-  max(log q, -30) / 10) y 1 si sobrevive a los filtros.
+  max(log q, -30) / 10) y 1 si sobrevive a los filtros; (k) ``lq_sin``, ``par``,
+  ``sig_qmax``, ``sig_ent``, ``sig_lse``, ``largo``; (l) las de (k) y ``veces_par``.
+
+Una columna en cero es lo mismo que sacarla de la entrada: no aporta a g y su
+columna de W1 recibe gradiente exactamente 0, asi que Adam no la mueve; la capa es
+la reducida con W1 inicial = las columnas que quedan de la de la semilla.
 
 Competidores sin parametros en las mismas posiciones apartadas: (0) la cruda (g =
 0); (g) q toda en el primer candidato crudo (el de mayor q sin capa: su p); (h) el
@@ -27,7 +32,7 @@ crudo, en que fraccion de esas posiciones acierta la variante y en cuantas el cr
 Control: (a) contra la servida.
 
 Uso (por el panel): ``lanzar_q4.py herramienta vivo_corrector_ablacion --fondo --tope
-420 -- DIR [--version-min 9]``.
+420 -- DIR [--version-min 9] [--semilla N] [--apartar-pedidos K]``.
 """
 
 from __future__ import annotations
@@ -64,6 +69,7 @@ LISTA = ("en_lista", "veces", "lejania", "qwen", "lista_lq", "lista_masa",
          "lista_lmasa")
 PARES = ("suc", "largo", "veces_par", "sig_n")
 SOLO_C = ("lq_sin", "par", "sig_qmax", "sig_ent", "sig_lse")
+SEIS = (*SOLO_C, "largo")
 # (clave, nombre, columnas en cero, columnas extra)
 VARIANTES = (
     ("a", "las 17", (), False),
@@ -75,6 +81,10 @@ VARIANTES = (
     ("e", "todas menos suc, largo, veces_par, sig_n", PARES, False),
     ("f", "todas menos largo", ("largo",), False),
     ("j", "las 17 + log q filtrada y sobrevive al filtro", (), True),
+    ("k", "las 6: lq_sin, par, sig_qmax, sig_ent, sig_lse, largo",
+     tuple(n for n in SENALES if n not in SEIS), False),
+    ("l", "las 6 + veces_par",
+     tuple(n for n in SENALES if n not in (*SEIS, "veces_par")), False),
 )
 MINP_X = (2.0, 4.0, 8.0)
 TAUS = (0.5, 0.7)
@@ -123,6 +133,19 @@ def cargar(raiz: pathlib.Path, version_min: int, G: float) -> tuple[dict, dict]:
     c["salteados"] = lector.salteados
     return CV.concatenar(bloques), {"cuentas": dict(c),
                                     "versiones": dict(sorted(versiones.items()))}
+
+
+def apartar_k(pos: dict, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """(entrenar, apartadas) con los ``k`` pedidos mas recientes (por su ultima
+    fila) apartados enteros, como ``CV._apartar_pedidos`` con k fijo."""
+    ped = pos["pedido"]
+    u, inv = np.unique(ped, return_inverse=True)
+    if not 1 <= k < len(u):
+        raise SystemExit(f"--apartar-pedidos {k}: hay {len(u)} pedidos")
+    ultimo = np.zeros(len(u), np.int64)
+    np.maximum.at(ultimo, inv, pos["orden"])
+    ap = np.isin(ped, u[np.argsort(ultimo)[-k:]])
+    return ~ap, ap
 
 
 def sin_columnas(pos: dict, nombres: tuple[str, ...]) -> dict:
@@ -262,7 +285,8 @@ def ablacion(a, salida: pathlib.Path) -> dict:
         raise SystemExit(2)
     ped = pos["pedido"]
     tr = np.asarray(pos["tramo"]).astype(np.int64)
-    ent, ap = CV._apartar_pedidos(pos, a.apartar)
+    ent, ap = (apartar_k(pos, a.apartar_pedidos) if a.apartar_pedidos
+               else CV._apartar_pedidos(pos, a.apartar))
     por_tramo = {t: {"filas": int(len(np.unique(pos["orden"][tr == i]))),
                      "posiciones": int((tr == i).sum()),
                      "pedidos": int(len(np.unique(ped[tr == i]))),
@@ -360,6 +384,9 @@ def argumentos(argv=None):
                     help="solo filas servidas con esta version de la capa o mayor")
     ap.add_argument("--apartar", type=float, default=0.2,
                     help="fraccion de pedidos apartados (los mas recientes, enteros)")
+    ap.add_argument("--apartar-pedidos", type=int, default=0,
+                    help="cuantos pedidos apartar (los mas recientes, enteros); "
+                         "reemplaza a --apartar")
     ap.add_argument("--pasos", type=int, default=300)
     ap.add_argument("--lote", type=int, default=4096)
     ap.add_argument("--lr", type=float, default=0.01)
