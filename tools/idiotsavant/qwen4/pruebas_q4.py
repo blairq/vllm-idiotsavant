@@ -2497,6 +2497,8 @@ def main() -> None:
                     llave_arbol_q4.revisar_leido(log, panel)
                 if getattr(a, "diag_pares", False):
                     llave_arbol_q4.revisar_pares(log, panel)
+                if getattr(a, "arbol_tiempos", False):
+                    llave_arbol_q4.revisar_tiempos(log, panel)
             if a.autotune:
                 revisar_autotune(log, panel, a, fila)
         if not a.ya_arriba and not revisar_barreras(log, panel):

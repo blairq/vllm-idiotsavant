@@ -38,6 +38,7 @@ toca: una hoja nunca cierra grupo.
 from __future__ import annotations
 
 import os
+import time
 
 import numpy as np
 import torch
@@ -59,6 +60,78 @@ ESPEJO = os.environ.get("VLLM_Q4_ARBOL_ESPEJO", "0") == "1"
 T = arbol_q4.T
 VEN = arbol_q4.VEN
 INFORME = 256  # pasos con hojas entre lineas del contador
+# Diagnostico (VLLM_Q4_ARBOL_TIEMPOS=1, ``--arbol-tiempos``): tiempo de CPU y de la
+# placa de cada tramo del runner del arbol, en pasos con hojas y en pasos de cadena,
+# y el paso entero (entre dos ``armar``). Los eventos se leen cuando terminaron: no
+# sincroniza.
+TIEMPOS = os.environ.get("VLLM_Q4_ARBOL_TIEMPOS", "0") == "1"
+TRAMOS = ("armar", "rope", "aceptar", "compactar", "alternativos", "borrador")
+_tie: dict = {"cpu": {}, "gpu": {}, "n": {}, "pend": [], "paso": {}, "npaso": {},
+              "t_armar": None, "tipo": None, "arbol": 0}
+
+
+class _Tramo:
+    """``with _Tramo("compactar"):`` suma CPU y placa del tramo con ``TIEMPOS``."""
+
+    def __init__(self, nombre: str) -> None:
+        self.nombre = nombre
+        self.ev = None
+
+    def __enter__(self):
+        if TIEMPOS and not torch.cuda.is_current_stream_capturing():
+            self.t0 = time.perf_counter()
+            self.ev = torch.cuda.Event(enable_timing=True)
+            self.ev.record()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.ev is None:
+            return
+        fin = torch.cuda.Event(enable_timing=True)
+        fin.record()
+        clave = (self.nombre, "arbol" if E.en_arbol else "cadena")
+        _tie["cpu"][clave] = _tie["cpu"].get(clave, 0.0) + (
+            time.perf_counter() - self.t0) * 1e6
+        _tie["n"][clave] = _tie["n"].get(clave, 0) + 1
+        _tie["pend"].append((clave, self.ev, fin))
+
+
+def _tiempos_paso() -> None:
+    """Al empezar ``armar``: el paso anterior entero (CPU, de un ``armar`` al otro)."""
+    ahora = time.perf_counter()
+    if _tie["t_armar"] is not None:
+        tipo = _tie["tipo"]
+        _tie["paso"][tipo] = _tie["paso"].get(tipo, 0.0) + (ahora - _tie["t_armar"]) * 1e6
+        _tie["npaso"][tipo] = _tie["npaso"].get(tipo, 0) + 1
+    _tie["t_armar"] = ahora
+
+
+def _tiempos_linea() -> None:
+    pend = []
+    for clave, a, b in _tie["pend"]:
+        if b.query():
+            _tie["gpu"][clave] = _tie["gpu"].get(clave, 0.0) + a.elapsed_time(b) * 1e3
+        else:
+            pend.append((clave, a, b))
+    _tie["pend"] = pend
+    if E.pasos_arbol % INFORME != 1 or _tie["arbol"] == E.pasos_arbol:
+        return
+    _tie["arbol"] = E.pasos_arbol
+
+    def us(d, tipo):
+        return " ".join(
+            f"{t}={d.get((t, tipo), 0.0) / max(_tie['n'].get((t, tipo), 0), 1):.0f}"
+            for t in TRAMOS)
+
+    np_ = _tie["npaso"]
+    log.warning(
+        "[Q4 ARBOL TIEMPOS] pasos cadena %d arbol %d; paso us cadena %.0f arbol %.0f; "
+        "cpu us por llamada cadena: %s | arbol: %s; placa us cadena: %s | arbol: %s",
+        np_.get("cadena", 0), np_.get("arbol", 0),
+        _tie["paso"].get("cadena", 0.0) / max(np_.get("cadena", 0), 1),
+        _tie["paso"].get("arbol", 0.0) / max(np_.get("arbol", 0), 1),
+        us(_tie["cpu"], "cadena"), us(_tie["cpu"], "arbol"),
+        us(_tie["gpu"], "cadena"), us(_tie["gpu"], "arbol"))
 
 
 class _E:
@@ -686,12 +759,19 @@ def instalar() -> None:
 
     def prepare_attn(self, input_batch, *args, **kw):
         if not kw.get("for_capture", False):
-            armar(input_batch, arbol_q4.placa(input_batch.idx_mapping.device))
+            if TIEMPOS:
+                _tiempos_paso()
+            with _Tramo("armar"):
+                armar(input_batch, arbol_q4.placa(input_batch.idx_mapping.device))
+            if TIEMPOS:
+                _tie["tipo"] = "arbol" if E.en_arbol else "cadena"
+                _tiempos_linea()
         return attn0(self, input_batch, *args, **kw)
 
     def prepare_inputs(self, input_batch, req_states):
         out = inp0(self, input_batch, req_states)
-        rope(out, arbol_q4.placa(input_batch.idx_mapping.device))
+        with _Tramo("rope"):
+            rope(out, arbol_q4.placa(input_batch.idx_mapping.device))
         if ESPEJO and E.en_arbol and E.leidos < LEIDOS:
             _leer_placa(self, input_batch, out)
         return out
@@ -743,9 +823,11 @@ def _instalar_hojas() -> None:
 
     def sample(self, hidden_states, input_batch, grammar_output):
         E.runner = self
-        out = sample0(self, hidden_states, input_batch, grammar_output)
+        with _Tramo("aceptar"):
+            out = sample0(self, hidden_states, input_batch, grammar_output)
         if E.res is not None:
-            compactar(self, hidden_states, input_batch)
+            with _Tramo("compactar"):
+                compactar(self, hidden_states, input_batch)
         return out
 
     cls.sample, cls.sample_tokens = sample, sample_tokens
@@ -754,8 +836,10 @@ def _instalar_hojas() -> None:
     propose0 = spc.propose
 
     def propose(self, input_batch, *args, **kw):
-        draft = propose0(self, input_batch, *args, **kw)
-        _guardar_alternativos(self, input_batch, draft)
+        with _Tramo("borrador"):
+            draft = propose0(self, input_batch, *args, **kw)
+        with _Tramo("alternativos"):
+            _guardar_alternativos(self, input_batch, draft)
         return draft
 
     spc.propose = propose

@@ -165,3 +165,25 @@ def revisar_texto_leido(texto: str) -> tuple[bool, str]:
 def revisar_leido(log: pathlib.Path, panel) -> None:
     """Solo anota: es diagnostico y la corrida tiene que dejar su fila."""
     panel.anotar(revisar_texto_leido(registro_servidor.leer(log))[1])
+
+
+_TIEMPOS = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL TIEMPOS\] (.*)$", re.M)
+
+
+def revisar_texto_tiempos(texto: str) -> tuple[bool, str]:
+    """Fila ``arbol tiempos`` (``--arbol-tiempos``): la ultima linea de cada rango."""
+    ultimas = {int(r): t.strip() for r, t in _TIEMPOS.findall(texto)}
+    ok = sorted(ultimas) == list(range(TP))
+    partes = "; ".join(f"r{r}: {t}" for r, t in sorted(ultimas.items()))
+    return ok, (f"arbol tiempos {'ok ' if ok else 'MAL'} "
+                + (partes or "sin la linea [Q4 ARBOL TIEMPOS]"))
+
+
+def revisar_tiempos(log: pathlib.Path, panel) -> None:
+    """Solo anota: es diagnostico y la corrida tiene que dejar su fila."""
+    panel.anotar(revisar_texto_tiempos(registro_servidor.leer(log))[1])
+
+
+def revisar_tiempos_carga(panel) -> None:
+    """Al arrancar: la linea de tiempos sale en los pasos con hojas de la bateria."""
+    panel.anotar("arbol tiempos se anota despues de la bateria")

@@ -373,6 +373,13 @@ LLAVES = (
           "[Q4 ARBOL PARES] con el primer punto distinto (prende --diag-huellas-capas)",
           "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
           pide=("diag_huellas_capas", "diag_huellas"), modos=("dflash",)),
+    Llave("--arbol-tiempos", "VLLM_Q4_ARBOL_TIEMPOS", "arbol_tiempos",
+          "diagnostico: servir con VLLM_Q4_ARBOL_TIEMPOS=1 (tiempo de CPU y de la "
+          "placa de cada tramo del runner del arbol, en pasos con hojas y de cadena, "
+          "y el paso entero; linea [Q4 ARBOL TIEMPOS] cada 256 pasos con hojas; no "
+          "sincroniza; prende --arbol)",
+          "llave_arbol_q4.revisar_tiempos_carga", ("panel",),
+          pide=("arbol", "gdn_sk71"), modos=("dflash",)),
     Llave("--moe-generico", "VLLM_Q4_MOE_GENERICO", "moe_generico",
           "servir con VLLM_Q4_MOE_GENERICO=1 (a sabiendas: un MoE que no va por el "
           "propio del Qwen4 va por el de vLLM, orden por atomicAdd, no determinista; "
