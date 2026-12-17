@@ -144,8 +144,27 @@ def ultimas(texto: str, n: int = 6) -> str:
 # --- candado y guardia --------------------------------------------------------------
 
 
+GUARDIA_SUELTA_S = 60  # la guardia mira el contenedor cada 20 s
+
+
 def tomar_candado(p: Panel) -> None:
     dueno = candado_gpu.quien()
+    if (dueno is not None and "guardia" in dueno and CONTENEDOR in dueno
+            and estado() is None):
+        # el contenedor ya no esta pero la guardia del arranque anterior todavia no
+        # lo vio (un ``bajar`` recien terminado): se espera a que suelte el candado,
+        # si no ``ai up`` arrancaria con la guardia vieja y ``bajar`` quedaria
+        # esperando un candado que esa guardia ya no suelta
+        p.anotar(f"candado      ··· el contenedor no esta y la guardia lo tiene "
+                 f"({dueno}): espero hasta {GUARDIA_SUELTA_S} s a que lo suelte")
+        fin = time.time() + GUARDIA_SUELTA_S
+        while dueno is not None and "guardia" in dueno and time.time() < fin:
+            time.sleep(2)
+            dueno = candado_gpu.quien()
+        if dueno is not None and "guardia" in dueno:
+            p.anotar(f"candado      MAL la guardia no lo solto en {GUARDIA_SUELTA_S}"
+                     f" s: {dueno}")
+            raise SystemExit("la guardia vieja no solto el candado")
     if dueno is not None and "guardia" in dueno and CONTENEDOR in dueno:
         p.anotar(f"candado      ok  ya lo tiene la guardia del engine: {dueno}")
         return
@@ -386,6 +405,13 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
     p.anotar(f"arbol        {'apagado: ' if a.sin_arbol else 'el del compose: '}"
              f"{', '.join(ARBOL_VARIABLES)} "
              f"{'en 0' if a.sin_arbol else 'sin tocar'}")
+    env.pop("Q4_ARBOL_FORMA_RECALIBRAR", None)
+    if a.recalibrar:
+        if a.sin_arbol:
+            raise SystemExit("--recalibrar pide el arbol")
+        env["Q4_ARBOL_FORMA_RECALIBRAR"] = "1"
+    p.anotar(f"recalibrar   {'prendida' if a.recalibrar else 'apagada'} "
+             "(VLLM_Q4_ARBOL_FORMA_RECALIBRAR del compose)")
     r = subprocess.run([ai(), "up", *ENGINE], capture_output=True, text=True,
                        timeout=300, cwd="/home/usuario/Proyectos/ai", env=env)
     texto = "\n".join(x for x in (r.stdout + r.stderr).splitlines()
@@ -722,9 +748,32 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
         a.salida.write_text(json.dumps(rs, ensure_ascii=False, indent=1))
         p.anotar(f"salida       {a.salida}")
     malos = sum(1 for r in rs if r["mal"])
+    con_arbol = "[Q4 VIVO ARBOL]" in registro_contenedor()
     malos += not anotar_arbol(p)
+    if con_arbol:
+        malos += not resumen_arbol(p, k)
     if malos:
         raise SystemExit(f"{malos} pedidos o filas MAL")
+
+
+def resumen_arbol(p: Panel, k: str) -> bool:
+    """Con el arbol: ``vivo/arbol_diag.py --resumen`` sobre la captura del arranque
+    en curso (CPU), una fila por version y tramo (pasos solo cadena, hoja y rescate
+    en j0, p1 que lee SK-101 contra la cadena real)."""
+    carpeta = http("/vivo/estado", k).get("carpeta")
+    if not carpeta:
+        p.anotar("forma arbol  MAL el engine no publica la carpeta de la captura")
+        return False
+    p.etapa("resumen de la forma del arbol", 600)
+    r = subprocess.run([sys.executable, str(AQUI / "vivo" / "arbol_diag.py"),
+                        "--resumen", carpeta], capture_output=True, text=True,
+                       timeout=600, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
+    for x in r.stdout.splitlines():
+        if x.startswith("fila arbol_diag "):
+            p.anotar("forma arbol  " + x[len("fila arbol_diag "):])
+    if r.returncode != 0:
+        p.anotar(f"forma arbol  MAL salida {r.returncode}: {ultimas(r.stderr, 3)}")
+    return r.returncode == 0
 
 
 _RESIDUO = re.compile(r"\[Q4 RESIDUO SK-104\][^\n]*")
@@ -4399,6 +4448,9 @@ def main() -> None:
     ap.add_argument("--corrector", action="store_true",
                     help="subir: con la capa correctora (VLLM_Q4_VIVO_CORRECTOR; "
                          "pide --memoria)")
+    ap.add_argument("--recalibrar", action="store_true",
+                    help="subir: tablas de la forma medidas en linea "
+                         "(Q4_ARBOL_FORMA_RECALIBRAR=1; el compose la trae en 0)")
     ap.add_argument("--sin-arbol", action="store_true",
                     help="subir: sin el arbol (Q4_ARBOL, Q4_ARBOL_FORMA y "
                          "Q4_ARBOL_RESIDUO en 0; el compose los trae en 1)")

@@ -18,7 +18,9 @@ Que garantiza:
   p = q (el bloque acepta todo: el largo de la cadena es lo que se mide) y p != q
   (cortes y hojas), con la forma de SK-101 medible (tablas iniciales: siempre dos
   hojas, K = 5; con g = 0,05: la cadena de 7, de 6 o de 5 segun X<=3, y se afirma
-  que se usaron K = 7 y alguna menor) y con la forma fija [0, 1] (calibracion).
+  que se usaron K = 7 y alguna menor; con las tablas medidas de la version 4 de la
+  capa, ``medible_tabla``, como las deja RECALIBRAR) y con la forma fija [0, 1]
+  (calibracion).
   Controles negativos, que la prueba tiene que ver (p-valor < 1e-6): la hoja colgada
   solo si su sorteo es el mejor alternativo, o solo si q'(x2) del x2 sorteado supera
   0,2 (p != q), y el largo de la cadena segun la probabilidad del propio nodo 6
@@ -94,6 +96,8 @@ def test_cadena_cortada_igual_a_upstream_con_c_filas():
 # ───────────────────────── exactitud en distribucion ─────────────────────────
 
 A0 = 3  # token de la raiz
+TABLA_F_V4 = [0.228, 0.208, 0.246, 0.220, 0.224, 0.265, 0.308, 0.301, 0.314, 0.705]
+TABLA_G_V4 = [0.135, 0.134, 0.232, 0.042, 0.288, 0.236, 0.276, 0.149, 0.182, 0.389]
 LOTE = 4096
 VUELTAS = 50  # 204.800 pasos
 
@@ -158,6 +162,14 @@ def _paso(regla, lp, lq, gen, aq, ar, rq, rsu, semilla0):
     # ``medible_g_baja``: g = 0,05 en todo tramo: la cadena de 7, una hoja (6) o dos
     # (5) segun f de los pasos 0..3, o sea segun X<=3
     G = torch.full_like(F, 0.05) if regla == "medible_g_baja" else F.clone()
+    if regla == "medible_tabla":
+        # tablas medidas (RECALIBRAR): las de j0 de la version 4 de la capa en
+        # respuesta (captura 20261217-170102, ``vivo_arbol_diag``), en tramos de 0,1
+        # repetidos a los NB = 20 de SK-101, para todas las posiciones
+        F = torch.tensor(TABLA_F_V4, device=DEV).repeat_interleave(
+            aq.NB // 10).repeat(K, 1).contiguous()
+        G = torch.tensor(TABLA_G_V4, device=DEV).repeat_interleave(
+            aq.NB // 10).repeat(K, 1).contiguous()
     ar.elegir_forma(sc, cand, draft, idx, base, temp, F, G, tab["hojas"], alt,
                     forma, banda, medible=True)
     rq.sortear_hojas(sc, cand, draft, idx, base, temp, seeds, alt)
@@ -228,6 +240,8 @@ def _exactas(lp):
     ("p!=q", "p2_umbral", False),
     ("p=q", "medible_g_baja", True),
     ("p!=q", "medible_g_baja", True),
+    ("p=q", "medible_tabla", True),
+    ("p!=q", "medible_tabla", True),
 ])
 def test_exacto_en_distribucion(regimen, regla, pasa):
     aq, ar, rq, rsu = _mods()
@@ -260,7 +274,7 @@ def test_exacto_en_distribucion(regimen, regla, pasa):
           f"({', '.join(f'{k} {v:.3g}' for k, v in pvs.items())}), formas "
           f"{sorted(formas)} (K = {sorted({K - h for h in nh})}), descartadas por "
           f"cierre {descartadas}")
-    if regla == "medible":
+    if regla in ("medible", "medible_tabla"):
         assert len(formas) > 2  # las hojas cambian con X<=3
     if regla == "medible_g_baja":
         # el largo de la cadena cambia con X<=3: la cadena de 7 y alguna de 6 o 5

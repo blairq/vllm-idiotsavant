@@ -170,13 +170,23 @@ def acumular(fr: dict, acc: dict) -> None:
             a["emitidos"] += int(ns[sel].sum())
 
 
-def informe(acc: dict, nombre: str) -> None:
+def informe(acc: dict, nombre: str, resumen: bool = False) -> None:
     for (v, t) in sorted(acc):
         a = {k: (x if k == "forma" else int(x) if not k.startswith("p1")
                  else x) for k, x in acc[(v, t)].items()}
         a = collections.defaultdict(int, a)
         n = a["filas"]
         pre = f"{nombre} v{v} {TRAMOS[t]}"
+        if resumen:
+            ll = a["llega_0"]
+            _fila(f"resumen {pre}: pasos {n}, tok/paso "
+                  f"{a['emitidos'] / max(n, 1):.3f}; solo cadena "
+                  f"{_pc(a['forma'].get((), 0), n)}; hoja en j0 "
+                  f"{_pc(a['hoja_en_0'], n)}; j0 cadena {_pc(a['cadena_0'], ll)}, "
+                  f"rescate {_pc(a['rescate_0'], ll)}; p1 j0 que lee SK-101 "
+                  f"{a['p1s_0'] / max(a['p1_n_0'], 1):.4f} contra la cadena real "
+                  f"{a['cadena_0'] / max(ll, 1):.4f}")
+            continue
         formas = sorted(a["forma"].items(), key=lambda x: -x[1])
         _fila(f"{pre} forma: filas {n} (nb < P {a['nb_corto']}), tok/paso "
               f"{a['emitidos'] / max(n, 1):.3f}; "
@@ -224,6 +234,9 @@ def informe(acc: dict, nombre: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("carpetas", nargs="+")
+    ap.add_argument("--resumen", action="store_true",
+                    help="una fila por version y tramo (la del cierre de "
+                         "vivo_engine carga)")
     a = ap.parse_args(argv)
     malos = 0
     for c in a.carpetas:
@@ -244,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
             acumular(fr, acc)
         _fila(f"{raiz.name} fragmentos {len(frs)} (sin campos del arbol "
               f"{sin_arbol})")
-        informe(acc, raiz.name)
+        informe(acc, raiz.name, a.resumen)
         malos += any(acc[k]["bono_en_tau"] != acc[k]["bono_filas"] for k in acc)
     return 1 if malos else 0
 

@@ -338,3 +338,46 @@ def test_valor_forma_cadena():
     f = [0.5] * K
     assert math.isclose(aq.valor_forma(f, [0.0] * K, ()),
                         sum(0.5 ** i for i in range(1, K + 1)))
+
+
+def test_recalibrar_reinicia_con_otra_version_y_conserva_la_tabla(monkeypatch):
+    """``RECALIBRAR``: las tablas salen de los contadores de los pasos de sorteo
+    (``E.cnt_cal``) en los tramos con al menos ``MIN_MUESTRAS``; con otra version de
+    la capa los contadores vuelven a cero y cada tramo conserva su valor vigente (no
+    el inicial) hasta juntar muestras de la version nueva. La primera version vista no
+    reinicia, la misma version tampoco."""
+    aq, ar = _mods()
+    NB = aq.NB
+    centro = (torch.arange(NB, dtype=torch.float32, device=DEV) + 0.5) / NB
+    F0 = centro.repeat(K, 1).contiguous()
+    m = 4 * K * NB + 2 * len(aq.FORMAS) + 3
+    for campo, valor in (("F0", F0), ("G0", F0.clone()), ("F", F0.clone()),
+                         ("G", F0.clone()), ("version_cal", None), ("reinicios", 0),
+                         ("recalibradas", 0),
+                         ("cnt_cal", torch.zeros(m, dtype=torch.int64, device=DEV))):
+        monkeypatch.setattr(ar.E, campo, valor)
+    pf, af, pg, ag, _, _ = ar._vistas(ar.E.cnt_cal, K)
+    b1, b2, MIN = 17, 12, ar.MIN_MUESTRAS
+    assert not ar.reiniciar_si_cambio(0)  # la primera: sin reiniciar
+    pf[0, b1], af[0, b1] = MIN + 8, (MIN + 8) // 4
+    pf[0, b2], af[0, b2] = MIN - 1, 0  # pocas: queda la vigente
+    pg[2, 3], ag[2, 3] = MIN, MIN // 2
+    ar._recalibrar()
+    F, G = ar.E.F.cpu(), ar.E.G.cpu()
+    assert math.isclose(float(F[0, b1]), 0.25, rel_tol=1e-6)
+    assert float(F[0, b2]) == float(centro[b2])
+    assert math.isclose(float(G[2, 3]), 0.5, rel_tol=1e-6)
+    assert not ar.reiniciar_si_cambio(0)
+    assert int(ar.E.cnt_cal.sum()) > 0
+    assert ar.reiniciar_si_cambio(4)
+    assert int(ar.E.cnt_cal.sum()) == 0 and ar.E.reinicios == 1
+    pf[0, b2], af[0, b2] = MIN, MIN * 3 // 4
+    ar._recalibrar()
+    F, G = ar.E.F.cpu(), ar.E.G.cpu()
+    assert math.isclose(float(F[0, b1]), 0.25, rel_tol=1e-6)  # la de antes
+    assert math.isclose(float(F[0, b2]), 0.75, rel_tol=1e-6)
+    assert math.isclose(float(G[2, 3]), 0.5, rel_tol=1e-6)
+    sin_tocar = torch.ones_like(F, dtype=torch.bool)
+    sin_tocar[0, b1] = sin_tocar[0, b2] = False
+    assert torch.equal(F[sin_tocar], F0.cpu()[sin_tocar])
+    assert ar.version_capa() is None  # sin capa en este proceso

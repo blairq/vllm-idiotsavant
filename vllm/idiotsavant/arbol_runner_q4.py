@@ -63,9 +63,12 @@ SIN_ACEPTAR = os.environ.get("VLLM_Q4_ARBOL_SIN_ACEPTAR", "0") == "1"
 # en su lugar (el paso termina ahi; el bono sale de la fila de la hoja).
 ESPEJO = os.environ.get("VLLM_Q4_ARBOL_ESPEJO", "0") == "1"
 # Forma elegida en la placa (VLLM_Q4_ARBOL_FORMA=1, ``--arbol-forma``) y, aparte, la
-# recalibracion de sus tablas cada INFORME pasos con los contadores del arranque
-# (VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1, ``--arbol-forma-recalibrar``). Sin recalibrar, f
-# y g quedan en su valor inicial (el centro del tramo de p1 y de p2 / (1 - p1)).
+# recalibracion de sus tablas cada INFORME pasos con hojas
+# (VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1, ``--arbol-forma-recalibrar``): cuenta solo los
+# pasos con todos los pedidos de sorteo, desde el arranque o desde el ultimo cambio de
+# version de la capa correctora, y la forma usa las tablas medidas solo en esos lotes
+# (con algun greedy, las iniciales). Sin recalibrar, f y g quedan en su valor inicial
+# (el centro del tramo de p1 y de p2 / (1 - p1)).
 FORMA = os.environ.get("VLLM_Q4_ARBOL_FORMA", "0") == "1"
 RECALIBRAR = os.environ.get("VLLM_Q4_ARBOL_FORMA_RECALIBRAR", "0") == "1"
 CON_HOJAS = bool(HOJAS) or FORMA
@@ -254,6 +257,11 @@ class _E:
     recalibradas = 0    # veces que se rehicieron f y g (RECALIBRAR)
     sorteo = False      # el paso tiene algun pedido con temperatura > 0 (RESIDUO)
 
+    todo_sorteo = False  # todos los pedidos del paso con temperatura > 0
+    cnt_cal = None       # RECALIBRAR: contadores de SK-102 de los pasos de sorteo
+    version_cal = None   # RECALIBRAR: version de la capa con que se cuenta
+    reinicios = 0        # RECALIBRAR: veces que se reiniciaron por cambio de version
+
     def __init__(self) -> None:
         self.cadena_por: dict[str, int] = {}  # FORMA: pasos por la cadena, por motivo
 
@@ -289,7 +297,8 @@ def _no_elegible(ib) -> str | None:
     R = int(ib.num_reqs)
     idx = ib.idx_mapping_np[:R]
     sm = r.sampler
-    E.sorteo = bool((sm.sampling_states.temperature.np[idx] != 0).any())
+    con_t = sm.sampling_states.temperature.np[idx] != 0
+    E.sorteo, E.todo_sorteo = bool(con_t.any()), bool(con_t.all())
     if COINCIDENCIA or RESIDUO:
         # con sorteo: penalidades por rama (``penal_arbol_q4``) y filtros por fila;
         # fuera lo que cuenta posiciones o tokens con la cadena. ``use_logit_bias``
@@ -1111,6 +1120,11 @@ def compactar(runner, hidden_states: torch.Tensor, ib) -> None:
     if FORMA:
         contar_forma(E.forma, idx, E.banda, E.tab["hojas"], E.num, hay, d,
                      E.alt.shape[1], arbol_q4.NB, E.cnt_forma)
+        if RECALIBRAR and E.todo_sorteo:
+            # la calibracion solo con pasos de sorteo: greedy (coincidencia con el
+            # argmax) mide otra cosa y decide con las tablas iniciales
+            contar_forma(E.forma, idx, E.banda, E.tab["hojas"], E.num, hay, d,
+                         E.alt.shape[1], arbol_q4.NB, E.cnt_cal)
     E.pend_sucio = True
     _informar()
 
@@ -1149,13 +1163,45 @@ def _vistas(c: torch.Tensor, K: int):
 
 
 def _recalibrar() -> None:
-    """f = aceptados / propuestos y g = aceptadas / evaluadas por posicion y tramo, con
-    al menos MIN_MUESTRAS; si no, el valor inicial. En la placa, sin esperar."""
+    """f = aceptados / propuestos y g = aceptadas / evaluadas por posicion y tramo, de
+    los pasos de sorteo contados desde el arranque o desde el ultimo cambio de version
+    de la capa (``E.cnt_cal``), en los tramos con al menos MIN_MUESTRAS; en los demas
+    queda el valor vigente (al arrancar, el inicial). En la placa, sin esperar."""
     E.recalibradas += 1
-    pf, af, pg, ag, _, _ = _vistas(E.cnt_forma, E.F.shape[0])
-    for tab, ini, p, a in ((E.F, E.F0, pf, af), (E.G, E.G0, pg, ag)):
+    pf, af, pg, ag, _, _ = _vistas(E.cnt_cal, E.F.shape[0])
+    for tab, p, a in ((E.F, pf, af), (E.G, pg, ag)):
         tab.copy_(torch.where(p >= MIN_MUESTRAS, a.float() / p.clamp_min(1).float(),
-                              ini))
+                              tab))
+
+
+def version_capa() -> int | None:
+    """La version de la capa correctora en servicio (None sin capa)."""
+    from vllm.idiotsavant.vivo import control as _vc
+
+    v = _vc.actual()
+    corr = getattr(v, "corr", None) if v is not None else None
+    if corr is None:
+        return None
+    return int(corr.ranuras[corr.usar]["version"])
+
+
+def reiniciar_si_cambio(version: int | None) -> bool:
+    """RECALIBRAR: con otra version de la capa en servicio, los contadores de la
+    calibracion vuelven a cero (las tablas quedan como estan hasta que cada tramo
+    junte MIN_MUESTRAS de la version nueva). Los dos rangos cambian de version en el
+    mismo paso (la capa tiene que dar el mismo borrador en los dos), asi que
+    reinician en el mismo paso y sus tablas siguen iguales. Devuelve si reinicio."""
+    if version == E.version_cal:
+        return False
+    primera = E.version_cal is None
+    E.version_cal = version
+    if primera or E.cnt_cal is None:
+        return False
+    E.cnt_cal.zero_()
+    E.reinicios += 1
+    log.info("[Q4 ARBOL] calibracion de la forma reiniciada: version %s de la capa",
+             version)
+    return True
 
 
 def _nombre(h: tuple[int, ...]) -> str:
@@ -1186,7 +1232,9 @@ def _lineas_forma(descartadas: int) -> None:
         "[Q4 ARBOL CALIBRACION] tablas %s; f por posicion (aceptados/propuestos): %s; "
         "g por posicion (aceptadas/evaluadas): %s; f por tramo de p1: %s; g por tramo "
         "de p2/(1-p1): %s",
-        f"recalibradas {E.recalibradas} veces en {E.pasos_arbol} pasos con arbol"
+        f"recalibradas {E.recalibradas} veces en {E.pasos_arbol} pasos con arbol "
+        f"(solo pasos de sorteo; reiniciadas {E.reinicios} veces por cambio de la "
+        f"capa, version {E.version_cal})"
         if RECALIBRAR else "iniciales",
         tasas(pf, af, 1), tasas(pg, ag, 1), tasas(pf, af, 0), tasas(pg, ag, 0))
 
@@ -1248,6 +1296,8 @@ def _preparar_forma(spec, n: int, K: int, dev) -> None:
     E.F, E.G = E.F0.clone(), E.G0.clone()
     m = 4 * K * NB + 2 * len(arbol_q4.FORMAS) + 3
     E.cnt_forma = torch.zeros(m, dtype=torch.int64, device=dev)
+    if RECALIBRAR:
+        E.cnt_cal = torch.zeros(m, dtype=torch.int64, device=dev)
     E.h_forma = torch.zeros(m, dtype=torch.int64, pin_memory=True)
 
 
@@ -1274,7 +1324,15 @@ def _elegir_forma(spec, ib, draft, R: int) -> None:
     if temp.dtype != torch.float32:
         raise RuntimeError(f"VLLM_Q4_ARBOL_FORMA: temperatura {temp.dtype}")
     idx = _idx32(ib, R)
-    elegir_forma(sc, cand, draft, idx, ncomp, temp, E.F, E.G,
+    F, G = E.F0, E.G0
+    if RECALIBRAR:
+        reiniciar_si_cambio(version_capa())
+        # las tablas medidas solo en un lote todo de sorteo (con algun greedy, las
+        # iniciales: lo que se mide es la aceptacion con temperatura)
+        t_np = runner.sampler.sampling_states.temperature.np[ib.idx_mapping_np[:R]]
+        if bool((t_np != 0).all()):
+            F, G = E.F, E.G
+    elegir_forma(sc, cand, draft, idx, ncomp, temp, F, G,
                  E.tab["hojas"], E.alt, E.forma, E.banda, medible=RESIDUO)
     if RESIDUO:
         from vllm.idiotsavant import residuo_q4
