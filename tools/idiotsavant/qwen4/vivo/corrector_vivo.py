@@ -300,6 +300,11 @@ def _texto_hojas(h: dict) -> str:
                 f"(control: suma de la probabilidad de la hoja servida "
                 f"{c['prob']:.1f}), esperada con la hoja servida "
                 f"{c['servida'] / n:.4f}, con la cruda {c['cruda'] / n:.4f}")
+        c = h.get((v, "unica"))
+        if c and c["n"]:
+            partes.append(
+                f"version {v} deterministas (un solo candidato): {c['n']} evaluadas, "
+                f"aceptadas {c['aceptadas']} (esperadas r(x2) {c['prob']:.1f})")
     salt = sum(c["saltadas"] for k, c in h.items() if k[1] is None)
     return ("por la regla del residuo (T > 0, mismo corte y mismo r; desde el "
             "arranque): " + "; ".join(partes) + f"; saltadas {salt}")
@@ -685,6 +690,9 @@ def regla_hoja(p_tau: float, p: np.ndarray, q_srv: np.ndarray, q_otra: np.ndarra
     return out[0][0], out[1][0], r, out[0][1]
 
 
+HOJA_EVAL_UNICA = 2  # ``hoja_eval`` de una hoja determinista (``arbol_vivo``)
+
+
 def hojas_residuo(d: dict, pos: dict) -> dict:
     """Por cada hoja evaluada (``hoja_eval``, temperatura > 0) de un fragmento: la
     regla del residuo con la p del Qwen4 de la fila del corte y la del camino (p_tau
@@ -731,6 +739,18 @@ def hojas_residuo(d: dict, pos: dict) -> dict:
         c = pos["cand"][u]
         prim1 = int(np.argmax(c == c[k1]))
         prim2 = int(np.argmax(c == c[kh]))
+        if int(d["hoja_eval"][r_, j_]) == HOJA_EVAL_UNICA:
+            # hoja determinista (un solo candidato vivo, DECISIONES 85): propuesta
+            # delta(x2), se acepta con r(x2); la regla de q' no la conoce
+            p_tau = float(np.exp(log_tau))
+            pu, qu = _por_token(c, pos["p"][u]), _por_token(c, q_s[u])
+            res = np.maximum(p_tau * pu - qu, 0.0)
+            Z = res.sum() + p_tau * max(1.0 - float(pu.sum()), 0.0)
+            cu = out[(v, "unica")]
+            cu["n"] += 1
+            cu["aceptadas"] += acept
+            cu["prob"] += float(res[prim2] / Z) if Z > 0 else 0.0
+            continue
         regla = regla_hoja(float(np.exp(log_tau)), _por_token(c, pos["p"][u]),
                            _por_token(c, q_s[u]), _por_token(c, q_0[u]), prim1)
         if regla is None:

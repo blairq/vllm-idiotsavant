@@ -146,6 +146,28 @@ def test_filtered_signals_are_what_sk101_reads():
     np.testing.assert_allclose(fF[:, 3], 1.0)
 
 
+def test_trainer_counts_deterministic_leaves_apart(tmp_path):
+    """The trainer's leaf rows (``hojas_residuo``): leaves marked deterministic
+    (``hoja_eval`` = 2) are counted under their own key with r(x2), not skipped."""
+    FMT.escribir_fragmento(tmp_path, 1, _tree_fragment(600, 2, leaf_at_cut=True))
+    fr = FMT.leer_fragmento(tmp_path / "000001")
+    fr["_numero"] = 1
+    d = AD.CV.juntar([fr])
+    pos, _ = AD.CV.posiciones(d)
+    antes = AD.CV.hojas_residuo(d, pos)
+    n = sum(c["n"] for k, c in antes.items() if k[1] is not None)
+    assert n > 20
+    d["hoja_eval"] = np.where(d["hoja_eval"] != 0, 2, 0).astype(np.uint8)
+    h = AD.CV.hojas_residuo(d, pos)
+    salt = sum(c["saltadas"] for k, c in h.items() if k[1] is None)
+    unica = sum(c["n"] for k, c in h.items() if k[1] == "unica")
+    assert unica + salt == n + sum(c["saltadas"] for k, c in antes.items()
+                                   if k[1] is None)
+    assert unica >= n
+    assert all(0 <= c["prob"] <= c["n"] for k, c in h.items() if k[1] == "unica")
+    assert "deterministas (un solo candidato)" in AD.CV._texto_hojas(h)
+
+
 def test_served_leaves_at_the_cut_enter_and_explain_the_control(tmp_path):
     """Served shapes with leaves, some at the cut (evaluated, a third accepted): every
     step enters with chain length P - leaves, and the served expected tokens per step
