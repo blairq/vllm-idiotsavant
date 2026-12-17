@@ -1009,3 +1009,27 @@ def test_sin_cola_constante_fila_88():
                     "vllm/idiotsavant/kernels/cuda/sk101_arbol_forma.cu").split()
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 88 |")]
     assert fila and "Medido y descartado" in fila[0] and "294a1d9b22" in fila[0]
+
+
+def test_arbol_presupuesto_fila_89():
+    """Fila 89 (17-12): ``thinking_token_budget`` por camino en los pasos con arbol
+    (``VLLM_Q4_ARBOL_PRESUPUESTO``), desactivada por defecto: apagada no se instala el
+    gancho y ``_no_elegible`` sigue mandando esos pasos a la cadena; el
+    ``thinking_budget.py`` de upstream no lo nombra; fuera de la candidata."""
+    runner = (RAIZ / "vllm" / "idiotsavant" / "arbol_runner_q4.py").read_text()
+    assert ('PRESUPUESTO = os.environ.get("VLLM_Q4_ARBOL_PRESUPUESTO", "0") == "1"'
+            in runner)
+    assert "if PRESUPUESTO:\n        _instalar_presupuesto()" in _cuerpo(
+        runner, "instalar")
+    assert "if not PRESUPUESTO and tb.enabled" in _cuerpo(runner, "_no_elegible")
+    gancho = _cuerpo(runner, "_instalar_presupuesto")
+    assert ("if PRESUPUESTO and E.en_arbol and logits.shape[0] == E.filas == R * T:"
+            in gancho)
+    tb = (RAIZ / "vllm" / "v1" / "worker" / "gpu" / "sample" / "thinking_budget.py"
+          ).read_text()
+    assert "arbol_runner_q4" not in tb
+    llaves = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
+    assert "arbol_forma" in llaves["arbol_presupuesto"].pide
+    assert "arbol_presupuesto" not in llaves_q4.CANDIDATA["llaves"]
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 89 |")]
+    assert fila and "desactivada por defecto" in fila[0] and "793b73cc5d" in fila[0]
