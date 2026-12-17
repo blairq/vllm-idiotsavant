@@ -29,11 +29,14 @@ K, P, D = FMT.K, FMT.P, FMT.D
 RESPUESTA = AD.TRAMOS.index("respuesta")
 
 
-def _tree_fragment(n: int, seed: int) -> dict:
-    """Answer-segment steps at T = 1 with a served shape from ``FORMAS`` that never
-    hangs a leaf at the cut tau (so no leaf is evaluated or accepted): nb = P -
-    leaves, tau uniform in 0..nb, ns = tau + 1, the Qwen4 row verified for j <
-    min(ns, nb)."""
+def _tree_fragment(n: int, seed: int, leaf_at_cut: bool = False) -> dict:
+    """Answer-segment steps at T = 1 with a served shape from ``FORMAS``; the
+    captured nb is P (the draft length, as the engine writes it) and the served
+    chain has P - leaves nodes; tau uniform in 0..chain, ns = tau + 1, the Qwen4 row
+    verified for j < ns. Without ``leaf_at_cut`` a shape with a leaf at the cut is
+    replaced by the chain. With it, that leaf is evaluated and accepted one time in
+    three (``hoja_origen`` BONO at tau, ``origen`` BONO at tau + 1, the chain index
+    in ``idx_cadena``, ns = tau + 2)."""
     AQ = AD._arbol_q4()
     rng = np.random.default_rng(seed)
     meta = np.zeros(n, FMT.META)
@@ -50,33 +53,45 @@ def _tree_fragment(n: int, seed: int) -> dict:
     s = (rng.standard_normal((n, P, K)) * 2.0).astype(np.float32)
     lg = s + rng.standard_normal((n, P, K)).astype(np.float32)
     lp = (lg - np.log(np.exp(lg).sum(-1, keepdims=True))).astype(np.float32)
+    z = np.zeros
     hoja_tok = np.full((n, P), -1, np.int32)
     hoja_idx = np.full((n, P), -1, np.int8)
+    hoja_origen = z((n, P), np.uint8)
+    hoja_eval = z((n, P), np.uint8)
+    origen = z((n, P), np.uint8)
+    idx = z((n, P), np.int8)
+    meta["nb"] = P
     for r in range(n):
         h = AQ.FORMAS[rng.integers(len(AQ.FORMAS))]
-        nb = P - len(h)
-        tau = int(rng.integers(0, nb + 1))
-        if tau < nb and tau in h:
-            h = ()
-            nb = P
-        meta["nb"][r] = nb
-        meta["ns"][r] = tau + 1
+        cadena = P - len(h)
+        tau = int(rng.integers(0, cadena + 1))
+        ns = tau + 1
+        if tau < cadena and tau in h:
+            if not leaf_at_cut:
+                h = ()
+            else:
+                hoja_eval[r, tau] = 1
+                if rng.random() < 1 / 3:
+                    hoja_origen[r, tau] = FMT.HOJA_BONO
+                    origen[r, tau + 1] = FMT.ORIGEN_BONO
+                    idx[r, tau] = 1
+                    ns = tau + 2
+        meta["ns"][r] = ns
         for j in h:
             hoja_tok[r, j] = 101
             hoja_idx[r, j] = 1
-        lp[r, min(tau + 1, nb):] = np.nan
-    z = np.zeros
+        lp[r, ns:] = np.nan
     return {
         "meta": meta,
         "cand": np.broadcast_to(np.arange(100, 100 + K, dtype=np.int32),
                                 (n, P, K)).copy(),
-        "idx": z((n, P), np.int8), "s": s, "x": z((n, P, K, D), np.float16),
+        "idx": idx, "s": s, "x": z((n, P, K, D), np.float16),
         "g": z((n, P, K), np.float16), "pen_cuenta": z((n, P, K), np.int16),
         "pen_prompt": z((n, P, K), np.uint8), "lp": lp,
         "emit": np.full((n, P + 1), -1, np.int32),
         "hoja_idx": hoja_idx, "hoja_tok": hoja_tok,
-        "hoja_origen": z((n, P), np.uint8), "hoja_eval": z((n, P), np.uint8),
-        "origen": z((n, P), np.uint8), "lp_hoja": z((n, P, K), np.float32),
+        "hoja_origen": hoja_origen, "hoja_eval": hoja_eval,
+        "origen": origen, "lp_hoja": z((n, P, K), np.float32),
         "s_hoja": z((n, P, K), np.float32), "x_hoja": z((n, P, K, D), np.float16),
         "g_hoja": z((n, P, K), np.float16),
         FMT.CAMPO_IDX_CADENA: z((n, P), np.int8),
@@ -95,9 +110,39 @@ def test_policies_run_and_the_control_closes(tmp_path, capsys):
     m = re.search(r"control: tok/paso emitido real ([0-9.]+), esperado con la "
                   r"servida ([0-9.]+)", out)
     assert m and m.group(1) == m.group(2), out
-    # every cut has its verified row, so the leaf expectation is computed for all
-    m = re.search(r"con la esperada de la hoja en el corte (\d+) de (\d+) cortes", out)
-    assert m and m.group(1) == m.group(2) and int(m.group(2)) > 0
+    # steps with served leaves enter too (captured nb = P): all 800 steps
+    assert "entran 800 de 800 pasos del tramo" in out, out
+    # every cut has its verified row and chain index
+    m = re.search(r"esperada de la hoja en el corte: cortes (\d+); calculada (\d+), "
+                  r"sin la fila verificada 0, sin el indice de la cadena 0, "
+                  r"Z = 0 (\d+), q de la cadena = 1 (\d+)", out)
+    assert m and int(m.group(2)) > 0, out
+    assert int(m.group(1)) == sum(int(m.group(i)) for i in (2, 3, 4)), out
+
+
+def test_served_leaves_at_the_cut_enter_and_explain_the_control(tmp_path):
+    """Served shapes with leaves, some at the cut (evaluated, a third accepted): every
+    step enters with chain length P - leaves, and the served expected tokens per step
+    differ from the emitted ones exactly by the expected minus the accepted leaves
+    at the cut."""
+    AQ = AD._arbol_q4()
+    FMT.escribir_fragmento(tmp_path, 1, _tree_fragment(600, 2, leaf_at_cut=True))
+    fr = FMT.leer_fragmento(tmp_path / "000001")
+    fr["_numero"] = 1
+    d = AD.filas_politicas(AD.CV.juntar([fr]), RESPUESTA)
+    assert d["tramo"] == 600 and len(d["tau"]) == 600
+    assert d["nb_P"] == 600
+    assert d["hojas"].any(1).sum() > 100
+    np.testing.assert_array_equal(d["nb"], P - d["hojas"].sum(1))
+    assert d["ev"].sum() > 20 and 0 < d["ac"].sum() < d["ev"].sum()
+    assert np.isfinite(d["e"][d["ev"]]).all()
+    serv = np.array([AQ.FORMAS.index(tuple(np.nonzero(h)[0].tolist()))
+                     for h in d["hojas"]])
+    f = np.full((600, P), 0.5)
+    v, imp = AD.valor_politica(AQ, d, serv, f, f)
+    assert not imp.any()
+    np.testing.assert_allclose(v - d["ns"],
+                               np.where(d["ev"], d["e"], 0.0) - d["ac"], atol=1e-12)
 
 
 def test_value_past_a_fully_accepted_served_chain():

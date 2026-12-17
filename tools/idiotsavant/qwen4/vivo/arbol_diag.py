@@ -31,7 +31,11 @@ aceptacion esperada de una hoja sorteada en el corte (regla del residuo con la f
 verificada del Qwen4, colgada o no) y, por version, el valor fuera de linea de
 politicas de la forma (la servida, la cadena, la mejor fija y SK-101 con tablas de 20
 tramos o finas sobre la senal leida o la cruda, con la regla medible), con tablas
-ajustadas en una mitad de los pedidos y evaluadas en la otra. Supuestos: la cadena
+ajustadas en una mitad de los pedidos y evaluadas en la otra; entran todos los pasos
+del tramo con borrador, con la cadena servida de min(nb, P - hojas) nodos (la captura
+escribe nb = P, el largo del borrador); controles: la esperada de la hoja contra las
+aceptadas de las hojas evaluadas de verdad, y el esperado con la forma servida
+contra el emitido real (difieren solo en esas hojas). Supuestos: la cadena
 se acepta igual con cualquier forma (mismo corte tau mientras quepa); la hoja vale
 su esperada en el corte; lo de mas alla de la cadena servida (tau = nb) se imputa
 con las tablas finas de la p1 leida en todas las politicas; sin la regla del cierre
@@ -294,17 +298,28 @@ def _senales(fr: dict, corregido: bool) -> tuple[np.ndarray, np.ndarray]:
     return f, qm
 
 
-def esperada_en_el_corte(fr: dict, tau: np.ndarray, nb: np.ndarray) -> np.ndarray:
-    """[n] aceptacion esperada de una hoja sorteada en el nodo del corte tau (< nb),
-    colgada o no: la regla del residuo (``corrector_vivo.regla_hoja``) con la p del
-    Qwen4 de la fila verificada del corte, la q servida y p_tau = prod min(p/q, 1) de
-    la cadena aceptada antes (como ``corrector_vivo.hojas_residuo``). NaN sin corte o
-    sin la fila; 0 si la regla no evalua (Z = 0 o q del token de la cadena = 1)."""
+# por que una fila con corte tiene o no la esperada de la hoja
+MOTIVOS = ("calculada", "sin la fila verificada", "sin el indice de la cadena",
+           "Z = 0", "q de la cadena = 1")
+SIN_CORTE = -1
+
+
+def esperada_en_el_corte(fr: dict, tau: np.ndarray,
+                         nb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """([n] aceptacion esperada de una hoja sorteada en el nodo del corte tau (< nb,
+    el largo de la cadena servida), colgada o no: la regla del residuo
+    (``corrector_vivo.regla_hoja``) con la p del Qwen4 de la fila verificada del
+    corte, la q servida y p_tau = prod min(p/q, 1) de la cadena aceptada antes (como
+    ``corrector_vivo.hojas_residuo``); [n] el motivo, indice de ``MOTIVOS`` o
+    ``SIN_CORTE``). NaN sin corte o sin la fila; 0 si la regla no evalua (Z = 0, o q
+    del token de la cadena = 1: no hay hoja que sortear)."""
     n = len(fr["meta"])
     out = np.full(n, np.nan)
+    mot = np.full(n, SIN_CORTE, np.int64)
+    mot[tau < nb] = 1
     pos, _ = CV.posiciones(fr)
     if not len(pos.get("p", ())):
-        return out
+        return out, mot
     mapa = np.full((n, P), -1, np.int64)
     mapa[pos["fila"], pos["j"]] = np.arange(len(pos["p"]))
     q_s = np.exp(CV.log_q(pos, pos["g_serv"].astype(np.float32)))
@@ -318,6 +333,7 @@ def esperada_en_el_corte(fr: dict, tau: np.ndarray, nb: np.ndarray) -> np.ndarra
         k1 = int(icad[r_, j_]) if acept and icad is not None else (
             -1 if acept else int(fr["idx"][r_, j_]))
         if k1 < 0:
+            mot[r_] = 2
             continue
         log_tau = 0.0
         for i in range(j_):
@@ -335,34 +351,55 @@ def esperada_en_el_corte(fr: dict, tau: np.ndarray, nb: np.ndarray) -> np.ndarra
         qs = CV._por_token(c, q_s[u])
         regla = CV.regla_hoja(float(np.exp(log_tau)), CV._por_token(c, pos["p"][u]),
                               qs, qs, prim1)
-        out[r_] = 0.0 if regla is None else regla[0]
-    return out
+        if regla is None:
+            out[r_] = 0.0
+            mot[r_] = 4 if qs[prim1] >= 1 else 3
+        else:
+            out[r_] = regla[0]
+            mot[r_] = 0
+    return out, mot
+
+
+CUENTAS = ("descartadas", "tramo", "nb_P", "nb_cadena", "nb_otro")
 
 
 def filas_politicas(fr: dict, tramo_sel: int) -> dict | None:
-    """Por fila del tramo (posicion 0) con temperatura > 0 y nb = P - hojas servidas:
-    version, pedido, nb, tau, hojas servidas, emitidos, senales leidas y crudas y la
-    esperada de la hoja en el corte."""
+    """Por fila del tramo (posicion 0) con temperatura > 0 y borrador (nb > 0):
+    version, pedido, nb (el largo de la cadena servida: min(nb, P - hojas
+    servidas)), tau, hojas servidas, emitidos, la hoja evaluada y aceptada en tau,
+    senales leidas y crudas y la esperada de la hoja en el corte con su motivo. Y las
+    cuentas: filas del tramo, descartadas y como viene ``nb`` en la captura (P, el
+    largo de la cadena u otro)."""
     m = fr["meta"]
     if not len(m) or "hoja_tok" not in fr:
         return None
     ns = m["ns"].astype(np.int64)
-    nb = np.minimum(m["nb"].astype(np.int64), P)
+    hojas = fr["hoja_tok"] >= 0
+    nb_cap = np.minimum(m["nb"].astype(np.int64), P)
+    nb = np.minimum(nb_cap, P - hojas.sum(1))
     bono = fr["hoja_origen"] == FMT.HOJA_BONO
     tau = np.minimum(np.clip(ns - 1 - bono.any(1), 0, None), nb)
-    hojas = fr["hoja_tok"] >= 0
     tramo = np.minimum(m["tramo"][:, 0].astype(np.int64), len(TRAMOS) - 1)
-    sel = (tramo == tramo_sel) & (m["temp"] > 0) & (nb == P - hojas.sum(1))
+    en_tramo = tramo == tramo_sel
+    sel = en_tramo & (m["temp"] > 0) & (nb > 0)
     if not sel.any():
         return None
     fl, gl = _senales(fr, True)
     fc, gc = _senales(fr, False)
-    e = esperada_en_el_corte(fr, tau, nb)
+    e, mot = esperada_en_el_corte(fr, tau, nb)
+    filas = np.arange(len(m))
+    tt = np.minimum(tau, P - 1)
+    ev = (fr["hoja_eval"][filas, tt] != 0) & (tau < nb)
+    ac = ev & bono[filas, tt]
     return {"version": m["version"][sel].astype(np.int64),
             "pedido": m["pedido"][sel].astype(np.int64), "nb": nb[sel],
             "tau": tau[sel], "hojas": hojas[sel], "ns": ns[sel],
             "fl": fl[sel], "gl": gl[sel], "fc": fc[sel], "gc": gc[sel], "e": e[sel],
-            "descartadas": int(((tramo == tramo_sel) & ~sel).sum())}
+            "mot": mot[sel], "ev": ev[sel], "ac": ac[sel],
+            "tramo": int(en_tramo.sum()), "descartadas": int((en_tramo & ~sel).sum()),
+            "nb_P": int((sel & (nb_cap == P)).sum()),
+            "nb_cadena": int((sel & (nb_cap == nb) & (nb_cap < P)).sum()),
+            "nb_otro": int((sel & (nb_cap != nb) & (nb_cap < P)).sum())}
 
 
 def _bins(x: np.ndarray, fino: bool) -> np.ndarray:
@@ -496,12 +533,38 @@ def politicas(raiz: pathlib.Path, tramo_nom: str) -> int:
     if not partes:
         _fila(f"{raiz.name} MAL sin filas del arbol en {tramo_nom}")
         return 1
-    d = {k: (np.concatenate([p[k] for p in partes]) if k != "descartadas"
-             else sum(p[k] for p in partes)) for k in partes[0]}
-    _fila(f"{raiz.name} politicas {tramo_nom}: filas {len(d['tau'])} (descartadas "
-          f"{d['descartadas']}: nb distinto de P - hojas servidas); con la esperada de "
-          f"la hoja en el corte {int(np.isfinite(d['e']).sum())} de "
-          f"{int((d['tau'] < d['nb']).sum())} cortes")
+    d = {k: (sum(p[k] for p in partes) if k in CUENTAS
+             else np.concatenate([p[k] for p in partes])) for k in partes[0]}
+    # la forma servida (indice de FORMAS); una que no esta en FORMAS no entra
+    indice = {h: k for k, h in enumerate(AQ.FORMAS)}
+    d["serv"] = np.array([indice.get(tuple(np.nonzero(h)[0].tolist()), -1)
+                          for h in d["hojas"]], np.int64)
+    fuera = int((d["serv"] < 0).sum())
+    d = {k: (x[d["serv"] >= 0] if isinstance(x, np.ndarray) else x)
+         for k, x in d.items()}
+    _fila(f"{raiz.name} politicas {tramo_nom}: entran {len(d['tau'])} de "
+          f"{d['tramo']} pasos del tramo (fuera {d['descartadas']} con T = 0 o sin "
+          f"borrador y {fuera} con una forma que no esta en FORMAS); nb de la "
+          f"captura: P en {d['nb_P']}, el largo de la cadena servida en "
+          f"{d['nb_cadena']}, otro en {d['nb_otro']} (la cadena servida se toma como "
+          f"min(nb, P - hojas)); con hojas servidas {int(d['hojas'].any(1).sum())}")
+    cortes = d["tau"] < d["nb"]
+    for v in np.unique(d["version"]):
+        sv = d["version"] == v
+        pre = f"{raiz.name} v{v} {tramo_nom}"
+        mot = collections.Counter(d["mot"][sv & cortes].tolist())
+        _fila(f"{pre} esperada de la hoja en el corte: cortes "
+              f"{int((sv & cortes).sum())}; "
+              + ", ".join(f"{MOTIVOS[k]} {mot.get(k, 0)}" for k in range(len(MOTIVOS))))
+        # control de la esperada: sobre las hojas evaluadas de verdad en el corte,
+        # la media de la esperada contra la parte aceptada
+        for nom, mj in (("j0", d["tau"] == 0), ("todas", np.ones_like(sv))):
+            ev = sv & d["ev"] & mj & np.isfinite(d["e"])
+            ac = int((ev & d["ac"]).sum())
+            _fila(f"{pre} control de la esperada {nom}: hojas evaluadas {int(ev.sum())}"
+                  f", aceptadas {ac} ({ac / max(int(ev.sum()), 1):.4f}), esperada "
+                  f"{d['e'][ev].sum():.1f} ({d['e'][ev].mean() if ev.any() else 0:.4f})"
+                  f"; sin la esperada {int((sv & d['ev'] & mj).sum() - ev.sum())}")
     # (a) y (b): f de j0 por tramo fino de la p1 leida y de la cruda
     for v in np.unique(d["version"]):
         sv = d["version"] == v
@@ -537,13 +600,12 @@ def politicas(raiz: pathlib.Path, tramo_nom: str) -> int:
         reparto = {k: collections.Counter() for k in nom_pol}
         idx_v = np.nonzero(sv)[0]
         ped = d["pedido"][idx_v]
-        serv = np.array([AQ.FORMAS.index(tuple(np.nonzero(h)[0].tolist()))
-                         for h in d["hojas"][idx_v]])
+        serv = d["serv"][idx_v]
         for mitad in (0, 1):
             ev = (ped % 2) == mitad
             aj = np.zeros(len(d["tau"]), bool)
             aj[idx_v[~ev]] = True
-            de = {k: x[idx_v[ev]] for k, x in d.items() if k != "descartadas"}
+            de = {k: x[idx_v[ev]] for k, x in d.items() if isinstance(x, np.ndarray)}
             t_imp = ajustar(d, aj, "l", True)
             f_imp, g_imp = fg_de(de, t_imp)
             tablas = {"SK-101 20 tramos leida": ajustar(d, aj, "l", False),
@@ -553,7 +615,8 @@ def politicas(raiz: pathlib.Path, tramo_nom: str) -> int:
             ne = int(ev.sum())
             elegidas = {"servida": serv[ev], "cadena": np.zeros(ne, np.int64)}
             # la mejor forma fija, elegida en la mitad de ajuste
-            de_aj = {k: x[idx_v[~ev]] for k, x in d.items() if k != "descartadas"}
+            de_aj = {k: x[idx_v[~ev]] for k, x in d.items()
+                     if isinstance(x, np.ndarray)}
             fa, ga = fg_de(de_aj, t_imp)
             mf = [valor_politica(AQ, de_aj, np.full(len(de_aj["tau"]), k), fa, ga)[0]
                   .mean() for k in range(len(AQ.FORMAS))]
@@ -575,8 +638,14 @@ def politicas(raiz: pathlib.Path, tramo_nom: str) -> int:
             _fila(f"{pre} politica {nom}: tok/paso esperado {vals[nom].mean():.4f} "
                   f"(imputado {imps[nom].mean():.4f}); contra SK-101 20 tramos leida "
                   f"{_media_ic(vals[nom] - base, ped)}; formas {rep}")
+        # el esperado de la servida difiere del real solo en las hojas evaluadas en el
+        # corte (esperada en lugar de la aceptacion sorteada)
+        hc = d["ev"][idx_v]
+        dif = (np.where(hc, np.nan_to_num(d["e"][idx_v]), 0.0)
+               - d["ac"][idx_v]).mean()
         _fila(f"{pre} control: tok/paso emitido real {real:.4f}, esperado con la "
-              f"servida {vals['servida'].mean():.4f}")
+              f"servida {vals['servida'].mean():.4f}; esperada menos aceptada de las "
+              f"hojas en el corte {dif:+.4f} por paso")
     return 0
 
 
