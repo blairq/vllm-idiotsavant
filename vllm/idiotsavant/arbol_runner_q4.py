@@ -1133,9 +1133,10 @@ def instalar() -> None:
     if CON_HOJAS and _vivo.ACTIVO:
         raise ValueError(
             "VLLM_Q4_ARBOL_HOJAS / VLLM_Q4_ARBOL_FORMA no van con VLLM_Q4_VIVO: la "
-            "captura, el rechazo liviano y la union de la capa en vivo suponen la "
-            "cadena (con hojas, la captura fallaria y la union quedaria mal "
-            "etiquetada)")
+            "correccion de la capa y el empujon de tokens si andan con el arbol (entran "
+            "antes de los puntajes que lee SK-101), pero la captura, el rechazo liviano "
+            "y la union de la capa en vivo suponen la cadena (con hojas, la captura "
+            "fallaria y la union quedaria mal etiquetada); falta integrarlos")
     msc.prepare_attn, msc.prepare_inputs = prepare_attn, prepare_inputs
     if CON_HOJAS:
         _instalar_hojas()
