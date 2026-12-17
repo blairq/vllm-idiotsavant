@@ -184,6 +184,52 @@ def revisar_tiempos(log: pathlib.Path, panel) -> None:
     panel.anotar(revisar_texto_tiempos(registro_servidor.leer(log))[1])
 
 
+_FORMA = re.compile(
+    r"Worker_TP(\d+).*?\[Q4 ARBOL FORMA\] pasos por forma: (.*?); tok/paso por "
+    r"forma: (.*?); tok/paso ([\d.]+) en (\d+) pedidos-paso; hojas propuestas (\d+) "
+    r"evaluadas (\d+) aceptadas (\d+); descartadas por cierre (\d+)", re.M)
+
+
+def revisar_texto_forma(texto: str) -> tuple[bool, str]:
+    """Fila ``arbol forma`` (``--arbol-forma``): la ultima linea de cada rango, con los
+    pedidos-paso por forma elegida, tok/paso por forma y en total, y las hojas
+    propuestas, evaluadas (se llego a su nodo y la cadena fallo ahi) y aceptadas. MAL
+    si falta un rango, si no hubo pedidos-paso o si alguna hoja que coincidia se
+    descarto por cierre de grupo: SK-101 elige con la base real del paso siguiente y
+    ``aceptar`` la vuelve a mirar, asi que las descartadas tienen que ser 0."""
+    ultimas = {int(r): m for r, *m in _FORMA.findall(texto)}
+    ok = sorted(ultimas) == list(range(TP)) and all(
+        int(m[3]) > 0 and int(m[7]) == 0 for m in ultimas.values())
+    partes = "; ".join(
+        f"r{r}: tok/paso {m[2]} en {m[3]} pedidos-paso; por forma {m[0]}; tok/paso "
+        f"por forma {m[1]}; hojas propuestas {m[4]} evaluadas {m[5]} aceptadas {m[6]}; "
+        f"descartadas por cierre {m[7]}" for r, m in sorted(ultimas.items()))
+    return ok, (f"arbol forma {'ok ' if ok else 'MAL'} "
+                + (partes or "sin la linea [Q4 ARBOL FORMA]"))
+
+
+def revisar_forma(log: pathlib.Path, panel) -> None:
+    ok, fila = revisar_texto_forma(registro_servidor.leer(log))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_ARBOL_FORMA: fila arbol forma MAL: ver {log}")
+
+
+_CALIB = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL CALIBRACION\] (.*)$", re.M)
+
+
+def revisar_calibracion(log: pathlib.Path, panel) -> None:
+    """Fila ``arbol calibracion`` (``--arbol-forma``): la ultima linea de cada rango
+    (tablas iniciales o recalibradas; f y g por posicion y por tramo, aceptados /
+    propuestos). Solo anota."""
+    ultimas = {int(r): t.strip() for r, t in _CALIB.findall(
+        registro_servidor.leer(log))}
+    ok = sorted(ultimas) == list(range(TP))
+    panel.anotar(f"arbol calibracion {'ok ' if ok else 'MAL'} "
+                 + ("; ".join(f"r{r}: {t}" for r, t in sorted(ultimas.items()))
+                    or "sin la linea [Q4 ARBOL CALIBRACION]"))
+
+
 def revisar_tiempos_carga(panel) -> None:
     """Al arrancar: la linea de tiempos sale en los pasos con hojas de la bateria."""
     panel.anotar("arbol tiempos se anota despues de la bateria")

@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// SK-101: la forma del arbol reducido del Qwen4 elegida en la placa (VLLM_Q4_ARBOL_FORMA,
+// vllm/idiotsavant/arbol_runner_q4.py; DECISIONES fila 81, etapa B). Kernel nuevo, solo de la
+// opcion: no lo usa la cadena ni el 27B. Corre despues de proponer, fuera del forward: es logica
+// de control y lleva coma flotante (softmax de los puntajes del borrador y el valor esperado de
+// cada forma), en fp32 y sin atomicos (mismo resultado en cada corrida).
+//
+// Un bloque (un warp) por fila r del lote, en la ranura sl = idx[r] del pedido. El hilo s < K
+// (paso s del borrador, que propone el nodo s + 1 de la cadena):
+//
+// - de los puntajes del paso (``_selector_scores`` [r][s][TK], logits del selector sobre sus TK
+//   candidatos ``cand`` [sl][s][TK], condicionados al camino que eligio el borrador) saca p1, la
+//   probabilidad del token de la cadena (``draft`` [r][s]), y el alternativo: el candidato de
+//   mayor puntaje que no es el de la cadena (el primero en empate; sin ninguno, el de la cadena
+//   con p2 = 0), igual que ``arbol_runner_q4.alternativos``; p2 es su probabilidad;
+// - tramos: b1 = tramo de p1 y b2 = tramo de q = min(1, p2 / (1 - p1)) (la aceptacion de la
+//   hoja dado que el nodo s + 1 fallo), NB tramos de 1 / NB;
+// - f[s] = F[s][b1] y g[s] = G[s][b2] (tablas de la placa; al arrancar, el centro del tramo);
+// - escribe alt[sl][s] y banda[sl][s] = b1, banda[sl][K + s] = b2 (los lee la cuenta de SK-102).
+//
+// El hilo 0, con la base real del paso siguiente (``ncomp`` [sl], num_computed_tokens de la
+// placa despues de ``post_update``), valora cada forma t de ``hojas`` [S][2] (nodo de cada hoja,
+// -1 sin hoja; la cadena tiene K - hojas nodos):
+//
+//     llegar[0] = 1, llegar[i] = llegar[i - 1] * f[i - 1]
+//     valor = sum(llegar[i], i = 1 .. K - hojas) + sum(llegar[j] * (1 - f[j]) * g[j], hoja j)
+//
+// y una forma con una hoja j en cierre de grupo de QSA ((base + j + 2) % 4 == 0) no se elige. La
+// mayor gana; en empate, la de indice menor (la 0 es la cadena). Escribe forma[sl].
+
+#define KMAX 32
+
+extern "C" __global__ void __launch_bounds__(32)
+sk101_arbol_forma(const float* scores, const long long* cand, const long long* draft,
+                  const int* idx, const int* ncomp, const float* F, const float* G,
+                  const int* hojas, int S, int K, int TK, int NB,
+                  long long* alt, int* forma, int* banda)
+{
+    __shared__ float fs[KMAX];
+    __shared__ float gs[KMAX];
+    const int r = blockIdx.x;
+    const int s = threadIdx.x;
+    const int sl = idx[r];
+    if (s < K) {
+        const float* sc = scores + (static_cast<long long>(r) * K + s) * TK;
+        const long long* cd = cand + (static_cast<long long>(sl) * K + s) * TK;
+        const long long ch = draft[static_cast<long long>(r) * K + s];
+        float m = -INFINITY;
+        for (int i = 0; i < TK; ++i) m = fmaxf(m, sc[i]);
+        float suma = 0.f;
+        float s_ch = -INFINITY;
+        bool visto = false;
+        float s_alt = -INFINITY;
+        int i_alt = -1;
+        for (int i = 0; i < TK; ++i) {
+            const float x = sc[i];
+            if (x > -INFINITY) suma += __expf(x - m);
+            if (cd[i] == ch) {
+                if (!visto) { s_ch = x; visto = true; }
+            } else if (i_alt < 0 || x > s_alt) {
+                s_alt = x;
+                i_alt = i;
+            }
+        }
+        float p1 = 0.f, p2 = 0.f;
+        long long a = ch;
+        if (m > -INFINITY && suma > 0.f) {
+            if (visto && s_ch > -INFINITY) p1 = __expf(s_ch - m) / suma;
+            if (i_alt >= 0 && s_alt > -INFINITY) {
+                p2 = __expf(s_alt - m) / suma;
+                a = cd[i_alt];
+            }
+        }
+        const float resto = 1.f - p1;
+        const float q = resto > 0.f ? fminf(1.f, p2 / resto) : 0.f;
+        const int b1 = min(static_cast<int>(p1 * NB), NB - 1);
+        const int b2 = min(static_cast<int>(q * NB), NB - 1);
+        fs[s] = F[s * NB + b1];
+        gs[s] = G[s * NB + b2];
+        alt[static_cast<long long>(sl) * K + s] = a;
+        banda[static_cast<long long>(sl) * 2 * K + s] = b1;
+        banda[static_cast<long long>(sl) * 2 * K + K + s] = b2;
+    }
+    __syncthreads();
+    if (s != 0) return;
+    const long long base = ncomp[sl];
+    float llegar[KMAX + 1];
+    llegar[0] = 1.f;
+    for (int i = 1; i <= K; ++i) llegar[i] = __fmul_rn(llegar[i - 1], fs[i - 1]);
+    int mejor = 0;
+    float vmejor = -1.f;
+    for (int t = 0; t < S; ++t) {
+        const int h0 = hojas[2 * t], h1 = hojas[2 * t + 1];
+        const int nh = (h0 >= 0) + (h1 >= 0);
+        if ((h0 >= 0 && (base + h0 + 2) % 4 == 0) || (h1 >= 0 && (base + h1 + 2) % 4 == 0))
+            continue;
+        float v = 0.f;
+        for (int i = 1; i <= K - nh; ++i) v = __fadd_rn(v, llegar[i]);
+        if (h0 >= 0)
+            v = __fadd_rn(v, __fmul_rn(__fmul_rn(llegar[h0], __fsub_rn(1.f, fs[h0])), gs[h0]));
+        if (h1 >= 0)
+            v = __fadd_rn(v, __fmul_rn(__fmul_rn(llegar[h1], __fsub_rn(1.f, fs[h1])), gs[h1]));
+        if (v > vmejor) {
+            vmejor = v;
+            mejor = t;
+        }
+    }
+    forma[sl] = mejor;
+}

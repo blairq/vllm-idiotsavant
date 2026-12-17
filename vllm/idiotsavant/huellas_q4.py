@@ -111,6 +111,15 @@ def fijar_pares(d: torch.device, pares: list[tuple[int, int]]) -> None:
     _pares_flag[d.index].fill_(1 if pares else 0)
 
 
+def fijar_pares_de(d: torch.device, pares: torch.Tensor, flag: torch.Tensor) -> None:
+    """Lo mismo con los pares [NPARES, 2] y la bandera ya en la placa (la forma
+    elegida por SK-101, que la CPU no conoce)."""
+    if d.index not in _pares_flag:
+        return
+    _pares_idx[d.index].copy_(pares)
+    _pares_flag[d.index].copy_(flag)
+
+
 def _distintos(punto: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     if punto.endswith(".qsa_ids"):
         # como conjunto: los de ``a`` que no estan en ``b``, descontando uno (la

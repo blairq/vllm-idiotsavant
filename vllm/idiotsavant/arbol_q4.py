@@ -144,3 +144,53 @@ def profundidades(padre: list[int]) -> list[int]:
     for f, p in enumerate(padre):
         prof[f] = 0 if p < 0 else prof[p] + 1
     return prof
+
+
+# Forma elegida en la placa (``VLLM_Q4_ARBOL_FORMA``, etapa B): las formas fijas entre
+# las que elige SK-101 por pedido y por paso; la 0 es la cadena.
+FORMAS = ((), (0,), (1,), (2,), (3,), (0, 1), (0, 2), (1, 2))
+NB = 20  # tramos de probabilidad de la calibracion (0,05 cada uno)
+
+
+def padres_forma(hojas: tuple[int, ...], filas: int = T) -> list[int]:
+    """Padres de una forma fija: la cadena acortada y las hojas al final, sin ajustar
+    a la base (SK-101 no elige una forma con hoja en cierre de grupo)."""
+    c = filas - len(hojas)
+    if any(d < 0 or d >= c - 1 for d in hojas):
+        raise ValueError(f"forma {hojas}: hoja fuera de la cadena de {c} filas")
+    return list(range(-1, c - 1)) + list(hojas)
+
+
+def tablas_formas(dev: torch.device) -> dict[str, torch.Tensor]:
+    """Por forma: ``padre`` y ``salto`` int32 [S, T], ``retro`` int64 [S, T] y
+    ``hojas`` int32 [S, 2] (nodo de cada hoja, -1 sin hoja)."""
+    padre, salto, retro, hojas = [], [], [], []
+    for h in FORMAS:
+        p = padres_forma(h)
+        prof = profundidades(p)
+        padre.append(p)
+        salto.append([f - p[f] for f in range(T)])
+        retro.append([f - prof[f] for f in range(T)])
+        hojas.append((list(h) + [-1, -1])[:2])
+    i32 = dict(dtype=torch.int32, device=dev)
+    return dict(padre=torch.tensor(padre, **i32), salto=torch.tensor(salto, **i32),
+                retro=torch.tensor(retro, dtype=torch.int64, device=dev),
+                hojas=torch.tensor(hojas, **i32))
+
+
+def valor_forma(f: list[float], g: list[float], hojas: tuple[int, ...],
+                filas: int = T) -> float:
+    """Aceptados esperados de una forma (sin el bono). ``f[s]``: aceptacion del nodo
+    s + 1 de la cadena dado que se llego a su padre; ``g[s]``: aceptacion de una hoja
+    colgada del nodo s dado que se llego a s y el nodo s + 1 fallo. Referencia de
+    SK-101 (mismo orden de sumas)."""
+    c = filas - len(hojas)
+    llegar = [1.0]
+    for s in range(filas - 1):
+        llegar.append(llegar[-1] * f[s])
+    v = 0.0
+    for i in range(1, c):
+        v += llegar[i]
+    for j in hojas:
+        v += llegar[j] * (1.0 - f[j]) * g[j]
+    return v

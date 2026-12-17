@@ -272,8 +272,10 @@ def al_cargar(modelo: torch.nn.Module) -> None:
 
 
 def hojas_pedidas() -> bool:
-    """El arbol del Qwen4 con hojas (``VLLM_Q4_ARBOL_HOJAS``, arbol_runner_q4.HOJAS)."""
-    return bool(os.environ.get("VLLM_Q4_ARBOL_HOJAS", "").strip(", "))
+    """El arbol del Qwen4 con hojas (``VLLM_Q4_ARBOL_HOJAS``, arbol_runner_q4.HOJAS, o
+    la forma elegida en la placa, ``VLLM_Q4_ARBOL_FORMA``)."""
+    return (bool(os.environ.get("VLLM_Q4_ARBOL_HOJAS", "").strip(", "))
+            or os.environ.get("VLLM_Q4_ARBOL_FORMA", "0") == "1")
 
 
 def motivo_suelta(capa) -> str | None:

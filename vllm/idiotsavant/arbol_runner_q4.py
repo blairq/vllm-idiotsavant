@@ -4,9 +4,14 @@ defecto). No toca ``arbol_runner.py`` (el del 27B) ni ``opciones.py``: lo instal
 ``gdn_sk70_q4`` al cargar SK-97, solo con la opcion.
 
 Forma: ``VLLM_Q4_ARBOL_HOJAS`` (los nodos de la cadena de los que cuelga una hoja, en
-orden; vacia = la cadena) fijada a mano hasta la etapa B; ``arbol_q4.forma`` la ajusta
-por pedido a su base. Sin hojas solo se instala el armado de los buffers (que deja la
-cadena): mismos bits y mismo costo que sin la opcion.
+orden; vacia = la cadena) fijada a mano; ``arbol_q4.forma`` la ajusta por pedido a su
+base. O ``VLLM_Q4_ARBOL_FORMA=1`` (etapa B, desactivada por defecto; no va con
+``VLLM_Q4_ARBOL_HOJAS``): SK-101 la elige en la placa al proponer, por pedido, entre
+``arbol_q4.FORMAS`` (la de mas aceptados esperados con las probabilidades del borrador
+y su calibracion, nunca con una hoja en cierre de grupo con la base real del paso
+siguiente) y SK-102 la aplica en ``armar`` sin pasar por la CPU. Sin hojas ni forma
+elegida solo se instala el armado de los buffers (que deja la cadena): mismos bits y
+mismo costo que sin la opcion.
 
 Por paso, antes de armar los metadatos de atencion (``prepare_attn``):
 
@@ -57,6 +62,14 @@ SIN_ACEPTAR = os.environ.get("VLLM_Q4_ARBOL_SIN_ACEPTAR", "0") == "1"
 # del nodo de la cadena de su profundidad y, si ese nodo se acepta, se acepta la hoja
 # en su lugar (el paso termina ahi; el bono sale de la fila de la hoja).
 ESPEJO = os.environ.get("VLLM_Q4_ARBOL_ESPEJO", "0") == "1"
+# Forma elegida en la placa (VLLM_Q4_ARBOL_FORMA=1, ``--arbol-forma``) y, aparte, la
+# recalibracion de sus tablas cada INFORME pasos con los contadores del arranque
+# (VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1, ``--arbol-forma-recalibrar``). Sin recalibrar, f
+# y g quedan en su valor inicial (el centro del tramo de p1 y de p2 / (1 - p1)).
+FORMA = os.environ.get("VLLM_Q4_ARBOL_FORMA", "0") == "1"
+RECALIBRAR = os.environ.get("VLLM_Q4_ARBOL_FORMA_RECALIBRAR", "0") == "1"
+CON_HOJAS = bool(HOJAS) or FORMA
+MIN_MUESTRAS = 32  # propuestas por tramo para recalibrar (si no, el valor inicial)
 T = arbol_q4.T
 VEN = arbol_q4.VEN
 INFORME = 256  # pasos con hojas entre lineas del contador
@@ -114,7 +127,7 @@ def _tiempos_linea() -> None:
         else:
             pend.append((clave, a, b))
     _tie["pend"] = pend
-    cuenta = E.pasos_arbol if HOJAS else E.pasos  # sin hojas: todos los pasos
+    cuenta = E.pasos_arbol if CON_HOJAS else E.pasos  # sin hojas: todos los pasos
     if cuenta % INFORME != 1 or _tie["arbol"] == cuenta:
         return
     _tie["arbol"] = cuenta
@@ -170,6 +183,20 @@ class _E:
     k100 = None         # SK-100 (la compactacion en un lanzamiento)
     tabla100 = None
     clave100 = None
+    z100 = 0
+    clave_ptr = None    # punteros de las zonas de SK-100 (la tabla se arma si cambian)
+    # forma elegida (FORMA)
+    k101 = None
+    k102a = None
+    k102c = None
+    forma = None        # [ranuras] int32: forma elegida por SK-101 para el paso siguiente
+    banda = None        # [ranuras, 2K] int32: tramos de p1 y de p2 / (1 - p1) por paso
+    tab = None          # tablas de las formas (``arbol_q4.tablas_formas``)
+    F = G = F0 = G0 = None  # [K, NB] f32: aceptacion por posicion y tramo
+    cnt_forma = None    # contadores de SK-102 (int64) y su copia fijada
+    h_forma = None
+    pares_forma = None  # [diag pares] por forma: pares del pedido 0 y bandera
+    idx_paso = None     # idx_mapping int32 del paso con arbol en curso
 
 
 E = _E()
@@ -187,7 +214,7 @@ def _elegible(ib) -> bool:
     penalidades de upstream cuentan los borradores de las filas anteriores como
     salida, o sea que asumen cadena)."""
     r = E.runner
-    if not HOJAS or r is None or E.alt is None or ib.has_structured_output_reqs:
+    if not CON_HOJAS or r is None or E.alt is None or ib.has_structured_output_reqs:
         return False
     R = int(ib.num_reqs)
     idx = ib.idx_mapping_np[:R]
@@ -244,10 +271,15 @@ def _caminos(ib, a, R: int) -> None:
 def armar(ib, a) -> None:
     """Escribe los buffers del paso en ``a`` (arbol_q4._Placa). Sin sincronizar: lo
     de la CPU sale de arreglos que el runner ya tiene en numpy."""
-    _staging(a)
     R = int(ib.num_reqs)
     E.pasos += 1
     E.en_arbol = False
+    if FORMA:
+        _caminos(ib, a, R)
+        _armar_forma(ib, a, R)
+        _cierre_armar(a)
+        return
+    _staging(a)
     _caminos(ib, a, R)
     if _uniforme(ib) and a.padre.shape[0] >= R:
         n = R * T
@@ -311,13 +343,87 @@ def armar(ib, a) -> None:
         E.juego["ev"] = torch.cuda.Event()
         E.juego["ev"].record()
         E.sucias = E.pedidos_sucios = 0
+    _cierre_armar(a)
+
+
+def _nombre_forma() -> str:
+    return "elegida en la placa (SK-101)" if FORMA else str(list(HOJAS))
+
+
+def _cierre_armar(a) -> None:
     from vllm.idiotsavant import huellas_q4
 
     if huellas_q4.PARES:  # [diag pares] cuenta solo en los pasos con hojas
-        huellas_q4.fijar_pares(a.salto.device, E.pares if E.en_arbol else [])
+        if FORMA:
+            _pares_forma(a.salto.device)
+        else:
+            huellas_q4.fijar_pares(a.salto.device, E.pares if E.en_arbol else [])
     if E.pasos % 2000 == 0:
         log.warning("[Q4 ARBOL] %d pasos, %d con hojas (forma %s)", E.pasos,
-                    E.pasos_arbol, list(HOJAS))
+                    E.pasos_arbol, _nombre_forma())
+
+
+def _kernel(campo: str, archivo: str, entrada: str):
+    if getattr(E, campo) is None:
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        setattr(E, campo, Kernel(archivo, entrada, warps=1))
+    return getattr(E, campo)
+
+
+def _idx32(ib, R: int) -> torch.Tensor:
+    idx = ib.idx_mapping[:R]
+    return idx if idx.dtype == torch.int32 else idx.int()
+
+
+def _armar_forma(ib, a, R: int) -> None:
+    """``FORMA``: en un paso uniforme y elegible, SK-102 escribe ``padre``, ``salto``,
+    ``retro`` y el token de cada hoja de la forma que SK-101 eligio para cada pedido
+    (``E.forma`` por ranura, en la placa); las filas de un paso anterior con arbol que
+    este no cubre vuelven a la cadena. La CPU solo sabe que el paso es de arbol: la
+    forma puede ser la cadena, que ``aceptar`` recorre igual que el muestreo greedy."""
+    P = E.pedidos_sucios
+    arbol = (E.forma is not None and _uniforme(ib) and a.padre.shape[0] >= R
+             and _elegible(ib))
+    if not arbol and not P:
+        return
+    if arbol and ib.input_ids.dtype != torch.int32:
+        raise RuntimeError(f"VLLM_Q4_ARBOL_FORMA: SK-102 pide input_ids int32, no "
+                           f"{ib.input_ids.dtype}")
+    Ra = R if arbol else 0
+    idx = _idx32(ib, R) if arbol else E.forma[:1]
+    aplicar_forma(E.forma, idx, Ra, P, E.tab, E.alt, ESPEJO, a.padre, a.salto, a.retro,
+                  ib.input_ids)
+    if arbol:
+        E.sucias, E.pedidos_sucios = R * T, R
+        E.en_arbol, E.filas = True, R * T
+        E.pasos_arbol += 1
+        E.idx_paso = idx
+    else:
+        E.sucias = E.pedidos_sucios = 0
+
+
+def _pares_forma(dev) -> None:
+    """[diag pares] con ``FORMA``: los pares (hoja, gemelo) del pedido 0 salen de la
+    tabla de su forma en la placa."""
+    from vllm.idiotsavant import huellas_q4
+
+    if E.pares_forma is None:
+        tab = torch.zeros(len(arbol_q4.FORMAS), huellas_q4.NPARES, 2, dtype=torch.int64)
+        flag = torch.zeros(len(arbol_q4.FORMAS), dtype=torch.int64)
+        for i, h in enumerate(arbol_q4.FORMAS):
+            p = arbol_q4.padres_forma(h)
+            pares = [(f, p[f] + 1) for f in range(T - len(h), T)][:huellas_q4.NPARES]
+            for k, par in enumerate(pares):
+                tab[i, k] = torch.tensor(par)
+            flag[i] = 1 if pares else 0
+        E.pares_forma = (tab.to(dev), flag.to(dev))
+    tab, flag = E.pares_forma
+    if E.en_arbol:
+        t = E.forma[E.idx_paso[:1].long()].long()
+        huellas_q4.fijar_pares_de(dev, tab[t][0], flag[t][0])
+    else:
+        huellas_q4.fijar_pares_de(dev, tab[0], torch.zeros_like(flag[0]))
 
 
 def rope(out: dict, a) -> None:
@@ -576,12 +682,16 @@ def _leer_placa(model_state, ib, out) -> None:
                 ptrs.add((d["arbol"].padre.data_ptr(), d["arbol"].camino.data_ptr()))
         E.ptr_gdn = ptrs
     pos = out.get("positions")
+    if FORMA:  # lo que quiso escribir SK-102: la tabla de la forma de cada pedido
+        quiso = E.tab["padre"][E.forma[ib.idx_mapping[:R].long()].long()]
+    else:
+        quiso = E.h_padre[:R]
     log.warning(
         "[Q4 ARBOL LEIDO] paso %d R %d base %s ranura %s | armar padre %s | placa "
         "padre %s salto %s retro %s camino %s ventana %s | posiciones %s | "
         "input_ids %s | capas GDN con estos buffers: %s de %d", E.pasos, R,
         ib.num_computed_tokens_np[:R].tolist(), ib.idx_mapping[:R].tolist(),
-        E.h_padre[:R].tolist(), a.padre[:R].tolist(), a.salto[:n].tolist(),
+        quiso.tolist(), a.padre[:R].tolist(), a.salto[:n].tolist(),
         a.retro[:n].tolist(), a.camino[:R].tolist(), a.ventana[:R].tolist(),
         None if pos is None else pos[..., :n].tolist(), ib.input_ids[:n].tolist(),
         sum(p == (a.padre.data_ptr(), a.camino.data_ptr()) for p in E.ptr_gdn),
@@ -739,8 +849,40 @@ def copiar_hoja(zonas: list[tuple], res, idx: torch.Tensor, camino: torch.Tensor
         E.tabla100 = torch.tensor(zonas, dtype=torch.int64).reshape(-1, 7).to(
             hay.device)
         E.clave100 = clave
-    _k100().lanzar((len(zonas) + 1, R), [
-        E.tabla100, len(zonas), hay, L, d, T, idx, camino, ventana, cnt])
+    E.z100 = len(zonas)
+    _lanzar100(res, idx, camino, ventana, cnt)
+
+
+def _lanzar100(res, idx, camino, ventana, cnt) -> None:
+    hay, L, d = res
+    _k100().lanzar((E.z100 + 1, hay.shape[0]), [
+        E.tabla100, E.z100, hay, L, d, T, idx, camino, ventana, cnt])
+
+
+def _zonas(runner, hidden_states, a, R: int) -> list[tuple] | None:
+    """Las zonas de SK-100 del paso, o None si ningun puntero cambio desde la ultima
+    tabla (la clave son los punteros de los estados ocultos, los aux y las ranuras;
+    las caches no se mueven despues de reservarse)."""
+    filas = [h for h in [hidden_states, *(E.aux or ())]
+             if h is not None and h.shape[0] >= R * T]
+    slots = E.slots or {}
+    capas = _capas_kv(runner)
+    clave = (tuple(h.data_ptr() for h in filas),
+             tuple(slots[nm].data_ptr() if nm in slots else None for nm, _ in capas),
+             tuple((len(n), sm.data_ptr()) for n, sm in a.anillos.values()))
+    if clave == E.clave_ptr and E.tabla100 is not None:
+        return None
+    zonas = [zona_filas(h) for h in filas]
+    for nm, kv in capas:
+        sm = slots.get(nm)
+        if sm is None:
+            raise RuntimeError(f"VLLM_Q4_ARBOL: sin slot mapping de {nm}")
+        zonas += zonas_kv8(kv, sm)
+    ctx = runner.vllm_config.compilation_config.static_forward_context
+    for nombres, sm in a.anillos.values():
+        zonas += [zona_anillo(ctx[nm].kv_cache, sm) for nm in nombres]
+    E.clave_ptr = clave
+    return zonas
 
 
 def compactar(runner, hidden_states: torch.Tensor, ib) -> None:
@@ -751,37 +893,91 @@ def compactar(runner, hidden_states: torch.Tensor, ib) -> None:
     a = arbol_q4.placa(dev)
     if ESPEJO:
         _espejo_estado(runner, hidden_states, a, E.slots or {}, (hay, L, d))
-    zonas = [zona_filas(h) for h in [hidden_states, *(E.aux or ())]
-             if h is not None and h.shape[0] >= R * T]
-    slots = E.slots or {}
-    for nm, kv in _capas_kv(runner):
-        sm = slots.get(nm)
-        if sm is None:
-            raise RuntimeError(f"VLLM_Q4_ARBOL: sin slot mapping de {nm}")
-        zonas += zonas_kv8(kv, sm)
-    ctx = runner.vllm_config.compilation_config.static_forward_context
-    for nombres, sm in a.anillos.values():
-        zonas += [zona_anillo(ctx[nm].kv_cache, sm) for nm in nombres]
-    idx = ib.idx_mapping[:R]
-    copiar_hoja(zonas, (hay, L, d), idx if idx.dtype == torch.int32 else idx.int(),
-                E.pend_camino, E.pend_ventana, E.hojas_gpu)
+    idx = _idx32(ib, R)
+    zonas = _zonas(runner, hidden_states, a, R)
+    if zonas is None:
+        _lanzar100((hay, L, d), idx, E.pend_camino, E.pend_ventana, E.hojas_gpu)
+    else:
+        copiar_hoja(zonas, (hay, L, d), idx, E.pend_camino, E.pend_ventana,
+                    E.hojas_gpu)
+    if FORMA:
+        contar_forma(E.forma, idx, E.banda, E.tab["hojas"], E.num, hay, d,
+                     E.alt.shape[1], arbol_q4.NB, E.cnt_forma)
     E.pend_sucio = True
     _informar()
 
 
 def _informar() -> None:
     """Linea del contador de hojas aceptadas, sin esperar a la placa: copia cada
-    INFORME pasos con hojas y la escribe cuando el evento de esa copia termino."""
+    INFORME pasos con hojas y la escribe cuando el evento de esa copia termino. Con
+    ``FORMA``, tambien las lineas de la forma y de la calibracion y, con
+    ``RECALIBRAR``, las tablas f y g rehechas en la placa con los contadores."""
     if E.ev_cont is not None and E.ev_cont.query():
         h, p, c = (int(x) for x in E.h_cont)
         log.warning("[Q4 ARBOL] hojas aceptadas %d en %d pasos con hojas, %d "
                     "descartadas por cerrar grupo de QSA en su posicion real (forma "
-                    "%s)", h, p, c, list(HOJAS))
+                    "%s)", h, p, c, _nombre_forma())
+        if FORMA:
+            _lineas_forma(c)
         E.ev_cont = None
     if E.ev_cont is None and E.pasos_arbol % INFORME == 1:
         E.h_cont.copy_(E.hojas_gpu, non_blocking=True)
+        if FORMA:
+            E.h_forma.copy_(E.cnt_forma, non_blocking=True)
+            if RECALIBRAR and E.pasos_arbol > 1:
+                _recalibrar()
         E.ev_cont = torch.cuda.Event()
         E.ev_cont.record()
+
+
+def _vistas(c: torch.Tensor, K: int):
+    """(f propuestos, f aceptados, g evaluadas, g aceptadas) [K, NB], por forma
+    [S, 2] (pedidos-paso, tokens) y hojas [3] de los contadores de SK-102."""
+    NB, S = arbol_q4.NB, len(arbol_q4.FORMAS)
+    KN = K * NB
+    cal = c[:4 * KN].view(4, K, NB)
+    return cal[0], cal[1], cal[2], cal[3], c[4 * KN:4 * KN + 2 * S].view(S, 2), \
+        c[4 * KN + 2 * S:4 * KN + 2 * S + 3]
+
+
+def _recalibrar() -> None:
+    """f = aceptados / propuestos y g = aceptadas / evaluadas por posicion y tramo, con
+    al menos MIN_MUESTRAS; si no, el valor inicial. En la placa, sin esperar."""
+    pf, af, pg, ag, _, _ = _vistas(E.cnt_forma, E.F.shape[0])
+    for tab, ini, p, a in ((E.F, E.F0, pf, af), (E.G, E.G0, pg, ag)):
+        tab.copy_(torch.where(p >= MIN_MUESTRAS, a.float() / p.clamp_min(1).float(),
+                              ini))
+
+
+def _nombre(h: tuple[int, ...]) -> str:
+    return "+".join(map(str, h)) if h else "c"
+
+
+def _lineas_forma(descartadas: int) -> None:
+    c = E.h_forma.clone()
+    K = E.F.shape[0]
+    pf, af, pg, ag, por_forma, hojas = _vistas(c, K)
+    n = [int(x) for x in por_forma[:, 0]]
+    t = [int(x) for x in por_forma[:, 1]]
+    nombres = [_nombre(h) for h in arbol_q4.FORMAS]
+    log.warning(
+        "[Q4 ARBOL FORMA] pasos por forma: %s; tok/paso por forma: %s; tok/paso %.3f "
+        "en %d pedidos-paso; hojas propuestas %d evaluadas %d aceptadas %d; "
+        "descartadas por cierre %d",
+        " ".join(f"{nm}={x}" for nm, x in zip(nombres, n)),
+        " ".join(f"{nm}={y / max(x, 1):.2f}" for nm, x, y in zip(nombres, n, t)),
+        sum(t) / max(sum(n), 1), sum(n), *(int(x) for x in hojas), descartadas)
+
+    def tasas(p, a, eje):
+        ps, as_ = p.sum(eje), a.sum(eje)
+        return " ".join(f"{i}={int(as_[i])}/{int(ps[i])}"
+                        for i in range(ps.shape[0]) if int(ps[i]))
+
+    log.warning(
+        "[Q4 ARBOL CALIBRACION] tablas %s; f por posicion (aceptados/propuestos): %s; "
+        "g por posicion (aceptadas/evaluadas): %s; f por tramo de p1: %s; g por tramo "
+        "de p2/(1-p1): %s", "recalibradas" if RECALIBRAR else "iniciales",
+        tasas(pf, af, 1), tasas(pg, ag, 1), tasas(pf, af, 0), tasas(pg, ag, 0))
 
 
 # ───────────────────────────── borrador ─────────────────────────────
@@ -815,11 +1011,75 @@ def _guardar_alternativos(spec, ib, draft) -> None:
             raise RuntimeError("VLLM_Q4_ARBOL_HOJAS: las hojas salen de los candidatos "
                                "que guarda el borrador probabilistico "
                                "(draft_sample_method='probabilistic')")
+        if FORMA:
+            _preparar_forma(spec, n, K, dev)
     if R == 0:
+        return
+    if FORMA:
+        _elegir_forma(spec, ib, draft, R)
         return
     sl = ib.idx_mapping[:R].long()
     E.alt[sl] = alternativos(spec._selector_scores[:R],
                              spec._cached_candidate_ids[sl], draft[:R].long())
+
+
+def _preparar_forma(spec, n: int, K: int, dev) -> None:
+    if K != T - 1 or K > 32:
+        raise RuntimeError(f"VLLM_Q4_ARBOL_FORMA: {K} pasos del borrador; las formas "
+                           f"son de {T} filas")
+    NB = arbol_q4.NB
+    E.forma = torch.zeros(n, dtype=torch.int32, device=dev)
+    E.banda = torch.zeros(n, 2 * K, dtype=torch.int32, device=dev)
+    E.tab = arbol_q4.tablas_formas(dev)
+    centro = (torch.arange(NB, dtype=torch.float32, device=dev) + 0.5) / NB
+    E.F0 = centro.repeat(K, 1).contiguous()
+    E.G0 = E.F0.clone()
+    E.F, E.G = E.F0.clone(), E.G0.clone()
+    m = 4 * K * NB + 2 * len(arbol_q4.FORMAS) + 3
+    E.cnt_forma = torch.zeros(m, dtype=torch.int64, device=dev)
+    E.h_forma = torch.zeros(m, dtype=torch.int64, pin_memory=True)
+
+
+def _elegir_forma(spec, ib, draft, R: int) -> None:
+    """SK-101: alternativos, tramos y forma del paso siguiente de cada pedido, con la
+    base real (``num_computed_tokens`` de la placa, ya con este paso)."""
+    sc, cand = spec._selector_scores, spec._cached_candidate_ids
+    if (sc.dtype, cand.dtype, draft.dtype) != (torch.float32, torch.int64,
+                                               torch.int64) or draft.stride(0) != \
+            draft.shape[1] or not sc.is_contiguous() or not cand.is_contiguous():
+        raise RuntimeError("VLLM_Q4_ARBOL_FORMA: SK-101 con puntajes, candidatos o "
+                           "borrador en otro formato")
+    ncomp = E.runner.req_states.num_computed_tokens.gpu
+    if ncomp.dtype != torch.int32:
+        raise RuntimeError(f"VLLM_Q4_ARBOL_FORMA: num_computed_tokens {ncomp.dtype}")
+    elegir_forma(sc, cand, draft, _idx32(ib, R), ncomp, E.F, E.G, E.tab["hojas"],
+                 E.alt, E.forma, E.banda)
+
+
+def elegir_forma(sc, cand, draft, idx, ncomp, F, G, hojas, alt, forma,
+                 banda) -> None:
+    """SK-101 sobre los R = len(idx) pedidos (ver la cabecera del .cu)."""
+    K = alt.shape[1]
+    _kernel("k101", "sk101_arbol_forma.cu", "sk101_arbol_forma").lanzar(
+        (idx.shape[0],), [sc, cand, draft, idx, ncomp, F, G, hojas, hojas.shape[0], K,
+                          sc.shape[2], F.shape[1], alt, forma, banda])
+
+
+def aplicar_forma(forma, idx, R: int, P: int, tab, alt, espejo: bool, padre, salto,
+                  retro, input_ids) -> None:
+    """SK-102 (aplicar) sobre max(R, P) pedidos (ver la cabecera del .cu)."""
+    _kernel("k102a", "sk102_arbol_aplicar.cu", "sk102_arbol_aplicar").lanzar(
+        (max(R, P),), [forma, idx, R, T, tab["padre"], tab["salto"], tab["retro"], alt,
+                       alt.shape[1], int(espejo), padre, salto, retro, input_ids])
+
+
+def contar_forma(forma, idx, banda, hojas, num, hay, d, K: int, NB: int,
+                 cnt) -> None:
+    """SK-102 (cuenta) sobre los R = len(idx) pedidos (ver la cabecera del .cu)."""
+    R = idx.shape[0]
+    _kernel("k102c", "sk102_arbol_aplicar.cu", "sk102_arbol_cuenta").lanzar(
+        ((R + 31) // 32,), [forma, idx, R, banda, hojas, num, hay, d, K, NB,
+                            hojas.shape[0], cnt])
 
 
 # ───────────────────────────── instalacion ─────────────────────────────
@@ -852,16 +1112,23 @@ def instalar() -> None:
             _leer_placa(self, input_batch, out)
         return out
 
+    if FORMA and HOJAS:
+        raise ValueError("VLLM_Q4_ARBOL_FORMA=1 no va con VLLM_Q4_ARBOL_HOJAS (la "
+                         "forma la elige SK-101)")
+    if RECALIBRAR and not FORMA:
+        raise ValueError("VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1 pide VLLM_Q4_ARBOL_FORMA=1")
     msc.prepare_attn, msc.prepare_inputs = prepare_attn, prepare_inputs
-    if HOJAS:
+    if CON_HOJAS:
         _instalar_hojas()
     elif TIEMPOS:
         _instalar_tiempos_cadena()
     E.instalado = True
     log.info("[Q4 ARBOL] instalado en el runner v2: forma con hojas de %s",
-             f"{list(HOJAS)}{' sin aceptar (diagnostico)' if SIN_ACEPTAR else ''}"
+             f"{_nombre_forma()}"
+             f"{' recalibrada cada %d pasos' % INFORME if RECALIBRAR else ''}"
+             f"{' sin aceptar (diagnostico)' if SIN_ACEPTAR else ''}"
              f"{' espejo (diagnostico)' if ESPEJO else ''}"
-             if HOJAS else "ninguna (la cadena)")
+             if CON_HOJAS else "ninguna (la cadena)")
 
 
 def _instalar_tiempos_cadena() -> None:

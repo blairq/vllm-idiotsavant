@@ -775,11 +775,23 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     assert "pos.view(R, T)[:, 0])" in _cuerpo(runner, "_rejection_sample")
     assert ("cierra = (base.long()[:, None] + padre + 2) % arbol_q4.RATIO == 0"
             in _cuerpo(runner, "aceptar"))
+    # etapa B (17-12): la forma elegida en la placa y su recalibracion, desactivadas
+    # por defecto; no van con la forma a mano; SK-101 elige con la base de la placa
+    assert ('FORMA = os.environ.get("VLLM_Q4_ARBOL_FORMA", "0") == "1"' in runner)
+    assert ('RECALIBRAR = os.environ.get("VLLM_Q4_ARBOL_FORMA_RECALIBRAR", "0") == "1"'
+            in runner)
+    assert "num_computed_tokens.gpu" in _cuerpo(runner, "_elegir_forma")
+    llaves = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
+    for s in ("arbol_forma", "arbol_forma_recalibrar"):
+        assert "arbol_hojas" in llaves[s].excluye, s
+    assert re.search(r"if FORMA and HOJAS:\n +raise ValueError",
+                     _cuerpo(runner, "instalar"))
 
 
 def _hojas_piden_la_suelta():
     llaves = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
-    for s in ("arbol_hojas", "arbol_sin_aceptar", "arbol_espejo"):
+    for s in ("arbol_hojas", "arbol_sin_aceptar", "arbol_espejo", "arbol_forma",
+              "arbol_forma_recalibrar"):
         assert "gdn_suelta_sk71" in llaves[s].pide, s
     assert "gdn_suelta_sk71" not in llaves["arbol"].pide
     gdn = (RAIZ / "vllm" / "idiotsavant" / "gdn_sk70_q4.py").read_text()

@@ -2363,11 +2363,12 @@ def main() -> None:
         if a.kl:
             ap.error("--igual-que va sin --kl")
         referencia = fila_de_referencia(datos / "t" / "pruebas.tsv", a.igual_que)
-    hojas = any(ll.sufijo == "arbol_hojas" for ll in llaves_q4.prendidas(a))
+    hojas = any(ll.sufijo in ("arbol_hojas", "arbol_forma")
+                for ll in llaves_q4.prendidas(a))
     if hojas and not a.igual_que:
         # el arbol con hojas tiene que dar el texto de la cadena: fila igual-que
-        ap.error("--arbol-hojas pide --igual-que FECHA (la corrida en cadena con las "
-                 "mismas llaves, sin --arbol-hojas)")
+        ap.error("--arbol-hojas y --arbol-forma piden --igual-que FECHA (la corrida en "
+                 "cadena con las mismas llaves, sin hojas)")
     if a.fondo:
         candado_gpu.antes_del_fondo(cola=True)
     al_fondo(datos / "t" / f"avance_{para_archivo(nombre)}.log")
@@ -2497,6 +2498,15 @@ def main() -> None:
                     llave_arbol_q4.revisar_leido(log, panel)
                 if getattr(a, "diag_pares", False):
                     llave_arbol_q4.revisar_pares(log, panel)
+            if not a.ya_arriba and any(
+                    ll.sufijo == "arbol_forma" for ll in llaves_q4.prendidas(a)):
+                # forma elegida en la placa (DECISIONES 81, etapa B): la calibracion
+                # solo anota; la forma, con 0 descartadas por cierre
+                import llave_arbol_q4
+
+                llave_arbol_q4.revisar_calibracion(log, panel)
+                llave_arbol_q4.revisar_forma(log, panel)
+                llave_arbol_q4.revisar_hojas(log, panel)
             if not a.ya_arriba and getattr(a, "arbol_tiempos", False):
                 import llave_arbol_q4
 

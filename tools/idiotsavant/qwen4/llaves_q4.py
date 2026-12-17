@@ -350,6 +350,24 @@ LLAVES = (
           "llave_arbol_q4.revisar_arbol", ("log", "panel"),
           pide=("arbol", "gdn_sk71", "gdn_suelta_sk71"),
           entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
+    Llave("--arbol-forma", "VLLM_Q4_ARBOL_FORMA", "arbol_forma",
+          "servir con VLLM_Q4_ARBOL_FORMA=1 (forma elegida en la placa, etapa B de la "
+          "fila 81: SK-101 elige por pedido y por paso entre 8 formas fijas la de mas "
+          "aceptados esperados y SK-102 la aplica, en los pasos greedy; prende "
+          "--arbol y la capa suelta): en greedy, los mismos hashes que la cadena; "
+          "filas arbol forma y arbol calibracion",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"),
+          pide=("arbol", "gdn_sk71", "gdn_suelta_sk71"), modos=("dflash",),
+          excluye=("arbol_hojas",)),
+    Llave("--arbol-forma-recalibrar", "VLLM_Q4_ARBOL_FORMA_RECALIBRAR",
+          "arbol_forma_recalibrar",
+          "servir con VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1 (desactivada por defecto; prende "
+          "--arbol-forma): las tablas f y g de SK-101 se rehacen en la placa cada 256 "
+          "pasos con arbol con los contadores de este arranque (aceptados / propuestos "
+          "por posicion y tramo, con al menos 32; si no, el valor inicial)",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"),
+          pide=("arbol_forma", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
+          modos=("dflash",), excluye=("arbol_hojas",)),
     Llave("--arbol-sin-aceptar", "VLLM_Q4_ARBOL_SIN_ACEPTAR", "arbol_sin_aceptar",
           "diagnostico: servir con VLLM_Q4_ARBOL_SIN_ACEPTAR=1 (las hojas de "
           "--arbol-hojas se calculan y escriben su KV y su anillo, pero ninguna se "

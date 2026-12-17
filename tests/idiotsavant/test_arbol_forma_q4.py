@@ -1,0 +1,329 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Forma del arbol reducido del Qwen4 elegida en la placa (``VLLM_Q4_ARBOL_FORMA``,
+DECISIONES 81, etapa B): SK-101 (elegir), SK-102 (aplicar y contar), en la placa.
+
+Que garantiza:
+
+- SK-101, con puntajes, candidatos, borradores, ranuras y bases sinteticas: el
+  alternativo de cada paso es el de ``arbol_runner_q4.alternativos``; los tramos de p1
+  y de p2 / (1 - p1) son los de una referencia en Python (salvo a 1e-4 de un borde de
+  tramo); la forma elegida vale lo mismo que la mejor de las 8 con
+  ``arbol_q4.valor_forma`` y las mismas f y g (a 1e-5), y nunca tiene una hoja en
+  cierre de grupo con la base del pedido; con la base en cada resto modulo 4; con f = 1
+  sale la cadena.
+- SK-102 (aplicar): ``padre``, ``salto``, ``retro`` e ``input_ids`` iguales a los que
+  arma ``armar`` con ``arbol_q4.forma`` para cada forma, con varios pedidos y formas
+  distintas; las filas de pedidos de un paso anterior que este no cubre vuelven a la
+  cadena; con espejo la hoja lleva el token de la fila de la cadena de su profundidad.
+  ``aceptar`` sobre lo aplicado da el recorrido de referencia.
+- SK-102 (cuenta): los contadores de f, g, formas y hojas iguales a los de una
+  referencia en Python sobre lo que devuelve ``aceptar``.
+
+Como correr (por el panel, con la placa libre):
+    .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
+        tests/idiotsavant/test_arbol_forma_q4.py --fondo
+"""
+
+import math
+import os
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_arbol_aceptar_q4 as ACE  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="necesita GPU")
+
+DEV = "cuda"
+T = 8
+K = 7
+TK = 8
+
+
+def _mods():
+    from vllm.idiotsavant import arbol_q4, arbol_runner_q4
+
+    return arbol_q4, arbol_runner_q4
+
+
+def _entradas(g, R, slots, codicioso=True, enmascarar=True):
+    """Puntajes [R, K, TK] (filas del lote), candidatos [slots, K, TK] distintos por
+    paso, borrador [R, K] (el de mayor puntaje o uno cualquiera) e idx [R]."""
+    sc = torch.randn(R, K, TK, generator=g) * 3
+    if enmascarar:
+        sc[torch.rand(R, K, TK, generator=g) < 0.15] = float("-inf")
+        sc[:, :, 0] = sc[:, :, 0].clamp_min(-20.0)  # al menos uno finito
+    cand = torch.stack([torch.randperm(1000, generator=g)[:TK]
+                        for _ in range(slots * K)]).view(slots, K, TK)
+    idx = torch.randperm(slots, generator=g)[:R].int()
+    if codicioso:
+        j = sc.argmax(-1)
+    else:
+        j = torch.randint(0, TK, (R, K), generator=g)
+    draft = cand[idx.long()].gather(-1, j[..., None]).squeeze(-1)
+    return sc, cand, draft, idx
+
+
+def _tramos_ref(sc, cand, draft, idx, NB):
+    """(b1, b2, p1, q) [R, K] en float64."""
+    R = sc.shape[0]
+    b1 = torch.zeros(R, K, dtype=torch.int64)
+    b2 = torch.zeros(R, K, dtype=torch.int64)
+    p1s = torch.zeros(R, K, dtype=torch.float64)
+    qs = torch.zeros(R, K, dtype=torch.float64)
+    for r in range(R):
+        for s in range(K):
+            x = sc[r, s].double()
+            p = torch.softmax(x, 0)
+            c = cand[int(idx[r]), s]
+            es = c == draft[r, s]
+            p1 = float(p[es][0]) if es.any() else 0.0
+            otros = torch.where(es, torch.tensor(float("-inf"), dtype=torch.float64), x)
+            p2 = float(torch.softmax(x, 0)[otros.argmax()]) if not torch.isinf(
+                otros.max()) else 0.0
+            q = min(1.0, p2 / (1 - p1)) if 1 - p1 > 0 else 0.0
+            p1s[r, s], qs[r, s] = p1, q
+            b1[r, s] = min(int(p1 * NB), NB - 1)
+            b2[r, s] = min(int(q * NB), NB - 1)
+    return b1, b2, p1s, qs
+
+
+def _cierra(base, hojas):
+    return any((base + j + 2) % 4 == 0 for j in hojas)
+
+
+def _sk101(g, R, slots, bases, F, G, codicioso=True):
+    aq, ar = _mods()
+    sc, cand, draft, idx = _entradas(g, R, slots, codicioso)
+    ncomp = torch.zeros(slots, dtype=torch.int32)
+    ncomp[idx.long()] = torch.tensor(bases, dtype=torch.int32)
+    tab = aq.tablas_formas(DEV)
+    alt = torch.zeros(slots, K, dtype=torch.int64, device=DEV)
+    forma = torch.full((slots,), -1, dtype=torch.int32, device=DEV)
+    banda = torch.zeros(slots, 2 * K, dtype=torch.int32, device=DEV)
+    ar.elegir_forma(sc.to(DEV).contiguous(), cand.to(DEV).contiguous(),
+                    draft.to(DEV).contiguous(), idx.to(DEV), ncomp.to(DEV),
+                    F.to(DEV).contiguous(), G.to(DEV).contiguous(), tab["hojas"], alt,
+                    forma, banda)
+    torch.cuda.synchronize()
+    return sc, cand, draft, idx, alt.cpu(), forma.cpu(), banda.cpu()
+
+
+def _revisar_sk101(sc, cand, draft, idx, bases, F, G, alt, forma, banda):
+    aq, ar = _mods()
+    NB = aq.NB
+    R = sc.shape[0]
+    sl = idx.long()
+    # alternativos: los mismos que la funcion de torch del arbol a mano
+    ref_alt = ar.alternativos(sc, cand[sl], draft)
+    assert torch.equal(alt[sl], ref_alt)
+    b1, b2, p1, q = _tramos_ref(sc, cand, draft, idx, NB)
+    kb1, kb2 = banda[sl, :K].long(), banda[sl, K:].long()
+    borde1 = ((p1 * NB) - (p1 * NB).round()).abs() < 1e-4
+    borde2 = ((q * NB) - (q * NB).round()).abs() < 1e-4
+    assert ((kb1 == b1) | borde1).all()
+    assert ((kb2 == b2) | borde2).all()
+    for r in range(R):
+        f = [float(F[s, kb1[r, s]]) for s in range(K)]
+        gg = [float(G[s, kb2[r, s]]) for s in range(K)]
+        valores = {i: aq.valor_forma(f, gg, h) for i, h in enumerate(aq.FORMAS)
+                   if not _cierra(bases[r], h)}
+        t = int(forma[sl[r]])
+        assert t in valores, (r, bases[r], aq.FORMAS[t])
+        assert valores[t] >= max(valores.values()) - 1e-5, (r, valores, t)
+    return [int(forma[sl[r]]) for r in range(R)]
+
+
+@pytest.mark.parametrize("codicioso", [True, False])
+def test_sk101_igual_a_la_referencia(codicioso):
+    """Tablas al azar: alternativos, tramos y la forma de mayor valor permitida."""
+    aq, _ = _mods()
+    g = torch.Generator().manual_seed(101)
+    elegidas = set()
+    for vuelta in range(6):
+        R, slots = 12, 16
+        bases = torch.randint(0, 4000, (R,), generator=g).tolist()
+        F = torch.rand(K, aq.NB, generator=g)
+        G = torch.rand(K, aq.NB, generator=g)
+        out = _sk101(g, R, slots, bases, F, G, codicioso)
+        elegidas.update(_revisar_sk101(*out[:4], bases, F, G, *out[4:]))
+    assert len(elegidas) > 1  # se ejercita la eleccion, no siempre la cadena
+
+
+def test_sk101_base_en_cada_resto():
+    """Con f baja y g alta las hojas convienen: en cada resto de la base modulo 4 la
+    forma elegida es la mejor de las permitidas y ninguna hoja cierra grupo."""
+    aq, _ = _mods()
+    g = torch.Generator().manual_seed(102)
+    F = torch.full((K, aq.NB), 0.3)
+    G = torch.full((K, aq.NB), 0.9)
+    bases = [400, 401, 402, 403] * 3
+    out = _sk101(g, len(bases), 16, bases, F, G)
+    elegidas = _revisar_sk101(*out[:4], bases, F, G, *out[4:])
+    for b, t in zip(bases, elegidas):
+        assert not _cierra(b, aq.FORMAS[t])
+        assert aq.FORMAS[t], (b, t)  # con estas tablas siempre conviene alguna hoja
+
+
+def test_sk101_con_f_uno_sale_la_cadena():
+    aq, _ = _mods()
+    g = torch.Generator().manual_seed(103)
+    F = torch.ones(K, aq.NB)
+    G = torch.ones(K, aq.NB)
+    bases = list(range(8))
+    out = _sk101(g, len(bases), 8, bases, F, G)
+    sl = out[3].long()
+    assert out[5][sl].tolist() == [0] * len(bases)
+
+
+def _aplicar(formas, P=0, espejo=False, seed=104):
+    aq, ar = _mods()
+    g = torch.Generator().manual_seed(seed)
+    R = len(formas)
+    slots = R + 3
+    idx = torch.randperm(slots, generator=g)[:R].int()
+    forma = torch.zeros(slots, dtype=torch.int32)
+    forma[idx.long()] = torch.tensor(formas, dtype=torch.int32)
+    alt = torch.randint(5000, 6000, (slots, K), generator=g)
+    n = max(R, P)
+    padre = torch.full((n, T), 77, dtype=torch.int32)
+    salto = torch.full((n * T,), 77, dtype=torch.int32)
+    retro = torch.full((n * T,), 77, dtype=torch.int64)
+    ids = torch.randint(0, 5000, (n * T,), generator=g).int()
+    d = {k: v.to(DEV) for k, v in dict(forma=forma, idx=idx, alt=alt, padre=padre,
+                                         salto=salto, retro=retro, ids=ids).items()}
+    ar.aplicar_forma(d["forma"], d["idx"], R, P, aq.tablas_formas(DEV), d["alt"],
+                     espejo, d["padre"], d["salto"], d["retro"], d["ids"])
+    torch.cuda.synchronize()
+    return idx, alt, ids, {k: v.cpu() for k, v in d.items()}
+
+
+@pytest.mark.parametrize("espejo", [False, True])
+def test_sk102_igual_a_armar(espejo):
+    """Cada forma en un pedido distinto (8 pedidos, ranuras desordenadas): lo mismo
+    que ``armar`` con ``arbol_q4.forma`` y una base que no cierra con ninguna hoja."""
+    aq, _ = _mods()
+    formas = list(range(len(aq.FORMAS)))
+    idx, alt, ids0, out = _aplicar(formas, espejo=espejo)
+    for r, t in enumerate(formas):
+        h = aq.FORMAS[t]
+        b = next(b for b in range(4) if not _cierra(b, h))
+        pr = aq.forma(b, list(h))
+        assert pr == aq.padres_forma(h)
+        prof = aq.profundidades(pr)
+        f = list(range(T))
+        assert out["padre"][r].tolist() == pr
+        assert out["salto"][r * T:(r + 1) * T].tolist() == [f[i] - pr[i] for i in f]
+        assert out["retro"][r * T:(r + 1) * T].tolist() == [f[i] - prof[i] for i in f]
+        for i in f:
+            esperado = int(ids0[r * T + i])
+            if i - prof[i] > 0:
+                esperado = (int(ids0[r * T + pr[i] + 1]) if espejo
+                            else int(alt[int(idx[r]), pr[i]]))
+            assert int(out["ids"][r * T + i]) == esperado, (r, t, i)
+
+
+def test_sk102_pedidos_sobrantes_a_la_cadena():
+    """R = 2 pedidos con hojas y P = 5 del paso anterior: los pedidos 2..4 quedan en
+    la cadena y sus input_ids no cambian; con R = 0 todos a la cadena."""
+    aq, _ = _mods()
+    for R in (2, 0):
+        idx, alt, ids0, out = _aplicar([5, 7][:R], P=5)
+        cad = list(range(-1, T - 1))
+        for r in range(R, 5):
+            assert out["padre"][r].tolist() == cad
+            assert out["salto"][r * T:(r + 1) * T].tolist() == [1] * T
+            assert out["retro"][r * T:(r + 1) * T].tolist() == [0] * T
+        assert torch.equal(out["ids"][R * T:], ids0[R * T:])
+
+
+def _cuenta_ref(formas, bandas, num, hay, d, NB, S):
+    aq, _ = _mods()
+    KN = K * NB
+    c = [0] * (4 * KN + 2 * S + 3)
+    for r, t in enumerate(formas):
+        h = aq.FORMAS[t]
+        nh = len(h)
+        k = num[r] - 1 - int(hay[r])
+        for i in range(1, K - nh + 1):
+            if i > k + 1:
+                break
+            c[(i - 1) * NB + bandas[r][i - 1]] += 1
+            if i <= k:
+                c[KN + (i - 1) * NB + bandas[r][i - 1]] += 1
+        for j in h:
+            c[4 * KN + 2 * S] += 1
+            if j == k:
+                c[2 * KN + j * NB + bandas[r][K + j]] += 1
+                c[4 * KN + 2 * S + 1] += 1
+                if hay[r] and d[r] - 1 == j:
+                    c[3 * KN + j * NB + bandas[r][K + j]] += 1
+                    c[4 * KN + 2 * S + 2] += 1
+        c[4 * KN + 2 * t] += 1
+        c[4 * KN + 2 * t + 1] += num[r]
+    return c
+
+
+def _objetivos(g, tok, padre):
+    """Objetivo de cada fila p: el token de un hijo de p (la cadena el 60 %, una hoja
+    el resto) con probabilidad 0,75; si no, un token que ninguna fila tiene."""
+    R = tok.shape[0]
+    obj = torch.full((R, T), 99999, dtype=torch.int64)
+    u = torch.rand(R, T, 2, generator=g)
+    for r in range(R):
+        for p in range(T):
+            hijos = [f for f in range(1, T) if int(padre[r, f]) == p]
+            if not hijos or u[r, p, 0] >= 0.75:
+                continue
+            cad = [f for f in hijos if f == p + 1]
+            hojas = [f for f in hijos if f != p + 1]
+            f = cad[0] if cad and (not hojas or u[r, p, 1] < 0.6) else hojas[0]
+            obj[r, p] = tok[r, f]
+    return obj
+
+
+def test_sk102_aceptar_y_cuenta():
+    """Formas aplicadas por SK-102 con tokens al azar: ``aceptar`` sobre ``padre`` de
+    la placa da el recorrido de referencia, y la cuenta de SK-102 la de Python."""
+    aq, ar = _mods()
+    NB, S = aq.NB, len(aq.FORMAS)
+    g = torch.Generator().manual_seed(105)
+    cnt = torch.zeros(4 * K * NB + 2 * S + 3, dtype=torch.int64, device=DEV)
+    ref = [0] * cnt.shape[0]
+    for vuelta in range(10):
+        formas = torch.randint(0, S, (24,), generator=g).tolist()
+        idx, alt, ids0, out = _aplicar(formas, seed=200 + vuelta)
+        R = len(formas)
+        padre = out["padre"][:R]
+        tok = out["ids"][:R * T].view(R, T).long()
+        obj = _objetivos(g, tok, padre)
+        s, n, (hay, L, d), _ = ar.aceptar(tok.to(DEV).int(), obj.to(DEV),
+                                         padre.to(DEV))
+        s, n = s.cpu(), n.cpu()
+        for r in range(R):
+            sal, _, _ = ACE._recorrido(tok[r].tolist(), obj[r].tolist(),
+                                       padre[r].tolist())
+            assert int(n[r]) == len(sal) and s[r, :len(sal)].tolist() == sal
+        slots = idx.shape[0] + 3
+        bandas = torch.randint(0, NB, (slots, 2 * K), generator=g).int()
+        forma = torch.zeros(slots, dtype=torch.int32)
+        forma[idx.long()] = torch.tensor(formas, dtype=torch.int32)
+        ar.contar_forma(forma.to(DEV), idx.to(DEV), bandas.to(DEV),
+                        aq.tablas_formas(DEV)["hojas"], n.to(DEV).int(), hay,
+                        d, K, NB, cnt)
+        sub = _cuenta_ref(formas, [bandas[int(i)].tolist() for i in idx],
+                          n.tolist(), hay.cpu().tolist(), d.cpu().tolist(), NB, S)
+        ref = [a + b for a, b in zip(ref, sub)]
+    torch.cuda.synchronize()
+    assert cnt.cpu().tolist() == ref
+    assert ref[4 * K * NB + 2 * S + 2] > 0  # alguna hoja aceptada
+
+
+def test_valor_forma_cadena():
+    """La referencia de valor: la cadena con f constante es la suma geometrica."""
+    aq, _ = _mods()
+    f = [0.5] * K
+    assert math.isclose(aq.valor_forma(f, [0.0] * K, ()),
+                        sum(0.5 ** i for i in range(1, K + 1)))
