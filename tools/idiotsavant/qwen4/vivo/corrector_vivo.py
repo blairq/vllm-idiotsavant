@@ -217,7 +217,7 @@ def origenes(d: dict) -> dict[str, int]:
     """Con el arbol (``FMT.CAMPOS_ARBOL``): las posiciones del grupo vivo por origen.
     ``bono``: la posicion siguiente a la hoja aceptada (verificada, ya en el camino
     de la fila); ``fuera``: hojas verificadas no aceptadas con el padre aceptado (su
-    posicion siguiente, fuera de camino: solo con ``--fuera-de-camino``); ``sin_padre``:
+    posicion siguiente, fuera de camino: no se usan); ``sin_padre``:
     hojas con el padre no aceptado (no se usan, como la cola)."""
     if "hoja_origen" not in d:
         return {}
@@ -235,11 +235,8 @@ def origenes(d: dict) -> dict[str, int]:
                                        .sum())}
 
 
-# ``origen`` de las posiciones armadas (``posiciones``): los FMT.ORIGEN_* y, para las
-# copias de ``fuera_de_camino`` (no estan en la captura), uno propio
-ORIGEN_POS_FUERA = 2
-ORIGENES_POS = (("cadena", FMT.ORIGEN_CADENA), ("bono", FMT.ORIGEN_BONO),
-                ("fuera", ORIGEN_POS_FUERA))
+# ``origen`` de las posiciones armadas (``posiciones``): los FMT.ORIGEN_*
+ORIGENES_POS = (("cadena", FMT.ORIGEN_CADENA), ("bono", FMT.ORIGEN_BONO))
 
 
 def por_origen(pos: dict, ap: np.ndarray, a_antes: np.ndarray | None = None,
@@ -310,27 +307,7 @@ def _texto_hojas(h: dict) -> str:
             "arranque): " + "; ".join(partes) + f"; saltadas {salt}")
 
 
-def fuera_de_camino(d: dict) -> tuple[dict, np.ndarray]:
-    """(filas, solo): por cada hoja de origen FUERA (padre aceptado, hoja no) en el
-    nodo j, una copia de su fila con el camino de la hoja: ``idx[j]`` = la hoja y en
-    j + 1 ``s``, ``x``, ``g`` y ``lp`` de su fila; ``ns`` = j + 2. ``solo`` [n, P]: la
-    posicion j + 1 de cada copia (las anteriores ya estan en su fila)."""
-    r, j = np.nonzero(d["hoja_origen"] == FMT.HOJA_FUERA)
-    out = {k: v[r].copy() for k, v in d.items()
-           if isinstance(v, np.ndarray) and len(v) == len(d["meta"])}
-    i = np.arange(len(r))
-    q = j + 1
-    out["idx"][i, j] = d["hoja_idx"][r, j]
-    for k in ("s", "x", "g", "lp"):
-        out[k][i, q] = d[f"{k}_hoja"][r, q]
-    out["meta"]["ns"] = q + 1
-    solo = np.zeros((len(r), P), bool)
-    solo[i, q] = True
-    return out, solo
-
-
-def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0,
-               solo: np.ndarray | None = None) -> tuple[dict, int]:
+def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0) -> tuple[dict, int]:
     """(posiciones, dejadas por pedido -1). Las posiciones verificadas del grupo vivo
     (j < min(ns, nb), temperatura > 0, la p registrada: no todas NaN; -inf es p 0)
     de pedidos con identificador, con lo que la reproduccion necesita, aplanadas a
@@ -338,8 +315,7 @@ def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0,
     las senales ``x`` en f16 (``z_base`` arma la entrada) y, con el campo ``h``,
     sus bits bf16. ``G``: el recorte de g (el de la fila si la captura lo trae).
     ``cola`` > 0: en lugar de las verificadas, las posiciones r + 1 .. r + cola
-    despues del rechazo (con ``d``, la distancia al rechazo). ``solo`` [n, P]: en
-    lugar de las verificadas, esas (las de ``fuera_de_camino``)."""
+    despues del rechazo (con ``d``, la distancia al rechazo)."""
     m = d["meta"]
     cand = d["cand"].astype(np.int64)
     idx = d["idx"].astype(np.int64)
@@ -353,7 +329,7 @@ def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0,
     flag = (d["pen_prompt"] != 0) | (n > 0)
     lp = d["lp"]
     # verificadas contra una propuesta (j < min(ns, nb)); las 16 NaN, de defensa
-    vista = FMT.verificadas(m) if solo is None else solo
+    vista = FMT.verificadas(m)
     if cola:
         # la cola: r + 1 .. r + cola (r = ns - 1, el rechazo), sin pasar de nb; la p
         # del Qwen4 ahi esta condicionada al prefijo del borrador
@@ -1314,8 +1290,7 @@ class Ciclo:
         self.sin_h = 0                         # fragmentos dejados por no traer h
         self.a_iniciada = False                # A y a ya iniciadas (o de la servida)
         self.sin_pedido = 0                    # posiciones dejadas por pedido -1
-        # con el arbol: posiciones por origen (``origenes``) y las fuera de camino
-        # que entraron (``--fuera-de-camino``)
+        # con el arbol: posiciones por origen (``origenes``)
         self.origenes: collections.Counter = collections.Counter()
         self.serv: dict | None = None          # pesos en servicio (None = g = 0)
         self.ranura_serv = 0
@@ -1429,14 +1404,6 @@ class Ciclo:
                 self.origenes[k_] += v_
             for k_, c_ in hojas_residuo(jf, pos).items():
                 self.hojas[k_].update(c_)
-            if getattr(self.a, "fuera_de_camino", False) and "hoja_origen" in jf:
-                df, solo = fuera_de_camino(jf)
-                if len(df["meta"]):
-                    pf, spf = posiciones(df, self.G, solo=solo)
-                    pf["origen"] = np.full(len(pf["p"]), ORIGEN_POS_FUERA, np.uint8)
-                    self.origenes["fuera_usadas"] += len(pf["p"])
-                    pos = concatenar([pos, pf])
-                    sp += spf
             if self.a.tope_forzado:
                 # el G de la capa nueva; la referencia se evalua con el capturado
                 pos["G_captura"] = pos["G"]
@@ -1813,8 +1780,8 @@ class Ciclo:
             + ", ".join(f"{n} {x['entrenar']}/{x['apartadas']}"
                         for n, x in (r.get("por_tramo") or {}).items())
             + (("; arbol: posiciones de la cadena {cadena}, bono de hoja aceptada "
-                "{bono}, fuera de camino con padre aceptado {fuera} (usadas "
-                "{fuera_usadas}), sin padre {sin_padre}, cierre {cierre}, sin "
+                "{bono}, fuera de camino con padre aceptado {fuera} (no se usan), "
+                "sin padre {sin_padre}, cierre {cierre}, sin "
                 "correspondencia {sin_correspondencia}").format_map(
                     collections.defaultdict(int, r["origenes"]))
                if r.get("origenes") else "")
@@ -2070,10 +2037,6 @@ def argumentos(argv=None):
     ap.add_argument("--medir-cola", default=None,
                     help="carpeta de captura: la cola descartada tras el rechazo "
                          "contra el texto emitido despues en el mismo lugar; termina")
-    ap.add_argument("--fuera-de-camino", action="store_true",
-                    help="con el arbol: entrenar tambien con la posicion siguiente a "
-                         "cada hoja verificada no aceptada con el padre aceptado "
-                         "(fuera del camino emitido; desactivada por defecto)")
     ap.add_argument("--cola", type=int, default=0,
                     help="entrenar tambien con las N (<= 2) posiciones tras el "
                          "rechazo, pesadas por la coincidencia medida en las filas "

@@ -1310,7 +1310,7 @@ def _texto_token(tok, t: int) -> str:
 def escribir_muestra(dd: pathlib.Path, i: int, corte: int, ruta: pathlib.Path,
                      tok) -> None:
     """La fila ``i`` del fragmento ``dd`` entera en CSV: ``campo,valores``; los
-    [P, K] una linea por posicion; ``x`` y ``x_hoja`` una por posicion y senal."""
+    [P, K] una linea por posicion; ``x`` una por posicion y senal."""
     import csv
 
     fr = FMT.leer_fragmento(dd, x_otra_version=True)
@@ -1339,7 +1339,7 @@ def escribir_muestra(dd: pathlib.Path, i: int, corte: int, ruta: pathlib.Path,
                   *(k for k in (FMT.CAMPO_IDX_CADENA, FMT.CAMPO_H) if k in fr)]
         for k in claves:
             a = fr[k][i]
-            if a.ndim == 3 and k in ("x", "x_hoja"):
+            if a.ndim == 3 and k == "x":
                 for j in range(a.shape[0]):
                     for s, nom in enumerate(nombres):
                         w.writerow([f"{k}[{j}][{nom}]", *map(num, a[j, :, s])])

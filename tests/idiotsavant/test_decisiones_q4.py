@@ -925,11 +925,17 @@ def test_capa_en_vivo_con_el_arbol_fila_84():
     for s in ("arbol_hojas", "aceptar_coincidencia"):
         assert "vivo" in llaves[s].excluye, s
     assert "vivo_corrector" not in llaves_q4.CANDIDATA["llaves"]
-    # el entrenador: lo de fuera de camino solo con la opcion (desactivada)
+    # el entrenador no entrena fuera de camino: la opcion (desactivada por defecto)
+    # se saco el 17-12 con ``s_hoja``/``x_hoja``/``g_hoja`` de la captura (a disco
+    # va ``lp_hoja``; la fila de la hoja queda en la placa para el cambio de BONO)
     cv = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo" / "corrector_vivo.py"
           ).read_text()
-    assert 'ap.add_argument("--fuera-de-camino", action="store_true",' in cv
-    assert 'getattr(self.a, "fuera_de_camino", False)' in cv
+    assert "fuera-de-camino" not in cv and "fuera_de_camino" not in cv
+    sys.path.insert(0, str(RAIZ))
+    from vllm.idiotsavant.vivo import corrector_formato as F
+
+    assert "lp_hoja" in F.CAMPOS_ARBOL
+    assert not {"s_hoja", "x_hoja", "g_hoja"} & set(F.CAMPOS_ARBOL)
     assert not _git("diff", "--name-only", ARBOL_BASE, "--",
                     "vllm/v1/worker/gpu/spec_decode/rejection_sampler.py",
                     "vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py"

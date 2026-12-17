@@ -96,8 +96,6 @@ def _tree_fragment(n: int, seed: int, leaf_at_cut: bool = False) -> dict:
         "hoja_idx": hoja_idx, "hoja_tok": hoja_tok,
         "hoja_origen": hoja_origen, "hoja_eval": hoja_eval,
         "origen": origen, "lp_hoja": z((n, P, K), np.float32),
-        "s_hoja": z((n, P, K), np.float32), "x_hoja": z((n, P, K, D), np.float16),
-        "g_hoja": z((n, P, K), np.float16),
         FMT.CAMPO_IDX_CADENA: z((n, P), np.int8),
     }
 

@@ -277,13 +277,15 @@ CAMPOS = {
 }
 # Con el arbol del Qwen4 (``VLLM_Q4_ARBOL_FORMA`` con la capa en vivo, DECISIONES
 # 84), opcionales: todos o ninguno. ``hoja_*`` van en la posicion j en la que la hoja
-# es la alternativa del token de la cadena (su nodo); ``*_hoja`` (la fila de la
+# es la alternativa del token de la cadena (su nodo); ``lp_hoja`` (la fila de la
 # hoja) en la posicion j + 1: los 16 de j + 1 con anterior = la hoja. Con la hoja
 # aceptada (origen BONO) la captura ya puso en ``idx[j]`` la hoja y en ``s``, ``x``,
 # ``g`` y ``lp`` de j + 1 su fila, y ``origen[j + 1]`` = BONO: el camino de la fila
-# es el emitido. Las de origen FUERA (padre aceptado, hoja no) y SIN_PADRE quedan
-# solo en ``*_hoja``. CIERRE: la posicion real de la hoja cierra un grupo de 4 de QSA
-# (``aceptar`` no la acepta; no se entrena). SIN_CORRESPONDENCIA: la fila de hoja del
+# es el emitido. De las de origen FUERA (padre aceptado, hoja no) y SIN_PADRE queda
+# solo ``lp_hoja`` (desde el 17-12 sin ``s_hoja``, ``x_hoja`` ni ``g_hoja``: el
+# entrenador no las usaba fuera de ``--fuera-de-camino``, que se saco). CIERRE: la
+# posicion real de la hoja cierra un grupo de 4 de QSA (``aceptar`` no la acepta; no
+# se entrena). SIN_CORRESPONDENCIA: la fila de hoja del
 # paso no es la capturada al proponer (token distinto o fuera de los 16): no se usa y
 # se cuenta (``[Q4 VIVO ARBOL]``).
 HOJA_SIN, HOJA_BONO, HOJA_FUERA, HOJA_SIN_PADRE = 0, 1, 2, 3  # hoja_origen
@@ -298,9 +300,6 @@ CAMPOS_ARBOL = {
     "hoja_eval": ((P,), np.dtype("u1")),
     "origen": ((P,), np.dtype("u1")),         # ORIGEN_* de cada posicion
     "lp_hoja": ((P, K), np.dtype("<f4")),     # log p del Qwen4 de la fila de la hoja
-    "s_hoja": ((P, K), np.dtype("<f4")),      # pares con anterior = la hoja, sin g
-    "x_hoja": ((P, K, D), np.dtype("<f2")),   # senales de esa fila
-    "g_hoja": ((P, K), np.dtype("<f2")),      # g servida de esa fila
 }
 # opcional, con el arbol: el indice de la cadena en el nodo j cuando la hoja de j se
 # acepto (``idx[j]`` pasa a ser el de la hoja); en las otras posiciones no vale (la

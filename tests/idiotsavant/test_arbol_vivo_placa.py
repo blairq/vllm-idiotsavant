@@ -22,12 +22,12 @@ block is assembled as the writer thread does.
   before it at a closing position (CIERRE), and a greedy request with its leaf
   accepted at node 0. Greedy and T > 0 requests share the step in both cases.
 
-Checked per request: leaf index / token / origin / evaluated flag, the leaf row
-(``lp_hoja``, ``s_hoja``, ``x_hoja``, ``g_hoja``) at the position after its node,
+Checked per request: leaf index / token / origin / evaluated flag, the leaf's
+``lp_hoja`` at the position after its node (its draft row s, x, g is not saved),
 the chain log p at the chain rows, and with the leaf accepted the swapped path
-(``idx``, ``s``, ``x``, ``g``, ``lp`` at j + 1 and ``origen``). Then the per-version
-counters (``contar``) and the trainer side (``origenes``, ``fuera_de_camino`` and
-``posiciones`` with ``solo``).
+(``idx``, ``s``, ``x``, ``g`` against the leaf's draft row, ``lp`` at j + 1 and
+``origen``). Then the per-version counters (``contar``) and the trainer side
+(``origenes``).
 
 * ``test_tree_warmup_on_gpu``: the startup warm-up compiles the tree kernels too
   without touching the state.
@@ -247,17 +247,17 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
             lp_h = _cpu(ls[b * T + L, cache[sl, q]]).float().numpy()
             np.testing.assert_allclose(filas["lp_hoja"][b, q], lp_h, atol=2e-5,
                                        rtol=1e-5)
-            assert np.array_equal(filas["s_hoja"][b, q], s_srv[b, q, kh].numpy())
-            assert np.array_equal(filas["x_hoja"][b, q], xs[b, q, kh].numpy())
-            assert np.array_equal(filas["g_hoja"][b, q], gs[b, q, kh].numpy())
+            # the leaf's draft row (s, x, g) stays on the card for the swap only
+            assert not {"s_hoja", "x_hoja", "g_hoja"} & set(filas)
             if orig == F.HOJA_BONO:
                 assert filas["idx"][b, j] == kh
                 # the chain index the leaf replaced, kept for the residue rule
                 assert filas[F.CAMPO_IDX_CADENA][b, j] == idx_cad[j]
                 assert filas["origen"][b, q] == F.ORIGEN_BONO
                 assert np.array_equal(filas["lp"][b, q], filas["lp_hoja"][b, q])
-                for k in ("s", "x", "g"):
-                    assert np.array_equal(filas[k][b, q], filas[f"{k}_hoja"][b, q])
+                hoja = {"s": s_srv, "x": xs, "g": gs}
+                for k, v in hoja.items():
+                    assert np.array_equal(filas[k][b, q], v[b, q, kh].numpy()), k
             else:
                 assert filas["idx"][b, j] == idx_cad[j]
         # chain rows: log p at its own position; no other row of the step there
@@ -345,7 +345,7 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
     assert sum(c["acept_0"] for c in pt.values()) == cuenta["primer"]
     print(AV.linea_tramo(AV.por_tramo()))
 
-    # trainer side: origins, and the off-path rows only with their position j + 1
+    # trainer side: origins
     d = dict(filas)
     d["orden"] = np.arange(len(d["meta"]))
     o = CV.origenes(d)
@@ -353,20 +353,7 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
     assert o["sin_padre"] == esperado["sin_padre"]
     assert o["cierre"] == esperado["cierre"]
     assert o["sin_correspondencia"] == esperado["sin_corr"]
-    df, solo = CV.fuera_de_camino(d)
-    assert len(df["meta"]) == esperado["fuera"] and solo.sum() == esperado["fuera"]
-    pf, _ = CV.posiciones(df, solo=solo)
-    usables = sum(1 for b, sl in enumerate(IDX) for j in casos[sl][0]
-                  if _esperado_origen(j, casos[sl][1], casos[sl][2], casos[sl][3],
-                                      (sl, j) in otros_tok) == F.HOJA_FUERA
-                  and float(temp[sl]) > 0)
-    assert len(pf["p"]) == usables
-    for i, (r, j) in enumerate(zip(*np.nonzero(solo), strict=True)):
-        fila = np.nonzero(d["orden"] == df["orden"][r])[0][0]
-        jh = j - 1
-        assert df["idx"][r, jh] == d["hoja_idx"][fila, jh]
-        assert np.array_equal(df["s"][r, j], d["s_hoja"][fila, j])
-    print(f"{caso}: {esperado}, fuera de camino usables {usables}")
+    print(f"{caso}: {esperado}")
 
 
 def test_tree_warmup_on_gpu(tmp_path, monkeypatch):

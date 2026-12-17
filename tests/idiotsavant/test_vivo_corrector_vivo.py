@@ -1905,8 +1905,7 @@ def _with_tree(fr: dict, bono_rows: np.ndarray) -> dict:
          "hoja_tok": np.full((n, P), -1, np.int32),
          "hoja_origen": z((n, P), np.uint8), "hoja_eval": z((n, P), np.uint8),
          "origen": z((n, P), np.uint8), "lp_hoja": z((n, P, K), np.float32),
-         "s_hoja": z((n, P, K), np.float32), "x_hoja": z((n, P, K, D), np.float16),
-         "g_hoja": z((n, P, K), np.float16), FMT.CAMPO_IDX_CADENA: z((n, P), np.int8)}
+         FMT.CAMPO_IDX_CADENA: z((n, P), np.int8)}
     ns = fr["meta"]["ns"].astype(np.int64)
     for r in bono_rows:
         j0 = int(ns[r]) - 2

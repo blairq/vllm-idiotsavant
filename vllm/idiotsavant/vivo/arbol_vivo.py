@@ -77,9 +77,11 @@ LINEA_CADA = 1  # la linea [Q4 VIVO ARBOL] cada tantos bloques de la captura
 O_HIDX, O_HTOK, O_HORIG, O_HEVAL, O_ORIG = 0, P, 2 * P, 3 * P, 4 * P
 O_ICAD = 5 * P  # indice de la cadena en j con la hoja de j aceptada (idx_cadena)
 NI = 6 * P
-O_LPH, O_SH = 0, P * K
+# a32: lp_hoja y la fila de ``pares`` de la hoja; a16: su x y su g. Las de la hoja
+# (s, x, g) solo quedan en la placa, para reemplazar la fila de la cadena con la
+# hoja aceptada (BONO); a disco va ``lp_hoja``
+O_LPH = 0
 N32 = 2 * P * K
-O_XH, O_GH = 0, P * K * D
 N16 = P * K * D + P * K
 
 
@@ -428,10 +430,9 @@ class CapturaArbol:
         reiniciar()               # contadores solo de este arranque
         self.bloques = 0          # bloques armados (hilo escritor)
         self.ultimo: dict = {}    # los contadores acumulados del ultimo
+        # al host: los indices y ``lp_hoja`` (la mitad de a32)
         self.host = [{"ai": torch.empty(bloque, NI, dtype=torch.int32, pin_memory=True),
-                      "a32": torch.empty(bloque, N32, dtype=torch.float32,
-                                         pin_memory=True),
-                      "a16": torch.empty(bloque, N16, dtype=torch.float16,
+                      "a32": torch.empty(bloque, P * K, dtype=torch.float32,
                                          pin_memory=True)} for _ in range(2)]
 
     def propuesto(self, corr, spec, idx: torch.Tensor, g0: int, n: int) -> None:
@@ -529,24 +530,20 @@ class CapturaArbol:
         return lanz
 
     def fuentes(self, lo: int, nfil: int) -> dict:
-        return {"ai": self.ai[lo:lo + nfil], "a32": self.a32[lo:lo + nfil],
-                "a16": self.a16[lo:lo + nfil]}
+        return {"ai": self.ai[lo:lo + nfil],
+                "a32": self.a32[lo:lo + nfil, O_LPH:O_LPH + P * K]}
 
     @staticmethod
     def armar(hb: dict, nfil: int, ok: np.ndarray) -> dict:
         """Los ``CAMPOS_ARBOL`` de las filas guardables de un bloque copiado."""
         ai = hb["ai"][:nfil].numpy()[ok]
         a32 = hb["a32"][:nfil].numpy()[ok]
-        a16 = hb["a16"][:nfil].numpy()[ok]
         m = len(ai)
         c = {"hoja_idx": ai[:, O_HIDX:O_HIDX + P], "hoja_tok": ai[:, O_HTOK:O_HTOK + P],
              "hoja_origen": ai[:, O_HORIG:O_HORIG + P],
              "hoja_eval": ai[:, O_HEVAL:O_HEVAL + P],
              "origen": ai[:, O_ORIG:O_ORIG + P],
-             "lp_hoja": a32[:, O_LPH:O_LPH + P * K].reshape(m, P, K),
-             "s_hoja": a32[:, O_SH:O_SH + P * K].reshape(m, P, K),
-             "x_hoja": a16[:, O_XH:O_XH + P * K * D].reshape(m, P, K, D),
-             "g_hoja": a16[:, O_GH:O_GH + P * K].reshape(m, P, K)}
+             "lp_hoja": a32[:, :P * K].reshape(m, P, K)}
         out = {k: np.ascontiguousarray(v).astype(F.CAMPOS_ARBOL[k][1])
                for k, v in c.items()}
         out[F.CAMPO_IDX_CADENA] = np.ascontiguousarray(
