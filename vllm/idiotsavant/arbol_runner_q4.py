@@ -198,6 +198,7 @@ class _E:
     pares_forma = None  # [diag pares] por forma: pares del pedido 0 y bandera
     idx_paso = None     # idx_mapping int32 del paso con arbol en curso
     muestreo = None     # el runner dentro de ``sample_tokens`` (None fuera)
+    recalibradas = 0    # veces que se rehicieron f y g (RECALIBRAR)
 
 
 E = _E()
@@ -944,6 +945,7 @@ def _vistas(c: torch.Tensor, K: int):
 def _recalibrar() -> None:
     """f = aceptados / propuestos y g = aceptadas / evaluadas por posicion y tramo, con
     al menos MIN_MUESTRAS; si no, el valor inicial. En la placa, sin esperar."""
+    E.recalibradas += 1
     pf, af, pg, ag, _, _ = _vistas(E.cnt_forma, E.F.shape[0])
     for tab, ini, p, a in ((E.F, E.F0, pf, af), (E.G, E.G0, pg, ag)):
         tab.copy_(torch.where(p >= MIN_MUESTRAS, a.float() / p.clamp_min(1).float(),
@@ -977,7 +979,9 @@ def _lineas_forma(descartadas: int) -> None:
     log.warning(
         "[Q4 ARBOL CALIBRACION] tablas %s; f por posicion (aceptados/propuestos): %s; "
         "g por posicion (aceptadas/evaluadas): %s; f por tramo de p1: %s; g por tramo "
-        "de p2/(1-p1): %s", "recalibradas" if RECALIBRAR else "iniciales",
+        "de p2/(1-p1): %s",
+        f"recalibradas {E.recalibradas} veces en {E.pasos_arbol} pasos con arbol"
+        if RECALIBRAR else "iniciales",
         tasas(pf, af, 1), tasas(pg, ag, 1), tasas(pf, af, 0), tasas(pg, ag, 0))
 
 
