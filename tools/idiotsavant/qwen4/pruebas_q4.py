@@ -2483,6 +2483,8 @@ def main() -> None:
 
                 llave_arbol_q4.revisar_hojas(
                     log, panel, getattr(a, "arbol_sin_aceptar", False))
+                if getattr(a, "arbol_espejo", False):
+                    llave_arbol_q4.revisar_espejo_dif(log, panel)
             if a.autotune:
                 revisar_autotune(log, panel, a, fila)
         if not a.ya_arriba and not revisar_barreras(log, panel):

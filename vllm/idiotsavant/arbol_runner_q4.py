@@ -307,7 +307,107 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
     sampled, num, E.res = aceptar(draft_sampled.view(R, T), objetivo, a.padre[:R],
                                   SIN_ACEPTAR, ESPEJO)
     E.num = num
+    if ESPEJO:
+        _espejo_logits(target_logits, E.res, R)
     return sampled, num
+
+
+# ─────────────── diagnostico del espejo: la fila hoja contra su nodo ───────────────
+
+RUBROS = ("logits", "argmax", "hidden", "aux", "kv_k", "kv_v", "kv_esc",
+          "anillo_clave", "anillo_pos")
+_esp: dict = {"pasos": 0, "visto": -1, "cuenta": dict.fromkeys(RUBROS, 0),
+              "marcado": set(), "primera": None}
+
+
+def _bytes(t: torch.Tensor) -> torch.Tensor:
+    return t.contiguous().view(torch.uint8)
+
+
+def _comparar(rubro: str, x: torch.Tensor, y: torch.Tensor, r: int, L: int,
+              d: int) -> None:
+    """Fila hoja ``x`` contra su nodo gemelo ``y``, bit a bit (sincroniza)."""
+    n = int((_bytes(x) != _bytes(y)).sum())
+    if not n:
+        return
+    if rubro not in _esp["marcado"]:
+        _esp["marcado"].add(rubro)
+        _esp["cuenta"][rubro] += 1
+    if _esp["primera"] is None:
+        _esp["primera"] = (rubro, E.pasos, r, L, d, n)
+
+
+def _espejo_paso() -> None:
+    if _esp["visto"] != E.pasos:
+        _esp["visto"] = E.pasos
+        _esp["pasos"] += 1
+        _esp["marcado"] = set()
+
+
+def _espejo_hojas(res):
+    hay, L, d = (x.tolist() for x in res)
+    return [(r, L[r], d[r]) for r in range(len(hay)) if hay[r]]
+
+
+def _espejo_logits(logits: torch.Tensor, res, R: int) -> None:
+    hojas = _espejo_hojas(res)
+    if not hojas:
+        return
+    _espejo_paso()
+    for r, L, d in hojas:
+        x, y = logits[r * T + L], logits[r * T + d]
+        _comparar("logits", x, y, r, L, d)
+        _comparar("argmax", x.argmax(), y.argmax(), r, L, d)
+
+
+def _espejo_estado(runner, hidden_states, a, slots, res) -> None:
+    """Antes de copiar: hidden, aux, KV int8 (K, V, escalas) y anillo (clave y cola
+    de posicion) de la fila hoja contra los de su nodo gemelo de la cadena."""
+    hojas = _espejo_hojas(res)
+    if not hojas:
+        return
+    _espejo_paso()
+    ctx = runner.vllm_config.compilation_config.static_forward_context
+    for r, L, d in hojas:
+        i, j = r * T + L, r * T + d
+        _comparar("hidden", hidden_states[i], hidden_states[j], r, L, d)
+        for h in E.aux or ():
+            if h is not None and h.shape[0] > max(i, j):
+                _comparar("aux", h[i], h[j], r, L, d)
+        for nm, kv in _capas_kv(runner):
+            sm = slots[nm]
+            bs = kv.shape[2]
+            p = pagina_kv8(kv)
+            fi = p[int(sm[i]) // bs, columnas_kv8(bs, sm[i:i + 1] % bs)[0]]
+            fj = p[int(sm[j]) // bs, columnas_kv8(bs, sm[j:j + 1] % bs)[0]]
+            from vllm.idiotsavant import qsa_kv_int8_q4 as K8
+
+            qd = K8.QD
+            _comparar("kv_k", fi[:qd], fj[:qd], r, L, d)
+            _comparar("kv_v", fi[qd:2 * qd], fj[qd:2 * qd], r, L, d)
+            _comparar("kv_esc", fi[2 * qd:], fj[2 * qd:], r, L, d)
+        for nombres, sm in a.anillos.values():
+            for nm in nombres:
+                capa = ctx[nm]
+                kv = capa.kv_cache
+                n = kv.shape[1]
+                xi = kv[int(sm[i]) // n, int(sm[i]) % n]
+                xj = kv[int(sm[j]) // n, int(sm[j]) % n]
+                kh = int(capa.key_head_size)
+                _comparar("anillo_clave", xi[..., :kh], xj[..., :kh], r, L, d)
+                _comparar("anillo_pos", xi[..., kh:], xj[..., kh:], r, L, d)
+    if _esp["pasos"] % INFORME == 1:
+        _espejo_linea()
+
+
+def _espejo_linea() -> None:
+    c = _esp["cuenta"]
+    pr = _esp["primera"]
+    log.warning("[Q4 ARBOL ESPEJO] pasos %d; %s; primera: %s", _esp["pasos"],
+                " ".join(f"{k}={c[k]}" for k in RUBROS),
+                "ninguna" if pr is None else
+                f"{pr[0]} paso {pr[1]} pedido {pr[2]} L {pr[3]} d {pr[4]} "
+                f"bytes {pr[5]}")
 
 
 def filas_hoja(res, num: torch.Tensor, num_logits: int):
@@ -396,6 +496,8 @@ def compactar(runner, hidden_states: torch.Tensor, ib) -> None:
     base = torch.arange(R, device=dev) * T
     src = base + torch.where(hay, L, torch.zeros_like(L))
     dst = base + d
+    if ESPEJO:
+        _espejo_estado(runner, hidden_states, a, E.slots or {}, (hay, L, d))
     for h in [hidden_states, *(E.aux or ())]:
         if h is not None and h.shape[0] >= R * T:
             h[dst] = h[src]

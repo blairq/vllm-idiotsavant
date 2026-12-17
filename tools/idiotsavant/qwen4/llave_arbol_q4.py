@@ -80,3 +80,26 @@ def revisar_espejo(log: pathlib.Path, panel) -> None:
     """Fila ``llave arbol espejo`` (``--arbol-espejo``): lo mismo con el espejo."""
     _revisar_diag(log, panel, "arbol espejo", "VLLM_Q4_ARBOL_ESPEJO",
                   "espejo (diagnostico)")
+
+
+_ESPEJO = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL ESPEJO\] pasos (\d+); (.*?); "
+                     r"primera: (.*)$", re.M)
+
+
+def revisar_texto_espejo_dif(texto: str) -> tuple[bool, str]:
+    """Fila ``arbol espejo dif`` (``--arbol-espejo``): la ultima linea de cada rango
+    con los pasos con hoja espejo que tuvieron diferencias entre la fila hoja y su
+    nodo gemelo, por rubro, y la primera diferencia. Bien si hubo pasos y todo en 0."""
+    ultimas = {int(r): (int(p), c, pr) for r, p, c, pr in _ESPEJO.findall(texto)}
+    ok = sorted(ultimas) == list(range(TP)) and all(
+        p > 0 and all(x.endswith("=0") for x in c.split())
+        for p, c, _ in ultimas.values())
+    partes = "; ".join(f"r{r}: {p} pasos, {c}, primera: {pr.strip()}"
+                       for r, (p, c, pr) in sorted(ultimas.items()))
+    return ok, (f"arbol espejo dif {'ok ' if ok else 'MAL'} hoja contra su nodo: "
+                + (partes or "sin la linea [Q4 ARBOL ESPEJO]"))
+
+
+def revisar_espejo_dif(log: pathlib.Path, panel) -> None:
+    """Solo anota: es diagnostico y la corrida tiene que dejar su fila."""
+    panel.anotar(revisar_texto_espejo_dif(registro_servidor.leer(log))[1])
