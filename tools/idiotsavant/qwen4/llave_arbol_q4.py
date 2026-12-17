@@ -215,6 +215,21 @@ def revisar_forma(log: pathlib.Path, panel) -> None:
         raise SystemExit(f"VLLM_Q4_ARBOL_FORMA: fila arbol forma MAL: ver {log}")
 
 
+_PASOS = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL\] (\d+ pasos, .*)$", re.M)
+
+
+def revisar_pasos(log: pathlib.Path, panel) -> None:
+    """Fila ``arbol pasos`` (``--arbol-forma``): la ultima linea ``[Q4 ARBOL] N
+    pasos`` de cada rango (cada 2000 pasos): los pasos con hojas y los que fueron
+    enteros por la cadena, por motivo (``arbol_runner_q4.motivo_cadena``). Solo
+    anota."""
+    ultimas = {int(r): t.strip() for r, t in _PASOS.findall(
+        registro_servidor.leer(log))}
+    panel.anotar("arbol pasos " + ("; ".join(f"r{r}: {t}" for r, t in
+                                             sorted(ultimas.items()))
+                                   or "- (menos de 2000 pasos)"))
+
+
 _CALIB = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL CALIBRACION\] (.*)$", re.M)
 
 

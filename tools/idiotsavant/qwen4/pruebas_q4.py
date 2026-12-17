@@ -2745,6 +2745,7 @@ def main() -> None:
 
                 llave_arbol_q4.revisar_calibracion(log, panel)
                 llave_arbol_q4.revisar_forma(log, panel)
+                llave_arbol_q4.revisar_pasos(log, panel)
                 llave_arbol_q4.revisar_hojas(log, panel)
             if not a.ya_arriba and getattr(a, "arbol_tiempos", False):
                 import llave_arbol_q4
