@@ -22,6 +22,9 @@ Que garantiza:
   promedio de la fila) a la tasa conjunta de la posicion, heredada de la anterior sin
   muestras; con las tablas del engine del 17-12 vuelve la cadena entera, y un cambio
   de version no la mueve.
+- Con RESIDUO, sin recalibrar (DECISIONES 88): la cola de ``E.F`` nace en
+  ``F_COLA`` y la usan solo los lotes todo de sorteo; greedy, mezclado y sin RESIDUO,
+  las tablas de siempre; dos instalaciones, la misma tabla.
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -421,6 +424,8 @@ def test_recalibrar_cola_conjunta_con_residuo(monkeypatch):
     NB, MIN, C = aq.NB, ar.MIN_MUESTRAS, ar.COLA
     centro = (torch.arange(NB, dtype=torch.float32, device=DEV) + 0.5) / NB
     F0 = centro.repeat(K, 1).contiguous()
+    # la cola en los centros (0,5 de promedio), puesta a mano: el arranque con
+    # RESIDUO (``F_COLA``) es ``test_cola_de_arranque_con_residuo``
     F = F0.clone()
     for s, v in enumerate((0.72, 0.756, 0.792, 0.854)):
         F[s] = v
@@ -461,3 +466,81 @@ def test_recalibrar_cola_conjunta_con_residuo(monkeypatch):
     pf[C + 2, 0], af[C + 2, 0] = MIN, MIN // 2
     ar._recalibrar()
     assert torch.allclose(ar.E.F[C + 2].cpu(), torch.full((NB,), 0.5))
+
+
+_CAMPOS_FORMA = ("forma", "banda", "tab", "F0", "G0", "F", "G", "cnt_forma",
+                 "cnt_cal", "h_cal", "h_FG", "h_forma", "todo_sorteo")
+
+
+def _preparar(ar, monkeypatch, residuo, recalibrar=False):
+    """``_preparar_forma`` con RESIDUO / RECALIBRAR dados (sin la hoja unica); el
+    estado de ``E`` vuelve a lo de antes al terminar la prueba."""
+    for campo in _CAMPOS_FORMA:
+        monkeypatch.setattr(ar.E, campo, getattr(ar.E, campo, None), raising=False)
+    monkeypatch.setattr(ar, "RESIDUO", residuo)
+    monkeypatch.setattr(ar, "RECALIBRAR", recalibrar)
+    monkeypatch.setattr(ar, "HOJA_UNICA", False)
+    ar._preparar_forma(None, 4, K, torch.device(DEV))
+
+
+def test_cola_de_arranque_con_residuo(monkeypatch):
+    """DECISIONES 88: con RESIDUO, ``E.F`` (lotes de sorteo) nace con la cola (pasos
+    >= COLA) en ``F_COLA`` y SK-101 la usa en un lote todo de sorteo aunque no se
+    recalibre; ``E.F0``/``E.G0`` y ``E.G`` quedan en los centros.
+    (a) Con las tablas de la manana en los pasos 0..3 (0,72/0,756/0,792/0,854, g
+    0,307), a T = 0,7: con la cola de los centros nunca sale la cadena entera, con
+    la de arranque sale siempre.
+    (b) Lote con algun greedy (``todo_sorteo`` falso): las tablas son ``E.F0``/
+    ``E.G0`` (el mismo tensor) y la forma, bit a bit la de pasarlas.
+    (c) Sin RESIDUO: ``E.F`` = ``E.F0`` y, sin RECALIBRAR, un lote de sorteo tambien
+    usa ``E.F0``/``E.G0``.
+    (d) Dos instalaciones seguidas dan la misma tabla."""
+    aq, ar = _mods()
+    NB, C = aq.NB, ar.COLA
+    _preparar(ar, monkeypatch, residuo=True)
+    F1 = ar.E.F.clone()
+    centro = (torch.arange(NB, dtype=torch.float32) + 0.5) / NB
+    assert torch.equal(ar.E.F0.cpu(), centro.repeat(K, 1))
+    assert torch.equal(ar.E.G.cpu(), ar.E.G0.cpu())
+    assert torch.equal(ar.E.F[:C].cpu(), ar.E.F0[:C].cpu())
+    for s in range(C, K):
+        v = ar.F_COLA[min(s - C, len(ar.F_COLA) - 1)]
+        assert torch.equal(ar.E.F[s].cpu(), torch.full((NB,), v)), s
+    # (a)
+    monkeypatch.setattr(ar.E, "todo_sorteo", True)
+    F, G = ar._tablas_del_lote()
+    assert F is ar.E.F and G is ar.E.G
+    manana = F.clone()
+    for s, v in enumerate((0.72, 0.756, 0.792, 0.854)):
+        manana[s] = v
+    G = torch.full((K, NB), 0.307, device=DEV)
+    bases = [400, 401, 402, 403] * 4
+    con_centros = manana.clone()
+    con_centros[C:] = ar.E.F0[C:]
+    assert 0 not in _sk101_medible(con_centros, G, bases)
+    assert _sk101_medible(manana, G, bases) == [0] * len(bases)
+    # (b)
+    monkeypatch.setattr(ar.E, "todo_sorteo", False)
+    F, G = ar._tablas_del_lote()
+    assert F is ar.E.F0 and G is ar.E.G0
+    g = torch.Generator().manual_seed(106)
+    temp = torch.rand(16, generator=g) * 1.2 + 0.2
+    temp[::3] = 0.0  # lote mezclado; y uno todo greedy
+    for t in (temp, torch.zeros(16)):
+        a = _sk101(torch.Generator().manual_seed(107), 12, 16, bases[:12], F, G,
+                   False, t)
+        b = _sk101(torch.Generator().manual_seed(107), 12, 16, bases[:12],
+                   ar.E.F0.clone(), ar.E.G0.clone(), False, t)
+        for x, y in zip(a[4:], b[4:]):
+            assert torch.equal(x, y)
+    # (c)
+    _preparar(ar, monkeypatch, residuo=False)
+    assert torch.equal(ar.E.F.cpu(), ar.E.F0.cpu())
+    monkeypatch.setattr(ar.E, "todo_sorteo", True)
+    F, G = ar._tablas_del_lote()
+    assert F is ar.E.F0 and G is ar.E.G0
+    # (d)
+    _preparar(ar, monkeypatch, residuo=True)
+    assert torch.equal(ar.E.F, F1)
+    _preparar(ar, monkeypatch, residuo=True)
+    assert torch.equal(ar.E.F, F1)

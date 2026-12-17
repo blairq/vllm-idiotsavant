@@ -94,6 +94,12 @@ RESIDUO = os.environ.get("VLLM_Q4_ARBOL_RESIDUO", "0") == "1"
 HOJA_UNICA = os.environ.get("VLLM_Q4_ARBOL_HOJA_UNICA", "0") == "1"
 MIN_MUESTRAS = 32  # propuestas por tramo para recalibrar (si no, el valor inicial)
 COLA = 4  # SK-101 ``medible``: desde este paso f es el promedio de la fila de F
+# f de arranque de la cola (pasos COLA, COLA + 1, ...) con RESIDUO en los lotes de
+# sorteo: cadena aceptada dado que llego, con sorteo y la capa en cero (version 0),
+# todos los tramos, promedio de las capturas 20261217-170102, -173438 y -190207
+# (``vivo_arbol_diag`` cc82cc9210, fila «cola con sorteo»; DECISIONES 88). Mas alla
+# del ultimo, el ultimo
+F_COLA = (0.81, 0.83, 0.83)
 T = arbol_q4.T
 VEN = arbol_q4.VEN
 INFORME = 256  # pasos con hojas entre lineas del contador
@@ -1362,6 +1368,12 @@ def _preparar_forma(spec, n: int, K: int, dev) -> None:
     E.F0 = centro.repeat(K, 1).contiguous()
     E.G0 = E.F0.clone()
     E.F, E.G = E.F0.clone(), E.G0.clone()
+    if RESIDUO:
+        # SK-101 ``medible`` lee en la cola el promedio de la fila: en la tabla de
+        # los lotes de sorteo, la fila entera en la tasa medida de la posicion (no
+        # 0,5, el promedio de los centros); ``E.F0`` queda como siempre
+        for s in range(COLA, K):
+            E.F[s] = F_COLA[min(s - COLA, len(F_COLA) - 1)]
     if HOJA_UNICA:
         from vllm.idiotsavant import hoja_unica_q4
 
@@ -1378,6 +1390,16 @@ def _preparar_forma(spec, n: int, K: int, dev) -> None:
         E.h_cal = torch.zeros(m, dtype=torch.int64, pin_memory=True)
         E.h_FG = torch.zeros((2, *E.F.shape), dtype=torch.float32, pin_memory=True)
     E.h_forma = torch.zeros(m, dtype=torch.int64, pin_memory=True)
+
+
+def _tablas_del_lote() -> tuple[torch.Tensor, torch.Tensor]:
+    """(F, G) de SK-101 en este paso: las de sorteo (``E.F``/``E.G``: las medidas con
+    RECALIBRAR; con RESIDUO, la cola en ``F_COLA``) solo en un lote todo de sorteo;
+    con algun greedy o sin RECALIBRAR ni RESIDUO, las iniciales (``E.F0``/``E.G0``).
+    La misma fuente que la recalibracion (``_sorteo_del_lote`` de este paso)."""
+    if (RECALIBRAR or RESIDUO) and E.todo_sorteo:
+        return E.F, E.G
+    return E.F0, E.G0
 
 
 def _elegir_forma(spec, ib, draft, R: int) -> None:
@@ -1403,14 +1425,9 @@ def _elegir_forma(spec, ib, draft, R: int) -> None:
     if temp.dtype != torch.float32:
         raise RuntimeError(f"VLLM_Q4_ARBOL_FORMA: temperatura {temp.dtype}")
     idx = _idx32(ib, R)
-    F, G = E.F0, E.G0
     if RECALIBRAR:
         reiniciar_si_cambio(version_capa())
-        # las tablas medidas solo en un lote todo de sorteo (con algun greedy, las
-        # iniciales: lo que se mide es la aceptacion con temperatura); la misma
-        # fuente que la recalibracion (``_sorteo_del_lote`` de este paso)
-        if E.todo_sorteo:
-            F, G = E.F, E.G
+    F, G = _tablas_del_lote()
     elegir_forma(sc, cand, draft, idx, ncomp, temp, F, G,
                  E.tab["hojas"], E.alt, E.forma, E.banda, medible=RESIDUO)
     if RESIDUO:
@@ -1535,6 +1552,8 @@ def instalar() -> None:
     coinc = (" aceptacion por coincidencia (diagnostico)" if COINCIDENCIA else
              " hoja contra el residuo del bloque con temperatura"
              + (" y hoja determinista con un solo candidato" if HOJA_UNICA else "")
+             + "; cola de f de arranque en los lotes de sorteo (pasos "
+             + f"{COLA}..): " + "/".join(f"{v:.2f}" for v in F_COLA)
              if RESIDUO else "")
     log.info("[Q4 ARBOL] instalado en el runner v2: forma con hojas de %s",
              f"{_nombre_forma()}"
