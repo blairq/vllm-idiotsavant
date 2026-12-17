@@ -42,7 +42,20 @@ Valida contra ``apply_top_k_top_p`` de upstream:
 
 Contratos de punto flotante del PTX que genera Triton (lineas ``// PTX-FP`` de abajo;
 los compara la prueba de placa con ``tools/idiotsavant/ptx_sin_fp.py``): se escriben
-con lo medido en la primera corrida de la prueba.
+con lo medido en la primera corrida de la prueba (17-12, 294a1ef8f3). Un bloque de
+8192 con 8 warps son 32 valores por hilo: cada operacion por elemento cuenta ~32.
+``estad``: comparaciones = finito (32) + NaN (32) + +inf (32) + max y min (32 + 32 y
+los saltos entre hilos); aritmetica = max/min, sumas y cuadrados del bloque 0,
+division y raiz. ``atipicos``: conversiones = la mascara (bool) a float de
+``outlier_mask * probs_blk`` (32) + p * 200 a entero (1); comparaciones = probs >
+outlier_prob (32) + 1. ``sumexp``: exp por elemento (mul + ex2) y la suma.
+``resolver``: p * 200, el ``cast`` a uint32 de num_keep y el conteo a float de la
+biseccion de upstream.
+
+// PTX-FP _sk103_estad: aritmetica=163 conversion=1 comparacion=162
+// PTX-FP _sk103_sumexp: aritmetica=136 comparacion=30
+// PTX-FP _sk103_atipicos: aritmetica=208 conversion=33 comparacion=33
+// PTX-FP _sk103_resolver: aritmetica=179 conversion=5 comparacion=95
 """
 
 from __future__ import annotations

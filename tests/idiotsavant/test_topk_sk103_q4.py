@@ -100,8 +100,10 @@ def test_misma_mascara_al_azar():
                         float(rng.choice([0.0, 0.3, 1.0])),
                         float(rng.uniform(8.0, 40.0))))
         x = _filas(gen, cfg)
-        k = torch.tensor(rng.choice([1, 5, 20, 40, 64], size=R), dtype=torch.int32,
-                         device=DEV)
+        # 100: sobre el tope, la fila va a upstream con su k (ruta 0)
+        k = torch.tensor(rng.choice([1, 5, 20, 40, 64, 100], size=R,
+                                    p=[.15, .15, .3, .15, .15, .1]),
+                         dtype=torch.int32, device=DEV)
         ps = []
         for r in range(R):
             u = rng.random()
