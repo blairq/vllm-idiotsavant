@@ -10,6 +10,9 @@ Que garantiza, contra sk71_gdn_verif sin tocar (padre NULL, la cadena de hoy):
   SK-71 con la cadena de su camino, desde el mismo estado.
 - Un paso en arbol y el siguiente con el camino de una hoja aceptado: bit a bit con
   ``sk71_emu`` (el rollback por la cinta sigue el camino, no la cadena).
+- Hoja espejo (formas [0, 1] del modelo: hojas en 6 y 7 colgadas de 0 y 1, o una sola
+  en 7 colgada de 1): con la entrada de la hoja igual a la de su gemelo de la cadena,
+  la misma salida y la misma int8 de [5], tras un paso previo con nacc 1, 3 o una hoja.
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -86,3 +89,46 @@ def test_hoja_aceptada_bit_a_bit_con_la_emulacion():
     p.igual(par, nega, mundo, [(b70.fila(rng, T), 2, 1, [], REDUCIDO)], True)
     p.igual(par, nega, mundo, [(b70.fila(rng, T), 2, 1,
                                 b71._camino_hasta(REDUCIDO, 7)[1:], REDUCIDO)], True)
+
+
+ESPEJOS = ([-1, 0, 1, 2, 3, 4, 0, 1], [-1, 0, 1, 2, 3, 4, 5, 1])
+
+
+def _gemelos(padre):
+    """(hoja, gemelo): la fila de la cadena de la profundidad de cada hoja."""
+    return [(f, p + 1) for f, p in enumerate(padre) if f and p != f - 1]
+
+
+@pytest.mark.parametrize("padre", ESPEJOS)
+@pytest.mark.parametrize("previo", ["nacc1", "nacc3", "hoja"])
+@pytest.mark.parametrize("con_q8", [False, True])
+def test_hoja_espejo_igual_a_su_gemelo(padre, previo, con_q8):
+    """Hoja espejo (``--arbol-espejo``): con la entrada de cada hoja igual a la de la
+    fila de la cadena de su profundidad, la salida de la hoja es bit a bit la de su
+    gemelo (y la int8 de [5]), con el estado y la conv que deja un paso anterior en
+    cadena (nacc 1 o 3) o con una hoja aceptada; T = 8 y las formas del modelo."""
+    rng, par, nega, mundo = _inicio(197)
+    p = Placa97(par, nega, mundo)
+    a = p.preparar([(b70.fila(rng, T), 2, 1, [], REDUCIDO)], True)
+    p.lanzar(a)                                  # un paso previo en arbol
+    camino = {"nacc1": [], "nacc3": [1, 2],
+              "hoja": b71._camino_hasta(REDUCIDO, 7)[1:]}[previo]
+    x = b70.fila(rng, T)
+    for hoja, gem in _gemelos(padre):
+        x[hoja] = x[gem]
+    a = p.preparar([(x, 2, 1, camino, padre)], True)
+    extra = None
+    if con_q8:
+        signos = p71._t(rng.choice([-1, 1], 2048).astype(np.int32))
+        q = torch.zeros(64, 2048, dtype=torch.int8, device="cuda")
+        esc = torch.zeros(64, device="cuda")
+        extra = (signos, q, esc, p71._t(np.array([0.37], np.float32)),
+                 torch.zeros(8, dtype=torch.int32, device="cuda"))
+    p.lanzar(a, extra)
+    torch.cuda.synchronize()
+    y = p71._np16(p.y[:T])
+    for hoja, gem in _gemelos(padre):
+        assert np.array_equal(y[hoja], y[gem]), (hoja, gem)
+        if con_q8:
+            assert torch.equal(extra[1][hoja], extra[1][gem]), ("q8", hoja, gem)
+            assert torch.equal(extra[2][hoja], extra[2][gem]), ("esc", hoja, gem)
