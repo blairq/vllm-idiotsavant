@@ -299,6 +299,27 @@ CAMPOS = {
     "lp": ((P, K), np.dtype("<f4")),          # log p del Qwen4 en cand (NaN: no)
     "emit": ((P + 1,), np.dtype("<i4")),      # emitidos (-1 de relleno)
 }
+# Con el arbol del Qwen4 (``VLLM_Q4_ARBOL_FORMA`` con la capa en vivo, DECISIONES
+# 84), opcionales: todos o ninguno. ``hoja_*`` van en la posicion j en la que la hoja
+# es la alternativa del token de la cadena (su nodo); ``*_hoja`` (la fila de la
+# hoja) en la posicion j + 1: los 16 de j + 1 con anterior = la hoja. Con la hoja
+# aceptada (origen BONO) la captura ya puso en ``idx[j]`` la hoja y en ``s``, ``x``,
+# ``g`` y ``lp`` de j + 1 su fila, y ``origen[j + 1]`` = BONO: el camino de la fila
+# es el emitido. Las de origen FUERA (padre aceptado, hoja no) y SIN_PADRE quedan
+# solo en ``*_hoja``.
+HOJA_SIN, HOJA_BONO, HOJA_FUERA, HOJA_SIN_PADRE = 0, 1, 2, 3  # hoja_origen
+ORIGEN_CADENA, ORIGEN_BONO = 0, 1                             # origen
+CAMPOS_ARBOL = {
+    "hoja_idx": ((P,), np.dtype("i1")),       # indice de la hoja en cand[j] (-1)
+    "hoja_tok": ((P,), np.dtype("<i4")),      # token de la hoja (-1: sin hoja)
+    "hoja_origen": ((P,), np.dtype("u1")),    # HOJA_* (SIN: no se verifico)
+    "hoja_eval": ((P,), np.dtype("u1")),      # 1: el paso la evaluo (corte en j)
+    "origen": ((P,), np.dtype("u1")),         # ORIGEN_* de cada posicion
+    "lp_hoja": ((P, K), np.dtype("<f4")),     # log p del Qwen4 de la fila de la hoja
+    "s_hoja": ((P, K), np.dtype("<f4")),      # pares con anterior = la hoja, sin g
+    "x_hoja": ((P, K, D), np.dtype("<f2")),   # senales de esa fila
+    "g_hoja": ((P, K), np.dtype("<f2")),      # g servida de esa fila
+}
 # opcional, solo con el estado (formato 2): h [P, H] en bf16 guardado como sus bits
 # int16 (como el ``h5`` de la captura completa; ``h_float32`` lo pasa a float32)
 CAMPO_H = "h"
@@ -394,6 +415,13 @@ def leer_fragmento(d: str | pathlib.Path,
             raise ValueError(f"{d}: h.npy {a.shape} {a.dtype}; va {(n, P, 'H')} "
                              "int16")
         out[CAMPO_H] = a
+    if all((d / f"{k}.npy").exists() for k in CAMPOS_ARBOL):
+        for k, (forma, dt) in CAMPOS_ARBOL.items():
+            a = np.load(d / f"{k}.npy")
+            if a.shape != (n, *forma) or a.dtype != dt:
+                raise ValueError(f"{d}: {k}.npy {a.shape} {a.dtype}; va "
+                                 f"{(n, *forma)} {dt}")
+            out[k] = a
     return out
 
 
@@ -418,6 +446,12 @@ def escribir_fragmento(raiz: str | pathlib.Path, numero: int,
         if a.ndim != 3 or a.shape[:2] != (n, P) or a.dtype != np.dtype("<i2"):
             raise ValueError(f"h: {a.shape} {a.dtype}; va {(n, P, 'H')} int16")
         np.save(tmp / f"{CAMPO_H}.npy", a)
+    if all(k in arreglos for k in CAMPOS_ARBOL):
+        for k, (forma, dt) in CAMPOS_ARBOL.items():
+            a = np.ascontiguousarray(arreglos[k])
+            if a.shape != (n, *forma) or a.dtype != dt:
+                raise ValueError(f"{k}: {a.shape} {a.dtype}; va {(n, *forma)} {dt}")
+            np.save(tmp / f"{k}.npy", a)
     fin = raiz / f"{numero:06d}"
     tmp.rename(fin)
     return fin

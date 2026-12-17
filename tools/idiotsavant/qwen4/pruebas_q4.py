@@ -2595,6 +2595,12 @@ def main() -> None:
                 llave_rapidas_q4.revisar_borrador_contadores(
                     log, panel, getattr(a, "borrador_penal", False),
                     getattr(a, "borrador_filtros", False))
+            if not a.ya_arriba and {"vivo_corrector", "arbol_forma"} <= {
+                    ll.sufijo for ll in llaves_q4.prendidas(a)}:
+                # la capa en vivo con el arbol (DECISIONES 84): contadores y errores
+                import llave_rapidas_q4
+
+                llave_rapidas_q4.revisar_vivo_arbol(log, panel)
             if not a.ya_arriba and any(ll.sufijo == "diag_huellas_capas"
                                        for ll in llaves_q4.prendidas(a)):
                 # el estado se anota en los pasos de la ventana: despues de la bateria

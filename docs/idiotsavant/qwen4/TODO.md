@@ -680,3 +680,12 @@ Carpetas bajo `datos/t/borrador_vivo/corrector_vivo_pesos/` salvo que se diga ot
 - Reentrenar el DFlash2: descartado por el dueño el 16-12.
 - Pruebas de CPU de 4275a87e27 y 4665ec02b9 escritas y sin correr, por orden del
   dueño (a420b7ed25, solo `tools/` y documentos, no trae pruebas nuevas).
+
+## DFlash2-plus: la pérdida de la capa con el árbol (17-12, anotado, sin hacer)
+
+La pérdida de la capa mide la aceptación de la cadena (un candidato por posición:
+Σ min(p, q) del recorrido). Con el árbol (DECISIONES 84), en los nodos con hoja lo
+que importa es que la verdad esté entre los dos primeros (el elegido y la hoja). Es
+la mejora siguiente; se decide con los contadores de la línea `[Q4 VIVO ARBOL]`
+(hojas evaluadas y aceptadas según la capa cambie o no los dos primeros, y puesto
+del emitido entre los 16 con los puntajes corregidos y con los crudos).

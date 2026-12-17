@@ -1,0 +1,445 @@
+# SPDX-License-Identifier: Apache-2.0
+"""La capa correctora en vivo con el arbol del Qwen4 (``VLLM_Q4_VIVO`` junto con
+``VLLM_Q4_ARBOL_FORMA``, con o sin ``VLLM_Q4_ARBOL_RESIDUO``; DECISIONES 84).
+
+Sin el arbol nada de esto corre: ``ACTIVO`` pide las dos opciones y cada gancho
+mira ``ACTIVO`` antes de hacer algo.
+
+Lo que el arbol sabe y la cadena no, en la captura liviana:
+- la hoja colgada del nodo j es la alternativa del token de la cadena en la
+  posicion j;
+- su fila de logits da la p del Qwen4 en la posicion j + 1 con anterior = la hoja.
+  Los puntajes del borrador en j + 1 dependen del anterior: la fila de ``pares`` que
+  vale ahi es la de la hoja, no la de la cadena.
+Campos en ``corrector_formato.CAMPOS_ARBOL``.
+
+Por paso, todo en la placa, sin lecturas al host:
+- ``anotar_paso`` (el gancho del rechazo del arbol, ``arbol_runner_q4``): por ranura,
+  la forma del paso (padre), los tokens de las filas, tau, si se acepto la hoja y en
+  que nodo se evaluo una hoja (corte en ese nodo, sin cierre de grupo; con el residuo,
+  solo con temperatura > 0, como ``residuo_sk104_q4``).
+- ``pasos_rechazo``: para el rechazo liviano, la profundidad de cada fila en lugar de
+  su indice. Las filas de la cadena van a su posicion; las de hoja, a la posicion
+  siguiente a su nodo, con destino ``lp_hoja``. Con los mismos kernels del rechazo
+  liviano (no se tocan): una fila fuera del borrador lleva el paso ``P``.
+- ``CapturaArbol.propuesto`` (``_propuesta_kernel``): al proponer, por pedido, las
+  hojas que eligio SK-101 para el paso siguiente (``E.forma``, ``E.alt``), su indice
+  entre los 16 de su nodo y la fila de ``pares`` / ``x`` / ``g`` de la posicion
+  siguiente con anterior = la hoja.
+- ``CapturaArbol.verificado`` (``_verif_kernel``): despues del rechazo, el origen de
+  cada hoja verificada:
+  - BONO: hoja aceptada. Su fila reemplaza la de la cadena en j + 1 (``idx[j]``,
+    ``s``, ``x``, ``g``, ``lp``), y el camino de la fila de captura es el emitido;
+  - FUERA: padre aceptado, hoja no;
+  - SIN_PADRE: el padre no se acepto.
+  Tambien marca si el paso la evaluo.
+
+``contar`` (hilo escritor de la captura, con las filas ya en el host) lleva los
+contadores por version de la capa y deja la linea ``[Q4 VIVO ARBOL]``:
+- pasos, emitidos (tok/paso) y primer token aceptado;
+- hojas evaluadas y aceptadas, separadas por si la capa cambio el orden de los dos
+  primeros de la fila del nodo respecto de los puntajes crudos;
+- posiciones por origen;
+- puesto del emitido entre los 16 con los puntajes corregidos y con los crudos.
+"""
+
+from __future__ import annotations
+
+import collections
+import os
+import threading
+
+import numpy as np
+import torch
+
+from vllm.idiotsavant.vivo import corrector_formato as F
+from vllm.idiotsavant.vivo import opciones
+from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
+
+log = init_logger(__name__)
+
+P, K, D = F.P, F.K, F.D
+ACTIVO = (opciones.activo() and os.environ.get("VLLM_Q4_ARBOL", "0") == "1"
+          and os.environ.get("VLLM_Q4_ARBOL_FORMA", "0") == "1")
+SIN = P  # paso de una fila que no es del borrador (el rechazo liviano la saltea)
+LINEA_CADA = 4  # la linea [Q4 VIVO ARBOL] cada tantos bloques de la captura
+# columnas de los buffers de la captura del arbol
+O_HIDX, O_HTOK, O_HORIG, O_HEVAL, O_ORIG = 0, P, 2 * P, 3 * P, 4 * P
+NI = 5 * P
+O_LPH, O_SH = 0, P * K
+N32 = 2 * P * K
+O_XH, O_GH = 0, P * K * D
+N16 = P * K * D + P * K
+
+
+class _Estado:
+    """Por ranura, lo del ultimo paso con arbol (``anotar_paso``)."""
+
+    def __init__(self, ranuras: int, T: int, dev: torch.device) -> None:
+        self.T = T
+        self.padre = torch.full((ranuras, T), -1, dtype=torch.int32, device=dev)
+        self.tok = torch.full((ranuras, T), -1, dtype=torch.int64, device=dev)
+        self.tau = torch.zeros(ranuras, dtype=torch.int32, device=dev)
+        self.acepta = torch.zeros(ranuras, dtype=torch.int8, device=dev)
+        self.evalua = torch.full((ranuras,), -1, dtype=torch.int32, device=dev)
+
+
+_estados: dict = {}
+
+
+def en_arbol() -> bool:
+    """El paso en curso va con filas de arbol (``arbol_runner_q4.E.en_arbol``)."""
+    if not ACTIVO:
+        return False
+    from vllm.idiotsavant import arbol_runner_q4
+
+    return bool(arbol_runner_q4.E.en_arbol)
+
+
+def anotar_paso(idx_mapping: torch.Tensor, pos: torch.Tensor, padre: torch.Tensor,
+                draft_sampled: torch.Tensor, num: torch.Tensor, acepta: torch.Tensor,
+                temperature: torch.Tensor, residuo: bool, T: int) -> None:
+    """Despues de la aceptacion de un paso con arbol (en la placa)."""
+    from vllm.idiotsavant import arbol_q4
+
+    R = num.shape[0]
+    if R == 0:
+        return
+    dev = num.device
+    st = _estados.get(dev)
+    if st is None:
+        st = _estados[dev] = _Estado(temperature.shape[0], T, dev)
+    sl = idx_mapping[:R].long()
+    pl = padre[:R].long()
+    f = torch.arange(T, device=dev)
+    cad = (pl == f - 1) | (f == 0)
+    tau = num.long() - 1 - acepta.long()
+    hay = ((~cad) & (pl == tau[:, None])).any(1)
+    base = pos.view(R, T)[:, 0].long()
+    cierra = (base + tau + 2) % arbol_q4.RATIO == 0
+    ev = (tau < cad.sum(1) - 1) & hay & ~cierra
+    if residuo:
+        ev &= temperature[sl] > 0
+    st.padre[sl] = padre[:R].to(torch.int32)
+    st.tok[sl] = draft_sampled.view(R, T).long()
+    st.tau[sl] = tau.to(torch.int32)
+    st.acepta[sl] = acepta.to(torch.int8)
+    st.evalua[sl] = torch.where(ev, tau, torch.full_like(tau, -1)).to(torch.int32)
+
+
+def pasos_rechazo(req_state: torch.Tensor, paso: torch.Tensor):
+    """(paso del log sum exp, paso de ``lp``, paso de ``lp_hoja``) de cada fila de
+    los logits del rechazo de un paso con arbol; ``SIN`` donde no va. None: el
+    paso no paso por ``anotar_paso``."""
+    st = _estados.get(req_state.device)
+    if st is None:
+        return None
+    T = st.T
+    e = req_state.long().clamp(min=0)
+    p = paso.long()
+    pr = st.padre[e, p.clamp(0, T - 1)].long()
+    cad = (pr == p - 1) | (p == 0)
+    sin = torch.full_like(p, SIN)
+    hoja = (pr + 1).clamp(max=SIN)
+    return (torch.where(cad, p, hoja), torch.where(cad, p, sin),
+            torch.where(cad, sin, hoja))
+
+
+@triton.jit(do_not_specialize=["alt_s0", "cs0", "cs1", "ai_s0", "a32_s0", "a16_s0",
+                                "g0"])
+def _propuesta_kernel(idx_ptr, forma_ptr, hojas_ptr, alt_ptr, alt_s0, cand_ptr, cs0,
+                      cs1, s_ptr, x_ptr, g_ptr, ai_ptr, ai_s0, a32_ptr, a32_s0, a16_ptr,
+                      a16_s0, g0, CON_FORMA: tl.constexpr, P_: tl.constexpr,
+                      K_: tl.constexpr, D_: tl.constexpr, PB: tl.constexpr,
+                      PKB: tl.constexpr, KDB: tl.constexpr):
+    """Por pedido del lote: las hojas del paso siguiente en la fila ``g0 + i`` (los
+    desplazamientos de los campos, los de ``O_*``)."""
+    i = tl.program_id(0)
+    fila = (g0 + i).to(tl.int64)
+    pp = tl.arange(0, PB)
+    mp = pp < P_
+    fi = ai_ptr + fila * ai_s0
+    tl.store(fi + pp, -1, mask=mp)
+    tl.store(fi + P_ + pp, -1, mask=mp)
+    tl.store(fi + 2 * P_ + pp, 0, mask=mp)
+    tl.store(fi + 3 * P_ + pp, 0, mask=mp)
+    tl.store(fi + 4 * P_ + pp, 0, mask=mp)
+    q = tl.arange(0, PKB)
+    tl.store(a32_ptr + fila * a32_s0 + q, float("nan"), mask=q < P_ * K_)
+    if CON_FORMA:
+        sl = tl.load(idx_ptr + i).to(tl.int64)
+        if sl >= 0:
+            fo = tl.load(forma_ptr + sl).to(tl.int64)
+            kk = tl.arange(0, K_)
+            r = tl.arange(0, KDB)
+            for h in tl.static_range(2):
+                j = tl.load(hojas_ptr + fo * 2 + h)
+                if (j >= 0) & (j + 1 < P_):
+                    tok = tl.load(alt_ptr + sl * alt_s0 + j)
+                    c = tl.load(cand_ptr + i * cs0 + j * cs1 + kk).to(tl.int64)
+                    k = tl.min(tl.where(c == tok, kk, K_), axis=0)
+                    tl.store(fi + j, tl.where(k < K_, k, -1))
+                    tl.store(fi + P_ + j, tok.to(tl.int32))
+                    if k < K_:
+                        b = ((i * P_ + j + 1) * K_ + k).to(tl.int64)
+                        f32 = a32_ptr + fila * a32_s0 + P_ * K_
+                        f16 = a16_ptr + fila * a16_s0
+                        tl.store(f32 + (j + 1) * K_ + kk, tl.load(s_ptr + b * K_ + kk))
+                        tl.store(f16 + P_ * K_ * D_ + (j + 1) * K_ + kk,
+                                 tl.load(g_ptr + b * K_ + kk))
+                        mr = r < K_ * D_
+                        tl.store(f16 + (j + 1) * K_ * D_ + r,
+                                 tl.load(x_ptr + b * K_ * D_ + r, mask=mr), mask=mr)
+
+
+@triton.jit(do_not_specialize=["sobra", "bi_s0", "b32_s0", "b16_s0", "ai_s0",
+                                "a32_s0", "a16_s0", "O_IDX", "O_S", "O_LP", "O_X",
+                                "O_G"])
+def _verif_kernel(idx_ptr, fila_de_ptr, sobra, padre_ptr, tok_ptr, tau_ptr, acepta_ptr,
+                  evalua_ptr, bi_ptr, bi_s0, b32_ptr, b32_s0, b16_ptr, b16_s0, ai_ptr,
+                  ai_s0, a32_ptr, a32_s0, a16_ptr, a16_s0, O_IDX, O_S, O_LP, O_X, O_G,
+                  T: tl.constexpr, P_: tl.constexpr, K_: tl.constexpr,
+                  D_: tl.constexpr, KDB: tl.constexpr, BONO: tl.constexpr,
+                  FUERA: tl.constexpr, SIN_PADRE: tl.constexpr):
+    """Por pedido del lote verificado: el origen de cada hoja del paso y, con la
+    hoja aceptada, su fila en j + 1 de la fila de captura (ver el modulo)."""
+    i = tl.program_id(0)
+    sl0 = tl.load(idx_ptr + i).to(tl.int64)
+    sl = tl.maximum(sl0, 0)
+    f = tl.load(fila_de_ptr + sl)
+    vale = (sl0 >= 0) & (f != sobra)
+    tau = tl.load(tau_ptr + sl)
+    ac = tl.load(acepta_ptr + sl) != 0
+    ev = tl.load(evalua_ptr + sl)
+    fi = ai_ptr + f * ai_s0
+    kk = tl.arange(0, K_)
+    r = tl.arange(0, KDB)
+    for t in tl.static_range(1, T):
+        j = tl.load(padre_ptr + sl * T + t)
+        if vale & (j != t - 1) & (j >= 0) & (j + 1 < P_):
+            htok = tl.load(fi + P_ + j)
+            hidx = tl.load(fi + j)
+            tok = tl.load(tok_ptr + sl * T + t)
+            if (htok.to(tl.int64) == tok) & (hidx >= 0):
+                bono = ac & (j == tau)
+                orig = tl.where(bono, BONO, tl.where(j <= tau, FUERA, SIN_PADRE))
+                tl.store(fi + 2 * P_ + j, orig)
+                tl.store(fi + 3 * P_ + j, (ev == j).to(tl.int32))
+                if bono:
+                    q = j + 1
+                    h32 = a32_ptr + f * a32_s0
+                    h16 = a16_ptr + f * a16_s0
+                    tl.store(b32_ptr + f * b32_s0 + O_LP + q * K_ + kk,
+                             tl.load(h32 + q * K_ + kk))
+                    tl.store(b32_ptr + f * b32_s0 + O_S + q * K_ + kk,
+                             tl.load(h32 + P_ * K_ + q * K_ + kk))
+                    tl.store(b16_ptr + f * b16_s0 + O_G + q * K_ + kk,
+                             tl.load(h16 + P_ * K_ * D_ + q * K_ + kk))
+                    m = r < K_ * D_
+                    tl.store(b16_ptr + f * b16_s0 + O_X + q * K_ * D_ + r,
+                             tl.load(h16 + q * K_ * D_ + r, mask=m), mask=m)
+                    tl.store(bi_ptr + f * bi_s0 + O_IDX + j, hidx)
+                    tl.store(fi + 4 * P_ + q, 1)
+
+
+class CapturaArbol:
+    """Los campos del arbol de la captura liviana (mismas filas que
+    ``CapturaLiviana``; se copian con su bloque)."""
+
+    def __init__(self, filas: int, bloque: int, dev: torch.device) -> None:
+        self.ai = torch.zeros(filas, NI, dtype=torch.int32, device=dev)
+        self.a32 = torch.zeros(filas, N32, dtype=torch.float32, device=dev)
+        self.a16 = torch.zeros(filas, N16, dtype=torch.float16, device=dev)
+        self.ai[:, :2 * P] = -1
+        self.a32[:, :P * K] = float("nan")
+        self.bloques = 0          # bloques armados (hilo escritor)
+        self.ultimo: dict = {}    # los contadores acumulados del ultimo
+        self.host = [{"ai": torch.empty(bloque, NI, dtype=torch.int32, pin_memory=True),
+                      "a32": torch.empty(bloque, N32, dtype=torch.float32,
+                                         pin_memory=True),
+                      "a16": torch.empty(bloque, N16, dtype=torch.float16,
+                                         pin_memory=True)} for _ in range(2)]
+
+    def propuesto(self, corr, spec, idx: torch.Tensor, g0: int, n: int) -> None:
+        from vllm.idiotsavant import arbol_runner_q4 as ar
+
+        E = ar.E
+        cand = spec._q4_vivo["cand"][:n]
+        if cand.stride(2) != 1:
+            cand = cand.contiguous()
+        con = E.forma is not None and E.alt is not None and E.tab is not None
+        forma = E.forma if con else idx
+        hojas = E.tab["hojas"] if con else idx
+        alt = E.alt if con else idx
+        _propuesta_kernel[(n,)](
+            idx, forma, hojas, alt, alt.stride(0) if con else 0, cand,
+            cand.stride(0), cand.stride(1), corr.s_srv, corr.x, corr.g, self.ai,
+            self.ai.stride(0), self.a32, self.a32.stride(0), self.a16,
+            self.a16.stride(0), g0, CON_FORMA=con, P_=P, K_=K, D_=D,
+            PB=triton.next_power_of_2(P), PKB=triton.next_power_of_2(P * K),
+            KDB=triton.next_power_of_2(K * D), num_warps=2)
+
+    def verificado(self, cap, idx: torch.Tensor, n: int) -> None:
+        st = _estados.get(idx.device)
+        if st is None or n == 0:
+            return
+        _verif_kernel[(n,)](
+            idx, cap.fila_de, cap.sobra, st.padre, st.tok, st.tau, st.acepta,
+            st.evalua, cap.bi, cap.bi.stride(0), cap.b32, cap.b32.stride(0), cap.b16,
+            cap.b16.stride(0), self.ai, self.ai.stride(0), self.a32,
+            self.a32.stride(0), self.a16, self.a16.stride(0), cap.oi["idx"][0],
+            cap.o32["s"][0], cap.o32["lp"][0], cap.o16["x"][0], cap.o16["g"][0],
+            T=st.T, P_=P, K_=K, D_=D, KDB=triton.next_power_of_2(K * D),
+            BONO=F.HOJA_BONO, FUERA=F.HOJA_FUERA, SIN_PADRE=F.HOJA_SIN_PADRE,
+            num_warps=2)
+
+    def calentar(self, corr, cap, cand, cache, cu, sin) -> int:
+        """Compila al arrancar (``Corrector.calentar``) los kernels del arbol y las
+        variantes del rechazo liviano que usa (pasos int64, ``lp_hoja``), sin
+        tocar nada del estado (ranura -1, una fila que no es del borrador)."""
+        dev = cand.device
+        i32 = torch.int32
+        n = corr.max_num_reqs + 1
+        forma = torch.zeros(n, dtype=i32, device=dev)
+        hojas = torch.full((1, 2), -1, dtype=i32, device=dev)
+        alt = torch.zeros(n, P, dtype=torch.int64, device=dev)
+        lanz = 0
+        for con in (False, True):
+            # sin forma, ``propuesto`` pasa ``idx`` en su lugar (los mismos tipos)
+            f_, h_, a_ = (forma, hojas, alt) if con else (sin, sin, sin)
+            _propuesta_kernel[(1,)](
+                sin, f_, h_, a_, a_.stride(0) if con else 0, cand, cand.stride(0),
+                cand.stride(1), corr.s_srv, corr.x, corr.g, self.ai, self.ai.stride(0),
+                self.a32, self.a32.stride(0), self.a16, self.a16.stride(0), cap.sobra,
+                CON_FORMA=con, P_=P, K_=K, D_=D, PB=triton.next_power_of_2(P),
+                PKB=triton.next_power_of_2(P * K), KDB=triton.next_power_of_2(K * D),
+                num_warps=2)
+            lanz += 1
+        from vllm.idiotsavant import arbol_q4
+
+        if _estados.get(dev) is None:
+            _estados[dev] = _Estado(n, arbol_q4.T, dev)
+        self.verificado(cap, sin, 1)
+        lanz += 1
+        p64 = torch.zeros(1, dtype=torch.int64, device=dev)
+        for dt in (torch.float32, torch.bfloat16):
+            cap.rechazo_vocab(torch.zeros(1, 64, dtype=dt, device=dev), cu, sin, p64,
+                              cache, (p64, p64, p64))
+            lanz += 3
+        return lanz
+
+    def fuentes(self, lo: int, nfil: int) -> dict:
+        return {"ai": self.ai[lo:lo + nfil], "a32": self.a32[lo:lo + nfil],
+                "a16": self.a16[lo:lo + nfil]}
+
+    @staticmethod
+    def armar(hb: dict, nfil: int, ok: np.ndarray) -> dict:
+        """Los ``CAMPOS_ARBOL`` de las filas guardables de un bloque copiado."""
+        ai = hb["ai"][:nfil].numpy()[ok]
+        a32 = hb["a32"][:nfil].numpy()[ok]
+        a16 = hb["a16"][:nfil].numpy()[ok]
+        m = len(ai)
+        c = {"hoja_idx": ai[:, O_HIDX:O_HIDX + P], "hoja_tok": ai[:, O_HTOK:O_HTOK + P],
+             "hoja_origen": ai[:, O_HORIG:O_HORIG + P],
+             "hoja_eval": ai[:, O_HEVAL:O_HEVAL + P],
+             "origen": ai[:, O_ORIG:O_ORIG + P],
+             "lp_hoja": a32[:, O_LPH:O_LPH + P * K].reshape(m, P, K),
+             "s_hoja": a32[:, O_SH:O_SH + P * K].reshape(m, P, K),
+             "x_hoja": a16[:, O_XH:O_XH + P * K * D].reshape(m, P, K, D),
+             "g_hoja": a16[:, O_GH:O_GH + P * K].reshape(m, P, K)}
+        return {k: np.ascontiguousarray(v).astype(F.CAMPOS_ARBOL[k][1])
+                for k, v in c.items()}
+
+
+# --- contadores (hilo escritor) ---------------------------------------------------
+CLAVES = ("pasos", "emitidos", "primer", "hojas_eval_cambio", "hojas_acept_cambio",
+          "hojas_eval_igual", "hojas_acept_igual", "pos_cadena", "pos_bono",
+          "hojas_fuera", "hojas_sin_padre", "corr_1", "corr_2", "corr_otro",
+          "crudo_1", "crudo_2", "crudo_otro")
+_cuentas: dict = collections.defaultdict(collections.Counter)
+_candado = threading.Lock()
+
+
+def _puesto(punt: np.ndarray, k: np.ndarray) -> np.ndarray:
+    """Puesto (0 = primero) del candidato k en cada fila de ``punt`` [M, K]: cuantos
+    tienen un puntaje mayor (los empates no lo bajan)."""
+    v = np.take_along_axis(punt, k[:, None], 1)
+    return (punt > v).sum(1)
+
+
+def contar(filas: dict) -> dict:
+    """Suma a los contadores por version de la capa las filas guardables de un
+    bloque (con ``CAMPOS_ARBOL``) y devuelve los acumulados."""
+    m = filas["meta"]
+    ns = m["ns"].astype(np.int64)
+    lim = np.minimum(np.minimum(ns, m["nb"].astype(np.int64)), P)
+    jj = np.arange(P)[None, :]
+    camino = jj < lim[:, None]
+    temp = m["temp"].astype(np.float32)
+    T_ = np.where(temp != 0, temp, 1.0).astype(np.float32)   # tsafe del servidor
+    tope = m["tope"].astype(np.float32)
+    G = np.where(np.isfinite(tope) & (tope > 0), tope, np.inf)[:, None, None]
+    s = filas["s"].astype(np.float32)
+    g = np.clip(filas["g"].astype(np.float32), -G, G)
+    corr = s + (m["tau"].astype(np.float32) * T_[:, None])[..., None] * g
+    cand = filas["cand"].astype(np.int64)
+    emit = filas["emit"][:, :P].astype(np.int64)
+    origen = filas["origen"]
+    horig = filas["hoja_origen"]
+    heval = filas["hoja_eval"].astype(bool)
+    with _candado:
+        for v in np.unique(m["version"]):
+            sel = m["version"] == v
+            c = _cuentas[int(v)]
+            c["pasos"] += int(sel.sum())
+            c["emitidos"] += int(ns[sel].sum())
+            c["primer"] += int((ns[sel] >= 2).sum())
+            cam = camino & sel[:, None]
+            c["pos_cadena"] += int((cam & (origen == F.ORIGEN_CADENA)).sum())
+            c["pos_bono"] += int((cam & (origen == F.ORIGEN_BONO)).sum())
+            c["hojas_fuera"] += int(((horig == F.HOJA_FUERA) & sel[:, None]).sum())
+            c["hojas_sin_padre"] += int(((horig == F.HOJA_SIN_PADRE)
+                                         & sel[:, None]).sum())
+            # puesto del emitido en el camino (fila recorrida de cada posicion)
+            r, j = np.nonzero(cam)
+            if len(r):
+                eq = cand[r, j] == emit[r, j][:, None]
+                hay = eq.any(1)
+                k = eq.argmax(1)
+                for nombre, pu in (("corr", corr[r, j]), ("crudo", s[r, j])):
+                    pz = _puesto(pu, k)
+                    c[f"{nombre}_1"] += int((hay & (pz == 0)).sum())
+                    c[f"{nombre}_2"] += int((hay & (pz == 1)).sum())
+                    c[f"{nombre}_otro"] += int((~hay | (pz > 1)).sum())
+            # hojas evaluadas: cambio el orden de los dos primeros de la fila del nodo
+            r, j = np.nonzero(heval & sel[:, None])
+            if len(r):
+                o_c = np.argsort(-corr[r, j], 1, kind="stable")[:, :2]
+                o_s = np.argsort(-s[r, j], 1, kind="stable")[:, :2]
+                cambio = (o_c != o_s).any(1)
+                ac = horig[r, j] == F.HOJA_BONO
+                c["hojas_eval_cambio"] += int(cambio.sum())
+                c["hojas_acept_cambio"] += int((cambio & ac).sum())
+                c["hojas_eval_igual"] += int((~cambio).sum())
+                c["hojas_acept_igual"] += int((~cambio & ac).sum())
+        return {v: dict(c) for v, c in _cuentas.items()}
+
+
+def linea(acum: dict) -> str:
+    partes = []
+    for v, c in sorted(acum.items()):
+        p = max(c.get("pasos", 0), 1)
+        partes.append(
+            f"version {v}: pasos {c.get('pasos', 0)}, tok/paso "
+            f"{c.get('emitidos', 0) / p:.3f}, primer token {c.get('primer', 0) / p:.3f}"
+            f"; hojas evaluadas/aceptadas con la capa cambiando el orden "
+            f"{c.get('hojas_eval_cambio', 0)}/{c.get('hojas_acept_cambio', 0)}, sin "
+            f"cambiarlo {c.get('hojas_eval_igual', 0)}/{c.get('hojas_acept_igual', 0)}"
+            f"; posiciones cadena {c.get('pos_cadena', 0)}, bono de hoja "
+            f"{c.get('pos_bono', 0)}, fuera de camino con padre "
+            f"{c.get('hojas_fuera', 0)}, sin padre {c.get('hojas_sin_padre', 0)}; "
+            f"puesto del emitido corregido 1/2/otro {c.get('corr_1', 0)}/"
+            f"{c.get('corr_2', 0)}/{c.get('corr_otro', 0)}, crudo "
+            f"{c.get('crudo_1', 0)}/{c.get('crudo_2', 0)}/{c.get('crudo_otro', 0)}")
+    return "[Q4 VIVO ARBOL] " + " | ".join(partes)

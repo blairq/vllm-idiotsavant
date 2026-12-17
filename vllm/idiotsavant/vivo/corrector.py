@@ -367,6 +367,8 @@ class Corrector:
                 cap.rechazo_vocab(torch.zeros(1, 64, dtype=dt, device=dev), cu, sin,
                                   nada, cache)
                 lanz += 2
+            if cap.arbol is not None:
+                lanz += cap.arbol.calentar(self, cap, cand, cache, cu, sin)
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         r = {"lanzamientos": lanz, "s": round(time.monotonic() - t0, 2)}
@@ -897,6 +899,11 @@ class CapturaLiviana:
                 hb["h"] = torch.empty(BL, P, corr.H, dtype=torch.int16,
                                       pin_memory=pin)
             self.host.append(hb)
+        # con el arbol (``arbol_vivo``): sus campos, en las mismas filas
+        from vllm.idiotsavant.vivo import arbol_vivo
+
+        self.arbol = (arbol_vivo.CapturaArbol(R, BL, dev)
+                      if arbol_vivo.ACTIVO and self.cuda else None)
         self.ev = [torch.cuda.Event() if self.cuda else None for _ in range(2)]
         self.corriente = torch.cuda.Stream(device=dev) if self.cuda else None
         self.libre = [True, True]       # el escritor ya se llevo lo del bloque
@@ -972,6 +979,8 @@ class CapturaLiviana:
         if not (corr.kernels and self._propuesto_kernel(spec, vivo, idx, pen, st,
                                                         g0, n)):
             self._propuesto_ref(spec, vivo, idx, pen, st, g0, n)
+        if self.arbol is not None:
+            self.arbol.propuesto(corr, spec, idx, g0, n)
         if self.h is not None:
             self.h[g0:g0 + n] = b["h5"][:n]
         v = idx_np >= 0
@@ -1095,16 +1104,26 @@ class CapturaLiviana:
         self._host("rechazo", t0)
 
     def rechazo_vocab(self, x: torch.Tensor, cu: torch.Tensor, estado: torch.Tensor,
-                      paso: torch.Tensor, cache: torch.Tensor) -> bool:
+                      paso: torch.Tensor, cache: torch.Tensor,
+                      arbol: tuple | None = None) -> bool:
         """Con los kernels: la log p del Qwen4 (``x``: los logits procesados del
         rechazo, [filas, vocabulario], en su tipo) en los K candidatos de cada fila
         del borrador, directo a la fila de la propuesta de su ranura: log sum exp en
         float32 por tramos del vocabulario y la resta, en dos lanzamientos, sin
         copiar los logits. ``estado``, ``paso``: ranura y posicion de cada fila;
         ``cu``: [pedidos + 1] filas acumuladas por pedido. False: logits no
-        contiguos en el vocabulario (lo hace la referencia en torch)."""
+        contiguos en el vocabulario (lo hace la referencia en torch).
+
+        ``arbol``: en un paso con arbol (``arbol_vivo.pasos_rechazo``), los pasos de
+        cada fila para el log sum exp, para ``lp`` (las de la cadena) y para
+        ``lp_hoja`` (las de hoja, en la posicion siguiente a su nodo); los mismos
+        kernels, con el paso de cada fila en lugar de su indice."""
         from vllm.idiotsavant.vivo.corrector_kernels import (rechazo_lp_kernel,
                                                              rechazo_lse_kernel)
+
+        paso_lp = paso
+        if arbol is not None:
+            paso, paso_lp, paso_hoja = arbol
 
         filas, vocab = x.shape
         if filas == 0:
@@ -1124,10 +1143,19 @@ class CapturaLiviana:
             x, x.stride(0), vocab, ch, cu, nreq, estado, paso, self._part,
             P=P, NPART=NPART, BR=br, BV=1024, num_warps=4)
         rechazo_lp_kernel[(filas,)](
-            x, x.stride(0), vocab, cu, nreq, estado, paso, self._part,
+            x, x.stride(0), vocab, cu, nreq, estado, paso_lp, self._part,
             cache, cache.stride(0), cache.stride(1), self.fila_de, self.b32,
             self.b32.stride(0), O_LP=self.o32["lp"][0], P=P, K=K, NPART=NPART,
             BR=br, num_warps=1)
+        if arbol is not None:
+            from vllm.idiotsavant.vivo import arbol_vivo
+
+            a32 = self.arbol.a32
+            rechazo_lp_kernel[(filas,)](
+                x, x.stride(0), vocab, cu, nreq, estado, paso_hoja, self._part,
+                cache, cache.stride(0), cache.stride(1), self.fila_de, a32,
+                a32.stride(0), O_LP=arbol_vivo.O_LPH, P=P, K=K, NPART=NPART,
+                BR=br, num_warps=1)
         return True
 
     def _lanzar_emitido(self, idx, smp, ns, n: int) -> None:
@@ -1153,6 +1181,11 @@ class CapturaLiviana:
                 self.no_contiguo["emitidos"] += 1
                 smp = smp.contiguous()
             self._lanzar_emitido(idx, smp, ns, n)
+            if self.arbol is not None:
+                from vllm.idiotsavant.vivo import arbol_vivo
+
+                if arbol_vivo.en_arbol():
+                    self.arbol.verificado(self, idx, n)
         else:
             seguro = torch.where(idx >= 0, idx,
                                  self.corr.max_num_reqs).to(torch.int64)
@@ -1207,6 +1240,9 @@ class CapturaLiviana:
         if self.h is not None:
             src["h"] = self.h[lo:lo + nfil].view(torch.int16)
         dst = self.host[b]
+        if self.arbol is not None:
+            src.update(self.arbol.fuentes(lo, nfil))
+            dst = {**dst, **self.arbol.host[b]}
         if self.cuda:
             cs = self.corriente
             cs.wait_stream(torch.cuda.current_stream(self.dev))
@@ -1287,6 +1323,15 @@ class CapturaLiviana:
                     F.CAMPOS[k][1])
             if "h" in hb:
                 filas[F.CAMPO_H] = np.ascontiguousarray(hb["h"][:nfil].numpy()[ok])
+            if self.arbol is not None:
+                from vllm.idiotsavant.vivo import arbol_vivo
+
+                filas.update(self.arbol.armar(self.arbol.host[b], nfil, ok))
+                acum = arbol_vivo.contar(filas)
+                self.arbol.bloques += 1
+                if (self.arbol.bloques - 1) % arbol_vivo.LINEA_CADA == 0:
+                    log.info("%s", arbol_vivo.linea(acum))
+                self.arbol.ultimo = acum
             self.filas += m
             # por tramo (el de la primera posicion), para ``vllm:q4_vivo_capa_datos``:
             # solo las filas que el entrenador puede usar (con pedido; las de pedido

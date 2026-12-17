@@ -229,6 +229,52 @@ def revisar_borrador_contadores(log: pathlib.Path, panel, penal: bool,
     return ok
 
 
+_CALENTADO = re.compile(r"\[Q4 VIVO\] corrector calentado: (\d+) lanzamientos en "
+                        r"([\d.]+) s \(([^)]*)\)")
+_VIVO_ARBOL = re.compile(r"\[Q4 VIVO ARBOL\] (.*)")
+_ERRORES_CAPA = re.compile(
+    r"KeyError|\[Q4 VIVO\] corrector captura: \w+(Error|Exception)")
+
+
+def revisar_vivo_corrector_texto(texto: str) -> tuple[bool, str]:
+    """Al arrancar con la capa correctora (``VLLM_Q4_VIVO_CORRECTOR``): las lineas
+    del calentamiento de cada rango (lanzamientos; el rango 0 con la captura, y con
+    el arbol 9 mas: ``arbol_vivo.CapturaArbol.calentar``). Bien si hay dos."""
+    vistos = _CALENTADO.findall(texto)
+    ok = len(vistos) >= TP
+    partes = [f"{n} lanzamientos en {s} s ({que})" for n, s, que in vistos]
+    return ok, (f"llave vivo corrector {'ok ' if ok else 'MAL'} "
+                "VLLM_Q4_VIVO_CORRECTOR=1: calentado "
+                + ("; ".join(partes) or "sin linea"))
+
+
+def revisar_vivo_corrector(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_vivo_corrector_texto, log, panel, "VLLM_Q4_VIVO_CORRECTOR")
+
+
+def revisar_vivo_arbol_texto(texto: str) -> tuple[bool, str]:
+    """Al final de la prueba del modelo con la capa y el arbol: la ultima linea
+    ``[Q4 VIVO ARBOL]`` (contadores por version de la capa de lo capturado) y los
+    errores de la captura (``KeyError``, avisos ``corrector captura: ...Error``).
+    Bien si hay linea, con hojas evaluadas, y ningun error."""
+    lineas = _VIVO_ARBOL.findall(texto)
+    errores = len(_ERRORES_CAPA.findall(texto))
+    ultima = lineas[-1] if lineas else ""
+    evaluadas = re.findall(r"cambiando el orden (\d+)/\d+, sin cambiarlo (\d+)/",
+                           ultima)
+    hay_hojas = any(int(a) + int(b) > 0 for a, b in evaluadas)
+    ok = bool(lineas) and hay_hojas and errores == 0
+    return ok, (f"vivo arbol {'ok ' if ok else 'MAL'} lineas {len(lineas)}, errores "
+                f"de la captura {errores}; " + (ultima or "sin linea [Q4 VIVO ARBOL]"))
+
+
+def revisar_vivo_arbol(log: pathlib.Path, panel) -> bool:
+    """Anota la fila; no corta la prueba (se lee al final)."""
+    ok, fila = revisar_vivo_arbol_texto(registro_servidor.leer(log))
+    panel.anotar(fila)
+    return ok
+
+
 def revisar_diag_huellas_texto(texto: str) -> tuple[bool, str]:
     vistos = {int(d): c for d, c in _HUELLAS.findall(texto)}
     ok = sorted(vistos) == list(range(TP)) and len(set(vistos.values())) == 1

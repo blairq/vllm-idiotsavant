@@ -666,6 +666,7 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
         if E.hojas_gpu is not None:
             E.hojas_gpu[2] += desc
         E.num = num
+        _anotar_vivo(idx_mapping, pos, a.padre, draft_sampled, num, args, True, R)
         return sampled, num
     if COINCIDENCIA:
         # la clave del sorteo de cada fila es su posicion real: base + profundidad
@@ -683,7 +684,18 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
     E.num = num
     if ESPEJO:
         _espejo_logits(target_logits, E.res, R)
+    _anotar_vivo(idx_mapping, pos, a.padre, draft_sampled, num, args, False, R)
     return sampled, num
+
+
+def _anotar_vivo(idx_mapping, pos, padre, draft_sampled, num, args, residuo: bool,
+                 R: int) -> None:
+    """Con la capa en vivo (``arbol_vivo``): lo del paso para su captura."""
+    from vllm.idiotsavant.vivo import arbol_vivo
+
+    if arbol_vivo.ACTIVO:
+        arbol_vivo.anotar_paso(idx_mapping, pos, padre[:R], draft_sampled, num,
+                               E.res[0], args[2], residuo, T)
 
 
 # ─────────────── diagnostico del espejo: la fila hoja contra su nodo ───────────────
@@ -1291,14 +1303,20 @@ def instalar() -> None:
         raise ValueError("VLLM_Q4_ARBOL_COINCIDENCIA=1 (diagnostico) no va con "
                          "VLLM_Q4_VIVO: el rechazo por coincidencia no llena los "
                          "buffers de la capa en vivo")
-    if CON_HOJAS and _vivo.ACTIVO:
+    if HOJAS and _vivo.ACTIVO:
         raise ValueError(
-            "VLLM_Q4_ARBOL_HOJAS / VLLM_Q4_ARBOL_FORMA no van con VLLM_Q4_VIVO: la "
-            "correccion de la capa y el empujon de tokens si andan con el arbol "
-            "(entran antes de los puntajes que lee SK-101), pero la captura, el "
-            "rechazo liviano y la union de la capa en vivo suponen la cadena (con "
-            "hojas, la captura fallaria y la union quedaria mal etiquetada); falta "
-            "integrarlos")
+            "VLLM_Q4_ARBOL_HOJAS no va con VLLM_Q4_VIVO: la captura liviana de la "
+            "capa en vivo con el arbol (arbol_vivo) es la de VLLM_Q4_ARBOL_FORMA "
+            "(las hojas que elige SK-101)")
+    if FORMA and _vivo.ACTIVO:
+        from vllm.idiotsavant.vivo import opciones as _opc
+
+        if _opc.nivel_captura() != 0:
+            raise ValueError(
+                f"VLLM_Q4_VIVO_CAPTURA={_opc.nivel_captura()} no va con "
+                "VLLM_Q4_ARBOL_FORMA: la captura completa (la union de propuesta y "
+                "verificacion) supone la cadena; con el arbol va la captura liviana "
+                "de la capa (VLLM_Q4_VIVO_CAPTURA=0)")
     if RESIDUO and not FORMA:
         raise ValueError("VLLM_Q4_ARBOL_RESIDUO=1 pide VLLM_Q4_ARBOL_FORMA=1")
     if RESIDUO and COINCIDENCIA:

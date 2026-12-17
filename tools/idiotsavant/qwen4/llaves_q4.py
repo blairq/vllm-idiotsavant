@@ -359,7 +359,7 @@ LLAVES = (
           "filas arbol forma y arbol calibracion",
           "llave_arbol_q4.revisar_arbol", ("log", "panel"),
           pide=("arbol", "gdn_sk71", "gdn_suelta_sk71"), modos=("dflash",),
-          excluye=("arbol_hojas", "vivo")),
+          excluye=("arbol_hojas", "vivo_captura")),
     Llave("--arbol-forma-recalibrar", "VLLM_Q4_ARBOL_FORMA_RECALIBRAR",
           "arbol_forma_recalibrar",
           "servir con VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1 (desactivada por defecto; prende "
@@ -368,7 +368,7 @@ LLAVES = (
           "por posicion y tramo, con al menos 32; si no, el valor inicial)",
           "llave_arbol_q4.revisar_arbol", ("log", "panel"),
           pide=("arbol_forma", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
-          modos=("dflash",), excluye=("arbol_hojas", "vivo")),
+          modos=("dflash",), excluye=("arbol_hojas", "vivo_captura")),
     Llave("--aceptar-coincidencia", "VLLM_Q4_ARBOL_COINCIDENCIA",
           "aceptar_coincidencia",
           "diagnostico: servir con VLLM_Q4_ARBOL_COINCIDENCIA=1 (desactivada por "
@@ -388,7 +388,8 @@ LLAVES = (
           "q'. En greedy, lo mismo que --arbol-forma (mismos hashes que la cadena)",
           "llave_arbol_q4.revisar_arbol", ("log", "panel"),
           pide=("arbol_forma", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
-          modos=("dflash",), excluye=("aceptar_coincidencia", "arbol_hojas", "vivo")),
+          modos=("dflash",), excluye=("aceptar_coincidencia", "arbol_hojas",
+                                      "vivo_captura")),
     Llave("--topk-sk", "VLLM_Q4_TOPK_SK", "topk_sk",
           "servir con VLLM_Q4_TOPK_SK=1 (desactivada por defecto): el top-k/top-p del "
           "muestreo por SK-103 (grilla ancha, la misma mascara que el Triton de "
@@ -483,6 +484,13 @@ LLAVES = (
           "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
           entorno=(("VLLM_Q4_VIVO_DIR", "{datos}/t/borrador_vivo/pruebas"),),
           modos=("dflash",)),
+    Llave("--vivo-corrector", "VLLM_Q4_VIVO_CORRECTOR", "vivo_corrector",
+          "servir con VLLM_Q4_VIVO_CORRECTOR=1 (capa correctora en vivo con su "
+          "captura liviana, en la ranura 0: g = 0 hasta que el entrenador cargue "
+          "una; prende --vivo, --vivo-memoria y --vivo-dir-prueba; con --arbol-forma, "
+          "la captura del arbol y la fila 'vivo arbol' al final; DECISIONES 84)",
+          "llave_rapidas_q4.revisar_vivo_corrector", ("log", "panel"),
+          pide=("vivo", "vivo_memoria", "vivo_dir_prueba"), modos=("dflash",)),
 )
 
 

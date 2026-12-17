@@ -629,10 +629,20 @@ class Vivo:
         cache = getattr(self.spec, "_cached_candidate_ids", None)
         if cache is None:
             return
+        from vllm.idiotsavant.vivo import arbol_vivo
+
+        arbol = None
+        if arbol_vivo.en_arbol():
+            # paso con arbol: las filas de hoja van a ``lp_hoja`` (arbol_vivo)
+            arbol = arbol_vivo.pasos_rechazo(req_state, paso)
+            if arbol is None or self.corr.cap.arbol is None:
+                return
         if self.corr.kernels and self.corr.cap.rechazo_vocab(x, cu, req_state, paso,
-                                                             cache):
+                                                             cache, arbol):
             self.corr.cap._host("rechazo_lp", t0)
             return
+        if arbol is not None:
+            paso = arbol[1]  # la referencia: solo las de la cadena
         filas = x.shape[0]
         cu64 = cu.to(torch.int64)
         j = torch.arange(filas, device=x.device)
@@ -955,6 +965,13 @@ class Vivo:
             if self.spec is None or not hasattr(self.spec, "_q4_vivo"):
                 raise RuntimeError("captura: hace falta el borrador DFlash2 con "
                                    "VLLM_Q4_VIVO=1")
+            from vllm.idiotsavant.vivo import arbol_vivo
+
+            if arbol_vivo.ACTIVO:
+                raise RuntimeError(
+                    "captura: la completa (la union de propuesta y verificacion) "
+                    "supone la cadena y no va con VLLM_Q4_ARBOL_FORMA; con el arbol "
+                    "va solo la captura liviana de la capa")
             o = self.oculto()
             mr, P = self.max_num_reqs, self.P
             self.copias.anillo("prop", {

@@ -59,6 +59,7 @@ Uso (por el panel): ``lanzar_q4.py herramienta vivo_corrector_vivo --fondo --
 from __future__ import annotations
 
 import argparse
+import collections
 import importlib.util
 import json
 import math
@@ -176,13 +177,54 @@ def juntar(frs: list[dict]) -> dict:
     claves = ["meta", *FMT.CAMPOS]
     if frs and all(FMT.CAMPO_H in f for f in frs):
         claves.append(FMT.CAMPO_H)
+    if frs and all(k in f for f in frs for k in FMT.CAMPOS_ARBOL):
+        claves += list(FMT.CAMPOS_ARBOL)
     d = {k: np.concatenate([f[k] for f in frs]) for k in claves}
     d["orden"] = np.concatenate([f["_numero"] * 100_000 + np.arange(len(f["meta"]))
                                  for f in frs])
     return d
 
 
-def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0) -> tuple[dict, int]:
+def origenes(d: dict) -> dict[str, int]:
+    """Con el arbol (``FMT.CAMPOS_ARBOL``): las posiciones del grupo vivo por origen.
+    ``bono``: la posicion siguiente a la hoja aceptada (verificada, ya en el camino
+    de la fila); ``fuera``: hojas verificadas no aceptadas con el padre aceptado (su
+    posicion siguiente, fuera de camino: solo con ``--fuera-de-camino``); ``sin_padre``:
+    hojas con el padre no aceptado (no se usan, como la cola)."""
+    if "hoja_origen" not in d:
+        return {}
+    m = d["meta"]
+    vivo = (m["grupo"] == GRUPO_VIVO)[:, None]
+    ho = d["hoja_origen"]
+    return {"cadena": int((FMT.verificadas(m) & vivo
+                           & (d["origen"] == FMT.ORIGEN_CADENA)).sum()),
+            "bono": int((FMT.verificadas(m) & vivo
+                         & (d["origen"] == FMT.ORIGEN_BONO)).sum()),
+            "fuera": int((vivo & (ho == FMT.HOJA_FUERA)).sum()),
+            "sin_padre": int((vivo & (ho == FMT.HOJA_SIN_PADRE)).sum())}
+
+
+def fuera_de_camino(d: dict) -> tuple[dict, np.ndarray]:
+    """(filas, solo): por cada hoja de origen FUERA (padre aceptado, hoja no) en el
+    nodo j, una copia de su fila con el camino de la hoja: ``idx[j]`` = la hoja y en
+    j + 1 ``s``, ``x``, ``g`` y ``lp`` de su fila; ``ns`` = j + 2. ``solo`` [n, P]: la
+    posicion j + 1 de cada copia (las anteriores ya estan en su fila)."""
+    r, j = np.nonzero(d["hoja_origen"] == FMT.HOJA_FUERA)
+    out = {k: v[r].copy() for k, v in d.items()
+           if isinstance(v, np.ndarray) and len(v) == len(d["meta"])}
+    i = np.arange(len(r))
+    q = j + 1
+    out["idx"][i, j] = d["hoja_idx"][r, j]
+    for k in ("s", "x", "g", "lp"):
+        out[k][i, q] = d[f"{k}_hoja"][r, q]
+    out["meta"]["ns"] = q + 1
+    solo = np.zeros((len(r), P), bool)
+    solo[i, q] = True
+    return out, solo
+
+
+def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0,
+               solo: np.ndarray | None = None) -> tuple[dict, int]:
     """(posiciones, dejadas por pedido -1). Las posiciones verificadas del grupo vivo
     (j < min(ns, nb), temperatura > 0, la p registrada: no todas NaN; -inf es p 0)
     de pedidos con identificador, con lo que la reproduccion necesita, aplanadas a
@@ -190,7 +232,8 @@ def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0) -> tuple[dict, int]
     las senales ``x`` en f16 (``z_base`` arma la entrada) y, con el campo ``h``,
     sus bits bf16. ``G``: el recorte de g (el de la fila si la captura lo trae).
     ``cola`` > 0: en lugar de las verificadas, las posiciones r + 1 .. r + cola
-    despues del rechazo (con ``d``, la distancia al rechazo)."""
+    despues del rechazo (con ``d``, la distancia al rechazo). ``solo`` [n, P]: en
+    lugar de las verificadas, esas (las de ``fuera_de_camino``)."""
     m = d["meta"]
     cand = d["cand"].astype(np.int64)
     idx = d["idx"].astype(np.int64)
@@ -204,7 +247,7 @@ def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0) -> tuple[dict, int]
     flag = (d["pen_prompt"] != 0) | (n > 0)
     lp = d["lp"]
     # verificadas contra una propuesta (j < min(ns, nb)); las 16 NaN, de defensa
-    vista = FMT.verificadas(m)
+    vista = FMT.verificadas(m) if solo is None else solo
     if cola:
         # la cola: r + 1 .. r + cola (r = ns - 1, el rechazo), sin pasar de nb; la p
         # del Qwen4 ahi esta condicionada al prefijo del borrador
@@ -212,6 +255,9 @@ def posiciones(d: dict, G: float = G_DEFECTO, cola: int = 0) -> tuple[dict, int]
         ns_ = m["ns"].astype(np.int64)[:, None]
         vista = (jj >= ns_) & (jj < ns_ + cola) \
             & (jj < np.minimum(m["nb"].astype(np.int64), P)[:, None])
+        if "origen" in d:
+            # con la hoja aceptada la cola de la fila es de la cadena, no del camino
+            vista &= ~(d["origen"] == FMT.ORIGEN_BONO).any(1)[:, None]
     base = vista & (m["temp"][:, None] > 0) \
         & ~np.isnan(lp).all(-1) & (m["grupo"] == GRUPO_VIVO)[:, None]
     con_pedido = (m["pedido"] >= 0)[:, None]
@@ -1031,6 +1077,9 @@ class Ciclo:
         self.sin_h = 0                         # fragmentos dejados por no traer h
         self.a_iniciada = False                # A y a ya iniciadas (o de la servida)
         self.sin_pedido = 0                    # posiciones dejadas por pedido -1
+        # con el arbol: posiciones por origen (``origenes``) y las fuera de camino
+        # que entraron (``--fuera-de-camino``)
+        self.origenes: collections.Counter = collections.Counter()
         self.serv: dict | None = None          # pesos en servicio (None = g = 0)
         self.ranura_serv = 0
         self.version_serv = 0
@@ -1126,6 +1175,15 @@ class Ciclo:
         for f in frs:
             jf = juntar([f])
             pos, sp = posiciones(jf, self.G)
+            for k_, v_ in origenes(jf).items():
+                self.origenes[k_] += v_
+            if getattr(self.a, "fuera_de_camino", False) and "hoja_origen" in jf:
+                df, solo = fuera_de_camino(jf)
+                if len(df["meta"]):
+                    pf, spf = posiciones(df, self.G, solo=solo)
+                    self.origenes["fuera_usadas"] += len(pf["p"])
+                    pos = concatenar([pos, pf])
+                    sp += spf
             if self.a.tope_forzado:
                 # el G de la capa nueva; la referencia se evalua con el capturado
                 pos["G_captura"] = pos["G"]
@@ -1159,6 +1217,8 @@ class Ciclo:
         t0 = time.time()
         r: dict = {"ciclo": len(self.historia) + 1, "filas_nuevas": int(nuevas),
                    "filas_ventana": int(self.n), "sin_pedido": self.sin_pedido}
+        if self.origenes:
+            r["origenes"] = dict(self.origenes)
         pos = concatenar([p for _, p in self.bloques])
         r["memoria_mb"] = round(sum(bytes_de(p) for _, p in self.bloques) / 2 ** 20, 1)
         M = len(pos.get("p", ()))
@@ -1429,6 +1489,11 @@ class Ciclo:
             f"{r['sin_pedido']}); por tramo (entrenar/apartadas) "
             + ", ".join(f"{n} {x['entrenar']}/{x['apartadas']}"
                         for n, x in (r.get("por_tramo") or {}).items())
+            + (("; arbol: posiciones de la cadena {cadena}, bono de hoja aceptada "
+                "{bono}, fuera de camino con padre aceptado {fuera} (usadas "
+                "{fuera_usadas}), sin padre {sin_padre}").format_map(
+                    collections.defaultdict(int, r["origenes"]))
+               if r.get("origenes") else "")
             + f"; entrenamiento {'si' if r.get('entrenado') else 'no'}"
             + (f"; aceptacion esperada nueva {r['aceptacion_nueva']:.4f} "
                f"({r['suma_nueva']:.1f} de {r['apartadas']}) servida "
@@ -1660,6 +1725,10 @@ def argumentos(argv=None):
     ap.add_argument("--medir-cola", default=None,
                     help="carpeta de captura: la cola descartada tras el rechazo "
                          "contra el texto emitido despues en el mismo lugar; termina")
+    ap.add_argument("--fuera-de-camino", action="store_true",
+                    help="con el arbol: entrenar tambien con la posicion siguiente a "
+                         "cada hoja verificada no aceptada con el padre aceptado "
+                         "(fuera del camino emitido; desactivada por defecto)")
     ap.add_argument("--cola", type=int, default=0,
                     help="entrenar tambien con las N (<= 2) posiciones tras el "
                          "rechazo, pesadas por la coincidencia medida en las filas "

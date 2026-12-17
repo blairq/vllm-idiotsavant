@@ -786,12 +786,13 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
         assert "arbol_hojas" in llaves[s].excluye, s
     assert re.search(r"if FORMA and HOJAS:\n +raise ValueError",
                      _cuerpo(runner, "instalar"))
-    # arbol con hojas y capa en vivo no van juntos (17-12): error al arrancar y
-    # llaves excluyentes; la recalibracion no la prende --arbol-forma
-    assert re.search(r"if CON_HOJAS and _vivo\.ACTIVO:\n +raise ValueError",
+    # la forma a mano y la capa en vivo no van juntas (17-12): error al arrancar y
+    # llave excluyente; con la forma elegida va la capa (fila 84, guarda
+    # ``test_capa_en_vivo_con_el_arbol_fila_84``); la recalibracion no la prende
+    # --arbol-forma
+    assert re.search(r"if HOJAS and _vivo\.ACTIVO:\n +raise ValueError",
                      _cuerpo(runner, "instalar"))
-    for s in ("arbol_hojas", "arbol_forma", "arbol_forma_recalibrar"):
-        assert "vivo" in llaves[s].excluye, s
+    assert "vivo" in llaves["arbol_hojas"].excluye
     assert "arbol_forma_recalibrar" not in llaves["arbol_forma"].pide
     # T1 (17-12): la aceptacion por coincidencia es un diagnostico desactivado por
     # defecto; la produccion sigue con el bloque; penalidades por rama en un kernel
@@ -809,7 +810,7 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     # T2 (17-12): la hoja contra el residuo del bloque, desactivada por defecto; la
     # cadena sigue por el bloque de upstream (sin tocar); SK-101 con la regla medible
     assert 'RESIDUO = os.environ.get("VLLM_Q4_ARBOL_RESIDUO", "0") == "1"' in runner
-    for s in ("aceptar_coincidencia", "vivo"):
+    for s in ("aceptar_coincidencia", "vivo_captura"):
         assert s in llaves["arbol_residuo"].excluye, s
     assert "arbol_forma" in llaves["arbol_residuo"].pide
     assert "medible=RESIDUO" in _cuerpo(runner, "_elegir_forma")
@@ -882,4 +883,48 @@ def test_topk_sk103_en_la_candidata():
                     "vllm/v1/sample/ops/topk_topp_triton.py",
                     "vllm/v1/worker/gpu/sample/states.py").split()
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 83 |")]
+    assert fila and "desactivada por defecto" in fila[0]
+
+
+def test_capa_en_vivo_con_el_arbol_fila_84():
+    """Fila 84 (17-12): la capa en vivo con la forma elegida del arbol, desactivada
+    por defecto (pide ``VLLM_Q4_VIVO`` y ``VLLM_Q4_ARBOL_FORMA``). La captura
+    completa no va con el arbol (al arrancar y por la orden); la forma a mano y la
+    coincidencia siguen excluidas. Sin el arbol, la captura liviana no tiene parte
+    del arbol y el rechazo liviano no cambia; el rechazo liviano usa los kernels de
+    siempre (el paso de cada fila cambia, no el kernel); upstream sin tocar."""
+    viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
+    av = (viv / "arbol_vivo.py").read_text()
+    assert re.search(r'^ACTIVO = \(opciones\.activo\(\) and os\.environ\.get\('
+                     r'"VLLM_Q4_ARBOL", "0"\) == "1"\n +and os\.environ\.get\('
+                     r'"VLLM_Q4_ARBOL_FORMA", "0"\) == "1"\)', av, re.M)
+    runner = (RAIZ / "vllm" / "idiotsavant" / "arbol_runner_q4.py").read_text()
+    inst = _cuerpo(runner, "instalar")
+    assert re.search(r"if FORMA and _vivo\.ACTIVO:\n.*\n\n +if _opc\.nivel_captura\(\) "
+                     r"!= 0:\n +raise ValueError", inst)
+    assert re.search(r"if COINCIDENCIA and _vivo\.ACTIVO:\n +raise ValueError", inst)
+    assert "if arbol_vivo.ACTIVO:" in _cuerpo(runner, "_anotar_vivo")
+    ctl = (viv / "control.py").read_text()
+    assert re.search(r"if arbol_vivo\.ACTIVO:\n +raise RuntimeError",
+                     _cuerpo(ctl, "_captura"))
+    cor = (viv / "corrector.py").read_text()
+    assert "if arbol_vivo.ACTIVO and self.cuda else None)" in cor
+    assert "paso_lp = paso\n        if arbol is not None:" in _cuerpo(cor,
+                                                                    "rechazo_vocab")
+    llaves = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
+    for s in ("arbol_forma", "arbol_forma_recalibrar", "arbol_residuo"):
+        assert "vivo" not in llaves[s].excluye and "vivo_captura" in llaves[s].excluye
+    for s in ("arbol_hojas", "aceptar_coincidencia"):
+        assert "vivo" in llaves[s].excluye, s
+    assert "vivo_corrector" not in llaves_q4.CANDIDATA["llaves"]
+    # el entrenador: lo de fuera de camino solo con la opcion (desactivada)
+    cv = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo" / "corrector_vivo.py"
+          ).read_text()
+    assert 'ap.add_argument("--fuera-de-camino", action="store_true",' in cv
+    assert 'getattr(self.a, "fuera_de_camino", False)' in cv
+    assert not _git("diff", "--name-only", ARBOL_BASE, "--",
+                    "vllm/v1/worker/gpu/spec_decode/rejection_sampler.py",
+                    "vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py",
+                    "vllm/idiotsavant/vivo/corrector_kernels.py").split()
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 84 |")]
     assert fila and "desactivada por defecto" in fila[0]
