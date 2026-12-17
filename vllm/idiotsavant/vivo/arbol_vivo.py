@@ -268,6 +268,7 @@ class CapturaArbol:
         self.a16 = torch.zeros(filas, N16, dtype=torch.float16, device=dev)
         self.ai[:, :2 * P] = -1
         self.a32[:, :P * K] = float("nan")
+        reiniciar()               # contadores solo de este arranque
         self.bloques = 0          # bloques armados (hilo escritor)
         self.ultimo: dict = {}    # los contadores acumulados del ultimo
         self.host = [{"ai": torch.empty(bloque, NI, dtype=torch.int32, pin_memory=True),
@@ -379,6 +380,12 @@ CLAVES = ("pasos", "emitidos", "primer", "hojas_eval_cambio", "hojas_acept_cambi
           "crudo_1", "crudo_2", "crudo_otro")
 _cuentas: dict = collections.defaultdict(collections.Counter)
 _candado = threading.Lock()
+
+
+def reiniciar() -> None:
+    """Los contadores en cero: son solo del arranque en curso (``CapturaArbol``)."""
+    with _candado:
+        _cuentas.clear()
 
 
 def _puesto(punt: np.ndarray, k: np.ndarray) -> np.ndarray:

@@ -88,8 +88,10 @@ def _cpu(t):
 def _preparar(tmp_path, monkeypatch, seed):
     monkeypatch.setattr(AV, "ACTIVO", True)
     monkeypatch.setattr(AV, "_estados", {})
+    AV._cuentas["basura"] = {"pasos": 99}
     c = TE._corrector_principal(tmp_path, monkeypatch, seed, dev=DEV)
     assert c.cap.arbol is not None
+    assert not AV._cuentas      # a new capture starts its counters at zero
     return c
 
 
@@ -116,7 +118,8 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
     assert "rechazo" not in c.orden(TE._orden_cargar(TE._pesos(16, 142), 4))
     spec, vivo, cand, scores = TE._paso(143, dev=DEV)
     vivo.grupo_req[:] = opciones.VIVO
-    c.aplicar(spec, vivo, cand, scores, 4)
+    # the served matrix (pares + tau T g, from the signals kernel) and the raw pares
+    servida = _cpu(c.aplicar(spec, vivo, cand, scores, 4)).reshape(4, P, K, K).numpy()
     casos, otros_tok = CASOS[caso], OTRO_TOKEN[caso]
     g = torch.Generator().manual_seed(144)
     cand3 = _cpu(spec._q4_vivo["cand"]).long()          # [b, P, K]
@@ -190,7 +193,10 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
 
     s_srv, xs, gs = _cpu(c.s_srv), _cpu(c.x), _cpu(c.g)
     esperado = {"bono": 0, "fuera": 0, "sin_padre": 0, "cierre": 0, "sin_corr": 0,
-                "eval": 0, "eval_ac": 0, "arbol_t": 0}
+                "eval": 0, "eval_ac": 0, "arbol_t": 0, "corr_1": 0, "corr_2": 0,
+                "corr_otro": 0, "crudo_1": 0, "crudo_2": 0, "crudo_otro": 0,
+                "eval_cambio": 0, "eval_igual": 0, "acept_cambio": 0,
+                "acept_igual": 0}
     for b, sl in enumerate(IDX):
         hojas, tau, ac, base = casos[sl]
         cad = T - len(hojas)
@@ -250,9 +256,39 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
         assert np.isnan(filas["lp_hoja"][b, lph]).all(), nombre
         assert filas["meta"]["ns"][b] == int(num[b])
 
-    # per-version counters on the assembled rows
-    acum = AV.contar(filas)
+    # expected ranks of the emitted token on the walked row of each path position
+    # (prev = the captured idx, the leaf after a bono), served vs raw, and the
+    # top-two change at the node of each evaluated leaf, from the served matrix
+    crudo = s_srv.numpy()
+    for b in range(4):
+        lim_b = min(int(num[b]), P)
+        for p in range(lim_b):
+            prev = 0 if p == 0 else int(filas["idx"][b, p - 1])
+            k = np.nonzero(cand3[b, p].numpy() == int(smp[b, p]))[0]
+            for nombre, m_ in (("corr", servida), ("crudo", crudo)):
+                fila_p = m_[b, p, prev]
+                pz = int((fila_p > fila_p[k[0]]).sum()) if len(k) else 9
+                esperado[f"{nombre}_" + ("1" if pz == 0 else "2" if pz == 1
+                                         else "otro")] += 1
+        for j in range(P):
+            if filas["hoja_eval"][b, j]:
+                prev = 0 if j == 0 else int(filas["idx"][b, j - 1])
+                dos_c = np.argsort(-servida[b, j, prev], kind="stable")[:2]
+                dos_s = np.argsort(-crudo[b, j, prev], kind="stable")[:2]
+                cl = "cambio" if (dos_c != dos_s).any() else "igual"
+                esperado[f"eval_{cl}"] += 1
+                if filas["hoja_origen"][b, j] == F.HOJA_BONO:
+                    esperado[f"acept_{cl}"] += 1
+
+    # per-version counters: the ones the block assembly left (counted once)
+    acum = cap.arbol.ultimo
     cuenta = acum[int(filas["meta"]["version"][0])]
+    for nombre in ("corr_1", "corr_2", "corr_otro", "crudo_1", "crudo_2",
+                   "crudo_otro"):
+        assert cuenta[nombre] == esperado[nombre], (nombre, cuenta, esperado)
+    for cl in ("cambio", "igual"):
+        assert cuenta[f"hojas_eval_{cl}"] == esperado[f"eval_{cl}"], cl
+        assert cuenta[f"hojas_acept_{cl}"] == esperado[f"acept_{cl}"], cl
     assert cuenta["pasos"] == 4 and cuenta["emitidos"] == int(num.sum())
     assert cuenta["pos_bono"] == esperado["bono"]
     assert cuenta["hojas_fuera"] == esperado["fuera"]
