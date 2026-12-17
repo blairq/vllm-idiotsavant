@@ -369,6 +369,17 @@ LLAVES = (
           "llave_arbol_q4.revisar_arbol", ("log", "panel"),
           pide=("arbol_forma", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
           modos=("dflash",), excluye=("arbol_hojas", "vivo")),
+    Llave("--aceptar-coincidencia", "VLLM_Q4_ARBOL_COINCIDENCIA",
+          "aceptar_coincidencia",
+          "diagnostico: servir con VLLM_Q4_ARBOL_COINCIDENCIA=1 (desactivada por "
+          "defecto; etapa T1 de la fila 81; prende --arbol): cada fila sortea el token "
+          "del modelo con la semilla del pedido y su posicion real y el borrador se "
+          "acepta si coincide (cadena y, con --arbol-forma, arbol, con penalidades "
+          "por rama). El texto no depende del borrador: con --muestreo opencode-corto, "
+          "cadena y arbol dan los mismos hashes (--igual-que). Acepta menos que el "
+          "bloque: no es para produccion",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"),
+          pide=("arbol",), modos=("dflash",), excluye=("vivo",)),
     Llave("--arbol-sin-aceptar", "VLLM_Q4_ARBOL_SIN_ACEPTAR", "arbol_sin_aceptar",
           "diagnostico: servir con VLLM_Q4_ARBOL_SIN_ACEPTAR=1 (las hojas de "
           "--arbol-hojas se calculan y escriben su KV y su anillo, pero ninguna se "

@@ -10,7 +10,8 @@
 // (paso s del borrador, que propone el nodo s + 1 de la cadena):
 //
 // - de los puntajes del paso (``_selector_scores`` [r][s][TK], logits del selector sobre sus TK
-//   candidatos ``cand`` [sl][s][TK], condicionados al camino que eligio el borrador) saca p1, la
+//   candidatos ``cand`` [sl][s][TK], condicionados al camino que eligio el borrador; con la
+//   temperatura del pedido ``temp`` [sl] > 0, softmax(puntaje / temp), y con 0, softmax(puntaje)) saca p1, la
 //   probabilidad del token de la cadena (``draft`` [r][s]), y el alternativo: el candidato de
 //   mayor puntaje que no es el de la cadena (el primero en empate; sin ninguno, el de la cadena
 //   con p2 = 0), igual que ``arbol_runner_q4.alternativos``; p2 es su probabilidad;
@@ -33,7 +34,8 @@
 
 extern "C" __global__ void __launch_bounds__(32)
 sk101_arbol_forma(const float* scores, const long long* cand, const long long* draft,
-                  const int* idx, const int* ncomp, const float* F, const float* G,
+                  const int* idx, const int* ncomp, const float* temp, const float* F,
+                  const float* G,
                   const int* hojas, int S, int K, int TK, int NB,
                   long long* alt, int* forma, int* banda)
 {
@@ -46,6 +48,8 @@ sk101_arbol_forma(const float* scores, const long long* cand, const long long* d
         const float* sc = scores + (static_cast<long long>(r) * K + s) * TK;
         const long long* cd = cand + (static_cast<long long>(sl) * K + s) * TK;
         const long long ch = draft[static_cast<long long>(r) * K + s];
+        const float tq = temp[sl] > 0.f ? temp[sl] : 1.f;
+        const float inv = 1.f / tq;
         float m = -INFINITY;
         for (int i = 0; i < TK; ++i) m = fmaxf(m, sc[i]);
         float suma = 0.f;
@@ -55,7 +59,7 @@ sk101_arbol_forma(const float* scores, const long long* cand, const long long* d
         int i_alt = -1;
         for (int i = 0; i < TK; ++i) {
             const float x = sc[i];
-            if (x > -INFINITY) suma += __expf(x - m);
+            if (x > -INFINITY) suma += __expf((x - m) * inv);
             if (cd[i] == ch) {
                 if (!visto) { s_ch = x; visto = true; }
             } else if (i_alt < 0 || x > s_alt) {
@@ -66,9 +70,9 @@ sk101_arbol_forma(const float* scores, const long long* cand, const long long* d
         float p1 = 0.f, p2 = 0.f;
         long long a = ch;
         if (m > -INFINITY && suma > 0.f) {
-            if (visto && s_ch > -INFINITY) p1 = __expf(s_ch - m) / suma;
+            if (visto && s_ch > -INFINITY) p1 = __expf((s_ch - m) * inv) / suma;
             if (i_alt >= 0 && s_alt > -INFINITY) {
-                p2 = __expf(s_alt - m) / suma;
+                p2 = __expf((s_alt - m) * inv) / suma;
                 a = cd[i_alt];
             }
         }

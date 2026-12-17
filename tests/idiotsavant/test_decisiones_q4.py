@@ -793,6 +793,19 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     for s in ("arbol_hojas", "arbol_forma", "arbol_forma_recalibrar"):
         assert "vivo" in llaves[s].excluye, s
     assert "arbol_forma_recalibrar" not in llaves["arbol_forma"].pide
+    # T1 (17-12): la aceptacion por coincidencia es un diagnostico desactivado por
+    # defecto; la produccion sigue con el bloque; penalidades por rama en un kernel
+    # nuevo (el de upstream no cambia); el sorteo con la posicion real (fila - retro)
+    assert ('COINCIDENCIA = os.environ.get("VLLM_Q4_ARBOL_COINCIDENCIA", "0") == "1"'
+            in runner)
+    assert "aceptar_coincidencia" not in str(
+        [ll.pide for ll in llaves_q4.LLAVES])
+    assert "vivo" in llaves["aceptar_coincidencia"].excluye
+    assert "pos_real = pos - a.retro" in _cuerpo(runner, "_rejection_sample")
+    assert "penal_arbol_q4" in _cuerpo(runner, "_instalar_coincidencia")
+    pen = (RAIZ / "vllm" / "v1" / "worker" / "gpu" / "sample" / "penalties.py"
+           ).read_text()
+    assert "arbol" not in pen
 
 
 def _hojas_piden_la_suelta():

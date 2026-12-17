@@ -1114,6 +1114,45 @@ def casos_opencode(tk, a, datos: pathlib.Path, esfuerzo: str
     return casos, None
 
 
+PERFIL_CORTO = "primary"  # repeticion 1.05 y presencia 1.5: las dos penalidades
+TOKENS_CORTO = 2000
+
+
+def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
+    """``--muestreo opencode-corto`` (etapa T1 de DECISIONES 81): el prompt de codigo
+    con el perfil ``PERFIL_CORTO``, ``SEMILLA_OPENCODE`` y hasta ``TOKENS_CORTO``
+    tokens, dos veces: hash en ``hash_opencode`` (lo compara ``--igual-que``) y la
+    repeticion con la misma semilla."""
+    p = s.panel
+    d = PERFILES_OPENCODE[PERFIL_CORTO]
+    p.etapa("muestreo opencode-corto", SEGUNDOS_OPENCODE)
+    limite = time.perf_counter() + SEGUNDOS_OPENCODE
+    muestreo = {**d["muestreo"], "seed": SEMILLA_OPENCODE}
+    fila["muestreo"] = f"opencode-corto {PERFIL_CORTO} seed={SEMILLA_OPENCODE}"
+    p.anotar(f"muestreo     {fila['muestreo']} (la bateria de arriba: greedy)")
+    ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + PEDIDOS["codigo"], d["esfuerzo"])
+    hashes = []
+    for vez in ("", " otra vez"):
+        r = medido(s, f"opencode-corto {PERFIL_CORTO} codigo{vez}", ids, TOKENS_CORTO,
+                   limite, muestreo)
+        if r["pp"] is None:
+            p.anotar(f"opencode-corto MAL {PERFIL_CORTO} codigo{vez}: sin tiempo")
+            return
+        h = huella(r["ids"])  # el tope es fijo: cortado o no, se compara
+        hashes.append(h)
+        if not vez:
+            fila["hash_opencode"] = h
+            fila["tpp_opencode"] = round(r["tpp"], 2)
+        ok = bool(r["acep"]) and r["generados"] > 1
+        p.anotar(f"opencode-corto {'ok ' if ok else 'MAL'} {PERFIL_CORTO} codigo{vez}"
+                 f"  prompt {r['prompt']}  gen {r['generados']}"
+                 f"{' (cortado)' if r['cortado'] else ''}  tg {r['tg'] or 0:6.1f} "
+                 f"tok/s  {texto_paso(r)}  hash {h}")
+    p.anotar(f"opencode-corto repite {'ok ' if hashes[0] == hashes[1] else 'MAL'} "
+             f"misma semilla: hash {hashes[1]} (medido {hashes[0]})")
+    p.prueba = "terminada"
+
+
 def semillas_opencode(n: int) -> list[int]:
     """Las ``n`` semillas fijas de ``--semillas``: la base y, desde ahi, de a 1000."""
     return [SEMILLA_OPENCODE + 1000 * i for i in range(n)]
@@ -2214,9 +2253,13 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     """Fila ``igual-que``: mismos textos generados (hash de prosa y de codigo) y la
     misma consistencia que la corrida de referencia; MAL si algo difiere. Un hash de
     una generacion cortada (``CORTADO``, de este lado o de la referencia) no se
-    compara: la fila es MAL y lo dice ("cortado, sin comparar"), no "distinto"."""
-    pares = [(k, str(fila.get(k, "")), str(ref.get(k, "")))
-             for k in ("hash_prosa", "hash_codigo", "no_argmax_300")]
+    compara: la fila es MAL y lo dice ("cortado, sin comparar"), no "distinto". Si
+    alguna de las dos tiene ``hash_opencode`` (``--muestreo opencode-corto``: corta
+    siempre en el mismo tope, sin marca), tambien se compara."""
+    claves = ["hash_prosa", "hash_codigo", "no_argmax_300"]
+    if fila.get("hash_opencode") or ref.get("hash_opencode"):
+        claves.append("hash_opencode")
+    pares = [(k, str(fila.get(k, "")), str(ref.get(k, ""))) for k in claves]
     cortados = {k for k, a, b in pares if CORTADO in a or CORTADO in b}
     ok = not cortados and all(a == b for _, a, b in pares)
     marca = "ok " if ok else "MAL"
@@ -2285,7 +2328,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--esfuerzo", choices=("low", "high"),
                     help="reasoning_effort de los pedidos de velocidad (por defecto "
                     "high con dflash, low en los otros; la coherencia va con low)")
-    ap.add_argument("--muestreo", choices=("greedy", "ficha", "opencode"),
+    ap.add_argument("--muestreo", choices=("greedy", "ficha", "opencode",
+                                           "opencode-corto"),
                     default="greedy",
                     help="ficha: despues de la bateria greedy, los pedidos de "
                     "velocidad otra vez con el muestreo de la ficha del Qwen4 "
@@ -2465,6 +2509,8 @@ def main() -> None:
                 muestreo_ficha(s, tk, a, fila)
             if a.muestreo == "opencode":
                 muestreo_opencode(s, tk, a, fila, datos)
+            if a.muestreo == "opencode-corto":
+                muestreo_opencode_corto(s, tk, a, fila)
             if a.banco_apartado:
                 medir_banco_apartado(s, a, borrador)
             if referencia is not None:
@@ -2546,7 +2592,7 @@ def main() -> None:
                 "tpp_ficha_codigo", "tg_ficha_codigo", "hash_ficha_codigo",
                 "tpp_ficha_funcion", "tg_ficha_funcion", "hash_ficha_funcion",
                 "tpp_agente", "tg_agente", "acep_agente", "tpp_agente_1",
-                "tpp_agente_2", "tpp_agente_3"]
+                "tpp_agente_2", "tpp_agente_3", "hash_opencode", "tpp_opencode"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 

@@ -69,6 +69,14 @@ ESPEJO = os.environ.get("VLLM_Q4_ARBOL_ESPEJO", "0") == "1"
 FORMA = os.environ.get("VLLM_Q4_ARBOL_FORMA", "0") == "1"
 RECALIBRAR = os.environ.get("VLLM_Q4_ARBOL_FORMA_RECALIBRAR", "0") == "1"
 CON_HOJAS = bool(HOJAS) or FORMA
+# Diagnostico (VLLM_Q4_ARBOL_COINCIDENCIA=1, ``--aceptar-coincidencia``; etapa T1 de
+# temperatura): en vez de la verificacion por bloque, cada fila sortea el token del
+# modelo con la semilla del pedido y la posicion REAL (fila - retro) y se acepta el
+# borrador (nodo de cadena u hoja) si coincide. El texto no depende del borrador:
+# cadena y arbol dan los mismos hashes con la misma semilla. Acepta menos que el
+# bloque: no es para produccion. Con hojas habilita los pasos con sorteo, con las
+# penalidades por rama (``penal_arbol_q4``).
+COINCIDENCIA = os.environ.get("VLLM_Q4_ARBOL_COINCIDENCIA", "0") == "1"
 MIN_MUESTRAS = 32  # propuestas por tramo para recalibrar (si no, el valor inicial)
 T = arbol_q4.T
 VEN = arbol_q4.VEN
@@ -220,10 +228,19 @@ def _elegible(ib) -> bool:
         return False
     R = int(ib.num_reqs)
     idx = ib.idx_mapping_np[:R]
-    ss = r.sampler.sampling_states
+    sm = r.sampler
+    if COINCIDENCIA:
+        # con sorteo: penalidades por rama (``penal_arbol_q4``) y filtros por fila;
+        # fuera lo que cuenta posiciones o tokens con la cadena (logit bias /
+        # min_tokens, palabras prohibidas, presupuesto de pensamiento)
+        return not (bool(np.asarray(sm.logit_bias_state.use_logit_bias)[idx].any())
+                    or bool((sm.bad_words_state.num_bad_words.np[idx] > 0).any())
+                    or bool(np.asarray(
+                        sm.thinking_budget_state.use_thinking_budget)[idx].any()))
+    ss = sm.sampling_states
     if bool((ss.temperature.np[idx] != 0).any()):
         return False
-    usa = r.sampler.penalties_state.use_penalty
+    usa = sm.penalties_state.use_penalty
     return not bool(np.asarray(usa)[idx].any())
 
 
@@ -518,9 +535,60 @@ def pendientes(hay, L, d):
 _rejection0 = None
 
 
+def sorteo_modelo(target_logits, expanded_idx_mapping, temperature, seed, pos_real,
+                  use_fp64: bool = False) -> torch.Tensor:
+    """[filas] el token que sortearia el modelo en cada fila (``COINCIDENCIA``): el
+    mismo Gumbel que el muestreo sin borrador (``gumbel_sample`` sobre los logits ya
+    procesados, temperatura incluida, clave = semilla del pedido y posicion real de la
+    fila); temperatura 0 = argmax."""
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+    return gumbel_sample(target_logits, expanded_idx_mapping, temperature, seed,
+                         pos_real, apply_temperature=False, is_drafting=False,
+                         use_fp64=use_fp64)
+
+
+def aceptar_cadena(draft_sampled: torch.Tensor, y: torch.Tensor,
+                   cu_num_logits: torch.Tensor, n_max: int):
+    """Cadena por coincidencia, con cualquier cantidad de filas por pedido: el
+    borrador de la fila i + 1 se acepta si es el sorteo y de la fila i y todos los
+    anteriores se aceptaron; despues, el sorteo de la primera fila no aceptada.
+    Devuelve ``sampled`` [R, n_max] y ``num`` [R] int32 (como ``rejection_sample``)."""
+    R = cu_num_logits.shape[0] - 1
+    dev = y.device
+    ini = cu_num_logits[:-1].long()
+    n = (cu_num_logits[1:] - cu_num_logits[:-1]).long()
+    f = torch.arange(n_max, device=dev)
+    fila = (ini[:, None] + f).clamp(max=y.shape[0] - 1)
+    valida = f < n[:, None]
+    yy = y[fila]
+    sig = torch.where((f + 1 < n[:, None]),
+                      draft_sampled.long()[(fila + 1).clamp(max=y.shape[0] - 1)],
+                      torch.full_like(yy, -1))
+    coincide = (sig == yy) & valida
+    k = torch.cumprod(coincide[:, :-1].int(), 1).sum(1) if n_max > 1 else \
+        torch.zeros(R, dtype=torch.int64, device=dev)
+    k = torch.minimum(k, n - 1)
+    sampled = torch.where(f < k[:, None], sig, torch.zeros_like(sig))
+    sampled = torch.where(f == k[:, None], yy.gather(1, k[:, None]), sampled)
+    return sampled, (k + 1).to(torch.int32)
+
+
+def _coincidencia(target_logits, draft_sampled, cu_num_logits, pos, args, kw):
+    """``COINCIDENCIA`` en un paso de cadena (sin arbol)."""
+    expanded, temperature, seed, pasos = args[0], args[2], args[3], int(args[4])
+    y = sorteo_modelo(target_logits, expanded, temperature, seed, pos,
+                      kw.get("use_fp64", False))
+    sampled, num = aceptar_cadena(draft_sampled, y, cu_num_logits, pasos + 1)
+    return sampled.to(draft_sampled.dtype), num
+
+
 def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits, pos,
                       idx_mapping, *args, **kw):
     if not E.en_arbol:
+        if COINCIDENCIA:
+            return _coincidencia(target_logits, draft_sampled, cu_num_logits, pos,
+                                 args, kw)
         return _rejection0(target_logits, draft_logits, draft_sampled, cu_num_logits,
                            pos, idx_mapping, *args, **kw)
     R = cu_num_logits.shape[0] - 1
@@ -530,7 +598,13 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
             f"de logits, {E.filas} del arbol): la aceptacion de la cadena trataria las "
             "hojas como filas siguientes")
     a = arbol_q4.placa(target_logits.device)
-    objetivo = target_logits.argmax(-1).view(R, T)
+    if COINCIDENCIA:
+        # la clave del sorteo de cada fila es su posicion real: base + profundidad
+        pos_real = pos - a.retro[:R * T].to(pos.dtype)
+        objetivo = sorteo_modelo(target_logits, args[0], args[2], args[3], pos_real,
+                                 kw.get("use_fp64", False)).view(R, T)
+    else:
+        objetivo = target_logits.argmax(-1).view(R, T)
     # pos: la posicion real (1D, por fila) de cada fila de logits; la fila 0 = base
     sampled, num, E.res, desc = aceptar(draft_sampled.view(R, T), objetivo,
                                         a.padre[:R], SIN_ACEPTAR, ESPEJO,
@@ -1063,17 +1137,23 @@ def _elegir_forma(spec, ib, draft, R: int) -> None:
     ncomp = runner.req_states.num_computed_tokens.gpu
     if ncomp.dtype != torch.int32:
         raise RuntimeError(f"VLLM_Q4_ARBOL_FORMA: num_computed_tokens {ncomp.dtype}")
-    elegir_forma(sc, cand, draft, _idx32(ib, R), ncomp, E.F, E.G, E.tab["hojas"],
-                 E.alt, E.forma, E.banda)
+    # p1/p2 de softmax(puntaje / T) del pedido (T = 0: softmax(puntaje), greedy)
+    temp = runner.sampler.sampling_states.temperature.gpu
+    if temp.dtype != torch.float32:
+        raise RuntimeError(f"VLLM_Q4_ARBOL_FORMA: temperatura {temp.dtype}")
+    elegir_forma(sc, cand, draft, _idx32(ib, R), ncomp, temp, E.F, E.G,
+                 E.tab["hojas"], E.alt, E.forma, E.banda)
 
 
-def elegir_forma(sc, cand, draft, idx, ncomp, F, G, hojas, alt, forma,
+def elegir_forma(sc, cand, draft, idx, ncomp, temp, F, G, hojas, alt, forma,
                  banda) -> None:
-    """SK-101 sobre los R = len(idx) pedidos (ver la cabecera del .cu)."""
+    """SK-101 sobre los R = len(idx) pedidos (ver la cabecera del .cu); ``temp``
+    [max_reqs] fp32 la temperatura por ranura."""
     K = alt.shape[1]
     _kernel("k101", "sk101_arbol_forma.cu", "sk101_arbol_forma").lanzar(
-        (idx.shape[0], 1), [sc, cand, draft, idx, ncomp, F, G, hojas, hojas.shape[0], K,
-                          sc.shape[2], F.shape[1], alt, forma, banda])
+        (idx.shape[0], 1), [sc, cand, draft, idx, ncomp, temp, F, G, hojas,
+                            hojas.shape[0], K, sc.shape[2], F.shape[1], alt, forma,
+                            banda])
 
 
 def aplicar_forma(forma, idx, R: int, P: int, tab, alt, espejo: bool, padre, salto,
@@ -1130,25 +1210,66 @@ def instalar() -> None:
         raise ValueError("VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1 pide VLLM_Q4_ARBOL_FORMA=1")
     from vllm.idiotsavant.vivo import control as _vivo
 
+    if COINCIDENCIA and _vivo.ACTIVO:
+        raise ValueError("VLLM_Q4_ARBOL_COINCIDENCIA=1 (diagnostico) no va con "
+                         "VLLM_Q4_VIVO: el rechazo por coincidencia no llena los "
+                         "buffers de la capa en vivo")
     if CON_HOJAS and _vivo.ACTIVO:
         raise ValueError(
             "VLLM_Q4_ARBOL_HOJAS / VLLM_Q4_ARBOL_FORMA no van con VLLM_Q4_VIVO: la "
-            "correccion de la capa y el empujon de tokens si andan con el arbol (entran "
-            "antes de los puntajes que lee SK-101), pero la captura, el rechazo liviano "
-            "y la union de la capa en vivo suponen la cadena (con hojas, la captura "
+            "correccion de la capa y el empujon de tokens si andan con el arbol "
+            "(entran antes de los puntajes que lee SK-101), pero la captura, el "
+            "rechazo liviano y la union de la capa en vivo suponen la cadena (con hojas, la captura "
             "fallaria y la union quedaria mal etiquetada); falta integrarlos")
     msc.prepare_attn, msc.prepare_inputs = prepare_attn, prepare_inputs
     if CON_HOJAS:
         _instalar_hojas()
     elif TIEMPOS:
         _instalar_tiempos_cadena()
+    if COINCIDENCIA:
+        _instalar_coincidencia()
     E.instalado = True
+    coinc = " aceptacion por coincidencia (diagnostico)" if COINCIDENCIA else ""
     log.info("[Q4 ARBOL] instalado en el runner v2: forma con hojas de %s",
              f"{_nombre_forma()}"
              f"{' recalibrada cada %d pasos' % INFORME if RECALIBRAR else ''}"
              f"{' sin aceptar (diagnostico)' if SIN_ACEPTAR else ''}"
-             f"{' espejo (diagnostico)' if ESPEJO else ''}"
-             if CON_HOJAS else "ninguna (la cadena)")
+             f"{' espejo (diagnostico)' if ESPEJO else ''}{coinc}"
+             if CON_HOJAS else f"ninguna (la cadena){coinc}")
+
+
+def _instalar_coincidencia() -> None:
+    """``COINCIDENCIA``: el rechazo por coincidencia tambien en los pasos de cadena
+    (sin hojas, el gancho del rechazo no lo puso ``_instalar_hojas``) y, con hojas,
+    las penalidades por rama en los pasos con arbol."""
+    global _rejection0
+    from vllm.v1.worker.gpu.sample import penalties as pn
+    from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rs
+
+    if _rejection0 is None:
+        _rejection0 = rs.rejection_sample
+        rs.rejection_sample = _rejection_sample
+    if not CON_HOJAS:
+        return
+    pen0 = pn.PenaltiesState.apply_penalties
+
+    def apply_penalties(self, logits, expanded_idx_mapping, idx_mapping_np,
+                        input_ids, expanded_local_pos):
+        if not (E.en_arbol and logits.shape[0] == E.filas):
+            return pen0(self, logits, expanded_idx_mapping, idx_mapping_np, input_ids,
+                        expanded_local_pos)
+        if not np.any(self.use_penalty[idx_mapping_np]):
+            return None
+        from vllm.idiotsavant import penal_arbol_q4
+
+        a = arbol_q4.placa(logits.device)
+        penal_arbol_q4.penalidades_arbol(
+            logits, expanded_idx_mapping, input_ids, a.padre, T,
+            self.repetition_penalty.gpu, self.frequency_penalty.gpu,
+            self.presence_penalty.gpu, self.prompt_bin_mask, self.output_bin_counts)
+        return None
+
+    pn.PenaltiesState.apply_penalties = apply_penalties
 
 
 def _instalar_tiempos_cadena() -> None:

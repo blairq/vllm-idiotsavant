@@ -66,8 +66,9 @@ def _entradas(g, R, slots, codicioso=True, enmascarar=True):
     return sc, cand, draft, idx
 
 
-def _tramos_ref(sc, cand, draft, idx, NB):
-    """(b1, b2, p1, q) [R, K] en float64."""
+def _tramos_ref(sc, cand, draft, idx, NB, temp=None):
+    """(b1, b2, p1, q) [R, K] en float64; p de softmax(puntaje / T) con la T > 0 de
+    la ranura (``temp`` [slots]; None o 0: softmax(puntaje))."""
     R = sc.shape[0]
     b1 = torch.zeros(R, K, dtype=torch.int64)
     b2 = torch.zeros(R, K, dtype=torch.int64)
@@ -76,12 +77,13 @@ def _tramos_ref(sc, cand, draft, idx, NB):
     for r in range(R):
         for s in range(K):
             x = sc[r, s].double()
-            p = torch.softmax(x, 0)
+            t = 0.0 if temp is None else float(temp[int(idx[r])])
+            p = torch.softmax(x / t if t > 0 else x, 0)
             c = cand[int(idx[r]), s]
             es = c == draft[r, s]
             p1 = float(p[es][0]) if es.any() else 0.0
             otros = torch.where(es, torch.tensor(float("-inf"), dtype=torch.float64), x)
-            p2 = float(torch.softmax(x, 0)[otros.argmax()]) if not torch.isinf(
+            p2 = float(p[otros.argmax()]) if not torch.isinf(
                 otros.max()) else 0.0
             q = min(1.0, p2 / (1 - p1)) if 1 - p1 > 0 else 0.0
             p1s[r, s], qs[r, s] = p1, q
@@ -94,9 +96,11 @@ def _cierra(base, hojas):
     return any((base + j + 2) % 4 == 0 for j in hojas)
 
 
-def _sk101(g, R, slots, bases, F, G, codicioso=True):
+def _sk101(g, R, slots, bases, F, G, codicioso=True, temp=None):
     aq, ar = _mods()
     sc, cand, draft, idx = _entradas(g, R, slots, codicioso)
+    if temp is None:
+        temp = torch.zeros(slots)
     ncomp = torch.zeros(slots, dtype=torch.int32)
     ncomp[idx.long()] = torch.tensor(bases, dtype=torch.int32)
     tab = aq.tablas_formas(DEV)
@@ -105,13 +109,13 @@ def _sk101(g, R, slots, bases, F, G, codicioso=True):
     banda = torch.zeros(slots, 2 * K, dtype=torch.int32, device=DEV)
     ar.elegir_forma(sc.to(DEV).contiguous(), cand.to(DEV).contiguous(),
                     draft.to(DEV).contiguous(), idx.to(DEV), ncomp.to(DEV),
-                    F.to(DEV).contiguous(), G.to(DEV).contiguous(), tab["hojas"], alt,
-                    forma, banda)
+                    temp.float().to(DEV).contiguous(), F.to(DEV).contiguous(),
+                    G.to(DEV).contiguous(), tab["hojas"], alt, forma, banda)
     torch.cuda.synchronize()
     return sc, cand, draft, idx, alt.cpu(), forma.cpu(), banda.cpu()
 
 
-def _revisar_sk101(sc, cand, draft, idx, bases, F, G, alt, forma, banda):
+def _revisar_sk101(sc, cand, draft, idx, bases, F, G, alt, forma, banda, temp=None):
     aq, ar = _mods()
     NB = aq.NB
     R = sc.shape[0]
@@ -119,7 +123,7 @@ def _revisar_sk101(sc, cand, draft, idx, bases, F, G, alt, forma, banda):
     # alternativos: los mismos que la funcion de torch del arbol a mano
     ref_alt = ar.alternativos(sc, cand[sl], draft)
     assert torch.equal(alt[sl], ref_alt)
-    b1, b2, p1, q = _tramos_ref(sc, cand, draft, idx, NB)
+    b1, b2, p1, q = _tramos_ref(sc, cand, draft, idx, NB, temp)
     kb1, kb2 = banda[sl, :K].long(), banda[sl, K:].long()
     borde1 = ((p1 * NB) - (p1 * NB).round()).abs() < 1e-4
     borde2 = ((q * NB) - (q * NB).round()).abs() < 1e-4
@@ -136,9 +140,12 @@ def _revisar_sk101(sc, cand, draft, idx, bases, F, G, alt, forma, banda):
     return [int(forma[sl[r]]) for r in range(R)]
 
 
+@pytest.mark.parametrize("con_temperatura", [False, True])
 @pytest.mark.parametrize("codicioso", [True, False])
-def test_sk101_igual_a_la_referencia(codicioso):
-    """Tablas al azar: alternativos, tramos y la forma de mayor valor permitida."""
+def test_sk101_igual_a_la_referencia(codicioso, con_temperatura):
+    """Tablas al azar: alternativos, tramos y la forma de mayor valor permitida; con
+    temperatura (T1 de DECISIONES 81), una T por ranura (0 en algunas) y p1/p2 de
+    softmax(puntaje / T)."""
     aq, _ = _mods()
     g = torch.Generator().manual_seed(101)
     elegidas = set()
@@ -147,8 +154,12 @@ def test_sk101_igual_a_la_referencia(codicioso):
         bases = torch.randint(0, 4000, (R,), generator=g).tolist()
         F = torch.rand(K, aq.NB, generator=g)
         G = torch.rand(K, aq.NB, generator=g)
-        out = _sk101(g, R, slots, bases, F, G, codicioso)
-        elegidas.update(_revisar_sk101(*out[:4], bases, F, G, *out[4:]))
+        temp = None
+        if con_temperatura:
+            temp = torch.rand(slots, generator=g) * 1.2 + 0.2
+            temp[::4] = 0.0
+        out = _sk101(g, R, slots, bases, F, G, codicioso, temp)
+        elegidas.update(_revisar_sk101(*out[:4], bases, F, G, *out[4:], temp))
     assert len(elegidas) > 1  # se ejercita la eleccion, no siempre la cadena
 
 
