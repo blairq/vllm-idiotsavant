@@ -176,6 +176,10 @@ def calentar(dev: torch.device) -> int:
                     torch.zeros(filas, dtype=torch.int32, device=dev), ratio, topk)
                 n += 1
     torch.cuda.synchronize(dev)
+    # los tensores chicos dejan un segmento de 2 MiB en la cache del asignador: se
+    # devuelve (con 2 MiB menos libres, los logprobs del prompt van en trozos de
+    # otro tamano y compilan otra variante en el primer pedido)
+    torch.cuda.empty_cache()
     _CALENTADAS.add(i)
     from vllm.logger import init_logger
 
