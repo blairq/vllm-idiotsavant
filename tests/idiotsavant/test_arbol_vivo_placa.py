@@ -344,8 +344,10 @@ def test_tree_warmup_on_gpu(tmp_path, monkeypatch):
 
     antes = [t.clone() for t in foto()]
     r = c.calentar(vivo, spec)
-    # 16 of the chain + 2 proposal + 1 verification + 2 x 3 rejection
-    assert r["lanzamientos"] == 16 + 9
+    # chain: 12 + 2 x 2 x 2 x 2 rejection (slot and position int32/int64, logits
+    # float32/bf16); tree: 2 proposal + 2 verification (idx int32/int64)
+    # + 2 x 2 x 3 rejection (slot int32/int64, logits float32/bf16)
+    assert r["lanzamientos"] == (12 + 16) + (2 + 2 + 12)
     despues = foto()
     for x, y in zip(antes, despues, strict=True):
         assert torch.equal(x.view(torch.int32) if x.dtype == torch.float32 else x,

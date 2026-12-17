@@ -340,13 +340,17 @@ class CapturaArbol:
 
         if _estados.get(dev) is None:
             _estados[dev] = _Estado(n, arbol_q4.T, dev)
-        self.verificado(cap, sin, 1)
-        lanz += 1
+        # ``idx_mapping`` y ``expanded_idx_mapping``: int32 o int64 segun el camino
+        # del engine (con el arbol llegan en int64)
+        for s_ in (sin, sin.long()):
+            self.verificado(cap, s_, 1)
+            lanz += 1
         p64 = torch.zeros(1, dtype=torch.int64, device=dev)
-        for dt in (torch.float32, torch.bfloat16):
-            cap.rechazo_vocab(torch.zeros(1, 64, dtype=dt, device=dev), cu, sin, p64,
-                              cache, (p64, p64, p64))
-            lanz += 3
+        for s_ in (sin, sin.long()):
+            for dt in (torch.float32, torch.bfloat16):
+                cap.rechazo_vocab(torch.zeros(1, 64, dtype=dt, device=dev), cu, s_,
+                                  p64, cache, (p64, p64, p64))
+                lanz += 3
         return lanz
 
     def fuentes(self, lo: int, nfil: int) -> dict:

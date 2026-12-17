@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     VLLM_Q4_VIVO_CORRECTOR_ESTADO: int = 0
     VLLM_Q4_VIVO_LARGO_N: int = 1048576
     VLLM_Q4_VIVO_CORRECTOR_DISCO_GB: float = 20.0
+    VLLM_Q4_VIVO_CORRECTOR_DIR: str = ""
     VLLM_Q4_BORRADOR_W8: str = ""
     VLLM_ISV_PN172_DESALOJO_SESION: str = ""
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
@@ -1699,6 +1700,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
                                         or 1048576),
     "VLLM_Q4_VIVO_CORRECTOR_DISCO_GB": lambda: float(
         os.getenv("VLLM_Q4_VIVO_CORRECTOR_DISCO_GB", "20") or 20),
+    # DIR: raiz de la captura liviana de la capa (vacia: corrector_vivo al lado de
+    # la carpeta base de las corridas); las pruebas del panel la mandan aparte.
+    "VLLM_Q4_VIVO_CORRECTOR_DIR": lambda: os.getenv("VLLM_Q4_VIVO_CORRECTOR_DIR", ""),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
     # suma propia con menos de 64 filas (vllm/idiotsavant/borrador_w8_q4.py).
     # Prendido con el Qwen4 sin definirla; "0" la apaga. El valor crudo entra en la
@@ -2619,6 +2623,7 @@ def compile_factors() -> dict[str, object]:
         # [Q4 vivo] carpeta, nivel de captura y por ciento de control: no cambian los
         # grafos (VLLM_Q4_VIVO si, por las copias del borrador, y sigue en la huella).
         "VLLM_Q4_VIVO_DIR",
+        "VLLM_Q4_VIVO_CORRECTOR_DIR",
         "VLLM_Q4_VIVO_CAPTURA",
         "VLLM_Q4_VIVO_CONTROL",
         "VLLM_Q4_VIVO_TOPE_NORMA",

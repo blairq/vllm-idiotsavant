@@ -596,7 +596,7 @@ def marca_cero() -> pathlib.Path:
     """La marca de la orden ``cero`` (la capa puesta en cero a pedido), en la raiz
     de la captura del engine (``corrector_vivo``, la misma que ``CapturaLiviana``),
     no donde escribe el entrenador: el entrenador con ``--retomar`` solo la lee."""
-    return opciones.carpeta_base().parent / "corrector_vivo" / "cero.json"
+    return opciones.raiz_corrector() / "cero.json"
 
 
 def _escribir_marca_cero(anterior) -> dict:

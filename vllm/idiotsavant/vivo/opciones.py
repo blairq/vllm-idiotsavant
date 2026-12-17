@@ -220,6 +220,17 @@ def carpeta_base() -> pathlib.Path:
     return datos() / "t" / "borrador_vivo" / "corridas"
 
 
+def raiz_corrector() -> pathlib.Path:
+    """Raiz de la captura liviana de la capa correctora (una carpeta por arranque):
+    ``VLLM_Q4_VIVO_CORRECTOR_DIR`` o, sin definir, ``corrector_vivo`` al lado de la
+    carpeta base de las corridas (la del engine)."""
+    from vllm import envs
+
+    if envs.VLLM_Q4_VIVO_CORRECTOR_DIR:
+        return pathlib.Path(envs.VLLM_Q4_VIVO_CORRECTOR_DIR)
+    return carpeta_base().parent / "corrector_vivo"
+
+
 _SUFIJO_INTERNO = re.compile(r"-[0-9a-f]{8}$")
 
 

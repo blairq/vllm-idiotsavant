@@ -689,3 +689,8 @@ que importa es que la verdad esté entre los dos primeros (el elegido y la hoja)
 la mejora siguiente; se decide con los contadores de la línea `[Q4 VIVO ARBOL]`
 (hojas evaluadas y aceptadas según la capa cambie o no los dos primeros, y puesto
 del emitido entre los 16 con los puntajes corregidos y con los crudos).
+
+Primera medida (cb6060c88f, capa en cero, corrida del modelo con `--vivo-corrector`
+y el árbol, 17-12): de 6293 posiciones del camino, el emitido está primero en 4310
+(68,5 %), segundo en 646 (10,3 %) y fuera de los dos en 1337 (21,2 %). La hoja solo
+puede rescatar ese 10,3 %; el 21,2 % es donde la capa tiene que subir la verdad.

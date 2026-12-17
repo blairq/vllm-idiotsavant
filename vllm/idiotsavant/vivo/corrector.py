@@ -39,6 +39,7 @@ pedido) y volver atras es ``usar`` la otra ranura, sin recargar.
 from __future__ import annotations
 
 import collections
+import itertools
 import queue
 import shutil
 import zlib
@@ -363,9 +364,13 @@ class Corrector:
             cache = (torch.zeros(1, P, K, dtype=torch.int64, device=dev)
                      if cache is None else torch.zeros_like(cache[:1]))
             cu = torch.tensor([0, 1], dtype=i32, device=dev)
-            for dt in (torch.float32, torch.bfloat16):
-                cap.rechazo_vocab(torch.zeros(1, 64, dtype=dt, device=dev), cu, sin,
-                                  nada, cache)
+            # ranura y posicion de las filas (``expanded_idx_mapping``,
+            # ``expanded_local_pos``): int32 o int64 segun el camino del engine
+            for est, pos, dt in itertools.product(
+                    (sin, sin.long()), (nada, nada.long()),
+                    (torch.float32, torch.bfloat16)):
+                cap.rechazo_vocab(torch.zeros(1, 64, dtype=dt, device=dev), cu, est,
+                                  pos, cache)
                 lanz += 2
             if cap.arbol is not None:
                 lanz += cap.arbol.calentar(self, cap, cand, cache, cu, sin)
@@ -931,7 +936,7 @@ class CapturaLiviana:
         self.activa, self.cada, self._n, self._este = True, 1, 0, True
         # al lado de las corridas (datos/t/borrador_vivo/, montada en el engine);
         # la carpeta del arranque existe desde el arranque (la lee el entrenador)
-        self.raiz = opciones.carpeta_base().parent / "corrector_vivo"
+        self.raiz = opciones.raiz_corrector()
         self.carpeta = self.raiz / time.strftime("%Y%m%d-%H%M%S")
         try:
             self.carpeta.mkdir(parents=True, exist_ok=True)

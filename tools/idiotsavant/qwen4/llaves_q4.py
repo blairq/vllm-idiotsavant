@@ -488,9 +488,14 @@ LLAVES = (
           "servir con VLLM_Q4_VIVO_CORRECTOR=1 (capa correctora en vivo con su "
           "captura liviana, en la ranura 0: g = 0 hasta que el entrenador cargue "
           "una; prende --vivo, --vivo-memoria y --vivo-dir-prueba; con --arbol-forma, "
-          "la captura del arbol y la fila 'vivo arbol' al final; DECISIONES 84)",
+          "la captura del arbol y la fila 'vivo arbol' al final; captura en "
+          "datos/t/borrador_vivo/pruebas/corrector_vivo, no en la del engine; "
+          "DECISIONES 84)",
           "llave_rapidas_q4.revisar_vivo_corrector", ("log", "panel"),
-          pide=("vivo", "vivo_memoria", "vivo_dir_prueba"), modos=("dflash",)),
+          pide=("vivo", "vivo_memoria", "vivo_dir_prueba"),
+          entorno=(("VLLM_Q4_VIVO_CORRECTOR_DIR",
+                    "{datos}/t/borrador_vivo/pruebas/corrector_vivo"),),
+          modos=("dflash",)),
 )
 
 

@@ -695,8 +695,9 @@ def _comprobar_calentar(c: Corrector, dev: str = "cpu") -> dict:
 
     antes = foto()
     r = c.calentar(vivo, spec)
-    # n-grams x2, proposal x8 (penalties x parameters), emitted x2, log p 2 x2
-    assert r["lanzamientos"] == 16 and cap.calentado == r
+    # n-grams x2, proposal x8 (penalties x parameters), emitted x2, log p 2 x8
+    # (slot and position int32/int64, logits float32/bf16)
+    assert r["lanzamientos"] == 28 and cap.calentado == r
     for a, b in zip(antes, foto(), strict=True):
         assert torch.equal(a, b)
     assert not cap.no_contiguo
