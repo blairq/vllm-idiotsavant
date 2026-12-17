@@ -347,6 +347,7 @@ def ablacion(a, salida: pathlib.Path) -> dict:
           + ", ".join(f"{t} {_ic(x)}" for t, x in ctl_t.items()))
     r["variantes"] = filas
     r["segundos"] = round(time.time() - t0, 1)
+    salida.mkdir(parents=True, exist_ok=True)
     (salida / "ablacion.json").write_text(json.dumps(r, indent=1, default=float))
     _fila(f"fin: {r['segundos']} s; {salida / 'ablacion.json'}")
     return r
