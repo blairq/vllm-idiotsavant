@@ -125,6 +125,11 @@ def test_policies_run_and_the_control_closes(tmp_path, capsys):
                   r"Z = 0 (\d+), q de la cadena = 1 (\d+)", out)
     assert m and int(m.group(2)) > 0, out
     assert int(m.group(1)) == sum(int(m.group(i)) for i in (2, 3, 4)), out
+    # without --politicas: the tail row (j >= 4, sampling, all segments together)
+    assert AD.main([str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"v0 cola con sorteo, todos los tramos: cadena aceptada dado "
+                     r"que llego j4 [0-9.]+ \(\d+ de \d+\); j5 ", out), out
 
 
 def test_filtered_signals_are_what_sk101_reads():

@@ -184,9 +184,33 @@ def acumular(fr: dict, acc: dict) -> None:
             a["eval_acep"] += int((heval & sel[:, None]
                                    & (horig == FMT.HOJA_BONO)).sum())
             a["emitidos"] += int(ns[sel].sum())
+            # la cola (j >= JMAX) con sorteo: cadena aceptada en j dado que llego,
+            # como la cuenta SK-102 para la tasa conjunta de la posicion
+            sorteo = sel & (m["temp"] > 0)
+            for j in range(JMAX, P):
+                llega = sorteo & (tau >= j) & (j < nb)
+                a[f"cola_llega_{j}"] += int(llega.sum())
+                a[f"cola_cadena_{j}"] += int((llega & (tau > j)).sum())
+
+
+def informe_cola(acc: dict, nombre: str) -> None:
+    """Por version, todos los tramos juntos y solo filas con T > 0: la cadena
+    aceptada en j >= JMAX dado que llego (la tasa conjunta de la posicion que la
+    recalibracion pone en la cola de f, DECISIONES 86)."""
+    for v in sorted({k[0] for k in acc}):
+        partes = []
+        for j in range(JMAX, P):
+            ll = sum(int(acc[k][f"cola_llega_{j}"]) for k in acc if k[0] == v)
+            ca = sum(int(acc[k][f"cola_cadena_{j}"]) for k in acc if k[0] == v)
+            partes.append(f"j{j} {ca / ll:.4f} ({ca} de {ll})" if ll
+                          else f"j{j} - (0 de 0)")
+        _fila(f"{nombre} v{v} cola con sorteo, todos los tramos: cadena aceptada "
+              f"dado que llego " + "; ".join(partes))
 
 
 def informe(acc: dict, nombre: str, resumen: bool = False) -> None:
+    if not resumen:
+        informe_cola(acc, nombre)
     for (v, t) in sorted(acc):
         a = {k: (x if k == "forma" else int(x) if not k.startswith("p1")
                  else x) for k, x in acc[(v, t)].items()}
