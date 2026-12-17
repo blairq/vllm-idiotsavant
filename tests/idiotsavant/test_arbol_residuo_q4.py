@@ -8,8 +8,9 @@ Que garantiza:
   (bloque) sobre las T filas del paso da lo mismo, bit a bit, que sobre solo las c
   filas de la cadena de cada pedido (c de 1 a 8, uno greedy).
 - Exactitud en distribucion de todo el camino (SK-101 con la regla medible, el
-  sorteo de la hoja, el bloque de upstream y el paso de rechazo recursivo de
-  ``residuo_q4.aceptar_residuo``) con un modelo de Markov chico (8 tokens, p y q por
+  sorteo de la hoja, el bloque de upstream y el paso de rechazo recursivo por SK-104,
+  ``residuo_sk104_q4.aceptar_residuo``, lo que corre en el engine; la referencia de
+  torch paso esta prueba el 17-12 en a2c7c6c67c) con un modelo de Markov chico (8 tokens, p y q por
   token anterior; q es la distribucion de la que sale el borrador): 204.800 pasos por
   caso, y la marginal del 1.er token emitido y la conjunta de los tokens 1.o-3.o,
   4.o-5.o y 6.o-7.o (despues del paso se sigue con p) contra la exacta, con chi
@@ -173,9 +174,13 @@ def _paso(regla, lp, lq, gen, aq, ar, rq, rsu, semilla0):
     local = f.repeat(R)
     cu = torch.arange(R + 1, device=DEV) * T
     args = (exp, local, temp, seeds, K)
-    sampled, num, _, desc = rq.aceptar_residuo(
+    from vllm.idiotsavant import residuo_sk104_q4 as sk
+
+    antes = sk._cuenta["kernel"]
+    sampled, num, _, desc = sk.aceptar_residuo(
         rsu.rejection_sample, logits, lqd[X[:, :K]].contiguous(), tok.reshape(-1),
         cu, pos, idx, padre, T, args, {"use_block_verification": True})
+    assert sk._cuenta["kernel"] == antes + 1  # por el kernel, no por la referencia
     out = torch.empty(R, 7, dtype=torch.long, device=DEV)
     n = num.long()
     for j in range(7):

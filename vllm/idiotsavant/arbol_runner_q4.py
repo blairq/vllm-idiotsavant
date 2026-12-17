@@ -79,8 +79,10 @@ CON_HOJAS = bool(HOJAS) or FORMA
 COINCIDENCIA = os.environ.get("VLLM_Q4_ARBOL_COINCIDENCIA", "0") == "1"
 # Etapa T2 (VLLM_Q4_ARBOL_RESIDUO=1, ``--arbol-residuo``, desactivada por defecto;
 # pide la forma elegida): con temperatura, la cadena por el bloque de upstream y la
-# hoja del nodo de corte contra el residuo del bloque (``residuo_q4``); SK-101 con la
-# regla medible y la hoja sorteada de q'. No va con la coincidencia.
+# hoja del nodo de corte contra el residuo del bloque (SK-104, ``residuo_sk104_q4``;
+# la version de torch, ``residuo_q4.aceptar_residuo``, queda de referencia y para lo
+# que SK-104 no resuelve); SK-101 con la regla medible y la hoja sorteada de q'. No va
+# con la coincidencia.
 RESIDUO = os.environ.get("VLLM_Q4_ARBOL_RESIDUO", "0") == "1"
 MIN_MUESTRAS = 32  # propuestas por tramo para recalibrar (si no, el valor inicial)
 T = arbol_q4.T
@@ -95,9 +97,11 @@ TRAMOS = ("armar", "rope", "aceptar", "compactar", "alternativos", "borrador")
 # dentro de ``aceptar`` (el ``sample`` del runner), por paso: ``logits`` (lm_head),
 # ``procesar`` (``apply_sampling_params``: copia a fp32, ``penal``, ``temp_minp``,
 # ``topk_topp``), ``rechazo`` (el gancho: ``bloque`` de upstream y, con
-# ``RESIDUO``, ``residuo``: ``res_p``, ``res_dist``, ``res_hoja``, ``bono``)
+# ``RESIDUO``, ``residuo``: ``sk104_filas`` y ``sk104_paso``, o en la referencia
+# ``res_p``, ``res_dist``, ``res_hoja``, ``bono``)
 SUBTRAMOS = ("logits", "procesar", "penal", "temp_minp", "topk_topp", "rechazo",
-             "bloque", "residuo", "res_p", "res_dist", "res_hoja", "bono")
+             "bloque", "residuo", "sk104_filas", "sk104_paso", "res_p", "res_dist",
+             "res_hoja", "bono")
 TIPOS = ("cadena", "cadenaT", "arbol", "arbolT")  # T: algun pedido con temperatura
 _tie: dict = {"cpu": {}, "gpu": {}, "n": {}, "pend": [], "paso": {}, "npaso": {},
               "t_armar": None, "tipo": None, "arbol": 0, "temp": False,
@@ -644,10 +648,10 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
             "hojas como filas siguientes")
     a = arbol_q4.placa(target_logits.device)
     if RESIDUO and E.sorteo:
-        from vllm.idiotsavant import residuo_q4
+        from vllm.idiotsavant import residuo_sk104_q4
 
         with _Tramo("residuo"):
-            sampled, num, E.res, desc = residuo_q4.aceptar_residuo(
+            sampled, num, E.res, desc = residuo_sk104_q4.aceptar_residuo(
                 _bloque if TIEMPOS else _rejection0, target_logits, draft_logits,
                 draft_sampled, cu_num_logits, pos, idx_mapping, a.padre, T, args, kw,
                 tramo=_Tramo if TIEMPOS else None)
