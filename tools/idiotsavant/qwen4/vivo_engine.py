@@ -2819,7 +2819,9 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict,
     frags = F.fragmentos(cap.get("carpeta") or "")
     filas = nan_lp = malas_g = total_lp = vivos = pos = pos_vivas = 0
     # la senal en_lista de los candidatos verificados: prueba que la lista se llena
-    i_lista = F.SENALES_VIVO.index("en_lista")
+    # (si la version de las senales la trae)
+    i_lista = (F.SENALES_VIVO.index("en_lista") if "en_lista" in F.SENALES_VIVO
+               else None)
     en_lista = pos_lista = 0
     # posiciones verificadas con alguna lp NaN: por fragmento y ejemplos
     nan_frag: dict[str, int] = {}
@@ -2849,9 +2851,10 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict,
             vivos += int(fin.sum())
             pos += len(lp)
             pos_vivas += int(fin.any(1).sum())
-            lista = a["x"][ver][..., i_lista] > 0                  # [m, K]
-            en_lista += int(lista.sum())
-            pos_lista += int(lista.any(1).sum())
+            if i_lista is not None:
+                lista = a["x"][ver][..., i_lista] > 0              # [m, K]
+                en_lista += int(lista.sum())
+                pos_lista += int(lista.any(1).sum())
             malas_g += int((~np.isfinite(a["g"].astype(np.float32))).sum())
     except (OSError, ValueError) as e:
         p.anotar(f"fragmentos   MAL {nom}: {type(e).__name__}: {e}")
@@ -2865,9 +2868,11 @@ def _corrector_fragmentos(p: Panel, nom: str, cap: dict,
              f"{cap.get('carpeta')}, {filas} filas; lp en posiciones verificadas: "
              f"NaN {nan_lp} de {total_lp}; g no finitas {malas_g}; dato: candidatos "
              f"con p > 0 {_tasa(vivos, total_lp)}, posiciones verificadas con alguno "
-             f"{_tasa(pos_vivas, pos)}; candidatos en la lista (en_lista > 0) "
-             f"{_tasa(en_lista, total_lp)}, posiciones con alguno "
-             f"{_tasa(pos_lista, pos)}")
+             f"{_tasa(pos_vivas, pos)}; "
+             + (f"candidatos en la lista (en_lista > 0) {_tasa(en_lista, total_lp)}"
+                f", posiciones con alguno {_tasa(pos_lista, pos)}"
+                if i_lista is not None else
+                f"sin la senal en_lista (version {F.SENALES_VERSION})"))
     if nan_frag:
         p.anotar(f"fragmentos   nan {nom}: {sum(nan_frag.values())} posiciones "
                  f"verificadas con NaN ({nan_todas} con los 16 NaN, {nan_ultima} en "

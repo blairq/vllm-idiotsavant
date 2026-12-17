@@ -321,6 +321,12 @@ def ablacion(a, salida: pathlib.Path) -> dict:
     filas: dict = {}
     accs: dict = {}
     for clave, nombre, cero, extra in VARIANTES:
+        faltan = CV.faltan_senales(cero)
+        if faltan:
+            # nombradas para la version 3: con otra, la variante no es la misma
+            _fila(f"({clave}) {nombre}: salteada, la version {FMT.SENALES_VERSION} "
+                  f"de las senales no trae {', '.join(faltan)}")
+            continue
         t1 = time.time()
         P_ = sin_columnas(pos, cero)
         if extra:

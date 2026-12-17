@@ -2095,3 +2095,42 @@ def test_ablation_runs_on_a_capture(tmp_path, capsys):
     assert ("fila corrector_ablacion control (a) reentrenada desde cero contra la "
             "servida") in out
     assert (tmp_path / "o" / "ablacion.json").exists()
+
+
+def test_diagnostics_by_signal_name_refuse_a_version_without_them(monkeypatch,
+                                                                    capsys):
+    """The diagnostics that read signals by name (relacion, nuevas, empujon) stop
+    with a row naming what is missing when the signal version does not carry them,
+    instead of reading another column."""
+    seis = ("lq_sin", "par", "largo", "sig_qmax", "sig_ent", "sig_lse")
+    assert CV.faltan_senales(seis) == []
+    monkeypatch.setattr(FMT, "SENALES_VIVO", seis)
+    assert CV.faltan_senales(("par", "suc", "en_lista")) == ["suc", "en_lista"]
+    for modo, f in (("relacion", CV.relacionar), ("nuevas", CV.nuevas),
+                    ("empujon", CV.empujon)):
+        with pytest.raises(SystemExit):
+            f(None, pathlib.Path("."))
+        out = capsys.readouterr().out
+        assert f"{modo}: la version {FMT.SENALES_VERSION} de las senales no trae" \
+            in out, modo
+
+
+def test_ablation_skips_a_variant_whose_signals_are_missing(tmp_path, capsys,
+                                                             monkeypatch):
+    """A variant naming a signal the version does not carry is skipped with its
+    row; (a) and the rest still run."""
+    src = tmp_path / "frag"
+    for i in range(4):
+        fr = _fragment(400, 40 + i, True, 100 * i)
+        fr["meta"]["version"] = 9
+        FMT.escribir_fragmento(src, i + 1, fr)
+    monkeypatch.setattr(CA, "VARIANTES", (
+        ("a", "todas", (), False),
+        ("x", "sin una que no existe", ("no_existe",), False)))
+    a = CA.argumentos([str(src), "--salida", str(tmp_path / "o"), "--pasos", "20",
+                       "--lote", "256", "--prioridad", "0"])
+    r = CA.ablacion(a, tmp_path / "o")
+    out = capsys.readouterr().out
+    assert ("fila corrector_ablacion (x) sin una que no existe: salteada, la "
+            f"version {FMT.SENALES_VERSION} de las senales no trae no_existe") in out
+    assert "x" not in r["variantes"] and "a" in r["variantes"]

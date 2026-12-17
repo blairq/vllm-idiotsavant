@@ -2412,6 +2412,21 @@ def _col(nombre: str) -> int:
     return FMT.SENALES_VIVO.index(nombre)
 
 
+def faltan_senales(nombres) -> list[str]:
+    """Las de ``nombres`` que la version de las senales en uso no trae."""
+    return [n for n in nombres if n not in FMT.SENALES_VIVO]
+
+
+def exigir_senales(modo: str, nombres) -> None:
+    """Los diagnosticos que leen senales por nombre: con una version de las senales
+    que no las trae, fila y salida (no se calcula con columnas de otra cosa)."""
+    faltan = faltan_senales(nombres)
+    if faltan:
+        _fila(f"{modo}: la version {FMT.SENALES_VERSION} de las senales no trae "
+              f"{', '.join(faltan)}; no se calcula")
+        raise SystemExit(2)
+
+
 def _pca(X: np.ndarray, n: int) -> dict:
     """Media, componentes [D, n] y desvio de cada una, y la fraccion de varianza
     acumulada (float64)."""
@@ -2924,6 +2939,8 @@ def filas_relacion(r: dict) -> None:
 
 def relacionar(a, salida: pathlib.Path) -> dict:
     """``--relacion DIR``: ``relacion`` sobre los fragmentos con h de la carpeta."""
+    exigir_senales("relacion", (*S_CAND, *L1_CAND, *L2_CAND, "suc", "largo",
+                                "en_lista"))
     if a.borrador:
         cargar_codebook(a.borrador)
     lector = Lector(pathlib.Path(a.relacion))
@@ -3482,6 +3499,8 @@ def nuevas(a, salida: pathlib.Path) -> dict:
     """``--nuevas DIR``: las senales N1..N5 sobre la captura (sin h): cobertura,
     aporte al R^2 de p - q0 sobre S + L1 + L2, tabla condicional y capas pareadas
     con y sin ellas."""
+    exigir_senales("nuevas", (*S_CAND, *L1_CAND, *L2_CAND, "suc", "largo",
+                              "en_lista"))
     CN = _cn()
     t0 = time.time()
     lector = Lector(pathlib.Path(a.nuevas))
@@ -3805,6 +3824,7 @@ def empujon(a, salida: pathlib.Path) -> dict:
     (ii) empujon sin capa, (iii) capa sin empujon (s - w), (iv) ni empujon ni capa;
     diferencias pareadas por pedido. Los 16 candidatos son los elegidos CON empujon
     (sin el, otros podrian haber entrado)."""
+    exigir_senales("empujon", ("en_lista", "suc", "lq_sin", "par"))
     t0 = time.time()
     beta = beta_de(a.beta_lista)
     bp = float(a.beta_pares or 0.0)
