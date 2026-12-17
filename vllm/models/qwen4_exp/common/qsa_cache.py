@@ -651,7 +651,8 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             arbol_q4.ajustar_qsa(
                 logical_positions.device, logical_positions,
                 slot_mapping
-                if self.is_circular_buffer or self.compress_ratio != 1 else None)
+                if self.is_circular_buffer or self.compress_ratio != 1 else None,
+                posiciones=not self.is_circular_buffer and self.compress_ratio != 1)
         return QSAForwardMetadata(
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=slot_mapping,

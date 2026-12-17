@@ -77,17 +77,21 @@ def placa(dev: torch.device) -> _Placa | None:
 
 
 def ajustar_qsa(dev: torch.device, logical: torch.Tensor,
-                slots: torch.Tensor | None) -> None:
+                slots: torch.Tensor | None, posiciones: bool) -> None:
     """Despues de armar el metadato de una cache lateral de QSA (posicion logica por
-    fila: base + fila): guarda esa posicion como la ranura propia de cada fila,
-    deja en ``logical`` base + profundidad y, con ``slots`` (anillo de claves crudas
-    o claves comprimidas), -1 en las hojas: una hoja no escribe el anillo ni cierra
-    grupo. Con ``retro`` en cero (la cadena) no cambia nada."""
+    fila: base + fila): guarda esa posicion como la ranura propia de cada fila y, con
+    ``slots`` (anillo de claves crudas o claves comprimidas), pone -1 en las hojas:
+    una hoja no escribe el anillo ni cierra grupo. Con ``posiciones`` (solo el de la
+    cache comprimida, que da las ``query_positions`` de la seleccion) deja en
+    ``logical`` base + profundidad; el del anillo queda por fila, porque el
+    preindexador fusionado y el compresor sacan de el el tramo del paso (la ultima
+    fila del pedido). Con ``retro`` en cero (la cadena) no cambia nada."""
     a = placa(dev)
     n = logical.shape[0]
     a.propio[:n].copy_(logical)
     r = a.retro[:n]
-    logical.sub_(r)
+    if posiciones:
+        logical.sub_(r)
     if slots is not None:
         slots.masked_fill_(r > 0, -1)
 
