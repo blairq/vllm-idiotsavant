@@ -11,11 +11,13 @@
 //
 // - de los puntajes del paso (``_selector_scores`` [r][s][TK], logits del selector sobre sus TK
 //   candidatos ``cand`` [sl][s][TK], condicionados al camino que eligio el borrador; con la
-//   temperatura del pedido ``temp`` [sl] > 0, softmax(puntaje / temp), y con 0, softmax(puntaje)) saca p1, la
+//   temperatura del pedido ``temp`` [sl] > 0, softmax(puntaje / temp); con 0, softmax(puntaje))
+//   saca p1, la
 //   probabilidad del token de la cadena (``draft`` [r][s]), y el alternativo: el candidato de
 //   mayor puntaje que no es el de la cadena (el primero en empate; sin ninguno, el de la cadena
 //   con p2 = 0), igual que ``arbol_runner_q4.alternativos``; p2 es su probabilidad;
-// - tramos: b1 = tramo de p1 y b2 = tramo de q = min(1, p2 / (1 - p1)) (la aceptacion de la
+// - tramos: b1 = tramo de p1 y b2 = tramo de q = min(1, p2 / (1 - p1)), calculado como
+//   1 / suma de exp((x - x_alt) / T) fuera de la cadena (la aceptacion de la
 //   hoja dado que el nodo s + 1 fallo), NB tramos de 1 / NB;
 // - f[s] = F[s][b1] y g[s] = G[s][b2] (tablas de la placa; al arrancar, el centro del tramo);
 // - escribe alt[sl][s] y banda[sl][s] = b1, banda[sl][K + s] = b2 (los lee la cuenta de SK-102).
@@ -76,8 +78,19 @@ sk101_arbol_forma(const float* scores, const long long* cand, const long long* d
                 a = cd[i_alt];
             }
         }
-        const float resto = 1.f - p1;
-        const float q = resto > 0.f ? fminf(1.f, p2 / resto) : 0.f;
+        // q = p2 / (1 - p1) = 1 / sum(exp((x_i - s_alt) / T), i fuera de la cadena): sin
+        // restar 1 - p1 en fp32 (con p1 cerca de 1, a temperatura baja, se pierden los
+        // digitos) y sin subdesborde (el alternativo es el maximo de esos terminos)
+        float q = 0.f;
+        if (i_alt >= 0 && s_alt > -INFINITY) {
+            float otros = 0.f;
+            bool salto = false;
+            for (int i = 0; i < TK; ++i) {
+                if (!salto && visto && cd[i] == ch) { salto = true; continue; }
+                if (sc[i] > -INFINITY) otros += __expf((sc[i] - s_alt) * inv);
+            }
+            q = fminf(1.f, 1.f / otros);
+        }
         const int b1 = min(static_cast<int>(p1 * NB), NB - 1);
         const int b2 = min(static_cast<int>(q * NB), NB - 1);
         fs[s] = F[s * NB + b1];
