@@ -991,20 +991,21 @@ def test_cola_conjunta_fila_86():
     assert fila and "Hallazgo aparte" in fila[0]
 
 
-def test_cola_de_arranque_fila_88():
-    """Fila 88 (17-12): con RESIDUO la cola de ``E.F`` nace en ``F_COLA`` (medida) y
-    SK-101 usa ``E.F``/``E.G`` en los lotes todo de sorteo aunque no se recalibre;
-    ``E.F0``/``E.G0`` (greedy) y el kernel sin tocar."""
+def test_sin_cola_constante_fila_88():
+    """Fila 88 (17-12, medido y descartado): el camino por defecto no usa una cola
+    constante: sin RECALIBRAR, SK-101 recibe ``E.F0``/``E.G0`` y ``E.F`` nace como
+    copia de ``E.F0`` (solo la hoja unica toca ``E.G``); kernel sin tocar."""
     runner = (RAIZ / "vllm" / "idiotsavant" / "arbol_runner_q4.py").read_text()
-    assert "F_COLA = (0.81, 0.83, 0.83)" in runner
+    assert "F_COLA" not in runner
     prep = _cuerpo(runner, "_preparar_forma")
-    assert "E.F0 = centro.repeat(K, 1).contiguous()" in prep
-    assert "E.F[s] = F_COLA[" in prep and "E.F0[" not in prep
+    assert "E.F, E.G = E.F0.clone(), E.G0.clone()" in prep
+    assert not re.search(r"\bE\.F\[", prep)
     tab = _cuerpo(runner, "_tablas_del_lote")
-    assert "if (RECALIBRAR or RESIDUO) and E.todo_sorteo:" in tab
+    assert "if RECALIBRAR and E.todo_sorteo:" in tab and "RESIDUO" not in \
+        tab.split('"""')[-1]
     assert "return E.F0, E.G0" in tab
     assert "F, G = _tablas_del_lote()" in _cuerpo(runner, "_elegir_forma")
     assert not _git("diff", "--name-only", "9dfe276992", "--",
                     "vllm/idiotsavant/kernels/cuda/sk101_arbol_forma.cu").split()
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 88 |")]
-    assert fila and "F_COLA" in fila[0]
+    assert fila and "Medido y descartado" in fila[0] and "294a1d9b22" in fila[0]

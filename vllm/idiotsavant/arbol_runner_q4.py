@@ -94,12 +94,6 @@ RESIDUO = os.environ.get("VLLM_Q4_ARBOL_RESIDUO", "0") == "1"
 HOJA_UNICA = os.environ.get("VLLM_Q4_ARBOL_HOJA_UNICA", "0") == "1"
 MIN_MUESTRAS = 32  # propuestas por tramo para recalibrar (si no, el valor inicial)
 COLA = 4  # SK-101 ``medible``: desde este paso f es el promedio de la fila de F
-# f de arranque de la cola (pasos COLA, COLA + 1, ...) con RESIDUO en los lotes de
-# sorteo: cadena aceptada dado que llego, con sorteo y la capa en cero (version 0),
-# todos los tramos, promedio de las capturas 20261217-170102, -173438 y -190207
-# (``vivo_arbol_diag`` cc82cc9210, fila «cola con sorteo»; DECISIONES 88). Mas alla
-# del ultimo, el ultimo
-F_COLA = (0.81, 0.83, 0.83)
 T = arbol_q4.T
 VEN = arbol_q4.VEN
 INFORME = 256  # pasos con hojas entre lineas del contador
@@ -1368,12 +1362,6 @@ def _preparar_forma(spec, n: int, K: int, dev) -> None:
     E.F0 = centro.repeat(K, 1).contiguous()
     E.G0 = E.F0.clone()
     E.F, E.G = E.F0.clone(), E.G0.clone()
-    if RESIDUO:
-        # SK-101 ``medible`` lee en la cola el promedio de la fila: en la tabla de
-        # los lotes de sorteo, la fila entera en la tasa medida de la posicion (no
-        # 0,5, el promedio de los centros); ``E.F0`` queda como siempre
-        for s in range(COLA, K):
-            E.F[s] = F_COLA[min(s - COLA, len(F_COLA) - 1)]
     if HOJA_UNICA:
         from vllm.idiotsavant import hoja_unica_q4
 
@@ -1393,11 +1381,13 @@ def _preparar_forma(spec, n: int, K: int, dev) -> None:
 
 
 def _tablas_del_lote() -> tuple[torch.Tensor, torch.Tensor]:
-    """(F, G) de SK-101 en este paso: las de sorteo (``E.F``/``E.G``: las medidas con
-    RECALIBRAR; con RESIDUO, la cola en ``F_COLA``) solo en un lote todo de sorteo;
-    con algun greedy o sin RECALIBRAR ni RESIDUO, las iniciales (``E.F0``/``E.G0``).
-    La misma fuente que la recalibracion (``_sorteo_del_lote`` de este paso)."""
-    if (RECALIBRAR or RESIDUO) and E.todo_sorteo:
+    """(F, G) de SK-101 en este paso: las medidas (``E.F``/``E.G``) solo con
+    RECALIBRAR y en un lote todo de sorteo (con algun greedy, las iniciales: lo que
+    se mide es la aceptacion con temperatura); sin RECALIBRAR, siempre las iniciales
+    (``E.F0``/``E.G0``), tambien con RESIDUO (DECISIONES 88: una cola constante
+    medida, descartada). La misma fuente que la recalibracion (``_sorteo_del_lote``
+    de este paso)."""
+    if RECALIBRAR and E.todo_sorteo:
         return E.F, E.G
     return E.F0, E.G0
 
@@ -1552,8 +1542,6 @@ def instalar() -> None:
     coinc = (" aceptacion por coincidencia (diagnostico)" if COINCIDENCIA else
              " hoja contra el residuo del bloque con temperatura"
              + (" y hoja determinista con un solo candidato" if HOJA_UNICA else "")
-             + "; cola de f de arranque en los lotes de sorteo (pasos "
-             + f"{COLA}..): " + "/".join(f"{v:.2f}" for v in F_COLA)
              if RESIDUO else "")
     log.info("[Q4 ARBOL] instalado en el runner v2: forma con hojas de %s",
              f"{_nombre_forma()}"

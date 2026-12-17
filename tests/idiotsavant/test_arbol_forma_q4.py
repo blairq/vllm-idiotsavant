@@ -22,9 +22,9 @@ Que garantiza:
   promedio de la fila) a la tasa conjunta de la posicion, heredada de la anterior sin
   muestras; con las tablas del engine del 17-12 vuelve la cadena entera, y un cambio
   de version no la mueve.
-- Con RESIDUO, sin recalibrar (DECISIONES 88): la cola de ``E.F`` nace en
-  ``F_COLA`` y la usan solo los lotes todo de sorteo; greedy, mezclado y sin RESIDUO,
-  las tablas de siempre; dos instalaciones, la misma tabla.
+- Sin recalibrar, tambien con RESIDUO (DECISIONES 88, cola constante descartada):
+  SK-101 recibe siempre ``E.F0``/``E.G0``; con RECALIBRAR, las medidas en los lotes
+  todo de sorteo; dos instalaciones, la misma tabla.
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -424,8 +424,7 @@ def test_recalibrar_cola_conjunta_con_residuo(monkeypatch):
     NB, MIN, C = aq.NB, ar.MIN_MUESTRAS, ar.COLA
     centro = (torch.arange(NB, dtype=torch.float32, device=DEV) + 0.5) / NB
     F0 = centro.repeat(K, 1).contiguous()
-    # la cola en los centros (0,5 de promedio), puesta a mano: el arranque con
-    # RESIDUO (``F_COLA``) es ``test_cola_de_arranque_con_residuo``
+    # la cola en los centros (0,5 de promedio), como arranca ``E.F``
     F = F0.clone()
     for s, v in enumerate((0.72, 0.756, 0.792, 0.854)):
         F[s] = v
@@ -483,45 +482,31 @@ def _preparar(ar, monkeypatch, residuo, recalibrar=False):
     ar._preparar_forma(None, 4, K, torch.device(DEV))
 
 
-def test_cola_de_arranque_con_residuo(monkeypatch):
-    """DECISIONES 88: con RESIDUO, ``E.F`` (lotes de sorteo) nace con la cola (pasos
-    >= COLA) en ``F_COLA`` y SK-101 la usa en un lote todo de sorteo aunque no se
-    recalibre; ``E.F0``/``E.G0`` y ``E.G`` quedan en los centros.
-    (a) Con las tablas de la manana en los pasos 0..3 (0,72/0,756/0,792/0,854, g
-    0,307), a T = 0,7: con la cola de los centros nunca sale la cadena entera, con
-    la de arranque sale siempre.
-    (b) Lote con algun greedy (``todo_sorteo`` falso): las tablas son ``E.F0``/
-    ``E.G0`` (el mismo tensor) y la forma, bit a bit la de pasarlas.
-    (c) Sin RESIDUO: ``E.F`` = ``E.F0`` y, sin RECALIBRAR, un lote de sorteo tambien
-    usa ``E.F0``/``E.G0``.
-    (d) Dos instalaciones seguidas dan la misma tabla."""
+def test_sin_recalibrar_sk101_usa_las_tablas_iniciales(monkeypatch):
+    """DECISIONES 88 (medido y descartado): sin RECALIBRAR, tambien con RESIDUO, un
+    lote todo de sorteo recibe ``E.F0``/``E.G0`` (los mismos tensores) y ``E.F``/
+    ``E.G`` nacen iguales a ellas: ninguna cola constante en el camino por defecto.
+    Con RECALIBRAR, un lote todo de sorteo recibe ``E.F``/``E.G`` (fila 86). Con
+    algun greedy o todo greedy, ``E.F0``/``E.G0`` y la forma, bit a bit la de
+    pasarlas. Dos instalaciones seguidas, las mismas tablas."""
     aq, ar = _mods()
-    NB, C = aq.NB, ar.COLA
+    NB = aq.NB
+    assert not hasattr(ar, "F_COLA")
     _preparar(ar, monkeypatch, residuo=True)
     F1 = ar.E.F.clone()
     # armado como en el modulo: en la placa (la division de la placa puede diferir
     # en el ultimo bit de la de la CPU)
     centro = (torch.arange(NB, dtype=torch.float32, device=DEV) + 0.5) / NB
     assert torch.equal(ar.E.F0, centro.repeat(K, 1))
-    assert torch.equal(ar.E.G.cpu(), ar.E.G0.cpu())
-    assert torch.equal(ar.E.F[:C].cpu(), ar.E.F0[:C].cpu())
-    for s in range(C, K):
-        v = ar.F_COLA[min(s - C, len(ar.F_COLA) - 1)]
-        assert torch.equal(ar.E.F[s].cpu(), torch.full((NB,), v)), s
-    # (a)
+    assert torch.equal(ar.E.F, ar.E.F0) and torch.equal(ar.E.G, ar.E.G0)
     monkeypatch.setattr(ar.E, "todo_sorteo", True)
     F, G = ar._tablas_del_lote()
+    assert F is ar.E.F0 and G is ar.E.G0
+    monkeypatch.setattr(ar, "RECALIBRAR", True)
+    F, G = ar._tablas_del_lote()
     assert F is ar.E.F and G is ar.E.G
-    manana = F.clone()
-    for s, v in enumerate((0.72, 0.756, 0.792, 0.854)):
-        manana[s] = v
-    G = torch.full((K, NB), 0.307, device=DEV)
-    bases = [400, 401, 402, 403] * 4
-    con_centros = manana.clone()
-    con_centros[C:] = ar.E.F0[C:]
-    assert 0 not in _sk101_medible(con_centros, G, bases)
-    assert _sk101_medible(manana, G, bases) == [0] * len(bases)
-    # (b)
+    monkeypatch.setattr(ar, "RECALIBRAR", False)
+    bases = [400, 401, 402, 403] * 3
     monkeypatch.setattr(ar.E, "todo_sorteo", False)
     F, G = ar._tablas_del_lote()
     assert F is ar.E.F0 and G is ar.E.G0
@@ -535,13 +520,11 @@ def test_cola_de_arranque_con_residuo(monkeypatch):
                    ar.E.F0.clone(), ar.E.G0.clone(), False, t)
         for x, y in zip(a[4:], b[4:]):
             assert torch.equal(x, y)
-    # (c)
     _preparar(ar, monkeypatch, residuo=False)
-    assert torch.equal(ar.E.F.cpu(), ar.E.F0.cpu())
+    assert torch.equal(ar.E.F, ar.E.F0)
     monkeypatch.setattr(ar.E, "todo_sorteo", True)
     F, G = ar._tablas_del_lote()
     assert F is ar.E.F0 and G is ar.E.G0
-    # (d)
     _preparar(ar, monkeypatch, residuo=True)
     assert torch.equal(ar.E.F, F1)
     _preparar(ar, monkeypatch, residuo=True)
