@@ -67,6 +67,7 @@ C3 = -7723592293110705685
 RANURAS = 3          # 0: ceros (g = 0); 1 y 2: de trabajo
 BLOQUE = 2048        # filas de cada uno de los dos bloques de la captura en la placa
 CIERRE_S = 60.0      # un bloque con filas se cierra a lo sumo a este tiempo
+_FIN = object()      # en la cola del escritor: vuelca lo pendiente y termina
 KD_P = 1 << (K * D - 1).bit_length()   # x de una posicion (K * D) en un bloque
 NPART = 16           # tramos del vocabulario del log sum exp de la captura
 HISTORIA_SERVICIO = 8  # versiones que entraron en servicio en ``capa_historia``
@@ -1219,6 +1220,26 @@ class CapturaLiviana:
         """Cierra el bloque en uso ya (lo que ``propuesto`` hace al llenarlo)."""
         self._cambiar()
 
+    def vaciar(self, espera: float = 10.0) -> None:
+        """Al bajar el engine (``Vivo.cerrar``, sin pasos en curso): el bloque abierto
+        al escritor y lo que el escritor tiene pendiente a disco, sin esperar a que
+        se llene ni a ``CIERRE_S``. Con trafico continuo no se llama."""
+        fin = time.monotonic() + espera
+        if self.base:
+            # el otro bloque, libre (el escritor ya se lo llevo) para no descartarlo
+            while not self.libre[1 - self.b] and time.monotonic() < fin:
+                time.sleep(0.01)
+            self._cambiar()
+        try:
+            self.cola.put(_FIN, timeout=max(fin - time.monotonic(), 0.1))
+        except queue.Full:
+            log.warning("[Q4 VIVO] corrector captura: al cerrar, cola llena")
+            return
+        self._hilo.join(max(fin - time.monotonic(), 0.1))
+        if self._hilo.is_alive():
+            log.warning("[Q4 VIVO] corrector captura: al cerrar, el escritor no "
+                        "termino en %.0f s", espera)
+
     def _cambiar(self) -> None:
         t0 = time.perf_counter_ns()
         b, nfil, otro = self.b, self.base, 1 - self.b
@@ -1374,6 +1395,9 @@ class CapturaLiviana:
                 item = self.cola.get(timeout=5.0)
             except queue.Empty:
                 item = None
+            final = item is _FIN
+            if final:
+                item = None
             if item is not None:
                 try:
                     f = self._armar(item)
@@ -1385,7 +1409,8 @@ class CapturaLiviana:
                 if f is not None:
                     pend.append(f)
                     n += len(f["meta"])
-            if n and (n >= F.FRAGMENTO_FILAS or time.monotonic() - ultimo > 600):
+            if n and (final or n >= F.FRAGMENTO_FILAS
+                      or time.monotonic() - ultimo > 600):
                 try:
                     self._escribir(pend)
                 except Exception as e:  # noqa: BLE001 - la captura no frena el paso
@@ -1398,6 +1423,8 @@ class CapturaLiviana:
                     log.warning("[Q4 VIVO] corrector captura: rotar: %s", e)
                 pend, n = [], 0
                 ultimo = time.monotonic()
+            if final:
+                return
 
     def resumen(self) -> dict:
         return {"carpeta": str(self.carpeta), "filas": self.filas,

@@ -167,6 +167,23 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
     AV.anotar_paso(idx, pos.view(-1).to(DEV), padre.to(torch.int32).to(DEV),
                    tokens.view(-1).to(DEV), num.to(DEV), acepta.to(DEV), temp,
                    residuo, T)
+    # the kernels against their torch reference, same inputs, on a copy of the state
+    st = AV._estados[torch.device(DEV)]
+    ref = AV._Estado(st.padre.shape[0], T, torch.device(DEV))
+    for k in ("padre", "tok", "tau", "acepta", "evalua", "base"):
+        getattr(ref, k).copy_(getattr(st, k))
+    AV._anotar_paso_torch(ref, idx, pos.view(-1).to(DEV),
+                          padre.to(torch.int32).to(DEV), tokens.view(-1).to(DEV),
+                          num.to(DEV), acepta.to(DEV), temp, residuo, T)
+    for k in ("padre", "tok", "tau", "acepta", "evalua", "base"):
+        assert torch.equal(getattr(st, k), getattr(ref, k)), k
+    for est_dt, paso_dt in ((torch.int32, torch.int32), (torch.int64, torch.int64)):
+        e_ = torch.cat([idx, torch.tensor([-1], device=DEV)]).to(est_dt)
+        e_ = e_.repeat_interleave(T)
+        p_ = torch.arange(T, device=DEV).repeat(5).to(paso_dt)
+        for a_, b_ in zip(AV.pasos_rechazo(e_, p_), AV._pasos_rechazo_torch(st, e_, p_),
+                          strict=True):
+            assert torch.equal(a_, b_)
 
     # rejection: the processed logits of every row of the step
     cache = torch.zeros(TE.FILAS, P, K, dtype=torch.int64)
@@ -345,9 +362,10 @@ def test_tree_warmup_on_gpu(tmp_path, monkeypatch):
     antes = [t.clone() for t in foto()]
     r = c.calentar(vivo, spec)
     # chain: 12 + 2 x 2 x 2 x 2 rejection (slot and position int32/int64, logits
-    # float32/bf16); tree: 2 proposal + 2 verification (idx int32/int64)
-    # + 2 x 2 x 3 rejection (slot int32/int64, logits float32/bf16)
-    assert r["lanzamientos"] == (12 + 16) + (2 + 2 + 12)
+    # float32/bf16); tree: 2 proposal + 2 verification (idx int32/int64) + 2 step
+    # notes (with and without residue) + 1 rejection steps + 2 x 2 x 3 rejection
+    # (slot int32/int64, logits float32/bf16)
+    assert r["lanzamientos"] == (12 + 16) + (2 + 2 + 2 + 1 + 12)
     despues = foto()
     for x, y in zip(antes, despues, strict=True):
         assert torch.equal(x.view(torch.int32) if x.dtype == torch.float32 else x,

@@ -1366,6 +1366,14 @@ class Vivo:
 
     def cerrar(self) -> None:
         try:
+            # la captura liviana de la capa: el bloque abierto y lo pendiente a disco
+            cap = getattr(getattr(self, "corr", None), "cap", None)
+            if cap is not None:
+                cap.vaciar()
+        except Exception as e:  # noqa: BLE001 - al salir no se levanta nada
+            log.warning("[Q4 VIVO] al cerrar la captura de la capa: %s: %s",
+                        type(e).__name__, e)
+        try:
             if self.escritor is not None:
                 self.escritor.parar(esperar=10.0)
                 self.escritor = None

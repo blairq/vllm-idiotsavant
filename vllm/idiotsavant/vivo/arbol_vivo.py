@@ -105,7 +105,8 @@ def en_arbol() -> bool:
 def anotar_paso(idx_mapping: torch.Tensor, pos: torch.Tensor, padre: torch.Tensor,
                 draft_sampled: torch.Tensor, num: torch.Tensor, acepta: torch.Tensor,
                 temperature: torch.Tensor, residuo: bool, T: int) -> None:
-    """Despues de la aceptacion de un paso con arbol (en la placa)."""
+    """Despues de la aceptacion de un paso con arbol (en la placa): un lanzamiento
+    (``_anotar_kernel``); en la CPU, ``_anotar_paso_torch``."""
     from vllm.idiotsavant import arbol_q4
 
     R = num.shape[0]
@@ -115,6 +116,59 @@ def anotar_paso(idx_mapping: torch.Tensor, pos: torch.Tensor, padre: torch.Tenso
     st = _estados.get(dev)
     if st is None:
         st = _estados[dev] = _Estado(temperature.shape[0], T, dev)
+    if dev.type != "cuda":
+        _anotar_paso_torch(st, idx_mapping, pos, padre, draft_sampled, num, acepta,
+                           temperature, residuo, T)
+        return
+    # los tipos del kernel (compilado al arrancar): sin copia si ya lo son
+    def c(x, dt):
+        return x.to(dt).contiguous()
+
+    _anotar_kernel[(R,)](
+        c(idx_mapping[:R], torch.int64), c(pos, torch.int64), c(padre[:R], torch.int32),
+        c(draft_sampled, torch.int64), c(num, torch.int32), c(acepta, torch.int32),
+        c(temperature, torch.float32), st.padre, st.tok, st.tau, st.acepta,
+        st.evalua, st.base, T=T, TB=triton.next_power_of_2(T),
+        RATIO=arbol_q4.RATIO, RESIDUO=bool(residuo), num_warps=1)
+
+
+@triton.jit
+def _anotar_kernel(idx_ptr, pos_ptr, padre_ptr, draft_ptr, num_ptr, acepta_ptr,
+                   temp_ptr, st_padre, st_tok, st_tau, st_acepta, st_evalua, st_base,
+                   T: tl.constexpr, TB: tl.constexpr, RATIO: tl.constexpr,
+                   RESIDUO: tl.constexpr):
+    """Por pedido del paso, lo mismo que ``_anotar_paso_torch``."""
+    i = tl.program_id(0).to(tl.int64)
+    f = tl.arange(0, TB)
+    mf = f < T
+    sl = tl.load(idx_ptr + i)
+    pad = tl.load(padre_ptr + i * T + f, mask=mf, other=-2)
+    tok = tl.load(draft_ptr + i * T + f, mask=mf, other=-1)
+    num = tl.load(num_ptr + i).to(tl.int64)
+    ac = tl.load(acepta_ptr + i).to(tl.int64)
+    cad = ((pad == f - 1) | (f == 0)) & mf
+    tau = num - 1 - ac
+    hay = tl.sum(((~cad) & mf & (pad == tau)).to(tl.int32), 0) > 0
+    base = tl.load(pos_ptr + i * T)
+    cierra = (base + tau + 2) % RATIO == 0
+    ev = (tau < tl.sum(cad.to(tl.int64), 0) - 1) & hay & (~cierra)
+    if RESIDUO:
+        ev = ev & (tl.load(temp_ptr + sl) > 0)
+    tl.store(st_padre + sl * T + f, pad, mask=mf)
+    tl.store(st_tok + sl * T + f, tok, mask=mf)
+    tl.store(st_tau + sl, tau.to(tl.int32))
+    tl.store(st_acepta + sl, ac.to(tl.int8))
+    tl.store(st_evalua + sl, tl.where(ev, tau, -1).to(tl.int32))
+    tl.store(st_base + sl, base)
+
+
+def _anotar_paso_torch(st, idx_mapping, pos, padre, draft_sampled, num, acepta,
+                       temperature, residuo: bool, T: int) -> None:
+    """La referencia (y el camino de la CPU) de ``_anotar_kernel``."""
+    from vllm.idiotsavant import arbol_q4
+
+    R = num.shape[0]
+    dev = num.device
     sl = idx_mapping[:R].long()
     pl = padre[:R].long()
     f = torch.arange(T, device=dev)
@@ -141,6 +195,39 @@ def pasos_rechazo(req_state: torch.Tensor, paso: torch.Tensor):
     st = _estados.get(req_state.device)
     if st is None:
         return None
+    if req_state.device.type != "cuda":
+        return _pasos_rechazo_torch(st, req_state, paso)
+    n = req_state.shape[0]
+    # filas de a pares: cada uno de los tres empieza alineado a 16 bytes (la misma
+    # especializacion de los kernels del rechazo que el calentamiento)
+    out = torch.empty(3, n + (n & 1), dtype=torch.int64, device=req_state.device)
+    if n:
+        _pasos_kernel[(triton.cdiv(n, 256),)](
+            req_state.to(torch.int64).contiguous(),
+            paso.to(torch.int64).contiguous(), st.padre, out,
+            out.stride(0), n, T=st.T, SIN_=SIN, BLOCK=256, num_warps=4)
+    return out[0, :n], out[1, :n], out[2, :n]
+
+
+@triton.jit(do_not_specialize=["os0", "n"])
+def _pasos_kernel(est_ptr, paso_ptr, st_padre, out_ptr, os0, n, T: tl.constexpr,
+                  SIN_: tl.constexpr, BLOCK: tl.constexpr):
+    """Lo mismo que ``_pasos_rechazo_torch``, por fila de los logits."""
+    q = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = q < n
+    e = tl.maximum(tl.load(est_ptr + q, mask=m, other=0), 0)
+    p = tl.load(paso_ptr + q, mask=m, other=0)
+    pc = tl.minimum(tl.maximum(p, 0), T - 1)
+    pr = tl.load(st_padre + e * T + pc, mask=m, other=-1).to(tl.int64)
+    cad = (pr == p - 1) | (p == 0)
+    hoja = tl.minimum(pr + 1, SIN_)
+    tl.store(out_ptr + q, tl.where(cad, p, hoja), mask=m)
+    tl.store(out_ptr + os0 + q, tl.where(cad, p, SIN_), mask=m)
+    tl.store(out_ptr + 2 * os0 + q, tl.where(cad, SIN_, hoja), mask=m)
+
+
+def _pasos_rechazo_torch(st, req_state: torch.Tensor, paso: torch.Tensor):
+    """La referencia (y el camino de la CPU) de ``_pasos_kernel``."""
     T = st.T
     e = req_state.long().clamp(min=0)
     p = paso.long()
@@ -345,6 +432,21 @@ class CapturaArbol:
         for s_ in (sin, sin.long()):
             self.verificado(cap, s_, 1)
             lanz += 1
+        # ``anotar_paso`` (con y sin residuo) en la ranura de sobra (la ultima, que
+        # ningun pedido usa) y ``pasos_rechazo``: los tipos fijos de sus kernels
+        T_ = arbol_q4.T
+        i64 = torch.int64
+        for res in (False, True):
+            anotar_paso(torch.full((1,), n - 1, dtype=i64, device=dev),
+                        torch.zeros(T_, dtype=i64, device=dev),
+                        torch.arange(-1, T_ - 1, dtype=i32, device=dev)[None],
+                        torch.zeros(T_, dtype=i64, device=dev),
+                        torch.ones(1, dtype=i32, device=dev),
+                        torch.zeros(1, dtype=i32, device=dev),
+                        torch.ones(n, dtype=torch.float32, device=dev), res, T_)
+            lanz += 1
+        pasos_rechazo(sin.long(), torch.zeros(1, dtype=i64, device=dev))
+        lanz += 1
         p64 = torch.zeros(1, dtype=torch.int64, device=dev)
         for s_ in (sin, sin.long()):
             for dt in (torch.float32, torch.bfloat16):
