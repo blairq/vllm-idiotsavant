@@ -89,6 +89,10 @@ def _placa(dev: torch.device, sk70: bool, filas: int, pedidos: int = 0) -> dict:
             k = Kernel("sk71_gdn_verif.cu", "sk71_gdn_verif", warps=8)
             k.cargar()
             d["k"], d["pedidos"] = k, pedidos
+            # [SK-103, VLLM_Q4_TOPK_SK] antes del arbol: sus tiempos lo envuelven
+            from vllm.idiotsavant import topk_sk103_q4
+
+            topk_sk103_q4.instalar()
             # [arbol del Qwen4, VLLM_Q4_ARBOL] SK-97 (copia de SK-71) con padres y
             # camino por fila del lote; sin la opcion no se carga
             from vllm.idiotsavant import arbol_q4

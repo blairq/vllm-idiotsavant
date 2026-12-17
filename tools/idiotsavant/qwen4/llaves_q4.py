@@ -389,6 +389,13 @@ LLAVES = (
           "llave_arbol_q4.revisar_arbol", ("log", "panel"),
           pide=("arbol_forma", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
           modos=("dflash",), excluye=("aceptar_coincidencia", "arbol_hojas", "vivo")),
+    Llave("--topk-sk", "VLLM_Q4_TOPK_SK", "topk_sk",
+          "servir con VLLM_Q4_TOPK_SK=1 (desactivada por defecto): el top-k/top-p del "
+          "muestreo por SK-103 (grilla ancha, la misma mascara que el Triton de "
+          "upstream; top_k de 1 a 64, el resto por upstream), en la cadena y en el "
+          "arbol; linea [Q4 TOPK SK-103] con las filas por ruta",
+          "llave_arbol_q4.revisar_topk", ("log", "panel"),
+          pide=("gdn_sk71",), modos=("dflash",)),
     Llave("--arbol-sin-aceptar", "VLLM_Q4_ARBOL_SIN_ACEPTAR", "arbol_sin_aceptar",
           "diagnostico: servir con VLLM_Q4_ARBOL_SIN_ACEPTAR=1 (las hojas de "
           "--arbol-hojas se calculan y escriben su KV y su anillo, pero ninguna se "

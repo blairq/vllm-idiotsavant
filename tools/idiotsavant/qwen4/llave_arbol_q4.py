@@ -230,6 +230,39 @@ def revisar_calibracion(log: pathlib.Path, panel) -> None:
                     or "sin la linea [Q4 ARBOL CALIBRACION]"))
 
 
+_TOPK = re.compile(r"Worker_TP(\d+).*?\[Q4 TOPK SK-103\] instalado", re.M)
+_TOPK_RUTAS = re.compile(r"Worker_TP(\d+).*?\[Q4 TOPK SK-103\] llamadas (.*)$", re.M)
+
+
+def revisar_texto_topk(texto: str) -> tuple[bool, str]:
+    vistos = sorted({int(r) for r in _TOPK.findall(texto)})
+    ok = vistos == list(range(TP))
+    return ok, (f"llave topk-sk {'ok ' if ok else 'MAL'} VLLM_Q4_TOPK_SK=1 instalado "
+                f"en los rangos {vistos}")
+
+
+def revisar_topk(log: pathlib.Path, panel) -> None:
+    ok, fila = revisar_texto_topk(registro_servidor.leer(log))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit(f"VLLM_Q4_TOPK_SK=1 no llego a los dos rangos: ver {log}")
+
+
+def revisar_texto_topk_rutas(texto: str) -> tuple[bool, str]:
+    """Fila ``topk rutas``: la ultima linea de cada rango (llamadas y filas por ruta
+    de SK-103)."""
+    ultimas = {int(r): t.strip() for r, t in _TOPK_RUTAS.findall(texto)}
+    ok = sorted(ultimas) == list(range(TP))
+    partes = "; ".join(f"r{r}: llamadas {t}" for r, t in sorted(ultimas.items()))
+    return ok, (f"topk rutas {'ok ' if ok else 'MAL'} "
+                + (partes or "sin la linea [Q4 TOPK SK-103] llamadas"))
+
+
+def revisar_topk_rutas(log: pathlib.Path, panel) -> None:
+    """Solo anota: la corrida tiene que dejar su fila."""
+    panel.anotar(revisar_texto_topk_rutas(registro_servidor.leer(log))[1])
+
+
 def revisar_tiempos_carga(panel) -> None:
     """Al arrancar: la linea de tiempos sale en los pasos con hojas de la bateria."""
     panel.anotar("arbol tiempos se anota despues de la bateria")

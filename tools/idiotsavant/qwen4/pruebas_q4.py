@@ -2626,6 +2626,10 @@ def main() -> None:
                 import llave_arbol_q4
 
                 llave_arbol_q4.revisar_tiempos(log, panel)
+            if not a.ya_arriba and getattr(a, "topk_sk", False):
+                import llave_arbol_q4
+
+                llave_arbol_q4.revisar_topk_rutas(log, panel)
             if a.autotune:
                 revisar_autotune(log, panel, a, fila)
         if not a.ya_arriba and not revisar_barreras(log, panel):
