@@ -6,6 +6,19 @@
 // de control y lleva coma flotante (softmax de los puntajes del borrador y el valor esperado de
 // cada forma), en fp32 y sin atomicos (mismo resultado en cada corrida).
 //
+// PTX-FP sk101_arbol_forma: aritmetica=151 conversion=5 comparacion=66 movimiento=126
+//
+// Contado en el PTX de esta fuente (sm_86, -O3, --use_fast_math; 17-12, una sola entrada y
+// sin llamadas), todo f32, nada en f64. Aritmetica: el softmax de los puntajes con la
+// temperatura (ex2.approx 22, rcp/div.approx 6, max/min 7, mul/sub/add .ftz 91) y el valor de
+// cada forma con redondeo fijado (__fadd_rn / __fmul_rn / __fsub_rn: add.rn 14, mul.rn 9,
+// sub.rn 2); comparacion: maximo, alternativo y la forma ganadora (setp 54, selp 12);
+// conversion: los tramos (cvt.rzi 4) y NB a float (cvt.rn 1); movimiento: puntajes y tablas F
+// y G de la memoria global (ld.global 66), fs/gs compartidos (ld/st.shared 11), ``llegar``
+// [KMAX + 1] en memoria local (ld/st.local 15) y mov.f32 34. Punto flotante a proposito: es
+// la decision de control (que forma conviene), no el camino del modelo, y su resultado es un
+// entero (forma, alternativo, tramos) con el mismo valor en cada corrida.
+//
 // Un bloque (un warp) por fila r del lote, en la ranura sl = idx[r] del pedido. El hilo s < K
 // (paso s del borrador, que propone el nodo s + 1 de la cadena):
 //

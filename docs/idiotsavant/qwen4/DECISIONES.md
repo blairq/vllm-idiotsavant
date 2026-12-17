@@ -266,7 +266,7 @@ sk97 | principal | 1-8/- | si | ? | ? | si | si | no | no | copia de SK-71 para 
 sk98 | principal | 1-8/- | si | ? | ? | si | si | no | no | copia de SK-59 para el arbol reducido (fila 81; ple_conv_q4.py con VLLM_Q4_ARBOL): salto de cada fila y ventana relativa; en el modelo con --arbol; la placa sin registro de la corrida en COMO_PROBAR, 17-12
 sk99 | principal | */- | si | ? | ? | si | si | no | no | copia de SK-90 para el arbol reducido (fila 81; ple_i4_q4.py con VLLM_Q4_ARBOL): salto de cada fila; en el modelo con --arbol; la placa sin registro de la corrida en COMO_PROBAR, 17-12
 sk100 | principal | ?/- | si | ? | ? | si | si | no | no | compactacion del KV int8 y las ranuras al aceptar una hoja (fila 81; arbol_runner_q4.copiar_kv8); en el modelo con --arbol (380 hojas aceptadas en la corrida 579d03f4fa); la placa sin registro de la corrida en COMO_PROBAR, 17-12
-sk101 | principal | ?/- | si | ? | ? | si | si | no | no | la forma del arbol elegida en la placa (--arbol-forma, fila 81 etapa B; arbol_runner_q4.py); en el modelo con --arbol-forma; sin contrato // PTX-FP (excepcion), 17-12
+sk101 | principal | ?/- | si | ? | ? | si | si | no | no | la forma del arbol elegida en la placa (--arbol-forma, fila 81 etapa B; arbol_runner_q4.py); en el modelo con --arbol-forma; contrato // PTX-FP con lo contado en su PTX (fp32 de la decision de control, a proposito), 17-12
 sk102 | principal | ?/- | si | ? | ? | si | si | no | no | aplica la forma elegida por SK-101 (--arbol-forma, fila 81 etapa B; arbol_runner_q4.py); en el modelo con --arbol-forma, 17-12
 ```
 
@@ -318,7 +318,6 @@ y qué lo cierra. Se borra el renglón en el mismo commit que lo cierra (la prue
 si una excepción ya no hace falta).
 
 ```excepciones
-sin_ptx_fp sk101 | 2026-12-17 | escribir el contrato // PTX-FP de sk101_arbol_forma.cu (leer su PTX: puntajes en punto flotante a proposito o no) y borrar esta linea
 llave_sin_entrada VLLM_Q4_HC_FUSION | 2026-12-07 | archivar sk52bf con VLLM_Q4_HC_FUSION y aplica_fusion (lista de archivo), o darle llave
 llave_sin_entrada VLLM_Q4_QSA_PREFILL_CORTE | 2026-12-07 | parametro de --qsa-prefill-sk (corte 228, medido), no una llave: sale si se vuelve opcion de pruebas_q4
 llave_sin_entrada VLLM_Q4_VERIF_VOLCAR | 2026-12-07 | carpeta de volcado de verif_exacta_q4.py (la pone la herramienta), no una llave de servir: sale si pasa a la tabla de llaves
