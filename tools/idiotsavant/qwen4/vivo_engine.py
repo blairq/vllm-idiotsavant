@@ -354,7 +354,7 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
     env.pop("Q4_BORRADOR_TOKENS", None)
     if a.tokens:
         env["Q4_BORRADOR_TOKENS"] = str(a.tokens)
-    p.anotar(f"tokens       del borrador {a.tokens or 'los del compose (5)'}")
+    p.anotar(f"tokens       del borrador {a.tokens or 'los del compose (7)'}")
     env.pop("Q4_VIVO_MEMORIA_N", None)
     if a.memoria:
         env["Q4_VIVO_MEMORIA_N"] = str(a.memoria)
@@ -661,8 +661,36 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
         a.salida.write_text(json.dumps(rs, ensure_ascii=False, indent=1))
         p.anotar(f"salida       {a.salida}")
     malos = sum(1 for r in rs if r["mal"])
+    malos += not anotar_arbol(p)
     if malos:
-        raise SystemExit(f"{malos} pedidos MAL")
+        raise SystemExit(f"{malos} pedidos o filas MAL")
+
+
+_RESIDUO = re.compile(r"\[Q4 RESIDUO SK-104\][^\n]*")
+
+
+def anotar_arbol(p: Panel) -> bool:
+    """Con el arbol en el engine (DECISIONES 84): del registro del contenedor, la
+    fila ``vivo arbol`` del panel (la ultima linea ``[Q4 VIVO ARBOL]``, contadores
+    por version de la capa desde el arranque, y los errores de la captura), la
+    ultima ``[Q4 RESIDUO SK-104]`` y las compilaciones que el monitor de vLLM vio
+    despues del calentamiento. Sin la linea del arbol (engine sin arbol), nada."""
+    import llave_rapidas_q4
+    import pruebas_q4
+
+    texto = registro_contenedor()
+    if "[Q4 VIVO ARBOL]" not in texto:
+        return True
+    ok, fila = llave_rapidas_q4.revisar_vivo_arbol_texto(texto)
+    p.anotar(fila)
+    residuo = _RESIDUO.findall(texto)
+    p.anotar(f"residuo      {'ok ' if residuo else 'MAL'} lineas {len(residuo)}; "
+             f"{residuo[-1] if residuo else 'sin linea [Q4 RESIDUO SK-104]'}")
+    jit = collections.Counter(m.group(2) for ln in texto.splitlines()
+                              if (m := pruebas_q4._JIT.search(ln)))
+    p.anotar(f"jit          {sum(jit.values())} despues del arranque (una por kernel): "
+             + (", ".join(f"{k} x{v}" for k, v in jit.most_common()) or "-"))
+    return ok and bool(residuo)
 
 
 CAPAS_PRUEBA = candado_gpu.datos() / "t" / "borrador_vivo" / "capas_prueba"
@@ -4328,7 +4356,7 @@ def main() -> None:
                          "2048; Q4_VIVO_MEMORIA y Q4_VIVO_MEMORIA_N del compose)")
     ap.add_argument("--tokens", type=int, choices=range(1, 17), metavar="1..16",
                     help="subir: tokens del borrador (Q4_BORRADOR_TOKENS del compose; "
-                         "sin la opcion, 5)")
+                         "sin la opcion, la del compose: 7 desde el 17-12)")
     ap.add_argument("--captura-minutos", type=float, default=4)
     ap.add_argument("--nivel", type=int, default=1, choices=(1, 2))
     ap.add_argument("--nivel2-minutos", type=float, default=0)
