@@ -1349,6 +1349,42 @@ def test_rutas(vivo_env):
          "con un cuerpo malo); evento anotado")
 
 
+def test_volcar_fallido_deja_la_capa(vivo_env):
+    """``volcar`` only writes to disk: when it fails the API returns the error and
+    does not send the layer back to slot 0 (the other actions still do)."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from vllm.idiotsavant.vivo import rutas
+
+    pedidas = []
+
+    class Motor:
+        async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
+            o = args[0]
+            pedidas.append(dict(o))
+            if o.get("accion") in ("volcar", "tope"):
+                raise RuntimeError("falla de prueba")
+            return [{"rango": r, "antes": {"usar": 1}, "despues": {"usar": 0}}
+                    for r in (0, 1)]
+
+    app = FastAPI()
+    app.state.args = types.SimpleNamespace(api_key="clave", admin_api_key=None)
+    app.state.engine_client = Motor()
+    rutas.registrar(app)
+    c = TestClient(app)
+    h = {"Authorization": "Bearer clave"}
+    r = c.post("/vivo/corrector", headers=h, json={"accion": "volcar"})
+    assert r.status_code == 500, r.text
+    assert [p.get("accion") for p in pedidas] == ["volcar"]
+    pedidas.clear()
+    r = c.post("/vivo/corrector", headers=h, json={"accion": "tope", "tope": 2.0})
+    assert r.status_code == 500, r.text
+    assert [p.get("accion") for p in pedidas] == ["tope", "usar"]
+    fila("vivo volcar ok  volcar fallido: error sin volver a la ranura 0; tope "
+         "fallido: vuelta a la ranura 0")
+
+
 def test_codigo_y_llave():
     import llave_rapidas_q4
     import llaves_q4

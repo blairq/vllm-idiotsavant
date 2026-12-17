@@ -426,10 +426,12 @@ async def _corrector_a_cero(request: Request) -> str:
 
 async def _mandar(request: Request, tipo: str, orden: dict, motivo: str,
                   reg) -> dict:
+    # ``volcar`` solo escribe a disco: si falla, el error y la capa como estaba
+    a_cero = tipo == "corrector" and orden.get("accion") != "volcar"
     try:
         resultados = await _rpc(request, orden)
     except Exception as e:  # noqa: BLE001 - se devuelve el error, no se cae la API
-        vuelta = (await _corrector_a_cero(request)) if tipo == "corrector" else None
+        vuelta = (await _corrector_a_cero(request)) if a_cero else None
         reg.evento("api", tipo, None, None, motivo,
                    {"error": f"{type(e).__name__}: {e}", "vuelta": vuelta})
         raise HTTPException(status_code=500,
@@ -460,7 +462,8 @@ async def _mandar(request: Request, tipo: str, orden: dict, motivo: str,
                        {"rechazo": rechazos[0], "resultados": resultados})
             raise HTTPException(status_code=400, detail=rechazos[0])
         if len({repr(r.get("despues")) for r in resultados}) > 1:
-            vuelta = await _corrector_a_cero(request)
+            vuelta = (await _corrector_a_cero(request) if a_cero
+                      else "volcar: la capa sigue como estaba")
             reg.evento("api", tipo, None, None, motivo,
                        {"error": "rangos distintos", "resultados": resultados,
                         "vuelta": vuelta})
