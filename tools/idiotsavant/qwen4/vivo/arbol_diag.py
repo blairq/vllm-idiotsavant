@@ -72,6 +72,29 @@ def _pc(a: float, b: float) -> str:
     return f"{100.0 * a / b:.1f} % ({int(a)} de {int(b)})" if b else "- (0 de 0)"
 
 
+def con_arbol(fr: dict) -> np.ndarray:
+    """[n] bool: el paso fue con el arbol, como lo cuenta el entrenador (``origenes``,
+    ``hojas_residuo``) y el engine (``pasos_arbol_t``): alguna hoja verificada
+    (``hoja_origen`` no SIN), evaluada (``hoja_eval``) o una posicion de origen BONO.
+    ``hoja_idx`` y ``hoja_tok`` quedan escritos tambien en pasos que fueron por la
+    cadena: no sirven para decidirlo. Un paso con el arbol que eligio la forma solo
+    cadena no tiene hojas y no se distingue de uno sin arbol."""
+    n = len(fr["meta"])
+    if "hoja_origen" not in fr:
+        return np.zeros(n, bool)
+    return ((fr["hoja_origen"] != FMT.HOJA_SIN).any(1)
+            | (fr["hoja_eval"] != 0).any(1)
+            | (fr["origen"] == FMT.ORIGEN_BONO).any(1))
+
+
+def hojas_servidas(fr: dict) -> np.ndarray:
+    """[n, P] bool: hoja servida en el nodo j (``hoja_tok`` >= 0 solo en los pasos
+    con el arbol, ``con_arbol``)."""
+    if "hoja_tok" not in fr:
+        return np.zeros((len(fr["meta"]), P), bool)
+    return (fr["hoja_tok"] >= 0) & con_arbol(fr)[:, None]
+
+
 def p1_cadena(fr: dict, corregido: bool) -> np.ndarray:
     """[n, P] p1 del token de la cadena en cada j con softmax(puntaje / T)."""
     m = fr["meta"]
@@ -112,7 +135,10 @@ def _tramo(x: np.ndarray) -> np.ndarray:
     return np.clip(np.nan_to_num(x * NBC, nan=0.0).astype(np.int64), 0, NBC - 1)
 
 
-def acumular(fr: dict, acc: dict) -> None:
+def acumular(fr: dict, acc: dict, solo_arbol: bool = False) -> None:
+    """Las cuentas por (version, tramo); las hojas solo de los pasos con el arbol
+    (``hojas_servidas``). ``solo_arbol``: solo esos pasos (``--resumen``); los otros
+    se cuentan en ``sin_arbol``."""
     m = fr["meta"]
     n = len(m)
     if n == 0 or "hoja_tok" not in fr:
@@ -128,7 +154,8 @@ def acumular(fr: dict, acc: dict) -> None:
                      (fr["origen"] == FMT.ORIGEN_BONO).argmax(1) - 1, -1)
     tau = np.clip(ns - 1 - hay_bono, 0, None)
     tau = np.minimum(tau, nb)
-    htok = fr["hoja_tok"]
+    arbol = con_arbol(fr)
+    htok = np.where(hojas_servidas(fr), fr["hoja_tok"], -1)
     heval = fr["hoja_eval"].astype(bool)
     tramo = np.minimum(m["tramo"][:, 0].astype(np.int64), len(TRAMOS) - 1)
     (p1s, qh), p1c = p1_cadena(fr, True), p1_cadena(fr, False)
@@ -139,6 +166,11 @@ def acumular(fr: dict, acc: dict) -> None:
             if not sel.any():
                 continue
             a = acc[(int(v), int(t))]
+            if solo_arbol:
+                a["sin_arbol"] += int((sel & ~arbol).sum())
+                sel = sel & arbol
+                if not sel.any():
+                    continue
             a["filas"] += int(sel.sum())
             a["nb_corto"] += int((sel & (nb < P)).sum())
             for fila in np.nonzero(sel)[0]:
@@ -222,7 +254,10 @@ def informe(acc: dict, nombre: str, resumen: bool = False) -> None:
         pre = f"{nombre} v{v} {TRAMOS[t]}"
         if resumen:
             ll = a["llega_0"]
-            _fila(f"resumen {pre}: pasos {n}, tok/paso "
+            _fila(f"resumen {pre}: solo pasos con el arbol (alguna hoja verificada, "
+                  f"evaluada o aceptada; sin arbol, dejados, {a['sin_arbol']}; los de "
+                  f"forma solo cadena no se distinguen y quedan afuera): pasos {n}, "
+                  f"tok/paso "
                   f"{a['emitidos'] / max(n, 1):.3f}; solo cadena "
                   f"{_pc(a['forma'].get((), 0), n)}; hoja en j0 "
                   f"{_pc(a['hoja_en_0'], n)}; j0 cadena {_pc(a['cadena_0'], ll)}, "
@@ -557,7 +592,7 @@ def filas_politicas(fr: dict, tramo_sel: int) -> dict | None:
     if not len(m) or "hoja_tok" not in fr:
         return None
     ns = m["ns"].astype(np.int64)
-    hojas = fr["hoja_tok"] >= 0
+    hojas = hojas_servidas(fr)
     nb_cap = np.minimum(m["nb"].astype(np.int64), P)
     nb = np.minimum(nb_cap, P - hojas.sum(1))
     bono = fr["hoja_origen"] == FMT.HOJA_BONO
@@ -939,6 +974,32 @@ def valor_politicas(AQ, d: dict, nombre: str, tramo_nom: str, etiqueta: str) -> 
 TAUS = (0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1)
 
 
+def posiciones_cadena(fr: dict, G: float = CV.G_DEFECTO) -> dict | None:
+    """Las posiciones verificadas del grupo vivo con T > 0 (``CV.posiciones``) de
+    la cadena: fuera las de origen BONO (la fila de la hoja aceptada) y los nodos que
+    no existen en la forma servida (la cadena tiene P - hojas servidas, solo en los
+    pasos con el arbol; la captura escribe nb = P). ``{"pos", "real", "arbol",
+    "sin_pedido"}``: ``real`` 1.0 si la propuesta de la cadena en j se acepto (j <
+    ns - 1 - hoja aceptada: el rescate por la hoja no es de la cadena), ``arbol`` el
+    paso fue con el arbol (``con_arbol``). None sin posiciones."""
+    d = CV.juntar([fr])
+    pos, sin_pedido = CV.posiciones(d, G)
+    if not len(pos.get("p", ())):
+        return None
+    m = d["meta"]
+    bono = (d["hoja_origen"] == FMT.HOJA_BONO).any(1) if "hoja_origen" in d \
+        else np.zeros(len(m), bool)
+    tau_fila = m["ns"].astype(np.int64) - 1 - bono
+    nh = hojas_servidas(d).sum(1)
+    cad = (pos["origen"] != FMT.ORIGEN_BONO) & (pos["j"] < P - nh[pos["fila"]])
+    pos = {k: v[cad] for k, v in pos.items()}
+    if not len(pos["p"]):
+        return None
+    return {"pos": pos,
+            "real": (pos["j"] < tau_fila[pos["fila"]]).astype(np.float64),
+            "arbol": con_arbol(d)[pos["fila"]], "sin_pedido": sin_pedido}
+
+
 def _posiciones_tau(fr: dict, taus) -> dict | None:
     """Por posicion verificada del grupo vivo con T > 0 (``CV.posiciones``) de la
     cadena (fuera las filas de la hoja aceptada): version, tramo, j, pedido, la
@@ -950,20 +1011,12 @@ def _posiciones_tau(fr: dict, taus) -> dict | None:
     (por token), la p del primero del borrador (el de mayor q servida), la
     aceptacion servida (tau registrada) y el puesto en el orden del borrador del
     argmax de p entre los 16 (0 si no es seguro que sea el del vocabulario: max p
-    de los 16 < 1 - sum p)."""
-    d = CV.juntar([fr])
-    pos, _ = CV.posiciones(d)
-    if not len(pos.get("p", ())):
+    de los 16 < 1 - sum p). ``arbol``: la posicion es de un paso con el arbol
+    (``con_arbol``)."""
+    x = posiciones_cadena(fr)
+    if x is None:
         return None
-    m = d["meta"]
-    bono = (d["hoja_origen"] == FMT.HOJA_BONO).any(1) if "hoja_origen" in d \
-        else np.zeros(len(m), bool)
-    tau_fila = m["ns"].astype(np.int64) - 1 - bono
-    nh = (d["hoja_tok"] >= 0).sum(1) if "hoja_tok" in d else np.zeros(len(m), int)
-    cad = (pos["origen"] != FMT.ORIGEN_BONO) & (pos["j"] < P - nh[pos["fila"]])
-    pos = {k: v[cad] for k, v in pos.items()}
-    if not len(pos["p"]):
-        return None
+    pos = x["pos"]
     g = pos["g_serv"].astype(np.float32)
     acc = np.stack([CV.aceptacion({**pos, "tau": np.full(len(pos["tau"]), t,
                                                           np.float32)}, g)
@@ -982,7 +1035,7 @@ def _posiciones_tau(fr: dict, taus) -> dict | None:
     return {"version": pos["version"].astype(np.int64),
             "tramo": pos["tramo"].astype(np.int64),
             "j": pos["j"].astype(np.int64), "pedido": pos["pedido"],
-            "acc": acc, "real": (pos["j"] < tau_fila[pos["fila"]]).astype(np.float64),
+            "acc": acc, "real": x["real"], "arbol": x["arbol"],
             "tau_reg": pos["tau"].astype(np.float64),
             "suma_p": suma, "p_primero": p_orden[:, 0],
             "servida": CV.aceptacion(pos, g),
@@ -1008,12 +1061,16 @@ def techo(raiz: pathlib.Path) -> int:
         _fila(f"{raiz.name} techo MAL sin posiciones verificadas con T > 0")
         return 1
     d = {k: np.concatenate([p[k] for p in partes]) for k in partes[0]}
+    sin_arbol = int((~d["arbol"]).sum())
+    d = {k: v[d["arbol"]] for k, v in d.items()}
     _fila(f"{raiz.name} techo: {len(d['j'])} posiciones verificadas de la cadena con "
-          f"T > 0; sum p en los 16 = lo maximo que da cualquier q sobre esos 16 "
-          f"(reordenar, lo que puede aprender una capa); 1 - sum p = lo que queda "
-          f"fuera de ellos (ninguna correccion de los 16 lo alcanza); el argmax de p "
-          f"cuenta como entre los 16 solo si su p supera 1 - sum p (si no, "
-          f"'sin saber')")
+          f"T > 0, solo de pasos con el arbol (alguna hoja verificada, evaluada o "
+          f"aceptada; de pasos sin arbol, dejadas, {sin_arbol}; los de forma solo "
+          f"cadena no se distinguen y quedan afuera); sum p en los 16 = lo maximo "
+          f"que da cualquier q sobre esos 16 (reordenar, lo que puede aprender una "
+          f"capa); 1 - sum p = lo que queda fuera de ellos (ninguna correccion de "
+          f"los 16 lo alcanza); el argmax de p cuenta como entre los 16 solo si su "
+          f"p supera 1 - sum p (si no, 'sin saber')")
     for v in np.unique(d["version"]):
         for t in np.unique(d["tramo"]):
             sel = (d["version"] == v) & (d["tramo"] == t)
@@ -1293,7 +1350,7 @@ def main(argv: list[str] | None = None) -> int:
             if "hoja_tok" not in fr:
                 sin_arbol += 1
                 continue
-            acumular(fr, acc)
+            acumular(fr, acc, solo_arbol=a.resumen)
         _fila(f"{raiz.name} fragmentos {len(frs)} (sin campos del arbol "
               f"{sin_arbol})")
         informe(acc, raiz.name, a.resumen)

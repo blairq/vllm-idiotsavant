@@ -289,6 +289,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "vivo_corrector_vivo": Herramienta("vivo/corrector_vivo.py", False,
                                        "borrador vivo: entrenador en vivo de la "
                                        "capa correctora (CPU; carga por HTTP)"),
+    "vivo_corrector_ablacion": Herramienta("vivo/corrector_ablacion.py", False,
+                                           "borrador vivo: ablacion por senal de la "
+                                           "capa correctora sobre una captura (CPU)"),
 }
 
 

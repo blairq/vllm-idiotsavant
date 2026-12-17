@@ -97,7 +97,7 @@ import numpy as np  # noqa: E402
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from vivo import borrador as B  # noqa: E402
-from vivo.reproducir import dif_pareada  # noqa: E402
+from vivo.reproducir import _t975, dif_pareada  # noqa: E402
 
 # indices de ``tramo`` en la captura (``vllm/idiotsavant/vivo/opciones.TRAMOS``)
 TRAMOS = ("pensamiento", "respuesta", "herramienta")
@@ -1334,6 +1334,10 @@ class Ciclo:
         # hojas evaluadas por la regla del residuo (``hojas_residuo``), por version
         # y por si la capa cambio el orden de los dos primeros: desde el arranque
         self.hojas: dict = collections.defaultdict(collections.Counter)
+        # neto contra la version 0 (``neto_sumas``): por (version, tramo), {pedido:
+        # [suma, posiciones]} de la esperada con la g capturada (en cero en la
+        # version 0), desde el arranque
+        self.netos: dict = collections.defaultdict(dict)
         # ``--referencia``: la capa contra la que el diagnostico da la diferencia
         self.ref = (FMT.leer_pesos(pathlib.Path(a.referencia).read_bytes())["pesos"]
                     if a.referencia and servidor is None else None)
@@ -1420,6 +1424,7 @@ class Ciclo:
         for f in frs:
             jf = juntar([f])
             pos, sp = posiciones(jf, self.G)
+            self._sumar_neto(pos)
             for k_, v_ in origenes(jf).items():
                 self.origenes[k_] += v_
             for k_, c_ in hojas_residuo(jf, pos).items():
@@ -1455,6 +1460,36 @@ class Ciclo:
                 self.colas.pop(0)
                 self.filas_cola.pop(0)
         return nuevas
+
+    def _sumar_neto(self, pos: dict) -> None:
+        """Suma a ``netos`` las posiciones de un fragmento: la esperada con la g
+        capturada (la de la version servida en ese paso; en cero en la version 0)."""
+        M = len(pos.get("p", ()))
+        if not M:
+            return
+        ver = np.asarray(pos["version"]).astype(np.int64)
+        g = np.where((ver == 0)[:, None], np.float32(0.0),
+                     pos["g_serv"].astype(np.float32))
+        e = _por_partes(pos, g.astype(np.float32))
+        tr = np.asarray(pos["tramo"]).astype(np.int64)
+        for v in np.unique(ver):
+            for t in np.unique(tr):
+                m_ = (ver == v) & (tr == t)
+                if not m_.any():
+                    continue
+                d = self.netos[(int(v), int(t))]
+                for p_, (s_, n_) in sumas_por_pedido(e[m_], pos["pedido"][m_]).items():
+                    x = d.setdefault(p_, [0.0, 0])
+                    x[0] += s_
+                    x[1] += n_
+
+    def neto(self, v: int) -> dict[str, dict] | None:
+        """Por tramo: la version ``v`` con su capa contra la version 0 sin capa
+        (``neto_sumas``), con todo lo leido desde el arranque; None con v = 0."""
+        if not v:
+            return None
+        return {t: neto_sumas(self.netos.get((v, i), {}), self.netos.get((0, i), {}))
+                for i, t in enumerate(TRAMOS)}
 
     def _comparar(self, w: dict, Pa: dict, a_srv: np.ndarray) -> dict:
         a_w = aceptacion(Pa, g_de(w, Pa))
@@ -1757,6 +1792,10 @@ class Ciclo:
 
     def _fin(self, r: dict, t0: float) -> dict:
         r["version"] = self.version_serv
+        # en vivo (fuera de linea la version servida es la de la simulacion, no la
+        # de la captura)
+        r["neto"] = (self.neto(self.version_serv) if self.servidor is not None
+                     else None)
         r["segundos"] = round(time.time() - t0, 1)
         self.historia.append(r)
         d = r.get("dif") or {}
@@ -1796,6 +1835,7 @@ class Ciclo:
             + (f"; grande (oculta {gr['oculta']}) {gr['aceptacion']:.4f}"
                if gr else "")
             + (_texto_cruda(r["cruda"]) if r.get("cruda") else "")
+            + (f"; {texto_neto(r['neto'], r['version'])}" if r.get("neto") else "")
             + ("; estimacion PROVISIONAL (apartado del final de cada pedido, sin "
                "capa en servicio: sobrestima)" if r.get("provisional")
                and r.get("entrenado") else "")
@@ -2169,17 +2209,82 @@ def _corr_por_pedido(a: np.ndarray, b: np.ndarray, pedido: np.ndarray
     return float(np.corrcoef(ma, mb)[0, 1]), int(len(u))
 
 
+def sumas_por_pedido(x: np.ndarray, pedido: np.ndarray
+                     ) -> dict[int, tuple[float, int]]:
+    """{pedido: (suma de ``x``, posiciones)}."""
+    u, inv = np.unique(pedido, return_inverse=True)
+    s = np.bincount(inv, np.asarray(x, np.float64), len(u))
+    n = np.bincount(inv, minlength=len(u))
+    return {int(p): (float(a), int(b)) for p, a, b in zip(u, s, n, strict=True)}
+
+
+def _media_agrupada(sumas: dict[int, tuple[float, int]]
+                    ) -> tuple[float, float, int, int]:
+    """(media, error agrupado por pedido con G / (G - 1), pedidos, posiciones)."""
+    s = np.array([v[0] for v in sumas.values()], np.float64)
+    n = np.array([v[1] for v in sumas.values()], np.float64)
+    N, G = float(n.sum()), len(s)
+    if not N:
+        return math.nan, math.inf, 0, 0
+    mu = float(s.sum() / N)
+    se = (float(np.sqrt(((s - mu * n) ** 2).sum() * G / (G - 1)) / N) if G > 1
+          else math.inf)
+    return mu, se, G, int(N)
+
+
+def neto_sumas(con: dict[int, tuple[float, int]], sin: dict[int, tuple[float, int]]
+               ) -> dict:
+    """Diferencia SIN aparear de medias (``con`` - ``sin``, posiciones distintas) con
+    IC95: errores agrupados por pedido de cada lado sumados en cuadratura y t de
+    Student con min(G) - 1 grados."""
+    ma, sa, ga, na = _media_agrupada(con)
+    mb, sb, gb, nb = _media_agrupada(sin)
+    out = {"con": ma, "sin": mb, "pedidos": (ga, gb), "posiciones": (na, nb),
+           "dif": None, "ic95": None}
+    if na and nb:
+        dif = ma - mb
+        z = _t975(min(ga, gb) - 1)
+        se = math.sqrt(sa ** 2 + sb ** 2)
+        out["dif"] = dif
+        out["ic95"] = ([dif - z * se, dif + z * se] if math.isfinite(z * se)
+                       else None)
+    return out
+
+
+def texto_neto(netos: dict[str, dict], v: int) -> str:
+    """La parte de una fila con el neto contra la version 0 por tramo."""
+    partes = []
+    for t, x in netos.items():
+        if x["dif"] is None:
+            partes.append(f"{t} sin posiciones de "
+                          + ("la v0" if not x["posiciones"][1] else f"la v{v}"))
+            continue
+        ic = x["ic95"]
+        partes.append(
+            f"{t} {x['sin']:.4f} ({x['posiciones'][1]} pos, {x['pedidos'][1]} ped) -> "
+            f"{x['con']:.4f} ({x['posiciones'][0]} pos, {x['pedidos'][0]} ped) "
+            f"{x['dif']:+.4f} "
+            + (f"[{ic[0]:+.4f}, {ic[1]:+.4f}]" if ic else "sin intervalo"))
+    return (f"neto contra la version 0 por tramo (esperada sin capa en las posiciones "
+            f"de la v0 -> con la capa en las de la v{v}, sin aparear: otras "
+            f"posiciones y otros pedidos; IC95 por pedido): " + "; ".join(partes))
+
+
 def contraste(pos: dict) -> list[dict]:
     """En las mismas posiciones verificadas, por version servida y por tramo (y
     todos los tramos): aceptacion REAL del engine (la propuesta j aceptada: j <
-    ns - 1), ESPERADA con la capa servida (la g capturada, ya recortada) y
-    ESPERADA en cero; sesgo esperada(servida) - real y ganancia esperada(servida)
-    - esperada(cero), con IC95 por pedido, y la correlacion por pedido entre
-    esperada(servida) y real. ``por_posicion``: lo mismo en cada posicion j de la
+    ns - 1, o ``pos["real"]`` si viene: con el arbol, la de la cadena sin el
+    rescate por la hoja), ESPERADA con la capa servida (la g capturada, ya
+    recortada) y ESPERADA en cero; sesgo esperada(servida) - real y ganancia
+    esperada(servida) - esperada(cero), con IC95 por pedido, y la correlacion por
+    pedido entre esperada(servida) y real; ``neto`` (version > 0): esperada con la
+    capa en sus posiciones contra esperada en cero en las de la version 0 del mismo
+    tramo (``neto_sumas``). ``por_posicion``: lo mismo en cada posicion j de la
     propuesta (la aceptacion de j dado que se llego a j), con la ganancia apareada
     por pedido."""
     jj = pos["j"].astype(np.int64)
-    real = (jj < pos["ns"].astype(np.int64) - 1).astype(np.float64)
+    real = (np.asarray(pos["real"], np.float64) if "real" in pos else
+            (jj < pos["ns"].astype(np.int64) - 1).astype(np.float64))
     e_srv = _por_partes(pos, pos["g_serv"].astype(np.float32)).astype(np.float64)
     e_cero = _por_partes(pos, np.zeros((len(real), K), np.float32)).astype(
         np.float64)
@@ -2197,7 +2302,12 @@ def contraste(pos: dict) -> list[dict]:
             if not m.any():
                 continue
             rho, n_ped = _corr_por_pedido(e_srv[m], real[m], ped[m])
+            m0 = (ver == 0) & (True if t is None else tr == t)
+            neto = (neto_sumas(sumas_por_pedido(e_srv[m], ped[m]),
+                               sumas_por_pedido(e_cero[m0], ped[m0]))
+                    if v != 0 else None)
             out.append({
+                "neto": neto,
                 "version": int(v), "tramo": nombre, "posiciones": int(m.sum()),
                 "pedidos": n_ped, "real": float(real[m].mean()),
                 "esperada_servida": float(e_srv[m].mean()),
@@ -2219,7 +2329,12 @@ def contraste(pos: dict) -> list[dict]:
 
 def contrastar(a, salida: pathlib.Path) -> list[dict]:
     """``--contrastar DIR``: ``contraste`` sobre todos los fragmentos de una
-    carpeta de captura (sin el campo h), una fila por version y tramo."""
+    carpeta de captura (sin el campo h), una fila por version y tramo. Las
+    posiciones y la aceptacion real son las de la cadena (``arbol_diag.
+    posiciones_cadena``: con el arbol, fuera las filas de la hoja aceptada y el
+    rescate por la hoja no cuenta como aceptacion de la cadena)."""
+    from vivo import arbol_diag as AD
+
     lector = Lector(pathlib.Path(a.contrastar))
     bloques, sin_pedido = [], 0
     while True:
@@ -2227,13 +2342,17 @@ def contrastar(a, salida: pathlib.Path) -> list[dict]:
         if not frs:
             break
         for fr in frs:
-            p_, sp = posiciones(juntar([{k: v for k, v in fr.items()
-                                         if k != FMT.CAMPO_H}]), a.G)
-            bloques.append(p_)
-            sin_pedido += sp
+            x = AD.posiciones_cadena({k: v for k, v in fr.items()
+                                      if k != FMT.CAMPO_H}, a.G)
+            if x is None:
+                continue
+            bloques.append({**x["pos"], "real": x["real"]})
+            sin_pedido += x["sin_pedido"]
     pos = concatenar(bloques)
     _fila(f"contraste {a.contrastar}: {len(pos.get('p', ()))} posiciones "
-          f"verificadas con pedido; dejadas por pedido -1 {sin_pedido}; fragmentos "
+          f"verificadas de la cadena con pedido (con el arbol: sin las filas de la "
+          f"hoja aceptada; real = la propuesta de la cadena aceptada, el rescate por "
+          f"la hoja no cuenta); dejadas por pedido -1 {sin_pedido}; fragmentos "
           f"salteados {lector.salteados}")
     if not len(pos.get("p", ())):
         raise SystemExit(2)
@@ -2249,7 +2368,9 @@ def contrastar(a, salida: pathlib.Path) -> list[dict]:
               f"{r['esperada_servida']:.4f}, esperada cero {r['esperada_cero']:.4f}; "
               f"sesgo (esperada servida - real) {ic(r['sesgo'])}; ganancia "
               f"(servida - cero) {ic(r['ganancia'])}; correlacion por pedido "
-              f"esperada-real {rho}")
+              f"esperada-real {rho}"
+              + (f"; {texto_neto({r['tramo']: r['neto']}, r['version'])}"
+                 if r.get("neto") else ""))
         _fila(f"contraste v{r['version']} {r['tramo']} por posicion, solo pedidos "
               f"enteros de la version ({r['pedidos_enteros']}; posiciones, real, "
               f"esperada cero -> servida, ganancia con IC95 por pedido): "

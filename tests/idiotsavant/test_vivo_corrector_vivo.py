@@ -1859,3 +1859,209 @@ def test_disk_rows_for_the_shutdown_check(tmp_path):
     FMT.escribir_fragmento(tmp_path, 2, _fragment(5, 2, True, 10))
     assert vivo_engine._filas_en_disco(tmp_path) == (8, 2, 0)
     assert vivo_engine._filas_en_disco(tmp_path / "no") == (0, 0, 0)
+
+
+# --- ``--contrastar`` with the tree and the net against version 0 -------------------
+
+
+def _with_tree(fr: dict, bono_rows: np.ndarray) -> dict:
+    """Adds the tree fields: in ``bono_rows`` (ns >= 2) the leaf at j0 = ns - 2 was
+    accepted (``hoja_origen`` BONO at j0, ``origen`` BONO at j0 + 1); elsewhere
+    nothing went by the tree."""
+    n = len(fr["meta"])
+    z = np.zeros
+    t = {"hoja_idx": np.full((n, P), -1, np.int8),
+         "hoja_tok": np.full((n, P), -1, np.int32),
+         "hoja_origen": z((n, P), np.uint8), "hoja_eval": z((n, P), np.uint8),
+         "origen": z((n, P), np.uint8), "lp_hoja": z((n, P, K), np.float32),
+         "s_hoja": z((n, P, K), np.float32), "x_hoja": z((n, P, K, D), np.float16),
+         "g_hoja": z((n, P, K), np.float16), FMT.CAMPO_IDX_CADENA: z((n, P), np.int8)}
+    ns = fr["meta"]["ns"].astype(np.int64)
+    for r in bono_rows:
+        j0 = int(ns[r]) - 2
+        t["hoja_origen"][r, j0] = FMT.HOJA_BONO
+        t["hoja_eval"][r, j0] = 1
+        t["hoja_tok"][r, j0] = 101
+        t["hoja_idx"][r, j0] = 1
+        t["origen"][r, j0 + 1] = FMT.ORIGEN_BONO
+    return {**fr, **t}
+
+
+def test_contrast_real_counts_the_chain_and_net_against_v0(tmp_path, capsys):
+    """``--contrastar`` with the tree: a step whose leaf was accepted at j0 has its
+    chain rejected at j0 (real 0 there, the rescue is the leaf's), the leaf row at
+    j0 + 1 is out, and a tree step's chain is P - 1 nodes. Each version > 0 also
+    has the net against version 0: its expected acceptance with the captured g on
+    its positions minus the expected one without layer on the positions of v0."""
+    fr = _fragment(100, 53, True, 0)
+    rng = np.random.default_rng(3)
+    fr["meta"]["ns"] = rng.integers(2, P + 1, 100)
+    fr["meta"]["pedido"] = np.arange(100) // 10
+    fr["meta"]["version"] = np.where(np.arange(100) < 50, 0, 4)
+    fr["g"][50:, :, 0] = 1.5
+    bono = np.arange(0, 100, 3)
+    FMT.escribir_fragmento(tmp_path / "src", 1, _with_tree(fr, bono))
+    filas = CV.main(["--contrastar", str(tmp_path / "src"), "--salida",
+                     str(tmp_path / "o"), "--prioridad", "0"])
+    out = {(r["version"], r["tramo"]): r for r in filas}
+    ns = fr["meta"]["ns"].astype(np.int64)
+    es_b = np.isin(np.arange(100), bono)
+    n_pos = np.where(es_b, np.minimum(ns - 1, P - 1), ns)
+    n_real = np.where(es_b, ns - 2, ns - 1)
+    for v, rows in ((0, slice(0, 50)), (4, slice(50, 100))):
+        r = out[(v, "todos")]
+        assert r["posiciones"] == n_pos[rows].sum()
+        assert r["real"] == pytest.approx(n_real[rows].sum() / n_pos[rows].sum())
+    pos, _ = CV.posiciones(CV.juntar(CV.Lector(tmp_path / "src").nuevos()))
+    keep = (pos["origen"] != FMT.ORIGEN_BONO) & ~(
+        es_b[pos["fila"]] & (pos["j"] >= P - 1))
+    pos = CV._tomar(pos, keep)
+    for t in ("todos", *CV.TRAMOS):
+        m4 = (pos["version"] == 4) & (True if t == "todos"
+                                      else pos["tramo"] == CV.TRAMOS.index(t))
+        m0 = (pos["version"] == 0) & (True if t == "todos"
+                                      else pos["tramo"] == CV.TRAMOS.index(t))
+        a4, a0 = CV._tomar(pos, m4), CV._tomar(pos, m0)
+        e4 = CV.aceptacion(a4, a4["g_serv"].astype(np.float32)).mean()
+        e0 = CV.aceptacion(a0, np.zeros((m0.sum(), K), np.float32)).mean()
+        n = out[(4, t)]["neto"]
+        assert n["dif"] == pytest.approx(e4 - e0, rel=1e-6)
+        assert n["ic95"][0] < n["dif"] < n["ic95"][1]
+        assert n["posiciones"] == (int(m4.sum()), int(m0.sum()))
+        assert out[(0, t)]["neto"] is None
+    txt = capsys.readouterr().out
+    assert "el rescate por la hoja no cuenta" in txt
+    assert "contraste v4 todos:" in txt and "neto contra la version 0 por tramo" in txt
+
+
+def test_net_sums_by_hand():
+    """Unpaired difference of means with the per-request clustered errors of each
+    side added in quadrature; without positions on a side, no difference."""
+    con = {1: (3.0, 4), 2: (1.0, 2)}
+    sin = {5: (1.0, 2), 6: (2.0, 4), 7: (0.5, 2)}
+    x = CV.neto_sumas(con, sin)
+    mu_a, mu_b = 4.0 / 6, 3.5 / 8
+    se_a = np.sqrt(((3 - mu_a * 4) ** 2 + (1 - mu_a * 2) ** 2) * 2) / 6
+    se_b = np.sqrt(((1 - mu_b * 2) ** 2 + (2 - mu_b * 4) ** 2
+                    + (0.5 - mu_b * 2) ** 2) * 1.5) / 8
+    assert x["dif"] == pytest.approx(mu_a - mu_b)
+    half = 12.706 * np.sqrt(se_a ** 2 + se_b ** 2)
+    assert x["ic95"] == pytest.approx([mu_a - mu_b - half, mu_a - mu_b + half])
+    assert CV.neto_sumas(con, {})["dif"] is None
+
+
+def test_cycle_row_has_the_net_against_v0(tmp_path, engine, capsys):
+    """The live cycle row has, per segment, the served version with its captured g
+    on its positions against version 0 without layer on its own, with everything
+    read since the start."""
+    FMT.escribir_pesos(tmp_path / "v7.safetensors", FMT.cero(9), 7)
+    engine.corrector = {"usar": 2, "ranuras": {"2": {
+        "version": 7, "archivo": str(tmp_path / "v7.safetensors")}}}
+    src = tmp_path / "frag"
+    for i in range(3):
+        fr = _fragment(1000, 20 + i, True, 100 * i)
+        if i:
+            fr["meta"]["version"] = 7
+            fr["g"][..., 0] = 1.0
+        FMT.escribir_fragmento(src, i + 1, fr)
+    a = CV.argumentos(["--salida", str(tmp_path / "out"), "--pasos", "30",
+                       "--lote", "512", "--minimo", "50", "--sin-cargar"])
+    (tmp_path / "out").mkdir()
+    ciclo = CV.Ciclo(a, tmp_path / "out", CV.Servidor(engine.url, [], clave="x"))
+    r = ciclo.correr(ciclo.agregar(CV.Lector(src).nuevos()))
+    pos, _ = CV.posiciones(CV.juntar(CV.Lector(src).nuevos()))
+    for i, t in enumerate(CV.TRAMOS):
+        m7 = (pos["version"] == 7) & (pos["tramo"] == i)
+        m0 = (pos["version"] == 0) & (pos["tramo"] == i)
+        a7, a0 = CV._tomar(pos, m7), CV._tomar(pos, m0)
+        e7 = CV.aceptacion(a7, a7["g_serv"].astype(np.float32)).mean()
+        e0 = CV.aceptacion(a0, np.zeros((m0.sum(), K), np.float32)).mean()
+        assert r["neto"][t]["dif"] == pytest.approx(e7 - e0, rel=1e-5)
+        assert r["neto"][t]["posiciones"] == (int(m7.sum()), int(m0.sum()))
+    out = capsys.readouterr().out
+    assert ("neto contra la version 0 por tramo (esperada sin capa en las "
+            "posiciones de la v0 -> con la capa en las de la v7") in out
+
+
+# --- ablation (``corrector_ablacion``) ----------------------------------------------
+
+from vivo import corrector_ablacion as CA  # noqa: E402
+
+
+def test_ablation_columns_and_filtered_signal(tmp_path):
+    """A variant zeroes exactly its columns (copy); the extra column of (j) is
+    max(log q, -30) / 10 of the draft q after penalties and filters, and 1 where the
+    candidate survives them (top_k 4: 4 survive)."""
+    fr = _fragment(60, 5, True, 0)
+    fr["x"][..., :] = 0.25
+    fr["meta"]["top_k"] = 4
+    pos, _ = _pos(tmp_path, fr)
+    for clave, _n, cero, _e in CA.VARIANTES:
+        x = CA.sin_columnas(pos, cero)["x"]
+        quita = np.isin(np.arange(FMT.D), [FMT.SENALES_VIVO.index(c) for c in cero])
+        assert not x[..., quita].any(), clave
+        assert (x[..., ~quita] == 0.25).all(), clave
+    assert (pos["x"] == 0.25).all()
+    xn = CA.columnas_filtradas(pos)
+    lq = CV.log_q(pos, np.zeros((len(pos["p"]), K), np.float32))
+    assert (xn[..., 1].sum(1) == 4).all()
+    vivo = np.isfinite(lq)
+    np.testing.assert_allclose(xn[..., 0][vivo], np.maximum(lq[vivo], -30) / 10,
+                               rtol=1e-6)
+    assert (xn[..., 0][~vivo] == -3.0).all()
+
+
+def test_ablation_runs_on_a_capture(tmp_path, capsys):
+    """The whole ablation on a capture: only rows served with version >= 9 and
+    positions with draft tau 1 enter (hand count); the parameter-free rows are
+    the expected acceptance by hand on the same held-out positions (raw, q all on
+    the raw first = its p, min_p x 2, tau 0.5, served = captured g); the list
+    carries the signal, so dropping it loses against (a); (a) against itself is 0."""
+    src = tmp_path / "frag"
+    for i in range(4):
+        fr = _fragment(400, 40 + i, True, 100 * i)
+        fr["meta"]["version"] = np.where(np.arange(400) < 40, 8, 9 + i)
+        fr["meta"]["tau"][:20, 3] = 0.5
+        fr["meta"]["tau"][100:130, 1] = 0.5
+        fr["meta"]["min_p"] = 0.05
+        fr["g"][..., 1] = 0.7
+        FMT.escribir_fragmento(src, i + 1, fr)
+    a = CA.argumentos([str(src), "--salida", str(tmp_path / "o"), "--pasos", "150",
+                       "--lote", "1024", "--lr", "0.03", "--prioridad", "0"])
+    r = CA.ablacion(a, tmp_path / "o")
+    out = capsys.readouterr().out
+    # hand count: 4 x 360 rows of v >= 9, 7 verified each, minus the 30 tau 0.5 ones
+    assert r["posiciones"] == 4 * (360 * P - 30)
+    assert r["cuentas"]["filas_version"] == 4 * 360
+    assert r["cuentas"]["filas_tau_otra"] == 4 * 30
+    assert r["cuentas"]["pos_tau_otra"] == 4 * 30
+    pos, _ = CA.cargar(src, 9, 3.0)
+    assert (pos["version"] >= 9).all() and (pos["tau"] == 1).all()
+    _, ap = CV._apartar_pedidos(pos, 0.2)
+    Pa = CV._tomar(pos, ap)
+    z = np.zeros((len(Pa["p"]), K), np.float32)
+    v = r["variantes"]
+    assert v["0"]["aceptacion"] == pytest.approx(CV.aceptacion(Pa, z).mean(),
+                                                 rel=1e-6)
+    assert v["servida"]["aceptacion"] == pytest.approx(
+        CV.aceptacion(Pa, Pa["g_serv"].astype(np.float32)).mean(), rel=1e-6)
+    b = {**Pa, "min_p": np.minimum(Pa["min_p"] * 2, 1).astype(np.float32)}
+    assert v["h x2"]["aceptacion"] == pytest.approx(CV.aceptacion(b, z).mean(),
+                                                    rel=1e-6)
+    b = {**Pa, "tau": np.full(len(Pa["p"]), 0.5, np.float32)}
+    assert v["i tau 0.5"]["aceptacion"] == pytest.approx(CV.aceptacion(b, z).mean(),
+                                                         rel=1e-6)
+    lq = CV.log_q(Pa, z)
+    k = np.argmax(np.where(np.isfinite(lq), lq, -np.inf), 1)
+    assert v["g"]["aceptacion"] == pytest.approx(
+        Pa["p"][np.arange(len(k)), k].astype(np.float64).mean(), rel=1e-6)
+    assert v["a"]["contra_a"]["dif"] == 0.0
+    assert v["d"]["contra_a"]["ic95"][1] < 0, v["d"]
+    assert v["a"]["aceptacion"] > v["0"]["aceptacion"]
+    assert v["0"]["distinto"] == 0.0 and v["0"]["acierta_variante"] is None
+    for clave in ("a", "b", "c", "d", "e", "f", "j", "0", "g", "h x2", "h x4",
+                  "h x8", "i tau 0.5", "i tau 0.7", "servida"):
+        assert f"fila corrector_ablacion ({clave}) " in out, clave
+    assert ("fila corrector_ablacion control (a) reentrenada desde cero contra la "
+            "servida") in out
+    assert (tmp_path / "o" / "ablacion.json").exists()

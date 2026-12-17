@@ -80,6 +80,10 @@ def _tree_fragment(n: int, seed: int, leaf_at_cut: bool = False) -> dict:
         for j in h:
             hoja_tok[r, j] = 101
             hoja_idx[r, j] = 1
+            # every served leaf of a tree step is verified (``_verif_kernel``)
+            if hoja_origen[r, j] != FMT.HOJA_BONO:
+                hoja_origen[r, j] = (FMT.HOJA_FUERA if j <= tau
+                                     else FMT.HOJA_SIN_PADRE)
         lp[r, ns:] = np.nan
     return {
         "meta": meta,
@@ -151,7 +155,7 @@ def test_tau_grid_rows_and_identity(tmp_path, capsys):
     x = AD._posiciones_tau(fr, (1.0,))
     d = AD.CV.juntar([fr])
     pos, _ = AD.CV.posiciones(d)
-    nh = (d["hoja_tok"] >= 0).sum(1)
+    nh = AD.hojas_servidas(d).sum(1)
     cad = (pos["origen"] != FMT.ORIGEN_BONO) & (pos["j"] < P - nh[pos["fila"]])
     ref = AD.CV.aceptacion({k: v[cad] for k, v in pos.items()},
                            pos["g_serv"][cad].astype(np.float32))
@@ -269,6 +273,44 @@ def test_served_leaves_at_the_cut_enter_and_explain_the_control(tmp_path):
     assert not imp.any()
     np.testing.assert_allclose(v - d["ns"],
                                np.where(d["ev"], d["e"], 0.0) - d["ac"], atol=1e-12)
+
+
+def test_leaves_count_only_in_tree_steps(tmp_path, capsys):
+    """The engine leaves ``hoja_idx``/``hoja_tok`` written in steps that went by
+    the chain. A step is a tree step only with a verified, evaluated or accepted
+    leaf: the stale leaves of the other steps do not shorten the chain, ``--resumen``
+    and ``--techo`` keep only tree steps and say how many they left out."""
+    fr = _tree_fragment(400, 3)
+    con = (fr["hoja_origen"] != FMT.HOJA_SIN).any(1)
+    assert con.sum() > 100
+    # stale leaves on every chain step, as the engine leaves them
+    sin = ~con
+    fr["hoja_tok"][sin, 0] = 101
+    fr["hoja_idx"][sin, 0] = 1
+    FMT.escribir_fragmento(tmp_path, 1, fr)
+    back = FMT.leer_fragmento(tmp_path / "000001")
+    back["_numero"] = 1
+    np.testing.assert_array_equal(AD.con_arbol(back), con)
+    hs = AD.hojas_servidas(back)
+    assert not hs[sin].any() and hs[con].any(1).all()
+    x = AD.posiciones_cadena(back)
+    # the chain of a chain step keeps all its verified nodes (j < min(ns, P))
+    ns = np.minimum(back["meta"]["ns"].astype(np.int64), P)
+    filas = x["pos"]["fila"]
+    assert (np.bincount(filas[~con[filas]], minlength=len(ns))[sin] == ns[sin]).all()
+    np.testing.assert_array_equal(x["arbol"], con[filas])
+    assert AD.main([str(tmp_path), "--resumen"]) == 0
+    out = capsys.readouterr().out
+    m = re.search(r"resumen \S+ v0 respuesta: solo pasos con el arbol .*sin arbol, "
+                  r"dejados, (\d+);.*\): pasos (\d+),", out)
+    assert m and int(m.group(1)) == sin.sum() and int(m.group(2)) == con.sum(), out
+    assert AD.main([str(tmp_path), "--techo"]) == 0
+    out = capsys.readouterr().out
+    m = re.search(r"techo: (\d+) posiciones verificadas de la cadena con T > 0, solo "
+                  r"de pasos con el arbol .*de pasos sin arbol, dejadas, (\d+);", out)
+    assert m, out
+    assert int(m.group(1)) == int(x["arbol"].sum())
+    assert int(m.group(2)) == int((~x["arbol"]).sum())
 
 
 def test_value_past_a_fully_accepted_served_chain():
