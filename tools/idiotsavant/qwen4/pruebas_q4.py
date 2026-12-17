@@ -1272,6 +1272,43 @@ def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
     p.prueba = "terminada"
 
 
+TOKENS_PRESUPUESTO = 600
+SEGUNDOS_PRESUPUESTO = 180.0
+MARGEN_PRESUPUESTO = 4  # tokens entre el presupuesto y el cierre del pensamiento
+
+
+def caso_presupuesto(s: Servidor, tk, a, fila: dict) -> None:
+    """``--presupuesto-pensar N``: el prompt de codigo de opencode-corto en greedy con
+    ``thinking_token_budget`` N y ``TOKENS_PRESUPUESTO`` tokens (el servidor con
+    ``--reasoning-parser qwen4``, sin el el presupuesto no se aplica). Va antes de la
+    bateria: la cuenta de pasos por la cadena del engine (cada 2000 pasos, fila
+    ``arbol pasos``) lo incluye. Fila ``presupuesto``: el token del cierre del
+    pensamiento (ok si esta a ``MARGEN_PRESUPUESTO`` de N), tok/paso y la huella
+    completa (``hash_presupuesto_todo``, la compara ``--igual-que``)."""
+    p = s.panel
+    n = a.presupuesto_pensar
+    p.etapa(f"presupuesto {n}", SEGUNDOS_PRESUPUESTO)
+    limite = time.perf_counter() + SEGUNDOS_PRESUPUESTO
+    ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + PEDIDOS["codigo"], "high")
+    r = medido(s, f"presupuesto {n}", ids, TOKENS_PRESUPUESTO, limite,
+               {"thinking_token_budget": n})
+    if r["pp"] is None:
+        p.anotar(f"presupuesto  MAL {n}: sin tiempo")
+        return
+    cierre = tk.convert_tokens_to_ids("</think>")
+    k = r["ids"].index(cierre) if cierre in r["ids"] else None
+    fila["hash_presupuesto"] = huella(r["ids"])
+    fila["tpp_presupuesto"] = round(r["tpp"], 2)
+    guardar_ids(a, fila, "presupuesto", r)
+    ok = k is not None and abs(k - n) <= MARGEN_PRESUPUESTO
+    p.anotar(f"presupuesto  {'ok ' if ok else 'MAL'} greedy, thinking_token_budget {n}:"
+             f" </think> en el token {'-' if k is None else k}  prompt {r['prompt']}"
+             f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}  tg "
+             f"{r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  hash "
+             f"{fila['hash_presupuesto_todo']}")
+    p.prueba = "terminada"
+
+
 def semillas_opencode(n: int) -> list[int]:
     """Las ``n`` semillas fijas de ``--semillas``: la base y, desde ahi, de a 1000."""
     return [SEMILLA_OPENCODE + 1000 * i for i in range(n)]
@@ -2419,7 +2456,7 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     malos: list[str] = []
     perfiles = [f"opencode {p}" for p in PERFILES_OPENCODE]
     casos = ["prosa", "codigo"] + [c for c in ("funcion", "10k", "opencode",
-                                               *perfiles)
+                                               "presupuesto", *perfiles)
                                    if v(fila, _col_hash(c)) or v(ref, _col_hash(c))
                                    or v(fila, f"{_col_hash(c)}_todo")
                                    or v(ref, f"{_col_hash(c)}_todo")]
@@ -2533,6 +2570,10 @@ def parser() -> argparse.ArgumentParser:
                     "semillas fijas (la base y de a 1000); las filas cmp dan la "
                     "media y se suma 'opencode agg' por caso y perfil. 1: lo de "
                     "siempre")
+    ap.add_argument("--presupuesto-pensar", type=int, metavar="N",
+                    help="solo dflash: antes de la bateria, el prompt de codigo en "
+                    "greedy con thinking_token_budget N (fila presupuesto; huella "
+                    "comparada por --igual-que); levanta con --reasoning-parser qwen4")
     ap.add_argument("--plan-agente",
                     help="plan de captura con los pedidos de agente apartados (fila "
                     "'velocidad agente', solo dflash; por defecto "
@@ -2556,6 +2597,9 @@ def revisar_args(ap: argparse.ArgumentParser, a: argparse.Namespace,
         ap.error("--es va con dflash (los otros modos ya van en castellano)")
     if a.muestreo != "greedy" and (a.modo != "dflash" or a.kl):
         ap.error(f"--muestreo {a.muestreo} va con dflash y sin --kl")
+    n = getattr(a, "presupuesto_pensar", None)
+    if n is not None and (a.modo != "dflash" or a.kl or a.agente or n < 1):
+        ap.error("--presupuesto-pensar N va con dflash, sin --kl ni --agente, N >= 1")
     if a.semillas < 1 or (a.semillas > 1 and a.muestreo != "opencode"):
         ap.error("--semillas N va con --muestreo opencode y N >= 1")
     if bool(getattr(a, "banco_apartado", None)) != bool(
@@ -2670,6 +2714,10 @@ def main() -> None:
 
                 extra += pensar_chat.argumentos_servidor()
                 panel.anotar(f"agente       servidor con {' '.join(extra)}")
+            if a.presupuesto_pensar is not None:
+                extra += ("--reasoning-parser", "qwen4")
+                panel.anotar("presupuesto  servidor con --reasoning-parser qwen4 "
+                             f"(thinking_token_budget {a.presupuesto_pensar})")
             if a.jit_detalle:
                 extra += ("--jit-monitor-verbose",)
             if a.autotune:
@@ -2692,6 +2740,8 @@ def main() -> None:
         if a.kl:
             bateria_kl(s, a, kl_datos, fila, datos, config)
         else:
+            if a.presupuesto_pensar is not None:
+                caso_presupuesto(s, tk, a, fila)
             bateria(s, tk, a, fila)
             velocidad_larga(s, a, fila, *largos)
             largos_nuevos(s, a, fila, tk)
@@ -2803,7 +2853,8 @@ def main() -> None:
                 "sello", "hash_prosa_todo", "hash_codigo_todo", "hash_funcion_todo",
                 "hash_10k_todo", "hash_opencode_todo",
                 *(f"{_col_hash(f'opencode {p}')}{s}" for p in PERFILES_OPENCODE
-                  for s in ("", "_todo"))]
+                  for s in ("", "_todo")),
+                "hash_presupuesto", "hash_presupuesto_todo", "tpp_presupuesto"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 
