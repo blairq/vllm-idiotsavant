@@ -117,6 +117,13 @@ def revisar_hoja_unica(log: pathlib.Path, panel) -> None:
                          f"{log}")
 
 
+def revisar_presupuesto(log: pathlib.Path, panel) -> None:
+    """Fila ``llave arbol presupuesto`` (``--arbol-presupuesto``): los dos rangos
+    instalaron el arbol con el presupuesto de pensamiento por camino."""
+    _revisar_diag(log, panel, "arbol presupuesto", "VLLM_Q4_ARBOL_PRESUPUESTO",
+                  "presupuesto de pensamiento por camino")
+
+
 def revisar_espejo(log: pathlib.Path, panel) -> None:
     """Fila ``llave arbol espejo`` (``--arbol-espejo``): lo mismo con el espejo."""
     _revisar_diag(log, panel, "arbol espejo", "VLLM_Q4_ARBOL_ESPEJO",

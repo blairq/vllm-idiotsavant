@@ -404,6 +404,15 @@ LLAVES = (
                 "gdn_sk71", "gdn_suelta_sk71"),
           modos=("dflash",), excluye=("aceptar_coincidencia", "arbol_hojas",
                                       "vivo_captura")),
+    Llave("--arbol-presupuesto", "VLLM_Q4_ARBOL_PRESUPUESTO", "arbol_presupuesto",
+          "servir con VLLM_Q4_ARBOL_PRESUPUESTO=1 (desactivada por defecto; prende "
+          "--arbol-forma): thinking_token_budget en los pasos con arbol, el kernel "
+          "de upstream con el camino de cada fila "
+          "(arbol_runner_q4._instalar_presupuesto); los pedidos con presupuesto ya no "
+          "mandan el paso a la cadena",
+          "llave_arbol_q4.revisar_presupuesto", ("log", "panel"),
+          pide=("arbol_forma", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
+          modos=("dflash",), excluye=("arbol_hojas",)),
     Llave("--topk-sk", "VLLM_Q4_TOPK_SK", "topk_sk",
           "servir con VLLM_Q4_TOPK_SK=1 (desactivada por defecto): el top-k/top-p del "
           "muestreo por SK-103 (grilla ancha, la misma mascara que el Triton de "

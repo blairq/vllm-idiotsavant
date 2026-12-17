@@ -92,6 +92,11 @@ RESIDUO = os.environ.get("VLLM_Q4_ARBOL_RESIDUO", "0") == "1"
 # cadena, la hoja es el segundo candidato por el puntaje antes de los filtros, una
 # propuesta determinista que SK-104 acepta con r(x2) (``hoja_unica_q4``)
 HOJA_UNICA = os.environ.get("VLLM_Q4_ARBOL_HOJA_UNICA", "0") == "1"
+# VLLM_Q4_ARBOL_PRESUPUESTO=1 (``--arbol-presupuesto``, desactivada por defecto):
+# ``thinking_token_budget`` en los pasos con arbol (``_instalar_presupuesto``: el
+# kernel de upstream recibe el camino de cada fila) y esos pasos ya no van por la
+# cadena por el presupuesto
+PRESUPUESTO = os.environ.get("VLLM_Q4_ARBOL_PRESUPUESTO", "0") == "1"
 MIN_MUESTRAS = 32  # propuestas por tramo para recalibrar (si no, el valor inicial)
 COLA = 4  # SK-101 ``medible``: desde este paso f es el promedio de la fila de F
 T = arbol_q4.T
@@ -322,13 +327,14 @@ def _no_elegible(ib) -> str | None:
         # con sorteo: penalidades por rama (``penal_arbol_q4``) y filtros por fila;
         # fuera lo que cuenta posiciones o tokens con la cadena. ``use_logit_bias``
         # cubre logit_bias, allowed_token_ids y min_tokens con tokens de parada.
-        # ``ThinkingBudgetState`` solo tiene ``use_thinking_budget`` con ``enabled``
+        # ``ThinkingBudgetState`` solo tiene ``use_thinking_budget`` con ``enabled``;
+        # con ``PRESUPUESTO`` el presupuesto va por camino (``_instalar_presupuesto``)
         if bool(sm.logit_bias_state.use_logit_bias[idx].any()):
             return "logit_bias"
         if bool((sm.bad_words_state.num_bad_words.np[idx] > 0).any()):
             return "bad_words"
         tb = sm.thinking_budget_state
-        if tb.enabled and bool(tb.use_thinking_budget[idx].any()):
+        if not PRESUPUESTO and tb.enabled and bool(tb.use_thinking_budget[idx].any()):
             return "presupuesto"
         return None
     if bool((sm.sampling_states.temperature.np[idx] != 0).any()):
@@ -1529,6 +1535,8 @@ def instalar() -> None:
             "VLLM_Q4_ARBOL_HOJA_UNICA=1 pide VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1: sin "
             "ella el tramo alto de f queda en el inicial (0,975) y SK-101 no cuelga "
             "nunca la hoja en un nodo con un solo candidato")
+    if PRESUPUESTO and not FORMA:
+        raise ValueError("VLLM_Q4_ARBOL_PRESUPUESTO=1 pide VLLM_Q4_ARBOL_FORMA=1")
     msc.prepare_attn, msc.prepare_inputs = prepare_attn, prepare_inputs
     if CON_HOJAS:
         _instalar_hojas()
@@ -1536,6 +1544,8 @@ def instalar() -> None:
         _instalar_tiempos_cadena()
     if COINCIDENCIA or RESIDUO:
         _instalar_coincidencia()
+    if PRESUPUESTO:
+        _instalar_presupuesto()
     if TIEMPOS:
         _instalar_tiempos_muestreo()
     E.instalado = True
@@ -1548,6 +1558,7 @@ def instalar() -> None:
              f"{' recalibrada cada %d pasos' % INFORME if RECALIBRAR else ''}"
              f"{' sin aceptar (diagnostico)' if SIN_ACEPTAR else ''}"
              f"{' espejo (diagnostico)' if ESPEJO else ''}{coinc}"
+             f"{' y presupuesto de pensamiento por camino' if PRESUPUESTO else ''}"
              if CON_HOJAS else f"ninguna (la cadena){coinc}")
 
 
@@ -1583,6 +1594,46 @@ def _instalar_coincidencia() -> None:
         return None
 
     pn.PenaltiesState.apply_penalties = apply_penalties
+
+
+def caminos_presupuesto(tokens: torch.Tensor, padre: torch.Tensor):
+    """El camino ancla -> fila de cada fila, para el kernel del presupuesto con
+    ``path_len = T``: ``(caminos [R*T, T] int32, profundidad [R*T] int32)``. En las
+    formas del Qwen4 (``arbol_q4.padres_forma``) cada hoja cuelga de la cadena: los
+    ancestros de una fila de profundidad d = padre + 1 son las filas 0..d-1. Lo mismo
+    que ``arbol_borrador.caminos_de_tokens`` con ``bits_ancestros(padre)``."""
+    R, n = tokens.shape
+    prof = (padre[:, :n] + 1).to(torch.int32)
+    k = torch.arange(n, device=tokens.device)
+    p = prof[:, :, None]
+    tok = tokens.to(torch.int32)
+    caminos = torch.where(k < p, tok[:, None, :], 0)
+    caminos = torch.where(k == p, tok[:, :, None], caminos)
+    return caminos.reshape(R * n, n).contiguous(), prof.reshape(-1)
+
+
+def _instalar_presupuesto() -> None:
+    """``PRESUPUESTO``: ``thinking_budget.apply_thinking_budget`` (upstream) toma la
+    posicion local de la fila como profundidad y las filas anteriores como su prefijo
+    (supone cadena). En un paso con arbol de T filas por pedido, cada fila recibe su
+    camino y su profundidad; en cualquier otro paso, upstream sin cambios."""
+    from vllm.v1.worker.gpu.sample import thinking_budget as tb
+
+    aplicar0 = tb.apply_thinking_budget
+
+    def apply_thinking_budget(logits, req_ids, expanded_idx_mapping, budget,
+                              all_token_ids, total_len, input_ids, expanded_local_pos,
+                              *args, **kw):
+        R = req_ids.shape[0]
+        if PRESUPUESTO and E.en_arbol and logits.shape[0] == E.filas == R * T:
+            padre = arbol_q4.placa(logits.device).padre[:R]
+            input_ids, expanded_local_pos = caminos_presupuesto(
+                input_ids.view(R, T), padre)
+            kw["path_len"] = T
+        return aplicar0(logits, req_ids, expanded_idx_mapping, budget, all_token_ids,
+                        total_len, input_ids, expanded_local_pos, *args, **kw)
+
+    tb.apply_thinking_budget = apply_thinking_budget
 
 
 def _instalar_tiempos_muestreo() -> None:
