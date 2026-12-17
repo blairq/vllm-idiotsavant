@@ -366,8 +366,8 @@ def esperada_en_el_corte(fr: dict, tau: np.ndarray, nb: np.ndarray,
 
 
 # medidas por corte de ``esperada_en_el_corte(..., extra)`` (NaN sin corte o sin fila)
-MEDIDAS = ("e_sin_filtro", "otros_vivos", "l1m_filtrada", "l1m_srv", "l1m_cruda",
-           "q1_cruda_filtrada",
+MEDIDAS = ("e_sin_filtro", "e_determinista", "e_determinista_cruda", "otros_vivos",
+           "l1m_filtrada", "l1m_srv", "l1m_cruda", "q1_cruda_filtrada",
            "q1_solo_min_p", "q1_solo_top_k", "q1_solo_top_p", "temp", "min_p",
            "top_k", "tope", "tau_capa", "dg")
 
@@ -434,6 +434,16 @@ def _medir_corte(ex: dict, r_: int, u: int, c: np.ndarray, prim1: int, p_tau: fl
         ex["e_sin_filtro"][r_] = float(np.minimum(q2 / q2.sum(), res / Z).sum())
     else:
         ex["e_sin_filtro"][r_] = 0.0
+    # la hoja determinista (propuesta delta(x2): se acepta con r(x2)): x2 = el
+    # segundo token por puntaje sin filtros, con penalizaciones y la g servida, o por
+    # el puntaje crudo s
+    for k, x in (("e_determinista", q2),
+                 ("e_determinista_cruda",
+                  CV._por_token(c, np.exp(pos["s"][u] - pos["s"][u].max())))):
+        x = x.copy()
+        x[prim1] = 0.0
+        ex[k][r_] = float(res[int(np.argmax(x))] / Z) if Z > 0 and x.max() > 0 \
+            else 0.0
     ex["temp"][r_] = pos["temp"][u]
     ex["min_p"][r_] = pos["min_p"][u]
     ex["top_k"][r_] = pos["top_k"][u]
@@ -681,6 +691,9 @@ def politicas(raiz: pathlib.Path, tramo_nom: str) -> int:
     techo = dict(d, e=np.where(d["mot"] == 4, d["e_sin_filtro"], d["e"]))
     valor_politicas(AQ, techo, f"{raiz.name}", tramo_nom,
                     " techo con la hoja sin filtro donde q1 = 1")
+    det = dict(d, e=np.where(d["mot"] == 4, d["e_determinista"], d["e"]))
+    valor_politicas(AQ, det, f"{raiz.name}", tramo_nom,
+                    " con la hoja determinista donde q1 = 1")
     return 0
 
 
@@ -725,11 +738,17 @@ def corte_q1(d: dict, nombre: str, tramo_nom: str) -> None:
                   + f"; tope {_cuantiles(d['tope'][m])}; tau de la capa "
                   f"{_cuantiles(d['tau_capa'][m])}; g del primero menos g del "
                   f"segundo (nats) {_cuantiles(d['dg'][m])}")
+            m0 = m & (d["tau"] == 0)
             _fila(f"{pre} corte {nom} hoja sin filtro: esperada "
                   f"{np.nanmean(d['e_sin_filtro'][m]):.4f}, con la regla de hoy "
                   f"{np.nanmean(d['e'][m]):.4f}; en j0 "
-                  f"{np.nanmean(d['e_sin_filtro'][m & (d['tau'] == 0)]):.4f} "
-                  f"({int((m & (d['tau'] == 0)).sum())})")
+                  f"{np.nanmean(d['e_sin_filtro'][m0]):.4f} ({int(m0.sum())})")
+            _fila(f"{pre} corte {nom} hoja determinista (segundo por puntaje sin "
+                  f"filtros, aceptada con r(x2)): esperada "
+                  f"{np.nanmean(d['e_determinista'][m]):.4f} (en j0 "
+                  f"{np.nanmean(d['e_determinista'][m0]):.4f}); con el segundo por "
+                  f"el puntaje crudo {np.nanmean(d['e_determinista_cruda'][m]):.4f} "
+                  f"(en j0 {np.nanmean(d['e_determinista_cruda'][m0]):.4f})")
 
 
 def valor_politicas(AQ, d: dict, nombre: str, tramo_nom: str, etiqueta: str) -> None:
@@ -800,10 +819,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--resumen", action="store_true",
                     help="una fila por version y tramo (la del cierre de "
                          "vivo_engine carga)")
-    ap.add_argument("--politicas", default=None, choices=TRAMOS,
-                    help="en ese tramo: f de j0 y j1 por tramo fino de la p1 leida y "
-                         "de la cruda, y el valor fuera de linea de otras politicas "
-                         "de la forma")
+    ap.add_argument("--politicas", action="append", default=[], choices=TRAMOS,
+                    help="en ese tramo (repetible): f de j0 y j1 por tramo fino de la "
+                         "p1 leida y de la cruda, y el valor fuera de linea de otras "
+                         "politicas de la forma")
     a = ap.parse_args(argv)
     malos = 0
     for c in a.carpetas:
@@ -814,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
             malos += 1
             continue
         if a.politicas:
-            malos += politicas(raiz, a.politicas)
+            malos += sum(politicas(raiz, t) for t in a.politicas)
             continue
         acc: dict = collections.defaultdict(
             lambda: collections.defaultdict(float, forma=collections.Counter()))

@@ -108,6 +108,8 @@ def test_policies_run_and_the_control_closes(tmp_path, capsys):
         assert f"politica {nom}: tok/paso esperado" in out, nom
     assert "fino j0 p1 leida por SK-101" in out and "fino j0 p1 cruda" in out
     assert "corte q1 < 1 hoja sin filtro" in out
+    assert "corte q1 < 1 hoja determinista" in out
+    assert "con la hoja determinista donde q1 = 1 politica servida" in out
     assert "techo con la hoja sin filtro donde q1 = 1 politica servida" in out
     m = re.search(r"control: tok/paso emitido real ([0-9.]+), esperado con la "
                   r"servida ([0-9.]+)", out)
