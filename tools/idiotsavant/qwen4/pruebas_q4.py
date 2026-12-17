@@ -1580,7 +1580,7 @@ def borrador_pedido(a, datos: pathlib.Path) -> pathlib.Path | None:
 
 def borrador_con_tap(datos: pathlib.Path, tap: str,
                      origen: pathlib.Path | None = None) -> pathlib.Path:
-    """``datos/t/q4-dflash2-<tap>/`` (con otro ``origen``, ``datos/t/<nombre>-<tap>/``):
+    """``datos/t/dflash2-<tap>/`` (con otro ``origen``, ``datos/t/<nombre>-<tap>/``):
     el borrador DFlash2 tal cual (enlaces a sus archivos) con ``dflash_config.tap_hc =
     tap`` en el config.json. El origen no se toca. Se rehace solo si falta o si cambio
     el config de origen (clave: sha1 del config de origen y el tap, en ``.fuente``)."""
@@ -2324,6 +2324,7 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
         return "" if x is None else str(x)
 
     ok = True
+    malos: list[str] = []
     casos = ["prosa", "codigo"] + [c for c in ("funcion", "10k", "opencode")
                                    if v(fila, f"hash_{c}") or v(ref, f"hash_{c}")
                                    or v(fila, f"hash_{c}_todo")
@@ -2354,13 +2355,17 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
             texto = (f"solo 300 ({falta} no tiene la completa): {a}"
                      + ("" if igual else f" (ref {b})"))
         ok &= igual
+        if not igual:
+            # el resumen dice que hash se esperaba y cual salio
+            malos.append(f"{c} {ta if ta and tb else a} (ref {tb if ta and tb else b})")
         panel.anotar(f"igual-que    {'ok ' if igual else 'MAL'} {c:8s} {texto}")
     na, nb = v(fila, "no_argmax_300"), v(ref, "no_argmax_300")
     ok &= na == nb
     marca = "ok " if ok else "MAL"
     panel.anotar(f"igual-que    {marca} mismas respuestas que la corrida "
                  f"{ref.get('fecha')} ({ref.get('commit')}): {len(casos)} casos; "
-                 f"no_argmax_300 {na}" + ("" if na == nb else f" (ref {nb})"))
+                 f"no_argmax_300 {na}" + ("" if na == nb else f" (ref {nb})")
+                 + (f"; distintos: {', '.join(malos)}" if malos else ""))
     return ok
 
 

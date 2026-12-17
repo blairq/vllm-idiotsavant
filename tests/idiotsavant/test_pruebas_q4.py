@@ -308,7 +308,8 @@ def test_borrador_con_tap(tmp_path):
     import json
 
     datos, origen = _datos_falsos(tmp_path)
-    d = pq.borrador_con_tap(datos, "entrada")
+    # el origen por defecto es el borrador publicado (55c00feb5d): aca el falso
+    d = pq.borrador_con_tap(datos, "entrada", origen)
     assert d == datos / "t" / "q4-dflash2-entrada"
     cfg = json.loads((d / "config.json").read_text())
     assert cfg["dflash_config"] == {"block_size": 8, "tap_hc": "entrada"}
@@ -320,16 +321,16 @@ def test_borrador_con_tap(tmp_path):
     }
     # Sin cambios no se rehace; con el config de origen cambiado, si.
     antes = (d / "config.json").stat().st_mtime_ns
-    assert pq.borrador_con_tap(datos, "entrada") == d
+    assert pq.borrador_con_tap(datos, "entrada", origen) == d
     assert (d / "config.json").stat().st_mtime_ns == antes
     (origen / "config.json").write_text('{"dflash_config": {"block_size": 16}}')
-    pq.borrador_con_tap(datos, "entrada")
+    pq.borrador_con_tap(datos, "entrada", origen)
     assert json.loads((d / "config.json").read_text())["dflash_config"] == {
         "block_size": 16,
         "tap_hc": "entrada",
     }
     with pytest.raises(SystemExit):
-        pq.borrador_con_tap(datos, "nada")
+        pq.borrador_con_tap(datos, "nada", origen)
 
 
 TAP = "(Worker_TP{r} pid=9) INFO 12-06 17:30:00 [model.py:463] [PN179] tap_hc={t}\n"

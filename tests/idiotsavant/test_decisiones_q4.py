@@ -583,7 +583,9 @@ def test_senales_sin_puesto_entre_los_16():
             assert b not in maximos, (n, a, b)
         assert not re.search(r"(\w+) == \1\.max\(|== tl\.max\(", c), n
     # sin camino: ni los buffers ni la funcion; j sale de la grilla, un lanzamiento
-    assert "_caminos" not in ref and "self.lg" not in ref and "self.cam" not in ref
+    # ``self.cam`` como nombre entero: ``self.cambios`` (los cambios de ranura, desde
+    # ca91d4d281) calzaba por subcadena
+    assert "_caminos" not in ref and not re.search(r"self\.(lg|cam)\b", ref)
     prev = cuerpos["senales_prev_kernel"]
     assert not re.search(r"\blg_ptr|\bcam_ptr|\bJ\b", prev)
     assert "j = tl.program_id(1)" in prev
@@ -741,7 +743,10 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
                      _cuerpo(arbol, "propio_qsa"))
     assert re.search(r"if not activo\(\):\n +return None", _cuerpo(arbol, "placa"))
     cache = (q4 / "common" / "qsa_cache.py").read_text()
-    assert cache.count("arbol_q4") == 5
+    # 6 desde 2578fe2951: import y atributo al armar (la linea del atributo lo
+    # nombra dos veces) y la unica rama ``if self.arbol_q4`` con su import y llamada
+    assert cache.count("arbol_q4") == 6
+    assert cache.count("if self.arbol_q4") == 1
     assert "self.arbol_q4 = arbol_q4.activo()" in cache
     assert "        if self.arbol_q4:  # [arbol del Qwen4]" in cache
     # la expansion del arbol es la de siempre mas las lineas declaradas
