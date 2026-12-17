@@ -276,9 +276,10 @@ def revisar_diag_huellas_capas(log: pathlib.Path, panel) -> None:
 
 
 def revisar_diag_huellas_estado(log: pathlib.Path, panel) -> None:
-    """Despues de la bateria: los puntos por capa y el estado de la ventana."""
-    _revisar(revisar_diag_huellas_capas_texto, log, panel,
-             "VLLM_Q4_DIAG_HUELLAS_CAPAS")
+    """Despues de la bateria: los puntos por capa y el estado de la ventana. Solo
+    anota (ok o MAL): es del instrumento y no corta la corrida, que tiene que dejar
+    su fila en pruebas.tsv para ``--igual-que``."""
+    panel.anotar(revisar_diag_huellas_capas_texto(registro_servidor.leer(log))[1])
 
 
 _W8_APAGADO = re.compile(
