@@ -263,8 +263,12 @@ def _validar_corrector(cuerpo: dict) -> dict:
             o["cada"] = _entero(cuerpo["cada"], "cada", 1, 10 ** 6)
         return o
     if accion == "volcar":
-        # la captura liviana de la capa a disco ya (el panel, antes de bajar)
-        return {"tipo": "corrector", "accion": "volcar"}
+        # la captura liviana de la capa a disco ya (el panel, antes de bajar);
+        # ``esperar`` false (el entrenador en vivo): sin frenar el paso ni esperar
+        esperar = cuerpo.get("esperar", True)
+        if not isinstance(esperar, bool):
+            raise ValueError("esperar: va true o false")
+        return {"tipo": "corrector", "accion": "volcar", "esperar": esperar}
     raise ValueError(f"accion {accion!r}: va cargar, usar, tope, descartado, medir "
                      "o volcar")
 

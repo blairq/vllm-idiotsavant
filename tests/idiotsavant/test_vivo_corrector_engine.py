@@ -34,6 +34,9 @@ corrector uses on the CPU:
   closed block -> fragment, through ``CapturaLiviana`` (rank 0), with the walked
   row, neutral sampling parameters, only live-group rows with something verified,
   and a failed write that leaves no ``.parcial`` behind.
+* ``test_flush_without_wait``: ``volcar`` without waiting closes the open block at
+  the next proposal (or in the order when idle), the writer writes on the mark
+  alone, and a mark with nothing pending writes no empty fragment.
 * ``test_light_rejection_hook``: without the full capture, the rejection gives the
   log p of the 16 candidates of each verified draft row, in the capture row of its
   slot's proposal.
@@ -76,8 +79,11 @@ import torch  # noqa: E402
 
 from vllm.idiotsavant.vivo import corrector_formato as F  # noqa: E402
 from vllm.idiotsavant.vivo import opciones  # noqa: E402
-from vllm.idiotsavant.vivo.corrector import Corrector  # noqa: E402
+from vllm.idiotsavant.vivo.corrector import CapturaLiviana, Corrector  # noqa: E402
 from vllm.idiotsavant.vivo.memoria import Memoria  # noqa: E402
+
+# the real writer, before ``_corrector_principal`` stubs it out (run by hand)
+_ESCRITOR = CapturaLiviana._escritor
 
 P, K, NT = F.P, F.K, F.NT
 FILAS = 5           # max_num_reqs = 4 plus the spare row
@@ -550,6 +556,71 @@ def test_light_capture_path(tmp_path, monkeypatch):
     for k in F.CAMPOS:
         assert np.array_equal(back[k], filas[k], equal_nan=True), k
     assert c.resumen()["captura"]["carpeta"] == str(cap.carpeta)
+
+
+def test_flush_without_wait(tmp_path, monkeypatch):
+    """``volcar`` with ``esperar`` false (the live trainer, every round) never blocks
+    the step: with nothing open only the mark goes and the writer writes no empty
+    fragment; while stepping, the next proposal closes the block (the previous step
+    already verified) and queues the mark, and the writer writes exactly the
+    verified rows; idle, the order closes the block itself."""
+    import threading
+
+    from vllm.idiotsavant.vivo import corrector as C
+
+    c = _corrector_principal(tmp_path, monkeypatch, 64)
+    cap = c.cap
+    r = c.orden({"accion": "volcar", "esperar": False})
+    assert r["volcado"]["modo"] == "sin filas abiertas" and r["volcado"]["marca"]
+    assert r["antes"] == r["despues"]
+    cap.cola.put(C._FIN)
+    _ESCRITOR(cap)
+    assert F.fragmentos(cap.carpeta) == []
+
+    _anotar_pasos((c,), 65)
+    assert "rechazo" not in c.orden(_orden_cargar(_pesos(16, 66), 4))
+    spec, vivo, cand, scores = _paso(67)
+    c.aplicar(spec, vivo, cand, scores, 4)
+    idx = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
+    cap.propuesto(spec, vivo, idx, None, None, idx_np=idx.numpy())
+    estado = idx.to(torch.int64).repeat_interleave(P)
+    paso = torch.arange(P).repeat(4)
+    cap.rechazo(torch.randn(4 * P, K), estado, paso,
+                torch.ones(4 * P, dtype=torch.bool))
+    cap.verificado(idx, idx.numpy(), torch.randint(0, V, (4, P + 1),
+                                                   dtype=torch.int32),
+                   torch.tensor([3, 2, 4, 0], dtype=torch.int32),
+                   np.array([10, 12, 11, 13], np.int64), 7, np.array([P] * 4))
+    r = c.orden({"accion": "volcar", "esperar": False})["volcado"]
+    assert (r["modo"], r["filas_abiertas"], r["marca"]) == ("al proximo paso", 4,
+                                                             False)
+    assert cap.cola.empty() and cap.base == 4
+    spec, vivo, cand, scores = _paso(68)
+    c.aplicar(spec, vivo, cand, scores, 4)
+    cap.propuesto(spec, vivo, idx, None, None, idx_np=idx.numpy())
+    assert not cap.volcar_pendiente and cap.base == 4
+    bloque = cap.cola.get_nowait()
+    assert bloque[1] == 4 and cap.cola.get_nowait() == (C._VOLCAR, None)
+    # the mark alone (no _FIN, no full fragment) makes the writer write
+    escrito = threading.Event()
+    cap.cola.put(bloque)
+    cap.cola.put((C._VOLCAR, escrito))
+    hilo = threading.Thread(target=_ESCRITOR, args=(cap,), daemon=True)
+    hilo.start()
+    assert escrito.wait(30)
+    frs = F.fragmentos(cap.carpeta)
+    assert len(frs) == 1
+    pedidos = F.leer_fragmento(frs[0])["meta"]["pedido"].tolist()
+    assert pedidos and set(pedidos) <= {10, 11, 12}
+    cap.cola.put(C._FIN)
+    hilo.join(30)
+    assert len(F.fragmentos(cap.carpeta)) == 1
+
+    monkeypatch.setattr(cap, "ultimo_propuesto", 0.0)
+    r = c.orden({"accion": "volcar", "esperar": False})["volcado"]
+    assert (r["modo"], r["filas_abiertas"], r["marca"]) == ("cerrado", 4, True)
+    assert cap.base == 0 and cap.cola.get_nowait()[1] == 4
+    assert cap.cola.get_nowait() == (C._VOLCAR, None)
 
 
 @pytest.mark.parametrize("kernels,contiguo", [(False, True), (True, True),

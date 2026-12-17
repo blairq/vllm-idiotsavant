@@ -333,6 +333,7 @@ class _Engine:
         self.corrector = {"usar": 0, "ranuras": {}}
         self.posts: list[dict] = []
         self.falla: int | None = None
+        self.falla_volcar: int | None = None
         self.marca_ok = True
         eng = self
 
@@ -354,6 +355,8 @@ class _Engine:
                 n = int(self.headers["Content-Length"])
                 body = json.loads(self.rfile.read(n))
                 eng.posts.append(body)
+                if body.get("accion") == "volcar" and eng.falla_volcar:
+                    return self._reply(eng.falla_volcar, {"error": "no"})
                 if body.get("accion") == "cero":
                     eng.corrector["usar"] = 0
                     return self._reply(200, {
@@ -1605,3 +1608,100 @@ def test_push_rebuilt_and_four_conditions(tmp_path):
     assert r["candidatos"]["con_w"] > 0
     with pytest.raises(SystemExit):
         CV.main(["--empujon", str(src), "--salida", str(tmp_path / "c")])
+
+
+def _live_main(tmp_path, engine, monkeypatch, extra=()):
+    """The live loop (``main`` without ``--fragmentos``) against the fake engine,
+    for about one round: the key is not read from any file."""
+    import vivo_engine
+
+    monkeypatch.setattr(vivo_engine, "clave", lambda: "x")
+    src = tmp_path / "frag"
+    for i in range(3):
+        FMT.escribir_fragmento(src, i + 1, _fragment(1000, 70 + i, True, 100 * i))
+    return CV.main(["--servidor", engine.url, "--raiz", str(src),
+                    "--salida", str(tmp_path / "out"), "--minutos", "0.01",
+                    "--espera", "0.1", "--cada", "2000", "--pasos", "20",
+                    "--lote", "512", "--minimo", "50", "--prioridad", "0",
+                    "--sin-cargar", *extra])
+
+
+def test_live_round_flushes_before_reading_and_survives_errors(
+        tmp_path, engine, monkeypatch, capsys):
+    """Live mode asks the engine for ``volcar`` without waiting at the start of
+    every round, before reading fragments; an engine error does not stop the
+    cycle, which runs on what is on disk and says so in its row."""
+    vistos = []
+    leer = CV.Lector.nuevos
+
+    def nuevos(self, tope=None):
+        vistos.append(sum(p.get("accion") == "volcar" for p in engine.posts))
+        return leer(self, tope)
+
+    monkeypatch.setattr(CV.Lector, "nuevos", nuevos)
+    engine.falla_volcar = 500
+    hist = _live_main(tmp_path, engine, monkeypatch)
+    volcados = [p for p in engine.posts if p.get("accion") == "volcar"]
+    assert vistos and vistos[0] == 1
+    assert volcados[0] == {"accion": "volcar", "esperar": False}
+    assert len(hist) == 1 and hist[0]["volcado"]["error"] == 1
+    assert hist[0]["volcado"]["ultimo_error"] == "500"
+    assert "sin respuesta del engine, el ultimo 500" in capsys.readouterr().out
+
+
+def test_live_round_without_flush_option(tmp_path, engine, monkeypatch):
+    """``--sin-volcar``: the live loop asks for nothing and installs no handler."""
+    import signal as sig
+
+    antes = sig.getsignal(sig.SIGTERM)
+    hist = _live_main(tmp_path, engine, monkeypatch, ["--sin-volcar"])
+    assert not any(p.get("accion") == "volcar" for p in engine.posts)
+    assert len(hist) == 1 and "volcado" not in hist[0]
+    assert sig.getsignal(sig.SIGTERM) is antes
+
+
+def test_exit_signal_flushes_with_wait_and_never_hangs(engine):
+    """SIGTERM/SIGINT: one last ``volcar`` that waits, bounded by its own short
+    timeout (an engine that no longer answers does not hang the exit)."""
+    import time
+
+    with pytest.raises(CV.Salida):
+        CV.al_salir(CV.Servidor(engine.url, [], clave="x"))(15, None)
+    assert engine.posts[-1] == {"accion": "volcar", "esperar": True}
+    muerto = CV.Servidor("http://127.0.0.1:9", [], clave="x")
+    t0 = time.monotonic()
+    with pytest.raises(CV.Salida):
+        CV.al_salir(muerto)(15, None)
+    assert time.monotonic() - t0 < CV.VOLCAR_FINAL_S + 1
+
+
+def test_offline_asks_nothing_and_small_fragments_change_nothing(tmp_path,
+                                                                 monkeypatch):
+    """Offline (``--fragmentos``) never talks to the engine; the same rows cut
+    into fragments of 100 (what frequent flushes leave) give the same cycles as in
+    fragments of 1000."""
+    def sin_engine(*a, **k):
+        raise AssertionError("offline must not build a Servidor")
+
+    monkeypatch.setattr(CV.Servidor, "__init__", sin_engine)
+    todo = [_fragment(1000, 80 + i, True, 100 * i) for i in range(3)]
+    for nombre, paso in (("grandes", 1000), ("chicos", 100)):
+        src = tmp_path / nombre
+        n = 0
+        for fr in todo:
+            for i in range(0, 1000, paso):
+                n += 1
+                FMT.escribir_fragmento(src, n, {k: v[i:i + paso]
+                                                for k, v in fr.items()})
+    hist = {nombre: CV.main(["--fragmentos", str(tmp_path / nombre), "--salida",
+                             str(tmp_path / f"out_{nombre}"), "--cada", "1000",
+                             "--pasos", "50", "--lote", "1024", "--minimo", "50",
+                             "--lr", "0.03", "--prioridad", "0"])
+            for nombre in ("grandes", "chicos")}
+    g, c = hist["grandes"], hist["chicos"]
+    assert len(g) == len(c) == 3
+    for a, b in zip(g, c):
+        assert "volcado" not in a and "volcado" not in b
+        for k in ("filas_nuevas", "verificadas", "apartadas", "decision",
+                  "aceptacion_nueva", "aceptacion_servida"):
+            assert a.get(k) == b.get(k), (k, a.get(k), b.get(k))

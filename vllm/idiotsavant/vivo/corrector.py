@@ -68,7 +68,10 @@ RANURAS = 3          # 0: ceros (g = 0); 1 y 2: de trabajo
 BLOQUE = 2048        # filas de cada uno de los dos bloques de la captura en la placa
 CIERRE_S = 60.0      # un bloque con filas se cierra a lo sumo a este tiempo
 _FIN = object()      # en la cola del escritor: vuelca lo pendiente y termina
-_VOLCAR = object()   # en la cola del escritor (con un Event): vuelca lo pendiente
+_VOLCAR = object()   # en la cola del escritor (con un Event o None): lo pendiente
+# ``volcar`` sin espera: sin una propuesta en este tiempo el engine esta quieto y el
+# bloque abierto se cierra en la orden (no queda nada por verificar)
+QUIETO_S = 1.0
 KD_P = 1 << (K * D - 1).bit_length()   # x de una posicion (K * D) en un bloque
 NPART = 16           # tramos del vocabulario del log sum exp de la captura
 HISTORIA_SERVICIO = 8  # versiones que entraron en servicio en ``capa_historia``
@@ -612,6 +615,9 @@ class Corrector:
                 self.cap.activa, self.cap.cada = m["captura"], m["cada"]
         elif accion == "volcar":
             # solo el rango con la captura; en los otros no hay nada que volcar
+            if self.cap is not None and o.get("esperar") is False:
+                return {"antes": antes, "despues": self.foto(),
+                        "volcado": self.cap.volcar_sin_espera()}
             if self.cap is not None and not self.cap.volcar():
                 return {"rechazo": "volcar: el escritor no termino a tiempo"}
         else:
@@ -921,6 +927,10 @@ class CapturaLiviana:
         self.b = 0                      # bloque en uso
         self.base = 0                   # filas ya tomadas del bloque en uso
         self.abierto = time.monotonic()
+        # ``volcar`` sin espera con el engine andando: el proximo ``propuesto``
+        # cierra el bloque (ya verificado lo anterior) y pide la escritura
+        self.volcar_pendiente = False
+        self.ultimo_propuesto = 0.0
         self.cola: queue.Queue = queue.Queue(maxsize=4)
         self.filas = 0
         self.filas_sin_pedido = 0      # guardadas con pedido -1 (fuera de ``datos``)
@@ -976,9 +986,14 @@ class CapturaLiviana:
                 raise ValueError("captura: propuesto sin idx_np en la placa")
             idx_np = idx.numpy()
         idx_np = np.asarray(idx_np)[:n]
-        if (self.base + n > self.BL
+        self.ultimo_propuesto = time.monotonic()
+        volcar = self.volcar_pendiente and self.libre[1 - self.b]
+        if (self.base + n > self.BL or volcar
                 or (self.base and time.monotonic() - self.abierto > CIERRE_S)):
             self._cambiar()
+            if volcar:
+                self.volcar_pendiente = False
+                self._marca_volcar()
         g0 = self.b * self.BL + self.base
         self.base += n
         corr = self.corr
@@ -1246,6 +1261,41 @@ class CapturaLiviana:
             return False
         return listo.wait(max(fin - time.monotonic(), 0.1))
 
+    def _marca_volcar(self) -> bool:
+        try:
+            self.cola.put_nowait((_VOLCAR, None))
+            return True
+        except queue.Full:
+            # el escritor tiene trabajo en cola: lo pendiente sale con el proximo
+            # fragmento lleno o la proxima orden
+            return False
+
+    def volcar_sin_espera(self) -> dict:
+        """La orden ``volcar`` con ``esperar`` false (el entrenador en vivo, cada
+        vuelta): sin frenar el paso ni esperar al escritor. Sin bloque abierto, solo la
+        marca (el escritor escribe lo pendiente si hay; sin filas no escribe nada); con
+        el engine quieto (``QUIETO_S`` sin propuestas), cierra el bloque ya; andando,
+        el proximo ``propuesto`` lo cierra (lo propuesto en este paso todavia no se
+        verifico) y pone la marca."""
+        t0 = time.perf_counter_ns()
+        abiertas = int(self.base)
+        self.volcar_pendiente = False
+        if not abiertas:
+            modo, marca = "sin filas abiertas", self._marca_volcar()
+        elif time.monotonic() - self.ultimo_propuesto > QUIETO_S:
+            if self.libre[1 - self.b]:
+                self._cambiar()
+                modo = "cerrado"
+            else:
+                modo = "otro bloque en escritura"
+            marca = self._marca_volcar()
+        else:
+            self.volcar_pendiente = True
+            modo, marca = "al proximo paso", False
+        self._host("volcar", t0)
+        return {"modo": modo, "filas_abiertas": abiertas, "marca": marca,
+                "us": (time.perf_counter_ns() - t0) / 1e3}
+
     def vaciar(self, espera: float = 10.0) -> None:
         """Al bajar el engine (``Vivo.cerrar``, sin pasos en curso): el bloque abierto
         al escritor y lo que el escritor tiene pendiente a disco, sin esperar a que
@@ -1418,10 +1468,9 @@ class CapturaLiviana:
             except queue.Empty:
                 item = None
             final = item is _FIN
-            listo = None
-            if isinstance(item, tuple) and item[0] is _VOLCAR:
-                listo = item[1]
-            if final or listo is not None:
+            volcar = isinstance(item, tuple) and item[0] is _VOLCAR
+            listo = item[1] if volcar else None
+            if final or volcar:
                 item = None
             if item is not None:
                 try:
@@ -1434,7 +1483,7 @@ class CapturaLiviana:
                 if f is not None:
                     pend.append(f)
                     n += len(f["meta"])
-            if n and (final or listo is not None or n >= F.FRAGMENTO_FILAS
+            if n and (final or volcar or n >= F.FRAGMENTO_FILAS
                       or time.monotonic() - ultimo > 600):
                 try:
                     self._escribir(pend)

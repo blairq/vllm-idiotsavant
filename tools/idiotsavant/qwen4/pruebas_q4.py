@@ -105,6 +105,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import threading
 import time
 import types
 import urllib.request
@@ -1151,6 +1152,63 @@ def volcar_capa(s: Servidor, panel: Panel) -> None:
         panel.anotar(f"vivo volcado MAL {type(e).__name__}: {e}")
 
 
+VOLCAR_MITAD_S = 4.0
+
+
+class VolcarAMitad:
+    """Con ``--vivo-corrector``, en el primer pedido de opencode-corto: a los
+    ``VOLCAR_MITAD_S`` s, ``volcar`` sin espera (el del entrenador en vivo, que no
+    cambia el texto) desde otro hilo, con lo que tarda el pedido HTTP y lo que el
+    engine dice que hizo en el paso; la fila compara el tg de ese pedido con el de
+    la repeticion (misma semilla, sin el volcado)."""
+
+    def __init__(self, s: Servidor) -> None:
+        self.s = s
+        self.t0 = time.perf_counter()
+        self.disparo: float | None = None
+        self.termino: float | None = None
+        self.ms: float | None = None
+        self.r: dict | None = None
+        self.error = ""
+        self.hilo = threading.Timer(VOLCAR_MITAD_S, self._pedir)
+        self.hilo.daemon = True
+        self.hilo.start()
+
+    def _pedir(self) -> None:
+        self.disparo = time.perf_counter()
+        try:
+            self.r = self.s._post("/vivo/corrector",
+                                  {"accion": "volcar", "esperar": False}, 30)
+        except (OSError, ValueError) as e:
+            self.error = f"{type(e).__name__}: {e}"
+        self.ms = 1e3 * (time.perf_counter() - self.disparo)
+
+    def fin_pedido(self) -> None:
+        self.termino = time.perf_counter()
+        self.hilo.cancel()
+        self.hilo.join(35)
+
+    def fila(self, tgs: list[float]) -> str:
+        if self.disparo is None:
+            return (f"vivo volcar a mitad MAL el pedido termino antes de los "
+                    f"{VOLCAR_MITAD_S:g} s: no se pidio")
+        en_pedido = self.termino is None or self.disparo < self.termino
+        res = (self.r or {}).get("resultados") or []
+        v = next((x["volcado"] for x in res if "volcado" in x), None)
+        ok = (not self.error and v is not None and en_pedido and self.ms is not None
+              and not any("rechazo" in x for x in res))
+        ms = "sin terminar" if self.ms is None else f"{self.ms:.0f} ms"
+        paso = ("sin respuesta del rango con la captura" if v is None else
+                f"modo {v['modo']}, filas abiertas {v['filas_abiertas']}, marca "
+                f"{'si' if v['marca'] else 'no'}, {v['us']:.0f} us en el paso")
+        tg = (f"tg del pedido con el volcado {tgs[0]:.1f} tok/s, la repeticion sin "
+              f"el {tgs[1]:.1f}" if len(tgs) > 1 else "")
+        return (f"vivo volcar a mitad {'ok ' if ok else 'MAL'} sin espera a los "
+                f"{self.disparo - self.t0:.1f} s del pedido"
+                f"{'' if en_pedido else ' (ya habia terminado)'}; POST {ms}; "
+                f"{self.error or paso}; {tg}")
+
+
 def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
     """``--muestreo opencode-corto`` (etapa T1 de DECISIONES 81): el prompt de codigo
     con el perfil ``PERFIL_CORTO``, ``SEMILLA_OPENCODE`` y hasta ``TOKENS_CORTO``
@@ -1166,8 +1224,13 @@ def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
     p.anotar(f"muestreo     {fila['muestreo']} (la bateria de arriba: greedy)")
     ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + PEDIDOS["codigo"], d["esfuerzo"])
     hashes = []
-    vivo = any(ll.sufijo == "vivo" for ll in llaves_q4.prendidas(a))
+    tgs = []
+    prendidas = {ll.sufijo for ll in llaves_q4.prendidas(a)}
+    vivo = "vivo" in prendidas
+    mitad = None
     for n, vez in enumerate(("", " otra vez")):
+        if n == 0 and "vivo_corrector" in prendidas:
+            mitad = VolcarAMitad(s)
         # con el borrador vivo, el numero de pedido que /chat/completions pone en
         # extra_args (corrida.entrada_chat): sin el, la captura de la capa los deja
         # sin pedido y el entrenador no los usa; no cambia el muestreo
@@ -1175,6 +1238,9 @@ def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
               if vivo else muestreo)
         r = medido(s, f"opencode-corto {PERFIL_CORTO} codigo{vez}", ids, TOKENS_CORTO,
                    limite, m_)
+        if n == 0 and mitad is not None:
+            mitad.fin_pedido()
+        tgs.append(r["tg"] or 0.0)
         if r["pp"] is None:
             p.anotar(f"opencode-corto MAL {PERFIL_CORTO} codigo{vez}: sin tiempo")
             return
@@ -1194,6 +1260,8 @@ def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
                  f"tok/s  {texto_paso(r)}  hash {h}")
     p.anotar(f"opencode-corto repite {'ok ' if hashes[0] == hashes[1] else 'MAL'} "
              f"misma semilla: hash {hashes[1]} (medido {hashes[0]})")
+    if mitad is not None:
+        p.anotar(mitad.fila(tgs))
     p.prueba = "terminada"
 
 

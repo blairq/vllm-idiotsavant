@@ -47,9 +47,16 @@ de ``--crecer-oculta`` unidades (hasta la oculta maxima del engine) y la carga s
 si le gana a la servida en la misma comparacion y supera a la chica. Corre con
 ``--hilos`` (4) y ``--prioridad`` (nice 10) para no competir con el engine.
 
+En vivo, al empezar cada vuelta (antes de leer fragmentos) pide al engine ``volcar``
+sin espera: lo perdido en un ``docker stop`` queda acotado a una vuelta (``--espera``)
+y lee datos mas frescos; con SIGTERM/SIGINT, un ultimo ``volcar`` con espera y tiempo
+corto antes de salir. Un engine caido o con error no corta el ciclo (sale en su
+fila). ``--sin-volcar`` lo apaga.
+
 Modo fuera de linea (``--fragmentos DIR``): el mismo ciclo sobre fragmentos ya
 escritos, de a ``--cada`` filas, sin servidor (lo que mejora pasa a ser el
-servido de la simulacion). ``--sin-cargar``: en vivo, solo entrena y compara.
+servido de la simulacion); no pide nada al engine. ``--sin-cargar``: en vivo, solo
+entrena y compara.
 
 Uso (por el panel): ``lanzar_q4.py herramienta vivo_corrector_vivo --fondo --
 [--minutos 30] [--cada 4000] [--ventana 30000] [--sin-cargar]`` o ``--
@@ -66,6 +73,7 @@ import math
 import os
 import pathlib
 import re
+import signal
 import sys
 import time
 
@@ -123,6 +131,10 @@ GRUPO_VIVO = 0
 # ~37 mil y ~89 mil posiciones verificadas de entrenamiento
 CRECER_MIN = 90_000
 ERRORES = (RuntimeError, OSError, ValueError)
+# ``volcar`` del modo en vivo: el de cada vuelta (sin espera) y el ultimo, al recibir
+# SIGTERM/SIGINT (con espera); tiempos maximos del pedido HTTP
+VOLCAR_TOPE_S = 10.0
+VOLCAR_FINAL_S = 5.0
 
 
 def _fila(texto: str) -> None:
@@ -170,6 +182,17 @@ class Lector:
             if tope is not None and sum(len(f["meta"]) for f in out) >= tope:
                 break
         return out
+
+
+def _texto_volcado(v: dict | None) -> str:
+    """La parte de la fila del ciclo con los ``volcar`` pedidos desde el anterior."""
+    if not v:
+        return ""
+    t = f"; volcado pedido {v.get('ok', 0) + v.get('error', 0)} veces"
+    if v.get("error"):
+        t += (f" ({v['error']} sin respuesta del engine, el ultimo "
+              f"{v['ultimo_error']}: el ciclo sigue con lo que hay en disco)")
+    return t
 
 
 def juntar(frs: list[dict]) -> dict:
@@ -1018,6 +1041,18 @@ class Servidor:
                 self._aviso_informe = True
                 _fila(f"avance: informe al engine fallido ({codigo_de(e)}); sigue")
 
+    def volcar(self, esperar: bool, tope: float) -> dict:
+        """``POST /vivo/corrector`` ``volcar`` con su propio tiempo maximo: sin
+        ``esperar`` el engine cierra el bloque abierto y pide la escritura sin frenar
+        el paso; con ``esperar``, la espera a que este en disco (al salir)."""
+        viejo = self.cli.tope
+        self.cli.tope = tope
+        try:
+            return self.cli._pedido("POST", "/vivo/corrector",
+                                    {"accion": "volcar", "esperar": esperar})
+        finally:
+            self.cli.tope = viejo
+
     def descartar(self, prueba: dict, version: int) -> None:
         self.cli._pedido("POST", "/vivo/corrector",
                          {"descartado": {**prueba, "version": version}})
@@ -1130,6 +1165,9 @@ class Ciclo:
         self.filas_cola: list[dict] = []   # y lo de cada fila para medir los pesos
         self.n = 0
         self.historia: list[dict] = []
+        # pedidos de ``volcar`` desde el ciclo anterior (modo en vivo)
+        self.volcado: collections.Counter = collections.Counter()
+        self.volcado_error = ""
         # ``--referencia``: la capa contra la que el diagnostico da la diferencia
         self.ref = (FMT.leer_pesos(pathlib.Path(a.referencia).read_bytes())["pesos"]
                     if a.referencia and servidor is None else None)
@@ -1261,6 +1299,9 @@ class Ciclo:
                    "filas_ventana": int(self.n), "sin_pedido": self.sin_pedido}
         if self.origenes:
             r["origenes"] = dict(self.origenes)
+        if self.volcado:
+            r["volcado"] = {**self.volcado, "ultimo_error": self.volcado_error}
+            self.volcado, self.volcado_error = collections.Counter(), ""
         pos = concatenar([p for _, p in self.bloques])
         r["memoria_mb"] = round(sum(bytes_de(p) for _, p in self.bloques) / 2 ** 20, 1)
         M = len(pos.get("p", ()))
@@ -1560,6 +1601,7 @@ class Ciclo:
             + ("; estimacion PROVISIONAL (apartado del final de cada pedido, sin "
                "capa en servicio: sobrestima)" if r.get("provisional")
                and r.get("entrenado") else "")
+            + _texto_volcado(r.get("volcado"))
             + f"; {r['decision']}; version en servicio {r['version']}"
             f" ({r['segundos']} s)")
         dg = r.get("diagnostico")
@@ -1745,6 +1787,10 @@ def argumentos(argv=None):
     ap.add_argument("--desde-cero", action="store_true",
                     help="no partir de la capa en servicio")
     ap.add_argument("--sin-cargar", action="store_true")
+    ap.add_argument("--sin-volcar", action="store_true",
+                    help="en vivo, no pedir al engine ``volcar`` en cada vuelta ni al "
+                         "salir (por defecto se pide: lo perdido en un docker stop "
+                         "queda acotado a una vuelta); sin efecto con --fragmentos")
     ap.add_argument("--servidor", default=os.environ.get("VLLM_Q4_VIVO_URL",
                                                          "http://127.0.0.1:8360"))
     ap.add_argument("--ruta-servidor", action="append", default=[],
@@ -3513,6 +3559,38 @@ def beta_de(texto: str | None) -> tuple[float, ...]:
     return b
 
 
+class Salida(BaseException):
+    """SIGTERM o SIGINT en el modo en vivo (despues del ultimo ``volcar``); como
+    ``KeyboardInterrupt``, no la toma un ``except Exception``."""
+
+
+def pedir_volcado(servidor: Servidor, ciclo: Ciclo) -> None:
+    """Al empezar cada vuelta, antes de leer fragmentos: ``volcar`` sin espera (el
+    engine cierra el bloque abierto y el escritor lo escribe; se lee en esta vuelta
+    o en la siguiente). Un engine caido o que responde con error no corta: se cuenta
+    y sale en la fila del ciclo."""
+    try:
+        servidor.volcar(False, VOLCAR_TOPE_S)
+        ciclo.volcado["ok"] += 1
+    except ERRORES as e:
+        ciclo.volcado["error"] += 1
+        ciclo.volcado_error = codigo_de(e)
+
+
+def al_salir(servidor: Servidor):
+    """El manejador de SIGTERM/SIGINT: un ultimo ``volcar`` con espera y tiempo
+    corto (``VOLCAR_FINAL_S``; sin colgarse si el engine ya no contesta), su fila, y
+    ``Salida`` para dejar la vuelta en curso."""
+    def manejar(signum, frame):
+        try:
+            servidor.volcar(True, VOLCAR_FINAL_S)
+            _fila(f"senal {signum}: ultimo volcado ok")
+        except ERRORES as e:
+            _fila(f"senal {signum}: ultimo volcado sin respuesta ({codigo_de(e)})")
+        raise Salida(signum)
+    return manejar
+
+
 def main(argv=None) -> list[dict]:
     a = argumentos(argv)
     import torch
@@ -3622,20 +3700,33 @@ def main(argv=None) -> list[dict]:
         lector.vistos = {d.name for d in FMT.fragmentos(raiz)}
         _fila(f"desde ahora: {len(lector.vistos)} fragmentos ya cerrados no se leen")
     _fila(f"en vivo: {raiz}; salida {salida}; {a.minutos} min; "
-          f"{'sin cargar' if a.sin_cargar else 'carga lo que mejora'}")
+          f"{'sin cargar' if a.sin_cargar else 'carga lo que mejora'}; "
+          f"{'sin volcar' if a.sin_volcar else 'volcar en cada vuelta y al salir'}")
+    previas = {}
+    if not a.sin_volcar:
+        previas = {s: signal.signal(s, al_salir(servidor))
+                   for s in (signal.SIGTERM, signal.SIGINT)}
     pendientes = 0
-    while time.time() < fin:
-        frs = lector.nuevos()
-        pendientes += ciclo.agregar(frs) if frs else 0
-        # el ciclo se dispara con ``pendientes >= --cada`` (las filas que ya estaban
-        # cuentan en el primero): ese es el avance que se informa
-        servidor.informar(pendientes, a.cada)
-        if pendientes >= a.cada:
-            ciclo.correr(pendientes)
-            pendientes = 0
+    try:
+        while time.time() < fin:
+            if not a.sin_volcar:
+                pedir_volcado(servidor, ciclo)
+            frs = lector.nuevos()
+            pendientes += ciclo.agregar(frs) if frs else 0
+            # el ciclo se dispara con ``pendientes >= --cada`` (las filas que ya
+            # estaban cuentan en el primero): ese es el avance que se informa
             servidor.informar(pendientes, a.cada)
-            continue
-        time.sleep(min(a.espera, max(0.0, fin - time.time())))
+            if pendientes >= a.cada:
+                ciclo.correr(pendientes)
+                pendientes = 0
+                servidor.informar(pendientes, a.cada)
+                continue
+            time.sleep(min(a.espera, max(0.0, fin - time.time())))
+    except Salida as e:
+        _fila(f"senal {e.args[0]}: sale sin terminar la vuelta")
+    finally:
+        for s, h in previas.items():
+            signal.signal(s, h)
     _fila(f"fin: {len(ciclo.historia)} ciclos; fragmentos salteados "
           f"{lector.salteados} (de senales de otra version "
           f"{lector.otra_version}); sin h {ciclo.sin_h}; version en servicio "

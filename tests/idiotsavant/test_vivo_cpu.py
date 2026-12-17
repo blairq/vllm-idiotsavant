@@ -1381,8 +1381,16 @@ def test_volcar_fallido_deja_la_capa(vivo_env):
     r = c.post("/vivo/corrector", headers=h, json={"accion": "tope", "tope": 2.0})
     assert r.status_code == 500, r.text
     assert [p.get("accion") for p in pedidas] == ["tope", "usar"]
+    # ``esperar``: true by default (the panel), false from the live trainer
+    pedidas.clear()
+    r = c.post("/vivo/corrector", headers=h, json={"accion": "volcar",
+                                                   "esperar": "no"})
+    assert r.status_code == 400 and not pedidas
+    c.post("/vivo/corrector", headers=h, json={"accion": "volcar", "esperar": False})
+    assert pedidas[-1].get("accion") == "volcar"
+    assert pedidas[-1].get("esperar") is False
     fila("vivo volcar ok  volcar fallido: error sin volver a la ranura 0; tope "
-         "fallido: vuelta a la ranura 0")
+         "fallido: vuelta a la ranura 0; esperar validado")
 
 
 def test_codigo_y_llave():
