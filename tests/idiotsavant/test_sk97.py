@@ -13,6 +13,9 @@ Que garantiza, contra sk71_gdn_verif sin tocar (padre NULL, la cadena de hoy):
 - Hoja espejo (formas [0, 1] del modelo: hojas en 6 y 7 colgadas de 0 y 1, o una sola
   en 7 colgada de 1): con la entrada de la hoja igual a la de su gemelo de la cadena,
   la misma salida y la misma int8 de [5], tras un paso previo con nacc 1, 3 o una hoja.
+- Capa GDN sin juntar (DECISIONES 82): con [qkvz | ba] de sus dos proyecciones
+  (``gdn_sk70_q4.juntas_suelta``) los mismos bits que SK-71 con las juntas de siempre,
+  y la hoja espejo igual a su gemelo.
 
 Como correr (por el panel, con la placa libre):
     .venv/bin/python tools/idiotsavant/qwen4/lanzar_q4.py pruebas \
@@ -45,9 +48,22 @@ class Placa97(p71.Placa):
         self.k = Kernel("sk97_gdn_arbol.cu", "sk97_gdn_arbol", warps=8)
 
 
-def _correr(clase, par, nega, mundo, pedidos, con_padre):
+def _suelta(a):
+    """La entrada como la arma una capa GDN sin juntar (DECISIONES 82): [qkvz | ba]
+    de sus dos proyecciones por ``juntas_suelta``, sin las columnas de ceros."""
+    from vllm.idiotsavant.gdn_sk70_q4 import juntas_suelta
+
+    x = a["x"]
+    a["x"] = juntas_suelta(x[:, :6144].clone(), x[:, 6144:6176].clone())
+    assert a["x"].stride() == (6176, 1)
+    return a
+
+
+def _correr(clase, par, nega, mundo, pedidos, con_padre, suelta=False):
     p = clase(par, nega, tuple(m.copy() for m in mundo))
     a = p.preparar(pedidos, con_padre)
+    if suelta:
+        _suelta(a)
     p.lanzar(a)
     torch.cuda.synchronize()
     assert not p.cnt.any()
@@ -91,6 +107,29 @@ def test_hoja_aceptada_bit_a_bit_con_la_emulacion():
                                 b71._camino_hasta(REDUCIDO, 7)[1:], REDUCIDO)], True)
 
 
+def test_capa_sin_juntar_igual_a_sk71_con_las_mismas_juntas():
+    """Capa sin juntar por SK-97 (DECISIONES 82): con [qkvz | ba] armado de las dos
+    proyecciones (otro paso de fila, sin ceros), la cadena da los bits de SK-71 sobre
+    las juntas con relleno (salida, conv, estado y cinta) y cada hoja del arbol los de
+    SK-71 con la cadena de su camino."""
+    rng, par, nega, mundo = _inicio(297)
+    x = b70.fila(rng, T)
+    y0, q0 = _correr(p71.Placa, par, nega, mundo, [(x, 2, 1, [], None)], False)
+    y1, q1 = _correr(Placa97, par, nega, mundo,
+                     [(x, 2, 1, [], list(range(-1, T - 1)))], True, suelta=True)
+    assert np.array_equal(y0, y1)
+    assert torch.equal(q0.cs_sd, q1.cs_sd) and torch.equal(q0.st, q1.st)
+    assert torch.equal(q0.cinta, q1.cinta)
+    y, _ = _correr(Placa97, par, nega, mundo, [(x, 2, 1, [], REDUCIDO)], True,
+                   suelta=True)
+    yc, _ = _correr(p71.Placa, par, nega, mundo, [(x[:6], 2, 1, [], None)], False)
+    assert np.array_equal(y[:6], yc)
+    for hoja in (6, 7):
+        cam = b71._camino_hasta(REDUCIDO, hoja)
+        yh, _ = _correr(p71.Placa, par, nega, mundo, [(x[cam], 2, 1, [], None)], False)
+        assert np.array_equal(y[hoja], yh[-1]), hoja
+
+
 ESPEJOS = ([-1, 0, 1, 2, 3, 4, 0, 1], [-1, 0, 1, 2, 3, 4, 5, 1])
 
 
@@ -102,11 +141,13 @@ def _gemelos(padre):
 @pytest.mark.parametrize("padre", ESPEJOS)
 @pytest.mark.parametrize("previo", ["nacc1", "nacc3", "hoja"])
 @pytest.mark.parametrize("con_q8", [False, True])
-def test_hoja_espejo_igual_a_su_gemelo(padre, previo, con_q8):
+@pytest.mark.parametrize("suelta", [False, True])
+def test_hoja_espejo_igual_a_su_gemelo(padre, previo, con_q8, suelta):
     """Hoja espejo (``--arbol-espejo``): con la entrada de cada hoja igual a la de la
     fila de la cadena de su profundidad, la salida de la hoja es bit a bit la de su
     gemelo (y la int8 de [5]), con el estado y la conv que deja un paso anterior en
-    cadena (nacc 1 o 3) o con una hoja aceptada; T = 8 y las formas del modelo."""
+    cadena (nacc 1 o 3) o con una hoja aceptada; T = 8 y las formas del modelo; con
+    ``suelta``, la entrada de una capa sin juntar (``juntas_suelta``)."""
     rng, par, nega, mundo = _inicio(197)
     p = Placa97(par, nega, mundo)
     a = p.preparar([(b70.fila(rng, T), 2, 1, [], REDUCIDO)], True)
@@ -117,6 +158,8 @@ def test_hoja_espejo_igual_a_su_gemelo(padre, previo, con_q8):
     for hoja, gem in _gemelos(padre):
         x[hoja] = x[gem]
     a = p.preparar([(x, 2, 1, camino, padre)], True)
+    if suelta:
+        _suelta(a)
     extra = None
     if con_q8:
         signos = p71._t(rng.choice([-1, 1], 2048).astype(np.int32))

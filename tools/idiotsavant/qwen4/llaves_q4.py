@@ -186,6 +186,13 @@ LLAVES = (
           "--gdn-sk71 y --a8)",
           "llave_gdn_q4.revisar_gdn_sk71_q8", ("log", "panel"),
           pide=("gdn_sk71", "a8")),
+    Llave("--gdn-suelta-sk71", "VLLM_Q4_GDN_SUELTA_SK71", "gdn_suelta_sk71",
+          "servir con VLLM_Q4_GDN_SUELTA_SK71=1 (la capa GDN que no se junta, con "
+          "--a8 la 0 de un rango, tambien por SK-71/97 con [qkvz | ba] de sus dos "
+          "proyecciones; la piden las hojas del arbol, DECISIONES 82; sin hojas es la "
+          "cadena de referencia de --igual-que; prende --gdn-sk71)",
+          "llave_gdn_q4.revisar_gdn_suelta", ("log", "panel"),
+          pide=("gdn_sk71",)),
     Llave("--a8", "VLLM_Q4_A8", "a8",
           "servir datos/q4-w4r368 (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
           "rotado en las lineales int4; prende --router-sk; base y dflash: con "
@@ -340,7 +347,8 @@ LLAVES = (
           "servir con VLLM_Q4_ARBOL_HOJAS=0,1 (forma fija a mano: una hoja colgada "
           "del ancla y otra del nodo 1, en los pasos greedy; prende --arbol): en "
           "greedy, los mismos hashes que la cadena y hojas aceptadas > 0",
-          "llave_arbol_q4.revisar_arbol", ("log", "panel"), pide=("arbol", "gdn_sk71"),
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"),
+          pide=("arbol", "gdn_sk71", "gdn_suelta_sk71"),
           entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
     Llave("--arbol-sin-aceptar", "VLLM_Q4_ARBOL_SIN_ACEPTAR", "arbol_sin_aceptar",
           "diagnostico: servir con VLLM_Q4_ARBOL_SIN_ACEPTAR=1 (las hojas de "
@@ -348,7 +356,7 @@ LLAVES = (
           "acepta: la cadena acortada; prende --arbol-hojas): mismos hashes que la "
           "cadena y 0 hojas aceptadas en pasos con hojas",
           "llave_arbol_q4.revisar_sin_aceptar", ("log", "panel"),
-          pide=("arbol_hojas", "arbol", "gdn_sk71"),
+          pide=("arbol_hojas", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
           entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
     Llave("--arbol-espejo", "VLLM_Q4_ARBOL_ESPEJO", "arbol_espejo",
           "diagnostico: servir con VLLM_Q4_ARBOL_ESPEJO=1 (cada hoja de "
@@ -356,7 +364,7 @@ LLAVES = (
           "acepta en su lugar; prende --arbol-hojas): mismos hashes que la cadena y "
           "hojas aceptadas > 0",
           "llave_arbol_q4.revisar_espejo", ("log", "panel"),
-          pide=("arbol_hojas", "arbol", "gdn_sk71"),
+          pide=("arbol_hojas", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
           entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
     Llave("--diag-pares", "Q4_DIAG_HUELLAS_PARES", "diag_pares",
           "diagnostico: con --arbol-espejo, en cada punto por capa "

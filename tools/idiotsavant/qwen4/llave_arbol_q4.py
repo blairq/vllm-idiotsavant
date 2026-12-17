@@ -107,21 +107,29 @@ def revisar_espejo_dif(log: pathlib.Path, panel) -> None:
 
 _PARES = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL PARES\] pasos (\d+); primera: "
                     r"(.*?); por etapa: (.*)$", re.M)
+_ANOT = re.compile(r"Worker_TP(\d+).*?\[Q4 ARBOL PARES\] anotaciones de la capa 0: "
+                   r"(.*)$", re.M)
 
 
 def revisar_texto_pares(texto: str) -> tuple[bool, str]:
     """Fila ``arbol pares`` (``--diag-pares`` con ``--arbol-espejo``): la ultima linea
     de cada rango: el primer punto por capa donde la fila hoja difiere de su nodo
-    gemelo y, por etapa, capas con diferencia / capas. Bien si no hay ninguno."""
+    gemelo y, por etapa, capas con diferencia / capas; y cuantas veces se anoto cada
+    punto de la capa 0. Bien si no hay ninguno distinto y en cada rango se anoto la
+    salida del GDN de la capa 0 (``gdn_sal``: 0 anotaciones es no medido)."""
     ultimas = {int(r): (int(p), pr.strip(), e.strip())
                for r, p, pr, e in _PARES.findall(texto)}
+    anot = {int(r): dict(x.split("=") for x in a.split())
+            for r, a in _ANOT.findall(texto)}
     ok = sorted(ultimas) == list(range(TP)) and all(
-        p > 0 and pr == "ninguna" for p, pr, _ in ultimas.values())
-    partes = "; ".join(f"r{r}: {p} pasos, primera {pr}, por etapa {e}"
+        p > 0 and pr == "ninguna" for p, pr, _ in ultimas.values()) and all(
+        int(anot.get(r, {}).get("gdn_sal", 0)) > 0 for r in range(TP))
+    cuentas = {r: " ".join(f"{k}={v}" for k, v in a.items()) for r, a in anot.items()}
+    partes = "; ".join(f"r{r}: {p} pasos, primera {pr}, por etapa {e}, anotaciones "
+                       f"de la capa 0 {cuentas.get(r) or 'ninguna'}"
                        for r, (p, pr, e) in sorted(ultimas.items()))
     return ok, (f"arbol pares {'ok ' if ok else 'MAL'} hoja contra su nodo por capa: "
                 + (partes or "sin la linea [Q4 ARBOL PARES]"))
-
 
 def revisar_pares(log: pathlib.Path, panel) -> None:
     """Solo anota: es diagnostico y la corrida tiene que dejar su fila."""

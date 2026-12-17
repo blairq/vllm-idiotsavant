@@ -217,6 +217,7 @@ if TYPE_CHECKING:
     VLLM_Q4_GDN_SK70: bool = False
     VLLM_Q4_GDN_SK71: bool = False
     VLLM_Q4_GDN_SK71_Q8: bool = False
+    VLLM_Q4_GDN_SUELTA_SK71: bool = False
     VLLM_Q4_LM_HEAD_INT8: bool = False
     VLLM_Q4_LM_HEAD_INT8_DIR: str = ""
     VLLM_Q4_PLE_PROY_INT8: bool = False
@@ -1732,6 +1733,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen4: con VLLM_Q4_GDN_SK71 y out_proj W4A8, SK-71 escribe la entrada int8 rotada
     # de out_proj (paso [5]). Mismos numeros; apagado porque medido pierde con T = 8.
     "VLLM_Q4_GDN_SK71_Q8": lambda: os.getenv("VLLM_Q4_GDN_SK71_Q8", "0") == "1",
+    # Qwen4: con VLLM_Q4_GDN_SK71, la capa GDN que no se junta (con A8, la 0 de un
+    # rango: in_proj_ba con otra escala global) tambien por SK-71/97, con [qkvz | ba]
+    # armado de sus dos proyecciones. La piden las hojas del arbol (DECISIONES 82).
+    # Apagado: sin cambios.
+    "VLLM_Q4_GDN_SUELTA_SK71": lambda: os.getenv("VLLM_Q4_GDN_SUELTA_SK71", "0")
+    == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),

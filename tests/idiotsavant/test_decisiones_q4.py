@@ -769,3 +769,47 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 81 |")]
     assert fila and "desactivada por defecto" in fila[0]
     assert "no romper el codigo que hace funcionar al 27b" in fila[0]
+    # fila 82: con hojas, toda capa GDN por SK-71/97 (la sin juntar tambien)
+    _hojas_piden_la_suelta()
+
+
+def _hojas_piden_la_suelta():
+    llaves = {ll.sufijo: ll for ll in llaves_q4.LLAVES}
+    for s in ("arbol_hojas", "arbol_sin_aceptar", "arbol_espejo"):
+        assert "gdn_suelta_sk71" in llaves[s].pide, s
+    assert "gdn_suelta_sk71" not in llaves["arbol"].pide
+    gdn = (RAIZ / "vllm" / "idiotsavant" / "gdn_sk70_q4.py").read_text()
+    prep = _cuerpo(gdn, "preparar_sueltas")
+    assert re.search(r"if hojas_pedidas\(\) and not suelta:\n +raise ValueError",
+                     prep)
+
+
+def test_gdn_suelta_por_sk71():
+    """Fila 82 (17-12): ``VLLM_Q4_GDN_SUELTA_SK71`` desactivada por defecto; apagada y
+    sin hojas no toca ninguna capa; ``_q4_suelta`` solo lo pone ``preparar_sueltas``
+    y el forward arma [qkvz | ba] de las dos proyecciones solo bajo esa marca."""
+    envs = (RAIZ / "vllm" / "envs.py").read_text()
+    assert ('"VLLM_Q4_GDN_SUELTA_SK71": lambda: os.getenv("VLLM_Q4_GDN_SUELTA_SK71", '
+            '"0")\n    == "1",') in envs
+    py = RAIZ / "vllm" / "idiotsavant"
+    gdn = (py / "gdn_sk70_q4.py").read_text()
+    prep = _cuerpo(gdn, "preparar_sueltas")
+    # apagada: sale antes de tocar capas
+    assert prep.index("if not suelta:\n        return 0") < prep.index("_q4_juntas =")
+    assert "por71 = preparar_sueltas(modelo, capas, sueltas, sk71)" in gdn
+    usos = [p for p in (RAIZ / "vllm").rglob("*.py")
+            if "_q4_suelta = " in p.read_text()]
+    assert [p.name for p in usos] == ["gdn_sk70_q4.py"], usos
+    juntas = (RAIZ / "vllm" / "models" / "qwen4_exp" / "nvidia" /
+              "gdn_juntas.py").read_text()
+    fwd = _cuerpo(juntas, "forward_cuda")
+    assert re.search(r"        if self\._q4_suelta:\n.*\n"
+                     r" +qkvz = _g156\.lineal\(self\.in_proj_qkvz, hidden_states, "
+                     r"_q156\)\n +ba, _ = self\.in_proj_ba\(hidden_states\)\n"
+                     r" +juntas = gdn_sk70_q4\.juntas_suelta\(qkvz, ba\)\n +else:\n.*\n"
+                     r" +juntas = _g156\.lineal\(self\.in_proj_qkvz, hidden_states, "
+                     r"_q156\)", fwd)
+    assert "_q4_suelta: bool = False" in juntas
+    _hojas_piden_la_suelta()
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 82 |")]
+    assert fila and "desactivada por defecto" in fila[0]
