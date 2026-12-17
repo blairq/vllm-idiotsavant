@@ -7,6 +7,9 @@ Que garantiza:
   recorrido escrito en Python (la cadena primero, despues las hojas del nodo donde se
   corto, en orden de fila; una hoja termina el paso y el bono sale de su fila), en
   formas de ``arbol_q4.forma`` con varias bases y listas de hojas;
+- el bono tras una hoja aceptada: su token es el argmax de la fila de la hoja y su
+  logprob (``filas_hoja``, el reemplazo de ``arbol_logprobs.filas_que_generaron`` en
+  los pasos con hojas) el de esa fila;
 - con la forma de la cadena, lo mismo que ``rejection_sample`` de upstream en greedy
   (con logits del borrador y verificacion por bloque, como se sirve): los aceptados,
   el bono y la cantidad;
@@ -154,3 +157,46 @@ def test_alternativos():
     # el mejor que no es el elegido; si no hay otro (todo el elegido o -inf), el
     # elegido
     assert alt.tolist() == [[7, 3], [4, 6]]
+
+
+def test_bono_de_la_hoja_token_y_logprob():
+    """Con una hoja aceptada en la fila L a profundidad d: el TOKEN del bono es el
+    argmax de la fila L (no el de la fila d de la cadena), y su logprob, por
+    ``filas_hoja`` + ``arbol_logprobs.a_su_fila`` + ``compute_topk_scores`` como en
+    ``RejectionSampler._get_logprobs_tensors``, es el de la fila L; los demas tokens,
+    el de su propia fila."""
+    from vllm.idiotsavant import arbol_logprobs as alp
+    from vllm.idiotsavant import arbol_runner_q4 as ar
+    from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+
+    g = torch.Generator().manual_seed(93)
+    formas = [f for f in _formas() if any(p != i - 1 for i, p in enumerate(f))]
+    R = len(formas)
+    padre = torch.tensor(formas, dtype=torch.int32)
+    logits = torch.randn(R * T, V, generator=g)
+    obj = logits.argmax(-1).view(R, T)
+    tok = torch.randint(0, V, (R, T), generator=g)
+    tok = torch.where(torch.rand(R, T, generator=g) < 0.7,
+                      obj.gather(1, padre.long().clamp_min(0)), tok)
+    logits = logits.to(DEV)
+    s, n, res = ar.aceptar(tok.to(DEV).int(), obj.to(DEV), padre.to(DEV))
+    hay, L, d = (x.cpu() for x in res)
+    assert int(hay.sum()) >= 5
+    vistos = 0
+    for r in range(R):
+        if hay[r]:
+            assert int(s[r, d[r]]) == int(obj[r, L[r]])
+            vistos += int(obj[r, L[r]]) != int(obj[r, d[r]])
+    assert vistos >= 3  # casos donde la fila de la cadena daria otro token
+    destino, orden = ar.filas_hoja(res, n, R * T)
+    plano = torch.zeros(R * T, dtype=torch.int64, device=DEV)
+    for r in range(R):
+        plano[r * T:r * T + int(n[r])] = s[r, :int(n[r])]
+    out = compute_topk_scores(logits, 0, alp.a_su_fila(plano, destino))
+    lp = out.logprobs[orden][:, 0].cpu()
+    ref = torch.log_softmax(logits.float(), -1).cpu()
+    for r in range(R):
+        for i in range(int(n[r])):
+            fila = r * T + (int(L[r]) if hay[r] and i == int(d[r]) else i)
+            esperado = float(ref[fila, int(s[r, i])])
+            assert abs(float(lp[r * T + i]) - esperado) < 1e-5, (r, i, formas[r])

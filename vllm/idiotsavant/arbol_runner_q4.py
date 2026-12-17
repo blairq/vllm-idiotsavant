@@ -78,6 +78,7 @@ class _E:
     pend_sucio = False  # la ultima aceptacion fue en arbol
     cam_sucias = 0      # filas de camino/ventana de la placa con contenido de arbol
     res = None          # (hay hoja, fila L, profundidad d) por pedido del paso
+    num = None          # [R] tokens del paso (aceptados y bono), de ``aceptar``
     capas_kv = None
     hojas_gpu = None    # [2] int64: hojas aceptadas, pasos con hojas
     h_cont = None
@@ -284,7 +285,24 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
     a = arbol_q4.placa(target_logits.device)
     objetivo = target_logits.argmax(-1).view(R, T)
     sampled, num, E.res = aceptar(draft_sampled.view(R, T), objetivo, a.padre[:R])
+    E.num = num
     return sampled, num
+
+
+def filas_hoja(res, num: torch.Tensor, num_logits: int):
+    """``(destino, orden)`` [num_logits] como ``arbol_logprobs.filas_que_generaron``:
+    la fila que genero cada token del paso. En cadena es la propia; con una hoja
+    aceptada en la fila L a profundidad d, el bono (token d) sale de la fila L."""
+    hay, L, d = res
+    R = hay.shape[0]
+    dev = hay.device
+    propia = torch.arange(num_logits, device=dev).view(R, T)
+    f = torch.arange(T, device=dev)
+    bono = hay[:, None] & (f == d[:, None])
+    genero = torch.where(bono, (propia[:, 0] + L)[:, None], propia)
+    existe = f < num.long()[:, None]
+    destino = torch.where(existe, genero, propia.new_full((), num_logits))
+    return destino.reshape(-1), torch.where(existe, genero, propia).reshape(-1)
 
 
 # ───────────────────────────── compactacion ─────────────────────────────
@@ -469,6 +487,20 @@ def _instalar_hojas() -> None:
 
     _rejection0 = rs.rejection_sample
     rs.rejection_sample = _rejection_sample
+
+    # logprobs: el bono tras una hoja aceptada sale de la fila de la hoja (el modulo
+    # del 27B no cambia; su funcion sigue para todo lo que no es un paso con hojas)
+    from vllm.idiotsavant import arbol_logprobs as alp
+
+    filas0 = alp.filas_que_generaron
+
+    def filas_que_generaron(num_logits, num_reqs):
+        if E.en_arbol and E.res is not None and num_logits == num_reqs * T \
+                and E.res[0].shape[0] == num_reqs:
+            return filas_hoja(E.res, E.num, num_logits)
+        return filas0(num_logits, num_reqs)
+
+    alp.filas_que_generaron = filas_que_generaron
 
     cls = mr.GPUModelRunner
     sample0, tokens0 = cls.sample, cls.sample_tokens
