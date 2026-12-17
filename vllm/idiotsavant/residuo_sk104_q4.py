@@ -49,7 +49,30 @@ diferencia y falla con cualquier otra.
 
 Contratos de punto flotante del PTX que genera Triton (lineas ``// PTX-FP`` de abajo,
 ``tools/idiotsavant/ptx_sin_fp.py``): se escriben con lo medido en la primera corrida
-de la prueba de placa.
+de la prueba de placa (17-12, eee7953d4e).
+
+Las conversiones salen de la libreria de CUDA (libdevice), que esta usa para exp y
+log como el ``exp`` y el ``log`` de torch, y de ``tl.rand``. Por el codigo (no se
+reviso instruccion por instruccion):
+- el exp redondea x / ln 2 a entero con un ``cvt.rni``, uno por exp;
+- el log pasa el exponente a float, uno por log;
+- ``tl.rand`` pasa el entero de philox a float.
+
+``filas``: 34 = 2 pasadas (objetivo y borrador) x (16 exp por hilo, por 4096
+valores en 256 hilos, + 1 exp del reescalado).
+
+``paso``: unas 41:
+- 11 exp: P y q de 2 valores por hilo (256 en 128 hilos) en la suma de Z y en el
+  remuestreo, mas q1, q(x2) y P(x2);
+- 15 log: 6 x 2 del p_tau, 1 del logsumexp de tau y 2 de log(max(r - q', 0));
+- unas 5 de ``tl.rand``: la uniforme y el ruido de los dos Gumbel.
+
+Comparaciones: maximos, maximos con 0, mascaras de -inf y los ``where``.
+Aritmetica: las sumas de exp, los productos y divisiones (``div_rn``) y los
+polinomios de exp y log de libdevice.
+
+// PTX-FP _sk104_filas: aritmetica=388 conversion=34 comparacion=37
+// PTX-FP _sk104_paso: aritmetica=613 conversion=41 comparacion=188
 """
 
 from __future__ import annotations
