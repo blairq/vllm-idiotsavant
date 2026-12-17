@@ -325,7 +325,6 @@ llave_sin_entrada VLLM_Q4_VERIF_VOLCAR | 2026-12-07 | carpeta de volcado de veri
 llave_sin_entrada VLLM_Q4_LM_HEAD_INT8_DIR | 2026-12-07 | carpeta de la cabeza int8rg de --lm-head-int8 (por defecto <modelo>-cabeza), no una llave: sale si pasa a opcion de pruebas_q4
 llave_sin_entrada VLLM_Q4_CAPTURA_TAPS | 2026-12-08 | carpeta de la captura de taps de captura_dflash2_q4.py (la pone la herramienta; fila 49), no una llave de servir: sale si pasa a la tabla de llaves
 llave_sin_entrada VLLM_Q4_CAPTURA_TAPS_CAPAS | 2026-12-08 | capas de la captura de taps (fila 49; por defecto las del borrador), no una llave: sale si pasa a opcion de captura_dflash2_q4
-llave_sin_entrada VLLM_Q4_VIVO_CORRECTOR | 2026-12-16 | opciones de la rama `borrador-vivo` (capa correctora en vivo), desactivadas por defecto: se cierra cuando el dueño decida si la capa pasa a la candidata
 llave_sin_entrada VLLM_Q4_VIVO_CORRECTOR_DISCO_GB | 2026-12-16 | opciones de la rama `borrador-vivo` (capa correctora en vivo), desactivadas por defecto: se cierra cuando el dueño decida si la capa pasa a la candidata
 llave_sin_entrada VLLM_Q4_VIVO_CORRECTOR_ESTADO | 2026-12-16 | opciones de la rama `borrador-vivo` (capa correctora en vivo), desactivadas por defecto: se cierra cuando el dueño decida si la capa pasa a la candidata
 llave_sin_entrada VLLM_Q4_VIVO_CORRECTOR_OCULTA | 2026-12-16 | opciones de la rama `borrador-vivo` (capa correctora en vivo), desactivadas por defecto: se cierra cuando el dueño decida si la capa pasa a la candidata
