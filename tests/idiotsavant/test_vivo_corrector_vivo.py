@@ -199,7 +199,7 @@ def test_cycle_accepts_signal_discards_noise(tmp_path, signal):
         w = FMT.leer_pesos(pathlib.Path(r["archivo"]).read_bytes())
         assert w["version"] == r["version"] == 1
     else:
-        assert r["decision"] == "descartado", r
+        assert r["decision"].startswith("candidata 1 descartada ("), r
     # control: served g (zero) recomputed equals the captured g
     assert r["control_max"] == 0.0 and r["control_fuera"] == 0 and r["control_n"] > 0
     assert 0 < r["memoria_mb"] < 100
@@ -406,7 +406,8 @@ def test_service_read_from_engine_and_free_slot(tmp_path, engine):
     engine.corrector = {"usar": 2, "ranuras": {"2": {
         "version": 7, "archivo": str(tmp_path / "v7.safetensors")}}}
     r = ciclo.correr(ciclo.agregar(frs))
-    assert r["decision"].startswith("cargado en la ranura 1"), r
+    assert r["decision"].startswith("candidata 8 cargada en la ranura 1"), r
+    assert "primera cargada" in r["decision"]
     assert r["version"] == ciclo.version_serv == 8 and ciclo.ranura_serv == 1
     load = engine.posts[-1]
     assert load["ranura"] == 1 and load["version"] == 8 and load["usar"] is True
@@ -423,7 +424,7 @@ def test_version_follows_everything_the_engine_knows(tmp_path, engine):
                         "historia": [{"que": "descartado", "version": 6}]}
     ciclo, frs = _live_cycle(tmp_path, engine)
     r = ciclo.correr(ciclo.agregar(frs))
-    assert r["decision"].startswith("cargado"), r
+    assert r["decision"].startswith("candidata 7 cargada"), r
     assert engine.posts[-1]["version"] == 7
 
 
@@ -436,7 +437,7 @@ def test_failed_load_keeps_service_and_version(tmp_path, engine):
     assert r["version"] == 0 and engine.corrector["usar"] == 0
     engine.falla = None
     r = ciclo.correr(0)
-    assert r["decision"].startswith("cargado en la ranura 1"), r
+    assert r["decision"].startswith("candidata 1 cargada en la ranura 1"), r
     assert engine.posts[-1]["version"] == 1 and ciclo.version_serv == 1
     assert isinstance(engine.posts[-1]["prueba"]["margen"], float)
 
@@ -513,7 +514,7 @@ def test_live_state_from_engine_and_hidden_cap(tmp_path, engine):
     engine.corrector = {"usar": 0, "ranuras": {}, "estado_max": 4, "oculta_max": 64}
     ciclo, frs = _live_cycle(tmp_path, engine, H=8)
     r = ciclo.correr(ciclo.agregar(frs))
-    assert r["decision"].startswith("cargado en la ranura 1"), r
+    assert r["decision"].startswith("candidata 1 cargada en la ranura 1"), r
     w = FMT.leer_pesos(pathlib.Path(r["archivo"]).read_bytes())
     assert (w["formato"], w["estado"], w["H"]) == (2, 4, 8)
     with pytest.raises(SystemExit):
@@ -578,7 +579,8 @@ def test_bodies_pass_the_real_engine_contract(tmp_path, monkeypatch, H):
     try:
         ciclo, frs = _live_cycle(base / "entreno", None, H=H, url=real.url)
         r = ciclo.correr(ciclo.agregar(frs))
-        assert r["decision"].startswith("cargado en la ranura 1"), (r, real.respuestas)
+        assert r["decision"].startswith("candidata 1 cargada en la ranura 1"), (
+            r, real.respuestas)
         assert real.corr.usar == 1 and real.corr.ranuras[1]["version"] == 1
         assert real.corr.ranuras[1]["estado"] == (4 if H else 0)
         ciclo.servidor.descartar({"nueva": 0.5, "anterior": 0.6, "filas": 10,
@@ -651,7 +653,7 @@ def test_few_held_out_requests_never_load_and_send_finite_numbers(tmp_path, engi
     r = ciclo.correr(ciclo.agregar(CV.Lector(src).nuevos()))
     assert r["pedidos"] == 1 and r["pedidos_apartados"] == 1
     assert r["apartado_modo"] == "final de cada pedido"
-    assert r["decision"] == "descartado (pocos pedidos apartados: 1 < 5)", r
+    assert r["decision"] == "candidata 1 descartada (pocos pedidos apartados: 1 < 5)", r
     p = engine.posts[-1]["descartado"]
     assert p["margen"] is None and p["superior"] is None
     assert p["pedidos"] == 1 and p["posiciones"] == r["apartadas"] and p["contra"] == 0
@@ -1579,7 +1581,7 @@ def test_hold_out_by_whole_requests_once_a_layer_is_served(tmp_path, engine, cap
     r = ciclo_en("con")
     assert r["apartado_modo"] == "pedidos enteros" and not r["provisional"]
     assert r["pedidos_apartados"] == 1
-    assert r["decision"] == "descartado (pocos pedidos apartados: 1 < 5)", r
+    assert r["decision"] == "candidata 6 descartada (pocos pedidos apartados: 1 < 5)", r
     assert "estimacion PROVISIONAL" not in capsys.readouterr().out
 
 
@@ -1705,3 +1707,90 @@ def test_offline_asks_nothing_and_small_fragments_change_nothing(tmp_path,
         for k in ("filas_nuevas", "verificadas", "apartadas", "decision",
                   "aceptacion_nueva", "aceptacion_servida"):
             assert a.get(k) == b.get(k), (k, a.get(k), b.get(k))
+
+
+def test_tokens_merge_repeated_candidates():
+    """A token repeated among the 16 counts once, at its first slot."""
+    out = CV._por_token(np.array([5, 5, 7]), np.array([0.2, 0.3, 0.5]))
+    np.testing.assert_allclose(out, [0.5, 0.0, 0.5])
+
+
+def test_leaf_rule_matches_residue_sampling():
+    """``regla_hoja`` gives the leaf acceptance of the residue rule: against an
+    independent simulation over a vocabulary with Qwen4 mass outside the 16 (the
+    leaf drawn from q without the chain token, accepted when u q'(x2) <= r(x2)),
+    and the same q for both leaves gives the same expectation."""
+    rng = np.random.default_rng(3)
+    V, k1, p_tau = 40, 3, 0.7
+    p_v = rng.dirichlet(np.ones(V))
+    q = rng.dirichlet(np.ones(K))
+    p = p_v[:K]
+    e_s, e_0, r, qp = CV.regla_hoja(p_tau, p, q, q, k1)
+    assert e_s == e_0
+    # independent: residue over the whole vocabulary, draft mass only on the 16
+    q_v = np.concatenate([q, np.zeros(V - K)])
+    res = np.maximum(p_tau * p_v - q_v, 0.0)
+    r_v = res / res.sum()
+    np.testing.assert_allclose(r, r_v[:K], rtol=1e-12)
+    q1 = np.where(np.arange(K) == k1, 0.0, q) / (1 - q[k1])
+    n = 400_000
+    x2 = rng.choice(K, size=n, p=q1)
+    u = rng.random(n)
+    freq = float((u * q1[x2] <= r_v[x2]).mean())
+    assert abs(freq - e_s) < 4 * np.sqrt(e_s * (1 - e_s) / n), (freq, e_s)
+    # another leaf distribution, same cut and r
+    q_otra = rng.dirichlet(np.ones(K))
+    _, e_o, _, _ = CV.regla_hoja(p_tau, p, q, q_otra, k1)
+    q1o = np.where(np.arange(K) == k1, 0.0, q_otra) / (1 - q_otra[k1])
+    assert np.isclose(e_o, np.minimum(q1o, r_v[:K]).sum())
+    # not evaluated when the draft put all its mass on the chain token
+    uno = np.zeros(K)
+    uno[k1] = 1.0
+    assert CV.regla_hoja(p_tau, p, uno, q, k1) is None
+
+
+def test_raw_against_served_and_load_delay(tmp_path, engine, capsys):
+    """With a layer in service the cycle row compares the raw draft (g = 0)
+    against it on the held-out requests (a zero layer gives exactly the raw one);
+    with ``--cargar-desde`` a candidate that improves is not loaded before then,
+    and the row says why. Versions are named as candidates."""
+    w7 = FMT.cero(9)
+    FMT.escribir_pesos(tmp_path / "v7.safetensors", w7, 7)
+    engine.corrector = {"usar": 2, "ranuras": {"2": {
+        "version": 7, "archivo": str(tmp_path / "v7.safetensors")}}}
+    ciclo, frs = _live_cycle(tmp_path, engine, extra=("--cargar-desde", "3600"))
+    r = ciclo.correr(ciclo.agregar(frs))
+    assert r["decision"].startswith("candidata 8 mejora pero no se carga"), r
+    assert ciclo.version_serv == 7 and engine.corrector["usar"] == 2
+    assert "descartado" in engine.posts[-1]
+    c = r["cruda"]
+    assert c["servida"] == r["aceptacion_servida"] and c["cruda"] == c["servida"]
+    assert c["dif"]["dif"] == 0.0
+    out = capsys.readouterr().out
+    assert "cruda (g = 0) -> servida en lo apartado" in out
+    assert "en servicio la version 7" in out
+
+
+def test_trainer_waits_while_engine_is_down(tmp_path, monkeypatch, capsys):
+    """Started with the engine down, the live trainer waits and retries until its
+    minutes run out instead of crashing."""
+    import vivo_engine
+
+    monkeypatch.setattr(vivo_engine, "clave", lambda: "x")
+    hist = CV.main(["--servidor", "http://127.0.0.1:9", "--salida",
+                    str(tmp_path / "out"), "--minutos", "0.005", "--espera", "0.1"])
+    out = capsys.readouterr().out
+    assert hist == []
+    assert "engine sin respuesta al arrancar" in out
+    assert "fin: el engine no respondio" in out
+
+
+def test_disk_rows_for_the_shutdown_check(tmp_path):
+    """``vivo_engine bajar`` counts the rows of the fragments on disk (and the
+    empty ones) to compare with the rows the capture assembled."""
+    import vivo_engine
+
+    FMT.escribir_fragmento(tmp_path, 1, _fragment(3, 1, True, 0))
+    FMT.escribir_fragmento(tmp_path, 2, _fragment(5, 2, True, 10))
+    assert vivo_engine._filas_en_disco(tmp_path) == (8, 2, 0)
+    assert vivo_engine._filas_en_disco(tmp_path / "no") == (0, 0, 0)

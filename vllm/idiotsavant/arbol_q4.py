@@ -68,6 +68,9 @@ def reservar(pedidos: int, dev: torch.device, filas: int) -> _Placa | None:
     i = torch.device(dev).index or 0
     if i not in _placas:
         _placas[i] = _Placa(pedidos, filas, torch.device(dev))
+        from vllm.idiotsavant import qsa_arbol_q4
+
+        qsa_arbol_q4.calentar(torch.device(dev))
     return _placas[i]
 
 

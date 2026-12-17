@@ -202,6 +202,8 @@ def juntar(frs: list[dict]) -> dict:
         claves.append(FMT.CAMPO_H)
     if frs and all(k in f for f in frs for k in FMT.CAMPOS_ARBOL):
         claves += list(FMT.CAMPOS_ARBOL)
+        if all(FMT.CAMPO_IDX_CADENA in f for f in frs):
+            claves.append(FMT.CAMPO_IDX_CADENA)
     d = {k: np.concatenate([f[k] for f in frs]) for k in claves}
     d["orden"] = np.concatenate([f["_numero"] * 100_000 + np.arange(len(f["meta"]))
                                  for f in frs])
@@ -263,6 +265,39 @@ def _texto_por_origen(po: dict) -> str:
         partes.append(t)
     return ("; por origen con T > 0 (posiciones/apartadas, aceptacion esperada "
             "servida -> nueva): " + ", ".join(partes))
+
+
+def _texto_cruda(c: dict) -> str:
+    """Cruda (g = 0, la capa en cero) contra la version en servicio en lo apartado."""
+    d = c["dif"]
+    ic = d.get("ic95")
+    t = (f"; cruda (g = 0) -> servida en lo apartado {c['cruda']:.4f} -> "
+         f"{c['servida']:.4f}, dif "
+         + (f"{d['dif']:+.4f} [{ic[0]:+.4f}, {ic[1]:+.4f}] ({d.get('grupos')} "
+            "pedidos)" if ic else "sin intervalo"))
+    po = c.get("por_origen") or {}
+    partes = [f"{n} {x['servida']:.4f} -> {x['nueva']:.4f}" for n, x in po.items()
+              if "servida" in x]
+    return t + (" (por origen: " + ", ".join(partes) + ")" if partes else "")
+
+
+def _texto_hojas(h: dict) -> str:
+    """Las hojas por la regla del residuo desde el arranque (``hojas_residuo``)."""
+    partes = []
+    for v in sorted({k[0] for k in h}):
+        for cambio, nom in ((True, "cambiando el orden"), (False, "sin cambiarlo")):
+            c = h.get((v, cambio))
+            if not c or not c["n"]:
+                continue
+            n = c["n"]
+            partes.append(
+                f"version {v} {nom}: {n} evaluadas, aceptadas {c['aceptadas']} "
+                f"(control: suma de la probabilidad de la hoja servida "
+                f"{c['prob']:.1f}), esperada con la hoja servida "
+                f"{c['servida'] / n:.4f}, con la cruda {c['cruda'] / n:.4f}")
+    salt = sum(c["saltadas"] for k, c in h.items() if k[1] is None)
+    return ("por la regla del residuo (T > 0, mismo corte y mismo r; desde el "
+            "arranque): " + "; ".join(partes) + f"; saltadas {salt}")
 
 
 def fuera_de_camino(d: dict) -> tuple[dict, np.ndarray]:
@@ -607,6 +642,107 @@ def log_q(pos: dict, g: np.ndarray) -> np.ndarray:
 def aceptacion(pos: dict, g: np.ndarray) -> np.ndarray:
     """Aceptacion esperada por posicion: sum_k min(p_k, q_k)."""
     return np.minimum(pos["p"], np.exp(log_q(pos, g))).sum(-1)
+
+
+def _por_token(cand: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """[K]: en la primera aparicion de cada token, la suma de ``x`` sobre sus
+    repeticiones entre los candidatos; 0 en las repeticiones."""
+    igual = cand[:, None] == cand[None, :]
+    prim = ~np.tril(igual, -1).any(1)
+    return np.where(prim, (igual * x[None, :]).sum(1), 0.0)
+
+
+def regla_hoja(p_tau: float, p: np.ndarray, q_srv: np.ndarray, q_otra: np.ndarray,
+               k1: int) -> tuple[float, float, np.ndarray, np.ndarray] | None:
+    """La regla del residuo de la hoja en el nodo del corte (``residuo_q4``), con los
+    candidatos ya por token (``_por_token``; el Qwen4 fuera de los 16 suma
+    1 - sum p, el borrador no tiene masa ahi):
+    r = max(p_tau p - q, 0) / Z con la q servida; la hoja sale de q' = q sin el token
+    de la cadena k1, renormalizada; se acepta x2 con min(1, r(x2) / q'(x2)), asi que
+    la aceptacion esperada es sum_x min(q'(x), r(x)). Devuelve (esperada con la q'
+    servida, esperada con la q' de ``q_otra``, r, q' servida); None si el paso no
+    la evalua (Z = 0 o q(k1) = 1, como ``activa``)."""
+    res = np.maximum(p_tau * p - q_srv, 0.0)
+    Z = res.sum() + p_tau * max(1.0 - float(p.sum()), 0.0)
+    if Z <= 0 or q_srv[k1] >= 1:
+        return None
+    r = res / Z
+    out = []
+    for q in (q_srv, q_otra):
+        q1 = q[k1]
+        if q1 >= 1:
+            out.append((0.0, np.zeros_like(q)))
+            continue
+        qp = q.copy()
+        qp[k1] = 0.0
+        qp /= 1.0 - q1
+        out.append((float(np.minimum(qp, r).sum()), qp))
+    return out[0][0], out[1][0], r, out[0][1]
+
+
+def hojas_residuo(d: dict, pos: dict) -> dict:
+    """Por cada hoja evaluada (``hoja_eval``, temperatura > 0) de un fragmento: la
+    regla del residuo con la p del Qwen4 de la fila del corte y la del camino (p_tau
+    = prod min(p/q, 1) de la cadena aceptada, con la q servida) y la hoja que da la
+    q servida contra la que daria la q cruda (g = 0), mismo corte y mismo r.
+    Por (version, cambio): ``n``, ``aceptadas`` (observadas), ``prob`` (suma de
+    min(1, r(x2) / q'(x2)) de la hoja servida: control contra ``aceptadas``),
+    ``servida`` y ``cruda`` (sumas de las esperadas); ``cambio``: la capa cambio el
+    orden de los dos primeros de la fila del nodo (como ``[Q4 VIVO ARBOL]``).
+    ``saltadas``: sin el camino en ``pos`` o sin el indice de la cadena."""
+    out: dict = collections.defaultdict(collections.Counter)
+    if "hoja_eval" not in d or not len(pos.get("p", ())):
+        return out
+    rr, jj = np.nonzero(d["hoja_eval"] != 0)
+    if not len(rr):
+        return out
+    mapa = np.full((len(d["meta"]), P), -1, np.int64)
+    mapa[pos["fila"], pos["j"]] = np.arange(len(pos["p"]))
+    q_s = np.exp(log_q(pos, pos["g_serv"].astype(np.float32)))
+    q_0 = np.exp(log_q(pos, np.zeros_like(pos["s"])))
+    icad = d.get(FMT.CAMPO_IDX_CADENA)
+    for r_, j_ in zip(rr.tolist(), jj.tolist(), strict=True):
+        us = mapa[r_, :j_ + 1]
+        acept = int(d["hoja_origen"][r_, j_]) == FMT.HOJA_BONO
+        k1 = (int(icad[r_, j_]) if acept and icad is not None
+              else -1 if acept else int(d["idx"][r_, j_]))
+        kh = int(d["hoja_idx"][r_, j_])
+        v = int(d["meta"]["version"][r_])
+        if (us < 0).any() or k1 < 0 or kh < 0:
+            out[(v, None)]["saltadas"] += 1
+            continue
+        # p_tau: la cadena aceptada antes del corte
+        log_tau = 0.0
+        for i in range(j_):
+            u = int(us[i])
+            c = pos["cand"][u]
+            igual = c == c[int(d["idx"][r_, i])]
+            px, qx = float(pos["p"][u][igual].sum()), float(q_s[u][igual].sum())
+            if px <= 0 or qx <= 0:
+                log_tau = -np.inf
+                break
+            log_tau = min(log_tau + np.log(px) - np.log(qx), 0.0)
+        u = int(us[j_])
+        c = pos["cand"][u]
+        prim1 = int(np.argmax(c == c[k1]))
+        prim2 = int(np.argmax(c == c[kh]))
+        regla = regla_hoja(float(np.exp(log_tau)), _por_token(c, pos["p"][u]),
+                           _por_token(c, q_s[u]), _por_token(c, q_0[u]), prim1)
+        if regla is None:
+            out[(v, None)]["saltadas"] += 1
+            continue
+        e_s, e_0, r, qp = regla
+        esc = float(pos["tau"][u] * pos["temp"][u])
+        corr = pos["s"][u] + esc * pos["g_serv"][u].astype(np.float32)
+        cambio = bool((np.argsort(-corr, kind="stable")[:2]
+                       != np.argsort(-pos["s"][u], kind="stable")[:2]).any())
+        cu = out[(v, cambio)]
+        cu["n"] += 1
+        cu["aceptadas"] += acept
+        cu["prob"] += min(1.0, float(r[prim2] / qp[prim2])) if qp[prim2] > 0 else 0.0
+        cu["servida"] += e_s
+        cu["cruda"] += e_0
+    return out
 
 
 # --- entrenamiento (torch) -----------------------------------------------------------
@@ -1168,6 +1304,11 @@ class Ciclo:
         # pedidos de ``volcar`` desde el ciclo anterior (modo en vivo)
         self.volcado: collections.Counter = collections.Counter()
         self.volcado_error = ""
+        self.t_inicio = time.time()            # para ``--cargar-desde``
+        self.cargadas = 0                      # candidatas cargadas en este arranque
+        # hojas evaluadas por la regla del residuo (``hojas_residuo``), por version
+        # y por si la capa cambio el orden de los dos primeros: desde el arranque
+        self.hojas: dict = collections.defaultdict(collections.Counter)
         # ``--referencia``: la capa contra la que el diagnostico da la diferencia
         self.ref = (FMT.leer_pesos(pathlib.Path(a.referencia).read_bytes())["pesos"]
                     if a.referencia and servidor is None else None)
@@ -1256,6 +1397,8 @@ class Ciclo:
             pos, sp = posiciones(jf, self.G)
             for k_, v_ in origenes(jf).items():
                 self.origenes[k_] += v_
+            for k_, c_ in hojas_residuo(jf, pos).items():
+                self.hojas[k_].update(c_)
             if getattr(self.a, "fuera_de_camino", False) and "hoja_origen" in jf:
                 df, solo = fuera_de_camino(jf)
                 if len(df["meta"]):
@@ -1436,6 +1579,14 @@ class Ciclo:
         r["perdida_cada_100"] = hist
         g_srv = g_de(self.serv, Pa)
         a_srv = aceptacion(Pa, g_srv)
+        if self.serv is not None:
+            # lo que vale la version en servicio contra la capa en cero (g = 0) en
+            # lo apartado, apareado por pedido
+            a_cero = aceptacion(Pa, np.zeros_like(g_srv))
+            r["cruda"] = {"cruda": float(a_cero.mean()), "servida": float(a_srv.mean()),
+                          "dif": dif_pareada(a_srv, a_cero, Pa["pedido"]),
+                          "por_origen": por_origen(pos, ap, a_cero, a_srv)
+                          if r.get("origenes") else None}
         chica = self._comparar(nuevo, Pa, a_srv)
         a_new, dif = chica["a"], chica["dif"]
         r["aceptacion_nueva"] = float(a_new.mean())
@@ -1503,9 +1654,15 @@ class Ciclo:
         cargar = self.servidor is not None and not a.sin_cargar
         version = max(self.version_max, self.version_serv) + 1
         if not mejora:
-            r["decision"] = ("descartado" + (
-                f" (pocos pedidos apartados: {r['pedidos_apartados']} < "
-                f"{a.min_pedidos})" if pocos else ""))
+            if pocos:
+                motivo = (f"pocos pedidos apartados: {r['pedidos_apartados']} < "
+                          f"{a.min_pedidos}")
+            elif ic[0] is None:
+                motivo = "sin intervalo (un solo pedido apartado)"
+            else:
+                motivo = (f"extremo inferior {ic[0]:+.4f} no supera "
+                          f"{self.margen:+.4f}")
+            r["decision"] = f"candidata {version} descartada ({motivo})"
             if cargar:
                 try:
                     self.servidor.descartar(prueba, version)
@@ -1522,6 +1679,18 @@ class Ciclo:
             return self._fin(r, t0)
         if not cargar:
             r["decision"] = f"mejora (sin cargar; {cual})"
+            return self._fin(r, t0)
+        espera = a.cargar_desde - (time.time() - self.t_inicio)
+        if espera > 0:
+            # la version en servicio sigue sirviendo hasta ``--cargar-desde``: la
+            # misma mezcla de pedidos para comparar las dos con los contadores
+            r["decision"] = (f"candidata {version} mejora pero no se carga: faltan "
+                             f"{espera:.0f} s de --cargar-desde {a.cargar_desde:.0f}")
+            if cargar:
+                try:
+                    self.servidor.descartar(prueba, version)
+                except ERRORES as e:
+                    r["decision"] += f" (aviso al engine fallido: {codigo_de(e)})"
             return self._fin(r, t0)
         try:
             self.sincronizar()
@@ -1540,7 +1709,9 @@ class Ciclo:
         self.version_serv = self.version_max = version
         self.serv, self.ranura_serv = elegido, ranura
         self._crecio(cual)
-        r["decision"] = f"cargado en la ranura {ranura} ({cual})"
+        self.cargadas += 1
+        r["decision"] = (f"candidata {version} cargada en la ranura {ranura} ({cual}"
+                         + ("; primera cargada" if self.cargadas == 1 else "") + ")")
         return self._fin(r, t0)
 
     def _crecio(self, cual: str) -> None:
@@ -1598,12 +1769,17 @@ class Ciclo:
                if r.get("entrenado") and ic else "")
             + (f"; grande (oculta {gr['oculta']}) {gr['aceptacion']:.4f}"
                if gr else "")
+            + (_texto_cruda(r["cruda"]) if r.get("cruda") else "")
             + ("; estimacion PROVISIONAL (apartado del final de cada pedido, sin "
                "capa en servicio: sobrestima)" if r.get("provisional")
                and r.get("entrenado") else "")
             + _texto_volcado(r.get("volcado"))
-            + f"; {r['decision']}; version en servicio {r['version']}"
+            + f"; {r['decision']}; en servicio la version {r['version']}"
+            + (" (la capa en cero)" if not r["version"] else "")
+            + " (cada candidata lleva numero, la descartada tambien)"
             f" ({r['segundos']} s)")
+        if self.hojas:
+            _fila(f"ciclo {r['ciclo']} hojas: " + _texto_hojas(self.hojas))
         dg = r.get("diagnostico")
         if dg:
             def ic(x):
@@ -1721,6 +1897,12 @@ def argumentos(argv=None):
     ap.add_argument("--min-pedidos", type=int, default=5,
                     help="pedidos apartados minimos para cargar (con menos, el "
                          "intervalo agrupado por pedido no es de fiar)")
+    ap.add_argument("--cargar-desde", type=float, default=0.0,
+                    help="en vivo: segundos desde el arranque del entrenador antes "
+                         "de cargar una candidata (la que mejora antes se descarta y "
+                         "lo dice la fila): la version en servicio sirve ese tiempo "
+                         "entero, para comparar versiones con la misma mezcla; 0 (por "
+                         "defecto): carga en cuanto mejora")
     ap.add_argument("--pasos", type=int, default=300)
     ap.add_argument("--lote", type=int, default=4096)
     ap.add_argument("--lr", type=float, default=0.01)
@@ -3676,8 +3858,25 @@ def main(argv=None) -> list[dict]:
               f"{s['version']})")
         if not ok:
             raise SystemExit(2)
-    ciclo = Ciclo(a, salida, servidor)
     fin = time.time() + 60 * a.minutos
+    # con el engine abajo (o arrancando) no se cae: espera y reintenta hasta el fin
+    # de los minutos; ``--cargar-desde`` cuenta desde que el engine respondio
+    ciclo, intentos = None, 0
+    while ciclo is None:
+        try:
+            ciclo = Ciclo(a, salida, servidor)
+        except ERRORES as e:
+            intentos += 1
+            if time.time() >= fin:
+                _fila(f"fin: el engine no respondio en {intentos} intentos "
+                      f"({codigo_de(e)})")
+                return []
+            if intentos == 1:
+                _fila(f"engine sin respuesta al arrancar ({codigo_de(e)}): espero y "
+                      f"reintento cada {a.espera:g} s")
+            time.sleep(min(a.espera, max(0.0, fin - time.time())))
+    if intentos:
+        _fila(f"engine respondio despues de {intentos} intentos")
     # la carpeta del arranque en curso: la que publica el engine (se espera)
     raiz = pathlib.Path(a.raiz) if a.raiz else None
     while raiz is None and time.time() < fin:

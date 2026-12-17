@@ -124,6 +124,10 @@ class QSAIndexer(nn.Module):
         from vllm.idiotsavant import arbol_q4
 
         self.arbol_q4 = arbol_q4.activo()  # [arbol del Qwen4] VLLM_Q4_ARBOL
+        if self.arbol_q4:  # su expansion se calienta al reservar el arbol
+            from vllm.idiotsavant import qsa_arbol_q4
+
+            qsa_arbol_q4.anotar(self.compress_ratio, self.token_topk)
         self.use_fused_pre_indexer = _supports_fused_pre_indexer(
             rotary_emb,
             self.index_head_dim,

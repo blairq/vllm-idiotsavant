@@ -1429,6 +1429,7 @@ class CapturaLiviana:
                 self.arbol.bloques += 1
                 if (self.arbol.bloques - 1) % arbol_vivo.LINEA_CADA == 0:
                     log.info("%s", arbol_vivo.linea(acum))
+                    log.info("%s", arbol_vivo.linea_tramo(arbol_vivo.por_tramo()))
                 self.arbol.ultimo = acum
             self.filas += m
             # por tramo (el de la primera posicion), para ``vllm:q4_vivo_capa_datos``:

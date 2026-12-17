@@ -13,6 +13,10 @@ los bloques comprimidos que ve son todos de la cadena o de pasos anteriores.
   (la ranura logica del token propio de cada fila): la ultima entrada de la cola, que
   es la del token propio, apunta a ``propio``; el resto, igual. Con ``propio`` =
   ``query_positions`` da los mismos bits que la expansion de siempre.
+- ``calentar``: al reservar los buffers del arbol (carga), la expansion con las
+  (compresion, presupuesto) que anotaron los indexadores, en las variantes que Triton
+  compila aparte (filas y pedidos 1, multiplo de 16 u otro), con los tipos del paso:
+  sin compilacion en el primer pedido.
 """
 
 from __future__ import annotations
@@ -139,3 +143,43 @@ def expandir(
         OUTPUT_WIDTH=output_width, COLUMN_BLOCK=column_block, num_warps=4,
     )
     return out
+
+
+# (compresion, presupuesto) de los indexadores de QSA con el arbol
+_PARES: set[tuple[int, int]] = set()
+_CALENTADAS: set[int] = set()
+
+
+def anotar(compress_ratio: int, token_topk: int) -> None:
+    """Lo llama cada indexador de QSA con el arbol al armarse."""
+    if compress_ratio > 1 and token_topk % compress_ratio == 0:
+        _PARES.add((int(compress_ratio), int(token_topk)))
+
+
+def calentar(dev: torch.device) -> int:
+    """La expansion en cada variante que Triton especializa aparte (enteros 1,
+    multiplo de 16 u otro: filas y pedidos), con los tipos del paso (top-k int32,
+    posiciones y ranura propia int64, largos y pedido de cada fila int32). Una vez
+    por placa; devuelve los lanzamientos."""
+    i = torch.device(dev).index or 0
+    if i in _CALENTADAS or not _PARES:
+        return 0
+    n = 0
+    for ratio, topk in sorted(_PARES):
+        for filas in (1, 3, 16):
+            for pedidos in (1, 3, 16):
+                expandir(
+                    torch.zeros((filas, topk // ratio), dtype=torch.int32, device=dev),
+                    torch.zeros(filas, dtype=torch.int64, device=dev),
+                    torch.zeros(filas, dtype=torch.int64, device=dev),
+                    torch.ones(pedidos, dtype=torch.int32, device=dev),
+                    torch.zeros(filas, dtype=torch.int32, device=dev), ratio, topk)
+                n += 1
+    torch.cuda.synchronize(dev)
+    _CALENTADAS.add(i)
+    from vllm.logger import init_logger
+
+    init_logger(__name__).info(
+        "[Q4 QSA ARBOL] expansion calentada: %d lanzamientos, (compresion, "
+        "presupuesto) %s", n, sorted(_PARES))
+    return n

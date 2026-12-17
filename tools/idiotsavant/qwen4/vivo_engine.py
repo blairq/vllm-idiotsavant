@@ -400,7 +400,36 @@ def seguir(a: argparse.Namespace, p: Panel) -> None:
     lanzar_guardia(p)
 
 
+def _filas_en_disco(carpeta: pathlib.Path) -> tuple[int, int, int]:
+    """(filas, fragmentos, vacios) de la captura liviana en disco (``meta.npy`` de
+    cada fragmento)."""
+    import numpy as np
+
+    filas = frags = vacios = 0
+    for d in sorted(carpeta.iterdir()) if carpeta.is_dir() else ():
+        m = d / "meta.npy"
+        if not m.exists():
+            continue
+        n = int(np.load(m, mmap_mode="r").shape[0])
+        filas, frags, vacios = filas + n, frags + 1, vacios + (n == 0)
+    return filas, frags, vacios
+
+
 def bajar(a: argparse.Namespace, p: Panel) -> None:
+    # con el engine arriba: el ultimo volcado (con espera) de la captura, el
+    # registro del contenedor y lo armado por la captura, para cotejar con el disco
+    cap = None
+    if estado() is not None:
+        p.etapa("ultimo volcado", 180)
+        try:
+            k = clave()
+            http("/vivo/corrector", k, {"accion": "volcar"})
+            cap = (http("/vivo/estado", k).get("corrector") or {}).get("captura")
+            p.anotar("volcado      ok  antes de bajar (con espera)")
+        except (OSError, ValueError, SystemExit) as e:
+            p.anotar(f"volcado      MAL antes de bajar: {type(e).__name__}: {e}")
+        adj = guardar_adjunto(tapar(registro_contenedor()), "vivo_engine_contenedor")
+        p.anotar(f"registro     {adj} (clave tapada)")
     p.etapa("ai down", 300)
     r = subprocess.run([ai(), "down", *ENGINE], capture_output=True, text=True,
                        timeout=300, cwd="/home/usuario/Proyectos/ai")
@@ -413,6 +442,15 @@ def bajar(a: argparse.Namespace, p: Panel) -> None:
         if estado() is None and candado_gpu.quien() is None:
             p.anotar(f"bajado       ok  sin contenedor y candado libre en "
                      f"{mmss(time.time() - t0)}")
+            if isinstance(cap, dict) and cap.get("carpeta"):
+                # las filas que armo la captura (las cuenta el mismo bloque que
+                # escribe) contra las de los fragmentos en disco
+                n, fr, va = _filas_en_disco(pathlib.Path(cap["carpeta"]))
+                arm = int(cap.get("filas") or 0)
+                p.anotar(f"disco        {'ok ' if n == arm and not va else 'MAL'} "
+                         f"{n} filas en {fr} fragmentos ({va} vacios) de {arm} "
+                         f"armadas por la captura; descartadas "
+                         f"{cap.get('descartadas') or {}}; {cap['carpeta']}")
             return
         time.sleep(5)
     p.anotar(f"bajado       MAL contenedor {estado()}, candado {candado_gpu.quien()}")
@@ -639,6 +677,11 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
     if a.captura:
         captura(p, k, "iniciar", a.captura)
     p.etapa(f"carga {a.minutos} min", 60 * a.minutos + 900)
+    if a.salida_max:
+        # los casos largos con otro tope de salida (cada ronda, los mismos pedidos
+        # con otra semilla); no baja del minimo de los largos
+        vivo_carga.SALIDA_MAX = max(a.salida_max, vivo_carga.SALIDA_MIN)
+        p.anotar(f"salida       tope {vivo_carga.SALIDA_MAX} tokens por pedido")
     try:
         casos = list(vivo_carga.casos_largos() if a.largos else vivo_carga.CASOS)
         rs = rondas(p, k, a.minutos, casos, a.etiqueta or "carga")
@@ -683,6 +726,10 @@ def anotar_arbol(p: Panel) -> bool:
         return True
     ok, fila = llave_rapidas_q4.revisar_vivo_arbol_texto(texto)
     p.anotar(fila)
+    tramo = re.findall(r"\[Q4 VIVO TRAMO\][^\n]*", texto)
+    p.anotar(f"vivo tramo   {'ok ' if tramo else 'MAL'} lineas {len(tramo)}; "
+             f"{tramo[-1] if tramo else 'sin linea [Q4 VIVO TRAMO]'}")
+    ok = ok and bool(tramo)
     residuo = _RESIDUO.findall(texto)
     p.anotar(f"residuo      {'ok ' if residuo else 'MAL'} lineas {len(residuo)}; "
              f"{residuo[-1] if residuo else 'sin linea [Q4 RESIDUO SK-104]'}")
@@ -4408,6 +4455,9 @@ def main() -> None:
                     help="clave: desde cuando se leen los registros (docker logs "
                          "--since)")
     ap.add_argument("--salida", type=pathlib.Path)
+    ap.add_argument("--salida-max", type=int, default=None,
+                    help="carga --largos: tope de tokens de salida por pedido "
+                         "(por defecto 3000; no baja de 2000)")
     a = ap.parse_args()
     if a.modo == "guardia":
         guardia(a)

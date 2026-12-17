@@ -252,6 +252,8 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
             assert np.array_equal(filas["g_hoja"][b, q], gs[b, q, kh].numpy())
             if orig == F.HOJA_BONO:
                 assert filas["idx"][b, j] == kh
+                # the chain index the leaf replaced, kept for the residue rule
+                assert filas[F.CAMPO_IDX_CADENA][b, j] == idx_cad[j]
                 assert filas["origen"][b, q] == F.ORIGEN_BONO
                 assert np.array_equal(filas["lp"][b, q], filas["lp_hoja"][b, q])
                 for k in ("s", "x", "g"):
@@ -325,6 +327,23 @@ def test_tree_capture_on_gpu(tmp_path, monkeypatch, caso):
     assert cuenta["corr_1"] + cuenta["corr_2"] + cuenta["corr_otro"] == total
     assert cuenta["crudo_1"] + cuenta["crudo_2"] + cuenta["crudo_otro"] == total
     print(AV.linea(acum))
+
+    # per version and tramo (the row's first position): steps, emitted, accepted at
+    # each position (ns >= j + 2) and the leaves, adding up to the version counters
+    v0 = int(filas["meta"]["version"][0])
+    pt = {t: c for (v, t), c in AV.por_tramo().items() if v == v0}
+    tr = filas["meta"]["tramo"][:, 0].astype(int)
+    ns_ = filas["meta"]["ns"].astype(int)
+    for t, c in pt.items():
+        en = tr == t
+        assert c["pasos"] == int(en.sum()) and c["emitidos"] == int(ns_[en].sum())
+        for j in range(P):
+            assert c[f"acept_{j}"] == int((ns_[en] >= j + 2).sum()), (t, j)
+    for k in ("pasos", "emitidos", "hojas_eval_cambio", "hojas_acept_cambio",
+              "hojas_eval_igual", "hojas_acept_igual"):
+        assert sum(c[k] for c in pt.values()) == cuenta[k], k
+    assert sum(c["acept_0"] for c in pt.values()) == cuenta["primer"]
+    print(AV.linea_tramo(AV.por_tramo()))
 
     # trainer side: origins, and the off-path rows only with their position j + 1
     d = dict(filas)

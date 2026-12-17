@@ -324,6 +324,11 @@ CAMPOS_ARBOL = {
     "x_hoja": ((P, K, D), np.dtype("<f2")),   # senales de esa fila
     "g_hoja": ((P, K), np.dtype("<f2")),      # g servida de esa fila
 }
+# opcional, con el arbol: el indice de la cadena en el nodo j cuando la hoja de j se
+# acepto (``idx[j]`` pasa a ser el de la hoja); en las otras posiciones no vale (la
+# cadena esta en ``idx``). Lo usa el entrenador para la regla del residuo de la hoja.
+CAMPO_IDX_CADENA = "idx_cadena"
+IDX_CADENA = ((P,), np.dtype("i1"))
 # opcional, solo con el estado (formato 2): h [P, H] en bf16 guardado como sus bits
 # int16 (como el ``h5`` de la captura completa; ``h_float32`` lo pasa a float32)
 CAMPO_H = "h"
@@ -426,6 +431,11 @@ def leer_fragmento(d: str | pathlib.Path,
                 raise ValueError(f"{d}: {k}.npy {a.shape} {a.dtype}; va "
                                  f"{(n, *forma)} {dt}")
             out[k] = a
+        if (d / f"{CAMPO_IDX_CADENA}.npy").exists():
+            a = np.load(d / f"{CAMPO_IDX_CADENA}.npy")
+            if a.shape != (n, *IDX_CADENA[0]) or a.dtype != IDX_CADENA[1]:
+                raise ValueError(f"{d}: {CAMPO_IDX_CADENA}.npy {a.shape} {a.dtype}")
+            out[CAMPO_IDX_CADENA] = a
     return out
 
 
@@ -456,6 +466,11 @@ def escribir_fragmento(raiz: str | pathlib.Path, numero: int,
             if a.shape != (n, *forma) or a.dtype != dt:
                 raise ValueError(f"{k}: {a.shape} {a.dtype}; va {(n, *forma)} {dt}")
             np.save(tmp / f"{k}.npy", a)
+        if CAMPO_IDX_CADENA in arreglos:
+            a = np.ascontiguousarray(arreglos[CAMPO_IDX_CADENA])
+            if a.shape != (n, *IDX_CADENA[0]) or a.dtype != IDX_CADENA[1]:
+                raise ValueError(f"{CAMPO_IDX_CADENA}: {a.shape} {a.dtype}")
+            np.save(tmp / f"{CAMPO_IDX_CADENA}.npy", a)
     fin = raiz / f"{numero:06d}"
     tmp.rename(fin)
     return fin

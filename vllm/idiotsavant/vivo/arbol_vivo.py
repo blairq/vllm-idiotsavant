@@ -45,6 +45,10 @@ contadores por version de la capa y deja la linea ``[Q4 VIVO ARBOL]``:
   primeros de la fila del nodo respecto de los puntajes crudos;
 - posiciones por origen;
 - puesto del emitido entre los 16 con los puntajes corregidos y con los crudos.
+Y, por version y tramo (el de la primera posicion de la fila), la linea
+``[Q4 VIVO TRAMO]``: pasos, tok/paso, aceptacion por posicion (j aceptado si
+ns >= j + 2) y hojas evaluadas/aceptadas cambiando el orden y sin cambiarlo. Todo en
+el hilo escritor: nada nuevo en el paso.
 """
 
 from __future__ import annotations
@@ -70,7 +74,8 @@ SIN = P  # paso de una fila que no es del borrador (el rechazo liviano la saltea
 LINEA_CADA = 1  # la linea [Q4 VIVO ARBOL] cada tantos bloques de la captura
 # columnas de los buffers de la captura del arbol
 O_HIDX, O_HTOK, O_HORIG, O_HEVAL, O_ORIG = 0, P, 2 * P, 3 * P, 4 * P
-NI = 5 * P
+O_ICAD = 5 * P  # indice de la cadena en j con la hoja de j aceptada (idx_cadena)
+NI = 6 * P
 O_LPH, O_SH = 0, P * K
 N32 = 2 * P * K
 O_XH, O_GH = 0, P * K * D
@@ -341,6 +346,8 @@ def _verif_kernel(idx_ptr, fila_de_ptr, sobra, padre_ptr, tok_ptr, tau_ptr, acep
                     m = r < K_ * D_
                     tl.store(b16_ptr + f * b16_s0 + O_X + q * K_ * D_ + r,
                              tl.load(h16 + q * K_ * D_ + r, mask=m), mask=m)
+                    # el de la cadena queda aparte (la regla del residuo lo pide)
+                    tl.store(fi + 5 * P_ + j, tl.load(bi_ptr + f * bi_s0 + O_IDX + j))
                     tl.store(bi_ptr + f * bi_s0 + O_IDX + j, hidx)
                     tl.store(fi + 4 * P_ + q, ORIGEN_BONO)
 
@@ -474,8 +481,11 @@ class CapturaArbol:
              "s_hoja": a32[:, O_SH:O_SH + P * K].reshape(m, P, K),
              "x_hoja": a16[:, O_XH:O_XH + P * K * D].reshape(m, P, K, D),
              "g_hoja": a16[:, O_GH:O_GH + P * K].reshape(m, P, K)}
-        return {k: np.ascontiguousarray(v).astype(F.CAMPOS_ARBOL[k][1])
-                for k, v in c.items()}
+        out = {k: np.ascontiguousarray(v).astype(F.CAMPOS_ARBOL[k][1])
+               for k, v in c.items()}
+        out[F.CAMPO_IDX_CADENA] = np.ascontiguousarray(
+            ai[:, O_ICAD:O_ICAD + P]).astype(F.IDX_CADENA[1])
+        return out
 
 
 # --- contadores (hilo escritor) ---------------------------------------------------
@@ -485,6 +495,8 @@ CLAVES = ("pasos", "emitidos", "primer", "hojas_eval_cambio", "hojas_acept_cambi
           "pasos_arbol_t", "corr_1", "corr_2", "corr_otro",
           "crudo_1", "crudo_2", "crudo_otro")
 _cuentas: dict = collections.defaultdict(collections.Counter)
+# por (version, tramo): pasos, emitidos, acept_0 .. acept_{P-1}, hojas_*
+_por_tramo: dict = collections.defaultdict(collections.Counter)
 _candado = threading.Lock()
 
 
@@ -492,6 +504,13 @@ def reiniciar() -> None:
     """Los contadores en cero: son solo del arranque en curso (``CapturaArbol``)."""
     with _candado:
         _cuentas.clear()
+        _por_tramo.clear()
+
+
+def por_tramo() -> dict:
+    """Copia de los contadores por (version, tramo)."""
+    with _candado:
+        return {k: dict(c) for k, c in _por_tramo.items()}
 
 
 def _puesto(punt: np.ndarray, k: np.ndarray) -> np.ndarray:
@@ -521,7 +540,26 @@ def contar(filas: dict) -> dict:
     origen = filas["origen"]
     horig = filas["hoja_origen"]
     heval = filas["hoja_eval"].astype(bool)
+    tramo = np.minimum(m["tramo"][:, 0].astype(np.int64), len(opciones.TRAMOS) - 1)
+    # hojas evaluadas: cambio el orden de los dos primeros de la fila del nodo
+    rh, jh = np.nonzero(heval)
+    cambio_h = (np.argsort(-corr[rh, jh], 1, kind="stable")[:, :2]
+                != np.argsort(-s[rh, jh], 1, kind="stable")[:, :2]).any(1)
+    acept_h = horig[rh, jh] == F.HOJA_BONO
     with _candado:
+        for v, t in {(int(a), int(b)) for a, b in zip(m["version"], tramo,
+                                                      strict=True)}:
+            st = (m["version"] == v) & (tramo == t)
+            ct = _por_tramo[(v, t)]
+            ct["pasos"] += int(st.sum())
+            ct["emitidos"] += int(ns[st].sum())
+            for j in range(P):
+                ct[f"acept_{j}"] += int((ns[st] >= j + 2).sum())
+            sh = st[rh]
+            ct["hojas_eval_cambio"] += int((sh & cambio_h).sum())
+            ct["hojas_acept_cambio"] += int((sh & cambio_h & acept_h).sum())
+            ct["hojas_eval_igual"] += int((sh & ~cambio_h).sum())
+            ct["hojas_acept_igual"] += int((sh & ~cambio_h & acept_h).sum())
         for v in np.unique(m["version"]):
             sel = m["version"] == v
             c = _cuentas[int(v)]
@@ -551,17 +589,11 @@ def contar(filas: dict) -> dict:
                     c[f"{nombre}_1"] += int((hay & (pz == 0)).sum())
                     c[f"{nombre}_2"] += int((hay & (pz == 1)).sum())
                     c[f"{nombre}_otro"] += int((~hay | (pz > 1)).sum())
-            # hojas evaluadas: cambio el orden de los dos primeros de la fila del nodo
-            r, j = np.nonzero(heval & sel[:, None])
-            if len(r):
-                o_c = np.argsort(-corr[r, j], 1, kind="stable")[:, :2]
-                o_s = np.argsort(-s[r, j], 1, kind="stable")[:, :2]
-                cambio = (o_c != o_s).any(1)
-                ac = horig[r, j] == F.HOJA_BONO
-                c["hojas_eval_cambio"] += int(cambio.sum())
-                c["hojas_acept_cambio"] += int((cambio & ac).sum())
-                c["hojas_eval_igual"] += int((~cambio).sum())
-                c["hojas_acept_igual"] += int((~cambio & ac).sum())
+            sv = sel[rh]
+            c["hojas_eval_cambio"] += int((sv & cambio_h).sum())
+            c["hojas_acept_cambio"] += int((sv & cambio_h & acept_h).sum())
+            c["hojas_eval_igual"] += int((sv & ~cambio_h).sum())
+            c["hojas_acept_igual"] += int((sv & ~cambio_h & acept_h).sum())
         return {v: dict(c) for v, c in _cuentas.items()}
 
 
@@ -585,3 +617,19 @@ def linea(acum: dict) -> str:
             f"{c.get('corr_2', 0)}/{c.get('corr_otro', 0)}, crudo "
             f"{c.get('crudo_1', 0)}/{c.get('crudo_2', 0)}/{c.get('crudo_otro', 0)}")
     return "[Q4 VIVO ARBOL] " + " | ".join(partes)
+
+
+def linea_tramo(pt: dict) -> str:
+    """``[Q4 VIVO TRAMO]``: por version y tramo, pasos, tok/paso, aceptacion por
+    posicion (aceptados en j / pasos) y hojas evaluadas/aceptadas."""
+    partes = []
+    for (v, t), c in sorted(pt.items()):
+        p = max(c.get("pasos", 0), 1)
+        partes.append(
+            f"version {v} {opciones.TRAMOS[t]}: pasos {c.get('pasos', 0)}, tok/paso "
+            f"{c.get('emitidos', 0) / p:.3f}, aceptacion por posicion "
+            + "/".join(f"{c.get(f'acept_{j}', 0) / p:.3f}" for j in range(P))
+            + f"; hojas evaluadas/aceptadas cambiando el orden "
+            f"{c.get('hojas_eval_cambio', 0)}/{c.get('hojas_acept_cambio', 0)}, sin "
+            f"cambiarlo {c.get('hojas_eval_igual', 0)}/{c.get('hojas_acept_igual', 0)}")
+    return "[Q4 VIVO TRAMO] " + " | ".join(partes)
