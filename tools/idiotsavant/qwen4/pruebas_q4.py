@@ -495,6 +495,19 @@ def huella(ids: list[int], n: int = 300) -> str:
     return hashlib.sha1(",".join(map(str, ids[:n])).encode()).hexdigest()[:10]
 
 
+def huella_todo(ids: list[int]) -> str:
+    """sha1 corto de TODOS los ids generados y cuantos cubre: ``<hash>/<n>``."""
+    return f"{huella(ids, len(ids))}/{len(ids)}"
+
+
+def guardar_ids(a, fila: dict, caso: str, r: dict) -> None:
+    """La huella completa de un caso en ``hash_<caso>_todo`` y sus ids generados en el
+    adjunto ``ids_<caso>`` (``comparar_ids`` ubica el primer token distinto)."""
+    fila[f"hash_{caso}_todo"] = huella_todo(r["ids"])
+    adjunto(a, f"ids_{caso}", json.dumps({"ids": r["ids"],
+                                          "cortado": bool(r["cortado"])}))
+
+
 def medido(s, nombre: str, ids: list[int], max_tokens: int, limite: float,
            muestreo: dict | None = None) -> dict:
     """``generar`` con su propia lectura de /metrics antes y despues: agrega ``tpp``
@@ -898,6 +911,7 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
         # una generacion cortada (tope de la bateria) no es la completa: el hash
         # lleva la marca y ``igual-que`` no lo compara como si lo fuera
         fila[f"hash_{tipo}"] = huella(r["ids"]) + (CORTADO if r["cortado"] else "")
+        guardar_ids(a, fila, tipo, r)
         if tipo == "prosa":
             fila["_ids_prosa"] = r["ids"]
             adjunto(a, "prosa", json.dumps({"ids": r["ids"], "texto": r["texto"]}))
@@ -906,7 +920,7 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
                  f"{t_cal:.2f} s)  pp {r['pp']:6.0f} tok/s"
                  f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}"
                  f"  tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  "
-                 f"hash {fila[f'hash_{tipo}']}")
+                 f"hash {fila[f'hash_{tipo}']} todo {fila[f'hash_{tipo}_todo']}")
         if tipo == "prosa" and r["ids"]:
             gen = r["ids"][:300]
             malos = fila["no_argmax_300"] = s.no_argmax(ids, gen, limite + 10)
@@ -967,6 +981,7 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
     fila["tg_10k"] = round(r["tg"], 1) if r["tg"] else ""
     fila["tpp_10k"] = round(r["tpp"], 2)
     fila["ms_paso_10k"] = round(r["ms_paso"], 2) if r["ms_paso"] else ""
+    guardar_ids(a, fila, "10k", r)
     # El panel corta la fila a 140 caracteres: el calentamiento va adelante.
     p.anotar(f"velocidad 10k {'ok ' if ok else 'MAL'} prompt {r['prompt']} "
              f"(min {MINIMO_LARGO}) calentamiento {t_cal:.2f} s  "
@@ -1121,8 +1136,9 @@ TOKENS_CORTO = 2000
 def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
     """``--muestreo opencode-corto`` (etapa T1 de DECISIONES 81): el prompt de codigo
     con el perfil ``PERFIL_CORTO``, ``SEMILLA_OPENCODE`` y hasta ``TOKENS_CORTO``
-    tokens, dos veces: hash en ``hash_opencode`` (lo compara ``--igual-que``) y la
-    repeticion con la misma semilla."""
+    tokens, dos veces: hash de los primeros 300 en ``hash_opencode`` y de todos en
+    ``hash_opencode_todo`` (los compara ``--igual-que``), ids en adjuntos, y la
+    repeticion con la misma semilla sobre la huella completa."""
     p = s.panel
     d = PERFILES_OPENCODE[PERFIL_CORTO]
     p.etapa("muestreo opencode-corto", SEGUNDOS_OPENCODE)
@@ -1138,11 +1154,15 @@ def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
         if r["pp"] is None:
             p.anotar(f"opencode-corto MAL {PERFIL_CORTO} codigo{vez}: sin tiempo")
             return
-        h = huella(r["ids"])  # el tope es fijo: cortado o no, se compara
+        # el tope es fijo: cortado o no, se compara
+        h = huella_todo(r["ids"])
         hashes.append(h)
         if not vez:
-            fila["hash_opencode"] = h
+            fila["hash_opencode"] = huella(r["ids"])
             fila["tpp_opencode"] = round(r["tpp"], 2)
+            guardar_ids(a, fila, "opencode", r)
+        else:
+            adjunto(a, "ids_opencode_otra", json.dumps({"ids": r["ids"]}))
         ok = bool(r["acep"]) and r["generados"] > 1
         p.anotar(f"opencode-corto {'ok ' if ok else 'MAL'} {PERFIL_CORTO} codigo{vez}"
                  f"  prompt {r['prompt']}  gen {r['generados']}"
@@ -2253,21 +2273,42 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     """Fila ``igual-que``: mismos textos generados (hash de prosa y de codigo) y la
     misma consistencia que la corrida de referencia; MAL si algo difiere. Un hash de
     una generacion cortada (``CORTADO``, de este lado o de la referencia) no se
-    compara: la fila es MAL y lo dice ("cortado, sin comparar"), no "distinto". Si
-    alguna de las dos tiene ``hash_opencode`` (``--muestreo opencode-corto``: corta
-    siempre en el mismo tope, sin marca), tambien se compara."""
-    claves = ["hash_prosa", "hash_codigo", "no_argmax_300"]
-    if fila.get("hash_opencode") or ref.get("hash_opencode"):
-        claves.append("hash_opencode")
-    pares = [(k, str(fila.get(k, "")), str(ref.get(k, ""))) for k in claves]
-    cortados = {k for k, a, b in pares if CORTADO in a or CORTADO in b}
-    ok = not cortados and all(a == b for _, a, b in pares)
+    compara: la fila es MAL y lo dice ("cortado, sin comparar"), no "distinto".
+
+    Por caso (prosa y codigo siempre; funcion, 10k y opencode si alguna de las dos
+    filas lo tiene), la huella COMPLETA (``hash_<caso>_todo``, todos los ids
+    generados) cuando las dos filas la tienen ("completa N/N"); si no, la de los
+    primeros 300 ("solo 300: ..."). ``opencode`` (``--muestreo opencode-corto``)
+    corta siempre en el mismo tope: se compara aunque este cortado. Una linea por
+    caso y una de resumen."""
+    ok = True
+    casos = ["prosa", "codigo"] + [c for c in ("funcion", "10k", "opencode")
+                                   if fila.get(f"hash_{c}") or ref.get(f"hash_{c}")
+                                   or fila.get(f"hash_{c}_todo")
+                                   or ref.get(f"hash_{c}_todo")]
+    for c in casos:
+        a, b = str(fila.get(f"hash_{c}", "")), str(ref.get(f"hash_{c}", ""))
+        ta, tb = str(fila.get(f"hash_{c}_todo", "")), str(ref.get(f"hash_{c}_todo",
+                                                                  ""))
+        if c != "opencode" and (CORTADO in a or CORTADO in b):
+            igual, texto = False, f"{a} (ref {b}) cortado, sin comparar"
+        elif ta and tb:
+            igual = ta == tb
+            texto = (f"completa {ta.split('/')[-1]}/{tb.split('/')[-1]}: {ta}"
+                     + ("" if igual else f" (ref {tb})"))
+        else:
+            igual = a == b
+            falta = "la referencia" if ta else "esta corrida" if tb else "ninguna"
+            texto = (f"solo 300 ({falta} no tiene la completa): {a}"
+                     + ("" if igual else f" (ref {b})"))
+        ok &= igual
+        panel.anotar(f"igual-que    {'ok ' if igual else 'MAL'} {c:8s} {texto}")
+    na, nb = str(fila.get("no_argmax_300", "")), str(ref.get("no_argmax_300", ""))
+    ok &= na == nb
     marca = "ok " if ok else "MAL"
     panel.anotar(f"igual-que    {marca} mismas respuestas que la corrida "
-                 f"{ref.get('fecha')} ({ref.get('commit')}): "
-                 + ", ".join(f"{k} {a}" + (" (cortado, sin comparar)" if k in cortados
-                                          else "" if a == b else f" (ref {b})")
-                             for k, a, b in pares))
+                 f"{ref.get('fecha')} ({ref.get('commit')}): {len(casos)} casos; "
+                 f"no_argmax_300 {na}" + ("" if na == nb else f" (ref {nb})"))
     return ok
 
 
@@ -2448,7 +2489,7 @@ def main() -> None:
     proc = None
     fila = {"fecha": time.strftime("%F %T"), "modo": config,
             "commit": codigo["commit"], "sucio": codigo["sucio"],
-            "idioma": idioma(a), "esfuerzo": ESFUERZO}
+            "idioma": idioma(a), "esfuerzo": ESFUERZO, "sello": a.sello}
     panel.anotar(f"textos       {fila['idioma']}, reasoning_effort {ESFUERZO} en la "
                  "velocidad (coherencia: low)")
     # --volcado-capas pone su carpeta con el sello de la corrida (entorno de la llave)
@@ -2592,7 +2633,9 @@ def main() -> None:
                 "tpp_ficha_codigo", "tg_ficha_codigo", "hash_ficha_codigo",
                 "tpp_ficha_funcion", "tg_ficha_funcion", "hash_ficha_funcion",
                 "tpp_agente", "tg_agente", "acep_agente", "tpp_agente_1",
-                "tpp_agente_2", "tpp_agente_3", "hash_opencode", "tpp_opencode"]
+                "tpp_agente_2", "tpp_agente_3", "hash_opencode", "tpp_opencode",
+                "sello", "hash_prosa_todo", "hash_codigo_todo", "hash_funcion_todo",
+                "hash_10k_todo", "hash_opencode_todo"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 

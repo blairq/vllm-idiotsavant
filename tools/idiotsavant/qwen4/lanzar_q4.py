@@ -203,6 +203,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "comparar_decode": Herramienta("volcado_decode_q4.py", False,
                                    "diferencia por capa y a la salida, en decode, "
                                    "entre dos arranques con los tokens forzados"),
+    "comparar_ids": Herramienta("comparar_ids_q4.py", False,
+                                "primer token generado distinto por caso entre dos "
+                                "corridas de pruebas_q4 (adjuntos de ids)"),
     "tokenizer": Herramienta("tokenizer_q4.py", False,
                              "tiempo de plantilla de chat y tokenizer en CPU"),
     "servir_candidata": Herramienta("servir_candidata_q4.py", False,
