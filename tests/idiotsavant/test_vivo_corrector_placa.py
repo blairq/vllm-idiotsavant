@@ -5,9 +5,9 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
 
 * ``test_ngram_kernel_on_gpu``: the n-gram table (keys, counts, last tokens,
   overflow counter) is identical, also with a tiny table that overflows.
-* ``test_signals_kernel_on_gpu``: the 17 signals, g (MLP) and the walked matrix
-  agree with a loaded layer (hidden 16 padded into 64, and a full 64); the request
-  outside the live group and T = 0 give the scores bit for bit.
+* ``test_signals_kernel_on_gpu``: the signals of ``SENALES_VIVO``, g (MLP) and the
+  walked matrix agree with a loaded layer (hidden 16 padded into 64, and a full
+  64); the request outside the live group and T = 0 give the scores bit for bit.
 * ``test_identity_on_gpu``: slot 0, and a layer with its last layer at zero, give
   the draft scores converted to float32 bit for bit; a row with no request is left
   untouched.

@@ -560,8 +560,11 @@ def test_senales_sin_puesto_entre_los_16():
     from vllm.idiotsavant.vivo import corrector_formato as F
 
     nombres = list(F.SENALES_VIVO)
-    assert len(nombres) == F.D == 17 and F.ENTRADA == 27
-    assert F.SENALES_VERSION == 3 and F.D_POR_VERSION[1] != F.D
+    # version 4 (17-12, poda aprobada por el dueno): las 6 senales con peso;
+    # ``largo`` sigue con el contexto de la version 3
+    assert nombres == ["lq_sin", "par", "largo", "sig_qmax", "sig_ent", "sig_lse"]
+    assert len(nombres) == F.D == 6 and F.ENTRADA == 16
+    assert F.SENALES_VERSION == 4 and F.D_POR_VERSION[3] != F.D
     assert not hasattr(F, "CAMINO") and "solo p" in F.CONTEXTO_LARGO
     assert not [x for x in nombres if re.search(r"pri|puesto|rank|orden", x)]
     viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
@@ -929,8 +932,18 @@ def test_capa_en_vivo_con_el_arbol_fila_84():
     assert 'getattr(self.a, "fuera_de_camino", False)' in cv
     assert not _git("diff", "--name-only", ARBOL_BASE, "--",
                     "vllm/v1/worker/gpu/spec_decode/rejection_sampler.py",
-                    "vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py",
-                    "vllm/idiotsavant/vivo/corrector_kernels.py").split()
+                    "vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py"
+                    ).split()
+    # los kernels de la captura y del rechazo liviano, los de siempre; las senales
+    # (``senales_pos_kernel``/``senales_prev_kernel``) cambiaron con la version 4
+    # (17-12, la poda a 6 senales), que no toca el rechazo ni la captura
+    ck = "vllm/idiotsavant/vivo/corrector_kernels.py"
+    antes = _git("show", f"{ARBOL_BASE}:{ck}")
+    ahora = (RAIZ / ck).read_text()
+    for n in ("_mezcla", "_buscar", "ngramas_kernel", "captura_propuesta_kernel",
+              "captura_emitido_kernel", "_fila_borrador", "rechazo_lse_kernel",
+              "rechazo_lp_kernel"):
+        assert _cuerpo(ahora, n) == _cuerpo(antes, n), n
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 84 |")]
     assert fila and "desactivada por defecto" in fila[0]
 

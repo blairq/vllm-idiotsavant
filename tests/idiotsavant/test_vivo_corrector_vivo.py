@@ -35,11 +35,34 @@ from vivo import corrector_vivo as CV  # noqa: E402
 torch = pytest.importorskip("torch")
 FMT = CV.FMT
 K, P, D = FMT.K, FMT.P, FMT.D
+# the 17 signals of version 3: the diagnostics that read the list and pair signals
+# by name (relation, push, list ablations, new signals) only run on such captures
+SENALES_V3 = ("lq_sin", "en_lista", "veces", "lejania", "qwen", "suc", "lista_lq",
+              "lista_masa", "lista_lmasa", "par", "largo", "veces_par", "sig_qmax",
+              "sig_ent", "sig_lse", "sig_n", "sig_hay")
+
+
+@pytest.fixture
+def senales_v3(monkeypatch):
+    """The shared format as it was in signal version 3 (17 signals), for the
+    diagnostics that need it; everything else runs on the current version."""
+    from vivo import corrector_ablacion as ca
+
+    d = len(SENALES_V3)
+    monkeypatch.setattr(FMT, "SENALES_VIVO", SENALES_V3)
+    monkeypatch.setattr(FMT, "SENALES_VERSION", 3)
+    monkeypatch.setattr(FMT, "D", d)
+    monkeypatch.setattr(FMT, "ENTRADA", d + FMT.NT + P)
+    monkeypatch.setitem(FMT.CAMPOS, "x", ((P, K, d), FMT.CAMPOS["x"][1]))
+    monkeypatch.setattr(ca, "SENALES", SENALES_V3)
+    monkeypatch.setattr(ca, "VARIANTES", ca.variantes(SENALES_V3))
+    monkeypatch.setattr(sys.modules[__name__], "D", d)
 
 
 def _fragment(n: int, seed: int, signal: bool, first_request: int, H: int = 0,
               other_group: float = 0.0) -> dict:
-    """Steps with s ~ N(0, 1) and one list flag (signal 1, ``en_lista``); the Qwen4 p
+    """Steps with s ~ N(0, 1) and one flag in signal column 1 (``par`` in version
+    4, the list flag ``en_lista`` under ``senales_v3``); the Qwen4 p
     is softmax(s + 2.5 * flag) with signal, or with an unrelated random flag. ``H``:
     adds the draft state field ``h`` (bf16 bits); ``other_group``: that fraction of
     rows comes from the control group."""
@@ -235,42 +258,46 @@ def test_partial_and_rotated_fragments_are_skipped(tmp_path):
 
 def test_signals_version1_rejected(tmp_path, capsys):
     """Signals of another version: a layer of version 1 (19 signals, with the rank
-    ones) or 2 (``largo`` by the memory path) is refused at load with the reason;
-    a captured fragment of version 1 (19 signals, no version file) or 2 (17
-    signals, no version file: written before version 3) is skipped by the trainer
-    and counted, with a row; no conversion. A fragment written now carries the
-    version file."""
+    ones), 2 (``largo`` by the memory path) or 3 (17 signals, before the pruning to
+    6) is refused at load with the reason; a captured fragment of version 1 (19
+    signals, no version file), 2 (17 signals, no version file: written before
+    version 3) or 3 (17 signals, version file) is skipped by the trainer and
+    counted, with a row; no conversion. A fragment written now carries the version
+    file."""
     from safetensors.numpy import save
 
-    assert FMT.SENALES_VERSION == 3 and FMT.D == 17 and FMT.ENTRADA == 27
+    assert FMT.SENALES_VERSION == 4 and FMT.D == 6 and FMT.ENTRADA == 16
     w = {k: np.asarray(v, np.float32) for k, v in FMT.cero(3).items()}
     w["W1"] = np.zeros((w["W1"].shape[0], 19 + FMT.NT + P), np.float32)
     meta = dict(FMT.metadatos(3, w["W1"].shape[0]), senales_version="1")
     with pytest.raises(ValueError, match="version de senales '1'"):
         FMT.leer_pesos(save(w, metadata=meta))
-    w = {k: np.asarray(v, np.float32) for k, v in FMT.cero(3).items()}
-    meta = dict(FMT.metadatos(3, w["W1"].shape[0]), senales_version="2")
-    with pytest.raises(ValueError, match="version de senales '2'"):
-        FMT.leer_pesos(save(w, metadata=meta))
-    FMT.escribir_fragmento(tmp_path, 1, _fragment(20, 2, True, 0))
-    FMT.escribir_fragmento(tmp_path, 2, _fragment(20, 3, True, 10))
-    FMT.escribir_fragmento(tmp_path, 3, _fragment(20, 4, True, 20))
-    assert (tmp_path / "000002" / FMT.SENALES_ARCHIVO).read_text().strip() == "3"
+    for ver in ("2", "3"):
+        w = {k: np.asarray(v, np.float32) for k, v in FMT.cero(3).items()}
+        meta = dict(FMT.metadatos(3, w["W1"].shape[0]), senales_version=ver)
+        with pytest.raises(ValueError, match=f"version de senales '{ver}'"):
+            FMT.leer_pesos(save(w, metadata=meta))
+    for i in range(4):
+        FMT.escribir_fragmento(tmp_path, i + 1, _fragment(20, 2 + i, True, 10 * i))
+    assert (tmp_path / "000002" / FMT.SENALES_ARCHIVO).read_text().strip() == "4"
     x = np.load(tmp_path / "000001" / "x.npy")
-    np.save(tmp_path / "000001" / "x.npy",
-            np.zeros((*x.shape[:3], FMT.D_POR_VERSION[1]), np.float16))
+    for n, d_ in ((1, FMT.D_POR_VERSION[1]), (3, FMT.D_POR_VERSION[2]),
+                  (4, FMT.D_POR_VERSION[3])):
+        np.save(tmp_path / f"{n:06d}" / "x.npy",
+                np.zeros((*x.shape[:3], d_), np.float16))
     (tmp_path / "000001" / FMT.SENALES_ARCHIVO).unlink()
     (tmp_path / "000003" / FMT.SENALES_ARCHIVO).unlink()
-    with pytest.raises(FMT.SenalesDeOtraVersion, match="version 1"):
-        FMT.leer_fragmento(tmp_path / "000001")
-    with pytest.raises(FMT.SenalesDeOtraVersion, match="version 2"):
-        FMT.leer_fragmento(tmp_path / "000003")
+    (tmp_path / "000004" / FMT.SENALES_ARCHIVO).write_text("3\n")
+    for n, v in ((1, 1), (3, 2), (4, 3)):
+        with pytest.raises(FMT.SenalesDeOtraVersion, match=f"version {v}"):
+            FMT.leer_fragmento(tmp_path / f"{n:06d}")
     lec = CV.Lector(tmp_path)
     frs = lec.nuevos()
     assert [f["_numero"] for f in frs] == [2]
-    assert lec.salteados == 2 and lec.otra_version == 2
+    assert lec.salteados == 3 and lec.otra_version == 3
     fila = capsys.readouterr().out
     assert "fragmento salteado" in fila and "version 1" in fila
+    assert "version 3" in fila
 
 
 def test_control_tolerates_f16_only():
@@ -954,6 +981,7 @@ def _relation_case(tmp_path, monkeypatch, seed, cross: float, suc: bool = False)
     return CV.relacion(pos, semilla=1)
 
 
+@pytest.mark.usefixtures("senales_v3")
 def test_relation_finds_a_known_h_cross(tmp_path, monkeypatch):
     """y = p - q0 depends on flag x h_0: the H x L cross has a clear own
     contribution and the formula with it explains more than without."""
@@ -964,6 +992,7 @@ def test_relation_finds_a_known_h_cross(tmp_path, monkeypatch):
     assert abs(r["y_aporte"]["HxE"]["dif"]) < 0.02
 
 
+@pytest.mark.usefixtures("senales_v3")
 def test_relation_h_without_signal_adds_nothing(tmp_path, monkeypatch):
     """p does not depend on h: the h groups add about nothing to y and to a(j),
     while the list (L1) carries the signal and a pair seen only on listed
@@ -1412,6 +1441,7 @@ def test_new_signals_n5_by_hand():
     _causal(d, fila, j, p, p, 1)
 
 
+@pytest.mark.usefixtures("senales_v3")
 def test_new_signals_measure_runs_on_a_capture(tmp_path, capsys):
     """``--nuevas DIR``: the rows come out (coverage, R2 per cut, the three tables,
     the paired layers with G0 and GF) and the 17-signal layer equals one trained
@@ -1615,6 +1645,7 @@ def test_hold_out_by_whole_requests_once_a_layer_is_served(tmp_path, engine, cap
     assert "estimacion PROVISIONAL" not in capsys.readouterr().out
 
 
+@pytest.mark.usefixtures("senales_v3")
 def test_push_rebuilt_and_four_conditions(tmp_path):
     """``--empujon``: w is beta of the position's tramo on list members plus
     beta_pares on stored successors at j = 0 only; with beta 0 the four conditions
@@ -1988,6 +2019,7 @@ def test_cycle_row_has_the_net_against_v0(tmp_path, engine, capsys):
 from vivo import corrector_ablacion as CA  # noqa: E402
 
 
+@pytest.mark.usefixtures("senales_v3")
 def test_ablation_columns_and_filtered_signal(tmp_path):
     """A variant zeroes exactly its columns (copy); the extra column of (j) is
     max(log q, -30) / 10 of the draft q after penalties and filters, and 1 where the
@@ -2011,6 +2043,7 @@ def test_ablation_columns_and_filtered_signal(tmp_path):
     assert (xn[..., 0][~vivo] == -3.0).all()
 
 
+@pytest.mark.usefixtures("senales_v3")
 def test_ablation_zeroed_columns_never_move_so_it_is_the_reduced_layer(tmp_path):
     """A zeroed input column gets exactly zero gradient, so Adam leaves its W1
     column at the initial value and the layer is the reduced one (W1 restricted to
@@ -2041,6 +2074,7 @@ def test_ablation_holds_out_the_k_most_recent_requests(tmp_path):
         CA.apartar_k(pos, 10)
 
 
+@pytest.mark.usefixtures("senales_v3")
 def test_ablation_runs_on_a_capture(tmp_path, capsys):
     """The whole ablation on a capture: only rows served with version >= 9 and
     positions with draft tau 1 enter (hand count); the parameter-free rows are

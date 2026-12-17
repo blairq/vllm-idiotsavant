@@ -8,9 +8,9 @@ corrector uses on the CPU:
 * ``test_ngram_kernel_matches_reference``: the per-request n-gram table (keys,
   counts, last tokens, overflow counter) is identical after several steps, also with
   a tiny table that overflows.
-* ``test_signals_kernel_matches_reference``: the 17 signals, g and the walked
-  matrix agree for every (request, j, prev, k), with a layer loaded (hidden 16 padded
-  into a 64-wide slot, and a full 64).
+* ``test_signals_kernel_matches_reference``: the signals of ``SENALES_VIVO``, g and
+  the walked matrix agree for every (request, j, prev, k), with a layer loaded
+  (hidden 16 padded into a 64-wide slot, and a full 64).
 * ``test_largo_context_rule``: ``largo`` uses the exact context at j = 0 and 1 and
   only prev for j >= 2 (synthetic request).
 * ``test_slot_zero_is_bitwise_identity``: with slot 0 in service the walked matrix

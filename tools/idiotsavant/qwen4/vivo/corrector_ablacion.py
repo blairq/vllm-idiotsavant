@@ -8,13 +8,16 @@ cada variante, una capa de formato 1 entrenada desde los mismos pesos iniciales,
 con los mismos pasos, lotes y semilla (``corrector_vivo.entrenar``); las columnas
 que la variante saca van en cero al entrenar y al evaluar:
 
-* (a) las 17; (b) solo ``lq_sin`` (con el tramo y la posicion, que van siempre);
-  (c) ``lq_sin``, ``par``, ``sig_qmax``, ``sig_ent``, ``sig_lse``; (d) todas menos
-  las 7 de la lista; (e) todas menos ``suc``, ``largo``, ``veces_par``, ``sig_n``;
-  (f) todas menos ``largo``; (j) las 17 y dos columnas calculadas aca: log q del
+* (a) todas las de la version; (b) solo ``lq_sin`` (con el tramo y la posicion,
+  que van siempre); (c) ``lq_sin``, ``par``, ``sig_qmax``, ``sig_ent``, ``sig_lse``;
+  (d) todas menos las 7 de la lista; (e) todas menos ``suc``, ``largo``,
+  ``veces_par``, ``sig_n``; (f) todas menos ``largo``; (j) todas y dos columnas
+  calculadas aca: log q del
   candidato despues de penalizaciones y filtros (sin capa, como ``lq_sin``:
   max(log q, -30) / 10) y 1 si sobrevive a los filtros; (k) ``lq_sin``, ``par``,
   ``sig_qmax``, ``sig_ent``, ``sig_lse``, ``largo``; (l) las de (k) y ``veces_par``.
+  Una variante que nombra una senal que la version no trae se saltea (con la
+  version 4, de 6 senales, (k) y (l) son (a)).
 
 Una columna en cero es lo mismo que sacarla de la entrada: no aporta a g y su
 columna de W1 recibe gradiente exactamente 0, asi que Adam no la mueve; la capa es
@@ -70,22 +73,28 @@ LISTA = ("en_lista", "veces", "lejania", "qwen", "lista_lq", "lista_masa",
 PARES = ("suc", "largo", "veces_par", "sig_n")
 SOLO_C = ("lq_sin", "par", "sig_qmax", "sig_ent", "sig_lse")
 SEIS = (*SOLO_C, "largo")
-# (clave, nombre, columnas en cero, columnas extra)
-VARIANTES = (
-    ("a", "las 17", (), False),
-    ("b", "solo lq_sin + tramo + posicion",
-     tuple(n for n in SENALES if n != "lq_sin"), False),
-    ("c", "lq_sin, par, sig_qmax, sig_ent, sig_lse",
-     tuple(n for n in SENALES if n not in SOLO_C), False),
-    ("d", "todas menos las 7 de la lista", LISTA, False),
-    ("e", "todas menos suc, largo, veces_par, sig_n", PARES, False),
-    ("f", "todas menos largo", ("largo",), False),
-    ("j", "las 17 + log q filtrada y sobrevive al filtro", (), True),
-    ("k", "las 6: lq_sin, par, sig_qmax, sig_ent, sig_lse, largo",
-     tuple(n for n in SENALES if n not in SEIS), False),
-    ("l", "las 6 + veces_par",
-     tuple(n for n in SENALES if n not in (*SEIS, "veces_par")), False),
-)
+def variantes(senales: tuple[str, ...]) -> tuple:
+    """(clave, nombre, columnas en cero, columnas extra) de cada variante sobre las
+    senales ``senales``."""
+    n = len(senales)
+    return (
+        ("a", f"las {n}", (), False),
+        ("b", "solo lq_sin + tramo + posicion",
+         tuple(x for x in senales if x != "lq_sin"), False),
+        ("c", "lq_sin, par, sig_qmax, sig_ent, sig_lse",
+         tuple(x for x in senales if x not in SOLO_C), False),
+        ("d", "todas menos las 7 de la lista", LISTA, False),
+        ("e", "todas menos suc, largo, veces_par, sig_n", PARES, False),
+        ("f", "todas menos largo", ("largo",), False),
+        ("j", f"las {n} + log q filtrada y sobrevive al filtro", (), True),
+        ("k", "las 6: lq_sin, par, sig_qmax, sig_ent, sig_lse, largo",
+         tuple(x for x in senales if x not in SEIS), False),
+        ("l", "las 6 + veces_par",
+         tuple(x for x in senales if x not in (*SEIS, "veces_par")), False),
+    )
+
+
+VARIANTES = variantes(SENALES)
 MINP_X = (2.0, 4.0, 8.0)
 TAUS = (0.5, 0.7)
 PARTE = 8192

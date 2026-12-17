@@ -47,10 +47,12 @@ OCULTA = 16            # unidades de la capa oculta por defecto (las de cero())
 # version de la definicion de las senales (NORMALIZACION y CONTEXTO_LARGO): unos
 # pesos o una captura de otra no se usan. Version 2 (16-12): sin sig_pri ni sig_pri2
 # (usaban el puesto entre los 16). Version 3 (16-12): ``largo`` en j >= 2 solo con
-# prev (sin el camino por la memoria). Desde la 3 cada fragmento la anota en
-# ``SENALES_ARCHIVO``; sin el archivo se deduce de la cantidad de senales
-SENALES_VERSION = 3
-D_POR_VERSION = {1: 19, 2: 17, 3: 17}   # senales por candidato de cada version
+# prev (sin el camino por la memoria). Version 4 (17-12): solo las 6 senales con
+# peso (fuera las de la lista salvo lq_sin, suc, veces_par, sig_n y sig_hay). Desde
+# la 3 cada fragmento la anota en ``SENALES_ARCHIVO``; sin el archivo se deduce de la
+# cantidad de senales
+SENALES_VERSION = 4
+D_POR_VERSION = {1: 19, 2: 17, 3: 17, 4: 6}   # senales por candidato de cada version
 SENALES_ARCHIVO = "senales.txt"
 ESTADO_MAX = 128       # E (unidades de r_j) maximo del formato 2
 FORMATO_SIN, FORMATO_ESTADO = 1, 2
@@ -60,57 +62,31 @@ OCULTA_MAX = 256       # tope del arranque (VLLM_Q4_VIVO_CORRECTOR_OCULTA, 64 po
 LARGO_MAX = 8          # largo de coincidencia: tope
 
 SENALES_VIVO = (
-    # base (la lista del pedido y la q del borrador sin empujon)
+    # la q del borrador sin empujon
     "lq_sin",       # 0
-    "en_lista",     # 1
-    "veces",        # 2
-    "lejania",      # 3
-    "qwen",         # 4
-    "suc",          # 5
-    "lista_lq",     # 6
-    "lista_masa",   # 7
-    "lista_lmasa",  # 8
     # termino de par del selector
-    "par",          # 9
+    "par",          # 1
     # coincidencia con todo lo emitido en el pedido
-    "largo",        # 10
-    "veces_par",    # 11
+    "largo",        # 2
     # la posicion siguiente si se elige k
-    "sig_qmax",     # 12
-    "sig_ent",      # 13
-    "sig_lse",      # 14
-    "sig_n",        # 15
-    "sig_hay",      # 16
+    "sig_qmax",     # 3
+    "sig_ent",      # 4
+    "sig_lse",      # 5
 )
-D = len(SENALES_VIVO)          # 17
-ENTRADA = D + NT + P           # 27: [x, tramo uno-caliente, j uno-caliente]
+D = len(SENALES_VIVO)          # 6
+ENTRADA = D + NT + P           # 16: [x, tramo uno-caliente, j uno-caliente]
 
 NORMALIZACION = {
     "lq_sin": "max(log q_k, -30) / 10 (q de s_sin: aproximado, ver arriba)",
-    "en_lista": "1 si k esta en la lista del pedido (la de su tramo o la compartida)",
-    "veces": "log2(1 + veces) / 4 * en_lista; veces: apariciones desde que entro",
-    "lejania": "log2(1 + d) / 11 * en_lista; d = tokens desde su ultima aparicion "
-               "al ancla",
-    "qwen": "marca de correccion * en_lista: la ultima vez salio en la posicion del "
-            "rechazo (la emitio el Qwen4 en lugar de la propuesta; la bonificacion "
-            "no cuenta)",
-    "suc": "1 si k esta entre los sucesores guardados de prev (tabla de pares)",
-    "lista_lq": "en_lista * lq_sin",
-    "lista_masa": "en_lista * masa; masa = sum_k q_k * en_lista_k",
-    "lista_lmasa": "en_lista * max(log(masa), -10) / 10",
     "par": "(pares[j, prev, k] - unario[j, k]) / 10 (en j = 0, el del ancla)",
     "largo": "L / 8: el mayor n <= 8 tal que los n tokens anteriores seguidos de k "
              "ya aparecieron en todo lo emitido del pedido (contexto: "
              "CONTEXTO_LARGO)",
-    "veces_par": "log(1 + veces que se vio (anterior, k)) / 5",
     "sig_qmax": "max de q' = softmax_16(pares[j + 1, k, :] / (tau_{j+1} T)); 0 si "
                 "j = P - 1",
     "sig_ent": "entropia de q' / log 16; 0 si j = P - 1",
     "sig_lse": "clip(lse_k - media_k' lse_k', -30, 30) / 10, lse de "
                "pares[j + 1, k, :] / (tau_{j+1} T); 0 si j = P - 1",
-    "sig_n": "cuantos de los 16 de la fila pares[j + 1, k, :] ya vinieron despues de "
-             "k / 16",
-    "sig_hay": "1 si hay posicion siguiente (j < P - 1)",
 }
 
 CONTEXTO_LARGO = ("contexto de (j, prev = p), el mas nuevo primero: j = 0, lo emitido "

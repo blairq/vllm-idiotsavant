@@ -56,7 +56,7 @@ from vllm.logger import init_logger
 log = init_logger(__name__)
 
 K, P, D, NT, ENT = F.K, F.P, F.D, F.NT, F.ENTRADA
-FA = 10        # filas [K] de senales_pos_kernel a senales_prev_kernel (las de
+FA = 4         # filas [K] de senales_pos_kernel a senales_prev_kernel (las de
                # corrector_kernels.FA)
 HIST = 8
 SONDEO = 8
@@ -299,23 +299,20 @@ class Corrector:
         (pares, out, unario, cand, ancla, req, temp_t, tau_t, tramo_t, grupo_t) = args
         senales_pos_kernel[(num_reqs, P)](
             pares, out, cand, req, temp_t, tau_t, tramo_t, grupo_t,
-            mem.ids3, mem.ult3, mem.punt3, mem.veces3, mem.corr3, mem.beta_req,
+            mem.ids3, mem.ult3, mem.punt3, mem.beta_req,
             mem.dec_req, mem.forma_req, mem.vida_req, mem.largo, mem.modo_req,
-            mem.cruce_req, self.nkey, self.ncnt, self.NL,
+            mem.cruce_req,
             self.W1, self.b1, self.uso, self.apag, self.r,
             self.fa, self.ha, mem.N, opciones.VIVO,
             P=P, K=K, NT=NT, D=D, OC=self.OC, ENT=self.ENT, BLOCK_C=128, TOPE=TOPE,
             DE=max(self.DE, 1), ESTADO=self.DE > 0, num_warps=4)
         senales_prev_kernel[(num_reqs, P, K)](
             pares, out, unario, cand, ancla, req, temp_t, tau_t, grupo_t,
-            mem.pkey, mem.psuc, max(mem.NK, 1),
             self.nkey, self.ncnt, self.hist, self.nh, self.NL,
             self.W1, self.w2, self.b2, self.uso, self.tope_t, self.apag,
             self.x, self.g, self.fa, self.ha,
             opciones.VIVO,
-            P=P, K=K, D=D, OC=self.OC, ENT=self.ENT,
-            ESPECIALES=opciones.ESPECIALES, PARES=mem.NK > 0, S=mem.S,
-            num_warps=4)
+            P=P, K=K, D=D, OC=self.OC, ENT=self.ENT, num_warps=4)
         return out
 
     def calentar(self, vivo, spec=None) -> dict:
@@ -399,16 +396,12 @@ class Corrector:
         self.r[:num_reqs].copy_(r)
 
     def _lista_ref(self, rs: int, j: int, t: int, cand: torch.Tensor):
-        """(en, veces, qwen, dmin, w) [K] de la lista del pedido, como el kernel."""
+        """El peso w [K] de la lista del pedido, como el kernel."""
         from vllm.idiotsavant.vivo.memoria import peso
 
         mem = self.mem
         modo = int(mem.modo_req[rs])
         cruce = float(mem.cruce_req[rs])
-        en = torch.zeros(K, dtype=torch.int32)
-        veces = torch.zeros(K, dtype=torch.int32)
-        qwen = torch.zeros(K, dtype=torch.int32)
-        dmin = torch.full((K,), 3.0e38)
         w = torch.zeros(K)
         largo = int(mem.largo[rs])
         for bb in range(NT):
@@ -420,17 +413,11 @@ class Corrector:
             hay = hit.any(1)
             u = torch.where(hit, mem.ult3[rs, bb][None, :].to(torch.int64), 0).sum(1)
             p_ = torch.where(hit, mem.punt3[rs, bb][None, :], 0.0).sum(1)
-            v = torch.where(hit, mem.veces3[rs, bb][None, :], 0).sum(1)
-            c = torch.where(hit, mem.corr3[rs, bb][None, :].to(torch.int32), 0).sum(1)
             d = (largo - 1 - u).float()
             wk = peso(mem.beta_req[rs, j], mem.dec_req[rs, j], mem.forma_req[rs],
                       mem.vida_req[rs], p_, d) * f
-            en = torch.maximum(en, hay.to(torch.int32))
-            veces = torch.where(hay, torch.maximum(veces, v.to(torch.int32)), veces)
-            qwen = torch.where(hay, torch.maximum(qwen, c.to(torch.int32)), qwen)
-            dmin = torch.where(hay, torch.minimum(dmin, d), dmin)
             w = torch.where(hay, torch.maximum(w, wk.float()), w)
-        return en, veces, qwen, dmin, w
+        return w
 
     def _senales_ref(self, pares, out, unario, cand, ancla, req, temp_t, tau_t,
                      tramo_t, grupo_t, num_reqs: int) -> None:
@@ -457,16 +444,12 @@ class Corrector:
         tau = float(tau_t[rs, j])
         esc = torch.tensor(tau, dtype=torch.float32) * tsafe
         cand = cand_t[r, j].to(torch.int64)
-        en, veces, qwen, dmin, w = self._lista_ref(rs, j, t, cand)
-        enf = en.float()
-        x_veces = torch.log2(1.0 + veces.float()) / 4.0 * enf
-        x_lej = torch.where(en > 0, torch.log2(1.0 + dmin.clamp(min=0.0)) / 11.0, 0.0)
-        x_qwen = (qwen > 0).float() * enf
+        w = self._lista_ref(rs, j, t, cand)
         hist = self.hist[rs].to(torch.int64)
         nh = int(self.nh[rs])
         nkey, ncnt = self.nkey[rs], self.ncnt[rs]
         zero = torch.zeros(K)
-        s_qmax = s_ent = s_lse = s_n = s_hay = zero
+        s_qmax = s_ent = s_lse = zero
         if j < P - 1:
             tau2 = float(tau_t[rs, j + 1])
             nx = pares[r, j + 1].float() / (torch.tensor(tau2) * tsafe)
@@ -477,11 +460,6 @@ class Corrector:
             s_qmax = q2.max(1).values
             s_ent = -(q2 * lq2).sum(1) / 2.772588722239781
             s_lse = (lse - lse.sum() / K).clamp(-30.0, 30.0) / 10.0
-            cand2 = cand_t[r, j + 1].to(torch.int64)
-            a1 = (cand + 1) * MUL
-            e2, _ = buscar(nkey, ncnt, mezcla(a1[:, None] + cand2[None, :] + 1, 1))
-            s_n = e2.float().sum(1) / 16.0
-            s_hay = zero + 1.0
         unar = unario[r, j].float()
         for p in range(1 if j == 0 else K):
             s = pares[r, j, p].float()
@@ -489,18 +467,6 @@ class Corrector:
             xq = (s - w) / esc
             lq = xq - torch.logsumexp(xq, 0)
             x_lq = lq.clamp(min=-30.0) / 10.0
-            masa = (torch.exp(lq) * enf).sum()
-            x_llq = enf * x_lq
-            x_lmasa = enf * masa
-            x_llmasa = enf * torch.log(masa).clamp(min=-10.0) / 10.0
-            x_suc = zero
-            if mem.NK:
-                nk = mem.NK
-                hp = ((max(prev, 0) * 2654435761) % 4294967296) & (nk - 1)
-                key = int(mem.pkey[rs, hp])
-                sucv = mem.psuc[rs, hp].to(torch.int64)
-                vale = 0 <= prev < opciones.ESPECIALES and key == prev
-                x_suc = ((sucv[None, :] == cand[:, None]).any(1) & vale).float()
             x_par = (s - unar) / 10.0
             # contexto, el mas nuevo primero: j = 0, lo emitido; j = 1, prev y lo
             # emitido; j >= 2, solo prev (un token: L en {0, 1})
@@ -517,20 +483,14 @@ class Corrector:
             pw = torch.ones(K, dtype=torch.int64)
             vivo_l = torch.ones(K, dtype=torch.bool)
             largo_k = torch.zeros(K, dtype=torch.int32)
-            vp = torch.zeros(K, dtype=torch.int32)
             for n_ in range(1, HIST + 1):
                 pw = pw * MUL
                 a = a + _i64(ctx[n_ - 1] + 1) * pw
-                e_n, c_n = buscar(nkey, ncnt, mezcla(a + cand + 1, n_))
+                e_n, _ = buscar(nkey, ncnt, mezcla(a + cand + 1, n_))
                 vivo_l &= e_n & (n_ <= nc)
                 largo_k += vivo_l.to(torch.int32)
-                if n_ == 1:
-                    vp = torch.where(e_n & (n_ <= nc), c_n, 0)
             x_largo = largo_k.float() / 8.0
-            x_vpar = torch.log(1.0 + vp.float()) / 5.0
-            x = torch.stack([x_lq, enf, x_veces, x_lej, x_qwen, x_suc, x_llq, x_lmasa,
-                             x_llmasa, x_par, x_largo, x_vpar, s_qmax, s_ent, s_lse,
-                             s_n, s_hay], -1)
+            x = torch.stack([x_lq, x_par, x_largo, s_qmax, s_ent, s_lse], -1)
             W1 = self.W1[uso]
             h = (x @ W1[:, :D].T + self.b1[uso] + W1[:, D + t] + W1[:, D + NT + j])
             if self.DE:
