@@ -49,6 +49,9 @@ log = init_logger(__name__)
 
 HOJAS = tuple(int(x) for x in os.environ.get("VLLM_Q4_ARBOL_HOJAS", "").split(",")
               if x.strip())
+# Diagnostico (VLLM_Q4_ARBOL_SIN_ACEPTAR=1, ``--arbol-sin-aceptar``): las hojas se
+# calculan y escriben su KV y su anillo, pero ninguna se acepta (la cadena acortada).
+SIN_ACEPTAR = os.environ.get("VLLM_Q4_ARBOL_SIN_ACEPTAR", "0") == "1"
 T = arbol_q4.T
 VEN = arbol_q4.VEN
 INFORME = 256  # pasos con hojas entre lineas del contador
@@ -221,14 +224,16 @@ def rope(out: dict, a) -> None:
 # ───────────────────────────── aceptacion ─────────────────────────────
 
 
-def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor):
+def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor,
+            sin_hojas: bool = False):
     """Recorrido greedy del arbol reducido, en la placa y sin sincronizar.
 
     ``tok`` [R, T]: el token de entrada de cada fila (el borrador; la fila 0 es el
     ancla); ``objetivo`` [R, T]: el argmax del target en cada fila; ``padre`` [R, T]:
     la forma (cadena 0..c-1 y hojas al final). Devuelve ``sampled`` [R, T] int64 (los
     aceptados y el bono; el resto en 0), ``num_sampled`` [R] int32 y, por pedido,
-    (hay hoja, fila L de la hoja, profundidad d de la hoja).
+    (hay hoja, fila L de la hoja, profundidad d de la hoja). Con ``sin_hojas`` (el
+    diagnostico ``SIN_ACEPTAR``) ninguna hoja se acepta: la cadena de ``padre``.
     """
     R = tok.shape[0]
     f = torch.arange(T, device=tok.device)
@@ -237,6 +242,8 @@ def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor):
     coincide = tok == objetivo.gather(1, padre.clamp_min(0))
     k = torch.cumprod((coincide & cadena)[:, 1:].int(), 1).sum(1)  # nodos aceptados
     hoja_ok = ~cadena & (padre == k[:, None]) & coincide
+    if sin_hojas:
+        hoja_ok = torch.zeros_like(hoja_ok)
     hay = hoja_ok.any(1)
     L = hoja_ok.int().argmax(1)
     d = torch.where(hay, k + 1, torch.zeros_like(k))
@@ -284,7 +291,8 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
             "hojas como filas siguientes")
     a = arbol_q4.placa(target_logits.device)
     objetivo = target_logits.argmax(-1).view(R, T)
-    sampled, num, E.res = aceptar(draft_sampled.view(R, T), objetivo, a.padre[:R])
+    sampled, num, E.res = aceptar(draft_sampled.view(R, T), objetivo, a.padre[:R],
+                                  SIN_ACEPTAR)
     E.num = num
     return sampled, num
 
@@ -476,7 +484,8 @@ def instalar() -> None:
         _instalar_hojas()
     E.instalado = True
     log.info("[Q4 ARBOL] instalado en el runner v2: forma con hojas de %s",
-             list(HOJAS) or "ninguna (la cadena)")
+             f"{list(HOJAS)}{' sin aceptar (diagnostico)' if SIN_ACEPTAR else ''}"
+             if HOJAS else "ninguna (la cadena)")
 
 
 def _instalar_hojas() -> None:

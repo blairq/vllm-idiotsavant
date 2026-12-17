@@ -2354,7 +2354,8 @@ def main() -> None:
         if a.kl:
             ap.error("--igual-que va sin --kl")
         referencia = fila_de_referencia(datos / "t" / "pruebas.tsv", a.igual_que)
-    if getattr(a, "arbol_hojas", False) and not a.igual_que:
+    hojas = any(ll.sufijo == "arbol_hojas" for ll in llaves_q4.prendidas(a))
+    if hojas and not a.igual_que:
         # el arbol con hojas tiene que dar el texto de la cadena: fila igual-que
         ap.error("--arbol-hojas pide --igual-que FECHA (la corrida en cadena con las "
                  "mismas llaves, sin --arbol-hojas)")
@@ -2475,11 +2476,13 @@ def main() -> None:
                 import llave_rapidas_q4
 
                 llave_rapidas_q4.revisar_diag_huellas_estado(log, panel)
-            if not a.ya_arriba and getattr(a, "arbol_hojas", False):
+            if not a.ya_arriba and any(
+                    ll.sufijo == "arbol_hojas" for ll in llaves_q4.prendidas(a)):
                 # arbol con hojas a mano (DECISIONES 81): hojas aceptadas > 0
                 import llave_arbol_q4
 
-                llave_arbol_q4.revisar_hojas(log, panel)
+                llave_arbol_q4.revisar_hojas(
+                    log, panel, getattr(a, "arbol_sin_aceptar", False))
             if a.autotune:
                 revisar_autotune(log, panel, a, fila)
         if not a.ya_arriba and not revisar_barreras(log, panel):
