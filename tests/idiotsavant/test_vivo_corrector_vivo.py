@@ -1845,7 +1845,9 @@ def test_no_minutes_runs_until_the_engine_stops_answering(
     assert "fin: el engine no contesta hace 0.005 min (500)" in out
     assert len(hist) == 1
     with pytest.raises(SystemExit):
-        _live_main(tmp_path, engine, monkeypatch, ("--minutos", "0", "--sin-volcar"))
+        # another folder: ``_live_main`` writes fragments 1..3 again
+        _live_main(tmp_path / "b", engine, monkeypatch,
+                   ("--minutos", "0", "--sin-volcar"))
 
 
 def test_disk_rows_for_the_shutdown_check(tmp_path):
