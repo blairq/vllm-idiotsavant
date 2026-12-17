@@ -290,16 +290,40 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
 # ───────────────────────────── compactacion ─────────────────────────────
 
 
-def copiar_ranuras(kv: torch.Tensor, src: torch.Tensor, dst: torch.Tensor,
-                   eje: int) -> None:
-    """Copia el token de la ranura ``src`` a la ``dst`` en un cache paginado:
-    ``eje`` 1 = [bloques, tokens, ...] (anillo de QSA), 2 = [bloques, 1, tokens, B]
-    (KV int8)."""
-    n = kv.shape[eje]
-    if eje == 1:
-        kv[dst // n, dst % n] = kv[src // n, src % n]
-    else:
-        kv[dst // n, :, dst % n] = kv[src // n, :, src % n]
+def copiar_ranuras(kv: torch.Tensor, src: torch.Tensor, dst: torch.Tensor) -> None:
+    """Copia el token de la ranura ``src`` a la ``dst`` en un cache paginado
+    [bloques, tokens, ...] con cada token contiguo (el anillo de QSA)."""
+    n = kv.shape[1]
+    kv[dst // n, dst % n] = kv[src // n, src % n]
+
+
+def columnas_kv8(bs: int, t: torch.Tensor) -> torch.Tensor:
+    """[n, 516]: los bytes del token ``t`` (offset en su bloque) en la pagina KV int8
+    (FORMATO_KV.md, sk47-v1): K [BS][256] | V [BS][256] | escalas uint16 [BS][2]. La
+    vista [bloques, 1, BS, 516] del cache NO es por token: solo da el tamano."""
+    from vllm.idiotsavant import qsa_kv_int8_q4 as K8
+
+    qd = K8.QD
+    i = torch.arange(qd, device=t.device)
+    e = torch.arange(4, device=t.device)
+    t = t.long()[:, None]
+    return torch.cat([t * qd + i, bs * qd + t * qd + i, 2 * bs * qd + t * 4 + e], 1)
+
+
+def pagina_kv8(kv: torch.Tensor) -> torch.Tensor:
+    """[bloques, 516 BS] bytes de cada pagina de la vista [bloques, 1, BS, 516]."""
+    nb, _, bs, b = kv.shape
+    return torch.as_strided(kv, (nb, bs * b), (kv.stride(0), 1),
+                            kv.storage_offset())
+
+
+def copiar_kv8(kv: torch.Tensor, src: torch.Tensor, dst: torch.Tensor) -> None:
+    """Copia el token de la ranura ``src`` a la ``dst`` en la KV int8: K, V y sus dos
+    escalas, cada parte en su zona de la pagina."""
+    bs = kv.shape[2]
+    p = pagina_kv8(kv)
+    p[(dst // bs)[:, None], columnas_kv8(bs, dst % bs)] = \
+        p[(src // bs)[:, None], columnas_kv8(bs, src % bs)]
 
 
 def _capas_kv(runner) -> list[tuple[str, torch.Tensor]]:
@@ -341,11 +365,11 @@ def compactar(runner, hidden_states: torch.Tensor, ib) -> None:
         sm = slots.get(nm)
         if sm is None:
             raise RuntimeError(f"VLLM_Q4_ARBOL: sin slot mapping de {nm}")
-        copiar_ranuras(kv, sm[src], sm[dst], 2)
+        copiar_kv8(kv, sm[src], sm[dst])
     ctx = runner.vllm_config.compilation_config.static_forward_context
     for nombres, sm in a.anillos.values():
         for nm in nombres:
-            copiar_ranuras(ctx[nm].kv_cache, sm[src], sm[dst], 1)
+            copiar_ranuras(ctx[nm].kv_cache, sm[src], sm[dst])
     camino, ventana = pendientes(hay, L, d)
     sl = ib.idx_mapping[:R].long()
     E.pend_camino[sl] = camino

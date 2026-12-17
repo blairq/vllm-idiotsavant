@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compactacion del arbol reducido del Qwen4 al aceptar una hoja
-(``arbol_runner_q4.copiar_ranuras``), en la placa.
+(``arbol_runner_q4.copiar_kv8`` y ``copiar_ranuras``), en la placa.
 
 Arbol de las pruebas de QSA (cadena 0..5, hojas 6 y 7 colgadas de 2 y 4, posicion =
 base + profundidad). Para cada hoja aceptada (fila L, profundidad d), despues de
 copiar la ranura de su fila a la de su profundidad, el estado que lee el paso
 siguiente queda bit a bit como si el paso hubiera sido la cadena de su camino:
 
-- KV int8 de la atencion (sk47 escribe cada fila en la ranura de su fila; 516 B por
-  token con sus escalas): las posiciones 0..base + d (contexto y camino) iguales;
+- KV int8 de la atencion (sk47 escribe cada fila en la ranura de su fila; por token
+  K, V y dos escalas en tres zonas de la pagina, ``copiar_kv8``): los bytes de cada
+  posicion 0..base + d (contexto y camino) iguales, y las paginas que el paso no toca;
 - anillo de claves crudas de QSA del preindexador fusionado (con los metadatos de la
   opcion: la hoja escribe en la ranura de su fila): las posiciones base - 3..base + d
   iguales, y la cache comprimida igual en los grupos que cierran hasta base + d.
@@ -38,6 +39,7 @@ DEV = "cuda"
 BASE = A.BASE
 REDUCIDO = A.REDUCIDO
 HOJAS = (6, 7)
+BS = I8.BS8
 espacio = A.espacio  # fixture
 
 
@@ -66,21 +68,26 @@ def test_kv_int8_hoja_compactada_igual_a_su_camino(espacio):
         d = prof[L]
         cam = A._camino(REDUCIDO, L)
         kv = arbol.clone()
-        ar.copiar_ranuras(kv, ranuras[BASE + L:BASE + L + 1],
-                          ranuras[BASE + d:BASE + d + 1], 2)
+        ar.copiar_kv8(kv, ranuras[BASE + L:BASE + L + 1],
+                      ranuras[BASE + d:BASE + d + 1])
         n = len(cam)
         cadena = escribir(torch.cat([m.kf8[cam], rk[n:]]),
                           torch.cat([m.vf8[cam], rv[n:]]),
                           torch.cat([m.q8[cam], rq[n:]]))
         torch.cuda.synchronize()
-        bs = kv.shape[2]
+        def token(c, p):  # los 516 B del token de la posicion p, en su pagina
+            s = ranuras[p:p + 1]
+            return ar.pagina_kv8(c)[s // BS, ar.columnas_kv8(BS, s % BS)[0]]
+
+        # las paginas enteras de todo bloque que no toca el paso, y token por token
+        # las posiciones 0..base + d (los bloques del paso tienen tambien las filas
+        # rechazadas, distintas en el arbol y en la cadena)
         for p in range(BASE + d + 1):
-            s = int(ranuras[p])
-            assert torch.equal(kv[s // bs, 0, s % bs], cadena[s // bs, 0, s % bs]), (
-                L, p)
-        # la fila de la profundidad antes de compactar era la de la cadena del arbol
-        s = int(ranuras[BASE + d])
-        assert not torch.equal(arbol[s // bs, 0, s % bs], cadena[s // bs, 0, s % bs])
+            assert torch.equal(token(kv, p), token(cadena, p)), (L, p)
+        assert not torch.equal(token(arbol, BASE + d), token(cadena, BASE + d))
+        paso = {int(s) // BS for s in ranuras[BASE:]}
+        otros = [b for b in range(kv.shape[0]) if b not in paso]
+        assert torch.equal(ar.pagina_kv8(kv)[otros], ar.pagina_kv8(cadena)[otros])
 
 
 def test_anillo_hoja_compactada_igual_a_su_camino(monkeypatch):
@@ -103,7 +110,7 @@ def test_anillo_hoja_compactada_igual_a_su_camino(monkeypatch):
         d = prof[L]
         cam = A._camino(REDUCIDO, L)
         an = anillo.clone()
-        ar.copiar_ranuras(an, s[L:L + 1], s[d:d + 1], 1)
+        ar.copiar_ranuras(an, s[L:L + 1], s[d:d + 1])
         filas = torch.cat([pre.filas[cam], pre.relleno[len(cam):]])
         _, anc, compc = pre.correr(filas, 8)
         for p in range(BASE - 3, BASE + d + 1):
