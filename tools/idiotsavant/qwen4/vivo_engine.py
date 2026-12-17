@@ -4322,6 +4322,36 @@ def sesiones_opencode_vivas() -> list[int]:
     return out
 
 
+def modo_tau(a: argparse.Namespace, p: Panel) -> None:
+    """Fija la tau del borrador del grupo vivo (``--tau TRAMO=v0,...,vP-1``,
+    repetible; ``TRAMO`` = ``todos`` para los tres) con ``POST /vivo/temperatura`` y
+    la deja puesta (no manda neutro: vuelve con ``neutro`` o con otra orden). Fila
+    con la ``tau_tramo`` que quedo en ``/vivo/estado``: MAL si no es la pedida (el
+    servidor recorta a [0,1; 2,0]). No manda pedidos."""
+    k = exigir_arriba(p)
+    if not a.tau:
+        raise SystemExit("tau: va con --tau TRAMO=v0,...,vP-1 (TRAMO o todos)")
+    nombres = opciones_vivo().TRAMOS
+    pedida: dict[int, list[float]] = {}
+    for tramo, valores in taus(a.tau):
+        for t in (range(len(nombres)) if tramo == "todos"
+                  else [nombres.index(tramo)]):
+            pedida[t] = valores
+    for t, valores in sorted(pedida.items()):
+        orden(p, k, "temperatura", {"tramo": nombres[t], "valores": valores},
+              "vivo_engine tau")
+    tabla = http("/vivo/estado", k).get("tau_tramo") or []
+    ok = all(t < len(tabla) and len(tabla[t]) == len(v)
+             and all(abs(float(x) - y) < 1e-6 for x, y in zip(tabla[t], v))
+             for t, v in pedida.items())
+    p.anotar(f"tau          {'ok ' if ok else 'MAL'} grupo vivo, pedida "
+             + "; ".join(f"{nombres[t]} {v}" for t, v in sorted(pedida.items()))
+             + f"; /vivo/estado tau_tramo {json.dumps(tabla)} (queda puesta; el "
+               f"control sigue en 1)")
+    if not ok:
+        raise SystemExit("tau: lo que quedo en /vivo/estado no es lo pedido")
+
+
 def modo_cortar(a: argparse.Namespace, p: Panel) -> None:
     """Corta la sesion ``opencode`` en marcha como un Ctrl-C (SIGINT): su cierre
     normal corre (corte del grupo de opencode, borrado del secreto, parar la
@@ -4364,7 +4394,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
                                      "opencode", "actuadores", "guardia", "clave",
-                                     "cortar", "memoria"))
+                                     "cortar", "memoria", "tau"))
     ap.add_argument("--tamanos", default="64,128,256",
                     help="memoria --fase tamanos: lugares en uso de la lista a medir "
                          "(orden n en caliente, hasta el tope del arranque); cada "
@@ -4515,7 +4545,8 @@ def main() -> None:
     ap.add_argument("--etiqueta", default="")
     ap.add_argument("--tau", action="append",
                     help="opencode: tau del grupo vivo antes de la sesion, "
-                         "TRAMO=v0,...,vP-1 (repetible; al final, neutro)")
+                         "TRAMO=v0,...,vP-1 (repetible; al final, neutro); "
+                         "tau: la deja puesta (TRAMO o todos)")
     ap.add_argument("--alternar-k", type=int, default=64, metavar="K",
                     help="memoria --fase alternar: pasos por bloque (pares de "
                          "bloques con y sin empujon dentro de cada pedido)")
@@ -4579,9 +4610,9 @@ def main() -> None:
         fn = {"subir": subir, "seguir": seguir, "bajar": bajar, "comprobar": comprobar,
               "carga": carga, "opencode": opencode, "actuadores": actuadores,
               "clave": modo_clave, "cortar": modo_cortar,
-              "memoria": modo_memoria}[a.modo]
+              "memoria": modo_memoria, "tau": modo_tau}[a.modo]
         # todo modo que manda pedidos al engine mide: marca MIDIENDO mientras dura
-        if a.modo in ("subir", "seguir", "bajar", "clave", "cortar"):
+        if a.modo in ("subir", "seguir", "bajar", "clave", "cortar", "tau"):
             fn(a, p)
         else:
             with Midiendo(a.modo, p):

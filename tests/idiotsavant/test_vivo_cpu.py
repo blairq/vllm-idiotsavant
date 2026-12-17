@@ -3145,6 +3145,45 @@ def test_vivo_engine_actuadores_con_servidor_falso(tmp_path, monkeypatch,
          + "; un pedido ajeno repite")
 
 
+@pytest.mark.parametrize("recorta", [False, True])
+def test_vivo_engine_tau_queda_puesta(monkeypatch, recorta):
+    """``vivo_engine tau --tau todos=...`` manda una orden de temperatura por tramo,
+    no manda neutro y la fila lee la tabla de ``/vivo/estado``: MAL si no es la
+    pedida (un servidor que recorta)."""
+    import argparse
+
+    import vivo_engine as ve
+
+    P = 7
+    tabla = [[1.0] * P for _ in range(3)]
+    ordenes = []
+
+    def http(ruta, k, cuerpo=None):
+        if ruta == "/vivo/estado":
+            return {"tau_tramo": tabla, "rangos_iguales": True}
+        ordenes.append((ruta, cuerpo))
+        t = ve.opciones_vivo().TRAMOS.index(cuerpo["tramo"])
+        tabla[t] = [max(x, 0.6) if recorta else x for x in cuerpo["valores"]]
+        suma = {"espejo": True, "ranura0_cero": True, "tablas": "x"}
+        return {"resultados": [{"suma": suma}, {"suma": suma}]}
+
+    monkeypatch.setattr(ve, "exigir_arriba", lambda p: "clave")
+    monkeypatch.setattr(ve, "http", http)
+    p = _PanelFalso()
+    a = argparse.Namespace(tau=["todos=" + ",".join(["0.5"] * P)])
+    if recorta:
+        with pytest.raises(SystemExit):
+            ve.modo_tau(a, p)
+        assert any(f.startswith("tau") and "MAL" in f for f in p.filas)
+    else:
+        ve.modo_tau(a, p)
+        assert tabla == [[0.5] * P] * 3
+        assert any(f.startswith("tau          ok ") for f in p.filas), p.filas
+    assert [r for r, _ in ordenes] == ["/vivo/temperatura"] * 3
+    fila(f"vivo tau ok  {len(ordenes)} ordenes de temperatura sin neutro; "
+         + ("la tabla recortada da MAL" if recorta else "fila ok con la tabla leida"))
+
+
 def test_clave_origenes_401():
     """``vivo_engine clave``: los 401 del registro del engine por origen (ip) y ruta;
     las lineas sin forma de acceso van aparte; un 1401 en otra linea no cuenta."""
