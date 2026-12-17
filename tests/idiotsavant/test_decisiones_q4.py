@@ -786,6 +786,13 @@ def test_arbol_q4_apagado_y_sin_tocar_el_27b():
         assert "arbol_hojas" in llaves[s].excluye, s
     assert re.search(r"if FORMA and HOJAS:\n +raise ValueError",
                      _cuerpo(runner, "instalar"))
+    # arbol con hojas y capa en vivo no van juntos (17-12): error al arrancar y
+    # llaves excluyentes; la recalibracion no la prende --arbol-forma
+    assert re.search(r"if CON_HOJAS and _vivo\.ACTIVO:\n +raise ValueError",
+                     _cuerpo(runner, "instalar"))
+    for s in ("arbol_hojas", "arbol_forma", "arbol_forma_recalibrar"):
+        assert "vivo" in llaves[s].excluye, s
+    assert "arbol_forma_recalibrar" not in llaves["arbol_forma"].pide
 
 
 def _hojas_piden_la_suelta():

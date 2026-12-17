@@ -1128,6 +1128,14 @@ def instalar() -> None:
                          "forma la elige SK-101)")
     if RECALIBRAR and not FORMA:
         raise ValueError("VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1 pide VLLM_Q4_ARBOL_FORMA=1")
+    from vllm.idiotsavant.vivo import control as _vivo
+
+    if CON_HOJAS and _vivo.ACTIVO:
+        raise ValueError(
+            "VLLM_Q4_ARBOL_HOJAS / VLLM_Q4_ARBOL_FORMA no van con VLLM_Q4_VIVO: la "
+            "captura, el rechazo liviano y la union de la capa en vivo suponen la "
+            "cadena (con hojas, la captura fallaria y la union quedaria mal "
+            "etiquetada)")
     msc.prepare_attn, msc.prepare_inputs = prepare_attn, prepare_inputs
     if CON_HOJAS:
         _instalar_hojas()
