@@ -3722,6 +3722,14 @@ def main(argv=None) -> list[dict]:
                 servidor.informar(pendientes, a.cada)
                 continue
             time.sleep(min(a.espera, max(0.0, fin - time.time())))
+        if not a.sin_volcar:
+            # al terminar los ``--minutos``: el mismo ultimo volcado que con la senal
+            try:
+                servidor.volcar(True, VOLCAR_FINAL_S)
+                _fila("fin de los minutos: ultimo volcado ok")
+            except ERRORES as e:
+                _fila(f"fin de los minutos: ultimo volcado sin respuesta "
+                      f"({codigo_de(e)})")
     except Salida as e:
         _fila(f"senal {e.args[0]}: sale sin terminar la vuelta")
     finally:
