@@ -87,6 +87,149 @@ CASOS = {
 }
 
 
+# Pedidos variados de ``vivo_engine carga`` (por defecto; ``--fijos`` vuelve a
+# ``CASOS``): los mismos cinco tipos, cada pedido armado de una plantilla con
+# parametros sorteados por su semilla (``caso_variado``; la misma semilla, el mismo
+# pedido). Los casos fijos de ``comprobar`` no cambian.
+PAISES = ("Argentina", "Chile", "Uruguay", "Peru", "Colombia", "Mexico", "Canada",
+          "Japan", "Kenya", "Norway", "Portugal", "Vietnam", "Egypt", "Australia",
+          "Poland", "Morocco", "Iceland", "Indonesia", "Turkey", "Brazil")
+CONCEPTOS = ("photosynthesis", "inflation", "a hash table", "plate tectonics",
+             "the placebo effect", "compound interest", "a black hole",
+             "garbage collection", "natural selection", "a mortgage", "TCP",
+             "the greenhouse effect", "a vaccine", "public-key cryptography",
+             "supply and demand", "an index fund", "entropy", "a compiler")
+PREGUNTAS = ("What is the capital of {pais}? One sentence.",
+             "Explain {concepto} to a teenager in three sentences.",
+             "Give me two quick facts about {pais}.",
+             "What is the difference between {concepto} and {concepto2}? Be brief.",
+             "Name three foods typical of {pais} and say what each is.")
+CIUDADES = ("Rosario, Argentina", "Cordoba, Argentina", "Mendoza, Argentina",
+            "Valparaiso, Chile", "Montevideo, Uruguay", "Lima, Peru",
+            "Medellin, Colombia", "Guadalajara, Mexico", "Toronto, Canada",
+            "Osaka, Japan", "Nairobi, Kenya", "Bergen, Norway", "Porto, Portugal",
+            "Hanoi, Vietnam", "Cairo, Egypt", "Perth, Australia", "Krakow, Poland",
+            "Reykjavik, Iceland", "Izmir, Turkey", "Recife, Brazil")
+CONVERTIR = {
+    "type": "function",
+    "function": {
+        "name": "convertir_moneda",
+        "description": "Convierte un monto entre dos monedas con la cotizacion del dia.",
+        "parameters": {
+            "type": "object",
+            "properties": {"monto": {"type": "number"},
+                           "desde": {"type": "string"},
+                           "hacia": {"type": "string"}},
+            "required": ["monto", "desde", "hacia"],
+        },
+    },
+}
+MONEDAS = ("USD", "EUR", "ARS", "BRL", "JPY", "GBP", "CLP", "MXN")
+TAREAS = ("merges overlapping intervals given as a list of (start, end) tuples",
+          "returns the k most frequent words of a text, ties broken alphabetically",
+          "parses an ISO 8601 duration like P3DT4H5M into seconds",
+          "finds the shortest path in a grid with walls using BFS",
+          "validates a Sudoku board given as a 9x9 list of lists",
+          "implements an LRU cache with get and put in O(1)",
+          "computes the longest common subsequence of two strings",
+          "evaluates an arithmetic expression with + - * / and parentheses",
+          "groups anagrams from a list of words",
+          "rotates an N x N matrix 90 degrees in place",
+          "splits a list into chunks of size n without itertools",
+          "detects a cycle in a directed graph given as an adjacency dict",
+          "formats a number of bytes as a human readable string (KiB, MiB, GiB)",
+          "computes running median of a stream of integers with two heaps",
+          "converts a Roman numeral to an integer and back",
+          "deduplicates a list of dicts by a given key keeping the last one")
+LENGUAJES = (("Python", "three unittest cases"), ("Python", "pytest tests"),
+             ("TypeScript", "three Jest tests"), ("Go", "a table-driven test"),
+             ("Rust", "three #[test] functions"))
+TEMAS = ("why rivers meander", "how bees choose a new nest site",
+         "the history of the printing press", "why the sky is blue at noon and red "
+         "at sunset", "how a city decides where to build a subway line",
+         "what makes sourdough bread rise", "how coral reefs form",
+         "why some languages have grammatical gender", "how lighthouses were "
+         "kept running before electricity", "the life cycle of a star like the Sun",
+         "how tides work", "why cats purr")
+FORMAS = ("Write two paragraphs about {tema}.",
+          "Write a short essay (three paragraphs) about {tema}.",
+          "Explain {tema} in a friendly tone, in about 250 words.",
+          "Write a short story for children that explains {tema}.")
+
+
+def _razonamiento(rng) -> str:
+    """Un problema con numeros sorteados (cuatro formas)."""
+    forma = int(rng.integers(4))
+    if forma == 0:
+        h, m = int(rng.integers(6, 12)), int(rng.choice((0, 10, 20, 25, 40, 50)))
+        d1, v1 = int(rng.integers(120, 320)), int(rng.integers(60, 110))
+        e, d2, v2 = (int(rng.integers(5, 30)), int(rng.integers(40, 150)),
+                     int(rng.integers(50, 100)))
+        return (f"A train leaves at {h}:{m:02d} and travels {d1} km at {v1} km/h, "
+                f"then waits {e} minutes and travels {d2} km more at {v2} km/h. At "
+                "what time does it arrive? Show the reasoning briefly.")
+    if forma == 1:
+        a, b, c = (int(rng.integers(3, 12)) for _ in range(3))
+        return (f"Pipe A fills a tank in {a} hours, pipe B in {b} hours and a drain "
+                f"empties it in {c + max(a, b)} hours. With all three open, how long "
+                "does it take to fill the empty tank? Show the reasoning briefly.")
+    if forma == 2:
+        p, s, q = (int(rng.integers(40, 400)), int(rng.integers(10, 40)),
+                   int(rng.integers(5, 30)))
+        return (f"A jacket costs {p} dollars. It is discounted {s} %, then a {q} % "
+                "tax is added to the discounted price. What is the final price, and "
+                "what single percentage change from the original does it represent? "
+                "Show the reasoning briefly.")
+    # s = (y - 2) x: con y >= 3 siempre tiene solucion entera
+    x, y = int(rng.integers(3, 15)), int(rng.integers(3, 7))
+    return (f"Ana is {y} times as old as her son. In {x} years she will be "
+            f"{y - 1} times as old as him. How old are they now? Show the reasoning "
+            "briefly.")
+
+
+def caso_variado(caso: str, semilla: int) -> tuple[dict, dict]:
+    """(cuerpo, muestreo) de un pedido del tipo ``caso`` (uno de ``CASOS``) armado
+    con la semilla: misma semilla, mismo pedido. El esfuerzo, el muestreo y el tope
+    de salida son los del tipo (codigo y prosa algo mas largos: salidas realistas)."""
+    import numpy as np
+
+    rng = np.random.default_rng([semilla, list(CASOS).index(caso)])
+
+    def uno(xs):
+        return xs[int(rng.integers(len(xs)))]
+
+    if caso == "chat":
+        c1, c2 = rng.choice(len(CONCEPTOS), 2, replace=False)
+        texto = uno(PREGUNTAS).format(pais=uno(PAISES), concepto=CONCEPTOS[c1],
+                                      concepto2=CONCEPTOS[c2])
+        return ({"messages": [{"role": "user", "content": texto}],
+                 "reasoning_effort": "low", "max_tokens": 400}, AGENTE)
+    if caso == "razonamiento":
+        return ({"messages": [{"role": "user", "content": _razonamiento(rng)}],
+                 "reasoning_effort": "high", "max_tokens": 4000}, AGENTE)
+    if caso == "herramienta":
+        if rng.integers(2):
+            texto = (f"Use the tool: what's the weather in {uno(CIUDADES)}, in "
+                     f"{uno(('celsius', 'fahrenheit'))}?")
+        else:
+            d, h = rng.choice(len(MONEDAS), 2, replace=False)
+            texto = (f"Use the tool: convert {int(rng.integers(5, 5000))} "
+                     f"{MONEDAS[d]} to {MONEDAS[h]}.")
+        return ({"messages": [{"role": "user", "content": texto}],
+                 "tools": [HERRAMIENTA, CONVERTIR], "tool_choice": "auto",
+                 "reasoning_effort": "low", "max_tokens": 1000}, AGENTE)
+    if caso == "codigo":
+        leng, pruebas = uno(LENGUAJES)
+        texto = f"Write a {leng} function that {uno(TAREAS)}, with {pruebas}."
+        return ({"messages": [{"role": "user", "content": texto}],
+                 "reasoning_effort": "low", "max_tokens": 2000}, AGENTE)
+    if caso == "prosa":
+        texto = uno(FORMAS).format(tema=uno(TEMAS))
+        return ({"messages": [{"role": "user", "content": texto}],
+                 "reasoning_effort": "low", "max_tokens": 1200}, PROSA)
+    raise ValueError(f"caso {caso!r}: va uno de {list(CASOS)}")
+
+
 # Casos largos (medicion de velocidad de ``vivo_engine memoria`` y ``carga
 # --largos``): contexto real de agente (prompt de sistema, herramientas y archivos
 # del repositorio leidos con read_file, fijados en ``CONTEXTO_COMMIT`` para que dos

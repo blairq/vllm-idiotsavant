@@ -129,7 +129,17 @@ def del_worker(worker) -> dict:
         return {"rango": rango}
     mem = getattr(v, "mem", None)
     corr = getattr(v, "corr", None)
-    capa = corr.capa_metricas() if corr is not None else None
+    cab = getattr(v, "cabeza", None)
+    if cab is not None:
+        # con la capa int8 de la cabeza del borrador (VLLM_Q4_VIVO_CABEZA) las
+        # metricas de la capa son las suyas, con los mismos nombres y etiquetas; las
+        # filas de la captura (``datos``) son las de la captura liviana que la aloja
+        cap = getattr(corr, "cap", None)
+        datos = (None if cap is None else
+                 dict(zip(TRAMOS, (int(x) for x in cap.datos_tramo))))
+        capa = cab.capa_metricas(datos)
+    else:
+        capa = corr.capa_metricas() if corr is not None else None
     if mem is None:
         return {"rango": rango, "N": 0, "memoria": None, "config": None,
                 "capa": capa}

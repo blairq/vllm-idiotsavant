@@ -753,17 +753,25 @@ def fila_presupuesto(rs: list[dict]) -> str:
 
 
 def rondas(p: Panel, k: str, minutos: float, casos: list[str], etiqueta: str,
-           semilla: int = 1234, presupuesto: list[int] | None = None) -> list[dict]:
+           semilla: int = 1234, presupuesto: list[int] | None = None,
+           variados: bool = False, cortar_en_pedido: bool = False) -> list[dict]:
     """Pedidos uno por vez hasta ``minutos`` (al menos una ronda). Fila por pedido.
-    ``presupuesto``: ``thinking_token_budget`` de cada pedido, en rotacion."""
+    ``presupuesto``: ``thinking_token_budget`` de cada pedido, en rotacion.
+    ``variados``: cada pedido armado por ``vivo_carga.caso_variado`` con su semilla.
+    ``cortar_en_pedido``: despues de la primera ronda, no se empieza un pedido
+    pasado el fin (la carga dura lo pedido, no una ronda entera de mas)."""
     t_fin = time.time() + 60 * minutos
     out, ronda = [], 0
     while ronda == 0 or time.time() < t_fin:
         for i, caso in enumerate(casos):
+            if cortar_en_pedido and ronda and time.time() >= t_fin:
+                break
             extra = ({} if presupuesto is None else
                      {"presupuesto": presupuesto[len(out) % len(presupuesto)]})
-            r, motivo = vivo_carga.un_pedido(URL, k, caso, semilla + 100 * ronda + i,
-                                             **extra)
+            s = semilla + 100 * ronda + i
+            if variados:
+                extra["cuerpo_caso"] = vivo_carga.caso_variado(caso, s)
+            r, motivo = vivo_carga.un_pedido(URL, k, caso, s, **extra)
             r["ronda"] = ronda
             out.append(r)
             p.anotar(vivo_carga.texto_pedido(r, motivo, etiqueta))
@@ -932,7 +940,102 @@ def modo_empujon(a: argparse.Namespace, p: Panel) -> None:
     poner_empujon(p, k, a, "vivo_engine empujon")
 
 
+CARGA_MIN = 3            # por defecto
+CARGA_MAX = 5            # sin --entrenamiento-vivo
+CARGA_VIVO_MIN = 5       # por defecto con --entrenamiento-vivo
+CARGA_VIVO_MAX = 10      # tope duro
+
+
+def minutos_carga(minutos: float | None, entrenamiento_vivo: bool) -> float:
+    """Los minutos de ``carga`` (orden del duenio: 3 por defecto, 5 con un
+    entrenador en vivo; mas de 5 solo con ``--entrenamiento-vivo`` y nunca mas de
+    10). Fuera de eso, ``SystemExit`` con el motivo."""
+    if minutos is None:
+        return float(CARGA_VIVO_MIN if entrenamiento_vivo else CARGA_MIN)
+    if not minutos > 0:
+        raise SystemExit(f"carga --minutos {minutos:g}: va > 0")
+    if minutos > CARGA_VIVO_MAX:
+        raise SystemExit(f"carga --minutos {minutos:g}: el tope es {CARGA_VIVO_MAX} "
+                         "(con --entrenamiento-vivo); una carga mas larga no se corre")
+    if minutos > CARGA_MAX and not entrenamiento_vivo:
+        raise SystemExit(f"carga --minutos {minutos:g}: mas de {CARGA_MAX} solo con "
+                         "--entrenamiento-vivo (un entrenador en vivo corriendo), "
+                         f"hasta {CARGA_VIVO_MAX}")
+    return float(minutos)
+
+
+class VigiaCabeza:
+    """Durante la carga, cada ``cada`` segundos, la capa int8 de la cabeza del
+    borrador en ``/vivo/estado``: cada cambio de version en servicio se anota y,
+    justo despues, la fila de los rangos (``filas_cabeza_rangos``: la orden de
+    estado va por la misma cola que los pasos, asi que los rangos contestan en el
+    mismo punto). Sin la capa no hace nada."""
+
+    def __init__(self, k: str, cada: float = 3.0) -> None:
+        import threading
+
+        self.k, self.cada = k, cada
+        self.cambios: list[dict] = []
+        self.errores = 0
+        self._parar = threading.Event()
+        self.version = self._version()
+        self._hilo = threading.Thread(target=self._bucle, daemon=True)
+        self._hilo.start()
+
+    def _version(self) -> int | None:
+        try:
+            c = http("/vivo/estado", self.k).get("cabeza")
+        except (OSError, ValueError, urllib.error.URLError):
+            self.errores += 1
+            return None
+        return None if not isinstance(c, dict) else int(c.get("version") or 0)
+
+    def _bucle(self) -> None:
+        while not self._parar.wait(self.cada):
+            v = self._version()
+            if v is None or v == self.version:
+                continue
+            try:
+                ok, fila = filas_cabeza_rangos(http("/vivo/estado", self.k), True,
+                                               exigir_datos=False)
+            except (OSError, ValueError, urllib.error.URLError) as e:
+                ok, fila = False, f"cabeza rangos MAL estado ilegible ({e})"
+            self.cambios.append({"de": self.version, "a": v, "t": time.time(),
+                                 "ok": ok, "fila": fila})
+            self.version = v
+
+    def parar(self) -> None:
+        self._parar.set()
+        self._hilo.join(timeout=30)
+
+
+def fila_cambio_sin_caidas(vigia: VigiaCabeza, rs: list[dict],
+                           ok_final: bool) -> tuple[bool, str]:
+    """(ok, fila) del cambio de la capa int8 sin cortar la generacion: versiones
+    que entraron en servicio durante la carga, pedidos que no cerraron (sin la
+    respuesta completa: error del stream) y la fila de los rangos despues de cada
+    cambio y al final. MAL si algun pedido no cerro o los rangos no coincidieron."""
+    sin_cerrar = sum(1 for r in rs if "error" in r)
+    malos = [c for c in vigia.cambios if not c["ok"]]
+    ok = sin_cerrar == 0 and not malos and ok_final
+    if vigia.cambios:
+        cadena = " -> ".join([str(vigia.cambios[0]["de"])]
+                             + [str(c["a"]) for c in vigia.cambios])
+        rangos = (f"cabeza rangos ok despues de cada uno de los {len(vigia.cambios)} "
+                  "cambios y al final" if not malos and ok_final else
+                  f"cabeza rangos MAL despues de {len(malos)} cambios"
+                  + ("" if ok_final else " y al final")
+                  + (f" ({malos[0]['fila'][:200]})" if malos else ""))
+        que = f"{len(vigia.cambios)} cambios de version durante la carga ({cadena})"
+    else:
+        rangos = f"cabeza rangos {'ok' if ok_final else 'MAL'} al final"
+        que = "sin cambios de version durante la carga (nada que cambiar)"
+    return ok, (f"cambio       {'ok ' if ok else 'MAL'} capa int8 sin caidas: {que}; "
+                f"pedidos que no cerraron {sin_cerrar} de {len(rs)}; {rangos}")
+
+
 def carga(a: argparse.Namespace, p: Panel) -> None:
+    minutos = minutos_carga(a.minutos, a.entrenamiento_vivo)
     rot = presupuestos(getattr(a, "presupuesto", None))
     k = exigir_arriba(p)
     p.anotar("empujon      " + fila_empujon(http("/vivo/estado", k))
@@ -940,17 +1043,26 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
     antes = vivo_carga.metricas(URL)
     if a.captura:
         captura(p, k, "iniciar", a.captura)
-    p.etapa(f"carga {a.minutos} min", 60 * a.minutos + 900)
+    variados = not (a.fijos or a.largos)
+    # el tope de la fila es la duracion pedida (el ultimo pedido puede pasarse un
+    # poco: no se empieza uno nuevo despues del fin)
+    p.etapa(f"carga {minutos:g} min", 60 * minutos)
+    p.anotar(f"carga        {minutos:g} min, "
+             + ("pedidos variados (plantillas con parametros por semilla)"
+                if variados else "casos largos" if a.largos else "casos fijos")
+             + (", con entrenamiento en vivo" if a.entrenamiento_vivo else ""))
     if a.salida_max:
         # los casos largos con otro tope de salida (cada ronda, los mismos pedidos
         # con otra semilla); no baja del minimo de los largos
         vivo_carga.SALIDA_MAX = max(a.salida_max, vivo_carga.SALIDA_MIN)
         p.anotar(f"salida       tope {vivo_carga.SALIDA_MAX} tokens por pedido")
+    vigia = VigiaCabeza(k)
     try:
         casos = list(vivo_carga.casos_largos() if a.largos else vivo_carga.CASOS)
-        rs = rondas(p, k, a.minutos, casos, a.etiqueta or "carga",
-                    presupuesto=rot)
+        rs = rondas(p, k, minutos, casos, a.etiqueta or "carga",
+                    presupuesto=rot, variados=variados, cortar_en_pedido=True)
     finally:
+        vigia.parar()
         if a.captura:
             time.sleep(3)
             captura(p, k, "parar")
@@ -993,6 +1105,10 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
                                        exigir_datos=True)
     p.anotar(fila_c)
     malos += not ok_c
+    if f"{CABEZA_LINEA} instalada" in registro:
+        ok_s, fila_s = fila_cambio_sin_caidas(vigia, rs, ok_c)
+        p.anotar(fila_s)
+        malos += not ok_s
     if malos:
         raise SystemExit(f"{malos} pedidos o filas MAL")
 
@@ -4370,7 +4486,7 @@ def opencode(a: argparse.Namespace, p: Panel) -> None:
     p.anotar("secreto      clave del engine de prueba montada en la ruta del secreto "
              "de opencode (solo lectura, archivo 600 de la sesion)")
     fases = fases_opencode(a, pedido)
-    tope = int(a.minutos)
+    tope = int(5 if a.minutos is None else a.minutos)
     carpeta0 = pathlib.Path(http("/vivo/estado", k).get("carpeta", ""))
     bytes0 = tam_carpeta(carpeta0)
     lugar_disco = carpeta0 if carpeta0.is_dir() else candado_gpu.datos()
@@ -4989,7 +5105,16 @@ def main() -> None:
     ap.add_argument("--captura-minutos", type=float, default=4)
     ap.add_argument("--nivel", type=int, default=1, choices=(1, 2))
     ap.add_argument("--nivel2-minutos", type=float, default=0)
-    ap.add_argument("--minutos", type=float, default=5)
+    ap.add_argument("--minutos", type=float, default=None,
+                    help="carga: 3 por defecto (5 con --entrenamiento-vivo); hasta 5 "
+                         "sin esa opcion y hasta 10 con ella, mas se rechaza. "
+                         "opencode: 5 por defecto")
+    ap.add_argument("--entrenamiento-vivo", action="store_true",
+                    help="carga: con un entrenador en vivo corriendo (la capa int8 "
+                         "de la cabeza o la correctora): 5 min por defecto, hasta 10")
+    ap.add_argument("--fijos", action="store_true",
+                    help="carga: los cinco casos fijos de siempre en lugar de los "
+                         "pedidos variados (plantillas con parametros por semilla)")
     ap.add_argument("--captura", type=int, default=0, choices=(0, 1, 2))
     ap.add_argument("--etiqueta", default="")
     ap.add_argument("--tau", action="append",

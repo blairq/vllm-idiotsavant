@@ -91,41 +91,56 @@ def cargar(raiz: pathlib.Path) -> tuple[dict, dict]:
     """Posiciones verificadas de los fragmentos con los campos de la cabeza:
     ``xq`` int8 [M, HS], ``sx`` [M], ``y``, ``cand`` [M, K], ``pedido``,
     ``orden``, ``j``, ``cab_version``; y las cuentas."""
-    c = {"fragmentos": 0, "sin_cabeza": 0, "filas": 0, "posiciones": 0,
-         "sin_pedido": 0, "y_sin_dato": 0}
+    c = cuentas_vacias()
     partes = []
     for d in FMT.fragmentos(raiz):
-        try:
-            fr = FMT.leer_fragmento(d, x_otra_version=True, cabeza=True)
-        except (OSError, ValueError, EOFError):
-            c["sin_cabeza"] += 1
-            continue
-        c["fragmentos"] += 1
-        m = fr["meta"]
-        n = len(m)
-        c["filas"] += n
-        ver = FMT.verificadas(m)
-        con = (m["pedido"] >= 0)[:, None]
-        c["sin_pedido"] += int((ver & ~con).sum())
-        ver &= con
-        y = fr["emit"][:, :P].astype(np.int64)
-        malo = ver & (y < 0)
-        c["y_sin_dato"] += int(malo.sum())
-        ver &= ~malo
-        r, j = np.nonzero(ver)
-        partes.append({
-            "xq": np.asarray(fr["xq"][r, j], np.int8),
-            "sx": np.asarray(fr["sx"][r, j], np.float32),
-            "y": y[r, j], "cand": fr["cand"][r, j].astype(np.int64),
-            "pedido": m["pedido"][r].astype(np.int64),
-            "orden": int(d.name) * 100_000 + r.astype(np.int64),
-            "j": j.astype(np.int64),
-            "cab_version": np.asarray(fr["cab_version"][r], np.int64)})
+        p = leer_posiciones(d, c)
+        if p is not None:
+            partes.append(p)
     if not partes:
         return {}, c
-    pos = {k: np.concatenate([p[k] for p in partes]) for k in partes[0]}
+    pos = juntar(partes)
     c["posiciones"] = int(len(pos["y"]))
     return pos, c
+
+
+def cuentas_vacias() -> dict:
+    return {"fragmentos": 0, "sin_cabeza": 0, "filas": 0, "posiciones": 0,
+            "sin_pedido": 0, "y_sin_dato": 0}
+
+
+def leer_posiciones(d: pathlib.Path, c: dict) -> dict | None:
+    """Las posiciones verificadas de un fragmento cerrado (None si no se puede leer
+    o no trae los campos de la cabeza; se cuenta en ``c``)."""
+    try:
+        fr = FMT.leer_fragmento(d, x_otra_version=True, cabeza=True)
+    except (OSError, ValueError, EOFError):
+        c["sin_cabeza"] += 1
+        return None
+    c["fragmentos"] += 1
+    m = fr["meta"]
+    c["filas"] += len(m)
+    ver = FMT.verificadas(m)
+    con = (m["pedido"] >= 0)[:, None]
+    c["sin_pedido"] += int((ver & ~con).sum())
+    ver &= con
+    y = fr["emit"][:, :P].astype(np.int64)
+    malo = ver & (y < 0)
+    c["y_sin_dato"] += int(malo.sum())
+    ver &= ~malo
+    r, j = np.nonzero(ver)
+    return {
+        "xq": np.asarray(fr["xq"][r, j], np.int8),
+        "sx": np.asarray(fr["sx"][r, j], np.float32),
+        "y": y[r, j], "cand": fr["cand"][r, j].astype(np.int64),
+        "pedido": m["pedido"][r].astype(np.int64),
+        "orden": int(d.name) * 100_000 + r.astype(np.int64),
+        "j": j.astype(np.int64),
+        "cab_version": np.asarray(fr["cab_version"][r], np.int64)}
+
+
+def juntar(partes: list[dict]) -> dict:
+    return {k: np.concatenate([p[k] for p in partes]) for k in partes[0]}
 
 
 def apartar(pos: dict, frac: float) -> tuple[np.ndarray, np.ndarray]:
@@ -176,21 +191,58 @@ class Cadena:
         f = acc.float() * torch.from_numpy(np.asarray(sx, np.float32))[:, None]
         return (f * self.s[None, :]).to(torch.bfloat16)
 
-    def medir(self, xq, sx, y, lote: int = 256) -> dict:
-        """«el mayor es y» y «y entre los 16» (y, por fila, los 16)."""
+    def medir(self, xq, sx, y, lote: int = 256, cand=None) -> dict:
+        """«el mayor es y» y «y entre los 16» (y, por fila, los 16), log q'(y) con
+        el softmax del vocabulario entero (temperatura 1) y, con ``cand`` (los 16
+        capturados), la fidelidad: ``fiel`` los 16 iguales como conjunto y
+        ``fiel_empates`` iguales salvo empates en el 16.o (todo capturado tiene
+        logit >= el 16.o emulado y todo emulado por encima del 16.o fue capturado:
+        con logits bf16 el 16.o y el 17.o empatan seguido y el engine desempata con
+        el top-k de cada rango y el de los 32 juntados, que no se emula)."""
         torch = self.torch
-        top1 = np.zeros(len(y), bool)
-        en16 = np.zeros(len(y), bool)
-        ids16 = np.zeros((len(y), K), np.int64)
-        for i in range(0, len(y), lote):
+        n = len(y)
+        top1 = np.zeros(n, bool)
+        en16 = np.zeros(n, bool)
+        ids16 = np.zeros((n, K), np.int64)
+        logq = np.zeros(n, np.float64)
+        fiel = np.zeros(n, bool)
+        fiel_e = np.zeros(n, bool)
+        for i in range(0, n, lote):
             lg = self.logits(xq[i:i + lote], sx[i:i + lote]).float()
             v, ids = torch.topk(lg, K, dim=1)
+            yy = torch.from_numpy(np.asarray(y[i:i + lote], np.int64))
+            logq[i:i + lote] = (lg.gather(1, yy[:, None])[:, 0]
+                                - torch.logsumexp(lg, 1)).double().numpy()
             ids = ids.numpy()
-            yy = y[i:i + lote]
-            top1[i:i + lote] = ids[:, 0] == yy
-            en16[i:i + lote] = (ids == yy[:, None]).any(1)
+            yn = yy.numpy()
+            top1[i:i + lote] = ids[:, 0] == yn
+            en16[i:i + lote] = (ids == yn[:, None]).any(1)
             ids16[i:i + lote] = ids
-        return {"top1": top1, "en16": en16, "ids16": ids16}
+            if cand is not None:
+                c = np.asarray(cand[i:i + lote], np.int64)
+                fiel[i:i + lote] = (np.sort(ids, 1) == np.sort(c, 1)).all(1)
+                v16 = v[:, K - 1:K]
+                arriba = lg > v16
+                en_c = torch.zeros_like(arriba)
+                en_c.scatter_(1, torch.from_numpy(c), True)
+                ok_c = (lg.gather(1, torch.from_numpy(c)) >= v16).all(1)
+                ok_a = ~(arriba & ~en_c).any(1)
+                fiel_e[i:i + lote] = (ok_c & ok_a).numpy()
+        return {"top1": top1, "en16": en16, "ids16": ids16, "logq": logq,
+                "fiel": fiel, "fiel_empates": fiel_e}
+
+
+def texto_fidelidad(m: dict, sel: np.ndarray) -> str:
+    """La fidelidad de ``Cadena.medir`` en las posiciones ``sel`` (servidas con la
+    version emulada): iguales como conjunto y salvo empates en el 16.o."""
+    n = int(sel.sum())
+    if not n:
+        return "sin posiciones servidas con la version emulada"
+    e, s = int(m["fiel_empates"][sel].sum()), int(m["fiel"][sel].sum())
+    return (f"los 16 de la cadena emulada = los capturados salvo empates en el 16.o "
+            f"en {e} de {n} ({100 * e / n:.2f} %); iguales exactos {s} "
+            f"({100 * s / n:.2f} %; la diferencia son empates de bf16 en el 16.o, "
+            "que el engine desempata con el top-k de cada rango)")
 
 
 # --- la capa en float con los enteros exactos -----------------------------------------
@@ -279,20 +331,31 @@ def _q127(w):
 
 
 def entrenar(capa: Capa, pos: dict, ent: np.ndarray, q, s, frec: np.ndarray,
-             pasos: int, lote: int, lr: float, semilla: int) -> list[float]:
-    """Adam sobre la entropia cruzada contra y en {frecuentes} U {16} U {y}."""
+             pasos: int, lote: int, lr: float, semilla: int,
+             hasta: float | None = None, qf=None) -> list[float]:
+    """Adam sobre la entropia cruzada contra y en {frecuentes} U {16} U {y}. El
+    estado de Adam queda en ``capa.opt`` (el modo en vivo sigue entrenando la misma
+    candidata vuelta a vuelta); ``hasta`` (``time.time()``) corta antes de los
+    ``pasos``; ``capa.pasos_hechos`` dice cuantos se hicieron. ``qf``: ``q`` en
+    float32 ya convertido (se reusa entre vueltas)."""
     import torch
 
     rng = np.random.default_rng(semilla)
     idx = np.nonzero(ent)[0]
-    qf = q.float()
+    qf = q.float() if qf is None else qf
     qF = qf[torch.from_numpy(frec)].t().contiguous()           # [HS, NF]
     sF = s[torch.from_numpy(frec)]
     en_f = np.zeros(q.shape[0], bool)
     en_f[frec] = True
-    opt = torch.optim.Adam(capa.parametros(), lr=lr)
+    opt = getattr(capa, "opt", None)
+    if opt is None:
+        opt = capa.opt = torch.optim.Adam(capa.parametros(), lr=lr)
     hist = []
+    capa.pasos_hechos = 0
     for paso in range(pasos):
+        if hasta is not None and paso and time.time() >= hasta:
+            hist.append(round(float(perdida), 4))
+            break
         b = rng.choice(idx, size=min(lote, len(idx)), replace=False)
         x = torch.from_numpy(pos["xq"][b].astype(np.float64))
         sx = torch.from_numpy(pos["sx"][b].astype(np.float64))[:, None]
@@ -319,6 +382,7 @@ def entrenar(capa: Capa, pos: dict, ent: np.ndarray, q, s, frec: np.ndarray,
         opt.zero_grad()
         perdida.backward()
         opt.step()
+        capa.pasos_hechos = paso + 1
         if paso % 50 == 0 or paso == pasos - 1:
             hist.append(round(float(perdida), 4))
     return hist
@@ -370,15 +434,11 @@ def principal(a) -> int:
     # fidelidad: en las filas servidas con la ranura 0, los 16 emulados sin capa
     # contra los capturados
     t1 = time.time()
-    sin = cad.medir(pos["xq"][ia], pos["sx"][ia], pos["y"][ia])
+    sin = cad.medir(pos["xq"][ia], pos["sx"][ia], pos["y"][ia], cand=pos["cand"][ia])
     v0 = pos["cab_version"][ia] == 0
-    igual = (np.sort(sin["ids16"], 1) == np.sort(pos["cand"][ia], 1)).all(1)
-    fid = float(igual[v0].mean()) if v0.any() else None
+    fid = float(sin["fiel_empates"][v0].mean()) if v0.any() else None
     _fila(f"fidelidad {'ok ' if fid is not None and fid >= a.fidelidad else 'MAL'} "
-          f"los 16 de la cadena emulada sin capa = los capturados en "
-          f"{int(igual[v0].sum())} de {int(v0.sum())} posiciones servidas con la "
-          f"ranura 0 ({'-' if fid is None else f'{100 * fid:.2f} %'}; empates de "
-          f"bf16 pueden cambiar el 16.o) ({time.time() - t1:.0f} s)")
+          + texto_fidelidad(sin, v0) + f" ({time.time() - t1:.0f} s)")
     # frecuentes: los mas emitidos en lo de entrenar
     cuenta = np.bincount(pos["y"][ent], minlength=q.shape[0])
     frec = np.sort(np.argsort(-cuenta, kind="stable")[:a.frecuentes])

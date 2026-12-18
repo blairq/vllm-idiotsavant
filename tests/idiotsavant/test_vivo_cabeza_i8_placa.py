@@ -20,6 +20,14 @@
   cuda:1 (the two ranks of the server) give the same bytes through the whole draft
   head.
 * ``test_kernel_compiled_not_interpreted``: the kernel went through the compiler.
+* ``test_service_accounting_keeps_graph_bits_on_gpu``: the per-version acceptance
+  counts, the service history, ``prueba``, ``descartado`` and ``capa_metricas``
+  (what feeds ``vllm:q4_vivo_capa_*``) leave the recorded graph and its output bits
+  alone, and report the counts of each version while it served.
+* ``test_slot_swap_under_generation_on_gpu``: a graph replayed step after step
+  (the draft of a running generation) while new weights go to the free slot and
+  into service between steps: every step gives exactly the layer in service at
+  that step, no step is lost or mixed.
 
 Run through the panel (``lanzar_q4.py pruebas``, ``--fondo``).
 """
@@ -268,3 +276,133 @@ def test_kernel_compiled_not_interpreted():
     n = sum(len(c[0]) for c in capa_i8_kernel.device_caches.values())
     print(f"capa_i8_kernel: compilado para la placa, {n} variantes")
     assert n > 0
+
+
+class _Memoria:
+    """Only the counters the layer reads (``memoria.Memoria.cuentas``)."""
+
+    def __init__(self, dev: str) -> None:
+        from vllm.idiotsavant.vivo.memoria import CLASES, CUENTAS
+
+        self.cuentas = torch.zeros((2, 3, 4, len(CLASES), len(CUENTAS)),
+                                   dtype=torch.int64, device=dev)
+        self.i = CUENTAS.index("borrador")
+
+    def sumar(self, aceptadas: int, rechazadas: int) -> None:
+        from vllm.idiotsavant.vivo import opciones
+
+        self.cuentas[opciones.VIVO, 1, 2, 0, self.i] += aceptadas
+        self.cuentas[opciones.VIVO, 2, 0, 1, self.i] += rechazadas
+
+
+def _grafo(w, x):
+    """A CUDA graph of the draft head recorded with whatever slot is in service."""
+    w.quant_method.apply(w, x)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    corriente = torch.cuda.Stream()
+    with torch.cuda.stream(corriente):
+        w.quant_method.apply(w, x)
+        torch.cuda.synchronize()
+        with torch.cuda.graph(g, stream=corriente):
+            y = w.quant_method.apply(w, x)
+    return g, y
+
+
+def _referencia(base, x, p):
+    from vllm.idiotsavant import a8_q4
+    from vllm.idiotsavant import lm_head_int8_q4 as L
+
+    if p is None:
+        return _bits(base.quant_method.apply(base, x))
+    xq, sx = a8_q4.q8_cuda(x, base.q4i8_signos, base.q4i8_gscale)
+    xq2 = torch.from_numpy(CF.emular(xq.cpu().numpy(), p)).cuda()
+    return _bits(L.emular(xq2, sx, base.q4i8_q, base.q4i8_s))
+
+
+def test_service_accounting_keeps_graph_bits_on_gpu():
+    from vllm.idiotsavant.vivo.cabeza_i8 import CabezaI8
+
+    rng = np.random.default_rng(17)
+    base = _cabeza(rng, "cuda")
+    mem = _Memoria("cuda")
+    capa = CabezaI8(64, torch.device("cuda"), mem)
+    w = _envolver(base, capa)
+    x = _x(rng, 28, "cuda")
+    g, y = _grafo(w, x)
+    p1, p2 = _pesos(rng), _pesos(rng)
+    refs = {0: _referencia(base, x, None), 11: _referencia(base, x, p1),
+            12: _referencia(base, x, p2)}
+    prueba = {"nueva": 0.71, "anterior": 0.64, "margen": 0.01, "superior": 0.05,
+              "pedidos": 9, "posiciones": 1500, "contra": 0}
+
+    def paso(version):
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(_bits(y), refs[version]), version
+
+    paso(0)
+    mem.sumar(30, 70)                                  # version 0 serving
+    capa.orden({"accion": "cargar", "pesos": CF.pesos_a_orden(p1), "version": 11,
+                "usar": True, "prueba": prueba})
+    paso(11)
+    mem.sumar(50, 50)                                  # version 11 serving
+    capa.capa_metricas({"pensamiento": 1})             # read between steps
+    paso(11)
+    r = capa.orden({"accion": "descartado", "version": 12,
+                    "prueba": {**prueba, "contra": 11}})
+    assert "rechazo" not in r
+    paso(11)
+    capa.orden({"accion": "cargar", "pesos": CF.pesos_a_orden(p2), "version": 12,
+                "usar": True, "prueba": {**prueba, "contra": 11}})
+    paso(12)
+    mem.sumar(8, 2)                                    # version 12 serving
+    m = capa.capa_metricas({"pensamiento": 5})
+    paso(12)
+    assert m["actual"] == {"version": 12, "aceptacion": 0.8}
+    assert m["anterior"] == {"version": 11, "aceptacion": 0.5}
+    assert m["datos"] == {"pensamiento": 5}
+    assert [h["version"] for h in m["historia"]] == [12, 11, 0]
+    h11 = m["historia"][1]
+    assert (h11["aceptadas"], h11["propuestas"]) == (50, 100)
+    assert h11["prueba_nueva"] == 0.71 and h11["prueba_servida"] == 0.64
+    assert h11["prueba_inferior"] == 0.01 and h11["contra"] == 0
+    assert (m["historia"][2]["aceptadas"], m["historia"][2]["propuestas"]) == (30, 100)
+    ctl = capa.control()
+    assert ctl["descartados"] == 1 and ctl["anterior"] == 11 and ctl["cargados"] == 2
+    capa.orden({"accion": "usar", "ranura": 0})
+    paso(0)
+    print("cuentas por version, historia, prueba y descartado: el grafo sigue dando "
+          "los mismos bits en cada paso; aceptacion v12 0,8, v11 0,5, v0 0,3")
+
+
+def test_slot_swap_under_generation_on_gpu():
+    rng = np.random.default_rng(18)
+    base = _cabeza(rng, "cuda")
+    capa = _capa("cuda")
+    w = _envolver(base, capa)
+    x = _x(rng, 28, "cuda")
+    g, y = _grafo(w, x)
+    refs = {0: _referencia(base, x, None)}
+    servida, cambios = 0, 0
+    for paso in range(60):
+        if paso and paso % 7 == 0:
+            # an order between two steps, as ``vivo_orden`` comes between
+            # ``execute_model`` calls on the same queue
+            v = 100 + paso
+            p = _pesos(rng)
+            refs[v] = _referencia(base, x, p)
+            libre = 2 if capa.usar == 1 else 1
+            r = capa.orden({"accion": "cargar", "pesos": CF.pesos_a_orden(p),
+                            "version": v, "usar": True})
+            assert "rechazo" not in r and capa.usar == libre
+            servida, cambios = v, cambios + 1
+        if paso == 45:
+            capa.orden({"accion": "usar", "ranura": 0})
+            servida, cambios = 0, cambios + 1
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(_bits(y), refs[servida]), (paso, servida)
+        assert int(capa.version_t.item()) == servida
+    print(f"60 pasos con {cambios} cambios de version entre pasos: cada paso dio la "
+          "capa en servicio en ese paso, sin pasos perdidos ni mezclados")

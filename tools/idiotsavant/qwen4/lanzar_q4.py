@@ -296,6 +296,11 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                                   "borrador vivo: entrenador de la capa int8 de la "
                                   "cabeza del borrador sobre una captura con xq "
                                   "(CPU; exporta enteros)"),
+    "vivo_cabeza_i8_vivo": Herramienta("vivo/cabeza_i8_vivo.py", False,
+                                       "borrador vivo: entrenador en vivo de la capa "
+                                       "int8 de la cabeza del borrador (CPU; vueltas "
+                                       "acotadas, carga por /vivo/cabeza sin cortar "
+                                       "la generacion)"),
 }
 
 

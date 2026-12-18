@@ -45,6 +45,9 @@ PREFIJO = "[Q4 VIVO CABEZA]"
 HS, R, RANURAS = CF.HS, CF.R, CF.RANURAS
 BK, BC = 256, 256
 HISTORIA = 64
+# versiones que entraron en servicio en ``vllm:q4_vivo_capa_historia`` (las mismas
+# que la capa correctora, ``corrector.HISTORIA_SERVICIO``)
+HISTORIA_SERVICIO = 8
 
 
 def _suma_control(t: torch.Tensor) -> int:
@@ -61,7 +64,7 @@ def _suma_control(t: torch.Tensor) -> int:
 class CabezaI8:
     """Ranuras de pesos, la ranura en servicio, las ordenes y lo capturado."""
 
-    def __init__(self, filas: int, device: torch.device) -> None:
+    def __init__(self, filas: int, device: torch.device, mem=None) -> None:
         dev = torch.device(device)
         self.dev = dev
         self.kernels = dev.type == "cuda"
@@ -84,10 +87,26 @@ class CabezaI8:
         self.usar = 0
         self.ranuras: dict[int, dict] = {0: {"version": 0, "archivo": "",
                                              "sha256": "", "crc32": CF.crc32(CF.cero()),
-                                             "ranura": 0}}
+                                             "prueba": None, "ranura": 0}}
         self.historia: list[dict] = []
         self.cargados = 0
+        self.descartados = 0
         self._ev: torch.cuda.Event | None = None
+        # para ``vllm:q4_vivo_capa_*`` (como la capa correctora): la version
+        # anterior, por version [aceptadas, rechazadas] del borrador del grupo vivo
+        # mientras estuvo en servicio (las cuentas de la memoria corta, en la placa,
+        # sin sincronizar al cambiar) y las versiones que entraron en servicio
+        self.mem = mem
+        # en el engine (``instalar``) la memoria se busca en el estado del proceso si
+        # todavia no estaba; en las pruebas sueltas, no
+        self.buscar_mem = False
+        self.anterior: int | None = None
+        self._acum: dict[int, torch.Tensor] = {}
+        self.servicio: dict[int, float] = {0: time.time()}
+        # la version 0 cuenta desde el arranque (con la memoria hallada despues, su
+        # base es cero: las cuentas de la memoria tambien empiezan al arrancar)
+        self._base: torch.Tensor | None = None
+        self._base = self._sumas()
 
     def tensores(self) -> tuple[torch.Tensor, ...]:
         return (self.V, self.b, self.mv, self.sv, self.U, self.mu, self.su, self.uso)
@@ -122,8 +141,10 @@ class CabezaI8:
     # --- ordenes (entre pasos, los dos rangos) ---------------------------------------
     def orden(self, o: dict) -> dict:
         """``{"accion": "cargar", "pesos", "version", "archivo", "sha256", "crc32",
-        "usar"?}`` o ``{"accion": "usar", "ranura"}``; ``{"rechazo": motivo}`` sin
-        tocar nada si no se puede."""
+        "usar"?, "prueba"?}``, ``{"accion": "usar", "ranura"}`` o ``{"accion":
+        "descartado", "version", "prueba"}`` (una candidata del entrenador que no
+        mejoro: solo se cuenta); ``{"rechazo": motivo}`` sin tocar nada si no se
+        puede. ``prueba``: lo que midio el entrenador al decidir (``historia``)."""
         accion = o.get("accion")
         antes = self.foto()
         if accion == "cargar":
@@ -146,9 +167,9 @@ class CabezaI8:
             self._copiar(s, p)
             self.ranuras[s] = {"version": version, "archivo": o.get("archivo", ""),
                                "sha256": o.get("sha256", ""), "crc32": crc,
-                               "ranura": s}
+                               "prueba": o.get("prueba"), "ranura": s}
             self.cargados += 1
-            self._anotar("cargado", version, s)
+            self._anotar("cargado", version, s, o.get("prueba"))
             if o.get("usar"):
                 self._usar(s)
         elif accion == "usar":
@@ -156,8 +177,11 @@ class CabezaI8:
             if isinstance(s, bool) or not isinstance(s, int) or s not in self.ranuras:
                 return {"rechazo": f"ranura {s!r}: no esta cargada"}
             self._usar(s)
+        elif accion == "descartado":
+            self.descartados += 1
+            self._anotar("descartado", o.get("version"), None, o.get("prueba"))
         else:
-            return {"rechazo": f"accion {accion!r}: va cargar o usar"}
+            return {"rechazo": f"accion {accion!r}: va cargar, usar o descartado"}
         return {"antes": antes, "despues": self.foto()}
 
     def _copiar(self, s: int, p: dict[str, np.ndarray]) -> None:
@@ -175,17 +199,113 @@ class CabezaI8:
             self._ev.record()
 
     def _usar(self, s: int) -> None:
+        """Pone en servicio la ranura ``s`` (un entero en la placa que el grafo lee
+        en el paso siguiente). Las cuentas de aceptacion pasan a la version nueva
+        como en ``Corrector._usar``; ``anterior`` cambia solo si cambia la version."""
         if s == self.usar:
             return
-        self._anotar("usar", self.ranuras[s]["version"], s)
+        ver = self.ranuras[self.usar]["version"]
+        cur = self._sumas()
+        if cur is not None and self._base is not None:
+            d = cur - self._base
+            self._acum[ver] = self._acum[ver] + d if ver in self._acum else d
+        nueva = self.ranuras[s]["version"]
+        if nueva != ver:
+            self.anterior = ver
+            self.servicio.pop(nueva, None)
+            self.servicio[nueva] = time.time()
+            while len(self.servicio) > HISTORIA_SERVICIO:
+                self.servicio.pop(next(iter(self.servicio)))
+        self._anotar("usar", nueva, s)
         self.usar = s
         self.uso.fill_(s)
-        self.version_t.fill_(int(self.ranuras[s]["version"]))
+        self.version_t.fill_(int(nueva))
+        self._base = cur
 
-    def _anotar(self, que: str, version, ranura) -> None:
+    def _anotar(self, que: str, version, ranura, prueba=None) -> None:
         self.historia.append({"que": que, "version": version, "ranura": ranura,
-                              "t": time.time()})
+                              "prueba": prueba, "t": time.time()})
         del self.historia[:-HISTORIA]
+
+    # --- metricas (las de la capa correctora: ``vllm:q4_vivo_capa_*``) -------------
+    def _sumas(self) -> torch.Tensor | None:
+        """[aceptadas, rechazadas] del borrador del grupo vivo (las cuentas de la
+        memoria corta, sumadas tramos y posiciones; como ``Corrector._sumas``), en
+        la placa: no sincroniza. None sin la memoria."""
+        if self.mem is None and self.buscar_mem:
+            from vllm.idiotsavant.vivo import control
+
+            self.mem = getattr(control.actual(), "mem", None)
+        if self.mem is None:
+            return None
+        from vllm.idiotsavant.vivo import opciones
+        from vllm.idiotsavant.vivo.memoria import CUENTAS
+
+        c = self.mem.cuentas[opciones.VIVO]
+        r = c[..., :, CUENTAS.index("borrador")].sum(dim=(0, 1))
+        if self._base is None:
+            self._base = torch.zeros_like(r)
+        return r
+
+    def _aceptacion_por_version(self) -> dict[str, dict]:
+        """Aceptadas y verificadas de cada version mientras estuvo en servicio
+        (sincroniza)."""
+        ver = self.ranuras[self.usar]["version"]
+        acum = dict(self._acum)
+        cur = self._sumas()
+        if cur is not None and self._base is not None:
+            d = cur - self._base
+            acum[ver] = acum[ver] + d if ver in acum else d
+        out = {}
+        for k, t in acum.items():
+            a, r = (int(x) for x in t.tolist())
+            out[str(k)] = {"aceptadas": a, "verificadas": a + r,
+                           "aceptacion": a / (a + r) if a + r else None}
+        return out
+
+    def historia_servicio(self, acept: dict | None = None) -> list[dict]:
+        """Las ultimas versiones que entraron en servicio, la de ahora primero
+        (``orden`` 0), con los mismos datos que ``Corrector.historia_servicio``. La
+        ``prueba`` es la del entrenador de la capa int8 (``cabeza_i8_vivo.py``):
+        ``nueva``/``anterior`` son «el token real queda primero» de la candidata y
+        de la servida en los pedidos apartados (no la aceptacion esperada de la
+        correctora), ``margen``/``superior`` el IC95 de la diferencia."""
+        if acept is None:
+            acept = self._aceptacion_por_version()
+        pruebas = {int(x["version"]): x.get("prueba") or {} for x in self.historia
+                   if x["que"] == "cargado" and x.get("version") is not None}
+        for r in self.ranuras.values():
+            if r.get("prueba"):
+                pruebas[int(r["version"])] = r["prueba"]
+        out = []
+        for i, (v, t) in enumerate(reversed(list(self.servicio.items()))):
+            p = pruebas.get(v) or {}
+            a = acept.get(str(v)) or {}
+            out.append({
+                "version": int(v), "orden": i, "cargada_s": float(t),
+                "contra": p.get("contra"), "prueba_nueva": p.get("nueva"),
+                "prueba_servida": p.get("anterior"),
+                "prueba_inferior": p.get("margen"),
+                "prueba_superior": p.get("superior"),
+                "prueba_pedidos": p.get("pedidos"),
+                "prueba_posiciones": p.get("posiciones"),
+                "aceptadas": a.get("aceptadas"), "propuestas": a.get("verificadas")})
+        return out
+
+    def capa_metricas(self, datos: dict | None = None) -> dict:
+        """Lo mismo que ``Corrector.capa_metricas`` (los nombres y etiquetas de
+        ``vllm:q4_vivo_capa_*`` no cambian): version y aceptacion de la version en
+        servicio y de la anterior, ``datos`` (las filas de la captura liviana por
+        tramo, de la captura que la aloja) e historia."""
+        acept = self._aceptacion_por_version()
+        ver = self.ranuras[self.usar]["version"]
+
+        def rol(v):
+            return {"version": int(v),
+                    "aceptacion": (acept.get(str(v)) or {}).get("aceptacion")}
+        return {"actual": rol(ver),
+                "anterior": None if self.anterior is None else rol(self.anterior),
+                "datos": datos, "historia": self.historia_servicio(acept)}
 
     def foto(self) -> dict:
         """Lo que tiene que coincidir entre rangos despues de una orden (host)."""
@@ -209,7 +329,10 @@ class CabezaI8:
             "suma_salida": _suma_control(self.cap_sal[:n]) if n else 0,
             "distintas": (int((self.cap_xq[:n] != self.cap_sal[:n]).sum().item())
                           if n else 0),
+            "archivo": self.ranuras[self.usar]["archivo"],
             "cargados": self.cargados,
+            "descartados": self.descartados,
+            "anterior": self.anterior,
             "historia": self.historia[-8:],
         }
 
@@ -317,7 +440,13 @@ def instalar(spec) -> CabezaI8:
         raise RuntimeError(f"{PREFIJO} hidden {base.embedding_dim}: la capa es de {HS}")
     p = int(spec.num_speculative_steps)
     filas = int(spec.max_num_reqs) * p
-    capa = CabezaI8(filas, base.q4i8_q.device)
+    # las cuentas de aceptacion por version salen de la memoria corta (el estado del
+    # borrador vivo ya existe: se arma en el ``__init__`` del runner, antes que esto)
+    from vllm.idiotsavant.vivo import control
+
+    v = control.actual()
+    capa = CabezaI8(filas, base.q4i8_q.device, getattr(v, "mem", None))
+    capa.buscar_mem = True
     modelo.lm_head = CabezaBorradorQ4(base, capa)
     spec._q4_cabeza = capa
     if capa.kernels:

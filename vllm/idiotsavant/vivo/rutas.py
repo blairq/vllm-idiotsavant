@@ -277,7 +277,10 @@ def _validar_cabeza(cuerpo: dict) -> dict:
     """``POST /vivo/cabeza`` (capa int8 de la cabeza del borrador,
     ``vivo/cabeza_i8.py``): ``{"accion": "cargar", "archivo", "usar"?}`` (el
     archivo, enteros, se lee y se valida aca; los pesos viajan en la orden y el
-    worker no lee disco) o ``{"accion": "usar", "ranura": 0..2}``."""
+    worker no lee disco), ``{"accion": "usar", "ranura": 0..2}`` o ``{"accion":
+    "descartado", "version", "prueba"}``. ``prueba`` (``_prueba``): la del
+    entrenador en vivo de la capa int8, con ``nueva``/``anterior`` = «el token real
+    queda primero» en los pedidos apartados."""
     from vllm.idiotsavant.vivo import cabeza_i8_formato as cf
 
     accion = cuerpo.get("accion")
@@ -309,12 +312,17 @@ def _validar_cabeza(cuerpo: dict) -> dict:
         return {"tipo": "cabeza", "accion": "cargar", "archivo": archivo,
                 "version": leido["version"], "sha256": leido["sha256"],
                 "crc32": leido["crc32"], "pesos": cf.pesos_a_orden(leido["pesos"]),
-                "usar": usar}
+                "usar": usar, "prueba": _prueba(cuerpo.get("prueba"))}
     if accion == "usar":
         return {"tipo": "cabeza", "accion": "usar",
                 "ranura": _entero(cuerpo.get("ranura"), "ranura", 0,
                                   cf.RANURAS - 1)}
-    raise ValueError(f"accion {accion!r}: va cargar o usar")
+    if accion == "descartado":
+        # una candidata del entrenador en vivo que no mejoro (solo se cuenta)
+        return {"tipo": "cabeza", "accion": "descartado",
+                "version": _entero(cuerpo.get("version"), "version", 0, 2 ** 62),
+                "prueba": _prueba(cuerpo.get("prueba"))}
+    raise ValueError(f"accion {accion!r}: va cargar, usar o descartado")
 
 
 def _validar_memoria(cuerpo: dict) -> dict:

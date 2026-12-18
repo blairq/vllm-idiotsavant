@@ -1314,3 +1314,9 @@ def test_tabla_r2_fila_97():
            "corrector_ablacion.py").read_text()
     assert '("R2", "R1 + B[x, t_k] (token anterior real)"' in abl
     assert '"--variantes"' in abl and '"--estudio", choices=("tokens",)' in abl
+
+
+def test_cabeza_vivo_fila_98():
+    """Fila 98 (18-12): la capa int8 de la cabeza entrenada en vivo; carga 3/5/10."""
+    assert "CARGA_VIVO_MAX = 10 " in (RAIZ / "tools" / "idiotsavant" / "qwen4" /
+                                      "vivo_engine.py").read_text()
