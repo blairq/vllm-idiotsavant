@@ -213,7 +213,7 @@ def _juntadas(modelo: nn.Module) -> set[int]:
     llaman)."""
     ids = set()
     for m in modelo.modules():
-        if getattr(m, "_q4_juntas", None) is None:
+        if getattr(m, "_q4_juntas", None) is None or getattr(m, "_q4_suelta", False):
             continue
         for chica in (getattr(m, "in_proj_ba", None),
                       getattr(getattr(m, "indexer", None), "index_qk_proj", None)):

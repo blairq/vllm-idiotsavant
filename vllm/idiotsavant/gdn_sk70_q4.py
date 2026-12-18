@@ -42,6 +42,12 @@ y solo escriben kernels (el argumento de PN163).
   va entonces por SK-71 (SK-70 no lo hace). Los numeros no cambian: misma salida bf16,
   misma rotacion. En prefill el op corre SK-42bf sobre la salida de siempre.
 
+Con ``VLLM_Q4_GDN_SUELTA_SK71=1`` (la piden las hojas del arbol, DECISIONES 82) la capa
+GDN que no se junta (con A8, la 0 de un rango: su in_proj_ba tiene otra escala global)
+va igual que las juntadas: su forward arma [qkvz | ba] con las salidas de sus dos
+proyecciones (los mismos bits de cada una) y entra al mismo op. Apagada, esa capa sigue
+por el camino de siempre (Triton y la cinta de PN122), que no sabe del arbol.
+
 Fuera de decode (prefill, mezcla sin especular, sin metadatos) se va por el camino de
 siempre, con su relleno. Lo que se prepara al cargar: -exp(A_log), dt_bias y el peso de
 la norma en fp32, el kernel cargado, el buffer de salida y el intermedio y el contador
@@ -49,6 +55,7 @@ de SK-70 (que nace en cero y el kernel deja en cero).
 """
 
 import ctypes
+import os
 
 import torch
 
@@ -82,6 +89,22 @@ def _placa(dev: torch.device, sk70: bool, filas: int, pedidos: int = 0) -> dict:
             k = Kernel("sk71_gdn_verif.cu", "sk71_gdn_verif", warps=8)
             k.cargar()
             d["k"], d["pedidos"] = k, pedidos
+            # [SK-103, VLLM_Q4_TOPK_SK] antes del arbol: sus tiempos lo envuelven
+            from vllm.idiotsavant import topk_sk103_q4
+
+            topk_sk103_q4.instalar()
+            # [arbol del Qwen4, VLLM_Q4_ARBOL] SK-97 (copia de SK-71) con padres y
+            # camino por fila del lote; sin la opcion no se carga
+            from vllm.idiotsavant import arbol_q4
+
+            d["arbol"] = arbol_q4.reservar(pedidos, dev, filas)
+            if d["arbol"] is not None:
+                k97 = Kernel("sk97_gdn_arbol.cu", "sk97_gdn_arbol", warps=8)
+                k97.cargar()
+                d["k97"] = k97
+                from vllm.idiotsavant import arbol_runner_q4
+
+                arbol_runner_q4.instalar()
             # T = 1 va por el cuerpo de SK-70 (mas rapido; misma cuenta, mismos bits)
             k70 = Kernel("sk70_gdn_decode1.cu", "sk70_gdn_decode1", warps=8)
             k70.cargar()
@@ -199,6 +222,9 @@ def al_cargar(modelo: torch.nn.Module) -> None:
             raise ValueError(f"VLLM_Q4_GDN_SK71=1 no se puede usar: {motivo71}")
     n70 = n71 = nq8 = 0
     sueltas = [c for c in capas if c._q4_juntas is None]
+    por71 = preparar_sueltas(modelo, capas, sueltas, sk71)
+    if por71:
+        sueltas = []
     capas = [c for c in capas if c._q4_juntas is not None]
     if sueltas:  # sin juntar (pesos sin Marlin): siguen por el camino de siempre
         log.warning("VLLM_Q4_GDN_SIN_CEROS/SK70 pero %d capas GDN sin juntar van por "
@@ -244,6 +270,75 @@ def al_cargar(modelo: torch.nn.Module) -> None:
                  "sin juntar por el camino de siempre, %d con la entrada int8 de "
                  "out_proj",
                  n71, t71, len(sueltas), nq8)
+        if envs.VLLM_Q4_GDN_SUELTA_SK71:
+            log.info("[SK-71] GDN sin juntar por SK-71/97: %d capas, [qkvz | ba] de "
+                     "sus dos proyecciones (VLLM_Q4_GDN_SUELTA_SK71)", por71)
+
+
+def hojas_pedidas() -> bool:
+    """El arbol del Qwen4 con hojas (``VLLM_Q4_ARBOL_HOJAS``, arbol_runner_q4.HOJAS, o
+    la forma elegida en la placa, ``VLLM_Q4_ARBOL_FORMA``)."""
+    return (bool(os.environ.get("VLLM_Q4_ARBOL_HOJAS", "").strip(", "))
+            or os.environ.get("VLLM_Q4_ARBOL_FORMA", "0") == "1")
+
+
+def motivo_suelta(capa) -> str | None:
+    """Por que una capa GDN sin juntar no puede armar [qkvz | ba] (None si puede)."""
+    if capa.in_proj_ba is None:
+        return "sin in_proj_ba (PN155)"
+    if capa.gqa_interleaved_layout:
+        return "layout de Qwen3-Next (gqa intercalado)"
+    if capa.disable_tp_for_ba_proj and capa.tp_size > 1:
+        return "in_proj_ba replicado (disable_tp_for_ba_proj)"
+    n = (capa.in_proj_qkvz.output_size_per_partition,
+         capa.in_proj_ba.output_size_per_partition)
+    if n != (2 * H * KD + 2 * NV * VD, 2 * NV):
+        return f"columnas {n}"
+    return None
+
+
+def preparar_sueltas(modelo, capas: list, sueltas: list, sk71: bool) -> int:
+    """``VLLM_Q4_GDN_SUELTA_SK71``: cada capa GDN sin juntar queda con ``_q4_juntas``
+    (columnas de qkvz y de ba) y ``_q4_suelta``; su forward arma [qkvz | ba] con
+    ``juntas_suelta`` y sigue como las juntadas (SK-71/97 en decode y verificacion,
+    el camino de siempre en prefill). Las hojas del arbol la piden: con hojas, una
+    capa GDN fuera de SK-71/97 calcula sus hojas como continuacion de la cadena.
+    Devuelve cuantas capas prepara; lo que no se puede es error al cargar."""
+    from vllm import envs
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+
+    suelta = envs.VLLM_Q4_GDN_SUELTA_SK71
+    if hojas_pedidas() and not suelta:
+        raise ValueError("VLLM_Q4_ARBOL_HOJAS pide VLLM_Q4_GDN_SUELTA_SK71=1: con "
+                         "hojas toda capa GDN va por SK-71/97 (DECISIONES 82)")
+    if not suelta:
+        return 0
+    if not sk71:
+        raise ValueError("VLLM_Q4_GDN_SUELTA_SK71=1 pide VLLM_Q4_GDN_SK71=1")
+    gdn = [m for m in modelo.modules() if isinstance(m, QwenGatedDeltaNetAttention)]
+    if len(gdn) != len(capas):
+        raise ValueError(f"VLLM_Q4_GDN_SUELTA_SK71=1 pero {len(gdn) - len(capas)} "
+                         "capas GDN no son Qwen4GDNJuntas: quedarian fuera de SK-71/97")
+    for c in sueltas:
+        motivo = motivo_suelta(c)
+        if motivo is not None:
+            raise ValueError(f"VLLM_Q4_GDN_SUELTA_SK71=1 y {c.prefix} (sin juntar) no "
+                             f"puede ir por SK-71/97: {motivo}")
+        c._q4_juntas = (2 * H * KD + 2 * NV * VD, 2 * NV)
+        c._q4_suelta = True
+    return len(sueltas)
+
+
+def juntas_suelta(qkvz: torch.Tensor, ba: torch.Tensor) -> torch.Tensor:
+    """[qkvz | ba] de una capa sin juntar: las salidas de sus dos proyecciones, tal
+    cual, en una fila contigua (sin las columnas de ceros del Marlin juntado, que
+    ningun kernel lee: SK-71/97 reciben el paso de fila y el puntero de ba)."""
+    if qkvz.shape[-1] != 2 * H * KD + 2 * NV * VD or ba.shape[-1] != 2 * NV:
+        raise RuntimeError(f"VLLM_Q4_GDN_SUELTA_SK71: columnas {qkvz.shape[-1]} y "
+                           f"{ba.shape[-1]}")
+    return torch.cat((qkvz, ba), dim=-1)
 
 
 def filas_sk71(vc) -> tuple[int, str | None]:
@@ -310,6 +405,15 @@ def _spec_puro(md) -> bool:
 
 def _mal71(capa, motivo: str) -> RuntimeError:
     return RuntimeError(f"VLLM_Q4_GDN_SK71=1 pero {capa.prefix}: {motivo}")
+
+
+def _kernel_verif(d: dict, spec: bool) -> tuple:
+    """(kernel, camino, padre) de la verificacion: SK-97 con los buffers del arbol
+    solo con VLLM_Q4_ARBOL y en verificacion; si no, SK-71 con NULL (la cadena)."""
+    a = d.get("arbol")
+    if a is None or not spec:
+        return d["k"], ctypes.c_uint64(0), ctypes.c_uint64(0)
+    return d["k97"], a.camino, a.padre
 
 
 def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool, q8=None) -> None:
@@ -383,10 +487,12 @@ def lanzar_sk71(capa, juntas, md, core_attn_out, spec: bool, q8=None) -> None:
             d["o32_70"], d["cnt70"], core_attn_out,
         ])
         return
-    d["k"].lanzar((H, 8, n), [
+    k, camino, padre = (_kernel_verif(d, spec) if d["arbol"] is not None
+                        else (d["k"], ctypes.c_uint64(0), ctypes.c_uint64(0)))
+    k.lanzar((H, 8, n), [
         juntas, juntas[:, n0:], juntas.stride(0), cu, cw, cs, cs.stride(0),
         cs.stride(1), cs.stride(2), st, st.stride(0), sidx, sidx.stride(0), nacc,
-        ctypes.c_uint64(0), ctypes.c_uint64(0), slots, cinta, cin_slot, nega, dtb, nw,
+        camino, padre, slots, cinta, cin_slot, nega, dtb, nw,
         d["o32"], d["cnt"], core_attn_out,
         *((ctypes.c_uint64(0),) * 5 if q8 is None else (
             capa.out_proj._q4a8_signos, q8[0], q8[1],

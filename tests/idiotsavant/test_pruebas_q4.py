@@ -308,7 +308,8 @@ def test_borrador_con_tap(tmp_path):
     import json
 
     datos, origen = _datos_falsos(tmp_path)
-    d = pq.borrador_con_tap(datos, "entrada")
+    # el origen por defecto es el borrador publicado (55c00feb5d): aca el falso
+    d = pq.borrador_con_tap(datos, "entrada", origen)
     assert d == datos / "t" / "q4-dflash2-entrada"
     cfg = json.loads((d / "config.json").read_text())
     assert cfg["dflash_config"] == {"block_size": 8, "tap_hc": "entrada"}
@@ -320,16 +321,16 @@ def test_borrador_con_tap(tmp_path):
     }
     # Sin cambios no se rehace; con el config de origen cambiado, si.
     antes = (d / "config.json").stat().st_mtime_ns
-    assert pq.borrador_con_tap(datos, "entrada") == d
+    assert pq.borrador_con_tap(datos, "entrada", origen) == d
     assert (d / "config.json").stat().st_mtime_ns == antes
     (origen / "config.json").write_text('{"dflash_config": {"block_size": 16}}')
-    pq.borrador_con_tap(datos, "entrada")
+    pq.borrador_con_tap(datos, "entrada", origen)
     assert json.loads((d / "config.json").read_text())["dflash_config"] == {
         "block_size": 16,
         "tap_hc": "entrada",
     }
     with pytest.raises(SystemExit):
-        pq.borrador_con_tap(datos, "nada")
+        pq.borrador_con_tap(datos, "nada", origen)
 
 
 TAP = "(Worker_TP{r} pid=9) INFO 12-06 17:30:00 [model.py:463] [PN179] tap_hc={t}\n"
@@ -846,6 +847,64 @@ def test_igual_que_elige_una_fila_y_compara_hashes_y_consistencia(tmp_path):
     assert p.filas[-1].startswith("igual-que    MAL")
     assert "(ref bd2f4427fc)" in p.filas[-1]
     assert not pq.comparar_respuestas(ref, igual | {"no_argmax_300": 16}, p)
+
+
+def test_igual_que_compara_cada_perfil_de_opencode():
+    """Con ``--muestreo opencode`` cada perfil (coder, coder_pp0, primary sobre el
+    prompt de codigo) es un caso de igual-que, con su huella completa: el 17-12 la
+    fila decia «4 casos» y los perfiles se comparaban a mano. Uno distinto es MAL y
+    lo nombra; una referencia sin perfiles los deja «sin referencia»."""
+    base = {"fecha": "f", "commit": "c", "modo": "dflash", "no_argmax_300": 7,
+            "hash_prosa": "a1", "hash_codigo": "b2"}
+    hashes = {"coder": "9150e3fa14", "coder_pp0": "e8b3675fcb",
+              "primary": "162de200f6"}
+    perf = {}
+    for n, h in hashes.items():
+        perf[f"hash_oc_{n}_codigo"] = h
+        perf[f"hash_oc_{n}_codigo_todo"] = f"{h[::-1]}/1200"
+    assert set(hashes) == set(pq.PERFILES_OPENCODE)
+    p = PanelFalso()
+    assert pq.comparar_respuestas(base | perf, base | perf, p)
+    assert "5 casos" in p.filas[-1]
+    for n in hashes:
+        assert any(f.startswith("igual-que    ok  opencode " + n) and "completa"
+                   in f for f in p.filas)
+    otro = perf | {"hash_oc_coder_pp0_codigo_todo": "ffff/1200"}
+    p = PanelFalso()
+    assert not pq.comparar_respuestas(base | perf, base | otro, p)
+    assert "opencode coder_pp0 ffff/1200" in p.filas[-1]
+    p = PanelFalso()
+    assert pq.comparar_respuestas(base, base | perf, p)
+    assert sum("sin referencia" in f for f in p.filas) == 3
+
+
+def test_igual_que_con_otro_numero_de_tokens_del_borrador():
+    """--tokens 4 contra una corrida de 7 (o una fila de dflash sin la columna, que
+    iba con 7): los casos greedy se comparan por hash igual que siempre; el de sorteo
+    (opencode) se informa sin contar como MAL, porque la muestra depende de los
+    pasos. Con los mismos tokens el sorteo distinto sigue siendo MAL."""
+    ref = {"fecha": "f", "commit": "c", "modo": "dflash+topk_sk", "no_argmax_300": 7,
+           "hash_prosa": "a1", "hash_codigo": "b2", "hash_opencode": "o1",
+           "hash_opencode_todo": "o1todo/2000"}
+    cuatro = ref | {"tokens_borrador": "4", "hash_opencode": "o9",
+                    "hash_opencode_todo": "o9todo/2000"}
+    p = PanelFalso()
+    assert pq.comparar_respuestas(ref, cuatro, p)
+    assert any("sorteo, borrador 4 contra 7" in f and "distinto, esperable" in f
+               for f in p.filas)
+    assert "borrador 4 (ref 7)" in p.filas[-1]
+    assert all(len(f) <= 140 for f in p.filas)
+    p = PanelFalso()
+    assert not pq.comparar_respuestas(ref, cuatro | {"hash_codigo": "ff"}, p)
+    assert not pq.comparar_respuestas(ref | {"tokens_borrador": "4"}, cuatro, p)
+
+
+def test_tokens_del_borrador_solo_con_dflash():
+    ap = pq.parser()
+    for linea in (["base", "--tokens", "4"], ["dflash", "--tokens", "8"],
+                  ["dflash", "--tokens", "0"]):
+        with pytest.raises(SystemExit):
+            pq.revisar_args(ap, ap.parse_args(linea))
 
 
 def test_motivo_de_la_coherencia_de_codigo():
@@ -1409,6 +1468,24 @@ def test_el_comando_con_la_candidata_se_acepta(linea, tmp_path):
     pq.revisar_args(ap, a, datos)
     assert {ll.sufijo for ll in llaves_q4.prendidas(a)} >= set(
         llaves_q4.candidata_para(a.modo))
+
+
+def test_candidata_sin_una_llave(tmp_path):
+    """``--candidata-sin topk_sk``: la candidata entera menos esa llave (para medirla
+    con y sin ella); una que no es de la candidata, o sin --candidata, corta."""
+    import llaves_q4
+
+    datos = _datos_con_la_candidata(tmp_path)
+    ap = pq.parser()
+    a = ap.parse_args("dflash --candidata --candidata-sin topk_sk --fondo".split())
+    pq.revisar_args(ap, a, datos)
+    prendidas = {ll.sufijo for ll in llaves_q4.prendidas(a)}
+    assert "topk_sk" not in prendidas
+    assert prendidas >= set(llaves_q4.candidata_para(a.modo)) - {"topk_sk"}
+    for linea in ("dflash --candidata --candidata-sin arbol --fondo",
+                  "dflash --candidata-sin topk_sk --fondo"):
+        with pytest.raises(SystemExit):
+            pq.revisar_args(ap, ap.parse_args(linea.split()), datos)
 
 
 def test_verif_exacta_con_la_candidata_se_acepta(tmp_path):

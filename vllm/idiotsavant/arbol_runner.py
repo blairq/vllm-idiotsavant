@@ -180,6 +180,12 @@ _path0 = None
 def _sample_path(self, candidate_ids, scores, num_reqs):
     R = num_reqs
     S, Kc = self.num_speculative_steps, self.selector_top_k
+    from vllm.idiotsavant.vivo import control as _vivo
+
+    if _vivo.ACTIVO:
+        v = _vivo.actual()
+        if v is not None and v.corr is not None:
+            scores = v.corr.aplicar(self, v, candidate_ids, scores, num_reqs)
     rheo = None
     ab.construir_dfs_kernel(candidate_ids.view(R, S, Kc).contiguous(),
                             scores.view(R, S, Kc, Kc).contiguous(),
@@ -261,7 +267,7 @@ def _antes_del_forward(runner, ms, input_batch) -> None:
     ndp = getattr(input_batch, "num_draft_tokens_per_req", None)
     draft_ok = (ndp is None) or bool((ndp[:R] == E.K).all())
     forma = bool((nst == T).all()) and not has_prefill and logits_ok and draft_ok
-    pen = forma and _hay_penalidades(runner, input_batch.idx_mapping_np[:R])
+    pen = False  # _envolver_penalidades hace apply_penalties exacto sobre la rama del arbol
     # Salidas estructuradas: el scheduler valida los borradores y arma una mascara por fila como si
     # fueran UNA cadena, con los nodos en preorden. Una hermana aceptada queda con la mascara de otro
     # prefijo, o sin mascara, y salen tokens invalidos. Con un solo pedido asi, todo el lote va en
@@ -315,7 +321,7 @@ def pos_del_ruido(pos, idx_mapping, R):
 def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits, pos, idx_mapping,
                       expanded_idx_mapping, expanded_local_pos, temperature, seed,
                       num_speculative_steps, synthetic_conditional_rates=None, use_fp64=False,
-                      use_block_verification=False):
+                      use_block_verification=False, vivo_buffers=None):
     if not E.listo:                       # el borrador no es DFlash2: lo de siempre
         return _rejection0(target_logits, draft_logits, draft_sampled, cu_num_logits, pos,
                            idx_mapping, expanded_idx_mapping, expanded_local_pos, temperature,
@@ -377,6 +383,31 @@ def _envolver_presupuesto() -> None:
 
     apply_thinking_budget._isv_arbol = True
     tb.apply_thinking_budget = apply_thinking_budget
+
+
+def _envolver_penalidades() -> None:
+    """Hace ``apply_penalties`` exacto sobre la rama de cada nodo del arbol.
+
+    En cadena, ``_penalties_kernel`` suma todos los borradores ``1..pos``. En arbol, pasa
+    ``E.bits_v`` (mascara de ancestros estrictos por slot) para que cada nodo cuente solo los
+    borradores de SU camino desde la raiz y no los de ramas hermanas.
+    """
+    from vllm.v1.worker.gpu.sample import penalties as pm
+    if getattr(pm.apply_penalties, "_isv_arbol", False):
+        return
+    aplicar0 = pm.apply_penalties
+
+    def apply_penalties(logits, expanded_idx_mapping, token_ids, expanded_local_pos,
+                        repetition_penalty, frequency_penalty, presence_penalty,
+                        prompt_bin_mask, output_bin_counts, *a, **kw):
+        if E.uniforme and E.bits_v is not None and logits.shape[0] == token_ids.shape[0]:
+            kw["tree_anc_bits"] = E.bits_v
+        return aplicar0(logits, expanded_idx_mapping, token_ids, expanded_local_pos,
+                        repetition_penalty, frequency_penalty, presence_penalty,
+                        prompt_bin_mask, output_bin_counts, *a, **kw)
+
+    apply_penalties._isv_arbol = True
+    pm.apply_penalties = apply_penalties
 
 
 # ───────────────────────────── 5: despues de aceptar ─────────────────────────────
@@ -572,8 +603,9 @@ def instalar() -> None:
     _envolver_borrador()
     _envolver_runner()
     _envolver_presupuesto()
+    _envolver_penalidades()
     _envolver_conv()
-    log.warning("[ARBOL] enganches instalados (borrador, runner v2, conv de GDN)")
+    log.warning("[ARBOL] enganches instalados (borrador, runner v2, penalidades, conv de GDN)")
 
 
 __all__ = ["instalar", "E"]

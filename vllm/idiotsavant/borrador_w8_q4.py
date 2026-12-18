@@ -131,7 +131,15 @@ def _preparar_lineal(lin: torch.nn.Module, permitir_suma: bool) -> tuple[bool, b
 
 
 def preparar(speculator) -> None:
-    """Desde ``DFlash2Speculator.load_model``. Con el 27B no hace nada."""
+    """Desde ``DFlash2Speculator.load_model``. Con ``VLLM_Q4_VIVO_CABEZA`` instala
+    la capa int8 de la cabeza del borrador (``vivo/cabeza_i8.py``) tanto en Qwen4
+    como en 27B; el paso W8A16 Marlin solo aplica a Qwen4."""
+    from vllm.idiotsavant.vivo import opciones as _vivo_op
+
+    if _vivo_op.cabeza():  # [Q4 vivo] capa int8 de la cabeza del borrador
+        from vllm.idiotsavant.vivo import cabeza_i8
+
+        cabeza_i8.instalar(speculator)
     vllm_config = getattr(speculator, "vllm_config", None)
     if not es_qwen4(getattr(vllm_config, "model_config", None)):
         return

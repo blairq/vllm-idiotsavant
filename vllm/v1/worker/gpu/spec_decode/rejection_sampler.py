@@ -8,6 +8,7 @@ import torch
 from vllm.config import SpeculativeConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.idiotsavant import arbol_logprobs as _g_alp  # [arbol: fila de cada logprob]
+from vllm.idiotsavant.vivo import control as _vivo  # [Q4 vivo]
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
@@ -165,6 +166,7 @@ class RejectionSampler:
         idx_mapping_np: np.ndarray,
         expanded_idx_mapping: torch.Tensor,
         expanded_local_pos: torch.Tensor,
+        vivo_buffers: dict | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         processed_logits = self.sampler.apply_sampling_params(
             logits,
@@ -190,6 +192,7 @@ class RejectionSampler:
             self.synthetic_conditional_rates,
             use_fp64=self.sampler.use_fp64_gumbel,
             use_block_verification=self.use_block_verification,
+            vivo_buffers=vivo_buffers,
         )
         return processed_logits, sampled, num_sampled
 
@@ -226,6 +229,8 @@ class RejectionSampler:
             hi = int(cu_num_logits_np[end])
             chunk_cu_num_logits_np = cu_num_logits_np[start : end + 1] - lo
             chunk_cu_num_logits = input_batch.cu_num_logits[start : end + 1] - lo
+            # [Q4 vivo] con captura, el rechazo entrega sus buffers intermedios
+            vivo_buffers = {} if _vivo.ACTIVO and _vivo.capturando() else None
             # draft_logits uses persistent request-state indices and stays global.
             processed_logits, sampled, num_sampled = self._verify(
                 logits[lo:hi],
@@ -237,7 +242,37 @@ class RejectionSampler:
                 input_batch.idx_mapping_np[start:end],
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
+                vivo_buffers=vivo_buffers,
             )
+            if vivo_buffers is not None:  # [Q4 vivo] lo que leyo el rechazo
+                _vivo.rechazo(
+                    processed_logits,
+                    sampled,
+                    num_sampled,
+                    chunk_cu_num_logits,
+                    vivo_buffers["vocab_size"],
+                    draft_logits,
+                    vivo_buffers,
+                    draft_sampled[lo:hi],
+                    input_batch.idx_mapping[start:end],
+                    input_batch.expanded_idx_mapping[lo:hi],
+                    input_batch.expanded_local_pos[lo:hi],
+                    pos[lo:hi],
+                    self.sampler.sampling_states.temperature.gpu,
+                    self.sampler.sampling_states.seeds.gpu,
+                    self.use_block_verification,
+                )
+            elif (_vivo.ACTIVO and draft_logits is not None
+                  and _vivo.rechazo_liviano()):
+                # [Q4 vivo] capa correctora sin captura completa: solo la log p del
+                # Qwen4 en los 16 candidatos (el vocabulario, como rejection_sample)
+                _vivo.rechazo_corrector(
+                    processed_logits,
+                    chunk_cu_num_logits,
+                    min(processed_logits.shape[-1], draft_logits.size(-1)),
+                    input_batch.expanded_idx_mapping[lo:hi],
+                    input_batch.expanded_local_pos[lo:hi],
+                )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,
                 num_sampled,

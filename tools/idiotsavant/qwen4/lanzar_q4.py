@@ -30,6 +30,7 @@ ARCHIVO::PRUEBA`` por cada prueba que falla; al final ``pruebas ok|MAL``. Regist
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import pathlib
 import re
@@ -115,6 +116,9 @@ TANDAS: dict[str, tuple[str, ...]] = {
                           "test_huella_27b.py"),
     "revision_gemini": ("test_revision_gemini_cpu.py", "test_decisiones_q4.py",
                         "test_huella_27b.py", "test_todas_las_llaves_q4_cpu.py"),
+    "vivo": ("test_vivo_cpu.py", "test_vivo_exactos_cpu.py"),
+    "vivo_estadistico": ("test_vivo_estadisticos_cpu.py",),
+    "vivo_corrector": ("test_vivo_corrector.py", "test_vivo_corrector_vivo.py"),
 }
 
 
@@ -124,6 +128,9 @@ class Herramienta:
     placa: bool          # toma el candado de la GPU
     ayuda: str
     modelo: bool = False  # carga el modelo: un proceso grande ajeno la frena
+    # maneja el candado ella misma (vivo_engine: su guardia lo tiene mientras el
+    # engine de prueba esta arriba): ni se toma ni se espera aca
+    candado_propio: bool = False
 
 
 # Las herramientas largas sin --fondo propio. Las que ya lo tienen (pruebas_q4,
@@ -196,6 +203,9 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "comparar_decode": Herramienta("volcado_decode_q4.py", False,
                                    "diferencia por capa y a la salida, en decode, "
                                    "entre dos arranques con los tokens forzados"),
+    "comparar_ids": Herramienta("comparar_ids_q4.py", False,
+                                "primer token generado distinto por caso entre dos "
+                                "corridas de pruebas_q4 (adjuntos de ids)"),
     "tokenizer": Herramienta("tokenizer_q4.py", False,
                              "tiempo de plantilla de chat y tokenizer en CPU"),
     "servir_candidata": Herramienta("servir_candidata_q4.py", False,
@@ -237,6 +247,64 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                               "healthy, chat con herramienta y tok/paso (probar)"),
     "fusionar_ajuste": Herramienta("modelo:rsi/ajuste/fusionar.py", False,
                                    "adaptador LoRA -> base bf16 fusionada"),
+    "vivo_engine": Herramienta("vivo_engine.py", False,
+                               "borrador vivo: engine de prueba subir, seguir, "
+                               "bajar, comprobar y carga (su panel y su candado)",
+                               candado_propio=True),
+    "dashboard_q4": Herramienta("dashboard_q4.py", False,
+                                "dashboard (spark-dashboard): cargo fmt, clippy y "
+                                "test, build y pruebas del frontend, sin instalar"),
+    "vivo_revisar_corrida": Herramienta("vivo_revisar_corrida.py", False,
+                                        "borrador vivo: formas, union y coherencia "
+                                        "de una corrida capturada"),
+    "vivo_leer": Herramienta("vivo/leer.py", False,
+                             "borrador vivo: resumen de una corrida (fragmentos, "
+                             "filas, aceptados registrados)"),
+    "vivo_reproducir": Herramienta("vivo/reproducir.py", False,
+                                   "borrador vivo: autocontrol y variantes (tau, "
+                                   "capa) reproducidas sobre una corrida"),
+    "vivo_controlador": Herramienta("vivo/controlador.py", False,
+                                    "borrador vivo: algoritmos contra el servidor "
+                                    "(o --simular CORRIDA)"),
+    "vivo_informe": Herramienta("vivo/informe.py", False,
+                                "borrador vivo: tabla, eventos, comparar y limpiar"),
+    "vivo_fuera_de_linea": Herramienta("vivo/fuera_de_linea.py", False,
+                                       "borrador vivo: rejilla de tau y adaptador "
+                                       "70/30 fuera de linea sobre una corrida"),
+    "vivo_sintetica": Herramienta("vivo/sintetica.py", False,
+                                  "borrador vivo: corrida sintetica con el formato "
+                                  "real"),
+    "vivo_corrector_datos": Herramienta("vivo/corrector_datos.py", False,
+                                        "borrador vivo: conjunto del corrector de "
+                                        "candidatos desde capturas de nivel 1"),
+    "vivo_corrector_entrenar": Herramienta("vivo/corrector_entrenar.py", False,
+                                           "borrador vivo: entrena y evalua el "
+                                           "corrector de candidatos (CPU)"),
+    "vivo_corrector_largos": Herramienta("vivo/corrector_largos.py", False,
+                                         "borrador vivo: conteo de coincidencias "
+                                         "por largo sobre las capturas (CPU)"),
+    "vivo_arbol_diag": Herramienta("vivo/arbol_diag.py", False,
+                                   "borrador vivo: forma, corte y rescate de la "
+                                   "hoja por version y tramo de una captura (CPU)"),
+    "vivo_corrector_vivo": Herramienta("vivo/corrector_vivo.py", False,
+                                       "borrador vivo: entrenador en vivo de la "
+                                       "capa correctora (CPU; carga por HTTP)"),
+    "vivo_corrector_ablacion": Herramienta("vivo/corrector_ablacion.py", False,
+                                           "borrador vivo: ablacion por senal de la "
+                                           "capa correctora sobre una captura (CPU)"),
+    "vivo_cabeza_i8": Herramienta("vivo/cabeza_i8_entrenar.py", False,
+                                  "borrador vivo: entrenador de la capa int8 de la "
+                                  "cabeza del borrador sobre una captura con xq "
+                                  "(CPU; exporta enteros)"),
+    "vivo_cabeza_i8_vivo": Herramienta("vivo/cabeza_i8_vivo.py", False,
+                                       "borrador vivo: entrenador en vivo de la capa "
+                                       "int8 de la cabeza del borrador (CPU; vueltas "
+                                       "acotadas, carga por /vivo/cabeza sin cortar "
+                                       "la generacion)"),
+    "vivo_tabla_vivo": Herramienta("vivo/tabla_r2_vivo.py", False,
+                                   "borrador vivo: entrenador en vivo de la tabla R2 "
+                                   "(CPU; vueltas cortas, carga por /vivo/tabla sin "
+                                   "cortar la generacion)"),
 }
 
 
@@ -293,20 +361,48 @@ def archivos(nombres: list[str], tandas: list[str]) -> list[pathlib.Path]:
     return out
 
 
-def esperar_candado(panel: Panel, espera: float) -> None:
-    """``--cpu``: si el candado de la placa lo tiene otro, espera a que se suelte."""
-    t0, dueno = time.time(), candado_gpu.quien()
+def _cpu_puede(dueno: str | None) -> tuple[bool, str]:
+    """``--cpu`` arranca con la placa libre o con el engine de prueba del borrador
+    vivo en reposo (su guardia tiene el candado pero nadie le mide nada:
+    ``vivo_engine.MIDIENDO``). Con una medicion en curso o cualquier otro dueno
+    (modelo cargando, prueba de placa), espera."""
     if dueno is None:
-        panel.anotar("espera       ok  la placa esta libre: arranca ya")
+        return True, "la placa esta libre"
+    if dueno.startswith("vivo_engine guardia"):
+        import vivo_engine
+
+        m = vivo_engine.midiendo_ahora()
+        if m is None:
+            return True, (f"la placa la tiene {dueno}, en reposo (sin medicion en "
+                          "curso): la CPU no ensucia nada")
+        return False, (f"la placa la tiene {dueno} y esta midiendo "
+                       f"({m.get('modo')} desde {m.get('desde')}, pid {m.get('pid')})")
+    return False, f"la placa la tiene {dueno}"
+
+
+def vivo_conviven() -> tuple[str, ...]:
+    """Herramientas que conviven con una medicion del engine de prueba."""
+    import vivo_engine
+
+    return vivo_engine.CONVIVEN
+
+
+def esperar_candado(panel: Panel, espera: float) -> None:
+    """``--cpu``: espera mientras ``_cpu_puede`` diga que no."""
+    t0 = time.time()
+    puede, por_que = _cpu_puede(candado_gpu.quien())
+    if puede:
+        panel.anotar(f"espera       ok  {por_que}: arranca ya")
         return
-    panel.anotar(f"espera       ··· la placa la tiene {dueno}: se espera a que la "
-                 "suelte")
+    panel.anotar(f"espera       ··· {por_que}: se espera")
     panel.etapa("esperando la placa", espera)
-    while candado_gpu.quien() is not None:
+    while not puede:
         if time.time() - t0 > espera:
-            raise SystemExit(f"no se corre: la placa siguio tomada {mmss(espera)}")
+            raise SystemExit(f"no se corre: {por_que} ({mmss(espera)})")
         time.sleep(15)
-    panel.anotar(f"espera       ok  se solto despues de {mmss(time.time() - t0)}")
+        puede, por_que = _cpu_puede(candado_gpu.quien())
+    panel.anotar(f"espera       ok  {por_que}: arranca despues de "
+                 f"{mmss(time.time() - t0)}")
 
 
 def _guardia(a: argparse.Namespace) -> None:
@@ -351,6 +447,14 @@ def correr_pruebas(a: argparse.Namespace) -> None:
     panel = Panel(f"pruebas {nombre}", avance)
     malos: list[str] = []
     try:
+        # dos pasadas de la misma tanda pisan los mismos registros (la salida de
+        # pytest de una se trunca con la otra y la fila de la falla se pierde)
+        corriendo = open(carpeta / ".corriendo", "w")  # noqa: SIM115
+        try:
+            fcntl.flock(corriendo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"{nombre}: ya corre otra pasada de esta tanda; "
+                             "esperar su aviso") from None
         llaves_q4.revisar_codigo(panel, a.exigir_limpio)
         if a.cpu:
             esperar_candado(panel, a.espera)
@@ -417,6 +521,17 @@ def correr_herramienta(a: argparse.Namespace) -> None:
                 llaves_q4.revisar_codigo(panel, a.exigir_limpio)
             candado_gpu.revisar_placas(panel, "no se corre", GRACIA_PLACAS)
             env = {}
+        elif h.candado_propio:
+            panel.anotar(f"candado      lo maneja {a.nombre} (candado ahora: "
+                         f"{candado_gpu.quien() or 'libre'})")
+            env = {"CUDA_VISIBLE_DEVICES": ""}
+        elif a.nombre in vivo_conviven():
+            # el controlador del borrador vivo es parte de la medicion: no espera
+            # a que termine (ni la medicion lo espera a el, vivo_engine.CONVIVEN)
+            panel.anotar(f"espera       ok  {a.nombre} convive con las mediciones del "
+                         f"engine de prueba: arranca ya (candado: "
+                         f"{candado_gpu.quien() or 'libre'})")
+            env = {"CUDA_VISIBLE_DEVICES": ""}
         else:
             esperar_candado(panel, a.espera)
             env = {"CUDA_VISIBLE_DEVICES": ""}

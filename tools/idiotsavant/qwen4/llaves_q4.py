@@ -49,7 +49,7 @@ CANDIDATA = {
                "gdn_sin_ceros", "gdn_sk71", "ar_att", "qsa_sig", "suma_slots",
                "router_m", "meta_sin_espera", "ar_ll", "lm_head_sk56b",
                "qsa_topk_estable", "ple_vram", "soltar_carga", "emb_p2p",
-               "ple_p2p", "borrador_penal", "borrador_filtros"),
+               "ple_p2p", "borrador_penal", "borrador_filtros", "topk_sk"),
     "modelo": "q4-w4r368-ple4",
     "huella": "789d3ac0b932",
     "lm_head": "int8rg",
@@ -186,6 +186,13 @@ LLAVES = (
           "--gdn-sk71 y --a8)",
           "llave_gdn_q4.revisar_gdn_sk71_q8", ("log", "panel"),
           pide=("gdn_sk71", "a8")),
+    Llave("--gdn-suelta-sk71", "VLLM_Q4_GDN_SUELTA_SK71", "gdn_suelta_sk71",
+          "servir con VLLM_Q4_GDN_SUELTA_SK71=1 (la capa GDN que no se junta, con "
+          "--a8 la 0 de un rango, tambien por SK-71/97 con [qkvz | ba] de sus dos "
+          "proyecciones; la piden las hojas del arbol, DECISIONES 82; sin hojas es la "
+          "cadena de referencia de --igual-que; prende --gdn-sk71)",
+          "llave_gdn_q4.revisar_gdn_suelta", ("log", "panel"),
+          pide=("gdn_sk71",)),
     Llave("--a8", "VLLM_Q4_A8", "a8",
           "servir datos/q4-w4r368 (u otro rotado con --modelo) con VLLM_Q4_A8=1 (int8 "
           "rotado en las lineales int4; prende --router-sk; base y dflash: con "
@@ -314,6 +321,13 @@ LLAVES = (
           "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
           pide=("diag_huellas",),
           entorno=(("Q4_DIAG_HUELLAS_VENTANA", "600-700"),), modos=("dflash",)),
+    Llave("--diag-huellas-filas", "Q4_DIAG_HUELLAS_FILAS", "huellas_6filas",
+          "servir con Q4_DIAG_HUELLAS_FILAS=6 (diagnostico del arbol, prende "
+          "--diag-huellas-capas: los puntos por capa con sus 6 primeras filas, la "
+          "cadena del arbol de --arbol-hojas; con --arbol compara la misma cadena)",
+          "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
+          pide=("diag_huellas_capas", "diag_huellas"),
+          entorno=(("Q4_DIAG_HUELLAS_FILAS", "6"),), modos=("dflash",)),
     # Determinismo (fila 17 del TODO). --qsa-topk-estable es de la candidata desde
     # DECISIONES 56; las demas, diagnostico.
     Llave("--qsa-topk-estable", "VLLM_Q4_QSA_TOPK_ESTABLE", "qsa_topk_estable",
@@ -322,6 +336,121 @@ LLAVES = (
           "persistent_topk, que reparte los empates del corte por atomicAdd; "
           "DECISIONES 56 y 61)",
           "llave_determinismo_q4.revisar_qsa_topk", ("log", "panel")),
+    Llave("--arbol", "VLLM_Q4_ARBOL", "arbol",
+          "servir con VLLM_Q4_ARBOL=1 (arbol reducido del borrador, DECISIONES 81: "
+          "SK-97/98/99 y la expansion de QSA del arbol con sus buffers; sin hojas la "
+          "forma es la cadena y tiene que dar los mismos hashes que sin la opcion; "
+          "prende --gdn-sk71)",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"), pide=("gdn_sk71",),
+          modos=("dflash",)),
+    Llave("--arbol-hojas", "VLLM_Q4_ARBOL_HOJAS", "arbol_hojas",
+          "servir con VLLM_Q4_ARBOL_HOJAS=0,1 (forma fija a mano: una hoja colgada "
+          "del ancla y otra del nodo 1, en los pasos greedy; prende --arbol): en "
+          "greedy, los mismos hashes que la cadena y hojas aceptadas > 0",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"),
+          pide=("arbol", "gdn_sk71", "gdn_suelta_sk71"),
+          entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",),
+          excluye=("vivo",)),
+    Llave("--arbol-forma", "VLLM_Q4_ARBOL_FORMA", "arbol_forma",
+          "servir con VLLM_Q4_ARBOL_FORMA=1 (forma elegida en la placa, etapa B de la "
+          "fila 81: SK-101 elige por pedido y por paso entre 8 formas fijas la de mas "
+          "aceptados esperados y SK-102 la aplica, en los pasos greedy; prende "
+          "--arbol y la capa suelta): en greedy, los mismos hashes que la cadena; "
+          "filas arbol forma y arbol calibracion",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"),
+          pide=("arbol", "gdn_sk71", "gdn_suelta_sk71"), modos=("dflash",),
+          excluye=("arbol_hojas", "vivo_captura")),
+    Llave("--arbol-forma-recalibrar", "VLLM_Q4_ARBOL_FORMA_RECALIBRAR",
+          "arbol_forma_recalibrar",
+          "servir con VLLM_Q4_ARBOL_FORMA_RECALIBRAR=1 (desactivada por defecto; prende "
+          "--arbol-forma): las tablas f y g de SK-101 se rehacen en la placa cada 256 "
+          "pasos con arbol con los contadores de este arranque (aceptados / propuestos "
+          "por posicion y tramo, con al menos 32; si no, el valor inicial)",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"),
+          pide=("arbol_forma", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
+          modos=("dflash",), excluye=("arbol_hojas", "vivo_captura")),
+    Llave("--aceptar-coincidencia", "VLLM_Q4_ARBOL_COINCIDENCIA",
+          "aceptar_coincidencia",
+          "diagnostico: servir con VLLM_Q4_ARBOL_COINCIDENCIA=1 (desactivada por "
+          "defecto; etapa T1 de la fila 81; prende --arbol): cada fila sortea el token "
+          "del modelo con la semilla del pedido y su posicion real y el borrador se "
+          "acepta si coincide (cadena y, con --arbol-forma, arbol, con penalidades "
+          "por rama). El texto no depende del borrador: con --muestreo opencode-corto, "
+          "cadena y arbol dan los mismos hashes (--igual-que). Acepta menos que el "
+          "bloque: no es para produccion",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"),
+          pide=("arbol",), modos=("dflash",), excluye=("vivo",)),
+    Llave("--arbol-residuo", "VLLM_Q4_ARBOL_RESIDUO", "arbol_residuo",
+          "servir con VLLM_Q4_ARBOL_RESIDUO=1 (desactivada por defecto; etapa T2 de la "
+          "fila 81; prende --arbol-forma): con temperatura, la cadena por el bloque de "
+          "upstream y la hoja del nodo de corte contra el residuo del bloque (un paso "
+          "de rechazo recursivo), SK-101 con la regla medible y la hoja sorteada de "
+          "q'. En greedy, lo mismo que --arbol-forma (mismos hashes que la cadena)",
+          "llave_arbol_q4.revisar_arbol", ("log", "panel"),
+          pide=("arbol_forma", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
+          modos=("dflash",), excluye=("aceptar_coincidencia", "arbol_hojas",
+                                      "vivo_captura")),
+    Llave("--arbol-hoja-unica", "VLLM_Q4_ARBOL_HOJA_UNICA", "arbol_hoja_unica",
+          "servir con VLLM_Q4_ARBOL_HOJA_UNICA=1 (desactivada por defecto; prende "
+          "--arbol-residuo, --arbol-forma-recalibrar y --borrador-filtros): donde el "
+          "filtro del borrador deja "
+          "vivo solo el token de la cadena, la hoja es el segundo candidato por el "
+          "puntaje antes de los filtros (con la capa y las penalizaciones), una "
+          "propuesta determinista que SK-104 acepta con r(x2) "
+          "(vllm/idiotsavant/hoja_unica_q4.py)",
+          "llave_arbol_q4.revisar_hoja_unica", ("log", "panel"),
+          pide=("arbol_residuo", "arbol_forma_recalibrar", "borrador_filtros",
+                "arbol_forma", "arbol",
+                "gdn_sk71", "gdn_suelta_sk71"),
+          modos=("dflash",), excluye=("aceptar_coincidencia", "arbol_hojas",
+                                      "vivo_captura")),
+    Llave("--arbol-presupuesto", "VLLM_Q4_ARBOL_PRESUPUESTO", "arbol_presupuesto",
+          "servir con VLLM_Q4_ARBOL_PRESUPUESTO=1 (desactivada por defecto; prende "
+          "--arbol-forma): thinking_token_budget en los pasos con arbol, el kernel "
+          "de upstream con el camino de cada fila "
+          "(arbol_runner_q4._instalar_presupuesto); los pedidos con presupuesto ya no "
+          "mandan el paso a la cadena",
+          "llave_arbol_q4.revisar_presupuesto", ("log", "panel"),
+          pide=("arbol_forma", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
+          modos=("dflash",), excluye=("arbol_hojas",)),
+    Llave("--topk-sk", "VLLM_Q4_TOPK_SK", "topk_sk",
+          "servir con VLLM_Q4_TOPK_SK=1 (desactivada por defecto): el top-k/top-p del "
+          "muestreo por SK-103 (grilla ancha, la misma mascara que el Triton de "
+          "upstream; top_k de 1 a 64, el resto por upstream), en la cadena y en el "
+          "arbol; linea [Q4 TOPK SK-103] con las filas por ruta",
+          "llave_arbol_q4.revisar_topk", ("log", "panel"),
+          pide=("gdn_sk71",)),
+    Llave("--arbol-sin-aceptar", "VLLM_Q4_ARBOL_SIN_ACEPTAR", "arbol_sin_aceptar",
+          "diagnostico: servir con VLLM_Q4_ARBOL_SIN_ACEPTAR=1 (las hojas de "
+          "--arbol-hojas se calculan y escriben su KV y su anillo, pero ninguna se "
+          "acepta: la cadena acortada; prende --arbol-hojas): mismos hashes que la "
+          "cadena y 0 hojas aceptadas en pasos con hojas",
+          "llave_arbol_q4.revisar_sin_aceptar", ("log", "panel"),
+          pide=("arbol_hojas", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
+          entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
+    Llave("--arbol-espejo", "VLLM_Q4_ARBOL_ESPEJO", "arbol_espejo",
+          "diagnostico: servir con VLLM_Q4_ARBOL_ESPEJO=1 (cada hoja de "
+          "--arbol-hojas lleva el token del nodo de la cadena de su profundidad y se "
+          "acepta en su lugar; prende --arbol-hojas): mismos hashes que la cadena y "
+          "hojas aceptadas > 0",
+          "llave_arbol_q4.revisar_espejo", ("log", "panel"),
+          pide=("arbol_hojas", "arbol", "gdn_sk71", "gdn_suelta_sk71"),
+          entorno=(("VLLM_Q4_ARBOL_HOJAS", "0,1"),), modos=("dflash",)),
+    Llave("--diag-pares", "Q4_DIAG_HUELLAS_PARES", "diag_pares",
+          "diagnostico: con --arbol-espejo, en cada punto por capa "
+          "(entrada, ple, lect_att, qsa_ids, att, lect_moe, moe) cada hoja contra su "
+          "nodo gemelo del mismo paso, en los pasos con hojas; linea "
+          "[Q4 ARBOL PARES] con el primer punto distinto (prende --diag-huellas-capas)",
+          "llave_rapidas_q4.revisar_diag_huellas_capas", ("log", "panel"),
+          pide=("diag_huellas_capas", "diag_huellas"), modos=("dflash",)),
+    Llave("--arbol-tiempos", "VLLM_Q4_ARBOL_TIEMPOS", "arbol_tiempos",
+          "diagnostico: servir con VLLM_Q4_ARBOL_TIEMPOS=1 (tiempo de CPU y de la "
+          "placa de cada tramo del runner del arbol, en pasos con hojas y de cadena "
+          "(sin hojas: el muestreo y el borrador de la cadena), "
+          "y el paso entero; linea [Q4 ARBOL TIEMPOS] cada 256 pasos con hojas; no "
+          "sincroniza; prende --arbol)",
+          "llave_arbol_q4.revisar_tiempos_carga", ("panel",),
+          pide=("arbol", "gdn_sk71"), modos=("dflash",)),
     Llave("--moe-generico", "VLLM_Q4_MOE_GENERICO", "moe_generico",
           "servir con VLLM_Q4_MOE_GENERICO=1 (a sabiendas: un MoE que no va por el "
           "propio del Qwen4 va por el de vLLM, orden por atomicAdd, no determinista; "
@@ -348,6 +477,54 @@ LLAVES = (
           "volcado_decode_q4.revisar", ("log", "panel"),
           entorno=(("VLLM_Q4_VOLCADO_DECODE", "{adjuntos}/{sello}_decode"),),
           modos=("base",)),
+    # Borrador vivo (docs/idiotsavant/qwen4/BORRADOR_VIVO.md, vllm/idiotsavant/vivo/):
+    # fuera de CANDIDATA; las corridas de prueba escriben en datos/t/borrador_vivo/.
+    Llave("--vivo", "VLLM_Q4_VIVO", "vivo",
+          "servir con VLLM_Q4_VIVO=1 (borrador vivo: tramo por pedido, grupo de "
+          "control, metricas vllm:q4_vivo_*, rutas /vivo/estado y /vivo/captura, "
+          "registro de la corrida; no cambia la salida)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), modos=("dflash",)),
+    Llave("--vivo-captura", "VLLM_Q4_VIVO_CAPTURA", "vivo_captura",
+          "servir con VLLM_Q4_VIVO_CAPTURA=1 (captura de pasos del borrador desde el "
+          "arranque, nivel 1; prende --vivo)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
+          modos=("dflash",)),
+    Llave("--vivo-sin-control", "VLLM_Q4_VIVO_CONTROL", "vivo_sin_control",
+          "servir con VLLM_Q4_VIVO_CONTROL=0 (sin grupo de control: todos los "
+          "pedidos en el grupo vivo; prende --vivo)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
+          entorno=(("VLLM_Q4_VIVO_CONTROL", "0"),), modos=("dflash",)),
+    Llave("--vivo-memoria", "VLLM_Q4_VIVO_MEMORIA_N", "vivo_memoria",
+          "servir con VLLM_Q4_VIVO_MEMORIA_N=512 (memoria corta del borrador: lista "
+          "de lo emitido por pedido y empujon beta en la cabeza antes de los 16 "
+          "candidatos, por /vivo/memoria; con beta 0 no cambia la salida; prende "
+          "--vivo)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
+          entorno=(("VLLM_Q4_VIVO_MEMORIA_N", "512"),), modos=("dflash",)),
+    Llave("--vivo-dir-prueba", "VLLM_Q4_VIVO_DIR", "vivo_dir_prueba",
+          "servir con VLLM_Q4_VIVO_DIR=datos/t/borrador_vivo/pruebas (las corridas de "
+          "una prueba aparte de las del engine; prende --vivo)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
+          entorno=(("VLLM_Q4_VIVO_DIR", "{datos}/t/borrador_vivo/pruebas"),),
+          modos=("dflash",)),
+    Llave("--vivo-corrector-dir-prueba", "VLLM_Q4_VIVO_CORRECTOR_DIR",
+          "vivo_corr_dir_prueba",
+          "servir con VLLM_Q4_VIVO_CORRECTOR_DIR=datos/t/borrador_vivo/pruebas/"
+          "corrector_vivo (la captura de la capa de una prueba aparte de la del "
+          "engine; solo una ruta; prende --vivo)",
+          "llave_rapidas_q4.revisar_vivo", ("log", "panel"), pide=("vivo",),
+          entorno=(("VLLM_Q4_VIVO_CORRECTOR_DIR",
+                    "{datos}/t/borrador_vivo/pruebas/corrector_vivo"),),
+          modos=("dflash",)),
+    Llave("--vivo-corrector", "VLLM_Q4_VIVO_CORRECTOR", "vivo_corrector",
+          "servir con VLLM_Q4_VIVO_CORRECTOR=1 (capa correctora en vivo con su "
+          "captura liviana, en la ranura 0: g = 0 hasta que el entrenador cargue "
+          "una; prende --vivo, --vivo-memoria, --vivo-dir-prueba y "
+          "--vivo-corrector-dir-prueba; con --arbol-forma, la captura del arbol y "
+          "la fila 'vivo arbol' al final; DECISIONES 84)",
+          "llave_rapidas_q4.revisar_vivo_corrector", ("log", "panel"),
+          pide=("vivo", "vivo_memoria", "vivo_dir_prueba", "vivo_corr_dir_prueba"),
+          modos=("dflash",)),
 )
 
 
@@ -368,6 +545,10 @@ def agregar(ap: argparse.ArgumentParser, con_borrador: bool = False) -> None:
     ap.add_argument("--candidata", action="store_true",
                     help="lo decidido (CANDIDATA, DECISIONES.md): sus llaves y su "
                     "checkpoint, y la fila receta con el servidor arriba")
+    ap.add_argument("--candidata-sin", action="append", default=[], metavar="LLAVE",
+                    help="con --candidata: deja apagada esa llave de la candidata "
+                    "(su sufijo, p. ej. topk_sk), para medir la candidata con y sin "
+                    "ella; la receta compara contra lo pedido")
     ap.add_argument("--llaves-candidata", action="store_true",
                     help="las llaves de la candidata sobre OTRO checkpoint "
                     "(--modelo, obligatorio): sin la fila receta, que compara "
@@ -414,12 +595,21 @@ def aplicar_candidata(a: argparse.Namespace,
             ll = next(x for x in LLAVES if x.sufijo == sufijo)
             setattr(a, destino(ll), True)
         return
+    sin = set(getattr(a, "candidata_sin", None) or ())
     if not getattr(a, "candidata", False):
+        if sin:
+            raise SystemExit("--candidata-sin va con --candidata")
         return
     if getattr(a, "moe_generico", False):
         raise SystemExit("--candidata no va con --moe-generico: el MoE de vLLM no es "
                          "determinista (DECISIONES fila 41)")
-    for sufijo in candidata_para(getattr(a, "modo", None)):
+    propias = candidata_para(getattr(a, "modo", None))
+    if sin - set(propias):
+        raise SystemExit(f"--candidata-sin: {', '.join(sorted(sin - set(propias)))} "
+                         "no es llave de la candidata en este modo")
+    for sufijo in propias:
+        if sufijo in sin:
+            continue
         ll = next(x for x in LLAVES if x.sufijo == sufijo)
         setattr(a, destino(ll), True)
     import candado_gpu

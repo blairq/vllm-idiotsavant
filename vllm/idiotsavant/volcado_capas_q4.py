@@ -250,11 +250,21 @@ def preparar(modulo: torch.nn.Module) -> None:
         if not huellas_q4.carpeta():
             raise RuntimeError(
                 "VLLM_Q4_DIAG_HUELLAS_CAPAS=1 sin VLLM_Q4_DIAG_HUELLAS=1")
-        etapas = ["att", "moe"]
+        etapas = ["lect_att", "att", "lect_moe", "moe"]
+        if os.environ.get("VLLM_Q4_AR_ATT", "0") == "1":  # q4_ar_att se prende al cargar
+            etapas.insert(etapas.index("att"), "att_pre")
+        if getattr(modulo, "layer_type", "") == "full_attention":
+            etapas.insert(1, "qsa_ids")
         if getattr(modulo, "ple", None) is not None:
             etapas.insert(0, "ple")
-        if getattr(modulo, "layer_type", "") == "full_attention":
-            etapas.insert(-2, "qsa_ids")
+        if modulo.layer_idx == 0:
+            etapas.insert(0, "entrada")
+            if getattr(modulo, "layer_type", "") == "linear_attention":
+                # dentro de la GDN de la capa 0 (gdn_juntas.py); con la salida sin
+                # int8 de out_proj, gdn_q8 y gdn_esc8 quedan sin anotar
+                i = etapas.index("lect_att") + 1
+                etapas[i:i] = ["gdn_juntas", "gdn_nucleo", "gdn_q8", "gdn_esc8",
+                               "gdn_sal"]
         for e in etapas:
             huellas_q4.declarar(huellas_q4.punto_capa(modulo.layer_idx, e))
 
@@ -300,7 +310,7 @@ def _registrar_op() -> None:
     _estado["op"] = True
 
 
-ETAPAS_HUELLA = ("ple", "att", "moe")
+ETAPAS_HUELLA = ("entrada", "ple", "lect_att", "att", "lect_moe", "moe")
 
 
 def marcar(modulo: torch.nn.Module, capa: int, etapa: str, x) -> None:

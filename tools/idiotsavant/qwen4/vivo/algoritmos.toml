@@ -1,0 +1,73 @@
+# Parametros de los algoritmos del borrador vivo (vivo/algoritmos/). Valores por
+# defecto conservadores; para probar otra variante: --config OTRO.toml con solo lo
+# que cambia (pisa seccion por seccion).
+
+[tau_rejilla]
+ventana_s = 600        # historia que se reproduce
+cada_s = 120           # cada cuanto se decide
+paso = 0.05            # cambio maximo por posicion y actualizacion
+# el rango de tau es el del servidor: vivo/estado.py (TAU_MIN, TAU_MAX), sin copia aca
+min_pasos = 500        # pasos del grupo vivo del tramo en la ventana
+margen = 0.01          # ganancia minima en aceptados por paso
+exigir_ic = true       # ademas, limite inferior del IC 95 % (Bonferroni) > 0
+forma = "escala_pendiente"  # escala | escala_pendiente | posicion
+validar_despues = true # la propuesta se aplica solo si se sostiene en filas nuevas
+mc = 4                 # muestras del recorrido por fila
+max_filas = 60000
+
+[adaptador_rapido]
+rango = 8              # <= 32; subir solo si la validacion lo pide
+lr = 0.001
+pasos_por_tanda = 20
+lote = 64
+ema = 0.9              # promedio movil de los pesos
+decae = 0.8            # peso de la posicion j: decae^j
+peso_acierta = 0.5
+peso_erra = 1.0
+ce_erra = 0.1
+objetivo = "tv"        # "tv" o "juez" (E[L] del juez del texto, gradiente exacto en log q'(x*))
+peso_rechazo = 1.5
+l2 = 0.0001
+apartado_pct = 10.0    # pedidos apartados por hash: nunca se entrena con ellos
+validacion_pct = 20.0  # de los pedidos de entrenamiento, por otro hash: validacion
+validacion_por_filas = true  # la validacion junta pedidos hasta ~validacion_pct % de las filas
+min_validacion = 50    # filas de validacion minimas para entrenar el tramo
+evaluar_cada = 10      # pasos entre evaluaciones de validacion (parada temprana)
+paciencia = 3          # evaluaciones sin mejorar -> se corta la tanda
+mejora_min = 0.002     # (ya no decide: la decision es del juez; queda como dato)
+margen_juez = 0.0      # proponer si el limite inferior del IC del juez en validacion supera esto
+decaimiento = 0.01     # decaimiento de pesos de AdamW
+gradas = [0.1, 0.25, 0.5, 1.0]  # alfas donde se mide la sombra (los de la escalera del vigia)
+publicar_s = 60.0
+tope_distancia = 0.05  # cambio relativo medio de h' contra la vigente
+tope_norma = 0.95      # ||A B||_2 de la capa guardada (bf16); el servidor rechaza > 1
+min_filas = 200
+min_sombra = 50
+mc = 4
+historia_s = 900
+max_filas = 20000
+
+[vigia]
+sub_s = 60             # sub-ventana de la senal
+n_sub = 10             # sub-ventanas para la mediana
+min_sub = 5
+min_pasos_sub = 30     # por grupo y sub-ventana
+banda = 0.02           # banda muerta (aceptados por paso)
+umbral_subir = 0.05
+umbral_bajar = 0.05
+confirmar = 3          # confirmaciones seguidas para subir un escalon
+escalera = [0.1, 0.25, 0.5, 1.0]  # la sombra del entrenador se mide en cada grada
+umbral_sombra = 0.0    # limite inferior de la sombra para cargar desde el ancla
+margen_version = 0.02  # una version nueva arriba tiene que ganar por esto
+min_entre_cambios_s = 300
+max_vueltas = 3        # vueltas atras seguidas -> detenido
+
+[controlador]
+cada_s = 30            # cada cuanto se leen los pasos nuevos
+mc = 4                 # muestras del recorrido en --simular
+
+[reproductor]
+# cota "importancia": recorte del peso del camino y tamano efectivo minimo
+tope_peso = 20.0
+min_ess = 200.0
+min_ess_frac = 0.05

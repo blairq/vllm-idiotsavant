@@ -71,6 +71,29 @@ def revisar_diag_espera_texto(texto: str) -> tuple[bool, str]:
                 f"VLLM_Q4_DIAG_ESPERA_CICLOS: {vistos or 'sin linea'}")
 
 
+_VIVO = re.compile(r"\[Q4 VIVO\] dispositivo \S+: instalado; rango (\d+), control "
+                   r"(\d+) %, captura nivel (\d+)")
+_VIVO_RUTAS = re.compile(r"\[Q4 VIVO\] rutas: (.*)")
+
+
+def revisar_vivo_texto(texto: str) -> tuple[bool, str]:
+    """Bien si los dos rangos instalaron el borrador vivo (mismo por ciento de
+    control) y el proceso de la API registro sus rutas."""
+    vistos = {int(r): (int(c), int(n)) for r, c, n in _VIVO.findall(texto)}
+    rutas = _VIVO_RUTAS.findall(texto)
+    controles = {c for c, _ in vistos.values()}
+    ok = sorted(vistos) == list(range(TP)) and len(controles) == 1 and bool(rutas)
+    partes = [f"r{r}: control {c} %, captura {n}"
+              for r, (c, n) in sorted(vistos.items())]
+    return ok, (f"llave vivo {'ok ' if ok else 'MAL'} VLLM_Q4_VIVO=1: "
+                + ("; ".join(partes) or "en ningun rango")
+                + f"; rutas {rutas[-1] if rutas else 'sin registrar'}")
+
+
+def revisar_vivo(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_vivo_texto, log, panel, "VLLM_Q4_VIVO")
+
+
 def _revisar(fn, log: pathlib.Path, panel, variable: str) -> None:
     ok, fila = fn(registro_servidor.leer(log))
     panel.anotar(fila)
@@ -206,6 +229,57 @@ def revisar_borrador_contadores(log: pathlib.Path, panel, penal: bool,
     return ok
 
 
+_CALENTADO = re.compile(r"\[Q4 VIVO\] corrector calentado: (\d+) lanzamientos en "
+                        r"([\d.]+) s \(([^)]*)\)")
+_VIVO_ARBOL = re.compile(r"\[Q4 VIVO ARBOL\] (.*)")
+_ERRORES_CAPA = re.compile(
+    r"KeyError|\[Q4 VIVO\] corrector captura: \w+(Error|Exception)")
+
+
+def revisar_vivo_corrector_texto(texto: str) -> tuple[bool, str]:
+    """Al arrancar con la capa correctora (``VLLM_Q4_VIVO_CORRECTOR``): las lineas
+    del calentamiento de cada rango (lanzamientos; el rango 0 con la captura, y con
+    el arbol 9 mas: ``arbol_vivo.CapturaArbol.calentar``). Bien si hay dos."""
+    vistos = _CALENTADO.findall(texto)
+    ok = len(vistos) >= TP
+    partes = [f"{n} lanzamientos en {s} s ({que})" for n, s, que in vistos]
+    return ok, (f"llave vivo corrector {'ok ' if ok else 'MAL'} "
+                "VLLM_Q4_VIVO_CORRECTOR=1: calentado "
+                + ("; ".join(partes) or "sin linea"))
+
+
+def revisar_vivo_corrector(log: pathlib.Path, panel) -> None:
+    _revisar(revisar_vivo_corrector_texto, log, panel, "VLLM_Q4_VIVO_CORRECTOR")
+
+
+def revisar_vivo_arbol_texto(texto: str) -> tuple[bool, str]:
+    """Al final de la prueba del modelo con la capa y el arbol: la ultima linea
+    ``[Q4 VIVO ARBOL]`` (contadores por version de la capa de lo capturado) y los
+    errores de la captura (``KeyError``, avisos ``corrector captura: ...Error``).
+    Bien si hay linea, ningun error, ninguna hoja sin correspondencia (la fila de
+    hoja del paso distinta de la capturada al proponer) y, si hubo pasos con arbol
+    y temperatura > 0, alguna hoja evaluada (sumado sobre las versiones)."""
+    lineas = _VIVO_ARBOL.findall(texto)
+    errores = len(_ERRORES_CAPA.findall(texto))
+    ultima = lineas[-1] if lineas else ""
+    evaluadas = sum(int(a) + int(b) for a, b in re.findall(
+        r"cambiando el orden (\d+)/\d+, sin cambiarlo (\d+)/", ultima))
+    sin_corr = sum(int(x) for x in re.findall(r"sin correspondencia (\d+)", ultima))
+    arbol_t = sum(int(x) for x in re.findall(r"pasos con arbol y T > 0 (\d+)",
+                                             ultima))
+    ok = (bool(lineas) and errores == 0 and sin_corr == 0
+          and not (arbol_t > 0 and evaluadas == 0))
+    return ok, (f"vivo arbol {'ok ' if ok else 'MAL'} lineas {len(lineas)}, errores "
+                f"de la captura {errores}; " + (ultima or "sin linea [Q4 VIVO ARBOL]"))
+
+
+def revisar_vivo_arbol(log: pathlib.Path, panel) -> bool:
+    """Anota la fila; no corta la prueba (se lee al final)."""
+    ok, fila = revisar_vivo_arbol_texto(registro_servidor.leer(log))
+    panel.anotar(fila)
+    return ok
+
+
 def revisar_diag_huellas_texto(texto: str) -> tuple[bool, str]:
     vistos = {int(d): c for d, c in _HUELLAS.findall(texto)}
     ok = sorted(vistos) == list(range(TP)) and len(set(vistos.values())) == 1
@@ -224,25 +298,39 @@ _ESTADO = re.compile(
     r"atencion y (\d+) de estado \(mamba\), ventana (\d+)-(\d+)")
 
 
-def revisar_diag_huellas_capas_texto(texto: str) -> tuple[bool, str]:
-    """Bien si cada rango declaro los mismos puntos por capa (mas de cero) y anoto
-    el estado (atencion y mamba, mas de cero de cada uno) en la ventana."""
+def revisar_diag_huellas_capas_texto(texto: str,
+                                     estado_pedido: bool = True) -> tuple[bool, str]:
+    """Bien si cada rango declaro los mismos puntos por capa (mas de cero) y, con
+    ``estado_pedido``, anoto el estado (atencion y mamba, mas de cero de cada uno) en
+    la ventana. El estado se anota en los pasos de la ventana (600-700): al arrancar
+    todavia no hay linea, se pide despues de la bateria."""
     capas = {int(d): int(n) for d, n in _CAPAS.findall(texto)}
     estado = {int(m[0]): tuple(int(x) for x in m[1:]) for m in _ESTADO.findall(texto)}
-    ok = (sorted(capas) == list(range(TP)) and len(set(capas.values())) == 1
-          and min(capas.values()) > 0 and sorted(estado) == list(range(TP))
-          and len({e[1:] for e in estado.values()}) == 1
-          and all(e[1] > 0 and e[2] > 0 and e[3] <= e[0] <= e[4]
-                  for e in estado.values()))
-    return ok, (f"llave diag huellas capas {'ok ' if ok else 'MAL'} "
+    ok_capas = (sorted(capas) == list(range(TP)) and len(set(capas.values())) == 1
+                and min(capas.values()) > 0)
+    ok_estado = (sorted(estado) == list(range(TP))
+                 and len({e[1:] for e in estado.values()}) == 1
+                 and all(e[1] > 0 and e[2] > 0 and e[3] <= e[0] <= e[4]
+                         for e in estado.values()))
+    ok = ok_capas and (ok_estado or not estado_pedido)
+    fila = "llave diag huellas capas" if not estado_pedido else "diag huellas estado"
+    falta = "sin linea" if estado_pedido else "despues de la bateria"
+    return ok, (f"{fila} {'ok ' if ok else 'MAL'} "
                 f"VLLM_Q4_DIAG_HUELLAS_CAPAS: puntos por capa {capas or 'sin linea'}; "
-                "estado (paso, atencion, mamba, ventana) "
-                f"{estado or 'sin linea'}")
+                f"estado (paso, atencion, mamba, ventana) {estado or falta}")
 
 
 def revisar_diag_huellas_capas(log: pathlib.Path, panel) -> None:
-    _revisar(revisar_diag_huellas_capas_texto, log, panel,
+    """Al arrancar: los puntos por capa."""
+    _revisar(lambda t: revisar_diag_huellas_capas_texto(t, False), log, panel,
              "VLLM_Q4_DIAG_HUELLAS_CAPAS")
+
+
+def revisar_diag_huellas_estado(log: pathlib.Path, panel) -> None:
+    """Despues de la bateria: los puntos por capa y el estado de la ventana. Solo
+    anota (ok o MAL): es del instrumento y no corta la corrida, que tiene que dejar
+    su fila en pruebas.tsv para ``--igual-que``."""
+    panel.anotar(revisar_diag_huellas_capas_texto(registro_servidor.leer(log))[1])
 
 
 _W8_APAGADO = re.compile(

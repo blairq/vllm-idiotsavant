@@ -195,6 +195,25 @@ if TYPE_CHECKING:
     VLLM_Q4_SOLTAR_CARGA: bool = False
     VLLM_Q4_BORRADOR_PENAL: bool = False
     VLLM_Q4_BORRADOR_FILTROS: bool = False
+    VLLM_Q4_VIVO: bool = False
+    VLLM_Q4_VIVO_DIR: str = ""
+    VLLM_Q4_VIVO_CAPTURA: int = 0
+    VLLM_Q4_VIVO_CONTROL: int = 10
+    VLLM_Q4_VIVO_TOPE_NORMA: str = ""
+    VLLM_Q4_VIVO_MEMORIA_N: int = 0
+    VLLM_Q4_VIVO_PARES_N: int = 0
+    VLLM_Q4_VIVO_CORRECTOR: bool = False
+    VLLM_Q4_VIVO_CORRECTOR_TOPE: float = 3.0
+    VLLM_Q4_VIVO_CORRECTOR_OCULTA: int = 64
+    VLLM_Q4_VIVO_CORRECTOR_ESTADO: int = 0
+    VLLM_Q4_VIVO_LARGO_N: int = 1048576
+    VLLM_Q4_VIVO_CORRECTOR_DISCO_GB: float = 0.5
+    VLLM_Q4_VIVO_CORRECTOR_DIR: str = ""
+    VLLM_Q4_VIVO_COPIA: bool = False
+    VLLM_Q4_VIVO_CABEZA: bool = False
+    VLLM_Q4_VIVO_TABLA: bool = False
+    VLLM_Q4_VIVO_TABLA_BITS: int = 20
+    VLLM_Q4_VIVO_TABLA_SEPARADAS: bool = False
     VLLM_Q4_BORRADOR_W8: str = ""
     VLLM_ISV_PN172_DESALOJO_SESION: str = ""
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
@@ -204,6 +223,7 @@ if TYPE_CHECKING:
     VLLM_Q4_GDN_SK70: bool = False
     VLLM_Q4_GDN_SK71: bool = False
     VLLM_Q4_GDN_SK71_Q8: bool = False
+    VLLM_Q4_GDN_SUELTA_SK71: bool = False
     VLLM_Q4_LM_HEAD_INT8: bool = False
     VLLM_Q4_LM_HEAD_INT8_DIR: str = ""
     VLLM_Q4_PLE_PROY_INT8: bool = False
@@ -1637,6 +1657,78 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Apagado: no se instala nada.
     "VLLM_Q4_BORRADOR_FILTROS": lambda: os.getenv("VLLM_Q4_BORRADOR_FILTROS", "0")
     == "1",
+    # Borrador vivo del Qwen4 (vllm/idiotsavant/vivo/, docs/idiotsavant/qwen4/
+    # BORRADOR_VIVO.md): tramo por pedido, grupo de control, captura de pasos,
+    # registro de la corrida, metricas vllm:q4_vivo_* y rutas /vivo/*. Apagado: no se
+    # instala nada (ni entra nada a los grafos del borrador).
+    "VLLM_Q4_VIVO": lambda: os.getenv("VLLM_Q4_VIVO", "0") == "1",
+    # Carpeta base de las corridas (vacia: <datos>/t/borrador_vivo/corridas).
+    "VLLM_Q4_VIVO_DIR": lambda: os.getenv("VLLM_Q4_VIVO_DIR", ""),
+    # Nivel de captura al arrancar: 0 no, 1 pasos, 2 pasos + salida del fc.
+    "VLLM_Q4_VIVO_CAPTURA": lambda: int(os.getenv("VLLM_Q4_VIVO_CAPTURA", "0") or 0),
+    # Por ciento de pedidos del grupo de control (hash del id), 0 a 100.
+    "VLLM_Q4_VIVO_CONTROL": lambda: int(os.getenv("VLLM_Q4_VIVO_CONTROL", "10")
+                                        or 10),
+    # Tope de la norma espectral de A @ B de una capa del borrador vivo (vacia: 1,0;
+    # vllm/idiotsavant/vivo/adaptador.py). No cambia los grafos.
+    "VLLM_Q4_VIVO_TOPE_NORMA": lambda: os.getenv("VLLM_Q4_VIVO_TOPE_NORMA", ""),
+    # Memoria corta del borrador (DFlash2-plus etapa 1, vllm/idiotsavant/vivo/
+    # memoria.py): lista por pedido de lo emitido, en la placa. 0 o sin definir:
+    # apagada; 32 a 2048: prendida con ese tope de palabras. Pide VLLM_Q4_VIVO.
+    "VLLM_Q4_VIVO_MEMORIA_N": lambda: int(os.getenv("VLLM_Q4_VIVO_MEMORIA_N", "0")
+                                          or 0),
+    # Pares de la memoria corta (vllm/idiotsavant/vivo/memoria.py): tabla por pedido
+    # de sucesores de cada token emitido. 0 o sin definir: apagada (sin memoria ni
+    # costo); potencia de 2 de 256 a 65536: claves de la tabla. Pide la memoria.
+    "VLLM_Q4_VIVO_PARES_N": lambda: int(os.getenv("VLLM_Q4_VIVO_PARES_N", "0") or 0),
+    # Capa correctora del borrador en vivo (vllm/idiotsavant/vivo/corrector.py):
+    # 0 o sin definir, apagada (nada instalado); 1, prendida con g = 0 hasta que se
+    # carguen pesos. Pide la memoria corta. TOPE: recorte de g; LARGO_N: entradas de
+    # la tabla de n-gramas por pedido (potencia de 2); DISCO_GB: tope de disco de su
+    # captura liviana (borra los fragmentos mas viejos).
+    "VLLM_Q4_VIVO_CORRECTOR": lambda: os.getenv("VLLM_Q4_VIVO_CORRECTOR", "0")
+    not in ("", "0"),
+    "VLLM_Q4_VIVO_CORRECTOR_TOPE": lambda: float(
+        os.getenv("VLLM_Q4_VIVO_CORRECTOR_TOPE", "3") or 3),
+    # OCULTA: unidades ocultas maximas de las ranuras (potencia de 2, hasta 256);
+    # una capa mas chica entra rellenada con ceros, sin reiniciar.
+    "VLLM_Q4_VIVO_CORRECTOR_OCULTA": lambda: int(
+        os.getenv("VLLM_Q4_VIVO_CORRECTOR_OCULTA", "64") or 64),
+    # ESTADO: E maximo de r_j = relu(A h_j + a) sobre el estado del DFlash2 (formato
+    # 2 de la capa); 0 = apagado (la capa sin estado, mismos bits)
+    "VLLM_Q4_VIVO_CORRECTOR_ESTADO": lambda: int(
+        os.getenv("VLLM_Q4_VIVO_CORRECTOR_ESTADO", "0") or 0),
+    # LARGO_N: lugares de la tabla de n-gramas por pedido (hasta 8 claves por token
+    # emitido, sondeo de 8): 1M alcanza para ~90 mil tokens con carga 0,7 (12 MB por
+    # ranura y rango); las perdidas se cuentan en desbordes_ngramas
+    "VLLM_Q4_VIVO_LARGO_N": lambda: int(os.getenv("VLLM_Q4_VIVO_LARGO_N", "1048576")
+                                        or 1048576),
+    "VLLM_Q4_VIVO_CORRECTOR_DISCO_GB": lambda: float(
+        os.getenv("VLLM_Q4_VIVO_CORRECTOR_DISCO_GB", "0.5") or 0.5),
+    # DIR: raiz de la captura liviana de la capa (vacia: corrector_vivo al lado de
+    # la carpeta base de las corridas); las pruebas del panel la mandan aparte.
+    "VLLM_Q4_VIVO_CORRECTOR_DIR": lambda: os.getenv("VLLM_Q4_VIVO_CORRECTOR_DIR", ""),
+    # [Q4 vivo] contadores de la copia (vllm/idiotsavant/vivo/copia.py): 0 o sin
+    # definir, apagados; 1, prendidos (solo cuentan, fuera de los grafos). Pide
+    # VLLM_Q4_VIVO.
+    "VLLM_Q4_VIVO_COPIA": lambda: os.getenv("VLLM_Q4_VIVO_COPIA", "0")
+    not in ("", "0"),
+    # [Q4 vivo] capa int8 de la cabeza del borrador entre SK-42bf y SK-56
+    # (vllm/idiotsavant/vivo/cabeza_i8.py): 0 o sin definir, no se instala; 1, en
+    # la cabeza del borrador (no en la del Qwen4). Pide VLLM_Q4_VIVO. Cambia el
+    # camino del borrador: queda en la huella de la compilacion.
+    "VLLM_Q4_VIVO_CABEZA": lambda: os.getenv("VLLM_Q4_VIVO_CABEZA", "0")
+    not in ("", "0"),
+    # Tabla R2 del borrador vivo (vllm/idiotsavant/vivo/tabla_r2.py; DECISIONES 99)
+    # en el lugar de g de la capa correctora; desactivada por defecto. Pide
+    # VLLM_Q4_VIVO_CORRECTOR. Queda en la huella de la compilacion.
+    "VLLM_Q4_VIVO_TABLA": lambda: os.getenv("VLLM_Q4_VIVO_TABLA", "0")
+    not in ("", "0"),
+    # Disposicion de la tabla R2: por defecto UNA tabla compartida de 2^BITS (10:
+    # 1024 casillas); SEPARADAS=1, las tres del estudio (2^18, 2^20, 2^18).
+    "VLLM_Q4_VIVO_TABLA_BITS": lambda: int(os.getenv("VLLM_Q4_VIVO_TABLA_BITS", "20")),
+    "VLLM_Q4_VIVO_TABLA_SEPARADAS": lambda: os.getenv(
+        "VLLM_Q4_VIVO_TABLA_SEPARADAS", "0") not in ("", "0"),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
     # suma propia con menos de 64 filas (vllm/idiotsavant/borrador_w8_q4.py).
     # Prendido con el Qwen4 sin definirla; "0" la apaga. El valor crudo entra en la
@@ -1671,6 +1763,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen4: con VLLM_Q4_GDN_SK71 y out_proj W4A8, SK-71 escribe la entrada int8 rotada
     # de out_proj (paso [5]). Mismos numeros; apagado porque medido pierde con T = 8.
     "VLLM_Q4_GDN_SK71_Q8": lambda: os.getenv("VLLM_Q4_GDN_SK71_Q8", "0") == "1",
+    # Qwen4: con VLLM_Q4_GDN_SK71, la capa GDN que no se junta (con A8, la 0 de un
+    # rango: in_proj_ba con otra escala global) tambien por SK-71/97, con [qkvz | ba]
+    # armado de sus dos proyecciones. La piden las hojas del arbol (DECISIONES 82).
+    # Apagado: sin cambios.
+    "VLLM_Q4_GDN_SUELTA_SK71": lambda: os.getenv("VLLM_Q4_GDN_SUELTA_SK71", "0")
+    == "1",
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),
@@ -2548,6 +2646,14 @@ def compile_factors() -> dict[str, object]:
         # [PN172] solo el planificador del Qwen4 (no se traza): fuera de la huella
         # de la compilacion del 27B.
         "VLLM_ISV_PN172_DESALOJO_SESION",
+        # [Q4 vivo] carpeta, nivel de captura y por ciento de control: no cambian los
+        # grafos (VLLM_Q4_VIVO si, por las copias del borrador, y sigue en la huella).
+        "VLLM_Q4_VIVO_DIR",
+        "VLLM_Q4_VIVO_CORRECTOR_DIR",
+        "VLLM_Q4_VIVO_CAPTURA",
+        "VLLM_Q4_VIVO_CONTROL",
+        "VLLM_Q4_VIVO_TOPE_NORMA",
+        "VLLM_Q4_VIVO_COPIA",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating
         # HOME or the XDG roots silently invalidates every compile cache

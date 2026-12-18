@@ -105,6 +105,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import threading
 import time
 import types
 import urllib.request
@@ -493,6 +494,19 @@ def ms_paso(tpp: float, tg: float | None) -> float | None:
 def huella(ids: list[int], n: int = 300) -> str:
     """sha1 corto de los primeros ``n`` ids generados."""
     return hashlib.sha1(",".join(map(str, ids[:n])).encode()).hexdigest()[:10]
+
+
+def huella_todo(ids: list[int]) -> str:
+    """sha1 corto de TODOS los ids generados y cuantos cubre: ``<hash>/<n>``."""
+    return f"{huella(ids, len(ids))}/{len(ids)}"
+
+
+def guardar_ids(a, fila: dict, caso: str, r: dict) -> None:
+    """La huella completa de un caso en ``hash_<caso>_todo`` y sus ids generados en el
+    adjunto ``ids_<caso>`` (``comparar_ids`` ubica el primer token distinto)."""
+    fila[f"hash_{caso}_todo"] = huella_todo(r["ids"])
+    adjunto(a, f"ids_{caso}", json.dumps({"ids": r["ids"],
+                                          "cortado": bool(r["cortado"])}))
 
 
 def medido(s, nombre: str, ids: list[int], max_tokens: int, limite: float,
@@ -895,7 +909,10 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
         fila[f"tg_{tipo}"] = round(r["tg"], 1) if r["tg"] else ""
         fila[f"tpp_{tipo}"] = round(r["tpp"], 2)
         fila[f"ms_paso_{tipo}"] = round(r["ms_paso"], 2) if r["ms_paso"] else ""
-        fila[f"hash_{tipo}"] = huella(r["ids"])
+        # una generacion cortada (tope de la bateria) no es la completa: el hash
+        # lleva la marca y ``igual-que`` no lo compara como si lo fuera
+        fila[f"hash_{tipo}"] = huella(r["ids"]) + (CORTADO if r["cortado"] else "")
+        guardar_ids(a, fila, tipo, r)
         if tipo == "prosa":
             fila["_ids_prosa"] = r["ids"]
             adjunto(a, "prosa", json.dumps({"ids": r["ids"], "texto": r["texto"]}))
@@ -904,7 +921,7 @@ def bateria(s: Servidor, tk, a, fila: dict) -> None:
                  f"{t_cal:.2f} s)  pp {r['pp']:6.0f} tok/s"
                  f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}"
                  f"  tg {r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  "
-                 f"hash {fila[f'hash_{tipo}']}")
+                 f"hash {fila[f'hash_{tipo}']} todo {fila[f'hash_{tipo}_todo']}")
         if tipo == "prosa" and r["ids"]:
             gen = r["ids"][:300]
             malos = fila["no_argmax_300"] = s.no_argmax(ids, gen, limite + 10)
@@ -965,6 +982,7 @@ def velocidad_larga(s: Servidor, a, fila: dict, calentar, ids) -> None:
     fila["tg_10k"] = round(r["tg"], 1) if r["tg"] else ""
     fila["tpp_10k"] = round(r["tpp"], 2)
     fila["ms_paso_10k"] = round(r["ms_paso"], 2) if r["ms_paso"] else ""
+    guardar_ids(a, fila, "10k", r)
     # El panel corta la fila a 140 caracteres: el calentamiento va adelante.
     p.anotar(f"velocidad 10k {'ok ' if ok else 'MAL'} prompt {r['prompt']} "
              f"(min {MINIMO_LARGO}) calentamiento {t_cal:.2f} s  "
@@ -1112,6 +1130,185 @@ def casos_opencode(tk, a, datos: pathlib.Path, esfuerzo: str
     return casos, None
 
 
+PERFIL_CORTO = "primary"  # repeticion 1.05 y presencia 1.5: las dos penalidades
+TOKENS_CORTO = 2000
+# extra_args del numero de pedido del borrador vivo (vivo/opciones.CLAVE_PEDIDO) y
+# el de los dos pedidos de opencode-corto (lejos de los indices de la API de chat)
+PEDIDO_VIVO = "q4_vivo_pedido"
+PEDIDO_OPENCODE = 900_001
+
+
+def volcar_capa(s: Servidor, panel: Panel) -> None:
+    """Con ``--vivo-corrector``, despues de la bateria: la captura de la capa a disco
+    (``POST /vivo/corrector`` ``volcar``: el bloque abierto y lo pendiente del
+    escritor). El SIGTERM de ``bajar`` no pasa por el ``atexit`` del worker y sin
+    esto lo ultimo de la corrida no llega al disco."""
+    try:
+        r = s._post("/vivo/corrector", {"accion": "volcar"}, 60)
+        ok = not any("rechazo" in x for x in r.get("resultados") or [{}])
+        panel.anotar(f"vivo volcado {'ok ' if ok else 'MAL'} la captura de la capa a "
+                     f"disco antes de bajar ({len(r.get('resultados') or [])} rangos)")
+    except (OSError, ValueError) as e:
+        panel.anotar(f"vivo volcado MAL {type(e).__name__}: {e}")
+
+
+VOLCAR_MITAD_S = 4.0
+
+
+class VolcarAMitad:
+    """Con ``--vivo-corrector``, en el primer pedido de opencode-corto: a los
+    ``VOLCAR_MITAD_S`` s, ``volcar`` sin espera (el del entrenador en vivo, que no
+    cambia el texto) desde otro hilo, con lo que tarda el pedido HTTP y lo que el
+    engine dice que hizo en el paso; la fila compara el tg de ese pedido con el de
+    la repeticion (misma semilla, sin el volcado)."""
+
+    def __init__(self, s: Servidor) -> None:
+        self.s = s
+        self.t0 = time.perf_counter()
+        self.disparo: float | None = None
+        self.termino: float | None = None
+        self.ms: float | None = None
+        self.r: dict | None = None
+        self.error = ""
+        self.hilo = threading.Timer(VOLCAR_MITAD_S, self._pedir)
+        self.hilo.daemon = True
+        self.hilo.start()
+
+    def _pedir(self) -> None:
+        self.disparo = time.perf_counter()
+        try:
+            self.r = self.s._post("/vivo/corrector",
+                                  {"accion": "volcar", "esperar": False}, 30)
+        except (OSError, ValueError) as e:
+            self.error = f"{type(e).__name__}: {e}"
+        self.ms = 1e3 * (time.perf_counter() - self.disparo)
+
+    def fin_pedido(self) -> None:
+        self.termino = time.perf_counter()
+        self.hilo.cancel()
+        self.hilo.join(35)
+
+    def fila(self, tgs: list[float]) -> str:
+        if self.disparo is None:
+            return (f"vivo volcar a mitad MAL el pedido termino antes de los "
+                    f"{VOLCAR_MITAD_S:g} s: no se pidio")
+        en_pedido = self.termino is None or self.disparo < self.termino
+        res = (self.r or {}).get("resultados") or []
+        v = next((x["volcado"] for x in res if "volcado" in x), None)
+        ok = (not self.error and v is not None and en_pedido and self.ms is not None
+              and not any("rechazo" in x for x in res))
+        ms = "sin terminar" if self.ms is None else f"{self.ms:.0f} ms"
+        paso = ("sin respuesta del rango con la captura" if v is None else
+                f"modo {v['modo']}, filas abiertas {v['filas_abiertas']}, marca "
+                f"{'si' if v['marca'] else 'no'}, {v['us']:.0f} us en el paso")
+        tg = (f"tg del pedido con el volcado {tgs[0]:.1f} tok/s, la repeticion sin "
+              f"el {tgs[1]:.1f}" if len(tgs) > 1 else "")
+        return (f"vivo volcar a mitad {'ok ' if ok else 'MAL'} sin espera a los "
+                f"{self.disparo - self.t0:.1f} s del pedido"
+                f"{'' if en_pedido else ' (ya habia terminado)'}; POST {ms}; "
+                f"{self.error or paso}; {tg}")
+
+
+def muestreo_opencode_corto(s: Servidor, tk, a, fila: dict) -> None:
+    """``--muestreo opencode-corto`` (etapa T1 de DECISIONES 81): el prompt de codigo
+    con el perfil ``PERFIL_CORTO``, ``SEMILLA_OPENCODE`` y hasta ``TOKENS_CORTO``
+    tokens, dos veces: hash de los primeros 300 en ``hash_opencode`` y de todos en
+    ``hash_opencode_todo`` (los compara ``--igual-que``), ids en adjuntos, y la
+    repeticion con la misma semilla sobre la huella completa."""
+    p = s.panel
+    d = PERFILES_OPENCODE[PERFIL_CORTO]
+    p.etapa("muestreo opencode-corto", SEGUNDOS_OPENCODE)
+    limite = time.perf_counter() + SEGUNDOS_OPENCODE
+    muestreo = {**d["muestreo"], "seed": SEMILLA_OPENCODE}
+    fila["muestreo"] = f"opencode-corto {PERFIL_CORTO} seed={SEMILLA_OPENCODE}"
+    p.anotar(f"muestreo     {fila['muestreo']} (la bateria de arriba: greedy)")
+    ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + PEDIDOS["codigo"], d["esfuerzo"])
+    hashes = []
+    tgs = []
+    prendidas = {ll.sufijo for ll in llaves_q4.prendidas(a)}
+    vivo = "vivo" in prendidas
+    mitad = None
+    for n, vez in enumerate(("", " otra vez")):
+        if n == 0 and "vivo_corrector" in prendidas:
+            mitad = VolcarAMitad(s)
+        # con el borrador vivo, el numero de pedido que /chat/completions pone en
+        # extra_args (corrida.entrada_chat): sin el, la captura de la capa los deja
+        # sin pedido y el entrenador no los usa; no cambia el muestreo
+        m_ = ({**muestreo, "vllm_xargs": {PEDIDO_VIVO: PEDIDO_OPENCODE + n}}
+              if vivo else muestreo)
+        r = medido(s, f"opencode-corto {PERFIL_CORTO} codigo{vez}", ids, TOKENS_CORTO,
+                   limite, m_)
+        if n == 0 and mitad is not None:
+            mitad.fin_pedido()
+        tgs.append(r["tg"] or 0.0)
+        if r["pp"] is None:
+            p.anotar(f"opencode-corto MAL {PERFIL_CORTO} codigo{vez}: sin tiempo")
+            return
+        # el tope es fijo: cortado o no, se compara
+        h = huella_todo(r["ids"])
+        hashes.append(h)
+        if not vez:
+            fila["hash_opencode"] = huella(r["ids"])
+            fila["tpp_opencode"] = round(r["tpp"], 2)
+            guardar_ids(a, fila, "opencode", r)
+        else:
+            adjunto(a, "ids_opencode_otra", json.dumps({"ids": r["ids"]}))
+        ok = bool(r["acep"]) and r["generados"] > 1
+        p.anotar(f"opencode-corto {'ok ' if ok else 'MAL'} {PERFIL_CORTO} codigo{vez}"
+                 f"  prompt {r['prompt']}  gen {r['generados']}"
+                 f"{' (cortado)' if r['cortado'] else ''}  tg {r['tg'] or 0:6.1f} "
+                 f"tok/s  {texto_paso(r)}  hash {h}")
+    if "arbol_forma_recalibrar" in prendidas:
+        # las tablas de SK-101 se rehacen con los pasos de este arranque: la segunda
+        # pasada puede elegir otras formas (otras hojas); no se espera el mismo hash
+        p.anotar(f"opencode-corto repite -   misma semilla, no se espera igual con "
+                 f"--arbol-forma-recalibrar: hash {hashes[1]} (medido {hashes[0]}, "
+                 f"{'igual' if hashes[0] == hashes[1] else 'distinto'})")
+    else:
+        p.anotar(f"opencode-corto repite {'ok ' if hashes[0] == hashes[1] else 'MAL'} "
+                 f"misma semilla: hash {hashes[1]} (medido {hashes[0]})")
+    if mitad is not None:
+        p.anotar(mitad.fila(tgs))
+    p.prueba = "terminada"
+
+
+TOKENS_PRESUPUESTO = 600
+SEGUNDOS_PRESUPUESTO = 180.0
+MARGEN_PRESUPUESTO = 4  # tokens entre el presupuesto y el cierre del pensamiento
+
+
+def caso_presupuesto(s: Servidor, tk, a, fila: dict) -> None:
+    """``--presupuesto-pensar N``: el prompt de codigo de opencode-corto en greedy con
+    ``thinking_token_budget`` N y ``TOKENS_PRESUPUESTO`` tokens (el servidor con
+    ``--reasoning-parser qwen4``, sin el el presupuesto no se aplica). Va antes de la
+    bateria: la cuenta de pasos por la cadena del engine (cada 2000 pasos, fila
+    ``arbol pasos``) lo incluye. Fila ``presupuesto``: el token del cierre del
+    pensamiento (ok si esta a ``MARGEN_PRESUPUESTO`` de N), tok/paso y la huella
+    completa (``hash_presupuesto_todo``, la compara ``--igual-que``)."""
+    p = s.panel
+    n = a.presupuesto_pensar
+    p.etapa(f"presupuesto {n}", SEGUNDOS_PRESUPUESTO)
+    limite = time.perf_counter() + SEGUNDOS_PRESUPUESTO
+    ids = prompt_ids(tk, DOCUMENTO + "\n---\n\n" + PEDIDOS["codigo"], "high")
+    r = medido(s, f"presupuesto {n}", ids, TOKENS_PRESUPUESTO, limite,
+               {"thinking_token_budget": n})
+    if r["pp"] is None:
+        p.anotar(f"presupuesto  MAL {n}: sin tiempo")
+        return
+    cierre = tk.convert_tokens_to_ids("</think>")
+    k = r["ids"].index(cierre) if cierre in r["ids"] else None
+    fila["hash_presupuesto"] = huella(r["ids"])
+    fila["tpp_presupuesto"] = round(r["tpp"], 2)
+    guardar_ids(a, fila, "presupuesto", r)
+    ok = k is not None and abs(k - n) <= MARGEN_PRESUPUESTO
+    p.anotar(f"presupuesto  {'ok ' if ok else 'MAL'} greedy, thinking_token_budget {n}:"
+             f" </think> en el token {'-' if k is None else k}  prompt {r['prompt']}"
+             f"  gen {r['generados']}{' (cortado)' if r['cortado'] else ''}  tg "
+             f"{r['tg'] or 0:6.1f} tok/s  {texto_paso(r)}  hash "
+             f"{fila['hash_presupuesto_todo']}")
+    p.prueba = "terminada"
+
+
 def semillas_opencode(n: int) -> list[int]:
     """Las ``n`` semillas fijas de ``--semillas``: la base y, desde ahi, de a 1000."""
     return [SEMILLA_OPENCODE + 1000 * i for i in range(n)]
@@ -1155,6 +1352,14 @@ def muestreo_opencode(s: Servidor, tk, a, fila: dict, datos: pathlib.Path) -> No
                 r["hash"] = huella(r["ids"])
                 if semilla == SEMILLA_OPENCODE:
                     hechos[(perfil, caso)] = r
+                    if caso == "codigo":
+                        # para --igual-que: un caso por perfil (300 y completa)
+                        col = _col_hash(f"opencode {perfil}")
+                        fila[col] = r["hash"]
+                        fila[f"{col}_todo"] = huella_todo(r["ids"])
+                        # los ids generados, como los de guardar_ids (comparar_ids)
+                        adjunto(a, f"ids_oc_{perfil}_codigo", json.dumps(
+                            {"ids": r["ids"], "cortado": bool(r["cortado"])}))
                 todos.setdefault((perfil, caso), []).append(r)
                 p.anotar(f"opencode     {'ok ' if ok else 'MAL'} {perfil:9s} "
                          f"{caso:8s} prompt {r['prompt']}  gen {r['generados']}"
@@ -1485,7 +1690,7 @@ def revisar_hc_sk(log: pathlib.Path, panel: Panel, modo: str) -> None:
 
 
 def borrador_pedido(a, datos: pathlib.Path) -> pathlib.Path | None:
-    """El borrador que se sirve con dflash: ``--borrador`` (o ``datos/q4-dflash2``) y,
+    """El borrador que se sirve con dflash: ``--borrador`` (o el del engine de prueba) y,
     con ``--tap-hc``, su copia con el tap; None si no se pidio ninguno de los dos."""
     origen = pathlib.Path(a.borrador) if getattr(a, "borrador", None) else None
     if getattr(a, "tap_hc", None):
@@ -1495,13 +1700,14 @@ def borrador_pedido(a, datos: pathlib.Path) -> pathlib.Path | None:
 
 def borrador_con_tap(datos: pathlib.Path, tap: str,
                      origen: pathlib.Path | None = None) -> pathlib.Path:
-    """``datos/t/q4-dflash2-<tap>/`` (con otro ``origen``, ``datos/t/<nombre>-<tap>/``):
+    """``datos/t/dflash2-<tap>/`` (con otro ``origen``, ``datos/t/<nombre>-<tap>/``):
     el borrador DFlash2 tal cual (enlaces a sus archivos) con ``dflash_config.tap_hc =
     tap`` en el config.json. El origen no se toca. Se rehace solo si falta o si cambio
     el config de origen (clave: sha1 del config de origen y el tap, en ``.fuente``)."""
     if tap not in TAPS_HC:
         raise SystemExit(f"--tap-hc {tap}: no es de {TAPS_HC}")
-    origen = (origen or datos / "q4-dflash2").resolve()
+    origen = (origen or pathlib.Path(
+        "/home/usuario/Proyectos/hf/qwen4-35b-a3b-idiotsavant/dflash2")).resolve()
     destino = datos / "t" / f"{origen.name}-{tap}"
     if destino.resolve() == origen:
         raise SystemExit(f"el borrador {origen} ya se llama como su copia con el tap")
@@ -2204,17 +2410,116 @@ def fila_de_referencia(registro: pathlib.Path, clave: str) -> dict:
     return ref
 
 
+CORTADO = "~cortado"  # sufijo del hash de una generacion cortada por el tope
+
+
+def _aceptacion(fila: dict) -> str:
+    """La regla de aceptacion con muestreo de una fila, por su ``modo``."""
+    modo = str(fila.get("modo") or "").split("+")
+    if "aceptar_coincidencia" in modo:
+        return "coincidencia"
+    if "arbol_residuo" in modo:
+        return "residuo"
+    return "bloque"
+
+
+def _col_hash(caso: str) -> str:
+    """Columna del hash de ``caso``: ``hash_<caso>``; un perfil de ``--muestreo
+    opencode`` (``opencode PERFIL``, prompt de codigo, semilla fija) va en
+    ``hash_oc_<perfil>_codigo``."""
+    if caso.startswith("opencode "):
+        return f"hash_oc_{caso.split()[1]}_codigo"
+    return f"hash_{caso}"
+
+
+def tokens_borrador(fila: dict) -> str:
+    """Tokens del borrador por paso de una fila de ``pruebas.tsv``: su columna
+    ``tokens_borrador``; una fila de dflash de antes de la columna iba con los 7 de
+    ``servir_q4.sh``. Vacio en los otros modos."""
+    n = str(fila.get("tokens_borrador") or "")
+    if not n and str(fila.get("modo") or "").split("+")[0] == "dflash":
+        return "7"
+    return n
+
+
 def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     """Fila ``igual-que``: mismos textos generados (hash de prosa y de codigo) y la
-    misma consistencia que la corrida de referencia; MAL si algo difiere."""
-    pares = [(k, str(fila.get(k, "")), str(ref.get(k, "")))
-             for k in ("hash_prosa", "hash_codigo", "no_argmax_300")]
-    ok = all(a == b for _, a, b in pares)
+    misma consistencia que la corrida de referencia; MAL si algo difiere. Un hash de
+    una generacion cortada (``CORTADO``, de este lado o de la referencia) no se
+    compara: la fila es MAL y lo dice ("cortado, sin comparar"), no "distinto".
+
+    Por caso (prosa y codigo siempre; funcion, 10k y opencode si alguna de las dos
+    filas lo tiene), la huella COMPLETA (``hash_<caso>_todo``, todos los ids
+    generados) cuando las dos filas la tienen ("completa N/N"); si no, la de los
+    primeros 300 ("solo 300: ..."). ``opencode`` (``--muestreo opencode-corto``)
+    corta siempre en el mismo tope: se compara aunque este cortado. Una linea por
+    caso y una de resumen. Un caso que la referencia no tiene (ni la huella de 300 ni
+    la completa; por ejemplo 10k u opencode en una fila vieja) dice "sin referencia"
+    y no cuenta como MAL. Las filas viejas de ``pruebas.tsv`` son cortas: sus columnas
+    nuevas llegan como None o vacias, y valen lo mismo que ausentes.
+
+    Con otro numero de tokens del borrador (``--tokens``; ``tokens_borrador``) los
+    casos greedy se comparan igual (el texto no depende del borrador); los de sorteo
+    (opencode) se informan, iguales o distintos, sin contar como MAL: la muestra
+    depende de los pasos."""
+
+    def v(d: dict, k: str) -> str:
+        x = d.get(k)
+        return "" if x is None else str(x)
+
+    na_tok, nb_tok = tokens_borrador(fila), tokens_borrador(ref)
+    ok = True
+    malos: list[str] = []
+    perfiles = [f"opencode {p}" for p in PERFILES_OPENCODE]
+    casos = ["prosa", "codigo"] + [c for c in ("funcion", "10k", "opencode",
+                                               "presupuesto", *perfiles)
+                                   if v(fila, _col_hash(c)) or v(ref, _col_hash(c))
+                                   or v(fila, f"{_col_hash(c)}_todo")
+                                   or v(ref, f"{_col_hash(c)}_todo")]
+    for c in casos:
+        a, b = v(fila, _col_hash(c)), v(ref, _col_hash(c))
+        ta, tb = v(fila, f"{_col_hash(c)}_todo"), v(ref, f"{_col_hash(c)}_todo")
+        if not (b or tb):
+            panel.anotar(f"igual-que    --  {c:8s} sin referencia (la fila "
+                         f"{ref.get('fecha')} no tiene este caso): {ta or a}")
+            continue
+        if c.startswith("opencode") and _aceptacion(fila) != _aceptacion(ref):
+            # con sorteo, el texto depende de la regla de aceptacion (misma ley,
+            # otra muestra): bloque, coincidencia y hoja contra el residuo no se
+            # comparan entre si
+            panel.anotar(f"igual-que    --  {c:8s} sin comparar: aceptacion "
+                         f"{_aceptacion(fila)} contra {_aceptacion(ref)}: {ta or a}")
+            continue
+        if c.startswith("opencode") and na_tok != nb_tok:
+            x, y = (ta, tb) if ta and tb else (a, b)
+            panel.anotar(f"igual-que    --  {c:8s} sorteo, borrador {na_tok} contra "
+                         f"{nb_tok}: {x} (ref {y}) "
+                         + ("igual" if x == y else "distinto, esperable"))
+            continue
+        if not c.startswith("opencode") and (CORTADO in a or CORTADO in b):
+            igual, texto = False, f"{a} (ref {b}) cortado, sin comparar"
+        elif ta and tb:
+            igual = ta == tb
+            texto = (f"completa {ta.split('/')[-1]}/{tb.split('/')[-1]}: {ta}"
+                     + ("" if igual else f" (ref {tb})"))
+        else:
+            igual = a == b
+            falta = "la referencia" if ta else "esta corrida" if tb else "ninguna"
+            texto = (f"solo 300 ({falta} no tiene la completa): {a}"
+                     + ("" if igual else f" (ref {b})"))
+        ok &= igual
+        if not igual:
+            # el resumen dice que hash se esperaba y cual salio
+            malos.append(f"{c} {ta if ta and tb else a} (ref {tb if ta and tb else b})")
+        panel.anotar(f"igual-que    {'ok ' if igual else 'MAL'} {c:8s} {texto}")
+    na, nb = v(fila, "no_argmax_300"), v(ref, "no_argmax_300")
+    ok &= na == nb
     marca = "ok " if ok else "MAL"
     panel.anotar(f"igual-que    {marca} mismas respuestas que la corrida "
-                 f"{ref.get('fecha')} ({ref.get('commit')}): "
-                 + ", ".join(f"{k} {a}{'' if a == b else f' (ref {b})'}"
-                             for k, a, b in pares))
+                 f"{ref.get('fecha')} ({ref.get('commit')}): {len(casos)} casos; "
+                 f"no_argmax_300 {na}" + ("" if na == nb else f" (ref {nb})")
+                 + ("" if na_tok == nb_tok else f"; borrador {na_tok} (ref {nb_tok})")
+                 + (f"; distintos: {', '.join(malos)}" if malos else ""))
     return ok
 
 
@@ -2275,7 +2580,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--esfuerzo", choices=("low", "high"),
                     help="reasoning_effort de los pedidos de velocidad (por defecto "
                     "high con dflash, low en los otros; la coherencia va con low)")
-    ap.add_argument("--muestreo", choices=("greedy", "ficha", "opencode"),
+    ap.add_argument("--muestreo", choices=("greedy", "ficha", "opencode",
+                                           "opencode-corto"),
                     default="greedy",
                     help="ficha: despues de la bateria greedy, los pedidos de "
                     "velocidad otra vez con el muestreo de la ficha del Qwen4 "
@@ -2287,6 +2593,15 @@ def parser() -> argparse.ArgumentParser:
                     "semillas fijas (la base y de a 1000); las filas cmp dan la "
                     "media y se suma 'opencode agg' por caso y perfil. 1: lo de "
                     "siempre")
+    ap.add_argument("--presupuesto-pensar", type=int, metavar="N",
+                    help="solo dflash: antes de la bateria, el prompt de codigo en "
+                    "greedy con thinking_token_budget N (fila presupuesto; huella "
+                    "comparada por --igual-que); levanta con --reasoning-parser qwen4")
+    ap.add_argument("--tokens", type=int, metavar="N",
+                    help="solo dflash: tokens del borrador por paso "
+                    "(Q4_NUM_SPEC_TOKENS de servir_q4.sh, 1 a 7); sin esto, los de "
+                    "siempre (7). El arbol y la capa en vivo son de 7: con otro N "
+                    "se corta antes de levantar")
     ap.add_argument("--plan-agente",
                     help="plan de captura con los pedidos de agente apartados (fila "
                     "'velocidad agente', solo dflash; por defecto "
@@ -2310,6 +2625,12 @@ def revisar_args(ap: argparse.ArgumentParser, a: argparse.Namespace,
         ap.error("--es va con dflash (los otros modos ya van en castellano)")
     if a.muestreo != "greedy" and (a.modo != "dflash" or a.kl):
         ap.error(f"--muestreo {a.muestreo} va con dflash y sin --kl")
+    n = getattr(a, "presupuesto_pensar", None)
+    if n is not None and (a.modo != "dflash" or a.kl or a.agente or n < 1):
+        ap.error("--presupuesto-pensar N va con dflash, sin --kl ni --agente, N >= 1")
+    t = getattr(a, "tokens", None)
+    if t is not None and (a.modo != "dflash" or not 1 <= t <= 7):
+        ap.error("--tokens N va con dflash, N de 1 a 7 (bloque de 8 del borrador)")
     if a.semillas < 1 or (a.semillas > 1 and a.muestreo != "opencode"):
         ap.error("--semillas N va con --muestreo opencode y N >= 1")
     if bool(getattr(a, "banco_apartado", None)) != bool(
@@ -2347,16 +2668,35 @@ def main() -> None:
     config = llaves_q4.configuracion(a)
     nombre = (config + ("+kl" if a.kl else "") + ("+decode" if a.kl_decode else "")
               + ("" if a.muestreo == "greedy" else f"+{a.muestreo}")
-              + (f"+{a.semillas}semillas" if a.semillas > 1 else ""))
+              + (f"+{a.semillas}semillas" if a.semillas > 1 else "")
+              + (f"+{a.tokens}tok" if a.tokens not in (None, 7) else ""))
     referencia = None
     if a.igual_que:
         if a.kl:
             ap.error("--igual-que va sin --kl")
         referencia = fila_de_referencia(datos / "t" / "pruebas.tsv", a.igual_que)
+    hojas = any(ll.sufijo in ("arbol_hojas", "arbol_forma")
+                for ll in llaves_q4.prendidas(a))
+    if hojas and not a.igual_que:
+        # el arbol con hojas tiene que dar el texto de la cadena: fila igual-que
+        ap.error("--arbol-hojas y --arbol-forma piden --igual-que FECHA (la corrida en "
+                 "cadena con las mismas llaves, sin hojas)")
     if a.fondo:
         candado_gpu.antes_del_fondo(cola=True)
     al_fondo(datos / "t" / f"avance_{para_archivo(nombre)}.log")
     panel = Panel(nombre, datos / "t" / f"avance_{para_archivo(nombre)}.log")
+    if a.modo == "dflash" and a.tokens is not None:
+        os.environ["Q4_NUM_SPEC_TOKENS"] = str(a.tokens)
+    tokens = (os.environ.get("Q4_NUM_SPEC_TOKENS") or "7") if a.modo == "dflash" else ""
+    de_siete = [ll.opcion for ll in llaves_q4.prendidas(a)
+                if ll.sufijo in ("arbol", "vivo_corrector")]
+    if tokens not in ("", "7") and de_siete:
+        # arbol_runner_q4._preparar_forma (K = T - 1 = 7) y corrector.Corrector (P = 7)
+        # cortan al arrancar: se corta antes de tomar la placa
+        panel.anotar(f"borrador     MAL {tokens} tokens con {' '.join(de_siete)}: "
+                     "el arbol y la capa en vivo son de 7 posiciones; no se levanta")
+        panel.cerrar()
+        raise SystemExit(f"--tokens {tokens} va sin {' '.join(de_siete)}")
     # Sello de la corrida: el registro del servidor y los adjuntos lo llevan, para que
     # dos corridas de la misma configuracion no se pisen.
     a.sello, a.adjuntos = time.strftime("%Y%m%d-%H%M%S"), datos / "t" / "adj"
@@ -2388,7 +2728,7 @@ def main() -> None:
     proc = None
     fila = {"fecha": time.strftime("%F %T"), "modo": config,
             "commit": codigo["commit"], "sucio": codigo["sucio"],
-            "idioma": idioma(a), "esfuerzo": ESFUERZO}
+            "idioma": idioma(a), "esfuerzo": ESFUERZO, "sello": a.sello}
     panel.anotar(f"textos       {fila['idioma']}, reasoning_effort {ESFUERZO} en la "
                  "velocidad (coherencia: low)")
     # --volcado-capas pone su carpeta con el sello de la corrida (entorno de la llave)
@@ -2399,6 +2739,10 @@ def main() -> None:
     if borrador is not None:
         os.environ["BORRADOR"] = str(borrador)
         panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc or 'el del config'})")
+    fila["tokens_borrador"] = tokens
+    if tokens:
+        panel.anotar(f"borrador     {tokens} tokens por paso (Q4_NUM_SPEC_TOKENS"
+                     + (f", --tokens {a.tokens})" if a.tokens is not None else ")"))
     log = datos / "t" / f"servidor_{para_archivo(nombre)}_{a.sello}.log"
     panel.anotar(f"sello        {a.sello}: servidor {log.name}, adjuntos en "
                  f"{a.adjuntos}")
@@ -2418,6 +2762,10 @@ def main() -> None:
 
                 extra += pensar_chat.argumentos_servidor()
                 panel.anotar(f"agente       servidor con {' '.join(extra)}")
+            if a.presupuesto_pensar is not None:
+                extra += ("--reasoning-parser", "qwen4")
+                panel.anotar("presupuesto  servidor con --reasoning-parser qwen4 "
+                             f"(thinking_token_budget {a.presupuesto_pensar})")
             if a.jit_detalle:
                 extra += ("--jit-monitor-verbose",)
             if a.autotune:
@@ -2440,6 +2788,8 @@ def main() -> None:
         if a.kl:
             bateria_kl(s, a, kl_datos, fila, datos, config)
         else:
+            if a.presupuesto_pensar is not None:
+                caso_presupuesto(s, tk, a, fila)
             bateria(s, tk, a, fila)
             velocidad_larga(s, a, fila, *largos)
             largos_nuevos(s, a, fila, tk)
@@ -2449,10 +2799,14 @@ def main() -> None:
                 muestreo_ficha(s, tk, a, fila)
             if a.muestreo == "opencode":
                 muestreo_opencode(s, tk, a, fila, datos)
+            if a.muestreo == "opencode-corto":
+                muestreo_opencode_corto(s, tk, a, fila)
             if a.banco_apartado:
                 medir_banco_apartado(s, a, borrador)
             if referencia is not None:
                 comparar_respuestas(referencia, fila, panel)
+            if any(ll.sufijo == "vivo_corrector" for ll in llaves_q4.prendidas(a)):
+                volcar_capa(s, panel)
             if not a.ya_arriba:
                 revisar_jit(log, panel, a.jit_detalle)
             if not a.ya_arriba and (getattr(a, "borrador_penal", False)
@@ -2464,6 +2818,50 @@ def main() -> None:
                 llave_rapidas_q4.revisar_borrador_contadores(
                     log, panel, getattr(a, "borrador_penal", False),
                     getattr(a, "borrador_filtros", False))
+            if not a.ya_arriba and {"vivo_corrector", "arbol_forma"} <= {
+                    ll.sufijo for ll in llaves_q4.prendidas(a)}:
+                # la capa en vivo con el arbol (DECISIONES 84): contadores y errores
+                import llave_rapidas_q4
+
+                llave_rapidas_q4.revisar_vivo_arbol(log, panel)
+            if not a.ya_arriba and any(ll.sufijo == "diag_huellas_capas"
+                                       for ll in llaves_q4.prendidas(a)):
+                # el estado se anota en los pasos de la ventana: despues de la bateria
+                import llave_rapidas_q4
+
+                llave_rapidas_q4.revisar_diag_huellas_estado(log, panel)
+            if not a.ya_arriba and any(
+                    ll.sufijo == "arbol_hojas" for ll in llaves_q4.prendidas(a)):
+                # arbol con hojas a mano (DECISIONES 81): hojas aceptadas > 0
+                import llave_arbol_q4
+
+                llave_arbol_q4.revisar_hojas(
+                    log, panel, getattr(a, "arbol_sin_aceptar", False))
+                if getattr(a, "arbol_espejo", False):
+                    llave_arbol_q4.revisar_espejo_dif(log, panel)
+                    llave_arbol_q4.revisar_leido(log, panel)
+                if getattr(a, "diag_pares", False):
+                    llave_arbol_q4.revisar_pares(log, panel)
+            if not a.ya_arriba and any(
+                    ll.sufijo == "arbol_forma" for ll in llaves_q4.prendidas(a)):
+                # forma elegida en la placa (DECISIONES 81, etapa B): la calibracion
+                # solo anota; la forma, con 0 descartadas por cierre
+                import llave_arbol_q4
+
+                llave_arbol_q4.revisar_calibracion(log, panel)
+                llave_arbol_q4.revisar_forma(log, panel)
+                llave_arbol_q4.revisar_pasos(log, panel)
+                llave_arbol_q4.revisar_hojas(log, panel)
+                if getattr(a, "arbol_residuo", False):
+                    llave_arbol_q4.revisar_residuo(log, panel)
+            if not a.ya_arriba and getattr(a, "arbol_tiempos", False):
+                import llave_arbol_q4
+
+                llave_arbol_q4.revisar_tiempos(log, panel)
+            if not a.ya_arriba and getattr(a, "topk_sk", False):
+                import llave_arbol_q4
+
+                llave_arbol_q4.revisar_topk_rutas(log, panel)
             if a.autotune:
                 revisar_autotune(log, panel, a, fila)
         if not a.ya_arriba and not revisar_barreras(log, panel):
@@ -2499,7 +2897,13 @@ def main() -> None:
                 "tpp_ficha_codigo", "tg_ficha_codigo", "hash_ficha_codigo",
                 "tpp_ficha_funcion", "tg_ficha_funcion", "hash_ficha_funcion",
                 "tpp_agente", "tg_agente", "acep_agente", "tpp_agente_1",
-                "tpp_agente_2", "tpp_agente_3"]
+                "tpp_agente_2", "tpp_agente_3", "hash_opencode", "tpp_opencode",
+                "sello", "hash_prosa_todo", "hash_codigo_todo", "hash_funcion_todo",
+                "hash_10k_todo", "hash_opencode_todo",
+                *(f"{_col_hash(f'opencode {p}')}{s}" for p in PERFILES_OPENCODE
+                  for s in ("", "_todo")),
+                "hash_presupuesto", "hash_presupuesto_todo", "tpp_presupuesto",
+                "tokens_borrador"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 

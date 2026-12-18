@@ -68,7 +68,8 @@ PUNTOS = (
 # ``volcado_capas_q4.preparar`` al construir cada capa, para que sus anillos se creen
 # antes de cualquier captura. Van antes que ``PUNTOS`` en el paso (el tronco corre
 # antes que su lm_head).
-ETAPAS_CAPA = ("ple", "qsa_ids", "att", "moe")
+ETAPAS_CAPA = ("entrada", "ple", "lect_att", "gdn_juntas", "gdn_nucleo", "gdn_q8",
+               "gdn_esc8", "gdn_sal", "qsa_ids", "att_pre", "att", "lect_moe", "moe")
 _declarados: list[str] = []
 # Puntos de estado (``estado_tronco``): fuera de todo grafo, al final del paso.
 ESTADO = ("estado.", "relleno.")
@@ -82,6 +83,76 @@ _quien = ["tronco"]
 
 CARPETA = "Q4_DIAG_HUELLAS_DIR"
 VENTANA = "Q4_DIAG_HUELLAS_VENTANA"
+# Q4_DIAG_HUELLAS_FILAS=N: los puntos por fila del tronco (``por_fila``: por capa,
+# lm_head, hidden y taps) solo con sus N primeras filas (con un
+# pedido de 8 filas, la cadena de un arbol con 8 - N hojas: compara la cadena de un
+# arbol con la de una cadena entera, que solo coinciden en esas filas). Leida una vez.
+FILAS = int(os.environ.get("Q4_DIAG_HUELLAS_FILAS", "0") or 0)
+# Q4_DIAG_HUELLAS_PARES=1 (``--diag-pares``, con ``--arbol-espejo``): en cada punto
+# por capa, cada fila hoja contra su nodo gemelo del mismo paso (la fila de la cadena
+# de su profundidad; con la forma [0, 1] completa, 6 contra 1 y 7 contra 2, pero la
+# forma cambia con la base), en la placa y sin sincronizar: por punto, [pasos con
+# diferencia, elementos distintos]. Los pares y la marca del paso los pone el runner
+# con ``fijar_pares`` antes del forward (sin hojas no cuenta). Leida una vez.
+PARES = os.environ.get("Q4_DIAG_HUELLAS_PARES", "0") == "1"
+NPARES = 2
+_pares: dict[tuple[int, str], torch.Tensor] = {}
+_pares_flag: dict[int, torch.Tensor] = {}
+_pares_idx: dict[int, torch.Tensor] = {}   # [NPARES, 2] (hoja, gemelo); (0, 0) vacio
+
+
+def fijar_pares(d: torch.device, pares: list[tuple[int, int]]) -> None:
+    """Desde el runner, antes del forward del paso: los pares (hoja, gemelo) del
+    pedido 0; sin pares el paso no cuenta."""
+    if d.index not in _pares_flag:
+        return
+    p = (list(pares) + [(0, 0)] * NPARES)[:NPARES]
+    _pares_idx[d.index].copy_(torch.tensor(p, dtype=torch.int64))
+    _pares_flag[d.index].fill_(1 if pares else 0)
+
+
+def fijar_pares_de(d: torch.device, pares: torch.Tensor, flag: torch.Tensor) -> None:
+    """Lo mismo con los pares [NPARES, 2] y la bandera ya en la placa (la forma
+    elegida por SK-101, que la CPU no conoce)."""
+    if d.index not in _pares_flag:
+        return
+    _pares_idx[d.index].copy_(pares)
+    _pares_flag[d.index].copy_(flag)
+
+
+def _distintos(punto: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if punto.endswith(".qsa_ids"):
+        # como conjunto: los de ``a`` que no estan en ``b``, descontando uno (la
+        # ranura propia: base + L en la hoja, base + d en el nodo)
+        fuera = ~(a.reshape(-1, 1) == b.reshape(1, -1)).any(1)
+        return torch.clamp(fuera.sum() - 1, min=0)
+    return (palabras(a) != palabras(b)).sum()
+
+
+def _contar_pares(punto: str, t: torch.Tensor) -> None:
+    clave = (t.device.index, punto)
+    if clave not in _pares or t.shape[0] < 8:
+        return
+    idx = _pares_idx[t.device.index]
+    a, b = t[idx[:, 0]], t[idx[:, 1]]
+    n = sum(_distintos(punto, a[k], b[k]) for k in range(NPARES))
+    f = _pares_flag[t.device.index]
+    c = _pares[clave]
+    c[0] += (n > 0).long() * f
+    c[1] += n * f
+
+
+def leer_pares(d: torch.device) -> dict[str, tuple[int, int]]:
+    """{punto: (pasos con diferencia, elementos distintos)} (sincroniza)."""
+    return {p: tuple(int(x) for x in c.tolist())
+            for (i, p), c in _pares.items() if i == d.index}
+
+
+def por_fila(punto: str) -> bool:
+    """Los puntos del tronco con una fila por token del paso (los que corta
+    ``Q4_DIAG_HUELLAS_FILAS``); los de una fila por pedido no se cortan."""
+    return punto.startswith(("tronco.capa", "tronco.tap")) or punto in (
+        "tronco.lm_xq", "tronco.lm_sx", "tronco.lm_logits", "tronco.hidden")
 
 
 def punto_capa(capa: int, etapa: str) -> str:
@@ -175,6 +246,9 @@ def huella(t: torch.Tensor) -> torch.Tensor:
 def _preparar(d: torch.device) -> None:
     if d.index not in _relojes:
         _relojes[d.index] = torch.zeros(1, dtype=torch.int64, device=d)
+    if PARES and d.index not in _pares_flag:
+        _pares_flag[d.index] = torch.zeros((), dtype=torch.int64, device=d)
+        _pares_idx[d.index] = torch.zeros((NPARES, 2), dtype=torch.int64, device=d)
     for p in PUNTOS + tuple(_declarados):
         _crear(d, p)
 
@@ -185,6 +259,8 @@ def _crear(d: torch.device, p: str) -> None:
             torch.zeros((PASOS, 4), dtype=torch.int64, device=d),
             torch.zeros(1, dtype=torch.int64, device=d),
         )
+        if PARES and p.startswith("tronco.capa"):
+            _pares[(d.index, p)] = torch.zeros(2, dtype=torch.int64, device=d)
 
 
 def anotar(punto: str, t: torch.Tensor) -> None:
@@ -200,6 +276,10 @@ def anotar(punto: str, t: torch.Tensor) -> None:
         _preparar(t.device)
         _crear(t.device, punto)
     anillo, contador = _anillos[(t.device.index, punto)]
+    if PARES and punto.startswith("tronco.capa"):
+        _contar_pares(punto, t)
+    if FILAS and por_fila(punto) and t.shape[0] > FILAS:
+        t = t[:FILAS]
     fila = torch.cat([huella(t), _relojes[t.device.index]])
     anillo.index_copy_(0, torch.remainder(contador, PASOS), fila.view(1, 4))
     contador.add_(1)
@@ -392,11 +472,21 @@ def _tensores(x) -> list[torch.Tensor]:
 
 def _plan(capas: dict, kv_cache_config, block_tables) -> list[tuple]:
     """[(gid, mamba, entera, nombre, tensores, kbs, nesp)] comprobando las formas."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        MambaSpec,
+        UniformTypeKVCacheSpecs,
+    )
 
     plan = []
     for gid, g in enumerate(kv_cache_config.kv_cache_groups):
         spec = g.kv_cache_spec
+        # un grupo de capas del mismo tipo viene envuelto: el tipo es el de adentro
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            spec = spec.first_spec
+        _estado.setdefault("tipos", {})
+        _estado["tipos"][type(spec).__name__] = (
+            _estado["tipos"].get(type(spec).__name__, 0) + len(g.layer_names))
         kbs = int(block_tables.kernel_block_sizes[gid])
         nkb = kv_cache_config.num_blocks * (spec.block_size // kbs)
         mamba = isinstance(spec, MambaSpec)
@@ -445,9 +535,10 @@ def estado_tronco(capas: dict, kv_cache_config, block_tables, seq_lens: torch.Te
         plan = _estado["plan"]
         # el dispositivo de los datos ("cuda:N" en la placa), sin llamar a CUDA
         log.info("[Q4 DIAG HUELLAS ESTADO] dispositivo %s paso %d: %d capas de "
-                 "atencion y %d de estado (mamba), ventana %d-%d",
+                 "atencion y %d de estado (mamba), ventana %d-%d (tipos de cache: %s)",
                  largo.device, paso_actual,
-                 sum(not m for _, m, *_ in plan), sum(m for _, m, *_ in plan), *v)
+                 sum(not m for _, m, *_ in plan), sum(m for _, m, *_ in plan), *v,
+                 _estado.get("tipos"))
     for r, n in enumerate(largo.tolist()):
         for gid, mamba, entera, nombre, ts, kbs, nesp in _estado["plan"]:
             tabla = block_tables.input_block_tables[gid][r]

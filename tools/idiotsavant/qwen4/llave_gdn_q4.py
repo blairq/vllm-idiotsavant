@@ -128,3 +128,34 @@ def revisar_gdn_sk71_q8(log: pathlib.Path, panel) -> None:
     panel.anotar(fila)
     if not ok:
         raise SystemExit(f"VLLM_Q4_GDN_SK71_Q8=1 no llego entera al modelo: ver {log}")
+
+
+# ───────────── VLLM_Q4_GDN_SUELTA_SK71 ─────────────
+_SUELTA = re.compile(r"Worker_TP(\d+).*?\[SK-71\] GDN sin juntar por SK-71/97: (\d+) "
+                     r"capas")
+
+
+def revisar_texto_suelta(texto: str) -> tuple[bool, str]:
+    """La capa sin juntar por SK-71/97 (DECISIONES 82): en los dos rangos, las 30 GDN
+    por SK-71 y ninguna por el camino de siempre (N = 30, S = 0 en la linea de carga
+    de SK-71), con la linea de las sin juntar; ningun error de SK-71."""
+    carga = {int(r): (int(n), int(s)) for r, n, _, s in _CARGA71.findall(texto)}
+    sueltas = {int(r): int(k) for r, k in _SUELTA.findall(texto)}
+    errores = texto.count("VLLM_Q4_GDN_SK71=1 pero")
+    ok = (sorted(carga) == list(range(TP)) == sorted(sueltas) and errores == 0
+          and all(n == CAPAS_GDN and s == 0 for n, s in carga.values()))
+    partes = [f"r{r}: {n} por sk71 ({sueltas.get(r, '?')} sin juntar), {s} por el "
+              "camino de siempre" for r, (n, s) in sorted(carga.items())]
+    fila = (f"llave GDN    {'ok ' if ok else 'MAL'} VLLM_Q4_GDN_SUELTA_SK71=1: "
+            + ("; ".join(partes) if partes else "sin linea de carga")
+            + f" (de {CAPAS_GDN})"
+            + (f"; {errores} errores de SK-71" if errores else ""))
+    return ok, fila
+
+
+def revisar_gdn_suelta(log: pathlib.Path, panel) -> None:
+    ok, fila = revisar_texto_suelta(_leer(log))
+    panel.anotar(fila)
+    if not ok:
+        raise SystemExit("VLLM_Q4_GDN_SUELTA_SK71=1 no dejo las 30 capas GDN por "
+                         f"SK-71/97: ver {log}")

@@ -775,8 +775,11 @@ def qsa_select_paged_tokens(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor | None = None,
+    propio: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Score, select, and expand QSA indices without host synchronization."""
+    """Score, select, and expand QSA indices without host synchronization.
+    ``propio`` (arbol del Qwen4, VLLM_Q4_ARBOL): la ranura propia de cada fila, para
+    la expansion de ``qsa_arbol_q4``; None, la de siempre."""
 
     rows = q.shape[0]
     output_width = token_topk + compress_ratio - 1
@@ -848,15 +851,23 @@ def qsa_select_paged_tokens(
             )
             topk_op(logits, visible_blocks, blocks, topk_workspace, block_topk,
                     columns)
-        expand_qsa_block_indices_cuda(
-            blocks,
-            query_positions[row_slice],
-            sequence_lengths,
-            token_to_req[row_slice],
-            compress_ratio,
-            token_topk,
-            out[row_slice],
-        )
+        if propio is None:
+            expand_qsa_block_indices_cuda(
+                blocks,
+                query_positions[row_slice],
+                sequence_lengths,
+                token_to_req[row_slice],
+                compress_ratio,
+                token_topk,
+                out[row_slice],
+            )
+        else:  # [arbol del Qwen4] la ultima de la cola, a la ranura de su fila
+            from vllm.idiotsavant import qsa_arbol_q4
+
+            qsa_arbol_q4.expandir(
+                blocks, query_positions[row_slice], propio[row_slice],
+                sequence_lengths, token_to_req[row_slice], compress_ratio,
+                token_topk, out[row_slice])
     return out
 
 

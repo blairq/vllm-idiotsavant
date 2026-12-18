@@ -447,3 +447,304 @@ DFlash2 hoy es error al arrancar (`prefijo_q4.motivos`). Lo que falta, en orden:
 5. **KV del borrador**: verificar que DFlash2 escribe la KV de contexto de los tokens
    del trozo en el mismo paso del trozo (si fuera al paso siguiente, el borde del
    acierto cambiaría bits). La prueba que cierra es `prefijo_turnos_q4.py dflash`.
+
+## Borrador vivo: la caché de prefijos cambia la salida (15-12, anotado)
+
+- Comportamiento del engine, no de la memoria corta: el mismo pedido (misma semilla,
+  mismo id, beta 0) sale con una huella o con otra según el estado de la caché de
+  prefijos. Fila `frio` de `vivo_engine memoria --fase beta` (N=512): `modulo`, la
+  primera vez tras el arranque, da la huella de `--fase hoy`; la repetición, la de
+  `--fase con`; `razonar`, las dos veces la de hoy. Las dos huellas distintas de la
+  fase hoy contra la con vienen de ahí: comparar fases siempre con la caché en el
+  mismo estado (o mirando solo pedidos repetidos).
+
+## Borrador vivo: costo de la captura (15-12, medido, sin arreglar)
+
+- `carga --minutos 5` en el mismo arranque, captura 0 contra captura 1: chat 341,5 →
+  331,4, razonamiento 454,6 → 442,8, herramienta 513,9 → 498,3, código 356,7 → 349,7,
+  prosa 142,3 → 139,1 tok/s (−2,0 % a −3,0 %). Con tpp casi igual, por paso:
+  herramienta 11,08 → 11,43 ms, prosa 12,49 → 12,84 ms: **+0,35 ms por paso con
+  captura**, por encima del objetivo de 2 %. Falta ver dónde se van: copia a CPU de los
+  tensores del paso, sincronización, cola del escritor. Después de la Pagoda.
+- `avance_carga.log` acumula corridas viejas (trae filas MAL de otra corrida con otros
+  totales): cada corrida tiene que empezar su registro o marcar el inicio.
+- Clave propia del engine de prueba: `ai up` reescribía `VLLM_API_KEY` desde
+  `ENGINE_ENV_SOURCE` del `.conf` (genesis = producción); `docs/env_setup.md` del repo
+  `ai` dice que ese campo es «config muerta» y no lo es (`up.sh`, `shell.sh`,
+  `rebuild.sh`). No se tocó ese documento.
+- Clave de administrador del engine de prueba (pendiente para el próximo reinicio,
+  aviso del revisor externo): hoy no hay `VLLM_ADMIN_API_KEY` y `require_admin_key`
+  acepta la clave común (`vllm/idiotsavant/api_auth.py:86-90`); la sesión aislada de
+  opencode recibe la común con la red abierta y podría mandar `POST /vivo/*`.
+  Propuesta: (1) en `ai/conf/engines/qwen4-35b-borradorvivo/.env` una línea
+  `VLLM_ADMIN_API_KEY=` con 64 hex nuevos, distinta de las demás, sin imprimirla;
+  (2) en su `docker-compose.yml`, tras `- VLLM_API_KEY=${VLLM_API_KEY:-}`, la línea
+  `- VLLM_ADMIN_API_KEY=${VLLM_ADMIN_API_KEY:-}`; (3) `vivo_engine` ya manda los
+  `POST /vivo/*` con esa clave si está (`clave_admin`, ae223ebb71, nunca corrió con
+  ella); (4) el controlador (`vivo/controlador.py`, lee `VLLM_API_KEY`) tiene que leer
+  la de administrador. El dashboard no cambia (solo GET con la común).
+
+## DFlash2-plus etapa 3: defectos del controlador en vivo (15-12, anotados, sin arreglar)
+
+Sesión de la Pagoda 18:07–19:03, corrida `20261215-210031`. Arreglados ya (sin
+probar): el juez por versión ahora usa el conjunto emulado con `juez_vocab =
+"completo"`, y un `.parcial` a medio escribir cuenta como «sin filas nuevas». Quedan:
+
+- Vivo contra control no es comparable a escala de minutos: el grupo se sortea por
+  pedido y la sesión la dominan pocos pedidos largos (pensamiento: 94 pedidos vivos,
+  21 de control; tres pedidos vivos suman 17.700 de 53.383 pasos con 1,05–1,16
+  aceptados; entre pedidos va de 1,05 a 2,46). El freno y la rejilla deciden sobre
+  eso. Hace falta sortear por paso dentro del pedido o comparar por bloque de tiempo
+  y acumular.
+- `tau_rejilla` con `exigir_ic = false` y `margen = 0` aplica con 1 pedido e IC
+  [-inf, +inf]: falta un mínimo de pedidos, no solo de pasos.
+- El freno queda bloqueado mientras entrena el adaptador (mismo bucle; hubo una
+  ventana de 21 mil filas).
+- El freno mira 2 sub-ventanas de 60 s con 30 pasos mínimos por grupo: ruido.
+- El juez de validación por versión se agrupa en 2 o 3 pedidos en pensamiento (t de
+  12,7 o 4,3; la v9 con un solo grupo dio IC infinito) y `publicar_si = "media"`
+  publica sobre eso.
+- La capa se encoge dos veces: el acercamiento (`tope_distancia`, `acercada`
+  0,33–0,93) y el tope de norma (entrenada 4–8, publicada 0,95).
+- Las órdenes se anotan con el `t` de los datos de la ventana, no con la hora del
+  envío: la versión por fila reconstruida es aproximada.
+- `--hilos` del controlador fija solo torch (no BLAS de numpy).
+
+## DFlash2-plus: capa correctora en el engine (16-12; placa y engine de prueba con la ranura 0)
+
+- [x] Capa de 19 señales en el grafo antes del recorrido, tabla de n-gramas, ranuras
+  sin pausa con oculta máxima, captura liviana con tope de disco, orden
+  `/vivo/corrector` (con `prueba` y `descartado`) y bloque `corrector` de
+  `/vivo/estado` (fila 76 de DECISIONES); intérprete contra referencia.
+- [x] Estado del DFlash2 como entrada (`VLLM_Q4_VIVO_CORRECTOR_ESTADO`, formato 2).
+- [x] Costo de la capa bajo 0,2 ms por paso (fila 77 de DECISIONES): captura en dos
+  bloques en la placa, formato 2 con `nb`, señales en dos kernels, kernels de
+  captura y de la log p del rechazo, calentamiento al arrancar. Medido el 16-12
+  (ranura 0): todo +0,17 ms contra «nada» (captura 0,03, señales + MLP 0,10,
+  anotar 0,04); +0,24 contra la pasada sin la capa de las 04:07; largos (con el
+  empujón 1/1/2, hoy en 0 por defecto) 13,48 ms por paso contra ~13,25 sin la capa.
+- [ ] Costo fijo del camino apagado («nada» 12,05 contra 11,98 sin la capa, otro
+  arranque): subida sin `--corrector` y una pasada de cortos el mismo día.
+- [ ] Costo por paso con una capa cargada en la ranura 1 (`--fase costo` mide con
+  la ranura 0).
+- [ ] **Fila 77 incumplida desde d0636c15ca (16-12):** `largo` por el camino de la
+  memoria (fila 80) va en 7 lanzamientos de `senales_prev_kernel` por paso;
+  `--fase costo` sobre d2daa5af00: todo +0,48 ms contra «nada» (antes +0,17),
+  señales + MLP 0,44 ms (antes 0,10), sin captura +0,48, sin captura ni anotar
+  +0,44, captura 1 de 8 +0,52; «nada» 12,14 contra 11,98 sin la capa; huellas
+  iguales en todas. Fuera de la cota de 0,2 ms: este kernel no queda como
+  definitivo (la fila 77 no se toca). Va el camino por memoria en 2 lanzamientos,
+  rediseñado una sola vez junto con las señales nuevas si alguna entra al engine.
+  El 16-12 se retiró el camino (versión 3, un lanzamiento): medido sobre 4275a87e27,
+  todo +0,15 ms contra «nada» (captura 1 de 8 +0,18), dentro de la cota.
+- [x] Correr en la placa los asserts de N ulp de `test_split_signals_same_bits`
+  (5f201360cd: g 1 ulp, out 4e-06): 13 passed en la placa sobre 1350d4f40c.
+- [x] Capa pura (fila 75): `tasas` y `opencode --lista` con el empujón en 0 por
+  defecto; el empujón suma y queda como opción (`--beta-lista`), posible ayuda
+  para que la capa converja. `tasas --sin-captura` para medir con la captura
+  apagada; gauges `vllm:q4_vivo_capa_version{rol}`, `_aceptacion{rol}` y
+  `_datos{tramo}` para el tablero; filas `metricas capa`, `lista` (opencode) y
+  `en_lista` en `fragmentos`; entrenador con posiciones por tramo.
+- [x] Fila 79: el entrenador solo con la captura del arranque en curso (fuera
+  `--arranques-previos`); orden `{"accion": "cero"}` del tablero con marca
+  `cero.json`; el entrenador reinicia su candidata si el engine vuelve a cero;
+  `vivo_corrector_vivo` en `CONVIVEN`.
+- [x] Cambio agrupado del 16-12 (dashboard y entrenador): `capa_historia{version,
+  dato}`; `usar` a la ranura en servicio sin «anterior» falsa; `capa_datos` sin
+  pedido −1; marca `cero.json` en la raíz de la captura con el dueño de la base y
+  el entrenador en `corrector_vivo_pesos/<sello>` con falla clara; `margen` no
+  finito como null; `--min-pedidos 5` y `--margen` 0,002 en vivo; control de g con
+  la cota del redondeo f16 de las señales. Pendiente de CPU y de placa.
+- [ ] La fase `costo` de `vivo_engine` no debe dejar filas de entrenamiento: hoy
+  sus casos cortos corren con la captura prendida y quedan en la carpeta del
+  arranque (16-12: 1.029 filas que el entrenador usó). Apagar la captura en las
+  configuraciones que no la miden, o marcarlas para que el entrenador las deje.
+- [ ] Próximo cambio del engine (aceptado, no ahora): `x` en f32 en la captura
+  (formato 3 del fragmento, +4.256 bytes por fila sobre 34.998) para que el control
+  de g del entrenador compare casi exacto; hoy la cota del redondeo f16 de `x`
+  llega a ~0,07 con una capa entrenada y el control es débil.
+- [ ] `--retomar` (fila 79, opción desactivada por defecto): el entrenador escribe
+  `ultima.json` tras cada carga buena y al empezar la retoma si es posterior a la
+  marca de cero (sha256; si falla, fila y sigue en cero). Commit aparte.
+- [x] A confirmar por el dueño (16-12), resuelto por él el mismo día (fila 78):
+  `test_decisiones_q4.py` fallaba por (1) opciones `VLLM_Q4_VIVO_*` de la rama sin
+  llave en el embudo → excepciones con fecha; (2) la guarda del código congelado
+  aplicada a la rama de desarrollo → `sin_aplicar_en: borrador-vivo` (vuelve a
+  aplicar al fusionar).
+- [ ] Entrenar sobre la capa anterior (tipo RSI, dueño 16-12) contra rehacer de
+  cero con todos los datos: comparar las dos formas en los ciclos siguientes.
+- [ ] Revisión externa del código nuevo y sus mejoras (orden del dueño del 16-12).
+- [ ] Plan de placa (6 corridas, ~21 min): pruebas de kernel en la placa; `bajar` +
+  `subir` con la opción apagada; huellas apagada = mismos bits; `subir --corrector`;
+  huellas + `tasas` (ranura 0 = mismos bits, costo de la captura); entrenador en vivo
+  + `tasas`.
+- [ ] Fila de la corrida 6: tiempo del paso en que entra un cambio de ranura contra
+  la mediana de los vecinos, con N cambios seguidos (no escrita todavía).
+- [ ] Aceptación de la capa a Prometheus: los datos están en `/vivo/estado`
+  `corrector`; `metricas.py` es de otro agente.
+- [ ] A confirmar por el dueño (16-12, pruebas de la memoria que nunca habían
+  corrido, cambiadas para que pasen): `test_memoria_listas_por_tramo` espera
+  `abiertos[0] == 1` (antes 0: la ranura 2 sigue abierta);
+  `test_memoria_kernels_interprete` compara `empujar` con rtol/atol 1e-5 (antes rtol
+  1e-6, atol 0; la fila publica la diferencia máxima real);
+  `test_memoria_corr_y_pares_interprete` ya no exige `cuentas[..., 8] > 0`
+  (`borrador_por_beta` no sale con esa semilla).
+- [ ] A revisar por el dueño (16-12): los casos LARGOS de `vivo_engine memoria`
+  (`modulo`, `archivo`, `razonar`; 13–26 mil tokens de entrada, 3.000 de salida) no
+  repiten huellas entre pasadas del mismo código en el mismo engine, desde antes de
+  esta noche: `datos/t/vivo_engine/avance_memoria.log:985` (15-12, `hoy` contra
+  `con`: 4 de 6) y `:1023-1025` (15-12, fase `beta`: `modulo` primera ≠ segunda en
+  frío); el 16-12 tres pasadas seguidas de `--fase neutro` (casos largos) no
+  repiten entre sí (1 a 3 de 6 iguales). Hipótesis sin verificar: la caché de
+  prefijos con distinto largo de acierto cambia el prellenado y los bits. No se
+  usan más para comparar bits; la prueba de mismos bits va con `--fase neutro
+  --casos cortos` (los cortos del 15-12 sí repetían, 8 de 8).
+
+## DFlash2-plus: capa correctora, lo medido el 2026-12-16 y lo pendiente (sin decisiones nuevas)
+
+Carpetas bajo `datos/t/borrador_vivo/corrector_vivo_pesos/`. Ganancia = aceptación
+esperada con la capa servida − en cero, en la placa (`--contrastar`, IC95 por
+pedido, fila «todos»).
+
+Medido:
+- Ganancia en la placa por corrida: v19 +0,029 [+0,021, +0,038] (`contraste_vivo1`);
+  v33 +0,048 [+0,016, +0,081], intervalo ancho (`contraste_cola1`); v42 +0,028
+  [+0,016, +0,040] (`contraste_norm1`); sin puesto entre los 16 (fila 80), v1
+  +0,017 [+0,013, +0,020] (`contraste_162308`) y v18 / v19 / v22 +0,030 / +0,033 /
+  +0,0265 (`contraste-1359`; v22 +0,0265 [+0,024, +0,029], 65 pedidos). Sacar el
+  puesto no costó ganancia.
+- Lo que no movió la aceptación: el estado (A y a saturados y en escala); la cola
+  r+1 / r+2 (+0,002–0,003 en algunos ciclos); tope 6 contra 3; la derivada por el
+  filtro (GF − G0 entre −0,007 y −0,018 en los 29 ciclos de `20261216-132810` y
+  `20261216-135930`, y por debajo también en la placa); la derivada por el tope (GT
+  − G0 ≈ 0, `20261216-135930`); la mezcla (≈ 0, `20261216-132810`); las señales
+  N1…N5 fuera de línea: 17+N − 17 = +0,0046 [+0,0036, +0,0056] (`nuevas-162308-cero`,
+  240.200 posiciones, 38 pedidos apartados; sin capa 0,6818, 17 − cero +0,0249).
+- Techos (`filtro_capa_hoy`, `filtro_162308`): libre ≈ 0,90–0,91; con el conjunto
+  filtrado fijo ≈ 0,81–0,82; sin capa ≈ 0,66–0,68; 9,3–9,5 puntos de p en
+  candidatos filtrados; subida para que entre el filtrado de mayor p, p50
+  0,22–0,24 topes.
+
+Pendiente:
+- [x] Camino por memoria de `largo` retirado (16-12, versión 3 de las señales: j ≥ 2
+  solo con prev, un lanzamiento de `senales_prev_kernel` por paso; fila 80), sobre
+  4275a87e27: `test_vivo_corrector_placa.py` 11 passed; `vivo_engine memoria --fase
+  costo`: todo +0,15 ms contra «nada» (12,30 contra 12,15), sin captura +0,13, sin
+  captura ni anotar +0,10, captura 1 de 8 +0,18; huellas iguales en las 8. Bajo la
+  cota de 0,2 ms de la fila 77.
+- [ ] La primera carga con apartado «final de cada pedido» sobrestima ≈ 0,025
+  (v18: +0,054 estimado contra +0,030 en la placa; v19 y v22, ≈ +0,056 / +0,058
+  acumulado contra +0,033 / +0,0265). En el código (16-12): ese apartado solo sin
+  capa en servicio, con la estimación marcada provisional en la fila; con capa en
+  servicio, siempre pedidos enteros. Falta verlo en una corrida de placa.
+- [ ] El engine escribe al arrancar la versión de las señales, cuántas son y la
+  entrada de la capa (código del 16-12): falta verla en el registro de un arranque.
+- [ ] `--nuevas`: las filas de la línea base sin capa no tienen prueba de CPU.
+- Reentrenar el DFlash2 con la captura de uso real (lp de las 7 posiciones):
+  descartado por el dueño el 16-12.
+
+## DFlash2-plus: lo medido el 2026-12-16 a la tarde (sin decisiones nuevas)
+
+Carpetas bajo `datos/t/borrador_vivo/corrector_vivo_pesos/` salvo que se diga otra.
+
+- Costo de la capa sin camino por memoria (`largo` en j ≥ 2 solo con prev, señales
+  versión 3), sobre 4275a87e27: todo +0,15 ms por paso contra «nada» (12,30 contra
+  12,15), sin captura +0,13, sin captura ni anotar +0,10, captura 1 de 8 +0,18;
+  huellas iguales en las 8 (`vivo_engine memoria --fase costo`, registro
+  `datos/t/estado/vivo_engine memoria-959024.json`). Bajo la cota de 0,2 ms.
+- Sesión con el empujón (β 1/1/2, `beta_pares` 2; tres sesiones de opencode y
+  entrenador de 12 minutos sobre a420b7ed25; captura
+  `corrector_vivo/20261216-183226`, entrenador `20261216-153649`): `--contrastar`
+  (`contraste-empujon`) con v0 real 0,6959; ganancia contra cero v1 +0,0116 [+0,0084,
+  +0,0148], v5 +0,0225 [+0,0107, +0,0343], v8 +0,0246 [+0,0184, +0,0308].
+  `--empujon` (`empujon-183226`, 4665ec02b9): empujón solo +0,0069, empujón con la
+  capa +0,0038, los dos +0,0235. Limitación: los 16 candidatos son los elegidos con
+  el empujón (sin él otros podrían haber entrado; la fila da la cota) y β y
+  `beta_pares` van por argumento (la captura no los trae).
+- `--palancas` (`palancas-162308`, captura de la versión 2): P1 `largo` en j ≥ 2
+  +0,0019 [+0,0007, +0,0032]; P2 con 1/2/3 candidatos verificados 0,6951 / 0,7642 /
+  0,7840 (todos de la q del engine) y 0,6951 / 0,7845 / 0,8232 (siguientes de la q
+  sin filtrar), 64,4 % de las posiciones con un solo candidato con q > 0; P3 mejor
+  top_p 0,9, +0,0030; P4 λ 0,5 +0,024 con variación total 0,024 (no exacta).
+- 4 contra 8 filas por paso (sin la capa, casos cortos, mismas semillas;
+  `datos/t/vivo_engine/memoria_neutro_cortos_20261216-194126.json` y `-194207` con
+  `--tokens 3`, `-194522` y `-194613` con `--tokens 7`): 9,18 / 9,21 ms por paso
+  (2,281 aceptados, ~357 tok/s) contra 12,06 / 12,06 ms (3,701 aceptados, 389
+  tok/s): +2,86 ms (+31 %), borrador y verificación juntos (el DFlash2 procesa
+  1 + tokens posiciones; el perfil guardado del 08-12 da 1,38 ms de borrador sobre
+  10,74 con 7, solo para 7). 16 filas hoy no corren: el borrador tiene bloque de 8
+  (7 posiciones), SK-71 y SK-59 van de 1 a 8 filas (error al cargar con más) y el
+  árbol está sin cablear (etapa 2). Por la extrapolación, un árbol de 16 filas no
+  paga (la cota era menos de ~10 % sobre 8). SK-81 suelta: 39,5 → 60,9 µs de 8 a 16
+  filas (`datos/t/tiempos/tiempos.tsv`, 07-12).
+- Reentrenar el DFlash2: descartado por el dueño el 16-12.
+- Pruebas de CPU de 4275a87e27 y 4665ec02b9 escritas y sin correr, por orden del
+  dueño (a420b7ed25, solo `tools/` y documentos, no trae pruebas nuevas).
+
+## DFlash2-plus: la pérdida de la capa con el árbol (17-12, anotado, sin hacer)
+
+La pérdida de la capa mide la aceptación de la cadena (un candidato por posición:
+Σ min(p, q) del recorrido). Con el árbol (DECISIONES 84), en los nodos con hoja lo
+que importa es que la verdad esté entre los dos primeros (el elegido y la hoja). Es
+la mejora siguiente; se decide con los contadores de la línea `[Q4 VIVO ARBOL]`
+(hojas evaluadas y aceptadas según la capa cambie o no los dos primeros, y puesto
+del emitido entre los 16 con los puntajes corregidos y con los crudos).
+
+Primera medida (cb6060c88f, capa en cero, corrida del modelo con `--vivo-corrector`
+y el árbol, 17-12): de 6293 posiciones del camino, el emitido está primero en 4310
+(68,5 %), segundo en 646 (10,3 %) y fuera de los dos en 1337 (21,2 %). La hoja solo
+puede rescatar ese 10,3 %; el 21,2 % es donde la capa tiene que subir la verdad.
+
+## DFlash2-plus: pendientes del 17-12 a la noche (anotados, sin decisiones nuevas)
+
+**4 contra 7 posiciones del borrador (medido en cadena, decisión del dueño
+pendiente).** `pruebas_q4.py --tokens N` (393d1090b9); filas de las 21:16:11 (7
+tokens) y la de `--tokens 4 --igual-que "2026-12-17 21:16:11"`. ms por paso 9,6 →
+8,6; tok/s prosa +4,8 %, código −4,7 %, función −8,3 %, presupuesto −6,8 %; tok/paso
+más bajo en todos los casos. El caso con sorteo no es comparable: con 1 + 4 = 5 filas
+por pedido SK-103 no entra (`FILAS_MIN = 8`, `topk_sk103_q4.py:93`; `en_alcance`
+pide ≥ 8 filas) y el lote va al top-k de upstream. El 10k greedy cambió de texto en el
+token 16 (874 con 7, 494 con 4; la de 7 es igual byte a byte a una corrida anterior):
+sin explicar (la hipótesis de la forma del lote, 5 contra 8 filas, no está probada).
+Recomendación del coordinador: no seguir por ahora.
+
+**En estudio con el revisor.** (1) Una tabla de valores (x, z) → Y, o el error
+pasado por token literal, como entrada de la capa. (2) La ecuación de entrenamiento
+con el árbol (ver la sección anterior).
+
+**Pendiente C4.** Dejar de mantener `veces3` y `corr3` en la memoria de la capa (las
+señales de la versión 4 no los leen; DECISIONES 90).
+
+## DFlash2-plus: pendientes del 18-12
+
+**Lo que estima el entrenador contra lo que cuentan los contadores (lo primero).** En
+el ciclo cerrado del 18-12 (captura `20261218-014616`, empujón puesto, DECISIONES 93
+y 94) el entrenador cargó la candidata 4 con +0,0111 [+0,0087, +0,0136] apareado (31
+pedidos), pero por `[Q4 VIVO TRAMO]` la capa en servicio queda debajo de la base sin
+capa: pensamiento v0 2,817 → v4 2,785, respuesta 3,183 → 3,155, herramienta 6,995 →
+6,941; neto del entrenador contra la v0 pensamiento 0,6480 → 0,6468, respuesta
+0,7010 → 0,7034. A atacar: la ecuación del entrenador con la regla del bloque y el
+árbol (lo que acepta de verdad el recorrido con hojas), no sum min(p, q) por
+posición.
+
+**`qw_prev` (señal de la versión siguiente, no entró en la 5).** La p que el Qwen4
+le dio al mismo token literal en la posición alineada de la cola del paso anterior
+(N5 de `corrector_nuevas.py`) y la marca «había cola para esta posición». Alineación
+sin árbol: en el paso t (ancla en L0 − 1, nb filas, ns muestreados) la fila i
+predice la posición L0 + i; en t + 1 la posición j predice L0 + ns + j, o sea la
+fila jt = ns + j del paso t, con cola si jt < nb (la fila vio el token rechazado en
+L0 + ns − 1: aproximada, como N5). Con el árbol, solo filas de cadena (mapeo de
+`arbol_vivo.pasos_rechazo`). Diferencia con N5: su indicador es «k estaba entre los
+16 anteriores»; el pedido es «había cola». Qué falta: la log p de los 16 candidatos
+en cada fila verificada (la cola incluida) hoy la calcula solo la captura liviana en
+el rango 0 (`control._rechazo_corrector` → `rechazo_lse/lp_kernel`, lse sobre el
+vocabulario entero); la señal tiene que ser igual en los dos rangos, así que hace
+falta en los dos y en cada paso, más guardar por ranura `cand`, `lp`, `ns` y `nb`
+del paso anterior. Primero, solo lectura: si el verificador de upstream ya deja por
+fila el lse o la log p en los dos rangos (`_compute_local_logits_stats_kernel`,
+`_compute_cumulative_log_p_kernel`).
+
+18-12: hecho en código como versión 6 de las señales (DECISIONES fila 95:
+`qw_prev`, `qw_prev_hay`, `qw_top`; `qwprev.py`, en todos los rangos, sin la
+copia). Falta: pruebas de placa, engine arriba con la capa y carga en vivo con
+`/vivo/estado` → fila `qwprev rangos ok`, y la ablación (t) sobre la captura v6.

@@ -515,16 +515,17 @@ def compactar_kernel(idx_mapping, camino, nacc, filas_cinta, camino_cinta, ocult
     if _k_comp is None:
         @triton.jit
         def _k(idx_map, cam, s_cam, nacc, filas, s_fil, cam_cinta, s_cc, oc_ptrs, oc_strides,
-               kv_addrs, slot_map, N_OC, T: tl.constexpr, TM: tl.constexpr, D: tl.constexpr,
-               NH: tl.constexpr, BS: tl.constexpr, BLK: tl.constexpr, QD: tl.constexpr,
+               kv_addrs, slot_map, N_OC, T: tl.constexpr, TM: tl.constexpr, TM_P2: tl.constexpr,
+               D: tl.constexpr, NH: tl.constexpr, BS: tl.constexpr, BLK: tl.constexpr, QD: tl.constexpr,
                BD: tl.constexpr, BK: tl.constexpr, BE: tl.constexpr, FP16: tl.constexpr):
             r, lay = tl.program_id(0), tl.program_id(1)
             nj = tl.load(nacc + r).to(tl.int64) - 1
             if lay == 0:      # las filas de cinta del camino, una sola vez por pedido
                 ri = tl.load(idx_map + r).to(tl.int64)
-                af = tl.arange(0, TM)
-                fl = tl.load(filas + r * s_fil + af)
-                tl.store(cam_cinta + (ri + 1) * s_cc + af, fl)
+                af = tl.arange(0, TM_P2)
+                m_af = af < TM
+                fl = tl.load(filas + r * s_fil + af, mask=m_af, other=0)
+                tl.store(cam_cinta + (ri + 1) * s_cc + af, fl, mask=m_af)
             if nj <= 0:
                 return
             if lay < N_OC:                                   # estados ocultos: fila entera
@@ -583,7 +584,8 @@ def compactar_kernel(idx_mapping, camino, nacc, filas_cinta, camino_cinta, ocult
     _k_comp[(num_reqs, n_oc + kv_addrs.shape[0])](
         idx_mapping, camino, camino.stride(0), nacc, filas_cinta, filas_cinta.stride(0),
         camino_cinta, camino_cinta.stride(0), ptrs, strs, kv_addrs, slot_map, n_oc,
-        T=T, TM=camino_cinta.shape[1], D=D, NH=NH, BS=BS, BLK=BLK, QD=256,
+        T=T, TM=camino_cinta.shape[1], TM_P2=triton.next_power_of_2(camino_cinta.shape[1]),
+        D=D, NH=NH, BS=BS, BLK=BLK, QD=256,
         BD=1024, BK=triton.next_power_of_2(NH * 256), BE=triton.next_power_of_2(NH * 4),
         FP16=True, num_warps=4)
 

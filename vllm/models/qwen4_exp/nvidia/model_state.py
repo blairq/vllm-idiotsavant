@@ -66,8 +66,10 @@ class Qwen4ExpModelState(MambaHybridModelState):
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         # [Q4 BORRADOR MUESTREO] the DFlash2 draft walk with the request's penalties
         # and filters; called after the sampler is built and before the draft graphs
-        # are captured. Off: nothing installed.
-        if envs.VLLM_Q4_BORRADOR_PENAL or envs.VLLM_Q4_BORRADOR_FILTROS:
+        # are captured. Off: nothing installed. [Q4 vivo] the borrador vivo needs
+        # the walk for its per-request tau.
+        if (envs.VLLM_Q4_BORRADOR_PENAL or envs.VLLM_Q4_BORRADOR_FILTROS
+                or envs.VLLM_Q4_VIVO):
             from vllm.idiotsavant import borrador_muestreo_q4
 
             borrador_muestreo_q4.install(sampler, self.vllm_config)

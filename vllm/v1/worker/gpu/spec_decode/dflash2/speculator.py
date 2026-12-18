@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.idiotsavant import dcoco as _g178  # [PN178: corrector DCOCO del borrador]
 from vllm.idiotsavant import huellas_q4 as _hq4  # [diag huellas]
 from vllm.idiotsavant.es_qwen4 import es_qwen4 as _es_q4  # [Q4 borrador W8]
+from vllm.idiotsavant.vivo import control as _vivo  # [Q4 vivo]
 
 
 @triton.jit
@@ -132,10 +133,12 @@ class DFlash2Speculator(DFlashSpeculator):
         self._cached_candidate_ids = torch.zeros(
             self._selector_scores.shape, dtype=torch.int64, device=device
         )
+        if _vivo.ACTIVO:  # [Q4 vivo] buffers fijos para sacar estado y puntajes
+            _vivo.preparar_borrador(self)
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
-        if _es_q4(self.vllm_config.model_config):  # [Q4 borrador W8] 27B: nada
+        if _es_q4(self.vllm_config.model_config) or _vivo.ACTIVO:  # [Q4 borrador W8 / vivo cabeza]
             from vllm.idiotsavant import borrador_w8_q4
 
             borrador_w8_q4.preparar(self)
@@ -208,6 +211,14 @@ class DFlash2Speculator(DFlashSpeculator):
         hidden_states = last_hidden_states[self.sample_indices[:num_sample]].view(
             num_reqs, self.num_speculative_steps, -1
         )
+        if _vivo.ACTIVO:  # [Q4 vivo] estado final antes del adaptador (en el grafo)
+            _vivo.copiar_estado(self, hidden_states, num_reqs)
+            # [Q4 vivo] capa dinamica por pedido (alfa 0 o ranura 0: h sin cambio)
+            hidden_states = _vivo.adaptar(self, hidden_states, num_reqs)
+        anchor_token_ids = self.input_buffers.input_ids[self._anchor_indices[:num_reqs]]
+        cab_i8 = getattr(self, "_q4_cabeza", None)
+        if cab_i8 is not None:  # [Q4 vivo] ancla por pedido para la capa int8 (en el grafo)
+            cab_i8.fijar_contexto(anchor_token_ids)
         with _hq4.como_borrador():  # [diag huellas] el lm_head aca es del borrador
             candidate_ids, unary_logits = self.model.compute_candidates(
                 hidden_states.flatten(0, 1)
@@ -218,7 +229,6 @@ class DFlash2Speculator(DFlashSpeculator):
             num_reqs, self.num_speculative_steps, self.selector_top_k
         )
         unary_logits = unary_logits.view_as(candidate_ids)
-        anchor_token_ids = self.input_buffers.input_ids[self._anchor_indices[:num_reqs]]
         scores = self.model.model.candidate_selector(
             candidate_ids,
             unary_logits,
@@ -227,6 +237,8 @@ class DFlash2Speculator(DFlashSpeculator):
         )
         scores = _g178.corregir(self.model.model, scores, candidate_ids, unary_logits,  # [PN178: corrector DCOCO del borrador]
                                 hidden_states)
+        if _vivo.ACTIVO:  # [Q4 vivo] candidatos y puntajes (en el grafo)
+            _vivo.copiar_puntajes(self, candidate_ids, unary_logits, scores, num_reqs)
         self._sample_path(candidate_ids, scores, num_reqs)
         if self.draft_logits is not None:
             self._cache_draft_logits(candidate_ids, num_sample)

@@ -113,6 +113,9 @@ class StepTimingCollector:
 
 
 class AsyncOutput(AsyncModelRunnerOutput):
+    # [Q4 vivo] se llama con la salida ya copiada (vllm/idiotsavant/vivo/control.py)
+    al_salir = None
+
     def __init__(
         self,
         model_runner_output: ModelRunnerOutput,
@@ -203,6 +206,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 f"Mask: {mask.cpu().tolist()}"
             )
 
+        if self.al_salir is not None:  # [Q4 vivo]
+            self.al_salir(self.model_runner_output)
         return self.model_runner_output
 
 

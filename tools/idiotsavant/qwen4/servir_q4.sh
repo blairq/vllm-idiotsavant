@@ -42,7 +42,7 @@ case $modo in
     # Sin la variable, el spec de siempre.
     muestreo=""
     [ -n "${BORRADOR_MUESTREO:-}" ] && muestreo=",\"draft_sample_method\":\"$BORRADOR_MUESTREO\""
-    spec=(--speculative-config "{\"method\":\"dflash\",\"model\":\"${BORRADOR:-$D/q4-dflash2}\",\"num_speculative_tokens\":${Q4_NUM_SPEC_TOKENS:-7},\"rejection_sample_method\":\"block\"$muestreo}")
+    spec=(--speculative-config "{\"method\":\"dflash\",\"model\":\"${BORRADOR:-/home/usuario/Proyectos/hf/qwen4-35b-a3b-idiotsavant/dflash2}\",\"num_speculative_tokens\":${Q4_NUM_SPEC_TOKENS:-7},\"rejection_sample_method\":\"block\"$muestreo}")
     ;;
   *) echo "modo: base | mtpN | dflash" >&2; exit 2 ;;
 esac

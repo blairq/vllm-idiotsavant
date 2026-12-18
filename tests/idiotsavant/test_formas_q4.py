@@ -31,9 +31,10 @@ SERVIR = RAIZ / "tools/idiotsavant/qwen4/servir_q4.sh"
 CANDIDATO = RAIZ.parents[1] / "datos/q4-w4r368/config.json"
 
 # los kernels con cabecera obligatoria (los del Qwen4 desde SK-70)
-CON_CABECERA = ("sk70_gdn_decode1.cu", "sk71_gdn_verif.cu")
+CON_CABECERA = ("sk70_gdn_decode1.cu", "sk71_gdn_verif.cu", "sk97_gdn_arbol.cu")
 # en que modo de servir se puede prender cada uno
-SIRVE = {"sk70_gdn_decode1": {"base"}, "sk71_gdn_verif": {"base", "dflash"}}
+SIRVE = {"sk70_gdn_decode1": {"base"}, "sk71_gdn_verif": {"base", "dflash"},
+         "sk97_gdn_arbol": {"base", "dflash"}}
 
 
 def cabeceras():

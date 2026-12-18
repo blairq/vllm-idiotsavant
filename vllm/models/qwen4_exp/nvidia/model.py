@@ -353,6 +353,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         tap: list[torch.Tensor] | None = None,  # [PN179: taps del borrador]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         attn_hc = self.attn_hyper_connection
+        if self.layer_idx == 0 and _volcado.HUELLAS:  # [diag huellas] la entrada
+            torch.ops.vllm.q4_huella(hidden_states, 0, "entrada", self.q4_testigo)
         if self.ple is not None:
             # PLE adds directly to the multi-stream state, so pending HC state
             # must be materialized before the addition.
@@ -400,6 +402,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.q4_ar_att:  # [Q4 AR att] o_proj / out_proj con reduce_results=False
             from vllm.idiotsavant import placas_q4
 
+            if _volcado.HUELLAS:  # [diag huellas] la parte de este rango, sin sumar
+                torch.ops.vllm.q4_huella(attn_out, self.layer_idx, "att_pre",
+                                         self.q4_testigo)
             attn_out = placas_q4.suma_att(attn_out)
         _volcado.marcar(self, self.layer_idx, "att", attn_out)
 

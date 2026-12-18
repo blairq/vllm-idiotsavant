@@ -487,6 +487,18 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             vllm_config, labelnames, per_engine_labelvalues
         )
 
+        # [Q4 vivo] metricas del borrador vivo (solo con VLLM_Q4_VIVO=1)
+        self.vivo_prom = None
+        if envs.VLLM_Q4_VIVO:
+            from vllm.idiotsavant.vivo import metricas as _vivo_metricas
+
+            spec = vllm_config.speculative_config
+            self.vivo_prom = _vivo_metricas.instalar_prom(
+                self._gauge_cls,
+                self._counter_cls,
+                spec.num_speculative_tokens if spec is not None else 0,
+            )
+
         #
         # Scheduler state
         #
@@ -1150,6 +1162,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             if scheduler_stats.perf_stats is not None:
                 self.perf_metrics_prom.observe(scheduler_stats.perf_stats, engine_idx)
 
+            if self.vivo_prom is not None and scheduler_stats.vivo_stats is not None:
+                self.vivo_prom.observar(scheduler_stats.vivo_stats)  # [Q4 vivo]
+
             if (
                 self.kv_cache_metrics_enabled
                 and scheduler_stats.kv_cache_eviction_events
@@ -1217,6 +1232,11 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.histogram_time_to_first_token[engine_idx].observe(ttft)
         for itl in iteration_stats.inter_token_latencies_iter:
             self.histogram_inter_token_latency[engine_idx].observe(itl)
+
+        if self.vivo_prom is not None and iteration_stats.finished_requests:
+            from vllm.idiotsavant.vivo import corrida as _vivo_corrida  # [Q4 vivo]
+
+            _vivo_corrida.registro_api().terminados(iteration_stats.finished_requests)
 
         for finished_request in iteration_stats.finished_requests:
             self.counter_request_success[finished_request.finish_reason][

@@ -820,7 +820,11 @@ torch::stable::Tensor marlin_gemm(
   torch::stable::Tensor c_tmp;
   if (use_fp32_reduce) {
     int max_m_block_size = (size_m + 16 - 1) / 16 * 16;
-    max_m_block_size = min(max_m_block_size, 64);
+    // Debe coincidir con marlin_mm: para 64 < size_m <= MARLIN_TOPE_M_HASTA se usa
+    // thread_m_blocks hasta MARLIN_TOPE_M (p. ej. 5 -> 80 filas). Clavar 64 aca hacia
+    // que C_tmp desbordara 25% cuando size_m cae en (64, 80] (como M=77 en profile_run).
+    int max_tmb = (size_m > 64 && size_m <= MARLIN_TOPE_M_HASTA) ? MARLIN_TOPE_M : 4;
+    max_m_block_size = min(max_m_block_size, max_tmb * 16);
     // sms * MAX_BLOQUES_POR_SM y no sms a secas: cada BLOQUE escribe su parcial aca, y el grid
     // es sms * blocks_per_sm. Dimensionarlo con sms era la causa del illegal memory access al
     // subir blocks_per_sm — los bloques de arriba escribian fuera.

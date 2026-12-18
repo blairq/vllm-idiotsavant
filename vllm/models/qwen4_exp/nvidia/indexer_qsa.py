@@ -121,6 +121,13 @@ class QSAIndexer(nn.Module):
         self.token_topk = int(config.indexer_budget)
         self.compress_ratio = int(config.indexer_compress_ratio)
         self.rotary_emb = rotary_emb
+        from vllm.idiotsavant import arbol_q4
+
+        self.arbol_q4 = arbol_q4.activo()  # [arbol del Qwen4] VLLM_Q4_ARBOL
+        if self.arbol_q4:  # su expansion se calienta al reservar el arbol
+            from vllm.idiotsavant import qsa_arbol_q4
+
+            qsa_arbol_q4.anotar(self.compress_ratio, self.token_topk)
         self.use_fused_pre_indexer = _supports_fused_pre_indexer(
             rotary_emb,
             self.index_head_dim,
@@ -362,12 +369,20 @@ class QSAIndexer(nn.Module):
             self.token_topk,
             self.compress_ratio,
             out,
+            propio=_propio_arbol(q) if self.arbol_q4 else None,
         )
         if _volcado.ACTIVO:  # [Q4 volcado] corre dentro del op opaco de QSA
             _volcado.registrar(self.layer_id, "qsa_ids", elegidos)
         if _volcado.HUELLAS:  # [diag huellas por capa]
             _volcado.huella(self.layer_id, "qsa_ids", elegidos)
         return elegidos
+
+
+def _propio_arbol(q: torch.Tensor) -> torch.Tensor | None:
+    """[arbol del Qwen4] La ranura propia de cada fila (solo con VLLM_Q4_ARBOL)."""
+    from vllm.idiotsavant import arbol_q4
+
+    return arbol_q4.propio_qsa(q.device, q.shape[0])
 
 
 __all__ = ["QSAIndexer", "apply_qsa_rope"]
