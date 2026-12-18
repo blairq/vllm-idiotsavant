@@ -487,6 +487,12 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
             raise SystemExit("la copia no quedo igual en todos los rangos")
     if getattr(a, "lista", None):
         poner_empujon(p, k=clave(), a=a, motivo="vivo_engine subir")
+    else:
+        # sin --lista: que quede a la vista que se corre sin empujon
+        ok_e, fila_e = fila_empujon_apagado(http("/vivo/estado", clave()))
+        p.anotar(fila_e)
+        if not ok_e:
+            raise SystemExit("el empujon no quedo apagado")
 
 
 def seguir(a: argparse.Namespace, p: Panel) -> None:
@@ -809,6 +815,30 @@ def fila_empujon(est: dict) -> str:
             f"{json.dumps(est.get('n_tramo'))} forma "
             f"{json.dumps(est.get('forma_tramo'))} (pares instalados "
             f"{est.get('pares_n', (est.get('memoria') or {}).get('pares_n'))})")
+
+
+def fila_empujon_apagado(est: dict) -> tuple[bool, str]:
+    """(ok, fila) de ``subir`` sin ``--lista``: el empujon tiene que estar apagado,
+    leido de ``/vivo/estado`` (beta 0 y ``beta_pares`` 0 en todos los tramos y
+    posiciones). MAL si no esta en cero o si con la memoria no se puede leer."""
+    beta = est.get("beta_tramo")
+    bp = est.get("beta_pares_tramo")
+    pares = est.get("pares_n", (est.get("memoria") or {}).get("pares_n"))
+    texto_pares = f"pares instalados {pares}" if pares else "pares apagados"
+    if beta is None and bp is None:
+        if est.get("memoria") is None:
+            return True, ("empujon      ok  apagado: sin la memoria corta (nada que "
+                          "empujar; leido de /vivo/estado)")
+        return False, ("empujon      MAL con la memoria y sin beta_tramo ni "
+                       "beta_pares_tramo en /vivo/estado")
+    planos = [float(x) for t in (beta or []) for x in t] + [float(x) for x in bp or []]
+    if beta is None or bp is None or any(x != 0.0 for x in planos):
+        return False, ("empujon      MAL no esta apagado (sin --lista): "
+                       + fila_empujon(est))
+    pos = len(beta[0]) if beta else 0
+    return True, (f"empujon      ok  apagado: beta 0 en {len(beta)} tramos x {pos} "
+                  f"posiciones, beta_pares 0 en {len(bp)} tramos ({texto_pares}; "
+                  "leido de /vivo/estado)")
 
 
 def revisar_empujon(a: argparse.Namespace) -> None:

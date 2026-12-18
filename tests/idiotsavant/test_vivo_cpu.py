@@ -3250,6 +3250,34 @@ def test_vivo_engine_empujon_queda_puesto(monkeypatch, recorta):
          + ("beta_pares recortado da MAL" if recorta else "fila ok con /vivo/estado"))
 
 
+def test_vivo_engine_subir_sin_lista_empujon_apagado():
+    """``subir`` sin ``--lista``: la fila ``empujon`` lee ``/vivo/estado`` y da ok
+    solo con beta 0 y ``beta_pares`` 0 en todo; MAL si algo quedo puesto o si con la
+    memoria faltan las tablas; sin la memoria, ok (nada que empujar)."""
+    import vivo_engine as ve
+
+    P = 7
+    est = {"beta_tramo": [[0.0] * P for _ in range(3)], "beta_pares_tramo": [0.0] * 3,
+           "n_tramo": [512] * 3, "forma_tramo": ["plana"] * 3, "pares_n": 0,
+           "memoria": {}}
+    ok, f = ve.fila_empujon_apagado(est)
+    assert ok and f == ("empujon      ok  apagado: beta 0 en 3 tramos x 7 posiciones, "
+                        "beta_pares 0 en 3 tramos (pares apagados; leido de "
+                        "/vivo/estado)"), f
+    assert "pares instalados 4096" in ve.fila_empujon_apagado(
+        {**est, "pares_n": 4096})[1]
+    puesto = {**est, "beta_tramo": [[0.0] * P, [0.0] * P, [0.0] * (P - 1) + [2.0]]}
+    for malo in (puesto, {**est, "beta_pares_tramo": [0.0, 2.0, 0.0]},
+                 {**est, "beta_tramo": None, "beta_pares_tramo": None},
+                 {**est, "beta_pares_tramo": None}):
+        ok, f = ve.fila_empujon_apagado(malo)
+        assert not ok and f.startswith("empujon      MAL"), f
+    ok, f = ve.fila_empujon_apagado({"memoria": None})
+    assert ok and "sin la memoria" in f
+    fila("vivo empujon apagado ok  fila de subir sin --lista: ok en cero, MAL "
+         "puesto o ilegible")
+
+
 def test_vivo_engine_carga_con_presupuesto(monkeypatch):
     """``carga --presupuesto``: cada pedido lleva solo ``thinking_token_budget`` en
     rotacion (sin valores, 4096/8192/16384/24576) y la fila cuenta cuantos; sin la
