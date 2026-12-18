@@ -2113,16 +2113,23 @@ from vivo import corrector_ablacion as CA  # noqa: E402
 def test_ablation_columns_and_filtered_signal(tmp_path):
     """A variant zeroes exactly its columns (copy); the extra column of (j) is
     max(log q, -30) / 10 of the draft q after penalties and filters, and 1 where the
-    candidate survives them (top_k 4: 4 survive)."""
+    candidate survives them (top_k 4: 4 survive). A variant naming a signal this
+    version does not carry is skipped, as ``ablacion`` does (``faltan_senales``)."""
     fr = _fragment(60, 5, True, 0)
     fr["x"][..., :] = 0.25
     fr["meta"]["top_k"] = 4
     pos, _ = _pos(tmp_path, fr)
+    salteadas = []
     for clave, _n, cero, _e in CA.VARIANTES:
+        if CV.faltan_senales(cero):
+            salteadas.append(clave)
+            continue
         x = CA.sin_columnas(pos, cero)["x"]
         quita = np.isin(np.arange(FMT.D), [FMT.SENALES_VIVO.index(c) for c in cero])
         assert not x[..., quita].any(), clave
         assert (x[..., ~quita] == 0.25).all(), clave
+    # with the 17 signals of version 3, only (s) names signals it does not carry
+    assert salteadas == ["s"]
     assert (pos["x"] == 0.25).all()
     xn = CA.columnas_filtradas(pos)
     lq = CV.log_q(pos, np.zeros((len(pos["p"]), K), np.float32))

@@ -1145,7 +1145,9 @@ def test_empujon_aplicado_fila_93():
     """Fila 93 (18-12): el empujon lo pone la herramienta (``subir --lista ...
     --beta-lista ... --beta-pares ...`` y el modo ``empujon``) y queda puesto; sin
     ``--lista`` no se manda nada y los valores por defecto del engine siguen en 0
-    (fila 75); ``carga`` dice con que beta corrio."""
+    (fila 75); ``carga`` dice con que beta corrio. Desde el 17-12 a las 23:05 (orden
+    del dueno) queda apagado en el engine de prueba: ``subir`` sin ``--lista`` lo
+    muestra leido de ``/vivo/estado`` y corta si no esta en cero."""
     ve = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo_engine.py").read_text()
     assert 'ap.add_argument("--lista", type=int,' in ve
     assert 'ap.add_argument("--beta-lista", default="0,0,0",' in ve
@@ -1161,6 +1163,12 @@ def test_empujon_aplicado_fila_93():
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 93 |")]
     assert fila and "falto sumar el empujon de tokens" in fila[0]
     assert "fila 75" in fila[0] and "d12838998b" in fila[0]
+    # 17-12 23:05, orden del dueno: disponible y APAGADO en el engine de prueba
+    # mientras se trabaja la capa; subir sin --lista lo muestra leido del estado
+    assert "saca el empujon del test" in fila[0] and "APAGADO" in fila[0]
+    assert "fila_empujon_apagado(http(" in sub
+    apag = _cuerpo(ve, "fila_empujon_apagado")
+    assert "MAL no esta apagado" in apag and "empujon      ok  apagado" in apag
 
 
 def test_senales_v5_copia_fila_94():
