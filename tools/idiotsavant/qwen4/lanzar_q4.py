@@ -301,6 +301,10 @@ HERRAMIENTAS: dict[str, Herramienta] = {
                                        "int8 de la cabeza del borrador (CPU; vueltas "
                                        "acotadas, carga por /vivo/cabeza sin cortar "
                                        "la generacion)"),
+    "vivo_tabla_vivo": Herramienta("vivo/tabla_r2_vivo.py", False,
+                                   "borrador vivo: entrenador en vivo de la tabla R2 "
+                                   "(CPU; vueltas cortas, carga por /vivo/tabla sin "
+                                   "cortar la generacion)"),
 }
 
 

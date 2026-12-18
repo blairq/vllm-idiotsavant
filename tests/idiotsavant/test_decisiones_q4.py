@@ -1320,3 +1320,9 @@ def test_cabeza_vivo_fila_98():
     """Fila 98 (18-12): la capa int8 de la cabeza entrenada en vivo; carga 3/5/10."""
     assert "CARGA_VIVO_MAX = 10 " in (RAIZ / "tools" / "idiotsavant" / "qwen4" /
                                       "vivo_engine.py").read_text()
+
+
+def test_tabla_r2_fila_99():
+    """Fila 99 (18-12): R2 en el engine, desactivada por defecto."""
+    assert '"VLLM_Q4_VIVO_TABLA": lambda: os.getenv("VLLM_Q4_VIVO_TABLA", "0")' in (
+        RAIZ / "vllm" / "envs.py").read_text()

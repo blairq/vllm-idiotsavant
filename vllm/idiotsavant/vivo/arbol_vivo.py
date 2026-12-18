@@ -583,7 +583,7 @@ def _puesto(punt: np.ndarray, k: np.ndarray) -> np.ndarray:
     return (punt > v).sum(1)
 
 
-def contar(filas: dict) -> dict:
+def contar(filas: dict, tabla_version: np.ndarray | None = None) -> dict:
     """Suma a los contadores por version de la capa las filas guardables de un
     bloque (con ``CAMPOS_ARBOL``) y devuelve los acumulados."""
     m = filas["meta"]
@@ -611,11 +611,20 @@ def contar(filas: dict) -> dict:
     acept_h = horig[rh, jh] == F.HOJA_BONO
     # 2: la hoja determinista con un solo candidato vivo (VLLM_Q4_ARBOL_HOJA_UNICA)
     unica_h = filas["hoja_eval"][rh, jh] == 2
+    # la version de cada fila: la de la correctora y, si estan, la de la capa int8
+    # de la cabeza (``cab_version``) y la de la tabla R2 (``tabla_version``, solo
+    # para contar: no va al disco); -1 sin esa capa
+    n_f = len(ns)
+    ver = np.stack([m["version"].astype(np.int64),
+                    np.asarray(filas.get("cab_version", np.full(n_f, -1)), np.int64),
+                    np.asarray(tabla_version if tabla_version is not None
+                               else np.full(n_f, -1), np.int64)], 1)
     with _candado:
-        for v, t in {(int(a), int(b)) for a, b in zip(m["version"], tramo,
-                                                      strict=True)}:
-            st = (m["version"] == v) & (tramo == t)
-            ct = _por_tramo[(v, t)]
+        for v0, v1, v2, t in {(int(a[0]), int(a[1]), int(a[2]), int(b))
+                              for a, b in zip(ver, tramo, strict=True)}:
+            st = ((ver[:, 0] == v0) & (ver[:, 1] == v1) & (ver[:, 2] == v2)
+                  & (tramo == t))
+            ct = _por_tramo[((v0, v1, v2), t)]
             ct["pasos"] += int(st.sum())
             ct["emitidos"] += int(ns[st].sum())
             for j in range(P):
@@ -693,6 +702,10 @@ def linea_tramo(pt: dict) -> str:
     partes = []
     for (v, t), c in sorted(pt.items()):
         p = max(c.get("pasos", 0), 1)
+        if isinstance(v, tuple):
+            # (correctora, capa int8 de la cabeza, tabla R2); -1 sin esa capa
+            v = (f"{v[0]}" + (f" int8 {v[1]}" if v[1] >= 0 else "")
+                 + (f" tabla {v[2]}" if v[2] >= 0 else ""))
         partes.append(
             f"version {v} {opciones.TRAMOS[t]}: pasos {c.get('pasos', 0)}, tok/paso "
             f"{c.get('emitidos', 0) / p:.3f}, aceptacion por posicion "

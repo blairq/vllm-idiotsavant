@@ -129,7 +129,10 @@ def del_worker(worker) -> dict:
         return {"rango": rango}
     mem = getattr(v, "mem", None)
     corr = getattr(v, "corr", None)
-    cab = getattr(v, "cabeza", None)
+    # con la capa int8 de la cabeza las metricas de la capa son las suyas (con la
+    # tabla R2 tambien instalada, la tabla se ve en sus filas); con la tabla R2
+    # sola, las de la tabla
+    cab = getattr(v, "cabeza", None) or getattr(v, "tabla", None)
     if cab is not None:
         # con la capa int8 de la cabeza del borrador (VLLM_Q4_VIVO_CABEZA) las
         # metricas de la capa son las suyas, con los mismos nombres y etiquetas; las

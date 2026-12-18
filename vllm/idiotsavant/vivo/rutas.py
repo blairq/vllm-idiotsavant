@@ -325,6 +325,55 @@ def _validar_cabeza(cuerpo: dict) -> dict:
     raise ValueError(f"accion {accion!r}: va cargar, usar o descartado")
 
 
+def _validar_tabla(cuerpo: dict) -> dict:
+    """``POST /vivo/tabla`` (tabla R2, ``vivo/tabla_r2.py``): ``{"accion":
+    "cargar", "archivo", "usar"?, "prueba"?}`` (el archivo se lee y se valida aca;
+    viajan solo las celdas distintas de cero), ``{"accion": "usar", "ranura":
+    0..2}`` o ``{"accion": "descartado", "version", "prueba"}``. ``prueba``: la del
+    entrenador en vivo de la tabla (aceptacion esperada en los pedidos apartados)."""
+    from vllm.idiotsavant.vivo import tabla_r2_formato as tf
+
+    accion = cuerpo.get("accion")
+    if accion == "cargar":
+        archivo = cuerpo.get("archivo")
+        if not isinstance(archivo, str) or not archivo.startswith("/"):
+            raise ValueError("archivo: va una ruta absoluta (dentro del contenedor)")
+        base = opciones.carpeta_base().parent.resolve()
+        ruta = pathlib.Path(archivo).resolve()
+        if not ruta.is_relative_to(base):
+            raise ValueError(f"archivo: va dentro de {base}")
+        try:
+            tam = ruta.stat().st_size
+            if not 0 < tam <= tf.PESOS_MAX_BYTES:
+                raise ValueError(f"archivo: {tam} bytes (de 1 a "
+                                 f"{tf.PESOS_MAX_BYTES})")
+            datos = ruta.read_bytes()
+        except OSError as e:
+            raise ValueError(f"archivo: {type(e).__name__}: {e}") from None
+        leido = tf.leer(datos)
+        if cuerpo.get("sha256") not in (None, leido["sha256"]):
+            raise ValueError("sha256: no es el del archivo")
+        if cuerpo.get("version") not in (None, leido["version"]):
+            raise ValueError(f"version {cuerpo['version']!r}: el archivo dice "
+                             f"{leido['version']}")
+        usar = cuerpo.get("usar", False)
+        if not isinstance(usar, bool):
+            raise ValueError("usar: va true o false")
+        return {"tipo": "tabla", "accion": "cargar", "archivo": archivo,
+                "version": leido["version"], "sha256": leido["sha256"],
+                "crc32": leido["crc32"], "tabla": tf.a_orden(leido["w"]),
+                "usar": usar, "prueba": _prueba(cuerpo.get("prueba"))}
+    if accion == "usar":
+        return {"tipo": "tabla", "accion": "usar",
+                "ranura": _entero(cuerpo.get("ranura"), "ranura", 0,
+                                  tf.RANURAS - 1)}
+    if accion == "descartado":
+        return {"tipo": "tabla", "accion": "descartado",
+                "version": _entero(cuerpo.get("version"), "version", 0, 2 ** 62),
+                "prueba": _prueba(cuerpo.get("prueba"))}
+    raise ValueError(f"accion {accion!r}: va cargar, usar o descartado")
+
+
 def _validar_memoria(cuerpo: dict) -> dict:
     alt = {}
     for k in ("alternar", "alternar_semilla"):
@@ -403,7 +452,7 @@ ORDENES: dict[str, Callable[[dict], dict]] = {
     "minp": _validar_minp,
     "alfa": _validar_alfa, "ranura": _validar_ranura, "neutro": _validar_neutro,
     "memoria": _validar_memoria, "corrector": _validar_corrector,
-    "cabeza": _validar_cabeza}
+    "cabeza": _validar_cabeza, "tabla": _validar_tabla}
 # ordenes que cambian las tablas: id, suma de verificacion y deshacer
 TABLAS = ("temperatura", "minp", "alfa", "ranura", "neutro", "memoria")
 # ``/vivo/externo``: lo ultimo de cada origen y tramo (no va a los rangos)
@@ -481,11 +530,12 @@ async def _corrector_a_cero(request: Request) -> str:
     return f"la vuelta a la ranura 0 no dejo los rangos iguales: {fotos}"
 
 
-async def _cabeza_a_cero(request: Request) -> str:
-    """Tras un error de la orden ``cabeza``: todos los rangos a la ranura 0 (la
-    cabeza de siempre) y se verifica que quedaron iguales."""
+async def _cabeza_a_cero(request: Request, tipo: str = "cabeza") -> str:
+    """Tras un error de la orden ``cabeza`` (o ``tabla``): todos los rangos a la
+    ranura 0 (la cabeza de siempre, la fila sin tabla) y se verifica que quedaron
+    iguales."""
     try:
-        rs = await _rpc(request, {"tipo": "cabeza", "accion": "usar", "ranura": 0})
+        rs = await _rpc(request, {"tipo": tipo, "accion": "usar", "ranura": 0})
     except Exception as e:  # noqa: BLE001 - el motivo va en la respuesta
         return f"la vuelta a la ranura 0 fallo ({type(e).__name__}: {e})"
     fotos = [r.get("despues") or {} for r in rs]
@@ -497,14 +547,14 @@ async def _cabeza_a_cero(request: Request) -> str:
 
 async def _a_cero(request: Request, tipo: str) -> str:
     return await (_corrector_a_cero(request) if tipo == "corrector"
-                  else _cabeza_a_cero(request))
+                  else _cabeza_a_cero(request, tipo))
 
 
 async def _mandar(request: Request, tipo: str, orden: dict, motivo: str,
                   reg) -> dict:
     # ``volcar`` solo escribe a disco: si falla, el error y la capa como estaba
     a_cero = (tipo == "corrector" and orden.get("accion") != "volcar") or (
-        tipo == "cabeza")
+        tipo in ("cabeza", "tabla"))
     try:
         resultados = await _rpc(request, orden)
     except Exception as e:  # noqa: BLE001 - se devuelve el error, no se cae la API
@@ -530,7 +580,7 @@ async def _mandar(request: Request, tipo: str, orden: dict, motivo: str,
                        {"error": error, "resultados": resultados,
                         "deshecho": deshecho})
             raise HTTPException(status_code=500, detail=f"{error}: deshecha")
-    if tipo in ("corrector", "cabeza"):
+    if tipo in ("corrector", "cabeza", "tabla"):
         # la validacion es la misma en los dos rangos: un rechazo es de todos y el
         # estado despues tiene que coincidir (ranura en servicio, version, tope o
         # crc32 de las ranuras)
@@ -750,7 +800,14 @@ async def _cabeza(request: Request) -> dict:
     return await mandar(request, "cabeza", await _cuerpo(request))
 
 
+async def _tabla(request: Request) -> dict:
+    """``POST /vivo/tabla``: cargar o usar la tabla R2 en los dos rangos
+    (``_validar_tabla``)."""
+    return await mandar(request, "tabla", await _cuerpo(request))
+
+
 router.add_api_route("/cabeza", _cabeza, methods=["POST"], dependencies=_ADMIN)
+router.add_api_route("/tabla", _tabla, methods=["POST"], dependencies=_ADMIN)
 router.add_api_route("/externo", _externo, methods=["POST"], dependencies=_ADMIN)
 router.add_api_route("/control", _control, methods=["POST"], dependencies=_ADMIN)
 

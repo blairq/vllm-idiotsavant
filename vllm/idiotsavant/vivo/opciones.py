@@ -215,6 +215,19 @@ def cabeza() -> bool:
     return True
 
 
+def tabla() -> bool:
+    """La tabla R2 en el lugar de g de la capa correctora (``tabla_r2.py``,
+    ``VLLM_Q4_VIVO_TABLA``; desactivada por defecto). Pide la capa correctora."""
+    from vllm import envs
+
+    if not envs.VLLM_Q4_VIVO_TABLA:
+        return False
+    if not (envs.VLLM_Q4_VIVO and envs.VLLM_Q4_VIVO_CORRECTOR):
+        raise ValueError("VLLM_Q4_VIVO_TABLA: pide VLLM_Q4_VIVO=1 y "
+                         "VLLM_Q4_VIVO_CORRECTOR")
+    return True
+
+
 def tope_norma() -> float:
     """``VLLM_Q4_VIVO_TOPE_NORMA`` (vacia: ``TOPE_NORMA``): tope de la norma
     espectral de ``A @ B`` de una capa que se carga en una ranura."""

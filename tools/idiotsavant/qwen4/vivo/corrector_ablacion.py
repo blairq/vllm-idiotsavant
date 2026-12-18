@@ -515,6 +515,46 @@ def leer_estudio(d: pathlib.Path) -> dict:
     return fr
 
 
+def fragmento_estudio(d: pathlib.Path, version_min: int, G: float, c, vers_s,
+                      versiones) -> tuple[dict | None, dict | None]:
+    """(posiciones con tau 1 o None, filas con pedido para ``enlazar`` o None) de
+    un fragmento; suma en las cuentas ``c``, ``vers_s`` y ``versiones``. Lo usa
+    ``cargar_estudio`` y el entrenador en vivo de la tabla (``tabla_r2_vivo``)."""
+    try:
+        fr = leer_estudio(d)
+    except (OSError, ValueError, EOFError):
+        c["salteados"] += 1
+        return None, None
+    vers_s[int(fr.pop("_version_senales"))] += 1
+    fr.pop(FMT.CAMPO_H, None)
+    fr["_numero"] = int(d.name)
+    dd = CV.juntar([fr])
+    m = dd["meta"]
+    n = len(m)
+    c["filas"] += n
+    con = m["pedido"] >= 0
+    bono = ((dd["origen"] == FMT.ORIGEN_BONO).any(1) if "origen" in dd
+            else np.zeros(n, bool))
+    tabla = {"orden": dd["orden"][con], "pedido": m["pedido"][con],
+             "paso": m["paso"][con], "ns": m["ns"][con].astype(np.int64),
+             "nb": m["nb"][con].astype(np.int64), "cand": dd["cand"][con],
+             "lp": dd["lp"][con], "emit": dd["emit"][con], "bono": bono[con]}
+    for v, k in zip(*np.unique(m["version"], return_counts=True), strict=True):
+        versiones[int(v)] += int(k)
+    sel = m["version"] >= version_min
+    if not sel.any():
+        return None, tabla
+    d2 = {k: (v[sel] if isinstance(v, np.ndarray) and len(v) == n else v)
+          for k, v in dd.items()}
+    pos, sp = CV.posiciones(d2, G)
+    c["sin_pedido"] += sp
+    if not len(pos["p"]):
+        return None, tabla
+    t1 = pos["tau"] == 1.0
+    c["pos_tau_otra"] += int((~t1).sum())
+    return CV._tomar(pos, t1), tabla
+
+
 def cargar_estudio(raiz: pathlib.Path, version_min: int, G: float
                    ) -> tuple[dict, dict, dict]:
     """(posiciones como ``cargar`` con las 6 por nombre, tabla de todas las filas
@@ -524,40 +564,11 @@ def cargar_estudio(raiz: pathlib.Path, version_min: int, G: float
     versiones: collections.Counter = collections.Counter()
     bloques, tabla = [], []
     for d in FMT.fragmentos(raiz):
-        try:
-            fr = leer_estudio(d)
-        except (OSError, ValueError, EOFError):
-            c["salteados"] += 1
-            continue
-        vers_s[int(fr.pop("_version_senales"))] += 1
-        fr.pop(FMT.CAMPO_H, None)
-        fr["_numero"] = int(d.name)
-        dd = CV.juntar([fr])
-        m = dd["meta"]
-        n = len(m)
-        c["filas"] += n
-        con = m["pedido"] >= 0
-        bono = ((dd["origen"] == FMT.ORIGEN_BONO).any(1) if "origen" in dd
-                else np.zeros(n, bool))
-        tabla.append({"orden": dd["orden"][con], "pedido": m["pedido"][con],
-                      "paso": m["paso"][con], "ns": m["ns"][con].astype(np.int64),
-                      "nb": m["nb"][con].astype(np.int64), "cand": dd["cand"][con],
-                      "lp": dd["lp"][con], "emit": dd["emit"][con],
-                      "bono": bono[con]})
-        for v, k in zip(*np.unique(m["version"], return_counts=True), strict=True):
-            versiones[int(v)] += int(k)
-        sel = m["version"] >= version_min
-        if not sel.any():
-            continue
-        d2 = {k: (v[sel] if isinstance(v, np.ndarray) and len(v) == n else v)
-              for k, v in dd.items()}
-        pos, sp = CV.posiciones(d2, G)
-        c["sin_pedido"] += sp
-        if not len(pos["p"]):
-            continue
-        t1 = pos["tau"] == 1.0
-        c["pos_tau_otra"] += int((~t1).sum())
-        bloques.append(CV._tomar(pos, t1))
+        b, t = fragmento_estudio(d, version_min, G, c, vers_s, versiones)
+        if t is not None:
+            tabla.append(t)
+        if b is not None:
+            bloques.append(b)
     T = ({k: np.concatenate([t[k] for t in tabla]) for k in tabla[0]} if tabla
          else {})
     return CV.concatenar(bloques), T, {

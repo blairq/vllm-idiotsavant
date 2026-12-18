@@ -445,9 +445,16 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
     p.anotar(f"copia        contadores {'prendidos' if copia else 'apagados'} "
              "(VLLM_Q4_VIVO_COPIA del compose)")
     env.pop("Q4_VIVO_CABEZA", None)
+    env.pop("Q4_VIVO_TABLA", None)
     cab = bool(getattr(a, "cabeza", False))
-    if cab:
-        env["Q4_VIVO_CABEZA"] = "1"
+    tab = bool(getattr(a, "tabla", False))
+    if tab:
+        env["Q4_VIVO_TABLA"] = "1"
+    p.anotar(f"tabla        R2 {'prendida' if tab else 'apagada'} "
+             "(VLLM_Q4_VIVO_TABLA del compose)")
+    if cab or tab:
+        if cab:
+            env["Q4_VIVO_CABEZA"] = "1"
         if not a.corrector:
             # la captura liviana (cand, s, lp, emit, ns, meta y xq/sx) vive en la
             # capa correctora: va instalada en su ranura 0 (g = 0: los puntajes del
@@ -458,7 +465,7 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
     p.anotar(f"cabeza       capa int8 {'prendida' if cab else 'apagada'} "
              "(VLLM_Q4_VIVO_CABEZA del compose)"
              + ("; la correctora instalada solo para la captura, en la ranura 0"
-                if cab and not a.corrector else ""))
+                if (cab or tab) and not a.corrector else ""))
     revisar_empujon(a)
     p.anotar("empujon      " + (
         f"al quedar sana la API: lista n {a.lista}, beta {a.beta_lista}, beta_pares "
@@ -497,7 +504,7 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         p.anotar(fila_r)
         if not ok_r:
             raise SystemExit("la copia no quedo igual en todos los rangos")
-    if a.corrector or cab:
+    if a.corrector or cab or tab:
         # la cola del Qwen4 de las senales qw_* (va con la capa, tambien cuando la
         # correctora esta solo para la captura de --cabeza), igual en todos
         ok_q, fila_q = filas_qwprev_rangos(http("/vivo/estado", clave()),
@@ -524,6 +531,17 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
                  "puntajes del DFlash2 sin cambio; la captura sale de ahi)")
         if not ok_r:
             raise SystemExit("la correctora no quedo en la ranura 0")
+    instalada = f"{TABLA_LINEA} instalada" in registro_contenedor()
+    p.anotar(f"tabla        {'ok ' if instalada == tab else 'MAL'} "
+             f"{'con' if instalada else 'sin'} la linea {TABLA_LINEA} instalada "
+             f"({'con' if tab else 'sin'} la tabla R2 pedida)")
+    if instalada != tab:
+        raise SystemExit("la tabla R2 no quedo como se pidio")
+    if tab:
+        ok_t, fila_t = filas_tabla_rangos(http("/vivo/estado", clave()), True)
+        p.anotar(fila_t)
+        if not ok_t:
+            raise SystemExit("la tabla R2 no quedo igual en todos los rangos")
     if getattr(a, "lista", None):
         poner_empujon(p, k=clave(), a=a, motivo="vivo_engine subir")
     else:
@@ -629,7 +647,7 @@ ESPERA_CPU = 1800.0
 # (``vivo_corrector_vivo``: entrena con la carga de la sesion; su CPU es parte del
 # engine en vivo). lanzar_q4.py no las hace esperar.
 CONVIVEN = ("vivo_engine", "vivo_controlador", "vivo_corrector_vivo",
-            "vivo_cabeza_i8_vivo")
+            "vivo_cabeza_i8_vivo", "vivo_tabla_vivo")
 
 
 def corridas_cpu() -> list[str]:
@@ -970,12 +988,13 @@ class VigiaCabeza:
     borrador en ``/vivo/estado``: cada cambio de version en servicio se anota y,
     justo despues, la fila de los rangos (``filas_cabeza_rangos``: la orden de
     estado va por la misma cola que los pasos, asi que los rangos contestan en el
-    mismo punto). Sin la capa no hace nada."""
+    mismo punto). Sin la capa no hace nada. ``que = "tabla"``: lo mismo con la
+    tabla R2 (``filas_tabla_rangos``)."""
 
-    def __init__(self, k: str, cada: float = 3.0) -> None:
+    def __init__(self, k: str, cada: float = 3.0, que: str = "cabeza") -> None:
         import threading
 
-        self.k, self.cada = k, cada
+        self.k, self.cada, self.que = k, cada, que
         self.cambios: list[dict] = []
         self.errores = 0
         self._parar = threading.Event()
@@ -985,7 +1004,7 @@ class VigiaCabeza:
 
     def _version(self) -> int | None:
         try:
-            c = http("/vivo/estado", self.k).get("cabeza")
+            c = http("/vivo/estado", self.k).get(self.que)
         except (OSError, ValueError, urllib.error.URLError):
             self.errores += 1
             return None
@@ -997,10 +1016,11 @@ class VigiaCabeza:
             if v is None or v == self.version:
                 continue
             try:
-                ok, fila = filas_cabeza_rangos(http("/vivo/estado", self.k), True,
-                                               exigir_datos=False)
+                est = http("/vivo/estado", self.k)
+                ok, fila = (filas_tabla_rangos(est, True) if self.que == "tabla"
+                            else filas_cabeza_rangos(est, True, exigir_datos=False))
             except (OSError, ValueError, urllib.error.URLError) as e:
-                ok, fila = False, f"cabeza rangos MAL estado ilegible ({e})"
+                ok, fila = False, f"{self.que} rangos MAL estado ilegible ({e})"
             self.cambios.append({"de": self.version, "a": v, "t": time.time(),
                                  "ok": ok, "fila": fila})
             self.version = v
@@ -1022,16 +1042,18 @@ def fila_cambio_sin_caidas(vigia: VigiaCabeza, rs: list[dict],
     if vigia.cambios:
         cadena = " -> ".join([str(vigia.cambios[0]["de"])]
                              + [str(c["a"]) for c in vigia.cambios])
-        rangos = (f"cabeza rangos ok despues de cada uno de los {len(vigia.cambios)} "
-                  "cambios y al final" if not malos and ok_final else
-                  f"cabeza rangos MAL despues de {len(malos)} cambios"
+        rangos = (f"{vigia.que} rangos ok despues de cada uno de los "
+                  f"{len(vigia.cambios)} cambios y al final"
+                  if not malos and ok_final else
+                  f"{vigia.que} rangos MAL despues de {len(malos)} cambios"
                   + ("" if ok_final else " y al final")
                   + (f" ({malos[0]['fila'][:200]})" if malos else ""))
         que = f"{len(vigia.cambios)} cambios de version durante la carga ({cadena})"
     else:
-        rangos = f"cabeza rangos {'ok' if ok_final else 'MAL'} al final"
+        rangos = f"{vigia.que} rangos {'ok' if ok_final else 'MAL'} al final"
         que = "sin cambios de version durante la carga (nada que cambiar)"
-    return ok, (f"cambio       {'ok ' if ok else 'MAL'} capa int8 sin caidas: {que}; "
+    nombre = "tabla R2" if vigia.que == "tabla" else "capa int8"
+    return ok, (f"cambio       {'ok ' if ok else 'MAL'} {nombre} sin caidas: {que}; "
                 f"pedidos que no cerraron {sin_cerrar} de {len(rs)}; {rangos}")
 
 
@@ -1058,12 +1080,14 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
         vivo_carga.SALIDA_MAX = max(a.salida_max, vivo_carga.SALIDA_MIN)
         p.anotar(f"salida       tope {vivo_carga.SALIDA_MAX} tokens por pedido")
     vigia = VigiaCabeza(k)
+    vigia_t = VigiaCabeza(k, que="tabla")
     try:
         casos = list(vivo_carga.casos_largos() if a.largos else vivo_carga.CASOS)
         rs = rondas(p, k, minutos, casos, a.etiqueta or "carga",
                     presupuesto=rot, variados=variados, cortar_en_pedido=True)
     finally:
         vigia.parar()
+        vigia_t.parar()
         if a.captura:
             time.sleep(3)
             captura(p, k, "parar")
@@ -1110,8 +1134,52 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
         ok_s, fila_s = fila_cambio_sin_caidas(vigia, rs, ok_c)
         p.anotar(fila_s)
         malos += not ok_s
+    # la tabla R2, la misma en todos los rangos, y su cambio sin caidas
+    con_tabla = f"{TABLA_LINEA} instalada" in registro
+    ok_t, fila_t = filas_tabla_rangos(http("/vivo/estado", k), con_tabla)
+    p.anotar(fila_t)
+    malos += not ok_t
+    if con_tabla:
+        ok_s, fila_s = fila_cambio_sin_caidas(vigia_t, rs, ok_t)
+        p.anotar(fila_s)
+        malos += not ok_s
     if malos:
         raise SystemExit(f"{malos} pedidos o filas MAL")
+
+
+TABLA_LINEA = "[Q4 VIVO TABLA]"
+TABLA_CONTROL = ("usar", "version", "uso_placa")
+
+
+def filas_tabla_rangos(est: dict, pedida: bool) -> tuple[bool, str]:
+    """(ok, fila) de la tabla R2 de cada rango en ``/vivo/estado`` (``rangos[i]
+    ["tabla"]``, ``tabla_r2.TablaR2.control``): ranura en servicio (host y placa),
+    version, crc32 de las ranuras y la suma de los bits de cada ranura, iguales en
+    todos los rangos. Sin pedirla y sin la tabla: ok."""
+    rangos = est.get("rangos") or []
+    cs = [(r.get("rango"), r.get("tabla")) for r in rangos]
+    con = [(i, c) for i, c in cs if c is not None]
+    if not pedida and not con:
+        return True, "tabla rangos sin la tabla R2 (no pedida)"
+    if not pedida:
+        return False, "tabla rangos MAL la tabla R2 esta y no se pidio"
+    sin = [i for i, c in cs if c is None]
+    if not con or sin:
+        return False, f"tabla rangos MAL sin la tabla R2 en el rango {sin}"
+    vals = [(tuple(c.get(k) for k in TABLA_CONTROL), repr(c.get("crc32")),
+             repr(c.get("suma_pesos"))) for _, c in con]
+    texto = "; ".join(f"rango {i}: " + " ".join(f"{k} {v}" for k, v in
+                                                 zip(TABLA_CONTROL, x[0]))
+                      for (i, _), x in zip(con, vals))
+    if any(x != vals[0] for x in vals[1:]):
+        return False, f"tabla rangos MAL los rangos no coinciden ({texto})"
+    d = dict(zip(TABLA_CONTROL, vals[0][0]))
+    if d["usar"] != d["uso_placa"]:
+        return False, ("tabla rangos MAL la ranura del host no es la de la placa "
+                       f"({texto})")
+    return True, (f"tabla rangos ok  {len(con)} rangos iguales: ranura {d['usar']} "
+                  f"(version {d['version']}); crc32 {vals[0][1]}; suma de bits "
+                  f"{vals[0][2]}")
 
 
 CABEZA_LINEA = "[Q4 VIVO CABEZA]"
@@ -4940,6 +5008,11 @@ def main() -> None:
                          "(Q4_VIVO_CABEZA=1, VLLM_Q4_VIVO_CABEZA; el compose la trae "
                          "en 0); sin --corrector, la correctora va instalada en su "
                          "ranura 0 solo para la captura")
+    ap.add_argument("--tabla", action="store_true",
+                    help="subir: con la tabla R2 en el lugar de g de la correctora "
+                         "(Q4_VIVO_TABLA=1, VLLM_Q4_VIVO_TABLA; el compose la trae en "
+                         "0); sin --corrector, la correctora va en su ranura 0 (pide "
+                         "--memoria)")
     ap.add_argument("--archivo", default="",
                     help="cabeza: pesos enteros de la capa int8 (cabeza_i8_entrenar)")
     ap.add_argument("--usar", action="store_true",

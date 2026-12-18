@@ -275,6 +275,13 @@ class Vivo:
                                   H=int(getattr(speculator, "hidden_size", 0) or 0),
                                   rango=self.rango)
             self.corr.calentar(self, speculator)
+        # tabla R2 (VLLM_Q4_VIVO_TABLA; pide la correctora): en el lugar de su g
+        self.tabla = None
+        if opciones.tabla():
+            from vllm.idiotsavant.vivo import tabla_r2
+
+            self.tabla = tabla_r2.instalar(device, self.mem)
+            self.corr.tabla = self.tabla
         self._ranura_copia: dict[str, int] = {}
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
@@ -1405,6 +1412,7 @@ class Vivo:
             # la capa int8 de la cabeza del borrador de este rango (None sin
             # VLLM_Q4_VIVO_CABEZA): ``vivo_engine`` la compara entre rangos
             "cabeza": self.cabeza.control() if self.cabeza is not None else None,
+            "tabla": self.tabla.control() if self.tabla is not None else None,
             "tope_norma": opciones.tope_norma(),
             "pasos": self.paso,
             "planificacion": "asincrona" if self.asincrono else "sincrona",
@@ -1587,5 +1595,10 @@ def orden(worker, orden_: dict) -> dict:
             return {"rango": v.rango, "rechazo": "cabeza: la capa no esta instalada "
                     "(VLLM_Q4_VIVO_CABEZA)"}
         return {"rango": v.rango, **v.cabeza.orden(orden_)}
+    if tipo == "tabla":
+        if v.tabla is None:
+            return {"rango": v.rango, "rechazo": "tabla: no esta instalada "
+                    "(VLLM_Q4_VIVO_TABLA)"}
+        return {"rango": v.rango, **v.tabla.orden(orden_)}
     raise ValueError(f"orden {tipo!r}: van estado, captura, deshacer y "
                      f"{', '.join(ORDENES_TABLAS)}")

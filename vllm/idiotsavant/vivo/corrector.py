@@ -175,6 +175,7 @@ class Corrector:
                                              "ranura": 0}}
         self.cargados = 0
         self.descartados = 0
+        self.tabla = None                  # tabla R2 (``control.Vivo``)
         self.historia: list[dict] = []     # cargas y descartes (los ultimos 64)
         # por version: [aceptadas, rechazadas] desde que se uso, en la placa (sin
         # sincronizar al cambiar; ``resumen`` las lee)
@@ -320,6 +321,11 @@ class Corrector:
             self.x, self.g, self.fa, self.ha, self.qwp.tok, self.qwp.lp,
             self.qwp.top, self.qwp.toplp, self.qwp.n, self.qwp.hoja, opciones.VIVO,
             P=P, K=K, D=D, OC=self.OC, ENT=self.ENT, num_warps=4)
+        if self.tabla is not None:
+            # la tabla R2 (VLLM_Q4_VIVO_TABLA) en el lugar de g: con su ranura > 0
+            # reescribe las filas de ``out``; con la 0 no toca nada
+            self.tabla.aplicar(pares, out, cand, ancla, req, temp_t, tau_t, grupo_t,
+                               self.apag, self.tope_t, num_reqs, P, K, opciones.VIVO)
         return out
 
     def calentar(self, vivo, spec=None) -> dict:
@@ -902,6 +908,10 @@ class CapturaLiviana:
                    if self.cab else None)
         self.cver = (torch.zeros(R, dtype=torch.int32, device=dev)
                      if self.cab else None)
+        # con la tabla R2 (VLLM_Q4_VIVO_TABLA): la version en servicio por fila,
+        # solo para las cuentas por version de ``arbol_vivo`` (no va al disco)
+        self.tver = (torch.zeros(R, dtype=torch.int32, device=dev)
+                     if opciones.tabla() else None)
         self.ar = torch.arange(R, dtype=torch.int64, device=dev)
         self._nan = torch.full((filas, P * K), float("nan"), dtype=torch.float32,
                                device=dev)
@@ -932,6 +942,9 @@ class CapturaLiviana:
                 hb["sx"] = torch.empty(BL, P, dtype=torch.float32, pin_memory=pin)
                 hb["cab_version"] = torch.empty(BL, dtype=torch.int32,
                                                 pin_memory=pin)
+            if self.tver is not None:
+                hb["tabla_version"] = torch.empty(BL, dtype=torch.int32,
+                                                  pin_memory=pin)
             self.host.append(hb)
         # con el arbol (``arbol_vivo``): sus campos, en las mismas filas
         from vllm.idiotsavant.vivo import arbol_vivo
@@ -1036,6 +1049,8 @@ class CapturaLiviana:
             self.xq[g0:g0 + n] = cab.cap_xq[:n * P].view(n, P, F.HS_CABEZA)
             self.sx[g0:g0 + n] = cab.cap_sx[:n * P].view(n, P)
             self.cver[g0:g0 + n] = cab.version_t
+        if self.tver is not None and self.corr.tabla is not None:
+            self.tver[g0:g0 + n] = self.corr.tabla.version_t
         v = idx_np >= 0
         self.fila_np[idx_np[v]] = g0 + np.nonzero(v)[0]
         self._host("propuesto", t0)
@@ -1375,6 +1390,8 @@ class CapturaLiviana:
             src["xq"] = self.xq[lo:lo + nfil]
             src["sx"] = self.sx[lo:lo + nfil]
             src["cab_version"] = self.cver[lo:lo + nfil]
+        if self.tver is not None:
+            src["tabla_version"] = self.tver[lo:lo + nfil]
         dst = self.host[b]
         if self.arbol is not None:
             src.update(self.arbol.fuentes(lo, nfil))
@@ -1466,7 +1483,9 @@ class CapturaLiviana:
                 from vllm.idiotsavant.vivo import arbol_vivo
 
                 filas.update(self.arbol.armar(self.arbol.host[b], nfil, ok))
-                acum = arbol_vivo.contar(filas)
+                acum = arbol_vivo.contar(
+                    filas, hb["tabla_version"][:nfil].numpy()[ok]
+                    if "tabla_version" in hb else None)
                 self.arbol.bloques += 1
                 if (self.arbol.bloques - 1) % arbol_vivo.LINEA_CADA == 0:
                     log.info("%s", arbol_vivo.linea(acum))
