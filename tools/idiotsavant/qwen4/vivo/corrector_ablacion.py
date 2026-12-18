@@ -15,9 +15,12 @@ que la variante saca van en cero al entrenar y al evaluar:
   calculadas aca: log q del
   candidato despues de penalizaciones y filtros (sin capa, como ``lq_sin``:
   max(log q, -30) / 10) y 1 si sobrevive a los filtros; (k) ``lq_sin``, ``par``,
-  ``sig_qmax``, ``sig_ent``, ``sig_lse``, ``largo``; (l) las de (k) y ``veces_par``.
-  Una variante que nombra una senal que la version no trae se saltea (con la
-  version 4, de 6 senales, (k) y (l) son (a)).
+  ``sig_qmax``, ``sig_ent``, ``sig_lse``, ``largo``; (l) las de (k) y ``veces_par``;
+  (m) todas menos ``par``; (n) menos ``sig_qmax``; (o) menos ``sig_ent``; (p)
+  menos ``sig_lse``; (q) menos las tres ``sig_*``; (r) solo ``lq_sin`` y ``par``.
+  Una variante que nombra una senal que la version no trae se saltea, y tambien
+  una con las mismas columnas en cero que otra anterior (con la version 4, de 6
+  senales: (f) es (c), y (k) y (l) son (a)). La capa en cero es el competidor (0).
 
 Una columna en cero es lo mismo que sacarla de la entrada: no aporta a g y su
 columna de W1 recibe gradiente exactamente 0, asi que Adam no la mueve; la capa es
@@ -73,6 +76,9 @@ LISTA = ("en_lista", "veces", "lejania", "qwen", "lista_lq", "lista_masa",
 PARES = ("suc", "largo", "veces_par", "sig_n")
 SOLO_C = ("lq_sin", "par", "sig_qmax", "sig_ent", "sig_lse")
 SEIS = (*SOLO_C, "largo")
+SIGS = ("sig_qmax", "sig_ent", "sig_lse")
+
+
 def variantes(senales: tuple[str, ...]) -> tuple:
     """(clave, nombre, columnas en cero, columnas extra) de cada variante sobre las
     senales ``senales``."""
@@ -91,6 +97,13 @@ def variantes(senales: tuple[str, ...]) -> tuple:
          tuple(x for x in senales if x not in SEIS), False),
         ("l", "las 6 + veces_par",
          tuple(x for x in senales if x not in (*SEIS, "veces_par")), False),
+        ("m", "todas menos par", ("par",), False),
+        ("n", "todas menos sig_qmax", ("sig_qmax",), False),
+        ("o", "todas menos sig_ent", ("sig_ent",), False),
+        ("p", "todas menos sig_lse", ("sig_lse",), False),
+        ("q", "todas menos sig_qmax, sig_ent, sig_lse", SIGS, False),
+        ("r", "solo lq_sin + par + tramo + posicion",
+         tuple(x for x in senales if x not in ("lq_sin", "par")), False),
     )
 
 
@@ -329,12 +342,19 @@ def ablacion(a, salida: pathlib.Path) -> dict:
     med = Medida(Pa0)
     filas: dict = {}
     accs: dict = {}
+    vistas: dict = {}
     for clave, nombre, cero, extra in VARIANTES:
         faltan = CV.faltan_senales(cero)
         if faltan:
             # nombradas para la version 3: con otra, la variante no es la misma
             _fila(f"({clave}) {nombre}: salteada, la version {FMT.SENALES_VERSION} "
                   f"de las senales no trae {', '.join(faltan)}")
+            continue
+        igual = vistas.setdefault((frozenset(cero), extra), clave)
+        if igual != clave:
+            # mismas columnas en cero: la misma capa, no se entrena otra vez
+            _fila(f"({clave}) {nombre}: salteada, con la version "
+                  f"{FMT.SENALES_VERSION} de las senales es la misma que ({igual})")
             continue
         t1 = time.time()
         P_ = sin_columnas(pos, cero)

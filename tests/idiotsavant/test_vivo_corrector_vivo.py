@@ -2122,8 +2122,9 @@ def test_ablation_runs_on_a_capture(tmp_path, capsys):
     assert v["d"]["contra_a"]["ic95"][1] < 0, v["d"]
     assert v["a"]["aceptacion"] > v["0"]["aceptacion"]
     assert v["0"]["distinto"] == 0.0 and v["0"]["acierta_variante"] is None
-    for clave in ("a", "b", "c", "d", "e", "f", "j", "k", "l", "0", "g", "h x2", "h x4",
-                  "h x8", "i tau 0.5", "i tau 0.7", "servida"):
+    for clave in ("a", "b", "c", "d", "e", "f", "j", "k", "l", "m", "n", "o", "p",
+                  "q", "r", "0", "g", "h x2", "h x4", "h x8", "i tau 0.5",
+                  "i tau 0.7", "servida"):
         assert f"fila corrector_ablacion ({clave}) " in out, clave
     assert ("fila corrector_ablacion control (a) reentrenada desde cero contra la "
             "servida") in out
