@@ -1139,3 +1139,51 @@ def test_ciclos_doble_fila_92():
     assert "return pendientes >= self.a.cada" in _cuerpo(cv, "toca")
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 92 |")]
     assert fila and "por defecto `cada`" in fila[0] and "20735a4977" in fila[0]
+
+
+def test_empujon_aplicado_fila_93():
+    """Fila 93 (18-12): el empujon lo pone la herramienta (``subir --lista ...
+    --beta-lista ... --beta-pares ...`` y el modo ``empujon``) y queda puesto; sin
+    ``--lista`` no se manda nada y los valores por defecto del engine siguen en 0
+    (fila 75); ``carga`` dice con que beta corrio."""
+    ve = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo_engine.py").read_text()
+    assert 'ap.add_argument("--lista", type=int,' in ve
+    assert 'ap.add_argument("--beta-lista", default="0,0,0",' in ve
+    assert 'ap.add_argument("--beta-pares", type=float,' in ve
+    sub = _cuerpo(ve, "subir")
+    assert 'if getattr(a, "lista", None):' in sub and "poner_empujon(" in sub
+    assert "revisar_empujon(a)" in sub
+    assert '"empujon": modo_empujon' in ve
+    assert "fila_empujon(http(\"/vivo/estado\", k))" in _cuerpo(ve, "carga")
+    pon = _cuerpo(ve, "poner_empujon")
+    # sin orden de vuelta a neutro (``/vivo/neutro`` o ``neutro(``)
+    assert not re.search(r"/vivo/neutro|\bneutro\(", pon) and "/vivo/estado" in pon
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 93 |")]
+    assert fila and "falto sumar el empujon de tokens" in fila[0]
+    assert "fila 75" in fila[0] and "d12838998b" in fila[0]
+
+
+def test_senales_v5_copia_fila_94():
+    """Fila 94 (18-12): senales version 5 con la copia (tokens literales), la copia
+    en todos los rangos con su control comparado por ``subir`` y ``carga``, y la
+    capa que corta sin ``VLLM_Q4_VIVO_COPIA``."""
+    sys.path.insert(0, str(RAIZ))
+    from vllm.idiotsavant.vivo import corrector_formato as F
+
+    assert F.SENALES_VERSION == 5 and F.D == 8 and F.ENTRADA == 18
+    assert F.SENALES_VIVO[6:] == ("copia", "copia_hay")
+    assert "qw_prev" not in F.SENALES_VIVO
+    viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
+    cor = (viv / "corrector.py").read_text()
+    assert "if copia is None:" in cor and "VLLM_Q4_VIVO_COPIA=1" in cor
+    ker = _cuerpo((viv / "corrector_kernels.py").read_text(), "senales_prev_kernel")
+    assert "cont_ptr" in ker and "lc_ptr" in ker
+    ctl = (viv / "control.py").read_text()
+    assert "if opciones.copia():" in ctl and "copia=self.copia" in ctl
+    ve = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo_engine.py").read_text()
+    assert ve.count("filas_copia_rangos(http(") == 2
+    assert "--corrector pide --copia" in ve
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 94 |")]
+    assert fila and "copia rangos ok" in fila[0] and "c7cba6fe4b" in fila[0]
+    f91 = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 91 |")]
+    assert f91 and "desde la fila 94" in f91[0]

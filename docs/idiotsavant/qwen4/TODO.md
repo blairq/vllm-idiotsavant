@@ -714,3 +714,32 @@ con el árbol (ver la sección anterior).
 
 **Pendiente C4.** Dejar de mantener `veces3` y `corr3` en la memoria de la capa (las
 señales de la versión 4 no los leen; DECISIONES 90).
+
+## DFlash2-plus: pendientes del 18-12
+
+**Lo que estima el entrenador contra lo que cuentan los contadores (lo primero).** En
+el ciclo cerrado del 18-12 (captura `20261218-014616`, empujón puesto, DECISIONES 93
+y 94) el entrenador cargó la candidata 4 con +0,0111 [+0,0087, +0,0136] apareado (31
+pedidos), pero por `[Q4 VIVO TRAMO]` la capa en servicio queda debajo de la base sin
+capa: pensamiento v0 2,817 → v4 2,785, respuesta 3,183 → 3,155, herramienta 6,995 →
+6,941; neto del entrenador contra la v0 pensamiento 0,6480 → 0,6468, respuesta
+0,7010 → 0,7034. A atacar: la ecuación del entrenador con la regla del bloque y el
+árbol (lo que acepta de verdad el recorrido con hojas), no sum min(p, q) por
+posición.
+
+**`qw_prev` (señal de la versión siguiente, no entró en la 5).** La p que el Qwen4
+le dio al mismo token literal en la posición alineada de la cola del paso anterior
+(N5 de `corrector_nuevas.py`) y la marca «había cola para esta posición». Alineación
+sin árbol: en el paso t (ancla en L0 − 1, nb filas, ns muestreados) la fila i
+predice la posición L0 + i; en t + 1 la posición j predice L0 + ns + j, o sea la
+fila jt = ns + j del paso t, con cola si jt < nb (la fila vio el token rechazado en
+L0 + ns − 1: aproximada, como N5). Con el árbol, solo filas de cadena (mapeo de
+`arbol_vivo.pasos_rechazo`). Diferencia con N5: su indicador es «k estaba entre los
+16 anteriores»; el pedido es «había cola». Qué falta: la log p de los 16 candidatos
+en cada fila verificada (la cola incluida) hoy la calcula solo la captura liviana en
+el rango 0 (`control._rechazo_corrector` → `rechazo_lse/lp_kernel`, lse sobre el
+vocabulario entero); la señal tiene que ser igual en los dos rangos, así que hace
+falta en los dos y en cada paso, más guardar por ranura `cand`, `lp`, `ns` y `nb`
+del paso anterior. Primero, solo lectura: si el verificador de upstream ya deja por
+fila el lse o la log p en los dos rangos (`_compute_local_logits_stats_kernel`,
+`_compute_cumulative_log_p_kernel`).
