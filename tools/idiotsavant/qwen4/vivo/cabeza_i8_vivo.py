@@ -473,6 +473,9 @@ def principal(a) -> int:
                     pendientes = 0
                     srv.informar(0, a.cada)
                     continue
+                _fila(f"sin vuelta: {r.get('motivo')} (pendientes {pendientes})")
+            else:
+                _fila(f"espera: {pendientes} posiciones nuevas de {a.cada}")
             time.sleep(min(a.espera, max(0.0, fin - time.time())))
         try:
             srv.volcar(True, VOLCAR_FINAL_S)
