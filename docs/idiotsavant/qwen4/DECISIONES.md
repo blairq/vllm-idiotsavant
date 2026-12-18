@@ -339,6 +339,7 @@ llave_sin_entrada VLLM_Q4_VIVO_CORRECTOR_TOPE | 2026-12-16 | opciones de la rama
 llave_sin_entrada VLLM_Q4_VIVO_LARGO_N | 2026-12-16 | opciones de la rama `borrador-vivo` (capa correctora en vivo), desactivadas por defecto: se cierra cuando el dueño decida si la capa pasa a la candidata
 llave_sin_entrada VLLM_Q4_VIVO_PARES_N | 2026-12-16 | opciones de la rama `borrador-vivo` (capa correctora en vivo), desactivadas por defecto: se cierra cuando el dueño decida si la capa pasa a la candidata
 llave_sin_entrada VLLM_Q4_VIVO_TOPE_NORMA | 2026-12-16 | opciones de la rama `borrador-vivo` (capa correctora en vivo), desactivadas por defecto: se cierra cuando el dueño decida si la capa pasa a la candidata
+llave_sin_entrada VLLM_Q4_VIVO_COPIA | 2026-12-17 | opción de la rama `borrador-vivo` (contadores de la copia, fila 91; solo cuentan), desactivada por defecto: se cierra cuando el dueño decida si la copia pasa a la candidata
 ```
 
 ## Para archivar o borrar (propuesto; lo aprueba el dueño, no se borró nada)
