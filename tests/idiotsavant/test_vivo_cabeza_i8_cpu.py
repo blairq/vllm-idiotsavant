@@ -266,6 +266,28 @@ def test_engine_rank_row():
     assert not VE.filas_cabeza_rangos(vacia, True, exigir_datos=True)[0]
 
 
+def test_trainer_runs_like_the_panel_runs_it(tmp_path):
+    """The panel runs the trainer as a script from another directory, with the
+    environment's ``vllm`` (which may be another tree's): the modules it shares with
+    the engine must come from THIS tree, by path. The in-process tests below import
+    ``vllm`` from this tree through pytest's root, so they cannot see this (the
+    18-12 ``ModuleNotFoundError: No module named 'vllm.idiotsavant.vivo'``)."""
+    import subprocess
+
+    from vivo import cabeza_i8_entrenar as E
+
+    script = RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo" / "cabeza_i8_entrenar.py"
+    for mod, nombre in ((E.CF, "cabeza_i8_formato.py"),
+                        (E.FMT, "corrector_formato.py")):
+        assert pathlib.Path(mod.__file__) == RAIZ / "vllm" / "idiotsavant" / "vivo" / (
+            nombre)
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    r = subprocess.run([sys.executable, str(script), "--help"], cwd=tmp_path,
+                       env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "--frecuentes" in r.stdout
+
+
 def test_trainer_load_split_and_chain(tmp_path):
     from vivo import cabeza_i8_entrenar as E
 

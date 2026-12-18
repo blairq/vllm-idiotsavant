@@ -57,8 +57,24 @@ import numpy as np  # noqa: E402
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from vllm.idiotsavant.vivo import cabeza_i8_formato as CF  # noqa: E402
-from vllm.idiotsavant.vivo import corrector_formato as FMT  # noqa: E402
+RAIZ_REPO = pathlib.Path(__file__).resolve().parents[4]
+
+
+def _cargar_modulo(nombre: str):
+    """Un modulo de ``vllm/idiotsavant/vivo`` de ESTE arbol, por ruta (como
+    ``corrector_vivo._cargar_formato``): el ``vllm`` instalado en el entorno puede
+    ser el de otro arbol y no se arrastra el paquete entero."""
+    import importlib.util
+
+    ruta = RAIZ_REPO / "vllm" / "idiotsavant" / "vivo" / f"{nombre}.py"
+    spec = importlib.util.spec_from_file_location(nombre, ruta)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+CF = _cargar_modulo("cabeza_i8_formato")
+FMT = _cargar_modulo("corrector_formato")
 
 P, K, HS, R = FMT.P, FMT.K, CF.HS, CF.R
 MODELO = "/home/usuario/Proyectos/hf/qwen4-35b-a3b-idiotsavant"

@@ -81,10 +81,16 @@ def vivo_env(tmp_path, monkeypatch):
     monkeypatch.setenv("VLLM_Q4_VIVO_CONTROL", "50")
     monkeypatch.delenv("VLLM_Q4_VIVO_CAPTURA", raising=False)
     monkeypatch.delenv("VLLM_Q4_VIVO_CORRIDA", raising=False)
-    from vllm.idiotsavant.vivo import control, corrida, metricas
+    from vllm.idiotsavant.vivo import captura, control, corrida, metricas
 
     # el cierre al salir del proceso escribiria la ficha fuera de tmp_path
     monkeypatch.setattr(control.atexit, "register", lambda f: f)
+    # el disco libre de la maquina no decide las pruebas: el escritor descarta con
+    # menos de ``opciones.MIN_LIBRE_GB`` (50 GB) y la maquina puede tener menos (el
+    # 18-12 tenia 49.9 y 9 pruebas no escribian nada). 1e5 GB libres: alcanza para
+    # el minimo de siempre y no para el imposible (1e12) de la prueba del disco
+    monkeypatch.setattr(captura.shutil, "disk_usage",
+                        lambda _ruta: types.SimpleNamespace(free=1e14))
     monkeypatch.setattr(corrida, "_registro", None)
     monkeypatch.setattr(metricas, "_prom", None)
     yield tmp_path
