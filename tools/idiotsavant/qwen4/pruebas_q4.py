@@ -2432,6 +2432,16 @@ def _col_hash(caso: str) -> str:
     return f"hash_{caso}"
 
 
+def tokens_borrador(fila: dict) -> str:
+    """Tokens del borrador por paso de una fila de ``pruebas.tsv``: su columna
+    ``tokens_borrador``; una fila de dflash de antes de la columna iba con los 7 de
+    ``servir_q4.sh``. Vacio en los otros modos."""
+    n = str(fila.get("tokens_borrador") or "")
+    if not n and str(fila.get("modo") or "").split("+")[0] == "dflash":
+        return "7"
+    return n
+
+
 def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     """Fila ``igual-que``: mismos textos generados (hash de prosa y de codigo) y la
     misma consistencia que la corrida de referencia; MAL si algo difiere. Un hash de
@@ -2446,12 +2456,18 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     caso y una de resumen. Un caso que la referencia no tiene (ni la huella de 300 ni
     la completa; por ejemplo 10k u opencode en una fila vieja) dice "sin referencia"
     y no cuenta como MAL. Las filas viejas de ``pruebas.tsv`` son cortas: sus columnas
-    nuevas llegan como None o vacias, y valen lo mismo que ausentes."""
+    nuevas llegan como None o vacias, y valen lo mismo que ausentes.
+
+    Con otro numero de tokens del borrador (``--tokens``; ``tokens_borrador``) los
+    casos greedy se comparan igual (el texto no depende del borrador); los de sorteo
+    (opencode) se informan, iguales o distintos, sin contar como MAL: la muestra
+    depende de los pasos."""
 
     def v(d: dict, k: str) -> str:
         x = d.get(k)
         return "" if x is None else str(x)
 
+    na_tok, nb_tok = tokens_borrador(fila), tokens_borrador(ref)
     ok = True
     malos: list[str] = []
     perfiles = [f"opencode {p}" for p in PERFILES_OPENCODE]
@@ -2473,6 +2489,12 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
             # comparan entre si
             panel.anotar(f"igual-que    --  {c:8s} sin comparar: aceptacion "
                          f"{_aceptacion(fila)} contra {_aceptacion(ref)}: {ta or a}")
+            continue
+        if c.startswith("opencode") and na_tok != nb_tok:
+            x, y = (ta, tb) if ta and tb else (a, b)
+            panel.anotar(f"igual-que    --  {c:8s} sorteo, borrador {na_tok} contra "
+                         f"{nb_tok}: {x} (ref {y}) "
+                         + ("igual" if x == y else "distinto, esperable"))
             continue
         if not c.startswith("opencode") and (CORTADO in a or CORTADO in b):
             igual, texto = False, f"{a} (ref {b}) cortado, sin comparar"
@@ -2496,6 +2518,7 @@ def comparar_respuestas(ref: dict, fila: dict, panel) -> bool:
     panel.anotar(f"igual-que    {marca} mismas respuestas que la corrida "
                  f"{ref.get('fecha')} ({ref.get('commit')}): {len(casos)} casos; "
                  f"no_argmax_300 {na}" + ("" if na == nb else f" (ref {nb})")
+                 + ("" if na_tok == nb_tok else f"; borrador {na_tok} (ref {nb_tok})")
                  + (f"; distintos: {', '.join(malos)}" if malos else ""))
     return ok
 
@@ -2574,6 +2597,11 @@ def parser() -> argparse.ArgumentParser:
                     help="solo dflash: antes de la bateria, el prompt de codigo en "
                     "greedy con thinking_token_budget N (fila presupuesto; huella "
                     "comparada por --igual-que); levanta con --reasoning-parser qwen4")
+    ap.add_argument("--tokens", type=int, metavar="N",
+                    help="solo dflash: tokens del borrador por paso "
+                    "(Q4_NUM_SPEC_TOKENS de servir_q4.sh, 1 a 7); sin esto, los de "
+                    "siempre (7). El arbol y la capa en vivo son de 7: con otro N "
+                    "se corta antes de levantar")
     ap.add_argument("--plan-agente",
                     help="plan de captura con los pedidos de agente apartados (fila "
                     "'velocidad agente', solo dflash; por defecto "
@@ -2600,6 +2628,9 @@ def revisar_args(ap: argparse.ArgumentParser, a: argparse.Namespace,
     n = getattr(a, "presupuesto_pensar", None)
     if n is not None and (a.modo != "dflash" or a.kl or a.agente or n < 1):
         ap.error("--presupuesto-pensar N va con dflash, sin --kl ni --agente, N >= 1")
+    t = getattr(a, "tokens", None)
+    if t is not None and (a.modo != "dflash" or not 1 <= t <= 7):
+        ap.error("--tokens N va con dflash, N de 1 a 7 (bloque de 8 del borrador)")
     if a.semillas < 1 or (a.semillas > 1 and a.muestreo != "opencode"):
         ap.error("--semillas N va con --muestreo opencode y N >= 1")
     if bool(getattr(a, "banco_apartado", None)) != bool(
@@ -2637,7 +2668,8 @@ def main() -> None:
     config = llaves_q4.configuracion(a)
     nombre = (config + ("+kl" if a.kl else "") + ("+decode" if a.kl_decode else "")
               + ("" if a.muestreo == "greedy" else f"+{a.muestreo}")
-              + (f"+{a.semillas}semillas" if a.semillas > 1 else ""))
+              + (f"+{a.semillas}semillas" if a.semillas > 1 else "")
+              + (f"+{a.tokens}tok" if a.tokens not in (None, 7) else ""))
     referencia = None
     if a.igual_que:
         if a.kl:
@@ -2653,6 +2685,18 @@ def main() -> None:
         candado_gpu.antes_del_fondo(cola=True)
     al_fondo(datos / "t" / f"avance_{para_archivo(nombre)}.log")
     panel = Panel(nombre, datos / "t" / f"avance_{para_archivo(nombre)}.log")
+    if a.modo == "dflash" and a.tokens is not None:
+        os.environ["Q4_NUM_SPEC_TOKENS"] = str(a.tokens)
+    tokens = (os.environ.get("Q4_NUM_SPEC_TOKENS") or "7") if a.modo == "dflash" else ""
+    de_siete = [ll.opcion for ll in llaves_q4.prendidas(a)
+                if ll.sufijo in ("arbol", "vivo_corrector")]
+    if tokens not in ("", "7") and de_siete:
+        # arbol_runner_q4._preparar_forma (K = T - 1 = 7) y corrector.Corrector (P = 7)
+        # cortan al arrancar: se corta antes de tomar la placa
+        panel.anotar(f"borrador     MAL {tokens} tokens con {' '.join(de_siete)}: "
+                     "el arbol y la capa en vivo son de 7 posiciones; no se levanta")
+        panel.cerrar()
+        raise SystemExit(f"--tokens {tokens} va sin {' '.join(de_siete)}")
     # Sello de la corrida: el registro del servidor y los adjuntos lo llevan, para que
     # dos corridas de la misma configuracion no se pisen.
     a.sello, a.adjuntos = time.strftime("%Y%m%d-%H%M%S"), datos / "t" / "adj"
@@ -2695,6 +2739,10 @@ def main() -> None:
     if borrador is not None:
         os.environ["BORRADOR"] = str(borrador)
         panel.anotar(f"borrador     {borrador} (tap_hc={a.tap_hc or 'el del config'})")
+    fila["tokens_borrador"] = tokens
+    if tokens:
+        panel.anotar(f"borrador     {tokens} tokens por paso (Q4_NUM_SPEC_TOKENS"
+                     + (f", --tokens {a.tokens})" if a.tokens is not None else ")"))
     log = datos / "t" / f"servidor_{para_archivo(nombre)}_{a.sello}.log"
     panel.anotar(f"sello        {a.sello}: servidor {log.name}, adjuntos en "
                  f"{a.adjuntos}")
@@ -2854,7 +2902,8 @@ def main() -> None:
                 "hash_10k_todo", "hash_opencode_todo",
                 *(f"{_col_hash(f'opencode {p}')}{s}" for p in PERFILES_OPENCODE
                   for s in ("", "_todo")),
-                "hash_presupuesto", "hash_presupuesto_todo", "tpp_presupuesto"]
+                "hash_presupuesto", "hash_presupuesto_todo", "tpp_presupuesto",
+                "tokens_borrador"]
     llaves_q4.agregar_fila(registro, columnas, fila)
     print(f"fila agregada a {registro}")
 

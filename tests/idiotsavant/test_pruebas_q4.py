@@ -878,6 +878,35 @@ def test_igual_que_compara_cada_perfil_de_opencode():
     assert sum("sin referencia" in f for f in p.filas) == 3
 
 
+def test_igual_que_con_otro_numero_de_tokens_del_borrador():
+    """--tokens 4 contra una corrida de 7 (o una fila de dflash sin la columna, que
+    iba con 7): los casos greedy se comparan por hash igual que siempre; el de sorteo
+    (opencode) se informa sin contar como MAL, porque la muestra depende de los
+    pasos. Con los mismos tokens el sorteo distinto sigue siendo MAL."""
+    ref = {"fecha": "f", "commit": "c", "modo": "dflash+topk_sk", "no_argmax_300": 7,
+           "hash_prosa": "a1", "hash_codigo": "b2", "hash_opencode": "o1",
+           "hash_opencode_todo": "o1todo/2000"}
+    cuatro = ref | {"tokens_borrador": "4", "hash_opencode": "o9",
+                    "hash_opencode_todo": "o9todo/2000"}
+    p = PanelFalso()
+    assert pq.comparar_respuestas(ref, cuatro, p)
+    assert any("sorteo, borrador 4 contra 7" in f and "distinto, esperable" in f
+               for f in p.filas)
+    assert "borrador 4 (ref 7)" in p.filas[-1]
+    assert all(len(f) <= 140 for f in p.filas)
+    p = PanelFalso()
+    assert not pq.comparar_respuestas(ref, cuatro | {"hash_codigo": "ff"}, p)
+    assert not pq.comparar_respuestas(ref | {"tokens_borrador": "4"}, cuatro, p)
+
+
+def test_tokens_del_borrador_solo_con_dflash():
+    ap = pq.parser()
+    for linea in (["base", "--tokens", "4"], ["dflash", "--tokens", "8"],
+                  ["dflash", "--tokens", "0"]):
+        with pytest.raises(SystemExit):
+            pq.revisar_args(ap, ap.parse_args(linea))
+
+
 def test_motivo_de_la_coherencia_de_codigo():
     assert pq.por_que_no_compila("```python\ndef f(): pass\n```") == "compila"
     assert pq.por_que_no_compila("```python\ndef f(:\n```").startswith(
