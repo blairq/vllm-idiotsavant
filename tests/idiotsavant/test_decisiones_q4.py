@@ -1237,3 +1237,68 @@ def test_senales_v6_qwprev_fila_95():
         "entero, cuantizada) 5, top 6")
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 95 |")]
     assert fila and "qwprev rangos ok|MAL" in fila[0] and "D 9, entrada 19" in fila[0]
+
+
+def test_cabeza_i8_fila_96():
+    """Fila 96 (18-12): la capa int8 de la cabeza del borrador, desactivada por
+    defecto y solo con la opcion; entre SK-42bf y SK-56 solo en la cabeza del
+    borrador (el gancho del Qwen4 en ``borrador_w8_q4.preparar``), int8 a int8 con
+    la misma escala, sin punto flotante en el kernel; ranura 0 en cero; la orden
+    ``cabeza`` con la vuelta a 0; la captura de ``xq``/``sx``; ``subir --cabeza``
+    y la fila de rangos."""
+    sys.path.insert(0, str(RAIZ))
+    envs = (RAIZ / "vllm" / "envs.py").read_text()
+    assert ('"VLLM_Q4_VIVO_CABEZA": lambda: os.getenv("VLLM_Q4_VIVO_CABEZA", "0")\n'
+            '    not in ("", "0"),') in envs
+    viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
+    w8 = _cuerpo((RAIZ / "vllm" / "idiotsavant" / "borrador_w8_q4.py").read_text(),
+                 "preparar")
+    assert "_vivo_op.cabeza()" in w8 and "cabeza_i8.instalar(speculator)" in w8
+    assert w8.index("cabeza_i8.instalar") < w8.index("if not pedido()")
+    ker = (viv / "cabeza_i8_kernels.py").read_text()
+    cuerpo = ker[ker.index("@triton.jit"):]
+    for prohibido in ("float", "tl.exp", "tl.log", "/ "):
+        assert prohibido not in cuerpo, prohibido
+    assert "tl.minimum(tl.maximum(x + e, -127), 127)" in cuerpo
+    cab = (viv / "cabeza_i8.py").read_text()
+    assert "lm_head_int8_q4.sk56(y8, sx, q, s)" in cab
+    assert "a8_q4.q8_cuda(x, sg, gscale)" in cab
+    # SK-42bf y SK-56 sin tocar: el op nuevo llama a los de siempre
+    assert "q4_lm_head_i8" in (RAIZ / "vllm" / "idiotsavant" /
+                               "lm_head_int8_q4.py").read_text()
+    from vllm.idiotsavant.vivo import cabeza_i8_formato as CF
+
+    import numpy as np
+
+    x = np.resize(np.arange(-127, 128, dtype=np.int8), (2, CF.HS))
+    assert np.array_equal(CF.emular(x, CF.cero()), x)
+    assert CF.RANURAS == 3 and CF.R == 32
+    ctl = (viv / "control.py").read_text()
+    assert '"cabeza": self.cabeza.control()' in ctl and 'tipo == "cabeza"' in ctl
+    rutas = (viv / "rutas.py").read_text()
+    assert '"/cabeza", _cabeza' in rutas and "_cabeza_a_cero" in rutas
+    cor = (viv / "corrector.py").read_text()
+    assert "cab.cap_xq[:n * P]" in cor and "F.CAMPOS_CABEZA" in cor
+    ve = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo_engine.py").read_text()
+    assert ve.count("filas_cabeza_rangos(") >= 4
+    assert 'env["Q4_VIVO_CABEZA"] = "1"' in ve
+    assert (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo" /
+            "cabeza_i8_entrenar.py").exists()
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 96 |")]
+    assert fila and "cabeza rangos ok|MAL" in fila[0]
+    assert "la capa int8 se mide vs dflash2 original" in fila[0]
+    assert "no me rompas la regla int8" in fila[0]
+
+
+def test_tabla_r2_fila_97():
+    """Fila 97 (18-12): R2 (tabla de pares de valores de token con el token
+    anterior) registrada como metodo bueno, sin mas variantes; el estudio existe y
+    deja sacar solo R2."""
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 97 |")]
+    assert fila and "**R2**" in fila[0] and "B[x, t_k]" in fila[0]
+    assert "no se prueba mas nada de esa tabla" in fila[0]
+    assert "estudio_capa_por_valor_20261218.md" in fila[0]
+    abl = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo" /
+           "corrector_ablacion.py").read_text()
+    assert '("R2", "R1 + B[x, t_k] (token anterior real)"' in abl
+    assert '"--variantes"' in abl and '"--estudio", choices=("tokens",)' in abl

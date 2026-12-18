@@ -210,6 +210,7 @@ if TYPE_CHECKING:
     VLLM_Q4_VIVO_CORRECTOR_DISCO_GB: float = 20.0
     VLLM_Q4_VIVO_CORRECTOR_DIR: str = ""
     VLLM_Q4_VIVO_COPIA: bool = False
+    VLLM_Q4_VIVO_CABEZA: bool = False
     VLLM_Q4_BORRADOR_W8: str = ""
     VLLM_ISV_PN172_DESALOJO_SESION: str = ""
     VLLM_Q4_QSA_TOPK_ESTABLE: bool = False
@@ -1708,6 +1709,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # definir, apagados; 1, prendidos (solo cuentan, fuera de los grafos). Pide
     # VLLM_Q4_VIVO.
     "VLLM_Q4_VIVO_COPIA": lambda: os.getenv("VLLM_Q4_VIVO_COPIA", "0")
+    not in ("", "0"),
+    # [Q4 vivo] capa int8 de la cabeza del borrador entre SK-42bf y SK-56
+    # (vllm/idiotsavant/vivo/cabeza_i8.py): 0 o sin definir, no se instala; 1, en
+    # la cabeza del borrador (no en la del Qwen4). Pide VLLM_Q4_VIVO. Cambia el
+    # camino del borrador: queda en la huella de la compilacion.
+    "VLLM_Q4_VIVO_CABEZA": lambda: os.getenv("VLLM_Q4_VIVO_CABEZA", "0")
     not in ("", "0"),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
     # suma propia con menos de 64 filas (vllm/idiotsavant/borrador_w8_q4.py).

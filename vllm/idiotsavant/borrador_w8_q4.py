@@ -131,11 +131,19 @@ def _preparar_lineal(lin: torch.nn.Module, permitir_suma: bool) -> tuple[bool, b
 
 
 def preparar(speculator) -> None:
-    """Desde ``DFlash2Speculator.load_model``. Con el 27B no hace nada."""
+    """Desde ``DFlash2Speculator.load_model``. Con el 27B no hace nada. Con
+    ``VLLM_Q4_VIVO_CABEZA`` instala antes la capa int8 de la cabeza del borrador
+    (``vivo/cabeza_i8.py``), tambien con W8 apagado."""
     vllm_config = getattr(speculator, "vllm_config", None)
     if not es_qwen4(getattr(vllm_config, "model_config", None)):
         return
     dev = torch.cuda.current_device() if torch.cuda.is_available() else -1
+    from vllm.idiotsavant.vivo import opciones as _vivo_op
+
+    if _vivo_op.cabeza():  # [Q4 vivo] capa int8 de la cabeza del borrador
+        from vllm.idiotsavant.vivo import cabeza_i8
+
+        cabeza_i8.instalar(speculator)
     if not pedido():
         log.info("[Q4 BORRADOR W8] dispositivo %s: apagado (%s=0)", dev, VARIABLE)
         return

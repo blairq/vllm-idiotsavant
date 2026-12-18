@@ -997,6 +997,8 @@ def estudio(a, salida: pathlib.Path) -> dict:
 
         filas: dict = {}
         for clave, desc, spec in ESTUDIO:
+            if clave != "seis" and a.variantes and clave not in a.variantes:
+                continue
             t1 = time.time()
             W, hist, toc, uso = entrenar_estudio(spec, Pe, a.pasos, a.lote, a.lr,
                                                  a.lr_tabla, a.semilla, a.oculta)
@@ -1038,6 +1040,10 @@ def argumentos(argv=None):
     ap.add_argument("--estudio", choices=("tokens",), default=None,
                     help="tokens: capas por valor de token (R1-R6) contra la capa "
                          "de 6 de hoy")
+    ap.add_argument("--variantes", type=lambda s: [x for x in s.split(",") if x],
+                    default=[],
+                    help="--estudio: solo estas (p. ej. R2; la de 6 y la cruda van "
+                         "siempre); sin la opcion, todas")
     ap.add_argument("--lr-tabla", type=float, default=0.05,
                     help="lr de las tablas del estudio (Adam)")
     ap.add_argument("--version-min", type=int, default=9,

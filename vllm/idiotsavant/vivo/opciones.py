@@ -203,6 +203,18 @@ def copia() -> bool:
     return True
 
 
+def cabeza() -> bool:
+    """La capa int8 de la cabeza del borrador (``cabeza_i8.py``,
+    ``VLLM_Q4_VIVO_CABEZA``; desactivada por defecto). Pide ``VLLM_Q4_VIVO``."""
+    from vllm import envs
+
+    if not envs.VLLM_Q4_VIVO_CABEZA:
+        return False
+    if not envs.VLLM_Q4_VIVO:
+        raise ValueError("VLLM_Q4_VIVO_CABEZA: pide VLLM_Q4_VIVO=1")
+    return True
+
+
 def tope_norma() -> float:
     """``VLLM_Q4_VIVO_TOPE_NORMA`` (vacia: ``TOPE_NORMA``): tope de la norma
     espectral de ``A @ B`` de una capa que se carga en una ranura."""

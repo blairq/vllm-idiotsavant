@@ -444,6 +444,21 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         env["Q4_VIVO_COPIA"] = "1"
     p.anotar(f"copia        contadores {'prendidos' if copia else 'apagados'} "
              "(VLLM_Q4_VIVO_COPIA del compose)")
+    env.pop("Q4_VIVO_CABEZA", None)
+    cab = bool(getattr(a, "cabeza", False))
+    if cab:
+        env["Q4_VIVO_CABEZA"] = "1"
+        if not a.corrector:
+            # la captura liviana (cand, s, lp, emit, ns, meta y xq/sx) vive en la
+            # capa correctora: va instalada en su ranura 0 (g = 0: los puntajes del
+            # DFlash2 sin cambio) y sin entrenador
+            env["Q4_VIVO_CORRECTOR"] = "1"
+            env["Q4_VIVO_CORRECTOR_OCULTA"] = str(a.corrector_oculta)
+            env["Q4_VIVO_CORRECTOR_ESTADO"] = "0"
+    p.anotar(f"cabeza       capa int8 {'prendida' if cab else 'apagada'} "
+             "(VLLM_Q4_VIVO_CABEZA del compose)"
+             + ("; la correctora instalada solo para la captura, en la ranura 0"
+                if cab and not a.corrector else ""))
     revisar_empujon(a)
     p.anotar("empujon      " + (
         f"al quedar sana la API: lista n {a.lista}, beta {a.beta_lista}, beta_pares "
@@ -489,6 +504,25 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         p.anotar(fila_q)
         if not ok_q:
             raise SystemExit("la cola del Qwen4 no quedo igual en todos los rangos")
+    instalada = f"{CABEZA_LINEA} instalada" in registro_contenedor()
+    p.anotar(f"cabeza       {'ok ' if instalada == cab else 'MAL'} "
+             f"{'con' if instalada else 'sin'} la linea {CABEZA_LINEA} instalada "
+             f"({'con' if cab else 'sin'} la capa int8 pedida)")
+    if instalada != cab:
+        raise SystemExit("la capa int8 de la cabeza no quedo como se pidio")
+    if cab:
+        est = http("/vivo/estado", clave())
+        ok_c, fila_c = filas_cabeza_rangos(est, True, exigir_datos=False)
+        p.anotar(fila_c)
+        if not ok_c:
+            raise SystemExit("la capa int8 no quedo igual en todos los rangos")
+        corr = (est.get("suma") or {}).get("corrector") or {}
+        ok_r = corr.get("usar") == 0 and corr.get("version") == 0
+        p.anotar(f"cabeza       {'ok ' if ok_r else 'MAL'} correctora en la ranura "
+                 f"{corr.get('usar')} version {corr.get('version')} (va 0: los "
+                 "puntajes del DFlash2 sin cambio; la captura sale de ahi)")
+        if not ok_r:
+            raise SystemExit("la correctora no quedo en la ranura 0")
     if getattr(a, "lista", None):
         poner_empujon(p, k=clave(), a=a, motivo="vivo_engine subir")
     else:
@@ -952,8 +986,89 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
     ok_q, fila_q = filas_qwprev_rangos(http("/vivo/estado", k), exigir_datos=True)
     p.anotar(fila_q)
     malos += not ok_q
+    # la capa int8 de la cabeza del borrador, la misma en todos los rangos
+    ok_c, fila_c = filas_cabeza_rangos(http("/vivo/estado", k),
+                                       f"{CABEZA_LINEA} instalada" in registro,
+                                       exigir_datos=True)
+    p.anotar(fila_c)
+    malos += not ok_c
     if malos:
         raise SystemExit(f"{malos} pedidos o filas MAL")
+
+
+CABEZA_LINEA = "[Q4 VIVO CABEZA]"
+CABEZA_CONTROL = ("usar", "version", "uso_placa", "filas", "suma_entrada",
+                  "suma_escala", "suma_salida", "distintas")
+
+
+def filas_cabeza_rangos(est: dict, pedida: bool, exigir_datos: bool
+                        ) -> tuple[bool, str]:
+    """(ok, fila) de la capa int8 de la cabeza del borrador de cada rango en
+    ``/vivo/estado`` (``rangos[i]["cabeza"]``, ``cabeza_i8.CabezaI8.control``): la
+    ranura en servicio (en el host y en la placa), la version, los crc32 de las
+    ranuras, la suma de verificacion de los pesos de las tres ranuras y la de lo
+    que entro y salio de la capa en la ultima llamada tienen que ser los mismos en
+    todos los rangos. Sin pedirla y sin la capa: ok. MAL si se pidio y algun rango
+    no la tiene, si no se pidio y esta, si los rangos no coinciden o, con
+    ``exigir_datos``, si la ultima llamada no tuvo filas."""
+    rangos = est.get("rangos") or []
+    cs = [(r.get("rango"), r.get("cabeza")) for r in rangos]
+    con = [(i, c) for i, c in cs if c is not None]
+    if not pedida and not con:
+        return True, "cabeza rangos sin la capa int8 (no pedida)"
+    if not pedida:
+        return False, "cabeza rangos MAL la capa int8 esta y no se pidio"
+    sin = [i for i, c in cs if c is None]
+    if not con or sin:
+        return False, f"cabeza rangos MAL sin la capa int8 en el rango {sin}"
+    vals = [(tuple(c.get(k) for k in CABEZA_CONTROL), repr(c.get("crc32")),
+             repr(c.get("suma_pesos"))) for _, c in con]
+    texto = "; ".join(f"rango {i}: " + " ".join(f"{k} {v}" for k, v in
+                                                 zip(CABEZA_CONTROL, x[0]))
+                      for (i, _), x in zip(con, vals))
+    if any(x != vals[0] for x in vals[1:]):
+        return False, f"cabeza rangos MAL los rangos no coinciden ({texto})"
+    d = dict(zip(CABEZA_CONTROL, vals[0][0]))
+    if d["usar"] != d["uso_placa"]:
+        return False, ("cabeza rangos MAL la ranura del host no es la de la placa "
+                       f"({texto})")
+    if exigir_datos and not d["filas"]:
+        return False, f"cabeza rangos MAL la ultima llamada sin filas ({texto})"
+    return True, (f"cabeza rangos ok  {len(con)} rangos iguales: ranura {d['usar']} "
+                  f"(version {d['version']}), ultima llamada {d['filas']} filas, "
+                  f"suma entrada {d['suma_entrada']}, escala {d['suma_escala']}, "
+                  f"salida {d['suma_salida']}, valores cambiados por la capa "
+                  f"{d['distintas']}; crc32 {vals[0][1]}")
+
+
+def cabeza(a: argparse.Namespace, p: Panel) -> None:
+    """``cabeza --archivo RUTA [--usar]`` o ``cabeza --ranura N``: carga los pesos
+    enteros de la capa int8 de la cabeza del borrador (los valida la API) en la
+    ranura libre de los dos rangos y, con ``--usar``, los pone en servicio; o pone
+    en servicio una ranura cargada (0: la cabeza de siempre). Despues, la fila de
+    los rangos."""
+    k = exigir_arriba(p)
+    if a.archivo:
+        cuerpo = {"accion": "cargar", "archivo": str(pathlib.Path(a.archivo)
+                                                      .resolve()),
+                  "usar": bool(a.usar), "motivo": "vivo_engine cabeza"}
+    elif a.ranura is not None:
+        cuerpo = {"accion": "usar", "ranura": a.ranura,
+                  "motivo": "vivo_engine cabeza"}
+    else:
+        raise SystemExit("cabeza: va --archivo RUTA [--usar] o --ranura N")
+    try:
+        r = http("/vivo/cabeza", k, cuerpo)
+    except urllib.error.HTTPError as e:
+        p.anotar(f"cabeza       MAL {e.code} {e.read()[:300]!r}")
+        raise SystemExit("la orden cabeza no se aplico") from None
+    despues = [x.get("despues") for x in r.get("resultados", [])]
+    p.anotar(f"cabeza       ok  {cuerpo['accion']}: despues {despues}")
+    ok_c, fila_c = filas_cabeza_rangos(http("/vivo/estado", k), True,
+                                       exigir_datos=False)
+    p.anotar(fila_c)
+    if not ok_c:
+        raise SystemExit("la capa int8 no quedo igual en todos los rangos")
 
 
 _COPIA = re.compile(r"\[Q4 VIVO COPIA\] (.*)$", re.M)
@@ -4700,7 +4815,20 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
                                      "opencode", "actuadores", "guardia", "clave",
-                                     "cortar", "memoria", "tau", "empujon"))
+                                     "cortar", "memoria", "tau", "empujon",
+                                     "cabeza"))
+    ap.add_argument("--cabeza", action="store_true",
+                    help="subir: con la capa int8 de la cabeza del borrador "
+                         "(Q4_VIVO_CABEZA=1, VLLM_Q4_VIVO_CABEZA; el compose la trae "
+                         "en 0); sin --corrector, la correctora va instalada en su "
+                         "ranura 0 solo para la captura")
+    ap.add_argument("--archivo", default="",
+                    help="cabeza: pesos enteros de la capa int8 (cabeza_i8_entrenar)")
+    ap.add_argument("--usar", action="store_true",
+                    help="cabeza --archivo: ponerlos en servicio al cargarlos")
+    ap.add_argument("--ranura", type=int, choices=(0, 1, 2),
+                    help="cabeza: poner en servicio esta ranura (0: la cabeza de "
+                         "siempre)")
     ap.add_argument("--tamanos", default="64,128,256",
                     help="memoria --fase tamanos: lugares en uso de la lista a medir "
                          "(orden n en caliente, hasta el tope del arranque); cada "
@@ -4931,10 +5059,10 @@ def main() -> None:
               "carga": carga, "opencode": opencode, "actuadores": actuadores,
               "clave": modo_clave, "cortar": modo_cortar,
               "memoria": modo_memoria, "tau": modo_tau,
-              "empujon": modo_empujon}[a.modo]
+              "empujon": modo_empujon, "cabeza": cabeza}[a.modo]
         # todo modo que manda pedidos al engine mide: marca MIDIENDO mientras dura
         if a.modo in ("subir", "seguir", "bajar", "clave", "cortar", "tau",
-                      "empujon"):
+                      "empujon", "cabeza"):
             fn(a, p)
         else:
             with Midiendo(a.modo, p):

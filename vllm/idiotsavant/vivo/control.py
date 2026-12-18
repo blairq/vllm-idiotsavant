@@ -275,6 +275,12 @@ class Vivo:
                                   H=int(getattr(speculator, "hidden_size", 0) or 0),
                                   rango=self.rango)
             self.corr.calentar(self, speculator)
+        # capa int8 de la cabeza del borrador (VLLM_Q4_VIVO_CABEZA): la instala
+        # ``borrador_w8_q4.preparar`` al cargar el borrador; aca solo las ordenes
+        self.cabeza = getattr(speculator, "_q4_cabeza", None)
+        if opciones.cabeza() and self.cabeza is None and speculator is not None:
+            raise RuntimeError("VLLM_Q4_VIVO_CABEZA: la capa no quedo instalada en la "
+                               "cabeza del borrador")
         self._ranura_copia: dict[str, int] = {}
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
@@ -1392,6 +1398,9 @@ class Vivo:
             # la cola del Qwen4 de este rango (None sin la capa): lo que
             # ``vivo_engine`` compara entre rangos (``qwprev.CAMPOS_CONTROL``)
             "qwprev": self.corr.qwp.control() if self.corr is not None else None,
+            # la capa int8 de la cabeza del borrador de este rango (None sin
+            # VLLM_Q4_VIVO_CABEZA): ``vivo_engine`` la compara entre rangos
+            "cabeza": self.cabeza.control() if self.cabeza is not None else None,
             "tope_norma": opciones.tope_norma(),
             "pasos": self.paso,
             "planificacion": "asincrona" if self.asincrono else "sincrona",
@@ -1569,5 +1578,10 @@ def orden(worker, orden_: dict) -> dict:
             return {"rango": v.rango, "rechazo": "corrector: la capa no esta "
                     "instalada (VLLM_Q4_VIVO_CORRECTOR)"}
         return {"rango": v.rango, **v.corr.orden(orden_)}
+    if tipo == "cabeza":
+        if v.cabeza is None:
+            return {"rango": v.rango, "rechazo": "cabeza: la capa no esta instalada "
+                    "(VLLM_Q4_VIVO_CABEZA)"}
+        return {"rango": v.rango, **v.cabeza.orden(orden_)}
     raise ValueError(f"orden {tipo!r}: van estado, captura, deshacer y "
                      f"{', '.join(ORDENES_TABLAS)}")

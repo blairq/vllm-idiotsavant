@@ -891,6 +891,17 @@ class CapturaLiviana:
         # el estado del DFlash2 de cada posicion (formato 2), bits bf16
         self.h = (torch.zeros(R, P, corr.H, dtype=torch.bfloat16, device=dev)
                   if corr.DE else None)
+        # con la capa int8 de la cabeza del borrador (VLLM_Q4_VIVO_CABEZA): su
+        # entrada (la salida de SK-42bf) de cada posicion y la version en servicio
+        # (``corrector_formato.CAMPOS_CABEZA``)
+        self.cab = opciones.cabeza()
+        hs = F.HS_CABEZA
+        self.xq = (torch.zeros(R, P, hs, dtype=torch.int8, device=dev)
+                   if self.cab else None)
+        self.sx = (torch.zeros(R, P, dtype=torch.float32, device=dev)
+                   if self.cab else None)
+        self.cver = (torch.zeros(R, dtype=torch.int32, device=dev)
+                     if self.cab else None)
         self.ar = torch.arange(R, dtype=torch.int64, device=dev)
         self._nan = torch.full((filas, P * K), float("nan"), dtype=torch.float32,
                                device=dev)
@@ -916,6 +927,11 @@ class CapturaLiviana:
             if self.h is not None:
                 hb["h"] = torch.empty(BL, P, corr.H, dtype=torch.int16,
                                       pin_memory=pin)
+            if self.cab:
+                hb["xq"] = torch.empty(BL, P, hs, dtype=torch.int8, pin_memory=pin)
+                hb["sx"] = torch.empty(BL, P, dtype=torch.float32, pin_memory=pin)
+                hb["cab_version"] = torch.empty(BL, dtype=torch.int32,
+                                                pin_memory=pin)
             self.host.append(hb)
         # con el arbol (``arbol_vivo``): sus campos, en las mismas filas
         from vllm.idiotsavant.vivo import arbol_vivo
@@ -1010,6 +1026,13 @@ class CapturaLiviana:
             self.arbol.propuesto(corr, spec, idx, g0, n)
         if self.h is not None:
             self.h[g0:g0 + n] = b["h5"][:n]
+        cab = getattr(spec, "_q4_cabeza", None) if self.cab else None
+        if cab is not None:
+            # lo que dejo la cabeza del borrador en este paso: [n * P] en el orden
+            # de ``compute_candidates`` (pedido, posicion)
+            self.xq[g0:g0 + n] = cab.cap_xq[:n * P].view(n, P, F.HS_CABEZA)
+            self.sx[g0:g0 + n] = cab.cap_sx[:n * P].view(n, P)
+            self.cver[g0:g0 + n] = cab.version_t
         v = idx_np >= 0
         self.fila_np[idx_np[v]] = g0 + np.nonzero(v)[0]
         self._host("propuesto", t0)
@@ -1345,6 +1368,10 @@ class CapturaLiviana:
                "f16": self.b16[lo:lo + nfil]}
         if self.h is not None:
             src["h"] = self.h[lo:lo + nfil].view(torch.int16)
+        if self.xq is not None:
+            src["xq"] = self.xq[lo:lo + nfil]
+            src["sx"] = self.sx[lo:lo + nfil]
+            src["cab_version"] = self.cver[lo:lo + nfil]
         dst = self.host[b]
         if self.arbol is not None:
             src.update(self.arbol.fuentes(lo, nfil))
@@ -1429,6 +1456,9 @@ class CapturaLiviana:
                     F.CAMPOS[k][1])
             if "h" in hb:
                 filas[F.CAMPO_H] = np.ascontiguousarray(hb["h"][:nfil].numpy()[ok])
+            for k in F.CAMPOS_CABEZA:
+                if k in hb:
+                    filas[k] = np.ascontiguousarray(hb[k][:nfil].numpy()[ok])
             if self.arbol is not None:
                 from vllm.idiotsavant.vivo import arbol_vivo
 
@@ -1527,4 +1557,5 @@ class CapturaLiviana:
                                         for k in self.host_n},
                 "llamadas": dict(self.host_n),
                 "bytes_por_fila": F.bytes_por_fila(self.corr.H if self.h is not None
-                                                   else 0)}
+                                                   else 0, cabeza=self.cab),
+                "cabeza": self.cab}

@@ -273,6 +273,50 @@ def _validar_corrector(cuerpo: dict) -> dict:
                      "o volcar")
 
 
+def _validar_cabeza(cuerpo: dict) -> dict:
+    """``POST /vivo/cabeza`` (capa int8 de la cabeza del borrador,
+    ``vivo/cabeza_i8.py``): ``{"accion": "cargar", "archivo", "usar"?}`` (el
+    archivo, enteros, se lee y se valida aca; los pesos viajan en la orden y el
+    worker no lee disco) o ``{"accion": "usar", "ranura": 0..2}``."""
+    from vllm.idiotsavant.vivo import cabeza_i8_formato as cf
+
+    accion = cuerpo.get("accion")
+    if accion == "cargar":
+        archivo = cuerpo.get("archivo")
+        if not isinstance(archivo, str) or not archivo.startswith("/"):
+            raise ValueError("archivo: va una ruta absoluta (dentro del contenedor)")
+        base = opciones.carpeta_base().parent.resolve()
+        ruta = pathlib.Path(archivo).resolve()
+        if not ruta.is_relative_to(base):
+            raise ValueError(f"archivo: va dentro de {base}")
+        try:
+            tam = ruta.stat().st_size
+            if not 0 < tam <= cf.PESOS_MAX_BYTES:
+                raise ValueError(f"archivo: {tam} bytes (de 1 a "
+                                 f"{cf.PESOS_MAX_BYTES})")
+            datos = ruta.read_bytes()
+        except OSError as e:
+            raise ValueError(f"archivo: {type(e).__name__}: {e}") from None
+        leido = cf.leer_pesos(datos)
+        if cuerpo.get("sha256") not in (None, leido["sha256"]):
+            raise ValueError("sha256: no es el del archivo")
+        if cuerpo.get("version") not in (None, leido["version"]):
+            raise ValueError(f"version {cuerpo['version']!r}: el archivo dice "
+                             f"{leido['version']}")
+        usar = cuerpo.get("usar", False)
+        if not isinstance(usar, bool):
+            raise ValueError("usar: va true o false")
+        return {"tipo": "cabeza", "accion": "cargar", "archivo": archivo,
+                "version": leido["version"], "sha256": leido["sha256"],
+                "crc32": leido["crc32"], "pesos": cf.pesos_a_orden(leido["pesos"]),
+                "usar": usar}
+    if accion == "usar":
+        return {"tipo": "cabeza", "accion": "usar",
+                "ranura": _entero(cuerpo.get("ranura"), "ranura", 0,
+                                  cf.RANURAS - 1)}
+    raise ValueError(f"accion {accion!r}: va cargar o usar")
+
+
 def _validar_memoria(cuerpo: dict) -> dict:
     alt = {}
     for k in ("alternar", "alternar_semilla"):
@@ -350,7 +394,8 @@ ORDENES: dict[str, Callable[[dict], dict]] = {
     "captura": _validar_captura, "temperatura": _validar_temperatura,
     "minp": _validar_minp,
     "alfa": _validar_alfa, "ranura": _validar_ranura, "neutro": _validar_neutro,
-    "memoria": _validar_memoria, "corrector": _validar_corrector}
+    "memoria": _validar_memoria, "corrector": _validar_corrector,
+    "cabeza": _validar_cabeza}
 # ordenes que cambian las tablas: id, suma de verificacion y deshacer
 TABLAS = ("temperatura", "minp", "alfa", "ranura", "neutro", "memoria")
 # ``/vivo/externo``: lo ultimo de cada origen y tramo (no va a los rangos)
@@ -428,14 +473,34 @@ async def _corrector_a_cero(request: Request) -> str:
     return f"la vuelta a la ranura 0 no dejo los rangos iguales: {fotos}"
 
 
+async def _cabeza_a_cero(request: Request) -> str:
+    """Tras un error de la orden ``cabeza``: todos los rangos a la ranura 0 (la
+    cabeza de siempre) y se verifica que quedaron iguales."""
+    try:
+        rs = await _rpc(request, {"tipo": "cabeza", "accion": "usar", "ranura": 0})
+    except Exception as e:  # noqa: BLE001 - el motivo va en la respuesta
+        return f"la vuelta a la ranura 0 fallo ({type(e).__name__}: {e})"
+    fotos = [r.get("despues") or {} for r in rs]
+    if (rs and all(f.get("usar") == 0 for f in fotos)
+            and len({repr(f) for f in fotos}) == 1):
+        return "todos los rangos volvieron a la ranura 0"
+    return f"la vuelta a la ranura 0 no dejo los rangos iguales: {fotos}"
+
+
+async def _a_cero(request: Request, tipo: str) -> str:
+    return await (_corrector_a_cero(request) if tipo == "corrector"
+                  else _cabeza_a_cero(request))
+
+
 async def _mandar(request: Request, tipo: str, orden: dict, motivo: str,
                   reg) -> dict:
     # ``volcar`` solo escribe a disco: si falla, el error y la capa como estaba
-    a_cero = tipo == "corrector" and orden.get("accion") != "volcar"
+    a_cero = (tipo == "corrector" and orden.get("accion") != "volcar") or (
+        tipo == "cabeza")
     try:
         resultados = await _rpc(request, orden)
     except Exception as e:  # noqa: BLE001 - se devuelve el error, no se cae la API
-        vuelta = (await _corrector_a_cero(request)) if a_cero else None
+        vuelta = (await _a_cero(request, tipo)) if a_cero else None
         reg.evento("api", tipo, None, None, motivo,
                    {"error": f"{type(e).__name__}: {e}", "vuelta": vuelta})
         raise HTTPException(status_code=500,
@@ -457,22 +522,23 @@ async def _mandar(request: Request, tipo: str, orden: dict, motivo: str,
                        {"error": error, "resultados": resultados,
                         "deshecho": deshecho})
             raise HTTPException(status_code=500, detail=f"{error}: deshecha")
-    if tipo == "corrector":
+    if tipo in ("corrector", "cabeza"):
         # la validacion es la misma en los dos rangos: un rechazo es de todos y el
-        # estado despues tiene que coincidir (ranura en servicio, version, tope)
+        # estado despues tiene que coincidir (ranura en servicio, version, tope o
+        # crc32 de las ranuras)
         rechazos = [r["rechazo"] for r in resultados if "rechazo" in r]
         if rechazos:
             reg.evento("api", tipo, None, None, motivo,
                        {"rechazo": rechazos[0], "resultados": resultados})
             raise HTTPException(status_code=400, detail=rechazos[0])
         if len({repr(r.get("despues")) for r in resultados}) > 1:
-            vuelta = (await _corrector_a_cero(request) if a_cero
+            vuelta = (await _a_cero(request, tipo) if a_cero
                       else "volcar: la capa sigue como estaba")
             reg.evento("api", tipo, None, None, motivo,
                        {"error": "rangos distintos", "resultados": resultados,
                         "vuelta": vuelta})
             raise HTTPException(status_code=500,
-                                detail=f"corrector: los rangos quedaron distintos; "
+                                detail=f"{tipo}: los rangos quedaron distintos; "
                                        f"{vuelta}")
     r0 = resultados[0] if resultados else {}
     reg.evento("api", tipo, r0.get("antes"), r0.get("despues"), motivo, resultados)
@@ -668,6 +734,15 @@ async def _corrector(request: Request) -> dict:
 
 router.add_api_route("/corrector", _corrector, methods=["POST"],
                      dependencies=_ADMIN)
+
+
+async def _cabeza(request: Request) -> dict:
+    """``POST /vivo/cabeza``: cargar o usar la capa int8 de la cabeza del borrador
+    en los dos rangos (``_validar_cabeza``)."""
+    return await mandar(request, "cabeza", await _cuerpo(request))
+
+
+router.add_api_route("/cabeza", _cabeza, methods=["POST"], dependencies=_ADMIN)
 router.add_api_route("/externo", _externo, methods=["POST"], dependencies=_ADMIN)
 router.add_api_route("/control", _control, methods=["POST"], dependencies=_ADMIN)
 

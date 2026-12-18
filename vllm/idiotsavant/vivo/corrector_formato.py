@@ -336,15 +336,28 @@ IDX_CADENA = ((P,), np.dtype("i1"))
 # opcional, solo con el estado (formato 2): h [P, H] en bf16 guardado como sus bits
 # int16 (como el ``h5`` de la captura completa; ``h_float32`` lo pasa a float32)
 CAMPO_H = "h"
+# opcionales, con la capa int8 de la cabeza del borrador (``VLLM_Q4_VIVO_CABEZA``,
+# ``cabeza_i8.py``): todos o ninguno. ``xq``/``sx``: la entrada de la capa (la salida
+# de SK-42bf, int8 por token y su escala) de cada posicion; ``cab_version``: la
+# version de la capa en servicio al proponer. Solo se leen con ``cabeza=True``.
+HS_CABEZA = 2048
+CAMPOS_CABEZA = {
+    "xq": ((P, HS_CABEZA), np.dtype("i1")),
+    "sx": ((P,), np.dtype("<f4")),
+    "cab_version": ((), np.dtype("<i4")),
+}
 FRAGMENTO_FILAS = 2000
 DISCO_TOPE_GB = 20.0
 PARCIAL = ".parcial"
 
 
-def bytes_por_fila(H: int = 0) -> int:
-    """Bytes de una fila; con ``H`` > 0, con el campo ``h`` [P, H] (2 bytes)."""
+def bytes_por_fila(H: int = 0, cabeza: bool = False) -> int:
+    """Bytes de una fila; con ``H`` > 0, con el campo ``h`` [P, H] (2 bytes); con
+    ``cabeza``, con los de ``CAMPOS_CABEZA``."""
+    extra = (sum(int(np.prod(f)) * d.itemsize for f, d in CAMPOS_CABEZA.values())
+             if cabeza else 0)
     return (META.itemsize + sum(int(np.prod(f)) * d.itemsize
-                                for f, d in CAMPOS.values()) + 2 * P * H)
+                                for f, d in CAMPOS.values()) + 2 * P * H + extra)
 
 
 def verificadas(meta: np.ndarray) -> np.ndarray:
@@ -389,13 +402,15 @@ def version_de_fragmento(d: str | pathlib.Path, n_senales: int) -> int | None:
 
 
 def leer_fragmento(d: str | pathlib.Path,
-                   x_otra_version: bool = False) -> dict[str, np.ndarray]:
+                   x_otra_version: bool = False,
+                   cabeza: bool = False) -> dict[str, np.ndarray]:
     """Los arreglos de un fragmento cerrado (``meta`` y ``CAMPOS``), con las formas
     y tipos comprobados (``x`` de otra version de las senales:
     ``SenalesDeOtraVersion``; con ``x_otra_version``, solo para medir lo que no usa
     las senales, se lee igual). Un ``meta`` de la version 1 (sin ``nb``) se lee con
     ``nb`` = P (lo que se suponia entonces: el chequeo de los 16 NaN sigue de
-    defensa)."""
+    defensa). Con ``cabeza``, tambien los de ``CAMPOS_CABEZA`` (ValueError si el
+    fragmento no los trae)."""
     d = pathlib.Path(d)
     out = {"meta": np.load(d / "meta.npy")}
     if out["meta"].dtype == META_V1:
@@ -428,6 +443,15 @@ def leer_fragmento(d: str | pathlib.Path,
             raise ValueError(f"{d}: h.npy {a.shape} {a.dtype}; va {(n, P, 'H')} "
                              "int16")
         out[CAMPO_H] = a
+    if cabeza:
+        for k, (forma, dt) in CAMPOS_CABEZA.items():
+            if not (d / f"{k}.npy").exists():
+                raise ValueError(f"{d}: sin {k}.npy (captura sin VLLM_Q4_VIVO_CABEZA)")
+            a = np.load(d / f"{k}.npy")
+            if a.shape != (n, *forma) or a.dtype != dt:
+                raise ValueError(f"{d}: {k}.npy {a.shape} {a.dtype}; va "
+                                 f"{(n, *forma)} {dt}")
+            out[k] = a
     if all((d / f"{k}.npy").exists() for k in CAMPOS_ARBOL):
         for k, (forma, dt) in CAMPOS_ARBOL.items():
             a = np.load(d / f"{k}.npy")
@@ -464,12 +488,15 @@ def escribir_fragmento(raiz: str | pathlib.Path, numero: int,
         if a.ndim != 3 or a.shape[:2] != (n, P) or a.dtype != np.dtype("<i2"):
             raise ValueError(f"h: {a.shape} {a.dtype}; va {(n, P, 'H')} int16")
         np.save(tmp / f"{CAMPO_H}.npy", a)
-    if all(k in arreglos for k in CAMPOS_ARBOL):
-        for k, (forma, dt) in CAMPOS_ARBOL.items():
+    for grupo in (CAMPOS_CABEZA, CAMPOS_ARBOL):
+        if not all(k in arreglos for k in grupo):
+            continue
+        for k, (forma, dt) in grupo.items():
             a = np.ascontiguousarray(arreglos[k])
             if a.shape != (n, *forma) or a.dtype != dt:
                 raise ValueError(f"{k}: {a.shape} {a.dtype}; va {(n, *forma)} {dt}")
             np.save(tmp / f"{k}.npy", a)
+    if all(k in arreglos for k in CAMPOS_ARBOL):
         if CAMPO_IDX_CADENA in arreglos:
             a = np.ascontiguousarray(arreglos[CAMPO_IDX_CADENA])
             if a.shape != (n, *IDX_CADENA[0]) or a.dtype != IDX_CADENA[1]:
