@@ -628,7 +628,8 @@ ESPERA_CPU = 1800.0
 # parte de lo que se mide, no ruido de CPU) y el entrenador en vivo de la capa
 # (``vivo_corrector_vivo``: entrena con la carga de la sesion; su CPU es parte del
 # engine en vivo). lanzar_q4.py no las hace esperar.
-CONVIVEN = ("vivo_engine", "vivo_controlador", "vivo_corrector_vivo")
+CONVIVEN = ("vivo_engine", "vivo_controlador", "vivo_corrector_vivo",
+            "vivo_cabeza_i8_vivo")
 
 
 def corridas_cpu() -> list[str]:
