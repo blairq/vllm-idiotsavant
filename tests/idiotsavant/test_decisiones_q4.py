@@ -952,9 +952,21 @@ def test_capa_en_vivo_con_el_arbol_fila_84():
     antes = _git("show", f"{ARBOL_BASE}:{ck}")
     ahora = (RAIZ / ck).read_text()
     for n in ("_mezcla", "_buscar", "ngramas_kernel", "captura_propuesta_kernel",
-              "captura_emitido_kernel", "_fila_borrador", "rechazo_lse_kernel",
-              "rechazo_lp_kernel"):
+              "captura_emitido_kernel", "_fila_borrador", "rechazo_lp_kernel"):
         assert _cuerpo(ahora, n) == _cuerpo(antes, n), n
+    # ``rechazo_lse_kernel`` cambio con la fila 95 (f49b8c5b01, 18-12): suma
+    # ``arg_ptr`` y ``ARG: tl.constexpr = False`` (el mas probable para qwprev);
+    # fuera de los bloques ``if ARG`` las lineas son las de antes
+    lse = _cuerpo(ahora, "rechazo_lse_kernel")
+    assert "ARG: tl.constexpr = False" in lse
+    viejas = [x.strip() for x in _cuerpo(antes, "rechazo_lse_kernel").splitlines()]
+    nuevas = [x.strip() for x in lse.splitlines()]
+    faltan = [x for x in viejas if x and x not in nuevas
+              and not x.startswith(("def rechazo_lse_kernel", "P: tl.constexpr",
+                                    "BV: tl.constexpr", "exp en float32 del tramo"))]
+    assert not faltan, f"rechazo_lse_kernel: lineas de antes que ya no estan {faltan}"
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 84 |")]
+    assert fila and "salvo `rechazo_lse_kernel`, que desde f49b8c5b01" in fila[0]
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 84 |")]
     assert fila and "desactivada por defecto" in fila[0]
 

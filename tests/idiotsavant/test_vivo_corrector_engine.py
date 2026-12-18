@@ -495,16 +495,19 @@ def _qwprev_paridad(dev: str, monkeypatch, vocab: int) -> dict:
 
     qs = [QwPrev(FILAS - 1, torch.device(dev), rango=r) for r in (0, 1)]
     for q in qs:
-        cache = _qw_cache(400, vocab)
-        g = torch.Generator().manual_seed(401)
-        x = torch.randn(P + 1, vocab, generator=g) * 3
-        cu = torch.tensor([0, P + 1], dtype=torch.int32, device=dev)
-        est = torch.full((P + 1,), 3, dtype=torch.int64, device=dev)
-        q.rechazo(x.to(dev), cu, est, torch.arange(P + 1, device=dev),
-                  cache.to(dev), None, True)
-        q.verificado(torch.tensor([3], dtype=torch.int32, device=dev),
-                     torch.tensor([2], dtype=torch.int32, device=dev), True)
-        _qw_arbol(q, dev, monkeypatch, vocab, 402, True)
+        # each rank in its own context: the tree patches of ``_qw_arbol`` (en_arbol
+        # and the tree state) must not leak into the next rank's chain step
+        with monkeypatch.context() as mp:
+            cache = _qw_cache(400, vocab)
+            g = torch.Generator().manual_seed(401)
+            x = torch.randn(P + 1, vocab, generator=g) * 3
+            cu = torch.tensor([0, P + 1], dtype=torch.int32, device=dev)
+            est = torch.full((P + 1,), 3, dtype=torch.int64, device=dev)
+            q.rechazo(x.to(dev), cu, est, torch.arange(P + 1, device=dev),
+                      cache.to(dev), None, True)
+            q.verificado(torch.tensor([3], dtype=torch.int32, device=dev),
+                         torch.tensor([2], dtype=torch.int32, device=dev), True)
+            _qw_arbol(q, dev, mp, vocab, 402, True)
     enteros = {torch.float32: torch.int32}
     for nombre in ("tok", "lp", "top", "toplp", "n", "hoja", "s_ok", "ctl"):
         a, b = getattr(qs[0], nombre), getattr(qs[1], nombre)
