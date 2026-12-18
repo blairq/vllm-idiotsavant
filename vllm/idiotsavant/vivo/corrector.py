@@ -112,17 +112,18 @@ def buscar(nkey: torch.Tensor, ncnt: torch.Tensor, clave: torch.Tensor
 
 class Corrector:
     def __init__(self, max_num_reqs: int, P_: int, device: torch.device,
-                 cfg: dict, mem, principal: bool, H: int = 0, copia=None) -> None:
+                 cfg: dict, mem, principal: bool, H: int = 0,
+                 rango: int = 0) -> None:
         if P_ != P:
             raise ValueError(f"VLLM_Q4_VIVO_CORRECTOR: el formato es de {P} "
                              f"posiciones; el borrador tiene {P_}")
-        if copia is None:
-            raise ValueError("VLLM_Q4_VIVO_CORRECTOR: las senales de la version "
-                             f"{F.SENALES_VERSION} (copia, copia_hay) piden "
-                             "VLLM_Q4_VIVO_COPIA=1")
-        self.copia = copia
         filas = max_num_reqs + 1
         dev = torch.device(device)
+        # la cola del Qwen4 (qw_prev, qw_prev_hay, qw_top): va con la capa, en
+        # todos los rangos
+        from vllm.idiotsavant.vivo.qwprev import QwPrev
+
+        self.qwp = QwPrev(max_num_reqs, dev, rango=rango)
         self.mem = mem
         self.max_num_reqs = max_num_reqs
         self.NL = int(cfg["largo_n"])
@@ -216,6 +217,7 @@ class Corrector:
         self.ncnt[r] = 0
         self.hist[r] = 0
         self.nh[r] = 0
+        self.qwp.entrar(r)
         gen = [int(x) for x in generados]
         if gen:
             dev = self.nkey.device
@@ -315,8 +317,8 @@ class Corrector:
             pares, out, unario, cand, ancla, req, temp_t, tau_t, grupo_t,
             self.nkey, self.ncnt, self.hist, self.nh, self.NL,
             self.W1, self.w2, self.b2, self.uso, self.tope_t, self.apag,
-            self.x, self.g, self.fa, self.ha, self.copia.cont, self.copia.lc,
-            opciones.VIVO,
+            self.x, self.g, self.fa, self.ha, self.qwp.tok, self.qwp.lp,
+            self.qwp.top, self.qwp.toplp, self.qwp.n, self.qwp.hoja, opciones.VIVO,
             P=P, K=K, D=D, OC=self.OC, ENT=self.ENT, num_warps=4)
         return out
 
@@ -381,9 +383,15 @@ class Corrector:
                 lanz += 2
             if cap.arbol is not None:
                 lanz += cap.arbol.calentar(self, cap, cand, cache, cu, sin)
+        # la cola del Qwen4, en todos los rangos (aparte de ``lanzamientos``)
+        cache_q = getattr(spec, "_cached_candidate_ids", None)
+        cache_q = (torch.zeros(1, P, K, dtype=torch.int64, device=dev)
+                   if cache_q is None else torch.zeros_like(cache_q[:1]))
+        lanz_q = self.qwp.calentar(cache_q)
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
-        r = {"lanzamientos": lanz, "s": round(time.monotonic() - t0, 2)}
+        r = {"lanzamientos": lanz, "qwprev": lanz_q,
+             "s": round(time.monotonic() - t0, 2)}
         if cap is not None:
             cap.calentado = r
         log.info("[Q4 VIVO] corrector calentado: %d lanzamientos en %.1f s (%s)",
@@ -495,14 +503,9 @@ class Corrector:
                 vivo_l &= e_n & (n_ <= nc)
                 largo_k += vivo_l.to(torch.int32)
             x_largo = largo_k.float() / 8.0
-            # copia: j = 0, k == c[0]; j >= 1, prev == c[j - 1] y k == c[j]
-            lc = int(self.copia.lc[rs])
-            cont = self.copia.cont[rs].to(torch.int64)
-            hay_c = j < lc and (j == 0 or prev == int(cont[j - 1]))
-            x_chay = zero + float(hay_c)
-            x_copia = ((cand == cont[j]) & hay_c).float()
-            x = torch.stack([x_lq, x_par, x_largo, s_qmax, s_ent, s_lse, x_copia,
-                             x_chay], -1)
+            x_qw, x_qhay, x_qtop = self._qw_ref(rs, j, cand)
+            x = torch.stack([x_lq, x_par, x_largo, s_qmax, s_ent, s_lse, x_qw,
+                             x_qhay, x_qtop], -1)
             W1 = self.W1[uso]
             h = (x @ W1[:, :D].T + self.b1[uso] + W1[:, D + t] + W1[:, D + NT + j])
             if self.DE:
@@ -515,6 +518,32 @@ class Corrector:
                 gk = torch.zeros_like(gk)
             self.g[r, j, p] = gk.half()
             self.x[r, j, p] = x.half()
+
+    def _qw_ref(self, rs: int, j: int, cand: torch.Tensor):
+        """(qw_prev, qw_prev_hay, qw_top) [K] de los candidatos ``cand`` en j
+        (``corrector_formato.NORMALIZACION``), de lo guardado por ``qwprev``."""
+        q = self.qwp
+        fuentes = []
+        if j < int(q.n[rs]):
+            fuentes.append(j)
+        if j == 0 and int(q.hoja[rs]):
+            fuentes.append(P)
+        mejor = torch.full((K,), float("-inf"))
+        hay = torch.zeros(K, dtype=torch.bool)
+        top = torch.zeros(K, dtype=torch.bool)
+        for f in fuentes:
+            tok = q.tok[rs, f].to(torch.int64).cpu()
+            lp = q.lp[rs, f].float().cpu()
+            hit = cand[:, None] == tok[None, :]
+            v = torch.where(hit, lp[None, :], float("-inf")).max(1).values
+            t = int(q.top[rs, f])
+            en = (cand == t) & (t >= 0)
+            v = torch.where(en, torch.maximum(v, q.toplp[rs, f].float().cpu()), v)
+            mejor = torch.maximum(mejor, v)
+            hay |= hit.any(1) | en
+            top |= en
+        qw = torch.where(hay, mejor.clamp(min=-30.0) / 10.0, torch.zeros(K))
+        return qw, hay.float(), top.float()
 
     # --- orden ------------------------------------------------------------------------
     def orden(self, o: dict) -> dict:
@@ -1103,7 +1132,8 @@ class CapturaLiviana:
 
     def rechazo_vocab(self, x: torch.Tensor, cu: torch.Tensor, estado: torch.Tensor,
                       paso: torch.Tensor, cache: torch.Tensor,
-                      arbol: tuple | None = None) -> bool:
+                      arbol: tuple | None = None,
+                      part: torch.Tensor | None = None) -> bool:
         """Con los kernels: la log p del Qwen4 (``x``: los logits procesados del
         rechazo, [filas, vocabulario], en su tipo) en los K candidatos de cada fila
         del borrador, directo a la fila de la propuesta de su ranura: log sum exp en
@@ -1115,7 +1145,11 @@ class CapturaLiviana:
         ``arbol``: en un paso con arbol (``arbol_vivo.pasos_rechazo``), los pasos de
         cada fila para el log sum exp, para ``lp`` (las de la cadena) y para
         ``lp_hoja`` (las de hoja, en la posicion siguiente a su nodo); los mismos
-        kernels, con el paso de cada fila en lugar de su indice."""
+        kernels, con el paso de cada fila en lugar de su indice.
+
+        ``part``: los tramos del log sum exp ya calculados en este paso por
+        ``qwprev.QwPrev.rechazo`` (mismas filas, mismo kernel): no se vuelve a
+        recorrer el vocabulario."""
         from vllm.idiotsavant.vivo.corrector_kernels import (rechazo_lp_kernel,
                                                              rechazo_lse_kernel)
 
@@ -1131,17 +1165,19 @@ class CapturaLiviana:
         if cache.stride(2) != 1:
             self.no_contiguo["candidatos"] += 1
             cache = cache.contiguous()
-        if self._part is None or self._part.shape[0] < filas:
-            self._part = torch.empty(max(filas, 64), NPART, 2, dtype=torch.float32,
-                                     device=x.device)
         nreq = cu.shape[0] - 1
         br = self._br
-        ch = -(-vocab // NPART)
-        rechazo_lse_kernel[(filas, NPART)](
-            x, x.stride(0), vocab, ch, cu, nreq, estado, paso, self._part,
-            P=P, NPART=NPART, BR=br, BV=1024, num_warps=4)
+        if part is None:
+            if self._part is None or self._part.shape[0] < filas:
+                self._part = torch.empty(max(filas, 64), NPART, 2,
+                                         dtype=torch.float32, device=x.device)
+            part = self._part
+            ch = -(-vocab // NPART)
+            rechazo_lse_kernel[(filas, NPART)](
+                x, x.stride(0), vocab, ch, cu, nreq, estado, paso, part, part,
+                P=P, NPART=NPART, BR=br, BV=1024, num_warps=4)
         rechazo_lp_kernel[(filas,)](
-            x, x.stride(0), vocab, cu, nreq, estado, paso_lp, self._part,
+            x, x.stride(0), vocab, cu, nreq, estado, paso_lp, part,
             cache, cache.stride(0), cache.stride(1), self.fila_de, self.b32,
             self.b32.stride(0), O_LP=self.o32["lp"][0], P=P, K=K, NPART=NPART,
             BR=br, num_warps=1)
@@ -1150,7 +1186,7 @@ class CapturaLiviana:
 
             a32 = self.arbol.a32
             rechazo_lp_kernel[(filas,)](
-                x, x.stride(0), vocab, cu, nreq, estado, paso_hoja, self._part,
+                x, x.stride(0), vocab, cu, nreq, estado, paso_hoja, part,
                 cache, cache.stride(0), cache.stride(1), self.fila_de, a32,
                 a32.stride(0), O_LP=arbol_vivo.O_LPH, P=P, K=K, NPART=NPART,
                 BR=br, num_warps=1)

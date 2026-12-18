@@ -255,16 +255,16 @@ class Vivo:
         n_mem = opciones.memoria()
         self.mem = (memoria.Memoria(max_num_reqs, P, n_mem, device,
                                     pares=opciones.pares()) if n_mem else None)
-        # copia (VLLM_Q4_VIVO_COPIA): contadores y las senales copia y copia_hay de
-        # la capa; en todos los rangos (las senales tienen que ser las mismas); el
-        # bloque de lineas del registro solo en el principal, la linea de control
-        # (``rango R ...``) y ``copia`` de ``/vivo/estado`` en todos
+        # copia (VLLM_Q4_VIVO_COPIA): solo contadores, sin relacion con la capa
+        # (desde la version 6 de las senales); en todos los rangos; el bloque de
+        # lineas del registro solo en el principal, la linea de control (``rango R
+        # ...``) y ``copia`` de ``/vivo/estado`` en todos
         self.copia = None
         if opciones.copia():
             from vllm.idiotsavant.vivo import copia
 
             self.copia = copia.instalar(max_num_reqs, P, device, rango=self.rango)
-        # capa correctora (VLLM_Q4_VIVO_CORRECTOR; pide la memoria y la copia)
+        # capa correctora (VLLM_Q4_VIVO_CORRECTOR; pide la memoria)
         cfg_corr = opciones.corrector()
         self.corr = None
         if cfg_corr is not None:
@@ -273,7 +273,7 @@ class Vivo:
             self.corr = Corrector(max_num_reqs, P, device, cfg_corr, self.mem,
                                   self.principal,
                                   H=int(getattr(speculator, "hidden_size", 0) or 0),
-                                  copia=self.copia)
+                                  rango=self.rango)
             self.corr.calentar(self, speculator)
         self._ranura_copia: dict[str, int] = {}
         self._deshacer: dict | None = None
@@ -606,6 +606,14 @@ class Vivo:
 
         nan = float("nan")
         x = procesados[:, :vocab]
+        cache = getattr(self.spec, "_cached_candidate_ids", None)
+        if (self.corr is not None and draft_logits is not None
+                and cache is not None):
+            # la cola del Qwen4 de la capa: los otros rangos la calculan en el
+            # rechazo liviano (sin la captura completa), con el mismo vocabulario
+            v_l = min(procesados.shape[-1], draft_logits.size(-1))
+            self.corr.qwp.rechazo(procesados[:, :v_l], cu, req_state, paso, cache,
+                                  None, self.corr.kernels)
         filas = x.shape[0]
         m = rechazo_kernel.medir(buffers, procesados, draft_sampled, cu, pos,
                                  idx_mapping, temperatura, semillas, block)
@@ -640,8 +648,10 @@ class Vivo:
 
     def _rechazo_corrector(self, x: torch.Tensor, cu: torch.Tensor,
                            req_state: torch.Tensor, paso: torch.Tensor) -> None:
-        """Solo la log p del Qwen4 en los 16 de cada fila verificada del borrador,
-        para la captura liviana (sin la captura completa)."""
+        """Sin la captura completa: la cola del Qwen4 de la capa (``qwprev``, todos
+        los rangos) y, en el rango 0 con la captura liviana, la log p del Qwen4 en
+        los 16 de cada fila verificada del borrador (con los tramos del log sum exp
+        que ya calculo la cola)."""
         t0 = time.perf_counter_ns()
         cache = getattr(self.spec, "_cached_candidate_ids", None)
         if cache is None:
@@ -650,16 +660,24 @@ class Vivo:
 
         arbol = None
         if arbol_vivo.en_arbol():
-            # paso con arbol: las filas de hoja van a ``lp_hoja`` (arbol_vivo)
+            # paso con arbol: las filas de hoja van a ``lp_hoja`` (arbol_vivo) y a
+            # la fuente de hoja de la cola
             from vllm.idiotsavant.arbol_runner_q4 import _Tramo
 
             with _Tramo("vivo_arbol"):
                 arbol = arbol_vivo.pasos_rechazo(req_state, paso)
-            if arbol is None or self.corr.cap.arbol is None:
+            if arbol is None:
                 return
-        if self.corr.kernels and self.corr.cap.rechazo_vocab(x, cu, req_state, paso,
-                                                             cache, arbol):
-            self.corr.cap._host("rechazo_lp", t0)
+        part = self.corr.qwp.rechazo(x, cu, req_state, paso, cache, arbol,
+                                     self.corr.kernels)
+        cap = self.corr.cap
+        if cap is None or not cap._este:
+            return
+        if arbol is not None and cap.arbol is None:
+            return
+        if self.corr.kernels and cap.rechazo_vocab(x, cu, req_state, paso, cache,
+                                                   arbol, part=part):
+            cap._host("rechazo_lp", t0)
             return
         if arbol is not None:
             paso = arbol[1]  # la referencia: solo las de la cadena
@@ -755,6 +773,8 @@ class Vivo:
                     self.paso,
                     np.zeros(n, np.int64) if nbs is None else np.asarray(nbs[:n]))
             self.corr.anotar(idx, smp, ns)
+            # la cola del Qwen4 que leen las senales qw_* del paso que viene
+            self.corr.qwp.verificado(idx, ns, self.corr.kernels)
             self.corr.marcar_paso()
         if self.copia is not None and todos is not None and total is not None:
             # con el tramo de antes de este paso; solo lee lo muestreado
@@ -1369,6 +1389,9 @@ class Vivo:
             # la copia de este rango (None sin VLLM_Q4_VIVO_COPIA): lo que
             # ``vivo_engine`` compara entre rangos (``copia.CAMPOS_CONTROL``)
             "copia": self.copia.control() if self.copia is not None else None,
+            # la cola del Qwen4 de este rango (None sin la capa): lo que
+            # ``vivo_engine`` compara entre rangos (``qwprev.CAMPOS_CONTROL``)
+            "qwprev": self.corr.qwp.control() if self.corr is not None else None,
             "tope_norma": opciones.tope_norma(),
             "pasos": self.paso,
             "planificacion": "asincrona" if self.asincrono else "sincrona",
@@ -1465,14 +1488,19 @@ def rechazo(*args) -> None:
 
 
 def rechazo_liviano() -> bool:
-    """Si el rechazo tiene que dar solo la log p de los 16 para la captura liviana
-    de la capa correctora (rango principal, capa con captura, captura completa
-    apagada: con ella la log p llega por ``rechazo``)."""
+    """Si el rechazo tiene que pasar por ``rechazo_corrector``: con la capa
+    correctora, en todos los rangos (la cola del Qwen4 de las senales ``qw_*``) y,
+    en el rango principal con la captura liviana, la log p de los 16. Con la
+    captura completa (solo el rango principal) todo llega por ``rechazo``."""
     # sin capa (o un ``_vivo`` que no la trae) el rechazo queda como estaba
     v = _vivo
     corr = getattr(v, "corr", None)
-    return (corr is not None and getattr(corr, "cap", None) is not None
-            and corr.cap._este and bool(v.principal) and not v.nivel)
+    if corr is None:
+        return False
+    if getattr(corr, "qwp", None) is not None:
+        return True
+    return (getattr(corr, "cap", None) is not None and corr.cap._este
+            and bool(v.principal) and not v.nivel)
 
 
 def rechazo_corrector(procesados: torch.Tensor, cu: torch.Tensor, vocab: int,

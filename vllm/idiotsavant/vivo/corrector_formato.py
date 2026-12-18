@@ -50,10 +50,13 @@ OCULTA = 16            # unidades de la capa oculta por defecto (las de cero())
 # prev (sin el camino por la memoria). Version 4 (17-12): solo las 6 senales con
 # peso (fuera las de la lista salvo lq_sin, suc, veces_par, sig_n y sig_hay). Version
 # 5 (18-12): las 6 y la copia (``copia``, ``copia_hay``; pide VLLM_Q4_VIVO_COPIA).
-# Desde la 3 cada fragmento la anota en ``SENALES_ARCHIVO``; sin el archivo se deduce
-# de la cantidad de senales
-SENALES_VERSION = 5
-D_POR_VERSION = {1: 19, 2: 17, 3: 17, 4: 6, 5: 8}   # senales por candidato
+# Version 6 (18-12, orden del dueno): las 6 de la 4 (sin la copia: no aportaba en la
+# ablacion) y la log p del Qwen4 en la cola del paso anterior (``qw_prev``,
+# ``qw_prev_hay``, ``qw_top``; ``qwprev.py``, va con la capa). Desde la 3 cada
+# fragmento la anota en ``SENALES_ARCHIVO``; sin el archivo se deduce de la cantidad
+# de senales
+SENALES_VERSION = 6
+D_POR_VERSION = {1: 19, 2: 17, 3: 17, 4: 6, 5: 8, 6: 9}   # senales por candidato
 SENALES_ARCHIVO = "senales.txt"
 ESTADO_MAX = 128       # E (unidades de r_j) maximo del formato 2
 FORMATO_SIN, FORMATO_ESTADO = 1, 2
@@ -73,13 +76,14 @@ SENALES_VIVO = (
     "sig_qmax",     # 3
     "sig_ent",      # 4
     "sig_lse",      # 5
-    # la continuacion de la ultima aparicion de los 8 tokens que terminan en el
-    # ancla (``copia.py``): tokens literales, sin el puesto entre los 16
-    "copia",        # 6
-    "copia_hay",    # 7
+    # la log p del Qwen4 en la cola del paso anterior (``qwprev.py``; tokens
+    # literales, ver CONTEXTO_QWPREV)
+    "qw_prev",      # 6
+    "qw_prev_hay",  # 7
+    "qw_top",       # 8
 )
-D = len(SENALES_VIVO)          # 8
-ENTRADA = D + NT + P           # 18: [x, tramo uno-caliente, j uno-caliente]
+D = len(SENALES_VIVO)          # 9
+ENTRADA = D + NT + P           # 19: [x, tramo uno-caliente, j uno-caliente]
 
 NORMALIZACION = {
     "lq_sin": "max(log q_k, -30) / 10 (q de s_sin: aproximado, ver arriba)",
@@ -92,17 +96,25 @@ NORMALIZACION = {
     "sig_ent": "entropia de q' / log 16; 0 si j = P - 1",
     "sig_lse": "clip(lse_k - media_k' lse_k', -30, 30) / 10, lse de "
                "pares[j + 1, k, :] / (tau_{j+1} T); 0 si j = P - 1",
-    "copia": "1 si copia_hay y k = c[j]; si no 0 (c[0 .. lc): la continuacion de la "
-             "ultima aparicion de los 8 tokens que terminan en el ancla, en el "
-             "prompt y lo emitido; ver CONTEXTO_COPIA)",
-    "copia_hay": "1 si j < lc y (j = 0 o prev = c[j - 1]); si no 0",
+    "qw_prev": "max(lp, -30) / 10 con lp la log p del Qwen4 del token k (literal) en "
+               "las filas guardadas para j (CONTEXTO_QWPREV: los 16 y el mas probable "
+               "de cada fila; en mas de una, la mayor); 0 si no esta",
+    "qw_prev_hay": "1 si el token k esta en alguna fila guardada para j; si no 0",
+    "qw_top": "1 si k es el token mas probable del Qwen4 (todo el vocabulario) de "
+              "alguna fila guardada para j; si no 0",
 }
 
-CONTEXTO_COPIA = ("al final de cada verificacion, ``copia.py`` busca la ultima "
-                  "aparicion e (< ancla) de los 8 tokens que terminan en el ancla "
-                  "nueva (los 8 tokens comparados, no solo el lugar de la tabla) y "
-                  "deja c[o] = token e + 1 + o, o < lc = min(P, ancla - e); sin "
-                  "aparicion (o con menos de 8 tokens) lc = 0")
+CONTEXTO_QWPREV = ("al final de cada verificacion, en todos los rangos, ``qwprev.py`` "
+                   "guarda por ranura, para cada j del paso que viene, la fila i = ns "
+                   "+ j de la cadena verificada (mientras i < nb, el largo de la "
+                   "cadena): sus 16 candidatos con la log p que les dio el Qwen4 (los "
+                   "logits procesados del rechazo) y el token mas probable de todo el "
+                   "vocabulario con su log p; n = filas guardadas (0 al entrar un "
+                   "pedido y en su primer paso). Con el arbol y la hoja del nodo del "
+                   "corte no aceptada, la fila de esa hoja es una segunda fuente para "
+                   "j = 0; con la hoja aceptada sirven las filas de la cadena tau + 2 "
+                   "+ j (las demas hojas no se usan). Aproximado: la fila i vio el "
+                   "token rechazado del paso anterior")
 
 CONTEXTO_LARGO = ("contexto de (j, prev = p), el mas nuevo primero: j = 0, lo emitido "
                   "(hasta 8 tokens); j = 1, p y lo emitido (exacto); j >= 2, solo p "

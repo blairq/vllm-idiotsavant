@@ -7,9 +7,11 @@ tokens (en el prompt o en lo emitido), contra lo que acepto el borrador. En todo
 los rangos (las lineas del registro, solo en el principal), fuera de los grafos y
 sin sincronizar (los kernels en ``copia_kernels.py``; la referencia en torch, aca,
 la usan las pruebas). Ademas deja en ``cont``/``lc`` la copia del paso que viene
-(``corrector_formato.CONTEXTO_COPIA``), que leen las senales ``copia`` y
-``copia_hay`` de la capa correctora (version 5): eso si cambia la propuesta,
-solo con ``VLLM_Q4_VIVO_CORRECTOR``.
+(la ultima aparicion (< ancla) de los 8 tokens que terminan en el ancla nueva y
+c[o] = token e + 1 + o, o < lc = min(P, ancla - e)), con su suma de control
+``capa``; la leian las senales ``copia`` y ``copia_hay`` de la version 5 de la
+capa. Desde la version 6 (18-12, orden del dueno) la capa no las lee: queda
+calculada y sin lector, solo con esta opcion prendida.
 
 Por ranura de pedido:
 
@@ -119,9 +121,9 @@ class Copia:
         self.pasos = torch.zeros(NT, 2, **i64)
         self.cel = torch.zeros(NT, 2, len(CEL), **i64)
         self.glob = torch.zeros(len(GLOB), **i64)
-        # la copia del paso que viene, para las senales de la capa (version 5):
-        # c[0 .. lc) desde el ancla nueva (CONTEXTO_COPIA); lc 0 sin copia (una
-        # fila de sobra, como las tablas de la capa: siempre sin copia)
+        # la copia del paso que viene (la leian las senales de la version 5; desde
+        # la 6, sin lector): c[0 .. lc) desde el ancla nueva; lc 0 sin copia (una
+        # fila de sobra: siempre sin copia)
         self.cont = torch.full((n + 1, P), -1, **i32)
         self.lc = torch.zeros(n + 1, **i32)
         # suma de control de lo que queda para la capa (CAPA): filas que pasaron
@@ -316,7 +318,7 @@ class Copia:
                           self.tab)
                 if fin > int(self.tabla[r, b]):
                     self.tabla[r, b] = fin
-            # la copia del paso que viene (CONTEXTO_COPIA de corrector_formato)
+            # la copia del paso que viene (ver el docstring del modulo)
             ancla = disp - 1
             self.cont[r] = -1
             self.lc[r] = 0
@@ -416,6 +418,6 @@ def instalar(max_num_reqs: int, P: int, device: torch.device,
     if c.informar:
         log.warning("[Q4 VIVO COPIA] instalada: tabla de %d lugares por ranura "
                     "(%d ranuras, %.1f MiB), ventana %d, %d posiciones; cuenta y "
-                    "deja la copia del paso que viene (senales de la capa)",
+                    "deja la copia del paso que viene (sin relacion con la capa)",
                     c.tab, max_num_reqs, c.tabla.numel() * 4 / 2**20, VENTANA, P)
     return c

@@ -11,7 +11,8 @@ alli). Fuera de los grafos, en todos los rangos, sin sincronizar.
   (los 8 tokens antes de L0), arma la copia nueva (si los 8 tokens de la tabla son
   los mismos; si no, ``colisiones``), agrega las ventanas que terminan en lo ya
   conocido y deja en ``cont``/``lc`` la copia del paso que viene (desde el ancla
-  nueva; la leen las senales ``copia`` y ``copia_hay`` de la capa).
+  nueva; la leian las senales ``copia`` y ``copia_hay`` de la version 5 de la
+  capa; desde la 6, sin lector).
 * ``copia_cerrar_kernel``: al quitar el pedido, cierra lo abierto con lo emitido
   hasta ahi (``cortadas``).
 
@@ -183,7 +184,7 @@ def copia_paso_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, nb_ptr, tok_ptr, strid
                     t = _tok(fila, emit, fin - 7 + k, L0)
                     h = ((h ^ t) * FNV_P) & M31
                 tl.atomic_max(tabla_ptr + r * TAB + _lugar(h, TAB), fin.to(tl.int32))
-        # 4. la copia del paso que viene (senales de la capa, version 5): la ultima
+        # 4. la copia del paso que viene (la leia la capa en la version 5): la ultima
         # aparicion (< ancla) de los 8 tokens que terminan en el ancla nueva, con los
         # 8 comparados; c[o] = token pe + 1 + o, o < lc = min(P, ancla - pe)
         # (lo que el paso 3 acaba de escribir en la tabla, visible para el bloque)

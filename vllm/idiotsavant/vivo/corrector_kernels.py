@@ -13,7 +13,7 @@
   recorrido. El primero, un lanzamiento por (pedido, posicion j), copia ``out =
   pares`` y calcula lo que no depende de prev (el peso w de la lista del pedido, la
   posicion siguiente y la entrada de la oculta sin las senales). El segundo, un
-  lanzamiento por (pedido, j, prev), las 8 senales de ``SENALES_VIVO`` de cada
+  lanzamiento por (pedido, j, prev), las 9 senales de ``SENALES_VIVO`` de cada
   (prev, k), la
   MLP y la fila de ``out = pares + tau_j * T * clip(g, -G, G)`` en float32 (con la
   ranura 0 en servicio, ``out = pares`` convertido: los mismos valores que lee el
@@ -255,15 +255,16 @@ def senales_prev_kernel(
         tau_ptr, grupo_ptr,
         nkey_ptr, ncnt_ptr, hist_ptr, nh_ptr, NL,
         w1_ptr, w2_ptr, b2_ptr, uso_ptr, tope_ptr, apag_ptr,
-        x_ptr, g_ptr, fa_ptr, ha_ptr, cont_ptr, lc_ptr,
+        x_ptr, g_ptr, fa_ptr, ha_ptr,
+        qtok_ptr, qlp_ptr, qtop_ptr, qtoplp_ptr, qn_ptr, qh_ptr,
         VIVO,
         P: tl.constexpr, K: tl.constexpr, D: tl.constexpr, OC: tl.constexpr,
         ENT: tl.constexpr):
-    """Por (pedido, posicion j, prev) (con j = 0, solo prev 0: el ancla): las 8
+    """Por (pedido, posicion j, prev) (con j = 0, solo prev 0: el ancla): las 9
     senales de ``SENALES_VIVO``, la MLP, g, x y la fila ``prev`` de ``out``
-    (despues de ``senales_pos_kernel``, en la misma corriente). La copia
-    (``cont``/``lc`` de ``copia.Copia``, por ranura) es la del ancla de este
-    paso."""
+    (despues de ``senales_pos_kernel``, en la misma corriente). La cola del Qwen4
+    (``q*`` de ``qwprev.QwPrev``, por ranura) es la que se guardo al verificar el
+    paso anterior."""
     r = tl.program_id(0).to(tl.int64)
     j = tl.program_id(1)
     p = tl.program_id(2)
@@ -328,13 +329,35 @@ def senales_prev_kernel(
             vivo_l = vivo_l & e_n & (n <= nc)
             largo_k += vivo_l.to(tl.int32)
         x_largo = largo_k.to(tl.float32) / 8.0
-        # copia: j = 0, k == c[0]; j >= 1, prev == c[j - 1] y k == c[j]; j < lc
-        lc = tl.load(lc_ptr + rs0)
-        cj = tl.load(cont_ptr + rs0 * P + j).to(tl.int64)
-        cp = tl.load(cont_ptr + rs0 * P + tl.maximum(j - 1, 0)).to(tl.int64)
-        hay_c = (j < lc) & ((j == 0) | (prev == cp))
-        x_chay = zero + hay_c.to(tl.float32)
-        x_copia = (hay_c & (cand == cj)).to(tl.float32)
+        # cola del Qwen4: el token k literal en las filas guardadas para j (la de
+        # la cadena si j < n; en j = 0 tambien la de la hoja), sus 16 y el mas
+        # probable; en mas de una, la mayor log p
+        qn = tl.load(qn_ptr + rs0)
+        qh = tl.load(qh_ptr + rs0)
+        vc = j < qn
+        vh = (j == 0) & (qh != 0)
+        fc = rs0 * (P + 1) + j
+        fh = rs0 * (P + 1) + P
+        tc = tl.load(qtok_ptr + fc * K + ok).to(tl.int64)
+        lc_q = tl.load(qlp_ptr + fc * K + ok)
+        th = tl.load(qtok_ptr + fh * K + ok).to(tl.int64)
+        lh_q = tl.load(qlp_ptr + fh * K + ok)
+        topc = tl.load(qtop_ptr + fc).to(tl.int64)
+        toph = tl.load(qtop_ptr + fh).to(tl.int64)
+        hit_c = (cand[:, None] == tc[None, :]) & vc
+        hit_h = (cand[:, None] == th[None, :]) & vh
+        en_c = (cand == topc) & vc & (topc >= 0)
+        en_h = (cand == toph) & vh & (toph >= 0)
+        mejor = tl.maximum(
+            tl.max(tl.where(hit_c, lc_q[None, :], float("-inf")), 1),
+            tl.max(tl.where(hit_h, lh_q[None, :], float("-inf")), 1))
+        mejor = tl.where(en_c, tl.maximum(mejor, tl.load(qtoplp_ptr + fc)), mejor)
+        mejor = tl.where(en_h, tl.maximum(mejor, tl.load(qtoplp_ptr + fh)), mejor)
+        hay_q = ((tl.max(hit_c.to(tl.int32), 1) + tl.max(hit_h.to(tl.int32), 1)
+                  ) > 0) | en_c | en_h
+        x_qw = tl.where(hay_q, tl.maximum(mejor, -30.0) / 10.0, 0.0)
+        x_qhay = hay_q.to(tl.float32)
+        x_qtop = (en_c | en_h).to(tl.float32)
         # --- MLP (columnas de W1 en el orden de ``SENALES_VIVO``) ---------------
         acc = base_h[None, :] + zero[:, None]
         acc = _capa(acc, x_lq, w1, 0, ENT, OC)
@@ -343,8 +366,9 @@ def senales_prev_kernel(
         acc = _capa(acc, s_qmax, w1, 3, ENT, OC)
         acc = _capa(acc, s_ent, w1, 4, ENT, OC)
         acc = _capa(acc, s_lse, w1, 5, ENT, OC)
-        acc = _capa(acc, x_copia, w1, 6, ENT, OC)
-        acc = _capa(acc, x_chay, w1, 7, ENT, OC)
+        acc = _capa(acc, x_qw, w1, 6, ENT, OC)
+        acc = _capa(acc, x_qhay, w1, 7, ENT, OC)
+        acc = _capa(acc, x_qtop, w1, 8, ENT, OC)
         h = tl.maximum(acc, 0.0)
         gk = tl.sum(h * tl.load(w2_ptr + ws + oo)[None, :], 1) + tl.load(
             b2_ptr + uso)
@@ -361,8 +385,9 @@ def senales_prev_kernel(
         _guardar(x_ptr, xb, s_qmax, 3, D, K)
         _guardar(x_ptr, xb, s_ent, 4, D, K)
         _guardar(x_ptr, xb, s_lse, 5, D, K)
-        _guardar(x_ptr, xb, x_copia, 6, D, K)
-        _guardar(x_ptr, xb, x_chay, 7, D, K)
+        _guardar(x_ptr, xb, x_qw, 6, D, K)
+        _guardar(x_ptr, xb, x_qhay, 7, D, K)
+        _guardar(x_ptr, xb, x_qtop, 8, D, K)
 
 
 # --- captura liviana (``corrector.CapturaLiviana``), fuera del grafo ------------------
@@ -497,10 +522,12 @@ def _fila_borrador(j, cu_ptr, NREQ, est_ptr, paso_ptr, P: tl.constexpr,
 
 @triton.jit(do_not_specialize=["xs0", "V", "CH", "NREQ"])
 def rechazo_lse_kernel(x_ptr, xs0, V, CH, cu_ptr, NREQ, est_ptr, paso_ptr, part_ptr,
-                       P: tl.constexpr, NPART: tl.constexpr, BR: tl.constexpr,
-                       BV: tl.constexpr):
+                       arg_ptr, P: tl.constexpr, NPART: tl.constexpr,
+                       BR: tl.constexpr, BV: tl.constexpr, ARG: tl.constexpr = False):
     """Por (fila de los logits, tramo del vocabulario de ``CH``): maximo y suma de
-    exp en float32 del tramo (solo las filas del borrador)."""
+    exp en float32 del tramo (solo las filas del borrador). Con ``ARG`` (las senales
+    ``qw_*``, ``qwprev.py``), tambien el indice del maximo del tramo a ``arg_ptr``
+    [filas, NPART] (el primero si hay empate), en la misma pasada."""
     j = tl.program_id(0).to(tl.int64)
     t = tl.program_id(1)
     borr, _, _ = _fila_borrador(j, cu_ptr, NREQ, est_ptr, paso_ptr, P, BR)
@@ -508,12 +535,16 @@ def rechazo_lse_kernel(x_ptr, xs0, V, CH, cu_ptr, NREQ, est_ptr, paso_ptr, part_
         ov = tl.arange(0, BV)
         mv = tl.full([BV], float("-inf"), tl.float32)
         sv = tl.zeros([BV], tl.float32)
+        iv = tl.zeros([BV], tl.int32)
         lo = t * CH
         hi = tl.minimum(lo + CH, V)
         for c0 in range(lo, hi, BV):
             m = c0 + ov < hi
             v = tl.load(x_ptr + j * xs0 + c0 + ov, mask=m,
                         other=float("-inf")).to(tl.float32)
+            if ARG:
+                # cada carril recorre indices crecientes: el primero gana
+                iv = tl.where(v > mv, c0 + ov, iv)
             nm = tl.maximum(mv, v)
             vale = nm > float("-inf")
             sv = tl.where(vale, sv * tl.exp(mv - nm) + tl.exp(v - nm), 0.0)
@@ -522,6 +553,9 @@ def rechazo_lse_kernel(x_ptr, xs0, V, CH, cu_ptr, NREQ, est_ptr, paso_ptr, part_
         S = tl.sum(tl.where(mv > float("-inf"), sv * tl.exp(mv - M), 0.0), 0)
         tl.store(part_ptr + (j * NPART + t) * 2, M)
         tl.store(part_ptr + (j * NPART + t) * 2 + 1, S)
+        if ARG:
+            tl.store(arg_ptr + j * NPART + t,
+                     tl.min(tl.where(mv == M, iv, 2147483647), 0))
 
 
 @triton.jit(do_not_specialize=["xs0", "V", "NREQ", "ks0", "ks1", "LS"])

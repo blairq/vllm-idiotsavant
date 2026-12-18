@@ -13,9 +13,12 @@ corrector uses on the CPU:
   (hidden 16 padded into a 64-wide slot, and a full 64).
 * ``test_largo_context_rule``: ``largo`` uses the exact context at j = 0 and 1 and
   only prev for j >= 2 (synthetic request).
-* ``test_copy_needs_the_copy_module`` and ``test_copy_signals_hand_case``: the
-  version-5 signals ``copia`` / ``copia_hay`` need the copy module; hand case with
-  literal tokens (j = 0, prev match at j = 1 and 3, no prev match, j >= lc).
+* ``test_qwprev_chain_alignment_by_hand``, ``test_qwprev_leaf_second_source`` and
+  ``test_qwprev_new_request_is_empty`` (reference and interpreter): the Qwen4 tail
+  of version 6 (``qwprev.py``): rows i = ns + j stored by hand (anchor 100, 7
+  positions, 2 accepted), the rejected leaf as a second source for j = 0 (the
+  larger log p), the accepted leaf giving rows tau + 2 + j, and an empty store
+  for a new request; the signals ``qw_prev`` / ``qw_prev_hay`` / ``qw_top``.
 * ``test_slot_zero_is_bitwise_identity``: with slot 0 in service the walked matrix
   is the draft scores converted to float32, bit for bit, and g is 0.
 * ``test_padded_layer_equals_format_reference``: a smaller layer padded with zeros
@@ -127,25 +130,37 @@ def _memoria(seed: int, dev: str = "cpu") -> Memoria:
     return m
 
 
-def _copia(seed: int, dev: str = "cpu") -> types.SimpleNamespace:
-    """What ``copia.Copia`` leaves for the layer: per slot c[0 .. lc) (-1 past lc)
-    and lc, random over the small vocabulary so that both copy signals fire."""
+def _llenar_qwprev(q, seed: int) -> None:
+    """A Qwen4-tail store (``qwprev.QwPrev``) with random rows over the small
+    vocabulary (n and the leaf per slot, the spare row empty) so that the three
+    qw signals fire in the signal tests."""
     g = torch.Generator().manual_seed(seed + 1000)
-    lc = torch.randint(0, P + 1, (FILAS,), generator=g, dtype=torch.int32)
-    cont = torch.randint(0, V, (FILAS, P), generator=g, dtype=torch.int32)
-    cont[torch.arange(P)[None, :] >= lc[:, None].long()] = -1
-    return types.SimpleNamespace(cont=cont.to(dev), lc=lc.to(dev))
+    dev = q.tok.device
+    tok = torch.randint(0, V, (FILAS, P + 1, K), generator=g, dtype=torch.int32)
+    q.tok.copy_(tok.to(dev))
+    q.lp.copy_((-torch.rand(FILAS, P + 1, K, generator=g) * 40).to(dev))
+    q.top.copy_(torch.randint(0, V, (FILAS, P + 1), generator=g,
+                              dtype=torch.int32).to(dev))
+    q.toplp.copy_((-torch.rand(FILAS, P + 1, generator=g)).to(dev))
+    n = torch.randint(0, P + 1, (FILAS,), generator=g, dtype=torch.int32)
+    h = torch.randint(0, 2, (FILAS,), generator=g, dtype=torch.int32)
+    n[-1] = 0
+    h[-1] = 0
+    q.n.copy_(n.to(dev))
+    q.hoja.copy_(h.to(dev))
 
 
 def _par(seed: int, largo_n=1024, oculta=64, estado=0,
          dev: str = "cpu") -> tuple[Corrector, Corrector]:
     """(reference on the CPU, kernels on ``dev``) correctors over identical
-    memories and copies."""
+    memories and Qwen4-tail stores."""
     cfg = _cfg(largo_n, oculta, estado)
     ref = Corrector(FILAS - 1, P, torch.device("cpu"), cfg, _memoria(seed),
-                    principal=False, H=H, copia=_copia(seed))
+                    principal=False, H=H)
     ker = Corrector(FILAS - 1, P, torch.device(dev), cfg, _memoria(seed, dev),
-                    principal=False, H=H, copia=_copia(seed, dev))
+                    principal=False, H=H)
+    for c in (ref, ker):
+        _llenar_qwprev(c.qwp, seed)
     ref.kernels = False
     ker.kernels = True
     return ref, ker
@@ -262,64 +277,266 @@ def test_signals_kernel_matches_reference(oculta):
     # the layer moved the live rows
     assert not torch.equal(o_ker[0], scores.reshape(4, P, K, K)[0].float())
     assert float(ker.g.abs().max()) <= 3.0
-    # both copy columns fire somewhere and are 0/1 values
-    xc = ker.x[..., F.SENALES_VIVO.index("copia")].float()
-    xh = ker.x[..., F.SENALES_VIVO.index("copia_hay")].float()
-    assert float(xc.sum()) > 0 and float(xh.sum()) > float(xc.sum())
-    assert set(xh.unique().tolist()) <= {0.0, 1.0} and bool((xc <= xh).all())
+    # the three Qwen4-tail columns fire somewhere (store filled by ``_par``)
+    xh = ker.x[..., F.SENALES_VIVO.index("qw_prev_hay")].float()
+    xt = ker.x[..., F.SENALES_VIVO.index("qw_top")].float()
+    xq = ker.x[..., F.SENALES_VIVO.index("qw_prev")].float()
+    assert float(xh.sum()) > 0 and float(xt.sum()) > 0
+    assert set(xh.unique().tolist()) <= {0.0, 1.0} and bool((xt <= xh).all())
+    assert bool((xq[xh == 0] == 0).all()) and bool((xq[xh == 1] < 0).all())
 
 
-def test_copy_needs_the_copy_module():
-    """Version 5 signals read the copy: no corrector without ``VLLM_Q4_VIVO_COPIA``."""
-    with pytest.raises(ValueError, match="VLLM_Q4_VIVO_COPIA"):
-        Corrector(FILAS - 1, P, torch.device("cpu"), _cfg(), _memoria(0),
-                  principal=False, H=H)
+# --- the Qwen4 tail (``qwprev.py``: qw_prev, qw_prev_hay, qw_top) -------------------
+QV = 64             # vocabulary of the tail tests on the CPU (the card uses the real)
+QW = ("qw_prev", "qw_prev_hay", "qw_top")
 
 
-def _comprobar_copia(c: Corrector, dev: str = "cpu") -> dict:
-    """Hand case of ``copia`` / ``copia_hay`` (``corrector_formato.NORMALIZACION``):
-    slot 0 with c = 40 41 42 43 44 (lc = 5). j = 0: k = 40 -> (1, 1), other k ->
-    (0, 1). j = 1: prev 40, k = 41 -> (1, 1); prev 7 -> (0, 0) for every k. j = 3:
-    prev 42, k = 43 (at index 9 of the 16) -> (1, 1). j = 5 >= lc: prev 44, k =
-    40 -> (0, 0). Returns the x of the copy columns of those (j, prev) rows."""
-    c.copia.cont[0] = torch.tensor([40, 41, 42, 43, 44] + [-1] * (P - 5),
-                                   dtype=torch.int32)
-    c.copia.lc[0] = 5
+def _qw_cache(seed: int, vocab: int) -> torch.Tensor:
+    """Draft candidates [slots, P, 16]: 16 distinct tokens per position."""
+    g = torch.Generator().manual_seed(seed)
+    filas = [torch.randperm(vocab, generator=g)[:K] for _ in range(FILAS * P)]
+    return torch.stack(filas).reshape(FILAS, P, K)
+
+
+def _qw_fuera(cache_row: torch.Tensor, vocab: int, salvo=()) -> int:
+    """A token that is not among the 16 of a row (nor in ``salvo``)."""
+    dentro = set(cache_row.tolist()) | set(salvo)
+    return next(t for t in range(vocab) if t not in dentro)
+
+
+def _qw_x(c: Corrector, j: int, p: int) -> list[tuple[float, float, float]]:
+    """(qw_prev, qw_prev_hay, qw_top) of each k of row (slot 0, j, prev p)."""
+    iq = [F.SENALES_VIVO.index(n) for n in QW]
+    x = c.x[0, j, p].float().cpu()
+    return [tuple(float(x[k, i]) for i in iq) for k in range(K)]
+
+
+def _qw_aplicar(c: Corrector, cand: torch.Tensor, dev: str) -> None:
     spec, vivo, _, _ = _paso(12, num_reqs=1, dev=dev)
-    cand = torch.arange(100, 100 + P * K, dtype=torch.int32).reshape(P, K)
-    cand[0, 2] = 40          # j = 0: k index 2 is c[0]; row p = 2 of j = 1
-    cand[0, 5] = 7           # prev 7 at j = 1 (row p = 5)
-    cand[1, 4] = 41          # j = 1: k index 4 is c[1]
-    cand[2, 6] = 42          # prev 42 at j = 3 (row p = 6)
-    cand[3, 9] = 43          # j = 3: k index 9 is c[3]
-    cand[4, 1] = 44          # prev 44 at j = 5 (row p = 1)
-    cand[5, 0] = 40          # j = 5 >= lc
-    pares = torch.zeros(P, K, K).half().to(dev)
-    c.aplicar(spec, vivo, cand.to(dev), pares, 1)
-    ic, ih = F.SENALES_VIVO.index("copia"), F.SENALES_VIVO.index("copia_hay")
-    x = c.x[0].float().cpu()                              # [j, prev, k, D]
-    filas = {"j0": (0, 0), "j1 prev 40": (1, 2), "j1 prev 7": (1, 5),
-             "j3 prev 42": (3, 6), "j5 prev 44": (5, 1)}
-    return {n: (x[j, p, :, ic].tolist(), x[j, p, :, ih].tolist())
-            for n, (j, p) in filas.items()}
+    c.aplicar(spec, vivo, cand.to(dev), torch.zeros(P, K, K).half().to(dev), 1)
 
 
-def _esperado_copia() -> dict:
-    uno, cero = [1.0] * K, [0.0] * K
-
-    def en(i):
-        return [1.0 if m == i else 0.0 for m in range(K)]
-
-    return {"j0": (en(2), uno), "j1 prev 40": (en(4), uno), "j1 prev 7": (cero, cero),
-            "j3 prev 42": (en(9), uno), "j5 prev 44": (cero, cero)}
+def _qw_esperado(planted: dict, K_=K) -> list[tuple[float, float, float]]:
+    out = [(0.0, 0.0, 0.0)] * K_
+    for k, v in planted.items():
+        out[k] = v
+    return out
 
 
-def test_copy_signals_hand_case():
-    """j = 0 against c[0]; j >= 1 needs prev == c[j - 1]; nothing at j >= lc (also
-    through the kernel in the interpreter)."""
-    ref, ker = _par(4)
-    for c in (ref, ker):
-        assert _comprobar_copia(c) == _esperado_copia()
+def _qw_cerca(got, esperado, nombre: str) -> None:
+    for k, (a, b) in enumerate(zip(got, esperado, strict=True)):
+        assert a[1:] == b[1:], (nombre, k, a, b)
+        assert abs(a[0] - b[0]) < 3e-3, (nombre, k, a, b)
+
+
+def _comprobar_qwprev_cadena(c: Corrector, dev: str = "cpu", vocab: int = QV,
+                             seed: int = 200) -> dict:
+    """Chain step by hand (``corrector_formato.CONTEXTO_QWPREV``): slot 0, anchor at
+    position 100, 7 draft positions (logits rows 0..6 predict 101..107, row 7 the
+    bonus), 2 accepted -> ns = 3, so the next anchor is 103 and the next step's j
+    predicts 104 + j = what row i = 3 + j predicted: rows 3..6 are stored (n = 4;
+    i < nb = 7). Row 3's most probable token is planted outside its 16. Then the
+    signals of the next step: j = 0, k = 2 is among the 16 of row 3 and k = 7 is
+    row 3's most probable; j = 3, k = 1 is among the 16 of row 6; j = 4 >= n gets
+    nothing even with a stored token; every other cell is 0."""
+    q = c.qwp
+    cache = _qw_cache(seed, vocab)
+    g = torch.Generator().manual_seed(seed + 1)
+    x = torch.randn(P + 1, vocab, generator=g) * 3
+    fuera = _qw_fuera(cache[0, 3], vocab)
+    x[3, fuera] = x[3].max() + 2.0
+    cu = torch.tensor([0, P + 1], dtype=torch.int32, device=dev)
+    est = torch.zeros(P + 1, dtype=torch.int64, device=dev)
+    paso = torch.arange(P + 1, device=dev)
+    q.rechazo(x.to(dev), cu, est, paso, cache.to(dev), None, c.kernels)
+    idx = torch.tensor([0], dtype=torch.int32, device=dev)
+    q.verificado(idx, torch.tensor([3], dtype=torch.int32, device=dev), c.kernels)
+    ls = torch.log_softmax(x.double(), -1).float()
+    assert int(q.n[0]) == 4 and int(q.hoja[0]) == 0
+    for j in range(4):
+        i = 3 + j
+        assert q.tok[0, j].cpu().tolist() == cache[0, i].tolist(), j
+        torch.testing.assert_close(q.lp[0, j].cpu(), ls[i, cache[0, i]], atol=2e-5,
+                                   rtol=1e-5)
+        assert int(q.top[0, j]) == int(x[i].argmax()), j
+        torch.testing.assert_close(q.toplp[0, j].cpu(), ls[i].max(), atol=2e-5,
+                                   rtol=1e-5)
+    assert int(q.top[0, 0]) == fuera
+    # nothing left pending for the slot
+    assert int(q.s_ok[0].abs().sum()) == 0
+    cand = torch.arange(1000, 1000 + P * K, dtype=torch.int32).reshape(P, K)
+    cand[0, 2] = cache[0, 3, 5]
+    cand[0, 7] = fuera
+    cand[3, 1] = cache[0, 6, 0]
+    cand[4, 0] = cache[0, 3, 5]
+    _qw_aplicar(c, cand, dev)
+
+    def v(lp: float) -> float:
+        return max(lp, -30.0) / 10.0
+
+    t6 = float(cache[0, 6, 0] == x[6].argmax())
+    _qw_cerca(_qw_x(c, 0, 0), _qw_esperado({
+        2: (v(float(ls[3, cache[0, 3, 5]])), 1.0, 0.0),
+        7: (v(float(ls[3, fuera])), 1.0, 1.0)}), "j0")
+    for p in (0, 5):
+        _qw_cerca(_qw_x(c, 3, p), _qw_esperado({
+            1: (v(float(ls[6, cache[0, 6, 0]])), 1.0, t6)}), f"j3 prev {p}")
+        for j in (1, 2, 4, 5, 6):
+            _qw_cerca(_qw_x(c, j, p), _qw_esperado({}), f"j{j} prev {p}")
+    return {"n": int(q.n[0]), "top_fuera": fuera, "control": q.control()}
+
+
+def _qw_arbol(c_or_q, dev: str, monkeypatch, vocab: int, seed: int,
+              kernels: bool):
+    """A tree step (shape (1,): chain rows 0..6, the leaf row 7 under node 1) for
+    slots 0 and 2, both cut at node 1: slot 0 rejects the leaf (ns = 2), slot 2
+    accepts it (ns = 3). Returns (x, cache, idx) after rejection and verification
+    through ``c_or_q`` (a QwPrev). The leaf row's most probable token and chain row
+    2's are planted outside the 16 of position 2."""
+    from vllm.idiotsavant import arbol_q4
+    from vllm.idiotsavant.vivo import arbol_vivo as AV
+
+    T = arbol_q4.T
+    q = c_or_q
+    idx = torch.tensor([0, 2], dtype=torch.int32, device=dev)
+    st = AV._Estado(FILAS, T, idx.device)
+    pad = torch.tensor(arbol_q4.padres_forma((1,)), dtype=torch.int32)
+    for sl, ac in ((0, 0), (2, 1)):
+        st.padre[sl] = pad.to(dev)
+        st.tau[sl] = 1
+        st.acepta[sl] = ac
+    monkeypatch.setattr(AV, "_estados", {idx.device: st})
+    monkeypatch.setattr(AV, "en_arbol", lambda: True)
+    cache = _qw_cache(seed, vocab)
+    g = torch.Generator().manual_seed(seed + 1)
+    x = torch.randn(2 * T, vocab, generator=g) * 3
+    f7 = _qw_fuera(cache[0, 2], vocab)
+    f2 = _qw_fuera(cache[0, 2], vocab, salvo=(f7,))
+    x[7, f7] = x[7].max() + 2.0
+    x[2, f2] = x[2].max() + 2.0
+    cu = torch.tensor([0, T, 2 * T], dtype=torch.int32, device=dev)
+    est = idx.repeat_interleave(T)
+    paso = torch.arange(T, device=dev).repeat(2)
+    arbol = AV.pasos_rechazo(est, paso)
+    q.rechazo(x.to(dev), cu, est, paso, cache.to(dev), arbol, kernels)
+    q.verificado(idx, torch.tensor([2, 3], dtype=torch.int32, device=dev), kernels)
+    return x, cache, (f7, f2)
+
+
+def _comprobar_qwprev_hoja(c: Corrector, dev: str, monkeypatch, vocab: int = QV,
+                           seed: int = 300) -> dict:
+    """With the tree: slot 0 (leaf at the cut rejected, ns = 2) stores chain rows
+    2..5 (i < nb = 6: the chain's bonus row 6 is not a draft row) and the leaf row
+    as a second source for j = 0 (it predicts position tau + 1 = 2); slot 2 (leaf
+    accepted, ns = 3) stores chain rows tau + 2 + j = 3..5 and no leaf. Signals of
+    slot 0 at j = 0: a token in both sources takes the larger log p; the leaf's
+    most probable and chain row 2's most probable both give qw_top."""
+    from vllm.idiotsavant import arbol_q4
+
+    T = arbol_q4.T
+    q = c.qwp
+    x, cache, (f7, f2) = _qw_arbol(q, dev, monkeypatch, vocab, seed, c.kernels)
+    ls = torch.log_softmax(x.double(), -1).float()
+    assert int(q.n[0]) == 4 and int(q.hoja[0]) == 1
+    assert int(q.n[2]) == 3 and int(q.hoja[2]) == 0
+    for sl, ns, base, n in ((0, 2, 0, 4), (2, 3, T, 3)):
+        for j in range(n):
+            i = ns + j
+            assert q.tok[sl, j].cpu().tolist() == cache[sl, i].tolist(), (sl, j)
+            torch.testing.assert_close(q.lp[sl, j].cpu(), ls[base + i, cache[sl, i]],
+                                       atol=2e-5, rtol=1e-5)
+            assert int(q.top[sl, j]) == int(x[base + i].argmax()), (sl, j)
+    # the leaf of slot 0: logits row 7, the 16 of position 2
+    assert q.tok[0, P].cpu().tolist() == cache[0, 2].tolist()
+    torch.testing.assert_close(q.lp[0, P].cpu(), ls[7, cache[0, 2]], atol=2e-5,
+                               rtol=1e-5)
+    assert int(q.top[0, P]) == f7 and int(q.top[0, 0]) == f2
+    assert int(q.s_ok.abs().sum()) == 0
+    cand = torch.arange(1000, 1000 + P * K, dtype=torch.int32).reshape(P, K)
+    k9 = cache[0, 2, 9]
+    cand[0, 4] = k9          # in both sources: the larger log p
+    cand[0, 5] = f7          # the leaf's most probable
+    cand[0, 6] = f2          # chain row 2's most probable
+    _qw_aplicar(c, cand, dev)
+
+    def v(lp: float) -> float:
+        return max(lp, -30.0) / 10.0
+
+    _qw_cerca(_qw_x(c, 0, 0), _qw_esperado({
+        4: (v(max(float(ls[2, k9]), float(ls[7, k9]))), 1.0, 0.0),
+        5: (v(float(ls[7, f7])), 1.0, 1.0),       # only in the leaf (its top)
+        6: (v(float(ls[2, f2])), 1.0, 1.0)}), "hoja j0")  # only in the chain
+    return {"n": [int(q.n[0]), int(q.n[2])], "hoja": [int(q.hoja[0]),
+                                                       int(q.hoja[2])]}
+
+
+def _comprobar_qwprev_vacio(c: Corrector, dev: str = "cpu") -> None:
+    """A new request in a slot starts with nothing stored (``reiniciar``), and its
+    first verification with nothing pending stores nothing: every qw cell is 0."""
+    _comprobar_qwprev_cadena(c, dev)
+    q = c.qwp
+    assert int(q.n[0]) == 4
+    c.reiniciar(0)
+    assert int(q.n[0]) == 0 and int(q.hoja[0]) == 0 and int(q.s_ok[0].sum()) == 0
+    cand = torch.arange(1000, 1000 + P * K, dtype=torch.int32).reshape(P, K)
+    cand[0, :] = q.tok[0, 0].cpu()           # the old tokens are still in memory
+    _qw_aplicar(c, cand, dev)
+    for j in range(P):
+        _qw_cerca(_qw_x(c, j, 0), _qw_esperado({}), f"vacio j{j}")
+    q.verificado(torch.tensor([0], dtype=torch.int32, device=dev),
+                 torch.tensor([1], dtype=torch.int32, device=dev), c.kernels)
+    assert int(q.n[0]) == 0 and int(q.hoja[0]) == 0
+
+
+def _qwprev_paridad(dev: str, monkeypatch, vocab: int) -> dict:
+    """Two ranks (``rango`` 0 and 1) with the same logits and steps (a chain step,
+    then a tree step) leave bit-identical stores and the same control sums."""
+    from vllm.idiotsavant.vivo.qwprev import QwPrev
+
+    qs = [QwPrev(FILAS - 1, torch.device(dev), rango=r) for r in (0, 1)]
+    for q in qs:
+        cache = _qw_cache(400, vocab)
+        g = torch.Generator().manual_seed(401)
+        x = torch.randn(P + 1, vocab, generator=g) * 3
+        cu = torch.tensor([0, P + 1], dtype=torch.int32, device=dev)
+        est = torch.full((P + 1,), 3, dtype=torch.int64, device=dev)
+        q.rechazo(x.to(dev), cu, est, torch.arange(P + 1, device=dev),
+                  cache.to(dev), None, True)
+        q.verificado(torch.tensor([3], dtype=torch.int32, device=dev),
+                     torch.tensor([2], dtype=torch.int32, device=dev), True)
+        _qw_arbol(q, dev, monkeypatch, vocab, 402, True)
+    enteros = {torch.float32: torch.int32}
+    for nombre in ("tok", "lp", "top", "toplp", "n", "hoja", "s_ok", "ctl"):
+        a, b = getattr(qs[0], nombre), getattr(qs[1], nombre)
+        assert torch.equal(a.view(enteros.get(a.dtype, a.dtype)),
+                           b.view(enteros.get(b.dtype, b.dtype))), nombre
+    c0, c1 = qs[0].control(), qs[1].control()
+    assert (c0["rango"], c1["rango"]) == (0, 1)
+    c0.pop("rango")
+    c1.pop("rango")
+    assert c0 == c1 and c0["filas"] == 5 + 4 + 3 + 1 and c0["llamadas"] == 2
+    return c0
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+def test_qwprev_chain_alignment_by_hand(kernels):
+    """i = ns + j while i < nb, the 16 with their log p and the most probable of
+    each stored row, and the three signals of the next step (reference on the CPU
+    and kernels in the interpreter)."""
+    ref, ker = _par(30)
+    _comprobar_qwprev_cadena(ker if kernels else ref)
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+def test_qwprev_leaf_second_source(monkeypatch, kernels):
+    ref, ker = _par(31)
+    _comprobar_qwprev_hoja(ker if kernels else ref, "cpu", monkeypatch)
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+def test_qwprev_new_request_is_empty(kernels):
+    ref, ker = _par(32)
+    _comprobar_qwprev_vacio(ker if kernels else ref)
 
 
 def _comprobar_largo(c: Corrector, dev: str = "cpu") -> dict:
@@ -554,7 +771,7 @@ def _corrector_principal(tmp_path, monkeypatch, seed: int,
     monkeypatch.setenv("VLLM_Q4_VIVO_DIR", str(tmp_path / "corridas"))
     monkeypatch.setattr(C.CapturaLiviana, "_escritor", lambda self: None)
     c = Corrector(FILAS - 1, P, torch.device(dev), _cfg(), _memoria(seed, dev),
-                  principal=True, H=H, copia=_copia(seed, dev))
+                  principal=True, H=H)
     return c
 
 

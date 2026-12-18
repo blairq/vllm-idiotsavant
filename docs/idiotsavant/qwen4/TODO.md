@@ -743,3 +743,8 @@ falta en los dos y en cada paso, más guardar por ranura `cand`, `lp`, `ns` y `n
 del paso anterior. Primero, solo lectura: si el verificador de upstream ya deja por
 fila el lse o la log p en los dos rangos (`_compute_local_logits_stats_kernel`,
 `_compute_cumulative_log_p_kernel`).
+
+18-12: hecho en código como versión 6 de las señales (DECISIONES fila 95:
+`qw_prev`, `qw_prev_hay`, `qw_top`; `qwprev.py`, en todos los rangos, sin la
+copia). Falta: pruebas de placa, engine arriba con la capa y carga en vivo con
+`/vivo/estado` → fila `qwprev rangos ok`, y la ablación (t) sobre la captura v6.

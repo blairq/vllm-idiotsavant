@@ -444,9 +444,6 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         env["Q4_VIVO_COPIA"] = "1"
     p.anotar(f"copia        contadores {'prendidos' if copia else 'apagados'} "
              "(VLLM_Q4_VIVO_COPIA del compose)")
-    if a.corrector and not copia:
-        raise SystemExit("--corrector pide --copia (las senales copia y copia_hay "
-                         "de la capa, version 5, leen la continuacion de la copia)")
     revisar_empujon(a)
     p.anotar("empujon      " + (
         f"al quedar sana la API: lista n {a.lista}, beta {a.beta_lista}, beta_pares "
@@ -477,14 +474,21 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
              f"({'con' if copia else 'sin'} los contadores pedidos)")
     if instalada != copia:
         raise SystemExit("los contadores de la copia no quedaron como se pidio")
-    if copia or a.corrector:
-        # la copia en cada rango (la capa lee la misma en todos): corte si falta
-        # en alguno, si no coinciden o si hay desfases
+    if copia:
+        # los contadores de la copia en cada rango: corte si faltan en alguno, si
+        # no coinciden o si hay desfases
         ok_r, fila_r = filas_copia_rangos(http("/vivo/estado", clave()), copia,
                                           exigir_datos=False)
         p.anotar(fila_r)
         if not ok_r:
             raise SystemExit("la copia no quedo igual en todos los rangos")
+    if a.corrector:
+        # la cola del Qwen4 de las senales qw_* (va con la capa), igual en todos
+        ok_q, fila_q = filas_qwprev_rangos(http("/vivo/estado", clave()),
+                                           exigir_datos=False)
+        p.anotar(fila_q)
+        if not ok_q:
+            raise SystemExit("la cola del Qwen4 no quedo igual en todos los rangos")
     if getattr(a, "lista", None):
         poner_empujon(p, k=clave(), a=a, motivo="vivo_engine subir")
     else:
@@ -944,6 +948,10 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
                                       exigir_datos=True)
     p.anotar(fila_r)
     malos += not ok_r
+    # la cola del Qwen4 de la capa, la misma en todos los rangos
+    ok_q, fila_q = filas_qwprev_rangos(http("/vivo/estado", k), exigir_datos=True)
+    p.anotar(fila_q)
+    malos += not ok_q
     if malos:
         raise SystemExit(f"{malos} pedidos o filas MAL")
 
@@ -983,20 +991,19 @@ COPIA_CONTROL = ("llamadas", "pasos", "desfases", "filas", "con_copia", "suma_lc
 def filas_copia_rangos(est: dict, pedida: bool, exigir_datos: bool
                        ) -> tuple[bool, str]:
     """(ok, fila) de la copia de cada rango en ``/vivo/estado`` (``rangos[i]
-    ["copia"]``, ``copia.Copia.control``): la copia de la capa (version 5) tiene
-    que ser la misma en todos los rangos. MAL si se pidio (``pedida``) o la capa
-    esta prendida y algun rango no la tiene, si los rangos no coinciden en
-    ``COPIA_CONTROL`` (llamadas, pasos, desfases y la suma de control de lo que
-    queda para la capa: filas, con copia, suma de lc), si algun rango tiene
-    desfases o, con ``exigir_datos``, si alguno no recibio verificaciones."""
+    ["copia"]``, ``copia.Copia.control``): los contadores tienen que ser los
+    mismos en todos los rangos (desde la version 6 de las senales la capa no lee
+    la copia). MAL si se pidio (``pedida``) y algun rango no la tiene, si los
+    rangos no coinciden en ``COPIA_CONTROL`` (llamadas, pasos, desfases y la suma
+    de control de la continuacion: filas, con copia, suma de lc), si algun rango
+    tiene desfases o, con ``exigir_datos``, si alguno no recibio
+    verificaciones."""
     rangos = est.get("rangos") or []
-    capa = est.get("corrector") is not None
     copias = [(r.get("rango"), r.get("copia")) for r in rangos]
     con = [(i, c) for i, c in copias if c is not None]
     if not con:
-        if pedida or capa:
-            return False, ("copia rangos MAL ningun rango tiene la copia"
-                           + (" y la capa esta prendida" if capa else ""))
+        if pedida:
+            return False, "copia rangos MAL ningun rango tiene la copia"
         return True, "copia rangos sin la copia (no pedida)"
     sin = [i for i, c in copias if c is None]
     if sin:
@@ -1016,6 +1023,41 @@ def filas_copia_rangos(est: dict, pedida: bool, exigir_datos: bool
                   f"{d['llamadas']}, pasos {d['pasos']}, desfases 0, para la capa "
                   f"filas {d['filas']} con copia {d['con_copia']} suma lc "
                   f"{d['suma_lc']}")
+
+
+QWPREV_CONTROL = ("llamadas", "filas", "suma_tokens", "suma_lp", "suma_top")
+
+
+def filas_qwprev_rangos(est: dict, exigir_datos: bool) -> tuple[bool, str]:
+    """(ok, fila) de la cola del Qwen4 de cada rango en ``/vivo/estado``
+    (``rangos[i]["qwprev"]``, ``qwprev.QwPrev.control``): las senales ``qw_*`` de la
+    capa (version 6) tienen que salir de lo mismo en todos los rangos. Sin la capa:
+    ok y nada que comparar. MAL si con la capa algun rango no la tiene, si los
+    rangos no coinciden en ``QWPREV_CONTROL`` (llamadas, filas guardadas, suma de
+    tokens, de log p cuantizadas y de los mas probables) o, con ``exigir_datos``, si
+    ninguno guardo filas."""
+    rangos = est.get("rangos") or []
+    capa = est.get("corrector") is not None
+    qs = [(r.get("rango"), r.get("qwprev")) for r in rangos]
+    con = [(i, c) for i, c in qs if c is not None]
+    if not capa and not con:
+        return True, "qwprev rangos sin la capa (nada que comparar)"
+    sin = [i for i, c in qs if c is None]
+    if not con or sin:
+        return False, f"qwprev rangos MAL sin la cola del Qwen4 en el rango {sin}"
+    vals = [tuple(int(c.get(k, -1)) for k in QWPREV_CONTROL) for _, c in con]
+    texto = "; ".join(f"rango {i}: " + " ".join(f"{k} {v}" for k, v in
+                                                 zip(QWPREV_CONTROL, x))
+                      for (i, _), x in zip(con, vals))
+    if any(x != vals[0] for x in vals[1:]):
+        return False, f"qwprev rangos MAL los rangos no coinciden ({texto})"
+    d = dict(zip(QWPREV_CONTROL, vals[0]))
+    if exigir_datos and d["filas"] == 0:
+        return False, f"qwprev rangos MAL ningun rango guardo filas ({texto})"
+    return True, (f"qwprev rangos ok  {len(con)} rangos iguales: llamadas "
+                  f"{d['llamadas']}, filas guardadas {d['filas']}, suma de tokens "
+                  f"{d['suma_tokens']}, suma de log p (en entero, cuantizada) "
+                  f"{d['suma_lp']}, top {d['suma_top']}")
 
 
 def anotar_copia(p: Panel, texto: str) -> bool:

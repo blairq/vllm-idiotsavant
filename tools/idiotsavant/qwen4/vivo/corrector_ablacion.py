@@ -18,10 +18,11 @@ que la variante saca van en cero al entrenar y al evaluar:
   ``sig_qmax``, ``sig_ent``, ``sig_lse``, ``largo``; (l) las de (k) y ``veces_par``;
   (m) todas menos ``par``; (n) menos ``sig_qmax``; (o) menos ``sig_ent``; (p)
   menos ``sig_lse``; (q) menos las tres ``sig_*``; (r) solo ``lq_sin`` y ``par``;
-  (s) todas menos ``copia`` y ``copia_hay`` (va despues de (a)).
+  (t) todas menos ``qw_prev``, ``qw_prev_hay`` y ``qw_top`` (va despues de (a);
+  la (s), sin la copia, salio con la version 6: la copia ya no es entrada).
   Una variante que nombra una senal que la version no trae se saltea, y tambien
-  una con las mismas columnas en cero que otra anterior (con la version 5, de 8
-  senales: (k) y (l) son (s); con la 4, de 6: (f) es (c), y (k) y (l) son (a)).
+  una con las mismas columnas en cero que otra anterior (con la version 6, de 9
+  senales: (k) y (l) son (t); con la 4, de 6: (f) es (c), y (k) y (l) son (a)).
   La capa en cero es el competidor (0).
 
 Una columna en cero es lo mismo que sacarla de la entrada: no aporta a g y su
@@ -79,7 +80,7 @@ PARES = ("suc", "largo", "veces_par", "sig_n")
 SOLO_C = ("lq_sin", "par", "sig_qmax", "sig_ent", "sig_lse")
 SEIS = (*SOLO_C, "largo")
 SIGS = ("sig_qmax", "sig_ent", "sig_lse")
-COPIA = ("copia", "copia_hay")
+QW = ("qw_prev", "qw_prev_hay", "qw_top")
 
 
 def variantes(senales: tuple[str, ...]) -> tuple:
@@ -88,7 +89,7 @@ def variantes(senales: tuple[str, ...]) -> tuple:
     n = len(senales)
     return (
         ("a", f"las {n}", (), False),
-        ("s", "todas menos copia y copia_hay", COPIA, False),
+        ("t", "todas menos qw_prev, qw_prev_hay y qw_top", QW, False),
         ("b", "solo lq_sin + tramo + posicion",
          tuple(x for x in senales if x != "lq_sin"), False),
         ("c", "lq_sin, par, sig_qmax, sig_ent, sig_lse",

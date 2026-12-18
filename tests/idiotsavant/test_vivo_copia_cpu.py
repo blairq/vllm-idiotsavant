@@ -443,7 +443,9 @@ def test_ranks_row_equal_ok_different_mal():
             "corrector": None}
     assert ve.filas_copia_rangos(nada, False, False)[0]
     assert not ve.filas_copia_rangos(nada, True, False)[0]
-    assert not ve.filas_copia_rangos({**nada, "corrector": {}}, False, False)[0]
+    # since signal version 6 the layer does not read the copy: no copy with the
+    # layer on and the counters not asked for is fine
+    assert ve.filas_copia_rangos({**nada, "corrector": {}}, False, False)[0]
     cero = [{"rango": r, "copia": C.Copia(RANURAS, 7, torch.device("cpu"),
                                           kernels=False, rango=r).control()}
             for r in range(2)]

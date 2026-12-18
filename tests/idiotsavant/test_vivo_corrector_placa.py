@@ -21,6 +21,12 @@ inputs as the interpreter tests in ``test_vivo_corrector_engine.py``.
   and only prev for j >= 2 (synthetic request).
 * ``test_warmup_on_gpu``: the startup warm-up compiles the kernels outside the
   graph without changing the state.
+* ``test_qwprev_chain_alignment_on_gpu``, ``test_qwprev_leaf_second_source_on_gpu``,
+  ``test_qwprev_new_request_is_empty_on_gpu`` and
+  ``test_qwprev_ranks_bit_identical_on_gpu``: the Qwen4 tail (``qwprev.py``,
+  signals ``qw_prev`` / ``qw_prev_hay`` / ``qw_top``) with the full vocabulary:
+  i = ns + j by hand, the rejected leaf as a second source for j = 0, an empty
+  store for a new request, and ranks 0 and 1 bit for bit.
 * ``test_kernels_compiled_not_interpreted``: the kernels are compiled for the
   card (``JITFunction`` with compiled variants), not interpreted.
 
@@ -196,15 +202,41 @@ def test_largo_context_rule_on_gpu():
     print(f"largo: {T._comprobar_largo(c, DEV)}")
 
 
-def test_copy_signals_hand_case_on_gpu():
-    """``copia`` / ``copia_hay`` on the card: literal tokens, j = 0 against c[0],
-    prev match at j = 1 and 3 (k at index 9 of the 16), no prev match, j >= lc
-    (the same hand case as the interpreter test)."""
-    _, c = T._par(4, dev=DEV)
-    got = T._comprobar_copia(c, DEV)
-    assert got == T._esperado_copia(), got
-    print("copia: j0 k=c[0] en 2; j1 prev c[0] k=c[1] en 4; j1 prev 7 nada; "
-          "j3 prev c[2] k=c[3] en 9; j5 >= lc nada")
+VOCAB_Q4 = 248320   # the Qwen4 vocabulary (full rows, as after the all-gather)
+
+
+def test_qwprev_chain_alignment_on_gpu():
+    """The Qwen4 tail on the card with the full vocabulary: anchor at 100, 7
+    positions, 2 accepted -> ns = 3, rows i = 3 + j stored (n = 4) with their 16
+    log p and the most probable (planted outside the 16 of row 3), and the three
+    signals of the next step (hand case of the interpreter test)."""
+    _, c = T._par(30, dev=DEV)
+    r = T._comprobar_qwprev_cadena(c, DEV, vocab=VOCAB_Q4)
+    print(f"qwprev cadena: n {r['n']}, top fuera de los 16 {r['top_fuera']}, "
+          f"control {r['control']}")
+
+
+def test_qwprev_leaf_second_source_on_gpu(monkeypatch):
+    """With the tree on the card: a rejected leaf at the cut is a second source for
+    j = 0 (the larger log p where both have the token); an accepted leaf gives
+    the chain rows tau + 2 + j and no leaf."""
+    _, c = T._par(31, dev=DEV)
+    r = T._comprobar_qwprev_hoja(c, DEV, monkeypatch, vocab=VOCAB_Q4)
+    print(f"qwprev hoja: n {r['n']}, hoja {r['hoja']} (ranuras 0 y 2)")
+
+
+def test_qwprev_new_request_is_empty_on_gpu():
+    """A new request in a slot starts with an empty store: every qw cell is 0."""
+    _, c = T._par(32, dev=DEV)
+    T._comprobar_qwprev_vacio(c, DEV)
+    print("qwprev pedido nuevo: n 0, hoja 0, celdas qw en 0")
+
+
+def test_qwprev_ranks_bit_identical_on_gpu(monkeypatch):
+    """Rank 0 and rank 1 with the same full-vocabulary logits (a chain step and a
+    tree step) keep bit-identical stores and the same control sums."""
+    c = T._qwprev_paridad(DEV, monkeypatch, VOCAB_Q4)
+    print(f"qwprev rangos 0 y 1 iguales bit a bit: {c}")
 
 
 
@@ -214,11 +246,13 @@ def test_kernels_compiled_not_interpreted():
     from triton.runtime.jit import JITFunction
 
     from vllm.idiotsavant.vivo import corrector_kernels as CK
+    from vllm.idiotsavant.vivo import qwprev_kernels as QK
 
     for nombre in ("ngramas_kernel", "senales_pos_kernel", "senales_prev_kernel",
                    "captura_propuesta_kernel", "captura_emitido_kernel",
-                   "rechazo_lse_kernel", "rechazo_lp_kernel"):
-        k = getattr(CK, nombre)
+                   "rechazo_lse_kernel", "rechazo_lp_kernel",
+                   "qwprev_fila_kernel", "qwprev_paso_kernel"):
+        k = getattr(QK if nombre.startswith("qwprev") else CK, nombre)
         assert isinstance(k, JITFunction), f"{nombre}: {type(k).__name__}"
         compilados = sum(len(c[0]) for c in k.device_caches.values())
         print(f"{nombre}: compilado para la placa, {compilados} variantes")

@@ -562,11 +562,14 @@ def test_senales_sin_puesto_entre_los_16():
     nombres = list(F.SENALES_VIVO)
     # version 4 (17-12, poda aprobada por el dueno): las 6 senales con peso;
     # ``largo`` sigue con el contexto de la version 3. Version 5 (18-12): y la
-    # copia con tokens literales (``copia``, ``copia_hay``)
+    # copia con tokens literales (``copia``, ``copia_hay``). Version 6 (18-12, orden
+    # del dueno): sin la copia y con la cola del Qwen4, tambien con tokens
+    # literales (``qw_*``; ``qw_top`` es el mas probable de todo el vocabulario del
+    # Qwen4, no un puesto entre los 16)
     assert nombres == ["lq_sin", "par", "largo", "sig_qmax", "sig_ent", "sig_lse",
-                       "copia", "copia_hay"]
-    assert len(nombres) == F.D == 8 and F.ENTRADA == 18
-    assert F.SENALES_VERSION == 5 and F.D_POR_VERSION[4] != F.D
+                       "qw_prev", "qw_prev_hay", "qw_top"]
+    assert len(nombres) == F.D == 9 and F.ENTRADA == 19
+    assert F.SENALES_VERSION == 6 and F.D_POR_VERSION[5] != F.D
     assert not hasattr(F, "CAMINO") and "solo p" in F.CONTEXTO_LARGO
     assert not [x for x in nombres if re.search(r"pri|puesto|rank|orden", x)]
     viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
@@ -1066,12 +1069,13 @@ def test_poda_a_seis_senales_fila_90():
     sys.path.insert(0, str(RAIZ))
     from vllm.idiotsavant.vivo import corrector_formato as F
 
-    # las 6 de la poda siguen primero; la version 5 (18-12) suma la copia detras
+    # las 6 de la poda siguen primero; la version 5 (18-12) sumaba la copia detras;
+    # la 6 (18-12) la saca y suma la cola del Qwen4 (fila 95)
     assert F.SENALES_VIVO[:6] == ("lq_sin", "par", "largo", "sig_qmax", "sig_ent",
                                   "sig_lse")
-    assert F.SENALES_VIVO[6:] == ("copia", "copia_hay")
-    assert F.D_POR_VERSION[4] == 6 and F.SENALES_VERSION == 5
-    assert F.D_POR_VERSION[5] == F.D == 8 and F.ENTRADA == 18
+    assert F.D_POR_VERSION[4] == 6 and F.D_POR_VERSION[5] == 8
+    assert F.SENALES_VERSION == 6 and F.D_POR_VERSION[6] == F.D == 9
+    assert F.ENTRADA == 19
     assert set(F.NORMALIZACION) == set(F.SENALES_VIVO)
     assert not {"s_hoja", "x_hoja", "g_hoja"} & set(F.CAMPOS_ARBOL)
     viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
@@ -1094,12 +1098,13 @@ def test_poda_a_seis_senales_fila_90():
 def test_contadores_copia_fila_91():
     """Fila 91 (17-12): los contadores de la copia, desactivados por defecto, solo
     cuentan: los kernels escriben solo en sus propios bufferes (tabla, anillo,
-    cuentas, ultimo token y, desde la version 5 de las senales, la copia del paso
-    que viene que lee la capa: ``cont``, ``lc``), nunca en los tokens, lo muestreado
-    ni la propuesta, y el borrador no los nombra; el Vivo los instala solo con la
-    opcion, en todos los rangos (las senales de la capa son las mismas en los dos),
-    con el bloque de lineas del registro solo en el principal; cada rango publica
-    su control en ``/vivo/estado`` y ``subir``/``carga`` lo comparan."""
+    cuentas, ultimo token y la copia del paso que viene, ``cont``, ``lc``, que
+    leia la capa en la version 5), nunca en los tokens, lo muestreado ni la
+    propuesta, y el borrador no los nombra; el Vivo los instala solo con la
+    opcion, en todos los rangos, con el bloque de lineas del registro solo en el
+    principal; cada rango publica su control en ``/vivo/estado`` y
+    ``subir``/``carga`` lo comparan. Desde el 18-12 (orden del dueno y la
+    ablacion) la capa no lee la copia ni la pide."""
     envs = (RAIZ / "vllm" / "envs.py").read_text()
     assert ('"VLLM_Q4_VIVO_COPIA": lambda: os.getenv("VLLM_Q4_VIVO_COPIA", "0")\n'
             '    not in ("", "0"),' in envs)
@@ -1123,9 +1128,11 @@ def test_contadores_copia_fila_91():
     assert '"copia": self.copia.control() if self.copia is not None else None' in ctl
     ve = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo_engine.py").read_text()
     assert ve.count("filas_copia_rangos(http(") == 2
-    assert "copia=self.copia" in ctl
+    # 18-12: la capa no recibe la copia
+    assert "copia=self.copia" not in ctl
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 91 |")]
     assert fila and "desactivada por defecto" in fila[0] and "desfases 0" in fila[0]
+    assert "salieron de la capa el 18-12" in fila[0]
 
 
 def test_ciclos_doble_fila_92():
@@ -1173,25 +1180,60 @@ def test_empujon_aplicado_fila_93():
 
 def test_senales_v5_copia_fila_94():
     """Fila 94 (18-12): senales version 5 con la copia (tokens literales), la copia
-    en todos los rangos con su control comparado por ``subir`` y ``carga``, y la
-    capa que corta sin ``VLLM_Q4_VIVO_COPIA``."""
+    en todos los rangos con su control comparado por ``subir`` y ``carga``. Desde
+    la version 6 (18-12, orden del dueno; la ablacion dio que no aportaban) las
+    entradas de la copia salieron de la capa: la capa no lee ``cont``/``lc`` ni
+    pide ``VLLM_Q4_VIVO_COPIA``, y ``subir --corrector`` no pide ``--copia``."""
     sys.path.insert(0, str(RAIZ))
     from vllm.idiotsavant.vivo import corrector_formato as F
 
-    assert F.SENALES_VERSION == 5 and F.D == 8 and F.ENTRADA == 18
-    assert F.SENALES_VIVO[6:] == ("copia", "copia_hay")
-    assert "qw_prev" not in F.SENALES_VIVO
+    # la 5 tenia 8 senales; la 6 (fila 95) saca la copia
+    assert F.D_POR_VERSION[5] == 8 and F.SENALES_VERSION >= 6
+    assert not {"copia", "copia_hay"} & set(F.SENALES_VIVO)
     viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
     cor = (viv / "corrector.py").read_text()
-    assert "if copia is None:" in cor and "VLLM_Q4_VIVO_COPIA=1" in cor
+    assert "VLLM_Q4_VIVO_COPIA" not in cor and "copia" not in _cuerpo(cor, "aplicar")
     ker = _cuerpo((viv / "corrector_kernels.py").read_text(), "senales_prev_kernel")
-    assert "cont_ptr" in ker and "lc_ptr" in ker
+    assert "cont_ptr" not in ker and "lc_ptr" not in ker
     ctl = (viv / "control.py").read_text()
-    assert "if opciones.copia():" in ctl and "copia=self.copia" in ctl
+    assert "if opciones.copia():" in ctl and "copia=self.copia" not in ctl
     ve = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo_engine.py").read_text()
     assert ve.count("filas_copia_rangos(http(") == 2
-    assert "--corrector pide --copia" in ve
+    assert "--corrector pide --copia" not in ve
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 94 |")]
     assert fila and "copia rangos ok" in fila[0] and "c7cba6fe4b" in fila[0]
+    assert "salieron de la capa el 18-12" in fila[0]
     f91 = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 91 |")]
     assert f91 and "desde la fila 94" in f91[0]
+
+
+def test_senales_v6_qwprev_fila_95():
+    """Fila 95 (18-12): senales version 6, las 6 de la fila 90 y la cola del Qwen4
+    (``qw_prev``, ``qw_prev_hay``, ``qw_top``), que va con la capa (sin opcion
+    nueva: sin la capa no se instala); el guardado y el rechazo en todos los
+    rangos (``rechazo_liviano`` cierto con la capa), el mas probable en la misma
+    pasada de ``rechazo_lse_kernel`` y la fila ``qwprev rangos`` en ``subir`` y
+    ``carga``."""
+    sys.path.insert(0, str(RAIZ))
+    from vllm.idiotsavant.vivo import corrector_formato as F
+
+    assert F.SENALES_VERSION == 6 and F.D_POR_VERSION[6] == F.D == 9
+    assert F.SENALES_VIVO[6:] == ("qw_prev", "qw_prev_hay", "qw_top")
+    viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
+    cor = (viv / "corrector.py").read_text()
+    assert "self.qwp = QwPrev(" in cor and "self.qwp.entrar(r)" in cor
+    ctl = (viv / "control.py").read_text()
+    assert "self.corr.qwp.verificado(" in ctl and '"qwprev":' in ctl
+    assert "VIVO_QWPREV" not in (RAIZ / "vllm" / "envs.py").read_text()
+    ker = _cuerpo((viv / "corrector_kernels.py").read_text(), "rechazo_lse_kernel")
+    assert "ARG: tl.constexpr = False" in ker and "arg_ptr" in ker
+    ve = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo_engine.py").read_text()
+    assert ve.count("filas_qwprev_rangos(") >= 3
+    from vllm.idiotsavant.vivo import qwprev
+
+    assert qwprev.linea_control({"rango": 1, "llamadas": 2, "filas": 3,
+                                 "suma_tokens": 4, "suma_lp": 5, "suma_top": 6}) == (
+        "rango 1 llamadas 2: filas guardadas 3, suma de tokens 4, suma de log p (en "
+        "entero, cuantizada) 5, top 6")
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 95 |")]
+    assert fila and "qwprev rangos ok|MAL" in fila[0] and "D 9, entrada 19" in fila[0]
