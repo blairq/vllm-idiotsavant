@@ -328,7 +328,8 @@ def _validar_cabeza(cuerpo: dict) -> dict:
 def _validar_tabla(cuerpo: dict) -> dict:
     """``POST /vivo/tabla`` (tabla R2, ``vivo/tabla_r2.py``): ``{"accion":
     "cargar", "archivo", "usar"?, "prueba"?}`` (el archivo se lee y se valida aca;
-    viajan solo las celdas distintas de cero), ``{"accion": "usar", "ranura":
+    viaja la tabla entera; su disposicion tiene que ser la del engine),
+    ``{"accion": "usar", "ranura":
     0..2}`` o ``{"accion": "descartado", "version", "prueba"}``. ``prueba``: la del
     entrenador en vivo de la tabla (aceptacion esperada en los pedidos apartados)."""
     from vllm.idiotsavant.vivo import tabla_r2_formato as tf
@@ -342,15 +343,19 @@ def _validar_tabla(cuerpo: dict) -> dict:
         ruta = pathlib.Path(archivo).resolve()
         if not ruta.is_relative_to(base):
             raise ValueError(f"archivo: va dentro de {base}")
+        d = opciones.tabla_disposicion()
         try:
             tam = ruta.stat().st_size
-            if not 0 < tam <= tf.PESOS_MAX_BYTES:
-                raise ValueError(f"archivo: {tam} bytes (de 1 a "
-                                 f"{tf.PESOS_MAX_BYTES})")
+            if not 0 < tam <= d.max_bytes():
+                raise ValueError(f"archivo: {tam} bytes (de 1 a {d.max_bytes()} "
+                                 f"con la tabla {d.texto()})")
             datos = ruta.read_bytes()
         except OSError as e:
             raise ValueError(f"archivo: {type(e).__name__}: {e}") from None
         leido = tf.leer(datos)
+        if leido["disposicion"] != d:
+            raise ValueError(f"archivo: tabla {leido['disposicion'].texto()}; el "
+                             f"engine va con {d.texto()}")
         if cuerpo.get("sha256") not in (None, leido["sha256"]):
             raise ValueError("sha256: no es el del archivo")
         if cuerpo.get("version") not in (None, leido["version"]):
@@ -361,7 +366,7 @@ def _validar_tabla(cuerpo: dict) -> dict:
             raise ValueError("usar: va true o false")
         return {"tipo": "tabla", "accion": "cargar", "archivo": archivo,
                 "version": leido["version"], "sha256": leido["sha256"],
-                "crc32": leido["crc32"], "tabla": tf.a_orden(leido["w"]),
+                "crc32": leido["crc32"], "tabla": tf.a_orden(leido["w"], d),
                 "usar": usar, "prueba": _prueba(cuerpo.get("prueba"))}
     if accion == "usar":
         return {"tipo": "tabla", "accion": "usar",

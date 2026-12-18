@@ -34,20 +34,22 @@ class TablaR2(CabezaI8):
     ``CabezaI8`` solo lo de servicio y metricas (``_usar``, ``_anotar``,
     ``_sumas``, ``historia_servicio``, ``capa_metricas``, ``foto``)."""
 
-    def __init__(self, device: torch.device, mem=None) -> None:
+    def __init__(self, device: torch.device, mem=None,
+                 d: TF.Disposicion = TF.DEFECTO) -> None:
         dev = torch.device(device)
         if dev.type != "cuda":
             raise ValueError("VLLM_Q4_VIVO_TABLA: solo en la placa (kernel Triton)")
         self.dev = dev
+        self.d = d
         self.kernels = True
         z = dict(dtype=torch.int32, device=dev)
-        self.w = torch.zeros(TF.RANURAS, TF.NTOT, dtype=torch.float32, device=dev)
+        self.w = torch.zeros(TF.RANURAS, d.ntot, dtype=torch.float32, device=dev)
         self.uso = torch.zeros(1, **z)
         self.version_t = torch.zeros(1, **z)
         self.usar = 0
         self.ranuras: dict[int, dict] = {0: {
             "version": 0, "archivo": "", "sha256": "",
-            "crc32": TF.crc32(np.zeros(TF.NTOT, np.float32)), "prueba": None,
+            "crc32": TF.crc32(np.zeros(d.ntot, np.float32)), "prueba": None,
             "ranura": 0}}
         self.historia: list[dict] = []
         self.cargados = 0
@@ -68,9 +70,10 @@ class TablaR2(CabezaI8):
 
         tabla_r2_kernel[(num_reqs, P, K)](
             pares, out, cand, ancla, req, temp_t, tau_t, grupo_t, apag, self.uso,
-            tope_t, self.w, vivo_grupo, P=P, K=K, NTOT=TF.NTOT,
-            OFF_A=TF.OFFSET["A"], OFF_B=TF.OFFSET["B"], BC=TF.BITS["C"],
-            BA=TF.BITS["A"], BB=TF.BITS["B"], NO_HAY=TF.NO_HAY, num_warps=4)
+            tope_t, self.w, vivo_grupo, P=P, K=K, NTOT=self.d.ntot,
+            OFF_A=self.d.offset["A"], OFF_B=self.d.offset["B"],
+            BC=self.d.bits["C"], BA=self.d.bits["A"], BB=self.d.bits["B"],
+            NO_HAY=TF.NO_HAY, num_warps=4)
 
     def tabla(self, s: int) -> np.ndarray:
         """El vector de la ranura ``s`` (sincroniza)."""
@@ -87,7 +90,7 @@ class TablaR2(CabezaI8):
         if accion == "cargar":
             s = 2 if self.usar == 1 else 1
             try:
-                w = TF.de_orden(o["tabla"])
+                w = TF.de_orden(o["tabla"], self.d)
                 version = o["version"]
                 if isinstance(version, bool) or not isinstance(version, int) or (
                         version < 1):
@@ -134,15 +137,18 @@ class TablaR2(CabezaI8):
             "suma_pesos": [int(self.w[s].view(torch.int32).to(torch.int64).sum())
                            for s in range(TF.RANURAS)],
             "archivo": self.ranuras[self.usar]["archivo"],
+            "disposicion": self.d.texto(),
             "cargados": self.cargados, "descartados": self.descartados,
             "anterior": self.anterior, "historia": self.historia[-8:],
         }
 
 
 def instalar(device, mem) -> TablaR2:
-    t = TablaR2(device, mem)
+    from vllm.idiotsavant.vivo import opciones
+
+    d = opciones.tabla_disposicion()
+    t = TablaR2(device, mem, d)
     logger.info("%s instalada en el lugar de g de la capa correctora: 3 ranuras de "
-                "%d celdas (C 2^%d, A 2^%d, B 2^%d); la ranura 0 deja la fila de "
-                "siempre", PREFIJO, TF.NTOT, TF.BITS["C"], TF.BITS["A"],
-                TF.BITS["B"])
+                "%d casillas (%s); la ranura 0 deja la fila de siempre", PREFIJO,
+                d.ntot, d.texto())
     return t

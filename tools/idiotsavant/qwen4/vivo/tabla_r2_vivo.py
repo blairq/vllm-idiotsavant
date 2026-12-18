@@ -9,7 +9,9 @@ generacion.
 
 R2 y su entrenamiento son los de ``corrector_ablacion`` (``--estudio tokens``,
 variante R2): g = C[h(t_k)] + sum_m prim_m A[h(t_m, t_k)] + B[h(x, t_k)], recortada a
-+-G; perdida -log q'(y) (``perdida_token``); Adam lr 0,05 sobre las tablas; las
++-G; por defecto C, A y B son UNA tabla compartida de 2^10 casillas (``--bits``,
+``--separadas`` para las tres del estudio; la del engine tiene que ser la misma);
+perdida -log q'(y) (``perdida_token``); Adam lr 0,05 sobre la tabla; las
 posiciones y el token anterior x de ``fragmento_estudio`` y ``enlazar``. Una vuelta:
 
 1. ``volcar`` sin esperar y los fragmentos nuevos (ventana de las ``--ventana``
@@ -72,7 +74,6 @@ def _cargar_modulo(nombre: str):
 
 
 TF = _cargar_modulo("tabla_r2_formato")
-SPEC = next(s for c, _, s in CA.ESTUDIO if c == "R2")
 ERRORES = (RuntimeError, OSError, ValueError)
 CAIDO_MIN = 3.0
 VOLCAR_TOPE_S = 10
@@ -87,19 +88,25 @@ class Salida(BaseException):
     """SIGTERM o SIGINT (despues del ultimo ``volcar``)."""
 
 
-def comprobar_formato() -> str:
-    """El hash, los tamanos y el id reservado del engine son los del estudio."""
-    if TF.NO_HAY != CA.NO_HAY or any(TF.BITS[k] != CA.BITS[k] for k in TF.BITS):
+class Distinta(Exception):
+    """El engine va con otra disposicion de la tabla."""
+
+
+def comprobar_formato(d) -> str:
+    """El hash y el id reservado del engine son los del estudio (con los bits de
+    la disposicion ``d``)."""
+    if TF.NO_HAY != CA.NO_HAY:
         raise SystemExit("tabla_r2_formato no coincide con corrector_ablacion "
-                         "(BITS o NO_HAY)")
+                         "(NO_HAY)")
     rng = np.random.default_rng(0)
     a = rng.integers(0, CA.VOCAB + 1, 4096)
     b = rng.integers(0, CA.VOCAB + 1, 4096)
-    for bits in (18, 20):
+    for bits in sorted(set(d.bits.values())):
         if not (np.array_equal(TF.hash_r2(a, bits), CA._hash(a, bits))
                 and np.array_equal(TF.hash_r2(a, bits, b), CA._hash(a, bits, b))):
             raise SystemExit(f"el hash del engine no es el del estudio ({bits} bits)")
-    return "hash, tamanos (C 2^18, A 2^20, B 2^18) e id reservado iguales al estudio"
+    return (f"tabla {d.texto()} ({d.ntot} casillas); hash e id reservado iguales "
+            f"al estudio")
 
 
 # --- servidor -------------------------------------------------------------------------
@@ -116,7 +123,8 @@ class Servidor(CV.Servidor):
                                "VLLM_Q4_VIVO_TABLA=1)")
         arch = t.get("archivo")
         return {"usar": int(t["usar"]), "version": int(t.get("version") or 0),
-                "archivo": self.cli.al_host(arch) if arch else None}
+                "archivo": self.cli.al_host(arch) if arch else None,
+                "disposicion": t.get("disposicion")}
 
     def cargar_tabla(self, version: int, archivo: pathlib.Path, sha: str,
                      prueba: dict) -> dict:
@@ -187,18 +195,25 @@ class Datos:
 # --- la tabla ---------------------------------------------------------------------------
 
 
-def _torch_de(w: np.ndarray, grad: bool) -> dict:
+def _g(W, b: dict, d):
+    """g [M, 16] sin recorte (torch) con el vector entero ``W`` [ntot]: la cuenta
+    del engine (``TF.lugares``; compartida, C, A y B leen la misma tabla)."""
     import torch
 
-    out = {}
-    for k in ("C", "A", "B"):
-        o, n = TF.OFFSET[k], TF.TAMANO[k]
-        out[k] = torch.tensor(np.array(w[o:o + n], np.float32), requires_grad=grad)
-    return out
+    lu = TF.lugares(b["cand"], b["xprev"], d)
+    pr = torch.from_numpy(lu["prim"].astype(np.float32))
+    ga = (W[torch.from_numpy(lu["A"])] * pr[:, :, None]).sum(1)
+    return W[torch.from_numpy(lu["C"])] + ga + W[torch.from_numpy(lu["B"])]
 
 
-def _vector(W: dict) -> np.ndarray:
-    return TF.de_tablas({k: W[k].detach().numpy() for k in ("C", "A", "B")})
+def _g_rec(W, d):
+    """``g_de(b)`` de ``CA.medir``: g recortada a +-G (numpy)."""
+    import torch
+
+    def g_de(b):
+        with torch.no_grad():
+            return CA._recortar(_g(W, b, d), b).numpy().astype(np.float32)
+    return g_de
 
 
 class Vivo:
@@ -228,6 +243,9 @@ class Vivo:
             self.datos = Datos(carpeta, self.a.ventana, G)
             self.W = self.opt = None
             self.servida, self.version_serv = None, 0
+        if t["disposicion"] not in (None, self.a.disp.texto()):
+            raise Distinta(f"el engine va con la tabla {t['disposicion']}; este "
+                           f"entrenador con {self.a.disp.texto()}")
         if t["version"] == self.version_serv:
             return
         if t["usar"] == 0:
@@ -238,6 +256,8 @@ class Vivo:
         if not t["archivo"]:
             raise RuntimeError(f"version {t['version']} en servicio sin archivo")
         leido = TF.leer(pathlib.Path(t["archivo"]).read_bytes())
+        if leido["disposicion"] != self.a.disp:
+            raise Distinta(f"{t['archivo']}: tabla {leido['disposicion'].texto()}")
         if leido["version"] != t["version"]:
             raise RuntimeError(f"{t['archivo']}: version {leido['version']}, el "
                                f"engine dice {t['version']}")
@@ -250,8 +270,9 @@ class Vivo:
 
         a = self.a
         if self.W is None:
-            self.W = _torch_de(np.zeros(TF.NTOT, np.float32), True)
-            self.opt = torch.optim.Adam(list(self.W.values()), lr=a.lr)
+            self.W = torch.zeros(a.disp.ntot, dtype=torch.float32,
+                                 requires_grad=True)
+            self.opt = torch.optim.Adam([self.W], lr=a.lr)
         rng = np.random.default_rng(semilla)
         M = len(Pe["p"])
         hist, t0, hechos = [], time.time(), 0
@@ -259,15 +280,13 @@ class Vivo:
             if paso and time.time() - t0 >= a.segundos:
                 break
             b = CV._tomar(Pe, rng.integers(0, M, min(a.lote, M)))
-            f = CA._rasgos(b, SPEC)
-            g = CA._recortar(CA._g_torch(self.W, f), b)
+            g = CA._recortar(_g(self.W, b, a.disp), b)
             loss, _ = CA.perdida_token(g, b)
             self.opt.zero_grad()
             loss.backward()
             self.opt.step()
             with torch.no_grad():
-                for v in self.W.values():
-                    v.clamp_(-TF.VALOR_MAX, TF.VALOR_MAX)
+                self.W.clamp_(-TF.VALOR_MAX, TF.VALOR_MAX)
             hechos = paso + 1
             if paso % 25 == 0:
                 hist.append(round(float(loss.detach()), 4))
@@ -292,23 +311,23 @@ class Vivo:
         Pe, Pa = CV._tomar(pos, ent), CV._tomar(pos, ia)
         hechos, hist, seg = self._entrenar(Pe, a.semilla + len(self.vueltas))
         self.datos.entrenados.update(int(x) for x in np.unique(ped[ent]))
-        w = _vector(self.W)
-        # exportado = entrenado: la g del engine (numpy, con el vector) contra la
-        # del entrenamiento, sin recorte, en las posiciones medidas
         import torch
 
+        disp = a.disp
+        w = self.W.detach().numpy().astype(np.float32).copy()
+        # exportado = entrenado: la g del engine (numpy, con el vector) contra la
+        # del entrenamiento, sin recorte, en las posiciones medidas
         with torch.no_grad():
-            g_t = CA._g_torch(self.W, CA._rasgos(Pa, SPEC)).numpy()
-        g_e = TF.g_ref(w, Pa["cand"], Pa["xprev"])
+            g_t = _g(self.W, Pa, disp).numpy()
+        g_e = TF.g_ref(w, Pa["cand"], Pa["xprev"], disp)
         dmax = float(np.abs(g_t - g_e).max()) if len(g_e) else 0.0
         exp_ok = dmax <= 1e-4
         t2 = time.time()
         if self.servida is None:
             acc_s, _ = CA.medir(Pa, CA._cero)
         else:
-            Ws = _torch_de(self.servida, False)
-            acc_s, _ = CA.medir(Pa, lambda b: CA.g_estudio(Ws, SPEC, b))
-        acc_c, _ = CA.medir(Pa, lambda b: CA.g_estudio(self.W, SPEC, b))
+            acc_s, _ = CA.medir(Pa, _g_rec(torch.from_numpy(self.servida), disp))
+        acc_c, _ = CA.medir(Pa, _g_rec(self.W, disp))
         seg_medir = time.time() - t2
         d = dif_pareada(acc_c, acc_s, Pa["pedido"])
         mejora = d["n"] > 0 and d["ic95"] is not None and d["ic95"][0] > 0
@@ -328,9 +347,9 @@ class Vivo:
             r["decision"] = "exportacion MAL: no se carga"
         elif mejora:
             ruta = self.salida / f"tabla_v{version}.safetensors"
-            sha = TF.escribir(ruta, w, version, {"captura": str(self.datos.raiz),
-                                                 "vuelta": r["vuelta"],
-                                                 "contra": self.version_serv})
+            sha = TF.escribir(ruta, w, version, disp,
+                              {"captura": str(self.datos.raiz),
+                               "vuelta": r["vuelta"], "contra": self.version_serv})
             try:
                 self.srv.cargar_tabla(version, ruta, sha, prueba)
                 t = self.srv.tabla()
@@ -395,7 +414,8 @@ def principal(a) -> int:
         os.nice(a.prioridad)
     import candado_gpu
 
-    _fila("formato " + comprobar_formato())
+    a.disp = TF.Disposicion(not a.separadas, a.bits)
+    _fila("formato " + comprobar_formato(a.disp))
     salida = pathlib.Path(a.salida) if a.salida else (
         candado_gpu.datos() / "t" / "borrador_vivo" / "tabla_r2_vivo"
         / time.strftime("%Y%m%d-%H%M%S"))
@@ -422,6 +442,9 @@ def principal(a) -> int:
                 srv.volcar(False, VOLCAR_TOPE_S)
                 v.sincronizar()
                 caido = None
+            except Distinta as e:
+                _fila(f"fin: {e}")
+                break
             except ERRORES as e:
                 if caido is None:
                     caido = time.time()
@@ -488,6 +511,14 @@ def argumentos(argv=None):
     ap.add_argument("--medir", type=int, default=4000)
     ap.add_argument("--apartar", type=float, default=0.2)
     ap.add_argument("--lote", type=int, default=512)
+    ap.add_argument("--bits", type=int, default=TF.BITS_DEFECTO,
+                    help="tabla compartida de 2^bits casillas (10: 1024)")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--compartida", dest="separadas", action="store_false",
+                   help="una sola tabla para C, A y B (por defecto)")
+    g.add_argument("--separadas", dest="separadas", action="store_true",
+                   help="las tres del estudio (2^18, 2^20, 2^18)")
+    ap.set_defaults(separadas=False)
     ap.add_argument("--lr", type=float, default=0.05)
     ap.add_argument("--semilla", type=int, default=0)
     ap.add_argument("--G", type=float, default=4.0,

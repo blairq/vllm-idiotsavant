@@ -2,9 +2,10 @@
 """GPU tests for the R2 table of the draft (``VLLM_Q4_VIVO_TABLA``,
 ``vllm/idiotsavant/vivo/tabla_r2.py`` and ``tabla_r2_kernels.py``), on the card.
 
-* ``test_hash_matches_the_study``: the engine's numpy hash and g reference are the
-  ones of ``corrector_ablacion`` (``_hash``, ``_g_torch`` with R2's tables).
-* ``test_kernel_matches_reference_on_gpu``: the compiled kernel against
+* ``test_hash_matches_the_study``: the engine's numpy hash is ``corrector_ablacion``'s
+  (10, 18, 20 bits); its g with the default single shared 1024 table equals the
+  direct formula, and with separate tables the study's R2 (``_g_torch``).
+* ``test_kernel_matches_reference_on_gpu`` (shared 1024 and separate): the kernel against
   ``tabla_r2_formato.g_ref`` for every (request, j, prev) row: x is the anchor at
   j = 0 (only prev 0) and the previous candidate prev at j >= 1, g clipped to +-G,
   ``out = pares + tau * T * g``; rows of other groups, padding and j = 0 prev > 0
@@ -39,10 +40,17 @@ P, K, N, VIVO = 7, 16, 5, 0
 G = 2.5
 
 
-def _tabla(rng: np.random.Generator, celdas: int = 400_000) -> np.ndarray:
-    w = np.zeros(TF.NTOT, np.float32)
-    i = rng.integers(0, TF.NTOT, celdas)
-    w[i] = rng.standard_normal(celdas).astype(np.float32)
+SEPARADAS = TF.Disposicion(False)
+
+
+def _tabla(rng: np.random.Generator, d: TF.Disposicion = TF.DEFECTO) -> np.ndarray:
+    """Shared 1024 table: every cell set (small, so g is not always clipped);
+    separate tables: 400k random cells."""
+    if d.compartida:
+        return (0.2 * rng.standard_normal(d.ntot)).astype(np.float32)
+    w = np.zeros(d.ntot, np.float32)
+    i = rng.integers(0, d.ntot, 400_000)
+    w[i] = rng.standard_normal(400_000).astype(np.float32)
     return w
 
 
@@ -66,14 +74,14 @@ def _entradas(rng: np.random.Generator) -> dict:
     }
 
 
-def _capa():
+def _capa(d: TF.Disposicion = TF.DEFECTO):
     from vllm.idiotsavant.vivo.tabla_r2 import TablaR2
 
-    return TablaR2(torch.device("cuda"))
+    return TablaR2(torch.device("cuda"), d=d)
 
 
 def _cargar(t, w: np.ndarray, version: int) -> None:
-    r = t.orden({"accion": "cargar", "tabla": TF.a_orden(w), "version": version,
+    r = t.orden({"accion": "cargar", "tabla": TF.a_orden(w, t.d), "version": version,
                  "usar": True, "crc32": TF.crc32(w)})
     assert "rechazo" not in r, r
     torch.cuda.synchronize()
@@ -85,7 +93,8 @@ def _correr(t, e: dict, out: torch.Tensor) -> None:
               e["grupo"], e["apag"], e["tope"], N, P, K, VIVO)
 
 
-def _esperado(e: dict, w: np.ndarray | None) -> np.ndarray:
+def _esperado(e: dict, w: np.ndarray | None,
+              d: TF.Disposicion = TF.DEFECTO) -> np.ndarray:
     pares = e["pares"].cpu().numpy()
     out = pares.copy()
     if w is None:
@@ -100,7 +109,8 @@ def _esperado(e: dict, w: np.ndarray | None) -> np.ndarray:
         for j in range(P):
             for p in range(K if j else 1):
                 x = ancla[r] if j == 0 else cand[r, j - 1, p]
-                g = np.clip(TF.g_ref(w, cand[r, j][None], np.array([x]))[0], -G, G)
+                g = np.clip(TF.g_ref(w, cand[r, j][None], np.array([x]), d)[0],
+                            -G, G)
                 out[r, j, p] = pares[r, j, p] + tau[r, j] * temp[r] * g
     return out
 
@@ -113,40 +123,57 @@ def test_hash_matches_the_study():
     rng = np.random.default_rng(1)
     a = rng.integers(0, CA.VOCAB + 1, 10000)
     b = rng.integers(0, CA.VOCAB + 1, 10000)
-    for bits in (18, 20):
+    for bits in (10, 18, 20):
         assert np.array_equal(TF.hash_r2(a, bits), CA._hash(a, bits))
         assert np.array_equal(TF.hash_r2(a, bits, b), CA._hash(a, bits, b))
     assert TF.NO_HAY == CA.NO_HAY
-    w = _tabla(rng)
+    assert TF.DEFECTO.compartida and TF.DEFECTO.ntot == 1024
     cand = rng.integers(0, 3000, (64, K))
     cand[3, 4] = cand[3, 0]
     x = rng.integers(0, CA.VOCAB + 1, 64)
+    # shared 1024: one table T read by the three terms with 10-bit hashes
+    T = _tabla(rng)
+    g = np.zeros((64, K), np.float64)
+    for i in range(64):
+        for k in range(K):
+            t = cand[i]
+            prim = [m for m in range(K) if t[m] not in t[:m]]
+            g[i, k] = (T[CA._hash(t[k], 10)]
+                       + sum(T[CA._hash(t[m], 10, t[k])] for m in prim)
+                       + T[CA._hash(x[i], 10, t[k])])
+    np.testing.assert_allclose(TF.g_ref(T, cand, x), g, rtol=1e-5, atol=1e-5)
+    # separate tables: the study's R2
+    w = _tabla(rng, SEPARADAS)
     spec = next(s for c, _, s in CA.ESTUDIO if c == "R2")
-    W = {k: th.from_numpy(w[TF.OFFSET[k]:TF.OFFSET[k] + TF.TAMANO[k]].copy())
+    o = SEPARADAS.offset
+    W = {k: th.from_numpy(w[o[k]:o[k] + (1 << SEPARADAS.bits[k])].copy())
          for k in ("C", "A", "B")}
     g_est = CA._g_torch(W, CA._rasgos({"cand": cand, "xprev": x}, spec)).numpy()
-    g_eng = TF.g_ref(w, cand, x)
-    np.testing.assert_allclose(g_eng, g_est, rtol=1e-6, atol=1e-5)
-    print("hash y g del engine = los del estudio (R2) en 64 posiciones")
+    np.testing.assert_allclose(TF.g_ref(w, cand, x, SEPARADAS), g_est, rtol=1e-6,
+                               atol=1e-5)
+    print("hash y g del engine = la formula con una tabla de 1024 y el R2 del "
+          "estudio (separadas) en 64 posiciones")
 
 
-def test_kernel_matches_reference_on_gpu():
+@pytest.mark.parametrize("d", [TF.DEFECTO, SEPARADAS], ids=lambda d: d.texto())
+def test_kernel_matches_reference_on_gpu(d):
     rng = np.random.default_rng(2)
-    t = _capa()
-    w = _tabla(rng)
+    t = _capa(d)
+    w = _tabla(rng, d)
     _cargar(t, w, 31)
     e = _entradas(rng)
     out = torch.empty_like(e["pares"])
     _correr(t, e, out)
     torch.cuda.synchronize()
-    ref = _esperado(e, w)
+    ref = _esperado(e, w, d)
     y = out.cpu().numpy()
     np.testing.assert_allclose(y, ref, rtol=1e-5, atol=1e-5)
     pares = e["pares"].cpu().numpy()
     assert np.array_equal(y[3], pares[3]) and np.array_equal(y[4], pares[4])
     assert np.array_equal(y[:, 0, 1:], pares[:, 0, 1:])
     cambiadas = int((y != pares).any(-1).sum())
-    print(f"kernel = referencia en {N * P * K} filas ({cambiadas} cambiadas; padding, "
+    print(f"tabla {d.texto()}: kernel = referencia en {N * P * K} filas "
+          f"({cambiadas} cambiadas; padding, "
           "grupo de control y j = 0 prev > 0 sin tocar)")
     assert cambiadas > 0
 

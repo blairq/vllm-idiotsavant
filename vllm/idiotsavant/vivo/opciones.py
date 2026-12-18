@@ -228,6 +228,17 @@ def tabla() -> bool:
     return True
 
 
+def tabla_disposicion():
+    """La disposicion de la tabla R2 (``tabla_r2_formato.Disposicion``): una
+    compartida de 2^``VLLM_Q4_VIVO_TABLA_BITS`` (10 por defecto) o, con
+    ``VLLM_Q4_VIVO_TABLA_SEPARADAS``, las tres del estudio."""
+    from vllm import envs
+    from vllm.idiotsavant.vivo.tabla_r2_formato import Disposicion
+
+    return Disposicion(not envs.VLLM_Q4_VIVO_TABLA_SEPARADAS,
+                       int(envs.VLLM_Q4_VIVO_TABLA_BITS))
+
+
 def tope_norma() -> float:
     """``VLLM_Q4_VIVO_TOPE_NORMA`` (vacia: ``TOPE_NORMA``): tope de la norma
     espectral de ``A @ B`` de una capa que se carga en una ranura."""

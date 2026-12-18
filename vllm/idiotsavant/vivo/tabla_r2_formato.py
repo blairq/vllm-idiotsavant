@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Formato de la tabla R2 del borrador (``VLLM_Q4_VIVO_TABLA``, ``tabla_r2.py``):
-tablas, hash, archivo y la cuenta de referencia.
+disposicion de las tablas, hash, archivo y la cuenta de referencia.
 
 R2 (DECISIONES 97 y 99) va en el lugar de g de la capa correctora: por (pedido,
 posicion j, prev) y candidato k,
@@ -12,11 +12,13 @@ con t los 16 candidatos de la posicion, ``prim_m`` 1 en la primera aparicion de 
 entre los 16 (la suma incluye m = k), x el token anterior de la cadena (j >= 1: el
 candidato prev de la posicion j - 1; j = 0: el ultimo token del pedido, ``NO_HAY``
 si no hay) y h el hash de ``corrector_ablacion._hash``: x = a * C1 (uint64 con
-desborde), con par x = (x ^ b) * C2, x ^= x >> 29, lugar = x >> (64 - bits). Sin
-posicion, sin tramo, sin probabilidades como entradas.
+desborde), con par x = (x ^ b) * C2, x ^= x >> 29, lugar = x >> (64 - bits).
 
-Las tres tablas van juntas en un vector float32 de ``NTOT`` = 2^18 + 2^20 + 2^18
-(C, A, B en ese orden). La ranura 0 es todo cero: g = 0 y ``out = pares`` bit a bit.
+Disposicion (``Disposicion``): por defecto UNA sola tabla compartida de 2^10 = 1024
+casillas (C, A y B leen la misma tabla, con los mismos hash de 10 bits; orden del
+duenio, 18-12: «las tablas tienen que ser de 1024 de largo y daba mejor si habia una
+sola tabla que compartia»); o tres separadas de 2^18, 2^20 y 2^18 (la del estudio)
+en un vector C, A, B. La ranura 0 es todo cero: g = 0 y ``out = pares`` bit a bit.
 """
 
 from __future__ import annotations
@@ -29,17 +31,54 @@ import zlib
 
 import numpy as np
 
-BITS = {"C": 18, "A": 20, "B": 18}
-TAMANO = {k: 1 << b for k, b in BITS.items()}
-OFFSET = {"C": 0, "A": TAMANO["C"], "B": TAMANO["C"] + TAMANO["A"]}
-NTOT = sum(TAMANO.values())
 RANURAS = 3
 NO_HAY = 248320          # id reservado (el vocabulario del Qwen4): sin token anterior
 VALOR_MAX = 64.0         # |celda| (g se recorta igual a +-G)
-FORMATO = "tabla_r2/1"
-PESOS_MAX_BYTES = 4 * NTOT + (1 << 16)
+FORMATO = "tabla_r2/2"
+BITS_DEFECTO = 10
+SEPARADAS = {"C": 18, "A": 20, "B": 18}
 C1 = np.uint64(0x9E3779B97F4A7C15)
 C2 = np.uint64(0xBF58476D1CE4E5B9)
+
+
+class Disposicion:
+    """``compartida``: una tabla de 2^bits para C, A y B (lugares 0..2^bits - 1);
+    si no, las tres separadas de ``SEPARADAS`` una detras de la otra."""
+
+    def __init__(self, compartida: bool = True, bits: int = BITS_DEFECTO) -> None:
+        if compartida and not 4 <= int(bits) <= 24:
+            raise ValueError(f"tabla: bits {bits}; van de 4 a 24")
+        self.compartida = bool(compartida)
+        if self.compartida:
+            self.bits = {k: int(bits) for k in ("C", "A", "B")}
+            self.offset = {"C": 0, "A": 0, "B": 0}
+            self.ntot = 1 << int(bits)
+        else:
+            self.bits = dict(SEPARADAS)
+            t = {k: 1 << b for k, b in SEPARADAS.items()}
+            self.offset = {"C": 0, "A": t["C"], "B": t["C"] + t["A"]}
+            self.ntot = sum(t.values())
+
+    def __eq__(self, o) -> bool:
+        return isinstance(o, Disposicion) and self.texto() == o.texto()
+
+    def texto(self) -> str:
+        return (f"compartida 2^{self.bits['C']}" if self.compartida else
+                "separadas 2^" + "/2^".join(str(self.bits[k]) for k in "CAB"))
+
+    def meta(self) -> dict:
+        return {"compartida": self.compartida, "bits": self.bits["C"]}
+
+    @classmethod
+    def de_meta(cls, m: dict) -> "Disposicion":
+        return cls(bool(m.get("compartida", True)), int(m.get("bits",
+                                                              BITS_DEFECTO)))
+
+    def max_bytes(self) -> int:
+        return 4 * self.ntot + (1 << 16)
+
+
+DEFECTO = Disposicion()
 
 
 def hash_r2(a: np.ndarray, bits: int, b: np.ndarray | None = None) -> np.ndarray:
@@ -59,30 +98,35 @@ def primeros(cand: np.ndarray) -> np.ndarray:
     return ~np.tril(igual, -1).any(2)
 
 
-def g_ref(w: np.ndarray, cand: np.ndarray, x: np.ndarray) -> np.ndarray:
-    """g [M, 16] float32 sin recorte: ``cand`` [M, 16] y ``x`` [M] (token anterior,
-    ``NO_HAY`` si no hay) con el vector ``w`` [NTOT]."""
+def lugares(cand: np.ndarray, x: np.ndarray, d: Disposicion = DEFECTO) -> dict:
+    """Los lugares en el vector de ``cand`` [M, 16] y ``x`` [M]: ``C`` [M, 16],
+    ``A`` [M, m, k], ``B`` [M, 16] (con el desplazamiento de cada tabla) y ``prim``
+    [M, 16] (la primera aparicion de t_m)."""
     cand = np.asarray(cand, np.int64)
     x = np.where(np.asarray(x, np.int64) >= 0, x, NO_HAY)
+    return {
+        "C": d.offset["C"] + hash_r2(cand, d.bits["C"]),
+        "A": d.offset["A"] + hash_r2(cand[:, :, None], d.bits["A"],
+                                     cand[:, None, :]),
+        "B": d.offset["B"] + hash_r2(np.broadcast_to(x[:, None], cand.shape),
+                                     d.bits["B"], cand),
+        "prim": primeros(cand)}
+
+
+def g_ref(w: np.ndarray, cand: np.ndarray, x: np.ndarray,
+          d: Disposicion = DEFECTO) -> np.ndarray:
+    """g [M, 16] float32 sin recorte con el vector ``w`` [ntot]."""
     w = np.asarray(w, np.float32)
-    gc = w[OFFSET["C"] + hash_r2(cand, BITS["C"])]
-    ga = w[OFFSET["A"] + hash_r2(cand[:, :, None], BITS["A"], cand[:, None, :])]
-    ga = (ga * primeros(cand)[:, :, None]).sum(1, dtype=np.float32)
-    gb = w[OFFSET["B"] + hash_r2(np.broadcast_to(x[:, None], cand.shape), BITS["B"],
-                                 cand)]
-    return (gc + ga + gb).astype(np.float32)
+    lu = lugares(cand, x, d)
+    ga = (w[lu["A"]] * lu["prim"][:, :, None]).sum(1, dtype=np.float32)
+    return (w[lu["C"]] + ga + w[lu["B"]]).astype(np.float32)
 
 
-def de_tablas(t: dict[str, np.ndarray]) -> np.ndarray:
-    """{C, A, B} -> el vector [NTOT]."""
-    return np.concatenate([np.asarray(t[k], np.float32).reshape(-1)
-                           for k in ("C", "A", "B")])
-
-
-def validar(w: np.ndarray) -> None:
+def validar(w: np.ndarray, d: Disposicion = DEFECTO) -> None:
     w = np.asarray(w)
-    if w.shape != (NTOT,) or w.dtype != np.float32:
-        raise ValueError(f"tabla: {w.shape} {w.dtype}; va ({NTOT},) float32")
+    if w.shape != (d.ntot,) or w.dtype != np.float32:
+        raise ValueError(f"tabla: {w.shape} {w.dtype}; va ({d.ntot},) float32 "
+                         f"({d.texto()})")
     if not np.isfinite(w).all() or float(np.abs(w).max(initial=0.0)) > VALOR_MAX:
         raise ValueError(f"tabla: valores no finitos o con |v| > {VALOR_MAX:g}")
 
@@ -92,15 +136,16 @@ def crc32(w: np.ndarray) -> int:
 
 
 def escribir(ruta: str | pathlib.Path, w: np.ndarray, version: int,
-             extra: dict | None = None) -> str:
-    """El safetensors (``w``, con ``formato``, ``version`` y ``extra``), a un
-    temporal y renombrado; devuelve su sha256."""
+             d: Disposicion = DEFECTO, extra: dict | None = None) -> str:
+    """El safetensors (``w``, con ``formato``, ``version``, la disposicion y
+    ``extra``), a un temporal y renombrado; devuelve su sha256."""
     from safetensors.numpy import save
 
-    validar(w)
+    validar(w, d)
     if isinstance(version, bool) or not isinstance(version, int) or version < 1:
         raise ValueError(f"version {version!r}: va un entero >= 1")
     meta = {"formato": FORMATO, "version": str(version),
+            "disposicion": json.dumps(d.meta(), sort_keys=True),
             "extra": json.dumps(extra or {}, sort_keys=True)}
     datos = save({"w": np.ascontiguousarray(w, np.float32)}, metadata=meta)
     ruta = pathlib.Path(ruta)
@@ -111,15 +156,18 @@ def escribir(ruta: str | pathlib.Path, w: np.ndarray, version: int,
 
 
 def leer(datos: bytes) -> dict:
-    """``{"w", "version", "sha256", "crc32", "extra"}``; ValueError si no sirve."""
+    """``{"w", "version", "disposicion", "sha256", "crc32", "extra"}``; ValueError si
+    no sirve."""
     from safetensors.numpy import load
 
-    if not 0 < len(datos) <= PESOS_MAX_BYTES:
-        raise ValueError(f"tabla: {len(datos)} bytes (de 1 a {PESOS_MAX_BYTES})")
+    tope = Disposicion(False).max_bytes()
+    if not 0 < len(datos) <= tope:
+        raise ValueError(f"tabla: {len(datos)} bytes (de 1 a {tope})")
     try:
         t = load(datos)
         n = int.from_bytes(datos[:8], "little")
         meta = json.loads(datos[8:8 + n]).get("__metadata__") or {}
+        d = Disposicion.de_meta(json.loads(meta.get("disposicion") or "{}"))
     except Exception as e:  # noqa: BLE001 - el motivo va en el rechazo
         raise ValueError(f"tabla: no es un safetensors legible ({type(e).__name__}: "
                          f"{e})") from None
@@ -132,29 +180,24 @@ def leer(datos: bytes) -> dict:
     if version < 1:
         raise ValueError(f"tabla: version {version}; va >= 1")
     w = np.asarray(t["w"])
-    validar(w)
-    return {"w": w, "version": version, "sha256": hashlib.sha256(datos).hexdigest(),
-            "crc32": crc32(w), "extra": json.loads(meta.get("extra") or "{}")}
+    validar(w, d)
+    return {"w": w, "version": version, "disposicion": d,
+            "sha256": hashlib.sha256(datos).hexdigest(), "crc32": crc32(w),
+            "extra": json.loads(meta.get("extra") or "{}")}
 
 
-def a_orden(w: np.ndarray) -> dict:
-    """Como viaja en la orden a los rangos: solo las celdas distintas de cero
-    (lugar int32 y valor float32, bytes exactos en base64)."""
-    w = np.asarray(w, np.float32)
-    i = np.flatnonzero(w).astype("<i4")
-    return {"n": int(len(i)), "i": base64.b64encode(i.tobytes()).decode(),
-            "v": base64.b64encode(np.ascontiguousarray(w[i], "<f4").tobytes())
+def a_orden(w: np.ndarray, d: Disposicion = DEFECTO) -> dict:
+    """Como viaja en la orden a los rangos: la tabla entera (bytes exactos en
+    base64) y su disposicion."""
+    return {"disposicion": d.meta(),
+            "b64": base64.b64encode(np.ascontiguousarray(w, "<f4").tobytes())
             .decode()}
 
 
-def de_orden(d: dict) -> np.ndarray:
-    i = np.frombuffer(base64.b64decode(d["i"]), "<i4").astype(np.int64)
-    v = np.frombuffer(base64.b64decode(d["v"]), "<f4")
-    if len(i) != len(v) or len(i) != int(d["n"]):
-        raise ValueError("tabla: lugares y valores de distinto largo")
-    if len(i) and (i.min() < 0 or i.max() >= NTOT):
-        raise ValueError("tabla: lugar fuera de la tabla")
-    w = np.zeros(NTOT, np.float32)
-    w[i] = v
-    validar(w)
+def de_orden(o: dict, d: Disposicion = DEFECTO) -> np.ndarray:
+    if Disposicion.de_meta(o.get("disposicion") or {}) != d:
+        raise ValueError(f"tabla: disposicion {o.get('disposicion')}; el engine va "
+                         f"con {d.texto()}")
+    w = np.frombuffer(base64.b64decode(o["b64"]), "<f4").astype(np.float32)
+    validar(w, d)
     return w
