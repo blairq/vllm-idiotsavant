@@ -207,12 +207,12 @@ if TYPE_CHECKING:
     VLLM_Q4_VIVO_CORRECTOR_OCULTA: int = 64
     VLLM_Q4_VIVO_CORRECTOR_ESTADO: int = 0
     VLLM_Q4_VIVO_LARGO_N: int = 1048576
-    VLLM_Q4_VIVO_CORRECTOR_DISCO_GB: float = 20.0
+    VLLM_Q4_VIVO_CORRECTOR_DISCO_GB: float = 0.5
     VLLM_Q4_VIVO_CORRECTOR_DIR: str = ""
     VLLM_Q4_VIVO_COPIA: bool = False
     VLLM_Q4_VIVO_CABEZA: bool = False
     VLLM_Q4_VIVO_TABLA: bool = False
-    VLLM_Q4_VIVO_TABLA_BITS: int = 10
+    VLLM_Q4_VIVO_TABLA_BITS: int = 20
     VLLM_Q4_VIVO_TABLA_SEPARADAS: bool = False
     VLLM_Q4_BORRADOR_W8: str = ""
     VLLM_ISV_PN172_DESALOJO_SESION: str = ""
@@ -1704,7 +1704,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_Q4_VIVO_LARGO_N": lambda: int(os.getenv("VLLM_Q4_VIVO_LARGO_N", "1048576")
                                         or 1048576),
     "VLLM_Q4_VIVO_CORRECTOR_DISCO_GB": lambda: float(
-        os.getenv("VLLM_Q4_VIVO_CORRECTOR_DISCO_GB", "20") or 20),
+        os.getenv("VLLM_Q4_VIVO_CORRECTOR_DISCO_GB", "0.5") or 0.5),
     # DIR: raiz de la captura liviana de la capa (vacia: corrector_vivo al lado de
     # la carpeta base de las corridas); las pruebas del panel la mandan aparte.
     "VLLM_Q4_VIVO_CORRECTOR_DIR": lambda: os.getenv("VLLM_Q4_VIVO_CORRECTOR_DIR", ""),
@@ -1726,7 +1726,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     not in ("", "0"),
     # Disposicion de la tabla R2: por defecto UNA tabla compartida de 2^BITS (10:
     # 1024 casillas); SEPARADAS=1, las tres del estudio (2^18, 2^20, 2^18).
-    "VLLM_Q4_VIVO_TABLA_BITS": lambda: int(os.getenv("VLLM_Q4_VIVO_TABLA_BITS", "10")),
+    "VLLM_Q4_VIVO_TABLA_BITS": lambda: int(os.getenv("VLLM_Q4_VIVO_TABLA_BITS", "20")),
     "VLLM_Q4_VIVO_TABLA_SEPARADAS": lambda: os.getenv(
         "VLLM_Q4_VIVO_TABLA_SEPARADAS", "0") not in ("", "0"),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y

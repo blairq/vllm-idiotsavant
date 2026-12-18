@@ -60,7 +60,11 @@ class AvanceEntrenador:
     """``vllm:q4_vivo_capa_avance`` (gauge, 0 a 1): filas juntadas para el proximo
     ciclo del entrenador en vivo sobre las que lo disparan, tal como las informa el
     entrenador. Colector propio: sin informe en los ultimos ``AVANCE_VIGENCIA_S``
-    no da muestra. Vive solo en el proceso de la API (no va a los rangos)."""
+    no da muestra. Vive solo en el proceso de la API (no va a los rangos).
+
+    Con mas de un entrenador informando a la vez (p. ej. ``cabeza`` y ``tabla``),
+    cada uno lleva su ``origen`` y ``valor()`` devuelve el maximo vigente (el
+    avance hacia el proximo ciclo que va a dispararse, sin oscilar)."""
 
     _name = PREFIJO_CAPA + "avance"   # ``unregister_vllm_metrics`` lo reconoce
 
@@ -69,20 +73,23 @@ class AvanceEntrenador:
 
         self._reloj = reloj or time.monotonic
         self._candado = threading.Lock()
-        self._ultimo: tuple[float, float, int, int] | None = None
+        self._por_origen: dict[str, tuple[float, float, int, int]] = {}
 
-    def informar(self, nuevas: int, cada: int) -> float:
+    def informar(self, nuevas: int, cada: int, origen: str = "unico") -> float:
         v = min(1.0, max(0.0, nuevas / cada))
         with self._candado:
-            self._ultimo = (self._reloj(), v, int(nuevas), int(cada))
+            self._por_origen[str(origen)] = (self._reloj(), v, int(nuevas),
+                                             int(cada))
         return v
 
     def valor(self) -> float | None:
+        ahora = self._reloj()
         with self._candado:
-            u = self._ultimo
-        if u is None or self._reloj() - u[0] > AVANCE_VIGENCIA_S:
+            vigentes = [u[1] for u in self._por_origen.values()
+                        if ahora - u[0] <= AVANCE_VIGENCIA_S]
+        if not vigentes:
             return None
-        return u[1]
+        return max(vigentes)
 
     def describe(self):
         from prometheus_client.core import GaugeMetricFamily
@@ -102,6 +109,117 @@ class AvanceEntrenador:
         if v is None:
             return []
         return [GaugeMetricFamily(self._name, self._doc(), value=v)]
+
+
+class CapaCombinada:
+    """Seguidor unificado para ``vllm:q4_vivo_capa_*`` cuando coexisten la capa
+    int8 de la cabeza y la tabla R2. Cada cambio de ranura en cualquiera de las
+    dos cierra el tramo de aceptacion anterior y abre el nuevo con su version y
+    ``prueba``, evitando que una capa oculte o contamine las cuentas de la otra."""
+
+    HISTORIA_SERVICIO = 8
+
+    def __init__(self, cab, tab, mem=None) -> None:
+        import time
+
+        self.cab = cab
+        self.tab = tab
+        self.mem = mem
+        self.actual = 0
+        self.anterior: int | None = None
+        self._acum: dict[int, object] = {}
+        self.servicio: dict[int, float] = {0: time.time()}
+        self._pruebas: dict[int, dict] = {}
+        self._base = None
+        cur = self._sumas()
+        if cur is not None:
+            import torch
+
+            self._base = torch.zeros_like(cur)
+        cab.al_cambiar = self.registrar
+        tab.al_cambiar = self.registrar
+
+    def _sumas(self):
+        if self.mem is None:
+            return None
+        import torch
+
+        from vllm.idiotsavant.vivo import opciones
+        from vllm.idiotsavant.vivo.memoria import CUENTAS
+
+        c = self.mem.cuentas[opciones.VIVO]
+        r = c[..., :, CUENTAS.index("borrador")].sum(dim=(0, 1))
+        if self._base is None:
+            self._base = torch.zeros_like(r)
+        return r
+
+    def registrar(self, version: int, prueba: dict | None = None) -> None:
+        import time
+
+        ver = self.actual
+        cur = self._sumas()
+        if cur is not None and self._base is not None:
+            d = cur - self._base
+            self._acum[ver] = self._acum[ver] + d if ver in self._acum else d
+        nueva = int(version)
+        if nueva == 0:
+            vc = int(self.cab.ranuras[self.cab.usar]["version"]) if hasattr(self.cab, "ranuras") else 0
+            vt = int(self.tab.ranuras[self.tab.usar]["version"]) if hasattr(self.tab, "ranuras") else 0
+            if vc or vt:
+                nueva = max(vc, vt)
+        if prueba:
+            self._pruebas[nueva] = prueba
+        if nueva != ver:
+            self.anterior = ver
+            self.servicio.pop(nueva, None)
+            self.servicio[nueva] = time.time()
+            while len(self.servicio) > self.HISTORIA_SERVICIO:
+                self.servicio.pop(next(iter(self.servicio)))
+        self.actual = nueva
+        self._base = cur
+
+    def _aceptacion_por_version(self) -> dict[str, dict]:
+        ver = self.actual
+        acum = dict(self._acum)
+        cur = self._sumas()
+        if cur is not None and self._base is not None:
+            d = cur - self._base
+            acum[ver] = acum[ver] + d if ver in acum else d
+        out = {}
+        for k, t in acum.items():
+            a, r = (int(x) for x in t.tolist())
+            out[str(k)] = {"aceptadas": a, "verificadas": a + r,
+                           "aceptacion": a / (a + r) if a + r else None}
+        return out
+
+    def historia_servicio(self, acept: dict | None = None) -> list[dict]:
+        if acept is None:
+            acept = self._aceptacion_por_version()
+        out = []
+        for i, (v, t) in enumerate(reversed(list(self.servicio.items()))):
+            p = self._pruebas.get(v) or {}
+            a = acept.get(str(v)) or {}
+            out.append({
+                "version": int(v), "orden": i, "cargada_s": float(t),
+                "contra": p.get("contra"), "prueba_nueva": p.get("nueva"),
+                "prueba_servida": p.get("anterior"),
+                "prueba_inferior": p.get("margen"),
+                "prueba_superior": p.get("superior"),
+                "prueba_pedidos": p.get("pedidos"),
+                "prueba_posiciones": p.get("posiciones"),
+                "aceptadas": a.get("aceptadas"), "propuestas": a.get("verificadas")})
+        return out
+
+    def capa_metricas(self, datos: dict | None = None) -> dict:
+        acept = self._aceptacion_por_version()
+        ver = self.actual
+
+        def rol(v):
+            return {"version": int(v),
+                    "aceptacion": (acept.get(str(v)) or {}).get("aceptacion")}
+        return {"actual": rol(ver),
+                "anterior": None if self.anterior is None else rol(self.anterior),
+                "datos": datos, "historia": self.historia_servicio(acept)}
 TIPO_ORDEN = "memoria_metricas"
 INTERVALO_S = 10.0
 INTERVALO_MIN_S = 5.0
@@ -129,25 +247,34 @@ def del_worker(worker) -> dict:
         return {"rango": rango}
     mem = getattr(v, "mem", None)
     corr = getattr(v, "corr", None)
-    # con la capa int8 de la cabeza las metricas de la capa son las suyas (con la
-    # tabla R2 tambien instalada, la tabla se ve en sus filas); con la tabla R2
-    # sola, las de la tabla
-    cab = getattr(v, "cabeza", None) or getattr(v, "tabla", None)
+    cab = getattr(v, "cabeza", None)
+    tab = getattr(v, "tabla", None)
+    if cab is not None and tab is not None:
+        fuente = v.capa_combinada() if hasattr(v, "capa_combinada") else None
+        if fuente is None:
+            fuente = getattr(v, "_combinada", None)
+            if fuente is None:
+                fuente = CapaCombinada(cab, tab, mem)
+                v._combinada = fuente
+    else:
+        fuente = cab or tab
+    detalle = {}
+    cap = getattr(corr, "cap", None)
+    datos = (None if cap is None else
+             dict(zip(TRAMOS, (int(x) for x in cap.datos_tramo))))
     if cab is not None:
-        # con la capa int8 de la cabeza del borrador (VLLM_Q4_VIVO_CABEZA) las
-        # metricas de la capa son las suyas, con los mismos nombres y etiquetas; las
-        # filas de la captura (``datos``) son las de la captura liviana que la aloja
-        cap = getattr(corr, "cap", None)
-        datos = (None if cap is None else
-                 dict(zip(TRAMOS, (int(x) for x in cap.datos_tramo))))
-        capa = cab.capa_metricas(datos)
+        detalle["cabeza"] = cab.capa_metricas(datos)
+    if tab is not None:
+        detalle["tabla"] = tab.capa_metricas(datos)
+    if fuente is not None:
+        capa = fuente.capa_metricas(datos)
     else:
         capa = corr.capa_metricas() if corr is not None else None
     if mem is None:
         return {"rango": rango, "N": 0, "memoria": None, "config": None,
-                "capa": capa}
+                "capa": capa, "capa_detalle": detalle}
     return {"rango": rango, "N": int(getattr(mem, "N", 0)), "config": mem.foto(),
-            "memoria": mem.resumen(), "capa": capa}
+            "memoria": mem.resumen(), "capa": capa, "capa_detalle": detalle}
 
 
 def del_rango0(resultados) -> dict | None:
@@ -269,6 +396,22 @@ class PromMemoria:
             "(unix de la ultima entrada), aceptadas y propuestas en servicio",
             labelnames=["version", "dato"], multiprocess_mode="mostrecent")
         self._historia_series: set[tuple[str, str]] = set()
+        # detalle separado por capa (cabeza int8 vs tabla R2) cuando coexisten o
+        # corren por separado, para tablas lado a lado en el dashboard
+        self.capa_detalle_version = gauge_cls(
+            name=PREFIJO_CAPA + "detalle_version", documentation="Version por capa "
+            "(cabeza, tabla) y rol (actual, anterior)",
+            labelnames=["capa", "rol"], multiprocess_mode="mostrecent")
+        self.capa_detalle_aceptacion = gauge_cls(
+            name=PREFIJO_CAPA + "detalle_aceptacion", documentation="Aceptacion por "
+            "capa (cabeza, tabla) y rol (actual, anterior)",
+            labelnames=["capa", "rol"], multiprocess_mode="mostrecent")
+        self._detalle_series: set[tuple[str, str, str]] = set()
+        self.capa_detalle_historia = gauge_cls(
+            name=PREFIJO_CAPA + "detalle_historia", documentation="Historia de "
+            "versiones por capa (cabeza, tabla)",
+            labelnames=["capa", "version", "dato"], multiprocess_mode="mostrecent")
+        self._detalle_hist_series: set[tuple[str, str, str]] = set()
         # avance hacia el proximo ciclo del entrenador en vivo: lo informa el
         # entrenador (``POST /vivo/corrector {"entrenador": ...}``) y queda en la API;
         # sin informe en ``AVANCE_VIGENCIA_S``, la serie no sale (gauge sin
@@ -313,6 +456,7 @@ class PromMemoria:
             self._config(r.get("config") or {})
             self._resumen(r["memoria"])
             self._capa(r.get("capa"))
+            self._capa_detalle(r.get("capa_detalle"))
             self.lecturas += 1
         self.lectura_ok.set(1)
 
@@ -355,6 +499,47 @@ class PromMemoria:
             with contextlib.suppress(KeyError):
                 self.capa_historia.remove(ver, dato)
         self._historia_series = series
+
+    def _capa_detalle(self, det) -> None:
+        """``vllm:q4_vivo_capa_detalle_*`` por capa (``cabeza``, ``tabla``)."""
+        quedan: set[tuple[str, str, str]] = set()
+        h_series: set[tuple[str, str, str]] = set()
+        if isinstance(det, dict):
+            for nombre_capa, c in det.items():
+                if not isinstance(c, dict):
+                    continue
+                nc = str(nombre_capa)
+                for rol in ROLES_CAPA:
+                    x = c.get(rol)
+                    if not isinstance(x, dict):
+                        continue
+                    for nombre, m in (("version", self.capa_detalle_version),
+                                      ("aceptacion", self.capa_detalle_aceptacion)):
+                        v = _num(x.get(nombre))
+                        if v is not None:
+                            m.labels(capa=nc, rol=rol).set(v)
+                            quedan.add((nombre, nc, rol))
+                hist = c.get("historia")
+                for x in hist if isinstance(hist, list) else ():
+                    if not isinstance(x, dict) or _num(x.get("version")) is None:
+                        continue
+                    ver = str(int(x["version"]))
+                    for dato in DATOS_HISTORIA:
+                        v = _num(x.get(dato))
+                        if v is not None and math.isfinite(v):
+                            self.capa_detalle_historia.labels(
+                                capa=nc, version=ver, dato=dato).set(v)
+                            h_series.add((nc, ver, dato))
+        for nombre, nc, rol in self._detalle_series - quedan:
+            m = (self.capa_detalle_version if nombre == "version"
+                 else self.capa_detalle_aceptacion)
+            with contextlib.suppress(KeyError):
+                m.remove(nc, rol)
+        self._detalle_series = quedan
+        for nc, ver, dato in self._detalle_hist_series - h_series:
+            with contextlib.suppress(KeyError):
+                self.capa_detalle_historia.remove(nc, ver, dato)
+        self._detalle_hist_series = h_series
 
     def _config(self, f: dict) -> None:
         def por_tramo(clave):
@@ -544,29 +729,35 @@ def arrancar(engine_client, intervalo: float = INTERVALO_S) -> asyncio.Task | No
     return _tarea
 
 
-def validar_entrenador(cuerpo: dict) -> tuple[int, int]:
-    """``POST /vivo/corrector`` ``{"entrenador": {"nuevas": n, "cada": c}}`` (el
-    informe del entrenador en vivo): enteros, 0 <= n y 1 <= c <= 10**9."""
+def validar_entrenador(cuerpo: dict) -> tuple[int, int, str]:
+    """``POST /vivo/corrector`` ``{"entrenador": {"nuevas": n, "cada": c,
+    "origen"?: nombre}}`` (el informe del entrenador en vivo): enteros, 0 <= n y
+    1 <= c <= 10**9; ``origen`` opcional para distinguir entrenadores simultaneos."""
     if set(cuerpo) != {"entrenador"} or not isinstance(cuerpo["entrenador"], dict):
         raise ValueError('va {"entrenador": {"nuevas": n, "cada": c}} y nada mas')
     e = cuerpo["entrenador"]
-    if set(e) != {"nuevas", "cada"}:
-        raise ValueError("entrenador: van nuevas y cada")
+    if not {"nuevas", "cada"} <= set(e) or not set(e) <= {"nuevas", "cada", "origen"}:
+        raise ValueError("entrenador: van nuevas y cada (y opcionalmente origen)")
     n, c = e["nuevas"], e["cada"]
     for k, v, lo in (("nuevas", n, 0), ("cada", c, 1)):
         if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= 10 ** 9:
             raise ValueError(f"entrenador.{k} {v!r}: entero de {lo} a 10**9")
-    return n, c
+    origen = e.get("origen", "unico")
+    if not isinstance(origen, str) or not 1 <= len(origen) <= 32:
+        raise ValueError(f"entrenador.origen {origen!r}: texto de 1 a 32 caracteres")
+    return n, c, origen
 
 
 def informar_entrenador(cuerpo: dict) -> dict:
     """El informe del entrenador, solo en la API (no va a los rangos). Sin
     metricas de la memoria (memoria apagada o sin Prometheus) se acepta y no
     publica nada."""
-    n, c = validar_entrenador(cuerpo)
+    n, c, origen = validar_entrenador(cuerpo)
     p = _prom
+    info = {"nuevas": n, "cada": c}
+    if origen != "unico":
+        info["origen"] = origen
     if p is None or not p.tope_n:
-        return {"tipo": "corrector", "entrenador": {"nuevas": n, "cada": c},
-                "avance": None}
-    return {"tipo": "corrector", "entrenador": {"nuevas": n, "cada": c},
-            "avance": p.avance.informar(n, c)}
+        return {"tipo": "corrector", "entrenador": info, "avance": None}
+    return {"tipo": "corrector", "entrenador": info,
+            "avance": p.avance.informar(n, c, origen)}

@@ -35,8 +35,14 @@ def _h2(a, b, BITS: tl.constexpr):
 
 
 @triton.jit
+def _h3(a, b, c, BITS: tl.constexpr):
+    return _lugar(((a * C1 ^ b) * C2 ^ c) * C1, BITS)
+
+
+@triton.jit
 def tabla_r2_kernel(pares_ptr, out_ptr, cand_ptr, ancla_ptr, req_ptr, temp_ptr,
-                    tau_ptr, grupo_ptr, apag_ptr, uso_ptr, tope_ptr, w_ptr, VIVO,
+                    tau_ptr, grupo_ptr, apag_ptr, uso_ptr, tope_ptr, w_ptr,
+                    hist_ptr, nh_ptr, HAS_HIST, VIVO,
                     P: tl.constexpr, K: tl.constexpr, NTOT: tl.constexpr,
                     OFF_A: tl.constexpr, OFF_B: tl.constexpr, BC: tl.constexpr,
                     BA: tl.constexpr, BB: tl.constexpr, NO_HAY: tl.constexpr):
@@ -55,21 +61,38 @@ def tabla_r2_kernel(pares_ptr, out_ptr, cand_ptr, ancla_ptr, req_ptr, temp_ptr,
         tau = tl.load(tau_ptr + rs0 * P + j)
         tope = tl.load(tope_ptr)
         cand = tl.load(cand_ptr + (r * P + j) * K + ok).to(tl.int64)
+        ancla = tl.load(ancla_ptr + r).to(tl.int64)
         if j == 0:
-            prev = tl.load(ancla_ptr + r).to(tl.int64)
+            prev = ancla
+            if HAS_HIST != 0:
+                nh = tl.load(nh_ptr + rs0)
+                h1 = tl.load(hist_ptr + rs0 * 8 + 1).to(tl.int64)
+                prev2 = tl.where(nh >= 2, h1, NO_HAY)
+            else:
+                prev2 = tl.full([], NO_HAY, tl.int64)
+        elif j == 1:
+            prev = tl.load(cand_ptr + (r * P + j - 1) * K + p).to(tl.int64)
+            prev2 = ancla
         else:
             prev = tl.load(cand_ptr + (r * P + j - 1) * K + p).to(tl.int64)
+            prev2 = tl.load(cand_ptr + (r * P + j - 2) * K).to(tl.int64)
         prev = tl.where(prev >= 0, prev, NO_HAY)
+        prev2 = tl.where(prev2 >= 0, prev2, NO_HAY)
         wb = w_ptr + uso.to(tl.int64) * NTOT
         gc = tl.load(wb + _h1(cand, BC))
-        gb = tl.load(wb + OFF_B + _h2(cand * 0 + prev, cand, BB))
-        # A[h(t_m, t_k)] [m, k], solo la primera aparicion de cada t_m
+        pv = cand * 0 + prev
+        pv2 = cand * 0 + prev2
+        gb = tl.load(wb + OFF_B + _h2(pv, cand, BB))
+        gt = tl.load(wb + OFF_B + _h3(pv2, pv, cand, BB))
+        # A[h(t_m, t_k)] [m, k], solo la primera aparicion de cada t_m,
+        # normalizada por sqrt(N_prim)
         ha = _h2(cand[:, None], cand[None, :], BA)
         ga = tl.load(wb + OFF_A + ha)
         igual = (cand[:, None] == cand[None, :]) & (ok[None, :] < ok[:, None])
         prim = tl.max(igual.to(tl.int32), 1) == 0
-        ga = tl.sum(tl.where(prim[:, None], ga, 0.0), 0)
-        g = gc + ga + gb
+        n_prim = tl.maximum(tl.sum(prim.to(tl.float32), 0), 1.0)
+        ga = tl.sum(tl.where(prim[:, None], ga, 0.0), 0) / tl.sqrt(n_prim)
+        g = gc + ga + gb + gt
         g = tl.minimum(tl.maximum(g, -tope), tope)
         s = tl.load(pares_ptr + base_sc + p * K + ok).to(tl.float32)
         tl.store(out_ptr + base_sc + p * K + ok, s + tau * temp * g)

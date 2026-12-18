@@ -43,7 +43,8 @@ log = init_logger(__name__)
 
 PREFIJO = "[Q4 VIVO CABEZA]"
 HS, R, RANURAS = CF.HS, CF.R, CF.RANURAS
-BK, BC = 256, 256
+P_POS, N_ANC, BITS_ANC, NO_HAY = CF.P_POS, CF.N_ANC, CF.BITS_ANC, CF.NO_HAY
+BK, BC = 64, 64
 HISTORIA = 64
 # versiones que entraron en servicio en ``vllm:q4_vivo_capa_historia`` (las mismas
 # que la capa correctora, ``corrector.HISTORIA_SERVICIO``)
@@ -64,29 +65,38 @@ def _suma_control(t: torch.Tensor) -> int:
 class CabezaI8:
     """Ranuras de pesos, la ranura en servicio, las ordenes y lo capturado."""
 
-    def __init__(self, filas: int, device: torch.device, mem=None) -> None:
+    def __init__(self, filas: int, device: torch.device, mem=None,
+                 p_pos: int = P_POS, hs: int = HS) -> None:
         dev = torch.device(device)
         self.dev = dev
         self.kernels = dev.type == "cuda"
+        self.P = max(1, int(p_pos))
+        self.HS = int(hs)
         z = dict(dtype=torch.int32, device=dev)
-        self.V = torch.zeros(RANURAS, R, HS, dtype=torch.int8, device=dev)
+        self.V = torch.zeros(RANURAS, R, self.HS, dtype=torch.int8, device=dev)
         self.b = torch.zeros(RANURAS, R, **z)
+        self.Ep = torch.zeros(RANURAS, P_POS, R, **z)
+        self.Ea = torch.zeros(RANURAS, N_ANC, R, **z)
         self.mv = torch.zeros(RANURAS, R, **z)
         self.sv = torch.zeros(RANURAS, R, **z)
-        self.U = torch.zeros(RANURAS, HS, R, dtype=torch.int8, device=dev)
-        self.mu = torch.zeros(RANURAS, HS, **z)
-        self.su = torch.zeros(RANURAS, HS, **z)
+        self.U = torch.zeros(RANURAS, self.HS, R, dtype=torch.int8, device=dev)
+        self.mu = torch.zeros(RANURAS, self.HS, **z)
+        self.su = torch.zeros(RANURAS, self.HS, **z)
         self.uso = torch.zeros(1, **z)
         # version en servicio (la lee la captura, en la placa)
         self.version_t = torch.zeros(1, **z)
         self.filas = int(filas)
-        self.cap_xq = torch.zeros(self.filas, HS, dtype=torch.int8, device=dev)
+        self.max_r = max(1, (self.filas + self.P - 1) // self.P)
+        # ancla (ultimo token verificado de Qwen4) por pedido del paso actual
+        self.ctx_ancla = torch.full((self.max_r,), -1, dtype=torch.int64,
+                                    device=dev)
+        self.cap_xq = torch.zeros(self.filas, self.HS, dtype=torch.int8, device=dev)
         self.cap_sx = torch.zeros(self.filas, dtype=torch.float32, device=dev)
-        self.cap_sal = torch.zeros(self.filas, HS, dtype=torch.int8, device=dev)
+        self.cap_sal = torch.zeros(self.filas, self.HS, dtype=torch.int8, device=dev)
         self.cap_n = torch.zeros(1, **z)
         self.usar = 0
         self.ranuras: dict[int, dict] = {0: {"version": 0, "archivo": "",
-                                             "sha256": "", "crc32": CF.crc32(CF.cero()),
+                                             "sha256": "", "crc32": CF.crc32(CF.cero(self.HS)),
                                              "prueba": None, "ranura": 0}}
         self.historia: list[dict] = []
         self.cargados = 0
@@ -107,13 +117,25 @@ class CabezaI8:
         # base es cero: las cuentas de la memoria tambien empiezan al arrancar)
         self._base: torch.Tensor | None = None
         self._base = self._sumas()
+        self.al_cambiar = None
+
+    def fijar_contexto(self, ancla: torch.Tensor) -> None:
+        """Copia el token ancla por pedido del paso actual al buffer fijo de la
+        placa (dentro del grafo, sin sincronizar)."""
+        n = min(int(ancla.shape[0]), self.max_r)
+        if n:
+            self.ctx_ancla[:n].copy_(ancla[:n])
 
     def tensores(self) -> tuple[torch.Tensor, ...]:
-        return (self.V, self.b, self.mv, self.sv, self.U, self.mu, self.su, self.uso)
+        return (self.ctx_ancla, self.V, self.b, self.Ep, self.Ea, self.mv,
+                self.sv, self.U, self.mu, self.su, self.uso)
 
     # --- la cuenta ----------------------------------------------------------------
-    def aplicar(self, xq: torch.Tensor) -> torch.Tensor:
+    def aplicar(self, xq: torch.Tensor,
+                ancla: torch.Tensor | None = None) -> torch.Tensor:
         """xq' int8 [T, HS] de ``xq`` int8 [T, HS] con la ranura en servicio."""
+        if ancla is not None:
+            self.fijar_contexto(ancla)
         T = xq.shape[0]
         if not self.kernels:
             return self.aplicar_ref(xq)
@@ -121,8 +143,10 @@ class CabezaI8:
         if T:
             from vllm.idiotsavant.vivo.cabeza_i8_kernels import capa_i8_kernel
 
-            capa_i8_kernel[(T,)](xq, y, *self.tensores(), HS=HS, R=R, BK=BK, BC=BC,
-                                 num_warps=4)
+            capa_i8_kernel[(T,)](
+                xq, y, *self.tensores(), self.P, self.max_r,
+                HS=self.HS, R=R, P_POS=P_POS, N_ANC=N_ANC, BITS_ANC=BITS_ANC,
+                NO_HAY=NO_HAY, BK=BK, BC=BC, num_warps=4)
         return y
 
     def aplicar_ref(self, xq: torch.Tensor) -> torch.Tensor:
@@ -130,7 +154,14 @@ class CabezaI8:
         servicio (sincroniza; para la CPU y las pruebas)."""
         s = int(self.uso.item())
         p = self.pesos(s)
-        y = CF.emular(xq.cpu().numpy(), p)
+        T = xq.shape[0]
+        t_idx = np.arange(T, dtype=np.int64)
+        r_req = t_idx // self.P
+        pos_j = np.minimum(t_idx - r_req * self.P, P_POS - 1)
+        anc_buf = self.ctx_ancla.cpu().numpy()
+        ancla = np.where(r_req < self.max_r,
+                         anc_buf[np.minimum(r_req, self.max_r - 1)], -1)
+        y = CF.emular(xq.cpu().numpy(), p, pos_j=pos_j, ancla=ancla)
         return torch.from_numpy(y).to(xq.device)
 
     def pesos(self, s: int) -> dict[str, np.ndarray]:
@@ -154,6 +185,7 @@ class CabezaI8:
                                    f"{self.usar} esta en servicio)"}
             try:
                 p = CF.pesos_de_orden(o["pesos"])
+                CF.validar_pesos(p, self.HS)
                 version = o["version"]
                 if isinstance(version, bool) or not isinstance(version, int) or (
                         version < 1):
@@ -221,6 +253,8 @@ class CabezaI8:
         self.uso.fill_(s)
         self.version_t.fill_(int(nueva))
         self._base = cur
+        if self.al_cambiar is not None:
+            self.al_cambiar(int(nueva), self.ranuras[s].get("prueba"))
 
     def _anotar(self, que: str, version, ranura, prueba=None) -> None:
         self.historia.append({"que": que, "version": version, "ranura": ranura,
@@ -340,8 +374,9 @@ class CabezaI8:
 # --- el camino del borrador ----------------------------------------------------------
 
 
-def adelante_cuda(x, q, s, sg, gscale, V, b, mv, sv, U, mu, su, uso, cap_xq, cap_sx,
-                  cap_sal, cap_n) -> torch.Tensor:
+def adelante_cuda(x, q, s, sg, gscale, ctx_ancla, V, b, Ep, Ea, mv, sv, U, mu,
+                  su, uso, cap_xq, cap_sx, cap_sal, cap_n,
+                  p_run: int) -> torch.Tensor:
     from vllm.idiotsavant import a8_q4, huellas_q4, lm_head_int8_q4
     from vllm.idiotsavant.vivo.cabeza_i8_kernels import capa_i8_kernel
 
@@ -349,8 +384,11 @@ def adelante_cuda(x, q, s, sg, gscale, V, b, mv, sv, U, mu, su, uso, cap_xq, cap
     T = xq.shape[0]
     y8 = torch.empty_like(xq)
     if T:
-        capa_i8_kernel[(T,)](xq, y8, V, b, mv, sv, U, mu, su, uso, HS=HS, R=R, BK=BK,
-                             BC=BC, num_warps=4)
+        capa_i8_kernel[(T,)](
+            xq, y8, ctx_ancla, V, b, Ep, Ea, mv, sv, U, mu, su, uso,
+            p_run, int(ctx_ancla.shape[0]),
+            HS=HS, R=R, P_POS=P_POS, N_ANC=N_ANC, BITS_ANC=BITS_ANC,
+            NO_HAY=NO_HAY, BK=BK, BC=BC, num_warps=4)
     n = min(T, cap_xq.shape[0])
     if n:
         cap_xq[:n].copy_(xq[:n])
@@ -366,34 +404,82 @@ def adelante_cuda(x, q, s, sg, gscale, V, b, mv, sv, U, mu, su, uso, cap_xq, cap
 @torch.library.custom_op("idiotsavant::q4_cabeza_borrador_i8",
                          mutates_args=("cap_xq", "cap_sx", "cap_sal", "cap_n"))
 def adelante(x: torch.Tensor, q: torch.Tensor, s: torch.Tensor, sg: torch.Tensor,
-             gscale: torch.Tensor, V: torch.Tensor, b: torch.Tensor,
+             gscale: torch.Tensor, ctx_ancla: torch.Tensor, V: torch.Tensor,
+             b: torch.Tensor, Ep: torch.Tensor, Ea: torch.Tensor,
              mv: torch.Tensor, sv: torch.Tensor, U: torch.Tensor, mu: torch.Tensor,
              su: torch.Tensor, uso: torch.Tensor, cap_xq: torch.Tensor,
              cap_sx: torch.Tensor, cap_sal: torch.Tensor,
-             cap_n: torch.Tensor) -> torch.Tensor:
+             cap_n: torch.Tensor, p_run: int) -> torch.Tensor:
     """bf16 [T, N]: SK-42bf, la capa int8 y SK-56 (cabeza del borrador)."""
-    return adelante_cuda(x, q, s, sg, gscale, V, b, mv, sv, U, mu, su, uso, cap_xq,
-                         cap_sx, cap_sal, cap_n)
+    return adelante_cuda(x, q, s, sg, gscale, ctx_ancla, V, b, Ep, Ea, mv, sv, U,
+                         mu, su, uso, cap_xq, cap_sx, cap_sal, cap_n, p_run)
 
 
 @adelante.register_fake
-def _adelante_fake(x, q, s, sg, gscale, V, b, mv, sv, U, mu, su, uso, cap_xq,
-                   cap_sx, cap_sal, cap_n):
+def _adelante_fake(x, q, s, sg, gscale, ctx_ancla, V, b, Ep, Ea, mv, sv, U, mu,
+                   su, uso, cap_xq, cap_sx, cap_sal, cap_n, p_run):
     return x.new_empty((x.shape[0], q.shape[0]), dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("idiotsavant::q4_cabeza_borrador_generica",
+                         mutates_args=("cap_xq", "cap_sx", "cap_sal", "cap_n"))
+def adelante_generica(x: torch.Tensor, ctx_ancla: torch.Tensor, V: torch.Tensor,
+                      b: torch.Tensor, Ep: torch.Tensor, Ea: torch.Tensor,
+                      mv: torch.Tensor, sv: torch.Tensor, U: torch.Tensor,
+                      mu: torch.Tensor, su: torch.Tensor, uso: torch.Tensor,
+                      cap_xq: torch.Tensor, cap_sx: torch.Tensor,
+                      cap_sal: torch.Tensor, cap_n: torch.Tensor,
+                      p_run: int) -> torch.Tensor:
+    """Camino generico (27B / lm_head PN139 o bf16/fp16): cuantiza x por token,
+    aplica la capa int8, captura (xq, sx, y8) y suma el residuo entero * sx a x
+    (con ranura 0: y8 == xq -> x sin cambio bit a bit)."""
+    T, hs = int(x.shape[0]), int(x.shape[-1])
+    xf = x.float()
+    sx = (xf.abs().amax(dim=-1).clamp(min=1e-8) / 127.0).to(torch.float32)
+    xq = (xf / sx[:, None]).round().clamp(-127, 127).to(torch.int8)
+    y8 = torch.empty_like(xq)
+    if T:
+        from vllm.idiotsavant.vivo.cabeza_i8_kernels import capa_i8_kernel
+
+        capa_i8_kernel[(T,)](
+            xq, y8, ctx_ancla, V, b, Ep, Ea, mv, sv, U, mu, su, uso,
+            p_run, int(ctx_ancla.shape[0]),
+            HS=hs, R=R, P_POS=P_POS, N_ANC=N_ANC, BITS_ANC=BITS_ANC,
+            NO_HAY=NO_HAY, BK=BK, BC=BC, num_warps=4)
+    n = min(T, cap_xq.shape[0])
+    if n:
+        cap_xq[:n].copy_(xq[:n])
+        cap_sx[:n].copy_(sx[:n])
+        cap_sal[:n].copy_(y8[:n])
+    cap_n.fill_(n)
+    delta = (y8.to(torch.int16) - xq.to(torch.int16)).float() * sx[:, None]
+    return x + delta.to(x.dtype)
+
+
+@adelante_generica.register_fake
+def _adelante_generica_fake(x, ctx_ancla, V, b, Ep, Ea, mv, sv, U, mu, su, uso,
+                            cap_xq, cap_sx, cap_sal, cap_n, p_run):
+    return torch.empty_like(x)
 
 
 class MetodoCabezaBorrador:
     """``quant_method`` del envoltorio: solo ``apply`` (LogitsProcessor)."""
 
     def apply(self, layer, x: torch.Tensor, bias=None) -> torch.Tensor:
-        assert bias is None, "cabeza del borrador int8 sin bias"
         base = layer.base_q4
         c = layer.capa_q4
         forma = x.shape
-        y = torch.ops.idiotsavant.q4_cabeza_borrador_i8(
-            x.reshape(-1, forma[-1]), base.q4i8_q, base.q4i8_s, base.q4i8_signos,
-            base.q4i8_gscale, *c.tensores(), c.cap_xq, c.cap_sx, c.cap_sal, c.cap_n)
-        return y.reshape(*forma[:-1], -1)
+        if getattr(base, "q4_int8", None):
+            assert bias is None, "cabeza del borrador int8 sin bias"
+            y = torch.ops.idiotsavant.q4_cabeza_borrador_i8(
+                x.reshape(-1, forma[-1]), base.q4i8_q, base.q4i8_s, base.q4i8_signos,
+                base.q4i8_gscale, *c.tensores(), c.cap_xq, c.cap_sx, c.cap_sal,
+                c.cap_n, c.P)
+            return y.reshape(*forma[:-1], -1)
+        x_mod = torch.ops.idiotsavant.q4_cabeza_borrador_generica(
+            x.reshape(-1, forma[-1]), *c.tensores(), c.cap_xq, c.cap_sx,
+            c.cap_sal, c.cap_n, c.P).reshape(forma)
+        return base.quant_method.apply(base, x_mod, bias)
 
     def process_weights_after_loading(self, layer) -> None:
         pass
@@ -421,23 +507,29 @@ class CabezaBorradorQ4(torch.nn.Module):
         raise RuntimeError("la cabeza del borrador se usa por quant_method.apply")
 
 
+def _dev_de_base(base: torch.nn.Module) -> torch.device:
+    if getattr(base, "q4i8_q", None) is not None:
+        return base.q4i8_q.device
+    for t in (*base.parameters(), *base.buffers()):
+        return t.device
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
 def instalar(spec) -> CabezaI8:
-    """Desde ``borrador_w8_q4.preparar`` (solo el Qwen4, con la opcion): el
-    envoltorio en el ``lm_head`` del modelo del borrador y ``spec._q4_cabeza``."""
+    """Desde ``borrador_w8_q4.preparar`` (Qwen4 o 27B, con ``VLLM_Q4_VIVO_CABEZA``):
+    el envoltorio en el ``lm_head`` del modelo del borrador y ``spec._q4_cabeza``."""
     modelo = getattr(spec, "model", None)
     base = getattr(modelo, "lm_head", None)
     if base is None:
         raise RuntimeError(f"{PREFIJO} el borrador no tiene lm_head")
     if isinstance(base, CabezaBorradorQ4):
         return base.capa_q4
-    if not getattr(base, "q4_int8", None):
-        raise RuntimeError(f"{PREFIJO} VLLM_Q4_VIVO_CABEZA pide la cabeza int8rg "
-                           "(VLLM_Q4_LM_HEAD_INT8=1): la capa va entre SK-42bf y SK-56")
     if getattr(base, "pn159_w", None) is not None:
         raise RuntimeError(f"{PREFIJO} VLLM_Q4_VIVO_CABEZA no va con el vocabulario "
                            "recortado del borrador (PN159)")
-    if int(base.embedding_dim) != HS:
-        raise RuntimeError(f"{PREFIJO} hidden {base.embedding_dim}: la capa es de {HS}")
+    hs = int(base.embedding_dim)
+    if hs <= 0 or hs % 64 != 0:
+        raise RuntimeError(f"{PREFIJO} hidden {hs}: debe ser multiplo de 64")
     p = int(spec.num_speculative_steps)
     filas = int(spec.max_num_reqs) * p
     # las cuentas de aceptacion por version salen de la memoria corta (el estado del
@@ -445,16 +537,18 @@ def instalar(spec) -> CabezaI8:
     from vllm.idiotsavant.vivo import control
 
     v = control.actual()
-    capa = CabezaI8(filas, base.q4i8_q.device, getattr(v, "mem", None))
+    dev = _dev_de_base(base)
+    capa = CabezaI8(filas, dev, getattr(v, "mem", None), p_pos=p, hs=hs)
     capa.buscar_mem = True
     modelo.lm_head = CabezaBorradorQ4(base, capa)
     spec._q4_cabeza = capa
     if capa.kernels:
         # compila el kernel antes de grabar grafos (ranura 0: ceros)
-        x = torch.zeros(1, HS, dtype=torch.int8, device=capa.dev)
+        x = torch.zeros(1, hs, dtype=torch.int8, device=capa.dev)
         capa.aplicar(x)
         torch.cuda.synchronize(capa.dev)
-    log.info("%s instalada en la cabeza del borrador (entre SK-42bf y SK-56): "
-             "oculta %d, %d ranuras, captura de %d filas; la cabeza del Qwen4 sin "
-             "cambio", PREFIJO, R, RANURAS, filas)
+    modo = "entre SK-42bf y SK-56" if getattr(base, "q4_int8", None) else "antes de lm_head (generica)"
+    log.info("%s instalada en la cabeza del borrador (%s): HS=%d, "
+             "oculta %d, %d ranuras, captura de %d filas; la cabeza del target sin "
+             "cambio", PREFIJO, modo, hs, R, RANURAS, filas)
     return capa

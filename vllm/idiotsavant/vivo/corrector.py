@@ -325,7 +325,8 @@ class Corrector:
             # la tabla R2 (VLLM_Q4_VIVO_TABLA) en el lugar de g: con su ranura > 0
             # reescribe las filas de ``out``; con la 0 no toca nada
             self.tabla.aplicar(pares, out, cand, ancla, req, temp_t, tau_t, grupo_t,
-                               self.apag, self.tope_t, num_reqs, P, K, opciones.VIVO)
+                               self.apag, self.tope_t, num_reqs, P, K, opciones.VIVO,
+                               hist=self.hist, nh=self.nh)
         return out
 
     def calentar(self, vivo, spec=None) -> dict:
@@ -383,7 +384,7 @@ class Corrector:
             # ``expanded_local_pos``): int32 o int64 segun el camino del engine
             for est, pos, dt in itertools.product(
                     (sin, sin.long()), (nada, nada.long()),
-                    (torch.float32, torch.bfloat16)):
+                    (torch.float32, torch.bfloat16, torch.float16)):
                 cap.rechazo_vocab(torch.zeros(1, 64, dtype=dt, device=dev), cu, est,
                                   pos, cache)
                 lanz += 2
@@ -901,13 +902,20 @@ class CapturaLiviana:
         # entrada (la salida de SK-42bf) de cada posicion y la version en servicio
         # (``corrector_formato.CAMPOS_CABEZA``)
         self.cab = opciones.cabeza()
-        hs = F.HS_CABEZA
+        hs = int(corr.H) if corr.H > 0 else F.HS_CABEZA
+        self.hs_cab = hs
         self.xq = (torch.zeros(R, P, hs, dtype=torch.int8, device=dev)
                    if self.cab else None)
         self.sx = (torch.zeros(R, P, dtype=torch.float32, device=dev)
                    if self.cab else None)
         self.cver = (torch.zeros(R, dtype=torch.int32, device=dev)
                      if self.cab else None)
+        # estado oculto del target (cuantizado int8 por token en el mismo espacio
+        # que xq/sx) para entrenar cabeza_i8 directo sin emular lm_head
+        self.htq = (torch.zeros(R, P, hs, dtype=torch.int8, device=dev)
+                    if self.cab else None)
+        self.sht = (torch.zeros(R, P, dtype=torch.float32, device=dev)
+                    if self.cab else None)
         # con la tabla R2 (VLLM_Q4_VIVO_TABLA): la version en servicio por fila,
         # solo para las cuentas por version de ``arbol_vivo`` (no va al disco)
         self.tver = (torch.zeros(R, dtype=torch.int32, device=dev)
@@ -942,6 +950,8 @@ class CapturaLiviana:
                 hb["sx"] = torch.empty(BL, P, dtype=torch.float32, pin_memory=pin)
                 hb["cab_version"] = torch.empty(BL, dtype=torch.int32,
                                                 pin_memory=pin)
+                hb["htq"] = torch.empty(BL, P, hs, dtype=torch.int8, pin_memory=pin)
+                hb["sht"] = torch.empty(BL, P, dtype=torch.float32, pin_memory=pin)
             if self.tver is not None:
                 hb["tabla_version"] = torch.empty(BL, dtype=torch.int32,
                                                   pin_memory=pin)
@@ -1046,7 +1056,7 @@ class CapturaLiviana:
         if cab is not None:
             # lo que dejo la cabeza del borrador en este paso: [n * P] en el orden
             # de ``compute_candidates`` (pedido, posicion)
-            self.xq[g0:g0 + n] = cab.cap_xq[:n * P].view(n, P, F.HS_CABEZA)
+            self.xq[g0:g0 + n] = cab.cap_xq[:n * P].view(n, P, self.hs_cab)
             self.sx[g0:g0 + n] = cab.cap_sx[:n * P].view(n, P)
             self.cver[g0:g0 + n] = cab.version_t
         if self.tver is not None and self.corr.tabla is not None:
@@ -1170,6 +1180,38 @@ class CapturaLiviana:
         e = torch.where(borr, self.fila_de[estado], self.sobra)
         self.lp[e, paso] = lp.float()
         self._host("rechazo", t0)
+
+    def rechazo_htarget(self, h_t: torch.Tensor, estado: torch.Tensor,
+                        paso: torch.Tensor, spec) -> None:
+        """Captura el estado oculto final del target (cuantizado int8 por token
+        en el mismo espacio que xq/sx) en las filas verificadas del borrador."""
+        if not self._este or self.htq is None or h_t.ndim != 2:
+            return
+        if int(h_t.shape[1]) != self.hs_cab or h_t.shape[0] == 0:
+            return
+        t0 = time.perf_counter_ns()
+        est = estado.to(torch.int64)
+        pas = paso.to(torch.int64)
+        nf = int(self.fila_de.shape[0])
+        borr = (pas >= 0) & (pas < P) & (est >= 0) & (est < nf)
+        e = torch.where(borr, self.fila_de[est.clamp(0, nf - 1)], self.sobra)
+        j = pas.clamp(0, P - 1)
+        # Si el borrador usa lm_head_int8_q4 (Qwen4-35B), proyectar h_t con SK-42bf
+        # para que htq/sht viva en el mismo espacio rotado que xq/sx.
+        lm = getattr(getattr(spec, "model", None), "lm_head", None)
+        base = getattr(lm, "base_q4", lm)
+        if getattr(base, "q4_int8", None):
+            from vllm.idiotsavant import a8_q4
+
+            htq, sht = a8_q4.q8_cuda(h_t, base.q4i8_signos, base.q4i8_gscale)
+            sht = sht.reshape(-1).to(torch.float32)
+        else:
+            hf = h_t.float()
+            sht = (hf.abs().amax(dim=-1).clamp(min=1e-8) / 127.0).to(torch.float32)
+            htq = (hf / sht[:, None]).round().clamp(-127, 127).to(torch.int8)
+        self.htq[e, j] = htq
+        self.sht[e, j] = torch.where(borr, sht, torch.zeros_like(sht))
+        self._host("rechazo_ht", t0)
 
     def rechazo_vocab(self, x: torch.Tensor, cu: torch.Tensor, estado: torch.Tensor,
                       paso: torch.Tensor, cache: torch.Tensor,
@@ -1376,6 +1418,8 @@ class CapturaLiviana:
             self.descartadas["bloque"] += int(self.meta_np["verif"][lo:lo + nfil].sum())
         lo = self.b * self.BL
         self.meta_np[lo:lo + self.BL] = np.zeros(self.BL, _META_HOST)
+        if self.sht is not None:
+            self.sht[lo:lo + self.BL].zero_()
         self.base = 0
         self.abierto = time.monotonic()
         self._host("cambiar", t0)
@@ -1390,6 +1434,8 @@ class CapturaLiviana:
             src["xq"] = self.xq[lo:lo + nfil]
             src["sx"] = self.sx[lo:lo + nfil]
             src["cab_version"] = self.cver[lo:lo + nfil]
+            src["htq"] = self.htq[lo:lo + nfil]
+            src["sht"] = self.sht[lo:lo + nfil]
         if self.tver is not None:
             src["tabla_version"] = self.tver[lo:lo + nfil]
         dst = self.host[b]
@@ -1477,6 +1523,9 @@ class CapturaLiviana:
             if "h" in hb:
                 filas[F.CAMPO_H] = np.ascontiguousarray(hb["h"][:nfil].numpy()[ok])
             for k in F.CAMPOS_CABEZA:
+                if k in hb:
+                    filas[k] = np.ascontiguousarray(hb[k][:nfil].numpy()[ok])
+            for k in F.CAMPOS_HTARGET:
                 if k in hb:
                     filas[k] = np.ascontiguousarray(hb[k][:nfil].numpy()[ok])
             if self.arbol is not None:

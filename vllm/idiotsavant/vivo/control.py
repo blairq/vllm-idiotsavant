@@ -282,6 +282,7 @@ class Vivo:
 
             self.tabla = tabla_r2.instalar(device, self.mem)
             self.corr.tabla = self.tabla
+        self._combinada = None
         self._ranura_copia: dict[str, int] = {}
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
@@ -393,6 +394,19 @@ class Vivo:
         ``cabeza rangos`` de ``vivo_engine`` da MAL y la captura corta en la primera
         propuesta (``CapturaLiviana.propuesto``)."""
         return getattr(self.spec, "_q4_cabeza", None)
+
+    def capa_combinada(self):
+        """Cuando coexisten la capa int8 (``cabeza``) y la tabla R2 (``tabla``),
+        devuelve el seguidor combinado para ``vllm:q4_vivo_capa_*`` (None si falta
+        alguna de las dos)."""
+        cab, tab = self.cabeza, self.tabla
+        if cab is None or tab is None:
+            return None
+        if self._combinada is None:
+            from vllm.idiotsavant.vivo.metricas_memoria import CapaCombinada
+
+            self._combinada = CapaCombinada(cab, tab, self.mem)
+        return self._combinada
 
     def escribir_ficha(self) -> None:
         cfg = self.vllm_config
@@ -584,7 +598,12 @@ class Vivo:
         if self.mem is not None:
             self.mem.armar(self._fila)
 
-    def logits(self, logits: torch.Tensor) -> None:
+    def logits(self, logits: torch.Tensor,
+               h_target: torch.Tensor | None = None) -> None:
+        if self.principal and h_target is not None:
+            corr = getattr(self, "corr", None)
+            if corr is not None and corr.cap is not None and corr.cap.cab:
+                self._ult_h_target = h_target
         if self.principal and self.nivel:
             vals, ids = torch.topk(logits, K, dim=-1)
             self._top = (ids.to(torch.int32), vals.to(torch.float32))
@@ -692,6 +711,12 @@ class Vivo:
             return
         if arbol is not None and cap.arbol is None:
             return
+        h_t = getattr(self, "_ult_h_target", None)
+        if h_t is not None:
+            self._ult_h_target = None
+            if cap.cab and h_t.shape[0] == x.shape[0]:
+                paso_ht = arbol[1] if arbol is not None else paso
+                cap.rechazo_htarget(h_t, req_state, paso_ht, self.spec)
         if self.corr.kernels and cap.rechazo_vocab(x, cu, req_state, paso, cache,
                                                    arbol, part=part):
             cap._host("rechazo_lp", t0)
@@ -1494,8 +1519,9 @@ def quitar(runner, scheduler_output) -> None:
         v.quitar(r, None)
 
 
-def logits(runner, logits_: torch.Tensor) -> None:
-    de(runner).logits(logits_)
+def logits(runner, logits_: torch.Tensor,
+           h_target: torch.Tensor | None = None) -> None:
+    de(runner).logits(logits_, h_target)
 
 
 def capturando() -> bool:
@@ -1594,11 +1620,13 @@ def orden(worker, orden_: dict) -> dict:
         if v.cabeza is None:
             return {"rango": v.rango, "rechazo": "cabeza: la capa no esta instalada "
                     "(VLLM_Q4_VIVO_CABEZA)"}
+        v.capa_combinada()
         return {"rango": v.rango, **v.cabeza.orden(orden_)}
     if tipo == "tabla":
         if v.tabla is None:
             return {"rango": v.rango, "rechazo": "tabla: no esta instalada "
                     "(VLLM_Q4_VIVO_TABLA)"}
+        v.capa_combinada()
         return {"rango": v.rango, **v.tabla.orden(orden_)}
     raise ValueError(f"orden {tipo!r}: van estado, captura, deshacer y "
                      f"{', '.join(ORDENES_TABLAS)}")

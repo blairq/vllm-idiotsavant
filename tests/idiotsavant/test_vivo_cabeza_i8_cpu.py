@@ -45,6 +45,8 @@ HS, R = CF.HS, CF.R
 def random_weights(rng: np.random.Generator, big: bool = False) -> dict:
     p = {"V": rng.integers(-127, 128, (R, HS)).astype(np.int8),
          "b": rng.integers(-(1 << 20), 1 << 20, R).astype(np.int32),
+         "Ep": rng.integers(-(1 << 18), 1 << 18, (CF.P_POS, R)).astype(np.int32),
+         "Ea": rng.integers(-(1 << 18), 1 << 18, (CF.N_ANC, R)).astype(np.int32),
          "mv": rng.integers(0, CF.M_MAX, R).astype(np.int32),
          "sv": rng.integers(18, 28, R).astype(np.int32),
          "U": rng.integers(-127, 128, (HS, R)).astype(np.int8),

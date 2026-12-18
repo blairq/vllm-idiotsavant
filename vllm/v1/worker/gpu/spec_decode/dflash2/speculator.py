@@ -138,7 +138,7 @@ class DFlash2Speculator(DFlashSpeculator):
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
-        if _es_q4(self.vllm_config.model_config):  # [Q4 borrador W8] 27B: nada
+        if _es_q4(self.vllm_config.model_config) or _vivo.ACTIVO:  # [Q4 borrador W8 / vivo cabeza]
             from vllm.idiotsavant import borrador_w8_q4
 
             borrador_w8_q4.preparar(self)
@@ -215,6 +215,10 @@ class DFlash2Speculator(DFlashSpeculator):
             _vivo.copiar_estado(self, hidden_states, num_reqs)
             # [Q4 vivo] capa dinamica por pedido (alfa 0 o ranura 0: h sin cambio)
             hidden_states = _vivo.adaptar(self, hidden_states, num_reqs)
+        anchor_token_ids = self.input_buffers.input_ids[self._anchor_indices[:num_reqs]]
+        cab_i8 = getattr(self, "_q4_cabeza", None)
+        if cab_i8 is not None:  # [Q4 vivo] ancla por pedido para la capa int8 (en el grafo)
+            cab_i8.fijar_contexto(anchor_token_ids)
         with _hq4.como_borrador():  # [diag huellas] el lm_head aca es del borrador
             candidate_ids, unary_logits = self.model.compute_candidates(
                 hidden_states.flatten(0, 1)
@@ -225,7 +229,6 @@ class DFlash2Speculator(DFlashSpeculator):
             num_reqs, self.num_speculative_steps, self.selector_top_k
         )
         unary_logits = unary_logits.view_as(candidate_ids)
-        anchor_token_ids = self.input_buffers.input_ids[self._anchor_indices[:num_reqs]]
         scores = self.model.model.candidate_selector(
             candidate_ids,
             unary_logits,

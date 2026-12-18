@@ -35,7 +35,7 @@ RANURAS = 3
 NO_HAY = 248320          # id reservado (el vocabulario del Qwen4): sin token anterior
 VALOR_MAX = 64.0         # |celda| (g se recorta igual a +-G)
 FORMATO = "tabla_r2/2"
-BITS_DEFECTO = 10
+BITS_DEFECTO = 20
 SEPARADAS = {"C": 18, "A": 20, "B": 18}
 C1 = np.uint64(0x9E3779B97F4A7C15)
 C2 = np.uint64(0xBF58476D1CE4E5B9)
@@ -92,34 +92,57 @@ def hash_r2(a: np.ndarray, bits: int, b: np.ndarray | None = None) -> np.ndarray
     return (x >> np.uint64(64 - bits)).astype(np.int64)
 
 
+def hash_r3(a: np.ndarray, b: np.ndarray, c: np.ndarray,
+            bits: int) -> np.ndarray:
+    """Lugar en una tabla de 2^bits de una terna de ids (trigrama)."""
+    with np.errstate(over="ignore"):
+        x = (np.asarray(a).astype(np.uint64) * C1
+             ^ np.asarray(b).astype(np.uint64)) * C2
+        x = (x ^ np.asarray(c).astype(np.uint64)) * C1
+    x ^= x >> np.uint64(29)
+    return (x >> np.uint64(64 - bits)).astype(np.int64)
+
+
 def primeros(cand: np.ndarray) -> np.ndarray:
     """[M, 16] bool: primera aparicion de cada id entre los 16."""
     igual = cand[:, :, None] == cand[:, None, :]
     return ~np.tril(igual, -1).any(2)
 
 
-def lugares(cand: np.ndarray, x: np.ndarray, d: Disposicion = DEFECTO) -> dict:
-    """Los lugares en el vector de ``cand`` [M, 16] y ``x`` [M]: ``C`` [M, 16],
-    ``A`` [M, m, k], ``B`` [M, 16] (con el desplazamiento de cada tabla) y ``prim``
-    [M, 16] (la primera aparicion de t_m)."""
+def lugares(cand: np.ndarray, x: np.ndarray, d: Disposicion = DEFECTO,
+            x2: np.ndarray | None = None) -> dict:
+    """Los lugares en el vector de ``cand`` [M, 16], ``x`` [M] y ``x2`` [M]:
+    ``C`` [M, 16], ``A`` [M, m, k], ``B`` [M, 16], ``T`` [M, 16] (trigrama
+    ``(x2, x, cand)``) y ``prim`` [M, 16] (primera aparicion de t_m)."""
     cand = np.asarray(cand, np.int64)
     x = np.where(np.asarray(x, np.int64) >= 0, x, NO_HAY)
+    if x2 is None:
+        x2_a = np.full(len(x), NO_HAY, np.int64)
+    else:
+        x2_a = np.asarray(x2, np.int64)
+        x2_a = np.where(x2_a >= 0, x2_a, NO_HAY)
+    xb = np.broadcast_to(x[:, None], cand.shape)
+    x2b = np.broadcast_to(x2_a[:, None], cand.shape)
     return {
         "C": d.offset["C"] + hash_r2(cand, d.bits["C"]),
         "A": d.offset["A"] + hash_r2(cand[:, :, None], d.bits["A"],
                                      cand[:, None, :]),
-        "B": d.offset["B"] + hash_r2(np.broadcast_to(x[:, None], cand.shape),
-                                     d.bits["B"], cand),
+        "B": d.offset["B"] + hash_r2(xb, d.bits["B"], cand),
+        "T": d.offset["B"] + hash_r3(x2b, xb, cand, d.bits["B"]),
         "prim": primeros(cand)}
 
 
 def g_ref(w: np.ndarray, cand: np.ndarray, x: np.ndarray,
-          d: Disposicion = DEFECTO) -> np.ndarray:
-    """g [M, 16] float32 sin recorte con el vector ``w`` [ntot]."""
+          d: Disposicion = DEFECTO,
+          x2: np.ndarray | None = None) -> np.ndarray:
+    """g [M, 16] float32 sin recorte con el vector ``w`` [ntot]
+    (``A`` normalizada por ``sqrt(N_prim)`` + trigrama ``T``)."""
     w = np.asarray(w, np.float32)
-    lu = lugares(cand, x, d)
-    ga = (w[lu["A"]] * lu["prim"][:, :, None]).sum(1, dtype=np.float32)
-    return (w[lu["C"]] + ga + w[lu["B"]]).astype(np.float32)
+    lu = lugares(cand, x, d, x2)
+    prim = lu["prim"]
+    denom = np.sqrt(np.maximum(prim.sum(1, dtype=np.float32), 1.0))[:, None]
+    ga = (w[lu["A"]] * prim[:, :, None]).sum(1, dtype=np.float32) / denom
+    return (w[lu["C"]] + ga + w[lu["B"]] + w[lu["T"]]).astype(np.float32)
 
 
 def validar(w: np.ndarray, d: Disposicion = DEFECTO) -> None:
@@ -160,7 +183,7 @@ def leer(datos: bytes) -> dict:
     no sirve."""
     from safetensors.numpy import load
 
-    tope = Disposicion(False).max_bytes()
+    tope = max(Disposicion(False).max_bytes(), Disposicion(True, 24).max_bytes())
     if not 0 < len(datos) <= tope:
         raise ValueError(f"tabla: {len(datos)} bytes (de 1 a {tope})")
     try:
@@ -171,6 +194,9 @@ def leer(datos: bytes) -> dict:
     except Exception as e:  # noqa: BLE001 - el motivo va en el rechazo
         raise ValueError(f"tabla: no es un safetensors legible ({type(e).__name__}: "
                          f"{e})") from None
+    if len(datos) > d.max_bytes():
+        raise ValueError(f"tabla: {len(datos)} bytes (tope {d.max_bytes()} para "
+                         f"{d.texto()})")
     if meta.get("formato") != FORMATO or set(t) != {"w"}:
         raise ValueError(f"tabla: formato {meta.get('formato')!r}; va {FORMATO!r}")
     try:

@@ -101,7 +101,46 @@ def main() -> None:
     if os.environ.get("SIN_VENV") != "1":
         raise SystemExit("fuera del contenedor (SIN_VENV=1) la candidata se sirve por el "
                          "panel (pruebas_q4.py, con el candado); aca solo --imprimir")
+    _lanzar_entrenadores(datos)
     os.execv(str(guion), [str(guion), a.modo, *extra])
+
+
+def _lanzar_entrenadores(datos: pathlib.Path) -> None:
+    """Lanza los entrenadores CPU en vivo que correspondan a las capas activadas
+    (``VLLM_Q4_VIVO_CABEZA``, ``VLLM_Q4_VIVO_TABLA``), salvo que
+    ``VLLM_Q4_VIVO_ENTRENADORES=0`` los apague."""
+    import subprocess
+
+    if os.environ.get("VLLM_Q4_VIVO", "0") in ("", "0"):
+        return
+    if os.environ.get("VLLM_Q4_VIVO_ENTRENADORES", "1") in ("", "0"):
+        return
+    puerto = os.environ.get("PUERTO", "8320")
+    url = f"http://127.0.0.1:{puerto}"
+    hilos = os.environ.get("VLLM_Q4_VIVO_ENTRENADOR_HILOS", "4")
+    activos = [
+        ("VLLM_Q4_VIVO_CABEZA", "cabeza_i8_vivo", AQUI / "vivo" / "cabeza_i8_vivo.py"),
+        ("VLLM_Q4_VIVO_TABLA", "tabla_r2_vivo", AQUI / "vivo" / "tabla_r2_vivo.py"),
+    ]
+    for env_var, nombre, script in activos:
+        if os.environ.get(env_var, "0") in ("", "0") or not script.is_file():
+            continue
+        log_dir = datos / "t" / "borrador_vivo" / nombre
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "live.log"
+        f_log = open(log_path, "wb")
+        cmd = [sys.executable, str(script), "--servidor", url, "--minutos", "0",
+               "--hilos", hilos]
+        env_sub = os.environ.copy()
+        if nombre == "cabeza_i8_vivo":
+            disp = os.environ.get("VLLM_Q4_VIVO_CABEZA_DISPOSITIVO", "auto")
+            cmd.extend(["--dispositivo", disp])
+            env_sub.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:64")
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f_log,
+                             stderr=subprocess.STDOUT, start_new_session=True,
+                             env=env_sub)
+        print(f"servir_candidata: entrenador {nombre} iniciado (PID {p.pid}, "
+              f"log {log_path})", flush=True)
 
 
 if __name__ == "__main__":

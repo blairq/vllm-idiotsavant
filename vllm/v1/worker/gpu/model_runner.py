@@ -460,6 +460,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.speculative_config,
                     self.device,
                 )
+            if _vivo.ACTIVO and self.speculative_config is not None:
+                from vllm.idiotsavant import borrador_muestreo_q4, opciones as _isv_op
+
+                if (borrador_muestreo_q4._state is None
+                        and not _isv_op.actual().tree_drafting):
+                    borrador_muestreo_q4.install(self.sampler, self.vllm_config)
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,
                 logprobs_mode=self.model_config.logprobs_mode,
@@ -1445,8 +1451,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 from vllm.idiotsavant import verif_volcado_q4
 
                 verif_volcado_q4.volcar(logits, input_batch, envs.VLLM_Q4_VERIF_VOLCAR)
-            if _vivo.ACTIVO:  # [Q4 vivo] 16 mayores antes de penalizaciones
-                _vivo.logits(self, logits)
+            if _vivo.ACTIVO:  # [Q4 vivo] 16 mayores antes de penalizaciones + h_target
+                _vivo.logits(self, logits, sample_hidden_states)
 
         if grammar_output is not None:
             # Apply grammar bitmask to the logits in-place.

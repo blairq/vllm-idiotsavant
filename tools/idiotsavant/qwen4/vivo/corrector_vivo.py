@@ -1160,6 +1160,8 @@ class Servidor:
         from vivo.controlador import Cliente
 
         if clave is None:
+            clave = os.environ.get("VLLM_API_KEY") or None
+        if clave is None:
             import vivo_engine
 
             clave = vivo_engine.clave()

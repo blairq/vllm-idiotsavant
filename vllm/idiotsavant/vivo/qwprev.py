@@ -254,7 +254,7 @@ class QwPrev:
         lanz = 0
         for est, pos, dt in itertools.product(
                 (sin, sin.long()), (nada, nada.long()),
-                (torch.float32, torch.bfloat16)):
+                (torch.float32, torch.bfloat16, torch.float16)):
             x = torch.zeros(1, 64, dtype=dt, device=dev)
             self.rechazo(x, cu, est, pos, cache, (pos, pos, pos), True)
             lanz += 3

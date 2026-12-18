@@ -109,8 +109,9 @@ def _esperado(e: dict, w: np.ndarray | None,
         for j in range(P):
             for p in range(K if j else 1):
                 x = ancla[r] if j == 0 else cand[r, j - 1, p]
-                g = np.clip(TF.g_ref(w, cand[r, j][None], np.array([x]), d)[0],
-                            -G, G)
+                x2 = TF.NO_HAY if j == 0 else (ancla[r] if j == 1 else cand[r, j - 2, 0])
+                g = np.clip(TF.g_ref(w, cand[r, j][None], np.array([x]), d,
+                                     np.array([x2]))[0], -G, G)
                 out[r, j, p] = pares[r, j, p] + tau[r, j] * temp[r] * g
     return out
 
@@ -127,30 +128,38 @@ def test_hash_matches_the_study():
         assert np.array_equal(TF.hash_r2(a, bits), CA._hash(a, bits))
         assert np.array_equal(TF.hash_r2(a, bits, b), CA._hash(a, bits, b))
     assert TF.NO_HAY == CA.NO_HAY
-    assert TF.DEFECTO.compartida and TF.DEFECTO.ntot == 1024
+    assert TF.DEFECTO.compartida and TF.DEFECTO.ntot == (1 << TF.BITS_DEFECTO)
     cand = rng.integers(0, 3000, (64, K))
     cand[3, 4] = cand[3, 0]
     x = rng.integers(0, CA.VOCAB + 1, 64)
-    # shared 1024: one table T read by the three terms with 10-bit hashes
+    # shared default: one table T read by C, A/sqrt(N_prim), B and T (trigram)
     T = _tabla(rng)
+    x2 = rng.integers(0, CA.VOCAB + 1, 64)
     g = np.zeros((64, K), np.float64)
     for i in range(64):
         for k in range(K):
             t = cand[i]
             prim = [m for m in range(K) if t[m] not in t[:m]]
-            g[i, k] = (T[CA._hash(t[k], 10)]
-                       + sum(T[CA._hash(t[m], 10, t[k])] for m in prim)
-                       + T[CA._hash(x[i], 10, t[k])])
-    np.testing.assert_allclose(TF.g_ref(T, cand, x), g, rtol=1e-5, atol=1e-5)
-    # separate tables: the study's R2
+            bd = TF.BITS_DEFECTO
+            g[i, k] = (T[CA._hash(t[k], bd)]
+                       + sum(T[CA._hash(t[m], bd, t[k])] for m in prim) / np.sqrt(len(prim))
+                       + T[CA._hash(x[i], bd, t[k])]
+                       + T[TF.hash_r3(x2[i], x[i], t[k], bd)])
+    np.testing.assert_allclose(TF.g_ref(T, cand, x, x2=x2), g, rtol=1e-5, atol=1e-5)
+    # separate tables: check norm_a + trigram formula matches g_ref
     w = _tabla(rng, SEPARADAS)
-    spec = next(s for c, _, s in CA.ESTUDIO if c == "R2")
     o = SEPARADAS.offset
-    W = {k: th.from_numpy(w[o[k]:o[k] + (1 << SEPARADAS.bits[k])].copy())
-         for k in ("C", "A", "B")}
-    g_est = CA._g_torch(W, CA._rasgos({"cand": cand, "xprev": x}, spec)).numpy()
-    np.testing.assert_allclose(TF.g_ref(w, cand, x, SEPARADAS), g_est, rtol=1e-6,
-                               atol=1e-5)
+    g2 = np.zeros((64, K), np.float64)
+    for i in range(64):
+        for k in range(K):
+            t = cand[i]
+            prim = [m for m in range(K) if t[m] not in t[:m]]
+            g2[i, k] = (w[o["C"] + CA._hash(t[k], 18)]
+                        + sum(w[o["A"] + CA._hash(t[m], 20, t[k])] for m in prim) / np.sqrt(len(prim))
+                        + w[o["B"] + CA._hash(x[i], 18, t[k])]
+                        + w[o["B"] + TF.hash_r3(x2[i], x[i], t[k], 18)])
+    np.testing.assert_allclose(TF.g_ref(w, cand, x, SEPARADAS, x2), g2,
+                               rtol=1e-5, atol=1e-5)
     print("hash y g del engine = la formula con una tabla de 1024 y el R2 del "
           "estudio (separadas) en 64 posiciones")
 

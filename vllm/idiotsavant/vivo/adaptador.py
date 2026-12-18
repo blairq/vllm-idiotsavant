@@ -70,18 +70,19 @@ def aplicar(h: torch.Tensor, pedido: torch.Tensor, alfa_req: torch.Tensor,
     """``h`` ``[n, P, H]`` bf16; ``pedido`` ``[n]`` ranura de pedido de cada fila (-1
     en relleno, que va a ``descarte``). Devuelve un tensor nuevo; no sincroniza ni
     tiene ``if`` sobre valores (va dentro del grafo CUDA)."""
-    if h.dtype != torch.bfloat16:
+    if h.dtype not in (torch.bfloat16, torch.float16):
         raise RuntimeError(f"VLLM_Q4_VIVO: el adaptador supone el estado final en "
-                           f"bf16 y el borrador da {h.dtype}")
+                           f"bf16 o fp16 y el borrador da {h.dtype}")
+    dt = h.dtype
     r = torch.where(pedido >= 0, pedido, descarte)
     alfa = alfa_req.index_select(0, r)
     ranura = ranura_req.index_select(0, r)
     a = A.index_select(0, ranura).float()
     b = B.index_select(0, ranura).float()
     hf = h.float()
-    x = torch.bmm(hf, a).to(torch.bfloat16)
-    d = torch.bmm(x.float(), b).to(torch.bfloat16)
-    nuevo = (hf + alfa[:, None, None] * d.float()).to(torch.bfloat16)
+    x = torch.bmm(hf, a).to(dt)
+    d = torch.bmm(x.float(), b).to(dt)
+    nuevo = (hf + alfa[:, None, None] * d.float()).to(dt)
     activo = (alfa != 0) & (ranura != 0)
     return torch.where(activo[:, None, None], nuevo, h)
 

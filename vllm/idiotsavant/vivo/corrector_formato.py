@@ -346,6 +346,11 @@ CAMPOS_CABEZA = {
     "sx": ((P,), np.dtype("<f4")),
     "cab_version": ((), np.dtype("<i4")),
 }
+# Estado oculto del target (opcional; permite entrenar cabeza_i8 sin emular lm_head)
+CAMPOS_HTARGET = {
+    "htq": ((P, HS_CABEZA), np.dtype("i1")),
+    "sht": ((P,), np.dtype("<f4")),
+}
 FRAGMENTO_FILAS = 2000
 DISCO_TOPE_GB = 20.0
 PARCIAL = ".parcial"
@@ -448,10 +453,22 @@ def leer_fragmento(d: str | pathlib.Path,
             if not (d / f"{k}.npy").exists():
                 raise ValueError(f"{d}: sin {k}.npy (captura sin VLLM_Q4_VIVO_CABEZA)")
             a = np.load(d / f"{k}.npy")
-            if a.shape != (n, *forma) or a.dtype != dt:
+            if k == "xq":
+                if a.ndim != 3 or a.shape[:2] != (n, P) or a.shape[2] <= 0 or a.dtype != dt:
+                    raise ValueError(f"{d}: xq.npy {a.shape} {a.dtype}; va {(n, P, 'HS')} {dt}")
+            elif a.shape != (n, *forma) or a.dtype != dt:
                 raise ValueError(f"{d}: {k}.npy {a.shape} {a.dtype}; va "
                                  f"{(n, *forma)} {dt}")
             out[k] = a
+        if all((d / f"{k}.npy").exists() for k in CAMPOS_HTARGET):
+            for k, (forma, dt) in CAMPOS_HTARGET.items():
+                a = np.load(d / f"{k}.npy")
+                if k == "htq":
+                    if a.ndim != 3 or a.shape[:2] != (n, P) or a.shape[2] <= 0 or a.dtype != dt:
+                        raise ValueError(f"{d}: htq.npy {a.shape} {a.dtype}")
+                elif a.shape != (n, *forma) or a.dtype != dt:
+                    raise ValueError(f"{d}: {k}.npy {a.shape} {a.dtype}")
+                out[k] = a
     if all((d / f"{k}.npy").exists() for k in CAMPOS_ARBOL):
         for k, (forma, dt) in CAMPOS_ARBOL.items():
             a = np.load(d / f"{k}.npy")
@@ -459,6 +476,15 @@ def leer_fragmento(d: str | pathlib.Path,
                 raise ValueError(f"{d}: {k}.npy {a.shape} {a.dtype}; va "
                                  f"{(n, *forma)} {dt}")
             out[k] = a
+        if all((d / f"{k}.npy").exists() for k in CAMPOS_HTARGET):
+            for k, (forma, dt) in CAMPOS_HTARGET.items():
+                a = np.load(d / f"{k}.npy")
+                if k == "htq":
+                    if a.ndim != 3 or a.shape[:2] != (n, P) or a.shape[2] <= 0 or a.dtype != dt:
+                        raise ValueError(f"{d}: htq.npy {a.shape} {a.dtype}")
+                elif a.shape != (n, *forma) or a.dtype != dt:
+                    raise ValueError(f"{d}: {k}.npy {a.shape} {a.dtype}")
+                out[k] = a
         if (d / f"{CAMPO_IDX_CADENA}.npy").exists():
             a = np.load(d / f"{CAMPO_IDX_CADENA}.npy")
             if a.shape != (n, *IDX_CADENA[0]) or a.dtype != IDX_CADENA[1]:
@@ -488,12 +514,15 @@ def escribir_fragmento(raiz: str | pathlib.Path, numero: int,
         if a.ndim != 3 or a.shape[:2] != (n, P) or a.dtype != np.dtype("<i2"):
             raise ValueError(f"h: {a.shape} {a.dtype}; va {(n, P, 'H')} int16")
         np.save(tmp / f"{CAMPO_H}.npy", a)
-    for grupo in (CAMPOS_CABEZA, CAMPOS_ARBOL):
+    for grupo in (CAMPOS_CABEZA, CAMPOS_HTARGET, CAMPOS_ARBOL):
         if not all(k in arreglos for k in grupo):
             continue
         for k, (forma, dt) in grupo.items():
             a = np.ascontiguousarray(arreglos[k])
-            if a.shape != (n, *forma) or a.dtype != dt:
+            if k in ("xq", "htq"):
+                if a.ndim != 3 or a.shape[:2] != (n, P) or a.shape[2] <= 0 or a.dtype != dt:
+                    raise ValueError(f"{k}: {a.shape} {a.dtype}; va {(n, P, 'HS')} {dt}")
+            elif a.shape != (n, *forma) or a.dtype != dt:
                 raise ValueError(f"{k}: {a.shape} {a.dtype}; va {(n, *forma)} {dt}")
             np.save(tmp / f"{k}.npy", a)
     if all(k in arreglos for k in CAMPOS_ARBOL):
@@ -554,6 +583,13 @@ def rotar(base: str | pathlib.Path, tope_gb: float = DISCO_TOPE_GB,
         total -= t
         out["fragmentos"] += 1
         out["bytes"] += t
+    # limpiar carpetas de arranques que quedaron vacias
+    for arr in sorted(d for d in base.iterdir() if d.is_dir()):
+        try:
+            if not any(arr.iterdir()):
+                arr.rmdir()
+        except OSError:
+            pass
     return out
 
 

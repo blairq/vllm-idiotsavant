@@ -75,7 +75,7 @@ def _cargar_modulo(nombre: str):
 
 TF = _cargar_modulo("tabla_r2_formato")
 ERRORES = (RuntimeError, OSError, ValueError)
-CAIDO_MIN = 3.0
+CAIDO_MIN = 10.0
 VOLCAR_TOPE_S = 10
 VOLCAR_FINAL_S = 5
 
@@ -117,14 +117,16 @@ class Servidor(CV.Servidor):
     el tope G) mas ``/vivo/tabla``."""
 
     def tabla(self) -> dict:
-        t = self.cli.estado().get("tabla")
+        est = self.cli.estado()
+        t = est.get("tabla")
         if not isinstance(t, dict) or "usar" not in t:
             raise RuntimeError("/vivo/estado sin el bloque tabla (el engine no tiene "
                                "VLLM_Q4_VIVO_TABLA=1)")
         arch = t.get("archivo")
+        v_cab = int((est.get("cabeza") or {}).get("version") or 0)
         return {"usar": int(t["usar"]), "version": int(t.get("version") or 0),
                 "archivo": self.cli.al_host(arch) if arch else None,
-                "disposicion": t.get("disposicion")}
+                "disposicion": t.get("disposicion"), "version_otra": v_cab}
 
     def cargar_tabla(self, version: int, archivo: pathlib.Path, sha: str,
                      prueba: dict) -> dict:
@@ -136,6 +138,16 @@ class Servidor(CV.Servidor):
     def descartar_tabla(self, version: int, prueba: dict) -> None:
         self.cli._pedido("POST", "/vivo/tabla", {
             "accion": "descartado", "version": version, "prueba": prueba})
+
+    def informar(self, nuevas: int, cada: int) -> None:
+        try:
+            self.cli._pedido("POST", "/vivo/corrector",
+                             {"entrenador": {"nuevas": int(nuevas), "cada": int(cada),
+                                             "origen": "tabla"}})
+        except ERRORES as e:
+            if not getattr(self, "_aviso_avance", False):
+                self._aviso_avance = True
+                _fila(f"avance: informe al engine fallido ({codigo_de(e)}); sigue")
 
 
 def codigo_de(e: Exception) -> str:
@@ -189,6 +201,29 @@ class Datos:
         T = {k: np.concatenate([t[k] for t in ts]) for k in ts[0]}
         e = CA.enlazar(pos, T)
         pos["xprev"], pos["y"] = e["x"], e["emit"]
+        # xprev2 (token en j - 2) para el trigrama (xprev2, xprev, cand)
+        o = np.argsort(T["orden"], kind="stable")
+        so = T["orden"][o]
+        g = o[np.searchsorted(so, pos["orden"])]
+        lex = np.lexsort((T["paso"], T["pedido"]))
+        a_, b_ = lex[:-1], lex[1:]
+        seguido = ((T["pedido"][a_] == T["pedido"][b_])
+                   & (T["paso"][b_] == T["paso"][a_] + 1))
+        prev = np.full(len(T["orden"]), -1, np.int64)
+        prev[b_[seguido]] = a_[seguido]
+        src = prev[g]
+        s0 = np.maximum(src, 0)
+        ns_p = T["ns"][s0]
+        j = pos["j"].astype(np.int64)
+        anc1 = np.where((src >= 0) & (ns_p >= 1),
+                        T["emit"][s0, np.maximum(ns_p - 1, 0)].astype(np.int64),
+                        TF.NO_HAY)
+        anc2 = np.where((src >= 0) & (ns_p >= 2),
+                        T["emit"][s0, np.maximum(ns_p - 2, 0)].astype(np.int64),
+                        TF.NO_HAY)
+        x2 = np.where(j >= 2, T["emit"][g, np.maximum(j - 2, 0)].astype(np.int64),
+                      np.where(j == 1, anc1, anc2))
+        pos["xprev2"] = np.where(x2 >= 0, x2, TF.NO_HAY)
         return pos
 
 
@@ -197,13 +232,15 @@ class Datos:
 
 def _g(W, b: dict, d):
     """g [M, 16] sin recorte (torch) con el vector entero ``W`` [ntot]: la cuenta
-    del engine (``TF.lugares``; compartida, C, A y B leen la misma tabla)."""
+    del engine (``TF.lugares``; A normalizada por sqrt(N_prim) + trigrama T)."""
     import torch
 
-    lu = TF.lugares(b["cand"], b["xprev"], d)
+    lu = TF.lugares(b["cand"], b["xprev"], d, b.get("xprev2"))
     pr = torch.from_numpy(lu["prim"].astype(np.float32))
-    ga = (W[torch.from_numpy(lu["A"])] * pr[:, :, None]).sum(1)
-    return W[torch.from_numpy(lu["C"])] + ga + W[torch.from_numpy(lu["B"])]
+    denom = pr.sum(1, keepdim=True).clamp(min=1.0).sqrt()
+    ga = (W[torch.from_numpy(lu["A"])] * pr[:, :, None]).sum(1) / denom
+    return (W[torch.from_numpy(lu["C"])] + ga + W[torch.from_numpy(lu["B"])]
+            + W[torch.from_numpy(lu["T"])])
 
 
 def _g_rec(W, d):
@@ -227,6 +264,41 @@ class Vivo:
         self.ultima = 0
         self.vueltas: list[dict] = []
         self.cargadas = self.descartadas = 0
+        self._warm_intentado = False
+
+    def _ruta_ultimo(self) -> pathlib.Path:
+        return self.salida.parent / "ultimo_tabla.safetensors"
+
+    def _intentar_warm_start(self) -> None:
+        import torch
+
+        if self._warm_intentado or getattr(self.a, "de_cero", False):
+            return
+        self._warm_intentado = True
+        if self.version_serv != 0:
+            return
+        ult = self._ruta_ultimo()
+        if not ult.is_file():
+            return
+        try:
+            leido = TF.leer(ult.read_bytes())
+            if leido["disposicion"] != self.a.disp:
+                return
+            w = leido["w"]
+            version = max(self.ultima + 1, 1)
+            ruta = self.salida / f"tabla_v{version}.safetensors"
+            sha = TF.escribir(ruta, w, version, self.a.disp, {
+                "warm_start": str(ult), "desde_version": leido["version"]})
+            self.srv.cargar_tabla(version, ruta, sha, None)
+            self.servida, self.version_serv = w, version
+            self.W = torch.from_numpy(w.copy()).to(torch.float32).requires_grad_()
+            self.opt = None
+            self.ultima = version
+            self.cargadas += 1
+            _fila(f"warm-start: cargada version {version} desde {ult.name} "
+                  f"(era v{leido['version']})")
+        except Exception as e:  # noqa: BLE001
+            _fila(f"warm-start omitido ({type(e).__name__}: {str(e)[:160]})")
 
     def reiniciar(self, motivo: str) -> None:
         self.W = self.opt = None
@@ -246,7 +318,12 @@ class Vivo:
         if t["disposicion"] not in (None, self.a.disp.texto()):
             raise Distinta(f"el engine va con la tabla {t['disposicion']}; este "
                            f"entrenador con {self.a.disp.texto()}")
+        for vv in (t["version"], t.get("version_otra") or 0):
+            if 0 < vv < 1_000_000:
+                self.ultima = max(self.ultima, vv)
         if t["version"] == self.version_serv:
+            if self.version_serv == 0:
+                self._intentar_warm_start()
             return
         if t["usar"] == 0:
             self.reiniciar(f"el engine volvio a la ranura 0 (estaba la version "
@@ -262,8 +339,19 @@ class Vivo:
             raise RuntimeError(f"{t['archivo']}: version {leido['version']}, el "
                                f"engine dice {t['version']}")
         self.servida, self.version_serv = leido["w"], t["version"]
-        self.ultima = max(self.ultima, t["version"])
+        if 0 < t["version"] < 1_000_000:
+            self.ultima = max(self.ultima, t["version"])
         _fila(f"en servicio la version {t['version']} ({t['archivo']})")
+
+    def _restaurar_servida(self) -> None:
+        import torch
+
+        if self.servida is None:
+            self.W = None
+        else:
+            self.W = torch.from_numpy(self.servida.copy()).to(
+                torch.float32).requires_grad_()
+        self.opt = None
 
     def _entrenar(self, Pe: dict, semilla: int) -> tuple[int, list[float], float]:
         import torch
@@ -272,10 +360,13 @@ class Vivo:
         if self.W is None:
             self.W = torch.zeros(a.disp.ntot, dtype=torch.float32,
                                  requires_grad=True)
+        if self.opt is None:
             self.opt = torch.optim.Adam([self.W], lr=a.lr)
         rng = np.random.default_rng(semilla)
         M = len(Pe["p"])
         hist, t0, hechos = [], time.time(), 0
+        paso_ema = int(0.6 * a.pasos)
+        W_ema = None
         for paso in range(a.pasos):
             if paso and time.time() - t0 >= a.segundos:
                 break
@@ -287,9 +378,17 @@ class Vivo:
             self.opt.step()
             with torch.no_grad():
                 self.W.clamp_(-TF.VALOR_MAX, TF.VALOR_MAX)
+                if paso >= paso_ema:
+                    if W_ema is None:
+                        W_ema = self.W.detach().clone()
+                    else:
+                        W_ema.mul_(0.95).add_(self.W.detach(), alpha=0.05)
             hechos = paso + 1
             if paso % 25 == 0:
                 hist.append(round(float(loss.detach()), 4))
+        if W_ema is not None:
+            with torch.no_grad():
+                self.W.copy_(W_ema)
         return hechos, hist, time.time() - t0
 
     def vuelta(self, nuevas: int) -> dict:
@@ -303,14 +402,39 @@ class Vivo:
                                       len(self.datos.entrenados)))
         ap &= ~ya
         ent &= ~ap
-        ia = np.nonzero(ap)[0][-a.medir:]
+        idx_ap = np.nonzero(ap)[0]
+        if len(idx_ap) > a.medir:
+            u_ap = np.unique(ped[idx_ap])
+            por_p = max(1, a.medir // len(u_ap))
+            ia = np.sort(np.concatenate([idx_ap[ped[idx_ap] == p][-por_p:]
+                                         for p in u_ap]))[-a.medir:]
+        else:
+            ia = idx_ap
         n_ap = len(np.unique(ped[ia]))
-        if n_ap < a.pedidos_min or ent.sum() < a.minimo:
+        grupos_val = ped[ia]
+        min_pos = min(a.minimo, 1000) if self.version_serv == 0 else a.minimo
+        # Arranque rapido en trabajos cortos: si hay < 4 pedidos apartados pero ya
+        # tenemos suficientes posiciones, partir por tiempo y agrupar en bloques de ~200
+        if (n_ap < max(a.pedidos_min, 4) or ent.sum() < min_pos) and len(ped) >= min_pos + 400:
+            n_tot = len(ped)
+            n_val = max(400, min(a.medir, int(round(a.apartar * n_tot))))
+            corte = n_tot - n_val
+            if corte >= min_pos:
+                ent = np.zeros(n_tot, bool)
+                ent[:corte] = True
+                ia = np.arange(corte, n_tot, dtype=np.int64)
+                if len(ia) > a.medir:
+                    ia = ia[-a.medir:]
+                n_bloq = max(4, len(ia) // 200)
+                grupos_val = (np.arange(len(ia)) * n_bloq) // max(len(ia), 1)
+                n_ap = int(len(np.unique(grupos_val)))
+        if n_ap < a.pedidos_min or ent.sum() < min_pos:
             return {"vuelta": None, "motivo": f"{n_ap} pedidos apartados nuevos y "
                     f"{int(ent.sum())} posiciones para entrenar (faltan)"}
         Pe, Pa = CV._tomar(pos, ent), CV._tomar(pos, ia)
         hechos, hist, seg = self._entrenar(Pe, a.semilla + len(self.vueltas))
-        self.datos.entrenados.update(int(x) for x in np.unique(ped[ent]))
+        if np.array_equal(grupos_val, ped[ia]):
+            self.datos.entrenados.update(int(x) for x in np.unique(ped[ent]))
         import torch
 
         disp = a.disp
@@ -319,7 +443,7 @@ class Vivo:
         # del entrenamiento, sin recorte, en las posiciones medidas
         with torch.no_grad():
             g_t = _g(self.W, Pa, disp).numpy()
-        g_e = TF.g_ref(w, Pa["cand"], Pa["xprev"], disp)
+        g_e = TF.g_ref(w, Pa["cand"], Pa["xprev"], disp, Pa.get("xprev2"))
         dmax = float(np.abs(g_t - g_e).max()) if len(g_e) else 0.0
         exp_ok = dmax <= 1e-4
         t2 = time.time()
@@ -329,11 +453,12 @@ class Vivo:
             acc_s, _ = CA.medir(Pa, _g_rec(torch.from_numpy(self.servida), disp))
         acc_c, _ = CA.medir(Pa, _g_rec(self.W, disp))
         seg_medir = time.time() - t2
-        d = dif_pareada(acc_c, acc_s, Pa["pedido"])
+        d = dif_pareada(acc_c, acc_s, grupos_val)
         mejora = d["n"] > 0 and d["ic95"] is not None and d["ic95"][0] > 0
-        version = max(int(time.time()), self.ultima + 1)
+        version = self.ultima + 1
+        ic95 = d["ic95"] or (None, None)
         prueba = {"nueva": d["media_a"], "anterior": d["media_b"],
-                  "margen": d["ic95"][0], "superior": d["ic95"][1],
+                  "margen": ic95[0], "superior": ic95[1],
                   "pedidos": int(n_ap), "posiciones": int(d["n"]),
                   "contra": int(self.version_serv)}
         r = {"vuelta": len(self.vueltas) + 1, "posiciones": int(len(ped)),
@@ -344,6 +469,7 @@ class Vivo:
              "segundos_medir": round(seg_medir, 1), "servida": self.version_serv,
              "candidata": version, "aceptacion": d, "decision": None}
         if not exp_ok:
+            self._restaurar_servida()
             r["decision"] = "exportacion MAL: no se carga"
         elif mejora:
             ruta = self.salida / f"tabla_v{version}.safetensors"
@@ -358,10 +484,24 @@ class Vivo:
                 self.servida, self.version_serv = w, version
                 self.ultima = version
                 self.cargadas += 1
+                try:
+                    TF.escribir(self._ruta_ultimo(), w, version, disp, {
+                        "captura": str(self.datos.raiz), "vuelta": r["vuelta"]})
+                    viejos = sorted(self.salida.glob("tabla_v*.safetensors"),
+                                    key=lambda f: f.stat().st_mtime)
+                    for fv in viejos[:-2]:
+                        fv.unlink(missing_ok=True)
+                    tope_gb = float(os.environ.get("VLLM_Q4_VIVO_CORRECTOR_DISCO_GB", "0.5") or 0.5)
+                    CA.FMT.rotar(self.datos.raiz.parent, tope_gb)
+                except OSError:
+                    pass
                 r["decision"] = f"cargada version {version} ({ruta.name})"
             except ERRORES as e:
+                self._restaurar_servida()
                 r["decision"] = f"carga MAL ({codigo_de(e)}: {str(e)[:200]})"
         else:
+            if d["n"] > 0 and d["dif"] < 0:
+                self._restaurar_servida()
             self.ultima = version
             try:
                 self.srv.descartar_tabla(version, prueba)
@@ -462,12 +602,13 @@ def principal(a) -> int:
                 time.sleep(a.espera)
                 continue
             pendientes += v.datos.nuevos()
-            srv.informar(pendientes, a.cada)
-            if pendientes >= a.cada:
+            cada_eff = min(a.cada, 1000) if v.version_serv == 0 else a.cada
+            srv.informar(pendientes, cada_eff)
+            if pendientes >= cada_eff:
                 r = v.vuelta(pendientes)
                 if r["vuelta"] is not None:
                     pendientes, motivo = 0, None
-                    srv.informar(0, a.cada)
+                    srv.informar(0, cada_eff)
                     continue
                 if r["motivo"] != motivo:
                     motivo = r["motivo"]
@@ -501,12 +642,14 @@ def argumentos(argv=None):
     ap.add_argument("--espera", type=float, default=10.0)
     ap.add_argument("--cada", type=int, default=3000,
                     help="posiciones nuevas (tau 1) para una vuelta")
-    ap.add_argument("--minimo", type=int, default=3000,
+    ap.add_argument("--minimo", type=int, default=1000,
                     help="posiciones para entrenar antes de medir")
+    ap.add_argument("--de-cero", action="store_true",
+                    help="no cargar ultimo_tabla.safetensors al arrancar")
     ap.add_argument("--pedidos-min", type=int, default=2,
                     help="pedidos apartados nuevos minimos para medir")
     ap.add_argument("--ventana", type=int, default=150_000)
-    ap.add_argument("--pasos", type=int, default=150)
+    ap.add_argument("--pasos", type=int, default=200)
     ap.add_argument("--segundos", type=float, default=30.0)
     ap.add_argument("--medir", type=int, default=4000)
     ap.add_argument("--apartar", type=float, default=0.2)

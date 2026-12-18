@@ -62,15 +62,22 @@ class TablaR2(CabezaI8):
         self.servicio: dict[int, float] = {0: time.time()}
         self._base: torch.Tensor | None = None
         self._base = self._sumas()
+        self.al_cambiar = None
+        self._sin_hist = torch.zeros(8, dtype=torch.int32, device=dev)
+        self._sin_nh = torch.zeros(1, dtype=torch.int32, device=dev)
 
     # --- la cuenta (dentro del grafo) --------------------------------------------
     def aplicar(self, pares, out, cand, ancla, req, temp_t, tau_t, grupo_t, apag,
-                tope_t, num_reqs: int, P: int, K: int, vivo_grupo: int) -> None:
+                tope_t, num_reqs: int, P: int, K: int, vivo_grupo: int,
+                hist=None, nh=None) -> None:
         from vllm.idiotsavant.vivo.tabla_r2_kernels import tabla_r2_kernel
 
+        has_hist = 1 if (hist is not None and nh is not None) else 0
         tabla_r2_kernel[(num_reqs, P, K)](
             pares, out, cand, ancla, req, temp_t, tau_t, grupo_t, apag, self.uso,
-            tope_t, self.w, vivo_grupo, P=P, K=K, NTOT=self.d.ntot,
+            tope_t, self.w, hist if has_hist else self._sin_hist,
+            nh if has_hist else self._sin_nh, has_hist, vivo_grupo,
+            P=P, K=K, NTOT=self.d.ntot,
             OFF_A=self.d.offset["A"], OFF_B=self.d.offset["B"],
             BC=self.d.bits["C"], BA=self.d.bits["A"], BB=self.d.bits["B"],
             NO_HAY=TF.NO_HAY, num_warps=4)

@@ -118,6 +118,9 @@ def _penalties_kernel(
     output_bin_counts_ptr,
     output_bin_counts_stride,
     vocab_size,
+    tree_anc_bits_ptr,
+    tree_anc_stride,
+    HAS_TREE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
@@ -152,10 +155,20 @@ def _penalties_kernel(
     pos = tl.load(expanded_local_pos_ptr + token_idx)
     start_idx = token_idx - pos
     output_bin_counts = base_output_counts
-    for prev_pos in tl.range(pos):
-        prev_token = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
-        token_match = block == prev_token
-        output_bin_counts = output_bin_counts + token_match.to(tl.int32)
+    if HAS_TREE:
+        anc_bits = tl.load(tree_anc_bits_ptr + req_state_idx * tree_anc_stride + pos)
+        path_mask = (anc_bits | (1 << pos)) & (~1)
+        for prev_pos in tl.range(pos):
+            j = prev_pos + 1
+            if ((path_mask >> j) & 1) != 0:
+                prev_token = tl.load(token_ids_ptr + start_idx + j)
+                token_match = block == prev_token
+                output_bin_counts = output_bin_counts + token_match.to(tl.int32)
+    else:
+        for prev_pos in tl.range(pos):
+            prev_token = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
+            token_match = block == prev_token
+            output_bin_counts = output_bin_counts + token_match.to(tl.int32)
     output_bin_mask = output_bin_counts > 0
 
     # Apply repetition penalties.
@@ -193,10 +206,14 @@ def apply_penalties(
     presence_penalty: torch.Tensor,
     prompt_bin_mask: torch.Tensor,
     output_bin_counts: torch.Tensor,
+    tree_anc_bits: torch.Tensor | None = None,
 ) -> None:
     num_tokens, vocab_size = logits.shape
     BLOCK_SIZE = 8192
     num_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
+    has_tree = tree_anc_bits is not None
+    anc_ptr = tree_anc_bits if has_tree else expanded_local_pos
+    anc_stride = tree_anc_bits.stride(0) if has_tree else 0
     _penalties_kernel[(num_tokens, num_blocks)](
         logits,
         logits.stride(0),
@@ -211,6 +228,9 @@ def apply_penalties(
         output_bin_counts,
         output_bin_counts.stride(0),
         vocab_size,
+        anc_ptr,
+        anc_stride,
+        HAS_TREE=has_tree,
         BLOCK_SIZE=BLOCK_SIZE,
     )
 
