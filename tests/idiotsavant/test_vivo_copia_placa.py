@@ -4,8 +4,9 @@ the card against the hand-computed counts and the torch reference on the CPU, wi
 the cases of ``test_vivo_copia_cpu.py``.
 
 * ``test_hand_cases_on_gpu``: the prompt copy that hits 7 while the draft took 2,
-  the hash collision, the newer occurrence, and the copy from the emitted tokens cut
-  when the request leaves give the hand-computed counts.
+  the hash collision, the thrown step (one ``desfases``), the newer occurrence, and
+  the copy from the emitted tokens cut when the request leaves give the
+  hand-computed counts.
 * ``test_uva_tokens_on_gpu``: the same with ``all_token_ids`` in pinned host
   memory read from the card (UVA), as in the engine.
 * ``test_random_matches_reference_on_gpu``: random streams: every table and counter
@@ -47,11 +48,15 @@ def test_hand_cases_on_gpu():
     c = T.nueva(True, DEV)
     for f, e in zip(T.caso_siete_contra_dos(c, DEV), T.SIETE_ESPERADO):
         assert f["prompt"] == e["prompt"] and f["pasos"] == e["pasos"]
-        assert f["emitido"] == [0, 0, 0, 0, 0] and f["glob"] == [0, 0, 0]
+        assert f["emitido"] == [0, 0, 0, 0, 0] and f["glob"] == [0, 0, 0, 0]
 
     c = T.nueva(True, DEV, bits=4)
     T.caso_colision(c, 4, DEV)
-    assert c.glob.tolist() == [1, 0, 0] and c.cel.sum().item() == 0
+    assert c.glob.tolist() == [1, 0, 0, 0] and c.cel.sum().item() == 0
+
+    c = T.nueva(True, DEV)
+    T.caso_paso_tirado(c, DEV)
+    assert c.glob.tolist() == [0, 0, 0, 1]
 
     c = T.nueva(True, DEV)
     T.caso_mas_nueva(c, DEV)
@@ -60,7 +65,7 @@ def test_hand_cases_on_gpu():
     c = T.nueva(True, DEV)
     T.caso_emitido_cortado(c, DEV)
     assert T.celda(c, R, 1) == [1, 3, 2, 1, 1]
-    assert c.glob.tolist() == [0, 0, 1]
+    assert c.glob.tolist() == [0, 0, 1, 0]
 
 
 def test_uva_tokens_on_gpu():

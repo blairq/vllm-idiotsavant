@@ -15,10 +15,15 @@ Por ranura de pedido:
   despues de ``entrar`` (cuando ``all_token_ids`` ya lo tiene) y, en cada
   verificacion, con las ventanas que terminan en lo conocido; la que termina en el
   ultimo token entra despues de buscarla (es la clave del paso siguiente).
-* Al verificar el paso que empieza en ``q = largo``: la clave son los tokens q-8 ..
-  q-1. Si la tabla da e y los 8 tokens que terminan en e son los mismos (si no,
-  ``colisiones``), la copia es ``todos[e+1 .. e+lc]``, ``lc = min(P, q-1-e)``; su
-  origen es el prompt si e + 1 < ``prompt_len`` y lo emitido si no.
+* Al verificar el paso que empieza en ``q``: q es ``req_states.total_len`` de la
+  ranura, leido en ``verificado`` (antes de ``post_update``, que escribe lo
+  muestreado en ``all_token_ids[q ..]`` y suma ``ns``), asi que q y ``todos``
+  vienen del mismo lugar. Si ``todos[q - 1]`` no es el ultimo token muestreado en
+  el paso anterior de la ranura, suma ``desfases`` (tiene que quedar en 0). La
+  clave son los tokens q-8 .. q-1. Si la tabla da e y los 8 tokens que terminan
+  en e son los mismos (si no, ``colisiones``), la copia es ``todos[e+1 ..
+  e+lc]``, ``lc = min(P, q-1-e)``; su origen es el prompt si e + 1 <
+  ``prompt_len`` y lo emitido si no.
 * m = tokens seguidos de la copia iguales a lo emitido desde q; a = aceptados del
   borrador en ese paso (``ns - 1``). La copia se cierra cuando lo emitido llega a
   q + lc o aparece un token distinto antes (``ANILLO`` copias abiertas por ranura;
@@ -28,8 +33,9 @@ Por ranura de pedido:
 Cuentas (int64, desde el arranque): ``pasos[tramo] = (pasos con borrador
 verificado, suma de a)``; ``cel[tramo, origen] = (copias, suma de m, suma de a,
 pasos con m > a, suma de max(m, a) - a)``; ``glob = (colisiones, pisadas,
-cortadas)``. La carga del prompt se mide en la placa (eventos) por pedido. No se
-guarda texto ni ids en disco: solo las lineas ``[Q4 VIVO COPIA]`` del registro.
+cortadas, desfases)``. La carga del prompt se mide en la placa (eventos) por
+pedido. No se guarda texto ni ids en disco: solo las lineas ``[Q4 VIVO COPIA]``
+del registro.
 """
 
 from __future__ import annotations
@@ -54,7 +60,7 @@ INFORME = 1000  # verificaciones entre bloques de lineas [Q4 VIVO COPIA]
 FNV_0, FNV_P, MEZ, M31 = 0x2545F491, 16777619, 0x2C1B3C6D, 0x7FFFFFFF
 ORIGENES = ("prompt", "emitido")
 CEL = ("copias", "m", "a", "m_mayor", "ganancia")
-GLOB = ("colisiones", "pisadas", "cortadas")
+GLOB = ("colisiones", "pisadas", "cortadas", "desfases")
 NT = len(opciones.TRAMOS)
 
 
@@ -96,7 +102,8 @@ class Copia:
         i32 = dict(dtype=torch.int32, device=self.device)
         i64 = dict(dtype=torch.int64, device=self.device)
         self.tabla = torch.full((n, self.tab), -1, **i32)
-        self.largo = torch.zeros(n, **i32)
+        # ultimo token muestreado por ranura (-1: ninguno desde que entro)
+        self.ultimo = torch.full((n,), -1, **i32)
         self.prompt = torch.zeros(n, **i32)
         self.anillo = torch.zeros(n, ANILLO, CAMPOS, **i32)
         self.cuenta = torch.zeros(n, **i32)
@@ -111,6 +118,7 @@ class Copia:
             self._nb_pool = UvaBufferPool(n, torch.int32)
         self.pendientes: dict[int, tuple[int, int]] = {}
         self.tok: torch.Tensor | None = None
+        self.total: torch.Tensor | None = None
         self.cargas = 0
         self.tokens_cargados = 0
         self.ms_placa: list[float] = []
@@ -125,12 +133,13 @@ class Copia:
         self.pendientes[r] = (int(largo), int(prompt_len))
 
     def verificado(self, idx: torch.Tensor, smp: torch.Tensor, ns: torch.Tensor,
-                   nb: np.ndarray | None, tok: torch.Tensor,
+                   nb: np.ndarray | None, tok: torch.Tensor, total: torch.Tensor,
                    tramo_req: torch.Tensor) -> None:
         """``idx`` [n] ranuras (negativas: sin pedido), ``smp`` [n, C] y ``ns`` [n]
         lo muestreado, ``nb`` [n] (numpy) el largo del borrador verificado (None: sin
-        borradores), ``tok`` ``all_token_ids`` (sin lo de este paso)."""
-        self.tok = tok
+        borradores), ``tok`` ``all_token_ids`` y ``total`` ``total_len`` (los dos
+        sin lo de este paso: antes de ``post_update``)."""
+        self.tok, self.total = tok, total
         self._cargar()
         n = int(idx.shape[0])
         if n == 0:
@@ -141,11 +150,11 @@ class Copia:
 
             copia_paso_kernel[(n,)](
                 idx, smp, smp.stride(0), ns, nb_t, tok, tok.stride(0), self.tabla,
-                self.largo, self.prompt, tramo_req, self.anillo, self.cuenta,
-                self.pasos, self.cel, self.glob, self.P, int(smp.shape[1]),
-                TAB=self.tab, LMAX=LMAX)
+                total, self.ultimo, self.prompt, tramo_req, self.anillo,
+                self.cuenta, self.pasos, self.cel, self.glob, self.P,
+                int(smp.shape[1]), TAB=self.tab, LMAX=LMAX)
         else:
-            self._paso_ref(idx, smp, ns, nb_t, tok, tramo_req)
+            self._paso_ref(idx, smp, ns, nb_t, tok, total, tramo_req)
         self.llamadas += 1
         if self.llamadas % INFORME == 0:
             for x in self.lineas():
@@ -155,12 +164,12 @@ class Copia:
         """El pedido de la ranura ``r`` termino o se desalojo: cierra lo abierto con
         lo emitido hasta ahi."""
         self.pendientes.pop(r, None)
-        if self.tok is None:
+        if self.tok is None or self.total is None:
             return
         if self.kernels:
             from vllm.idiotsavant.vivo.copia_kernels import copia_cerrar_kernel
 
-            copia_cerrar_kernel[(1,)](self.tok, self.tok.stride(0), r, self.largo,
+            copia_cerrar_kernel[(1,)](self.tok, self.tok.stride(0), r, self.total,
                                       self.anillo, self.cel, self.glob, LMAX=LMAX)
         else:
             self._cerrar_ref(r)
@@ -180,7 +189,7 @@ class Copia:
             self.tabla[r].fill_(-1)
             self.anillo[r].zero_()
             self.cuenta[r] = 0
-            self.largo[r] = largo
+            self.ultimo[r] = -1
             self.prompt[r] = prompt_len
             n = largo - 1
             if n > 7:
@@ -222,17 +231,21 @@ class Copia:
             if e > int(tabla[b]):
                 tabla[b] = e
 
-    def _paso_ref(self, idx, smp, ns, nb, tok, tramo_req) -> None:
+    def _paso_ref(self, idx, smp, ns, nb, tok, total, tramo_req) -> None:
         idx_l, ns_l, nb_l = idx.tolist(), ns.tolist(), nb.tolist()
         smp_l = smp.tolist()
         for i, r in enumerate(idx_l):
             n_s = int(ns_l[i])
             if r < 0 or n_s <= 0:
                 continue
-            L0 = int(self.largo[r])
+            L0 = int(total[r])
             disp = L0 + n_s
             fila = tok[r].tolist()
             emit = smp_l[i]
+            u = int(self.ultimo[r])
+            if u >= 0 and int(fila[L0 - 1]) != u:
+                self.glob[3] += 1
+            self.ultimo[r] = int(emit[n_s - 1])
 
             def tok_en(t: int, fila=fila, emit=emit, L0=L0) -> int:
                 return int(fila[t]) if t < L0 else int(emit[t - L0])
@@ -281,10 +294,9 @@ class Copia:
                           self.tab)
                 if fin > int(self.tabla[r, b]):
                     self.tabla[r, b] = fin
-            self.largo[r] = disp
 
     def _cerrar_ref(self, r: int) -> None:
-        L = int(self.largo[r])
+        L = int(self.total[r])
         fila = self.tok[r].tolist()
         for e in range(ANILLO):
             q, p, lc, a, celda, abierta = self.anillo[r, e].tolist()
@@ -323,8 +335,12 @@ class Copia:
               f"{c['ms_max']:.3f}, {c['ms_medidos']} medidos)"
               if c["ms_medio"] is not None else "sin medir")
         tokens = c["tokens_cargados"] // max(c["cargas"], 1)
-        out = [f"pasos {sum(x[0] for x in c['pasos'])}; colisiones "
-               f"{g['colisiones']}, pisadas {g['pisadas']}, cortadas {g['cortadas']}",
+        copias = sum(x[0] for t in c["cel"] for x in t)
+        buscadas = copias + g["colisiones"]
+        pct = f"{100 * g['colisiones'] / buscadas:.2f} %" if buscadas else "-"
+        out = [f"pasos {sum(x[0] for x in c['pasos'])}; perdidas por colision "
+               f"{g['colisiones']} de {buscadas} ({pct}); pisadas {g['pisadas']}, "
+               f"cortadas {g['cortadas']}, desfases {g['desfases']}",
                f"carga del prompt: {c['cargas']} pedidos, {tokens} tokens por pedido, "
                f"{ms}"]
         for t, nombre in enumerate(opciones.TRAMOS):

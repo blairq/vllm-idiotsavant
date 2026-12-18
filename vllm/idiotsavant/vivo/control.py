@@ -676,11 +676,12 @@ class Vivo:
     def verificado(self, input_batch, sampled: torch.Tensor,
                    num_sampled: torch.Tensor, vivos,
                    borradores: torch.Tensor | None = None,
-                   todos: torch.Tensor | None = None) -> None:
+                   todos: torch.Tensor | None = None,
+                   total: torch.Tensor | None = None) -> None:
         """``borradores``: [ranuras, pasos] la propuesta que se acaba de verificar
         de cada ranura (``req_states.draft_tokens``), para las cuentas de la
-        memoria; ``todos``: ``req_states.all_token_ids`` (los contadores de la
-        copia)."""
+        memoria; ``todos`` y ``total``: ``req_states.all_token_ids`` y
+        ``total_len``, todavia sin lo de este paso (los contadores de la copia)."""
         n = input_batch.num_reqs
         if n == 0:
             return
@@ -751,10 +752,10 @@ class Vivo:
                     np.zeros(n, np.int64) if nbs is None else np.asarray(nbs[:n]))
             self.corr.anotar(idx, smp, ns)
             self.corr.marcar_paso()
-        if self.copia is not None and todos is not None:
+        if self.copia is not None and todos is not None and total is not None:
             # con el tramo de antes de este paso; solo lee lo muestreado
             self.copia.verificado(idx, smp, ns, input_batch.num_draft_tokens_per_req,
-                                  todos, self.tramo_req)
+                                  todos, total, self.tramo_req)
         tramo.actualizar(self.tramo_req, idx, smp, ns)
         if self.principal:
             self.cosechar(vivos)
@@ -1474,12 +1475,14 @@ def rechazo_corrector(procesados: torch.Tensor, cu: torch.Tensor, vocab: int,
 
 
 def verificado(runner, input_batch, sampler_output) -> None:
+    # antes de ``postprocess_sampled``: sin lo muestreado en este paso
     todos = getattr(runner.req_states, "all_token_ids", None)
+    total = getattr(runner.req_states, "total_len", None)
     de(runner).verificado(input_batch, sampler_output.sampled_token_ids,
                           sampler_output.num_sampled,
                           runner.req_states.req_id_to_index,
                           getattr(runner.req_states, "draft_tokens", None),
-                          getattr(todos, "gpu", None))
+                          getattr(todos, "gpu", None), getattr(total, "gpu", None))
 
 
 def armar(runner) -> None:

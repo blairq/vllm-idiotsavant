@@ -7,6 +7,9 @@ interpreter against the torch reference, and both against hand-computed counts.
   that matches the 7 tokens the model emits over three steps (the draft accepted 2
   in the first one) closes with m = 7 only when the 7 tokens are known; the two
   later steps add their own copies (m 4 and 2).
+* ``test_thrown_step_counts_one_desync``: a step the counters saw but that never
+  reached ``all_token_ids`` / ``total_len`` adds one ``desfases`` at the next step
+  (``todos[L0 - 1]`` is not the last token sampled in the slot), and only one.
 * ``test_hash_collision_is_not_a_copy``: with a 16-entry table, a different window
   in the same bucket is detected by comparing the 8 tokens: no copy, one collision.
 * ``test_newer_occurrence_wins``: the same 8 tokens twice in the prompt with
@@ -65,6 +68,8 @@ class Sim:
         else:
             self.tok = torch.zeros(RANURAS, largo_max, dtype=torch.int32, device=dev)
         self.largo = [0] * RANURAS
+        # ``req_states.total_len`` (on the card in the engine)
+        self.total = torch.zeros(RANURAS, dtype=torch.int32, device=dev)
         self.tramo = torch.full((RANURAS + 1,), RESPUESTA, dtype=torch.int32,
                                 device=dev)
         self.smp_dtype = smp_dtype
@@ -72,10 +77,14 @@ class Sim:
     def entrar(self, r: int, ids: list[int], prompt_len: int | None = None) -> None:
         self.tok[r, :len(ids)] = torch.tensor(ids, dtype=torch.int32)
         self.largo[r] = len(ids)
+        self.total[r] = len(ids)
         self.c.entrar(r, len(ids), len(ids) if prompt_len is None else prompt_len)
 
-    def paso(self, filas: list[tuple[int, list[int], int]]) -> None:
-        """``filas``: (slot or -1, emitted tokens, verified draft length)."""
+    def paso(self, filas: list[tuple[int, list[int], int]],
+             escribir: bool = True) -> None:
+        """``filas``: (slot or -1, emitted tokens, verified draft length).
+        ``escribir`` False: the step is seen by the counters but never reaches
+        ``all_token_ids`` / ``total_len`` (a thrown step)."""
         n = len(filas)
         smp = torch.full((n, 8), -7, dtype=self.smp_dtype)
         for i, (_, e, _) in enumerate(filas):
@@ -84,12 +93,15 @@ class Sim:
         ns = torch.tensor([len(e) for _, e, _ in filas], dtype=torch.int32)
         nb = np.array([b for _, _, b in filas], dtype=np.int32)
         self.c.verificado(idx.to(self.dev), smp.to(self.dev), ns.to(self.dev), nb,
-                          self.tok, self.tramo)
+                          self.tok, self.total, self.tramo)
+        if not escribir:
+            return
         for r, e, _ in filas:
             if r >= 0 and e:
                 L = self.largo[r]
                 self.tok[r, L:L + len(e)] = torch.tensor(e, dtype=torch.int32)
                 self.largo[r] = L + len(e)
+                self.total[r] = L + len(e)
 
     def quitar(self, r: int) -> None:
         self.c.quitar(r)
@@ -104,7 +116,7 @@ def celda(c: C.Copia, tramo: int, origen: int) -> list[int]:
 
 
 def estado(c: C.Copia) -> dict[str, torch.Tensor]:
-    return {k: getattr(c, k).cpu() for k in ("tabla", "largo", "prompt", "anillo",
+    return {k: getattr(c, k).cpu() for k in ("tabla", "ultimo", "prompt", "anillo",
                                              "cuenta", "pasos", "cel", "glob")}
 
 
@@ -181,6 +193,18 @@ def caso_emitido_cortado(c: C.Copia, dev: str = "cpu") -> None:
     s.quitar(0)
 
 
+def caso_paso_tirado(c: C.Copia, dev: str = "cpu") -> None:
+    """The second step is counted but never reaches ``all_token_ids`` /
+    ``total_len``: the next step finds ``todos[L0 - 1]`` (6) instead of the last
+    sampled token (7)."""
+    s = Sim(c, dev)
+    s.entrar(3, list(range(60, 80)))
+    s.paso([(3, [5, 6], 7)])
+    s.paso([(3, [7], 7)], escribir=False)
+    s.paso([(3, [8], 7)])
+    s.paso([(3, [9], 7)])
+
+
 def caso_al_azar(c: C.Copia, dev: str = "cpu", semilla: int = 0,
                  smp_dtype=torch.int64) -> None:
     """Two-token vocabulary: 8-token windows repeat all the time."""
@@ -221,21 +245,28 @@ def test_prompt_copy_hits_seven_while_draft_takes_two(kernels):
         assert f["prompt"] == e["prompt"]
         assert f["pasos"] == e["pasos"]
         assert f["emitido"] == [0, 0, 0, 0, 0]
-        assert f["glob"] == [0, 0, 0]
+        assert f["glob"] == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+def test_thrown_step_counts_one_desync(kernels):
+    c = nueva(kernels)
+    caso_paso_tirado(c)
+    assert c.glob.tolist() == [0, 0, 0, 1]
 
 
 @pytest.mark.parametrize("kernels", [False, True])
 def test_hash_collision_is_not_a_copy(kernels):
     c = nueva(kernels, bits=4)
     caso_colision(c, 4)
-    assert c.glob.tolist() == [1, 0, 0]
+    assert c.glob.tolist() == [1, 0, 0, 0]
     assert c.cel.sum().item() == 0
     assert c.pasos[RESPUESTA].tolist() == [1, 1]
     # with a big table the same request finds its copy (b is not a)
     # (closed at once: 600 is not b[0]; m 0, a 1)
     c = nueva(kernels, bits=16)
     caso_colision(c, 4)
-    assert c.glob.tolist() == [0, 0, 0]
+    assert c.glob.tolist() == [0, 0, 0, 0]
     assert celda(c, RESPUESTA, 0) == [1, 0, 1, 0, 0]
 
 
@@ -246,7 +277,7 @@ def test_copy_from_emitted_cut_at_exit(kernels):
     assert celda(c, RESPUESTA, 1) == [1, 3, 2, 1, 1]
     assert celda(c, RESPUESTA, 0) == [0, 0, 0, 0, 0]
     assert c.pasos[RESPUESTA].tolist() == [3, 16]
-    assert c.glob.tolist() == [0, 0, 1]
+    assert c.glob.tolist() == [0, 0, 1, 0]
 
 
 @pytest.mark.parametrize("kernels", [False, True])
@@ -254,7 +285,7 @@ def test_newer_occurrence_wins(kernels):
     c = nueva(kernels)
     caso_mas_nueva(c)
     assert celda(c, RESPUESTA, 0) == [1, 7, 7, 0, 0]
-    assert c.glob.tolist() == [0, 0, 0]
+    assert c.glob.tolist() == [0, 0, 0, 0]
 
 
 @pytest.mark.parametrize("semilla,bits,smp_dtype", [(0, 6, torch.int64),
@@ -277,8 +308,9 @@ def test_inputs_untouched():
     smp = torch.tensor([[108, 109, 110, 0, 0, 0, 0, 0]])
     ns = torch.tensor([3], dtype=torch.int32)
     copias = (idx.clone(), smp.clone(), ns.clone())
-    c.verificado(idx, smp, ns, np.array([7], np.int32), s.tok, s.tramo)
-    assert torch.equal(s.tok, tok)
+    total = s.total.clone()
+    c.verificado(idx, smp, ns, np.array([7], np.int32), s.tok, s.total, s.tramo)
+    assert torch.equal(s.tok, tok) and torch.equal(s.total, total)
     for x, y in zip((idx, smp, ns), copias):
         assert torch.equal(x, y)
 
@@ -305,14 +337,15 @@ def test_log_lines_and_engine_rows():
     c = nueva(False)
     caso_siete_contra_dos(c)
     lineas = c.lineas()
-    assert lineas[0] == "pasos 3; colisiones 0, pisadas 0, cortadas 0"
+    assert lineas[0] == ("pasos 3; perdidas por colision 0 de 3 (0.00 %); pisadas 0, "
+                         "cortadas 0, desfases 0")
     assert lineas[1].startswith("carga del prompt: 1 pedidos, 28 tokens por pedido")
     assert ("respuesta prompt: copias 3 m 13 a 5 m>a 2 ganancia 8; tramo: pasos 3 "
             "a 5") in lineas
     assert len(lineas) == 2 + 2 * len(opciones.TRAMOS)
     pre = "(EngineCore pid=1) WARNING 12-17 10:00:00 [copia.py:99] [Q4 VIVO COPIA] "
-    texto = (pre + "instalada: tabla\n" + "".join(pre + "pasos 1; colisiones 0, "
-             "pisadas 0, cortadas 0\n" for _ in range(1))
+    texto = (pre + "instalada: tabla\n" + pre + "pasos 1; perdidas por colision 0 de "
+             "0 (-); pisadas 0, cortadas 0, desfases 3\n"
              + "".join(pre + x + "\n" for x in lineas))
     ok, filas = ve.filas_copia(texto)
     assert ok
@@ -324,8 +357,9 @@ def test_log_lines_and_engine_rows():
     big.cel.fill_(10**6)
     big.glob.fill_(10**6)
     assert all(len("vivo copia   ok  " + x) <= 140 for x in big.lineas())
-    ok, filas = ve.filas_copia(texto.replace("pisadas 0", "pisadas 2"))
-    assert not ok and filas[0].startswith("vivo copia   MAL")
+    for viejo, nuevo_ in (("pisadas 0", "pisadas 2"), ("desfases 0", "desfases 1")):
+        ok, filas = ve.filas_copia(texto.replace(viejo, nuevo_))
+        assert not ok and filas[0].startswith("vivo copia   MAL")
     assert ve.filas_copia("") == (True, [])
     ok, filas = ve.filas_copia(pre + "instalada: tabla\n")
     assert not ok and "sin lineas" in filas[0]

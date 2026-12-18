@@ -834,9 +834,10 @@ _COPIA = re.compile(r"\[Q4 VIVO COPIA\] (.*)$", re.M)
 
 def filas_copia(texto: str) -> tuple[bool, list[str]]:
     """(ok, filas) de los contadores de la copia: el ultimo bloque de lineas
-    ``[Q4 VIVO COPIA]`` del registro (cuentas desde el arranque; una linea general
-    y una por tramo y origen). Sin la linea ``instalada``: ok y nada; instalada y
-    sin bloque, MAL."""
+    ``[Q4 VIVO COPIA]`` del registro (cuentas desde el arranque; la general con
+    las perdidas por colision de las buscadas, la de la carga del prompt y una por
+    tramo y origen). MAL si ``pisadas`` o ``desfases`` no son 0. Sin la linea
+    ``instalada``: ok y nada; instalada y sin bloque, MAL."""
     lineas = [x for x in _COPIA.findall(texto) if not x.startswith("instalada")]
     if "[Q4 VIVO COPIA] instalada" not in texto:
         return True, []
@@ -846,8 +847,10 @@ def filas_copia(texto: str) -> tuple[bool, list[str]]:
                        "1000 verificaciones)"]
     bloque = lineas[generales[-1]:]
     g = bloque[0]
-    pisadas = re.search(r"pisadas (\d+)", g)
-    ok = pisadas is not None and pisadas.group(1) == "0"
+    # una copia abierta pisada o todos[L0 - 1] distinto de lo ultimo muestreado
+    # en la ranura: los numeros no valen
+    ok = all((x := re.search(rf"{c} (\d+)", g)) is not None and x.group(1) == "0"
+             for c in ("pisadas", "desfases"))
     filas = [f"vivo copia   {'ok ' if ok else 'MAL'} {g}"]
     filas += [f"vivo copia   {x}" for x in bloque[1:]]
     return ok, filas

@@ -5,16 +5,19 @@ alli). Fuera de los grafos, en el rango 0, sin sincronizar.
 * ``copia_cargar_kernel``: las ventanas de 8 tokens del prompt de una ranura (las
   que terminan en 7 .. ``n`` - 1) a su tabla: lugar = ``_lugar(_plegar(ventana))``,
   valor = la posicion final mas grande (``atomic_max``: la aparicion mas nueva).
-* ``copia_paso_kernel``: un programa por fila verificada: cierra las copias
-  abiertas del anillo de la ranura, busca la clave del paso (los 8 tokens antes de
-  ``largo``), arma la copia nueva (si los 8 tokens de la tabla son los mismos; si
-  no, ``colisiones``), agrega las ventanas que terminan en lo ya conocido y
-  corre ``largo``.
+* ``copia_paso_kernel``: un programa por fila verificada: revisa que ``todos[L0 -
+  1]`` sea el ultimo token muestreado del paso anterior de la ranura (si no,
+  ``desfases``), cierra las copias abiertas del anillo, busca la clave del paso
+  (los 8 tokens antes de L0), arma la copia nueva (si los 8 tokens de la tabla son
+  los mismos; si no, ``colisiones``) y agrega las ventanas que terminan en lo ya
+  conocido.
 * ``copia_cerrar_kernel``: al quitar el pedido, cierra lo abierto con lo emitido
   hasta ahi (``cortadas``).
 
-Los tokens de antes de ``largo`` se leen de ``todos`` (``req_states.all_token_ids``,
-UVA); los del paso, de lo muestreado. Mezcla de 31 bits, sin desbordar int64:
+L0 es ``req_states.total_len`` de la ranura, leido antes de ``post_update`` (el
+largo sin lo de este paso: donde ``post_update`` escribe lo muestreado). Los
+tokens de antes de L0 se leen de ``todos`` (``req_states.all_token_ids``, UVA); los
+del paso, de lo muestreado. Mezcla de 31 bits, sin desbordar int64:
 ``h = ((h ^ t) * FNV_P) & M31`` por token desde ``FNV_0``, y al final ``h ^= h >>
 15; h = (h * MEZ) & M31; h ^= h >> 12``.
 """
@@ -96,17 +99,24 @@ def copia_cargar_kernel(tok_ptr, stride_t, tabla_ptr, r, n, TAB: tl.constexpr,
 
 @triton.jit(do_not_specialize=["stride_s", "stride_t", "P", "KMAX"])
 def copia_paso_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, nb_ptr, tok_ptr, stride_t,
-                      tabla_ptr, largo_ptr, prompt_ptr, tramo_ptr, anillo_ptr,
-                      cuenta_ptr, pasos_ptr, cel_ptr, glob_ptr, P, KMAX,
+                      tabla_ptr, total_ptr, ultimo_ptr, prompt_ptr, tramo_ptr,
+                      anillo_ptr, cuenta_ptr, pasos_ptr, cel_ptr, glob_ptr, P, KMAX,
                       TAB: tl.constexpr, LMAX: tl.constexpr):
     i = tl.program_id(0)
     r = tl.load(idx_ptr + i).to(tl.int64)
     ns = tl.load(ns_ptr + i).to(tl.int64)
     if (r >= 0) & (ns > 0):
-        L0 = tl.load(largo_ptr + r).to(tl.int64)
+        L0 = tl.load(total_ptr + r).to(tl.int64)
         disp = L0 + ns
         fila = tok_ptr + r * stride_t
         emit = smp_ptr + i.to(tl.int64) * stride_s
+        # 0. todos[L0 - 1] tiene que ser lo ultimo que se muestreo en la ranura
+        u = tl.load(ultimo_ptr + r).to(tl.int64)
+        if u >= 0:
+            previo = tl.load(fila + L0 - 1).to(tl.int64)
+            if previo != u:
+                tl.atomic_add(glob_ptr + 3, u * 0 + 1)
+        tl.store(ultimo_ptr + r, tl.load(emit + ns - 1).to(tl.int32))
         cu = tl.load(cuenta_ptr + r)
         nuevo = (cu % ANILLO).to(tl.int64)
         # 1. las copias abiertas de pasos anteriores, con lo emitido en este
@@ -171,14 +181,13 @@ def copia_paso_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, nb_ptr, tok_ptr, strid
                     t = _tok(fila, emit, fin - 7 + k, L0)
                     h = ((h ^ t) * FNV_P) & M31
                 tl.atomic_max(tabla_ptr + r * TAB + _lugar(h, TAB), fin.to(tl.int32))
-        tl.store(largo_ptr + r, disp.to(tl.int32))
 
 
 @triton.jit(do_not_specialize=["stride_t", "r"])
-def copia_cerrar_kernel(tok_ptr, stride_t, r, largo_ptr, anillo_ptr, cel_ptr,
+def copia_cerrar_kernel(tok_ptr, stride_t, r, total_ptr, anillo_ptr, cel_ptr,
                         glob_ptr, LMAX: tl.constexpr):
     r = tl.full([], 0, tl.int64) + r
-    L = tl.load(largo_ptr + r).to(tl.int64)
+    L = tl.load(total_ptr + r).to(tl.int64)
     fila = tok_ptr + r * stride_t
     for e in tl.static_range(ANILLO):
         base = anillo_ptr + (r * ANILLO + e) * CAMPOS
