@@ -694,3 +694,23 @@ Primera medida (cb6060c88f, capa en cero, corrida del modelo con `--vivo-correct
 y el árbol, 17-12): de 6293 posiciones del camino, el emitido está primero en 4310
 (68,5 %), segundo en 646 (10,3 %) y fuera de los dos en 1337 (21,2 %). La hoja solo
 puede rescatar ese 10,3 %; el 21,2 % es donde la capa tiene que subir la verdad.
+
+## DFlash2-plus: pendientes del 17-12 a la noche (anotados, sin decisiones nuevas)
+
+**4 contra 7 posiciones del borrador (medido en cadena, decisión del dueño
+pendiente).** `pruebas_q4.py --tokens N` (393d1090b9); filas de las 21:16:11 (7
+tokens) y la de `--tokens 4 --igual-que "2026-12-17 21:16:11"`. ms por paso 9,6 →
+8,6; tok/s prosa +4,8 %, código −4,7 %, función −8,3 %, presupuesto −6,8 %; tok/paso
+más bajo en todos los casos. El caso con sorteo no es comparable: con 1 + 4 = 5 filas
+por pedido SK-103 no entra (`FILAS_MIN = 8`, `topk_sk103_q4.py:93`; `en_alcance`
+pide ≥ 8 filas) y el lote va al top-k de upstream. El 10k greedy cambió de texto en el
+token 16 (874 con 7, 494 con 4; la de 7 es igual byte a byte a una corrida anterior):
+sin explicar (la hipótesis de la forma del lote, 5 contra 8 filas, no está probada).
+Recomendación del coordinador: no seguir por ahora.
+
+**En estudio con el revisor.** (1) Una tabla de valores (x, z) → Y, o el error
+pasado por token literal, como entrada de la capa. (2) La ecuación de entrenamiento
+con el árbol (ver la sección anterior).
+
+**Pendiente C4.** Dejar de mantener `veces3` y `corr3` en la memoria de la capa (las
+señales de la versión 4 no los leen; DECISIONES 90).

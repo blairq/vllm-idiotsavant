@@ -1083,3 +1083,42 @@ def test_poda_a_seis_senales_fila_90():
             '"0")' in envs)
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 90 |")]
     assert fila and "desactivada por defecto" in fila[0] and "3.929 B" in fila[0]
+
+
+def test_contadores_copia_fila_91():
+    """Fila 91 (17-12): los contadores de la copia, desactivados por defecto, solo
+    cuentan: los kernels escriben solo en sus propios bufferes (tabla, anillo,
+    cuentas, ultimo token), nunca en los tokens, lo muestreado ni la propuesta, y el
+    borrador no los nombra; el Vivo los instala solo con la opcion y en el rango 0."""
+    envs = (RAIZ / "vllm" / "envs.py").read_text()
+    assert ('"VLLM_Q4_VIVO_COPIA": lambda: os.getenv("VLLM_Q4_VIVO_COPIA", "0")\n'
+            '    not in ("", "0"),' in envs)
+    viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
+    ker = (viv / "copia_kernels.py").read_text()
+    destinos = re.findall(r"tl\.(?:store|atomic_\w+)\(\s*(\w+)", ker)
+    assert destinos and set(destinos) <= {"tabla_ptr", "ultimo_ptr", "base",
+                                          "cuenta_ptr", "pasos_ptr", "glob_ptr", "b"}
+    assert re.findall(r"\bbase = (\w+)", ker) == ["anillo_ptr"] * len(
+        re.findall(r"\bbase = ", ker))
+    assert "b = cel_ptr" in _cuerpo(ker, "_contar")
+    for f in (RAIZ / "vllm" / "idiotsavant" / "borrador_muestreo_q4.py",
+              RAIZ / "vllm" / "v1" / "worker" / "gpu" / "spec_decode" / "dflash2"
+              / "speculator.py"):
+        assert not re.search(r"\bcopia\b|VIVO_COPIA", f.read_text()), f
+    ctl = (viv / "control.py").read_text()
+    assert "if opciones.copia() and self.principal:" in ctl
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 91 |")]
+    assert fila and "desactivada por defecto" in fila[0] and "desfases 0" in fila[0]
+
+
+def test_ciclos_doble_fila_92():
+    """Fila 92 (17-12): ``--ciclos doble`` del entrenador es una opcion; por defecto
+    ``cada`` (un ciclo cada ``--cada`` filas, ventana de ``--ventana`` filas)."""
+    cv = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo" / "corrector_vivo.py"
+          ).read_text()
+    assert ('ap.add_argument("--ciclos", choices=("cada", "doble"), default="cada",'
+            in cv)
+    assert "CICLOS_PRIMERO = 50_000" in cv and "CICLOS_MEMORIA_MB = 2048.0" in cv
+    assert "return pendientes >= self.a.cada" in _cuerpo(cv, "toca")
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 92 |")]
+    assert fila and "por defecto `cada`" in fila[0] and "20735a4977" in fila[0]
