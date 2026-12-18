@@ -497,8 +497,9 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         p.anotar(fila_r)
         if not ok_r:
             raise SystemExit("la copia no quedo igual en todos los rangos")
-    if a.corrector:
-        # la cola del Qwen4 de las senales qw_* (va con la capa), igual en todos
+    if a.corrector or cab:
+        # la cola del Qwen4 de las senales qw_* (va con la capa, tambien cuando la
+        # correctora esta solo para la captura de --cabeza), igual en todos
         ok_q, fila_q = filas_qwprev_rangos(http("/vivo/estado", clave()),
                                            exigir_datos=False)
         p.anotar(fila_q)
