@@ -1052,3 +1052,34 @@ def test_arbol_presupuesto_fila_89():
     assert "arbol_presupuesto" not in llaves_q4.CANDIDATA["llaves"]
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 89 |")]
     assert fila and "desactivada por defecto" in fila[0] and "793b73cc5d" in fila[0]
+
+
+def test_poda_a_seis_senales_fila_90():
+    """Fila 90 (17-12): la capa correctora con las 6 senales con peso (version 4,
+    entrada 16), detras de ``VLLM_Q4_VIVO_CORRECTOR`` (desactivada por defecto). Los
+    kernels de senales no leen lo sacado (veces, correcciones, sucesores, sig_n,
+    sig_hay; 4 filas de ``senales_pos_kernel`` a ``senales_prev_kernel``) y la
+    captura del arbol no lleva la fila de la hoja salvo ``lp_hoja``."""
+    sys.path.insert(0, str(RAIZ))
+    from vllm.idiotsavant.vivo import corrector_formato as F
+
+    assert F.SENALES_VIVO == ("lq_sin", "par", "largo", "sig_qmax", "sig_ent",
+                              "sig_lse")
+    assert F.SENALES_VERSION == 4 and F.D_POR_VERSION[4] == F.D == 6
+    assert F.ENTRADA == 16 and set(F.NORMALIZACION) == set(F.SENALES_VIVO)
+    assert not {"s_hoja", "x_hoja", "g_hoja"} & set(F.CAMPOS_ARBOL)
+    viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
+    ker = (viv / "corrector_kernels.py").read_text()
+    assert "FA = tl.constexpr(4)" in ker
+    for n in ("senales_pos_kernel", "senales_prev_kernel"):
+        c = _cuerpo(ker, n)
+        assert not re.search(r"\b(veces_ptr|corr_ptr|pkey_ptr|psuc_ptr|s_n|s_hay|"
+                             r"x_suc|enf)\b", c), n
+    cor = (viv / "corrector.py").read_text()
+    assert re.search(r"^FA = 4 ", cor, re.M)
+    assert "mem.veces3" not in _cuerpo(cor, "aplicar")
+    envs = (RAIZ / "vllm" / "envs.py").read_text()
+    assert ('"VLLM_Q4_VIVO_CORRECTOR": lambda: os.getenv("VLLM_Q4_VIVO_CORRECTOR", '
+            '"0")' in envs)
+    fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 90 |")]
+    assert fila and "desactivada por defecto" in fila[0] and "3.929 B" in fila[0]
