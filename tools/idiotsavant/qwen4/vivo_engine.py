@@ -438,6 +438,12 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
     p.anotar(f"hoja unica   {'prendida' if a.hoja_unica else 'apagada'} "
              "(VLLM_Q4_ARBOL_HOJA_UNICA del compose)")
     p.anotar(env_arbol_presupuesto(env, a))
+    env.pop("Q4_VIVO_COPIA", None)
+    copia = bool(getattr(a, "copia", False))
+    if copia:
+        env["Q4_VIVO_COPIA"] = "1"
+    p.anotar(f"copia        contadores {'prendidos' if copia else 'apagados'} "
+             "(VLLM_Q4_VIVO_COPIA del compose)")
     r = subprocess.run([ai(), "up", *ENGINE], capture_output=True, text=True,
                        timeout=300, cwd="/home/usuario/Proyectos/ai", env=env)
     texto = "\n".join(x for x in (r.stdout + r.stderr).splitlines()
@@ -457,6 +463,12 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
     lanzar_guardia(p)
     if not ok:
         raise SystemExit("el arbol no quedo como se pidio")
+    instalada = "[Q4 VIVO COPIA] instalada" in registro_contenedor()
+    p.anotar(f"copia        {'ok ' if instalada == copia else 'MAL'} "
+             f"{'con' if instalada else 'sin'} la linea [Q4 VIVO COPIA] instalada "
+             f"({'con' if copia else 'sin'} los contadores pedidos)")
+    if instalada != copia:
+        raise SystemExit("los contadores de la copia no quedaron como se pidio")
 
 
 def seguir(a: argparse.Namespace, p: Panel) -> None:
@@ -812,8 +824,40 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
     malos += not anotar_arbol(p)
     if con_arbol:
         malos += not resumen_arbol(p, k)
+    malos += not anotar_copia(p, registro_contenedor())
     if malos:
         raise SystemExit(f"{malos} pedidos o filas MAL")
+
+
+_COPIA = re.compile(r"\[Q4 VIVO COPIA\] (.*)$", re.M)
+
+
+def filas_copia(texto: str) -> tuple[bool, list[str]]:
+    """(ok, filas) de los contadores de la copia: el ultimo bloque de lineas
+    ``[Q4 VIVO COPIA]`` del registro (cuentas desde el arranque; una linea general
+    y una por tramo y origen). Sin la linea ``instalada``: ok y nada; instalada y
+    sin bloque, MAL."""
+    lineas = [x for x in _COPIA.findall(texto) if not x.startswith("instalada")]
+    if "[Q4 VIVO COPIA] instalada" not in texto:
+        return True, []
+    generales = [i for i, x in enumerate(lineas) if x.startswith("pasos ")]
+    if not generales:
+        return False, ["vivo copia   MAL instalada y sin lineas de cuentas (menos de "
+                       "1000 verificaciones)"]
+    bloque = lineas[generales[-1]:]
+    g = bloque[0]
+    pisadas = re.search(r"pisadas (\d+)", g)
+    ok = pisadas is not None and pisadas.group(1) == "0"
+    filas = [f"vivo copia   {'ok ' if ok else 'MAL'} {g}"]
+    filas += [f"vivo copia   {x}" for x in bloque[1:]]
+    return ok, filas
+
+
+def anotar_copia(p: Panel, texto: str) -> bool:
+    ok, filas = filas_copia(texto)
+    for x in filas:
+        p.anotar(x)
+    return ok
 
 
 def resumen_arbol(p: Panel, k: str) -> bool:
@@ -4567,6 +4611,10 @@ def main() -> None:
                     help="subir: el arbol tambien con pedidos que traen "
                          "thinking_token_budget (Q4_ARBOL_PRESUPUESTO=1; el compose "
                          "la trae en 0)")
+    ap.add_argument("--copia", action="store_true",
+                    help="subir: con los contadores de la copia (Q4_VIVO_COPIA=1, "
+                         "VLLM_Q4_VIVO_COPIA; el compose la trae en 0; solo "
+                         "cuentan); carga lee sus lineas [Q4 VIVO COPIA]")
     ap.add_argument("--presupuesto", nargs="?", const=PRESUPUESTOS_CARGA,
                     default=None, metavar="N[,N...]",
                     help="carga: thinking_token_budget en cada pedido, en rotacion "

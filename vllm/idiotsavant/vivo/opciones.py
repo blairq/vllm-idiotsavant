@@ -191,6 +191,18 @@ def corrector() -> dict | None:
             "estado": e}
 
 
+def copia() -> bool:
+    """Los contadores de la copia (``copia.py``, ``VLLM_Q4_VIVO_COPIA``; apagados por
+    defecto): solo cuentan, no cambian la propuesta. Piden ``VLLM_Q4_VIVO``."""
+    from vllm import envs
+
+    if not envs.VLLM_Q4_VIVO_COPIA:
+        return False
+    if not envs.VLLM_Q4_VIVO:
+        raise ValueError("VLLM_Q4_VIVO_COPIA: pide VLLM_Q4_VIVO=1")
+    return True
+
+
 def tope_norma() -> float:
     """``VLLM_Q4_VIVO_TOPE_NORMA`` (vacia: ``TOPE_NORMA``): tope de la norma
     espectral de ``A @ B`` de una capa que se carga en una ranura."""

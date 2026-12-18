@@ -265,6 +265,13 @@ class Vivo:
                                   self.principal,
                                   H=int(getattr(speculator, "hidden_size", 0) or 0))
             self.corr.calentar(self, speculator)
+        # contadores de la copia (VLLM_Q4_VIVO_COPIA; solo cuentan, rango 0)
+        self.copia = None
+        if opciones.copia() and self.principal:
+            from vllm.idiotsavant.vivo import copia
+
+            self.copia = copia.instalar(max_num_reqs, P, device)
+        self._ranura_copia: dict[str, int] = {}
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
         self.pedido_np = np.full(n, -1, np.int32)
@@ -413,6 +420,9 @@ class Vivo:
         if self.corr is not None:
             # lo ya emitido (vuelta de un desalojo) vuelve a la tabla de n-gramas
             self.corr.reiniciar(req_index, ids[prompt_len:])
+        if self.copia is not None:
+            self.copia.entrar(req_index, len(ids), prompt_len)
+            self._ranura_copia[req_id] = req_index
         self.grupo_np[req_index] = g
         sp = sampling_params
         extra = getattr(sp, "extra_args", None) or {}
@@ -431,6 +441,9 @@ class Vivo:
             # su lista se cierra ya (en la placa, en orden detras de sus anotar),
             # si la ranura sigue siendo suya
             self.mem.cerrar(r, opciones.id_externo(req_id))
+        rc = self._ranura_copia.pop(req_id, None)
+        if self.copia is not None and rc is not None:
+            self.copia.quitar(rc)
         if not self.principal:
             return
         with self._candado:
@@ -662,10 +675,12 @@ class Vivo:
 
     def verificado(self, input_batch, sampled: torch.Tensor,
                    num_sampled: torch.Tensor, vivos,
-                   borradores: torch.Tensor | None = None) -> None:
+                   borradores: torch.Tensor | None = None,
+                   todos: torch.Tensor | None = None) -> None:
         """``borradores``: [ranuras, pasos] la propuesta que se acaba de verificar
         de cada ranura (``req_states.draft_tokens``), para las cuentas de la
-        memoria."""
+        memoria; ``todos``: ``req_states.all_token_ids`` (los contadores de la
+        copia)."""
         n = input_batch.num_reqs
         if n == 0:
             return
@@ -736,6 +751,10 @@ class Vivo:
                     np.zeros(n, np.int64) if nbs is None else np.asarray(nbs[:n]))
             self.corr.anotar(idx, smp, ns)
             self.corr.marcar_paso()
+        if self.copia is not None and todos is not None:
+            # con el tramo de antes de este paso; solo lee lo muestreado
+            self.copia.verificado(idx, smp, ns, input_batch.num_draft_tokens_per_req,
+                                  todos, self.tramo_req)
         tramo.actualizar(self.tramo_req, idx, smp, ns)
         if self.principal:
             self.cosechar(vivos)
@@ -1455,10 +1474,12 @@ def rechazo_corrector(procesados: torch.Tensor, cu: torch.Tensor, vocab: int,
 
 
 def verificado(runner, input_batch, sampler_output) -> None:
+    todos = getattr(runner.req_states, "all_token_ids", None)
     de(runner).verificado(input_batch, sampler_output.sampled_token_ids,
                           sampler_output.num_sampled,
                           runner.req_states.req_id_to_index,
-                          getattr(runner.req_states, "draft_tokens", None))
+                          getattr(runner.req_states, "draft_tokens", None),
+                          getattr(todos, "gpu", None))
 
 
 def armar(runner) -> None:
