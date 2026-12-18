@@ -2266,3 +2266,64 @@ def test_ablation_skips_a_variant_whose_signals_are_missing(tmp_path, capsys,
     assert ("fila corrector_ablacion (x) sin una que no existe: salteada, la "
             f"version {FMT.SENALES_VERSION} de las senales no trae no_existe") in out
     assert "x" not in r["variantes"] and "a" in r["variantes"]
+
+
+def _tabla_estudio() -> dict:
+    """Three captured steps: request 5 at steps 10 and 11, request 6 at step 11.
+    Step 10 of request 5: ns 3, nb 7, emitted 70 71 72; its chain row 3 has the
+    16 tokens 100..115 with the largest log p at 105 and the second at 109; row 4
+    has 7 twice on top (tok2 must be another token)."""
+    n = 3
+    cand = np.broadcast_to(np.arange(100, 100 + K, dtype=np.int32),
+                           (n, P, K)).copy()
+    lp = np.full((n, P, K), -5.0, np.float32)
+    lp[0, 3, 5], lp[0, 3, 9] = -0.1, -0.5
+    cand[0, 4, :2] = 7
+    lp[0, 4, :2] = -0.2
+    lp[0, 4, 3] = -0.3
+    emit = np.full((n, P + 1), -1, np.int32)
+    emit[0, :3] = (70, 71, 72)
+    emit[1, :2] = (80, 81)
+    return {"orden": np.array([100, 101, 200]), "pedido": np.array([5, 5, 6]),
+            "paso": np.array([10, 11, 11]), "ns": np.array([3, 2, 1]),
+            "nb": np.array([7, 7, 7]), "cand": cand, "lp": lp, "emit": emit,
+            "bono": np.zeros(n, bool)}
+
+
+def test_token_study_links_the_previous_step_by_hand():
+    """Position j of step t + 1 takes chain row i = ns + j of step t of the same
+    request (paso - 1): j = 0 -> row 3 (tok1 105, tok2 109), j = 1 -> row 4 (tok1
+    7, tok2 the next distinct token), j = 4 -> i = 7 >= nb: nothing; x is the
+    anchor (step t's last emitted, 72) at j = 0 and the emitted j - 1 after; a
+    request with no previous step has nothing and a reserved x at j = 0."""
+    T = _tabla_estudio()
+    pos = {"orden": np.array([101, 101, 101, 200]), "j": np.array([0, 1, 4, 0]),
+           "cand": np.broadcast_to(np.arange(100, 100 + K), (4, K)).copy()}
+    e = CA.enlazar(pos, T)
+    assert e["tok1"].tolist() == [105, 7, CA.NO_HAY, CA.NO_HAY]
+    assert e["tok2"].tolist() == [109, 103, CA.NO_HAY, CA.NO_HAY]
+    # j = 4 here has no emitted j - 1 (only 2 emitted): reserved, like the
+    # request with no previous step
+    assert e["x"].tolist() == [72, 80, CA.NO_HAY, CA.NO_HAY]
+    assert e["emit"].tolist() == [80, 81, -1, -1]
+    c = e["cuentas"]
+    assert c["sin_paso_anterior"] == 1 and c["anterior_sin_cola"] == 1
+    assert c["con_fuente"] == 2 and c["j0_sin_ancla"] == 1
+
+
+def test_token_study_hash_and_acceptance_match_the_trainer(tmp_path):
+    """Table slots are deterministic and the pair hash is not symmetric; the
+    study's acceptance in torch is ``CV._adelante``'s for the same g."""
+    a = np.array([5, 7, CA.NO_HAY])
+    assert (CA._hash(a, 18) == CA._hash(a.copy(), 18)).all()
+    assert (CA._hash(a, 18) < (1 << 18)).all() and (CA._hash(a, 18) >= 0).all()
+    assert CA._hash(np.array([5]), 20, np.array([7]))[0] != \
+        CA._hash(np.array([7]), 20, np.array([5]))[0]
+    pos, _ = _pos(tmp_path, _fragment(40, 3, True, 0))
+    w = FMT.cero(2)
+    w["w2"][:] = 0.3
+    W = {k: torch.tensor(v) for k, v in w.items()}
+    b = CV._tomar(pos, np.arange(64))
+    ref, _, _ = CV._adelante(W, b, {}, 1.0, 1.0, {})
+    g = CA._recortar(torch.from_numpy(CV.g_de(w, b)), b)
+    torch.testing.assert_close(CA.acep_torch(g, b), ref, atol=1e-5, rtol=1e-5)
