@@ -362,3 +362,183 @@ def test_value_past_a_fully_accepted_served_chain():
     v, imp = AD.valor_politica(AQ, d, forma, f, g)
     np.testing.assert_allclose(v, [7.5, 7.0])
     np.testing.assert_allclose(imp, [0.5, 0.0])
+
+
+# --- --ecuacion: expected tokens per step against the counted ones ------------------
+
+
+def _step(rows, k1, leaves=None, unica=False):
+    """One step: ``rows`` = [(p, q)] per chain node (by token, first appearance),
+    chain token index ``k1`` per node, ``leaves`` {node: leaf token index}."""
+    n = len(rows)
+    pt = np.zeros((1, P, K))
+    qt = np.zeros((1, P, K))
+    for j, (p, q) in enumerate(rows):
+        pt[0, j, :len(p)] = p
+        qt[0, j, :len(q)] = q
+    kk = np.zeros((1, P), np.int64)
+    kk[0, :n] = k1
+    hk = np.full((1, P), -1)
+    for j, k in (leaves or {}).items():
+        hk[0, j] = k
+    acep = np.minimum(pt, qt).sum(-1)
+    e = AD.esperanza_paso(pt, qt, kk, np.array([n]), hk, unica, acep)
+    return {k: v[0] for k, v in e.items()}
+
+
+# two nodes, chain token a at both (Sigma p = 1):
+# pi1 = min(1, .6/.8) = .75; R1 = max(.75*.5 - .9, 0) + max(.75*.5 - .1, 0) = .275
+# h0 = R1 / (R1 + 1 - pi1) = .275/.525; pi2 = .75 * .5/.9 = 5/12 = h1
+# P(L=0) = (1-h0)(1-h1) = 5/18, P(L=1) = h0 (1-h1) = 11/36, P(L=2) = 5/12
+CHAIN2 = [((.6, .4), (.8, .2)), ((.5, .5), (.9, .1))]
+
+
+def test_equation_chain_only_by_hand():
+    """Block rule of upstream (last i with u_i <= h_i): 1 + 11/36 + 2 * 5/12; the
+    reviewer's equation 1 + A0 + A1 with A1 = min(.9, .75*.5) + min(.1, .75*.5);
+    today's count 1 + .8 + .8 * .6."""
+    e = _step(CHAIN2, [0, 0])
+    np.testing.assert_allclose(e["PL"][:3], [5 / 18, 11 / 36, 5 / 12])
+    np.testing.assert_allclose(e["PL"][3:], 0.0, atol=1e-12)
+    np.testing.assert_allclose(e["kernel"], 1 + 11 / 36 + 10 / 12)
+    np.testing.assert_allclose(e["ecuacion"], 1 + 0.8 + 0.475)
+    np.testing.assert_allclose(e["hoy"], 1 + 0.8 + 0.8 * 0.6)
+    assert e["beta"] == 0.0 and e["kernel_cond"] == e["kernel"]
+
+
+def test_pi_below_one_enters_the_min_and_is_capped_at_one():
+    """pi < 1 multiplies p inside A_j and R_j (A1 = .475, not the .6 of pi = 1);
+    p/q > 1 caps pi at 1: one node with p(a) = .8 > q(a) = .6 is always accepted."""
+    e = _step(CHAIN2, [0, 0])
+    np.testing.assert_allclose(e["ecuacion"] - 1 - 0.8, 0.475)
+    e = _step([((.8, .2), (.6, .4))], [0])
+    np.testing.assert_allclose(e["PL"][:2], [0.0, 1.0])
+    np.testing.assert_allclose(e["kernel"], 2.0)
+
+
+def test_leaf_at_the_cut_by_hand():
+    """One node, p = (.5, .3, .1) and .1 outside the 16, q = (.3, .2, .5), chain
+    token c: pi1 = .2 = P(L=1). Leaf b: r = max(p - q, 0) / Z = (.5, .25, 0) with Z
+    = .2 + .1 + .1 (outside); q' = (.6, .4, 0); accepted with min(1, .25/.4) = .625:
+    kernel 1 + .2 + .8 * .625. Equation: A0 = .6, Z0 = .4, b0 = min(.6, .5) +
+    min(.4, .25) = .75: 1 + .6 + .4 * .75."""
+    e = _step([((.5, .3, .1), (.3, .2, .5))], [2], {0: 1})
+    np.testing.assert_allclose(e["a"][0], 0.625)
+    np.testing.assert_allclose(e["kernel"], 1 + 0.2 + 0.8 * 0.625)
+    np.testing.assert_allclose(e["ecuacion"], 1 + 0.6 + 0.4 * 0.75)
+    np.testing.assert_allclose(e["hoy"], 1 + 0.6)
+    assert e["beta"] == 0.0
+
+
+def test_leaf_accepted_before_the_last_node_by_hand():
+    """CHAIN2 with leaf b at node 0: q' = (0, 1), r = (0, .2)/.2, accepted with 1;
+    the step gives 2 tokens with P(L=0) = 5/18. beta = 5/18 (node 0 < n - 1) and the
+    conditional expectation without it is (2 * 11/36 + 3 * 5/12) / (1 - 5/18).
+    Equation: + Z0 b0 = .2 * 1."""
+    e = _step(CHAIN2, [0, 0], {0: 1})
+    np.testing.assert_allclose(e["kernel"], 1 + 11 / 36 + 10 / 12 + 5 / 18)
+    np.testing.assert_allclose(e["beta"], 5 / 18)
+    np.testing.assert_allclose(e["kernel_cond"],
+                               (2 * 11 / 36 + 3 * 5 / 12) / (1 - 5 / 18))
+    np.testing.assert_allclose(e["ecuacion"], 1 + 0.8 + 0.475 + 0.2)
+    # the same leaf at the last node: no beta
+    e = _step(CHAIN2, [0, 0], {1: 1})
+    np.testing.assert_allclose(e["kernel"], 1 + 11 / 36 + 10 / 12 + 11 / 36)
+    assert e["beta"] == 0.0
+
+
+def test_deterministic_leaf_by_hand():
+    """p = (.5, .2, .2) and .1 outside, q = (.6, .4, 0), chain a: pi1 = 5/6. Leaf c
+    has q = 0: with the option it is accepted with r(c) = .2 / (.2 + .1) and the
+    equation adds pi0 * p(c) = .2; without the option it is never accepted."""
+    rows = [((.5, .2, .2), (.6, .4, 0.0))]
+    e = _step(rows, [0], {0: 2}, unica=True)
+    np.testing.assert_allclose(e["a"][0], 2 / 3)
+    np.testing.assert_allclose(e["kernel"], 1 + 5 / 6 + 1 / 6 * 2 / 3)
+    np.testing.assert_allclose(e["ecuacion"], 1 + 0.7 + 0.2)
+    e = _step(rows, [0], {0: 2}, unica=False)
+    np.testing.assert_allclose(e["kernel"], 1 + 5 / 6)
+    np.testing.assert_allclose(e["ecuacion"], 1 + 0.7)
+
+
+def _simulated_fragment(n: int, seed: int) -> dict:
+    """Answer steps at T = 1, no filters or layer (q = softmax(s)), Sigma p = .9 on
+    the 16; half chain only (7 nodes), half with one leaf at a random node (6
+    nodes). The path is drawn from q, the leaf from q' before verifying, and the
+    step follows the kernels written out here: pi, R and h of the block, L = the
+    last i with u_i <= h_i, the leaf at the cut accepted with min(1, r/q'). The
+    capture conventions: rows past ns verified too (tail), and with the leaf
+    accepted its row replaces the chain's at tau + 1 (``idx_cadena``)."""
+    rng = np.random.default_rng(seed)
+    fr = _tree_fragment(n, seed)
+    m = fr["meta"]
+    s = (rng.standard_normal((n, P, K)) * 1.5).astype(np.float32)
+    lg = s + rng.standard_normal((n, P, K)).astype(np.float32)
+    lp = (lg - np.log(np.exp(lg).sum(-1, keepdims=True)) + np.log(0.9))
+    z = np.zeros
+    fr.update(s=s, lp=lp.astype(np.float32), idx=z((n, P), np.int8),
+              hoja_tok=np.full((n, P), -1, np.int32),
+              hoja_idx=np.full((n, P), -1, np.int8),
+              hoja_origen=z((n, P), np.uint8), hoja_eval=z((n, P), np.uint8),
+              origen=z((n, P), np.uint8))
+    fr[FMT.CAMPO_IDX_CADENA] = z((n, P), np.int8)
+    q = np.exp(s - s.max(-1, keepdims=True))
+    q /= q.sum(-1, keepdims=True)
+    p = np.exp(lp)
+    for r in range(n):
+        hoja = int(rng.integers(0, P - 1)) if rng.random() < 0.5 else -1
+        nn = P - (hoja >= 0)
+        x = [int(rng.choice(K, p=q[r, j])) for j in range(nn)]
+        pi = [1.0]
+        for j in range(nn):
+            pi.append(min(1.0, pi[-1] * p[r, j, x[j]] / q[r, j, x[j]]))
+        res = [np.maximum(pi[j] * p[r, j] - q[r, j], 0.0) for j in range(nn)]
+        Z = [res[j].sum() + pi[j] * (1 - p[r, j].sum()) for j in range(nn)]
+        h = [Z[i + 1] / (Z[i + 1] + 1 - pi[i + 1]) for i in range(nn - 1)] + [pi[nn]]
+        u = rng.random(nn)
+        L = max([i + 1 for i in range(nn) if u[i] <= h[i]], default=0)
+        ns = L + 1
+        fr["idx"][r, :nn] = x
+        if hoja >= 0:
+            qp = q[r, hoja].copy()
+            qp[x[hoja]] = 0.0
+            qp /= qp.sum()
+            x2 = int(rng.choice(K, p=qp))
+            fr["hoja_tok"][r, hoja] = 100 + x2
+            fr["hoja_idx"][r, hoja] = x2
+            fr["hoja_origen"][r, hoja] = (FMT.HOJA_FUERA if hoja <= L
+                                          else FMT.HOJA_SIN_PADRE)
+            if hoja == L:
+                fr["hoja_eval"][r, hoja] = 1
+                if rng.random() <= min(1.0, res[hoja][x2] / Z[hoja] / qp[x2]):
+                    ns += 1
+                    fr["hoja_origen"][r, hoja] = FMT.HOJA_BONO
+                    fr["origen"][r, hoja + 1] = FMT.ORIGEN_BONO
+                    fr[FMT.CAMPO_IDX_CADENA][r, hoja] = x[hoja]
+                    fr["idx"][r, hoja] = x2
+                    fr["lp"][r, hoja + 1] = np.log(rng.dirichlet(np.ones(K)) * .9)
+                    fr["s"][r, hoja + 1] = rng.standard_normal(K)
+        m["ns"][r] = ns
+    return fr
+
+
+def test_equation_reproduces_a_simulated_capture(tmp_path, capsys):
+    """``--ecuacion`` over steps drawn with the kernels' rule: the kernel rows close
+    (all segments, and conditioned on whole rows), the leaf at the cut too, and
+    every row has the agreed form."""
+    FMT.escribir_fragmento(tmp_path, 1, _simulated_fragment(3000, 7))
+    assert AD.main([str(tmp_path), "--ecuacion"]) == 0
+    out = capsys.readouterr().out
+    pre = f"{tmp_path.name} ecuacion v0 todos los tramos"
+    assert f"{pre}: 3000 pasos; entran 3000" in out, out
+    assert re.search(rf"{pre}: .*fuera: falta una fila de la cadena 0, hoja sin "
+                     r"correspondencia 0, sin el indice de la cadena 0", out), out
+    for nom in ("kernel", "kernel condicionada \\(solo filas enteras\\)",
+                "hoja en el corte sorteadas"):
+        assert re.search(rf"{pre} {nom} ok esperado [0-9.]+ contra contado "
+                         r"[0-9.]+ \(dif [-+][0-9.]+ \[[-+][0-9.]+, [-+][0-9.]+\];",
+                         out), (nom, out)
+    for nom in ("ecuacion", "cuenta de hoy"):
+        assert re.search(rf"{pre} {nom} (ok|MAL) esperado ", out), (nom, out)
+    assert f"{pre} corte esperado/contado j0 " in out
+    assert re.search(rf"{pre} forma \(\) kernel (ok|MAL) esperado ", out), out

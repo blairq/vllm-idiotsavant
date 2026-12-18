@@ -1389,6 +1389,298 @@ def muestra(raiz: pathlib.Path) -> int:
     return 0
 
 
+# --- tokens por paso: la ecuacion contra lo contado (--ecuacion) ----------------------
+
+
+def _por_token_lote(cand: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """``corrector_vivo._por_token`` por filas: [M, K]."""
+    igual = cand[:, :, None] == cand[:, None, :]
+    prim = ~np.tril(igual, -1).any(-1)
+    return np.where(prim, (igual * x[:, None, :]).sum(-1), 0.0)
+
+
+def _primera(cand: np.ndarray, k: np.ndarray) -> np.ndarray:
+    """[R, P]: la primera aparicion entre los 16 del token del indice ``k``."""
+    tok = np.take_along_axis(cand, np.clip(k, 0, K - 1)[..., None], -1)
+    return (cand == tok).argmax(-1)
+
+
+def esperanza_paso(pt: np.ndarray, qt: np.ndarray, k1: np.ndarray, n: np.ndarray,
+                   hk: np.ndarray, unica: bool, acep: np.ndarray) -> dict:
+    """Tokens por paso esperados de filas capturadas, con la aceptacion del engine.
+
+    Args:
+        pt, qt: [R, P, K] p del Qwen4 y q servida por token (primera aparicion; el
+            Qwen4 fuera de los 16 suma 1 - sum p, el borrador no tiene masa ahi).
+        k1: [R, P] el token de la cadena en j (indice de su primera aparicion).
+        n: [R] nodos de la cadena (borradores que van al bloque).
+        hk: [R, P] la hoja del nodo j que se puede aceptar (indice de su primera
+            aparicion; -1 sin hoja o con cierre de grupo de QSA).
+        unica: la hoja con q = 0 es la determinista (``hoja_unica_q4``).
+        acep: [R, P] sum_k min(p_k, q_k) por candidato (la cuenta del entrenador).
+
+    Returns:
+        ``kernel``: E[ns | fila] con el bloque de upstream (h_i de
+        ``rejection_sampler_utils``, L = la ultima i con u_i <= h_i) y la hoja de
+        SK-104 en el corte (min(1, r(x2) / q'(x2)), o r(x2) si es determinista);
+        ``beta``: P(hoja aceptada en un nodo j < n - 1 | fila); ``kernel_cond``:
+        E[ns | fila, sin eso]; ``ecuacion``: 1 + sum A_j + sum Z_j b_j;
+        ``hoy``: 1 + sum_m prod_{j<m} acep_j; ``PL`` [R, P + 1] P(L = m); ``a``
+        [R, P] la aceptacion de la hoja dado el corte en j.
+    """
+    R = pt.shape[0]
+    f = np.arange(R)
+    en = np.arange(P)[None, :] < n[:, None]
+    logpi = np.zeros((R, P + 1))
+    Rj, A, a, zb = (np.zeros((R, P)) for _ in range(4))
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for j in range(P):
+            pj, qj = pt[:, j].astype(np.float64), qt[:, j].astype(np.float64)
+            pi = np.exp(logpi[:, j])
+            fuera = np.maximum(1.0 - pj.sum(-1), 0.0)
+            res = np.maximum(pi[:, None] * pj - qj, 0.0)
+            Rj[:, j] = res.sum(-1) + pi * fuera
+            A[:, j] = np.minimum(qj, pi[:, None] * pj).sum(-1)
+            c1 = k1[:, j]
+            p1, q1 = pj[f, c1], qj[f, c1]
+            dif = np.log(p1) - np.log(q1)
+            logpi[:, j + 1] = np.where(np.isnan(dif), -np.inf,
+                                       np.minimum(logpi[:, j] + dif, 0.0))
+            hay = hk[:, j] >= 0
+            c2 = np.maximum(hk[:, j], 0)
+            Z = Rj[:, j]
+            r = res / Z[:, None]
+            q2, p2 = qj[f, c2], pj[f, c2]
+            distinta = c2 != c1
+            det = unica & (q2 <= 0) & distinta
+            vivo = (q1 < 1) & (q2 > 0) & distinta
+            qp = qj / (1.0 - q1)[:, None]
+            qp[f, c1] = 0.0
+            ok = hay & (Z > 0)
+            a[:, j] = np.where(ok & det, r[f, c2],
+                               np.where(ok & vivo,
+                                        np.minimum(1.0, r[f, c2] / qp[f, c2]), 0.0))
+            b = np.minimum(qp, r).sum(-1)
+            zb[:, j] = np.where(hay & det, pi * p2,
+                                np.where(ok & vivo, (pi - A[:, j]) * b, 0.0))
+        pis = np.exp(logpi)
+        h = np.zeros((R, P))
+        for i in range(P):
+            if i + 1 < P:
+                Rn = Rj[:, i + 1]
+                den = Rn + 1.0 - pis[:, i + 1]
+                hm = np.where(den > 0, Rn / den, 1.0)
+            else:
+                hm = np.zeros(R)
+            h[:, i] = np.where(i < n - 1, hm, np.where(i == n - 1, pis[:, i + 1], 0.0))
+    suf = np.ones((R, P + 1))
+    for i in range(P - 1, -1, -1):
+        suf[:, i] = suf[:, i + 1] * (1.0 - h[:, i])
+    PL = suf.copy()
+    PL[:, 1:] = h * suf[:, 1:]
+    a = np.where(en, a, 0.0)
+    m = np.arange(P + 1)
+    kernel = 1.0 + (PL * m).sum(1) + (PL[:, :P] * a).sum(1)
+    temprano = np.arange(P)[None, :] < (n - 1)[:, None]
+    pa = PL[:, :P] * a * temprano
+    beta = pa.sum(1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        kernel_cond = (kernel - (pa * (np.arange(P) + 2)).sum(1)) / (1.0 - beta)
+    cp = np.cumprod(np.where(en, acep, 0.0), 1)
+    return {"kernel": kernel, "beta": beta, "kernel_cond": kernel_cond,
+            "ecuacion": 1.0 + np.where(en, A + zb, 0.0).sum(1),
+            "hoy": 1.0 + np.where(en, cp, 0.0).sum(1), "PL": PL, "a": a}
+
+
+def filas_ecuacion(fr: dict, unica: bool) -> dict | None:
+    """Por fila de un fragmento con T > 0 del grupo vivo, pedido y borrador: lo
+    contado (ns, tau) y lo esperado (``esperanza_paso``) con las filas de la cadena
+    verificadas y su cola (``corrector_vivo.posiciones``). ``motivo``: 0 completa;
+    1 hoja aceptada en un nodo j < n - 1 (la fila j + 1 de la cadena la reemplazo la
+    de la hoja: entra en lo contado y lo esperado va ponderado); 2 falta una fila de
+    la cadena; 3 hoja sin correspondencia; 4 hoja aceptada sin el indice de la
+    cadena."""
+    d = CV.juntar([fr])
+    m = d["meta"]
+    R = len(m)
+    if not R:
+        return None
+    arbol = "hoja_origen" in d
+    hoja = hojas_servidas(d)
+    nb = np.minimum(m["nb"].astype(np.int64), P)
+    n = np.minimum(nb, P - hoja.sum(1))
+    ns = m["ns"].astype(np.int64)
+    horig = d["hoja_origen"] if arbol else np.zeros((R, P), np.uint8)
+    bono = horig == FMT.HOJA_BONO
+    hay_bono = bono.any(1)
+    tau = np.clip(ns - 1 - hay_bono, 0, None)
+    pobl = ((m["temp"] > 0) & (m["grupo"] == CV.GRUPO_VIVO) & (m["pedido"] >= 0)
+            & (n > 0))
+    if not pobl.any():
+        return None
+    pt = np.full((R, P, K), np.nan)
+    qt = np.full((R, P, K), np.nan)
+    ac = np.full((R, P), np.nan)
+    tiene = np.zeros((R, P), bool)
+    for cola in (0, P):
+        pos, _ = CV.posiciones(d, cola=cola)
+        if not len(pos.get("p", ())):
+            continue
+        q = np.exp(CV.log_q(pos, pos["g_serv"].astype(np.float32)))
+        ok = pos["origen"] != FMT.ORIGEN_BONO
+        fi, j = pos["fila"][ok], pos["j"][ok].astype(np.int64)
+        c = pos["cand"][ok]
+        pt[fi, j] = _por_token_lote(c, pos["p"][ok].astype(np.float64))
+        qt[fi, j] = _por_token_lote(c, q[ok].astype(np.float64))
+        ac[fi, j] = np.minimum(pos["p"][ok], q[ok]).sum(-1)
+        tiene[fi, j] = True
+    cand = d["cand"].astype(np.int64)
+    idx = d["idx"].astype(np.int64)
+    icad = d.get(FMT.CAMPO_IDX_CADENA)
+    sin_icad = np.zeros(R, bool)
+    if hay_bono.any():
+        if icad is None:
+            sin_icad = hay_bono.copy()
+        else:
+            idx = np.where(bono, icad.astype(np.int64), idx)
+    jj = np.arange(P)[None, :]
+    en = jj < n[:, None]
+    tiene &= idx >= 0
+    k1 = _primera(cand, idx)
+    cierre = horig == FMT.HOJA_CIERRE
+    sin_corr = (horig == FMT.HOJA_SIN_CORRESPONDENCIA).any(1)
+    hidx = d["hoja_idx"].astype(np.int64) if arbol else np.full((R, P), -1)
+    hk = np.where(hoja & ~cierre & en & (hidx >= 0), _primera(cand, hidx), -1)
+    temprano = hay_bono & (tau < n - 1)
+    completa = (tiene | ~en).all(1)
+    motivo = np.where(sin_icad, 4, np.where(sin_corr, 3, np.where(
+        temprano, 1, np.where(completa, 0, 2))))
+    e = esperanza_paso(np.nan_to_num(pt, nan=0.0), np.nan_to_num(qt, nan=1.0), k1,
+                       n, hk, unica, np.nan_to_num(ac, nan=0.0))
+    # la hoja en el corte: necesita las filas 0..tau de la cadena
+    tt = np.minimum(tau, P - 1)
+    f = np.arange(R)
+    hasta = np.cumprod(tiene, 1).astype(bool)[f, tt]
+    heval = d["hoja_eval"][f, tt] if arbol else np.zeros(R, np.uint8)
+    ev = (heval != 0) & (tau < n) & hasta & (hk[f, tt] >= 0)
+    sel = pobl
+    return {"version": m["version"][sel].astype(np.int64),
+            "tramo": np.minimum(m["tramo"][sel, 0].astype(np.int64), len(TRAMOS) - 1),
+            "pedido": m["pedido"][sel].astype(np.int64),
+            "forma": (hoja[sel] * (1 << np.arange(P))).sum(1),
+            "ns": ns[sel].astype(np.float64), "tau": tau[sel], "n": n[sel],
+            "motivo": motivo[sel],
+            **{k: e[k][sel] for k in ("kernel", "beta", "kernel_cond", "ecuacion",
+                                      "hoy", "PL")},
+            "hoja_ev": ev[sel], "hoja_a": e["a"][f, tt][sel],
+            "hoja_det": (heval == 2)[sel], "hoja_acep": (ev & bono[f, tt])[sel]}
+
+
+def _dif_ic(X: np.ndarray, wE: np.ndarray, C: np.ndarray, wC: np.ndarray,
+            ped: np.ndarray) -> tuple[float, float, float, float, int]:
+    """(E, C, E - C, medio ancho del IC95, pedidos): E = sum wE X / sum wE, C = sum
+    wC C / sum wC; el IC por pedido (linealizacion de los dos cocientes)."""
+    u, inv = np.unique(ped, return_inverse=True)
+    X = np.where(wE > 0, X, 0.0)
+    ew = np.bincount(inv, weights=wE * X)
+    sw = np.bincount(inv, weights=wE)
+    ec = np.bincount(inv, weights=wC * C)
+    sc = np.bincount(inv, weights=wC)
+    E, Cm = ew.sum() / sw.sum(), ec.sum() / sc.sum()
+    infl = (ew - E * sw) / sw.sum() - (ec - Cm * sc) / sc.sum()
+    G = len(u)
+    se = np.sqrt(G / (G - 1) * (infl ** 2).sum()) if G > 1 else np.inf
+    return float(E), float(Cm), float(E - Cm), float(1.96 * se), G
+
+
+def _fila_ecuacion(pre: str, nombre: str, X, wE, C, wC, ped) -> None:
+    E, Cm, D, ic, G = _dif_ic(X, wE, C, wC, ped)
+    ok = abs(D) <= ic
+    _fila(f"{pre} {nombre} {'ok' if ok else 'MAL'} esperado {E:.4f} contra contado "
+          f"{Cm:.4f} (dif {D:+.4f} [{D - ic:+.4f}, {D + ic:+.4f}]; "
+          f"{int((wE > 0).sum())} pasos con la fila entera de "
+          f"{int((wC > 0).sum())} contados, {G} pedidos)")
+
+
+FORMA_MIN = 300  # pasos por forma para su fila
+
+
+def _grupo_ecuacion(pre: str, x: dict, sel: np.ndarray, formas: bool) -> None:
+    mot = x["motivo"]
+    ent = sel & (mot <= 1)
+    comp = ent & (mot == 0)
+    w = np.where(comp, 1.0 / (1.0 - np.where(comp, x["beta"], 0.0)), 0.0)
+    uno = np.ones(len(w))
+    ped, C = x["pedido"], x["ns"]
+    if not comp.any():
+        _fila(f"{pre} MAL sin pasos con la fila entera")
+        return
+    _fila(f"{pre}: {int(sel.sum())} pasos; entran {int(ent.sum())} (fila entera "
+          f"{int(comp.sum())}, hoja aceptada antes del ultimo nodo "
+          f"{int((ent & (mot == 1)).sum())}: contados, y lo esperado de las enteras "
+          f"pondera 1 / (1 - P(eso)), peso max {w.max():.3f}); fuera: falta una fila "
+          f"de la cadena {int((sel & (mot == 2)).sum())}, hoja sin correspondencia "
+          f"{int((sel & (mot == 3)).sum())}, sin el indice de la cadena "
+          f"{int((sel & (mot == 4)).sum())}")
+    for nombre, clave in (("kernel", "kernel"), ("ecuacion", "ecuacion"),
+                          ("cuenta de hoy", "hoy")):
+        _fila_ecuacion(pre, nombre, x[clave], w, C, ent * uno, ped)
+    _fila_ecuacion(pre, "kernel condicionada (solo filas enteras)", x["kernel_cond"],
+                   comp * uno, C, comp * uno, ped)
+    PLe = (w[:, None] * np.where(comp[:, None], x["PL"], 0.0)).sum(0) / w.sum()
+    PLc = np.array([((x["tau"] == k) & ent).sum() for k in range(P + 1)]) / ent.sum()
+    _fila(f"{pre} corte esperado/contado " + ", ".join(
+        f"j{k} {PLe[k]:.4f}/{PLc[k]:.4f}" for k in range(P + 1)))
+    ev = sel & (mot <= 1) & x["hoja_ev"]
+    for nom, s in (("sorteadas", ev & ~x["hoja_det"]), ("deterministas",
+                                                         ev & x["hoja_det"])):
+        if s.any():
+            _fila_ecuacion(pre, f"hoja en el corte {nom}", x["hoja_a"], s * uno,
+                           x["hoja_acep"].astype(np.float64), s * uno, ped)
+    if formas:
+        for fm, cu in collections.Counter(x["forma"][ent].tolist()).most_common():
+            if cu < FORMA_MIN:
+                break
+            s = sel & (x["forma"] == fm)
+            nodos = tuple(int(j) for j in range(P) if fm >> j & 1)
+            e2 = s & (mot <= 1)
+            for nombre, clave in (("kernel", "kernel"), ("ecuacion", "ecuacion")):
+                _fila_ecuacion(f"{pre} forma {nodos}", nombre, x[clave],
+                               np.where(e2, w, 0.0), C, e2 * uno, ped)
+
+
+def ecuacion(raiz: pathlib.Path) -> int:
+    """``--ecuacion``: tokens por paso esperados de cada fila capturada (el bloque
+    de upstream, la hoja de SK-104, la ecuacion del revisor y la cuenta del
+    entrenador; ``esperanza_paso``) contra los contados (ns), por version y tramo
+    de la posicion 0, todos los tramos juntos y por forma."""
+    frs = FMT.fragmentos(raiz)
+    unica = any(int((np.load(dd / "hoja_eval.npy") == 2).sum()) > 0
+                for dd in frs if (dd / "hoja_eval.npy").exists())
+    partes = []
+    for dd in frs:
+        fr = FMT.leer_fragmento(dd, x_otra_version=True)
+        fr["_numero"] = int(dd.name)
+        x = filas_ecuacion(fr, unica)
+        if x is not None:
+            partes.append(x)
+    if not partes:
+        _fila(f"{raiz.name} ecuacion MAL sin pasos con T > 0 y borrador")
+        return 1
+    x = {k: np.concatenate([p[k] for p in partes]) for k in partes[0]}
+    _fila(f"{raiz.name} ecuacion: {len(frs)} fragmentos, {len(x['ns'])} pasos con "
+          f"T > 0, grupo vivo y borrador; hoja determinista "
+          f"{'presente' if unica else 'ausente'}; contado = ns (aceptados de la "
+          f"cadena + hoja aceptada + el token del rechazo o el bono)")
+    for v in np.unique(x["version"]):
+        sv = x["version"] == v
+        for t in np.unique(x["tramo"][sv]):
+            _grupo_ecuacion(f"{raiz.name} ecuacion v{v} {TRAMOS[t]}",
+                            x, sv & (x["tramo"] == t), False)
+        _grupo_ecuacion(f"{raiz.name} ecuacion v{v} todos los tramos", x, sv, True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("carpetas", nargs="+")
@@ -1411,6 +1703,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--muestra", action="store_true",
                     help="una fila de respuesta con corte en j = 1 o 2 y la hoja "
                          "evaluada (aceptada y no), entera en CSV en datos/t/adj")
+    ap.add_argument("--ecuacion", action="store_true",
+                    help="tokens por paso esperados (bloque, hoja de SK-104, ecuacion "
+                         "del revisor, cuenta del entrenador) contra los contados")
     a = ap.parse_args(argv)
     malos = 0
     for c in a.carpetas:
@@ -1422,6 +1717,9 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if a.muestra:
             malos += muestra(raiz)
+            continue
+        if a.ecuacion:
+            malos += ecuacion(raiz)
             continue
         if a.rinde:
             malos += rinde(raiz)
