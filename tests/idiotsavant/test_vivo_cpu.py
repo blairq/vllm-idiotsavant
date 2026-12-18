@@ -3184,6 +3184,72 @@ def test_vivo_engine_tau_queda_puesta(monkeypatch, recorta):
          + ("la tabla recortada da MAL" if recorta else "fila ok con la tabla leida"))
 
 
+@pytest.mark.parametrize("recorta", [False, True])
+def test_vivo_engine_empujon_queda_puesto(monkeypatch, recorta):
+    """``vivo_engine empujon --lista 512 --beta-lista 1,1,2 --beta-pares 2`` (y
+    ``subir`` con las mismas opciones): las ordenes de la lista por tramo, la de
+    forma plana y siembra 0 y la de ``beta_pares``, sin neutro; la fila lee
+    ``/vivo/estado``: MAL si no es lo pedido (un servidor que recorta beta_pares).
+    ``revisar_empujon`` corta antes de arrancar lo que no se puede cumplir, y sin
+    ``--lista`` no hay nada que revisar ni mandar."""
+    import argparse
+
+    import vivo_engine as ve
+
+    P = 7
+    est = {"beta_tramo": [[0.0] * P for _ in range(3)], "beta_pares_tramo": [0.0] * 3,
+           "n_tramo": [1024] * 3, "forma_tramo": ["decae"] * 3,
+           "rangos_iguales": True, "pares_n": 4096, "posiciones": P}
+    ordenes = []
+
+    def http(ruta, k, cuerpo=None):
+        if ruta == "/vivo/estado":
+            return est
+        assert ruta == "/vivo/memoria", ruta
+        ordenes.append(cuerpo)
+        for t in cuerpo.get("tramos", []):
+            if "beta" in cuerpo:
+                est["beta_tramo"][t] = list(cuerpo["beta"])
+            if "n" in cuerpo:
+                est["n_tramo"][t] = cuerpo["n"]
+            if "forma" in cuerpo:
+                est["forma_tramo"][t] = cuerpo["forma"]
+            if "beta_pares" in cuerpo:
+                est["beta_pares_tramo"][t] = (min(cuerpo["beta_pares"], 1.0)
+                                              if recorta else cuerpo["beta_pares"])
+        suma = {"espejo": True, "ranura0_cero": True, "tablas": "x"}
+        return {"resultados": [{"suma": suma}, {"suma": suma}]}
+
+    monkeypatch.setattr(ve, "exigir_arriba", lambda p: "clave")
+    monkeypatch.setattr(ve, "http", http)
+    p = _PanelFalso()
+    a = argparse.Namespace(lista=512, beta_lista="1,1,2", beta_pares=2.0,
+                           listas="compartida", cruce=0.0, memoria=512, pares=4096)
+    ve.revisar_empujon(a)
+    if recorta:
+        with pytest.raises(SystemExit):
+            ve.modo_empujon(a, p)
+        assert any(f.startswith("empujon      MAL") for f in p.filas), p.filas
+    else:
+        ve.modo_empujon(a, p)
+        assert est["beta_tramo"] == [[1.0] * P, [1.0] * P, [2.0] * P]
+        assert est["beta_pares_tramo"] == [2.0] * 3
+        assert est["n_tramo"] == [512] * 3 and est["forma_tramo"] == ["plana"] * 3
+        assert any(f.startswith("empujon      ok ") for f in p.filas), p.filas
+    assert not any("neutro" in str(o) for o in ordenes)
+    assert ordenes[-1] == {"tramos": [0, 1, 2], "beta_pares": 2.0,
+                           "motivo": "vivo_engine empujon"}
+    for malo in (dict(memoria=0), dict(lista=1024), dict(pares=0)):
+        with pytest.raises(SystemExit):
+            ve.revisar_empujon(argparse.Namespace(**{**vars(a), **malo}))
+    with pytest.raises(SystemExit):
+        ve.revisar_empujon(argparse.Namespace(**{**vars(a), "lista": None}))
+    ve.revisar_empujon(argparse.Namespace(**{**vars(a), "lista": None,
+                                             "beta_pares": None}))
+    fila(f"vivo empujon ok  {len(ordenes)} ordenes de memoria sin neutro; "
+         + ("beta_pares recortado da MAL" if recorta else "fila ok con /vivo/estado"))
+
+
 def test_vivo_engine_carga_con_presupuesto(monkeypatch):
     """``carga --presupuesto``: cada pedido lleva solo ``thinking_token_budget`` en
     rotacion (sin valores, 4096/8192/16384/24576) y la fila cuenta cuantos; sin la

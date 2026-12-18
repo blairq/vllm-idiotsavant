@@ -444,6 +444,14 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
         env["Q4_VIVO_COPIA"] = "1"
     p.anotar(f"copia        contadores {'prendidos' if copia else 'apagados'} "
              "(VLLM_Q4_VIVO_COPIA del compose)")
+    if a.corrector and not copia:
+        raise SystemExit("--corrector pide --copia (las senales copia y copia_hay "
+                         "de la capa, version 5, leen la continuacion de la copia)")
+    revisar_empujon(a)
+    p.anotar("empujon      " + (
+        f"al quedar sana la API: lista n {a.lista}, beta {a.beta_lista}, beta_pares "
+        f"{float(a.beta_pares or 0):g}, queda puesto" if getattr(a, "lista", None)
+        else "ninguno (sin --lista): beta 0 y beta_pares 0 del arranque"))
     r = subprocess.run([ai(), "up", *ENGINE], capture_output=True, text=True,
                        timeout=300, cwd="/home/usuario/Proyectos/ai", env=env)
     texto = "\n".join(x for x in (r.stdout + r.stderr).splitlines()
@@ -469,6 +477,8 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
              f"({'con' if copia else 'sin'} los contadores pedidos)")
     if instalada != copia:
         raise SystemExit("los contadores de la copia no quedaron como se pidio")
+    if getattr(a, "lista", None):
+        poner_empujon(p, k=clave(), a=a, motivo="vivo_engine subir")
 
 
 def seguir(a: argparse.Namespace, p: Panel) -> None:
@@ -784,9 +794,72 @@ def comprobar(a: argparse.Namespace, p: Panel) -> None:
         raise SystemExit(f"{malos} comprobaciones MAL")
 
 
+def fila_empujon(est: dict) -> str:
+    """El empujon de la memoria corta en el grupo vivo, leido de ``/vivo/estado``."""
+    return (f"beta {json.dumps(est.get('beta_tramo'))} beta_pares "
+            f"{json.dumps(est.get('beta_pares_tramo'))} n "
+            f"{json.dumps(est.get('n_tramo'))} forma "
+            f"{json.dumps(est.get('forma_tramo'))} (pares instalados "
+            f"{est.get('pares_n', (est.get('memoria') or {}).get('pares_n'))})")
+
+
+def revisar_empujon(a: argparse.Namespace) -> None:
+    """``--lista``, ``--beta-lista`` y ``--beta-pares`` de ``subir``: antes del
+    arranque, lo que el engine pedido no puede cumplir."""
+    if not getattr(a, "lista", None):
+        if a.beta_pares:
+            raise SystemExit("--beta-pares va con --lista N")
+        return
+    beta_lista(a)
+    if not a.memoria:
+        raise SystemExit("--lista pide la memoria corta (--memoria N)")
+    if not 1 <= a.lista <= a.memoria:
+        raise SystemExit(f"--lista {a.lista}: de 1 a --memoria {a.memoria}")
+    if a.beta_pares and not a.pares:
+        raise SystemExit("--beta-pares pide la tabla de pares (--pares N)")
+
+
+def poner_empujon(p: Panel, k: str, a: argparse.Namespace, motivo: str) -> None:
+    """``--lista N --beta-lista P,R,H --beta-pares B``: la lista con n = N, beta
+    plana por tramo y siembra 0 (``ordenes_lista``) y ``beta_pares`` en los tres
+    tramos, en el grupo vivo, y quedan puestos para todo pedido nuevo (no vuelve a
+    neutro). Fila ``empujon`` contra ``/vivo/estado``: MAL si no es lo pedido."""
+    b = beta_lista(a)
+    bp = float(a.beta_pares or 0.0)
+    ordenes_lista(p, k, a.lista, listas=a.listas, cruce=a.cruce, beta=b)
+    est = http("/vivo/estado", k)
+    if bp or any(float(x) for x in est.get("beta_pares_tramo") or ()):
+        orden(p, k, "memoria", {"tramos": [0, 1, 2], "beta_pares": bp}, motivo)
+        est = http("/vivo/estado", k)
+    P_ = len((est.get("beta_tramo") or [[]])[0])
+    ok = (est.get("beta_tramo") == [[x] * P_ for x in b] and P_ > 0
+          and est.get("beta_pares_tramo") == [bp] * len(b)
+          and est.get("n_tramo") == [int(a.lista)] * len(b)
+          and est.get("forma_tramo") == ["plana"] * len(b))
+    p.anotar(f"empujon      {'ok ' if ok else 'MAL'} pedido beta "
+             f"{'/'.join(f'{x:g}' for x in b)} beta_pares {bp:g} n {a.lista} forma "
+             f"plana (queda puesto para los pedidos nuevos del grupo vivo); "
+             f"/vivo/estado {fila_empujon(est)}")
+    if not ok:
+        raise SystemExit("el empujon no quedo como se pidio")
+
+
+def modo_empujon(a: argparse.Namespace, p: Panel) -> None:
+    """Cambia en caliente el empujon de la memoria corta (``--lista N
+    --beta-lista P,R,H --beta-pares B``) y lo deja puesto, como ``tau``. No manda
+    pedidos."""
+    k = exigir_arriba(p)
+    if not getattr(a, "lista", None):
+        raise SystemExit("empujon: va con --lista N [--beta-lista P,R,H] "
+                         "[--beta-pares B]")
+    poner_empujon(p, k, a, "vivo_engine empujon")
+
+
 def carga(a: argparse.Namespace, p: Panel) -> None:
     rot = presupuestos(getattr(a, "presupuesto", None))
     k = exigir_arriba(p)
+    p.anotar("empujon      " + fila_empujon(http("/vivo/estado", k))
+             + " (con esto corre la carga; leido de /vivo/estado)")
     antes = vivo_carga.metricas(URL)
     if a.captura:
         captura(p, k, "iniciar", a.captura)
@@ -4496,7 +4569,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("modo", choices=("subir", "seguir", "bajar", "comprobar", "carga",
                                      "opencode", "actuadores", "guardia", "clave",
-                                     "cortar", "memoria", "tau"))
+                                     "cortar", "memoria", "tau", "empujon"))
     ap.add_argument("--tamanos", default="64,128,256",
                     help="memoria --fase tamanos: lugares en uso de la lista a medir "
                          "(orden n en caliente, hasta el tope del arranque); cada "
@@ -4525,7 +4598,8 @@ def main() -> None:
     ap.add_argument("--lista", type=int,
                     help="opencode: la memoria corta prendida de una vez en el grupo "
                          "vivo: n lugares, beta plana de --beta-lista, siembra 0 (al "
-                         "final, neutro)")
+                         "final, neutro); subir (con la API sana) y empujon: lo mismo "
+                         "con --beta-pares, y queda puesto (sin la opcion: nada)")
     ap.add_argument("--beta-lista", default="0,0,0", metavar="P,R,H",
                     help="opencode --lista y memoria --fase tasas: beta plana por "
                          "tramo (por defecto 0,0,0: sin empujon; 1,1,2 repite las "
@@ -4644,8 +4718,8 @@ def main() -> None:
                          "beta * (1 + g)) en los tres tramos")
     ap.add_argument("--beta-pares", type=float,
                     help="memoria --fase tasas (0 por defecto) y --fase alternar --que "
-                         "pares (2 por defecto), y opencode con --lista (0 por "
-                         "defecto): beta_pares en los tres tramos")
+                         "pares (2 por defecto), y opencode, subir y empujon con "
+                         "--lista (0 por defecto): beta_pares en los tres tramos")
     ap.add_argument("--memoria", type=int, default=0, metavar="N",
                     help="subir: con la memoria corta, ventana de N tokens (32 a "
                          "2048; Q4_VIVO_MEMORIA y Q4_VIVO_MEMORIA_N del compose)")
@@ -4725,9 +4799,11 @@ def main() -> None:
         fn = {"subir": subir, "seguir": seguir, "bajar": bajar, "comprobar": comprobar,
               "carga": carga, "opencode": opencode, "actuadores": actuadores,
               "clave": modo_clave, "cortar": modo_cortar,
-              "memoria": modo_memoria, "tau": modo_tau}[a.modo]
+              "memoria": modo_memoria, "tau": modo_tau,
+              "empujon": modo_empujon}[a.modo]
         # todo modo que manda pedidos al engine mide: marca MIDIENDO mientras dura
-        if a.modo in ("subir", "seguir", "bajar", "clave", "cortar", "tau"):
+        if a.modo in ("subir", "seguir", "bajar", "clave", "cortar", "tau",
+                      "empujon"):
             fn(a, p)
         else:
             with Midiendo(a.modo, p):
