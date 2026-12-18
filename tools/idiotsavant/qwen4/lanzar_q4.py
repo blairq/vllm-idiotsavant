@@ -292,6 +292,10 @@ HERRAMIENTAS: dict[str, Herramienta] = {
     "vivo_corrector_ablacion": Herramienta("vivo/corrector_ablacion.py", False,
                                            "borrador vivo: ablacion por senal de la "
                                            "capa correctora sobre una captura (CPU)"),
+    "vivo_cabeza_i8": Herramienta("vivo/cabeza_i8_entrenar.py", False,
+                                  "borrador vivo: entrenador de la capa int8 de la "
+                                  "cabeza del borrador sobre una captura con xq "
+                                  "(CPU; exporta enteros)"),
 }
 
 
