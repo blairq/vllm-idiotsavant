@@ -455,11 +455,15 @@ def ablacion(a, salida: pathlib.Path) -> dict:
 # real y (el emitido en j). g por candidato sale de tablas por valor (hash del id o
 # del par de ids, en cero al arrancar) y entra como hoy: pares + tau T clip(g, -G, G).
 # Sin entradas de posicion ni de tramo ni de puesto entre los 16. La capa de 6 de hoy
-# (las 6 senales leidas por nombre de capturas v4, v5 o v6) es la referencia. R6 suma
-# ``tok1``/``tok2``: el primer y el segundo token por la log p del Qwen4 en la fila
-# de la cadena i = ns + j del paso anterior (i < nb). ``NO_HAY``: id reservado.
+# (las 6 senales leidas por nombre de capturas v3, v4, v5 o v6) es la referencia.
+# R6 suma ``tok1``/``tok2``: el primer y el segundo token por la log p del Qwen4 en la
+# fila de la cadena i = ns + j del paso anterior (i < nb). ``NO_HAY``: id reservado.
 SEIS_ORDEN = ("lq_sin", "par", "largo", "sig_qmax", "sig_ent", "sig_lse")
-NOMBRES_VERSION = {4: SEIS_ORDEN, 5: (*SEIS_ORDEN, "copia", "copia_hay"),
+# v3: las 17 de antes de la v4 (638d0c4471^), de donde salen las 6 por nombre
+NOMBRES_V3 = ("lq_sin", "en_lista", "veces", "lejania", "qwen", "suc", "lista_lq",
+              "lista_masa", "lista_lmasa", "par", "largo", "veces_par", "sig_qmax",
+              "sig_ent", "sig_lse", "sig_n", "sig_hay")
+NOMBRES_VERSION = {3: NOMBRES_V3, 4: SEIS_ORDEN, 5: (*SEIS_ORDEN, "copia", "copia_hay"),
                    6: tuple(FMT.SENALES_VIVO)}
 VOCAB = 248320           # vocabulario del Qwen4
 NO_HAY = VOCAB           # id reservado: sin dato
