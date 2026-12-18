@@ -127,6 +127,10 @@ def _cargar_formato():
     """El modulo compartido con el engine (unico lugar del import). Se carga por
     ruta para no arrastrar el paquete ``vllm`` entero."""
     ruta = RAIZ_REPO / "vllm" / "idiotsavant" / "vivo" / "corrector_formato.py"
+    if not ruta.is_file():
+        vspec = importlib.util.find_spec("vllm")
+        if vspec and vspec.submodule_search_locations:
+            ruta = pathlib.Path(vspec.submodule_search_locations[0]) / "idiotsavant" / "vivo" / "corrector_formato.py"
     spec = importlib.util.spec_from_file_location("corrector_formato", ruta)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

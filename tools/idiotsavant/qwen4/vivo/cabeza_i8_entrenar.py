@@ -63,10 +63,15 @@ RAIZ_REPO = pathlib.Path(__file__).resolve().parents[4]
 def _cargar_modulo(nombre: str):
     """Un modulo de ``vllm/idiotsavant/vivo`` de ESTE arbol, por ruta (como
     ``corrector_vivo._cargar_formato``): el ``vllm`` instalado en el entorno puede
-    ser el de otro arbol y no se arrastra el paquete entero."""
+    ser el de otro arbol y no se arrastra el paquete entero. Si se corre desde la
+    imagen Docker instalada (``/opt/vllm-idiotsavant``), cae a ``site-packages``."""
     import importlib.util
 
     ruta = RAIZ_REPO / "vllm" / "idiotsavant" / "vivo" / f"{nombre}.py"
+    if not ruta.is_file():
+        vspec = importlib.util.find_spec("vllm")
+        if vspec and vspec.submodule_search_locations:
+            ruta = pathlib.Path(vspec.submodule_search_locations[0]) / "idiotsavant" / "vivo" / f"{nombre}.py"
     spec = importlib.util.spec_from_file_location(nombre, ruta)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

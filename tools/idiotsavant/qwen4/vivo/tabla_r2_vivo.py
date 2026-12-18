@@ -63,10 +63,15 @@ RAIZ_REPO = pathlib.Path(__file__).resolve().parents[4]
 
 
 def _cargar_modulo(nombre: str):
-    """Un modulo de ``vllm/idiotsavant/vivo`` de ESTE arbol, por ruta."""
+    """Un modulo de ``vllm/idiotsavant/vivo`` de ESTE arbol, por ruta (con fallback
+    a ``site-packages`` cuando corre dentro de la imagen Docker instalada)."""
     import importlib.util
 
     ruta = RAIZ_REPO / "vllm" / "idiotsavant" / "vivo" / f"{nombre}.py"
+    if not ruta.is_file():
+        vspec = importlib.util.find_spec("vllm")
+        if vspec and vspec.submodule_search_locations:
+            ruta = pathlib.Path(vspec.submodule_search_locations[0]) / "idiotsavant" / "vivo" / f"{nombre}.py"
     spec = importlib.util.spec_from_file_location(nombre, ruta)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

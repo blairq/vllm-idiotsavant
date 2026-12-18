@@ -22,9 +22,9 @@ services:
   vllm-server:
     image: ${VLLM_IDIOTSAVANT_IMAGE:-ghcr.io/blairq/vllm-idiotsavant:latest}
     container_name: vllm-idiotsavant-27b
-    # No swap. 26 GB covers the 8 GiB RAM KV tier (L2); the host needs ~32 GB of RAM.
-    mem_limit: ${MEM_LIMIT:-26g}
-    memswap_limit: ${MEM_LIMIT:-26g}
+    # No swap. 32 GB covers the 8 GiB RAM KV tier (L2) plus the live drafter trainers (CPU).
+    mem_limit: ${MEM_LIMIT:-32g}
+    memswap_limit: ${MEM_LIMIT:-32g}
     ports:
       - "${PORT:-8000}:8320"
     volumes:
@@ -60,6 +60,26 @@ services:
       - VLLM_API_KEY=${VLLM_API_KEY:-idiotsavantftw}   # default key if .env does not set one
       - VLLM_ADMIN_API_KEY=${VLLM_ADMIN_API_KEY:-}   # admin routes; empty = VLLM_API_KEY
       - HF_TOKEN=${HF_TOKEN:-}
+      # Live drafter adaptation (cabeza_i8 h_target + shared Tabla R2 2^20; circular 0.5 GB disk cap).
+      # Set VIVO=0 in .env to disable.
+      - VLLM_Q4_VIVO=${VIVO:-1}
+      - VLLM_Q4_VIVO_DIR=/root/.cache/vllm/idiotsavant/vivo_27b/corridas
+      - VLLM_Q4_VIVO_CAPTURA=0
+      - VLLM_Q4_VIVO_CONTROL=0
+      - VLLM_Q4_VIVO_MEMORIA_N=512
+      - VLLM_Q4_VIVO_PARES_N=0
+      - VLLM_Q4_VIVO_CORRECTOR=1
+      - VLLM_Q4_VIVO_CORRECTOR_OCULTA=64
+      - VLLM_Q4_VIVO_CORRECTOR_ESTADO=0
+      - VLLM_Q4_VIVO_CORRECTOR_DIR=/root/.cache/vllm/idiotsavant/vivo_27b/corrector_vivo
+      - VLLM_Q4_VIVO_CORRECTOR_DISCO_GB=${VIVO_DISK_GB:-0.5}
+      - VLLM_Q4_VIVO_COPIA=0
+      - VLLM_Q4_VIVO_CABEZA=${VIVO_CABEZA:-1}
+      - VLLM_Q4_VIVO_TABLA=${VIVO_TABLA:-1}
+      - VLLM_Q4_VIVO_TABLA_BITS=20
+      - VLLM_Q4_BORRADOR_PENAL=1
+      - VLLM_Q4_BORRADOR_FILTROS=1
+      - VLLM_Q4_VIVO_ENTRENADORES=${VIVO_TRAINERS:-1}
     # Healthy means it actually generates, not just that /health answers.
     healthcheck:
       test:
@@ -87,6 +107,35 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    entrypoint:
+      - bash
+      - -lc
+      - |
+        set -e
+        VIVO_ROOT="/root/.cache/vllm/idiotsavant/vivo_27b"
+        TOOLS="/opt/vllm-idiotsavant/tools/idiotsavant/qwen4/vivo"
+        TS=$$(date +%Y%m%d-%H%M%S)
+        if [ "$${VLLM_Q4_VIVO:-1}" != "0" ] && [ "$${VLLM_Q4_VIVO_ENTRENADORES:-1}" != "0" ] && [ "$${VLLM_Q4_VIVO_CABEZA:-0}" != "0" ]; then
+          CAB_DIR="$$VIVO_ROOT/cabeza_i8_vivo"
+          mkdir -p "$$CAB_DIR"
+          nohup python3 "$$TOOLS/cabeza_i8_vivo.py" \
+            --servidor http://127.0.0.1:8320 --minutos 0 --hilos 4 --cada 6000 --prioridad 15 \
+            --dispositivo cpu --modo-objetivo h_target \
+            --salida "$$CAB_DIR/$$TS" \
+            >"$$CAB_DIR/live.log" 2>&1 </dev/null &
+          echo "borrador-vivo-27b: cabeza_i8_vivo started (PID $$!, log $$CAB_DIR/live.log)"
+        fi
+        if [ "$${VLLM_Q4_VIVO:-1}" != "0" ] && [ "$${VLLM_Q4_VIVO_ENTRENADORES:-1}" != "0" ] && [ "$${VLLM_Q4_VIVO_TABLA:-0}" != "0" ]; then
+          SAL_DIR="$$VIVO_ROOT/tabla_r2_vivo"
+          mkdir -p "$$SAL_DIR"
+          nohup python3 "$$TOOLS/tabla_r2_vivo.py" \
+            --servidor http://127.0.0.1:8320 --minutos 0 --hilos 4 --bits "$${VLLM_Q4_VIVO_TABLA_BITS:-20}" \
+            --salida "$$SAL_DIR/$$TS" \
+            >"$$SAL_DIR/live.log" 2>&1 </dev/null &
+          echo "borrador-vivo-27b: tabla_r2_vivo started (PID $$!, log $$SAL_DIR/live.log)"
+        fi
+        exec vllm serve "$$@"
+      - --
     command:
       - ${MODEL:-BlairQ/qwen3.8_27b_idiotSavant_sm_86}   # downloaded on first start into MODELS_DIR
       - --served-model-name
@@ -146,9 +195,9 @@ services:
       - --kv-transfer-config
       - '{"kv_connector": "OffloadingConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"spec_name": "TieringOffloadingSpec", "cpu_bytes_to_use": ${KV_RAM_BYTES:-8589934592}, "eviction_policy": "arc", "store_threshold": 1, "secondary_tiers": [], "agents": ["coach", "primary", "primary_low", "primary_high", "primary_nothink", "planner", "planner_nothink", "coder", "verifier", "utility", "explorer", "vision", "art"]}}'
       - --enable-prefix-caching
-      # Sparse GDN state checkpoints in the prefix cache (one every 16 blocks plus each prompt's end).
+      # Sparse GDN state checkpoints in the prefix cache (multiple of 864 for K=7).
       - --prefix-cache-retention-interval
-      - "14080"
+      - "13824"
       - --enable-chunked-prefill
       - --max-num-batched-tokens
       - "8192"
@@ -182,17 +231,19 @@ services:
       - "32"
       - "36"
       - "40"
+      - "48"
+      - "56"
+      - "64"
       - --async-scheduling
       - --scheduling-policy
       - priority
-      # DFlash2 drafter tuned for this model, K=8:
-      #   tree_drafting        8-node tree instead of a chain
-      #   draft_vocab_size     drafts over the 64k most frequent tokens
+      # DFlash2 drafter tuned for this model, dynamic K=7 (1-4 reqs, tree) / K=4 (5-11 reqs):
+      #   tree_drafting        7-node tree instead of a chain (with tree-aware penalties)
       #   draft_residual_scale keeps the drafter's residual stream within fp16
       # DCOCO corrector: DRAFT_MODEL=BlairQ/qwen3.8_27b_idiotSavant_sm_86_dflash2_dcoco picks it up on its own
       # (the checkpoint ships the head); add "dcoco":false to drop it, "dcoco":true to require it.
       - --speculative-config
-      - '{"method":"dflash","model":"${DRAFT_MODEL:-BlairQ/qwen3.8_27b_idiotSavant_sm_86_dflash2}","num_speculative_tokens":8,"tree_drafting":true,"draft_vocab_size":65536,"draft_residual_scale":32}'
+      - '{"method":"dflash","model":"${DRAFT_MODEL:-BlairQ/qwen3.8_27b_idiotSavant_sm_86_dflash2}","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,4,7],[5,11,4]],"tree_drafting":true,"draft_residual_scale":32,"draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
       - --host
       - "0.0.0.0"
       - --port
