@@ -1098,7 +1098,8 @@ def test_contadores_copia_fila_91():
     que viene que lee la capa: ``cont``, ``lc``), nunca en los tokens, lo muestreado
     ni la propuesta, y el borrador no los nombra; el Vivo los instala solo con la
     opcion, en todos los rangos (las senales de la capa son las mismas en los dos),
-    con las lineas del registro solo en el principal."""
+    con el bloque de lineas del registro solo en el principal; cada rango publica
+    su control en ``/vivo/estado`` y ``subir``/``carga`` lo comparan."""
     envs = (RAIZ / "vllm" / "envs.py").read_text()
     assert ('"VLLM_Q4_VIVO_COPIA": lambda: os.getenv("VLLM_Q4_VIVO_COPIA", "0")\n'
             '    not in ("", "0"),' in envs)
@@ -1107,7 +1108,7 @@ def test_contadores_copia_fila_91():
     destinos = re.findall(r"tl\.(?:store|atomic_\w+)\(\s*(\w+)", ker)
     assert destinos and set(destinos) <= {"tabla_ptr", "ultimo_ptr", "base",
                                           "cuenta_ptr", "pasos_ptr", "glob_ptr", "b",
-                                          "cont_ptr", "lc_ptr"}
+                                          "cont_ptr", "lc_ptr", "capa_ptr"}
     assert re.findall(r"\bbase = (\w+)", ker) == ["anillo_ptr"] * len(
         re.findall(r"\bbase = ", ker))
     assert "b = cel_ptr" in _cuerpo(ker, "_contar")
@@ -1117,7 +1118,11 @@ def test_contadores_copia_fila_91():
         assert not re.search(r"\bcopia\b|VIVO_COPIA", f.read_text()), f
     ctl = (viv / "control.py").read_text()
     assert "if opciones.copia():" in ctl
-    assert "informar=self.principal" in ctl
+    assert "copia.instalar(max_num_reqs, P, device, rango=self.rango)" in ctl
+    # cada rango publica su control y vivo_engine los compara
+    assert '"copia": self.copia.control() if self.copia is not None else None' in ctl
+    ve = (RAIZ / "tools" / "idiotsavant" / "qwen4" / "vivo_engine.py").read_text()
+    assert ve.count("filas_copia_rangos(http(") == 2
     assert "copia=self.copia" in ctl
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 91 |")]
     assert fila and "desactivada por defecto" in fila[0] and "desfases 0" in fila[0]

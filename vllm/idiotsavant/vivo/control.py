@@ -256,14 +256,14 @@ class Vivo:
         self.mem = (memoria.Memoria(max_num_reqs, P, n_mem, device,
                                     pares=opciones.pares()) if n_mem else None)
         # copia (VLLM_Q4_VIVO_COPIA): contadores y las senales copia y copia_hay de
-        # la capa; en todos los rangos (las senales tienen que ser las mismas), las
-        # lineas del registro solo en el principal
+        # la capa; en todos los rangos (las senales tienen que ser las mismas); el
+        # bloque de lineas del registro solo en el principal, la linea de control
+        # (``rango R ...``) y ``copia`` de ``/vivo/estado`` en todos
         self.copia = None
         if opciones.copia():
             from vllm.idiotsavant.vivo import copia
 
-            self.copia = copia.instalar(max_num_reqs, P, device,
-                                        informar=self.principal)
+            self.copia = copia.instalar(max_num_reqs, P, device, rango=self.rango)
         # capa correctora (VLLM_Q4_VIVO_CORRECTOR; pide la memoria y la copia)
         cfg_corr = opciones.corrector()
         self.corr = None
@@ -1366,6 +1366,9 @@ class Vivo:
             "tau_instalada": _tau_instalada() if self.spec is not None else False,
             "memoria": self.mem.resumen() if self.mem is not None else None,
             "corrector": self.corr.resumen() if self.corr is not None else None,
+            # la copia de este rango (None sin VLLM_Q4_VIVO_COPIA): lo que
+            # ``vivo_engine`` compara entre rangos (``copia.CAMPOS_CONTROL``)
+            "copia": self.copia.control() if self.copia is not None else None,
             "tope_norma": opciones.tope_norma(),
             "pasos": self.paso,
             "planificacion": "asincrona" if self.asincrono else "sincrona",

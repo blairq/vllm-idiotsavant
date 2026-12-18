@@ -65,6 +65,7 @@ FNV_0, FNV_P, MEZ, M31 = 0x2545F491, 16777619, 0x2C1B3C6D, 0x7FFFFFFF
 ORIGENES = ("prompt", "emitido")
 CEL = ("copias", "m", "a", "m_mayor", "ganancia")
 GLOB = ("colisiones", "pisadas", "cortadas", "desfases")
+CAPA = ("filas", "con_copia", "suma_lc")
 NT = len(opciones.TRAMOS)
 
 
@@ -96,11 +97,13 @@ def evaluar(tok_en, q: int, p: int, lc: int, disp: int) -> tuple[int, bool]:
 class Copia:
     def __init__(self, max_num_reqs: int, P: int, device: torch.device,
                  bits: int = BITS, kernels: bool | None = None,
-                 informar: bool = True) -> None:
+                 rango: int = 0) -> None:
         if not 1 <= P <= LMAX:
             raise ValueError(f"VLLM_Q4_VIVO_COPIA: posiciones {P} (van de 1 a {LMAX})")
         self.P = P
-        self.informar = informar
+        # el bloque entero de lineas, solo el principal; la de control, todos
+        self.rango = int(rango)
+        self.informar = self.rango == 0
         self.device = torch.device(device)
         self.tab = 1 << bits
         self.kernels = (self.device.type == "cuda") if kernels is None else kernels
@@ -121,6 +124,9 @@ class Copia:
         # fila de sobra, como las tablas de la capa: siempre sin copia)
         self.cont = torch.full((n + 1, P), -1, **i32)
         self.lc = torch.zeros(n + 1, **i32)
+        # suma de control de lo que queda para la capa (CAPA): filas que pasaron
+        # por el paso 4, cuantas con copia y la suma de lc; igual en los rangos
+        self.capa = torch.zeros(len(CAPA), **i64)
         self._nb_cero = torch.zeros(n, **i32)
         self._nb_pool = None
         if self.device.type == "cuda":
@@ -163,13 +169,15 @@ class Copia:
                 idx, smp, smp.stride(0), ns, nb_t, tok, tok.stride(0), self.tabla,
                 total, self.ultimo, self.prompt, tramo_req, self.anillo,
                 self.cuenta, self.pasos, self.cel, self.glob, self.cont, self.lc,
-                self.P, int(smp.shape[1]), TAB=self.tab, LMAX=LMAX)
+                self.capa, self.P, int(smp.shape[1]), TAB=self.tab, LMAX=LMAX)
         else:
             self._paso_ref(idx, smp, ns, nb_t, tok, total, tramo_req)
         self.llamadas += 1
-        if self.informar and self.llamadas % INFORME == 0:
-            for x in self.lineas():
-                log.warning("[Q4 VIVO COPIA] %s", x)
+        if self.llamadas % INFORME == 0:
+            if self.informar:
+                for x in self.lineas():
+                    log.warning("[Q4 VIVO COPIA] %s", x)
+            log.warning("[Q4 VIVO COPIA] %s", linea_control(self.control()))
 
     def quitar(self, r: int) -> None:
         """El pedido de la ranura ``r`` termino o se desalojo: cierra lo abierto con
@@ -320,6 +328,9 @@ class Copia:
                     self.cont[r, :lc] = torch.tensor(
                         [tok_en(pe + 1 + o) for o in range(lc)], dtype=torch.int32)
                     self.lc[r] = lc
+            self.capa[0] += 1
+            self.capa[1] += int(self.lc[r]) > 0
+            self.capa[2] += int(self.lc[r])
 
     def _cerrar_ref(self, r: int) -> None:
         L = int(self.total[r])
@@ -354,6 +365,16 @@ class Copia:
             "ms_max": max(ms) if ms else None,
         }
 
+    def control(self) -> dict:
+        """Lo que tiene que ser igual en todos los rangos (sincroniza): llamadas,
+        pasos con borrador, desfases y la suma de control de lo que queda para la
+        capa (``CAPA``). Va en ``/vivo/estado`` (``copia`` de cada rango) y en la
+        linea ``rango R ...``."""
+        capa = dict(zip(CAPA, self.capa.tolist()))
+        return {"rango": self.rango, "llamadas": self.llamadas,
+                "pasos": int(self.pasos[:, 0].sum().item()),
+                "desfases": int(self.glob[GLOB.index("desfases")].item()), **capa}
+
     def lineas(self) -> list[str]:
         c = self.cuentas()
         g = c["glob"]
@@ -378,10 +399,21 @@ class Copia:
         return out
 
 
+CAMPOS_CONTROL = ("llamadas", "pasos", "desfases", *CAPA)
+
+
+def linea_control(c: dict) -> str:
+    """La linea de control de un rango (``vivo_engine`` la compara entre rangos)."""
+    return (f"rango {c['rango']} llamadas {c['llamadas']}: pasos {c['pasos']}, "
+            f"desfases {c['desfases']}, para la capa filas {c['filas']} con copia "
+            f"{c['con_copia']} suma lc {c['suma_lc']}")
+
+
 def instalar(max_num_reqs: int, P: int, device: torch.device,
-             informar: bool = True) -> Copia:
-    c = Copia(max_num_reqs, P, device, informar=informar)
-    if informar:
+             rango: int = 0) -> Copia:
+    c = Copia(max_num_reqs, P, device, rango=rango)
+    log.warning("[Q4 VIVO COPIA] rango %d: instalada", c.rango)
+    if c.informar:
         log.warning("[Q4 VIVO COPIA] instalada: tabla de %d lugares por ranura "
                     "(%d ranuras, %.1f MiB), ventana %d, %d posiciones; cuenta y "
                     "deja la copia del paso que viene (senales de la capa)",

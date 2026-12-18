@@ -82,6 +82,12 @@ def test_copy_left_for_the_layer_on_gpu():
     c = T.nueva(True, DEV)
     got2 = T.caso_continuacion_cortada(c, DEV)
     assert got2 == T.CONTINUACION_CORTADA, got2
+    # the control sum the ranks compare (``vivo_engine`` row ``copia rangos``)
+    ref = T.nueva(False)
+    T.caso_continuacion_cortada(ref)
+    assert c.control() == ref.control()
+    assert {k: c.control()[k] for k in ("filas", "con_copia", "suma_lc")} == {
+        "filas": 2, "con_copia": 1, "suma_lc": 3}
     print(f"copia para la capa: prompt {got}; cortada en el ancla {got2}")
 
 

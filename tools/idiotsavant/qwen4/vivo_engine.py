@@ -477,6 +477,14 @@ def subir(a: argparse.Namespace, p: Panel) -> None:
              f"({'con' if copia else 'sin'} los contadores pedidos)")
     if instalada != copia:
         raise SystemExit("los contadores de la copia no quedaron como se pidio")
+    if copia or a.corrector:
+        # la copia en cada rango (la capa lee la misma en todos): corte si falta
+        # en alguno, si no coinciden o si hay desfases
+        ok_r, fila_r = filas_copia_rangos(http("/vivo/estado", clave()), copia,
+                                          exigir_datos=False)
+        p.anotar(fila_r)
+        if not ok_r:
+            raise SystemExit("la copia no quedo igual en todos los rangos")
     if getattr(a, "lista", None):
         poner_empujon(p, k=clave(), a=a, motivo="vivo_engine subir")
 
@@ -897,7 +905,15 @@ def carga(a: argparse.Namespace, p: Panel) -> None:
     malos += not anotar_arbol(p)
     if con_arbol:
         malos += not resumen_arbol(p, k)
-    malos += not anotar_copia(p, registro_contenedor())
+    registro = registro_contenedor()
+    malos += not anotar_copia(p, registro)
+    # la copia de la capa, la misma en todos los rangos (despues de la carga, con
+    # verificaciones en todos)
+    ok_r, fila_r = filas_copia_rangos(http("/vivo/estado", k),
+                                      "[Q4 VIVO COPIA] instalada" in registro,
+                                      exigir_datos=True)
+    p.anotar(fila_r)
+    malos += not ok_r
     if malos:
         raise SystemExit(f"{malos} pedidos o filas MAL")
 
@@ -911,7 +927,9 @@ def filas_copia(texto: str) -> tuple[bool, list[str]]:
     las perdidas por colision de las buscadas, la de la carga del prompt y una por
     tramo y origen). MAL si ``pisadas`` o ``desfases`` no son 0. Sin la linea
     ``instalada``: ok y nada; instalada y sin bloque, MAL."""
-    lineas = [x for x in _COPIA.findall(texto) if not x.startswith("instalada")]
+    # las de control de cada rango (``rango R ...``) van por ``filas_copia_rangos``
+    lineas = [x for x in _COPIA.findall(texto)
+              if not x.startswith(("instalada", "rango "))]
     if "[Q4 VIVO COPIA] instalada" not in texto:
         return True, []
     generales = [i for i, x in enumerate(lineas) if x.startswith("pasos ")]
@@ -927,6 +945,47 @@ def filas_copia(texto: str) -> tuple[bool, list[str]]:
     filas = [f"vivo copia   {'ok ' if ok else 'MAL'} {g}"]
     filas += [f"vivo copia   {x}" for x in bloque[1:]]
     return ok, filas
+
+
+COPIA_CONTROL = ("llamadas", "pasos", "desfases", "filas", "con_copia", "suma_lc")
+
+
+def filas_copia_rangos(est: dict, pedida: bool, exigir_datos: bool
+                       ) -> tuple[bool, str]:
+    """(ok, fila) de la copia de cada rango en ``/vivo/estado`` (``rangos[i]
+    ["copia"]``, ``copia.Copia.control``): la copia de la capa (version 5) tiene
+    que ser la misma en todos los rangos. MAL si se pidio (``pedida``) o la capa
+    esta prendida y algun rango no la tiene, si los rangos no coinciden en
+    ``COPIA_CONTROL`` (llamadas, pasos, desfases y la suma de control de lo que
+    queda para la capa: filas, con copia, suma de lc), si algun rango tiene
+    desfases o, con ``exigir_datos``, si alguno no recibio verificaciones."""
+    rangos = est.get("rangos") or []
+    capa = est.get("corrector") is not None
+    copias = [(r.get("rango"), r.get("copia")) for r in rangos]
+    con = [(i, c) for i, c in copias if c is not None]
+    if not con:
+        if pedida or capa:
+            return False, ("copia rangos MAL ningun rango tiene la copia"
+                           + (" y la capa esta prendida" if capa else ""))
+        return True, "copia rangos sin la copia (no pedida)"
+    sin = [i for i, c in copias if c is None]
+    if sin:
+        return False, f"copia rangos MAL sin la copia en el rango {sin}"
+    vals = [tuple(int(c.get(k, -1)) for k in COPIA_CONTROL) for _, c in con]
+    texto = "; ".join(f"rango {i}: " + " ".join(f"{k} {v}" for k, v in
+                                                 zip(COPIA_CONTROL, x))
+                      for (i, _), x in zip(con, vals))
+    if any(x != vals[0] for x in vals[1:]):
+        return False, f"copia rangos MAL los rangos no coinciden ({texto})"
+    d = dict(zip(COPIA_CONTROL, vals[0]))
+    if d["desfases"] != 0:
+        return False, f"copia rangos MAL desfases {d['desfases']} ({texto})"
+    if exigir_datos and d["llamadas"] == 0:
+        return False, "copia rangos MAL ningun rango recibio verificaciones"
+    return True, (f"copia rangos ok  {len(con)} rangos iguales: llamadas "
+                  f"{d['llamadas']}, pasos {d['pasos']}, desfases 0, para la capa "
+                  f"filas {d['filas']} con copia {d['con_copia']} suma lc "
+                  f"{d['suma_lc']}")
 
 
 def anotar_copia(p: Panel, texto: str) -> bool:

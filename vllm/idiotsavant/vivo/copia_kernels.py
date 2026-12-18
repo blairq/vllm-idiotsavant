@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Kernels de los contadores de la copia (``copia.py``; la referencia en torch esta
-alli). Fuera de los grafos, en el rango 0, sin sincronizar.
+alli). Fuera de los grafos, en todos los rangos, sin sincronizar.
 
 * ``copia_cargar_kernel``: las ventanas de 8 tokens del prompt de una ranura (las
   que terminan en 7 .. ``n`` - 1) a su tabla: lugar = ``_lugar(_plegar(ventana))``,
@@ -102,7 +102,8 @@ def copia_cargar_kernel(tok_ptr, stride_t, tabla_ptr, r, n, TAB: tl.constexpr,
 def copia_paso_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, nb_ptr, tok_ptr, stride_t,
                       tabla_ptr, total_ptr, ultimo_ptr, prompt_ptr, tramo_ptr,
                       anillo_ptr, cuenta_ptr, pasos_ptr, cel_ptr, glob_ptr, cont_ptr,
-                      lc_ptr, P, KMAX, TAB: tl.constexpr, LMAX: tl.constexpr):
+                      lc_ptr, capa_ptr, P, KMAX, TAB: tl.constexpr,
+                      LMAX: tl.constexpr):
     i = tl.program_id(0)
     r = tl.load(idx_ptr + i).to(tl.int64)
     ns = tl.load(ns_ptr + i).to(tl.int64)
@@ -207,6 +208,10 @@ def copia_paso_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, nb_ptr, tok_ptr, strid
         tl.store(cont_ptr + r * P + o4, tl.where(vale4, c4, -1).to(tl.int32),
                  mask=o4 < P)
         tl.store(lc_ptr + r, lc4.to(tl.int32))
+        # suma de control de lo que queda para la capa (igual en los rangos)
+        tl.atomic_add(capa_ptr, lc4 * 0 + 1)
+        tl.atomic_add(capa_ptr + 1, (lc4 > 0).to(tl.int64))
+        tl.atomic_add(capa_ptr + 2, lc4)
 
 
 @triton.jit(do_not_specialize=["stride_t", "r"])

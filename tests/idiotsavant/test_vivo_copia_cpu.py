@@ -121,7 +121,7 @@ def celda(c: C.Copia, tramo: int, origen: int) -> list[int]:
 def estado(c: C.Copia) -> dict[str, torch.Tensor]:
     return {k: getattr(c, k).cpu() for k in ("tabla", "ultimo", "prompt", "anillo",
                                              "cuenta", "pasos", "cel", "glob",
-                                             "cont", "lc")}
+                                             "cont", "lc", "capa")}
 
 
 def iguales(a: C.Copia, b: C.Copia) -> None:
@@ -347,6 +347,15 @@ def test_copy_left_for_the_layer(kernels):
     assert caso_continuacion_prompt(c) == CONTINUACION_PROMPT
     c = nueva(kernels)
     assert caso_continuacion_cortada(c) == CONTINUACION_CORTADA
+    # the control sum the ranks compare: 2 rows through step 4, 1 with a copy
+    # (lc 3); the new request has not been verified yet
+    ctl = c.control()
+    assert {k: ctl[k] for k in C.CAMPOS_CONTROL} == {
+        "llamadas": 2, "pasos": 2, "desfases": 0, "filas": 2, "con_copia": 1,
+        "suma_lc": 3}
+    assert C.linea_control(ctl) == (
+        "rango 0 llamadas 2: pasos 2, desfases 0, para la capa filas 2 con copia "
+        "1 suma lc 3")
 
 
 @pytest.mark.parametrize("semilla,bits,smp_dtype", [(0, 6, torch.int64),
@@ -387,6 +396,62 @@ def test_switch_off_by_default(monkeypatch):
     assert opciones.copia() is True
 
 
+def test_ranks_row_equal_ok_different_mal():
+    """``vivo_engine`` row ``copia rangos`` from ``/vivo/estado``: two ranks that ran
+    the same steps give the same control (ok); a rank whose copy did not get the
+    steps, a different control sum, desfases, a rank without the copy (with the
+    copy asked for or the layer on), or no verification at all when data is
+    required: MAL."""
+    import pathlib
+    import sys
+
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"
+                           / "idiotsavant" / "qwen4"))
+    import vivo_engine as ve
+
+    rangos = []
+    for r in range(2):
+        c = C.Copia(RANURAS, 7, torch.device("cpu"), kernels=False, rango=r)
+        caso_continuacion_cortada(c)
+        rangos.append({"rango": r, "copia": c.control()})
+    est = {"rangos": rangos, "corrector": {"uso": 1}}
+    ok, f = ve.filas_copia_rangos(est, True, exigir_datos=True)
+    assert ok and f.startswith("copia rangos ok  2 rangos iguales: llamadas 2"), f
+    assert "con copia 1 suma lc 3" in f
+
+    def con(cambio: dict, r: int = 1) -> dict:
+        rs = [dict(x, copia=dict(x["copia"])) for x in rangos]
+        rs[r]["copia"].update(cambio)
+        return {**est, "rangos": rs}
+
+    # rank 1 never verified (its copy got no data): every field differs
+    callado = C.Copia(RANURAS, 7, torch.device("cpu"), kernels=False, rango=1)
+    for e in (con(callado.control()), con({"suma_lc": 4}), con({"con_copia": 0}),
+              con({"pasos": 3}), con({"llamadas": 3})):
+        ok, f = ve.filas_copia_rangos(e, True, exigir_datos=False)
+        assert not ok and "no coinciden" in f, f
+    ok, f = ve.filas_copia_rangos(con({"desfases": 1}, 0), True, False)
+    assert not ok and "no coinciden" in f, f
+    both = con({"desfases": 1}, 0)
+    both["rangos"][1]["copia"]["desfases"] = 1
+    ok, f = ve.filas_copia_rangos(both, True, False)
+    assert not ok and "desfases 1" in f, f
+    sin = {**est, "rangos": [rangos[0], {"rango": 1, "copia": None}]}
+    ok, f = ve.filas_copia_rangos(sin, True, False)
+    assert not ok and "sin la copia en el rango [1]" in f, f
+    nada = {"rangos": [{"rango": 0, "copia": None}, {"rango": 1, "copia": None}],
+            "corrector": None}
+    assert ve.filas_copia_rangos(nada, False, False)[0]
+    assert not ve.filas_copia_rangos(nada, True, False)[0]
+    assert not ve.filas_copia_rangos({**nada, "corrector": {}}, False, False)[0]
+    cero = [{"rango": r, "copia": C.Copia(RANURAS, 7, torch.device("cpu"),
+                                          kernels=False, rango=r).control()}
+            for r in range(2)]
+    assert ve.filas_copia_rangos({"rangos": cero}, True, False)[0]
+    ok, f = ve.filas_copia_rangos({"rangos": cero}, True, True)
+    assert not ok and "ningun rango recibio" in f, f
+
+
 def test_log_lines_and_engine_rows():
     import pathlib
     import sys
@@ -405,9 +470,12 @@ def test_log_lines_and_engine_rows():
             "a 5") in lineas
     assert len(lineas) == 2 + 2 * len(opciones.TRAMOS)
     pre = "(EngineCore pid=1) WARNING 12-17 10:00:00 [copia.py:99] [Q4 VIVO COPIA] "
-    texto = (pre + "instalada: tabla\n" + pre + "pasos 1; perdidas por colision 0 de "
-             "0 (-); pisadas 0, cortadas 0, desfases 3\n"
-             + "".join(pre + x + "\n" for x in lineas))
+    # the control lines of every rank (``rango R ...``), interleaved with the
+    # block of rank 0, do not enter the block rows
+    ctl = pre + C.linea_control({**c.control(), "rango": 1}) + "\n"
+    texto = (pre + "rango 0: instalada\n" + pre + "instalada: tabla\n" + pre
+             + "pasos 1; perdidas por colision 0 de 0 (-); pisadas 0, cortadas 0, "
+             "desfases 3\n" + "".join(pre + x + "\n" + ctl for x in lineas))
     ok, filas = ve.filas_copia(texto)
     assert ok
     assert filas[0] == "vivo copia   ok  " + lineas[0]
