@@ -23,6 +23,7 @@ import os
 import pathlib
 import sys
 import threading
+import types
 
 import numpy as np
 import pytest
@@ -258,43 +259,44 @@ def test_partial_and_rotated_fragments_are_skipped(tmp_path):
 
 def test_signals_version1_rejected(tmp_path, capsys):
     """Signals of another version: a layer of version 1 (19 signals, with the rank
-    ones), 2 (``largo`` by the memory path) or 3 (17 signals, before the pruning to
-    6) is refused at load with the reason; a captured fragment of version 1 (19
-    signals, no version file), 2 (17 signals, no version file: written before
-    version 3) or 3 (17 signals, version file) is skipped by the trainer and
-    counted, with a row for the first one; no conversion. A fragment written now
-    carries the version file."""
+    ones), 2 (``largo`` by the memory path), 3 (17 signals, before the pruning to
+    6) or 4 (the 6, before the copy) is refused at load with the reason; a captured
+    fragment of version 1 (19 signals, no version file), 2 (17 signals, no version
+    file: written before version 3), 3 (17 signals, version file) or 4 (6 signals,
+    version file) is skipped by the trainer and counted, with a row for the first
+    one; no conversion. A fragment written now carries the version file."""
     from safetensors.numpy import save
 
-    assert FMT.SENALES_VERSION == 4 and FMT.D == 6 and FMT.ENTRADA == 16
+    assert FMT.SENALES_VERSION == 5 and FMT.D == 8 and FMT.ENTRADA == 18
     w = {k: np.asarray(v, np.float32) for k, v in FMT.cero(3).items()}
     w["W1"] = np.zeros((w["W1"].shape[0], 19 + FMT.NT + P), np.float32)
     meta = dict(FMT.metadatos(3, w["W1"].shape[0]), senales_version="1")
     with pytest.raises(ValueError, match="version de senales '1'"):
         FMT.leer_pesos(save(w, metadata=meta))
-    for ver in ("2", "3"):
+    for ver in ("2", "3", "4"):
         w = {k: np.asarray(v, np.float32) for k, v in FMT.cero(3).items()}
         meta = dict(FMT.metadatos(3, w["W1"].shape[0]), senales_version=ver)
         with pytest.raises(ValueError, match=f"version de senales '{ver}'"):
             FMT.leer_pesos(save(w, metadata=meta))
-    for i in range(4):
+    for i in range(5):
         FMT.escribir_fragmento(tmp_path, i + 1, _fragment(20, 2 + i, True, 10 * i))
-    assert (tmp_path / "000002" / FMT.SENALES_ARCHIVO).read_text().strip() == "4"
+    assert (tmp_path / "000002" / FMT.SENALES_ARCHIVO).read_text().strip() == "5"
     x = np.load(tmp_path / "000001" / "x.npy")
     for n, d_ in ((1, FMT.D_POR_VERSION[1]), (3, FMT.D_POR_VERSION[2]),
-                  (4, FMT.D_POR_VERSION[3])):
+                  (4, FMT.D_POR_VERSION[3]), (5, FMT.D_POR_VERSION[4])):
         np.save(tmp_path / f"{n:06d}" / "x.npy",
                 np.zeros((*x.shape[:3], d_), np.float16))
     (tmp_path / "000001" / FMT.SENALES_ARCHIVO).unlink()
     (tmp_path / "000003" / FMT.SENALES_ARCHIVO).unlink()
     (tmp_path / "000004" / FMT.SENALES_ARCHIVO).write_text("3\n")
-    for n, v in ((1, 1), (3, 2), (4, 3)):
+    (tmp_path / "000005" / FMT.SENALES_ARCHIVO).write_text("4\n")
+    for n, v in ((1, 1), (3, 2), (4, 3), (5, 4)):
         with pytest.raises(FMT.SenalesDeOtraVersion, match=f"version {v}"):
             FMT.leer_fragmento(tmp_path / f"{n:06d}")
     lec = CV.Lector(tmp_path)
     frs = lec.nuevos()
     assert [f["_numero"] for f in frs] == [2]
-    assert lec.salteados == 3 and lec.otra_version == 3
+    assert lec.salteados == 4 and lec.otra_version == 4
     fila = capsys.readouterr().out
     # one row, with the first skipped fragment (the others are counted)
     assert fila.count("fragmento salteado") == 1 and "version 1" in fila
@@ -562,7 +564,11 @@ class _RealEngine:
         mem = Memoria(4, P, 64, torch.device("cpu"), pares=256)
         cfg = {"tope": 3.0, "largo_n": 64, "disco_gb": 1.0, "oculta": 64,
                "estado": estado}
-        self.corr = Corrector(4, P, torch.device("cpu"), cfg, mem, False, H)
+        copia = types.SimpleNamespace(
+            cont=torch.full((5, P), -1, dtype=torch.int32),
+            lc=torch.zeros(5, dtype=torch.int32))
+        self.corr = Corrector(4, P, torch.device("cpu"), cfg, mem, False, H,
+                              copia=copia)
         self.respuestas: list[tuple[int, dict]] = []
         eng = self
 
@@ -2208,7 +2214,7 @@ def test_ablation_runs_on_a_capture(tmp_path, capsys):
     assert v["a"]["aceptacion"] > v["0"]["aceptacion"]
     assert v["0"]["distinto"] == 0.0 and v["0"]["acierta_variante"] is None
     for clave in ("a", "b", "c", "d", "e", "f", "j", "k", "l", "m", "n", "o", "p",
-                  "q", "r", "0", "g", "h x2", "h x4", "h x8", "i tau 0.5",
+                  "q", "r", "s", "0", "g", "h x2", "h x4", "h x8", "i tau 0.5",
                   "i tau 0.7", "servida"):
         assert f"fila corrector_ablacion ({clave}) " in out, clave
     assert ("fila corrector_ablacion control (a) reentrenada desde cero contra la "

@@ -561,10 +561,12 @@ def test_senales_sin_puesto_entre_los_16():
 
     nombres = list(F.SENALES_VIVO)
     # version 4 (17-12, poda aprobada por el dueno): las 6 senales con peso;
-    # ``largo`` sigue con el contexto de la version 3
-    assert nombres == ["lq_sin", "par", "largo", "sig_qmax", "sig_ent", "sig_lse"]
-    assert len(nombres) == F.D == 6 and F.ENTRADA == 16
-    assert F.SENALES_VERSION == 4 and F.D_POR_VERSION[3] != F.D
+    # ``largo`` sigue con el contexto de la version 3. Version 5 (18-12): y la
+    # copia con tokens literales (``copia``, ``copia_hay``)
+    assert nombres == ["lq_sin", "par", "largo", "sig_qmax", "sig_ent", "sig_lse",
+                       "copia", "copia_hay"]
+    assert len(nombres) == F.D == 8 and F.ENTRADA == 18
+    assert F.SENALES_VERSION == 5 and F.D_POR_VERSION[4] != F.D
     assert not hasattr(F, "CAMINO") and "solo p" in F.CONTEXTO_LARGO
     assert not [x for x in nombres if re.search(r"pri|puesto|rank|orden", x)]
     viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
@@ -1056,17 +1058,21 @@ def test_arbol_presupuesto_fila_89():
 
 def test_poda_a_seis_senales_fila_90():
     """Fila 90 (17-12): la capa correctora con las 6 senales con peso (version 4,
-    entrada 16), detras de ``VLLM_Q4_VIVO_CORRECTOR`` (desactivada por defecto). Los
-    kernels de senales no leen lo sacado (veces, correcciones, sucesores, sig_n,
-    sig_hay; 4 filas de ``senales_pos_kernel`` a ``senales_prev_kernel``) y la
+    entrada 16; la 5, del 18-12, suma detras la copia: 8 senales, entrada 18),
+    detras de ``VLLM_Q4_VIVO_CORRECTOR`` (desactivada por defecto). Los kernels
+    de senales no leen lo sacado (veces, correcciones, sucesores, sig_n, sig_hay;
+    4 filas de ``senales_pos_kernel`` a ``senales_prev_kernel``) y la
     captura del arbol no lleva la fila de la hoja salvo ``lp_hoja``."""
     sys.path.insert(0, str(RAIZ))
     from vllm.idiotsavant.vivo import corrector_formato as F
 
-    assert F.SENALES_VIVO == ("lq_sin", "par", "largo", "sig_qmax", "sig_ent",
-                              "sig_lse")
-    assert F.SENALES_VERSION == 4 and F.D_POR_VERSION[4] == F.D == 6
-    assert F.ENTRADA == 16 and set(F.NORMALIZACION) == set(F.SENALES_VIVO)
+    # las 6 de la poda siguen primero; la version 5 (18-12) suma la copia detras
+    assert F.SENALES_VIVO[:6] == ("lq_sin", "par", "largo", "sig_qmax", "sig_ent",
+                                  "sig_lse")
+    assert F.SENALES_VIVO[6:] == ("copia", "copia_hay")
+    assert F.D_POR_VERSION[4] == 6 and F.SENALES_VERSION == 5
+    assert F.D_POR_VERSION[5] == F.D == 8 and F.ENTRADA == 18
+    assert set(F.NORMALIZACION) == set(F.SENALES_VIVO)
     assert not {"s_hoja", "x_hoja", "g_hoja"} & set(F.CAMPOS_ARBOL)
     viv = RAIZ / "vllm" / "idiotsavant" / "vivo"
     ker = (viv / "corrector_kernels.py").read_text()
@@ -1088,8 +1094,11 @@ def test_poda_a_seis_senales_fila_90():
 def test_contadores_copia_fila_91():
     """Fila 91 (17-12): los contadores de la copia, desactivados por defecto, solo
     cuentan: los kernels escriben solo en sus propios bufferes (tabla, anillo,
-    cuentas, ultimo token), nunca en los tokens, lo muestreado ni la propuesta, y el
-    borrador no los nombra; el Vivo los instala solo con la opcion y en el rango 0."""
+    cuentas, ultimo token y, desde la version 5 de las senales, la copia del paso
+    que viene que lee la capa: ``cont``, ``lc``), nunca en los tokens, lo muestreado
+    ni la propuesta, y el borrador no los nombra; el Vivo los instala solo con la
+    opcion, en todos los rangos (las senales de la capa son las mismas en los dos),
+    con las lineas del registro solo en el principal."""
     envs = (RAIZ / "vllm" / "envs.py").read_text()
     assert ('"VLLM_Q4_VIVO_COPIA": lambda: os.getenv("VLLM_Q4_VIVO_COPIA", "0")\n'
             '    not in ("", "0"),' in envs)
@@ -1097,7 +1106,8 @@ def test_contadores_copia_fila_91():
     ker = (viv / "copia_kernels.py").read_text()
     destinos = re.findall(r"tl\.(?:store|atomic_\w+)\(\s*(\w+)", ker)
     assert destinos and set(destinos) <= {"tabla_ptr", "ultimo_ptr", "base",
-                                          "cuenta_ptr", "pasos_ptr", "glob_ptr", "b"}
+                                          "cuenta_ptr", "pasos_ptr", "glob_ptr", "b",
+                                          "cont_ptr", "lc_ptr"}
     assert re.findall(r"\bbase = (\w+)", ker) == ["anillo_ptr"] * len(
         re.findall(r"\bbase = ", ker))
     assert "b = cel_ptr" in _cuerpo(ker, "_contar")
@@ -1106,7 +1116,9 @@ def test_contadores_copia_fila_91():
               / "speculator.py"):
         assert not re.search(r"\bcopia\b|VIVO_COPIA", f.read_text()), f
     ctl = (viv / "control.py").read_text()
-    assert "if opciones.copia() and self.principal:" in ctl
+    assert "if opciones.copia():" in ctl
+    assert "informar=self.principal" in ctl
+    assert "copia=self.copia" in ctl
     fila = [x for x in DECISIONES.read_text().splitlines() if x.startswith("| 91 |")]
     assert fila and "desactivada por defecto" in fila[0] and "desfases 0" in fila[0]
 

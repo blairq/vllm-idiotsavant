@@ -14,6 +14,9 @@ interpreter against the torch reference, and both against hand-computed counts.
   in the same bucket is detected by comparing the 8 tokens: no copy, one collision.
 * ``test_newer_occurrence_wins``: the same 8 tokens twice in the prompt with
   different continuations: the copy follows the newer one.
+* ``test_copy_left_for_the_layer``: ``cont`` / ``lc`` (the copy the version-5 layer
+  signals read): from the prompt, from prompt and emitted text, cut at the anchor,
+  none for a new request.
 * ``test_kernel_matches_reference_random``: random streams over a 5-token
   vocabulary (repeats, collisions, both origins, steps without draft, padding rows,
   requests leaving with copies still open): every table and counter is identical.
@@ -117,7 +120,8 @@ def celda(c: C.Copia, tramo: int, origen: int) -> list[int]:
 
 def estado(c: C.Copia) -> dict[str, torch.Tensor]:
     return {k: getattr(c, k).cpu() for k in ("tabla", "ultimo", "prompt", "anillo",
-                                             "cuenta", "pasos", "cel", "glob")}
+                                             "cuenta", "pasos", "cel", "glob",
+                                             "cont", "lc")}
 
 
 def iguales(a: C.Copia, b: C.Copia) -> None:
@@ -205,6 +209,52 @@ def caso_paso_tirado(c: C.Copia, dev: str = "cpu") -> None:
     s.paso([(3, [9], 7)])
 
 
+def continuacion(c: C.Copia, r: int) -> list[int]:
+    """c[0 .. lc) the copy left for the layer in slot ``r``."""
+    return c.cont[r, :int(c.lc[r])].tolist()
+
+
+def caso_continuacion_prompt(c: C.Copia, dev: str = "cpu") -> list[list[int]]:
+    """The prompt is x c1 50 51 x[:7] (x = 10..17, c1 = 30..36); the prefill
+    sample is 17 (no draft): the anchor ends x again, the copy is c1 (7 tokens,
+    c[0] = 30, c[3] = 33). The next step emits 30 31 32: the anchor ends
+    x[3:] 30 31 32, whose older occurrence ends at 32 in c1: c = 33 .. 36 then 50
+    51 x[0] (cut at P = 7). Returns the copy after each step."""
+    x = list(range(10, 18))
+    c1 = list(range(30, 37))
+    s = Sim(c, dev)
+    s.entrar(2, x + c1 + [50, 51] + x[:7])
+    s.paso([(2, [17], 0)])
+    fotos = [continuacion(c, 2)]
+    s.paso([(2, [30, 31, 32], 7)])
+    fotos.append(continuacion(c, 2))
+    return fotos
+
+
+CONTINUACION_PROMPT = [list(range(30, 37)), [33, 34, 35, 36, 50, 51, 10]]
+
+
+def caso_continuacion_cortada(c: C.Copia, dev: str = "cpu") -> list[list[int]]:
+    """Period-3 text emitted after a 10-token prompt: 1 2 3 1 2 3 1 2, then 3 1 2.
+    After the first step the 8 tokens ending at the anchor never appeared: no copy.
+    After the second the same 8 tokens end 3 positions before the anchor: lc = 3
+    (the copy stops at the anchor), c = 3 1 2. A request that leaves and a new one
+    in its slot start with no copy."""
+    s = Sim(c, dev)
+    s.entrar(0, list(range(50, 60)))
+    s.paso([(0, [1, 2, 3, 1, 2, 3, 1, 2], 7)])
+    fotos = [continuacion(c, 0)]
+    s.paso([(0, [3, 1, 2], 7)])
+    fotos.append(continuacion(c, 0))
+    s.quitar(0)
+    s.entrar(0, list(range(70, 75)))
+    fotos.append(continuacion(c, 0))
+    return fotos
+
+
+CONTINUACION_CORTADA = [[], [3, 1, 2], []]
+
+
 def caso_al_azar(c: C.Copia, dev: str = "cpu", semilla: int = 0,
                  smp_dtype=torch.int64) -> None:
     """Two-token vocabulary: 8-token windows repeat all the time."""
@@ -286,6 +336,17 @@ def test_newer_occurrence_wins(kernels):
     caso_mas_nueva(c)
     assert celda(c, RESPUESTA, 0) == [1, 7, 7, 0, 0]
     assert c.glob.tolist() == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+def test_copy_left_for_the_layer(kernels):
+    """``cont`` / ``lc`` (the version-5 layer signals): copy from the prompt after
+    the prefill sample and from a mix of prompt and emitted text after a draft step;
+    a copy cut at the anchor (lc 3); nothing for a new request."""
+    c = nueva(kernels)
+    assert caso_continuacion_prompt(c) == CONTINUACION_PROMPT
+    c = nueva(kernels)
+    assert caso_continuacion_cortada(c) == CONTINUACION_CORTADA
 
 
 @pytest.mark.parametrize("semilla,bits,smp_dtype", [(0, 6, torch.int64),

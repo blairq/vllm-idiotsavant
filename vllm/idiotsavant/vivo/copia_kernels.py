@@ -9,8 +9,9 @@ alli). Fuera de los grafos, en el rango 0, sin sincronizar.
   1]`` sea el ultimo token muestreado del paso anterior de la ranura (si no,
   ``desfases``), cierra las copias abiertas del anillo, busca la clave del paso
   (los 8 tokens antes de L0), arma la copia nueva (si los 8 tokens de la tabla son
-  los mismos; si no, ``colisiones``) y agrega las ventanas que terminan en lo ya
-  conocido.
+  los mismos; si no, ``colisiones``), agrega las ventanas que terminan en lo ya
+  conocido y deja en ``cont``/``lc`` la copia del paso que viene (desde el ancla
+  nueva; la leen las senales ``copia`` y ``copia_hay`` de la capa).
 * ``copia_cerrar_kernel``: al quitar el pedido, cierra lo abierto con lo emitido
   hasta ahi (``cortadas``).
 
@@ -100,8 +101,8 @@ def copia_cargar_kernel(tok_ptr, stride_t, tabla_ptr, r, n, TAB: tl.constexpr,
 @triton.jit(do_not_specialize=["stride_s", "stride_t", "P", "KMAX"])
 def copia_paso_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, nb_ptr, tok_ptr, stride_t,
                       tabla_ptr, total_ptr, ultimo_ptr, prompt_ptr, tramo_ptr,
-                      anillo_ptr, cuenta_ptr, pasos_ptr, cel_ptr, glob_ptr, P, KMAX,
-                      TAB: tl.constexpr, LMAX: tl.constexpr):
+                      anillo_ptr, cuenta_ptr, pasos_ptr, cel_ptr, glob_ptr, cont_ptr,
+                      lc_ptr, P, KMAX, TAB: tl.constexpr, LMAX: tl.constexpr):
     i = tl.program_id(0)
     r = tl.load(idx_ptr + i).to(tl.int64)
     ns = tl.load(ns_ptr + i).to(tl.int64)
@@ -181,6 +182,31 @@ def copia_paso_kernel(idx_ptr, smp_ptr, stride_s, ns_ptr, nb_ptr, tok_ptr, strid
                     t = _tok(fila, emit, fin - 7 + k, L0)
                     h = ((h ^ t) * FNV_P) & M31
                 tl.atomic_max(tabla_ptr + r * TAB + _lugar(h, TAB), fin.to(tl.int32))
+        # 4. la copia del paso que viene (senales de la capa, version 5): la ultima
+        # aparicion (< ancla) de los 8 tokens que terminan en el ancla nueva, con los
+        # 8 comparados; c[o] = token pe + 1 + o, o < lc = min(P, ancla - pe)
+        # (lo que el paso 3 acaba de escribir en la tabla, visible para el bloque)
+        tl.debug_barrier()
+        ancla = disp - 1
+        w8 =tl.arange(0, VENTANA).to(tl.int64)
+        hay8 = ancla >= 7
+        clave4 = _tok(fila, emit, tl.maximum(ancla - 7 + w8, 0), L0)
+        h4 = ancla * 0 + FNV_0
+        for k in tl.static_range(VENTANA):
+            t4 = tl.sum(tl.where(w8 == k, clave4, 0), 0)
+            h4 = ((h4 ^ t4) * FNV_P) & M31
+        pe4 = tl.load(tabla_ptr + r * TAB + _lugar(h4, TAB), mask=hay8,
+                      other=-1).to(tl.int64)
+        pe7 = tl.maximum(pe4, 7)
+        vieja4 = _tok(fila, emit, pe7 - 7 + w8, L0)
+        igual4 = tl.sum((vieja4 != clave4).to(tl.int32), 0) == 0
+        lc4 = tl.where(hay8 & (pe4 >= 0) & igual4, tl.minimum(ancla - pe4, P), 0)
+        o4 = tl.arange(0, LMAX).to(tl.int64)
+        vale4 = o4 < lc4
+        c4 = _tok(fila, emit, tl.where(vale4, pe7 + 1 + o4, 0), L0)
+        tl.store(cont_ptr + r * P + o4, tl.where(vale4, c4, -1).to(tl.int32),
+                 mask=o4 < P)
+        tl.store(lc_ptr + r, lc4.to(tl.int32))
 
 
 @triton.jit(do_not_specialize=["stride_t", "r"])

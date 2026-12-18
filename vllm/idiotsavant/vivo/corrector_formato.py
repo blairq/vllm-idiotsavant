@@ -48,11 +48,12 @@ OCULTA = 16            # unidades de la capa oculta por defecto (las de cero())
 # pesos o una captura de otra no se usan. Version 2 (16-12): sin sig_pri ni sig_pri2
 # (usaban el puesto entre los 16). Version 3 (16-12): ``largo`` en j >= 2 solo con
 # prev (sin el camino por la memoria). Version 4 (17-12): solo las 6 senales con
-# peso (fuera las de la lista salvo lq_sin, suc, veces_par, sig_n y sig_hay). Desde
-# la 3 cada fragmento la anota en ``SENALES_ARCHIVO``; sin el archivo se deduce de la
-# cantidad de senales
-SENALES_VERSION = 4
-D_POR_VERSION = {1: 19, 2: 17, 3: 17, 4: 6}   # senales por candidato de cada version
+# peso (fuera las de la lista salvo lq_sin, suc, veces_par, sig_n y sig_hay). Version
+# 5 (18-12): las 6 y la copia (``copia``, ``copia_hay``; pide VLLM_Q4_VIVO_COPIA).
+# Desde la 3 cada fragmento la anota en ``SENALES_ARCHIVO``; sin el archivo se deduce
+# de la cantidad de senales
+SENALES_VERSION = 5
+D_POR_VERSION = {1: 19, 2: 17, 3: 17, 4: 6, 5: 8}   # senales por candidato
 SENALES_ARCHIVO = "senales.txt"
 ESTADO_MAX = 128       # E (unidades de r_j) maximo del formato 2
 FORMATO_SIN, FORMATO_ESTADO = 1, 2
@@ -72,9 +73,13 @@ SENALES_VIVO = (
     "sig_qmax",     # 3
     "sig_ent",      # 4
     "sig_lse",      # 5
+    # la continuacion de la ultima aparicion de los 8 tokens que terminan en el
+    # ancla (``copia.py``): tokens literales, sin el puesto entre los 16
+    "copia",        # 6
+    "copia_hay",    # 7
 )
-D = len(SENALES_VIVO)          # 6
-ENTRADA = D + NT + P           # 16: [x, tramo uno-caliente, j uno-caliente]
+D = len(SENALES_VIVO)          # 8
+ENTRADA = D + NT + P           # 18: [x, tramo uno-caliente, j uno-caliente]
 
 NORMALIZACION = {
     "lq_sin": "max(log q_k, -30) / 10 (q de s_sin: aproximado, ver arriba)",
@@ -87,7 +92,17 @@ NORMALIZACION = {
     "sig_ent": "entropia de q' / log 16; 0 si j = P - 1",
     "sig_lse": "clip(lse_k - media_k' lse_k', -30, 30) / 10, lse de "
                "pares[j + 1, k, :] / (tau_{j+1} T); 0 si j = P - 1",
+    "copia": "1 si copia_hay y k = c[j]; si no 0 (c[0 .. lc): la continuacion de la "
+             "ultima aparicion de los 8 tokens que terminan en el ancla, en el "
+             "prompt y lo emitido; ver CONTEXTO_COPIA)",
+    "copia_hay": "1 si j < lc y (j = 0 o prev = c[j - 1]); si no 0",
 }
+
+CONTEXTO_COPIA = ("al final de cada verificacion, ``copia.py`` busca la ultima "
+                  "aparicion e (< ancla) de los 8 tokens que terminan en el ancla "
+                  "nueva (los 8 tokens comparados, no solo el lugar de la tabla) y "
+                  "deja c[o] = token e + 1 + o, o < lc = min(P, ancla - e); sin "
+                  "aparicion (o con menos de 8 tokens) lc = 0")
 
 CONTEXTO_LARGO = ("contexto de (j, prev = p), el mas nuevo primero: j = 0, lo emitido "
                   "(hasta 8 tokens); j = 1, p y lo emitido (exacto); j >= 2, solo p "

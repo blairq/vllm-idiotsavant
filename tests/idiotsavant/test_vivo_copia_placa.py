@@ -7,6 +7,9 @@ the cases of ``test_vivo_copia_cpu.py``.
   the hash collision, the thrown step (one ``desfases``), the newer occurrence, and
   the copy from the emitted tokens cut when the request leaves give the
   hand-computed counts.
+* ``test_copy_left_for_the_layer_on_gpu``: the copy left for the layer signals
+  (from the prompt, from prompt and emitted text, cut at the anchor, none for a new
+  request).
 * ``test_uva_tokens_on_gpu``: the same with ``all_token_ids`` in pinned host
   memory read from the card (UVA), as in the engine.
 * ``test_random_matches_reference_on_gpu``: random streams: every table and counter
@@ -66,6 +69,20 @@ def test_hand_cases_on_gpu():
     T.caso_emitido_cortado(c, DEV)
     assert T.celda(c, R, 1) == [1, 3, 2, 1, 1]
     assert c.glob.tolist() == [0, 0, 1, 0]
+
+
+def test_copy_left_for_the_layer_on_gpu():
+    """``cont`` / ``lc`` for the layer signals on the card: copy from the prompt
+    (c[0] = 30 and c[3] = 33 after the prefill sample), from prompt and emitted
+    text after a draft step, cut at the anchor (lc 3), none for a new request."""
+    c = T.nueva(True, DEV)
+    got = T.caso_continuacion_prompt(c, DEV)
+    assert got == T.CONTINUACION_PROMPT, got
+    assert got[0][0] == 30 and got[0][3] == 33
+    c = T.nueva(True, DEV)
+    got2 = T.caso_continuacion_cortada(c, DEV)
+    assert got2 == T.CONTINUACION_CORTADA, got2
+    print(f"copia para la capa: prompt {got}; cortada en el ancla {got2}")
 
 
 def test_uva_tokens_on_gpu():

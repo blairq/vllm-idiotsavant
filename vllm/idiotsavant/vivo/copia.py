@@ -3,9 +3,13 @@
 
 Mide, sin cambiar la propuesta ni la salida, cuanto habria aceptado en cada paso
 una propuesta que copia la continuacion de la ultima aparicion de los ultimos 8
-tokens (en el prompt o en lo emitido), contra lo que acepto el borrador. Solo en
-el rango 0, fuera de los grafos y sin sincronizar (los kernels en
-``copia_kernels.py``; la referencia en torch, aca, la usan las pruebas).
+tokens (en el prompt o en lo emitido), contra lo que acepto el borrador. En todos
+los rangos (las lineas del registro, solo en el principal), fuera de los grafos y
+sin sincronizar (los kernels en ``copia_kernels.py``; la referencia en torch, aca,
+la usan las pruebas). Ademas deja en ``cont``/``lc`` la copia del paso que viene
+(``corrector_formato.CONTEXTO_COPIA``), que leen las senales ``copia`` y
+``copia_hay`` de la capa correctora (version 5): eso si cambia la propuesta,
+solo con ``VLLM_Q4_VIVO_CORRECTOR``.
 
 Por ranura de pedido:
 
@@ -91,10 +95,12 @@ def evaluar(tok_en, q: int, p: int, lc: int, disp: int) -> tuple[int, bool]:
 
 class Copia:
     def __init__(self, max_num_reqs: int, P: int, device: torch.device,
-                 bits: int = BITS, kernels: bool | None = None) -> None:
+                 bits: int = BITS, kernels: bool | None = None,
+                 informar: bool = True) -> None:
         if not 1 <= P <= LMAX:
             raise ValueError(f"VLLM_Q4_VIVO_COPIA: posiciones {P} (van de 1 a {LMAX})")
         self.P = P
+        self.informar = informar
         self.device = torch.device(device)
         self.tab = 1 << bits
         self.kernels = (self.device.type == "cuda") if kernels is None else kernels
@@ -110,6 +116,11 @@ class Copia:
         self.pasos = torch.zeros(NT, 2, **i64)
         self.cel = torch.zeros(NT, 2, len(CEL), **i64)
         self.glob = torch.zeros(len(GLOB), **i64)
+        # la copia del paso que viene, para las senales de la capa (version 5):
+        # c[0 .. lc) desde el ancla nueva (CONTEXTO_COPIA); lc 0 sin copia (una
+        # fila de sobra, como las tablas de la capa: siempre sin copia)
+        self.cont = torch.full((n + 1, P), -1, **i32)
+        self.lc = torch.zeros(n + 1, **i32)
         self._nb_cero = torch.zeros(n, **i32)
         self._nb_pool = None
         if self.device.type == "cuda":
@@ -151,12 +162,12 @@ class Copia:
             copia_paso_kernel[(n,)](
                 idx, smp, smp.stride(0), ns, nb_t, tok, tok.stride(0), self.tabla,
                 total, self.ultimo, self.prompt, tramo_req, self.anillo,
-                self.cuenta, self.pasos, self.cel, self.glob, self.P,
-                int(smp.shape[1]), TAB=self.tab, LMAX=LMAX)
+                self.cuenta, self.pasos, self.cel, self.glob, self.cont, self.lc,
+                self.P, int(smp.shape[1]), TAB=self.tab, LMAX=LMAX)
         else:
             self._paso_ref(idx, smp, ns, nb_t, tok, total, tramo_req)
         self.llamadas += 1
-        if self.llamadas % INFORME == 0:
+        if self.informar and self.llamadas % INFORME == 0:
             for x in self.lineas():
                 log.warning("[Q4 VIVO COPIA] %s", x)
 
@@ -164,6 +175,7 @@ class Copia:
         """El pedido de la ranura ``r`` termino o se desalojo: cierra lo abierto con
         lo emitido hasta ahi."""
         self.pendientes.pop(r, None)
+        self.lc[r] = 0
         if self.tok is None or self.total is None:
             return
         if self.kernels:
@@ -190,6 +202,8 @@ class Copia:
             self.anillo[r].zero_()
             self.cuenta[r] = 0
             self.ultimo[r] = -1
+            self.cont[r].fill_(-1)
+            self.lc[r] = 0
             self.prompt[r] = prompt_len
             n = largo - 1
             if n > 7:
@@ -294,6 +308,18 @@ class Copia:
                           self.tab)
                 if fin > int(self.tabla[r, b]):
                     self.tabla[r, b] = fin
+            # la copia del paso que viene (CONTEXTO_COPIA de corrector_formato)
+            ancla = disp - 1
+            self.cont[r] = -1
+            self.lc[r] = 0
+            if ancla >= 7:
+                clave = [tok_en(t) for t in range(ancla - 7, ancla + 1)]
+                pe = int(self.tabla[r, lugar(plegar(clave), self.tab)])
+                if pe >= 0 and [tok_en(t) for t in range(pe - 7, pe + 1)] == clave:
+                    lc = min(self.P, ancla - pe)
+                    self.cont[r, :lc] = torch.tensor(
+                        [tok_en(pe + 1 + o) for o in range(lc)], dtype=torch.int32)
+                    self.lc[r] = lc
 
     def _cerrar_ref(self, r: int) -> None:
         L = int(self.total[r])
@@ -352,9 +378,12 @@ class Copia:
         return out
 
 
-def instalar(max_num_reqs: int, P: int, device: torch.device) -> Copia:
-    c = Copia(max_num_reqs, P, device)
-    log.warning("[Q4 VIVO COPIA] instalada: tabla de %d lugares por ranura (%d "
-                "ranuras, %.1f MiB), ventana %d, %d posiciones; solo cuenta",
-                c.tab, max_num_reqs, c.tabla.numel() * 4 / 2**20, VENTANA, P)
+def instalar(max_num_reqs: int, P: int, device: torch.device,
+             informar: bool = True) -> Copia:
+    c = Copia(max_num_reqs, P, device, informar=informar)
+    if informar:
+        log.warning("[Q4 VIVO COPIA] instalada: tabla de %d lugares por ranura "
+                    "(%d ranuras, %.1f MiB), ventana %d, %d posiciones; cuenta y "
+                    "deja la copia del paso que viene (senales de la capa)",
+                    c.tab, max_num_reqs, c.tabla.numel() * 4 / 2**20, VENTANA, P)
     return c

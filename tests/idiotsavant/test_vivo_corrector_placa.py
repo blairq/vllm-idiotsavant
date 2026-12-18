@@ -196,6 +196,17 @@ def test_largo_context_rule_on_gpu():
     print(f"largo: {T._comprobar_largo(c, DEV)}")
 
 
+def test_copy_signals_hand_case_on_gpu():
+    """``copia`` / ``copia_hay`` on the card: literal tokens, j = 0 against c[0],
+    prev match at j = 1 and 3 (k at index 9 of the 16), no prev match, j >= lc
+    (the same hand case as the interpreter test)."""
+    _, c = T._par(4, dev=DEV)
+    got = T._comprobar_copia(c, DEV)
+    assert got == T._esperado_copia(), got
+    print("copia: j0 k=c[0] en 2; j1 prev c[0] k=c[1] en 4; j1 prev 7 nada; "
+          "j3 prev c[2] k=c[3] en 9; j5 >= lc nada")
+
+
 
 def test_kernels_compiled_not_interpreted():
     """Runs last: the kernels above went through the compiler for the card (a

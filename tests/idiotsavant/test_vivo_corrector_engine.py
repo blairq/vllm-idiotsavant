@@ -13,6 +13,9 @@ corrector uses on the CPU:
   (hidden 16 padded into a 64-wide slot, and a full 64).
 * ``test_largo_context_rule``: ``largo`` uses the exact context at j = 0 and 1 and
   only prev for j >= 2 (synthetic request).
+* ``test_copy_needs_the_copy_module`` and ``test_copy_signals_hand_case``: the
+  version-5 signals ``copia`` / ``copia_hay`` need the copy module; hand case with
+  literal tokens (j = 0, prev match at j = 1 and 3, no prev match, j >= lc).
 * ``test_slot_zero_is_bitwise_identity``: with slot 0 in service the walked matrix
   is the draft scores converted to float32, bit for bit, and g is 0.
 * ``test_padded_layer_equals_format_reference``: a smaller layer padded with zeros
@@ -124,15 +127,25 @@ def _memoria(seed: int, dev: str = "cpu") -> Memoria:
     return m
 
 
+def _copia(seed: int, dev: str = "cpu") -> types.SimpleNamespace:
+    """What ``copia.Copia`` leaves for the layer: per slot c[0 .. lc) (-1 past lc)
+    and lc, random over the small vocabulary so that both copy signals fire."""
+    g = torch.Generator().manual_seed(seed + 1000)
+    lc = torch.randint(0, P + 1, (FILAS,), generator=g, dtype=torch.int32)
+    cont = torch.randint(0, V, (FILAS, P), generator=g, dtype=torch.int32)
+    cont[torch.arange(P)[None, :] >= lc[:, None].long()] = -1
+    return types.SimpleNamespace(cont=cont.to(dev), lc=lc.to(dev))
+
+
 def _par(seed: int, largo_n=1024, oculta=64, estado=0,
          dev: str = "cpu") -> tuple[Corrector, Corrector]:
     """(reference on the CPU, kernels on ``dev``) correctors over identical
-    memories."""
+    memories and copies."""
     cfg = _cfg(largo_n, oculta, estado)
     ref = Corrector(FILAS - 1, P, torch.device("cpu"), cfg, _memoria(seed),
-                    principal=False, H=H)
+                    principal=False, H=H, copia=_copia(seed))
     ker = Corrector(FILAS - 1, P, torch.device(dev), cfg, _memoria(seed, dev),
-                    principal=False, H=H)
+                    principal=False, H=H, copia=_copia(seed, dev))
     ref.kernels = False
     ker.kernels = True
     return ref, ker
@@ -249,6 +262,64 @@ def test_signals_kernel_matches_reference(oculta):
     # the layer moved the live rows
     assert not torch.equal(o_ker[0], scores.reshape(4, P, K, K)[0].float())
     assert float(ker.g.abs().max()) <= 3.0
+    # both copy columns fire somewhere and are 0/1 values
+    xc = ker.x[..., F.SENALES_VIVO.index("copia")].float()
+    xh = ker.x[..., F.SENALES_VIVO.index("copia_hay")].float()
+    assert float(xc.sum()) > 0 and float(xh.sum()) > float(xc.sum())
+    assert set(xh.unique().tolist()) <= {0.0, 1.0} and bool((xc <= xh).all())
+
+
+def test_copy_needs_the_copy_module():
+    """Version 5 signals read the copy: no corrector without ``VLLM_Q4_VIVO_COPIA``."""
+    with pytest.raises(ValueError, match="VLLM_Q4_VIVO_COPIA"):
+        Corrector(FILAS - 1, P, torch.device("cpu"), _cfg(), _memoria(0),
+                  principal=False, H=H)
+
+
+def _comprobar_copia(c: Corrector, dev: str = "cpu") -> dict:
+    """Hand case of ``copia`` / ``copia_hay`` (``corrector_formato.NORMALIZACION``):
+    slot 0 with c = 40 41 42 43 44 (lc = 5). j = 0: k = 40 -> (1, 1), other k ->
+    (0, 1). j = 1: prev 40, k = 41 -> (1, 1); prev 7 -> (0, 0) for every k. j = 3:
+    prev 42, k = 43 (at index 9 of the 16) -> (1, 1). j = 5 >= lc: prev 44, k =
+    40 -> (0, 0). Returns the x of the copy columns of those (j, prev) rows."""
+    c.copia.cont[0] = torch.tensor([40, 41, 42, 43, 44] + [-1] * (P - 5),
+                                   dtype=torch.int32)
+    c.copia.lc[0] = 5
+    spec, vivo, _, _ = _paso(12, num_reqs=1, dev=dev)
+    cand = torch.arange(100, 100 + P * K, dtype=torch.int32).reshape(P, K)
+    cand[0, 2] = 40          # j = 0: k index 2 is c[0]; row p = 2 of j = 1
+    cand[0, 5] = 7           # prev 7 at j = 1 (row p = 5)
+    cand[1, 4] = 41          # j = 1: k index 4 is c[1]
+    cand[2, 6] = 42          # prev 42 at j = 3 (row p = 6)
+    cand[3, 9] = 43          # j = 3: k index 9 is c[3]
+    cand[4, 1] = 44          # prev 44 at j = 5 (row p = 1)
+    cand[5, 0] = 40          # j = 5 >= lc
+    pares = torch.zeros(P, K, K).half().to(dev)
+    c.aplicar(spec, vivo, cand.to(dev), pares, 1)
+    ic, ih = F.SENALES_VIVO.index("copia"), F.SENALES_VIVO.index("copia_hay")
+    x = c.x[0].float().cpu()                              # [j, prev, k, D]
+    filas = {"j0": (0, 0), "j1 prev 40": (1, 2), "j1 prev 7": (1, 5),
+             "j3 prev 42": (3, 6), "j5 prev 44": (5, 1)}
+    return {n: (x[j, p, :, ic].tolist(), x[j, p, :, ih].tolist())
+            for n, (j, p) in filas.items()}
+
+
+def _esperado_copia() -> dict:
+    uno, cero = [1.0] * K, [0.0] * K
+
+    def en(i):
+        return [1.0 if m == i else 0.0 for m in range(K)]
+
+    return {"j0": (en(2), uno), "j1 prev 40": (en(4), uno), "j1 prev 7": (cero, cero),
+            "j3 prev 42": (en(9), uno), "j5 prev 44": (cero, cero)}
+
+
+def test_copy_signals_hand_case():
+    """j = 0 against c[0]; j >= 1 needs prev == c[j - 1]; nothing at j >= lc (also
+    through the kernel in the interpreter)."""
+    ref, ker = _par(4)
+    for c in (ref, ker):
+        assert _comprobar_copia(c) == _esperado_copia()
 
 
 def _comprobar_largo(c: Corrector, dev: str = "cpu") -> dict:
@@ -483,7 +554,7 @@ def _corrector_principal(tmp_path, monkeypatch, seed: int,
     monkeypatch.setenv("VLLM_Q4_VIVO_DIR", str(tmp_path / "corridas"))
     monkeypatch.setattr(C.CapturaLiviana, "_escritor", lambda self: None)
     c = Corrector(FILAS - 1, P, torch.device(dev), _cfg(), _memoria(seed, dev),
-                  principal=True, H=H)
+                  principal=True, H=H, copia=_copia(seed, dev))
     return c
 
 

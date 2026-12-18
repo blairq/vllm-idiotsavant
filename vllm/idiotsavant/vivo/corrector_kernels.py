@@ -13,7 +13,7 @@
   recorrido. El primero, un lanzamiento por (pedido, posicion j), copia ``out =
   pares`` y calcula lo que no depende de prev (el peso w de la lista del pedido, la
   posicion siguiente y la entrada de la oculta sin las senales). El segundo, un
-  lanzamiento por (pedido, j, prev), las 6 senales de ``SENALES_VIVO`` de cada
+  lanzamiento por (pedido, j, prev), las 8 senales de ``SENALES_VIVO`` de cada
   (prev, k), la
   MLP y la fila de ``out = pares + tau_j * T * clip(g, -G, G)`` en float32 (con la
   ranura 0 en servicio, ``out = pares`` convertido: los mismos valores que lee el
@@ -255,13 +255,15 @@ def senales_prev_kernel(
         tau_ptr, grupo_ptr,
         nkey_ptr, ncnt_ptr, hist_ptr, nh_ptr, NL,
         w1_ptr, w2_ptr, b2_ptr, uso_ptr, tope_ptr, apag_ptr,
-        x_ptr, g_ptr, fa_ptr, ha_ptr,
+        x_ptr, g_ptr, fa_ptr, ha_ptr, cont_ptr, lc_ptr,
         VIVO,
         P: tl.constexpr, K: tl.constexpr, D: tl.constexpr, OC: tl.constexpr,
         ENT: tl.constexpr):
-    """Por (pedido, posicion j, prev) (con j = 0, solo prev 0: el ancla): las 6
+    """Por (pedido, posicion j, prev) (con j = 0, solo prev 0: el ancla): las 8
     senales de ``SENALES_VIVO``, la MLP, g, x y la fila ``prev`` de ``out``
-    (despues de ``senales_pos_kernel``, en la misma corriente)."""
+    (despues de ``senales_pos_kernel``, en la misma corriente). La copia
+    (``cont``/``lc`` de ``copia.Copia``, por ranura) es la del ancla de este
+    paso."""
     r = tl.program_id(0).to(tl.int64)
     j = tl.program_id(1)
     p = tl.program_id(2)
@@ -326,6 +328,13 @@ def senales_prev_kernel(
             vivo_l = vivo_l & e_n & (n <= nc)
             largo_k += vivo_l.to(tl.int32)
         x_largo = largo_k.to(tl.float32) / 8.0
+        # copia: j = 0, k == c[0]; j >= 1, prev == c[j - 1] y k == c[j]; j < lc
+        lc = tl.load(lc_ptr + rs0)
+        cj = tl.load(cont_ptr + rs0 * P + j).to(tl.int64)
+        cp = tl.load(cont_ptr + rs0 * P + tl.maximum(j - 1, 0)).to(tl.int64)
+        hay_c = (j < lc) & ((j == 0) | (prev == cp))
+        x_chay = zero + hay_c.to(tl.float32)
+        x_copia = (hay_c & (cand == cj)).to(tl.float32)
         # --- MLP (columnas de W1 en el orden de ``SENALES_VIVO``) ---------------
         acc = base_h[None, :] + zero[:, None]
         acc = _capa(acc, x_lq, w1, 0, ENT, OC)
@@ -334,6 +343,8 @@ def senales_prev_kernel(
         acc = _capa(acc, s_qmax, w1, 3, ENT, OC)
         acc = _capa(acc, s_ent, w1, 4, ENT, OC)
         acc = _capa(acc, s_lse, w1, 5, ENT, OC)
+        acc = _capa(acc, x_copia, w1, 6, ENT, OC)
+        acc = _capa(acc, x_chay, w1, 7, ENT, OC)
         h = tl.maximum(acc, 0.0)
         gk = tl.sum(h * tl.load(w2_ptr + ws + oo)[None, :], 1) + tl.load(
             b2_ptr + uso)
@@ -350,6 +361,8 @@ def senales_prev_kernel(
         _guardar(x_ptr, xb, s_qmax, 3, D, K)
         _guardar(x_ptr, xb, s_ent, 4, D, K)
         _guardar(x_ptr, xb, s_lse, 5, D, K)
+        _guardar(x_ptr, xb, x_copia, 6, D, K)
+        _guardar(x_ptr, xb, x_chay, 7, D, K)
 
 
 # --- captura liviana (``corrector.CapturaLiviana``), fuera del grafo ------------------

@@ -255,7 +255,16 @@ class Vivo:
         n_mem = opciones.memoria()
         self.mem = (memoria.Memoria(max_num_reqs, P, n_mem, device,
                                     pares=opciones.pares()) if n_mem else None)
-        # capa correctora (VLLM_Q4_VIVO_CORRECTOR; pide la memoria)
+        # copia (VLLM_Q4_VIVO_COPIA): contadores y las senales copia y copia_hay de
+        # la capa; en todos los rangos (las senales tienen que ser las mismas), las
+        # lineas del registro solo en el principal
+        self.copia = None
+        if opciones.copia():
+            from vllm.idiotsavant.vivo import copia
+
+            self.copia = copia.instalar(max_num_reqs, P, device,
+                                        informar=self.principal)
+        # capa correctora (VLLM_Q4_VIVO_CORRECTOR; pide la memoria y la copia)
         cfg_corr = opciones.corrector()
         self.corr = None
         if cfg_corr is not None:
@@ -263,14 +272,9 @@ class Vivo:
 
             self.corr = Corrector(max_num_reqs, P, device, cfg_corr, self.mem,
                                   self.principal,
-                                  H=int(getattr(speculator, "hidden_size", 0) or 0))
+                                  H=int(getattr(speculator, "hidden_size", 0) or 0),
+                                  copia=self.copia)
             self.corr.calentar(self, speculator)
-        # contadores de la copia (VLLM_Q4_VIVO_COPIA; solo cuentan, rango 0)
-        self.copia = None
-        if opciones.copia() and self.principal:
-            from vllm.idiotsavant.vivo import copia
-
-            self.copia = copia.instalar(max_num_reqs, P, device)
         self._ranura_copia: dict[str, int] = {}
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)

@@ -112,10 +112,15 @@ def buscar(nkey: torch.Tensor, ncnt: torch.Tensor, clave: torch.Tensor
 
 class Corrector:
     def __init__(self, max_num_reqs: int, P_: int, device: torch.device,
-                 cfg: dict, mem, principal: bool, H: int = 0) -> None:
+                 cfg: dict, mem, principal: bool, H: int = 0, copia=None) -> None:
         if P_ != P:
             raise ValueError(f"VLLM_Q4_VIVO_CORRECTOR: el formato es de {P} "
                              f"posiciones; el borrador tiene {P_}")
+        if copia is None:
+            raise ValueError("VLLM_Q4_VIVO_CORRECTOR: las senales de la version "
+                             f"{F.SENALES_VERSION} (copia, copia_hay) piden "
+                             "VLLM_Q4_VIVO_COPIA=1")
+        self.copia = copia
         filas = max_num_reqs + 1
         dev = torch.device(device)
         self.mem = mem
@@ -310,7 +315,7 @@ class Corrector:
             pares, out, unario, cand, ancla, req, temp_t, tau_t, grupo_t,
             self.nkey, self.ncnt, self.hist, self.nh, self.NL,
             self.W1, self.w2, self.b2, self.uso, self.tope_t, self.apag,
-            self.x, self.g, self.fa, self.ha,
+            self.x, self.g, self.fa, self.ha, self.copia.cont, self.copia.lc,
             opciones.VIVO,
             P=P, K=K, D=D, OC=self.OC, ENT=self.ENT, num_warps=4)
         return out
@@ -490,7 +495,14 @@ class Corrector:
                 vivo_l &= e_n & (n_ <= nc)
                 largo_k += vivo_l.to(torch.int32)
             x_largo = largo_k.float() / 8.0
-            x = torch.stack([x_lq, x_par, x_largo, s_qmax, s_ent, s_lse], -1)
+            # copia: j = 0, k == c[0]; j >= 1, prev == c[j - 1] y k == c[j]
+            lc = int(self.copia.lc[rs])
+            cont = self.copia.cont[rs].to(torch.int64)
+            hay_c = j < lc and (j == 0 or prev == int(cont[j - 1]))
+            x_chay = zero + float(hay_c)
+            x_copia = ((cand == cont[j]) & hay_c).float()
+            x = torch.stack([x_lq, x_par, x_largo, s_qmax, s_ent, s_lse, x_copia,
+                             x_chay], -1)
             W1 = self.W1[uso]
             h = (x @ W1[:, :D].T + self.b1[uso] + W1[:, D + t] + W1[:, D + NT + j])
             if self.DE:
