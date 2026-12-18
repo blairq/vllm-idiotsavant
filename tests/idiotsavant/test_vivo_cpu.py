@@ -1436,6 +1436,41 @@ def test_codigo_y_llave():
          "candidata; revision de la llave")
 
 
+def test_cabeza_instalada_despues_del_vivo(vivo_env, monkeypatch):
+    """El orden real del arranque (fila 96): ``Vivo`` se construye en el
+    ``__init__`` del runner y la capa int8 de la cabeza la instala despues
+    ``borrador_w8_q4.preparar`` (``DFlash2Speculator.load_model``). Con
+    ``VLLM_Q4_VIVO_CABEZA`` el constructor no exige la capa; ``estado`` y la orden
+    ``cabeza`` la encuentran una vez instalada; sin instalar, ``estado`` da None
+    (la fila ``cabeza rangos`` de ``vivo_engine`` da MAL) y la orden se rechaza."""
+    import numpy as np
+
+    from vllm.idiotsavant.vivo import cabeza_i8_formato as CF
+    from vllm.idiotsavant.vivo import control
+    from vllm.idiotsavant.vivo.cabeza_i8 import CabezaI8
+
+    monkeypatch.setenv("VLLM_Q4_VIVO_CABEZA", "1")
+    spec = _borrador_falso()
+    v = control.Vivo(4, torch.device("cpu"), 0, spec, None)
+    monkeypatch.setattr(control, "_vivo", v)
+    assert v.cabeza is None and v.estado()["cabeza"] is None
+    r = control.orden(v, {"tipo": "cabeza", "accion": "usar", "ranura": 0})
+    assert "no esta instalada" in r["rechazo"]
+    # lo que hace ``cabeza_i8.instalar`` al cargar el borrador
+    spec._q4_cabeza = CabezaI8(4 * 5, torch.device("cpu"))
+    assert v.cabeza is spec._q4_cabeza
+    est = v.estado()["cabeza"]
+    assert est["usar"] == 0 and est["uso_placa"] == 0 and est["filas"] == 0
+    p = CF.cero()
+    p["V"][0, 0] = 1
+    r = control.orden(v, {"tipo": "cabeza", "accion": "cargar",
+                          "pesos": CF.pesos_a_orden(p), "version": 3, "usar": True})
+    assert r["rango"] == 0 and r["despues"]["usar"] == 1, r
+    assert v.estado()["cabeza"]["version"] == 3
+    assert np.array_equal(spec._q4_cabeza.pesos(1)["V"], p["V"])
+    fila("cabeza: Vivo antes del borrador, la capa se encuentra al instalarse")
+
+
 def test_ordenes_del_worker(vivo_env):
     from vllm.idiotsavant.vivo import control
 

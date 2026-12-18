@@ -275,12 +275,6 @@ class Vivo:
                                   H=int(getattr(speculator, "hidden_size", 0) or 0),
                                   rango=self.rango)
             self.corr.calentar(self, speculator)
-        # capa int8 de la cabeza del borrador (VLLM_Q4_VIVO_CABEZA): la instala
-        # ``borrador_w8_q4.preparar`` al cargar el borrador; aca solo las ordenes
-        self.cabeza = getattr(speculator, "_q4_cabeza", None)
-        if opciones.cabeza() and self.cabeza is None and speculator is not None:
-            raise RuntimeError("VLLM_Q4_VIVO_CABEZA: la capa no quedo instalada en la "
-                               "cabeza del borrador")
         self._ranura_copia: dict[str, int] = {}
         self._deshacer: dict | None = None
         self.grupo_np = np.zeros(n, np.int32)
@@ -382,6 +376,16 @@ class Vivo:
 
     def oculto(self) -> int:
         return int(self.spec.hidden_size) if self.spec is not None else 0
+
+    @property
+    def cabeza(self):
+        """La capa int8 de la cabeza del borrador (``VLLM_Q4_VIVO_CABEZA``) o None.
+        La instala ``borrador_w8_q4.preparar`` en ``DFlash2Speculator.load_model``,
+        DESPUES de construido este objeto (en el ``__init__`` del runner): se busca
+        en cada uso, no en el constructor. Con la opcion y sin la capa, None: la fila
+        ``cabeza rangos`` de ``vivo_engine`` da MAL y la captura corta en la primera
+        propuesta (``CapturaLiviana.propuesto``)."""
+        return getattr(self.spec, "_q4_cabeza", None)
 
     def escribir_ficha(self) -> None:
         cfg = self.vllm_config

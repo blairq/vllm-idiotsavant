@@ -1027,6 +1027,9 @@ class CapturaLiviana:
         if self.h is not None:
             self.h[g0:g0 + n] = b["h5"][:n]
         cab = getattr(spec, "_q4_cabeza", None) if self.cab else None
+        if self.cab and cab is None:
+            raise RuntimeError("VLLM_Q4_VIVO_CABEZA: la capa no quedo instalada en la "
+                               "cabeza del borrador (borrador_w8_q4.preparar)")
         if cab is not None:
             # lo que dejo la cabeza del borrador en este paso: [n * P] en el orden
             # de ``compute_candidates`` (pedido, posicion)
