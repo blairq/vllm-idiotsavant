@@ -39,6 +39,13 @@ Ciclo:
    (los pesos entrenados siguen siendo el punto de partida del proximo ciclo);
 6. una fila por ciclo.
 
+``--ciclos doble`` (por defecto ``cada``, lo de arriba): el primer ciclo cuando las
+posiciones verificadas leidas desde el arranque llegan a ``--ciclos-primero``
+(50.000) y despues cuando se duplican respecto del ultimo ciclo que entreno; la
+ventana es todo el arranque (sin ``--ventana``) con un tope de ``--ciclos-memoria``
+MB (2048): pasado el tope se tiran los fragmentos mas viejos. Fila ``ciclo N
+ventana`` (umbral, proximo, memoria y lo tirado). El resto del ciclo es el mismo.
+
 Formato 2: si los fragmentos traen ``h`` (el estado del DFlash2) y el engine informa
 ``estado_max`` > 0 (o ``--estado`` fuera de linea), la capa lleva r_j = relu(A h_j +
 a), ``A`` al azar chica y la ultima capa en cero al arrancar. ``--crecer``: con al
@@ -107,6 +114,11 @@ MARGEN_VIVO = 0.002
 MEZCLA_FRACCION = 0.1
 # apartar pedidos enteros no puede llevarse mas que esta fraccion de la ventana
 APARTAR_MAX = 0.4
+# ``--ciclos doble``: el primer entrenamiento (posiciones verificadas leidas desde el
+# arranque) y el tope de lo guardado (17-12: ~0,5 KB por posicion, 2 GB son ~4
+# millones; cada ciclo arma ademas una copia junta de la ventana)
+CICLOS_PRIMERO = 50_000
+CICLOS_MEMORIA_MB = 2048.0
 
 RAIZ_REPO = pathlib.Path(__file__).resolve().parents[4]
 
@@ -1300,6 +1312,12 @@ class Ciclo:
         self.colas: list[dict] = []        # ``--cola``: su cola por fragmento
         self.filas_cola: list[dict] = []   # y lo de cada fila para medir los pesos
         self.n = 0
+        # ``--ciclos doble``: posiciones verificadas leidas desde el arranque, las
+        # que habia en el ultimo entrenamiento y lo tirado por el tope de memoria
+        self.verif_total = 0
+        self.verif_ultimo = 0
+        self.verif_intento = 0
+        self.tirados: collections.Counter = collections.Counter()
         self.historia: list[dict] = []
         # pedidos de ``volcar`` desde el ciclo anterior (modo en vivo)
         self.volcado: collections.Counter = collections.Counter()
@@ -1419,14 +1437,53 @@ class Ciclo:
             self.sin_pedido += sp
             self.bloques.append((len(f["meta"]), pos))
             self.n += len(f["meta"])
+            self.verif_total += len(pos.get("p", ()))
             nuevas += len(f["meta"])
+        if self.a.ciclos == "doble":
+            # ventana: todo el arranque; pasado el tope se tiran los mas viejos
+            tope = self.a.ciclos_memoria * 2 ** 20
+            mem = sum(bytes_de(p) for _, p in self.bloques)
+            while len(self.bloques) > 1 and mem > tope:
+                filas, p = self.bloques[0]
+                mem -= bytes_de(p)
+                self.tirados.update(fragmentos=1, filas=filas,
+                                    posiciones=len(p.get("p", ())))
+                self._tirar_primero()
+            return nuevas
         # ventana: se tiran los fragmentos mas viejos que sobran
         while len(self.bloques) > 1 and self.n - self.bloques[0][0] >= self.a.ventana:
-            self.n -= self.bloques.pop(0)[0]
-            if self.a.cola:
-                self.colas.pop(0)
-                self.filas_cola.pop(0)
+            self._tirar_primero()
         return nuevas
+
+    def _tirar_primero(self) -> None:
+        self.n -= self.bloques.pop(0)[0]
+        if self.a.cola:
+            self.colas.pop(0)
+            self.filas_cola.pop(0)
+
+    def umbral(self) -> int:
+        """``--ciclos doble``: posiciones verificadas leidas desde el arranque con
+        las que toca el proximo entrenamiento."""
+        return (2 * self.verif_ultimo if self.verif_ultimo
+                else self.a.ciclos_primero)
+
+    def toca(self, pendientes: int) -> bool:
+        """Si toca correr un ciclo: ``pendientes`` filas nuevas >= ``--cada`` o, con
+        ``--ciclos doble``, las posiciones verificadas llegaron al umbral."""
+        if self.a.ciclos == "doble":
+            # un ciclo que no entreno (pocas posiciones, estado ilegible) se repite
+            # solo con posiciones nuevas
+            return (self.verif_total >= self.umbral()
+                    and self.verif_total > self.verif_intento)
+        return pendientes >= self.a.cada
+
+    def avance(self, pendientes: int) -> tuple[int, int]:
+        """(hecho, meta) del avance hacia el proximo ciclo que se informa al
+        engine: filas nuevas y ``--cada``, o, con ``--ciclos doble``, posiciones
+        verificadas desde el arranque y el umbral."""
+        if self.a.ciclos == "doble":
+            return self.verif_total, self.umbral()
+        return pendientes, self.a.cada
 
     def _sumar_neto(self, pos: dict) -> None:
         """Suma a ``netos`` las posiciones de un fragmento: la esperada con la g
@@ -1467,6 +1524,14 @@ class Ciclo:
         t0 = time.time()
         r: dict = {"ciclo": len(self.historia) + 1, "filas_nuevas": int(nuevas),
                    "filas_ventana": int(self.n), "sin_pedido": self.sin_pedido}
+        if a.ciclos == "doble":
+            self.verif_intento = self.verif_total
+            r["ciclos"] = {"verificadas_total": int(self.verif_total),
+                           "umbral": int(self.umbral()),
+                           "ultimo": int(self.verif_ultimo),
+                           "tope_mb": float(a.ciclos_memoria),
+                           "tirados": {k: int(self.tirados[k]) for k in
+                                       ("fragmentos", "filas", "posiciones")}}
         if self.origenes:
             r["origenes"] = dict(self.origenes)
         if self.volcado:
@@ -1603,6 +1668,8 @@ class Ciclo:
         r["tiempos"] = {k: round(v, 2) for k, v in tiempos.items()}
         self.cand = nuevo
         r["entrenado"] = True
+        if a.ciclos == "doble":
+            self.verif_ultimo = self.verif_total
         r["perdida_cada_100"] = hist
         g_srv = g_de(self.serv, Pa)
         a_srv = aceptacion(Pa, g_srv)
@@ -1811,6 +1878,17 @@ class Ciclo:
             + (" (la capa en cero)" if not r["version"] else "")
             + " (cada candidata lleva numero, la descartada tambien)"
             f" ({r['segundos']} s)")
+        cc = r.get("ciclos")
+        if cc:
+            cc["proximo"] = int(self.umbral())
+            t = cc["tirados"]
+            _fila(f"ciclo {r['ciclo']} ventana: ciclos doble, todo el arranque; "
+                  f"posiciones verificadas leidas {cc['verificadas_total']} (umbral "
+                  f"de este ciclo {cc['umbral']}, ultimo entrenamiento a "
+                  f"{cc['ultimo']}); proximo a {cc['proximo']}; memoria "
+                  f"{r['memoria_mb']} MB de tope {cc['tope_mb']:g} MB; tirados por "
+                  f"el tope desde el arranque {t['fragmentos']} fragmentos "
+                  f"({t['filas']} filas, {t['posiciones']} posiciones)")
         if self.hojas:
             _fila(f"ciclo {r['ciclo']} hojas: " + _texto_hojas(self.hojas))
         dg = r.get("diagnostico")
@@ -1901,6 +1979,15 @@ class Ciclo:
         return r
 
 
+def texto_ciclos(a) -> str:
+    """La politica de ciclos, para la fila de arranque."""
+    if a.ciclos == "doble":
+        return (f"ciclos doble: el primero a {a.ciclos_primero} posiciones "
+                "verificadas desde el arranque, despues al duplicarse; ventana todo "
+                f"el arranque hasta {a.ciclos_memoria:g} MB")
+    return f"ciclos cada {a.cada} filas nuevas; ventana {a.ventana} filas"
+
+
 def argumentos(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--fragmentos", default="",
@@ -1923,6 +2010,19 @@ def argumentos(argv=None):
     ap.add_argument("--ventana", type=int, default=30_000,
                     help="filas de captura que se guardan (posiciones armadas por "
                          "fragmento; la fila del ciclo dice cuanto ocupan)")
+    ap.add_argument("--ciclos", choices=("cada", "doble"), default="cada",
+                    help="cada (por defecto): un ciclo cada --cada filas nuevas, con "
+                         "la ventana de --ventana filas; doble: el primero al llegar "
+                         "a --ciclos-primero posiciones verificadas leidas desde el "
+                         "arranque, despues cuando se duplican respecto del ultimo "
+                         "entrenamiento, con la ventana = todo el arranque (sin "
+                         "--ventana) hasta --ciclos-memoria MB")
+    ap.add_argument("--ciclos-primero", type=int, default=CICLOS_PRIMERO,
+                    help="con --ciclos doble: posiciones verificadas del primer "
+                         "entrenamiento")
+    ap.add_argument("--ciclos-memoria", type=float, default=CICLOS_MEMORIA_MB,
+                    help="con --ciclos doble: tope en MB de las posiciones guardadas; "
+                         "pasado el tope se tiran los fragmentos mas viejos")
     ap.add_argument("--apartar", type=float, default=0.2)
     ap.add_argument("--minimo", type=int, default=200,
                     help="posiciones minimas para entrenar y para comparar")
@@ -3940,6 +4040,8 @@ def main(argv=None) -> list[dict]:
         raise SystemExit("--tope-forzado es solo fuera de linea y > 0")
     if not 0 <= a.cola <= 2:
         raise SystemExit("--cola va de 0 a 2")
+    if a.ciclos_primero < 1 or not a.ciclos_memoria > 0:
+        raise SystemExit("--ciclos-primero va desde 1 y --ciclos-memoria > 0")
     if a.cruzado and not a.fragmentos:
         raise SystemExit("--cruzado es solo fuera de linea (--fragmentos)")
     if a.cruzado:
@@ -3989,14 +4091,18 @@ def main(argv=None) -> list[dict]:
     if a.fragmentos:
         lector = Lector(pathlib.Path(a.fragmentos))
         ciclo = Ciclo(a, salida, None)
-        _fila(f"fuera de linea: {a.fragmentos}; salida {salida}"
+        _fila(f"fuera de linea: {a.fragmentos}; salida {salida}; " + texto_ciclos(a)
               + (f"; tope forzado {a.tope_forzado:g} (la referencia con el de la "
                  "captura)" if a.tope_forzado else ""))
+        pendientes = 0
         while True:
             frs = lector.nuevos(tope=a.cada)
             if not frs:
                 break
-            ciclo.correr(ciclo.agregar(frs))
+            pendientes += ciclo.agregar(frs)
+            if a.ciclos == "cada" or ciclo.toca(pendientes):
+                ciclo.correr(pendientes)
+                pendientes = 0
         _fila(f"fin: {len(ciclo.historia)} ciclos; fragmentos salteados "
               f"{lector.salteados} (de senales de otra version "
               f"{lector.otra_version}); sin h {ciclo.sin_h}; version "
@@ -4069,7 +4175,8 @@ def main(argv=None) -> list[dict]:
            if sin_fin else f"{a.minutos} min")
     _fila(f"en vivo: {raiz}; salida {salida}; {dur}; "
           f"{'sin cargar' if a.sin_cargar else 'carga lo que mejora'}; "
-          f"{'sin volcar' if a.sin_volcar else 'volcar en cada vuelta y al salir'}")
+          f"{'sin volcar' if a.sin_volcar else 'volcar en cada vuelta y al salir'}; "
+          + texto_ciclos(a))
     previas = {}
     if not a.sin_volcar:
         previas = {s: signal.signal(s, al_salir(servidor))
@@ -4090,12 +4197,13 @@ def main(argv=None) -> list[dict]:
             frs = lector.nuevos()
             pendientes += ciclo.agregar(frs) if frs else 0
             # el ciclo se dispara con ``pendientes >= --cada`` (las filas que ya
-            # estaban cuentan en el primero): ese es el avance que se informa
-            servidor.informar(pendientes, a.cada)
-            if pendientes >= a.cada:
+            # estaban cuentan en el primero) o, con ``--ciclos doble``, con las
+            # posiciones verificadas en el umbral: ese es el avance que se informa
+            servidor.informar(*ciclo.avance(pendientes))
+            if ciclo.toca(pendientes):
                 ciclo.correr(pendientes)
                 pendientes = 0
-                servidor.informar(pendientes, a.cada)
+                servidor.informar(*ciclo.avance(pendientes))
                 continue
             time.sleep(min(a.espera, max(0.0, fin - time.time())))
         if not a.sin_volcar:

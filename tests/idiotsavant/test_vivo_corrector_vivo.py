@@ -715,6 +715,91 @@ def test_cycle_row_counts_positions_per_segment(tmp_path):
     assert sum(x["apartadas"] for x in pt.values()) == r["apartadas"]
 
 
+def _doble(tmp_path, name, extra=()):
+    """Six fragments of 200 rows (7 verified positions each: 1400 per fragment),
+    read one fragment at a time, under ``--ciclos doble`` with the first cycle at
+    2000 positions."""
+    src = tmp_path / "frag"
+    if not src.exists():
+        for i in range(6):
+            FMT.escribir_fragmento(src, i + 1, _fragment(200, 70 + i, True, 100 * i))
+    return CV.main(["--fragmentos", str(src), "--salida", str(tmp_path / name),
+                    "--cada", "200", "--ventana", "300", "--ciclos", "doble",
+                    "--ciclos-primero", "2000", "--pasos", "5", "--lote", "512",
+                    "--minimo", "50", "--prioridad", "0", *extra])
+
+
+def test_cycles_double_first_at_threshold_then_when_positions_double(tmp_path,
+                                                                    capsys):
+    """Hand count: cumulative verified positions 1400, 2800, 4200, 5600, 7000,
+    8400. The first cycle runs at 2800 (>= 2000), the next one when 2 x 2800 = 5600
+    is reached, and none after (11200 is never reached). The window is everything
+    since startup (``--ventana 300`` is ignored): 400 rows, then 800."""
+    hist = _doble(tmp_path, "o")
+    assert [r["ciclos"]["verificadas_total"] for r in hist] == [2800, 5600]
+    assert [r["ciclos"]["umbral"] for r in hist] == [2000, 5600]
+    assert [r["ciclos"]["proximo"] for r in hist] == [5600, 11200]
+    assert [r["filas_nuevas"] for r in hist] == [400, 400]
+    assert [r["filas_ventana"] for r in hist] == [400, 800]
+    assert [r["verificadas"] for r in hist] == [2800, 5600]
+    assert all(r["entrenado"] for r in hist)
+    assert all(r["ciclos"]["tirados"]["fragmentos"] == 0 for r in hist)
+    out = capsys.readouterr().out
+    assert ("ciclos doble: el primero a 2000 posiciones verificadas desde el "
+            "arranque") in out
+    assert ("fila corrector_vivo ciclo 2 ventana: ciclos doble, todo el arranque; "
+            "posiciones verificadas leidas 5600 (umbral de este ciclo 5600, ultimo "
+            "entrenamiento a 2800); proximo a 11200") in out
+
+
+def test_cycles_double_memory_cap_drops_the_oldest_fragments(tmp_path):
+    """With a cap of 2.5 fragments of positions, the window keeps the two newest:
+    at the second cycle (after the 4th fragment) two fragments were dropped (400
+    rows, 2800 positions), and the cycle trains on the 2800 that remain. The
+    trigger still counts every position read since startup."""
+    pos, _ = _pos(tmp_path / "uno", _fragment(200, 70, True, 0))
+    tope = 2.5 * CV.bytes_de(pos) / 2 ** 20
+    hist = _doble(tmp_path, "o", ("--ciclos-memoria", repr(tope)))
+    assert [r["ciclos"]["verificadas_total"] for r in hist] == [2800, 5600]
+    assert hist[0]["ciclos"]["tirados"] == {"fragmentos": 0, "filas": 0,
+                                            "posiciones": 0}
+    assert hist[1]["ciclos"]["tirados"] == {"fragmentos": 2, "filas": 400,
+                                            "posiciones": 2800}
+    assert [r["filas_ventana"] for r in hist] == [400, 400]
+    assert [r["verificadas"] for r in hist] == [2800, 2800]
+    assert hist[1]["memoria_mb"] <= tope + 0.1
+
+
+def test_cycles_default_is_every_cada_rows_and_double_retries_only_with_new(
+        tmp_path):
+    """Default (``cada``): a cycle when the new rows reach ``--cada`` and the
+    progress sent to the engine is (new rows, ``--cada``), as before. ``doble``: the
+    progress is (verified positions, threshold); a cycle that did not train is not
+    repeated until new positions arrive; after a trained one, the threshold
+    doubles."""
+    a = CV.argumentos(["--salida", str(tmp_path / "a"), "--cada", "300"])
+    assert a.ciclos == "cada"
+    c = CV.Ciclo(a, tmp_path / "a", None)
+    assert not c.toca(299) and c.toca(300)
+    assert c.avance(120) == (120, 300)
+    a = CV.argumentos(["--salida", str(tmp_path / "b"), "--ciclos", "doble",
+                       "--ciclos-primero", "100"])
+    c = CV.Ciclo(a, tmp_path / "b", None)
+    c.verif_total = 99
+    assert not c.toca(10 ** 6) and c.avance(5) == (99, 100)
+    c.verif_total = 150
+    assert c.toca(0)
+    c.verif_intento = 150          # a cycle ran at 150 and did not train
+    assert not c.toca(0)
+    c.verif_total = 151
+    assert c.toca(0)
+    c.verif_ultimo = 151           # it trained at 151
+    assert c.umbral() == 302 and not c.toca(0) and c.avance(0) == (151, 302)
+    with pytest.raises(SystemExit):
+        CV.main(["--fragmentos", str(tmp_path), "--ciclos", "doble",
+                 "--ciclos-primero", "0", "--prioridad", "0"])
+
+
 def test_offline_diagnostic_matches_direct_computation(tmp_path, capsys):
     """Offline the cycle adds a diagnostic: trainable weights, new against served
     per segment on the held-out part (per-request interval), expected acceptance on
