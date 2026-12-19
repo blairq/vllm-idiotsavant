@@ -96,6 +96,7 @@ and live adaptation — 2026-12-19):
 | **PP — 9k prompt** (warm JIT) | **2,862 tok/s** (3.19 s) | **8,094 tok/s** (1.13 s) |
 | **PP — 28k / 57k prompt** | **2,368 / 2,014 tok/s** | **8,191 / 7,781 tok/s** |
 | **8k needle-in-a-haystack recall** | **Exact** | **Exact** |
+| **KL vs BF16 base** (top-20, 16×4k) | **0.0178** (assistant tok) | **median 0.0102** / mean 0.1402 (chat vs pre-LoRA base, 89.2% top-1) |
 
 ## What this fork adds to vLLM
 
