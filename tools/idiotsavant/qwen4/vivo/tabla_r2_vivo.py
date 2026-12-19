@@ -366,7 +366,12 @@ class Vivo:
             self.W = torch.zeros(a.disp.ntot, dtype=torch.float32,
                                  requires_grad=True)
         if self.opt is None:
-            self.opt = torch.optim.Adam([self.W], lr=a.lr)
+            self.opt = torch.optim.AdamW([self.W], lr=a.lr, weight_decay=0.15)
+        for pg in self.opt.param_groups:
+            pg["lr"] = a.lr
+            pg["initial_lr"] = a.lr
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self.opt, T_max=max(1, a.pasos), eta_min=a.lr * 0.1)
         rng = np.random.default_rng(semilla)
         M = len(Pe["p"])
         hist, t0, hechos = [], time.time(), 0
@@ -381,6 +386,7 @@ class Vivo:
             self.opt.zero_grad()
             loss.backward()
             self.opt.step()
+            sched.step()
             with torch.no_grad():
                 self.W.clamp_(-TF.VALOR_MAX, TF.VALOR_MAX)
                 if paso >= paso_ema:
