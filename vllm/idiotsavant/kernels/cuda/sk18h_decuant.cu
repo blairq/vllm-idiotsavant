@@ -138,16 +138,31 @@ sk18h_decuant_tile(
         dst[0] = make_uint4(y[0] | (y[1] << 16), y[2] | (y[3] << 16), y[4] | (y[5] << 16), y[6] | (y[7] << 16));
         dst[1] = make_uint4(y[8] | (y[9] << 16), y[10] | (y[11] << 16), y[12] | (y[13] << 16), y[14] | (y[15] << 16));
     }
-    // V: (t, h, 8 dims) desde la traspuesta en shared
+    // V: (t, h, 8 dims) desde la traspuesta en shared (cada warp de 32 lanes cubre 1 (t, h) entero)
     unsigned short* oV = out + (((size_t)i * 2 + 1) * BS + o0) * NH * QD;
     for (int x = tid; x < nt * NH * (QD / 8); x += 256) {
-        const int th = x / (QD / 8), g = x - th * (QD / 8);   // th = t * NH + h
+        const int th = x / (QD / 8), g = x - th * (QD / 8);   // th = t * NH + h, g = lane (0..31)
         const int t = th / NH, h = th - t * NH;
         int vx[8];
 #pragma unroll
         for (int e = 0; e < 8; ++e) vx[e] = (int)(signed char)sV[(h * QD + g * 8 + e) * VSTR + t];
         unsigned short y[8];
+#if ROTV
+        const int svf = sE[2 * th + 1];
+        int xv[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) xv[e] = vx[e] * svf;
+        fwht_lanes(xv, g);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int d = g * 8 + e;
+            const int yv = xv[e] * signos[d];
+            const unsigned long long uv = (unsigned long long)(yv < 0 ? -(long long)yv : (long long)yv) * 32769ull;
+            y[e] = (unsigned short)q_a_fp16(uv, ev - 34, yv < 0);
+        }
+#else
         dq8(vx, sE[2 * th + 1], ev - 30, y);
+#endif
         *reinterpret_cast<uint4*>(oV + (size_t)th * QD + g * 8) =
             make_uint4(y[0] | (y[1] << 16), y[2] | (y[3] << 16), y[4] | (y[5] << 16), y[6] | (y[7] << 16));
     }

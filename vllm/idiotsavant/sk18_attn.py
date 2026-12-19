@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 
 import numpy as np
 import torch
@@ -264,8 +265,12 @@ def _coef():
 
 # Defines de los kernels del camino int8, en un solo lugar: los usan _kernels() y
 # tools/idiotsavant/ptx_recursos.py, que compila exactamente lo mismo que el servidor.
+def _rotv() -> bool:
+    return os.environ.get("VLLM_SK18_ROTV", "1") != "0"
+
+
 def _defs_escribir() -> list[str]:
-    return []
+    return ["-DROTV=1"] if _rotv() else []
 
 
 # Tokens por bloque de la decuantizacion del prefill (sk18h_decuant_tile, 8 warps). 0 = el kernel de
@@ -278,7 +283,10 @@ def _entrada_decuant() -> str:
 
 
 def _defs_decuant() -> list[str]:
-    return [f"-DTT={DECUANT_TT}"] if DECUANT_TT else []
+    d = [f"-DTT={DECUANT_TT}"] if DECUANT_TT else []
+    if _rotv():
+        d.append("-DROTV=1")
+    return d
 
 
 def _warps_decuant() -> int:
@@ -323,13 +331,13 @@ def _kernels(md="int8"):
                               'sk18h_prep2', defs=arb, warps=1),
                   union=Kernel("sk18h_union4.cu", "sk18h_union4", defs=defs, warps=1),
                   decuant=Kernel("sk18h_decuant.cu", _entrada_decuant(), defs=_defs_decuant(), warps=_warps_decuant()),
-                  decuant1=Kernel("sk18h_decuant.cu", "sk18h_decuant", warps=1),
-                  salida=Kernel("sk18h_salida.cu", "sk18h_salida", warps=1))
+                  decuant1=Kernel("sk18h_decuant.cu", "sk18h_decuant", defs=["-DROTV=1"] if _rotv() else [], warps=1),
+                  salida=Kernel("sk18h_salida.cu", "sk18h_salida", defs=["-DROTV=1"] if _rotv() else [], warps=1))
         if _arbol():
             ks["prep30"] = Kernel("sk18h_prep2.cu", "sk18h_prep2", defs=arb + ["-DQSF=1"], warps=1)
             ks["sk30"] = Kernel("sk30_decode_1pasada.cu", "sk30_decode",
                                 defs=_defs_sk30(), warps=4 * SK30_NQ)
-            ks["sk30u"] = Kernel("sk30_decode_1pasada.cu", "sk30_union", defs=["-DROTV=1"] if False else [], warps=8)
+            ks["sk30u"] = Kernel("sk30_decode_1pasada.cu", "sk30_union", defs=["-DROTV=1"] if _rotv() else [], warps=8)
         for x in ks.values():
             x.cargar()
         _k[dev] = ks
@@ -541,7 +549,7 @@ def escribir(impl, layer, key, value, kv_cache, slot_mapping):
             kk_ = key[:n].float()
             vv_ = value[:n].float()
             kk_ = _rotar_q_prefill(kk_.view(n, -1, QD).to(torch.float32))
-            if md == "int4":   # la V tambien va rotada (int4, o int8 con ROTV)
+            if md == "int4" or _rotv():   # la V tambien va rotada (int4, o int8 con ROTV)
                 vv_ = _rotar_q_prefill(vv_.view(n, -1, QD).to(torch.float32))
             sk = float(kk_.abs().amax(-1)[ok].max()) / niv
             sv = float(vv_.abs().amax(-1)[ok].max()) / niv
@@ -813,7 +821,7 @@ def _decode_uniforme(impl, query, kv_cache, md, output, B, L, capturando):
     else:
         ks["union"].lanzar((R, NG), [oh, ol, om, os_, mqb, dcap, seq, Og, Sg, R, NCH, cpg, nh * MB, bs, 0])
     o16 = output[:nt].view(torch.int16)
-    if mo == "int4":
+    if mo == "int4" or _rotv():
         ks["salida"].lanzar((nt, nh * G), [Og, Sg, c.refs, _signos_dev(dev), o16, NG, R, L, nh, G, MB, VSH])
     else:
         ks["salida"].lanzar((nt, nh * G), [Og, Sg, c.refs, o16, NG, R, L, nh, G, MB, VSH])
