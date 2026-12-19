@@ -80,6 +80,7 @@ services:
       - VLLM_Q4_BORRADOR_PENAL=1
       - VLLM_Q4_BORRADOR_FILTROS=1
       - VLLM_Q4_BORRADOR_VOCAB=${Q4_BORRADOR_VOCAB:-140800}
+      - VLLM_SM86_SAGE_ATTN=${VLLM_SM86_SAGE_ATTN:-1}
       - VLLM_Q4_VIVO_ENTRENADORES=${VIVO_TRAINERS:-1}
     # Healthy means it actually generates, not just that /health answers.
     healthcheck:

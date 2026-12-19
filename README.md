@@ -80,6 +80,23 @@ is quantized from an abliterated BF16, so the gap mixes abliteration, quantizati
 table (including vision, where it loses) and methodology in the
 [model card](https://huggingface.co/BlairQ/qwen3.8_27b_idiotSavant_sm_86#benchmarks-against-the-bf16-model-card).
 
+## Performance (2× RTX 3090, TP=2)
+
+Measured on 2× RTX 3090 (sm_86, PCIe, TP=2) with the current stack (`W4A8` Marlin, `int8_per_token_head` KV,
+**SageAttention `s8+f16`**, **140k Latin+Code draft vocab trim**, and **optimized DFlash2** with tree drafting
+and live adaptation — 2026-12-19):
+
+| Metric (English workloads, 1 request unless noted) | **Qwen3.8-27B** (`fp16`) | **Qwen4-35B-A3B** (`bf16`) |
+|---|---:|---:|
+| **TG — Code** (`t=0.0`, 512 output tok) | **241.0 tok/s** | **497.9 tok/s** |
+| **TG — Prose** (512 output tok) | **202.7 tok/s** (`t=1.0`) | **247.2 tok/s** (`t=0.0`) |
+| **TG — 9k context** (`t=0.0`, 256 output tok) | **201.5 tok/s** | **367.4 tok/s** |
+| **TG — Multi-request aggregate** | — | **650.9 tok/s** (6 concurrent) |
+| **PP — 4k prompt** (warm JIT) | **2,103 tok/s** (2.01 s) | **7,282 tok/s** (0.58 s) |
+| **PP — 9k prompt** (warm JIT) | **2,836 tok/s** (3.22 s) | **8,094 tok/s** (1.13 s) |
+| **PP — 28k / 57k prompt** | **2,368 / 2,014 tok/s** | **8,191 / 7,781 tok/s** |
+| **8k needle-in-a-haystack recall** | **Exact** | **Exact** |
+
 ## What this fork adds to vLLM
 
 Everything below is on by default unless it names a flag or key. Optimizations that only make
@@ -191,12 +208,7 @@ Compiled at runtime (`nvcc -ptx` → `ptxas` → `cuModuleLoadData`) and cached 
 - **`min_p` / `logit_bias` with speculation** are dropped with a warning instead of rejecting the
   request.
 
-#### Measured throughput (2026-12-19, 2× RTX 3090, TP=2, 1 request)
-
-| Model | Code EN (`t=0.0`) | Code ES (`t=0.0`) | Prose (`t=1.0`) | Decode @ 9k ctx | Prefill ~4k | Prefill ~9k |
-|---|---:|---:|---:|---:|---:|---:|
-| **Qwen3.8-27B** (`fp16`, DFlash2 + SageAttn + 140k trim) | **241.0 tok/s** | **244.2 tok/s** | **202.7 tok/s** | **201.5 tok/s** | **2,103 tok/s** | **2,836 tok/s** |
-| **Qwen4-35B-A3B** (`bf16`, DFlash2 + SageAttn + 140k trim) | **497.9 tok/s** | **414.4 tok/s** | **226.4 tok/s** | **367.4 tok/s** | **7,282 tok/s** | **8,094 tok/s** |
+See [Performance (2× RTX 3090, TP=2)](#performance-2-rtx-3090-tp2) above for measured PP and TG numbers on both models.
 
 ### Prefix cache and KV offloading
 

@@ -55,7 +55,7 @@ services:
       - PUERTO=8320
       - MAX_LEN=${MAX_LEN:-450000}
       - Q4_MAX_NUM_SEQS=${MAX_NUM_SEQS:-6}
-      - Q4_NUM_SPEC_TOKENS=${NUM_SPEC_TOKENS:-5}
+      - Q4_NUM_SPEC_TOKENS=${NUM_SPEC_TOKENS:-7}
       - Q4_SIN=ple_vram                # n-gram table in pinned RAM instead of VRAM
       - HOME=/root
       - VLLM_CACHE_ROOT=/root/.cache/vllm
@@ -64,7 +64,34 @@ services:
       - HF_HUB_OFFLINE=1               # everything is local
       - VLLM_NO_USAGE_STATS=1
       - NVIDIA_VISIBLE_DEVICES=all
+      # sm_86 SageAttention + 140k Latin+Code drafter vocab trim (100% EN/ES/code coverage)
+      - VLLM_SM86_SAGE_ATTN=${VLLM_SM86_SAGE_ATTN:-1}
       - VLLM_Q4_BORRADOR_VOCAB=${Q4_BORRADOR_VOCAB:-140800}
+      # Live drafter adaptation (cabeza_i8 + Tabla R2 2^20 + short-term memory + pairs; 0.5 GB cap)
+      - VLLM_Q4_VIVO=${VIVO:-1}
+      - VLLM_Q4_VIVO_DIR=/root/.cache/vllm/idiotsavant/vivo_q4/corridas
+      - VLLM_Q4_VIVO_CAPTURA=0
+      - VLLM_Q4_VIVO_CONTROL=0
+      - VLLM_Q4_VIVO_MEMORIA_N=${Q4_VIVO_MEMORIA_N:-512}
+      - VLLM_Q4_VIVO_PARES_N=${Q4_VIVO_PARES_N:-1024}
+      - VLLM_Q4_VIVO_CORRECTOR=${Q4_VIVO_CORRECTOR:-1}
+      - VLLM_Q4_VIVO_CORRECTOR_OCULTA=64
+      - VLLM_Q4_VIVO_CORRECTOR_ESTADO=0
+      - VLLM_Q4_VIVO_CORRECTOR_DISCO_GB=${VIVO_DISK_GB:-0.5}
+      - VLLM_Q4_VIVO_COPIA=0
+      - VLLM_Q4_VIVO_CABEZA=${VIVO_CABEZA:-1}
+      - VLLM_Q4_VIVO_TABLA=${VIVO_TABLA:-1}
+      - VLLM_Q4_VIVO_TABLA_BITS=20
+      - VLLM_Q4_VIVO_ENTRENADORES=${VIVO_TRAINERS:-1}
+      # Reduced tree speculation + fused sm_86 kernels (SK-71 GDN, SK-94 MoE, SK-43 router)
+      - VLLM_Q4_ARBOL=${Q4_ARBOL:-1}
+      - VLLM_Q4_ARBOL_FORMA=${Q4_ARBOL_FORMA:-1}
+      - VLLM_Q4_ARBOL_RESIDUO=${Q4_ARBOL_RESIDUO:-1}
+      - VLLM_Q4_ARBOL_FORMA_RECALIBRAR=${Q4_ARBOL_FORMA_RECALIBRAR:-1}
+      - VLLM_Q4_ARBOL_HOJA_UNICA=${Q4_ARBOL_HOJA_UNICA:-1}
+      - VLLM_Q4_GDN_SUELTA_SK71=${Q4_GDN_SUELTA_SK71:-1}
+      - VLLM_Q4_MOE_ENTERO=${Q4_MOE_ENTERO:-1}
+      - VLLM_Q4_ROUTER_SK=${Q4_ROUTER_SK:-1}
       - VLLM_API_KEY=${VLLM_API_KEY:-idiotsavantftw}
     # Healthy means it actually generates, not just that /health answers.
     healthcheck:
