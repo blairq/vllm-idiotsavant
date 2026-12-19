@@ -42,7 +42,7 @@ def _h3(a, b, c, BITS: tl.constexpr):
 @triton.jit
 def tabla_r2_kernel(pares_ptr, out_ptr, cand_ptr, ancla_ptr, req_ptr, temp_ptr,
                     tau_ptr, grupo_ptr, apag_ptr, uso_ptr, tope_ptr, w_ptr,
-                    hist_ptr, nh_ptr, HAS_HIST, VIVO,
+                    hist_ptr, nh_ptr, HAS_HIST, g_ptr, HAS_G: tl.constexpr, VIVO,
                     P: tl.constexpr, K: tl.constexpr, NTOT: tl.constexpr,
                     OFF_A: tl.constexpr, OFF_B: tl.constexpr, BC: tl.constexpr,
                     BA: tl.constexpr, BB: tl.constexpr, NO_HAY: tl.constexpr):
@@ -58,6 +58,7 @@ def tabla_r2_kernel(pares_ptr, out_ptr, cand_ptr, ancla_ptr, req_ptr, temp_ptr,
     if vivo:
         base_sc = (r * P + j) * K * K
         temp = tl.load(temp_ptr + rs0)
+        tsafe = tl.where(temp != 0.0, temp, 1.0)
         tau = tl.load(tau_ptr + rs0 * P + j)
         tope = tl.load(tope_ptr)
         cand = tl.load(cand_ptr + (r * P + j) * K + ok).to(tl.int64)
@@ -95,4 +96,7 @@ def tabla_r2_kernel(pares_ptr, out_ptr, cand_ptr, ancla_ptr, req_ptr, temp_ptr,
         g = gc + ga + gb + gt
         g = tl.minimum(tl.maximum(g, -tope), tope)
         s = tl.load(pares_ptr + base_sc + p * K + ok).to(tl.float32)
-        tl.store(out_ptr + base_sc + p * K + ok, s + tau * temp * g)
+        tl.store(out_ptr + base_sc + p * K + ok, s + tau * tsafe * g)
+        if HAS_G != 0:
+            fb = ((r * P + j) * K + p) * K
+            tl.store(g_ptr + fb + ok, g.to(tl.float16))

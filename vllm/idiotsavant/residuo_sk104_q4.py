@@ -241,15 +241,18 @@ def _sk104_paso(tgt_ptr, tgt_s0, dr_ptr, dr_s0, dr_s1, ds_ptr, num_ptr, smp_ptr,
     log_p = tl.full([], 0.0, tl.float32)
     log_tau = tl.full([], 0.0, tl.float32)
     for i in tl.static_range(NI):
+        en_r = i < tau
         x = tl.maximum(tl.load(ds_ptr + fila0 + i + 1).to(tl.int64), 0)
-        lse_t = tl.load(max_ptr + r * NW + i) + tldevice.log(
-            tl.load(sum_ptr + r * NW + i))
-        lse_d = tl.load(max_ptr + r * NW + T + i) + tldevice.log(
-            tl.load(sum_ptr + r * NW + T + i))
-        lp = tl.load(tgt_ptr + (fila0 + i).to(tl.int64) * tgt_s0 + x) - lse_t
-        lq = tl.div_rn(tl.load(dr_ptr + sl * dr_s0 + i * dr_s1 + x).to(tl.float32),
+        lse_t = tl.load(max_ptr + r * NW + i, mask=en_r, other=0.0) + tldevice.log(
+            tl.maximum(tl.load(sum_ptr + r * NW + i, mask=en_r, other=1.0), 1e-30))
+        lse_d = tl.load(max_ptr + r * NW + T + i, mask=en_r, other=0.0) + tldevice.log(
+            tl.maximum(tl.load(sum_ptr + r * NW + T + i, mask=en_r, other=1.0), 1e-30))
+        lp = tl.load(tgt_ptr + (fila0 + i).to(tl.int64) * tgt_s0 + x, mask=en_r, other=0.0) - lse_t
+        lq = tl.div_rn(tl.load(dr_ptr + sl * dr_s0 + i * dr_s1 + x, mask=en_r, other=0.0).to(tl.float32),
                        tq) - lse_d
-        log_p = tl.where(i < tau, tl.minimum(log_p + lp - lq, 0.0), log_p)
+        cand_lp = log_p + lp - lq
+        cand_lp = tl.where(cand_lp == cand_lp, cand_lp, -1e30)
+        log_p = tl.where(en_r, tl.minimum(cand_lp, 0.0), log_p)
         log_tau = tl.where(tau == i + 1, log_p, log_tau)
     tix = tl.minimum(tau, K - 1)
     lt = tl.load(max_ptr + r * NW + tau) + tldevice.log(tl.load(sum_ptr + r * NW + tau))

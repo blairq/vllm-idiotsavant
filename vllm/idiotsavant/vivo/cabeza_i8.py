@@ -387,7 +387,7 @@ def adelante_cuda(x, q, s, sg, gscale, ctx_ancla, V, b, Ep, Ea, mv, sv, U, mu,
         capa_i8_kernel[(T,)](
             xq, y8, ctx_ancla, V, b, Ep, Ea, mv, sv, U, mu, su, uso,
             p_run, int(ctx_ancla.shape[0]),
-            HS=HS, R=R, P_POS=P_POS, N_ANC=N_ANC, BITS_ANC=BITS_ANC,
+            HS=int(xq.shape[-1]), R=R, P_POS=P_POS, N_ANC=N_ANC, BITS_ANC=BITS_ANC,
             NO_HAY=NO_HAY, BK=BK, BC=BC, num_warps=4)
     n = min(T, cap_xq.shape[0])
     if n:

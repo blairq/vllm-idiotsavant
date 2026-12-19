@@ -326,7 +326,8 @@ def _rejection_sample(target_logits, draft_logits, draft_sampled, cu_num_logits,
         return _rejection0(target_logits, draft_logits, draft_sampled, cu_num_logits, pos,
                            idx_mapping, expanded_idx_mapping, expanded_local_pos, temperature,
                            seed, num_speculative_steps, synthetic_conditional_rates,
-                           use_fp64=use_fp64, use_block_verification=use_block_verification)
+                           use_fp64=use_fp64, use_block_verification=use_block_verification,
+                           vivo_buffers=vivo_buffers)
     from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
     R, T = cu_num_logits.shape[0] - 1, E.T
     uniforme_valido = E.uniforme and (pos.shape[0] == R * T)

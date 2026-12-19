@@ -58,19 +58,17 @@ def _mezcla(h, n):
 
 @triton.jit
 def _buscar(nkey_ptr, ncnt_ptr, base, clave, NL):
-    """(esta, conteo) de cada clave (cualquier forma) en la tabla de ``base``."""
+    """(esta, conteo) de cada clave en la tabla de ``base`` (sin cargar ncnt)."""
     b0 = (clave ^ (clave >> 33)) & (NL - 1)
     esta = clave == 0
-    cnt = (clave * 0).to(tl.int32)
     alto = clave == 0
     for i in tl.static_range(SONDEO):
         b = (b0 + i) & (NL - 1)
         kk = tl.load(nkey_ptr + base + b)
         hit = (kk == clave) & (~alto)
-        cnt = tl.where(hit, tl.load(ncnt_ptr + base + b), cnt)
         esta = esta | hit
         alto = alto | hit | (kk == 0)
-    return esta, cnt
+    return esta, (clave * 0).to(tl.int32)
 
 
 @triton.jit(do_not_specialize=["stride_s", "KMAX"])
@@ -321,13 +319,16 @@ def senales_prev_kernel(
         vivo_l = ok >= 0
         largo_k = ok * 0
         for n in tl.static_range(1, 9):
-            c = tl.sum(tl.where(o8 == n - 1, ctx, 0), 0)
-            pw = pw * MUL
-            a = a + (c + 1) * pw
-            e_n, _ = _buscar(nkey_ptr, ncnt_ptr, nbase,
-                             _mezcla(a + cand + 1, a * 0 + n), NL)
-            vivo_l = vivo_l & e_n & (n <= nc)
-            largo_k += vivo_l.to(tl.int32)
+            if n <= nc:
+                c = tl.sum(tl.where(o8 == n - 1, ctx, 0), 0)
+                pw = pw * MUL
+                a = a + (c + 1) * pw
+                e_n, _ = _buscar(nkey_ptr, ncnt_ptr, nbase,
+                                 _mezcla(a + cand + 1, a * 0 + n), NL)
+                vivo_l = vivo_l & e_n
+                largo_k += vivo_l.to(tl.int32)
+            else:
+                vivo_l = ok < 0
         x_largo = largo_k.to(tl.float32) / 8.0
         # cola del Qwen4: el token k literal en las filas guardadas para j (la de
         # la cadena si j < n; en j = 0 tambien la de la hoja), sus 16 y el mas
@@ -375,7 +376,7 @@ def senales_prev_kernel(
         gk = tl.minimum(tl.maximum(gk, -tope), tope)
         gk = tl.where(uso > 0, gk, 0.0)
         if uso > 0:
-            tl.store(out_ptr + base_sc + p * K + ok, s + tau * temp * gk)
+            tl.store(out_ptr + base_sc + p * K + ok, s + esc * gk)
         fb = ((r * P + j) * K + p) * K
         tl.store(g_ptr + fb + ok, gk.to(tl.float16))
         xb = fb * D

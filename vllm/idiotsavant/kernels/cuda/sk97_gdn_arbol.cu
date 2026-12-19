@@ -318,7 +318,7 @@ sk97_gdn_arbol(const unsigned short* __restrict__ qkvz, const unsigned short* __
         return;
     }
     const int* pp = padre ? padre + n * TM : nullptr;
-    const int ncam = nacc[n] - 1;
+    const int ncam = max(nacc[n] - 1, 0);
     const int* cm = camino ? camino + n * TM : nullptr;
     // columnas de la ventana de la raiz: las 3 ultimas de [0, 1, 2, 2 + camino...]
     int col[3];

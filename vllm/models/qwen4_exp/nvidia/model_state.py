@@ -70,9 +70,11 @@ class Qwen4ExpModelState(MambaHybridModelState):
         # the walk for its per-request tau.
         if (envs.VLLM_Q4_BORRADOR_PENAL or envs.VLLM_Q4_BORRADOR_FILTROS
                 or envs.VLLM_Q4_VIVO):
-            from vllm.idiotsavant import borrador_muestreo_q4
+            from vllm.idiotsavant import borrador_muestreo_q4, opciones as _isv_op
 
-            borrador_muestreo_q4.install(sampler, self.vllm_config)
+            if (self.vllm_config.speculative_config is not None
+                    and not _isv_op.actual().tree_drafting):
+                borrador_muestreo_q4.install(sampler, self.vllm_config)
         return super().custom_sampler(sampler)
 
     def _prepare_ngram_context(

@@ -244,7 +244,7 @@ class RejectionSampler:
                 input_batch.expanded_local_pos[lo:hi],
                 vivo_buffers=vivo_buffers,
             )
-            if vivo_buffers is not None:  # [Q4 vivo] lo que leyo el rechazo
+            if vivo_buffers is not None and "vocab_size" in vivo_buffers:  # [Q4 vivo] lo que leyo el rechazo
                 _vivo.rechazo(
                     processed_logits,
                     sampled,
@@ -272,6 +272,8 @@ class RejectionSampler:
                     min(processed_logits.shape[-1], draft_logits.size(-1)),
                     input_batch.expanded_idx_mapping[lo:hi],
                     input_batch.expanded_local_pos[lo:hi],
+                    h_lo=lo,
+                    h_hi=hi,
                 )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,
@@ -286,6 +288,9 @@ class RejectionSampler:
             del processed_logits
             sampled_chunks.append(sampled)
             num_sampled_chunks.append(num_sampled)
+
+        if _vivo.ACTIVO:
+            _vivo.limpiar_h_target()
 
         if len(sampled_chunks) == 1:
             logprobs_tensors = logprobs_chunks[0] if logprobs_chunks else None

@@ -1070,9 +1070,23 @@ class Memoria:
         (``segmentos``: 1 + vueltas de desalojo); ``abierto``: todavia ocupa
         ranura."""
         ranura = {p: r for r, p in enumerate(self._pedido_ranura) if p is not None}
+        # Batchear en una sola transferencia GPU->CPU todos los segmentos cerrados
+        # que todavia estan en GPU (los segmentos cerrados son inmutables).
+        pend_refs = []
+        pend_t = []
+        for reg in self.pedidos.values():
+            tr = reg["tramos"]
+            for i, (x, s) in enumerate(tr):
+                if isinstance(x, torch.Tensor):
+                    pend_refs.append((tr, i, s))
+                    pend_t.append(x)
+        if pend_t:
+            vals = torch.stack(pend_t).cpu().tolist()
+            for (tr, i, s), v in zip(pend_refs, vals):
+                tr[i] = (v, s)
         out = {}
         for pedido, reg in self.pedidos.items():
-            segs = [(x.cpu().tolist(), s) for x, s in reg["tramos"]]
+            segs = list(reg["tramos"])
             if pedido in ranura:
                 r = ranura[pedido]
                 tot, por_t = self._lista_ranura(r)

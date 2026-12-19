@@ -323,10 +323,10 @@ class Corrector:
             P=P, K=K, D=D, OC=self.OC, ENT=self.ENT, num_warps=4)
         if self.tabla is not None:
             # la tabla R2 (VLLM_Q4_VIVO_TABLA) en el lugar de g: con su ranura > 0
-            # reescribe las filas de ``out``; con la 0 no toca nada
+            # reescribe las filas de ``out`` y ``self.g``; con la 0 no toca nada
             self.tabla.aplicar(pares, out, cand, ancla, req, temp_t, tau_t, grupo_t,
                                self.apag, self.tope_t, num_reqs, P, K, opciones.VIVO,
-                               hist=self.hist, nh=self.nh)
+                               hist=self.hist, nh=self.nh, g_out=self.g)
         return out
 
     def calentar(self, vivo, spec=None) -> dict:
@@ -520,7 +520,8 @@ class Corrector:
             gk = torch.relu(h) @ self.w2[uso] + self.b2[uso]
             gk = gk.clamp(-tope, tope)
             if uso > 0:
-                out[r, j, p] = s + tau * temp * gk
+                tsafe = temp if temp != 0 else 1.0
+                out[r, j, p] = s + tau * tsafe * gk
             else:
                 gk = torch.zeros_like(gk)
             self.g[r, j, p] = gk.half()
@@ -1181,8 +1182,8 @@ class CapturaLiviana:
         self.lp[e, paso] = lp.float()
         self._host("rechazo", t0)
 
-    def rechazo_htarget(self, h_t: torch.Tensor, estado: torch.Tensor,
-                        paso: torch.Tensor, spec) -> None:
+    def rechazo_htarget(self, h_t: torch.Tensor, cu: torch.Tensor,
+                        estado: torch.Tensor, paso: torch.Tensor, spec) -> None:
         """Captura el estado oculto final del target (cuantizado int8 por token
         en el mismo espacio que xq/sx) en las filas verificadas del borrador."""
         if not self._este or self.htq is None or h_t.ndim != 2:
@@ -1190,10 +1191,15 @@ class CapturaLiviana:
         if int(h_t.shape[1]) != self.hs_cab or h_t.shape[0] == 0:
             return
         t0 = time.perf_counter_ns()
+        filas = h_t.shape[0]
+        cu64 = cu.to(torch.int64)
+        idx = torch.arange(filas, device=h_t.device)
+        req = torch.searchsorted(cu64[1:], idx, right=True)
         est = estado.to(torch.int64)
         pas = paso.to(torch.int64)
         nf = int(self.fila_de.shape[0])
-        borr = (pas >= 0) & (pas < P) & (est >= 0) & (est < nf)
+        borr = ((pas >= 0) & (pas < cu64[req + 1] - cu64[req] - 1)
+                & (pas < P) & (est >= 0) & (est < nf))
         e = torch.where(borr, self.fila_de[est.clamp(0, nf - 1)], self.sobra)
         j = pas.clamp(0, P - 1)
         # Si el borrador usa lm_head_int8_q4 (Qwen4-35B), proyectar h_t con SK-42bf

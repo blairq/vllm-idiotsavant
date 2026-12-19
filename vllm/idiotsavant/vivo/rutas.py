@@ -145,16 +145,41 @@ def _validar_alfa(cuerpo: dict) -> dict:
     return orden
 
 
+def _archivo_confinado(archivo) -> tuple[pathlib.Path, int]:
+    """Valida que ``archivo`` sea ruta absoluta, archivo regular y viva bajo la
+    carpeta base de borrador vivo o la raiz del corrector."""
+    import stat
+
+    if not isinstance(archivo, str) or not archivo.startswith("/"):
+        raise ValueError("archivo: va una ruta absoluta (dentro del contenedor)")
+    bases = [opciones.carpeta_base().parent.resolve()]
+    rc = opciones.raiz_corrector()
+    if rc is not None:
+        bases.append(rc.resolve())
+        bases.append(rc.parent.resolve())
+    ruta = pathlib.Path(archivo).resolve()
+    if not any(ruta.is_relative_to(b) for b in bases):
+        raise ValueError(f"archivo: va dentro de {bases[0]}")
+    try:
+        st = ruta.stat()
+    except OSError as e:
+        raise ValueError(f"archivo: {type(e).__name__}: {e}") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("archivo: debe ser un archivo regular")
+    return ruta, int(st.st_size)
+
+
 def _validar_ranura(cuerpo: dict) -> dict:
     s = _entero(cuerpo.get("ranura"), "ranura", 1, opciones.RANURAS - 1)
     version = cuerpo.get("version")
     if isinstance(version, bool) or not isinstance(version, int) or version < 1:
         raise ValueError(f"version {version!r}: va un entero >= 1")
+    ruta, _ = _archivo_confinado(cuerpo.get("archivo"))
     # se lee aca tambien: un archivo que no sirve es 400 sin tocar los rangos, y el
     # sha256 viaja con la orden (el worker rechaza si el archivo cambio en el medio)
-    capa = adaptador.leer_capa(cuerpo.get("archivo"), opciones.tope_norma())
+    capa = adaptador.leer_capa(str(ruta), opciones.tope_norma())
     return {"tipo": "ranura", "ranura": s, "version": version,
-            "archivo": cuerpo["archivo"], "sha256": capa["sha256"]}
+            "archivo": str(ruta), "sha256": capa["sha256"]}
 
 
 def _validar_neutro(cuerpo: dict) -> dict:
@@ -206,16 +231,8 @@ def _validar_corrector(cuerpo: dict) -> dict:
         cuerpo = {"accion": "usar", "ranura": cuerpo["usar"]}
         accion = "usar"
     if accion == "cargar":
-        archivo = cuerpo.get("archivo")
-        if not isinstance(archivo, str) or not archivo.startswith("/"):
-            raise ValueError("archivo: va una ruta absoluta (dentro del contenedor)")
-        # solo bajo datos/t/borrador_vivo/ y de tamano acotado
-        base = opciones.carpeta_base().parent.resolve()
-        ruta = pathlib.Path(archivo).resolve()
-        if not ruta.is_relative_to(base):
-            raise ValueError(f"archivo: va dentro de {base}")
+        ruta, tam = _archivo_confinado(cuerpo.get("archivo"))
         try:
-            tam = ruta.stat().st_size
             if not 0 < tam <= cf.PESOS_MAX_BYTES:
                 raise ValueError(f"archivo: {tam} bytes (de 1 a "
                                  f"{cf.PESOS_MAX_BYTES})")
@@ -286,14 +303,8 @@ def _validar_cabeza(cuerpo: dict) -> dict:
     accion = cuerpo.get("accion")
     if accion == "cargar":
         archivo = cuerpo.get("archivo")
-        if not isinstance(archivo, str) or not archivo.startswith("/"):
-            raise ValueError("archivo: va una ruta absoluta (dentro del contenedor)")
-        base = opciones.carpeta_base().parent.resolve()
-        ruta = pathlib.Path(archivo).resolve()
-        if not ruta.is_relative_to(base):
-            raise ValueError(f"archivo: va dentro de {base}")
+        ruta, tam = _archivo_confinado(archivo)
         try:
-            tam = ruta.stat().st_size
             if not 0 < tam <= cf.PESOS_MAX_BYTES:
                 raise ValueError(f"archivo: {tam} bytes (de 1 a "
                                  f"{cf.PESOS_MAX_BYTES})")
@@ -337,15 +348,9 @@ def _validar_tabla(cuerpo: dict) -> dict:
     accion = cuerpo.get("accion")
     if accion == "cargar":
         archivo = cuerpo.get("archivo")
-        if not isinstance(archivo, str) or not archivo.startswith("/"):
-            raise ValueError("archivo: va una ruta absoluta (dentro del contenedor)")
-        base = opciones.carpeta_base().parent.resolve()
-        ruta = pathlib.Path(archivo).resolve()
-        if not ruta.is_relative_to(base):
-            raise ValueError(f"archivo: va dentro de {base}")
+        ruta, tam = _archivo_confinado(archivo)
         d = opciones.tabla_disposicion()
         try:
-            tam = ruta.stat().st_size
             if not 0 < tam <= d.max_bytes():
                 raise ValueError(f"archivo: {tam} bytes (de 1 a {d.max_bytes()} "
                                  f"con la tabla {d.texto()})")
@@ -638,6 +643,8 @@ async def _externo(request: Request) -> dict:
     clave = f"{origen}/{opciones.TRAMOS[t]}"
     antes = EXTERNO.get(clave)
     EXTERNO[clave] = valores
+    while len(EXTERNO) > 128:
+        EXTERNO.pop(next(iter(EXTERNO)))
     corrida.registro_api().evento(origen, "externo", antes, valores, motivo,
                                   {"tramo": opciones.TRAMOS[t],
                                    "evento": cuerpo.get("evento")})
@@ -659,24 +666,21 @@ async def _control(request: Request) -> dict:
     y el worker y el planificador deciden su grupo con ese; los que ya estaban no
     cambian de grupo. ``neutro`` no lo toca."""
     cuerpo = await _cuerpo(request)
-    motivo = cuerpo.get("motivo", "")
+    motivo = str(cuerpo.get("motivo", ""))[:512]
     reg = corrida.registro_api()
-    antes = reg.por_ciento
-    try:
-        if cuerpo.get("deshacer") is True:
-            if not _CONTROL_ANTES:
-                raise ValueError("deshacer: no hay orden de control para deshacer")
-            nuevo = _CONTROL_ANTES[-1]
-        else:
-            nuevo = _entero(cuerpo.get("por_ciento"), "por_ciento", 0, 100)
-    except ValueError as e:
-        reg.evento("api", "control", None, None, motivo, {"rechazo": str(e)})
-        raise HTTPException(status_code=400, detail=str(e)) from None
     async with _UNA_A_LA_VEZ:
-        if cuerpo.get("deshacer") is True:
-            _CONTROL_ANTES.pop()
-        else:
-            _CONTROL_ANTES[:] = [antes]
+        antes = reg.por_ciento
+        try:
+            if cuerpo.get("deshacer") is True:
+                if not _CONTROL_ANTES:
+                    raise ValueError("deshacer: no hay orden de control para deshacer")
+                nuevo = _CONTROL_ANTES.pop()
+            else:
+                nuevo = _entero(cuerpo.get("por_ciento"), "por_ciento", 0, 100)
+                _CONTROL_ANTES[:] = [antes]
+        except ValueError as e:
+            reg.evento("api", "control", None, None, motivo, {"rechazo": str(e)})
+            raise HTTPException(status_code=400, detail=str(e)) from None
         reg.por_ciento = nuevo
     reg.evento("api", "control", {"por_ciento": antes}, {"por_ciento": nuevo},
                motivo, {"deshacer": cuerpo.get("deshacer") is True})

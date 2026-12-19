@@ -112,8 +112,12 @@ def preparar_borrador(spec) -> None:
             f"VLLM_Q4_VIVO: la captura admite de 1 a {opciones.POSICIONES_MAX} "
             f"posiciones y {K} candidatos; el borrador tiene {p} y {k}")
     dev = spec.device
+    dt_h = getattr(spec, "dtype", None) or getattr(
+        getattr(spec, "model_config", None), "dtype", torch.bfloat16)
+    if dt_h not in (torch.bfloat16, torch.float16):
+        dt_h = torch.bfloat16
     spec._q4_vivo = {
-        "h5": torch.zeros(n, p, spec.hidden_size, dtype=torch.bfloat16, device=dev),
+        "h5": torch.zeros(n, p, spec.hidden_size, dtype=dt_h, device=dev),
         "cand": torch.zeros(n, p, K, dtype=torch.int32, device=dev),
         "unario": torch.zeros(n, p, K, dtype=torch.float16, device=dev),
         "pares": torch.zeros(n, p, K, K, dtype=torch.float16, device=dev),
@@ -125,6 +129,8 @@ def preparar_borrador(spec) -> None:
 
 def copiar_estado(spec, h: torch.Tensor, num_reqs: int) -> None:
     """``h`` ``[num_reqs, P, H]``: el estado final ANTES del adaptador."""
+    if opciones.nivel_captura() == 0 and (opciones.corrector() or {}).get("estado", 0) == 0:
+        return
     spec._q4_vivo["h5"][:num_reqs].copy_(h)
 
 
@@ -135,6 +141,12 @@ def adaptar(spec, h: torch.Tensor, num_reqs: int) -> torch.Tensor:
     if v is None:
         raise RuntimeError("VLLM_Q4_VIVO: el borrador corre antes de que exista el "
                            "estado del borrador vivo")
+    # Si corre cabeza_i8 o tabla_r2 sin adaptador LoRA explicito, evitar los dos
+    # bmm fp32 inutiles (~16 MB de temporales en 27B) dentro del grafo CUDA.
+    import os
+    if ((opciones.cabeza() or opciones.tabla())
+            and not os.environ.get("VLLM_Q4_VIVO_ADAPTADOR")):
+        return h
     p = h.shape[1]
     pedido = spec.sample_idx_mapping[:num_reqs * p].view(num_reqs, p)[:, 0]
     b = spec._q4_vivo
@@ -683,7 +695,9 @@ class Vivo:
                                   paso.to(torch.int64).clamp(0, self.P - 1), borr)
 
     def _rechazo_corrector(self, x: torch.Tensor, cu: torch.Tensor,
-                           req_state: torch.Tensor, paso: torch.Tensor) -> None:
+                           req_state: torch.Tensor, paso: torch.Tensor,
+                           h_lo: int | None = None,
+                           h_hi: int | None = None) -> None:
         """Sin la captura completa: la cola del Qwen4 de la capa (``qwprev``, todos
         los rangos) y, en el rango 0 con la captura liviana, la log p del Qwen4 en
         los 16 de cada fila verificada del borrador (con los tramos del log sum exp
@@ -704,6 +718,20 @@ class Vivo:
                 arbol = arbol_vivo.pasos_rechazo(req_state, paso)
             if arbol is None:
                 return
+        else:
+            # 27B tree_drafting (arbol_runner.py): ``paso`` es el indice preorden
+            # DFS del arbol. Solo los nodos del tronco principal (``E.corrida_v``)
+            # coinciden 1-a-1 con la profundidad DFlash2 ``0..K-1`` de xq/cand.
+            try:
+                from vllm.idiotsavant import arbol_runner as _ar27
+                _e27 = _ar27.E
+                if _e27.uniforme and _e27.corrida_v is not None:
+                    _sl = req_state.to(torch.int64).clamp(0, _e27.corrida_v.shape[0] - 1)
+                    _pp = paso.to(torch.int64).clamp(0, _e27.corrida_v.shape[1] - 1)
+                    en_tronco = _e27.corrida_v[_sl, _pp] & (req_state >= 0) & (paso >= 0)
+                    paso = torch.where(en_tronco, paso, torch.full_like(paso, -1))
+            except Exception:  # noqa: BLE001
+                pass
         part = self.corr.qwp.rechazo(x, cu, req_state, paso, cache, arbol,
                                      self.corr.kernels)
         cap = self.corr.cap
@@ -712,11 +740,13 @@ class Vivo:
         if arbol is not None and cap.arbol is None:
             return
         h_t = getattr(self, "_ult_h_target", None)
-        if h_t is not None:
-            self._ult_h_target = None
-            if cap.cab and h_t.shape[0] == x.shape[0]:
+        if h_t is not None and cap.cab:
+            h_chunk = (h_t[h_lo:h_hi]
+                       if (h_lo is not None and h_hi is not None and h_hi <= h_t.shape[0])
+                       else h_t)
+            if h_chunk.shape[0] == x.shape[0]:
                 paso_ht = arbol[1] if arbol is not None else paso
-                cap.rechazo_htarget(h_t, req_state, paso_ht, self.spec)
+                cap.rechazo_htarget(h_chunk, cu, req_state, paso_ht, self.spec)
         if self.corr.kernels and cap.rechazo_vocab(x, cu, req_state, paso, cache,
                                                    arbol, part=part):
             cap._host("rechazo_lp", t0)
@@ -1054,13 +1084,14 @@ class Vivo:
             if self.spec is None or not hasattr(self.spec, "_q4_vivo"):
                 raise RuntimeError("captura: hace falta el borrador DFlash2 con "
                                    "VLLM_Q4_VIVO=1")
+            from vllm.idiotsavant import opciones as _isv_op
             from vllm.idiotsavant.vivo import arbol_vivo
 
-            if arbol_vivo.ACTIVO:
+            if arbol_vivo.ACTIVO or _isv_op.actual().tree_drafting:
                 raise RuntimeError(
                     "captura: la completa (la union de propuesta y verificacion) "
-                    "supone la cadena y no va con VLLM_Q4_ARBOL_FORMA; con el arbol "
-                    "va solo la captura liviana de la capa")
+                    "supone la cadena y no va con VLLM_Q4_ARBOL_FORMA ni tree_drafting; "
+                    "con el arbol va solo la captura liviana de la capa")
             o = self.oculto()
             mr, P = self.max_num_reqs, self.P
             self.copias.anillo("prop", {
@@ -1551,9 +1582,16 @@ def rechazo_liviano() -> bool:
 
 
 def rechazo_corrector(procesados: torch.Tensor, cu: torch.Tensor, vocab: int,
-                      req_state: torch.Tensor, paso: torch.Tensor) -> None:
+                      req_state: torch.Tensor, paso: torch.Tensor,
+                      h_lo: int | None = None, h_hi: int | None = None) -> None:
     if _vivo is not None:
-        _vivo._rechazo_corrector(procesados[:, :vocab], cu, req_state, paso)
+        _vivo._rechazo_corrector(procesados[:, :vocab], cu, req_state, paso,
+                                 h_lo=h_lo, h_hi=h_hi)
+
+
+def limpiar_h_target() -> None:
+    if _vivo is not None:
+        _vivo._ult_h_target = None
 
 
 def verificado(runner, input_batch, sampler_output) -> None:

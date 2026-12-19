@@ -387,9 +387,25 @@ def _staging(a) -> None:
 
 
 def _caminos(ib, a, R: int) -> None:
-    """``camino`` y ``ventana`` del paso: los que dejo la aceptacion anterior."""
-    if E.pend_sucio and E.pend_camino is not None and R:
+    """``camino`` y ``ventana`` del paso: los que dejo la aceptacion anterior.
+
+    Rastrea los slots sucios individualmente (``E.pend_slots``) para no perder el
+    rollback de un pedido que no entro en este paso, y limpia cualquier slot en
+    prefill/nuevo para evitar que un slot reutilizado lea ``ventana`` vieja OOB en
+    ``sk98_ple_conv.cu``."""
+    pend_slots = getattr(E, "pend_slots", None)
+    if E.pend_camino is not None and R and (E.pend_sucio or pend_slots):
+        sl_np = ib.idx_mapping_np[:R] if getattr(ib, "idx_mapping_np", None) is not None else None
         sl = ib.idx_mapping[:R].long()
+        # Si algun pedido entra en prefill (slot reutilizado tras terminar otro pedido),
+        # su pend_camino/pend_ventana viejo ya no le pertenece: resetear antes de copiar.
+        is_pref = getattr(ib, "is_prefilling_np", None)
+        if is_pref is not None and is_pref[:R].any():
+            pref_mask = torch.as_tensor(is_pref[:R], device=sl.device, dtype=torch.bool)
+            sl_pref = sl[pref_mask]
+            if sl_pref.numel():
+                E.pend_camino[sl_pref] = a.camino_cadena
+                E.pend_ventana[sl_pref] = a.ventana_cadena
         a.camino[:R] = E.pend_camino[sl]
         a.ventana[:R] = E.pend_ventana[sl]
         E.pend_camino[sl] = a.camino_cadena
@@ -397,7 +413,13 @@ def _caminos(ib, a, R: int) -> None:
         if E.cam_sucias > R:
             a.camino[R:E.cam_sucias] = a.camino_cadena
             a.ventana[R:E.cam_sucias] = a.ventana_cadena
-        E.cam_sucias, E.pend_sucio = R, False
+        if pend_slots is not None and sl_np is not None:
+            for s_i in sl_np:
+                pend_slots.discard(int(s_i))
+            E.pend_sucio = bool(pend_slots)
+        else:
+            E.pend_sucio = False
+        E.cam_sucias = R
     elif E.cam_sucias:
         a.camino[:E.cam_sucias] = a.camino_cadena
         a.ventana[:E.cam_sucias] = a.ventana_cadena
@@ -1156,6 +1178,11 @@ def compactar(runner, hidden_states: torch.Tensor, ib) -> None:
             # argmax) mide otra cosa y decide con las tablas iniciales
             contar_forma(E.forma, idx, E.banda, E.tab["hojas"], E.num, hay, d,
                          E.alt.shape[1], arbol_q4.NB, E.cnt_cal)
+    if not hasattr(E, "pend_slots") or E.pend_slots is None:
+        E.pend_slots = set()
+    if getattr(ib, "idx_mapping_np", None) is not None:
+        for s_i in ib.idx_mapping_np[:R]:
+            E.pend_slots.add(int(s_i))
     E.pend_sucio = True
     _informar()
 
@@ -1479,7 +1506,10 @@ def instalar() -> None:
     attn0, inp0 = msc.prepare_attn, msc.prepare_inputs
 
     def prepare_attn(self, input_batch, *args, **kw):
-        if not kw.get("for_capture", False):
+        if kw.get("for_capture", False):
+            # Evitar que rope() en dummy_run vea E.en_arbol=True de un paso real anterior
+            E.en_arbol = False
+        else:
             if TIEMPOS:
                 _tiempos_paso()
                 _tie["temp"] = _con_temperatura(input_batch)

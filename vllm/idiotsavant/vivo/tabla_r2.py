@@ -69,14 +69,16 @@ class TablaR2(CabezaI8):
     # --- la cuenta (dentro del grafo) --------------------------------------------
     def aplicar(self, pares, out, cand, ancla, req, temp_t, tau_t, grupo_t, apag,
                 tope_t, num_reqs: int, P: int, K: int, vivo_grupo: int,
-                hist=None, nh=None) -> None:
+                hist=None, nh=None, g_out=None) -> None:
         from vllm.idiotsavant.vivo.tabla_r2_kernels import tabla_r2_kernel
 
         has_hist = 1 if (hist is not None and nh is not None) else 0
+        has_g = 1 if g_out is not None else 0
         tabla_r2_kernel[(num_reqs, P, K)](
             pares, out, cand, ancla, req, temp_t, tau_t, grupo_t, apag, self.uso,
             tope_t, self.w, hist if has_hist else self._sin_hist,
-            nh if has_hist else self._sin_nh, has_hist, vivo_grupo,
+            nh if has_hist else self._sin_nh, has_hist,
+            g_out if has_g else self._sin_nh, has_g, vivo_grupo,
             P=P, K=K, NTOT=self.d.ntot,
             OFF_A=self.d.offset["A"], OFF_B=self.d.offset["B"],
             BC=self.d.bits["C"], BA=self.d.bits["A"], BB=self.d.bits["B"],

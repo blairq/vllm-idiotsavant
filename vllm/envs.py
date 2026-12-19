@@ -1724,11 +1724,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VLLM_Q4_VIVO_CORRECTOR. Queda en la huella de la compilacion.
     "VLLM_Q4_VIVO_TABLA": lambda: os.getenv("VLLM_Q4_VIVO_TABLA", "0")
     not in ("", "0"),
-    # Disposicion de la tabla R2: por defecto UNA tabla compartida de 2^BITS (10:
-    # 1024 casillas); SEPARADAS=1, las tres del estudio (2^18, 2^20, 2^18).
-    "VLLM_Q4_VIVO_TABLA_BITS": lambda: int(os.getenv("VLLM_Q4_VIVO_TABLA_BITS", "20")),
+    # Disposicion de la tabla R2: por defecto UNA tabla compartida de 2^BITS (20:
+    # 1048576 casillas); SEPARADAS=1, las tres del estudio (2^18, 2^20, 2^18).
+    "VLLM_Q4_VIVO_TABLA_BITS": lambda: int(os.getenv("VLLM_Q4_VIVO_TABLA_BITS") or "20"),
     "VLLM_Q4_VIVO_TABLA_SEPARADAS": lambda: os.getenv(
         "VLLM_Q4_VIVO_TABLA_SEPARADAS", "0") not in ("", "0"),
+    "VLLM_Q4_VIVO_CORRIDA": lambda: os.getenv("VLLM_Q4_VIVO_CORRIDA", ""),
+    "VLLM_Q4_VIVO_ENTRENADORES": lambda: os.getenv(
+        "VLLM_Q4_VIVO_ENTRENADORES", "0") not in ("", "0"),
     # Qwen4 (qwen4_exp) con DFlash2: lineales grandes del borrador en Marlin W8A16 y
     # suma propia con menos de 64 filas (vllm/idiotsavant/borrador_w8_q4.py).
     # Prendido con el Qwen4 sin definirla; "0" la apaga. El valor crudo entra en la
@@ -2649,7 +2652,10 @@ def compile_factors() -> dict[str, object]:
         # [Q4 vivo] carpeta, nivel de captura y por ciento de control: no cambian los
         # grafos (VLLM_Q4_VIVO si, por las copias del borrador, y sigue en la huella).
         "VLLM_Q4_VIVO_DIR",
+        "VLLM_Q4_VIVO_CORRIDA",
+        "VLLM_Q4_VIVO_ENTRENADORES",
         "VLLM_Q4_VIVO_CORRECTOR_DIR",
+        "VLLM_Q4_VIVO_CORRECTOR_DISCO_GB",
         "VLLM_Q4_VIVO_CAPTURA",
         "VLLM_Q4_VIVO_CONTROL",
         "VLLM_Q4_VIVO_TOPE_NORMA",

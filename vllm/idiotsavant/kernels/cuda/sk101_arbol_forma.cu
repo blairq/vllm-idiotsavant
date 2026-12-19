@@ -115,8 +115,8 @@ sk101_arbol_forma(const float* scores, const long long* cand, const long long* d
             }
             q = fminf(1.f, 1.f / otros);
         }
-        const int b1 = min(static_cast<int>(p1 * NB), NB - 1);
-        int b2 = min(static_cast<int>(q * NB), NB - 1);
+        const int b1 = isfinite(p1) ? max(0, min(static_cast<int>(p1 * NB), NB - 1)) : 0;
+        int b2 = isfinite(q) ? max(0, min(static_cast<int>(q * NB), NB - 1)) : 0;
         float fv = F[s * NB + b1];
         if (medible && temp[sl] > 0.f) {
             // [residuo] regla medible: nada de lo sorteado en el paso s >= 3 ni de la
@@ -136,10 +136,11 @@ sk101_arbol_forma(const float* scores, const long long* cand, const long long* d
                     if (i != i1 && sc[i] > -INFINITY) otros += __expf((sc[i] - sc[i2]) * inv);
                 qm = fminf(1.f, 1.f / otros);
             }
-            b2 = min(static_cast<int>(qm * NB), NB - 1);
+            b2 = isfinite(qm) ? max(0, min(static_cast<int>(qm * NB), NB - 1)) : 0;
             if (s == 3) {
                 const float m1 = suma > 0.f ? 1.f / suma : 0.f;
-                fv = F[s * NB + min(static_cast<int>(m1 * NB), NB - 1)];
+                const int bm1 = isfinite(m1) ? max(0, min(static_cast<int>(m1 * NB), NB - 1)) : 0;
+                fv = F[s * NB + bm1];
             } else if (s > 3) {
                 float acc = 0.f;
                 for (int b = 0; b < NB; ++b) acc = __fadd_rn(acc, F[s * NB + b]);

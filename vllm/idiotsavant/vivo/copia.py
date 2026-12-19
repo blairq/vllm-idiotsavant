@@ -204,7 +204,7 @@ class Copia:
         en_placa = self.device.type == "cuda"
         for r, (largo, prompt_len) in sorted(self.pendientes.items()):
             ev = None
-            if en_placa:
+            if en_placa and self.informar:
                 ev = (torch.cuda.Event(enable_timing=True),
                       torch.cuda.Event(enable_timing=True))
                 ev[0].record()
@@ -237,6 +237,8 @@ class Copia:
         while self._eventos and self._eventos[0][1].query():
             a, b = self._eventos.popleft()
             self.ms_placa.append(a.elapsed_time(b))
+        if len(self.ms_placa) > 1024:
+            del self.ms_placa[:-1024]
 
     def _nb(self, nb: np.ndarray | None, n: int) -> torch.Tensor:
         if nb is None:
