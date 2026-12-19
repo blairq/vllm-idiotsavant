@@ -119,8 +119,14 @@ Compiled at runtime (`nvcc -ptx` → `ptxas` → `cuModuleLoadData`) and cached 
   inside vLLM's allocation, Q·K in int8, integer streaming softmax, w·V in int8. Registered as a
   subclass of the `TRITON_ATTN` backend (`--attention-backend TRITON_ATTN`); steps with prefill
   dequantize the touched blocks and use vLLM's Triton kernel. CUDA-graph safe.
-- **TRITON_ATTN tuned for Ampere at head_dim 256**: prefill tile sizes that fit sm_86 shared
-  memory, and a decode path for multi-query (speculative) steps.
+- **TRITON_ATTN tuned for Ampere at head_dim 256 + SageAttention (`s8 + f16`)**: prefill tile sizes
+  that fit sm_86 shared memory, a 3D decode path for multi-query (speculative) steps with sliding-window
+  tile skipping, and **SageAttention** (`Q_i8 @ K_i8 → int32` on 142 TOPS `mma.s8` + `P_v @ V → fp16` on
+  142 TFLOPS `mma.f16`, 0 spills) enabled by default on sm_86 with `int8_per_token_head` KV
+  (`VLLM_SM86_SAGE_ATTN=1`). Delivers **1.45× prefill / 1.58× 3D decode** on 27B (`fp16`) and
+  **1.52–1.53× prefill** on Qwen4-35B (`bf16`), verified with exact 8k needle-in-a-haystack recall.
+- **Native fp16 GDN prefill (`chunk_o`)**: uses `mma.f16.f16` (142 TFLOPS) on sm_86 when `q, v, h`
+  are already `float16` (27B), avoiding fp32 accumulator throttling.
 - **`lm_head` in int4** per group (128), W4A8, instead of fp16/fp8.
 
 ### Tensor parallelism (TP=2 over PCIe)
@@ -149,12 +155,27 @@ Compiled at runtime (`nvcc -ptx` → `ptxas` → `cuModuleLoadData`) and cached 
 
 - **DFlash2 on v0.29.0**, including the fix for drafters that do not share target KV
   (vllm#53505).
-- **Tree drafting**: an 8-node tree of candidates per step instead of a single chain, verified in
-  one forward pass; GDN causal conv computed per path and compacted after acceptance, so the rest of
-  vLLM sees a plain chain. Flag: `"tree_drafting": true` in `--speculative-config`.
-- **Restricted draft vocabulary (FR-Spec)**: the drafter only proposes among the most frequent
-  tokens of the real workload; the target still verifies with the full vocabulary. The frequency
-  order ships in [`vllm/idiotsavant/datos/`](vllm/idiotsavant/datos/). Key: `"draft_vocab_size"`.
+- **Tree drafting + tree-aware penalties**: an 8-node tree of candidates per step instead of a single
+  chain, verified in one forward pass; GDN causal conv computed per path and compacted after acceptance,
+  and frequency/presence/repetition penalties evaluated along each node's ancestor bitmask so tree
+  speculation stays active (~98.4% of steps) instead of falling back to chain decoding.
+  Flag: `"tree_drafting": true` in `--speculative-config`.
+- **Dynamic speculative length**: `"num_speculative_tokens_per_batch_size"` (e.g. `[[1,4,7],[5,11,4]]`
+  on 27B) scales draft length down automatically at higher concurrency.
+- **Restricted draft vocabulary (140k Latin+Code / FR-Spec)**: the drafter proposes over a trimmed
+  subset (`VLLM_Q4_BORRADOR_VOCAB=140800` using [`q4_vocab_latin.npy`](vllm/idiotsavant/datos/q4_vocab_latin.npy),
+  100% EN/ES/code coverage while dropping ~107k unused CJK/Cyrillic/Arabic rows — cutting drafter
+  `lm_head` DRAM traffic by 43% on both `SK-56b` and Marlin `PN139` while keeping full 248k target
+  verification). Fully compatible with short-term memory (`USA_MAPA`) and `cabeza_i8`.
+- **Live drafter adaptation (*Borrador Vivo*)**:
+  - **Live int8 head layer (`VLLM_Q4_VIVO_CABEZA=1`)**: lightweight online int8 residual adapter between
+    the drafter's hidden state and `lm_head`, trained in background on CPU (`cabeza_i8_vivo.py`) and
+    hot-swapped without interrupting GPU inference.
+  - **R2 2²⁰ transition table (`VLLM_Q4_VIVO_TABLA=1`)**: online frequency-normalized (`1/sqrt(N)`)
+    bigram + trigram `(xprev2, xprev, cand)` EMA rescorer (`tabla_r2_vivo.py`) over the drafter's top-16
+    candidates.
+  - **Short-term per-request memory (`VLLM_Q4_VIVO_MEMORIA_N=512`)** and optional successor pairs
+    (`VLLM_Q4_VIVO_PARES_N=1024`): boosts recently emitted and prompt tokens before top-16 selection.
 - **Drafter residual scale**: divides the drafter's residual stream at load time so it stays within
   fp16 (exact). Key: `"draft_residual_scale"`.
 - **DCOCO drafter corrector** ([arXiv 2610.12570](https://arxiv.org/abs/2610.12570)): a small MLP
@@ -169,6 +190,13 @@ Compiled at runtime (`nvcc -ptx` → `ptxas` → `cuModuleLoadData`) and cached 
   `--cudagraph-capture-sizes` list is replaced.
 - **`min_p` / `logit_bias` with speculation** are dropped with a warning instead of rejecting the
   request.
+
+#### Measured throughput (2026-12-19, 2× RTX 3090, TP=2, 1 request)
+
+| Model | Code EN (`t=0.0`) | Code ES (`t=0.0`) | Prose (`t=1.0`) | Decode @ 9k ctx | Prefill ~4k | Prefill ~9k |
+|---|---:|---:|---:|---:|---:|---:|
+| **Qwen3.8-27B** (`fp16`, DFlash2 + SageAttn + 140k trim) | **241.0 tok/s** | **244.2 tok/s** | **202.7 tok/s** | **201.5 tok/s** | **2,103 tok/s** | **2,836 tok/s** |
+| **Qwen4-35B-A3B** (`bf16`, DFlash2 + SageAttn + 140k trim) | **497.9 tok/s** | **414.4 tok/s** | **226.4 tok/s** | **367.4 tok/s** | **7,282 tok/s** | **8,094 tok/s** |
 
 ### Prefix cache and KV offloading
 
