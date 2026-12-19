@@ -90,10 +90,10 @@ and live adaptation — 2026-12-19):
 |---|---:|---:|
 | **TG — Code** (`t=0.0`, 512 output tok) | **241.0 tok/s** | **497.9 tok/s** |
 | **TG — Prose** (512 output tok) | **202.7 tok/s** (`t=1.0`) | **247.2 tok/s** (`t=0.0`) |
-| **TG — 9k context** (`t=0.0`, 256 output tok) | **201.5 tok/s** | **367.4 tok/s** |
+| **TG — 9k context** (`t=0.0`, 256 output tok) | **227.6 tok/s** | **367.4 tok/s** |
 | **TG — Multi-request aggregate** | — | **650.9 tok/s** (6 concurrent) |
 | **PP — 4k prompt** (warm JIT) | **2,103 tok/s** (2.01 s) | **7,282 tok/s** (0.58 s) |
-| **PP — 9k prompt** (warm JIT) | **2,836 tok/s** (3.22 s) | **8,094 tok/s** (1.13 s) |
+| **PP — 9k prompt** (warm JIT) | **2,862 tok/s** (3.19 s) | **8,094 tok/s** (1.13 s) |
 | **PP — 28k / 57k prompt** | **2,368 / 2,014 tok/s** | **8,191 / 7,781 tok/s** |
 | **8k needle-in-a-haystack recall** | **Exact** | **Exact** |
 
@@ -118,8 +118,9 @@ Activated only when the checkpoint's `config.json` declares `residual_rotation` 
   `in_proj_qkvz` Marlin GEMM (Marlin cannot run them alone at TP=2). Key: `gdn_gates_in_qkvz`.
 - **Drafter in the original basis**: the DFlash2 drafter keeps its residual unrotated; the shared
   embedding is unrotated on the way in and the hidden state rotated before the shared `lm_head`.
-- **q/k rotation**: integer FWHT on q and k after RoPE, before the KV cache is quantized, to spread
-  channel outliers.
+- **q/k/v rotation**: integer FWHT-256 on q, k, and v before KV cache int8 quantization to spread
+  channel outliers (`VLLM_SK18_ROTV=1` default on 27B `SK-18h`, cutting `V` int8 quantization error
+  by **2.61×** with +0.03 µs/layer overhead and 0 spills; Qwen4-35B QSA rotates both K and V with H256).
 
 ### Quantized kernels (PTX, sm_86)
 
@@ -190,7 +191,8 @@ Compiled at runtime (`nvcc -ptx` → `ptxas` → `cuModuleLoadData`) and cached 
     hot-swapped without interrupting GPU inference.
   - **R2 2²⁰ transition table (`VLLM_Q4_VIVO_TABLA=1`)**: online frequency-normalized (`1/sqrt(N)`)
     bigram + trigram `(xprev2, xprev, cand)` EMA rescorer (`tabla_r2_vivo.py`) over the drafter's top-16
-    candidates.
+    candidates, trained with `AdamW (wd=0.15)` + `CosineAnnealingLR` (+1.25–1.72 pp top-1 gain / 3.2×
+    faster adaptation vs plain SGD).
   - **Short-term per-request memory (`VLLM_Q4_VIVO_MEMORIA_N=512`)** and optional successor pairs
     (`VLLM_Q4_VIVO_PARES_N=1024`): boosts recently emitted and prompt tokens before top-16 selection.
 - **Drafter residual scale**: divides the drafter's residual stream at load time so it stays within
