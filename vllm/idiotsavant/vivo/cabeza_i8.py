@@ -482,6 +482,9 @@ class MetodoCabezaBorrador:
         x_mod = torch.ops.idiotsavant.q4_cabeza_borrador_generica(
             x.reshape(-1, forma[-1]), *c.tensores(), c.cap_xq, c.cap_sx,
             c.cap_sal, c.cap_n, c.P).reshape(forma)
+        if getattr(base, "pn159_w", None) is not None:
+            from vllm.idiotsavant import vocab_borrador
+            return vocab_borrador._logits(base, x_mod)
         return base.quant_method.apply(base, x_mod, bias)
 
     def process_weights_after_loading(self, layer) -> None:
@@ -527,9 +530,6 @@ def instalar(spec) -> CabezaI8:
         raise RuntimeError(f"{PREFIJO} el borrador no tiene lm_head")
     if isinstance(base, CabezaBorradorQ4):
         return base.capa_q4
-    if getattr(base, "pn159_w", None) is not None:
-        raise RuntimeError(f"{PREFIJO} VLLM_Q4_VIVO_CABEZA no va con el vocabulario "
-                           "recortado del borrador (PN159)")
     hs = int(base.embedding_dim)
     if hs <= 0 or hs % 64 != 0:
         raise RuntimeError(f"{PREFIJO} hidden {hs}: debe ser multiplo de 64")

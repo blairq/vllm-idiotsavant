@@ -7,6 +7,7 @@
 #  - Chih-Chieh Yang <chih.chieh.yang@ibm.com>
 #  - Thomas Parnell <tpa@zurich.ibm.com>
 
+import os
 from typing import Any
 
 import torch
@@ -290,6 +291,8 @@ def kernel_unified_attention(
     # instead of letting them override it. Default False preserves the
     # original (causal AND SW) OR mm_prefix behavior for all other models.
     MM_PREFIX_CLAMP_SW: tl.constexpr = False,
+    # [SM86 SageAttention] Q_i8 @ K_i8 -> int32 (142 TOPS) + P_v @ V -> fp16 (142 TFLOPS)
+    USE_SM86_SAGE: tl.constexpr = False,
 ):
     # Per-(token, head) scale caches: used iff KV_QUANT_MODE in {2, 3}.
     USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (
@@ -429,6 +432,13 @@ def kernel_unified_attention(
             )
             loop_lo = tl.maximum(loop_lo, g124_base + segm_idx * tiles_per_segment)
             loop_hi = tl.minimum(loop_hi, g124_base + (segm_idx + 1) * tiles_per_segment)
+    if USE_SM86_SAGE:
+        # Quantize Q once per block to int8 per row (supports both fp16 and bf16 Q).
+        q_amax = tl.maximum(tl.max(tl.abs(Q.to(tl.float32)), axis=1), 1e-6)
+        q_i8_scale = q_amax * (1.0 / 127.0)
+        Q_i8 = tl.extra.cuda.libdevice.rint(
+            Q.to(tl.float32) * (127.0 / q_amax[:, None])
+        ).to(tl.int8)
     # iterate through tiles (now limited to the sliding window range)
     for j in range(loop_lo, loop_hi):
         seq_offset = j * TILE_SIZE + offs_t
@@ -502,8 +512,12 @@ def kernel_unified_attention(
                 mask=dim_mask[None, :] & tile_mask[:, None],
                 other=0.0,
             )
-        K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
-        V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
+        if USE_SM86_SAGE:
+            # Keep K_load in int8 for mma.s8; cast V_load int8 -> fp16 for mma.f16
+            V = V_load.to(tl.float16)
+        else:
+            K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
+            V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
 
         # Per-(token, head) scales for INT8 / FP8 per-token-head modes.
         if USE_PER_TOKEN_HEAD_SCALES:
@@ -550,7 +564,12 @@ def kernel_unified_attention(
         if USE_PER_TOKEN_HEAD_SCALES:
             # Per-token-head quant: fuse softmax_scale with per-head k_scale
             # to avoid a separate BLOCK_M × TILE_SIZE multiply on S.
-            S += tl.dot(Q, K) * (score_scale * k_token_head_scales[None, :])
+            if USE_SM86_SAGE:
+                S += tl.dot(Q_i8, K_load, out_dtype=tl.int32).to(tl.float32) * (
+                    score_scale * q_i8_scale[:, None] * k_token_head_scales[None, :]
+                )
+            else:
+                S += tl.dot(Q, K) * (score_scale * k_token_head_scales[None, :])
         else:
             S += score_scale * tl.dot(Q, K)
 
@@ -591,8 +610,12 @@ def kernel_unified_attention(
             V = tl.where(sw_mask_v, V, 0.0)
         if USE_PER_TOKEN_HEAD_SCALES:
             # Per-token-head quant: apply v_scale to P instead of V.
-            P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
-            acc += tl.dot(P_v, V)
+            if USE_SM86_SAGE:
+                P_v = (P * v_token_head_scales[None, :]).to(tl.float16)
+                acc += tl.dot(P_v, V, out_dtype=tl.float16).to(tl.float32)
+            else:
+                P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
+                acc += tl.dot(P_v, V)
         else:
             acc += tl.dot(P.to(V.dtype), V)
 
@@ -1195,6 +1218,14 @@ def unified_attention(
         USE_TD=use_td,
         USE_TD_QO=use_td_qo,
         MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
+        USE_SM86_SAGE=(
+            kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD
+            and not is_batch_invariant
+            and not use_td
+            and current_platform.is_cuda()
+            and current_platform.get_device_capability()[0] == 8
+            and os.getenv("VLLM_SM86_SAGE_ATTN", "1") != "0"
+        ),
         **launch_kwargs,
     )
 

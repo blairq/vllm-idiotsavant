@@ -29,8 +29,12 @@ log = logging.getLogger("idiotsavant.pn159")
 
 
 def _tam() -> int:
+    from vllm import envs
     from vllm.idiotsavant import opciones
-    return opciones.actual().draft_vocab_size
+    t = opciones.actual().draft_vocab_size
+    if not t:
+        t = int(getattr(envs, "VLLM_Q4_BORRADOR_VOCAB", 0) or 0)
+    return t
 
 
 DIN = 0           # filas del anillo dinamico por rango (0 = fase 1)
@@ -38,7 +42,10 @@ _HECHO = False
 _din: dict = {}
 # [Q4 vivo] memoria corta (vivo/memoria.py): reemplaza get_top_k_tokens sin PN159
 EMPUJE = None
-_ORDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos", "pn159_orden.npy")
+_DATOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos")
+_ORDEN = (os.path.join(_DATOS, "q4_vocab_latin.npy")
+          if os.path.isfile(os.path.join(_DATOS, "q4_vocab_latin.npy"))
+          else os.path.join(_DATOS, "pn159_orden.npy"))
 
 
 def _repartir(filas_de, ancho: int, ini: int, dev, T: int = 4096):
@@ -131,6 +138,10 @@ def preparar(layer, qp: torch.Tensor, esc: torch.Tensor) -> None:
             em, layer.pn159_igs = marlin_act_int8_process_scales(em)
         layer.pn159_s = em
         layer.pn159_ids = ids                                            # int64, globales
+        vocab_tot = int(getattr(layer, "org_vocab_size", 248320))
+        id_a_sub = torch.full((vocab_tot,), -1, dtype=torch.int32, device=qp.device)
+        id_a_sub[ids] = torch.arange(n, dtype=torch.int32, device=qp.device)
+        layer.pn159_id_a_sub = id_a_sub
         layer.pn159_n, layer.pn159_k = n, k
         del qs, es
         if DIN:
@@ -369,7 +380,7 @@ def top_k(proc, lm_head, hidden_states: torch.Tensor, k: int):
             return ids, values
         return proc.get_top_k_tokens(lm_head, hidden_states, k)
     if EMPUJE is not None:
-        raise RuntimeError("VLLM_Q4_VIVO_MEMORIA_N: no con el vocabulario recortado")
+        return EMPUJE(proc, lm_head, hidden_states, k)
     from vllm.distributed import tensor_model_parallel_all_gather
     from vllm.model_executor.layers.logits_processor import _topk
 

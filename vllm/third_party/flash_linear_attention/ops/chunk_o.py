@@ -59,6 +59,7 @@ def chunk_fwd_kernel_o(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_F16_ACC: tl.constexpr = False,
 ):
     i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
@@ -87,8 +88,8 @@ def chunk_fwd_kernel_o(
     o += (bos * H + i_h) * V
     h += (i_tg * H + i_h).to(tl.int64) * V * K
 
-    b_o = tl.zeros([BT, BV], dtype=tl.float32)
-    b_A = tl.zeros([BT, BT], dtype=tl.float32)
+    b_o = tl.zeros([BT, BV], dtype=tl.float16 if USE_F16_ACC else tl.float32)
+    b_A = tl.zeros([BT, BT], dtype=tl.float16 if USE_F16_ACC else tl.float32)
 
     for i_k in range(tl.cdiv(K, BK)):
         p_q = tl.make_block_ptr(
@@ -107,10 +108,18 @@ def chunk_fwd_kernel_o(
         # [BV, BK]
         b_h = tl.load(p_h, boundary_check=(0, 1))
 
-        # [BT, BK] @ [BK, BV] -> [BT, BV]
-        b_o += tl.dot(b_q, tl.trans(b_h))
-        # [BT, BK] @ [BK, BT] -> [BT, BT]
-        b_A += tl.dot(b_q, b_k)
+        if USE_F16_ACC:
+            b_o = tl.dot(b_q, tl.trans(b_h), acc=b_o, out_dtype=tl.float16)
+            b_A = tl.dot(b_q, b_k, acc=b_A, out_dtype=tl.float16)
+        else:
+            # [BT, BK] @ [BK, BV] -> [BT, BV]
+            b_o += tl.dot(b_q, tl.trans(b_h))
+            # [BT, BK] @ [BK, BT] -> [BT, BT]
+            b_A += tl.dot(b_q, b_k)
+
+    if USE_F16_ACC:
+        b_o = b_o.to(tl.float32)
+        b_A = b_A.to(tl.float32)
 
     if USE_G:
         g += bos * H + i_h
@@ -134,7 +143,10 @@ def chunk_fwd_kernel_o(
 
     # to fix mma -> mma layout conversion
     # already solved by triton v3.2 or higher
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    if USE_F16_ACC:
+        b_o = (b_o + tl.dot(b_A.to(tl.float16), b_v, out_dtype=tl.float16).to(tl.float32)) * scale
+    else:
+        b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
 
 
@@ -186,5 +198,12 @@ def chunk_fwd_o(
         K=K,
         V=V,
         BT=BT,
+        USE_F16_ACC=(
+            q.dtype == torch.float16
+            and v.dtype == torch.float16
+            and h.dtype == torch.float16
+            and q.is_cuda
+            and torch.cuda.get_device_capability(q.device)[0] == 8
+        ),
     )
     return o

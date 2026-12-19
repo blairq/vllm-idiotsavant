@@ -64,6 +64,7 @@ services:
       - HF_HUB_OFFLINE=1               # everything is local
       - VLLM_NO_USAGE_STATS=1
       - NVIDIA_VISIBLE_DEVICES=all
+      - VLLM_Q4_BORRADOR_VOCAB=${Q4_BORRADOR_VOCAB:-140800}
       - VLLM_API_KEY=${VLLM_API_KEY:-idiotsavantftw}
     # Healthy means it actually generates, not just that /health answers.
     healthcheck:

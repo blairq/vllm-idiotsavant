@@ -1158,6 +1158,19 @@ def parte_local(mem: Memoria, req_state: torch.Tensor, proc, lm_head,
     ids globales int64)."""
     from vllm.model_executor.layers.logits_processor import _topk
 
+    pn159_w = getattr(lm_head, "pn159_w", None)
+    if pn159_w is not None:
+        if getattr(lm_head, "capa_q4", None) is not None:
+            logits = proc._apply_head(lm_head, h, None)
+        else:
+            from vllm.idiotsavant import vocab_borrador
+            logits = vocab_borrador._logits(lm_head, h)
+        pn159_ids = lm_head.pn159_ids
+        mem.empujar(logits, req_state, 0, pn159_ids.numel(),
+                    id_a_col=lm_head.pn159_id_a_sub)
+        valores, idx = _topk(logits, k)
+        return valores, pn159_ids[idx.to(torch.int64)]
+
     sub_ids = getattr(lm_head, "q4i8_sub_ids", None)
     if sub_ids is not None:
         if getattr(lm_head, "capa_q4", None) is not None:
