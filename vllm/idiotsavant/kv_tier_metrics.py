@@ -475,9 +475,13 @@ def set_occupancy(tier: str, used_bytes: float, capacity_bytes: float = 0.0) -> 
         return
     try:
         s = sink()
-        s.set("kv_tier_bytes_used", (("tier", tier_name(tier)),), used_bytes)
+        tn = tier_name(tier)
+        s.set("kv_tier_bytes_used", (("tier", tn),), used_bytes)
+        # Emitir serie hit_tokens=0 desde el arranque para que el dashboard use
+        # atribucion exacta en lugar de caer al fallback heuristico (que inventa L3).
+        s.inc("kv_tier_hit_tokens_total", (("tier", tn),), 0.0)
         if capacity_bytes:
-            s.set("kv_tier_capacity_bytes", (("tier", tier_name(tier)),), capacity_bytes)
+            s.set("kv_tier_capacity_bytes", (("tier", tn),), capacity_bytes)
     except Exception:
         pass
 
