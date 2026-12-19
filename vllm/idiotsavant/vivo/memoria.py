@@ -784,7 +784,7 @@ class Memoria:
         return torch.where(self.modo_req[fila][:, None] == 1, por_tramo, compartida)
 
     def empujar(self, logits: torch.Tensor, req_state: torch.Tensor, ini: int,
-                fin: int) -> None:
+                fin: int, id_a_col: torch.Tensor | None = None) -> None:
         """``logits`` [M, columnas de este rango] += w en las palabras de la ventana
         de esta parte del vocabulario (en el lugar; beta 0: no se toca la fila)."""
         m = logits.shape[0]
@@ -792,27 +792,36 @@ class Memoria:
             return
         if not self.kernels:
             _, _, ids, w = self.pesos(req_state[:m])
-            loc = ids - ini
-            ok = (w > 0) & (loc >= 0) & (loc < fin - ini)
+            if id_a_col is not None:
+                ok_id = (ids >= 0) & (ids < id_a_col.numel())
+                loc = id_a_col[torch.where(ok_id, ids, 0)].to(torch.int64)
+                ok = ok_id & (w > 0) & (loc >= 0)
+            else:
+                loc = ids - ini
+                ok = (w > 0) & (loc >= 0) & (loc < fin - ini)
             loc = torch.where(ok, loc, 0)
             orig = logits.gather(1, loc)
             nuevo = (orig.float() + w).to(logits.dtype)
             logits.scatter_reduce_(1, loc, torch.where(ok, nuevo, orig), "amax",
                                    include_self=True)
-            if self.NK:
+            if self.NK and id_a_col is None:
                 self._empujar_pares_ref(logits, req_state[:m], ini, fin)
             return
         from vllm.idiotsavant.vivo.memoria_kernels import empujar_kernel
 
         if logits.stride(1) != 1:
             raise RuntimeError("memoria: los logits de la cabeza van contiguos")
+        usa_mapa = id_a_col is not None
+        mapa_ptr = id_a_col if usa_mapa else req_state
+        vocab_tot = int(id_a_col.numel()) if usa_mapa else 0
         empujar_kernel[(m,)](
             logits, logits.stride(0), req_state, self.beta_req, self.dec_req,
             self.forma_req, self.vida_req, self.ids3, self.ult3, self.punt3,
             self.largo, self.modo_req, self.cruce_req, self.tramo_m, self.corr3,
             self.corr_req, self.bp_req, self.prev_req, self.pkey, self.psuc,
-            ini, fin, self.P, self.N, max(self.NK, 1), NT=NT, TOPE=TOPE,
-            BLOCK_N=self._bloque_n, PARES=self.NK > 0, S=self.S, num_warps=4)
+            ini, fin, mapa_ptr, vocab_tot, self.P, self.N, max(self.NK, 1), NT=NT,
+            TOPE=TOPE, BLOCK_N=self._bloque_n, PARES=self.NK > 0, S=self.S,
+            USA_MAPA=usa_mapa, num_warps=4)
 
     def sucesores(self, fila: torch.Tensor) -> torch.Tensor:
         """[n, S] sucesores guardados del ultimo token emitido de cada ranura (-1
@@ -1148,6 +1157,19 @@ def parte_local(mem: Memoria, req_state: torch.Tensor, proc, lm_head,
     """Lo de este rango: logits de su parte con el empujon y su top-k (valores bf16,
     ids globales int64)."""
     from vllm.model_executor.layers.logits_processor import _topk
+
+    sub_ids = getattr(lm_head, "q4i8_sub_ids", None)
+    if sub_ids is not None:
+        if getattr(lm_head, "capa_q4", None) is not None:
+            logits = proc._apply_head(lm_head, h, None)
+        else:
+            forma = h.shape
+            logits = torch.ops.idiotsavant.q4_lm_head_i8(
+                h.reshape(-1, forma[-1]), lm_head.q4i8_sub_q, lm_head.q4i8_sub_s,
+                lm_head.q4i8_signos, lm_head.q4i8_gscale).reshape(*forma[:-1], -1)
+        mem.empujar(logits, req_state, 0, sub_ids.numel(), id_a_col=lm_head.q4i8_id_a_sub)
+        valores, idx = _topk(logits, k)
+        return valores, sub_ids[idx.to(torch.int64)]
 
     logits = proc._apply_head(lm_head, h, None)
     si = lm_head.shard_indices

@@ -336,10 +336,56 @@ def al_cargar(cabeza: torch.nn.Module, modelo, carpeta=None) -> str:
         if _sk56b():
             _kernel("sk56b_cabeza_i8")
         torch.cuda.empty_cache()
+    sub_msg = _preparar_sub_borrador(cabeza, carpeta, vocab, dev)
     usa = q.numel() + s.numel() * 4
     return (f"{PREFIJO} {VARIANTE} de {carpeta} (fuente {meta['fuente'][:12]}, hessiana "
             f"{meta['hessiana'][:12]}): filas [{si.org_vocab_start_index}, "
             f"{si.org_vocab_end_index}) de {vocab}, {usa / 2**20:.1f} MiB por placa, "
             f"peso bf16 liberado ({libre / 2**20:.1f} MiB); entrada SK-42bf (H2048 con "
             f"signos, int8 por token) + SK-56 m1 hasta {FILAS_M1} filas, m2 desde "
-            f"{FILAS_M1 + 1}")
+            f"{FILAS_M1 + 1}{sub_msg}")
+
+
+def _preparar_sub_borrador(cabeza: torch.nn.Module, carpeta: pathlib.Path,
+                           vocab: int, dev: torch.device) -> str:
+    """Con VLLM_Q4_BORRADOR_VOCAB > 0 (p. ej. 65536): arma en ``cabeza`` un subconjunto
+    int8 repartido parejo entre rangos TP para la cabeza del borrador (target intacto)."""
+    import numpy as np
+    from safetensors import safe_open
+
+    import vllm.envs as envs
+
+    tam = int(envs.VLLM_Q4_BORRADOR_VOCAB)
+    if tam <= 0 or tam >= vocab:
+        return ""
+    datos_dir = pathlib.Path(__file__).resolve().parent / "datos"
+    orden_path = datos_dir / "q4_vocab_latin.npy"
+    if not orden_path.is_file():
+        orden_path = datos_dir / "pn159_orden.npy"
+    if not orden_path.is_file():
+        log.warning("%s VLLM_Q4_BORRADOR_VOCAB=%d ignorado: falta %s", PREFIJO, tam, orden_path)
+        return ""
+    from vllm.distributed import (get_tensor_model_parallel_rank,
+                                  get_tensor_model_parallel_world_size)
+
+    tp = get_tensor_model_parallel_world_size()
+    r = get_tensor_model_parallel_rank()
+    # Multiplo de 256*tp para que n_sub sea multiplo de 256 (SK-56/SK-56b optimo).
+    s_tot = min(vocab, -(-tam // (256 * tp)) * 256 * tp)
+    orden = torch.from_numpy(np.load(str(orden_path)).astype("int64"))
+    sub_ids = orden[:s_tot][r::tp].contiguous()
+    # Leer las filas del safetensors directamente en host (sin all-gather NCCL).
+    with safe_open(str(carpeta / f"lm_head_{VARIANTE}.safetensors"), "pt") as f:
+        sub_q = f.get_tensor("q").index_select(0, sub_ids).contiguous()
+        sub_s = f.get_tensor("s").index_select(0, sub_ids).contiguous()
+    id_a_sub = torch.full((vocab,), -1, dtype=torch.int32)
+    id_a_sub[sub_ids] = torch.arange(sub_ids.numel(), dtype=torch.int32)
+    cabeza.register_buffer("q4i8_sub_q", sub_q.to(dev), persistent=False)
+    cabeza.register_buffer("q4i8_sub_s", sub_s.to(dev), persistent=False)
+    cabeza.register_buffer("q4i8_sub_ids", sub_ids.to(dev), persistent=False)
+    cabeza.register_buffer("q4i8_id_a_sub", id_a_sub.to(dev), persistent=False)
+    del sub_q, sub_s, id_a_sub
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    mb = (cabeza.q4i8_sub_q.numel() + cabeza.q4i8_sub_s.numel() * 4) / 2**20
+    return f"; borrador recortado {sub_ids.numel()} filas/placa ({s_tot} total, {mb:.1f} MiB)"

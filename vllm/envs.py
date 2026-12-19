@@ -186,6 +186,7 @@ if TYPE_CHECKING:
     VLLM_Q4_EMB_P2P: bool = False
     VLLM_Q4_PLE_P2P: bool = False
     VLLM_Q4_LM_HEAD_SK56B: bool = False
+    VLLM_Q4_BORRADOR_VOCAB: int = 0
     VLLM_Q4_DIAG_ESPERA_CICLOS: int = 0
     VLLM_Q4_DIAG_HUELLAS: bool = False
     VLLM_Q4_DIAG_HUELLAS_CAPAS: bool = False
@@ -1612,6 +1613,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen4 (qwen4_exp): con VLLM_Q4_LM_HEAD_INT8=1, el lm_head int8 de 1 a 16 filas
     # por SK-56b (K partida entre 8 warps; mismos bits que SK-56). Apagado: SK-56.
     "VLLM_Q4_LM_HEAD_SK56B": lambda: os.getenv("VLLM_Q4_LM_HEAD_SK56B", "0") == "1",
+    # Qwen4: vocabulario recortado para el lm_head int8 del borrador (p. ej. 65536,
+    # repartido parejo entre rangos TP con datos/pn159_orden.npy). 0: vocabulario completo.
+    "VLLM_Q4_BORRADOR_VOCAB": lambda: int(os.getenv("VLLM_Q4_BORRADOR_VOCAB", "0")),
     # Qwen4 (qwen4_exp), diagnostico de la carrera del borrador: despues de cada lm_head
     # int8 (SK-56) una espera de N ciclos en la placa (torch.cuda._sleep), sin cambiar
     # ningun numero; si la aceptacion del borrador cambia, hay una carrera. 0: nada.

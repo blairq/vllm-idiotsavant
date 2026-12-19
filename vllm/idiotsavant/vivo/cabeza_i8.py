@@ -471,8 +471,11 @@ class MetodoCabezaBorrador:
         forma = x.shape
         if getattr(base, "q4_int8", None):
             assert bias is None, "cabeza del borrador int8 sin bias"
+            sub_q = getattr(base, "q4i8_sub_q", None)
+            q_uso = sub_q if sub_q is not None else base.q4i8_q
+            s_uso = base.q4i8_sub_s if sub_q is not None else base.q4i8_s
             y = torch.ops.idiotsavant.q4_cabeza_borrador_i8(
-                x.reshape(-1, forma[-1]), base.q4i8_q, base.q4i8_s, base.q4i8_signos,
+                x.reshape(-1, forma[-1]), q_uso, s_uso, base.q4i8_signos,
                 base.q4i8_gscale, *c.tensores(), c.cap_xq, c.cap_sx, c.cap_sal,
                 c.cap_n, c.P)
             return y.reshape(*forma[:-1], -1)

@@ -341,6 +341,32 @@ def top_k(proc, lm_head, hidden_states: torch.Tensor, k: int):
     if getattr(lm_head, "pn159_w", None) is None:
         if EMPUJE is not None:
             return EMPUJE(proc, lm_head, hidden_states, k)
+        sub_ids = getattr(lm_head, "q4i8_sub_ids", None)
+        if sub_ids is not None:
+            from vllm.distributed import tensor_model_parallel_all_gather
+            from vllm.model_executor.layers.logits_processor import _topk
+
+            if getattr(lm_head, "capa_q4", None) is not None:
+                logits = proc._apply_head(lm_head, hidden_states, None)
+            else:
+                forma = hidden_states.shape
+                logits = torch.ops.idiotsavant.q4_lm_head_i8(
+                    hidden_states.reshape(-1, forma[-1]), lm_head.q4i8_sub_q,
+                    lm_head.q4i8_sub_s, lm_head.q4i8_signos,
+                    lm_head.q4i8_gscale).reshape(*forma[:-1], -1)
+            values, idx = _topk(logits, k)
+            ids = sub_ids[idx.to(torch.int64)]
+            if lm_head.tp_size > 1:
+                values = tensor_model_parallel_all_gather(values, dim=-1)
+                ids = tensor_model_parallel_all_gather(ids, dim=-1)
+                values, sel = _topk(values, k)
+                ids = ids.gather(-1, sel)
+            values = values.float()
+            if proc.scale != 1.0:
+                values = values * proc.scale
+            if proc.soft_cap is not None:
+                values = torch.tanh(values / proc.soft_cap) * proc.soft_cap
+            return ids, values
         return proc.get_top_k_tokens(lm_head, hidden_states, k)
     if EMPUJE is not None:
         raise RuntimeError("VLLM_Q4_VIVO_MEMORIA_N: no con el vocabulario recortado")

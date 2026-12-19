@@ -47,9 +47,22 @@ def _hash(x, NK):
 
 
 @triton.jit
+def _map_col(wid, ini, fin, mapa_ptr, vocab_tot, USA_MAPA: tl.constexpr):
+    """Traduce token global -> (en_rango, columna_local) con o sin mapa recortado."""
+    if USA_MAPA:
+        ok_id = (wid >= 0) & (wid < vocab_tot)
+        col = tl.load(mapa_ptr + tl.where(ok_id, wid, 0), mask=ok_id, other=-1)
+        ok = ok_id & (col >= 0)
+        return ok, tl.where(ok, col, 0).to(tl.int64)
+    ok = (wid >= ini) & (wid < fin)
+    return ok, tl.where(ok, wid - ini, 0).to(tl.int64)
+
+
+@triton.jit
 def _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr, ult_ptr, punt_ptr, corr_ptr,
-                   base, ini, fin, N, beta, dec, forma, vida, largo, g,
-                   TOPE: tl.constexpr, BLOCK_N: tl.constexpr):
+                   base, ini, fin, mapa_ptr, vocab_tot, N, beta, dec, forma, vida,
+                   largo, g, TOPE: tl.constexpr, BLOCK_N: tl.constexpr,
+                   USA_MAPA: tl.constexpr):
     """(mascara, punteros a los logits, w sin el factor de cruce) de la lista que
     empieza en ``base`` (``empujar_kernel`` con listas por tramo y cruce)."""
     offs = tl.arange(0, BLOCK_N)
@@ -62,8 +75,8 @@ def _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr, ult_ptr, punt_ptr, corr_
     wc = tl.where(g > 0, wc, 0.0)
     d = (largo - 1 - wult).to(tl.float32)
     w = _peso(beta, dec, forma, vida, wpunt, d, TOPE) * (1.0 + g * wc)
-    ok = m & (wid >= ini) & (wid < fin) & (w > 0)
-    loc = tl.where(ok, wid - ini, 0).to(tl.int64)
+    en_r, loc = _map_col(wid, ini, fin, mapa_ptr, vocab_tot, USA_MAPA)
+    ok = m & en_r & (w > 0)
     return ok, logits_ptr + fila.to(tl.int64) * stride_l + loc, w
 
 
@@ -71,9 +84,9 @@ def _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr, ult_ptr, punt_ptr, corr_
 def empujar_kernel(logits_ptr, stride_l, req_ptr, beta_ptr, dec_ptr, forma_ptr,
                    vida_ptr, ids_ptr, ult_ptr, punt_ptr, largo_ptr, modo_ptr,
                    cruce_ptr, tramo_ptr, corr_ptr, g_ptr, bp_ptr, prev_ptr, pkey_ptr,
-                   psuc_ptr, ini, fin, P, N, NK, NT: tl.constexpr,
+                   psuc_ptr, ini, fin, mapa_ptr, vocab_tot, P, N, NK, NT: tl.constexpr,
                    TOPE: tl.constexpr, BLOCK_N: tl.constexpr, PARES: tl.constexpr,
-                   S: tl.constexpr):
+                   S: tl.constexpr, USA_MAPA: tl.constexpr = False):
     fila = tl.program_id(0)
     r = tl.load(req_ptr + fila).to(tl.int64)
     rs = tl.where(r >= 0, r, 0)
@@ -97,16 +110,19 @@ def empujar_kernel(logits_ptr, stride_l, req_ptr, beta_ptr, dec_ptr, forma_ptr,
             # max(lo que hay, antes + w) (w >= 0: lo que hay es >= antes).
             ok0, p0, w0 = _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr,
                                          ult_ptr, punt_ptr, corr_ptr,
-                                         (rs * NT + 0) * N, ini, fin, N, beta, dec,
-                                         forma, vida, largo, g, TOPE, BLOCK_N)
+                                         (rs * NT + 0) * N, ini, fin, mapa_ptr,
+                                         vocab_tot, N, beta, dec, forma, vida, largo,
+                                         g, TOPE, BLOCK_N, USA_MAPA)
             ok1, p1, w1 = _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr,
                                          ult_ptr, punt_ptr, corr_ptr,
-                                         (rs * NT + 1) * N, ini, fin, N, beta, dec,
-                                         forma, vida, largo, g, TOPE, BLOCK_N)
+                                         (rs * NT + 1) * N, ini, fin, mapa_ptr,
+                                         vocab_tot, N, beta, dec, forma, vida, largo,
+                                         g, TOPE, BLOCK_N, USA_MAPA)
             ok2, p2, w2 = _lista_cruzada(logits_ptr, stride_l, fila, ids_ptr,
                                          ult_ptr, punt_ptr, corr_ptr,
-                                         (rs * NT + 2) * N, ini, fin, N, beta, dec,
-                                         forma, vida, largo, g, TOPE, BLOCK_N)
+                                         (rs * NT + 2) * N, ini, fin, mapa_ptr,
+                                         vocab_tot, N, beta, dec, forma, vida, largo,
+                                         g, TOPE, BLOCK_N, USA_MAPA)
             w0 = w0 * tl.where(propia == 0, 1.0, cruce)
             w1 = w1 * tl.where(propia == 1, 1.0, cruce)
             w2 = w2 * tl.where(propia == 2, 1.0, cruce)
@@ -140,8 +156,8 @@ def empujar_kernel(logits_ptr, stride_l, req_ptr, beta_ptr, dec_ptr, forma_ptr,
             wc = tl.where(g > 0, wc, 0.0)
             d = (largo - 1 - wult).to(tl.float32)
             w = _peso(beta, dec, forma, vida, wpunt, d, TOPE) * (1.0 + g * wc)
-            ok = m & (wid >= ini) & (wid < fin) & (w > 0)
-            loc = tl.where(ok, wid - ini, 0).to(tl.int64)
+            en_r, loc = _map_col(wid, ini, fin, mapa_ptr, vocab_tot, USA_MAPA)
+            ok = m & en_r & (w > 0)
             ptr = logits_ptr + fila.to(tl.int64) * stride_l + loc
             orig = tl.load(ptr, mask=ok, other=0.0)
             nuevo = (orig.to(tl.float32) + w).to(logits_ptr.dtype.element_ty)
@@ -156,8 +172,8 @@ def empujar_kernel(logits_ptr, stride_l, req_ptr, beta_ptr, dec_ptr, forma_ptr,
             key = tl.load(pkey_ptr + rs * NK + h)
             soffs = tl.arange(0, S)
             suc = tl.load(psuc_ptr + (rs * NK + h) * S + soffs)
-            ok = (prev >= 0) & (key == prev) & (suc >= ini) & (suc < fin)
-            loc = tl.where(ok, suc - ini, 0).to(tl.int64)
+            en_r, loc = _map_col(suc, ini, fin, mapa_ptr, vocab_tot, USA_MAPA)
+            ok = (prev >= 0) & (key == prev) & en_r
             ptr = logits_ptr + fila.to(tl.int64) * stride_l + loc
             orig = tl.load(ptr, mask=ok, other=0.0)
             tl.store(ptr, (orig.to(tl.float32) + bp).to(logits_ptr.dtype.element_ty),
