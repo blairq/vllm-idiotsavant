@@ -832,6 +832,123 @@ def b_sk_fwht():
     return ("R=256,D=128", exact, t0, t1)
 
 
+def b_sk43bfr_had_rtr():
+    M = 4
+    x = torch.randn(M, 2048, device="cuda", dtype=torch.bfloat16).contiguous()
+    xr = torch.empty_like(x)
+    w = torch.randn(257, 2048, device="cuda", dtype=torch.bfloat16).contiguous()
+    sg = torch.where(torch.randint(0, 2, (2048,), device="cuda") == 0, -1, 1).to(torch.int32)
+    sg_b = empaquetar_signos_bits(sg)
+    gs = torch.tensor([0.75], device="cuda", dtype=torch.float32)
+    qa, qb = torch.empty(M, 2048, device="cuda", dtype=torch.int8), torch.empty(M, 2048, device="cuda", dtype=torch.int8)
+    ea, eb = torch.empty(M, device="cuda", dtype=torch.float32), torch.empty(M, device="cuda", dtype=torch.float32)
+    def mk():
+        return (torch.zeros(36 * 264, device="cuda", dtype=torch.int32),
+                torch.zeros(37, device="cuda", dtype=torch.int32),
+                torch.zeros(M, 9, device="cuda", dtype=torch.int32),
+                torch.zeros(M, 9, device="cuda", dtype=torch.float32),
+                torch.zeros(4192, device="cuda", dtype=torch.int32),
+                torch.zeros(272, device="cuda", dtype=torch.int32),
+                torch.zeros(1, device="cuda", dtype=torch.int32))
+    ba, bb = mk(), mk()
+    k42 = kernel_new("sk42bfr_had_q8.cu", "sk42bfr_had_q8", ["-DSIGNOS_BITS=1"], warps=8)
+    k43 = kernel_new("sk43bfm_router.cu", "sk43bfm_router", [], warps=8)
+    kf = kernel_new("sk43bfr_had_router.cu", "sk43bfr_had_router", [], warps=8)
+    def run_sep():
+        k42.lanzar((M, 1), [x, sg_b, qa, ea, gs, xr, 2048])
+        k43.lanzar((33, 1), [xr, 2048, w, *ba, 4, M])
+    def run_fus():
+        kf.lanzar((33, 1), [x, 2048, sg_b, qb, eb, gs, w, *bb, 4, M])
+    run_sep(); run_fus(); torch.cuda.synchronize()
+    exact = torch.equal(qa, qb) and torch.equal(ea, eb) and torch.equal(ba[2], bb[2]) and torch.equal(ba[3], bb[3])
+    t0 = medir_us(run_sep)
+    t1 = medir_us(run_fus)
+    return ("M=4 (2->1)", exact, t0, t1)
+
+
+def b_sk100_cop_cnt():
+    R, Z, T, K, NB, S = 4, 60, 12, 7, 4, 8
+    buf_a = torch.randint(0, 255, (Z, 64 * 1024), device="cuda", dtype=torch.uint8)
+    buf_b = buf_a.clone()
+    sm = torch.arange(R * T, device="cuda", dtype=torch.int64) + 16
+    tabla_a = torch.zeros((Z, 7), device="cuda", dtype=torch.int64)
+    tabla_b = torch.zeros((Z, 7), device="cuda", dtype=torch.int64)
+    for z in range(Z):
+        tabla_a[z] = torch.tensor([buf_a[z].data_ptr(), sm.data_ptr(), 16 * 1024, 0, 1024, 16, 1024], device="cuda", dtype=torch.int64)
+        tabla_b[z] = torch.tensor([buf_b[z].data_ptr(), sm.data_ptr(), 16 * 1024, 0, 1024, 16, 1024], device="cuda", dtype=torch.int64)
+    hay = torch.tensor([1, 0, 1, 1], device="cuda", dtype=torch.uint8)
+    L = torch.tensor([9, 8, 10, 9], device="cuda", dtype=torch.int64)
+    d = torch.tensor([3, 4, 2, 5], device="cuda", dtype=torch.int64)
+    idx = torch.arange(R, device="cuda", dtype=torch.int32)
+    forma = torch.tensor([0, 1, 2, 3], device="cuda", dtype=torch.int32)
+    banda = torch.randint(0, NB, (R, 2 * K), device="cuda", dtype=torch.int32)
+    hojas = torch.tensor([[2, -1], [3, 5], [1, 4], [4, -1], [0, -1], [1, -1], [2, 5], [-1, -1]], device="cuda", dtype=torch.int32)
+    num = torch.tensor([4, 5, 3, 6], device="cuda", dtype=torch.int32)
+    ncnt = 4 * K * NB + 2 * S + 3
+    cam_a, cam_b = torch.zeros((R, 8), device="cuda", dtype=torch.int32), torch.zeros((R, 8), device="cuda", dtype=torch.int32)
+    ven_a, ven_b = torch.zeros((R, 9), device="cuda", dtype=torch.int32), torch.zeros((R, 9), device="cuda", dtype=torch.int32)
+    cnt_a, cnt_b = torch.zeros(2, device="cuda", dtype=torch.int64), torch.zeros(2, device="cuda", dtype=torch.int64)
+    cf_a, cf_b = torch.zeros(ncnt, device="cuda", dtype=torch.int64), torch.zeros(ncnt, device="cuda", dtype=torch.int64)
+    cc_a, cc_b = torch.zeros(ncnt, device="cuda", dtype=torch.int64), torch.zeros(ncnt, device="cuda", dtype=torch.int64)
+    k100 = kernel_new("sk100_arbol_copia.cu", "sk100_arbol_copia", [], warps=8)
+    k100c = kernel_new("sk100_arbol_copia.cu", "sk100_arbol_copia_cuenta", [], warps=8)
+    k102c = kernel_new("sk102_arbol_aplicar.cu", "sk102_arbol_cuenta", [], warps=1)
+    def run_sep():
+        k100.lanzar((Z + 1, R), [tabla_a, Z, hay, L, d, T, idx, cam_a, ven_a, cnt_a])
+        k102c.lanzar(((R + 31) // 32, 1), [forma, idx, R, banda, hojas, num, hay, d, K, NB, S, cf_a])
+        k102c.lanzar(((R + 31) // 32, 1), [forma, idx, R, banda, hojas, num, hay, d, K, NB, S, cc_a])
+    def run_fus():
+        k100c.lanzar((Z + 1, R), [tabla_b, Z, hay, L, d, T, idx, cam_b, ven_b, cnt_b, forma, banda, hojas, num, K, NB, S, cf_b, cc_b])
+    run_sep(); run_fus(); torch.cuda.synchronize()
+    exact = torch.equal(buf_a, buf_b) and torch.equal(cf_a, cf_b) and torch.equal(cc_a, cc_b)
+    t0 = medir_us(run_sep)
+    t1 = medir_us(run_fus)
+    return ("Z=60,R=4 (3->1)", exact, t0, t1)
+
+
+def b_sk46_qsa_sig():
+    from vllm.idiotsavant import qsa_kv_int8_q4 as qsa
+    T, S, BS, NB = 8, 2048, 16, 130
+    TP, P = qsa.elegir_piezas(T, 82)
+    MBS, _ = qsa.magias(BS)
+    BLK = BS * 256 * 2 + BS * 4
+    q8 = torch.randint(-127, 127, (T, 8, 256), device="cuda", dtype=torch.int8).contiguous()
+    mqb = torch.full((T, 8), 1000, device="cuda", dtype=torch.int32)
+    pool = torch.randint(-127, 127, (NB, BLK), device="cuda", dtype=torch.int8).contiguous()
+    idx = torch.full((T, 2051), -1, device="cuda", dtype=torch.int32)
+    idx[:, :S] = torch.arange(S, device="cuda", dtype=torch.int32)
+    t2r = torch.zeros(T, device="cuda", dtype=torch.int32)
+    bt = torch.arange(NB, device="cuda", dtype=torch.int32).unsqueeze(0).contiguous()
+    gate = torch.randn(T, 2048, device="cuda", dtype=torch.bfloat16).contiguous()
+    sg = torch.where(torch.randint(0, 2, (2048,), device="cuda") == 0, -1, 1).to(torch.int32)
+    sg_b = empaquetar_signos_bits(sg)
+    gs = torch.tensor([0.75], device="cuda", dtype=torch.float32)
+    out_a = torch.zeros(T, 8, 256, device="cuda", dtype=torch.bfloat16)
+    mxa, mxb = torch.zeros(T, qsa.NT, 16, device="cuda", dtype=torch.int32), torch.zeros(T, qsa.NT, 16, device="cuda", dtype=torch.int32)
+    acca, accb = torch.zeros(T, 8 * 256 + 8, device="cuda", dtype=torch.int64), torch.zeros(T, 8 * 256 + 8, device="cuda", dtype=torch.int64)
+    conta, contb = torch.zeros(T, device="cuda", dtype=torch.int32), torch.zeros(T, device="cuda", dtype=torch.int32)
+    qa, qb = torch.zeros(T, 2048, device="cuda", dtype=torch.int8), torch.zeros(T, 2048, device="cuda", dtype=torch.int8)
+    ea, eb = torch.zeros(T, device="cuda", dtype=torch.float32), torch.zeros(T, device="cuda", dtype=torch.float32)
+    k46 = kernel_new("sk46_qsa_partes.cu", "sk46_qsa_partes", [], warps=4)
+    k46s = kernel_new("sk46_qsa_partes.cu", "sk46_qsa_partes_sig", ["-DCON_SIG=1"], warps=4)
+    k61 = kernel_new("sk61bf_sig_had_q8.cu", "sk61bf_sig_had_q8", ["-DSIGNOS_BITS=1"], warps=8)
+    smem = qsa.SHARED_LECTOR
+    ba = [q8, mqb, pool, idx, t2r, bt, out_a, mxa, acca, conta, BS, u32(MBS), BLK, NB, 1, NB, TP, P]
+    bb = [q8, mqb, pool, idx, t2r, bt, out_a, mxb, accb, contb, BS, u32(MBS), BLK, NB, 1, NB, TP, P]
+    def run_sep():
+        k46.lanzar((T, P), [*ba, 0], shared=smem)
+        k46.lanzar((T, P), [*ba, 1], shared=smem)
+        k61.lanzar((T, 1), [out_a, gate, sg_b, qa, ea, gs, 2048, 2048])
+    def run_fus():
+        k46.lanzar((T, P), [*bb, 0], shared=smem)
+        k46s.lanzar((T, P), [*bb, 1, gate, sg_b, qb, eb, gs, 2048], shared=smem)
+    run_sep(); run_fus(); torch.cuda.synchronize()
+    exact = torch.equal(qa, qb) and torch.equal(ea, eb)
+    t0 = medir_us(run_sep)
+    t1 = medir_us(run_fus)
+    return ("T=8,S=2048 (2->1)", exact, t0, t1)
+
+
 BENCH_MAP = {
     "sk90_ple_i4": b_sk90_ple_i4,
     "sk99_ple_i4": b_sk99_ple_i4,
@@ -871,6 +988,9 @@ BENCH_MAP = {
     "sk18h_prep2": b_sk18h_prep2,
     "sk30_decode": b_sk30_decode,
     "sk_fwht": b_sk_fwht,
+    "sk43bfr_had_rtr": b_sk43bfr_had_rtr,
+    "sk100_cop_cnt": b_sk100_cop_cnt,
+    "sk46_qsa_sig": b_sk46_qsa_sig,
 }
 
 
@@ -888,7 +1008,7 @@ def main():
     resultados = []
     errores = []
     for idx, (kid, cu, ent, defs, warps, modelo, etapa) in enumerate(KERNELS_DECODE, 1):
-        mod = archivo_modificado(cu)
+        mod = archivo_modificado(cu) or modelo == "Q4-fus"
         try:
             forma, exact, t0, t1 = BENCH_MAP[kid]()
             pct = (t0 - t1) / t0 * 100.0 if (mod and t0 > 0) else 0.0

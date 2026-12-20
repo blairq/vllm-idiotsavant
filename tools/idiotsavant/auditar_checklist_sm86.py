@@ -319,14 +319,14 @@ def main():
     n_fus = sum(1 for f in filas if f["A1_reg"] == "FUS")
 
     md = [
-        "# Tablero Vivo de Optimización `sm_86` — 38 Kernels Decode (RTX 3090 / CUDA 13.5)",
+        f"# Tablero Vivo de Optimización `sm_86` — {len(filas)} Kernels Decode + Fusiones (RTX 3090 / CUDA 13.5)",
         "",
         "> Generado automáticamente por `tools/idiotsavant/auditar_checklist_sm86.py` a partir de `resumen_ptx.json` + `bench_38.json`.",
         "> **Regla de oro:** toda modificación debe pasar `bit-exact=True` contra `git HEAD` y mejorar (o reducir regs/tráfico sin empeorar µs) en RTX 3090; si degrada, se revierte.",
         "",
         "## 1. Estado global",
-        f"- **Kernels auditados:** `38/38` (`HOT >40µs`: **{n_hot}**, `MED 15–40µs`: **{n_med}**, `FUS <15µs`: **{n_fus}**).",
-        f"- **Optimizados (Olas 1–3):** **{n_opt}/38** kernels (`bit-exact=True`: **{n_exact}/{n_opt}**).",
+        f"- **Kernels auditados:** `{len(filas)}/{len(filas)}` (`HOT >40µs`: **{n_hot}**, `MED 15–40µs`: **{n_med}**, `FUS <15µs`: **{n_fus}**).",
+        f"- **Optimizados + Fusionados (Olas 1–4 + Fusiones 1–3):** **{n_opt}/{len(filas)}** kernels (`bit-exact=True`: **{n_exact}/{n_opt}**).",
         f"- **Alertas críticas `sm_86`:**",
         f"  - `.f64` (1/64 throughput GeForce): **{len(alertas_f64)}/38**.",
         f"  - `divI` entero (emulado ~20–60 insts): **{len(alertas_div)}** — " + ", ".join(f"`{k}` ({n})" for k, n in alertas_div) + ".",

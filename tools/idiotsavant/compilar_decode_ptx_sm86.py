@@ -89,6 +89,10 @@ KERNELS_DECODE = [
     ("sk18h_prep2", "sk18h_prep2.cu", "sk18h_prep2", ["-DARBOL=1", "-DQSF=1", "-DSIGNOS_BITS=1"], 1, "27B", "Attn prep Q 2 planos i8"),
     ("sk30_decode", "sk30_decode_1pasada.cu", "sk30_decode", ["-DROTV=1"], 8, "27B", "Attn 1-pasada IMMA i8"),
     ("sk_fwht", "sk_fwht.cu", "sk_fwht_128", ["-DSIGNOS_BITS=1"], 4, "Borrador", "FWHT D=128 DFlash2"),
+    # Kernels fusionados (Etapa de Fusión)
+    ("sk43bfr_had_rtr", "sk43bfr_had_router.cu", "sk43bfr_had_router", [], 8, "Q4-fus", "FUS1: FWHT+Q8+router MoE"),
+    ("sk100_cop_cnt", "sk100_arbol_copia.cu", "sk100_arbol_copia_cuenta", [], 8, "Q4-fus", "FUS2: Arbol copia+cuenta"),
+    ("sk46_qsa_sig", "sk46_qsa_partes.cu", "sk46_qsa_partes_sig", ["-DCON_SIG=1"], 4, "Q4-fus", "FUS3: QSA attn+sig+H+Q8"),
 ]
 
 
