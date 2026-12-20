@@ -622,12 +622,18 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
     if T == 0:
         return y
     _avisar("primer MoE A8 (SK-42bfr + SK-23bf)", T)
-    xr, q1, e1 = q8r_cuda(x, signos, g1)
     bloque = moe_q4.bloque_marlin(T, LB_INT8)
-    if T <= moe_q4.FILAS_SK43BF:
-        ids, pesos, orden, eids, npp = moe_q4.router_sk(xr, wr, LB_INT8)
+    if T <= moe_q4.FILAS_SK43BFR and moe_q4._router_m():
+        sg_b = empaquetar_signos_bits(signos)
+        q1, e1, ids, pesos, orden, eids, npp = moe_q4.router_had_sk(
+            _fila_lista(x), sg_b, g1, wr, LB_INT8
+        )
     else:
-        ids, pesos, orden, eids, npp = moe_q4.router_fork(xr, wr, bloque)
+        xr, q1, e1 = q8r_cuda(x, signos, g1)
+        if T <= moe_q4.FILAS_SK43BF:
+            ids, pesos, orden, eids, npp = moe_q4.router_sk(xr, wr, LB_INT8)
+        else:
+            ids, pesos, orden, eids, npp = moe_q4.router_fork(xr, wr, bloque)
     from vllm.idiotsavant import volcado_capas_q4 as _volcado
 
     volcar = _volcado.ACTIVO and _volcado.vivo()  # [Q4 volcado] no en captura

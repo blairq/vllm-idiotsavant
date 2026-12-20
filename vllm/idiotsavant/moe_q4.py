@@ -233,6 +233,8 @@ def _kernel():
 
 
 _km: dict = {}
+_kf: dict = {}
+FILAS_SK43BFR = 6  # fusion sk42bfr+sk43bfm: +32% en M=1..4, +12% en M=6; M=7..8 usa 2 lanzamientos
 _ROUTER_M: list = []
 _visto_m: list = []
 
@@ -254,14 +256,26 @@ def _kernel_m():
     return _km[clave]
 
 
+def _kernel_f():
+    clave = torch.cuda.current_device()
+    if clave not in _kf:
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        k = Kernel("sk43bfr_had_router.cu", "sk43bfr_had_router", warps=8)
+        k.cargar()
+        _kf[clave] = k
+    return _kf[clave]
+
+
 def al_cargar_m() -> None:
-    """VLLM_Q4_ROUTER_M: pide VLLM_Q4_ROUTER_SK y carga SK-43bfm al cargar el modelo
-    (si no compila, la carga falla: no hay repliegue a SK-43bf)."""
+    """VLLM_Q4_ROUTER_M: pide VLLM_Q4_ROUTER_SK y carga SK-43bfm y SK-43bfr (fusion)
+    al cargar el modelo (si no compila, la carga falla: no hay repliegue a SK-43bf)."""
     if not envs.VLLM_Q4_ROUTER_SK:
         raise ValueError("[Q4 ROUTER M] VLLM_Q4_ROUTER_M=1 pide VLLM_Q4_ROUTER_SK=1")
     _kernel_m()
-    log.info("[Q4 ROUTER M] rango %d: SK-43bfm para 1 a %d filas (SK-43bf con mas)",
-             _rango(), FILAS_SK43BFM)
+    _kernel_f()
+    log.info("[Q4 ROUTER M] rango %d: SK-43bfr fusion (1..%d filas), SK-43bfm (..%d)",
+             _rango(), FILAS_SK43BFR, FILAS_SK43BFM)
 
 
 def _rango() -> int:
@@ -384,6 +398,36 @@ def router_sk(x: torch.Tensor, wr: torch.Tensor, lb: int):
         return ids, pesos, orden, eids, npp
     _kernel().lanzar((33, (T + 3) // 4), args)
     return ids, pesos, orden, eids, npp
+
+
+def router_had_sk(
+    x: torch.Tensor,
+    signos_bits: torch.Tensor,
+    gscale: torch.Tensor,
+    wr: torch.Tensor,
+    lb: int,
+):
+    """SK-43bfr fusionado (1..6 filas): FWHT+Q8 (SK-42bfr) + router (SK-43bfm) en 1 lanzamiento.
+    Devuelve (q [T, 2048] i8, esc [T, 1] f32, topk_ids, topk_w, sorted_ids, expert_ids, npp)."""
+    T = x.shape[0]
+    assert 1 <= T <= FILAS_SK43BFR
+    assert x.dtype == torch.bfloat16 and x.shape[1] == HS and x.stride(1) == 1
+    assert x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0
+    assert wr.is_contiguous() and wr.data_ptr() % 16 == 0
+    lg, cuenta = _trabajo[x.device.index]
+    q = torch.empty((T, HS), dtype=torch.int8, device=x.device)
+    esc = torch.empty((T, 1), dtype=torch.float32, device=x.device)
+    ids = torch.empty((T, SLOTS), dtype=torch.int32, device=x.device)
+    pesos = torch.empty((T, SLOTS), dtype=torch.float32, device=x.device)
+    orden = torch.empty(CAP_ORDEN, dtype=torch.int32, device=x.device)
+    eids = torch.empty(CAP_EID, dtype=torch.int32, device=x.device)
+    npp = torch.empty(1, dtype=torch.int32, device=x.device)
+    _kernel_f().lanzar(
+        (33, 1),
+        [x, x.stride(0), signos_bits, q, esc, gscale, wr, lg, cuenta,
+         ids, pesos, orden, eids, npp, lb, T],
+    )
+    return q, esc, ids, pesos, orden, eids, npp
 
 
 _k91: dict = {}

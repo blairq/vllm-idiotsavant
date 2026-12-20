@@ -368,6 +368,7 @@ def main():
         "| Ola 4 | `sk46_qsa_partes` | `__ldg` en tablas `t2r`, `mqb`, `idxr`, `btr` | 126→122 (-4) | `T=8,S=2048`: 43.60→41.59 µs (**+4.6%**); `test_sk46` 19/19 | SI | **KEEP** |",
         "| Ola 4 | `sk30_decode` | `(p_cur, off_cur)` incremental para quitar `div` en loop K | 128 (+spill!) | `CTX=16k`: 38.2→56.2 µs (**-47.2%** por spill); `60k`: -3.0% | SI | **REVERT** |",
         "| Ola 4 | `gdn_arbol` | `__ldg` en `v`/`a`/`b`/`cinta` + `sts.v4` shared | 115 | 18.80→18.86 µs (**-0.3%**, neutro) | SI | **REVERT** |",
+        "| Fusión 1 | `sk43bfr_had_router` (`sk42bfr`+`sk43bfm`) | FWHT 2048 directo a `s_x` (0 `xr` en global) + `q`/`esc` en bloque `r` (`T<=6`) | 122 (0 spill, 46.9K) | `M=1..4`: **23.8→16.0 µs (+32.5%, -309 µs/paso)**; `M=6`: **+12.0%** | SI | **KEEP** |",
         "",
         "## 4. Próxima cola (ordenada por retorno esperado)",
         "",
@@ -377,10 +378,10 @@ def main():
         "3. **`sk71_gdn_verif` / `sk97_gdn_arbol` (`24.0 µs`, `MED`)**: revisar si bajan de `120 → ≤96 regs`.",
         "",
         "### Etapa de Fusión (ataca los 22/38 kernels `FUS < 15 µs`)",
-        "1. **Árbol Q4:** fusionar `sk101_arbol_frm` (16.1 µs) + `sk102_arbol_apl` (14.6 µs) + `sk100_arbol_cop` (11.9 µs) → ahorra 2 lanzamientos/paso (~20–25 µs).",
-        "2. **Atención 27B:** fusionar `sk18h_prep2` (17.2 µs) + `sk18h_escribir2` (12.9 µs) → ahorra 1 lanzamiento por capa de atención (~10 µs × capas).",
-        "3. **MoE Router Q4:** fusionar `sk42bfr_had_q8` (9.8 µs) + `sk43bfm_router` (13.7 µs) (o router INT8).",
-        "4. **HC Q4:** revisar fusión de los 4 sub-lanzamientos de `sk81` cuando `T=1..8`.",
+        "1. ~~**MoE Router Q4 (`sk42bfr` + `sk43bfm`)**~~ → **HECHO (`sk43bfr_had_router.cu`, `T<=6`)**: **+32.5%** (`-309 µs/paso` × 40 capas), `bit-exact=True`.",
+        "2. **Árbol Q4:** fusionar `sk101_arbol_frm` (16.0 µs) + `sk102_arbol_apl` (14.1 µs) → ahorra 1 lanzamiento/paso (~12–14 µs).",
+        "3. **Atención 27B:** revisar fusión `sk18h_prep2` + `sk18h_escribir2` (hoy en hooks separados de vLLM: `do_kv_cache_update` vs `forward`).",
+        "4. **HC Q4:** revisar fusión de sub-lanzamientos de `sk81` (`sk81_a16` + `sk81_up_aq`) cuando `T=1..8`.",
     ]
 
     TABLERO_MD.write_text("\n".join(md) + "\n", encoding="utf-8")
