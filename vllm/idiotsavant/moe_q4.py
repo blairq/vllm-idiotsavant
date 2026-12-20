@@ -234,7 +234,7 @@ def _kernel():
 
 _km: dict = {}
 _kf: dict = {}
-FILAS_SK43BFR = 6  # fusion sk42bfr+sk43bfm: +32% en M=1..4, +12% en M=6; M=7..8 usa 2 lanzamientos
+FILAS_SK43BFR = 1  # fusion sk42bfr+sk43bfm en grafo CUDA: M=1 +9.8% (10.2 vs 11.3 us); M>=2 gana 2 lanzamientos
 _ROUTER_M: list = []
 _visto_m: list = []
 

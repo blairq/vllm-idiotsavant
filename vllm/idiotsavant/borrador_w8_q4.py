@@ -31,7 +31,7 @@ from vllm.idiotsavant.es_qwen4 import es_qwen4
 log = init_logger(__name__)
 
 VARIABLE = "VLLM_Q4_BORRADOR_W8"
-MIN_ELEMS_W8 = 4_000_000
+MIN_ELEMS_W8 = 2_000_000
 FILAS_P2P = 64
 
 
@@ -79,6 +79,54 @@ try:
          mutates_args=[], fake_impl=_suma_fake)
 except Exception as e:  # sin el op no se pide la suma propia (ver preparar)
     log.warning("[Q4 BORRADOR W8] no se registro la suma propia: %s", e)
+
+
+_k_conv: dict = {}
+
+
+def _kernel_conv(dtype: torch.dtype):
+    clave = (torch.cuda.current_device(), dtype)
+    k = _k_conv.get(clave)
+    if k is None:
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        entrada = ("sk105_dflash_conv_bf16" if dtype == torch.bfloat16
+                   else "sk105_dflash_conv_fp16")
+        k = _k_conv[clave] = Kernel("sk105_dflash_conv.cu", entrada, warps=8)
+        k.cargar()
+    return k
+
+
+def _conv_impl(h: torch.Tensor, delta: torch.Tensor, base: torch.Tensor,
+               block_size: int, group_size: int, taps: int) -> torch.Tensor:
+    T, H = h.shape
+    out = torch.empty_like(h)
+    if T == 0:
+        return out
+    hc = h if h.is_contiguous() else h.contiguous()
+    bc = base if base.is_contiguous() else base.contiguous()
+    dc = delta if delta.stride(2) == 1 else delta.contiguous()
+    gy = (H // 8 + 255) // 256
+    _kernel_conv(hc.dtype).lanzar(
+        (T, gy),
+        [hc, dc, bc, out, T, H, block_size, group_size, taps,
+         dc.stride(0), dc.stride(1)],
+    )
+    return out
+
+
+def _conv_fake(h: torch.Tensor, delta: torch.Tensor, base: torch.Tensor,
+               block_size: int, group_size: int, taps: int) -> torch.Tensor:
+    return torch.empty_like(h)
+
+
+try:
+    from vllm.utils.torch_utils import direct_register_custom_op as _reg_conv
+
+    _reg_conv(op_name="idiotsavant_dflash_conv", op_func=_conv_impl,
+              mutates_args=[], fake_impl=_conv_fake)
+except Exception as e:
+    log.warning("[Q4 BORRADOR W8] no se registro sk105_dflash_conv: %s", e)
 
 
 class _MetodoBorrador:
@@ -156,8 +204,10 @@ def preparar(speculator) -> None:
     candidatas = [modelo.fc] if hasattr(modelo, "fc") else []
     for capa in getattr(modelo, "layers", []):
         sa = getattr(capa, "self_attn", None)
-        if sa is not None and hasattr(sa, "o_proj"):
-            candidatas.append(sa.o_proj)
+        if sa is not None:
+            for nombre in ("qkv_proj", "o_proj"):
+                if hasattr(sa, nombre):
+                    candidatas.append(getattr(sa, nombre))
         mlp = getattr(capa, "mlp", None)
         for nombre in ("gate_up_proj", "down_proj"):
             if mlp is not None and hasattr(mlp, nombre):
@@ -167,6 +217,20 @@ def preparar(speculator) -> None:
         w8, suma = _preparar_lineal(lin, permitir_suma)
         n_w8 += int(w8)
         n_suma += int(suma)
+    # K/V de contexto fusionado ([L*2*kv, HS], bf16): pasarlo tambien a Marlin W8A16
+    fkv = getattr(modelo, "_fused_kv_weight", None)
+    if (isinstance(fkv, torch.Tensor) and fkv.dim() == 2 and fkv.is_cuda
+            and fkv.dtype == torch.bfloat16
+            and getattr(modelo, "_g157_kv", None) is None
+            and getattr(modelo, "_fused_kv_bias", None) is None):
+        n, k = int(fkv.shape[0]), int(fkv.shape[1])
+        if n * k >= MIN_ELEMS_W8 and n % 64 == 0 and k % 128 == 0:
+            from vllm.idiotsavant.borrador_marlin import _Marlin
+
+            q, escala = cuantizar_w8(fkv.data)
+            modelo._g157_kv = _Marlin(q, escala, bits=8, grupo=-1)
+            modelo._fused_kv_weight = fkv[:0]
+            n_w8 += 1
     log.info("[Q4 BORRADOR W8] dispositivo %s: %d lineales en Marlin W8A16, "
              "%d sumas propias (menos de %d filas; suma del MoE %s)", dev, n_w8,
              n_suma, FILAS_P2P, "pedida" if permitir_suma else "no pedida")

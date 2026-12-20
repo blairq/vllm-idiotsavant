@@ -21,6 +21,7 @@ from .qwen3_dflash import (
 from .utils import maybe_prefix
 from vllm.idiotsavant import vocab_borrador as _g159  # [PN159: vocabulario recortado del borrador]
 from vllm.idiotsavant import borrador_marlin as _g157  # [PN157: borrador en Marlin]
+from vllm.idiotsavant import borrador_w8_q4 as _q4_bw8  # registra sk105_dflash_conv
 from vllm.idiotsavant import dcoco as _g178  # [PN178: corrector DCOCO del borrador]
 
 
@@ -33,6 +34,16 @@ def _grouped_conv(
     group_size: int,
     taps: int,
 ) -> torch.Tensor:
+    if (
+        hidden_states.is_cuda
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and hidden_states.shape[-1] % 8 == 0
+        and group_size % 8 == 0
+        and hasattr(torch.ops.vllm, "idiotsavant_dflash_conv")
+    ):
+        return torch.ops.vllm.idiotsavant_dflash_conv(
+            hidden_states, delta, base, block_size, group_size, taps
+        )
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
     output = coefficients[:, 0] * blocks
