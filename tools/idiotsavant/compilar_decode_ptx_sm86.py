@@ -96,14 +96,15 @@ KERNELS_DECODE = [
 ]
 
 
-def clave_ptx_lab(src: pathlib.Path, entrada: str, defs: list[str]) -> str:
+def clave_ptx_lab(src: pathlib.Path, entrada: str, defs: list[str], nvcc_ver: str = "") -> str:
     texto = src.read_text(encoding="utf-8")
     for inc in re.findall(r'#include\s+"([^"]+)"', texto):
         h = src.parent / inc
         if h.is_file():
             texto += "\n//@@" + inc + "\n" + h.read_text(encoding="utf-8")
+    ver_tag = f"nvcc_{nvcc_ver}|" if nvcc_ver else ""
     return hashlib.sha256(
-        (texto + f"|{entrada}|sm_{ARCH}|O{OPT}|" + " ".join(defs)).encode()
+        (texto + f"|{entrada}|sm_{ARCH}|O{OPT}|{ver_tag}" + " ".join(defs)).encode()
     ).hexdigest()[:16]
 
 
@@ -180,6 +181,9 @@ def main() -> int:
 
     nvcc = buscar_bin("nvcc")
     ptxas = buscar_bin("ptxas")
+    r_ver = subprocess.run([nvcc, "--version"], capture_output=True, text=True)
+    m_ver = re.search(r"V([0-9]+\.[0-9]+\.[0-9]+)", r_ver.stdout + r_ver.stderr)
+    nvcc_ver = m_ver.group(1) if m_ver else "unknown"
     args.salida.mkdir(parents=True, exist_ok=True)
 
     total = len(KERNELS_DECODE)
@@ -199,7 +203,7 @@ def main() -> int:
             print(f'@@TP resultado="MAL {kid}: no existe {src.name}"', flush=True)
             continue
 
-        clave = clave_ptx_lab(src, entrada, defs)
+        clave = clave_ptx_lab(src, entrada, defs, nvcc_ver=nvcc_ver)
         cache_file = DIR_CACHE_PTX / src.stem / f"{clave}.ptx"
 
         t0 = time.time()

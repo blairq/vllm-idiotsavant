@@ -427,6 +427,9 @@ def router_had_sk(
         [x, x.stride(0), signos_bits, q, esc, gscale, wr, lg, cuenta,
          ids, pesos, orden, eids, npp, lb, T],
     )
+    if not _visto_m:
+        _visto_m.append(True)
+        log.info("[Q4 ROUTER M] rango %d: primer paso SK-43bfr fusionado (T=%d)", _rango(), T)
     return q, esc, ids, pesos, orden, eids, npp
 
 

@@ -21,10 +21,13 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import logging
 import re
 import os
 import pathlib
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -35,6 +38,45 @@ LINEINFO = os.environ.get("VLLM_IDIOTSAVANT_PTX_LINEINFO", "") == "1"
 _ATRIB_MAX_SHARED = 8
 _lock = threading.RLock()
 _libcuda = None
+_log = logging.getLogger(__name__)
+_bins: dict[str, str] = {}
+_nvcc_ver: list[str] = []
+
+
+def _buscar_bin(nombre: str) -> str:
+    if nombre in _bins:
+        return _bins[nombre]
+    # Priorizar CUDA del entorno Python (nvidia-cu13 en .venv) sobre /usr/local/cuda (12.8)
+    for base in (pathlib.Path(sys.prefix), pathlib.Path(sys.executable).resolve().parents[1]):
+        for cand in sorted(base.glob(f"lib/python*/site-packages/nvidia/cu13/bin/{nombre}")):
+            if cand.is_file():
+                _bins[nombre] = str(cand)
+                return _bins[nombre]
+    p = shutil.which(nombre)
+    if p:
+        _bins[nombre] = p
+        return p
+    _bins[nombre] = nombre
+    return nombre
+
+
+def _version_nvcc() -> str:
+    if not _nvcc_ver:
+        nvcc = _buscar_bin("nvcc")
+        ptxas = _buscar_bin("ptxas")
+        r = subprocess.run([nvcc, "--version"], capture_output=True, text=True)
+        m = re.search(r"V([0-9]+\.[0-9]+\.[0-9]+)", r.stdout + r.stderr)
+        ver = m.group(1) if m else "unknown"
+        rp = subprocess.run([ptxas, "--version"], capture_output=True, text=True)
+        mp = re.search(r"V([0-9]+\.[0-9]+\.[0-9]+)", rp.stdout + rp.stderr)
+        ver_p = mp.group(1) if mp else "unknown"
+        if ver != ver_p:
+            raise RuntimeError(
+                f"[ptx_lab] version mismatch nvcc ({nvcc} V{ver}) != ptxas ({ptxas} V{ver_p})"
+            )
+        _log.info("[ptx_lab] toolchain CUDA V%s (nvcc=%s, ptxas=%s)", ver, nvcc, ptxas)
+        _nvcc_ver.append(ver)
+    return _nvcc_ver[0]
 
 
 def libcuda():
@@ -76,6 +118,7 @@ class Kernel:
     def _clave(self, texto: str) -> str:
         texto += ""
         return hashlib.sha256((texto + f"|{self.entrada}|sm_{self.arch}|O{self.opt}|"
+                               + f"nvcc_{_version_nvcc()}|"
                                + ("lineinfo|" if LINEINFO else "")
                                + " ".join(self.defs)).encode()).hexdigest()[:16]
 
@@ -95,7 +138,7 @@ class Kernel:
             # Con LINEINFO se agrega -lineinfo para que ncu pueda atribuir las metricas a la linea de
             # fuente. Entra en la clave de cache porque cambia el binario.
             extra = ["-lineinfo"] if LINEINFO else []
-            r = subprocess.run(["nvcc", "-ptx", f"-arch=sm_{self.arch}", f"-O{self.opt}",
+            r = subprocess.run([_buscar_bin("nvcc"), "-ptx", f"-arch=sm_{self.arch}", f"-O{self.opt}",
                                 "--use_fast_math", *extra, *self.defs, str(self.src), "-o", out],
                                capture_output=True, text=True)
             if r.returncode != 0:
@@ -111,7 +154,7 @@ class Kernel:
             extra = ["-lineinfo"] if LINEINFO else []
             if verbose:
                 extra.append("-v")
-            r = subprocess.run(["ptxas", f"-arch=sm_{self.arch}", f"-O{self.opt}", *extra,
+            r = subprocess.run([_buscar_bin("ptxas"), f"-arch=sm_{self.arch}", f"-O{self.opt}", *extra,
                                 fp, "-o", fc],
                                capture_output=True, text=True)
             if r.returncode != 0:

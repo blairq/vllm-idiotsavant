@@ -1142,6 +1142,9 @@ def _lanzar100(res, idx, camino, ventana, cnt, cuenta_args=None) -> None:
         import ctypes
 
         forma, banda, hojas, num, K, NB, S, cnt_forma, cnt_cal = cuenta_args
+        if not getattr(E, "visto100c", False):
+            E.visto100c = True
+            log.info("[Q4 ARBOL] primer paso SK-100 fusionado (copia+cuenta, Z=%d)", E.z100)
         _k100c().lanzar(
             (E.z100 + 1, hay.shape[0]),
             [E.tabla100, E.z100, hay, L, d, T, idx, camino, ventana, cnt,

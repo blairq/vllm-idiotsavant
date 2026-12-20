@@ -104,10 +104,19 @@ def al_cargar(modelo: nn.Module) -> int:
         )
     if not marcadas:
         raise ValueError("[Q4 SIG] VLLM_Q4_QSA_SIG=1 sin capas QSA en el tronco")
+    fusionadas = sum(
+        1 for _, m in modelo.named_modules()
+        if getattr(m, "_q4_sig", False) and hasattr(m, "_run_qsa_sig")
+    )
+    if fusionadas:
+        from vllm.idiotsavant import qsa_kv_int8_q4
+
+        qsa_kv_int8_q4._kernel("lector_sig").cargar()
     log.info(
-        "[Q4 SIG] rango %d: SK-61bf en %d capas QSA (o_proj); MTP sin tocar: %d",
+        "[Q4 SIG] rango %d: SK-61bf en %d capas QSA (o_proj; %d fusionadas SK-46+SK-61bf); MTP sin tocar: %d",
         rango,
         marcadas,
+        fusionadas,
         mtp,
     )
     return marcadas
