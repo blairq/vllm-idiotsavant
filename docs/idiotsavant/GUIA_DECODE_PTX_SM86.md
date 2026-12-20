@@ -481,3 +481,84 @@ Todas las optimizaciones implementadas en las Olas 1, 2 y 3 son **100 % bit-exac
 | 36 | `sk23bf_silu_q8` | Q4 | MoE SiLU+H256+Q8 | R=72,H=256 (1w) | 8.18 | 8.20 | -0.3% | SI | 48 | 0 | 1082 |
 | 37 | `sk_fwht` | Borrador | FWHT D=128 DFlash2 | R=256,D=128 | 7.42 | 7.17 | +3.4% | SI | 25 | 0 | 1406 |
 | 38 | `sk81_hc_a8` | Q4 | HC lectura w8a8h16 | T=8,H=2048 (down) | 6.07 | 6.17 | -1.7% | SI | 56 | 28992 | 3765 |
+
+---
+
+## 7. Checklist unificado `sm_86` (ordenado por grupo para ahorrar pasadas) y Matriz 38×15
+
+Ordenado de **mayor impacto estructural a detalle fino**, para descartar en 1 pasada dónde conviene **fusionar** vs **micro-optimizar** y evitar caer en los límites físicos de GA102 (RTX 3090: 82 SMs, L2 = 6 MB, L1+smem = 100 KB/SM, 48 warps/SM, 4 schedulers/SM, INT8 IMMA 512 ops/c, FP64 = 1/64).
+
+### Checklist maestro por kernel (5 grupos)
+
+- **Grupo A — Régimen, Forma e I-Cache *(filtro #1: ¿micro-optimizar o fusionar?)***
+  - **A1. Régimen (`µs`):** `< 15 µs` → `FUS` (launch-bound, candidato a fusión); `15–40 µs` → `MED`; `> 40 µs` → `HOT`.
+  - **A2. Grilla vs 82 SMs:** detectar sub-utilización (`grid < 82` → split-K o menos warps/bloque) y *tail effect*.
+  - **A3. I-Cache / Unroll:** alerta si `PTX loc > 4000` (riesgo de I-cache miss o sobre-unroll).
+- **Grupo B — Presupuesto `sm_86` *(ocupación real, regs, smem, spill)***
+  - **B1. Ocupación real (`48 warps/SM`, `16 blks/SM`, `65536 regs`, `100 KB smem`):** alerta si `1w(33%)` (1 warp deja 3 schedulers ociosos) o `< 33%`.
+  - **B2. Escalón de registros (`8 regs/hilo`):** alerta en bordes (`33–34`, `41–42`, `49–50`, `65–66`, `81–82`, `97–98`, `> 128`).
+  - **B3. Shared Memory vs 100 KB (`L1 + smem`):** `0–16 KB` (`OK`), `16–48 KB` (`MED`), `> 48 KB` (`!1blk`, L1 chica).
+  - **B4. Cero Spill y cero `.local`:** `0 B` spill y `0` `ld.local`/`st.local` (en `sm_86` el spill compite con L1 chica de 28–36 KB).
+- **Grupo C — Memoria, Cachés (`L2 6 MB` / `L1`) y Vectorización**
+  - **C1. Streaming (`L1::no_allocate` / `cp.async.cg 16B`):** obligatorio en pesos > 6 MB que no se reusan (evita expulsar activaciones de L1/L2).
+  - **C2. Read-only (`__ldg` / `.nc`) y coalescing 32 B:** cero lecturas globales redundantes.
+  - **C3. Loads vectorizados (`v4.u32` / `v2.u32`):** minimizar `ld.global` escalares de 8/16/32 bits.
+  - **C4. Stores vectorizados (`v4`/`v2`/`u32`):** empacar salidas `int8`/`bf16` antes de escribir.
+  - **C5. Signos 1-bit (`SIGNOS_BITS=1`) y LUTs en `__constant__` (`.const`, solo broadcast):** 32× menos tráfico de signos.
+- **Grupo D — Cómputo INT8/Tensor y Trampas `sm_86`**
+  - **D1. Cero FP64 (`.f64`):** en GeForce `sm_86` FP64 corre a **1/64** de FP32 (un literal `1.0` sin `f` frena el warp).
+  - **D2. Aceleración Tensor/SIMD:** `mma.sync.m16n8k32.s8→s32` (full speed en 3090, 2× FP16-accFP32), `dp4a`, o `bf16x2`/`f16x2`.
+  - **D3. Entero 32-bit (`s32`) sobre 64-bit (`s64`):** `s64` es emulado (2× más lento).
+  - **D4. Cero divisiones/módulos enteros (`divI`):** `div.s32`/`div.s64` emulados (~20–60 insts) → `mul.hi.u32` o shift/AND.
+  - **D5. SFU (`16 ops/c/SM`) vs software `exp`/`rcp`:** no saturar SFU ni usar `div.rn.f32` fuera de contrato.
+- **Grupo E — Contratos y Gate de Verificación**
+  - **E1. `PTX-FP`/`SASS-FP` + `bit-exact=True` + Antes/Después en RTX 3090:** si no mejora o empeora regs sin ganancia, se revierte.
+
+### Matriz completa de los 38 kernels (generada por `tools/idiotsavant/auditar_checklist_sm86.py`)
+
+| # | Kernel | µs | A1:Rég | B1:Occ | B2:Regs | B3:Smem | B4:Loc | C1:Strm | C3:Loads | C4:St | C5:1b | D1:F64 | D2:Cmp | D4:divI | D5:SFU | E1:Est |
+|--:|---|---:|:---:|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | `sk55_hc_i8` | 310.7 | HOT | 33%(regs) | OK(111) | MED(31K) | OK | CG(6) | MIX(29v/44e) | OK(4v) | — | OK(0) | ALU | OK(0) | INT | BASE |
+| 2 | `sk56b_cabeza_i8` | 310.2 | HOT | 33%(regs) | SPILL(128) | MED(17K) | !SP(32B) | NA(20) | OK(10v) | OK | — | OK(0) | IMMA(40) | OK(0) | INT | OPT(SI) |
+| 3 | `sk46_qsa_partes` | 43.2 | HOT | 33%(regs) | OK(126) | 0B | OK | CG(48) | !ESC(42) | OK(2v) | const | OK(0) | IMMA(40) | OK(0) | INT | OPT(SI) |
+| 4 | `sk30_decode` | 42.3 | HOT | 33%(regs) | OK(128) | OK(10K) | OK | CG(4) | MIX(5v/57e) | OK | — | OK(0) | IMMA(16) | !DIV(10) | SFU(14) | BASE |
+| 5 | `sk94_moe_entero` | 38.8 | MED | 33%(regs) | OK(128) | MED(32K) | OK | NA(28) | MIX(2v/101e) | OK | — | OK(0) | IMMA(64) | OK(0) | INT | BASE |
+| 6 | `sk95_qsa_topk` | 32.6 | MED | 67% | BORDE(50) | OK(8K) | OK | — | ok(9e) | OK | — | OK(0) | ALU | OK(0) | INT | BASE |
+| 7 | `sk97_gdn_arbol` | 24.0 | MED | 33%(regs) | OK(120) | MED(25K) | OK | — | MIX(11v/69e) | OK(4v) | — | OK(0) | ALU | OK(0) | INT | BASE |
+| 8 | `sk71_gdn_verif` | 23.9 | MED | 33%(regs) | OK(120) | MED(25K) | OK | — | MIX(11v/69e) | OK(4v) | — | OK(0) | ALU | OK(0) | INT | BASE |
+| 9 | `gdn_arbol` | 19.9 | MED | 33%(regs) | OK(115) | MED(19K) | LOC(46) | — | MIX(16v/41e) | OK(7v) | — | OK(0) | x2(16) | OK(0) | SFU(24) | BASE |
+| 10 | `sk43bf_router` | 18.5 | MED | 67% | OK(64) | OK(10K) | OK | — | MIX(40v/44e) | OK | — | OK(0) | ALU | OK(0) | INT | BASE |
+| 11 | `sk98_ple_conv` | 17.2 | MED | 83% | OK(44) | 0B | LOC(38) | — | MIX(1v/99e) | !ST8/16(24) | — | OK(0) | ALU | OK(0) | SFU(8) | OPT(SI) |
+| 12 | `sk18h_prep2` | 17.2 | MED | 33%(1w(33%)) | BORDE(42) | 0B | OK | — | OK(1v) | OK(1v) | 1b | OK(0) | ALU | !DIV(5) | SFU(1) | OPT(SI) |
+| 13 | `sk59_ple_conv` | 17.0 | MED | 75% | OK(52) | 0B | LOC(38) | — | MIX(1v/99e) | !ST8/16(24) | — | OK(0) | ALU | OK(0) | SFU(8) | OPT(SI) |
+| 14 | `sk70_gdn_dec1` | 16.8 | MED | 83% | OK(46) | OK(2K) | OK | — | OK(6v) | OK(4v) | — | OK(0) | ALU | OK(0) | INT | BASE |
+| 15 | `sk101_arbol_frm` | 16.1 | MED | 33%(1w(33%)) | OK(52) | OK(0K) | LOC(16) | — | !ESC(70) | OK | — | OK(0) | ALU | OK(0) | SFU(26) | BASE |
+| 16 | `arbol_conv` | 15.9 | MED | 33%(regs) | OK(94) | 0B | OK | — | MIX(18v/80e) | OK(10v) | — | OK(0) | ALU | OK(0) | SFU(40) | BASE |
+| 17 | `sk47_qsa_escr` | 14.9 | FUS | 62% | OK(58) | 0B | OK | — | OK(1v) | OK | — | OK(0) | ALU | OK(0) | INT | BASE |
+| 18 | `pn122_cinta` | 14.6 | FUS | 100% | OK(24) | 0B | OK | — | OK(2v) | OK(2v) | — | OK(0) | ALU | OK(0) | SFU(4) | BASE |
+| 19 | `sk102_arbol_apl` | 14.6 | FUS | 33%(1w(33%)) | OK(39) | 0B | OK | — | !ESC(26) | OK | — | OK(0) | ALU | OK(0) | INT | BASE |
+| 20 | `sk43bfm_router` | 13.7 | FUS | 33%(smem) | OK(94) | MED(45K) | OK | — | MIX(16v/25e) | OK | — | OK(0) | ALU | OK(0) | INT | BASE |
+| 21 | `sk18h_escribir2` | 12.9 | FUS | 33%(1w(33%)) | OK(78) | 0B | OK | — | OK(2v) | OK(1v) | 1b | OK(0) | ALU | !DIV(4) | INT | OPT(SI) |
+| 22 | `sk99_ple_i4` | 12.8 | FUS | 100% | OK(40) | 0B | OK | — | OK(2v) | OK(1v) | const | OK(0) | ALU | OK(0) | INT | BASE |
+| 23 | `sk25_cabeza_q8` | 12.4 | FUS | 100% | OK(30) | OK(0K) | OK | — | OK(3v) | OK | — | OK(0) | ALU | OK(0) | SFU(6) | OPT(SI) |
+| 24 | `sk90_ple_i4` | 12.2 | FUS | 100% | OK(40) | 0B | OK | — | OK(2v) | OK(1v) | const | OK(0) | ALU | OK(0) | INT | BASE |
+| 25 | `sk100_arbol_cop` | 11.9 | FUS | 100% | OK(40) | 0B | OK | — | ok(2e) | OK | — | OK(0) | ALU | !DIV(4) | INT | OPT(SI) |
+| 26 | `sk24bf_ar_p2p` | 11.6 | FUS | 100% | OK(40) | OK(0K) | OK | — | OK(6v) | OK(7v) | — | OK(0) | x2(8) | OK(0) | SFU(1) | BASE |
+| 27 | `sk24_ar_p2p` | 11.6 | FUS | 100% | OK(40) | OK(0K) | OK | — | OK(12v) | OK(12v) | — | OK(0) | x2(4) | !DIV(1) | SFU(1) | BASE |
+| 28 | `sk24bfs_slots` | 11.5 | FUS | 83% | OK(46) | OK(0K) | OK | — | OK(11v) | OK(3v) | — | OK(0) | x2(8) | OK(0) | INT | BASE |
+| 29 | `sk26_norma_q8` | 11.1 | FUS | 83% | OK(35) | OK(0K) | OK | — | OK(3v) | OK(2v) | — | OK(0) | x2(4) | OK(0) | SFU(1) | BASE |
+| 30 | `sk61bf_sig_q8` | 10.5 | FUS | 83% | OK(48) | OK(8K) | OK | — | OK(2v) | OK | 1b | OK(0) | ALU | OK(0) | INT | OPT(SI) |
+| 31 | `sk23_silu_q8` | 10.1 | FUS | 100% | OK(40) | OK(0K) | OK | — | OK(4v) | OK(1v) | — | OK(0) | ALU | OK(0) | SFU(16) | BASE |
+| 32 | `sk24ll_ar_ll` | 10.0 | FUS | 83% | OK(48) | 0B | OK | — | OK(12v) | OK(3v) | — | OK(0) | x2(12) | OK(0) | INT | BASE |
+| 33 | `sk96_suma_u8` | 9.9 | FUS | 100% | OK(32) | 0B | OK | — | OK(2v) | OK(1v) | — | OK(0) | ALU | OK(0) | INT | BASE |
+| 34 | `sk42bfr_had_q8` | 9.8 | FUS | 67% | OK(64) | OK(8K) | OK | — | OK(1v) | OK(1v) | 1b | OK(0) | ALU | OK(0) | INT | OPT(SI) |
+| 35 | `sk42bf_had_q8` | 9.2 | FUS | 83% | OK(48) | OK(8K) | OK | — | OK(1v) | OK | 1b | OK(0) | ALU | OK(0) | INT | OPT(SI) |
+| 36 | `sk23bf_silu_q8` | 8.2 | FUS | 83% | OK(48) | 0B | OK | — | OK(2v) | OK | — | OK(0) | ALU | OK(0) | INT | OPT(SI) |
+| 37 | `sk_fwht` | 7.2 | FUS | 100% | OK(25) | 0B | OK | — | !ESC(28) | !ST8/16(24) | 1b | OK(0) | ALU | OK(0) | INT | OPT(SI) |
+| 38 | `sk81_hc_a8` | 6.2 | FUS | 50% | OK(56) | MED(28K) | OK | CG(29) | MIX(6v/31e) | OK(9v) | — | OK(0) | IMMA(32) | OK(0) | INT | OPT(SI) |
+
+### Lectura rápida de alertas
+- **Trampa `.f64` (1/64 throughput):** **0/38** kernels (limpio).
+- **Divisiones enteras (`divI`):** 5 kernels — `sk30_decode` (10), `sk18h_prep2` (5), `sk18h_escribir2` (4), `sk100_arbol_cop` (4), `sk24_ar_p2p` (1).
+- **Spill o `.local`:** 5 kernels — `sk56b_cabeza_i8` (loc=0, spill=16B), `gdn_arbol` (loc=46, spill=0B), `sk98_ple_conv` (loc=38, spill=0B), `sk59_ple_conv` (loc=38, spill=0B), `sk101_arbol_frm` (loc=16, spill=0B).
+- **Launch-bound (`< 15 µs`, candidatos a fusión):** **22/38** kernels.

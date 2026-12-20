@@ -57,10 +57,13 @@ def f32(v: float) -> ctypes.c_float:
     return ctypes.c_float(v)
 
 
+BASE_REF = "9a702baafd~1"  # Baseline original antes de Olas 1-4
+
+
 def archivo_modificado(archivo_cu: str) -> bool:
     rel = f"vllm/idiotsavant/kernels/cuda/{archivo_cu}"
     try:
-        head_bytes = subprocess.check_output(["git", "show", f"HEAD:{rel}"], cwd=str(RAIZ))
+        head_bytes = subprocess.check_output(["git", "show", f"{BASE_REF}:{rel}"], cwd=str(RAIZ))
         cur_bytes = (DIR_CUDA / archivo_cu).read_bytes()
         return head_bytes != cur_bytes
     except Exception:
@@ -69,7 +72,7 @@ def archivo_modificado(archivo_cu: str) -> bool:
 
 def kernel_head(archivo_cu: str, entrada: str, defs: list[str] | None = None, warps: int = 8):
     rel = f"vllm/idiotsavant/kernels/cuda/{archivo_cu}"
-    src = subprocess.check_output(["git", "show", f"HEAD:{rel}"], cwd=str(RAIZ))
+    src = subprocess.check_output(["git", "show", f"{BASE_REF}:{rel}"], cwd=str(RAIZ))
     dst = TMP_DIR / archivo_cu
     dst.write_bytes(src)
     return Kernel(str(dst), entrada, defs=defs or [], warps=warps)
@@ -355,14 +358,22 @@ def b_sk97_gdn_arbol():
 
 
 def b_sk95_qsa_topk():
-    T, N, K = 8, 8192, 512
+    T, N, K = 8, 32768, 512
     logits = torch.randn(T, N, device="cuda", dtype=torch.float32).contiguous()
     largos = torch.full((T,), N, device="cuda", dtype=torch.int32)
-    sal = torch.zeros((T, K), device="cuda", dtype=torch.int32)
-    k = kernel_new("sk95_qsa_topk.cu", "sk95_qsa_topk", [], warps=16)
-    args = [p(logits), p(largos), p(sal), i32(N), i32(N), i32(K), i32(K)]
-    t = medir_us(lambda: k.lanzar((T, 1, 1), args))
-    return ("T=8,N=8192,K=512", None, t, t)
+    sa = torch.zeros((T, K), device="cuda", dtype=torch.int32)
+    sb = torch.zeros((T, K), device="cuda", dtype=torch.int32)
+    k_old = kernel_head("sk95_qsa_topk.cu", "sk95_qsa_topk", [], warps=16)
+    k_new = kernel_new("sk95_qsa_topk.cu", "sk95_qsa_topk", [], warps=16)
+    a_old = [p(logits), p(largos), p(sa), i32(N), i32(N), i32(K), i32(K)]
+    a_new = [p(logits), p(largos), p(sb), i32(N), i32(N), i32(K), i32(K)]
+    k_old.lanzar((T, 1, 1), a_old)
+    k_new.lanzar((T, 1, 1), a_new)
+    torch.cuda.synchronize()
+    exact = torch.equal(sa, sb)
+    t0 = medir_us(lambda: k_old.lanzar((T, 1, 1), a_old))
+    t1 = medir_us(lambda: k_new.lanzar((T, 1, 1), a_new))
+    return ("T=8,N=32768,K=512", exact, t0, t1)
 
 
 def b_sk47_qsa_escr():

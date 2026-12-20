@@ -74,18 +74,40 @@ sk95_qsa_topk(const unsigned* __restrict__ logits, const int* __restrict__ largo
     // 1) umbral
     unsigned prefijo = 0u, mascara = 0u;
     int resta = k;
+    const bool x_al16 = (reinterpret_cast<uintptr_t>(x) & 15u) == 0u;
+    const int n4 = x_al16 ? (n & ~3) : 0;
 #pragma unroll 1
     for (int pasada = 0; pasada < 3; ++pasada) {
         const int corr = pasada == 0 ? 21 : (pasada == 1 ? 10 : 0);
         const unsigned m = pasada == 2 ? 0x3ffu : 0x7ffu;
         const int por = (int)(m + 1u) / HILOS;
-        for (int j = tid; j < CUBETAS; j += HILOS) hist[j] = 0;
+        *reinterpret_cast<uint4*>(&hist[tid * 4]) = make_uint4(0u, 0u, 0u, 0u);
         __syncthreads();
-        for (int base = 0; base < n; base += HILOS) {
+        if (n4 > 0) {
+            const uint4* x4 = reinterpret_cast<const uint4*>(x);
+            const int nv = n4 >> 2;
+            for (int base = 0; base < nv; base += HILOS) {
+                const int iv = base + tid;
+                const bool ok = iv < nv;
+                const uint4 v4 = ok ? __ldg(x4 + iv) : make_uint4(0u, 0u, 0u, 0u);
+                const unsigned vs[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    int c = -1;
+                    if (ok) {
+                        const unsigned kv = clave(vs[e]);
+                        if ((kv & mascara) == prefijo) c = (int)((kv >> corr) & m);
+                    }
+                    const unsigned grupo = __match_any_sync(TODOS, c);
+                    if (c >= 0 && lane == __ffs(grupo) - 1) atomicAdd(&hist[c], __popc(grupo));
+                }
+            }
+        }
+        for (int base = n4; base < n; base += HILOS) {
             const int i = base + tid;
             int c = -1;
             if (i < n) {
-                const unsigned kv = clave(x[i]);
+                const unsigned kv = clave(__ldg(x + i));
                 if ((kv & mascara) == prefijo) c = (int)((kv >> corr) & m);
             }
             const unsigned grupo = __match_any_sync(TODOS, c);
@@ -136,7 +158,7 @@ sk95_qsa_topk(const unsigned* __restrict__ logits, const int* __restrict__ largo
         const int i = base + tid;
         bool eq = false, gt = false;
         if (i < n) {
-            const unsigned kv = clave(x[i]);
+            const unsigned kv = clave(__ldg(x + i));
             eq = kv == prefijo;
             gt = kv > prefijo;
         }

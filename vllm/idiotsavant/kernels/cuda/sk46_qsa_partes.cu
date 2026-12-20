@@ -210,7 +210,7 @@ sk46_qsa_partes(const signed char* Q,      // [T][8][256] int8, q rotada (de sk4
     const int t0 = pieza * TP, t1 = min(t0 + TP, NT);
     const int partida = P > 1;
 
-    const int req = t2r[tok];
+    const int req = __ldg(t2r + tok);
     const int reqok = (req >= 0) & (req < NREQ);
     const int* btr = bt + static_cast<long long>(min(max(req, 0), NREQ - 1)) * BTS;
     const int* idxr = idx + static_cast<long long>(tok) * NIDX;
@@ -224,17 +224,17 @@ sk46_qsa_partes(const signed char* Q,      // [T][8][256] int8, q rotada (de sk4
         qb[d][0] = __ldg(reinterpret_cast<const unsigned*>(qf + 32 * d));
         qb[d][1] = __ldg(reinterpret_cast<const unsigned*>(qf + 32 * d + 16));
     }
-    const int mq[2] = {mqb[fila0 + 2 * tig], mqb[fila0 + 2 * tig + 1]};
+    const int mq[2] = {__ldg(mqb + fila0 + 2 * tig), __ldg(mqb + fila0 + 2 * tig + 1)};
 
     // Carga: el hilo trae la mitad (tid & 1) de la key tid >> 1 del tile.
     const int lkey = tid >> 1, lmit = (tid & 1) * 128;
     const auto cargar_k = [&](int tile, int et, int& n) -> long long {
         const int col = tile * TK + lkey;
-        const int pos = idxr[min(col, NIDX - 1)];
+        const int pos = __ldg(idxr + min(col, NIDX - 1));
         const unsigned ps = static_cast<unsigned>(max(pos, 0));
         const unsigned pag = __umulhi(ps, static_cast<unsigned>(MBS));
         const unsigned off = ps - pag * static_cast<unsigned>(BS);
-        const int pb = btr[min(pag, static_cast<unsigned>(BTS - 1))];
+        const int pb = __ldg(btr + min(pag, static_cast<unsigned>(BTS - 1)));
         const int ok = (col < NIDX) & (pos >= 0) & reqok & (pag < static_cast<unsigned>(BTS))
                      & (off < static_cast<unsigned>(BS)) & (pb >= 0) & (pb < NB);
         const int fh = static_cast<int>(off & -ok);
