@@ -259,34 +259,29 @@ class Qwen4QSAKVInt8(Qwen4ExpQSAAttention):
         )
         from vllm.idiotsavant import a8_q4, sig_q4
 
+        sg_b = a8_q4.empaquetar_signos_bits(signos)
+        g_fila = a8_q4._fila_lista(gate[:num_tokens])
         if prefill:
-            tmp_out = torch.empty(
-                (num_tokens, self.num_heads, self.head_dim),
-                dtype=query.dtype,
-                device=query.device,
-            )
-            _q4.atender_prefill(
+            _q4.atender_prefill_sig(
                 num_tokens,
                 self.kv_cache,
                 self.topk_indices_buffer[:num_tokens],
                 side_metadata.token_to_req[:num_tokens],
                 main_metadata.block_table,
                 side_metadata.logical_positions[:num_tokens],
-                tmp_out,
+                g_fila,
+                signos,
+                sg_b,
+                q_out[:num_tokens],
+                esc_out[:num_tokens],
+                gscale,
                 esp,
                 mbs,
                 lista=lista,
                 causales=_q4.causales_al_menos(num_tokens,
                                                main_metadata.max_seq_len),
             )
-            qp, ep = sig_q4.sig_q8_cuda(
-                tmp_out.view(num_tokens, -1), gate[:num_tokens], signos, gscale
-            )
-            q_out[:num_tokens].copy_(qp)
-            esc_out[:num_tokens].copy_(ep)
         else:
-            sg_b = a8_q4.empaquetar_signos_bits(signos)
-            g_fila = a8_q4._fila_lista(gate[:num_tokens])
             _q4.atender_sig(
                 num_tokens,
                 self.kv_cache,

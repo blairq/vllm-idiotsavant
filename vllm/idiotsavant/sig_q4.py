@@ -112,6 +112,7 @@ def al_cargar(modelo: nn.Module) -> int:
         from vllm.idiotsavant import qsa_kv_int8_q4
 
         qsa_kv_int8_q4._kernel("lector_sig").cargar()
+        qsa_kv_int8_q4._kernel("prefill_sig").cargar()
     log.info(
         "[Q4 SIG] rango %d: SK-61bf en %d capas QSA (o_proj; %d fusionadas SK-46+SK-61bf); MTP sin tocar: %d",
         rango,

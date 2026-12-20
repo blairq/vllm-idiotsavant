@@ -84,6 +84,11 @@ def _kernel(nombre: str):
                 _kernels[nombre] = Kernel(
                     "sk58_qsa_prefill.cu", "sk58_qsa_prefill", warps=4
                 )
+            elif nombre == "prefill_sig":
+                _kernels[nombre] = Kernel(
+                    "sk58_qsa_prefill.cu", "sk58_qsa_prefill_sig",
+                    defs=["-DCON_SIG=1"], warps=4,
+                )
             elif nombre == "lector_sig":
                 _kernels[nombre] = Kernel(
                     "sk46_qsa_partes.cu", "sk46_qsa_partes_sig",
@@ -389,6 +394,45 @@ def atender_prefill(t, kv_cache, idx, t2r, bt, pos, out, esp, mbs, lista=True,
         [esp["q8"], esp["mqb"], kv_cache, idx, t2r, bt, pos, out, *comunes,
          CAUSAL_MAX],
         shared=SHARED_PREFILL)
+
+
+def atender_prefill_sig(t, kv_cache, idx, t2r, bt, pos, gate, signos, signos_bits,
+                        q_out, esc_out, gscale, esp, mbs, *, lista=True,
+                        causales=None, corte=None):
+    """Fusión #4 (prefill QSA): cuando solo corre sk58 (pos > 2050, todo chunk largo
+    despues de los primeros 2048 tokens), escribe directo (q_out, esc_out) sin buffer
+    tmp_out ni lanzamiento sk61bf. En filas causales/mixtas usa sk57+sk58 y sk61bf
+    directo a (q_out, esc_out) sin copias extra."""
+    if t == 0:
+        return
+    bs, blk, nb = bloque(kv_cache)
+    corte = corte_causales() if corte is None else corte
+    solo58 = lista and causales is not None and causales < corte
+    if solo58:
+        if bs > BS_MAX_PREFILL or nb >= NB_MAX_PREFILL:
+            raise RuntimeError(f"sk58_sig: BS {bs} o {nb} bloques fuera de su tabla")
+        comunes = [bs, mbs, blk, bt.shape[1], bt.shape[0], nb]
+        _kernel("prefill_sig").lanzar(
+            (t, 1),
+            [esp["q8"], esp["mqb"], kv_cache, idx, t2r, bt, pos,
+             gate, gate.stride(0), signos_bits, q_out, esc_out, gscale,
+             *comunes, -1],
+            shared=SHARED_PREFILL)
+        neg = (pos[:t] < 0).view(-1, 1)
+        q_out[:t].masked_fill_(neg, 0)
+        esc_out[:t].masked_fill_(neg, 0)
+        return
+    tmp_out = torch.empty((t, 8, QD), dtype=gate.dtype, device=gate.device)
+    atender_prefill(t, kv_cache, idx, t2r, bt, pos, tmp_out, esp, mbs,
+                    lista=lista, causales=causales, corte=corte)
+    from vllm.idiotsavant import a8_q4
+
+    a8_q4._kernel("sk61bf_sig_had_q8.cu", "sk61bf_sig_had_q8", 8,
+                  defs=("-DSIGNOS_BITS=1",)).lanzar(
+        (t, 1),
+        [tmp_out.view(t, -1), gate, signos_bits, q_out, esc_out, gscale,
+         8 * QD, gate.stride(0)],
+    )
 
 
 def _u64(x: int):
