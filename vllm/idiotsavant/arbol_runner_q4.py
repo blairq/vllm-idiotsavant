@@ -608,6 +608,20 @@ def rope(out: dict, a) -> None:
 # ───────────────────────────── aceptacion ─────────────────────────────
 
 
+_k106: dict = {}
+
+
+def _kernel_106():
+    clave = torch.cuda.current_device()
+    k = _k106.get(clave)
+    if k is None:
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        k = _k106[clave] = Kernel("sk106_arbol_aceptar.cu", "sk106_arbol_aceptar", warps=1)
+        k.cargar()
+    return k
+
+
 def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor,
             sin_hojas: bool = False, espejo: bool = False,
             base: torch.Tensor | None = None):
@@ -629,7 +643,40 @@ def aceptar(tok: torch.Tensor, objetivo: torch.Tensor, padre: torch.Tensor,
     asincrono es la optimista (cuenta los borradores del paso en vuelo como aceptados).
     Devuelve ademas cuantas hojas que coincidian se descartaron asi.
     """
-    R = tok.shape[0]
+    R, t_cols = tok.shape
+    if (tok.is_cuda and t_cols <= 16
+            and tok.dtype in (torch.int32, torch.int64)
+            and objetivo.dtype == torch.int64
+            and padre.dtype in (torch.int32, torch.int64)):
+        import ctypes
+
+        dev = tok.device
+        tc = tok if tok.is_contiguous() else tok.contiguous()
+        oc = objetivo if objetivo.is_contiguous() else objetivo.contiguous()
+        pc = (padre if (padre.dtype == torch.int32 and padre.is_contiguous())
+              else padre.to(torch.int32).contiguous())
+        if base is not None:
+            b_ptr = ctypes.c_uint64(base.data_ptr())
+            b_stride = int(base.stride(0)) if base.dim() > 0 else 1
+            b_i64 = 1 if base.dtype == torch.int64 else 0
+        else:
+            b_ptr = ctypes.c_uint64(0)
+            b_stride = 0
+            b_i64 = 0
+        sampled = torch.empty((R, t_cols), dtype=torch.int64, device=dev)
+        num = torch.empty((R,), dtype=torch.int32, device=dev)
+        hay = torch.empty((R,), dtype=torch.bool, device=dev)
+        L = torch.empty((R,), dtype=torch.int64, device=dev)
+        d = torch.empty((R,), dtype=torch.int64, device=dev)
+        desc = torch.empty((1,), dtype=torch.int64, device=dev)
+        _kernel_106().lanzar(
+            (1, 1),
+            [tc, oc, pc, b_ptr, b_stride, sampled, num, hay, L, d, desc,
+             R, t_cols, arbol_q4.RATIO, int(sin_hojas), int(espejo),
+             1 if tc.dtype == torch.int64 else 0, b_i64],
+        )
+        return sampled, num, (hay, L, d), desc.squeeze(0)
+
     f = torch.arange(T, device=tok.device)
     padre = padre.long()
     cadena = padre == f - 1  # la fila 0 (padre -1) cuenta como cadena
