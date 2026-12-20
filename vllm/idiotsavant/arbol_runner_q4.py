@@ -858,6 +858,124 @@ def _anotar_vivo(idx_mapping, pos, padre, draft_sampled, num, args, residuo: boo
                                    draft_logits=draft_logits)
 
 
+_GREEDY_LOCAL = os.environ.get("VLLM_Q4_GREEDY_LOCAL", "1") != "0"
+_greedy_local_visto = False
+
+
+def greedy_local_sample(runner, hidden_states: torch.Tensor, input_batch):
+    """Camino rapido bit-exact para verificacion greedy de arbol en TP=2:
+    calcula logits locales (SK-42bf + SK-56b), hace argmax local por placa e
+    intercambia solo (max_val, global_id) (128 B en vez de 4 MB por PCIe).
+    Devuelve SamplerOutput o None si el paso necesita logits completos."""
+    global _greedy_local_visto
+    if (not _GREEDY_LOCAL or not E.en_arbol or E.sorteo or COINCIDENCIA or ESPEJO
+            or input_batch.num_reqs == 0 or input_batch.num_draft_tokens == 0
+            or runner.rejection_sampler is None or runner.sampler is None):
+        return None
+    mod = getattr(runner.model, "language_model", runner.model)
+    lm_head = getattr(mod, "lm_head", None)
+    lp = getattr(mod, "logits_processor", None)
+    if (lm_head is None or lp is None or not getattr(lm_head, "q4_int8", None)
+            or getattr(lm_head, "tp_size", 1) != 2
+            or getattr(lp, "scale", 1.0) != 1.0
+            or getattr(lp, "soft_cap", None) is not None):
+        return None
+    sm = runner.sampler
+    if sm.compute_nans:
+        return None
+    R = int(input_batch.num_reqs)
+    if input_batch.logits_indices.shape[0] != R * T or E.filas != R * T:
+        return None
+    idx = input_batch.idx_mapping_np[:R]
+    from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+
+    if sm.sampling_states.max_num_logprobs(idx) != NO_LOGPROBS:
+        return None
+    if bool(np.asarray(sm.penalties_state.use_penalty)[idx].any()):
+        return None
+    if bool((sm.sampling_states.temperature.np[idx] != 0).any()):
+        return None
+    if bool(sm.logit_bias_state.use_logit_bias[idx].any()):
+        return None
+    if bool((sm.bad_words_state.num_bad_words.np[idx] > 0).any()):
+        return None
+    tb = sm.thinking_budget_state
+    if tb.enabled and bool(tb.use_thinking_budget[idx].any()):
+        return None
+    from vllm.idiotsavant.vivo import control as _vivo_ctrl
+
+    if _vivo_ctrl.ACTIVO:
+        ctrl = _vivo_ctrl.actual()
+        if ctrl is not None and ctrl.nivel:
+            return None
+
+    from vllm.distributed import tensor_model_parallel_all_gather
+    from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+    sample_hidden_states = hidden_states[input_batch.logits_indices]
+    si = lm_head.shard_indices
+    valid_cols = si.org_vocab_end_index - si.org_vocab_start_index
+    M = R * T
+
+    with _Tramo("logits"):
+        local_logits = lm_head.quant_method.apply(lm_head, sample_hidden_states)
+        if valid_cols < local_logits.shape[1]:
+            local_logits = local_logits[:, :valid_cols]
+        local_vals, local_ids = local_logits.max(dim=-1)
+        if si.org_vocab_start_index:
+            local_ids = local_ids + si.org_vocab_start_index
+        # Empaquetar [2 * M] int64 = 128 B (para M=8) en 1 solo all-gather TP=2
+        paq = torch.cat([
+            local_vals.float().view(torch.int32).to(torch.int64),
+            local_ids,
+        ], dim=0).unsqueeze(0)  # [1, 2*M]
+        todo = tensor_model_parallel_all_gather(paq, dim=0)  # [2, 2*M]
+        v0 = todo[0, :M].to(torch.int32).view(torch.float32)
+        v1 = todo[1, :M].to(torch.int32).view(torch.float32)
+        id0 = todo[0, M:]
+        id1 = todo[1, M:]
+        # Empate: rango 0 tiene ids menores -> gana rango 0 (bit-exact con argmax)
+        objetivo = torch.where(v1 > v0, id1, id0).view(R, T)
+
+    if not _greedy_local_visto:
+        _greedy_local_visto = True
+        log.info("[Q4 ARBOL] greedy local-argmax activo (sin all-gather de 4 MB, "
+                 "%d filas -> %d B)", M, paq.numel() * 8)
+
+    draft_sampled = input_batch.input_ids[input_batch.logits_indices]
+    pos = input_batch.positions[input_batch.logits_indices]
+    a = arbol_q4.placa(objetivo.device)
+
+    with _Tramo("rechazo"):
+        sampled, num, E.res, desc = aceptar(
+            draft_sampled.view(R, T), objetivo, a.padre[:R],
+            SIN_ACEPTAR, False, pos.view(R, T)[:, 0],
+        )
+        if E.hojas_gpu is not None:
+            E.hojas_gpu[2] += desc
+        E.num = num
+        _anotar_vivo(
+            input_batch.idx_mapping, pos, a.padre, draft_sampled, num,
+            (None, None, sm.sampling_states.temperature.gpu), False, R,
+        )
+
+    num_sampled, num_rejected = get_num_sampled_and_rejected(
+        num,
+        input_batch.seq_lens,
+        input_batch.cu_num_logits,
+        input_batch.idx_mapping,
+        sm.req_states.prefill_len.gpu,
+    )
+    return SamplerOutput(
+        sampled_token_ids=sampled,
+        logprobs_tensors=None,
+        num_nans=None,
+        num_sampled=num_sampled,
+        num_rejected=num_rejected,
+    )
+
+
 # ─────────────── diagnostico del espejo: la fila hoja contra su nodo ───────────────
 
 RUBROS = ("logits", "argmax", "hidden", "aux", "kv_k", "kv_v", "kv_esc",

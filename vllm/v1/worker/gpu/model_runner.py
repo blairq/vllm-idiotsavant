@@ -1445,6 +1445,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = all_to_all_logits(local_logits, shard_metadata)
             logits = logits[:, : self.vocab_size]
         else:
+            if grammar_output is None and not envs.VLLM_Q4_VERIF_VOLCAR:
+                from vllm.idiotsavant import arbol_runner_q4 as _ar_q4
+
+                fast_out = _ar_q4.greedy_local_sample(self, hidden_states, input_batch)
+                if fast_out is not None:
+                    return fast_out, fast_out.num_sampled, fast_out.num_rejected
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model.compute_logits(sample_hidden_states)
             if envs.VLLM_Q4_VERIF_VOLCAR:  # prueba de exactitud de la verificacion
