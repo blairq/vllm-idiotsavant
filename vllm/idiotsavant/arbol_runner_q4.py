@@ -1123,10 +1123,30 @@ def copiar_hoja(zonas: list[tuple], res, idx: torch.Tensor, camino: torch.Tensor
     _lanzar100(res, idx, camino, ventana, cnt)
 
 
-def _lanzar100(res, idx, camino, ventana, cnt) -> None:
+def _k100c():
+    k = getattr(E, "k100c", None)
+    if k is None:
+        from vllm.idiotsavant.kernels.ptx_lab import Kernel
+
+        k = Kernel("sk100_arbol_copia.cu", "sk100_arbol_copia_cuenta", warps=8)
+        E.k100c = k
+    return k
+
+
+def _lanzar100(res, idx, camino, ventana, cnt, cuenta_args=None) -> None:
     hay, L, d = res
-    _k100().lanzar((E.z100 + 1, hay.shape[0]), [
-        E.tabla100, E.z100, hay, L, d, T, idx, camino, ventana, cnt])
+    if cuenta_args is None:
+        _k100().lanzar((E.z100 + 1, hay.shape[0]), [
+            E.tabla100, E.z100, hay, L, d, T, idx, camino, ventana, cnt])
+    else:
+        import ctypes
+
+        forma, banda, hojas, num, K, NB, S, cnt_forma, cnt_cal = cuenta_args
+        _k100c().lanzar(
+            (E.z100 + 1, hay.shape[0]),
+            [E.tabla100, E.z100, hay, L, d, T, idx, camino, ventana, cnt,
+             forma, banda, hojas, num, K, NB, S, cnt_forma,
+             cnt_cal if cnt_cal is not None else ctypes.c_void_p(0)])
 
 
 def _zonas(runner, hidden_states, a, R: int) -> list[tuple] | None:
@@ -1165,19 +1185,21 @@ def compactar(runner, hidden_states: torch.Tensor, ib) -> None:
         _espejo_estado(runner, hidden_states, a, E.slots or {}, (hay, L, d))
     idx = _idx32(ib, R)
     zonas = _zonas(runner, hidden_states, a, R)
-    if zonas is None:
-        _lanzar100((hay, L, d), idx, E.pend_camino, E.pend_ventana, E.hojas_gpu)
-    else:
-        copiar_hoja(zonas, (hay, L, d), idx, E.pend_camino, E.pend_ventana,
-                    E.hojas_gpu)
+    cuenta_args = None
     if FORMA:
-        contar_forma(E.forma, idx, E.banda, E.tab["hojas"], E.num, hay, d,
-                     E.alt.shape[1], arbol_q4.NB, E.cnt_forma)
-        if RECALIBRAR and E.todo_sorteo:
-            # la calibracion solo con pasos de sorteo: greedy (coincidencia con el
-            # argmax) mide otra cosa y decide con las tablas iniciales
-            contar_forma(E.forma, idx, E.banda, E.tab["hojas"], E.num, hay, d,
-                         E.alt.shape[1], arbol_q4.NB, E.cnt_cal)
+        cnt_cal = E.cnt_cal if (RECALIBRAR and E.todo_sorteo) else None
+        cuenta_args = (E.forma, E.banda, E.tab["hojas"], E.num,
+                       E.alt.shape[1], arbol_q4.NB, E.tab["hojas"].shape[0],
+                       E.cnt_forma, cnt_cal)
+    if zonas is not None:
+        clave = tuple(zonas)
+        if clave != E.clave100:
+            E.tabla100 = torch.tensor(zonas, dtype=torch.int64).reshape(-1, 7).to(
+                hay.device)
+            E.clave100 = clave
+        E.z100 = len(zonas)
+    _lanzar100((hay, L, d), idx, E.pend_camino, E.pend_ventana, E.hojas_gpu,
+               cuenta_args=cuenta_args)
     if not hasattr(E, "pend_slots") or E.pend_slots is None:
         E.pend_slots = set()
     if getattr(ib, "idx_mapping_np", None) is not None:

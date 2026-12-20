@@ -7,6 +7,7 @@
 // ocultos; ``pendientes`` y los contadores).
 //
 // PTX-FP sk100_arbol_copia: 0
+// PTX-FP sk100_arbol_copia_cuenta: 0
 //
 // Por pedido r (blockIdx.y), con una hoja aceptada (hay[r]) en la fila L[r] y profundidad d[r]:
 // cada zona z (blockIdx.x < Z) copia los bytes del token de la fila r*T + L a la de r*T + d.
@@ -27,30 +28,43 @@
 //
 // Sin hoja la zona sale enseguida: el paso sin hoja aceptada no copia nada.
 
-extern "C" __global__ void __launch_bounds__(256)
-sk100_arbol_copia(const long long* tabla, int Z,
-                  const unsigned char* hay, const long long* L, const long long* d, int T,
-                  const int* idx, int* camino, int* ventana, long long* cnt)
+static __device__ __forceinline__ void sk100_acumular_cuenta(
+    int sl, const int* forma, const int* banda, const int* hojas,
+    int n, bool h, long long dd, int K, int NB, int S, long long* cnt_out)
 {
-    const int r = blockIdx.y;
-    const int z = blockIdx.x;
-    const bool h = hay[r] != 0;
-    const long long l = L[r];
-    const long long dd = d[r];
-    if (z == Z) {
-        const int sl = idx[r];
-        const int i = threadIdx.x;
-        if (i < 8)
-            camino[sl * 8 + i] = (h && i == dd - 1) ? static_cast<int>(l) : i + 1;
-        if (i < 9)
-            ventana[sl * 9 + i] = (i == 8 && h) ? static_cast<int>(8 + l - dd) : i;
-        if (i == 0) {
-            if (h) atomicAdd(reinterpret_cast<unsigned long long*>(cnt), 1ull);
-            if (r == 0) atomicAdd(reinterpret_cast<unsigned long long*>(cnt + 1), 1ull);
-        }
-        return;
+    unsigned long long* c = reinterpret_cast<unsigned long long*>(cnt_out);
+    const int t = __ldg(forma + sl);
+    const int* b = banda + static_cast<long long>(sl) * 2 * K;
+    const int h0 = __ldg(hojas + 2 * t), h1 = __ldg(hojas + 2 * t + 1);
+    const int nh = (h0 >= 0) + (h1 >= 0);
+    const int k = n - 1 - (h ? 1 : 0);
+    const int KN = K * NB;
+    for (int i = 1; i <= K - nh && i <= k + 1; ++i) {
+        const int bi = __ldg(b + i - 1);
+        atomicAdd(c + (i - 1) * NB + bi, 1ull);
+        if (i <= k) atomicAdd(c + KN + (i - 1) * NB + bi, 1ull);
     }
-    if (!h) return;
+    const int hs[2] = {h0, h1};
+    for (int u = 0; u < 2; ++u) {
+        const int j = hs[u];
+        if (j < 0) continue;
+        atomicAdd(c + 4 * KN + 2 * S, 1ull);
+        if (j != k) continue;
+        const int bj = __ldg(b + K + j);
+        atomicAdd(c + 2 * KN + j * NB + bj, 1ull);
+        atomicAdd(c + 4 * KN + 2 * S + 1, 1ull);
+        if (h && dd - 1 == j) {
+            atomicAdd(c + 3 * KN + j * NB + bj, 1ull);
+            atomicAdd(c + 4 * KN + 2 * S + 2, 1ull);
+        }
+    }
+    atomicAdd(c + 4 * KN + 2 * t, 1ull);
+    atomicAdd(c + 4 * KN + 2 * t + 1, static_cast<unsigned long long>(n));
+}
+
+static __device__ __forceinline__ void sk100_copiar_zona(
+    const long long* tabla, int z, int r, long long l, long long dd, int T)
+{
     const long long* e = tabla + 7LL * z;
     unsigned char* base = reinterpret_cast<unsigned char*>(__ldg(e));
     const long long* sm = reinterpret_cast<const long long*>(__ldg(e + 1));
@@ -87,4 +101,68 @@ sk100_arbol_copia(const long long* tabla, int Z,
     } else {
         for (long long k = threadIdx.x; k < largo; k += blockDim.x) dst[k] = src[k];
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+sk100_arbol_copia(const long long* tabla, int Z,
+                  const unsigned char* hay, const long long* L, const long long* d, int T,
+                  const int* idx, int* camino, int* ventana, long long* cnt)
+{
+    const int r = blockIdx.y;
+    const int z = blockIdx.x;
+    const bool h = hay[r] != 0;
+    const long long l = L[r];
+    const long long dd = d[r];
+    if (z == Z) {
+        const int sl = idx[r];
+        const int i = threadIdx.x;
+        if (i < 8)
+            camino[sl * 8 + i] = (h && i == dd - 1) ? static_cast<int>(l) : i + 1;
+        if (i < 9)
+            ventana[sl * 9 + i] = (i == 8 && h) ? static_cast<int>(8 + l - dd) : i;
+        if (i == 0) {
+            if (h) atomicAdd(reinterpret_cast<unsigned long long*>(cnt), 1ull);
+            if (r == 0) atomicAdd(reinterpret_cast<unsigned long long*>(cnt + 1), 1ull);
+        }
+        return;
+    }
+    if (!h) return;
+    sk100_copiar_zona(tabla, z, r, l, dd, T);
+}
+
+// Fusion de sk100_arbol_copia + 1 o 2 sk102_arbol_cuenta (cnt_forma y cnt_cal opcional)
+// en un solo lanzamiento. Bit-exact contra los 2 o 3 lanzamientos por separado.
+extern "C" __global__ void __launch_bounds__(256)
+sk100_arbol_copia_cuenta(const long long* tabla, int Z,
+                         const unsigned char* hay, const long long* L, const long long* d, int T,
+                         const int* idx, int* camino, int* ventana, long long* cnt,
+                         const int* forma, const int* banda, const int* hojas, const int* num,
+                         int K, int NB, int S, long long* cnt_forma, long long* cnt_cal)
+{
+    const int r = blockIdx.y;
+    const int z = blockIdx.x;
+    const bool h = hay[r] != 0;
+    const long long l = L[r];
+    const long long dd = d[r];
+    if (z == Z) {
+        const int sl = idx[r];
+        const int i = threadIdx.x;
+        if (i < 8)
+            camino[sl * 8 + i] = (h && i == dd - 1) ? static_cast<int>(l) : i + 1;
+        if (i < 9)
+            ventana[sl * 9 + i] = (i == 8 && h) ? static_cast<int>(8 + l - dd) : i;
+        if (i == 0) {
+            if (h) atomicAdd(reinterpret_cast<unsigned long long*>(cnt), 1ull);
+            if (r == 0) atomicAdd(reinterpret_cast<unsigned long long*>(cnt + 1), 1ull);
+        }
+        if (i == 9 && cnt_forma != nullptr) {
+            sk100_acumular_cuenta(sl, forma, banda, hojas, __ldg(num + r), h, dd, K, NB, S, cnt_forma);
+        }
+        if (i == 10 && cnt_cal != nullptr) {
+            sk100_acumular_cuenta(sl, forma, banda, hojas, __ldg(num + r), h, dd, K, NB, S, cnt_cal);
+        }
+        return;
+    }
+    if (!h) return;
+    sk100_copiar_zona(tabla, z, r, l, dd, T);
 }

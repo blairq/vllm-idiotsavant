@@ -8,7 +8,7 @@
 - **Optimizados (Olas 1–3):** **15/38** kernels (`bit-exact=True`: **15/15**).
 - **Alertas críticas `sm_86`:**
   - `.f64` (1/64 throughput GeForce): **0/38**.
-  - `divI` entero (emulado ~20–60 insts): **5** — `sk30_decode` (10), `sk18h_prep2` (5), `sk18h_escribir2` (4), `sk100_arbol_cop` (4), `sk24_ar_p2p` (1).
+  - `divI` entero (emulado ~20–60 insts): **5** — `sk30_decode` (10), `sk18h_prep2` (5), `sk18h_escribir2` (4), `sk100_arbol_cop` (8), `sk24_ar_p2p` (1).
   - Spill o `.local`: **5** — `sk56b_cabeza_i8` (loc=0, sp=16B), `gdn_arbol` (loc=46, sp=0B), `sk98_ple_conv` (loc=38, sp=0B), `sk59_ple_conv` (loc=38, sp=0B), `sk101_arbol_frm` (loc=16, sp=0B).
 
 ## 2. Matriz maestra (Benchmarks Antes vs Después + Checklist `sm_86`, ordenada por µs)
@@ -39,7 +39,7 @@
 | 22 | `sk99_ple_i4` | Q4-arbol | T=8 (PLE i4) | 12.61 | 12.61 | — | — | — | FUS | 100% | OK(40) | 0B | OK | — | OK(2v) | OK(1v) | const | OK(0) | ALU | OK(0) | INT | BASE |
 | 23 | `sk90_ple_i4` | Q4 | T=8 (PLE i4) | 12.49 | 12.49 | — | — | — | FUS | 100% | OK(40) | 0B | OK | — | OK(2v) | OK(1v) | const | OK(0) | ALU | OK(0) | INT | BASE |
 | 24 | `sk25_cabeza_q8` | 27B | T=8,NH=40,H=5120 | 12.33 | 12.40 | -0.07 | -0.6% | SI | FUS | 100% | OK(30) | OK(0K) | OK | — | OK(3v) | OK | — | OK(0) | ALU | OK(0) | SFU(6) | OPT(SI) |
-| 25 | `sk100_arbol_cop` | Q4-arbol | Z=60,R=4 | 11.65 | 11.80 | -0.15 | -1.3% | SI | FUS | 100% | OK(40) | 0B | OK | — | ok(2e) | OK | — | OK(0) | ALU | !DIV(4) | INT | OPT(SI) |
+| 25 | `sk100_arbol_cop` | Q4-arbol | Z=60,R=4 | 11.65 | 11.80 | -0.15 | -1.3% | SI | FUS | 100% | OK(40) | 0B | OK | — | !ESC(26) | OK | — | OK(0) | ALU | !DIV(8) | INT | OPT(SI) |
 | 26 | `sk24bf_ar_p2p` | Q4 | T=8,H=2048 (loopback) | 11.62 | 11.62 | — | — | — | FUS | 100% | OK(40) | OK(0K) | OK | — | OK(6v) | OK(7v) | — | OK(0) | x2(8) | OK(0) | SFU(1) | BASE |
 | 27 | `sk24_ar_p2p` | 27B | T=8,H=2048 (loopback) | 11.62 | 11.62 | — | — | — | FUS | 100% | OK(40) | OK(0K) | OK | — | OK(12v) | OK(12v) | — | OK(0) | x2(4) | !DIV(1) | SFU(1) | BASE |
 | 28 | `sk24bfs_slots` | Q4 | T=8,9x2048 (loopback) | 11.15 | 11.15 | — | — | — | FUS | 83% | OK(46) | OK(0K) | OK | — | OK(11v) | OK(3v) | — | OK(0) | x2(8) | OK(0) | INT | BASE |
@@ -73,6 +73,7 @@
 | Ola 4 | `sk30_decode` | `(p_cur, off_cur)` incremental para quitar `div` en loop K | 128 (+spill!) | `CTX=16k`: 38.2→56.2 µs (**-47.2%** por spill); `60k`: -3.0% | SI | **REVERT** |
 | Ola 4 | `gdn_arbol` | `__ldg` en `v`/`a`/`b`/`cinta` + `sts.v4` shared | 115 | 18.80→18.86 µs (**-0.3%**, neutro) | SI | **REVERT** |
 | Fusión 1 | `sk43bfr_had_router` (`sk42bfr`+`sk43bfm`) | FWHT 2048 directo a `s_x` (0 `xr` en global) + `q`/`esc` en bloque `r` (`T<=6`) | 122 (0 spill, 46.9K) | `M=1..4`: **23.8→16.0 µs (+32.5%, -309 µs/paso)**; `M=6`: **+12.0%** | SI | **KEEP** |
+| Fusión 2 | `sk100_arbol_copia_cuenta` (`sk100`+1–2×`sk102_cuenta`) | Bloques `z==Z` acumulan `cnt_forma` (hilo 9) y `cnt_cal` (hilo 10) en paralelo | 40 (0 spill, 0B) | `2→1`: **25.8→18.2 µs (+29.5%)**; `3→1`: **39.7→18.1 µs (+54.3%)** | SI | **KEEP** |
 
 ## 4. Próxima cola (ordenada por retorno esperado)
 
@@ -83,6 +84,6 @@
 
 ### Etapa de Fusión (ataca los 22/38 kernels `FUS < 15 µs`)
 1. ~~**MoE Router Q4 (`sk42bfr` + `sk43bfm`)**~~ → **HECHO (`sk43bfr_had_router.cu`, `T<=6`)**: **+32.5%** (`-309 µs/paso` × 40 capas), `bit-exact=True`.
-2. **Árbol Q4:** fusionar `sk101_arbol_frm` (16.0 µs) + `sk102_arbol_apl` (14.1 µs) → ahorra 1 lanzamiento/paso (~12–14 µs).
-3. **Atención 27B:** revisar fusión `sk18h_prep2` + `sk18h_escribir2` (hoy en hooks separados de vLLM: `do_kv_cache_update` vs `forward`).
-4. **HC Q4:** revisar fusión de sub-lanzamientos de `sk81` (`sk81_a16` + `sk81_up_aq`) cuando `T=1..8`.
+2. ~~**Árbol Q4 (`sk100` + 1–2× `sk102_cuenta`)**~~ → **HECHO (`sk100_arbol_copia_cuenta`)**: **+29.5% (2→1) / +54.3% (3→1)** (`-21.6 µs/paso`), `bit-exact=True`.
+3. **Atención 27B:** `sk18h_prep2` + `sk18h_escribir2` (requiere unificar hook `do_kv_cache_update` + `forward` en vLLM).
+4. **GDN 27B:** `gdn_arbol` + `pn122_cinta` (48 capas/paso; requiere doble buffer `cinta` compatible con CUDA Graph).
