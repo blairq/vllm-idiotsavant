@@ -418,8 +418,48 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         query = q.view(num_tokens, self.num_heads, self.head_dim)
         key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-        attn_output = torch.empty_like(query)
         encoded_layer_name = _encode_layer_name(self.layer_name)
+        if self._q4_sig and hasattr(self, "_run_qsa_sig") and not _volcado.ACTIVO:
+            from vllm.idiotsavant import sig_q4
+
+            q_out = torch.empty(
+                (num_tokens, self.num_heads * self.head_dim),
+                dtype=torch.int8,
+                device=query.device,
+            )
+            esc_out = torch.empty(
+                (num_tokens, 1), dtype=torch.float32, device=query.device
+            )
+            if current_platform.opaque_attention_op():
+                torch.ops.vllm.qwen4_exp_qsa_with_sig(
+                    entrada_indexador,
+                    positions,
+                    query,
+                    key,
+                    value,
+                    gate,
+                    self.o_proj._q4a8_signos,
+                    self.o_proj.input_global_scale,
+                    q_out,
+                    esc_out,
+                    encoded_layer_name,
+                )
+            else:
+                qwen4_exp_qsa_with_sig(
+                    entrada_indexador,
+                    positions,
+                    query,
+                    key,
+                    value,
+                    gate,
+                    self.o_proj._q4a8_signos,
+                    self.o_proj.input_global_scale,
+                    q_out,
+                    esc_out,
+                    encoded_layer_name,
+                )
+            return sig_q4.o_proj_q8(self.o_proj, q_out, esc_out)
+        attn_output = torch.empty_like(query)
         if current_platform.opaque_attention_op():
             torch.ops.vllm.qwen4_exp_qsa_with_output(
                 entrada_indexador,
@@ -494,6 +534,63 @@ direct_register_custom_op(
     op_func=qwen4_exp_qsa_with_output,
     mutates_args=["output"],
     fake_impl=qwen4_exp_qsa_with_output_fake,
+)
+
+
+def qwen4_exp_qsa_with_sig(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    signos: torch.Tensor,
+    gscale: torch.Tensor,
+    q_out: torch.Tensor,
+    esc_out: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    """QSA int8 + compuerta sigmoide + H2048 + Q8 fusionados (sk46_qsa_partes_sig)."""
+    layer_name = _resolve_layer_name(layer_name)
+    layer = get_forward_context().no_compile_layers[layer_name]
+    if not isinstance(layer, Qwen4ExpQSAAttention):
+        raise TypeError(f"{layer_name} is not a Qwen4Exp QSA owner")
+    layer._run_qsa_sig(
+        hidden_states,
+        positions,
+        query,
+        key,
+        value,
+        gate,
+        signos,
+        gscale,
+        q_out,
+        esc_out,
+    )
+
+
+def qwen4_exp_qsa_with_sig_fake(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    signos: torch.Tensor,
+    gscale: torch.Tensor,
+    q_out: torch.Tensor,
+    esc_out: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    del (hidden_states, positions, query, key, value, gate, signos, gscale,
+         q_out, esc_out, layer_name)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_qsa_with_sig",
+    op_func=qwen4_exp_qsa_with_sig,
+    mutates_args=["q_out", "esc_out"],
+    fake_impl=qwen4_exp_qsa_with_sig_fake,
 )
 
 

@@ -162,15 +162,19 @@ def _sig_q8_fake(a, gate, signos, gscale):
     )
 
 
+def o_proj_q8(lin: nn.Module, q: torch.Tensor, esc: torch.Tensor) -> torch.Tensor:
+    """``lin`` sobre (q, esc) ya fusionados por sk46_qsa_partes_sig: mismo Marlin W4A8
+    y misma suma entre placas (``placas_q4.sumar``)."""
+    from vllm.idiotsavant import a8_q4, placas_q4
+
+    out = a8_q4.gemm_int8(lin.scheme.kernel, lin, q, esc)
+    return placas_q4.sumar(lin, out)
+
+
 def o_proj(lin: nn.Module, a: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """``lin(a * sigmoid(gate))`` de RowParallelLinear con la entrada de SK-61bf: el
     mismo Marlin W4A8 y la misma suma entre placas (``placas_q4.sumar``)."""
-    from vllm.idiotsavant import a8_q4
-
     q, esc = torch.ops.idiotsavant.q4_sig_q8(
         a, gate, lin._q4a8_signos, lin.input_global_scale
     )
-    out = a8_q4.gemm_int8(lin.scheme.kernel, lin, q, esc)
-    from vllm.idiotsavant import placas_q4
-
-    return placas_q4.sumar(lin, out)
+    return o_proj_q8(lin, q, esc)

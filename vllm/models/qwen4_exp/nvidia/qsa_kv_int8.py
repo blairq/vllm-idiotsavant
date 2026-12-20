@@ -200,3 +200,107 @@ class Qwen4QSAKVInt8(Qwen4ExpQSAAttention):
             )
         if output.shape[0] > num_tokens:
             output[num_tokens:].zero_()
+
+    def _run_qsa_sig(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        gate: torch.Tensor,
+        signos: torch.Tensor,
+        gscale: torch.Tensor,
+        q_out: torch.Tensor,
+        esc_out: torch.Tensor,
+    ) -> None:
+        """Camino fusionado sk46_qsa_partes_sig (Fusión #3): escribe directo (q_out, esc_out)
+        para o_proj sin buffer attn_output ni lanzamiento sk61bf en decode/verificacion."""
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            q_out.zero_()
+            esc_out.zero_()
+            return
+        main_metadata = cast(FlashAttentionMetadata, metadata[self.layer_name])
+        if self.kv_cache.numel() == 0 or self._q4_ek is None or self._q4_magias is None:
+            raise RuntimeError("QSA int8: el caché no esta ligado")
+
+        num_tokens = main_metadata.num_actual_tokens
+        side_metadata = cast(
+            QSAForwardMetadata,
+            metadata[self.indexer.raw_key_cache.prefix],
+        )
+        if side_metadata.num_actual_tokens != num_tokens:
+            raise RuntimeError("QSA main and side metadata token counts disagree")
+        esp = _q4.espacio(query.device, self._q4_max_tokens)
+        prefill = (self._q4_prefill_sk and _q4.usa_prefill(num_tokens, esp)
+                   and not (self._q4_es_mtp and self.indexer.skip_topk))
+        lista = not (prefill and not self._q4_es_mtp
+                     and main_metadata.max_seq_len <= _q4.NIDX)
+        selected = self.indexer(
+            hidden_states,
+            positions,
+            self.topk_indices_buffer[:num_tokens],
+            seleccionar=lista,
+        )
+        if selected.shape != (num_tokens, self.indexer.output_width):
+            raise RuntimeError("QSA indexer returned an invalid selection shape")
+
+        slot = main_metadata.slot_mapping
+        t_w = slot.shape[0]
+        if t_w < num_tokens or t_w > query.shape[0]:
+            raise RuntimeError(f"QSA int8: {t_w} slots para {num_tokens} tokens")
+        mbs, m64 = self._q4_magias
+        _q4.escribir(
+            query[:t_w], key[:t_w], value[:t_w], slot, self.kv_cache, self._q4_ek,
+            esp, m64,
+        )
+        from vllm.idiotsavant import a8_q4, sig_q4
+
+        if prefill:
+            tmp_out = torch.empty(
+                (num_tokens, self.num_heads, self.head_dim),
+                dtype=query.dtype,
+                device=query.device,
+            )
+            _q4.atender_prefill(
+                num_tokens,
+                self.kv_cache,
+                self.topk_indices_buffer[:num_tokens],
+                side_metadata.token_to_req[:num_tokens],
+                main_metadata.block_table,
+                side_metadata.logical_positions[:num_tokens],
+                tmp_out,
+                esp,
+                mbs,
+                lista=lista,
+                causales=_q4.causales_al_menos(num_tokens,
+                                               main_metadata.max_seq_len),
+            )
+            qp, ep = sig_q4.sig_q8_cuda(
+                tmp_out.view(num_tokens, -1), gate[:num_tokens], signos, gscale
+            )
+            q_out[:num_tokens].copy_(qp)
+            esc_out[:num_tokens].copy_(ep)
+        else:
+            sg_b = a8_q4.empaquetar_signos_bits(signos)
+            g_fila = a8_q4._fila_lista(gate[:num_tokens])
+            _q4.atender_sig(
+                num_tokens,
+                self.kv_cache,
+                self.topk_indices_buffer[:num_tokens],
+                side_metadata.token_to_req[:num_tokens],
+                main_metadata.block_table,
+                g_fila,
+                sg_b,
+                q_out[:num_tokens],
+                esc_out[:num_tokens],
+                gscale,
+                esp,
+                mbs,
+            )
+        if q_out.shape[0] > num_tokens:
+            q_out[num_tokens:].zero_()
+            esc_out[num_tokens:].zero_()
